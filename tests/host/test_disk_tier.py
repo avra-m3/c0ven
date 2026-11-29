@@ -10,7 +10,7 @@ from pathlib import Path
 import protocol
 from engine.api.mock import MockEngine
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
-from engine.seqstate.disk import BLOCK, MIN_TOKENS, DiskTier, chain_of, storable
+from engine.seqstate.disk import BLOCK, MIN_TOKENS, DiskTier, chain_of, entry_name, storable
 from tests.helpers import open_config
 
 
@@ -321,3 +321,141 @@ def test_write_ahead_tries_an_oversized_checkpoint_once(tmp_path: Path):
     assert run.scheduler.can_write_ahead
     assert run.scheduler.write_ahead() == 0
     assert not run.scheduler.can_write_ahead
+
+
+def test_a_chain_stops_before_the_block_of_the_first_image():
+    text = prompt(2 * BLOCK)
+    with_image = (*text[: BLOCK + 10], -(2**61), *text[BLOCK + 11 :])
+    assert chain_of(with_image) == chain_of(text)[:1]
+    assert chain_of((-(2**61), *text[1:])) == []
+
+
+def two_entries(tmp_path: Path) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Two entries of one conversation on disk, sharing block 0: its tokens at 1,100 and at 2,100."""
+    run = make(tmp_path, rule=marks_at(1100, 2100))
+    p = prompt(2200)
+    run.add(1, p, 1)
+    run.until_idle()
+    assert run.scheduler.write_all() == 2
+    return p[:1100], p[:2100]
+
+
+def test_removing_an_entry_twice_leaves_the_blocks_it_shares(tmp_path: Path):
+    short, long = two_entries(tmp_path)
+    tier = DiskTier(tmp_path, "t", 2**30)
+    entry = tier.find(short)
+    assert entry is not None
+    tier.remove(entry)
+    tier.remove(entry)
+    block0 = tmp_path / "t" / f"b-{chain_of(long)[0].hex()}.kv"
+    assert block0.exists()
+    assert tier.find(long) is not None
+    assert not tier.load(MockEngine(history), entry, 0, list(range(300))), "an entry already gone is not read"
+    again = DiskTier(tmp_path, "t", 2**30)
+    assert again.find(long) is not None
+    assert again.find(short) is None
+
+
+def test_the_cap_leaves_the_entry_being_read_back(tmp_path: Path):
+    short, long = two_entries(tmp_path)
+    tier = DiskTier(tmp_path, "t", 2**30)
+    held, other = tier.find(short), tier.find(long)
+    assert held is not None
+    assert other is not None
+    tier.touch(held, other.used - 10)  # the one used longest ago
+    tier.cap = 1
+    with tier.hold(held):
+        tier._fit()  # pyright: ignore[reportPrivateUsage]
+    assert tier.find(short) is held
+    assert tier.find(long) is None
+    tier._fit()  # pyright: ignore[reportPrivateUsage]
+    assert len(tier) == 0
+
+
+def test_a_lower_cap_applies_when_the_folder_is_opened(tmp_path: Path):
+    two_entries(tmp_path)
+    total = DiskTier(tmp_path, "t", 2**30).total
+    tier = DiskTier(tmp_path, "t", total - 1)
+    assert len(tier) == 1
+    assert tier.total <= total - 1
+
+
+def test_opening_leaves_folders_and_removes_files_no_entry_names(tmp_path: Path):
+    run = make(tmp_path, rule=marks_at(2048))
+    p = prompt(2100)
+    run.add(1, p, 1)
+    run.until_idle()
+    assert run.scheduler.write_all() == 1
+    d = tmp_path / "t"
+    (d / "sub").mkdir()
+    stray = d / f"c-{entry_name(p[:2048])}.tail"  # the entry ends on a block: it has no tail file
+    stray.write_text("x")
+    tier = DiskTier(tmp_path, "t", 2**30)
+    assert len(tier) == 1
+    assert (d / "sub").is_dir()
+    assert not stray.exists()
+
+
+def test_writes_ahead_push_out_no_entry_only_the_disk_holds(tmp_path: Path):
+    seed = make(tmp_path, rule=marks_at(1200))
+    seed.add(1, A, 1)
+    seed.until_idle()
+    assert seed.scheduler.write_all() == 1
+    assert seed.scheduler.disk is not None
+    one = seed.scheduler.disk.total
+
+    run = make(tmp_path, rule=marks_at(1200), cap=one + one // 2)  # room for one entry
+    run.add(2, prompt(1300, start=97), 1)
+    run.until_idle()
+    assert run.scheduler.write_ahead() == 0, "no room without removing the disk-only entry"
+    assert run.scheduler.disk is not None
+    assert run.scheduler.disk.find(A[:1200]) is not None
+
+    roomy = make(tmp_path, rule=marks_at(1200), cap=3 * one)
+    roomy.add(2, prompt(1300, start=97), 1)
+    roomy.until_idle()
+    assert roomy.scheduler.write_ahead() == 1
+    disk = roomy.scheduler.disk
+    assert disk is not None
+    ahead, only_disk = disk.find(prompt(1300, start=97)[:1200]), disk.find(A[:1200])
+    assert ahead is not None
+    assert only_disk is not None
+    assert ahead.used < only_disk.used, "the copy of a checkpoint in memory goes first"
+    disk.cap = disk.total - 1
+    disk._fit()  # pyright: ignore[reportPrivateUsage]
+    assert disk.find(A[:1200]) is only_disk
+    assert disk.find(prompt(1300, start=97)[:1200]) is None
+
+
+def test_write_all_writes_what_write_ahead_could_not(tmp_path: Path):
+    run = make(tmp_path, rule=marks_at(1200), cap=10)
+    run.add(1, A, 1)
+    run.until_idle()
+    assert run.scheduler.write_ahead() == 0
+    assert not run.scheduler.can_write_ahead
+    assert run.scheduler.disk is not None
+    run.scheduler.disk.cap = 2**30
+    assert run.scheduler.write_all() == 1
+    assert run.scheduler.disk.find(A[:1200]) is not None
+
+
+def test_room_for_a_read_back_writes_another_checkpoint_without_losing_the_entry(tmp_path: Path):
+    seed = make(tmp_path, rule=marks_at(1200))
+    seed.add(1, A, 1)
+    seed.until_idle()
+    assert seed.scheduler.write_all() == 1
+    assert seed.scheduler.disk is not None
+    one = seed.scheduler.disk.total
+
+    run = make(tmp_path, rule=marks_at(1200), pages=512, cap=one + one // 2)
+    run.add(2, prompt(1300, start=97), 1)  # an in-memory checkpoint the read-back must evict for its pages
+    run.until_idle()
+    run.add(3, follow_up(), 20)
+    run.until_idle()
+    disk = run.scheduler.disk
+    assert disk is not None
+    assert run.errors() == []
+    assert disk.stats().saved == 1, "the evicted checkpoint went to disk"
+    assert disk.stats().loaded == 1
+    assert run.done(3).reused == 1200
+    assert run.tokens(3) == fresh_tokens()

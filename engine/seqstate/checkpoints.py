@@ -94,10 +94,11 @@ class CheckpointPool:
         pages: tuple[int, ...],
         kept: bool,
         before_evict: Callable[[Checkpoint], None] | None = None,
+        incoming_extends: bool = True,
     ) -> tuple[Checkpoint, list[int]]:
         """A new checkpoint holding a reference on each of `pages`, and the ids of any evicted to make room, each
         passed to `before_evict` while it still holds its pages unless a longer checkpoint in the pool or `tokens`
-        already extends it."""
+        already extends it; `tokens` counts only with `incoming_extends`, false for a checkpoint not yet filled."""
         evicted: list[int] = []
         if kept and sum(ck.kept for ck in self._by_id.values()) >= self.max_kept:
             kept_now = [ck for ck in self._by_id.values() if ck.kept]
@@ -108,7 +109,7 @@ class CheckpointPool:
                 raise RuntimeError("every checkpoint is in use: call has_room first")
             evicted.append(victim.id)
             log.info("checkpoint %d of %d tokens evicted: the checkpoint pool is full", victim.id, len(victim.tokens))
-            extended = extends(tokens, victim.tokens) or any(
+            extended = (incoming_extends and extends(tokens, victim.tokens)) or any(
                 extends(other.tokens, victim.tokens) for other in self._by_id.values()
             )
             if before_evict is not None and not extended:

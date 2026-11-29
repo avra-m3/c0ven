@@ -346,6 +346,9 @@ class Scheduler:
                 entry = self.disk.longest_prefix(r.key, r.chain)
                 if entry is not None and entry.length <= have:
                     entry = None
+                if entry is not None and self.state.checkpoints.find(r.key[: entry.length]) is not None:
+                    r.waiting_for = -1  # the same checkpoint is on its way from the core
+                    continue
             producer = self._producer_for(r, entry.length if entry is not None else have)
             if producer is not None:
                 r.waiting_for = producer
@@ -355,9 +358,11 @@ class Scheduler:
             ahead = o.decode_lookahead + o.decode_batch
             if entry is not None:
                 loaded = self._read_back(entry, r.key[: entry.length], best, len(r.key) + min(ahead, r.left))
-                if loaded is None and (producer := self._producer_for(r, have)) is not None:
-                    r.waiting_for = producer
-                    continue
+                if loaded is None:
+                    best = self.state.checkpoints.longest_prefix(r.key)  # room-making may have evicted it
+                    if (producer := self._producer_for(r, len(best.tokens) if best else 0)) is not None:
+                        r.waiting_for = producer
+                        continue
             admission = self.state.plan_admission(r.key, r.left, ahead)
             self._flush_drops()
             if admission is None:
@@ -430,20 +435,22 @@ class Scheduler:
         `total_cells` fits; admission then restores it. None if the pools have no room or a file is refused."""
         assert self.disk is not None
         shared_blocks = len(keep.tokens) // BLOCK if keep is not None else 0
-        ck = self.state.take_pages_for(tokens, keep, total_cells, shared_blocks * BLOCK_PAGES)
-        self._flush_drops()  # an evicted checkpoint's id may be this one's, or room-making dropped one
-        if ck is None:
-            return None
-        if not self.disk.load(self.engine, entry, ck.id, ck.pages, shared_blocks):
-            self.state.discard(ck)
-            self._flush_drops()
-            return None
+        with self.disk.hold(entry):  # room-making writes evicted checkpoints, and the cap must leave this entry
+            ck = self.state.take_pages_for(tokens, keep, total_cells, shared_blocks * BLOCK_PAGES)
+            self._flush_drops()  # an evicted checkpoint's id may be this one's, or room-making dropped one
+            if ck is None:
+                return None
+            if not self.disk.load(self.engine, entry, ck.id, ck.pages, shared_blocks):
+                self.state.discard(ck)
+                self._flush_drops()
+                return None
         ck.ready = ck.on_disk = True
         return ck
 
     def write_ahead(self, limit: int = 1) -> int:
-        """Write up to `limit` checkpoints not on disk yet, used longest ago first, so that an eviction under load
-        finds them there and writes nothing. For idle time. Returns how many it wrote."""
+        """Write up to `limit` checkpoints not tried yet, used longest ago first, so that an eviction under load
+        finds them there and writes nothing. For idle time. They stay in memory, so they go first under the cap and
+        push out no entry only the disk holds (`DiskTier.save`). Returns how many it wrote."""
         if self.disk is None:
             return 0
         tried = saved = 0
@@ -453,13 +460,22 @@ class Scheduler:
             if ck.ready and not ck.on_disk and storable(ck.tokens):
                 ck.on_disk = True
                 tried += 1
-                if self.disk.save(self.engine, ck.id, ck.tokens, ck.pages):
+                if self.disk.save(self.engine, ck.id, ck.tokens, ck.pages, ahead=True):
                     saved += 1
         return saved
 
     def write_all(self) -> int:
-        """Write every checkpoint not on disk yet: before a sleep or an exit, which drop them all."""
-        return self.write_ahead(len(self.state.checkpoints))
+        """Put every checkpoint on disk, used longest ago first: before a sleep or an exit, which drop them all. A
+        checkpoint written ahead counts as used now; one whose write ahead failed, or whose entry the cap removed,
+        is written again. Returns how many it wrote."""
+        if self.disk is None:
+            return 0
+        before = self.disk.stats().saved
+        for ck in sorted(self.state.checkpoints, key=lambda c: c.used):
+            if ck.ready and storable(ck.tokens):
+                ck.on_disk = True
+                self.disk.save(self.engine, ck.id, ck.tokens, ck.pages)
+        return self.disk.stats().saved - before
 
     def _flush_drops(self) -> None:
         for checkpoint_id in self.state.drops:

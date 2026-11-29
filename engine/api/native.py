@@ -146,7 +146,7 @@ def load_library(path: Path | None = None) -> ctypes.CDLL:
         "engine_save_pages": ([_ctx, _p_u32, _u32, ctypes.c_char_p], ctypes.c_int),
         "engine_load_pages": ([_ctx, _p_u32, _u32, ctypes.c_char_p], ctypes.c_int),
         "engine_save_checkpoint": ([_ctx, _u32, ctypes.c_char_p], ctypes.c_int),
-        "engine_load_checkpoint": ([_ctx, _u32, ctypes.c_char_p], ctypes.c_int),
+        "engine_load_checkpoint": ([_ctx, _u32, ctypes.c_char_p, _u32], ctypes.c_int),
         "engine_read_timing": ([_ctx, ctypes.POINTER(abi.CTiming), _u32, _p_u32], ctypes.c_int),
         "engine_read_stats": ([_ctx, ctypes.POINTER(abi.CStats)], ctypes.c_int),
         "engine_read_slot_stats": ([_ctx, _u32, ctypes.POINTER(abi.CSlotStats)], ctypes.c_int),
@@ -218,7 +218,7 @@ class Core(Protocol):
     def save_pages(self, pages: Sequence[int], path: str) -> None: ...
     def load_pages(self, pages: Sequence[int], path: str) -> None: ...
     def save_checkpoint(self, checkpoint_id: int, path: str) -> None: ...
-    def load_checkpoint(self, checkpoint_id: int, path: str) -> None: ...
+    def load_checkpoint(self, checkpoint_id: int, path: str, tokens: int) -> None: ...
     def read_timing(self, cap: int) -> list[abi.CTiming]: ...
     def read_stats(self) -> abi.CStats: ...
     def slot_stats(self, slot: int) -> abi.CSlotStats:
@@ -313,8 +313,10 @@ class CtypesCore:
     def save_checkpoint(self, checkpoint_id: int, path: str) -> None:
         self._check(self._lib.engine_save_checkpoint(self._ctx, checkpoint_id, path.encode()), "save_checkpoint")
 
-    def load_checkpoint(self, checkpoint_id: int, path: str) -> None:
-        self._check(self._lib.engine_load_checkpoint(self._ctx, checkpoint_id, path.encode()), "load_checkpoint")
+    def load_checkpoint(self, checkpoint_id: int, path: str, tokens: int) -> None:
+        self._check(
+            self._lib.engine_load_checkpoint(self._ctx, checkpoint_id, path.encode(), tokens), "load_checkpoint"
+        )
 
     def read_timing(self, cap: int) -> list[abi.CTiming]:
         n = _u32()
@@ -606,7 +608,7 @@ class NativeEngine:
 
     def load_checkpoint(self, checkpoint_id: int, path: Path, tokens: int) -> None:
         self._checkpoint_len.pop(checkpoint_id, None)
-        self._core.load_checkpoint(checkpoint_id, str(path))
+        self._core.load_checkpoint(checkpoint_id, str(path), tokens)
         self._checkpoint_len[checkpoint_id] = tokens
 
     def poll(self, max_events: int = 256) -> list[Event]:

@@ -1929,7 +1929,8 @@ engine_status engine_load_pages(engine_ctx *e, const uint32_t *pages, uint32_t n
     PageFileHead head{};
     f.get(&head, sizeof head);
     if (head.magic != kPageMagic || head.abi != ENGINE_API_VERSION || head.cards != C || head.page_bytes != pb ||
-        head.max_ctx != e->info.max_ctx || head.n != n || head.group == 0) {
+        head.max_ctx != e->info.max_ctx || head.n != n || head.group == 0 ||
+        head.group > std::max<uint64_t>(1, kGroupBytes / pb)) {
       e->error = std::string(path) + ": a page file of another layout, context or count";
       return ENGINE_BAD_ARGUMENT;
     }
@@ -1994,8 +1995,8 @@ engine_status engine_save_checkpoint(engine_ctx *e, uint32_t id, const char *pat
   return ENGINE_ERROR;
 }
 
-engine_status engine_load_checkpoint(engine_ctx *e, uint32_t id, const char *path) {
-  if (!e || !path) return ENGINE_BAD_ARGUMENT;
+engine_status engine_load_checkpoint(engine_ctx *e, uint32_t id, const char *path, uint32_t ntokens) {
+  if (!e || !path || ntokens == 0) return ENGINE_BAD_ARGUMENT;
   std::unique_lock<std::mutex> lk(e->mu);
   if (id >= e->checkpoints.size()) return ENGINE_BAD_ARGUMENT;
   if (e->sleeping()) return ENGINE_ERROR;
@@ -2020,8 +2021,8 @@ engine_status engine_load_checkpoint(engine_ctx *e, uint32_t id, const char *pat
     CheckpointFileHead head{};
     f.get(&head, sizeof head);
     if (head.magic != kCheckpointMagic || head.abi != ENGINE_API_VERSION || head.cards != cards ||
-        head.state_bytes != bytes || head.max_ctx != max_ctx || head.ntokens == 0 || head.ntokens > max_ctx) {
-      error = std::string(path) + ": a checkpoint file of another layout or context";
+        head.state_bytes != bytes || head.max_ctx != max_ctx || head.ntokens != ntokens || ntokens > max_ctx) {
+      error = std::string(path) + ": a checkpoint file of another layout, context or count";
       status = ENGINE_BAD_ARGUMENT;
     } else {
       tokens.assign(head.ntokens, 0);

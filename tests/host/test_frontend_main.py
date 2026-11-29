@@ -87,5 +87,6 @@ def test_kv_disk_flags_reach_the_engine_and_reject_non_positive_cap(tmp_path: Pa
     assert argv[argv.index("--kv-disk-gib") + 1] == "12.5"
     with pytest.raises(SystemExit):
         parse_args(["--kv-disk-gib", "0"])
-    with pytest.raises(SystemExit):
-        parse_args(["--kv-disk-gib", "-1"])
+    for bad in ("-1", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            parse_args(["--kv-disk-gib", bad])

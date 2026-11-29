@@ -378,9 +378,10 @@ ENGINE_API engine_status engine_load_pages(engine_ctx *e, const uint32_t *pages,
 /* Writes checkpoint id, which must hold a state and no image, to the file at path: its fixed state and its tokens. */
 ENGINE_API engine_status engine_save_checkpoint(engine_ctx *e, uint32_t id, const char *path);
 
-/* Reads a file engine_save_checkpoint wrote into checkpoint id. It then holds that state and those tokens, as if
- * engine_checkpoint had taken it; the caller keeps the KV pages of its positions (engine_load_pages). */
-ENGINE_API engine_status engine_load_checkpoint(engine_ctx *e, uint32_t id, const char *path);
+/* Reads a file engine_save_checkpoint wrote, of ntokens tokens, into checkpoint id. It then holds that state and those
+ * tokens, as if engine_checkpoint had taken it; the caller keeps the KV pages of its positions (engine_load_pages). A
+ * file of another count fails as one of another layout. */
+ENGINE_API engine_status engine_load_checkpoint(engine_ctx *e, uint32_t id, const char *path, uint32_t ntokens);
 
 /* Moves up to cap timing records into buf, oldest first; *n receives how many. A full ring drops the oldest. */
 ENGINE_API engine_status engine_read_timing(engine_ctx *e, engine_timing *buf, uint32_t cap, uint32_t *n);

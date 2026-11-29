@@ -281,7 +281,7 @@ class Model {
   // The disk tier (engine_save_pages): kv_page_bytes is what one page holds on all the cards together. kv_back backs
   // pages [0, pages) in the pool without changing the streamed resident ring. read_pages copies whole pages into dst,
   // n * kv_page_bytes() bytes of host memory every card reaches (alloc_pinned), in an order write_pages reads back from
-  // src for pages of the same classes (p % cards); write_pages backs the pages first. Between steps.
+  // src for pages of the same classes (p % cards), once the caller has backed them (kv_back). Between steps.
   virtual void kv_back(uint32_t pages) { (void)pages; }
   virtual uint64_t kv_page_bytes() const = 0;
   virtual void read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) = 0;

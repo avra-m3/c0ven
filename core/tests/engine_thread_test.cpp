@@ -373,6 +373,14 @@ void test_disk_files_check_context() {
     EXPECT(engine_save_checkpoint(e, 0, ck_file.c_str()) == ENGINE_OK, "save ck: %s", engine_last_error(e));
     engine_close(e);
   }
+  // The checkpoint file's count, after magic, abi, cards, state bytes and max_ctx (CheckpointFileHead).
+  uint32_t ntokens = 0;
+  {
+    std::FILE *f = std::fopen(ck_file.c_str(), "rb");
+    EXPECT(f && std::fseek(f, 28, SEEK_SET) == 0 && std::fread(&ntokens, 4, 1, f) == 1 && ntokens > 0,
+           "checkpoint file head");
+    if (f) std::fclose(f);
+  }
   {
     engine_ctx *e = open_test_engine(1, 64, 1);
     const uint32_t dst[2] = {2, 3};
@@ -380,14 +388,17 @@ void test_disk_files_check_context() {
     EXPECT(fake->backed == 4, "kv_back saw top 4, got %u", fake->backed);
     EXPECT(fake->page_data[2] == std::vector<uint8_t>(8, 1) && fake->page_data[3] == std::vector<uint8_t>(8, 2),
            "loaded page bytes differ");
-    EXPECT(engine_load_checkpoint(e, 0, ck_file.c_str()) == ENGINE_OK, "load ck: %s", engine_last_error(e));
+    EXPECT(engine_load_checkpoint(e, 0, ck_file.c_str(), ntokens + 1) == ENGINE_BAD_ARGUMENT,
+           "checkpoint file of another count");
+    EXPECT(engine_load_checkpoint(e, 0, ck_file.c_str(), ntokens) == ENGINE_OK, "load ck: %s", engine_last_error(e));
     engine_close(e);
   }
   {
     engine_ctx *e = open_test_engine(1, 128, 1);
     const uint32_t dst[2] = {2, 3};
     EXPECT(engine_load_pages(e, dst, 2, pages_file.c_str()) == ENGINE_BAD_ARGUMENT, "page file of another context");
-    EXPECT(engine_load_checkpoint(e, 0, ck_file.c_str()) == ENGINE_BAD_ARGUMENT, "checkpoint file of another context");
+    EXPECT(engine_load_checkpoint(e, 0, ck_file.c_str(), ntokens) == ENGINE_BAD_ARGUMENT,
+           "checkpoint file of another context");
     engine_close(e);
   }
   ::unlink(pages_file.c_str());

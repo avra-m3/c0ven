@@ -352,10 +352,11 @@ int main(int argc, char **argv) {
     CHECK(engine_load_pages(e, dst, 8, pages_file) == ENGINE_BAD_ARGUMENT, "a page file of another count");
     CHECK(info.cards == 1 || engine_load_pages(e, wrong, 9, pages_file) == ENGINE_BAD_ARGUMENT,
           "pages of the other card");
-    CHECK(engine_load_checkpoint(e, 1, pages_file) == ENGINE_BAD_ARGUMENT, "a page file is no checkpoint file");
+    CHECK(engine_load_checkpoint(e, 1, pages_file, np - 1) == ENGINE_BAD_ARGUMENT, "a page file is no checkpoint file");
+    CHECK(engine_load_checkpoint(e, 1, ck_file, np) == ENGINE_BAD_ARGUMENT, "a checkpoint file of another count");
     CHECK(engine_release(e, 0) == ENGINE_OK && engine_release(e, 1) == ENGINE_OK, "release both");
     CHECK(engine_load_pages(e, dst, 9, pages_file) == ENGINE_OK, "load pages: %s", engine_last_error(e));
-    CHECK(engine_load_checkpoint(e, 1, ck_file) == ENGINE_OK, "load checkpoint: %s", engine_last_error(e));
+    CHECK(engine_load_checkpoint(e, 1, ck_file, np - 1) == ENGINE_OK, "load checkpoint: %s", engine_last_error(e));
     CHECK(engine_admit(e, 1, &s, prompt, np) == ENGINE_OK, "admit slot 1");
     CHECK(engine_restore(e, 1, 1) == ENGINE_OK, "restore from the file: %s", engine_last_error(e));
     engine_page_change c[9];

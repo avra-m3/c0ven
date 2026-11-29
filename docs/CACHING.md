@@ -197,7 +197,9 @@ starts with it reads it back from there instead of reading its conversation agai
 needs its room, when the count of checkpoints is full and no longer checkpoint of that conversation stays in memory,
 and before a sleep or an exit. While no request runs, the server also writes the checkpoints not yet on disk, one at
 a time, so that a drop under load usually finds its checkpoint written already
-([ADR-0083](adr/0083-checkpoints-go-to-disk-instead-of-being-dropped.md)).
+([ADR-0083](adr/0083-checkpoints-go-to-disk-instead-of-being-dropped.md)). Those copies go first when the folder is
+full, since their checkpoints are still in memory, and none is written when it would push out a checkpoint that is
+only on disk.
 
 A checkpoint on disk is its running state, 118 MB, and its part of the token cache, 16,224 bytes a token, in files.
 The token cache's part is cut into blocks of 1,024 tokens, each named by the tokens up to its end, so the checkpoints
@@ -214,7 +216,8 @@ running state cannot be wound back, so a checkpoint on disk serves only a prompt
 memory. Checkpoints shorter than 1,024 tokens, and those with an image before their end, stay off disk.
 
 The folder keeps its checkpoints across restarts of the server, for the same model file, version, number of cards and
-`--context`. It holds `--kv-disk-gib` GiB at most, 64 by default, and the checkpoints used longest ago go first. One
+`--context`. It holds `--kv-disk-gib` GiB at most, 64 by default, and the checkpoints used longest ago go first, at
+a write and when the server starts. One
 server uses a folder at a time. The STATS line counts what it holds and its writes and reads (`kv_disk_*`).
 
 A write or a read holds the cards while it runs: a drop under load whose checkpoint is not on disk yet waits for its

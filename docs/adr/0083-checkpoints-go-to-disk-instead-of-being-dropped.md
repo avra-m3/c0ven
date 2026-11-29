@@ -39,10 +39,13 @@ reads they save, or the KV's bytes per token change enough to move the shortest 
    any whole blocks already held by an in-memory checkpoint, and makes room for the whole request; the admission
    restores it as any checkpoint.
 4. While no request runs, the server writes one checkpoint not yet on disk at a time, used longest ago first, so
-   an eviction under load finds it there and writes nothing.
-5. The folder holds `--kv-disk-gib` GiB at most, 64 by default; the entries used longest ago go first. A file is
-   written under a temporary name and renamed, and kept only once it is on the drive. The tier's files bypass the
-   page cache.
+   an eviction under load finds it there and writes nothing. Such a checkpoint is still in memory, so its entry
+   counts as used before every other until the checkpoint is evicted, and it is not written when the folder has no
+   room for it without removing another entry.
+5. The folder holds `--kv-disk-gib` GiB at most, 64 by default; the entries used longest ago go first, never the
+   one being read back. A file is written under a temporary name, synced, and renamed, and the folder is synced
+   after. The tier's writes go through the page cache and are dropped from it once on the drive, and its reads are
+   dropped once read.
 6. Checkpoints shorter than 1,024 tokens, and those with an image in their prefix, stay off disk.
 7. Entries outlive the process. They sit in a subfolder named by the model file, the engine's version, the number of
    cards and `--context`, and each file starts with the layout and `--context` it was written for; the core refuses a
@@ -64,8 +67,8 @@ conversation's checkpoints are taken during its turn and dropped during a later 
   in place of 2 (*estimate*).
 - **Pages to disk one at a time, as they go stale.** A page alone is of no use: the running state at a
   checkpoint's position is needed to go on from it, so a checkpoint is the unit that goes and comes back.
-- **Writes through the page cache.** Faster to return, but gigabytes of written pages would compete with the arena
-  and the n-gram table for the host's memory.
+- **Leaving the files in the page cache.** Faster to return and to read again, but gigabytes of cached pages would
+  compete with the arena and the n-gram table for the host's memory.
 - **Writes on a thread of their own.** The pages' bytes come off the cards through the copy lists, which only one
   thread may use ([ADR-0077](0077-one-thread-uses-the-cards.md)).
 

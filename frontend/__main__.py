@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import logging
+import math
 import socket
 import sys
 import tempfile
@@ -89,8 +90,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="seconds between JSON log lines of the /metrics counters, which also logs each request's record; 0: none",
     )
     args = p.parse_args(argv)
-    if args.kv_disk_gib <= 0:
-        p.error("--kv-disk-gib must be positive")
+    if not (math.isfinite(args.kv_disk_gib) and args.kv_disk_gib > 0):
+        p.error("--kv-disk-gib must be a positive number")
     return args
 
 

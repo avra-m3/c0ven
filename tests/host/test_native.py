@@ -290,10 +290,10 @@ class FakeCore:
     def save_checkpoint(self, checkpoint_id: int, path: str) -> None:
         Path(path).write_text(json.dumps({"max_ctx": self.max_ctx, "tokens": self.checkpoints[checkpoint_id]}))
 
-    def load_checkpoint(self, checkpoint_id: int, path: str) -> None:
+    def load_checkpoint(self, checkpoint_id: int, path: str, tokens: int) -> None:
         saved = json.loads(Path(path).read_text())
-        if saved["max_ctx"] != self.max_ctx:
-            raise EngineError(ErrorCode.INVALID_ARGUMENT, f"{path}: a checkpoint file of another context")
+        if saved["max_ctx"] != self.max_ctx or len(saved["tokens"]) != tokens:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, f"{path}: a checkpoint file of another context or count")
         self.checkpoints[checkpoint_id] = saved["tokens"]
 
     def read_timing(self, cap: int) -> list[abi.CTiming]:

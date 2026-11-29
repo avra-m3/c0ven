@@ -171,14 +171,10 @@ void Model::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
 }
 
 void Model::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
-  uint32_t top = 0;
-  for (uint32_t i = 0; i < n; i++) {
+  for (uint32_t i = 0; i < n; i++)
     if (pages[i] >= kv_pages_) throw std::runtime_error("page " + std::to_string(pages[i]) + " out of the pool");
-    top = std::max(top, pages[i] + 1);
-  }
   if (n == 0) return;
   wait_commit();
-  kv_back(top);
   if (kv_res_) std::fill(kvs_to_.begin(), kvs_to_.end(), 0);  // the pages lose their resident copies
   static_assert(KV_NO_PAGE == 0xffffffffu);
   const uint8_t none = 0xff;

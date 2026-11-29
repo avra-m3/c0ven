@@ -656,5 +656,6 @@ def test_disk_identity_depends_on_context_and_first_shard(tmp_path: Path):
 
     with pytest.raises(SystemExit):
         parse_args(["--arch", "qwen4exp", "--kv-disk-gib", "0"])
-    with pytest.raises(SystemExit):
-        parse_args(["--arch", "qwen4exp", "--kv-disk-gib", "-2"])
+    for bad in ("-2", "nan", "inf"):
+        with pytest.raises(SystemExit):
+            parse_args(["--arch", "qwen4exp", "--kv-disk-gib", bad])

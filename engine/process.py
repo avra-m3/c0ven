@@ -18,6 +18,7 @@ import hashlib
 import importlib
 import json
 import logging
+import math
 import os
 import queue
 import resource
@@ -293,8 +294,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("the native backend needs --model")
     if args.model is None and args.arch is None:
         p.error("give --model or --arch")
-    if args.kv_disk_gib <= 0:
-        p.error("--kv-disk-gib must be positive")
+    if not (math.isfinite(args.kv_disk_gib) and args.kv_disk_gib > 0):
+        p.error("--kv-disk-gib must be a positive number")
     return args
 
 
@@ -501,7 +502,7 @@ def serve(
                 except queue.Empty:
                     command = None
             if quit_now:
-                if state is State.AWAKE:
+                if state is not State.ASLEEP:  # draining for a sleep, the cards are still up
                     write_all(scheduler)
                 break
             if state is State.DRAINING:

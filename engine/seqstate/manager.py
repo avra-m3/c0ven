@@ -250,7 +250,8 @@ class SeqState:
             self.pool.incref(page)
         fresh = tuple(self.pool.take(logical) for logical in range(shared, n))
         pages = (*prefix, *fresh)
-        ck, evicted = self.checkpoints.add(tokens, pages, False, self.spill)
+        # It is filled only after this, and the read can fail: an evicted `keep` it extends still goes to `spill`.
+        ck, evicted = self.checkpoints.add(tokens, pages, False, self.spill, incoming_extends=False)
         for page in pages:  # the checkpoint holds its own reference
             self.pool.decref(page)
         self.drops.extend(evicted)

@@ -22,7 +22,7 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -61,10 +61,25 @@ def _sync_written(data_files: Sequence[Path], record_file: Path) -> None:
         os.close(fd)
 
 
+def _sync_dir(path: Path) -> None:
+    """Make the renames into the folder durable."""
+    if sys.platform != "linux":
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def chain_of(tokens: Sequence[int], blocks: int | None = None) -> Chain:
-    """The hashes of the first `blocks` whole blocks of `tokens`, all of them by default."""
+    """The hashes of the first `blocks` whole blocks of `tokens`, all of them by default, and none from the block
+    holding the first image token (negative in a prefix key) on: no entry holds an image."""
     n = len(tokens) // BLOCK if blocks is None else min(blocks, len(tokens) // BLOCK)
-    ids = np.asarray(tokens[: n * BLOCK], dtype=np.int64).astype("<i4")
+    wide = np.asarray(tokens[: n * BLOCK], dtype=np.int64)
+    if (images := np.flatnonzero(wide < 0)).size:
+        n = int(images[0]) // BLOCK
+    ids = wide[: n * BLOCK].astype("<i4")
     out: Chain = []
     h = b""
     for b in range(n):
@@ -122,7 +137,10 @@ class DiskTier:
         """Entries using each block file."""
         self._saved = self._loaded = self._evicted = 0
         self._save_s = self._load_s = 0.0
+        self.held: str | None = None
+        """An entry being read back, which the cap does not remove (`hold`)."""
         self._scan()
+        self._fit()
 
     # Files.
 
@@ -193,9 +211,13 @@ class DiskTier:
             self._entries[name] = entry
             for h in blocks:
                 self._refs[h] = self._refs.get(h, 0) + 1
-        used = {f"b-{h.hex()}.kv" for h in self._refs}
+        expected = {self._block(h).name for h in self._refs}
+        for name, entry in self._entries.items():
+            expected |= {self._state(name).name, self._record(name).name}
+            if entry.tail_pages:
+                expected.add(self._tail(name).name)
         for f in self.dir.iterdir():
-            if f.name.endswith(".tmp") or not (f.name in used or f.stem.removeprefix("c-") in self._entries):
+            if f.is_file() and f.name not in expected:
                 f.unlink(missing_ok=True)
         self._blocks = {h: b for h, b in self._blocks.items() if h in self._refs}
         if self._entries:
@@ -233,23 +255,54 @@ class DiskTier:
                 best = e
         return best
 
-    def touch(self, entry: Entry) -> None:
-        entry.used = time.time()
+    def touch(self, entry: Entry, used: float | None = None) -> None:
+        entry.used = time.time() if used is None else used
         with contextlib.suppress(OSError):
-            os.utime(self._record(entry.name))
+            os.utime(self._record(entry.name), (entry.used, entry.used))
+
+    @contextlib.contextmanager
+    def hold(self, entry: Entry) -> Generator[None]:
+        """Keep `entry` from the cap while it is read back: making room for it may write other checkpoints."""
+        self.held = entry.name
+        try:
+            yield
+        finally:
+            self.held = None
+
+    def _estimate(self, tokens: tuple[int, ...]) -> int:
+        """The bytes a save of `tokens` would add, from the files already there; 0 when there are none."""
+        if not self._entries:
+            return 0
+        block = max(self._blocks.values(), default=0)
+        new = sum(h not in self._blocks for h in chain_of(tokens))
+        return new * block + min(e.bytes for e in self._entries.values())
 
     # Writes and reads.
 
-    def save(self, engine: Engine, checkpoint_id: int, tokens: tuple[int, ...], pages: Sequence[int]) -> bool:
+    def save(
+        self,
+        engine: Engine,
+        checkpoint_id: int,
+        tokens: tuple[int, ...],
+        pages: Sequence[int],
+        ahead: bool = False,
+    ) -> bool:
         """Write a checkpoint the core has answered, of `tokens` and holding `pages` (logical order), unless its
         entry is there already or it cannot go to disk. Then entries used longest ago go until the folder is within
-        its cap. False if it is not on disk after."""
+        its cap. False if it is not on disk after.
+
+        With `ahead`, the checkpoint stays in memory: its entry counts as used before every other, so the cap
+        removes it first and never an entry only the disk holds for it, and it is not written when the folder has
+        no room without removing one. A later save without `ahead`, at its eviction, makes it the newest."""
         if not storable(tokens):
             return False
         name = entry_name(tokens)
         if (existing := self._entries.get(name)) is not None:
-            self.touch(existing)
+            if not ahead:
+                self.touch(existing)
             return True
+        if ahead and self.total + self._estimate(tokens) > self.cap:
+            return False
         t0 = time.monotonic()
         chain = chain_of(tokens)
         nb = len(chain)
@@ -290,6 +343,7 @@ class DiskTier:
                     written.append(final)
                     self._blocks[h] = final.stat().st_size
             json_tmp.replace(self._record(name))
+            _sync_dir(self.dir)
         except (EngineError, OSError) as exc:
             log.warning("disk tier: checkpoint of %d tokens not written: %s", len(tokens), exc)
             json_tmp.unlink(missing_ok=True)
@@ -303,6 +357,8 @@ class DiskTier:
         files = [self._state(name), self._record(name)] + ([self._tail(name)] if tail_pages else [])
         entry = Entry(name, len(tokens), tuple(chain), tuple(tokens[nb * BLOCK :]), tail_pages, 0, time.time())
         entry.bytes = sum(f.stat().st_size for f in files)
+        if ahead:
+            self.touch(entry, min((e.used for e in self._entries.values()), default=entry.used) - 1.0)
         self._entries[name] = entry
         for h in chain:
             self._refs[h] = self._refs.get(h, 0) + 1
@@ -315,7 +371,7 @@ class DiskTier:
             len(written),
             nb,
         )
-        self._fit(keep=name)
+        self._fit(keep=None if ahead else name)
         return name in self._entries
 
     def load(
@@ -328,7 +384,9 @@ class DiskTier:
     ) -> bool:
         """Read an entry into a checkpoint and its pages (logical order, as many as its positions take), skipping
         its first `shared_blocks` blocks when already in memory. False, with the entry removed, if a file is missing
-        or refused."""
+        or refused, or the entry is gone already."""
+        if self._entries.get(entry.name) is not entry:
+            return False
         t0 = time.monotonic()
         nb = len(entry.blocks)
         slices: list[tuple[Sequence[int], Path]] = [
@@ -358,7 +416,9 @@ class DiskTier:
         return True
 
     def remove(self, entry: Entry) -> None:
-        self._entries.pop(entry.name, None)
+        if self._entries.get(entry.name) is not entry:
+            return
+        del self._entries[entry.name]
         self._unlink_entry(entry.name)
         for h in entry.blocks:
             self._refs[h] -= 1
@@ -367,10 +427,14 @@ class DiskTier:
                 self._blocks.pop(h, None)
                 self._block(h).unlink(missing_ok=True)
 
-    def _fit(self, keep: str) -> None:
-        """Remove the entries used longest ago until the folder is within its cap; `keep` last of all."""
-        while self.total > self.cap and self._entries:
-            victim = min(self._entries.values(), key=lambda e: (e.name == keep, e.used))
+    def _fit(self, keep: str | None = None) -> None:
+        """Remove the entries used longest ago until the folder is within its cap; `keep` last of all, and never
+        the entry `hold` holds."""
+        while self.total > self.cap:
+            candidates = [e for e in self._entries.values() if e.name != self.held]
+            if not candidates:
+                break
+            victim = min(candidates, key=lambda e: (e.name == keep, e.used))
             log.info("disk tier: checkpoint of %d tokens removed: the folder is over its cap", victim.length)
             self.remove(victim)
             self._evicted += 1
