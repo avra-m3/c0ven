@@ -5,13 +5,14 @@
 #include "step.h"
 
 // Commits accepted window rows from src (rows src_stride apart) into each slot's ring state[slot][pos % hist_len].
+// Only the last min(run->n, hist_len) rows of each run survive in the ring.
 static inline void ring_commit_channel(__global const float *src, ulong src_stride, __global float *state,
                                        ulong slot_stride, uint total_ch, uint ch_off, uint ch, uint hist_len,
                                        __global const CommitPlan *cp) {
   for (uint k = 0; k < cp->nruns; k++) {
     __global const CommitRun *run = cp->runs + k;
     __global float *st = state + (ulong)run->slot * slot_stride + ch_off;
-    for (uint r = 0; r < run->n; r++)
+    for (uint r = run->n > hist_len ? run->n - hist_len : 0u; r < run->n; r++)
       st[((run->pos0 + r) % hist_len) * total_ch + ch] = src[(ulong)(run->row0 + r) * src_stride + ch];
   }
 }

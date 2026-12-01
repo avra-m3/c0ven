@@ -64,29 +64,33 @@ static inline void moe_prompt_fill(__global const int *ids, uint n_assign, __glo
 }
 
 // Scatters row t of x16 (embd fp16, a multiple of 128) into xg at inv[t * n_used + k] using 256-byte block moves.
+// Preloads up to SG_SIZE destination indices per sub-group in one coalesced read before issuing the block-store burst.
 // With sigma nonzero, swaps the middle two of every 4 lanes to match quant_pairs_sigma.
 static inline void moe_prompt_scatter_row(__global const half *x16, __global const uint *inv, uint t, uint embd,
                                           uint n_used, uint sigma, __global half *xg) {
   const uint lane = sg_lane(), at = 128u * sg_id();
   ushort8 v = sg_read_us8((__global const ushort *)(x16 + (ulong)t * embd) + at);
   if (sigma) v = sg_shuffle_us8(v, (lane & ~3u) | ((lane & 1u) << 1) | ((lane >> 1) & 1u));
-  for (uint k = 0; k < n_used; k++) {
-    const uint row = inv[(ulong)t * n_used + k];
-    sg_write_us8((__global ushort *)(xg + (ulong)row * embd) + at, v);
+  for (uint k0 = 0; k0 < n_used; k0 += SG_SIZE) {
+    const uint k_end = min(n_used - k0, (uint)SG_SIZE);
+    const uint r_lane = lane < k_end ? inv[t * n_used + k0 + lane] : 0u;
+    for (uint k = 0; k < k_end; k++) {
+      const uint row = sub_group_broadcast(r_lane, k);
+      sg_write_us8((__global ushort *)(xg + (ulong)row * embd) + at, v);
+    }
   }
 }
 
-// Sums two consecutive fp16 elements (i, i + 1) of row t's routed expert outputs in rank order.
+// Sums two consecutive fp16 elements (i, i + 1, i even) of row t's routed expert outputs in rank order.
 static inline float2 moe_prompt_combine_pair(__global const half *y, __global const uint *inv, __global const float *w,
                                              uint t, uint i, uint embd, uint n_used) {
-  float a0 = 0.0f, a1 = 0.0f;
+  float2 a = (float2)0.0f;
   for (uint k = 0; k < n_used; k++) {
-    const float wk = w[(ulong)t * n_used + k];
-    const ulong at = (ulong)inv[(ulong)t * n_used + k] * embd + i;
-    a0 += wk * vload_half(at, y);
-    a1 += wk * vload_half(at + 1u, y);
+    const float wk = w[t * n_used + k];
+    const ulong at = (ulong)inv[t * n_used + k] * embd + i;
+    a += wk * vload_half2(0, y + at);
   }
-  return (float2)(a0, a1);
+  return a;
 }
 
 #endif

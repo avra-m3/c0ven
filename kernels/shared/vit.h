@@ -12,9 +12,35 @@ static inline uint2 vit_patch_rc(uint n, uint gw) {
 }
 
 // Single-sub-group LayerNorm of one row of D floats: writes bf16 to out_bf16 and/or f32 to out_f32 when non-null.
+// When VIT_D is defined and matches D, holds the row in registers to avoid two redundant global load passes.
 static inline void vit_norm_row(__global const float *xr, uint D, float eps, __global const float *g,
                                 __global const float *b, __global ushort *out_bf16, __global float *out_f32) {
   const uint lane = sg_lane();
+#if defined(VIT_D) && (VIT_D % SG_SIZE == 0)
+  if (D == VIT_D) {
+    float xv[VIT_D / SG_SIZE];
+    float s = 0.0f;
+    for (uint k = 0; k < VIT_D / SG_SIZE; k++) {
+      const float x = xr[k * SG_SIZE + lane];
+      xv[k] = x;
+      s += x;
+    }
+    const float mean = sg_sum(s) / (float)VIT_D;
+    float v = 0.0f;
+    for (uint k = 0; k < VIT_D / SG_SIZE; k++) {
+      const float d = xv[k] - mean;
+      v += d * d;
+    }
+    const float inv = 1.0f / sqrt(sg_sum(v) / (float)VIT_D + eps);
+    for (uint k = 0; k < VIT_D / SG_SIZE; k++) {
+      const uint i = k * SG_SIZE + lane;
+      const float y = (xv[k] - mean) * inv * g[i] + b[i];
+      if (out_bf16) out_bf16[i] = f32_to_bf16(y);
+      if (out_f32) out_f32[i] = y;
+    }
+    return;
+  }
+#endif
   float s = 0.0f;
   for (uint i = lane; i < D; i += SG_SIZE) s += xr[i];
   const float mean = sg_sum(s) / (float)D;
@@ -31,7 +57,7 @@ static inline void vit_norm_row(__global const float *xr, uint D, float eps, __g
   }
 }
 
-#if defined(VIT_D) && defined(VIT_H) && defined(VIT_HD) && defined(VIT_HDP)
+#if defined(VIT_ATTN) && defined(VIT_D) && defined(VIT_H) && defined(VIT_HD) && defined(VIT_HDP)
 #if VIT_HDP % 16 != 0
 #error "VIT_HDP must be a multiple of 16"
 #endif

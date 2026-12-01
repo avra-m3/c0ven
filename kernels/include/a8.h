@@ -17,7 +17,8 @@ static inline void a8_store(float2 v, __global uchar *a, uint K, uint u) {
   if (lane == 0) ((__global float *)(a + K))[u] = d;
 }
 
-// Unit u of a row at a from block-loaded values: lane l holds values l and 16 + l. a + 32 u must be 16-byte aligned.
+// Unit u of a row at a from block-loaded values: lane l holds values l and 16 + l. a + 32 u must be 16-byte aligned
+// (for packed rows of A8_BYTES(K), K a multiple of 128). Avoids SLM staging when values are already block-loaded.
 static inline void a8_store_block(float2 v, __global uchar *a, uint K, uint u) {
   const float amax = sub_group_reduce_max(fmax(fabs(v.x), fabs(v.y)));
   const float d = amax / 127.0f;

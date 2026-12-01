@@ -14,8 +14,14 @@
 #endif
 
 #define RT_PER (RT_EXPERTS / RT_SG)
-#define RT_CAND (2 * RT_SG)       // candidates rt_top ranks in registers
-#define RT_SLM (RT_CAND + RT_SG)  // rt_top's local memory: candidates plus one spare entry per lane
+#if RT_PER > 32
+#error "RT_PER must fit in the 32-bit candidate mask"
+#endif
+#if RT_USED > RT_SG
+#error "RT_USED must not exceed the sub-group size"
+#endif
+#define RT_CAND (2 * RT_SG)  // candidates rt_top ranks in registers
+#define RT_SLM RT_CAND       // rt_top's local memory per routing sub-group
 
 static inline float rt_value(uint key) { return topk_value(key); }
 
@@ -61,11 +67,12 @@ static inline uint2 rt_top(const uint key[RT_PER], __local uint2 *cand) {
   for (uint j = 0; j < RT_PER; j++) mask |= (uint)(key[j] >= t) << j;
   const uint nc = popcount(mask), n = sub_group_reduce_add(nc);
   if (n <= RT_CAND) {
-    // Every key goes to its candidate slot in lane/j order, or to the lane's spare entry without branches.
-    const uint base = sub_group_scan_exclusive_add(nc);
-    for (uint j = 0; j < RT_PER; j++)
-      cand[(mask >> j) & 1 ? base + popcount(mask & ((1u << j) - 1)) : RT_CAND + lane] =
-          (uint2)(key[j], lane + RT_SG * j);
+    // Predicated SLM writes let hardware skip the send whenever no lane has a candidate at j.
+    uint pos = sub_group_scan_exclusive_add(nc);
+#pragma unroll
+    for (uint j = 0; j < RT_PER; j++) {
+      if ((mask >> j) & 1u) cand[pos++] = (uint2)(key[j], lane + RT_SG * j);
+    }
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);
     const uint2 c0 = lane < n ? cand[lane] : (uint2)(0, RT_EXPERTS);
     const uint2 c1 = lane + RT_SG < n ? cand[lane + RT_SG] : (uint2)(0, RT_EXPERTS);

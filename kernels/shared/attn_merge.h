@@ -9,14 +9,14 @@
 static inline float attn_merge_splits(__global const float *pt, uint ns, uint part_stride, uint head_d, uint d,
                                       float sink, bool has_sink, bool guard_empty) {
   float mx = has_sink ? sink : -INFINITY;
-  for (uint s = 0; s < ns; s++) mx = fmax(mx, pt[(ulong)s * part_stride + head_d]);
+  for (uint s = 0; s < ns; s++) mx = fmax(mx, pt[s * part_stride + head_d]);
   float acc = 0.0f;
   float sum = has_sink ? exp(sink - mx) : 0.0f;
   for (uint s = 0; s < ns; s++) {
-    const float ms = pt[(ulong)s * part_stride + head_d];
+    const float ms = pt[s * part_stride + head_d];
     const float f = (guard_empty && ms == -INFINITY) ? 0.0f : exp(ms - mx);
-    acc += f * pt[(ulong)s * part_stride + d];
-    sum += f * pt[(ulong)s * part_stride + head_d + 1u];
+    acc += f * pt[s * part_stride + d];
+    sum += f * pt[s * part_stride + head_d + 1u];
   }
   return acc / sum;
 }

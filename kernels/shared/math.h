@@ -35,8 +35,9 @@ static inline float wg_max(float v, __local float *red) {
 
 // Total of nsg sub-group posts already written into red before a barrier, summed across lanes in fixed order.
 static inline float posted_sum(__local const float *red, uint nsg) {
+  const uint sgs = get_sub_group_size();
   float t = 0.0f;
-  for (uint i = sg_lane(); i < nsg; i += SG_SIZE) t += red[i];
+  for (uint i = sg_lane(); i < nsg; i += sgs) t += red[i];
   return sg_sum(t);
 }
 

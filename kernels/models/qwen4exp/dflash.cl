@@ -141,7 +141,7 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
     return;
   }
   const uint c = g - nq;
-  const ulong cell = ((ulong)plan->rows[r].slot * DF_RING + pos % DF_RING) * nkv + c;
+  const ulong cell = kv_ring_cell(plan->rows[r].slot, DF_RING, pos) * nkv + c;
   rk[cell * DF_D + d] = y;
   rv[cell * DF_D + d] = V[(ulong)r * ld + c * DF_D + d];
 }

@@ -850,11 +850,11 @@ __kernel void moe_combine(__global const float *y, __global const float *w, __gl
 // The step's cached experts grouped (MoeGroup, kernels/shared/moe_group.h). One work-group of GROUP_WG.
 #define GROUP_WG MG_WG
 
-__kernel void moe_group(__global const int *slots, __global const StepPlan *plan, __global MoeGroup *groups,
-                        __global uint *ngroups) {
+REQD_SG __kernel void moe_group(__global const int *slots, __global const StepPlan *plan, __global MoeGroup *groups,
+                                __global uint *ngroups) {
   __local int sl[GROUP_WG];
-  __local uint head_of[GROUP_WG], scan[GROUP_WG];
-  group_slots(slots, plan, groups, ngroups, sl, head_of, scan);
+  __local uint scan[MG_SCAN_SLM];
+  group_slots(slots, plan, groups, ngroups, sl, scan);
 }
 
 // router and moe_group in one launch: sub-group r routes row r, then the work-group groups the slots. A step of one
@@ -866,7 +866,7 @@ REQD_SG __kernel void router_group(__global const float *rl, __global const int 
                                    __global uint *nmiss, __global MissJob *jobs, __global const StepPlan *plan,
                                    __global MoeGroup *groups, __global uint *ngroups) {
   __local int sl[GROUP_WG];
-  __local uint head_of[GROUP_WG], scan[GROUP_WG];
+  __local uint scan[MG_SCAN_SLM];
   __local uint2 cand[STEP_ROWS * RT_SLM];
   __local int sm[Q_EXPERTS];
   __local float2 ms;
@@ -898,7 +898,7 @@ REQD_SG __kernel void router_group(__global const float *rl, __global const int 
   if (sg < plan->nrows)
     route(sg, rl, slot_map, x, ids_all, w_all, slots_all, nmiss, jobs ? jobs + sg : 0, plan, cand + sg * RT_SLM);
   barrier(CLK_GLOBAL_MEM_FENCE);
-  group_slots(slots_all, plan, groups, ngroups, sl, head_of, scan);
+  group_slots(slots_all, plan, groups, ngroups, sl, scan);
 }
 
 // swiglu_rows, stored only as a8 (a8.h) into ha (rows ff + ff / 8 bytes apart): silu(g) * u for 32 of a row's ff

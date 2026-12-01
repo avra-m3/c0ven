@@ -19,11 +19,16 @@ static inline void svm_store_release_u32(__global uint *p, uint v) {
   atomic_store_explicit((volatile __global atomic_uint *)p, v, memory_order_release, memory_scope_all_svm_devices);
 }
 
-// Polls *flag until it equals want or max_polls iterations elapse; returns true if seen.
+// Polls *flag until it equals want or max_polls iterations elapse; returns true if seen, with a trailing acquire fence
+// so subsequent payload reads in the same kernel observe stores published before the flag. Intended for single-item or
+// single-sub-group doorbell waits; many spinning work-groups issuing system-scope invalidations flood LSC/PCIe.
 static inline bool svm_wait_flag(__global const uint *flag, uint want, uint max_polls) {
   for (uint i = 0; i < max_polls; i++) {
     svm_acquire_fence();
-    if (*(volatile __global const uint *)flag == want) return true;
+    if (*(volatile __global const uint *)flag == want) {
+      svm_acquire_fence();
+      return true;
+    }
   }
   return false;
 }

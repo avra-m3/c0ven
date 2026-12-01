@@ -123,6 +123,6 @@ SHARED_ASSERT(sizeof(StepPlan) == 32 + 16 * STEP_MAX_ROWS, "StepPlan layout");
 SHARED_FN u64 kv_cell(u32 page, u32 pos) { return (u64)page * KV_PAGE_CELLS + pos % KV_PAGE_CELLS; }
 
 // A cell's index in a per-slot ring of capacity cap (sliding-window or drafter KV).
-SHARED_FN u64 kv_ring_cell(u32 slot, u32 cap, u32 pos) { return (u64)slot * cap + pos % cap; }
+SHARED_FN u64 kv_ring_cell(u32 slot, u32 cap, u32 pos) { return (u64)(slot * cap + pos % cap); }
 
 #endif
