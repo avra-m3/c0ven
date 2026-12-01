@@ -659,7 +659,7 @@ def test_more_than_max_cards_is_refused_with_a_helpful_nudge(
 
     monkeypatch.setattr(native, "cards", read_cards)
     monkeypatch.setattr(host, "slot_link", same_card)
-    assert process.main(["--backend", "native", "--arch", "qwen4exp"]) == 1
+    assert process.main(["--backend", "native", "--model", "fake.gguf", "--arch", "qwen4exp"]) == 1
     out = capsys.readouterr().out
     assert out.startswith("ERR - ")
     assert "vLLM" in out
