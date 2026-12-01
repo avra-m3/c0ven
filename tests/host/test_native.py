@@ -92,7 +92,7 @@ class FakeCore:
     def _info(self, config: abi.CConfig) -> abi.CInfo:
         info = abi.CInfo()
         info.api_version = abi.ABI_VERSION
-        info.cards = 2
+        info.cards = self.cards
         info.slots = config.slots
         info.max_ctx = config.max_ctx
         info.prompt_chunk = self.prompt_chunk
@@ -104,6 +104,10 @@ class FakeCore:
         self.kv_pages = -(-config.kv_pages // self.cards) * self.cards if config.kv_pages else config.slots * self.npp
         info.kv_pages = self.kv_pages
         info.pages_per_slot = self.npp
+        for i in range(self.cards):
+            info.device_bytes[i] = (i + 1) * 1024
+            info.copy_bytes_per_s[i] = (i + 1) * 1e9
+            info.expert_budget[i] = (i + 1) * 2048
         return info
 
     def admit(self, slot: int, settings: abi.CSettings, prompt: Sequence[int]) -> None:
@@ -645,3 +649,22 @@ def test_cpu_level_takes_the_first_level_the_cpu_has(tmp_path: Path) -> None:
     assert native.cpu_level(tmp_path, frozenset(["fpu", "sse4_2", "avx", "avx2", "avx_vnni"])) == "haswell"
     assert native.cpu_level(tmp_path, frozenset({"fpu"})) == "x64"
     assert native.cpu_level(tmp_path / "missing", frozenset({"fpu"})) is None
+
+
+def test_open_passes_max_cards_and_reads_eight_card_info() -> None:
+    fake = FakeCore(cards=abi.MAX_CARDS)
+    facts = NativeEngine(core=fake).open(replace(open_config(), shard_paths=("m.gguf",), max_cards=abi.MAX_CARDS))
+    assert fake.config is not None
+    assert fake.config.max_cards == abi.MAX_CARDS
+    assert facts.cards == abi.MAX_CARDS
+    assert facts.vram_used == tuple((i + 1) * 1024 for i in range(abi.MAX_CARDS))
+    assert facts.copy_bytes_per_s == tuple((i + 1) * 1e9 for i in range(abi.MAX_CARDS))
+    assert facts.expert_budget == tuple((i + 1) * 2048 for i in range(abi.MAX_CARDS))
+
+
+def test_open_refuses_more_than_max_cards() -> None:
+    fake = FakeCore()
+    with pytest.raises(EngineError, match="vLLM.*SGLang") as exc:
+        NativeEngine(core=fake).open(replace(open_config(), shard_paths=("m.gguf",), max_cards=abi.MAX_CARDS + 1))
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+    assert "ZE_AFFINITY_MASK" in str(exc.value)

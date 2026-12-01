@@ -389,11 +389,14 @@ class NativeEngine:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "no model file")
         if config.slots > abi.MAX_STEP_SLOTS:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, f"{config.slots} slots > {abi.MAX_STEP_SLOTS}")
+        if config.max_cards > abi.MAX_CARDS:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, abi.too_many_cards_error(config.max_cards))
         self._model_path = config.shard_paths[0].encode()
         c = abi.CConfig()
         c.model_path = self._model_path
         c.slots = config.slots
         c.max_ctx = config.max_context
+        c.max_cards = config.max_cards
         c.cpu_threads = config.cpu_workers
         c.checkpoints = config.checkpoints
         c.kv_pages = config.pages
