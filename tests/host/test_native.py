@@ -664,7 +664,7 @@ def test_open_passes_max_cards_and_reads_eight_card_info() -> None:
 
 def test_open_refuses_more_than_max_cards() -> None:
     fake = FakeCore()
-    with pytest.raises(EngineError, match="vLLM.*SGLang") as exc:
+    with pytest.raises(EngineError, match=r"vLLM.*SGLang") as exc:
         NativeEngine(core=fake).open(replace(open_config(), shard_paths=("m.gguf",), max_cards=abi.MAX_CARDS + 1))
     assert exc.value.code is ErrorCode.INVALID_ARGUMENT
     assert "ZE_AFFINITY_MASK" in str(exc.value)
