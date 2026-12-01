@@ -48,7 +48,7 @@ function(engine_add_kernel_module name)
     add_custom_command(
       OUTPUT ${out}/${name}.bin ${out}/${name}.spv
       COMMAND ${ENGINE_OCLOC} compile -q -file ${src} -device ${device}
-              -options "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -I${CMAKE_SOURCE_DIR}/kernels/include -I${CMAKE_SOURCE_DIR}/shared ${opts}"
+              -options "-cl-std=CL3.0 -cl-fp32-correctly-rounded-divide-sqrt -I${CMAKE_SOURCE_DIR}/kernels/include -I${CMAKE_SOURCE_DIR}/kernels/shared -I${CMAKE_SOURCE_DIR}/shared ${opts}"
               -out_dir ${out} -output ${name} -output_no_suffix
       DEPENDS ${src} ${headers}
       COMMENT "ocloc ${K_SOURCE} -> ${ip}/${name}.bin (${device})"

@@ -3,11 +3,12 @@
 // heads (the A operand's 8 rows), and walks the row's cells 32 at a time with an online softmax: S = Q K^T by dpas
 // calls over the 256 dimensions, then O += P V, one call per 16 dimensions and 16 cells. The queries (16 A operands)
 // and the output, 8 heads x 256, stay in registers.
+#include "attn_merge.h"
 #include "builtins.h"
 #include "layout.h"
+#include "math.h"
+#include "plan.h"
 #include "step.h"
-
-static inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 
 // The online softmax keeps the maximum it scales by until a score passes it by more than this, so P stays under
 // e^8 in fp16 and the sub-group skips the maximum over its lanes and the rescaling of O on most steps.
@@ -160,12 +161,6 @@ REQD_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *
 #define ATT_PART (Q_ATT_D + 2)
 #define ATT_GQA (Q_ATT_H / Q_ATT_KV)
 
-// Row y of the short runs' grid: its run's plan, or null when the run is long or holds no row y.
-static inline __global const PromptPlan *short_row(__global const PromptPlan *runs, uint y) {
-  __global const PromptPlan *pp = runs + y / PROMPT_SHORT_RUN;
-  return pp->n > PROMPT_SHORT_RUN || y % PROMPT_SHORT_RUN >= pp->n ? 0 : pp;
-}
-
 REQD_SG __kernel void p_attn_rows(__global const float *Q, __global const uchar *kc, __global const uchar *vc,
                                   __global const uint *pt, uint npp, uint nq, uint nkv, __global const uint *cells_all,
                                   __global const uint *ncells, __global const PromptPlan *runs, __global float *part,
@@ -257,16 +252,9 @@ __kernel void p_attn_rows_merge(__global const float *Q, uint nq, __global const
   const uint r = pp->row0 + y % PROMPT_SHORT_RUN;
   uint ns = (ncells[r] + ATT_SPLIT - 1) / ATT_SPLIT;
   __global const float *pt = part + ((ulong)y * nq + lh) * ATT_SPLITS * ATT_PART;
-  float mx = -INFINITY;
-  for (uint s = 0; s < ns; s++) mx = fmax(mx, pt[s * ATT_PART + Q_ATT_D]);
-  float acc = 0.0f, sum = 0.0f;
-  for (uint s = 0; s < ns; s++) {
-    float f = exp(pt[s * ATT_PART + Q_ATT_D] - mx);
-    acc += f * pt[s * ATT_PART + d];
-    sum += f * pt[s * ATT_PART + Q_ATT_D + 1];
-  }
+  const float v = attn_merge_splits(pt, ns, ATT_PART, Q_ATT_D, d, 0.0f, false, false);
   float gate = Q[((ulong)r * nq + lh) * 2 * Q_ATT_D + Q_ATT_D + d];
-  o16[((ulong)r * nq + lh) * Q_ATT_D + d] = convert_half(acc / sum * sigmoid(gate));
+  o16[((ulong)r * nq + lh) * Q_ATT_D + d] = convert_half(v * sigmoid(gate));
 }
 
 // The prompt indexer's scores on the XMX units: scores[t][lb] = sum_h relu(iq_h . K_b) for this card's blocks complete
