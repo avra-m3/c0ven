@@ -203,6 +203,10 @@ class EngineFacts:
     decode_weight: int = 0
     """What a decode token is worth in prompt rows when the scheduler sizes a prompt piece beside writers. 0: decode
     does not count."""
+    page_classes: int = 0
+    """KV page pool classes (p % page_classes == logical % page_classes); 0 falls back to max(1, cards)."""
+    checkpoint_layout: int = 0
+    """Opaque card-layout identifier for saved KV pages and slot state; zero for a fixed layout."""
 
 
 IMAGE_PATCH_BYTES = 768
@@ -491,9 +495,9 @@ class Engine(Protocol):
         ...
 
     def load_pages(self, pages: Sequence[int], path: Path) -> None:
-        """Reads a file `save_pages` wrote into `pages`, as many as it holds, each of the class (page % cards) of the
-        one saved in its place. The caller holds them and no submitted plan writes them. Raises EngineError for a file
-        of another layout or count, or one that cannot be read."""
+        """Reads a file `save_pages` wrote into `pages`, as many as it holds. Each page must have the same class (page %
+        page_classes) as its saved page. The caller holds them and no submitted plan writes them. Raises EngineError
+        for a file of another layout or count, or one that cannot be read."""
         ...
 
     def save_checkpoint(self, checkpoint_id: int, path: Path) -> None:

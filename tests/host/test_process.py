@@ -9,6 +9,7 @@ import sys
 import textwrap
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import TextIO, cast
 
@@ -653,6 +654,7 @@ def test_disk_identity_depends_on_context_and_first_shard(tmp_path: Path):
     s3.write_bytes(b"")
     assert disk_identity(s1, f_a) == disk_identity(s3, f_a)
     assert disk_identity(s1, f_a) != disk_identity(s1, f_b)
+    assert disk_identity(s1, f_a) != disk_identity(s1, replace(f_a, checkpoint_layout=42))
 
     with pytest.raises(SystemExit):
         parse_args(["--arch", "qwen4exp", "--kv-disk-gib", "0"])

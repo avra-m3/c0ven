@@ -1385,6 +1385,8 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->info.image_tokens_max = e->model->image_tokens_max();
     e->info.kv_pages = e->model->kv_pages();
     e->info.pages_per_slot = e->model->pages_per_slot();
+    e->info.page_classes = e->model->page_classes();
+    e->info.checkpoint_layout = e->model->checkpoint_layout();
     if (e->drafter)
       e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_RUN - 1,
                                                    e->drafter->max_tokens()})
@@ -1515,7 +1517,8 @@ engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan) {
   if (e->sleeping()) return ENGINE_ERROR;
   if (e->plans.size() >= 64) return ENGINE_BUSY;
   // The page changes against the tables as the plans queued before leave them, all or none.
-  const uint32_t C = e->info.cards, kvp = e->info.kv_pages, npp = e->info.pages_per_slot;
+  const uint32_t C = e->info.page_classes ? e->info.page_classes : std::max<uint32_t>(1, e->info.cards);
+  const uint32_t kvp = e->info.kv_pages, npp = e->info.pages_per_slot;
   std::vector<uint32_t> after = e->queued_mapped;
   for (uint32_t i = 0; i < plan->npages; i++) {
     const engine_page_change &c = plan->pages[i];
@@ -1652,17 +1655,19 @@ struct PageFileHead {
   uint64_t magic;
   uint32_t abi, cards;
   uint64_t page_bytes;
-  uint32_t max_ctx, n, group, reserved;
+  uint32_t max_ctx, n, group, classes;
+  uint64_t layout;
 };
-static_assert(sizeof(PageFileHead) == 40);
+static_assert(sizeof(PageFileHead) == 48);
 
 struct CheckpointFileHead {
   uint64_t magic;
   uint32_t abi, cards;
   uint64_t state_bytes;
   uint32_t max_ctx, ntokens;
+  uint64_t layout;
 };
-static_assert(sizeof(CheckpointFileHead) == 32);
+static_assert(sizeof(CheckpointFileHead) == 40);
 
 // A file written or read whole, out of the page cache: the tier's files are read once, long after they are
 // written, and the host's memory is the experts' and the KV's.
@@ -1724,7 +1729,7 @@ engine_status engine_save_pages(engine_ctx *e, const uint32_t *pages, uint32_t n
   if (!e || !path || (n && !pages)) return ENGINE_BAD_ARGUMENT;
   std::unique_lock<std::mutex> lk(e->mu);
   if (e->sleeping()) return ENGINE_ERROR;
-  const uint32_t P = e->model->kv_pages(), C = e->info.cards ? e->info.cards : 1;
+  const uint32_t P = e->model->kv_pages(), classes = e->info.page_classes;
   for (uint32_t i = 0; i < n; i++)
     if (pages[i] >= P) return ENGINE_BAD_ARGUMENT;
   e->drain(lk);
@@ -1734,10 +1739,11 @@ engine_status engine_save_pages(engine_ctx *e, const uint32_t *pages, uint32_t n
     const uint32_t group = (uint32_t)std::max<uint64_t>(1, kGroupBytes / pb);
     uint8_t *buf = e->bounce_for(std::min<uint64_t>(group, std::max<uint32_t>(n, 1)) * pb);
     File f(path, true);
-    const PageFileHead head{kPageMagic, ENGINE_API_VERSION, C, pb, e->info.max_ctx, n, group, 0};
+    const PageFileHead head{kPageMagic, ENGINE_API_VERSION, e->info.cards, pb, e->info.max_ctx, n, group, classes,
+                            e->info.checkpoint_layout};
     f.put(&head, sizeof head);
     std::vector<uint8_t> cls(n);
-    for (uint32_t i = 0; i < n; i++) cls[i] = (uint8_t)(pages[i] % C);
+    for (uint32_t i = 0; i < n; i++) cls[i] = (uint8_t)(pages[i] % classes);
     f.put(cls.data(), n);
     for (uint32_t i = 0; i < n; i += group) {
       const uint32_t g = std::min(group, n - i);
@@ -1756,7 +1762,7 @@ engine_status engine_load_pages(engine_ctx *e, const uint32_t *pages, uint32_t n
   if (!e || !path || (n && !pages)) return ENGINE_BAD_ARGUMENT;
   std::unique_lock<std::mutex> lk(e->mu);
   if (e->sleeping()) return ENGINE_ERROR;
-  const uint32_t P = e->model->kv_pages(), C = e->info.cards ? e->info.cards : 1;
+  const uint32_t P = e->model->kv_pages(), classes = e->info.page_classes;
   uint32_t top = 0;
   for (uint32_t i = 0; i < n; i++) {
     if (pages[i] >= P) return ENGINE_BAD_ARGUMENT;
@@ -1769,7 +1775,8 @@ engine_status engine_load_pages(engine_ctx *e, const uint32_t *pages, uint32_t n
     File f(path, false);
     PageFileHead head{};
     f.get(&head, sizeof head);
-    if (head.magic != kPageMagic || head.abi != ENGINE_API_VERSION || head.cards != C || head.page_bytes != pb ||
+    if (head.magic != kPageMagic || head.abi != ENGINE_API_VERSION || head.cards != e->info.cards ||
+        head.classes != classes || head.layout != e->info.checkpoint_layout || head.page_bytes != pb ||
         head.max_ctx != e->info.max_ctx || head.n != n || head.group == 0 ||
         head.group > std::max<uint64_t>(1, kGroupBytes / pb)) {
       e->error = std::string(path) + ": a page file of another layout, context or count";
@@ -1778,8 +1785,8 @@ engine_status engine_load_pages(engine_ctx *e, const uint32_t *pages, uint32_t n
     std::vector<uint8_t> cls(n);
     f.get(cls.data(), n);
     for (uint32_t i = 0; i < n; i++)
-      if (cls[i] != pages[i] % C) {
-        e->error = std::string(path) + ": page " + std::to_string(i) + " was saved from a page of another card";
+      if (cls[i] != pages[i] % classes) {
+        e->error = std::string(path) + ": page " + std::to_string(i) + " was saved from another page class";
         return ENGINE_BAD_ARGUMENT;
       }
     if (top) e->model->kv_back(top);
@@ -1817,7 +1824,7 @@ engine_status engine_save_checkpoint(engine_ctx *e, uint32_t id, const char *pat
   const uint8_t *data = ck.data;
   const uint64_t bytes = ck.bytes;
   const CheckpointFileHead head{kCheckpointMagic, ENGINE_API_VERSION, e->info.cards, bytes,
-                                e->info.max_ctx, (uint32_t)tokens.size()};
+                                e->info.max_ctx, (uint32_t)tokens.size(), e->info.checkpoint_layout};
   lk.unlock();
   std::string error;
   try {
@@ -1853,6 +1860,7 @@ engine_status engine_load_checkpoint(engine_ctx *e, uint32_t id, const char *pat
   uint8_t *data = ck.data;
   const uint64_t bytes = ck.bytes;
   const uint32_t cards = e->info.cards, max_ctx = e->info.max_ctx;
+  const uint64_t layout = e->info.checkpoint_layout;
   lk.unlock();  // as engine_save_checkpoint
   engine_status status = ENGINE_OK;
   std::string error;
@@ -1861,7 +1869,7 @@ engine_status engine_load_checkpoint(engine_ctx *e, uint32_t id, const char *pat
     File f(path, false);
     CheckpointFileHead head{};
     f.get(&head, sizeof head);
-    if (head.magic != kCheckpointMagic || head.abi != ENGINE_API_VERSION || head.cards != cards ||
+    if (head.magic != kCheckpointMagic || head.abi != ENGINE_API_VERSION || head.cards != cards || head.layout != layout ||
         head.state_bytes != bytes || head.max_ctx != max_ctx || head.ntokens != ntokens || ntokens > max_ctx) {
       error = std::string(path) + ": a checkpoint file of another layout, context or count";
       status = ENGINE_BAD_ARGUMENT;
@@ -2047,7 +2055,9 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_info, host_read_bytes_per_s), ROW(engine_info, loader_threads), ROW(engine_info, ngram_in_ram),
       ROW(engine_info, loader_bytes_per_s), ROW(engine_info, ngram_read_us), ROW(engine_info, copy_bytes_per_s),
       ROW(engine_info, expert_budget), ROW(engine_info, fetch_rows), ROW(engine_info, decode_weight),
-      ROW(engine_info, ngram_cache_rows), ROW(engine_info, ngram_huge_bytes), SIZE(engine_info),
+      ROW(engine_info, ngram_cache_rows), ROW(engine_info, ngram_huge_bytes), ROW(engine_info, page_classes),
+      ROW(engine_info, checkpoint_layout),
+      SIZE(engine_info),
       ROW(engine_settings, temperature), ROW(engine_settings, top_k), ROW(engine_settings, top_p),
       ROW(engine_settings, max_tokens), ROW(engine_settings, seed), ROW(engine_settings, n_stop),
       ROW(engine_settings, stop), ROW(engine_settings, min_p), ROW(engine_settings, penalty_last_n),

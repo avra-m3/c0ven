@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 25
+#define ENGINE_API_VERSION 26
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -55,7 +55,7 @@ typedef struct {
   float draft_min_p;           /* a draft is the request's sampler's pick from the drafter's candidates; drafting
                                   stops at one whose probability under the sampler is below this; default 0.5 */
   const char *vision_path;     /* the image encoder's file (the mmproj GGUF); null: no images. Needs the prompt path */
-  uint32_t kv_pages;           /* the KV cache's pages of 4 cells, on each card, rounded up to a multiple of the cards;
+  uint32_t kv_pages;           /* the KV cache's pages of 4 cells, rounded up to a multiple of page_classes;
                                   default: slots x the context's */
   uint32_t kv_resident_cells;  /* K and V cells per slot kept in VRAM, the rest in host memory (ADR-0008 item 3);
                                   0: every cell */
@@ -97,7 +97,7 @@ typedef struct {
   uint32_t drafting;           /* 1: a plan whose decode slots all write runs a round of drafts verified in a window */
   uint32_t image_tokens_max;   /* the most tokens an image may have; 0: no images */
   uint32_t kv_pages;           /* the KV cache's pages */
-  uint32_t pages_per_slot;     /* logical pages a slot can map: the context's, rounded up to a multiple of the cards */
+  uint32_t pages_per_slot;     /* logical pages a slot can map: the context's, rounded up to a multiple of page_classes */
   double host_read_bytes_per_s; /* the CPU workers' read of the arena at open, bytes a second; 0: not measured */
   uint32_t loader_threads;     /* threads reading the model file, the fastest of 4, 8 and 16 on its largest shard,
                                   or 8 when that shard is under 1 GiB (ENGINE_LOADER_THREADS sets it; a probed choice
@@ -117,6 +117,8 @@ typedef struct {
                                   beside writers; 0: decode does not count */
   uint64_t ngram_cache_rows;   /* rows the n-gram table's cache holds */
   uint64_t ngram_huge_bytes;   /* the n-gram table's or its cache's bytes in reserved huge pages */
+  uint32_t page_classes;       /* KV page pool classes: logical page i maps to p with p % page_classes == i % page_classes */
+  uint64_t checkpoint_layout;  /* opaque identifier of the card layout of saved KV pages and checkpoint state */
 } engine_info;
 
 /* A request's sampling and stopping, copied once by admit. The core samples in llama.cpp's order: penalties, top-k,
@@ -141,10 +143,10 @@ typedef struct {
 
 /* The KV cache is paged, and the caller keeps the page table (docs/DESIGN.md, section 4). A page is 4 cells: logical
  * page i of a slot holds its positions 4i .. 4i + 3. Each card has kv_pages pages; a page id names the same page on
- * both cards. On two cards logical page i maps only to a page p with p % 2 == i % 2 (the indexer's keys are split
- * by position). A slot's pages are mapped from its logical page 0 up, with no gap; admit unmaps them all. A slot reads
- * and writes only through its mapped pages: one that reaches a position past them waits (ENGINE_EVENT_STALLED) until
- * a plan maps more, and drafts stop short of them. A page may be mapped in several slots, for a shared prefix: a slot
+ * every card. Logical page i maps only to a page p with p % page_classes == i % page_classes. A slot's pages are
+ * mapped from its logical page 0 up, with no gap; admit unmaps them all. A slot reads and writes only through its
+ * mapped pages: reaching a position past them stalls (ENGINE_EVENT_STALLED) until a plan maps more. Drafts stop
+ * short of them. A page may be mapped in several slots, for a shared prefix: a slot
  * writes the cells of the positions it computes, so a page is shared only once its 4 cells are computed. */
 #define ENGINE_NO_PAGE 0xffffffffu
 typedef struct {
@@ -153,7 +155,7 @@ typedef struct {
   uint32_t page;               /* the page it maps to; ENGINE_NO_PAGE: unmap logical and every page after it */
   uint32_t source;             /* with cells: the page to copy from first */
   uint32_t cells;              /* 0-3: copy the first cells cells of source into page, then map it (the partial last
-                                  page of a shared prefix); source and page alike modulo the cards */
+                                  page of a shared prefix); source and page alike modulo page_classes */
 } engine_page_change;
 
 /* One plan: page changes, applied in order before anything else; some slots' prompt pieces, each of up to window_rows
@@ -362,8 +364,8 @@ ENGINE_API engine_status engine_restore(engine_ctx *e, uint32_t slot, uint32_t i
 ENGINE_API engine_status engine_drop(engine_ctx *e, uint32_t id);
 
 /* The disk tier (docs/CACHING.md): files of KV pages and of checkpoints, which the caller names, keeps and removes. A
- * file starts with the layout it was written for (the ABI, the cards, max_ctx, and the bytes a page or a checkpoint
- * holds), and a load of a file of another layout fails with ENGINE_BAD_ARGUMENT. Page calls wait for queued plans.
+ * file records the ABI, cards, checkpoint_layout, max_ctx and the bytes a page or a checkpoint holds. Loading a file
+ * of another layout fails with ENGINE_BAD_ARGUMENT. Page calls wait for queued plans.
  * Save and load checkpoint calls run without blocking queued plans and return ENGINE_BUSY if another call is already
  * reading or writing that checkpoint. Calls fail with ENGINE_ERROR when a file cannot be written or read; a file a save
  * could not finish is removed. */
@@ -373,7 +375,7 @@ ENGINE_API engine_status engine_drop(engine_ctx *e, uint32_t id);
 ENGINE_API engine_status engine_save_pages(engine_ctx *e, const uint32_t *pages, uint32_t n, const char *path);
 
 /* Reads a file engine_save_pages wrote into pages[0..n), n the file's count: the file's i-th page into pages[i],
- * which must be of the class of the page it was saved from (p % cards). The caller holds the pages, and no queued
+ * which must be of the class of the page it was saved from (p % page_classes). The caller holds the pages, and no queued
  * plan writes them. */
 ENGINE_API engine_status engine_load_pages(engine_ctx *e, const uint32_t *pages, uint32_t n, const char *path);
 

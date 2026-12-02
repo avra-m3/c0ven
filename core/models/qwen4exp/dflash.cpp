@@ -156,20 +156,26 @@ void Model::init_dflash() {
   if (dfc_.mask_token < 0 || (uint32_t)dfc_.mask_token >= shape_.vocab)
     throw std::runtime_error("DFlash 2's mask token is outside the model's vocabulary");
   df_on_ = true;
+  const uint32_t C = last_width();
   dfcplan_ = static_cast<DraftPlan *>(rt_->alloc_host(sizeof(DraftPlan)));
   dfbplan_ = static_cast<DraftPlan *>(rt_->alloc_host(sizeof(DraftPlan)));
   std::memset(dfcplan_, 0, sizeof(DraftPlan));
   std::memset(dfbplan_, 0, sizeof(DraftPlan));
   dfembed_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * DF_EMBD * 4));
-  dfex_ = static_cast<float *>(rt_->alloc_host((size_t)2 * DF_LAYERS * ncards_ * STEP_MAX_ROWS * DF_EMBD * 4));
-  dtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)ncards_ * STEP_MAX_ROWS * opt_.candidates * 4));
-  dtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)ncards_ * STEP_MAX_ROWS * opt_.candidates * 4));
-  dtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(ncards_ * STEP_MAX_ROWS * 4));
-  // The exchanges' events, then one a card: its context pass is done (each list runs on a queue of its own).
-  devents_ = std::make_unique<ze::EventPool>(*rt_, (2 * DF_LAYERS + 1) * ncards_);
+  dfex_ = static_cast<float *>(rt_->alloc_host((size_t)2 * DF_LAYERS * C * STEP_MAX_ROWS * DF_EMBD * 4));
+  dtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * opt_.candidates * 4));
+  dtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * opt_.candidates * 4));
+  dtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(C * STEP_MAX_ROWS * 4));
+  // The exchanges' events, then one a card in the last group: its context pass is done.
+  devents_ = std::make_unique<ze::EventPool>(*rt_, (2 * DF_LAYERS + 1) * C);
   const size_t pf = (size_t)PROMPT_MAX_RUNS * STEP_MAX_RUN * DF_FEAT * 2;
   pfeat_ = static_cast<uint16_t *>(rt_->alloc_host(pf));
   std::memset(pfeat_, 0, pf);
+  if (ngroups() > 1) {
+    const size_t hf = (size_t)STEP_MAX_ROWS * DF_FEAT * 2;
+    df_feat_host_ = static_cast<uint16_t *>(rt_->alloc_host(hf));
+    std::memset(df_feat_host_, 0, hf);
+  }
   dffirst_.assign(opt_.slots, 0);
 }
 
@@ -177,7 +183,7 @@ void Model::load_dflash(Card &card) {
   const std::string dir = opt_.draft_dir;
   card.df = std::make_unique<DfCard>();
   DfCard &D = *card.df;
-  const uint32_t c = card.c, C = ncards_, E = DF_EMBD;
+  const uint32_t c = card.c, C = card.C, E = DF_EMBD;
   if (DF_H % C || DF_KV % C || DF_FF % C) throw std::runtime_error("DFlash 2 does not split over these cards");
   D.nq = DF_H / C;
   D.nkv = DF_KV / C;
@@ -264,11 +270,11 @@ void Model::load_dflash(Card &card) {
 // rows whose head reads Wh of them (each block's rows after its first; the first's logits are the decode step's).
 void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   DfCard &D = *card.df;
-  auto list = std::make_unique<ze::List>(*rt_, card.c, ze::List::regular);
+  auto list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular);
   ze::List &L = *list;
-  const uint32_t c = card.c, C = ncards_, E = DF_EMBD;
-  auto df = [&](const char *name) { return kernel(c, "qwen4exp_dflash", name); };
-  auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
+  const uint32_t c = card.c, C = card.C, E = DF_EMBD;
+  auto df = [&](const char *name) { return kernel(card.dev, "qwen4exp_dflash", name); };
+  auto common = [&](const char *name) { return kernel(card.dev, rows_module("common", W), name); };
   const uint32_t zero = 0, nq = D.nq, nkv = D.nkv, qd = nq * DF_D, kd = nkv * DF_D;
   const float one = 1.0f;
   DraftPlan *pl = block ? D.bplan : D.cplan;
@@ -314,15 +320,15 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   // step's: the product writes into the card's block of xp (two exchanges' worth, used in turn), which is copied to
   // the same block of the other card's.
   uint32_t x = 0;
-  const bool peer = p2p_ && W > 1;
+  const bool peer = C > 1 && card.p2p && W > 1;
   auto partial = [&](uint32_t ex, uint32_t from) {
-    if (peer) return cards_[c]->xp + ((size_t)(ex % 2) * C + from) * STEP_MAX_ROWS * E;
+    if (peer) return card.xp + ((size_t)(ex % 2) * C + from) * STEP_MAX_ROWS * E;
     return dfex_ + ((size_t)ex * C + from) * STEP_MAX_ROWS * E;
   };
   auto event = [&]() { return C > 1 && !peer ? (*devents_)[x * C + c] : nullptr; };
   auto send = [&]() {
     if (!peer) return;
-    float *to = cards_[1 - c]->xp + ((size_t)(x % 2) * C + c) * STEP_MAX_ROWS * E;
+    float *to = group_card(card.g, 1 - c).xp + ((size_t)(x % 2) * C + c) * STEP_MAX_ROWS * E;
     L.copy(to, partial(x, c), (size_t)W * E * 4, (*devents_)[x * C + c]);
   };
   auto exchange = [&](const float *base) {
@@ -358,7 +364,7 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   }
   // The final norm of the rows the head reads, packed from row 0; then the main model's head and their largest logits.
   const uint32_t *nhead = &pl->nhead;
-  auto head = [&](const char *name) { return kernel(c, rows_module("common", Wh), name); };
+  auto head = [&](const char *name) { return kernel(card.dev, rows_module("common", Wh), name); };
   L.launch(df("df_norm_head"), {D.h, D.norm, pl, D.hn}, W, 1, 1, 256);
   const uint32_t units = E / 32 * Wh, gs = E;
   L.launch(head("quantize_a8"), {D.hn, gs, gs, Wh, card.xa8}, (units + 3) / 4, 1, 1, 64);
@@ -390,11 +396,13 @@ DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> 
   for (uint32_t i = 0; i < n; i++) {
     const auto [src, dst, count] = uploads[i];
     for (auto &card : cards_)
-      card->up->copy(card->df->feat + (size_t)dst * DF_FEAT, pfeat_ + (size_t)src * DF_FEAT,
-                     (size_t)count * DF_FEAT * 2);
+      if (card->df)
+        card->up->copy(card->df->feat + (size_t)dst * DF_FEAT, pfeat_ + (size_t)src * DF_FEAT,
+                       (size_t)count * DF_FEAT * 2);
   }
   if (n)
-    for (auto &card : cards_) card->up->synchronize();
+    for (auto &card : cards_)
+      if (card->df) card->up->synchronize();
   return df_submit(blocks.data(), (uint32_t)blocks.size());
 }
 
@@ -432,25 +440,26 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
     dfbplan_->nrows = nb;
     dfbplan_->nhead = nb - nblocks;
   }
+  const uint32_t lg = ngroups() - 1, C = last_width();
   for (uint32_t i = 0; i < devents_->size(); i++) ZE_CHECK(zeEventHostReset((*devents_)[i]));
   if (!nctx)
-    for (uint32_t c = 0; c < ncards_; c++) ZE_CHECK(zeEventHostSignal((*devents_)[2 * DF_LAYERS * ncards_ + c]));
+    for (uint32_t c = 0; c < C; c++) ZE_CHECK(zeEventHostSignal((*devents_)[2 * DF_LAYERS * C + c]));
   const uint32_t ctx_width = width(nctx);
   const uint32_t block_key = nb ? df_key(width(nb), width(std::max(nb - nblocks, 1u))) : 0;
-  const auto ctx_list = [&](uint32_t c) -> ze::List & { return *cards_[c]->df->ctx_lists.at(ctx_width); };
+  const auto ctx_list = [&](uint32_t c) -> ze::List & { return *group_card(lg, c).df->ctx_lists.at(ctx_width); };
   const auto block_list = [&](uint32_t c) -> ze::List & {
-    DfCard &d = *cards_[c]->df;
+    DfCard &d = *group_card(lg, c).df;
     d.last = block_key;
     return *d.block_lists.at(d.last);
   };
-  df_execute(ncards_, nctx, nb, ctx_list, block_list);
+  df_execute(C, nctx, nb, ctx_list, block_list);
   std::vector<std::vector<std::vector<Candidate>>> out(nblocks);
   uint32_t r = 0;  // the head's rows
   for (uint32_t b = 0; b < nblocks; b++) {
     out[b].resize(blocks[b].n - 1);
     for (uint32_t j = 1; j < blocks[b].n; j++, r++) {
       auto &o = out[b][j - 1];
-      for (uint32_t c = 0; c < ncards_; c++) {
+      for (uint32_t c = 0; c < C; c++) {
         size_t base = ((size_t)c * STEP_MAX_ROWS + r) * opt_.candidates;
         for (uint32_t i = 0; i < dtop_n_[c * STEP_MAX_ROWS + r]; i++)
           o.push_back({(int32_t)dtop_idx_[base + i], dtop_val_[base + i]});
@@ -478,8 +487,10 @@ void Model::df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) {
       n = m;
     }
     const uint16_t *src = pfeat_ + ((size_t)r * STEP_MAX_RUN + m - n) * DF_FEAT;
-    for (auto &card : cards_) card->up->copy(card->df->feat, src, (size_t)n * DF_FEAT * 2);
-    for (auto &card : cards_) card->up->synchronize();
+    for (auto &card : cards_)
+      if (card->df) card->up->copy(card->df->feat, src, (size_t)n * DF_FEAT * 2);
+    for (auto &card : cards_)
+      if (card->df) card->up->synchronize();
     df_pass(rows, n, nullptr, 0);
     return;
   }
@@ -500,7 +511,7 @@ std::vector<TraceRow> Model::df_trace(uint32_t c) const {
 std::vector<uint16_t> Model::df_features(uint32_t row) {
   if (!df_on_ || row >= STEP_MAX_ROWS) throw std::runtime_error("no such DFlash 2 features");
   std::vector<uint16_t> v(DF_FEAT);
-  Card &card = *cards_[0];
+  Card &card = group_card(ngroups() - 1, 0);
   card.up->copy(v.data(), card.df->feat + (size_t)row * DF_FEAT, DF_FEAT * 2);
   card.up->synchronize();
   return v;
@@ -509,7 +520,7 @@ std::vector<uint16_t> Model::df_features(uint32_t row) {
 std::vector<float> Model::df_hidden() {
   if (!df_on_) throw std::runtime_error("DFlash 2 is not loaded");
   std::vector<float> v((size_t)STEP_MAX_ROWS * DF_EMBD);
-  Card &card = *cards_[0];
+  Card &card = group_card(ngroups() - 1, 0);
   card.up->copy(v.data(), card.df->hn, v.size() * 4);
   card.up->synchronize();
   return v;
