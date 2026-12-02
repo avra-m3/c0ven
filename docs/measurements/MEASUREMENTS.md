@@ -360,6 +360,38 @@ experts were not read.
 | The engine's counters (`engine_stats`, the `STATS` line, the `DONE` counters; [ADR-0049](../adr/0049-counters-in-the-core-read-by-a-snapshot-call.md)) | three ABBA rounds, 6 fresh servers an arm, 4 slots at 262,144: prompt rates within 0.3% (1,853 → 1,856, 1,747 → 1,750, 1,597 → 1,595 tokens/s); decode medians 0.995-1.043 of main's on seven of eight prompts, long-gen 0.905 in the series and 1.10 alone; four writers 93.9 → 93.3 tokens/s; each run's geometric mean of decode rates 0.975-0.993 (main) and 0.977-1.011. The counters: 331 experts a layer at load, 328 at the end (the floor the load keeps room for, 246, is reported beside it); 66 misses a row; a plain step 20.2 ms, a round 35.0 ms; 67 tokens a second of card time in plain steps, 112 in rounds with the draft layer's drafts, 126 with the slot's own; the engine thread busy 99.3%, swap rounds 1.3% of it | <a id="2026-10-25-counters-abba"></a>[2026-10-25](#2026-10-25-counters-abba) |
 | Where the engine thread's time goes while serving: 0.24.1 at 3 slots, DFlash 2, a 262,144-token context and a 655,360-token pool, under its own load, from ten `/metrics` snapshots over 721 s and a 200 s sample of the cards' power | the engine thread busy 0.997 of the time: rounds 0.555, prompt chunks 0.327, plain steps 0.027, swap rounds 0.003, windows 0.004, and 0.084 that no counter covers (the draft passes, restores, checkpoints and page changes). A round 36.7 ms of 6.10 rows, 32.9 of 48 layers missed, 18.5 misses a row; the draft layer's drafts 0.84 accepted, 1.35 drafted and 1.14 accepted a slot-run. The cards 126 and 117 W on average, at 2,400 MHz, never throttled, against a 220 W cap. The KV pool reached all 163,840 pages; then prompts of 228,249 and 79,861 tokens read 228,249 and 65,168 tokens again (`cached_tokens` 0 and 14,693). A fit of a round's time over the snapshots, 9.38 ms + 2.58 ms a row + 0.323 ms a layer missed (R² 0.91), puts the wait for the CPU's misses near 10.6 ms of a round (*estimate*) | <a id="2026-11-10-serving-feed"></a>[2026-11-10](#2026-11-10-serving-feed) |
 
+### C0ven 0.26.14 on two cards: one request and four at once
+
+C0ven `298b2c9`, DFlash 2, the image encoder and `--engine-arg=--hugepages`, on two Arc Pro B60s. The prompts,
+request settings and client timers are those of the [2026-11-01 comparison](#2026-11-01-against-strata-and-llama-cpp).
+Each C0ven setup has six fresh servers. Values are medians (min-max). The date column applies to C0ven. The Strata and
+llama.cpp columns are unchanged from 2026-11-01, as are the README's one-card figures.
+
+| Two cards | C0ven | Strata | llama.cpp | Measured |
+| --- | --- | --- | --- | --- |
+| Prompt reading, doc-4k-qa (4,159 tokens), tokens/s | 2,742.5 (2,711.5-2,749.3) | 823.3 (802.1-837.3) | 358.4 (305.0-367.2) | <a id="2026-12-02-c0ven-two-card-readme-benchmarks"></a>[2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+| Prompt reading, doc-32k (32,010 tokens), tokens/s | 2,521.3 (2,294.2-2,635.7) | 1,561.1 (1,558.2-1,575.4) | 357.0 (353.3-357.5) | [2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+| Prompt reading, the 255,017-token prompt, tokens/s | 2,106.0 (2,081.7-2,119.3) | 1,114.5 (1,113.4-1,115.1); it counts 255,198 tokens | about 199.1 (198.8-199.5), two runs | [2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+| Decode after doc-4k-qa, tokens/s | 101.12 (98.06-104.32) | 55.73 (54.81-55.86) | 17.17 (17.12-17.23) | [2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+| Decode after doc-32k, tokens/s | 132.02 (102.89-133.65) | 63.62 (61.76-64.09); every run ends at 110 tokens | 14.49 (14.44-14.56) | [2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+| Decode after the 255,017-token prompt, tokens/s | 77.07 (67.63-80.22) | 41.89 (41.80-41.96) | about 5.91 (5.89-5.92), two runs | [2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+| Time to the first token, doc-4k-qa, s | 1.52 (1.51-1.53) | 5.05 (4.97-5.19) | 11.61 (11.33-13.64) | [2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+| Time to the first token, doc-32k, s | 12.70 (12.14-13.95) | 20.50 (20.32-20.54) | 89.67 (89.55-90.60) | [2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+| Time to the first token, the 255,017-token prompt, s | 121.09 (120.33-122.50) | 228.99 (228.87-229.21) | about 1,280.6 (1,278.6-1,282.6), two runs | [2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+
+C0ven's `doc-32k` answers end at 110 tokens in two runs and reach 512 tokens in four. The longer answers decode at
+131.16-133.65 tokens/s, compared with 127.47-129.41 in the two 512-token runs of C0ven 0.12.2.
+
+Four requests send `agent-turn1` through `agent-turn4` together. Reading is all prompt tokens over the time to the
+last first token. The aggregate rate is all tokens out over the time from the first send to the last token.
+
+| Four requests | C0ven | Strata | llama.cpp | Measured |
+| --- | --- | --- | --- | --- |
+| Aggregate rate, tokens/s | 40.12 (36.97-43.07) | 14.60 (12.49-14.67) | 6.50 (5.82-7.52) | [2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+| Reading, tokens/s | 1,646.4 (1,528.0-1,703.3) | 771.5 (673.8-777.6) | 299.0 (276.6-303.4) | [2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+| Time to the last first token, s | 13.56 (13.11-14.61) | 28.37 (28.15-32.49) | 74.66 (73.57-80.71) | [2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+| Time to the last token, s | 17.32 (15.55-19.57) | 44.62 (41.82-52.19) | 108.80 (97.12-116.51) | [2026-12-02](#2026-12-02-c0ven-two-card-readme-benchmarks) |
+
 ### One request and four at once: C0ven, Strata and llama.cpp
 
 One request at a time through each server's `/v1/chat/completions`, or four sent together, greedy, 512 tokens out at most,

@@ -1,24 +1,26 @@
 # Benchmarks
 
-How the chart in the [README](../README.md#benchmarks) was measured. Its numbers, with their ranges and the time to
-the first token at each prompt size, are in
-[MEASUREMENTS.md](measurements/MEASUREMENTS.md#2026-11-01-against-strata-and-llama-cpp).
+The [README chart](../README.md#benchmarks) shows
+[C0ven 0.26.14 on two cards](measurements/MEASUREMENTS.md#2026-12-02-c0ven-two-card-readme-benchmarks), measured on
+2026-12-02. The one-card C0ven results and all Strata and llama.cpp results are from the
+[2026-11-01 comparison](measurements/MEASUREMENTS.md#2026-11-01-against-strata-and-llama-cpp). The tables give ranges
+and time to the first token.
 
 Each server took one request at a time through its `/v1/chat/completions`: the reference prompts `doc-4k-qa` (4,159
 tokens) and `doc-32k` (32,010 tokens), and a 255,017-token prompt that, with its answer, nearly fills the
 262,144-token context. Greedy, 512 tokens out. Prompt reading is the prompt's tokens over the time to the first token,
 decode the tokens after the first over the time to the last, both timed at the client. Each number is the median of
-six runs, each a fresh server process, on the same IQ3_S file and the same two B60s (2026-11-01). Answers to `doc-32k`
-end at 110 tokens in some runs and at 512 in others, and the two lengths decode at different rates, so its decode
-numbers compare best through the ranges in MEASUREMENTS.md.
+six runs, each a fresh server process, on the same IQ3_S file and the same two B60s, except for llama.cpp at 255k.
+Answers to `doc-32k` end at 110 tokens in some runs and at 512 in others. The two lengths decode at different rates,
+so compare them through the ranges in MEASUREMENTS.md.
 
 The four-request row sends `agent-turn1` to `agent-turn4` together on two cards, with no prefix shared between them.
 Reading there is all prompt tokens over the time to the last first token. The decode panel shows the aggregate rate:
 all tokens out over the time from the first send to the last token, which counts the wait for the prompts too.
 
-C0ven 0.12.2 ran with DFlash 2's files beside the model. On one card (`ZE_AFFINITY_MASK=0`) the engine runs the whole
-model on that card, with 129 experts a layer in VRAM against two cards' 355, and the rest in RAM; it needs about 45 GiB
-of free host memory to load. Four requests used `--slots 4 --kv-tokens 524288 --default-max-tokens 32768`.
+C0ven uses DFlash 2's files beside the model. The 0.26.14 runs use `--engine-arg=--hugepages` on two cards. One request
+uses one slot; four requests use `--slots 4 --kv-tokens 524288 --default-max-tokens 32768`. The one-card chart uses
+C0ven 0.12.2 with `ZE_AFFINITY_MASK=0`; it runs the whole model on that card.
 
 Strata 0.2.9 with engine 0.1.55 ran with its SYCL backend, from what its `sycl/setup_intel.py` writes for these cards,
 with four changes. The setup's two-card settings gave text that turned to `!!!!` after a few tokens, so
