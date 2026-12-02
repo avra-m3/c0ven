@@ -667,9 +667,13 @@ def test_more_than_max_cards_is_refused_with_a_helpful_nudge(
     assert "ZE_AFFINITY_MASK" in out
 
 
-def test_qwen4exp_setup_clamps_card_count_past_two_for_now() -> None:
+def test_qwen4exp_setup_plans_for_up_to_eight_cards() -> None:
     from engine.models.qwen4exp import setup  # noqa: PLC0415
 
-    config, mp = setup.open_config(None, plan_options(cards=4))
-    assert mp.cards == 2
-    assert config.max_cards == 2
+    config, mp = setup.open_config(None, plan_options(cards=3))
+    assert mp.cards == 3
+    assert config.max_cards == 3
+    config4, mp4 = setup.open_config(None, plan_options(cards=4))
+    assert mp4.cards == 4
+    assert config4.max_cards == 4
+    assert mp4.experts_cached >= mp.experts_cached
