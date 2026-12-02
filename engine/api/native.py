@@ -464,6 +464,7 @@ class NativeEngine:
             expert_budget=tuple(int(info.expert_budget[i]) for i in range(info.cards)),
             fetch_rows=int(info.fetch_rows),
             decode_weight=int(info.decode_weight),
+            page_classes=int(info.page_classes),
         )
 
     def sleep(self) -> None:

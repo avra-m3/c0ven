@@ -1537,6 +1537,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->info.image_tokens_max = e->model->image_tokens_max();
     e->info.kv_pages = e->model->kv_pages();
     e->info.pages_per_slot = e->model->pages_per_slot();
+    e->info.page_classes = e->model->page_classes();
     e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_RUN - 1,
                                                  e->model->draft_max_cap()})
                                      : e->model->draft_max_default();
@@ -1659,7 +1660,8 @@ engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan) {
   if (e->sleeping()) return ENGINE_ERROR;
   if (e->plans.size() >= 64) return ENGINE_BUSY;
   // The page changes against the tables as the plans queued before leave them, all or none.
-  const uint32_t C = e->info.cards, kvp = e->info.kv_pages, npp = e->info.pages_per_slot;
+  const uint32_t C = e->info.page_classes ? e->info.page_classes : std::max<uint32_t>(1, e->info.cards);
+  const uint32_t kvp = e->info.kv_pages, npp = e->info.pages_per_slot;
   std::vector<uint32_t> after = e->queued_mapped;
   for (uint32_t i = 0; i < plan->npages; i++) {
     const engine_page_change &c = plan->pages[i];
@@ -1916,7 +1918,8 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_info, host_read_bytes_per_s), ROW(engine_info, loader_threads), ROW(engine_info, ngram_in_ram),
       ROW(engine_info, loader_bytes_per_s), ROW(engine_info, ngram_read_us), ROW(engine_info, copy_bytes_per_s),
       ROW(engine_info, expert_budget), ROW(engine_info, fetch_rows), ROW(engine_info, decode_weight),
-      ROW(engine_info, ngram_cache_rows), ROW(engine_info, ngram_huge_bytes), SIZE(engine_info),
+      ROW(engine_info, ngram_cache_rows), ROW(engine_info, ngram_huge_bytes), ROW(engine_info, page_classes),
+      SIZE(engine_info),
       ROW(engine_settings, temperature), ROW(engine_settings, top_k), ROW(engine_settings, top_p),
       ROW(engine_settings, max_tokens), ROW(engine_settings, seed), ROW(engine_settings, n_stop),
       ROW(engine_settings, stop), ROW(engine_settings, min_p), ROW(engine_settings, penalty_last_n),

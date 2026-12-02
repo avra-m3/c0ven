@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 24
+#define ENGINE_API_VERSION 25
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -117,6 +117,7 @@ typedef struct {
                                   beside writers; 0: decode does not count */
   uint64_t ngram_cache_rows;   /* rows the n-gram table's cache holds */
   uint64_t ngram_huge_bytes;   /* the n-gram table's or its cache's bytes in reserved huge pages */
+  uint32_t page_classes;       /* KV page pool classes: logical page i maps to p with p % page_classes == i % page_classes */
 } engine_info;
 
 /* A request's sampling and stopping, copied once by admit. The core samples in llama.cpp's order: penalties, top-k,

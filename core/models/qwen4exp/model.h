@@ -20,6 +20,7 @@
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "load/gguf.h"
+#include "models/qwen4exp/groups.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/mrope.h"
 #include "models/qwen4exp/ngram.h"
@@ -178,6 +179,7 @@ class Model final : public engine::Model {
   // Neither set_pages nor copy_cells waits for a window's commit, which reads no KV.
   uint32_t kv_pages() const override { return kv_pages_; }
   uint32_t pages_per_slot() const override { return npp_; }
+  uint32_t page_classes() const override { return page_classes_; }
   void set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) override;
   void copy_cells(uint32_t from, uint32_t to, uint32_t cells) override;
   // With Options::share_kv (kv_share.cpp) the expert cache may take the memory of the pool's pages from in_use up,
@@ -312,7 +314,8 @@ class Model final : public engine::Model {
   void ring_sync();
   void own_levels();
   uint32_t cache_slots(uint32_t l, size_t blocks) const;
-  void share_cards(bool first, uint64_t budget, const std::vector<uint64_t> &stg_bytes, std::vector<uint32_t> &count);
+  void share_cards(bool first, const std::vector<uint64_t> &budget, const std::vector<uint64_t> &stg_bytes,
+                   std::vector<uint32_t> &count);
   void map_cache(Card &card, uint32_t l, size_t blocks);
   void grow_kv(uint32_t pages, uint32_t ring);
   void shrink_kv(uint32_t pages, uint32_t ring);
@@ -348,7 +351,21 @@ class Model final : public engine::Model {
   double measure_copy(uint32_t card);
   void settle_arena();
   uint32_t ngram_ev() const;  // the event the host signals when a decode step's n-gram rows are in
-  uint32_t idx_ev(uint32_t attn, uint32_t c) const;  // card c's indexer candidates of attention layer attn are out
+  uint32_t idx_ev(uint32_t attn, uint32_t c) const;  // rank c's indexer candidates of attention layer attn are out
+  uint32_t handoff_ev(uint32_t dev) const;           // decode residual handoff event for physical card dev
+  uint32_t df_tap_ev(uint32_t k) const;              // decode DFlash 2 target tap k copied to df_feat_host_
+  uint32_t ngroups() const { return static_cast<uint32_t>(groups_.size()); }
+  uint32_t group_width(uint32_t g) const { return groups_[g].w; }
+  uint32_t last_width() const { return groups_.back().w; }
+  Card &group_card(uint32_t g, uint32_t c) { return *cards_[groups_[g].devs[c]]; }
+  const Card &group_card(uint32_t g, uint32_t c) const { return *cards_[groups_[g].devs[c]]; }
+  Card &home(uint32_t l) { return group_card(layer_group_[l], 0); }
+  const Card &home(uint32_t l) const { return group_card(layer_group_[l], 0); }
+  Region &kv_home(uint32_t x);
+  const Region &kv_home(uint32_t x) const;
+  bool peer_access(uint32_t a, uint32_t b) const {
+    return a < p2p_mat_.size() && b < p2p_mat_[a].size() && p2p_mat_[a][b];
+  }
 
   Options opt_;
   GgufModel gguf_;
@@ -364,7 +381,14 @@ class Model final : public engine::Model {
   std::vector<std::unique_ptr<Card>> cards_;
   std::vector<std::unique_ptr<HostLayer>> host_layers_;
   uint32_t ncards_ = 1;
-  bool p2p_ = false;       // cards 0 and 1 can copy device memory directly (ze::Runtime::peer_access)
+  uint32_t page_classes_ = 1;               // max group width (1 or 2): KV page pool class count
+  std::vector<Group> groups_;               // asymmetric layer groups of width 1 or 2
+  std::vector<uint32_t> layer_group_;       // layer -> group index
+  std::vector<std::vector<bool>> p2p_mat_;  // [a][b]: direct peer access between physical cards a and b
+  bool p2p_ = false;       // true when every width-2 group has direct peer access
+  float *handoff_host_ = nullptr;   // [ngroups - 1][STEP_MAX_ROWS][hc_dim()] decode handoff fallback
+  float *phandoff_host_ = nullptr;  // [tmax_][hc_dim()] prompt handoff fallback
+  uint16_t *df_feat_host_ = nullptr;  // [STEP_MAX_ROWS][DF_FEAT] decode DFlash 2 target features across groups
   bool host_poll_ = true;     // cards support EU polling of host-written decode completion flags
   bool copy_2d_arena_ = true;  // cards support 2D copy_rows over host arena strides above 256 KiB
   std::vector<uint32_t> miss_layers_;       // layers split on host events when !host_poll_
@@ -378,6 +402,7 @@ class Model final : public engine::Model {
   std::vector<uint32_t> kvs_to_;    // [slot] the position its pages are claimed through (kvs_claim), 0: not settled
   uint32_t ring_level_ = 0;         // the ring's size on the cards (kst[4])
   uint32_t nslots_cached_ = 0;
+  std::vector<uint32_t> group_floor_;  // per group: minimum cached experts per layer (share_kv and wake)
   bool asleep_ = false;
   struct StagedTensor {
     GgufTensor t;
@@ -455,6 +480,7 @@ class Model final : public engine::Model {
   std::vector<uint32_t> kv_div_;
   std::vector<uint32_t> kv_cap_;  // per KV region: its pages at most (the pool's, or the ring's)
   std::vector<bool> kv_ring_;     // per KV region: a ring region
+  std::vector<uint32_t> kv_g_;    // per KV region: the group whose attention layer owns it
   std::vector<Evict> evict_next_;
   uint32_t evict_to_ = 0;         // the pages evict_next_ backs
   uint32_t ring_to_ = 0;          // and the ring pages

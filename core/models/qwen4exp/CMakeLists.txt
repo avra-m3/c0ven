@@ -2,6 +2,7 @@
 
 target_sources(engine_core PRIVATE
   dflash.cpp
+  groups.cpp
   kv_share.cpp
   model.cpp
   mtp.cpp

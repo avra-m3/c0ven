@@ -278,6 +278,7 @@ class Model {
   // copy_cells copies the first cells cells (fewer than a page) of page from into page to. Between steps.
   virtual uint32_t kv_pages() const = 0;
   virtual uint32_t pages_per_slot() const = 0;
+  virtual uint32_t page_classes() const { return info().cards ? info().cards : 1; }
   virtual void set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) = 0;
   virtual void copy_cells(uint32_t from, uint32_t to, uint32_t cells) = 0;
   // The pool's pages from in_use up hold nothing to read again: kv_need backs every page below in_use, and the
