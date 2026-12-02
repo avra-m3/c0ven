@@ -1388,7 +1388,7 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
     for (uint32_t k = 0; k < DF_LAYERS; k++)
       if (dfc_.targets[k] < card.l0) taps.push_back((*events_)[df_tap_ev(k)]);
     if (!taps.empty()) {
-      L.wait(taps);
+      for (ze_event_handle_t e : taps) L.wait({e});
       L.copy(card.df->feat, df_feat_host_, (size_t)W * DF_FEAT * 2);
     }
   }
