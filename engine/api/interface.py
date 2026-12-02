@@ -201,6 +201,8 @@ class EngineFacts:
     decode_weight: int = 0
     """What a decode token is worth in prompt rows when the scheduler sizes a prompt piece beside writers. 0: decode
     does not count."""
+    page_classes: int = 0
+    """KV page pool classes (p % page_classes == logical % page_classes); 0 falls back to max(1, cards)."""
 
 
 IMAGE_PATCH_BYTES = 768

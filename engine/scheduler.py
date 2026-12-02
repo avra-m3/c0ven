@@ -167,7 +167,9 @@ class Scheduler:
         self.options = options or SchedulerOptions()
         self.rule = checkpoint_rule
         self.clock = clock
-        self.state = SeqState(facts.slots, facts.pages, facts.checkpoints, classes=max(1, facts.cards))
+        self.state = SeqState(
+            facts.slots, facts.pages, facts.checkpoints, classes=facts.page_classes or max(1, facts.cards)
+        )
         self.cost = cost or CostModel.initial()
         self.cost.short_rows = short_rows(facts.fetch_rows)
         self.whole_rows = whole_rows(facts.fetch_rows)

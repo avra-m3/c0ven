@@ -30,7 +30,7 @@ def test_sizes_from_the_header():
     """Sizes worked out by hand from engine_api.h, on x86-64."""
     assert abi.MAX_CARDS == 8
     assert ctypes.sizeof(abi.CConfig) == 96
-    assert ctypes.sizeof(abi.CInfo) == 320
+    assert ctypes.sizeof(abi.CInfo) == 328
     assert ctypes.sizeof(abi.CCard) == 120
     assert ctypes.sizeof(abi.CSettings) == 80
     assert ctypes.sizeof(abi.CPageChange) == 20

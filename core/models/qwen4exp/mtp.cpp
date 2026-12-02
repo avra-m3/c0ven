@@ -127,8 +127,8 @@ uint32_t mtp_expert_count(const std::string &dir, uint32_t embd) {
 }
 
 uint64_t Model::mtp_bytes() const {
-  // Per card: each expert's half, IQ4_NL (18 bytes per 32 values), gate, up and down.
-  const uint64_t ff = shape_.ff / ncards_;
+  // Per card in the last group: each expert's share, IQ4_NL (18 bytes per 32 values), gate, up and down.
+  const uint64_t ff = shape_.ff / last_width();
   return (uint64_t)mtp_experts_ * (2 * align256(ff * (shape_.embd / 32) * 18) + align256(shape_.embd * (ff / 32) * 18));
 }
 
@@ -137,7 +137,7 @@ void Model::load_mtp(Card &card) {
   mtp_type_ = QT_IQ4_NL;
   card.mtp = std::make_unique<MtpCard>();
   MtpCard &M = *card.mtp;
-  const uint32_t c = card.c, C = ncards_, E = shape_.embd, ff = card.ff, f0 = c * ff;
+  const uint32_t c = card.c, C = card.C, E = shape_.embd, ff = card.ff, f0 = c * ff;
   const uint32_t q0 = c * card.nq, kv0 = c * card.nkv;
   auto dev16 = [&](const std::vector<uint16_t> &v) { return upload<uint16_t>(card, v.data(), v.size() * 2); };
   auto devf = [&](const std::vector<float> &v) { return upload<float>(card, v.data(), v.size() * 4); };
@@ -343,11 +343,11 @@ void Model::load_mtp(Card &card) {
 // writes cells only. Each row's cell is written before any row attends, so the rows may come in any order.
 void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   MtpCard &M = *card.mtp;
-  auto list = std::make_unique<ze::List>(*rt_, card.c, ze::List::regular);
+  auto list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular);
   ze::List &L = *list;
-  const uint32_t c = card.c, C = ncards_, E = shape_.embd;
-  auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
-  auto q4 = [&](const char *name) { return kernel(c, rows_module(mtp_module_, W), name); };  // built for mtp_experts_
+  const uint32_t c = card.c, C = card.C, E = shape_.embd;
+  auto common = [&](const char *name) { return kernel(card.dev, rows_module("common", W), name); };
+  auto q4 = [&](const char *name) { return kernel(card.dev, rows_module(mtp_module_, W), name); };  // built for mtp_experts_
   // The kernels read the plans from the card's copies, as the decode step's do.
   const StepPlan *pl = M.plan, *pr = Wr < W ? M.rest : M.plan;
   const uint32_t *nrows = &M.plan->nrows, *nrest = &pr->nrows;
@@ -427,13 +427,13 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
     {
       const uint32_t qk = quant_block_values(mtp_type_);
       uint32_t gbpr = E / qk, xs = (uint32_t)a8_bytes(E), per = shape_.used, K = E;
-      L.launch(kernel(c, mv_module(mtp_type_, 16), "moe_gate_up_g"),
+      L.launch(kernel(card.dev, mv_module(mtp_type_, 16), "moe_gate_up_g"),
                {M.cache, M.slot_bytes, card.groups, card.ngroups, card.ff, gbpr, M.up_off, card.xa8, K, xs, per, card.h,
                 card.grids}, (card.ff + 3) / 4, Wr * shape_.used, 1, 64);
       L.launch(common("quantize_a8"), {card.h, card.ff, card.ff, Wr * shape_.used, card.ha8},
                (card.ff / 32 * Wr * shape_.used + 3) / 4, 1, 1, 64);
       uint32_t dbpr = card.ff / qk, stride = (uint32_t)a8_bytes(card.ff);
-      L.launch(kernel(c, mv_module(mtp_type_, 4), "moe_down_g"),
+      L.launch(kernel(card.dev, mv_module(mtp_type_, 4), "moe_down_g"),
                {M.cache, M.slot_bytes, card.groups, card.ngroups, E, dbpr, M.down_off, card.ha8, card.ff, stride, card.y,
                 card.grids}, (E + 15) / 16, Wr * shape_.used, 1, 64);
     }
@@ -491,15 +491,19 @@ std::vector<std::vector<Candidate>> Model::run_mtp(const StepIn *rows, uint32_t 
     *mrest_ = *mplan_;
     mrest_->nrows = nkeep;
   }
+  const uint32_t lg = ngroups() - 1, C = last_width();
   for (uint32_t i = 0; i < mevents_->size(); i++) ZE_CHECK(zeEventHostReset((*mevents_)[i]));
   std::vector<ze::List *> lists;
-  for (auto &card : cards_) lists.push_back(chain ? card->mtp->chains.at(W).get() : card->mtp->lists.at(W * 16 + Wr).get());
-  for (uint32_t c = ncards_; c-- > 0;) lists[c]->execute();
-  for (uint32_t c = 0; c < ncards_; c++) lists[c]->synchronize();
+  for (uint32_t c = 0; c < C; c++) {
+    Card &card = group_card(lg, c);
+    lists.push_back(chain ? card.mtp->chains.at(W).get() : card.mtp->lists.at(W * 16 + Wr).get());
+  }
+  for (uint32_t c = C; c-- > 0;) lists[c]->execute();
+  for (uint32_t c = 0; c < C; c++) lists[c]->synchronize();
   std::vector<std::vector<Candidate>> out(Wr ? nkeep : 0);
   for (uint32_t r = 0; r < out.size(); r++) {
     auto &o = out[r];
-    for (uint32_t c = 0; c < ncards_; c++) {
+    for (uint32_t c = 0; c < C; c++) {
       size_t base = ((size_t)c * STEP_MAX_ROWS + r) * opt_.candidates;
       for (uint32_t i = 0; i < mtop_n_[c * STEP_MAX_ROWS + r]; i++) o.push_back({(int32_t)mtop_idx_[base + i], mtop_val_[base + i]});
     }
@@ -547,8 +551,10 @@ std::vector<std::vector<Candidate>> Model::mtp_catchup_prompt(const StepIn *rows
   // The hidden inputs are the prompt path's final residuals of the last chunk's n rows before row end.
   if (n == 0 || n > STEP_MAX_RUN || n > end) throw std::runtime_error("a prompt catch-up takes 1 to STEP_MAX_RUN rows");
   for (auto &card : cards_)
-    card->up->copy(card->R, card->pc->R + (size_t)(end - n) * shape_.hc_dim(), (size_t)n * shape_.hc_dim() * 4);
-  for (auto &card : cards_) card->up->synchronize();
+    if (card->mtp)
+      card->up->copy(card->R, card->pc->R + (size_t)(end - n) * shape_.hc_dim(), (size_t)n * shape_.hc_dim() * 4);
+  for (auto &card : cards_)
+    if (card->mtp) card->up->synchronize();
   return catchup(rows, n, keep, nullptr);
 }
 
@@ -571,10 +577,11 @@ std::vector<std::vector<Candidate>> Model::mtp_drafts(const StepIn *rows, uint32
 
 void Model::mtp_start(uint32_t slot, uint32_t first) {
   if (!mtp_on_) return;
-  for (auto &card : cards_) {
-    card->up->copy(card->mtp->first + slot, &first, 4);
-    card->up->synchronize();
-  }
+  for (auto &card : cards_)
+    if (card->mtp) {
+      card->up->copy(card->mtp->first + slot, &first, 4);
+      card->up->synchronize();
+    }
 }
 
 }  // namespace engine::qwen4exp
