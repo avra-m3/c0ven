@@ -1289,6 +1289,19 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool probe) {
     L.copy(p1, card.yo, (size_t)W * shape_.embd * 4, (*events_)[ev(layer, c)]);
   };
 
+  auto tap = [&](uint32_t layer, bool input) {
+    if (!probe || c != 0) return;
+    const auto &sp = probe_weights_.spec;
+    if (input != (sp.kind != engine::ProbeKind::Linear)) return;
+    const uint32_t ntaps = sp.n_taps(), do_norm = sp.rms_norm_taps ? 1u : 0u;
+    // SingProbe normalizes the sum of the residual streams. The kernel reads their mean.
+    const float eps = input ? sp.norm_eps * quarter * quarter : sp.norm_eps;
+    for (uint32_t k = 0; k < ntaps; k++)
+      if (layer == sp.layer_ids[k])
+        L.launch(kernel(0, "qwen4exp_probe", "probe_tap"),
+                 {card.R, k, ntaps, plan, eps, do_norm, card.probe->feat}, W, 1, 1, 256);
+  };
+
   L.launch(q4("hc_init"), {embed_, plan, card.R}, shape_.hc_dim() / 64, W, 1, 64);
   bool normed = false;  // the layer's first norm done by the exchange before it
   for (uint32_t l = 0; l < shape_.layers; l++) {
@@ -1304,6 +1317,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool probe) {
       L.launch(q4("ple_conv"), {card.N, card.pv, card.gates, card.ple_conv, card.ple_hist, card.ple_stride, plan, card.R},
                shape_.hc_dim() / 64, 1, 1, 64);
     }
+    tap(l, true);
     hc_mix(Ly.hc_norm[0], Ly.hc_down[0], Ly.hc_up[0], card.inj[0], normed);
     float *p1 = ex1_ + l * ex_layer + (size_t)c * STEP_MAX_ROWS * shape_.embd;
     if (!Ly.attn) {
@@ -1440,14 +1454,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool probe) {
     for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++)
       if (l == dfc_.targets[k])
         L.launch(kernel(c, "qwen4exp_dflash", "df_feat"), {card.R, k, plan, card.df->feat}, shape_.embd / 64, W, 1, 64);
-    if (probe && c == 0) {
-      const auto &sp = probe_weights_.spec;
-      const uint32_t ntaps = sp.n_taps(), do_norm = sp.rms_norm_taps ? 1u : 0u;
-      for (uint32_t k = 0; k < ntaps; k++)
-        if (l == sp.layer_ids[k])
-          L.launch(kernel(0, "qwen4exp_probe", "probe_tap"),
-                   {card.R, k, ntaps, plan, sp.norm_eps, do_norm, card.probe->feat}, W, 1, 1, 256);
-    }
+    tap(l, false);
   }
   record_head(L, card, plan, W);
   L.close();
