@@ -315,6 +315,9 @@ struct Model::PromptCard {
   uint16_t *ub = nullptr;
   float *pv = nullptr, *gates = nullptr;
   uint16_t *w16 = nullptr;  // a dense weight dequantised to fp16
+  uint32_t *wp = nullptr, *xp = nullptr;
+  uint64_t wcap = 0, xcap = 0;
+  bool big_ok = false;
   uint32_t *prof = nullptr;  // [layer][expert] rows routed, with Options::profile_routing (card 0)
   // The experts the cards do not cache, streamed in on the copy engine: two layers' worth, used in turn.
   uint8_t *stage = nullptr;

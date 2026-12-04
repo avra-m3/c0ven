@@ -179,38 +179,60 @@ __kernel void hc_combine(__global const float *P, uint ncards, uint width, __glo
 
 // hc_combine, then rms_norm of the block that follows (gamma) into out and outb, in one pass: the same sums in the
 // same order as the two kernels. Up to two cards. Groups (Q_HC, width), 256.
-__kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, __global const float *inject,
-                              uint inj_stride, __global const float *gamma, __global const StepPlan *plan,
-                              __global float *R, __global float *out, __global ushort *outb) {
+REQD_SG __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, __global const float *inject,
+                                      uint inj_stride, __global const float *gamma, __global const StepPlan *plan,
+                                      __global float *R, __global float *out, __global ushort *outb) {
   __local float red[64];
-  uint s = get_group_id(0), r = get_group_id(1);
+  const uint s = get_group_id(0), r = get_group_id(1), lid = get_local_id(0);
   ROW_OR_RETURN(r)
   const float g = 2.0f * sigmoid(inject[r * inj_stride + s] * Q_HC_MEAN);
-  ulong base = (ulong)r * Q_HC_DIM + (ulong)s * Q_EMBD;
-  // Every load first, so they are in flight together (P may be in host memory), then the updates.
-  float v[Q_EMBD / 256], y[Q_EMBD / 256], y1[Q_EMBD / 256];
-  for (uint k = 0; k < Q_EMBD / 256; k++) {
-    uint i = get_local_id(0) + 256 * k;
-    v[k] = R[base + i];
-    y[k] = P[(ulong)r * Q_EMBD + i];
-    y1[k] = ncards > 1 ? P[((ulong)width + r) * Q_EMBD + i] : 0.0f;
-  }
+  const ulong base = (ulong)r * Q_HC_DIM + (ulong)s * Q_EMBD;
+  __global const float *p0 = P + (ulong)r * Q_EMBD;
+  __global const float *p1 = ncards > 1 ? P + ((ulong)width + r) * Q_EMBD : p0;
+  __global float *rb = R + base;
+  __global float *ob = out + base;
+  __global ushort *obb = outb + base;
+  __global const float *gb = gamma + (ulong)s * Q_EMBD;
+  const uint vecs = Q_EMBD / 4;
+  float4 v0 = (float4)0.0f, v1 = (float4)0.0f, v2 = (float4)0.0f;
   float ss = 0.0f;
-  for (uint k = 0; k < Q_EMBD / 256; k++) {
-    uint i = get_local_id(0) + 256 * k;
-    float yy = y[k];
-    if (ncards > 1) yy += y1[k];
-    v[k] = v[k] + g * yy;
-    R[base + i] = v[k];
-    ss += v[k] * v[k];
+  if (lid < vecs) {
+    float4 yy = vload4(lid, p0);
+    if (ncards > 1) yy += vload4(lid, p1);
+    v0 = vload4(lid, rb) + g * yy;
+    vstore4(v0, lid, rb);
+    ss += dot(v0, v0);
+  }
+  if (lid + 256 < vecs) {
+    float4 yy = vload4(lid + 256, p0);
+    if (ncards > 1) yy += vload4(lid + 256, p1);
+    v1 = vload4(lid + 256, rb) + g * yy;
+    vstore4(v1, lid + 256, rb);
+    ss += dot(v1, v1);
+  }
+  if (lid + 512 < vecs) {
+    float4 yy = vload4(lid + 512, p0);
+    if (ncards > 1) yy += vload4(lid + 512, p1);
+    v2 = vload4(lid + 512, rb) + g * yy;
+    vstore4(v2, lid + 512, rb);
+    ss += dot(v2, v2);
   }
   ss = wg_sum(ss, red);
-  float rs = rsqrt(ss / (float)Q_EMBD + Q_EPS);
-  for (uint k = 0; k < Q_EMBD / 256; k++) {
-    uint i = get_local_id(0) + 256 * k;
-    float o = v[k] * rs * gamma[s * Q_EMBD + i];
-    out[base + i] = o;
-    outb[base + i] = f32_to_bf16(o);
+  const float rs = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  if (lid < vecs) {
+    const float4 o = v0 * rs * vload4(lid, gb);
+    vstore4(o, lid, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid, obb);
+  }
+  if (lid + 256 < vecs) {
+    const float4 o = v1 * rs * vload4(lid + 256, gb);
+    vstore4(o, lid + 256, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid + 256, obb);
+  }
+  if (lid + 512 < vecs) {
+    const float4 o = v2 * rs * vload4(lid + 512, gb);
+    vstore4(o, lid + 512, ob);
+    vstore4((ushort4)(f32_to_bf16(o.x), f32_to_bf16(o.y), f32_to_bf16(o.z), f32_to_bf16(o.w)), lid + 512, obb);
   }
 }
 
@@ -655,14 +677,14 @@ REQD_SG __kernel void attn_split(__global const float *Q, __global const uchar *
                                  __global const uint *pt, uint npp, uint nq, uint nkv, __global const uint *cells_all,
                                  __global const uint *ncells, __global const StepPlan *plan, __global float *part,
                                  __global const uint *where) {
-  __local float q[ATT_GQA][Q_ATT_D], p[ATT_GQA][ATT_SPLIT];
+  __local float q[ATT_GQA][16][17], p[ATT_GQA][ATT_SPLIT];
   __local uint cl[ATT_SPLIT];
   uint c = get_group_id(0), r = get_group_id(1), s = get_group_id(2), d = get_local_id(0);
   ROW_OR_RETURN(r)
   uint n = ncells[r], i0 = s * ATT_SPLIT;
   if (i0 >= n) return;
   uint m = min((uint)ATT_SPLIT, n - i0);
-  for (uint h = 0; h < ATT_GQA; h++) q[h][d] = Q[((ulong)r * nq + c * ATT_GQA + h) * 2 * Q_ATT_D + d];
+  for (uint h = 0; h < ATT_GQA; h++) q[h][d >> 4][d & 15u] = Q[((ulong)r * nq + c * ATT_GQA + h) * 2 * Q_ATT_D + d];
   __global const uint *cells = cells_all + (ulong)r * Q_IDX_CELLS + i0;
   if (d < m) {
     const uint pos = cells[d], page = kv_page(pt, npp, plan->rows[r].slot, pos);
@@ -680,10 +702,15 @@ REQD_SG __kernel void attn_split(__global const float *Q, __global const uchar *
     char16 v = vload16(0, (__global const char *)(blk + 2 + 16 * (lane % 2)));
     float kv[16] = {v.s0, v.s1, v.s2, v.s3, v.s4, v.s5, v.s6, v.s7, v.s8, v.s9, v.sa, v.sb, v.sc, v.sd, v.se, v.sf};
     for (uint h = 0; h < ATT_GQA; h++) {
-      __local const float *qh = &q[h][16 * lane];
-      float part_ = 0.0f;
-      for (uint t = 0; t < 16; t++) part_ += qh[t] * kv[t];
-      float dot = sub_group_reduce_add(db * part_);
+      __local const float *qh = q[h][lane];
+      float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+      for (uint t = 0; t < 16; t += 4) {
+        p0 = fma(qh[t], kv[t], p0);
+        p1 = fma(qh[t + 1], kv[t + 1], p1);
+        p2 = fma(qh[t + 2], kv[t + 2], p2);
+        p3 = fma(qh[t + 3], kv[t + 3], p3);
+      }
+      float dot = sub_group_reduce_add(db * ((p0 + p1) + (p2 + p3)));
       if (lane == 0) p[h][i] = dot * Q_ATT_SCALE;
     }
   }
@@ -818,9 +845,17 @@ static inline int route(uint r, __global const float *rl, __global const int *sl
                         __global MissJob *job, __global const StepPlan *plan, __local uint2 *cand) {
   const uint lane = sg_lane();
   __global const float *logits = rl + (ulong)r * (Q_EXPERTS + 1);
-  const float2 ms = rt_softmax(logits);
   uint key[RT_PER];
-  for (uint j = 0; j < RT_PER; j++) key[j] = topk_key(logits[lane + SG_SIZE * j]);
+  float mx = -INFINITY;
+  for (uint j = 0; j < RT_PER; j++) {
+    const float lv = logits[lane + SG_SIZE * j];
+    mx = fmax(mx, lv);
+    key[j] = topk_key(lv);
+  }
+  mx = sub_group_reduce_max(mx);
+  float sum = 0.0f;
+  for (uint j = 0; j < RT_PER; j++) sum += exp(rt_value(key[j]) - mx);
+  const float2 ms = (float2)(mx, sub_group_reduce_add(sum));
   const uint2 win = rt_top(key, cand);
   const int id = (int)win.y, slot = lane < Q_USED ? slot_map[id] : 0;
   const uint n = rt_finish(r, id, rt_value(win.x), slot, ms, ids_all, w_all, slots_all, nmiss, job);
@@ -916,15 +951,13 @@ static inline void group_slots(__global const int *slots, __global const StepPla
         seen++;
       }
   bool head = s >= 0 && leader == a;
-  scan[a] = head ? 1 : 0;
+  const uint s_inc = sub_group_scan_inclusive_add(head ? 1u : 0u);
+  if (sg_lane() == SG_SIZE - 1) scan[sg_id()] = s_inc;
   barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint off = 1; off < GROUP_WG; off <<= 1) {
-    uint v = a >= off ? scan[a - off] : 0;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    scan[a] += v;
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  if (head) head_of[a] = scan[a] - 1;
+  uint prefix = 0u;
+  for (uint k = 0; k < sg_id(); k++) prefix += scan[k];
+  const uint total_inc = prefix + s_inc;
+  if (head) head_of[a] = total_inc - 1;
   barrier(CLK_LOCAL_MEM_FENCE);
   if (s >= 0) {
     uint g = head_of[leader];
@@ -936,11 +969,11 @@ static inline void group_slots(__global const int *slots, __global const StepPla
       groups[g].n = cnt;
     }
   }
-  if (a == GROUP_WG - 1) *ngroups = scan[GROUP_WG - 1];
+  if (a == GROUP_WG - 1) *ngroups = total_inc;
 }
 
-__kernel void moe_group(__global const int *slots, __global const StepPlan *plan, __global MoeGroup *groups,
-                        __global uint *ngroups) {
+REQD_SG __kernel void moe_group(__global const int *slots, __global const StepPlan *plan, __global MoeGroup *groups,
+                                __global uint *ngroups) {
   __local int sl[GROUP_WG];
   __local uint head_of[GROUP_WG], scan[GROUP_WG];
   group_slots(slots, plan, groups, ngroups, sl, head_of, scan);

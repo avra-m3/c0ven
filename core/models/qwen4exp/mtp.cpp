@@ -348,6 +348,9 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   const uint32_t c = card.c, C = ncards_, E = shape_.embd;
   auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
   auto q4 = [&](const char *name) { return kernel(c, rows_module(mtp_module_, W), name); };  // built for mtp_experts_
+  const bool hpg = rt_->cards()[c].is_hpg();
+  auto bf16 = [&](const char *name) { return kernel(c, hpg ? "common_hpg" : rows_module("common", W), name); };
+  auto hc_up = [&](const char *name) { return kernel(c, hpg ? "qwen4exp_hc_hpg" : rows_module(mtp_module_, W), name); };
   // The kernels read the plans from the card's copies, as the decode step's do.
   const StepPlan *pl = M.plan, *pr = Wr < W ? M.rest : M.plan;
   const uint32_t *nrows = &M.plan->nrows, *nrest = &pr->nrows;
@@ -360,7 +363,7 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   uint16_t *no_yb = nullptr;
   auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, const uint32_t *ntok, float *y,
                     ze_event_handle_t signal = nullptr) {
-    L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, ntok, y, rows, zero, one, rows, 4u, no_yb}, (rows + 15) / 16, 1,
+    L.launch(bf16("mv_xmx_bf16"), {Wt, rows, K, K, xb, ntok, y, rows, zero, one, rows, 4u, no_yb}, (rows + 15) / 16, 1,
              1, 16 * 4, 1, 1, signal);
   };
   auto to_bf16 = [&](const float *x, uint32_t K, const uint32_t *ntok, uint16_t *xb, uint32_t width) {
@@ -371,10 +374,10 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   auto hc_mix = [&](const float *norm, const uint16_t *down, const uint16_t *up, float *lri, uint32_t down_rows,
                     const StepPlan *p, uint32_t w) {
     L.launch(q4("rms_norm"), {M.R, norm, p, card.n, card.xb16}, shape_.hc, w, 1, 256);
-    L.launch(common("mv_xmx_bf16"), {down, down_rows, shape_.hc_dim(), shape_.hc_dim(), card.xb16, &p->nrows, lri,
-                                     lw, mode_silu, quarter, post, 8u, card.lrb16}, (down_rows + 15) / 16, 1, 1, 16 * 8);
-    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, p, card.x, card.xa8, card.xbf16}, shape_.hc_dim() / 128, 1, 1,
-             128);
+    L.launch(bf16("mv_xmx_bf16"), {down, down_rows, shape_.hc_dim(), shape_.hc_dim(), card.xb16, &p->nrows, lri,
+                                   lw, mode_silu, quarter, post, 8u, card.lrb16}, (down_rows + 15) / 16, 1, 1, 16 * 8);
+    L.launch(hc_up("hc_up_mix_xmx"), {up, card.lrb16, card.n, p, card.x, card.xa8, card.xbf16},
+             shape_.hc_dim() / 128, 1, 1, 128);
   };
   const uint32_t rows_apart = STEP_MAX_ROWS;
   auto exchange = [&](uint32_t which, float *partials, const float *inj) {

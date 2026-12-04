@@ -4,6 +4,7 @@ engine_add_kernel_module(smoke SOURCE kernels/smoke.cl)
 engine_add_kernel_module(common SOURCE kernels/common.cl)
 # The same for the decode steps of up to 8 rows (STEP_NARROW_ROWS, shared/step.h).
 engine_add_kernel_module(common_r8 SOURCE kernels/common.cl OPTIONS -DSTEP_ROWS=8)
+engine_add_kernel_module(common_hpg SOURCE kernels/common_hpg_absent.cl SOURCE_HPG kernels/common_hpg.cl)
 engine_add_kernel_module(gemm_f16 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
                          OPTIONS -cl-intel-256-GRF-per-thread)
 engine_add_kernel_module(gemm_bf16 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
@@ -17,6 +18,12 @@ engine_add_kernel_module(gemm_bf16_t4n1 SOURCE kernels/gemm.cl SOURCE_HPG kernel
 # columns (kernels/gemm.cl).
 engine_add_kernel_module(gemm_bf16_t4n2s11 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
                          OPTIONS -DBF16 -DTM=4 -DTN=2 -DGEMM_SG=11 -cl-intel-256-GRF-per-thread)
+engine_add_kernel_module(gemm_big SOURCE kernels/gemm_big_absent.cl SOURCE_HPG kernels/gemm_big.cl
+                         OPTIONS -cl-intel-256-GRF-per-thread)
+engine_add_kernel_module(gemm_big_bf16 SOURCE kernels/gemm_big_absent.cl SOURCE_HPG kernels/gemm_big.cl
+                         OPTIONS -DBIG_BF16 -cl-intel-256-GRF-per-thread)
+engine_add_kernel_module(pack SOURCE kernels/pack_absent.cl SOURCE_HPG kernels/pack.cl
+                         OPTIONS -cl-intel-256-GRF-per-thread)
 # Each architecture's own modules (ADR-0061).
 add_subdirectory(models/qwen4exp)
 
@@ -51,7 +58,8 @@ foreach(type IQ2_S IQ3_XXS IQ3_S IQ4_XS IQ4_NL Q2_0 Q8_0 Q5_1 IQ2_XXS IQ2_XS IQ1
   string(TOLOWER ${type} lower)
   foreach(a 1 2 3 4 6 8)
     engine_add_kernel_module(moe_${lower}_g${a} SOURCE kernels/quant/moe.cl
-                             OPTIONS -DQTYPE=QT_${type} -DGROUP=${a} -I${CMAKE_SOURCE_DIR}/kernels/quant)
+                             OPTIONS -DQTYPE=QT_${type} -DGROUP=${a} -cl-intel-256-GRF-per-thread
+                                     -I${CMAKE_SOURCE_DIR}/kernels/quant)
   endforeach()
 endforeach()
 
@@ -61,7 +69,8 @@ engine_add_kernel_module(common_limit10 SOURCE kernels/common.cl OPTIONS -DSWIGL
 engine_add_kernel_module(matvec_iq4_xs_l16_limit10 SOURCE kernels/quant/matvec.cl
                          OPTIONS -DQTYPE=QT_IQ4_XS -DLANES=16 -DSWIGLU_LIMIT=10.0f -I${CMAKE_SOURCE_DIR}/kernels/quant)
 engine_add_kernel_module(moe_iq4_xs_g2_limit10 SOURCE kernels/quant/moe.cl
-                         OPTIONS -DQTYPE=QT_IQ4_XS -DGROUP=2 -DSWIGLU_LIMIT=10.0f -I${CMAKE_SOURCE_DIR}/kernels/quant)
+                         OPTIONS -DQTYPE=QT_IQ4_XS -DGROUP=2 -DSWIGLU_LIMIT=10.0f -cl-intel-256-GRF-per-thread
+                                 -I${CMAKE_SOURCE_DIR}/kernels/quant)
 engine_add_kernel_module(qgemm_iq4_xs_file_limit10 SOURCE kernels/quant/qgemm.cl
                          OPTIONS -DQTYPE=QT_IQ4_XS -DLAYOUT_FILE -DSWIGLU_LIMIT=10.0f -cl-intel-256-GRF-per-thread
                          -I${CMAKE_SOURCE_DIR}/kernels/quant)
