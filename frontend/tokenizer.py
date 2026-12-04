@@ -18,7 +18,7 @@ PRETOKENIZE = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+"
     r"|\s+(?!\S)|\s+"
 )
-"""Flash-Next's (`qwen35`): tokenizer_config.json's `pretokenize_regex`."""
+"""The word and digit splits shared by `qwen35` and `qwen4`."""
 
 JOYAI_LLM = (
     r"\p{N}{1,3}",
@@ -30,7 +30,7 @@ JOYAI_LLM = (
 punctuation. DeepSeek-V4.1-Flash's tokenizer.json has these and no normalizer; llama.cpp gives `joyai-llm` the same
 (`src/llama-vocab.cpp:319-328` at 3cf0325)."""
 
-PRE_TOKENIZERS = ("qwen35", "joyai-llm")
+PRE_TOKENIZERS = ("qwen35", "qwen4", "joyai-llm")
 """The `tokenizer.ggml.pre` values from_vocabulary builds."""
 
 CONTROL = 3
@@ -60,12 +60,12 @@ def from_vocabulary(tokens: Sequence[str], merges: Sequence[str], token_types: S
         if not sep:
             raise ValueError(f"bad merge: {m!r}")
         pairs.append((a, b))
-    tk = Tokenizer(models.BPE(vocab=vocab, merges=pairs, fuse_unk=False, byte_fallback=False))
+    tk = Tokenizer(
+        models.BPE(vocab=vocab, merges=pairs, fuse_unk=False, byte_fallback=False, ignore_merges=pre == "qwen4")
+    )
     if pre == "qwen35":
         tk.normalizer = normalizers.NFC()
-        splits = [PRETOKENIZE]
-    else:
-        splits = list(JOYAI_LLM)
+    splits = JOYAI_LLM if pre == "joyai-llm" else (PRETOKENIZE,)
     tk.pre_tokenizer = pre_tokenizers.Sequence(
         [
             *(pre_tokenizers.Split(Regex(r), behavior="isolated", invert=False) for r in splits),
