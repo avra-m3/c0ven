@@ -44,14 +44,9 @@ static const uint32_t nl = sizeof prompt_long / sizeof prompt_long[0];
 static uint32_t npp;      /* pages per slot */
 static uint32_t kv_free;  /* every plan's kv_free: the pool's top pages the test holds nothing in */
 
-/* Submits a plan of page changes only, and waits for it. */
-static void submit_pages(engine_ctx *e, const engine_page_change *changes, uint32_t n) {
-  engine_step_plan plan;
-  memset(&plan, 0, sizeof plan);
-  plan.npages = n;
-  plan.pages = changes;
-  plan.kv_free = kv_free;
-  CHECK(engine_submit(e, &plan) == ENGINE_OK, "submit pages: %s", engine_last_error(e));
+static void submit_and_wait(engine_ctx *e, engine_step_plan *plan) {
+  plan->kv_free = kv_free;
+  CHECK(engine_submit(e, plan) == ENGINE_OK, "submit: %s", engine_last_error(e));
   for (int step_done = 0; !step_done;) {
     CHECK(engine_wait(e, 60000) == ENGINE_OK, "no event within 60 s");
     engine_event ev[16];
@@ -62,6 +57,13 @@ static void submit_pages(engine_ctx *e, const engine_page_change *changes, uint3
       if (ev[i].kind == ENGINE_EVENT_STEP) step_done = 1;
     }
   }
+}
+
+static void submit_pages(engine_ctx *e, const engine_page_change *changes, uint32_t n) {
+  engine_step_plan plan = {0};
+  plan.npages = n;
+  plan.pages = changes;
+  submit_and_wait(e, &plan);
 }
 
 /* Maps slot's logical pages from first to the end of its row to the slot's own run: page slot npp + i. */
@@ -115,6 +117,39 @@ static int run_with(engine_ctx *e, uint32_t slot, uint32_t chunk, int32_t *out, 
 static int run(engine_ctx *e, uint32_t slot, const engine_settings *s, int32_t *out, uint32_t cap) {
   (void)s;
   return run_with(e, slot, 0, out, cap);
+}
+
+/* Scores from eight one-row steps are the reference for the same prompt at the end of a batched window. */
+static void check_score_windows(engine_ctx *e) {
+  const int32_t *inputs[] = {prompt, prompt_long};
+  engine_settings s = {.max_tokens = 1, .flags = ENGINE_SETTINGS_SCORE_ONLY, .n_score_tokens = 4,
+                       .score_tokens = {0, 12345, 151200, 199999}};
+  engine_slot_scores refs[2], scores;
+  for (uint32_t slot = 0; slot < 2; slot++) {
+    CHECK(admit(e, slot, &s, inputs[slot], 8) == ENGINE_OK, "admit reference");
+    run_with(e, slot, 0, NULL, 0);
+    CHECK(engine_read_slot_scores(e, slot, &refs[slot]) == ENGINE_OK, "reference scores");
+    CHECK(engine_release(e, slot) == ENGINE_OK, "release reference");
+  }
+  for (int generating = 0; generating <= 1; generating++) {
+    const uint32_t slots = generating ? 1 : 2;
+    if (generating) s.flags = 0;
+    engine_step_plan plan = {0};
+    for (uint32_t slot = 0; slot < slots; slot++) {
+      CHECK(admit(e, slot, &s, inputs[slot], 8) == ENGINE_OK, "admit window");
+      plan.pieces[plan.npieces++] = (engine_prompt_piece){slot, 8};
+    }
+    submit_and_wait(e, &plan);
+    for (uint32_t slot = 0; slot < slots; slot++) {
+      CHECK(engine_read_slot_scores(e, slot, &scores) == ENGINE_OK, "window scores");
+      CHECK(scores.n == s.n_score_tokens && refs[slot].n == scores.n &&
+                memcmp(refs[slot].logits, scores.logits, scores.n * sizeof(float)) == 0 &&
+                scores.logsumexp == refs[slot].logsumexp,
+            "window scores differ from one-row steps: slot %u, generating %d", slot, generating);
+      CHECK(engine_release(e, slot) == ENGINE_OK, "release window");
+    }
+  }
+  puts("batched score-only and generating window scores equal one-row steps");
 }
 
 /* Two slots decoding together, one step for both, each to its end. */
@@ -176,6 +211,7 @@ int main(int argc, char **argv) {
   printf("open: %u card(s), %u experts per layer, %.1f s\n", info.cards, info.experts_per_layer, info.load_seconds);
   npp = info.pages_per_slot;
   CHECK(info.kv_pages == cfg.slots * npp && npp * 4 >= cfg.max_ctx, "pages: %u, %u a slot", info.kv_pages, npp);
+  check_score_windows(e);
 
   engine_settings s;
   memset(&s, 0, sizeof s);

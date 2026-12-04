@@ -70,6 +70,12 @@ struct Candidate {
   float logit;
 };
 
+// Raw logits for caller-chosen token ids at one row, and the full vocabulary's log-sum-exp there.
+struct TokenScores {
+  std::vector<float> logits;
+  double logsumexp = 0.0;
+};
+
 struct LoadInfo {
   uint32_t cards = 0;
   uint32_t experts_per_layer = 0;
@@ -159,6 +165,7 @@ struct NgramStats {
 // step, prompt chunk or draft pass is running.
 class Model {
  public:
+  enum class StepMode { Decode, PromptLast, PromptScores };
   virtual ~Model() = default;
 
   // Zeroes a slot's state, before a new sequence, and forgets its images.
@@ -174,10 +181,10 @@ class Model {
   // One step of n rows (1 to STEP_MAX_ROWS) of several sequences, or consecutive positions of one, in order. Returns
   // each row's largest logits, highest first. window: one run of positions a sequence, whose state waits for commit to
   // keep the run's first rows (the accepted drafts and the row before them); the rest's KV is overwritten later.
-  // prompt: the rows are prompt tokens, counted for adaptive swaps as the prompt path counts them, and only the last
-  // row's logits are wanted: the others come back empty.
+  // Both prompt kinds count routing as the prompt path does. PromptLast computes only the last row's candidates.
+  // PromptScores and Decode leave all raw logits at their input row indices for read_logits.
   virtual std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool window = false,
-                                                   bool prompt = false) = 0;
+                                                   StepMode mode = StepMode::Decode) = 0;
   // Whether step takes these rows now. A step of up to STEP_MAX_RUN rows always fits; a wider one may need more of the
   // cards' memory than the model holds for it.
   virtual bool step_fits(const StepIn *rows, uint32_t n) const {
@@ -243,6 +250,14 @@ class Model {
   // or null; the model may read ahead for them.
   virtual std::vector<std::vector<Candidate>> prompt_runs(const PromptRun *runs, uint32_t nruns,
                                                           const int32_t *next = nullptr, uint32_t next_n = 0) = 0;
+  // Raw logits for n caller-chosen token ids at row of the last step or prompt_runs pass, plus the full-vocabulary
+  // log-sum-exp. Called on demand before any draft pass reuses the logits buffer.
+  virtual TokenScores read_logits(uint32_t row, const int32_t *tokens, uint32_t n) {
+    (void)row;
+    (void)tokens;
+    (void)n;
+    return {};
+  }
   // The most rows a prompt chunk takes; 0: no prompt path, one token a step.
   virtual uint32_t prompt_chunk() const = 0;
   // The most rows a chunk may have and fetch only the uncached experts its router picks; a longer one copies every
