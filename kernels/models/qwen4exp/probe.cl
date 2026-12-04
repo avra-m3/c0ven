@@ -115,7 +115,44 @@ REQD_SG __kernel void probe_mqa_head(__global const float *qkv, uint qkv_stride,
     const uint chunks = D / SG_SIZE;
     for (uint c = 0; c < chunks; c++) qv[c] = row_qkv[h * D + c * SG_SIZE + lane];
     float mx = -INFINITY, lsum = 0.0f;
-    for (uint t = lo; t <= pos; t++) {
+    uint t = lo;
+    // In a prompt, divide the softmax over tiles of 16 positions. Each lane holds one score after the
+    // dot products; one subgroup reduction sets the scale for the tile and one rescales the running sum.
+    if (n >= SG_SIZE && D == 64) {
+      for (; t <= pos && pos - t >= SG_SIZE - 1; t += SG_SIZE) {
+        float score = 0.0f;
+        for (uint j = 0; j < SG_SIZE; j++) {
+          const uint p = t + j;
+          const ulong cell = (ulong)(p % window) * D;
+          float dot = 0.0f;
+          for (uint c = 0; c < 4; c++) {
+            const uint d = c * SG_SIZE + lane;
+            const float k = p < pos0 ? bf16_to_f32(k_ring[cell + d])
+                : bf16_to_f32(f32_to_bf16(qkv[(ulong)(row0 + p - pos0) * qkv_stride + qd + d]));
+            dot += qv[c] * k;
+          }
+          const float logit = sg_sum(dot) * scale;
+          if (lane == j) score = logit;
+        }
+        const float next = fmax(mx, sg_max(score));
+        const float rescale = exp(mx - next), weight = exp(score - next);
+        lsum = lsum * rescale + sg_sum(weight);
+        for (uint c = 0; c < 4; c++) acc[c] *= rescale;
+        for (uint j = 0; j < SG_SIZE; j++) {
+          const float w = sub_group_broadcast(weight, j);
+          const uint p = t + j;
+          const ulong cell = (ulong)(p % window) * D;
+          for (uint c = 0; c < 4; c++) {
+            const uint d = c * SG_SIZE + lane;
+            const float v = p < pos0 ? bf16_to_f32(v_ring[cell + d])
+                : bf16_to_f32(f32_to_bf16(qkv[(ulong)(row0 + p - pos0) * qkv_stride + qd + D + d]));
+            acc[c] += w * v;
+          }
+        }
+        mx = next;
+      }
+    }
+    for (; t <= pos; t++) {
       float kv[4], vv[4];
       if (t < pos0) {
         const ulong cell = (ulong)(t % window) * D;
