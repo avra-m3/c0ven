@@ -642,9 +642,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         workings = (o.working_per_card,) * m.cards
     elif m.card_working_of is not None:
         base_working = m.card_working or (m.working_per_card,) * m.cards
-        workings = tuple(
-            b + a for b, a in zip(base_working, m.card_working_of(o, pages * PAGE_CELLS), strict=True)
-        )
+        workings = tuple(b + a for b, a in zip(base_working, m.card_working_of(o, pages * PAGE_CELLS), strict=True))
     else:
         w_one = m.working_per_card + (m.working_of(o, pages * PAGE_CELLS) if m.working_of else 0)
         workings = (w_one,) * m.cards

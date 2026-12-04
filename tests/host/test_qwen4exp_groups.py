@@ -90,8 +90,7 @@ def test_heterogeneous_vram_plan_and_fit_rows() -> None:
     assert p.experts_cached > two_card.experts_cached
 
     cards = [
-        host.Card("Arc B60", f"0000:0{i}:00.0", mem, 0xE211, 0, 20, 4, 8, 16 * 10**9)
-        for i, mem in enumerate(vrams)
+        host.Card("Arc B60", f"0000:0{i}:00.0", mem, 0xE211, 0, 20, 4, 8, 16 * 10**9) for i, mem in enumerate(vrams)
     ]
     rows = fit.card_rows(cards, p)
     by_key = {r.key: r for r in rows}
