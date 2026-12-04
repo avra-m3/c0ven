@@ -228,9 +228,7 @@ def model_memory(
             by_pool = (card_attn[d] * pooled_key + split_key) * pool // w
             drafter = o.slots * (kv_per_slot(shapes, o.context, w) if (o.draft and is_last) else 0)
             g_dkv_planned = draft_kv // w if is_last else 0
-            out.append(
-                by_context + by_pool + drafter - o.slots * g_dkv_planned - g_idx * (o.slots * o.context - pool)
-            )
+            out.append(by_context + by_pool + drafter - o.slots * g_dkv_planned - g_idx * (o.slots * o.context - pool))
         return tuple(out)
 
     return ModelMemory(
