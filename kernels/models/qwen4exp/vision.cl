@@ -107,16 +107,6 @@ __kernel void v_qkv(__global const float *y, __global const float *bias, uint n,
   }
 }
 
-#ifdef VIT_ATTN
-// o = softmax(scale q k^T) v per head: nq query rows, all npos keys, no mask (kernels/shared/vit.h).
-// Built only in qwen4exp_vision_attn (-DVIT_ATTN, 256 registers) so qwen4exp_vision allocates no scratch.
-// Groups (V_H, ceil(nq / 16)), 16.
-REQD_SG __kernel void v_attn(__global const half *q, uint nq, __global const half *k, __global const half *v,
-                             uint npos, float scale, __global ushort *o) {
-  vit_attn_xmx(q, nq, k, v, npos, scale, o);
-}
-#endif
-
 // ggml's GELU on the CPU (section 3.4): 0 at or below -10, x at or above 10, else the table's value at x rounded to
 // fp16. The host fills the table as ggml does, with glibc's tanhf: the card's tanh differs by a few ulps, and for
 // negative x the sum 1 + tanh cancels enough for that to change the fp16 result.

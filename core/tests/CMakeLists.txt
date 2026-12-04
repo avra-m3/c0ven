@@ -35,6 +35,8 @@ engine_test(shape_test SOURCES shape_test.cpp)
 engine_test(model_values_test SOURCES model_values_test.cpp)
 engine_test(step_in_test SOURCES step_in_test.cpp)
 engine_test(step_fits_test SOURCES step_fits_test.cpp)
+engine_test(ze_helpers_test SOURCES ze_helpers_test.cpp)
+engine_test(split_decode_test SOURCES split_decode_test.cpp)
 # The C ABI's code itself, on a model of the test's own (api/open_engine.h).
 engine_test(engine_thread_test SOURCES engine_thread_test.cpp ${CMAKE_SOURCE_DIR}/core/api/engine_api.cpp)
 engine_test(ze_smoke_test GPU SOURCES ze_smoke_test.cpp)
@@ -64,3 +66,7 @@ add_test(NAME api_test COMMAND api_test /models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S
 set_tests_properties(api_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 900)
 get_property(kernels GLOBAL PROPERTY ENGINE_KERNEL_TARGETS)
 add_dependencies(api_test ${kernels})
+
+# Numerical agreement cannot make a run with the wrong arena backing pass.
+set_tests_properties(batch_test pack_test dflash_test kl_test encoder_test api_test PROPERTIES
+  FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")

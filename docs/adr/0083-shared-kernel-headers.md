@@ -1,4 +1,4 @@
-# ADR-0081: shared OpenCL kernel headers live in `kernels/shared/`
+# ADR-0083: shared OpenCL kernel headers live in `kernels/shared/`
 
 **Status:** draft, 2026-12-01; not accepted. Supersedes item 1 of [ADR-0024](0024-repository-layout.md) in part:
 `kernels/` gains `kernels/shared/`.
