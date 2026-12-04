@@ -201,8 +201,8 @@ def model_memory(
         card_draft.append(draft_per_card(shapes, w) if is_last else 0)
         card_working.append(CORE_RESERVE + WORKING_BY_CARDS[w])
         card_staging.append(STAGED_LAYERS * max(_stage_bytes(table, layer, w) for layer in range(grp.l0, grp.l1)))
-        card_attn.append(sum(1 for l in range(grp.l0, grp.l1) if kinds[l] is LayerKind.ATTENTION))
-        card_gdn.append(sum(1 for l in range(grp.l0, grp.l1) if kinds[l] is LayerKind.DELTANET))
+        card_attn.append(sum(1 for layer in range(grp.l0, grp.l1) if kinds[layer] is LayerKind.ATTENTION))
+        card_gdn.append(sum(1 for layer in range(grp.l0, grp.l1) if kinds[layer] is LayerKind.DELTANET))
 
     def card_reserve_of(o: PlanOptions) -> tuple[int, ...]:
         out: list[int] = []

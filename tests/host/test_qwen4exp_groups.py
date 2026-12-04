@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -30,7 +31,7 @@ def test_default_widths_and_apportionment_for_one_to_eight_cards() -> None:
         assert page_classes_of(groups) == (1 if n == 1 else 2)
         assert groups[0].l0 == 0
         assert groups[-1].l1 == 48
-        for a, b in zip(groups, groups[1:], strict=False):
+        for a, b in pairwise(groups):
             assert a.l1 == b.l0
             assert a.l1 > a.l0
         devs = [d for grp in groups for d in grp.devs]
