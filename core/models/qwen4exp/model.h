@@ -103,7 +103,7 @@ class Model final : public engine::Model {
 
   // With window, the recurrent state is what waits for commit; the KV is written in place.
   std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool window = false,
-                                           bool prompt = false) override;
+                                           StepMode mode = StepMode::Decode) override;
   // step_fits_ring at the ring's size now.
   bool step_fits(const StepIn *rows, uint32_t n) const override;
   // Draft-layer passes run beside a commit's work on the cards.

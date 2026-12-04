@@ -40,6 +40,7 @@ using engine::row_after;
 using engine::row_at;
 using engine::sample_p;
 using engine::StepIn;
+using StepMode = engine::Model::StepMode;
 
 namespace {
 
@@ -862,7 +863,8 @@ struct engine_ctx {
         }
         if (model->step_fits(rows.data(), (uint32_t)rows.size())) break;
       }
-      model->step(rows.data(), (uint32_t)rows.size(), true, true);
+      const auto mode = score_due.empty() ? StepMode::PromptLast : StepMode::PromptScores;
+      model->step(rows.data(), (uint32_t)rows.size(), true, mode);
       model->commit_runs(commits.data(), (uint32_t)commits.size());
       for (auto [j, row_idx] : score_due) collect_scores(pieces[j].slot, row_idx);
       for (size_t t = 0; t < take.size(); t++) {
@@ -969,9 +971,10 @@ struct engine_ctx {
         if (k > 0) row = row_after(row, toks[k]);
         rows.push_back(row);
       }
-      auto out = model->step(rows.data(), w, true, true);
+      const bool score_due = want_scores && i + w == n;
+      auto out = model->step(rows.data(), w, true, score_due ? StepMode::PromptScores : StepMode::PromptLast);
       model->commit(s, pos0 + i, w);
-      if (want_scores && i + w == n) collect_scores(s, w - 1);
+      if (score_due) collect_scores(s, w - 1);
       cand = out[w - 1];
       mr.clear();
       for (uint32_t k = i; k < i + w; k++)

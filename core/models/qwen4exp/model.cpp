@@ -1633,7 +1633,8 @@ bool step_fits_ring(const StepIn *rows, uint32_t n, bool streamed, uint32_t row_
   return claims < ring;
 }
 
-std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, bool window, bool prompt) {
+std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, bool window, StepMode mode) {
+  const bool prompt = mode != StepMode::Decode;
   if (n == 0 || n > STEP_MAX_ROWS) throw std::runtime_error("a step takes 1 to STEP_MAX_ROWS rows");
   if (window)
     for (uint32_t r = 1; r < n; r++) {
@@ -1659,7 +1660,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   const uint32_t key = kv_res_ && !kvs ? W + kKvsSkipList : W;
   last_width_ = key;
   plan_->nrows = n;
-  plan_->nhead = prompt ? 1 : n;
+  plan_->nhead = mode == StepMode::PromptLast ? 1 : n;
   plan_->window = window ? 1 : 0;
   plan_->step++;
   const GgufTensor &te = gguf_.tensor("token_embd.weight");

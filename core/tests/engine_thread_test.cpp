@@ -66,11 +66,11 @@ class FakeModel : public Model {
   uint32_t image_tokens_max() const override { return 0; }
   ImageShape image_shape() const override { return {}; }
 
-  std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool, bool) override {
+  std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool, StepMode mode) override {
     In in(*this, "step", rows[0].slot, 300);
     {
       std::lock_guard<std::mutex> lk(mu_);
-      last_rows_.assign(rows, rows + n);
+      last_rows_.assign(mode == StepMode::PromptLast ? rows + n - 1 : rows, rows + n);
       step_sizes_.push_back(n);
     }
     return std::vector<std::vector<Candidate>>(n, std::vector<Candidate>{Candidate{7, 1.0f}});

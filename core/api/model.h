@@ -165,6 +165,7 @@ struct NgramStats {
 // step, prompt chunk or draft pass is running.
 class Model {
  public:
+  enum class StepMode { Decode, PromptLast, PromptScores };
   virtual ~Model() = default;
 
   // Zeroes a slot's state, before a new sequence, and forgets its images.
@@ -180,10 +181,10 @@ class Model {
   // One step of n rows (1 to STEP_MAX_ROWS) of several sequences, or consecutive positions of one, in order. Returns
   // each row's largest logits, highest first. window: one run of positions a sequence, whose state waits for commit to
   // keep the run's first rows (the accepted drafts and the row before them); the rest's KV is overwritten later.
-  // prompt: the rows are prompt tokens, counted for adaptive swaps as the prompt path counts them, and only the last
-  // row's logits are wanted: the others come back empty.
+  // Both prompt kinds count routing as the prompt path does. PromptLast computes only the last row's candidates.
+  // PromptScores and Decode leave all raw logits at their input row indices for read_logits.
   virtual std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool window = false,
-                                                   bool prompt = false) = 0;
+                                                   StepMode mode = StepMode::Decode) = 0;
   // Whether step takes these rows now. A step of up to STEP_MAX_RUN rows always fits; a wider one may need more of the
   // cards' memory than the model holds for it.
   virtual bool step_fits(const StepIn *rows, uint32_t n) const {
