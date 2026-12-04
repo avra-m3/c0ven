@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 24
+#define ENGINE_API_VERSION 25
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {

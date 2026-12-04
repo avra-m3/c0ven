@@ -51,7 +51,7 @@ reads they save, or the KV's bytes per token change enough to move the shortest 
    cards and `--context`, and each file starts with the layout and `--context` it was written for; the core refuses a
    file of another layout or context, and the entry is then removed.
 8. The core writes and reads the files: `engine_save_pages`, `engine_load_pages`, `engine_save_checkpoint` and
-   `engine_load_checkpoint`. Python names the files and decides what goes where. ABI version 24.
+   `engine_load_checkpoint`. Python names the files and decides what goes where. ABI version 25.
 
 ## Why
 
