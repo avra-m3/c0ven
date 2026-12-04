@@ -271,6 +271,8 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   const uint32_t c = card.c, C = ncards_, E = DF_EMBD;
   auto df = [&](const char *name) { return kernel(c, "qwen4exp_dflash", name); };
   auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
+  const bool hpg = rt_->cards()[c].is_hpg();
+  auto bf16 = [&](const char *name) { return kernel(c, hpg ? "common_hpg" : rows_module("common", W), name); };
   const uint32_t zero = 0, nq = D.nq, nkv = D.nkv, qd = nq * DF_D, kd = nkv * DF_D;
   const float one = 1.0f;
   DraftPlan *pl = block ? D.bplan : D.cplan;
@@ -281,6 +283,18 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, float *y,
                     ze_event_handle_t signal = nullptr) {
     if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
+    if (hpg) {
+      if (rows <= 1024) {
+        uint32_t ks = 4u;
+        while (ks > 1 && K % (16 * ks) != 0) ks /= 2;
+        L.launch(bf16("mv_bf16_ks_hpg"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb}, rows, 1, 1,
+                 16 * ks, 1, 1, signal);
+      } else {
+        L.launch(bf16("mv_bf16_hpg"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, no_yb}, (rows + 7) / 8, 1,
+                 1, 64, 1, 1, signal);
+      }
+      return;
+    }
     L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, 4u, no_yb},
              (rows + 15) / 16, 1, 1, 16 * 4, 1, 1, signal);
   };

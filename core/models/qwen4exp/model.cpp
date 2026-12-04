@@ -297,6 +297,14 @@ void Model::load_cards(bool first) {
   if (df_on_)
     for (auto &card : cards_) load_dflash(*card);
   load_experts(first);
+  if (tmax_)
+    for (auto &card : cards_)
+      if (card->pc && card->pc->wp) {
+        card->pc->big_ok = big_self_check(card->c);
+        std::fprintf(stderr, "engine: card %u: big tile %s (check against gemm_f16)\n", card->c,
+                     card->pc->big_ok ? "on" : "off");
+        std::fflush(stderr);
+      }
   ring_sync();
   miss_layers_.clear();
   for (uint32_t l = 0; l < shape_.layers; l++)
@@ -335,14 +343,16 @@ void Model::load_cards(bool first) {
   if (tmax_) {
     for (auto &card : cards_) record_prompt_copy(*card);
     vision_slots();
-    // Every chunk size's lists now, so no request waits for one to be recorded. The engine reads a short prompt piece
-    // as decode windows, so a chunk of several runs is seldom under 256 rows; a smaller one's lists are recorded when
-    // first used.
-    for (uint32_t T = 64;; T = std::min(2 * T, tmax_)) {
-      for (auto &card : cards_) prompt_list(*card, T, 1);
-      if (T >= 256)
-        for (auto &card : cards_) prompt_list(*card, T, PROMPT_MAX_RUNS);
-      if (T == tmax_) break;
+    for (auto &card : cards_) {
+      if (rt_->cards()[card->c].is_hpg()) {
+        prompt_list(*card, tmax_, 1);
+      } else {
+        for (uint32_t T = 64;; T = std::min(2 * T, tmax_)) {
+          prompt_list(*card, T, 1);
+          if (T >= 256) prompt_list(*card, T, PROMPT_MAX_RUNS);
+          if (T == tmax_) break;
+        }
+      }
     }
   }
   for (uint32_t s = 0; s < opt_.slots; s++) reset_slot(s);
@@ -1189,6 +1199,79 @@ std::unique_ptr<Model::HostLayer> Model::host_layer(uint32_t l, uint64_t n, cons
   return hl;
 }
 
+bool Model::big_self_check(uint32_t c) {
+  struct Form {
+    uint32_t mrows, ntok, N, K;
+    bool bf, yhalf;
+    uint32_t band;
+  };
+  bool ok = true;
+  const uint32_t zero = 0;
+  for (const Form f : {Form{128, 128, 128, 256, false, true, 0}, Form{256, 137, 324, 64, false, false, 0},
+                       Form{256, 193, 513, 320, true, false, 4}, Form{256, 256, 320, 256, false, true, 4}}) {
+    const uint32_t ks = f.K / 16, nbw = (f.N + 7) / 8, nbx = (f.mrows + 7) / 8;
+    const uint64_t wg = (uint64_t)((f.N + 127) / 128) * 16, xg = (uint64_t)((f.mrows + 127) / 128) * 16;
+    ze::List L(*rt_, c, ze::List::immediate);
+    std::vector<uint16_t> W((size_t)f.N * f.K), X((size_t)f.mrows * f.K);
+    const uint16_t base = f.bf ? 0x3f80 : 0x3c00;
+    for (size_t i = 0; i < W.size(); i++) W[i] = (uint16_t)(base + (i % 13));
+    for (size_t i = 0; i < X.size(); i++) X[i] = (uint16_t)(base + (i % 7));
+    auto *dW = static_cast<uint16_t *>(rt_->alloc_device(c, W.size() * 2));
+    auto *dX = static_cast<uint16_t *>(rt_->alloc_device(c, X.size() * 2));
+    auto *dT = static_cast<uint32_t *>(rt_->alloc_host(4));
+    const size_t n = (size_t)f.ntok * f.N, elem = f.yhalf ? 2 : 4, out_bytes = (size_t)f.mrows * f.N * elem;
+    auto *dRef = static_cast<uint8_t *>(rt_->alloc_device(c, out_bytes));
+    auto *dR2 = static_cast<uint16_t *>(rt_->alloc_device(c, f.yhalf ? out_bytes : 4));
+    auto *dY = static_cast<uint8_t *>(rt_->alloc_device(c, out_bytes));
+    auto *dY2 = static_cast<uint16_t *>(rt_->alloc_device(c, f.yhalf ? out_bytes : 4));
+    auto *dWp = static_cast<uint32_t *>(rt_->alloc_device(c, wg * ks * 64 * 4 + (64u << 10)));
+    auto *dXp = static_cast<uint32_t *>(rt_->alloc_device(c, xg * ks * 64 * 4 + (64u << 10)));
+    *dT = f.ntok;
+    const uint32_t yh = f.yhalf ? 1u : 0u;
+    uint16_t *r2 = f.yhalf ? dR2 : nullptr, *y2 = f.yhalf ? dY2 : nullptr;
+    L.copy(dW, W.data(), W.size() * 2);
+    L.copy(dX, X.data(), X.size() * 2);
+    L.launch(kernel(c, f.bf ? "gemm_bf16" : "gemm_f16", "gemm"),
+             {dW, f.N, f.K, f.K, dX, f.K, dT, (void *)dRef, f.N, yh, zero, 1.0f, r2, zero}, (f.N + 127) / 128,
+             (f.mrows + 63) / 64, 1, 64);
+    L.launch(kernel(c, "pack", "pack_b"), {dW, f.N, f.K, ks, dWp}, (ks + 7) / 8, nbw, 1, 64, 1, 1);
+    L.launch(kernel(c, "pack", "pack_a"), {dX, f.mrows, f.K, f.K, ks, dT, dXp}, (ks + 7) / 8, nbx, 1, 64, 1, 1);
+    L.launch(kernel(c, f.bf ? "gemm_big_bf16" : "gemm_big", "gemm_big_p"),
+             {dWp, dXp, f.N, f.K, dT, (void *)dY, f.N, yh, zero, 1.0f, (f.N + 127) / 128, y2, f.mrows, f.band},
+             ((f.N + 127) / 128) * ((f.mrows + 127) / 128), 1, 1, 32, 4, 1);
+    L.synchronize();
+    auto *h0 = static_cast<uint8_t *>(rt_->alloc_host(n * elem));
+    auto *h1 = static_cast<uint8_t *>(rt_->alloc_host(n * elem));
+    auto *h3 = static_cast<uint16_t *>(rt_->alloc_host(f.yhalf ? n * 2 : 4));
+    L.copy(h0, dRef, n * elem);
+    L.copy(h1, dY, n * elem);
+    if (f.yhalf) L.copy(h3, dY2, n * 2);
+    L.synchronize();
+    size_t bad = 0, bad2 = 0;
+    for (size_t i = 0; i < n * elem; i++) bad += h0[i] != h1[i];
+    if (f.yhalf) {
+      const auto *h1u = reinterpret_cast<const uint16_t *>(h1);
+      for (size_t i = 0; i < n; i++) bad2 += h1u[i] != h3[i];
+    }
+    if (bad || bad2)
+      std::fprintf(stderr, "engine: big tile self-check T %u/%u N %u K %u %s %s band %u: %zu B differ, %zu in Y2\n",
+                   f.ntok, f.mrows, f.N, f.K, f.bf ? "bf16" : "f16", f.yhalf ? "f16" : "f32", f.band, bad, bad2);
+    rt_->free(h0);
+    rt_->free(h1);
+    rt_->free(h3);
+    rt_->free(dW);
+    rt_->free(dX);
+    rt_->free(dT);
+    rt_->free(dRef);
+    rt_->free(dR2);
+    rt_->free(dY);
+    rt_->free(dY2);
+    rt_->free(dWp);
+    rt_->free(dXp);
+  }
+  return ok;
+}
+
 // y[t] = m x[t] for the *ntok tokens of a8 activations (read when the list runs, at most W), rows of m.rows apart.
 void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act, float *y, uint32_t W,
                    const uint32_t *ntok, ze_event_handle_t signal) {
@@ -1230,6 +1313,10 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
   const uint32_t c = card.c, C = ncards_;
   auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
   auto q4 = [&](const char *name) { return kernel(c, rows_module(layer_module_, W), name); };
+  auto q4_256 = [&](const char *name) { return kernel(c, rows_module(layer_module_ + "_256", W), name); };
+  const bool hpg = rt_->cards()[c].is_hpg();
+  auto bf16 = [&](const char *name) { return kernel(c, hpg ? "common_hpg" : rows_module("common", W), name); };
+  auto hc_up = [&](const char *name) { return kernel(c, hpg ? "qwen4exp_hc_hpg" : rows_module(layer_module_, W), name); };
   const float one = 1.0f, quarter = 1.0f / (float)shape_.hc;  // the hyper-connections' 1 / hc (4 streams: a quarter)
   const uint32_t zero = 0, mode_silu = 1;
   // The kernels read the plan from the card's copy: a word in host memory makes each launch slower
@@ -1247,6 +1334,19 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
   // in 4, or in 16 for a few rows.
   uint16_t *no_yb = nullptr;
   auto bf16mv = [&](const uint16_t *W_, uint32_t rows, uint32_t K, const uint16_t *xb, float *y) {
+    if (hpg) {
+      if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
+      if (rows <= 1024) {
+        uint32_t ks = (rows < 128 || K >= 8192) ? 8u : 4u;
+        while (ks > 1 && K % (16 * ks) != 0) ks /= 2;
+        L.launch(bf16("mv_bf16_ks_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb}, rows, 1, 1,
+                 16 * ks);
+      } else {
+        L.launch(bf16("mv_bf16_hpg"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, no_yb}, (rows + 7) / 8, 1, 1,
+                 64);
+      }
+      return;
+    }
     const uint32_t ks = rows < 128 ? 16 : 4;
     if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
     L.launch(common("mv_xmx_bf16"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb}, (rows + 15) / 16, 1,
@@ -1267,10 +1367,14 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
     // the down product writes lr as bf16 for the up product. K split in 8, faster than 16 for 1-8 rows
     // (docs/measurements/MEASUREMENTS.md#2026-10-15-hc-down-split).
     if (opt_.trace) L.label("mv_xmx_bf16 down");
-    L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
-                                     quarter, post, 8u, card.lrb16}, (lw + 15) / 16, 1, 1, 16 * 8);
-    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
-             shape_.hc_dim() / 128, 1, 1, 128);
+    if (hpg)
+      L.launch(bf16("mv_bf16_ks_hpg"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw,
+                                        mode_silu, quarter, post, 8u, card.lrb16}, lw, 1, 1, 16 * 8);
+    else
+      L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
+                                       quarter, post, 8u, card.lrb16}, (lw + 15) / 16, 1, 1, 16 * 8);
+    L.launch(hc_up("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
+             shape_.hc_dim() / 128, 1, 1, hpg ? 256u : 128u);
   };
   // next_norm: the norm of the block that follows, done with the combine, or null.
   auto exchange = [&](float *partials, uint32_t layer, uint32_t base, const float *inj, const float *next_norm) {
@@ -1336,9 +1440,10 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
       // u, the gates and m stay in the layer's own buffers, for a window's commit.
       L.launch(q4("gdn_conv"), {card.m, Ly.conv, Ly.conv_state, Ly.conv_stride, card.nch, 2 * card.nkh, plan, Ly.wu,
                                 Ly.wm}, card.nch / shape_.gdn_d, 1, 1, shape_.gdn_d);
-      L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
-                                 card.nkh, card.nvh, plan, card.o, card.Sw, card.oa8}, card.nvh, W, 1,
-               4 * shape_.gdn_d);
+      L.launch(W == 1 ? q4_256("gdn_recur") : q4("gdn_recur"),
+               {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm, card.nkh,
+                card.nvh, plan, card.o, card.Sw, card.oa8},
+               card.nvh, W, 1, 4 * shape_.gdn_d);
       out_product(Ly.out, p1, l);
     } else {
       L.together(true);
@@ -1378,8 +1483,8 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
         L.launch(q4("kvs_gather"), {Ly.khost, Ly.vhost, Ly.kc, Ly.vc, card.nkv, Ly.kst, Ly.miss, kvs_max_miss(shape_)},
                  1024, 1, 1, 64);
       }
-      L.launch(q4("attn_split"), {card.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, card.cells, card.ncells,
-                                  plan, card.att, Ly.where}, card.nkv, W, shape_.att_splits(), shape_.att_key);
+      L.launch(q4_256("attn_split"), {card.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, card.cells, card.ncells,
+                                      plan, card.att, Ly.where}, card.nkv, W, shape_.att_splits(), shape_.att_key);
       L.launch(q4("attn_merge"), {card.Q, card.nq, card.ncells, plan, card.att, card.o, card.oa8}, card.nq, W, 1,
                shape_.att_key);
       out_product(Ly.o, p1, l);
@@ -1403,8 +1508,8 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
       L.launch(q4("router"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan}, W, 1, 1,
                kSgSize);
     else
-      L.launch(q4("router_group"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan,
-                                    card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
+      L.launch(q4_256("router_group"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan,
+                                        card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
     L.launch(q4("swiglu_a8"), {card.shg, card.shu, card.ff, plan, card.sha8}, (card.ff / 32 + 3) / 4, W, 1, 64);
     L.together(false);
     const bool layer_split = host_events && mi < miss_layers_.size() && miss_layers_[mi] == l;
