@@ -133,7 +133,7 @@ class Model final : public engine::Model {
   uint32_t draft_max_default() const override { return df_on_ ? kDraftMaxCap : kDraftMaxLayer; }
   uint32_t draft_max_cap() const override { return kDraftMaxCap; }
   // For tests: card 0's features of the last decode step's row r (DF_FEAT bf16 values), and the last block pass's
-  // final normed rows (STEP_MAX_ROWS x DF_EMBD).
+  // final normed rows the head read, each block's after its first (STEP_MAX_ROWS x DF_EMBD).
   std::vector<uint16_t> df_features(uint32_t row);
   std::vector<float> df_hidden();
   // For tests: the last decode step's logits of row `row`, all the vocabulary's, from every card's share of the head.
@@ -249,7 +249,9 @@ class Model final : public engine::Model {
                                               const uint32_t *from);
   bool init_dflash();  // DFlash 2's host buffers, when Options::mtp_dir holds its files
   void load_dflash(Card &card);
-  void record_df(Card &card, uint32_t width, bool block);
+  void record_df(Card &card, uint32_t width, bool block, uint32_t head_width = 0);
+  // A block list's key: its width and its head's.
+  static uint32_t df_key(uint32_t width, uint32_t head_width) { return width * 64 + head_width; }
   void load_prompt(Card &card);
   // The image encoder: first, its host side (the weights' stages, pixels, encoding); always, each card's side.
   void load_vision(bool first);
@@ -262,9 +264,9 @@ class Model final : public engine::Model {
   Staging staging_now() const;
   Staging staging_after() const;  // after the chosen round's refills and planned eviction
   std::unique_ptr<ze::List> prompt_copies(Card &card, const Staging &st, uint32_t &copies);
-  // A short chunk's staging on card c, on its own thread: each layer's uncached experts in order (hottest first)
+  // A chunk's staging on card c, on its own thread: each layer's uncached experts in order (hottest first)
   // until the router's counts are in, then the rest it routes to.
-  void fetch_experts(uint32_t c, const std::vector<std::vector<uint32_t>> &order);
+  void fetch_experts(uint32_t c, const std::vector<std::vector<uint32_t>> &order, bool rare);
   // A short chunk's uncached experts that kCpuRows rows or fewer picked, on one card: each layer's, on this thread and
   // the workers, as the chunk reads back the layer's inputs.
   void rare_experts();
@@ -366,6 +368,10 @@ class Model final : public engine::Model {
   std::vector<std::unique_ptr<HostLayer>> host_layers_;
   uint32_t ncards_ = 1;
   bool p2p_ = false;       // cards 0 and 1 can copy device memory directly (ze::Runtime::peer_access)
+  bool host_poll_ = true;     // cards support EU polling of host-written decode completion flags
+  bool copy_2d_arena_ = true;  // cards support 2D copy_rows over host arena strides above 256 KiB
+  std::vector<uint32_t> miss_layers_;       // layers split on host events when !host_poll_
+  std::unique_ptr<ze::EventPool> miss_events_;
   uint32_t npp_ = 0;       // pages per slot's row of the table: the context's, rounded up to a multiple of the cards
   uint32_t kv_pages_ = 0;  // pages in the pool
   uint32_t kv_res_ = 0;    // streamed (Options::kv_resident): the ring of resident K and V pages a layer on each

@@ -83,7 +83,7 @@ flowchart TB
 | Front end | A Python process: the service that clients and llama-swap talk to | The HTTP APIs, the chat template, tokenizing and detokenizing, stop strings, splitting reasoning, content and tool calls, JSON output, turning images and video into patches, sleep and wake | `frontend/` |
 | Engine process, Python side | The front end's child process | The scheduler, admission, the page table, checkpoints, the memory plan, the cost model | `engine/` |
 | Engine process, C++ core | A library the Python side loads with `ctypes` | Level Zero, every allocation on the cards and in pinned host memory, the recorded command lists, sampling, drafting, swaps, the image encoder | `core/`, `kernels/`, `shared/` |
-| The cards | Two Arc Pro B60s | Half of every layer each (section 5) | |
+| The cards | One or two Intel Arc cards (Battlemage or Alchemist) | Half of every layer each on two cards (section 5) | |
 | CPU workers | Threads of the core | The experts the cards do not hold (section 9) | `core/cpu/` |
 
 The front end starts the engine process as its child and talks to it in token ids, one line per message over a pipe
@@ -642,12 +642,13 @@ core's own windows of each width (`core/api/lookup.cpp`,
 
 The drafter is DFlash 2 when its files are present ([MODEL_FILES.md](MODEL_FILES.md#the-dflash-2-drafter)), else the
 model's MTP layer. DFlash 2 is five dense layers, split across the cards by heads and MLP rows, with two exchanges a
-layer. It reads the main model's hidden states after layers 5, 15, 25, 35 and 45, which each decode step and prompt
-chunk keep for their rows. A pass first adds the last step's rows to each slot's context: their hidden states become
-each layer's keys and values, in a ring of the slot's last 2,112 positions. Then each drafting slot's block, its token
-sampled last followed by mask tokens, attends to the ring and to itself, and the main model's head gives each row's
-candidates: one pass gives all of a slot's drafts. After a prompt the context is the prompt's last 8 rows
-(`core/models/qwen4exp/dflash.cpp`, [ADR-0050](adr/0050-dflash-2-drafts.md)).
+layer (card to card with peer access, else through host memory). It reads the main model's hidden states after layers 5,
+15, 25, 35 and 45, which each decode step and prompt chunk keep for their rows. A pass first adds the last step's rows
+to each slot's context: their hidden states become each layer's keys and values, in a ring of the slot's last 2,112
+positions. Then each drafting slot's block, its token sampled last followed by mask tokens, attends to the ring and to
+itself, and the main model's head gives the candidates of each row after the block's first: one pass gives all of a
+slot's drafts. After a prompt the context is the prompt's last 8 rows (`core/models/qwen4exp/dflash.cpp`,
+[ADR-0050](adr/0050-dflash-2-drafts.md)).
 
 The MTP layer is split across the cards as an attention layer is. All its 512 experts sit on the cards, so a draft
 never waits for the CPU, and each further draft is one more pass (`core/models/qwen4exp/mtp.cpp`).
@@ -693,14 +694,15 @@ so it holds no VRAM of its own ([ADR-0031](adr/0031-images-through-the-prompt-pa
 
 ### The CPU side
 
-One thread per core the process can keep busy computes the misses: the engine thread and the workers, 16 on the
-test machine's 7945HX. The count is the CPUs the process may run on (`sched_getaffinity`), cut to the cgroup's
-`cpu.max` and to the physical cores among them (`engine/host.py`); `ENGINE_CPU_WORKERS` overrides it. The threads are
-not pinned to cores. At the first load the workers read up to 4 GiB of the arena once, and the fit report gives the
-rate. ggml is built for nine x86-64 levels, from the reference build's flags (AVX-512 with VBMI, VNNI and BF16) down
-to plain x86-64, each in a library of its own, and the control plane loads the first level the CPU has
-([ADR-0059](adr/0059-a-library-for-each-cpu-level.md)). A library refuses to open on a CPU without a feature its
-level uses.
+One thread per core the process can keep busy computes the misses: the engine thread and the workers, 16 on the test
+machine's 7945HX. The count is the CPUs the process may run on (`sched_getaffinity`), cut to the cgroup's `cpu.max` and
+to the physical cores among them (`engine/host.py`); `ENGINE_CPU_WORKERS` overrides it. Each worker is pinned to a
+physical core of its own, from the second core on, when there are more cores than workers; the engine thread is not
+pinned. At the first load the workers read up to 4 GiB of the arena once, and the fit report gives the rate. ggml is
+built for nine x86-64 levels, from the reference build's flags (AVX-512 with VBMI, VNNI and BF16) down to plain x86-64,
+each in a library of its own, and the control plane loads the first level the CPU has
+([ADR-0059](adr/0059-a-library-for-each-cpu-level.md)). A library refuses to open on a CPU without a feature its level
+uses.
 
 A job is one layer's misses for all the step's rows, and each missed expert's weights are read once for all of them.
 The workers compute each missed expert whole, from its place in the arena, with ggml's kernels for its type
