@@ -37,10 +37,8 @@ def memory_plan(
 ) -> MemoryPlan:
     """draft: the drafter's directory, whose files size it. Without one, a served start (`served`, a model file)
     plans no drafter; the mock and the reference plan the committed MTP layer."""
-    if options.cards > 2:
-        options = replace(options, cards=2)
     shapes = read_shapes(draft) if draft is not None else ({} if served else None)
-    return plan(model_memory(table, options.cards, shapes), options)
+    return plan(model_memory(table, options.cards, shapes, card_vram=options.card_vram), options)
 
 
 @lru_cache(maxsize=4)
