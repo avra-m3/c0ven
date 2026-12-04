@@ -17,7 +17,7 @@
 #endif
 
 // qt: each row's queries as fp16 scaled by 1/16, dimension-major, qt[t][d][slot], hp = nkv Q_ATT_SLOTS slots a
-// dimension: KV head c's heads in slots c Q_ATT_SLOTS on, the slots past its 12 heads zero. So a sub-group's 8 slots
+// dimension: KV head c's heads in slots c Q_ATT_SLOTS on, any padding slots zero. So a sub-group's 8 slots
 // never span two KV heads. kh, vh: p_kv16's fp16 K and V, [position][nkv][256]. cells: p_idx_merge's, whose first
 // 2,048 cells are 512 whole blocks of 4 (the dense rows' cells are 0, 1, 2, ...), so a tile of 16 cells is mostly 4
 // runs of 4 positions. A work-group holds `rows` consecutive rows of hp / 8 sub-groups each, which share many cells
@@ -34,7 +34,7 @@ REQD_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *
   cells_all += r0 * Q_IDX_CELLS;
   ncells += r0;
   o16 += r0 * nq * Q_ATT_D;
-  // KV head c; the sub-group's slots are its heads hk0 .. hk0 + 7, those under 12 real.
+  // KV head c; the sub-group's first query slot is hk0.
   const uint c = h0 / Q_ATT_SLOTS, hk0 = h0 % Q_ATT_SLOTS;
   const uint n = ncells[t];
   __global const uint *cells = cells_all + (ulong)t * Q_IDX_CELLS;
@@ -127,7 +127,7 @@ REQD_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *
       }
     }
   }
-  // Out: head c 12 + hk0 + m, dimension 64 (j / 4) + 16 (j % 4) + lane.
+  // Out: head c (Q_ATT_H / Q_ATT_KV) + hk0 + m, dimension 64 (j / 4) + 16 (j % 4) + lane.
   for (uint x = 1; x < 16; x *= 2) lrow += intel_sub_group_shuffle_xor(lrow, x);
   float lr[8];
   vstore8(lrow, 0, lr);

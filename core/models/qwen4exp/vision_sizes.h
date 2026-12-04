@@ -7,7 +7,6 @@
 #define V_H 16            // heads: clip.vision.attention.head_count
 #define V_FF 4304         // the MLP's width: clip.vision.feed_forward_length
 #define V_LAYERS 27       // clip.vision.block_count
-#define V_OUT 2560        // the merger's output, the text model's embedding: clip.vision.projection_dim
 #define V_SIDE 16         // a patch's side in pixels: clip.vision.patch_size
 #define V_MERGE 2         // patches merged into a token along each side: clip.vision.spatial_merge_size
 #define V_GRID 48         // the position table's side: v.position_embd.weight has V_GRID x V_GRID rows

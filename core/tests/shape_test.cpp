@@ -8,12 +8,12 @@
 
 #include "models/qwen4exp/kernel_sizes.h"
 #include "models/qwen4exp/layout.h"
+#include "models/qwen4exp/packed_weights.h"
 #include "models/qwen4exp/shape.h"
 #include "test_util.h"
 
 using engine::GgufTensor;
 using engine::GgufValue;
-using engine::qwen4exp::expert_module;
 using engine::qwen4exp::read_shape;
 using engine::qwen4exp::shape_mismatches;
 using engine::qwen4exp::split_mismatches;
@@ -77,15 +77,15 @@ void add(Tensors &t, const std::string &name, std::vector<uint64_t> shape) {
   t[name] = g;
 }
 
-Tensors tensors_for(uint64_t experts, uint32_t layers = kLayers) {
+Tensors tensors_for(uint64_t experts, uint32_t layers = kLayers, uint32_t embd = Q_EMBD, uint32_t ff = kFF) {
   Tensors t;
-  add(t, "output.weight", {Q_EMBD, kVocab});
+  add(t, "output.weight", {embd, kVocab});
   for (uint32_t l = 0; l < layers; l++) {
     const std::string b = "blk." + std::to_string(l) + ".";
-    add(t, b + "ffn_gate_exps.weight", {Q_EMBD, kFF, experts});
-    add(t, b + "ffn_up_exps.weight", {Q_EMBD, kFF, experts});
-    add(t, b + "ffn_down_exps.weight", {kFF, Q_EMBD, experts});
-    add(t, b + "ffn_gate_inp.weight", {Q_EMBD, experts});
+    add(t, b + "ffn_gate_exps.weight", {embd, ff, experts});
+    add(t, b + "ffn_up_exps.weight", {embd, ff, experts});
+    add(t, b + "ffn_down_exps.weight", {ff, embd, experts});
+    add(t, b + "ffn_gate_inp.weight", {embd, experts});
   }
   return t;
 }
@@ -124,8 +124,65 @@ int main() {
     const auto bad = mismatches(m, tensors_for(128));
     EXPECT(bad.size() == 1 && names(bad, "expert_count is 128, this build has kernels for 512 and 256"),
            "a file of 128 experts");
-    EXPECT(expert_module("qwen4exp", 512) == "qwen4exp", "the 512 module's name");
-    EXPECT(expert_module("qwen4exp_prompt", 256) == "qwen4exp_prompt_e256", "the 256 module's name");
+    const auto s = read_shape(good, tensors);
+    EXPECT(s.att_slots() == 16, "padded Flash-Next attention slots");
+    EXPECT(s.expert_module("", 512) == "qwen4exp", "the 512 module's name");
+    EXPECT(s.expert_module("prompt", 256) == "qwen4exp_prompt_e256", "the 256 module's name");
+  }
+
+  // Qwen4-35B-A3B has the same expert count as Coder but a different embedding, router and attention layout.
+  {
+    Meta m = good;
+    for (const auto &[key, value] : std::map<std::string, int64_t>{
+             {"embedding_length", 2048}, {"block_count", 40}, {"hyper_connection.low_rank", 256},
+             {"ssm.time_step_rank", 32}, {"ssm.inner_size", 4096}, {"attention.head_count", 16},
+             {"context_length", 1048576}, {"expert_count", 256}, {"expert_used_count", 8},
+             {"expert_feed_forward_length", 512}, {"expert_shared_feed_forward_length", 512},
+             {"embedding_length_per_layer_input", 128}})
+      m["qwen4exp." + key] = value;
+    m["qwen4exp.attention.compress_ratios"] = ratios_for(40);
+    auto t = tensors_for(256, 40, 2048, 512);
+    t["blk.0.ffn_down_exps.weight"].type = QT_Q4_K;
+    const auto s = read_shape(m, t);
+    EXPECT(shape_mismatches(s, t).empty(), "35B-A3B shape");
+    EXPECT(s.att_slots() == 8 && s.attn_layers() == 10, "35B-A3B attention layout");
+    EXPECT(s.expert_module("", 256) == "qwen4_35b", "35B-A3B layer module");
+    EXPECT(s.expert_module("prompt", 256) == "qwen4_35b_prompt", "35B-A3B prompt module");
+    EXPECT(s.module("attn") == "qwen4_35b_attn", "35B-A3B attention module");
+    EXPECT(split_mismatches(s, t, 2).empty(), "the 256-column down shard is a whole Q4_K block");
+    EXPECT(!s.experts_built(512), "no 512-expert MTP module for 35B-A3B");
+    Meta with_nextn = m;
+    with_nextn["qwen4exp.block_count"] = (int64_t)41;
+    with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)1;
+    auto &ratios = std::get<std::vector<int64_t>>(with_nextn["qwen4exp.attention.compress_ratios"]);
+    ratios.push_back(4);
+    const auto decoder = read_shape(with_nextn, t);
+    EXPECT(decoder.layers == 40 && shape_mismatches(decoder, t).empty(), "NextN is not a decoder layer");
+    ratios.pop_back();
+    EXPECT(!read_error(with_nextn, t).empty(), "cannot truncate an incomplete per-block table");
+    with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)42;
+    EXPECT(!read_error(with_nextn, t).empty(), "cannot remove more than block_count layers");
+    m["qwen4exp.expert_count"] = (int64_t)512;
+    m["qwen4exp.expert_used_count"] = (int64_t)10;
+    m["qwen4exp.hyper_connection.low_rank"] = (int64_t)320;
+    const auto bad = mismatches(m, t);
+    EXPECT(names(bad, "expert_count") && names(bad, "expert_used_count") && names(bad, "hyper_connection.low_rank"),
+           "do not mix independently supported sizes across shapes");
+  }
+
+  // Quantised rows use block bytes for the cut, both in the staging buffer and in the shard.
+  {
+    std::array<uint8_t, 5 * Q8_BLOCK> data{};
+    data[3 * Q8_BLOCK] = 37;
+    GgufTensor t{"pair", QT_Q8_0, {32, 5}, 1, 4096, data.size(), data.data()};
+    const auto [a, b] = engine::qwen4exp::split_weights(t, 32, 3, 2);
+    EXPECT(a.rows() == 3 && a.offset == t.offset && a.bytes == 3 * Q8_BLOCK, "first projection");
+    EXPECT(b.rows() == 2 && b.bytes == 2 * Q8_BLOCK && b.offset == t.offset + a.bytes && *b.data == 37,
+           "second projection starts after the first one's quantised rows");
+    try {
+      engine::qwen4exp::split_weights(t, 32, 1, 2);
+      EXPECT(false, "incomplete row count accepted");
+    } catch (const std::runtime_error &) {}
   }
 
   // Metadata that does not describe the tensors.

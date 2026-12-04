@@ -1,4 +1,4 @@
-// The router's top 10 (docs/spec/MODEL_LAYER.md, 4.2) by one sub-group of RT_SG lanes for a row of Q_EXPERTS logits, lane
+// The router's top Q_USED (docs/spec/MODEL_LAYER.md, 4.2) by one sub-group of RT_SG lanes for a row of Q_EXPERTS logits, lane
 // holding experts lane + RT_SG j: layer.cl's with sub-groups of 16, prompt.cl's with 32. The includer defines RT_SG.
 #ifndef KERNELS_QWEN4EXP_ROUTE_H
 #define KERNELS_QWEN4EXP_ROUTE_H
@@ -14,7 +14,7 @@
 static inline float rt_value(uint key) { return as_float(key & 0x80000000u ? key & 0x7fffffffu : ~key); }
 
 // Into a lane's queue of its 3 largest keys (q, largest first, their j in qj) when on: the keys taken after (lk, lj),
-// in the order the top 10 takes them (a larger key, then a lower j), or all of them. The keys come in order of j and
+// in rank order (a larger key, then a lower j), or all of them. The keys come in order of j and
 // move the queue only when larger, so of equal keys the lower j goes first.
 static inline void rt_fill(const uint key[RT_PER], bool on, bool all, uint lk, uint lj, uint q[3], uint qj[3]) {
   for (uint j = 0; j < RT_PER; j++) {
@@ -32,9 +32,9 @@ static inline void rt_fill(const uint key[RT_PER], bool on, bool all, uint lk, u
   }
 }
 
-// The 10 largest of a row's keys (topk_key's order, lane holding experts lane + RT_SG j) by its sub-group: lane k < 10
+// The top Q_USED keys (topk_key's order, lane holding experts lane + RT_SG j) by its sub-group: lane k < Q_USED
 // gets winner k's (key, expert), largest first, ties to the lower expert. The candidates are the keys at or above the
-// smallest of the 10 largest lane maxima, at most the 10th largest key. Up to RT_CAND go through cand (RT_SLM) to the
+// smallest of the Q_USED largest lane maxima, a lower bound on the last winner. Up to RT_CAND go through cand (RT_SLM) to the
 // lanes, 2 each, placed by the count before them; with more (equal keys), arg-max rounds over each lane's top 3.
 static inline uint2 rt_top(const uint key[RT_PER], __local uint2 *cand) {
   const uint lane = sg_lane();

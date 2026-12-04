@@ -3,15 +3,29 @@
 #ifndef QWEN4EXP_KERNEL_SIZES_H
 #define QWEN4EXP_KERNEL_SIZES_H
 
-#define Q_ATT_D 256
-#define Q_ATT_H 24  // query heads
-#define Q_ATT_KV 2  // KV heads; query head h reads KV head h / 12
+#define Q_35B_EMBD 2048
+#define Q_35B_HC_LR 256
+#define Q_35B_ATT_H 16
+#define Q_35B_USED 8
+
+#ifdef QWEN4_35B
+#define Q_EMBD Q_35B_EMBD
+#define Q_HC_LR Q_35B_HC_LR
+#define Q_ATT_H Q_35B_ATT_H
+#define Q_USED Q_35B_USED
+#else
 #define Q_EMBD 2560
+#define Q_HC_LR 320
+#define Q_ATT_H 24
+#define Q_USED 10
+#endif
+
+#define Q_ATT_D 256
+#define Q_ATT_KV 2
 #define Q_EPS 1e-6f
 #define Q_GDN_CONV 4
 #define Q_GDN_D 128  // head size
 #define Q_HC 4  // residual streams
-#define Q_HC_LR 320
 #define Q_IDX_BLOCK 4  // positions per pooled key
 #define Q_IDX_D 128
 #define Q_IDX_H 4  // indexer query heads
@@ -23,6 +37,5 @@
 #define Q_ROPE_SEC_T 11
 #define Q_ROPE_SEC_H 11
 #define Q_ROPE_SEC_W 10
-#define Q_USED 10
 
 #endif

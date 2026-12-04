@@ -13,10 +13,11 @@ engine_add_kernel_module(gemm_bf16_t4n2 SOURCE kernels/gemm.cl SOURCE_HPG kernel
                          OPTIONS -DBF16 -DTM=4 -DTN=2 -cl-intel-256-GRF-per-thread)
 engine_add_kernel_module(gemm_bf16_t4n1 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
                          OPTIONS -DBF16 -DTM=4 -DTN=1 -cl-intel-256-GRF-per-thread)
-# bf16, 32 tokens by 32 rows a sub-group, 11 sub-groups a work-group: one work-group covers the hyper-connections' 324
-# columns (kernels/gemm.cl).
-engine_add_kernel_module(gemm_bf16_t4n2s11 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
-                         OPTIONS -DBF16 -DTM=4 -DTN=2 -DGEMM_SG=11 -cl-intel-256-GRF-per-thread)
+# One work-group covers the hyper-connection down and inject outputs, 32 columns per sub-group.
+foreach(sg 9 11)
+  engine_add_kernel_module(gemm_bf16_t4n2s${sg} SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
+                           OPTIONS -DBF16 -DTM=4 -DTN=2 -DGEMM_SG=${sg} -cl-intel-256-GRF-per-thread)
+endforeach()
 # Each architecture's own modules (ADR-0061).
 add_subdirectory(models/qwen4exp)
 

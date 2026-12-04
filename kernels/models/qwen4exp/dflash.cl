@@ -28,16 +28,16 @@ __kernel void df_feat(__global const float *R, uint k, __global const StepPlan *
   float m = x[0];
   for (uint s = 1; s < Q_HC; s++) m += x[s * Q_EMBD];
   m *= Q_HC_MEAN;
-  out[(ulong)r * DF_FEAT + k * Q_EMBD + i] = f32_to_bf16(m);
+  out[(ulong)r * DF_FEAT(Q_EMBD) + k * Q_EMBD + i] = f32_to_bf16(m);
 }
 
 // The same for a prompt run's last rows (at most STEP_MAX_RUN), row j of them into out[j]: only the rows r0 .. r1 - 1
 // of the chunk, which this card holds. Groups (Q_EMBD / 64, STEP_MAX_RUN), 64.
 __kernel void p_df_feat(__global const float *R, __global const PromptPlan *runs, uint k, uint r0, uint r1,
                         __global ushort *out_all) {
-  // One launch for all the chunk's runs: run z's rows into out_all + z STEP_MAX_RUN DF_FEAT.
+  // One launch for all the chunk's runs: run z's rows into out_all + z STEP_MAX_RUN DF_FEAT(Q_EMBD).
   __global const PromptPlan *pp = runs + get_group_id(2);
-  __global ushort *out = out_all + (ulong)get_group_id(2) * STEP_MAX_RUN * DF_FEAT;
+  __global ushort *out = out_all + (ulong)get_group_id(2) * STEP_MAX_RUN * DF_FEAT(Q_EMBD);
   const uint n = pp->n, m = min(n, (uint)STEP_MAX_RUN), j = get_group_id(1), i = get_global_id(0);
   if (j >= m) return;
   const uint t = pp->row0 + n - m + j;
@@ -46,7 +46,7 @@ __kernel void p_df_feat(__global const float *R, __global const PromptPlan *runs
   float v = x[0];
   for (uint s = 1; s < Q_HC; s++) v += x[s * Q_EMBD];
   v *= Q_HC_MEAN;
-  out[(ulong)j * DF_FEAT + k * Q_EMBD + i] = f32_to_bf16(v);
+  out[(ulong)j * DF_FEAT(Q_EMBD) + k * Q_EMBD + i] = f32_to_bf16(v);
 }
 
 // RMS norm of row r with weight w (no +1): into out and as bf16 into outb, each when not null. Groups (width), 256.
@@ -83,15 +83,15 @@ __kernel void df_norm_head(__global const float *x, __global const float *w, __g
 }
 
 // One set of a convolution's taps over the block's rows: y_t = sum_o (base[set][o] + dyn_t[set][o][group]) x_{t-o},
-// where x_{t-1} is zero at a block's first row. dyn rows hold DF_KP weights, set-major, then tap, then group; base is
+// where x_{t-1} is zero at a block's first row. dyn rows are ordered by set, tap, then group; base is
 // [set][tap][Q_EMBD]. A tap's rows of x are read whole, so out may not be x. Groups (Q_EMBD / 64, width), 64.
 static inline float df_tap(__global const float *x, __global const float *dyn, uint set, __global const float *base,
                            __global const DraftPlan *plan, uint t, uint ch) {
-  __global const float *d = dyn + (ulong)t * DF_KP + set * (DF_KP / 2);
+  __global const float *d = dyn + (ulong)t * DF_KP(Q_EMBD) + set * (DF_KP(Q_EMBD) / 2);
   const uint g = ch / DF_GROUP;
   float y = (base[(2 * set) * Q_EMBD + ch] + d[g]) * x[(ulong)t * Q_EMBD + ch];
   if (t > plan->rows[t].row0)
-    y += (base[(2 * set + 1) * Q_EMBD + ch] + d[DF_KP / 4 + g]) * x[(ulong)(t - 1) * Q_EMBD + ch];
+    y += (base[(2 * set + 1) * Q_EMBD + ch] + d[DF_KP(Q_EMBD) / 4 + g]) * x[(ulong)(t - 1) * Q_EMBD + ch];
   return y;
 }
 
@@ -111,7 +111,7 @@ __kernel void df_finish(__global const float *P, uint ncards, __global const flo
                         __global const DraftPlan *plan, __global float *h) {
   uint ch = get_global_id(0), t = get_group_id(1);
   if (t >= plan->nrows) return;
-  __global const float *d = dyn + (ulong)t * DF_KP + DF_KP / 2;
+  __global const float *d = dyn + (ulong)t * DF_KP(Q_EMBD) + DF_KP(Q_EMBD) / 2;
   const uint g = ch / DF_GROUP;
   float a = 0.0f;
   for (uint c = 0; c < ncards; c++) a += P[((ulong)c * STEP_MAX_ROWS + t) * Q_EMBD + ch];
@@ -119,7 +119,7 @@ __kernel void df_finish(__global const float *P, uint ncards, __global const flo
   if (t > plan->rows[t].row0) {
     float b = 0.0f;
     for (uint c = 0; c < ncards; c++) b += P[((ulong)c * STEP_MAX_ROWS + t - 1) * Q_EMBD + ch];
-    y += (base[3 * Q_EMBD + ch] + d[DF_KP / 4 + g]) * b;
+    y += (base[3 * Q_EMBD + ch] + d[DF_KP(Q_EMBD) / 4 + g]) * b;
   }
   h[(ulong)t * Q_EMBD + ch] += y;
 }
@@ -127,7 +127,7 @@ __kernel void df_finish(__global const float *P, uint ncards, __global const flo
 // Rotary embedding over a whole head, pairs (i, i + 64), angle pos * base^(-2i / 128), as Qwen3's rotate_half.
 static inline float df_rope(__local const float *x, uint d, uint pos) {
   uint i = d % (DF_D / 2);
-  float theta = (float)pos * pow(DF_ROPE_BASE, -2.0f * (float)i / (float)DF_D);
+  float theta = (float)pos * pow(DF_ROPE_BASE(Q_EMBD), -2.0f * (float)i / (float)DF_D);
   float c = cos(theta), s = sin(theta);
   return d < DF_D / 2 ? x[i] * c - x[i + DF_D / 2] * s : x[i] * s + x[i + DF_D / 2] * c;
 }
@@ -158,31 +158,30 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
   rv[cell * DF_D + d] = V[(ulong)r * ld + c * DF_D + d];
 }
 
-// Attention, non-causal in the block: row r attends to its slot's positions lo_r .. its block's last. A block's rows
-// share their keys and values, so the work-group of its first row reads each cell once for all of them: it covers
-// the cells from the first row's lo (the block's smallest) in splits of DF_SPLIT, for one KV head's DF_GQA query
-// heads, and masks the cells before each row's own lo. Per row, query head and split it writes the weighted sum of V,
-// then the scores' maximum and sum (DF_PART floats). Groups (nkv, width, DF_SPLITS), DF_D.
-#define DF_SPLIT 64
-#define DF_SPLITS ((DF_WINDOW + STEP_MAX_RUN + DF_SPLIT - 1) / DF_SPLIT)  // a block's: its rows are at most a run's
-#define DF_PART (DF_D + 2)
-#define DF_GQA (DF_H / DF_KV)
-#define DF_PAIRS (STEP_MAX_RUN * DF_GQA)
+// One work-group scores a DF_SPLIT slice of the ring for four query heads and all the rows of a block.
+// The query-head tile bounds local storage at either GQA ratio. Each row sees positions from its own lo
+// through the block's last. Groups (nq / DF_ATTN_HEADS, width, DF_SPLITS), DF_D.
+#define DF_GQA (DF_H(Q_EMBD) / DF_KV(Q_EMBD))
+#if DF_GQA % DF_ATTN_HEADS
+#error "a KV head must cover whole query-head tiles"
+#endif
+#define DF_PAIRS (STEP_MAX_RUN * DF_ATTN_HEADS)
 #if DF_D != 2 * DF_SPLIT
 #error "df_attn's work-items score a split's cells in two halves of the pairs"
 #endif
 REQD_SG __kernel void df_attn(__global const float *Q, __global const float *rk, __global const float *rv, uint nq,
                               uint nkv, __global const DraftPlan *plan, __global float *part) {
   __local float q[DF_PAIRS][DF_D], p[DF_PAIRS][DF_SPLIT];
-  const uint c = get_group_id(0), b0 = get_group_id(1), s = get_group_id(2), d = get_local_id(0);
+  const uint tile = get_group_id(0), c = tile / (DF_GQA / DF_ATTN_HEADS), h0 = tile * DF_ATTN_HEADS;
+  const uint b0 = get_group_id(1), s = get_group_id(2), d = get_local_id(0);
   if (b0 >= plan->nrows || plan->rows[b0].row0 != b0) return;
-  const uint nb = plan->rows[b0].n, lo = plan->rows[b0].lo, np = nb * DF_GQA;
+  const uint nb = plan->rows[b0].n, lo = plan->rows[b0].lo, np = nb * DF_ATTN_HEADS;
   const uint n = plan->rows[b0].pos + nb - lo, i0 = s * DF_SPLIT;
   if (i0 >= n) return;
   const uint m = min((uint)DF_SPLIT, n - i0);
   // Pairs past the block's are zero, so every loop below runs a fixed count and its arrays stay in registers.
   for (uint j = 0; j < DF_PAIRS; j++)
-    q[j][d] = j < np ? Q[((ulong)(b0 + j / DF_GQA) * nq + c * DF_GQA + j % DF_GQA) * DF_D + d] : 0.0f;
+    q[j][d] = j < np ? Q[((ulong)(b0 + j / DF_ATTN_HEADS) * nq + h0 + j % DF_ATTN_HEADS) * DF_D + d] : 0.0f;
   barrier(CLK_LOCAL_MEM_FENCE);
   const ulong base = (ulong)plan->rows[b0].slot * DF_RING;
   const uint lane = sg_lane(), sg = sg_id(), nsg = get_num_sub_groups();
@@ -203,7 +202,7 @@ REQD_SG __kernel void df_attn(__global const float *Q, __global const float *rk,
         }
       }
       __attribute__((opencl_unroll_hint)) for (uint k = 0; k < DF_PAIRS / 2; k++)
-        if (j0 + k < np) p[j0 + k][i] = at >= plan->rows[b0 + (j0 + k) / DF_GQA].lo ? sc[k] * scale : -INFINITY;
+        if (j0 + k < np) p[j0 + k][i] = at >= plan->rows[b0 + (j0 + k) / DF_ATTN_HEADS].lo ? sc[k] * scale : -INFINITY;
     }
   }
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -219,7 +218,7 @@ REQD_SG __kernel void df_attn(__global const float *Q, __global const float *rk,
     }
     sum = sub_group_reduce_add(sum);
     if (lane == 0) {
-      __global float *po = part + (((ulong)(b0 + j / DF_GQA) * nq + c * DF_GQA + j % DF_GQA) * DF_SPLITS + s) * DF_PART;
+      __global float *po = part + (((ulong)(b0 + j / DF_ATTN_HEADS) * nq + h0 + j % DF_ATTN_HEADS) * DF_SPLITS + s) * DF_PART;
       po[DF_D] = mx;
       po[DF_D + 1] = sum;
     }
@@ -246,7 +245,7 @@ REQD_SG __kernel void df_attn(__global const float *Q, __global const float *rk,
     __attribute__((opencl_unroll_hint)) for (uint j = 0; j < DF_PAIRS; j++) acc[j] += p[j][i] * v;
   }
   __attribute__((opencl_unroll_hint)) for (uint j = 0; j < DF_PAIRS; j++)
-    if (j < np) part[(((ulong)(b0 + j / DF_GQA) * nq + c * DF_GQA + j % DF_GQA) * DF_SPLITS + s) * DF_PART + d] = acc[j];
+    if (j < np) part[(((ulong)(b0 + j / DF_ATTN_HEADS) * nq + h0 + j % DF_ATTN_HEADS) * DF_SPLITS + s) * DF_PART + d] = acc[j];
 }
 
 // df_attn's splits combined in order: into out and as bf16 into outb (rows nq DF_D apart). The splits are the

@@ -114,15 +114,15 @@ static std::vector<uint16_t> mtp_tensor(const std::string &dir, const std::strin
   return v;
 }
 
-uint32_t mtp_expert_count(const std::string &dir, uint32_t embd) {
+uint32_t mtp_expert_count(const std::string &dir, const Shape &shape) {
   const std::string path = dir + "/mtp.layers.0.mlp.gate.weight";  // the router: a BF16 row of embd for each expert
   struct stat st {};
   if (::stat(path.c_str(), &st) != 0) throw std::runtime_error("cannot open the MTP tensor " + path);
-  const uint64_t row = (uint64_t)embd * 2;
+  const uint64_t row = (uint64_t)shape.embd * 2;
   const uint64_t n = (uint64_t)st.st_size / row;
-  if ((uint64_t)st.st_size % row || !experts_built((uint32_t)n))
+  if ((uint64_t)st.st_size % row || n > UINT32_MAX || !shape.experts_built((uint32_t)n))
     throw std::runtime_error("the MTP layer's router has " + std::to_string((uint64_t)st.st_size) +
-                             " bytes: not rows of " + std::to_string(embd) + " values for an expert count with kernels");
+                             " bytes: not rows of " + std::to_string(shape.embd) + " values for an expert count with kernels");
   return (uint32_t)n;
 }
 

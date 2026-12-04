@@ -1,5 +1,5 @@
 // The n-gram table in RAM against the table read from the file: the same rows, value for value, for 4,096 tokens with
-// random predecessors. Needs the IQ3_S file, and about 27 GiB of host memory for the table.
+// random predecessors. Needs the model file and enough host memory to hold its table.
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -13,8 +13,10 @@ using namespace engine::qwen4exp;
 
 int main() {
   const std::string path = test::model_path();
-  if (path.empty()) return test::skip("the IQ3_S file is not in FLASH_MODEL_DIR");
+  if (path.empty()) return test::skip("model not found under FLASH_MODEL_DIR");
   GgufModel model(path);
+  const size_t width = (size_t)model.get_int("qwen4exp.embedding_length");
+  const uint64_t vocab = model.tensor("output.weight").rows();
   Ngram file(model);
   Ngram ram(model, 1u << 20, 128, true);
   if (file.in_ram() || !ram.in_ram()) {
@@ -26,8 +28,8 @@ int main() {
   std::mt19937 rng(11);
   std::vector<int32_t> t(n), p1(n), p2(n);
   for (uint32_t i = 0; i < n; i++)
-    t[i] = (int32_t)(rng() % 248000), p1[i] = (int32_t)(rng() % 248000), p2[i] = (int32_t)(rng() % 248000) - 1;
-  std::vector<float> a((size_t)n * 2560), b((size_t)n * 2560);
+    t[i] = (int32_t)(rng() % vocab), p1[i] = (int32_t)(rng() % vocab), p2[i] = (int32_t)(rng() % vocab) - 1;
+  std::vector<float> a((size_t)n * width), b((size_t)n * width);
   file.gather_rows(t.data(), p1.data(), p2.data(), n, a.data());
   ram.gather_rows(t.data(), p1.data(), p2.data(), n, b.data());
   if (std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) != 0) {

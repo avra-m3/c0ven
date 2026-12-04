@@ -7,12 +7,24 @@ import pytest
 from engine.models import ModelSetup
 from engine.models.qwen4exp import setup
 from engine.models.qwen4exp.setup import draft_dir, vision_file
+from engine.models.qwen4exp.tensors import TSV_QWEN4_35B, from_tsv
 from engine.process import model_module
+from tests.helpers import plan_options
 
 
 def test_the_setup_module_is_a_model_setup():
     found: ModelSetup = setup  # basedpyright checks the module against the Protocol
     assert model_module("qwen4exp") is found
+
+
+@pytest.mark.parametrize("cards", [1, 2])
+def test_qwen4_35b_plan_counts_only_the_backbone(cards: int):
+    table = from_tsv(TSV_QWEN4_35B)
+    plan = setup.memory_plan(table, plan_options(cards=cards, context=4096, slots=1, draft=False), served=True)
+    assert table.field("qwen4exp.block_count") == 41
+    assert table.field("qwen4exp.nextn_predict_layers") == 1
+    assert (plan.cards, plan.layers, plan.experts_total) == (cards, 40, 40 * 256)
+    assert plan.draft_per_card == 0
 
 
 def test_draft_dir_prefers_dflash(tmp_path: Path):

@@ -1,8 +1,8 @@
 // Level 4 (docs/TESTING.md): the image encoder (core/models/qwen4exp/vision.cpp) against reference rows for the same
 // images and video frame pairs. Gate, per image: the rows' mean cosine similarity at least 0.999 and the least at
 // least 0.95; no largest-error gate (docs/measurements/MEASUREMENTS.md#2026-10-17-encoder-reference says why).
-// encoder_test [reference dir, default $FLASH_REF_DIR/vision] [cards, default 2]; the encoder's file is
-// FLASH_MODEL_DIR's mmproj-Qwen3.8-Flash-Next-BF16.gguf. FLASH_ENCODER_OUT=<dir> writes the engine's rows there.
+// encoder_test [reference dir, default $FLASH_REF_DIR/vision] [cards, default 2] [projector GGUF].
+// FLASH_ENCODER_OUT=<dir> writes the engine's rows there.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -32,7 +32,8 @@ int main(int argc, char **argv) {
   const char *rd = std::getenv("FLASH_REF_DIR");
   const std::string dir = argc > 1 ? argv[1] : std::string(rd ? rd : "/scratch/probes") + "/vision";
   const char *md = std::getenv("FLASH_MODEL_DIR");
-  const std::string vision = std::string(md ? md : "/models") + "/mmproj-Qwen3.8-Flash-Next-BF16.gguf";
+  const std::string vision =
+      argc > 3 ? argv[3] : std::string(md ? md : "/models") + "/mmproj-Qwen3.8-Flash-Next-BF16.gguf";
   if (!std::ifstream(vision)) return test::skip("no " + vision);
   std::vector<std::string> names;
   for (const char *n : {"img64", "img252", "img4096", "vid64", "vid252"})
@@ -44,6 +45,7 @@ int main(int argc, char **argv) {
   opt.max_cards = argc > 2 ? (uint32_t)std::stoul(argv[2]) : 2;
   opt.max_ctx = 8192;
   opt.vision_path = vision;
+  const uint32_t width = (uint32_t)GgufModel(path).get_int("qwen4exp.embedding_length");
   qwen4exp::Model model(path, opt);
   std::printf("loaded on %u card(s); images up to %u tokens\n", model.info().cards, model.image_tokens_max());
   int failures = 0;
@@ -60,19 +62,24 @@ int main(int argc, char **argv) {
     const uint32_t tokens = gh / 2 * (gw / 2);
     EXPECT(pix.size() == (size_t)gh * gw * 768 * frames, "%s: %zu bytes of pixels", name.c_str(), pix.size());
     int32_t hdr[2];
-    std::memcpy(hdr, emb.data(), 8);
-    EXPECT((uint32_t)hdr[0] == tokens && hdr[1] == 2560, "%s: the reference has %d x %d", name.c_str(), hdr[0], hdr[1]);
-    const float *ref = reinterpret_cast<const float *>(emb.data() + 8);
+    EXPECT(emb.size() >= sizeof hdr, "%s: no reference header", name.c_str());
+    std::memcpy(hdr, emb.data(), sizeof hdr);
+    EXPECT((uint32_t)hdr[0] == tokens && (uint32_t)hdr[1] == width, "%s: the reference has %d x %d",
+           name.c_str(), hdr[0], hdr[1]);
+    const size_t values = (size_t)tokens * width;
+    EXPECT(emb.size() == sizeof hdr + values * sizeof(float), "%s: reference has %zu bytes", name.c_str(), emb.size());
     if (tokens > model.image_tokens_max()) {
       std::printf("%-8s %u tokens: over the limit, skipped\n", name.c_str(), tokens);
       continue;
     }
+    std::vector<float> ref(values);
+    std::memcpy(ref.data(), emb.data() + sizeof hdr, values * sizeof(float));
     qwen4exp::Image im;
     im.grid_h = gh;
     im.grid_w = gw;
     im.frames = frames;
     im.pixels = reinterpret_cast<const uint8_t *>(pix.data());
-    std::vector<float> out((size_t)tokens * 2560);
+    std::vector<float> out(values);
     for (int run = 0; run < 2; run++) {
       const auto t0 = std::chrono::steady_clock::now();
       model.encode_image(im, out.data());
@@ -81,15 +88,15 @@ int main(int argc, char **argv) {
     }
     if (const char *od = std::getenv("FLASH_ENCODER_OUT")) {  // <dir>/<name>.emb, the reference's format
       std::ofstream f(std::string(od) + "/" + name + ".emb", std::ios::binary);
-      const int32_t h[2] = {(int32_t)tokens, 2560};
+      const int32_t h[2] = {(int32_t)tokens, (int32_t)width};
       f.write(reinterpret_cast<const char *>(h), 8);
       f.write(reinterpret_cast<const char *>(out.data()), (std::streamsize)(out.size() * 4));
     }
     double maxerr = 0, maxref = 0, mincos = 1, sumcos = 0;
     for (uint32_t t = 0; t < tokens; t++) {
       double dot = 0, na = 0, nb = 0;
-      for (uint32_t i = 0; i < 2560; i++) {
-        const double r = ref[(size_t)t * 2560 + i], g = out[(size_t)t * 2560 + i];
+      for (uint32_t i = 0; i < width; i++) {
+        const double r = ref[(size_t)t * width + i], g = out[(size_t)t * width + i];
         maxref = std::max(maxref, std::fabs(r));
         const double e = std::fabs(r - g);
         maxerr = std::isnan(e) ? INFINITY : std::max(maxerr, e);

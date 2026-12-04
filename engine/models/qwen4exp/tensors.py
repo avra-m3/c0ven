@@ -1,9 +1,7 @@
-"""The GGUF tensor table: every tensor's name, type, shard, offset and size (ADR-0004: read with llama.cpp's `gguf`).
+"""The backbone tensor table: each tensor's name, type, shard, offset and size (ADR-0004).
 
-The control plane reads the table and passes offsets and types to the core in `open`; the core never parses the
-file. The committed docs/model/tensors-IQ3_S.tsv holds the same rows for the IQ3_S file, so tests run without it;
-tensors-UD-IQ4_XS.tsv holds them for Unsloth's UD-IQ4_XS file, an experiment: `from_tsv(TSV_UD_IQ4_XS)`. Each TSV
-has a JSON beside it with the first shard's short fields (`fields`), such as `qwen4exp.context_length`.
+The control plane reads the table to plan memory. The tables in docs/model/ hold the same rows so host tests run
+without the GGUFs. Each TSV has a JSON beside it with the first shard's short fields, such as `qwen4exp.context_length`.
 """
 
 from __future__ import annotations
@@ -25,6 +23,7 @@ from engine.gguf_files import shard_paths
 TABLES = Path(__file__).resolve().parents[3] / "docs" / "model"
 TSV = TABLES / "tensors-IQ3_S.tsv"
 TSV_UD_IQ4_XS = TABLES / "tensors-UD-IQ4_XS.tsv"
+TSV_QWEN4_35B = TABLES / "tensors-Qwen4-35B-A3B-UD-Q4_K_XL.tsv"
 _LAYER = re.compile(r"^blk\.(\d+)\.")
 FIELD_ARRAY_MAX = 64
 """The longest array `fields` keeps: the per-layer and per-head lists, not the tokenizer's."""
@@ -35,7 +34,7 @@ TOKEN_TEXTS = ("<|im_start|>", "<|im_end|>", "<|endoftext|>", "system", "assista
 and the newline, which the tokenizer writes as `\u010a`."""
 TOKEN_IDS = "c0ven.token_ids"
 """Not a field of the file: the key under which `fields` keeps the ids of TOKEN_TEXTS."""
-_CACHE_FORM = 2
+_CACHE_FORM = 3
 """Part of the cache's key: raised when what the cache keeps changes, so an older cache is read again."""
 
 
@@ -226,7 +225,23 @@ def read_fields(reader: gguf.GGUFReader) -> dict[str, object]:
     return out
 
 
+def _backbone(rows: list[FileTensor], fields: dict[str, object]) -> tuple[FileTensor, ...]:
+    arch = fields.get("general.architecture")
+    total = fields.get(f"{arch}.block_count")
+    nextn = fields.get(f"{arch}.nextn_predict_layers", 0)
+    if type(total) is not int or type(nextn) is not int or not 0 <= nextn < total:
+        raise ValueError(f"invalid block_count {total!r} or nextn_predict_layers {nextn!r}")
+    # block_count includes any embedded prediction layers. The drafter loads from its own files.
+    layers = total - nextn
+    found = {t.layer for t in rows if t.layer >= 0}
+    if any(i >= total for i in found) or sum(i < layers for i in found) != layers:
+        raise ValueError(f"tensor layer numbers disagree with block_count {total} and nextn_predict_layers {nextn}")
+    return tuple(t for t in rows if t.layer < layers)
+
+
 def from_gguf(path: Path) -> TensorTable:
+    """Read all shards of `path`, excluding trailing NextN blocks from the backbone.
+    Raise ValueError for invalid block counts."""
     paths = shard_paths(path)
     rows: list[FileTensor] = []
     fields: dict[str, object] = {}
@@ -247,7 +262,7 @@ def from_gguf(path: Path) -> TensorTable:
                     int(t.data_offset),
                 )
             )
-    return TensorTable(tuple(rows), paths, fields)
+    return TensorTable(_backbone(rows, fields), paths, fields)
 
 
 def to_tsv(table: TensorTable, path: Path) -> None:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import gguf
+import numpy as np
 import pytest
 
 from engine.api.interface import SplitKind
@@ -103,6 +105,48 @@ def test_every_tensor_has_a_split_rule():
     assert kinds["blk.1.ffn_down_exps.weight"] is SplitKind.EXPERT_COLUMNS
     assert kinds["per_layer_token_embd.weight"] is SplitKind.FILE
     assert kinds["output.weight"] is SplitKind.ROWS
+
+
+@pytest.mark.parametrize(
+    ("name", "kind"),
+    [
+        ("attn_qkv_gate.weight", SplitKind.ROWS),
+        ("ssm_beta_alpha.weight", SplitKind.ROWS),
+        ("hc_attn_down_inject.weight", SplitKind.WHOLE),
+        ("hc_ffn_down_inject.weight", SplitKind.WHOLE),
+    ],
+)
+def test_fused_tensor_splits(name: str, kind: SplitKind):
+    assert split_of(f"blk.0.{name}") is kind
+
+
+def write_nextn_file(path: Path, total: int, nextn: int) -> None:
+    writer = gguf.GGUFWriter(path, "qwen4exp")
+    writer.add_block_count(total)
+    writer.add_nextn_predict_layers(nextn)
+    for name in ("output.weight", "blk.0.ssm_a", "blk.1.attn_k.weight", "blk.2.nextn.eh_proj.weight"):
+        writer.add_tensor(name, np.ones(4, dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+def test_gguf_table_excludes_embedded_nextn(tmp_path: Path):
+    path = tmp_path / "model.gguf"
+    write_nextn_file(path, total=3, nextn=1)
+    for cache in (None, tmp_path / "cache", tmp_path / "cache"):
+        table = from_gguf_cached(path, cache)
+        assert table.layers == 2
+        assert set(table.by_name()) == {"output.weight", "blk.0.ssm_a", "blk.1.attn_k.weight"}
+
+
+@pytest.mark.parametrize(("total", "nextn"), [(3, 3), (2, 1), (5, 1)])
+def test_invalid_nextn_block_counts_are_rejected(tmp_path: Path, total: int, nextn: int):
+    path = tmp_path / "model.gguf"
+    write_nextn_file(path, total, nextn)
+    with pytest.raises(ValueError, match="block_count"):
+        from_gguf_cached(path, None)
 
 
 def test_the_table_is_read_from_the_gguf_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

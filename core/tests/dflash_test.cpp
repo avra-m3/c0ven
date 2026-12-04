@@ -13,7 +13,6 @@
 
 #include "ggml.h"
 #include "load/gguf.h"
-#include "models/qwen4exp/kernel_sizes.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/model.h"
 #include "test_util.h"
@@ -21,8 +20,6 @@
 using namespace engine;
 
 namespace {
-
-constexpr uint32_t E = Q_EMBD;
 
 std::vector<int32_t> tokens_of(const std::string &line) {
   std::vector<int32_t> v;
@@ -82,25 +79,25 @@ void rms_norm(float *x, const float *w, size_t n) {
   for (size_t i = 0; i < n; i++) x[i] = x[i] * rs * w[i];
 }
 
-void rope(float *x, uint32_t pos) {
+void rope(float *x, uint32_t pos, double base) {
   for (uint32_t i = 0; i < DF_D / 2; i++) {
-    const double th = pos * std::pow((double)DF_ROPE_BASE, -2.0 * i / DF_D);
+    const double th = pos * std::pow(base, -2.0 * i / DF_D);
     const float c = (float)std::cos(th), s = (float)std::sin(th), a = x[i], b = x[i + DF_D / 2];
     x[i] = a * c - b * s;
     x[i + DF_D / 2] = a * s + b * c;
   }
 }
 
-// The convolution's set (0 before a sublayer, 1 after it) over a block's rows x[t][E], dyn rows of DF_KP.
+// The convolution's set (0 before a sublayer, 1 after it) over a block's rows x[t][E], dyn rows of DF_KP(E).
 std::vector<float> conv(const std::vector<float> &x, const std::vector<float> &dyn, const std::vector<float> &base,
-                        uint32_t set, uint32_t n) {
+                        uint32_t set, uint32_t n, uint32_t E) {
   std::vector<float> y((size_t)n * E);
   for (uint32_t t = 0; t < n; t++)
     for (uint32_t ch = 0; ch < E; ch++) {
-      const float *d = &dyn[(size_t)t * DF_KP + set * (DF_KP / 2)];
+      const float *d = &dyn[(size_t)t * DF_KP(E) + set * (DF_KP(E) / 2)];
       const uint32_t g = ch / DF_GROUP;
       float v = (base[(2 * set) * E + ch] + d[g]) * x[(size_t)t * E + ch];
-      if (t > 0) v += (base[(2 * set + 1) * E + ch] + d[DF_KP / 4 + g]) * x[(size_t)(t - 1) * E + ch];
+      if (t > 0) v += (base[(2 * set + 1) * E + ch] + d[DF_KP(E) / 4 + g]) * x[(size_t)(t - 1) * E + ch];
       y[(size_t)t * E + ch] = v;
     }
   return y;
@@ -108,14 +105,15 @@ std::vector<float> conv(const std::vector<float> &x, const std::vector<float> &d
 
 // The CPU's final hidden rows of a block of n rows at positions pos0.., embedded as emb, over the context's features
 // feat (positions 0 .. feat.size() - 1).
-std::vector<float> reference(const std::string &dir, const std::vector<std::vector<float>> &feat,
-                             std::vector<float> h, uint32_t pos0, uint32_t n) {
-  const size_t nc = feat.size(), kvd = (size_t)DF_KV * DF_D, qd = (size_t)DF_H * DF_D;
-  auto fc = tensor(dir, "fc.weight", (size_t)E * DF_FEAT);
+std::vector<float> reference(const std::string &dir, const qwen4exp::DfConfig &cfg,
+                             const std::vector<std::vector<float>> &feat, std::vector<float> h, uint32_t pos0, uint32_t n) {
+  const uint32_t E = cfg.embd;
+  const size_t nc = feat.size(), kvd = (size_t)cfg.kv_heads * DF_D, qd = (size_t)cfg.heads * DF_D;
+  auto fc = tensor(dir, "fc.weight", (size_t)E * DF_FEAT(E));
   auto hnorm = tensor(dir, "hidden_norm.weight", E);
   std::vector<std::vector<float>> ctx(nc);
   each(nc, [&](size_t p) {
-    ctx[p] = matvec(fc, feat[p].data(), E, DF_FEAT);
+    ctx[p] = matvec(fc, feat[p].data(), E, DF_FEAT(E));
     rms_norm(ctx[p].data(), hnorm.data(), E);
   });
   fc.clear();
@@ -126,38 +124,38 @@ std::vector<float> reference(const std::string &dir, const std::vector<std::vect
     auto q = tensor(dir, p + "self_attn.q_proj.weight", qd * E), k = tensor(dir, p + "self_attn.k_proj.weight", kvd * E);
     auto v = tensor(dir, p + "self_attn.v_proj.weight", kvd * E), o = tensor(dir, p + "self_attn.o_proj.weight", E * qd);
     auto abase = tensor(dir, p + "attention_conv.base_kernel", 4 * E);
-    auto akp = tensor(dir, p + "attention_conv.kernel_projection.weight", (size_t)DF_KP * E);
+    auto akp = tensor(dir, p + "attention_conv.kernel_projection.weight", (size_t)DF_KP(E) * E);
     auto mbase = tensor(dir, p + "mlp_conv.base_kernel", 4 * E);
-    auto mkp = tensor(dir, p + "mlp_conv.kernel_projection.weight", (size_t)DF_KP * E);
-    auto gate = tensor(dir, p + "mlp.gate_proj.weight", (size_t)DF_FF * E);
-    auto up = tensor(dir, p + "mlp.up_proj.weight", (size_t)DF_FF * E);
-    auto down = tensor(dir, p + "mlp.down_proj.weight", (size_t)E * DF_FF);
+    auto mkp = tensor(dir, p + "mlp_conv.kernel_projection.weight", (size_t)DF_KP(E) * E);
+    auto gate = tensor(dir, p + "mlp.gate_proj.weight", (size_t)cfg.ff * E);
+    auto up = tensor(dir, p + "mlp.up_proj.weight", (size_t)cfg.ff * E);
+    auto down = tensor(dir, p + "mlp.down_proj.weight", (size_t)E * cfg.ff);
     // Keys and values: the context's (positions 0 ..), then the block's.
     std::vector<std::vector<float>> K(nc + n), V(nc + n);
     auto keys = [&](size_t j, const float *x, uint32_t pos) {
       auto kk = matvec(k, x, kvd, E);
-      for (uint32_t hh = 0; hh < DF_KV; hh++) {
+      for (uint32_t hh = 0; hh < cfg.kv_heads; hh++) {
         rms_norm(&kk[hh * DF_D], kn.data(), DF_D);
-        rope(&kk[hh * DF_D], pos);
+        rope(&kk[hh * DF_D], pos, cfg.rope_base);
       }
       K[j] = kk;
       V[j] = matvec(v, x, kvd, E);
     };
     each(nc, [&](size_t c) { keys(c, ctx[c].data(), (uint32_t)c); });
     // Attention.
-    std::vector<float> x = h, dyn((size_t)n * DF_KP);
+    std::vector<float> x = h, dyn((size_t)n * DF_KP(E));
     for (uint32_t t = 0; t < n; t++) {
       rms_norm(&x[(size_t)t * E], in_norm.data(), E);
-      auto d = matvec(akp, &x[(size_t)t * E], DF_KP, E);
-      std::copy(d.begin(), d.end(), dyn.begin() + (size_t)t * DF_KP);
+      auto d = matvec(akp, &x[(size_t)t * E], DF_KP(E), E);
+      std::copy(d.begin(), d.end(), dyn.begin() + (size_t)t * DF_KP(E));
     }
-    auto xc = conv(x, dyn, abase, 0, n);
+    auto xc = conv(x, dyn, abase, 0, n, E);
     std::vector<std::vector<float>> Q;
     for (uint32_t t = 0; t < n; t++) {
       auto qq = matvec(q, &xc[(size_t)t * E], qd, E);
-      for (uint32_t hh = 0; hh < DF_H; hh++) {
+      for (uint32_t hh = 0; hh < cfg.heads; hh++) {
         rms_norm(&qq[hh * DF_D], qn.data(), DF_D);
-        rope(&qq[hh * DF_D], pos0 + t);
+        rope(&qq[hh * DF_D], pos0 + t, cfg.rope_base);
       }
       Q.push_back(qq);
       keys(nc + t, &xc[(size_t)t * E], pos0 + t);
@@ -165,8 +163,8 @@ std::vector<float> reference(const std::string &dir, const std::vector<std::vect
     std::vector<float> a((size_t)n * E);
     for (uint32_t t = 0; t < n; t++) {
       std::vector<float> att(qd);
-      for (uint32_t hh = 0; hh < DF_H; hh++) {
-        const uint32_t kh = hh / (DF_H / DF_KV);
+      for (uint32_t hh = 0; hh < cfg.heads; hh++) {
+        const uint32_t kh = hh / (cfg.heads / cfg.kv_heads);
         // The row sees positions within DF_WINDOW of its own (the context's index is its position).
         const size_t lo = pos0 + t + 1 > DF_WINDOW ? pos0 + t + 1 - DF_WINDOW : 0;
         std::vector<double> s(K.size(), -1e300);
@@ -187,24 +185,24 @@ std::vector<float> reference(const std::string &dir, const std::vector<std::vect
       auto y = matvec(o, att.data(), E, qd);
       std::copy(y.begin(), y.end(), a.begin() + (size_t)t * E);
     }
-    auto y = conv(a, dyn, abase, 1, n);
+    auto y = conv(a, dyn, abase, 1, n, E);
     for (size_t i = 0; i < h.size(); i++) h[i] += y[i];
     // The MLP.
     x = h;
     for (uint32_t t = 0; t < n; t++) {
       rms_norm(&x[(size_t)t * E], post_norm.data(), E);
-      auto d = matvec(mkp, &x[(size_t)t * E], DF_KP, E);
-      std::copy(d.begin(), d.end(), dyn.begin() + (size_t)t * DF_KP);
+      auto d = matvec(mkp, &x[(size_t)t * E], DF_KP(E), E);
+      std::copy(d.begin(), d.end(), dyn.begin() + (size_t)t * DF_KP(E));
     }
-    xc = conv(x, dyn, mbase, 0, n);
+    xc = conv(x, dyn, mbase, 0, n, E);
     std::vector<float> m((size_t)n * E);
     for (uint32_t t = 0; t < n; t++) {
-      auto g = matvec(gate, &xc[(size_t)t * E], DF_FF, E), u = matvec(up, &xc[(size_t)t * E], DF_FF, E);
-      for (uint32_t i = 0; i < DF_FF; i++) g[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i];
-      auto r = matvec(down, g.data(), E, DF_FF);
+      auto g = matvec(gate, &xc[(size_t)t * E], cfg.ff, E), u = matvec(up, &xc[(size_t)t * E], cfg.ff, E);
+      for (uint32_t i = 0; i < cfg.ff; i++) g[i] = g[i] / (1.0f + std::exp(-g[i])) * u[i];
+      auto r = matvec(down, g.data(), E, cfg.ff);
       std::copy(r.begin(), r.end(), m.begin() + (size_t)t * E);
     }
-    y = conv(m, dyn, mbase, 1, n);
+    y = conv(m, dyn, mbase, 1, n, E);
     for (size_t i = 0; i < h.size(); i++) h[i] += y[i];
     // The context's keys stay; the block's are made again from the next layer's input.
   }
@@ -229,7 +227,8 @@ int main(int argc, char **argv) {
   const char *dd = std::getenv("FLASH_DFLASH_DIR");
   const std::string dir = dd ? dd : "/models/dflash";
   if (!engine::qwen4exp::is_dflash_dir(dir)) return test::skip("no DFlash 2 files in " + dir);
-  const int32_t mask = engine::qwen4exp::read_df_config(dir).mask_token;
+  const auto cfg = engine::qwen4exp::read_df_config(dir);
+  const uint32_t E = cfg.embd;
   EXPECT(argc >= 2, "usage: dflash_test <reference dir>");
   const uint32_t N = DF_WINDOW + 8, B = 8;
   std::vector<int32_t> toks;
@@ -279,9 +278,9 @@ int main(int argc, char **argv) {
     const GgufTensor &te = g.tensor("token_embd.weight");
     auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
     for (uint32_t t = 0; t < B; t++)
-      to_float(te.data + (uint64_t)(t ? mask : toks[N]) * te.row_bytes(), &emb[(size_t)t * E], E);
+      to_float(te.data + (uint64_t)(t ? cfg.mask_token : toks[N]) * te.row_bytes(), &emb[(size_t)t * E], E);
   }
-  auto ref = reference(dir, feat, emb, N, B);
+  auto ref = reference(dir, cfg, feat, emb, N, B);
   int failures = 0;
   // The head reads the block's rows after its first, so they are the ones normed.
   for (uint32_t t = 1; t < B; t++) {

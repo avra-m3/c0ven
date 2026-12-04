@@ -79,6 +79,14 @@ Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<st
   s.idx_d = size_of(meta, "attention.indexer.key_length");
   s.idx_topk = size_of(meta, "attention.indexer.top_k");
   s.compress_ratios = ints_of(meta, "attention.compress_ratios");
+  if (meta.contains("qwen4exp.nextn_predict_layers")) {
+    const uint32_t nextn = size_of(meta, "nextn_predict_layers");
+    if (nextn && (nextn >= s.layers || s.compress_ratios.size() != s.layers))
+      throw std::runtime_error("nextn_predict_layers and attention.compress_ratios do not match block_count");
+    // NextN blocks follow the decoder; the drafter loads its own weights.
+    s.layers -= nextn;
+    if (nextn) s.compress_ratios.resize(s.layers);
+  }
   if (!s.compress_ratios.empty())
     s.idx_block = (uint32_t)*std::max_element(s.compress_ratios.begin(), s.compress_ratios.end());
   s.attn_interval = size_of(meta, "full_attention_interval");
@@ -99,16 +107,20 @@ Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<st
 
 std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::string, GgufTensor> &tensors) {
   std::vector<std::string> bad;
+  struct KernelSizes { uint32_t embd, hc_lr, att_h, used; };
+  const KernelSizes sizes35b{Q_35B_EMBD, Q_35B_HC_LR, Q_35B_ATT_H, Q_35B_USED};
+  const KernelSizes flash{Q_EMBD, Q_HC_LR, Q_ATT_H, Q_USED};
+  const auto &kernel = s.is_35b() ? sizes35b : flash;
   const struct {
     const char *name;
     uint32_t file, built;
   } sizes[] = {
-      {"embedding_length", s.embd, Q_EMBD},
+      {"embedding_length", s.embd, kernel.embd},
       {"hyper_connection.count", s.hc, Q_HC},
-      {"hyper_connection.low_rank", s.hc_lr, Q_HC_LR},
+      {"hyper_connection.low_rank", s.hc_lr, kernel.hc_lr},
       {"ssm.state_size", s.gdn_d, Q_GDN_D},
       {"ssm.conv_kernel", s.gdn_conv, Q_GDN_CONV},
-      {"attention.head_count", s.att_h, Q_ATT_H},
+      {"attention.head_count", s.att_h, kernel.att_h},
       {"attention.head_count_kv", s.att_kv, Q_ATT_KV},
       {"attention.key_length", s.att_key, Q_ATT_D},
       {"attention.value_length", s.att_value, Q_ATT_D},
@@ -117,15 +129,16 @@ std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::st
       {"attention.indexer.key_length", s.idx_d, Q_IDX_D},
       {"attention.indexer.top_k", s.idx_topk, Q_IDX_TOPK},
       {"the largest of attention.compress_ratios", s.idx_block, Q_IDX_BLOCK},
-      {"expert_used_count", s.used, Q_USED},
+      {"expert_used_count", s.used, kernel.used},
       {"ple.ngram_size", s.ple_dil, Q_PLE_DIL},
   };
   for (const auto &f : sizes)
     if (f.file != f.built)
       bad.push_back(std::string(f.name) + " is " + std::to_string(f.file) + ", this build has " +
                     std::to_string(f.built));
-  if (s.experts != kBuiltExperts && s.experts != kBuiltExpertsSmall)
-    bad.push_back("expert_count is " + std::to_string(s.experts) + ", this build has kernels for 512 and 256");
+  if (!s.experts_built(s.experts))
+    bad.push_back("expert_count is " + std::to_string(s.experts) + ", this build has kernels for " +
+                  (s.is_35b() ? "256 at this embedding length" : "512 and 256"));
   if (s.rope_base != Q_ROPE_BASE) bad.push_back("rope.freq_base differs from this build's");
   if (s.rope_sections != std::vector<int64_t>{Q_ROPE_SEC_T, Q_ROPE_SEC_H, Q_ROPE_SEC_W, 0})
     bad.push_back("rope.dimension_sections differs from this build's " + std::to_string(Q_ROPE_SEC_T) + ", " +
@@ -189,10 +202,21 @@ std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::st
   return bad;
 }
 
-bool experts_built(uint32_t experts) { return experts == kBuiltExperts || experts == kBuiltExpertsSmall; }
+bool Shape::is_35b() const { return embd == Q_35B_EMBD; }
 
-std::string expert_module(const std::string &base, uint32_t experts) {
-  return experts == kBuiltExperts ? base : base + "_e" + std::to_string(experts);
+bool Shape::experts_built(uint32_t count) const {
+  return count == kBuiltExpertsSmall || (!is_35b() && count == kBuiltExperts);
+}
+
+std::string Shape::module(const std::string &op) const {
+  const std::string prefix = is_35b() ? "qwen4_35b" : "qwen4exp";
+  return op.empty() ? prefix : prefix + "_" + op;
+}
+
+std::string Shape::expert_module(const std::string &op, uint32_t count) const {
+  if (!experts_built(count)) throw std::invalid_argument("no kernel module for this expert count and embedding length");
+  const auto base = module(op);
+  return !is_35b() && count == kBuiltExpertsSmall ? base + "_e" + std::to_string(count) : base;
 }
 
 std::vector<std::string> split_mismatches(const Shape &s, const std::map<std::string, GgufTensor> &tensors, uint32_t n) {

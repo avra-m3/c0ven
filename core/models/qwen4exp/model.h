@@ -53,12 +53,14 @@ bool step_fits_ring(const StepIn *rows, uint32_t n, bool streamed, uint32_t row_
 // patches the encoder is built for: 16 pixels a side, 768 bytes, merged 2 x 2 (docs/spec/MODEL_VISION.md, sections 2,
 // 4.1 and 6; vision_sizes.h). meta: the model file's metadata.
 ImageShape image_shape_of(const std::map<std::string, GgufValue> &meta);
-// DFlash 2's files in its directory, as incoai/Qwen3.8-Flash-Next-DFlash2 publishes them (docs/MODEL_FILES.md).
+// DFlash 2's published files (docs/MODEL_FILES.md).
 inline constexpr const char *kDfWeights = "model.safetensors", *kDfConfig = "config.json";
 // Whether dir holds DFlash 2: both files. Throws for a directory of its tensors split one a file, the old layout.
 bool is_dflash_dir(const std::string &dir);
-// What DFlash 2's config.json gives beyond its tensors' sizes.
+// The dimensions, mask token and target layers in DFlash 2's config.json.
 struct DfConfig {
+  uint32_t embd, heads, kv_heads, ff;
+  float rope_base;
   int32_t mask_token = 0;                     // the token of a block's rows after its first: mask_token_id
   std::array<uint32_t, DF_LAYERS> targets{};  // the main layers whose outputs it reads, in its features' order
 };
@@ -69,8 +71,8 @@ DfConfig read_df_config(const std::string &dir);
 // is not BF16 or does not hold `elements` words. For tests: a load reads the file once (dflash.cpp).
 std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &name, size_t elements);
 // The MTP layer's routed experts: its router's rows, from the size of its file in dir. Throws when the file is not a
-// whole number of rows of embd values, or the count has no kernels.
-uint32_t mtp_expert_count(const std::string &dir, uint32_t embd);
+// whole number of rows of shape.embd values, or this shape has no kernel for the count.
+uint32_t mtp_expert_count(const std::string &dir, const Shape &shape);
 // The drafts a round makes by default: the draft layer's; DFlash 2 drafts a whole window in one pass.
 constexpr uint32_t kDraftMaxLayer = 3, kDraftMaxCap = STEP_MAX_RUN - 1;
 
@@ -92,8 +94,7 @@ class Model final : public engine::Model {
   // The most tokens an image may have: 0 without Options::vision_path.
   uint32_t image_tokens_max() const override { return vmax_tokens_; }
   ImageShape image_shape() const override { return image_shape_; }
-  // An image's rows of the text model's input (vision.cpp), image_tokens rows of 2,560 into out: what the prompt path
-  // reads at the image's block. For tests; prompt() runs it itself.
+  // Writes one row of embedding_length floats per image token into out. For tests; prompt() runs it itself.
   void encode_image(const Image &im, float *out);
 
   // One token of one sequence at position pos; p1 and p2 are the two tokens before it (kNoToken when absent). Its
@@ -131,8 +132,8 @@ class Model final : public engine::Model {
   void draft_start(uint32_t slot, uint32_t first) override;
   uint32_t draft_max_default() const override { return df_on_ ? kDraftMaxCap : kDraftMaxLayer; }
   uint32_t draft_max_cap() const override { return kDraftMaxCap; }
-  // For tests: card 0's features of the last decode step's row r (DF_FEAT bf16 values), and the last block pass's
-  // final normed rows the head read, each block's after its first (STEP_MAX_ROWS x DF_EMBD).
+  // For tests: card 0's features of the last decode step's row r (DF_FEAT(embd) bf16 values), and the last block pass's
+  // final normed rows the head read, each block's after its first (STEP_MAX_ROWS x embd).
   std::vector<uint16_t> df_features(uint32_t row);
   std::vector<float> df_hidden();
   // For tests: the last decode step's logits of row `row`, all the vocabulary's, from every card's share of the head.
@@ -354,7 +355,7 @@ class Model final : public engine::Model {
   GgufModel gguf_;
   ImageShape image_shape_;
   Shape shape_;  // the file's sizes; those still fixed at build time equal it once the constructor has checked them
-  std::string layer_module_, prompt_module_;  // the kernels built for shape_.experts
+  std::string layer_module_, prompt_module_;  // the kernels built for the main shape and expert count
   std::unique_ptr<ze::Runtime> rt_;
   std::unique_ptr<ze::Library> lib_;
   std::unique_ptr<ze::EventPool> events_;
@@ -408,16 +409,16 @@ class Model final : public engine::Model {
   std::unique_ptr<ze::EventPool> mevents_;
   // DFlash 2's plans, block embeddings, exchange events and candidates (dflash.cpp).
   bool df_on_ = false;
-  DfConfig dfc_;             // with df_on_
+  DfConfig dfc_{};            // with df_on_
   uint32_t mtp_experts_ = 0;  // with mtp_on_: the MTP layer's routed experts
   std::string mtp_module_;    // with mtp_on_: the kernel module built for that count
   DraftPlan *dfcplan_ = nullptr, *dfbplan_ = nullptr;
   float *dfembed_ = nullptr;
-  float *dfex_ = nullptr;  // the exchanges' partial sums, [2 DF_LAYERS][card][STEP_MAX_ROWS][DF_EMBD]
+  float *dfex_ = nullptr;  // the exchanges' partial sums, [2 DF_LAYERS][card][STEP_MAX_ROWS][embd]
   uint32_t *dtop_idx_ = nullptr, *dtop_n_ = nullptr;
   float *dtop_val_ = nullptr;
   std::unique_ptr<ze::EventPool> devents_;
-  uint16_t *pfeat_ = nullptr;      // [run][STEP_MAX_RUN][DF_FEAT]: each prompt run's last rows' features
+  uint16_t *pfeat_ = nullptr;      // [run][STEP_MAX_RUN][DF_FEAT(embd)]: each prompt run's last rows' features
   std::vector<uint32_t> dffirst_;  // [slot] the first position its ring holds
   float *embed_ = nullptr;   // the token's embedding row
   float *ngram_u_ = nullptr; // its n-gram rows

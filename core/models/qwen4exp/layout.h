@@ -13,11 +13,13 @@
 #include "kernel_sizes.h"
 #endif
 
-#define Q_HC_DIM (Q_HC * Q_EMBD)    // 10,240
+#define Q_HC_DIM (Q_HC * Q_EMBD)
 #define Q_HC_MEAN (1.0f / Q_HC)     // the streams' mean, and the scale of the hyper-connections' down and inject products
 #define Q_ATT_SCALE (1.0f / 16.0f)  // attention's 1 / sqrt(Q_ATT_D); shape.cpp asserts it
 
-#define Q_ATT_SLOTS 16  // p_attn_xmx's query slots a KV head: its 12 heads, rounded up to 8 (prompt_attn.cl)
+// p_attn_xmx handles a KV head's queries in groups of eight. The host allocates the same padded rows.
+#define Q_SLOTS_FOR_GQA(gqa) ((((gqa) + 7) / 8) * 8)
+#define Q_ATT_SLOTS Q_SLOTS_FOR_GQA(Q_ATT_H / Q_ATT_KV)
 
 #define Q_IDX_CELLS (Q_IDX_TOPK + Q_IDX_BLOCK - 1)  // llama.cpp keeps min(n_kv, 2,051) cells
 #define Q_IDX_BLOCKS (Q_IDX_TOPK / Q_IDX_BLOCK)       // 512
@@ -29,24 +31,22 @@
 
 // The DFlash 2 drafter (docs/MODEL_FILES.md, "The DFlash 2 drafter"): Qwen3-shaped layers that read the main
 // model's hidden states at five layers. Its norms take no +1.
-#define DF_EMBD 2560                  // its hidden size; the main file's embedding must equal it
 #define DF_LAYERS 5
-#define DF_FEAT (DF_LAYERS * DF_EMBD)  // 12,800: the five layers' means of the streams, one after another
-#define DF_H 32                       // query heads
-#define DF_KV 8                       // KV heads; query head h reads KV head h / 4
 #define DF_D 128
-#define DF_FF 7680
-#define DF_GROUP 16                   // channels sharing a convolution's dynamic weight
-#define DF_KP 640                     // a convolution's dynamic weights: 2 sets x 2 taps x 160 groups
-#define DF_WINDOW 2048                // a row attends to positions less than this far before it
-#define DF_RING 2112                  // K and V cells per slot: the window and a pass's rows past it
-#define DF_ROPE_BASE 10000.0f
+#define DF_GROUP 16             // channels sharing a convolution's dynamic weight
+#define DF_ATTN_HEADS 4         // query heads sharing df_attn's local tile
+#define DF_WINDOW 2048          // a row attends to positions less than this far before it
+#define DF_SPLIT 64             // ring cells a df_attn work-group scores
+#define DF_SPLITS ((DF_WINDOW + STEP_MAX_RUN + DF_SPLIT - 1) / DF_SPLIT)
+#define DF_PART (DF_D + 2)      // partial weighted value, maximum score and sum of weights
+#define DF_RING 2112            // K and V cells per slot: the window and a pass's rows past it
 #define DF_EPS 1e-6f
-#ifdef __OPENCL_C_VERSION__
-#if Q_EMBD != DF_EMBD
-#error "dflash.cl mixes the main model's embedding with the drafter's hidden size"
-#endif
-#endif
+#define DF_H(e) ((e) == 2048 ? 16 : 32)
+#define DF_KV(e) ((e) == 2048 ? 2 : 8)
+#define DF_ROPE_BASE(e) ((e) == 2048 ? 10000000.0f : 10000.0f)
+#define DF_FF(e) (3 * (e))
+#define DF_KP(e) (4 * ((e) / DF_GROUP))  // two sets of two taps per group
+#define DF_FEAT(e) (DF_LAYERS * (e))     // the target layers' means of the streams, one after another
 
 // The decode step's doorbell with the CPU (ADR-0011): the reader does a system-scope acquire fence, then a volatile
 // load. Card 0 writes one record per layer in host memory, its step last; the CPU computes the misses and answers by

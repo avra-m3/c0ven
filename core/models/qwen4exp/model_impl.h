@@ -199,12 +199,12 @@ struct Model::DfCard {
     float *in_norm = nullptr, *post_norm = nullptr, *qn = nullptr, *kn = nullptr;
     // qkv: q's rows, then k's and v's; gu: gate's, then up's.
     uint16_t *qkv = nullptr, *o = nullptr, *gu = nullptr, *down = nullptr;
-    float *abase = nullptr, *mbase = nullptr;  // the convolutions' fixed taps, [set][tap][DF_EMBD]
-    uint16_t *akp = nullptr, *mkp = nullptr;   // their dynamic taps' projections, DF_KP rows
+    float *abase = nullptr, *mbase = nullptr;  // the convolutions' fixed taps, [set][tap][embd]
+    uint16_t *akp = nullptr, *mkp = nullptr;   // their dynamic taps' projections, DF_KP(embd) rows
     float *rk = nullptr, *rv = nullptr;        // the ring: [slot][DF_RING][nkv][DF_D], a cell at position % DF_RING
   };
   Layer layers[DF_LAYERS];
-  // The decode step's features of its rows, bf16 [STEP_MAX_ROWS][DF_FEAT] (Model::record writes them).
+  // The decode step's features of its rows, bf16 [STEP_MAX_ROWS][DF_FEAT(embd)] (Model::record writes them).
   uint16_t *feat = nullptr;
   // Buffers, STEP_MAX_ROWS rows; the bf16 ones are read by mv_xmx_bf16 in whole tiles of 8 rows.
   float *ctx = nullptr, *h = nullptr, *x = nullptr, *xc = nullptr, *dyn = nullptr, *qkv = nullptr, *q = nullptr,

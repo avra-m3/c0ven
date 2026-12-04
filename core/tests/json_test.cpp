@@ -26,15 +26,18 @@ bool throws(const std::string &text) {
   return false;
 }
 
-// The config.json incoai/Qwen3.8-Flash-Next-DFlash2 publishes, trimmed to the values the core reads and a few it
-// does not.
-std::string config(const std::string &hidden) {
-  return R"({"architectures": ["DFlash2DraftModel"], "dflash_config": {"block_size": 8, "conv_group_size": 16,
-    "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256, "target_layer_ids": [5, 15, 25, 35, 45]},
-    "head_dim": 128, "hidden_size": )" + hidden + R"(, "intermediate_size": 7680,
-    "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8, "pad_token_id": null,
-    "rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 10000, "rope_type": "default"},
-    "sliding_window": 2048, "tie_word_embeddings": false, "use_sliding_window": true})";
+// DFlash 2's published configs, trimmed to the fields the core reads.
+std::string config(const std::string &hidden, bool qwen4 = false) {
+  const std::string shape = qwen4
+      ? R"("num_attention_heads": 16, "num_key_value_heads": 2, "intermediate_size": 6144,
+           "rope_parameters": {"rope_theta": 10000000},)"
+      : R"("num_attention_heads": 32, "num_key_value_heads": 8, "intermediate_size": 7680,
+           "rope_parameters": {"rope_theta": 10000},)";
+  const char *targets = qwen4 ? "[19, 23, 27, 31, 35]" : "[5, 15, 25, 35, 45]";
+  return R"({"hidden_size": )" + hidden + "," + shape + R"(
+    "head_dim": 128, "num_hidden_layers": 5, "rms_norm_eps": 1e-06, "sliding_window": 2048,
+    "dflash_config": {"block_size": 8, "conv_group_size": 16, "conv_kernel_size": 2,
+                      "mask_token_id": 248077, "target_layer_ids": )" + targets + "}}";
 }
 
 }  // namespace
@@ -69,14 +72,20 @@ int main() {
     EXPECT(c.targets[0] == 5 && c.targets[4] == 45, "the layers it reads");
   }
   {
-    write("config.json", config("4096"));
+    write("config.json", config("2048", true));
+    const auto c = engine::qwen4exp::read_df_config(dir.string());
+    EXPECT(c.embd == 2048 && c.heads == 16 && c.kv_heads == 2 && c.ff == 6144, "35B drafter dimensions");
+    EXPECT(c.rope_base == 10000000 && c.targets.front() == 19 && c.targets.back() == 35, "35B rotation and targets");
+  }
+  for (const char *hidden : {"4096", "2048"}) {
+    write("config.json", config(hidden));
     bool refused = false;
     try {
       engine::qwen4exp::read_df_config(dir.string());
     } catch (const std::runtime_error &) {
       refused = true;
     }
-    EXPECT(refused, "a hidden size other than the build's");
+    EXPECT(refused, "unsupported or mixed drafter dimensions");
   }
   {
     std::filesystem::remove(dir / "model.safetensors");

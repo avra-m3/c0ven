@@ -404,8 +404,7 @@ REQD_SG __kernel void gdn_commit(__global const float *u, uint nch, __global con
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Sparse attention (section 3). This card's share: nq query heads (12 per card on two cards) and nkv KV heads; local
-// query head lh reads local KV head lh / 12.
+// Sparse attention (section 3). Local query head lh reads KV head lh / (nq / nkv).
 
 // Q rows hold nq heads of 512: query (256) then gate (256). K and V rows hold nkv heads of 256. Work-groups
 // [0, nq) norm and rotate the queries in place; [nq, nq + nkv) norm and rotate the keys and store keys and values in
@@ -774,7 +773,7 @@ static inline float2 rt_softmax(__global const float *logits) {
   return (float2)(mx, sub_group_reduce_add(sum));
 }
 
-// Row r's results from its winners (lane k < 10: expert id, logit v, slot) and the softmax's (max, sum): the experts,
+// Row r's results from its winners (lane k < Q_USED: expert id, logit v, slot) and the softmax's (max, sum): the experts,
 // weights and slots, nmiss[r], and with a job, the misses and the routed experts. Returns the row's miss count.
 static inline uint rt_finish(uint r, int id, float v, int slot, float2 ms, __global int *ids_all, __global float *w_all,
                              __global int *slots_all, __global uint *nmiss, __global MissJob *job) {
@@ -832,7 +831,7 @@ static inline int route(uint r, __global const float *rl, __global const int *sl
 }
 
 // The router (4.2), a sub-group per row so nothing waits on a work-group barrier: softmax over the Q_EXPERTS logits (rl rows
-// hold them, then the shared expert's gate), the 10 largest, weights renormalised, into ids, w and slots at r * Q_USED
+// hold them, then the shared expert's gate), the Q_USED largest, weights renormalised, into ids, w and slots at r * Q_USED
 // (slot_map: an int per expert, negative when not cached), the uncached count into nmiss[r]. With jobs (card 0), row
 // r's MissJob gets the misses and x when there are any, then the step's number. Groups (width), 16.
 REQD_SG __kernel void router(__global const float *rl, __global const int *slot_map, __global const float *x,
@@ -881,7 +880,7 @@ __kernel void moe_combine(__global const float *y, __global const float *w, __gl
 }
 
 // The step's cached experts grouped (MoeGroup): every assignment a = r * Q_USED + k of the plan's rows whose slot is
-// on the card joins its expert's group. A row routes to 10 distinct experts, so an expert has at most one assignment
+// on the card joins its expert's group. A row routes to distinct experts, so an expert has at most one assignment
 // per row; one that more than MOE_GROUP_MAX rows route to takes a group for each MOE_GROUP_MAX of its assignments, in
 // order. Groups are numbered by their first assignment, and members ordered, so the result does not depend on
 // scheduling. One work-group of GROUP_WG, a work-item an assignment.
@@ -976,7 +975,7 @@ static inline void group_row(int slot, __global MoeGroup *groups, __global uint 
 }
 
 // router and moe_group in one launch: sub-group r routes row r, then the work-group groups the slots. A step of one
-// row splits the routing: sub-group 0 takes the top 10, 1 the softmax's sum, 2 copies slot_map to local memory, and
+// row splits the routing: sub-group 0 takes the top Q_USED, 1 the softmax's sum, 2 copies slot_map to local memory, and
 // the others copy x to the MissJob, misses or not; after a barrier, sub-group 0 finishes, publishes the job and
 // groups the row's slots. Groups 1, GROUP_WG.
 REQD_SG __kernel void router_group(__global const float *rl, __global const int *slot_map, __global const float *x,
@@ -1039,9 +1038,9 @@ __kernel void swiglu_rows(__global const float *g, __global const float *u, uint
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The PLE module on layer 1 (MODEL_IO.md, 1.3). k rows = W_k u (4 x 2560), v rows = W_v u (2560).
+// The PLE module on layer 1 (MODEL_IO.md, 1.3). k rows = W_k u (Q_HC x Q_EMBD), v rows = W_v u (Q_EMBD).
 
-// Per stream s and row: the gate sigma(sign(a) sqrt(max(|a|, 1e-6))), a = norm(k_s) . norm(R_s) / sqrt(2560)
+// Per stream s and row: the gate sigma(sign(a) sqrt(max(|a|, 1e-6))), a = norm(k_s) . norm(R_s) / sqrt(Q_EMBD)
 // (steps 1, 3, 4). Groups (Q_HC, width), 256.
 __kernel void ple_gate(__global const float *k, __global const float *R, __global const float *gk,
                        __global const float *gq, __global const StepPlan *plan, __global float *gates) {
@@ -1136,7 +1135,7 @@ __kernel void mtp_norm_e(__global const float *e, __global const float *g, __glo
   for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) out[(ulong)r * Q_EMBD + i] = x[i] * rs * g[i];
 }
 
-// mtp_norm_h: out[r] = RMSNorm(H[src_row(r)]) * g over all 10,240 values at once (not per stream). src_row: rows of
+// mtp_norm_h: out[r] = RMSNorm(H[src_row(r)]) * g over all Q_HC_DIM values at once (not per stream). src_row: rows of
 // H in order, or, with chain, the row in 4-bit field r of plan->pad (the draft before's own residual). Groups
 // (width), 256.
 __kernel void mtp_norm_h(__global const float *H, __global const float *g, uint chain, __global const StepPlan *plan,

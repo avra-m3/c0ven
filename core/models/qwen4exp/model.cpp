@@ -22,6 +22,7 @@
 #include "ggml.h"
 #include "load/runs.h"
 #include "models/qwen4exp/layout.h"
+#include "models/qwen4exp/packed_weights.h"
 #include "models/qwen4exp/split_decode.h"
 #include "quant.h"
 #include "util/cache_dir.h"
@@ -134,7 +135,10 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     if (bad.size() > 5) why += "; and " + std::to_string(bad.size() - 5) + " more";
     throw std::runtime_error(path + ": this build cannot run a file of this shape: " + why);
   }
-  if (!opt_.routing_profile) opt_.routing_profile = ENGINE_QWEN4EXP_ROUTING_PROFILE;
+  if (!opt_.routing_profile) {
+    // The bundled counts rank Flash-Next's experts; the same ids on Qwen4 name different weights.
+    opt_.routing_profile = shape_.is_35b() ? "" : ENGINE_QWEN4EXP_ROUTING_PROFILE;
+  }
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
   rt_ = std::make_unique<ze::Runtime>(1);
   lib_ = std::make_unique<ze::Library>(*rt_);
@@ -149,8 +153,8 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   }
   if (const auto bad = split_mismatches(shape_, gguf_.tensors(), ncards_); !bad.empty())
     throw std::runtime_error(path + ": this file does not split over " + std::to_string(ncards_) + " cards: " + bad[0]);
-  layer_module_ = expert_module("qwen4exp", shape_.experts);
-  prompt_module_ = expert_module("qwen4exp_prompt", shape_.experts);
+  layer_module_ = shape_.expert_module("", shape_.experts);
+  prompt_module_ = shape_.expert_module("prompt", shape_.experts);
   // The copy engines read an anonymous arena through a userptr binding of each copy's source (ADR-0035, item 2), which
   // needs no shared system USM. Out of fault mode (ADR-0037) the cards report none: 0x0 here.
   for (uint32_t c = 0; c < ncards_ && opt_.anon_arena; c++)
@@ -248,8 +252,8 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   }
   if (!opt_.mtp_dir.empty() && !init_dflash()) {
     mtp_on_ = true;
-    mtp_experts_ = mtp_expert_count(opt_.mtp_dir, shape_.embd);
-    mtp_module_ = expert_module("qwen4exp", mtp_experts_);
+    mtp_experts_ = mtp_expert_count(opt_.mtp_dir, shape_);
+    mtp_module_ = shape_.expert_module("", mtp_experts_);
     mplan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
     std::memset(mplan_, 0, sizeof(StepPlan));
     mrest_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
@@ -654,22 +658,14 @@ void Model::load_card(Card &card) {
   const uint32_t S = opt_.slots;
 
   card.grids = upload<uint8_t>(card, codebooks().data(), QGRID_BYTES);
-  auto raw = [&](const std::string &name) {
-    const GgufTensor &t = src(name);
-    if (t.type == QT_F16) {  // only blk.1.ple_conv1d: widened to f32 once
-      std::vector<float> f(t.elements());
-      ggml_get_type_traits(GGML_TYPE_F16)->to_float(t.data, f.data(), (int64_t)f.size());
-      return upload<uint8_t>(card, f.data(), f.size() * 4);
-    }
-    return upload<uint8_t>(card, t.data, t.bytes);
-  };
-  auto need_f32 = [&](const GgufTensor &t) {
-    if (t.type != QT_F32 && t.type != QT_F16)
-      throw std::runtime_error(t.name + " is " + ggml_type_label(t.type) + "; the engine reads it as F32");
-  };
   auto f32 = [&](const std::string &name) {
-    need_f32(src(name));
-    return reinterpret_cast<float *>(raw(name));
+    const GgufTensor &t = src(name);
+    if (t.type == QT_F32) return upload<float>(card, t.data, t.bytes);
+    if (t.type != QT_F16 && t.type != QT_BF16)
+      throw std::runtime_error(name + " is " + ggml_type_label(t.type) + "; the engine reads it as F32");
+    std::vector<float> f(t.elements());
+    ggml_get_type_traits((ggml_type)t.type)->to_float(t.data, f.data(), (int64_t)f.size());
+    return upload<float>(card, f.data(), f.size() * sizeof(float));
   };
   // A tensor the kernels take as BF16, as BF16 values from the type the file stores it in. A file may store one in
   // another type (blk.1.ple_key is Q2_0 in the Q2_0 file; Unsloth's UD-IQ4_XS has Q8_0 and F32 ones). F32 values are
@@ -702,7 +698,7 @@ void Model::load_card(Card &card) {
   auto up16 = [&](const std::vector<uint16_t> &v) { return upload<uint16_t>(card, v.data(), v.size() * 2); };
   auto bf16 = [&](const std::string &name) {
     const GgufTensor &t = src(name);
-    if (t.type == QT_BF16) return reinterpret_cast<uint16_t *>(raw(name));
+    if (t.type == QT_BF16) return upload<uint16_t>(card, t.data, t.bytes);
     return up16(bf16_values(t));
   };
   // Two tensors' BF16 values one after the other, in one upload.
@@ -757,19 +753,33 @@ void Model::load_card(Card &card) {
                             {"hc_ffn_norm.weight", "hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight"}};
     for (int i = 0; i < 2; i++) {
       L.hc_norm[i] = f32(blk(l, hn[i][0]));
-      // down's 320 rows, then inject's 4: one product for both in the prompt path
-      L.hc_down[i] = bf16_pair(blk(l, hn[i][1]), blk(l, hn[i][3]));
+      const std::string packed = blk(l, i == 0 ? "hc_attn_down_inject.weight" : "hc_ffn_down_inject.weight");
+      if (const auto *t = gguf_.find(packed)) {
+        check_matrix(*t, shape_.hc_dim(), shape_.hc_lr + shape_.hc);
+        L.hc_down[i] = bf16(packed);
+      } else {
+        L.hc_down[i] = bf16_pair(blk(l, hn[i][1]), blk(l, hn[i][3]));
+      }
       L.hc_inj[i] = L.hc_down[i] + (size_t)shape_.hc_lr * shape_.hc_dim();
       L.hc_up[i] = hc_up_rows(blk(l, hn[i][2]));
     }
     if (!L.attn) {
-      L.qkv = mat(card, src(blk(l, "attn_qkv.weight")), qkv_rows);
-      L.z = mat(card, src(blk(l, "attn_gate.weight")), z_rows);
+      auto pair = [&](const char *packed, const char *a, const char *b, uint32_t na, uint32_t nb) {
+        const std::string name = blk(l, packed);
+        if (gguf_.find(name)) return split_weights(src(name), shape_.embd, na, nb);
+        return std::array<GgufTensor, 2>{src(blk(l, a)), src(blk(l, b))};
+      };
+      const uint32_t conv = 2 * shape_.gdn_kh * shape_.gdn_d + shape_.gdn_inner;
+      const auto qz = pair("attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight", conv, shape_.gdn_inner);
+      L.qkv = mat(card, qz[0], qkv_rows);
+      L.z = mat(card, qz[1], z_rows);
       L.out = mat(card, src(blk(l, "ssm_out.weight")), {{0, shape_.embd}}, out_cols);
       {
         std::vector<uint16_t> v;
-        for (const char *n : {"ssm_alpha.weight", "ssm_beta.weight"}) {
-          const GgufTensor &t = src(blk(l, n));
+        const auto ba = pair("ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight",
+                             shape_.gdn_vh, shape_.gdn_vh);
+        for (const unsigned i : {1u, 0u}) {  // The kernel takes alpha before beta.
+          const auto &t = ba[i];
           const std::vector<uint16_t> w = bf16_values(t);
           const uint64_t K = t.shape[0];
           for (auto &r : vh) v.insert(v.end(), w.begin() + r.first * K, w.begin() + (r.first + r.second) * K);
@@ -1467,7 +1477,8 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
     // DFlash 2 reads the layer's output (dflash.cpp).
     for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++)
       if (l == dfc_.targets[k])
-        L.launch(kernel(c, "qwen4exp_dflash", "df_feat"), {card.R, k, plan, card.df->feat}, shape_.embd / 64, W, 1, 64);
+        L.launch(kernel(c, shape_.module("dflash"), "df_feat"), {card.R, k, plan, card.df->feat},
+                 shape_.embd / 64, W, 1, 64);
   }
   record_head(L, card, plan, W);
   L.close();

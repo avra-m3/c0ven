@@ -511,7 +511,7 @@ void Model::ring_resize(uint32_t R) {
   for (auto &card : cards_) {
     for (auto &L : card->layers) {
       if (!L.attn) continue;
-      card->up->launch(kernel(card->c, "qwen4exp", "kvs_trim"), {L.where, L.spage, L.ref, L.kst, R}, 1, 1, 1, 1024);
+      card->up->launch(kernel(card->c, layer_module_, "kvs_trim"), {L.where, L.spage, L.ref, L.kst, R}, 1, 1, 1, 1024);
     }
     card->up->synchronize();
   }
@@ -530,7 +530,7 @@ void Model::kvs_drop(uint32_t slot, uint32_t pages) {
   for (auto &card : cards_) {
     for (auto &L : card->layers) {
       if (!L.attn) continue;
-      card->up->launch(kernel(card->c, "qwen4exp", "kvs_drop"),
+      card->up->launch(kernel(card->c, layer_module_, "kvs_drop"),
                        {card->ptab, npp_, kv_pages_, slot, pages, L.where, L.spage, L.ref}, 64, 1, 1, 256);
     }
     card->up->synchronize();

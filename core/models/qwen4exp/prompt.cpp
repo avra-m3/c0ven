@@ -128,7 +128,7 @@ void Model::load_prompt(Card &card) {
   P.kh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
   P.vh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
   P.apart = f32((uint64_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN * card.nq * shape_.att_splits() * (shape_.att_key + 2));
-  P.hp = card.nkv * Q_ATT_SLOTS;
+  P.hp = card.nkv * shape_.att_slots();
   P.qt = u16(T * shape_.att_key * P.hp);
   // The pooled keys split for p_idx_score_xmx (p_idx_ksplit).
   P.ikh = u16((uint64_t)kv_pages_ / ncards_ * shape_.idx_d);
@@ -437,6 +437,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   }
   const uint32_t c = card.c, C = ncards_;
   auto q4 = [&](const char *name) { return kernel(c, prompt_module_, name); };
+  const std::string attn_module = shape_.module("attn");
   const PromptPlan *pp = pplan_;
   // The runs' plans and positions, for the kernels that follow a sequence: each runs once for all of them, by row or
   // with a group a run (z, `runs` of them); p_kv16 and the long runs' attention once a run, as kh and vh hold one.
@@ -447,7 +448,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   const uint32_t zero = 0;
   const uint32_t nb_max = opt_.max_ctx / shape_.idx_block, mt = max_tiles(T, shape_.used, shape_.experts);
   // tm tiles of 8 tokens and tn tiles of 16 rows a sub-group, sg sub-groups a work-group (kernels/gemm.cl): 8, 2
-  // and 4, or for bf16 4, 2 or 1 and 4 (modules gemm_bf16_t4n<tn>), or 4, 2 and 11 (gemm_bf16_t4n2s11). y2: a second
+  // and 4, or for bf16 4, 2 or 1 and 4 (modules gemm_bf16_t4n<tn>), or 4, 2 and 9 or 11 (gemm_bf16_t4n2s<sg>). y2: a second
   // fp16 output, or null. nt and rows, for x and y from a row other than 0: where the count of tokens is, and the most.
   // Weights larger than the cards' 18 MiB cache (docs/measurements/MEASUREMENTS.md#2026-10-11-level-zero-report) are taken in
   // bands of 4 blocks of rows.
@@ -515,12 +516,12 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   auto hc_mix = [&](const Layer &Ly, uint32_t i, bool normed, uint32_t block) {
     const uint32_t rows = r1 - r0;
     if (!normed) L.launch(q4("p_hc_norm"), {P.R, Ly.hc_norm[i], pp, P.rr, P.nb, r0, r1}, shape_.hc, rows, 1, 256);
-    // Tiles of 4 tokens: faster with K or N short (docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-gemm-tiles). From 1,024
-    // rows one work-group takes all 324 columns, reading its tokens once (docs/measurements/MEASUREMENTS.md#2026-10-17-hc-lowrank).
+    // One 32-column tile per sub-group covers the low rank and inject rows in one work-group
+    // (docs/measurements/MEASUREMENTS.md#2026-10-17-hc-lowrank).
     const uint16_t *nb = P.nb + (size_t)r0 * shape_.hc_dim();
     const uint32_t lrw = lri_w(shape_), lr_cols = shape_.hc_lr + shape_.hc;
     float *lr = P.lr + (size_t)r0 * lrw;
-    if (rows >= 1024)  // every column in one work-group: a tile of 32 columns for each 32 of them (11 for 324)
+    if (rows >= 1024)
       gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 2,
            nullptr, (lr_cols + 31) / 32, nown, rows);
     else
@@ -603,7 +604,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.launch(q4("p_idx_ksplit"), {Ly.pooled, card.ptab, npp_, nbl, runs_p, P.ikh, P.ikl, c, C}, nbl, 1, runs,
                shape_.idx_d);
       L.launch(q4("p_idx_qsplit"), {P.iq, P.iqh, P.iql}, T, 1, 1, shape_.idx_d);
-      L.launch(kernel(c, "qwen4exp_attn", "p_idx_score_xmx"),
+      L.launch(kernel(c, attn_module, "p_idx_score_xmx"),
                {P.iqh, P.iql, P.ikh, P.ikl, card.ptab, npp_, nbl, runs_p, P.scores, c, C}, (nbl + kIdxXmxBlocks - 1) / kIdxXmxBlocks,
                (T + kIdxXmxRows - 1) / kIdxXmxRows, runs, 16 * kIdxXmxSg);
       L.launch(q4("p_idx_cand"), {P.scores, nbl, runs_p, P.blocks, P.bscores, P.cand, c, C}, T, 1, 1, 1024);
@@ -619,19 +620,19 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.launch(q4("p_idx_merge"),
                {c0, c1, runs_p, P.merged, P.blocks, P.bscores, P.cells, P.ncells}, T, 1, 1, 1024);
       // The short runs attend from the 8-bit cache, all in one launch.
-      L.launch(kernel(c, "qwen4exp_attn", "p_attn_rows"),
+      L.launch(kernel(c, attn_module, "p_attn_rows"),
                {P.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, P.cells, P.ncells, runs_p, P.apart, Ly.khost,
                 Ly.vhost},
                card.nkv,
                runs * PROMPT_SHORT_RUN, shape_.att_splits(), shape_.att_key);
-      L.launch(kernel(c, "qwen4exp_attn", "p_attn_rows_merge"), {P.Q, card.nq, P.ncells, runs_p, P.apart, P.o16},
+      L.launch(kernel(c, attn_module, "p_attn_rows_merge"), {P.Q, card.nq, P.ncells, runs_p, P.apart, P.o16},
                card.nq, runs * PROMPT_SHORT_RUN, 1, shape_.att_key);
       // kh and vh hold one sequence: each long run converts its own, then attends.
-      const uint32_t xmx_rows = kAttXmxSubGroups / (P.hp / 8);  // 8 rows on two cards, 4 on one
+      const uint32_t xmx_rows = kAttXmxSubGroups / (P.hp / 8);
       for (uint32_t r = 0; r < runs; r++) {
         L.launch(q4("p_kv16"), {Ly.kc, Ly.vc, card.ptab, npp_, card.nkv, run(r), P.kh, P.vh, Ly.khost, Ly.vhost},
                  (2 * card.nkv * shape_.att_key / 32 + 63) / 64, kKv16Groups, 1, 64);
-        L.launch(kernel(c, "qwen4exp_attn", "p_attn_xmx"),
+        L.launch(kernel(c, attn_module, "p_attn_xmx"),
                  {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
                  (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
       }
@@ -694,7 +695,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++) {
       if (l != dfc_.targets[k]) continue;
       const uint32_t f0 = split || c == 0 ? r0 : 0, f1 = split || c == 0 ? r1 : 0;
-      L.launch(kernel(c, "qwen4exp_dflash", "p_df_feat"), {P.R, runs_p, k, f0, f1, pfeat_}, shape_.embd / 64,
+      L.launch(kernel(c, shape_.module("dflash"), "p_df_feat"), {P.R, runs_p, k, f0, f1, pfeat_}, shape_.embd / 64,
                STEP_MAX_RUN, runs, 64);
     }
   }

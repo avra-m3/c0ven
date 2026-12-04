@@ -648,7 +648,7 @@ __kernel void p_kv16(__global const uchar *kc, __global const uchar *vc, __globa
 
 // The router per row, as layer.cl's, by one sub-group of 32 per row: rl[t] holds the Q_EXPERTS router logits then the
 // shared expert's gate. Writes ids[t] and w[t] (Q_USED each). The softmax's sum adds the sub-group's sums of each 32
-// logits in order. Ties in the top 10 go to the lower expert, -0 and +0 being equal. Groups (ceil(T / 4)), 128.
+// logits in order. Ties go to the lower expert, -0 and +0 being equal. Groups (ceil(T / 4)), 128.
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void p_router(__global const float *rl, __global const PromptPlan *pp, __global int *ids_all,
                        __global float *w_all) {

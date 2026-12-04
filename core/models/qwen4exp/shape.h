@@ -30,6 +30,12 @@ struct Shape {
   std::vector<int64_t> compress_ratios;  // one a layer
   std::vector<int64_t> rope_sections;    // rope.dimension_sections: time, height, width, and a fourth of 0
 
+  bool is_35b() const;
+  // Compiled modules for this shape. An empty op names the decode layer. The MTP router has its own count.
+  std::string module(const std::string &op) const;
+  std::string expert_module(const std::string &op, uint32_t count) const;
+  bool experts_built(uint32_t count) const;
+  uint32_t att_slots() const { return Q_SLOTS_FOR_GQA(att_h / att_kv); }
   bool attn(uint32_t l) const { return (l + 1) % attn_interval == 0; }  // else a Gated DeltaNet layer
   uint32_t attn_layers() const { return layers / attn_interval; }
   uint32_t hc_dim() const { return hc * embd; }
@@ -50,12 +56,6 @@ Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<st
 // breaks a rule, or has expert tensors that differ from its own sizes; empty when the build can run it. attn(),
 // attn_layers(), idx_blocks() and what is made from it need this to be empty: they divide by a size it checks.
 std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::string, GgufTensor> &tensors);
-
-// The module of kernels built for this expert count, from its base name: expert_module("qwen4exp", 256) is
-// "qwen4exp_e256". The count must be one shape_mismatches accepts.
-std::string expert_module(const std::string &base, uint32_t experts);
-// Whether this build has kernels for that many experts.
-bool experts_built(uint32_t experts);
 
 // The same for sharing the model between n cards: each card takes an equal share of the heads, the expert width and the
 // vocabulary, and a share of a layer's down experts is a whole number of blocks.

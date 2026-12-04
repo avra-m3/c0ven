@@ -22,7 +22,7 @@ namespace {
 constexpr uint32_t kVD = V_D, kVFF = V_FF, kVFFP = V_FFP, kVLayers = V_LAYERS, kVHeads = V_H, kVHdp = V_HDP;
 constexpr uint32_t kVPatch = V_PATCH;
 constexpr uint32_t kVQkvW = kVHeads * kVHdp;  // fp16 values per row of q, k and v (vision.cl's V_QKV_W)
-constexpr uint32_t kMerge = V_MERGE * V_MERGE * kVD, kVOut = V_OUT;  // the encoder's output, its own size
+constexpr uint32_t kMerge = V_MERGE * V_MERGE * kVD;
 constexpr uint32_t kStages = kVLayers + 2;  // the layers, then the merger's mm.0 and mm.2
 constexpr uint32_t kTokensMax = 4096;       // section 4.3
 constexpr uint32_t kFramesMax = 2;          // a pair of video frames (section 6)
@@ -146,17 +146,17 @@ void Model::set_rope(uint32_t slot, uint32_t cell, bool check) {
 // image); always: each card's side, which a sleep frees (ADR-0032).
 void Model::load_vision(bool first) {
   if (opt_.vision_path.empty()) return;
-  if (shape_.embd != kVOut)
-    throw std::runtime_error("the vision encoder writes rows of " + std::to_string(kVOut) +
-                             " values; the model's are " + std::to_string(shape_.embd));
   if (!tmax_) throw std::runtime_error("images need the prompt path (prompt_chunk)");
   if (first) vgguf_ = std::make_unique<GgufModel>(opt_.vision_path);
   const GgufModel &g = *vgguf_;
   if (g.get_string("general.architecture") != "clip" || g.get_string("clip.projector_type") != "qwen3vl_merger")
     throw std::runtime_error("not a qwen3vl_merger encoder");
+  if (g.get_int("clip.vision.projection_dim") != shape_.embd)
+    throw std::runtime_error("clip.vision.projection_dim must match the text model's embedding_length (" +
+                             std::to_string(shape_.embd) + ")");
   if (g.get_int("clip.vision.block_count") != kVLayers || g.get_int("clip.vision.embedding_length") != kVD ||
       g.get_int("clip.vision.feed_forward_length") != kVFF || g.get_int("clip.vision.attention.head_count") != kVHeads ||
-      g.get_int("clip.vision.patch_size") != V_SIDE || g.get_int("clip.vision.projection_dim") != kVOut ||
+      g.get_int("clip.vision.patch_size") != V_SIDE ||
       g.get_int("clip.vision.spatial_merge_size") != V_MERGE ||
       (float)g.get_float("clip.vision.attention.layer_norm_epsilon") != V_EPS)
     throw std::runtime_error("an encoder of another shape");
@@ -180,7 +180,7 @@ void Model::load_vision(bool first) {
     const LayerOffsets lo = layer_offsets();
     for (uint32_t s = 0; s < kVLayers; s++) vstage_len_.push_back(lo.bytes);
     vstage_len_.push_back(align256((uint64_t)kMerge * kMerge * 2));
-    vstage_len_.push_back(align256((uint64_t)kVOut * kMerge * 2));
+    vstage_len_.push_back(align256((uint64_t)shape_.embd * kMerge * 2));
     uint64_t total = 0;
     for (uint64_t b : vstage_len_) {
       vstage_off_.push_back(total);
@@ -200,8 +200,8 @@ void Model::load_vision(bool first) {
     }
     std::memcpy(vw_ + vstage_off_[kVLayers], tensor("mm.0.weight", QT_BF16, 1ull * kMerge * kMerge).data,
                 1ull * kMerge * kMerge * 2);
-    std::memcpy(vw_ + vstage_off_[kVLayers + 1], tensor("mm.2.weight", QT_BF16, 1ull * kMerge * kVOut).data,
-                1ull * kMerge * kVOut * 2);
+    std::memcpy(vw_ + vstage_off_[kVLayers + 1], tensor("mm.2.weight", QT_BF16, 1ull * kMerge * shape_.embd).data,
+                1ull * kMerge * shape_.embd * 2);
 
     // The largest image the regions hold, on every card.
     uint32_t W = std::min(kTokensMax, tmax_ - 2);
@@ -213,7 +213,7 @@ void Model::load_vision(bool first) {
     }
     vmax_tokens_ = W;
     vpix_ = static_cast<uint8_t *>(rt_->alloc_host((size_t)4 * W * kVPatch * kFramesMax));
-    venc_ = static_cast<float *>(rt_->alloc_host((size_t)W * kVOut * 4));
+    venc_ = static_cast<float *>(rt_->alloc_host((size_t)W * shape_.embd * 4));
     vcount_ = static_cast<uint32_t *>(rt_->alloc_host(64 * C));
     if (C > 1 && !p2p_) {
       const size_t kv_bytes = (size_t)4 * W * kVQkvW * 2;
@@ -260,7 +260,7 @@ void Model::load_vision(bool first) {
     V.post_w = f32("v.post_ln.weight", kVD);
     V.post_b = f32("v.post_ln.bias", kVD);
     V.b0 = f32("mm.0.bias", kMerge);
-    V.b2 = f32("mm.2.bias", kVOut);
+    V.b2 = f32("mm.2.bias", shape_.embd);
     std::array<void **, 9> at = {(void **)&V.y, (void **)&V.h, (void **)&V.k, (void **)&V.v,  (void **)&V.x,
                                  (void **)&V.q, (void **)&V.a, (void **)&V.o, (void **)&V.pix};
     if (!carve(act_bytes(vmax_tokens_, C), card->pc->reg, card->pc->reg_bytes, &at))
@@ -406,10 +406,10 @@ void Model::encode_image(const Image &im, float *out) {
     L.signal(ev(1, kVLayers, c));
     L.launch(vk(c, "v_bias_gelu"), {V.y, kMerge, V.b0, kMerge, T, V.h, kMerge, V.gelu}, kMerge / 64, T, 1, 64);
     L.wait({ev(0, kVLayers + 1, c)});
-    gemm(c, V.slot[(kVLayers + 1) % 2], kVOut, kMerge, kMerge, V.h, kMerge, nwin, T, V.y);
+    gemm(c, V.slot[(kVLayers + 1) % 2], shape_.embd, kMerge, kMerge, V.h, kMerge, nwin, T, V.y);
     L.signal(ev(1, kVLayers + 1, c));
-    L.launch(vk(c, "v_bias"), {V.y, V.b2, kVOut, T, V.y}, kVOut / 64, T, 1, 64);
-    L.copy(out + (size_t)w0[c] * kVOut, V.y, (size_t)T * kVOut * 4);
+    L.launch(vk(c, "v_bias"), {V.y, V.b2, shape_.embd, T, V.y}, shape_.embd / 64, T, 1, 64);
+    L.copy(out + (size_t)w0[c] * shape_.embd, V.y, (size_t)T * shape_.embd * 4);
   }
   for (uint32_t c = 0; c < C; c++) {
     cards_[c]->vc->list->synchronize();
@@ -432,8 +432,8 @@ void Model::place_images(uint32_t slot, uint32_t pos0, uint32_t n, uint32_t row0
       venc_gen_ = slot_gen_[slot];
       venc_index_ = i;
     }
-    std::memcpy(pembed_ + (size_t)(row0 + lo - pos0) * shape_.embd, venc_ + (size_t)(lo - b.first) * kVOut,
-                (size_t)(hi - lo) * kVOut * 4);
+    std::memcpy(pembed_ + (size_t)(row0 + lo - pos0) * shape_.embd, venc_ + (size_t)(lo - b.first) * shape_.embd,
+                (size_t)(hi - lo) * shape_.embd * 4);
   }
 }
 
