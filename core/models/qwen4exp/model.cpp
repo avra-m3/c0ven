@@ -138,7 +138,10 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
   rt_ = std::make_unique<ze::Runtime>(1);
   lib_ = std::make_unique<ze::Library>(*rt_);
-  ncards_ = std::min(opt_.max_cards, rt_->ncards());
+  if (opt_.max_cards > kMaxCards) throw std::runtime_error(too_many_cards_error(opt_.max_cards));
+  if (opt_.max_cards == kMaxCards && rt_->ncards() > kMaxCards)
+    throw std::runtime_error(too_many_cards_error(rt_->ncards()));
+  ncards_ = std::min({opt_.max_cards, rt_->ncards(), 2u});  // qwen4exp exchanges across two cards at most
   if (ncards_ != 1 && ncards_ != 2) throw std::runtime_error("the engine runs on one or two cards");
   for (uint32_t c = 0; c < ncards_; c++) {
     host_poll_ = host_poll_ && rt_->cards()[c].host_flag_polling;

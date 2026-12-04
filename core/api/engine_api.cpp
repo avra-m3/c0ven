@@ -1496,7 +1496,12 @@ struct engine_ctx {
 namespace engine {
 
 engine_status open_engine(const engine_config *config, engine_info *info, engine_ctx **out, OpenModel opener) {
+  static_assert(engine::kMaxCards == ENGINE_MAX_CARDS, "ENGINE_MAX_CARDS must match engine::kMaxCards");
   if (!config || !config->model_path || !out) return ENGINE_BAD_ARGUMENT;
+  if (config->max_cards > ENGINE_MAX_CARDS) {
+    open_error = too_many_cards_error(config->max_cards);
+    return ENGINE_BAD_ARGUMENT;
+  }
   try {
     if (const std::string missing = engine::missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
       throw std::runtime_error("this CPU lacks " + missing + ", which this library's ggml build (level " ENGINE_CPU_LEVEL
@@ -1525,16 +1530,18 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->model = opener(config->model_path, opt);
     e->image_shape = e->model->image_shape();
     const auto &li = e->model->info();
+    if (li.cards > ENGINE_MAX_CARDS) throw std::runtime_error(too_many_cards_error(li.cards));
     e->info.api_version = ENGINE_API_VERSION;
     e->info.cards = li.cards;
     e->info.slots = opt.slots;
     e->info.max_ctx = opt.max_ctx;
     e->info.experts_per_layer = li.experts_per_layer;
     e->info.vocab = li.vocab;
-    e->info.device_bytes[0] = li.device_bytes[0];
-    e->info.device_bytes[1] = li.device_bytes[1];
-    e->info.expert_budget[0] = li.expert_budget[0];
-    e->info.expert_budget[1] = li.expert_budget[1];
+    for (uint32_t c = 0; c < ENGINE_MAX_CARDS; c++) {
+      e->info.device_bytes[c] = li.device_bytes[c];
+      e->info.expert_budget[c] = li.expert_budget[c];
+      e->info.copy_bytes_per_s[c] = li.copy_bytes_per_s[c];
+    }
     e->info.arena_bytes = li.arena_bytes;
     e->info.load_seconds = li.seconds;
     e->info.host_read_bytes_per_s = li.host_read_bytes_per_s;
@@ -1544,8 +1551,6 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->info.ngram_read_us = li.ngram_read_us;
     e->info.ngram_cache_rows = li.ngram_cache_rows;
     e->info.ngram_huge_bytes = li.ngram_huge_bytes;
-    e->info.copy_bytes_per_s[0] = li.copy_bytes_per_s[0];
-    e->info.copy_bytes_per_s[1] = li.copy_bytes_per_s[1];
     e->info.prompt_chunk = e->model->prompt_chunk();
     e->info.fetch_rows = e->model->fetch_rows();
     e->info.decode_weight = e->model->decode_weight();
@@ -2103,7 +2108,7 @@ engine_status engine_sleep(engine_ctx *e) {
     return ENGINE_ERROR;
   }
   e->asleep = true;
-  e->info.device_bytes[0] = e->info.device_bytes[1] = 0;
+  for (uint32_t c = 0; c < ENGINE_MAX_CARDS; c++) e->info.device_bytes[c] = 0;
   return ENGINE_OK;
 }
 
@@ -2126,10 +2131,10 @@ engine_status engine_wake(engine_ctx *e, engine_info *info) {
     std::fill(e->queued_mapped.begin(), e->queued_mapped.end(), 0u);
     const auto &li = e->model->info();
     e->info.experts_per_layer = li.experts_per_layer;
-    e->info.device_bytes[0] = li.device_bytes[0];
-    e->info.device_bytes[1] = li.device_bytes[1];
-    e->info.expert_budget[0] = li.expert_budget[0];
-    e->info.expert_budget[1] = li.expert_budget[1];
+    for (uint32_t c = 0; c < ENGINE_MAX_CARDS; c++) {
+      e->info.device_bytes[c] = li.device_bytes[c];
+      e->info.expert_budget[c] = li.expert_budget[c];
+    }
     e->info.fetch_rows = e->model->fetch_rows();
     e->info.decode_weight = e->model->decode_weight();
     e->info.load_seconds = li.seconds;

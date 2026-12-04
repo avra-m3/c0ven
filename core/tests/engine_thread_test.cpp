@@ -50,9 +50,14 @@ struct Call {
 // Every call that does work notes itself and holds the model for a while, so a call from another thread overlaps it.
 class FakeModel : public Model {
  public:
-  explicit FakeModel(const Options &o) : opt_(o) {
-    info_.cards = 1;
+  explicit FakeModel(const Options &o, uint32_t cards = 1) : opt_(o) {
+    info_.cards = cards;
     info_.vocab = 16;
+    for (uint32_t c = 0; c < std::min(cards, kMaxCards); c++) {
+      info_.device_bytes[c] = (uint64_t)(c + 1) * 1024;
+      info_.expert_budget[c] = (uint64_t)(c + 1) * 2048;
+      info_.copy_bytes_per_s[c] = (double)(c + 1) * 1e9;
+    }
   }
 
   std::vector<Call> calls() {
@@ -190,9 +195,10 @@ class FakeModel : public Model {
 
 FakeModel *fake = nullptr;
 uint64_t next_state_bytes = 16;
+uint32_t fake_cards = 1;
 
 std::unique_ptr<Model> open_fake(const std::string &, const Options &opt) {
-  auto m = std::make_unique<FakeModel>(opt);
+  auto m = std::make_unique<FakeModel>(opt, fake_cards);
   m->state_bytes = next_state_bytes;
   fake = m.get();
   return m;
@@ -457,6 +463,47 @@ void test_checkpoint_busy_blocks_drop_and_sleep() {
   ::rmdir(dir);
 }
 
+// Exceeding ENGINE_MAX_CARDS fails loudly with the card-limit message, and up to ENGINE_MAX_CARDS cards carry all
+// per-card fields across open, sleep and wake.
+void test_multi_card_abi() {
+  engine_config c{};
+  c.model_path = "fake";
+  c.slots = 1;
+  c.max_ctx = 64;
+  c.max_cards = ENGINE_MAX_CARDS + 1;
+  engine_ctx *e = nullptr;
+  EXPECT(open_engine(&c, nullptr, &e, open_fake) == ENGINE_BAD_ARGUMENT, "over max_cards did not fail");
+  const std::string err = engine_last_error(nullptr);
+  EXPECT(err.find("vLLM") != std::string::npos && err.find("SGLang") != std::string::npos &&
+             err.find("ZE_AFFINITY_MASK") != std::string::npos,
+         "unexpected max_cards error: %s", err.c_str());
+
+  c.max_cards = ENGINE_MAX_CARDS;
+  fake_cards = ENGINE_MAX_CARDS + 1;
+  EXPECT(open_engine(&c, nullptr, &e, open_fake) == ENGINE_ERROR, "model over max_cards did not fail");
+  EXPECT(std::string(engine_last_error(nullptr)).find("vLLM") != std::string::npos, "unexpected model error: %s",
+         engine_last_error(nullptr));
+
+  fake_cards = ENGINE_MAX_CARDS;
+  engine_info info{};
+  EXPECT(open_engine(&c, &info, &e, open_fake) == ENGINE_OK, "open 8 cards: %s", engine_last_error(nullptr));
+  EXPECT(info.api_version == ENGINE_API_VERSION && info.cards == ENGINE_MAX_CARDS, "info cards=%u", info.cards);
+  for (uint32_t i = 0; i < ENGINE_MAX_CARDS; i++) {
+    EXPECT(info.device_bytes[i] == (uint64_t)(i + 1) * 1024, "device_bytes[%u]", i);
+    EXPECT(info.expert_budget[i] == (uint64_t)(i + 1) * 2048, "expert_budget[%u]", i);
+    EXPECT(info.copy_bytes_per_s[i] == (double)(i + 1) * 1e9, "copy_bytes_per_s[%u]", i);
+  }
+  EXPECT(engine_sleep(e) == ENGINE_OK, "sleep: %s", engine_last_error(e));
+  engine_info woke{};
+  EXPECT(engine_wake(e, &woke) == ENGINE_OK, "wake: %s", engine_last_error(e));
+  for (uint32_t i = 0; i < ENGINE_MAX_CARDS; i++) {
+    EXPECT(woke.device_bytes[i] == (uint64_t)(i + 1) * 1024, "wake device_bytes[%u]", i);
+    EXPECT(woke.expert_budget[i] == (uint64_t)(i + 1) * 2048, "wake expert_budget[%u]", i);
+  }
+  engine_close(e);
+  fake_cards = 1;
+}
+
 }  // namespace
 
 int main() {
@@ -470,6 +517,7 @@ int main() {
   test_restore_sets_up_first();
   test_disk_files_check_context();
   test_checkpoint_busy_blocks_drop_and_sleep();
+  test_multi_card_abi();
   std::printf("engine_thread_test: ok\n");
   return 0;
 }

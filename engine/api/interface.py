@@ -148,6 +148,7 @@ class OpenConfig:
     """The drafter, a directory or a file as the model's setup finds it (models/<arch>/setup.py); empty: no
     drafting."""
     vision_path: str = ""
+    """The image encoder's file (the mmproj GGUF, spec/MODEL_VISION.md); empty: no images."""
     ngram_in_ram: bool = False
     """Read the whole n-gram table into RAM at open, and serve every row from it."""
     reserve_bytes: int = 0
@@ -159,7 +160,8 @@ class OpenConfig:
     """Bytes of the host's reserved huge pages for the n-gram table, a multiple of their size: with ngram_in_ram its
     first part, otherwise its row cache, as many rows as they hold. If the core cannot map them, the table is read from
     the file with the default cache. 0: none."""
-    """The image encoder's file (the mmproj GGUF, spec/MODEL_VISION.md); empty: no images."""
+    max_cards: int = 0
+    """Cards to use (1 to ENGINE_MAX_CARDS); 0 lets the core use up to ENGINE_MAX_CARDS."""
 
 
 @dataclass(frozen=True, slots=True)

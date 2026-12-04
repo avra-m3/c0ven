@@ -34,6 +34,7 @@ import gguf
 
 import protocol
 from engine import fit, host
+from engine.api import abi
 from engine.api.interface import CORE_RESERVE, IMAGE_PATCH_BYTES, Engine, EngineError, EngineFacts, Image, OpenConfig
 from engine.gguf_files import first_shard
 from engine.memory_plan import (
@@ -585,7 +586,10 @@ def main(argv: list[str] | None = None) -> int:
         except EngineError as exc:
             print(protocol.Error(None, f"cards: {exc}").encode(), flush=True)
             return 1
-    used = cards[:2]
+    if len(cards) > abi.MAX_CARDS:
+        print(protocol.Error(None, abi.too_many_cards_error(len(cards))).encode(), flush=True)
+        return 1
+    used = cards
     card_size = card_memory([c.memory for c in used], args.card_memory)
     if card_size is None and not native:
         from engine.api.mock import CARD_MEMORY  # noqa: PLC0415

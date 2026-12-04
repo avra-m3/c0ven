@@ -659,3 +659,38 @@ def test_disk_identity_depends_on_context_and_first_shard(tmp_path: Path):
     for bad in ("-2", "nan", "inf"):
         with pytest.raises(SystemExit):
             parse_args(["--arch", "qwen4exp", "--kv-disk-gib", bad])
+
+
+def test_more_than_max_cards_is_refused_with_a_helpful_nudge(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from engine import host, process  # noqa: PLC0415
+    from engine.api import abi, native  # noqa: PLC0415
+
+    cards = [
+        host.Card("Arc B60", f"0000:0{i}:00.0", 24 * 2**30, 0xE211, 0, 20, 4, 8, 16 * 10**9)
+        for i in range(abi.MAX_CARDS + 1)
+    ]
+
+    def read_cards() -> list[host.Card]:
+        return cards
+
+    def same_card(card: host.Card) -> host.Card:
+        return card
+
+    monkeypatch.setattr(native, "cards", read_cards)
+    monkeypatch.setattr(host, "slot_link", same_card)
+    assert process.main(["--backend", "native", "--model", "fake.gguf", "--arch", "qwen4exp"]) == 1
+    out = capsys.readouterr().out
+    assert out.startswith("ERR - ")
+    assert "vLLM" in out
+    assert "SGLang" in out
+    assert "ZE_AFFINITY_MASK" in out
+
+
+def test_qwen4exp_setup_clamps_card_count_past_two_for_now() -> None:
+    from engine.models.qwen4exp import setup  # noqa: PLC0415
+
+    config, mp = setup.open_config(None, plan_options(cards=4))
+    assert mp.cards == 2
+    assert config.max_cards == 2
