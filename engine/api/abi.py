@@ -19,7 +19,8 @@ arena to `engine_info`; version 13 the loader's threads, the n-gram table in RAM
 rates; version 19 the arena in reserved huge pages (`HUGETLB`); version 20 `engine_queue_stuck`; version 21 the
 counters of steps and rounds run while a slot reads its prompt and the timing record of the draft pass (ADR-0071);
 version 22 the n-gram table or its cache in them (`ngram_huge_bytes`) and the cache's rows in `engine_info`
-(ADR-0070); version 24 widens per-card `engine_info` arrays to `MAX_CARDS` (8).
+(ADR-0070); version 24 widens per-card `engine_info` arrays to `MAX_CARDS` (8); version 25 the disk tier's files:
+`engine_save_pages`, `engine_load_pages`, `engine_save_checkpoint` and `engine_load_checkpoint` (ADR-0083).
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 
-ABI_VERSION = 24
+ABI_VERSION = 25
 
 MAX_CARDS = 8
 MAX_STOP = 8
