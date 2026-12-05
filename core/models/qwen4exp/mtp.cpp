@@ -112,7 +112,7 @@ static std::vector<uint16_t> mtp_tensor(const std::string &dir, const std::strin
 }
 
 void Model::load_mtp(Card &card) {
-  const std::string dir = opt_.mtp_dir;
+  const std::string dir = opt_.draft_dir;
   const auto &s = *mtp_shape_;
   const auto &split = mtp_split_;
   card.mtp = std::make_unique<MtpCard>();
@@ -519,16 +519,6 @@ std::vector<std::vector<Candidate>> Model::mtp_catchup(const StepIn *rows, uint3
   // The main model's final residuals of the last step's rows are the hidden inputs: card.R row r (or from[r]).
   if (n == 0 || n > STEP_MAX_ROWS) throw std::runtime_error("a catch-up takes 1 to STEP_MAX_ROWS rows");
   return catchup(rows, n, keep, from);
-}
-
-std::vector<std::vector<Candidate>> Model::mtp_catchup_prompt(const StepIn *rows, uint32_t n, uint32_t end,
-                                                              const std::vector<uint32_t> &keep) {
-  // The hidden inputs are the prompt path's final residuals of the last chunk's n rows before row end.
-  if (n == 0 || n > STEP_MAX_RUN || n > end) throw std::runtime_error("a prompt catch-up takes 1 to STEP_MAX_RUN rows");
-  for (auto &card : cards_)
-    card->up->copy(card->R, card->pc->R + (size_t)(end - n) * shape_.hc_dim(), (size_t)n * shape_.hc_dim() * 4);
-  for (auto &card : cards_) card->up->synchronize();
-  return catchup(rows, n, keep, nullptr);
 }
 
 std::vector<std::vector<Candidate>> Model::mtp_target_rows(RowSource source, const StepIn *rows, uint32_t n,

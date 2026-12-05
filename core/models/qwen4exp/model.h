@@ -108,29 +108,16 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void commit(uint32_t slot, uint32_t pos0, uint32_t n) override;
   void commit_runs(const CommitRun *runs, uint32_t n) override;
 
-  // The draft layer (mtp.cpp).
   Drafter *drafter() override { return drafter_.get(); }
-  bool drafting() const override { return mtp_shape_ || df_on_; }
-  std::vector<std::vector<Candidate>> mtp_catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
-                                                  const uint32_t *from = nullptr) override;
-  std::vector<Candidate> mtp_draft(uint32_t slot, uint32_t pos, int32_t token, uint32_t src_row) override;
-  std::vector<std::vector<Candidate>> mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *src_rows) override;
-  std::vector<std::vector<Candidate>> mtp_catchup_prompt(const StepIn *rows, uint32_t n, uint32_t end,
-                                                         const std::vector<uint32_t> &keep) override;
-  // The slot's first cell the draft layer attends to (earlier ones were never computed).
-  void mtp_start(uint32_t slot, uint32_t first) override;
 
-  // The DFlash 2 drafter (dflash.cpp), in place of the draft layer when Options::mtp_dir holds its files. Context
-  // rows put the features of the decode step's rows into the slot's ring; a block's rows after its token are mask
-  // tokens, and attend to the ring.
-  bool dflash() const override { return df_on_; }
-  std::vector<std::vector<std::vector<Candidate>>> df_pass(const StepIn *ctx, uint32_t nctx, const DraftBlock *blocks,
-                                                           uint32_t nblocks) override;
-  void df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) override;
-  // mtp_start, or DFlash 2's.
-  void draft_start(uint32_t slot, uint32_t first) override;
-  uint32_t draft_max_default() const override { return df_on_ ? kDraftMaxCap : kDraftMaxLayer; }
-  uint32_t draft_max_cap() const override { return kDraftMaxCap; }
+  // Direct list calls for comparison with the bound MTP and DFlash providers.
+  MtpScores mtp_catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
+                        const uint32_t *from = nullptr);
+  std::vector<Candidate> mtp_draft(uint32_t slot, uint32_t pos, int32_t token, uint32_t src_row);
+  void mtp_start(uint32_t slot, uint32_t first) override;
+  DfCandidates df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blocks, uint32_t nblocks);
+  void df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end);
+  void df_start(uint32_t slot, uint32_t first) override;
   // For tests: card 0's features of the last decode step's row r (DF_FEAT bf16 values), and the last block pass's
   // final normed rows the head read, each block's after its first (STEP_MAX_ROWS x DF_EMBD).
   std::vector<uint16_t> df_features(uint32_t row);
@@ -245,6 +232,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // Provider reads: from contains original row indices in the producing target pass.
   std::vector<std::vector<Candidate>> mtp_target_rows(RowSource source, const StepIn *rows, uint32_t n,
                                                       const std::vector<uint32_t> &keep, const uint32_t *from) override;
+  MtpScores mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *src_rows) override;
   void load_mtp(Card &card);
   void record_mtp(Card &card, uint32_t width, uint32_t rest, bool chain);
   std::vector<std::vector<Candidate>> run_mtp(const StepIn *rows, uint32_t n, uint32_t nkeep, bool chain,
@@ -252,9 +240,9 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::vector<std::vector<Candidate>> catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
                                               const uint32_t *from);
   DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
-                            std::span<const DraftBlock> blocks) override;
-  DfCandidates df_submit(const DraftBlock *blocks, uint32_t nblocks);
-  void init_dflash();  // DFlash 2's host buffers, when Options::mtp_dir holds its files
+                            std::span<const DfBlock> blocks) override;
+  DfCandidates df_submit(const DfBlock *blocks, uint32_t nblocks);
+  void init_dflash();  // DFlash 2's host buffers, when Options::draft_dir holds its files
   void load_dflash(Card &card);
   void record_df(Card &card, uint32_t width, bool block, uint32_t head_width = 0);
   // A block list's key: its width and its head's.

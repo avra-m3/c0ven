@@ -33,13 +33,18 @@ void df_execute(uint32_t cards, uint32_t nctx, uint32_t nblockrows, ContextList 
 }
 
 using DfCandidates = std::vector<std::vector<std::vector<Candidate>>>;
-using DfBlock = engine::Model::DraftBlock;
+// A block starts at the sampled anchor; n includes the anchor and subsequent mask rows.
+struct DfBlock {
+  uint32_t slot, pos;
+  int32_t token;
+  uint32_t n;
+};
 
 // The bound lists and the lower bound of the slot's context ring.
 class DflashPasses {
  public:
   virtual ~DflashPasses() = default;
-  virtual void draft_start(uint32_t slot, uint32_t first) = 0;
+  virtual void df_start(uint32_t slot, uint32_t first) = 0;
   virtual DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                     std::span<const DfBlock> blocks) = 0;
 };
@@ -55,7 +60,7 @@ class DflashDrafter final : public Drafter {
   uint32_t max_tokens() const override { return STEP_MAX_RUN - 1; }
 
  private:
-  void reset_state(DraftSequence seq, uint32_t first) override { passes_.draft_start(seq.slot, first); }
+  void reset_state(DraftSequence seq, uint32_t first) override { passes_.df_start(seq.slot, first); }
 
   std::vector<Proposal> propose(TargetRows target, std::span<const ConfirmedRun> runs,
                                 std::span<const DraftRequest> requests, ProposalSampler &sampler) override;

@@ -1341,7 +1341,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     if (config->reserve_bytes) opt.reserve_bytes = config->reserve_bytes;
     if (config->prompt_chunk || (config->flags & ENGINE_CONFIG_PROMPT_SET)) opt.prompt_chunk = config->prompt_chunk;
     if (config->routing_profile) opt.routing_profile = config->routing_profile;
-    if (config->mtp_dir) opt.mtp_dir = config->mtp_dir;
+    if (config->mtp_dir) opt.draft_dir = config->mtp_dir;
     if (config->vision_path) opt.vision_path = config->vision_path;
     opt.kv_pages = config->kv_pages;
     opt.kv_resident = config->kv_resident_cells;

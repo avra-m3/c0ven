@@ -11,8 +11,8 @@ int main() {
   if (path.empty()) return test::skip("model not found under FLASH_MODEL_DIR");
   engine::Options opt;
   const char *dir = std::getenv("FLASH_MTP_DIR");
-  opt.mtp_dir = dir ? dir : "/models/mtp";
-  if (!std::filesystem::exists(opt.mtp_dir)) return test::skip("no MTP directory");
+  opt.draft_dir = dir ? dir : "/models/mtp";
+  if (!std::filesystem::exists(opt.draft_dir)) return test::skip("no MTP directory");
   opt.max_ctx = 256;
   opt.slots = 2;
   opt.hugetlb_arena = true;
