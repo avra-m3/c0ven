@@ -6,6 +6,7 @@
 #include "engine_api.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -28,6 +29,7 @@
 #include <unistd.h>
 
 #include "api/draft_gate.h"
+#include "api/drafter.h"
 #include "api/lookup.h"
 #include "api/model.h"
 #include "api/open_engine.h"
@@ -37,6 +39,7 @@
 #include "ze/ze.h"
 
 using engine::Candidate;
+using engine::DraftSequence;
 using engine::kNoToken;
 using engine::penalised;
 using engine::row_after;
@@ -86,6 +89,8 @@ constexpr uint64_t engine_stats::*kAcceptedAt[kDepths] = {
     &engine_stats::layer_accepted_7};
 
 struct Slot {
+  uint64_t incarnation = 0;
+  bool adopt_draft = true;  // draft cells established outside Drafter::advance
   bool used = false;
   engine_settings settings{};
   std::vector<int32_t> prompt;
@@ -162,6 +167,10 @@ constexpr size_t kTimingRing = 4096;
 
 struct engine_ctx {
   std::unique_ptr<engine::Model> model;
+  engine::Drafter *drafter = nullptr;  // borrowed from model
+  std::vector<engine::ConfirmedRun> confirmed;
+  std::vector<engine::DraftRequest> requests;
+  std::vector<engine::DraftSampling> sampling;
   engine::ImageShape image_shape;  // the model's
   engine_info info{};
   std::vector<Slot> slots;
@@ -390,64 +399,6 @@ struct engine_ctx {
     return got >= most ? limit : kStopNone;
   }
 
-  // One slot's drafting from a pass's row: its sampler, the first draft's position, the row's candidates, the row,
-  // the most drafts it may make, and the tokens before the first draft (draft_history).
-  struct DraftSeed {
-    uint32_t slot;
-    engine_settings settings;
-    uint32_t pos;
-    std::vector<Candidate> first;
-    uint32_t src;
-    uint32_t most;
-    std::vector<int32_t> hist;
-    DraftStop limit = kStopShare;  // why most is what it is (share_limit)
-    DraftStop stop = kStopNone;    // set by the drafting
-  };
-
-  // make_drafts for several slots at once, each further draft of every slot still drafting in one pass of the draft
-  // layer. Runs on the engine thread.
-  std::vector<std::vector<int32_t>> make_drafts_many(std::vector<DraftSeed> &seeds) {
-    const size_t n = seeds.size();
-    std::vector<std::vector<int32_t>> d(n);
-    std::vector<uint32_t> src(n), live;
-    for (size_t i = 0; i < n; i++) {
-      DraftSeed &sd = seeds[i];
-      sd.stop = sd.most == 0 ? sd.limit : kStopNone;
-      if (sd.most == 0 || sd.first.empty()) continue;
-      std::pair<int32_t, double> pick = sample_p(sd.first, sd.settings, sd.pos, sd.hist);
-      sd.stop = kStopP;
-      if (pick.second < draft_min_p) continue;
-      d[i].push_back(pick.first);
-      src[i] = sd.src;
-      sd.stop = reached(d[i].size(), sd.most, sd.limit);
-      if (d[i].size() < sd.most && sd.pos + 2 < info.max_ctx) live.push_back((uint32_t)i);
-    }
-    while (!live.empty()) {
-      std::vector<StepIn> rows;
-      std::vector<uint32_t> from;
-      for (uint32_t i : live) {
-        rows.push_back({seeds[i].slot, seeds[i].pos + (uint32_t)d[i].size() - 2, d[i].back(), kNoToken, kNoToken});
-        from.push_back(src[i]);
-      }
-      auto c = model->mtp_drafts(rows.data(), (uint32_t)rows.size(), from.data());
-      std::vector<uint32_t> still;
-      for (size_t k = 0; k < live.size(); k++) {
-        const uint32_t i = live[k];
-        DraftSeed &sd = seeds[i];
-        src[i] = (uint32_t)k;
-        if (penalised(sd.settings)) sd.hist.push_back(d[i].back());
-        std::pair<int32_t, double> pick = sample_p(c[k], sd.settings, sd.pos + (uint32_t)d[i].size(), sd.hist);
-        sd.stop = kStopP;
-        if (pick.second < draft_min_p) continue;
-        d[i].push_back(pick.first);
-        sd.stop = reached(d[i].size(), sd.most, sd.limit);
-        if (d[i].size() < sd.most && sd.pos + d[i].size() + 1 < info.max_ctx) still.push_back(i);
-      }
-      live = std::move(still);
-    }
-    return d;
-  }
-
   // One slot's DFlash 2 block: its sampler, the first draft's position, the token before it (the anchor, the
   // slot's token sampled last), the most drafts it may make, and the tokens before the first draft (draft_history).
   struct DfSeed {
@@ -505,6 +456,51 @@ struct engine_ctx {
     if (n >= STEP_MAX_ROWS) return kStopShare;
     const uint32_t rows = std::min<uint32_t>((STEP_MAX_ROWS - n) / n, STEP_MAX_RUN - 1);
     return share < rows && share < draft_max ? kStopChoice : kStopShare;
+  }
+
+  // Sequence identities are read under mu. Admission may reuse a slot while its old pass runs.
+  DraftSequence sequence(uint32_t s) const { return {s, slots[s].incarnation}; }
+  bool current(DraftSequence seq) const { return slots[seq.slot].used && sequence(seq.slot) == seq; }
+
+  // Reuse the batch metadata between engine-thread passes. TargetRows itself lives only across advance.
+  void begin_drafts() {
+    confirmed.clear();
+    requests.clear();
+    sampling.clear();
+  }
+
+  void confirm_draft(DraftSequence seq, uint32_t row0, uint32_t n, uint32_t first_pos, int32_t successor) {
+    Slot &sl = slots[seq.slot];
+    if (sl.adopt_draft) {
+      drafter->adopt_context(seq, first_pos);
+      sl.adopt_draft = false;
+    }
+    confirmed.push_back({seq, row0, n, successor});
+  }
+
+  void request_draft(DraftSequence seq, uint32_t most, std::vector<int32_t> hist) {
+    const Slot &sl = slots[seq.slot];
+    requests.push_back({seq, sl.fed, sl.next, most});
+    sampling.push_back({sl.settings, std::move(hist)});
+  }
+
+  std::vector<engine::Proposal> advance_drafts(engine::TargetRows target) {
+    engine::SampleProposals sampler(sampling, draft_min_p);
+    return drafter->advance(target, confirmed, requests, sampler);
+  }
+
+  void finish_drafts(std::vector<engine::Proposal> out, uint64_t choice_id = 0) {
+    for (size_t i = 0; i < out.size(); i++) {
+      const auto &r = requests[i];
+      auto &p = out[i];
+      Slot &sl = slots[r.sequence.slot];
+      if (!current(r.sequence) || sl.done) continue;
+      DraftStop stop = kStopNone;
+      if (p.stop == engine::ProposalStop::probability) stop = kStopP;
+      if (p.stop == engine::ProposalStop::budget)
+        stop = reached(p.tokens.size(), r.max_tokens, share_limit((uint32_t)requests.size(), r.max_tokens));
+      sl.set_drafts(std::move(p.tokens), r.max_tokens, stop, choice_id);
+    }
   }
 
   // The drafts each row's slot of a step or round of several slots may make for the next: kSharedDrafts each of
@@ -689,6 +685,7 @@ struct engine_ctx {
       produce(pi.slot, cand);
       sl.clear_drafts();
       if (!model->drafting()) return;
+      sl.adopt_draft = true;
       row = {pi.slot, pi.pos0, sl.next, kNoToken, kNoToken};
     }
     if (model->dflash())
@@ -741,7 +738,10 @@ struct engine_ctx {
     Slot &sl = slots[pi.slot];
     if (!sl.used) return;  // released while it ran
     sl.tokens.insert(sl.tokens.end(), pi.toks.begin(), pi.toks.end());
-    if (model->drafting()) sl.lookup.index(sl.tokens);  // a piece at a time, not all at the first round
+    if (model->drafting()) {
+      sl.lookup.index(sl.tokens);  // a piece at a time, not all at the first round
+      sl.adopt_draft = true;
+    }
     sl.fed = pi.pos0 + pi.n;
     emit({ENGINE_EVENT_PROMPT, pi.slot, kNoToken, sl.fed});
     if (sl.fed != sl.prompt.size()) return;
@@ -851,7 +851,10 @@ struct engine_ctx {
     Slot &sl = slots[s];
     if (!sl.used) return;  // released while it ran
     sl.tokens.insert(sl.tokens.end(), toks.begin(), toks.end());
-    if (mtp) sl.lookup.index(sl.tokens);  // as piece_read
+    if (mtp) {
+      sl.lookup.index(sl.tokens);
+      sl.adopt_draft = true;
+    }
     sl.fed = pos0 + n;
     sl.windows_end = sl.fed;
     emit({ENGINE_EVENT_PROMPT, s, kNoToken, sl.fed});
@@ -876,8 +879,10 @@ struct engine_ctx {
   void decode(uint32_t plan, const engine_step_plan &p) {
     std::vector<StepIn> rows;
     std::vector<uint32_t> who;
+    std::array<DraftSequence, ENGINE_MAX_STEP_SLOTS> seq;
+    engine::StepChoice choice;
     {
-      std::lock_guard<std::mutex> lk(mu);
+      std::unique_lock<std::mutex> lk(mu);
       for (uint32_t i = 0; i < p.nslots && i < ENGINE_MAX_STEP_SLOTS; i++) {
         uint32_t s = p.slots[i];
         if (s >= slots.size() || std::find(who.begin(), who.end(), s) != who.end()) continue;
@@ -894,17 +899,14 @@ struct engine_ctx {
         }
         int32_t tok = sl.fed < sl.prompt.size() ? sl.prompt[sl.fed] : sl.next;
         uint32_t pos = sl.fed;
+        if (drafter) seq[who.size()] = sequence(s);
         rows.push_back(row_at(s, pos, tok, sl.tokens));
         who.push_back(s);
       }
-    }
-    writers = (uint32_t)rows.size();
-    if (rows.empty()) return;
-    engine::StepChoice choice;
-    {
-      std::unique_lock<std::mutex> lk(mu);
+      writers = (uint32_t)rows.size();
+      if (rows.empty()) return;
       Slot &sl = slots[who[0]];
-      if (rows.size() == 1 && model->drafting() && sl.fed >= sl.prompt.size()) {
+      if (rows.size() == 1 && drafter && sl.fed >= sl.prompt.size()) {
         // A lone writing slot's own tokens may give better drafts than the draft layer
         // (docs/adr/0041-drafts-from-the-slots-own-tokens.md).
         std::vector<int32_t> look =
@@ -924,20 +926,20 @@ struct engine_ctx {
         gate.push_back({w.fed >= w.prompt.size(), w.generated, !w.drafts.empty()});
         ds.push_back(w.drafts);
       }
-      choice = engine::choose_step(model->drafting(), reading(), gate);
+      choice = engine::choose_step(drafter != nullptr, reading(), gate);
       if (choice.kind != engine::StepKind::kStep) {
         stats.reading_rounds += choice.beside_reader;
-        lk.unlock();
         if (choice.kind == engine::StepKind::kRound)
-          round(plan, rows[0], ds[0]);
+          round(std::move(lk), plan, seq[0], rows[0], ds[0]);
         else
-          rounds(plan, rows, ds);
+          rounds(std::move(lk), plan, std::span(seq.data(), rows.size()), rows, ds);
         return;
       }
     }
     uint64_t t0 = now_ns();
     auto out = model->step(rows.data(), (uint32_t)rows.size());
-    std::vector<StepIn> mr;  // the draft layer's catch-up: each row with the token after it
+    if (drafter) begin_drafts();
+    uint64_t choice_id = 0;
     uint64_t sampled;  // the rows' tokens sampled: the end of the window as a round of several slots times it
     uint32_t misses;   // the experts the CPU computed in the step
     {
@@ -958,111 +960,56 @@ struct engine_ctx {
       for (size_t i = 0; i < rows.size(); i++) {
         uint32_t s = who[i];
         Slot &sl = slots[s];
-        if (!sl.used) continue;
+        if (!sl.used || (drafter && !current(seq[i]))) continue;
         sl.tokens.push_back(rows[i].token);
         sl.fed = rows[i].pos + 1;
         if (sl.fed < sl.prompt.size()) {
           if (sl.fed % 512 == 0) emit({ENGINE_EVENT_PROMPT, s, kNoToken, sl.fed});
-          mr.push_back({s, rows[i].pos, sl.prompt[sl.fed], kNoToken, kNoToken});
+          if (drafter) confirm_draft(seq[i], (uint32_t)i, 1, rows[i].pos, sl.prompt[sl.fed]);
           continue;
         }
         if (sl.fed == sl.prompt.size()) emit({ENGINE_EVENT_PROMPT, s, kNoToken, sl.fed});
         if (sl.fed > sl.prompt.size()) sl.stats.steps++;  // the row was one of its own tokens
         produce(s, out[i]);
         sl.clear_drafts();
-        mr.push_back({s, rows[i].pos, sl.next, kNoToken, kNoToken});
+        if (drafter) confirm_draft(seq[i], (uint32_t)i, 1, rows[i].pos, sl.next);
       }
       sampled = now_ns();
-    }
-    // The draft layer reads every computed row, so its cells stay whole; writing slots get drafts, shared out among
-    // them alone.
-    if (!model->drafting() || mr.empty()) return;
-    uint64_t choice_id = 0;  // the trial's choice behind the drafts, if any
-    if (model->dflash()) {
-      std::vector<DfSeed> seeds;
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        std::vector<StepIn> writing;  // the writing slots' rows
-        for (const StepIn &r : mr) {
-          const Slot &sl = slots[r.slot];
-          if (sl.used && !sl.done && sl.fed >= sl.prompt.size()) writing.push_back(r);
+      if (!drafter || confirmed.empty()) return;
+      if (confirmed.size() == 1) {
+        const auto seq = confirmed.front().sequence;
+        const Slot &sl = slots[seq.slot];
+        if (!sl.done && sl.fed >= sl.prompt.size()) request_draft(seq, draft_max, draft_history(sl));
+      } else {
+        std::vector<StepIn> writing;
+        for (const auto &run : confirmed) {
+          const Slot &sl = slots[run.sequence.slot];
+          if (!sl.done && sl.fed >= sl.prompt.size()) writing.push_back(rows[run.row0]);
         }
         const uint32_t n = (uint32_t)writing.size();
-        const std::vector<uint32_t> share =
-            n > 1 ? shared_drafts(writing, choice_id) : std::vector<uint32_t>(n, draft_max);
+        const auto share = n > 1 ? shared_drafts(writing, choice_id) : std::vector<uint32_t>(n, draft_max);
         for (uint32_t i = 0; i < n; i++) {
-          const Slot &sl = slots[writing[i].slot];
-          seeds.push_back({writing[i].slot, sl.settings, sl.fed + 1, sl.next, share[i], draft_history(sl),
-                           share_limit(n, share[i])});
+          const uint32_t s = writing[i].slot;
+          request_draft(sequence(s), share[i], draft_history(slots[s]));
         }
       }
-      auto d = df_drafts(mr.data(), (uint32_t)mr.size(), seeds);
-      std::lock_guard<std::mutex> lk(mu);
-      for (size_t i = 0; i < seeds.size(); i++) {
-        Slot &sl = slots[seeds[i].slot];
-        if (sl.used && !sl.done) sl.set_drafts(d[i], seeds[i].most, seeds[i].stop, choice_id);
-      }
-      if (rows.size() > 1) time_several((uint32_t)rows.size(), t0, sampled, misses);
-      return;
     }
-    std::vector<uint32_t> keep;  // the rows that may draft: the writing slots'
-    {
-      std::lock_guard<std::mutex> lk(mu);
-      for (uint32_t i = 0; i < mr.size(); i++) {
-        const Slot &sl = slots[mr[i].slot];
-        if (sl.used && !sl.done && sl.fed >= sl.prompt.size()) keep.push_back(i);
-      }
-    }
-    auto dc = model->mtp_catchup(mr.data(), (uint32_t)mr.size(), keep);
-    if (mr.size() != 1) {
-      std::vector<DraftSeed> seeds;
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        std::vector<StepIn> writing;  // keep's rows
-        for (const uint32_t i : keep) writing.push_back(mr[i]);
-        const uint32_t n = (uint32_t)writing.size();
-        const std::vector<uint32_t> share =
-            n > 1 ? shared_drafts(writing, choice_id) : std::vector<uint32_t>(n, draft_max);
-        for (uint32_t j = 0; j < n; j++) {
-          const Slot &sl = slots[writing[j].slot];
-          if (sl.used && !sl.done)
-            seeds.push_back({writing[j].slot, sl.settings, sl.fed + 1, dc[j], j, share[j], draft_history(sl),
-                             share_limit(n, share[j])});
-        }
-      }
-      auto d = make_drafts_many(seeds);
-      std::lock_guard<std::mutex> lk(mu);
-      for (size_t i = 0; i < seeds.size(); i++) {
-        Slot &sl = slots[seeds[i].slot];
-        if (sl.used && !sl.done) sl.set_drafts(d[i], seeds[i].most, seeds[i].stop, choice_id);
-      }
-      if (rows.size() > 1) time_several((uint32_t)rows.size(), t0, sampled, misses);
-      return;
-    }
-    std::unique_lock<std::mutex> lk(mu);
-    Slot &sl = slots[mr[0].slot];
-    if (!sl.used || sl.done || sl.fed < sl.prompt.size() || dc.empty()) return;
-    const uint32_t s = mr[0].slot, pos = sl.fed + 1;
-    const engine_settings st = sl.settings;
-    std::vector<int32_t> h = draft_history(sl);
-    lk.unlock();
-    DraftStop stop;
-    auto d = make_drafts(s, st, pos, dc[0], 0, std::move(h), stop);
-    lk.lock();
-    if (slots[s].used && !slots[s].done) slots[s].set_drafts(std::move(d), draft_max, stop);
+    auto d = advance_drafts({engine::RowSource::decode, 0, rows});
+    std::lock_guard<std::mutex> lk(mu);
+    finish_drafts(std::move(d), choice_id);
+    if (rows.size() > 1) time_several((uint32_t)rows.size(), t0, sampled, misses);
   }
 
   // A draft round for one slot (docs/spec/STRATA_DECODE.md, sections 1-3): row 0 (the token sampled last) and the
   // drafts verified in one window; the drafts accepted while each equals the token sampled after the row before it,
   // and the next token after them; the accepted rows committed; the draft layer catches up and drafts again.
-  void round(uint32_t plan, StepIn row0, const std::vector<int32_t> &drafts) {
+  void round(std::unique_lock<std::mutex> gate, uint32_t plan, DraftSequence seq, StepIn row0,
+             const std::vector<int32_t> &drafts) {
     const uint32_t s = row0.slot, p = row0.pos;
     uint32_t k = (uint32_t)std::min<size_t>(drafts.size(), info.max_ctx - 1 - p);
     k = std::min<uint32_t>(k, STEP_MAX_RUN - 1);
-    {
-      std::lock_guard<std::mutex> lk(mu);
-      k = std::min(k, mapped_cells(s) - 1 - p);  // the window's rows only where the slot has pages (decode checked p)
-    }
+    k = std::min(k, mapped_cells(s) - 1 - p);  // decode checked p under the same lock
+    gate.unlock();
     std::vector<StepIn> rows{row0};
     for (uint32_t j = 0; j < k; j++) rows.push_back(row_after(rows.back(), drafts[j]));
     uint64_t t0 = now_ns();
@@ -1083,7 +1030,6 @@ struct engine_ctx {
       if (a == k || drafts[a] != picks[a]) break;
     }
     model->commit(s, p, a + 1);
-    bool done;
     {
       std::lock_guard<std::mutex> lk(mu);
       const uint64_t t1 = now_ns();
@@ -1092,7 +1038,7 @@ struct engine_ctx {
       window_times.add((uint32_t)rows.size(), (t1 - t0) * 1e-6);
       swap_cadence.step((uint32_t)rows.size(), ss.layers_missed, (t1 - t0) * 1e-6);
       Slot &sl = slots[s];
-      if (!sl.used) return;
+      if (!current(seq)) return;
       count_round(rows.size(), t1 - t0, ss);
       count_run(sl, sl.lookup_round, k, a, drafts.size());
       if (sl.lookup_round)
@@ -1102,32 +1048,25 @@ struct engine_ctx {
       sl.lookup_round = false;
       for (uint32_t j = 0; j <= a; j++) sl.tokens.push_back(rows[j].token);
       sl.fed = p + a + 1;
-      done = false;
+      bool done = false;
       for (uint32_t j = 0; j <= a && !done; j++) done = emit_token(s, picks[j], p + j + 1);
       sl.clear_drafts();
+      if (done) return;
+      begin_drafts();
+      confirm_draft(seq, 0, a + 1, p, picks[a]);
+      if (pen) hist.push_back(picks[a]);
+      request_draft(seq, draft_max, std::move(hist));
     }
-    if (done) return;
-    std::vector<StepIn> mr;
-    for (uint32_t j = 0; j <= a; j++) mr.push_back({s, p + j, picks[j], kNoToken, kNoToken});
-    if (pen) hist.push_back(picks[a]);
-    std::vector<int32_t> d;
-    DraftStop stop;
-    if (model->dflash()) {
-      std::vector<DfSeed> seeds{{s, settings, p + a + 2, picks[a], draft_max, std::move(hist)}};
-      d = std::move(df_drafts(mr.data(), (uint32_t)mr.size(), seeds)[0]);
-      stop = seeds[0].stop;
-    } else {
-      auto dc = model->mtp_catchup(mr.data(), (uint32_t)mr.size(), {a});
-      d = make_drafts(s, settings, p + a + 2, dc[0], 0, std::move(hist), stop);
-    }
+    auto d = advance_drafts({engine::RowSource::decode, 0, rows});
     std::lock_guard<std::mutex> lk(mu);
-    if (slots[s].used && !slots[s].done) slots[s].set_drafts(std::move(d), draft_max, stop);
+    finish_drafts(std::move(d));
   }
 
   // A draft round for several slots in one window (round, slot by slot): each slot's run of rows, its token sampled
   // last and its drafts, as many as the window's rows allow. Each run is accepted and committed as round's one, then
   // the draft layer catches up on each run's accepted rows and drafts again for every slot. Runs on the engine thread.
-  void rounds(uint32_t plan, const std::vector<StepIn> &row0, const std::vector<std::vector<int32_t>> &drafts) {
+  void rounds(std::unique_lock<std::mutex> gate, uint32_t plan, std::span<const DraftSequence> seq,
+              const std::vector<StepIn> &row0, const std::vector<std::vector<int32_t>> &drafts) {
     const uint32_t ns = (uint32_t)row0.size();
     std::vector<uint32_t> start(ns), k(ns), asked(ns);  // each slot's run, its drafts, and the drafts asked of it
     std::vector<bool> short_window(ns);  // the round's rows, not the context or the slot's pages, took fewer
@@ -1135,7 +1074,6 @@ struct engine_ctx {
     int arm;  // the trial behind these drafts, of these slots, and its estimates
     double est_tokens, est_ms;
     {
-      std::lock_guard<std::mutex> lk(mu);
       std::vector<uint64_t> held(ns);  // the trial's choice behind each slot's drafts
       for (uint32_t i = 0; i < ns; i++) held[i] = slots[row0[i].slot].choice;
       arm = engine::trial_arm(trial_pick, held);
@@ -1167,6 +1105,7 @@ struct engine_ctx {
         arm = -1;
       }
     }
+    gate.unlock();
     const uint32_t n = (uint32_t)rows.size();
     uint64_t t0 = now_ns();
     auto out = model->step(rows.data(), n, true);
@@ -1214,10 +1153,11 @@ struct engine_ctx {
         for (uint32_t i = 0; i < ns; i++) written += acc[i] + 1;
         trials[ns].add_round(arm == 1, written, (t1 - t0) * 1e-6, est_tokens, est_ms);
       }
+      begin_drafts();
       for (uint32_t i = 0; i < ns; i++) {
         const uint32_t s = row0[i].slot, p = row0[i].pos, a = acc[i];
         Slot &sl = slots[s];
-        if (!sl.used) continue;
+        if (!current(seq[i])) continue;
         count_run(sl, false, k[i], a, drafts[i].size(), short_window[i]);
         if (k[i] || asked[i]) sl.odds.layer_round(a, k[i], asked[i]);
         for (uint32_t j = 0; j <= a; j++) sl.tokens.push_back(rows[start[i] + j].token);
@@ -1226,62 +1166,21 @@ struct engine_ctx {
         for (uint32_t j = 0; j <= a && !done; j++) done = emit_token(s, picks[i][j], p + j + 1);
         sl.clear_drafts();
         live[i] = !done;
+        confirm_draft(seq[i], start[i], a + 1, p, picks[i][a]);
       }
       std::vector<StepIn> next;  // the live slots' rows: those that draft
       for (uint32_t i = 0; i < ns; i++)
         if (live[i]) next.push_back(row0[i]);
       share = next.size() > 1 ? shared_drafts(next, choice_id) : std::vector<uint32_t>(next.size(), draft_max);
-    }
-    std::vector<StepIn> mr;
-    for (uint32_t i = 0; i < ns; i++)
-      for (uint32_t j = 0; j <= k[i]; j++) {
-        const StepIn &r = rows[start[i] + j];
-        mr.push_back({r.slot, r.pos, j < acc[i] ? rows[start[i] + j + 1].token : picks[i][acc[i]], kNoToken, kNoToken});
-      }
-    if (model->dflash()) {
-      std::vector<DfSeed> seeds;
       for (uint32_t i = 0, j = 0; i < ns; i++)
         if (live[i]) {
           if (penalised(settings[i])) hist[i].push_back(picks[i][acc[i]]);
-          seeds.push_back({row0[i].slot, settings[i], row0[i].pos + acc[i] + 2, picks[i][acc[i]], share[j],
-                           std::move(hist[i]), share_limit((uint32_t)share.size(), share[j])});
-          j++;
+          request_draft(seq[i], share[j++], std::move(hist[i]));
         }
-      auto d = df_drafts(mr.data(), n, seeds);
-      std::lock_guard<std::mutex> lk(mu);
-      for (size_t i = 0; i < seeds.size(); i++) {
-        Slot &sl = slots[seeds[i].slot];
-        if (sl.used && !sl.done) sl.set_drafts(d[i], seeds[i].most, seeds[i].stop, choice_id);
-      }
-      time_several(n, t0, t1, misses, arm, ns);
-      return;
     }
-    // The draft layer needs no rejected row: its cell is written again before any row reads it. Each live slot's
-    // last accepted row runs the whole layer.
-    std::vector<StepIn> ma;
-    std::vector<uint32_t> from, keep;  // each row's row of the window
-    for (uint32_t i = 0; i < ns; i++) {
-      for (uint32_t j = 0; j <= acc[i]; j++) {
-        ma.push_back(mr[start[i] + j]);
-        from.push_back(start[i] + j);
-      }
-      if (live[i]) keep.push_back((uint32_t)ma.size() - 1);
-    }
-    auto dc = model->mtp_catchup(ma.data(), (uint32_t)ma.size(), keep, from.data());
-    std::vector<DraftSeed> seeds;
-    for (uint32_t i = 0, j = 0; i < ns; i++)
-      if (live[i]) {
-        if (penalised(settings[i])) hist[i].push_back(picks[i][acc[i]]);
-        seeds.push_back({row0[i].slot, settings[i], row0[i].pos + acc[i] + 2, dc[j], j, share[j],
-                         std::move(hist[i]), share_limit((uint32_t)share.size(), share[j])});
-        j++;
-      }
-    auto d = make_drafts_many(seeds);
+    auto d = advance_drafts({engine::RowSource::decode, 0, rows});
     std::lock_guard<std::mutex> lk(mu);
-    for (size_t i = 0; i < seeds.size(); i++) {
-      Slot &sl = slots[seeds[i].slot];
-      if (sl.used && !sl.done) sl.set_drafts(d[i], seeds[i].most, seeds[i].stop, choice_id);
-    }
+    finish_drafts(std::move(d), choice_id);
     time_several(n, t0, t1, misses, arm, ns);
   }
 
@@ -1556,13 +1455,15 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->info.fetch_rows = e->model->fetch_rows();
     e->info.decode_weight = e->model->decode_weight();
     e->info.max_step_rows = STEP_MAX_ROWS;
-    e->info.drafting = e->model->drafting() ? 1 : 0;
+    e->drafter = e->model->drafter();
+    e->info.drafting = e->drafter != nullptr;
     e->info.image_tokens_max = e->model->image_tokens_max();
     e->info.kv_pages = e->model->kv_pages();
     e->info.pages_per_slot = e->model->pages_per_slot();
-    e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_RUN - 1,
-                                                 e->model->draft_max_cap()})
-                                     : e->model->draft_max_default();
+    if (e->drafter)
+      e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_RUN - 1,
+                                                   e->drafter->max_tokens()})
+                                       : e->drafter->default_tokens();
     if (config->draft_min_p > 0) e->draft_min_p = config->draft_min_p;
     e->swaps = opt.adapt_swaps;
     // The rounds until one chooses nothing, before any request: a load's first round can record the prompt path's copy
@@ -1617,7 +1518,9 @@ engine_status engine_admit(engine_ctx *e, uint32_t slot, const engine_settings *
   if (e->sleeping()) return ENGINE_ERROR;
   Slot &sl = e->slots[slot];
   if (sl.used) return ENGINE_BUSY;
+  const uint64_t incarnation = sl.incarnation + 1;
   sl = Slot{};
+  sl.incarnation = incarnation;
   sl.used = true;
   sl.reset_due = true;  // the engine thread may be running a plan on the lists the reset uses
   sl.settings = *settings;

@@ -21,6 +21,14 @@ void Drafter::reset(DraftSequence seq, uint32_t first) {
   slot = {seq.incarnation, true, first, kNoToken};
 }
 
+void Drafter::adopt_context(DraftSequence seq, uint32_t next) {
+  if (seq.slot >= slots_.size() || next > max_ctx_) throw std::invalid_argument("invalid draft frontier");
+  auto &slot = slots_[seq.slot];
+  if (slot.incarnation && (seq.incarnation < *slot.incarnation || (seq.incarnation == *slot.incarnation && !slot.live)))
+    throw std::invalid_argument("stale draft frontier");
+  slot = {seq.incarnation, true, next, kNoToken};
+}
+
 void Drafter::release(DraftSequence seq) {
   checked(seq);
   slots_[seq.slot].live = false;

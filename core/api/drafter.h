@@ -64,6 +64,8 @@ class Drafter {
   virtual uint32_t default_tokens() const = 0;
   virtual uint32_t max_tokens() const = 0;
   void reset(DraftSequence sequence, uint32_t first_valid_position);
+  // Adopt cells already primed by the target's prompt path without touching the graph or its cache.
+  void adopt_context(DraftSequence sequence, uint32_t next_position);
   void release(DraftSequence sequence);
   // One result per request, in order. Either span may be empty. Invalid references and execution failures throw;
   // a failed execution may have written device state, so reset before retrying.
