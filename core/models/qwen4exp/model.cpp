@@ -136,8 +136,9 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   }
   if (!opt_.routing_profile) opt_.routing_profile = ENGINE_QWEN4EXP_ROUTING_PROFILE;
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
+  const bool dflash = !opt_.mtp_dir.empty() && is_dflash_dir(opt_.mtp_dir);
+  if (!opt_.mtp_dir.empty() && !dflash) mtp_shape_ = read_mtp_shape(opt_.mtp_dir, shape_, gguf_.tensors());
   rt_ = std::make_unique<ze::Runtime>(1);
-  lib_ = std::make_unique<ze::Library>(*rt_);
   if (opt_.max_cards > kMaxCards) throw std::runtime_error(too_many_cards_error(opt_.max_cards));
   if (opt_.max_cards == kMaxCards && rt_->ncards() > kMaxCards)
     throw std::runtime_error(too_many_cards_error(rt_->ncards()));
@@ -149,6 +150,8 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   }
   if (const auto bad = split_mismatches(shape_, gguf_.tensors(), ncards_); !bad.empty())
     throw std::runtime_error(path + ": this file does not split over " + std::to_string(ncards_) + " cards: " + bad[0]);
+  if (mtp_shape_) mtp_split_ = mtp_shape_->split(ncards_);
+  lib_ = std::make_unique<ze::Library>(*rt_);
   layer_module_ = expert_module("qwen4exp", shape_.experts);
   prompt_module_ = expert_module("qwen4exp_prompt", shape_.experts);
   // The copy engines read an anonymous arena through a userptr binding of each copy's source (ADR-0035, item 2), which
@@ -246,10 +249,8 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
       picand_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)ncards_ * tmax_ * shape_.idx_cand() * 4));
     }
   }
-  if (!opt_.mtp_dir.empty() && !init_dflash()) {
-    mtp_on_ = true;
-    mtp_experts_ = mtp_expert_count(opt_.mtp_dir, shape_.embd);
-    mtp_module_ = expert_module("qwen4exp", mtp_experts_);
+  if (dflash) init_dflash();
+  if (mtp_shape_) {
     mplan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
     std::memset(mplan_, 0, sizeof(StepPlan));
     mrest_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
@@ -293,7 +294,7 @@ void Model::load_cards(bool first) {
   if (tmax_)
     for (auto &card : cards_) load_prompt(*card);
   load_vision(first);
-  if (mtp_on_)
+  if (mtp_shape_)
     for (auto &card : cards_) load_mtp(*card);
   if (df_on_)
     for (auto &card : cards_) load_dflash(*card);
@@ -324,7 +325,7 @@ void Model::load_cards(bool first) {
       }
     }
     record_commit(*card);
-    if (mtp_on_) {
+    if (mtp_shape_) {
       for (uint32_t W = 1; W <= STEP_MAX_ROWS; W *= 2) {
         record_mtp(*card, W, 0, false);
         for (uint32_t Wr = 1; Wr <= W; Wr *= 2) record_mtp(*card, W, Wr, false);
@@ -931,7 +932,7 @@ void Model::load_card(Card &card) {
   card.blocks = upload<uint32_t>(card, nullptr, W * (shape_.idx_blocks() + 1) * 4);
   card.cells = upload<uint32_t>(card, nullptr, W * shape_.idx_cells() * 4);
   card.ncells = upload<uint32_t>(card, nullptr, W * 4);
-  card.rl = fbuf(std::max(shape_.experts, mtp_experts_) + 1);  // the main layers' routers and the draft layer's
+  card.rl = fbuf(std::max(shape_.experts, mtp_shape_ ? mtp_shape_->experts : 0u) + 1);  // the main layers' routers and the draft layer's
   card.w = fbuf(shape_.used);
   card.ids = upload<int32_t>(card, nullptr, W * shape_.used * 4);
   card.merged = fbuf(2 * (shape_.idx_blocks() + 1));

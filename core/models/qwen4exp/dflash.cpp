@@ -144,8 +144,7 @@ bool is_dflash_dir(const std::string &dir) {
   return false;
 }
 
-bool Model::init_dflash() {
-  if (!is_dflash_dir(opt_.mtp_dir)) return false;
+void Model::init_dflash() {
   if (shape_.embd != DF_EMBD)
     throw std::runtime_error("DFlash 2 reads hidden states of " + std::to_string(DF_EMBD) +
                              " values; the model's are " + std::to_string(shape_.embd));
@@ -172,7 +171,6 @@ bool Model::init_dflash() {
   pfeat_ = static_cast<uint16_t *>(rt_->alloc_host(pf));
   std::memset(pfeat_, 0, pf);
   dffirst_.assign(opt_.slots, 0);
-  return true;
 }
 
 void Model::load_dflash(Card &card) {

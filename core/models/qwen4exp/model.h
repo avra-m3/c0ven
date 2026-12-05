@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -22,6 +23,7 @@
 #include "load/gguf.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/mrope.h"
+#include "models/qwen4exp/mtp_shape.h"
 #include "models/qwen4exp/ngram.h"
 #include "models/qwen4exp/shape.h"
 #include "quant.h"
@@ -68,9 +70,6 @@ DfConfig read_df_config(const std::string &dir);
 // The BF16 words of one of the drafter's tensors, from dir's model.safetensors. Throws when the tensor is missing,
 // is not BF16 or does not hold `elements` words. For tests: a load reads the file once (dflash.cpp).
 std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &name, size_t elements);
-// The MTP layer's routed experts: its router's rows, from the size of its file in dir. Throws when the file is not a
-// whole number of rows of embd values, or the count has no kernels.
-uint32_t mtp_expert_count(const std::string &dir, uint32_t embd);
 // The drafts a round makes by default: the draft layer's; DFlash 2 drafts a whole window in one pass.
 constexpr uint32_t kDraftMaxLayer = 3, kDraftMaxCap = STEP_MAX_RUN - 1;
 
@@ -110,7 +109,7 @@ class Model final : public engine::Model {
   void commit_runs(const CommitRun *runs, uint32_t n) override;
 
   // The draft layer (mtp.cpp).
-  bool drafting() const override { return mtp_on_ || df_on_; }
+  bool drafting() const override { return mtp_shape_ || df_on_; }
   std::vector<std::vector<Candidate>> mtp_catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
                                                   const uint32_t *from = nullptr) override;
   std::vector<Candidate> mtp_draft(uint32_t slot, uint32_t pos, int32_t token, uint32_t src_row) override;
@@ -242,14 +241,13 @@ class Model final : public engine::Model {
   void record(Card &card, uint32_t width, bool kvs = true, bool head = true);
   void record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t width);
   void record_commit(Card &card);
-  uint64_t mtp_bytes() const;
   void load_mtp(Card &card);
   void record_mtp(Card &card, uint32_t width, uint32_t rest, bool chain);
   std::vector<std::vector<Candidate>> run_mtp(const StepIn *rows, uint32_t n, uint32_t nkeep, bool chain,
                                               uint32_t src_rows);
   std::vector<std::vector<Candidate>> catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
                                               const uint32_t *from);
-  bool init_dflash();  // DFlash 2's host buffers, when Options::mtp_dir holds its files
+  void init_dflash();  // DFlash 2's host buffers, when Options::mtp_dir holds its files
   void load_dflash(Card &card);
   void record_df(Card &card, uint32_t width, bool block, uint32_t head_width = 0);
   // A block list's key: its width and its head's.
@@ -404,8 +402,8 @@ class Model final : public engine::Model {
   std::vector<std::vector<ImageBlock>> blocks_;  // [slot] their blocks
   bool commit_pending_ = false;    // the last commit was executed and not yet waited for
   // The draft layer's plan, inputs, exchanges, events and candidates.
-  bool mtp_on_ = false;
-  uint32_t mtp_type_ = QT_IQ4_NL;  // the draft layer's experts' type
+  std::optional<MtpShape> mtp_shape_;
+  MtpSplit mtp_split_{};
   StepPlan *mplan_ = nullptr, *mrest_ = nullptr;  // a pass's rows, and the rows that run the whole layer
   float *membed_ = nullptr, *mex1_ = nullptr, *mex2_ = nullptr;
   uint32_t *mtop_idx_ = nullptr, *mtop_n_ = nullptr;
@@ -414,8 +412,6 @@ class Model final : public engine::Model {
   // DFlash 2's plans, block embeddings, exchange events and candidates (dflash.cpp).
   bool df_on_ = false;
   DfConfig dfc_;             // with df_on_
-  uint32_t mtp_experts_ = 0;  // with mtp_on_: the MTP layer's routed experts
-  std::string mtp_module_;    // with mtp_on_: the kernel module built for that count
   DraftPlan *dfcplan_ = nullptr, *dfbplan_ = nullptr;
   float *dfembed_ = nullptr;
   float *dfex_ = nullptr;  // the exchanges' partial sums, [2 DF_LAYERS][card][STEP_MAX_ROWS][DF_EMBD]

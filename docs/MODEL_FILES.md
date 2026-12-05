@@ -197,6 +197,12 @@ fetch only those 5.2 GB:
    plan sizes the draft layer from its shapes; [model/mtp-manifest.json](model/mtp-manifest.json) is a copy, which only
    the mock and the reference read.
 
+The loader checks the byte length of each raw tensor it uses, including the experts when their cache is present.
+If the directory has a manifest, its BF16 shapes must match the raw layout. The router can have 256 or 512 expert
+rows independently of the target's router. The head borrows the target's residual streams, embedding, output head and
+decode scratch. Its attention dimensions, hyper-connection rank and expert width must fit that layout. Each card
+takes equal shares of the attention heads and expert width, with a multiple of 64 expert values per card.
+
 ### The DFlash 2 drafter
 
 DFlash 2 is a separate small model trained to draft for Qwen3.8-Flash-Next: five dense layers that read the main
