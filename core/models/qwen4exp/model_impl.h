@@ -171,10 +171,9 @@ struct Model::MtpCard {
   uint16_t *hc_down[2] = {}, *hc_up[2] = {};  // down: 320 rows then inject's 4
   uint16_t *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr;
   float *qn = nullptr, *kn = nullptr;
-  uint16_t *router = nullptr;  // 512 rows, then the shared expert's gate
+  uint16_t *router = nullptr;  // one row per MTP expert, then the shared expert's gate
   uint16_t *sh_gate = nullptr, *sh_up = nullptr, *sh_down = nullptr;
   uint8_t *cache = nullptr;
-  uint64_t slot_bytes = 0, up_off = 0, down_off = 0;
   int32_t *slot_map = nullptr;
   uint8_t *kc = nullptr, *vc = nullptr;
   uint64_t kv_stride = 0;
@@ -184,6 +183,7 @@ struct Model::MtpCard {
   // Buffers, STEP_MAX_ROWS rows (hn and hs: 4 streams a row).
   float *R = nullptr, *e = nullptr, *en = nullptr, *hn = nullptr, *hs = nullptr;
   uint32_t *first = nullptr;  // per slot: its first cell
+  std::vector<uint32_t> first_host;  // mirror of first, including after a wake
   StepPlan *plan = nullptr;     // the draft step's plan, copied from host memory by each list's first commands
   StepPlan *rest = nullptr;     // the rows of it that run the whole layer, first in the plan
   uint32_t *counts = nullptr;   // counts[i] = i, for row counts that are not the plan's

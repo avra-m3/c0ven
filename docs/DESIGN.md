@@ -641,8 +641,11 @@ than the draft layer's, by how often each source's drafts were accepted for the 
 core's own windows of each width (`core/api/lookup.cpp`,
 [ADR-0041](adr/0041-drafts-from-the-slots-own-tokens.md)).
 
-The drafter is DFlash 2 when its files are present ([MODEL_FILES.md](MODEL_FILES.md#the-dflash-2-drafter)), else the
-model's MTP layer. DFlash 2 is five dense layers, split across the cards by heads and MLP rows, with two exchanges a
+The target binds a drafter from the [selected files](MODEL_FILES.md#pointing-the-engine-at-the-files), or none.
+The scheduler gives it confirmed target rows and a proposal budget through the
+[bound drafter interface](adr/0085-the-target-binds-its-drafter.md).
+
+DFlash 2 is five dense layers, split across the cards by heads and MLP rows, with two exchanges a
 layer (card to card with peer access, else through host memory). It reads the main model's hidden states after layers 5,
 15, 25, 35 and 45, which each decode step and prompt chunk keep for their rows. A pass first adds the last step's rows
 to each slot's context: their hidden states become each layer's keys and values, in a ring of the slot's last 2,112
