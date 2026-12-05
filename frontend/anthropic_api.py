@@ -18,6 +18,7 @@ from frontend.body import array, boolean, obj, settings
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_base64
 from frontend.openai_api import EFFORTS as OPENAI_EFFORTS
+from frontend.openai_api import THINKING_OFF
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
 from frontend.template import Conversation, Efforts
 
@@ -267,10 +268,10 @@ def conversation(
         if output_effort not in _OUTPUT_EFFORTS:
             raise BadRequest(f"output_config.effort {output_effort!r} is not one of {list(_OUTPUT_EFFORTS)}")
         effort = output_effort
-    if enable is None and effort == "none":
+    if enable is None and effort in THINKING_OFF:
         enable = False
     kwargs = obj(body.get("chat_template_kwargs") or {}, "chat_template_kwargs")
-    level = efforts.nearest(effort) if isinstance(effort, str) and effort != "none" else None
+    level = efforts.nearest(effort) if isinstance(effort, str) and effort not in THINKING_OFF else None
     return (
         Conversation(
             messages,

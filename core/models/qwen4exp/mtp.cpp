@@ -532,16 +532,7 @@ std::vector<std::vector<Candidate>> Model::mtp_target_rows(RowSource source, con
     }
     return mtp_catchup(rows, n, keep, from);
   }
-  if (!pplan_) throw std::invalid_argument("no MTP prompt residuals");
-  for (uint32_t r = 0; r < n; r++) {
-    bool found = false;
-    for (uint32_t i = 1; i <= PROMPT_MAX_RUNS; i++) {
-      const auto &p = pplan_[i];
-      if (p.slot == rows[r].slot && from[r] >= p.row0 && from[r] - p.row0 < p.n &&
-          rows[r].pos == p.pos0 + (from[r] - p.row0)) found = true;
-    }
-    if (!found) throw std::invalid_argument("MTP row does not match the last prompt pass");
-  }
+  qwen_family::check_mtp_prompt_rows(pplan_, rows, n, from);
   const size_t H = shape_.hc_dim();
   for (uint32_t r = 0; r < n;) {
     uint32_t end = r + 1;

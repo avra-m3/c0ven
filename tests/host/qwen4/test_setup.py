@@ -1,0 +1,85 @@
+"""Qwen4 has a separate planner despite sharing the Flash-Next GGUF architecture."""
+
+import json
+from pathlib import Path
+
+import gguf
+import pytest
+
+from engine.models import ModelSetup
+from engine.models.qwen4 import setup
+from engine.models.qwen4.tensors import table_of
+from engine.models.qwen4exp.draft import COMMITTED
+from engine.models.select import file_family
+from engine.process import architecture, model_module
+from tests.helpers import plan_options
+
+
+@pytest.mark.parametrize(
+    ("width", "expected"), [(2048, "qwen4"), (2048.0, None), (2560, "qwen4exp"), (1536, "qwen4exp")]
+)
+def test_shared_architecture_dispatches_by_width(tmp_path: Path, width: int | float, expected: str | None):
+    path = tmp_path / "model.gguf"
+    writer = gguf.GGUFWriter(path, "qwen4exp")
+    if isinstance(width, int):
+        writer.add_embedding_length(width)
+    else:
+        writer.add_float32("qwen4exp.embedding_length", width)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    if expected is None:
+        with pytest.raises(ValueError, match="not an integer"):
+            architecture(path)
+        with pytest.raises(ValueError, match="not an integer"):
+            file_family(path, "qwen4exp", tmp_path / "cache")
+        return
+    assert architecture(path) == file_family(path, "qwen4exp", tmp_path / "cache") == expected
+    with pytest.raises(SystemExit, match="disagrees with the file"):
+        file_family(path, "wrong")
+    if expected != "qwen4":
+        with pytest.raises(SystemExit, match="disagrees with the file"):
+            file_family(path, "qwen4")
+
+
+@pytest.mark.parametrize("cards", [1, 2])
+def test_qwen4_plan_counts_only_the_backbone(cards: int):
+    found: ModelSetup = setup
+    assert model_module("qwen4") is found
+    cfg, plan = setup.open_config(None, plan_options(cards=cards, context=4096, slots=1))
+    table = table_of(None, None)
+    assert table.field("qwen4exp.block_count") == 41
+    assert table.field("qwen4exp.nextn_predict_layers") == 1
+    assert (plan.cards, plan.layers, plan.experts_total) == (cards, 40, 40 * 256)
+    assert not cfg.draft_dir
+    assert not cfg.tensors
+    assert plan.draft_per_card == 0
+
+
+def test_qwen4_plan_refuses_the_flash_next_mtp_router():
+    with pytest.raises(ValueError, match="Qwen4 MTP needs a 256 by 2048 router"):
+        setup.open_config(None, plan_options(context=4096, slots=1), draft=COMMITTED)
+
+
+@pytest.mark.parametrize("cards", [1, 2])
+def test_qwen4_plan_sizes_the_raw_mtp_head(tmp_path: Path, cards: int):
+    # The planning manifest needs no weight payloads. Check router rows, packed expert slots and split projections.
+    mlp, attn = "mtp.layers.0.mlp.", "mtp.layers.0.self_attn."
+    shapes = {
+        mlp + "gate.weight": [256, 2048],
+        mlp + "experts.gate_up_proj": [256, 1024, 2048],
+        mlp + "experts.down_proj": [256, 2048, 512],
+        mlp + "shared_expert.gate_proj.weight": [512, 2048],
+        attn + "k_proj.weight": [512, 2048],
+        attn + "v_proj.weight": [512, 2048],
+    }
+    mtp = tmp_path / "mtp"
+    mtp.mkdir()
+    (mtp / "mtp-manifest.json").write_text(json.dumps({k: {"dtype": "BF16", "shape": v} for k, v in shapes.items()}))
+    directory = setup.draft_dir(tmp_path / "model.gguf")
+    assert directory == mtp
+    cfg, plan = setup.open_config(None, plan_options(cards=cards, context=4096, slots=1), draft=directory)
+    assert cfg.draft_dir == str(mtp)
+    packed_matrix = 2048 * (512 // cards) // 32 * 18
+    assert plan.draft_per_card == 256 * (2048 * 2 + 3 * packed_matrix + 4) + 3 * 512 * 2048 * 2 // cards

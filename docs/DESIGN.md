@@ -646,16 +646,18 @@ The scheduler gives it confirmed target rows and a proposal budget through the
 [bound drafter interface](adr/0085-the-target-binds-its-drafter.md).
 
 DFlash 2 is five dense layers, split across the cards by heads and MLP rows, with two exchanges a
-layer (card to card with peer access, else through host memory). It reads the main model's hidden states after layers 5,
-15, 25, 35 and 45, which each decode step and prompt chunk keep for their rows. A pass first adds the last step's rows
-to each slot's context: their hidden states become each layer's keys and values, in a ring of the slot's last 2,112
+layer (card to card with peer access, else through host memory). On Flash-Next it reads the mean residual after
+layers 5, 15, 25, 35 and 45. [Qwen4's drafter](MODEL_FILES.md#qwen4-35b-a3b) reads the normalized attention
+input of the block after each configured layer. Each decode step and prompt chunk keeps the selected rows.
+A pass first adds the last step's rows to each slot's context: their hidden states become each layer's keys and values, in a ring of the slot's last 2,112
 positions. Then each drafting slot's block, its token sampled last followed by mask tokens, attends to the ring and to
 itself, and the main model's head gives the candidates of each row after the block's first: one pass gives all of a
 slot's drafts. After a prompt the context is the prompt's last 8 rows (`core/models/qwen4exp/dflash.cpp`,
 [ADR-0050](adr/0050-dflash-2-drafts.md)).
 
-The MTP layer is split across the cards as an attention layer is. All its 512 experts sit on the cards, so a draft
-never waits for the CPU, and each further draft is one more pass (`core/models/qwen4exp/mtp.cpp`).
+The MTP layer is split across the cards as an attention layer is. A split prompt shares only the last
+`STEP_MAX_RUN` residual rows of each run between cards. MTP rejects a prompt row outside that tail before
+copying it. All its experts sit on the cards, so a draft never waits for the CPU. Each further draft takes one pass.
 
 ### Swaps
 

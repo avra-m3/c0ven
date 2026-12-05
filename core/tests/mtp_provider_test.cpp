@@ -75,6 +75,20 @@ int main() {
   for (uint32_t i = 0; i < 16; i++)
     check(q_mtp_source((uint32_t)map, (uint32_t)(map >> 32), i) == 15 - i, "wide MTP source map");
 
+  std::array<PromptPlan, 1 + PROMPT_MAX_RUNS> prompt{};
+  prompt[1] = {.n = 12, .pos0 = 30, .slot = 0, .row0 = 5};
+  prompt[2] = {.n = 3, .pos0 = 0, .slot = 1, .row0 = 17};
+  auto prompt_row = [&](uint32_t slot, uint32_t pos, uint32_t from) {
+    StepIn row{slot, pos, 1};
+    qwen_family::check_mtp_prompt_rows(prompt.data(), &row, 1, &from);
+  };
+  refused([&] { prompt_row(0, 33, 8); });  // the last row not shared with the peer
+  prompt_row(0, 34, 9);
+  prompt_row(0, 41, 16);
+  prompt_row(1, 0, 17);
+  refused([&] { prompt_row(1, 42, 17); });
+  refused([&] { prompt_row(0, 42, 17); });
+
   Passes passes;
   qwen4exp::MtpDrafter provider(passes, 2, 32, 64);
   check(!provider.proposes_from_history(), "MTP needs the final input residual for the anchor");

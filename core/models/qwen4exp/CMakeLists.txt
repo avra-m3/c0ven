@@ -2,13 +2,9 @@
 
 target_sources(engine_core PRIVATE
   dflash.cpp
-  dflash_drafter.cpp
   kv_share.cpp
   model.cpp
   mtp.cpp
-  mtp_drafter.cpp
-  mtp_shape.cpp
-  ngram.cpp
   prompt.cpp
   shape.cpp
   state.cpp

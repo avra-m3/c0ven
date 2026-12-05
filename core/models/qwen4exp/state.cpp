@@ -9,49 +9,25 @@
 
 #include "models/qwen4exp/model_impl.h"
 
+#include "models/shared/qwen-family/fixed_state.h"
+#include "models/shared/qwen-family/page_runs.h"
+
 namespace engine::qwen4exp {
 
 using namespace detail;
 
-// Calls f(device pointer, bytes) for each region of the slot's fixed state on a card, in a fixed order.
-template <class F>
-static void for_regions(Model::Card &card, uint32_t slot, F &&f) {
-  for (auto &L : card.layers) {
-    if (L.attn) continue;
-    f(reinterpret_cast<uint8_t *>(L.conv_state + slot * L.conv_stride), L.conv_stride * 4);
-    f(reinterpret_cast<uint8_t *>(L.S + slot * L.S_stride), L.S_stride * 4);
-  }
-  f(reinterpret_cast<uint8_t *>(card.ple_hist + slot * card.ple_stride), card.ple_stride * 4);
-}
-
-uint64_t Model::slot_state_bytes() {
-  uint64_t n = 0;
-  for (auto &card : cards_) for_regions(*card, 0, [&](uint8_t *, uint64_t b) { n += b; });
-  return n;
-}
+uint64_t Model::slot_state_bytes() { return qwen_family::fixed_state_bytes(cards_); }
 
 void Model::save_slot(uint32_t slot, uint8_t *dst) {
   if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
   wait_commit();
-  for (auto &card : cards_) {
-    for_regions(*card, slot, [&](uint8_t *p, uint64_t b) {
-      card->up->copy(dst, p, b);
-      dst += b;
-    });
-    card->up->synchronize();
-  }
+  qwen_family::read_fixed_state(cards_, slot, dst);
 }
 
 void Model::load_slot(uint32_t slot, const uint8_t *src) {
   if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
   wait_commit();
-  for (auto &card : cards_) {
-    for_regions(*card, slot, [&](uint8_t *p, uint64_t b) {
-      card->up->copy(p, src, b);
-      src += b;
-    });
-    card->up->synchronize();
-  }
+  qwen_family::write_fixed_state(cards_, slot, src);
 }
 
 void *Model::alloc_pinned(size_t bytes) { return rt_->alloc_host(bytes); }
@@ -100,35 +76,6 @@ void Model::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
   }
 }
 
-// Calls f(pointer, bytes, host) for each run of pages of the pool on a card, in the order of a page file's group
-// (engine_save_pages): per attention layer, K then V of every page, then the raw and pooled indexer keys of the
-// card's own pages (p % C == c, at local page p / C). `host` is true when the run lives in host memory (streamed K/V).
-template <class F>
-static void for_page_runs(Model::Card &card, const Shape &shape, uint32_t C, bool streamed, const uint32_t *pages,
-                          uint32_t n, F &&f) {
-  const uint64_t kvb = (uint64_t)KV_PAGE_CELLS * card.nkv * shape.kv_head_bytes();
-  const uint64_t rawb = (uint64_t)KV_PAGE_CELLS * shape.idx_key_bytes(), poolb = (uint64_t)shape.idx_d * 4;
-  std::vector<uint32_t> own;
-  for (uint32_t i = 0; i < n; i++)
-    if (pages[i] % C == card.c) own.push_back(pages[i] / C);
-  // f over runs of ids in ids[0..m), each id a unit of `unit` bytes at base.
-  auto runs = [&](uint8_t *base, uint64_t unit, const uint32_t *ids, size_t m, bool host) {
-    for (size_t i = 0; i < m;) {
-      size_t j = i + 1;
-      while (j < m && ids[j] == ids[j - 1] + 1) j++;
-      f(base + ids[i] * unit, (j - i) * unit, host);
-      i = j;
-    }
-  };
-  for (auto &L : card.layers) {
-    if (!L.attn) continue;
-    runs(streamed ? L.khost : L.kc, kvb, pages, n, streamed);
-    runs(streamed ? L.vhost : L.vc, kvb, pages, n, streamed);
-    runs(L.raw, rawb, own.data(), own.size(), false);
-    runs(reinterpret_cast<uint8_t *>(L.pooled), poolb, own.data(), own.size(), false);
-  }
-}
-
 void Model::kv_back(uint32_t pages) {
   if (share_ && pages > kv_want_) kv_need(pages, ring_want_);
 }
@@ -152,7 +99,7 @@ void Model::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
     Card &card = *cards_[c];
     ze::List &list = *card.page_copy;
     list.reset_list();
-    for_page_runs(card, shape_, ncards_, kv_res_ != 0, pages, n, [&](uint8_t *p, uint64_t b, bool host) {
+    qwen_family::for_page_runs(card, shape_, ncards_, kv_res_ != 0, pages, n, [&](uint8_t *p, uint64_t b, bool host) {
       if (host) {
         std::memcpy(dst, p, b);
       } else {
@@ -183,7 +130,7 @@ void Model::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
     Card &card = *cards_[c];
     ze::List &list = *card.page_copy;
     list.reset_list();
-    for_page_runs(card, shape_, ncards_, kv_res_ != 0, pages, n, [&](uint8_t *p, uint64_t b, bool host) {
+    qwen_family::for_page_runs(card, shape_, ncards_, kv_res_ != 0, pages, n, [&](uint8_t *p, uint64_t b, bool host) {
       if (host) {
         std::memcpy(p, src, b);
       } else {
