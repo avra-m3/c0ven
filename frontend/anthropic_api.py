@@ -89,7 +89,54 @@ def _ordered_user_blocks(blocks: list[JSONObject], calls: dict[str, JSONObject],
     return [*(results[call_id] for call_id in calls), *blocks[len(results) :]]
 
 
-def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[JSONObject]:
+class _ClientTools:
+    """The prompt starts with the eager tools. A search result adds its tool's schema at the point of discovery."""
+
+    def __init__(self, raw: object) -> None:
+        self.eager: list[JSONObject] = []
+        self.schemas: dict[str, Any] = {}
+        self.definitions: dict[str, JSONObject] = {}
+        for entry in array(raw or [], "tools"):
+            tool = obj(entry, "tools[]")
+            kind = tool.get("type")
+            if isinstance(kind, str) and kind.startswith("tool_search_tool_"):
+                raise BadRequest("server-side tool search is not supported; use a client tool")
+            name = _tool_id(tool, "name", "tools[]")
+            deferred = tool.get("defer_loading", False)
+            if not isinstance(deferred, bool):
+                raise BadRequest("tools[].defer_loading must be a boolean")
+            if deferred and tool.get("cache_control") is not None:
+                raise BadRequest("a deferred tool cannot have cache_control")
+            schema = obj(tool.get("input_schema") or {}, "input_schema")
+            function = {"name": name, "description": tool.get("description", ""), "parameters": schema}
+            definition = {"type": "function", "function": function}
+            self.definitions[name] = definition
+            if not deferred:
+                self.eager.append(definition)
+                self.schemas[name] = schema
+        if self.definitions and not self.eager:
+            raise BadRequest("at least one tool must have defer_loading false or omitted")
+
+    def expand(self, content: object, what: str) -> object:
+        if not isinstance(content, list):
+            return content
+        parts: list[JSONObject] = []
+        for part in cast(list[Any], content):
+            block = obj(part, what)
+            if block.get("type") == "tool_reference":
+                name = _tool_id(block, "tool_name", f"{what}.tool_reference")
+                if name not in self.definitions:
+                    raise BadRequest(f"{what}: tool_reference names an unknown tool: {name!r}")
+                definition = self.definitions[name]
+                self.schemas[name] = definition["function"]["parameters"]
+                block = {"type": "text", "text": "\n" + json.dumps(definition, ensure_ascii=False) + "\n"}
+            parts.append(block)
+        return parts
+
+
+def _messages(
+    system: object, raw: list[Any], images: list[bytes], videos: list[bytes], tools: _ClientTools
+) -> list[JSONObject]:
     out: list[JSONObject] = []
     pending: dict[str, JSONObject] = {}
     if system:
@@ -114,7 +161,7 @@ def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[
                         videos.append(_media(b, what, "video"))
                         items.append({"type": "video"})
                     case "tool_result":
-                        result = b.get("content", "")
+                        result = tools.expand(b.get("content", ""), f"{what}.tool_result")
                         body = _block_text(result, f"{what}.tool_result") if result else ""
                         if b.get("is_error"):
                             body = f"Error: {body}"
@@ -176,26 +223,17 @@ def conversation(
 ) -> tuple[Conversation, dict[str, Any] | None]:
     """The conversation and the tools' schemas; the images' bytes go to `images`, the videos' to `videos`. `efforts`:
     the reasoning efforts the model's template accepts."""
+    catalog = _ClientTools(body.get("tools"))
     messages = _messages(
         body.get("system"),
         array(body.get("messages"), "messages"),
         [] if images is None else images,
         [] if videos is None else videos,
+        catalog,
     )
     if not messages:
         raise BadRequest("messages is empty")
-    tools: list[JSONObject] = []
-    schemas: dict[str, Any] = {}
-    for t in array(body.get("tools") or [], "tools"):
-        t = obj(t, "tools[]")
-        schema = obj(t.get("input_schema") or {}, "input_schema")
-        tools.append(
-            {
-                "type": "function",
-                "function": {"name": t.get("name"), "description": t.get("description", ""), "parameters": schema},
-            }
-        )
-        schemas[str(t.get("name"))] = schema
+    tools, schemas = catalog.eager, catalog.schemas
     choice = body.get("tool_choice")
     if isinstance(choice, dict) and cast(JSONObject, choice).get("type") == "none":
         tools, schemas = [], {}

@@ -579,6 +579,75 @@ def test_anthropic_rejects_unmatched_tool_results(
     assert not engine.prompts
 
 
+def _search_turn(tool_name: object) -> list[dict[str, Any]]:
+    call = {"type": "tool_use", "name": "lookup_tools", "id": "s1", "input": {"query": "weather"}}
+    parts = [{"type": "text", "text": "Match:"}, {"type": "tool_reference", "tool_name": tool_name}]
+    result = {"type": "tool_result", "tool_use_id": "s1", "content": parts}
+    return [{"role": "assistant", "content": [call]}, {"role": "user", "content": [result]}]
+
+
+def test_anthropic_client_tool_search(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
+    tools = [
+        {"name": "lookup_tools", "input_schema": {"type": "object"}},
+        {"name": "get_weather", "input_schema": {"properties": {"city": {"type": "string"}}}, "defer_loading": True},
+        {"name": "get_time", "input_schema": {"type": "object"}, "defer_loading": True},
+    ]
+    messages: list[dict[str, Any]] = [{"role": "user", "content": "weather?"}]
+    body = {"max_tokens": 400, "messages": messages, "tools": tools, "thinking": {"type": "disabled"}}
+
+    def request() -> tuple[str, dict[str, Any]]:
+        count = client.post("/v1/messages/count_tokens", json=body)
+        response = client.post("/v1/messages", json=body)
+        assert count.status_code == response.status_code == 200
+        assert count.json()["input_tokens"] == len(engine.prompts[-1])
+        return tokenizer.decode(engine.prompts[-1], skip_special_tokens=False), response.json()
+
+    initial, _ = request()
+    assert "lookup_tools" in initial
+    assert "get_weather" not in initial
+    assert "get_time" not in initial
+    messages += _search_turn("get_weather")
+    # A numeric-looking string stays a string only when the discovered schema reaches the output parser.
+    engine.output = CALL.replace("Paris", "123")
+    replay, reply = request()
+    assert '"name": "lookup_tools"' in replay
+    assert '"name": "get_weather"' in replay
+    assert "get_time" not in replay
+    assert "Match:" in replay
+    prefix = initial.split("<|im_start|>assistant\n")[0]
+    assert replay.startswith(prefix)
+    assert '"name": "get_weather"' in replay.split("<|im_start|>tool\n")[1]
+    assert reply["content"][0]["input"] == {"city": "123"}
+    del messages[1:]
+    assert request()[0] == initial
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize(("name", "error"), [("absent", "absent"), (None, "tool_name"), ("", "tool_name")])
+def test_anthropic_rejects_invalid_tool_reference(client: TestClient, path: str, name: object, error: str):
+    tools = [{"name": "lookup_tools", "input_schema": {"type": "object"}}]
+    response = client.post(path, json={"max_tokens": 10, "messages": _search_turn(name), "tools": tools})
+    assert response.status_code == 400
+    assert error in response.json()["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({"defer_loading": True}, "defer_loading"),
+        ({"defer_loading": "false"}, "boolean"),
+        ({"defer_loading": True, "cache_control": {"type": "ephemeral"}}, "cache_control"),
+        ({"type": "tool_search_tool_regex_20251119"}, "client"),
+    ],
+)
+def test_anthropic_rejects_unusable_search_tools(client: TestClient, fields: dict[str, Any], error: str):
+    tool = {"name": "find", "input_schema": {"type": "object"}, **fields}
+    body = {"max_tokens": 10, "messages": [{"role": "user", "content": "hi"}], "tools": [tool]}
+    response = client.post("/v1/messages", json=body)
+    assert response.status_code == 400
+    assert error in response.json()["error"]["message"]
+
+
 def test_anthropic_stream(client: TestClient, engine: FakeEngine):
     engine.output = "Plan.\n</think>\n\nDone." + CALL
     r = client.post(
