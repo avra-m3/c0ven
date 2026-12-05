@@ -7,6 +7,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "ggml.h"
@@ -45,7 +46,7 @@ int main() {
   };
   for (bool bf : {false, true})
     for (Shape s : {Shape{1, 33, 16}, Shape{37, 300, 320}, Shape{100, 513, 2560}, Shape{64, 4, 10240},
-                    Shape{37, 2560, 320}}) {
+                    Shape{37, 2560, 320}, Shape{33, 260, 256}, Shape{33, 324, 320}}) {
       std::vector<uint16_t> W((size_t)s.N * s.K), X((size_t)s.T * s.K);
       std::vector<double> wf(W.size()), xf(X.size());
       auto fill = [&](std::vector<uint16_t> &v, std::vector<double> &f, float sc) {
@@ -86,12 +87,16 @@ int main() {
                       same ? "same bits" : "FAIL, not the plain order's bits");
         }
         if (bf) {
-          for (uint32_t tn : {2u, 1u}) {
+          const uint32_t wide = (s.N + 31) / 32;
+          std::vector<std::pair<uint32_t, uint32_t>> tiles = {{2, 4}, {1, 4}};
+          if (wide == 9 || wide == 11) tiles.emplace_back(2, wide);
+          for (auto [tn, sg] : tiles) {
             std::fill(dY, dY + (size_t)s.T * s.N, NAN);
             std::string mod = "gemm_bf16_t4n" + std::to_string(tn);
+            if (sg != 4) mod += "s" + std::to_string(sg);
             L.launch(lib.get(card, mod, "gemm"),
                      {dW, s.N, s.K, s.K, dX, s.K, dT, dY, s.N, zero, mode, scale, null, zero},
-                     (s.N + 64 * tn - 1) / (64 * tn), (s.T + 31) / 32, 1, 64);
+                     (s.N + 16 * sg * tn - 1) / (16 * sg * tn), (s.T + 31) / 32, 1, 16 * sg);
             L.synchronize();
             bool same = std::memcmp(y0.data(), dY, y0.size() * 4) == 0;
             failures += !same;

@@ -85,9 +85,12 @@ def test_openai_thinking_off_sends_the_closed_block(client: TestClient, engine: 
     assert tokenizer.decode(engine.prompts[0], skip_special_tokens=False).endswith("<think>\n\n</think>\n\n")
 
 
-def test_openai_reasoning_effort_none_turns_thinking_off(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
+@pytest.mark.parametrize("effort", ["none", "off"])
+def test_openai_reasoning_effort_turns_thinking_off(
+    client: TestClient, engine: FakeEngine, tokenizer: Tokenizer, effort: str
+):
     engine.output = "Hello."
-    body = chat(client, reasoning_effort="none")
+    body = chat(client, reasoning_effort=effort)
     assert body["choices"][0]["message"]["content"] == "Hello."
     assert tokenizer.decode(engine.prompts[0], skip_special_tokens=False).endswith("<think>\n\n</think>\n\n")
 
@@ -203,6 +206,35 @@ def test_openai_assistant_tool_call_history_renders(client: TestClient, engine: 
     assert r.status_code == 200, r.text
     prompt = tokenizer.decode(engine.prompts[0], skip_special_tokens=False)
     assert "<function=get_weather>\n<parameter=city>\nParis\n</parameter>" in prompt
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+def test_template_can_match_tool_results_to_calls_by_id(
+    model: Model, engine: FakeEngine, tokenizer: Tokenizer, path: str
+):
+    if path == "/v1/chat/completions":
+        calls: list[dict[str, Any]] = [{"id": i, "function": {"name": i, "arguments": "{}"}} for i in ("a", "b")]
+        messages = [
+            {"role": "assistant", "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "b", "content": "second"},
+            {"role": "tool", "tool_call_id": "a", "content": "first"},
+        ]
+    else:
+        calls = [{"type": "tool_use", "id": i, "name": i, "input": {}} for i in ("a", "b")]
+        results = [
+            {"type": "tool_result", "tool_use_id": "b", "content": "second"},
+            {"type": "tool_result", "tool_use_id": "a", "content": "first"},
+        ]
+        messages = [{"role": "assistant", "content": calls}, {"role": "user", "content": results}]
+    template = (
+        "{% for call in messages[0].tool_calls %}{% for msg in messages[1:] %}"
+        "{% if call.id is defined and call.id == msg.tool_call_id %}{{msg.content}} {% endif %}"
+        "{% endfor %}{% endfor %}"
+    )
+    assert (
+        prompt_with(model, engine, tokenizer, template=template, path=path, body={"messages": messages})
+        == "first second "
+    )
 
 
 def test_openai_stream(client: TestClient, engine: FakeEngine):
@@ -404,13 +436,14 @@ def test_openai_bad_requests(client: TestClient, body: dict[str, object]):
     assert client.post("/v1/chat/completions", json=body).status_code == 400
 
 
-def test_anthropic_reasoning_effort_none_turns_thinking_off(
-    client: TestClient, engine: FakeEngine, tokenizer: Tokenizer
+@pytest.mark.parametrize("effort", ["none", "off"])
+def test_anthropic_reasoning_effort_turns_thinking_off(
+    client: TestClient, engine: FakeEngine, tokenizer: Tokenizer, effort: str
 ):
     engine.output = "Hello."
     r = client.post(
         "/v1/messages",
-        json={"max_tokens": 50, "reasoning_effort": "none", "messages": [{"role": "user", "content": "hi"}]},
+        json={"max_tokens": 50, "reasoning_effort": effort, "messages": [{"role": "user", "content": "hi"}]},
     )
     assert r.status_code == 200, r.text
     assert r.json()["content"] == [{"type": "text", "text": "Hello."}]

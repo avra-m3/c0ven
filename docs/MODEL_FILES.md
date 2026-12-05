@@ -1,9 +1,8 @@
 # Model files
 
-C0ven runs one model, Qwen3.8-Flash-Next, from ISTA-DASLab's GSQ-RCO IQ3_S GGUF by default
-([ADR-0006](adr/0006-scope.md), [ADR-0018](adr/0018-one-file-iq3s.md)), or from
-[another file](#the-other-quants) of the same model. This page says which files to get, how to
-check them, how to lay them out, and how to point the engine at them.
+The default file is ISTA-DASLab's GSQ-RCO IQ3_S GGUF of Qwen3.8-Flash-Next
+([ADR-0018](adr/0018-one-file-iq3s.md)). The engine also accepts [other Flash-Next quants](#the-other-quants)
+and [Qwen4-35B-A3B](#qwen4-35b-a3b). The files for the default model are:
 
 | Part | Files | Size | Needed for |
 | --- | --- | ---: | --- |
@@ -54,8 +53,9 @@ it can be mounted read-only.
 | The tokenizer and chat template | the GGUF's metadata | `--tokenizer <tokenizer.json>`, `--chat-template <chat_template.jinja>` |
 
 Without `--tokenizer`, the front end builds the tokenizer from the GGUF's vocabulary, merges and token types, with
-the pre-tokenizer that `tokenizer.ggml.pre` names: `qwen35` (Flash-Next's) or `joyai-llm` (DeepSeek-V3's splits, with
-no normalizer). It refuses a file with any other value or none; give that model's `tokenizer.json` instead.
+the pre-tokenizer that `tokenizer.ggml.pre` names. `qwen35` (Flash-Next) uses NFC normalization. `qwen4` uses the
+same splits without normalization and takes a whole piece when it is in the vocabulary. `joyai-llm` uses DeepSeek-V3's
+splits without normalization. For other values or a missing key, give the model's `tokenizer.json`.
 
 A missing drafter or encoder is not an error: the engine runs without it. The core takes a directory that holds
 `model.safetensors` and `config.json` as DFlash 2's and any other as the MTP layer's. It refuses a directory that
@@ -167,6 +167,25 @@ Q4_K, Q5_K, Q6_K and Q8_0 for gate and up) on random blocks, not on a file's wei
 Their other tensors are Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, BF16 and F32, which the engine reads. `Q8_0/` also stores
 `ssm_alpha`, `ssm_beta` and the hyper-connections' inject weights as Q8_0, where the other files have F32; the engine
 holds those weights as BF16 and converts them from either type.
+
+### Qwen4-35B-A3B
+
+Give `--model` the Qwen4 GGUF or one of its shards. For example, put both
+[UD-Q4_K_XL shards](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/UD-Q4_K_XL)
+in one directory and use `--model /models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf`.
+The [tensor table](model/tensors-Qwen4-35B-A3B-UD-Q4_K_XL.tsv) lists the decoder's weights.
+The model is Qwen4; its GGUF uses the architecture key `qwen4exp`
+([ADR-0086](adr/0086-isolate-the-qwen4-model.md)).
+
+For images, place the matching [BF16 projector](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/85a51187d937d87d799be9a10fa30732ee31432c/mmproj-BF16.gguf)
+beside the model. For drafting, put `config.json` and `model.safetensors` from
+[RadixArk's Qwen4 DFlash 2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/tree/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7) in `dflash/`.
+Its [target IDs](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/blob/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7/config.json#L53-L61)
+select the [following layer](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen3_vl.py#L1666-L1674)'s
+[mixed attention input](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen4_exp.py#L1968-L1984).
+For raw MTP, use a directory of BF16 tensors from the Qwen4 checkpoint. Its router has 256 experts and a
+2,048-value embedding; the Flash-Next head cannot be used. The engine does not load a prediction block
+embedded in the decoder or a standalone MTP GGUF. Without separate draft weights it uses the decoder alone.
 
 ### The image encoder
 

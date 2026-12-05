@@ -1,4 +1,4 @@
-#include "models/qwen4exp/ngram.h"
+#include "models/shared/qwen-family/ngram.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -13,15 +13,18 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 
 #include "ggml.h"
 #include "load/direct.h"
 #include "quant.h"
 
-namespace engine::qwen4exp {
+namespace engine::qwen_family {
+
+using model_ops::RowCache;
 
 namespace {
-constexpr uint64_t kPage = 4096;
+constexpr uint64_t kPage = DirectReader::kAlign;
 }  // namespace
 
 Ngram::Ngram(const GgufModel &model, uint64_t cache_rows, unsigned readers, bool in_ram, unsigned loader_threads,
@@ -31,12 +34,20 @@ Ngram::Ngram(const GgufModel &model, uint64_t cache_rows, unsigned readers, bool
   auto o = model.get_ints("qwen4exp.ple.head_offsets");
   if (m.size() != 3 || v.size() != kNgramHeads || o.size() != kNgramHeads)
     throw std::runtime_error("unexpected ple.* arrays");
-  per_ngram_ = (uint32_t)model.get_int("qwen4exp.ple.heads_per_ngram");
-  if (2 * per_ngram_ != kNgramHeads) throw std::runtime_error("ple.heads_per_ngram is not half the n-gram heads");
-  for (int i = 0; i < 3; i++) mult_[i] = (uint64_t)m[i];
-  for (uint32_t i = 0; i < kNgramHeads; i++) vocab_[i] = (uint64_t)v[i], offset_[i] = (uint64_t)o[i];
-  reset_ = model.get_int("qwen4exp.ple.eos_token_id");
+  const auto heads = model.get_int("qwen4exp.ple.heads_per_ngram");
+  if (heads != kNgramHeads / 2) throw std::runtime_error("ple.heads_per_ngram is not half the n-gram heads");
+  per_ngram_ = (uint32_t)heads;
   const GgufTensor &t = model.tensor("per_layer_token_embd.weight");
+  if (t.shape.size() != 2 || !t.shape[0] || !t.shape[1]) throw std::runtime_error("the n-gram table is not a matrix");
+  rows_ = t.shape[1];
+  for (int i = 0; i < 3; i++) mult_[i] = (uint64_t)m[i];
+  for (uint32_t h = 0; h < kNgramHeads; h++) {
+    if (v[h] <= 0 || o[h] < 0 || (uint64_t)v[h] > rows_ || (uint64_t)o[h] > rows_ - (uint64_t)v[h])
+      throw std::runtime_error("PLE head " + std::to_string(h) + " names rows outside the n-gram table");
+    vocab_[h] = (uint64_t)v[h];
+    offset_[h] = (uint64_t)o[h];
+  }
+  reset_ = model.get_int("qwen4exp.ple.eos_token_id");
   type_ = t.type;
   row_bytes_ = t.row_bytes();
   row_values_ = t.shape[0];
@@ -49,7 +60,6 @@ Ngram::Ngram(const GgufModel &model, uint64_t cache_rows, unsigned readers, bool
   fd_ = ::open(model.files().at(t.shard).c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
   if (fd_ < 0) throw std::runtime_error("cannot open the n-gram table's shard with O_DIRECT (ADR-0015)");
   readers_ = std::make_unique<Pool>(readers > 1 ? readers - 1 : 0);
-  rows_ = t.bytes / row_bytes_;
   if (in_ram) {
     ram_bytes_ = (t.bytes + DirectReader::kAlign - 1) / DirectReader::kAlign * DirectReader::kAlign;
     map_ram(huge_bytes);
@@ -244,4 +254,4 @@ void Ngram::fill(const std::vector<uint64_t> &ids, uint32_t n, float *u) {
   for (size_t j = 0; j < miss.size(); j++) cache_.put(miss[j], &got[j * row_bytes_]);
 }
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::qwen_family
