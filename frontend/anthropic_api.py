@@ -134,6 +134,26 @@ class _ClientTools:
         return parts
 
 
+def _tool_result(block: JSONObject, what: str, images: list[bytes], tools: _ClientTools) -> str | list[JSONObject]:
+    content = tools.expand(block.get("content") or "", what)
+    prefix = "Error: " if block.get("is_error") else ""
+    if isinstance(content, str):
+        return prefix + content
+    items: list[JSONObject] = [{"type": "text", "text": prefix}] if prefix else []
+    has_image = False
+    for part in _blocks(content, what):
+        match part.get("type"):
+            case "text":
+                items.append({"type": "text", "text": str(part.get("text", ""))})
+            case "image":
+                images.append(_media(part, what))
+                items.append({"type": "image"})
+                has_image = True
+            case kind:
+                raise BadRequest(f"{what}: unsupported tool result block {kind!r}")
+    return items if has_image else "".join(item["text"] for item in items)
+
+
 def _messages(
     system: object, raw: list[Any], images: list[bytes], videos: list[bytes], tools: _ClientTools
 ) -> list[JSONObject]:
@@ -161,10 +181,7 @@ def _messages(
                         videos.append(_media(b, what, "video"))
                         items.append({"type": "video"})
                     case "tool_result":
-                        result = tools.expand(b.get("content", ""), f"{what}.tool_result")
-                        body = _block_text(result, f"{what}.tool_result") if result else ""
-                        if b.get("is_error"):
-                            body = f"Error: {body}"
+                        body = _tool_result(b, f"{what}.tool_result", images, tools)
                         out.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": body})
                     case kind:
                         raise BadRequest(f"{what}: unsupported block {kind!r}")

@@ -32,7 +32,8 @@ the top-level `reasoning_effort` extension.
 ## Images and video
 
 Images and videos are read from `data:` URLs or base64 only, never fetched from a URL: `image_url` and `video_url`
-parts in the OpenAI API, `image` and `video` blocks in the Anthropic API. The designs,
+parts in the OpenAI API, `image` and `video` blocks in the Anthropic API. An Anthropic `tool_result` can contain
+base64 `image` blocks alongside text. They stay in the tool result, in the order supplied. The designs,
 [ADR-0031](adr/0031-images-through-the-prompt-path.md) for images and
 [ADR-0034](adr/0034-video-as-pairs-of-frames.md) for video, are drafts, not yet accepted. The server needs the
 [image encoder file](MODEL_FILES.md#the-image-encoder) for them.
