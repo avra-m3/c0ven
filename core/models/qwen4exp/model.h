@@ -32,6 +32,8 @@
 
 namespace engine::qwen4exp {
 
+class MtpBundle;
+
 using engine::Candidate;
 using engine::Image;
 using engine::ImageShape;
@@ -400,6 +402,7 @@ class Model final : public engine::Model {
   bool commit_pending_ = false;    // the last commit was executed and not yet waited for
   // The draft layer's plan, inputs, exchanges, events and candidates.
   bool mtp_on_ = false;
+  std::unique_ptr<MtpBundle> mtp_bundle_;
   uint32_t mtp_type_ = QT_IQ4_NL;  // the draft layer's experts' type
   StepPlan *mplan_ = nullptr, *mrest_ = nullptr;  // a pass's rows, and the rows that run the whole layer
   float *membed_ = nullptr, *mex1_ = nullptr, *mex2_ = nullptr;

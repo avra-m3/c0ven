@@ -14,8 +14,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engine.api.interface import OpenConfig, Tensor
+from engine.gguf_files import first_shard, prediction_blocks
 from engine.memory_plan import MemoryPlan, PlanOptions, plan
-from engine.models.qwen4exp.draft import DFLASH_FILES, read_shapes, split_layout_error
+from engine.models import DraftSources
+from engine.models.qwen4exp.draft import DFLASH_FILES, bundled_shapes, read_shapes, split_layout_error
 from engine.models.qwen4exp.memory import model_memory
 from engine.models.qwen4exp.split import split_of
 from engine.models.qwen4exp.tensors import TensorTable, from_gguf_cached, from_tsv
@@ -25,7 +27,7 @@ from engine.models.qwen4exp.turns import checkpoint_rule as rule_of
 if TYPE_CHECKING:
     from engine.scheduler import CheckpointRule
 
-__all__ = ["checkpoint_rule", "draft_dir", "memory_plan", "open_config", "vision_file"]
+__all__ = ["checkpoint_rule", "draft_dir", "draft_sources", "memory_plan", "open_config", "vision_file"]
 
 CPU_WORKERS = 16
 """One per core of the test machine's 7945HX (DESIGN.md, section 9): the count when the host is not read (the mock and
@@ -35,11 +37,19 @@ the reference)."""
 def memory_plan(
     table: TensorTable, options: PlanOptions, draft: Path | None = None, *, served: bool = False
 ) -> MemoryPlan:
-    """draft: the drafter's directory, whose files size it. Without one, a served start (`served`, a model file)
-    plans no drafter; the mock and the reference plan the committed MTP layer."""
+    """draft: the drafter's directory or the GGUF shard supplying its weights. Without it, a served start
+    (served=True) plans no drafter; the mock and reference plan the committed MTP layer."""
     if options.cards > 2:
         options = replace(options, cards=2)
-    shapes = read_shapes(draft) if draft is not None else ({} if served else None)
+    shapes: dict[str, tuple[int, ...]] | None
+    if draft is None:
+        shapes = {} if served else None
+    elif draft.is_file():
+        if not any(p.samefile(draft) for p in table.shard_paths):
+            raise ValueError(f"{draft} is not a shard of this model; a standalone MTP GGUF is not supported")
+        shapes = bundled_shapes(table.fields, ((t.name, t.shape) for t in table.prediction))
+    else:
+        shapes = read_shapes(draft)
     return plan(model_memory(table, options.cards, shapes), options)
 
 
@@ -56,9 +66,8 @@ def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> Chec
 
 
 def draft_dir(model: Path) -> Path | None:
-    """The drafter's directory beside the model file: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
-    (MODEL_FILES.md, "The DFlash 2 drafter"), else `mtp/` with its manifest (MODEL_FILES.md, "The MTP layer"), else
-    None. A `dflash/` that holds only the split layout (`dflash-manifest.json`) raises FileNotFoundError."""
+    """The external drafter beside any model shard: the published DFlash files or the raw MTP directory.
+    Raises FileNotFoundError for the obsolete split DFlash layout."""
     dflash = model.parent / "dflash"
     if all((dflash / name).is_file() for name in DFLASH_FILES):
         return dflash
@@ -66,6 +75,18 @@ def draft_dir(model: Path) -> Path | None:
         raise split_layout_error(dflash)
     mtp = model.parent / "mtp"
     return mtp if (mtp / "mtp-manifest.json").is_file() else None
+
+
+def draft_sources(model: Path, table_cache: Path | None = None) -> DraftSources:
+    """Draft files this model can run. table_cache is the header cache used by open_config. Raises
+    FileNotFoundError for missing shards or obsolete DFlash files; ValueError for invalid block metadata."""
+    external = draft_dir(model)
+    if external is not None and external.name == "dflash":
+        return DraftSources(alternative=external)
+    table = table_of(model, table_cache)
+    blocks = prediction_blocks(table.fields)
+    bundled = first_shard(model) if len(blocks) == 1 and table.prediction else None
+    return DraftSources(bundled=bundled, sidecar=external)
 
 
 def vision_file(model: Path) -> Path | None:
@@ -84,9 +105,9 @@ def open_config(
     cpu_workers: int = CPU_WORKERS,
 ) -> tuple[OpenConfig, MemoryPlan]:
     """The config for `open`. Without a model file the tensor table is the committed IQ3_S one and no tensors are
-    passed: enough for the mock and the reference. draft: the draft layer's directory, or None for no drafting.
-    table_cache: a directory keeping the model's tensor table between starts, or None. cpu_workers: the CPU's expert
-    workers, which `ENGINE_CPU_WORKERS` overrides."""
+    passed: enough for the mock and the reference. draft: a draft directory or a shard of this model for bundled MTP;
+    None disables drafting. table_cache: a directory keeping the tensor table between starts, or None.
+    cpu_workers: the CPU's expert workers, which `ENGINE_CPU_WORKERS` overrides."""
     table = table_of(model, table_cache)
     if model is not None:
         options = replace(options, draft=draft is not None)

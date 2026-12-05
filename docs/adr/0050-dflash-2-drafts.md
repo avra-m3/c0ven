@@ -2,6 +2,7 @@
 
 **Status:** draft, 2026-10-27; not accepted. Supersedes item 3 of
 [ADR-0029](0029-the-engine-process-drafts-and-swaps.md) in part (where the engine process looks for the drafter).
+Items 1–2 superseded in part by [ADR-0084](0084-prefer-bundled-mtp.md) (draft).
 **Revisit when:** several writing slots decode slower with DFlash 2 than with the MTP layer, or a window of 5 to 8
 rows costs about what a window of 4 does.
 

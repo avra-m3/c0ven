@@ -6,6 +6,7 @@
 #include <unistd.h>
 
 #include <cstring>
+#include <filesystem>
 #include <regex>
 #include <stdexcept>
 
@@ -108,6 +109,24 @@ Cursor read_header(const std::string &path, const void *map, uint64_t size, uint
 }
 
 }  // namespace
+
+uint32_t gguf_nextn_layers(const std::map<std::string, GgufValue> &meta, const std::string &arch, uint32_t block_count) {
+  const std::string key = arch + ".nextn_predict_layers";
+  const auto it = meta.find(key);
+  if (it == meta.end()) return 0;
+  const auto *n = std::get_if<int64_t>(&it->second);
+  if (!n || *n < 0 || (*n != 0 && *n >= block_count))
+    throw std::runtime_error(key + ": expected a nonnegative integer smaller than block_count");
+  return static_cast<uint32_t>(*n);
+}
+
+bool GgufModel::is_shard(const std::string &path) const {
+  for (const auto &shard : paths_) {
+    std::error_code ec;
+    if (std::filesystem::equivalent(shard, path, ec)) return true;
+  }
+  return false;
+}
 
 uint64_t GgufTensor::elements() const {
   uint64_t n = 1;

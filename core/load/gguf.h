@@ -28,6 +28,10 @@ struct GgufTensor {
 using GgufValue = std::variant<int64_t, double, bool, std::string, std::vector<int64_t>, std::vector<double>,
                                std::vector<std::string>>;
 
+// Trailing prediction blocks within block_count; zero if the architecture does not declare them.
+// Reject a non-integer count, a negative count or a bundle without a decoder.
+uint32_t gguf_nextn_layers(const std::map<std::string, GgufValue> &meta, const std::string &arch, uint32_t block_count);
+
 class GgufModel {
  public:
   // Opens the file, and its other shards if its name has the "-00001-of-0000N.gguf" form.
@@ -49,6 +53,7 @@ class GgufModel {
   const GgufTensor *find(const std::string &name) const;
 
   const std::vector<std::string> &files() const { return paths_; }
+  bool is_shard(const std::string &path) const;  // includes another path to the same file
   // Gives a tensor's pages back: unmaps them from this process and asks the kernel to drop them from its cache. The
   // bytes stay readable; a later read loads them from the file again.
   void release(const GgufTensor &t) const;

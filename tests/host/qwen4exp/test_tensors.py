@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import gguf
+import numpy as np
 import pytest
 
 from engine.api.interface import SplitKind
 from engine.gguf_files import shard_paths
-from engine.models.qwen4exp import tensors
+from engine.models import select_draft
+from engine.models.qwen4exp import setup, tensors
 from engine.models.qwen4exp.split import split_of
 from engine.models.qwen4exp.tensors import (
     TSV_UD_IQ4_XS,
@@ -128,3 +131,55 @@ def test_the_table_is_read_from_the_gguf_once(tmp_path: Path, monkeypatch: pytes
     first.write_bytes(b"changed")
     from_gguf_cached(first, cache)
     assert reads == [first, first]
+
+
+def _write_head_fixture(model: Path, *, n: int, tensors: tuple[str, ...]) -> None:
+    writer = gguf.GGUFWriter(model, "qwen4exp")
+    writer.add_block_count(2 + n)
+    writer.add_nextn_predict_layers(n)
+    for name in tensors:
+        writer.add_tensor(name, np.ones((2, 2), dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
+@pytest.mark.parametrize(
+    ("count", "head"),
+    [
+        (0, ()),
+        (1, ()),
+        (1, ("blk.2.nextn.eh_proj.weight",)),
+        (
+            2,
+            (
+                "blk.2.nextn.eh_proj.weight",
+                "blk.3.nextn.eh_proj.weight",
+            ),
+        ),
+    ],
+)
+def test_a_split_models_prediction_blocks_do_not_enter_the_backbone(
+    tmp_path: Path,
+    count: int,
+    head: tuple[str, ...],
+):
+    first, second = shard_paths(tmp_path / "bundle-00002-of-00002.gguf")
+    _write_head_fixture(first, n=count, tensors=("blk.0.attn_k.weight",))
+    _write_head_fixture(second, n=count, tensors=("blk.1.attn_k.weight", *head))
+    sidecar = tmp_path / "mtp"
+    sidecar.mkdir()
+    (sidecar / "mtp-manifest.json").write_text("{}")
+    cache = tmp_path / "cache"
+    source = select_draft(setup, second, table_cache=cache)
+    assert source == (first if count == 1 and head else sidecar)
+    table = from_gguf_cached(second, cache)
+    assert table == tensors.from_gguf(first)
+    assert table.layers == 2
+    assert tuple(t.name for t in table.prediction) == head
+    assert all(t.shard == 2 and t.offset > 0 for t in table.prediction)
+    (tmp_path / "dflash").mkdir()
+    (tmp_path / "dflash" / "model.safetensors").touch()
+    (tmp_path / "dflash" / "config.json").write_text("{}")
+    assert select_draft(setup, second, table_cache=cache) == tmp_path / "dflash"

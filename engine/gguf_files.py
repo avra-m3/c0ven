@@ -26,3 +26,18 @@ def shard_paths(model: Path) -> tuple[Path, ...]:
         return (model,)
     count = int(m["count"])
     return tuple(model.with_name(f"{m['stem']}-{i:05d}-of-{count:05d}.gguf") for i in range(1, count + 1))
+
+
+def prediction_blocks(fields: dict[str, object]) -> range:
+    """Block numbers reserved for a bundled prediction head, from the first shard's metadata. An absent or zero
+    nextn_predict_layers means no head. Raises ValueError for invalid counts."""
+    arch = fields.get("general.architecture")
+    count = fields.get(f"{arch}.nextn_predict_layers", 0)
+    if type(count) is not int or count < 0:
+        raise ValueError(f"invalid {arch}.nextn_predict_layers: {count!r}")
+    if not count:
+        return range(0)
+    blocks = fields.get(f"{arch}.block_count")
+    if type(blocks) is not int or not count < blocks <= 0xFFFF_FFFF:
+        raise ValueError(f"invalid {arch}.block_count {blocks!r} for {count} prediction blocks")
+    return range(blocks - count, blocks)

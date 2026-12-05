@@ -5,6 +5,7 @@ target_sources(engine_core PRIVATE
   kv_share.cpp
   model.cpp
   mtp.cpp
+  mtp_bundle.cpp
   ngram.cpp
   prompt.cpp
   shape.cpp

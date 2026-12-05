@@ -9,7 +9,7 @@ check them, how to lay them out, and how to point the engine at them.
 | --- | --- | ---: | --- |
 | The model | the IQ3_S GGUF, 2 shards | 83.6 GB | everything |
 | The DFlash 2 drafter | incoai's `model.safetensors` and `config.json`, in `dflash/` | 1.2 GB | drafting; the engine prefers it to the MTP layer |
-| The draft (MTP) layer | 31 tensors from Qwen's BF16 checkpoint, in `mtp/` | 5.2 GB | drafting without `dflash/`; with neither, the engine decodes one token a step |
+| The separate draft (MTP) layer | 31 tensors from Qwen's BF16 checkpoint, in `mtp/` | 5.2 GB | drafting when neither DFlash 2 nor a bundled MTP layer is available |
 | The image encoder | `mmproj-Qwen3.8-Flash-Next-BF16.gguf` | 0.9 GB | images and video in requests |
 
 At load the engine reads the model's sizes and trained context from the file
@@ -49,7 +49,7 @@ it can be mounted read-only.
 | Part | Where the engine looks | To change it |
 | --- | --- | --- |
 | The other shards | beside it, by name | - |
-| The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else `mtp/` when it holds `mtp-manifest.json`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<dir>`; `--engine-arg=--no-draft` decodes without it |
+| The drafter | `dflash/` with `model.safetensors` and `config.json`, then a supported [MTP layer in the model GGUF](#the-mtp-layer), then `mtp/` with `mtp-manifest.json` | `--engine-arg=--draft-dir=<path>` selects a directory or the target GGUF; `--engine-arg=--no-draft` disables all three |
 | The image encoder | the one `mmproj-*.gguf` beside the model; with two or more, none | `--engine-arg=--vision=<file>`; `--engine-arg=--no-vision` reads no images |
 | The tokenizer and chat template | the GGUF's metadata | `--tokenizer <tokenizer.json>`, `--chat-template <chat_template.jinja>` |
 
@@ -62,9 +62,10 @@ A missing drafter or encoder is not an error: the engine runs without it. The co
 holds `dflash-manifest.json` without them (so does the server's choice of `dflash/` beside the model, which does not fall back to `mtp/`), the older layout of DFlash 2 split into one file a tensor
 ([ADR-0067](adr/0067-dflash-2-loads-from-its-published-files.md)).
 
-At each load the engine quantises the draft layer's experts from BF16, which takes tens of seconds. Set
-`ENGINE_CACHE_DIR` to a writable directory to keep the result between loads. The cache is keyed by the bytes of
-`mtp-manifest.json`, the expert type and the card split, and a file that does not match is written again
+The Qwen MTP path packs the draft layer's experts as IQ4_NL at load. Set
+`ENGINE_CACHE_DIR` to a writable directory to keep the result between loads. The cache key includes
+the card split and the source: the model shards' file identities, sizes and timestamps for a bundled head,
+or the contents of `mtp-manifest.json` for a BF16 directory. A file that does not match is written again
 ([DEVELOPING.md](DEVELOPING.md)).
 
 With Docker, mount the model directory at `/models` and give a volume for the cache, as in
@@ -124,7 +125,8 @@ Their speed and agreement with IQ3_S are in [measurements/MEASUREMENTS.md](measu
 closer to the BF16 checkpoint ([CHOOSING_A_MODEL.md](CHOOSING_A_MODEL.md)). The engine's tests, references and the
 README's figures stay on IQ3_S. No other file from that repository has been loaded
 ([below](#unsloths-other-files)). Put the
-image encoder's file, `dflash/` and `mtp/` beside it as for IQ3_S; Unsloth's own MTP files are not read.
+image encoder's file, `dflash/` and `mtp/` beside it as for IQ3_S. This revision has no bundled head;
+a standalone MTP GGUF is not a raw `mtp/` directory.
 
 ```bash
 base=https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/766911a6b7369840a91dbcd95f9f997acaab6cd6/UD-IQ4_XS
@@ -178,6 +180,13 @@ It is 907,543,008 B, with sha256 `b1a82259702816a5330d7bd7607cd9676b11780e79ff73
 is in [spec/MODEL_VISION.md](spec/MODEL_VISION.md).
 
 ### The MTP layer
+
+The GGUF can hold the draft weights after the decoder's last block. For the Qwen MTP layout,
+`<architecture>.nextn_predict_layers` declares one prediction block within `<architecture>.block_count`.
+The matching engine reads that block from the model shards. It does not run it as a decoder
+layer or reserve expert-cache slots for it. When drafting is off, it does not load the draft weights.
+The [GGUF converter](https://github.com/ggml-org/llama.cpp/blob/74e7f44650e264c311e777cd894e24f9847dc050/conversion/qwen4exp.py)
+defines the packed projection layout.
 
 The GSQ-RCO GGUF has no draft (MTP) head: it has no `mtp` or `nextn` tensor. The head comes
 from Qwen's BF16 checkpoint, [`Qwen/Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)

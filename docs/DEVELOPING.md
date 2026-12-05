@@ -51,6 +51,7 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | Test | Level ([TESTING.md](TESTING.md)) | What it checks |
 | --- | --- | --- |
 | `gguf_test` | 1 | the GGUF reader against the census of the IQ3_S file |
+| `mtp_bundle_test` | 1 | bundled GGUF projections and the bytes of one or two cards' draft experts against ggml; no card or model file |
 | `direct_test` | 1 | the loader's thread probe reads the largest shard, and gives 8 threads without reading a file under 1 GiB; no card, no model |
 | `mrope_test` | 1 | the M-RoPE positions an image gives a prompt's cells, against transformers' rule; no card |
 | `yarn_test` | 1 | YaRN's angles and magnitude, against [MODEL_LAYER.md, section 3.3](spec/MODEL_LAYER.md#33-rope-821-832); no card |

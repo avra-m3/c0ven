@@ -15,6 +15,7 @@ from pathlib import Path
 import protocol
 from engine.api.mock import CARD_MEMORY
 from engine.memory_plan import PlanError, PlanOptions
+from engine.models import select_draft
 from engine.process import architecture, model_module
 
 ARCH = "qwen4exp"
@@ -42,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
         kv_tokens=args.kv_tokens,
     )
     try:
-        draft = setup.draft_dir(args.model) if args.model is not None else None
+        draft = select_draft(setup, args.model) if args.model is not None else None
         _, plan = setup.open_config(args.model, options, draft=draft)
     except PlanError as exc:
         print(f"does not fit: {exc}")

@@ -17,6 +17,7 @@
 #include "ggml-cpu.h"
 #include "load/runs.h"
 #include "models/qwen4exp/model_impl.h"
+#include "models/qwen4exp/mtp_bundle.h"
 #include "util/cache_dir.h"
 
 namespace engine::qwen4exp {
@@ -93,6 +94,20 @@ uint64_t cache_key(const std::string &dir, const std::string &what) {
   return h;
 }
 
+// Each shard that can contain draft weights is part of a bundled head's cache identity.
+uint64_t bundle_cache_key(const GgufModel &model, const std::string &what) {
+  uint64_t h = fnv(what.data(), what.size());
+  for (const auto &path : model.files()) {
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0) throw std::runtime_error("cannot stat the MTP shard " + path);
+    const uint64_t id[] = {(uint64_t)st.st_dev, (uint64_t)st.st_ino, (uint64_t)st.st_size,
+                           (uint64_t)st.st_mtim.tv_sec, (uint64_t)st.st_mtim.tv_nsec,
+                           (uint64_t)st.st_ctim.tv_sec, (uint64_t)st.st_ctim.tv_nsec};
+    h = fnv(id, sizeof id, h);
+  }
+  return h;
+}
+
 }  // namespace
 
 
@@ -141,10 +156,13 @@ void Model::load_mtp(Card &card) {
   const uint32_t q0 = c * card.nq, kv0 = c * card.nkv;
   auto dev16 = [&](const std::vector<uint16_t> &v) { return upload<uint16_t>(card, v.data(), v.size() * 2); };
   auto devf = [&](const std::vector<float> &v) { return upload<float>(card, v.data(), v.size() * 4); };
-  auto tensor = [&](const std::string &n, size_t el) { return mtp_tensor(dir, n, el); };
+  auto tensor = [&](const std::string &n, size_t el) {
+    return mtp_bundle_ ? mtp_bundle_->bf16(n, el) : mtp_tensor(dir, n, el);
+  };
   // Every norm weight here takes +1, as llama.cpp's converter does for the main layers but the DeltaNet's
   // (conversion/qwen.py, Qwen3NextModel.modify_tensors).
   auto norm = [&](const std::string &n, size_t el, float add) {
+    if (mtp_bundle_) return devf(mtp_bundle_->values(n, el));  // GGUF stores the adjusted scale.
     auto h = tensor(n, el);
     std::vector<float> f(el);
     for (size_t i = 0; i < el; i++) f[i] = bf16f(h[i]) + add;
@@ -235,7 +253,7 @@ void Model::load_mtp(Card &card) {
                                " card=" + std::to_string(c) + " ff=" + std::to_string(ff) + " slot=" +
                                std::to_string(M.slot_bytes) + " up=" + std::to_string(M.up_off) +
                                " down=" + std::to_string(M.down_off) + " experts=" + std::to_string(mtp_experts_);
-      key = cache_key(dir, what);
+      key = mtp_bundle_ ? bundle_cache_key(gguf_, what) : cache_key(dir, what);
       char name[64];
       std::snprintf(name, sizeof name, "/mtp-experts-%016llx-card%u.bin", (unsigned long long)key, c);
       cache_path = std::string(cache_env) + name;
@@ -264,8 +282,11 @@ void Model::load_mtp(Card &card) {
       }
     }
     if (!cached) {
-      auto gu = tensor("mtp.layers.0.mlp.experts.gate_up_proj", (size_t)mtp_experts_ * 2 * shape_.ff * E);
-      auto dn = tensor("mtp.layers.0.mlp.experts.down_proj", (size_t)mtp_experts_ * E * shape_.ff);
+      std::vector<uint16_t> gu, dn;
+      if (!mtp_bundle_) {
+        gu = tensor("mtp.layers.0.mlp.experts.gate_up_proj", (size_t)mtp_experts_ * 2 * shape_.ff * E);
+        dn = tensor("mtp.layers.0.mlp.experts.down_proj", (size_t)mtp_experts_ * E * shape_.ff);
+      }
       const size_t grow = ggml_row_size((ggml_type)qt, E), drow = ggml_row_size((ggml_type)qt, ff);
       // Written to a temporary file and renamed into place once complete, so a reader never sees half a file.
       std::string tmp = cache_path.empty() ? "" : cache_path + ".tmp." + std::to_string(::getpid());
@@ -279,9 +300,13 @@ void Model::load_mtp(Card &card) {
       for (uint32_t e0 = 0; e0 < mtp_experts_; e0 += batch) {
         pool_->run(batch, [&](uint64_t i) {
           const uint32_t e = e0 + (uint32_t)i;
-          std::vector<float> f((size_t)std::max(ff, E) * E);
-          std::vector<uint8_t> q((size_t)std::max<size_t>(ff * grow, E * drow));
           uint8_t *slot = buf.data() + i * M.slot_bytes;
+          if (mtp_bundle_) {
+            mtp_bundle_->pack_expert(e, c, C, slot, slot + M.up_off, slot + M.down_off);
+            return;
+          }
+          std::vector<float> f((size_t)ff * E);
+          std::vector<uint8_t> q((size_t)std::max<size_t>(ff * grow, E * drow));
           // gate: rows f0.. of the first 640, up: rows f0.. of the second 640 (gate_up_proj is [gate; up]).
           for (int which = 0; which < 2; which++) {
             const uint16_t *src = &gu[((size_t)e * 2 * shape_.ff + (size_t)which * shape_.ff + f0) * E];
@@ -296,6 +321,8 @@ void Model::load_mtp(Card &card) {
           ggml_quantize_chunk((ggml_type)qt, f.data(), q.data(), 0, E, ff, nullptr);
           to_runs(qt, {{q.data(), drow, 0, E, 0, ff / qk}}, slot + M.down_off);
         });
+        // The other card reads the same down-projection pages for its columns.
+        if (mtp_bundle_ && c + 1 == C) mtp_bundle_->release_experts(gguf_, e0, batch);
         card.up->copy(M.cache + (uint64_t)e0 * M.slot_bytes, buf.data(), (uint64_t)batch * M.slot_bytes);
         card.up->synchronize();
         if (writing) {

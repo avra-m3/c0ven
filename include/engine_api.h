@@ -50,7 +50,7 @@ typedef struct {
                                   turns the prompt path off */
   uint32_t checkpoints;        /* slot checkpoints held in host memory, each a slot's fixed state; 0: none */
   const char *routing_profile; /* the profile that chooses the cached experts; null: the engine's own */
-  const char *mtp_dir;         /* the draft (MTP) layer's tensors; null: no drafting */
+  const char *mtp_dir;         /* drafter directory, or the target GGUF for bundled MTP; null: no drafting */
   uint32_t draft_max;          /* drafts per round at most, 1-7; default 3 */
   float draft_min_p;           /* a draft is the request's sampler's pick from the draft layer's candidates; drafting
                                   stops at one whose probability under the sampler is below this; default 0.5 */

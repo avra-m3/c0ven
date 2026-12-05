@@ -59,7 +59,9 @@ Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<st
   Shape s{};
   s.embd = size_of(meta, "embedding_length");
   s.context = size_of(meta, "context_length");
-  s.layers = size_of(meta, "block_count");
+  const uint32_t blocks = size_of(meta, "block_count");
+  s.nextn = gguf_nextn_layers(meta, "qwen4exp", blocks);
+  s.layers = blocks - s.nextn;
   s.hc = size_of(meta, "hyper_connection.count");
   s.hc_lr = size_of(meta, "hyper_connection.low_rank");
   s.gdn_kh = size_of(meta, "ssm.group_count");
@@ -79,6 +81,7 @@ Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<st
   s.idx_d = size_of(meta, "attention.indexer.key_length");
   s.idx_topk = size_of(meta, "attention.indexer.top_k");
   s.compress_ratios = ints_of(meta, "attention.compress_ratios");
+  if (s.compress_ratios.size() == blocks) s.compress_ratios.resize(s.layers);
   if (!s.compress_ratios.empty())
     s.idx_block = (uint32_t)*std::max_element(s.compress_ratios.begin(), s.compress_ratios.end());
   s.attn_interval = size_of(meta, "full_attention_interval");

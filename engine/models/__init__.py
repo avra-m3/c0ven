@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -11,6 +12,25 @@ if TYPE_CHECKING:
     from engine.api.interface import OpenConfig
     from engine.memory_plan import MemoryPlan, PlanOptions
     from engine.scheduler import CheckpointRule
+
+
+@dataclass(frozen=True, slots=True)
+class DraftSources:
+    """Drafters this model knows how to run. alternative is its preferred non-MTP drafter, bundled is the
+    backbone GGUF's first shard, and sidecar is its external MTP layer. None means that source is absent."""
+
+    alternative: Path | None = None
+    bundled: Path | None = None
+    sidecar: Path | None = None
+
+
+@runtime_checkable
+class BundledMtpSetup(Protocol):
+    """Opt-in for engines that can execute their model's bundled prediction head."""
+
+    def draft_sources(self, model: Path, table_cache: Path | None = None) -> DraftSources:
+        """Supported sources in or beside any shard of model; table_cache is the open_config header cache."""
+        ...
 
 
 class ModelSetup(Protocol):
@@ -33,7 +53,7 @@ class ModelSetup(Protocol):
         ...
 
     def draft_dir(self, model: Path) -> Path | None:
-        """The drafter the model finds beside `model`, a directory or a file; None: there is none."""
+        """The external drafter beside any shard of model, or None when absent."""
         ...
 
     def vision_file(self, model: Path) -> Path | None:
@@ -44,3 +64,22 @@ class ModelSetup(Protocol):
         """Where to checkpoint a prompt of the model's token ids: (position, kept) pairs. model and table_cache: as
         `open_config`'s."""
         ...
+
+
+def select_draft(
+    setup: ModelSetup,
+    model: Path,
+    override: Path | None = None,
+    *,
+    disabled: bool = False,
+    table_cache: Path | None = None,
+) -> Path | None:
+    """Choose the draft weights for any shard of model. disabled selects none, override selects that path; neither
+    reads the file. Otherwise setup discovers available sources, reusing table_cache as in open_config.
+    Returns the selected path or None; propagates the setup's errors for malformed files."""
+    if disabled or override is not None:
+        return None if disabled else override
+    if not isinstance(setup, BundledMtpSetup):
+        return setup.draft_dir(model)
+    sources = setup.draft_sources(model, table_cache)
+    return sources.alternative or sources.bundled or sources.sidecar

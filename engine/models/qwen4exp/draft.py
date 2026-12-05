@@ -1,11 +1,5 @@
-"""The drafter's size on each card, from its tensor shapes and the rules the core loads them by.
-
-The MTP layer (core/models/qwen4exp/mtp.cpp, `load_mtp`) keeps its tensors as BF16 files, each listed in the
-directory's manifest with its shape; DFlash 2 (dflash.cpp, `load_dflash`) is the published `model.safetensors`, whose
-header lists them (MODEL_FILES.md). The core splits the
-attention and MLP projections over the cards as a main layer's, widens the norms to F32, quantises the MTP layer's
-routed experts to IQ4_NL, and keeps the rest whole. A served start reads only the drafter's directory and the model
-file; the committed docs/model/mtp-manifest.json is the mock's and the reference's drafter.
+"""Size the drafter as load_mtp or load_dflash stores it, independent of its on-disk precision.
+Only the mock and the reference use the committed MTP manifest.
 """
 
 from __future__ import annotations
@@ -13,8 +7,11 @@ from __future__ import annotations
 import json
 import math
 import struct
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, cast
+
+from engine.gguf_files import prediction_blocks
 
 COMMITTED = Path(__file__).resolve().parents[3] / "docs" / "model"
 """Holds mtp-manifest.json, a copy of the MTP layer's manifest: the drafter of the mock and the reference, which
@@ -72,6 +69,78 @@ def read_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
     if (directory / "dflash-manifest.json").is_file():
         raise split_layout_error(directory)
     raise FileNotFoundError(f"no drafter in {directory}")
+
+
+def bundled_shapes(
+    fields: dict[str, object], tensors: Iterable[tuple[str, tuple[int, ...]]]
+) -> dict[str, tuple[int, ...]]:
+    """The resident Qwen MTP shapes, in the same order as read_shapes. fields: the decoder GGUF's metadata.
+    tensors: its prediction tensor names and shapes, innermost dimension first. Raises ValueError for an absent or
+    incomplete block."""
+    blocks = prediction_blocks(fields)
+    if len(blocks) != 1:
+        raise ValueError("the model does not contain a single bundled MTP block")
+    prefix = f"blk.{blocks.start}."
+    shapes = {name.removeprefix(prefix): shape[::-1] for name, shape in tensors}
+    if not shapes:
+        raise ValueError("the GGUF contains no tensors for its prediction block")
+
+    def take(key: str) -> tuple[int, ...]:
+        try:
+            return shapes.pop(key + ".weight")
+        except KeyError as exc:
+            raise ValueError(f"the bundled MTP block lacks {prefix}{key}.weight") from exc
+
+    resident: dict[str, tuple[int, ...]] = {}
+    attention = "mtp.layers.0.self_attn."
+    if "attn_qkv.weight" in shapes:
+        qkv_rows, embd = take("attn_qkv")
+        arch = fields["general.architecture"]
+        heads = fields.get(f"{arch}.attention.head_count_kv")
+        width = fields.get(f"{arch}.attention.key_length")
+        if type(heads) is not int or type(width) is not int or min(heads, width) < 1 or 2 * heads * width >= qkv_rows:
+            raise ValueError("invalid attention dimensions for the bundled MTP QKV projection")
+        kv = heads * width
+        for proj, n in (("q", qkv_rows - 2 * kv), ("k", kv), ("v", kv)):
+            resident[f"{attention}{proj}_proj.weight"] = (n, embd)
+    else:
+        for proj in ("q", "k", "v"):
+            resident[f"{attention}{proj}_proj.weight"] = take(f"attn_{proj}")
+    resident[f"{attention}o_proj.weight"] = take("attn_output")
+    for proj in ("gate", "up", "down"):
+        resident[f"mtp.layers.0.mlp.shared_expert.{proj}_proj.weight"] = take(f"ffn_{proj}_shexp")
+
+    if "ffn_gate_up_exps.weight" in shapes:
+        gate_up = take("ffn_gate_up_exps")
+    else:
+        gate = take("ffn_gate_exps")
+        if gate != take("ffn_up_exps") or len(gate) != 3:
+            raise ValueError("the bundled MTP gate and up expert shapes disagree")
+        experts, rows, cols = gate
+        gate_up = (experts, rows * 2, cols)
+    resident["mtp.layers.0.mlp.experts.gate_up_proj"] = gate_up
+    resident["mtp.layers.0.mlp.experts.down_proj"] = take("ffn_down_exps")
+
+    for family in ("hc_attn", "hc_ffn"):
+        parts = ("down_inject",) if f"{family}_down_inject.weight" in shapes else ("down", "inject")
+        for part in ("norm", "up", *parts):
+            key = f"{family}_{part}"
+            resident[f"mtp.{key}"] = take(key)
+    # All other matrices the draft kernel reads are whole on each card; its unused indexer has no allocation.
+    for key in (
+        "ffn_gate_inp",
+        "ffn_gate_inp_shexp",
+        "attn_q_norm",
+        "attn_k_norm",
+        "nextn.eh_proj",
+        "nextn.enorm",
+        "nextn.hnorm",
+        "nextn.hc_head_norm",
+        "nextn.hc_head_down",
+        "nextn.hc_head_up",
+    ):
+        resident[f"mtp.{key}"] = take(key)
+    return resident
 
 
 def draft_kv_cell(shapes: dict[str, tuple[int, ...]], attention_kv: int) -> int:

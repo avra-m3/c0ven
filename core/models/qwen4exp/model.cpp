@@ -22,6 +22,7 @@
 #include "ggml.h"
 #include "load/runs.h"
 #include "models/qwen4exp/layout.h"
+#include "models/qwen4exp/mtp_bundle.h"
 #include "models/qwen4exp/split_decode.h"
 #include "quant.h"
 #include "util/cache_dir.h"
@@ -134,6 +135,12 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     if (bad.size() > 5) why += "; and " + std::to_string(bad.size() - 5) + " more";
     throw std::runtime_error(path + ": this build cannot run a file of this shape: " + why);
   }
+  if (!opt_.mtp_dir.empty() && gguf_.is_shard(opt_.mtp_dir)) {
+    const auto &s = shape_;
+    const MtpGeometry head{s.layers, s.nextn, s.embd, s.hc, s.hc_lr, s.ff, s.att_h, s.att_kv, s.att_key};
+    mtp_bundle_ = std::make_unique<MtpBundle>(head, gguf_.tensors());
+    if (!experts_built(mtp_bundle_->experts)) throw std::runtime_error("bundled MTP: unsupported router expert count");
+  }
   if (!opt_.routing_profile) opt_.routing_profile = ENGINE_QWEN4EXP_ROUTING_PROFILE;
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
   rt_ = std::make_unique<ze::Runtime>(1);
@@ -149,6 +156,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   }
   if (const auto bad = split_mismatches(shape_, gguf_.tensors(), ncards_); !bad.empty())
     throw std::runtime_error(path + ": this file does not split over " + std::to_string(ncards_) + " cards: " + bad[0]);
+  if (mtp_bundle_) mtp_bundle_->check_split(ncards_);
   layer_module_ = expert_module("qwen4exp", shape_.experts);
   prompt_module_ = expert_module("qwen4exp_prompt", shape_.experts);
   // The copy engines read an anonymous arena through a userptr binding of each copy's source (ADR-0035, item 2), which
@@ -246,9 +254,9 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
       picand_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)ncards_ * tmax_ * shape_.idx_cand() * 4));
     }
   }
-  if (!opt_.mtp_dir.empty() && !init_dflash()) {
+  if (!opt_.mtp_dir.empty() && (mtp_bundle_ || !init_dflash())) {
     mtp_on_ = true;
-    mtp_experts_ = mtp_expert_count(opt_.mtp_dir, shape_.embd);
+    mtp_experts_ = mtp_bundle_ ? mtp_bundle_->experts : mtp_expert_count(opt_.mtp_dir, shape_.embd);
     mtp_module_ = expert_module("qwen4exp", mtp_experts_);
     mplan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
     std::memset(mplan_, 0, sizeof(StepPlan));

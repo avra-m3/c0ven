@@ -45,7 +45,7 @@ from engine.memory_plan import (
     working_file,
     write_working,
 )
-from engine.models import ModelSetup
+from engine.models import ModelSetup, select_draft
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
 from engine.timing import CostModel
 
@@ -260,7 +260,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--draft-dir",
         type=Path,
-        help="the drafter, a directory or a file; default: the one the model finds beside the model file",
+        help="the drafter, a directory or a file; default: the one the model finds in or beside the model file",
     )
     p.add_argument("--no-draft", action="store_true", help="decode without the draft layer")
     p.add_argument(
@@ -582,8 +582,9 @@ def main(argv: list[str] | None = None) -> int:
     if the_host is not None and the_host.huge_page_size:
         options = dataclasses.replace(options, huge_page=the_host.huge_page_size)
     draft: Path | None = None
-    if native and not args.no_draft and args.model is not None:
-        draft = args.draft_dir or model.draft_dir(args.model)
+    if native and args.model is not None:
+        draft = select_draft(model, args.model, args.draft_dir, disabled=args.no_draft, table_cache=args.table_cache)
+        log.info("draft weights: %s", draft if draft is not None else "none")
     workers: dict[str, int] = {}
     if the_host is not None:
         n, source = the_host.cpu_workers()

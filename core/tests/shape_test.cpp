@@ -115,6 +115,23 @@ int main() {
   EXPECT(mismatches(good, tensors).empty(), "a file of this build's shape: '%s'",
          mismatches(good, tensors).at(0).c_str());
 
+  {
+    Meta m = good;
+    m["qwen4exp.nextn_predict_layers"] = (int64_t)1;
+    m["qwen4exp.block_count"] = (int64_t)kLayers + 1;
+    // The converter may append one entry to the per-block metadata for the prediction head.
+    std::get<std::vector<int64_t>>(m["qwen4exp.attention.compress_ratios"]).push_back(0);
+    const auto s = read_shape(m, tensors);
+    EXPECT(s.nextn == 1 && s.layers == kLayers && shape_mismatches(s, tensors).empty(), "only the decoder is scheduled");
+    for (const GgufValue &bad : std::vector<GgufValue>{true, 0.5, int64_t{-1}, int64_t{kLayers + 1}}) {
+      m["qwen4exp.nextn_predict_layers"] = bad;
+      EXPECT(read_error(m, tensors).find("nextn_predict_layers") != std::string::npos, "invalid NextN block count");
+    }
+    m["future.nextn_predict_layers"] = int64_t{3};
+    EXPECT(engine::gguf_nextn_layers(m, "future", 7) == 3, "prediction count uses the selected architecture's key");
+    EXPECT(engine::gguf_nextn_layers(m, "absent", 7) == 0, "no declaration means no prediction blocks");
+  }
+
   // ISTA-DASLab's Coder: half the experts, in the metadata and the tensors alike. Other counts have no kernels.
   {
     Meta m = good;

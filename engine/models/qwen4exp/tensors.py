@@ -20,7 +20,7 @@ from typing import cast
 
 import gguf
 
-from engine.gguf_files import shard_paths
+from engine.gguf_files import prediction_blocks, shard_paths
 
 TABLES = Path(__file__).resolve().parents[3] / "docs" / "model"
 TSV = TABLES / "tensors-IQ3_S.tsv"
@@ -35,7 +35,7 @@ TOKEN_TEXTS = ("<|im_start|>", "<|im_end|>", "<|endoftext|>", "system", "assista
 and the newline, which the tokenizer writes as `\u010a`."""
 TOKEN_IDS = "c0ven.token_ids"
 """Not a field of the file: the key under which `fields` keeps the ids of TOKEN_TEXTS."""
-_CACHE_FORM = 2
+_CACHE_FORM = 3
 """Part of the cache's key: raised when what the cache keeps changes, so an older cache is read again."""
 
 
@@ -98,8 +98,11 @@ class TensorTable:
     fields: dict[str, object] = field(default_factory=dict, compare=False)
     """The first shard's key-value fields that are numbers, short strings or short arrays (`read_fields`)."""
 
+    prediction: tuple[FileTensor, ...] = ()
+    """Trailing prediction blocks, excluded from the decoder's weights, layer schedule and expert cache."""
+
     def __post_init__(self) -> None:
-        names = [t.name for t in self.tensors]
+        names = [t.name for t in (*self.tensors, *self.prediction)]
         if len(set(names)) != len(names):
             raise ValueError("duplicate tensor names")
 
@@ -177,6 +180,21 @@ class TensorTable:
         return total // self.experts_per_layer
 
 
+def _table(rows: list[FileTensor], paths: tuple[Path, ...], fields: dict[str, object]) -> TensorTable:
+    head = prediction_blocks(fields)
+    if not head:
+        return TensorTable(tuple(rows), paths, fields)
+    backbone: list[FileTensor] = []
+    prediction: list[FileTensor] = []
+    for row in rows:
+        if row.layer >= head.stop:
+            raise ValueError(f"{row.name} exceeds the model's block count {head.stop}")
+        (prediction if row.layer in head else backbone).append(row)
+    if len({t.layer for t in backbone if t.layer >= 0}) != head.start:
+        raise ValueError("the GGUF lacks decoder blocks before the prediction head")
+    return TensorTable(tuple(backbone), paths, fields, tuple(prediction))
+
+
 def fields_path(tsv: Path) -> Path:
     """The JSON of the table's fields, beside its TSV."""
     return tsv.with_suffix(".json")
@@ -198,7 +216,7 @@ def from_tsv(path: Path = TSV) -> TensorTable:
                 )
             )
     fields = fields_path(path)
-    return TensorTable(tuple(rows), fields=json.loads(fields.read_text()) if fields.is_file() else {})
+    return _table(rows, (), json.loads(fields.read_text()) if fields.is_file() else {})
 
 
 def read_fields(reader: gguf.GGUFReader) -> dict[str, object]:
@@ -247,7 +265,7 @@ def from_gguf(path: Path) -> TensorTable:
                     int(t.data_offset),
                 )
             )
-    return TensorTable(tuple(rows), paths, fields)
+    return _table(rows, paths, fields)
 
 
 def to_tsv(table: TensorTable, path: Path) -> None:
@@ -255,7 +273,7 @@ def to_tsv(table: TensorTable, path: Path) -> None:
     with path.open("w", newline="") as f:
         w = csv.writer(f, delimiter="\t", lineterminator="\n")
         w.writerow(["name", "type", "ggml_type", "shape", "bytes", "shard", "data_offset", "category"])
-        for t in table.tensors:
+        for t in (*table.tensors, *table.prediction):
             shape = "x".join(map(str, t.shape))
             w.writerow([t.name, t.type_name, t.ggml_type, shape, t.nbytes, t.shard, t.offset, t.category])
     fields_path(path).write_text(json.dumps(table.fields, indent=1) + "\n")

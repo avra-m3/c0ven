@@ -86,10 +86,16 @@ int main() {
 
   const std::string none = d + "/none.gguf";
   write_gguf(none, "");
+  const std::string alias = d + "/target.gguf";
+  EXPECT(symlink(qw.c_str(), alias.c_str()) == 0, "symlink to the model");
+  {
+    engine::GgufModel model(qw);
+    EXPECT(model.is_shard(alias) && !model.is_shard(none) && !model.is_shard(d), "only the target's own file is bundled");
+  }
   EXPECT(open_error(none).find("no general.architecture") != std::string::npos, "a file without the key");
   EXPECT(open_error(d + "/missing.gguf").find("cannot open") != std::string::npos, "a missing file");
 
-  for (const std::string &p : {ds, qw, none}) std::remove(p.c_str());
+  for (const std::string &p : {ds, qw, none, alias}) std::remove(p.c_str());
   rmdir(dir);
   std::printf("open_model_test: ok\n");
   return 0;
