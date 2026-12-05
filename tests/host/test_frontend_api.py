@@ -565,6 +565,19 @@ def test_the_new_counters_reach_metrics_as_numbers_and_ratios(client: TestClient
     assert (derived["layer_accepted_at_1"], derived["layer_stopped_at_share"]) == (0.9, 0.4)
 
 
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize("index", [1, 2])
+def test_anthropic_system_role_error_for_claude_code(client: TestClient, path: str, index: int):
+    history = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]
+    reminder = {"role": "system", "content": [{"type": "text", "text": "reminder"}]}
+    r = client.post(path, json={"max_tokens": 32, "messages": [*history[:index], reminder]})
+    assert r.status_code == 400
+    assert r.json()["error"] == {
+        "type": "invalid_request_error",
+        "message": f"messages.{index}.role: Input should be 'user' or 'assistant'",
+    }
+
+
 def test_anthropic_needs_max_tokens(client: TestClient):
     assert client.post("/v1/messages", json={"messages": [{"role": "user", "content": "x"}]}).status_code == 400
 

@@ -115,6 +115,9 @@ def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[
             if calls:
                 msg["tool_calls"] = calls
             out.append(msg)
+        elif role == "system":
+            # Claude Code matches this error to retry with the reminder in user content.
+            raise BadRequest(f"messages.{i}.role: Input should be 'user' or 'assistant'")
         else:
             raise BadRequest(f"{what}: unknown role {role!r}")
     return out
