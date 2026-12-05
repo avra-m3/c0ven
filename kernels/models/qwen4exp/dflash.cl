@@ -128,7 +128,7 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
                       __global float *rk, __global float *rv, __global const DraftPlan *plan) {
   __local float x[DF_D], red[64];
   uint g = get_group_id(0), r = get_group_id(1), d = get_local_id(0);
-  if (r >= plan->nrows) return;
+  if (r >= plan->nrows || plan->rows[r].slot == DRAFT_NO_SLOT) return;
   const uint pos = plan->rows[r].pos;
   const bool is_q = g < nq;
   float v = is_q ? Q[(ulong)r * ld + g * DF_D + d] : K[(ulong)r * ld + (g - nq) * DF_D + d];

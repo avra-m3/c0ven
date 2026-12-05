@@ -51,7 +51,7 @@ typedef struct {
 // each the rows row0 .. row0 + n - 1 at positions pos0 .. pos0 + n - 1; a row attends to its slot's ring from
 // position lo through its block's last.
 typedef struct {
-  u32 slot;
+  u32 slot;  // DRAFT_NO_SLOT for an unconfirmed context row
   u32 pos;
   u32 row0;  // the block's first row in the pass (a block pass)
   u32 n;     // the block's rows (a block pass)
@@ -67,6 +67,7 @@ typedef struct {
   DraftRow rows[STEP_MAX_ROWS];
 } DraftPlan;
 
+#define DRAFT_NO_SLOT 0xffffffffu
 #define DRAFT_NO_HEAD 0xffffffffu
 
 SHARED_ASSERT(sizeof(DraftRow) == 32, "DraftRow layout");

@@ -61,7 +61,7 @@ struct Options {
   // none: the model's own.
   std::optional<std::string> routing_profile;
   // The drafter's files (docs/MODEL_FILES.md); empty: no drafting.
-  std::string mtp_dir;
+  std::string draft_dir;
   // The image encoder's file (docs/spec/MODEL_VISION.md, section 1); empty: no images. Needs prompt_chunk.
   std::string vision_path;
 };
@@ -203,47 +203,6 @@ class Model {
 
   // The drafter bound to this target, borrowed for its lifetime; null without one.
   virtual Drafter *drafter() { return nullptr; }
-
-  // Drafting: drafting() says whether the model drafts at all, dflash() whether by blocks (df_pass) rather than one
-  // draft a pass (the mtp_ calls). draft_max_default is the drafts a round makes at most when engine_config.draft_max
-  // does not say; draft_max_cap the most it may say.
-  virtual bool drafting() const = 0;
-  virtual bool dflash() const = 0;
-  virtual uint32_t draft_max_default() const = 0;
-  virtual uint32_t draft_max_cap() const = 0;
-
-  // The draft layer: rows r = (slot, position i, the token at i + 1), the hidden input the main model's final residual
-  // of the last step's row r (row from[r] with from). Every row writes its cell; only the rows in keep run the rest of
-  // the layer, and it returns their drafts (for i + 2) in keep's order.
-  virtual std::vector<std::vector<Candidate>> mtp_catchup(const StepIn *rows, uint32_t n,
-                                                          const std::vector<uint32_t> &keep,
-                                                          const uint32_t *from = nullptr) = 0;
-  // One more draft for such a row, the hidden input the draft layer's own residual of row src_row of its last pass
-  // (whose cell was i - 1). A draft from keep[j] reads src_row j.
-  virtual std::vector<Candidate> mtp_draft(uint32_t slot, uint32_t pos, int32_t token, uint32_t src_row) = 0;
-  // mtp_draft for rows of distinct sequences in one pass, row r's input row src_rows[r] of the last pass.
-  virtual std::vector<std::vector<Candidate>> mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *src_rows) = 0;
-  // mtp_catchup over the n rows before row end of the last prompt chunk (a run's last rows), from the prompt path's
-  // residuals.
-  virtual std::vector<std::vector<Candidate>> mtp_catchup_prompt(const StepIn *rows, uint32_t n, uint32_t end,
-                                                                 const std::vector<uint32_t> &keep) = 0;
-
-  // The block drafter's block: n rows from position pos of a slot (its token there, then the drafter's own) that read
-  // the slot's drafter state from the position draft_start set.
-  struct DraftBlock {
-    uint32_t slot, pos;
-    int32_t token;
-    uint32_t n;
-  };
-  // Context rows first, row r = (slot, position) from the last decode step's row r into the slot's drafter state; then
-  // the blocks, of distinct slots, at most STEP_MAX_ROWS rows in all. Returns each block's candidates for positions
-  // pos + 1 .. pos + n - 1. A pass may have no context rows or no blocks.
-  virtual std::vector<std::vector<std::vector<Candidate>>> df_pass(const StepIn *ctx, uint32_t nctx,
-                                                                   const DraftBlock *blocks, uint32_t nblocks) = 0;
-  // df_pass's context rows only, from the n rows before row end of the last prompt chunk (a run's last rows).
-  virtual void df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) = 0;
-  // The slot's first position the drafter reads; earlier ones were never computed.
-  virtual void draft_start(uint32_t slot, uint32_t first) = 0;
 
   // One sequence's run of a prompt chunk: n tokens from position pos0; p1, p2 and p3 are the three tokens before
   // pos0, p1 the nearest (kNoToken when absent).
