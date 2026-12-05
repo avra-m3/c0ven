@@ -23,7 +23,8 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 23
+#define ENGINE_API_VERSION 25
+#define ENGINE_MAX_CARDS 8
 
 typedef enum {
   ENGINE_OK = 0,
@@ -40,7 +41,7 @@ typedef struct {
   const char *model_path;      /* the first shard of the GGUF */
   uint32_t slots;              /* sequences resident at once; default 1, at most 8 decode together */
   uint32_t max_ctx;            /* positions per sequence, a multiple of 4; default 32768 */
-  uint32_t max_cards;          /* 1 or 2; default 2 */
+  uint32_t max_cards;          /* 1 to ENGINE_MAX_CARDS; 0: up to ENGINE_MAX_CARDS */
   int32_t experts_per_layer;   /* experts cached on the cards per layer; negative or 0 with the flag: as many as fit */
   uint32_t cpu_threads;        /* the CPU's expert workers, the engine thread among them; default 16 */
   uint32_t flags;              /* ENGINE_CONFIG_* */
@@ -86,7 +87,7 @@ typedef struct {
   uint32_t max_ctx;
   uint32_t experts_per_layer;
   uint32_t vocab;
-  uint64_t device_bytes[2];
+  uint64_t device_bytes[ENGINE_MAX_CARDS];
   uint64_t arena_bytes;        /* host memory holding the experts the cards do not cache */
   double load_seconds;
   uint32_t prompt_chunk;       /* 0: prompts go one token per step */
@@ -105,9 +106,10 @@ typedef struct {
   double loader_bytes_per_s;   /* their read rate in the probe; 0: not measured (ENGINE_LOADER_THREADS is set, or
                                   the largest shard is too short to probe) */
   double ngram_read_us;        /* one 4 KiB row read from the file at open, microseconds; 0 with the table in RAM */
-  double copy_bytes_per_s[2];  /* each card's copy engine reading pinned host memory at open, bytes a second */
-  uint64_t expert_budget[2];   /* per card: the device memory left for the expert cache at load, once everything else
-                                  is allocated, the whole KV pool backed and reserve_bytes kept free */
+  double copy_bytes_per_s[ENGINE_MAX_CARDS];  /* each card's copy engine reading pinned host memory, bytes a second */
+  uint64_t expert_budget[ENGINE_MAX_CARDS];   /* per card: the device memory left for the expert cache at load, once
+                                                 everything else is allocated, the whole KV pool backed and
+                                                 reserve_bytes kept free */
   uint32_t fetch_rows;         /* the most rows a prompt chunk may have and still fetch only the uncached experts its
                                   router picks; a longer one copies every uncached expert; 0: every chunk is staged
                                   one way (all experts cached, or a model with one path) */
@@ -358,6 +360,30 @@ ENGINE_API engine_status engine_restore(engine_ctx *e, uint32_t slot, uint32_t i
 
 /* Empties checkpoint id. */
 ENGINE_API engine_status engine_drop(engine_ctx *e, uint32_t id);
+
+/* The disk tier (docs/CACHING.md): files of KV pages and of checkpoints, which the caller names, keeps and removes. A
+ * file starts with the layout it was written for (the ABI, the cards, max_ctx, and the bytes a page or a checkpoint
+ * holds), and a load of a file of another layout fails with ENGINE_BAD_ARGUMENT. Page calls wait for queued plans.
+ * Save and load checkpoint calls run without blocking queued plans and return ENGINE_BUSY if another call is already
+ * reading or writing that checkpoint. Calls fail with ENGINE_ERROR when a file cannot be written or read; a file a save
+ * could not finish is removed. */
+
+/* Writes the KV of pages[0..n) to the file at path, replacing it: every cell of each page, as the plans queued before
+ * it left them. */
+ENGINE_API engine_status engine_save_pages(engine_ctx *e, const uint32_t *pages, uint32_t n, const char *path);
+
+/* Reads a file engine_save_pages wrote into pages[0..n), n the file's count: the file's i-th page into pages[i],
+ * which must be of the class of the page it was saved from (p % cards). The caller holds the pages, and no queued
+ * plan writes them. */
+ENGINE_API engine_status engine_load_pages(engine_ctx *e, const uint32_t *pages, uint32_t n, const char *path);
+
+/* Writes checkpoint id, which must hold a state and no image, to the file at path: its fixed state and its tokens. */
+ENGINE_API engine_status engine_save_checkpoint(engine_ctx *e, uint32_t id, const char *path);
+
+/* Reads a file engine_save_checkpoint wrote, of ntokens tokens, into checkpoint id. It then holds that state and those
+ * tokens, as if engine_checkpoint had taken it; the caller keeps the KV pages of its positions (engine_load_pages). A
+ * file of another count fails as one of another layout. */
+ENGINE_API engine_status engine_load_checkpoint(engine_ctx *e, uint32_t id, const char *path, uint32_t ntokens);
 
 /* Moves up to cap timing records into buf, oldest first; *n receives how many. A full ring drops the oldest. */
 ENGINE_API engine_status engine_read_timing(engine_ctx *e, engine_timing *buf, uint32_t cap, uint32_t *n);
