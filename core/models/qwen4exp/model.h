@@ -21,6 +21,7 @@
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "load/gguf.h"
+#include "models/qwen4exp/dflash_drafter.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/mrope.h"
 #include "models/qwen4exp/mtp_drafter.h"
@@ -72,7 +73,7 @@ DfConfig read_df_config(const std::string &dir);
 // is not BF16 or does not hold `elements` words. For tests: a load reads the file once (dflash.cpp).
 std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &name, size_t elements);
 
-class Model final : public engine::Model, private MtpPasses {
+class Model final : public engine::Model, private MtpPasses, private DflashPasses {
  public:
   Model(const std::string &path, const Options &opt);
   ~Model() override;
@@ -250,6 +251,9 @@ class Model final : public engine::Model, private MtpPasses {
                                               uint64_t src_rows);
   std::vector<std::vector<Candidate>> catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
                                               const uint32_t *from);
+  DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
+                            std::span<const DraftBlock> blocks) override;
+  DfCandidates df_submit(const DraftBlock *blocks, uint32_t nblocks);
   void init_dflash();  // DFlash 2's host buffers, when Options::mtp_dir holds its files
   void load_dflash(Card &card);
   void record_df(Card &card, uint32_t width, bool block, uint32_t head_width = 0);

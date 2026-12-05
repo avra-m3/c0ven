@@ -58,6 +58,8 @@ engine_test(batch_test GPU SOURCES batch_test.cpp ARGS ${CMAKE_SOURCE_DIR}/refer
 engine_test(pack_test GPU SOURCES pack_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
 engine_test(mtp_provider_gpu_test GPU SOURCES mtp_provider_gpu_test.cpp)
 engine_test(mtp_provider_test SOURCES mtp_provider_test.cpp)
+engine_test(dflash_provider_test SOURCES dflash_provider_test.cpp)
+engine_test(dflash_provider_gpu_test GPU SOURCES dflash_provider_gpu_test.cpp)
 engine_test(dflash_test GPU SOURCES dflash_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
 engine_test(kl_test GPU SOURCES kl_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference/kl-set.jsonl kl-base-bf16.bin)
 set_tests_properties(kl_test PROPERTIES TIMEOUT 1800)
@@ -72,5 +74,6 @@ get_property(kernels GLOBAL PROPERTY ENGINE_KERNEL_TARGETS)
 add_dependencies(api_test ${kernels})
 
 # Numerical agreement cannot make a run with the wrong arena backing pass.
-set_tests_properties(batch_test pack_test mtp_provider_gpu_test dflash_test kl_test encoder_test api_test PROPERTIES
+set_tests_properties(batch_test pack_test mtp_provider_gpu_test dflash_provider_gpu_test dflash_test kl_test encoder_test
+  api_test PROPERTIES
   FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
