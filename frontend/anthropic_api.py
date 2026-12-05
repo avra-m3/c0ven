@@ -17,11 +17,13 @@ import protocol
 from frontend.body import array, boolean, obj, settings
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_base64
-from frontend.openai_api import EFFORTS
+from frontend.openai_api import EFFORTS as OPENAI_EFFORTS
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
 from frontend.template import Conversation, Efforts
 
 type JSONObject = dict[str, Any]
+
+_OUTPUT_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 _STOP_REASON = {
     Finish.STOP: "end_turn",
@@ -203,8 +205,13 @@ def conversation(
         kind = cast(JSONObject, thinking).get("type")
         enable = False if kind == "disabled" else True if kind in ("enabled", "adaptive") else None
     effort = body.get("reasoning_effort")
-    if effort is not None and str(effort) not in EFFORTS:
-        raise BadRequest(f"reasoning_effort {effort!r} is not one of {sorted(EFFORTS)}")
+    if effort is not None and str(effort) not in OPENAI_EFFORTS:
+        raise BadRequest(f"reasoning_effort {effort!r} is not one of {sorted(OPENAI_EFFORTS)}")
+    output_effort = obj(body.get("output_config", {}), "output_config").get("effort")
+    if output_effort is not None:
+        if output_effort not in _OUTPUT_EFFORTS:
+            raise BadRequest(f"output_config.effort {output_effort!r} is not one of {list(_OUTPUT_EFFORTS)}")
+        effort = output_effort
     if enable is None and effort == "none":
         enable = False
     kwargs = obj(body.get("chat_template_kwargs") or {}, "chat_template_kwargs")

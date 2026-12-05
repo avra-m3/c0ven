@@ -119,6 +119,7 @@ def prompt_with(
         (BUDGET_TEMPLATE, "/v1/chat/completions", {"reasoning_effort": "minimal"}, "50"),
         (BUDGET_TEMPLATE, "/v1/chat/completions", {"chat_template_kwargs": {"reasoning_effort": 30}}, "30"),
         (BUDGET_TEMPLATE, "/v1/messages", {"reasoning_effort": "xhigh"}, "100"),
+        (BUDGET_TEMPLATE, "/v1/messages", {"output_config": {"effort": "max"}}, "100"),
         (BUDGET_TEMPLATE, "/v1/messages", {"chat_template_kwargs": {"reasoning_effort": 30}}, "30"),
     ],
 )
@@ -135,6 +136,49 @@ def test_reasoning_effort_becomes_a_level_the_template_accepts(
     engine.output = "Hello."
     prompt = prompt_with(model, engine, tokenizer, template=template, path=path, body=body)
     assert prompt.startswith(f"effort {effort}\n")
+
+
+@pytest.mark.parametrize(
+    ("config", "extra", "expected"),
+    [
+        ({"effort": "low"}, {"reasoning_effort": "none"}, "low"),
+        ({"effort": "medium"}, {}, "medium"),
+        ({"effort": "high"}, {}, "xhigh"),
+        ({"effort": "xhigh"}, {}, "xhigh"),
+        ({"effort": "max"}, {}, "xhigh"),
+        ({"effort": "max"}, {"chat_template_kwargs": {"reasoning_effort": "medium"}}, "medium"),
+        ({"effort": None}, {"reasoning_effort": "low"}, "low"),
+    ],
+)
+def test_anthropic_output_effort_in_the_rendered_prompt(
+    model: Model,
+    engine: FakeEngine,
+    tokenizer: Tokenizer,
+    *,
+    config: dict[str, object],
+    extra: dict[str, object],
+    expected: str,
+):
+    body = {"messages": [{"role": "user", "content": "hi"}], "output_config": config, **extra}
+    with TestClient(create_app(replace(model, template=ChatTemplate(LEVEL_TEMPLATE)), engine)) as c:
+        count = c.post("/v1/messages/count_tokens", json=body)
+        message = c.post("/v1/messages", json={**body, "max_tokens": 50})
+    assert message.status_code == count.status_code == 200
+    (prompt,) = engine.prompts
+    assert tokenizer.decode(prompt, skip_special_tokens=False).startswith(f"effort {expected}\n")
+    assert count.json() == {"input_tokens": len(prompt)}
+
+
+@pytest.mark.parametrize(
+    ("config", "field"),
+    [([], "output_config"), ({"effort": "none"}, "output_config.effort"), ({"effort": 1}, "output_config.effort")],
+)
+def test_anthropic_rejects_invalid_output_effort(client: TestClient, config: object, field: str):
+    body = {"messages": [{"role": "user", "content": "hi"}], "output_config": config}
+    for path in ("/v1/messages", "/v1/messages/count_tokens"):
+        r = client.post(path, json={**body, "max_tokens": 50})
+        assert r.status_code == 400
+        assert field in r.json()["error"]["message"]
 
 
 def test_a_bare_think_starts_the_reasoning(model: Model, engine: FakeEngine, tokenizer: Tokenizer):

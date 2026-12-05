@@ -21,6 +21,14 @@ After an assistant message with `tool_use` blocks, the next user message must st
 Each result names the call's `id` in `tool_use_id`. Results may arrive in any order; the prompt places them in call
 order. Both Anthropic endpoints return 400 for unmatched or duplicate IDs.
 
+## Anthropic reasoning effort
+
+On both Messages endpoints, `output_config.effort` accepts `low`, `medium`, `high`, `xhigh` and `max`. The
+server uses the nearest level the loaded model's chat template accepts. It picks the higher level on a tie.
+If no effort is set, the template keeps its default. When more than one field sets the effort,
+`chat_template_kwargs.reasoning_effort` takes precedence over `output_config.effort`, which takes precedence over
+the top-level `reasoning_effort` extension.
+
 ## Images and video
 
 Images and videos are read from `data:` URLs or base64 only, never fetched from a URL: `image_url` and `video_url`
