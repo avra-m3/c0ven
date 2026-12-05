@@ -17,6 +17,10 @@ The server speaks the OpenAI and Anthropic APIs, with streaming, on the address 
 The Anthropic endpoints take system instructions in the top-level `system` field. A `system` entry in `messages`
 gets a 400 response that lets Claude Code retry with the reminder in user content.
 
+After an assistant message with `tool_use` blocks, the next user message must start with one `tool_result` per call.
+Each result names the call's `id` in `tool_use_id`. Results may arrive in any order; the prompt places them in call
+order. Both Anthropic endpoints return 400 for unmatched or duplicate IDs.
+
 ## Images and video
 
 Images and videos are read from `data:` URLs or base64 only, never fetched from a URL: `image_url` and `video_url`

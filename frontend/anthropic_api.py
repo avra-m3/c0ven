@@ -60,8 +60,36 @@ def _media(block: JSONObject, what: str, kind: str = "image") -> bytes:
         raise BadRequest(f"{what}: {exc}") from None
 
 
+def _tool_id(block: JSONObject, key: str, what: str) -> str:
+    value = block.get(key)
+    if not isinstance(value, str) or not value:
+        raise BadRequest(f"{what}.{key} must be a non-empty string")
+    return value
+
+
+def _ordered_user_blocks(blocks: list[JSONObject], calls: dict[str, JSONObject], what: str) -> list[JSONObject]:
+    results: dict[str, JSONObject] = {}
+    for i, block in enumerate(blocks):
+        if block.get("type") != "tool_result":
+            continue
+        if i != len(results):
+            raise BadRequest(f"{what}: tool_result blocks must come before other content")
+        call_id = _tool_id(block, "tool_use_id", f"{what}.tool_result")
+        if call_id not in calls:
+            raise BadRequest(f"{what}: no tool_use for tool_result {call_id!r}")
+        if call_id in results:
+            raise BadRequest(f"{what}: duplicate tool_result for {call_id!r}")
+        results[call_id] = block
+    for call_id in calls:
+        if call_id not in results:
+            raise BadRequest(f"{what}: missing tool_result for {call_id!r}")
+    # Some templates omit IDs from the prompt and pair results by position.
+    return [*(results[call_id] for call_id in calls), *blocks[len(results) :]]
+
+
 def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[JSONObject]:
     out: list[JSONObject] = []
+    pending: dict[str, JSONObject] = {}
     if system:
         out.append({"role": "system", "content": _block_text(system, "system")})
     for i, m in enumerate(raw):
@@ -72,7 +100,7 @@ def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[
         if role == "user":
             text: list[str] = []
             items: list[JSONObject] = []
-            for b in blocks:
+            for b in _ordered_user_blocks(blocks, pending, what):
                 match b.get("type"):
                     case "text":
                         text.append(str(b.get("text", "")))
@@ -88,16 +116,18 @@ def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[
                         body = _block_text(result, f"{what}.tool_result") if result else ""
                         if b.get("is_error"):
                             body = f"Error: {body}"
-                        out.append({"role": "tool", "content": body})
+                        out.append({"role": "tool", "tool_call_id": b["tool_use_id"], "content": body})
                     case kind:
                         raise BadRequest(f"{what}: unsupported block {kind!r}")
+            pending.clear()
             if len(items) > len(text):
                 out.append({"role": "user", "content": items})
             elif text:
                 out.append({"role": "user", "content": "".join(text)})
         elif role == "assistant":
+            if pending:
+                raise BadRequest(f"{what}: expected a user message with tool results")
             msg: JSONObject = {"role": "assistant", "content": ""}
-            calls: list[JSONObject] = []
             for b in blocks:
                 match b.get("type"):
                     case "text":
@@ -107,19 +137,23 @@ def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[
                     case "redacted_thinking":
                         pass
                     case "tool_use":
-                        calls.append(
-                            {"function": {"name": str(b.get("name")), "arguments": obj(b.get("input", {}), "input")}}
-                        )
+                        call_id = _tool_id(b, "id", f"{what}.tool_use")
+                        if call_id in pending:
+                            raise BadRequest(f"{what}: duplicate tool_use id {call_id!r}")
+                        function = {"name": str(b.get("name")), "arguments": obj(b.get("input", {}), "input")}
+                        pending[call_id] = {"id": call_id, "function": function}
                     case kind:
                         raise BadRequest(f"{what}: unsupported block {kind!r}")
-            if calls:
-                msg["tool_calls"] = calls
+            if pending:
+                msg["tool_calls"] = list(pending.values())
             out.append(msg)
         elif role == "system":
             # Claude Code matches this error to retry with the reminder in user content.
             raise BadRequest(f"messages.{i}.role: Input should be 'user' or 'assistant'")
         else:
             raise BadRequest(f"{what}: unknown role {role!r}")
+    if pending:
+        raise BadRequest("expected a user message with tool results after the last tool_use")
     return out
 
 
