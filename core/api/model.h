@@ -164,6 +164,8 @@ struct NgramStats {
   uint64_t reads = 0;   // read from the SSD
 };
 
+class Drafter;
+
 // The calls the C ABI's code makes on an open model. They run on one thread at a time: the engine thread, or a C ABI
 // call's while the engine thread waits idle (docs/adr/0077-one-thread-uses-the-cards.md). "Between steps" means no
 // step, prompt chunk or draft pass is running.
@@ -198,6 +200,9 @@ class Model {
   // first n rows. commit_runs: n runs of the window, each its own sequence's.
   virtual void commit(uint32_t slot, uint32_t pos0, uint32_t n) = 0;
   virtual void commit_runs(const CommitRun *runs, uint32_t n) = 0;
+
+  // The drafter bound to this target, borrowed for its lifetime; null without one.
+  virtual Drafter *drafter() { return nullptr; }
 
   // Drafting: drafting() says whether the model drafts at all, dflash() whether by blocks (df_pass) rather than one
   // draft a pass (the mtp_ calls). draft_max_default is the drafts a round makes at most when engine_config.draft_max

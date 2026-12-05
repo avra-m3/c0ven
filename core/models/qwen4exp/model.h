@@ -23,6 +23,7 @@
 #include "load/gguf.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/mrope.h"
+#include "models/qwen4exp/mtp_drafter.h"
 #include "models/qwen4exp/mtp_shape.h"
 #include "models/qwen4exp/ngram.h"
 #include "models/qwen4exp/shape.h"
@@ -70,10 +71,8 @@ DfConfig read_df_config(const std::string &dir);
 // The BF16 words of one of the drafter's tensors, from dir's model.safetensors. Throws when the tensor is missing,
 // is not BF16 or does not hold `elements` words. For tests: a load reads the file once (dflash.cpp).
 std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &name, size_t elements);
-// The drafts a round makes by default: the draft layer's; DFlash 2 drafts a whole window in one pass.
-constexpr uint32_t kDraftMaxLayer = 3, kDraftMaxCap = STEP_MAX_RUN - 1;
 
-class Model final : public engine::Model {
+class Model final : public engine::Model, private MtpPasses {
  public:
   Model(const std::string &path, const Options &opt);
   ~Model() override;
@@ -109,6 +108,7 @@ class Model final : public engine::Model {
   void commit_runs(const CommitRun *runs, uint32_t n) override;
 
   // The draft layer (mtp.cpp).
+  Drafter *drafter() override { return drafter_.get(); }
   bool drafting() const override { return mtp_shape_ || df_on_; }
   std::vector<std::vector<Candidate>> mtp_catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
                                                   const uint32_t *from = nullptr) override;
@@ -117,7 +117,7 @@ class Model final : public engine::Model {
   std::vector<std::vector<Candidate>> mtp_catchup_prompt(const StepIn *rows, uint32_t n, uint32_t end,
                                                          const std::vector<uint32_t> &keep) override;
   // The slot's first cell the draft layer attends to (earlier ones were never computed).
-  void mtp_start(uint32_t slot, uint32_t first);
+  void mtp_start(uint32_t slot, uint32_t first) override;
 
   // The DFlash 2 drafter (dflash.cpp), in place of the draft layer when Options::mtp_dir holds its files. Context
   // rows put the features of the decode step's rows into the slot's ring; a block's rows after its token are mask
@@ -241,10 +241,13 @@ class Model final : public engine::Model {
   void record(Card &card, uint32_t width, bool kvs = true, bool head = true);
   void record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t width);
   void record_commit(Card &card);
+  // Provider reads: from contains original row indices in the producing target pass.
+  std::vector<std::vector<Candidate>> mtp_target_rows(RowSource source, const StepIn *rows, uint32_t n,
+                                                      const std::vector<uint32_t> &keep, const uint32_t *from) override;
   void load_mtp(Card &card);
   void record_mtp(Card &card, uint32_t width, uint32_t rest, bool chain);
   std::vector<std::vector<Candidate>> run_mtp(const StepIn *rows, uint32_t n, uint32_t nkeep, bool chain,
-                                              uint32_t src_rows);
+                                              uint64_t src_rows);
   std::vector<std::vector<Candidate>> catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
                                               const uint32_t *from);
   void init_dflash();  // DFlash 2's host buffers, when Options::mtp_dir holds its files
@@ -537,6 +540,7 @@ class Model final : public engine::Model {
   uint64_t vgen_ = 0;
   std::vector<uint64_t> slot_gen_;  // [slot]
   std::unique_ptr<ze::EventPool> vevents_;
+  std::unique_ptr<Drafter> drafter_;
 };
 
 }  // namespace engine::qwen4exp

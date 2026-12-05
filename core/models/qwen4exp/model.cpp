@@ -265,6 +265,8 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   }
   use_.assign((size_t)shape_.layers * shape_.experts, 0.0f);
   load_cards(true);
+  if (mtp_shape_)
+    drafter_ = std::make_unique<MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots, opt_.max_ctx, shape_.vocab);
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
