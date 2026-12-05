@@ -1,18 +1,17 @@
 // Level 1 (docs/TESTING.md): the native engine verifies scripted proposals against target logits on the host.
-#include <tuple>
-
 #include "api/open_engine.h"
 #include "cpu/features.h"
 #include "models/qwen4exp/dflash_drafter.h"
 #include "models/qwen4exp/mtp_drafter.h"
+#include "draft_plan.h"
 #include "fake_model.h"
-#include "test_util.h"
 
 namespace {
 
 using namespace engine;
 using Logits = std::vector<Candidate>;
-using Row = std::tuple<uint32_t, uint32_t, int32_t>;  // slot, absolute position, token
+using Row = test::DraftToken;
+using test::run_plan;
 using Run = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // slot, position, original row, count
 
 enum class Graph { mtp, dflash };
@@ -35,7 +34,6 @@ struct RoundModel : test::FakeModel, qwen4exp::MtpPasses, qwen4exp::DflashPasses
   std::vector<Run> commits;
   std::vector<uint32_t> sources;
 
-  bool drafting() const override { return true; }
   bool step_fits(const StepIn *, uint32_t n) const override { return n <= STEP_MAX_RUN; }
 
   std::vector<Logits> step(const StepIn *rows, uint32_t n, bool window, StepInput) override {
@@ -85,7 +83,7 @@ struct RoundModel : test::FakeModel, qwen4exp::MtpPasses, qwen4exp::DflashPasses
     return out;
   }
 
-  void draft_start(uint32_t, uint32_t) override {}
+  void df_start(uint32_t, uint32_t) override {}
   qwen4exp::DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                        std::span<const qwen4exp::DfBlock> blocks) override {
     sources.clear();
@@ -114,33 +112,6 @@ std::unique_ptr<Model> open_round_model(const std::string &, const Options &opt)
   auto m = std::make_unique<RoundModel>(opt);
   model = m.get();
   return m;
-}
-
-std::vector<Row> run(engine_ctx *e, std::initializer_list<uint32_t> slots, uint32_t pages_per_slot = 0) {
-  engine_step_plan plan{};
-  std::vector<engine_page_change> pages;
-  for (uint32_t s : slots) {
-    plan.slots[plan.nslots++] = s;
-    for (uint32_t j = 0; j < pages_per_slot; j++) pages.push_back({s, j, pages_per_slot * s + j, 0, 0});
-  }
-  plan.npages = (uint32_t)pages.size();
-  plan.pages = pages.data();
-  EXPECT(engine_submit(e, &plan) == ENGINE_OK, "submit: %s", engine_last_error(e));
-  std::vector<Row> tokens;
-  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (std::chrono::steady_clock::now() < until) {
-    engine_wait(e, 100);
-    engine_event ev[32];
-    uint32_t n = 0;
-    EXPECT(engine_poll(e, ev, 32, &n) == ENGINE_OK, "poll");
-    for (uint32_t i = 0; i < n; i++) {
-      const auto &v = ev[i];
-      if (v.kind == ENGINE_EVENT_TOKEN) tokens.emplace_back(v.slot, v.value, v.token);
-      else if (v.kind == ENGINE_EVENT_STEP) return tokens;
-      else EXPECT(v.kind == ENGINE_EVENT_PROMPT, "unexpected event %u: %s", v.kind, engine_last_error(e));
-    }
-  }
-  throw std::runtime_error("plan did not finish");
 }
 
 struct Writer {
@@ -174,8 +145,8 @@ engine_ctx *prime(std::initializer_list<Writer> writers) {
     model->guesses.push_back(std::move(w.guesses));
     w.settings.max_tokens = 32;
     EXPECT(engine_admit(e, s, &w.settings, &prompt, 1) == ENGINE_OK, "admit %u", s);
-    run(e, {s}, 2);
-    run(e, {s});
+    run_plan(e, {s}, 2);
+    run_plan(e, {s});
     s++;
   }
   return e;
@@ -196,7 +167,7 @@ void unequal_windows(int32_t poison) {
   // Slot 0 is greedy. Slot 1 penalises its anchor 8, draws 9 and then penalises the newly accepted 9.
   model->target = {{{12, 1.2f}, {3, 1}}, {{poison, 1}}, {{poison, 1}}, {{poison, 1}},
                    {{8, 2}, {10, 1}, {9, 1}}, {{9, 3}, {11, 1}}};
-  auto tokens = run(e, {0, 1});
+  auto tokens = run_plan(e, {0, 1});
   EXPECT((model->inputs == std::vector<Row>{{0, 2, 2}, {0, 3, 3}, {0, 4, 4}, {0, 5, 5}, {1, 2, 8}, {1, 3, 9}}),
          "anchor and guesses differ");
   EXPECT((tokens == std::vector<Row>{{0, 3, 12}, {1, 3, 9}, {1, 4, 11}}), "wrong replacement or bonus token");
@@ -210,7 +181,7 @@ void unequal_windows(int32_t poison) {
          "mixed round counters");
 
   model->target = {{{12, 1}}, {{10, 1}}, {{9, 1}}, {{14, 1}}};
-  tokens = run(e, {0, 1});
+  tokens = run_plan(e, {0, 1});
   EXPECT((model->inputs == std::vector<Row>{{0, 3, 12}, {0, 4, 12}, {1, 4, 11}, {1, 5, 9}}),
          "next anchors or proposals depend on rejected rows");
   EXPECT((tokens == std::vector<Row>{{0, 4, 12}, {0, 5, 10}, {1, 5, 9}, {1, 6, 14}}), "wrong next tokens");
@@ -222,7 +193,7 @@ void partial_window() {
   // At position 3 the anchor 2 is penalised. The draw picks 4; greedy would take 3.
   // At position 4 the newly accepted 4 is in the penalty window, so 7 replaces the second guess.
   model->target = {{{2, 2}, {3, 1}, {4, 1}}, {{4, 3}, {7, 1}}, {{13, 1}}, {{14, 1}}};
-  auto tokens = run(e, {0});
+  auto tokens = run_plan(e, {0});
   EXPECT((model->inputs == std::vector<Row>{{0, 2, 2}, {0, 3, 4}, {0, 4, 5}, {0, 5, 6}}), "wrong proposals");
   EXPECT((tokens == std::vector<Row>{{0, 3, 4}, {0, 4, 7}}), "wrong penalised target samples");
   EXPECT((model->commits == std::vector<Run>{{0, 2, 0, 2}}), "partial commit");
@@ -235,9 +206,9 @@ void unequal_budgets() {
   engine_ctx *e = prime({{{3}}, {{9}}, {{15}}});
   model->fixed_drafts = true;
   model->target.assign(6, {{0, 1}});
-  run(e, {0, 1, 2});  // All three reject. Eight rows leave five proposals for the next round.
+  run_plan(e, {0, 1, 2});  // All three reject. Eight rows leave five proposals for the next round.
   model->target.assign(8, {{11, 1}});
-  auto tokens = run(e, {0, 1, 2});
+  auto tokens = run_plan(e, {0, 1, 2});
   std::vector<uint32_t> depths;
   for (const auto &commit : model->commits) depths.push_back(std::get<3>(commit) - 1);
   std::sort(depths.begin(), depths.end());
@@ -256,9 +227,9 @@ void lookup_wins() {
   engine_settings settings{};
   settings.max_tokens = 16;
   EXPECT(engine_admit(e, 0, &settings, prompt.data(), (uint32_t)prompt.size()) == ENGINE_OK, "lookup prompt");
-  for (size_t i = 0; i < prompt.size(); i++) run(e, {0}, i == 0 ? 8 : 0);
+  for (size_t i = 0; i < prompt.size(); i++) run_plan(e, {0}, i == 0 ? 8 : 0);
   model->target = {{{13, 1}}, {{14, 1}}, {{15, 1}}, {{8, 1}}};
-  const auto tokens = run(e, {0});
+  const auto tokens = run_plan(e, {0});
   EXPECT((model->inputs == std::vector<Row>{{0, 26, 12}, {0, 27, 13}, {0, 28, 14}, {0, 29, 15}}),
          "model proposals displaced the lookup");
   EXPECT((tokens == std::vector<Row>{{0, 27, 13}, {0, 28, 14}, {0, 29, 15}, {0, 30, 8}}), "lookup tokens");

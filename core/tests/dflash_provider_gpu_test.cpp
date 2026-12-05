@@ -28,8 +28,8 @@ int main() {
   if (path.empty()) return test::skip("model not found under FLASH_MODEL_DIR");
   Options opt;
   const char *dir = std::getenv("FLASH_DFLASH_DIR");
-  opt.mtp_dir = dir ? dir : "/models/dflash";
-  if (!is_dflash_dir(opt.mtp_dir)) return test::skip("no DFlash weights in " + opt.mtp_dir);
+  opt.draft_dir = dir ? dir : "/models/dflash";
+  if (!is_dflash_dir(opt.draft_dir)) return test::skip("no DFlash weights in " + opt.draft_dir);
   opt.max_ctx = 256;
   opt.slots = 2;
   opt.prompt_chunk = 64;
@@ -59,8 +59,8 @@ int main() {
   settings.penalty_last_n = 8;
   const std::array<DraftSampling, 2> states{{{settings, {20, 21, 60}}, {settings, {10, 30}}}};
   prepare();
-  model.draft_start(0, 0);
-  model.draft_start(1, 0);
+  model.df_start(0, 0);
+  model.df_start(1, 0);
   const auto legacy = model.df_pass(rows, 6, blocks, 2);
   const auto launches = trace(model);
   for (bool together : {false, true}) {
@@ -92,8 +92,8 @@ int main() {
   model.reset_slot(1);
   model.prompt_runs(prompts, 2);
   const StepIn tail[] = {{0, 10, 20}, {0, 11, 21}, {1, 0, 10}, {1, 1, 11}};
-  model.draft_start(0, 10);
-  model.draft_start(1, 0);
+  model.df_start(0, 10);
+  model.df_start(1, 0);
   model.df_context_prompt(tail, 2, 12);
   model.df_context_prompt(tail + 2, 2, 14);
   const DfBlock prompt_block[] = {{0, 12, 60, 4}};

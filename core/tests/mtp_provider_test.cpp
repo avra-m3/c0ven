@@ -77,6 +77,7 @@ int main() {
 
   Passes passes;
   qwen4exp::MtpDrafter provider(passes, 2, 32, 64);
+  check(!provider.proposes_from_history(), "MTP needs the final input residual for the anchor");
   auto prepare = [&](const auto &) {
     passes.residual = {2, 110, 220, 330, 5, 6};
     passes.widths.clear();

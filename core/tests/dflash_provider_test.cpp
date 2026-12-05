@@ -53,7 +53,7 @@ struct Passes : DflashPasses {
   std::array<std::array<int32_t, 32>, 3> ring{};
   std::array<uint32_t, 3> first{};
   bool short_result = false;
-  void draft_start(uint32_t slot, uint32_t pos) override { first.at(slot) = pos; }
+  void df_start(uint32_t slot, uint32_t pos) override { first.at(slot) = pos; }
 
   DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                             std::span<const DfBlock> wanted) override {
@@ -87,6 +87,7 @@ int main() {
   Passes lists;
   const uint32_t layers[] = {0, 4, 6, 11, 13};
   DflashDrafter provider(lists, 3, 32, 1024, layers);
+  check(provider.proposes_from_history(), "block must accept the anchor after prompt context");
   const auto inputs = provider.inputs();
   check(inputs.layer_mean_bf16.data() == layers && !inputs.final_residual_f32 &&
         inputs.token_embedding && inputs.output_projection, "wrong target inputs");

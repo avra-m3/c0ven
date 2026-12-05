@@ -50,9 +50,9 @@ typedef struct {
                                   turns the prompt path off */
   uint32_t checkpoints;        /* slot checkpoints held in host memory, each a slot's fixed state; 0: none */
   const char *routing_profile; /* the profile that chooses the cached experts; null: the engine's own */
-  const char *mtp_dir;         /* the draft (MTP) layer's tensors; null: no drafting */
-  uint32_t draft_max;          /* drafts per round at most, 1-7; default 3 */
-  float draft_min_p;           /* a draft is the request's sampler's pick from the draft layer's candidates; drafting
+  const char *mtp_dir;         /* drafter directory (docs/MODEL_FILES.md); null or empty: no drafting */
+  uint32_t draft_max;          /* drafts per round at most, 1-7; default: 3 for MTP, 7 for DFlash 2 */
+  float draft_min_p;           /* a draft is the request's sampler's pick from the drafter's candidates; drafting
                                   stops at one whose probability under the sampler is below this; default 0.5 */
   const char *vision_path;     /* the image encoder's file (the mmproj GGUF); null: no images. Needs the prompt path */
   uint32_t kv_pages;           /* the KV cache's pages of 4 cells, on each card, rounded up to a multiple of the cards;
