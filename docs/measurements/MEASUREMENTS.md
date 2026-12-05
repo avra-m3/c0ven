@@ -289,6 +289,7 @@ experts were not read.
 
 | Operation | Value | Measured |
 | --- | --- | --- |
+| Two B60s, 255,017 input tokens, `p_idx_cand` and `p_idx_merge` at SIMD16 → SIMD32 | First token 121.358 s (120.227–127.108) → 118.299 s (117.208–122.520), six servers per arm. Each read 82 chunks and two windows. The mean within-round saving was 3.370 s (95% interval 3.233–3.507). Both widths returned the same candidate scores, block IDs and selected cells as a CPU sort at four context lengths. | <a id="2026-12-03-xe2-prompt-indexer-width"></a>[2026-12-03](#2026-12-03-xe2-prompt-indexer-width) |
 | Chunk of 64-1,024 tokens | 650-765 ms, of which 166-484 ms is the cards waiting for the 14.45 GB of uncached experts each card stages at 19-22 GB/s | <a id="2026-10-17-prefill-timings"></a>[2026-10-17](#2026-10-17-prefill-timings) |
 | Chunk of 4,352 tokens | 1,645-1,680 ms (2,590-2,646 tokens/s) at position 0; 2,748 ms at position 239,360 | [2026-10-17](#2026-10-17-prefill-timings) |
 | One attention layer in a 4,352-token chunk | 41 ms at position 0; 132 ms at position 239,360 | [2026-10-17](#2026-10-17-prefill-timings) |
