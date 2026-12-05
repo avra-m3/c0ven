@@ -1,4 +1,4 @@
-#include "models/qwen4exp/mtp_shape.h"
+#include "models/shared/qwen-family/mtp_shape.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -9,7 +9,7 @@
 
 #include "util/json.h"
 
-namespace engine::qwen4exp {
+namespace engine::qwen_family {
 
 MtpSplit MtpShape::split(uint32_t cards) const {
   if ((cards != 1 && cards != 2) || heads % cards || kv_heads % cards || ff % cards)
@@ -22,10 +22,10 @@ MtpSplit MtpShape::split(uint32_t cards) const {
   const uint64_t matrix = (uint64_t)target.embd * f / qk * quant_block_bytes(expert_type);
   const uint64_t aligned = (matrix + 255) & ~255ull;
   return {heads / cards, kv_heads / cards, f, aligned, 2 * aligned, 3 * aligned,
-          (uint64_t)(kv_heads / cards) * (head_dim / 32) * Q8_BLOCK};
+          (uint64_t)(kv_heads / cards) * (head_dim / 32) * quant_block_bytes(QT_Q8_0)};
 }
 
-MtpShape read_mtp_shape(const std::string &dir, const Shape &target,
+MtpShape read_mtp_shape(const std::string &dir, const MtpTarget &target,
                         const std::map<std::string, GgufTensor> &tensors) {
   namespace fs = std::filesystem;
   const fs::path root(dir);
@@ -57,15 +57,13 @@ MtpShape read_mtp_shape(const std::string &dir, const Shape &target,
   s.kv_heads = rows(attn + "k_proj.weight", E * s.head_dim);
   s.experts = rows(mlp + "gate.weight", E);
   s.ff = rows(mlp + "shared_expert.gate_proj.weight", E);
-  if (!experts_built(s.experts))
-    throw std::runtime_error("the MTP router has no kernel module for " + std::to_string(s.experts) + " experts");
+  s.module = target.module(s.experts);
   if (s.hc_lr != target.hc_lr || s.head_dim != target.att_key || s.heads != target.att_h || s.kv_heads != target.att_kv)
     throw std::runtime_error("the MTP attention or hyper-connection shape differs from the target's decode kernels");
   if (s.ff != target.ff)
     throw std::runtime_error("the MTP expert width differs from the target's decode scratch");
   s.used = target.used;
-  s.att_splits = target.att_splits();
-  s.module = expert_module("qwen4exp", s.experts);
+  s.att_splits = target.att_splits;
 
   std::optional<Json> manifest;
   if (const auto file = root / "mtp-manifest.json"; fs::exists(file)) {
@@ -120,4 +118,4 @@ MtpShape read_mtp_shape(const std::string &dir, const Shape &target,
   return s;
 }
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::qwen_family

@@ -3,7 +3,7 @@
 Beside OpenAI's own fields it takes the ones llama.cpp's and vLLM's servers take: `top_k`, `min_p`,
 `repetition_penalty`, `reasoning_content` on assistant messages, and `chat_template_kwargs` (`enable_thinking`,
 `reasoning_effort`, `preserve_thinking`). OpenAI's `reasoning_effort` maps onto the nearest level the template
-accepts, and its `none` turns thinking off. A user message's `image_url` parts are read when they are `data:` URLs
+accepts; `none` and `off` turn thinking off. A user message's `image_url` parts are read when they are `data:` URLs
 (frontend/images.py), and so are its `video_url` parts (frontend/video.py), as vLLM's server names them.
 """
 
@@ -25,8 +25,8 @@ from frontend.template import Conversation, Efforts
 
 type JSONObject = dict[str, Any]
 
-EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
-"""OpenAI's levels. "none" turns thinking off; each other becomes the nearest level the template accepts."""
+THINKING_OFF = ("none", "off")
+EFFORTS = (*THINKING_OFF, "minimal", "low", "medium", "high", "xhigh")
 JSON_INSTRUCTION = "Answer with a single JSON value only, with no other text."
 
 _FINISH = {
@@ -130,19 +130,28 @@ def _messages(raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[
                     msg["reasoning_content"] = reasoning
                 calls: list[JSONObject] = []
                 for j, c in enumerate(array(m.get("tool_calls") or [], f"{what}.tool_calls")):
-                    fn = obj(obj(c, f"{what}.tool_calls[{j}]").get("function"), f"{what}.tool_calls[{j}].function")
+                    c = obj(c, f"{what}.tool_calls[{j}]")
+                    fn = obj(c.get("function"), f"{what}.tool_calls[{j}].function")
                     arguments: object = fn.get("arguments", {})
                     if isinstance(arguments, str):
                         try:
                             arguments = json.loads(arguments) if arguments.strip() else {}
                         except json.JSONDecodeError:
                             raise BadRequest(f"{what}.tool_calls[{j}]: arguments are not JSON") from None
-                    calls.append({"function": {"name": str(fn.get("name")), "arguments": obj(arguments, "arguments")}})
+                    call: JSONObject = {
+                        "function": {"name": str(fn.get("name")), "arguments": obj(arguments, "arguments")}
+                    }
+                    if isinstance(c.get("id"), str):
+                        call["id"] = c["id"]
+                    calls.append(call)
                 if calls:
                     msg["tool_calls"] = calls
                 out.append(msg)
             case "tool":
-                out.append({"role": "tool", "content": _text(m.get("content"), what)})
+                msg = {"role": "tool", "content": _text(m.get("content"), what)}
+                if isinstance(m.get("tool_call_id"), str):
+                    msg["tool_call_id"] = m["tool_call_id"]
+                out.append(msg)
             case _:
                 raise BadRequest(f"{what}: unknown role {role!r}")
     return out
@@ -172,14 +181,14 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     if effort is None and isinstance(asked, str):
         if asked not in EFFORTS:
             raise BadRequest(f"reasoning_effort {asked!r} is not one of {sorted(EFFORTS)}")
-        effort = None if asked == "none" else efforts.nearest(asked)
+        effort = None if asked in THINKING_OFF else efforts.nearest(asked)
     fmt = body.get("response_format")
     if isinstance(fmt, dict) and cast(JSONObject, fmt).get("type") in ("json_object", "json_schema"):
         messages = _with_json_instruction(messages, cast(JSONObject, fmt))
     conversation = Conversation(
         messages,
         tools or None,
-        enable_thinking=boolean(kwargs.get("enable_thinking", False if asked == "none" else None)),
+        enable_thinking=boolean(kwargs.get("enable_thinking", False if asked in THINKING_OFF else None)),
         reasoning_effort=efforts.given(effort),
         preserve_thinking=boolean(kwargs.get("preserve_thinking")),
     )

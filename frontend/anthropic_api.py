@@ -17,7 +17,7 @@ import protocol
 from frontend.body import array, boolean, obj, settings
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_base64
-from frontend.openai_api import EFFORTS
+from frontend.openai_api import EFFORTS, THINKING_OFF
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
 from frontend.template import Conversation, Efforts
 
@@ -88,7 +88,10 @@ def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[
                         body = _block_text(result, f"{what}.tool_result") if result else ""
                         if b.get("is_error"):
                             body = f"Error: {body}"
-                        out.append({"role": "tool", "content": body})
+                        msg: JSONObject = {"role": "tool", "content": body}
+                        if isinstance(b.get("tool_use_id"), str):
+                            msg["tool_call_id"] = b["tool_use_id"]
+                        out.append(msg)
                     case kind:
                         raise BadRequest(f"{what}: unsupported block {kind!r}")
             if len(items) > len(text):
@@ -96,7 +99,7 @@ def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[
             elif text:
                 out.append({"role": "user", "content": "".join(text)})
         elif role == "assistant":
-            msg: JSONObject = {"role": "assistant", "content": ""}
+            msg = {"role": "assistant", "content": ""}
             calls: list[JSONObject] = []
             for b in blocks:
                 match b.get("type"):
@@ -107,9 +110,12 @@ def _messages(system: object, raw: list[Any], images: list[bytes], videos: list[
                     case "redacted_thinking":
                         pass
                     case "tool_use":
-                        calls.append(
-                            {"function": {"name": str(b.get("name")), "arguments": obj(b.get("input", {}), "input")}}
-                        )
+                        call: JSONObject = {
+                            "function": {"name": str(b.get("name")), "arguments": obj(b.get("input", {}), "input")}
+                        }
+                        if isinstance(b.get("id"), str):
+                            call["id"] = b["id"]
+                        calls.append(call)
                     case kind:
                         raise BadRequest(f"{what}: unsupported block {kind!r}")
             if calls:
@@ -168,10 +174,10 @@ def conversation(
     effort = body.get("reasoning_effort")
     if effort is not None and str(effort) not in EFFORTS:
         raise BadRequest(f"reasoning_effort {effort!r} is not one of {sorted(EFFORTS)}")
-    if enable is None and effort == "none":
+    if enable is None and effort in THINKING_OFF:
         enable = False
     kwargs = obj(body.get("chat_template_kwargs") or {}, "chat_template_kwargs")
-    level = efforts.nearest(effort) if isinstance(effort, str) and effort != "none" else None
+    level = efforts.nearest(effort) if isinstance(effort, str) and effort not in THINKING_OFF else None
     return (
         Conversation(
             messages,

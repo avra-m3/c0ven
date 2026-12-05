@@ -14,6 +14,10 @@ add_library(engine_core STATIC
   load/gguf.cpp
   load/runs.cpp
   models/open.cpp
+  models/shared/qwen-family/dflash_drafter.cpp
+  models/shared/qwen-family/mtp_drafter.cpp
+  models/shared/qwen-family/mtp_shape.cpp
+  models/shared/qwen-family/ngram.cpp
   util/json.cpp
   util/parallel.cpp
   ze/ze.cpp)
@@ -32,8 +36,9 @@ if(ENGINE_CHECK_LISTS)
   target_compile_definitions(engine_core PRIVATE ENGINE_CHECK_LISTS)
 endif()
 
-# Each architecture adds its own sources (ADR-0061); models/open.cpp picks one by the file's general.architecture.
+# Each model adds its own sources; models/open.cpp selects by the GGUF header.
 add_subdirectory(models/qwen4exp)
+add_subdirectory(models/qwen4)
 
 # The multi-row dots copy ggml's AVX2 paths; multirow.cpp checks the CPU before using them.
 set_source_files_properties(cpu/multirow.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
