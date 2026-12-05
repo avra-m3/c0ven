@@ -1,8 +1,8 @@
 // Level 2 and 3 (docs/TESTING.md): the XMX products of kernels/gemm.cl, fp16 and bf16, against the same 16-bit
 // inputs multiplied in double precision. This also checks the register layout of the DPAS builtins that
 // kernels/include/builtins.h states. Tolerance 2e-3 of the largest |reference| (TESTING.md, "Tolerances"). The bf16
-// modules with other tiles (gemm_bf16_t4n<TN>) and the banded order must give the plain launch's bits, and the second
-// output Y2 of an fp16 product the first's.
+// modules with other tiles (gemm_bf16_t4n<TN>) and sub-group counts (gemm_bf16_t4n2s11), and the banded order must
+// give the plain launch's bits, and the second output Y2 of an fp16 product the first's.
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -94,6 +94,18 @@ int main() {
                      (s.N + 64 * tn - 1) / (64 * tn), (s.T + 31) / 32, 1, 64);
             L.synchronize();
             bool same = std::memcmp(y0.data(), dY, y0.size() * 4) == 0;
+            failures += !same;
+            std::printf("%s T %4u N %4u K %5u mode %u: %s\n", mod.c_str(), s.T, s.N, s.K, mode,
+                        same ? "same bits" : "FAIL, not gemm_bf16's bits");
+          }
+          {
+            std::fill(dY, dY + (size_t)s.T * s.N, NAN);
+            const std::string mod = "gemm_bf16_t4n2s11";
+            L.launch(lib.get(card, mod, "gemm"),
+                     {dW, s.N, s.K, s.K, dX, s.K, dT, dY, s.N, zero, mode, scale, null, zero},
+                     (s.N + 16 * 2 * 11 - 1) / (16 * 2 * 11), (s.T + 31) / 32, 1, 16 * 11);
+            L.synchronize();
+            const bool same = std::memcmp(y0.data(), dY, y0.size() * 4) == 0;
             failures += !same;
             std::printf("%s T %4u N %4u K %5u mode %u: %s\n", mod.c_str(), s.T, s.N, s.K, mode,
                         same ? "same bits" : "FAIL, not gemm_bf16's bits");
