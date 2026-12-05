@@ -61,6 +61,8 @@ class Drafter {
  public:
   virtual ~Drafter() = default;
   virtual DraftInputs inputs() const = 0;
+  // Can ingest a final row before its successor is known and later propose from the sampled anchor alone.
+  virtual bool proposes_from_history() const { return false; }
   virtual uint32_t default_tokens() const = 0;
   virtual uint32_t max_tokens() const = 0;
   void reset(DraftSequence sequence, uint32_t first_valid_position);

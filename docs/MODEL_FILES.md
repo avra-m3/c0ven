@@ -62,6 +62,9 @@ A missing drafter or encoder is not an error: the engine runs without it. The co
 holds `dflash-manifest.json` without them (so does the server's choice of `dflash/` beside the model, which does not fall back to `mtp/`), the older layout of DFlash 2 split into one file a tensor
 ([ADR-0067](adr/0067-dflash-2-loads-from-its-published-files.md)).
 
+Use drafter weights trained for the target and its token IDs. The loaders check the tensor layout and card split;
+they do not identify the target checkpoint or compare tokenizers.
+
 At each load the engine quantises the draft layer's experts from BF16, which takes tens of seconds. Set
 `ENGINE_CACHE_DIR` to a writable directory to keep the result between loads. The cache is keyed by the bytes of
 `mtp-manifest.json`, the expert type and the card split, and a file that does not match is written again
