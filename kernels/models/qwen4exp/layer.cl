@@ -1012,14 +1012,14 @@ __kernel void mtp_norm_e(__global const float *e, __global const float *g, __glo
 }
 
 // mtp_norm_h: out[r] = RMSNorm(H[src_row(r)]) * g over all 10,240 values at once (not per stream). src_row: rows of
-// H in order, or, with chain, the row in 4-bit field r of plan->pad (the draft before's own residual). Groups
+// H in order, or from the MTP pass's source map. Groups
 // (width), 256.
 __kernel void mtp_norm_h(__global const float *H, __global const float *g, uint chain, __global const StepPlan *plan,
                          __global float *out) {
   __local float red[64];
   uint r = get_group_id(0);
   ROW_OR_RETURN(r)
-  __global const float *x = H + (ulong)(chain ? (plan->pad >> (4 * r)) & 15 : r) * Q_HC_DIM;
+  __global const float *x = H + (ulong)(chain ? q_mtp_source(plan->pad, plan->pad2[0], r) : r) * Q_HC_DIM;
   float ss = 0.0f;
   for (uint i = get_local_id(0); i < Q_HC_DIM; i += get_local_size(0)) ss += x[i] * x[i];
   float rs = rsqrt(wg_sum(ss, red) / (float)Q_HC_DIM + Q_EPS);
