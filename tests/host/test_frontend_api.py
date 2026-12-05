@@ -470,6 +470,71 @@ def test_anthropic_tools_both_ways(client: TestClient, engine: FakeEngine, token
     assert "<|im_start|>tool\nsnow" in prompt
 
 
+def test_anthropic_pairs_parallel_tool_results_by_id(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
+    calls = [{"type": "tool_use", "id": key, "name": "read", "input": {"path": key + ".txt"}} for key in ("a", "b")]
+    results = [
+        {"type": "tool_result", "tool_use_id": "b", "content": "not found", "is_error": True},
+        {"type": "tool_result", "tool_use_id": "a", "content": [{"type": "text", "text": "first result"}]},
+        {"type": "text", "text": "compare them"},
+    ]
+    body = {
+        "messages": [
+            {"role": "user", "content": "read both"},
+            {"role": "assistant", "content": calls},
+            {"role": "user", "content": results},
+        ]
+    }
+    count = client.post("/v1/messages/count_tokens", json=body)
+    assert count.status_code == 200, count.text
+    r = client.post("/v1/messages", json={**body, "max_tokens": 10})
+    assert r.status_code == 200, r.text
+    (ids,) = engine.prompts
+    assert count.json() == {"input_tokens": len(ids)}
+    prompt = tokenizer.decode(ids, skip_special_tokens=False)
+    assert prompt.index("a.txt") < prompt.index("b.txt") < prompt.index("first result")
+    assert prompt.index("first result") < prompt.index("Error: not found") < prompt.index("compare them")
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize(
+    ("call_ids", "result_ids", "error"),
+    [
+        (["a"], ["b"], "no tool_use"),
+        (["a", "a"], ["a"], "duplicate tool_use"),
+        (["a"], ["a", "a"], "duplicate tool_result"),
+        (["a", "b"], ["a"], "missing tool_result"),
+        (["a"], [], "missing tool_result"),
+        (["a"], None, "expected a user message"),
+        ([""], ["a"], "tool_use.id must be"),
+        (["a"], [""], "tool_result.tool_use_id must be"),
+        (["a"], [None, "a"], "must come before other content"),
+    ],
+)
+def test_anthropic_rejects_unmatched_tool_results(
+    client: TestClient,
+    path: str,
+    call_ids: list[str],
+    result_ids: list[str | None] | None,
+    error: str,
+    *,
+    engine: FakeEngine,
+):
+    messages: list[dict[str, object]] = [
+        {"role": "user", "content": "read"},
+        {"role": "assistant", "content": [{"type": "tool_use", "name": "read", "id": key} for key in call_ids]},
+    ]
+    if result_ids is not None:
+        blocks = [
+            {"type": "text", "text": "continue"} if key is None else {"type": "tool_result", "tool_use_id": key}
+            for key in result_ids
+        ]
+        messages.append({"role": "user", "content": blocks})
+    r = client.post(path, json={"max_tokens": 10, "messages": messages})
+    assert r.status_code == 400, r.text
+    assert error in r.json()["error"]["message"]
+    assert not engine.prompts
+
+
 def test_anthropic_stream(client: TestClient, engine: FakeEngine):
     engine.output = "Plan.\n</think>\n\nDone." + CALL
     r = client.post(
