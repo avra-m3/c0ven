@@ -61,27 +61,6 @@ class FakeModel : public Model {
   void commit(uint32_t, uint32_t, uint32_t) override { In in(*this, "commit", 0); }
   void commit_runs(const CommitRun *, uint32_t) override { In in(*this, "commit", 0); }
 
-  bool drafting() const override { return false; }
-  bool dflash() const override { return false; }
-  uint32_t draft_max_default() const override { return 0; }
-  uint32_t draft_max_cap() const override { return 0; }
-  std::vector<std::vector<Candidate>> mtp_catchup(const StepIn *, uint32_t, const std::vector<uint32_t> &,
-                                                  const uint32_t *) override {
-    return {};
-  }
-  std::vector<Candidate> mtp_draft(uint32_t, uint32_t, int32_t, uint32_t) override { return {}; }
-  std::vector<std::vector<Candidate>> mtp_drafts(const StepIn *, uint32_t, const uint32_t *) override { return {}; }
-  std::vector<std::vector<Candidate>> mtp_catchup_prompt(const StepIn *, uint32_t, uint32_t,
-                                                         const std::vector<uint32_t> &) override {
-    return {};
-  }
-  std::vector<std::vector<std::vector<Candidate>>> df_pass(const StepIn *, uint32_t, const DraftBlock *,
-                                                           uint32_t) override {
-    return {};
-  }
-  void df_context_prompt(const StepIn *, uint32_t, uint32_t) override {}
-  void draft_start(uint32_t, uint32_t) override {}
-
   std::vector<std::vector<Candidate>> prompt_runs(const PromptRun *, uint32_t, const int32_t *, uint32_t) override {
     throw std::logic_error("no prompt path");
   }

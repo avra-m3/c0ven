@@ -53,7 +53,7 @@ struct Passes : DflashPasses {
   std::array<std::array<int32_t, 32>, 3> ring{};
   std::array<uint32_t, 3> first{};
   bool short_result = false;
-  void draft_start(uint32_t slot, uint32_t pos) override { first.at(slot) = pos; }
+  void df_start(uint32_t slot, uint32_t pos) override { first.at(slot) = pos; }
 
   DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                             std::span<const DfBlock> wanted) override {
