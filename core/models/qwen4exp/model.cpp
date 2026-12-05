@@ -136,8 +136,8 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   }
   if (!opt_.routing_profile) opt_.routing_profile = ENGINE_QWEN4EXP_ROUTING_PROFILE;
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
-  const bool dflash = !opt_.mtp_dir.empty() && is_dflash_dir(opt_.mtp_dir);
-  if (!opt_.mtp_dir.empty() && !dflash) mtp_shape_ = read_mtp_shape(opt_.mtp_dir, shape_, gguf_.tensors());
+  const bool dflash = !opt_.draft_dir.empty() && is_dflash_dir(opt_.draft_dir);
+  if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = read_mtp_shape(opt_.draft_dir, shape_, gguf_.tensors());
   rt_ = std::make_unique<ze::Runtime>(1);
   if (opt_.max_cards > kMaxCards) throw std::runtime_error(too_many_cards_error(opt_.max_cards));
   if (opt_.max_cards == kMaxCards && rt_->ncards() > kMaxCards)
@@ -265,6 +265,11 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   }
   use_.assign((size_t)shape_.layers * shape_.experts, 0.0f);
   load_cards(true);
+  if (df_on_)
+    drafter_ = std::make_unique<DflashDrafter>(static_cast<DflashPasses &>(*this), opt_.slots, opt_.max_ctx,
+                                               shape_.vocab, dfc_.targets);
+  else if (mtp_shape_)
+    drafter_ = std::make_unique<MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots, opt_.max_ctx, shape_.vocab);
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 

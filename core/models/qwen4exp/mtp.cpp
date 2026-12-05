@@ -112,7 +112,7 @@ static std::vector<uint16_t> mtp_tensor(const std::string &dir, const std::strin
 }
 
 void Model::load_mtp(Card &card) {
-  const std::string dir = opt_.mtp_dir;
+  const std::string dir = opt_.draft_dir;
   const auto &s = *mtp_shape_;
   const auto &split = mtp_split_;
   card.mtp = std::make_unique<MtpCard>();
@@ -302,6 +302,8 @@ void Model::load_mtp(Card &card) {
   M.hn = fbuf(s.hc_dim());
   M.hs = fbuf(s.hc_dim());
   M.first = upload<uint32_t>(card, nullptr, opt_.slots * 4);
+  M.first_host.assign(opt_.slots, 0);
+  card.up->copy(M.first, M.first_host.data(), opt_.slots * 4);  // ordered before the counts upload below
   M.plan = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
   M.rest = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
   {
@@ -312,7 +314,7 @@ void Model::load_mtp(Card &card) {
 }
 
 // One MTP pass of W rows: catch-up (hidden from the main model's final residuals of the last decode step, card.R row
-// pad's 4-bit field r for row r) or, with chain, one draft step (hidden from that row of the MTP's own residual R before
+// from the source map) or, with chain, one draft step (hidden from that row of the MTP's own residual R before
 // it). Every row writes its cell; the plan's first Wr rows (mrest_) then run the rest of the layer and the head. Wr 0
 // writes cells only. Each row's cell is written before any row attends, so the rows may come in any order.
 void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
@@ -440,7 +442,7 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
 
 // rows[0, nkeep) run the whole layer; src_rows: row r's hidden input, the 4-bit field r.
 std::vector<std::vector<Candidate>> Model::run_mtp(const StepIn *rows, uint32_t n, uint32_t nkeep, bool chain,
-                                                   uint32_t src_rows) {
+                                                   uint64_t src_rows) {
   if (!mtp_shape_) throw std::runtime_error("the draft layer is not loaded");
   uint32_t W = 1, Wr = nkeep ? 1 : 0;
   while (W < n) W *= 2;
@@ -449,7 +451,8 @@ std::vector<std::vector<Candidate>> Model::run_mtp(const StepIn *rows, uint32_t 
   mplan_->nrows = n;
   mplan_->step++;
   mplan_->window = 0;
-  mplan_->pad = src_rows;
+  mplan_->pad = (uint32_t)src_rows;
+  mplan_->pad2[0] = (uint32_t)(src_rows >> 32);
   const GgufTensor &te = gguf_.tensor("token_embd.weight");
   auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
   const uint32_t E = mtp_shape_->target.embd;  // a local: the plan's writes below may alias a member
@@ -499,12 +502,12 @@ std::vector<std::vector<Candidate>> Model::catchup(const StepIn *rows, uint32_t 
   for (uint32_t r = 0; r < n; r++)
     if (!kept[r]) order.push_back(r);
   std::vector<StepIn> ro(n);
-  uint32_t src = 0;
+  uint64_t src = 0;
   for (uint32_t r = 0; r < n; r++) {
     ro[r] = rows[order[r]];
     const uint32_t f = from ? from[order[r]] : order[r];
     if (f >= STEP_MAX_ROWS) throw std::runtime_error("a catch-up row reads a row past the last step");
-    src |= f << (4 * r);
+    src |= q_mtp_pack_row(r, f);
   }
   auto out = run_mtp(ro.data(), n, (uint32_t)keep.size(), false, src);
   out.resize(keep.size());
@@ -518,12 +521,35 @@ std::vector<std::vector<Candidate>> Model::mtp_catchup(const StepIn *rows, uint3
   return catchup(rows, n, keep, from);
 }
 
-std::vector<std::vector<Candidate>> Model::mtp_catchup_prompt(const StepIn *rows, uint32_t n, uint32_t end,
-                                                              const std::vector<uint32_t> &keep) {
-  // The hidden inputs are the prompt path's final residuals of the last chunk's n rows before row end.
-  if (n == 0 || n > STEP_MAX_RUN || n > end) throw std::runtime_error("a prompt catch-up takes 1 to STEP_MAX_RUN rows");
-  for (auto &card : cards_)
-    card->up->copy(card->R, card->pc->R + (size_t)(end - n) * shape_.hc_dim(), (size_t)n * shape_.hc_dim() * 4);
+std::vector<std::vector<Candidate>> Model::mtp_target_rows(RowSource source, const StepIn *rows, uint32_t n,
+                                                          const std::vector<uint32_t> &keep, const uint32_t *from) {
+  if (!n || n > STEP_MAX_ROWS) throw std::invalid_argument("invalid MTP catch-up width");
+  if (source == RowSource::decode) {
+    for (uint32_t r = 0; r < n; r++) {
+      if (from[r] >= plan_->nrows || plan_->rows[from[r]].slot != rows[r].slot ||
+          plan_->rows[from[r]].pos != rows[r].pos)
+        throw std::invalid_argument("MTP row does not match the last decode pass");
+    }
+    return mtp_catchup(rows, n, keep, from);
+  }
+  if (!pplan_) throw std::invalid_argument("no MTP prompt residuals");
+  for (uint32_t r = 0; r < n; r++) {
+    bool found = false;
+    for (uint32_t i = 1; i <= PROMPT_MAX_RUNS; i++) {
+      const auto &p = pplan_[i];
+      if (p.slot == rows[r].slot && from[r] >= p.row0 && from[r] - p.row0 < p.n &&
+          rows[r].pos == p.pos0 + (from[r] - p.row0)) found = true;
+    }
+    if (!found) throw std::invalid_argument("MTP row does not match the last prompt pass");
+  }
+  const size_t H = shape_.hc_dim();
+  for (uint32_t r = 0; r < n;) {
+    uint32_t end = r + 1;
+    while (end < n && from[end] == from[end - 1] + 1) end++;
+    for (auto &card : cards_)
+      card->up->copy(card->R + r * H, card->pc->R + from[r] * H, (end - r) * H * sizeof(float));
+    r = end;
+  }
   for (auto &card : cards_) card->up->synchronize();
   return catchup(rows, n, keep, nullptr);
 }
@@ -535,12 +561,12 @@ std::vector<Candidate> Model::mtp_draft(uint32_t slot, uint32_t pos, int32_t tok
 
 std::vector<std::vector<Candidate>> Model::mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *src_rows) {
   if (n == 0 || n > STEP_MAX_ROWS) throw std::runtime_error("a draft pass takes 1 to STEP_MAX_ROWS rows");
-  uint32_t src = 0;
+  uint64_t src = 0;
   for (uint32_t r = 0; r < n; r++) {
     if (src_rows[r] >= STEP_MAX_ROWS) throw std::runtime_error("a draft's source row is past the last pass");
     for (uint32_t q = 0; q < r; q++)
       if (rows[q].slot == rows[r].slot) throw std::runtime_error("a draft pass takes one row a sequence");
-    src |= src_rows[r] << (4 * r);
+    src |= q_mtp_pack_row(r, src_rows[r]);
   }
   return run_mtp(rows, n, n, true, src);
 }
@@ -548,8 +574,11 @@ std::vector<std::vector<Candidate>> Model::mtp_drafts(const StepIn *rows, uint32
 void Model::mtp_start(uint32_t slot, uint32_t first) {
   if (!mtp_shape_) return;
   for (auto &card : cards_) {
-    card->up->copy(card->mtp->first + slot, &first, 4);
+    auto &m = *card->mtp;
+    if (m.first_host.at(slot) == first) continue;
+    card->up->copy(m.first + slot, &first, 4);
     card->up->synchronize();
+    m.first_host[slot] = first;
   }
 }
 

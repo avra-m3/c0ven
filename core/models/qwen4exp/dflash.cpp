@@ -148,7 +148,7 @@ void Model::init_dflash() {
   if (shape_.embd != DF_EMBD)
     throw std::runtime_error("DFlash 2 reads hidden states of " + std::to_string(DF_EMBD) +
                              " values; the model's are " + std::to_string(shape_.embd));
-  dfc_ = read_df_config(opt_.mtp_dir);
+  dfc_ = read_df_config(opt_.draft_dir);
   for (uint32_t k = 0; k < DF_LAYERS; k++)
     if (dfc_.targets[k] >= shape_.layers || (k && dfc_.targets[k] <= dfc_.targets[k - 1]))
       throw std::runtime_error("DFlash 2 reads layer " + std::to_string(dfc_.targets[k]) + "; the model has " +
@@ -174,7 +174,7 @@ void Model::init_dflash() {
 }
 
 void Model::load_dflash(Card &card) {
-  const std::string dir = opt_.mtp_dir;
+  const std::string dir = opt_.draft_dir;
   card.df = std::make_unique<DfCard>();
   DfCard &D = *card.df;
   const uint32_t c = card.c, C = ncards_, E = DF_EMBD;
@@ -372,10 +372,34 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   D.block_lists[key] = std::move(list);
 }
 
-std::vector<std::vector<std::vector<Candidate>>> Model::df_pass(const StepIn *ctx, uint32_t nctx,
-                                                                const DraftBlock *blocks, uint32_t nblocks) {
+DfCandidates Model::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blocks, uint32_t nblocks) {
   if (!df_on_) throw std::runtime_error("DFlash 2 is not loaded");
   if (nctx > STEP_MAX_ROWS) throw std::runtime_error("a context pass takes at most STEP_MAX_ROWS rows");
+  dfcplan_->nrows = nctx;
+  for (uint32_t r = 0; r < nctx; r++) {
+    if (ctx[r].slot >= opt_.slots) throw std::runtime_error("slot out of range");
+    dfcplan_->rows[r] = {ctx[r].slot, ctx[r].pos, 0, 0, 0, DRAFT_NO_HEAD, {0, 0}};
+  }
+  return df_submit(blocks, nblocks);
+}
+
+DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
+                                 std::span<const DfBlock> blocks) {
+  std::array<DfUpload, PROMPT_MAX_RUNS> uploads;
+  const uint32_t n = df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, uploads);
+  for (uint32_t i = 0; i < n; i++) {
+    const auto [src, dst, count] = uploads[i];
+    for (auto &card : cards_)
+      card->up->copy(card->df->feat + (size_t)dst * DF_FEAT, pfeat_ + (size_t)src * DF_FEAT,
+                     (size_t)count * DF_FEAT * 2);
+  }
+  if (n)
+    for (auto &card : cards_) card->up->synchronize();
+  return df_submit(blocks.data(), (uint32_t)blocks.size());
+}
+
+DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
+  const uint32_t nctx = dfcplan_->nrows;
   uint32_t nb = 0;
   for (uint32_t b = 0; b < nblocks; b++) {
     if (blocks[b].n == 0 || blocks[b].slot >= opt_.slots) throw std::runtime_error("a block is empty or past the slots");
@@ -390,19 +414,12 @@ std::vector<std::vector<std::vector<Candidate>>> Model::df_pass(const StepIn *ct
     while (W < n) W *= 2;
     return W;
   };
-  if (nctx) {
-    dfcplan_->nrows = nctx;
-    for (uint32_t r = 0; r < nctx; r++) {
-      if (ctx[r].slot >= opt_.slots) throw std::runtime_error("slot out of range");
-      dfcplan_->rows[r] = {ctx[r].slot, ctx[r].pos, 0, 0, 0, DRAFT_NO_HEAD, {0, 0}};
-    }
-  }
   if (nb) {
     const GgufTensor &te = gguf_.tensor("token_embd.weight");
     auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
     uint32_t r = 0, h = 0;
     for (uint32_t b = 0; b < nblocks; b++) {
-      const DraftBlock &bk = blocks[b];
+      const DfBlock &bk = blocks[b];
       for (uint32_t j = 0; j < bk.n; j++, r++) {
         const uint32_t pos = bk.pos + j;
         uint32_t lo = std::max(dffirst_[bk.slot], pos + 1 > DF_WINDOW ? pos + 1 - DF_WINDOW : 0u);
@@ -418,18 +435,15 @@ std::vector<std::vector<std::vector<Candidate>>> Model::df_pass(const StepIn *ct
   for (uint32_t i = 0; i < devents_->size(); i++) ZE_CHECK(zeEventHostReset((*devents_)[i]));
   if (!nctx)
     for (uint32_t c = 0; c < ncards_; c++) ZE_CHECK(zeEventHostSignal((*devents_)[2 * DF_LAYERS * ncards_ + c]));
-  for (uint32_t c = ncards_; c-- > 0;) {
-    DfCard &D = *cards_[c]->df;
-    if (nctx) D.ctx_lists.at(width(nctx))->execute();
-    if (nb) D.block_lists.at(D.last = df_key(width(nb), width(std::max(nb - nblocks, 1u))))->execute();
-  }
-  for (uint32_t c = 0; c < ncards_; c++) {
-    DfCard &D = *cards_[c]->df;
-    if (nb)
-      D.block_lists.at(D.last)->synchronize();
-    else if (nctx)
-      D.ctx_lists.at(width(nctx))->synchronize();
-  }
+  const uint32_t ctx_width = width(nctx);
+  const uint32_t block_key = nb ? df_key(width(nb), width(std::max(nb - nblocks, 1u))) : 0;
+  const auto ctx_list = [&](uint32_t c) -> ze::List & { return *cards_[c]->df->ctx_lists.at(ctx_width); };
+  const auto block_list = [&](uint32_t c) -> ze::List & {
+    DfCard &d = *cards_[c]->df;
+    d.last = block_key;
+    return *d.block_lists.at(d.last);
+  };
+  df_execute(ncards_, nctx, nb, ctx_list, block_list);
   std::vector<std::vector<std::vector<Candidate>>> out(nblocks);
   uint32_t r = 0;  // the head's rows
   for (uint32_t b = 0; b < nblocks; b++) {
@@ -472,13 +486,9 @@ void Model::df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) {
   throw std::runtime_error("no prompt run ends at that row");
 }
 
-void Model::draft_start(uint32_t slot, uint32_t first) {
-  if (df_on_) {
-    if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
-    dffirst_[slot] = first;
-    return;
-  }
-  mtp_start(slot, first);
+void Model::df_start(uint32_t slot, uint32_t first) {
+  if (!df_on_ || slot >= opt_.slots) throw std::runtime_error("no such DFlash 2 slot");
+  dffirst_[slot] = first;
 }
 
 std::vector<TraceRow> Model::df_trace(uint32_t c) const {
