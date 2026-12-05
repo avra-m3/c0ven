@@ -39,6 +39,7 @@ engine_test(ze_helpers_test SOURCES ze_helpers_test.cpp)
 engine_test(split_decode_test SOURCES split_decode_test.cpp)
 # The C ABI's code itself, on a model of the test's own (api/open_engine.h).
 engine_test(engine_thread_test SOURCES engine_thread_test.cpp ${CMAKE_SOURCE_DIR}/core/api/engine_api.cpp)
+engine_test(draft_round_test SOURCES draft_round_test.cpp ${CMAKE_SOURCE_DIR}/core/api/engine_api.cpp)
 engine_test(ze_smoke_test GPU SOURCES ze_smoke_test.cpp)
 engine_test(matvec_test GPU SOURCES matvec_test.cpp)
 engine_test(moe_test GPU SOURCES moe_test.cpp)
