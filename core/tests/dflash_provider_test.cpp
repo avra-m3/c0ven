@@ -87,6 +87,7 @@ int main() {
   Passes lists;
   const uint32_t layers[] = {0, 4, 6, 11, 13};
   DflashDrafter provider(lists, 3, 32, 1024, layers);
+  check(provider.proposes_from_history(), "block must accept the anchor after prompt context");
   const auto inputs = provider.inputs();
   check(inputs.layer_mean_bf16.data() == layers && !inputs.final_residual_f32 &&
         inputs.token_embedding && inputs.output_projection, "wrong target inputs");

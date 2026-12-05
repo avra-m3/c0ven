@@ -302,6 +302,8 @@ void Model::load_mtp(Card &card) {
   M.hn = fbuf(s.hc_dim());
   M.hs = fbuf(s.hc_dim());
   M.first = upload<uint32_t>(card, nullptr, opt_.slots * 4);
+  M.first_host.assign(opt_.slots, 0);
+  card.up->copy(M.first, M.first_host.data(), opt_.slots * 4);  // ordered before the counts upload below
   M.plan = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
   M.rest = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
   {
@@ -582,8 +584,11 @@ std::vector<std::vector<Candidate>> Model::mtp_drafts(const StepIn *rows, uint32
 void Model::mtp_start(uint32_t slot, uint32_t first) {
   if (!mtp_shape_) return;
   for (auto &card : cards_) {
-    card->up->copy(card->mtp->first + slot, &first, 4);
+    auto &m = *card->mtp;
+    if (m.first_host.at(slot) == first) continue;
+    card->up->copy(m.first + slot, &first, 4);
     card->up->synchronize();
+    m.first_host[slot] = first;
   }
 }
 

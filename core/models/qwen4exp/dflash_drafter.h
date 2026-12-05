@@ -50,6 +50,7 @@ class DflashDrafter final : public Drafter {
                 std::span<const uint32_t> layers)
       : Drafter(slots, max_ctx, vocab), passes_(passes), layers_(layers) {}
   DraftInputs inputs() const override { return {false, true, true, layers_}; }
+  bool proposes_from_history() const override { return true; }
   uint32_t default_tokens() const override { return STEP_MAX_RUN - 1; }
   uint32_t max_tokens() const override { return STEP_MAX_RUN - 1; }
 
