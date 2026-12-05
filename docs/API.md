@@ -14,6 +14,9 @@ The server speaks the OpenAI and Anthropic APIs, with streaming, on the address 
 | `GET /metrics` | Engine and front end counters, as JSON: requests, the core's steps, misses, drafts and swaps, and the ratios read from them |
 | `POST /admin/wake`, `/admin/sleep`, `/admin/lease` | On `--admin-port` only: load the model, give the cards back, and hold it awake ([Share the cards](guides/share-the-cards.md)) |
 
+The Anthropic endpoints take system instructions in the top-level `system` field. A `system` entry in `messages`
+gets a 400 response that lets Claude Code retry with the reminder in user content.
+
 ## Images and video
 
 Images and videos are read from `data:` URLs or base64 only, never fetched from a URL: `image_url` and `video_url`
