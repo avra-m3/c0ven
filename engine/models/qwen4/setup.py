@@ -58,6 +58,8 @@ def open_config(
         min_context=64,
         context_multiple=4,
         max_slots=MAX_STEP_SLOTS,
+        host_kv_only_if_streamed=True,
+        draft_kv_host=0,  # MTP and DFlash keep their draft KV on the cards.
     )
     mp = plan(memory, options)
     return open_from_plan(

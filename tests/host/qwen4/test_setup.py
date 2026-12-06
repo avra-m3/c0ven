@@ -65,6 +65,19 @@ def test_checkpoint_copies_ple_history_from_each_card(cards: int):
     assert plan.checkpoint_bytes == 2 * (65_863_680 + cards * 294_912)
 
 
+def test_resident_qwen4_pool_without_a_drafter_fits_the_host():
+    options = plan_options(cards=2, context=4096, checkpoints=0, ram_max=int(3.05 * 2**30))
+    _, plan = setup.open_config(None, options)
+    assert plan.streamed_kv_bytes == 0
+
+
+def test_qwen4_streamed_pool_backs_every_card_aligned_page(tmp_path: Path):
+    (tmp_path / "mtp-manifest.json").symlink_to(COMMITTED / "mtp-Qwen4-35B-A3B.json")
+    options = plan_options(cards=2, context=32_768, kv_tokens=32_769)
+    _, plan = setup.open_config(None, options, draft=tmp_path)
+    assert plan.streamed_kv_bytes == 8194 * 4 * 10_880
+
+
 @pytest.mark.parametrize(("cards", "plain", "mtp"), [(1, 3.56, 4.62), (2, 2.88, 3.41)])
 def test_first_load_matches_the_core_fit(tmp_path: Path, cards: int, plain: float, mtp: float):
     (tmp_path / "mtp-manifest.json").symlink_to(COMMITTED / "mtp-Qwen4-35B-A3B.json")
