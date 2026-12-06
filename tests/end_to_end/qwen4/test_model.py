@@ -5,14 +5,16 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from starlette.testclient import TestClient
 
+from frontend import anthropic_api, openai_api
 from frontend.app import create_app
-from frontend.generate import Request, render
+from frontend.generate import Prompt, Request, render
 from frontend.model import Model, load
-from frontend.template import ChatTemplate, Conversation
+from frontend.template import ChatTemplate, Conversation, TemplateFailed
 from frontend.tokenizer import encode, think_end_control
 from tests.helpers import FakeEngine
 
@@ -63,6 +65,82 @@ def test_generation_refuses_plain_segmented_prompt(qwen4: Model, monkeypatch: py
     monkeypatch.setattr(qwen4.template, "render", flatten)
     with pytest.raises(RuntimeError, match="lost its prompt segments"):
         render(qwen4, Request(Conversation([{"role": "user", "content": "hi"}]), qwen4.defaults))
+
+
+LITERAL = "tag <think> here"
+
+
+def assert_ordinary_tag(prompt: Prompt):
+    assert LITERAL in prompt.text
+    assert prompt.ids.count(248068) == prompt.text.count("<think>") - 1
+    assert any(prompt.ids[i : i + 3] == [361, 26003, 29] for i in range(len(prompt.ids)))
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        *[{"role": r, "content": LITERAL} for r in ("system", "developer", "assistant", "tool")],
+        {"role": "assistant", "reasoning_content": LITERAL},
+        {"role": "assistant", "reasoning": LITERAL},
+        *[
+            {"role": "assistant", "tool_calls": [{"function": {"name": name, "arguments": args}}]}
+            for name, args in ((LITERAL, {}), ("fn", {LITERAL: "value"}), ("fn", {"key": LITERAL}))
+        ],
+    ],
+    ids=["system", "developer", "assistant", "tool-result", "reasoning-content", "reasoning", "name", "key", "value"],
+)
+def test_literal_in_message_field(qwen4: Model, message: dict[str, Any]):
+    assert_ordinary_tag(render(qwen4, Request(Conversation([message]), qwen4.defaults)))
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"tools": [{"type": "function", "function": {"name": LITERAL}}]},
+        {"tools": [{"type": "function", "function": {"name": "fn", "parameters": {"description": LITERAL}}}]},
+        {"response_format": {"type": "json_schema", "json_schema": {"schema": {"description": LITERAL}}}},
+    ],
+    ids=["schema-name", "schema-parameters", "response-schema"],
+)
+def test_literal_in_request_schema(qwen4: Model, fields: dict[str, Any]):
+    body = {"messages": [{"role": "user", "content": "hi"}], **fields}
+    request, _ = openai_api.parse(body, qwen4.defaults, qwen4.template.efforts)
+    assert_ordinary_tag(render(qwen4, request))
+
+
+def test_literal_in_deferred_tool_reference(qwen4: Model):
+    use: dict[str, Any] = {"type": "tool_use", "name": "search", "id": "1", "input": {}}
+    result = {"type": "tool_result", "tool_use_id": "1", "content": [{"type": "tool_reference", "tool_name": LITERAL}]}
+    body = {
+        "tools": [{"name": "search"}, {"name": LITERAL, "defer_loading": True}],
+        "messages": [{"role": "assistant", "content": [use]}, {"role": "user", "content": [result]}],
+    }
+    conv, _ = anthropic_api.conversation(body, qwen4.template.efforts)
+    assert_ordinary_tag(render(qwen4, Request(conv, qwen4.defaults)))
+
+
+def test_identifiers_and_media_metadata_are_not_rendered(qwen4: Model):
+    call: dict[str, Any] = {"id": LITERAL, "function": {"name": "lookup", "arguments": {}}}
+    media = [{"type": kind, "url": LITERAL} for kind in ("image", "video", "audio")]
+    conv = Conversation(
+        [
+            {"role": "assistant", "name": LITERAL, "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": LITERAL, "content": media},
+        ]
+    )
+    text = qwen4.template.render(conv)
+    assert LITERAL not in text
+    ids = encode(qwen4.tokenizer, text)
+    for pad in ("<|image_pad|>", "<|video_pad|>", "<|audio_pad|>"):
+        assert qwen4.tokenizer.token_to_id(pad) in ids
+
+
+@pytest.mark.parametrize("literal", ["<think>", "\0"], ids=["tag", "nul"])
+def test_role_and_effort_reject_arbitrary_text(qwen4: Model, literal: str):
+    with pytest.raises(TemplateFailed, match="Unexpected message role"):
+        qwen4.template.render(Conversation([{"role": literal}]))
+    with pytest.raises(TemplateFailed, match="Unexpected reasoning effort"):
+        qwen4.template.render(Conversation([{"role": "user", "content": "hi"}], reasoning_effort=literal))
 
 
 def test_literal_think_in_user_text_is_ordinary(qwen4: Model):
