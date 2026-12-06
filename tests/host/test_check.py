@@ -5,18 +5,22 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from tools.check import (
     QUICK,
+    Client,
     Run,
     against_a,
     apart,
+    draft_acceptance,
     drift,
     far_apart,
     gain,
     past_stored,
     quick_stop,
     reference_body,
+    run_scenario,
     slower,
 )
 
@@ -129,3 +133,22 @@ def test_past_stored_allows_the_scenario_spread_for_drift():
         run("B", {"short": 6.38, "four": 12.0, "mixed": 16.9}),
     ]
     assert past_stored(stored, slow) == ["short"]
+
+
+def test_draft_acceptance_uses_only_this_scenarios_verified_tokens():
+    before = {"layer_drafts": 100, "layer_accepted": 70, "lookup_drafts": 9, "lookup_accepted": 6}
+    after = before | {"layer_drafts": 104, "layer_accepted": 71}
+    snapshots = iter([(200, {"core": before}), (200, {"core": after})])
+    rows: list[dict[str, Any]] = []
+    client = Client(0, run("B", {}), rows.append)
+    with patch.object(client, "get", side_effect=snapshots) as get, patch.object(client, "send") as send:
+        run_scenario("short", client, {"gpqa-1": {"messages": [{"content": "hello"}]}}, ROOT)
+    assert get.call_count == 2
+    send.assert_called_once()
+    assert rows[0]["scenario"] == "short"
+    assert rows[0]["draft_acceptance"] == {
+        "layer": {"verified": 4, "accepted": 1, "rate": 0.25},
+        "lookup": {"verified": 0, "accepted": 0, "rate": None},
+    }
+    assert draft_acceptance(after, before) is None
+    assert draft_acceptance({}, after) is None

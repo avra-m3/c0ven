@@ -240,6 +240,19 @@ class Client:
         except ValueError:
             return r.status, None
 
+    def draft_counts(self) -> dict[str, int]:
+        """The cumulative verified and accepted counts from /metrics, or an empty mapping if unavailable."""
+        try:
+            status, body = self.get("/metrics", 5)
+            if status != 200:
+                return {}
+            counts = {
+                k: body["core"][k] for k in ("layer_drafts", "layer_accepted", "lookup_drafts", "lookup_accepted")
+            }
+            return counts if all(type(v) is int and v >= 0 for v in counts.values()) else {}
+        except OSError, http.client.HTTPException, KeyError, TypeError:
+            return {}
+
     def send(self, scenario: str, mode: str, pid: str, body: Body, first: threading.Event | None = None) -> Rec:
         """One greedy streamed request. `first` is set at its first token, or when it ends without one."""
         body = body | {"temperature": 0, "stream": True, "stream_options": {"include_usage": True}}
@@ -358,10 +371,25 @@ class Client:
         return [*out, last]
 
 
+def draft_acceptance(before: dict[str, int], after: dict[str, int]) -> Rec | None:
+    """Per-source verified and accepted tokens between snapshots, or None if counters are missing or reset."""
+    out: Rec = {}
+    for source in ("layer", "lookup"):
+        keys = (f"{source}_drafts", f"{source}_accepted")
+        if not all(k in before and k in after for k in keys):
+            return None
+        drafts, accepted = (after[k] - before[k] for k in keys)
+        if not 0 <= accepted <= drafts:
+            return None
+        out[source] = {"verified": drafts, "accepted": accepted, "rate": accepted / drafts if drafts else None}
+    return out
+
+
 def run_scenario(name: str, client: Client, messages: dict[str, Rec], ref_dir: Path) -> None:
     def ref(pid: str, tag: str = name, max_tokens: int = 512) -> tuple[str, Body]:
         return pid, reference_body(messages, pid, tag, max_tokens)
 
+    before = client.draft_counts()
     if name == "short":
         client.send(name, "alone", *ref("gpqa-1", max_tokens=SHORT_TOKENS))
     elif name == "four":
@@ -391,6 +419,15 @@ def run_scenario(name: str, client: Client, messages: dict[str, Rec], ref_dir: P
                 client.write({"note": "same-tokens", "id": pid, "text": shas})
     else:
         raise ValueError(f"unknown scenario {name}")
+    client.write(
+        {
+            "run": client.run.n,
+            "arm": client.run.arm,
+            "config": client.run.config,
+            "scenario": name,
+            "draft_acceptance": draft_acceptance(before, client.draft_counts()),
+        }
+    )
 
 
 # Processes and the host.
