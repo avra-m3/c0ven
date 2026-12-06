@@ -1,13 +1,14 @@
 """The fetcher installs the flat manifest only after checking all the BF16 files."""
 
 import hashlib
+import http.client
 import io
 import json
 import math
 import multiprocessing
 import os
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -97,7 +98,7 @@ def test_bounds_an_overlong_response(tmp_path: Path, monkeypatch: pytest.MonkeyP
     dest = tmp_path / "mtp"
 
     @contextmanager
-    def get(_: urllib.request.Request, *, timeout: int) -> Iterator[Reply]:
+    def get(_: urllib.request.Request, *, timeout: int) -> Generator[Reply]:
         with Reply(206, "bytes 12-15/80", DATA + b"extra") as reply:
             try:
                 yield reply
@@ -108,6 +109,27 @@ def test_bounds_an_overlong_response(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(urllib.request, "urlopen", get)
     with pytest.raises(ValueError, match="pinned"):
         mtp_fetch.install("https://test", manifest, dest)
+    assert list(dest.iterdir()) == []
+
+
+def test_cli_reports_incomplete_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: Path, capsys: pytest.CaptureFixture[str]
+):
+    class BrokenReply(Reply):
+        def read(self, size: int | None = -1) -> bytes:
+            raise http.client.IncompleteRead(DATA[:1], len(DATA) - 1)
+
+    def get(_: urllib.request.Request, *, timeout: int) -> Reply:
+        return BrokenReply(206, "bytes 12-15/80", b"")
+
+    monkeypatch.setattr(urllib.request, "urlopen", get)
+    source, _ = mtp_fetch.MODELS["qwen4"]
+    monkeypatch.setitem(mtp_fetch.MODELS, "qwen4", (source, str(manifest)))
+    dest = tmp_path / "mtp"
+    with pytest.raises(SystemExit) as exc:
+        mtp_fetch.main(["qwen4", "--dir", str(dest)])
+    assert exc.value.code == 1
+    assert capsys.readouterr().err.splitlines() == ["s.safetensors: incomplete read for bytes 12-15"]
     assert list(dest.iterdir()) == []
 
 
