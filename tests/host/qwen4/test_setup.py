@@ -59,6 +59,12 @@ def test_qwen4_plan_counts_only_the_backbone(cards: int):
     assert plan.draft_per_card == 0
 
 
+@pytest.mark.parametrize("cards", [1, 2])
+def test_checkpoint_copies_ple_history_from_each_card(cards: int):
+    _, plan = setup.open_config(None, plan_options(cards=cards, context=4096, checkpoints=2))
+    assert plan.checkpoint_bytes == 2 * (65_863_680 + cards * 294_912)
+
+
 @pytest.mark.parametrize(("cards", "plain", "mtp"), [(1, 3.56, 4.62), (2, 2.88, 3.41)])
 def test_first_load_matches_the_core_fit(tmp_path: Path, cards: int, plain: float, mtp: float):
     (tmp_path / "mtp-manifest.json").symlink_to(COMMITTED / "mtp-Qwen4-35B-A3B.json")

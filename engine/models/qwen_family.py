@@ -167,10 +167,13 @@ def model_memory(
     shapes: dict[str, tuple[int, ...]],
     split_of: Callable[[str], SplitKind],
     working: Mapping[int, int],
+    *,
+    replicate_ple_history: bool = False,
 ) -> ModelMemory:
     """Bytes per card for `table` on one or two cards. `shapes` describes the drafter (empty for none);
     `split_of` returns each tensor's placement. `working` maps card count to fixed working bytes per card, excluding the
-    reserve. Raise ValueError for an unsupported card count."""
+    reserve. With `replicate_ple_history`, each card reserves and checkpoints a full PLE history.
+    Raise ValueError for an unsupported card count."""
     if cards not in (1, 2):
         raise ValueError(f"the engine runs on one or two cards, not {cards}")
     expert_total = table.bytes_of(Category.EXPERTS)
@@ -186,7 +189,9 @@ def model_memory(
     fp16_kv = FP16 * kv_values
     pooled_key = F32 * key_values // PAGE_CELLS
     split_key = 2 * FP16 * key_values // PAGE_CELLS
-    state = kinds.count(LayerKind.DELTANET) * deltanet_state_bytes(table) + ple_history_bytes(table)
+    deltanet = kinds.count(LayerKind.DELTANET) * deltanet_state_bytes(table)
+    ple_history = ple_history_bytes(table)
+    checkpoint_bytes = deltanet + (cards if replicate_ple_history else 1) * ple_history
     draft_kv = numbers.DRAFT_WINDOW * _q8(draft_kv_cell(shapes, kv_values))
     draft_kv_planned = draft_kv // cards
 
@@ -216,12 +221,12 @@ def model_memory(
         expert_bytes=expert_total // experts,
         kv_cell_per_card=kv_cell // cards,
         indexer_cell_per_card=indexer_cell // cards,
-        state_per_card=state // cards,
+        state_per_card=checkpoint_bytes // cards,
         draft_kv_per_card=draft_kv // cards,
         resident_cells=numbers.RESIDENT_CELLS,
         kv_cell_host=kv_cell,
         draft_kv_host=draft_kv,
-        checkpoint_bytes=state,
+        checkpoint_bytes=checkpoint_bytes,
         max_context=numbers.MAX_YARN_SCALE * table.context_length,
         trained_context=table.context_length,
         ngram_bytes=sum(t.nbytes for t in table.tensors if split_of(t.name) is SplitKind.FILE),
