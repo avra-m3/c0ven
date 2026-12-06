@@ -9,6 +9,7 @@ import sys
 import textwrap
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import TextIO, cast
 
@@ -653,6 +654,7 @@ def test_disk_identity_depends_on_context_and_first_shard(tmp_path: Path):
     s3.write_bytes(b"")
     assert disk_identity(s1, f_a) == disk_identity(s3, f_a)
     assert disk_identity(s1, f_a) != disk_identity(s1, f_b)
+    assert disk_identity(s1, f_a) != disk_identity(s1, replace(f_a, checkpoint_layout=42))
 
     with pytest.raises(SystemExit):
         parse_args(["--arch", "qwen4exp", "--kv-disk-gib", "0"])
@@ -688,9 +690,13 @@ def test_more_than_max_cards_is_refused_with_a_helpful_nudge(
     assert "ZE_AFFINITY_MASK" in out
 
 
-def test_qwen4exp_setup_clamps_card_count_past_two_for_now() -> None:
+def test_qwen4exp_setup_plans_for_up_to_eight_cards() -> None:
     from engine.models.qwen4exp import setup  # noqa: PLC0415
 
-    config, mp = setup.open_config(None, plan_options(cards=4))
-    assert mp.cards == 2
-    assert config.max_cards == 2
+    config, mp = setup.open_config(None, plan_options(cards=3))
+    assert mp.cards == 3
+    assert config.max_cards == 3
+    config4, mp4 = setup.open_config(None, plan_options(cards=4))
+    assert mp4.cards == 4
+    assert config4.max_cards == 4
+    assert mp4.experts_cached >= mp.experts_cached

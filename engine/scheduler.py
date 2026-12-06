@@ -178,7 +178,9 @@ class Scheduler:
         self.options = options or SchedulerOptions()
         self.rule = checkpoint_rule
         self.clock = clock
-        self.state = SeqState(facts.slots, facts.pages, facts.checkpoints, classes=max(1, facts.cards))
+        self.state = SeqState(
+            facts.slots, facts.pages, facts.checkpoints, classes=facts.page_classes or max(1, facts.cards)
+        )
         self.disk = disk if facts.checkpoints else None
         if self.disk is not None:
             self.state.spill = self._spill

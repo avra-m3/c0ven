@@ -220,7 +220,15 @@ struct Model::DfCard {
 };
 
 struct Model::Card {
-  uint32_t c = 0, C = 1;  // this card, and how many
+  uint32_t dev = 0;         // physical card index 0 .. ncards_ - 1
+  uint32_t g = 0;           // group index 0 .. ngroups - 1
+  uint32_t c = 0, C = 1;    // rank within group (0 .. C - 1) and group width (1 or 2)
+  uint32_t l0 = 0, l1 = 0;  // layers [l0, l1) held by this card's group
+  bool p2p = false;         // C == 2 and direct peer access within this group
+  bool last_ = false;       // this card is in the last group
+  bool holds(uint32_t l) const { return l >= l0 && l < l1; }
+  bool first() const { return g == 0; }
+  bool last() const { return last_; }
   uint32_t nkh = 0, nvh = 0, nch = 0, nq = 0, nkv = 0, ff = 0;
   uint32_t vocab0 = 0, vocab_n = 0;
   std::vector<Layer> layers;

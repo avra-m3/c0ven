@@ -21,6 +21,7 @@ counters of steps and rounds run while a slot reads its prompt and the timing re
 version 22 the n-gram table or its cache in them (`ngram_huge_bytes`) and the cache's rows in `engine_info`
 (ADR-0070); version 24 widens per-card `engine_info` arrays to `MAX_CARDS` (8); version 25 the disk tier's files:
 `engine_save_pages`, `engine_load_pages`, `engine_save_checkpoint` and `engine_load_checkpoint` (ADR-0083).
+Version 26 adds the page class count and disk layout key.
 """
 
 from __future__ import annotations
@@ -29,7 +30,7 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 
-ABI_VERSION = 25
+ABI_VERSION = 26
 
 MAX_CARDS = 8
 MAX_STOP = 8
@@ -147,6 +148,8 @@ class CInfo(ctypes.Structure):
         ("decode_weight", ctypes.c_uint32),
         ("ngram_cache_rows", ctypes.c_uint64),
         ("ngram_huge_bytes", ctypes.c_uint64),
+        ("page_classes", ctypes.c_uint32),
+        ("checkpoint_layout", ctypes.c_uint64),
     )
 
 

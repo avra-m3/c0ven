@@ -244,6 +244,9 @@ class Model {
   // copy_cells copies the first cells cells (fewer than a page) of page from into page to. Between steps.
   virtual uint32_t kv_pages() const = 0;
   virtual uint32_t pages_per_slot() const = 0;
+  // Stable identifier of the card layout of saved pages and slot state. Zero for a fixed layout.
+  virtual uint64_t checkpoint_layout() const { return 0; }
+  virtual uint32_t page_classes() const { return info().cards ? info().cards : 1; }
   virtual void set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) = 0;
   virtual void copy_cells(uint32_t from, uint32_t to, uint32_t cells) = 0;
   // The pool's pages from in_use up hold nothing to read again: kv_need backs every page below in_use, and the
@@ -255,7 +258,7 @@ class Model {
   // The disk tier (engine_save_pages): kv_page_bytes is what one page holds on all the cards together. kv_back backs
   // pages [0, pages) in the pool without changing the streamed resident ring. read_pages copies whole pages into dst,
   // n * kv_page_bytes() bytes of host memory every card reaches (alloc_pinned), in an order write_pages reads back from
-  // src for pages of the same classes (p % cards), once the caller has backed them (kv_back). Between steps.
+  // src for pages of the same classes (p % page_classes()), once the caller has backed them (kv_back). Between steps.
   virtual void kv_back(uint32_t pages) { (void)pages; }
   virtual uint64_t kv_page_bytes() const = 0;
   virtual void read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) = 0;

@@ -38,6 +38,7 @@ engine_test(step_in_test SOURCES step_in_test.cpp)
 engine_test(step_fits_test SOURCES step_fits_test.cpp)
 engine_test(ze_helpers_test SOURCES ze_helpers_test.cpp)
 engine_test(split_decode_test SOURCES split_decode_test.cpp)
+engine_test(qwen4exp_groups_test SOURCES qwen4exp_groups_test.cpp)
 # The C ABI's code itself, on a model of the test's own (api/open_engine.h).
 engine_test(engine_thread_test SOURCES engine_thread_test.cpp ${CMAKE_SOURCE_DIR}/core/api/engine_api.cpp)
 engine_test(draft_round_test SOURCES draft_round_test.cpp ${CMAKE_SOURCE_DIR}/core/api/engine_api.cpp)

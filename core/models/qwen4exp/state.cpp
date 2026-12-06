@@ -16,12 +16,14 @@ using namespace detail;
 // Calls f(device pointer, bytes) for each region of the slot's fixed state on a card, in a fixed order.
 template <class F>
 static void for_regions(Model::Card &card, uint32_t slot, F &&f) {
-  for (auto &L : card.layers) {
+  for (uint32_t l = card.l0; l < card.l1; l++) {
+    auto &L = card.layers[l];
     if (L.attn) continue;
     f(reinterpret_cast<uint8_t *>(L.conv_state + slot * L.conv_stride), L.conv_stride * 4);
     f(reinterpret_cast<uint8_t *>(L.S + slot * L.S_stride), L.S_stride * 4);
   }
-  f(reinterpret_cast<uint8_t *>(card.ple_hist + slot * card.ple_stride), card.ple_stride * 4);
+  if (card.holds(1))
+    f(reinterpret_cast<uint8_t *>(card.ple_hist + slot * card.ple_stride), card.ple_stride * 4);
 }
 
 uint64_t Model::slot_state_bytes() {
@@ -60,7 +62,7 @@ void Model::free_pinned(void *p) { rt_->free(p); }
 void Model::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) {
   if (slot >= opt_.slots || first > npp_ || n > npp_ - first) throw std::runtime_error("pages out of the slot's table");
   for (uint32_t i = 0; i < n; i++)
-    if (pages[i] >= kv_pages_ || pages[i] % ncards_ != (first + i) % ncards_)
+    if (pages[i] >= kv_pages_ || pages[i] % page_classes_ != (first + i) % page_classes_)
       throw std::runtime_error("page " + std::to_string(pages[i]) + " cannot hold logical page " +
                                std::to_string(first + i));
   if (kv_res_) kvs_to_[slot] = 0;  // the slot's new pages have no resident copy
@@ -73,7 +75,7 @@ void Model::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint
 }
 
 void Model::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
-  if (from >= kv_pages_ || to >= kv_pages_ || from % ncards_ != to % ncards_ || cells >= KV_PAGE_CELLS)
+  if (from >= kv_pages_ || to >= kv_pages_ || from % page_classes_ != to % page_classes_ || cells >= KV_PAGE_CELLS)
     throw std::runtime_error("copy between pages out of range");
   if (cells == 0 || from == to) return;
   if (kv_res_) std::fill(kvs_to_.begin(), kvs_to_.end(), 0);  // `to` loses its resident copy
@@ -82,7 +84,8 @@ void Model::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
     const uint32_t C = card->C;
     const uint64_t kvb = (uint64_t)card->nkv * shape_.kv_head_bytes();
     const uint64_t ikb = shape_.idx_key_bytes();
-    for (auto &L : card->layers) {
+    for (uint32_t l = card->l0; l < card->l1; l++) {
+      auto &L = card->layers[l];
       if (!L.attn) continue;
       if (kv_res_) {  // streamed: the host copies; the resident copy of `to`, if any, is stale from here
         card->up->copy(L.khost + kv_cell(to, 0) * kvb, L.khost + kv_cell(from, 0) * kvb, cells * kvb);
@@ -104,13 +107,13 @@ void Model::copy_cells(uint32_t from, uint32_t to, uint32_t cells) {
 // (engine_save_pages): per attention layer, K then V of every page, then the raw and pooled indexer keys of the
 // card's own pages (p % C == c, at local page p / C). `host` is true when the run lives in host memory (streamed K/V).
 template <class F>
-static void for_page_runs(Model::Card &card, const Shape &shape, uint32_t C, bool streamed, const uint32_t *pages,
+static void for_page_runs(Model::Card &card, const Shape &shape, bool streamed, const uint32_t *pages,
                           uint32_t n, F &&f) {
   const uint64_t kvb = (uint64_t)KV_PAGE_CELLS * card.nkv * shape.kv_head_bytes();
   const uint64_t rawb = (uint64_t)KV_PAGE_CELLS * shape.idx_key_bytes(), poolb = (uint64_t)shape.idx_d * 4;
   std::vector<uint32_t> own;
   for (uint32_t i = 0; i < n; i++)
-    if (pages[i] % C == card.c) own.push_back(pages[i] / C);
+    if (pages[i] % card.C == card.c) own.push_back(pages[i] / card.C);
   // f over runs of ids in ids[0..m), each id a unit of `unit` bytes at base.
   auto runs = [&](uint8_t *base, uint64_t unit, const uint32_t *ids, size_t m, bool host) {
     for (size_t i = 0; i < m;) {
@@ -120,7 +123,8 @@ static void for_page_runs(Model::Card &card, const Shape &shape, uint32_t C, boo
       i = j;
     }
   };
-  for (auto &L : card.layers) {
+  for (uint32_t l = card.l0; l < card.l1; l++) {
+    auto &L = card.layers[l];
     if (!L.attn) continue;
     runs(streamed ? L.khost : L.kc, kvb, pages, n, streamed);
     runs(streamed ? L.vhost : L.vc, kvb, pages, n, streamed);
@@ -136,8 +140,8 @@ void Model::kv_back(uint32_t pages) {
 uint64_t Model::kv_page_bytes() const {
   uint64_t n = 0;
   for (auto &card : cards_)
-    for (auto &L : card->layers)
-      if (L.attn) n += 2ull * KV_PAGE_CELLS * card->nkv * shape_.kv_head_bytes();
+    for (uint32_t l = card->l0; l < card->l1; l++)
+      if (card->layers[l].attn) n += 2ull * KV_PAGE_CELLS * card->nkv * shape_.kv_head_bytes();
   // Each page's indexer keys are on one card.
   return n + (uint64_t)shape_.attn_layers() * (KV_PAGE_CELLS * shape_.idx_key_bytes() + shape_.idx_d * 4ull);
 }
@@ -152,7 +156,7 @@ void Model::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
     Card &card = *cards_[c];
     ze::List &list = *card.page_copy;
     list.reset_list();
-    for_page_runs(card, shape_, ncards_, kv_res_ != 0, pages, n, [&](uint8_t *p, uint64_t b, bool host) {
+    for_page_runs(card, shape_, kv_res_ != 0, pages, n, [&](uint8_t *p, uint64_t b, bool host) {
       if (host) {
         std::memcpy(dst, p, b);
       } else {
@@ -183,7 +187,7 @@ void Model::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
     Card &card = *cards_[c];
     ze::List &list = *card.page_copy;
     list.reset_list();
-    for_page_runs(card, shape_, ncards_, kv_res_ != 0, pages, n, [&](uint8_t *p, uint64_t b, bool host) {
+    for_page_runs(card, shape_, kv_res_ != 0, pages, n, [&](uint8_t *p, uint64_t b, bool host) {
       if (host) {
         std::memcpy(p, src, b);
       } else {
@@ -193,7 +197,8 @@ void Model::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
       src += b;
     });
     if (kv_res_)
-      for (auto &L : card.layers) {
+      for (uint32_t l = card.l0; l < card.l1; l++) {
+        auto &L = card.layers[l];
         if (!L.attn) continue;
         for (uint32_t i = 0; i < n;) {
           uint32_t j = i + 1;

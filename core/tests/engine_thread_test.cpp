@@ -42,10 +42,12 @@ using test::FakeModel;
 FakeModel *fake = nullptr;
 uint64_t next_state_bytes = 16;
 uint32_t fake_cards = 1;
+uint64_t fake_layout = 0;
 
 std::unique_ptr<Model> open_fake(const std::string &, const Options &opt) {
   auto m = std::make_unique<FakeModel>(opt, fake_cards);
   m->state_bytes = next_state_bytes;
+  m->layout = fake_layout;
   fake = m.get();
   return m;
 }
@@ -207,8 +209,9 @@ void test_restore_sets_up_first() {
   engine_close(e);
 }
 
-// Page and checkpoint files carry max_ctx, so a load under another --context fails with ENGINE_BAD_ARGUMENT.
-void test_disk_files_check_context() {
+// A page can change its physical number within its class; both file types need the same context and card layout.
+void test_disk_files_check_layout() {
+  fake_cards = 3;
   char dir[] = "/tmp/engine-thread-test-XXXXXX";
   EXPECT(mkdtemp(dir) != nullptr, "mkdtemp");
   const std::string pages_file = std::string(dir) + "/pages";
@@ -253,6 +256,17 @@ void test_disk_files_check_context() {
            "checkpoint file of another context");
     engine_close(e);
   }
+  {
+    fake_layout = 42;
+    engine_ctx *e = open_test_engine(1, 64, 1);
+    const uint32_t dst[2] = {2, 3};
+    EXPECT(engine_load_pages(e, dst, 2, pages_file.c_str()) == ENGINE_BAD_ARGUMENT, "page file of another layout");
+    EXPECT(engine_load_checkpoint(e, 0, ck_file.c_str(), ntokens) == ENGINE_BAD_ARGUMENT,
+           "checkpoint file of another layout");
+    engine_close(e);
+  }
+  fake_layout = 0;
+  fake_cards = 1;
   ::unlink(pages_file.c_str());
   ::unlink(ck_file.c_str());
   ::rmdir(dir);
@@ -361,7 +375,7 @@ int main() {
   test_reset_error_is_an_event();
   test_admits_beside_plans();
   test_restore_sets_up_first();
-  test_disk_files_check_context();
+  test_disk_files_check_layout();
   test_checkpoint_busy_blocks_drop_and_sleep();
   test_multi_card_abi();
   std::printf("engine_thread_test: ok\n");

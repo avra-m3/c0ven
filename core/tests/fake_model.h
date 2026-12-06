@@ -80,6 +80,8 @@ class FakeModel : public Model {
   void sleep() override { In in(*this, "sleep", 0); }
   void wake() override { In in(*this, "wake", 0); }
 
+  uint64_t checkpoint_layout() const override { return layout; }
+  uint32_t page_classes() const override { return std::min(2u, info_.cards); }
   uint32_t kv_pages() const override { return opt_.slots * pages_per_slot(); }
   uint32_t pages_per_slot() const override { return opt_.max_ctx / KV_PAGE_CELLS; }
   void set_pages(uint32_t slot, uint32_t, const uint32_t *, uint32_t) override { In in(*this, "pages", slot); }
@@ -110,6 +112,7 @@ class FakeModel : public Model {
     }
   }
 
+  uint64_t layout = 0;
   uint64_t state_bytes = 16;
   uint32_t backed = 0;
   std::map<uint32_t, std::vector<uint8_t>> page_data;

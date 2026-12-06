@@ -595,9 +595,12 @@ def main(argv: list[str] | None = None) -> int:
         from engine.api.mock import CARD_MEMORY  # noqa: PLC0415
 
         card_size = CARD_MEMORY
+    limit_bytes = round(args.card_memory * GIB) if args.card_memory is not None else None
+    per_card_vram = tuple(min(c.memory, limit_bytes) if limit_bytes is not None else c.memory for c in used)
     options = PlanOptions(
         cards=len(used) if used else 2,
         usable_vram=card_size,
+        card_vram=per_card_vram,
         slots=args.slots,
         context=args.context,
         checkpoints=args.checkpoints,
@@ -715,12 +718,13 @@ def write_all(scheduler: Scheduler) -> None:
 
 def disk_identity(model: Path | None, facts: EngineFacts) -> str:
     """The disk tier's subfolder for a load: its files hold the KV and state of this model file, engine version,
-    count of cards and context length only."""
+    card layout and context length only."""
+    layout = f"{facts.version}-{facts.cards}-{facts.max_context}-{facts.checkpoint_layout:x}"
     if model is None:
-        return f"{facts.version}-{facts.cards}-{facts.max_context}"
+        return layout
     first = first_shard(model)
     st = first.stat()
-    key = f"{first.resolve()}|{st.st_size}|{st.st_mtime_ns}|{facts.version}|{facts.cards}|{facts.max_context}"
+    key = f"{first.resolve()}|{st.st_size}|{st.st_mtime_ns}|{layout}"
     return f"{first.stem}-{hashlib.blake2b(key.encode(), digest_size=8).hexdigest()}"
 
 

@@ -117,7 +117,7 @@ void Model::load_mtp(Card &card) {
   const auto &split = mtp_split_;
   card.mtp = std::make_unique<MtpCard>();
   MtpCard &M = *card.mtp;
-  const uint32_t c = card.c, C = ncards_, E = s.target.embd, ff = split.ff, f0 = c * ff;
+  const uint32_t c = card.c, C = card.C, E = s.target.embd, ff = split.ff, f0 = c * ff;
   const uint32_t q0 = c * split.nq, kv0 = c * split.nkv;
   auto dev16 = [&](const std::vector<uint16_t> &v) { return upload<uint16_t>(card, v.data(), v.size() * 2); };
   auto devf = [&](const std::vector<float> &v) { return upload<float>(card, v.data(), v.size() * 4); };
@@ -321,11 +321,11 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   MtpCard &M = *card.mtp;
   const auto &s = *mtp_shape_;
   const auto &split = mtp_split_;
-  auto list = std::make_unique<ze::List>(*rt_, card.c, ze::List::regular);
+  auto list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular);
   ze::List &L = *list;
-  const uint32_t c = card.c, C = ncards_, E = s.target.embd;
-  auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
-  auto q4 = [&](const char *name) { return kernel(c, rows_module(s.module, W), name); };
+  const uint32_t c = card.c, C = card.C, E = s.target.embd;
+  auto common = [&](const char *name) { return kernel(card.dev, rows_module("common", W), name); };
+  auto q4 = [&](const char *name) { return kernel(card.dev, rows_module(s.module, W), name); };
   // The kernels read the plans from the card's copies, as the decode step's do.
   const StepPlan *pl = M.plan, *pr = Wr < W ? M.rest : M.plan;
   const uint32_t *nrows = &M.plan->nrows, *nrest = &pr->nrows;
@@ -405,13 +405,13 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
     {
       const uint32_t qk = quant_block_values(s.expert_type);
       uint32_t gbpr = E / qk, xs = (uint32_t)a8_bytes(E), per = s.used, K = E;
-      L.launch(kernel(c, mv_module(s.expert_type, 16), "moe_gate_up_g"),
+      L.launch(kernel(card.dev, mv_module(s.expert_type, 16), "moe_gate_up_g"),
                {M.cache, split.slot_bytes, card.groups, card.ngroups, split.ff, gbpr, split.up_off, card.xa8, K, xs, per, card.h,
                 card.grids}, (split.ff + 3) / 4, Wr * s.used, 1, 64);
       L.launch(common("quantize_a8"), {card.h, split.ff, split.ff, Wr * s.used, card.ha8},
                (split.ff / 32 * Wr * s.used + 3) / 4, 1, 1, 64);
       uint32_t dbpr = split.ff / qk, stride = (uint32_t)a8_bytes(split.ff);
-      L.launch(kernel(c, mv_module(s.expert_type, 4), "moe_down_g"),
+      L.launch(kernel(card.dev, mv_module(s.expert_type, 4), "moe_down_g"),
                {M.cache, split.slot_bytes, card.groups, card.ngroups, E, dbpr, split.down_off, card.ha8, split.ff, stride, card.y,
                 card.grids}, (E + 15) / 16, Wr * s.used, 1, 64);
     }
@@ -470,15 +470,19 @@ std::vector<std::vector<Candidate>> Model::run_mtp(const StepIn *rows, uint32_t 
     *mrest_ = *mplan_;
     mrest_->nrows = nkeep;
   }
+  const uint32_t lg = ngroups() - 1, C = last_width();
   for (uint32_t i = 0; i < mevents_->size(); i++) ZE_CHECK(zeEventHostReset((*mevents_)[i]));
   std::vector<ze::List *> lists;
-  for (auto &card : cards_) lists.push_back(chain ? card->mtp->chains.at(W).get() : card->mtp->lists.at(W * 16 + Wr).get());
-  for (uint32_t c = ncards_; c-- > 0;) lists[c]->execute();
-  for (uint32_t c = 0; c < ncards_; c++) lists[c]->synchronize();
+  for (uint32_t c = 0; c < C; c++) {
+    Card &card = group_card(lg, c);
+    lists.push_back(chain ? card.mtp->chains.at(W).get() : card.mtp->lists.at(W * 16 + Wr).get());
+  }
+  for (uint32_t c = C; c-- > 0;) lists[c]->execute();
+  for (uint32_t c = 0; c < C; c++) lists[c]->synchronize();
   std::vector<std::vector<Candidate>> out(Wr ? nkeep : 0);
   for (uint32_t r = 0; r < out.size(); r++) {
     auto &o = out[r];
-    for (uint32_t c = 0; c < ncards_; c++) {
+    for (uint32_t c = 0; c < C; c++) {
       size_t base = ((size_t)c * STEP_MAX_ROWS + r) * opt_.candidates;
       for (uint32_t i = 0; i < mtop_n_[c * STEP_MAX_ROWS + r]; i++) o.push_back({(int32_t)mtop_idx_[base + i], mtop_val_[base + i]});
     }
@@ -538,6 +542,7 @@ std::vector<std::vector<Candidate>> Model::mtp_target_rows(RowSource source, con
     for (uint32_t i = 1; i <= PROMPT_MAX_RUNS; i++) {
       const auto &p = pplan_[i];
       if (p.slot == rows[r].slot && from[r] >= p.row0 && from[r] - p.row0 < p.n &&
+          p.n - (from[r] - p.row0) <= STEP_MAX_RUN &&
           rows[r].pos == p.pos0 + (from[r] - p.row0)) found = true;
     }
     if (!found) throw std::invalid_argument("MTP row does not match the last prompt pass");
@@ -547,10 +552,11 @@ std::vector<std::vector<Candidate>> Model::mtp_target_rows(RowSource source, con
     uint32_t end = r + 1;
     while (end < n && from[end] == from[end - 1] + 1) end++;
     for (auto &card : cards_)
-      card->up->copy(card->R + r * H, card->pc->R + from[r] * H, (end - r) * H * sizeof(float));
+      if (card->mtp) card->up->copy(card->R + r * H, card->pc->R + from[r] * H, (end - r) * H * sizeof(float));
     r = end;
   }
-  for (auto &card : cards_) card->up->synchronize();
+  for (auto &card : cards_)
+    if (card->mtp) card->up->synchronize();
   return catchup(rows, n, keep, nullptr);
 }
 
@@ -574,6 +580,7 @@ std::vector<std::vector<Candidate>> Model::mtp_drafts(const StepIn *rows, uint32
 void Model::mtp_start(uint32_t slot, uint32_t first) {
   if (!mtp_shape_) return;
   for (auto &card : cards_) {
+    if (!card->mtp) continue;
     auto &m = *card->mtp;
     if (m.first_host.at(slot) == first) continue;
     card->up->copy(m.first + slot, &first, 4);
