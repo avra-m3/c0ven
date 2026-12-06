@@ -56,6 +56,7 @@ endif()
 
 # Each model adds its own sources; models/open.cpp selects by the GGUF header.
 add_subdirectory(models/qwen4exp)
+add_subdirectory(models/qwen4)
 
 # The multi-row dots copy ggml's AVX2 paths; multirow.cpp checks the CPU before using them.
 set_source_files_properties(cpu/multirow.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
