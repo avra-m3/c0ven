@@ -4,7 +4,7 @@
 #include <utility>
 #include <vector>
 
-#include "models/qwen4exp/model_impl.h"
+#include "models/qwen4/model_impl.h"
 #include "models/shared/qwen-family/page_runs.h"
 #include "test_util.h"
 
@@ -18,10 +18,10 @@ struct Span {
 };
 
 void check(uint32_t cards, uint32_t c, bool streamed) {
-  engine::qwen4exp::Shape shape{};
+  engine::qwen4::Shape shape{};
   shape.att_key = 256;
   shape.idx_d = 128;
-  engine::qwen4exp::Model::Card card;
+  engine::qwen4::Model::Card card;
   card.c = c;
   card.C = cards;
   card.nkv = 2 / cards;

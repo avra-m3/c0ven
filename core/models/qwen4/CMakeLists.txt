@@ -1,4 +1,7 @@
 # Qwen4's part of the core (ADR-0024 item 3).
 
 target_sources(engine_core PRIVATE
-  shape.cpp)
+  prompt.cpp
+  shape.cpp
+  ring.cpp
+  vision.cpp)
