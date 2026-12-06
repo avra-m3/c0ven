@@ -113,6 +113,15 @@ def test_generation_marks_render_the_assistant_body_in_its_context():
     assert template.render(conv) == "<think>why</think>yes<|im_end|>"
 
 
+def test_generation_assignments_are_local_but_namespace_changes_persist():
+    template = ChatTemplate(
+        "{% set value = 'before' %}{% set ns = namespace(value='before') %}"
+        "{% generation %}{% set value = 'inside' %}{% set ns.value = value %}{{ value }}{% endgeneration %}"
+        "/{{ value }}/{{ ns.value }}"
+    )
+    assert template.render(Conversation([])) == "inside/before/inside"
+
+
 def test_template_errors():
     with pytest.raises(TemplateFailed, match="no"):
         ChatTemplate("{{ raise_exception('no') }}").render(Conversation([]))
