@@ -2,7 +2,10 @@
 #include <unistd.h>
 
 #include <array>
+#include <cerrno>
 #include <filesystem>
+#include <string_view>
+#include <system_error>
 
 #include "gguf.h"
 #include "models/shared/qwen-family/ngram.h"
@@ -89,9 +92,14 @@ int main() {
     check<128>(dir + "/qwen4.gguf");
     check<160>(dir + "/flash-next.gguf");
     check<128>(dir + "/bad-head.gguf", true);
-  } catch (const std::runtime_error &e) {
-    if (std::string(e.what()).find("O_DIRECT") == std::string::npos) throw;
-    status = test::skip(e.what());
+  } catch (const std::system_error &e) {
+    if (e.code() == std::error_code(EINVAL, std::generic_category()) &&
+        std::string_view(e.what()).starts_with("cannot open the n-gram table's shard with O_DIRECT")) {
+      status = test::skip(e.what());
+    } else {
+      std::fprintf(stderr, "FAIL: %s\n", e.what());
+      status = 1;
+    }
   }
   std::filesystem::remove_all(dir);
   return status;

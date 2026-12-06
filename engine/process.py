@@ -750,14 +750,15 @@ def report(
     if working is not None and working_core is not None and working_core > 0:
         write_working(working, working_core)
     rows = (
-        fit.card_rows(cards, plan, facts.experts_cached, working_core)
+        fit.card_rows(cards, plan, facts.experts_cached, working_core, experts_floor=facts.experts_floor)
         + fit.host_rows(the_host, plan, facts.host_pinned, fit.rss())
         + fit.cpu_rows(the_host, workers, facts.host_read_bytes_per_s)
         + fit.storage_rows(plan, facts)
         + fit.tier_rows(plan, facts.experts_cached, fit.anon_huge_pages() if plan.tiers is not None else None)
     )
+    comparable = facts.experts_floor if facts.experts_floor is not None else facts.experts_cached
     notes = (
-        fit.card_notes(plan, facts.experts_cached, working_core)
+        fit.card_notes(plan, comparable, working_core)
         + fit.notes(the_host, bool(os.environ.get("ENGINE_UNLOCKED_ARENA")))
         + fit.storage_notes(facts)
     )
