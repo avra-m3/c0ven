@@ -166,6 +166,9 @@ shares a prefix with another. Long and long-two read `$FLASH_REF_DIR/check/long-
 `$FLASH_REF_DIR/check/prompts-2x240k.json`, agent transcripts over this repository whose sha256 the tool holds. A
 scenario whose file is missing does not run, and the check cannot pass.
 
+After warm-up, `results.jsonl` records the draft layer's and lookup's accepted and verified token counts for each
+scenario, from `/metrics` before and after its requests; the rate is null if no drafts were verified.
+
 The check writes each request and each run's swap and lowest `MemAvailable` to `results.jsonl`, and `summary.md`:
 the steps with their verdicts and a table of every run (arm, configuration, start time, each scenario's time, first
 token and decode rate), for the change's record and its pull request. The host tests check the verdicts
