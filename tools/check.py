@@ -50,6 +50,11 @@ LONG_FILES = {
 }
 QUICK = ("short", "four", "mixed")
 EDGE_TESTS = "api_test|vision_test|encoder_test"
+QWEN4_GPU_TESTS = (
+    "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|yarn_kernel|"
+    "qwen4_features|qwen4_dflash_provider_gpu|qwen4_dflash|qwen4_mtp_provider_gpu)_test$"
+)
+QWEN4_EDGE_TESTS = "^(qwen4_api|qwen4_encoder)_test$"
 ERROR = re.compile(r"\berror\b|traceback|the engine failed|did not (publish|finish)", re.IGNORECASE)
 GAP_S = 60.0  # no token for this long while a request is open fails the run
 # Each quick-round scenario's run-to-run spread on main, as a share of its time (TESTING.md). Four's time depends on
@@ -550,6 +555,15 @@ class Step:
 class Check:
     def __init__(self, a: argparse.Namespace) -> None:
         self.args = a
+        self.qwen4 = a.test_profile == "qwen4"
+        self.engine_args = [f"--engine-arg={flag}" for flag in a.engine_arg]
+        self.test_env: dict[str, str] = {}
+        if self.qwen4:
+            self.test_env["QWEN4_35B_GGUF"] = str(a.model)
+            if a.qwen4_dflash_dir is not None:
+                self.test_env["QWEN4_DFLASH_DIR"] = str(a.qwen4_dflash_dir)
+            if a.qwen4_mtp_dir is not None:
+                self.test_env["QWEN4_MTP_DIR"] = str(a.qwen4_mtp_dir)
         self.b: Path = Path.cwd()
         self.a: Path = a.a.resolve()
         self.out: Path = a.out.resolve()
@@ -575,6 +589,8 @@ class Check:
             "scenarios": hashlib.sha256(repr((CONFIGS, LONG_FILES, QUICK)).encode()).hexdigest(),
             "extra": a.baseline_key,
         }
+        if self.engine_args:
+            self.key["engine_args"] = self.engine_args
         self.store: Path | None = a.baselines / f"{self.key['a']}.json" if a.baselines else None
         self.base: list[Run] = []
 
@@ -627,9 +643,9 @@ class Check:
     def tree(self, arm: str) -> Path:
         return self.a if arm == "A" else self.b
 
-    def ctest(self, name: str, args: Sequence[str]) -> str:
+    def ctest(self, name: str, args: Sequence[str], *, extra_env: dict[str, str] | None = None) -> str:
         log = self.out / f"ctest-{name}.log"
-        env = os.environ | {"ENGINE_EXPECT_GPUS": "2"}
+        env = os.environ | {"ENGINE_EXPECT_GPUS": "2"} | self.test_env | (extra_env or {})
         with log.open("wb") as f:
             cmd = ["ctest", *args, "--output-on-failure"]
             rc = subprocess.run(cmd, check=False, cwd=self.b / "build", env=env, stdout=f, stderr=subprocess.STDOUT)
@@ -659,6 +675,7 @@ class Check:
             "--port",
             str(self.args.port),
             *flags,
+            *self.engine_args,
         ]
         log = self.out / f"server-{run.n:02d}-{arm}-{config}.log"
         say(f"run {run.n}: {arm} {config}: {', '.join(scenarios)}")
@@ -761,6 +778,15 @@ class Check:
         return [r.first_token(scenario) if first_token else r.seconds(scenario) for r in runs if r.arm == arm]
 
     def step2(self) -> Step:
+        if self.qwen4:
+            gpu = self.ctest("gpu", ["-L", "gpu", "-R", QWEN4_GPU_TESTS])
+            # The other shared tests keep their fixtures; matvec can read rows from the Qwen4 shard.
+            matvec = self.ctest(
+                "matvec", ["-L", "gpu", "-R", "^matvec_test$"], extra_env={"FLASH_MODEL": str(self.args.model)}
+            )
+            return Step(
+                "2. GPU tests", "Qwen4 and shared GPU tests; matvec with Qwen4 rows", f"{gpu}; matvec: {matvec}"
+            )
         return Step(
             "2. GPU tests", f"`ctest -L gpu -E '{EDGE_TESTS}'`", self.ctest("gpu", ["-L", "gpu", "-E", EDGE_TESTS])
         )
@@ -876,8 +902,12 @@ class Check:
     def step5(self, ran: set[str]) -> Step:
         results: list[str] = []
         not_run: list[str] = []
-        say("edges: api_test, vision_test, encoder_test")
-        results.append(f"tests {self.ctest('edges', ['-R', EDGE_TESTS])}")
+        if self.qwen4:
+            say("edges: qwen4_api_test, qwen4_encoder_test")
+            results.append(f"tests {self.ctest('edges', ['--no-tests=error', '-R', QWEN4_EDGE_TESTS])}")
+        else:
+            say("edges: api_test, vision_test, encoder_test")
+            results.append(f"tests {self.ctest('edges', ['-R', EDGE_TESTS])}")
         # One-card last: its load is the one most likely to take the host's memory.
         for scenario, config in (
             ("same-tokens", "same-tokens"),
@@ -984,6 +1014,12 @@ def main() -> None:
     p.add_argument("--a", type=Path, required=True, help="main's checkout, built, the A arm")
     p.add_argument("--model", type=Path, default=os.environ.get("FLASH_MODEL"), help="the first shard (FLASH_MODEL)")
     p.add_argument("--out", type=Path, required=True, help="directory for results.jsonl, summary.md and the logs")
+    p.add_argument(
+        "--test-profile", choices=("flash-next", "qwen4"), default="flash-next", help="which model tests to run"
+    )
+    p.add_argument("--qwen4-dflash-dir", type=Path, help="DFlash directory for Qwen4 CTests (QWEN4_DFLASH_DIR)")
+    p.add_argument("--qwen4-mtp-dir", type=Path, help="flat MTP directory for Qwen4 CTests (QWEN4_MTP_DIR)")
+    p.add_argument("--engine-arg", action="append", default=[], help="engine flag for both arms; use --engine-arg=FLAG")
     p.add_argument("--claim", choices=("decode", "prompt", "near-full"), help="the speed-up the change claims")
     p.add_argument("--rounding", action="store_true", help="the change moves rounding: add kl_test --ab")
     p.add_argument(
@@ -1003,6 +1039,13 @@ def main() -> None:
     a = p.parse_args()
     if a.model is None:
         p.error("--model or FLASH_MODEL is needed")
+    if a.test_profile == "qwen4":
+        if a.rounding:
+            p.error("--rounding needs a BF16 reference for the selected model")
+        a.model = a.model.resolve()
+        for name in ("qwen4_dflash_dir", "qwen4_mtp_dir"):
+            if (path := getattr(a, name)) is not None:
+                setattr(a, name, path.resolve())
     raise SystemExit(Check(a).main())
 
 
