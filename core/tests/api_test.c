@@ -483,9 +483,8 @@ int main(int argc, char **argv) {
   CHECK(engine_queue_stuck() == 0, "no queue stuck");
   engine_close(e);
 
-  /* With drafting, exactly the tokens of plain decoding: drafts change how many tokens a step gives, never which.
-   * With fewer experts cached the CPU rounds others, so only a prefix is checked against llama.cpp. Two slots draft
-   * in one window and must agree for all 32. Each drafter found: the MTP layer, then DFlash 2. */
+  /* A drafter takes memory from the target cache. Match the placement for plain decoding because the CPU and the
+   * card round an expert differently (ADR-0016). */
   const char *drafters[2] = {
 #ifdef TEST_QWEN4
       getenv("QWEN4_MTP_DIR"), getenv("QWEN4_DFLASH_DIR")
@@ -501,17 +500,38 @@ int main(int argc, char **argv) {
     printf("drafter: %s\n", drafters[dk]);
     cfg.mtp_dir = drafters[dk];
     CHECK(engine_open(&cfg, &info, &e) == ENGINE_OK, "open with drafting: %s", engine_last_error(NULL));
-    CHECK(info.drafting == 1, "drafting not on");
+    uint32_t draft_experts = info.experts_per_layer;
+    engine_close(e);
+
+    engine_config plain_cfg = cfg;
+    plain_cfg.mtp_dir = NULL;
+    plain_cfg.flags |= ENGINE_CONFIG_EXPERTS_SET;
+    plain_cfg.experts_per_layer = draft_experts;
+    engine_info plain_info;
+    CHECK(engine_open(&plain_cfg, &plain_info, &e) == ENGINE_OK, "open drafting reference: %s", engine_last_error(NULL));
+    CHECK(!plain_info.drafting, "drafting on in the undrafted reference");
+    CHECK(plain_info.experts_per_layer == draft_experts, "drafting reference: %u experts per layer, drafted %u",
+          plain_info.experts_per_layer, draft_experts);
     s.max_tokens = 32;
     s.n_stop = 0;
+    int32_t undrafted[64];
+    CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK, "admit drafting reference");
+    n = run(e, 0, &s, undrafted, 64);
+    CHECK(n == 32, "drafting reference: %d tokens", n);
+    engine_close(e);
+
+    CHECK(engine_open(&cfg, &info, &e) == ENGINE_OK, "reopen with drafting: %s", engine_last_error(NULL));
+    CHECK(info.drafting == 1, "drafting not on");
+    CHECK(info.experts_per_layer == plain_info.experts_per_layer, "drafting: %u experts per layer, undrafted %u",
+          info.experts_per_layer, plain_info.experts_per_layer);
     int32_t plain[64];
     CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK && admit(e, 1, &s, prompt, np) == ENGINE_OK, "admit");
     run_two(e, plain, out1, &n, &n1);
     CHECK(n == 32 && n1 == 32, "two slots drafting: %d and %d tokens", n, n1);
-#ifdef TEST_QWEN4
     for (int i = 0; i < 32; i++)
-      CHECK(plain[i] == ref[i], "drafting, token %d: %d, undrafted %d", i, plain[i], ref[i]);
-#else
+      CHECK(plain[i] == undrafted[i], "drafting, token %d: %d, undrafted %d", i, plain[i], undrafted[i]);
+    printf("drafting reference: all 32 tokens match with %u experts per layer\n", info.experts_per_layer);
+#ifndef TEST_QWEN4
     for (int i = 0; i < 16; i++)
       CHECK(plain[i] == expect[i], "two slots, token %d: %d, expected %d", i, plain[i], expect[i]);
 #endif
