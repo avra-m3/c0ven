@@ -21,6 +21,7 @@ matter. So the reference is pinned to `-ub 512`, and the engine's prompt chunkin
 | The KL base (on the machine, not in Git) | llama.cpp's saved log-probabilities for 64 chunks of a fixed text | 8.1 GB |
 | [`reference/kl-set.jsonl`](../../reference/kl-set.jsonl) | the KL set: five segments of 1,000 tokens, each with its source, token ids and text; `tools/kl_set.py` makes it from `reference/kl-text/` and the files it names | 49 KB |
 | `kl-base-bf16.bin` (not in Git) | the BF16 checkpoint's log-probabilities on the KL set, in `kl_test`'s dump format | 41 MB |
+| `qwen4-kl-base-bf16.bin` (not in Git) | the same for the Qwen4 BF16 checkpoint, read by `qwen4_kl_test` ([The Qwen4 base](#the-qwen4-base)) | 41 MB |
 
 Everything in `reference/` is text and holds no logits or log-probabilities.
 
@@ -243,13 +244,13 @@ The end-to-end reference ([ADR-0054](../adr/0054-the-bf16-checkpoint-is-the-end-
 exactly 1,000 tokens, each read from position 0 with nothing before it, are scored at every position: 999 a segment,
 4,995 in all.
 
-| Segment | Source | Base perplexity |
-| --- | --- | ---: |
-| `code` | the first 1,000 tokens of `core/models/qwen4exp/swap.cpp` at `54d4170` | 6.81 |
-| `docs` | the first 1,000 tokens of `docs/CACHING.md` at `54d4170` | 4.66 |
-| `english` | the first 1,000 tokens of `reference/kl-text/english.txt`, a story written for the set | 3.87 |
-| `languages` | the first 250 tokens of each of `german.txt`, `french.txt`, `japanese.txt` and `chinese.txt` in `reference/kl-text/`, written for the set, joined in that order | 4.66 |
-| `agent` | tokens 3,158 to 4,157 of `agent-turn4`: the task, the model's first turn with two tool calls, and their results, from the window of 1,000 tokens that holds the most turns | 14.52 |
+| Segment | Source | Base perplexity | Qwen4 base perplexity |
+| --- | --- | ---: | ---: |
+| `code` | the first 1,000 tokens of `core/models/qwen4exp/swap.cpp` at `54d4170` | 6.81 | 6.28 |
+| `docs` | the first 1,000 tokens of `docs/CACHING.md` at `54d4170` | 4.66 | 4.91 |
+| `english` | the first 1,000 tokens of `reference/kl-text/english.txt`, a story written for the set | 3.87 | 5.23 |
+| `languages` | the first 250 tokens of each of `german.txt`, `french.txt`, `japanese.txt` and `chinese.txt` in `reference/kl-text/`, written for the set, joined in that order | 4.66 | 8.04 |
+| `agent` | tokens 3,158 to 4,157 of `agent-turn4`: the task, the model's first turn with two tool calls, and their results, from the window of 1,000 tokens that holds the most turns | 14.52 | 88.05 |
 
 `tools/kl_set.py --tokenizer <tokenizer.json> reference/kl-set.jsonl` makes the file with the front end's tokenizer
 and the checkpoint's `tokenizer.json` at the revision below. A row holds the tokens the engine and the base read, so the
@@ -277,43 +278,18 @@ position's 1,024 tokens sorted by log-probability, ties to the lower id.
 [Qwen4 BF16 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920).
 Flash-Next's dump and its IQ3_S gate do not apply. The Qwen4 test reports the figures without a quality threshold.
 
-On a CUDA machine that fits the BF16 checkpoint, run the following from the repository root with PyTorch 2.15.0,
-Accelerate 1.16.0 and [Transformers at `cff9901`](https://github.com/huggingface/transformers/tree/cff9901bbfb566efe5ff4aee9953f4ae8ce5e8a9).
-Each segment starts with an empty context. A second pass must reproduce the first before the file is written.
+| Item | Value |
+| --- | --- |
+| Checkpoint | `Qwen/Qwen4-35B-A3B` at `849378c8db0d4537b7c6731738147378729d8920`, 33 safetensors shards, 113,646,722,552 bytes, BF16 |
+| Program | vLLM `0.35.0rc1.dev267+g937ab3837`, the wheel vLLM's CI built at commit [`937ab38`](https://github.com/vllm-project/vllm/commit/937ab3837e9b19af5e79681c800e3c2edd3920e5), on `nvidia/cuda:13.0.3-devel-ubuntu24.04` with Python 3.12 and PyTorch 2.14.0 from PyPI. No vLLM release runs `Qwen4MoeForConditionalGeneration`: 0.34.0 is the latest, and support came in [vllm-project/vllm#71659](https://github.com/vllm-project/vllm/pull/71659), merged as `937ab38`. `LLM` settings as for Flash-Next, with `tensor_parallel_size=1` |
+| Hardware | one H200, rented. vLLM keeps the checkpoint's n-gram embedding tables in host memory, its default for this model; the rest takes 65.45 GiB of the GPU |
+| Request | as for Flash-Next: one segment a `generate` call, as token ids, `SamplingParams(max_tokens=1, temperature=0.0, prompt_logprobs=1024)` |
+| Passes | the five segments twice in one process; the two passes gave the same bytes |
+| File | `qwen4-kl-base-bf16.bin`, dump version 2, 40,959,100 bytes, sha256 `b3c628e4a98da2d35a9c0a6d48ab3464bbf11e41cc78e2d81d9f93769c702d5f` |
+| Made | 2026-12-06 |
 
-```python
-import hashlib, json, struct
-from pathlib import Path
-import torch
-from transformers import Qwen4MoeForConditionalGeneration
-
-revision = "849378c8db0d4537b7c6731738147378729d8920"
-model, info = Qwen4MoeForConditionalGeneration.from_pretrained(
-    "Qwen/Qwen4-35B-A3B", revision=revision, dtype=torch.bfloat16,
-    device_map={"": "cuda:0"}, attn_implementation="eager", experts_implementation="eager", output_loading_info=True,
-)
-assert not info["missing_keys"] and not info["mismatched_keys"], info
-model.eval()
-segments = [json.loads(row)["tokens"] for row in Path("reference/kl-set.jsonl").read_text().splitlines()]
-
-@torch.inference_mode()
-def dump():
-    data = bytearray(b"C0KLDUMP" + struct.pack("<III", 2, len(segments), 1024) + revision.encode("ascii"))
-    for ids in segments:
-        logits = model(input_ids=torch.tensor([ids], device="cuda:0"), use_cache=False).logits[0]
-        data += struct.pack("<II", 0, len(ids) - 1)
-        for target, row in zip(ids[1:], logits[:-1], strict=True):
-            lp = row.float().log_softmax(0)
-            assert lp.isfinite().all()
-            top = lp.argsort(descending=True, stable=True)[:1024]
-            data += struct.pack("<if1024i1024f", target, lp[target].item(), *top.tolist(), *lp[top].tolist())
-    return data
-
-data = dump()
-assert data == dump()
-Path("qwen4-kl-base-bf16.bin").write_bytes(data)
-print(hashlib.sha256(data).hexdigest())
-```
+The program is Flash-Next's script with the checkpoint, the vLLM wheel, the GPU count and the version 2 header
+changed. Its perplexities are in the [KL set's table](#the-kl-set).
 
 Copy the dump to `$FLASH_REF_DIR` on the B60 machine and set `QWEN4_35B_GGUF` to the first decoder shard.
 `ctest --test-dir build -V -R '^qwen4_kl_test$'` prints the results per segment and overall. A skipped test
