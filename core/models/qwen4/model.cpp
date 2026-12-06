@@ -22,6 +22,7 @@
 
 #include "ggml.h"
 #include "load/runs.h"
+#include "models/qwen4/expert_batch.h"
 #include "models/qwen4/expert_budget.h"
 #include "models/qwen4/layout.h"
 #include "models/qwen4/packed_weights.h"
@@ -1060,8 +1061,6 @@ void Model::load_experts(bool first) {
   std::vector<Batch> batches;
   constexpr uint32_t kBatch = 64;
   uint64_t per_expert = 0;  // staging bytes of one expert's three matrices, each widened for O_DIRECT
-  constexpr uint64_t A = DirectReader::kAlign;
-  auto cap = [](uint64_t bytes) { return (bytes + A - 1) / A * A + A; };
   for (uint32_t l = 0; l < shape_.layers; l++) {
     if (!share_) count[l] = (uint32_t)n;
     if (first)
@@ -1077,38 +1076,25 @@ void Model::load_experts(bool first) {
         if (hl.slot_of[e] < 0) o.push_back(e);
     for (uint32_t i = 0; i < o.size(); i += kBatch)
       batches.push_back({l, i, std::min<uint32_t>(kBatch, (uint32_t)o.size() - i)});
-    per_expert = std::max(per_expert, 2 * cap(hl.gate_bytes) + cap(hl.down_bytes));
+    per_expert = std::max(per_expert, 2 * ExpertBatch::capacity(hl.gate_bytes) + ExpertBatch::capacity(hl.down_bytes));
     for (auto &card : cards_) {
       Layer &L = card->layers[l];
       L.slot_map = upload<int32_t>(*card, hl.slot_of.data(), shape_.experts * 4);
       if (n && !share_) L.cache = upload<uint8_t>(*card, nullptr, n * L.slot_bytes);
     }
   }
-  struct Staged {
-    AlignedBuffer buf;
-    std::vector<ExpertWeights> at;  // each expert's three matrices in buf
-  };
-  Staged st[2];
-  for (Staged &x : st) x.buf = aligned_buffer(kBatch * per_expert);
+  ExpertBatch st[2];
+  for (ExpertBatch &x : st) x.buf = aligned_buffer(kBatch * per_expert);
   uint64_t slot_max = 0;
   for (auto &L : cards_[0]->layers) slot_max = std::max(slot_max, L.slot_bytes);
   std::vector<std::vector<uint8_t>> runs(ncards_, std::vector<uint8_t>(kBatch * slot_max));
-  auto read = [&](Staged &x, const Batch &B) {
-    const GgufTensor *t[3] = {&gguf_.tensor(blk(B.l, "ffn_gate_exps.weight")),
-                              &gguf_.tensor(blk(B.l, "ffn_up_exps.weight")),
-                              &gguf_.tensor(blk(B.l, "ffn_down_exps.weight"))};
+  auto read = [&](ExpertBatch &x, const Batch &B) {
     const HostLayer &hl = *host_layers_[B.l];
-    const uint64_t size[3] = {hl.gate_bytes, hl.gate_bytes, hl.down_bytes};
-    const uint64_t off[3] = {0, cap(hl.gate_bytes), 2 * cap(hl.gate_bytes)};
-    x.at.assign(B.count, {});
-    reader_->pool().run(3 * B.count, [&](uint64_t j) {
-      const uint32_t i = (uint32_t)(j / 3), w = (uint32_t)(j % 3), e = order[B.l][B.first + i];
-      const uint8_t *p = reader_->read_one(t[w]->shard, t[w]->offset + e * size[w], size[w],
-                                           x.buf.get() + i * per_expert + off[w]);
-      (w == 0 ? x.at[i].gate : w == 1 ? x.at[i].up : x.at[i].down) = p;
-    });
+    x.read(*reader_, std::span(order[B.l]).subspan(B.first, B.count),
+           {&gguf_.tensor(blk(B.l, "ffn_gate_exps.weight")), &gguf_.tensor(blk(B.l, "ffn_up_exps.weight")),
+            &gguf_.tensor(blk(B.l, "ffn_down_exps.weight"))}, hl.gate_bytes, hl.down_bytes, per_expert);
   };
-  auto place = [&](const Staged &x, const Batch &B) {
+  auto place = [&](const ExpertBatch &x, const Batch &B) {
     HostLayer &hl = *host_layers_[B.l];
     const uint32_t cached = B.first < count[B.l] ? std::min<uint32_t>(B.count, count[B.l] - B.first) : 0;
     const uint32_t gt = hl.shape.gate_type, dt = hl.shape.down_type, dqk = quant_block_values(dt);
