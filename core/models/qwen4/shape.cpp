@@ -87,6 +87,15 @@ Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<st
     const uint32_t nextn = size_of(meta, "nextn_predict_layers");
     if (nextn && (nextn >= s.layers || s.compress_ratios.size() != s.layers))
       throw std::runtime_error("nextn_predict_layers and attention.compress_ratios do not match block_count");
+    for (uint32_t l = s.layers - nextn; l < s.layers; l++) {
+      const std::string block = "blk." + std::to_string(l) + ".";
+      const auto first = tensors.lower_bound(block);
+      if (first == tensors.end() || !first->first.starts_with(block)) continue;
+      const std::string prediction = block + "nextn.";
+      const auto tail = tensors.lower_bound(prediction);
+      if (tail == tensors.end() || !tail->first.starts_with(prediction))
+        throw std::runtime_error("nextn_predict_layers includes " + block + " but it has no nextn.* tensors");
+    }
     // NextN blocks follow the decoder; the drafter loads its own weights.
     s.layers -= nextn;
     if (nextn) s.compress_ratios.resize(s.layers);
