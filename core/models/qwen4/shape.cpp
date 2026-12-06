@@ -164,6 +164,7 @@ std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::st
     uint32_t value;
   } counts[] = {
       {"block_count", s.layers},
+      {"context_length", s.context},
       {"ssm.group_count", s.gdn_kh},
       {"full_attention_interval", s.attn_interval},
       {"expert_feed_forward_length", s.ff},

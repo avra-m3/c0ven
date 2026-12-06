@@ -224,6 +224,12 @@ int main() {
     EXPECT(names(mismatches(m, t), "ple.conv_kernel"), "reject a PLE convolution width of three");
   }
 
+  {
+    auto m = good_meta();
+    m["qwen4exp.context_length"] = (int64_t)0;
+    EXPECT(names(mismatches(m, tensors_for(kExperts)), "context_length is 0"), "reject a zero trained context");
+  }
+
   // Quantised rows use block bytes for the cut, both in the staging buffer and in the shard.
   {
     std::array<uint8_t, 5 * Q8_BLOCK> data{};
