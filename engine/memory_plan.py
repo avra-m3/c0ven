@@ -16,6 +16,7 @@ from itertools import pairwise
 from pathlib import Path
 
 from engine.api.interface import PAGE_CELLS
+from engine.gguf_files import shard_identity, shard_paths
 
 GIB = 2**30
 MIB = 2**20
@@ -427,13 +428,13 @@ class MemoryPlan:
 
 def working_file(cache: Path, model: Path, o: PlanOptions, more: str) -> Path:
     """Where the core's working memory per card is kept between starts, in `ENGINE_CACHE_DIR`: a file for
-    each model file, engine version, and set of options that changes what the core allocates before its experts.
-    `more` names the rest of those options (the draft layer, the vision encoder, ...)."""
-    st = model.stat()
+    each model's shard identities, engine version, and set of options that changes what the core allocates before its
+    experts. `more` names the rest of those options (the draft layer, the vision encoder, ...).
+    Raise OSError if a shard or VERSION is missing or inaccessible."""
     version = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
     key = "\n".join(
         (
-            f"{model.resolve()} {st.st_size} {st.st_mtime_ns}",
+            shard_identity(shard_paths(model)),
             version,
             f"cards={o.cards} vram={o.usable_vram} slots={o.slots} context={o.context} kv_tokens={o.kv_tokens} "
             f"prefix_pages={o.cached_prefix_pages}",

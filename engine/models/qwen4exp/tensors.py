@@ -20,7 +20,7 @@ from typing import cast
 
 import gguf
 
-from engine.gguf_files import shard_paths
+from engine.gguf_files import shard_identity, shard_paths
 
 TABLES = Path(__file__).resolve().parents[3] / "docs" / "model"
 TSV = TABLES / "tensors-IQ3_S.tsv"
@@ -267,14 +267,7 @@ def from_gguf_cached(path: Path, cache: Path | None) -> TensorTable:
     if cache is None:
         return from_gguf(path)
     paths = shard_paths(path)
-    identity = [f"form {_CACHE_FORM}"]
-    for shard in paths:
-        resolved = shard.resolve()
-        stat = resolved.stat()
-        identity.append(
-            f"{str(resolved)!r} {stat.st_dev} {stat.st_ino} {stat.st_size} {stat.st_mtime_ns} {stat.st_ctime_ns}"
-        )
-    key = "\n".join(identity)
+    key = f"form {_CACHE_FORM}\n{shard_identity(paths)}"
     file = cache / f"tensors-{hashlib.sha256(key.encode()).hexdigest()[:16]}.tsv"
     if file.is_file() and fields_path(file).is_file():
         return replace(from_tsv(file), shard_paths=paths)
