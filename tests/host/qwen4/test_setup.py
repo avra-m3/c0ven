@@ -1,11 +1,13 @@
 """Qwen4 has a separate planner despite sharing the Flash-Next GGUF architecture."""
 
 import json
+import struct
 from pathlib import Path
 
 import gguf
 import pytest
 
+from engine.memory_plan import PlanError
 from engine.models import ModelSetup
 from engine.models.qwen4 import setup
 from engine.models.qwen4.tensors import table_of
@@ -69,6 +71,14 @@ def test_first_load_matches_the_core_fit(tmp_path: Path, cards: int, plain: floa
 def test_qwen4_plan_refuses_the_flash_next_mtp_router():
     with pytest.raises(ValueError, match="Qwen4 MTP needs a 256 by 2048 router"):
         setup.open_config(None, plan_options(context=4096, slots=1), draft=COMMITTED)
+
+
+def test_qwen4_plan_refuses_the_flash_next_dflash_width(tmp_path: Path):
+    header = json.dumps({"layers.0.self_attn.k_proj.weight": {"shape": [512, 2560]}}).encode()
+    (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+    (tmp_path / "config.json").write_text(json.dumps({"hidden_size": 2560}))
+    with pytest.raises(PlanError, match=r"hidden_size 2560 .* Qwen4.*2048"):
+        setup.open_config(None, plan_options(context=4096, slots=1), draft=tmp_path)
 
 
 @pytest.mark.parametrize("cards", [1, 2])
