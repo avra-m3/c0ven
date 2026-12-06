@@ -502,6 +502,8 @@ void Model::df_start(uint32_t slot, uint32_t first) {
   dffirst_[slot] = first;
 }
 
+bool Model::df_on_card(uint32_t c) const { return df_on_ && cards_.at(c)->df; }
+
 std::vector<TraceRow> Model::df_trace(uint32_t c) const {
   const DfCard *D = df_on_ ? cards_.at(c)->df.get() : nullptr;
   if (!D || !D->trace.count(D->last)) return {};
