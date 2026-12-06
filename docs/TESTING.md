@@ -111,6 +111,15 @@ checkout (A), and stops at the first failure. Both trees are built first. Each r
 python3 tools/check.py --a <main checkout> --model <first shard> --out <dir> [--claim decode|prompt|near-full] [--rounding]
 ```
 
+For Qwen4, pass `--test-profile qwen4` and the Qwen4 first shard to `--model`. The profile runs the shared
+kernel tests, the Qwen4 feature and drafter tests, and the Qwen4 API and encoder edges. It uses Qwen4 rows in
+`matvec_test`. Set `--qwen4-dflash-dir` and `--qwen4-mtp-dir` for the drafter CTests, or set `QWEN4_DFLASH_DIR`
+and `QWEN4_MTP_DIR`. There is no Qwen4 BF16 KL reference, so the profile omits KL and rejects `--rounding`.
+
+Repeat `--engine-arg=FLAG` to pass engine flags to both servers, for example `--engine-arg=--no-draft` or
+`--engine-arg=--draft-dir=<dir>`. The CTest directories and the served drafter are independent. Leave out
+`--baselines` to run a fresh A arm and neither read nor write stored runs.
+
 | Step | What runs | Stops the change when |
 | --- | --- | --- |
 | 2. GPU tests | `ctest -L gpu` without `api_test`, `vision_test` and `encoder_test` | any fails |
