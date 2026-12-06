@@ -283,7 +283,9 @@ void Model::fetch_experts(uint32_t c, const std::vector<std::vector<uint32_t>> &
     getrusage(RUSAGE_THREAD, &r0);
     std::fill(done.begin(), done.end(), 0);
     for (uint32_t e : order[l]) {
-      if (zeEventQueryStatus(routed) == ZE_RESULT_SUCCESS) break;
+      const ze_result_t status = zeEventQueryStatus(routed);
+      if (status == ZE_RESULT_SUCCESS) break;
+      if (status != ZE_RESULT_NOT_READY) ZE_CHECK(status);
       one(hl, slot, e);
       done[e] = 1;
     }
