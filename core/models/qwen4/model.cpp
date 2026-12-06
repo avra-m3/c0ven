@@ -22,6 +22,7 @@
 
 #include "ggml.h"
 #include "load/runs.h"
+#include "models/qwen4/expert_budget.h"
 #include "models/qwen4/layout.h"
 #include "models/qwen4/packed_weights.h"
 #include "models/shared/split_decode.h"
@@ -1011,12 +1012,7 @@ void Model::load_experts(bool first) {
     uint64_t gh = align256((uint64_t)cards_[0]->ff * g.row_bytes());
     stg_bytes[l] = 2 * gh + align256(d.bytes / shape_.experts / ncards_);
   }
-  auto staging = [&](uint64_t n) {
-    if (tmax_ == 0) return (uint64_t)0;
-    uint64_t mx = 0;
-    for (uint32_t l = 0; l < shape_.layers; l++) mx = std::max(mx, (shape_.experts - n) * stg_bytes[l]);
-    return 2 * mx;
-  };
+  const ExpertBudget sizing{shape_.experts, per_set, tmax_ ? *std::max_element(stg_bytes.begin(), stg_bytes.end()) : 0};
   uint64_t budget = UINT64_MAX;
   for (auto &card : cards_) {
     uint64_t total = rt_->cards()[card->c].memory,
@@ -1044,13 +1040,11 @@ void Model::load_experts(bool first) {
     if (first && !opt_.routing_profile->empty())
       profile = read_routing_profile(*opt_.routing_profile, shape_.layers, shape_.experts);
   } else if (first) {
-    n = std::min<uint64_t>(shape_.experts, budget / per_set);
-    while (n > 0 && n * per_set + staging(n) > budget) n--;
-    if (opt_.experts_per_layer >= 0) n = std::min<uint64_t>(n, (uint64_t)opt_.experts_per_layer);
+    n = sizing.fit(budget, opt_.experts_per_layer);
     nslots_cached_ = (uint32_t)n;
     if (!opt_.routing_profile->empty())
       profile = read_routing_profile(*opt_.routing_profile, shape_.layers, shape_.experts);
-  } else if (n * per_set + staging(n) > budget) {
+  } else if (sizing.required(n) > budget) {
     throw std::runtime_error("the cards no longer have room for the experts they cached before the sleep");
   }
 
