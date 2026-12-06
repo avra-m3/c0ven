@@ -24,3 +24,10 @@ def test_the_architecture_is_the_model_files(tmp_path: Path):
 def test_arch_names_the_architecture_without_a_model():
     with pytest.raises(SystemExit, match="'testarch' is not supported"):
         main(["--arch", "testarch"])
+
+
+def test_arch_does_not_override_a_file(tmp_path: Path):
+    path = tmp_path / "model.gguf"
+    write_gguf(path, "qwen4exp")
+    with pytest.raises(SystemExit, match="expected qwen4exp"):
+        main(["--model", str(path), "--arch", "qwen4"])

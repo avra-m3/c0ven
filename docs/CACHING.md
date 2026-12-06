@@ -215,8 +215,8 @@ any checkpoint. Any whole blocks already held by an in-memory checkpoint are sha
 running state cannot be wound back, so a checkpoint on disk serves only a prompt that starts with all of it, as in
 memory. Checkpoints shorter than 1,024 tokens, and those with an image before their end, stay off disk.
 
-The folder keeps its checkpoints across restarts of the server, for the same model file, version, number of cards and
-`--context`. It holds `--kv-disk-gib` GiB at most, 64 by default, and the checkpoints used longest ago go first, at
+The folder keeps its checkpoints across restarts for the same model files, version, card count and `--context`.
+For a split GGUF, replacing any shard, including the PLE table, starts a fresh cache. The folder holds `--kv-disk-gib` GiB at most, 64 by default, and the checkpoints used longest ago go first, at
 a write and when the server starts. One
 server uses a folder at a time. The STATS line counts what it holds and its writes and reads (`kv_disk_*`).
 

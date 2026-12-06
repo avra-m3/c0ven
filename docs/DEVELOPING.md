@@ -88,7 +88,9 @@ the expert types of Unsloth's files).
 A GPU test also skips when Level Zero lists no GPU, unless `ENGINE_EXPECT_GPUS` is set; then it fails. `api_test`
 checks only for the model, since the C ABI does not say why `engine_open` failed.
 
-For Qwen4, set `QWEN4_35B_GGUF` to a GGUF or its first shard.
+For Qwen4, set `QWEN4_35B_GGUF` to a GGUF or its first shard and run
+`python -m pytest tests/end_to_end/qwen4/test_model.py` to check the tokenizer, template and memory plan
+without a card.
 For the DFlash 2 CPU comparison, also set `QWEN4_DFLASH_DIR` and run `ctest -R ^qwen4_dflash_test$`.
 With the same model and draft directory, `qwen4_dflash_provider_gpu_test` compares the bound provider with the
 model's recorded passes. For the raw MTP equivalent, set `QWEN4_MTP_DIR` and run `qwen4_mtp_provider_gpu_test`.
