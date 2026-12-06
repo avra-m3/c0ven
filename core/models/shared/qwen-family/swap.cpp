@@ -9,9 +9,9 @@
 #include <utility>
 
 #include "load/runs.h"
-#include "models/qwen4exp/model_impl.h"
+#include "model_impl.h"
 
-namespace engine::qwen4exp {
+namespace engine::QWEN_MODEL {
 
 using namespace detail;
 
@@ -318,4 +318,4 @@ void Model::swap_maps(const SwapPlan &w) {
   hl.slot_of[w.out] = -1;
 }
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::QWEN_MODEL

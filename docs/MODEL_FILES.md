@@ -168,6 +168,11 @@ Their other tensors are Q4_K, Q5_K, Q6_K, Q8_0, IQ4_NL, BF16 and F32, which the 
 `ssm_alpha`, `ssm_beta` and the hyper-connections' inject weights as Q8_0, where the other files have F32; the engine
 holds those weights as BF16 and converts them from either type.
 
+### Qwen4-35B-A3B
+
+The [Qwen4 GGUF header](model/tensors-Qwen4-35B-A3B-UD-Q4_K_XL.json) uses the architecture key
+`qwen4exp` and an embedding width of 2,048.
+
 ### The image encoder
 
 The same repository at revision `1c04b8102ca5346f1faf4d9914503e378d713021`

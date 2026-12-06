@@ -3,11 +3,14 @@
 
 #include "api/drafter.h"
 
-namespace engine::qwen4exp {
+namespace engine::qwen_family {
 
 inline constexpr uint32_t kDraftMaxLayer = 3, kDraftMaxCap = STEP_MAX_RUN - 1;
 
 using MtpScores = std::vector<std::vector<Candidate>>;
+
+// A split prompt copies only the last STEP_MAX_RUN residuals of each run to its peer.
+void check_mtp_prompt_rows(const PromptPlan *prompt, const StepIn *rows, uint32_t n, const uint32_t *from);
 
 // The only target operations an MTP provider holds after binding.
 class MtpPasses {
@@ -36,4 +39,4 @@ class MtpDrafter final : public Drafter {
   MtpPasses &passes_;
 };
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::qwen_family

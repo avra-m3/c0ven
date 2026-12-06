@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace engine::qwen4exp {
+namespace engine::model_ops {
 
 // Runs a split decode step: submits parts 0 and 1, gathers n-gram rows and signals the n-gram event, then alternates
 // draining part mi, submitting part mi + 2, computing miss layer mi on the host, and signaling miss event mi. If an
@@ -83,4 +83,4 @@ void run_split_decode(uint32_t ncards, size_t nmiss, ExecPart &&execute_part, Sy
   finished = true;
 }
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::model_ops

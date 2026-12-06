@@ -234,7 +234,7 @@ layers, whose state has a fixed size.
 | --- | --- | --- |
 | Bookkeeping, in Python | Slots, the page table, reference counts, reservations, the checkpoint pool, finding a shared prefix. It handles only integers | `engine/seqstate/` |
 | Layout, one header | A page is 4 cells (`KV_PAGE_CELLS`, `shared/step.h`), one indexer block. Where each cell's K, V and indexer key sit. The kernels and the C++ code include the same header | `core/models/qwen4exp/layout.h` |
-| Bytes, in the core | Applies a plan's page changes, writes each slot's row of the page table to both cards, copies partial pages, saves and restores the fixed state | `core/models/qwen4exp/state.cpp`, `core/api/engine_api.cpp` |
+| Bytes, in the core | Applies a plan's page changes, writes each slot's row of the page table to both cards, copies partial pages, saves and restores the fixed state | `core/models/shared/qwen-family/state.cpp`, `core/api/engine_api.cpp` |
 
 The rules ([ADR-0033](adr/0033-paged-kv-kept-by-python.md)):
 
@@ -271,7 +271,7 @@ The rules ([ADR-0033](adr/0033-paged-kv-kept-by-python.md)):
 A context above the file's `context_length`, 262,144 tokens, rotates K, Q and the indexer's queries and pooled keys by YaRN, with
 `s = context / context_length` ([MODEL_LAYER.md, section 3.3](spec/MODEL_LAYER.md#33-rope-821-832),
 [ADR-0073](adr/0073-past-the-trained-context-the-rotation-is-scaled-by-yarn.md)). The core takes `s` from `max_ctx` and the file at
-load, in `core/models/qwen4exp/yarn.h`, so it is the same for every request on the server. K in the cache is stored
+load, in `shared/qwen-family/rope_scaling.h`, so it is the same for every request on the server. K in the cache is stored
 rotated, and so holds for that `s` only. The draft layers do not scale: they attend over a short window of positions.
 
 ### The indexer on two cards: split by position
@@ -663,7 +663,7 @@ The core counts which experts the requests route to. Between plans it lets the u
 cached ones used least, up to 64 in a round, shared out among the slots that wrote in the plan before (32 for two, 16
 for four): after a plan that ends a prompt, and otherwise once the time the CPU's misses have cost since the last
 round reaches that round's time, at least 4 plans and at most 16 after it
-(`core/models/qwen4exp/swap.cpp`, `core/api/swap_cadence.h`). While a slot reads its prompt and no slot writes, no
+(`core/models/shared/qwen-family/swap.cpp`, `core/api/swap_cadence.h`). While a slot reads its prompt and no slot writes, no
 round runs; while any slot writes, rounds keep this cadence beside the prompt, and the prompt's routing stays out of
 the counts ([ADR-0074](adr/0074-swap-rounds-beside-a-prompt.md)). A missed layer's cost is a line through the decode steps'
 times against their missed layers, for each step width. Until a round is timed and a cost is fitted, a round follows

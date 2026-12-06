@@ -1,5 +1,4 @@
-// The positions images give a prompt's cells (docs/spec/MODEL_VISION.md, section 4.2), as plain functions so a test
-// can check them without a card.
+// Qwen's image positions after 2×2 patch merging (docs/spec/MODEL_VISION.md, section 4.2).
 #pragma once
 
 #include <algorithm>
@@ -7,7 +6,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace engine::qwen4exp {
+namespace engine::qwen_family {
 
 // One image's block of placeholder tokens: it starts at cell first and holds grid_h / 2 rows of grid_w / 2 tokens.
 struct ImageBlock {
@@ -49,4 +48,4 @@ inline const ImageBlock *mrope_image_at(const std::vector<ImageBlock> &images, u
   return nullptr;
 }
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::qwen_family

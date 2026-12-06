@@ -22,7 +22,7 @@
 #include "ggml.h"
 #include "load/runs.h"
 #include "models/qwen4exp/layout.h"
-#include "models/qwen4exp/split_decode.h"
+#include "models/shared/split_decode.h"
 #include "quant.h"
 #include "util/cache_dir.h"
 
@@ -187,7 +187,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   pool_ = std::make_unique<Pool>(opt_.cpu_threads > 1 ? opt_.cpu_threads - 1 : 0, true);
   cpu_ = std::make_unique<CpuExperts>(*pool_);
   info_.loader_threads = loader_threads();
-  ngram_ = std::make_unique<Ngram>(gguf_, 1u << 20, 128, opt_.ngram_in_ram, info_.loader_threads,
+  ngram_ = std::make_unique<qwen_family::Ngram>(gguf_, 1u << 20, 128, opt_.ngram_in_ram, info_.loader_threads,
                                    opt_.ngram_huge_bytes);
   info_.ngram_in_ram = ngram_->in_ram();
   info_.ngram_cache_rows = ngram_->cache_rows();
@@ -266,10 +266,11 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   use_.assign((size_t)shape_.layers * shape_.experts, 0.0f);
   load_cards(true);
   if (df_on_)
-    drafter_ = std::make_unique<DflashDrafter>(static_cast<DflashPasses &>(*this), opt_.slots, opt_.max_ctx,
-                                               shape_.vocab, dfc_.targets);
+    drafter_ = std::make_unique<qwen_family::DflashDrafter>(static_cast<DflashPasses &>(*this), opt_.slots,
+                                                           opt_.max_ctx, shape_.vocab, dfc_.targets);
   else if (mtp_shape_)
-    drafter_ = std::make_unique<MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots, opt_.max_ctx, shape_.vocab);
+    drafter_ = std::make_unique<qwen_family::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots,
+                                                        opt_.max_ctx, shape_.vocab);
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -1661,7 +1662,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   const bool host_events = !host_poll_ && !miss_layers_.empty();
   if (host_events) {
     for (uint32_t i = 0; i < miss_events_->size(); i++) ZE_CHECK(zeEventHostReset((*miss_events_)[i]));
-    run_split_decode(
+    model_ops::run_split_decode(
         ncards_, miss_layers_.size(),
         [&](uint32_t c, uint32_t part) { cards_[c]->lists.at(key)->execute_part(part); },
         [&](uint32_t c, uint32_t part) { cards_[c]->lists.at(key)->synchronize_part(part); }, gather_ngram,
