@@ -87,6 +87,15 @@ Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<st
     const uint32_t nextn = size_of(meta, "nextn_predict_layers");
     if (nextn && (nextn >= s.layers || s.compress_ratios.size() != s.layers))
       throw std::runtime_error("nextn_predict_layers and attention.compress_ratios do not match block_count");
+    for (uint32_t l = s.layers - nextn; l < s.layers; l++) {
+      const std::string block = "blk." + std::to_string(l) + ".";
+      const auto first = tensors.lower_bound(block);
+      if (first == tensors.end() || !first->first.starts_with(block)) continue;
+      const std::string prediction = block + "nextn.";
+      const auto tail = tensors.lower_bound(prediction);
+      if (tail == tensors.end() || !tail->first.starts_with(prediction))
+        throw std::runtime_error("nextn_predict_layers includes " + block + " but it has no nextn.* tensors");
+    }
     // NextN blocks follow the decoder; the drafter loads its own weights.
     s.layers -= nextn;
     if (nextn) s.compress_ratios.resize(s.layers);
@@ -101,9 +110,13 @@ Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<st
   s.ple_heads = (uint32_t)ints_of(meta, "ple.head_vocab_sizes").size();
   s.ple_row = size_of(meta, "embedding_length_per_layer_input");
   s.ple_dil = size_of(meta, "ple.ngram_size");
+  s.ple_conv = size_of(meta, "ple.conv_kernel");
   auto out = tensors.find("output.weight");
   if (out == tensors.end()) throw std::runtime_error("tensor missing from the model: output.weight");
   if (out->second.shape.size() != 2) throw std::runtime_error("output.weight is not a matrix");
+  if (out->second.shape[0] != s.embd)
+    throw std::runtime_error("output.weight width is " + std::to_string(out->second.shape[0]) +
+                             ", expected embedding_length " + std::to_string(s.embd));
   if (out->second.shape[1] > UINT32_MAX) throw std::runtime_error("output.weight has too many rows");
   s.vocab = (uint32_t)out->second.shape[1];
   return s;
@@ -131,6 +144,7 @@ std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::st
       {"the largest of attention.compress_ratios", s.idx_block, Q_IDX_BLOCK},
       {"expert_used_count", s.used, Q_USED},
       {"ple.ngram_size", s.ple_dil, Q_PLE_DIL},
+      {"ple.conv_kernel", s.ple_conv, Q_PLE_HIST / Q_PLE_DIL + 1},
   };
   for (const auto &f : sizes)
     if (f.file != f.built)
@@ -150,6 +164,7 @@ std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::st
     uint32_t value;
   } counts[] = {
       {"block_count", s.layers},
+      {"context_length", s.context},
       {"ssm.group_count", s.gdn_kh},
       {"full_attention_interval", s.attn_interval},
       {"expert_feed_forward_length", s.ff},
@@ -189,15 +204,28 @@ std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::st
       {"ffn_down_exps.weight", {s.ff, s.embd, s.experts}},
       {"ffn_gate_inp.weight", {s.embd, s.experts}},
   };
-  for (uint32_t l = 0; l < s.layers; l++)
-    for (const auto &w : weights) {
-      const std::string name = "blk." + std::to_string(l) + "." + w.name;
+  for (uint32_t l = 0; l < s.layers; l++) {
+    const std::string block = "blk." + std::to_string(l) + ".";
+    const auto check = [&](const char *suffix, const std::vector<uint64_t> &expected) {
+      const std::string name = block + suffix;
       auto it = tensors.find(name);
       if (it == tensors.end())
         bad.push_back(name + " is missing");
-      else if (it->second.shape != w.shape)
-        bad.push_back(name + " is " + shape_text(it->second.shape) + ", expected " + shape_text(w.shape));
+      else if (it->second.shape != expected)
+        bad.push_back(name + " is " + shape_text(it->second.shape) + ", expected " + shape_text(expected));
+    };
+    for (const auto &w : weights) check(w.name, w.shape);
+    const auto gate = tensors.find(block + "ffn_gate_exps.weight");
+    const auto up = tensors.find(block + "ffn_up_exps.weight");
+    if (gate != tensors.end() && up != tensors.end() && gate->second.type != up->second.type)
+      bad.push_back(gate->first + " is " + ggml_type_label(gate->second.type) + ", but " +
+                    up->first + " is " + ggml_type_label(up->second.type));
+    if (!s.attn(l)) {
+      const uint64_t qkv_rows = (2ull * s.gdn_kh + s.gdn_vh) * s.gdn_d;
+      check("attn_qkv_gate.weight", {s.embd, qkv_rows + s.gdn_inner});
+      check("ssm_beta_alpha.weight", {s.embd, 2ull * s.gdn_vh});
     }
+  }
   return bad;
 }
 
@@ -219,6 +247,7 @@ MtpShape read_mtp_shape(const std::string &dir, const Shape &target, const std::
 }
 
 std::vector<std::string> split_mismatches(const Shape &s, const std::map<std::string, GgufTensor> &tensors, uint32_t n) {
+  if (n != 1 && n != 2) return {"card count " + std::to_string(n) + " is unsupported; expected 1 or 2"};
   std::vector<std::string> bad;
   const struct {
     const char *name;
@@ -232,13 +261,16 @@ std::vector<std::string> split_mismatches(const Shape &s, const std::map<std::st
   for (const auto &f : shared)
     if (f.value % n) bad.push_back(std::string(f.name) + " " + std::to_string(f.value) + " does not divide equally");
   for (uint32_t l = 0; l < s.layers; l++) {
-    const std::string name = "blk." + std::to_string(l) + ".ffn_down_exps.weight";
-    auto it = tensors.find(name);
-    if (it == tensors.end()) continue;
-    const uint32_t block = quant_block_values(it->second.type);
-    if (block && (s.ff / n) % block)
-      bad.push_back(name + ": a card's " + std::to_string(s.ff / n) + " columns are not whole blocks of " +
-                    std::to_string(block));
+    const std::string prefix = "blk." + std::to_string(l) + ".ffn_down_";
+    for (const char *suffix : {"exps.weight", "shexp.weight"}) {
+      const std::string name = prefix + suffix;
+      auto it = tensors.find(name);
+      if (it == tensors.end()) continue;
+      const uint32_t block = quant_block_values(it->second.type);
+      if (block && (s.ff / n) % block)
+        bad.push_back(name + ": a card's " + std::to_string(s.ff / n) + " columns are not whole blocks of " +
+                      std::to_string(block) + " for " + ggml_type_label(it->second.type));
+    }
   }
   return bad;
 }
