@@ -29,6 +29,19 @@ def test_arch_names_the_architecture_without_a_model():
         main(["--arch", "testarch"])
 
 
+@pytest.mark.parametrize(
+    ("flag", "value", "error"),
+    [
+        ("--context", "4097", "multiple of 4"),
+        ("--slots", "9", "at most 8 slots"),
+        ("--context", "4", "at least 64"),
+    ],
+)
+def test_qwen4_plan_rejects_unservable_options(flag: str, value: str, error: str, capsys: pytest.CaptureFixture[str]):
+    assert main(["--arch", "qwen4", "--context", "4096", flag, value]) == 1
+    assert error in capsys.readouterr().out
+
+
 def test_serve_image_can_plan_qwen4_without_a_model(tmp_path: Path):
     root = Path(__file__).resolve().parents[2]
     serve = (root / "Dockerfile").read_text().split(" AS serve\n", 1)[1]
