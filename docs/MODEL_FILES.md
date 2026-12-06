@@ -54,8 +54,9 @@ it can be mounted read-only.
 | The tokenizer and chat template | the GGUF's metadata | `--tokenizer <tokenizer.json>`, `--chat-template <chat_template.jinja>` |
 
 Without `--tokenizer`, the front end builds the tokenizer from the GGUF's vocabulary, merges and token types, with
-the pre-tokenizer that `tokenizer.ggml.pre` names: `qwen35` (Flash-Next's) or `joyai-llm` (DeepSeek-V3's splits, with
-no normalizer). It refuses a file with any other value or none; give that model's `tokenizer.json` instead.
+the pre-tokenizer that `tokenizer.ggml.pre` names. `qwen35` (Flash-Next) uses NFC normalization. `qwen4` uses the
+same splits without normalization and takes a whole piece when it is in the vocabulary. `joyai-llm` uses DeepSeek-V3's
+splits without normalization. For other values or a missing key, give the model's `tokenizer.json`.
 
 A missing drafter or encoder is not an error: the engine runs without it. The core takes a directory that holds
 `model.safetensors` and `config.json` as DFlash 2's and any other as the MTP layer's. It refuses a directory that

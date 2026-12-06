@@ -12,7 +12,9 @@ import json
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
-from jinja2 import TemplateError, meta
+from jinja2 import TemplateError, meta, nodes
+from jinja2.ext import Extension
+from jinja2.parser import Parser
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from frontend.output import ToolCallFormat, call_format
@@ -26,6 +28,16 @@ _PROBE: list[dict[str, JSON]] = [{"role": "user", "content": "Hi"}]
 
 class TemplateFailed(ValueError):
     """The template refused the conversation (its own `raise_exception`, or a render error)."""
+
+
+class _Generation(Extension):
+    """Render the marked assistant text. Inference does not need its training mask."""
+
+    tags = {"generation"}  # noqa: RUF012 -- Jinja extensions declare their tags on the class.
+
+    def parse(self, parser: Parser) -> list[nodes.Node]:
+        next(parser.stream)
+        return parser.parse_statements(("name:endgeneration",), drop_needle=True)
 
 
 def _raise(message: str) -> NoReturn:
@@ -75,7 +87,7 @@ class Efforts:
 class ChatTemplate:
     def __init__(self, source: str) -> None:
         env = ImmutableSandboxedEnvironment(
-            trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]
+            trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", _Generation]
         )
         env.filters["tojson"] = _tojson
         env.globals["raise_exception"] = _raise  # pyright: ignore[reportArgumentType]
