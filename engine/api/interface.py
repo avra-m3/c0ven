@@ -203,6 +203,8 @@ class EngineFacts:
     decode_weight: int = 0
     """What a decode token is worth in prompt rows when the scheduler sizes a prompt piece beside writers. 0: decode
     does not count."""
+    experts_floor: int | None = None
+    """Experts per layer the core keeps room for with the whole KV pool backed; None: not reported."""
 
 
 IMAGE_PATCH_BYTES = 768
