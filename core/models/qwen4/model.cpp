@@ -1683,7 +1683,15 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
         [&](size_t mi) noexcept { return zeEventHostSignal((*miss_events_)[(uint32_t)mi]) == ZE_RESULT_SUCCESS; },
         []() noexcept { return ze::queue_stuck(); }, []() noexcept { ze::mark_stuck(); });
   } else {
-    for (uint32_t c = ncards_; c-- > 0;) cards_[c]->lists.at(key)->execute();
+    for (uint32_t c = ncards_; c-- > 0;) {
+      try {
+        cards_[c]->lists.at(key)->execute();
+      } catch (...) {
+        // Higher-numbered cards have already submitted lists that wait for this peer.
+        if (c + 1 < ncards_) ze::mark_stuck();
+        throw;
+      }
+    }
     gather_ngram();
     for (uint32_t l = 0; l < shape_.layers; l++) {
       // The layer's records (ADR-0011): spin until card 0 publishes each row's for this step; then all the rows'
