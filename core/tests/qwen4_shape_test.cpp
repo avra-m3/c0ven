@@ -129,6 +129,14 @@ int main() {
     ratios.push_back(4);
     const auto decoder = read_shape(with_nextn, t);
     EXPECT(decoder.layers == 40 && shape_mismatches(decoder, t).empty(), "NextN is not a decoder layer");
+    add(t, "blk.40.nextn.eh_proj.weight", {2 * Q_EMBD, Q_EMBD});
+    EXPECT(read_shape(with_nextn, t).layers == 40, "accept a materialized NextN block");
+    with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)2;
+    const auto tail_error = read_error(with_nextn, t);
+    EXPECT(tail_error.find("nextn_predict_layers") != std::string::npos &&
+               tail_error.find("blk.39.") != std::string::npos,
+           "NextN cannot hide a decoder block");
+    with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)1;
     ratios.pop_back();
     EXPECT(!read_error(with_nextn, t).empty(), "cannot truncate an incomplete per-block table");
     with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)42;
