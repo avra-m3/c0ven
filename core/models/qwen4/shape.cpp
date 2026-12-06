@@ -201,15 +201,23 @@ std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::st
       {"ffn_down_exps.weight", {s.ff, s.embd, s.experts}},
       {"ffn_gate_inp.weight", {s.embd, s.experts}},
   };
-  for (uint32_t l = 0; l < s.layers; l++)
-    for (const auto &w : weights) {
-      const std::string name = "blk." + std::to_string(l) + "." + w.name;
+  for (uint32_t l = 0; l < s.layers; l++) {
+    const std::string block = "blk." + std::to_string(l) + ".";
+    const auto check = [&](const char *suffix, const std::vector<uint64_t> &expected) {
+      const std::string name = block + suffix;
       auto it = tensors.find(name);
       if (it == tensors.end())
         bad.push_back(name + " is missing");
-      else if (it->second.shape != w.shape)
-        bad.push_back(name + " is " + shape_text(it->second.shape) + ", expected " + shape_text(w.shape));
+      else if (it->second.shape != expected)
+        bad.push_back(name + " is " + shape_text(it->second.shape) + ", expected " + shape_text(expected));
+    };
+    for (const auto &w : weights) check(w.name, w.shape);
+    if (!s.attn(l)) {
+      const uint64_t qkv_rows = (2ull * s.gdn_kh + s.gdn_vh) * s.gdn_d;
+      check("attn_qkv_gate.weight", {s.embd, qkv_rows + s.gdn_inner});
+      check("ssm_beta_alpha.weight", {s.embd, 2ull * s.gdn_vh});
     }
+  }
   return bad;
 }
 
