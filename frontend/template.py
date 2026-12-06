@@ -19,6 +19,7 @@ from jinja2.parser import Parser
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from frontend.output import ToolCallFormat, call_format
+from frontend.prompt_segments import PromptSegments, mark_qwen4_data
 
 type JSON = Any
 
@@ -102,7 +103,7 @@ class Efforts:
 
 
 class ChatTemplate:
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str, *, qwen4: bool = True) -> None:
         env = ImmutableSandboxedEnvironment(
             trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", _Generation]
         )
@@ -113,6 +114,7 @@ class ChatTemplate:
         """The format the template teaches the model to write tool calls in."""
         parsed = env.parse(source)
         self._variables = meta.find_undeclared_variables(parsed)
+        self._segmented = qwen4 and mark_qwen4_data(parsed)
         self._template = env.from_string(parsed)
         self.efforts = self._efforts()
         """The reasoning efforts the template accepts."""
@@ -145,6 +147,13 @@ class ChatTemplate:
         if c.preserve_thinking is not None and "drop_thinking" in self._variables:
             variables["drop_thinking"] = not c.preserve_thinking
         try:
+            if self._segmented:
+                segments = PromptSegments()
+                variables["messages"] = [
+                    {**m, "content": list(content.parts)} if isinstance(content := m.get("content"), TextParts) else m
+                    for m in c.messages
+                ]
+                return segments.finish(self._template.render(**variables, prompt_segments=segments))
             return self._template.render(**variables)
         except TemplateFailed:
             raise
