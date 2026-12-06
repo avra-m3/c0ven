@@ -116,6 +116,12 @@ class ModelMemory:
     """Per-card prompt staging per uncached expert when groups differ; empty: all hold `staging_per_uncached`."""
     page_classes: int = 0
     """KV page pool classes (1 or 2 for grouped layouts); 0: equal to `cards`."""
+    min_context: int = 1
+    """The shortest supported context, in tokens."""
+    context_multiple: int = 1
+    """The required context alignment, in tokens."""
+    max_slots: int | None = None
+    """The maximum supported slot count, if the model limits it."""
 
     def __post_init__(self) -> None:
         if self.card_weights and len(self.card_weights) != self.cards:
@@ -563,7 +569,7 @@ def _what_fits(m: ModelMemory, o: PlanOptions, limit: int | None) -> str:
             break
     context = o.context
     while context > 4096:
-        context //= 2
+        context = context // (2 * m.context_multiple) * m.context_multiple
         if _fits(m, replace(o, context=context, kv_tokens=0), limit):
             fits.append(f"--context {context} (with --slots {o.slots})")
             break
@@ -627,8 +633,14 @@ def _layer_experts(
 def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     if o.slots < 1:
         raise PlanError("at least one slot")
+    if m.max_slots is not None and o.slots > m.max_slots:
+        raise PlanError(f"at most {m.max_slots} slots are supported, got {o.slots}")
+    if m.min_context > 1 and o.context < m.min_context:
+        raise PlanError(f"context must be at least {m.min_context} tokens, got {o.context}")
     if not 0 < o.context <= m.max_context:
         raise PlanError(f"context {o.context} outside 1..{m.max_context}")
+    if o.context % m.context_multiple:
+        raise PlanError(f"context must be a multiple of {m.context_multiple} tokens, got {o.context}")
     vram = o.usable_vram
     if vram is None:
         raise PlanError("no card was read and --card-memory is not set")

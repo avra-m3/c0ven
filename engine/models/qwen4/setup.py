@@ -3,6 +3,7 @@
 from dataclasses import replace
 from pathlib import Path
 
+from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import OpenConfig
 from engine.memory_plan import MemoryPlan, PlanOptions, plan
 from engine.models.qwen4.tensors import split_of, table_of
@@ -45,7 +46,14 @@ def open_config(
         width = table.field(f"{table.architecture}.embedding_length")
         if router != (256, width):
             raise ValueError(f"Qwen4 MTP needs a 256 by {width} router; the manifest gives {router}")
-    mp = plan(model_memory(table, options.cards, shapes, split_of, _WORKING), options)
+    # The native prompt needs a full 64-token tile; the indexer addresses context in four-token blocks.
+    memory = replace(
+        model_memory(table, options.cards, shapes, split_of, _WORKING),
+        min_context=64,
+        context_multiple=4,
+        max_slots=MAX_STEP_SLOTS,
+    )
+    mp = plan(memory, options)
     return open_from_plan(
         table,
         options,
