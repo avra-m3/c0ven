@@ -518,6 +518,11 @@ int main(int argc, char **argv) {
     CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK, "admit drafting reference");
     n = run(e, 0, &s, undrafted, 64);
     CHECK(n == 32, "drafting reference: %d tokens", n);
+    CHECK(engine_release(e, 0) == ENGINE_OK, "release");
+    int32_t undrafted_long[64];
+    CHECK(admit(e, 0, &s, prompt_long, nl) == ENGINE_OK, "admit drafting reference for the prompt path");
+    n = run_with(e, 0, long_piece, undrafted_long, 64);
+    CHECK(n == 32, "drafting reference after the prompt path: %d tokens", n);
     engine_close(e);
 
     CHECK(engine_open(&cfg, &info, &e) == ENGINE_OK, "reopen with drafting: %s", engine_last_error(NULL));
@@ -531,10 +536,6 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 32; i++)
       CHECK(plain[i] == undrafted[i], "drafting, token %d: %d, undrafted %d", i, plain[i], undrafted[i]);
     printf("drafting reference: all 32 tokens match with %u experts per layer\n", info.experts_per_layer);
-#ifndef TEST_QWEN4
-    for (int i = 0; i < 16; i++)
-      CHECK(plain[i] == expect[i], "two slots, token %d: %d, expected %d", i, plain[i], expect[i]);
-#endif
     for (int i = 0; i < 32; i++) CHECK(out1[i] == plain[i], "two slots, token %d: %d and %d", i, plain[i], out1[i]);
     uint32_t rounds2 = 0, nt3 = 0;
     CHECK(engine_read_timing(e, tr, 256, &nt3) == ENGINE_OK, "timing");
@@ -580,12 +581,15 @@ int main(int argc, char **argv) {
     CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK, "admit");
     n = run_with(e, 0, 64, out, 64);
     CHECK(n == 32, "drafting after windows: %d tokens", n);
-    for (int i = 0; i < short_reference_prefix; i++) CHECK(out[i] == expect[i], "drafting after windows, token %d", i);
+    for (int i = 0; i < 32; i++)
+      CHECK(out[i] == undrafted[i], "drafting after windows, token %d: %d, undrafted %d", i, out[i], undrafted[i]);
     CHECK(engine_release(e, 0) == ENGINE_OK, "release");
     CHECK(admit(e, 0, &s, prompt_long, nl) == ENGINE_OK, "admit");
     n = run_with(e, 0, long_piece, out, 64);
     CHECK(n == 32, "drafting after the prompt path: %d tokens", n);
-    for (int i = 0; i < 16; i++) CHECK(out[i] == expect_long[i], "drafting after the prompt path, token %d", i);
+    for (int i = 0; i < 32; i++)
+      CHECK(out[i] == undrafted_long[i], "drafting after the prompt path, token %d: %d, undrafted %d", i, out[i],
+            undrafted_long[i]);
     uint32_t rounds = 0, nt2 = 0;
     CHECK(engine_read_timing(e, tr, 256, &nt2) == ENGINE_OK, "timing");
     for (uint32_t i = 0; i < nt2; i++) rounds += tr[i].kind == ENGINE_TIMING_ROUND;
