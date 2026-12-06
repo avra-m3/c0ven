@@ -194,6 +194,13 @@ int main() {
            "reject a split across a shared down quantization block");
   }
 
+  {
+    const auto t = tensors_for(kExperts);
+    const auto s = read_shape(good_meta(), t);
+    EXPECT(names(split_mismatches(s, t, 4), "card count 4"), "reject four cards for the decoder split");
+    EXPECT(names(split_mismatches(s, t, 0), "card count 0"), "reject zero cards before dividing");
+  }
+
   // Quantised rows use block bytes for the cut, both in the staging buffer and in the shard.
   {
     std::array<uint8_t, 5 * Q8_BLOCK> data{};

@@ -239,6 +239,7 @@ MtpShape read_mtp_shape(const std::string &dir, const Shape &target, const std::
 }
 
 std::vector<std::string> split_mismatches(const Shape &s, const std::map<std::string, GgufTensor> &tensors, uint32_t n) {
+  if (n != 1 && n != 2) return {"card count " + std::to_string(n) + " is unsupported; expected 1 or 2"};
   std::vector<std::string> bad;
   const struct {
     const char *name;

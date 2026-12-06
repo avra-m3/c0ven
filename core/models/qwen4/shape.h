@@ -56,8 +56,8 @@ Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<st
 // attn_layers(), idx_blocks() and what is made from it need this to be empty: they divide by a size it checks.
 std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::string, GgufTensor> &tensors);
 
-// The same for sharing the model between n cards: each card takes an equal share of the heads, the expert width and the
-// vocabulary, and a share of a layer's down experts is a whole number of blocks.
+// The same for sharing the model between one or two cards: each card takes an equal share of the heads, the expert
+// width and the vocabulary, and a share of a layer's down experts is a whole number of blocks.
 std::vector<std::string> split_mismatches(const Shape &s, const std::map<std::string, GgufTensor> &tensors, uint32_t n);
 
 }  // namespace engine::qwen4
