@@ -291,6 +291,11 @@ Flash-Next's dump and its IQ3_S gate do not apply. The Qwen4 test reports the fi
 The program is Flash-Next's script with the checkpoint, the vLLM wheel, the GPU count and the version 2 header
 changed. Its perplexities are in the [KL set's table](#the-kl-set).
 
+The `agent` segment is in Flash-Next's chat format, and its special tokens, such as `<|im_start|>` and `<tool_call>`,
+have the same ids in Qwen4's tokenizer. Qwen4 has its own chat encoding (`encoding_qwen4.py` in the checkpoint), so
+the segment is likely unfamiliar to it: its Qwen4 perplexity of 88.05 and its `qwen4_kl_test` figures are not
+comparable with the other segments or with Flash-Next's.
+
 Copy the dump to `$FLASH_REF_DIR` on the B60 machine and set `QWEN4_35B_GGUF` to the first decoder shard.
 `ctest --test-dir build -V -R '^qwen4_kl_test$'` prints the results per segment and overall. A skipped test
 is not a quality result.
