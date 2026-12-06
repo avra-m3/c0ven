@@ -122,6 +122,8 @@ class ModelMemory:
     """The required context alignment, in tokens."""
     max_slots: int | None = None
     """The maximum supported slot count, if the model limits it."""
+    host_kv_only_if_streamed: bool = False
+    """Charge main KV host backing only when the pool exceeds the native resident allocation."""
 
     def __post_init__(self) -> None:
         if self.card_weights and len(self.card_weights) != self.cards:
@@ -682,8 +684,14 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         )
     if 0 < o.kv_tokens < o.context:
         raise PlanError(f"a KV pool of {o.kv_tokens:,} tokens holds no sequence of {o.context:,}")
-    # The host holds every page's K and V (the core's kv_host), and each slot's draft ring.
-    streamed = pages * PAGE_CELLS * m.kv_cell_host + o.slots * m.draft_kv_host
+    resident_cells = min(o.context, m.resident_cells)
+    host_pages = pages
+    if m.host_kv_only_if_streamed:
+        # The core rounds the pool up to the card count and sizes each slot's resident share in whole pages.
+        pool_pages = -(-pages // m.cards) * m.cards
+        resident_pages = o.slots * -(-resident_cells // PAGE_CELLS)
+        host_pages = pool_pages if 0 < resident_pages < pool_pages else 0
+    streamed = host_pages * PAGE_CELLS * m.kv_cell_host + o.slots * m.draft_kv_host
     checkpoints = o.checkpoints * m.checkpoint_bytes
     on_cards: tuple[tuple[int, ...], ...] = ()
     tiers: Tiers | None = None
@@ -745,7 +753,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         streamed_kv_bytes=streamed,
         checkpoint_bytes=checkpoints,
         pages=pages,
-        kv_resident_cells=min(o.context, m.resident_cells),
+        kv_resident_cells=resident_cells,
         ngram_bytes=m.ngram_bytes,
         card_weights=weights,
         card_free=card_free,
