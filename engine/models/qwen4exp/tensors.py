@@ -262,14 +262,19 @@ def to_tsv(table: TensorTable, path: Path) -> None:
 
 
 def from_gguf_cached(path: Path, cache: Path | None) -> TensorTable:
-    """`from_gguf`, kept in `cache` as a TSV and its fields' JSON, named by each shard's path, size and modification
-    time. A start after the first reads them, much faster than the GGUF's header."""
+    """`from_gguf`, kept in `cache` as a TSV and its fields' JSON. Each shard's path, device, inode, size, mtime
+    and ctime identify the table. A restart with unchanged shards can skip reading their headers."""
     if cache is None:
         return from_gguf(path)
     paths = shard_paths(path)
-    key = "\n".join(
-        [f"form {_CACHE_FORM}"] + [f"{p.resolve()} {p.stat().st_size} {p.stat().st_mtime_ns}" for p in paths]
-    )
+    identity = [f"form {_CACHE_FORM}"]
+    for shard in paths:
+        resolved = shard.resolve()
+        stat = resolved.stat()
+        identity.append(
+            f"{str(resolved)!r} {stat.st_dev} {stat.st_ino} {stat.st_size} {stat.st_mtime_ns} {stat.st_ctime_ns}"
+        )
+    key = "\n".join(identity)
     file = cache / f"tensors-{hashlib.sha256(key.encode()).hexdigest()[:16]}.tsv"
     if file.is_file() and fields_path(file).is_file():
         return replace(from_tsv(file), shard_paths=paths)
