@@ -40,6 +40,7 @@ engine_test(qwen4_image_capacity_test SOURCES qwen4_image_capacity_test.cpp)
 engine_test(qwen4_expert_budget_test SOURCES qwen4_expert_budget_test.cpp)
 engine_test(qwen4_expert_read_test SOURCES qwen4_expert_read_test.cpp)
 engine_test(qwen4_mtp_shape_test SOURCES qwen4_mtp_shape_test.cpp)
+engine_test(qwen4_draft_config_test SOURCES qwen4_draft_config_test.cpp)
 engine_test(model_values_test SOURCES model_values_test.cpp)
 engine_test(step_in_test SOURCES step_in_test.cpp)
 engine_test(step_fits_test SOURCES step_fits_test.cpp)
@@ -69,10 +70,16 @@ set_tests_properties(encoder_test PROPERTIES TIMEOUT 1800)
 engine_test(batch_test GPU SOURCES batch_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
 engine_test(pack_test GPU SOURCES pack_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
 engine_test(mtp_provider_gpu_test GPU SOURCES mtp_provider_gpu_test.cpp)
+engine_test(qwen4_mtp_provider_gpu_test GPU SOURCES mtp_provider_gpu_test.cpp)
+target_compile_definitions(qwen4_mtp_provider_gpu_test PRIVATE TEST_QWEN4)
 engine_test(mtp_provider_test SOURCES mtp_provider_test.cpp)
 engine_test(dflash_provider_test SOURCES dflash_provider_test.cpp)
 engine_test(dflash_provider_gpu_test GPU SOURCES dflash_provider_gpu_test.cpp)
+engine_test(qwen4_dflash_provider_gpu_test GPU SOURCES dflash_provider_gpu_test.cpp)
+target_compile_definitions(qwen4_dflash_provider_gpu_test PRIVATE TEST_QWEN4)
 engine_test(dflash_test GPU SOURCES dflash_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
+engine_test(qwen4_dflash_test GPU SOURCES dflash_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
+target_compile_definitions(qwen4_dflash_test PRIVATE TEST_QWEN4)
 engine_test(kl_test GPU SOURCES kl_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference/kl-set.jsonl kl-base-bf16.bin)
 set_tests_properties(kl_test PROPERTIES TIMEOUT 1800)
 
@@ -86,6 +93,6 @@ get_property(kernels GLOBAL PROPERTY ENGINE_KERNEL_TARGETS)
 add_dependencies(api_test ${kernels})
 
 # Numerical agreement cannot make a run with the wrong arena backing pass.
-set_tests_properties(batch_test pack_test mtp_provider_gpu_test dflash_provider_gpu_test dflash_test kl_test encoder_test
-  api_test PROPERTIES
-  FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+set_tests_properties(batch_test pack_test mtp_provider_gpu_test qwen4_mtp_provider_gpu_test dflash_provider_gpu_test
+  qwen4_dflash_provider_gpu_test dflash_test qwen4_dflash_test kl_test encoder_test
+  api_test PROPERTIES FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
