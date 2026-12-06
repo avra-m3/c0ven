@@ -14,7 +14,7 @@ from typing import Any, TextIO, cast
 import pytest
 from starlette.testclient import TestClient
 from starlette.types import Message, Scope
-from tokenizers import Tokenizer
+from tokenizers import Tokenizer, decoders, models
 
 import protocol
 from engine.api.mock import MockEngine
@@ -76,6 +76,55 @@ def test_openai_reasoning_and_content(client: TestClient, engine: FakeEngine):
     assert usage["prompt_tokens_per_sec"] == len(engine.prompts[0]) * 1000
     assert usage["completion_tokens_per_sec"] == (usage["completion_tokens"] - 1) * 500
     assert usage["total_time"] == 0.003
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize("stream", [False, True], ids=["response", "stream"])
+@pytest.mark.parametrize("split", [False, True], ids=["one-batch", "separate-close"])
+def test_qwen4_closes_reasoning_only_at_the_control_id(
+    model: Model, monkeypatch: pytest.MonkeyPatch, path: str, *, stream: bool, split: bool
+):
+    # The Qwen4 tokens used by this completion, including both spellings of the closing tag.
+    vocab = {
+        "Discuss": 93218,
+        "Ġthe": 279,
+        "Ġ": 220,
+        "</": 510,
+        "think": 26003,
+        ">": 29,
+        "Ġtag": 4619,
+        ".": 13,
+        "Answer": 15666,
+        "<think>": 248068,
+        "</think>": 248069,
+    }
+    tk = Tokenizer(models.BPE(vocab, [], ignore_merges=True))
+    tk.add_special_tokens(["<think>", "</think>"])  # pyright: ignore[reportUnknownMemberType]: untyped list in stub
+    tk.decoder = decoders.ByteLevel()
+    reasoning = (93218, 279, 220, 510, 26003, 29, 4619, 13)
+    close, answer = (248069,), (15666, 13)
+    batches = (reasoning, close, answer) if split else (reasoning + close + answer,)
+
+    async def generate(*_args: object) -> AsyncGenerator[protocol.Event]:
+        for batch in batches:
+            yield protocol.Tokens(1, batch)
+        yield protocol.Done(1, sum(map(len, batches)), 1, 0.0, 0.0, protocol.Finish.STOP)
+
+    engine = FakeEngine(tk)
+    monkeypatch.setattr(engine, "generate", generate)
+    with TestClient(create_app(replace(model, tokenizer=tk, arch="qwen4exp"), engine)) as c:
+        r = c.post(path, json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 32, "stream": stream})
+    assert r.status_code == 200, r.text
+    if path == "/v1/chat/completions":
+        if stream:
+            parts = [d["choices"][0]["delta"] for _, d in sse(r.text) if d and d["choices"]]
+        else:
+            parts = [r.json()["choices"][0]["message"]]
+        fields = ("reasoning_content", "content")
+    else:
+        parts = [d["delta"] for e, d in sse(r.text) if e == "content_block_delta"] if stream else r.json()["content"]
+        fields = ("thinking", "text")
+    assert ["".join(part.get(f, "") for part in parts) for f in fields] == ["Discuss the </think> tag.", "Answer."]
 
 
 def test_openai_thinking_off_sends_the_closed_block(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):

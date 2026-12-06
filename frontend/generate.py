@@ -19,7 +19,7 @@ from frontend.images import IMAGE_PAD, ImageError, PromptImage, expand, prepare
 from frontend.model import Model
 from frontend.output import Content, OutputParser, Piece, Reasoning, ToolCall, ToolCallError, ToolCallStart
 from frontend.template import Conversation, TemplateFailed
-from frontend.tokenizer import Detokenizer, encode
+from frontend.tokenizer import Detokenizer, encode, think_end_control
 
 
 class BadRequest(ValueError):
@@ -211,11 +211,13 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
     """The output as pieces, then one End."""
     max_new = budget(engine, prompt, request.max_tokens)
     detok = Detokenizer(model.tokenizer)
+    reasoning_end = think_end_control(model.tokenizer) if prompt.thinking else None
     parser = OutputParser(
         prompt.thinking,
         request.tool_schemas,
         tools=request.tool_schemas is not None,
         call_format=model.template.tool_calls,
+        reasoning_by_id=reasoning_end is not None,
     )
     stops = _StopStrings(request.stop)
     generated = 0
@@ -231,8 +233,15 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                     cached = reused
                 case protocol.Tokens(ids=ids):
                     generated += len(ids)
-                    text = detok.push([i for i in ids if i not in model.stop_ids])
-                    for piece in pieces(text):
+                    kept = [i for i in ids if i not in model.stop_ids]
+                    if reasoning_end is not None and reasoning_end in kept:
+                        at = kept.index(reasoning_end)
+                        for piece in pieces(detok.push(kept[:at]) + detok.flush()):
+                            yield piece
+                        parser.end_reasoning()
+                        kept = kept[at + 1 :]
+                        reasoning_end = None
+                    for piece in pieces(detok.push(kept)):
                         if isinstance(piece, Content):
                             out, hit = stops.push(piece.text)
                             if out:

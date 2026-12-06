@@ -9,7 +9,7 @@ import pytest
 
 from frontend.model import load
 from frontend.template import Conversation
-from frontend.tokenizer import encode
+from frontend.tokenizer import encode, think_end_control
 
 pytestmark = pytest.mark.model
 
@@ -28,3 +28,14 @@ def test_published_tokenizer_and_template(gguf_path: Path):
     assert model.template.efforts.levels == ("low", "high", "xhigh")
     prompt = model.template.render(Conversation([{"role": "user", "content": "hi"}], enable_thinking=False))
     assert prompt.endswith("<|im_start|>assistant\n<think></think>")
+
+
+def test_think_end_control_for_flash_next_and_qwen4(gguf_path: Path):
+    root = Path(os.environ.get("FLASH_MODEL_DIR", "/models"))
+    shards = sorted(root.glob("*-00001-of-*.gguf")) or sorted(root.glob("*.gguf"))
+    if not shards:
+        pytest.skip(f"no GGUF file in {root} (set FLASH_MODEL_DIR)")
+    flash = load(shards[0]).tokenizer
+    qwen4 = load(gguf_path).tokenizer
+    (close,) = encode(qwen4, "</think>")
+    assert (think_end_control(flash), think_end_control(qwen4)) == (None, close)
