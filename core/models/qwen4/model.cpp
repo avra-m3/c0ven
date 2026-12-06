@@ -482,6 +482,8 @@ void *Model::hugetlb_piece() {
   return nullptr;
 }
 
+void Model::Unmap::operator()(void *map) const noexcept { munmap(map, bytes); }
+
 // need bytes of the arena, in pieces of 1 GiB, as small pieces are slower to allocate and to read
 // (docs/measurements/MEASUREMENTS.md#2026-10-13-design-inputs). With Options::anon_arena (the default, ADR-0035) a piece is the
 // process's own memory, 2 MiB aligned for huge pages, which the driver cannot take from the CPU; without it, the
@@ -492,18 +494,18 @@ uint8_t *Model::arena_piece(uint64_t need) {
     void *reserved = opt_.anon_arena && opt_.hugetlb_arena ? hugetlb_piece() : nullptr;
     if (reserved) {
       arena_at_ = static_cast<uint8_t *>(reserved);
-      anon_pieces_.push_back({reserved, kArenaPiece, arena_at_, 0, false, true});
+      anon_pieces_.push_back({Mapping(reserved, Unmap{kArenaPiece}), arena_at_, 0, false, true});
     } else if (opt_.anon_arena) {
       const uint64_t huge = 2ull << 20, bytes = kArenaPiece + huge;
       void *m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
       if (m == MAP_FAILED) throw std::runtime_error("anon_arena: mmap of a piece failed");
+      Mapping mapping(m, Unmap{bytes});
       // Locked as the load fills it: a page the kernel swaps out drops the cards' userptr bindings of it, and a copy
       // that faults it back in under reclaim can fail and reset the copy engine. A memory lock too small for it
       // (Docker's default) stops the load, unless ENGINE_UNLOCKED_ARENA is set (docs/DEVELOPING.md).
       if (mlock2(m, bytes, MLOCK_ONFAULT) != 0) {
         const int e = errno;
         if (!std::getenv("ENGINE_UNLOCKED_ARENA")) {
-          munmap(m, bytes);
           throw std::runtime_error(std::string("anon_arena: the arena cannot be locked in memory (mlock2: ") +
                                    std::strerror(e) +
                                    "); run the container with --ulimit memlock=-1:-1, or set ENGINE_UNLOCKED_ARENA=1 "
@@ -519,7 +521,7 @@ uint8_t *Model::arena_piece(uint64_t need) {
         thp_settled_ = true;
       }
       const bool in_huge = thp_pieces_++ < huge_pieces_;
-      anon_pieces_.push_back({m, bytes, arena_at_, 0, in_huge, false});
+      anon_pieces_.push_back({std::move(mapping), arena_at_, 0, in_huge, false});
       madvise(arena_at_, kArenaPiece, in_huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
     } else {
       arena_at_ = static_cast<uint8_t *>(rt_->alloc_host(kArenaPiece));
@@ -649,7 +651,6 @@ Model::~Model() {
   if (swap_bg_.joinable()) swap_bg_.join();
   if (move_bg_.joinable()) move_bg_.join();
   if (remap_bg_.joinable()) remap_bg_.join();
-  for (const AnonPiece &a : anon_pieces_) munmap(a.map, a.map_bytes);
 }
 
 const GgufTensor &Model::src(const std::string &name) {
