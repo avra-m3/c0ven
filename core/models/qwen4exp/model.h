@@ -145,6 +145,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // With Options::trace: the last prompt chunk's (or decode step's) time on a card per kernel, largest first.
   std::vector<TraceRow> prompt_trace(uint32_t card) const;
   std::vector<TraceRow> step_trace(uint32_t card) const;
+  bool df_on_card(uint32_t card) const;  // the card runs the drafter: only the last group does
   std::vector<TraceRow> df_trace(uint32_t card) const;  // the last DFlash 2 block pass
   // With Options::profile_routing: rows routed to each expert, [layer][expert], by the prompts read so far.
   std::vector<uint32_t> routing_counts() const;

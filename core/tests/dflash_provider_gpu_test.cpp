@@ -10,12 +10,13 @@ using namespace engine::qwen4exp;
 
 namespace {
 
-// TraceRow order depends on elapsed time. Compare every card's kernel names and launch counts.
+// TraceRow order depends on elapsed time. Compare every card's kernel names and launch counts. Only the last group's
+// cards run the drafter; the other cards have no DFlash list and an empty trace.
 std::vector<std::map<std::string, uint32_t>> trace(const qwen4exp::Model &model) {
   std::vector<std::map<std::string, uint32_t>> out(model.info().cards);
   for (uint32_t c = 0; c < out.size(); c++) {
     for (const auto &row : model.df_trace(c)) out[c][row.kernel] = row.launches;
-    EXPECT(!out[c].empty(), "empty DFlash block trace");
+    EXPECT(model.df_on_card(c) == !out[c].empty(), "DFlash trace on a card without the drafter, or none on one with it");
   }
   return out;
 }

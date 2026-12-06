@@ -595,9 +595,12 @@ def main(argv: list[str] | None = None) -> int:
         from engine.api.mock import CARD_MEMORY  # noqa: PLC0415
 
         card_size = CARD_MEMORY
+    limit_bytes = round(args.card_memory * GIB) if args.card_memory is not None else None
+    per_card_vram = tuple(min(c.memory, limit_bytes) if limit_bytes is not None else c.memory for c in used)
     options = PlanOptions(
         cards=len(used) if used else 2,
         usable_vram=card_size,
+        card_vram=per_card_vram,
         slots=args.slots,
         context=args.context,
         checkpoints=args.checkpoints,
