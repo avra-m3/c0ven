@@ -33,6 +33,23 @@ int main() {
     engine::qwen4::read_df_config(dir.string());
     EXPECT(false, "mixed head counts accepted");
   } catch (const std::runtime_error &) {}
+  const std::string key = "layers.0.self_attn.k_proj.weight";
+  const std::string header = "{\"" + key + R"(":{"dtype":"BF16","shape":[2048,256],"data_offsets":[0,1048576]}})";
+  const uint64_t length = header.size();
+  {
+    std::ofstream file(dir / "model.safetensors", std::ios::binary);
+    file.write(reinterpret_cast<const char *>(&length), sizeof(length));
+    file.write(header.data(), length);
+    file.seekp(1048576 - 1, std::ios::cur).put('\0');
+  }
+  try {
+    engine::qwen4::read_df_tensor(dir.string(), key, 256 * 2048);
+    EXPECT(false, "accepted %s with shape [2048,256] instead of [256,2048]", key.c_str());
+  } catch (const std::runtime_error &e) {
+    const std::string error = e.what();
+    EXPECT(error.find(key) != std::string::npos && error.find("[2048,256]") != std::string::npos &&
+               error.find("[256,2048]") != std::string::npos, "wrong shape error: %s", e.what());
+  }
   std::filesystem::remove_all(dir);
   return 0;
 }

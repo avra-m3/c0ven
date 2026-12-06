@@ -6,6 +6,7 @@ from operator import index
 from typing import ClassVar, SupportsIndex
 
 import pytest
+from jinja2 import TemplateError
 from tokenizers import Tokenizer
 
 from frontend.openai_api import EFFORTS, THINKING_OFF
@@ -25,9 +26,23 @@ from frontend.output import (
     parse_dsml_call,
     parse_tool_call,
 )
+from frontend.prompt_segments import PromptSegments
 from frontend.template import LEVELS, ChatTemplate, Conversation, Efforts, TemplateFailed
 from frontend.tokenizer import Detokenizer, encode, from_vocabulary
 from tests.helpers import BUDGET_TEMPLATE, LEVEL_TEMPLATE, TINY_TEMPLATE, tiny_tokenizer
+
+
+@pytest.mark.parametrize(
+    "refs",
+    ["", "|", "|0", "|0|", "|1||0|", "|0||0|", "|00||1|", "|0||2|"],
+    ids=["missing", "bare-nul", "unclosed", "missing-last", "reordered", "duplicate", "leading-zero", "out-of-range"],
+)
+def test_invalid_prompt_slots_are_refused(refs: str):
+    slots = PromptSegments()
+    slots.data("a")
+    slots.data("b")
+    with pytest.raises(TemplateError, match="prompt slot"):
+        slots.finish(refs.replace("|", "\0"))
 
 
 def test_added_tokens_are_matched_whole(tokenizer: Tokenizer):
@@ -111,6 +126,15 @@ def test_generation_marks_render_the_assistant_body_in_its_context():
     )
     conv = Conversation([{"role": "assistant", "reasoning_content": "why", "content": "yes"}])
     assert template.render(conv) == "<think>why</think>yes<|im_end|>"
+
+
+def test_generation_assignments_are_local_but_namespace_changes_persist():
+    template = ChatTemplate(
+        "{% set value = 'before' %}{% set ns = namespace(value='before') %}"
+        "{% generation %}{% set value = 'inside' %}{% set ns.value = value %}{{ value }}{% endgeneration %}"
+        "/{{ value }}/{{ ns.value }}"
+    )
+    assert template.render(Conversation([])) == "inside/before/inside"
 
 
 def test_template_errors():

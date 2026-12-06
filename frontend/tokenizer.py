@@ -11,8 +11,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers
+
+from frontend.prompt_segments import SegmentedPrompt
 
 PRETOKENIZE = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+"
@@ -81,9 +84,38 @@ def from_vocabulary(tokens: Sequence[str], merges: Sequence[str], token_types: S
     return tk
 
 
+_ordinary_encoders: WeakKeyDictionary[Tokenizer, Tokenizer] = WeakKeyDictionary()
+
+
+def _ordinary(tk: Tokenizer) -> Tokenizer:
+    # Share the BPE and pre-tokenizer without the table that matches added tokens in input strings.
+    if (base := _ordinary_encoders.get(tk)) is None:
+        base = Tokenizer(tk.model)
+        base.normalizer = tk.normalizer
+        base.pre_tokenizer = tk.pre_tokenizer
+        _ordinary_encoders[tk] = base
+    return base
+
+
 def encode(tk: Tokenizer, text: str) -> list[int]:
-    """Special tokens in the rendered text are matched whole; nothing is added (the model has no BOS)."""
+    """Encode without BOS. In a segmented prompt, match added tokens only in template delimiters."""
+    if isinstance(text, SegmentedPrompt):
+        ids: list[int] = []
+        for part, controls in text.segments:
+            encoder = tk if controls else _ordinary(tk)
+            ids.extend(encoder.encode(part, add_special_tokens=False).ids)
+        return ids
     return list(tk.encode(text, add_special_tokens=False).ids)
+
+
+def think_end_control(tk: Tokenizer) -> int | None:
+    """The ID of `</think>` if it is a special added token in `tk`, else None.
+    A tokenizer with an ordinary added `</think>` keeps the text parser."""
+    close = tk.token_to_id("</think>")
+    if close is None:
+        return None
+    token = tk.get_added_tokens_decoder().get(close)
+    return close if token is not None and token.special else None
 
 
 @dataclass(slots=True)
