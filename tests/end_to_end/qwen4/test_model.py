@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from starlette.testclient import TestClient
 
+from frontend.app import create_app
 from frontend.generate import Request, render
 from frontend.model import Model, load
-from frontend.template import Conversation
+from frontend.template import ChatTemplate, Conversation
 from frontend.tokenizer import encode, think_end_control
+from tests.helpers import FakeEngine
 
 pytestmark = pytest.mark.model
 
@@ -31,6 +35,34 @@ def test_user_newline_starts_a_separate_segment(qwen4: Model):
     conversation = Conversation([{"role": "user", "content": "\nHello!"}])
     ids = encode(qwen4.tokenizer, qwen4.template.render(conversation))
     assert ids[15:19] == [198, 198, 9419, 0]
+
+
+def test_user_nul_survives_encoding(qwen4: Model):
+    text = "a\x000\0b"
+    prompt = render(qwen4, Request(Conversation([{"role": "user", "content": text}]), qwen4.defaults))
+    assert text in prompt.text
+    assert prompt.ids[16:21] == encode(qwen4.tokenizer, text)
+
+
+def test_unmarked_nul_is_a_bad_request(qwen4: Model):
+    template = ChatTemplate(qwen4.template.source + "{{ messages[0].content }}")
+    engine = FakeEngine(qwen4.tokenizer)
+    with TestClient(create_app(replace(qwen4, template=template), engine), raise_server_exceptions=False) as client:
+        response = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "\0"}]})
+    assert response.status_code == 400
+    assert "prompt slot" in response.text
+    assert not engine.prompts
+
+
+def test_generation_refuses_plain_segmented_prompt(qwen4: Model, monkeypatch: pytest.MonkeyPatch):
+    render_template = qwen4.template.render
+
+    def flatten(c: Conversation) -> str:
+        return render_template(c).strip()
+
+    monkeypatch.setattr(qwen4.template, "render", flatten)
+    with pytest.raises(RuntimeError, match="lost its prompt segments"):
+        render(qwen4, Request(Conversation([{"role": "user", "content": "hi"}]), qwen4.defaults))
 
 
 def test_literal_think_in_user_text_is_ordinary(qwen4: Model):

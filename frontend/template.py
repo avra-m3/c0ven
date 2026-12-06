@@ -55,7 +55,7 @@ def _tojson(value: JSON, indent: int | None = None, ensure_ascii: bool = False, 
 
 
 class TextParts(str):
-    """Text blocks joined for string-based templates, with the original blocks available for separate encoding."""
+    """Joined text with the original blocks for separate encoding. String operations drop the block boundaries."""
 
     parts: tuple[str, ...]
 
@@ -114,7 +114,7 @@ class ChatTemplate:
         """The format the template teaches the model to write tool calls in."""
         parsed = env.parse(source)
         self._variables = meta.find_undeclared_variables(parsed)
-        self._segmented = qwen4 and mark_qwen4_data(parsed)
+        self.segmented = qwen4 and mark_qwen4_data(parsed)
         self._template = env.from_string(parsed)
         self.efforts = self._efforts()
         """The reasoning efforts the template accepts."""
@@ -147,7 +147,7 @@ class ChatTemplate:
         if c.preserve_thinking is not None and "drop_thinking" in self._variables:
             variables["drop_thinking"] = not c.preserve_thinking
         try:
-            if self._segmented:
+            if self.segmented:
                 segments = PromptSegments()
                 variables["messages"] = [
                     {**m, "content": list(content.parts)} if isinstance(content := m.get("content"), TextParts) else m
