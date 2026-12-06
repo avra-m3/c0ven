@@ -1,0 +1,78 @@
+"""Build a loose BF16 MTP folder from a pinned manifest (docs/MODEL_FILES.md)."""
+
+import argparse
+import json
+import re
+import shutil
+import tempfile
+import urllib.request
+from pathlib import Path
+from typing import TypedDict, cast
+
+from tools.model_fetch import CHUNK, HUB, TIMEOUT, Source, sha256_of
+
+_MANIFESTS = Path(__file__).resolve().parents[1] / "docs" / "model"
+MODELS = {
+    "qwen4": (Source("Qwen/Qwen4-35B-A3B", "849378c8db0d4537b7c6731738147378729d8920"), "mtp-Qwen4-35B-A3B.json"),
+    "flash-next": (Source("Qwen/Qwen3.8-Flash-Next", "de4b8e4d43b917e7706784d8bb445c9af86a3540"), "mtp-manifest.json"),
+}
+
+
+class _Tensor(TypedDict):
+    shard: str
+    file_range: list[int]
+    bytes: int
+    sha256: str
+
+
+def _fetch(base: str, tensor: _Tensor, part: Path) -> None:
+    start, end = tensor["file_range"]
+    span = f"{start}-{end - 1}"
+    # A Hub redirect can be signed for just one range. Keep each range's redirect distinct.
+    request = urllib.request.Request(f"{base}/{tensor['shard']}?range={span}", headers={"Range": f"bytes={span}"})
+    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        if response.status != 206 or not re.fullmatch(rf"bytes {span}/\d+", response.headers.get("Content-Range", "")):
+            raise ValueError(f"{tensor['shard']}: expected HTTP 206 for bytes {span}")
+        with part.open("wb") as f:
+            shutil.copyfileobj(response, f, CHUNK)
+
+
+def install(base: str, manifest: Path, dest: Path) -> None:
+    """Build dest from the pinned manifest and its shard base URL. Raise ValueError on a bad range or digest,
+    OSError on a failed read or write. Existing weight files must already match."""
+    data = manifest.read_bytes()
+    tensors = cast(dict[str, _Tensor], json.loads(data))
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest) as scratch:
+        part = Path(scratch) / "part"
+        for name, tensor in tensors.items():
+            path = dest / name
+            missing = not path.exists()
+            if missing:
+                print(f"Fetching {name}", flush=True)
+                _fetch(base, tensor, part)
+            check = part if missing else path
+            if check.stat().st_size != tensor["bytes"] or sha256_of(check) != tensor["sha256"]:
+                raise ValueError(f"{name}: size or sha256 differs from the pinned checkpoint; no manifest written")
+            if missing:
+                part.replace(path)
+        # The engine discovers the head by this file and keys its quantised expert cache by the file's bytes.
+        part.write_bytes(data)
+        part.replace(dest / "mtp-manifest.json")
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Fetch or verify the selected head; argv defaults to the command line. Exit on bad weights or a failed read."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", choices=MODELS)
+    parser.add_argument("--dir", type=Path, required=True, help="the mtp/ directory beside the GGUF")
+    args = parser.parse_args(argv)
+    source, manifest = MODELS[args.model]
+    try:
+        install(f"{HUB}/{source.repo}/resolve/{source.revision}", _MANIFESTS / manifest, args.dir)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    main()
