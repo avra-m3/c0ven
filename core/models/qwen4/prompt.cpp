@@ -241,7 +241,7 @@ uint32_t Model::fetch_rows() const {
 // on kStaged before the staged experts' products. Each layer's experts go into slot l % 2 once kFree of layer l - 2
 // says the chunk is done with it. Every expert the chunk routes to is staged before kStaged, so the products are the
 // recorded list's; which experts go ahead of the router changes only the time.
-void Model::fetch_experts(uint32_t c, const std::vector<std::vector<uint32_t>> &order, bool rare) {
+void Model::fetch_experts(uint32_t c, const std::vector<std::vector<uint32_t>> &order, bool rare, uint32_t &l) {
   Card &card = *cards_[c];
   PromptCard &P = *card.pc;
   const bool wb = rt_->cards()[c].writeback_mapping;
@@ -274,7 +274,7 @@ void Model::fetch_experts(uint32_t c, const std::vector<std::vector<uint32_t>> &
   // none for the mapping's writes, so any here say the driver moved the buffer, or the CPU's writes fault for another
   // reason, and the chunk was slower for it (ADR-0065).
   long faults = 0;
-  for (uint32_t l = 0; l < shape_.layers; l++) {
+  for (; l < shape_.layers; l++) {
     const HostLayer &hl = *host_layers_[l];
     uint8_t *slot = P.stage + (l % 2) * P.stage_slot;
     const ze_event_handle_t routed = (*pevents_)[pev(kRouted, l, c)];
@@ -304,7 +304,7 @@ void Model::fetch_experts(uint32_t c, const std::vector<std::vector<uint32_t>> &
                  faults);
 }
 
-void Model::rare_experts() {
+void Model::rare_experts(uint32_t &l) {
   PromptCard &P = *cards_[0]->pc;
   const bool wb = rt_->cards()[0].writeback_mapping;
   const uint32_t E = shape_.embd;
@@ -316,7 +316,7 @@ void Model::rare_experts() {
   std::vector<float> x, y;
   std::vector<uint16_t> y16;
   std::vector<uint8_t> uncached(shape_.experts);
-  for (uint32_t l = 0; l < shape_.layers; l++) {
+  for (; l < shape_.layers; l++) {
     const ze_result_t r = zeEventHostSynchronize((*pevents_)[pev(kXg, l, 0)], 60'000'000'000ull);
     if (r == ZE_RESULT_NOT_READY) throw std::runtime_error("the chunk's list stopped signalling");
     ZE_CHECK(r);
@@ -722,6 +722,7 @@ std::vector<Candidate> Model::prompt(uint32_t slot, uint32_t pos0, const int32_t
 
 std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, uint32_t nruns, const int32_t *next,
                                                        uint32_t next_n) {
+  if (ze::queue_stuck()) throw std::runtime_error("cannot run a prompt on a stuck queue");
   if (tmax_ == 0) throw std::runtime_error("the prompt path is off");
   if (nruns == 0 || nruns > PROMPT_MAX_RUNS) throw std::runtime_error("a prompt chunk takes 1 to 4 runs");
   uint32_t n = 0;
@@ -800,14 +801,11 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
   // its error is thrown once they have.
   std::vector<std::vector<uint32_t>> order;
   std::vector<std::exception_ptr> fetch_err(ncards_);
-  std::vector<std::thread> fetchers;
-  struct JoinAll {
-    std::vector<std::thread> &t;
-    ~JoinAll() {
-      for (auto &x : t)
-        if (x.joinable()) x.join();
-    }
-  } join_fetchers{fetchers};
+  auto signal_layers = [&](uint32_t kind, uint32_t c, uint32_t first) {
+    for (uint32_t l = first; l < shape_.layers && !ze::queue_stuck(); l++)
+      if (zeEventHostSignal((*pevents_)[pev(kind, l, c)]) != ZE_RESULT_SUCCESS) ze::mark_stuck();
+  };
+  std::vector<std::jthread> fetchers;
   if (fetch) {
     order.resize(shape_.layers);
     for (uint32_t l = 0; l < shape_.layers; l++) {
@@ -816,19 +814,63 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
       std::sort(order[l].begin(), order[l].end(),
                 [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
     }
+  }
+  uint32_t submitted = 0, next_cpu = 0;
+  bool ngram_signaled = false;
+  auto drain = [&] {
+    for (uint32_t c = 0; c < ncards_; c++) {
+      lists[c]->synchronize();
+      if (!fetch) cards_[c]->pc->copy->synchronize();
+    }
+    submitted = 0;
+  };
+  auto cleanup = [&] {
+    if (!submitted || ze::queue_stuck()) return;
+    // A copy without its compute list, or a compute list without its peer, waits for an absent producer.
+    if (submitted != ncards_ * (fetch ? 1 : 2)) {
+      ze::mark_stuck();
+      return;
+    }
+    if (!ngram_signaled && zeEventHostSignal((*pevents_)[pev(kNgram, 0, 0)]) != ZE_RESULT_SUCCESS) {
+      ze::mark_stuck();
+      return;
+    }
+    if (rare) signal_layers(kCpu, 0, next_cpu);
+    if (fetch)
+      for (uint32_t c = fetchers.size(); c < ncards_; c++) signal_layers(kStaged, c, 0);
+    for (auto &x : fetchers)
+      if (x.joinable()) x.join();
+    if (!ze::queue_stuck()) drain();
+  };
+  struct Guard {
+    decltype(cleanup) &unwind;
+    ~Guard() {
+      try {
+        unwind();
+      } catch (...) {
+        ze::mark_stuck();
+      }
+    }
+  } guard{cleanup};
+  for (uint32_t c = ncards_; c-- > 0;) {
+    if (!fetch) {
+      cards_[c]->pc->copy->execute();
+      ++submitted;
+    }
+    lists[c]->execute();
+    ++submitted;
+  }
+  if (fetch) {
     for (uint32_t c = 0; c < ncards_; c++)
-      fetchers.emplace_back([this, c, rare, &order, &fetch_err] {
+      fetchers.emplace_back([this, c, rare, &order, &fetch_err, &signal_layers] {
+        uint32_t next_stage = 0;
         try {
-          fetch_experts(c, order, rare);
+          fetch_experts(c, order, rare, next_stage);
         } catch (...) {
           fetch_err[c] = std::current_exception();
-          for (uint32_t l = 0; l < shape_.layers; l++) zeEventHostSignal((*pevents_)[pev(kStaged, l, c)]);
+          signal_layers(kStaged, c, next_stage);
         }
       });
-  }
-  for (uint32_t c = ncards_; c-- > 0;) {
-    if (!fetch) cards_[c]->pc->copy->execute();
-    lists[c]->execute();
   }
   // The n-gram rows, read while the cards run layer 0; they wait for the event just before layer 1 (ADR-0015). A
   // chunk the last one named as next has its rows already, read during that run, since a gather can outlast layer 0
@@ -847,6 +889,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
     for (uint32_t i = 0; i < E; i++) pngram16_[t * E + i] = bf16_bits(rows[t * E + i]);
   });
   ZE_CHECK(zeEventHostSignal((*pevents_)[pev(kNgram, 0, 0)]));
+  ngram_signaled = true;
   // The next chunk's rows, on a thread of its own while the host waits for the cards; it ends before this call does,
   // so the n-gram cache has one user at a time.
   std::thread gather_next;
@@ -873,24 +916,11 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
       }
     });
   }
-  // A failure here signals the remaining kCpu, so the list ends, and is thrown once it has, as a fetch thread's is.
-  std::exception_ptr rare_err;
-  if (rare) {
-    try {
-      rare_experts();
-    } catch (...) {
-      rare_err = std::current_exception();
-      for (uint32_t l = 0; l < shape_.layers; l++) zeEventHostSignal((*pevents_)[pev(kCpu, l, 0)]);
-    }
-  }
-  for (uint32_t c = 0; c < ncards_; c++) {
-    lists[c]->synchronize();
-    if (!fetch) cards_[c]->pc->copy->synchronize();
-  }
+  if (rare) rare_experts(next_cpu);
   for (auto &x : fetchers) x.join();
   for (auto &e : fetch_err)
     if (e) std::rethrow_exception(e);
-  if (rare_err) std::rethrow_exception(rare_err);
+  drain();
   if (gather_next.joinable()) {
     gather_next.join();
     ahead_.valid = gathered;
