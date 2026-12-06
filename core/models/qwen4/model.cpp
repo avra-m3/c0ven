@@ -22,6 +22,8 @@
 
 #include "ggml.h"
 #include "load/runs.h"
+#include "models/qwen4/expert_batch.h"
+#include "models/qwen4/expert_budget.h"
 #include "models/qwen4/layout.h"
 #include "models/qwen4/packed_weights.h"
 #include "models/shared/split_decode.h"
@@ -481,6 +483,8 @@ void *Model::hugetlb_piece() {
   return nullptr;
 }
 
+void Model::Unmap::operator()(void *map) const noexcept { munmap(map, bytes); }
+
 // need bytes of the arena, in pieces of 1 GiB, as small pieces are slower to allocate and to read
 // (docs/measurements/MEASUREMENTS.md#2026-10-13-design-inputs). With Options::anon_arena (the default, ADR-0035) a piece is the
 // process's own memory, 2 MiB aligned for huge pages, which the driver cannot take from the CPU; without it, the
@@ -491,18 +495,18 @@ uint8_t *Model::arena_piece(uint64_t need) {
     void *reserved = opt_.anon_arena && opt_.hugetlb_arena ? hugetlb_piece() : nullptr;
     if (reserved) {
       arena_at_ = static_cast<uint8_t *>(reserved);
-      anon_pieces_.push_back({reserved, kArenaPiece, arena_at_, 0, false, true});
+      anon_pieces_.push_back({Mapping(reserved, Unmap{kArenaPiece}), arena_at_, 0, false, true});
     } else if (opt_.anon_arena) {
       const uint64_t huge = 2ull << 20, bytes = kArenaPiece + huge;
       void *m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
       if (m == MAP_FAILED) throw std::runtime_error("anon_arena: mmap of a piece failed");
+      Mapping mapping(m, Unmap{bytes});
       // Locked as the load fills it: a page the kernel swaps out drops the cards' userptr bindings of it, and a copy
       // that faults it back in under reclaim can fail and reset the copy engine. A memory lock too small for it
       // (Docker's default) stops the load, unless ENGINE_UNLOCKED_ARENA is set (docs/DEVELOPING.md).
       if (mlock2(m, bytes, MLOCK_ONFAULT) != 0) {
         const int e = errno;
         if (!std::getenv("ENGINE_UNLOCKED_ARENA")) {
-          munmap(m, bytes);
           throw std::runtime_error(std::string("anon_arena: the arena cannot be locked in memory (mlock2: ") +
                                    std::strerror(e) +
                                    "); run the container with --ulimit memlock=-1:-1, or set ENGINE_UNLOCKED_ARENA=1 "
@@ -518,7 +522,7 @@ uint8_t *Model::arena_piece(uint64_t need) {
         thp_settled_ = true;
       }
       const bool in_huge = thp_pieces_++ < huge_pieces_;
-      anon_pieces_.push_back({m, bytes, arena_at_, 0, in_huge, false});
+      anon_pieces_.push_back({std::move(mapping), arena_at_, 0, in_huge, false});
       madvise(arena_at_, kArenaPiece, in_huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
     } else {
       arena_at_ = static_cast<uint8_t *>(rt_->alloc_host(kArenaPiece));
@@ -648,7 +652,6 @@ Model::~Model() {
   if (swap_bg_.joinable()) swap_bg_.join();
   if (move_bg_.joinable()) move_bg_.join();
   if (remap_bg_.joinable()) remap_bg_.join();
-  for (const AnonPiece &a : anon_pieces_) munmap(a.map, a.map_bytes);
 }
 
 const GgufTensor &Model::src(const std::string &name) {
@@ -1011,12 +1014,7 @@ void Model::load_experts(bool first) {
     uint64_t gh = align256((uint64_t)cards_[0]->ff * g.row_bytes());
     stg_bytes[l] = 2 * gh + align256(d.bytes / shape_.experts / ncards_);
   }
-  auto staging = [&](uint64_t n) {
-    if (tmax_ == 0) return (uint64_t)0;
-    uint64_t mx = 0;
-    for (uint32_t l = 0; l < shape_.layers; l++) mx = std::max(mx, (shape_.experts - n) * stg_bytes[l]);
-    return 2 * mx;
-  };
+  const ExpertBudget sizing{shape_.experts, per_set, tmax_ ? *std::max_element(stg_bytes.begin(), stg_bytes.end()) : 0};
   uint64_t budget = UINT64_MAX;
   for (auto &card : cards_) {
     uint64_t total = rt_->cards()[card->c].memory,
@@ -1044,13 +1042,11 @@ void Model::load_experts(bool first) {
     if (first && !opt_.routing_profile->empty())
       profile = read_routing_profile(*opt_.routing_profile, shape_.layers, shape_.experts);
   } else if (first) {
-    n = std::min<uint64_t>(shape_.experts, budget / per_set);
-    while (n > 0 && n * per_set + staging(n) > budget) n--;
-    if (opt_.experts_per_layer >= 0) n = std::min<uint64_t>(n, (uint64_t)opt_.experts_per_layer);
+    n = sizing.fit(budget, opt_.experts_per_layer);
     nslots_cached_ = (uint32_t)n;
     if (!opt_.routing_profile->empty())
       profile = read_routing_profile(*opt_.routing_profile, shape_.layers, shape_.experts);
-  } else if (n * per_set + staging(n) > budget) {
+  } else if (sizing.required(n) > budget) {
     throw std::runtime_error("the cards no longer have room for the experts they cached before the sleep");
   }
 
@@ -1065,8 +1061,6 @@ void Model::load_experts(bool first) {
   std::vector<Batch> batches;
   constexpr uint32_t kBatch = 64;
   uint64_t per_expert = 0;  // staging bytes of one expert's three matrices, each widened for O_DIRECT
-  constexpr uint64_t A = DirectReader::kAlign;
-  auto cap = [](uint64_t bytes) { return (bytes + A - 1) / A * A + A; };
   for (uint32_t l = 0; l < shape_.layers; l++) {
     if (!share_) count[l] = (uint32_t)n;
     if (first)
@@ -1082,38 +1076,25 @@ void Model::load_experts(bool first) {
         if (hl.slot_of[e] < 0) o.push_back(e);
     for (uint32_t i = 0; i < o.size(); i += kBatch)
       batches.push_back({l, i, std::min<uint32_t>(kBatch, (uint32_t)o.size() - i)});
-    per_expert = std::max(per_expert, 2 * cap(hl.gate_bytes) + cap(hl.down_bytes));
+    per_expert = std::max(per_expert, 2 * ExpertBatch::capacity(hl.gate_bytes) + ExpertBatch::capacity(hl.down_bytes));
     for (auto &card : cards_) {
       Layer &L = card->layers[l];
       L.slot_map = upload<int32_t>(*card, hl.slot_of.data(), shape_.experts * 4);
       if (n && !share_) L.cache = upload<uint8_t>(*card, nullptr, n * L.slot_bytes);
     }
   }
-  struct Staged {
-    AlignedBuffer buf;
-    std::vector<ExpertWeights> at;  // each expert's three matrices in buf
-  };
-  Staged st[2];
-  for (Staged &x : st) x.buf = aligned_buffer(kBatch * per_expert);
+  ExpertBatch st[2];
+  for (ExpertBatch &x : st) x.buf = aligned_buffer(kBatch * per_expert);
   uint64_t slot_max = 0;
   for (auto &L : cards_[0]->layers) slot_max = std::max(slot_max, L.slot_bytes);
   std::vector<std::vector<uint8_t>> runs(ncards_, std::vector<uint8_t>(kBatch * slot_max));
-  auto read = [&](Staged &x, const Batch &B) {
-    const GgufTensor *t[3] = {&gguf_.tensor(blk(B.l, "ffn_gate_exps.weight")),
-                              &gguf_.tensor(blk(B.l, "ffn_up_exps.weight")),
-                              &gguf_.tensor(blk(B.l, "ffn_down_exps.weight"))};
+  auto read = [&](ExpertBatch &x, const Batch &B) {
     const HostLayer &hl = *host_layers_[B.l];
-    const uint64_t size[3] = {hl.gate_bytes, hl.gate_bytes, hl.down_bytes};
-    const uint64_t off[3] = {0, cap(hl.gate_bytes), 2 * cap(hl.gate_bytes)};
-    x.at.assign(B.count, {});
-    reader_->pool().run(3 * B.count, [&](uint64_t j) {
-      const uint32_t i = (uint32_t)(j / 3), w = (uint32_t)(j % 3), e = order[B.l][B.first + i];
-      const uint8_t *p = reader_->read_one(t[w]->shard, t[w]->offset + e * size[w], size[w],
-                                           x.buf.get() + i * per_expert + off[w]);
-      (w == 0 ? x.at[i].gate : w == 1 ? x.at[i].up : x.at[i].down) = p;
-    });
+    x.read(*reader_, std::span(order[B.l]).subspan(B.first, B.count),
+           {&gguf_.tensor(blk(B.l, "ffn_gate_exps.weight")), &gguf_.tensor(blk(B.l, "ffn_up_exps.weight")),
+            &gguf_.tensor(blk(B.l, "ffn_down_exps.weight"))}, hl.gate_bytes, hl.down_bytes, per_expert);
   };
-  auto place = [&](const Staged &x, const Batch &B) {
+  auto place = [&](const ExpertBatch &x, const Batch &B) {
     HostLayer &hl = *host_layers_[B.l];
     const uint32_t cached = B.first < count[B.l] ? std::min<uint32_t>(B.count, count[B.l] - B.first) : 0;
     const uint32_t gt = hl.shape.gate_type, dt = hl.shape.down_type, dqk = quant_block_values(dt);
@@ -1702,7 +1683,15 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
         [&](size_t mi) noexcept { return zeEventHostSignal((*miss_events_)[(uint32_t)mi]) == ZE_RESULT_SUCCESS; },
         []() noexcept { return ze::queue_stuck(); }, []() noexcept { ze::mark_stuck(); });
   } else {
-    for (uint32_t c = ncards_; c-- > 0;) cards_[c]->lists.at(key)->execute();
+    for (uint32_t c = ncards_; c-- > 0;) {
+      try {
+        cards_[c]->lists.at(key)->execute();
+      } catch (...) {
+        // Higher-numbered cards have already submitted lists that wait for this peer.
+        if (c + 1 < ncards_) ze::mark_stuck();
+        throw;
+      }
+    }
     gather_ngram();
     for (uint32_t l = 0; l < shape_.layers; l++) {
       // The layer's records (ADR-0011): spin until card 0 publishes each row's for this step; then all the rows'
