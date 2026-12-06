@@ -212,6 +212,11 @@ std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::st
         bad.push_back(name + " is " + shape_text(it->second.shape) + ", expected " + shape_text(expected));
     };
     for (const auto &w : weights) check(w.name, w.shape);
+    const auto gate = tensors.find(block + "ffn_gate_exps.weight");
+    const auto up = tensors.find(block + "ffn_up_exps.weight");
+    if (gate != tensors.end() && up != tensors.end() && gate->second.type != up->second.type)
+      bad.push_back(gate->first + " is " + ggml_type_label(gate->second.type) + ", but " +
+                    up->first + " is " + ggml_type_label(up->second.type));
     if (!s.attn(l)) {
       const uint64_t qkv_rows = (2ull * s.gdn_kh + s.gdn_vh) * s.gdn_d;
       check("attn_qkv_gate.weight", {s.embd, qkv_rows + s.gdn_inner});

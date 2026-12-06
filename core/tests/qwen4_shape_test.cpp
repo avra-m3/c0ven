@@ -201,6 +201,20 @@ int main() {
     EXPECT(names(split_mismatches(s, t, 0), "card count 0"), "reject zero cards before dividing");
   }
 
+  {
+    auto t = tensors_for(kExperts);
+    auto &gate = t.at("blk.0.ffn_gate_exps.weight");
+    auto &up = t.at("blk.0.ffn_up_exps.weight");
+    gate.type = QT_Q4_K;
+    gate.bytes = engine::ggml_type_bytes(gate.type, gate.elements());
+    up.type = QT_Q5_K;
+    up.bytes = engine::ggml_type_bytes(up.type, up.elements());
+    const auto bad = mismatches(good_meta(), t);
+    EXPECT(bad.size() == 1 && names(bad, "blk.0.ffn_gate_exps.weight") && names(bad, "blk.0.ffn_up_exps.weight") &&
+               names(bad, "Q4_K") && names(bad, "Q5_K"),
+           "expert gate and up must use the same quantization type");
+  }
+
   // Quantised rows use block bytes for the cut, both in the staging buffer and in the shard.
   {
     std::array<uint8_t, 5 * Q8_BLOCK> data{};
