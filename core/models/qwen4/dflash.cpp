@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -57,6 +58,41 @@ struct DfFile {
     std::string text(n, '\0');
     if (::pread(fd.v, text.data(), n, 8) != (ssize_t)n) fail("a short safetensors header");
     const Json header = parse_json(text);
+    auto check_projection = [&](const std::string &name, uint32_t rows, uint32_t cols) {
+      const Json *tensor = header.find(name);
+      if (!tensor) return;  // tensor() reports missing weights when requested.
+      const Json *shape = tensor->find("shape");
+      if (shape && shape->kind == Json::Kind::Array && shape->array.size() == 2 &&
+          shape->array[0].kind == Json::Kind::Number && shape->array[0].number == rows &&
+          shape->array[1].kind == Json::Kind::Number && shape->array[1].number == cols) return;
+
+      std::ostringstream error;
+      error << name << " has shape ";
+      if (!shape || shape->kind != Json::Kind::Array) {
+        error << (shape ? "<not an array>" : "<missing>");
+      } else {
+        error << '[';
+        error.precision(17);
+        for (size_t i = 0; i < shape->array.size(); i++) {
+          if (i) error << ',';
+          if (shape->array[i].kind == Json::Kind::Number) error << shape->array[i].number;
+          else error << "<not a number>";
+        }
+        error << ']';
+      }
+      error << ", required [" << rows << ',' << cols << ']';
+      fail(error.str());
+    };
+    for (uint32_t l = 0; l < DF_LAYERS; l++) {
+      const std::string p = "layers." + std::to_string(l) + ".";
+      check_projection(p + "self_attn.q_proj.weight", DF_H * DF_D, DF_EMBD);
+      check_projection(p + "self_attn.k_proj.weight", DF_KV * DF_D, DF_EMBD);
+      check_projection(p + "self_attn.v_proj.weight", DF_KV * DF_D, DF_EMBD);
+      check_projection(p + "self_attn.o_proj.weight", DF_EMBD, DF_H * DF_D);
+      check_projection(p + "mlp.gate_proj.weight", DF_FF, DF_EMBD);
+      check_projection(p + "mlp.up_proj.weight", DF_FF, DF_EMBD);
+      check_projection(p + "mlp.down_proj.weight", DF_EMBD, DF_FF);
+    }
     for (const auto &[name, t] : header.object) {
       if (name == "__metadata__") continue;
       const Json &off = t.at("data_offsets");
