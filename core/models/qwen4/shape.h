@@ -26,7 +26,7 @@ struct Shape {
   uint32_t attn_interval;
   uint32_t experts, used, ff, shared_ff;
   uint32_t vocab;  // output.weight's rows
-  uint32_t ple_heads, ple_row, ple_dil;
+  uint32_t ple_heads, ple_row, ple_dil, ple_conv;
   std::vector<int64_t> compress_ratios;  // one a layer
   std::vector<int64_t> rope_sections;    // rope.dimension_sections: time, height, width, and a fourth of 0
 
@@ -44,7 +44,7 @@ struct Shape {
   uint32_t idx_blocks() const { return idx_topk / idx_block; }  // the whole blocks those cells hold
   uint32_t att_splits() const { return (idx_cells() + 63) / 64; }  // attn_split's ATT_SPLITS
   uint32_t idx_cand() const { return 2 * (idx_blocks() + 1) + 2; }  // words per row of the indexer's candidates
-  uint32_t ple_hist() const { return gdn_conv ? ple_dil * (gdn_conv - 1) : 0; }  // positions of history
+  uint32_t ple_hist() const { return ple_conv ? ple_dil * (ple_conv - 1) : 0; }  // positions of history
 };
 
 // The file's sizes, from GgufModel::metadata() and tensors(). Throws when a key or output.weight is missing, a value
