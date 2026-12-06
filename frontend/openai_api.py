@@ -178,17 +178,21 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     kwargs = obj(body.get("chat_template_kwargs") or {}, "chat_template_kwargs")
     effort = kwargs.get("reasoning_effort")
     asked = body.get("reasoning_effort")
+    enable = None
     if effort is None and isinstance(asked, str):
         if asked not in EFFORTS:
             raise BadRequest(f"reasoning_effort {asked!r} is not one of {sorted(EFFORTS)}")
-        effort = None if asked in THINKING_OFF else efforts.nearest(asked)
+        if asked in THINKING_OFF:
+            enable = False
+        else:
+            effort = efforts.nearest(asked)
     fmt = body.get("response_format")
     if isinstance(fmt, dict) and cast(JSONObject, fmt).get("type") in ("json_object", "json_schema"):
         messages = _with_json_instruction(messages, cast(JSONObject, fmt))
     conversation = Conversation(
         messages,
         tools or None,
-        enable_thinking=boolean(kwargs.get("enable_thinking", False if asked in THINKING_OFF else None)),
+        enable_thinking=boolean(kwargs.get("enable_thinking", enable)),
         reasoning_effort=efforts.given(effort),
         preserve_thinking=boolean(kwargs.get("preserve_thinking")),
     )

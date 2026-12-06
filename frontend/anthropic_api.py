@@ -268,16 +268,17 @@ def conversation(
         if output_effort not in _OUTPUT_EFFORTS:
             raise BadRequest(f"output_config.effort {output_effort!r} is not one of {list(_OUTPUT_EFFORTS)}")
         effort = output_effort
-    if enable is None and effort in THINKING_OFF:
-        enable = False
     kwargs = obj(body.get("chat_template_kwargs") or {}, "chat_template_kwargs")
     level = efforts.nearest(effort) if isinstance(effort, str) and effort not in THINKING_OFF else None
+    level = kwargs.get("reasoning_effort", level)
+    if enable is None and level is None and effort in THINKING_OFF:
+        enable = False
     return (
         Conversation(
             messages,
             tools or None,
             enable_thinking=boolean(kwargs.get("enable_thinking", enable)),
-            reasoning_effort=efforts.given(kwargs.get("reasoning_effort", level)),
+            reasoning_effort=efforts.given(level),
             preserve_thinking=boolean(kwargs.get("preserve_thinking")),
         ),
         schemas or None,
