@@ -17,8 +17,9 @@ from engine.scheduler import CheckpointRule
 __all__ = ["checkpoint_rule", "draft_dir", "open_config", "vision_file"]
 
 
-# Fixed working bytes past the reserve, from docs/measurements/MEASUREMENTS.md#2026-12-06-qwen4-fit.
-_WORKING = {1: 1152 << 20, 2: 1184 << 20}
+# Fixed working bytes past the reserve and native weights.
+# See docs/measurements/MEASUREMENTS.md#2026-12-06-qwen-weight-fit.
+_WORKING = {1: 1_211_416_576, 2: 991_420_416}
 
 
 def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> CheckpointRule:

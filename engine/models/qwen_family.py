@@ -6,6 +6,7 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from functools import lru_cache
+from math import prod
 from pathlib import Path
 from typing import cast
 
@@ -62,16 +63,56 @@ def backbone_split(name: str) -> SplitKind:
 
 
 def bytes_per_card(t: FileTensor, cards: int, split: Callable[[str], SplitKind]) -> int:
-    """The bytes of `t` on one of `cards` outside the expert cache, under the model's tensor placement rule `split`."""
-    if t.category is Category.EXPERTS:
+    """Device payload bytes for `t` on one of `cards`, outside the expert cache. `split` places unconverted matrices."""
+    if t.category in (Category.EXPERTS, Category.EMBEDDING):
         return 0
-    match split(t.name):
-        case SplitKind.WHOLE:
-            return t.nbytes
-        case SplitKind.ROWS | SplitKind.COLUMNS:
-            return -(-t.nbytes // cards)
+    # Both native loaders convert these tensors before uploading. The ABI's split describes the file tensor.
+    name = t.name.split(".", 2)[-1] if t.name.startswith("blk.") else t.name
+    match name:
+        case (
+            "hc_attn_down.weight"
+            | "hc_attn_down_inject.weight"
+            | "hc_attn_inject.weight"
+            | "hc_attn_up.weight"
+            | "hc_ffn_down.weight"
+            | "hc_ffn_down_inject.weight"
+            | "hc_ffn_inject.weight"
+            | "hc_ffn_up.weight"
+            | "output_hc_down.weight"
+            | "output_hc_up.weight"
+            | "ffn_gate_inp.weight"
+            | "ffn_gate_inp_shexp.weight"
+            | "indexer.k_proj.weight"
+            | "indexer.q_proj.weight"
+            | "ple_key.weight"
+            | "ple_value.weight"
+        ):
+            return BF16 * prod(t.shape)
+        case "ssm_alpha.weight" | "ssm_beta.weight" | "ssm_beta_alpha.weight":
+            return BF16 * prod(t.shape) // cards
+        case (
+            "attn_q_norm.weight"
+            | "attn_k_norm.weight"
+            | "hc_attn_norm.weight"
+            | "hc_ffn_norm.weight"
+            | "indexer.k_norm.weight"
+            | "indexer.q_norm.weight"
+            | "output_hc_norm.weight"
+            | "ple_norm_conv.weight"
+            | "ple_norm_key.weight"
+            | "ple_norm_query.weight"
+            | "ple_conv1d.weight"
+            | "ssm_norm.weight"
+        ):
+            return F32 * prod(t.shape)
         case _:
-            return 0
+            match split(t.name):
+                case SplitKind.WHOLE:
+                    return t.nbytes
+                case SplitKind.ROWS | SplitKind.COLUMNS:
+                    return -(-t.nbytes // cards)
+                case _:
+                    return 0
 
 
 @lru_cache(maxsize=4)
@@ -102,6 +143,7 @@ def vision_file(model: Path) -> Path | None:
 PROMPT_CHUNK = 4352
 """The rows of a prompt chunk the core sizes its buffers for (core/api/model.h, `prompt_chunk`)."""
 FP16 = 2
+BF16 = 2
 F32 = 4
 STAGED_LAYERS = 2
 """The layers of experts not cached that the prompt path stages on each card (model.cpp, `staging`)."""
