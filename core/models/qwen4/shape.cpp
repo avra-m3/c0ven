@@ -252,13 +252,16 @@ std::vector<std::string> split_mismatches(const Shape &s, const std::map<std::st
   for (const auto &f : shared)
     if (f.value % n) bad.push_back(std::string(f.name) + " " + std::to_string(f.value) + " does not divide equally");
   for (uint32_t l = 0; l < s.layers; l++) {
-    const std::string name = "blk." + std::to_string(l) + ".ffn_down_exps.weight";
-    auto it = tensors.find(name);
-    if (it == tensors.end()) continue;
-    const uint32_t block = quant_block_values(it->second.type);
-    if (block && (s.ff / n) % block)
-      bad.push_back(name + ": a card's " + std::to_string(s.ff / n) + " columns are not whole blocks of " +
-                    std::to_string(block));
+    const std::string prefix = "blk." + std::to_string(l) + ".ffn_down_";
+    for (const char *suffix : {"exps.weight", "shexp.weight"}) {
+      const std::string name = prefix + suffix;
+      auto it = tensors.find(name);
+      if (it == tensors.end()) continue;
+      const uint32_t block = quant_block_values(it->second.type);
+      if (block && (s.ff / n) % block)
+        bad.push_back(name + ": a card's " + std::to_string(s.ff / n) + " columns are not whole blocks of " +
+                      std::to_string(block) + " for " + ggml_type_label(it->second.type));
+    }
   }
   return bad;
 }
