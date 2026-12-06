@@ -21,7 +21,7 @@ from frontend.body import array, boolean, number, obj, settings
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_data_url
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
-from frontend.template import Conversation, Efforts
+from frontend.template import Conversation, Efforts, TextParts
 
 type JSONObject = dict[str, Any]
 
@@ -51,7 +51,7 @@ def _text(content: object, what: str) -> str:
         if p.get("type") != "text":
             raise BadRequest(f"{what}: only text parts are supported, not {p.get('type')!r}")
         parts.append(str(p.get("text", "")))
-    return "".join(parts)
+    return TextParts(parts)
 
 
 def _url(part: JSONObject, key: str, what: str) -> str:

@@ -9,7 +9,7 @@ reasoning efforts it accepts are found by rendering one message with each.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
@@ -51,6 +51,18 @@ def _raise(message: str) -> NoReturn:
 
 def _tojson(value: JSON, indent: int | None = None, ensure_ascii: bool = False, sort_keys: bool = False) -> str:
     return json.dumps(value, indent=indent, ensure_ascii=ensure_ascii, sort_keys=sort_keys)
+
+
+class TextParts(str):
+    """Text blocks joined for string-based templates, with the original blocks available for separate encoding."""
+
+    parts: tuple[str, ...]
+
+    def __new__(cls, parts: Iterable[str]) -> TextParts:
+        blocks = tuple(parts)
+        result = super().__new__(cls, "".join(blocks))
+        result.parts = blocks
+        return result
 
 
 @dataclass(frozen=True, slots=True)
