@@ -7,6 +7,8 @@ import math
 import multiprocessing
 import os
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -89,6 +91,24 @@ def test_leaves_mismatched_files_alone(tmp_path: Path, manifest: Path):
         mtp_fetch.install("unused", manifest, tmp_path)
     assert (tmp_path / NAME).read_bytes() == bytes(4)
     assert marker.read_text() == "old"
+
+
+def test_bounds_an_overlong_response(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: Path):
+    dest = tmp_path / "mtp"
+
+    @contextmanager
+    def get(_: urllib.request.Request, *, timeout: int) -> Iterator[Reply]:
+        with Reply(206, "bytes 12-15/80", DATA + b"extra") as reply:
+            try:
+                yield reply
+            finally:
+                assert (dest / ".mtp-fetch.part").read_bytes() == DATA
+                assert reply.tell() == len(DATA) + 1
+
+    monkeypatch.setattr(urllib.request, "urlopen", get)
+    with pytest.raises(ValueError, match="pinned"):
+        mtp_fetch.install("https://test", manifest, dest)
+    assert list(dest.iterdir()) == []
 
 
 def test_keeps_tensor_published_during_fetch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: Path):
