@@ -2,11 +2,12 @@
 
 import argparse
 import fcntl
+import http.client
 import json
 import os
 import re
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TypedDict, cast
@@ -32,19 +33,23 @@ def _fetch(base: str, tensor: _Tensor, part: Path) -> None:
     span = f"{start}-{end - 1}"
     # A Hub redirect can be signed for just one range. Keep each range's redirect distinct.
     request = urllib.request.Request(f"{base}/{tensor['shard']}?range={span}", headers={"Range": f"bytes={span}"})
-    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-        if response.status != 206 or not re.fullmatch(rf"bytes {span}/\d+", response.headers.get("Content-Range", "")):
-            raise ValueError(f"{tensor['shard']}: expected HTTP 206 for bytes {span}")
-        with part.open("wb") as f:
-            remaining = tensor["bytes"]
-            while remaining > 0:
-                block = response.read(min(CHUNK, remaining))
-                if not block:
-                    return
-                f.write(block)
-                remaining -= len(block)
-            if response.read(1):
-                raise ValueError(f"{tensor['shard']}: response exceeds the pinned size for bytes {span}")
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            content_range = response.headers.get("Content-Range", "")
+            if response.status != 206 or not re.fullmatch(rf"bytes {span}/\d+", content_range):
+                raise ValueError(f"{tensor['shard']}: expected HTTP 206 for bytes {span}")
+            with part.open("wb") as f:
+                remaining = tensor["bytes"]
+                while remaining > 0:
+                    block = response.read(min(CHUNK, remaining))
+                    if not block:
+                        return
+                    f.write(block)
+                    remaining -= len(block)
+                if response.read(1):
+                    raise ValueError(f"{tensor['shard']}: response exceeds the pinned size for bytes {span}")
+    except http.client.IncompleteRead as exc:
+        raise OSError(f"{tensor['shard']}: incomplete read for bytes {span}") from exc
 
 
 def _verify(path: Path, name: str, tensor: _Tensor) -> None:
@@ -53,7 +58,7 @@ def _verify(path: Path, name: str, tensor: _Tensor) -> None:
 
 
 @contextmanager
-def _staging_file(dest: Path) -> Iterator[Path]:
+def _staging_file(dest: Path) -> Generator[Path]:
     # Lock the directory itself so removing the part cannot split the lock between two writers.
     directory = os.open(dest, os.O_RDONLY | os.O_DIRECTORY)
     try:
