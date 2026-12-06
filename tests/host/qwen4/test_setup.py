@@ -1,6 +1,7 @@
 """Qwen4 has a separate planner despite sharing the Flash-Next GGUF architecture."""
 
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -12,16 +13,13 @@ from engine.models import ModelSetup
 from engine.models.qwen4 import setup
 from engine.models.qwen4.tensors import table_of
 from engine.models.qwen4exp.draft import COMMITTED
+from engine.models.qwen_family import file_table
 from engine.models.select import file_family
 from engine.process import architecture, model_module
 from tests.helpers import plan_options
 
 
-@pytest.mark.parametrize(
-    ("width", "expected"), [(2048, "qwen4"), (2048.0, None), (2560, "qwen4exp"), (1536, "qwen4exp")]
-)
-def test_shared_architecture_dispatches_by_width(tmp_path: Path, width: int | float, expected: str | None):
-    path = tmp_path / "model.gguf"
+def write_width(path: Path, width: int | float):
     writer = gguf.GGUFWriter(path, "qwen4exp")
     if isinstance(width, int):
         writer.add_embedding_length(width)
@@ -31,6 +29,14 @@ def test_shared_architecture_dispatches_by_width(tmp_path: Path, width: int | fl
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
     writer.close()
+
+
+@pytest.mark.parametrize(
+    ("width", "expected"), [(2048, "qwen4"), (2048.0, None), (2560, "qwen4exp"), (1536, "qwen4exp")]
+)
+def test_shared_architecture_dispatches_by_width(tmp_path: Path, width: int | float, expected: str | None):
+    path = tmp_path / "model.gguf"
+    write_width(path, width)
     if expected is None:
         with pytest.raises(ValueError, match="not an integer"):
             architecture(path)
@@ -43,6 +49,26 @@ def test_shared_architecture_dispatches_by_width(tmp_path: Path, width: int | fl
     if expected != "qwen4":
         with pytest.raises(SystemExit, match="disagrees with the file"):
             file_family(path, "qwen4")
+
+
+@pytest.mark.parametrize("replace_file", [True, False])
+def test_hinted_restart_rechecks_a_changed_shard_with_the_same_size_and_mtime(tmp_path: Path, replace_file: bool):
+    model, other, cache = (tmp_path / name for name in ("model.gguf", "other.gguf", "cache"))
+    write_width(model, 2560)
+    assert file_family(model, "qwen4exp", cache) == "qwen4exp"
+    before = model.stat()
+    write_width(other, 2048)
+    if replace_file:
+        other.replace(model)
+    else:
+        model.write_bytes(other.read_bytes())
+    os.utime(model, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = model.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert (after.st_ino != before.st_ino) is replace_file
+
+    file_table.cache_clear()  # A restarted engine retains only the on-disk table.
+    assert file_family(model, "qwen4exp", cache) == "qwen4"
 
 
 @pytest.mark.parametrize("cards", [1, 2])
