@@ -57,6 +57,15 @@ def test_qwen4_plan_counts_only_the_backbone(cards: int):
     assert plan.draft_per_card == 0
 
 
+@pytest.mark.parametrize(("cards", "plain", "mtp"), [(1, 3.56, 4.62), (2, 2.88, 3.41)])
+def test_first_load_matches_the_core_fit(tmp_path: Path, cards: int, plain: float, mtp: float):
+    (tmp_path / "mtp-manifest.json").symlink_to(COMMITTED / "mtp-Qwen4-35B-A3B.json")
+    options = plan_options(cards=cards, slots=4, context=262144, kv_tokens=524288, host_memory=2**38)
+    for draft, gib in ((None, plain), (tmp_path, mtp)):
+        _, plan = setup.open_config(None, options, draft=draft)
+        assert plan.working_per_card / 2**30 == pytest.approx(gib, abs=0.03)
+
+
 def test_qwen4_plan_refuses_the_flash_next_mtp_router():
     with pytest.raises(ValueError, match="Qwen4 MTP needs a 256 by 2048 router"):
         setup.open_config(None, plan_options(context=4096, slots=1), draft=COMMITTED)

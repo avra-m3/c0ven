@@ -15,6 +15,10 @@ from engine.scheduler import CheckpointRule
 __all__ = ["checkpoint_rule", "draft_dir", "open_config", "vision_file"]
 
 
+# Fixed working bytes past the reserve, from docs/measurements/MEASUREMENTS.md#2026-12-06-qwen4-fit.
+_WORKING = {1: 1152 << 20, 2: 1184 << 20}
+
+
 def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> CheckpointRule:
     """Read the model's message-boundary tokens from its table, or the committed table if model is None."""
     return rule_of(ChatTokens.of(table_of(model, table_cache)))
@@ -41,7 +45,7 @@ def open_config(
         width = table.field(f"{table.architecture}.embedding_length")
         if router != (256, width):
             raise ValueError(f"Qwen4 MTP needs a 256 by {width} router; the manifest gives {router}")
-    mp = plan(model_memory(table, options.cards, shapes, split_of), options)
+    mp = plan(model_memory(table, options.cards, shapes, split_of, _WORKING), options)
     return open_from_plan(
         table,
         options,

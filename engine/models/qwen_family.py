@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 from pathlib import Path
 from typing import cast
@@ -107,9 +107,6 @@ STAGED_LAYERS = 2
 """The layers of experts not cached that the prompt path stages on each card (model.cpp, `staging`)."""
 STAGE_ALIGN = 256
 """The alignment of each matrix in staging (model.cpp, `align256`)."""
-WORKING_BY_CARDS = {1: 1_342_177_280, 2: 1_889_785_610}
-"""*Estimate*: what the core holds on each card with no context and no KV pool, past its reserve, by the number of
-cards, from the fit in MEASUREMENTS.md. The two are measured, not computed: no rule from one to the other held."""
 
 
 def _stage_bytes(table: TensorTable, layer: int, cards: int) -> int:
@@ -165,10 +162,15 @@ def _int(table: TensorTable, key: str) -> int:
 
 
 def model_memory(
-    table: TensorTable, cards: int, shapes: dict[str, tuple[int, ...]], split_of: Callable[[str], SplitKind]
+    table: TensorTable,
+    cards: int,
+    shapes: dict[str, tuple[int, ...]],
+    split_of: Callable[[str], SplitKind],
+    working: Mapping[int, int],
 ) -> ModelMemory:
     """Bytes per card for `table` on one or two cards. `shapes` describes the drafter (empty for none);
-    `split_of` returns the model's placement for each tensor name. Raise ValueError for an unsupported card count."""
+    `split_of` returns each tensor's placement. `working` maps card count to fixed working bytes per card, excluding the
+    reserve. Raise ValueError for an unsupported card count."""
     if cards not in (1, 2):
         raise ValueError(f"the engine runs on one or two cards, not {cards}")
     expert_total = table.bytes_of(Category.EXPERTS)
@@ -208,7 +210,7 @@ def model_memory(
         staging_per_uncached=STAGED_LAYERS * max(_stage_bytes(table, layer, cards) for layer in range(table.layers)),
         weights_per_card=sum(bytes_per_card(t, cards, split_of) for t in table.tensors),
         draft_per_card=draft_per_card(shapes, cards),
-        working_per_card=CORE_RESERVE + WORKING_BY_CARDS[cards],
+        working_per_card=CORE_RESERVE + working[cards],
         layers=table.layers,
         experts=experts,
         expert_bytes=expert_total // experts,
