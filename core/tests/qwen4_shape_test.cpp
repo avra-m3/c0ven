@@ -85,6 +85,10 @@ Tensors tensors_for(uint64_t experts, uint32_t layers = kLayers, uint32_t embd =
     add(t, b + "ffn_up_exps.weight", {embd, ff, experts});
     add(t, b + "ffn_down_exps.weight", {ff, embd, experts});
     add(t, b + "ffn_gate_inp.weight", {embd, experts});
+    if ((l + 1) % 4 != 0) {
+      add(t, b + "attn_qkv_gate.weight", {embd, 2 * (kKeyHeads + kValueHeads) * Q_GDN_D});
+      add(t, b + "ssm_beta_alpha.weight", {embd, 2 * kValueHeads});
+    }
   }
   return t;
 }
@@ -160,6 +164,19 @@ int main() {
            "output.weight must match the embedding width");
     t["output.weight"].shape = {kVocab, Q_EMBD};
     EXPECT(read_error(m, t).find("output.weight") != std::string::npos, "reject a transposed output.weight");
+  }
+
+  {
+    auto m = good_meta();
+    auto t = tensors_for(kExperts);
+    t.erase("blk.0.attn_qkv_gate.weight");
+    EXPECT(names(mismatches(m, t), "blk.0.attn_qkv_gate.weight is missing"), "require the packed GDN projection");
+    t = tensors_for(kExperts);
+    m["qwen4exp.ssm.time_step_rank"] = (int64_t)kKeyHeads;
+    m["qwen4exp.ssm.inner_size"] = (int64_t)(kKeyHeads * Q_GDN_D);
+    const auto bad = mismatches(m, t);
+    EXPECT(names(bad, "blk.0.attn_qkv_gate.weight") && names(bad, "blk.0.ssm_beta_alpha.weight"),
+           "both packed GDN projections must agree with the head counts");
   }
 
   // Quantised rows use block bytes for the cut, both in the staging buffer and in the shard.
