@@ -1,11 +1,14 @@
 """Build a loose BF16 MTP folder from a pinned manifest (docs/MODEL_FILES.md)."""
 
 import argparse
+import fcntl
 import json
+import os
 import re
 import shutil
-import tempfile
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TypedDict, cast
 
@@ -42,14 +45,29 @@ def _verify(path: Path, name: str, tensor: _Tensor) -> None:
         raise ValueError(f"{name}: size or sha256 differs from the pinned checkpoint; no manifest written")
 
 
+@contextmanager
+def _staging_file(dest: Path) -> Iterator[Path]:
+    # Lock the directory itself so removing the part cannot split the lock between two writers.
+    directory = os.open(dest, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        part = dest / ".mtp-fetch.part"
+        part.unlink(missing_ok=True)
+        try:
+            yield part
+        finally:
+            part.unlink(missing_ok=True)
+    finally:
+        os.close(directory)
+
+
 def install(base: str, manifest: Path, dest: Path) -> None:
     """Build dest from the pinned manifest and its shard base URL. Raise ValueError on a bad range or digest,
     OSError on a failed read or write. Existing weight files must already match."""
     data = manifest.read_bytes()
     tensors = cast(dict[str, _Tensor], json.loads(data))
     dest.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest) as scratch:
-        part = Path(scratch) / "part"
+    with _staging_file(dest) as part:
         for name, tensor in tensors.items():
             path = dest / name
             if path.exists():
