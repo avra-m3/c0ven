@@ -345,6 +345,13 @@ int main(int argc, char **argv) {
     memset(&plan, 0, sizeof plan);
     plan.nslots = 1;
     CHECK(engine_submit(e, &plan) == ENGINE_OK, "submit");
+    engine_event ev;
+    uint32_t got;
+    do {
+      CHECK(engine_wait(e, 60000) == ENGINE_OK, "no event within 60 s");
+      CHECK(engine_poll(e, &ev, 1, &got) == ENGINE_OK, "poll");
+      CHECK(!got || ev.kind != ENGINE_EVENT_ERROR, "engine error: %s", engine_last_error(e));
+    } while (!got || ev.kind != ENGINE_EVENT_STEP);
   }
   CHECK(engine_checkpoint(e, 0, 0) == ENGINE_OK, "checkpoint: %s", engine_last_error(e));
   CHECK(engine_admit(e, 1, &s, prompt, np) == ENGINE_OK, "admit slot 1");
