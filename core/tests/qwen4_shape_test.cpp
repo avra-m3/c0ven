@@ -179,6 +179,21 @@ int main() {
            "both packed GDN projections must agree with the head counts");
   }
 
+  {
+    auto m = good_meta();
+    m["qwen4exp.expert_feed_forward_length"] = (int64_t)256;
+    m["qwen4exp.expert_shared_feed_forward_length"] = (int64_t)256;
+    auto t = tensors_for(kExperts, kLayers, Q_EMBD, 256);
+    t["blk.0.ffn_down_exps.weight"].type = QT_Q8_0;
+    add(t, "blk.0.ffn_down_shexp.weight", {256, Q_EMBD});
+    t["blk.0.ffn_down_shexp.weight"].type = QT_Q4_K;
+    const auto s = read_shape(m, t);
+    EXPECT(split_mismatches(s, t, 1).empty(), "256 columns fit both down blocks on one card");
+    const auto bad = split_mismatches(s, t, 2);
+    EXPECT(bad.size() == 1 && names(bad, "blk.0.ffn_down_shexp.weight"),
+           "reject a split across a shared down quantization block");
+  }
+
   // Quantised rows use block bytes for the cut, both in the staging buffer and in the shard.
   {
     std::array<uint8_t, 5 * Q8_BLOCK> data{};
