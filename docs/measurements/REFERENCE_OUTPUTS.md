@@ -271,13 +271,62 @@ The program that drives vLLM is a 90-line Python script, not in the repository. 
 (`huggingface_hub.snapshot_download` at the revision), then makes the passes above and writes each
 position's 1,024 tokens sorted by log-probability, ties to the lower id.
 
+### The Qwen4 base
+
+`qwen4_kl_test` uses the same token IDs, without a tokenizer or a chat template. Its base is the
+[Qwen4 BF16 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920).
+Flash-Next's dump and its IQ3_S gate do not apply. The Qwen4 test reports the figures without a quality threshold.
+
+On a CUDA machine that fits the BF16 checkpoint, run the following from the repository root with PyTorch 2.15.0,
+Accelerate 1.16.0 and [Transformers at `cff9901`](https://github.com/huggingface/transformers/tree/cff9901bbfb566efe5ff4aee9953f4ae8ce5e8a9).
+Each segment starts with an empty context. A second pass must reproduce the first before the file is written.
+
+```python
+import hashlib, json, struct
+from pathlib import Path
+import torch
+from transformers import Qwen4MoeForConditionalGeneration
+
+revision = "849378c8db0d4537b7c6731738147378729d8920"
+model, info = Qwen4MoeForConditionalGeneration.from_pretrained(
+    "Qwen/Qwen4-35B-A3B", revision=revision, dtype=torch.bfloat16,
+    device_map={"": "cuda:0"}, attn_implementation="eager", experts_implementation="eager", output_loading_info=True,
+)
+assert not info["missing_keys"] and not info["mismatched_keys"], info
+model.eval()
+segments = [json.loads(row)["tokens"] for row in Path("reference/kl-set.jsonl").read_text().splitlines()]
+
+@torch.inference_mode()
+def dump():
+    data = bytearray(b"C0KLDUMP" + struct.pack("<III", 2, len(segments), 1024) + revision.encode("ascii"))
+    for ids in segments:
+        logits = model(input_ids=torch.tensor([ids], device="cuda:0"), use_cache=False).logits[0]
+        data += struct.pack("<II", 0, len(ids) - 1)
+        for target, row in zip(ids[1:], logits[:-1], strict=True):
+            lp = row.float().log_softmax(0)
+            assert lp.isfinite().all()
+            top = lp.argsort(descending=True, stable=True)[:1024]
+            data += struct.pack("<if1024i1024f", target, lp[target].item(), *top.tolist(), *lp[top].tolist())
+    return data
+
+data = dump()
+assert data == dump()
+Path("qwen4-kl-base-bf16.bin").write_bytes(data)
+print(hashlib.sha256(data).hexdigest())
+```
+
+Copy the dump to `$FLASH_REF_DIR` on the B60 machine and set `QWEN4_35B_GGUF` to the first decoder shard.
+`ctest --test-dir build -V -R '^qwen4_kl_test$'` prints the results per segment and overall. A skipped test
+is not a quality result.
+
 ### The dump format
 
 `kl_test` reads and writes it, and the base is written in it. Little-endian: the 8 bytes `C0KLDUMP`, a `uint32`
 version (1), a `uint32` segment count and a `uint32` K. Then for each segment a `uint32` first position and a `uint32`
 position count, and for each position an `int32` target (the token at the next position), a `float32` log-probability
 of the target, K `int32` token ids and K `float32` log-probabilities, highest first, ties to the lower id. The base
-has K = 1,024 and first position 0.
+has K = 1,024 and first position 0. Qwen4 dumps use version 2, with the checkpoint's 40 ASCII revision bytes
+after K. Both test programs reject dumps for the other model, including in `--compare` and `--ab` mode.
 
 ### The figures
 

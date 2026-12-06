@@ -1,13 +1,14 @@
 // Level 4 (docs/TESTING.md): the image encoder against reference rows for the same
 // images and video frame pairs. Gate, per image: the rows' mean cosine similarity at least 0.999 and the least at
 // least 0.95; no largest-error gate (docs/measurements/MEASUREMENTS.md#2026-10-17-encoder-reference says why).
-// encoder_test [reference dir, default $FLASH_REF_DIR/vision] [cards, default 2] [projector GGUF].
+// encoder_test [reference dir] [cards, default 2] [projector GGUF]. See docs/DEVELOPING.md for the defaults.
 // FLASH_ENCODER_OUT=<dir> writes the engine's rows there.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 
@@ -35,20 +36,23 @@ int main(int argc, char **argv) {
   if (test::gpus() == 0) return test::no_gpu();
 #ifdef TEST_QWEN4
   const char *file = std::getenv("QWEN4_35B_GGUF");
-  if (!file || argc <= 3) return test::skip("set QWEN4_35B_GGUF and pass the Qwen4 projector");
+  if (!file) return test::skip("set QWEN4_35B_GGUF");
   const std::string path = file;
+  const std::string dir = argc > 1 ? argv[1] : "reference/qwen4/vision";
+  const std::string vision =
+      argc > 3 ? argv[3] : (std::filesystem::path(file).parent_path() / "mmproj-BF16.gguf").string();
 #else
   const std::string path = test::model_path();
   if (path.empty()) return test::skip("model not found under FLASH_MODEL_DIR");
-#endif
   const char *rd = std::getenv("FLASH_REF_DIR");
   const std::string dir = argc > 1 ? argv[1] : std::string(rd ? rd : "/scratch/probes") + "/vision";
   const char *md = std::getenv("FLASH_MODEL_DIR");
   const std::string vision =
       argc > 3 ? argv[3] : std::string(md ? md : "/models") + "/mmproj-Qwen3.8-Flash-Next-BF16.gguf";
+#endif
   if (!std::ifstream(vision)) return test::skip("no " + vision);
   std::vector<std::string> names;
-  for (const char *n : {"img64", "img252", "img4096", "vid64", "vid252"})
+  for (const char *n : {"img8", "img64", "img252", "img4096", "vid64", "vid252"})
     if (std::ifstream(dir + "/" + n + ".emb")) names.push_back(n);
   if (names.empty()) return test::skip("no reference embeddings in " + dir);
 
@@ -60,7 +64,7 @@ int main(int argc, char **argv) {
   const uint32_t width = (uint32_t)GgufModel(path).get_int("qwen4exp.embedding_length");
   tested::Model model(path, opt);
   std::printf("loaded on %u card(s); images up to %u tokens\n", model.info().cards, model.image_tokens_max());
-  int failures = 0;
+  int compared = 0, failures = 0;
   for (const std::string &name : names) {
     // .grid: height and width in patches, then the frames (absent: 1); .u8: patches in the encoder's order; .emb:
     // MTMD_DEBUG_EMBEDDINGS' format.
@@ -122,10 +126,12 @@ int main(int argc, char **argv) {
     }
     const double rel = maxerr / maxref, meancos = sumcos / tokens;
     const bool ok = meancos >= 0.999 && mincos >= 0.95;
+    compared++;
     failures += !ok;
     std::printf("%-8s cosine mean %.6f, least %.6f; max error %.2e of %.3g %s\n", name.c_str(), meancos, mincos, rel,
                 maxref, ok ? "ok" : "FAIL");
   }
+  if (compared == 0) return test::skip("all reference images exceed the encoder's token limit");
   EXPECT(failures == 0, "%d image(s) over tolerance", failures);
   std::printf("PASS\n");
   return 0;

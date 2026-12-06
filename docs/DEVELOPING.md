@@ -90,11 +90,19 @@ checks only for the model, since the C ABI does not say why `engine_open` failed
 
 For Qwen4, set `QWEN4_35B_GGUF` to a GGUF or its first shard and run
 `python -m pytest tests/end_to_end/qwen4/test_model.py` to check the tokenizer, template and memory plan
-without a card. To check image embeddings on cards, keep `QWEN4_35B_GGUF` set and run
-`qwen4_encoder_test <reference-dir> <cards> <mmproj-BF16.gguf>` with reference rows from the same model and projector.
+without a card. With [the matching projector](MODEL_FILES.md#qwen4-35b-a3b) beside the first shard, run
+`ctest --test-dir build -R '^qwen4_encoder_test$' --output-on-failure` to compare the image encoder on two cards
+with [the reference rows](../reference/qwen4/vision/img8.emb).
+`qwen4_encoder_test <reference-dir> <cards> <projector.gguf>` overrides these defaults.
+The reference image is 128 by 64 pixels. Its RGB bytes at column `x`, row `y` are `2*x`, `4*y` and
+`(x + 3*y) % 256`. The pinned [llama.cpp CPU encoder](adr/0012-correctness-reference.md) takes those pixels
+normalised as `(v / 255 - 0.5) / 0.5`, without resizing or flash attention, on four threads.
 For the DFlash 2 CPU comparison, also set `QWEN4_DFLASH_DIR` and run `ctest -R ^qwen4_dflash_test$`.
 With the same model and draft directory, `qwen4_dflash_provider_gpu_test` compares the bound provider with the
 model's recorded passes. For the raw MTP equivalent, set `QWEN4_MTP_DIR` and run `qwen4_mtp_provider_gpu_test`.
+With those directories set, `ctest --test-dir build -R '^qwen4_api_test$' --output-on-failure` checks greedy
+tokens, concurrent slots, checkpoints, sleep and wake, and drafting on the UD-Q4_K_XL shards.
+For quality against the original weights, use [the Qwen4 BF16 reference](measurements/REFERENCE_OUTPUTS.md#the-qwen4-base).
 
 `kl_test <set> <base dump> [cards] [prompt tokens] [dump to write]` also runs by hand. Given a number of prompt
 tokens, it reads each segment's first ones through the prompt path, in chunks of up to 512, and scores the positions
