@@ -504,8 +504,13 @@ int main(int argc, char **argv) {
     CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK && admit(e, 1, &s, prompt, np) == ENGINE_OK, "admit");
     run_two(e, plain, out1, &n, &n1);
     CHECK(n == 32 && n1 == 32, "two slots drafting: %d and %d tokens", n, n1);
+#ifdef TEST_QWEN4
+    for (int i = 0; i < 32; i++)
+      CHECK(plain[i] == ref[i], "drafting, token %d: %d, undrafted %d", i, plain[i], ref[i]);
+#else
     for (int i = 0; i < 16; i++)
       CHECK(plain[i] == expect[i], "two slots, token %d: %d, expected %d", i, plain[i], expect[i]);
+#endif
     for (int i = 0; i < 32; i++) CHECK(out1[i] == plain[i], "two slots, token %d: %d and %d", i, plain[i], out1[i]);
     uint32_t rounds2 = 0, nt3 = 0;
     CHECK(engine_read_timing(e, tr, 256, &nt3) == ENGINE_OK, "timing");
