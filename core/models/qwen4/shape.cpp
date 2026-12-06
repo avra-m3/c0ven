@@ -110,6 +110,7 @@ Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<st
   s.ple_heads = (uint32_t)ints_of(meta, "ple.head_vocab_sizes").size();
   s.ple_row = size_of(meta, "embedding_length_per_layer_input");
   s.ple_dil = size_of(meta, "ple.ngram_size");
+  s.ple_conv = size_of(meta, "ple.conv_kernel");
   auto out = tensors.find("output.weight");
   if (out == tensors.end()) throw std::runtime_error("tensor missing from the model: output.weight");
   if (out->second.shape.size() != 2) throw std::runtime_error("output.weight is not a matrix");
@@ -143,6 +144,7 @@ std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::st
       {"the largest of attention.compress_ratios", s.idx_block, Q_IDX_BLOCK},
       {"expert_used_count", s.used, Q_USED},
       {"ple.ngram_size", s.ple_dil, Q_PLE_DIL},
+      {"ple.conv_kernel", s.ple_conv, Q_PLE_HIST / Q_PLE_DIL + 1},
   };
   for (const auto &f : sizes)
     if (f.file != f.built)

@@ -66,6 +66,7 @@ Meta good_meta() {
   set("ple.head_vocab_sizes", std::vector<int64_t>(16, 1));
   set("embedding_length_per_layer_input", (int64_t)128);
   set("ple.ngram_size", (int64_t)Q_PLE_DIL);
+  set("ple.conv_kernel", (int64_t)4);
   return m;
 }
 
@@ -213,6 +214,14 @@ int main() {
     EXPECT(bad.size() == 1 && names(bad, "blk.0.ffn_gate_exps.weight") && names(bad, "blk.0.ffn_up_exps.weight") &&
                names(bad, "Q4_K") && names(bad, "Q5_K"),
            "expert gate and up must use the same quantization type");
+  }
+
+  {
+    auto m = good_meta();
+    const auto t = tensors_for(kExperts);
+    EXPECT(read_shape(m, t).ple_hist() == 9, "released PLE history is nine positions");
+    m["qwen4exp.ple.conv_kernel"] = (int64_t)3;
+    EXPECT(names(mismatches(m, t), "ple.conv_kernel"), "reject a PLE convolution width of three");
   }
 
   // Quantised rows use block bytes for the cut, both in the staging buffer and in the shard.
