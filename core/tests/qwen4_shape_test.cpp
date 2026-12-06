@@ -149,6 +149,19 @@ int main() {
            "do not mix independently supported sizes across shapes");
   }
 
+  {
+    const auto m = good_meta();
+    auto t = tensors_for(kExperts);
+    t["output.weight"].shape = {Q_EMBD / 2, 2ull * kVocab};
+    const auto error = read_error(m, t);
+    EXPECT(error.find("output.weight") != std::string::npos &&
+               error.find(std::to_string(Q_EMBD / 2)) != std::string::npos &&
+               error.find(std::to_string(Q_EMBD)) != std::string::npos,
+           "output.weight must match the embedding width");
+    t["output.weight"].shape = {kVocab, Q_EMBD};
+    EXPECT(read_error(m, t).find("output.weight") != std::string::npos, "reject a transposed output.weight");
+  }
+
   // Quantised rows use block bytes for the cut, both in the staging buffer and in the shard.
   {
     std::array<uint8_t, 5 * Q8_BLOCK> data{};

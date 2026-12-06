@@ -113,6 +113,9 @@ Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<st
   auto out = tensors.find("output.weight");
   if (out == tensors.end()) throw std::runtime_error("tensor missing from the model: output.weight");
   if (out->second.shape.size() != 2) throw std::runtime_error("output.weight is not a matrix");
+  if (out->second.shape[0] != s.embd)
+    throw std::runtime_error("output.weight width is " + std::to_string(out->second.shape[0]) +
+                             ", expected embedding_length " + std::to_string(s.embd));
   if (out->second.shape[1] > UINT32_MAX) throw std::runtime_error("output.weight has too many rows");
   s.vocab = (uint32_t)out->second.shape[1];
   return s;
