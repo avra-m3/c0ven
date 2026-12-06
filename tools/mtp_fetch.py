@@ -1,11 +1,14 @@
 """Build a loose BF16 MTP folder from a pinned manifest (docs/MODEL_FILES.md)."""
 
 import argparse
+import fcntl
+import http.client
 import json
+import os
 import re
-import shutil
-import tempfile
 import urllib.request
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TypedDict, cast
 
@@ -30,11 +33,44 @@ def _fetch(base: str, tensor: _Tensor, part: Path) -> None:
     span = f"{start}-{end - 1}"
     # A Hub redirect can be signed for just one range. Keep each range's redirect distinct.
     request = urllib.request.Request(f"{base}/{tensor['shard']}?range={span}", headers={"Range": f"bytes={span}"})
-    with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
-        if response.status != 206 or not re.fullmatch(rf"bytes {span}/\d+", response.headers.get("Content-Range", "")):
-            raise ValueError(f"{tensor['shard']}: expected HTTP 206 for bytes {span}")
-        with part.open("wb") as f:
-            shutil.copyfileobj(response, f, CHUNK)
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+            content_range = response.headers.get("Content-Range", "")
+            if response.status != 206 or not re.fullmatch(rf"bytes {span}/\d+", content_range):
+                raise ValueError(f"{tensor['shard']}: expected HTTP 206 for bytes {span}")
+            with part.open("wb") as f:
+                remaining = tensor["bytes"]
+                while remaining > 0:
+                    block = response.read(min(CHUNK, remaining))
+                    if not block:
+                        return
+                    f.write(block)
+                    remaining -= len(block)
+                if response.read(1):
+                    raise ValueError(f"{tensor['shard']}: response exceeds the pinned size for bytes {span}")
+    except http.client.IncompleteRead as exc:
+        raise OSError(f"{tensor['shard']}: incomplete read for bytes {span}") from exc
+
+
+def _verify(path: Path, name: str, tensor: _Tensor) -> None:
+    if path.stat().st_size != tensor["bytes"] or sha256_of(path) != tensor["sha256"]:
+        raise ValueError(f"{name}: size or sha256 differs from the pinned checkpoint; no manifest written")
+
+
+@contextmanager
+def _staging_file(dest: Path) -> Generator[Path]:
+    # Lock the directory itself so removing the part cannot split the lock between two writers.
+    directory = os.open(dest, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        part = dest / ".mtp-fetch.part"
+        part.unlink(missing_ok=True)
+        try:
+            yield part
+        finally:
+            part.unlink(missing_ok=True)
+    finally:
+        os.close(directory)
 
 
 def install(base: str, manifest: Path, dest: Path) -> None:
@@ -43,19 +79,20 @@ def install(base: str, manifest: Path, dest: Path) -> None:
     data = manifest.read_bytes()
     tensors = cast(dict[str, _Tensor], json.loads(data))
     dest.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest) as scratch:
-        part = Path(scratch) / "part"
+    with _staging_file(dest) as part:
         for name, tensor in tensors.items():
             path = dest / name
-            missing = not path.exists()
-            if missing:
-                print(f"Fetching {name}", flush=True)
-                _fetch(base, tensor, part)
-            check = part if missing else path
-            if check.stat().st_size != tensor["bytes"] or sha256_of(check) != tensor["sha256"]:
-                raise ValueError(f"{name}: size or sha256 differs from the pinned checkpoint; no manifest written")
-            if missing:
-                part.replace(path)
+            if path.exists():
+                _verify(path, name, tensor)
+                continue
+            print(f"Fetching {name}", flush=True)
+            _fetch(base, tensor, part)
+            _verify(part, name, tensor)
+            try:
+                path.hardlink_to(part)
+            except FileExistsError:
+                _verify(path, name, tensor)
+            part.unlink()
         # The engine discovers the head by this file and keys its quantised expert cache by the file's bytes.
         part.write_bytes(data)
         part.replace(dest / "mtp-manifest.json")
