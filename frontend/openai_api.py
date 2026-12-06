@@ -21,7 +21,7 @@ from frontend.body import array, boolean, number, obj, settings
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_data_url
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
-from frontend.template import Conversation, Efforts
+from frontend.template import Conversation, Efforts, TextParts
 
 type JSONObject = dict[str, Any]
 
@@ -51,7 +51,7 @@ def _text(content: object, what: str) -> str:
         if p.get("type") != "text":
             raise BadRequest(f"{what}: only text parts are supported, not {p.get('type')!r}")
         parts.append(str(p.get("text", "")))
-    return "".join(parts)
+    return TextParts(parts)
 
 
 def _url(part: JSONObject, key: str, what: str) -> str:
@@ -178,17 +178,21 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     kwargs = obj(body.get("chat_template_kwargs") or {}, "chat_template_kwargs")
     effort = kwargs.get("reasoning_effort")
     asked = body.get("reasoning_effort")
+    enable = None
     if effort is None and isinstance(asked, str):
         if asked not in EFFORTS:
             raise BadRequest(f"reasoning_effort {asked!r} is not one of {sorted(EFFORTS)}")
-        effort = None if asked in THINKING_OFF else efforts.nearest(asked)
+        if asked in THINKING_OFF:
+            enable = False
+        else:
+            effort = efforts.nearest(asked)
     fmt = body.get("response_format")
     if isinstance(fmt, dict) and cast(JSONObject, fmt).get("type") in ("json_object", "json_schema"):
         messages = _with_json_instruction(messages, cast(JSONObject, fmt))
     conversation = Conversation(
         messages,
         tools or None,
-        enable_thinking=boolean(kwargs.get("enable_thinking", False if asked in THINKING_OFF else None)),
+        enable_thinking=boolean(kwargs.get("enable_thinking", enable)),
         reasoning_effort=efforts.given(effort),
         preserve_thinking=boolean(kwargs.get("preserve_thinking")),
     )
@@ -215,7 +219,17 @@ def _with_json_instruction(messages: list[JSONObject], fmt: JSONObject) -> list[
     if isinstance(schema, dict) and "schema" in schema:
         instruction += " It must follow this JSON schema: " + json.dumps(cast(JSONObject, schema)["schema"])
     if messages[0]["role"] == "system":
-        first = {**messages[0], "content": f"{messages[0]['content']}\n\n{instruction}".strip()}
+        content = messages[0]["content"]
+        if isinstance(content, TextParts):
+            parts = [*content.parts, "\n\n" + instruction]
+            for i, part in enumerate(parts):
+                parts[i] = part.lstrip()
+                if parts[i]:
+                    break
+            content = TextParts(parts)
+        else:
+            content = f"{content}\n\n{instruction}".strip()
+        first = {**messages[0], "content": content}
         return [first, *messages[1:]]
     return [{"role": "system", "content": instruction}, *messages]
 
