@@ -5,7 +5,6 @@ import fcntl
 import json
 import os
 import re
-import shutil
 import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -37,7 +36,15 @@ def _fetch(base: str, tensor: _Tensor, part: Path) -> None:
         if response.status != 206 or not re.fullmatch(rf"bytes {span}/\d+", response.headers.get("Content-Range", "")):
             raise ValueError(f"{tensor['shard']}: expected HTTP 206 for bytes {span}")
         with part.open("wb") as f:
-            shutil.copyfileobj(response, f, CHUNK)
+            remaining = tensor["bytes"]
+            while remaining > 0:
+                block = response.read(min(CHUNK, remaining))
+                if not block:
+                    return
+                f.write(block)
+                remaining -= len(block)
+            if response.read(1):
+                raise ValueError(f"{tensor['shard']}: response exceeds the pinned size for bytes {span}")
 
 
 def _verify(path: Path, name: str, tensor: _Tensor) -> None:
