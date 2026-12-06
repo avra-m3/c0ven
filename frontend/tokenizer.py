@@ -86,6 +86,16 @@ def encode(tk: Tokenizer, text: str) -> list[int]:
     return list(tk.encode(text, add_special_tokens=False).ids)
 
 
+def think_end_control(tk: Tokenizer) -> int | None:
+    """The ID of `</think>` if it is a special added token in `tk`, else None.
+    A tokenizer with an ordinary added `</think>` keeps the text parser."""
+    close = tk.token_to_id("</think>")
+    if close is None:
+        return None
+    token = tk.get_added_tokens_decoder().get(close)
+    return close if token is not None and token.special else None
+
+
 @dataclass(slots=True)
 class Detokenizer:
     """Turns token ids into text as they arrive, holding back a token that ends inside a UTF-8 character.
