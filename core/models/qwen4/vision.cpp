@@ -10,7 +10,7 @@
 #include <stdexcept>
 
 #include "models/qwen4/model_impl.h"
-#include "models/qwen4/vision_sizes.h"
+#include "models/qwen4/vision_buffers.h"
 
 namespace engine::qwen4 {
 
@@ -19,13 +19,11 @@ using namespace detail;
 namespace {
 
 // The sizes the encoder's kernels are built for (vision_sizes.h), which load_vision checks the file against.
-constexpr uint32_t kVD = V_D, kVFF = V_FF, kVFFP = V_FFP, kVLayers = V_LAYERS, kVHeads = V_H, kVHdp = V_HDP;
+constexpr uint32_t kVD = V_D, kVFF = V_FF, kVFFP = V_FFP, kVLayers = V_LAYERS, kVHeads = V_H;
 constexpr uint32_t kVPatch = V_PATCH;
-constexpr uint32_t kVQkvW = kVHeads * kVHdp;  // fp16 values per row of q, k and v (vision.cl's V_QKV_W)
 constexpr uint32_t kMerge = V_MERGE * V_MERGE * kVD;
 constexpr uint32_t kStages = kVLayers + 2;  // the layers, then the merger's mm.0 and mm.2
 constexpr uint32_t kTokensMax = 4096;       // section 4.3
-constexpr uint32_t kFramesMax = 2;          // a pair of video frames (section 6)
 
 // The file's id of the token whose text is `text`, from tokenizer.ggml.tokens; kNoToken when it has none.
 int32_t token_id(const std::map<std::string, GgufValue> &meta, const std::string &text) {
@@ -55,39 +53,6 @@ LayerOffsets layer_offsets() {
 uint32_t vev(uint32_t k, uint32_t i, uint32_t c, uint32_t C) {
   const uint32_t base[] = {0, kStages, 2 * kStages, 2 * kStages + kVLayers};
   return (base[k] + i) * C + c;
-}
-
-// The activations' sizes for an image of up to W windows on C cards: per card, rows R = 4 ceil(W / C), and the
-// pixels of R patches of two frames.
-struct Act {
-  uint64_t x, y, a, q, o, h, kv, pix;
-};
-Act act_bytes(uint32_t W, uint32_t C) {
-  const uint64_t R = 4ull * ((W + C - 1) / C), N = 4ull * W;
-  return {R * kVD * 4, R * kVFF * 4, R * kVD * 2, R * kVQkvW * 2, R * kVD * 2, R * kVFFP * 2, N * kVQkvW * 2,
-          R * kVPatch * kFramesMax};
-}
-
-// Places the buffers in the two regions, first fit, the largest first; false when they do not fit.
-// at, when given, receives y, h, k, v, x, q, a, o and pix in that order.
-bool carve(const Act &s, uint8_t *const reg[2], const uint64_t reg_bytes[2], std::array<void **, 9> *at) {
-  struct Want {
-    uint64_t bytes;
-    void **at;
-  };
-  const uint64_t bytes[9] = {s.y, s.h, s.kv, s.kv, s.x, s.q, s.a, s.o, s.pix};
-  std::vector<Want> w;
-  for (uint32_t i = 0; i < 9; i++) w.push_back({bytes[i], at ? (*at)[i] : nullptr});
-  std::stable_sort(w.begin(), w.end(), [](const Want &p, const Want &q) { return p.bytes > q.bytes; });
-  uint64_t used[2] = {0, 0};
-  for (const Want &e : w) {
-    const uint64_t b = align256(e.bytes);
-    int r = used[0] + b <= reg_bytes[0] ? 0 : used[1] + b <= reg_bytes[1] ? 1 : -1;
-    if (r < 0) return false;
-    if (e.at) *e.at = reg[r] + used[r];
-    used[r] += b;
-  }
-  return true;
 }
 
 // ggml's GELU table on the CPU (section 3.4), as ggml-cpu.c fills it: by the bits of an fp16 x, the fp16 value of the
@@ -204,13 +169,10 @@ void Model::load_vision(bool first) {
                 1ull * kMerge * shape_.embd * 2);
 
     // The largest image the regions hold, on every card.
-    uint32_t W = std::min(kTokensMax, tmax_ - 2);
-    for (;; W -= 4) {
-      bool fits = true;
-      for (auto &card : cards_) fits = fits && carve(act_bytes(W, C), card->pc->reg, card->pc->reg_bytes, nullptr);
-      if (fits) break;
-      if (W <= 64) throw std::runtime_error("the prompt regions hold no image");
-    }
+    std::vector<const uint64_t *> region_bytes;
+    for (auto &card : cards_) region_bytes.push_back(card->pc->reg_bytes);
+    const uint32_t W = image_windows(std::min(kTokensMax, tmax_ - 2), C, region_bytes.data());
+    if (!W) throw std::runtime_error("the prompt regions hold no image");
     vmax_tokens_ = W;
     vpix_ = static_cast<uint8_t *>(rt_->alloc_host((size_t)4 * W * kVPatch * kFramesMax));
     venc_ = static_cast<float *>(rt_->alloc_host((size_t)W * shape_.embd * 4));

@@ -66,6 +66,7 @@ Meta good_meta() {
   set("ple.head_vocab_sizes", std::vector<int64_t>(16, 1));
   set("embedding_length_per_layer_input", (int64_t)128);
   set("ple.ngram_size", (int64_t)Q_PLE_DIL);
+  set("ple.conv_kernel", (int64_t)4);
   return m;
 }
 
@@ -85,6 +86,10 @@ Tensors tensors_for(uint64_t experts, uint32_t layers = kLayers, uint32_t embd =
     add(t, b + "ffn_up_exps.weight", {embd, ff, experts});
     add(t, b + "ffn_down_exps.weight", {ff, embd, experts});
     add(t, b + "ffn_gate_inp.weight", {embd, experts});
+    if ((l + 1) % 4 != 0) {
+      add(t, b + "attn_qkv_gate.weight", {embd, 2 * (kKeyHeads + kValueHeads) * Q_GDN_D});
+      add(t, b + "ssm_beta_alpha.weight", {embd, 2 * kValueHeads});
+    }
   }
   return t;
 }
@@ -129,6 +134,14 @@ int main() {
     ratios.push_back(4);
     const auto decoder = read_shape(with_nextn, t);
     EXPECT(decoder.layers == 40 && shape_mismatches(decoder, t).empty(), "NextN is not a decoder layer");
+    add(t, "blk.40.nextn.eh_proj.weight", {2 * Q_EMBD, Q_EMBD});
+    EXPECT(read_shape(with_nextn, t).layers == 40, "accept a materialized NextN block");
+    with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)2;
+    const auto tail_error = read_error(with_nextn, t);
+    EXPECT(tail_error.find("nextn_predict_layers") != std::string::npos &&
+               tail_error.find("blk.39.") != std::string::npos,
+           "NextN cannot hide a decoder block");
+    with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)1;
     ratios.pop_back();
     EXPECT(!read_error(with_nextn, t).empty(), "cannot truncate an incomplete per-block table");
     with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)42;
@@ -139,6 +152,82 @@ int main() {
     const auto bad = mismatches(m, t);
     EXPECT(names(bad, "expert_count") && names(bad, "expert_used_count") && names(bad, "hyper_connection.low_rank"),
            "do not mix independently supported sizes across shapes");
+  }
+
+  {
+    const auto m = good_meta();
+    auto t = tensors_for(kExperts);
+    t["output.weight"].shape = {Q_EMBD / 2, 2ull * kVocab};
+    const auto error = read_error(m, t);
+    EXPECT(error.find("output.weight") != std::string::npos &&
+               error.find(std::to_string(Q_EMBD / 2)) != std::string::npos &&
+               error.find(std::to_string(Q_EMBD)) != std::string::npos,
+           "output.weight must match the embedding width");
+    t["output.weight"].shape = {kVocab, Q_EMBD};
+    EXPECT(read_error(m, t).find("output.weight") != std::string::npos, "reject a transposed output.weight");
+  }
+
+  {
+    auto m = good_meta();
+    auto t = tensors_for(kExperts);
+    t.erase("blk.0.attn_qkv_gate.weight");
+    EXPECT(names(mismatches(m, t), "blk.0.attn_qkv_gate.weight is missing"), "require the packed GDN projection");
+    t = tensors_for(kExperts);
+    m["qwen4exp.ssm.time_step_rank"] = (int64_t)kKeyHeads;
+    m["qwen4exp.ssm.inner_size"] = (int64_t)(kKeyHeads * Q_GDN_D);
+    const auto bad = mismatches(m, t);
+    EXPECT(names(bad, "blk.0.attn_qkv_gate.weight") && names(bad, "blk.0.ssm_beta_alpha.weight"),
+           "both packed GDN projections must agree with the head counts");
+  }
+
+  {
+    auto m = good_meta();
+    m["qwen4exp.expert_feed_forward_length"] = (int64_t)256;
+    m["qwen4exp.expert_shared_feed_forward_length"] = (int64_t)256;
+    auto t = tensors_for(kExperts, kLayers, Q_EMBD, 256);
+    t["blk.0.ffn_down_exps.weight"].type = QT_Q8_0;
+    add(t, "blk.0.ffn_down_shexp.weight", {256, Q_EMBD});
+    t["blk.0.ffn_down_shexp.weight"].type = QT_Q4_K;
+    const auto s = read_shape(m, t);
+    EXPECT(split_mismatches(s, t, 1).empty(), "256 columns fit both down blocks on one card");
+    const auto bad = split_mismatches(s, t, 2);
+    EXPECT(bad.size() == 1 && names(bad, "blk.0.ffn_down_shexp.weight"),
+           "reject a split across a shared down quantization block");
+  }
+
+  {
+    const auto t = tensors_for(kExperts);
+    const auto s = read_shape(good_meta(), t);
+    EXPECT(names(split_mismatches(s, t, 4), "card count 4"), "reject four cards for the decoder split");
+    EXPECT(names(split_mismatches(s, t, 0), "card count 0"), "reject zero cards before dividing");
+  }
+
+  {
+    auto t = tensors_for(kExperts);
+    auto &gate = t.at("blk.0.ffn_gate_exps.weight");
+    auto &up = t.at("blk.0.ffn_up_exps.weight");
+    gate.type = QT_Q4_K;
+    gate.bytes = engine::ggml_type_bytes(gate.type, gate.elements());
+    up.type = QT_Q5_K;
+    up.bytes = engine::ggml_type_bytes(up.type, up.elements());
+    const auto bad = mismatches(good_meta(), t);
+    EXPECT(bad.size() == 1 && names(bad, "blk.0.ffn_gate_exps.weight") && names(bad, "blk.0.ffn_up_exps.weight") &&
+               names(bad, "Q4_K") && names(bad, "Q5_K"),
+           "expert gate and up must use the same quantization type");
+  }
+
+  {
+    auto m = good_meta();
+    const auto t = tensors_for(kExperts);
+    EXPECT(read_shape(m, t).ple_hist() == 9, "released PLE history is nine positions");
+    m["qwen4exp.ple.conv_kernel"] = (int64_t)3;
+    EXPECT(names(mismatches(m, t), "ple.conv_kernel"), "reject a PLE convolution width of three");
+  }
+
+  {
+    auto m = good_meta();
+    m["qwen4exp.context_length"] = (int64_t)0;
+    EXPECT(names(mismatches(m, tensors_for(kExperts)), "context_length is 0"), "reject a zero trained context");
   }
 
   // Quantised rows use block bytes for the cut, both in the staging buffer and in the shard.

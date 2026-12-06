@@ -1,10 +1,15 @@
 """The fetcher installs the flat manifest only after checking all the BF16 files."""
 
 import hashlib
+import http.client
 import io
 import json
 import math
+import multiprocessing
+import os
 import urllib.request
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -87,6 +92,90 @@ def test_leaves_mismatched_files_alone(tmp_path: Path, manifest: Path):
         mtp_fetch.install("unused", manifest, tmp_path)
     assert (tmp_path / NAME).read_bytes() == bytes(4)
     assert marker.read_text() == "old"
+
+
+def test_bounds_an_overlong_response(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: Path):
+    dest = tmp_path / "mtp"
+
+    @contextmanager
+    def get(_: urllib.request.Request, *, timeout: int) -> Generator[Reply]:
+        with Reply(206, "bytes 12-15/80", DATA + b"extra") as reply:
+            try:
+                yield reply
+            finally:
+                assert (dest / ".mtp-fetch.part").read_bytes() == DATA
+                assert reply.tell() == len(DATA) + 1
+
+    monkeypatch.setattr(urllib.request, "urlopen", get)
+    with pytest.raises(ValueError, match="pinned"):
+        mtp_fetch.install("https://test", manifest, dest)
+    assert list(dest.iterdir()) == []
+
+
+def test_cli_reports_incomplete_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: Path, capsys: pytest.CaptureFixture[str]
+):
+    class BrokenReply(Reply):
+        def read(self, size: int | None = -1) -> bytes:
+            raise http.client.IncompleteRead(DATA[:1], len(DATA) - 1)
+
+    def get(_: urllib.request.Request, *, timeout: int) -> Reply:
+        return BrokenReply(206, "bytes 12-15/80", b"")
+
+    monkeypatch.setattr(urllib.request, "urlopen", get)
+    source, _ = mtp_fetch.MODELS["qwen4"]
+    monkeypatch.setitem(mtp_fetch.MODELS, "qwen4", (source, str(manifest)))
+    dest = tmp_path / "mtp"
+    with pytest.raises(SystemExit) as exc:
+        mtp_fetch.main(["qwen4", "--dir", str(dest)])
+    assert exc.value.code == 1
+    assert capsys.readouterr().err.splitlines() == ["s.safetensors: incomplete read for bytes 12-15"]
+    assert list(dest.iterdir()) == []
+
+
+def test_keeps_tensor_published_during_fetch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: Path):
+    dest = tmp_path / "mtp"
+    other = bytes(4)
+    other_pin = json.loads(manifest.read_bytes())
+    other_pin[NAME]["sha256"] = hashlib.sha256(other).hexdigest()
+    other_manifest = json.dumps(other_pin).encode()
+
+    def get(_: urllib.request.Request, *, timeout: int) -> Reply:
+        (dest / NAME).write_bytes(other)
+        (dest / "mtp-manifest.json").write_bytes(other_manifest)
+        return Reply(206, "bytes 12-15/80", DATA)
+
+    monkeypatch.setattr(urllib.request, "urlopen", get)
+    with pytest.raises(ValueError, match="size or sha256 differs"):
+        mtp_fetch.install("https://test", manifest, dest)
+    assert (dest / NAME).read_bytes() == other
+    assert (dest / "mtp-manifest.json").read_bytes() == other_manifest
+
+
+def _stop_mid_fetch(manifest: Path, dest: Path) -> None:
+    def stop(_base: str, _tensor: object, part: Path) -> None:
+        part.write_bytes(DATA[:2])
+        os._exit(17)
+
+    pytest.MonkeyPatch().setattr(mtp_fetch, "_fetch", stop)
+    mtp_fetch.install("unused", manifest, dest)
+
+
+def test_reclaims_interrupted_download(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: Path):
+    dest = tmp_path / "mtp"
+    child = multiprocessing.get_context("spawn").Process(target=_stop_mid_fetch, args=(manifest, dest))
+    child.start()
+    child.join()
+    assert child.exitcode == 17
+    assert any(path.is_file() and path.read_bytes() == DATA[:2] for path in dest.rglob("*"))
+
+    def get(_: urllib.request.Request, *, timeout: int) -> Reply:
+        return Reply(206, "bytes 12-15/80", DATA)
+
+    monkeypatch.setattr(urllib.request, "urlopen", get)
+    mtp_fetch.install("https://test", manifest, dest)
+    assert (dest / NAME).read_bytes() == DATA
+    assert {path.name for path in dest.iterdir()} == {NAME, "mtp-manifest.json"}
 
 
 @pytest.mark.parametrize(("model", "router"), [("qwen4", [256, 2048]), ("flash-next", [512, 2560])])
