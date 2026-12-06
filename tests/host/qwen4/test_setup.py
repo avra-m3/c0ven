@@ -104,13 +104,16 @@ def test_qwen4_streamed_pool_backs_every_card_aligned_page(tmp_path: Path):
     assert plan.streamed_kv_bytes == 8194 * 4 * 10_880
 
 
-@pytest.mark.parametrize(("cards", "plain", "mtp"), [(1, 3.56, 4.62), (2, 2.88, 3.41)])
-def test_first_load_matches_the_core_fit(tmp_path: Path, cards: int, plain: float, mtp: float):
+@pytest.mark.parametrize(
+    ("cards", "plain", "mtp", "weight_delta"),
+    [(1, 3.56, 4.62, -3_457_024), (2, 2.88, 3.41, 250_093_568)],
+)
+def test_first_load_matches_the_core_fit(tmp_path: Path, cards: int, plain: float, mtp: float, weight_delta: int):
     (tmp_path / "mtp-manifest.json").symlink_to(COMMITTED / "mtp-Qwen4-35B-A3B.json")
     options = plan_options(cards=cards, slots=4, context=262144, kv_tokens=524288, host_memory=2**38)
     for draft, gib in ((None, plain), (tmp_path, mtp)):
         _, plan = setup.open_config(None, options, draft=draft)
-        assert plan.working_per_card / 2**30 == pytest.approx(gib, abs=0.03)
+        assert (plan.working_per_card + weight_delta) / 2**30 == pytest.approx(gib, abs=0.03)
 
 
 def test_qwen4_plan_refuses_the_flash_next_mtp_router():

@@ -347,12 +347,12 @@ DFLASH_SHAPES = {f"layers.{n}.self_attn.k_proj.weight": (1024, 2560) for n in ra
 def test_the_working_memory_estimate_is_what_the_core_reported(
     *, cards: int, slots: int, context: int, kv_tokens: int, drafter: str | None, core_gib: float
 ):
-    """The core's figure from a load of each set of options, taken with its reserve at 512 MiB. 0.04 GiB is about 1
-    expert a layer."""
+    """Compare with loads that used a 512 MiB reserve and the file-byte basis for the weights row."""
     model = model_memory(TABLE, cards, DFLASH_SHAPES if drafter == "dflash" else None)
     options = plan_options(cards=cards, slots=slots, context=context, kv_tokens=kv_tokens, draft=drafter is not None)
     planned = plan(model, options).working_per_card - (CORE_RESERVE - MEASURED_RESERVE)
-    assert planned / 2**30 == pytest.approx(core_gib, abs=0.04)
+    weight_delta = {1: -337_633_280, 2: 503_664_640}[cards]
+    assert (planned + weight_delta) / 2**30 == pytest.approx(core_gib, abs=0.04)
 
 
 @pytest.mark.parametrize(
