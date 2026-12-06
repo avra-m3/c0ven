@@ -150,7 +150,12 @@ def render(model: Model, request: Request, image_tokens_max: int = 0) -> Prompt:
             first, *rest = part.split(video.TEMPLATE_ITEM)
             return first + "".join(next(replacements) + tail for tail in rest)
 
-        text = SegmentedPrompt((replace_video(part) if controls else part, controls) for part, controls in segments)
+        if isinstance(text, SegmentedPrompt):
+            text = SegmentedPrompt((replace_video(part) if controls else part, controls) for part, controls in segments)
+        else:
+            text = replace_video(text)
+    if model.template.segmented and not isinstance(text, SegmentedPrompt):
+        raise RuntimeError("segmented chat template lost its prompt segments before encoding")
     ids = encode(model.tokenizer, text)
     images: list[PromptImage] = []
     if prepared or videos:

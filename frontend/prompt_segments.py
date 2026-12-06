@@ -12,7 +12,7 @@ type Macro = Callable[[Any], str]
 
 
 class SegmentedPrompt(str):
-    """Rendered text and its ordered segments. Only segments marked true may encode control tokens."""
+    """Rendered text and its ordered segments. String operations drop the segments."""
 
     segments: tuple[Segment, ...]
 
@@ -101,8 +101,9 @@ class PromptSegments:
 
     def finish(self, marked: str) -> SegmentedPrompt:
         """Resolve the slots into the rendered text and its tokenization boundaries."""
+        parts = marked.split("\0")
+        if len(parts) != 2 * len(self._data) + 1 or any(ref != str(i) for i, ref in enumerate(parts[1::2])):
+            raise TemplateError("invalid prompt slot sequence")
         return SegmentedPrompt(
-            (self._data[int(part)], False) if i % 2 else (part, True)
-            for i, part in enumerate(marked.split("\0"))
-            if part
+            (self._data[i // 2], False) if i % 2 else (part, True) for i, part in enumerate(parts) if part
         )
