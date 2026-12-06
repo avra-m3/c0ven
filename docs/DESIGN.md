@@ -384,7 +384,8 @@ The core fits as many experts per layer on each card as its physical memory allo
 and some free ([ADR-0027](adr/0027-the-c-abi-as-the-core-was-optimised.md), item 3). It reports the memory it had left for them
 (`engine_info.expert_budget`). The plan's working memory per card, everything outside the weights, the draft layer,
 the sequences' reserve and the experts, is an estimate from the slots, the context, the KV pool and the drafter until a load shows the core's: with `ENGINE_CACHE_DIR` set, the core's
-figure is kept for each model file, version and set of options, and the next start plans with it.
+figure is kept for each model file, version and set of options, and the next start plans with it. Qwen4’s initial
+allowance uses [its own one- and two-card loads](measurements/MEASUREMENTS.md#2026-12-06-qwen4-fit).
 The plan also takes the prompt path's staging from what the experts have, as the core does, and so gives the count the
 core starts from. The core then lends spare KV blocks to the cache, so its final count is higher.
 

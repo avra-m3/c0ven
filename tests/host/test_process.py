@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -641,7 +642,7 @@ def test_hugepages_gives_the_hosts_free_reserved_pages_or_none():
     assert hugetlb_pool(True, None) == 0
 
 
-def test_disk_identity_depends_on_context_and_first_shard(tmp_path: Path):
+def test_disk_identity_depends_on_context_and_all_shards(tmp_path: Path):
     from engine.process import disk_identity, parse_args  # noqa: PLC0415
 
     f_a = MockEngine().open(open_config(context=8192))
@@ -649,12 +650,21 @@ def test_disk_identity_depends_on_context_and_first_shard(tmp_path: Path):
     assert disk_identity(None, f_a) != disk_identity(None, f_b)
 
     s1 = tmp_path / "m-00001-of-00003.gguf"
+    s2 = tmp_path / "m-00002-of-00003.gguf"
     s3 = tmp_path / "m-00003-of-00003.gguf"
     write_gguf(s1, "qwen4exp")
+    s2.write_bytes(b"one")
     s3.write_bytes(b"")
-    assert disk_identity(s1, f_a) == disk_identity(s3, f_a)
-    assert disk_identity(s1, f_a) != disk_identity(s1, f_b)
-    assert disk_identity(s1, f_a) != disk_identity(s1, replace(f_a, checkpoint_layout=42))
+    original = disk_identity(s1, f_a)
+    assert original == disk_identity(s3, f_a)
+    assert original != disk_identity(s1, f_b)
+    assert original != disk_identity(s1, replace(f_a, checkpoint_layout=42))
+    st = s2.stat()
+    replacement = tmp_path / "new-table"
+    replacement.write_bytes(b"two")
+    os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+    replacement.replace(s2)
+    assert original != disk_identity(s1, f_a) == disk_identity(s2, f_a)
 
     with pytest.raises(SystemExit):
         parse_args(["--arch", "qwen4exp", "--kv-disk-gib", "0"])

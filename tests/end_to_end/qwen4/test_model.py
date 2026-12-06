@@ -10,13 +10,14 @@ from typing import Any
 import pytest
 from starlette.testclient import TestClient
 
+from engine.process import architecture, model_module
 from frontend import anthropic_api, openai_api
 from frontend.app import create_app
 from frontend.generate import Prompt, Request, render
 from frontend.model import Model, load
 from frontend.template import ChatTemplate, Conversation, TemplateFailed
 from frontend.tokenizer import encode, think_end_control
-from tests.helpers import FakeEngine
+from tests.helpers import FakeEngine, plan_options
 
 pytestmark = pytest.mark.model
 
@@ -168,6 +169,17 @@ def test_adjacent_text_parts_keep_their_token_boundaries(qwen4: Model):
     parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
     prompt = render(qwen4, Request(Conversation([{"role": "user", "content": parts}]), qwen4.defaults))
     assert prompt.ids[16:18] == [64, 65]
+
+
+@pytest.mark.parametrize("cards", [1, 2])
+def test_backbone_without_a_drafter(gguf_path: Path, cards: int):
+    arch = architecture(gguf_path)
+    assert arch == "qwen4"
+    cfg, plan = model_module(arch).open_config(gguf_path, plan_options(cards=cards, context=4096, slots=1))
+    assert (plan.cards, plan.layers, plan.experts_total) == (cards, 40, 40 * 256)
+    assert max(t.layer for t in cfg.tensors) == 39
+    assert not cfg.draft_dir
+    assert plan.draft_per_card == 0
 
 
 def test_published_tokenizer_and_template(gguf_path: Path):
