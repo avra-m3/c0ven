@@ -183,8 +183,8 @@ beside the model. For drafting, put `config.json` and `model.safetensors` from
 Its [target IDs](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/blob/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7/config.json#L53-L61)
 select the [following layer](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen3_vl.py#L1666-L1674)'s
 [mixed attention input](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen4_exp.py#L1968-L1984).
-For raw MTP, use a directory of BF16 tensors from the Qwen4 checkpoint. Its router has 256 experts and a
-2,048-value embedding; the Flash-Next head cannot be used. The engine does not load a prediction block
+For raw MTP, [fetch the Qwen4 head](#the-mtp-layer). Its router has 256 experts and a 2,048-value embedding;
+the Flash-Next head cannot be used. The engine does not load a prediction block
 embedded in the decoder or a standalone MTP GGUF. Without separate draft weights it uses the decoder alone.
 
 ### The image encoder
@@ -201,23 +201,29 @@ is in [spec/MODEL_VISION.md](spec/MODEL_VISION.md).
 
 ### The MTP layer
 
-The GSQ-RCO GGUF has no draft (MTP) head: it has no `mtp` or `nextn` tensor. The head comes
-from Qwen's BF16 checkpoint, [`Qwen/Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next)
-at revision `de4b8e4d43b917e7706784d8bb445c9af86a3540`, as in Strata's `tools/mtp_fetch.py` (at `1678de3`). The
-checkpoint is 131 safetensors shards (360 GB), and its 31 `mtp.*` tensors are spread over 28 of them. Range requests
-fetch only those 5.2 GB:
+Run the command for your model from the checkout, with the server stopped. Give `--dir` the `mtp/` directory
+beside the GGUF. If `dflash/` is present, [select the MTP directory explicitly](#pointing-the-engine-at-the-files).
 
-1. Read `model.safetensors.index.json` at the revision, and keep the names that start with `mtp.`.
-2. For each shard that holds one, request its first 8 bytes (the header's length), then the JSON header.
-3. For each tensor, request its byte range: `8 + header length + data_offsets`. Check that each answer is `206`,
-   with a `Content-Range` equal to the range asked for.
-4. Write each tensor's bytes, as they are, to `mtp/<tensor name>`: raw little-endian BF16, with no header.
-5. Check each file's sha256 against the sums in Strata's `tools/mtp_fetch.py` at `1678de3`, which are for the same
-   revision. The Hub's sha256 covers whole shards, so it cannot check a byte range.
-6. Write `mtp/mtp-manifest.json`, listing for each tensor its dtype, shape, source shard, byte range and sha256.
-   The engine needs the file to find the directory, and keys its quantised cache by the file's bytes. The memory
-   plan sizes the draft layer from its shapes; [model/mtp-manifest.json](model/mtp-manifest.json) is a copy, which only
-   the mock and the reference read.
+| Target | BF16 checkpoint revision | Tensor ranges and SHA256 |
+| --- | --- | --- |
+| Qwen4-35B-A3B | [`849378c8db0d4537b7c6731738147378729d8920`](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920) | [Qwen4 manifest](model/mtp-Qwen4-35B-A3B.json) |
+| Qwen3.8-Flash-Next | [`de4b8e4d43b917e7706784d8bb445c9af86a3540`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/de4b8e4d43b917e7706784d8bb445c9af86a3540) | [Flash-Next manifest](model/mtp-manifest.json) |
+
+```bash
+python -m tools.mtp_fetch qwen4 --dir /models/qwen4/mtp
+# Or, for the Flash-Next model directory:
+python -m tools.mtp_fetch flash-next --dir /models/mtp
+```
+
+The tool fetches only the missing tensor ranges. It checks the byte count and SHA256 of every tensor, including
+files already present, and refuses to replace a tensor with the wrong bytes. Run the same command after an
+interruption; completed tensors stay in place. Once every tensor matches, the tool installs the pinned manifest
+as `mtp-manifest.json`. This also repairs a nested manifest without downloading weights that already match.
+
+Each file is named after its tensor and holds raw little-endian BF16 values, without a header. The manifest is a
+flat JSON object: each key is a tensor name and its value holds `dtype` (`"BF16"`), `shape` (dimensions in
+safetensors order), `shard`, `file_range` (absolute start and exclusive end in bytes), `bytes` and `sha256`.
+There is no enclosing `tensors` key.
 
 The loader checks the byte length of each raw tensor it uses, including the experts when their cache is present.
 If the directory has a manifest, its BF16 shapes must match the raw layout. The router can have 256 or 512 expert

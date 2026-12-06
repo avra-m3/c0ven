@@ -1,0 +1,102 @@
+"""The fetcher installs the flat manifest only after checking all the BF16 files."""
+
+import hashlib
+import io
+import json
+import math
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+from engine.models.qwen4exp.draft import read_shapes
+from tools import mtp_fetch
+
+NAME = "mtp.fc_embedding.weight"
+DATA = b"\x01\x02\x03\x04"
+
+
+class Reply(io.BytesIO):
+    def __init__(self, status: int, content_range: str, data: bytes) -> None:
+        super().__init__(data)
+        self.status = status
+        self.headers = {"Content-Range": content_range}
+
+
+@pytest.fixture
+def manifest(tmp_path: Path) -> Path:
+    entry = {
+        "shard": "s.safetensors",
+        "file_range": [12, 16],
+        "shape": [2],
+        "dtype": "BF16",
+        "bytes": 4,
+        "sha256": hashlib.sha256(DATA).hexdigest(),
+    }
+    path = tmp_path / "pinned.json"
+    path.write_text(json.dumps({NAME: entry}))
+    return path
+
+
+def test_download_and_offline_repair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: Path):
+    directory = tmp_path / "mtp"
+    marker = directory / "mtp-manifest.json"
+
+    def get(request: urllib.request.Request, **_: int) -> Reply:
+        assert request.full_url == "https://test/s.safetensors?range=12-15"
+        assert request.get_header("Range") == "bytes=12-15"
+        return Reply(206, "bytes 12-15/80", DATA)
+
+    monkeypatch.setattr(urllib.request, "urlopen", get)
+    mtp_fetch.install("https://test", manifest, directory)
+    assert (directory / NAME).read_bytes() == DATA
+    marker.write_text(json.dumps({"repo": "Qwen", "tensors": {NAME: {"shape": [2]}}}))
+    monkeypatch.delattr(urllib.request, "urlopen")
+    mtp_fetch.install("unused", manifest, directory)
+    assert marker.read_bytes() == manifest.read_bytes()
+    assert read_shapes(directory) == {NAME: (2,)}
+
+
+@pytest.mark.parametrize(
+    ("reply", "error"),
+    [
+        ((200, "", DATA), "HTTP 206"),
+        ((206, "bytes 0-3/80", DATA), "HTTP 206"),
+        ((206, "bytes 12-15/80", DATA[:2]), "size or sha256"),
+        ((206, "bytes 12-15/80", bytes(4)), "size or sha256"),
+    ],
+)
+def test_refuses_wrong_response(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: Path, reply: tuple[int, str, bytes], error: str
+):
+    def get(_: urllib.request.Request, *, timeout: int) -> Reply:
+        return Reply(*reply)
+
+    monkeypatch.setattr(urllib.request, "urlopen", get)
+    dest = tmp_path / "mtp"
+    with pytest.raises(ValueError, match=error):
+        mtp_fetch.install("https://test", manifest, dest)
+    assert list(dest.iterdir()) == []
+
+
+def test_leaves_mismatched_files_alone(tmp_path: Path, manifest: Path):
+    (tmp_path / NAME).write_bytes(bytes(4))
+    marker = tmp_path / "mtp-manifest.json"
+    marker.write_text("old")
+    with pytest.raises(ValueError, match="size or sha256"):
+        mtp_fetch.install("unused", manifest, tmp_path)
+    assert (tmp_path / NAME).read_bytes() == bytes(4)
+    assert marker.read_text() == "old"
+
+
+@pytest.mark.parametrize(("model", "router"), [("qwen4", [256, 2048]), ("flash-next", [512, 2560])])
+def test_pinned_manifest_matches_loose_weights(model: str, router: list[int]):
+    _, manifest = mtp_fetch.MODELS[model]
+    tensors = json.loads((Path("docs/model") / manifest).read_bytes())
+    assert len(tensors) == 31
+    assert tensors["mtp.layers.0.mlp.gate.weight"]["shape"] == router
+    for name, entry in tensors.items():
+        assert name.startswith("mtp.")
+        assert entry["dtype"] == "BF16"
+        start, end = entry["file_range"]
+        assert end - start == entry["bytes"] == 2 * math.prod(entry["shape"])
