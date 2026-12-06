@@ -219,7 +219,17 @@ def _with_json_instruction(messages: list[JSONObject], fmt: JSONObject) -> list[
     if isinstance(schema, dict) and "schema" in schema:
         instruction += " It must follow this JSON schema: " + json.dumps(cast(JSONObject, schema)["schema"])
     if messages[0]["role"] == "system":
-        first = {**messages[0], "content": f"{messages[0]['content']}\n\n{instruction}".strip()}
+        content = messages[0]["content"]
+        if isinstance(content, TextParts):
+            parts = [*content.parts, "\n\n" + instruction]
+            for i, part in enumerate(parts):
+                parts[i] = part.lstrip()
+                if parts[i]:
+                    break
+            content = TextParts(parts)
+        else:
+            content = f"{content}\n\n{instruction}".strip()
+        first = {**messages[0], "content": content}
         return [first, *messages[1:]]
     return [{"role": "system", "content": instruction}, *messages]
 
