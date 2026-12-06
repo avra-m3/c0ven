@@ -54,7 +54,7 @@ def open_config(
             raise ValueError(f"Qwen4 MTP needs a 256 by {width} router; the manifest gives {router}")
     # The native prompt needs a full 64-token tile; the indexer addresses context in four-token blocks.
     memory = replace(
-        model_memory(table, options.cards, shapes, split_of, _WORKING),
+        model_memory(table, options.cards, shapes, split_of, _WORKING, replicate_ple_history=True),
         min_context=64,
         context_multiple=4,
         max_slots=MAX_STEP_SLOTS,
