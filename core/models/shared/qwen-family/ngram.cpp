@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <system_error>
 #include <unordered_map>
 
 #include "ggml.h"
@@ -58,7 +59,9 @@ Ngram::Ngram(const GgufModel &model, uint64_t cache_rows, unsigned readers, bool
   if (row_bytes_ > kPage) throw std::runtime_error("n-gram rows larger than a page");
   // ADR-0015: the table is read past the page cache; a filesystem that refuses O_DIRECT stops the engine.
   fd_ = ::open(model.files().at(t.shard).c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
-  if (fd_ < 0) throw std::runtime_error("cannot open the n-gram table's shard with O_DIRECT (ADR-0015)");
+  if (fd_ < 0)
+    throw std::system_error(errno, std::generic_category(),
+                            "cannot open the n-gram table's shard with O_DIRECT (ADR-0015)");
   readers_ = std::make_unique<Pool>(readers > 1 ? readers - 1 : 0);
   if (in_ram) {
     ram_bytes_ = (t.bytes + DirectReader::kAlign - 1) / DirectReader::kAlign * DirectReader::kAlign;

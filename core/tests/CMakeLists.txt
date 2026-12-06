@@ -38,6 +38,7 @@ engine_test(mtp_shape_test SOURCES mtp_shape_test.cpp ARGS ${CMAKE_SOURCE_DIR}/d
 engine_test(qwen4_shape_test SOURCES qwen4_shape_test.cpp)
 engine_test(qwen4_expert_budget_test SOURCES qwen4_expert_budget_test.cpp)
 engine_test(qwen4_expert_read_test SOURCES qwen4_expert_read_test.cpp)
+engine_test(qwen4_image_capacity_test SOURCES qwen4_image_capacity_test.cpp)
 engine_test(qwen4_mtp_shape_test SOURCES qwen4_mtp_shape_test.cpp)
 engine_test(model_values_test SOURCES model_values_test.cpp)
 engine_test(step_in_test SOURCES step_in_test.cpp)
