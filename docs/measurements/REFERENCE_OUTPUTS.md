@@ -21,9 +21,9 @@ matter. So the reference is pinned to `-ub 512`, and the engine's prompt chunkin
 | The KL base (on the machine, not in Git) | llama.cpp's saved log-probabilities for 64 chunks of a fixed text | 8.1 GB |
 | [`reference/kl-set.jsonl`](../../reference/kl-set.jsonl) | the KL set: five segments of 1,000 tokens, each with its source, token ids and text; `tools/kl_set.py` makes it from `reference/kl-text/` and the files it names | 49 KB |
 | `kl-base-bf16.bin` (not in Git) | the BF16 checkpoint's log-probabilities on the KL set, in `kl_test`'s dump format | 41 MB |
-| `qwen4-kl-base-bf16.bin` (not in Git) | the same for the Qwen4 BF16 checkpoint, read by `qwen4_kl_test` ([The Qwen4 base](#the-qwen4-base)) | 41 MB |
+| [`reference/qwen4-kl-base-bf16.bin`](../../reference/qwen4-kl-base-bf16.bin) | the same for the Qwen4 BF16 checkpoint, read by `qwen4_kl_test` ([The Qwen4 base](#the-qwen4-base)) | 41 MB |
 
-Everything in `reference/` is text and holds no logits or log-probabilities.
+Everything in `reference/` is text and holds no logits or log-probabilities, except `qwen4-kl-base-bf16.bin`.
 
 ## The reference
 
@@ -296,7 +296,7 @@ have the same ids in Qwen4's tokenizer. Qwen4 has its own chat encoding (`encodi
 the segment is likely unfamiliar to it: its Qwen4 perplexity of 88.05 and its `qwen4_kl_test` figures are not
 comparable with the other segments or with Flash-Next's.
 
-Copy the dump to `$FLASH_REF_DIR` on the B60 machine and set `QWEN4_35B_GGUF` to the first decoder shard.
+`qwen4_kl_test` reads the dump from `reference/`. Set `QWEN4_35B_GGUF` to the first decoder shard.
 `ctest --test-dir build -V -R '^qwen4_kl_test$'` prints the results per segment and overall. A skipped test
 is not a quality result.
 

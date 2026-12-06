@@ -83,7 +83,8 @@ engine_test(dflash_test GPU SOURCES dflash_test.cpp ARGS ${CMAKE_SOURCE_DIR}/ref
 engine_test(qwen4_dflash_test GPU SOURCES dflash_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
 target_compile_definitions(qwen4_dflash_test PRIVATE TEST_QWEN4)
 engine_test(kl_test GPU SOURCES kl_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference/kl-set.jsonl kl-base-bf16.bin)
-engine_test(qwen4_kl_test GPU SOURCES kl_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference/kl-set.jsonl qwen4-kl-base-bf16.bin)
+engine_test(qwen4_kl_test GPU SOURCES kl_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference/kl-set.jsonl
+  ${CMAKE_SOURCE_DIR}/reference/qwen4-kl-base-bf16.bin)
 target_compile_definitions(qwen4_kl_test PRIVATE TEST_QWEN4)
 set_tests_properties(kl_test qwen4_kl_test PROPERTIES TIMEOUT 1800)
 
