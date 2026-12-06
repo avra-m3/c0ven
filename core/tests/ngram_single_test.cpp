@@ -5,16 +5,16 @@
 #include <filesystem>
 
 #include "gguf.h"
-#include "models/qwen4/ngram.h"
-#include "models/qwen4exp/ngram.h"
+#include "models/shared/qwen-family/ngram.h"
 #include "test_util.h"
 
 namespace {
 
 using engine::qwen_family::kNgramHeads;
+using engine::qwen_family::Ngram;
 using RowIds = std::array<uint64_t, kNgramHeads>;
 
-template <typename Ngram, uint32_t width>
+template <uint32_t width>
 void check(const std::string &path, bool bad_offset = false) {
   constexpr uint32_t rows = 64, eos = 11;
   ggml_context *ctx = ggml_init({1 << 20, nullptr, false});
@@ -86,9 +86,9 @@ int main() {
   EXPECT(::mkdtemp(dir.data()), "cannot make a temporary directory");
   int status = 0;
   try {
-    check<engine::qwen4::Ngram, 128>(dir + "/qwen4.gguf");
-    check<engine::qwen4exp::Ngram, 160>(dir + "/flash-next.gguf");
-    check<engine::qwen4::Ngram, 128>(dir + "/bad-head.gguf", true);
+    check<128>(dir + "/qwen4.gguf");
+    check<160>(dir + "/flash-next.gguf");
+    check<128>(dir + "/bad-head.gguf", true);
   } catch (const std::runtime_error &e) {
     if (std::string(e.what()).find("O_DIRECT") == std::string::npos) throw;
     status = test::skip(e.what());

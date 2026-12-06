@@ -3,7 +3,7 @@
 #define KERNELS_QWEN_FAMILY_ROTARY_H
 
 // NeoX RoPE on the first Q_ROT dimensions of a head held in local memory: pairs (i, i + 32), angle
-// pos * base^(-2i / 64) (section 3.3), scaled by fs and the range yl to yh past the trained context (yarn.h). Every
+// pos * base^(-2i / 64) (section 3.3), scaled by fs and the range yl to yh past the trained context (rope_scaling.h). Every
 // work-item of the group calls it; d is its dimension.
 static inline float rope(__local const float *x, uint d, uint pos, float fs, uint yl, uint yh) {
   if (d >= Q_ROT) return x[d];

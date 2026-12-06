@@ -120,8 +120,7 @@ function(engine_add_kernel_module name)
          ${CMAKE_SOURCE_DIR}/kernels/models/${model}/*.h
          ${CMAKE_SOURCE_DIR}/core/models/${model}/kernel_sizes.h
          ${CMAKE_SOURCE_DIR}/core/models/${model}/layout.h
-         ${CMAKE_SOURCE_DIR}/core/models/${model}/vision_sizes.h
-         ${CMAKE_SOURCE_DIR}/core/models/${model}/yarn.h)
+         ${CMAKE_SOURCE_DIR}/core/models/${model}/vision_sizes.h)
     list(APPEND headers ${private_headers})
     if(ENGINE_MODEL_HEADER_FAMILY)
       file(GLOB family_headers CONFIGURE_DEPENDS

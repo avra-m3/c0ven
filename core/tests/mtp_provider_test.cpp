@@ -3,7 +3,7 @@
 #include <stdexcept>
 
 #include "models/qwen4exp/layout.h"
-#include "models/qwen4exp/mtp_drafter.h"
+#include "models/shared/qwen-family/mtp_drafter.h"
 #include "mtp_provider_case.h"
 
 using namespace engine;
@@ -24,7 +24,7 @@ void refused(F f) {
   throw std::runtime_error("invalid input was accepted");
 }
 
-struct Passes : qwen4exp::MtpPasses {
+struct Passes : qwen_family::MtpPasses {
   std::array<int32_t, 6> residual{};
   std::array<int32_t, STEP_MAX_ROWS> prior{};
   std::vector<uint32_t> original, kept, widths;
@@ -47,11 +47,11 @@ struct Passes : qwen4exp::MtpPasses {
     }
     return out;
   }
-  qwen4exp::MtpScores mtp_target_rows(RowSource, const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
+  qwen_family::MtpScores mtp_target_rows(RowSource, const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
                        const uint32_t *from) override {
     return mtp_catchup(rows, n, keep, from);
   }
-  qwen4exp::MtpScores mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *from) override {
+  qwen_family::MtpScores mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *from) override {
     widths.push_back(n);
     auto old = prior;
     std::vector<std::vector<Candidate>> out;
@@ -90,7 +90,7 @@ int main() {
   refused([&] { prompt_row(0, 42, 17); });
 
   Passes passes;
-  qwen4exp::MtpDrafter provider(passes, 2, 32, 64);
+  qwen_family::MtpDrafter provider(passes, 2, 32, 64);
   check(!provider.proposes_from_history(), "MTP needs the final input residual for the anchor");
   auto prepare = [&](const auto &) {
     passes.residual = {2, 110, 220, 330, 5, 6};
