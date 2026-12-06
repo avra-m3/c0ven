@@ -2,13 +2,11 @@
 
 target_sources(engine_core PRIVATE
   dflash.cpp
-  kv_share.cpp
   model.cpp
   mtp.cpp
   prompt.cpp
   shape.cpp
-  state.cpp
-  swap.cpp
+  ring.cpp
   vision.cpp)
 # The profile that chooses the cached experts when Options::routing_profile is not given (tools/route_profile.cpp).
 target_compile_definitions(engine_core PRIVATE

@@ -2,11 +2,9 @@
 
 target_sources(engine_core PRIVATE
   dflash.cpp
-  kv_share.cpp
   model.cpp
   mtp.cpp
   prompt.cpp
   shape.cpp
-  state.cpp
-  swap.cpp
+  ring.cpp
   vision.cpp)

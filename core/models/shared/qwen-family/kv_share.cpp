@@ -1,12 +1,5 @@
-// The KV pool and the expert cache share each card's memory (Options::share_kv, ADR-0045). The pool's buffers and
-// each layer's cache are ranges of addresses that never move, backed by 2 MB blocks of device memory that do. The
-// caller takes the lowest free page first; the blocks of the pages above those in use serve the cache. A page that
-// needs its block takes one from the layers whose cached experts are used least; a freed block refills the cache
-// with the most used left out, in the swap rounds. The cards always keep room for the whole pool. The blocks are
-// moved on a thread beside the steps once no list can read them: a cache block after the maps no longer name its
-// slots, a page's block while the page is above those in use. Streamed (Options::kv_resident), K and V are ring
-// regions: counted in the ring's own pages, grown to what the slots in use read (kv_need's resident) and shrunk the
-// same way, the ring's size on the cards (kst[4]) kept at the pages backed (ring_sync, kvs_trim).
+// KV pages and expert cache slots share each card's memory (ADR-0045). Their addresses stay fixed while
+// backing blocks move between them. A move waits until no command list can read the block.
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
@@ -14,9 +7,9 @@
 #include <stdexcept>
 #include <string>
 
-#include "models/qwen4exp/model_impl.h"
+#include "model_impl.h"
 
-namespace engine::qwen4exp {
+namespace engine::QWEN_MODEL {
 
 using namespace detail;
 
@@ -504,38 +497,9 @@ void Model::kv_ahead() {
   if (!evict_next_.empty()) start_round();  // the eviction only: no swaps chosen with it
 }
 
-// The ring's size on the cards (kst[4]) set to R: shrinking, kvs_trim frees the slots from R up first, and the steps
-// claim again (kvs_to_). Between steps.
-void Model::ring_resize(uint32_t R) {
-  if (!kv_res_ || R == ring_level_) return;
-  for (auto &card : cards_) {
-    for (auto &L : card->layers) {
-      if (!L.attn) continue;
-      card->up->launch(kernel(card->c, "qwen4exp", "kvs_trim"), {L.where, L.spage, L.ref, L.kst, R}, 1, 1, 1, 1024);
-    }
-    card->up->synchronize();
-  }
-  if (R < ring_level_) std::fill(kvs_to_.begin(), kvs_to_.end(), 0);
-  ring_level_ = R;
-}
-
 // The ring's size on the cards follows the pages backed now.
 void Model::ring_sync() {
   if (kv_res_ && share_) ring_resize(ring_mapped_);
-}
-
-void Model::kvs_drop(uint32_t slot, uint32_t pages) {
-  if (!kv_res_ || slot >= opt_.slots || pages == 0) return;
-  wait_commit();
-  for (auto &card : cards_) {
-    for (auto &L : card->layers) {
-      if (!L.attn) continue;
-      card->up->launch(kernel(card->c, "qwen4exp", "kvs_drop"),
-                       {card->ptab, npp_, kv_pages_, slot, pages, L.where, L.spage, L.ref}, 64, 1, 1, 256);
-    }
-    card->up->synchronize();
-  }
-  std::fill(kvs_to_.begin(), kvs_to_.end(), 0);  // the table may name another slot's pages past the slot's own
 }
 
 uint32_t Model::experts_cached() const {
@@ -621,4 +585,4 @@ void Model::log_share(const char *why, std::chrono::steady_clock::time_point t0)
                cards_[0]->spare.size());
 }
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::QWEN_MODEL

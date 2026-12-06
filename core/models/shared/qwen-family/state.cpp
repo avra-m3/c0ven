@@ -7,12 +7,12 @@
 #include <stdexcept>
 #include <string>
 
-#include "models/qwen4/model_impl.h"
+#include "model_impl.h"
 
 #include "models/shared/qwen-family/fixed_state.h"
 #include "models/shared/qwen-family/page_runs.h"
 
-namespace engine::qwen4 {
+namespace engine::QWEN_MODEL {
 
 using namespace detail;
 
@@ -159,4 +159,4 @@ void Model::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
     if (queued[c]) cards_[c]->page_copy->synchronize();
 }
 
-}  // namespace engine::qwen4
+}  // namespace engine::QWEN_MODEL
