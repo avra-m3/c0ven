@@ -37,6 +37,11 @@ def _fetch(base: str, tensor: _Tensor, part: Path) -> None:
             shutil.copyfileobj(response, f, CHUNK)
 
 
+def _verify(path: Path, name: str, tensor: _Tensor) -> None:
+    if path.stat().st_size != tensor["bytes"] or sha256_of(path) != tensor["sha256"]:
+        raise ValueError(f"{name}: size or sha256 differs from the pinned checkpoint; no manifest written")
+
+
 def install(base: str, manifest: Path, dest: Path) -> None:
     """Build dest from the pinned manifest and its shard base URL. Raise ValueError on a bad range or digest,
     OSError on a failed read or write. Existing weight files must already match."""
@@ -47,15 +52,17 @@ def install(base: str, manifest: Path, dest: Path) -> None:
         part = Path(scratch) / "part"
         for name, tensor in tensors.items():
             path = dest / name
-            missing = not path.exists()
-            if missing:
-                print(f"Fetching {name}", flush=True)
-                _fetch(base, tensor, part)
-            check = part if missing else path
-            if check.stat().st_size != tensor["bytes"] or sha256_of(check) != tensor["sha256"]:
-                raise ValueError(f"{name}: size or sha256 differs from the pinned checkpoint; no manifest written")
-            if missing:
-                part.replace(path)
+            if path.exists():
+                _verify(path, name, tensor)
+                continue
+            print(f"Fetching {name}", flush=True)
+            _fetch(base, tensor, part)
+            _verify(part, name, tensor)
+            try:
+                path.hardlink_to(part)
+            except FileExistsError:
+                _verify(path, name, tensor)
+            part.unlink()
         # The engine discovers the head by this file and keys its quantised expert cache by the file's bytes.
         part.write_bytes(data)
         part.replace(dest / "mtp-manifest.json")

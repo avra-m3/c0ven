@@ -89,6 +89,25 @@ def test_leaves_mismatched_files_alone(tmp_path: Path, manifest: Path):
     assert marker.read_text() == "old"
 
 
+def test_keeps_tensor_published_during_fetch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, manifest: Path):
+    dest = tmp_path / "mtp"
+    other = bytes(4)
+    other_pin = json.loads(manifest.read_bytes())
+    other_pin[NAME]["sha256"] = hashlib.sha256(other).hexdigest()
+    other_manifest = json.dumps(other_pin).encode()
+
+    def get(_: urllib.request.Request, *, timeout: int) -> Reply:
+        (dest / NAME).write_bytes(other)
+        (dest / "mtp-manifest.json").write_bytes(other_manifest)
+        return Reply(206, "bytes 12-15/80", DATA)
+
+    monkeypatch.setattr(urllib.request, "urlopen", get)
+    with pytest.raises(ValueError, match="size or sha256 differs"):
+        mtp_fetch.install("https://test", manifest, dest)
+    assert (dest / NAME).read_bytes() == other
+    assert (dest / "mtp-manifest.json").read_bytes() == other_manifest
+
+
 @pytest.mark.parametrize(("model", "router"), [("qwen4", [256, 2048]), ("flash-next", [512, 2560])])
 def test_pinned_manifest_matches_loose_weights(model: str, router: list[int]):
     _, manifest = mtp_fetch.MODELS[model]
