@@ -95,6 +95,29 @@ def test_openai_reasoning_effort_turns_thinking_off(
     assert tokenizer.decode(engine.prompts[0], skip_special_tokens=False).endswith("<think>\n\n</think>\n\n")
 
 
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"])
+def test_template_effort_overrides_top_level_off(model: Model, engine: FakeEngine, tokenizer: Tokenizer, path: str):
+    template = ChatTemplate(
+        "{% if enable_thinking is false and reasoning_effort is defined %}"
+        "{{ raise_exception('Conflicting thinking settings') }}{% endif %}"
+        "{{ reasoning_effort|default('default') }} {{ '</think>' if enable_thinking is false else '<think>' }}"
+    )
+    body = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 50,
+        "reasoning_effort": "off",
+        "chat_template_kwargs": {"reasoning_effort": "high"},
+    }
+    with TestClient(create_app(replace(model, template=template), engine)) as c:
+        r = c.post(path, json=body)
+    assert r.status_code == 200, r.text
+    expected = tokenizer.encode("high <think>").ids
+    if path == "/v1/messages/count_tokens":
+        assert r.json() == {"input_tokens": len(expected)}
+    else:
+        assert engine.prompts == [expected]
+
+
 def prompt_with(
     model: Model, engine: FakeEngine, tokenizer: Tokenizer, *, template: str, path: str, body: dict[str, object]
 ) -> str:
