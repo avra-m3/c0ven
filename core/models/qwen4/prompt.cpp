@@ -182,21 +182,25 @@ void Model::load_prompt(Card &card) {
 // fetch their experts on the fetch list (fetch_experts).
 void Model::record_prompt_copy(Card &card) {
   PromptCard &P = *card.pc;
-  for (auto &hl : host_layers_) P.stage_slot = std::max<uint64_t>(P.stage_slot, hl->pieces.size() * hl->stg_bytes);
+  const HostLayer *warm_layer = nullptr;
+  for (auto &hl : host_layers_) {
+    P.stage_slot = std::max<uint64_t>(P.stage_slot, hl->pieces.size() * hl->stg_bytes);
+    if (!warm_layer && !hl->pieces.empty()) warm_layer = hl.get();
+  }
   if (P.stage_slot)
     P.stage = static_cast<uint8_t *>(rt_->alloc_device_mapped(card.c, 2 * P.stage_slot + QUANT_FILE_PAD, P.stage_cpu));
   for (uint32_t l = 0; l < shape_.layers; l++)
     card.up->copy(P.stage_map[l], host_layers_[l]->stage_of.data(), shape_.experts * 4);
   card.up->synchronize();
   if (P.stage_slot && (copy_2d_arena_ || !P.stage_cpu)) P.copy = prompt_copies(card, staging_now(), copy_count_);
-  if (P.stage_slot) {
+  if (warm_layer) {
     P.routed = static_cast<uint32_t *>(rt_->alloc_host((size_t)shape_.layers * shape_.experts * 4));
     // Written once here, so the first chunk's reads of the counts take no page faults (fetch_experts counts them).
     std::memset(P.routed, 0, (size_t)shape_.layers * shape_.experts * 4);
     // The staging buffer written once by the runtime, through an immediate list: pages touched through the mapping
     // before the runtime's first copy into them fault again after it (ADR-0065), so that copy comes first.
     ze::List warm(*rt_, card.c, ze::List::immediate, true);
-    const HostLayer &hl = *host_layers_[0];
+    const HostLayer &hl = *warm_layer;
     const uint64_t piece = hl.stg_up_off;
     for (uint64_t off = 0; off < 2 * P.stage_slot; off += piece)
       warm.copy(P.stage + off, hl.pieces[0], std::min(piece, 2 * P.stage_slot - off));

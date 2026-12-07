@@ -387,7 +387,7 @@ void Model::load_cards(bool first) {
     for (auto &card : cards_) record_prompt_copy(*card);
     vision_slots();
   }
-  device_memory_.before_record(*rt_);
+  device_memory_.before_record(*rt_, ncards_);
   for (auto &card : cards_) {
     for (uint32_t W : kStepWidths) {
       record(*card, W);
@@ -423,14 +423,14 @@ void Model::load_cards(bool first) {
     }
   }
   for (uint32_t s = 0; s < opt_.slots; s++) reset_slot(s);
-  device_memory_.sample_growth(*rt_);
+  device_memory_.sample_growth(*rt_, ncards_);
   if (tmax_) {
     // One chunk of the largest size, once, because a list's first run is much slower than the next ones. Varied
     // tokens, so the experts' tiles and the attention's sparse rows run as for a real prompt.
     std::vector<int32_t> warm(tmax_);
     for (uint32_t i = 0; i < tmax_; i++) warm[i] = (int32_t)((7919ull * i + 13) % 150000);
     prompt(0, 0, warm.data(), tmax_, kNoToken, kNoToken);
-    device_memory_.sample_growth(*rt_);
+    device_memory_.sample_growth(*rt_, ncards_);
     reset_slot(0);
   }
   info_.cards = ncards_;
@@ -1076,7 +1076,7 @@ void Model::load_experts(bool first) {
         card->pc->stage_map[l] = upload<int32_t>(*card, nullptr, shape_.experts * 4);
     }
   }
-  const auto card_budget = device_memory_.card_budgets(*rt_, opt_, info_, first);
+  const auto card_budget = device_memory_.card_budgets(*rt_, ncards_, opt_, info_, first);
   std::vector<uint64_t> budget(ng, UINT64_MAX);
   for (auto &card : cards_) budget[card->g] = std::min(budget[card->g], card_budget[card->dev]);
   std::vector<uint64_t> profile;

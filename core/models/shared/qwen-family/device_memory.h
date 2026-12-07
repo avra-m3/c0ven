@@ -22,18 +22,19 @@ inline uint64_t staging_bytes(uint64_t slot, uint64_t vision, bool upper_bound) 
 
 class DeviceMemory {
  public:
-  // The least room any card has for the expert cache.
-  uint64_t expert_budget(const ze::Runtime &rt, const Options &opt, LoadInfo &info, bool first) {
-    const auto room = card_budgets(rt, opt, info, first);
-    return *std::min_element(room.begin(), room.begin() + rt.ncards());
+  // The least room any of cards 0 .. ncards - 1 has for the expert cache.
+  uint64_t expert_budget(const ze::Runtime &rt, uint32_t ncards, const Options &opt, LoadInfo &info, bool first) {
+    const auto room = card_budgets(rt, ncards, opt, info, first);
+    return *std::min_element(room.begin(), room.begin() + ncards);
   }
 
   // Each card's room for the expert cache. A cold retry's extra room comes off every card, as the largest any card
   // asked for. After a sleep, no card gets more than at the first load.
-  std::array<uint64_t, kMaxCards> card_budgets(const ze::Runtime &rt, const Options &opt, LoadInfo &info, bool first) {
+  std::array<uint64_t, kMaxCards> card_budgets(const ze::Runtime &rt, uint32_t ncards, const Options &opt,
+                                               LoadInfo &info, bool first) {
     std::array<uint64_t, kMaxCards> limit{};
     uint64_t retry = 0;
-    for (uint32_t c = 0; c < rt.ncards(); ++c) {
+    for (uint32_t c = 0; c < ncards; ++c) {
       const uint64_t total = rt.cards()[c].memory, used = rt.device_bytes(c);
       const uint64_t tracked = total > used ? total - used : 0;
       const uint64_t free = rt.device_free(c);
@@ -47,29 +48,29 @@ class DeviceMemory {
       limit[c] = free - holdback;
       retry = std::max(retry, opt.expert_retry_bytes[c]);
     }
-    for (uint32_t c = 0; c < rt.ncards(); ++c) {
+    for (uint32_t c = 0; c < ncards; ++c) {
       if (first) cold_budget_[c] = limit[c] > retry ? limit[c] - retry : 0;
       limit[c] = std::min(limit[c], cold_budget_[c]);
     }
     return limit;
   }
 
-  void before_record(const ze::Runtime &rt) {
+  void before_record(const ze::Runtime &rt, uint32_t ncards) {
     growth_.fill(0);
-    for (uint32_t c = 0; c < rt.ncards(); ++c) before_[c] = rt.device_free(c);
+    for (uint32_t c = 0; c < ncards; ++c) before_[c] = rt.device_free(c);
   }
 
-  void sample_growth(const ze::Runtime &rt) {
-    for (uint32_t c = 0; c < rt.ncards(); ++c) {
+  void sample_growth(const ze::Runtime &rt, uint32_t ncards) {
+    for (uint32_t c = 0; c < ncards; ++c) {
       const uint64_t free = rt.device_free(c);
       if (free < before_[c]) growth_[c] = std::max(growth_[c], before_[c] - free);
     }
   }
 
-  void check_ready(ze::Runtime &rt, uint64_t shared_block) const {
+  void check_ready(ze::Runtime &rt, uint32_t ncards, uint64_t shared_block) const {
     std::array<uint64_t, kMaxCards> extra{};
     std::string shortfall;
-    for (uint32_t c = 0; c < rt.ncards(); ++c) {
+    for (uint32_t c = 0; c < ncards; ++c) {
       const uint64_t free = rt.device_free(c), need = growth_[c];
       std::fprintf(stderr, "engine: card %u before READY: %llu B free, %llu B required by sampled startup growth\n", c,
                    (unsigned long long)free, (unsigned long long)need);
