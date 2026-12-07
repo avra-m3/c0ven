@@ -1,11 +1,11 @@
-// The n-gram table's row cache (ngram.h): direct-mapped, slot = row id % slots, in memory its owner gives it, so the
-// owner can put it in reserved huge pages. The memory holds the slots' tags, then their rows. One thread uses it.
+// Direct-mapped fixed-size rows: slot = row id % slots. The caller supplies the memory, tags then rows,
+// so the cache can use reserved huge pages. One thread uses it.
 #pragma once
 
 #include <cstdint>
 #include <cstring>
 
-namespace engine::qwen4exp {
+namespace engine::model_ops {
 
 class RowCache {
  public:
@@ -45,4 +45,4 @@ class RowCache {
   uint64_t slots_ = 0, row_bytes_ = 0;
 };
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::model_ops

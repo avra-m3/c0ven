@@ -1,5 +1,5 @@
-// Topology-aware pairing and weighted layer apportionment for qwen4exp (groups.h).
-#include "models/qwen4exp/groups.h"
+// Topology-aware pairing and weighted layer apportionment for Qwen-family models (groups.h).
+#include "models/shared/qwen-family/groups.h"
 
 #include <algorithm>
 #include <cctype>
@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace engine::qwen4exp {
+namespace engine::qwen_family {
 
 namespace {
 
@@ -228,4 +228,4 @@ uint64_t checkpoint_layout_of(const std::vector<Group> &groups) {
   return hash;
 }
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::qwen_family

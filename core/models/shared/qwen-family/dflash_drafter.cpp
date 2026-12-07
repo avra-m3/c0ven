@@ -1,9 +1,9 @@
-#include "models/qwen4exp/dflash_drafter.h"
+#include "models/shared/qwen-family/dflash_drafter.h"
 
 #include <algorithm>
 #include <stdexcept>
 
-namespace engine::qwen4exp {
+namespace engine::qwen_family {
 
 uint32_t df_context_plan(DraftPlan &plan, TargetRows view, std::span<const ConfirmedRun> runs,
                          const StepPlan &step, const PromptPlan *prompt,
@@ -96,4 +96,4 @@ std::vector<Proposal> DflashDrafter::propose(TargetRows target, std::span<const 
   return result;
 }
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::qwen_family

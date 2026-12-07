@@ -1,10 +1,23 @@
-#include "models/qwen4exp/mtp_drafter.h"
+#include "models/shared/qwen-family/mtp_drafter.h"
 
 #include <algorithm>
 #include <array>
 #include <stdexcept>
 
-namespace engine::qwen4exp {
+namespace engine::qwen_family {
+
+void check_mtp_prompt_rows(const PromptPlan *prompt, const StepIn *rows, uint32_t n, const uint32_t *from) {
+  if (!prompt) throw std::invalid_argument("no MTP prompt residuals");
+  for (uint32_t r = 0; r < n; r++) {
+    const auto retained = [&](const PromptPlan &p) {
+      if (p.slot != rows[r].slot || from[r] < p.row0 || rows[r].pos < p.pos0) return false;
+      const uint32_t i = from[r] - p.row0;
+      return i < p.n && p.n - i <= STEP_MAX_RUN && rows[r].pos - p.pos0 == i;
+    };
+    if (std::none_of(prompt + 1, prompt + 1 + PROMPT_MAX_RUNS, retained))
+      throw std::invalid_argument("MTP row outside retained prompt tail");
+  }
+}
 
 std::vector<Proposal> MtpDrafter::propose(TargetRows target, std::span<const ConfirmedRun> runs,
                                          std::span<const DraftRequest> requests, ProposalSampler &sampler) {
@@ -83,4 +96,4 @@ std::vector<Proposal> MtpDrafter::propose(TargetRows target, std::span<const Con
   return out;
 }
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::qwen_family

@@ -1,11 +1,11 @@
-// The bound DFlash 2 block drafter. Its recorded lists consume the target's layer means in place.
+// The bound DFlash 2 block drafter. Its recorded lists consume the target's captured BF16 features in place.
 #pragma once
 
 #include <array>
 
 #include "api/drafter.h"
 
-namespace engine::qwen4exp {
+namespace engine::qwen_family {
 
 // Host indices into p_df_feat's [run][tail row] buffer and the packed context for this pass, in feature rows.
 struct DfUpload {
@@ -49,12 +49,18 @@ class DflashPasses {
                                     std::span<const DfBlock> blocks) = 0;
 };
 
+enum class DfFeature { layer_mean, attention_input };
+
 class DflashDrafter final : public Drafter {
  public:
   DflashDrafter(DflashPasses &passes, uint32_t slots, uint32_t max_ctx, uint32_t vocab,
-                std::span<const uint32_t> layers)
-      : Drafter(slots, max_ctx, vocab), passes_(passes), layers_(layers) {}
-  DraftInputs inputs() const override { return {false, true, true, layers_}; }
+                std::span<const uint32_t> layers, DfFeature feature = DfFeature::layer_mean)
+      : Drafter(slots, max_ctx, vocab), passes_(passes), layers_(layers), feature_(feature) {}
+  DraftInputs inputs() const override {
+    DraftInputs in{false, true, true};
+    (feature_ == DfFeature::layer_mean ? in.layer_mean_bf16 : in.layer_attention_input_bf16) = layers_;
+    return in;
+  }
   bool proposes_from_history() const override { return true; }
   uint32_t default_tokens() const override { return STEP_MAX_RUN - 1; }
   uint32_t max_tokens() const override { return STEP_MAX_RUN - 1; }
@@ -67,6 +73,7 @@ class DflashDrafter final : public Drafter {
 
   DflashPasses &passes_;
   std::span<const uint32_t> layers_;
+  DfFeature feature_;
 };
 
-}  // namespace engine::qwen4exp
+}  // namespace engine::qwen_family
