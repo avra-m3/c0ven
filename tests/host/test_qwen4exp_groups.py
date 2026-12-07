@@ -142,7 +142,8 @@ def test_grouped_model_memory_replicates_ple_history_across_groups() -> None:
     ple = ple_history_bytes(TABLE)
     assert replicated_ple.checkpoint_bytes - single_ple.checkpoint_bytes == ple
     opts = plan_options(cards=2, context=4096)
-    assert single_ple.card_reserve_of is not None and replicated_ple.card_reserve_of is not None
+    assert single_ple.card_reserve_of is not None
+    assert replicated_ple.card_reserve_of is not None
     r_single = single_ple.card_reserve_of(opts)
     r_rep = replicated_ple.card_reserve_of(opts)
     assert r_rep[0] == r_single[0]

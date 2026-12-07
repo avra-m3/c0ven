@@ -337,8 +337,8 @@ def model_memory(
     """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
-    fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and checkpoints
-    a full PLE history. Raise ValueError for an unsupported card count."""
+    fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and
+    checkpoints a full PLE history. Raise ValueError for an unsupported card count."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
     expert_total = table.bytes_of(Category.EXPERTS)
@@ -385,7 +385,8 @@ def model_memory(
 
         return ModelMemory(
             cards=cards,
-            staging_per_uncached=STAGED_LAYERS * max(_stage_bytes(table, layer, cards) for layer in range(table.layers)),
+            staging_per_uncached=STAGED_LAYERS
+            * max(_stage_bytes(table, layer, cards) for layer in range(table.layers)),
             weights_per_card=sum(bytes_per_card(t, cards, split_of) for t in table.tensors),
             draft_per_card=draft_per_card(shapes, cards),
             working_per_card=CORE_RESERVE + working[cards],
