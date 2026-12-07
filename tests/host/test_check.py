@@ -262,7 +262,7 @@ def test_qwen4_profile_runs_qwen4_kl_ab_with_rounding(monkeypatch: pytest.Monkey
     ]
     with patch.object(check.subprocess, "run", side_effect=results) as spawn:
         step = runner.kl_ab()
-    assert step.result == "ab: 0.0"
+    assert step.verdict == "ab: 0.0"
     assert [call.args[0][0] for call in spawn.call_args_list] == [
         str(tmp_path / "build/core/tests/qwen4_kl_test"),
         str(ROOT / "build/core/tests/qwen4_kl_test"),
