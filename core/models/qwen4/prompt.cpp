@@ -192,7 +192,7 @@ void Model::record_prompt_copy(Card &card) {
   for (uint32_t l = 0; l < shape_.layers; l++)
     card.up->copy(P.stage_map[l], host_layers_[l]->stage_of.data(), shape_.experts * 4);
   card.up->synchronize();
-  if (P.stage_slot && (copy_2d_arena_ || !P.stage_cpu)) P.copy = prompt_copies(card, staging_now(), copy_count_);
+  if (copy_2d_arena_ || !P.stage_cpu) P.copy = prompt_copies(card, staging_now(), copy_count_);
   if (warm_layer) {
     P.routed = static_cast<uint32_t *>(rt_->alloc_host((size_t)shape_.layers * shape_.experts * 4));
     // Written once here, so the first chunk's reads of the counts take no page faults (fetch_experts counts them).

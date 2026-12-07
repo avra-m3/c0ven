@@ -587,43 +587,15 @@ int main(int argc, char **argv) {
     printf("drafter: %s\n", drafters[dk]);
     cfg.mtp_dir = drafters[dk];
     CHECK(engine_open(&cfg, &info, &e) == ENGINE_OK, "open with drafting: %s", engine_last_error(NULL));
-    uint32_t draft_experts = info.experts_per_layer;
-    engine_close(e);
-
-    engine_config plain_cfg = cfg;
-    plain_cfg.mtp_dir = NULL;
-    plain_cfg.flags |= ENGINE_CONFIG_EXPERTS_SET;
-    plain_cfg.experts_per_layer = draft_experts;
-    engine_info plain_info;
-    CHECK(engine_open(&plain_cfg, &plain_info, &e) == ENGINE_OK, "open drafting reference: %s", engine_last_error(NULL));
-    CHECK(!plain_info.drafting, "drafting on in the undrafted reference");
-    CHECK(plain_info.experts_per_layer == draft_experts, "drafting reference: %u experts per layer, drafted %u",
-          plain_info.experts_per_layer, draft_experts);
+    CHECK(info.drafting == 1, "drafting not on");
+    const uint32_t draft_experts = info.experts_per_layer;
     s.max_tokens = 32;
     s.n_stop = 0;
-    int32_t undrafted[64];
-    CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK, "admit drafting reference");
-    n = run(e, 0, &s, undrafted, 64);
-    CHECK(n == 32, "drafting reference: %d tokens", n);
-    CHECK(engine_release(e, 0) == ENGINE_OK, "release");
-    int32_t undrafted_long[64];
-    CHECK(admit(e, 0, &s, prompt_long, nl) == ENGINE_OK, "admit drafting reference for the prompt path");
-    n = run_with(e, 0, long_piece, undrafted_long, 64);
-    CHECK(n == 32, "drafting reference after the prompt path: %d tokens", n);
-    engine_close(e);
-
-    CHECK(engine_open(&cfg, &info, &e) == ENGINE_OK, "reopen with drafting: %s", engine_last_error(NULL));
-    CHECK(info.drafting == 1, "drafting not on");
-    CHECK(info.experts_per_layer == plain_info.experts_per_layer, "drafting: %u experts per layer, undrafted %u",
-          info.experts_per_layer, plain_info.experts_per_layer);
-    int32_t plain[64];
+    int32_t paired[64];
     CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK && admit(e, 1, &s, prompt, np) == ENGINE_OK, "admit");
-    run_two(e, plain, out1, &n, &n1);
+    run_two(e, paired, out1, &n, &n1);
     CHECK(n == 32 && n1 == 32, "two slots drafting: %d and %d tokens", n, n1);
-    for (int i = 0; i < 32; i++)
-      CHECK(plain[i] == undrafted[i], "drafting, token %d: %d, undrafted %d", i, plain[i], undrafted[i]);
-    printf("drafting reference: all 32 tokens match with %u experts per layer\n", info.experts_per_layer);
-    for (int i = 0; i < 32; i++) CHECK(out1[i] == plain[i], "two slots, token %d: %d and %d", i, plain[i], out1[i]);
+    for (int i = 0; i < 32; i++) CHECK(out1[i] == paired[i], "two slots, token %d: %d and %d", i, paired[i], out1[i]);
     uint32_t rounds2 = 0, nt3 = 0;
     CHECK(engine_read_timing(e, tr, 256, &nt3) == ENGINE_OK, "timing");
     for (uint32_t i = 0; i < nt3; i++) rounds2 += tr[i].kind == ENGINE_TIMING_ROUND;
@@ -633,7 +605,7 @@ int main(int argc, char **argv) {
     n = run(e, 0, &s, out, 64);
     CHECK(n == 32, "drafting: %d tokens", n);
     for (int i = 0; i < 32; i++)
-      CHECK(out[i] == plain[i], "drafting, token %d: %d, with two slots %d", i, out[i], plain[i]);
+      CHECK(out[i] == paired[i], "drafting, token %d: %d, with two slots %d", i, out[i], paired[i]);
     CHECK(engine_read_slot_stats(e, 0, &sst) == ENGINE_OK, "slot stats");
     CHECK(sst.rounds > 0 && sst.rounds <= sst.steps && sst.accepted <= sst.drafts && sst.steps + sst.accepted + 1 >= 32,
           "slot stats: %llu steps, %llu rounds, %llu of %llu drafts accepted", (unsigned long long)sst.steps,
@@ -652,36 +624,60 @@ int main(int argc, char **argv) {
     s.penalty_last_n = 64;
     s.penalty_repeat = 1.3f;
     s.penalty_freq = 0.5f;
+    int32_t penalised[64];
     CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK && admit(e, 1, &s, prompt, np) == ENGINE_OK, "admit");
-    run_two(e, plain, out1, &n, &n1);
+    run_two(e, penalised, out1, &n, &n1);
     CHECK(n == 32 && n1 == 32, "penalised, plain: %d and %d tokens", n, n1);
     CHECK(engine_release(e, 0) == ENGINE_OK && engine_release(e, 1) == ENGINE_OK, "release both");
     CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK, "admit");
     n = run(e, 0, &s, out, 64);
     CHECK(n == 32, "penalised, drafting: %d tokens", n);
     for (int i = 0; i < 32; i++)
-      CHECK(out[i] == plain[i], "penalised, drafting, token %d: %d, plainly %d", i, out[i], plain[i]);
+      CHECK(out[i] == penalised[i], "penalised, drafting, token %d: %d, plainly %d", i, out[i], penalised[i]);
     CHECK(engine_release(e, 0) == ENGINE_OK, "release");
     s.penalty_last_n = 0;
     s.penalty_repeat = 1.0f;
     s.penalty_freq = 0.0f;
+    int32_t windows[64], drafted_long[64];
     CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK, "admit");
-    n = run_with(e, 0, 64, out, 64);
+    n = run_with(e, 0, 64, windows, 64);
     CHECK(n == 32, "drafting after windows: %d tokens", n);
-    for (int i = 0; i < 32; i++)
-      CHECK(out[i] == undrafted[i], "drafting after windows, token %d: %d, undrafted %d", i, out[i], undrafted[i]);
     CHECK(engine_release(e, 0) == ENGINE_OK, "release");
     CHECK(admit(e, 0, &s, prompt_long, nl) == ENGINE_OK, "admit");
-    n = run_with(e, 0, long_piece, out, 64);
+    n = run_with(e, 0, long_piece, drafted_long, 64);
     CHECK(n == 32, "drafting after the prompt path: %d tokens", n);
-    for (int i = 0; i < 32; i++)
-      CHECK(out[i] == undrafted_long[i], "drafting after the prompt path, token %d: %d, undrafted %d", i, out[i],
-            undrafted_long[i]);
     uint32_t rounds = 0, nt2 = 0;
     CHECK(engine_read_timing(e, tr, 256, &nt2) == ENGINE_OK, "timing");
     for (uint32_t i = 0; i < nt2; i++) rounds += tr[i].kind == ENGINE_TIMING_ROUND;
     CHECK(rounds > 0, "no draft round ran");
     printf("drafting: the 32 tokens of two slots drafting together, %u and %u draft rounds\n", rounds2, rounds);
+    engine_close(e);
+
+    /* The live budget may give two drafted opens different counts. Match the one that actually ran. */
+    engine_config plain_cfg = cfg;
+    plain_cfg.mtp_dir = NULL;
+    plain_cfg.flags |= ENGINE_CONFIG_EXPERTS_SET;
+    plain_cfg.experts_per_layer = draft_experts;
+    engine_info plain_info;
+    CHECK(engine_open(&plain_cfg, &plain_info, &e) == ENGINE_OK, "open drafting reference: %s", engine_last_error(NULL));
+    CHECK(!plain_info.drafting, "drafting on in the undrafted reference");
+    CHECK(plain_info.experts_per_layer == draft_experts, "drafting reference: %u experts per layer, drafted %u",
+          plain_info.experts_per_layer, draft_experts);
+    CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK, "admit drafting reference");
+    n = run(e, 0, &s, out, 64);
+    CHECK(n == 32, "drafting reference: %d tokens", n);
+    for (int i = 0; i < 32; i++) {
+      CHECK(paired[i] == out[i], "drafting, token %d: %d, undrafted %d", i, paired[i], out[i]);
+      CHECK(windows[i] == out[i], "drafting after windows, token %d: %d, undrafted %d", i, windows[i], out[i]);
+    }
+    CHECK(engine_release(e, 0) == ENGINE_OK, "release");
+    CHECK(admit(e, 0, &s, prompt_long, nl) == ENGINE_OK, "admit drafting reference for the prompt path");
+    n = run_with(e, 0, long_piece, out, 64);
+    CHECK(n == 32, "drafting reference after the prompt path: %d tokens", n);
+    for (int i = 0; i < 32; i++)
+      CHECK(drafted_long[i] == out[i], "drafting after the prompt path, token %d: %d, undrafted %d", i, drafted_long[i],
+            out[i]);
+    printf("drafting reference: all 32 tokens match with %u experts per layer\n", draft_experts);
     engine_close(e);
   }
 
