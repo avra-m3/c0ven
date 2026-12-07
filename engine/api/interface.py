@@ -152,7 +152,7 @@ class OpenConfig:
     ngram_in_ram: bool = False
     """Read the whole n-gram table into RAM at open, and serve every row from it."""
     reserve_bytes: int = 0
-    """Device memory each card leaves free beyond what the engine counts; 0: the core's default, CORE_RESERVE."""
+    """Bytes per card held back when sizing the expert cache; 0: the core's default, CORE_RESERVE."""
     hugetlb_arena: bool = False
     """The expert arena in the host's reserved huge pages (`vm.nr_hugepages`) while they last, the rest in the
     process's own memory."""
@@ -196,7 +196,7 @@ class EngineFacts:
     copy_bytes_per_s: tuple[float, ...] = ()
     """Each card's copy engine reading pinned host memory, bytes a second."""
     expert_budget: tuple[int, ...] = ()
-    """Per card, the device memory the core had left for the expert cache at load; empty without cards."""
+    """Per card, bytes left for the expert cache by capacity and tracked allocations; empty without cards."""
     fetch_rows: int = 0
     """The most rows a prompt chunk may have and still fetch only the uncached experts its router picks; a longer one
     copies every uncached expert. 0: every chunk is staged one way."""
@@ -213,8 +213,8 @@ class EngineFacts:
 
 IMAGE_PATCH_BYTES = 768
 
-CORE_RESERVE = 2**30
-"""The device memory per card the core does not count on, by default (engine_config.reserve_bytes)."""
+CORE_RESERVE = 512 * 2**20
+"""The default holdback when the core sizes the expert cache (ADR-0087)."""
 """One frame of a patch: 16 x 16 pixels, 8-bit RGB, channel, row, column (spec/MODEL_VISION.md, section 2.2)."""
 
 

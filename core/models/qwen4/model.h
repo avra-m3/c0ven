@@ -25,6 +25,7 @@
 #include "models/qwen4/mtp_shape.h"
 #include "models/qwen4/shape.h"
 #include "models/shared/qwen-family/dflash_drafter.h"
+#include "models/shared/qwen-family/device_memory.h"
 #include "models/shared/qwen-family/groups.h"
 #include "models/shared/qwen-family/mrope.h"
 #include "models/shared/qwen-family/mtp_drafter.h"
@@ -169,6 +170,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // wake loads the cards as the constructor did, with the experts cached at the sleep.
   void sleep() override;
   void wake() override;
+  void check_ready_memory() override { device_memory_.check_ready(*rt_, share_ ? blk_ : 0); }
   bool asleep() const { return asleep_; }
 
   // The pool (layout.h) is a multiple of the cards. At load, slot s's logical page i is page s pages_per_slot() + i
@@ -401,6 +403,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::vector<uint32_t> kvs_to_;    // [slot] the position its pages are claimed through (kvs_claim), 0: not settled
   uint32_t ring_level_ = 0;         // the ring's size on the cards (kst[4])
   uint32_t nslots_cached_ = 0;
+  qwen_family::DeviceMemory device_memory_;
   bool asleep_ = false;
   struct StagedTensor {
     GgufTensor t;

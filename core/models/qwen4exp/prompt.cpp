@@ -196,9 +196,9 @@ void Model::record_prompt_copy(Card &card) {
   }
   if (P.stage_slot)
     P.stage = static_cast<uint8_t *>(rt_->alloc_device_mapped(card.dev, 2 * P.stage_slot + QUANT_FILE_PAD, P.stage_cpu));
-  P.stage_map.assign(shape_.layers, nullptr);
   for (uint32_t l = card.l0; l < card.l1; l++)
-    P.stage_map[l] = upload<int32_t>(card, host_layers_[l]->stage_of.data(), shape_.experts * 4);
+    card.up->copy(P.stage_map[l], host_layers_[l]->stage_of.data(), shape_.experts * 4);
+  card.up->synchronize();
   if (P.stage_slot && (copy_2d_arena_ || !P.stage_cpu)) P.copy = prompt_copies(card, staging_now(), copy_count_);
   if (P.stage_slot && warm_hl) {
     P.routed = static_cast<uint32_t *>(rt_->alloc_host((size_t)shape_.layers * shape_.experts * 4));

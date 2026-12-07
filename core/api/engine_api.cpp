@@ -1320,7 +1320,8 @@ struct engine_ctx {
 
 namespace engine {
 
-engine_status open_engine(const engine_config *config, engine_info *info, engine_ctx **out, OpenModel opener) {
+static engine_status open_once(const engine_config *config, engine_info *info, engine_ctx **out, OpenModel opener,
+                               const std::array<uint64_t, kMaxCards> &extra) {
   static_assert(engine::kMaxCards == ENGINE_MAX_CARDS, "ENGINE_MAX_CARDS must match engine::kMaxCards");
   if (!config || !config->model_path || !out) return ENGINE_BAD_ARGUMENT;
   if (config->max_cards > ENGINE_MAX_CARDS) {
@@ -1339,6 +1340,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     if (config->flags & ENGINE_CONFIG_EXPERTS_SET) opt.experts_per_layer = config->experts_per_layer;
     if (config->cpu_threads) opt.cpu_threads = config->cpu_threads;
     if (config->reserve_bytes) opt.reserve_bytes = config->reserve_bytes;
+    opt.expert_retry_bytes = extra;
     if (config->prompt_chunk || (config->flags & ENGINE_CONFIG_PROMPT_SET)) opt.prompt_chunk = config->prompt_chunk;
     if (config->routing_profile) opt.routing_profile = config->routing_profile;
     if (config->mtp_dir) opt.draft_dir = config->mtp_dir;
@@ -1417,13 +1419,39 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->mapped.assign(opt.slots, 0);
     e->queued_mapped.assign(opt.slots, 0);
     e->top.assign(opt.slots, 0);
+    try {
+      e->model->check_ready_memory();
+    } catch (...) {
+      e->unpin_checkpoints();
+      throw;
+    }
     e->thread = std::thread([p = e.get()] { p->run(); });
     if (info) *info = e->info;
     *out = e.release();
     return ENGINE_OK;
+  } catch (const DeviceReserveShortfall &) {
+    throw;
   } catch (const std::exception &ex) {
     open_error = ex.what();
     return ENGINE_ERROR;
+  }
+}
+
+engine_status open_engine(const engine_config *config, engine_info *info, engine_ctx **out, OpenModel opener) {
+  try {
+    return open_once(config, info, out, opener, {});
+  } catch (const DeviceReserveShortfall &first) {
+    // One cold retry with the measured deficit; another could reload indefinitely while other processes use VRAM.
+    std::fprintf(stderr, "engine: %s; retrying with a smaller expert cache\n", first.what());
+    try {
+      const engine_status result = open_once(config, info, out, opener, first.extra);
+      if (result != ENGINE_OK)
+        open_error = std::string(first.what()) + "; smaller-cache retry failed: " + open_error;
+      return result;
+    } catch (const DeviceReserveShortfall &second) {
+      open_error = second.what();
+      return ENGINE_ERROR;
+    }
   }
 }
 

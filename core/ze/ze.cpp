@@ -1,5 +1,7 @@
 #include "ze.h"
 
+#include <level_zero/zes_api.h>
+
 #include "library.h"
 
 #include <sys/mman.h>
@@ -205,6 +207,51 @@ Runtime::~Runtime() {
   for (auto &[va, info] : ranges_) zeVirtualMemFree(ctx_, va, info.second);
   for (auto &[p, info] : allocs_) zeMemFree(ctx_, p);
   if (ctx_) zeContextDestroy(ctx_);
+}
+
+uint64_t Runtime::device_free(uint32_t card) const {
+  const Card &gpu = cards_.at(card);
+  if (gpu.pci.empty()) throw std::runtime_error(gpu.name + ": no PCI address for the Sysman memory query");
+  static const ze_result_t init_result = zesInit(0);
+  check(init_result, "zesInit(0)");
+
+  uint32_t count = 0;
+  ZE_CHECK(zesDriverGet(&count, nullptr));
+  std::vector<zes_driver_handle_t> drivers(count);
+  if (count) ZE_CHECK(zesDriverGet(&count, drivers.data()));
+  for (auto driver : drivers) {
+    uint32_t n = 0;
+    ZE_CHECK(zesDeviceGet(driver, &n, nullptr));
+    std::vector<zes_device_handle_t> devices(n);
+    if (n) ZE_CHECK(zesDeviceGet(driver, &n, devices.data()));
+    for (auto device : devices) {
+      zes_pci_properties_t pci = {ZES_STRUCTURE_TYPE_PCI_PROPERTIES};
+      if (zesDevicePciGetProperties(device, &pci) != ZE_RESULT_SUCCESS) continue;
+      char address[32];
+      std::snprintf(address, sizeof address, "%04x:%02x:%02x.%x", pci.address.domain, pci.address.bus,
+                    pci.address.device, pci.address.function);
+      if (gpu.pci != address) continue;
+      uint32_t nm = 0;
+      ZE_CHECK(zesDeviceEnumMemoryModules(device, &nm, nullptr));
+      std::vector<zes_mem_handle_t> modules(nm);
+      if (nm) ZE_CHECK(zesDeviceEnumMemoryModules(device, &nm, modules.data()));
+      uint64_t free = 0, total = 0;
+      for (auto module : modules) {
+        zes_mem_properties_t props = {ZES_STRUCTURE_TYPE_MEM_PROPERTIES};
+        ZE_CHECK(zesMemoryGetProperties(module, &props));
+        if (props.location != ZES_MEM_LOC_DEVICE) continue;
+        zes_mem_state_t state = {ZES_STRUCTURE_TYPE_MEM_STATE};
+        ZE_CHECK(zesMemoryGetState(module, &state));
+        if (!state.size || state.free > state.size || state.size > UINT64_MAX - total)
+          throw std::runtime_error(gpu.pci + ": invalid Sysman device memory state");
+        total += state.size;
+        free += state.free;
+      }
+      if (!total) throw std::runtime_error(gpu.pci + ": Sysman reports no device-local memory");
+      return free;
+    }
+  }
+  throw std::runtime_error(gpu.pci + ": no matching Sysman device");
 }
 
 uint64_t Runtime::vm_block(uint32_t card) {

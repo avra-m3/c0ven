@@ -99,6 +99,8 @@ class Runtime {
   // Frees every device allocation on the card; host memory stays (a sleep: ADR-0032).
   void free_card(uint32_t card);
   uint64_t device_bytes(uint32_t card) const { return device_bytes_.at(card); }
+  // Actual free device-local memory, in bytes. Throws if the driver cannot report it.
+  uint64_t device_free(uint32_t card) const;
   uint64_t host_bytes() const { return host_bytes_; }
   // Whether cards a and b transfer device memory directly both ways: checks zeDeviceCanAccessPeer and
   // zeDeviceGetP2PProperties, verifies a kernel's 64-byte stores into the other card's memory each way before a

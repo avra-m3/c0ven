@@ -337,6 +337,11 @@ void Model::load_cards(bool first) {
     settle_arena();
     info_.host_read_bytes_per_s = measure_host_read();
   }
+  if (tmax_) {
+    for (auto &card : cards_) record_prompt_copy(*card);
+    vision_slots();
+  }
+  device_memory_.before_record(*rt_);
   for (auto &card : cards_) {
     for (uint32_t W : kStepWidths) {
       record(*card, W);
@@ -361,8 +366,6 @@ void Model::load_cards(bool first) {
       }
   }
   if (tmax_) {
-    for (auto &card : cards_) record_prompt_copy(*card);
-    vision_slots();
     // Every chunk size's lists now, so no request waits for one to be recorded. The engine reads a short prompt piece
     // as decode windows, so a chunk of several runs is seldom under 256 rows; a smaller one's lists are recorded when
     // first used.
@@ -374,12 +377,14 @@ void Model::load_cards(bool first) {
     }
   }
   for (uint32_t s = 0; s < opt_.slots; s++) reset_slot(s);
+  device_memory_.sample_growth(*rt_);
   if (tmax_) {
     // One chunk of the largest size, once, because a list's first run is much slower than the next ones. Varied
     // tokens, so the experts' tiles and the attention's sparse rows run as for a real prompt.
     std::vector<int32_t> warm(tmax_);
     for (uint32_t i = 0; i < tmax_; i++) warm[i] = (int32_t)((7919ull * i + 13) % 150000);
     prompt(0, 0, warm.data(), tmax_, kNoToken, kNoToken);
+    device_memory_.sample_growth(*rt_);
     reset_slot(0);
   }
   info_.cards = ncards_;
@@ -444,9 +449,12 @@ void Model::sleep() {
 void Model::wake() {
   if (!asleep_) return;
   auto t0 = std::chrono::steady_clock::now();
+  const auto last_ready = device_memory_;
   try {
     load_cards(false);
+    check_ready_memory();
   } catch (...) {
+    device_memory_ = last_ready;
     asleep_ = false;
     sleep();  // what the failed load put on the cards
     throw;
@@ -1022,14 +1030,16 @@ void Model::load_experts(bool first) {
     stg_bytes[l] = 2 * gh + align256(d.bytes / shape_.experts / ncards_);
   }
   const ExpertBudget sizing{shape_.experts, per_set, tmax_ ? *std::max_element(stg_bytes.begin(), stg_bytes.end()) : 0};
-  uint64_t budget = UINT64_MAX;
   for (auto &card : cards_) {
-    uint64_t total = rt_->cards()[card->c].memory,
-             used = rt_->device_bytes(card->c) + 2 * shape_.layers * shape_.experts * 4;
-    uint64_t free = total > used + opt_.reserve_bytes ? total - used - opt_.reserve_bytes : 0;
-    info_.expert_budget[card->c] = free;
-    budget = std::min(budget, free);
+    for (auto &layer : card->layers) layer.slot_map = upload<int32_t>(*card, nullptr, shape_.experts * 4);
+    if (card->pc)
+      for (uint32_t l = 0; l < shape_.layers; ++l)
+        card->pc->stage_map.push_back(upload<int32_t>(*card, nullptr, shape_.experts * 4));
   }
+  const uint64_t budget = device_memory_.expert_budget(*rt_, opt_, info_, first);
+  auto required = [&](uint64_t n) {
+    return n * per_set + qwen_family::staging_bytes((shape_.experts - n) * sizing.stage_per_expert, vstage_bytes_, false);
+  };
   uint64_t n = nslots_cached_;
   std::vector<uint64_t> profile;
   std::vector<uint32_t> count(shape_.layers);  // with sharing: each layer's cached experts
@@ -1050,10 +1060,13 @@ void Model::load_experts(bool first) {
       profile = read_routing_profile(*opt_.routing_profile, shape_.layers, shape_.experts);
   } else if (first) {
     n = sizing.fit(budget, opt_.experts_per_layer);
+    while (n && required(n) > budget) --n;
+    if (required(n) > budget)
+      throw std::runtime_error("the cards have no room for prompt and vision staging");
     nslots_cached_ = (uint32_t)n;
     if (!opt_.routing_profile->empty())
       profile = read_routing_profile(*opt_.routing_profile, shape_.layers, shape_.experts);
-  } else if (sizing.required(n) > budget) {
+  } else if (required(n) > budget) {
     throw std::runtime_error("the cards no longer have room for the experts they cached before the sleep");
   }
 
@@ -1086,10 +1099,11 @@ void Model::load_experts(bool first) {
     per_expert = std::max(per_expert, 2 * ExpertBatch::capacity(hl.gate_bytes) + ExpertBatch::capacity(hl.down_bytes));
     for (auto &card : cards_) {
       Layer &L = card->layers[l];
-      L.slot_map = upload<int32_t>(*card, hl.slot_of.data(), shape_.experts * 4);
+      card->up->copy(L.slot_map, hl.slot_of.data(), shape_.experts * 4);
       if (n && !share_) L.cache = upload<uint8_t>(*card, nullptr, n * L.slot_bytes);
     }
   }
+  for (auto &card : cards_) card->up->synchronize();
   ExpertBatch st[2];
   for (ExpertBatch &x : st) x.buf = aligned_buffer(kBatch * per_expert);
   uint64_t slot_max = 0;

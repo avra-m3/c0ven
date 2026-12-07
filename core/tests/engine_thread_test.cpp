@@ -52,6 +52,61 @@ std::unique_ptr<Model> open_fake(const std::string &, const Options &opt) {
   return m;
 }
 
+unsigned reserve_attempts = 0;
+unsigned reserve_models = 0;
+bool reserve_always_short = false;
+
+class ReserveModel : public FakeModel {
+ public:
+  explicit ReserveModel(const Options &opt) : FakeModel(opt, 2), extra_(opt.expert_retry_bytes) {
+    EXPECT(reserve_models++ == 0, "the first model must be destroyed before the retry");
+  }
+  ~ReserveModel() override { --reserve_models; }
+
+  void *alloc_pinned(size_t bytes) override {
+    pinned_ = true;
+    return FakeModel::alloc_pinned(bytes);
+  }
+
+  void check_ready_memory() override {
+    EXPECT(pinned_, "the reserve check must follow checkpoint pinning");
+    const std::array<uint64_t, kMaxCards> measured{0, 8192};
+    EXPECT(extra_ == (reserve_attempts == 1 ? decltype(measured){} : measured), "incorrect retry budget");
+    if (reserve_attempts == 1 || reserve_always_short) throw DeviceReserveShortfall("card 1 reserve short", measured);
+  }
+
+ private:
+  std::array<uint64_t, kMaxCards> extra_;
+  bool pinned_ = false;
+};
+
+std::unique_ptr<Model> open_reserve_model(const std::string &, const Options &opt) {
+  reserve_attempts++;
+  return std::make_unique<ReserveModel>(opt);
+}
+
+void test_ready_reserve_retry() {
+  engine_config c{};
+  c.model_path = "fake";
+  c.checkpoints = 1;
+  engine_info info{};
+  engine_ctx *e = nullptr;
+
+  EXPECT(open_engine(&c, &info, &e, open_reserve_model) == ENGINE_OK, "reserve retry: %s", engine_last_error(nullptr));
+  EXPECT(reserve_attempts == 2 && info.cards == 2, "retry must publish only the second model");
+  EXPECT(engine_sleep(e) == ENGINE_OK, "sleep the successful attempt");
+  engine_close(e);
+  EXPECT(reserve_models == 0, "second model was not closed");
+
+  e = nullptr;
+  info = {};
+  reserve_attempts = 0;
+  reserve_always_short = true;
+  EXPECT(open_engine(&c, &info, &e, open_reserve_model) == ENGINE_ERROR, "second shortfall must fail open");
+  EXPECT(reserve_attempts == 2 && reserve_models == 0 && !e && info.cards == 0, "failed open published a model");
+  EXPECT(std::string(engine_last_error(nullptr)) == "card 1 reserve short", "missing reserve error");
+}
+
 // Plans that ended before the wait that counts them asked for them: a poll may return more events than the wait wants.
 uint32_t carried_ended = 0, carried_errors = 0;
 
@@ -378,6 +433,7 @@ int main() {
   test_disk_files_check_layout();
   test_checkpoint_busy_blocks_drop_and_sleep();
   test_multi_card_abi();
+  test_ready_reserve_retry();
   std::printf("engine_thread_test: ok\n");
   return 0;
 }

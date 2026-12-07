@@ -8,6 +8,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <level_zero/zes_api.h>
+
 #include "engine_api.h"
 
 uint32_t api_test_expert_count(const char *path);
@@ -21,6 +23,81 @@ uint32_t api_test_expert_count(const char *path);
       exit(1);                                              \
     }                                                       \
   } while (0)
+
+struct ready_log {
+  FILE *file;
+  int saved;
+};
+
+static struct ready_log capture_ready_log(void) {
+  fflush(stderr);
+  struct ready_log log = {tmpfile(), dup(STDERR_FILENO)};
+  CHECK(log.file && log.saved >= 0 && dup2(fileno(log.file), STDERR_FILENO) >= 0, "capture READY diagnostics");
+  return log;
+}
+
+static void check_reserve(struct ready_log log, engine_status status, const engine_info *info, const engine_card *cards) {
+  fflush(stderr);
+  CHECK(dup2(log.saved, STDERR_FILENO) >= 0, "restore stderr");
+  close(log.saved);
+  rewind(log.file);
+  unsigned long long required[ENGINE_MAX_CARDS] = {0};
+  uint32_t seen = 0;
+  char line[4096];
+  while (fgets(line, sizeof line, log.file)) {
+    fputs(line, stderr);
+    unsigned card;
+    unsigned long long free, need;
+    if (sscanf(line, "engine: card %u before READY: %llu B free, %llu B required", &card, &free, &need) == 3 &&
+        card < ENGINE_MAX_CARDS) {
+      required[card] = need;
+      seen |= 1u << card;
+    }
+  }
+  fclose(log.file);
+  if (status != ENGINE_OK || info->cards != 2) return;
+  CHECK(seen == (1u << info->cards) - 1, "both cards must report their same-open READY threshold");
+  uint32_t driver_count = 0;
+  CHECK(zesInit(0) == ZE_RESULT_SUCCESS, "Sysman init");
+  CHECK(zesDriverGet(&driver_count, NULL) == ZE_RESULT_SUCCESS && driver_count, "Sysman driver count");
+  zes_driver_handle_t drivers[driver_count];
+  CHECK(zesDriverGet(&driver_count, drivers) == ZE_RESULT_SUCCESS, "Sysman drivers");
+  uint32_t matched = 0;
+  for (uint32_t d = 0; d < driver_count; d++) {
+    uint32_t count = 0;
+    CHECK(zesDeviceGet(drivers[d], &count, NULL) == ZE_RESULT_SUCCESS, "Sysman device count");
+    if (!count) continue;
+    zes_device_handle_t devices[count];
+    CHECK(zesDeviceGet(drivers[d], &count, devices) == ZE_RESULT_SUCCESS, "Sysman devices");
+    for (uint32_t i = 0; i < count; i++) {
+      zes_pci_properties_t pci = {ZES_STRUCTURE_TYPE_PCI_PROPERTIES};
+      if (zesDevicePciGetProperties(devices[i], &pci) != ZE_RESULT_SUCCESS) continue;
+      char address[32];
+      snprintf(address, sizeof address, "%04x:%02x:%02x.%x", pci.address.domain, pci.address.bus,
+               pci.address.device, pci.address.function);
+      for (uint32_t c = 0; c < info->cards; c++) {
+        if (strcmp(cards[c].pci, address)) continue;
+        uint32_t n = 0;
+        CHECK(zesDeviceEnumMemoryModules(devices[i], &n, NULL) == ZE_RESULT_SUCCESS && n, "Sysman memory count");
+        zes_mem_handle_t modules[n];
+        CHECK(zesDeviceEnumMemoryModules(devices[i], &n, modules) == ZE_RESULT_SUCCESS, "Sysman memory modules");
+        uint64_t free = 0;
+        for (uint32_t m = 0; m < n; m++) {
+          zes_mem_properties_t props = {ZES_STRUCTURE_TYPE_MEM_PROPERTIES};
+          CHECK(zesMemoryGetProperties(modules[m], &props) == ZE_RESULT_SUCCESS, "Sysman memory properties");
+          if (props.location != ZES_MEM_LOC_DEVICE) continue;
+          zes_mem_state_t state = {ZES_STRUCTURE_TYPE_MEM_STATE};
+          CHECK(zesMemoryGetState(modules[m], &state) == ZE_RESULT_SUCCESS, "Sysman memory state");
+          free += state.free;
+        }
+        printf("READY reserve: card %u %llu B free, %llu B required\n", c, (unsigned long long)free, required[c]);
+        CHECK(free && free >= required[c], "card %u below its measured READY threshold", c);
+        matched |= 1u << c;
+      }
+    }
+  }
+  CHECK(matched == (1u << info->cards) - 1, "Sysman did not report both selected cards");
+}
 
 #ifdef TEST_QWEN4
 /* Qwen4 UD-Q4_K_XL: code-intervals and chat-arith, rendered by its own template, with llama.cpp's greedy output. */
@@ -204,7 +281,12 @@ int main(int argc, char **argv) {
   cfg.checkpoints = 2;
   engine_info info;
   engine_ctx *e = NULL;
+  engine_card cards[ENGINE_MAX_CARDS];
+  uint32_t card_count = 0;
+  CHECK(engine_cards(cards, ENGINE_MAX_CARDS, &card_count) == ENGINE_OK, "card list");
+  struct ready_log log = capture_ready_log();
   engine_status st = engine_open(&cfg, &info, &e);
+  check_reserve(log, st, &info, cards);
   CHECK(st == ENGINE_OK, "open: %s", engine_last_error(NULL));
   CHECK(info.api_version == ENGINE_API_VERSION && info.vocab == 248320, "info");
   printf("open: %u card(s), %u experts per layer, %.1f s\n", info.cards, info.experts_per_layer, info.load_seconds);
@@ -447,7 +529,10 @@ int main(int argc, char **argv) {
   CHECK(engine_sleep(e) == ENGINE_OK, "a second sleep");
   CHECK(engine_admit(e, 0, &s, prompt, np) == ENGINE_ERROR, "an admit while asleep must fail");
   CHECK(engine_submit(e, &none) == ENGINE_ERROR, "a plan while asleep must fail");
-  CHECK(engine_wake(e, &info) == ENGINE_OK, "wake: %s", engine_last_error(e));
+  log = capture_ready_log();
+  st = engine_wake(e, &info);
+  check_reserve(log, st, &info, cards);
+  CHECK(st == ENGINE_OK, "wake: %s", engine_last_error(e));
   CHECK(info.device_bytes[0] > 0 && info.checkpoints == 2, "info after the wake");
   printf("wake: %.1f s\n", info.load_seconds);
   CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK, "admit after the wake");
@@ -643,7 +728,10 @@ int main(int argc, char **argv) {
   CHECK(expert_count > 0, "model expert count");
   cfg.max_ctx = 65536;
   cfg.flags |= ENGINE_CONFIG_SHARE_KV;
-  CHECK(engine_open(&cfg, &info, &e) == ENGINE_OK, "open sharing: %s", engine_last_error(NULL));
+  log = capture_ready_log();
+  st = engine_open(&cfg, &info, &e);
+  check_reserve(log, st, &info, cards);
+  CHECK(st == ENGINE_OK, "open sharing: %s", engine_last_error(NULL));
   npp = info.pages_per_slot;
   const uint32_t loaded = info.experts_per_layer;
   CHECK(loaded <= expert_count, "sharing: %u of %u experts per layer at load", loaded, expert_count);
@@ -687,7 +775,10 @@ int main(int argc, char **argv) {
     CHECK(engine_release(e, slot) == ENGINE_OK, "release");
   }
   CHECK(engine_sleep(e) == ENGINE_OK, "sleep: %s", engine_last_error(e));
-  CHECK(engine_wake(e, &info) == ENGINE_OK, "wake: %s", engine_last_error(e));
+  log = capture_ready_log();
+  st = engine_wake(e, &info);
+  check_reserve(log, st, &info, cards);
+  CHECK(st == ENGINE_OK, "wake: %s", engine_last_error(e));
   if (!exact)
     CHECK(info.experts_per_layer >= floor && info.experts_per_layer <= expert_count, "sharing: invalid cache after wake");
   CHECK(admit(e, 0, &s, prompt_long, nl) == ENGINE_OK, "admit");

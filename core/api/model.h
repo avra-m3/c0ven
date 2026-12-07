@@ -3,10 +3,12 @@
 // general.architecture (ADR-0061).
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -32,7 +34,8 @@ struct Options {
   uint32_t kv_resident = 0;                 // K and V cells per slot kept in VRAM, the rest in host memory (ADR-0008
                                             // item 3); 0: every cell
   uint32_t max_cards = kMaxCards;           // 1 runs the whole model on card 0; up to kMaxCards
-  uint64_t reserve_bytes = 1ull << 30;      // device memory the engine does not count on: the driver's own, and some free
+  uint64_t reserve_bytes = 512ull << 20;    // leaves room for driver residency after sizing the expert cache
+  std::array<uint64_t, kMaxCards> expert_retry_bytes{};  // extra room on a cold retry, from the first load's reading
   int32_t experts_per_layer = -1;           // experts cached per layer; -1: as many as fit
   unsigned cpu_threads = 16;                // the CPU's expert workers, with the host thread
   uint32_t candidates = 64;                 // logits returned per step, the largest
@@ -84,8 +87,7 @@ struct LoadInfo {
   uint32_t vocab = 0;
   uint64_t device_bytes[kMaxCards]{};
   uint64_t arena_bytes = 0;  // host memory holding the experts not on the cards
-  uint64_t expert_budget[kMaxCards]{};  // device memory each card had left for the expert cache with the whole KV pool
-                                        // backed
+  uint64_t expert_budget[kMaxCards]{};  // tracked-only budget for the fit report, with the whole KV pool backed
   bool arena_anon = false;   // the arena is the process's own memory (Options::anon_arena)
   double seconds = 0;
   double host_read_bytes_per_s = 0;  // the CPU workers' read of the arena at the first load; 0: not measured
@@ -96,6 +98,12 @@ struct LoadInfo {
   uint64_t ngram_cache_rows = 0;     // rows the n-gram cache holds
   uint64_t ngram_huge_bytes = 0;     // the n-gram table's or its cache's bytes in reserved huge pages
   double copy_bytes_per_s[kMaxCards]{};  // each card's copy engine reading pinned host memory
+};
+
+struct DeviceReserveShortfall : std::runtime_error {
+  DeviceReserveShortfall(const std::string &why, std::array<uint64_t, kMaxCards> extra)
+      : std::runtime_error(why), extra(extra) {}
+  std::array<uint64_t, kMaxCards> extra;
 };
 
 // One row of a decode step: a token of a sequence at its position; p1, p2 and p3 are the three tokens before it, p1
@@ -275,6 +283,8 @@ class Model {
   virtual bool swaps_settled() const = 0;
 
   virtual const LoadInfo &info() const = 0;
+  // Before starting the engine thread; throws DeviceReserveShortfall when a smaller cache could leave enough free.
+  virtual void check_ready_memory() {}
   virtual const StepStats &last_stats() const = 0;
   // Experts cached per layer now, the mean over the layers, and the count the load keeps room for whatever the KV
   // pool holds. Between steps.

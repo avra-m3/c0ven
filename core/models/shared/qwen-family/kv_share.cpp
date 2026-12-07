@@ -83,7 +83,8 @@ void Model::share_cards(bool first, const std::vector<uint64_t> &budget, const s
     uint64_t mx = 0;
     for (uint32_t l = groups_[g].l0; tmax_ && l < groups_[g].l1; l++)
       mx = std::max(mx, (shape_.experts - n) * stg_bytes[l]);
-    return 2 * mx;
+    // Group 0's cards also stage the vision weights (vision_slots).
+    return qwen_family::staging_bytes(mx, g == 0 ? vstage_bytes_ : 0, true);
   };
   std::vector<size_t> kv_all(ng, 0);
   for (uint32_t x = 0; x < nkv; x++) kv_all[kv_g_[x]] += kv_blocks_for(x, kv_level(x, kv_pages_, kv_res_));

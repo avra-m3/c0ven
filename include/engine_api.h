@@ -45,7 +45,7 @@ typedef struct {
   int32_t experts_per_layer;   /* experts cached on the cards per layer; negative or 0 with the flag: as many as fit */
   uint32_t cpu_threads;        /* the CPU's expert workers, the engine thread among them; default 16 */
   uint32_t flags;              /* ENGINE_CONFIG_* */
-  uint64_t reserve_bytes;      /* device memory per card the core does not count on; default 1 GiB */
+  uint64_t reserve_bytes;      /* bytes per card held back when sizing the expert cache; 0: default 512 MiB */
   uint32_t prompt_chunk;       /* tokens per prompt pass at most, a multiple of 64; default 4352; with the flag, 0
                                   turns the prompt path off */
   uint32_t checkpoints;        /* slot checkpoints held in host memory, each a slot's fixed state; 0: none */
@@ -107,7 +107,7 @@ typedef struct {
                                   the largest shard is too short to probe) */
   double ngram_read_us;        /* one 4 KiB row read from the file at open, microseconds; 0 with the table in RAM */
   double copy_bytes_per_s[ENGINE_MAX_CARDS];  /* each card's copy engine reading pinned host memory, bytes a second */
-  uint64_t expert_budget[ENGINE_MAX_CARDS];   /* per card: the device memory left for the expert cache at load, once
+  uint64_t expert_budget[ENGINE_MAX_CARDS];   /* fit report's tracked estimate of bytes left for experts, once
                                                  everything else is allocated, the whole KV pool backed and
                                                  reserve_bytes kept free */
   uint32_t fetch_rows;         /* the most rows a prompt chunk may have and still fetch only the uncached experts its
