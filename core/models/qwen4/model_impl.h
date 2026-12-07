@@ -170,7 +170,9 @@ struct Model::DfCard {
 };
 
 struct Model::Card {
-  uint32_t c = 0, C = 1;  // this card, and how many
+  uint32_t c = 0, C = 1, dev = 0, g = 0;  // this card in its group, group width, device index, group index
+  uint32_t l0 = 0, l1 = 0;
+  bool holds(uint32_t l) const { return l >= l0 && l < l1; }
   uint32_t nkh = 0, nvh = 0, nch = 0, nq = 0, nkv = 0, ff = 0;
   uint32_t vocab0 = 0, vocab_n = 0;
   std::vector<Layer> layers;
