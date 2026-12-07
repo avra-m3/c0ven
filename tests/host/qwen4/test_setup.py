@@ -113,7 +113,8 @@ def test_first_load_matches_the_core_fit(tmp_path: Path, cards: int, plain: floa
     options = plan_options(cards=cards, slots=4, context=262144, kv_tokens=524288, host_memory=2**38)
     for draft, gib in ((None, plain), (tmp_path, mtp)):
         _, plan = setup.open_config(None, options, draft=draft)
-        assert (plan.working_per_card + weight_delta) / 2**30 == pytest.approx(gib, abs=0.03)
+        # The recorded fit includes a 1 GiB reserve; the plan now includes 512 MiB.
+        assert (plan.working_per_card + weight_delta) / 2**30 == pytest.approx(gib - 0.5, abs=0.03)
 
 
 def test_qwen4_plan_refuses_the_flash_next_mtp_router():
