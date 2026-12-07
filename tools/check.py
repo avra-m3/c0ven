@@ -49,10 +49,11 @@ LONG_FILES = {
     "long-two": ("check/prompts-2x240k.json", "e9e00097ce7be14f0198a23483584893c89cae34e78777bb3d8929a4100ae35f"),
 }
 QUICK = ("short", "four", "mixed")
-EDGE_TESTS = "api_test|vision_test|encoder_test"
+EDGE_TESTS = "^(api|vision|encoder)_test$"
+NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*)_test$"
 QWEN4_GPU_TESTS = (
     "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|yarn_kernel|"
-    "qwen4_features|qwen4_dflash_provider_gpu|qwen4_dflash|qwen4_mtp_provider_gpu)_test$"
+    "qwen4_features|qwen4_dflash_provider_gpu|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl)_test$"
 )
 QWEN4_EDGE_TESTS = "^(qwen4_api|qwen4_encoder)_test$"
 ERROR = re.compile(r"\berror\b|traceback|the engine failed|did not (publish|finish)", re.IGNORECASE)
@@ -788,7 +789,9 @@ class Check:
                 "2. GPU tests", "Qwen4 and shared GPU tests; matvec with Qwen4 rows", f"{gpu}; matvec: {matvec}"
             )
         return Step(
-            "2. GPU tests", f"`ctest -L gpu -E '{EDGE_TESTS}'`", self.ctest("gpu", ["-L", "gpu", "-E", EDGE_TESTS])
+            "2. GPU tests",
+            f"`ctest -L gpu -E '{NON_FLASH_GPU_TESTS}'`",
+            self.ctest("gpu", ["-L", "gpu", "-E", NON_FLASH_GPU_TESTS]),
         )
 
     def b_against(self, run: Run, stored: Sequence[Run]) -> Run:
@@ -868,14 +871,15 @@ class Check:
         return Step("4. Claim", ran, verdict)
 
     def kl_ab(self) -> Step:
-        base = self.ref_dir / "kl-base-bf16.bin"
+        test = "qwen4_kl_test" if self.qwen4 else "kl_test"
+        base = self.b / "reference/qwen4-kl-base-bf16.bin" if self.qwen4 else self.ref_dir / "kl-base-bf16.bin"
         dumps = {arm: self.out / f"kl-{arm}.bin" for arm in "AB"}
         for arm, dump in dumps.items():
-            say(f"kl_test dump, {arm}")
+            say(f"{test} dump, {arm}")
             log = self.out / f"kl-{arm}.log"
             with log.open("wb") as f:
                 cmd = [
-                    str(self.tree(arm) / "build/core/tests/kl_test"),
+                    str(self.tree(arm) / f"build/core/tests/{test}"),
                     "../reference/kl-set.jsonl",
                     str(base),
                     "2",
@@ -885,9 +889,9 @@ class Check:
                 rc = subprocess.run(cmd, check=False, cwd=self.tree(arm) / "build", stdout=f, stderr=subprocess.STDOUT)
                 rc = rc.returncode
             if rc:
-                raise Stop(f"kl_test on {arm} rc {rc} ({log})")
+                raise Stop(f"{test} on {arm} rc {rc} ({log})")
         out = subprocess.run(
-            [str(self.b / "build/core/tests/kl_test"), "--ab", str(base), str(dumps["A"]), str(dumps["B"])],
+            [str(self.b / f"build/core/tests/{test}"), "--ab", str(base), str(dumps["A"]), str(dumps["B"])],
             check=False,
             capture_output=True,
             text=True,
@@ -896,8 +900,8 @@ class Check:
         last = (out.stdout.strip().splitlines() or [f"rc {out.returncode}"])[-1]
         say(f"  {last}")
         if out.returncode:
-            raise Stop(f"kl_test --ab: {last}")
-        return Step("4. Rounding", "`kl_test --ab` against main's dump", last)
+            raise Stop(f"{test} --ab: {last}")
+        return Step("4. Rounding", f"`{test} --ab` against main's dump", last)
 
     def step5(self, ran: set[str]) -> Step:
         results: list[str] = []
@@ -1040,8 +1044,6 @@ def main() -> None:
     if a.model is None:
         p.error("--model or FLASH_MODEL is needed")
     if a.test_profile == "qwen4":
-        if a.rounding:
-            p.error("--rounding needs a BF16 reference for the selected model")
         a.model = a.model.resolve()
         for name in ("qwen4_dflash_dir", "qwen4_mtp_dir"):
             if (path := getattr(a, name)) is not None:

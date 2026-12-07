@@ -114,9 +114,10 @@ python3 tools/check.py --a <main checkout> --model <first shard> --out <dir> [--
 ```
 
 For Qwen4, pass `--test-profile qwen4` and the Qwen4 first shard to `--model`. The profile runs the shared
-kernel tests, the Qwen4 feature and drafter tests, and the Qwen4 API and encoder edges. It uses Qwen4 rows in
-`matvec_test`. Set `--qwen4-dflash-dir` and `--qwen4-mtp-dir` for the drafter CTests, or set `QWEN4_DFLASH_DIR`
-and `QWEN4_MTP_DIR`. There is no Qwen4 BF16 KL reference, so the profile omits KL and rejects `--rounding`.
+kernel tests, the Qwen4 feature, drafter and `qwen4_kl_test` checks, and the Qwen4 API and encoder edges. It uses
+Qwen4 rows in `matvec_test`, and `--rounding` runs `qwen4_kl_test --ab` against `reference/qwen4-kl-base-bf16.bin`. Set
+`--qwen4-dflash-dir` and `--qwen4-mtp-dir` for the drafter CTests, or set `QWEN4_DFLASH_DIR` and `QWEN4_MTP_DIR`. The
+default Flash-Next profile omits the `qwen4_*` CTests from step 2 and step 5.
 
 Repeat `--engine-arg=FLAG` to pass engine flags to both servers, for example `--engine-arg=--no-draft` or
 `--engine-arg=--draft-dir=<dir>`. The CTest directories and the served drafter are independent. Leave out

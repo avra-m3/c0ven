@@ -186,13 +186,26 @@ def test_qwen4_profile_selects_gpu_and_edge_tests(monkeypatch: pytest.MonkeyPatc
                 "gpu",
                 "-R",
                 "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|"
-                "yarn_kernel|qwen4_features|qwen4_dflash_provider_gpu|qwen4_dflash|qwen4_mtp_provider_gpu)_test$",
+                "yarn_kernel|qwen4_features|qwen4_dflash_provider_gpu|qwen4_dflash|qwen4_mtp_provider_gpu|"
+                "qwen4_kl)_test$",
             ],
         ),
         ("matvec", ["-L", "gpu", "-R", "^matvec_test$"]),
         ("edges", ["--no-tests=error", "-R", "^(qwen4_api|qwen4_encoder)_test$"]),
     ]
     assert ctest.call_args_list[1].kwargs == {"extra_env": {"FLASH_MODEL": str(ROOT / "model.gguf")}}
+
+
+def test_flash_next_profile_excludes_qwen4_gpu_tests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path)
+    with patch.object(runner, "ctest", return_value="passed") as ctest, patch.object(runner, "served"):
+        runner.step2()
+        runner.step5({"same-tokens", "long", "long-two", "one-card"})
+
+    assert [call.args[:2] for call in ctest.call_args_list] == [
+        ("gpu", ["-L", "gpu", "-E", "^(api|vision|encoder|qwen4_.*)_test$"]),
+        ("edges", ["-R", "^(api|vision|encoder)_test$"]),
+    ]
 
 
 def test_qwen4_profile_passes_model_and_drafter_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -239,26 +252,20 @@ def test_engine_args_go_to_both_arms_and_separate_their_cache(monkeypatch: pytes
     assert spawn.call_args_list[1].kwargs["cwd"] == ROOT
 
 
-def test_qwen4_profile_rejects_rounding(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
-):
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            "check.py",
-            "--a",
-            str(tmp_path),
-            "--model",
-            "model.gguf",
-            "--out",
-            str(tmp_path / "out"),
-            "--test-profile",
-            "qwen4",
-            "--rounding",
-        ],
-    )
-    with pytest.raises(SystemExit) as exc:
-        check.main()
-    assert exc.value.code == 2
-    assert "--rounding needs a BF16 reference for the selected model" in capsys.readouterr().err
+def test_qwen4_profile_runs_qwen4_kl_ab_with_rounding(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path, "--test-profile", "qwen4", "--rounding")
+    assert runner.args.rounding is True
+    results = [
+        check.subprocess.CompletedProcess([], 0),
+        check.subprocess.CompletedProcess([], 0),
+        check.subprocess.CompletedProcess([], 0, stdout="ab: 0.0\n", stderr=""),
+    ]
+    with patch.object(check.subprocess, "run", side_effect=results) as spawn:
+        step = runner.kl_ab()
+    assert step.result == "ab: 0.0"
+    assert [call.args[0][0] for call in spawn.call_args_list] == [
+        str(tmp_path / "build/core/tests/qwen4_kl_test"),
+        str(ROOT / "build/core/tests/qwen4_kl_test"),
+        str(ROOT / "build/core/tests/qwen4_kl_test"),
+    ]
+    assert spawn.call_args_list[0].args[0][2] == str(ROOT / "reference/qwen4-kl-base-bf16.bin")
