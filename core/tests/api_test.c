@@ -647,9 +647,12 @@ int main(int argc, char **argv) {
   npp = info.pages_per_slot;
   const uint32_t loaded = info.experts_per_layer;
   CHECK(loaded <= expert_count, "sharing: %u of %u experts per layer at load", loaded, expert_count);
-  /* Sharing evicts and refills experts as the plans and swap rounds run (ADR-0016 excludes it from deterministic
-   * mode). The CPU and card round an expert differently. */
+  /* On Qwen4 BF16 experts can move between the CPU and cards and round differently; Flash-Next keeps exact tokens. */
+#ifdef TEST_QWEN4
   const int exact = loaded == expert_count;
+#else
+  const int exact = 1;
+#endif
   uint64_t floor = 0, first_claim = 0, second_claim = 0;
   if (exact) {
     printf("sharing: exact tokens, all experts resident\n");
