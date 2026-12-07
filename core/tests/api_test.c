@@ -10,6 +10,8 @@
 
 #include "engine_api.h"
 
+uint32_t api_test_expert_count(const char *path);
+
 #define CHECK(cond, ...)                                    \
   do {                                                      \
     if (!(cond)) {                                          \
@@ -637,11 +639,26 @@ int main(int argc, char **argv) {
 
   /* The KV pool and the cache sharing memory, on a pool larger than its fixed part: slot 0's pages, then slot 1's
    * too, take memory from the cache; with slot 1's free again, the rounds give it back. */
+  const uint32_t expert_count = api_test_expert_count(model);
+  CHECK(expert_count > 0, "model expert count");
   cfg.max_ctx = 65536;
   cfg.flags |= ENGINE_CONFIG_SHARE_KV;
   CHECK(engine_open(&cfg, &info, &e) == ENGINE_OK, "open sharing: %s", engine_last_error(NULL));
   npp = info.pages_per_slot;
-  uint32_t loaded = info.experts_per_layer;
+  const uint32_t loaded = info.experts_per_layer;
+  CHECK(loaded <= expert_count, "sharing: %u of %u experts per layer at load", loaded, expert_count);
+  /* Sharing evicts and refills experts as the plans and swap rounds run (ADR-0016 excludes it from deterministic
+   * mode). The CPU and card round an expert differently. */
+  const int exact = loaded == expert_count;
+  uint64_t floor = 0, first_claim = 0, second_claim = 0;
+  if (exact) {
+    printf("sharing: exact tokens, all experts resident\n");
+  } else {
+    printf("sharing: mechanics, %u of %u experts resident\n", loaded, expert_count);
+    CHECK(engine_read_stats(e, &cs) == ENGINE_OK, "sharing stats at load");
+    floor = cs.experts_floor;
+    CHECK(loaded >= floor, "sharing: loaded below the floor");
+  }
   for (int r = 0; r < 4; r++) {
     /* Request 2 through the prompt path, after the cache changed. */
     const uint32_t slot = r == 1 ? 1 : 0;
@@ -650,16 +667,35 @@ int main(int argc, char **argv) {
     CHECK(admit(e, slot, &s, p, r == 2 ? nl : np) == ENGINE_OK, "admit");
     n = run_with(e, slot, r == 2 ? long_piece : 0, out, 64);
     CHECK(n == 48, "sharing: %d tokens", n);
-    const int prefix = r == 2 ? 16 : short_reference_prefix;
-    for (int i = 0; i < prefix; i++) CHECK(out[i] == want[i], "sharing, request %d, token %d", r, i);
+    if (exact) {
+      const int prefix = r == 2 ? 16 : short_reference_prefix;
+      for (int i = 0; i < prefix; i++) CHECK(out[i] == want[i], "sharing, request %d, token %d", r, i);
+    } else {
+      CHECK(engine_read_stats(e, &cs) == ENGINE_OK, "sharing stats after request %d", r);
+      CHECK(cs.experts_cached >= floor, "sharing: cache below the floor after request %d", r);
+      if (r == 0) first_claim = cs.experts_cached;
+      if (r == 1) {
+        second_claim = cs.experts_cached;
+        CHECK(first_claim == floor || second_claim < first_claim, "sharing: the second claim did not evict experts");
+      }
+      if (r == 3)
+        CHECK(second_claim == first_claim || cs.experts_cached > second_claim, "sharing: the cache did not refill");
+    }
     CHECK(engine_release(e, slot) == ENGINE_OK, "release");
   }
   CHECK(engine_sleep(e) == ENGINE_OK, "sleep: %s", engine_last_error(e));
   CHECK(engine_wake(e, &info) == ENGINE_OK, "wake: %s", engine_last_error(e));
+  if (!exact)
+    CHECK(info.experts_per_layer >= floor && info.experts_per_layer <= expert_count, "sharing: invalid cache after wake");
   CHECK(admit(e, 0, &s, prompt_long, nl) == ENGINE_OK, "admit");
   n = run_with(e, 0, long_piece, out, 64);
   CHECK(n == 48, "sharing after the wake: %d tokens", n);
-  for (int i = 0; i < 16; i++) CHECK(out[i] == expect_long[i], "sharing after the wake, token %d", i);
+  if (exact) {
+    for (int i = 0; i < 16; i++) CHECK(out[i] == expect_long[i], "sharing after the wake, token %d", i);
+  } else {
+    CHECK(engine_read_stats(e, &cs) == ENGINE_OK, "sharing stats after the wake's request");
+    CHECK(cs.experts_cached >= floor, "sharing: cache below the floor after the wake's request");
+  }
   printf("sharing: %u experts a layer at the load, %u after the wake; four requests and one after the wake\n", loaded,
          info.experts_per_layer);
   engine_close(e);
