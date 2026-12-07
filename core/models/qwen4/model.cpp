@@ -179,6 +179,9 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
                      why.c_str());
     }
   }
+  groups_ = {qwen_family::Group{0, ncards_, {0, ncards_ > 1 ? 1u : 0u}, 0, shape_.layers, p2p_}};
+  page_classes_ = ncards_;
+  layer_group_.assign(shape_.layers, 0);
   npp_ = (opt_.max_ctx / KV_PAGE_CELLS + ncards_ - 1) / ncards_ * ncards_;
   kv_pages_ = opt_.kv_pages ? (opt_.kv_pages + ncards_ - 1) / ncards_ * ncards_ : opt_.slots * npp_;
   if (opt_.kv_resident) {
@@ -300,6 +303,10 @@ void Model::load_cards(bool first) {
     auto card = std::make_unique<Card>();
     card->c = c;
     card->C = ncards_;
+    card->dev = c;
+    card->g = 0;
+    card->l0 = 0;
+    card->l1 = shape_.layers;
     card->up = std::make_unique<ze::List>(*rt_, c, ze::List::immediate);
     card->page_copy = std::make_unique<ze::List>(*rt_, c, ze::List::regular, true);
     cards_.push_back(std::move(card));
@@ -1037,7 +1044,7 @@ void Model::load_experts(bool first) {
       for (uint32_t i = 0; i < by.size(); i++) hl.slot_of[by[i].second] = (int32_t)i;
       count[l] = (uint32_t)by.size();
     }
-    share_cards(first, budget, stg_bytes, count);
+    share_cards(first, {budget}, stg_bytes, count);
     n = nslots_cached_;
     if (first && !opt_.routing_profile->empty())
       profile = read_routing_profile(*opt_.routing_profile, shape_.layers, shape_.experts);
