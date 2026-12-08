@@ -247,8 +247,6 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     pevents_ = std::make_unique<ze::EventPool>(*rt_, 9 * shape_.layers * ncards_ + 1 + shape_.attn_layers() * ncards_ + ncards_);
     pplan_ = static_cast<PromptPlan *>(rt_->alloc_host((1 + PROMPT_MAX_RUNS) * sizeof(PromptPlan)));
     std::memset(pplan_, 0, (1 + PROMPT_MAX_RUNS) * sizeof(PromptPlan));
-    prows_ = static_cast<uint32_t *>(rt_->alloc_host(2 * 4));
-    std::memset(prows_, 0, 2 * 4);
     ppos_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)PROMPT_MAX_RUNS * ppos_run() * 4));
     std::memset(ppos_, 0, (size_t)PROMPT_MAX_RUNS * ppos_run() * 4);
     pembed_ = static_cast<float *>(rt_->alloc_host((size_t)tmax_ * shape_.embd * 4));

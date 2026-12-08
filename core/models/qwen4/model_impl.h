@@ -237,11 +237,11 @@ struct Model::HostLayer {
 
 // The prompt path's buffers on one card (prompt.cpp). Rows are tokens, up to the largest chunk.
 struct Model::PromptCard {
-  float *R = nullptr, *inj[2] = {}, *lr = nullptr, *ab = nullptr, *gb = nullptr;
+  float *R = nullptr, *inj[2] = {}, *ab = nullptr, *gb = nullptr;
   uint16_t *lrb = nullptr, *x16 = nullptr, *xb = nullptr, *o16 = nullptr;
   // The hyper-connection mix, the experts and the PLE module use one region in turn.
   float *pk = nullptr, *N = nullptr;
-  uint16_t *a = nullptr, *nb = nullptr, *xg = nullptr, *hg = nullptr, *yg = nullptr;
+  uint16_t *nb = nullptr, *xg = nullptr, *hg = nullptr, *yg = nullptr;
   float *rr = nullptr;  // the streams' 1 / rms, per row
   // So do DeltaNet and attention.
   float *m = nullptr, *z = nullptr, *u = nullptr, *raw = nullptr;

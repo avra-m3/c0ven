@@ -40,9 +40,6 @@ uint32_t max_tiles(uint32_t T, uint32_t used, uint32_t experts) {
   return (T * used + MOE_TILE - 1) / MOE_TILE + experts;
 }
 
-// The hyper-connections' down and inject products share a row padded to 16 floats.
-uint32_t lri_w(const Shape &s) { return (s.hc_lr + s.hc + 15) / 16 * 16; }
-
 }  // namespace
 
 // kind kEx and kMix: (layer, exchange or block 0 or 1 as layer * 2 + which, card); kStaged, kFree, kRouted, kXg and
@@ -72,7 +69,6 @@ void Model::load_prompt(Card &card) {
   P.R = f32(T * shape_.hc_dim());
   P.inj[0] = f32(T * shape_.hc);
   P.inj[1] = f32(T * shape_.hc);
-  P.lr = f32(T * lri_w(shape_));
   P.rr = f32(T * shape_.hc);
   P.lrb = u16(T * shape_.hc_lr);
   P.x16 = u16(T * shape_.embd);
@@ -81,16 +77,15 @@ void Model::load_prompt(Card &card) {
   P.gb = f32(T * 2 * card.nvh);
   const uint64_t ow = std::max(card.nvh * shape_.gdn_d, card.nq * shape_.att_key);
   P.o16 = u16(T * ow);
-  // Region A: the mix (n, nb, a), the experts (xg, hg, yg), or the PLE module (pk, N).
+  // Region A: the normalized streams (nb), the experts (xg, hg, yg), or the PLE module (pk, N).
   {
-    uint64_t mix = align256(T * shape_.hc_dim() * 2) * 2;
+    uint64_t mix = align256(T * shape_.hc_dim() * 2);
     uint64_t moe = align256(T * shape_.used * shape_.embd * 2) * 2 + align256(T * shape_.used * card.ff * 2);
     uint64_t ple = align256(T * shape_.hc_dim() * 4) * 2;
     P.reg_bytes[0] = std::max({mix, moe, ple});
     uint8_t *r = P.reg[0] = ncards_ == 1 ? static_cast<uint8_t *>(rt_->alloc_device_mapped(card.c, P.reg_bytes[0], P.reg0_cpu))
                                          : dev(P.reg_bytes[0]);
-    P.a = reinterpret_cast<uint16_t *>(r);
-    P.nb = reinterpret_cast<uint16_t *>(r + align256(T * shape_.hc_dim() * 2));
+    P.nb = reinterpret_cast<uint16_t *>(r);
     P.xg = reinterpret_cast<uint16_t *>(r);
     P.yg = reinterpret_cast<uint16_t *>(r + align256(T * shape_.used * shape_.embd * 2));
     P.hg = reinterpret_cast<uint16_t *>(r + 2 * align256(T * shape_.used * shape_.embd * 2));
@@ -449,24 +444,20 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   const uint32_t zero = 0;
   const uint32_t nb_max = opt_.max_ctx / shape_.idx_block, mt = max_tiles(T, shape_.used, shape_.experts);
   // tm tiles of 8 tokens and tn tiles of 16 rows a sub-group, sg sub-groups a work-group (kernels/gemm.cl): 8, 2
-  // and 4, or for bf16 4, 2 or 1 and 4 (modules gemm_bf16_t4n<tn>), or 4, 2 and 9 or 11 (gemm_bf16_t4n2s<sg>). y2: a second
-  // fp16 output, or null. nt and rows, for x and y from a row other than 0: where the count of tokens is, and the most.
+  // and 4, or for bf16 4, 1 and 4. y2 is an optional second fp16 output.
   // Weights larger than the cards' 18 MiB cache (docs/measurements/MEASUREMENTS.md#2026-10-11-level-zero-report) are taken in
   // bands of 4 blocks of rows.
   auto gemm = [&](bool bf16, const uint16_t *W, uint32_t N, uint32_t K, const uint16_t *x, uint32_t ldx, void *y,
                   uint32_t ldy, bool yhalf, uint32_t mode, float scale, ze_event_handle_t sig = nullptr,
-                  uint32_t tm = 8, uint32_t tn = 2, uint16_t *y2 = nullptr, uint32_t sg = 4,
-                  const uint32_t *nt = nullptr, uint32_t rows = 0) {
+                  uint32_t tm = 8, uint32_t tn = 2, uint16_t *y2 = nullptr) {
     uint32_t yh = yhalf ? 1 : 0;
-    const uint32_t *n = nt ? nt : &pplan_->n;
-    if (!rows) rows = T;
+    constexpr uint32_t sg = 4;
     std::string mod = bf16 ? "gemm_bf16" : "gemm_f16";
     if (tm != 8 || tn != 2) mod += "_t" + std::to_string(tm) + "n" + std::to_string(tn);
-    if (sg != 4) mod += "s" + std::to_string(sg);
     if (opt_.trace) L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
     const uint32_t band = (uint64_t)N * K * 2 > (18u << 20) ? 4 : 0;
-    L.launch(kernel(c, mod, "gemm"), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, band},
-             (N + kSgSize * tn * sg - 1) / (kSgSize * tn * sg), (rows + 8 * tm - 1) / (8 * tm), 1, kSgSize * sg, 1,
+    L.launch(kernel(c, mod, "gemm"), {W, N, K, K, x, ldx, &pplan_->n, y, ldy, yh, mode, scale, y2, band},
+             (N + kSgSize * tn * sg - 1) / (kSgSize * tn * sg), (T + 8 * tm - 1) / (8 * tm), 1, kSgSize * sg, 1,
              1, sig);
   };
   auto dense = [&](const Mat &m, const uint16_t *x, uint32_t ldx, void *y, uint32_t ldy, bool yhalf,
@@ -485,14 +476,13 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   // reading e.
   PromptCard *peer = C > 1 && p2p_ ? cards_[1 - c]->pc.get() : nullptr;
   // From layer 1's PLE module on, a chunk of kHcSplitRows or more splits the hyper-connections' rows between the
-  // cards when peer access is available: card c keeps R for rows r0 .. r1 - 1 (prows_[c] of them) and sends the other
+  // cards when peer access is available: card c keeps R for rows r0 .. r1 - 1 and sends the other
   // card its rows of the mixed x (event kMix). Without peer access, both cards compute every row (ADR-0080).
   const bool split = C > 1 && p2p_ && T >= kHcSplitRows;
   const bool fetch = T <= fetch_rows() && P.stage_cpu;  // the host fetches the uncached experts (fetch_experts)
   const uint32_t cpu_rows = fetch && T <= kFetchRows && P.xg_host ? kCpuRows : 0;
   const uint32_t half = split ? T / 2 : T;
   uint32_t r0 = 0, r1 = T;  // this card's rows, all of them until the split
-  const uint32_t *nown = &pplan_->n;
   auto pex_slot = [&](uint32_t e, uint32_t who) -> uint16_t * {
     return pex_ + ((size_t)(e % 2) * C + who) * tmax_ * shape_.embd;
   };
@@ -517,25 +507,14 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   auto hc_mix = [&](const Layer &Ly, uint32_t i, bool normed, uint32_t block) {
     const uint32_t rows = r1 - r0;
     if (!normed) L.launch(q4("p_hc_norm"), {P.R, Ly.hc_norm[i], pp, P.rr, P.nb, r0, r1}, shape_.hc, rows, 1, 256);
-    // One 32-column tile per sub-group covers the low rank and inject rows in one work-group
-    // (docs/measurements/MEASUREMENTS.md#2026-10-17-hc-lowrank).
-    const uint16_t *nb = P.nb + (size_t)r0 * shape_.hc_dim();
-    const uint32_t lrw = lri_w(shape_), lr_cols = shape_.hc_lr + shape_.hc;
-    float *lr = P.lr + (size_t)r0 * lrw;
-    if (rows >= 1024)
-      gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 2,
-           nullptr, (lr_cols + 31) / 32, nown, rows);
-    else
-      gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 1,
-           nullptr, 4, nown, rows);
-    L.launch(q4("p_hc_lr"), {P.lr, lrw, pp, P.lrb, P.inj[i], r0, r1}, (lr_cols + 63) / 64, rows, 1,
-             64);
-    gemm(true, Ly.hc_up[i], shape_.hc_dim(), shape_.hc_lr, P.lrb + (size_t)r0 * shape_.hc_lr, shape_.hc_lr,
-         P.a + (size_t)r0 * shape_.hc_dim(), shape_.hc_dim(), true, 0, one, nullptr, 4, 2, nullptr, 4, nown, rows);
-    const bool send = r1 - r0 < T;
-    L.launch(q4("p_hc_mix"), {P.R, P.rr, Ly.hc_norm[i], P.a, pp, P.x16, P.xb, r0, r1, send ? peer->x16 : nullptr,
-                              send ? peer->xb : nullptr},
-             shape_.embd / 256, rows, 1, 64, 1, 1, send ? (*pevents_)[pev(kMix, block, c)] : nullptr);
+    const uint32_t cols = shape_.hc_lr + shape_.hc;
+    const uint32_t group = rows >= 1024 ? 16 * ((cols + 31) / 32) : 32;
+    L.launch(q4("p_hc_down_xmx"), {Ly.hc_down[i], P.nb, pp, P.lrb, P.inj[i], r0, r1},
+             (cols + 2 * group - 1) / (2 * group), (rows + 15) / 16, 1, group);
+    const bool send = split && rows < T;
+    L.launch(q4("p_hc_up_mix_xmx"), {Ly.hc_up[i], P.lrb, P.R, P.rr, Ly.hc_norm[i], pp, P.x16, P.xb, r0, r1,
+                                      send ? peer->x16 : nullptr, send ? peer->xb : nullptr},
+             shape_.embd / 64, (rows + 15) / 16, 1, 64, 1, 1, send ? (*pevents_)[pev(kMix, block, c)] : nullptr);
     if (send) L.wait({(*pevents_)[pev(kMix, block, 1 - c)]});
   };
 
@@ -554,7 +533,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.launch(q4("p_ple_conv"), {P.N, P.pv, P.gates, card.ple_conv, card.ple_hist, card.ple_stride, runs_p, P.R},
                shape_.hc_dim() / 64, T, 1, 64);
       L.launch(q4("p_ple_save"), {P.N, card.ple_hist, card.ple_stride, runs_p}, shape_.hc_dim() / 64, 1, runs, 64);
-      if (split) r0 = c * half, r1 = r0 + half, nown = prows_ + c;
+      if (split) r0 = c * half, r1 = r0 + half;
     }
     hc_mix(Ly, 0, l >= 2, 2 * l);  // after layer 0 the PLE module stands between the combine and the norm
     // Each run's last rows use the same mixed BF16 input as decode; only its owner writes a row.
@@ -767,7 +746,6 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
 
   ++plan_->step;
   pplan_[0] = {n, runs[0].pos0, runs[0].slot, 0};
-  prows_[0] = std::min(n, T / 2), prows_[1] = n - prows_[0];  // each card's rows when they split (prompt_list)
   head_plan_->nrows = nruns;
   head_plan_->nhead = nruns;
   const GgufTensor &te = gguf_.tensor("token_embd.weight");

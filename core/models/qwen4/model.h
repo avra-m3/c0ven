@@ -526,7 +526,6 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   uint32_t tmax_ = 0;
   uint32_t last_width_ = 1;  // the width of the last decode step
   PromptPlan *pplan_ = nullptr;  // the chunk's plan, then its runs' (PROMPT_MAX_RUNS, n 0 when unused)
-  uint32_t *prows_ = nullptr;  // each card's count of the chunk's rows when the hyper-connections split them
   uint32_t *ppos_ = nullptr;  // the runs' positions (step.h), ppos_run() values apart
   uint32_t ppos_run() const { return (tmax_ + shape_.idx_block) * 4; }
   float *pembed_ = nullptr, *pngram_ = nullptr;

@@ -5,6 +5,7 @@
 #include "moe_prompt.h"
 #include "step.h"
 #include "topk.h"
+#include "xmx.h"
 
 #define RT_EXPERTS Q_EXPERTS
 #define RT_USED Q_USED
@@ -67,7 +68,7 @@ __kernel void p_hc_init(__global const float *e, __global const PromptPlan *pp, 
 }
 
 // The four streams' RMS norms of R[t], as bf16 for the bf16 products: outb[t][s] = R[t][s] * rr[t][s] * gamma[s],
-// with rr[t][s] = 1 / rms kept for p_hc_mix. Groups (Q_HC, r1 - r0), 256.
+// with rr[t][s] = 1 / rms kept for p_hc_up_mix_xmx. Groups (Q_HC, r1 - r0), 256.
 __kernel void p_hc_norm(__global const float *in, __global const float *gamma, __global const PromptPlan *pp,
                         __global float *rr, __global ushort *outb, uint r0, uint r1) {
   __local float red[64];
@@ -83,52 +84,85 @@ __kernel void p_hc_norm(__global const float *in, __global const float *gamma, _
     outb[base + i] = f32_to_bf16(in[base + i] * r * gamma[s * Q_EMBD + i]);
 }
 
-// The down and inject products' rows (Q_HC_LR + Q_HC values, lri_w apart): lrb[t] = bf16(silu(lri / 4)) for the
-// up product, inj[t] = the inject values. Groups (ceil((Q_HC_LR + Q_HC) / 64), r1 - r0), 64.
-__kernel void p_hc_lr(__global const float *lri, uint lri_w, __global const PromptPlan *pp, __global ushort *lrb,
-                      __global float *inj, uint r0, uint r1) {
-  uint i = get_global_id(0), t = r0 + get_group_id(1);
-  OWN_ROW_OR_RETURN(t)
-  if (i >= Q_HC_LR + Q_HC) return;
-  float v = lri[(ulong)t * lri_w + i];
-  if (i < Q_HC_LR) {
-    v *= Q_HC_MEAN;
-    lrb[(ulong)t * Q_HC_LR + i] = f32_to_bf16(v / (1.0f + exp(-v)));
-  } else {
-    inj[t * Q_HC + i - Q_HC_LR] = v;
+// Each sub-group multiplies 16 prompt rows by two tiles of weight rows. The final four weight
+// rows produce the FP32 inject coefficients; the other rows feed the BF16 up projection.
+REQD_XMX_SG __kernel void p_hc_down_xmx(__global const ushort *w, __global const ushort *nb,
+                                       __global const PromptPlan *pp, __global ushort *lrb, __global float *inj,
+                                       uint r0, uint r1) {
+  const uint end = min(r1, pp->n), t0 = r0 + 16 * get_group_id(1);
+  const uint n0 = 2 * (get_group_id(0) * get_local_size(0) + sg_id() * XMX_LANES);
+  const uint N = Q_HC_LR + Q_HC;
+  if (t0 >= end || n0 >= N) return;
+  float8 acc[2][2] = {};
+  for (uint k = 0; k < Q_HC_DIM; k += 16) {
+    for (uint j = 0; j < 2; j++) {
+      uint n = n0 + j * XMX_LANES;
+      if (n >= N) break;
+      int8 b = xmx_load_b(w, Q_HC_DIM, N, Q_HC_DIM, k, n);
+      for (uint t = 0; t < 2; t++) {
+        xmx_a_t a = xmx_load_a8(nb, Q_HC_DIM, end, k, t0 + 8 * t);
+        acc[t][j] = xmx_dpas_bf16(a, b, acc[t][j]);
+      }
+    }
+  }
+  for (uint j = 0; j < 2; j++) {
+    const uint n = n0 + j * XMX_LANES + sg_lane();
+    if (n >= N) break;
+    for (uint m = 0; m < min(16u, end - t0); m++) {
+      const uint row = t0 + m;
+      float v = acc[m / 8][j][m % 8];
+      if (n < Q_HC_LR) {
+        v *= Q_HC_MEAN;
+        lrb[(ulong)row * Q_HC_LR + n] = f32_to_bf16(v / (1.0f + exp(-v)));
+      } else {
+        inj[row * Q_HC + n - Q_HC_LR] = v;
+      }
+    }
   }
 }
 
-// x[t][i] = 1/4 sum_s n[t][s][i] sigma(a[t][i][s]), with n = R * rr * gamma recomputed (p_hc_norm) and a in fp16,
-// value-major (the core reorders the up projection's rows so); written as fp16 (for the quantised products) and bf16
-// (for the BF16 ones), and into the other card's x16p and xbp when set. A sub-group takes 64 consecutive values, lane l
-// values 16 k + l, so a row goes out in 128-byte block stores, which cross to the other card far faster than 2-byte
-// ones (docs/measurements/MEASUREMENTS.md#2026-10-17-hc-split). Groups (Q_EMBD / 256, r1 - r0), 64.
-REQD_SG __kernel void p_hc_mix(__global const float *R, __global const float *rr, __global const float *gamma,
-                               __global const half *a, __global const PromptPlan *pp, __global half *x16,
-                               __global ushort *xb, uint r0, uint r1, __global half *x16p, __global ushort *xbp) {
-  uint t = r0 + get_group_id(1);
-  OWN_ROW_OR_RETURN(t)
-  const uint i0 = (get_group_id(0) * 4 + sg_id()) * 64, lane = sg_lane();
-  ulong base = (ulong)t * Q_HC_DIM;
-  ushort h[4], b[4];
-  for (uint k = 0; k < 4; k++) {
-    const uint i = i0 + 16 * k + lane;
-    float acc = 0.0f;
-    for (uint s = 0; s < Q_HC; s++) {
-      float n = R[base + s * Q_EMBD + i] * rr[t * Q_HC + s] * gamma[s * Q_EMBD + i];
-      acc += n * sigmoid(vload_half(base + i * Q_HC + s, a));
+// Four adjacent up rows gate the four streams of one channel. The local tile keeps the FP16
+// rounding of the projected gates and lets consecutive lanes write consecutive mixed channels.
+REQD_XMX_SG __kernel void p_hc_up_mix_xmx(__global const ushort *w, __global const ushort *lrb,
+                                         __global const float *R, __global const float *rr, __global const float *gamma,
+                                         __global const PromptPlan *pp, __global ushort *x16, __global ushort *xb,
+                                         uint r0, uint r1, __global ushort *x16p, __global ushort *xbp) {
+  const uint end = min(r1, pp->n), t0 = r0 + get_group_id(1) * 16;
+  if (t0 >= end) return;
+  const uint i0 = get_group_id(0) * 64, group_col = sg_id() * XMX_LANES * Q_HC;
+  float8 acc[2][Q_HC] = {};
+  for (uint k = 0; k < Q_HC_LR; k += 16) {
+    xmx_a_t a[2];
+    for (uint t = 0; t < 2; t++) a[t] = xmx_load_a8(lrb, Q_HC_LR, end, k, t0 + 8 * t);
+    for (uint j = 0; j < Q_HC; j++) {
+      const uint n = i0 * Q_HC + group_col + j * XMX_LANES;
+      const int8 b = xmx_load_b(w, Q_HC_LR, Q_HC_DIM, Q_HC_LR, k, n);
+      for (uint t = 0; t < 2; t++) acc[t][j] = xmx_dpas_bf16(a[t], b, acc[t][j]);
     }
-    acc *= Q_HC_MEAN;
-    h[k] = as_ushort(convert_half(acc));
-    b[k] = f32_to_bf16(acc);
   }
-  const ulong at = (ulong)t * Q_EMBD + i0;
-  intel_sub_group_block_write_us4((__global ushort *)x16 + at, (ushort4)(h[0], h[1], h[2], h[3]));
-  intel_sub_group_block_write_us4(xb + at, (ushort4)(b[0], b[1], b[2], b[3]));
-  if (x16p) {
-    intel_sub_group_block_write_us4((__global ushort *)x16p + at, (ushort4)(h[0], h[1], h[2], h[3]));
-    intel_sub_group_block_write_us4(xbp + at, (ushort4)(b[0], b[1], b[2], b[3]));
+  __local half gates[16][64 * Q_HC];
+  const uint count = min(16u, end - t0);
+  for (uint m = 0; m < count; m++)
+    for (uint j = 0; j < Q_HC; j++) gates[m][group_col + j * XMX_LANES + sg_lane()] = convert_half(acc[m / 8][j][m % 8]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint i = i0 + get_local_id(0);
+  for (uint m = 0; m < count; m++) {
+    const uint t = t0 + m;
+    float x = 0.0f;
+    for (uint s = 0; s < Q_HC; s++) {
+      const uint j = s * Q_EMBD + i;
+      const float n = R[(ulong)t * Q_HC_DIM + j] * rr[t * Q_HC + s] * gamma[j];
+      x += n * sigmoid((float)gates[m][get_local_id(0) * Q_HC + s]);
+    }
+    x *= Q_HC_MEAN;
+    const ushort h = as_ushort(convert_half(x)), b = f32_to_bf16(x);
+    const ulong at = (ulong)t * Q_EMBD + i0 + sg_id() * XMX_LANES;
+    intel_sub_group_block_write_us(x16 + at, h);
+    intel_sub_group_block_write_us(xb + at, b);
+    if (x16p) {
+      intel_sub_group_block_write_us(x16p + at, h);
+      intel_sub_group_block_write_us(xbp + at, b);
+    }
   }
 }
 
