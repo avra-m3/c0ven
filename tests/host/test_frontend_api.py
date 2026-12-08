@@ -20,9 +20,10 @@ import protocol
 from engine.api.mock import MockEngine
 from engine.process import SwapWatch, serve
 from engine.scheduler import SchedulerOptions, every_16k
+from frontend import anthropic_api, openai_api
 from frontend.app import KEEPALIVE, _kept_alive, create_app  # pyright: ignore[reportPrivateUsage]
 from frontend.model import Model
-from frontend.template import ChatTemplate
+from frontend.template import ChatTemplate, TextParts
 from tests.helpers import BUDGET_TEMPLATE, LEVEL_TEMPLATE, TINY_TEMPLATE, FakeEngine, open_config
 
 CALL = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
@@ -62,6 +63,17 @@ def chat(client: TestClient, **body: object) -> Any:
     r = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}], **body})
     assert r.status_code == 200, r.text
     return r.json()
+
+
+@pytest.mark.parametrize("api", [openai_api, anthropic_api], ids=["openai", "anthropic"])
+def test_api_keeps_text_parts_for_segment_encoding(model: Model, api: Any):
+    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    body = {"messages": [{"role": "user", "content": parts}], "max_tokens": 1}
+    request, _ = api.parse(body, model.defaults, model.template.efforts)
+    content = request.conversation.messages[0]["content"]
+    assert isinstance(content, TextParts)
+    assert content.parts == ("a", "b")
+    assert content == "ab"
 
 
 def test_openai_reasoning_and_content(client: TestClient, engine: FakeEngine):

@@ -18,6 +18,7 @@ from frontend import video
 from frontend.images import IMAGE_PAD, ImageError, PromptImage, expand, prepare
 from frontend.model import Model
 from frontend.output import Content, OutputParser, Piece, Reasoning, ToolCall, ToolCallError, ToolCallStart
+from frontend.prompt_segments import SegmentedPrompt
 from frontend.template import Conversation, TemplateFailed
 from frontend.tokenizer import Detokenizer, encode, think_end_control
 
@@ -139,10 +140,22 @@ def render(model: Model, request: Request, image_tokens_max: int = 0) -> Prompt:
     except TemplateFailed as exc:
         raise BadRequest(f"the chat template refused the conversation: {exc}") from None
     if videos:
-        parts = text.split(video.TEMPLATE_ITEM)
-        if len(parts) != len(videos) + 1:
-            raise BadRequest(f"the rendered prompt has {len(parts) - 1} video places for {len(videos)} videos")
-        text = parts[0] + "".join(video.placeholder(v) + rest for v, rest in zip(videos, parts[1:], strict=True))
+        segments = text.segments if isinstance(text, SegmentedPrompt) else ((text, True),)
+        places = sum(part.count(video.TEMPLATE_ITEM) for part, controls in segments if controls)
+        if places != len(videos):
+            raise BadRequest(f"the rendered prompt has {places} video places for {len(videos)} videos")
+        replacements = iter(video.placeholder(v) for v in videos)
+
+        def replace_video(part: str) -> str:
+            first, *rest = part.split(video.TEMPLATE_ITEM)
+            return first + "".join(next(replacements) + tail for tail in rest)
+
+        if isinstance(text, SegmentedPrompt):
+            text = SegmentedPrompt((replace_video(part) if controls else part, controls) for part, controls in segments)
+        else:
+            text = replace_video(text)
+    if model.template.segmented and not isinstance(text, SegmentedPrompt):
+        raise RuntimeError("segmented chat template lost its prompt segments before encoding")
     ids = encode(model.tokenizer, text)
     images: list[PromptImage] = []
     if prepared or videos:

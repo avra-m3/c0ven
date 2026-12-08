@@ -9,7 +9,7 @@ reasoning efforts it accepts are found by rendering one message with each.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any, NoReturn
 
@@ -19,6 +19,7 @@ from jinja2.parser import Parser
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from frontend.output import ToolCallFormat, call_format
+from frontend.prompt_segments import PromptSegments, mark_qwen4_data
 
 type JSON = Any
 
@@ -51,6 +52,18 @@ def _raise(message: str) -> NoReturn:
 
 def _tojson(value: JSON, indent: int | None = None, ensure_ascii: bool = False, sort_keys: bool = False) -> str:
     return json.dumps(value, indent=indent, ensure_ascii=ensure_ascii, sort_keys=sort_keys)
+
+
+class TextParts(str):
+    """Joined text with the original blocks for separate encoding. String operations drop the block boundaries."""
+
+    parts: tuple[str, ...]
+
+    def __new__(cls, parts: Iterable[str]) -> TextParts:
+        blocks = tuple(parts)
+        result = super().__new__(cls, "".join(blocks))
+        result.parts = blocks
+        return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,7 +103,7 @@ class Efforts:
 
 
 class ChatTemplate:
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str, *, qwen4: bool = True) -> None:
         env = ImmutableSandboxedEnvironment(
             trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", _Generation]
         )
@@ -101,6 +114,7 @@ class ChatTemplate:
         """The format the template teaches the model to write tool calls in."""
         parsed = env.parse(source)
         self._variables = meta.find_undeclared_variables(parsed)
+        self.segmented = qwen4 and mark_qwen4_data(parsed)
         self._template = env.from_string(parsed)
         self.efforts = self._efforts()
         """The reasoning efforts the template accepts."""
@@ -133,6 +147,13 @@ class ChatTemplate:
         if c.preserve_thinking is not None and "drop_thinking" in self._variables:
             variables["drop_thinking"] = not c.preserve_thinking
         try:
+            if self.segmented:
+                segments = PromptSegments()
+                variables["messages"] = [
+                    {**m, "content": list(content.parts)} if isinstance(content := m.get("content"), TextParts) else m
+                    for m in c.messages
+                ]
+                return segments.finish(self._template.render(**variables, prompt_segments=segments))
             return self._template.render(**variables)
         except TemplateFailed:
             raise
