@@ -48,7 +48,7 @@ it can be mounted read-only.
 | Part | Where the engine looks | To change it |
 | --- | --- | --- |
 | The other shards | beside it, by name | - |
-| The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else `mtp/` when it holds `mtp-manifest.json`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<dir>`; `--engine-arg=--no-draft` decodes without it |
+| The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else the model GGUF's embedded MTP block (`nextn_predict_layers` with `blk.<layers>.nextn.*`), else `mtp/` when it holds `mtp-manifest.json`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<dir-or-model-gguf>`; `--engine-arg=--no-draft` decodes without it |
 | The image encoder | the one `mmproj-*.gguf` beside the model; with two or more, none | `--engine-arg=--vision=<file>`; `--engine-arg=--no-vision` reads no images |
 | The tokenizer and chat template | the GGUF's metadata | `--tokenizer <tokenizer.json>`, `--chat-template <chat_template.jinja>` |
 
@@ -183,9 +183,10 @@ beside the model. For drafting, put `config.json` and `model.safetensors` from
 Its [target IDs](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/blob/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7/config.json#L53-L61)
 select the [following layer](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen3_vl.py#L1666-L1674)'s
 [mixed attention input](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen4_exp.py#L1968-L1984).
-For raw MTP, [fetch the Qwen4 head](#the-mtp-layer). Its router has 256 experts and a 2,048-value embedding;
-the Flash-Next head cannot be used. The engine does not load a prediction block
-embedded in the decoder or a standalone MTP GGUF. Without separate draft weights it uses the decoder alone.
+For raw MTP, [fetch the Qwen4 head](#the-mtp-layer) when the GGUF omits the embedded NextN block. Its router has 256
+experts and a 2,048-value embedding; the Flash-Next head cannot be used. When the GGUF embeds a NextN block
+(`blk.40.nextn.*`), the engine loads it directly without a separate `mtp/` directory (standalone MTP GGUFs are not
+read). Without embedded or separate draft weights it uses the decoder alone.
 
 ### The image encoder
 
@@ -201,8 +202,13 @@ is in [spec/MODEL_VISION.md](spec/MODEL_VISION.md).
 
 ### The MTP layer
 
-Fetching the MTP tensors separately is a workaround. The MTP layer belongs inside the model file, but the released
-GGUFs leave it out, so `tools.mtp_fetch` takes it from the BF16 checkpoint.
+When the model GGUF embeds a NextN prediction block (`nextn_predict_layers` and `blk.<layers>.nextn.*`), the engine
+reads the MTP layer directly from the GGUF and prefers it to a separate `mtp/` directory (while still preferring
+`dflash/` when present). Quantised MTP experts in the GGUF are packed directly without re-quantising; unquantised
+BF16/F16/F32 experts are quantised to IQ4_NL at load.
+
+Fetching the MTP tensors separately is a fallback for released GGUFs that leave the NextN block out: `tools.mtp_fetch`
+takes it from the BF16 checkpoint.
 
 Run the command for your model from the checkout, with the server stopped. Give `--dir` the `mtp/` directory
 beside the GGUF. If `dflash/` is present, [select the MTP directory explicitly](#pointing-the-engine-at-the-files).
