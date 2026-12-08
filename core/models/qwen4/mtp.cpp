@@ -62,11 +62,15 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   to_bf16(M.en, E, nrows, card.xbf16, W);
   bf16mv(M.fc_e, E, E, card.xbf16, nrows, M.e);
   L.launch(q4("mtp_norm_h"), {chain ? M.R : card.R, M.gh, from_pad, pl, M.hn}, W, 1, 1, 256);
-  // fc_hidden takes each of the 4 streams: the streams as rows of E, 8 to a read of the weights.
+  // fc_hidden sees the four residual streams as separate rows of one matrix.
   const uint32_t stream_rows = s.target.hc * W;
   to_bf16(M.hn, E, M.counts + stream_rows, card.xb16, stream_rows);
-  for (uint32_t r0 = 0; r0 < stream_rows; r0 += 8)
-    bf16mv(M.fc_h, E, E, card.xb16 + (size_t)r0 * E, M.counts + std::min(8u, stream_rows - r0), M.hs + (size_t)r0 * E);
+  if (stream_rows <= 8) {
+    bf16mv(M.fc_h, E, E, card.xb16, M.counts + stream_rows, M.hs);
+  } else {
+    L.launch(kernel(c, "gemm_bf16_t4n1", "gemm"), {M.fc_h, E, E, E, card.xb16, E, M.counts + stream_rows,
+             M.hs, E, zero, zero, one, no_yb, zero}, (E + 63) / 64, (stream_rows + 31) / 32, 1, 64);
+  }
   L.launch(q4("mtp_sum"), {M.hs, M.e, pl, M.R}, s.hc_dim() / 64, W, 1, 64);
   // Attention, densely over its own cells: every row's K and V into its cell, then the rest's rows attend.
   hc_mix(M.hc_norm[0], M.hc_down[0], M.hc_up[0], card.inj[0], lw, pl, W);

@@ -51,21 +51,6 @@ __kernel void df_norm(__global const float *x, __global const float *w, __global
   }
 }
 
-// The final norm of the rows the head reads, each into its place there (DraftRow.head). Groups (width), 256.
-__kernel void df_norm_head(__global const float *x, __global const float *w, __global const DraftPlan *plan,
-                           __global float *out) {
-  __local float red[64];
-  uint r = get_group_id(0);
-  if (r >= plan->nrows || plan->rows[r].head == DRAFT_NO_HEAD) return;
-  __global const float *xr = x + (ulong)r * Q_EMBD;
-  float ss = 0.0f;
-  for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) ss += xr[i] * xr[i];
-  ss = wg_sum(ss, red);
-  float rs = rsqrt(ss / (float)Q_EMBD + DF_EPS);
-  __global float *o = out + (ulong)plan->rows[r].head * Q_EMBD;
-  for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) o[i] = xr[i] * rs * w[i];
-}
-
 // One set of a convolution's taps over the block's rows: y_t = sum_o (base[set][o] + dyn_t[set][o][group]) x_{t-o},
 // where x_{t-1} is zero at a block's first row. dyn rows hold DF_KP weights, set-major, then tap, then group; base is
 // [set][tap][Q_EMBD]. A tap's rows of x are read whole, so out may not be x. Groups (Q_EMBD / 64, width), 64.
@@ -89,23 +74,39 @@ __kernel void df_conv(__global const float *x, __global const float *dyn, __glob
   outb[(ulong)t * Q_EMBD + ch] = f32_to_bf16(y);
 }
 
-// After an exchange: the sublayer's output is the cards' partial sums added in card order (P: ncards blocks of
-// STEP_MAX_ROWS rows); the convolution after it (set 1), then the residual h += it. Groups (Q_EMBD / 64, width), 64.
-__kernel void df_finish(__global const float *P, uint ncards, __global const float *dyn, __global const float *base,
-                        __global const DraftPlan *plan, __global float *h) {
-  uint ch = get_global_id(0), t = get_group_id(1);
+// One group finishes a residual row and normalizes it for the next sublayer. A null outb means
+// the output goes into the packed head rows, with no BF16 copy.
+__kernel void df_finish_norm(__global const float *P, uint ncards, __global const float *dyn, __global const float *base,
+                             __global const DraftPlan *plan, __global float *h, __global const float *w,
+                             __global float *out, __global ushort *outb) {
+  __local float red[64];
+  const uint t = get_group_id(0), lid = get_local_id(0);
   if (t >= plan->nrows) return;
+  const uint dst = outb ? t : plan->rows[t].head;
+  if (dst == DRAFT_NO_HEAD) return;
   __global const float *d = dyn + (ulong)t * DF_KP + DF_KP / 2;
-  const uint g = ch / DF_GROUP;
-  float a = 0.0f;
-  for (uint c = 0; c < ncards; c++) a += P[((ulong)c * STEP_MAX_ROWS + t) * Q_EMBD + ch];
-  float y = (base[2 * Q_EMBD + ch] + d[g]) * a;
-  if (t > plan->rows[t].row0) {
-    float b = 0.0f;
-    for (uint c = 0; c < ncards; c++) b += P[((ulong)c * STEP_MAX_ROWS + t - 1) * Q_EMBD + ch];
-    y += (base[3 * Q_EMBD + ch] + d[DF_KP / 4 + g]) * b;
+  float vals[Q_EMBD / 256], ss = 0.0f;
+  for (uint j = 0; j < Q_EMBD / 256; j++) {
+    const uint ch = 256 * j + lid, g = ch / DF_GROUP;
+    float a = 0.0f;
+    for (uint c = 0; c < ncards; c++) a += P[((ulong)c * STEP_MAX_ROWS + t) * Q_EMBD + ch];
+    float y = (base[2 * Q_EMBD + ch] + d[g]) * a;
+    if (t > plan->rows[t].row0) {
+      float b = 0.0f;
+      for (uint c = 0; c < ncards; c++) b += P[((ulong)c * STEP_MAX_ROWS + t - 1) * Q_EMBD + ch];
+      y += (base[3 * Q_EMBD + ch] + d[DF_KP / 4 + g]) * b;
+    }
+    vals[j] = h[(ulong)t * Q_EMBD + ch] + y;
+    if (outb) h[(ulong)t * Q_EMBD + ch] = vals[j];
+    ss += vals[j] * vals[j];
   }
-  h[(ulong)t * Q_EMBD + ch] += y;
+  float rs = rsqrt(wg_sum(ss, red) / (float)Q_EMBD + DF_EPS);
+  for (uint j = 0; j < Q_EMBD / 256; j++) {
+    const uint ch = 256 * j + lid;
+    const float v = vals[j] * rs * w[ch];
+    out[(ulong)dst * Q_EMBD + ch] = v;
+    if (outb) outb[(ulong)dst * Q_EMBD + ch] = f32_to_bf16(v);
+  }
 }
 
 // Rotary embedding over a whole head, pairs (i, i + 64), angle pos * base^(-2i / 128), as Qwen3's rotate_half.
@@ -121,7 +122,7 @@ static inline float df_rope(__local const float *x, uint d, uint pos) {
 // keys and values in the slot's ring at the row's position. Groups (nq + nkv, width), DF_D.
 __kernel void df_prep(__global const float *Q, __global const float *K, __global const float *V, uint ld,
                       __global float *Qout, __global const float *qn, __global const float *kn, uint nq, uint nkv,
-                      __global float *rk, __global float *rv, __global const DraftPlan *plan) {
+                      __global half *rk, __global half *rv, __global const DraftPlan *plan) {
   __local float x[DF_D], red[64];
   uint g = get_group_id(0), r = get_group_id(1), d = get_local_id(0);
   if (r >= plan->nrows || plan->rows[r].slot == DRAFT_NO_SLOT) return;
@@ -138,8 +139,8 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
   }
   const uint c = g - nq;
   const ulong cell = ((ulong)plan->rows[r].slot * DF_RING + pos % DF_RING) * nkv + c;
-  rk[cell * DF_D + d] = y;
-  rv[cell * DF_D + d] = V[(ulong)r * ld + c * DF_D + d];
+  vstore_half_rte(y, cell * DF_D + d, rk);
+  vstore_half_rte(V[(ulong)r * ld + c * DF_D + d], cell * DF_D + d, rv);
 }
 
 // One work-group scores a DF_SPLIT slice of the ring for four query heads and all the rows of a block.
@@ -154,7 +155,7 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
 #if DF_D != 2 * DF_SPLIT
 #error "df_attn's work-items score a split's cells in two halves of the pairs"
 #endif
-REQD_SG __kernel void df_attn(__global const float *Q, __global const float *rk, __global const float *rv, uint nq,
+REQD_SG __kernel void df_attn(__global const float *Q, __global const half *rk, __global const half *rv, uint nq,
                               uint nkv, __global const DraftPlan *plan, __global float *part) {
   __local float q[DF_PAIRS][DF_D], p[DF_PAIRS][DF_SPLIT];
   const uint tile = get_group_id(0), c = tile / (DF_GQA / DF_ATTN_HEADS), h0 = tile * DF_ATTN_HEADS;
@@ -177,9 +178,9 @@ REQD_SG __kernel void df_attn(__global const float *Q, __global const float *rk,
     float sc[DF_PAIRS / 2];
     __attribute__((opencl_unroll_hint)) for (uint k = 0; k < DF_PAIRS / 2; k++) sc[k] = 0.0f;
     if (i < m) {
-      __global const float *kr = rk + ((base + at % DF_RING) * nkv + c) * DF_D;
+      __global const half *kr = rk + ((base + at % DF_RING) * nkv + c) * DF_D;
       for (uint e = 0; e < DF_D; e += 16) {
-        const float16 kv = vload16(0, kr + e);
+        const float16 kv = vload_half16(0, kr + e);
         __attribute__((opencl_unroll_hint)) for (uint k = 0; k < DF_PAIRS / 2; k++) {
           const float16 qv = vload16(0, &q[j0 + k][e]);
           sc[k] += dot(kv.s0123, qv.s0123) + dot(kv.s4567, qv.s4567) + dot(kv.s89ab, qv.s89ab) +
@@ -223,14 +224,14 @@ REQD_SG __kernel void df_attn(__global const float *Q, __global const float *rk,
   uint i = 0;
   for (; i + 4 <= m; i += 4) {
     float4 v;
-    v.x = rv[((base + (lo + i0 + i) % DF_RING) * nkv + c) * DF_D + d];
-    v.y = rv[((base + (lo + i0 + i + 1) % DF_RING) * nkv + c) * DF_D + d];
-    v.z = rv[((base + (lo + i0 + i + 2) % DF_RING) * nkv + c) * DF_D + d];
-    v.w = rv[((base + (lo + i0 + i + 3) % DF_RING) * nkv + c) * DF_D + d];
+    v.x = vload_half(((base + (lo + i0 + i) % DF_RING) * nkv + c) * DF_D + d, rv);
+    v.y = vload_half(((base + (lo + i0 + i + 1) % DF_RING) * nkv + c) * DF_D + d, rv);
+    v.z = vload_half(((base + (lo + i0 + i + 2) % DF_RING) * nkv + c) * DF_D + d, rv);
+    v.w = vload_half(((base + (lo + i0 + i + 3) % DF_RING) * nkv + c) * DF_D + d, rv);
     __attribute__((opencl_unroll_hint)) for (uint j = 0; j < DF_PAIRS; j++) acc[j] += dot(vload4(0, &p[j][i]), v);
   }
   for (; i < m; i++) {
-    const float v = rv[((base + (lo + i0 + i) % DF_RING) * nkv + c) * DF_D + d];
+    const float v = vload_half(((base + (lo + i0 + i) % DF_RING) * nkv + c) * DF_D + d, rv);
     __attribute__((opencl_unroll_hint)) for (uint j = 0; j < DF_PAIRS; j++) acc[j] += p[j][i] * v;
   }
   __attribute__((opencl_unroll_hint)) for (uint j = 0; j < DF_PAIRS; j++)
