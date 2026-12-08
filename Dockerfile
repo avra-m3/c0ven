@@ -120,7 +120,9 @@ COPY cmake cmake
 COPY include include
 COPY core core
 COPY tools tools
-COPY docs/model/mtp-manifest.json docs/model/mtp-Qwen4-35B-A3B.json docs/model/
+COPY docs/model/mtp-manifest.json docs/model/mtp-Qwen4-35B-A3B.json \
+     docs/model/tensors-Qwen4-35B-A3B-UD-Q4_K_XL.tsv docs/model/tensors-Qwen4-35B-A3B-UD-Q4_K_XL.json \
+     docs/model/
 COPY engine engine
 COPY frontend frontend
 RUN cmake -S /opt/c0ven -B /opt/c0ven/build -G Ninja -DENGINE_PREBUILT_KERNELS=ON \
