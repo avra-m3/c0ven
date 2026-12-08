@@ -25,7 +25,7 @@ Qwen4's have 2,048. The routers, attention tiles and DFlash heads also differ.
 3. The Qwen4 loader views packed projections as rows of their original matrices. Only decoder blocks count towards
    the layer schedule and expert budget. A file with trailing prediction blocks declares them in
    `nextn_predict_layers`. The target binds a drafter through [ADR-0085](0085-the-target-binds-its-drafter.md)
-   when it loads compatible [separate weights](../MODEL_FILES.md#qwen4-35b-a3b). The Qwen models share the
+   when it loads compatible [separate weights](../MODEL_FILES.md#the-mtp-layer). The Qwen models share the
    proposal and raw MTP validation code. Each model records its own device passes and names the layer values
    it supplies to DFlash.
 4. The bundled routing profile is for Flash-Next. Qwen4 starts with experts in ID order unless the caller supplies
@@ -33,6 +33,10 @@ Qwen4's have 2,048. The routers, attention tiles and DFlash heads also differ.
 5. `core/models/shared/qwen-family/` holds host code that depends on Qwen semantics, including the PLE row hash,
    the order of fixed state and KV pages in checkpoints, and image positions. Both models use the same [PLE row selection](../spec/MODEL_IO.md#12-the-n-gram-embedding-ple);
    each file supplies its own table. The raw row cache has no token or model semantics and stays in `core/models/shared/`.
+6. As an exception to [ADR-0061](0061-the-core-picks-its-model-by-the-files-architecture.md) item 4, the
+   `kv_share.cpp`, `mtp_weights.cpp`, `state.cpp` and `swap.cpp` sources in `qwen-family/` include `model_impl.h` by
+   its bare name. `core/CMakeLists.txt` compiles them once per model, as `<model>_cache`, with only that model's
+   folder on the include path, so each copy binds to that model's class layout at build time.
 
 ## Consequences
 
