@@ -21,7 +21,9 @@ After an assistant message with `tool_use` blocks, the next user message must st
 Each result names the call's `id` in `tool_use_id`. Results may arrive in any order; the prompt places them in call
 order. Both Anthropic endpoints return 400 for unmatched or duplicate IDs.
 
-## Anthropic reasoning effort
+## Reasoning effort
+
+On both APIs, a top-level `reasoning_effort` of `off` or `none` disables thinking.
 
 On both Messages endpoints, `output_config.effort` accepts `low`, `medium`, `high`, `xhigh` and `max`. The
 server uses the nearest level the loaded model's chat template accepts. It picks the higher level on a tie.

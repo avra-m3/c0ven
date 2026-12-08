@@ -3,7 +3,7 @@
 Beside OpenAI's own fields it takes the ones llama.cpp's and vLLM's servers take: `top_k`, `min_p`,
 `repetition_penalty`, `reasoning_content` on assistant messages, and `chat_template_kwargs` (`enable_thinking`,
 `reasoning_effort`, `preserve_thinking`). OpenAI's `reasoning_effort` maps onto the nearest level the template
-accepts, and its `none` turns thinking off. A user message's `image_url` parts are read when they are `data:` URLs
+accepts; `none` and `off` turn thinking off. A user message's `image_url` parts are read when they are `data:` URLs
 (frontend/images.py), and so are its `video_url` parts (frontend/video.py), as vLLM's server names them.
 """
 
@@ -21,12 +21,12 @@ from frontend.body import array, boolean, number, obj, settings
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_data_url
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
-from frontend.template import Conversation, Efforts
+from frontend.template import Conversation, Efforts, TextParts
 
 type JSONObject = dict[str, Any]
 
-EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
-"""OpenAI's levels. "none" turns thinking off; each other becomes the nearest level the template accepts."""
+THINKING_OFF = ("none", "off")
+EFFORTS = (*THINKING_OFF, "minimal", "low", "medium", "high", "xhigh")
 JSON_INSTRUCTION = "Answer with a single JSON value only, with no other text."
 
 _FINISH = {
@@ -51,7 +51,7 @@ def _text(content: object, what: str) -> str:
         if p.get("type") != "text":
             raise BadRequest(f"{what}: only text parts are supported, not {p.get('type')!r}")
         parts.append(str(p.get("text", "")))
-    return "".join(parts)
+    return TextParts(parts)
 
 
 def _url(part: JSONObject, key: str, what: str) -> str:
@@ -130,19 +130,28 @@ def _messages(raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[
                     msg["reasoning_content"] = reasoning
                 calls: list[JSONObject] = []
                 for j, c in enumerate(array(m.get("tool_calls") or [], f"{what}.tool_calls")):
-                    fn = obj(obj(c, f"{what}.tool_calls[{j}]").get("function"), f"{what}.tool_calls[{j}].function")
+                    c = obj(c, f"{what}.tool_calls[{j}]")
+                    fn = obj(c.get("function"), f"{what}.tool_calls[{j}].function")
                     arguments: object = fn.get("arguments", {})
                     if isinstance(arguments, str):
                         try:
                             arguments = json.loads(arguments) if arguments.strip() else {}
                         except json.JSONDecodeError:
                             raise BadRequest(f"{what}.tool_calls[{j}]: arguments are not JSON") from None
-                    calls.append({"function": {"name": str(fn.get("name")), "arguments": obj(arguments, "arguments")}})
+                    call: JSONObject = {
+                        "function": {"name": str(fn.get("name")), "arguments": obj(arguments, "arguments")}
+                    }
+                    if isinstance(c.get("id"), str):
+                        call["id"] = c["id"]
+                    calls.append(call)
                 if calls:
                     msg["tool_calls"] = calls
                 out.append(msg)
             case "tool":
-                out.append({"role": "tool", "content": _text(m.get("content"), what)})
+                msg = {"role": "tool", "content": _text(m.get("content"), what)}
+                if isinstance(m.get("tool_call_id"), str):
+                    msg["tool_call_id"] = m["tool_call_id"]
+                out.append(msg)
             case _:
                 raise BadRequest(f"{what}: unknown role {role!r}")
     return out
@@ -169,17 +178,21 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     kwargs = obj(body.get("chat_template_kwargs") or {}, "chat_template_kwargs")
     effort = kwargs.get("reasoning_effort")
     asked = body.get("reasoning_effort")
+    enable = None
     if effort is None and isinstance(asked, str):
         if asked not in EFFORTS:
             raise BadRequest(f"reasoning_effort {asked!r} is not one of {sorted(EFFORTS)}")
-        effort = None if asked == "none" else efforts.nearest(asked)
+        if asked in THINKING_OFF:
+            enable = False
+        else:
+            effort = efforts.nearest(asked)
     fmt = body.get("response_format")
     if isinstance(fmt, dict) and cast(JSONObject, fmt).get("type") in ("json_object", "json_schema"):
         messages = _with_json_instruction(messages, cast(JSONObject, fmt))
     conversation = Conversation(
         messages,
         tools or None,
-        enable_thinking=boolean(kwargs.get("enable_thinking", False if asked == "none" else None)),
+        enable_thinking=boolean(kwargs.get("enable_thinking", enable)),
         reasoning_effort=efforts.given(effort),
         preserve_thinking=boolean(kwargs.get("preserve_thinking")),
     )
@@ -206,7 +219,17 @@ def _with_json_instruction(messages: list[JSONObject], fmt: JSONObject) -> list[
     if isinstance(schema, dict) and "schema" in schema:
         instruction += " It must follow this JSON schema: " + json.dumps(cast(JSONObject, schema)["schema"])
     if messages[0]["role"] == "system":
-        first = {**messages[0], "content": f"{messages[0]['content']}\n\n{instruction}".strip()}
+        content = messages[0]["content"]
+        if isinstance(content, TextParts):
+            parts = [*content.parts, "\n\n" + instruction]
+            for i, part in enumerate(parts):
+                parts[i] = part.lstrip()
+                if parts[i]:
+                    break
+            content = TextParts(parts)
+        else:
+            content = f"{content}\n\n{instruction}".strip()
+        first = {**messages[0], "content": content}
         return [first, *messages[1:]]
     return [{"role": "system", "content": instruction}, *messages]
 
