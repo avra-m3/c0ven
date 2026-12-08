@@ -73,8 +73,9 @@ std::vector<Proposal> DflashDrafter::propose(TargetRows target, std::span<const 
     request[nb++] = i;
   }
   if (!nb && runs.empty()) return result;
-  const auto candidates = passes_.df_pass_rows(target, runs, std::span(blocks.data(), nb));
+  auto candidates = passes_.df_pass_rows(target, runs, std::span(blocks.data(), nb));
   if (candidates.size() != nb) throw std::runtime_error("wrong number of DFlash blocks");
+  uint32_t head_row = 0;
   for (uint32_t b = 0; b < nb; b++) {
     const uint32_t i = request[b];
     const auto &r = requests[i];
@@ -84,6 +85,7 @@ std::vector<Proposal> DflashDrafter::propose(TargetRows target, std::span<const 
       const uint64_t pos = (uint64_t)r.anchor_pos + 1 + k;
       // Mask rows attend to one another. Keep the requested block width even at the context limit.
       if ((k && pos + 1 >= max_ctx_) || candidates[b][k].empty()) break;
+      passes_.df_condition(head_row + k, k ? p.tokens.back() : r.anchor, candidates[b][k]);
       const int32_t id = sampler.pick(i, (uint32_t)pos, candidates[b][k]);
       if (id == kNoToken) {
         p.stop = ProposalStop::probability;
@@ -91,6 +93,7 @@ std::vector<Proposal> DflashDrafter::propose(TargetRows target, std::span<const 
       }
       p.tokens.push_back(id);
     }
+    head_row += r.max_tokens;
     if (p.tokens.size() == r.max_tokens) p.stop = ProposalStop::budget;
   }
   return result;

@@ -69,6 +69,14 @@ ImageShape image_shape_of(const std::map<std::string, GgufValue> &meta);
 inline constexpr const char *kDfWeights = "model.safetensors", *kDfConfig = "config.json";
 // Whether dir holds DFlash 2: both files. Throws for a directory of its tensors split one a file, the old layout.
 bool is_dflash_dir(const std::string &dir);
+// Qwen4's selector weights in BF16, row-major in host memory.
+struct DfSelector {
+  static constexpr uint32_t rank = 256, top_k = 16;
+  std::vector<uint16_t> projection, predecessor, successor;
+  void score(const float *hidden, int32_t previous, std::vector<Candidate> &row) const;
+};
+DfSelector read_df_selector(const std::string &dir, uint32_t vocab);
+
 // The dimensions, mask token and target layers in DFlash 2's config.json.
 struct DfConfig {
   uint32_t embd, heads, kv_heads, ff;
@@ -127,6 +135,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::vector<Candidate> mtp_draft(uint32_t slot, uint32_t pos, int32_t token, uint32_t src_row);
   void mtp_start(uint32_t slot, uint32_t first) override;
   DfCandidates df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blocks, uint32_t nblocks);
+  void df_condition(uint32_t head_row, int32_t predecessor, std::vector<Candidate> &row) const override;
   void df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end);
   void df_start(uint32_t slot, uint32_t first) override;
   // For tests: card 0's features of the last decode step's row r (DF_FEAT bf16 values), and the last block pass's
@@ -434,6 +443,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   bool df_on_ = false;
   DfConfig dfc_{};  // with df_on_
   DraftPlan *dfcplan_ = nullptr, *dfbplan_ = nullptr;
+  DfSelector dfselector_;
+  float *dfhidden_ = nullptr;  // packed head inputs of the last block pass, from card 0
   float *dfembed_ = nullptr;
   float *dfex_ = nullptr;  // the exchanges' partial sums, [2 DF_LAYERS][card][STEP_MAX_ROWS][embd]
   uint32_t *dtop_idx_ = nullptr, *dtop_n_ = nullptr;

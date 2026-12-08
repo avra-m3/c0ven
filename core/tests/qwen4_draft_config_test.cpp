@@ -10,12 +10,12 @@
 int main() {
   const auto dir = std::filesystem::temp_directory_path() / ("qwen4_draft_config." + std::to_string(getpid()));
   std::filesystem::create_directories(dir);
-  auto write = [&](uint32_t heads, const char *extra = "") {
+  auto write = [&](uint32_t heads, const char *extra = "", uint32_t top_k = 16) {
     std::ofstream(dir / "config.json") << R"({"hidden_size":2048,"head_dim":128,"num_hidden_layers":5,
       "num_key_value_heads":2,"num_attention_heads":)" << heads << R"(,"intermediate_size":6144,
       "rope_parameters":{"rope_theta":10000000},"rms_norm_eps":0.000001,"sliding_window":2048,)"
       << extra << R"("dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,
-      "mask_token_id":248077,"target_layer_ids":[19,23,27,31,35]}})";
+      "selector_rank":256,"selector_top_k":)" << top_k << R"(,"mask_token_id":248077,"target_layer_ids":[19,23,27,31,35]}})";
   };
   write(16);
   const auto config = engine::qwen4::read_df_config(dir.string());
@@ -39,6 +39,11 @@ int main() {
     config.check_target_layers(36);
     EXPECT(false, "target at the last decoder layer has no following attention input");
   } catch (const std::runtime_error &) {}
+  write(16, "", 8);
+  try {
+    engine::qwen4::read_df_config(dir.string());
+    EXPECT(false, "unsupported selector width accepted");
+  } catch (const std::runtime_error &) {}
   write(32);
   try {
     engine::qwen4::read_df_config(dir.string());
@@ -60,6 +65,21 @@ int main() {
     const std::string error = e.what();
     EXPECT(error.find(key) != std::string::npos && error.find("[2048,256]") != std::string::npos &&
                error.find("[256,2048]") != std::string::npos, "wrong shape error: %s", e.what());
+  }
+  const std::string book = "candidate_selector.successor_codebook";
+  const std::string wrong = "{\"" + book + R"(":{"dtype":"BF16","shape":[256,3],"data_offsets":[0,1536]}})";
+  {
+    std::ofstream file(dir / "model.safetensors", std::ios::binary);
+    const uint64_t n = wrong.size();
+    file.write(reinterpret_cast<const char *>(&n), sizeof(n));
+    file.write(wrong.data(), n);
+  }
+  try {
+    engine::qwen4::read_df_selector(dir.string(), 3);
+    EXPECT(false, "accepted transposed selector codebook");
+  } catch (const std::runtime_error &e) {
+    EXPECT(std::string(e.what()).find(book + " has shape [256,3], required [3,256]") != std::string::npos,
+           "wrong selector shape error: %s", e.what());
   }
   std::filesystem::remove_all(dir);
   return 0;

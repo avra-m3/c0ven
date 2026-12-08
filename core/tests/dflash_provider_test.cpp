@@ -52,6 +52,10 @@ struct Passes : DflashPasses {
   std::array<int32_t, PROMPT_MAX_RUNS * STEP_MAX_RUN> pf{};
   std::array<std::array<int32_t, 32>, 3> ring{};
   std::array<uint32_t, 3> first{};
+  mutable std::vector<std::pair<uint32_t, int32_t>> edges;
+  void df_condition(uint32_t head_row, int32_t previous, std::vector<Candidate> &) const override {
+    edges.emplace_back(head_row, previous);
+  }
   bool short_result = false;
   void df_start(uint32_t slot, uint32_t pos) override { first.at(slot) = pos; }
 
@@ -123,9 +127,17 @@ int main() {
   const DraftRequest zero[] = {{a, 1, 20, 0}};
   const uint32_t calls = lists.calls;
   check(provider.advance({}, {}, zero, pick)[0].tokens.empty() && lists.calls == calls, "cap zero launched a pass");
+  lists.edges.clear();
+  pick.reject = 3;
+  provider.advance({}, {}, req, pick);
+  check(lists.edges == std::vector<std::pair<uint32_t, int32_t>>{{0, 30}, {2, 20}},
+        "early stop shifted the next block's head row or anchor");
+  lists.edges.clear();
   pick.reject = 4;
   const auto again = provider.advance({}, {}, req, pick);
   check(lists.trace == std::vector<uint32_t>{3, 2, 6, 7}, "proposal-only context submission");
+  check(lists.edges == std::vector<std::pair<uint32_t, int32_t>>{{0, 30}, {1, 45}, {2, 20}},
+        "selector did not follow the picked predecessor");
   check(!lists.plan.nrows && !lists.copies && again[0].tokens == std::vector<int32_t>{45} &&
         again[0].stop == ProposalStop::probability, "proposal-only or probability stop");
 

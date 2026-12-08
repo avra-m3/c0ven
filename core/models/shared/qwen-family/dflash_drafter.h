@@ -45,6 +45,8 @@ class DflashPasses {
  public:
   virtual ~DflashPasses() = default;
   virtual void df_start(uint32_t slot, uint32_t first) = 0;
+  // Condition and reorder one unary row in place. head_row counts mask rows in the last pass, without anchors.
+  virtual void df_condition(uint32_t /*head_row*/, int32_t /*predecessor*/, std::vector<Candidate> & /*row*/) const {}
   virtual DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                     std::span<const DfBlock> blocks) = 0;
 };

@@ -183,6 +183,11 @@ beside the model. For drafting, put `config.json` and `model.safetensors` from
 Its [target IDs](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/blob/cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7/config.json#L53-L61)
 select the [following layer](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen3_vl.py#L1666-L1674)'s
 [mixed attention input](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen4_exp.py#L1968-L1984).
+The three BF16 `candidate_selector` tensors stay in host RAM: `hidden_projection.weight` has shape
+`[256, 2048]`; `predecessor_codebook` and `successor_codebook` each have shape `[vocab, 256]`.
+The loader requires `selector_rank: 256` and `selector_top_k: 16`. The CPU
+[scores the next draft token](adr/0087-qwen4-dflash-selector.md) from the cards' top 16 logits.
+
 For raw MTP, [fetch the Qwen4 head](#the-mtp-layer). Its router has 256 experts and a 2,048-value embedding;
 the Flash-Next head cannot be used. The engine does not load a prediction block
 embedded in the decoder or a standalone MTP GGUF. Without separate draft weights it uses the decoder alone.
