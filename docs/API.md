@@ -44,6 +44,26 @@ The response's `output` holds `reasoning`, `message` and `function_call` items i
 Streaming emits typed Responses events with a monotonic `sequence_number`. A token limit ends with `response.incomplete`,
 and an engine error with `error` and `response.failed`. Cut-off tool calls are not emitted as `function_call` items.
 
+### Codex CLI
+
+By default, Codex CLI 0.174.0 sends a `namespace` tool for its sub-agents and a `web_search` tool, so every request
+gets a 400 response. Two settings in `~/.codex/config.toml` turn both off. The first must come before any table:
+
+```toml
+model_provider = "c0ven"
+web_search = "disabled"
+
+[agents]
+enabled = false
+
+[model_providers.c0ven]
+name = "c0ven"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+```
+
+`[features] multi_agent = false` also turns off the sub-agent tools, but Codex warns that it is deprecated.
+
 ## Reasoning effort
 
 On both APIs, a top-level `reasoning_effort` of `off` or `none` disables thinking.
