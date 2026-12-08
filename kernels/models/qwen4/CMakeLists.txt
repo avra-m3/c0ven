@@ -14,3 +14,4 @@ engine_add_kernel_module(qwen4_35b_vision SOURCE kernels/models/qwen4/vision.cl 
 engine_add_kernel_module(qwen4_35b_vision_attn SOURCE kernels/models/qwen4/vision_attn.cl
                          SOURCE_HPG kernels/models/qwen4/vision_attn_hpg.cl
                          OPTIONS -cl-intel-256-GRF-per-thread ${qwen4_sizes})
+engine_add_kernel_module(qwen4_35b_kv4 SOURCE kernels/models/qwen4/kv4.cl OPTIONS ${qwen4_sizes})

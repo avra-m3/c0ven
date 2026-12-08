@@ -135,6 +135,11 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   auto t0 = std::chrono::steady_clock::now();
   if (gguf_.get_string("general.architecture") != "qwen4exp") throw std::runtime_error("not a qwen4exp model");
   shape_ = read_shape(gguf_.metadata(), gguf_.tensors());
+  if (const char *fmt = std::getenv("ENGINE_QWEN4_KV")) {
+    shape_.rotated_kv = std::strcmp(fmt, "q4") == 0;
+    if (!shape_.rotated_kv && std::strcmp(fmt, "q8") != 0)
+      throw std::runtime_error("ENGINE_QWEN4_KV must be q8 or q4");
+  }
   image_shape_ = image_shape_of(gguf_.metadata());
   if (const auto bad = shape_mismatches(shape_, gguf_.tensors()); !bad.empty()) {
     std::string why = bad[0];
@@ -192,6 +197,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
       throw std::runtime_error("kv_resident must leave more than " +
                                std::to_string(run_claims * KV_PAGE_CELLS / opt_.slots) + " cells a slot resident");
   }
+  if (shape_.rotated_kv && kv_res_) throw std::runtime_error("rotated Qwen4 KV requires a resident page pool");
   // Sharing moves experts in and out of the cache, so it needs the swaps, and a cache the engine sizes.
   share_ = opt_.share_kv && opt_.adapt_swaps && opt_.experts_per_layer < 0;
   if (share_) blk_ = rt_->vm_block(0);
@@ -839,6 +845,10 @@ void Model::load_card(Card &card) {
       // section 4).
       const uint64_t cells = (uint64_t)kv_pages_ * KV_PAGE_CELLS, own = (uint64_t)kv_pages_ / C;
       const uint64_t page_bytes = (uint64_t)KV_PAGE_CELLS * card.nkv * shape_.kv_head_bytes();
+      if (shape_.rotated_kv) {
+        L.kv4_stride = (uint64_t)KV4_ENTRIES * card.nkv * KV4_ENTRY;
+        L.kv4_ring = upload<uint8_t>(card, nullptr, opt_.slots * L.kv4_stride);
+      }
       if (kv_res_) {
         // Streamed (ADR-0008 item 3): kc and vc hold a ring of up to kv_res_ pages, backed as the ring grows where the
         // pool shares the cards' memory (kv_share.cpp), from a part that holds the claims of a step of STEP_MAX_RUN
@@ -1362,9 +1372,15 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       bf16mv(Ly.idx_w, shape_.idx_h * shape_.idx_d + shape_.idx_d, shape_.embd, card.xbf16, card.idxq);
       L.together(false);
       L.together(true);
-      L.launch(q4("attn_prep"), {card.Q, card.Kt, card.Vt, Ly.qn, Ly.kn, card.nq, card.nkv, Ly.kc, Ly.vc, card.ptab,
-                                 npp_, plan, rope_, Ly.khost, Ly.vhost, Ly.where, yarn_fs_, yarn_low_, yarn_high_},
-               card.nq + card.nkv, W, 1, shape_.att_key);
+      if (shape_.rotated_kv)
+        L.launch(kernel(c, "qwen4_35b_kv4", "kv4_prep"),
+                 {card.Q, card.Kt, card.Vt, Ly.qn, Ly.kn, card.nq, card.nkv, Ly.kc, Ly.vc, card.ptab,
+                  npp_, plan, nullptr, rope_, nullptr, 0u, yarn_fs_, yarn_low_, yarn_high_},
+                 card.nq + card.nkv, W, 1, shape_.att_key);
+      else
+        L.launch(q4("attn_prep"), {card.Q, card.Kt, card.Vt, Ly.qn, Ly.kn, card.nq, card.nkv, Ly.kc, Ly.vc, card.ptab,
+                                   npp_, plan, rope_, Ly.khost, Ly.vhost, Ly.where, yarn_fs_, yarn_low_, yarn_high_},
+                 card.nq + card.nkv, W, 1, shape_.att_key);
       // The indexer, split by position: each card scores its own blocks and sends its best; both merge the same.
       L.launch(q4("idx_prep"),
                {card.idxq, Ly.iqn, Ly.raw, card.ptab, npp_, plan, rope_, c, C, yarn_fs_, yarn_low_, yarn_high_},
@@ -1392,10 +1408,18 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
         L.launch(q4("kvs_gather"), {Ly.khost, Ly.vhost, Ly.kc, Ly.vc, card.nkv, Ly.kst, Ly.miss, kvs_max_miss(shape_)},
                  1024, 1, 1, 64);
       }
-      L.launch(q4("attn_split"), {card.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, card.cells, card.ncells,
-                                  plan, card.att, Ly.where}, card.nkv, W, shape_.att_splits(), shape_.att_key);
-      L.launch(q4("attn_merge"), {card.Q, card.nq, card.ncells, plan, card.att, card.o, card.oa8}, card.nq, W, 1,
-               shape_.att_key);
+      if (shape_.rotated_kv) {
+        L.launch(kernel(c, "qwen4_35b_kv4", "kv4_attend"),
+                 {card.Q, card.Kt, card.Vt, Ly.kc, Ly.vc, Ly.kv4_ring, card.ptab, npp_, card.nq, card.nkv,
+                  card.cells, card.ncells, plan, nullptr, card.o, card.oa8, nullptr}, card.nq, W, 1, shape_.att_key);
+        L.launch(kernel(c, "qwen4_35b_kv4", "kv4_publish"), {card.Kt, card.Vt, Ly.kv4_ring, card.nkv, plan,
+                 nullptr, card.ptab, npp_, Ly.kc, Ly.vc}, card.nkv, W, 1, shape_.att_key);
+      } else {
+        L.launch(q4("attn_split"), {card.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, card.cells, card.ncells,
+                                    plan, card.att, Ly.where}, card.nkv, W, shape_.att_splits(), shape_.att_key);
+        L.launch(q4("attn_merge"), {card.Q, card.nq, card.ncells, plan, card.att, card.o, card.oa8}, card.nq, W, 1,
+                 shape_.att_key);
+      }
       out_product(Ly.o, p1, l);
     }
     exchange(peer ? card.xp : ex1_ + l * ex_layer, l, 0, card.inj[0] + shape_.hc_lr, Ly.hc_norm[1]);
@@ -1571,7 +1595,10 @@ void Model::reset_slot(uint32_t slot) {
   const uint32_t zero = 0;
   for (auto &card : cards_) {
     for (auto &L : card->layers) {
-      if (L.attn) continue;
+      if (L.attn) {
+        if (L.kv4_ring) card->up->fill(L.kv4_ring + slot * L.kv4_stride, &zero, 4, L.kv4_stride);
+        continue;
+      }
       card->up->fill(L.conv_state + slot * L.conv_stride, &zero, 4, L.conv_stride * 4);
       card->up->fill(L.S + slot * L.S_stride, &zero, 4, L.S_stride * 4);
     }

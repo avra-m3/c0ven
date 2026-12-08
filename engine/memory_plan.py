@@ -458,6 +458,7 @@ def working_file(cache: Path, model: Path, o: PlanOptions, more: str) -> Path:
             version,
             f"cards={o.cards} vram={o.usable_vram} card_vram={o.card_vram} groups={os.environ.get('ENGINE_GROUPS', '')}"
             f" slots={o.slots} context={o.context} kv_tokens={o.kv_tokens} prefix_pages={o.cached_prefix_pages}",
+            f"qwen4_kv={os.environ.get('ENGINE_QWEN4_KV', 'q8')}",
             more,
         )
     )

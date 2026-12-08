@@ -177,7 +177,9 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // Neither set_pages nor copy_cells waits for a window's commit, which reads no KV.
   uint32_t kv_pages() const override { return kv_pages_; }
   uint32_t pages_per_slot() const override { return npp_; }
-  uint64_t checkpoint_layout() const override { return qwen_family::checkpoint_layout_of(groups_); }
+  uint64_t checkpoint_layout() const override {
+    return qwen_family::checkpoint_layout_of(groups_) ^ (shape_.rotated_kv ? 0x4b5634523031ull : 0);
+  }
   uint32_t page_classes() const override { return page_classes_; }
   void set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) override;
   void copy_cells(uint32_t from, uint32_t to, uint32_t cells) override;

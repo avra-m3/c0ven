@@ -1,6 +1,7 @@
 """Qwen4-35B-A3B setup for the engine and the memory planner."""
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -39,6 +40,9 @@ def open_config(
     """Plan for the Qwen4 GGUF, or the committed 35B table if model is None. A draft directory supplies its shapes;
     without one the plan has no drafter. `table_cache` caches GGUF headers. Raise ValueError for an unsupported MTP
     router or PlanError if the plan does not fit or the DFlash width does not match."""
+    fmt = os.environ.get("ENGINE_QWEN4_KV", "q8")
+    if fmt not in {"q4", "q8"}:
+        raise PlanError("ENGINE_QWEN4_KV must be q8 or q4")
     table = table_of(model, table_cache)
     options = replace(options, cards=min(2, options.cards), draft=draft is not None)
     width = table.field(f"{table.architecture}.embedding_length")
@@ -56,7 +60,14 @@ def open_config(
     # The native prompt needs a full 64-token tile; the indexer addresses context in four-token blocks.
     memory = replace(
         model_memory(
-            table, options.cards, shapes, split_of, _WORKING, widths=(options.cards,), replicate_ple_history=True
+            table,
+            options.cards,
+            shapes,
+            split_of,
+            _WORKING,
+            widths=(options.cards,),
+            replicate_ple_history=True,
+            rotated_kv=fmt == "q4",
         ),
         min_context=64,
         context_multiple=4,
@@ -65,6 +76,9 @@ def open_config(
         draft_kv_host=0,  # MTP and DFlash keep their draft KV on the cards.
     )
     mp = plan(memory, options)
+    if fmt == "q4":
+        # Zero selects the complete resident pool, including pages held by cached prefixes.
+        mp = replace(mp, kv_resident_cells=0)
     return open_from_plan(
         table,
         options,

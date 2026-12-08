@@ -38,7 +38,8 @@ struct Shape {
   bool attn(uint32_t l) const { return (l + 1) % attn_interval == 0; }  // else a Gated DeltaNet layer
   uint32_t attn_layers() const { return layers / attn_interval; }
   uint32_t hc_dim() const { return hc * embd; }
-  uint32_t kv_head_bytes() const { return att_key / 32 * Q8_BLOCK; }  // one head of one cell in the 8-bit KV cache
+  bool rotated_kv = false;
+  uint32_t kv_head_bytes() const { return rotated_kv ? KV4_HEAD : att_key / 32 * Q8_BLOCK; }
   uint32_t idx_key_bytes() const { return idx_d / 32 * Q8_BLOCK; }  // one indexer key of one cell, the same way
   uint32_t idx_cells() const { return idx_topk + idx_block - 1; }  // the most cells a row attends to
   uint32_t idx_blocks() const { return idx_topk / idx_block; }  // the whole blocks those cells hold

@@ -105,3 +105,6 @@ set_tests_properties(api_test qwen4_api_test PROPERTIES LABELS gpu SKIP_RETURN_C
 set_tests_properties(batch_test pack_test mtp_provider_gpu_test qwen4_mtp_provider_gpu_test dflash_provider_gpu_test
   qwen4_dflash_provider_gpu_test dflash_test qwen4_dflash_test kl_test qwen4_kl_test encoder_test qwen4_encoder_test
   api_test qwen4_api_test PROPERTIES FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+
+engine_test(qwen4_kv4_test GPU SOURCES qwen4_kv4_test.cpp)
+add_test(NAME qwen4_kv4_reference_test COMMAND qwen4_kv4_test --host)

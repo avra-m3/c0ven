@@ -103,6 +103,22 @@ SHARED_ASSERT(sizeof(SlotRope) == 32, "SlotRope layout");
 #define KV_HEAD_BYTES ((Q_ATT_D / 32) * Q8_BLOCK)
 #define IDX_KEY_BYTES ((Q_IDX_D / 32) * Q8_BLOCK)
 
+// Rotated KV: a stamp word, then eight blocks with an FP16 scale and sixteen nibble pairs.
+// A fixed-state overlay record holds a position and both stamp words followed by FP16 K and V.
+#define KV4_BLOCK 18
+#define KV4_HEAD (4 + 8 * KV4_BLOCK)
+#define KV4_SINK 4u
+#define KV4_RECENT 128u
+#define KV4_SPAN (KV4_RECENT + STEP_MAX_ROWS)
+#define KV4_ENTRIES (KV4_SINK + KV4_SPAN)
+#define KV4_ENTRY (12 + 2 * 256 * 2)
+SHARED_FN u64 kv4_ring_cell(u32 slot, u32 pos) {
+  return (u64)slot * KV4_ENTRIES + (pos < KV4_SINK ? pos : KV4_SINK + pos % KV4_SPAN);
+}
+SHARED_FN u32 kv4_precise(u32 query, u32 pos) {
+  return pos <= query && (pos < KV4_SINK || query - pos < KV4_RECENT);
+}
+
 // The KV cache in pages (docs/DESIGN.md, section 4). A page is 4 cells, one indexer block. Each attention layer of a
 // card has one pool of pages; cell 4p + j of the pool is cell j of page p, with K and V for the card's KV heads. A
 // slot's row of the page table maps its logical page i (cells 4i .. 4i + 3) to a page of the pool, the same id on

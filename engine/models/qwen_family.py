@@ -375,12 +375,14 @@ def model_memory(
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
     replicate_ple_history: bool = False,
+    rotated_kv: bool = False,
 ) -> ModelMemory:
     """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and
-    checkpoints a full PLE history. Raise ValueError for an unsupported card count."""
+    checkpoints a full PLE history. `rotated_kv` selects the Qwen4 resident four-bit pool and FP16 overlay.
+    Raise ValueError for an unsupported card count."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
     expert_total = table.bytes_of(Category.EXPERTS)
@@ -388,17 +390,21 @@ def model_memory(
     kinds = table.layer_kinds()
     attention = kinds.count(LayerKind.ATTENTION)
     kv_values, key_values = _widths(table)
-    kv_cell = attention * _q8(kv_values)
+    # Qwen4 KV4: a stamp word and eight 18-byte blocks per head. Its fixed-state entry holds
+    # a position, two stamp words and FP16 K/V (core/models/qwen4/layout.h).
+    kv_cell = attention * (kv_values // 256 * 148 if rotated_kv else _q8(kv_values))
+    overlay = attention * (kv_values // 512) * 148 * 1036 if rotated_kv else 0
     indexer_cell = attention * _q8(key_values)
     # The prompt path's fp16 K and V for each context token (prompt.cpp, `P.kh`, `P.vh`). Per pool token: each
     # attention layer's pooled indexer key in f32, one for each page (model.cpp, `L.pooled`), and one fp16 copy of
     # those keys split in two halves (prompt.cpp, `P.ikh`, `P.ikl`).
-    fp16_kv = FP16 * kv_values
+    fp16_kv = 0 if rotated_kv else FP16 * kv_values
     pooled_key = F32 * key_values // PAGE_CELLS
     split_key = 2 * FP16 * key_values // PAGE_CELLS
     gdn_state = deltanet_state_bytes(table)
     ple_state = ple_history_bytes(table)
     checkpoint_bytes = kinds.count(LayerKind.DELTANET) * gdn_state + (cards if replicate_ple_history else 1) * ple_state
+    checkpoint_bytes += overlay
     draft_kv = numbers.DRAFT_WINDOW * _q8(draft_kv_cell(shapes, kv_values))
 
     widths_use = tuple(widths) if widths else parse_group_widths(os.environ.get("ENGINE_GROUPS", ""), cards)
@@ -416,6 +422,9 @@ def model_memory(
             rows = min(PROMPT_CHUNK, o.context // 64 * 64)
             by_context = (rows + fp16_kv) * o.context // cards
             by_pool = (attention * pooled_key + split_key) * pool // cards
+            if rotated_kv:
+                actual = -(-pool // (cards * PAGE_CELLS)) * cards * PAGE_CELLS
+                by_pool += kv_cell * (actual - o.slots * o.context) // cards
             drafter = o.slots * (kv_per_slot(shapes, o.context, cards) if o.draft else 0)
             return (
                 by_context
@@ -439,8 +448,8 @@ def model_memory(
             indexer_cell_per_card=indexer_cell // cards,
             state_per_card=checkpoint_bytes // cards,
             draft_kv_per_card=draft_kv // cards,
-            resident_cells=numbers.RESIDENT_CELLS,
-            kv_cell_host=kv_cell,
+            resident_cells=numbers.MAX_YARN_SCALE * table.context_length if rotated_kv else numbers.RESIDENT_CELLS,
+            kv_cell_host=0 if rotated_kv else kv_cell,
             draft_kv_host=draft_kv,
             checkpoint_bytes=checkpoint_bytes,
             max_context=numbers.MAX_YARN_SCALE * table.context_length,

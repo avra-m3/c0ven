@@ -103,6 +103,8 @@ struct Model::Layer {
   // The KV cache's pool of pages (layout.h): K and V of every page; the indexer's raw and pooled keys of this card's
   // pages only, at local page p / C.
   uint8_t *kc = nullptr, *vc = nullptr, *raw = nullptr;
+  uint8_t *kv4_ring = nullptr;
+  uint64_t kv4_stride = 0;  // overlay bytes per slot
   float *pooled = nullptr;
   // Streamed (Options::kv_resident, layer.cl's kvs_claim): kc and vc hold a ring of up to kv_res_ resident pages,
   // kst[4] its size now; khost and vhost in host memory hold every page; where, spage, ref, mark, kst and miss are

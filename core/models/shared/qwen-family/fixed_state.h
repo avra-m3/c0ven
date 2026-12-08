@@ -11,7 +11,12 @@ template <class Card, class F>
 void for_regions(Card &card, uint32_t slot, F &&f) {
   for (uint32_t l = card.l0; l < card.l1; l++) {
     auto &L = card.layers[l];
-    if (L.attn) continue;
+    if (L.attn) {
+      if constexpr (requires { L.kv4_ring; }) {
+        if (L.kv4_ring) f(L.kv4_ring + slot * L.kv4_stride, L.kv4_stride);
+      }
+      continue;
+    }
     f(reinterpret_cast<uint8_t *>(L.conv_state + slot * L.conv_stride), L.conv_stride * 4);
     f(reinterpret_cast<uint8_t *>(L.S + slot * L.S_stride), L.S_stride * 4);
   }

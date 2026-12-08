@@ -124,18 +124,20 @@ void Model::load_prompt(Card &card) {
   P.cand = u32(T * shape_.idx_cand());
   if (ncards_ == 1 || p2p_) P.cand_peer = u32(T * shape_.idx_cand());
   P.merged = f32(T * 2 * (shape_.idx_blocks() + 1));
-  P.kh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
-  P.vh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
-  P.apart = f32((uint64_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN * card.nq * shape_.att_splits() * (shape_.att_key + 2));
-  P.hp = card.nkv * shape_.att_slots();
-  P.qt = u16(T * shape_.att_key * P.hp);
+  if (!shape_.rotated_kv) {
+    P.kh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
+    P.vh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
+    P.apart = f32((uint64_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN * card.nq * shape_.att_splits() * (shape_.att_key + 2));
+    P.hp = card.nkv * shape_.att_slots();
+    P.qt = u16(T * shape_.att_key * P.hp);
+  }
   // The pooled keys split for p_idx_score_xmx (p_idx_ksplit).
   P.ikh = u16((uint64_t)kv_pages_ / ncards_ * shape_.idx_d);
   P.ikl = u16((uint64_t)kv_pages_ / ncards_ * shape_.idx_d);
   P.iqh = u16(T * shape_.idx_d * shape_.idx_h);  // and the queries (p_idx_qsplit)
   P.iql = u16(T * shape_.idx_d * shape_.idx_h);
   if (kv_res_) P.kvst = dev((uint64_t)2 * T * card.nkv * shape_.kv_head_bytes());  // p_attn_prep's staging, K then V
-  card.up->fill(P.qt, &zero16, 2, T * shape_.att_key * P.hp * 2);
+  if (P.qt) card.up->fill(P.qt, &zero16, 2, T * shape_.att_key * P.hp * 2);
   P.rl = f32(T * (shape_.experts + 1));
   P.ids = reinterpret_cast<int32_t *>(u32(T * shape_.used));
   P.w = f32(T * shape_.used);
@@ -593,11 +595,17 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       dense(Ly.v, P.x16, shape_.embd, P.V, card.nkv * shape_.att_key, false);
       gemm(true, Ly.idx_w, (shape_.idx_h + 1) * shape_.idx_d, shape_.embd, P.xb, shape_.embd, P.iq,
            (shape_.idx_h + 1) * shape_.idx_d, false, 0, one);
-      L.launch(q4("p_attn_prep"), {P.Q, P.K, P.V, Ly.qn, Ly.kn, card.nq, card.nkv, Ly.kc, Ly.vc, card.ptab, npp_,
-                                   runs_p, ppos_, pstride, P.qt, P.hp, kv_res_ ? P.kvst : nullptr,
-                                   kv_res_ ? P.kvst + (uint64_t)T * card.nkv * shape_.kv_head_bytes() : nullptr,
-                                   Ly.where, yarn_fs_, yarn_low_, yarn_high_},
-               card.nq + card.nkv, T, 1, shape_.att_key);
+      if (shape_.rotated_kv)
+        L.launch(kernel(c, "qwen4_35b_kv4", "kv4_prep"),
+                 {P.Q, P.K, P.V, Ly.qn, Ly.kn, card.nq, card.nkv, Ly.kc, Ly.vc, card.ptab, npp_, nullptr,
+                  runs_p, nullptr, ppos_, pstride, yarn_fs_, yarn_low_, yarn_high_},
+                 card.nq + card.nkv, T, 1, shape_.att_key);
+      else
+        L.launch(q4("p_attn_prep"), {P.Q, P.K, P.V, Ly.qn, Ly.kn, card.nq, card.nkv, Ly.kc, Ly.vc, card.ptab, npp_,
+                                     runs_p, ppos_, pstride, P.qt, P.hp, kv_res_ ? P.kvst : nullptr,
+                                     kv_res_ ? P.kvst + (uint64_t)T * card.nkv * shape_.kv_head_bytes() : nullptr,
+                                     Ly.where, yarn_fs_, yarn_low_, yarn_high_},
+                 card.nq + card.nkv, T, 1, shape_.att_key);
       if (kv_res_)
         L.launch(q4("p_kv_flush"), {P.kvst, P.kvst + (uint64_t)T * card.nkv * shape_.kv_head_bytes(), Ly.khost,
                                     Ly.vhost, card.ptab, npp_, card.nkv, runs_p}, (T + 15) / 16, 1, 1, 256);
@@ -627,22 +635,30 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       }
       L.launch(q4("p_idx_merge"),
                {c0, c1, runs_p, P.merged, P.blocks, P.bscores, P.cells, P.ncells}, T, 1, 1, 1024);
-      // The short runs attend from the 8-bit cache, all in one launch.
-      L.launch(kernel(c, attn_module, "p_attn_rows"),
-               {P.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, P.cells, P.ncells, runs_p, P.apart, Ly.khost,
-                Ly.vhost},
-               card.nkv,
-               runs * PROMPT_SHORT_RUN, shape_.att_splits(), shape_.att_key);
-      L.launch(kernel(c, attn_module, "p_attn_rows_merge"), {P.Q, card.nq, P.ncells, runs_p, P.apart, P.o16},
-               card.nq, runs * PROMPT_SHORT_RUN, 1, shape_.att_key);
-      // kh and vh hold one sequence: each long run converts its own, then attends.
-      const uint32_t xmx_rows = kAttXmxSubGroups / (P.hp / 8);
-      for (uint32_t r = 0; r < runs; r++) {
-        L.launch(q4("p_kv16"), {Ly.kc, Ly.vc, card.ptab, npp_, card.nkv, run(r), P.kh, P.vh, Ly.khost, Ly.vhost},
-                 (2 * card.nkv * shape_.att_key / 32 + 63) / 64, kKv16Groups, 1, 64);
-        L.launch(kernel(c, attn_module, "p_attn_xmx"),
-                 {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
-                 (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
+      if (shape_.rotated_kv) {
+        L.launch(kernel(c, "qwen4_35b_kv4", "kv4_attend"), {P.Q, P.K, P.V, Ly.kc, Ly.vc, Ly.kv4_ring,
+                 card.ptab, npp_, card.nq, card.nkv, P.cells, P.ncells, nullptr, runs_p, nullptr, nullptr, P.o16},
+                 card.nq, T, 1, shape_.att_key);
+        L.launch(kernel(c, "qwen4_35b_kv4", "kv4_publish"), {P.K, P.V, Ly.kv4_ring, card.nkv, nullptr,
+                 runs_p, card.ptab, npp_, Ly.kc, Ly.vc}, card.nkv, T, 1, shape_.att_key);
+      } else {
+        // The short runs attend from the 8-bit cache, all in one launch.
+        L.launch(kernel(c, attn_module, "p_attn_rows"),
+                 {P.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, P.cells, P.ncells, runs_p, P.apart, Ly.khost,
+                  Ly.vhost},
+                 card.nkv,
+                 runs * PROMPT_SHORT_RUN, shape_.att_splits(), shape_.att_key);
+        L.launch(kernel(c, attn_module, "p_attn_rows_merge"), {P.Q, card.nq, P.ncells, runs_p, P.apart, P.o16},
+                 card.nq, runs * PROMPT_SHORT_RUN, 1, shape_.att_key);
+        // kh and vh hold one sequence: each long run converts its own, then attends.
+        const uint32_t xmx_rows = kAttXmxSubGroups / (P.hp / 8);
+        for (uint32_t r = 0; r < runs; r++) {
+          L.launch(q4("p_kv16"), {Ly.kc, Ly.vc, card.ptab, npp_, card.nkv, run(r), P.kh, P.vh, Ly.khost, Ly.vhost},
+                   (2 * card.nkv * shape_.att_key / 32 + 63) / 64, kKv16Groups, 1, 64);
+          L.launch(kernel(c, attn_module, "p_attn_xmx"),
+                   {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
+                   (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
+        }
       }
       dense(Ly.o, P.o16, nqo, P.part, shape_.embd, true, peer_part(0), sent(0));
     }

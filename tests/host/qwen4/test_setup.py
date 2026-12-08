@@ -150,3 +150,24 @@ def test_qwen4_plan_sizes_the_raw_mtp_head(tmp_path: Path, cards: int):
     assert cfg.draft_dir == str(mtp)
     packed_matrix = 2048 * (512 // cards) // 32 * 18
     assert plan.draft_per_card == 256 * (2048 * 2 + 3 * packed_matrix + 4) + 3 * 512 * 2048 * 2 // cards
+
+
+@pytest.mark.parametrize("cards", [1, 2])
+def test_rotated_kv_accounts_for_the_pool_and_rollback_ring(monkeypatch: pytest.MonkeyPatch, cards: int):
+    o = plan_options(cards=cards, slots=1, context=32_768, checkpoints=2)
+    _, base = setup.open_config(None, o)
+    monkeypatch.setenv("ENGINE_QWEN4_KV", "q4")
+    cfg, packed = setup.open_config(None, o)
+    assert cfg.kv_resident_cells == packed.streamed_kv_bytes == 0
+    assert packed.checkpoint_bytes - base.checkpoint_bytes == 2 * 10 * 2 * 148 * 1036
+    assert packed.working_per_card == base.working_per_card - o.context * 2048 // cards
+    assert (
+        base.reserve_per_card - packed.reserve_per_card
+        == (10 * 4 * (272 - 148) * o.context - 10 * 2 * 148 * 1036) // cards
+    )
+
+
+def test_rotated_kv_rejects_an_unknown_storage_format(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ENGINE_QWEN4_KV", "4")
+    with pytest.raises(PlanError, match="ENGINE_QWEN4_KV"):
+        setup.open_config(None, plan_options())
