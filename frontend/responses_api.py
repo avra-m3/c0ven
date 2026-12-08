@@ -115,7 +115,7 @@ def _append_system(out: list[JSONObject], text: str) -> None:
     if not out:
         out.append({"role": "system", "content": text})
     elif out[0]["role"] == "system":
-        out[0]["content"] = _join_text(str(out[0]["content"]), text, "\n\n")
+        out[0]["content"] = _join_text(out[0]["content"], text, "\n\n")
     else:
         out.insert(0, {"role": "system", "content": text})
 

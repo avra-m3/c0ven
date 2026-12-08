@@ -18,7 +18,7 @@ from frontend.app import create_app
 from frontend.generate import End, Finish
 from frontend.model import Model
 from frontend.output import THINK_END, Content, ToolCallStart
-from frontend.template import ChatTemplate
+from frontend.template import ChatTemplate, TextParts
 from tests.helpers import LEVEL_TEMPLATE, FakeEngine
 from tests.host.test_frontend_api import CALL, sse
 
@@ -100,6 +100,20 @@ def test_responses_merges_and_hoists_system_messages(client: TestClient, engine:
     responses(client, input=[{"role": "user", "content": "Hi"}, {"role": "system", "content": "Later."}])
     prompt = tokenizer.decode(engine.prompts[1], skip_special_tokens=False)
     assert prompt.startswith("<|im_start|>system\nLater.<|im_end|>\n<|im_start|>user\nHi")
+
+
+def test_responses_system_merge_keeps_text_blocks(model: Model):
+    def developer(*texts: str) -> dict[str, object]:
+        return {"role": "developer", "content": [{"type": "input_text", "text": t} for t in texts]}
+
+    body = {
+        "instructions": "INSTR",
+        "input": [developer("D1a", "D1b"), developer("D2"), {"role": "user", "content": "Hi"}],
+    }
+    request = responses_api.parse(body, model.defaults, model.template.efforts)[0]
+    system = request.conversation.messages[0]["content"]
+    assert isinstance(system, TextParts)
+    assert system.parts == ("INSTR", "\n\n", "D1a", "D1b", "\n\n", "D2")
 
 
 @pytest.mark.parametrize(
