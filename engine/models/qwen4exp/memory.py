@@ -11,9 +11,9 @@ from engine.models.qwen_family import deltanet_state_bytes, ple_history_bytes
 
 __all__ = ["deltanet_state_bytes", "model_memory", "ple_history_bytes"]
 
-WORKING_BY_CARDS = {1: 1_342_177_280, 2: 1_889_785_610}
-"""*Estimate*: what the core holds on each card with no context and no KV pool, past its reserve, by the number of
-cards, from the fit in MEASUREMENTS.md. The two are measured, not computed: no rule from one to the other held."""
+WORKING_BY_CARDS = {1: 1_679_810_560, 2: 1_386_120_970}
+"""*Estimate*: fixed working bytes per card past its reserve and native weights, by card count
+(docs/measurements/MEASUREMENTS.md#2026-12-06-qwen-weight-fit)."""
 
 
 def model_memory(
