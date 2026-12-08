@@ -112,6 +112,18 @@ def settings_from(body: JSONObject, defaults: protocol.Settings) -> protocol.Set
     return settings(defaults, values)
 
 
+def tool_arguments(value: object, what: str) -> JSONObject:
+    """Parse tool-call arguments from a JSON string or dict."""
+    if value is None:
+        return {}
+    if isinstance(value, str):
+        try:
+            value = json.loads(value) if value.strip() else {}
+        except json.JSONDecodeError:
+            raise BadRequest(f"{what}: arguments are not JSON") from None
+    return obj(value, "arguments")
+
+
 def _messages(raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[JSONObject]:
     out: list[JSONObject] = []
     for i, m in enumerate(raw):
@@ -132,14 +144,11 @@ def _messages(raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[
                 for j, c in enumerate(array(m.get("tool_calls") or [], f"{what}.tool_calls")):
                     c = obj(c, f"{what}.tool_calls[{j}]")
                     fn = obj(c.get("function"), f"{what}.tool_calls[{j}].function")
-                    arguments: object = fn.get("arguments", {})
-                    if isinstance(arguments, str):
-                        try:
-                            arguments = json.loads(arguments) if arguments.strip() else {}
-                        except json.JSONDecodeError:
-                            raise BadRequest(f"{what}.tool_calls[{j}]: arguments are not JSON") from None
                     call: JSONObject = {
-                        "function": {"name": str(fn.get("name")), "arguments": obj(arguments, "arguments")}
+                        "function": {
+                            "name": str(fn.get("name")),
+                            "arguments": tool_arguments(fn.get("arguments"), f"{what}.tool_calls[{j}]"),
+                        }
                     }
                     if isinstance(c.get("id"), str):
                         call["id"] = c["id"]
@@ -188,7 +197,9 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
             effort = efforts.nearest(asked)
     fmt = body.get("response_format")
     if isinstance(fmt, dict) and cast(JSONObject, fmt).get("type") in ("json_object", "json_schema"):
-        messages = _with_json_instruction(messages, cast(JSONObject, fmt))
+        json_schema = cast(JSONObject, fmt).get("json_schema")
+        schema = cast(JSONObject, json_schema).get("schema") if isinstance(json_schema, dict) else None
+        messages = with_json_instruction(messages, schema)
     conversation = Conversation(
         messages,
         tools or None,
@@ -211,13 +222,12 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     return request, bool(body.get("stream"))
 
 
-def _with_json_instruction(messages: list[JSONObject], fmt: JSONObject) -> list[JSONObject]:
+def with_json_instruction(messages: list[JSONObject], schema: object = None) -> list[JSONObject]:
     """JSON output is prompted, then checked (as Strata's server does): the instruction goes in the system
     message."""
     instruction = JSON_INSTRUCTION
-    schema = fmt.get("json_schema")
-    if isinstance(schema, dict) and "schema" in schema:
-        instruction += " It must follow this JSON schema: " + json.dumps(cast(JSONObject, schema)["schema"])
+    if schema is not None:
+        instruction += " It must follow this JSON schema: " + json.dumps(schema)
     if messages[0]["role"] == "system":
         content = messages[0]["content"]
         if isinstance(content, TextParts):
@@ -232,6 +242,15 @@ def _with_json_instruction(messages: list[JSONObject], fmt: JSONObject) -> list[
         first = {**messages[0], "content": content}
         return [first, *messages[1:]]
     return [{"role": "system", "content": instruction}, *messages]
+
+
+def check_json_output(content: str, end: End) -> None:
+    """Validate that a completed response's text is valid JSON."""
+    if end.finish in (Finish.STOP, Finish.STOP_STRING):
+        try:
+            json.loads(content)
+        except json.JSONDecodeError:
+            raise BadRequest("the model's output is not valid JSON") from None
 
 
 def wants_json(body: JSONObject) -> bool:
@@ -266,11 +285,8 @@ def response(result: Result, model: str, check_json: bool) -> JSONObject:
     end = result.end
     assert end is not None
     content = "".join(result.content)
-    if check_json and end.finish in (Finish.STOP, Finish.STOP_STRING):
-        try:
-            json.loads(content)
-        except json.JSONDecodeError:
-            raise BadRequest("the model's output is not valid JSON") from None
+    if check_json:
+        check_json_output(content, end)
     message: JSONObject = {"role": "assistant", "content": content or None}
     if result.reasoning:
         message["reasoning_content"] = "".join(result.reasoning)
