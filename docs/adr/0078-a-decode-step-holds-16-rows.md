@@ -2,6 +2,7 @@
 
 **Status:** draft, 2026-11-10; not accepted. Supersedes the window size in
 [ADR-0050](0050-dflash-2-drafts.md) ("a step's window holds up to 8 rows") for steps of several slots.
+Item 2 is superseded for a lone Qwen4 DFlash request by [ADR-0089](0089-qwen4-chained-dflash.md).
 **Revisit when:** three requests writing at once, this change against the commit before it in alternating order,
 give no more tokens a second in total, or the same-tokens check differs.
 

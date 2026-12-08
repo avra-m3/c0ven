@@ -409,8 +409,27 @@ struct engine_ctx {
     confirmed.push_back({seq, row0, n, successor});
   }
 
+  // A chain borrows the unused second half of the verify window only while no other request is live.
+  uint32_t run_limit(uint32_t s) const {
+    if (draft_max >= STEP_MAX_RUN)
+      for (uint32_t i = 0; i < slots.size(); i++)
+        if (i != s && slots[i].used && !slots[i].done) return STEP_MAX_RUN - 1;
+    return draft_max;
+  }
+
   void request_draft(DraftSequence seq, uint32_t most, std::vector<int32_t> hist) {
     const Slot &sl = slots[seq.slot];
+    most = std::min(most, run_limit(seq.slot));
+    if (most >= STEP_MAX_RUN) {
+      const uint32_t end = std::min(info.max_ctx, mapped_cells(seq.slot));
+      const uint32_t room = end > sl.fed ? end - sl.fed - 1 : 0;
+      most = std::max<uint32_t>(STEP_MAX_RUN - 1, std::min(most, room));
+      if (most >= STEP_MAX_RUN) {
+        std::array<StepIn, STEP_MAX_ROWS> probe{};
+        for (uint32_t i = 0; i <= most; i++) probe[i] = {seq.slot, sl.fed + i};
+        if (!model->step_fits(probe.data(), 1 + most)) most = STEP_MAX_RUN - 1;
+      }
+    }
     requests.push_back({seq, sl.fed, sl.next, most});
     sampling.push_back({sl.settings, std::move(hist)});
   }
@@ -816,8 +835,9 @@ struct engine_ctx {
         // (docs/adr/0041-drafts-from-the-slots-own-tokens.md).
         std::vector<int32_t> look =
             sl.lookup.drafts(sl.tokens, rows[0].token, STEP_MAX_RUN - 1, [this](int32_t t) { return media(t); });
+        const uint32_t width = std::max<uint32_t>(STEP_MAX_RUN, 1 + run_limit(who[0]));
         const uint32_t take = engine::choose_drafts(sl.odds, (uint32_t)sl.drafts.size(), draft_max,
-                                                    (uint32_t)look.size(), STEP_MAX_RUN, window_times);
+                                                    (uint32_t)look.size(), width, window_times);
         sl.lookup_round = take > 0;
         if (take) look.resize(take), sl.set_drafts(std::move(look), take, sl.draft_stop);
       }
@@ -912,10 +932,15 @@ struct engine_ctx {
              const std::vector<int32_t> &drafts) {
     const uint32_t s = row0.slot, p = row0.pos;
     uint32_t k = (uint32_t)std::min<size_t>(drafts.size(), info.max_ctx - 1 - p);
-    k = std::min<uint32_t>(k, STEP_MAX_RUN - 1);
     k = std::min(k, mapped_cells(s) - 1 - p);  // decode checked p under the same lock
+    const uint32_t room = k;
+    k = std::min<uint32_t>(k, std::max<uint32_t>(STEP_MAX_RUN - 1, run_limit(s)));
     std::vector<StepIn> rows{row0};
     for (uint32_t j = 0; j < k; j++) rows.push_back(row_after(rows.back(), drafts[j]));
+    if (rows.size() > STEP_MAX_RUN && !model->step_fits(rows.data(), (uint32_t)rows.size())) {
+      rows.resize(STEP_MAX_RUN);
+      k = STEP_MAX_RUN - 1;
+    }
     const uint64_t t0 = now_ns();
     const auto settings = slots[s].settings;
     auto hist = penalty_window(slots[s].tokens, settings);
@@ -940,7 +965,7 @@ struct engine_ctx {
       Slot &sl = slots[s];
       if (!current(seq)) return;
       count_round(rows.size(), t1 - t0, ss);
-      count_run(sl, sl.lookup_round, k, a, drafts.size());
+      count_run(sl, sl.lookup_round, k, a, drafts.size(), k < room);
       if (sl.lookup_round)
         sl.odds.lookup_round(a, k);
       else if (k)
@@ -1388,7 +1413,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->info.page_classes = e->model->page_classes();
     e->info.checkpoint_layout = e->model->checkpoint_layout();
     if (e->drafter)
-      e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_RUN - 1,
+      e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_ROWS - 1,
                                                    e->drafter->max_tokens()})
                                        : e->drafter->default_tokens();
     if (config->draft_min_p > 0) e->draft_min_p = config->draft_min_p;

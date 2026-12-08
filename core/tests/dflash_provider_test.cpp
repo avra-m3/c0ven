@@ -165,6 +165,18 @@ int main() {
   const auto last = provider.advance({}, {}, edge, pick);
   check(lists.blocks[0].n == 4 && last[0].tokens == std::vector<int32_t>{15} &&
         last[0].stop == ProposalStop::unavailable, "shortened the noncausal block near the context limit");
+  DflashDrafter chained(lists, 3, 32, 1024, layers, DfFeature::attention_input, true);
+  for (auto [first, reject, want, passes] : {std::array<uint32_t, 4>{0, 5, 4, 1}, {0, 11, 10, 2},
+                                             {22, UINT32_MAX, 8, 2}, {24, UINT32_MAX, 6, 1}}) {
+    chained.reset(a, first);
+    const DraftRequest one[] = {{a, first, 10, 14}};
+    const auto before = lists.calls;
+    pick.reject = reject;
+    auto proposal = chained.advance({}, {}, one, pick)[0];
+    check(proposal.tokens.size() == want && lists.calls - before == passes, "wrong chain boundary");
+    check(proposal.stop == (reject == UINT32_MAX ? ProposalStop::unavailable : ProposalStop::probability),
+          "lost stop reason at a block boundary");
+  }
   lists.short_result = true;
   try {
     provider.advance({}, {}, edge, pick);

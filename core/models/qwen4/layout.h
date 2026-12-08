@@ -48,6 +48,7 @@
 #define DF_RING 2112                  // K and V cells per slot: the window and a pass's rows past it
 #define DF_ROPE_BASE 10000000.0f
 #define DF_EPS 1e-6f
+SHARED_ASSERT(DF_RING >= DF_WINDOW + 2 * (STEP_MAX_RUN - 1), "speculative blocks cannot evict confirmed context");
 #ifdef __OPENCL_C_VERSION__
 #if Q_EMBD != DF_EMBD
 #error "dflash.cl mixes the main model's embedding with the drafter's hidden size"

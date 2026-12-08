@@ -14,7 +14,7 @@ using Row = test::DraftToken;
 using test::run_plan;
 using Run = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // slot, position, original row, count
 
-enum class Graph { mtp, dflash };
+enum class Graph { mtp, dflash, chained };
 Graph graph;
 
 struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::DflashPasses {
@@ -23,10 +23,12 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
       provider = std::make_unique<qwen_family::MtpDrafter>(*this, opt.slots, opt.max_ctx, info().vocab);
     else
       provider = std::make_unique<qwen_family::DflashDrafter>(*this, opt.slots, opt.max_ctx, info().vocab,
-                                                          std::span<const uint32_t>{});
+                                                          std::span<const uint32_t>{}, qwen_family::DfFeature::layer_mean,
+                                                          graph == Graph::chained);
   }
   std::unique_ptr<Drafter> provider;
-  bool fixed_drafts = false, lookup_prompt = false;
+  bool fixed_drafts = false, lookup_prompt = false, wide = true;
+  std::vector<qwen_family::DfBlock> chain;
   Drafter *drafter() override { return provider.get(); }
   std::vector<std::vector<int32_t>> guesses;
   std::vector<Logits> target;
@@ -34,7 +36,7 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
   std::vector<Run> commits;
   std::vector<uint32_t> sources;
 
-  bool step_fits(const StepIn *, uint32_t n) const override { return n <= STEP_MAX_RUN; }
+  bool step_fits(const StepIn *, uint32_t n) const override { return n <= (graph == Graph::chained && wide ? STEP_MAX_ROWS : STEP_MAX_RUN); }
 
   std::vector<Logits> step(const StepIn *rows, uint32_t n, bool window, StepInput) override {
     inputs.clear();
@@ -86,6 +88,11 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
   void df_start(uint32_t, uint32_t) override {}
   qwen_family::DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                        std::span<const qwen_family::DfBlock> blocks) override {
+    if (runs.empty() && graph == Graph::chained) {
+      EXPECT(blocks.size() == 1 && blocks[0].token == 11 && view.rows.empty(), "wrong second block");
+      chain.push_back(blocks[0]);
+      return {std::vector<Logits>(blocks[0].n - 1, {{11, 1}})};
+    }
     sources.clear();
     successors.clear();
     for (const auto &run : runs)
@@ -123,7 +130,7 @@ engine_ctx *open(uint32_t slots) {
   engine_config c{};
   c.model_path = "fake";
   c.slots = slots;
-  c.draft_max = 3;
+  c.draft_max = graph == Graph::chained ? 0u : 3u;
   c.max_ctx = 64;
   engine_ctx *e = nullptr;
   EXPECT(open_engine(&c, nullptr, &e, open_round_model) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
@@ -220,6 +227,38 @@ void unequal_budgets() {
   engine_close(e);
 }
 
+// Four mapped pages fit one anchor and both proposals. Rejecting inside either block must commit
+// exactly the target prefix; a small resident ring or a second live request must shorten the window.
+void chained_window(uint32_t reject, uint32_t capacity, bool wide, bool join) {
+  engine_ctx *e = open(join ? 2 : 1);
+  model->fixed_drafts = true;
+
+  engine_settings settings{};
+  settings.max_tokens = 48;
+  const int32_t prompt = 6;
+  EXPECT(engine_admit(e, 0, &settings, &prompt, 1) == ENGINE_OK, "chained admit");
+  run_plan(e, {0}, capacity);
+  const uint32_t initial = capacity >= 4;
+  EXPECT(model->chain.size() == initial, "drafted beyond the mapped pages");
+  if (initial) EXPECT(model->chain[0].pos == 8 && model->chain[0].n == 8, "wrong chain anchor or width");
+  model->wide = wide;
+  if (join) EXPECT(engine_admit(e, 1, &settings, &prompt, 1) == ENGINE_OK, "second admit");
+  const uint32_t n = std::min<uint32_t>(wide && !join ? 15 : 8, capacity * KV_PAGE_CELLS - 1);
+  model->target.assign(n, {{11, 1}});
+  if (reject < n) model->target[reject] = {{10, 1}};
+  const auto tokens = run_plan(e, {0});
+  const uint32_t keep = std::min(n, reject + 1);
+  EXPECT(model->inputs.size() == n && tokens.size() == keep, "wrong target width or accepted prefix");
+  EXPECT((model->commits == std::vector<Run>{{0, 1, 0, keep}}), "chained commit");
+  EXPECT(model->sources.size() == keep && model->sources.back() == keep - 1, "caught up a rejected target row");
+  EXPECT(std::get<2>(tokens.back()) == (reject < n ? 10 : 11), "replacement or bonus token");
+  const uint32_t room = capacity * KV_PAGE_CELLS - (1 + keep);
+  EXPECT(model->chain.size() == initial + (!join && wide && room > 8), "chained beyond the next window");
+  const auto st = stats(e);
+  EXPECT(st.layer_drafts == n - 1 && st.layer_accepted == keep - 1, "full-width counters");
+  engine_close(e);
+}
+
 void lookup_wins() {
   engine_ctx *e = open(1);
   model->fixed_drafts = model->lookup_prompt = true;
@@ -252,5 +291,10 @@ int main() {
     unequal_budgets();
     lookup_wins();
   }
+  graph = Graph::chained;
+  for (uint32_t reject : {2u, 9u, 15u}) chained_window(reject, 4, true, false);
+  chained_window(15, 4, false, false);
+  chained_window(15, 2, true, false);
+  chained_window(15, 4, true, true);
   std::puts("draft_round_test: ok");
 }

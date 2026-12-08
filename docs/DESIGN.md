@@ -619,9 +619,10 @@ the next step starts ([ADR-0027](adr/0027-the-c-abi-as-the-core-was-optimised.md
 
 When the decoding slots all write, a step is a draft round
 ([ADR-0029](adr/0029-the-engine-process-drafts-and-swaps.md)). For each slot, the token sampled last and its drafts run
-as one window, and the windows of all slots run in one step. The slots share the step's 16 rows, and one slot's window holds at most 8
+as one window, and the windows of all slots run in one step. The slots share the step's 16 rows, and each slot normally takes at most 8
 ([ADR-0078](adr/0078-a-decode-step-holds-16-rows.md)): a lone slot takes up to
-7 drafts with DFlash 2 and 3 with the MTP layer. Several slots make the same number each: the one that gives the
+7 drafts per DFlash 2 block or 3 with the MTP layer. A lone Qwen4 request may chain two DFlash 2 blocks
+in [one verification window](adr/0089-qwen4-chained-dflash.md). Several slots make the same number each: the one that gives the
 most tokens a millisecond in a step of 8 rows, or in one of 16 when that gives more in total and the slowest slot no fewer, from
 each slot's acceptance and share of drafts made at each place of its drafts and the measured times of rounds of several slots
 ([ADR-0079](adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md), `core/api/lookup.h`). Each
@@ -652,8 +653,7 @@ layers 5, 15, 25, 35 and 45. [Qwen4's drafter](MODEL_FILES.md#qwen4-35b-a3b) rea
 input of the block after each configured layer. Each decode step and prompt chunk keeps the selected rows.
 A pass first adds the last step's rows to each slot's context: their hidden states become each layer's keys and values, in a ring of the slot's last 2,112
 positions. Then each drafting slot's block, its token sampled last followed by mask tokens, attends to the ring and to
-itself, and the main model's head gives the candidates of each row after the block's first: one pass gives all of a
-slot's drafts. After a prompt the context is the prompt's last 8 rows (`core/models/qwen4exp/dflash.cpp`,
+itself, and the main model's head gives the candidates of each row after the block's first: one pass gives the block's drafts. After a prompt the context is the prompt's last 8 rows (`core/models/qwen4exp/dflash.cpp`,
 [ADR-0050](adr/0050-dflash-2-drafts.md)).
 
 The MTP layer is split across the cards as an attention layer is. A split prompt shares only the last

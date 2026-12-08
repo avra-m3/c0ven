@@ -66,7 +66,9 @@ std::vector<Proposal> DflashDrafter::propose(TargetRows target, std::span<const 
       continue;
     }
     if (r.anchor_pos + 1 >= max_ctx_) continue;
-    const uint32_t n = 1 + r.max_tokens;
+    if (r.max_tokens >= STEP_MAX_RUN && requests.size() != 1)
+      throw std::invalid_argument("only a lone DFlash request may chain blocks");
+    const uint32_t n = 1 + std::min<uint32_t>(r.max_tokens, STEP_MAX_RUN - 1);
     if (n > STEP_MAX_ROWS - rows) throw std::invalid_argument("DFlash blocks exceed the recorded pass");
     rows += n;
     blocks[nb] = {r.sequence.slot, r.anchor_pos, r.anchor, n};
@@ -79,17 +81,30 @@ std::vector<Proposal> DflashDrafter::propose(TargetRows target, std::span<const 
     const uint32_t i = request[b];
     const auto &r = requests[i];
     auto &p = result[i];
-    if (candidates[b].size() != r.max_tokens) throw std::runtime_error("wrong number of DFlash candidate rows");
-    for (uint32_t k = 0; k < r.max_tokens; k++) {
-      const uint64_t pos = (uint64_t)r.anchor_pos + 1 + k;
-      // Mask rows attend to one another. Keep the requested block width even at the context limit.
-      if ((k && pos + 1 >= max_ctx_) || candidates[b][k].empty()) break;
-      const int32_t id = sampler.pick(i, (uint32_t)pos, candidates[b][k]);
-      if (id == kNoToken) {
-        p.stop = ProposalStop::probability;
-        break;
+    auto sample = [&](const auto &choices, uint32_t count) {
+      if (choices.size() != count) throw std::runtime_error("wrong number of DFlash candidate rows");
+      for (const auto &row : choices) {
+        const uint64_t pos = (uint64_t)r.anchor_pos + 1 + p.tokens.size();
+        if ((!p.tokens.empty() && pos + 1 >= max_ctx_) || row.empty()) return;
+        const int32_t id = sampler.pick(i, (uint32_t)pos, row);
+        if (id == kNoToken) {
+          p.stop = ProposalStop::probability;
+          return;
+        }
+        if (id < 0 || (uint32_t)id >= vocab()) throw std::runtime_error("DFlash pick outside the vocabulary");
+        p.tokens.push_back(id);
       }
-      p.tokens.push_back(id);
+    };
+    const uint32_t first = blocks[b].n - 1;
+    sample(candidates[b], first);
+    if (r.max_tokens > first && p.tokens.size() == first && (uint64_t)r.anchor_pos + first + 2 < max_ctx_) {
+      // The last pick becomes the second anchor. Only the first block's speculative K/V precede it;
+      // the next confirmed target run replaces those cells before another proposal reads them.
+      const uint32_t rest = r.max_tokens - first;
+      const DfBlock next{r.sequence.slot, r.anchor_pos + first, p.tokens.back(), 1 + rest};
+      const auto more = passes_.df_pass_rows({}, {}, std::span(&next, 1));
+      if (more.size() != 1) throw std::runtime_error("wrong number of chained DFlash blocks");
+      sample(more[0], rest);
     }
     if (p.tokens.size() == r.max_tokens) p.stop = ProposalStop::budget;
   }

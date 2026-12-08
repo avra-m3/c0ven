@@ -8,8 +8,8 @@
 
 // The rows of a decode step, of all its sequences together.
 #define STEP_MAX_ROWS 16
-// The rows of one sequence in a step: its token and up to 7 drafts. DFlash 2's block, and a writer's run in a prompt
-// chunk (PROMPT_SHORT_RUN), hold this many.
+// Rows per DFlash block, prompt tail, or sequence in a shared verify step. A lone Qwen4 verify step can
+// combine two DFlash blocks and uses STEP_MAX_ROWS for its upper bound.
 #define STEP_MAX_RUN 8
 #if STEP_MAX_RUN > STEP_MAX_ROWS
 #error "a sequence's rows are some of a step's"
