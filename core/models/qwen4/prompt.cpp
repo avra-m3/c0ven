@@ -1,8 +1,5 @@
-// The prompt path: a chunk of up to prompt_chunk tokens, in runs of consecutive tokens of up to PROMPT_MAX_RUNS
-// sequences, in one pass on both cards (docs/DEVELOPING.md, "How a prompt chunk runs"). Each card records lists per
-// chunk size (the powers of two from 64, and prompt_chunk) at load, one for a run and one for several; the kernels
-// read the plans (PromptPlan) in host memory, so a list serves every chunk up to its size. The kernels that follow a
-// sequence run once for all the runs, but for p_kv16 and the long runs' attention, once a run. The cards exchange fp16 partial sums twice per layer (ADR-0030).
+// The Qwen4 prompt path (docs/DEVELOPING.md, "How a prompt chunk runs"). Recorded lists read PromptPlan from
+// host memory. Both cards exchange fp16 partial sums twice per layer (ADR-0030).
 #include <immintrin.h>
 #include <sys/resource.h>
 
@@ -31,9 +28,6 @@ uint32_t bucket(uint32_t n, uint32_t tmax) {
   while (b < n && b < tmax) b *= 2;
   return std::min(b, tmax);
 }
-
-// p_kv16's groups along the positions, each taking every kKv16Groups-th one.
-constexpr uint32_t kKv16Groups = 4096;
 
 // The most tiles the experts' assignments can take: every expert's last tile may be partial.
 uint32_t max_tiles(uint32_t T, uint32_t used, uint32_t experts) {
@@ -124,8 +118,6 @@ void Model::load_prompt(Card &card) {
   P.cand = u32(T * shape_.idx_cand());
   if (ncards_ == 1 || p2p_) P.cand_peer = u32(T * shape_.idx_cand());
   P.merged = f32(T * 2 * (shape_.idx_blocks() + 1));
-  P.kh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
-  P.vh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
   P.apart = f32((uint64_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN * card.nq * shape_.att_splits() * (shape_.att_key + 2));
   P.hp = card.nkv * shape_.att_slots();
   P.qt = u16(T * shape_.att_key * P.hp);
@@ -440,8 +432,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   auto q4 = [&](const char *name) { return kernel(c, prompt_module_, name); };
   const std::string attn_module = shape_.module("attn");
   const PromptPlan *pp = pplan_;
-  // The runs' plans and positions, for the kernels that follow a sequence: each runs once for all of them, by row or
-  // with a group a run (z, `runs` of them); p_kv16 and the long runs' attention once a run, as kh and vh hold one.
+  // A long run has its own attention grid; the other kernels take all runs in one grid.
   auto run = [&](uint32_t r) { return pplan_ + 1 + r; };
   auto *runs_p = run(0);
   const uint32_t pstride = ppos_run();
@@ -635,14 +626,13 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                runs * PROMPT_SHORT_RUN, shape_.att_splits(), shape_.att_key);
       L.launch(kernel(c, attn_module, "p_attn_rows_merge"), {P.Q, card.nq, P.ncells, runs_p, P.apart, P.o16},
                card.nq, runs * PROMPT_SHORT_RUN, 1, shape_.att_key);
-      // kh and vh hold one sequence: each long run converts its own, then attends.
+      // A streamed layer's full page table addresses its host copy, not its smaller resident cache.
+      const auto *keys = Ly.khost ? Ly.khost : Ly.kc, *values = Ly.vhost ? Ly.vhost : Ly.vc;
       const uint32_t xmx_rows = kAttXmxSubGroups / (P.hp / 8);
       for (uint32_t r = 0; r < runs; r++) {
-        L.launch(q4("p_kv16"), {Ly.kc, Ly.vc, card.ptab, npp_, card.nkv, run(r), P.kh, P.vh, Ly.khost, Ly.vhost},
-                 (2 * card.nkv * shape_.att_key / 32 + 63) / 64, kKv16Groups, 1, 64);
         L.launch(kernel(c, attn_module, "p_attn_xmx"),
-                 {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
-                 (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
+                 {P.qt, P.Q, keys, values, card.ptab, npp_, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16},
+                 1, (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
       }
       dense(Ly.o, P.o16, nqo, P.part, shape_.embd, true, peer_part(0), sent(0));
     }

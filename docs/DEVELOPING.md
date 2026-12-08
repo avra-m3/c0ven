@@ -174,7 +174,8 @@ consecutive tokens of up to four sequences (`Model::prompt_runs`):
   sequence (the convolutions, the DeltaNet recurrence, attention and its indexer, the PLE history, the rows the head
   reads) also run once for all the runs: each work-group finds its run from its row, or takes the run of its group
   index. The fp16 copy of a sequence's K and V (`p_kv16`) and the attention that reads it run once per run, as the
-  copy's buffer holds one sequence.
+  copy's buffer holds one sequence. On Qwen4-35B-A3B, long-run attention reads its selected Q8_0 cache cells through
+  the run's page table and converts them to fp16 inside the XMX kernel. It needs no full-context fp16 buffers.
 - A run of up to 8 rows (`PROMPT_SHORT_RUN`) attends as the decode step does, from the 8-bit cache over the cells the
   indexer chose (`p_attn_rows`), with no fp16 copy. The core adds writing slots' next tokens to a chunk with runs to
   spare, as runs of one row ([ADR-0053](adr/0053-writers-rows-ride-in-a-prompt-chunk.md)): they get a token from the

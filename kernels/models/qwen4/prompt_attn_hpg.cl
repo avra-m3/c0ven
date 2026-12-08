@@ -9,10 +9,12 @@
 #error "Q_ATT_SLOTS holds a KV head's query heads in whole groups of 8"
 #endif
 
-REQD_XMX_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *Q, __global const half *kh,
-                                     __global const half *vh, uint nq, uint hp, uint nkv,
-                                     __global const uint *cells_all, __global const uint *ncells,
+REQD_XMX_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *Q, __global const uchar *kc,
+                                     __global const uchar *vc, __global const uint *pt, uint npp, uint nq, uint hp,
+                                     uint nkv, __global const uint *cells_all, __global const uint *ncells,
                                      __global const PromptPlan *pp, __global half *o16) {
+  __local half vtiles[256 / XMX_LANES][16 * V_TILE_STRIDE];
+  __local half *tile = vtiles[get_sub_group_id()];
   __local float pair_ml[16][2][2][8];
   __local float pair_o[16][4][8][8];
   if (pp->n <= PROMPT_SHORT_RUN) return;
@@ -46,17 +48,21 @@ REQD_XMX_SG __kernel void p_attn_xmx(__global const half *qt, __global const flo
     }
 
     for (uint i0 = 16 * half_id; i0 < n; i0 += 32) {
-      uint cell[2];
+      __global const uchar *vrow[2];
       bool valid[2];
       float8 sc[2];
       for (uint u = 0; u < 2; u++) {
         valid[u] = i0 + 8 * u + lane < n;
-        cell[u] = cells[valid[u] ? i0 + 8 * u + lane : i0];
-        __global const uint *krow = (__global const uint *)(kh + ((ulong)cell[u] * nkv + c) * Q_ATT_D);
+        const uint pos = cells[valid[u] ? i0 + 8 * u + lane : i0];
+        const ulong off = (kv_cell(kv_page(pt, npp, pp->slot, pos), pos) * nkv + c) * KV_HEAD_BYTES;
+        __global const uchar *krow = kc + off;
+        vrow[u] = vc + off;
         float8 s0 = (float8)0.0f, s1 = (float8)0.0f;
         __attribute__((opencl_unroll_hint)) for (uint k = 0; k < Q_ATT_D / 16; k += 2) {
-          s0 = xmx_dpas_f16(qa[k], as_int8(vload8(0, krow + 8 * k)), s0);
-          s1 = xmx_dpas_f16(qa[k + 1], as_int8(vload8(0, krow + 8 * k + 8)), s1);
+          __global const uchar *blk = krow + (k / 2) * Q8_BLOCK;
+          const float scale = vload_half(0, (__global const half *)blk);
+          s0 = xmx_dpas_f16(qa[k], as_int8(attn_half16(blk, 0, scale)), s0);
+          s1 = xmx_dpas_f16(qa[k + 1], as_int8(attn_half16(blk, 1, scale)), s1);
         }
         sc[u] = valid[u] ? s0 + s1 : (float8)(-INFINITY);
       }
@@ -81,29 +87,12 @@ REQD_XMX_SG __kernel void p_attn_xmx(__global const half *qt, __global const flo
       const ushort8 p0 = lane < 4 ? a0 : b0, p1 = lane < 4 ? a1 : b1;
       const int8 P = as_int8(convert_uint8(p0) | (convert_uint8(p1) << 16));
 
-      uint ck[16];
-      for (uint k = 0; k < 16; k++) ck[k] = i0 + k < n ? cells[i0 + k] : cells[i0];
-
-      __attribute__((opencl_unroll_hint)) for (uint qd = 0; qd < 4; qd++) {
-        ushort r[16][8];
-        __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 16; k++) {
-          const ushort8 v = intel_sub_group_block_read_us8((__global const ushort *)(vh + ((ulong)ck[k] * nkv + c) * Q_ATT_D) +
-                                                           64 * qd);
-          r[k][0] = v.s0;
-          r[k][1] = v.s1;
-          r[k][2] = v.s2;
-          r[k][3] = v.s3;
-          r[k][4] = v.s4;
-          r[k][5] = v.s5;
-          r[k][6] = v.s6;
-          r[k][7] = v.s7;
-        }
-        __attribute__((opencl_unroll_hint)) for (uint j = 0; j < 8; j++) {
-          uint pr[8];
-          __attribute__((opencl_unroll_hint)) for (uint q2 = 0; q2 < 8; q2++)
-            pr[q2] = (uint)r[2 * q2][j] | ((uint)r[2 * q2 + 1][j] << 16);
-          o[8 * qd + j] = xmx_dpas_f16(P, as_int8(vload8(0, pr)), o[8 * qd + j]);
-        }
+      for (uint b = 0; b < Q_ATT_D / 32; b++) {
+        for (uint u = 0; u < 2; u++) attn_v_block(tile, 8 * u + lane, vrow[u] + b * Q8_BLOCK);
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+        for (uint j = 0; j < 4; j++)
+          o[4 * b + j] = xmx_dpas_f16(P, attn_v_column(tile, 8 * j + lane), o[4 * b + j]);
+        sub_group_barrier(CLK_LOCAL_MEM_FENCE);
       }
     }
     for (uint x = 1; x < 8; x *= 2) lrow += intel_sub_group_shuffle_xor(lrow, x);

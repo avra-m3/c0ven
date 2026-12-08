@@ -249,7 +249,6 @@ struct Model::PromptCard {
   uint32_t *blocks = nullptr, *cells = nullptr, *ncells = nullptr;
   uint32_t *cand = nullptr, *cand_peer = nullptr;  // the indexer's candidates: this card's, and the other card's
   float *merged = nullptr;
-  uint16_t *kh = nullptr, *vh = nullptr;  // the layer's K and V as fp16, every position
   uint16_t *iqh = nullptr, *iql = nullptr;  // the chunk's indexer queries as two fp16 terms (p_idx_qsplit)
   uint16_t *ikh = nullptr, *ikl = nullptr;  // the pooled keys as two fp16 terms, at their local page (p_idx_ksplit)
   uint8_t *kvst = nullptr;  // streamed: p_attn_prep's new K then V cells, [row][nkv] (p_kv_flush)

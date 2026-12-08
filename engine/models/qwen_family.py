@@ -375,12 +375,14 @@ def model_memory(
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
     replicate_ple_history: bool = False,
+    prompt_kv_copy: bool = True,
 ) -> ModelMemory:
     """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and
-    checkpoints a full PLE history. Raise ValueError for an unsupported card count."""
+    checkpoints a full PLE history. With `prompt_kv_copy`, long prompt runs need a full-context fp16 copy of the KV
+    cache. Raise ValueError for an unsupported card count."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
     expert_total = table.bytes_of(Category.EXPERTS)
@@ -390,10 +392,10 @@ def model_memory(
     kv_values, key_values = _widths(table)
     kv_cell = attention * _q8(kv_values)
     indexer_cell = attention * _q8(key_values)
-    # The prompt path's fp16 K and V for each context token (prompt.cpp, `P.kh`, `P.vh`). Per pool token: each
+    # Qwen4Exp's prompt path copies K and V to fp16 (prompt.cpp, `P.kh`, `P.vh`). Per pool token: each
     # attention layer's pooled indexer key in f32, one for each page (model.cpp, `L.pooled`), and one fp16 copy of
     # those keys split in two halves (prompt.cpp, `P.ikh`, `P.ikl`).
-    fp16_kv = FP16 * kv_values
+    fp16_kv = FP16 * kv_values if prompt_kv_copy else 0
     pooled_key = F32 * key_values // PAGE_CELLS
     split_key = 2 * FP16 * key_values // PAGE_CELLS
     gdn_state = deltanet_state_bytes(table)

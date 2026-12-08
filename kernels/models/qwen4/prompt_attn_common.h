@@ -9,6 +9,26 @@
 
 #include "math.h"
 
+// A Q8_0 block is an fp16 scale and 32 signed bytes. Round each scaled value to fp16 before DPAS.
+static inline half16 attn_half16(__global const uchar *block, uint i, float scale) {
+  return convert_half16(scale * convert_float16(vload16(i, (__global const char *)(block + 2))));
+}
+
+// Each sub-group owns one 16-cell tile. Lanes load contiguous dimensions, then read a column across
+// the cells for the V operand. The extra column pair offsets adjacent cells in local memory.
+#define V_TILE_STRIDE 34
+static inline void attn_v_block(__local half *tile, uint row, __global const uchar *block) {
+  const float scale = vload_half(0, (__global const half *)block);
+  vstore16(attn_half16(block, 0, scale), 0, tile + row * V_TILE_STRIDE);
+  vstore16(attn_half16(block, 1, scale), 1, tile + row * V_TILE_STRIDE);
+}
+
+static inline int8 attn_v_column(__local const half *tile, uint d) {
+  ushort16 v;
+  for (uint k = 0; k < 16; k++) v[k] = as_ushort(tile[k * V_TILE_STRIDE + d]);
+  return as_int8(v);
+}
+
 // A short run's rows (at most PROMPT_SHORT_RUN: a decode row and its drafts) attend as the decode step's attn_split
 // and attn_merge (layer.cl) do: over the cells p_idx_merge chose, read from the 8-bit cache through the page table,
 // with no fp16 copy of the sequence. p_attn_rows: work-group (KV head c, row y, split s) takes cells

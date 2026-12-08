@@ -1,4 +1,4 @@
-// Level 3 (docs/TESTING.md): the prompt path's attention kernel, p_attn_xmx (kernels/models/qwen4exp/prompt_attn.cl),
+// Level 3 (docs/TESTING.md): sparse prompt attention for Qwen4 and Qwen4Exp
 // against attention in double precision over the same fp16 inputs and the same cells. Rows past 2,051 positions
 // attend to the indexer's choice: here 512 random blocks, one of them partial, and the tail, laid out as p_idx_merge
 // lays them out. One case's keys grow along the positions, so that the online softmax's maximum rises many times.
@@ -16,6 +16,30 @@
 #include "ze/library.h"
 
 using namespace engine;
+
+// Pack Q8_0 by physical page. The reference keeps the rounded values in logical order.
+static std::vector<uint8_t> paged_q8(std::vector<uint16_t> &h, uint32_t ctx, uint32_t nkv, const uint32_t *pt) {
+  const uint32_t pages = (ctx + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
+  std::vector<uint8_t> bytes((size_t)pages * KV_PAGE_CELLS * nkv * KV_HEAD_BYTES);
+  for (uint32_t pos = 0; pos < ctx; pos++)
+    for (uint32_t head = 0; head < nkv; head++)
+      for (uint32_t b = 0; b < Q_ATT_D / 32; b++) {
+        auto *v = h.data() + ((size_t)pos * nkv + head) * Q_ATT_D + b * 32;
+        const size_t row = kv_cell(pt[pos / KV_PAGE_CELLS], pos) * nkv + head;
+        uint8_t *block = bytes.data() + row * KV_HEAD_BYTES + b * Q8_BLOCK;
+        float mx = 0.0f;
+        for (uint32_t i = 0; i < 32; i++) mx = std::max(mx, std::fabs(ggml_fp16_to_fp32(v[i])));
+        const uint16_t scale = ggml_fp32_to_fp16(mx / 127);
+        const float d = ggml_fp16_to_fp32(scale);
+        std::memcpy(block, &scale, sizeof(scale));
+        for (uint32_t i = 0; i < 32; i++) {
+          const int8_t q = d ? (int8_t)std::clamp(std::lround(ggml_fp16_to_fp32(v[i]) / d), -127L, 127L) : 0;
+          block[2 + i] = (uint8_t)q;
+          v[i] = ggml_fp32_to_fp16(d * q);
+        }
+      }
+  return bytes;
+}
 
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
@@ -35,11 +59,13 @@ int main() {
   };
   for (Case cs : {Case{0, false, 2}, Case{1500, false, 2}, Case{2100, false, 2}, Case{4000, false, 2},
                   Case{20000, false, 2}, Case{1000, true, 2}, Case{20000, true, 2}, Case{2100, false, 1},
-                  Case{20000, true, 1}, Case{2100, false, 1, 16u}, Case{0, false, 2, 16u}}) {
+                  Case{20000, true, 1}, Case{2101, false, 1, 16u}, Case{0, false, 2, 16u},
+                  Case{4003, true, 2, 16u}}) {
     const uint32_t pos0 = cs.pos0, ctx = pos0 + n;
     const uint32_t gqa = cs.heads / Q_ATT_KV, slots = ((gqa + 7) / 8) * 8;
     const uint32_t nq = cs.heads / cs.cards, nkv = Q_ATT_KV / cs.cards, hp = nkv * slots;
-    const char *module = cs.heads == 16u ? "qwen4_35b_attn" : "qwen4exp_attn";
+    const bool paged = cs.heads == 16u;
+    const char *module = paged ? "qwen4_35b_attn" : "qwen4exp_attn";
     // K and V for every position, the queries (scaled by 1/16 as the kernel takes them) and the gates.
     std::vector<uint16_t> kh((size_t)(ctx + 1) * nkv * Q_ATT_D), vh((size_t)(ctx + 1) * nkv * Q_ATT_D),
         q16((size_t)n * nq * Q_ATT_D), qt((size_t)n * Q_ATT_D * hp, 0);
@@ -83,6 +109,15 @@ int main() {
       for (uint32_t k = 0; k < tail; k++) c[at++] = 4 * nb + k;
       ncells[t] = at;
     }
+    const uint32_t npp = (ctx + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
+    std::vector<uint32_t> pt(2 * npp, 0);
+    std::vector<uint8_t> kc, vc;
+    if (paged) {
+      for (uint32_t i = 0; i < npp; i++) pt[npp + i] = i;
+      std::shuffle(pt.begin() + npp, pt.end(), rng);
+      kc = paged_q8(kh, ctx, nkv, pt.data() + npp);
+      vc = paged_q8(vh, ctx, nkv, pt.data() + npp);
+    }
     // The reference.
     std::vector<double> ref((size_t)n * nq * Q_ATT_D);
     for (uint32_t t = 0; t < n; t++)
@@ -112,16 +147,27 @@ int main() {
       L.copy(p, src, bytes);
       return p;
     };
-    void *dkh = dev(kh.data(), kh.size() * 2), *dvh = dev(vh.data(), vh.size() * 2), *dqt = dev(qt.data(), qt.size() * 2),
+    auto cache = [&](const std::vector<uint8_t> &q8, const std::vector<uint16_t> &h) -> void * {
+      if (!paged) return dev(h.data(), h.size() * 2);
+      if (!cs.rising) return dev(q8.data(), q8.size());
+      void *p = rt.alloc_host(q8.size());  // streamed layers read the host's physical pages directly
+      std::memcpy(p, q8.data(), q8.size());
+      return p;
+    };
+    void *dk = cache(kc, kh), *dv = cache(vc, vh), *dpt = paged ? dev(pt.data(), pt.size() * 4) : nullptr;
+    void *dqt = dev(qt.data(), qt.size() * 2),
          *dQ = dev(Q.data(), Q.size() * 4), *dcells = dev(cells.data(), cells.size() * 4), *dn = dev(ncells.data(), n * 4);
     auto *pp = static_cast<PromptPlan *>(rt.alloc_host(sizeof(PromptPlan)));
-    *pp = {n, pos0, 0, 0};
+    *pp = {n, pos0, paged ? 1u : 0u, 0};
     auto *o16 = static_cast<uint16_t *>(rt.alloc_host((size_t)n * nq * Q_ATT_D * 2));
     std::fill(o16, o16 + (size_t)n * nq * Q_ATT_D, 0x7e00);
     L.synchronize();
     const uint32_t rows = 16 / (hp / 8);  // 16 sub-groups a work-group, as prompt.cpp launches it
-    L.launch(lib.get(card, module, "p_attn_xmx"), {dqt, dQ, dkh, dvh, nq, hp, nkv, dcells, dn, pp, o16}, 1,
-             (n + rows - 1) / rows, 1, 16 * 16);
+    const auto kernel = lib.get(card, module, "p_attn_xmx");
+    if (paged)
+      L.launch(kernel, {dqt, dQ, dk, dv, dpt, npp, nq, hp, nkv, dcells, dn, pp, o16}, 1, (n + rows - 1) / rows, 1, 256);
+    else
+      L.launch(kernel, {dqt, dQ, dk, dv, nq, hp, nkv, dcells, dn, pp, o16}, 1, (n + rows - 1) / rows, 1, 256);
     L.synchronize();
     double maxerr = 0, maxref = 0;
     for (size_t i = 0; i < ref.size(); i++) {
@@ -134,7 +180,8 @@ int main() {
     failures += !ok;
     std::printf("p_attn_xmx, %u query heads, rows %u-%u%s: max error %.2e %s\n", nq, pos0, pos0 + n - 1,
                 cs.rising ? ", rising keys" : "", rel, ok ? "ok" : "FAIL");
-    for (void *p : {dkh, dvh, dqt, dQ, dcells, dn}) rt.free(p);
+    for (void *p : {dk, dv, dqt, dQ, dcells, dn}) rt.free(p);
+    if (dpt) rt.free(dpt);
     rt.free(pp);
     rt.free(o16);
   }
