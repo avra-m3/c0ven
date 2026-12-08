@@ -261,14 +261,12 @@ static inline float gdn_step(float s[GDN_PER], uint p, __local const float *k, _
 
 // The recurrence (2.5) and the gated output norm (2.6), row after row: one work-group of 512 per local value head,
 // 4 lanes per value column, the state in registers across rows. z and o rows are nvh x 128. In a window
-// (plan->window) the slots' state is not written: the first run's last state goes to the scratch Sw (one slot's),
-// and gdn_commit replays the accepted rows on each slot from u and gb, which the window leaves in place. Groups
-// (nvh, width), 512.
+// (plan->window) the slots' state is not written; gdn_commit replays the accepted rows on each slot from u and gb,
+// which the window leaves in place. Groups (nvh, width), 512.
 REQD_SG __kernel void gdn_recur(__global const float *u, uint nch, __global const float *ab, __global const float *A,
                                 __global const float *dt, __global float *gb, __global const float *z,
                                 __global float *S, ulong slot_stride, __global const float *norm, uint nkh, uint nvh,
-                                __global const StepPlan *plan, __global float *o, __global float *Sw,
-                                __global uchar *oa) {
+                                __global const StepPlan *plan, __global float *o, __global uchar *oa) {
   __local float q[Q_GDN_D], k[Q_GDN_D], red[64], os[Q_GDN_D];
   const uint lv = get_group_id(0), lid = get_local_id(0), j = lid / GDN_PARTS, p = lid % GDN_PARTS;
   const uint kh = lv % nkh;
@@ -326,7 +324,6 @@ REQD_SG __kernel void gdn_recur(__global const float *u, uint nch, __global cons
     const uint K = nvh * Q_GDN_D, i = sg_id();
     if (i < Q_GDN_D / 32) a8_store(vload2(sg_lane(), os + 32 * i), oa + (ulong)r * (K + K / 8), K, lv * 4 + i);
   }
-  if (window && g == 0) gdn_store(Sw + col, p, st);
 }
 
 // The commit of a window's DeltaNet state: each run's accepted rows replayed on its slot's state from the window's u
