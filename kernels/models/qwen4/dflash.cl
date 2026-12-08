@@ -144,7 +144,8 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
 
 // One work-group scores a DF_SPLIT slice of the ring for four query heads and all the rows of a block.
 // The tile covers half a KV head's eight query heads. Each row sees positions from its own lo
-// through the block's last. Groups (nq / DF_ATTN_HEADS, width, DF_SPLITS), DF_D.
+// through its own pos when plan->causal is set, or through the block's last otherwise.
+// Groups (nq / DF_ATTN_HEADS, width, DF_SPLITS), DF_D.
 #define DF_GQA (DF_H / DF_KV)
 #if DF_GQA % DF_ATTN_HEADS
 #error "a KV head must cover whole query-head tiles"
@@ -186,7 +187,11 @@ REQD_SG __kernel void df_attn(__global const float *Q, __global const float *rk,
         }
       }
       __attribute__((opencl_unroll_hint)) for (uint k = 0; k < DF_PAIRS / 2; k++)
-        if (j0 + k < np) p[j0 + k][i] = at >= plan->rows[b0 + (j0 + k) / DF_ATTN_HEADS].lo ? sc[k] * scale : -INFINITY;
+        if (j0 + k < np) {
+          const DraftRow row = plan->rows[b0 + (j0 + k) / DF_ATTN_HEADS];
+          const bool ok = at >= row.lo && (!plan->causal || at <= row.pos);
+          p[j0 + k][i] = ok ? sc[k] * scale : -INFINITY;
+        }
     }
   }
   barrier(CLK_LOCAL_MEM_FENCE);

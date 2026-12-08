@@ -37,23 +37,29 @@ int main() {
         k[(i * nkv + c) * DF_D] = std::sin(i * 0.12f + c);
         for (uint32_t d = 0; d < DF_D; d++) v[(i * nkv + c) * DF_D + d] = std::cos(i * 0.08f + c + d * 0.02f);
       }
-    list.launch(lib.get(0, module, "df_attn"), {q, k, v, nq, nkv, plan, part},
-                nq / DF_ATTN_HEADS, rows, DF_SPLITS, DF_D);
-    list.launch(lib.get(0, module, "df_merge"), {nq, plan, part, out, outb}, nq, rows, 1, DF_D);
-    list.synchronize();
-    for (uint32_t r = 0; r < rows; r++)
-      for (uint32_t h = 0; h < nq; h++) {
-        const uint32_t c = h / (nq / nkv);
-        double sums[DF_D]{}, weights = 0;
-        for (uint32_t i = r; i < end; i++) {
-          const double w = std::exp(q[(r * nq + h) * DF_D] * k[(i * nkv + c) * DF_D] / std::sqrt((double)DF_D));
-          weights += w;
-          for (uint32_t d = 0; d < DF_D; d++) sums[d] += w * v[(i * nkv + c) * DF_D + d];
+    for (bool causal : {false, true}) {
+      if (causal && !small) continue;
+      plan->causal = causal ? 1u : 0u;
+      std::fill_n(out, rows * nq * DF_D, NAN);
+      list.launch(lib.get(0, module, "df_attn"), {q, k, v, nq, nkv, plan, part},
+                  nq / DF_ATTN_HEADS, rows, DF_SPLITS, DF_D);
+      list.launch(lib.get(0, module, "df_merge"), {nq, plan, part, out, outb}, nq, rows, 1, DF_D);
+      list.synchronize();
+      for (uint32_t r = 0; r < rows; r++)
+        for (uint32_t h = 0; h < nq; h++) {
+          const uint32_t c = h / (nq / nkv);
+          const uint32_t hi = causal ? start + r + 1 : end;
+          double sums[DF_D]{}, weights = 0;
+          for (uint32_t i = r; i < hi; i++) {
+            const double w = std::exp(q[(r * nq + h) * DF_D] * k[(i * nkv + c) * DF_D] / std::sqrt((double)DF_D));
+            weights += w;
+            for (uint32_t d = 0; d < DF_D; d++) sums[d] += w * v[(i * nkv + c) * DF_D + d];
+          }
+          for (uint32_t d = 0; d < DF_D; d++)
+            EXPECT(std::abs(out[(r * nq + h) * DF_D + d] - sums[d] / weights) < 1e-5,
+                   "%s causal=%d row %u, head %u, dimension %u", module, (int)causal, r, h, d);
         }
-        for (uint32_t d = 0; d < DF_D; d++)
-          EXPECT(std::abs(out[(r * nq + h) * DF_D + d] - sums[d] / weights) < 1e-5,
-                 "%s row %u, head %u, dimension %u", module, r, h, d);
-      }
+    }
     for (auto p : {q, k, v, part, out}) rt.free(p);
     rt.free(plan);
     rt.free(outb);
