@@ -255,10 +255,10 @@ def test_engine_args_go_to_both_arms_and_separate_their_cache(monkeypatch: pytes
 def test_qwen4_profile_runs_qwen4_kl_ab_with_rounding(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     runner = parse_check(monkeypatch, tmp_path, "--test-profile", "qwen4", "--rounding")
     assert runner.args.rounding is True
-    results = [
-        check.subprocess.CompletedProcess([], 0),
-        check.subprocess.CompletedProcess([], 0),
-        check.subprocess.CompletedProcess([], 0, stdout="ab: 0.0\n", stderr=""),
+    results: list[check.subprocess.CompletedProcess[str]] = [
+        check.subprocess.CompletedProcess[str]([], 0),
+        check.subprocess.CompletedProcess[str]([], 0),
+        check.subprocess.CompletedProcess[str]([], 0, stdout="ab: 0.0\n", stderr=""),
     ]
     with patch.object(check.subprocess, "run", side_effect=results) as spawn:
         step = runner.kl_ab()
