@@ -21,6 +21,7 @@
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "load/gguf.h"
+#include "models/qwen4/draft_vocab.h"
 #include "models/qwen4/layout.h"
 #include "models/qwen4/mtp_shape.h"
 #include "models/qwen4/shape.h"
@@ -432,6 +433,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::unique_ptr<ze::EventPool> mevents_;
   // DFlash 2's plans, block embeddings, exchange events and candidates (dflash.cpp).
   bool df_on_ = false;
+  DraftVocab df_vocab_;
   DfConfig dfc_{};  // with df_on_
   DraftPlan *dfcplan_ = nullptr, *dfbplan_ = nullptr;
   float *dfembed_ = nullptr;

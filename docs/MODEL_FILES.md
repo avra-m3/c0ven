@@ -187,6 +187,36 @@ For raw MTP, [fetch the Qwen4 head](#the-mtp-layer). Its router has 256 experts 
 the Flash-Next head cannot be used. The engine does not load a prediction block
 embedded in the decoder or a standalone MTP GGUF. Without separate draft weights it uses the decoder alone.
 
+#### A smaller DFlash output vocabulary
+
+With `draft-vocab.u32` in the Qwen4 DFlash directory, the drafter scores only the listed target
+token IDs. The target still verifies against its full vocabulary. Without the file the drafter scores
+the full vocabulary too. The file contains 1 to 65,536 strictly increasing unsigned 32-bit IDs in
+little-endian order, with no header. A truncated file, a duplicate or an out-of-range ID fails the load.
+
+To select frequent IDs, count tokens in a representative calibration corpus, separate from the prompts
+used to measure acceptance. This command reads UTF-8 text, one document per line, and uses the target's tokenizer:
+
+```bash
+uv run python - /path/to/tokenizer.json corpus.txt /path/to/dflash/draft-vocab.u32 <<'PYTHON'
+import struct
+import sys
+from collections import Counter
+from pathlib import Path
+from tokenizers import Tokenizer
+
+tokenizer = Tokenizer.from_file(sys.argv[1])
+counts = Counter()
+with open(sys.argv[2], encoding="utf-8") as corpus:
+    for line in corpus:
+        counts.update(tokenizer.encode(line.rstrip("\n"), add_special_tokens=False).ids)
+if not counts:
+    raise SystemExit("empty calibration corpus")
+ids = sorted(sorted(counts, key=lambda i: (-counts[i], i))[:65536])
+Path(sys.argv[3]).write_bytes(struct.pack(f"<{len(ids)}I", *ids))
+PYTHON
+```
+
 ### The image encoder
 
 The same repository at revision `1c04b8102ca5346f1faf4d9914503e378d713021`
