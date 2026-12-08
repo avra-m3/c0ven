@@ -187,6 +187,8 @@ class OutputParser:
     schemas: Mapping[str, Mapping[str, Any]] | None = None
     tools: bool = True
     call_format: ToolCallFormat = XML_FORMAT
+    reasoning_by_id: bool = False
+    """When true, end_reasoning() signals the boundary and the decoded tag is ordinary text."""
     calls: list[ToolCall] = field(default_factory=lambda: [])
     _mode: _Mode = _Mode.CONTENT
     _buffer: str = ""
@@ -202,12 +204,17 @@ class OutputParser:
     def __post_init__(self) -> None:
         self._mode = _Mode.REASONING if self.thinking else _Mode.CONTENT
 
+    def end_reasoning(self) -> None:
+        """Consume the closing control token after its preceding text has been fed. Only trailing whitespace is held."""
+        self._drop(len(self._buffer))
+        self._switch(_Mode.CONTENT)
+
     def feed(self, text: str) -> Iterator[Piece]:
         self._buffer += text
         while True:
             match self._mode:
                 case _Mode.REASONING:
-                    if not (yield from self._until(THINK_END, Reasoning)):
+                    if not (yield from self._until(None if self.reasoning_by_id else THINK_END, Reasoning)):
                         return
                     self._switch(_Mode.CONTENT)
                 case _Mode.CONTENT:
