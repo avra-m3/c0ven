@@ -14,15 +14,16 @@ from typing import Any, TextIO, cast
 import pytest
 from starlette.testclient import TestClient
 from starlette.types import Message, Scope
-from tokenizers import Tokenizer
+from tokenizers import Tokenizer, decoders, models
 
 import protocol
 from engine.api.mock import MockEngine
 from engine.process import SwapWatch, serve
 from engine.scheduler import SchedulerOptions, every_16k
+from frontend import anthropic_api, openai_api
 from frontend.app import KEEPALIVE, _kept_alive, create_app  # pyright: ignore[reportPrivateUsage]
 from frontend.model import Model
-from frontend.template import ChatTemplate
+from frontend.template import ChatTemplate, TextParts
 from tests.helpers import BUDGET_TEMPLATE, LEVEL_TEMPLATE, TINY_TEMPLATE, FakeEngine, open_config
 
 CALL = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
@@ -64,6 +65,17 @@ def chat(client: TestClient, **body: object) -> Any:
     return r.json()
 
 
+@pytest.mark.parametrize("api", [openai_api, anthropic_api], ids=["openai", "anthropic"])
+def test_api_keeps_text_parts_for_segment_encoding(model: Model, api: Any):
+    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    body = {"messages": [{"role": "user", "content": parts}], "max_tokens": 1}
+    request, _ = api.parse(body, model.defaults, model.template.efforts)
+    content = request.conversation.messages[0]["content"]
+    assert isinstance(content, TextParts)
+    assert content.parts == ("a", "b")
+    assert content == "ab"
+
+
 def test_openai_reasoning_and_content(client: TestClient, engine: FakeEngine):
     engine.output = "Let me think.\n</think>\n\nHello there."
     body = chat(client)
@@ -78,6 +90,55 @@ def test_openai_reasoning_and_content(client: TestClient, engine: FakeEngine):
     assert usage["total_time"] == 0.003
 
 
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize("stream", [False, True], ids=["response", "stream"])
+@pytest.mark.parametrize("split", [False, True], ids=["one-batch", "separate-close"])
+def test_qwen4_closes_reasoning_only_at_the_control_id(
+    model: Model, monkeypatch: pytest.MonkeyPatch, path: str, *, stream: bool, split: bool
+):
+    # The Qwen4 tokens used by this completion, including both spellings of the closing tag.
+    vocab = {
+        "Discuss": 93218,
+        "Ġthe": 279,
+        "Ġ": 220,
+        "</": 510,
+        "think": 26003,
+        ">": 29,
+        "Ġtag": 4619,
+        ".": 13,
+        "Answer": 15666,
+        "<think>": 248068,
+        "</think>": 248069,
+    }
+    tk = Tokenizer(models.BPE(vocab, [], ignore_merges=True))
+    tk.add_special_tokens(["<think>", "</think>"])  # pyright: ignore[reportUnknownMemberType]: untyped list in stub
+    tk.decoder = decoders.ByteLevel()
+    reasoning = (93218, 279, 220, 510, 26003, 29, 4619, 13)
+    close, answer = (248069,), (15666, 13)
+    batches = (reasoning, close, answer) if split else (reasoning + close + answer,)
+
+    async def generate(*_args: object) -> AsyncGenerator[protocol.Event]:
+        for batch in batches:
+            yield protocol.Tokens(1, batch)
+        yield protocol.Done(1, sum(map(len, batches)), 1, 0.0, 0.0, protocol.Finish.STOP)
+
+    engine = FakeEngine(tk)
+    monkeypatch.setattr(engine, "generate", generate)
+    with TestClient(create_app(replace(model, tokenizer=tk, arch="qwen4exp"), engine)) as c:
+        r = c.post(path, json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 32, "stream": stream})
+    assert r.status_code == 200, r.text
+    if path == "/v1/chat/completions":
+        if stream:
+            parts = [d["choices"][0]["delta"] for _, d in sse(r.text) if d and d["choices"]]
+        else:
+            parts = [r.json()["choices"][0]["message"]]
+        fields = ("reasoning_content", "content")
+    else:
+        parts = [d["delta"] for e, d in sse(r.text) if e == "content_block_delta"] if stream else r.json()["content"]
+        fields = ("thinking", "text")
+    assert ["".join(part.get(f, "") for part in parts) for f in fields] == ["Discuss the </think> tag.", "Answer."]
+
+
 def test_openai_thinking_off_sends_the_closed_block(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
     engine.output = "Hello."
     body = chat(client, chat_template_kwargs={"enable_thinking": False})
@@ -85,11 +146,37 @@ def test_openai_thinking_off_sends_the_closed_block(client: TestClient, engine: 
     assert tokenizer.decode(engine.prompts[0], skip_special_tokens=False).endswith("<think>\n\n</think>\n\n")
 
 
-def test_openai_reasoning_effort_none_turns_thinking_off(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
+@pytest.mark.parametrize("effort", ["none", "off"])
+def test_openai_reasoning_effort_turns_thinking_off(
+    client: TestClient, engine: FakeEngine, tokenizer: Tokenizer, effort: str
+):
     engine.output = "Hello."
-    body = chat(client, reasoning_effort="none")
+    body = chat(client, reasoning_effort=effort)
     assert body["choices"][0]["message"]["content"] == "Hello."
     assert tokenizer.decode(engine.prompts[0], skip_special_tokens=False).endswith("<think>\n\n</think>\n\n")
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"])
+def test_template_effort_overrides_top_level_off(model: Model, engine: FakeEngine, tokenizer: Tokenizer, path: str):
+    template = ChatTemplate(
+        "{% if enable_thinking is false and reasoning_effort is defined %}"
+        "{{ raise_exception('Conflicting thinking settings') }}{% endif %}"
+        "{{ reasoning_effort|default('default') }} {{ '</think>' if enable_thinking is false else '<think>' }}"
+    )
+    body = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 50,
+        "reasoning_effort": "off",
+        "chat_template_kwargs": {"reasoning_effort": "high"},
+    }
+    with TestClient(create_app(replace(model, template=template), engine)) as c:
+        r = c.post(path, json=body)
+    assert r.status_code == 200, r.text
+    expected = tokenizer.encode("high <think>").ids
+    if path == "/v1/messages/count_tokens":
+        assert r.json() == {"input_tokens": len(expected)}
+    else:
+        assert engine.prompts == [expected]
 
 
 def prompt_with(
@@ -247,6 +334,35 @@ def test_openai_assistant_tool_call_history_renders(client: TestClient, engine: 
     assert r.status_code == 200, r.text
     prompt = tokenizer.decode(engine.prompts[0], skip_special_tokens=False)
     assert "<function=get_weather>\n<parameter=city>\nParis\n</parameter>" in prompt
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+def test_template_can_match_tool_results_to_calls_by_id(
+    model: Model, engine: FakeEngine, tokenizer: Tokenizer, path: str
+):
+    if path == "/v1/chat/completions":
+        calls: list[dict[str, Any]] = [{"id": i, "function": {"name": i, "arguments": "{}"}} for i in ("a", "b")]
+        messages = [
+            {"role": "assistant", "tool_calls": calls},
+            {"role": "tool", "tool_call_id": "b", "content": "second"},
+            {"role": "tool", "tool_call_id": "a", "content": "first"},
+        ]
+    else:
+        calls = [{"type": "tool_use", "id": i, "name": i, "input": {}} for i in ("a", "b")]
+        results = [
+            {"type": "tool_result", "tool_use_id": "b", "content": "second"},
+            {"type": "tool_result", "tool_use_id": "a", "content": "first"},
+        ]
+        messages = [{"role": "assistant", "content": calls}, {"role": "user", "content": results}]
+    template = (
+        "{% for call in messages[0].tool_calls %}{% for msg in messages[1:] %}"
+        "{% if call.id is defined and call.id == msg.tool_call_id %}{{msg.content}} {% endif %}"
+        "{% endfor %}{% endfor %}"
+    )
+    assert (
+        prompt_with(model, engine, tokenizer, template=template, path=path, body={"messages": messages})
+        == "first second "
+    )
 
 
 def test_openai_stream(client: TestClient, engine: FakeEngine):
@@ -448,13 +564,14 @@ def test_openai_bad_requests(client: TestClient, body: dict[str, object]):
     assert client.post("/v1/chat/completions", json=body).status_code == 400
 
 
-def test_anthropic_reasoning_effort_none_turns_thinking_off(
-    client: TestClient, engine: FakeEngine, tokenizer: Tokenizer
+@pytest.mark.parametrize("effort", ["none", "off"])
+def test_anthropic_reasoning_effort_turns_thinking_off(
+    client: TestClient, engine: FakeEngine, tokenizer: Tokenizer, effort: str
 ):
     engine.output = "Hello."
     r = client.post(
         "/v1/messages",
-        json={"max_tokens": 50, "reasoning_effort": "none", "messages": [{"role": "user", "content": "hi"}]},
+        json={"max_tokens": 50, "reasoning_effort": effort, "messages": [{"role": "user", "content": "hi"}]},
     )
     assert r.status_code == 200, r.text
     assert r.json()["content"] == [{"type": "text", "text": "Hello."}]
