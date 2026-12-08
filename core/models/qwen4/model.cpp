@@ -955,15 +955,15 @@ void Model::load_card(Card &card) {
   card.Vt = fbuf(card.nkv * shape_.att_key);
   card.idxq = fbuf(shape_.idx_h * shape_.idx_d + shape_.idx_d);
   card.scores = turns;
-  card.bscores = fbuf(shape_.idx_blocks() + 1);
+  card.bscores = fbuf(shape_.idx_blocks());
   card.att = turns;
-  card.blocks = upload<uint32_t>(card, nullptr, W * (shape_.idx_blocks() + 1) * 4);
+  card.blocks = upload<uint32_t>(card, nullptr, W * shape_.idx_blocks() * 4);
   card.cells = upload<uint32_t>(card, nullptr, W * shape_.idx_cells() * 4);
   card.ncells = upload<uint32_t>(card, nullptr, W * 4);
   card.rl = fbuf(std::max(shape_.experts, mtp_shape_ ? mtp_shape_->experts : 0u) + 1);  // the main layers' routers and the draft layer's
   card.w = fbuf(shape_.used);
   card.ids = upload<int32_t>(card, nullptr, W * shape_.used * 4);
-  card.merged = fbuf(2 * (shape_.idx_blocks() + 1));
+  card.merged = fbuf(2 * shape_.idx_blocks());
   card.icand = upload<uint32_t>(card, nullptr, W * shape_.idx_cand() * 4);
   card.slots = upload<int32_t>(card, nullptr, W * shape_.used * 4);
   card.nmiss = upload<uint32_t>(card, nullptr, shape_.layers * W * 4);
@@ -1384,8 +1384,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
              (*events_)[idx_ev(Ly.idx, c)]);
       if (C > 1) L.wait({(*events_)[idx_ev(Ly.idx, 1 - c)]});
       const uint32_t rows_apart_c = STEP_MAX_ROWS;
-      L.launch(q4("idx_merge"), {cand, C, rows_apart_c, plan, card.merged, card.blocks, card.bscores, card.cells,
-                                 card.ncells}, W, 1, 1, 1024);
+      L.launch(q4("idx_merge"), {cand, C, rows_apart_c, plan, card.merged, card.blocks, card.cells, card.ncells}, W, 1, 1, 1024);
       if (kv_res_ && kvs) {  // streamed: every page the rows read gets a resident copy before the attention reads it
         L.launch(q4("kvs_claim"), {card.ptab, npp_, kv_pages_, card.cells, card.ncells, plan, Ly.where, Ly.spage,
                                    Ly.ref, Ly.mark, Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_)}, 1, 1, 1, 1024);
