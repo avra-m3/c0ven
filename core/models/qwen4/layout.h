@@ -25,6 +25,8 @@
 
 // Q_EXPERTS is a build option of the modules that route experts (kernels/models/qwen4/CMakeLists.txt, ADR-0063).
 
+#define GDN_TILES 4  // work-groups per value head in decode and commit
+#define GDN_PARTS 4  // lanes per value column
 #define Q_GDN_HIST (Q_GDN_CONV - 1)               // the conv's rows of history: 3
 #define Q_PLE_HIST (Q_PLE_DIL * Q_GDN_HIST)       // 9 positions of history
 

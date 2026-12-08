@@ -1350,9 +1350,10 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       // u, the gates and m stay in the layer's own buffers, for a window's commit.
       L.launch(q4("gdn_conv"), {card.m, Ly.conv, Ly.conv_state, Ly.conv_stride, card.nch, 2 * card.nkh, plan, Ly.wu,
                                 Ly.wm}, card.nch / shape_.gdn_d, 1, 1, shape_.gdn_d);
-      L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
-                                 card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1,
-               4 * shape_.gdn_d);
+      L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, Ly.S, Ly.S_stride, card.nkh,
+                                 card.nvh, plan, card.o}, card.nvh, W, GDN_TILES, shape_.gdn_d / GDN_TILES * GDN_PARTS);
+      L.launch(q4("gdn_output"), {card.o, Ly.ssm_norm, card.z, card.nvh, plan, card.oa8}, card.nvh, W, 1,
+               shape_.gdn_d * GDN_PARTS);
       out_product(Ly.out, p1, l);
     } else {
       L.together(true);
@@ -1493,8 +1494,8 @@ void Model::record_commit(Card &card) {
     if (Ly.attn) continue;
     L.launch(q4("gdn_conv_commit"), {Ly.wm, Ly.conv_state, Ly.conv_stride, card.nch, cplan_}, (card.nch + 63) / 64, 1, 1,
              64);
-    L.launch(q4("gdn_commit"), {Ly.wu, card.nch, Ly.wgb, Ly.S, Ly.S_stride, card.nkh, card.nvh, cplan_}, card.nvh, 1, 1,
-             4 * shape_.gdn_d);
+    L.launch(q4("gdn_commit"), {Ly.wu, card.nch, Ly.wgb, Ly.S, Ly.S_stride, card.nkh, card.nvh, cplan_}, card.nvh, 1,
+             GDN_TILES, shape_.gdn_d / GDN_TILES * GDN_PARTS);
   }
   L.launch(q4("ple_commit"), {card.N, card.ple_hist, card.ple_stride, cplan_}, shape_.hc_dim() / 64, 1, 1, 64);
   L.close();
@@ -1635,6 +1636,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   plan_->nrows = n;
   plan_->nhead = input == StepInput::decode ? n : head ? 1 : 0;
   plan_->window = window ? 1 : 0;
+  plan_->apart = 1;
   plan_->step++;
   const GgufTensor &te = gguf_.tensor("token_embd.weight");
   auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
@@ -1645,6 +1647,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
     bool first = true;  // the slot's first row of the step sets its rotation
     for (uint32_t q = 0; q < r; q++) first = first && rows[q].slot != rows[r].slot;
     if (first) set_rope(rows[r].slot, rows[r].pos, true);
+    else plan_->apart = 0;
   }
   for (uint32_t i = 0; i < events_->size(); i++) ZE_CHECK(zeEventHostReset((*events_)[i]));
   stats_ = {};
