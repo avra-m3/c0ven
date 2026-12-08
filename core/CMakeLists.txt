@@ -37,7 +37,7 @@ target_compile_definitions(engine_core_build INTERFACE ENGINE_KERNEL_DIR="${ENGI
 option(ENGINE_CHECK_LISTS "Check that one thread at a time calls each command list" OFF)
 
 # The same host methods compile against each model's private class and card layout.
-foreach(model qwen4exp)
+foreach(model qwen4exp qwen4)
   add_library(${model}_cache OBJECT
     models/shared/qwen-family/kv_share.cpp
     models/shared/qwen-family/mtp_weights.cpp
@@ -49,13 +49,14 @@ foreach(model qwen4exp)
   target_sources(engine_core PRIVATE $<TARGET_OBJECTS:${model}_cache>)
 endforeach()
 if(ENGINE_CHECK_LISTS)
-  foreach(target engine_core qwen4exp_cache)
+  foreach(target engine_core qwen4exp_cache qwen4_cache)
     target_compile_definitions(${target} PRIVATE ENGINE_CHECK_LISTS)
   endforeach()
 endif()
 
 # Each model adds its own sources; models/open.cpp selects by the GGUF header.
 add_subdirectory(models/qwen4exp)
+add_subdirectory(models/qwen4)
 
 # The multi-row dots copy ggml's AVX2 paths; multirow.cpp checks the CPU before using them.
 set_source_files_properties(cpu/multirow.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
