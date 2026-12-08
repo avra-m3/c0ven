@@ -21,6 +21,8 @@
 #define Q_ATT_SLOTS 8  // eight query heads per KV head; one XMX tile
 
 #define Q_IDX_CELLS (Q_IDX_TOPK + Q_IDX_BLOCK - 1)  // llama.cpp keeps min(n_kv, 2,051) cells
+#define IDX_SEED 1024u  // local blocks scored before bounding the rest
+#define IDX_GROUP 16u  // logical blocks in a decode index bound
 #define Q_IDX_BLOCKS (Q_IDX_TOPK / Q_IDX_BLOCK)       // 512
 
 // Q_EXPERTS is a build option of the modules that route experts (kernels/models/qwen4/CMakeLists.txt, ADR-0063).

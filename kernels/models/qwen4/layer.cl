@@ -15,6 +15,7 @@
 
 // Row arithmetic and positions for decode steps.
 #include "math.h"
+#include "index.h"
 
 #include "qwen-family/rotary.h"
 
@@ -408,22 +409,29 @@ __kernel void attn_prep(__global float *Q, __global const float *K, __global con
 // same selection (idx_merge).
 
 // The indexer's query and raw key (3.4): iq rows hold 4 query heads then the key (640). Work-groups 0-3 norm and
-// rotate a query head in place; work-group 4 stores the raw key (8-bit) when the row's block is this card's.
+// rotate a query head and pack its signed digits; work-group 4 stores the raw key when the block is this card's.
 // Groups (5, width), 128.
-__kernel void idx_prep(__global float *iq, __global const float *qn, __global uchar *raw, __global const uint *pt,
+__kernel void idx_prep(__global const float *iq, __global const float *qn, __global uchar *raw, __global const uint *pt,
                        uint npp, __global const StepPlan *plan, __global const SlotRope *sr, uint c, uint C, float fs, uint yl,
-                       uint yh) {
+                       uint yh, __global half *qhi, __global half *qlo, __global float *scale) {
   __local float x[Q_IDX_D], red[64];
   uint g = get_group_id(0), r = get_group_id(1), d = get_local_id(0);
   ROW_OR_RETURN(r)
   uint pos = plan->rows[r].pos, b = pos / Q_IDX_BLOCK;
-  __global float *row = iq + (ulong)r * (Q_IDX_H + 1) * Q_IDX_D;
+  __global const float *row = iq + (ulong)r * (Q_IDX_H + 1) * Q_IDX_D;
   if (g < Q_IDX_H) {
     float v = row[g * Q_IDX_D + d];
     float ss = wg_sum(v * v, red);
     x[d] = v * rsqrt(ss / (float)Q_IDX_D + Q_EPS) * qn[d];
     barrier(CLK_LOCAL_MEM_FENCE);
-    row[g * Q_IDX_D + d] = rope(x, d, pos - sr[plan->rows[r].slot].delta, fs, yl, yh);
+    float q = rope(x, d, pos - sr[plan->rows[r].slot].delta, fs, yl, yh);
+    float a = work_group_reduce_max(fabs(q));
+    int n = a > 0 ? convert_int_rte((q / a) * 16256.0f) : 0;
+    int hi = n / 128;
+    ulong at = ((ulong)r * Q_IDX_D + d) * Q_IDX_H + g;
+    qhi[at] = (half)hi;
+    qlo[at] = (half)(n - 128 * hi);
+    if (!d) scale[r * Q_IDX_H + g] = a / 16256.0f;
     return;
   }
   if (b % C != c) return;
@@ -437,7 +445,7 @@ __kernel void idx_prep(__global float *iq, __global const float *qn, __global uc
 // normed, rotated by the positions of the block's first cell (sr). After idx_prep, so a window's raw keys are all
 // stored. Groups (width), 128.
 __kernel void idx_pool(__global const uchar *raw, __global const uint *pt, uint npp, __global const float *kn,
-                       __global float *pooled, __global const StepPlan *plan, __global const SlotRope *sr, uint c,
+                       __global IndexKey *pooled, __global const StepPlan *plan, __global const SlotRope *sr, uint c,
                        uint C, float fs, uint yl, uint yh) {
   __local float blk[Q_IDX_D], red[64];
   uint r = get_group_id(0), d = get_local_id(0);
@@ -456,39 +464,21 @@ __kernel void idx_pool(__global const uchar *raw, __global const uint *pt, uint 
   __global const SlotRope *s = sr + slot;
   uint b0 = Q_IDX_BLOCK * b, t = b0 - s->delta, h = t, w = t;
   if (b0 == s->blk) t = s->t, h = s->h, w = s->w;
-  pooled[(ulong)lpage * Q_IDX_D + d] = rope3(blk, d, t, h, w, fs, yl, yh);
+  index_store(pooled + lpage, d, rope3(blk, d, t, h, w, fs, yl, yh));
 }
 
 // This card's blocks complete at a row's position: b < nb with b % C == c, local indices 0 .. own - 1.
 static inline uint idx_own(uint nb, uint c, uint C) { return nb > c ? (nb - c + C - 1) / C : 0; }
 
-// score[lb] = sum_h relu(iq_h . K_b) for this card's blocks complete at the row's position (3.4, step 4), by local
-// index lb (block lb C + c); rows nb_max apart. Groups (ceil(nb_max / 64), width), 64.
-__kernel void idx_score(__global const float *iq, __global const float *pooled, __global const uint *pt, uint npp,
-                        uint nb_max, __global const StepPlan *plan, __global float *scores, uint c, uint C) {
-  uint lb = get_global_id(0), r = get_group_id(1);
-  ROW_OR_RETURN(r)
-  uint nkv = plan->rows[r].pos + 1;
-  if (nkv <= Q_IDX_CELLS || lb >= idx_own(nkv / Q_IDX_BLOCK, c, C)) return;
-  const uint page = kv_page(pt, npp, plan->rows[r].slot, (lb * C + c) * Q_IDX_BLOCK);
-  __global const float *K = pooled + (ulong)(page / C) * Q_IDX_D;
-  __global const float *q = iq + (ulong)r * (Q_IDX_H + 1) * Q_IDX_D;
-  float score = 0.0f;
-  for (uint h = 0; h < Q_IDX_H; h++) {
-    float dot = 0.0f;
-    for (uint i = 0; i < Q_IDX_D; i++) dot += q[h * Q_IDX_D + i] * K[i];
-    score += fmax(dot, 0.0f);
-  }
-  scores[(ulong)r * nb_max + lb] = score;
-}
+#include "index_decode.h"
 
 // A row's candidates on this card: its best Q_IDX_BLOCKS + 1 blocks, in block order, as (block, score) pairs, after
 // their count: cand rows IDX_CAND words apart. Rows within the width take every cell and send none. Groups (width),
 // TOPK_WG.
 #define IDX_CAND (2 * (Q_IDX_BLOCKS + 1) + 2)
-REQD_SG __kernel void idx_cand(__global const float *scores, uint nb_max, __global const StepPlan *plan,
-                               __global uint *blocks_all, __global float *bscores_all, __global uint *cand_all, uint c,
-                               uint C) {
+REQD_SG __kernel void idx_cand(__global float *scores, uint nb_max, __global const StepPlan *plan,
+                               __global uint *blocks_all, __global float *bscores_all, __global uint *cand_all,
+                               __global uint *groups, uint c, uint C) {
   __local uint hist[TOPK_HIST];
   __local uint scan[TOPK_WG];
   uint r = get_group_id(0), lid = get_local_id(0);
@@ -502,9 +492,38 @@ REQD_SG __kernel void idx_cand(__global const float *scores, uint nb_max, __glob
   uint own = idx_own(nkv / Q_IDX_BLOCK, c, C);
   __global uint *blocks = blocks_all + (ulong)r * (Q_IDX_BLOCKS + 1);
   __global float *bscores = bscores_all + (ulong)r * (Q_IDX_BLOCKS + 1);
-  uint got = topk_select(scores + (ulong)r * nb_max, own, Q_IDX_BLOCKS + 1, blocks, bscores, hist, scan);
+  scores += (ulong)r * nb_max;
+  uint per = IDX_GROUP / C;
+  groups += (ulong)r * ((nb_max + per - 1) / per);
+  uint kept = min(own, IDX_SEED), remap = own;
+  // Compact whole groups in logical order. Load each wave before moving it down over the discarded groups.
+  for (uint base = IDX_SEED; base < own; base += TOPK_WG) {
+    uint i = base + lid;
+    bool keep = i < own && scores[i - lid % per] >= 0;
+    uint wave = min((uint)TOPK_WG, own - base);
+    if (kept == base && work_group_all(i >= own || keep)) {
+      kept += wave;
+      continue;
+    }
+    remap = min(remap, base);
+    float v = keep ? scores[i] : 0;
+    uint at = work_group_scan_exclusive_add((uint)keep);
+    uint count = work_group_broadcast(at + keep, (size_t)(TOPK_WG - 1));
+    barrier(CLK_GLOBAL_MEM_FENCE);
+    if (keep) {
+      scores[kept + at] = v;
+      if (!(lid % per)) groups[(kept + at) / per] = i / per;
+    }
+    kept += count;
+    barrier(CLK_GLOBAL_MEM_FENCE);
+  }
+  uint got = topk_select(scores, kept, Q_IDX_BLOCKS + 1, blocks, bscores, hist, scan);
   barrier(CLK_GLOBAL_MEM_FENCE);
-  for (uint i = lid; i < got; i += TOPK_WG) vstore2((uint2)(blocks[i] * C + c, as_uint(bscores[i])), 1 + i, cand);
+  for (uint i = lid; i < got; i += TOPK_WG) {
+    uint b = blocks[i];
+    if (b >= remap) b = groups[b / per] * per + b % per;
+    vstore2((uint2)(b * C + c, as_uint(bscores[i])), 1 + i, cand);
+  }
   if (lid == 0) cand[0] = got;
 }
 

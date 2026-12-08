@@ -32,7 +32,7 @@ void check(uint32_t cards, uint32_t c, bool streamed) {
   std::array<std::array<std::vector<uint8_t>, 6>, 2> buffers;
   std::vector<Span> expected, actual;
   const uint32_t pages[] = {0, 1, 2, 5};
-  const uint32_t kv = 4 * card.nkv * 272, raw = 4 * 136, pooled = 128 * 4;
+  const uint32_t kv = 4 * card.nkv * 272, raw = 4 * 136, pooled = 128 + 4;
   for (uint32_t i = 0; i < 2; i++) {
     auto &L = card.layers[2 * i];
     auto &b = buffers[i];
@@ -43,7 +43,7 @@ void check(uint32_t cards, uint32_t c, bool streamed) {
     L.khost = b[2].data();
     L.vhost = b[3].data();
     L.raw = b[4].data();
-    L.pooled = reinterpret_cast<float *>(b[5].data());
+    L.pooled = b[5].data();
 
     // K and V keep the page IDs; the indexer stores only this card's pages, at local page p / cards.
     auto runs_0125 = [&](uint8_t *p, uint32_t bytes, bool host) {

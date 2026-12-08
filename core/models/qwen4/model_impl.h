@@ -103,7 +103,9 @@ struct Model::Layer {
   // The KV cache's pool of pages (layout.h): K and V of every page; the indexer's raw and pooled keys of this card's
   // pages only, at local page p / C.
   uint8_t *kc = nullptr, *vc = nullptr, *raw = nullptr;
-  float *pooled = nullptr;
+  uint8_t *pooled = nullptr;
+  uint8_t *envelope = nullptr;  // [slot][group]: signed minima, maxima and the largest key scale
+  uint32_t *valid = nullptr;
   // Streamed (Options::kv_resident, layer.cl's kvs_claim): kc and vc hold a ring of up to kv_res_ resident pages,
   // kst[4] its size now; khost and vhost in host memory hold every page; where, spage, ref, mark, kst and miss are
   // the residency's state.
@@ -179,6 +181,12 @@ struct Model::Card {
   float *out_norm = nullptr;
   uint16_t *out_down = nullptr, *out_up = nullptr;
   Mat head;
+  static uint32_t index_group_stride(uint32_t pages) { return (pages + IDX_GROUP - 1) / IDX_GROUP; }
+  void invalidate_index(ze::List &list, size_t first, size_t count) {
+    const uint32_t zero = 0;
+    for (auto &l : layers)
+      if (l.valid) list.fill(l.valid + first, &zero, sizeof(zero), count * sizeof(zero));
+  }
   uint32_t *ptab = nullptr;  // the page table, [slot][pages_per_slot()] (layout.h)
   uint16_t *ple_k = nullptr, *ple_v = nullptr;
   float *ple_gk = nullptr, *ple_gq = nullptr, *ple_gc = nullptr, *ple_conv = nullptr, *ple_hist = nullptr;
@@ -191,6 +199,9 @@ struct Model::Card {
   uint16_t *xbf16 = nullptr;  // STEP_MAX_ROWS rows of x as bf16 (hc_up_mix_xmx writes them), for the BF16 products
   uint16_t *ngb16 = nullptr;  // up to 8 n-gram rows as bf16, for the PLE module's products
   uint32_t *blocks, *cells, *ncells;
+  uint16_t *index_hi, *index_lo;  // signed query digits as exact fp16 integers, [row][dimension][head]
+  float *index_scale, *index_floor;
+  uint32_t *index_groups;  // original group of each compacted run of scores
   float *rl, *w, *h, *y, *shg, *shu, *shh, *s, *pk, *pv, *gates, *N, *logits;
   int32_t *ids, *slots;
   float *merged;  // a row's merged indexer candidates' scores
@@ -251,7 +262,6 @@ struct Model::PromptCard {
   float *merged = nullptr;
   uint16_t *kh = nullptr, *vh = nullptr;  // the layer's K and V as fp16, every position
   uint16_t *iqh = nullptr, *iql = nullptr;  // the chunk's indexer queries as two fp16 terms (p_idx_qsplit)
-  uint16_t *ikh = nullptr, *ikl = nullptr;  // the pooled keys as two fp16 terms, at their local page (p_idx_ksplit)
   uint8_t *kvst = nullptr;  // streamed: p_attn_prep's new K then V cells, [row][nkv] (p_kv_flush)
   float *apart = nullptr;                 // the short runs' attention splits (p_attn_rows)
   uint16_t *qt = nullptr;                 // the queries as fp16, dimension-major (p_attn_xmx)

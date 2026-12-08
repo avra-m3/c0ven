@@ -16,6 +16,20 @@ namespace engine::QWEN_MODEL {
 
 using namespace detail;
 
+// Models with derived index bounds discard them when a slot changes pages or a page file replaces keys.
+template <class Card>
+static bool invalidate_groups(Card &card, ze::List &list, uint32_t npp, uint32_t slot, uint32_t slots,
+                              uint32_t first, uint32_t end) {
+  if constexpr (requires { card.invalidate_index(list, 0, 0); }) {
+    const size_t stride = card.index_group_stride(npp);
+    const size_t begin = slot * stride + card.index_group_stride(first + 1) - 1;
+    const size_t past = (slot + slots - 1) * stride + card.index_group_stride(end);
+    card.invalidate_index(list, begin, past - begin);
+    return true;
+  }
+  return false;
+}
+
 uint64_t Model::slot_state_bytes() { return qwen_family::fixed_state_bytes(cards_); }
 
 void Model::save_slot(uint32_t slot, uint8_t *dst) {
@@ -43,6 +57,7 @@ void Model::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint
   if (n == 0) return;
   // The immediate list copies from the caller's memory before it returns.
   for (auto &card : cards_) {
+    invalidate_groups(*card, *card->up, npp_, slot, 1, first, first + n);
     card->up->copy(card->ptab + (size_t)slot * npp_ + first, pages, (size_t)n * 4);
     card->up->synchronize();
   }
@@ -87,7 +102,7 @@ uint64_t Model::kv_page_bytes() const {
     for (uint32_t l = card->l0; l < card->l1; l++)
       if (card->layers[l].attn) n += 2ull * KV_PAGE_CELLS * card->nkv * shape_.kv_head_bytes();
   // Each page's indexer keys are on one card.
-  return n + (uint64_t)shape_.attn_layers() * (KV_PAGE_CELLS * shape_.idx_key_bytes() + shape_.idx_d * 4ull);
+  return n + (uint64_t)shape_.attn_layers() * (KV_PAGE_CELLS * shape_.idx_key_bytes() + shape_.pooled_bytes());
 }
 
 void Model::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
@@ -131,6 +146,7 @@ void Model::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
     Card &card = *cards_[c];
     ze::List &list = *card.page_copy;
     list.reset_list();
+    queued[c] = invalidate_groups(card, list, npp_, 0, opt_.slots, 0, npp_);
     qwen_family::for_page_runs(card, shape_, kv_res_ != 0, pages, n, [&](uint8_t *p, uint64_t b, bool host) {
       if (host) {
         std::memcpy(p, src, b);

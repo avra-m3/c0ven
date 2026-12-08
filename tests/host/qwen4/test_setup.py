@@ -113,7 +113,11 @@ def test_first_load_matches_the_core_fit(tmp_path: Path, cards: int, plain: floa
     options = plan_options(cards=cards, slots=4, context=262144, kv_tokens=524288, host_memory=2**38)
     for draft, gib in ((None, plain), (tmp_path, mtp)):
         _, plan = setup.open_config(None, options, draft=draft)
-        assert (plan.working_per_card + weight_delta) / 2**30 == pytest.approx(gib, abs=0.03)
+        # Compare to the recorded FP32 fit after accounting for the new page format and decode scratch.
+        pages, groups, layers, rows = 524288 // 4, 262144 // 64, 10, 16
+        saved = pages // cards * (layers * (512 - 132) + 512)
+        added = groups * (4 * layers * 264 + rows * 4) + rows * (4 * (128 * 4 + 4) + 4)
+        assert (plan.working_per_card + weight_delta + saved - added) / 2**30 == pytest.approx(gib, abs=0.03)
 
 
 def test_qwen4_plan_refuses_the_flash_next_mtp_router():

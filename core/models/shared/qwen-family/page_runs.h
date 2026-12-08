@@ -16,7 +16,7 @@ template <class Card, class Shape, class F>
 void for_page_runs(Card &card, const Shape &shape, bool streamed, const uint32_t *pages, uint32_t n, F &&f) {
   const uint32_t C = card.C;
   const uint64_t kvb = (uint64_t)KV_PAGE_CELLS * card.nkv * shape.kv_head_bytes();
-  const uint64_t rawb = (uint64_t)KV_PAGE_CELLS * shape.idx_key_bytes(), poolb = (uint64_t)shape.idx_d * 4;
+  const uint64_t rawb = (uint64_t)KV_PAGE_CELLS * shape.idx_key_bytes(), poolb = shape.pooled_bytes();
   std::vector<uint32_t> own;
   for (uint32_t i = 0; i < n; i++)
     if (pages[i] % C == card.c) own.push_back(pages[i] / C);

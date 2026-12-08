@@ -14,8 +14,8 @@ from tests.helpers import plan_options
 @pytest.mark.parametrize(
     ("family", "cards", "weights", "expert_budget"),
     [
-        ("qwen4", 1, 2_719_805_952, 14_561_070_592),
-        ("qwen4", 2, 1_758_860_032, 18_151_247_104),
+        ("qwen4", 1, 2_719_805_952, 15_082_704_064),
+        ("qwen4", 2, 1_758_860_032, 18_390_289_344),
         ("flash_next", 1, 4_176_540_160, 11_866_385_920),
         ("flash_next", 2, 2_845_525_248, 16_285_692_918),
     ],

@@ -375,12 +375,14 @@ def model_memory(
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
     replicate_ple_history: bool = False,
+    byte_index: bool = False,
 ) -> ModelMemory:
     """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and
-    checkpoints a full PLE history. Raise ValueError for an unsupported card count."""
+    checkpoints a full PLE history. With `byte_index`, pooled keys use signed bytes and decode keeps per-slot bounds.
+    Raise ValueError for an unsupported card count."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
     expert_total = table.bytes_of(Category.EXPERTS)
@@ -396,6 +398,20 @@ def model_memory(
     fp16_kv = FP16 * kv_values
     pooled_key = F32 * key_values // PAGE_CELLS
     split_key = 2 * FP16 * key_values // PAGE_CELLS
+    if byte_index:
+        pooled_key = (key_values + F32) // PAGE_CELLS
+        split_key = 0
+
+    def index_work(context: int, slots: int, layers: int) -> int:
+        if not byte_index:
+            return 0
+        groups = (context + 16 * PAGE_CELLS - 1) // (16 * PAGE_CELLS)
+        # Each group's min, max, scale and validity word; the compacted group map for each decode row.
+        rows = 16  # shared/step.h: STEP_MAX_ROWS
+        heads = table.field(f"{table.architecture}.attention.indexer.head_count")
+        query = rows * (heads * (2 * FP16 * key_values + F32) + F32)
+        return query + groups * (slots * layers * (2 * key_values + 2 * F32) + rows * F32)
+
     gdn_state = deltanet_state_bytes(table)
     ple_state = ple_history_bytes(table)
     checkpoint_bytes = kinds.count(LayerKind.DELTANET) * gdn_state + (cards if replicate_ple_history else 1) * ple_state
@@ -415,6 +431,7 @@ def model_memory(
             those rows: the plan counts a draft ring on each slot, and raw keys for each slot's whole context."""
             rows = min(PROMPT_CHUNK, o.context // 64 * 64)
             by_context = (rows + fp16_kv) * o.context // cards
+            by_context += index_work(o.context, o.slots, attention)
             by_pool = (attention * pooled_key + split_key) * pool // cards
             drafter = o.slots * (kv_per_slot(shapes, o.context, cards) if o.draft else 0)
             return (
@@ -499,6 +516,7 @@ def model_memory(
             is_last = grp.g == last_g
             g_idx = card_attn[d] * _q8(key_values) // w
             by_context = (rows + fp16_kv) * o.context // w
+            by_context += index_work(o.context, o.slots, card_attn[d])
             by_pool = (card_attn[d] * pooled_key + split_key) * pool // w
             drafter = o.slots * (kv_per_slot(shapes, o.context, w) if (o.draft and is_last) else 0)
             g_dkv_planned = draft_kv // w if is_last else 0

@@ -8,6 +8,7 @@
 #include "xmx.h"
 
 #include "math.h"
+#include "index.h"
 
 // A short run's rows (at most PROMPT_SHORT_RUN: a decode row and its drafts) attend as the decode step's attn_split
 // and attn_merge (layer.cl) do: over the cells p_idx_merge chose, read from the 8-bit cache through the page table,
@@ -131,8 +132,8 @@ REQD_SG __kernel void p_attn_rows_merge(__global const float *Q, uint nq, __glob
 #error "p_idx_score_xmx tiles 2 rows by the indexer's 4 heads, and 16 dimensions a step"
 #endif
 static inline uint idx_own_x(uint nb, uint c, uint C) { return nb > c ? (nb - c + C - 1) / C : 0; }
-REQD_XMX_SG __kernel void p_idx_score_xmx(__global const ushort *qh, __global const ushort *ql, __global const half *kh,
-                                          __global const half *kl, __global const uint *pt, uint npp, uint nb_max,
+REQD_XMX_SG __kernel void p_idx_score_xmx(__global const ushort *qh, __global const ushort *ql, __global const IndexKey *keys,
+                                          __global const uint *pt, uint npp, uint nb_max,
                                           __global const PromptPlan *runs, __global float *scores, uint c, uint C) {
   __global const PromptPlan *pp = runs + get_group_id(2);
   const uint lane = sg_lane(), n = pp->n, t0 = IDX_XMX_ROWS * get_group_id(1);
@@ -147,16 +148,15 @@ REQD_XMX_SG __kernel void p_idx_score_xmx(__global const ushort *qh, __global co
   ulong K[IDX_XMX_TB];
   for (uint j = 0; j < IDX_XMX_TB; j++) {
     const uint lb = min(b0 + XMX_LANES * j + lane, nown - 1);
-    K[j] = (ulong)(kv_page(pt, npp, pp->slot, (lb * C + c) * Q_IDX_BLOCK) / C) * Q_IDX_D;
+    K[j] = kv_page(pt, npp, pp->slot, (lb * C + c) * Q_IDX_BLOCK) / C;
   }
   float8 acc[IDX_XMX_ROWS / 2][IDX_XMX_TB];
   for (uint i = 0; i < IDX_XMX_ROWS / 2; i++)
     for (uint j = 0; j < IDX_XMX_TB; j++) acc[i][j] = (float8)0.0f;
   for (uint s = 0; s < Q_IDX_D / 16; s++) {
-    int8 bh[IDX_XMX_TB], bl[IDX_XMX_TB];
+    int8 bh[IDX_XMX_TB];
     for (uint j = 0; j < IDX_XMX_TB; j++) {
-      bh[j] = as_int8(vload8(0, (__global const uint *)(kh + K[j]) + 8 * s));
-      bl[j] = as_int8(vload8(0, (__global const uint *)(kl + K[j]) + 8 * s));
+      bh[j] = as_int8(convert_half16(vload16(s, keys[K[j]].v)));
     }
     for (uint i = 0; i < IDX_XMX_ROWS / 2; i++) {
       const uint row_r0 = pp->row0 + t0 + min(2 * i, rows - 1);
@@ -165,7 +165,6 @@ REQD_XMX_SG __kernel void p_idx_score_xmx(__global const ushort *qh, __global co
       const xmx_a_t b = xmx_idx_qa(ql, row_r0, row_r1, s, Q_IDX_D, Q_IDX_H);
       for (uint j = 0; j < IDX_XMX_TB; j++) {
         acc[i][j] = xmx_dpas_f16(a, bh[j], acc[i][j]);
-        acc[i][j] = xmx_dpas_f16(a, bl[j], acc[i][j]);
         acc[i][j] = xmx_dpas_f16(b, bh[j], acc[i][j]);
       }
     }
@@ -187,7 +186,7 @@ REQD_XMX_SG __kernel void p_idx_score_xmx(__global const ushort *qh, __global co
         score += fmax(u ? a.s5 : a.s1, 0.0f);
         score += fmax(u ? a.s6 : a.s2, 0.0f);
         score += fmax(u ? a.s7 : a.s3, 0.0f);
-        scores[(ulong)t * nb_max + lb] = score;
+        scores[(ulong)t * nb_max + lb] = score * keys[K[j]].scale;
       }
     }
 }

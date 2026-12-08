@@ -129,9 +129,6 @@ void Model::load_prompt(Card &card) {
   P.apart = f32((uint64_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN * card.nq * shape_.att_splits() * (shape_.att_key + 2));
   P.hp = card.nkv * shape_.att_slots();
   P.qt = u16(T * shape_.att_key * P.hp);
-  // The pooled keys split for p_idx_score_xmx (p_idx_ksplit).
-  P.ikh = u16((uint64_t)kv_pages_ / ncards_ * shape_.idx_d);
-  P.ikl = u16((uint64_t)kv_pages_ / ncards_ * shape_.idx_d);
   P.iqh = u16(T * shape_.idx_d * shape_.idx_h);  // and the queries (p_idx_qsplit)
   P.iql = u16(T * shape_.idx_d * shape_.idx_h);
   if (kv_res_) P.kvst = dev((uint64_t)2 * T * card.nkv * shape_.kv_head_bytes());  // p_attn_prep's staging, K then V
@@ -609,11 +606,11 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.launch(q4("p_idx_pool"),
                {Ly.raw, card.ptab, npp_, Ly.ikn, Ly.pooled, runs_p, ppos_, pstride, c, C, yarn_fs_, yarn_low_, yarn_high_},
                T / shape_.idx_block + 1, 1, runs, shape_.idx_d);
-      L.launch(q4("p_idx_ksplit"), {Ly.pooled, card.ptab, npp_, nbl, runs_p, P.ikh, P.ikl, c, C}, nbl, 1, runs,
-               shape_.idx_d);
+      L.launch(q4("p_idx_envelope"), {Ly.pooled, card.ptab, npp_, runs_p, Ly.envelope, Ly.valid, c, C},
+               T / (shape_.idx_block * IDX_GROUP) + 1, 1, runs, shape_.idx_d);
       L.launch(q4("p_idx_qsplit"), {P.iq, P.iqh, P.iql}, T, 1, 1, shape_.idx_d);
       L.launch(kernel(c, attn_module, "p_idx_score_xmx"),
-               {P.iqh, P.iql, P.ikh, P.ikl, card.ptab, npp_, nbl, runs_p, P.scores, c, C}, (nbl + kIdxXmxBlocks - 1) / kIdxXmxBlocks,
+               {P.iqh, P.iql, Ly.pooled, card.ptab, npp_, nbl, runs_p, P.scores, c, C}, (nbl + kIdxXmxBlocks - 1) / kIdxXmxBlocks,
                (T + kIdxXmxRows - 1) / kIdxXmxRows, runs, 16 * kIdxXmxSg);
       L.launch(q4("p_idx_cand"), {P.scores, nbl, runs_p, P.blocks, P.bscores, P.cand, c, C}, T, 1, 1, 1024);
       const uint32_t *c0 = P.cand, *c1 = nullptr;

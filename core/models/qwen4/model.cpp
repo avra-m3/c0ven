@@ -881,15 +881,19 @@ void Model::load_card(Card &card) {
           L.vc = kv_region(card, x + 1, page_bytes, 1);
         }
         L.raw = kv_region(card, x + 2, KV_PAGE_CELLS * shape_.idx_key_bytes(), C);
-        L.pooled = reinterpret_cast<float *>(kv_region(card, x + 3, shape_.idx_d * 4, C));
+        L.pooled = kv_region(card, x + 3, shape_.pooled_bytes(), C);
       } else {
         if (!kv_res_) {
           L.kc = upload<uint8_t>(card, nullptr, cells * card.nkv * shape_.kv_head_bytes());
           L.vc = upload<uint8_t>(card, nullptr, cells * card.nkv * shape_.kv_head_bytes());
         }
         L.raw = upload<uint8_t>(card, nullptr, own * KV_PAGE_CELLS * shape_.idx_key_bytes());
-        L.pooled = upload<float>(card, nullptr, own * shape_.idx_d * 4);
+        L.pooled = upload<uint8_t>(card, nullptr, own * shape_.pooled_bytes());
       }
+      const size_t groups = (size_t)S * ((npp_ + IDX_GROUP - 1) / IDX_GROUP);
+      L.envelope = upload<uint8_t>(card, nullptr, groups * (2 * shape_.idx_d + sizeof(float)));
+      std::vector<uint32_t> invalid(groups);
+      L.valid = upload<uint32_t>(card, invalid.data(), groups * sizeof(uint32_t));
     }
     L.router = bf16_pair(blk(l, "ffn_gate_inp.weight"), blk(l, "ffn_gate_inp_shexp.weight"));
     L.sh_gate = mat(card, src(blk(l, "ffn_gate_shexp.weight")), {{f0, card.ff}});
@@ -954,6 +958,11 @@ void Model::load_card(Card &card) {
   card.Kt = fbuf(card.nkv * shape_.att_key);
   card.Vt = fbuf(card.nkv * shape_.att_key);
   card.idxq = fbuf(shape_.idx_h * shape_.idx_d + shape_.idx_d);
+  card.index_hi = upload<uint16_t>(card, nullptr, W * shape_.idx_h * shape_.idx_d * 2);
+  card.index_lo = upload<uint16_t>(card, nullptr, W * shape_.idx_h * shape_.idx_d * 2);
+  card.index_scale = fbuf(shape_.idx_h);
+  card.index_floor = fbuf(1);
+  card.index_groups = upload<uint32_t>(card, nullptr, W * ((nbl + IDX_GROUP / C - 1) / (IDX_GROUP / C)) * 4);
   card.scores = turns;
   card.bscores = fbuf(shape_.idx_blocks() + 1);
   card.att = turns;
@@ -1367,19 +1376,33 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
                card.nq + card.nkv, W, 1, shape_.att_key);
       // The indexer, split by position: each card scores its own blocks and sends its best; both merge the same.
       L.launch(q4("idx_prep"),
-               {card.idxq, Ly.iqn, Ly.raw, card.ptab, npp_, plan, rope_, c, C, yarn_fs_, yarn_low_, yarn_high_},
+               {card.idxq, Ly.iqn, Ly.raw, card.ptab, npp_, plan, rope_, c, C, yarn_fs_, yarn_low_, yarn_high_,
+                card.index_hi, card.index_lo, card.index_scale},
                shape_.idx_h + 1, W, 1, shape_.idx_d);
       L.together(false);
       L.launch(q4("idx_pool"),
                {Ly.raw, card.ptab, npp_, Ly.ikn, Ly.pooled, plan, rope_, c, C, yarn_fs_, yarn_low_, yarn_high_}, W, 1, 1,
                shape_.idx_d);
       uint32_t nbl = (opt_.max_ctx / shape_.idx_block + C - 1) / C;
-      L.launch(q4("idx_score"), {card.idxq, Ly.pooled, card.ptab, npp_, nbl, plan, card.scores, c, C},
-               (nbl + 63) / 64, W, 1, 64);
+      L.launch(q4("idx_envelope"), {Ly.pooled, card.ptab, npp_, plan, Ly.envelope, Ly.valid, c, C}, W, 1, 1,
+               shape_.idx_d);
+      const uint32_t lanes = rt_->cards()[c].is_hpg() ? 8 : 16, tile = 4 * IDX_GROUP / C;
+      auto score = [&](uint32_t first, uint32_t count) {
+        L.launch(q4("idx_score"), {card.index_hi, card.index_lo, card.index_scale, Ly.pooled, card.ptab, npp_, nbl,
+                                   plan, card.scores, c, C, Ly.envelope, Ly.valid, card.index_floor, first},
+                 (count + tile - 1) / tile, W, 1, 4 * lanes);
+      };
+      score(0, std::min(nbl, IDX_SEED));
+      if (nbl > IDX_SEED) {
+        L.launch(q4("idx_floor"), {card.scores, nbl, plan, card.index_floor, card.blocks, card.bscores, c, C},
+                 W, 1, 1, 1024);
+        score(IDX_SEED, nbl - IDX_SEED);
+      }
       // This card's list goes to its own memory, then in one copy to host memory: faster than the kernel writing
       // host memory a pair at a time.
       uint32_t *cand = icand_ + (size_t)Ly.idx * C * STEP_MAX_ROWS * shape_.idx_cand();
-      L.launch(q4("idx_cand"), {card.scores, nbl, plan, card.blocks, card.bscores, card.icand, c, C}, W, 1, 1, 1024);
+      L.launch(q4("idx_cand"), {card.scores, nbl, plan, card.blocks, card.bscores, card.icand, card.index_groups, c, C},
+               W, 1, 1, 1024);
       L.copy(cand + (size_t)c * STEP_MAX_ROWS * shape_.idx_cand(), card.icand, (size_t)W * shape_.idx_cand() * 4,
              (*events_)[idx_ev(Ly.idx, c)]);
       if (C > 1) L.wait({(*events_)[idx_ev(Ly.idx, 1 - c)]});

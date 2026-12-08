@@ -282,6 +282,10 @@ through host memory, and both merge them to the same choice. The keys are never 
 more exchange per attention layer. Copying every key to both cards would cost each card 214 MB at 262,144 tokens, the
 room for about 209 experts ([ADR-0033](adr/0033-paged-kv-kept-by-python.md), options not chosen).
 
+Qwen4-35B-A3B stores its pooled keys in signed bytes. Decode shares each key across verify rows from the same slot
+and skips groups whose upper score bound falls below the card's candidate cutoff.
+[ADR-0088](adr/0088-qwen4-pooled-index-keys.md) gives the bound and its limits.
+
 ## 5. Two cards: every layer split across both
 
 Each card holds and computes half of every layer

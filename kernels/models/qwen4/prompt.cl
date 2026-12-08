@@ -13,6 +13,7 @@
 
 // Row arithmetic and positions for packed prompt runs.
 #include "math.h"
+#include "index.h"
 
 #include "qwen-family/rotary.h"
 
@@ -382,7 +383,7 @@ __kernel void p_idx_prep(__global float *iq, __global const float *qn, __global 
 // Pools every block of this card the chunk completes: block b = pos0 / 4 + group, when 4b + 3 lies in the chunk;
 // rotated by the positions of its first cell, which is the table's entry 4 group. Groups (T / 4 + 1), 128.
 __kernel void p_idx_pool(__global const uchar *raw, __global const uint *pt, uint npp, __global const float *kn,
-                         __global float *pooled, __global const PromptPlan *runs, __global const uint *ppos_all,
+                         __global IndexKey *pooled, __global const PromptPlan *runs, __global const uint *ppos_all,
                          uint pstride, uint c, uint C, float fs, uint yl, uint yh) {
   __local float blk[Q_IDX_D], red[64];
   RUN_OF_GROUP()
@@ -398,23 +399,18 @@ __kernel void p_idx_pool(__global const uchar *raw, __global const uint *pt, uin
   float ss = wg_sum(mean * mean, red);
   blk[d] = mean * rsqrt(ss / (float)Q_IDX_D + Q_EPS) * kn[d];
   barrier(CLK_LOCAL_MEM_FENCE);
-  pooled[(ulong)lpage * Q_IDX_D + d] = rope_at(blk, d, ppos, Q_IDX_BLOCK * get_group_id(0), fs, yl, yh);
+  index_store(pooled + lpage, d, rope_at(blk, d, ppos, Q_IDX_BLOCK * get_group_id(0), fs, yl, yh));
 }
 
 static inline uint idx_own(uint nb, uint c, uint C) { return nb > c ? (nb - c + C - 1) / C : 0; }
 
-// The pooled keys of the blocks the runs' rows score, each split in two fp16 terms, x = hi + lo (p_idx_score_xmx):
-// kh, kl at the key's local page, as pooled. Groups (nb_max, 1, runs), Q_IDX_D.
-__kernel void p_idx_ksplit(__global const float *pooled, __global const uint *pt, uint npp, uint nb_max,
-                           __global const PromptPlan *runs, __global half *kh, __global half *kl, uint c, uint C) {
+__kernel void p_idx_envelope(__global const IndexKey *keys, __global const uint *pt, uint npp,
+                             __global const PromptPlan *runs, __global IndexEnvelope *env, __global uint *valid,
+                             uint c, uint C) {
   RUN_OF_GROUP()
-  const uint lb = get_group_id(0), d = get_local_id(0);
-  if (pp->n == 0 || lb >= idx_own((pp->pos0 + pp->n) / Q_IDX_BLOCK, c, C)) return;
-  const ulong at = (ulong)(kv_page(pt, npp, pp->slot, (lb * C + c) * Q_IDX_BLOCK) / C) * Q_IDX_D + d;
-  const float x = pooled[at];
-  const half h = convert_half(x);
-  kh[at] = h;
-  kl[at] = convert_half(x - (float)h);
+  uint g = pp->pos0 / (Q_IDX_BLOCK * IDX_GROUP) + get_group_id(0);
+  if (!pp->n || g * (Q_IDX_BLOCK * IDX_GROUP) >= pp->pos0 + pp->n) return;
+  index_envelope(keys, pt, npp, pp->slot, g, pp->pos0 + pp->n, env, valid, c, C);
 }
 
 // The chunk's indexer queries (iq, [row][Q_IDX_H + 1][Q_IDX_D]: the heads, then the raw key) split in two fp16 terms
