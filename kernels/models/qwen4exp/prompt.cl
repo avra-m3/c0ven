@@ -19,22 +19,7 @@
 #define RT_SG 32
 #include "route.h"
 
-static inline float rope(__local const float *x, uint d, uint pos, float fs, uint yl, uint yh) {
-  if (d >= Q_ROT) return x[d];
-  uint i = d % (Q_ROT / 2);
-  float theta = q_yarn_theta((float)pos * pow(Q_ROPE_BASE, -2.0f * (float)i / (float)Q_ROT), i, fs, yl, yh);
-  float m = q_yarn_scale(fs), c = cos(theta) * m, s = sin(theta) * m;
-  return d < Q_ROT / 2 ? x[i] * c - x[i + Q_ROT / 2] * s : x[i] * s + x[i + Q_ROT / 2] * c;
-}
-
-// Interleaved M-RoPE, as in layer.cl, by the positions of cell e of the chunk's table (step.h: (t, h, w, 0) per cell
-// from the chunk's first block).
-static inline float rope_at(__local const float *x, uint d, __global const uint *ppos, uint e, float fs, uint yl,
-                            uint yh) {
-  uint i = d % (Q_ROT / 2), m = i % 3;
-  return rope(x, d, ppos[4 * e + ((m == 1 && i < 3 * Q_ROPE_SEC_H) ? 1 : (m == 2 && i < 3 * Q_ROPE_SEC_W) ? 2 : 0)], fs, yl,
-              yh);
-}
+#include "qwen-family/rotary.h"
 
 // The table's entry for chunk row t.
 static inline uint pos_entry(__global const PromptPlan *pp, uint t) { return pp->pos0 % Q_IDX_BLOCK + t; }
