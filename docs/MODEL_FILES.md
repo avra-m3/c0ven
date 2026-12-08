@@ -187,6 +187,9 @@ is in [spec/MODEL_VISION.md](spec/MODEL_VISION.md).
 
 ### The MTP layer
 
+Fetching the MTP tensors separately is a workaround. The MTP layer belongs inside the model file, but the released
+GGUFs leave it out, so `tools.mtp_fetch` takes it from the BF16 checkpoint.
+
 Run the command for your model from the checkout, with the server stopped. Give `--dir` the `mtp/` directory
 beside the GGUF. If `dflash/` is present, [select the MTP directory explicitly](#pointing-the-engine-at-the-files).
 
