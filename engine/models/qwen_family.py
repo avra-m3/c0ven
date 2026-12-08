@@ -408,7 +408,7 @@ def model_memory(
         groups = (context + 16 * PAGE_CELLS - 1) // (16 * PAGE_CELLS)
         # Each group's min, max, scale and validity word; the compacted group map for each decode row.
         rows = 16  # shared/step.h: STEP_MAX_ROWS
-        heads = table.field(f"{table.architecture}.attention.indexer.head_count")
+        heads = _int(table, f"{table.architecture}.attention.indexer.head_count")
         query = rows * (heads * (2 * FP16 * key_values + F32) + F32)
         return query + groups * (slots * layers * (2 * key_values + 2 * F32) + rows * F32)
 
