@@ -74,6 +74,7 @@ struct DfConfig {
   uint32_t embd, heads, kv_heads, ff;
   float rope_base;
   int32_t mask_token = 0;                     // the token of a block's rows after its first: mask_token_id
+  bool is_causal = false;                     // causal mask within the draft block (config.json is_causal)
   std::array<uint32_t, DF_LAYERS> attention_inputs{};  // mixer inputs of the blocks after target_layer_ids
   void check_target_layers(uint32_t layers) const;
 };

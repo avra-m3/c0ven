@@ -10,17 +10,28 @@
 int main() {
   const auto dir = std::filesystem::temp_directory_path() / ("qwen4_draft_config." + std::to_string(getpid()));
   std::filesystem::create_directories(dir);
-  auto write = [&](uint32_t heads) {
+  auto write = [&](uint32_t heads, const char *extra = "") {
     std::ofstream(dir / "config.json") << R"({"hidden_size":2048,"head_dim":128,"num_hidden_layers":5,
       "num_key_value_heads":2,"num_attention_heads":)" << heads << R"(,"intermediate_size":6144,
-      "rope_parameters":{"rope_theta":10000000},"rms_norm_eps":0.000001,"sliding_window":2048,
-      "dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,
+      "rope_parameters":{"rope_theta":10000000},"rms_norm_eps":0.000001,"sliding_window":2048,)"
+      << extra << R"("dflash_config":{"block_size":8,"conv_group_size":16,"conv_kernel_size":2,
       "mask_token_id":248077,"target_layer_ids":[19,23,27,31,35]}})";
   };
   write(16);
   const auto config = engine::qwen4::read_df_config(dir.string());
   EXPECT(config.embd == 2048 && config.heads == 16 && config.kv_heads == 2 && config.ff == 6144, "draft dimensions");
   EXPECT(config.rope_base == 10000000, "draft rotation");
+  EXPECT(!config.is_causal, "is_causal defaults to false when absent");
+  write(16, R"("is_causal":true,)");
+  EXPECT(engine::qwen4::read_df_config(dir.string()).is_causal, "is_causal true");
+  write(16, R"("is_causal":false,)");
+  EXPECT(!engine::qwen4::read_df_config(dir.string()).is_causal, "is_causal false");
+  write(16, R"("is_causal":1,)");
+  try {
+    engine::qwen4::read_df_config(dir.string());
+    EXPECT(false, "non-boolean is_causal accepted");
+  } catch (const std::runtime_error &) {}
+  write(16);
   const std::array<uint32_t, 5> layers{20, 24, 28, 32, 36};
   EXPECT(config.attention_inputs == layers, "mixed inputs follow the configured target layers");
   config.check_target_layers(40);
