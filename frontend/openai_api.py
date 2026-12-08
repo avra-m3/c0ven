@@ -179,7 +179,11 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     effort = kwargs.get("reasoning_effort")
     asked = body.get("reasoning_effort")
     enable = None
-    if effort is None and isinstance(asked, str):
+    if effort is not None:
+        if isinstance(effort, str) and effort in THINKING_OFF:
+            effort = None
+            enable = False
+    elif isinstance(asked, str):
         if asked not in EFFORTS:
             raise BadRequest(f"reasoning_effort {asked!r} is not one of {sorted(EFFORTS)}")
         if asked in THINKING_OFF:

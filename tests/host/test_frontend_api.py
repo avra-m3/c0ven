@@ -179,6 +179,32 @@ def test_template_effort_overrides_top_level_off(model: Model, engine: FakeEngin
         assert engine.prompts == [expected]
 
 
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize("effort", ["off", "none"])
+def test_chat_template_kwargs_reasoning_effort_off_disables_thinking(
+    model: Model, engine: FakeEngine, tokenizer: Tokenizer, path: str, effort: str
+):
+    template = ChatTemplate(
+        "{% if enable_thinking is not defined %}{% set enable_thinking = true %}{% endif %}"
+        "{% if reasoning_effort is defined and reasoning_effort not in ['low', 'medium', 'high'] %}"
+        "{{ raise_exception('invalid effort') }}{% endif %}"
+        "{% if enable_thinking %}<think>{% else %}<think></think>{% endif %}"
+    )
+    body = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 50,
+        "chat_template_kwargs": {"reasoning_effort": effort},
+    }
+    with TestClient(create_app(replace(model, template=template), engine)) as c:
+        r = c.post(path, json=body)
+    assert r.status_code == 200, r.text
+    expected = tokenizer.encode("<think></think>").ids
+    if path == "/v1/messages/count_tokens":
+        assert r.json() == {"input_tokens": len(expected)}
+    else:
+        assert engine.prompts == [expected]
+
+
 def prompt_with(
     model: Model, engine: FakeEngine, tokenizer: Tokenizer, *, template: str, path: str, body: dict[str, object]
 ) -> str:

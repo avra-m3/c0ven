@@ -258,6 +258,28 @@ def test_content_that_looks_like_a_tag(step: int):
 def test_without_tools_a_tool_call_is_text():
     out = "<tool_call>x</tool_call>"
     assert joined(pieces_of(out, False, 1, tools=False))[1] == out
+    assert joined(pieces_of(out, True, 1, tools=False)) == (out, "", [])
+
+
+@pytest.mark.parametrize("step", [1, 3, 1000])
+@pytest.mark.parametrize("reasoning_by_id", [False, True])
+def test_tool_call_closes_reasoning_when_think_end_is_omitted(step: int, reasoning_by_id: bool):
+    out = (
+        "Check the weather.\n<tool_call>\n<function=get_weather>\n<parameter=city>\n"
+        "Paris\n</parameter>\n</function>\n</tool_call>"
+    )
+    r, c, calls = joined(pieces_of(out, True, step, reasoning_by_id=reasoning_by_id))
+    assert (r, c) == ("Check the weather.", "")
+    assert [(x.name, x.arguments) for x in calls] == [("get_weather", {"city": "Paris"})]
+
+
+def test_end_reasoning_flushes_partial_tool_call_prefix():
+    p = OutputParser(True, reasoning_by_id=True)
+    got = list(p.feed("plan <tool"))
+    got += list(p.end_reasoning())
+    got += list(p.feed("answer"))
+    got += list(p.finish())
+    assert joined(got) == ("plan <tool", "answer", [])
 
 
 def test_reasoning_cut_short_by_length():

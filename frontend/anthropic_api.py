@@ -272,8 +272,13 @@ def conversation(
         effort = output_effort
     kwargs = obj(body.get("chat_template_kwargs") or {}, "chat_template_kwargs")
     level = efforts.nearest(effort) if isinstance(effort, str) and effort not in THINKING_OFF else None
-    level = kwargs.get("reasoning_effort", level)
-    if enable is None and level is None and effort in THINKING_OFF:
+    if "reasoning_effort" in kwargs:
+        level = kwargs["reasoning_effort"]
+        if isinstance(level, str) and level in THINKING_OFF:
+            level = None
+            if enable is None:
+                enable = False
+    elif enable is None and level is None and effort in THINKING_OFF:
         enable = False
     return (
         Conversation(
