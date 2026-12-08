@@ -499,9 +499,13 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   static constexpr uint64_t kArenaPiece = 1ull << 30;
   uint8_t *arena_at_ = nullptr;  // the arena's current piece, and what is left of it
   uint64_t arena_left_ = 0;
+  struct Unmap {
+    size_t bytes;
+    void operator()(void *map) const noexcept;
+  };
+  using Mapping = std::unique_ptr<void, Unmap>;
   struct AnonPiece {
-    void *map;         // the mapping, unmapped at the end
-    size_t map_bytes;
+    Mapping map;
     uint8_t *at;       // the piece: 2 MiB aligned, kArenaPiece bytes
     uint64_t used;     // bytes of it arena_piece has handed out
     bool in_huge;      // it may take huge pages (kKeepFreeHuge)
