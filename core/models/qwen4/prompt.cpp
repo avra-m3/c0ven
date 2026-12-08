@@ -582,8 +582,17 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                64);
       L.launch(q4("p_gdn_l2norm"), {P.u, nch, pp}, 2 * card.nkh, T, 1, shape_.gdn_d);
       L.launch(q4("p_gdn_gates"), {P.ab, Ly.A, Ly.dt, card.nvh, pp, P.gb}, 1, T, 1, 64);
-      L.launch(kernel(c, "qwen4_35b_gdn", "p_gdn_recur"),
-               {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw}, card.nvh * 8, 1, runs, 64);
+      // The convolution no longer reads P.m. Its nch-wide rows hold one block's coefficient row per value head.
+      if (!rt_->cards()[c].is_hpg() && nch >= card.nvh * Q_GDN_COEFS) {
+        L.launch(kernel(c, "qwen4_35b_gdn_chunk", "p_gdn_gram"), {P.u, nch, P.gb, card.nkh, card.nvh, runs_p, runs, P.m},
+                 card.nvh, T, 1, 128);
+        L.launch(kernel(c, "qwen4_35b_gdn_chunk", "p_gdn_chunk"),
+                 {P.u, nch, P.gb, P.m, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw},
+                 card.nvh, shape_.gdn_d / Q_GDN_COLS, runs, 256);
+      } else {
+        L.launch(kernel(c, "qwen4_35b_gdn", "p_gdn_recur"),
+                 {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw}, card.nvh * 8, 1, runs, 64);
+      }
       L.launch(q4("p_gdn_out"), {P.raw, P.z, Ly.ssm_norm, card.nvh, pp, P.o16}, card.nvh, T, 1, shape_.gdn_d);
       dense(Ly.out, P.o16, nvo, P.part, shape_.embd, true, peer_part(0), sent(0));
     } else {

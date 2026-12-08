@@ -203,6 +203,12 @@ consecutive tokens of up to four sequences (`Model::prompt_runs`):
   ([the record](measurements/MEASUREMENTS.md#2026-10-15-prompt-exchange-stores)).
 - `Options::trace` times every kernel of the chunk's lists; `Model::prompt_trace` sums them per kernel.
 
+On Xe2, the Qwen4-35B prompt path processes the DeltaNet recurrence in blocks of up to 64 tokens per run.
+[`p_gdn_gram`](../kernels/models/qwen4/prompt_gdn_chunk.cl) writes the decayed key/key and query/key dot products
+over the convolution input buffer after its last read. `p_gdn_chunk` solves the lower triangular system for
+32 value columns per work-group. The last state of each block enters the next; a run writes only its slot's state.
+Alchemist keeps the token-by-token recurrence.
+
 The C ABI reads a prompt piece of up to the plan's `window_rows` tokens (64 when it says 0) with no image in it as
 decode windows instead: up to 8
 forced rows a window, each committed whole, with the draft layer reading every row (`prompt_windows` in
