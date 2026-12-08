@@ -66,7 +66,9 @@ engine_test(attn_test GPU SOURCES attn_test.cpp)
 engine_test(yarn_kernel_test GPU SOURCES yarn_kernel_test.cpp)
 engine_test(vision_test GPU SOURCES vision_test.cpp)
 engine_test(encoder_test GPU SOURCES encoder_test.cpp)
-set_tests_properties(encoder_test PROPERTIES TIMEOUT 1800)
+engine_test(qwen4_encoder_test GPU SOURCES encoder_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference/qwen4/vision)
+target_compile_definitions(qwen4_encoder_test PRIVATE TEST_QWEN4)
+set_tests_properties(encoder_test qwen4_encoder_test PROPERTIES TIMEOUT 1800)
 engine_test(batch_test GPU SOURCES batch_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
 engine_test(pack_test GPU SOURCES pack_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
 engine_test(mtp_provider_gpu_test GPU SOURCES mtp_provider_gpu_test.cpp)
@@ -81,18 +83,25 @@ engine_test(dflash_test GPU SOURCES dflash_test.cpp ARGS ${CMAKE_SOURCE_DIR}/ref
 engine_test(qwen4_dflash_test GPU SOURCES dflash_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
 target_compile_definitions(qwen4_dflash_test PRIVATE TEST_QWEN4)
 engine_test(kl_test GPU SOURCES kl_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference/kl-set.jsonl kl-base-bf16.bin)
-set_tests_properties(kl_test PROPERTIES TIMEOUT 1800)
+engine_test(qwen4_kl_test GPU SOURCES kl_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference/kl-set.jsonl
+  ${CMAKE_SOURCE_DIR}/reference/qwen4-kl-base-bf16.bin)
+target_compile_definitions(qwen4_kl_test PRIVATE TEST_QWEN4)
+set_tests_properties(kl_test qwen4_kl_test PROPERTIES TIMEOUT 1800)
 
 # The C ABI, from C, through the shared library.
-add_executable(api_test api_test.c)
-target_link_libraries(api_test PRIVATE engine)
-target_include_directories(api_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
-add_test(NAME api_test COMMAND api_test /models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf)
-set_tests_properties(api_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 900)
 get_property(kernels GLOBAL PROPERTY ENGINE_KERNEL_TARGETS)
-add_dependencies(api_test ${kernels})
+foreach(test api_test qwen4_api_test)
+  add_executable(${test} api_test.c api_test_metadata.cpp)
+  target_link_libraries(${test} PRIVATE engine engine_core)
+  target_include_directories(${test} PRIVATE ${CMAKE_SOURCE_DIR}/include)
+  add_dependencies(${test} ${kernels})
+endforeach()
+add_test(NAME api_test COMMAND api_test /models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf)
+target_compile_definitions(qwen4_api_test PRIVATE TEST_QWEN4)
+add_test(NAME qwen4_api_test COMMAND qwen4_api_test)
+set_tests_properties(api_test qwen4_api_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 900)
 
 # Numerical agreement cannot make a run with the wrong arena backing pass.
 set_tests_properties(batch_test pack_test mtp_provider_gpu_test qwen4_mtp_provider_gpu_test dflash_provider_gpu_test
-  qwen4_dflash_provider_gpu_test dflash_test qwen4_dflash_test kl_test encoder_test
-  api_test PROPERTIES FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+  qwen4_dflash_provider_gpu_test dflash_test qwen4_dflash_test kl_test qwen4_kl_test encoder_test qwen4_encoder_test
+  api_test qwen4_api_test PROPERTIES FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
