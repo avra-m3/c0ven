@@ -16,6 +16,10 @@ if TYPE_CHECKING:
 class ModelSetup(Protocol):
     """What the engine process and `tools/plan.py` take from a model's setup module."""
 
+    def working_key(self) -> str:
+        """Model-specific options that affect measured working memory; empty if there are none."""
+        ...
+
     def open_config(
         self,
         model: Path | None,

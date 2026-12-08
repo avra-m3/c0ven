@@ -25,7 +25,12 @@ from engine.models.qwen_family import CPU_WORKERS, draft_dir, file_table, open_f
 if TYPE_CHECKING:
     from engine.scheduler import CheckpointRule
 
-__all__ = ["checkpoint_rule", "draft_dir", "memory_plan", "open_config", "vision_file"]
+__all__ = ["checkpoint_rule", "draft_dir", "memory_plan", "open_config", "vision_file", "working_key"]
+
+
+def working_key() -> str:
+    """Flash-Next has no extra memory options beyond the common cache key."""
+    return ""
 
 
 def memory_plan(

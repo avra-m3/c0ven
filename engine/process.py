@@ -621,9 +621,10 @@ def main(argv: list[str] | None = None) -> int:
     working: Path | None = None
     cost: Path | None = None
     if native and (cache := cache_dir()) and args.model is not None:
-        working = working_file(
-            Path(cache), args.model, options, f"draft={draft} vision={vision} deterministic={args.deterministic}"
-        )
+        more = f"draft={draft} vision={vision} deterministic={args.deterministic}"
+        if model_key := model.working_key():
+            more += f" {model_key}"
+        working = working_file(Path(cache), args.model, options, more)
         # The scheduler's cost model, under the same key: its times follow the model file, the engine and the options.
         cost = working.with_name(f"cost-{working.name.removeprefix('working-')}")
         if (kept := read_working(working)) is not None:

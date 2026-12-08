@@ -171,3 +171,12 @@ def test_rotated_kv_rejects_an_unknown_storage_format(monkeypatch: pytest.Monkey
     monkeypatch.setenv("ENGINE_QWEN4_KV", "4")
     with pytest.raises(PlanError, match="ENGINE_QWEN4_KV"):
         setup.open_config(None, plan_options())
+
+
+def test_working_memory_key_tracks_target_cache_format(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("ENGINE_QWEN4_KV", raising=False)
+    default = setup.working_key()
+    monkeypatch.setenv("ENGINE_QWEN4_KV", "q8")
+    assert setup.working_key() == default
+    monkeypatch.setenv("ENGINE_QWEN4_KV", "q4")
+    assert setup.working_key() != default

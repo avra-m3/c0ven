@@ -15,12 +15,21 @@ from engine.models.qwen4exp.turns import checkpoint_rule as rule_of
 from engine.models.qwen_family import CPU_WORKERS, draft_dir, model_memory, open_from_plan, vision_file
 from engine.scheduler import CheckpointRule
 
-__all__ = ["checkpoint_rule", "draft_dir", "open_config", "vision_file"]
+__all__ = ["checkpoint_rule", "draft_dir", "open_config", "vision_file", "working_key"]
 
 
 # Fixed working bytes past the reserve and native weights.
 # See docs/measurements/MEASUREMENTS.md#2026-12-06-qwen-weight-fit.
 _WORKING = {1: 1_211_416_576, 2: 991_420_416}
+
+
+def _kv_format() -> str:
+    return os.environ.get("ENGINE_QWEN4_KV", "q8")
+
+
+def working_key() -> str:
+    """The target cache format used to index measured working memory."""
+    return f"kv={_kv_format()}"
 
 
 def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> CheckpointRule:
@@ -40,7 +49,7 @@ def open_config(
     """Plan for the Qwen4 GGUF, or the committed 35B table if model is None. A draft directory supplies its shapes;
     without one the plan has no drafter. `table_cache` caches GGUF headers. Raise ValueError for an unsupported MTP
     router or PlanError if the plan does not fit or the DFlash width does not match."""
-    fmt = os.environ.get("ENGINE_QWEN4_KV", "q8")
+    fmt = _kv_format()
     if fmt not in {"q4", "q8"}:
         raise PlanError("ENGINE_QWEN4_KV must be q8 or q4")
     table = table_of(model, table_cache)
