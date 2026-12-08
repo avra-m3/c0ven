@@ -130,6 +130,38 @@ def test_responses_replayed_reasoning_is_kept(client: TestClient, engine: FakeEn
     assert "<think>\nEarlier thought.\n</think>" in prompt
 
 
+def test_responses_replayed_reasoning_with_content_and_summary_is_not_doubled(
+    client: TestClient, engine: FakeEngine, tokenizer: Tokenizer
+):
+    item = {
+        "type": "reasoning",
+        "content": [{"type": "reasoning_text", "text": "Earlier thought."}],
+        "summary": [{"type": "summary_text", "text": "Earlier thought."}],
+    }
+    responses(client, input=[item, {"role": "user", "content": "hi"}])
+    prompt = tokenizer.decode(engine.prompts[0], skip_special_tokens=False)
+    assert "<think>\nEarlier thought.\n</think>" in prompt
+    assert prompt.count("Earlier thought.") == 1
+
+
+@pytest.mark.parametrize("summary", ["auto", "concise", "detailed"])
+def test_responses_reasoning_summary_when_asked(client: TestClient, engine: FakeEngine, summary: str):
+    engine.output = f"Hmm.\n{THINK_END}\n\nHello."
+    body = responses(client, reasoning={"summary": summary})
+    assert body["reasoning"]["summary"] == summary
+    reasoning = body["output"][0]
+    assert reasoning["content"] == [{"type": "reasoning_text", "text": "Hmm."}]
+    assert reasoning["summary"] == [{"type": "summary_text", "text": "Hmm."}]
+
+
+def test_responses_no_reasoning_summary_unless_asked(client: TestClient, engine: FakeEngine):
+    engine.output = f"Hmm.\n{THINK_END}\n\nHello."
+    body = responses(client, reasoning={"effort": "high"})
+    assert body["reasoning"]["summary"] is None
+    assert body["output"][0]["summary"] == []
+    assert body["output"][0]["content"] == [{"type": "reasoning_text", "text": "Hmm."}]
+
+
 @pytest.mark.parametrize("effort", ["none", "off"])
 def test_responses_effort_turns_thinking_off(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer, effort: str):
     engine.output = "Hello."
@@ -310,6 +342,58 @@ def test_responses_stream_events_and_parity(client: TestClient, engine: FakeEngi
     assert [item["type"] for item in completed["output"]] == [item["type"] for item in json_body["output"]]
     assert completed["output"][0]["content"] == json_body["output"][0]["content"]
     assert completed["output"][1]["content"] == json_body["output"][1]["content"]
+
+
+def test_responses_stream_reasoning_summary_events(client: TestClient, engine: FakeEngine):
+    engine.output = f"Hmm.\n{THINK_END}\n\nHi!"
+    events = responses_stream(client, reasoning={"summary": "auto"})
+    names = [name for name, _ in events]
+    assert [data["sequence_number"] for _, data in events] == list(range(len(events)))
+    deltas = ("response.reasoning_text.delta", "response.reasoning_summary_text.delta", "response.output_text.delta")
+    structural = [name for name in names if name not in deltas]
+    assert structural == [
+        "response.created",
+        "response.in_progress",
+        "response.output_item.added",
+        "response.reasoning_summary_part.added",
+        "response.reasoning_text.done",
+        "response.reasoning_summary_text.done",
+        "response.reasoning_summary_part.done",
+        "response.output_item.done",
+        "response.output_item.added",
+        "response.content_part.added",
+        "response.output_text.done",
+        "response.content_part.done",
+        "response.output_item.done",
+        "response.completed",
+    ]
+    # Each reasoning piece is followed by its summary delta, in the same reasoning item.
+    first = names.index("response.reasoning_summary_part.added")
+    last = names.index("response.reasoning_text.done")
+    pairs = names[first + 1 : last]
+    pair = ["response.reasoning_text.delta", "response.reasoning_summary_text.delta"]
+    assert pairs
+    assert pairs == pair * (len(pairs) // 2)
+
+    item = next(data["item"] for name, data in events if name == "response.output_item.added")
+    assert item["summary"] == []
+    by_name = {name: data for name, data in events if name and name.startswith("response.reasoning_summary_")}
+    for name, data in by_name.items():
+        assert data["item_id"] == item["id"], name
+        assert data["output_index"] == 0, name
+        assert data["summary_index"] == 0, name
+    assert by_name["response.reasoning_summary_part.added"]["part"] == {"type": "summary_text", "text": ""}
+    summary_deltas = [data for name, data in events if name == "response.reasoning_summary_text.delta"]
+    assert set(summary_deltas[0]) == {"type", "sequence_number", "item_id", "output_index", "summary_index", "delta"}
+    assert "".join(data["delta"] for data in summary_deltas) == "Hmm."
+    assert by_name["response.reasoning_summary_text.done"]["text"] == "Hmm."
+    assert by_name["response.reasoning_summary_part.done"]["part"] == {"type": "summary_text", "text": "Hmm."}
+
+    done = next(data["item"] for name, data in events if name == "response.output_item.done")
+    assert done["summary"] == [{"type": "summary_text", "text": "Hmm."}]
+    assert done["content"] == [{"type": "reasoning_text", "text": "Hmm."}]
+    completed = next(data["response"] for name, data in events if name == "response.completed")
+    assert completed["output"][0] == done
 
 
 def test_responses_stream_function_call_events(client: TestClient, engine: FakeEngine):

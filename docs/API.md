@@ -38,6 +38,8 @@ that fills the context is refused, never truncated.
 Only `function` tools are supported; other tool types return 400. `tool_choice` accepts `auto` and `none`.
 `reasoning.effort` accepts the OpenAI levels (`none` and `off` turn thinking off) and maps to the nearest level the
 template accepts. `include` accepts `reasoning.encrypted_content`; the server returns reasoning as text instead.
+With `reasoning.summary` set, each reasoning item also returns its full text as its summary, and streaming adds the
+reasoning summary events.
 `text.format` accepts `text`, `json_object` and `json_schema`; JSON output is prompted and checked.
 
 The response's `output` holds `reasoning`, `message` and `function_call` items in the order the model wrote them.

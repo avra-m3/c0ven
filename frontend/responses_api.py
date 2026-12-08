@@ -35,10 +35,12 @@ _ENCRYPTED = "reasoning.encrypted_content"
 
 @dataclass(frozen=True, slots=True)
 class Meta:
-    """The static request fields a response echoes, and whether non-streaming output is checked as JSON."""
+    """The static request fields a response echoes, whether non-streaming output is checked as JSON, and whether
+    reasoning items also carry their text as a summary, which the request asks for with `reasoning.summary`."""
 
     echo: JSONObject
     check_json: bool
+    summary: bool
 
 
 def _req_str(d: JSONObject, key: str, what: str) -> str:
@@ -329,7 +331,7 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     }
     schemas = {str(t["name"]): obj(t["parameters"], "parameters") for t in flat} if active_tools else None
     request = Request(conversation, settings_from(body, defaults), max_out, (), schemas, tuple(images))
-    return request, boolean(body.get("stream")) is True, Meta(echo, check_json)
+    return request, boolean(body.get("stream")) is True, Meta(echo, check_json, summary is not None)
 
 
 def _id(prefix: str) -> str:
@@ -340,14 +342,19 @@ def _text_part(text: str) -> JSONObject:
     return {"type": "output_text", "text": text, "annotations": [], "logprobs": []}
 
 
-def _reasoning_item(item_id: str, status: str, text: str = "") -> JSONObject:
+def _reasoning_item(item_id: str, status: str, text: str = "", summary: bool = False) -> JSONObject:
+    # The summary is the full reasoning: the server does not shorten it.
     return {
         "id": item_id,
         "type": "reasoning",
         "status": status,
-        "summary": [],
+        "summary": [_summary_part(text)] if summary and text else [],
         "content": [{"type": "reasoning_text", "text": text}] if text else [],
     }
+
+
+def _summary_part(text: str) -> JSONObject:
+    return {"type": "summary_text", "text": text}
 
 
 def _message_item(item_id: str, status: str, content: list[JSONObject]) -> JSONObject:
@@ -406,7 +413,7 @@ def _document(
     }
 
 
-def _items(pieces: list[Piece], final_status: str) -> list[JSONObject]:
+def _items(pieces: list[Piece], final_status: str, summary: bool) -> list[JSONObject]:
     """Build output items in generation order, coalescing consecutive reasoning and text pieces."""
     out: list[JSONObject] = []
     kind: Literal["reasoning", "message"] | None = None
@@ -415,7 +422,7 @@ def _items(pieces: list[Piece], final_status: str) -> list[JSONObject]:
     def flush(status: str) -> None:
         nonlocal kind
         if kind == "reasoning":
-            out.append(_reasoning_item(_id("rs"), status, "".join(chunks)))
+            out.append(_reasoning_item(_id("rs"), status, "".join(chunks), summary))
         elif kind == "message":
             out.append(_message_item(_id("msg"), status, [_text_part("".join(chunks))]))
         kind = None
@@ -451,9 +458,8 @@ def response(result: Result, model: str, meta: Meta) -> JSONObject:
         check_json_output("".join(result.content), end)
     status = _status(end)
     item_status = "completed" if status == "completed" else "incomplete"
-    return _document(
-        _id("resp"), int(time.time()), status, _items(result.items, item_status), meta=meta, model=model, end=end
-    )
+    output = _items(result.items, item_status, meta.summary)
+    return _document(_id("resp"), int(time.time()), status, output, meta=meta, model=model, end=end)
 
 
 async def stream_events(pieces: AsyncIterator[Piece | End], model: str, meta: Meta) -> AsyncIterator[SSE]:
@@ -473,6 +479,9 @@ async def stream_events(pieces: AsyncIterator[Piece | End], model: str, meta: Me
     def part_ev(kind: str, **fields: object) -> SSE:
         return ev(kind, item_id=open_id, output_index=open_idx, content_index=0, **fields)
 
+    def summary_ev(kind: str, **fields: object) -> SSE:
+        return ev(kind, item_id=open_id, output_index=open_idx, summary_index=0, **fields)
+
     def close(status: str) -> list[SSE]:
         nonlocal open_kind
         if open_kind is None:
@@ -481,12 +490,14 @@ async def stream_events(pieces: AsyncIterator[Piece | End], model: str, meta: Me
         chunks.clear()
         was, open_kind = open_kind, None
         if was == "reasoning":
-            item = _reasoning_item(open_id, status, text)
+            item = _reasoning_item(open_id, status, text, meta.summary)
             output.append(item)
-            return [
-                part_ev("response.reasoning_text.done", text=text),
-                ev("response.output_item.done", output_index=open_idx, item=item),
-            ]
+            out = [part_ev("response.reasoning_text.done", text=text)]
+            if meta.summary:
+                out.append(summary_ev("response.reasoning_summary_text.done", text=text))
+                out.append(summary_ev("response.reasoning_summary_part.done", part=_summary_part(text)))
+            out.append(ev("response.output_item.done", output_index=open_idx, item=item))
+            return out
         part = _text_part(text)
         item = _message_item(open_id, status, [part])
         output.append(item)
@@ -507,6 +518,8 @@ async def stream_events(pieces: AsyncIterator[Piece | End], model: str, meta: Me
             out.append(
                 ev("response.output_item.added", output_index=open_idx, item=_reasoning_item(open_id, "in_progress"))
             )
+            if meta.summary:
+                out.append(summary_ev("response.reasoning_summary_part.added", part=_summary_part("")))
         else:
             open_id = _id("msg")
             out.append(
@@ -536,6 +549,8 @@ async def stream_events(pieces: AsyncIterator[Piece | End], model: str, meta: Me
                     yield event
                 chunks.append(t)
                 yield part_ev("response.reasoning_text.delta", delta=t)
+                if meta.summary:
+                    yield summary_ev("response.reasoning_summary_text.delta", delta=t)
             case Content(text=t):
                 for event in ensure("message"):
                     yield event
