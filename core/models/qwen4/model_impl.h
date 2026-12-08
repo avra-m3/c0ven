@@ -210,7 +210,6 @@ struct Model::Card {
   std::map<uint32_t, std::unique_ptr<ze::List>> lists;    // the decode step, per width (kStepWidths)
   std::map<uint32_t, uint64_t *> trace;                 // their timestamps, with Options::trace
   std::unique_ptr<ze::List> commit;                     // a window's commit (CommitPlan)
-  float *Sw = nullptr;                                  // a window's DeltaNet state past its first row
   std::unique_ptr<PromptCard> pc;
   std::unique_ptr<MtpCard> mtp;  // the draft layer (mtp.cpp)
   std::unique_ptr<DfCard> df;    // the DFlash 2 drafter (dflash.cpp)

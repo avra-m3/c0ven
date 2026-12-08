@@ -987,7 +987,6 @@ void Model::load_card(Card &card) {
   card.ab = fbuf(2 * card.nvh);
   card.gb = fbuf(2 * card.nvh);
   card.u = fbuf(card.nch);
-  card.Sw = upload<float>(card, nullptr, (size_t)card.nvh * shape_.gdn_d * shape_.gdn_d * 4);
   card.o = fbuf(std::max(card.nvh * shape_.gdn_d, card.nq * shape_.att_key));
   card.Q = fbuf(card.nq * 2 * shape_.att_key);
   card.Kt = fbuf(card.nkv * shape_.att_key);
@@ -1438,7 +1437,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       L.launch(q4("gdn_conv"), {card.m, Ly.conv, Ly.conv_state, Ly.conv_stride, card.nch, 2 * card.nkh, plan, Ly.wu,
                                 Ly.wm}, card.nch / shape_.gdn_d, 1, 1, shape_.gdn_d);
       L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
-                                 card.nkh, card.nvh, plan, card.o, card.Sw, card.oa8}, card.nvh, W, 1,
+                                 card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1,
                4 * shape_.gdn_d);
       out_product(Ly.out, p1, l);
     } else {
