@@ -117,8 +117,8 @@ def kv_per_slot(shapes: dict[str, tuple[int, ...]], context: int, cards: int) ->
     return sum(2 * DFLASH_RING * (rows // cards) * 4 for _, rows in keys)
 
 
-def draft_per_card(shapes: dict[str, tuple[int, ...]], cards: int) -> int:
-    """The drafter's weights on each card."""
+def draft_per_card(shapes: dict[str, tuple[int, ...]], cards: int, *, q8_dflash: bool = False) -> int:
+    """Bytes of draft weights per card. With q8_dflash the DFlash projections occupy Q8_0 blocks."""
     total = _mtp_slots(shapes, cards) if any(n.startswith("mtp.") for n in shapes) else 0
     for name, shape in shapes.items():
         if _UNUSED in name or name.startswith(_MTP_MLP + "experts."):
@@ -126,6 +126,13 @@ def draft_per_card(shapes: dict[str, tuple[int, ...]], cards: int) -> int:
         values = math.prod(shape)
         if "norm" in name or name.endswith("base_kernel"):  # widened from BF16 to F32 at the load
             total += values * 4
+        elif (
+            q8_dflash
+            and not name.startswith("mtp.")
+            and (name == "fc.weight" or name.endswith((*_SPLIT, "kernel_projection.weight")))
+        ):
+            per_card = values // cards if name.endswith(_SPLIT) else values
+            total += per_card // Q8_BLOCK[0] * Q8_BLOCK[1]
         elif name.endswith(_SPLIT):
             total += values * 2 // cards
         else:

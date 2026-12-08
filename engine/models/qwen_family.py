@@ -375,12 +375,14 @@ def model_memory(
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
     replicate_ple_history: bool = False,
+    q8_dflash: bool = False,
 ) -> ModelMemory:
     """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and
-    checkpoints a full PLE history. Raise ValueError for an unsupported card count."""
+    checkpoints a full PLE history. With `q8_dflash`, DFlash projection weights occupy Q8_0 blocks.
+    Raise ValueError for an unsupported card count."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
     expert_total = table.bytes_of(Category.EXPERTS)
@@ -430,7 +432,7 @@ def model_memory(
             staging_per_uncached=STAGED_LAYERS
             * max(_stage_bytes(table, layer, cards) for layer in range(table.layers)),
             weights_per_card=sum(bytes_per_card(t, cards, split_of) for t in table.tensors),
-            draft_per_card=draft_per_card(shapes, cards),
+            draft_per_card=draft_per_card(shapes, cards, q8_dflash=q8_dflash),
             working_per_card=CORE_RESERVE + working[cards],
             layers=table.layers,
             experts=experts,
@@ -471,7 +473,7 @@ def model_memory(
             elif (t.category is Category.HEAD and is_last) or (t.category is Category.EMBEDDING and grp.g == 0):
                 w_bytes += bytes_per_card(t, w, split_of)
         card_weights.append(w_bytes)
-        card_draft.append(draft_per_card(shapes, w) if is_last else 0)
+        card_draft.append(draft_per_card(shapes, w, q8_dflash=q8_dflash) if is_last else 0)
         card_working.append(CORE_RESERVE + working[w])
         card_staging.append(STAGED_LAYERS * max(_stage_bytes(table, layer, w) for layer in range(grp.l0, grp.l1)))
         card_attn.append(sum(1 for layer in range(grp.l0, grp.l1) if kinds[layer] is LayerKind.ATTENTION))

@@ -141,25 +141,24 @@ struct Model::MtpCard {
   std::map<uint32_t, std::unique_ptr<ze::List>> chains; // one draft step from the draft before, per width
 };
 
-// The DFlash 2 drafter on one card (dflash.cpp): BF16 weights, this card's query and KV heads and MLP rows; fc, the
+// The DFlash 2 drafter on one card (dflash.cpp): Q8_0 projections, this card's query and KV heads and MLP rows; fc, the
 // norms and the convolutions whole.
 struct Model::DfCard {
   uint32_t nq = 0, nkv = 0, ff = 0;
-  uint16_t *fc = nullptr;
+  Mat fc;
   float *hnorm = nullptr, *norm = nullptr;
   struct Layer {
     float *in_norm = nullptr, *post_norm = nullptr, *qn = nullptr, *kn = nullptr;
-    // qkv: q's rows, then k's and v's; gu: gate's, then up's.
-    uint16_t *qkv = nullptr, *o = nullptr, *gu = nullptr, *down = nullptr;
+    Mat q, kv, o, gu, down;  // kv: k then v; gu: gate then up
     float *abase = nullptr, *mbase = nullptr;  // the convolutions' fixed taps, [set][tap][embd]
-    uint16_t *akp = nullptr, *mkp = nullptr;   // their dynamic taps' projections, DF_KP rows
+    Mat akp, mkp;  // their dynamic taps' projections, DF_KP rows
     float *rk = nullptr, *rv = nullptr;        // the ring: [slot][DF_RING][nkv][DF_D], a cell at position % DF_RING
   };
   Layer layers[DF_LAYERS];
   // The decode step's features of its rows, bf16 [STEP_MAX_ROWS][DF_FEAT] (Model::record writes them).
   uint16_t *feat = nullptr;
-  // Buffers, STEP_MAX_ROWS rows; the bf16 ones are read by mv_xmx_bf16 in whole tiles of 8 rows.
-  float *ctx = nullptr, *h = nullptr, *x = nullptr, *xc = nullptr, *dyn = nullptr, *qkv = nullptr, *q = nullptr,
+  uint8_t *act = nullptr;  // STEP_MAX_ROWS packed a8 rows of the longest projection input
+  float *ctx = nullptr, *h = nullptr, *x = nullptr, *xc = nullptr, *dyn = nullptr, *kv = nullptr, *q = nullptr,
         *part = nullptr, *o = nullptr, *gu = nullptr, *hn = nullptr;
   uint16_t *ctxb = nullptr, *xb = nullptr, *xcb = nullptr, *ob = nullptr, *gub = nullptr;
   DraftPlan *cplan = nullptr, *bplan = nullptr;  // copied from host memory by each list's first command

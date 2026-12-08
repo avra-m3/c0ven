@@ -12,7 +12,7 @@ from engine.memory_plan import PlanError
 from engine.models import ModelSetup
 from engine.models.qwen4 import setup
 from engine.models.qwen4.tensors import table_of
-from engine.models.qwen4exp.draft import COMMITTED
+from engine.models.qwen4exp.draft import COMMITTED, draft_per_card
 from engine.models.qwen_family import file_table
 from engine.models.select import file_family
 from engine.process import architecture, model_module
@@ -150,3 +150,18 @@ def test_qwen4_plan_sizes_the_raw_mtp_head(tmp_path: Path, cards: int):
     assert cfg.draft_dir == str(mtp)
     packed_matrix = 2048 * (512 // cards) // 32 * 18
     assert plan.draft_per_card == 256 * (2048 * 2 + 3 * packed_matrix + 4) + 3 * 512 * 2048 * 2 // cards
+
+
+def test_q8_dflash_projection_sizes():
+    shapes = {
+        "fc.weight": (2048, 10240),
+        "layers.0.self_attn.o_proj.weight": (2048, 2048),
+        "layers.0.attention_conv.kernel_projection.weight": (512, 2048),
+        "layers.0.attention_conv.base_kernel": (2, 2, 2048),
+        "layers.0.input_layernorm.weight": (2048,),
+    }
+    for cards in (1, 2):
+        projection = 2048 * (10240 + 2048 // cards + 512)
+        widened = 5 * 2048 * 4
+        assert draft_per_card(shapes, cards, q8_dflash=True) == projection // 32 * 34 + widened
+        assert draft_per_card(shapes, cards) == projection * 2 + widened

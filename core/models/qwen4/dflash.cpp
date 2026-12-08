@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "ggml-cpu.h"
+#include "models/qwen4/dflash_q8.h"
+#include "util/cache_dir.h"
 #include "models/qwen4/model_impl.h"
 #include "util/json.h"
 
@@ -243,7 +245,10 @@ void Model::load_dflash(Card &card) {
   D.nq = dfc_.heads / C;
   D.nkv = dfc_.kv_heads / C;
   D.ff = dfc_.ff / C;
-  auto dev16 = [&](const std::vector<uint16_t> &v) { return upload<uint16_t>(card, v.data(), v.size() * 2); };
+  auto devq = [&](uint32_t K, const std::vector<uint16_t> &v) {
+    auto bytes = df_q8_projection(v, K, cache_dir());
+    return Mat{QT_Q8_0, (uint32_t)(v.size() / K), K, K / 32, upload<uint8_t>(card, bytes.data(), bytes.size())};
+  };
   auto devf = [&](const std::vector<uint16_t> &h) {
     std::vector<float> f(h.size());
     for (size_t i = 0; i < h.size(); i++) f[i] = bf16f(h[i]);
@@ -260,7 +265,7 @@ void Model::load_dflash(Card &card) {
     return v;
   };
   const size_t qd = (size_t)D.nq * DF_D, kd = (size_t)D.nkv * DF_D;
-  D.fc = dev16(tensor("fc.weight", (size_t)E * DF_FEAT));
+  D.fc = devq(DF_FEAT, tensor("fc.weight", (size_t)E * DF_FEAT));
   D.hnorm = devf(tensor("hidden_norm.weight", E));
   D.norm = devf(tensor("norm.weight", E));
   for (uint32_t l = 0; l < DF_LAYERS; l++) {
@@ -270,30 +275,30 @@ void Model::load_dflash(Card &card) {
     Ly.post_norm = devf(tensor(p + "post_attention_layernorm.weight", E));
     Ly.qn = devf(tensor(p + "self_attn.q_norm.weight", DF_D));
     Ly.kn = devf(tensor(p + "self_attn.k_norm.weight", DF_D));
-    // q, k and v as one product's rows, and gate and up: a row's sums do not depend on the rows beside it.
+    // K and V share an input in both passes. The context pass does not project queries.
     auto join = [](std::vector<std::vector<uint16_t>> parts) {
       std::vector<uint16_t> v;
       for (auto &p : parts) v.insert(v.end(), p.begin(), p.end());
       return v;
     };
-    Ly.qkv = dev16(join({rows(tensor(p + "self_attn.q_proj.weight", (size_t)dfc_.heads * DF_D * E), E, c * qd, qd),
-                         rows(tensor(p + "self_attn.k_proj.weight", (size_t)dfc_.kv_heads * DF_D * E), E, c * kd, kd),
+    Ly.q = devq(E, rows(tensor(p + "self_attn.q_proj.weight", (size_t)dfc_.heads * DF_D * E), E, c * qd, qd));
+    Ly.kv = devq(E, join({rows(tensor(p + "self_attn.k_proj.weight", (size_t)dfc_.kv_heads * DF_D * E), E, c * kd, kd),
                          rows(tensor(p + "self_attn.v_proj.weight", (size_t)dfc_.kv_heads * DF_D * E), E, c * kd, kd)}));
-    Ly.o = dev16(cols(tensor(p + "self_attn.o_proj.weight", (size_t)E * dfc_.heads * DF_D), E, dfc_.heads * DF_D, c * qd, qd));
-    Ly.gu = dev16(join({rows(tensor(p + "mlp.gate_proj.weight", (size_t)dfc_.ff * E), E, (size_t)c * D.ff, D.ff),
+    Ly.o = devq(qd, cols(tensor(p + "self_attn.o_proj.weight", (size_t)E * dfc_.heads * DF_D), E, dfc_.heads * DF_D, c * qd, qd));
+    Ly.gu = devq(E, join({rows(tensor(p + "mlp.gate_proj.weight", (size_t)dfc_.ff * E), E, (size_t)c * D.ff, D.ff),
                         rows(tensor(p + "mlp.up_proj.weight", (size_t)dfc_.ff * E), E, (size_t)c * D.ff, D.ff)}));
-    Ly.down = dev16(cols(tensor(p + "mlp.down_proj.weight", (size_t)E * dfc_.ff), E, dfc_.ff, (size_t)c * D.ff, D.ff));
+    Ly.down = devq(D.ff, cols(tensor(p + "mlp.down_proj.weight", (size_t)E * dfc_.ff), E, dfc_.ff, (size_t)c * D.ff, D.ff));
     Ly.abase = devf(tensor(p + "attention_conv.base_kernel", 4 * E));
-    Ly.akp = dev16(tensor(p + "attention_conv.kernel_projection.weight", (size_t)DF_KP * E));
+    Ly.akp = devq(E, tensor(p + "attention_conv.kernel_projection.weight", (size_t)DF_KP * E));
     Ly.mbase = devf(tensor(p + "mlp_conv.base_kernel", 4 * E));
-    Ly.mkp = dev16(tensor(p + "mlp_conv.kernel_projection.weight", (size_t)DF_KP * E));
+    Ly.mkp = devq(E, tensor(p + "mlp_conv.kernel_projection.weight", (size_t)DF_KP * E));
     const size_t ring = (size_t)opt_.slots * DF_RING * kd * 4;
     Ly.rk = upload<float>(card, nullptr, ring);
     Ly.rv = upload<float>(card, nullptr, ring);
   }
   constexpr size_t W = STEP_MAX_ROWS;
   auto fbuf = [&](size_t n) { return upload<float>(card, nullptr, W * n * 4); };
-  // The bf16 rows mv_xmx_bf16 reads are zeroed once: it reads whole tiles of 8, also past a pass's rows.
+  D.act = upload<uint8_t>(card, nullptr, W * a8_bytes(std::max({(size_t)DF_FEAT, qd, (size_t)D.ff})));
   auto bbuf = [&](size_t n) {
     std::vector<uint16_t> z(W * n, 0);
     return upload<uint16_t>(card, z.data(), z.size() * 2);
@@ -307,7 +312,7 @@ void Model::load_dflash(Card &card) {
   D.xc = fbuf(E);
   D.xcb = bbuf(E);
   D.dyn = fbuf(DF_KP);
-  D.qkv = fbuf(qd + 2 * kd);
+  D.kv = fbuf(2 * kd);
   D.q = fbuf(qd);
   // df_attn's splits: [row][query head][DF_SPLITS][DF_D + 2] (kernels/models/qwen4/dflash.cl).
   D.part = fbuf(D.nq * DF_SPLITS * DF_PART);
@@ -328,33 +333,29 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   ze::List &L = *list;
   const uint32_t c = card.c, C = ncards_, E = dfc_.embd;
   auto df = [&](const char *name) { return kernel(c, shape_.module("dflash"), name); };
-  auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
   const uint32_t zero = 0, nq = D.nq, nkv = D.nkv, qd = nq * DF_D, kd = nkv * DF_D;
-  const float one = 1.0f;
   DraftPlan *pl = block ? D.bplan : D.cplan;
   const uint32_t *nrows = &pl->nrows;
-  uint16_t *no_yb = nullptr;
-  // The BF16 products on the XMX units with bf16 activations (xb: STEP_MAX_ROWS rows of K), K split in 4, as the draft
-  // layer's.
-  auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, float *y,
-                    ze_event_handle_t signal = nullptr) {
-    if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
-    L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, 4u, no_yb},
-             (rows + 15) / 16, 1, 1, 16 * 4, 1, 1, signal);
+  auto pack = [&](const uint16_t *xb, uint32_t K) {
+    L.launch(df("df_pack_a8"), {xb, K, pl, D.act}, (K / 32 + 3) / 4, W, 1, 64);
+  };
+  auto product = [&](const Mat &weight, float *out, ze_event_handle_t signal = nullptr) {
+    matvec(L, card, weight, D.act, out, W, nrows, signal);
   };
   L.copy(pl, block ? dfbplan_ : dfcplan_, sizeof(DraftPlan));
   if (!block) {
     // The context: fc and its norm, then each layer's keys and values of it (the layers' inputs never see it).
-    bf16mv(D.fc, E, DF_FEAT, D.feat, D.ctx);
+    pack(D.feat, DF_FEAT);
+    product(D.fc, D.ctx);
     float *no_out = nullptr;
     L.launch(df("df_norm"), {D.ctx, D.hnorm, pl, no_out, D.ctxb}, W, 1, 1, 256);
     const float *no_q = nullptr;
     float *no_qout = nullptr;
-    const uint32_t kvd = 2 * kd;
+    pack(D.ctxb, E);
     for (uint32_t l = 0; l < DF_LAYERS; l++) {
       DfCard::Layer &Ly = D.layers[l];
-      bf16mv(Ly.qkv + (size_t)qd * E, kvd, E, D.ctxb, D.qkv);  // k and v
-      L.launch(df("df_prep"), {no_q, D.qkv, D.qkv + kd, kvd, no_qout, Ly.qn, Ly.kn, zero, nkv, Ly.rk, Ly.rv, pl}, nkv,
+      product(Ly.kv, D.kv);
+      L.launch(df("df_prep"), {no_q, D.kv, D.kv + kd, no_qout, Ly.qn, Ly.kn, zero, nkv, Ly.rk, Ly.rv, pl}, nkv,
                W, 1, DF_D);
     }
     L.signal((*devents_)[2 * DF_LAYERS * C + c]);
@@ -391,28 +392,34 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     L.launch(df("df_finish"), {partial(x, 0), C, D.dyn, base, pl, D.h}, E / 64, W, 1, 64);
     x++;
   };
-  const uint32_t qkvd = qd + 2 * kd;
   for (uint32_t l = 0; l < DF_LAYERS; l++) {
     DfCard::Layer &Ly = D.layers[l];
     // Attention: the norm, the convolution before it, q k v, the queries and keys normed and turned, the block's
     // keys and values into the ring, attention over the ring, o; then the convolution after it.
     L.launch(df("df_norm"), {D.h, Ly.in_norm, pl, D.x, D.xb}, W, 1, 1, 256);
-    bf16mv(Ly.akp, DF_KP, E, D.xb, D.dyn);
+    pack(D.xb, E);
+    product(Ly.akp, D.dyn);
     L.launch(df("df_conv"), {D.x, D.dyn, Ly.abase, pl, D.xc, D.xcb}, E / 64, W, 1, 64);
-    bf16mv(Ly.qkv, qkvd, E, D.xcb, D.qkv);
-    L.launch(df("df_prep"), {D.qkv, D.qkv + qd, D.qkv + qd + kd, qkvd, D.q, Ly.qn, Ly.kn, nq, nkv, Ly.rk, Ly.rv, pl},
+    pack(D.xcb, E);
+    product(Ly.q, D.q);
+    product(Ly.kv, D.kv);
+    L.launch(df("df_prep"), {D.q, D.kv, D.kv + kd, D.q, Ly.qn, Ly.kn, nq, nkv, Ly.rk, Ly.rv, pl},
              nq + nkv, W, 1, DF_D);
     L.launch(df("df_attn"), {D.q, Ly.rk, Ly.rv, nq, nkv, pl, D.part}, nq / DF_ATTN_HEADS, W, DF_SPLITS, DF_D);
     L.launch(df("df_merge"), {nq, pl, D.part, D.o, D.ob}, nq, W, 1, DF_D);
-    bf16mv(Ly.o, E, qd, D.ob, partial(x, c), event());
+    pack(D.ob, qd);
+    product(Ly.o, partial(x, c), event());
     exchange(Ly.abase);
     // The MLP, between its own convolutions.
     L.launch(df("df_norm"), {D.h, Ly.post_norm, pl, D.x, D.xb}, W, 1, 1, 256);
-    bf16mv(Ly.mkp, DF_KP, E, D.xb, D.dyn);
+    pack(D.xb, E);
+    product(Ly.mkp, D.dyn);
     L.launch(df("df_conv"), {D.x, D.dyn, Ly.mbase, pl, D.xc, D.xcb}, E / 64, W, 1, 64);
-    bf16mv(Ly.gu, 2 * D.ff, E, D.xcb, D.gu);
+    pack(D.xcb, E);
+    product(Ly.gu, D.gu);
     L.launch(df("df_swiglu"), {D.gu, D.ff, pl, D.gub}, (D.ff + 63) / 64, W, 1, 64);
-    bf16mv(Ly.down, E, D.ff, D.gub, partial(x, c), event());
+    pack(D.gub, D.ff);
+    product(Ly.down, partial(x, c), event());
     exchange(Ly.mbase);
   }
   // The final norm of the rows the head reads, packed from row 0; then the main model's head and their largest logits.

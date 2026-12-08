@@ -70,6 +70,10 @@ At each load the engine quantises the draft layer's experts from BF16, which tak
 `mtp-manifest.json`, the expert type and the card split, and a file that does not match is written again
 ([DEVELOPING.md](DEVELOPING.md)).
 
+Qwen4-35B-A3B stores its DFlash 2 projections in Q8_0. It uses the same cache directory for the packed weights.
+Each entry depends on the BF16 bytes of the card’s matrix slice and its row width. Without a writable cache the
+loader quantises in memory. The target weights and the Qwen4Exp drafter keep their own formats.
+
 With Docker, mount the model directory at `/models` and give a volume for the cache, as in
 the [quick start](../README.md#quick-start):
 

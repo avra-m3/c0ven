@@ -1,4 +1,5 @@
 // DFlash 2 block drafting for Qwen4-35B-A3B.
+#include "a8.h"
 #include "builtins.h"
 #include "layout.h"
 #include "step.h"
@@ -32,7 +33,14 @@ REQD_SG __kernel void p_df_feat(__global const ushort *x, __global const PromptP
   df_copy_feat(x + (ulong)t * Q_EMBD, out + ((ulong)z * STEP_MAX_RUN + j) * DF_FEAT + k * Q_EMBD);
 }
 
-// Norms, convolution and rotary preparation for a block drafter.
+// Each sub-group packs 32 BF16 channels of one live row for a Q8_0 projection.
+REQD_SG __kernel void df_pack_a8(__global const ushort *x, uint K, __global const DraftPlan *plan, __global uchar *out) {
+  const uint r = get_group_id(1), u = 4 * get_group_id(0) + sg_id();
+  if (r >= plan->nrows || u >= K / 32) return;
+  ushort2 v = vload2(sg_lane(), x + (ulong)r * K + 32 * u);
+  a8_store((float2)(bf16_to_f32(v.x), bf16_to_f32(v.y)), out + (ulong)r * A8_BYTES(K), K, u);
+}
+
 // RMS norm of row r with weight w (no +1): into out and as bf16 into outb, each when not null. Groups (width), 256.
 __kernel void df_norm(__global const float *x, __global const float *w, __global const DraftPlan *plan,
                       __global float *out, __global ushort *outb) {
@@ -116,10 +124,10 @@ static inline float df_rope(__local const float *x, uint d, uint pos) {
   return d < DF_D / 2 ? x[i] * c - x[i + DF_D / 2] * s : x[i] * s + x[i + DF_D / 2] * c;
 }
 
-// Q rows hold nq heads, K and V rows nkv heads, of DF_D, each row ld floats after the one before. Work-groups
+// Q rows hold nq heads; the separate KV matrix has nkv keys then nkv values per row. Work-groups
 // [0, nq) norm and rotate the queries into Qout (rows of nq heads); [nq, nq + nkv) norm and rotate the keys and store
 // keys and values in the slot's ring at the row's position. Groups (nq + nkv, width), DF_D.
-__kernel void df_prep(__global const float *Q, __global const float *K, __global const float *V, uint ld,
+__kernel void df_prep(__global const float *Q, __global const float *K, __global const float *V,
                       __global float *Qout, __global const float *qn, __global const float *kn, uint nq, uint nkv,
                       __global float *rk, __global float *rv, __global const DraftPlan *plan) {
   __local float x[DF_D], red[64];
@@ -127,7 +135,7 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
   if (r >= plan->nrows || plan->rows[r].slot == DRAFT_NO_SLOT) return;
   const uint pos = plan->rows[r].pos;
   const bool is_q = g < nq;
-  float v = is_q ? Q[(ulong)r * ld + g * DF_D + d] : K[(ulong)r * ld + (g - nq) * DF_D + d];
+  float v = is_q ? Q[((ulong)r * nq + g) * DF_D + d] : K[((ulong)r * 2 * nkv + g - nq) * DF_D + d];
   float ss = wg_sum(v * v, red);
   x[d] = v * rsqrt(ss / (float)DF_D + DF_EPS) * (is_q ? qn[d] : kn[d]);
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -139,7 +147,7 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
   const uint c = g - nq;
   const ulong cell = ((ulong)plan->rows[r].slot * DF_RING + pos % DF_RING) * nkv + c;
   rk[cell * DF_D + d] = y;
-  rv[cell * DF_D + d] = V[(ulong)r * ld + c * DF_D + d];
+  rv[cell * DF_D + d] = V[((ulong)r * 2 * nkv + c) * DF_D + d];
 }
 
 // One work-group scores a DF_SPLIT slice of the ring for four query heads and all the rows of a block.
