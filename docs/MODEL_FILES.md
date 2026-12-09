@@ -194,28 +194,27 @@ token IDs. The target still verifies against its full vocabulary. Without the fi
 the full vocabulary too. The file contains 1 to 65,536 strictly increasing unsigned 32-bit IDs in
 little-endian order, with no header. A truncated file, a duplicate or an out-of-range ID fails the load.
 
-To select frequent IDs, count tokens in a representative calibration corpus, separate from the prompts
-used to measure acceptance. This command reads UTF-8 text, one document per line, and uses the target's tokenizer:
+Calibrate on representative **completions**. Use a separate corpus for each workload you serve, such as code,
+prose and structured extraction. Include the formats and languages you expect the target to generate. Keep the
+requests and completions used to measure acceptance out of calibration.
 
 ```bash
-uv run python - /path/to/tokenizer.json corpus.txt /path/to/dflash/draft-vocab.u32 <<'PYTHON'
-import struct
-import sys
-from collections import Counter
-from pathlib import Path
-from tokenizers import Tokenizer
-
-tokenizer = Tokenizer.from_file(sys.argv[1])
-counts = Counter()
-with open(sys.argv[2], encoding="utf-8") as corpus:
-    for line in corpus:
-        counts.update(tokenizer.encode(line.rstrip("\n"), add_special_tokens=False).ids)
-if not counts:
-    raise SystemExit("empty calibration corpus")
-ids = sorted(sorted(counts, key=lambda i: (-counts[i], i))[:65536])
-Path(sys.argv[3]).write_bytes(struct.pack(f"<{len(ids)}I", *ids))
-PYTHON
+uv run python -m tools.dflash_vocab --tokenizer /path/to/tokenizer.json --coverage 0.999 \
+  --output /path/to/staging/draft-vocab.u32 /path/to/code /path/to/prose /path/to/extraction
 ```
+
+Use the tokenizer whose IDs match the served target GGUF. Each corpus is a UTF-8 document or a directory
+of `.txt` documents, searched recursively. The tool tokenizes each file whole, preserving line breaks and
+without adding special tokens. It reserves the tokenizer's special IDs, whitespace-only tokens and tokens
+containing control characters, including newline and tab. For each corpus it adds the most frequent remaining
+IDs until the selected IDs cover the requested fraction of token occurrences. Ties go to the smaller ID.
+It writes the union in ID order and reports its size and coverage for each corpus. If the union exceeds the
+file limit the command fails.
+
+Check held-out completion coverage using the target's emitted token IDs: count the occurrences found in the map
+and divide by all completion token occurrences. Missing IDs cannot be drafted. Coverage alone does not predict
+acceptance or speed. Compare both on held-out requests with and without the map before placing it beside the
+DFlash weights.
 
 ### The image encoder
 
