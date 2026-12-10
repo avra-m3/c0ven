@@ -34,7 +34,7 @@ inline constexpr uint32_t kIdxXmxRows = 16, kIdxXmxSg = 4, kIdxXmxBlocks = 16 * 
 // The streamed pool (kvs_claim): the logical pages a claim takes past each row's, so the steps that open them need
 // no claim; the pages a row's claim takes at most; and the size of a step's miss list.
 inline constexpr uint32_t kKvsAhead = 32;
-inline uint32_t kvs_row_claims(const Shape &s) { return s.idx_blocks() + 2 + kKvsAhead; }
+inline uint32_t kvs_row_claims(const Shape &s) { return s.idx_blocks() + 1 + kKvsAhead; }
 inline uint32_t kvs_max_miss(const Shape &s) { return STEP_MAX_ROWS * kvs_row_claims(s); }
 // Each combination of KV claim and head has its own range of list widths.
 inline uint32_t step_list_key(uint32_t width, bool kvs, bool head) {
