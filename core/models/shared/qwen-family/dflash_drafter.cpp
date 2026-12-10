@@ -83,10 +83,14 @@ std::vector<Proposal> DflashDrafter::propose(TargetRows target, std::span<const 
     if (candidates[b].size() != r.max_tokens) throw std::runtime_error("wrong number of DFlash candidate rows");
     for (uint32_t k = 0; k < r.max_tokens; k++) {
       const uint64_t pos = (uint64_t)r.anchor_pos + 1 + k;
+      auto &row = candidates[b][k];
       // Mask rows attend to one another. Keep the requested block width even at the context limit.
-      if ((k && pos + 1 >= max_ctx_) || candidates[b][k].empty()) break;
-      passes_.df_condition(head_row + k, k ? p.tokens.back() : r.anchor, candidates[b][k]);
-      const int32_t id = sampler.pick(i, (uint32_t)pos, candidates[b][k]);
+      if ((k && pos + 1 >= max_ctx_) || row.empty()) break;
+      // The cutoff can reject a rescored row even when the unary scores support a draft.
+      const auto unary = !k && unary_fallback_ ? row : std::vector<Candidate>{};
+      passes_.df_condition(head_row + k, k ? p.tokens.back() : r.anchor, row);
+      int32_t id = sampler.pick(i, (uint32_t)pos, row);
+      if (id == kNoToken && !unary.empty()) id = sampler.pick(i, (uint32_t)pos, unary);
       if (id == kNoToken) {
         p.stop = ProposalStop::probability;
         break;

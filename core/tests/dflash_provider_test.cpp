@@ -2,6 +2,7 @@
 #include <array>
 #include <stdexcept>
 
+#include "api/sampling.h"
 #include "models/shared/qwen-family/dflash_drafter.h"
 
 using namespace engine;
@@ -53,8 +54,13 @@ struct Passes : DflashPasses {
   std::array<std::array<int32_t, 32>, 3> ring{};
   std::array<uint32_t, 3> first{};
   mutable std::vector<std::pair<uint32_t, int32_t>> edges;
-  void df_condition(uint32_t head_row, int32_t previous, std::vector<Candidate> &) const override {
+  bool flat_conditioned = false, flat_unary = false;
+  void df_condition(uint32_t head_row, int32_t previous, std::vector<Candidate> &row) const override {
     edges.emplace_back(head_row, previous);
+    if (flat_conditioned) {
+      const int32_t token = row.front().token;
+      row = {{token + 1, 0}, {token + 2, 0}, {token, 0}};
+    }
   }
   bool short_result = false;
   void df_start(uint32_t slot, uint32_t pos) override { first.at(slot) = pos; }
@@ -78,7 +84,10 @@ struct Passes : DflashPasses {
       int32_t value = b.token + (int32_t)b.n;
       for (uint32_t p = first.at(b.slot); p < b.pos; p++) value += ring.at(b.slot).at(p);
       out.emplace_back();
-      for (uint32_t k = 1; k < b.n; k++) out.back().push_back({{value + (int32_t)k, 0}});
+      for (uint32_t k = 1; k < b.n; k++) {
+        const int32_t token = value + (int32_t)k;
+        out.back().push_back({{token, flat_unary ? 0.0f : 3.0f}, {token + 1, 0}, {token + 2, 0}});
+      }
     }
     if (short_result) out.at(0).pop_back();
     return out;
@@ -140,6 +149,28 @@ int main() {
         "selector did not follow the picked predecessor");
   check(!lists.plan.nrows && !lists.copies && again[0].tokens == std::vector<int32_t>{45} &&
         again[0].stop == ProposalStop::probability, "proposal-only or probability stop");
+
+  DflashDrafter fallback(lists, 3, 32, 1024, layers, DfFeature::attention_input, /*unary_fallback=*/true);
+  fallback.reset(b, 0);
+  const DraftRequest retry[] = {req[0]};
+  std::array<DraftSampling, 1> sampling{};
+  sampling[0].settings.penalty_last_n = 8;
+  sampling[0].settings.penalty_repeat = 1.2f;
+  sampling[0].history = {30};
+  SampleProposals sampler(sampling, 0.5);
+  lists.flat_conditioned = true;
+  lists.edges.clear();
+  const auto rescued = fallback.advance(view, std::span(runs).last(1), retry, sampler);
+  check(rescued[0].tokens == std::vector<int32_t>{45} && rescued[0].stop == ProposalStop::probability,
+        "unary retry must save the first row only");
+  check(lists.edges == std::vector<std::pair<uint32_t, int32_t>>{{0, 30}, {1, 45}},
+        "next row did not use the unary predecessor");
+  check(sampling[0].history == std::vector<int32_t>{30, 45}, "a rejected pick changed the sampler history");
+  check(provider.advance({}, {}, retry, sampler)[0].tokens.empty(), "disabled fallback retried a rejected pick");
+  lists.flat_unary = true;
+  const auto stopped = fallback.advance({}, {}, retry, sampler);
+  check(stopped[0].tokens.empty() && stopped[0].stop == ProposalStop::probability, "unary retry bypassed the floor");
+  lists.flat_conditioned = lists.flat_unary = false;
 
   lists.prompt[1] = {12, 2, 0, 0};
   lists.prompt[2] = {3, 0, 1, 12};

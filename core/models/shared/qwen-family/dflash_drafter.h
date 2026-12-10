@@ -56,8 +56,10 @@ enum class DfFeature { layer_mean, attention_input };
 class DflashDrafter final : public Drafter {
  public:
   DflashDrafter(DflashPasses &passes, uint32_t slots, uint32_t max_ctx, uint32_t vocab,
-                std::span<const uint32_t> layers, DfFeature feature = DfFeature::layer_mean)
-      : Drafter(slots, max_ctx, vocab), passes_(passes), layers_(layers), feature_(feature) {}
+                std::span<const uint32_t> layers, DfFeature feature = DfFeature::layer_mean,
+                bool unary_fallback = false)
+      : Drafter(slots, max_ctx, vocab), passes_(passes), layers_(layers), feature_(feature),
+        unary_fallback_(unary_fallback) {}
   DraftInputs inputs() const override {
     DraftInputs in{false, true, true};
     (feature_ == DfFeature::layer_mean ? in.layer_mean_bf16 : in.layer_attention_input_bf16) = layers_;
@@ -76,6 +78,7 @@ class DflashDrafter final : public Drafter {
   DflashPasses &passes_;
   std::span<const uint32_t> layers_;
   DfFeature feature_;
+  bool unary_fallback_;
 };
 
 }  // namespace engine::qwen_family
