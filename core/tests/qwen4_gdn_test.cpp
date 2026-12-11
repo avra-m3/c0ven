@@ -34,9 +34,9 @@ int main() {
   cp->runs[0] = {1, 0, 2, 0};
   cp->runs[1] = {2, 0, 1, 2};
 
-  float *gb[2], *state[2], *out[2];
-  uint8_t *oa[2];
-  for (int t = 0; t < 2; t++) {
+  float *gb[3], *state[3], *out[3];
+  uint8_t *oa[3];
+  for (int t = 0; t < 3; t++) {
     gb[t] = floats(N * 2 * H);
     state[t] = floats(slots * stride);
     out[t] = floats(N * K);
@@ -47,13 +47,13 @@ int main() {
     plan->apart = mode == 0;
     constexpr uint32_t ids[][N] = {{2, 1, 3, 0}, {2, 1, 2, 1}, {2, 2, 1, 1}};
     for (uint32_t r = 0; r < N; r++) plan->rows[r].slot = ids[mode][r];
-    for (int t = 0; t < 2; t++) {
+    for (int t = 0; t < 3; t++) {
       const char *module = t ? "qwen4_35b" : "qwen4exp";
       auto kernel = [&](const char *name) { return lib.get(0, module, name); };
       std::copy_n(initial, slots * stride, state[t]);
       std::memset(oa[t], t ? 0xff : 0, bytes);
-      if (t) {
-        list.launch(kernel("gdn_recur"), {u, nch, ab, A, dt, gb[t], state[t], stride, KH, H, plan, out[t]},
+      if (t == 2) {
+        list.launch(kernel("gdn_recur_tiled"), {u, nch, ab, A, dt, gb[t], state[t], stride, KH, H, plan, out[t]},
                     H, N + 1, GDN_TILES, D / GDN_TILES * GDN_PARTS);
         list.launch(kernel("gdn_output"), {out[t], norm, z, H, plan, oa[t]}, H, N + 1, 1, D * GDN_PARTS);
       } else {
@@ -68,8 +68,11 @@ int main() {
         list.synchronize();
       }
     }
-    EXPECT(!std::memcmp(gb[0], gb[1], N * 2 * H * sizeof(float)), "mode %u: gates differ", mode);
-    EXPECT(!std::memcmp(oa[0], oa[1], bytes), "mode %u: packed output differs", mode);
-    EXPECT(!std::memcmp(state[0], state[1], slots * stride * sizeof(float)), "mode %u: state differs", mode);
+    for (int t : {1, 2}) {
+      EXPECT(!std::memcmp(gb[0], gb[t], N * 2 * H * sizeof(float)), "mode %u variant %d: gates differ", mode, t);
+      EXPECT(!std::memcmp(oa[0], oa[t], bytes), "mode %u variant %d: packed output differs", mode, t);
+      EXPECT(!std::memcmp(state[0], state[t], slots * stride * sizeof(float)), "mode %u variant %d: state differs",
+             mode, t);
+    }
   }
 }

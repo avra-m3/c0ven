@@ -256,11 +256,75 @@ static inline float gdn_step(float s[GDN_PER], uint p, __local const float *k, _
   return gdn_sum4(out);
 }
 
-// Each group owns one tile of value columns. A window keeps their state in registers across rows;
-// gdn_commit replays only its accepted prefix. o holds unnormalized values for gdn_output.
+// The recurrence (2.5) and the gated output norm (2.6), row after row: one work-group of 512 per local value head,
+// 4 lanes per value column, the state in registers across rows. z and o rows are nvh x 128. In a window
+// (plan->window) the slots' state is not written; gdn_commit replays the accepted rows on each slot from u and gb,
+// which the window leaves in place. Groups (nvh, width), 512.
 REQD_SG __kernel void gdn_recur(__global const float *u, uint nch, __global const float *ab, __global const float *A,
-                                __global const float *dt, __global float *gb, __global float *S, ulong slot_stride,
-                                uint nkh, uint nvh, __global const StepPlan *plan, __global float *o) {
+                                __global const float *dt, __global float *gb, __global const float *z,
+                                __global float *S, ulong slot_stride, __global const float *norm, uint nkh, uint nvh,
+                                __global const StepPlan *plan, __global float *o, __global uchar *oa) {
+  __local float q[Q_GDN_D], k[Q_GDN_D], red[64], os[Q_GDN_D];
+  const uint lv = get_group_id(0), lid = get_local_id(0), j = lid / GDN_PARTS, p = lid % GDN_PARTS;
+  const uint kh = lv % nkh;
+  const bool window = plan->window != 0;
+  const ulong col = ((ulong)lv * Q_GDN_D + j) * Q_GDN_D;
+  // Rows of distinct slots are independent. Outside a window, work-group (lv, r) takes row r if every row is another
+  // slot's, else (lv, 0) takes all. A window has one run of rows a slot: (lv, g) takes the g-th run, and with one run,
+  // the common case, (lv, 0) takes it without looking for runs.
+  const uint nr = plan->nrows, g = get_group_id(1);
+  uint r0 = 0, r1 = nr;
+  if (!window) {
+    if (plan->apart) r0 = g, r1 = min(g + 1, nr);
+    else if (g > 0) return;
+  } else if (plan->rows[nr - 1].slot != plan->rows[0].slot) {
+    uint k = 0;
+    for (r0 = 0; r0 < nr && k < g; r0++) k += r0 + 1 < nr && plan->rows[r0 + 1].slot != plan->rows[r0].slot;
+    if (r0 >= nr) return;
+    for (r1 = r0 + 1; r1 < nr && plan->rows[r1].slot == plan->rows[r0].slot;) r1++;
+  } else if (g > 0) {
+    return;
+  }
+  float st[GDN_PER];
+  for (uint r = r0; r < r1; r++) {
+    __global float *sr = S + plan->rows[r].slot * slot_stride + col;
+    if (r == r0 || !window || plan->rows[r].slot != plan->rows[r - 1].slot) gdn_load(sr, p, st);
+    __global const float *ur = u + (ulong)r * nch;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (lid < Q_GDN_D) {
+      q[lid] = ur[kh * Q_GDN_D + lid];
+      k[lid] = ur[(nkh + kh) * Q_GDN_D + lid];
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float v = ur[(2 * nkh + lv) * Q_GDN_D + j];
+    // The gates (2.2): ab rows hold alpha[nvh] then beta_raw[nvh]; gb rows keep g[nvh] then beta[nvh] for the commit.
+    __global const float *a = ab + (ulong)r * 2 * nvh;
+    const float g = A[lv] * softplus(a[lv] + dt[lv]), beta = sigmoid(a[nvh + lv]);
+    if (lid == 0) {
+      gb[(ulong)r * 2 * nvh + lv] = g;
+      gb[(ulong)r * 2 * nvh + nvh + lv] = beta;
+    }
+    float out = gdn_step(st, p, k, q, v, exp(g), beta);
+    if (!window) gdn_store(sr, p, st);
+    out *= rsqrt((float)Q_GDN_D);
+    float ss = wg_sum(p == 0 ? out * out : 0.0f, red);
+    out = out * rsqrt(ss / (float)Q_GDN_D + Q_EPS) * norm[j] * sigmoid(z[((ulong)r * nvh + lv) * Q_GDN_D + j]);
+    if (p == 0) {
+      o[((ulong)r * nvh + lv) * Q_GDN_D + j] = out;
+      os[j] = out;
+    }
+    // The head's 128 values into oa as a8 (a8.h): sub-group i < 4 takes values 32 i .. 32 i + 31.
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint K = nvh * Q_GDN_D, i = sg_id();
+    if (i < Q_GDN_D / 32) a8_store(vload2(sg_lane(), os + 32 * i), oa + (ulong)r * (K + K / 8), K, lv * 4 + i);
+  }
+}
+
+// Each group owns one tile of value columns for wide distinct-slot steps. o holds unnormalized values for gdn_output.
+REQD_SG __kernel void gdn_recur_tiled(__global const float *u, uint nch, __global const float *ab,
+                                      __global const float *A, __global const float *dt, __global float *gb,
+                                      __global float *S, ulong slot_stride, uint nkh, uint nvh,
+                                      __global const StepPlan *plan, __global float *o) {
   __local float q[Q_GDN_D], k[Q_GDN_D];
   const uint lv = get_group_id(0), tile = get_group_id(2), lid = get_local_id(0), p = lid % GDN_PARTS;
   const uint j = tile * (Q_GDN_D / GDN_TILES) + lid / GDN_PARTS;

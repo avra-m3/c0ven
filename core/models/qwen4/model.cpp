@@ -341,6 +341,10 @@ void Model::load_cards(bool first) {
     for (uint32_t W : kStepWidths) {
       record(*card, W);
       if (kv_res_) record(*card, W, false);  // the steps whose pages are claimed already
+      if (W >= 4 && opt_.slots >= 4) {
+        record(*card, W, true, true, true);
+        if (kv_res_) record(*card, W, false, true, true);
+      }
       if (W == STEP_MAX_RUN) {
         record(*card, W, true, false);
         if (kv_res_) record(*card, W, false, false);
@@ -1225,8 +1229,8 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
 // The decode step for up to W rows, recorded once per card and width (kStepWidths): the kernels read the step plan
 // in host memory, so a list serves any step of up to W rows, and the kernels skip the rows past the plan's. A list may
 // omit the KV claim if its pages are already claimed, and the head if another prompt window follows.
-void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
-  const uint32_t key = step_list_key(W, kvs, head);
+void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) {
+  const uint32_t key = step_list_key(W, kvs, head, tiled_gdn);
   const bool host_events = !host_poll_ && !miss_layers_.empty();
   // Not in order: the launches between L.together(true) and L.together(false) read the same inputs and write their
   // own outputs, so they may run side by side; each other command waits for those before it.
@@ -1350,10 +1354,16 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       // u, the gates and m stay in the layer's own buffers, for a window's commit.
       L.launch(q4("gdn_conv"), {card.m, Ly.conv, Ly.conv_state, Ly.conv_stride, card.nch, 2 * card.nkh, plan, Ly.wu,
                                 Ly.wm}, card.nch / shape_.gdn_d, 1, 1, shape_.gdn_d);
-      L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, Ly.S, Ly.S_stride, card.nkh,
-                                 card.nvh, plan, card.o}, card.nvh, W, GDN_TILES, shape_.gdn_d / GDN_TILES * GDN_PARTS);
-      L.launch(q4("gdn_output"), {card.o, Ly.ssm_norm, card.z, card.nvh, plan, card.oa8}, card.nvh, W, 1,
-               shape_.gdn_d * GDN_PARTS);
+      if (tiled_gdn) {
+        L.launch(q4("gdn_recur_tiled"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, Ly.S, Ly.S_stride, card.nkh,
+                                         card.nvh, plan, card.o}, card.nvh, W, GDN_TILES,
+                 shape_.gdn_d / GDN_TILES * GDN_PARTS);
+        L.launch(q4("gdn_output"), {card.o, Ly.ssm_norm, card.z, card.nvh, plan, card.oa8}, card.nvh, W, 1,
+                 shape_.gdn_d * GDN_PARTS);
+      } else {
+        L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
+                                   card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1, 4 * shape_.gdn_d);
+      }
       out_product(Ly.out, p1, l);
     } else {
       L.together(true);
@@ -1631,12 +1641,16 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   const uint32_t idx_cells = shape_.idx_cells();
   for (uint32_t r = 0; kv_res_ && r < n && !kvs; r++)
     kvs = rows[r].pos + 1 > idx_cells || kvs_to_[rows[r].slot] <= rows[r].pos;
-  const uint32_t key = step_list_key(W, !kv_res_ || kvs, head);
+  bool apart = true;
+  for (uint32_t r = 0; r < n && apart; r++)
+    for (uint32_t q = 0; q < r && apart; q++) apart = rows[q].slot != rows[r].slot;
+  const bool tiled_gdn = !window && head && apart && W >= 4 && opt_.slots >= 4;
+  const uint32_t key = step_list_key(W, !kv_res_ || kvs, head, tiled_gdn);
   last_width_ = key;
   plan_->nrows = n;
   plan_->nhead = input == StepInput::decode ? n : head ? 1 : 0;
   plan_->window = window ? 1 : 0;
-  plan_->apart = 1;
+  plan_->apart = apart ? 1u : 0u;
   plan_->step++;
   const GgufTensor &te = gguf_.tensor("token_embd.weight");
   auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
@@ -1647,7 +1661,6 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
     bool first = true;  // the slot's first row of the step sets its rotation
     for (uint32_t q = 0; q < r; q++) first = first && rows[q].slot != rows[r].slot;
     if (first) set_rope(rows[r].slot, rows[r].pos, true);
-    else plan_->apart = 0;
   }
   for (uint32_t i = 0; i < events_->size(); i++) ZE_CHECK(zeEventHostReset((*events_)[i]));
   stats_ = {};
