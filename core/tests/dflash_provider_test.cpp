@@ -54,10 +54,11 @@ struct Passes : DflashPasses {
   std::array<std::array<int32_t, 32>, 3> ring{};
   std::array<uint32_t, 3> first{};
   mutable std::vector<std::pair<uint32_t, int32_t>> edges;
-  bool flat_conditioned = false, flat_unary = false;
+  uint32_t flat_conditioned_rows = 0;
+  bool flat_unary = false;
   void df_condition(uint32_t head_row, int32_t previous, std::vector<Candidate> &row) const override {
     edges.emplace_back(head_row, previous);
-    if (flat_conditioned) {
+    if (head_row < flat_conditioned_rows) {
       const int32_t token = row.front().token;
       row = {{token + 1, 0}, {token + 2, 0}, {token, 0}};
     }
@@ -152,20 +153,25 @@ int main() {
 
   DflashDrafter fallback(lists, 3, 32, 1024, layers, DfFeature::attention_input, /*unary_fallback=*/true);
   fallback.reset(b, 0);
-  const DraftRequest retry[] = {req[0]};
+  const DraftRequest retry[] = {{b, 2, 30, 3}};
   std::array<DraftSampling, 1> sampling{};
   sampling[0].settings.penalty_last_n = 8;
   sampling[0].settings.penalty_repeat = 1.2f;
   sampling[0].history = {30};
   SampleProposals sampler(sampling, 0.5);
-  lists.flat_conditioned = true;
+  lists.flat_conditioned_rows = 3;
   lists.edges.clear();
   const auto rescued = fallback.advance(view, std::span(runs).last(1), retry, sampler);
-  check(rescued[0].tokens == std::vector<int32_t>{46, 47} && rescued[0].stop == ProposalStop::budget,
-        "unary floor gate must keep conditioned picks across all rows");
-  check(lists.edges == std::vector<std::pair<uint32_t, int32_t>>{{0, 30}, {1, 46}},
+  check(rescued[0].tokens == std::vector<int32_t>{47, 48} && rescued[0].stop == ProposalStop::probability,
+        "unary scores must rescue only the first two conditioned picks");
+  check(lists.edges == std::vector<std::pair<uint32_t, int32_t>>{{0, 30}, {1, 47}, {2, 48}},
         "next row did not use the conditioned predecessor");
-  check(sampling[0].history == std::vector<int32_t>{30, 46, 47}, "sampler history missed kept conditioned picks");
+  check(sampling[0].history == std::vector<int32_t>{30, 47, 48}, "sampler history differs from kept conditioned picks");
+  lists.flat_conditioned_rows = 2;
+  sampling[0].history = {30};
+  const auto confident = fallback.advance({}, {}, retry, sampler);
+  check(confident[0].tokens.size() == 3 && confident[0].stop == ProposalStop::budget,
+        "the rescue limit truncated a confident third row");
   sampling[0].history = {30};
   const auto unguarded = provider.advance({}, {}, retry, sampler);
   check(unguarded[0].tokens.empty() && unguarded[0].stop == ProposalStop::probability,
@@ -175,7 +181,8 @@ int main() {
   const auto stopped = fallback.advance({}, {}, retry, sampler);
   check(stopped[0].tokens.empty() && stopped[0].stop == ProposalStop::probability, "unary floor gate bypassed the floor");
   check(sampling[0].history == std::vector<int32_t>{30}, "a rejected floor check changed the sampler history");
-  lists.flat_conditioned = lists.flat_unary = false;
+  lists.flat_conditioned_rows = 0;
+  lists.flat_unary = false;
 
   lists.prompt[1] = {12, 2, 0, 0};
   lists.prompt[2] = {3, 0, 1, 12};

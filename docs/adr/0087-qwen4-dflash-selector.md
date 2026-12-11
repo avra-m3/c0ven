@@ -1,6 +1,7 @@
 # ADR-0087: Qwen4 walks the DFlash 2 candidate selector on the CPU
 
 **Status:** draft, 2026-12-08. Extends [ADR-0086](0086-isolate-the-qwen4-model.md).
+Item 3's probability floor is superseded by [ADR-0088](0088-qwen4-dflash-unary-floor.md).
 [ADR-0050](0050-dflash-2-drafts.md) still applies to Flash-Next.
 **Revisit when:** the selector makes served decode slower or a checkpoint uses different selector dimensions.
 
