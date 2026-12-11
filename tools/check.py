@@ -86,6 +86,7 @@ class Run:
     swapped_pages: int = 0
     mem_low_gib: float = 0.0
     load_s: float = 0.0
+    host: Rec = field(default_factory=dict[str, Any])
 
     def ran(self, scenario: str) -> bool:
         """Whether any of the scenario's requests ran: a run stops at its first failure."""
@@ -111,6 +112,7 @@ class Run:
             "config": self.config,
             "scenarios": list(self.scenarios),
             "start": self.start,
+            "host": self.host,
             "swapped_pages": self.swapped_pages,
             "requests": [{k: r[k] for k in keep} for r in self.requests],
         }
@@ -119,6 +121,7 @@ class Run:
     def from_stored(rec: Rec) -> Run:
         run = Run(rec["n"], rec["arm"], rec["config"], tuple(rec["scenarios"]), start=rec["start"])
         run.swapped_pages, run.requests = rec["swapped_pages"], rec["requests"]
+        run.host = rec.get("host", {})
         return run
 
 
@@ -160,13 +163,14 @@ def past_stored(stored: Sequence[Run], b: Sequence[Run]) -> list[str]:
 
 def drift(old: Rec, new: Rec) -> list[str]:
     """How the host now differs from when main's runs were stored, past what `DRIFT` allows; empty when they stand."""
-    out = [
-        f"{k} {old[k]} then, {new[k]} now" for k, limit in DRIFT.items() if abs(new.get(k, 0) - old.get(k, 0)) > limit
-    ]
-    if old.get("governor") != new.get("governor"):
-        out.append(f"governor {old.get('governor')} then, {new.get('governor')} now")
-    if new.get("cpu_busy", 0) > BUSY_MAX:
-        out.append(f"CPU {new['cpu_busy']:.0%} busy with the check idle")
+    required = (*DRIFT, "governor", "cpu_busy")
+    if not all(k in old and k in new for k in required) or not old["governor"] or not new["governor"]:
+        return ["incomplete host fingerprint"]
+    out = [f"{k} {old[k]} then, {new[k]} now" for k, limit in DRIFT.items() if abs(new[k] - old[k]) > limit]
+    if old["governor"] != new["governor"]:
+        out.append(f"governor {old['governor']} then, {new['governor']} now")
+    if max(new["cpu_busy"], old["cpu_busy"]) >= BUSY_MAX:
+        out.append(f"CPU busy with the check idle: {old['cpu_busy']:.0%} then, {new['cpu_busy']:.0%} now")
     return out
 
 
@@ -585,6 +589,8 @@ class Check:
         self.host: Rec = {}
         self.key: Rec = {
             "a": git(self.a, "rev-parse", "HEAD"),
+            "harness": sha256(Path(__file__)),
+            "profile": a.test_profile,
             "model": str(a.model),
             "messages": sha256(self.b / "reference/messages.jsonl"),
             "scenarios": hashlib.sha256(repr((CONFIGS, LONG_FILES, QUICK)).encode()).hexdigest(),
@@ -613,25 +619,26 @@ class Check:
 
     def load_base(self) -> list[Run]:
         """Main's stored runs at this commit, when the host has not moved since; otherwise none."""
-        if not self.store or not self.store.is_file():
+        if not self.store or not self.key["a"] or not self.store.is_file():
             return []
         rec: Rec = json.loads(self.store.read_text())
         if rec["key"] != self.key:
             say("main's stored runs were taken with other inputs: not used")
             return []
-        if moved := drift(rec["host"], self.host):
-            say(f"main's stored runs not used, the host has moved: {'; '.join(moved)}")
-            return []
-        say(f"main's stored runs from {rec['made']} stand for main")
-        return [Run.from_stored(r) for r in rec["runs"]]
+        stored = [Run.from_stored(r) for r in rec["runs"]]
+        matched = [r for r in stored if not drift(r.host, self.host)]
+        say(f"{len(matched)} of {len(stored)} stored runs match the idle host")
+        return matched
 
     def save_base(self, runs: Sequence[Run]) -> None:
         """Adds main's runs that passed to the store. Runs taken on a moved host replace the stored ones."""
-        if not self.store:
+        if not self.store or not self.key["a"] or drift(self.host, self.host):
             return
         new = [r for r in runs if r.arm == "A" and not r.failures]
+        for r in new:
+            r.host = self.host
         self.base += [r for r in new if r not in self.base]
-        rec = {"key": self.key, "host": self.host, "made": self.started, "runs": [r.stored() for r in self.base]}
+        rec = {"key": self.key, "runs": [r.stored() for r in self.base]}
         self.store.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.store.with_suffix(".tmp")
         tmp.write_text(json.dumps(rec, indent=1) + "\n")
@@ -794,13 +801,6 @@ class Check:
             self.ctest("gpu", ["-L", "gpu", "-E", NON_FLASH_GPU_TESTS]),
         )
 
-    def b_against(self, run: Run, stored: Sequence[Run]) -> Run:
-        """A B run measured against main's stored runs: it fails as it would against the best of them."""
-        bad = run.failures or min((against_a(a, run) for a in stored), key=len)
-        if bad:
-            raise Stop(f"run {run.n} (B): {'; '.join(bad)}")
-        return run
-
     def slow(self, runs: Sequence[Run]) -> list[str]:
         return slower([r for r in runs if r.arm == "A"], [r for r in runs if r.arm == "B"], QUICK)
 
@@ -813,14 +813,23 @@ class Check:
         self.host = self.fingerprint()
         self.base = self.load_base()
         screen = ""
-        if stored := [r for r in self.base if set(QUICK) <= set(r.scenarios)]:
-            b = [self.b_against(self.served("B", "deployed", QUICK), stored) for _ in range(2)]
-            slow = past_stored(stored, b)
-            if not slow:
+        stored = [r for r in self.base if set(QUICK) <= set(r.scenarios)]
+        if stored and self.args.claim != "decode":
+            b: list[Run] = []
+            for _ in range(2):
+                run = self.served("B", "deployed", QUICK)
+                if run.failures:
+                    raise Stop(f"run {run.n} (B): {'; '.join(run.failures)}")
+                b.append(run)
+                if anomaly := min((against_a(a, run) for a in stored), key=len):
+                    break
+            else:
+                anomaly = past_stored(stored, b)
+            if not anomaly:
                 ran = f"B B, deployed: short, four, mixed, against main's {len(stored)} stored runs"
                 return Step("3. Quick round", ran, "pass"), []
-            say(f"slower than main's stored runs in {', '.join(slow)}: fresh ABBA rounds decide")
-            screen = f"B B against main's stored runs, slower in {', '.join(slow)}; then "
+            screen = f"{len(b)} B run(s) outside main's stored screen ({'; '.join(anomaly)}); then "
+            say(f"{screen}fresh ABBA rounds decide")
         runs = self.round("deployed", QUICK, early)
         if self.slow(runs):  # after one round, chance alone gives this 1 time in 6
             runs += self.round("deployed", QUICK)
@@ -906,7 +915,9 @@ class Check:
     def step5(self, ran: set[str]) -> Step:
         results: list[str] = []
         not_run: list[str] = []
-        if self.qwen4:
+        if self.args.served_only:
+            results.append("native edge tests not run here")
+        elif self.qwen4:
             say("edges: qwen4_api_test, qwen4_encoder_test")
             results.append(f"tests {self.ctest('edges', ['--no-tests=error', '-R', QWEN4_EDGE_TESTS])}")
         else:
@@ -951,7 +962,8 @@ class Check:
     def main(self) -> int:
         say(f"check of {head(self.b)} against {head(self.a)}")
         try:
-            self.steps.append(self.step2())
+            if not self.args.served_only:
+                self.steps.append(self.step2())
             quick: list[Run] = []
             if not self.args.no_served:
                 step, quick = self.step3()
@@ -965,9 +977,12 @@ class Check:
             self.verdict = "pass, with edges not run" if not_run else "pass"
         except Stop as e:
             self.verdict = f"fail: {e}"
+        passed = self.verdict.startswith("pass")
+        if self.args.served_only:
+            self.verdict = f"served phases only: {self.verdict} (native gates reported separately)"
         say(self.verdict)
         self.summary()
-        return 0 if self.verdict.startswith("pass") else 1
+        return 0 if passed else 1
 
     def summary(self) -> None:
         """summary.md: the tables a record and a pull request take, rewritten after every run."""
@@ -1033,7 +1048,9 @@ def main() -> None:
         metavar="EDGE=REASON",
         help="leave out an edge case and say why; the verdict says it did not run",
     )
-    p.add_argument("--no-served", action="store_true", help="step 2 only")
+    phases = p.add_mutually_exclusive_group()
+    phases.add_argument("--no-served", action="store_true", help="step 2 only")
+    phases.add_argument("--served-only", action="store_true", help="omit step 2 and the edge CTests; partial verdict")
     p.add_argument("--baselines", type=Path, help="directory of main's stored runs, one file per main commit")
     p.add_argument("--baseline-key", default="", help="more inputs the stored runs depend on, such as the image id")
     p.add_argument("--vram-cmd", help="a command that prints `card N: X GiB free` lines, for the host's state")
