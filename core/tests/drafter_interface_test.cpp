@@ -157,7 +157,7 @@ void verify_default_min_p(float override_min_p) {
   engine_ctx *e = nullptr;
   EXPECT(open_engine(&c, nullptr, &e, open_target) == ENGINE_OK, "open floor: %s", engine_last_error(nullptr));
   engine_settings settings{};
-  settings.max_tokens = 4;
+  settings.max_tokens = 16;
   const int32_t prompt = 3;
   EXPECT(engine_admit(e, 0, &settings, &prompt, 1) == ENGINE_OK, "admit floor");
   test::run_plan(e, {0}, 4);
