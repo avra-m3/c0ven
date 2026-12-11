@@ -83,8 +83,10 @@ class FloorDrafter final : public Drafter {
       const auto &r = requests[i];
       auto &p = out[i];
       for (uint32_t k = 0; k < r.max_tokens; k++) {
-        const int32_t id = (r.anchor + 1 + (int32_t)k) % vocab();
-        const int32_t pick = sampler.pick(i, r.anchor_pos + 1 + k, {{id, 0.08f}, {(id + 1) % vocab(), 0.0f}});
+        const int32_t id = (r.anchor + 1 + (int32_t)k) % (int32_t)vocab();
+        const int32_t alt = (id + 1) % (int32_t)vocab();
+        const float lead = k == 0 ? 5.0f : 0.08f;
+        const int32_t pick = sampler.pick(i, r.anchor_pos + 1 + k, {{id, lead}, {alt, 0.0f}});
         if (pick == kNoToken) break;
         p.tokens.push_back(pick);
       }
@@ -159,12 +161,13 @@ void verify_default_min_p(float override_min_p) {
   const int32_t prompt = 3;
   EXPECT(engine_admit(e, 0, &settings, &prompt, 1) == ENGINE_OK, "admit floor");
   test::run_plan(e, {0}, 4);
+  test::run_plan(e, {0}, 0);
   engine_stats stats{};
   EXPECT(engine_read_stats(e, &stats) == ENGINE_OK, "stats floor");
   if (override_min_p == 0.0f) {
-    EXPECT(stats.layer_stop_p > 0 && stats.layer_drafts == 0, "default_min_p did not block 0.52 draft");
+    EXPECT(stats.layer_drafts == 1 && stats.layer_stop_p == 1, "default_min_p did not block 0.52 draft");
   } else {
-    EXPECT(stats.layer_drafts > 0 && stats.layer_stop_p == 0, "explicit draft_min_p did not override default");
+    EXPECT(stats.layer_drafts == 3 && stats.layer_stop_p == 0, "explicit draft_min_p did not override default");
   }
   engine_close(e);
 }
