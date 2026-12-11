@@ -59,6 +59,24 @@ def _select_ids(counts: Counter[int], reserved: set[int], coverage: Fraction) ->
     return selected
 
 
+def _fill_ids(corpora: dict[Path, Counter[int]], selected: set[int], max_ids: int) -> list[int]:
+    if len(selected) >= max_ids:
+        return []
+    remaining = set().union(*corpora.values()) - selected
+    if not remaining:
+        return []
+    totals = {path: counts.total() for path, counts in corpora.items()}
+    ranked = sorted(
+        remaining,
+        key=lambda token_id: (
+            -max(counts[token_id] / totals[path] for path, counts in corpora.items()),
+            -sum(counts[token_id] for counts in corpora.values()),
+            token_id,
+        ),
+    )
+    return ranked[: max_ids - len(selected)]
+
+
 def main() -> None:
     """Read a target tokenizer and corpora from the CLI; write the map or report an input or I/O error."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -69,9 +87,23 @@ def main() -> None:
         default=_DEFAULT_COVERAGE,
         help="minimum fraction of token occurrences to cover per corpus (default: 0.999)",
     )
+    parser.add_argument(
+        "--max-ids",
+        type=int,
+        default=None,
+        help=f"maximum token IDs in the output map, in [1, {_MAX_IDS:,}] (default: {_MAX_IDS:,})",
+    )
+    parser.add_argument(
+        "--no-fill",
+        action="store_true",
+        help="stop at the coverage target instead of filling remaining map slots up to --max-ids",
+    )
     parser.add_argument("--output", type=Path, required=True, help="path for draft-vocab.u32")
     parser.add_argument("corpus", type=Path, nargs="+", help="UTF-8 document or directory of .txt files, per workload")
     args = parser.parse_args()
+    max_ids = _MAX_IDS if args.max_ids is None else args.max_ids
+    if not 1 <= max_ids <= _MAX_IDS:
+        parser.error(f"--max-ids must be between 1 and {_MAX_IDS:,}")
     try:
         tokenizer = Tokenizer.from_file(str(args.tokenizer))
     except Exception as exc:
@@ -84,8 +116,10 @@ def main() -> None:
         selected = reserved.copy()
         for counts in corpora.values():
             selected.update(_select_ids(counts, reserved, args.coverage))
-        if len(selected) > _MAX_IDS:
-            parser.error(f"coverage requires {len(selected):,} IDs; the map limit is {_MAX_IDS:,}")
+        if len(selected) > max_ids:
+            parser.error(f"coverage requires {len(selected):,} IDs; the map limit is {max_ids:,}")
+        if not args.no_fill:
+            selected.update(_fill_ids(corpora, selected, max_ids))
         payload = struct.pack(f"<{len(selected)}I", *sorted(selected))
         with NamedTemporaryFile(dir=args.output.parent, delete_on_close=False) as temp:
             temp.write(payload)

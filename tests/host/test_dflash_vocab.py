@@ -41,6 +41,7 @@ def test_coverage_per_corpus_and_reserved_ids(
             str(target_tokenizer),
             "--coverage",
             "0.9",
+            "--no-fill",
             "--output",
             str(output),
             str(code),
@@ -66,6 +67,7 @@ def test_coverage_tie_goes_to_lower_id(tmp_path: Path, target_tokenizer: Path, m
             str(target_tokenizer),
             "--coverage",
             "2/3",
+            "--no-fill",
             "--output",
             str(output),
             str(corpus),
@@ -74,6 +76,65 @@ def test_coverage_tie_goes_to_lower_id(tmp_path: Path, target_tokenizer: Path, m
 
     dflash_vocab.main()
     assert output.read_bytes() == struct.pack("<10I", 1, *range(4, 13))
+
+
+def test_default_fill_balances_corpora_up_to_max_ids(
+    tmp_path: Path, target_tokenizer: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    large = tmp_path / "large.txt"
+    # Large corpus: 100 'aa' (id 0), 2 'bb' (id 1; rel 2/102).
+    large.write_text(" ".join(["aa"] * 100 + ["bb"] * 2), encoding="utf-8")
+    small = tmp_path / "small.txt"
+    # Small corpus: 6 'aa' (id 0), 3 'cc' (id 2; rel 3/9), 1 'dd' (id 3; rel 1/9).
+    small.write_text(" ".join(["aa"] * 6 + ["cc"] * 3 + ["dd"]), encoding="utf-8")
+    output = tmp_path / "draft-vocab.u32"
+    # 9 reserved + id 0 (from coverage) + 1 fill slot (cc beats bb on max relative frequency).
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "dflash_vocab",
+            "--tokenizer",
+            str(target_tokenizer),
+            "--coverage",
+            "0.5",
+            "--max-ids",
+            "11",
+            "--output",
+            str(output),
+            str(large),
+            str(small),
+        ],
+    )
+
+    dflash_vocab.main()
+    assert output.read_bytes() == struct.pack("<11I", 0, 2, *range(4, 13))
+
+
+@pytest.mark.parametrize("bad_max_ids", ["0", "65537"])
+def test_invalid_max_ids_rejected(
+    tmp_path: Path, target_tokenizer: Path, monkeypatch: pytest.MonkeyPatch, bad_max_ids: str
+) -> None:
+    corpus = tmp_path / "document.txt"
+    corpus.write_text("aa", encoding="utf-8")
+    output = tmp_path / "draft-vocab.u32"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "dflash_vocab",
+            "--tokenizer",
+            str(target_tokenizer),
+            "--max-ids",
+            bad_max_ids,
+            "--output",
+            str(output),
+            str(corpus),
+        ],
+    )
+
+    with pytest.raises(SystemExit, match="2"):
+        dflash_vocab.main()
 
 
 def test_map_limit_keeps_existing_file(
