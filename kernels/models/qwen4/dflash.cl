@@ -51,6 +51,21 @@ __kernel void df_norm(__global const float *x, __global const float *w, __global
   }
 }
 
+// The final norm of the rows the head reads, each into its place there (DraftRow.head). Groups (width), 256.
+__kernel void df_norm_head(__global const float *x, __global const float *w, __global const DraftPlan *plan,
+                           __global float *out) {
+  __local float red[64];
+  uint r = get_group_id(0);
+  if (r >= plan->nrows || plan->rows[r].head == DRAFT_NO_HEAD) return;
+  __global const float *xr = x + (ulong)r * Q_EMBD;
+  float ss = 0.0f;
+  for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) ss += xr[i] * xr[i];
+  ss = wg_sum(ss, red);
+  float rs = rsqrt(ss / (float)Q_EMBD + DF_EPS);
+  __global float *o = out + (ulong)plan->rows[r].head * Q_EMBD;
+  for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) o[i] = xr[i] * rs * w[i];
+}
+
 // One set of a convolution's taps over the block's rows: y_t = sum_o (base[set][o] + dyn_t[set][o][group]) x_{t-o},
 // where x_{t-1} is zero at a block's first row. dyn rows hold DF_KP weights, set-major, then tap, then group; base is
 // [set][tap][Q_EMBD]. A tap's rows of x are read whole, so out may not be x. Groups (Q_EMBD / 64, width), 64.
@@ -74,39 +89,23 @@ __kernel void df_conv(__global const float *x, __global const float *dyn, __glob
   outb[(ulong)t * Q_EMBD + ch] = f32_to_bf16(y);
 }
 
-// One group finishes a residual row and normalizes it for the next sublayer. A null outb means
-// the output goes into the packed head rows, with no BF16 copy.
-__kernel void df_finish_norm(__global const float *P, uint ncards, __global const float *dyn, __global const float *base,
-                             __global const DraftPlan *plan, __global float *h, __global const float *w,
-                             __global float *out, __global ushort *outb) {
-  __local float red[64];
-  const uint t = get_group_id(0), lid = get_local_id(0);
+// After an exchange: the sublayer's output is the cards' partial sums added in card order (P: ncards blocks of
+// STEP_MAX_ROWS rows); the convolution after it (set 1), then the residual h += it. Groups (Q_EMBD / 64, width), 64.
+__kernel void df_finish(__global const float *P, uint ncards, __global const float *dyn, __global const float *base,
+                        __global const DraftPlan *plan, __global float *h) {
+  uint ch = get_global_id(0), t = get_group_id(1);
   if (t >= plan->nrows) return;
-  const uint dst = outb ? t : plan->rows[t].head;
-  if (dst == DRAFT_NO_HEAD) return;
   __global const float *d = dyn + (ulong)t * DF_KP + DF_KP / 2;
-  float vals[Q_EMBD / 256], ss = 0.0f;
-  for (uint j = 0; j < Q_EMBD / 256; j++) {
-    const uint ch = 256 * j + lid, g = ch / DF_GROUP;
-    float a = 0.0f;
-    for (uint c = 0; c < ncards; c++) a += P[((ulong)c * STEP_MAX_ROWS + t) * Q_EMBD + ch];
-    float y = (base[2 * Q_EMBD + ch] + d[g]) * a;
-    if (t > plan->rows[t].row0) {
-      float b = 0.0f;
-      for (uint c = 0; c < ncards; c++) b += P[((ulong)c * STEP_MAX_ROWS + t - 1) * Q_EMBD + ch];
-      y += (base[3 * Q_EMBD + ch] + d[DF_KP / 4 + g]) * b;
-    }
-    vals[j] = h[(ulong)t * Q_EMBD + ch] + y;
-    if (outb) h[(ulong)t * Q_EMBD + ch] = vals[j];
-    ss += vals[j] * vals[j];
+  const uint g = ch / DF_GROUP;
+  float a = 0.0f;
+  for (uint c = 0; c < ncards; c++) a += P[((ulong)c * STEP_MAX_ROWS + t) * Q_EMBD + ch];
+  float y = (base[2 * Q_EMBD + ch] + d[g]) * a;
+  if (t > plan->rows[t].row0) {
+    float b = 0.0f;
+    for (uint c = 0; c < ncards; c++) b += P[((ulong)c * STEP_MAX_ROWS + t - 1) * Q_EMBD + ch];
+    y += (base[3 * Q_EMBD + ch] + d[DF_KP / 4 + g]) * b;
   }
-  float rs = rsqrt(wg_sum(ss, red) / (float)Q_EMBD + DF_EPS);
-  for (uint j = 0; j < Q_EMBD / 256; j++) {
-    const uint ch = 256 * j + lid;
-    const float v = vals[j] * rs * w[ch];
-    out[(ulong)dst * Q_EMBD + ch] = v;
-    if (outb) outb[(ulong)dst * Q_EMBD + ch] = f32_to_bf16(v);
-  }
+  h[(ulong)t * Q_EMBD + ch] += y;
 }
 
 // Rotary embedding over a whole head, pairs (i, i + 64), angle pos * base^(-2i / 128), as Qwen3's rotate_half.

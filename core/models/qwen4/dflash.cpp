@@ -385,19 +385,18 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     float *to = cards_[1 - c]->xp + ((size_t)(x % 2) * C + c) * STEP_MAX_ROWS * E;
     L.copy(to, partial(x, c), (size_t)W * E * 4, (*devents_)[x * C + c]);
   };
-  auto exchange = [&](const float *base, const float *norm, bool head) {
+  auto exchange = [&](const float *base) {
     send();
     if (C > 1) L.wait({(*devents_)[x * C + (1 - c)]});
-    L.launch(df("df_finish_norm"), {partial(x, 0), C, D.dyn, base, pl, D.h, norm, head ? D.hn : D.x,
-                                    head ? nullptr : D.xb}, W, 1, 1, 256);
+    L.launch(df("df_finish"), {partial(x, 0), C, D.dyn, base, pl, D.h}, E / 64, W, 1, 64);
     x++;
   };
-  L.launch(df("df_norm"), {D.h, D.layers[0].in_norm, pl, D.x, D.xb}, W, 1, 1, 256);
   const uint32_t qkvd = qd + 2 * kd;
   for (uint32_t l = 0; l < DF_LAYERS; l++) {
     DfCard::Layer &Ly = D.layers[l];
     // Attention: the norm, the convolution before it, q k v, the queries and keys normed and turned, the block's
     // keys and values into the ring, attention over the ring, o; then the convolution after it.
+    L.launch(df("df_norm"), {D.h, Ly.in_norm, pl, D.x, D.xb}, W, 1, 1, 256);
     bf16mv(Ly.akp, DF_KP, E, D.xb, D.dyn);
     L.launch(df("df_conv"), {D.x, D.dyn, Ly.abase, pl, D.xc, D.xcb}, E / 64, W, 1, 64);
     bf16mv(Ly.qkv, qkvd, E, D.xcb, D.qkv);
@@ -406,19 +405,20 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     L.launch(df("df_attn"), {D.q, Ly.rk, Ly.rv, nq, nkv, pl, D.part}, nq / DF_ATTN_HEADS, W, DF_SPLITS, DF_D);
     L.launch(df("df_merge"), {nq, pl, D.part, D.o, D.ob}, nq, W, 1, DF_D);
     bf16mv(Ly.o, E, qd, D.ob, partial(x, c), event());
-    exchange(Ly.abase, Ly.post_norm, false);
+    exchange(Ly.abase);
     // The MLP, between its own convolutions.
+    L.launch(df("df_norm"), {D.h, Ly.post_norm, pl, D.x, D.xb}, W, 1, 1, 256);
     bf16mv(Ly.mkp, DF_KP, E, D.xb, D.dyn);
     L.launch(df("df_conv"), {D.x, D.dyn, Ly.mbase, pl, D.xc, D.xcb}, E / 64, W, 1, 64);
     bf16mv(Ly.gu, 2 * D.ff, E, D.xcb, D.gu);
     L.launch(df("df_swiglu"), {D.gu, D.ff, pl, D.gub}, (D.ff + 63) / 64, W, 1, 64);
     bf16mv(Ly.down, E, D.ff, D.gub, partial(x, c), event());
-    const bool last = l + 1 == DF_LAYERS;
-    exchange(Ly.mbase, last ? D.norm : D.layers[l + 1].in_norm, last);
+    exchange(Ly.mbase);
   }
-  // The last exchange packs normalized head rows from row zero.
+  // The final norm of the rows the head reads, packed from row 0; then the main model's head and their largest logits.
   const uint32_t *nhead = &pl->nhead;
   auto head = [&](const char *name) { return kernel(c, rows_module("common", Wh), name); };
+  L.launch(df("df_norm_head"), {D.h, D.norm, pl, D.hn}, W, 1, 1, 256);
   const uint32_t units = E / 32 * Wh, gs = E;
   L.launch(head("quantize_a8"), {D.hn, gs, gs, Wh, card.xa8}, (units + 3) / 4, 1, 1, 64);
   matvec(L, card, card.head, card.xa8, card.logits, Wh, nhead);
