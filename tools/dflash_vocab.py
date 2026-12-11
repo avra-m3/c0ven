@@ -62,10 +62,10 @@ def _select_ids(counts: Counter[int], reserved: set[int], coverage: Fraction) ->
 def _fill_ids(corpora: dict[Path, Counter[int]], selected: set[int], max_ids: int) -> list[int]:
     if len(selected) >= max_ids:
         return []
-    remaining = set().union(*corpora.values()) - selected
+    remaining: set[int] = {token_id for counts in corpora.values() for token_id in counts if token_id not in selected}
     if not remaining:
         return []
-    totals = {path: counts.total() for path, counts in corpora.items()}
+    totals: dict[Path, int] = {path: counts.total() for path, counts in corpora.items()}
     ranked = sorted(
         remaining,
         key=lambda token_id: (
