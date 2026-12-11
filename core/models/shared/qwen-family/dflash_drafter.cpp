@@ -86,11 +86,11 @@ std::vector<Proposal> DflashDrafter::propose(TargetRows target, std::span<const 
       auto &row = candidates[b][k];
       // Mask rows attend to one another. Keep the requested block width even at the context limit.
       if ((k && pos + 1 >= max_ctx_) || row.empty()) break;
-      // The cutoff can reject a rescored row even when the unary scores support a draft.
-      const auto unary = !k && unary_fallback_ ? row : std::vector<Candidate>{};
+      // Keep a conditioned pick when either the conditioned or unary scores clear the probability floor.
+      const auto unary = unary_fallback_ ? row : std::vector<Candidate>{};
       passes_.df_condition(head_row + k, k ? p.tokens.back() : r.anchor, row);
-      int32_t id = sampler.pick(i, (uint32_t)pos, row);
-      if (id == kNoToken && !unary.empty()) id = sampler.pick(i, (uint32_t)pos, unary);
+      const int32_t id = unary_fallback_ ? sampler.pick_with_floor(i, (uint32_t)pos, row, unary)
+                                         : sampler.pick(i, (uint32_t)pos, row);
       if (id == kNoToken) {
         p.stop = ProposalStop::probability;
         break;

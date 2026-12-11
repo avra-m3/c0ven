@@ -76,4 +76,18 @@ int32_t SampleProposals::pick(uint32_t request, uint32_t position, const std::ve
   return token;
 }
 
+int32_t SampleProposals::pick_with_floor(uint32_t request, uint32_t position, const std::vector<Candidate> &candidates,
+                                         const std::vector<Candidate> &floor_candidates) {
+  if (request >= requests_.size() || candidates.empty()) throw std::invalid_argument("invalid proposal sampler input");
+  DraftSampling &s = requests_[request];
+  const auto [token, probability] = sample_p(candidates, s.settings, position, s.history);
+  if (probability < min_probability_) {
+    if (floor_candidates.empty()) return kNoToken;
+    const double floor_probability = sample_p(floor_candidates, s.settings, position, s.history).second;
+    if (floor_probability < min_probability_) return kNoToken;
+  }
+  if (penalised(s.settings)) s.history.push_back(token);
+  return token;
+}
+
 }  // namespace engine

@@ -18,7 +18,8 @@ uses the verified anchor as the first predecessor and the sampled proposal as th
    Add its dot product with each candidate's successor row to that candidate's logit. Only the outgoing edges of
    the chosen predecessor affect this conditional distribution.
 3. Pass the sorted scores to the request's sampler. Greedy picks the best outgoing edge; sampling uses the
-   position's uniform. Both use the existing penalties and probability stop. Verification stays with the target.
+   position's uniform. Both use the existing penalties, and drafting stops only when both the conditioned row and its
+   unary top-16 logits fall below the probability floor. Verification stays with the target.
 
 ## Consequences
 

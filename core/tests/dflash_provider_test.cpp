@@ -161,15 +161,20 @@ int main() {
   lists.flat_conditioned = true;
   lists.edges.clear();
   const auto rescued = fallback.advance(view, std::span(runs).last(1), retry, sampler);
-  check(rescued[0].tokens == std::vector<int32_t>{45} && rescued[0].stop == ProposalStop::probability,
-        "unary retry must save the first row only");
-  check(lists.edges == std::vector<std::pair<uint32_t, int32_t>>{{0, 30}, {1, 45}},
-        "next row did not use the unary predecessor");
-  check(sampling[0].history == std::vector<int32_t>{30, 45}, "a rejected pick changed the sampler history");
-  check(provider.advance({}, {}, retry, sampler)[0].tokens.empty(), "disabled fallback retried a rejected pick");
+  check(rescued[0].tokens == std::vector<int32_t>{46, 47} && rescued[0].stop == ProposalStop::budget,
+        "unary floor gate must keep conditioned picks across all rows");
+  check(lists.edges == std::vector<std::pair<uint32_t, int32_t>>{{0, 30}, {1, 46}},
+        "next row did not use the conditioned predecessor");
+  check(sampling[0].history == std::vector<int32_t>{30, 46, 47}, "sampler history missed kept conditioned picks");
+  sampling[0].history = {30};
+  const auto unguarded = provider.advance({}, {}, retry, sampler);
+  check(unguarded[0].tokens.empty() && unguarded[0].stop == ProposalStop::probability,
+        "disabled fallback cleared conditioned row below floor");
+  check(sampling[0].history == std::vector<int32_t>{30}, "a rejected pick changed the sampler history");
   lists.flat_unary = true;
   const auto stopped = fallback.advance({}, {}, retry, sampler);
-  check(stopped[0].tokens.empty() && stopped[0].stop == ProposalStop::probability, "unary retry bypassed the floor");
+  check(stopped[0].tokens.empty() && stopped[0].stop == ProposalStop::probability, "unary floor gate bypassed the floor");
+  check(sampling[0].history == std::vector<int32_t>{30}, "a rejected floor check changed the sampler history");
   lists.flat_conditioned = lists.flat_unary = false;
 
   lists.prompt[1] = {12, 2, 0, 0};
