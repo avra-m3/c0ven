@@ -4,6 +4,7 @@
 #include "builtins.h"
 #include "layout.h"
 #include "moe_tile.h"
+#include "ring_commit.h"
 #include "step.h"
 #include "topk.h"
 #include "xmx.h"
@@ -215,13 +216,7 @@ __kernel void gdn_conv(__global const float *m, __global const float *w, __globa
 __kernel void gdn_conv_commit(__global const float *wm, __global float *state, ulong slot_stride, uint nch,
                               __global const CommitPlan *cp) {
   uint ch = get_global_id(0);
-  if (ch >= nch) return;
-  for (uint k = 0; k < cp->nruns; k++) {
-    __global const CommitRun *run = cp->runs + k;
-    __global float *st = state + run->slot * slot_stride;
-    for (uint r = 0; r < run->n; r++)
-      st[((run->pos0 + r) % Q_GDN_HIST) * nch + ch] = wm[(ulong)(run->row0 + r) * nch + ch];
-  }
+  if (ch < nch) ring_commit_channel(wm, nch, state, slot_stride, nch, 0, ch, Q_GDN_HIST, cp);
 }
 
 // The recurrence's state by column: value column j of a head is 4 neighbouring lanes of one sub-group, lane part p
