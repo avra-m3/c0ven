@@ -1,4 +1,6 @@
 // Sparse BF16 weights with different predecessor and successor rows expose a transposed or unconditioned score.
+#include "cpu/features.h"
+#include "ggml-cpu.h"
 #include "models/qwen4/model.h"
 #include "test_util.h"
 
@@ -6,6 +8,9 @@ using engine::Candidate;
 using engine::qwen4::DfSelector;
 
 int main() {
+  if (const std::string missing = engine::missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
+    return test::skip("CPU lacks " + missing);
+  ggml_cpu_init();
   DfSelector s;
   constexpr size_t r = DfSelector::rank;
   s.projection.resize(r * DF_EMBD);
