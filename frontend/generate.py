@@ -112,6 +112,8 @@ class End:
 
 @dataclass(slots=True)
 class Result:
+    items: list[Piece] = field(default_factory=lambda: [])
+    """The pieces in generation order, without ToolCallStart."""
     reasoning: list[str] = field(default_factory=lambda: [])
     content: list[str] = field(default_factory=lambda: [])
     calls: list[ToolCall] = field(default_factory=lambda: [])
@@ -318,12 +320,15 @@ async def collect(pieces: AsyncIterator[Piece | End]) -> Result:
     async for piece in pieces:
         match piece:
             case Reasoning(text=t):
+                result.items.append(piece)
                 result.reasoning.append(t)
             case Content(text=t):
+                result.items.append(piece)
                 result.content.append(t)
             case ToolCallStart():
                 pass
             case ToolCall():
+                result.items.append(piece)
                 result.calls.append(piece)
             case End():
                 result.end = piece
