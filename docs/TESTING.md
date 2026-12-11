@@ -221,7 +221,7 @@ token and decode rate), for the change's record and its pull request. The host t
 
 ### Qwen4 throughput ladder
 
-For a Qwen4 PR with performance implications, screen one request at a time, one slot at 262,144 context, with
+For a Qwen4 PR with performance implications, time one request at a time, one slot at 262,144 context, with
 reserved huge pages and checkpoints off. Use both the default drafter (verify which one loaded) and `--no-draft`.
 Keep a provider or workload named by the PR as its own comparison. In each fresh process, warm up with a distinct
 untimed request, then run `doc-4k-qa` and `doc-32k` in that order from A's `reference/prompts.jsonl`, 512 output
@@ -232,20 +232,35 @@ ladder; a required long-context correctness or served edge still runs.
 Keep actual prompt and output counts, finish, output hash, time to first token, decode rate and draft counters.
 Exclude failed runs, cached prompts and unusable timings; fewer than 64 output tokens do not establish a decode rate.
 Keep natural-stop lengths separate when they affect speed. Never shorten the output budget to fit another run.
+When counters from a timed leg identify the path it took, use them instead of a separate trace. For example, in an
+undrafted run with eight slots, eight decoded rows per step on average proves every step used all eight slots.
 
-For each metric, mode and context, compare the means of at least three usable processes per arm.
-[Stored A samples](#reusing-mains-screens) can screen the row. With `m` the A mean and `s` its sample standard
-deviation, the relative timing band is `max(0.01, 2*s/m, (max(A)-min(A))/m)`. Report the samples, mean, SD,
-median and range. A mean delta within the band needs no timing follow-up unless the PR claims a gain.
+For each metric, mode and context, set the timing band from at least three usable A processes. Matching
+[stored A samples](#reusing-mains-screens) can supply the band. With `m` the A mean and `s` its sample standard
+deviation, the relative timing band is `max(0.01, 2*s/m, (max(A)-min(A))/m)`.
 
-For a claim or a delta outside the band, run fresh A, B, B, A on the affected modes and cases, one new warmed
-process per leg, with the same inputs and ten seconds between legs. Neither screen contributes a leg. Use the
-[one-round separation rule](#judging-served-times); if it does not separate the arms, run a second round.
+Go straight to ABBA for rows that need a decision on a re-test or a gain the PR claims. Screen the other rows:
+if the first B sample is already far outside the band, start ABBA for that row at once. Otherwise compare the
+mean of at least three usable B processes with the A mean. A delta outside the band needs ABBA; a delta inside
+or on the band needs no timing follow-up. Report the samples, mean, SD, median and range.
+
+Run fresh A, B, B, A on the affected modes and cases, one new warmed process per leg, with the same inputs and
+ten seconds between legs. Neither screen contributes a leg. For two variants tested against the same main with
+the same settings and cases, run `A B1 B1 A B2 B2 A`. The middle A closes the first round and opens the second;
+it counts once in each comparison.
+
+Use the [one-round separation rule](#judging-served-times); if it does not separate the arms, run a second round.
 Judge the pooled samples by their medians and ranges: the median delta must exceed the band and every sample
 of one arm must beat every sample of the other. Otherwise report within noise or inconclusive. Published
 measurement rows follow [their own run count](measurements/MEASUREMENTS.md#how-the-numbers-were-taken).
 
 The timing screen does not replace [ADR-0016](adr/0016-how-a-change-is-judged.md)'s comparison for a kernel
 or decode-loop change. Record accepted tokens and whole decode wall time per window for each prompt in fresh
-ABBA, including undrafted windows. Use the determinism switches for token comparisons. Any loss of accepted
-tokens per window with those switches rejects the change, even if the output matches and tokens/s improves.
+ABBA, including undrafted windows. Use the determinism switches and capture raw output token IDs in the timed
+legs. Compare the full sequences for each matching request across arms and repeats; no separate replay is needed.
+A change that lowers acceptance per window fails even if the output matches and tokens/s improves.
+
+With DFlash and lookup both on, lookup selection depends on measured window time
+([ADR-0041](adr/0041-drafts-from-the-slots-own-tokens.md)). Lookup counts can vary even when greedy IDs match.
+For each prompt and deterministic leg, compare DFlash layer accepts divided by layer runs and report lookup
+accepts separately. A drop in layer accepts per layer run rejects the change; extra lookup accepts cannot offset it.
