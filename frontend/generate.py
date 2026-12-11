@@ -253,7 +253,8 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                         at = kept.index(reasoning_end)
                         for piece in pieces(detok.push(kept[:at]) + detok.flush()):
                             yield piece
-                        parser.end_reasoning()
+                        for piece in parser.end_reasoning():
+                            yield piece
                         kept = kept[at + 1 :]
                         reasoning_end = None
                     for piece in pieces(detok.push(kept)):
