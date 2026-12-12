@@ -37,7 +37,7 @@ DFLASH_FILES = ("model.safetensors", "config.json")
 """DFlash 2's files in its directory, as incoai/Qwen3.8-Flash-Next-DFlash2 publishes them (core/models/qwen4exp/model.h,
 kDfWeights and kDfConfig)."""
 DFLASH_UNUSED = "candidate_selector."
-"""The checkpoint's candidate selector, which the core does not load (ADR-0050 item 5)."""
+"""The checkpoint's candidate selector, which neither model puts on the cards."""
 DFLASH_RING = 2112
 """K and V cells a slot keeps per DFlash 2 layer (core/models/qwen4exp/layout.h, DF_RING)."""
 Q8_BLOCK = (32, 34)
@@ -54,8 +54,8 @@ def split_layout_error(directory: Path) -> FileNotFoundError:
 
 
 def read_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
-    """Each tensor's shape the core loads: from DFlash 2's `model.safetensors` header, leaving out the candidate
-    selector's, or from the MTP layer's `mtp-manifest.json`, a map of names."""
+    """Tensor shapes for card memory, from DFlash 2's `model.safetensors` header (without the selector) or from the
+    MTP layer's `mtp-manifest.json`. Raise FileNotFoundError when neither is present."""
     weights = directory / DFLASH_FILES[0]
     if weights.is_file():
         with weights.open("rb") as f:

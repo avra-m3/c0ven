@@ -34,7 +34,7 @@ float bf16f(uint16_t h) {
 }
 
 // The drafter's model.safetensors: each tensor's absolute byte range, from the file's header (an 8-byte length, then
-// JSON). Every tensor the core loads is BF16; the file's others, the candidate selector's, are not read.
+// JSON). Every tensor the core loads is BF16.
 struct DfFile {
   struct Fd {
     int v;
@@ -50,7 +50,7 @@ struct DfFile {
   Fd fd;
   std::map<std::string, Range> ranges;
 
-  explicit DfFile(const std::string &dir)
+  explicit DfFile(const std::string &dir, uint32_t selector_vocab = 0)
       : path(dir + "/" + kDfWeights), fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)} {
     if (fd.v < 0) throw std::runtime_error("cannot open " + path);
     uint64_t n = 0;
@@ -83,6 +83,11 @@ struct DfFile {
       error << ", required [" << rows << ',' << cols << ']';
       fail(error.str());
     };
+    if (selector_vocab) {
+      check_projection("candidate_selector.hidden_projection.weight", DfSelector::rank, DF_EMBD);
+      check_projection("candidate_selector.predecessor_codebook", selector_vocab, DfSelector::rank);
+      check_projection("candidate_selector.successor_codebook", selector_vocab, DfSelector::rank);
+    }
     for (uint32_t l = 0; l < DF_LAYERS; l++) {
       const std::string p = "layers." + std::to_string(l) + ".";
       check_projection(p + "self_attn.q_proj.weight", DF_H * DF_D, DF_EMBD);
@@ -128,6 +133,36 @@ std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &
   return DfFile(dir).tensor(name, elements);
 }
 
+DfSelector read_df_selector(const std::string &dir, uint32_t vocab) {
+  const DfFile file(dir, vocab);
+  const size_t words = (size_t)vocab * DfSelector::rank;
+  return {file.tensor("candidate_selector.hidden_projection.weight", DfSelector::rank * DF_EMBD),
+          file.tensor("candidate_selector.predecessor_codebook", words),
+          file.tensor("candidate_selector.successor_codebook", words)};
+}
+
+void DfSelector::score(const float *hidden, int32_t previous, std::vector<Candidate> &row) const {
+  const auto dot = ggml_get_type_traits_cpu(GGML_TYPE_BF16)->vec_dot;
+  std::array<ggml_bf16_t, DF_EMBD> h;
+  std::array<ggml_bf16_t, rank> key;
+  ggml_fp32_to_bf16_row(hidden, h.data(), DF_EMBD);
+  if ((size_t)previous >= predecessor.size() / rank) throw std::out_of_range("DFlash predecessor outside vocabulary");
+  const uint16_t *a = predecessor.data() + (size_t)previous * rank;
+  for (uint32_t r = 0; r < rank; r++) {
+    float value;
+    dot(DF_EMBD, &value, 0, projection.data() + r * DF_EMBD, 0, h.data(), 0, 1);
+    // The projection and the elementwise product are BF16 before the edge dot.
+    key[r] = ggml_fp32_to_bf16(bf16f(a[r]) * ggml_bf16_to_fp32(ggml_fp32_to_bf16(value)));
+  }
+  for (auto &candidate : row) {
+    if ((size_t)candidate.token >= successor.size() / rank) throw std::out_of_range("DFlash candidate outside vocabulary");
+    float edge;
+    dot(rank, &edge, 0, successor.data() + (size_t)candidate.token * rank, 0, key.data(), 0, 1);
+    candidate.logit += ggml_bf16_to_fp32(ggml_fp32_to_bf16(edge));
+  }
+  std::stable_sort(row.begin(), row.end(), [](auto &a, auto &b) { return a.logit > b.logit; });
+}
+
 DfConfig read_df_config(const std::string &dir) {
   const std::string path = dir + "/" + kDfConfig;
   std::ifstream f(path);
@@ -166,6 +201,8 @@ DfConfig read_df_config(const std::string &dir) {
   check("rope_theta", DF_ROPE_BASE);
   check("block_size", STEP_MAX_RUN);
   check("conv_kernel_size", 2);
+  check("selector_rank", DfSelector::rank);
+  check("selector_top_k", DfSelector::top_k);
   if ((float)one("rms_norm_eps") != DF_EPS) throw std::runtime_error("DFlash 2's rms_norm_eps differs from this build's");
   DfConfig c{};
   c.embd = (uint32_t)hidden;
@@ -217,6 +254,8 @@ void Model::init_dflash() {
   dfc_.check_target_layers(shape_.layers);
   if (dfc_.mask_token < 0 || (uint32_t)dfc_.mask_token >= shape_.vocab)
     throw std::runtime_error("DFlash 2's mask token is outside the model's vocabulary");
+  dfselector_ = read_df_selector(opt_.draft_dir, shape_.vocab);
+  dfhidden_ = static_cast<float *>(rt_->alloc_host((size_t)STEP_MAX_ROWS * dfc_.embd * sizeof(float)));
   df_on_ = true;
   dfcplan_ = static_cast<DraftPlan *>(rt_->alloc_host(sizeof(DraftPlan)));
   dfbplan_ = static_cast<DraftPlan *>(rt_->alloc_host(sizeof(DraftPlan)));
@@ -224,8 +263,8 @@ void Model::init_dflash() {
   std::memset(dfbplan_, 0, sizeof(DraftPlan));
   dfembed_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * dfc_.embd * 4));
   dfex_ = static_cast<float *>(rt_->alloc_host((size_t)2 * DF_LAYERS * ncards_ * STEP_MAX_ROWS * dfc_.embd * 4));
-  dtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)ncards_ * STEP_MAX_ROWS * opt_.candidates * 4));
-  dtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)ncards_ * STEP_MAX_ROWS * opt_.candidates * 4));
+  dtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)ncards_ * STEP_MAX_ROWS * DfSelector::top_k * 4));
+  dtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)ncards_ * STEP_MAX_ROWS * DfSelector::top_k * 4));
   dtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(ncards_ * STEP_MAX_ROWS * 4));
   // The exchanges' events, then one a card: its context pass is done (each list runs on a queue of its own).
   devents_ = std::make_unique<ze::EventPool>(*rt_, (2 * DF_LAYERS + 1) * ncards_);
@@ -422,11 +461,12 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   const uint32_t units = E / 32 * Wh, gs = E;
   L.launch(head("quantize_a8"), {D.hn, gs, gs, Wh, card.xa8}, (units + 3) / 4, 1, 1, 64);
   matvec(L, card, card.head, card.xa8, card.logits, Wh, nhead);
-  uint32_t *ti = dtop_idx_ + (size_t)c * STEP_MAX_ROWS * opt_.candidates;
-  float *tv = dtop_val_ + (size_t)c * STEP_MAX_ROWS * opt_.candidates;
-  L.launch(head("topk_rows"), {card.logits, card.vocab_n, card.vocab_n, opt_.candidates, card.vocab0, nhead, ti, tv,
+  uint32_t *ti = dtop_idx_ + (size_t)c * STEP_MAX_ROWS * DfSelector::top_k;
+  float *tv = dtop_val_ + (size_t)c * STEP_MAX_ROWS * DfSelector::top_k;
+  L.launch(head("topk_rows"), {card.logits, card.vocab_n, card.vocab_n, DfSelector::top_k, card.vocab0, nhead, ti, tv,
                                dtop_n_ + (size_t)c * STEP_MAX_ROWS},
            Wh, 1, 1, 1024);
+  if (c == 0) L.copy(dfhidden_, D.hn, (size_t)Wh * E * sizeof(float));
   L.close();
   D.block_lists[key] = std::move(list);
 }
@@ -511,17 +551,21 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
     for (uint32_t j = 1; j < blocks[b].n; j++, r++) {
       auto &o = out[b][j - 1];
       for (uint32_t c = 0; c < ncards_; c++) {
-        size_t base = ((size_t)c * STEP_MAX_ROWS + r) * opt_.candidates;
+        size_t base = ((size_t)c * STEP_MAX_ROWS + r) * DfSelector::top_k;
         for (uint32_t i = 0; i < dtop_n_[c * STEP_MAX_ROWS + r]; i++)
           o.push_back({(int32_t)dtop_idx_[base + i], dtop_val_[base + i]});
       }
       std::sort(o.begin(), o.end(), [](const Candidate &a, const Candidate &b) {
         return a.logit != b.logit ? a.logit > b.logit : a.token < b.token;
       });
-      if (o.size() > opt_.candidates) o.resize(opt_.candidates);
+      if (o.size() > DfSelector::top_k) o.resize(DfSelector::top_k);
     }
   }
   return out;
+}
+
+void Model::df_condition(uint32_t head_row, int32_t predecessor, std::vector<Candidate> &row) const {
+  dfselector_.score(dfhidden_ + (size_t)head_row * dfc_.embd, predecessor, row);
 }
 
 void Model::df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) {

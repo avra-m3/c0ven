@@ -130,6 +130,22 @@ def test_qwen4_plan_refuses_the_flash_next_dflash_width(tmp_path: Path):
 
 
 @pytest.mark.parametrize("cards", [1, 2])
+def test_selector_weights_are_charged_once_to_host_ram(tmp_path: Path, cards: int):
+    shapes = {
+        "candidate_selector.hidden_projection.weight": [256, 2048],
+        "candidate_selector.predecessor_codebook": [248320, 256],
+        "candidate_selector.successor_codebook": [248320, 256],
+    }
+    header = json.dumps({name: {"shape": shape} for name, shape in shapes.items()}).encode()
+    (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+    (tmp_path / "config.json").write_text('{"hidden_size": 2048}')
+    options = plan_options(cards=cards, context=4096)
+    _, plan = setup.open_config(None, options, draft=tmp_path)
+    assert plan.options.host_working - options.host_working == 255_328_256
+    assert plan.draft_per_card == 0
+
+
+@pytest.mark.parametrize("cards", [1, 2])
 def test_qwen4_plan_sizes_the_raw_mtp_head(tmp_path: Path, cards: int):
     # The planning manifest needs no weight payloads. Check router rows, packed expert slots and split projections.
     mlp, attn = "mtp.layers.0.mlp.", "mtp.layers.0.self_attn."

@@ -82,10 +82,28 @@ int main() {
   settings.penalty_repeat = 1.2f;
   settings.penalty_last_n = 8;
   const std::array<DraftSampling, 2> states{{{settings, {20, 21, 60}}, {settings, {10, 30}}}};
+  // Walk the direct pass before another pass reuses its packed head rows.
+  auto walk = [&](tested::DfCandidates unary, std::span<const DraftRequest> req, std::span<const DraftSampling> init) {
+    [[maybe_unused]] uint32_t head_row = 0;
+    std::vector<std::vector<int32_t>> tokens(req.size());
+    for (size_t b = 0; b < req.size(); b++) {
+      auto history = init[b].history;
+      for (uint32_t k = 0; k < req[b].max_tokens; k++) {
+#ifdef TEST_QWEN4
+        model.df_condition(head_row + k, k ? tokens[b].back() : req[b].anchor, unary[b][k]);
+#endif
+        int32_t id = sample_p(unary[b][k], init[b].settings, req[b].anchor_pos + 1 + k, history).first;
+        tokens[b].push_back(id);
+        history.push_back(id);
+      }
+      head_row += req[b].max_tokens;
+    }
+    return tokens;
+  };
   prepare();
   model.df_start(0, 0);
   model.df_start(1, 0);
-  const auto legacy = model.df_pass(rows, 6, blocks, 2);
+  const auto expected = walk(model.df_pass(rows, 6, blocks, 2), requests, states);
   const auto launches = trace(model);
   for (bool together : {false, true}) {
     prepare();
@@ -98,13 +116,8 @@ int main() {
     const auto got = together ? provider->advance(view, confirmed, requests, sampler)
                               : provider->advance({}, {}, requests, sampler);
     for (size_t i = 0; i < got.size(); i++) {
-      auto history = states[i].history;
       EXPECT(got[i].stop == ProposalStop::budget, "unexpected DFlash stop");
-      for (uint32_t k = 0; k < requests[i].max_tokens; k++) {
-        const int32_t want = sample_p(legacy[i][k], settings, requests[i].anchor_pos + 1 + k, history).first;
-        EXPECT(got[i].tokens.at(k) == want, "different proposal for block %zu row %u", i, k);
-        history.push_back(want);
-      }
+      EXPECT(got[i].tokens == expected[i], "different proposal for block %zu", i);
     }
     EXPECT(launches == trace(model), "changed the DFlash block list");
   }
@@ -121,16 +134,15 @@ int main() {
   model.df_context_prompt(tail, 2, 12);
   model.df_context_prompt(tail + 2, 2, 14);
   const DfBlock prompt_block[] = {{0, 12, 60, 4}};
-  const auto prev = model.df_pass(nullptr, 0, prompt_block, 1);
+  const DraftRequest ask[] = {{a, 12, 60, 3}};
+  std::array<DraftSampling, 1> state{};
+  const auto prev = walk(model.df_pass(nullptr, 0, prompt_block, 1), ask, state);
   provider->reset(a, 10);
   provider->reset(b, 0);
   const ConfirmedRun tails[] = {{a, 10, 2, 60}, {b, 12, 2, kNoToken}};
-  const DraftRequest ask[] = {{a, 12, 60, 3}};
-  std::array<DraftSampling, 1> state{};
   SampleProposals greedy(state, 0);
   const auto got = provider->advance({RowSource::prompt, 10, tail}, tails, ask, greedy);
   EXPECT(got[0].tokens.size() == 3, "prompt block was short");
-  for (uint32_t k = 0; k < 3; k++)
-    EXPECT(got[0].tokens[k] == prev[0][k].at(0).token, "different proposal from the prompt tail");
+  EXPECT(got[0].tokens == prev[0], "different proposal from the prompt tail");
   return 0;
 }

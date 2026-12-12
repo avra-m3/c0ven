@@ -49,6 +49,14 @@ class ProposalSampler {
  public:
   virtual ~ProposalSampler() = default;
   virtual int32_t pick(uint32_t request, uint32_t position, const std::vector<Candidate> &candidates) = 0;
+  // Pick from candidates when candidates clears the threshold, or when floor_candidates clears it and either
+  // agrees on the token or candidates reaches rescue_floor_scale times the threshold.
+  virtual int32_t pick_with_floor(uint32_t request, uint32_t position, const std::vector<Candidate> &candidates,
+                                  const std::vector<Candidate> &floor_candidates, double rescue_floor_scale = 0.0) {
+    (void)rescue_floor_scale;
+    const int32_t id = pick(request, position, candidates);
+    return id != kNoToken ? id : pick(request, position, floor_candidates);
+  }
 };
 
 // The target products the loaded graph borrows. Layer numbers are in feature order and live as long as the provider.

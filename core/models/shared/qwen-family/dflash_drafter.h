@@ -45,6 +45,8 @@ class DflashPasses {
  public:
   virtual ~DflashPasses() = default;
   virtual void df_start(uint32_t slot, uint32_t first) = 0;
+  // Condition and reorder one unary row in place. head_row counts mask rows in the last pass, without anchors.
+  virtual void df_condition(uint32_t /*head_row*/, int32_t /*predecessor*/, std::vector<Candidate> & /*row*/) const {}
   virtual DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                     std::span<const DfBlock> blocks) = 0;
 };
@@ -54,8 +56,10 @@ enum class DfFeature { layer_mean, attention_input };
 class DflashDrafter final : public Drafter {
  public:
   DflashDrafter(DflashPasses &passes, uint32_t slots, uint32_t max_ctx, uint32_t vocab,
-                std::span<const uint32_t> layers, DfFeature feature = DfFeature::layer_mean)
-      : Drafter(slots, max_ctx, vocab), passes_(passes), layers_(layers), feature_(feature) {}
+                std::span<const uint32_t> layers, DfFeature feature = DfFeature::layer_mean,
+                bool unary_fallback = false)
+      : Drafter(slots, max_ctx, vocab), passes_(passes), layers_(layers), feature_(feature),
+        unary_fallback_(unary_fallback) {}
   DraftInputs inputs() const override {
     DraftInputs in{false, true, true};
     (feature_ == DfFeature::layer_mean ? in.layer_mean_bf16 : in.layer_attention_input_bf16) = layers_;
@@ -74,6 +78,7 @@ class DflashDrafter final : public Drafter {
   DflashPasses &passes_;
   std::span<const uint32_t> layers_;
   DfFeature feature_;
+  bool unary_fallback_;
 };
 
 }  // namespace engine::qwen_family

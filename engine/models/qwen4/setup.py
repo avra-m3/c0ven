@@ -45,8 +45,11 @@ def open_config(
     weights_file, config_file = DFLASH_FILES
     if draft is not None and (draft / weights_file).is_file():
         hidden: object = json.loads((draft / config_file).read_text()).get("hidden_size")
-        if hidden != width:
+        if not isinstance(width, int) or hidden != width:
             raise PlanError(f"DFlash hidden_size {hidden!r} does not match Qwen4 embedding width {width}")
+        # One BF16 [rank, width] projection and two [vocab, rank] codebooks, shared by all cards.
+        selector_bytes = 2 * 256 * (width + 2 * table.vocab)
+        options = replace(options, host_working=options.host_working + selector_bytes)
     shapes = read_shapes(draft) if draft is not None else {}
     if any(name.startswith("mtp.") for name in shapes):
         # Qwen4 builds one MTP router; the raw head reads embedding rows from this target.

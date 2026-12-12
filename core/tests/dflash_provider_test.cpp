@@ -2,6 +2,7 @@
 #include <array>
 #include <stdexcept>
 
+#include "api/sampling.h"
 #include "models/shared/qwen-family/dflash_drafter.h"
 
 using namespace engine;
@@ -52,6 +53,23 @@ struct Passes : DflashPasses {
   std::array<int32_t, PROMPT_MAX_RUNS * STEP_MAX_RUN> pf{};
   std::array<std::array<int32_t, 32>, 3> ring{};
   std::array<uint32_t, 3> first{};
+  mutable std::vector<std::pair<uint32_t, int32_t>> edges;
+  enum class ConditionMode { none, flat_disagree, second_mid_disagree, second_flat_agree };
+  uint32_t flat_conditioned_rows = 0;
+  ConditionMode condition_mode = ConditionMode::flat_disagree;
+  bool flat_unary = false;
+  void df_condition(uint32_t head_row, int32_t previous, std::vector<Candidate> &row) const override {
+    edges.emplace_back(head_row, previous);
+    if (head_row >= flat_conditioned_rows) return;
+    const int32_t token = row.front().token;
+    if (head_row == 1 && condition_mode == ConditionMode::second_mid_disagree) {
+      row = {{token + 1, 0.0f}, {token + 2, -0.5f}, {token, -0.5f}};
+    } else if (head_row == 1 && condition_mode == ConditionMode::second_flat_agree) {
+      row = {{token, 0}, {token + 1, 0}, {token + 2, 0}};
+    } else {
+      row = {{token + 1, 0}, {token + 2, 0}, {token, 0}};
+    }
+  }
   bool short_result = false;
   void df_start(uint32_t slot, uint32_t pos) override { first.at(slot) = pos; }
 
@@ -74,7 +92,10 @@ struct Passes : DflashPasses {
       int32_t value = b.token + (int32_t)b.n;
       for (uint32_t p = first.at(b.slot); p < b.pos; p++) value += ring.at(b.slot).at(p);
       out.emplace_back();
-      for (uint32_t k = 1; k < b.n; k++) out.back().push_back({{value + (int32_t)k, 0}});
+      for (uint32_t k = 1; k < b.n; k++) {
+        const int32_t token = value + (int32_t)k;
+        out.back().push_back({{token, flat_unary ? 0.0f : 3.0f}, {token + 1, 0}, {token + 2, 0}});
+      }
     }
     if (short_result) out.at(0).pop_back();
     return out;
@@ -123,11 +144,71 @@ int main() {
   const DraftRequest zero[] = {{a, 1, 20, 0}};
   const uint32_t calls = lists.calls;
   check(provider.advance({}, {}, zero, pick)[0].tokens.empty() && lists.calls == calls, "cap zero launched a pass");
+  lists.edges.clear();
+  pick.reject = 3;
+  provider.advance({}, {}, req, pick);
+  check(lists.edges == std::vector<std::pair<uint32_t, int32_t>>{{0, 30}, {2, 20}},
+        "early stop shifted the next block's head row or anchor");
+  lists.edges.clear();
   pick.reject = 4;
   const auto again = provider.advance({}, {}, req, pick);
   check(lists.trace == std::vector<uint32_t>{3, 2, 6, 7}, "proposal-only context submission");
+  check(lists.edges == std::vector<std::pair<uint32_t, int32_t>>{{0, 30}, {1, 45}, {2, 20}},
+        "selector did not follow the picked predecessor");
   check(!lists.plan.nrows && !lists.copies && again[0].tokens == std::vector<int32_t>{45} &&
         again[0].stop == ProposalStop::probability, "proposal-only or probability stop");
+
+  DflashDrafter fallback(lists, 3, 32, 1024, layers, DfFeature::attention_input, /*unary_fallback=*/true);
+  fallback.reset(b, 0);
+  const DraftRequest retry[] = {{b, 2, 30, 3}};
+  std::array<DraftSampling, 1> sampling{};
+  sampling[0].settings.penalty_last_n = 8;
+  sampling[0].settings.penalty_repeat = 1.2f;
+  sampling[0].history = {30};
+  SampleProposals sampler(sampling, 0.5);
+  lists.flat_conditioned_rows = 2;
+  lists.condition_mode = Passes::ConditionMode::flat_disagree;
+  lists.edges.clear();
+  const auto rescued = fallback.advance(view, std::span(runs).last(1), retry, sampler);
+  check(rescued[0].tokens == std::vector<int32_t>{47} && rescued[0].stop == ProposalStop::probability,
+        "row 0 must rescue 1/3 conditioned disagreement while row 1 rejects it below 0.375");
+  check(lists.edges == std::vector<std::pair<uint32_t, int32_t>>{{0, 30}, {1, 47}},
+        "next row did not use the conditioned predecessor");
+  check(sampling[0].history == std::vector<int32_t>{30, 47}, "sampler history differs from kept conditioned picks");
+
+  lists.flat_conditioned_rows = 3;
+  lists.condition_mode = Passes::ConditionMode::second_mid_disagree;
+  sampling[0].history = {30};
+  const auto rescued_mid = fallback.advance({}, {}, retry, sampler);
+  check(rescued_mid[0].tokens == std::vector<int32_t>{47, 48} && rescued_mid[0].stop == ProposalStop::probability,
+        "row 1 must rescue disagreement >= 0.375 while row 2 rejects flat conditioned scores");
+  check(sampling[0].history == std::vector<int32_t>{30, 47, 48}, "sampler history missed row 1 mid rescue");
+
+  lists.flat_conditioned_rows = 3;
+  lists.condition_mode = Passes::ConditionMode::second_flat_agree;
+  sampling[0].history = {30};
+  const auto rescued_agree = fallback.advance({}, {}, retry, sampler);
+  check(rescued_agree[0].tokens == std::vector<int32_t>{47, 47} && rescued_agree[0].stop == ProposalStop::probability,
+        "row 1 must rescue flat conditioned agreement while row 2 rejects flat conditioned scores");
+
+  lists.flat_conditioned_rows = 2;
+  sampling[0].history = {30};
+  const auto confident = fallback.advance({}, {}, retry, sampler);
+  check(confident[0].tokens.size() == 3 && confident[0].stop == ProposalStop::budget,
+        "the rescue limit truncated a confident third row");
+
+  lists.condition_mode = Passes::ConditionMode::flat_disagree;
+  sampling[0].history = {30};
+  const auto unguarded = provider.advance({}, {}, retry, sampler);
+  check(unguarded[0].tokens.empty() && unguarded[0].stop == ProposalStop::probability,
+        "disabled fallback cleared conditioned row below floor");
+  check(sampling[0].history == std::vector<int32_t>{30}, "a rejected pick changed the sampler history");
+  lists.flat_unary = true;
+  const auto stopped = fallback.advance({}, {}, retry, sampler);
+  check(stopped[0].tokens.empty() && stopped[0].stop == ProposalStop::probability, "unary floor gate bypassed the floor");
+  check(sampling[0].history == std::vector<int32_t>{30}, "a rejected floor check changed the sampler history");
+  lists.flat_conditioned_rows = 0;
+  lists.flat_unary = false;
 
   lists.prompt[1] = {12, 2, 0, 0};
   lists.prompt[2] = {3, 0, 1, 12};
