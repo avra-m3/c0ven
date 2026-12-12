@@ -13,7 +13,7 @@ reserve, even when the core's allocations fit its budget.
 
 1. Flash-Next and Qwen4 use Sysman's free device-local bytes after the fixed allocations and before the expert cache.
    Match the separate Sysman and compute device lists by PCI address. Refuse the load if free memory cannot be read.
-2. Subtract the interim reserve (512 MiB by default) and use the least budget across the cards. Allow for staging and,
+2. Subtract the interim reserve (1 GiB by default) and use the least budget across the cards. Allow for staging and,
    with KV sharing, the blocks that back the full KV pool. Keep the capacity-minus-tracked reading in the fit report.
 3. Sample after buffers exist, after recording, and after the warm-up prompt. Before open or wake completes, require
    positive free bytes at least as large as that load's largest sampled drop. On a cold shortfall retry once with a

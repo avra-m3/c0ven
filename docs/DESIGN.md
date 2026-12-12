@@ -380,7 +380,7 @@ cgroup's `memory.max` and `--ram-max`, or the engine refuses to load and prints 
 the plan's figures and the core's, and sends it in INFO as `fit_*` facts. A card's PCIe link there is the slowest
 between the card and the CPU, read from sysfs, so a card with a PCIe switch on board shows its slot's link.
 The core sizes the expert cache from free device memory after its fixed allocations, holding back `reserve_bytes`
-(512 MiB by default). Open and wake check free memory against measured startup growth
+(1 GiB by default). Open and wake check free memory against measured startup growth
 ([ADR-0087](adr/0087-size-the-expert-cache-from-free-device-memory.md)).
 The load log gives the driver's readings. `engine_info.expert_budget` gives the estimate from capacity and tracked
 allocations for the fit report. The plan's working memory per card, everything outside the weights, the draft layer,

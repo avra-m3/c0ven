@@ -72,19 +72,19 @@ def test_the_host_gives_the_huge_page_size(tmp_path: Path):
 
 def test_the_arena_keeps_its_pieces_at_its_largest(tmp_path: Path):
     p = plan(MODEL, options_for(a_host(tmp_path)))
-    assert 16 * GIB < p.arena_bytes < 17 * GIB
-    # The bound: 17 experts a layer (5% of 332) fewer cached than the plan's count.
-    assert p.experts_per_layer == 332
-    assert p.arena_bound_bytes == (512 - 315) * 48 * MODEL.expert_bytes
-    assert p.arena_hugetlb_claim == (-(-p.arena_bound_bytes // ARENA_PIECE) + 1) * ARENA_PIECE == 20 * GIB
-    assert p.hugetlb_left == 16 * GIB
+    assert 17 * GIB < p.arena_bytes < 18 * GIB
+    # The bound: 16 experts a layer (5% of 320) fewer cached than the plan's count.
+    assert p.experts_per_layer == 320
+    assert p.arena_bound_bytes == (512 - 304) * 48 * MODEL.expert_bytes
+    assert p.arena_hugetlb_claim == (-(-p.arena_bound_bytes // ARENA_PIECE) + 1) * ARENA_PIECE == 21 * GIB
+    assert p.hugetlb_left == 15 * GIB
 
 
 def test_the_cache_fills_the_pages_the_arena_leaves(tmp_path: Path):
     p = placed(options_for(a_host(tmp_path)))
     assert not p.options.ngram_in_ram
-    assert p.options.ngram_hugetlb == 16 * GIB
-    assert p.ngram_cache_rows == 16 * GIB // ROW > 160_000_000
+    assert p.options.ngram_hugetlb == 15 * GIB
+    assert p.ngram_cache_rows == 15 * GIB // ROW > 160_000_000
     assert p.arena_hugetlb_claim + p.options.ngram_hugetlb <= 36 * GIB
     # The cache's pages are outside MemAvailable: the host total is as with the table in the file.
     assert p.host_bytes == plan(MODEL, options_for(a_host(tmp_path / "b"))).host_bytes
@@ -102,8 +102,8 @@ def test_the_table_is_split_when_the_host_holds_the_rest_under_the_margin(tmp_pa
     h = a_host(tmp_path, available_gib=100)
     p = placed(options_for(h))
     assert p.options.ngram_in_ram
-    assert p.options.ngram_hugetlb == 16 * GIB
-    assert p.ngram_host_bytes == MODEL.ngram_bytes - 16 * GIB
+    assert p.options.ngram_hugetlb == 15 * GIB
+    assert p.ngram_host_bytes == MODEL.ngram_bytes - 15 * GIB
     # The margin covers only the part outside the reserved pages: the whole table would not fit in ordinary memory.
     assert not ngram_fits(plan(MODEL, options_for(h)), MEM_TOTAL)
 
@@ -111,11 +111,11 @@ def test_the_table_is_split_when_the_host_holds_the_rest_under_the_margin(tmp_pa
 def test_two_mib_pages_round_to_whole_pages(tmp_path: Path):
     p = placed(options_for(a_host(tmp_path, free_pages=36 * 512 + 3, page_kib=2048)))
     # The arena's claim is whole pieces; the three pages past them go to the cache.
-    assert p.options.ngram_hugetlb == 16 * GIB + 3 * 2 * 2**20
+    assert p.options.ngram_hugetlb == 15 * GIB + 3 * 2 * 2**20
 
 
 def test_too_few_pages_for_more_than_the_default_cache_take_none(tmp_path: Path):
-    p = plan(MODEL, options_for(a_host(tmp_path, free_pages=20)))
+    p = plan(MODEL, options_for(a_host(tmp_path, free_pages=21)))
     assert p.hugetlb_left == 0
     assert ngram_auto(p, MEM_TOTAL) == (False, 0)
     assert p.ngram_cache_rows == NGRAM_CACHE_ROWS
@@ -157,12 +157,12 @@ def facts(**more: object) -> EngineFacts:
 
 def test_the_fit_report_says_where_the_table_went(tmp_path: Path):
     p = placed(options_for(a_host(tmp_path)))
-    rows = fit.info(fit.storage_rows(p, facts(ngram_cache_rows=p.ngram_cache_rows, ngram_huge_bytes=16 * GIB)))
+    rows = fit.info(fit.storage_rows(p, facts(ngram_cache_rows=p.ngram_cache_rows, ngram_huge_bytes=15 * GIB)))
     assert (
         rows["fit_ngram"]
-        == "76us_a_4KiB_read/file,cache_175.3M_rows,16.00GiB_huge/file,cache_175.3M_rows,16.00GiB_huge"
+        == "76us_a_4KiB_read/file,cache_164.3M_rows,15.00GiB_huge/file,cache_164.3M_rows,15.00GiB_huge"
     )
-    assert rows["fit_hugetlb"] == "36.00GiB/arena_20.00GiB,ngram_16.00GiB/ngram_16.00GiB"
+    assert rows["fit_hugetlb"] == "36.00GiB/arena_21.00GiB,ngram_15.00GiB/ngram_15.00GiB"
     whole = placed(options_for(a_host(tmp_path / "b", free_pages=60)))
     assert fit.info(fit.storage_rows(whole, facts(ngram_in_ram=True, ngram_huge_bytes=27 * GIB)))["fit_ngram"] == (
         "76us_a_4KiB_read/RAM,27.00GiB_huge/RAM,27.00GiB_huge"
@@ -180,7 +180,7 @@ def test_the_plan_rows_name_both_claims(tmp_path: Path):
     p = placed(options_for(a_host(tmp_path)))
     rows = dict(p.rows())
     assert rows["n-gram cache"] == f"{p.ngram_cache_rows:,} rows"
-    assert rows["reserved huge pages kept for the arena at its largest"].endswith("(20.00 GiB)")
-    assert rows["n-gram table or cache in reserved huge pages"].endswith("(16.00 GiB)")
+    assert rows["reserved huge pages kept for the arena at its largest"].endswith("(21.00 GiB)")
+    assert rows["n-gram table or cache in reserved huge pages"].endswith("(15.00 GiB)")
     without = plan(MODEL, options_for(a_host(tmp_path / "b", available_gib=40), hugepages=False))
     assert "n-gram cache" not in dict(without.rows())

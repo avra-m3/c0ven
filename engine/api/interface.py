@@ -213,7 +213,7 @@ class EngineFacts:
 
 IMAGE_PATCH_BYTES = 768
 
-CORE_RESERVE = 512 * 2**20
+CORE_RESERVE = 2**30
 """The default holdback when the core sizes the expert cache (ADR-0087)."""
 """One frame of a patch: 16 x 16 pixels, 8-bit RGB, channel, row, column (spec/MODEL_VISION.md, section 2.2)."""
 

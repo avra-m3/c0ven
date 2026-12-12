@@ -34,7 +34,7 @@ struct Options {
   uint32_t kv_resident = 0;                 // K and V cells per slot kept in VRAM, the rest in host memory (ADR-0008
                                             // item 3); 0: every cell
   uint32_t max_cards = kMaxCards;           // 1 runs the whole model on card 0; up to kMaxCards
-  uint64_t reserve_bytes = 512ull << 20;    // leaves room for driver residency after sizing the expert cache
+  uint64_t reserve_bytes = 1ull << 30;      // leaves room for driver residency after sizing the expert cache
   std::array<uint64_t, kMaxCards> expert_retry_bytes{};  // extra room on a cold retry, from the first load's reading
   int32_t experts_per_layer = -1;           // experts cached per layer; -1: as many as fit
   unsigned cpu_threads = 16;                // the CPU's expert workers, with the host thread
