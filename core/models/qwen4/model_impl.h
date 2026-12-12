@@ -36,9 +36,9 @@ inline constexpr uint32_t kIdxXmxRows = 16, kIdxXmxSg = 4, kIdxXmxBlocks = 16 * 
 inline constexpr uint32_t kKvsAhead = 32;
 inline uint32_t kvs_row_claims(const Shape &s) { return s.idx_blocks() + 2 + kKvsAhead; }
 inline uint32_t kvs_max_miss(const Shape &s) { return STEP_MAX_ROWS * kvs_row_claims(s); }
-// Each combination of KV claim and head has its own range of list widths.
-inline uint32_t step_list_key(uint32_t width, bool kvs, bool head) {
-  return width + (kvs ? 0 : STEP_MAX_ROWS) + (head ? 0 : 2 * STEP_MAX_ROWS);
+// Each combination of KV claim, head and tiled DeltaNet dispatch has its own range of list widths.
+inline uint32_t step_list_key(uint32_t width, bool kvs, bool head, bool tiled_gdn = false) {
+  return width + (kvs ? 0 : STEP_MAX_ROWS) + (head ? 0 : 2 * STEP_MAX_ROWS) + (tiled_gdn ? 4 * STEP_MAX_ROWS : 0);
 }
 inline constexpr uint32_t kMvKsRows = 512;  // dense products of up to this many rows split K (matvec_ks)
 // The decode step's widths, each with its own lists: a step runs the smallest of at least its rows, and its products
@@ -155,7 +155,7 @@ struct Model::DfCard {
     uint16_t *qkv = nullptr, *o = nullptr, *gu = nullptr, *down = nullptr;
     float *abase = nullptr, *mbase = nullptr;  // the convolutions' fixed taps, [set][tap][embd]
     uint16_t *akp = nullptr, *mkp = nullptr;   // their dynamic taps' projections, DF_KP rows
-    float *rk = nullptr, *rv = nullptr;        // the ring: [slot][DF_RING][nkv][DF_D], a cell at position % DF_RING
+    uint16_t *rk = nullptr, *rv = nullptr;     // the FP16 ring: [slot][DF_RING][nkv][DF_D], a cell at position % DF_RING
   };
   Layer layers[DF_LAYERS];
   // The decode step's features of its rows, bf16 [STEP_MAX_ROWS][DF_FEAT] (Model::record writes them).
