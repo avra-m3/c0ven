@@ -119,6 +119,19 @@ static inline uint spread4(uint x) {
   return (x & 1u) | ((x & 2u) << 7) | ((x & 4u) << 14) | ((x & 8u) << 21);
 }
 
+// Q4_K and Q5_K store a 6-bit scale and min for each group of 32 weights.
+static inline float2 k_scale_min(__global const uchar *sc, __global const uchar *dm, uint s) {
+  uint scale, minv;
+  if (s < 4) {
+    scale = sc[s] & 63;
+    minv = sc[s + 4] & 63;
+  } else {
+    scale = (sc[s + 4] & 15) | ((sc[s - 4] >> 6) << 4);
+    minv = (sc[s + 4] >> 4) | ((sc[s] >> 6) << 4);
+  }
+  return (float2)(ld_half(dm) * (float)scale, ld_half(dm + 2) * (float)minv);
+}
+
 // Q3_K: the 6-bit scale i of 16 (12 bytes: low nibbles of 0-7, high nibbles of 0-7, then 2-bit tops in 8-11).
 static inline int q3k_scale(__global const uchar *sc, uint i) {
   uint lo4 = i < 8 ? sc[i] & 15 : sc[i - 8] >> 4;
@@ -286,16 +299,9 @@ static inline void decode_unit(__global const uchar *W, ulong n, ulong k, uint s
   __global const uchar *sc = FIELD(1, k);
   __global const uchar *dm = FIELD(2, k);
 #endif
-  uint scale, minv;
-  if (s < 4) {
-    scale = sc[s] & 63;
-    minv = sc[s + 4] & 63;
-  } else {
-    scale = (sc[s + 4] & 15) | ((sc[s - 4] >> 6) << 4);
-    minv = (sc[s + 4] >> 4) | ((sc[s] >> 6) << 4);
-  }
-  *lo = *hi = ld_half(dm) * (float)scale;
-  *mn = ld_half(dm + 2) * (float)minv;
+  float2 sm = k_scale_min(sc, dm, s);
+  *lo = *hi = sm.x;
+  *mn = sm.y;
 #elif QTYPE == QT_Q6_K
   // Q6_K: y = d * scales[v / 16] * (q - 32), q from 4 low bits in ql and 2 high bits in qh.
   uint h = s / 4, q4 = s % 4;

@@ -1,4 +1,5 @@
 // Packed prompt runs for Qwen4-35B-A3B.
+#include "a8.h"
 #include "builtins.h"
 #include "layout.h"
 #include "moe_tile.h"
@@ -691,6 +692,27 @@ REQD_SG __kernel void p_moe_scatter(__global const half *x16, __global const uin
   for (uint k = 0; k < Q_USED; k++) rows[k] = inv[t * Q_USED + k];
   for (uint k = 0; k < Q_USED; k++) sg_write_us8((__global ushort *)(xg + (ulong)rows[k] * Q_EMBD) + at, v);
 }
+
+#ifndef ENGINE_HPG
+// Quantise each token block once. Every assigned expert gets a row of codes, fp32 scales and signed block sums.
+REQD_SG __kernel void p_moe_scatter_a8(__global const half *x16, __global const uint *inv, __global const PromptPlan *pp,
+                                       __global uchar *xg) {
+  const uint t = get_group_id(1), u = 4 * get_group_id(0) + sg_id();
+  ROW_OR_RETURN(t)
+  if (u >= Q_EMBD / 32) return;
+  float scale;
+  const char2 q = a8_codes(vload_half2(sg_lane(), x16 + (ulong)t * Q_EMBD + 32 * u), &scale);
+  const int sum = sub_group_reduce_add((int)q.x + (int)q.y);
+  for (uint k = 0; k < Q_USED; ++k) {
+    __global uchar *row = xg + (ulong)inv[t * Q_USED + k] * (Q_EMBD + Q_EMBD / 4);
+    vstore2(q, sg_lane(), (__global char *)(row + 32 * u));
+    if (sg_lane() == 0) {
+      ((__global float *)(row + Q_EMBD))[u] = scale;
+      ((__global int *)(row + A8_BYTES(Q_EMBD)))[u] = sum;
+    }
+  }
+}
+#endif
 
 // h16[t] = silu(g[t]) * u[t] for the shared expert, ff values per row. Groups (ceil(ff / 64), T), 64.
 __kernel void p_swiglu(__global const float *g, __global const float *u, uint ff, __global const PromptPlan *pp,

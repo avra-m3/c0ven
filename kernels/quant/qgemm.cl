@@ -142,6 +142,10 @@ static inline __global const uchar *tile_base(__global const uchar *base, ulong 
   return base + (ulong)t.slot * slot_bytes;
 }
 
+#if !defined(ENGINE_HPG) && (QTYPE == QT_Q4_K || QTYPE == QT_Q4_0)
+#include "gate_up_a8.h"
+#endif
+
 // Work-groups (rows / 64, max tiles), 64 work-items. Tile y's assignments are rows t.start .. t.start + t.count of X
 // (fp16, ldx apart, 2,560 wide), in the gate type's pair order (quant_pairs_sigma); h goes to the same rows of H (fp16,
 // rows wide), in the down type's order: sigma if hsigma. gate and up are rows x K slices of bpr blocks per row, up_off

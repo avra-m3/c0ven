@@ -46,6 +46,12 @@ static inline float8 dpas_f16(short8 a, int8 b, float8 c) { return intel_sub_gro
 static inline float8 dpas_bf16(short8 a, int8 b, float8 c) { return intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c); }
 // Lane l supplies A[m][2l..2l+1] in each short and all 32 signed bytes of B[:,l], low byte first.
 static inline int8 dpas_i8(short8 a, int8 b) { return intel_sub_group_i8_i8_matrix_mad_k32(a, b, (int8)0); }
+
+// SG16 k32: lane l supplies two i8 per row of A. Each word of B holds eight consecutive nibbles, low nibble first.
+static inline int8 dpas_i8_u4(short8 a, uint4 b) { return intel_sub_group_i8_u4_matrix_mad_k32(a, b, (int8)0); }
+static inline int8 dpas_i8_i4(short8 a, int4 b) { return intel_sub_group_i8_i4_matrix_mad_k32(a, b, (int8)0); }
+// Byte pair p[l], p[16 + l] from a 4-byte-aligned unit of packed activations.
+static inline short sg_read_a8_halves(__global const uchar *p) { return as_short(intel_sub_group_block_read_uc2(p)); }
 #endif
 
 // Sub-group block read: lane i gets p[i]. p must be 4-byte aligned.
