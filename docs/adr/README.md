@@ -94,3 +94,4 @@ make it worth deciding again.
 | [0085](0085-the-target-binds-its-drafter.md) | The target owns a bound drafter; it receives confirmed target rows and returns proposals under the engine's sampler and budget | draft | a drafter needs a target input or a read lifetime the interface cannot express |
 | [0086](0086-isolate-the-qwen4-model.md) | Isolate Qwen4's model and kernels from Flash-Next | draft | a third decoder uses the same file identifier |
 | [0091](0091-limit-the-qwen4-draft-output-vocabulary.md) | Qwen4 DFlash may score only the target token IDs in a vocabulary map | draft | the drafter supplies a trained, smaller output head |
+| [0092](0092-qwen4-qsa-block-selection.md) | Qwen4 selects whole indexer blocks and the unfinished tail | draft | the checkpoint changes its sparse attention mask |
