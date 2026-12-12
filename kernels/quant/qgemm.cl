@@ -77,6 +77,66 @@ REQD_SG __kernel void dequant_f16(__global const uchar *W, uint rows, uint bpr, 
   }
 }
 
+#if QTYPE == QT_Q8_0 && !defined(ENGINE_HPG) && !defined(LAYOUT_FILE)
+// Runs layout, K a multiple of 32. X holds A8_BYTES(K) bytes per token. Each group of 64 covers 64 output columns
+// by 32 tokens. Y holds fp32 or fp16 (yhalf), ldy elements per row; only the first *nt rows are written.
+REQD_SG __kernel void dense_a8(__global const uchar *W, uint rows, uint K, __global const uchar *X,
+                               __global const uint *nt, __global void *Y, uint ldy, uint yhalf) {
+  const uint lane = sg_lane(), r0 = 64 * get_group_id(0) + SG_SIZE * sg_id(), t0 = 32 * get_group_id(1);
+  const uint T = *nt, units = K / 32, pitch = A8_BYTES(K);
+  if (t0 >= T || r0 >= rows) return;
+  const uint r = r0 + lane, rr = min(r, rows - 1);
+  const ulong n = (ulong)rows * units;
+  const bool block_x = pitch % 64 == 0 && (ulong)X % 64 == 0;
+  const bool block_w = K % 64 == 0 && (ulong)W % 64 == 0;
+  float8 acc[4] = {(float8)0, (float8)0, (float8)0, (float8)0};
+  for (uint u = 0; u < units; u++) {
+    ushort a[32];
+    if (block_x) {
+      sg_load_rows32((__global const ushort *)X, K, T, pitch, 16 * u, t0, a);
+    } else {
+      for (uint m = 0; m < 32; m++) {
+        __global const uchar *row = X + (ulong)min(t0 + m, T - 1) * pitch;
+        a[m] = ld_u16(row + 32 * u + 2 * lane);
+      }
+    }
+    const ulong k = (ulong)rr * units + u;
+    uint b[8];
+    if (block_w) {
+      sg_load_cols16((__global const ushort *)W, K, rows, K, 8 * u, r0, b);
+    } else {
+      vstore8(vload8(0, (__global const uint *)FIELD(0, k)), 0, b);
+    }
+    const float dw = ld_half(FIELD(1, k));
+    for (uint h = 0; h < 2; h++) {
+      const uint t = min(t0 + 16 * h + lane, T - 1);
+      const float dx = ((__global const float *)(X + (ulong)t * pitch + K))[u];
+      for (uint i = 0; i < 2; i++) {
+        const uint tile = 2 * h + i;
+        const int8 dots = dpas_i8(as_short8(vload8(tile, a)), as_int8(vload8(0, b)));
+        float scales[8];
+        for (uint m = 0; m < 8; m++) scales[m] = sub_group_broadcast(dx, 8 * i + m);
+        acc[tile] = fma(convert_float8(dots), dw * vload8(0, scales), acc[tile]);
+      }
+    }
+  }
+  const bool block_y = ldy % 32 == 0 && rows % 32 == 0 && (ulong)Y % 64 == 0;
+  for (uint i = 0; i < 4 && t0 + 8 * i < T; i++) {
+    const uint t = t0 + 8 * i;
+    if (yhalf) {
+      ushort h[8];
+      vstore8(as_ushort8(convert_half8(acc[i])), 0, h);
+      if (block_y)
+        sg_store_rows8((__global ushort *)Y, rows * 2, T, ldy * 2, r0, t, h);
+      else if (r < rows)
+        for (uint m = 0; m < 8 && t + m < T; m++) ((__global ushort *)Y)[(ulong)(t + m) * ldy + r] = h[m];
+    } else if (r < rows) {
+      for (uint m = 0; m < 8 && t + m < T; m++) ((__global float *)Y)[(ulong)(t + m) * ldy + r] = acc[i][m];
+    }
+  }
+}
+#endif
+
 // The tile's weights: an expert in a cache slot (runs layout) or in a staging slot (file layout).
 static inline __global const uchar *tile_base(__global const uchar *base, ulong slot_bytes, MoeTile t) {
   return base + (ulong)t.slot * slot_bytes;

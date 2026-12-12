@@ -67,6 +67,7 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `gemm_test` | 2, 3 | the prompt path's fp16 and bf16 products on the XMX units, including the bf16 4-token, 1- and 2-row-tile and 9- and 11-sub-group variants, and the DPAS register layout, 2e-3 |
 | `swiglu_limit_test` | 3 | the experts' gate and up kernels built with and without `-DSWIGLU_LIMIT`, against double precision on random IQ4_XS weights: 1e-5 for the decode kernels, which also agree bit for bit, 2e-3 for the prompt path's; no model needed |
 | `qgemm_test` | 3 | the prompt path's quantised products, on random blocks of every type and on the file's weights: dense weights dequantised to fp16, the experts decoded on the fly in both layouts, 2e-3 |
+| `dense_a8_test` | 3 | Q8_0 prompt products on bmg-g21: fp16 inputs packed to signed bytes, then fp32 and fp16 outputs checked against scaled integer dots; no model needed |
 | `kl_test` | 5 | the engine's distribution against the BF16 checkpoint's on the KL set, teacher-forced one token a step: mean KL at most 0.170, top-1 agreement at least 83.5%. Needs `$FLASH_REF_DIR/kl-base-bf16.bin` |
 | `qwen4_features_test` | 3 | BF16 features from the Qwen4 attention input, including prompt tails split across cards; no model file |
 | `dflash_attn_test` | 3 | DFlash 2 attention on both model shapes against a direct softmax; no model file |
@@ -210,6 +211,12 @@ forced rows a window, each committed whole, with the draft layer reading every r
 stages every uncached expert ([the record](measurements/MEASUREMENTS.md#2026-10-17-prompt-windows)); against a chunk that fetches
 its experts, as above, it is not measured. The other pieces of a plan, of different slots, go as one chunk, up to
 four of them and `prompt_chunk` rows (`prompt_pieces`).
+
+### Qwen4 integer products
+
+On `bmg-g21` (IP 20.1.0), Qwen4's local Q8_0 dense projections multiply signed bytes on XMX. Each group of 32
+activation codes has an fp32 scale. Projections that share an input reuse its packed rows. A projection keeps the
+fp16 path if it writes a peer copy or if the packed input for the configured maximum chunk exceeds the weight buffer.
 
 ## The Python half
 

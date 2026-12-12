@@ -1,5 +1,4 @@
-// The one header that names Intel's OpenCL builtins (ADR-0003). Each was checked on the B60
-// (docs/measurements/MEASUREMENTS.md#2026-10-11-kernel-spike, "Builtins that compiled and gave correct results").
+// Intel's OpenCL builtins (ADR-0003). B60 reference: docs/measurements/MEASUREMENTS.md#2026-10-11-kernel-spike.
 #ifndef KERNELS_BUILTINS_H
 #define KERNELS_BUILTINS_H
 
@@ -45,6 +44,8 @@ static inline float bf16_to_f32(ushort x) { return as_float((uint)x << 16); }
 // i of C (c[m] = C[m][i]). Checked by core/tests/gemm_test.cpp.
 static inline float8 dpas_f16(short8 a, int8 b, float8 c) { return intel_sub_group_f16_f16_matrix_mad_k16(a, b, c); }
 static inline float8 dpas_bf16(short8 a, int8 b, float8 c) { return intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c); }
+// Lane l supplies A[m][2l..2l+1] in each short and all 32 signed bytes of B[:,l], low byte first.
+static inline int8 dpas_i8(short8 a, int8 b) { return intel_sub_group_i8_i8_matrix_mad_k32(a, b, (int8)0); }
 #endif
 
 // Sub-group block read: lane i gets p[i]. p must be 4-byte aligned.

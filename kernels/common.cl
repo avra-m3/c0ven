@@ -16,6 +16,14 @@ REQD_SG __kernel void quantize_a8(__global const float *x, uint K, uint x_stride
   a8_store(vload2(sg_lane(), x + (ulong)t * x_stride + 32 * u), out + (ulong)t * (K + K / 8), K, u);
 }
 
+// One subgroup per block of 32 fp16 inputs. Groups (ceil(K / 128), token capacity), 64 work-items.
+REQD_SG __kernel void quantize_f16_a8(__global const half *x, uint K, uint ldx, __global const uint *nt,
+                                      __global uchar *out) {
+  const uint t = get_group_id(1), u = 4 * get_group_id(0) + sg_id();
+  if (t >= *nt || u >= K / 32) return;
+  a8_store(vload_half2(sg_lane(), x + (ulong)t * ldx + 32 * u), out + (ulong)t * A8_BYTES(K), K, u);
+}
+
 // quantize_a8 of the last *nhead of *nrows rows of x (x_stride apart), into rows 0 .. *nhead - 1 of out: the rows a
 // head reads. Groups ceil(K / 32 width / 4), 64.
 REQD_SG __kernel void quantize_a8_last(__global const float *x, uint K, uint x_stride, __global const uint *nrows,

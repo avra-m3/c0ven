@@ -164,6 +164,7 @@ void Model::load_prompt(Card &card) {
     for (const Mat *m : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.sh_gate, &L.sh_up, &L.sh_down})
       w16 = std::max<uint64_t>(w16, (uint64_t)m->rows * m->K);
   P.w16 = u16(w16);
+  P.w16_bytes = w16 * 2;
   if ((opt_.profile_routing || opt_.adapt_swaps) && card.c == 0) {
     const uint32_t z = 0;
     P.prof = u32(shape_.layers * shape_.experts);
@@ -469,11 +470,28 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
              (N + kSgSize * tn * sg - 1) / (kSgSize * tn * sg), (rows + 8 * tm - 1) / (8 * tm), 1, kSgSize * sg, 1,
              1, sig);
   };
+  const bool bmg_g21 = rt_->cards()[c].ip() == "20.1.0";
+  const uint16_t *packed_x = nullptr;
+  uint32_t packed_K = 0, packed_ldx = 0;
   auto dense = [&](const Mat &m, const uint16_t *x, uint32_t ldx, void *y, uint32_t ldy, bool yhalf,
                    uint16_t *y2 = nullptr, ze_event_handle_t sig = nullptr) {
     std::string mod = std::string("qgemm_") + ggml_type_label(m.type);
     for (auto &ch : mod) ch = (char)std::tolower(ch);
     const uint32_t units = m.K / 32;
+    if (bmg_g21 && !y2 && m.type == QT_Q8_0 && tmax_ * a8_bytes(m.K) <= P.w16_bytes) {
+      auto *a8 = reinterpret_cast<uint8_t *>(P.w16);
+      if (packed_x != x || packed_K != m.K || packed_ldx != ldx) {
+        L.launch(kernel(c, "common", "quantize_f16_a8"), {x, m.K, ldx, &pp->n, a8}, (units + 3) / 4, T, 1, 64);
+        packed_x = x;
+        packed_K = m.K;
+        packed_ldx = ldx;
+      }
+      if (opt_.trace) L.label("dense_a8 " + std::to_string(m.rows) + "x" + std::to_string(m.K));
+      L.launch(kernel(c, mod, "dense_a8"), {m.p, m.rows, m.K, a8, &pp->n, y, ldy, uint32_t(yhalf)},
+               (m.rows + 63) / 64, (T + 31) / 32, 1, 64, 1, 1, sig);
+      return;
+    }
+    packed_x = nullptr;  // dequant_f16 overwrites the packed input
     L.launch(kernel(c, mod, "dequant_f16"), {m.p, m.rows, m.bpr, zero, units, P.w16, m.K, card.grids},
              (m.rows * units + 63) / 64, 1, 1, 64);
     gemm(false, P.w16, m.rows, m.K, x, ldx, y, ldy, yhalf, 0, 1.0f, sig, 8, 2, y2);
@@ -515,6 +533,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   // normed: the combine before it already did the norm.
   // block: 2 l + i, for the event that says this card's rows of x are in the other card's.
   auto hc_mix = [&](const Layer &Ly, uint32_t i, bool normed, uint32_t block) {
+    packed_x = nullptr;  // the mix starts a new set of input rows in the same buffers
     const uint32_t rows = r1 - r0;
     if (!normed) L.launch(q4("p_hc_norm"), {P.R, Ly.hc_norm[i], pp, P.rr, P.nb, r0, r1}, shape_.hc, rows, 1, 256);
     // One 32-column tile per sub-group covers the low rank and inject rows in one work-group

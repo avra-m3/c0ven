@@ -185,7 +185,7 @@ def test_qwen4_profile_selects_gpu_and_edge_tests(monkeypatch: pytest.MonkeyPatc
                 "-L",
                 "gpu",
                 "-R",
-                "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|"
+                "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|dense_a8|swiglu_limit|dflash_attn|attn|"
                 "yarn_kernel|qwen4_features|qwen4_dflash_provider_gpu|qwen4_dflash|qwen4_mtp_provider_gpu|"
                 "qwen4_kl)_test$",
             ],
