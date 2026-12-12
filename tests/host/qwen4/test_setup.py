@@ -168,6 +168,7 @@ def test_dflash_layers_add_split_fp16_rings(tmp_path: Path, cards: int):
 
     assert working(5) - working(4) == 2 * 2112 * 2 * (256 // cards) * 2
 
+
 def _write_embedded_mtp_gguf(path: Path, *, with_tensors: bool = True) -> None:
     writer = gguf.GGUFWriter(path, "qwen4exp")
     writer.add_embedding_length(2048)
