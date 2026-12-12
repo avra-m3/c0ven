@@ -694,21 +694,22 @@ REQD_SG __kernel void p_moe_scatter(__global const half *x16, __global const uin
 }
 
 #ifndef ENGINE_HPG
-// Quantise each token block once. Every assigned expert gets a row of codes, fp32 scales and signed block sums.
+// Quantise each token block once. Each assignment gets codes and fp32 scales, plus signed block sums for affine weights.
 REQD_SG __kernel void p_moe_scatter_a8(__global const half *x16, __global const uint *inv, __global const PromptPlan *pp,
-                                       __global uchar *xg) {
+                                       __global uchar *xg, uint stride) {
   const uint t = get_group_id(1), u = 4 * get_group_id(0) + sg_id();
   ROW_OR_RETURN(t)
   if (u >= Q_EMBD / 32) return;
   float scale;
   const char2 q = a8_codes(vload_half2(sg_lane(), x16 + (ulong)t * Q_EMBD + 32 * u), &scale);
-  const int sum = sub_group_reduce_add((int)q.x + (int)q.y);
+  const bool affine = stride > A8_BYTES(Q_EMBD);
+  const int sum = affine ? sub_group_reduce_add((int)q.x + (int)q.y) : 0;
   for (uint k = 0; k < Q_USED; ++k) {
-    __global uchar *row = xg + (ulong)inv[t * Q_USED + k] * (Q_EMBD + Q_EMBD / 4);
+    __global uchar *row = xg + (ulong)inv[t * Q_USED + k] * stride;
     vstore2(q, sg_lane(), (__global char *)(row + 32 * u));
     if (sg_lane() == 0) {
       ((__global float *)(row + Q_EMBD))[u] = scale;
-      ((__global int *)(row + A8_BYTES(Q_EMBD)))[u] = sum;
+      if (affine) ((__global int *)(row + A8_BYTES(Q_EMBD)))[u] = sum;
     }
   }
 }

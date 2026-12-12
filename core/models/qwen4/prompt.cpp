@@ -508,7 +508,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   const bool split = C > 1 && p2p_ && T >= kHcSplitRows;
   const bool fetch = T <= fetch_rows() && P.stage_cpu;  // the host fetches the uncached experts (fetch_experts)
   const uint32_t cpu_rows = fetch && T <= kFetchRows && P.xg_host ? kCpuRows : 0;
-  const bool mixed_q4 = bmg_g21 && !P.xg_host;
+  const bool expert_xmx = bmg_g21 && !P.xg_host;
   const uint32_t half = split ? T / 2 : T;
   uint32_t r0 = 0, r1 = T;  // this card's rows, all of them until the split
   const uint32_t *nown = &pplan_->n;
@@ -681,12 +681,12 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
              1, 1, 1, shape_.experts);
     L.launch(q4("p_moe_fill"), {P.ids, pp, P.base, P.cursor, P.inv}, (nasg + 63) / 64, 1, 1, 64);
     const uint32_t xsig = quant_pairs_sigma(Ly.gu_type), hsig = quant_pairs_sigma(Ly.down_type);
-    const bool gate_a8 = mixed_q4 && (Ly.gu_type == QT_Q4_K || Ly.gu_type == QT_Q4_0);
+    const bool gate_a8 = expert_xmx && (QUANT_GATE_PACKED_Q4(Ly.gu_type) || QUANT_GATE_I8(Ly.gu_type));
     const uint32_t E = shape_.embd, ff = card.ff;
     const char *gate = gate_a8 ? "moe_gate_up_a8_t" : "moe_gate_up_t";
-    const uint32_t ldx = gate_a8 ? E + E / 4 : E;
+    const uint32_t ldx = gate_a8 ? (uint32_t)a8_bytes(E) + (QUANT_GATE_NEEDS_SUM(Ly.gu_type) ? E / 8 : 0) : E;
     if (gate_a8)
-      L.launch(q4("p_moe_scatter_a8"), {P.x16, P.inv, pp, P.xg}, (E / 32 + 3) / 4, T, 1, 64);
+      L.launch(q4("p_moe_scatter_a8"), {P.x16, P.inv, pp, P.xg, ldx}, (E / 32 + 3) / 4, T, 1, 64);
     else
       L.launch(q4("p_moe_scatter"), {P.x16, P.inv, pp, xsig, P.xg}, 1, T, 1, E / 8);
     if (cpu_rows) L.copy(P.xg_host, P.xg, nasg * shape_.embd * 2, (*pevents_)[pev(kXg, l, c)]);

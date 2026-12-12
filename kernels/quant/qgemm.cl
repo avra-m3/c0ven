@@ -142,7 +142,7 @@ static inline __global const uchar *tile_base(__global const uchar *base, ulong 
   return base + (ulong)t.slot * slot_bytes;
 }
 
-#if !defined(ENGINE_HPG) && (QTYPE == QT_Q4_K || QTYPE == QT_Q4_0)
+#if !defined(ENGINE_HPG) && (QUANT_GATE_PACKED_Q4(QTYPE) || QUANT_GATE_I8(QTYPE))
 #include "gate_up_a8.h"
 #endif
 

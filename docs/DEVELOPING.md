@@ -69,7 +69,7 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `qgemm_test` | 3 | the prompt path's quantised products, on random blocks of every type and on the file's weights: dense weights dequantised to fp16, the experts decoded on the fly in both layouts, 2e-3 |
 | `dense_a8_test` | 3 | Q8_0 prompt products on bmg-g21: fp16 inputs packed to signed bytes, then fp32 and fp16 outputs checked against scaled integer dots; no model needed |
 | `kl_test` | 5 | the engine's distribution against the BF16 checkpoint's on the KL set, teacher-forced one token a step: mean KL at most 0.170, top-1 agreement at least 83.5%. Needs `$FLASH_REF_DIR/kl-base-bf16.bin` |
-| `qwen4_q4_gate_up_test` | 2, 3 | exact signed and unsigned mixed-DPAS dots, grouped activation codes and sums, and fused Q4 expert products against ggml in both weight layouts on the B60; no model file |
+| `qwen4_quant_gate_up_test` | 2, 3 | exact signed and unsigned mixed-DPAS dots, grouped activation codes and sums, and integer gate/up against ggml for each supported format in both weight layouts on the B60; no model file |
 | `qwen4_features_test` | 3 | BF16 features from the Qwen4 attention input, including prompt tails split across cards; no model file |
 | `dflash_attn_test` | 3 | DFlash 2 attention on both model shapes against a direct softmax; no model file |
 | `ngram_single_test` | 1 | 128-value BF16 n-gram rows from a single GGUF, including a row across a page boundary; no model download |
@@ -222,6 +222,11 @@ fp16 path if it writes a peer copy or if the packed input for the configured max
 On the same chip, routed gate and up projections use packed unsigned nibbles for Q4_K and signed nibbles for Q4_0.
 Q4_K subtracts its minimum times the sum of the activation codes. When the CPU shares prompt expert work, the GPU
 keeps the fp16 gate and up path for every chunk size.
+
+For gate and up weights with one scale per 32 values, Q8_0 supplies signed bytes directly; Q2_0, Q5_0, Q5_1 and Q5_K
+unpack to bytes. Q5_1 and Q5_K also use the sum of the activation codes. IQ1_S, IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_NL
+and IQ4_XS decode their codebooks before the signed dot. Q2_K, Q3_K, Q6_K, IQ1_M, IQ2_XS and IQ2_S have a scale
+for each half of a 32-value block and keep the two fp16 products. See [the weight layouts](spec/QUANT_FORMATS.md).
 
 ## The Python half
 

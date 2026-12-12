@@ -64,6 +64,13 @@ int main() {
     EXPECT(qk == (uint32_t)ggml_blck_size(t) && bb == ggml_type_size(t), "%s: %u values in %u B, ggml's %lld in %zu",
            name, qk, bb, (long long)ggml_blck_size(t), ggml_type_size(t));
 
+    const bool half_scales = type == QT_Q2_K || type == QT_Q3_K || type == QT_Q6_K || type == QT_IQ1_M ||
+                             type == QT_IQ2_XS || type == QT_IQ2_S;
+    const bool packed = type == QT_Q4_0 || type == QT_Q4_K;
+    const bool affine = type == QT_Q4_K || type == QT_Q5_1 || type == QT_Q5_K;
+    EXPECT(QUANT_GATE_PACKED_Q4(type) == packed && QUANT_GATE_I8(type) == (!half_scales && !packed) &&
+               QUANT_GATE_NEEDS_SUM(type) == affine, "%s: wrong integer gate/up format", name);
+
     // The fields cover each byte of a block once.
     std::vector<int> cover(bb, 0);
     for (uint32_t f = 0; f < quant_nfields(type); f++) {

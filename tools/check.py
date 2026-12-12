@@ -53,7 +53,7 @@ EDGE_TESTS = "^(api|vision|encoder)_test$"
 NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*)_test$"
 QWEN4_GPU_TESTS = (
     "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|dense_a8|swiglu_limit|dflash_attn|attn|yarn_kernel|"
-    "qwen4_q4_gate_up|qwen4_features|qwen4_dflash_provider_gpu|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl)_test$"
+    "qwen4_quant_gate_up|qwen4_features|qwen4_dflash_provider_gpu|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl)_test$"
 )
 QWEN4_EDGE_TESTS = "^(qwen4_api|qwen4_encoder)_test$"
 ERROR = re.compile(r"\berror\b|traceback|the engine failed|did not (publish|finish)", re.IGNORECASE)

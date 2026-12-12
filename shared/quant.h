@@ -184,6 +184,14 @@ SHARED_FN u64 quant_run_offset(u32 t, u32 f, u64 n) {
 // activations are stored in the same order.
 SHARED_FN u32 quant_pairs_sigma(u32 t) { return t == QT_IQ2_S || t == QT_IQ3_XXS || t == QT_IQ3_S; }
 
+// Gate/up formats with one weight scale per 32 decoded signed bytes. Keep these predicates usable in OpenCL #if.
+#define QUANT_GATE_I8(t) ((t) == QT_Q8_0 || (t) == QT_Q5_0 || (t) == QT_Q5_1 || (t) == QT_Q5_K || \
+                          (t) == QT_Q2_0 || (t) == QT_IQ4_NL || (t) == QT_IQ4_XS || (t) == QT_IQ1_S || \
+                          (t) == QT_IQ2_XXS || (t) == QT_IQ3_XXS || (t) == QT_IQ3_S)
+#define QUANT_GATE_PACKED_Q4(t) ((t) == QT_Q4_K || (t) == QT_Q4_0)
+#define QUANT_GATE_NEEDS_SUM(t) ((t) == QT_Q4_K || (t) == QT_Q5_1 || (t) == QT_Q5_K)
+
+
 // The codebooks, packed into one buffer the core uploads to each card (from ggml-common.h at the pinned commit;
 // QUANT_FORMATS.md, "The codebooks").
 #define QGRID_IQ2S 0            // u64 x 1024
