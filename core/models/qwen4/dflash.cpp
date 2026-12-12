@@ -177,6 +177,10 @@ DfConfig read_df_config(const std::string &dir) {
   if (!(mask >= 0 && mask <= INT32_MAX && mask == std::trunc(mask)))
     throw std::runtime_error(path + ": mask_token_id must be a non-negative integer");
   c.mask_token = (int32_t)mask;
+  if (const Json *causal = config.find("is_causal")) {
+    if (causal->kind != Json::Kind::Bool) throw std::runtime_error(path + ": is_causal must be a boolean");
+    c.is_causal = causal->boolean;
+  }
   const auto &t = kv["target_layer_ids"];
   if (t.size() != DF_LAYERS) throw std::runtime_error(path + ": target_layer_ids is not one layer for each of its own");
   for (uint32_t k = 0; k < DF_LAYERS; k++) {
@@ -283,9 +287,9 @@ void Model::load_dflash(Card &card) {
     Ly.akp = dev16(tensor(p + "attention_conv.kernel_projection.weight", (size_t)DF_KP * E));
     Ly.mbase = devf(tensor(p + "mlp_conv.base_kernel", 4 * E));
     Ly.mkp = dev16(tensor(p + "mlp_conv.kernel_projection.weight", (size_t)DF_KP * E));
-    const size_t ring = (size_t)opt_.slots * DF_RING * kd * 4;
-    Ly.rk = upload<float>(card, nullptr, ring);
-    Ly.rv = upload<float>(card, nullptr, ring);
+    const size_t ring = (size_t)opt_.slots * DF_RING * kd * sizeof(uint16_t);
+    Ly.rk = upload<uint16_t>(card, nullptr, ring);
+    Ly.rv = upload<uint16_t>(card, nullptr, ring);
   }
   constexpr size_t W = STEP_MAX_ROWS;
   auto fbuf = [&](size_t n) { return upload<float>(card, nullptr, W * n * 4); };
@@ -486,6 +490,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
     }
     dfbplan_->nrows = nb;
     dfbplan_->nhead = nb - nblocks;
+    dfbplan_->causal = dfc_.is_causal ? 1u : 0u;
   }
   for (uint32_t i = 0; i < devents_->size(); i++) ZE_CHECK(zeEventHostReset((*devents_)[i]));
   if (!nctx)

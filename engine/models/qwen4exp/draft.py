@@ -197,14 +197,14 @@ def _mtp_slots(
     return experts * (3 * matrix + 4)
 
 
-def kv_per_slot(shapes: dict[str, tuple[int, ...]], context: int, cards: int) -> int:
+def kv_per_slot(shapes: dict[str, tuple[int, ...]], context: int, cards: int, dflash_value_bytes: int = 4) -> int:
     """One slot's K and V on each card, bytes. The MTP layer holds them as Q8_0 for the whole context (`load_mtp`), and
-    each DFlash 2 layer as F32 in a ring of its own (`load_dflash`)."""
+    each DFlash 2 layer in a ring of its own, with `dflash_value_bytes` per value (`load_dflash`)."""
     keys = [(name, shape[0]) for name, shape in shapes.items() if name.endswith("self_attn.k_proj.weight")]
     if any(name.startswith("mtp.") for name, _ in keys):
         values, nbytes = Q8_BLOCK
         return sum(2 * context * (rows // cards) // values * nbytes for _, rows in keys)
-    return sum(2 * DFLASH_RING * (rows // cards) * 4 for _, rows in keys)
+    return sum(2 * DFLASH_RING * (rows // cards) * dflash_value_bytes for _, rows in keys)
 
 
 def draft_per_card(

@@ -154,6 +154,20 @@ def test_qwen4_plan_sizes_the_raw_mtp_head(tmp_path: Path, cards: int):
     assert plan.draft_per_card == 256 * (2048 * 2 + 3 * packed_matrix + 4) + 3 * 512 * 2048 * 2 // cards
 
 
+@pytest.mark.parametrize("cards", [1, 2])
+def test_dflash_layers_add_split_fp16_rings(tmp_path: Path, cards: int):
+    (tmp_path / "config.json").write_text(json.dumps({"hidden_size": 2048}))
+    options = plan_options(cards=cards, context=4096, slots=2)
+
+    def working(layers: int) -> int:
+        shapes = {f"layers.{i}.self_attn.k_proj.weight": {"shape": [256, 2048]} for i in range(layers)}
+        header = json.dumps(shapes).encode()
+        (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+        _, mp = setup.open_config(None, options, draft=tmp_path)
+        return mp.working_per_card
+
+    assert working(5) - working(4) == 2 * 2112 * 2 * (256 // cards) * 2
+
 def _write_embedded_mtp_gguf(path: Path, *, with_tensors: bool = True) -> None:
     writer = gguf.GGUFWriter(path, "qwen4exp")
     writer.add_embedding_length(2048)

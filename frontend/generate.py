@@ -112,6 +112,8 @@ class End:
 
 @dataclass(slots=True)
 class Result:
+    items: list[Piece] = field(default_factory=lambda: [])
+    """The pieces in generation order, without ToolCallStart."""
     reasoning: list[str] = field(default_factory=lambda: [])
     content: list[str] = field(default_factory=lambda: [])
     calls: list[ToolCall] = field(default_factory=lambda: [])
@@ -251,7 +253,8 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                         at = kept.index(reasoning_end)
                         for piece in pieces(detok.push(kept[:at]) + detok.flush()):
                             yield piece
-                        parser.end_reasoning()
+                        for piece in parser.end_reasoning():
+                            yield piece
                         kept = kept[at + 1 :]
                         reasoning_end = None
                     for piece in pieces(detok.push(kept)):
@@ -317,12 +320,15 @@ async def collect(pieces: AsyncIterator[Piece | End]) -> Result:
     async for piece in pieces:
         match piece:
             case Reasoning(text=t):
+                result.items.append(piece)
                 result.reasoning.append(t)
             case Content(text=t):
+                result.items.append(piece)
                 result.content.append(t)
             case ToolCallStart():
                 pass
             case ToolCall():
+                result.items.append(piece)
                 result.calls.append(piece)
             case End():
                 result.end = piece

@@ -20,7 +20,7 @@ import protocol
 from engine.api.mock import MockEngine
 from engine.process import SwapWatch, serve
 from engine.scheduler import SchedulerOptions, every_16k
-from frontend import anthropic_api, openai_api
+from frontend import anthropic_api, openai_api, responses_api
 from frontend.app import KEEPALIVE, _kept_alive, create_app  # pyright: ignore[reportPrivateUsage]
 from frontend.model import Model
 from frontend.template import ChatTemplate, TextParts
@@ -65,11 +65,38 @@ def chat(client: TestClient, **body: object) -> Any:
     return r.json()
 
 
-@pytest.mark.parametrize("api", [openai_api, anthropic_api], ids=["openai", "anthropic"])
-def test_api_keeps_text_parts_for_segment_encoding(model: Model, api: Any):
-    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
-    body = {"messages": [{"role": "user", "content": parts}], "max_tokens": 1}
-    request, _ = api.parse(body, model.defaults, model.template.efforts)
+@pytest.mark.parametrize(
+    ("api", "body"),
+    [
+        (
+            openai_api,
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}]},
+        ),
+        (
+            anthropic_api,
+            {
+                "messages": [
+                    {"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]}
+                ],
+                "max_tokens": 1,
+            },
+        ),
+        (
+            responses_api,
+            {
+                "input": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "a"}, {"type": "input_text", "text": "b"}],
+                    }
+                ]
+            },
+        ),
+    ],
+    ids=["openai", "anthropic", "responses"],
+)
+def test_api_keeps_text_parts_for_segment_encoding(model: Model, api: Any, body: dict[str, object]):
+    request = api.parse(body, model.defaults, model.template.efforts)[0]
     content = request.conversation.messages[0]["content"]
     assert isinstance(content, TextParts)
     assert content.parts == ("a", "b")
@@ -90,7 +117,7 @@ def test_openai_reasoning_and_content(client: TestClient, engine: FakeEngine):
     assert usage["total_time"] == 0.003
 
 
-@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages"])
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages", "/v1/responses"])
 @pytest.mark.parametrize("stream", [False, True], ids=["response", "stream"])
 @pytest.mark.parametrize("split", [False, True], ids=["one-batch", "separate-close"])
 def test_qwen4_closes_reasoning_only_at_the_control_id(
@@ -124,8 +151,13 @@ def test_qwen4_closes_reasoning_only_at_the_control_id(
 
     engine = FakeEngine(tk)
     monkeypatch.setattr(engine, "generate", generate)
+    payload: dict[str, object] = (
+        {"input": "hi", "stream": stream}
+        if path == "/v1/responses"
+        else {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 32, "stream": stream}
+    )
     with TestClient(create_app(replace(model, tokenizer=tk, arch="qwen4exp"), engine)) as c:
-        r = c.post(path, json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 32, "stream": stream})
+        r = c.post(path, json=payload)
     assert r.status_code == 200, r.text
     if path == "/v1/chat/completions":
         if stream:
@@ -133,10 +165,21 @@ def test_qwen4_closes_reasoning_only_at_the_control_id(
         else:
             parts = [r.json()["choices"][0]["message"]]
         fields = ("reasoning_content", "content")
-    else:
+        assert ["".join(part.get(f, "") for part in parts) for f in fields] == ["Discuss the </think> tag.", "Answer."]
+    elif path == "/v1/messages":
         parts = [d["delta"] for e, d in sse(r.text) if e == "content_block_delta"] if stream else r.json()["content"]
         fields = ("thinking", "text")
-    assert ["".join(part.get(f, "") for part in parts) for f in fields] == ["Discuss the </think> tag.", "Answer."]
+        assert ["".join(part.get(f, "") for part in parts) for f in fields] == ["Discuss the </think> tag.", "Answer."]
+    else:
+        if stream:
+            ev = sse(r.text)
+            reasoning_text = "".join(d["delta"] for e, d in ev if e == "response.reasoning_text.delta")
+            content_text = "".join(d["delta"] for e, d in ev if e == "response.output_text.delta")
+        else:
+            out = r.json()["output"]
+            reasoning_text = out[0]["content"][0]["text"]
+            content_text = out[1]["content"][0]["text"]
+        assert [reasoning_text, content_text] == ["Discuss the </think> tag.", "Answer."]
 
 
 def test_openai_thinking_off_sends_the_closed_block(client: TestClient, engine: FakeEngine, tokenizer: Tokenizer):
@@ -173,6 +216,32 @@ def test_template_effort_overrides_top_level_off(model: Model, engine: FakeEngin
         r = c.post(path, json=body)
     assert r.status_code == 200, r.text
     expected = tokenizer.encode("high <think>").ids
+    if path == "/v1/messages/count_tokens":
+        assert r.json() == {"input_tokens": len(expected)}
+    else:
+        assert engine.prompts == [expected]
+
+
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"])
+@pytest.mark.parametrize("effort", ["off", "none"])
+def test_chat_template_kwargs_reasoning_effort_off_disables_thinking(
+    model: Model, engine: FakeEngine, tokenizer: Tokenizer, path: str, effort: str
+):
+    template = ChatTemplate(
+        "{% if enable_thinking is not defined %}{% set enable_thinking = true %}{% endif %}"
+        "{% if reasoning_effort is defined and reasoning_effort not in ['low', 'medium', 'high'] %}"
+        "{{ raise_exception('invalid effort') }}{% endif %}"
+        "{% if enable_thinking %}<think>{% else %}<think></think>{% endif %}"
+    )
+    body = {
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 50,
+        "chat_template_kwargs": {"reasoning_effort": effort},
+    }
+    with TestClient(create_app(replace(model, template=template), engine)) as c:
+        r = c.post(path, json=body)
+    assert r.status_code == 200, r.text
+    expected = tokenizer.encode("<think></think>").ids
     if path == "/v1/messages/count_tokens":
         assert r.json() == {"input_tokens": len(expected)}
     else:
@@ -448,18 +517,18 @@ def test_openai_stop_string_stops_the_engine(client: TestClient, engine: FakeEng
 @pytest.mark.parametrize(
     ("path", "body"),
     [
-        ("/v1/chat/completions", {}),
-        ("/v1/messages", {"max_tokens": 64}),
-        ("/v1/chat/completions", {"stream": True}),
-        ("/v1/messages", {"max_tokens": 64, "stream": True}),
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+        ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}),
+        ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "stream": True}),
+        ("/v1/messages", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 64, "stream": True}),
+        ("/v1/responses", {"input": "hi"}),
+        ("/v1/responses", {"input": "hi", "stream": True}),
     ],
 )
 def test_a_client_gone_stops_its_request(model: Model, engine: FakeEngine, path: str, body: dict[str, object]):
     engine.hang = True
     app = create_app(model, engine)
-    messages: list[Message] = [
-        {"type": "http.request", "body": json.dumps({"messages": [{"role": "user", "content": "hi"}], **body}).encode()}
-    ]
+    messages: list[Message] = [{"type": "http.request", "body": json.dumps(body).encode()}]
     gone = asyncio.Event()
     statuses: list[int] = []
 

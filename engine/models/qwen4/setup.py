@@ -70,6 +70,7 @@ def open_config(
             _WORKING,
             widths=(options.cards,),
             replicate_ple_history=True,
+            dflash_value_bytes=2,
             mtp_expert_bytes=mtp_expert_bytes,
         ),
         min_context=64,
