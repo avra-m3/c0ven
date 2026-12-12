@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from math import prod
 from pathlib import Path
@@ -20,7 +20,10 @@ from engine.models.qwen4exp.draft import (
     Q8_BLOCK,
     draft_kv_cell,
     draft_per_card,
+    embedded_mtp_layer,
     kv_per_slot,
+    read_gguf_mtp,
+    read_shapes,
     split_layout_error,
 )
 from engine.models.qwen4exp.tensors import Category, FileTensor, LayerKind, TensorTable, from_gguf_cached
@@ -123,17 +126,48 @@ def file_table(model: Path, table_cache: Path | None) -> TensorTable:
     return from_gguf_cached(model, table_cache)
 
 
-def draft_dir(model: Path) -> Path | None:
-    """The drafter's directory beside the model file: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
-    (MODEL_FILES.md, "The DFlash 2 drafter"), else `mtp/` with its manifest (MODEL_FILES.md, "The MTP layer"), else
-    None. A `dflash/` that holds only the split layout (`dflash-manifest.json`) raises FileNotFoundError."""
+def decoder_table(table: TensorTable) -> TensorTable:
+    """Exclude trailing NextN blocks from `table`; raise ValueError for invalid counts or missing decoder layers."""
+    arch = table.architecture
+    total = table.fields.get(f"{arch}.block_count")
+    nextn = table.fields.get(f"{arch}.nextn_predict_layers", 0)
+    if type(total) is not int or type(nextn) is not int or not 0 <= nextn < total:
+        raise ValueError(f"invalid block_count {total!r} or nextn_predict_layers {nextn!r}")
+    layers = total - nextn
+    found = {t.layer for t in table.tensors if t.layer >= 0}
+    if any(i >= total for i in found) or sum(i < layers for i in found) != layers:
+        raise ValueError(f"tensor layer numbers disagree with block_count {total} and nextn_predict_layers {nextn}")
+    return replace(table, tensors=tuple(t for t in table.tensors if t.layer < layers))
+
+
+def draft_dir(model: Path, table_cache: Path | None = None) -> Path | None:
+    """The drafter for `model`: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
+    (MODEL_FILES.md, "The DFlash 2 drafter"), else `model` when the GGUF embeds an MTP block, else `mtp/` with its
+    manifest (MODEL_FILES.md, "The MTP layer"), else None. A `dflash/` that holds only the split layout
+    (`dflash-manifest.json`) raises FileNotFoundError."""
     dflash = model.parent / "dflash"
     if all((dflash / name).is_file() for name in DFLASH_FILES):
         return dflash
     if (dflash / "dflash-manifest.json").is_file():
         raise split_layout_error(dflash)
+    if model.is_file() and embedded_mtp_layer(file_table(model, table_cache)) is not None:
+        return model
     mtp = model.parent / "mtp"
     return mtp if (mtp / "mtp-manifest.json").is_file() else None
+
+
+def read_draft_shapes(
+    draft: Path, model: Path | None, table_cache: Path | None = None
+) -> tuple[dict[str, tuple[int, ...]], tuple[int, int] | None]:
+    """Read drafter tensor shapes and optional per-expert MTP bytes from a directory or from the model GGUF."""
+    if draft.is_file():
+        if model is None:
+            raise ValueError(f"{draft} is a file, not a drafter directory")
+        raw = file_table(model, table_cache)
+        if draft.resolve() not in {p.resolve() for p in raw.shard_paths}:
+            raise ValueError(f"{draft} is a file, not this model's GGUF")
+        return read_gguf_mtp(raw)
+    return read_shapes(draft), None
 
 
 def vision_file(model: Path) -> Path | None:
@@ -376,6 +410,7 @@ def model_memory(
     widths: Sequence[int] = (),
     replicate_ple_history: bool = False,
     dflash_value_bytes: int = F32,
+    mtp_expert_bytes: tuple[int, int] | None = None,
 ) -> ModelMemory:
     """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
@@ -432,7 +467,7 @@ def model_memory(
             staging_per_uncached=STAGED_LAYERS
             * max(_stage_bytes(table, layer, cards) for layer in range(table.layers)),
             weights_per_card=sum(bytes_per_card(t, cards, split_of) for t in table.tensors),
-            draft_per_card=draft_per_card(shapes, cards),
+            draft_per_card=draft_per_card(shapes, cards, mtp_expert_bytes=mtp_expert_bytes),
             working_per_card=CORE_RESERVE + working[cards],
             layers=table.layers,
             experts=experts,
@@ -473,7 +508,7 @@ def model_memory(
             elif (t.category is Category.HEAD and is_last) or (t.category is Category.EMBEDDING and grp.g == 0):
                 w_bytes += bytes_per_card(t, w, split_of)
         card_weights.append(w_bytes)
-        card_draft.append(draft_per_card(shapes, w) if is_last else 0)
+        card_draft.append(draft_per_card(shapes, w, mtp_expert_bytes=mtp_expert_bytes) if is_last else 0)
         card_working.append(CORE_RESERVE + working[w])
         card_staging.append(STAGED_LAYERS * max(_stage_bytes(table, layer, w) for layer in range(grp.l0, grp.l1)))
         card_attn.append(sum(1 for layer in range(grp.l0, grp.l1) if kinds[layer] is LayerKind.ATTENTION))
