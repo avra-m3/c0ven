@@ -212,11 +212,11 @@ By default it then fills remaining map slots up to `--max-ids` (`65,536`) using 
 frequency across observed corpus tokens; pass `--no-fill` to stop at the coverage target. It writes the union in ID
 order and reports its size and coverage for each corpus. If the coverage target exceeds `--max-ids`, the command fails.
 
-When `draft-vocab.u32` is present and `draft_min_p` is unset, the Qwen4 DFlash drafter raises the default draft
-probability floor from `0.5` to `0.55` to offset softmax truncation over the reduced candidate head. Check held-out
-completion coverage using the target's emitted token IDs: count the occurrences found in the map and divide by all
-completion token occurrences. Missing IDs cannot be drafted. Coverage alone does not predict acceptance or speed.
-Compare both on held-out requests with and without the map before placing it beside the DFlash weights.
+When `draft-vocab.u32` is present, the Qwen4 DFlash drafter keeps the default `0.5` draft probability floor
+(overridable via `draft_min_p` if a smaller map needs a tighter floor). Check held-out completion coverage using the
+target's emitted token IDs: count the occurrences found in the map and divide by all completion token occurrences.
+Missing IDs cannot be drafted. Coverage alone does not predict acceptance or speed. Compare both on held-out requests
+with and without the map before placing it beside the DFlash weights.
 
 ### The image encoder
 
