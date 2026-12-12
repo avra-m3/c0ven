@@ -189,6 +189,37 @@ experts and a 2,048-value embedding; the Flash-Next head cannot be used. When th
 (`blk.40.nextn.*`), the engine loads it directly without a separate `mtp/` directory (standalone MTP GGUFs are not
 read). Without embedded or separate draft weights it uses the decoder alone.
 
+#### A smaller DFlash output vocabulary
+
+With `draft-vocab.u32` in the Qwen4 DFlash directory, the drafter scores only the listed target
+token IDs. The target still verifies against its full vocabulary. Without the file the drafter scores
+the full vocabulary too. The file contains 1 to 65,536 strictly increasing unsigned 32-bit IDs in
+little-endian order, with no header. A truncated file, a duplicate or an out-of-range ID fails the load.
+
+Calibrate on representative **completions**. Use a separate corpus for each workload you serve, such as code,
+prose and structured extraction. Include the formats and languages you expect the target to generate. Keep the
+requests and completions used to measure acceptance out of calibration.
+
+```bash
+uv run python -m tools.dflash_vocab --tokenizer /path/to/tokenizer.json --coverage 0.999 \
+  --output /path/to/staging/draft-vocab.u32 /path/to/code /path/to/prose /path/to/extraction
+```
+
+Use the tokenizer whose IDs match the served target GGUF. Each corpus is a UTF-8 document or a directory
+of `.txt` documents, searched recursively. The tool tokenizes each file whole, preserving line breaks and
+without adding special tokens. It reserves the tokenizer's special IDs, whitespace-only tokens and tokens
+containing control characters, including newline and tab. For each corpus it adds the most frequent remaining
+IDs until the selected IDs cover the requested fraction of token occurrences. Ties go to the smaller ID.
+By default it then fills remaining map slots up to `--max-ids` (`65,536`) using the highest per-corpus relative
+frequency across observed corpus tokens; pass `--no-fill` to stop at the coverage target. It writes the union in ID
+order and reports its size and coverage for each corpus. If the coverage target exceeds `--max-ids`, the command fails.
+
+When `draft-vocab.u32` is present, the Qwen4 DFlash drafter keeps the default `0.5` draft probability floor
+(overridable via `draft_min_p` if a smaller map needs a tighter floor). Check held-out completion coverage using the
+target's emitted token IDs: count the occurrences found in the map and divide by all completion token occurrences.
+Missing IDs cannot be drafted. Coverage alone does not predict acceptance or speed. Compare both on held-out requests
+with and without the map before placing it beside the DFlash weights.
+
 ### The image encoder
 
 The same repository at revision `1c04b8102ca5346f1faf4d9914503e378d713021`

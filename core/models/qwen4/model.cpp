@@ -279,7 +279,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   if (df_on_)
     drafter_ = std::make_unique<qwen_family::DflashDrafter>(
         static_cast<DflashPasses &>(*this), opt_.slots, opt_.max_ctx, shape_.vocab, dfc_.attention_inputs,
-        qwen_family::DfFeature::attention_input);
+        qwen_family::DfFeature::attention_input, 0.5);
   else if (mtp_shape_)
     drafter_ = std::make_unique<qwen_family::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots,
                                                         opt_.max_ctx, shape_.vocab);
