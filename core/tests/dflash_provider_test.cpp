@@ -54,12 +54,19 @@ struct Passes : DflashPasses {
   std::array<std::array<int32_t, 32>, 3> ring{};
   std::array<uint32_t, 3> first{};
   mutable std::vector<std::pair<uint32_t, int32_t>> edges;
+  enum class ConditionMode { none, flat_disagree, second_mid_disagree, second_flat_agree };
   uint32_t flat_conditioned_rows = 0;
+  ConditionMode condition_mode = ConditionMode::flat_disagree;
   bool flat_unary = false;
   void df_condition(uint32_t head_row, int32_t previous, std::vector<Candidate> &row) const override {
     edges.emplace_back(head_row, previous);
-    if (head_row < flat_conditioned_rows) {
-      const int32_t token = row.front().token;
+    if (head_row >= flat_conditioned_rows) return;
+    const int32_t token = row.front().token;
+    if (head_row == 1 && condition_mode == ConditionMode::second_mid_disagree) {
+      row = {{token + 1, 0.0f}, {token + 2, -0.5f}, {token, -0.5f}};
+    } else if (head_row == 1 && condition_mode == ConditionMode::second_flat_agree) {
+      row = {{token, 0}, {token + 1, 0}, {token + 2, 0}};
+    } else {
       row = {{token + 1, 0}, {token + 2, 0}, {token, 0}};
     }
   }
@@ -159,19 +166,38 @@ int main() {
   sampling[0].settings.penalty_repeat = 1.2f;
   sampling[0].history = {30};
   SampleProposals sampler(sampling, 0.5);
-  lists.flat_conditioned_rows = 3;
+  lists.flat_conditioned_rows = 2;
+  lists.condition_mode = Passes::ConditionMode::flat_disagree;
   lists.edges.clear();
   const auto rescued = fallback.advance(view, std::span(runs).last(1), retry, sampler);
-  check(rescued[0].tokens == std::vector<int32_t>{47, 48} && rescued[0].stop == ProposalStop::probability,
-        "unary scores must rescue only the first two conditioned picks");
-  check(lists.edges == std::vector<std::pair<uint32_t, int32_t>>{{0, 30}, {1, 47}, {2, 48}},
+  check(rescued[0].tokens == std::vector<int32_t>{47} && rescued[0].stop == ProposalStop::probability,
+        "row 0 must rescue 1/3 conditioned disagreement while row 1 rejects it below 0.375");
+  check(lists.edges == std::vector<std::pair<uint32_t, int32_t>>{{0, 30}, {1, 47}},
         "next row did not use the conditioned predecessor");
-  check(sampling[0].history == std::vector<int32_t>{30, 47, 48}, "sampler history differs from kept conditioned picks");
+  check(sampling[0].history == std::vector<int32_t>{30, 47}, "sampler history differs from kept conditioned picks");
+
+  lists.flat_conditioned_rows = 3;
+  lists.condition_mode = Passes::ConditionMode::second_mid_disagree;
+  sampling[0].history = {30};
+  const auto rescued_mid = fallback.advance({}, {}, retry, sampler);
+  check(rescued_mid[0].tokens == std::vector<int32_t>{47, 48} && rescued_mid[0].stop == ProposalStop::probability,
+        "row 1 must rescue disagreement >= 0.375 while row 2 rejects flat conditioned scores");
+  check(sampling[0].history == std::vector<int32_t>{30, 47, 48}, "sampler history missed row 1 mid rescue");
+
+  lists.flat_conditioned_rows = 3;
+  lists.condition_mode = Passes::ConditionMode::second_flat_agree;
+  sampling[0].history = {30};
+  const auto rescued_agree = fallback.advance({}, {}, retry, sampler);
+  check(rescued_agree[0].tokens == std::vector<int32_t>{47, 47} && rescued_agree[0].stop == ProposalStop::probability,
+        "row 1 must rescue flat conditioned agreement while row 2 rejects flat conditioned scores");
+
   lists.flat_conditioned_rows = 2;
   sampling[0].history = {30};
   const auto confident = fallback.advance({}, {}, retry, sampler);
   check(confident[0].tokens.size() == 3 && confident[0].stop == ProposalStop::budget,
         "the rescue limit truncated a confident third row");
+
+  lists.condition_mode = Passes::ConditionMode::flat_disagree;
   sampling[0].history = {30};
   const auto unguarded = provider.advance({}, {}, retry, sampler);
   check(unguarded[0].tokens.empty() && unguarded[0].stop == ProposalStop::probability,

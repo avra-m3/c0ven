@@ -89,7 +89,8 @@ std::vector<Proposal> DflashDrafter::propose(TargetRows target, std::span<const 
       const bool allow_rescue = unary_fallback_ && k < 2;
       const auto unary = allow_rescue ? row : std::vector<Candidate>{};
       passes_.df_condition(head_row + k, k ? p.tokens.back() : r.anchor, row);
-      const int32_t id = allow_rescue ? sampler.pick_with_floor(i, (uint32_t)pos, row, unary)
+      const double rescue_floor_scale = k == 0 ? 0.5 : 0.75;
+      const int32_t id = allow_rescue ? sampler.pick_with_floor(i, (uint32_t)pos, row, unary, rescue_floor_scale)
                                       : sampler.pick(i, (uint32_t)pos, row);
       if (id == kNoToken) {
         p.stop = ProposalStop::probability;

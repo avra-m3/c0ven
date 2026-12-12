@@ -36,7 +36,7 @@ class SampleProposals final : public ProposalSampler {
       : requests_(requests), min_probability_(min_probability) {}
   int32_t pick(uint32_t request, uint32_t position, const std::vector<Candidate> &candidates) override;
   int32_t pick_with_floor(uint32_t request, uint32_t position, const std::vector<Candidate> &candidates,
-                          const std::vector<Candidate> &floor_candidates) override;
+                          const std::vector<Candidate> &floor_candidates, double rescue_floor_scale = 0.0) override;
 
  private:
   std::span<DraftSampling> requests_;

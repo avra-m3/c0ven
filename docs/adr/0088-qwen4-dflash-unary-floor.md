@@ -11,6 +11,8 @@ rescue weak conditioned picks throughout the block extends verification on prose
 
 ## Decision
 
-1. Allow unary scores to rescue a conditioned pick on the first two proposal rows. A second-row rescue retains
-   accepted prose tokens that a first-row-only rule would drop.
+1. Allow unary scores to rescue a conditioned pick on the first two proposal rows when the unary top-16 clears
+   `draft_min_p`. If the conditioned pick differs from the unary pick, require its conditioned probability to reach
+   `0.5 * draft_min_p` on the first row and `0.75 * draft_min_p` on the second. If the conditioned pick agrees with
+   the unary pick, rescue it regardless of conditioned probability.
 2. On later rows use the conditioned probability floor alone. A confident suffix can still use the full block.

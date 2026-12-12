@@ -187,9 +187,10 @@ The three BF16 `candidate_selector` tensors stay in host RAM: `hidden_projection
 `[256, 2048]`; `predecessor_codebook` and `successor_codebook` each have shape `[vocab, 256]`.
 The loader requires `selector_rank: 256` and `selector_top_k: 16`. The CPU
 [scores the next draft token](adr/0087-qwen4-dflash-selector.md) from the cards' top 16 logits.
-Each row conditions on the token actually picked. On the first two rows the sampler keeps the conditioned pick if
-either the conditioned or unary top-16 scores clear the draft probability floor. From the third row on, a conditioned
-pick below the floor ends the proposal.
+Each row conditions on the token actually picked. On the first two rows the sampler keeps a conditioned pick below
+the draft probability floor when the unary top-16 clears the floor and the conditioned pick either matches the unary
+pick or reaches `0.5` (first row) or `0.75` (second row) of the floor. From the third row on, a conditioned pick below
+the floor ends the proposal.
 
 For raw MTP, [fetch the Qwen4 head](#the-mtp-layer). Its router has 256 experts and a 2,048-value embedding;
 the Flash-Next head cannot be used. The engine does not load a prediction block
