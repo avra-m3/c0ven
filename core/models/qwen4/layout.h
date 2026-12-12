@@ -25,6 +25,10 @@
 
 // Q_EXPERTS is a build option of the modules that route experts (kernels/models/qwen4/CMakeLists.txt, ADR-0063).
 
+#define Q_GDN_CHUNK 64
+#define Q_GDN_COLS 16
+#define Q_GDN_COEFS (2 * Q_GDN_CHUNK + 2)  // K/K, Q/K, entry decay and exit decay per block row
+
 #define Q_GDN_HIST (Q_GDN_CONV - 1)               // the conv's rows of history: 3
 #define Q_PLE_HIST (Q_PLE_DIL * Q_GDN_HIST)       // 9 positions of history
 

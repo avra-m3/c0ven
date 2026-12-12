@@ -45,6 +45,11 @@ static inline float bf16_to_f32(ushort x) { return as_float((uint)x << 16); }
 // i of C (c[m] = C[m][i]). Checked by core/tests/gemm_test.cpp.
 static inline float8 dpas_f16(short8 a, int8 b, float8 c) { return intel_sub_group_f16_f16_matrix_mad_k16(a, b, c); }
 static inline float8 dpas_bf16(short8 a, int8 b, float8 c) { return intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c); }
+// TF32 XMX (Xe2, sub-group of 16): C (8 x 16) += A (8 x 8) B (8 x 16), FP32 accumulator.
+// Lane l holds A[2*j + (l / 8)][l % 8] in a[j], B[k][l] in b[k], and C[m][l] in c[m].
+static inline float8 dpas_tf32(float4 a, float8 b, float8 c) {
+  return intel_sub_group_tf32_tf32_matrix_mad_k8(a, b, c);
+}
 #endif
 
 // Sub-group block read: lane i gets p[i]. p must be 4-byte aligned.
