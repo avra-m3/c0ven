@@ -375,12 +375,14 @@ def model_memory(
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
     replicate_ple_history: bool = False,
+    dflash_value_bytes: int = F32,
 ) -> ModelMemory:
     """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and
-    checkpoints a full PLE history. Raise ValueError for an unsupported card count."""
+    checkpoints a full PLE history. `dflash_value_bytes` is the size of each DFlash ring element.
+    Raise ValueError for an unsupported card count."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
     expert_total = table.bytes_of(Category.EXPERTS)
@@ -416,7 +418,7 @@ def model_memory(
             rows = min(PROMPT_CHUNK, o.context // 64 * 64)
             by_context = (rows + fp16_kv) * o.context // cards
             by_pool = (attention * pooled_key + split_key) * pool // cards
-            drafter = o.slots * (kv_per_slot(shapes, o.context, cards) if o.draft else 0)
+            drafter = o.slots * (kv_per_slot(shapes, o.context, cards, dflash_value_bytes) if o.draft else 0)
             return (
                 by_context
                 + by_pool
@@ -500,7 +502,7 @@ def model_memory(
             g_idx = card_attn[d] * _q8(key_values) // w
             by_context = (rows + fp16_kv) * o.context // w
             by_pool = (card_attn[d] * pooled_key + split_key) * pool // w
-            drafter = o.slots * (kv_per_slot(shapes, o.context, w) if (o.draft and is_last) else 0)
+            drafter = o.slots * (kv_per_slot(shapes, o.context, w, dflash_value_bytes) if (o.draft and is_last) else 0)
             g_dkv_planned = draft_kv // w if is_last else 0
             out.append(by_context + by_pool + drafter - o.slots * g_dkv_planned - g_idx * (o.slots * o.context - pool))
         return tuple(out)

@@ -153,7 +153,7 @@ struct Model::DfCard {
     uint16_t *qkv = nullptr, *o = nullptr, *gu = nullptr, *down = nullptr;
     float *abase = nullptr, *mbase = nullptr;  // the convolutions' fixed taps, [set][tap][embd]
     uint16_t *akp = nullptr, *mkp = nullptr;   // their dynamic taps' projections, DF_KP rows
-    float *rk = nullptr, *rv = nullptr;        // the ring: [slot][DF_RING][nkv][DF_D], a cell at position % DF_RING
+    uint16_t *rk = nullptr, *rv = nullptr;     // the FP16 ring: [slot][DF_RING][nkv][DF_D], a cell at position % DF_RING
   };
   Layer layers[DF_LAYERS];
   // The decode step's features of its rows, bf16 [STEP_MAX_ROWS][DF_FEAT] (Model::record writes them).

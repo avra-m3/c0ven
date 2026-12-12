@@ -287,9 +287,9 @@ void Model::load_dflash(Card &card) {
     Ly.akp = dev16(tensor(p + "attention_conv.kernel_projection.weight", (size_t)DF_KP * E));
     Ly.mbase = devf(tensor(p + "mlp_conv.base_kernel", 4 * E));
     Ly.mkp = dev16(tensor(p + "mlp_conv.kernel_projection.weight", (size_t)DF_KP * E));
-    const size_t ring = (size_t)opt_.slots * DF_RING * kd * 4;
-    Ly.rk = upload<float>(card, nullptr, ring);
-    Ly.rv = upload<float>(card, nullptr, ring);
+    const size_t ring = (size_t)opt_.slots * DF_RING * kd * sizeof(uint16_t);
+    Ly.rk = upload<uint16_t>(card, nullptr, ring);
+    Ly.rv = upload<uint16_t>(card, nullptr, ring);
   }
   constexpr size_t W = STEP_MAX_ROWS;
   auto fbuf = [&](size_t n) { return upload<float>(card, nullptr, W * n * 4); };

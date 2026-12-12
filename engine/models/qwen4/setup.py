@@ -56,7 +56,14 @@ def open_config(
     # The native prompt needs a full 64-token tile; the indexer addresses context in four-token blocks.
     memory = replace(
         model_memory(
-            table, options.cards, shapes, split_of, _WORKING, widths=(options.cards,), replicate_ple_history=True
+            table,
+            options.cards,
+            shapes,
+            split_of,
+            _WORKING,
+            widths=(options.cards,),
+            replicate_ple_history=True,
+            dflash_value_bytes=2,
         ),
         min_context=64,
         context_multiple=4,
