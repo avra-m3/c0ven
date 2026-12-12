@@ -107,11 +107,15 @@ def test_drift_lets_small_moves_stand_and_names_large_ones():
         "cpu_busy": 0.02,
         "governor": "powersave",
         "card0_free_gib": 23.9,
+        "card1_free_gib": 23.9,
     }
     assert drift(then, then | {"mem_avail_gib": 52.0, "cpu_busy": 0.1}) == []
     moved = drift(then, then | {"card0_free_gib": 1.3, "governor": "performance", "cpu_busy": 0.6})
     assert len(moved) == 3
     assert moved[0].startswith("card0_free_gib")
+    assert drift(then, then | {"governor": ""})
+    assert drift(then | {"cpu_busy": 0.4}, then)
+    assert drift(then, {k: v for k, v in then.items() if k != "card1_free_gib"})
 
 
 def test_a_stored_run_gives_the_same_verdict_inputs():
@@ -172,6 +176,45 @@ def parse_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *args: str) -> 
     return run_check.call_args.args[0]  # type: ignore[reportAny]
 
 
+def test_reused_screens_keep_the_host_state_at_measurement(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path, "--baselines", str(tmp_path))
+    runner.key["a"] = "main-commit"
+    runner.host = {
+        "mem_avail_gib": 56,
+        "swap_used_gib": 3,
+        "card0_free_gib": 24,
+        "card1_free_gib": 24,
+        "cpu_busy": 0.02,
+        "governor": "powersave",
+    }
+    runner.save_base([run("A", {"short": 10})])
+    runner.host = runner.host | {"mem_avail_gib": 51}
+    runner.base = runner.load_base()
+    assert len(runner.base) == 1
+    runner.save_base([run("A", {"long": 100})])
+    runner.host = runner.host | {"mem_avail_gib": 46}
+    assert [r.scenarios for r in runner.load_base()] == [("long",)]
+
+
+@pytest.mark.parametrize("args", [(), ("--claim", "decode")])
+def test_fresh_abba_for_a_slow_screen_or_claim(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, args: tuple[str, ...]):
+    runner = parse_check(monkeypatch, tmp_path, *args)
+    normal: dict[str, float] = {s: 10.0 for s in QUICK}
+    stored = run("A", normal)
+    fresh = [run(arm, normal) for arm in "ABBA"]
+    with (
+        patch.object(runner, "fingerprint", return_value={}),
+        patch.object(runner, "load_base", return_value=[stored]),
+        patch.object(runner, "served", return_value=run("B", normal | {"short": 21.0})) as screen,
+        patch.object(runner, "round", return_value=fresh) as abba,
+    ):
+        step, runs = runner.step3()
+    abba.assert_called_once()
+    assert screen.call_count == (0 if args else 1)
+    assert step.verdict == "pass"
+    assert runs == fresh
+
+
 def test_qwen4_profile_selects_gpu_and_edge_tests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     runner = parse_check(monkeypatch, tmp_path, "--test-profile", "qwen4")
     with patch.object(runner, "ctest", return_value="passed") as ctest, patch.object(runner, "served"):
@@ -206,6 +249,28 @@ def test_flash_next_profile_excludes_qwen4_gpu_tests(monkeypatch: pytest.MonkeyP
         ("gpu", ["-L", "gpu", "-E", "^(api|vision|encoder|qwen4_.*)_test$"]),
         ("edges", ["-R", "^(api|vision|encoder)_test$"]),
     ]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_served_only_reports_the_served_gates_separately(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fail: bool):
+    runner = parse_check(monkeypatch, tmp_path, "--served-only")
+    edge = run("B", {})
+    if fail:
+        edge.failures.append("server exited")
+    with (
+        patch.object(runner, "ctest") as native,
+        patch.object(runner, "step3", return_value=(check.Step("quick", "ABBA", "pass"), [])) as quick,
+        patch.object(runner, "served", return_value=edge) as serve,
+        patch.object(runner, "long_against_main", return_value="long pass"),
+    ):
+        runner.missing.clear()
+        assert runner.main() == int(fail)
+    native.assert_not_called()
+    quick.assert_called_once()
+    cases = [call.args[2][0] for call in serve.call_args_list]
+    assert cases == (["same-tokens"] if fail else ["same-tokens", "long", "long-two", "one-card"])
+    assert runner.verdict.startswith("served phases only: " + ("fail: same-tokens: server exited" if fail else "pass"))
+    assert runner.verdict in (runner.out / "summary.md").read_text()
 
 
 def test_qwen4_profile_passes_model_and_drafter_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
