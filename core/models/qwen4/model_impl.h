@@ -36,9 +36,9 @@ inline constexpr uint32_t kIdxXmxRows = 16, kIdxXmxSg = 4, kIdxXmxBlocks = 16 * 
 inline constexpr uint32_t kKvsAhead = 32;
 inline uint32_t kvs_row_claims(const Shape &s) { return s.idx_blocks() + 2 + kKvsAhead; }
 inline uint32_t kvs_max_miss(const Shape &s) { return STEP_MAX_ROWS * kvs_row_claims(s); }
-// Each combination of KV claim and head has its own range of list widths.
-inline uint32_t step_list_key(uint32_t width, bool kvs, bool head) {
-  return width + (kvs ? 0 : STEP_MAX_ROWS) + (head ? 0 : 2 * STEP_MAX_ROWS);
+// Each combination of KV claim, head and tiled DeltaNet dispatch has its own range of list widths.
+inline uint32_t step_list_key(uint32_t width, bool kvs, bool head, bool tiled_gdn = false) {
+  return width + (kvs ? 0 : STEP_MAX_ROWS) + (head ? 0 : 2 * STEP_MAX_ROWS) + (tiled_gdn ? 4 * STEP_MAX_ROWS : 0);
 }
 inline constexpr uint32_t kMvKsRows = 512;  // dense products of up to this many rows split K (matvec_ks)
 // The decode step's widths, each with its own lists: a step runs the smallest of at least its rows, and its products
