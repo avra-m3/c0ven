@@ -229,7 +229,8 @@ __kernel void p_gdn_conv_save(__global const float *m, __global float *state, ul
     st[((pp->pos0 + t) % Q_GDN_HIST) * nch + ch] = m[(ulong)t * nch + ch];
 }
 
-// L2 norm of the q and k heads of each row, in place. Groups (2 nkh, T), 128.
+// L2 norm of the q and k heads of each row, in place, in sub-groups of 32 as gdn_conv uses. Groups (2 nkh, T), 128.
+__attribute__((intel_reqd_sub_group_size(32)))
 __kernel void p_gdn_l2norm(__global float *u, uint nch, __global const PromptPlan *pp) {
   __local float red[64];
   uint t = get_group_id(1);

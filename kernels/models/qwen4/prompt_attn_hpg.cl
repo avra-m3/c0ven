@@ -1,7 +1,7 @@
 // Sparse prompt attention on Xe-HPG for Qwen4-35B-A3B.
 #include "prompt_attn_common.h"
 // Xe-HPG sparse prompt attention on the 8-lane XMX units, sharing p_attn_rows, p_attn_rows_merge and
-// p_idx_score_xmx via prompt_attn_rows.h. Work-group 256 work-items form 16 pairs of 8-lane sub-groups; each half of
+// p_idx_score_xmx via prompt_attn_common.h. Work-group 256 work-items form 16 pairs of 8-lane sub-groups; each half of
 // a pair processes alternating 16-cell tiles and merges once per row at the end via SLM.
 #define ATT_MAX_SLACK 8.0f
 

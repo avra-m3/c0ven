@@ -54,7 +54,7 @@ These figures are for Flash-Next. [How they were measured](docs/BENCHMARKS.md).
 - Contexts up to 1,048,576 tokens. Past the 262,144 the model was trained on, positions are scaled by YaRN.
 - Gives the cards back on request and takes them again in about 15 s, so llama-swap can run other models on them
   ([Sharing the cards](#sharing-the-cards-with-other-models)).
-- OpenAI and Anthropic APIs, with streaming.
+- OpenAI Chat Completions, OpenAI Responses and Anthropic Messages APIs, with streaming.
 - Output checked against llama.cpp's CPU backend: teacher-forced greedy tokens agree on 98% of positions
   (1,044 of 1,063) for the reference prompts of up to 512 tokens ([record](docs/measurements/MEASUREMENTS.md#2026-10-14-decode-expert-kernels)).
 
