@@ -201,6 +201,7 @@ reordered layout run 3.2-8.8 times faster than in the file's layout
 | `p_idx_score` | read each pooled key once for eight rows; every score bit-identical | 4,352 rows at position 239,360: 49.0-52.7 → 20.7 ms a layer; at 20,000: 7.1 → 6.1 ms | long-128k first token 2.5-2.9% sooner | <a id="2026-10-17-idx-score-rows"></a>[2026-10-17](#2026-10-17-idx-score-rows) |
 | `p_hc_combine_norm` | write partial sums into the other card directly, in 64-byte stores | 243-246 → 136-139 ms | 2,353.5 → 2,427 tokens/s | [2026-10-15](#2026-10-15-prompt-exchange-stores) |
 | hyper-connections | each card computes half the rows and sends the other card its half; only from 2,048 rows | 4,352 rows: 0.85 → 0.43 ms, plus 0.61 ms to send | s4352 first token 1,663 → 1,559 ms; long-128k 53,800 → 51,110 ms | [2026-10-17](#2026-10-17-hc-split) |
+| `p_attn_xmx`, Qwen4-35B-A3B | the queries in local memory and the loops over the output unrolled, so nothing spills (2,048 bytes did); a tile of 16 consecutive positions reads its V with one VNNI 2D block read; same bits | one layer, card 0 of two: 4,095 rows from position 0 5.34 → 3.27 ms, 4,352 rows at position 239,360 19.2 → 9.82 ms | a 4,095-row chunk 730.8 → 696.9 ms; long-256k first token 67.85 (67.67-68.41) → 63.92 (63.85-63.93) s, 3,760 → 3,992 tokens/s, two ABBA rounds | <a id="2026-12-13-qwen4-prompt-attention-spill"></a>[2026-12-13](#2026-12-13-qwen4-prompt-attention-spill) |
 
 ### The kernel tests' random blocks
 
