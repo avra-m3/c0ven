@@ -105,26 +105,25 @@ A change that adds or changes a kernel:
 
 ## Checking a change
 
-Use two clean checkouts. A stays at the exact main commit under test. B is the PR as it would land on A; record
-main, the PR head and the tested commit. Build each in its own `build/` with the same image ID and build options.
-Keep the image ID, commit and a SHA-256 manifest of the engine libraries and AOT kernel files from each build.
-Before reusing A, check its HEAD, clean sources and the file names and hashes against that build's manifest.
-A missing file, extra file, changed hash or unverifiable build calls for a fresh build before timing. Neither
-checkout changes commit or rebuilds between legs.
+Check a change with two clean checkouts: A at the main commit under test, and B at the PR as it would land on A
+(record main, the PR head and the tested commit). Build each in its own `build/` using the same image ID and build
+options, and save a SHA-256 manifest of the engine libraries and AOT kernels. Before reusing A, verify its `HEAD`,
+clean working tree, image ID and manifest; rebuild if any file is missing, extra or changed. Neither checkout changes
+commit or rebuilds between legs.
 
-Before taking the cards, list the required test levels, tests the PR adds or names, served cases and modes.
-Give the dependency reason for each omission. Check claims the named tests do not cover. For a Qwen4 change,
-include the shared kernels it affects on Flash-Next; a Qwen4-only change does not need a second model's full suite.
-Finish builds and host tests (including `ngram_test`) before card work. Run the plan from one foreground script:
-log each phase's UTC start and end, exit status and artifact path. Keep the shared card lock and memory guards
-for every GPU phase. Both arms run serially on the same cards, including one-card comparisons.
+Finish builds and host tests (including `ngram_test`) before taking the cards. List the required test levels, tests
+the PR adds or names, and served cases upfront, with a dependency reason for anything omitted. Check claims the named
+tests do not cover. A Qwen4 change checks shared kernels it touches on Flash-Next, without running the second model's
+full suite. Run the GPU phases serially from one foreground script under the card lock and memory guards, and log
+each phase's UTC start and end, exit status and artifact path. Both arms run serially on the same cards, including
+one-card runs.
 
-Run each gate once. Stop on a guard fault or unexplained failure. To classify a failure as pre-existing,
-reproduce the failing case on A with the same fixture, error and tolerance. Keep the failure and any skips in
-the verdict. Independent served checks can then run directly; they do not close a failed or missing native gate.
+Run each gate once and stop on a guard fault or unexplained failure. A failure is pre-existing only if A reproduces
+the same case, error and tolerance; keep it and any skips in the verdict. Served checks can still run on their own,
+but they do not clear a failed or missing native gate.
 
-[`tools/check.py`](../tools/check.py) runs the native and served checks from B. It stops at the first failure.
-Each served run starts a fresh server and sends greedy requests through `/v1/chat/completions`.
+[`tools/check.py`](../tools/check.py) runs the native and served checks from B against A, and stops at the first
+failure. Each served run starts a fresh server and sends greedy requests to `/v1/chat/completions`.
 
 ```bash
 python3 tools/check.py --a <main checkout> --model <first shard> --out <dir> [--claim decode|prompt|near-full] [--rounding]
@@ -140,15 +139,14 @@ Repeat `--engine-arg=FLAG` to pass engine flags to both servers, for example `--
 `--engine-arg=--draft-dir=<dir>`. The CTest directories and the served drafter are independent. Leave out
 `--baselines` to run a fresh A arm and neither read nor write stored runs.
 
-Use `--served-only` if the native GPU tests and native edge CTests have separate results. It runs the quick
-round, any requested claim or paired KL comparison, and the served edges, without either set of CTests. Use a
-new `--out` directory and report this partial verdict alongside the native results. `--no-served` runs only step 2;
-it does not cover the step 5 CTests.
+Use `--served-only` when the native GPU and edge CTests already have results. It skips both CTest sets and runs only
+the quick round, any claim or `--rounding` check, and the served edges. Write to a fresh `--out` directory and report
+this partial verdict alongside the native results. `--no-served` runs step 2 only, not the step 5 CTests.
 
 | Step | What runs | Stops the change when |
 | --- | --- | --- |
 | 2. GPU tests | `ctest -L gpu` without `api_test`, `vision_test` and `encoder_test` | any fails |
-| 3. Quick round | one ABBA round, deployed: short, four, mixed, and a second when every B run of a scenario is slower than every A run. With a matching [stored screen](#reusing-mains-screens), up to two B runs instead, except for a decode claim, which needs the fresh round | a B run fails; B1 is slower than A1 by more than twice the scenario's spread (short 1.5%, four 10%, mixed 4%); or every B run of a scenario is slower than every A run after two rounds |
+| 3. Quick round | one ABBA round, deployed: short, four, mixed, and a second when every B run of a scenario is slower than every A run. With a matching [stored screen](#reusing-mains-screens), up to two B runs instead (decode claims still run fresh ABBA) | a B run fails; B1 is slower than A1 by more than twice the scenario's spread (short 1.5%, four 10%, mixed 4%); or every B run of a scenario is slower than every A run after two rounds |
 | 4. Claim | `--claim decode`: a second round of the quick round's scenarios, and a third if some scenario's arms overlap. `prompt`: one round of long at one slot, judged on the first token. `near-full`: one round of long-two. `--rounding` adds `kl_test --ab` between both arms' dumps | no scenario is faster, or one is slower |
 | 5. Edges | `api_test`, `vision_test`, `encoder_test`; then same-tokens, long, long-two, one-card on B. Long also runs on main, or is compared with main's stored run. Step 4's long runs stand for step 5's | any fails; long's first token is over 1% later than main's |
 
@@ -160,20 +158,18 @@ its decode rate moves too much between runs for one main run to judge it.
 
 ### Reusing main's screens
 
-Reuse successful A samples only with the same main commit, image ID, harness, model and drafter files, prompt
-bodies and order, output budgets, flags and card topology. For `tools/check.py`, put the inputs its key does not
-cover in `--baseline-key`, including the image ID, model and drafter hashes, and topology.
+Reuse passing A samples only when the main commit, image ID, harness, model and drafter files, prompt bodies and
+order, output budgets, flags and card topology all match. In `tools/check.py`, pass anything its key does not cover
+(image ID, model and drafter hashes, topology) through `--baseline-key`.
 
-`--baselines DIR` keeps those samples in `DIR/<main commit>.json` with the idle host state for each run
-([ADR-0058](adr/0058-main-runs-are-stored-fresh-abba-decides.md)). Compare the current state with the original
-sample: within 6 GiB of `MemAvailable`, 2 GiB of swap in use and 1 GiB of each card's free memory (`--vram-cmd`).
-The governor must match and less than a quarter of the CPU must be busy at both readings. Take fresh A samples
-when the inputs differ or either fingerprint is missing or outside those limits.
+`--baselines DIR` stores passing A runs in `DIR/<main commit>.json` with each run's idle host state
+([ADR-0058](adr/0058-main-runs-are-stored-fresh-abba-decides.md)). Reuse requires both readings to be under 25% CPU
+busy, the same CPU governor, and the current host within 6 GiB of `MemAvailable`, 2 GiB of swap and 1 GiB of each
+card's free memory (`--vram-cmd`). Take fresh A samples if inputs differ or either state is missing or out of range.
 
-In the quick round, two B runs inside the stored range, or past it by no more than the scenario's spread, pass
-the screen. Two slower runs lead to fresh ABBA rounds. A single B run outside the relative time or swap limits
-against all stored samples starts those rounds immediately. A server error or memory guard fault still stops
-the check. Only fresh rounds decide a timing regression or a claim.
+In the quick round, two B runs inside the stored range, or past it by no more than the scenario's spread, pass. Two
+slower runs, or a single B run outside the time or swap limits against every stored sample, start fresh ABBA rounds.
+Server errors and memory guard faults still fail immediately. Only fresh rounds decide a regression or a claim.
 
 ### Judging served times
 
@@ -221,31 +217,30 @@ token and decode rate), for the change's record and its pull request. The host t
 
 ### Qwen4 throughput ladder
 
-For a Qwen4 PR with performance implications, screen one request at a time, one slot at 262,144 context, with
-reserved huge pages and checkpoints off. Use both the default drafter (verify which one loaded) and `--no-draft`.
-Keep a provider or workload named by the PR as its own comparison. In each fresh process, warm up with a distinct
-untimed request, then run `doc-4k-qa` and `doc-32k` in that order from A's `reference/prompts.jsonl`, 512 output
-tokens each. Add `check/long-255k.json`, 256 out, in a separate warmed process if the diff affects prompt attention,
-the indexer, KV storage or memory sizing, or if the PR names near-full context. This selection is for the throughput
-ladder; a required long-context correctness or served edge still runs.
+For a Qwen4 PR that may affect performance, screen one request at a time on one slot at 262,144 context, with
+reserved huge pages and checkpoints off. Run both the default drafter (check which loaded) and `--no-draft`, and keep
+any provider or workload the PR names as a separate comparison. In each fresh process, run a distinct untimed
+warm-up, then `doc-4k-qa` and `doc-32k` in order from A's `reference/prompts.jsonl` (512 output tokens each). Add
+`check/long-255k.json` (256 out) in its own warmed process if the diff touches prompt attention, the indexer, KV
+storage or memory sizing, or names near-full context. Required long-context correctness or served edges still run.
 
-Keep actual prompt and output counts, finish, output hash, time to first token, decode rate and draft counters.
-Exclude failed runs, cached prompts and unusable timings; fewer than 64 output tokens do not establish a decode rate.
-Keep natural-stop lengths separate when they affect speed. Never shorten the output budget to fit another run.
+Record actual prompt and output counts, finish reason, output hash, time to first token, decode rate and draft
+counters. Drop failed runs, cached prompts and unusable timings (fewer than 64 output tokens do not establish a
+decode rate). Keep natural-stop lengths separate when they affect speed, and never shorten the output budget.
 
-For each metric, mode and context, compare the means of at least three usable processes per arm.
-[Stored A samples](#reusing-mains-screens) can screen the row. With `m` the A mean and `s` its sample standard
-deviation, the relative timing band is `max(0.01, 2*s/m, (max(A)-min(A))/m)`. Report the samples, mean, SD,
-median and range. A mean delta within the band needs no timing follow-up unless the PR claims a gain.
+Compare the means of at least three usable processes per arm for each metric, mode and context;
+[stored A samples](#reusing-mains-screens) may be used to screen. With A mean `m` and sample SD `s`, the relative
+timing band is `max(0.01, 2*s/m, (max(A)-min(A))/m)`. Report samples, mean, SD, median and range. A mean delta inside
+the band needs no timing follow-up unless the PR claims a gain.
 
-For a claim or a delta outside the band, run fresh A, B, B, A on the affected modes and cases, one new warmed
-process per leg, with the same inputs and ten seconds between legs. Neither screen contributes a leg. Use the
-[one-round separation rule](#judging-served-times); if it does not separate the arms, run a second round.
-Judge the pooled samples by their medians and ranges: the median delta must exceed the band and every sample
-of one arm must beat every sample of the other. Otherwise report within noise or inconclusive. Published
-measurement rows follow [their own run count](measurements/MEASUREMENTS.md#how-the-numbers-were-taken).
+For a claimed gain or a delta outside the band, run fresh ABBA on the affected modes and cases: one new warmed
+process per leg, same inputs, ten seconds between legs, without reusing screen runs. Apply the
+[one-round separation rule](#judging-served-times), and run a second round if the arms do not separate. A difference
+holds only when the pooled median delta exceeds the band and every sample of one arm beats every sample of the other;
+otherwise report within noise or inconclusive. Published rows keep
+[their own run count](measurements/MEASUREMENTS.md#how-the-numbers-were-taken).
 
-The timing screen does not replace [ADR-0016](adr/0016-how-a-change-is-judged.md)'s comparison for a kernel
-or decode-loop change. Record accepted tokens and whole decode wall time per window for each prompt in fresh
-ABBA, including undrafted windows. Use the determinism switches for token comparisons. Any loss of accepted
-tokens per window with those switches rejects the change, even if the output matches and tokens/s improves.
+This screen does not replace [ADR-0016](adr/0016-how-a-change-is-judged.md) for kernel or decode-loop changes. In
+fresh ABBA, record accepted tokens and whole decode wall time per window (including undrafted windows) for each
+prompt, with the determinism switches set for token comparisons. Any drop in accepted tokens per window under those
+switches rejects the change, even if output matches and tokens/s improves.
