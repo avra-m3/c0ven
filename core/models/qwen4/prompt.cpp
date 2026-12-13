@@ -540,10 +540,12 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     gemm(true, Ly.hc_up[i], shape_.hc_dim(), shape_.hc_lr, P.lrb + (size_t)r0 * shape_.hc_lr, shape_.hc_lr,
          P.a + (size_t)r0 * shape_.hc_dim(), shape_.hc_dim(), true, 0, one, nullptr, 4, 2, nullptr, 4, nown, rows);
     const bool send = r1 - r0 < T;
-    L.launch(q4("p_hc_mix"), {P.R, P.rr, Ly.hc_norm[i], P.a, pp, P.x16, P.xb, r0, r1, send ? peer->x16 : nullptr,
-                              send ? peer->xb : nullptr},
+    L.launch(q4("p_hc_mix"), {P.R, P.rr, Ly.hc_norm[i], P.a, pp, P.x16, P.xb, r0, r1, send ? peer->x16 : nullptr},
              shape_.embd / 256, rows, 1, 64, 1, 1, send ? (*pevents_)[pev(kMix, block, c)] : nullptr);
-    if (send) L.wait({(*pevents_)[pev(kMix, block, 1 - c)]});
+    if (send) {
+      L.wait({(*pevents_)[pev(kMix, block, 1 - c)]});
+      L.launch(q4("p_f16_to_bf16"), {P.x16, pp, P.xb, peer_r0, peer_r1}, shape_.embd / 512, peer_r1 - peer_r0, 1, 64);
+    }
   };
 
   L.launch(q4("p_hc_init"), {pembed_, pp, P.R}, shape_.hc_dim() / 64, T, 1, 64);
