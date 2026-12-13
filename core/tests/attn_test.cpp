@@ -35,7 +35,8 @@ int main() {
   };
   for (Case cs : {Case{0, false, 2}, Case{1500, false, 2}, Case{2100, false, 2}, Case{4000, false, 2},
                   Case{20000, false, 2}, Case{1000, true, 2}, Case{20000, true, 2}, Case{2100, false, 1},
-                  Case{20000, true, 1}, Case{2100, false, 1, 16u}, Case{0, false, 2, 16u}}) {
+                  Case{20000, true, 1}, Case{2100, false, 1, 16u}, Case{0, false, 2, 16u},
+                  Case{1000, true, 2, 16u}}) {
     const uint32_t pos0 = cs.pos0, ctx = pos0 + n;
     const uint32_t gqa = cs.heads / Q_ATT_KV, slots = ((gqa + 7) / 8) * 8;
     const uint32_t nq = cs.heads / cs.cards, nkv = Q_ATT_KV / cs.cards, hp = nkv * slots;
