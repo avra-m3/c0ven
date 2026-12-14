@@ -120,9 +120,12 @@ int main() {
     auto *o16 = static_cast<uint16_t *>(rt.alloc_host((size_t)n * nq * Q_ATT_D * 2));
     std::fill(o16, o16 + (size_t)n * nq * Q_ATT_D, 0x7e00);
     L.synchronize();
-    const uint32_t rows = 16 / (hp / 8);  // 16 sub-groups a work-group, as prompt.cpp launches it
+    // Both models launch 16 sub-groups a work-group (Qwen4's Q_ATT_XMX_SG, qwen4exp's kAttXmxSubGroups). Qwen4's
+    // kernel requires its size, so the launch fails if the two part.
+    constexpr uint32_t sub_groups = 16;
+    const uint32_t rows = sub_groups / (hp / 8);
     L.launch(lib.get(card, module, "p_attn_xmx"), {dqt, dQ, dkh, dvh, nq, hp, nkv, dcells, dn, pp, o16}, 1,
-             (n + rows - 1) / rows, 1, 16 * 16);
+             (n + rows - 1) / rows, 1, 16 * sub_groups);
     L.synchronize();
     double maxerr = 0, maxref = 0;
     for (size_t i = 0; i < ref.size(); i++) {
