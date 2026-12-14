@@ -35,7 +35,8 @@ int main() {
   };
   for (Case cs : {Case{0, false, 2}, Case{1500, false, 2}, Case{2100, false, 2}, Case{4000, false, 2},
                   Case{20000, false, 2}, Case{1000, true, 2}, Case{20000, true, 2}, Case{2100, false, 1},
-                  Case{20000, true, 1}, Case{2100, false, 1, 16u}, Case{0, false, 2, 16u}}) {
+                  Case{20000, true, 1}, Case{2100, false, 1, 16u}, Case{0, false, 2, 16u},
+                  Case{1000, true, 2, 16u}}) {
     const uint32_t pos0 = cs.pos0, ctx = pos0 + n;
     const uint32_t gqa = cs.heads / Q_ATT_KV, slots = ((gqa + 7) / 8) * 8;
     const uint32_t nq = cs.heads / cs.cards, nkv = Q_ATT_KV / cs.cards, hp = nkv * slots;
@@ -119,9 +120,12 @@ int main() {
     auto *o16 = static_cast<uint16_t *>(rt.alloc_host((size_t)n * nq * Q_ATT_D * 2));
     std::fill(o16, o16 + (size_t)n * nq * Q_ATT_D, 0x7e00);
     L.synchronize();
-    const uint32_t rows = 16 / (hp / 8);  // 16 sub-groups a work-group, as prompt.cpp launches it
+    // Both models launch 16 sub-groups a work-group (Qwen4's Q_ATT_XMX_SG, qwen4exp's kAttXmxSubGroups). Qwen4's
+    // kernel requires its size, so the launch fails if the two part.
+    constexpr uint32_t sub_groups = 16;
+    const uint32_t rows = sub_groups / (hp / 8);
     L.launch(lib.get(card, module, "p_attn_xmx"), {dqt, dQ, dkh, dvh, nq, hp, nkv, dcells, dn, pp, o16}, 1,
-             (n + rows - 1) / rows, 1, 16 * 16);
+             (n + rows - 1) / rows, 1, 16 * sub_groups);
     L.synchronize();
     double maxerr = 0, maxref = 0;
     for (size_t i = 0; i < ref.size(); i++) {
