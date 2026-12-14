@@ -133,6 +133,8 @@ Repeat `--engine-arg=FLAG` to pass engine flags to both servers, for example `--
 With `--rounding`, both arms decode the KL set one token at a time. For `--claim prompt` the check also compares
 a second pair of dumps with `prompt=512`. Each arm reads the first 511 tokens of each segment on the prompt path
 and scores the rest from position 511 (zero-based). The two comparisons have separate rows in `summary.md`.
+The IQ3_S threshold applies to the full set. A prompt suffix dump must have finite scores. `kl_test --ab`
+requires matching positions in each segment and reports the paired change on that suffix.
 
 A run fails when its server exits or logs an error, a request ends with an error or without a finish, no token comes
 for 60 s while a request is open, a scenario takes over twice its A run's time, the host swaps out over 1 GiB more
