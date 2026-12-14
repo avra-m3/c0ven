@@ -25,6 +25,7 @@ int main() {
   std::mt19937 rng(7);
   std::normal_distribution<float> normal(0.0f, 0.05f);
   constexpr uint16_t guard = 0x7e01;
+  constexpr uint8_t poison = 0xff;
   int cases = 0;
   struct Case {
     uint32_t pos0, n;
@@ -69,8 +70,6 @@ int main() {
           }
       }
       void *dkc = rt.alloc_device(card, cache_bytes), *dvc = rt.alloc_device(card, cache_bytes);
-      L.copy(dkc, kc.data(), cache_bytes);
-      L.copy(dvc, vc.data(), cache_bytes);
       auto *hk = static_cast<uint8_t *>(rt.alloc_host(cache_bytes));
       auto *hv = static_cast<uint8_t *>(rt.alloc_host(cache_bytes));
       std::memcpy(hk, kc.data(), cache_bytes);
@@ -79,9 +78,17 @@ int main() {
       *pp = {cs.n, cs.pos0, slot, 0};
       const size_t out = (size_t)(end + 2 * KV_PAGE_CELLS) * nkv * Q_ATT_D;
       auto *kh = static_cast<uint16_t *>(rt.alloc_host(out * 2)), *vh = static_cast<uint16_t *>(rt.alloc_host(out * 2));
-      L.synchronize();
-      for (const char *module : {"qwen4_35b_prompt", "qwen4exp_prompt", "qwen4exp_prompt_e256"})
-        for (bool streamed : {false, true})
+      for (bool streamed : {false, true}) {
+        if (streamed) {
+          // Only the host owns the full prefix. A device read must see a NaN scale, not a second valid copy.
+          L.fill(dkc, &poison, sizeof(poison), cache_bytes);
+          L.fill(dvc, &poison, sizeof(poison), cache_bytes);
+        } else {
+          L.copy(dkc, kc.data(), cache_bytes);
+          L.copy(dvc, vc.data(), cache_bytes);
+        }
+        L.synchronize();
+        for (const char *module : {"qwen4_35b_prompt", "qwen4exp_prompt", "qwen4exp_prompt_e256"})
           // The engine launches 4,096 groups; 3 makes each group take many rows or pages.
           for (uint32_t groups : {4096u, 3u}) {
             const char *path = streamed ? "streamed" : "card memory";
@@ -107,6 +114,7 @@ int main() {
             }
             cases++;
           }
+      }
       for (void *p : {dkc, dvc}) rt.free(p);
       for (void *p : {(void *)hk, (void *)hv, (void *)pp, (void *)kh, (void *)vh}) rt.free(p);
     }
