@@ -21,6 +21,7 @@ int main() {
   if (test::gpus() == 0) return test::no_gpu();
   ze::Runtime rt;
   ze::Library lib(rt);
+  static_assert(Q_ATT_XMX_SG == 16, "attn_test launches 16 sub-groups for both models");
   const uint32_t card = 0, n = 41;  // One row in Flash-Next's last work-group with either card count.
   ze::List L(rt, card, ze::List::immediate);
   std::mt19937 rng(5);
@@ -119,10 +120,9 @@ int main() {
     auto *o16 = static_cast<uint16_t *>(rt.alloc_host((size_t)n * nq * Q_ATT_D * 2));
     std::fill(o16, o16 + (size_t)n * nq * Q_ATT_D, 0x7e00);
     L.synchronize();
-    const uint32_t subgroups = cs.heads == Q_ATT_H ? Q_ATT_XMX_SG : 16u;
-    const uint32_t rows = subgroups / (hp / 8);
+    const uint32_t rows = 16 / (hp / 8);  // 16 sub-groups a work-group, as prompt.cpp launches it
     L.launch(lib.get(card, module, "p_attn_xmx"), {dqt, dQ, dkh, dvh, nq, hp, nkv, dcells, dn, pp, o16}, 1,
-             (n + rows - 1) / rows, 1, 16 * subgroups);
+             (n + rows - 1) / rows, 1, 16 * 16);
     L.synchronize();
     double maxerr = 0, maxref = 0;
     for (size_t i = 0; i < ref.size(); i++) {
