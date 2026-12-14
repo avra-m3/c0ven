@@ -21,7 +21,7 @@ int main() {
   if (test::gpus() == 0) return test::no_gpu();
   ze::Runtime rt;
   ze::Library lib(rt);
-  static_assert(Q_ATT_XMX_SG == 16, "attn_test launches 16 sub-groups for both models");
+  static_assert(Q_ATT_XMX_SG % (Q_ATT_KV * Q_ATT_SLOTS / 8) == 0, "a group must cover whole Flash-Next rows");
   const uint32_t card = 0, n = 41;  // One row in Flash-Next's last work-group with either card count.
   ze::List L(rt, card, ze::List::immediate);
   std::mt19937 rng(5);
@@ -118,16 +118,18 @@ int main() {
          *dQ = dev(Q.data(), Q.size() * 4), *dcells = dev(cells.data(), cells.size() * 4), *dn = dev(ncells.data(), n * 4);
     auto *pp = static_cast<PromptPlan *>(rt.alloc_host(sizeof(PromptPlan)));
     *pp = {n, pos0, 0, 0};
-    auto *o16 = static_cast<uint16_t *>(rt.alloc_host((size_t)n * nq * Q_ATT_D * 2));
-    std::fill(o16, o16 + (size_t)n * nq * Q_ATT_D, 0x7e00);
+    // Flash-Next's last eight-head tile has four padded slots. No padded head may write past the last row.
+    constexpr size_t guard = 4 * Q_ATT_D;
+    auto *o16 = static_cast<uint16_t *>(rt.alloc_host((ref.size() + guard) * sizeof(uint16_t)));
+    std::fill_n(o16, ref.size() + guard, 0x7e00);
     L.synchronize();
-    // Both models launch 16 sub-groups a work-group (Qwen4's Q_ATT_XMX_SG, qwen4exp's kAttXmxSubGroups). Qwen4's
-    // kernel requires its size, so the launch fails if the two part.
-    constexpr uint32_t sub_groups = 16;
+    const uint32_t sub_groups = cs.heads == 16u ? 16u : Q_ATT_XMX_SG;
     const uint32_t rows = sub_groups / (hp / 8);
     L.launch(lib.get(card, module, "p_attn_xmx"), {dqt, dQ, dkh, dvh, nq, hp, nkv, dcells, dn, pp, o16}, 1,
              (n + rows - 1) / rows, 1, 16 * sub_groups);
     L.synchronize();
+    for (size_t i = 0; i < guard; i++)
+      EXPECT(o16[ref.size() + i] == 0x7e00, "wrote past attention output at offset %zu", i);
     double maxerr = 0, maxref = 0;
     for (size_t i = 0; i < ref.size(); i++) {
       maxref = std::max(maxref, std::fabs(ref[i]));

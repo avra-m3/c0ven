@@ -108,6 +108,12 @@ static inline ushort f32_to_bf16(float f) {
 }
 
 #ifndef ENGINE_HPG
+// SIMD16 attention tiles (attn_test). Element j in lane i is p[16*j + i].
+static inline ushort4 sg_read_us4(__global const ushort *p) { return intel_sub_group_block_read_us4(p); }
+static inline ushort8 sg_read_local_us8(__local const ushort *p) { return intel_sub_group_block_read_us8(p); }
+static inline void sg_write_local_us8(__local ushort *p, ushort8 v) { intel_sub_group_block_write_us8(p, v); }
+static inline float8 sg_xor_f8(float8 x, uint mask) { return intel_sub_group_shuffle_xor(x, mask); }
+
 // 2D block reads of a 16-bit matrix: rows `pitch` bytes apart (a multiple of 64; base 64-byte aligned), `width` bytes
 // and `height` rows in bounds, 0 outside. sg_load_rows32 (the A operand of four dpas calls): rows y0..y0+31, lane i
 // column x0 + i, dst[r] = M[y0 + r][x0 + i].
@@ -147,6 +153,18 @@ static inline int8 sg_load_16b_vnni(__global const void *base, uint width_b, uin
   uint d[8];
   intel_sub_group_2d_block_read_transform_16b_16r16x1c((__global void *)base, width_b, rows, pitch_b, (int2)(x, y), d);
   return as_int8(vload8(0, d));
+}
+
+// Two adjacent B tiles, columns x + i and x + i + 16 for lane i, eight pairs per column.
+static inline void sg_load_16b_vnni_x2(__global const ushort *base, uint width_b, uint rows, uint pitch_b,
+                                       int x, int y, uint dst[16]) {
+  intel_sub_group_2d_block_read_transform_16b_16r16x2c((__global void *)base, width_b, rows, pitch_b, (int2)(x, y), dst);
+}
+
+// Four rows of the same two columns, first column followed by the second.
+static inline void sg_load_16b_4x32(__global const ushort *base, uint width_b, uint rows, uint pitch_b,
+                                    int x, int y, ushort dst[8]) {
+  intel_sub_group_2d_block_read_16b_4r16x2c((__global void *)base, width_b, rows, pitch_b, (int2)(x, y), dst);
 }
 
 // B from its transpose: lane i gets 16 elements of row y + i. x must be even.
