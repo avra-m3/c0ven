@@ -14,6 +14,7 @@
 // Row arithmetic and positions for packed prompt runs.
 #include "math.h"
 
+#include "qwen-family/kv16.h"
 #include "qwen-family/rotary.h"
 
 // The table's entry for chunk row t.
@@ -550,67 +551,13 @@ IDX_SG __kernel void p_idx_merge(__global const uint *c0, __global const uint *c
   if (lid == 0) ncells[t] = Q_IDX_TOPK + tail;
 }
 
-// The 8-bit K and V of every cached position (up to the run's end) as fp16, for p_attn_xmx (prompt_attn.cl): kh and
-// vh hold [position][nkv][256], each found through the page table pt. Not for a short run, which attends from the
-// 8-bit cache (p_attn_rows). Groups (1, any), 64. One sub-group converts a head row of K or V: lane n converts values
-// 16 j + n (j < 16), so the row's 512 bytes go out as two block writes (a work-item writing its block's 32 values
-// one by one wrote 2 bytes a lane at a 64-byte stride). Sub-group s of group y takes rows 4 y + s, then
-// every (4 groups)-th: the K rows, then the V rows, of each position.
+// Long runs attend to the whole prefix in fp16, kh and vh indexed by [position][nkv][256].
+// Short runs read the paged Q8_0 cache directly. Groups (1, any), 64 work-items.
 REQD_SG __kernel void p_kv16(__global const uchar *kc, __global const uchar *vc, __global const uint *pt, uint npp,
                              uint nkv, __global const PromptPlan *pp, __global half *kh, __global half *vh,
                              __global const uchar *hk, __global const uchar *hv) {
-  const uint end = pp->pos0 + pp->n;
-  __local uint4 buf[2 * KV_PAGE_CELLS * Q_ATT_KV * KV_HEAD_BYTES / 16];  // the streamed path's page, K then V
-  if (pp->n <= PROMPT_SHORT_RUN) return;
-  if (hk) {
-    // Streamed: the prefix is read from the host copy a page at a time, the group's lanes reading 16-byte words
-    // into local memory and converting from there. A lane reading its block's bytes one by one made each byte a
-    // PCIe transaction: 0.6 GB/s, a 255k prompt 150 to 227 s. The page's head rows are then converted as below.
-    const uint lid = get_local_id(0), W = get_local_size(0), words = KV_PAGE_CELLS * nkv * KV_HEAD_BYTES / 16;
-    const uint gid = get_group_id(0) * get_num_groups(1) + get_group_id(1), ng = get_num_groups(0) * get_num_groups(1);
-    const uint lane = get_sub_group_local_id(), rows = KV_PAGE_CELLS * nkv;
-    for (uint pi = gid; pi * KV_PAGE_CELLS < end; pi += ng) {
-      const uint pos = pi * KV_PAGE_CELLS, page = kv_page(pt, npp, pp->slot, pos);
-      __global const uint4 *sk = (__global const uint4 *)hk + (ulong)page * words;
-      __global const uint4 *sv = (__global const uint4 *)hv + (ulong)page * words;
-      for (uint i = lid; i < words; i += W) buf[i] = sk[i], buf[words + i] = sv[i];
-      barrier(CLK_LOCAL_MEM_FENCE);
-      for (uint r = get_sub_group_id(); r < 2 * rows; r += get_num_sub_groups()) {
-        const bool is_v = r >= rows;
-        const uint c = (is_v ? r - rows : r) / nkv, h = (is_v ? r - rows : r) % nkv;
-        if (pos + c >= end) continue;
-        __local const uchar *row = (__local const uchar *)(buf + (is_v ? words : 0)) + (c * nkv + h) * KV_HEAD_BYTES;
-        ushort o[16];
-        __attribute__((opencl_unroll_hint)) for (uint j = 0; j < 16; j++) {
-          __local const uchar *blk = row + (j / 2) * Q8_BLOCK;
-          const float d = vload_half(0, (__local const half *)blk);
-          o[j] = as_ushort(convert_half(d * (float)((__local const char *)blk)[2 + 16 * (j % 2) + lane]));
-        }
-        __global ushort *out = (__global ushort *)(is_v ? vh : kh) + ((ulong)(pos + c) * nkv + h) * Q_ATT_D;
-        intel_sub_group_block_write_us8(out, vload8(0, o));
-        intel_sub_group_block_write_us8(out + 128, vload8(1, o));
-      }
-      barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    return;
-  }
-  const uint lane = get_sub_group_local_id(), S = get_num_sub_groups(), rows = 2 * nkv;
-  for (uint i = get_group_id(1) * S + get_sub_group_id(); i < end * rows; i += get_num_groups(1) * S) {
-    const uint pos = i / rows, r = i % rows;
-    const bool is_v = r >= nkv;
-    const uint h = is_v ? r - nkv : r;
-    __global const uchar *row =
-        (is_v ? vc : kc) + (kv_cell(kv_page(pt, npp, pp->slot, pos), pos) * nkv + h) * KV_HEAD_BYTES;
-    ushort o[16];
-    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < 16; j++) {
-      __global const uchar *blk = row + (j / 2) * Q8_BLOCK;
-      const float d = vload_half(0, (__global const half *)blk);
-      o[j] = as_ushort(convert_half(d * (float)((__global const char *)blk)[2 + 16 * (j % 2) + lane]));
-    }
-    __global ushort *out = (__global ushort *)(is_v ? vh : kh) + ((ulong)pos * nkv + h) * Q_ATT_D;
-    intel_sub_group_block_write_us8(out, vload8(0, o));
-    intel_sub_group_block_write_us8(out + 128, vload8(1, o));
-  }
+  __local uint4 buf[2 * KV_PAGE_CELLS * Q_ATT_KV * KV_HEAD_BYTES / 16];
+  qwen_kv16(kc, vc, pt, npp, nkv, pp, kh, vh, hk, hv, buf);
 }
 // The MoE block
 
