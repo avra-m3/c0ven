@@ -130,6 +130,10 @@ Repeat `--engine-arg=FLAG` to pass engine flags to both servers, for example `--
 | 4. Claim | `--claim decode`: a second round of the quick round's scenarios, and a third if some scenario's arms overlap. `prompt`: one round of long at one slot, judged on the first token. `near-full`: one round of long-two. `--rounding` adds `kl_test --ab` between both arms' dumps | no scenario is faster, or one is slower |
 | 5. Edges | `api_test`, `vision_test`, `encoder_test`; then same-tokens, long, long-two, one-card on B. Long also runs on main, or is compared with main's stored run. Step 4's long runs stand for step 5's | any fails; long's first token is over 1% later than main's |
 
+With `--rounding`, both arms decode the KL set one token at a time. For `--claim prompt` the check also compares
+a second pair of dumps with `prompt=512`. Each arm reads the first 511 tokens of each segment on the prompt path
+and scores the rest from position 511 (zero-based). The two comparisons have separate rows in `summary.md`.
+
 A run fails when its server exits or logs an error, a request ends with an error or without a finish, no token comes
 for 60 s while a request is open, a scenario takes over twice its A run's time, the host swaps out over 1 GiB more
 than the A run did, or `MemAvailable` falls under `--mem-floor` (22 GiB by default; the server is then stopped).

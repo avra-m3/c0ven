@@ -252,20 +252,63 @@ def test_engine_args_go_to_both_arms_and_separate_their_cache(monkeypatch: pytes
     assert spawn.call_args_list[1].kwargs["cwd"] == ROOT
 
 
-def test_qwen4_profile_runs_qwen4_kl_ab_with_rounding(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    runner = parse_check(monkeypatch, tmp_path, "--test-profile", "qwen4", "--rounding")
-    assert runner.args.rounding is True
-    results: list[check.subprocess.CompletedProcess[str]] = [
-        check.subprocess.CompletedProcess[str]([], 0),
-        check.subprocess.CompletedProcess[str]([], 0),
-        check.subprocess.CompletedProcess[str]([], 0, stdout="ab: 0.0\n", stderr=""),
-    ]
-    with patch.object(check.subprocess, "run", side_effect=results) as spawn:
-        step = runner.kl_ab()
-    assert step.verdict == "ab: 0.0"
-    assert [call.args[0][0] for call in spawn.call_args_list] == [
-        str(tmp_path / "build/core/tests/qwen4_kl_test"),
-        str(ROOT / "build/core/tests/qwen4_kl_test"),
-        str(ROOT / "build/core/tests/qwen4_kl_test"),
-    ]
-    assert spawn.call_args_list[0].args[0][2] == str(ROOT / "reference/qwen4-kl-base-bf16.bin")
+@pytest.mark.parametrize("profile", ["flash-next", "qwen4"])
+@pytest.mark.parametrize("claim", [(), ("--claim", "prompt")])
+def test_rounding_pairs_matching_kl_dumps(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, profile: str, claim: tuple[str, ...]
+):
+    monkeypatch.setenv("FLASH_REF_DIR", str(tmp_path))
+    runner = parse_check(monkeypatch, tmp_path, "--test-profile", profile, "--rounding", *claim)
+    runner.missing.clear()
+    runs = [run("A", {"long": 10.0}), run("B", {"long": 8.0})]
+    ok = check.subprocess.CompletedProcess[str]([], 0)
+    results = [ok, ok, check.subprocess.CompletedProcess[str]([], 0, stdout="decode result\n", stderr="")]
+    if claim:
+        results += [ok, ok, check.subprocess.CompletedProcess[str]([], 0, stdout="prompt result\n", stderr="")]
+    with (
+        patch.object(runner, "round", return_value=runs),
+        patch.object(check.subprocess, "run", side_effect=results) as spawn,
+    ):
+        steps = list(runner.step4([]))
+
+    pairs = [("kl", "0", "decode only", "decode result")]
+    if claim:
+        pairs.append(("kl-prompt-512", "512", "prompt=512", "prompt result"))
+    test = "qwen4_kl_test" if profile == "qwen4" else "kl_test"
+    model_var = "QWEN4_35B_GGUF" if profile == "qwen4" else "FLASH_MODEL"
+    base = ROOT / "reference/qwen4-kl-base-bf16.bin" if profile == "qwen4" else tmp_path / "kl-base-bf16.bin"
+    assert spawn.call_count == 3 * len(pairs)
+    for i, (prefix, prompt, mode, result) in enumerate(pairs):
+        a, b, ab = spawn.call_args_list[3 * i : 3 * i + 3]
+        dumps = [str(runner.out / f"{prefix}-{arm}.bin") for arm in "AB"]
+        for call, tree, dump in ((a, tmp_path, dumps[0]), (b, ROOT, dumps[1])):
+            assert call.args[0] == [
+                str(tree / "build/core/tests" / test),
+                "../reference/kl-set.jsonl",
+                str(base),
+                "2",
+                prompt,
+                dump,
+            ]
+            assert call.kwargs["env"][model_var] == str(ROOT / "model.gguf")
+            assert Path(call.kwargs["stdout"].name) == Path(dump).with_suffix(".log")
+        assert ab.args[0] == [str(ROOT / "build/core/tests" / test), "--ab", str(base), *dumps]
+        assert (runner.out / f"{prefix}-ab.log").read_text().strip() == result
+        step = steps[-len(pairs) + i]
+        assert mode in step.ran
+        assert step.verdict == result
+
+
+def test_prompt_kl_failure_keeps_decode_result(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path, "--claim", "prompt", "--rounding")
+    runner.missing.clear()
+    runs = [run("A", {"long": 10.0}), run("B", {"long": 8.0})]
+    ok = check.subprocess.CompletedProcess[str]([], 0, stdout="decode result\n", stderr="")
+    fail = check.subprocess.CompletedProcess[str]([], 1, stdout="", stderr="bad dump")
+    with (
+        patch.object(runner, "round", return_value=runs),
+        patch.object(check.subprocess, "run", side_effect=[ok] * 5 + [fail]),
+        pytest.raises(check.Stop, match=r"--ab prompt=512: rc 1 .*kl-prompt-512-ab.log"),
+    ):
+        runner.steps.extend(runner.step4([]))
+    assert runner.steps[-1].verdict == "decode result"
