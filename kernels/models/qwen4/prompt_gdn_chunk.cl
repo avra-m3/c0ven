@@ -158,6 +158,8 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
       if (48 <= t0 + 7) kk3 = dpas_tf32(aK, blk_read_t16x8(k_base, w_d, len, pitch_u, (int)dd, 48), kk3);
     }
   }
+  // Every subgroup must finish reading the last decay row before its owner overwrites it.
+  barrier(CLK_LOCAL_MEM_FENCE);
   #define WRITE_L(cp, acc)                                        \
     if (t0 < len && (cp) * 16 <= t0 + 7) {                        \
       const uint j = (cp) * 16 + lane;                            \

@@ -15,6 +15,12 @@
 
 using namespace engine;
 
+static double abs_error(double got, double want, const char *tensor, size_t i) {
+  const double error = std::abs(got - want);
+  EXPECT(std::isfinite(error), "%s[%zu]: got %g, expected %g", tensor, i, got, want);
+  return error;
+}
+
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
   ze::Runtime rt;
@@ -95,6 +101,7 @@ int main() {
           }
         }
       }
+      std::fill_n(gam, heads * max_chunks * 128, -1.0f);
       uint64_t wu_stride = rows;
       uint32_t nchunks = (max_n + 63) / 64;
       list.launch(k_prep, {u, nch, gb, keys, heads, runs, wu, wu_stride, kt, gam, max_chunks},
@@ -104,15 +111,36 @@ int main() {
       list.launch(k_intra, {u, nch, gb, wu, wu_stride, keys, heads, runs, raw, z, norm, o16},
                   heads, nchunks, PROMPT_MAX_RUNS, 128);
       list.synchronize();
-      double max_out = 0.0, max_state = 0.0;
-      for (uint32_t t = 0; t < rows; t++) {
-        if (!active[t]) continue;
-        for (uint32_t i = 0; i < heads * D; i++) {
-          size_t idx = (size_t)t * heads * D + i;
-          max_out = std::max(max_out, std::abs((double)ggml_fp16_to_fp32(o16[idx]) - out[idx]));
+      // The state update needs the product of decays strictly after each token in its own chunk.
+      uint32_t chunk = 0;
+      for (uint32_t r = 0; r < PROMPT_MAX_RUNS; r++) {
+        const auto &p = runs[r];
+        for (uint32_t at = 0; at < p.n; at += 64, chunk++) {
+          const uint32_t len = std::min(64u, p.n - at);
+          for (uint32_t h = 0; h < heads; h++) {
+            const float *suffix = gam + (h * max_chunks + chunk) * 128 + 64;
+            double product = 1;
+            for (uint32_t i = len; i-- > 0;) {
+              EXPECT(std::abs(suffix[i] - product) < 1e-5, "%s: chunk %u head %u suffix[%u]: %g vs %g",
+                     label, chunk, h, i, suffix[i], product);
+              product *= std::exp((double)gb[(p.row0 + at + i) * 2 * heads + h]);
+            }
+          }
         }
       }
-      for (size_t i = 0; i < ref.size(); i++) max_state = std::max(max_state, std::abs(state[i] - ref[i]));
+      double max_out = 0.0, max_state = 0.0;
+      for (uint32_t t = 0; t < rows; t++) {
+        if (!active[t]) {
+          for (uint32_t i = 0; i < heads * D; i++)
+            EXPECT(o16[t * heads * D + i] == 0x7e00, "%s: write to inactive row %u", label, t);
+          continue;
+        }
+        for (uint32_t i = 0; i < heads * D; i++) {
+          size_t idx = (size_t)t * heads * D + i;
+          max_out = std::max(max_out, abs_error(ggml_fp16_to_fp32(o16[idx]), out[idx], "o16", idx));
+        }
+      }
+      for (size_t i = 0; i < ref.size(); i++) max_state = std::max(max_state, abs_error(state[i], ref[i], "state", i));
       EXPECT(max_out < 5e-3 && max_state < 5e-3, "%s: max_o16=%.3e max_state=%.3e", label, max_out, max_state);
     };
 
@@ -131,7 +159,7 @@ int main() {
       rt.free(p);
   }
 
-  // 2. Full Qwen4-35B 1-card shape (T = 4095, nkh = 8, nvh = 16, D = 128) against p_gdn_recur + p_gdn_out.
+  // 2. Qwen4-35B per-card shape on two cards (T = 4095, nkh = 8, nvh = 16, D = 128) against p_gdn_recur + p_gdn_out.
   {
     constexpr uint32_t T = 4095, D = Q_GDN_D, nkh = 8, nvh = 16, nch = (2 * nkh + nvh) * D;
     constexpr uint32_t chunks = (T + 63) / 64;
@@ -200,8 +228,8 @@ int main() {
 
     double max_o16 = 0, max_S = 0;
     for (size_t i = 0; i < o16_ref.size(); i++)
-      max_o16 = std::max<double>(max_o16, std::abs(ggml_fp16_to_fp32(o16_wy[i]) - ggml_fp16_to_fp32(o16_ref[i])));
-    for (size_t i = 0; i < s_ref.size(); i++) max_S = std::max<double>(max_S, std::abs(s_wy[i] - s_ref[i]));
+      max_o16 = std::max(max_o16, abs_error(ggml_fp16_to_fp32(o16_wy[i]), ggml_fp16_to_fp32(o16_ref[i]), "o16", i));
+    for (size_t i = 0; i < s_ref.size(); i++) max_S = std::max(max_S, abs_error(s_wy[i], s_ref[i], "state", i));
     EXPECT(max_o16 < 5e-3 && max_S < 5e-3, "4095_vs_recur: max_o16=%.3e max_S=%.3e", max_o16, max_S);
 
     for (void *p : {(void *)runs, (void *)d_u, (void *)d_gb, (void *)d_wu, (void *)d_kt, (void *)d_gam, (void *)d_z,
