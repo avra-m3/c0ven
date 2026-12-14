@@ -51,6 +51,14 @@ static inline float8 dpas_bf16(short8 a, int8 b, float8 c) { return intel_sub_gr
 static inline float8 xmx_dpas_tf32(float4 a, float8 b, float8 c) {
   return intel_sub_group_tf32_tf32_matrix_mad_k8(a, b, c);
 }
+
+// Take columns 0..7 or 8..15 of C as a TF32 A tile. All lanes must enter the same shuffle:
+// each source column supplies its even rows to the low lanes and odd rows to the high lanes.
+static inline float4 xmx_tf32_a_from_c(float8 c, uint first_col) {
+  const uint lane = sg_lane();
+  const float8 column = intel_sub_group_shuffle(c, first_col + (lane & 7));
+  return lane < 8 ? column.s0246 : column.s1357;
+}
 #endif
 
 // Sub-group block read: lane i gets p[i]. p must be 4-byte aligned.
