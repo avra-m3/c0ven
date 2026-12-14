@@ -17,6 +17,12 @@
 
 using namespace engine;
 
+static double abs_error(double got, double want, const char *tensor, size_t i) {
+  const double error = std::abs(got - want);
+  EXPECT(std::isfinite(error), "%s[%zu]: got %g, expected %g", tensor, i, got, want);
+  return error;
+}
+
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
   ze::Runtime rt;
@@ -133,13 +139,17 @@ int main() {
       list.synchronize();
       double max_out = 0.0, max_state = 0.0;
       for (uint32_t t = 0; t < rows; t++) {
-        if (!active[t]) continue;
+        if (!active[t]) {
+          for (uint32_t i = 0; i < heads * D; i++)
+            EXPECT(o16[t * heads * D + i] == 0x7e00, "%s: write to inactive row %u", label, t);
+          continue;
+        }
         for (uint32_t i = 0; i < heads * D; i++) {
           size_t idx = (size_t)t * heads * D + i;
-          max_out = std::max(max_out, std::abs((double)ggml_fp16_to_fp32(o16[idx]) - out[idx]));
+          max_out = std::max(max_out, abs_error(ggml_fp16_to_fp32(o16[idx]), out[idx], "o16", idx));
         }
       }
-      for (size_t i = 0; i < ref.size(); i++) max_state = std::max(max_state, std::abs(state[i] - ref[i]));
+      for (size_t i = 0; i < ref.size(); i++) max_state = std::max(max_state, abs_error(state[i], ref[i], "state", i));
       EXPECT(max_out < 5e-3 && max_state < 5e-3, "%s: max_o16=%.3e max_state=%.3e", label, max_out, max_state);
     };
 
@@ -286,8 +296,8 @@ int main() {
 
     double max_o16 = 0, max_S = 0;
     for (size_t i = 0; i < o16_ref.size(); i++)
-      max_o16 = std::max<double>(max_o16, std::abs(ggml_fp16_to_fp32(o16_wy[i]) - ggml_fp16_to_fp32(o16_ref[i])));
-    for (size_t i = 0; i < s_ref.size(); i++) max_S = std::max<double>(max_S, std::abs(s_wy[i] - s_ref[i]));
+      max_o16 = std::max(max_o16, abs_error(ggml_fp16_to_fp32(o16_wy[i]), ggml_fp16_to_fp32(o16_ref[i]), "o16", i));
+    for (size_t i = 0; i < s_ref.size(); i++) max_S = std::max(max_S, abs_error(s_wy[i], s_ref[i], "state", i));
     EXPECT(max_o16 < 5e-3 && max_S < 5e-3, "4095_vs_recur: max_o16=%.3e max_S=%.3e", max_o16, max_S);
     EXPECT(std::memcmp(o16_wy.data(), o16_wy2.data(), o16_wy.size() * 2) == 0, "4095_determinism: o16 differs");
     EXPECT(std::memcmp(s_wy.data(), s_wy2.data(), s_wy.size() * 4) == 0, "4095_determinism: state differs");
