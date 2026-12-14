@@ -69,10 +69,12 @@ REQD_SG __attribute__((reqd_work_group_size(16 * Q_ATT_XMX_SG, 1, 1))) __kernel 
       cell[u] = next[u];
       next[u] = cells[i0 + 32 + 16 * u + lane < n ? i0 + 32 + 16 * u + lane : 0];
     }
+    // A lane past the row's end takes the step's first cell. Every lane takes part in the broadcast, as the
+    // sub-group functions require.
+    const uint first = sub_group_broadcast(cell[0], 0);
     for (uint u = 0; u < 2; u++) {
-      // A lane past the row's end takes the step's first cell.
       valid[u] = i0 + 16 * u + lane < n;
-      cell[u] = valid[u] ? cell[u] : sub_group_broadcast(cell[0], 0);
+      cell[u] = valid[u] ? cell[u] : first;
       runs[u] = sub_group_all(valid[u]);
       for (uint g = 0; g < 4; g++) {
         g0[u][g] = sub_group_broadcast(cell[u], 4 * g);
