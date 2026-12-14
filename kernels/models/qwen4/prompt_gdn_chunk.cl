@@ -138,33 +138,33 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
   // 2. Invert unit lower-triangular (I + L) -> T_inv in-place in lL (8->16->32->64).
   {
     const uint b0 = sg * 8;
-    if (lane < 8) {
-      float c0 = lane == 0 ? 1.0f : 0.0f, c1 = lane == 1 ? 1.0f : 0.0f,
-            c2 = lane == 2 ? 1.0f : 0.0f, c3 = lane == 3 ? 1.0f : 0.0f,
-            c4 = lane == 4 ? 1.0f : 0.0f, c5 = lane == 5 ? 1.0f : 0.0f,
-            c6 = lane == 6 ? 1.0f : 0.0f, c7 = lane == 7 ? 1.0f : 0.0f;
-      if (1 > lane) c1 = -(lL[b0 + 1][b0 + 0] * c0);
-      if (2 > lane) c2 = -(lL[b0 + 2][b0 + 0] * c0 + lL[b0 + 2][b0 + 1] * c1);
-      if (3 > lane) c3 = -(lL[b0 + 3][b0 + 0] * c0 + lL[b0 + 3][b0 + 1] * c1 + lL[b0 + 3][b0 + 2] * c2);
-      if (4 > lane)
-        c4 = -(lL[b0 + 4][b0 + 0] * c0 + lL[b0 + 4][b0 + 1] * c1 + lL[b0 + 4][b0 + 2] * c2 + lL[b0 + 4][b0 + 3] * c3);
-      if (5 > lane)
-        c5 = -(lL[b0 + 5][b0 + 0] * c0 + lL[b0 + 5][b0 + 1] * c1 + lL[b0 + 5][b0 + 2] * c2 + lL[b0 + 5][b0 + 3] * c3 +
-               lL[b0 + 5][b0 + 4] * c4);
-      if (6 > lane)
-        c6 = -(lL[b0 + 6][b0 + 0] * c0 + lL[b0 + 6][b0 + 1] * c1 + lL[b0 + 6][b0 + 2] * c2 + lL[b0 + 6][b0 + 3] * c3 +
-               lL[b0 + 6][b0 + 4] * c4 + lL[b0 + 6][b0 + 5] * c5);
-      if (7 > lane)
-        c7 = -(lL[b0 + 7][b0 + 0] * c0 + lL[b0 + 7][b0 + 1] * c1 + lL[b0 + 7][b0 + 2] * c2 + lL[b0 + 7][b0 + 3] * c3 +
-               lL[b0 + 7][b0 + 4] * c4 + lL[b0 + 7][b0 + 5] * c5 + lL[b0 + 7][b0 + 6] * c6);
-      if (lane < 1) lL[b0 + 1][b0 + lane] = c1;
-      if (lane < 2) lL[b0 + 2][b0 + lane] = c2;
-      if (lane < 3) lL[b0 + 3][b0 + lane] = c3;
-      if (lane < 4) lL[b0 + 4][b0 + lane] = c4;
-      if (lane < 5) lL[b0 + 5][b0 + lane] = c5;
-      if (lane < 6) lL[b0 + 6][b0 + lane] = c6;
-      if (lane < 7) lL[b0 + 7][b0 + lane] = c7;
-    }
+    float c0 = lane == 0 ? 1.0f : 0.0f, c1 = lane == 1 ? 1.0f : 0.0f,
+          c2 = lane == 2 ? 1.0f : 0.0f, c3 = lane == 3 ? 1.0f : 0.0f,
+          c4 = lane == 4 ? 1.0f : 0.0f, c5 = lane == 5 ? 1.0f : 0.0f,
+          c6 = lane == 6 ? 1.0f : 0.0f, c7 = lane == 7 ? 1.0f : 0.0f;
+    if (1 > lane) c1 = -(lL[b0 + 1][b0 + 0] * c0);
+    if (2 > lane) c2 = -(lL[b0 + 2][b0 + 0] * c0 + lL[b0 + 2][b0 + 1] * c1);
+    if (3 > lane) c3 = -(lL[b0 + 3][b0 + 0] * c0 + lL[b0 + 3][b0 + 1] * c1 + lL[b0 + 3][b0 + 2] * c2);
+    if (4 > lane)
+      c4 = -(lL[b0 + 4][b0 + 0] * c0 + lL[b0 + 4][b0 + 1] * c1 + lL[b0 + 4][b0 + 2] * c2 + lL[b0 + 4][b0 + 3] * c3);
+    if (5 > lane)
+      c5 = -(lL[b0 + 5][b0 + 0] * c0 + lL[b0 + 5][b0 + 1] * c1 + lL[b0 + 5][b0 + 2] * c2 + lL[b0 + 5][b0 + 3] * c3 +
+             lL[b0 + 5][b0 + 4] * c4);
+    if (6 > lane)
+      c6 = -(lL[b0 + 6][b0 + 0] * c0 + lL[b0 + 6][b0 + 1] * c1 + lL[b0 + 6][b0 + 2] * c2 + lL[b0 + 6][b0 + 3] * c3 +
+             lL[b0 + 6][b0 + 4] * c4 + lL[b0 + 6][b0 + 5] * c5);
+    if (7 > lane)
+      c7 = -(lL[b0 + 7][b0 + 0] * c0 + lL[b0 + 7][b0 + 1] * c1 + lL[b0 + 7][b0 + 2] * c2 + lL[b0 + 7][b0 + 3] * c3 +
+             lL[b0 + 7][b0 + 4] * c4 + lL[b0 + 7][b0 + 5] * c5 + lL[b0 + 7][b0 + 6] * c6);
+    // Each lane still needs coefficients in columns that other lanes replace.
+    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    if (lane < 1) lL[b0 + 1][b0 + lane] = c1;
+    if (lane < 2) lL[b0 + 2][b0 + lane] = c2;
+    if (lane < 3) lL[b0 + 3][b0 + lane] = c3;
+    if (lane < 4) lL[b0 + 4][b0 + lane] = c4;
+    if (lane < 5) lL[b0 + 5][b0 + lane] = c5;
+    if (lane < 6) lL[b0 + 6][b0 + lane] = c6;
+    if (lane < 7) lL[b0 + 7][b0 + lane] = c7;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 
