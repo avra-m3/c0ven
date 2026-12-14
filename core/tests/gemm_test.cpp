@@ -40,12 +40,15 @@ void check_tiles(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
   auto *f = static_cast<uint16_t *>(rt.alloc_host(count * sizeof(uint16_t)));
   for (uint32_t i = 0; i < size; i++) src[i] = ggml_fp32_to_fp16(float(i + 1));
   for (int i = 0; i < 256; i++) cols[i] = (i - 127) / 13.0f;
-  for (uint32_t rows : {17u, 6u}) {
+  for (auto [rows, width] : {std::pair{17u, 32u}, std::pair{6u, 32u}, std::pair{17u, 24u}, std::pair{6u, 24u}}) {
+    const uint32_t width_b = width * sizeof(uint16_t);
     std::fill_n(dst, size, sentinel);
     std::fill_n(f, count, sentinel);
-    list.launch(lib.get(0, "xmx_tiles_test", "xmx_tiles_test"), {src, cols, rows, f, dst}, 1, 1, 1, 16);
+    list.launch(lib.get(0, "xmx_tiles_test", "xmx_tiles_test"), {src, cols, rows, width_b, f, dst}, 1, 1, 1, 16);
     list.synchronize();
-    auto at = [&](uint32_t r, uint32_t c) { return r + 1 < rows ? src[(r + 1) * pitch + 16 + c] : 0; };
+    auto at = [&](uint32_t r, uint32_t c) {
+      return r + 1 < rows && 16 + c < width ? src[(r + 1) * pitch + 16 + c] : 0;
+    };
     for (uint32_t lane = 0; lane < 16; lane++) {
       for (uint32_t j = 0; j < 16; j++) {
         const uint32_t i = 16 * lane + j;
@@ -57,7 +60,7 @@ void check_tiles(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
     }
     for (uint32_t i = 0; i < size; i++) {
       const uint32_t r = i / pitch, c = i % pitch;
-      const bool written = r >= 1 && r < 9 && r < rows && c >= 16 && c < 32;
+      const bool written = r >= 1 && r < 9 && r < rows && c >= 16 && c < 32 && c < width;
       const uint16_t want = written ? ggml_fp32_to_fp16(cols[16 * (c - 16) + r - 1]) : sentinel;
       EXPECT(dst[i] == want, "store row %u column %u", r, c);
     }
