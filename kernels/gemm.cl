@@ -30,16 +30,19 @@ static inline float post(float x, uint mode) {
 // The sub-group's tile: 8 TM tokens from t0 by 16 TN rows from n0.
 static inline void gemm_acc(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *X, uint ldx,
                             uint T, uint n0, uint t0, float8 acc[TM][TN]) {
-  for (uint i = 0; i < TM; i++)
-    for (uint j = 0; j < TN; j++) acc[i][j] = (float8)0.0f;
+  __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++)
+    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++) acc[i][j] = (float8)0.0f;
   for (uint k = 0; k < K; k += 16) {
     ushort a[8 * TM];
-    for (uint i = 0; i < TM / 4; i++) sg_load_rows32(X, K * 2, T, ldx * 2, k, t0 + 32 * i, a + 32 * i);
+    __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM / 4; i++)
+      sg_load_rows32(X, K * 2, T, ldx * 2, k, t0 + 32 * i, a + 32 * i);
     uint b[TN][8];
-    for (uint j = 0; j < TN; j++) sg_load_cols16(W, K * 2, N, ldw * 2, k / 2, n0 + 16 * j, b[j]);
-    for (uint i = 0; i < TM; i++) {
+    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
+      sg_load_cols16(W, K * 2, N, ldw * 2, k / 2, n0 + 16 * j, b[j]);
+    __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++) {
       short8 av = as_short8(vload8(i, a));
-      for (uint j = 0; j < TN; j++) acc[i][j] = DPAS(av, as_int8(vload8(0, b[j])), acc[i][j]);
+      __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
+        acc[i][j] = DPAS(av, as_int8(vload8(0, b[j])), acc[i][j]);
     }
   }
 }
@@ -70,45 +73,50 @@ REQD_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ldw, _
   // stores bound a short K's product.
   const uint esize = yhalf ? 2 : 4;
   const bool block2d = ((ldy * esize) % 64) == 0 && (((ulong)Y) % 64) == 0;
-  for (uint i = 0; i < TM; i++) {
+  __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++) {
     ushort h[TN][8];
-    for (uint j = 0; j < TN; j++) {
-      uint n = n0 + 16 * j + lane;
-      float r[8];
-      vstore8(acc[i][j], 0, r);
-      for (uint m = 0; m < 8; m++) r[m] = post(r[m] * scale, mode);
+    float r[TN][8];
+    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++) {
+      vstore8(acc[i][j], 0, r[j]);
+      __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) r[j][m] = post(r[j][m] * scale, mode);
       if (yhalf)
-        for (uint m = 0; m < 8; m++) h[j][m] = as_ushort(convert_half(r[m]));
-      if (block2d) {
+        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) h[j][m] = as_ushort(convert_half(r[j][m]));
+    }
+    if (block2d) {
+      __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++) {
         int2 at = (int2)(n0 + 16 * j, t0 + 8 * i);
         if (yhalf) {
           sg_store_rows8((__global ushort *)Y, N * 2, T, ldy * 2, at.x, at.y, h[j]);
         } else {
           uint v[8];
-          for (uint m = 0; m < 8; m++) v[m] = as_uint(r[m]);
+          __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) v[m] = as_uint(r[j][m]);
           intel_sub_group_2d_block_write_32b_8r16x1c((__global void *)Y, N * 4, T, ldy * 4, at, v);
         }
-        continue;
       }
-      for (uint m = 0; m < 8; m++) {
-        uint t = t0 + 8 * i + m;
-        if (t < T && n < N) {
-          if (yhalf)
-            vstore_half(r[m], (ulong)t * ldy + n, (__global half *)Y);
-          else
-            Y[(ulong)t * ldy + n] = r[m];
+    } else {
+      __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++) {
+        uint n = n0 + 16 * j + lane;
+        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+          uint t = t0 + 8 * i + m;
+          if (t < T && n < N) {
+            if (yhalf)
+              vstore_half(r[j][m], (ulong)t * ldy + n, (__global half *)Y);
+            else
+              Y[(ulong)t * ldy + n] = r[j][m];
+          }
         }
       }
     }
     // One block write a token: small stores cross PCIe slowly (docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-exchange-stores).
     if (Y2 && yhalf)
-      for (uint m = 0; m < 8; m++) {
+      __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
         const uint t = t0 + 8 * i + m;
         if (t >= T) break;
 #if TN == 2
         intel_sub_group_block_write_us2(Y2 + (ulong)t * ldy + n0, (ushort2)(h[0][m], h[1][m]));
 #else
-        for (uint j = 0; j < TN; j++) intel_sub_group_block_write_us(Y2 + (ulong)t * ldy + n0 + 16 * j, h[j][m]);
+        __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
+          intel_sub_group_block_write_us(Y2 + (ulong)t * ldy + n0 + 16 * j, h[j][m]);
 #endif
       }
   }

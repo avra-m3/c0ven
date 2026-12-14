@@ -110,15 +110,18 @@ REQD_SG __kernel void p_hc_mix(__global const float *R, __global const float *rr
   uint t = r0 + get_group_id(1);
   OWN_ROW_OR_RETURN(t)
   const uint i0 = (get_group_id(0) * 4 + sg_id()) * 64, lane = sg_lane();
-  ulong base = (ulong)t * Q_HC_DIM;
+  const ulong base = (ulong)t * Q_HC_DIM;
+  float rrs[Q_HC];
+  __attribute__((opencl_unroll_hint)) for (uint s = 0; s < Q_HC; s++) rrs[s] = rr[t * Q_HC + s];
   ushort h[4], b[4];
-  for (uint k = 0; k < 4; k++) {
+  __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 4; k++) {
     const uint i = i0 + 16 * k + lane;
+    const float4 av = convert_float4(as_half4(((__global const ushort4 *)a)[(ulong)t * Q_EMBD + i]));
     float acc = 0.0f;
-    for (uint s = 0; s < Q_HC; s++) {
-      float n = R[base + s * Q_EMBD + i] * rr[t * Q_HC + s] * gamma[s * Q_EMBD + i];
-      acc += n * sigmoid(vload_half(base + i * Q_HC + s, a));
-    }
+    acc += (R[base + 0 * Q_EMBD + i] * rrs[0] * gamma[0 * Q_EMBD + i]) * sigmoid(av.s0);
+    acc += (R[base + 1 * Q_EMBD + i] * rrs[1] * gamma[1 * Q_EMBD + i]) * sigmoid(av.s1);
+    acc += (R[base + 2 * Q_EMBD + i] * rrs[2] * gamma[2 * Q_EMBD + i]) * sigmoid(av.s2);
+    acc += (R[base + 3 * Q_EMBD + i] * rrs[3] * gamma[3 * Q_EMBD + i]) * sigmoid(av.s3);
     acc *= Q_HC_MEAN;
     h[k] = as_ushort(convert_half(acc));
     b[k] = f32_to_bf16(acc);
@@ -126,10 +129,9 @@ REQD_SG __kernel void p_hc_mix(__global const float *R, __global const float *rr
   const ulong at = (ulong)t * Q_EMBD + i0;
   intel_sub_group_block_write_us4((__global ushort *)x16 + at, (ushort4)(h[0], h[1], h[2], h[3]));
   intel_sub_group_block_write_us4(xb + at, (ushort4)(b[0], b[1], b[2], b[3]));
-  if (x16p) {
-    intel_sub_group_block_write_us4((__global ushort *)x16p + at, (ushort4)(h[0], h[1], h[2], h[3]));
-    intel_sub_group_block_write_us4(xbp + at, (ushort4)(b[0], b[1], b[2], b[3]));
-  }
+  if (x16p) intel_sub_group_block_write_us4((__global ushort *)x16p + at, (ushort4)(h[0], h[1], h[2], h[3]));
+  // The peer router needs the same bits. Rebuilding BF16 from x16p can round twice.
+  if (xbp) intel_sub_group_block_write_us4(xbp + at, (ushort4)(b[0], b[1], b[2], b[3]));
 }
 
 // After an exchange: y = the two cards' fp16 partial sums added in card order (p0, then p1 when there are two
@@ -145,33 +147,63 @@ __kernel void p_hc_combine(__global const half *p0, __global const half *p1, __g
     R[(ulong)t * Q_HC_DIM + s * Q_EMBD + i] += 2.0f * sigmoid(inj[t * Q_HC + s] * Q_HC_MEAN) * y;
 }
 
-// p_hc_combine, then p_hc_norm of the block that follows (gamma), in one pass over R: one work-group per row and
-// stream keeps the stream's values in registers between the update and the norm. Groups (Q_HC, r1 - r0), 256.
-__kernel void p_hc_combine_norm(__global const half *p0, __global const half *p1, __global const float *inj,
-                                __global const float *gamma, __global const PromptPlan *pp, __global float *R,
-                                __global float *rr, __global ushort *outb, uint r0, uint r1) {
-  __local float red[64];
-  uint s = get_group_id(0), t = r0 + get_group_id(1), lid = get_local_id(0);
+// p_hc_combine, then p_hc_norm of the block that follows (gamma), across all four streams in one pass over p0/p1:
+// each thread holds 8 values per stream in registers between the update and the norm. Groups (1, r1 - r0), 256.
+#if Q_EMBD != 2048 || Q_HC != 4
+#error "p_hc_combine_norm expects Q_EMBD == 2048 and Q_HC == 4"
+#endif
+REQD_SG __kernel void p_hc_combine_norm(__global const half *p0, __global const half *p1, __global const float *inj,
+                                        __global const float *gamma, __global const PromptPlan *pp, __global float *R,
+                                        __global float *rr, __global ushort *outb, uint r0, uint r1) {
+  __local float red[Q_HC * 16 + Q_HC];
+  const uint lid = get_local_id(0), sg = sg_id(), lane = sg_lane(), t = r0 + get_group_id(1);
   OWN_ROW_OR_RETURN(t)
-  const float g = 2.0f * sigmoid(inj[t * Q_HC + s] * Q_HC_MEAN);
-  const ulong base = (ulong)t * Q_HC_DIM + (ulong)s * Q_EMBD;
-  float v[Q_EMBD / 256];
-  float ss = 0.0f;
-  for (uint k = 0; k < Q_EMBD / 256; k++) {
-    uint i = lid + 256 * k;
-    ulong at = (ulong)t * Q_EMBD + i;
-    float y = vload_half(at, p0);
-    if (p1) y += vload_half(at, p1);
-    v[k] = R[base + i] + g * y;
-    R[base + i] = v[k];
-    ss += v[k] * v[k];
+  const ulong row_embd = (ulong)t * Q_EMBD, base = (ulong)t * Q_HC_DIM;
+  const ulong vidx0 = row_embd / 4 + lid, vidx1 = vidx0 + 256;
+  float4 y0 = convert_float4(as_half4(((__global const ushort4 *)p0)[vidx0]));
+  float4 y1 = convert_float4(as_half4(((__global const ushort4 *)p0)[vidx1]));
+  if (p1) {
+    y0 += convert_float4(as_half4(((__global const ushort4 *)p1)[vidx0]));
+    y1 += convert_float4(as_half4(((__global const ushort4 *)p1)[vidx1]));
   }
-  ss = wg_sum(ss, red);
-  float r = rsqrt(ss / (float)Q_EMBD + Q_EPS);
-  if (lid == 0) rr[t * Q_HC + s] = r;
-  for (uint k = 0; k < Q_EMBD / 256; k++) {
-    uint i = lid + 256 * k;
-    outb[base + i] = f32_to_bf16(v[k] * r * gamma[s * Q_EMBD + i]);
+  float4 v0[Q_HC], v1[Q_HC];
+  float ss[Q_HC];
+  __attribute__((opencl_unroll_hint)) for (uint s = 0; s < Q_HC; s++) {
+    const float g = 2.0f * sigmoid(inj[t * Q_HC + s] * Q_HC_MEAN);
+    const ulong s_off = (base + (ulong)s * Q_EMBD) / 4 + lid;
+    const float4 rv0 = ((__global const float4 *)R)[s_off] + g * y0;
+    const float4 rv1 = ((__global const float4 *)R)[s_off + 256] + g * y1;
+    ((__global float4 *)R)[s_off] = rv0;
+    ((__global float4 *)R)[s_off + 256] = rv1;
+    v0[s] = rv0;
+    v1[s] = rv1;
+    const float4 sq = rv0 * rv0 + rv1 * rv1;
+    ss[s] = sq.s0 + sq.s1 + sq.s2 + sq.s3;
+  }
+  __attribute__((opencl_unroll_hint)) for (uint s = 0; s < Q_HC; s++) {
+    const float ps = sg_sum(ss[s]);
+    if (lane == 0) red[s * 16 + sg] = ps;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg == 0 && lane < Q_HC) {
+    float sum = 0.0f;
+    __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 16; k++) sum += red[lane * 16 + k];
+    const float inv_rms = rsqrt(sum / (float)Q_EMBD + Q_EPS);
+    red[Q_HC * 16 + lane] = inv_rms;
+    rr[t * Q_HC + lane] = inv_rms;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  __attribute__((opencl_unroll_hint)) for (uint s = 0; s < Q_HC; s++) {
+    const float r = red[Q_HC * 16 + s];
+    const ulong g_off = ((ulong)s * Q_EMBD) / 4 + lid;
+    const float4 g0 = ((__global const float4 *)gamma)[g_off];
+    const float4 g1 = ((__global const float4 *)gamma)[g_off + 256];
+    const float4 o0 = (v0[s] * r) * g0, o1 = (v1[s] * r) * g1;
+    const ulong o_off = (base + (ulong)s * Q_EMBD) / 4 + lid;
+    ((__global ushort4 *)outb)[o_off] =
+        (ushort4)(f32_to_bf16(o0.s0), f32_to_bf16(o0.s1), f32_to_bf16(o0.s2), f32_to_bf16(o0.s3));
+    ((__global ushort4 *)outb)[o_off + 256] =
+        (ushort4)(f32_to_bf16(o1.s0), f32_to_bf16(o1.s1), f32_to_bf16(o1.s2), f32_to_bf16(o1.s3));
   }
 }
 
@@ -695,25 +727,36 @@ __kernel void p_swiglu(__global const float *g, __global const float *u, uint ff
 
 // This card's partial sum of the block for row t: the routed experts' outputs y (fp16, in expert order, found through
 // inv) weighted in rank order, then the shared expert's s gated by sigma(rl[t][Q_EXPERTS]); as fp16 into out, and into out2
-// when set (the other card's buffer). Two values a work-item, so that a sub-group's store is 64 bytes, which the other
-// card takes at full rate (docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-exchange-stores). Groups (Q_EMBD / 128, T), 64.
-__kernel void p_moe_combine(__global const half *y, __global const uint *inv, __global const float *w,
-                            __global const float *s, __global const float *rl, __global const PromptPlan *pp,
-                            __global half *out, __global half *out2) {
-  uint i = 2 * get_global_id(0), t = get_group_id(1);
+// when set (the other card's buffer). A sub-group takes 64 consecutive values with 128-byte block loads and stores,
+// which cross to the other card far faster than narrow stores. Groups (Q_EMBD / 256, T), 64.
+REQD_SG __kernel void p_moe_combine(__global const half *y, __global const uint *inv, __global const float *w,
+                                    __global const float *s, __global const float *rl, __global const PromptPlan *pp,
+                                    __global half *out, __global half *out2) {
+  const uint t = get_group_id(1);
   ROW_OR_RETURN(t)
-  float a0 = 0.0f, a1 = 0.0f;
-  for (uint k = 0; k < Q_USED; k++) {
-    const float wk = w[t * Q_USED + k];
-    const ulong at = (ulong)inv[t * Q_USED + k] * Q_EMBD + i;
-    a0 += wk * vload_half(at, y);
-    a1 += wk * vload_half(at + 1, y);
+  const uint i0 = (get_group_id(0) * 4 + sg_id()) * 64, lane = sg_lane();
+  const uint r_lane = lane < Q_USED ? inv[t * Q_USED + lane] : 0u;
+  const float w_lane = lane < Q_USED ? w[t * Q_USED + lane] : 0.0f;
+  float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+  __attribute__((opencl_unroll_hint)) for (uint k = 0; k < Q_USED; k++) {
+    const uint row = sub_group_broadcast(r_lane, k);
+    const float wk = sub_group_broadcast(w_lane, k);
+    const ushort4 yv = intel_sub_group_block_read_us4((__global const ushort *)(y + (ulong)row * Q_EMBD + i0));
+    a0 += wk * (float)as_half(yv.s0);
+    a1 += wk * (float)as_half(yv.s1);
+    a2 += wk * (float)as_half(yv.s2);
+    a3 += wk * (float)as_half(yv.s3);
   }
   const float g = sigmoid(rl[(ulong)t * (Q_EXPERTS + 1) + Q_EXPERTS]);
-  a0 += g * s[(ulong)t * Q_EMBD + i];
-  a1 += g * s[(ulong)t * Q_EMBD + i + 1];
-  vstore_half2((float2)(a0, a1), 0, out + (ulong)t * Q_EMBD + i);
-  if (out2) vstore_half2((float2)(a0, a1), 0, out2 + (ulong)t * Q_EMBD + i);
+  const float4 sv = sg_read_f32_4(s + (ulong)t * Q_EMBD + i0);
+  a0 += g * sv.s0;
+  a1 += g * sv.s1;
+  a2 += g * sv.s2;
+  a3 += g * sv.s3;
+  const ushort4 o = (ushort4)(as_ushort(convert_half(a0)), as_ushort(convert_half(a1)),
+                              as_ushort(convert_half(a2)), as_ushort(convert_half(a3)));
+  intel_sub_group_block_write_us4((__global ushort *)(out + (ulong)t * Q_EMBD + i0), o);
+  if (out2) intel_sub_group_block_write_us4((__global ushort *)(out2 + (ulong)t * Q_EMBD + i0), o);
 }
 // The PLE module on layer 1, per row. pk[t] = W_k u[t] (Q_HC_DIM), pv[t] = W_v u[t] (Q_EMBD).
 
