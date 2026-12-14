@@ -581,8 +581,9 @@ static inline uint8 kqs_load(__global const uchar *W, ulong n, ulong k, uint s) 
 #endif
 }
 
+// Keep the scale and minimum in float until the final weight. They can nearly cancel.
 typedef struct {
-  half2 a, b;
+  float a, b;
 } kscale_t;
 
 static inline kscale_t kraw_scale(kblock_t b, uint s) {
@@ -599,14 +600,14 @@ static inline kscale_t kraw_scale(kblock_t b, uint s) {
   }
   const float d = (float)as_half((ushort)(b.sc.s3 & 0xffffu));
   const float dmin = (float)as_half((ushort)(b.sc.s3 >> 16));
-  r.a = (half2)convert_half(d * (float)scale);
-  r.b = (half2)convert_half(dmin * (float)minv);
+  r.a = d * (float)scale;
+  r.b = dmin * (float)minv;
 #elif QTYPE == QT_Q6_K
   const uint wsc = (s < 2) ? b.sc.s0 : (s < 4) ? b.sc.s1 : (s < 6) ? b.sc.s2 : b.sc.s3;
   const int s0 = (char)((wsc >> (16 * (s & 1u))) & 0xffu);
   const int s1 = (char)((wsc >> (16 * (s & 1u) + 8)) & 0xffu);
-  r.a = (half2)convert_half(b.d * (float)s0);
-  r.b = (half2)convert_half(b.d * (float)s1);
+  r.a = b.d * (float)s0;
+  r.b = b.d * (float)s1;
 #endif
   return r;
 }
@@ -628,19 +629,19 @@ static inline int8 kraw_pairs_half(kblock_t b, uint8 qs, kscale_t sc, uint s, ui
     const uint e0 = ((x >> shift) & 0x000f000fu) | 0x64006400u;
     const uint e1 = ((x >> (shift + 8)) & 0x000f000fu) | 0x64006400u;
 #endif
-    p[2 * i] = as_uint((as_half2(e0) - (half2)(1024.0h)) * sc.a - sc.b);
-    p[2 * i + 1] = as_uint((as_half2(e1) - (half2)(1024.0h)) * sc.a - sc.b);
+    p[2 * i] = as_uint(convert_half2(convert_float2(as_half2(e0) - (half2)(1024.0h)) * sc.a - sc.b));
+    p[2 * i + 1] = as_uint(convert_half2(convert_float2(as_half2(e1) - (half2)(1024.0h)) * sc.a - sc.b));
   }
 #elif QTYPE == QT_Q6_K
   const uint q4 = s & 3u, lshift = 4 * (q4 >> 1), hshift = 2 * q4;
-  const half2 sc2 = half_idx ? sc.b : sc.a;
+  const float sc2 = half_idx ? sc.b : sc.a;
   __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 4; i++) {
     const uint idx = i0 + i;
     const uint xl = qs[idx], xh = b.qh[idx];
     const uint e0 = (((xl >> lshift) & 0x000f000fu) | (((xh >> hshift) & 0x00030003u) << 4)) | 0x64006400u;
     const uint e1 = (((xl >> (lshift + 8)) & 0x000f000fu) | (((xh >> (hshift + 8)) & 0x00030003u) << 4)) | 0x64006400u;
-    p[2 * i] = as_uint((as_half2(e0) - (half2)(1056.0h)) * sc2);
-    p[2 * i + 1] = as_uint((as_half2(e1) - (half2)(1056.0h)) * sc2);
+    p[2 * i] = as_uint(convert_half2(convert_float2(as_half2(e0) - (half2)(1056.0h)) * sc2));
+    p[2 * i + 1] = as_uint(convert_half2(convert_float2(as_half2(e1) - (half2)(1056.0h)) * sc2));
   }
 #endif
   return as_int8(vload8(0, p));
