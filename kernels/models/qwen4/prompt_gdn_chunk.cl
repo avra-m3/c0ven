@@ -12,40 +12,6 @@
 
 #ifndef ENGINE_HPG
 
-static inline float8 dpas_tf32(float4 a, float8 b, float8 c) {
-  return intel_sub_group_tf32_tf32_matrix_mad_k8(a, b, c);
-}
-
-static inline float4 blk_read_8x8(__global const float *base, uint w_b, uint h, uint p_b, int x, int y) {
-  uint d[4];
-  intel_sub_group_2d_block_read_32b_8r8x1c((__global void *)base, w_b, h, p_b, (int2)(x, y), d);
-  return as_float4(vload4(0, d));
-}
-
-static inline float8 blk_read_16r8x1c(__global const float *base, uint w_b, uint h, uint p_b, int x, int y) {
-  uint d[8];
-  intel_sub_group_2d_block_read_32b_16r8x1c((__global void *)base, w_b, h, p_b, (int2)(x, y), d);
-  return as_float8(vload8(0, d));
-}
-
-static inline float8 blk_read_8x16(__global const float *base, uint w_b, uint h, uint p_b, int x, int y) {
-  uint d[8];
-  intel_sub_group_2d_block_read_32b_8r16x1c((__global void *)base, w_b, h, p_b, (int2)(x, y), d);
-  return as_float8(vload8(0, d));
-}
-
-static inline float8 blk_read_t16x8(__global const float *base, uint w_b, uint h, uint p_b, int x, int y) {
-  uint d[8];
-  intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void *)base, w_b, h, p_b, (int2)(x, y), d);
-  return as_float8(vload8(0, d));
-}
-
-static inline void blk_write_8x16(__global float *base, uint w_b, uint h, uint p_b, int x, int y, float8 v) {
-  uint d[8] = {as_uint(v.s0), as_uint(v.s1), as_uint(v.s2), as_uint(v.s3),
-               as_uint(v.s4), as_uint(v.s5), as_uint(v.s6), as_uint(v.s7)};
-  intel_sub_group_2d_block_write_32b_8r16x1c((__global void *)base, w_b, h, p_b, (int2)(x, y), d);
-}
-
 // Convert an 8x16 DPAS C-tile into one 8x8 A-tile (half_col = 0 or 8) in registers.
 static inline float4 c8x16_to_a8x8(float8 c, uint half_col, uint lane) {
   const uint sl = half_col + (lane & 7);
@@ -140,10 +106,10 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
     __global float *kt_base = kt + ((ulong)kh * max_chunks + chunk_idx) * Q_GDN_D * GDN_CHUNK;
     const uint dd = sg * 16;
     for (uint tb = 0; tb < len; tb += 16) {
-      const float8 kt0 = blk_read_t16x8(k_base, w_d, len, pitch_u, (int)(dd + 0), (int)tb);
-      const float8 kt1 = blk_read_t16x8(k_base, w_d, len, pitch_u, (int)(dd + 8), (int)tb);
-      blk_write_8x16(kt_base, kt_p, Q_GDN_D, kt_p, (int)tb, (int)(dd + 0), kt0);
-      blk_write_8x16(kt_base, kt_p, Q_GDN_D, kt_p, (int)tb, (int)(dd + 8), kt1);
+      const float8 kt0 = sg_load_f32_t16x8(k_base, w_d, len, pitch_u, (int)(dd + 0), (int)tb);
+      const float8 kt1 = sg_load_f32_t16x8(k_base, w_d, len, pitch_u, (int)(dd + 8), (int)tb);
+      sg_store_f32_8x16(kt_base, kt_p, Q_GDN_D, kt_p, (int)tb, (int)(dd + 0), kt0);
+      sg_store_f32_8x16(kt_base, kt_p, Q_GDN_D, kt_p, (int)tb, (int)(dd + 8), kt1);
     }
   }
 
@@ -151,11 +117,11 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
   float8 kk0 = (float8)(0.0f), kk1 = (float8)(0.0f), kk2 = (float8)(0.0f), kk3 = (float8)(0.0f);
   if (t0 < len) {
     for (uint dd = 0; dd < Q_GDN_D; dd += 8) {
-      const float4 aK = blk_read_8x8(k_base, w_d, len, pitch_u, (int)dd, (int)t0);
-      kk0 = dpas_tf32(aK, blk_read_t16x8(k_base, w_d, len, pitch_u, (int)dd, 0), kk0);
-      if (16 <= t0 + 7) kk1 = dpas_tf32(aK, blk_read_t16x8(k_base, w_d, len, pitch_u, (int)dd, 16), kk1);
-      if (32 <= t0 + 7) kk2 = dpas_tf32(aK, blk_read_t16x8(k_base, w_d, len, pitch_u, (int)dd, 32), kk2);
-      if (48 <= t0 + 7) kk3 = dpas_tf32(aK, blk_read_t16x8(k_base, w_d, len, pitch_u, (int)dd, 48), kk3);
+      const float4 aK = sg_load_f32_8x8(k_base, w_d, len, pitch_u, (int)dd, (int)t0);
+      kk0 = xmx_dpas_tf32(aK, sg_load_f32_t16x8(k_base, w_d, len, pitch_u, (int)dd, 0), kk0);
+      if (16 <= t0 + 7) kk1 = xmx_dpas_tf32(aK, sg_load_f32_t16x8(k_base, w_d, len, pitch_u, (int)dd, 16), kk1);
+      if (32 <= t0 + 7) kk2 = xmx_dpas_tf32(aK, sg_load_f32_t16x8(k_base, w_d, len, pitch_u, (int)dd, 32), kk2);
+      if (48 <= t0 + 7) kk3 = xmx_dpas_tf32(aK, sg_load_f32_t16x8(k_base, w_d, len, pitch_u, (int)dd, 48), kk3);
     }
   }
   // Every subgroup must finish reading the last decay row before its owner overwrites it.
@@ -219,7 +185,7 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
                            ? (float8)(lL[b + 0][b + lane], lL[b + 1][b + lane], lL[b + 2][b + lane], lL[b + 3][b + lane],
                                       lL[b + 4][b + lane], lL[b + 5][b + lane], lL[b + 6][b + lane], lL[b + 7][b + lane])
                            : (float8)(0.0f);
-    const float8 zv = dpas_tf32(aL, bT0, (float8)(0.0f));
+    const float8 zv = xmx_dpas_tf32(aL, bT0, (float8)(0.0f));
     if (lane < 8) STORE_F8_SLM_COL(lTmp, sg * 8, lane, zv);
   }
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -231,7 +197,7 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
                           ? (float8)(lTmp[z0 + 0][lane], lTmp[z0 + 1][lane], lTmp[z0 + 2][lane], lTmp[z0 + 3][lane],
                                      lTmp[z0 + 4][lane], lTmp[z0 + 5][lane], lTmp[z0 + 6][lane], lTmp[z0 + 7][lane])
                           : (float8)(0.0f);
-    const float8 tv = -dpas_tf32(aT1, bZ, (float8)(0.0f));
+    const float8 tv = -xmx_dpas_tf32(aT1, bZ, (float8)(0.0f));
     if (lane < 8) STORE_F8_SLM_COL(lL, b + 8, b + lane, tv);
   }
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -246,7 +212,7 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
                                   lL[blk + kk + 2][blk + lane], lL[blk + kk + 3][blk + lane],
                                   lL[blk + kk + 4][blk + lane], lL[blk + kk + 5][blk + lane],
                                   lL[blk + kk + 6][blk + lane], lL[blk + kk + 7][blk + lane]);
-      zv = dpas_tf32(aL, bT0, zv);
+      zv = xmx_dpas_tf32(aL, bT0, zv);
     }
     STORE_F8_SLM_COL(lTmp, z_off + rp, lane, zv);
   }
@@ -261,7 +227,7 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
                                  lTmp[z_off + kk + 2][lane], lTmp[z_off + kk + 3][lane],
                                  lTmp[z_off + kk + 4][lane], lTmp[z_off + kk + 5][lane],
                                  lTmp[z_off + kk + 6][lane], lTmp[z_off + kk + 7][lane]);
-      tv = dpas_tf32(aT1, bZ, tv);
+      tv = xmx_dpas_tf32(aT1, bZ, tv);
     }
     STORE_F8_SLM_COL(lL, blk + 16 + rp, blk + lane, -tv);
   }
@@ -277,7 +243,7 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
                                   lL[kk + 2][cp + lane], lL[kk + 3][cp + lane],
                                   lL[kk + 4][cp + lane], lL[kk + 5][cp + lane],
                                   lL[kk + 6][cp + lane], lL[kk + 7][cp + lane]);
-      zv = dpas_tf32(aL, bT0, zv);
+      zv = xmx_dpas_tf32(aL, bT0, zv);
     }
     STORE_F8_SLM_COL(lTmp, rp, cp + lane, zv);
   }
@@ -292,7 +258,7 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
                                  lTmp[kk + 2][cp + lane], lTmp[kk + 3][cp + lane],
                                  lTmp[kk + 4][cp + lane], lTmp[kk + 5][cp + lane],
                                  lTmp[kk + 6][cp + lane], lTmp[kk + 7][cp + lane]);
-      tv = dpas_tf32(aT1, bZ, tv);
+      tv = xmx_dpas_tf32(aT1, bZ, tv);
     }
     STORE_F8_SLM_COL(lL, 32 + rp, cp + lane, -tv);
   }
@@ -318,10 +284,10 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
         #define DO_WU_COL(cb, wacc, uacc)                                                             \
           do {                                                                                        \
             const int x_pos = (int)(d_half + (cb) * 16);                                              \
-            const float8 bk = blk_read_8x16(k_base, w_d, len, pitch_u, x_pos, (int)kk) * bgw;         \
-            const float8 bv = blk_read_8x16(v_base, w_d, len, pitch_u, x_pos, (int)kk) * bgu;         \
-            (wacc) = dpas_tf32(aT, bk, (wacc));                                                       \
-            (uacc) = dpas_tf32(aT, bv, (uacc));                                                       \
+            const float8 bk = sg_load_f32_8x16(k_base, w_d, len, pitch_u, x_pos, (int)kk) * bgw;      \
+            const float8 bv = sg_load_f32_8x16(v_base, w_d, len, pitch_u, x_pos, (int)kk) * bgu;      \
+            (wacc) = xmx_dpas_tf32(aT, bk, (wacc));                                                   \
+            (uacc) = xmx_dpas_tf32(aT, bv, (uacc));                                                   \
           } while (0)
         DO_WU_COL(0, w0, u0);
         DO_WU_COL(1, w1, u1);
@@ -329,27 +295,27 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
         DO_WU_COL(3, w3, u3);
         #undef DO_WU_COL
       }
-      blk_write_8x16(w_dst, w_d, len, w_d, (int)(d_half + 0), (int)t0, w0);
-      blk_write_8x16(w_dst, w_d, len, w_d, (int)(d_half + 16), (int)t0, w1);
-      blk_write_8x16(w_dst, w_d, len, w_d, (int)(d_half + 32), (int)t0, w2);
-      blk_write_8x16(w_dst, w_d, len, w_d, (int)(d_half + 48), (int)t0, w3);
-      blk_write_8x16(u_dst, w_d, len, w_d, (int)(d_half + 0), (int)t0, u0);
-      blk_write_8x16(u_dst, w_d, len, w_d, (int)(d_half + 16), (int)t0, u1);
-      blk_write_8x16(u_dst, w_d, len, w_d, (int)(d_half + 32), (int)t0, u2);
-      blk_write_8x16(u_dst, w_d, len, w_d, (int)(d_half + 48), (int)t0, u3);
+      sg_store_f32_8x16(w_dst, w_d, len, w_d, (int)(d_half + 0), (int)t0, w0);
+      sg_store_f32_8x16(w_dst, w_d, len, w_d, (int)(d_half + 16), (int)t0, w1);
+      sg_store_f32_8x16(w_dst, w_d, len, w_d, (int)(d_half + 32), (int)t0, w2);
+      sg_store_f32_8x16(w_dst, w_d, len, w_d, (int)(d_half + 48), (int)t0, w3);
+      sg_store_f32_8x16(u_dst, w_d, len, w_d, (int)(d_half + 0), (int)t0, u0);
+      sg_store_f32_8x16(u_dst, w_d, len, w_d, (int)(d_half + 16), (int)t0, u1);
+      sg_store_f32_8x16(u_dst, w_d, len, w_d, (int)(d_half + 32), (int)t0, u2);
+      sg_store_f32_8x16(u_dst, w_d, len, w_d, (int)(d_half + 48), (int)t0, u3);
     }
   }
 }
 
 #define MAT_SLM_STEP(src, src_p, kk, S_REG, r0, a0, a1, a2, a3)                                    \
   do {                                                                                             \
-    const float8 m0 = blk_read_16r8x1c((src), w_d, n, (src_p), (int)(d0 + (kk)), (int)(r0));       \
-    (a0) = dpas_tf32(m0.s0123, (S_REG), (a0));                                                     \
-    (a1) = dpas_tf32(m0.s4567, (S_REG), (a1));                                                     \
+    const float8 m0 = sg_load_f32_16x8((src), w_d, n, (src_p), (int)(d0 + (kk)), (int)(r0));       \
+    (a0) = xmx_dpas_tf32(m0.s0123, (S_REG), (a0));                                                 \
+    (a1) = xmx_dpas_tf32(m0.s4567, (S_REG), (a1));                                                 \
     if ((r0) + 16 < n) {                                                                           \
-      const float8 m1 = blk_read_16r8x1c((src), w_d, n, (src_p), (int)(d0 + (kk)), (int)((r0) + 16)); \
-      (a2) = dpas_tf32(m1.s0123, (S_REG), (a2));                                                   \
-      (a3) = dpas_tf32(m1.s4567, (S_REG), (a3));                                                   \
+      const float8 m1 = sg_load_f32_16x8((src), w_d, n, (src_p), (int)(d0 + (kk)), (int)((r0) + 16)); \
+      (a2) = xmx_dpas_tf32(m1.s0123, (S_REG), (a2));                                               \
+      (a3) = xmx_dpas_tf32(m1.s4567, (S_REG), (a3));                                               \
     }                                                                                              \
   } while (0)
 
@@ -378,9 +344,9 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const float *u, uint nch, __global 
           SLM_REDUCE_ROW((slot), rb + 4, my_c), SLM_REDUCE_ROW((slot), rb + 5, my_c), \
           SLM_REDUCE_ROW((slot), rb + 6, my_c), SLM_REDUCE_ROW((slot), rb + 7, my_c)); \
       const float8 out_v = (is_w)                                      \
-          ? (blk_read_8x16((dst_base), w_d, n, (dst_p), c_x, (int)((r0) + rb)) - rsum) \
+          ? (sg_load_f32_8x16((dst_base), w_d, n, (dst_p), c_x, (int)((r0) + rb)) - rsum) \
           : (vload8(((r0) + rb) >> 3, g_in) * rsum);                   \
-      blk_write_8x16((dst_base), w_d, n, (dst_p), c_x, (int)((r0) + rb), out_v); \
+      sg_store_f32_8x16((dst_base), w_d, n, (dst_p), c_x, (int)((r0) + rb), out_v); \
     }                                                                  \
   } while (0)
 
@@ -432,27 +398,27 @@ REQD_SG __kernel void p_gdn_state_recur(__global const float *u, uint nch, __glo
     s3 *= bdec;
     for (uint t0 = 0; t0 < n; t0 += 16) {
       const float8 ge0 = vload8(t0 >> 3, g_ex);
-      const float8 bD0 = blk_read_8x16(u_base, w_d, n, w_d, c_x, (int)t0) * ge0;
-      const float8 ak0 = blk_read_16r8x1c(kt_base, kt_p, Q_GDN_D, kt_p, (int)t0, (int)d0);
-      const float8 ak1 = blk_read_16r8x1c(kt_base, kt_p, Q_GDN_D, kt_p, (int)t0, (int)(d0 + 16));
+      const float8 bD0 = sg_load_f32_8x16(u_base, w_d, n, w_d, c_x, (int)t0) * ge0;
+      const float8 ak0 = sg_load_f32_16x8(kt_base, kt_p, Q_GDN_D, kt_p, (int)t0, (int)d0);
+      const float8 ak1 = sg_load_f32_16x8(kt_base, kt_p, Q_GDN_D, kt_p, (int)t0, (int)(d0 + 16));
       if (t0 + 8 < n) {
         const float8 ge1 = vload8((t0 + 8) >> 3, g_ex);
-        const float8 bD1 = blk_read_8x16(u_base, w_d, n, w_d, c_x, (int)(t0 + 8)) * ge1;
-        const float8 ak2 = blk_read_16r8x1c(kt_base, kt_p, Q_GDN_D, kt_p, (int)(t0 + 8), (int)d0);
-        const float8 ak3 = blk_read_16r8x1c(kt_base, kt_p, Q_GDN_D, kt_p, (int)(t0 + 8), (int)(d0 + 16));
-        s0 = dpas_tf32(ak0.s0123, bD0, s0);
-        s1 = dpas_tf32(ak0.s4567, bD0, s1);
-        s2 = dpas_tf32(ak1.s0123, bD0, s2);
-        s3 = dpas_tf32(ak1.s4567, bD0, s3);
-        s0 = dpas_tf32(ak2.s0123, bD1, s0);
-        s1 = dpas_tf32(ak2.s4567, bD1, s1);
-        s2 = dpas_tf32(ak3.s0123, bD1, s2);
-        s3 = dpas_tf32(ak3.s4567, bD1, s3);
+        const float8 bD1 = sg_load_f32_8x16(u_base, w_d, n, w_d, c_x, (int)(t0 + 8)) * ge1;
+        const float8 ak2 = sg_load_f32_16x8(kt_base, kt_p, Q_GDN_D, kt_p, (int)(t0 + 8), (int)d0);
+        const float8 ak3 = sg_load_f32_16x8(kt_base, kt_p, Q_GDN_D, kt_p, (int)(t0 + 8), (int)(d0 + 16));
+        s0 = xmx_dpas_tf32(ak0.s0123, bD0, s0);
+        s1 = xmx_dpas_tf32(ak0.s4567, bD0, s1);
+        s2 = xmx_dpas_tf32(ak1.s0123, bD0, s2);
+        s3 = xmx_dpas_tf32(ak1.s4567, bD0, s3);
+        s0 = xmx_dpas_tf32(ak2.s0123, bD1, s0);
+        s1 = xmx_dpas_tf32(ak2.s4567, bD1, s1);
+        s2 = xmx_dpas_tf32(ak3.s0123, bD1, s2);
+        s3 = xmx_dpas_tf32(ak3.s4567, bD1, s3);
       } else {
-        s0 = dpas_tf32(ak0.s0123, bD0, s0);
-        s1 = dpas_tf32(ak0.s4567, bD0, s1);
-        s2 = dpas_tf32(ak1.s0123, bD0, s2);
-        s3 = dpas_tf32(ak1.s4567, bD0, s3);
+        s0 = xmx_dpas_tf32(ak0.s0123, bD0, s0);
+        s1 = xmx_dpas_tf32(ak0.s4567, bD0, s1);
+        s2 = xmx_dpas_tf32(ak1.s0123, bD0, s2);
+        s3 = xmx_dpas_tf32(ak1.s4567, bD0, s3);
       }
     }
   }
@@ -499,11 +465,11 @@ REQD_SG __kernel void p_gdn_intra_out(__global const float *u, uint nch, __globa
   // 1. M_qk = tril(Q @ K^T) in registers.
   float8 mq0 = (float8)(0.0f), mq1 = (float8)(0.0f), mq2 = (float8)(0.0f), mq3 = (float8)(0.0f);
   for (uint dd = 0; dd < Q_GDN_D; dd += 8) {
-    const float4 aQ = blk_read_8x8(q_base, w_d, len, pitch_u, (int)dd, (int)r_sg);
-    if (0 <= (sg >> 1)) mq0 = dpas_tf32(aQ, blk_read_t16x8(k_base, w_d, len, pitch_u, (int)dd, 0), mq0);
-    if (1 <= (sg >> 1)) mq1 = dpas_tf32(aQ, blk_read_t16x8(k_base, w_d, len, pitch_u, (int)dd, 16), mq1);
-    if (2 <= (sg >> 1)) mq2 = dpas_tf32(aQ, blk_read_t16x8(k_base, w_d, len, pitch_u, (int)dd, 32), mq2);
-    if (3 <= (sg >> 1)) mq3 = dpas_tf32(aQ, blk_read_t16x8(k_base, w_d, len, pitch_u, (int)dd, 48), mq3);
+    const float4 aQ = sg_load_f32_8x8(q_base, w_d, len, pitch_u, (int)dd, (int)r_sg);
+    if (0 <= (sg >> 1)) mq0 = xmx_dpas_tf32(aQ, sg_load_f32_t16x8(k_base, w_d, len, pitch_u, (int)dd, 0), mq0);
+    if (1 <= (sg >> 1)) mq1 = xmx_dpas_tf32(aQ, sg_load_f32_t16x8(k_base, w_d, len, pitch_u, (int)dd, 16), mq1);
+    if (2 <= (sg >> 1)) mq2 = xmx_dpas_tf32(aQ, sg_load_f32_t16x8(k_base, w_d, len, pitch_u, (int)dd, 32), mq2);
+    if (3 <= (sg >> 1)) mq3 = xmx_dpas_tf32(aQ, sg_load_f32_t16x8(k_base, w_d, len, pitch_u, (int)dd, 48), mq3);
   }
 
   // 2. Scale M_qk by intra-chunk decays and zero the upper triangle.
@@ -530,38 +496,38 @@ REQD_SG __kernel void p_gdn_intra_out(__global const float *u, uint nch, __globa
   #undef M_DEC
 
   // 3. Accumulate all 128 output columns so each c8x16_to_a8x8 shuffle and RMS reduction runs once per row.
-  float8 o0 = blk_read_8x16(r_base, w_d, len, pitch_raw, 0,   (int)r_sg);
-  float8 o1 = blk_read_8x16(r_base, w_d, len, pitch_raw, 16,  (int)r_sg);
-  float8 o2 = blk_read_8x16(r_base, w_d, len, pitch_raw, 32,  (int)r_sg);
-  float8 o3 = blk_read_8x16(r_base, w_d, len, pitch_raw, 48,  (int)r_sg);
-  float8 o4 = blk_read_8x16(r_base, w_d, len, pitch_raw, 64,  (int)r_sg);
-  float8 o5 = blk_read_8x16(r_base, w_d, len, pitch_raw, 80,  (int)r_sg);
-  float8 o6 = blk_read_8x16(r_base, w_d, len, pitch_raw, 96,  (int)r_sg);
-  float8 o7 = blk_read_8x16(r_base, w_d, len, pitch_raw, 112, (int)r_sg);
+  float8 o0 = sg_load_f32_8x16(r_base, w_d, len, pitch_raw, 0,   (int)r_sg);
+  float8 o1 = sg_load_f32_8x16(r_base, w_d, len, pitch_raw, 16,  (int)r_sg);
+  float8 o2 = sg_load_f32_8x16(r_base, w_d, len, pitch_raw, 32,  (int)r_sg);
+  float8 o3 = sg_load_f32_8x16(r_base, w_d, len, pitch_raw, 48,  (int)r_sg);
+  float8 o4 = sg_load_f32_8x16(r_base, w_d, len, pitch_raw, 64,  (int)r_sg);
+  float8 o5 = sg_load_f32_8x16(r_base, w_d, len, pitch_raw, 80,  (int)r_sg);
+  float8 o6 = sg_load_f32_8x16(r_base, w_d, len, pitch_raw, 96,  (int)r_sg);
+  float8 o7 = sg_load_f32_8x16(r_base, w_d, len, pitch_raw, 112, (int)r_sg);
 
   #define DO_MQ_DELTA(cp, mqv)                                                                 \
     if ((cp) <= (sg >> 1)) {                                                                   \
       const float4 a0 = c8x16_to_a8x8((mqv), 0, lane);                                         \
       const uint k0 = (cp) * 16;                                                               \
-      o0 = dpas_tf32(a0, blk_read_8x16(d_base, w_d, len, w_d, 0,   (int)k0), o0);              \
-      o1 = dpas_tf32(a0, blk_read_8x16(d_base, w_d, len, w_d, 16,  (int)k0), o1);              \
-      o2 = dpas_tf32(a0, blk_read_8x16(d_base, w_d, len, w_d, 32,  (int)k0), o2);              \
-      o3 = dpas_tf32(a0, blk_read_8x16(d_base, w_d, len, w_d, 48,  (int)k0), o3);              \
-      o4 = dpas_tf32(a0, blk_read_8x16(d_base, w_d, len, w_d, 64,  (int)k0), o4);              \
-      o5 = dpas_tf32(a0, blk_read_8x16(d_base, w_d, len, w_d, 80,  (int)k0), o5);              \
-      o6 = dpas_tf32(a0, blk_read_8x16(d_base, w_d, len, w_d, 96,  (int)k0), o6);              \
-      o7 = dpas_tf32(a0, blk_read_8x16(d_base, w_d, len, w_d, 112, (int)k0), o7);              \
+      o0 = xmx_dpas_tf32(a0, sg_load_f32_8x16(d_base, w_d, len, w_d, 0,   (int)k0), o0);       \
+      o1 = xmx_dpas_tf32(a0, sg_load_f32_8x16(d_base, w_d, len, w_d, 16,  (int)k0), o1);       \
+      o2 = xmx_dpas_tf32(a0, sg_load_f32_8x16(d_base, w_d, len, w_d, 32,  (int)k0), o2);       \
+      o3 = xmx_dpas_tf32(a0, sg_load_f32_8x16(d_base, w_d, len, w_d, 48,  (int)k0), o3);       \
+      o4 = xmx_dpas_tf32(a0, sg_load_f32_8x16(d_base, w_d, len, w_d, 64,  (int)k0), o4);       \
+      o5 = xmx_dpas_tf32(a0, sg_load_f32_8x16(d_base, w_d, len, w_d, 80,  (int)k0), o5);       \
+      o6 = xmx_dpas_tf32(a0, sg_load_f32_8x16(d_base, w_d, len, w_d, 96,  (int)k0), o6);       \
+      o7 = xmx_dpas_tf32(a0, sg_load_f32_8x16(d_base, w_d, len, w_d, 112, (int)k0), o7);       \
       if (k0 + 8 <= r_sg) {                                                                    \
         const float4 a1 = c8x16_to_a8x8((mqv), 8, lane);                                       \
         const uint k1 = k0 + 8;                                                                \
-        o0 = dpas_tf32(a1, blk_read_8x16(d_base, w_d, len, w_d, 0,   (int)k1), o0);            \
-        o1 = dpas_tf32(a1, blk_read_8x16(d_base, w_d, len, w_d, 16,  (int)k1), o1);            \
-        o2 = dpas_tf32(a1, blk_read_8x16(d_base, w_d, len, w_d, 32,  (int)k1), o2);            \
-        o3 = dpas_tf32(a1, blk_read_8x16(d_base, w_d, len, w_d, 48,  (int)k1), o3);            \
-        o4 = dpas_tf32(a1, blk_read_8x16(d_base, w_d, len, w_d, 64,  (int)k1), o4);            \
-        o5 = dpas_tf32(a1, blk_read_8x16(d_base, w_d, len, w_d, 80,  (int)k1), o5);            \
-        o6 = dpas_tf32(a1, blk_read_8x16(d_base, w_d, len, w_d, 96,  (int)k1), o6);            \
-        o7 = dpas_tf32(a1, blk_read_8x16(d_base, w_d, len, w_d, 112, (int)k1), o7);            \
+        o0 = xmx_dpas_tf32(a1, sg_load_f32_8x16(d_base, w_d, len, w_d, 0,   (int)k1), o0);     \
+        o1 = xmx_dpas_tf32(a1, sg_load_f32_8x16(d_base, w_d, len, w_d, 16,  (int)k1), o1);     \
+        o2 = xmx_dpas_tf32(a1, sg_load_f32_8x16(d_base, w_d, len, w_d, 32,  (int)k1), o2);     \
+        o3 = xmx_dpas_tf32(a1, sg_load_f32_8x16(d_base, w_d, len, w_d, 48,  (int)k1), o3);     \
+        o4 = xmx_dpas_tf32(a1, sg_load_f32_8x16(d_base, w_d, len, w_d, 64,  (int)k1), o4);     \
+        o5 = xmx_dpas_tf32(a1, sg_load_f32_8x16(d_base, w_d, len, w_d, 80,  (int)k1), o5);     \
+        o6 = xmx_dpas_tf32(a1, sg_load_f32_8x16(d_base, w_d, len, w_d, 96,  (int)k1), o6);     \
+        o7 = xmx_dpas_tf32(a1, sg_load_f32_8x16(d_base, w_d, len, w_d, 112, (int)k1), o7);     \
       }                                                                                        \
     }
   DO_MQ_DELTA(0, mq0);
@@ -589,7 +555,7 @@ REQD_SG __kernel void p_gdn_intra_out(__global const float *u, uint nch, __globa
 
   #define STORE_OUT16(cb, ov)                                                                         \
     do {                                                                                              \
-      const float8 zv = blk_read_8x16(z_base, w_d, len, pitch_raw, (int)((cb) * 16), (int)r_sg);      \
+      const float8 zv = sg_load_f32_8x16(z_base, w_d, len, pitch_raw, (int)((cb) * 16), (int)r_sg);   \
       const float8 out_v = (ov) * inv_rms * norm[(cb) * 16 + lane] * (1.0f / (1.0f + exp(-zv)));      \
       ushort dst16[8] = {as_ushort(convert_half(out_v.s0)), as_ushort(convert_half(out_v.s1)),        \
                          as_ushort(convert_half(out_v.s2)), as_ushort(convert_half(out_v.s3)),        \
