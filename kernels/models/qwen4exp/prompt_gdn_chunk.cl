@@ -14,6 +14,8 @@
 
 #ifndef ENGINE_HPG
 
+#include "qwen-family/gdn_wy.h"
+
 static inline short8 blk_read_16b_8x16(__global const half *base, uint w_b, uint h, uint p_b, int x, int y) {
   ushort d[8];
   intel_sub_group_2d_block_read_16b_8r16x1c((__global void *)base, w_b, h, p_b, (int2)(x, y), d);
@@ -44,18 +46,6 @@ static inline int8 pack_dpas_b_f16(float8 r0, float8 r1) {
 }
 
 static inline float fast_silu(float x) { return x * native_recip(1.0f + exp(-x)); }
-
-#define STORE_F8_SLM_COL(dst, r0, col, v) \
-  do {                                    \
-    (dst)[(r0) + 0][(col)] = (v).s0;      \
-    (dst)[(r0) + 1][(col)] = (v).s1;      \
-    (dst)[(r0) + 2][(col)] = (v).s2;      \
-    (dst)[(r0) + 3][(col)] = (v).s3;      \
-    (dst)[(r0) + 4][(col)] = (v).s4;      \
-    (dst)[(r0) + 5][(col)] = (v).s5;      \
-    (dst)[(r0) + 6][(col)] = (v).s6;      \
-    (dst)[(r0) + 7][(col)] = (v).s7;      \
-  } while (0)
 
 static inline float f8_get(float8 v, uint m) {
   switch (m) {
@@ -249,124 +239,7 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const half *u16, uint nch, __global
   #undef WRITE_L
   barrier(CLK_LOCAL_MEM_FENCE);
 
-  // 2. Invert unit lower-triangular (I + L) -> T_inv in-place in lL (8->16->32->64) in FP32/TF32.
-  {
-    const uint b0 = sg * 8;
-    float c0 = lane == 0 ? 1.0f : 0.0f, c1 = lane == 1 ? 1.0f : 0.0f,
-          c2 = lane == 2 ? 1.0f : 0.0f, c3 = lane == 3 ? 1.0f : 0.0f,
-          c4 = lane == 4 ? 1.0f : 0.0f, c5 = lane == 5 ? 1.0f : 0.0f,
-          c6 = lane == 6 ? 1.0f : 0.0f, c7 = lane == 7 ? 1.0f : 0.0f;
-    if (1 > lane) c1 = -(lL[b0 + 1][b0 + 0] * c0);
-    if (2 > lane) c2 = -(lL[b0 + 2][b0 + 0] * c0 + lL[b0 + 2][b0 + 1] * c1);
-    if (3 > lane) c3 = -(lL[b0 + 3][b0 + 0] * c0 + lL[b0 + 3][b0 + 1] * c1 + lL[b0 + 3][b0 + 2] * c2);
-    if (4 > lane)
-      c4 = -(lL[b0 + 4][b0 + 0] * c0 + lL[b0 + 4][b0 + 1] * c1 + lL[b0 + 4][b0 + 2] * c2 + lL[b0 + 4][b0 + 3] * c3);
-    if (5 > lane)
-      c5 = -(lL[b0 + 5][b0 + 0] * c0 + lL[b0 + 5][b0 + 1] * c1 + lL[b0 + 5][b0 + 2] * c2 + lL[b0 + 5][b0 + 3] * c3 +
-             lL[b0 + 5][b0 + 4] * c4);
-    if (6 > lane)
-      c6 = -(lL[b0 + 6][b0 + 0] * c0 + lL[b0 + 6][b0 + 1] * c1 + lL[b0 + 6][b0 + 2] * c2 + lL[b0 + 6][b0 + 3] * c3 +
-             lL[b0 + 6][b0 + 4] * c4 + lL[b0 + 6][b0 + 5] * c5);
-    if (7 > lane)
-      c7 = -(lL[b0 + 7][b0 + 0] * c0 + lL[b0 + 7][b0 + 1] * c1 + lL[b0 + 7][b0 + 2] * c2 + lL[b0 + 7][b0 + 3] * c3 +
-             lL[b0 + 7][b0 + 4] * c4 + lL[b0 + 7][b0 + 5] * c5 + lL[b0 + 7][b0 + 6] * c6);
-    // Each lane still needs coefficients in columns that other lanes replace.
-    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    if (lane < 1) lL[b0 + 1][b0 + lane] = c1;
-    if (lane < 2) lL[b0 + 2][b0 + lane] = c2;
-    if (lane < 3) lL[b0 + 3][b0 + lane] = c3;
-    if (lane < 4) lL[b0 + 4][b0 + lane] = c4;
-    if (lane < 5) lL[b0 + 5][b0 + lane] = c5;
-    if (lane < 6) lL[b0 + 6][b0 + lane] = c6;
-    if (lane < 7) lL[b0 + 7][b0 + lane] = c7;
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  if (sg < 4) {
-    const uint b = sg * 16, l8 = lane & 7, r_l = b + 8 + (lane >> 3);
-    const float4 aL = (float4)(lL[r_l][b + l8], lL[r_l + 2][b + l8], lL[r_l + 4][b + l8], lL[r_l + 6][b + l8]);
-    const float8 bT0 = (lane < 8)
-                           ? (float8)(lL[b + 0][b + lane], lL[b + 1][b + lane], lL[b + 2][b + lane], lL[b + 3][b + lane],
-                                      lL[b + 4][b + lane], lL[b + 5][b + lane], lL[b + 6][b + lane], lL[b + 7][b + lane])
-                           : (float8)(0.0f);
-    const float8 zv = intel_sub_group_tf32_tf32_matrix_mad_k8(aL, bT0, (float8)(0.0f));
-    if (lane < 8) STORE_F8_SLM_COL(lTmp, sg * 8, lane, zv);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (sg < 4) {
-    const uint b = sg * 16, l8 = lane & 7, r_t = b + 8 + (lane >> 3), z0 = sg * 8;
-    const float4 aT1 = (float4)(lL[r_t][b + 8 + l8], lL[r_t + 2][b + 8 + l8], lL[r_t + 4][b + 8 + l8],
-                                lL[r_t + 6][b + 8 + l8]);
-    const float8 bZ = (lane < 8)
-                          ? (float8)(lTmp[z0 + 0][lane], lTmp[z0 + 1][lane], lTmp[z0 + 2][lane], lTmp[z0 + 3][lane],
-                                     lTmp[z0 + 4][lane], lTmp[z0 + 5][lane], lTmp[z0 + 6][lane], lTmp[z0 + 7][lane])
-                          : (float8)(0.0f);
-    const float8 tv = -intel_sub_group_tf32_tf32_matrix_mad_k8(aT1, bZ, (float8)(0.0f));
-    if (lane < 8) STORE_F8_SLM_COL(lL, b + 8, b + lane, tv);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  if (sg < 4) {
-    const uint blk = (sg >> 1) * 32, rp = (sg & 1) * 8, z_off = (sg >> 1) * 16;
-    float8 zv = (float8)(0.0f);
-    for (uint kk = 0; kk < 16; kk += 8) {
-      const uint r_l = blk + 16 + rp + (lane >> 3), c_l = blk + kk + (lane & 7);
-      const float4 aL = (float4)(lL[r_l][c_l], lL[r_l + 2][c_l], lL[r_l + 4][c_l], lL[r_l + 6][c_l]);
-      const float8 bT0 = (float8)(lL[blk + kk + 0][blk + lane], lL[blk + kk + 1][blk + lane],
-                                  lL[blk + kk + 2][blk + lane], lL[blk + kk + 3][blk + lane],
-                                  lL[blk + kk + 4][blk + lane], lL[blk + kk + 5][blk + lane],
-                                  lL[blk + kk + 6][blk + lane], lL[blk + kk + 7][blk + lane]);
-      zv = intel_sub_group_tf32_tf32_matrix_mad_k8(aL, bT0, zv);
-    }
-    STORE_F8_SLM_COL(lTmp, z_off + rp, lane, zv);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (sg < 4) {
-    const uint blk = (sg >> 1) * 32, rp = (sg & 1) * 8, z_off = (sg >> 1) * 16;
-    float8 tv = (float8)(0.0f);
-    for (uint kk = 0; kk < 16; kk += 8) {
-      const uint r_t = blk + 16 + rp + (lane >> 3), c_t = blk + 16 + kk + (lane & 7);
-      const float4 aT1 = (float4)(lL[r_t][c_t], lL[r_t + 2][c_t], lL[r_t + 4][c_t], lL[r_t + 6][c_t]);
-      const float8 bZ = (float8)(lTmp[z_off + kk + 0][lane], lTmp[z_off + kk + 1][lane],
-                                 lTmp[z_off + kk + 2][lane], lTmp[z_off + kk + 3][lane],
-                                 lTmp[z_off + kk + 4][lane], lTmp[z_off + kk + 5][lane],
-                                 lTmp[z_off + kk + 6][lane], lTmp[z_off + kk + 7][lane]);
-      tv = intel_sub_group_tf32_tf32_matrix_mad_k8(aT1, bZ, tv);
-    }
-    STORE_F8_SLM_COL(lL, blk + 16 + rp, blk + lane, -tv);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  {
-    const uint rp = (sg >> 1) * 8, cp = (sg & 1) * 16;
-    float8 zv = (float8)(0.0f);
-    for (uint kk = 0; kk < 32; kk += 8) {
-      const uint r_l = 32 + rp + (lane >> 3), c_l = kk + (lane & 7);
-      const float4 aL = (float4)(lL[r_l][c_l], lL[r_l + 2][c_l], lL[r_l + 4][c_l], lL[r_l + 6][c_l]);
-      const float8 bT0 = (float8)(lL[kk + 0][cp + lane], lL[kk + 1][cp + lane],
-                                  lL[kk + 2][cp + lane], lL[kk + 3][cp + lane],
-                                  lL[kk + 4][cp + lane], lL[kk + 5][cp + lane],
-                                  lL[kk + 6][cp + lane], lL[kk + 7][cp + lane]);
-      zv = intel_sub_group_tf32_tf32_matrix_mad_k8(aL, bT0, zv);
-    }
-    STORE_F8_SLM_COL(lTmp, rp, cp + lane, zv);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  {
-    const uint rp = (sg >> 1) * 8, cp = (sg & 1) * 16;
-    float8 tv = (float8)(0.0f);
-    for (uint kk = 0; kk < 32; kk += 8) {
-      const uint r_t = 32 + rp + (lane >> 3), c_t = 32 + kk + (lane & 7);
-      const float4 aT1 = (float4)(lL[r_t][c_t], lL[r_t + 2][c_t], lL[r_t + 4][c_t], lL[r_t + 6][c_t]);
-      const float8 bZ = (float8)(lTmp[kk + 0][cp + lane], lTmp[kk + 1][cp + lane],
-                                 lTmp[kk + 2][cp + lane], lTmp[kk + 3][cp + lane],
-                                 lTmp[kk + 4][cp + lane], lTmp[kk + 5][cp + lane],
-                                 lTmp[kk + 6][cp + lane], lTmp[kk + 7][cp + lane]);
-      tv = intel_sub_group_tf32_tf32_matrix_mad_k8(aT1, bZ, tv);
-    }
-    STORE_F8_SLM_COL(lL, 32 + rp, cp + lane, -tv);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
+  gdn_wy_invert64(lL, lTmp);
 
   // 3. W = T_inv @ (beta * gam_in * K) and U = T_inv @ (beta * V) via dpas_f16 (k=16) -> fp16 wu16.
   if (t0 < len) {
@@ -465,14 +338,14 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const half *u16, uint nch, __global
       float8 b0 = (float8)(0.0f), b1 = (float8)(0.0f), b2 = (float8)(0.0f), b3 = (float8)(0.0f); \
       MAT_SLM_STEP16((src), (src_p), 0,  sb01a, sb01b, (r0), a0, a1, a2, a3, b0, b1, b2, b3); \
       MAT_SLM_STEP16((src), (src_p), 16, sb23a, sb23b, (r0), a0, a1, a2, a3, b0, b1, b2, b3); \
-      STORE_F8_SLM_COL(lRed[0][sg_d], 0,  lane, a0);                        \
-      STORE_F8_SLM_COL(lRed[0][sg_d], 8,  lane, a1);                        \
-      STORE_F8_SLM_COL(lRed[0][sg_d], 16, lane, a2);                        \
-      STORE_F8_SLM_COL(lRed[0][sg_d], 24, lane, a3);                        \
-      STORE_F8_SLM_COL(lRed[1][sg_d], 0,  lane, b0);                        \
-      STORE_F8_SLM_COL(lRed[1][sg_d], 8,  lane, b1);                        \
-      STORE_F8_SLM_COL(lRed[1][sg_d], 16, lane, b2);                        \
-      STORE_F8_SLM_COL(lRed[1][sg_d], 24, lane, b3);                        \
+      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 0,  lane, a0);                    \
+      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 8,  lane, a1);                    \
+      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 16, lane, a2);                    \
+      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 24, lane, a3);                    \
+      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 0,  lane, b0);                    \
+      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 8,  lane, b1);                    \
+      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 16, lane, b2);                    \
+      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 24, lane, b3);                    \
     }                                                                       \
     barrier(CLK_LOCAL_MEM_FENCE);                                           \
     if ((r0) + rb < n) {                                                    \
