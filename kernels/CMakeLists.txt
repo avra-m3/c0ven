@@ -1,6 +1,7 @@
 # Kernel modules, built ahead of time by ocloc (cmake/kernels.cmake).
 
 engine_add_kernel_module(smoke SOURCE kernels/smoke.cl)
+engine_add_kernel_module(xmx_tiles_test SOURCE kernels/xmx_tiles_test.cl)
 engine_add_kernel_module(common SOURCE kernels/common.cl)
 # The same for the decode steps of up to 8 rows (STEP_NARROW_ROWS, shared/step.h).
 engine_add_kernel_module(common_r8 SOURCE kernels/common.cl OPTIONS -DSTEP_ROWS=8)

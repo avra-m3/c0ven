@@ -3,6 +3,7 @@
 // kernels/include/builtins.h states. Tolerance 2e-3 of the largest |reference| (TESTING.md, "Tolerances"). The bf16
 // modules with other tiles (gemm_bf16_t4n<TN>) and sub-group counts (gemm_bf16_t4n2s9, gemm_bf16_t4n2s11), and the
 // banded order must give the plain launch's bits, and the second output Y2 of an fp16 product the first's.
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <random>
@@ -30,6 +31,43 @@ float from_bf16(uint16_t h) {
   return f;
 }
 
+void check_tiles(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+  constexpr uint32_t pitch = 64, size = 17 * pitch, count = 16 * (8 + 16 + 16 + 16);
+  constexpr uint16_t sentinel = 0x7e00;
+  auto *src = static_cast<uint16_t *>(rt.alloc_host(size * sizeof(uint16_t), 64));
+  auto *dst = static_cast<uint16_t *>(rt.alloc_host(size * sizeof(uint16_t), 64));
+  auto *cols = static_cast<float *>(rt.alloc_host(256 * sizeof(float)));
+  auto *f = static_cast<uint16_t *>(rt.alloc_host(count * sizeof(uint16_t)));
+  for (uint32_t i = 0; i < size; i++) src[i] = ggml_fp32_to_fp16(float(i + 1));
+  for (int i = 0; i < 256; i++) cols[i] = (i - 127) / 13.0f;
+  for (uint32_t rows : {17u, 6u}) {
+    std::fill_n(dst, size, sentinel);
+    std::fill_n(f, count, sentinel);
+    list.launch(lib.get(0, "xmx_tiles_test", "xmx_tiles_test"), {src, cols, rows, f, dst}, 1, 1, 1, 16);
+    list.synchronize();
+    auto at = [&](uint32_t r, uint32_t c) { return r + 1 < rows ? src[(r + 1) * pitch + 16 + c] : 0; };
+    for (uint32_t lane = 0; lane < 16; lane++) {
+      for (uint32_t j = 0; j < 16; j++) {
+        const uint32_t i = 16 * lane + j;
+        if (j < 8) EXPECT(f[8 * lane + j] == at(j, lane), "A lane %u row %u", lane, j);
+        EXPECT(f[128 + i] == at(j, lane), "VNNI lane %u row %u", lane, j);
+        EXPECT(f[384 + i] == at(lane, j), "transpose lane %u column %u", lane, j);
+        EXPECT(f[640 + i] == ggml_fp32_to_fp16(cols[i]), "pack lane %u row %u", lane, j);
+      }
+    }
+    for (uint32_t i = 0; i < size; i++) {
+      const uint32_t r = i / pitch, c = i % pitch;
+      const bool written = r >= 1 && r < 9 && r < rows && c >= 16 && c < 32;
+      const uint16_t want = written ? ggml_fp32_to_fp16(cols[16 * (c - 16) + r - 1]) : sentinel;
+      EXPECT(dst[i] == want, "store row %u column %u", r, c);
+    }
+  }
+  rt.free(f);
+  rt.free(cols);
+  rt.free(dst);
+  rt.free(src);
+}
+
 }  // namespace
 
 int main() {
@@ -38,6 +76,7 @@ int main() {
   ze::Library lib(rt);
   const uint32_t card = 0;
   ze::List L(rt, card, ze::List::immediate);
+  if (!rt.cards()[card].is_hpg()) check_tiles(rt, lib, L);
   std::mt19937 rng(7);
   std::normal_distribution<float> normal(0.0f, 1.0f);
   int failures = 0;
