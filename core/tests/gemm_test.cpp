@@ -72,14 +72,14 @@ int main() {
         uint32_t zero = 0;
         float scale = 0.5f;
         uint16_t *null = nullptr;
-        L.launch(k, {dW, s.N, s.K, s.K, dX, s.K, dT, dY, s.N, zero, mode, scale, null, zero}, (s.N + 127) / 128,
-                 (s.T + 63) / 64, 1, 64);
+        L.launch(k, {dW, s.N, s.K, s.K, dX, s.K, dT, dY, s.N, zero, mode, scale, null, zero, zero, zero},
+                 (s.N + 127) / 128, (s.T + 63) / 64, 1, 64);
         L.synchronize();
         std::vector<float> y0(dY, dY + (size_t)s.T * s.N);
         for (uint32_t band : {1u, 4u}) {
           std::fill(dY, dY + (size_t)s.T * s.N, NAN);
-          L.launch(k, {dW, s.N, s.K, s.K, dX, s.K, dT, dY, s.N, zero, mode, scale, null, band}, (s.N + 127) / 128,
-                   (s.T + 63) / 64, 1, 64);
+          L.launch(k, {dW, s.N, s.K, s.K, dX, s.K, dT, dY, s.N, zero, mode, scale, null, band, zero, zero},
+                   (s.N + 127) / 128, (s.T + 63) / 64, 1, 64);
           L.synchronize();
           bool same = std::memcmp(y0.data(), dY, y0.size() * 4) == 0;
           failures += !same;
@@ -92,7 +92,7 @@ int main() {
             std::string mod = "gemm_bf16_t4n" + std::to_string(tn);
             if (sg != 4) mod += "s" + std::to_string(sg);
             L.launch(lib.get(card, mod, "gemm"),
-                     {dW, s.N, s.K, s.K, dX, s.K, dT, dY, s.N, zero, mode, scale, null, zero},
+                     {dW, s.N, s.K, s.K, dX, s.K, dT, dY, s.N, zero, mode, scale, null, zero, zero, zero},
                      (s.N + 16 * sg * tn - 1) / (16 * sg * tn), (s.T + 31) / 32, 1, 16 * sg);
             L.synchronize();
             bool same = std::memcmp(y0.data(), dY, y0.size() * 4) == 0;
@@ -109,13 +109,31 @@ int main() {
           auto *h2 = static_cast<uint16_t *>(rt.alloc_host(n16 * 2));
           std::fill(h1, h1 + n16, 0xffff);
           std::fill(h2, h2 + n16, 0);
-          L.launch(k, {dW, s.N, s.K, s.K, dX, s.K, dT, (float *)h1, s.N, 1u, mode, scale, h2, zero}, (s.N + 127) / 128,
-                   (s.T + 63) / 64, 1, 64);
+          L.launch(k, {dW, s.N, s.K, s.K, dX, s.K, dT, (float *)h1, s.N, 1u, mode, scale, h2, zero, zero, s.T},
+                   (s.N + 127) / 128, (s.T + 63) / 64, 1, 64);
           L.synchronize();
           bool same = std::memcmp(h1, h2, n16 * 2) == 0;
           failures += !same;
           std::printf("%s T %4u N %4u K %5u mode %u: fp16 Y2 %s\n", bf ? "bf16" : "fp16", s.T, s.N, s.K, mode,
                       same ? "same bits as Y" : "FAIL, not Y's bits");
+          if (s.T >= 2) {
+            const uint32_t y2_r0 = s.T / 3, y2_r1 = (2 * s.T) / 3 + 1;
+            std::fill(h2, h2 + n16, 0xa5a5);
+            L.launch(k, {dW, s.N, s.K, s.K, dX, s.K, dT, (float *)h1, s.N, 1u, mode, scale, h2, zero, y2_r0, y2_r1},
+                     (s.N + 127) / 128, (s.T + 63) / 64, 1, 64);
+            L.synchronize();
+            bool ok = true;
+            for (uint32_t t = 0; t < s.T && ok; t++) {
+              const size_t off = (size_t)t * s.N;
+              if (t >= y2_r0 && t < y2_r1)
+                ok = std::memcmp(h1 + off, h2 + off, (size_t)s.N * 2) == 0;
+              else
+                for (uint32_t col = 0; col < s.N; col++) ok &= h2[off + col] == 0xa5a5;
+            }
+            failures += !ok;
+            std::printf("%s T %4u N %4u K %5u mode %u: fp16 Y2 [%u,%u) %s\n", bf ? "bf16" : "fp16", s.T, s.N, s.K,
+                        mode, y2_r0, y2_r1, ok ? "PASS" : "FAIL");
+          }
           rt.free(h1);
           rt.free(h2);
         }

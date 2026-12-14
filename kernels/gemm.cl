@@ -49,11 +49,11 @@ static inline void gemm_acc(__global const ushort *W, uint N, uint K, uint ldw, 
 
 // A work-group takes 8 TM tokens by 64 TN rows: groups (ceil(N / (64 TN)), ceil(max tokens / (8 TM))), 64 work-items.
 // K a multiple of 16; W, X 64-byte aligned, rows ldw, ldx elements apart, multiples of 32. Y: f32, or fp16 if yhalf.
-// Y2 (yhalf only, N a multiple of 16 TN): the other card's copy of Y, rows ldy apart, 16-byte aligned. band > 0 runs
+// Y2 (yhalf only, N a multiple of 16 TN): the other card's copy of Y (rows [y2_r0, y2_r1)), rows ldy apart, 16-byte aligned. band > 0 runs
 // bands of `band` row blocks, every token block of one before the next. Neither tiles nor bands change a sum's order.
 REQD_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *X, uint ldx,
                            __global const uint *ntok, __global float *Y, uint ldy, uint yhalf, uint mode, float scale,
-                           __global ushort *Y2, uint band) {
+                           __global ushort *Y2, uint band, uint y2_r0, uint y2_r1) {
   const uint lane = sg_lane();
   uint gn = get_group_id(0), gt = get_group_id(1);
   // A band's weights stay in L2 (docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-gemm-bands).
@@ -73,6 +73,7 @@ REQD_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ldw, _
   // stores bound a short K's product.
   const uint esize = yhalf ? 2 : 4;
   const bool block2d = ((ldy * esize) % 64) == 0 && (((ulong)Y) % 64) == 0;
+  const bool write_y2 = Y2 && yhalf && t0 < y2_r1 && t0 + 8 * TM > y2_r0;
   __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++) {
     ushort h[TN][8];
     float r[TN][8];
@@ -108,10 +109,11 @@ REQD_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ldw, _
       }
     }
     // One block write a token: small stores cross PCIe slowly (docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-exchange-stores).
-    if (Y2 && yhalf)
+    if (write_y2 && t0 + 8 * i < y2_r1 && t0 + 8 * i + 8 > y2_r0)
       __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
         const uint t = t0 + 8 * i + m;
         if (t >= T) break;
+        if (t < y2_r0 || t >= y2_r1) continue;
 #if TN == 2
         intel_sub_group_block_write_us2(Y2 + (ulong)t * ldy + n0, (ushort2)(h[0][m], h[1][m]));
 #else

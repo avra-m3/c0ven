@@ -167,7 +167,7 @@ int main() {
       ze::List &L = c == 0 ? list0 : list1;
       L.launch(lib.get(dev, "gemm_bf16", "gemm"),
                {d[c].W, router_n, Q_EMBD, Q_EMBD, d[c].xb, Q_EMBD, &pp->n, d[c].rl, router_n, zero, zero, one, null16,
-                zero},
+                zero, zero, zero},
                (router_n + 127) / 128, (T + 63) / 64, 1, 64);
       L.launch(lib.get(dev, "qwen4_35b_prompt", "p_router"), {d[c].rl, pp, d[c].ids, d[c].w}, (T + 3) / 4, 1, 1, 128);
     }
@@ -427,8 +427,8 @@ int main() {
       L.copy(dout2, init_out.data(), init_out.size() * sizeof(uint16_t));
       L.synchronize();
       uint16_t *out2_arg = two_cards ? dout2 : nullptr;
-      L.launch(lib.get(card, "qwen4_35b_prompt", "p_moe_combine"), {dy, dinv, dw, ds, drl, pp, dout, out2_arg},
-               Q_EMBD / 256, T, 1, 64);
+      L.launch(lib.get(card, "qwen4_35b_prompt", "p_moe_combine"),
+               {dy, dinv, dw, ds, drl, pp, dout, out2_arg, 0u, T, 0u, two_cards ? T : 0u}, Q_EMBD / 512, T, 1, 64);
       L.synchronize();
       L.copy(got.data(), dout, got.size() * sizeof(uint16_t));
       L.copy(got2.data(), dout2, got2.size() * sizeof(uint16_t));
