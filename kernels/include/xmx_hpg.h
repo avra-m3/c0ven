@@ -12,6 +12,13 @@ typedef int8 xmx_a_t;
 static inline float8 xmx_dpas_f16(xmx_a_t a, int8 b, float8 c) {
   return intel_sub_group_f16_f16_matrix_mad_k16(a, b, c);
 }
+
+// For the first DPAS of a block with a live accumulator. IGC's Wa_18023229625 writes a dummy
+// product to the same destination. A zero src0 keeps the live sum out of that register.
+static inline float8 xmx_dpas_f16_first(xmx_a_t a, int8 b, float8 sum) {
+  return sum + xmx_dpas_f16(a, b, (float8)0.0f);
+}
+
 static inline float8 xmx_dpas_bf16(xmx_a_t a, int8 b, float8 c) {
   return intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c);
 }
