@@ -1,9 +1,6 @@
-// Level 3 (docs/TESTING.md): Qwen4's p_kv16 (kernels/models/qwen4/prompt.cl), which turns a sequence's 8-bit K and V
-// into the fp16 rows p_attn_xmx reads, against unpacking the same Q8_0 blocks one value at a time. Both of its paths:
-// K and V in card memory through the page table, and K and V read page by page from their host copy (a streamed
-// cache). One and two KV heads, as on two cards and one; the last page partly filled, its unused cells and every page
-// the slot does not own filled with bytes that make NaN. The fp16 values must match bit for bit, and nothing may be
-// written past the sequence's end.
+// Level 3 (docs/TESTING.md): both Qwen models' p_kv16 against scalar Q8_0 unpacking, bit for bit.
+// Shuffled pages cover resident and streamed KV with one or two heads. Unused cells contain NaN bytes.
+// Output beyond the prefix and all output for short runs must stay untouched.
 #include <algorithm>
 #include <cstring>
 #include <numeric>
@@ -40,7 +37,7 @@ int main() {
     std::shuffle(owned.begin(), owned.end(), rng);
     auto *pt = static_cast<uint32_t *>(rt.alloc_host(pages * sizeof(uint32_t)));
     for (uint32_t p = 0; p < npp; p++) pt[slot * npp + p] = owned[p], pt[(slot ^ 1) * npp + p] = owned[npp + p];
-    for (Case cs : {Case{0, 13}, Case{37, 22}, Case{200, 54}}) {
+    for (Case cs : {Case{37, PROMPT_SHORT_RUN}, Case{0, 13}, Case{37, 22}, Case{200, 54}}) {
       const uint32_t end = cs.pos0 + cs.n;
       // Every cell starts as NaN bytes; the sequence's cells then get Q8_0 blocks of random scales and values.
       std::vector<uint8_t> kc(cache_bytes, 0xff), vc(cache_bytes, 0xff);
@@ -56,7 +53,7 @@ int main() {
           }
       // The reference: value i of a head row is quant i % 32 of block i / 32 times the block's scale, rounded to fp16.
       std::vector<uint16_t> want[2];
-      for (int v = 0; v < 2; v++) {
+      for (int v = 0; v < 2 && cs.n > PROMPT_SHORT_RUN; v++) {
         want[v].assign((size_t)end * nkv * Q_ATT_D, 0);
         for (uint32_t pos = 0; pos < end; pos++)
           for (uint32_t h = 0; h < nkv; h++) {
@@ -83,31 +80,33 @@ int main() {
       const size_t out = (size_t)(end + 2 * KV_PAGE_CELLS) * nkv * Q_ATT_D;
       auto *kh = static_cast<uint16_t *>(rt.alloc_host(out * 2)), *vh = static_cast<uint16_t *>(rt.alloc_host(out * 2));
       L.synchronize();
-      for (bool streamed : {false, true})
-        // The engine launches 4,096 groups; 3 makes each group take many rows or pages.
-        for (uint32_t groups : {4096u, 3u}) {
-          std::fill(kh, kh + out, guard);
-          std::fill(vh, vh + out, guard);
-          const void *sk = streamed ? hk : nullptr, *sv = streamed ? hv : nullptr;
-          L.launch(lib.get(card, "qwen4_35b_prompt", "p_kv16"), {dkc, dvc, pt, npp, nkv, pp, kh, vh, sk, sv}, 1,
-                   groups, 1, 64);
-          L.synchronize();
-          const char *path = streamed ? "streamed" : "card memory";
-          for (int v = 0; v < 2; v++) {
-            const uint16_t *got = v ? vh : kh;
-            const size_t n = want[v].size();
-            const size_t bad = std::mismatch(want[v].begin(), want[v].end(), got).first - want[v].begin();
-            EXPECT(bad == n,
-                   "%s, %u KV heads, positions %u-%u, %s, %u groups: position %zu head %zu value %zu is %04x, not %04x",
-                   v ? "V" : "K", nkv, cs.pos0, end - 1, path, groups, bad / (nkv * Q_ATT_D), bad / Q_ATT_D % nkv,
-                   bad % Q_ATT_D, got[bad], want[v][bad]);
-            EXPECT(std::all_of(got + n, got + out, [](uint16_t x) { return x == guard; }),
-                   "%s, %u KV heads, positions %u-%u, %s, %u groups: written past position %u", v ? "V" : "K", nkv,
-                   cs.pos0, end - 1, path, groups, end - 1);
+      for (const char *module : {"qwen4_35b_prompt", "qwen4exp_prompt", "qwen4exp_prompt_e256"})
+        for (bool streamed : {false, true})
+          // The engine launches 4,096 groups; 3 makes each group take many rows or pages.
+          for (uint32_t groups : {4096u, 3u}) {
+            const char *path = streamed ? "streamed" : "card memory";
+            std::printf("%s p_kv16, %u KV heads, positions %u-%u, %s, %u groups\n", module, nkv, cs.pos0, end - 1,
+                        path, groups);
+            std::fill(kh, kh + out, guard);
+            std::fill(vh, vh + out, guard);
+            const void *sk = streamed ? hk : nullptr, *sv = streamed ? hv : nullptr;
+            L.launch(lib.get(card, module, "p_kv16"), {dkc, dvc, pt, npp, nkv, pp, kh, vh, sk, sv}, 1,
+                     groups, 1, 64);
+            L.synchronize();
+            for (int v = 0; v < 2; v++) {
+              const uint16_t *got = v ? vh : kh;
+              const size_t n = want[v].size();
+              const size_t bad = std::mismatch(want[v].begin(), want[v].end(), got).first - want[v].begin();
+              EXPECT(bad == n,
+                     "%s, %u KV heads, positions %u-%u, %s, %u groups: position %zu head %zu value %zu is %04x, not %04x",
+                     v ? "V" : "K", nkv, cs.pos0, end - 1, path, groups, bad / (nkv * Q_ATT_D), bad / Q_ATT_D % nkv,
+                     bad % Q_ATT_D, got[bad], want[v][bad]);
+              EXPECT(std::all_of(got + n, got + out, [](uint16_t x) { return x == guard; }),
+                     "%s, %u KV heads, positions %u-%u, %s, %u groups: written past position %u", v ? "V" : "K", nkv,
+                     cs.pos0, end - 1, path, groups, end - 1);
+            }
+            cases++;
           }
-          std::printf("p_kv16, %u KV heads, positions %u-%u, %s, %u groups: ok\n", nkv, cs.pos0, end - 1, path, groups);
-          cases++;
-        }
       for (void *p : {dkc, dvc}) rt.free(p);
       for (void *p : {(void *)hk, (void *)hv, (void *)pp, (void *)kh, (void *)vh}) rt.free(p);
     }
