@@ -21,7 +21,8 @@ int main() {
   if (test::gpus() == 0) return test::no_gpu();
   ze::Runtime rt;
   ze::Library lib(rt);
-  const uint32_t card = 0, n = 40;
+  static_assert(Q_ATT_XMX_SG == 16, "attn_test launches 16 sub-groups for both models");
+  const uint32_t card = 0, n = 41;  // One row in Flash-Next's last work-group with either card count.
   ze::List L(rt, card, ze::List::immediate);
   std::mt19937 rng(5);
   std::normal_distribution<float> normal(0.0f, 1.0f);
