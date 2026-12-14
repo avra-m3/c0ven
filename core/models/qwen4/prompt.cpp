@@ -513,8 +513,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       p1 = c == 0 ? mine : P.part;
     }
     if (next_norm)
-      L.launch(q4("p_hc_combine_norm"), {p0, p1, inj, next_norm, pp, P.R, P.rr, P.nb, r0, r1}, shape_.hc, r1 - r0, 1,
-               256);
+      L.launch(q4("p_hc_combine_norm"), {p0, p1, inj, next_norm, pp, P.R, P.rr, P.nb, r0, r1}, 1, r1 - r0, 1, 256);
     else
       L.launch(q4("p_hc_combine"), {p0, p1, inj, pp, P.R, r0, r1}, shape_.embd / 64, r1 - r0, 1, 64);
   };
@@ -540,9 +539,13 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
          P.a + (size_t)r0 * shape_.hc_dim(), shape_.hc_dim(), true, 0, one, nullptr, 4, 2, nullptr, 4, nown, rows);
     const bool send = r1 - r0 < T;
     L.launch(q4("p_hc_mix"), {P.R, P.rr, Ly.hc_norm[i], P.a, pp, P.x16, P.xb, r0, r1, send ? peer->x16 : nullptr,
-                              send ? peer->xb : nullptr},
+                              nullptr},
              shape_.embd / 256, rows, 1, 64, 1, 1, send ? (*pevents_)[pev(kMix, block, c)] : nullptr);
-    if (send) L.wait({(*pevents_)[pev(kMix, block, 1 - c)]});
+    if (send) {
+      L.wait({(*pevents_)[pev(kMix, block, 1 - c)]});
+      const uint other_r0 = (1 - c) * half, other_r1 = other_r0 + half;
+      L.launch(q4("p_f16_to_bf16"), {P.x16, P.xb, pp, other_r0, other_r1}, shape_.embd / 256, half, 1, 64);
+    }
   };
 
   L.launch(q4("p_hc_init"), {pembed_, pp, P.R}, shape_.hc_dim() / 64, T, 1, 64);
@@ -718,7 +721,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     }
     L.signal((*pevents_)[pev(kFree, l, c)]);
     L.launch(q4("p_moe_combine"), {P.yg, P.inv, P.w, P.s, P.rl, pp, P.part, peer_part(1)},
-             shape_.embd / 128, T, 1, 64, 1, 1, sent(1));
+             shape_.embd / 256, T, 1, 64, 1, 1, sent(1));
     exchange(l, 1, P.inj[1], l >= 1 && l + 1 < shape_.layers ? card.layers[l + 1].hc_norm[0] : nullptr);
   }
   if (split) {  // each run's rows the head and the draft layer read, on both cards
