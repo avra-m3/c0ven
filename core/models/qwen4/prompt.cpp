@@ -539,13 +539,9 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
          P.a + (size_t)r0 * shape_.hc_dim(), shape_.hc_dim(), true, 0, one, nullptr, 4, 2, nullptr, 4, nown, rows);
     const bool send = r1 - r0 < T;
     L.launch(q4("p_hc_mix"), {P.R, P.rr, Ly.hc_norm[i], P.a, pp, P.x16, P.xb, r0, r1, send ? peer->x16 : nullptr,
-                              nullptr},
+                              send ? peer->xb : nullptr},
              shape_.embd / 256, rows, 1, 64, 1, 1, send ? (*pevents_)[pev(kMix, block, c)] : nullptr);
-    if (send) {
-      L.wait({(*pevents_)[pev(kMix, block, 1 - c)]});
-      const uint other_r0 = (1 - c) * half, other_r1 = other_r0 + half;
-      L.launch(q4("p_f16_to_bf16"), {P.x16, P.xb, pp, other_r0, other_r1}, shape_.embd / 256, half, 1, 64);
-    }
+    if (send) L.wait({(*pevents_)[pev(kMix, block, 1 - c)]});
   };
 
   L.launch(q4("p_hc_init"), {pembed_, pp, P.R}, shape_.hc_dim() / 64, T, 1, 64);
