@@ -55,6 +55,9 @@ REQD_SG __attribute__((reqd_work_group_size(16 * Q_ATT_XMX_SG, 1, 1))) __kernel 
   float8 o[16];
   for (uint j = 0; j < 16; j++) o[j] = (float8)0.0f;
   float8 mrow = (float8)(-INFINITY), lrow = (float8)0.0f;  // lrow: each lane's own part of the sums
+  // The next step's cells are loaded a step ahead, so a step starts without waiting for them.
+  uint next[2];
+  for (uint u = 0; u < 2; u++) next[u] = cells[16 * u + lane < n ? 16 * u + lane : 0];
   for (uint i0 = 0; i0 < n; i0 += 32) {
     // Two tiles of 16 cells: lane = cell, component = head. A tile is "runs" when its cells are 4 runs of 4
     // consecutive positions and every lane has one; g0 holds each run's first position. It is "whole" when its 16
@@ -63,8 +66,15 @@ REQD_SG __attribute__((reqd_work_group_size(16 * Q_ATT_XMX_SG, 1, 1))) __kernel 
     bool valid[2], runs[2], whole[2];
     float8 s[2];
     for (uint u = 0; u < 2; u++) {
+      cell[u] = next[u];
+      next[u] = cells[i0 + 32 + 16 * u + lane < n ? i0 + 32 + 16 * u + lane : 0];
+    }
+    // A lane past the row's end takes the step's first cell. Every lane takes part in the broadcast, as the
+    // sub-group functions require.
+    const uint first = sub_group_broadcast(cell[0], 0);
+    for (uint u = 0; u < 2; u++) {
       valid[u] = i0 + 16 * u + lane < n;
-      cell[u] = cells[valid[u] ? i0 + 16 * u + lane : i0];
+      cell[u] = valid[u] ? cell[u] : first;
       runs[u] = sub_group_all(valid[u]);
       for (uint g = 0; g < 4; g++) {
         g0[u][g] = sub_group_broadcast(cell[u], 4 * g);
@@ -73,10 +83,14 @@ REQD_SG __attribute__((reqd_work_group_size(16 * Q_ATT_XMX_SG, 1, 1))) __kernel 
       whole[u] = runs[u] && sub_group_all(cell[u] == g0[u][0] + lane);
       __global const uint *krow = (__global const uint *)(kh + ((ulong)cell[u] * nkv + c) * Q_ATT_D);
       float8 s0 = (float8)0.0f, s1 = (float8)0.0f;
-      __attribute__((opencl_unroll_hint)) for (uint k = 0; k < Q_ATT_D / 16; k += 2) {
-        s0 = dpas_f16(as_short8(intel_sub_group_block_read_us8(qs + 128 * k)), as_int8(vload8(0, krow + 8 * k)), s0);
-        s1 = dpas_f16(as_short8(intel_sub_group_block_read_us8(qs + 128 * k + 128)), as_int8(vload8(0, krow + 8 * k + 8)),
-                      s1);
+      // The K loads of 64 dimensions go out before their first dpas call, so they wait together.
+      __attribute__((opencl_unroll_hint)) for (uint k = 0; k < Q_ATT_D / 16; k += 4) {
+        int8 b[4];
+        __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 4; i++) b[i] = as_int8(vload8(0, krow + 8 * (k + i)));
+        __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 4; i += 2) {
+          s0 = dpas_f16(as_short8(intel_sub_group_block_read_us8(qs + 128 * (k + i))), b[i], s0);
+          s1 = dpas_f16(as_short8(intel_sub_group_block_read_us8(qs + 128 * (k + i + 1))), b[i + 1], s1);
+        }
       }
       s[u] = valid[u] ? s0 + s1 : (float8)(-INFINITY);
     }
@@ -100,38 +114,44 @@ REQD_SG __attribute__((reqd_work_group_size(16 * Q_ATT_XMX_SG, 1, 1))) __kernel 
     __attribute__((opencl_unroll_hint)) for (uint u = 0; u < 2; u++) {
       if (whole[u]) {
         // 16 positions by 32 dimensions in one 2D block read that pairs the rows: the two B operands as they are.
-        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
-          uint w[16];
-          intel_sub_group_2d_block_read_transform_16b_16r16x2c((__global void *)vb, Q_ATT_D * 2, height, pitch,
-                                                               (int2)(32 * m, g0[u][0]), w);
-          o[2 * m] = dpas_f16(P[u], as_int8(vload8(0, w)), o[2 * m]);
-          o[2 * m + 1] = dpas_f16(P[u], as_int8(vload8(0, w + 8)), o[2 * m + 1]);
+        // Two reads go out before their dpas calls.
+        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m += 2) {
+          uint w[2][16];
+          __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 2; i++)
+            intel_sub_group_2d_block_read_transform_16b_16r16x2c((__global void *)vb, Q_ATT_D * 2, height, pitch,
+                                                                 (int2)(32 * (m + i), g0[u][0]), w[i]);
+          __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 2; i++) {
+            o[2 * (m + i)] = dpas_f16(P[u], as_int8(vload8(0, w[i])), o[2 * (m + i)]);
+            o[2 * (m + i) + 1] = dpas_f16(P[u], as_int8(vload8(0, w[i] + 8)), o[2 * (m + i) + 1]);
+          }
         }
         continue;
       }
-      // A quarter of the dimensions at a time.
-      __attribute__((opencl_unroll_hint)) for (uint qd = 0; qd < 4; qd++) {
-        if (runs[u]) {
-          // A run's 4 positions by 32 dimensions in one 2D block read: lane n gets dimension n, then n + 16, of the
-          // run's 4 positions in turn.
-          __attribute__((opencl_unroll_hint)) for (uint j2 = 0; j2 < 2; j2++) {
-            uint ba[8], bb[8];
-            __attribute__((opencl_unroll_hint)) for (uint g = 0; g < 4; g++) {
-              ushort r8[8];
-              intel_sub_group_2d_block_read_16b_4r16x2c((__global void *)vb, Q_ATT_D * 2, height, pitch,
-                                                        (int2)(64 * qd + 32 * j2, g0[u][g]), r8);
-              ba[2 * g] = (uint)r8[0] | ((uint)r8[1] << 16);
-              ba[2 * g + 1] = (uint)r8[2] | ((uint)r8[3] << 16);
-              bb[2 * g] = (uint)r8[4] | ((uint)r8[5] << 16);
-              bb[2 * g + 1] = (uint)r8[6] | ((uint)r8[7] << 16);
-            }
-            o[4 * qd + 2 * j2] = dpas_f16(P[u], as_int8(vload8(0, ba)), o[4 * qd + 2 * j2]);
-            o[4 * qd + 2 * j2 + 1] = dpas_f16(P[u], as_int8(vload8(0, bb)), o[4 * qd + 2 * j2 + 1]);
+      if (runs[u]) {
+        // 32 dimensions at a time: each run's 4 positions by 32 dimensions in one 2D block read, lane n getting
+        // dimension n, then n + 16, of the run's 4 positions in turn. One branch for the whole tile, so the reads of
+        // the next 32 dimensions can go out while the last ones are paired.
+        __attribute__((opencl_unroll_hint)) for (uint x = 0; x < 8; x++) {
+          ushort r8[4][8];
+          __attribute__((opencl_unroll_hint)) for (uint g = 0; g < 4; g++)
+            intel_sub_group_2d_block_read_16b_4r16x2c((__global void *)vb, Q_ATT_D * 2, height, pitch,
+                                                      (int2)(32 * x, g0[u][g]), r8[g]);
+          uint ba[8], bb[8];
+          __attribute__((opencl_unroll_hint)) for (uint g = 0; g < 4; g++) {
+            ba[2 * g] = (uint)r8[g][0] | ((uint)r8[g][1] << 16);
+            ba[2 * g + 1] = (uint)r8[g][2] | ((uint)r8[g][3] << 16);
+            bb[2 * g] = (uint)r8[g][4] | ((uint)r8[g][5] << 16);
+            bb[2 * g + 1] = (uint)r8[g][6] | ((uint)r8[g][7] << 16);
           }
-          continue;
+          o[2 * x] = dpas_f16(P[u], as_int8(vload8(0, ba)), o[2 * x]);
+          o[2 * x + 1] = dpas_f16(P[u], as_int8(vload8(0, bb)), o[2 * x + 1]);
         }
-        // A final tile without four complete runs: each cell's row by block reads (lane
-        // n gets dimensions n, n + 16, n + 32, n + 48 of the quarter), paired afterwards.
+        continue;
+      }
+      // A final tile without four complete runs, a quarter of the dimensions at a time.
+      __attribute__((opencl_unroll_hint)) for (uint qd = 0; qd < 4; qd++) {
+        // Each cell's row by block reads (lane n gets dimensions n, n + 16, n + 32, n + 48 of the quarter), paired
+        // afterwards.
         ushort r[16][4];
         __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 16; k++) {
           uint ck = sub_group_broadcast(cell[u], k);
@@ -151,21 +171,27 @@ REQD_SG __attribute__((reqd_work_group_size(16 * Q_ATT_XMX_SG, 1, 1))) __kernel 
       }
     }
   }
-  // Out: head c (Q_ATT_H / Q_ATT_KV) + hk0 + m, dimension 64 (j / 4) + 16 (j % 4) + lane. These loops and the
-  // rescale above are unrolled: an index known only at run time would keep a copy of o in memory, written after
-  // every dpas call.
+  // Out: head c (Q_ATT_H / Q_ATT_KV) + hk0 + m, dimension 16 j + lane, so each half of a head's gates and outputs
+  // is one block read and one block write. These loops and the rescale above are unrolled: an index known only at
+  // run time would keep a copy of o in memory, written after every dpas call.
   for (uint x = 1; x < 16; x *= 2) lrow += intel_sub_group_shuffle_xor(lrow, x);
   float lr[8];
   vstore8(lrow, 0, lr);
-  __attribute__((opencl_unroll_hint)) for (uint j = 0; j < 16; j++) {
-    float ov[8];
-    vstore8(o[j], 0, ov);
-    uint d = 64 * (j / 4) + 16 * (j % 4) + lane;
-    __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
-      if (hk0 + m >= Q_ATT_H / Q_ATT_KV) break;
-      uint h = c * (Q_ATT_H / Q_ATT_KV) + hk0 + m;
-      float gate = Q[((ulong)t * nq + h) * 2 * Q_ATT_D + Q_ATT_D + d];
-      o16[((ulong)t * nq + h) * Q_ATT_D + d] = convert_half(ov[m] / lr[m] * sigmoid(gate));
+  __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+    if (hk0 + m >= Q_ATT_H / Q_ATT_KV) break;
+    const uint h = c * (Q_ATT_H / Q_ATT_KV) + hk0 + m;
+    __global const uint *gates = (__global const uint *)(Q + ((ulong)t * nq + h) * 2 * Q_ATT_D + Q_ATT_D);
+    __global ushort *out = (__global ushort *)o16 + ((ulong)t * nq + h) * Q_ATT_D;
+    __attribute__((opencl_unroll_hint)) for (uint hb = 0; hb < 2; hb++) {
+      float gv[8];
+      vstore8(as_float8(intel_sub_group_block_read8(gates + 128 * hb)), 0, gv);
+      ushort ob[8];
+      __attribute__((opencl_unroll_hint)) for (uint j = 0; j < 8; j++) {
+        float ov[8];
+        vstore8(o[8 * hb + j], 0, ov);
+        ob[j] = as_ushort(convert_half(ov[m] / lr[m] * sigmoid(gv[j])));
+      }
+      intel_sub_group_block_write_us8(out + 128 * hb, vload8(0, ob));
     }
   }
 }
