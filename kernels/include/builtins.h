@@ -131,6 +131,45 @@ static inline void sg_store_rows8(__global ushort *base, uint width, uint height
   intel_sub_group_2d_block_write_16b_8r16x1c((__global void *)base, width, height, pitch, (int2)(x0, y0), src);
 }
 
+// SIMD16 DPAS fragments. The reads preserve fp16 or bf16 bits. Bounds and alignment as above;
+// width and pitch count bytes, x counts 16-bit elements and y counts rows. Checked by gemm_test.
+// A: lane i gets column x + i of eight rows.
+static inline short8 sg_load_16b_8x16(__global const void *base, uint width_b, uint rows, uint pitch_b,
+                                      int x, int y) {
+  ushort d[8];
+  intel_sub_group_2d_block_read_16b_8r16x1c((__global void *)base, width_b, rows, pitch_b, (int2)(x, y), d);
+  return as_short8(vload8(0, d));
+}
+
+// B: lane i gets column x + i of 16 rows, consecutive rows paired low half first.
+static inline int8 sg_load_16b_vnni(__global const void *base, uint width_b, uint rows, uint pitch_b,
+                                    int x, int y) {
+  uint d[8];
+  intel_sub_group_2d_block_read_transform_16b_16r16x1c((__global void *)base, width_b, rows, pitch_b, (int2)(x, y), d);
+  return as_int8(vload8(0, d));
+}
+
+// B from its transpose: lane i gets 16 elements of row y + i. x must be even.
+static inline int8 sg_load_16b_t16x16(__global const void *base, uint width_b, uint rows, uint pitch_b,
+                                      uint x, uint y) {
+  uint d[8];
+  sg_load_cols16((__global const ushort *)base, width_b, rows, pitch_b, x / 2, y, d);
+  return as_int8(vload8(0, d));
+}
+
+// Round the upper and lower eight rows of one FP32 column to the same pairs as sg_load_16b_vnni.
+static inline int8 xmx_pack_f16_b(float8 top, float8 bottom) {
+  return as_int8((uint8)(as_uint4(convert_half8(top)), as_uint4(convert_half8(bottom))));
+}
+
+// C: round each lane's eight rows to fp16 before the bounded store.
+static inline void sg_store_f16_8x16(__global half *base, uint width_b, uint rows, uint pitch_b,
+                                     int x, int y, float8 v) {
+  ushort d[8];
+  vstore8(as_ushort8(convert_half8(v)), 0, d);
+  sg_store_rows8((__global ushort *)base, width_b, rows, pitch_b, (uint)x, (uint)y, d);
+}
+
 // 2D f32 tiles, rows x columns. Width and pitch are bytes, x counts floats and y counts rows.
 // Alignment and bounds match the 16-bit blocks above. The 8-wide reads return one or two TF32 A tiles,
 // the upper eight rows first.

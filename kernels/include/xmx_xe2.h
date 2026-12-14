@@ -15,16 +15,12 @@ static inline float8 xmx_dpas_bf16(xmx_a_t a, int8 b, float8 c) { return dpas_bf
 
 // Reads an 8-row by 16-column tile of 16-bit values from base[row0..row0+7][k0..k0+15] with 0 padding past height.
 static inline xmx_a_t xmx_load_a8(__global const ushort *base, uint K, uint height, uint k0, uint row0) {
-  ushort a[8];
-  intel_sub_group_2d_block_read_16b_8r16x1c((__global void *)base, K * 2, height, K * 2, (int2)(k0, row0), a);
-  return as_short8(vload8(0, a));
+  return sg_load_16b_8x16(base, K * 2, height, K * 2, k0, row0);
 }
 
 // Reads 16 columns of B (rows n0..n0+15 of W at columns k0..k0+15, stride ldw), transposed into DPAS B layout.
 static inline int8 xmx_load_b(__global const ushort *W, uint K, uint N, uint ldw, uint k0, uint n0) {
-  uint b[8];
-  sg_load_cols16(W, K * 2, N, ldw * 2, k0 / 2, n0, b);
-  return as_int8(vload8(0, b));
+  return sg_load_16b_t16x16(W, K * 2, N, ldw * 2, k0, n0);
 }
 
 // Stores one 32-element Q8_1 unit from local float row32 into global quantized activation row a.
