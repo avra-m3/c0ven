@@ -14,7 +14,9 @@ from engine.memory_plan import (
     ARENA_PIECE,
     GIB,
     NGRAM_CACHE_ROWS,
+    HostPageBudget,
     MemoryPlan,
+    PlanError,
     PlanOptions,
     ngram_auto,
     ngram_fits,
@@ -184,3 +186,38 @@ def test_the_plan_rows_name_both_claims(tmp_path: Path):
     assert rows["n-gram table or cache in reserved huge pages"].endswith("(15.00 GiB)")
     without = plan(MODEL, options_for(a_host(tmp_path / "b", available_gib=40), hugepages=False))
     assert "n-gram cache" not in dict(without.rows())
+
+
+@pytest.mark.parametrize("page_kib", [2048, 1024 * 1024])
+def test_host_page_budget_packs_each_pool_once(tmp_path: Path, page_kib: int):
+    page = page_kib * 1024
+    o = options_for(a_host(tmp_path, free_pages=36 * GIB // page, page_kib=page_kib), ngram_hugetlb=10 * GIB)
+    p = plan(MODEL, o)
+    assert p.draft_kv_bytes == o.slots * MODEL.draft_kv_host
+    p = replace(p, streamed_kv_bytes=3 * GIB + 1 + p.draft_kv_bytes, checkpoint_bytes=GIB - 1)
+    ordinary = p.host_bytes
+    assert p.host_page_budget() == HostPageBudget(21 * GIB, 10 * GIB, 0, 0, 5 * GIB)
+    assert p.host_page_budget(kv_import=True, checkpoint_copy=True) == HostPageBudget(
+        21 * GIB, 10 * GIB, 3 * GIB + page, GIB, GIB - page
+    )
+    assert p.host_bytes == ordinary
+    assert dict(p.rows())["unassigned reserved huge pages"].endswith("(5.00 GiB)")
+
+
+def test_copy_access_does_not_grant_kernel_access(tmp_path: Path):
+    p = plan(MODEL, options_for(a_host(tmp_path), ngram_hugetlb=13 * GIB))
+    p = replace(p, streamed_kv_bytes=GIB + p.draft_kv_bytes, checkpoint_bytes=GIB)
+    assert p.host_page_budget(checkpoint_copy=True) == HostPageBudget(21 * GIB, 13 * GIB, 0, GIB, GIB)
+    assert p.host_page_budget(kv_import=True) == HostPageBudget(21 * GIB, 13 * GIB, GIB, 0, GIB)
+    short = replace(p, streamed_kv_bytes=2 * GIB + 1 + p.draft_kv_bytes)
+    assert short.host_page_budget(kv_import=True, checkpoint_copy=True) == p.host_page_budget(checkpoint_copy=True)
+
+
+def test_host_page_budget_cannot_spend_a_claim_twice(tmp_path: Path):
+    p = placed(options_for(a_host(tmp_path)))
+    assert p.host_page_budget(kv_import=True, checkpoint_copy=True) == HostPageBudget(21 * GIB, 15 * GIB, 0, 0, 0)
+    for invalid in (1, 16 * GIB):
+        with pytest.raises(PlanError, match="n-gram claim"):
+            replace(p, options=replace(p.options, ngram_hugetlb=invalid)).host_page_budget()
+    disabled = plan(MODEL, options_for(a_host(tmp_path / "off", available_gib=40), hugepages=False))
+    assert disabled.host_page_budget(kv_import=True, checkpoint_copy=True) == HostPageBudget(0, 0, 0, 0, 0)

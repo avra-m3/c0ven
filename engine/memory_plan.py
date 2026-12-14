@@ -258,6 +258,22 @@ class Tiers:
 
 
 @dataclass(frozen=True, slots=True)
+class HostPageBudget:
+    """Disjoint claims on the reserved page pool in bytes. A claim is not proof of backing."""
+
+    arena: int
+    """Whole arena pieces, including room for growth."""
+    ngram: int
+    """The n-gram table or its row cache."""
+    kv: int
+    """One page-rounded slab for the target's streamed K and V."""
+    checkpoints: int
+    """One page-rounded slab for all checkpoint slots."""
+    unassigned: int
+    """Whole pages left after the claims above."""
+
+
+@dataclass(frozen=True, slots=True)
 class MemoryPlan:
     options: PlanOptions
     cards: int
@@ -299,6 +315,8 @@ class MemoryPlan:
     """As ModelMemory.expert_bytes."""
     ngram_row_bytes: int = 0
     """As ModelMemory.ngram_row_bytes."""
+    draft_kv_bytes: int = 0
+    """Draft state included in streamed_kv_bytes but outside the target's K and V buffers."""
 
     @property
     def pinned_bytes(self) -> int:
@@ -349,6 +367,30 @@ class MemoryPlan:
             return 0
         page = self.options.huge_page
         return max(0, pool - self.arena_hugetlb_claim) // page * page
+
+    def host_page_budget(self, *, kv_import: bool = False, checkpoint_copy: bool = False) -> HostPageBudget:
+        """Budget the free reserved pool after n-gram placement. No memory is allocated.
+
+        kv_import requires kernel reads and writes on all cards. checkpoint_copy requires transfers in
+        both directions. Each eligible slab must fit whole. Unsupported slabs stay in ordinary memory.
+        Raises PlanError for a misaligned or oversubscribed n-gram claim. Admission still charges the
+        streamed KV and checkpoints to ordinary memory regardless of this budget.
+        """
+        page = self.options.huge_page
+        ngram = self.options.ngram_hugetlb
+        left = self.hugetlb_left
+        if not 0 <= ngram <= left or ngram % page:
+            raise PlanError("the n-gram claim must fit in whole reserved pages after the arena")
+        left -= ngram
+
+        def slab(payload: int, available: int) -> int:
+            size = -(-payload // page) * page
+            return size if size <= available else 0
+
+        kv = slab(self.streamed_kv_bytes - self.draft_kv_bytes, left) if kv_import else 0
+        left -= kv
+        checkpoints = slab(self.checkpoint_bytes, left) if checkpoint_copy else 0
+        return HostPageBudget(self.arena_hugetlb_claim, ngram, kv, checkpoints, left - checkpoints)
 
     @property
     def ngram_host_bytes(self) -> int:
@@ -421,6 +463,7 @@ class MemoryPlan:
                     ("n-gram cache", f"{self.ngram_cache_rows:,} rows"),
                     ("reserved huge pages kept for the arena at its largest", gib(self.arena_hugetlb_claim)),
                     ("n-gram table or cache in reserved huge pages", gib(o.ngram_hugetlb)),
+                    ("unassigned reserved huge pages", gib(self.host_page_budget().unassigned)),
                 ]
                 if o.hugetlb_pool is not None
                 else []
@@ -752,6 +795,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         experts_total=m.experts,
         arena_bytes=arena,
         streamed_kv_bytes=streamed,
+        draft_kv_bytes=o.slots * m.draft_kv_host,
         checkpoint_bytes=checkpoints,
         pages=pages,
         kv_resident_cells=resident_cells,
