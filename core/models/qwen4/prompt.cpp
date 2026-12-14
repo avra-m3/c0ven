@@ -32,7 +32,7 @@ uint32_t bucket(uint32_t n, uint32_t tmax) {
   return std::min(b, tmax);
 }
 
-// p_kv16's groups along the positions, each taking every kKv16Groups-th one.
+// p_kv16's groups along the positions' head rows, each taking every kKv16Groups-th set of 4.
 constexpr uint32_t kKv16Groups = 4096;
 
 // The most tiles the experts' assignments can take: every expert's last tile may be partial.
@@ -663,7 +663,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       const uint32_t xmx_rows = kAttXmxSubGroups / (P.hp / 8);
       for (uint32_t r = 0; r < runs; r++) {
         L.launch(q4("p_kv16"), {Ly.kc, Ly.vc, card.ptab, npp_, card.nkv, run(r), P.kh, P.vh, Ly.khost, Ly.vhost},
-                 (2 * card.nkv * shape_.att_key / 32 + 63) / 64, kKv16Groups, 1, 64);
+                 1, kKv16Groups, 1, 64);
         L.launch(kernel(c, attn_module, "p_attn_xmx"),
                  {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
                  (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);

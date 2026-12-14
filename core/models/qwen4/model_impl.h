@@ -19,7 +19,7 @@ namespace detail {
 using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;  // [start, start + count)
 
 inline constexpr uint32_t kSgSize = 16;  // the kernels' SG_SIZE
-inline constexpr uint32_t kAttXmxSubGroups = 16;  // p_attn_xmx's sub-groups a work-group (prompt_attn.cl)
+inline constexpr uint32_t kAttXmxSubGroups = Q_ATT_XMX_SG;  // p_attn_xmx's sub-groups a work-group (layout.h)
 // The fewest rows of a prompt chunk at which the two cards split the hyper-connections
 // (docs/measurements/MEASUREMENTS.md#2026-10-17-hc-split).
 inline constexpr uint32_t kHcSplitRows = 2048;

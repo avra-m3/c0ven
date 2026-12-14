@@ -1,5 +1,5 @@
-// The one header that names Intel's OpenCL builtins (ADR-0003). Each was checked on the B60
-// (docs/measurements/MEASUREMENTS.md#2026-10-11-kernel-spike, "Builtins that compiled and gave correct results").
+// The one header that names Intel's OpenCL builtins (ADR-0003).
+// B60 checks: docs/measurements/MEASUREMENTS.md#2026-10-11-kernel-spike and the tests named below.
 #ifndef KERNELS_BUILTINS_H
 #define KERNELS_BUILTINS_H
 
@@ -45,6 +45,20 @@ static inline float bf16_to_f32(ushort x) { return as_float((uint)x << 16); }
 // i of C (c[m] = C[m][i]). Checked by core/tests/gemm_test.cpp.
 static inline float8 dpas_f16(short8 a, int8 b, float8 c) { return intel_sub_group_f16_f16_matrix_mad_k16(a, b, c); }
 static inline float8 dpas_bf16(short8 a, int8 b, float8 c) { return intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c); }
+
+// TF32, sub-group of 16: C (8 x 16) += A (8 x 8) B (8 x 16). Lane i holds a[j] = A[2*j + i/8][i%8]
+// and column i of both B and C. The tile operations are covered by core/tests/qwen4_gdn_chunk_test.cpp.
+static inline float8 xmx_dpas_tf32(float4 a, float8 b, float8 c) {
+  return intel_sub_group_tf32_tf32_matrix_mad_k8(a, b, c);
+}
+
+// Take columns 0..7 or 8..15 of C as a TF32 A tile. All lanes must enter the same shuffle:
+// each source column supplies its even rows to the low lanes and odd rows to the high lanes.
+static inline float4 xmx_tf32_a_from_c(float8 c, uint first_col) {
+  const uint lane = sg_lane();
+  const float8 column = intel_sub_group_shuffle(c, first_col + (lane & 7));
+  return lane < 8 ? column.s0246 : column.s1357;
+}
 #endif
 
 // Sub-group block read: lane i gets p[i]. p must be 4-byte aligned.
@@ -115,6 +129,47 @@ static inline void sg_load_cols16(__global const ushort *base, uint width, uint 
 static inline void sg_store_rows8(__global ushort *base, uint width, uint height, uint pitch, uint x0, uint y0,
                                   ushort src[8]) {
   intel_sub_group_2d_block_write_16b_8r16x1c((__global void *)base, width, height, pitch, (int2)(x0, y0), src);
+}
+
+// 2D f32 tiles, rows x columns. Width and pitch are bytes, x counts floats and y counts rows.
+// Alignment and bounds match the 16-bit blocks above. The 8-wide reads return one or two TF32 A tiles,
+// the upper eight rows first.
+static inline float4 sg_load_f32_8x8(__global const float *base, uint width_b, uint rows, uint pitch_b,
+                                     int x, int y) {
+  uint d[4];
+  intel_sub_group_2d_block_read_32b_8r8x1c((__global void *)base, width_b, rows, pitch_b, (int2)(x, y), d);
+  return as_float4(vload4(0, d));
+}
+
+static inline float8 sg_load_f32_16x8(__global const float *base, uint width_b, uint rows, uint pitch_b,
+                                      int x, int y) {
+  uint d[8];
+  intel_sub_group_2d_block_read_32b_16r8x1c((__global void *)base, width_b, rows, pitch_b, (int2)(x, y), d);
+  return as_float8(vload8(0, d));
+}
+
+// Lane i reads column x + i of rows y..y+7 (B or C).
+static inline float8 sg_load_f32_8x16(__global const float *base, uint width_b, uint rows, uint pitch_b,
+                                      int x, int y) {
+  uint d[8];
+  intel_sub_group_2d_block_read_32b_8r16x1c((__global void *)base, width_b, rows, pitch_b, (int2)(x, y), d);
+  return as_float8(vload8(0, d));
+}
+
+// Transpose: lane i reads columns x..x+7 of row y + i as a B column.
+static inline float8 sg_load_f32_t16x8(__global const float *base, uint width_b, uint rows, uint pitch_b,
+                                       int x, int y) {
+  uint d[8];
+  intel_sub_group_2d_block_read_transpose_32b_16r8x1c((__global void *)base, width_b, rows, pitch_b, (int2)(x, y), d);
+  return as_float8(vload8(0, d));
+}
+
+// Lane i writes column x + i of rows y..y+7.
+static inline void sg_store_f32_8x16(__global float *base, uint width_b, uint rows, uint pitch_b,
+                                     int x, int y, float8 v) {
+  uint d[8] = {as_uint(v.s0), as_uint(v.s1), as_uint(v.s2), as_uint(v.s3),
+               as_uint(v.s4), as_uint(v.s5), as_uint(v.s6), as_uint(v.s7)};
+  intel_sub_group_2d_block_write_32b_8r16x1c((__global void *)base, width_b, rows, pitch_b, (int2)(x, y), d);
 }
 #endif
 
