@@ -99,15 +99,11 @@ __kernel void p_hc_lr(__global const float *lri, uint lri_w, __global const Prom
   }
 }
 
-// x[t][i] = 1/4 sum_s n[t][s][i] sigma(a[t][i][s]), with n = R * rr * gamma recomputed (p_hc_norm) and a in fp16,
-// value-major (the core reorders the up projection's rows so); written as fp16 (for the quantised products) and bf16
-// (for the BF16 ones), and into the other card's x16p when set (the receiving card derives its peer rows of xb locally
-// via p_f16_to_bf16). A sub-group takes 64 consecutive values, lane l values 16 k + l, so a row goes out in 128-byte
-// block stores, which cross to the other card far faster than 2-byte ones
-// (docs/measurements/MEASUREMENTS.md#2026-10-17-hc-split). Groups (Q_EMBD / 256, r1 - r0), 64.
+// Each subgroup writes 64 mixed activations. Both cards need the same BF16 router inputs;
+// deriving them from the peer's FP16 copy can round twice. Groups (Q_EMBD / 256, r1 - r0), 64.
 REQD_SG __kernel void p_hc_mix(__global const float *R, __global const float *rr, __global const float *gamma,
                                __global const half *a, __global const PromptPlan *pp, __global half *x16,
-                               __global ushort *xb, uint r0, uint r1, __global half *x16p) {
+                               __global ushort *xb, uint r0, uint r1, __global half *x16p, __global ushort *xbp) {
   uint t = r0 + get_group_id(1);
   OWN_ROW_OR_RETURN(t)
   const uint i0 = (get_group_id(0) * 4 + sg_id()) * 64, lane = sg_lane();
@@ -137,23 +133,10 @@ REQD_SG __kernel void p_hc_mix(__global const float *R, __global const float *rr
   const ulong at = (ulong)t * Q_EMBD + i0;
   intel_sub_group_block_write_us4((__global ushort *)x16 + at, (ushort4)(h[0], h[1], h[2], h[3]));
   intel_sub_group_block_write_us4(xb + at, (ushort4)(b[0], b[1], b[2], b[3]));
-  if (x16p)
+  if (x16p) {
     intel_sub_group_block_write_us4((__global ushort *)x16p + at, (ushort4)(h[0], h[1], h[2], h[3]));
-}
-
-// Converts rows [r0, r1) from fp16 x16 to bf16 xb locally after receiving the peer's rows of x16.
-// Groups (Q_EMBD / 512, r1 - r0), 64.
-REQD_SG __kernel void p_f16_to_bf16(__global const half *x16, __global const PromptPlan *pp, __global ushort *xb,
-                                    uint r0, uint r1) {
-  const uint t = r0 + get_group_id(1);
-  OWN_ROW_OR_RETURN(t)
-  const ulong at = (ulong)t * Q_EMBD + (get_group_id(0) * 4 + sg_id()) * 128;
-  const ushort8 h = sg_read_us8((__global const ushort *)x16 + at);
-  const ushort8 b = (ushort8)(
-      f32_to_bf16((float)as_half(h.s0)), f32_to_bf16((float)as_half(h.s1)), f32_to_bf16((float)as_half(h.s2)),
-      f32_to_bf16((float)as_half(h.s3)), f32_to_bf16((float)as_half(h.s4)), f32_to_bf16((float)as_half(h.s5)),
-      f32_to_bf16((float)as_half(h.s6)), f32_to_bf16((float)as_half(h.s7)));
-  sg_write_us8(xb + at, b);
+    intel_sub_group_block_write_us4(xbp + at, (ushort4)(b[0], b[1], b[2], b[3]));
+  }
 }
 
 // After an exchange: y = the two cards' fp16 partial sums added in card order (p0, then p1 when there are two

@@ -1,5 +1,5 @@
 // Split-aware Qwen4 prompt P2P kernels in kernels/models/qwen4/prompt.cl: p_moe_combine row bounds and mirrors,
-// p_hc_mix coalesced loads and single-format x16 peer mirror, and local p_f16_to_bf16 conversion.
+// p_hc_mix coalesced loads and bit-exact FP16 and BF16 peer mirrors.
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -133,7 +133,7 @@ int main() {
     rt.free(d_y);
   }
 
-  // 2. p_hc_mix and p_f16_to_bf16: unsplit vs split with x16p mirror and partial pp->n < r1.
+  // 2. p_hc_mix: both sides of a split, including a partially filled last half.
   {
     auto *d_R = static_cast<float *>(rt.alloc_host((size_t)T * Q_HC_DIM * sizeof(float)));
     auto *d_rr = static_cast<float *>(rt.alloc_host((size_t)T * Q_HC * sizeof(float)));
@@ -141,6 +141,7 @@ int main() {
     auto *d_a = static_cast<uint16_t *>(rt.alloc_host((size_t)T * Q_HC_DIM * sizeof(uint16_t)));
     auto *d_x16 = static_cast<uint16_t *>(rt.alloc_host((size_t)T * Q_EMBD * sizeof(uint16_t)));
     auto *d_xb = static_cast<uint16_t *>(rt.alloc_host((size_t)T * Q_EMBD * sizeof(uint16_t)));
+    auto *d_xbp = static_cast<uint16_t *>(rt.alloc_host((size_t)T * Q_EMBD * sizeof(uint16_t)));
     auto *d_x16p = static_cast<uint16_t *>(rt.alloc_host((size_t)T * Q_EMBD * sizeof(uint16_t)));
 
     for (size_t i = 0; i < (size_t)T * Q_HC_DIM; i++) {
@@ -160,15 +161,28 @@ int main() {
       return acc * Q_HC_MEAN;
     };
 
-    for (bool with_peer : {false, true}) {
-      const uint32_t r0 = with_peer ? 2 : 0, r1 = T;
+    // sigmoid(0) = 1/2. BF16(1.004) differs from BF16(FP16(1.004)) on both sides of the split.
+    for (uint32_t t = 0; t < T; t++)
+      for (uint32_t h = 0; h < Q_HC; h++) {
+        d_R[(size_t)t * Q_HC_DIM + h * Q_EMBD] = 2.008f;
+        d_rr[t * Q_HC + h] = 1.0f;
+        d_gamma[h * Q_EMBD] = 1.0f;
+        d_a[(size_t)t * Q_HC_DIM + h] = 0;
+      }
+    struct MixCase {
+      uint32_t r0, r1;
+      bool with_peer;
+    };
+    for (auto [r0, r1, with_peer] : {MixCase{0, T, false}, MixCase{0, T / 2, true}, MixCase{T / 2, T, true}}) {
       pp->n = 5;
       std::fill_n(d_x16, (size_t)T * Q_EMBD, kSentinel);
       std::fill_n(d_xb, (size_t)T * Q_EMBD, kSentinel);
       std::fill_n(d_x16p, (size_t)T * Q_EMBD, kSentinel);
+      std::fill_n(d_xbp, (size_t)T * Q_EMBD, kSentinel);
+      uint16_t *xbp = with_peer ? d_xbp : nullptr;
       uint16_t *x16p = with_peer ? d_x16p : nullptr;
       list.launch(lib.get(card, "qwen4_35b_prompt", "p_hc_mix"),
-                  {d_R, d_rr, d_gamma, d_a, pp, d_x16, d_xb, r0, r1, x16p}, Q_EMBD / 256, r1 - r0, 1, 64);
+                  {d_R, d_rr, d_gamma, d_a, pp, d_x16, d_xb, r0, r1, x16p, xbp}, Q_EMBD / 256, r1 - r0, 1, 64);
       list.synchronize();
 
       for (uint32_t t = 0; t < T; t++) {
@@ -183,44 +197,20 @@ int main() {
             const float wantb = bf16_to_f32(f32_to_bf16(ref));
             EXPECT(std::fabs(got16 - want16) <= 2e-3f, "p_hc_mix x16 mismatch at t=%u i=%u", t, i);
             EXPECT(std::fabs(gotb - wantb) <= 2e-2f, "p_hc_mix xb mismatch at t=%u i=%u", t, i);
+            if (i == 0) EXPECT(d_xb[idx] == f32_to_bf16(1.004f), "p_hc_mix double rounding at t=%u", t);
+            if (with_peer) EXPECT(d_xbp[idx] == d_xb[idx], "p_hc_mix xbp mirror mismatch at t=%u i=%u", t, i);
             if (with_peer) EXPECT(d_x16p[idx] == d_x16[idx], "p_hc_mix x16p mirror mismatch at t=%u i=%u", t, i);
           } else {
             EXPECT(d_x16[idx] == kSentinel, "p_hc_mix x16 wrote out of bounds at t=%u i=%u", t, i);
             EXPECT(d_xb[idx] == kSentinel, "p_hc_mix xb wrote out of bounds at t=%u i=%u", t, i);
+            EXPECT(d_xbp[idx] == kSentinel, "p_hc_mix xbp wrote out of bounds at t=%u i=%u", t, i);
             if (with_peer) EXPECT(d_x16p[idx] == kSentinel, "p_hc_mix x16p wrote out of bounds at t=%u i=%u", t, i);
           }
         }
       }
     }
 
-    // p_f16_to_bf16: bit-identical conversion over [r0, min(r1, pp->n)), including subnormals and edge encodings.
-    std::fill_n(d_x16, (size_t)T * Q_EMBD, static_cast<uint16_t>(0));
-    std::fill_n(d_xb, (size_t)T * Q_EMBD, kSentinel);
-    const uint16_t edges[] = {0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x3c00, 0xbc00, 0x7bff, 0xfbff, 0x3555, 0xc123};
-    for (size_t i = 0; i < (size_t)T * Q_EMBD; i++) {
-      d_x16[i] = i < sizeof(edges) / sizeof(edges[0]) ? edges[i] : ggml_fp32_to_fp16(normal(rng) * 10.0f);
-    }
-    // Also place edges inside active rows [2, 5).
-    for (size_t j = 0; j < sizeof(edges) / sizeof(edges[0]); j++) d_x16[(size_t)2 * Q_EMBD + j] = edges[j];
-    const uint32_t conv_r0 = 2, conv_r1 = T;
-    pp->n = 5;
-    list.launch(lib.get(card, "qwen4_35b_prompt", "p_f16_to_bf16"), {d_x16, pp, d_xb, conv_r0, conv_r1}, Q_EMBD / 512,
-                conv_r1 - conv_r0, 1, 64);
-    list.synchronize();
-    for (uint32_t t = 0; t < T; t++) {
-      const bool active = t >= conv_r0 && t < std::min(conv_r1, pp->n);
-      for (uint32_t i = 0; i < Q_EMBD; i++) {
-        const size_t idx = (size_t)t * Q_EMBD + i;
-        if (active) {
-          const uint16_t want = f32_to_bf16(ggml_fp16_to_fp32(d_x16[idx]));
-          EXPECT(d_xb[idx] == want, "p_f16_to_bf16 bit mismatch at t=%u i=%u: got 0x%04x want 0x%04x", t, i, d_xb[idx],
-                 want);
-        } else {
-          EXPECT(d_xb[idx] == kSentinel, "p_f16_to_bf16 overwrote sentinel at t=%u i=%u", t, i);
-        }
-      }
-    }
-
+    rt.free(d_xbp);
     rt.free(d_x16p);
     rt.free(d_xb);
     rt.free(d_x16);
