@@ -470,7 +470,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     if (tm != 8 || tn != 2) mod += "_t" + std::to_string(tm) + "n" + std::to_string(tn);
     if (sg != 4) mod += "s" + std::to_string(sg);
     if (opt_.trace) L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
-    const uint32_t band = (uint64_t)N * K * 2 > (18u << 20) ? 4 : 0;
+    const uint32_t band = (uint64_t)N * K * 2 >= (4u << 20) && rows >= 512 ? 4 : 0;
     L.launch(kernel(c, mod, "gemm"), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, band},
              (N + kSgSize * tn * sg - 1) / (kSgSize * tn * sg), (rows + 8 * tm - 1) / (8 * tm), 1, kSgSize * sg, 1,
              1, sig);
