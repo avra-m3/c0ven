@@ -60,7 +60,7 @@ int main() {
   // 1. Split HC exchange + router bit-exactness across both halves of T = 2048.
   {
     constexpr uint32_t T = 2048, half = T / 2, total_rows = T + 2;
-    constexpr uint32_t router_n = Q_EXPERTS + 1;
+    constexpr uint32_t kExperts = 256, router_n = kExperts + 1;
     std::string why;
     const bool p2p = rt.ncards() >= 2 && rt.peer_access(0, 1, &lib, &why);
     const uint32_t c0 = 0, c1 = p2p ? 1u : 0u;
@@ -373,7 +373,7 @@ int main() {
   {
     const uint32_t card = 0;
     ze::List L(rt, card, ze::List::immediate);
-    constexpr uint32_t T = 35, pp_n = 31, total_rows = T + 2, nasg = pp_n * Q_USED;
+    constexpr uint32_t T = 35, pp_n = 31, total_rows = T + 2, nasg = pp_n * Q_USED, kExperts = 256;
     std::mt19937 rng(4207);
     std::normal_distribution<float> normal(0.0f, 1.0f);
 
@@ -384,7 +384,7 @@ int main() {
     for (size_t i = 0; i < nasg; i++) h_inv[i] = perm[i];
 
     std::vector<uint16_t> h_y((size_t)nasg * Q_EMBD);
-    std::vector<float> h_w((size_t)T * Q_USED), h_s((size_t)T * Q_EMBD), h_rl((size_t)T * (Q_EXPERTS + 1));
+    std::vector<float> h_w((size_t)T * Q_USED), h_s((size_t)T * Q_EMBD), h_rl((size_t)T * (kExperts + 1));
     for (uint16_t &x : h_y) x = ggml_fp32_to_fp16(0.25f * normal(rng));
     for (float &x : h_w) x = std::fabs(normal(rng)) * 0.25f;
     for (float &x : h_s) x = 0.25f * normal(rng);
@@ -392,7 +392,7 @@ int main() {
 
     std::vector<uint16_t> ref_out((size_t)total_rows * Q_EMBD, 0xcafe);
     for (uint32_t t = 0; t < pp_n; t++) {
-      const float g = sigmoid_f(h_rl[(size_t)t * (Q_EXPERTS + 1) + Q_EXPERTS]);
+      const float g = sigmoid_f(h_rl[(size_t)t * (kExperts + 1) + kExperts]);
       for (uint32_t i = 0; i < Q_EMBD; i++) {
         float acc = 0.0f;
         for (uint32_t k = 0; k < Q_USED; k++) {
