@@ -169,6 +169,28 @@ int main() {
       std::fill_n(gb + t * 2 * heads + heads, heads, 1.0f);
     }
     check("score_tile_columns");
+
+    // Identical unit keys make I + L all ones on and below the diagonal. With V = I and beta = 1,
+    // U exposes its inverse: first differences, including across tile boundaries.
+    for (uint32_t t = 0; t < 64; t++)
+      for (uint32_t h = 0; h < keys; h++) {
+        float *k = u + t * nch + (keys + h) * D;
+        k[t] = 0.0f;
+        k[0] = 1.0f;
+      }
+    std::fill_n(wu, rows * nch, 2.0f);
+    list.launch(k_prep, {u, nch, gb, keys, heads, runs, wu, uint64_t{rows}, kt, gam, max_chunks},
+                heads, 1, PROMPT_MAX_RUNS, 128);
+    list.synchronize();
+    for (uint32_t h = 0; h < heads; h++)
+      for (uint32_t t = 0; t < 64; t++) {
+        const float *row = wu + ((heads + h) * rows + t) * D;
+        for (uint32_t c = 0; c < D; c++) {
+          float expected = c == t ? 1.0f : c + 1 == t ? -1.0f : 0.0f;
+          EXPECT(row[c] == expected, "inverse head %u U[%u,%u]: %g vs %g", h, t, c, row[c], expected);
+        }
+      }
+
     for (void *p : {(void *)runs, (void *)o16, (void *)raw, (void *)state, (void *)norm, (void *)z, (void *)gam, (void *)kt,
                     (void *)wu, (void *)gb, (void *)u})
       rt.free(p);
