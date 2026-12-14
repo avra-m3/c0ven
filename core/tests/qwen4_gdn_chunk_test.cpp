@@ -154,6 +154,21 @@ int main() {
     runs[2] = {7, 1, 1, 193};
     runs[3] = {};
     check("multi_run_2");
+
+    // Identity Q, K and V isolate each column of both halves of the score tile, on even and odd rows.
+    std::fill_n(runs, PROMPT_MAX_RUNS, PromptPlan{});
+    runs[0] = {64, 0, 0, 0};
+    std::fill_n(state, slots * stride, 0.0f);
+    std::fill(ref.begin(), ref.end(), 0.0);
+    std::fill_n(u, 64 * nch, 0.0f);
+    std::fill_n(z, 64 * heads * D, 0.0f);
+    std::fill_n(norm, D, 1.0f);
+    for (uint32_t t = 0; t < 64; t++) {
+      for (uint32_t h = 0; h < 2 * keys + heads; h++) u[t * nch + h * D + t] = 1.0f;
+      std::fill_n(gb + t * 2 * heads, heads, 0.0f);
+      std::fill_n(gb + t * 2 * heads + heads, heads, 1.0f);
+    }
+    check("score_tile_columns");
     for (void *p : {(void *)runs, (void *)o16, (void *)raw, (void *)state, (void *)norm, (void *)z, (void *)gam, (void *)kt,
                     (void *)wu, (void *)gb, (void *)u})
       rt.free(p);

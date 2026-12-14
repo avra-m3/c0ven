@@ -12,16 +12,6 @@
 
 #ifndef ENGINE_HPG
 
-// Convert an 8x16 DPAS C-tile into one 8x8 A-tile (half_col = 0 or 8) in registers.
-static inline float4 c8x16_to_a8x8(float8 c, uint half_col, uint lane) {
-  const uint sl = half_col + (lane & 7);
-  return (float4)(
-      (lane < 8) ? intel_sub_group_shuffle(c.s0, sl) : intel_sub_group_shuffle(c.s1, sl),
-      (lane < 8) ? intel_sub_group_shuffle(c.s2, sl) : intel_sub_group_shuffle(c.s3, sl),
-      (lane < 8) ? intel_sub_group_shuffle(c.s4, sl) : intel_sub_group_shuffle(c.s5, sl),
-      (lane < 8) ? intel_sub_group_shuffle(c.s6, sl) : intel_sub_group_shuffle(c.s7, sl));
-}
-
 #define STORE_F8_SLM_COL(dst, r0, col, v) \
   do {                                    \
     (dst)[(r0) + 0][(col)] = (v).s0;      \
@@ -495,7 +485,7 @@ REQD_SG __kernel void p_gdn_intra_out(__global const float *u, uint nch, __globa
   #undef SCALE_MQ
   #undef M_DEC
 
-  // 3. Accumulate all 128 output columns so each c8x16_to_a8x8 shuffle and RMS reduction runs once per row.
+  // 3. Accumulate all 128 output columns so each fragment shuffle and RMS reduction runs once per row.
   float8 o0 = sg_load_f32_8x16(r_base, w_d, len, pitch_raw, 0,   (int)r_sg);
   float8 o1 = sg_load_f32_8x16(r_base, w_d, len, pitch_raw, 16,  (int)r_sg);
   float8 o2 = sg_load_f32_8x16(r_base, w_d, len, pitch_raw, 32,  (int)r_sg);
@@ -507,7 +497,7 @@ REQD_SG __kernel void p_gdn_intra_out(__global const float *u, uint nch, __globa
 
   #define DO_MQ_DELTA(cp, mqv)                                                                 \
     if ((cp) <= (sg >> 1)) {                                                                   \
-      const float4 a0 = c8x16_to_a8x8((mqv), 0, lane);                                         \
+      const float4 a0 = xmx_tf32_a_from_c((mqv), 0);                                           \
       const uint k0 = (cp) * 16;                                                               \
       o0 = xmx_dpas_tf32(a0, sg_load_f32_8x16(d_base, w_d, len, w_d, 0,   (int)k0), o0);       \
       o1 = xmx_dpas_tf32(a0, sg_load_f32_8x16(d_base, w_d, len, w_d, 16,  (int)k0), o1);       \
@@ -518,7 +508,7 @@ REQD_SG __kernel void p_gdn_intra_out(__global const float *u, uint nch, __globa
       o6 = xmx_dpas_tf32(a0, sg_load_f32_8x16(d_base, w_d, len, w_d, 96,  (int)k0), o6);       \
       o7 = xmx_dpas_tf32(a0, sg_load_f32_8x16(d_base, w_d, len, w_d, 112, (int)k0), o7);       \
       if (k0 + 8 <= r_sg) {                                                                    \
-        const float4 a1 = c8x16_to_a8x8((mqv), 8, lane);                                       \
+        const float4 a1 = xmx_tf32_a_from_c((mqv), 8);                                         \
         const uint k1 = k0 + 8;                                                                \
         o0 = xmx_dpas_tf32(a1, sg_load_f32_8x16(d_base, w_d, len, w_d, 0,   (int)k1), o0);     \
         o1 = xmx_dpas_tf32(a1, sg_load_f32_8x16(d_base, w_d, len, w_d, 16,  (int)k1), o1);     \
