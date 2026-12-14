@@ -149,6 +149,9 @@ __kernel void p_hc_combine(__global const half *p0, __global const half *p1, __g
 
 // p_hc_combine, then p_hc_norm of the block that follows (gamma), across all four streams in one pass over p0/p1:
 // each thread holds 8 values per stream in registers between the update and the norm. Groups (1, r1 - r0), 256.
+#if Q_EMBD != 2048 || Q_HC != 4
+#error "p_hc_combine_norm expects Q_EMBD == 2048 and Q_HC == 4"
+#endif
 REQD_SG __kernel void p_hc_combine_norm(__global const half *p0, __global const half *p1, __global const float *inj,
                                         __global const float *gamma, __global const PromptPlan *pp, __global float *R,
                                         __global float *rr, __global ushort *outb, uint r0, uint r1) {
@@ -156,7 +159,7 @@ REQD_SG __kernel void p_hc_combine_norm(__global const half *p0, __global const 
   const uint lid = get_local_id(0), sg = sg_id(), lane = sg_lane(), t = r0 + get_group_id(1);
   OWN_ROW_OR_RETURN(t)
   const ulong row_embd = (ulong)t * Q_EMBD, base = (ulong)t * Q_HC_DIM;
-  const uint vidx0 = (uint)(row_embd / 4) + lid, vidx1 = vidx0 + 256;
+  const ulong vidx0 = row_embd / 4 + lid, vidx1 = vidx0 + 256;
   float4 y0 = convert_float4(as_half4(((__global const ushort4 *)p0)[vidx0]));
   float4 y1 = convert_float4(as_half4(((__global const ushort4 *)p0)[vidx1]));
   if (p1) {
@@ -193,9 +196,9 @@ REQD_SG __kernel void p_hc_combine_norm(__global const half *p0, __global const 
   __attribute__((opencl_unroll_hint)) for (uint s = 0; s < Q_HC; s++) {
     const float r = red[Q_HC * 16 + s];
     const ulong g_off = ((ulong)s * Q_EMBD) / 4 + lid;
-    const float4 g0 = ((__global const float4 *)gamma)[g_off] * r;
-    const float4 g1 = ((__global const float4 *)gamma)[g_off + 256] * r;
-    const float4 o0 = v0[s] * g0, o1 = v1[s] * g1;
+    const float4 g0 = ((__global const float4 *)gamma)[g_off];
+    const float4 g1 = ((__global const float4 *)gamma)[g_off + 256];
+    const float4 o0 = (v0[s] * r) * g0, o1 = (v1[s] * r) * g1;
     const ulong o_off = (base + (ulong)s * Q_EMBD) / 4 + lid;
     ((__global ushort4 *)outb)[o_off] =
         (ushort4)(f32_to_bf16(o0.s0), f32_to_bf16(o0.s1), f32_to_bf16(o0.s2), f32_to_bf16(o0.s3));

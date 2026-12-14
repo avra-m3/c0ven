@@ -620,28 +620,32 @@ static inline int8 kraw_pairs_half(kblock_t b, uint8 qs, kscale_t sc, uint s, ui
   const uint shift = 4 * (s & 1u);
   __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 4; i++) {
     const uint idx = i0 + i;
-    const uint x = qs[idx];
+    const uint x = qs[idx] >> shift;
+    uint q0 = x & 15u, q1 = (x >> 8) & 15u, q2 = (x >> 16) & 15u, q3 = (x >> 24) & 15u;
 #if QTYPE == QT_Q5_K
-    const uint h = b.qh[idx];
-    const uint e0 = (((x >> shift) & 0x000f000fu) | (((h >> s) & 0x00010001u) << 4)) | 0x64006400u;
-    const uint e1 = (((x >> (shift + 8)) & 0x000f000fu) | (((h >> (s + 8)) & 0x00010001u) << 4)) | 0x64006400u;
-#else
-    const uint e0 = ((x >> shift) & 0x000f000fu) | 0x64006400u;
-    const uint e1 = ((x >> (shift + 8)) & 0x000f000fu) | 0x64006400u;
+    const uint h = b.qh[idx] >> s;
+    q0 |= (h & 1u) << 4;
+    q1 |= ((h >> 8) & 1u) << 4;
+    q2 |= ((h >> 16) & 1u) << 4;
+    q3 |= ((h >> 24) & 1u) << 4;
 #endif
-    p[2 * i] = as_uint(convert_half2(convert_float2(as_half2(e0) - (half2)(1024.0h)) * sc.a - sc.b));
-    p[2 * i + 1] = as_uint(convert_half2(convert_float2(as_half2(e1) - (half2)(1024.0h)) * sc.a - sc.b));
+    const half4 hv = convert_half4((float4)((float)q0, (float)q2, (float)q1, (float)q3) * sc.a - sc.b);
+    p[2 * i] = as_uint(hv.s01);
+    p[2 * i + 1] = as_uint(hv.s23);
   }
 #elif QTYPE == QT_Q6_K
   const uint q4 = s & 3u, lshift = 4 * (q4 >> 1), hshift = 2 * q4;
   const float sc2 = half_idx ? sc.b : sc.a;
   __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 4; i++) {
     const uint idx = i0 + i;
-    const uint xl = qs[idx], xh = b.qh[idx];
-    const uint e0 = (((xl >> lshift) & 0x000f000fu) | (((xh >> hshift) & 0x00030003u) << 4)) | 0x64006400u;
-    const uint e1 = (((xl >> (lshift + 8)) & 0x000f000fu) | (((xh >> (hshift + 8)) & 0x00030003u) << 4)) | 0x64006400u;
-    p[2 * i] = as_uint(convert_half2(convert_float2(as_half2(e0) - (half2)(1056.0h)) * sc2));
-    p[2 * i + 1] = as_uint(convert_half2(convert_float2(as_half2(e1) - (half2)(1056.0h)) * sc2));
+    const uint xl = qs[idx] >> lshift, xh = b.qh[idx] >> hshift;
+    const int q0 = (int)((xl & 15u) | ((xh & 3u) << 4)) - 32;
+    const int q1 = (int)(((xl >> 8) & 15u) | (((xh >> 8) & 3u) << 4)) - 32;
+    const int q2 = (int)(((xl >> 16) & 15u) | (((xh >> 16) & 3u) << 4)) - 32;
+    const int q3 = (int)(((xl >> 24) & 15u) | (((xh >> 24) & 3u) << 4)) - 32;
+    const half4 hv = convert_half4((float4)((float)q0, (float)q2, (float)q1, (float)q3) * sc2);
+    p[2 * i] = as_uint(hv.s01);
+    p[2 * i + 1] = as_uint(hv.s23);
   }
 #endif
   return as_int8(vload8(0, p));
