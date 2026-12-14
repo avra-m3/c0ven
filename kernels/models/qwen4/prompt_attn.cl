@@ -22,10 +22,12 @@
 // never span two KV heads. kh, vh: p_kv16's fp16 K and V, [position][nkv][256]. cells: p_idx_merge's, whose first
 // 2,048 cells are 512 whole blocks of 4 (the dense rows' cells are 0, 1, 2, ...), so a tile of 16 cells is mostly 4
 // runs of 4 positions. A work-group holds `rows` consecutive rows of hp / 8 sub-groups each, which share many cells
-// through the core's cache. Groups (1, ceil(T / rows)), 16 hp / 8 rows work-items (prompt.cpp: 16 sub-groups).
-REQD_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *Q, __global const half *kh,
-                                 __global const half *vh, uint nq, uint hp, uint nkv, __global const uint *cells_all,
-                                 __global const uint *ncells, __global const PromptPlan *pp, __global half *o16) {
+// through the core's cache. Groups (1, ceil(T / rows)), 16 Q_ATT_XMX_SG work-items: the queries' local memory has a
+// slice for each sub-group, so a launch with another size is refused.
+REQD_SG __attribute__((reqd_work_group_size(16 * Q_ATT_XMX_SG, 1, 1))) __kernel void p_attn_xmx(
+    __global const half *qt, __global const float *Q, __global const half *kh, __global const half *vh, uint nq,
+    uint hp, uint nkv, __global const uint *cells_all, __global const uint *ncells, __global const PromptPlan *pp,
+    __global half *o16) {
   const uint hg = hp / 8, sg = get_sub_group_id(), rows = get_num_sub_groups() / hg;
   const uint t = rows * get_group_id(1) + sg / hg, h0 = 8 * (sg % hg), lane = sg_lane();
   if (t >= pp->n || pp->n <= PROMPT_SHORT_RUN) return;
