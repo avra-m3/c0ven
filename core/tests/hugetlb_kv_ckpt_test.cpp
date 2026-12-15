@@ -1,5 +1,5 @@
 // Reserved huge-page backing for checkpoints and staged KV streaming on both Qwen models.
-// Verifies C ABI hugetlb reporting, /proc/self/smaps Private_Hugetlb mappings, sleep/wake slab reacquisition,
+// Verifies C ABI hugetlb reporting, private huge-page mappings in /proc/self/smaps, sleep/wake slab reacquisition,
 // multi-chunk prefill (p_kv16_new + p_kv16_tile), packed short+long prompts (p_short_pack + p_attn_rows_staged),
 // decode hits & misses, copy_cells/read_pages/write_pages, and bit-for-bit agreement with ordinary pinned memory.
 #include <algorithm>
@@ -45,17 +45,35 @@ uint64_t free_hugepage_bytes() {
   return free_pages > reserved ? (free_pages - reserved) * page_kib * 1024ull : 0;
 }
 
-bool has_private_hugetlb_mapping() {
+void check_private_hugetlb(uint64_t mapped_bytes, uint64_t kv_bytes) {
   std::ifstream f("/proc/self/smaps");
-  if (!f) return false;
+  EXPECT(f.is_open(), "cannot open /proc/self/smaps");
+  uint64_t mapped = 0, private_kib = 0, shared_kib = 0;
+  uint64_t region = 0;
   for (std::string line; std::getline(f, line);) {
-    if (line.rfind("Private_Hugetlb:", 0) == 0) {
-      std::istringstream ss(line.substr(16));
-      uint64_t kib = 0;
-      if ((ss >> kib) && kib > 0) return true;
+    unsigned long lo, hi;
+    char mode[5];
+    if (std::sscanf(line.c_str(), "%lx-%lx %4s", &lo, &hi, mode) == 3) {
+      region = std::strcmp(mode, "rw-p") == 0 ? hi - lo : 0;
+    } else if (region && line.starts_with("VmFlags:")) {
+      std::istringstream flags(line);
+      for (std::string flag; flags >> flag;)
+        if (flag == "ht") mapped += region;
+    } else if (region && (line.starts_with("Private_Hugetlb:") || line.starts_with("Shared_Hugetlb:"))) {
+      // Linux can charge a private 1 GiB page to Shared_Hugetlb. The VMA mode gives the sharing policy.
+      std::istringstream field(line);
+      std::string name;
+      uint64_t kib;
+      EXPECT(field >> name >> kib, "invalid smaps counter: %s", line.c_str());
+      (name == "Private_Hugetlb:" ? private_kib : shared_kib) += kib;
     }
   }
-  return false;
+  EXPECT(f.eof() && !f.bad(), "incomplete read of /proc/self/smaps");
+  std::fprintf(stderr, "smaps: rw-p ht=%lu bytes, Private_Hugetlb=%lu KiB, Shared_Hugetlb=%lu KiB\n",
+               mapped, private_kib, shared_kib);
+  EXPECT(mapped >= mapped_bytes, "expected at least %lu private huge-page bytes, got %lu", mapped_bytes, mapped);
+  // KV uses MAP_POPULATE. The arena may still have untouched pages.
+  EXPECT((private_kib + shared_kib) * 1024 >= kv_bytes, "expected at least %lu bytes of huge-page backing", kv_bytes);
 }
 
 bool same_candidates(const std::vector<Candidate> &a, const std::vector<Candidate> &b) {
@@ -93,7 +111,7 @@ TraceResult run_kv_trace(const std::string &path, uint64_t kv_huge_bytes) {
     EXPECT(info.kv_huge_bytes > 0, "expected kv_huge_bytes > 0, got 0");
     EXPECT(info.huge_pages_mapped_bytes >= info.arena_huge_bytes + info.kv_huge_bytes,
            "huge_pages_mapped_bytes too small");
-    EXPECT(has_private_hugetlb_mapping(), "expected Private_Hugetlb mapping in /proc/self/smaps");
+    check_private_hugetlb(info.huge_pages_mapped_bytes, info.kv_huge_bytes);
   } else {
     EXPECT(info.kv_huge_bytes == 0, "expected kv_huge_bytes == 0 in reference run");
   }
