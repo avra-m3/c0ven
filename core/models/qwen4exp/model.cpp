@@ -21,6 +21,7 @@
 
 #include "ggml.h"
 #include "load/runs.h"
+#include "models/qwen4exp/alchemist/pref.h"
 #include "models/qwen4exp/layout.h"
 #include "models/shared/split_decode.h"
 #include "quant.h"
@@ -367,6 +368,7 @@ void Model::load_cards(bool first) {
     for (auto &card : cards_)
       if (card->last()) load_dflash(*card);
   load_experts(first);
+  if (alchemist_pref_on()) big_check_cards();
   ring_sync();
   miss_layers_.clear();
   for (uint32_t l = 0; l < shape_.layers; l++)
