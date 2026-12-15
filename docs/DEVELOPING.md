@@ -61,6 +61,8 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `row_cache_test` | 1 | the n-gram table's row cache: a row put is found byte for byte, a row in the same slot replaces it, ids past 2^32, and the rows 17 GiB holds at 90 B a row and an 8-byte tag; no card, no model |
 | `pref_test` | 1 | `ALCHEMIST_PREF_ON` parsing and its once-read cached value with the switch off; no card |
 | `pref_on_test` | 1 | `pref_test` with `ALCHEMIST_PREF_ON=1`, the switch on; no card |
+| `split_decode_test` | 1 | the upstream split-decode runner's host cleanup: a mid-step failure signals the pending events and drains or marks queues stuck; no card |
+| `split_decode_gate_off_test` | 1 | `split_decode_test` with `ALCHEMIST_PREF_ON=0`, the gate-off path; no card |
 | `split_single_test` | 1 | the single-submission runner's host cleanup: part counts other than misses + 1, 0 and 1 misses, a reset or execute failure, and failed signals or drains; no card |
 | `list_shared_test` | 2 | one list with a signal event at each part against a split list: the same bytes over repeated part waits and a whole-list wait |
 | `list_shared_perf_test` | 7 | the decode step's parts in one submission against one submission a part: 2 submits a step against 98, every output equal, and faster in ABBA order |
