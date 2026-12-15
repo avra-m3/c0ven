@@ -86,8 +86,8 @@ endif()
 # engine_add_kernel_module(<name> SOURCE <file.cl> [SOURCE_HPG <hpg.cl>] [OPTIONS <build options>...]
 #                           [OPTIONS_HPG <Xe-HPG build options>...])
 # Writes <ip>/<name>.spv once per chip family, <ip>/<name>.bin for each device, and <name>.options: the -cl- options a
-# build from the SPIR-V needs. OPTIONS_HPG applies only to the Xe-HPG build. A model module also depends on its
-# private and family headers.
+# build from the SPIR-V needs; OPTIONS_HPG applies only to the Xe-HPG build and its options go in <name>.hpg.options.
+# A model module also depends on its private and family headers.
 function(engine_add_kernel_module name)
   cmake_parse_arguments(K "" "SOURCE;SOURCE_HPG" "OPTIONS;OPTIONS_HPG" ${ARGN})
   set(native "-cl-fp32-correctly-rounded-divide-sqrt")
@@ -139,7 +139,12 @@ function(engine_add_kernel_module name)
   endif()
   list(JOIN K_OPTIONS " " opts)
   list(JOIN K_OPTIONS_HPG " " opts_hpg)
-  file(WRITE ${ENGINE_KERNEL_DIR}/${name}.options "${native_hpg}")
+  file(WRITE ${ENGINE_KERNEL_DIR}/${name}.options "${native}")
+  if(native_hpg STREQUAL native)
+    file(REMOVE ${ENGINE_KERNEL_DIR}/${name}.hpg.options)
+  else()
+    file(WRITE ${ENGINE_KERNEL_DIR}/${name}.hpg.options "${native_hpg}")
+  endif()
   foreach(family ${ENGINE_KERNEL_FAMILIES})
     set(spv_out ${ENGINE_KERNEL_DIR}/${_spv_ip_${family}})
     set(src_rel ${K_SOURCE})
