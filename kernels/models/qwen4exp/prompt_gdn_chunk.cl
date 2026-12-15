@@ -14,48 +14,9 @@
 
 #ifndef ENGINE_HPG
 
-static inline short8 blk_read_16b_8x16(__global const half *base, uint w_b, uint h, uint p_b, int x, int y) {
-  ushort d[8];
-  intel_sub_group_2d_block_read_16b_8r16x1c((__global void *)base, w_b, h, p_b, (int2)(x, y), d);
-  return as_short8(vload8(0, d));
-}
-
-static inline int8 blk_read_16b_vnni(__global const half *base, uint w_b, uint h, uint p_b, int x, int y) {
-  uint d[8];
-  intel_sub_group_2d_block_read_transform_16b_16r16x1c((__global void *)base, w_b, h, p_b, (int2)(x, y), d);
-  return as_int8(vload8(0, d));
-}
-
-static inline int8 blk_read_16b_b_cols16(__global const half *base, uint w_b, uint h, uint p_b, uint x_h, uint y) {
-  uint d[8];
-  sg_load_cols16((__global const ushort *)base, w_b, h, p_b, x_h / 2, y, d);
-  return as_int8(vload8(0, d));
-}
-
-static inline void blk_write_16b_8x16(__global half *base, uint w_b, uint h, uint p_b, int x, int y, float8 v) {
-  const half8 hv = convert_half8(v);
-  ushort dst[8];
-  vstore8(as_ushort8(hv), 0, dst);
-  sg_store_rows8((__global ushort *)base, w_b, h, p_b, (uint)x, (uint)y, dst);
-}
-
-static inline int8 pack_dpas_b_f16(float8 r0, float8 r1) {
-  return as_int8((uint8)(as_uint4(convert_half8(r0)), as_uint4(convert_half8(r1))));
-}
+#include "qwen-family/gdn_wy.h"
 
 static inline float fast_silu(float x) { return x * native_recip(1.0f + exp(-x)); }
-
-#define STORE_F8_SLM_COL(dst, r0, col, v) \
-  do {                                    \
-    (dst)[(r0) + 0][(col)] = (v).s0;      \
-    (dst)[(r0) + 1][(col)] = (v).s1;      \
-    (dst)[(r0) + 2][(col)] = (v).s2;      \
-    (dst)[(r0) + 3][(col)] = (v).s3;      \
-    (dst)[(r0) + 4][(col)] = (v).s4;      \
-    (dst)[(r0) + 5][(col)] = (v).s5;      \
-    (dst)[(r0) + 6][(col)] = (v).s6;      \
-    (dst)[(r0) + 7][(col)] = (v).s7;      \
-  } while (0)
 
 static inline float f8_get(float8 v, uint m) {
   switch (m) {
@@ -200,8 +161,8 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const half *u16, uint nch, __global
     __global half *kt_base = kt16 + ((ulong)kh * max_chunks + chunk_idx) * Q_GDN_D * GDN_CHUNK;
     const uint dd = sg * 16;
     for (uint tb = 0; tb < GDN_CHUNK; tb += 16) {
-      const ushort8 kr0 = as_ushort8(blk_read_16b_8x16(k_base, w_d, len, pitch_u, (int)dd, (int)tb));
-      const ushort8 kr1 = as_ushort8(blk_read_16b_8x16(k_base, w_d, len, pitch_u, (int)dd, (int)(tb + 8)));
+      const ushort8 kr0 = as_ushort8(sg_load_16b_8x16(k_base, w_d, len, pitch_u, (int)dd, (int)tb));
+      const ushort8 kr1 = as_ushort8(sg_load_16b_8x16(k_base, w_d, len, pitch_u, (int)dd, (int)(tb + 8)));
       lKt[sg][lane][0] = kr0.s0; lKt[sg][lane][1] = kr0.s1; lKt[sg][lane][2] = kr0.s2; lKt[sg][lane][3] = kr0.s3;
       lKt[sg][lane][4] = kr0.s4; lKt[sg][lane][5] = kr0.s5; lKt[sg][lane][6] = kr0.s6; lKt[sg][lane][7] = kr0.s7;
       lKt[sg][lane][8] = kr1.s0; lKt[sg][lane][9] = kr1.s1; lKt[sg][lane][10] = kr1.s2; lKt[sg][lane][11] = kr1.s3;
@@ -222,11 +183,11 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const half *u16, uint nch, __global
   float8 kk0 = (float8)(0.0f), kk1 = (float8)(0.0f), kk2 = (float8)(0.0f), kk3 = (float8)(0.0f);
   if (t0 < len) {
     for (uint dd = 0; dd < Q_GDN_D; dd += 16) {
-      const short8 aK = blk_read_16b_8x16(k_base, w_d, len, pitch_u, (int)dd, (int)t0);
-      kk0 = dpas_f16(aK, blk_read_16b_b_cols16(k_base, w_d, len, pitch_u, dd, 0), kk0);
-      if (16 <= t0 + 7) kk1 = dpas_f16(aK, blk_read_16b_b_cols16(k_base, w_d, len, pitch_u, dd, 16), kk1);
-      if (32 <= t0 + 7) kk2 = dpas_f16(aK, blk_read_16b_b_cols16(k_base, w_d, len, pitch_u, dd, 32), kk2);
-      if (48 <= t0 + 7) kk3 = dpas_f16(aK, blk_read_16b_b_cols16(k_base, w_d, len, pitch_u, dd, 48), kk3);
+      const short8 aK = sg_load_16b_8x16(k_base, w_d, len, pitch_u, (int)dd, (int)t0);
+      kk0 = dpas_f16(aK, sg_load_16b_t16x16(k_base, w_d, len, pitch_u, dd, 0), kk0);
+      if (16 <= t0 + 7) kk1 = dpas_f16(aK, sg_load_16b_t16x16(k_base, w_d, len, pitch_u, dd, 16), kk1);
+      if (32 <= t0 + 7) kk2 = dpas_f16(aK, sg_load_16b_t16x16(k_base, w_d, len, pitch_u, dd, 32), kk2);
+      if (48 <= t0 + 7) kk3 = dpas_f16(aK, sg_load_16b_t16x16(k_base, w_d, len, pitch_u, dd, 48), kk3);
     }
   }
   barrier(CLK_LOCAL_MEM_FENCE);
@@ -249,124 +210,7 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const half *u16, uint nch, __global
   #undef WRITE_L
   barrier(CLK_LOCAL_MEM_FENCE);
 
-  // 2. Invert unit lower-triangular (I + L) -> T_inv in-place in lL (8->16->32->64) in FP32/TF32.
-  {
-    const uint b0 = sg * 8;
-    float c0 = lane == 0 ? 1.0f : 0.0f, c1 = lane == 1 ? 1.0f : 0.0f,
-          c2 = lane == 2 ? 1.0f : 0.0f, c3 = lane == 3 ? 1.0f : 0.0f,
-          c4 = lane == 4 ? 1.0f : 0.0f, c5 = lane == 5 ? 1.0f : 0.0f,
-          c6 = lane == 6 ? 1.0f : 0.0f, c7 = lane == 7 ? 1.0f : 0.0f;
-    if (1 > lane) c1 = -(lL[b0 + 1][b0 + 0] * c0);
-    if (2 > lane) c2 = -(lL[b0 + 2][b0 + 0] * c0 + lL[b0 + 2][b0 + 1] * c1);
-    if (3 > lane) c3 = -(lL[b0 + 3][b0 + 0] * c0 + lL[b0 + 3][b0 + 1] * c1 + lL[b0 + 3][b0 + 2] * c2);
-    if (4 > lane)
-      c4 = -(lL[b0 + 4][b0 + 0] * c0 + lL[b0 + 4][b0 + 1] * c1 + lL[b0 + 4][b0 + 2] * c2 + lL[b0 + 4][b0 + 3] * c3);
-    if (5 > lane)
-      c5 = -(lL[b0 + 5][b0 + 0] * c0 + lL[b0 + 5][b0 + 1] * c1 + lL[b0 + 5][b0 + 2] * c2 + lL[b0 + 5][b0 + 3] * c3 +
-             lL[b0 + 5][b0 + 4] * c4);
-    if (6 > lane)
-      c6 = -(lL[b0 + 6][b0 + 0] * c0 + lL[b0 + 6][b0 + 1] * c1 + lL[b0 + 6][b0 + 2] * c2 + lL[b0 + 6][b0 + 3] * c3 +
-             lL[b0 + 6][b0 + 4] * c4 + lL[b0 + 6][b0 + 5] * c5);
-    if (7 > lane)
-      c7 = -(lL[b0 + 7][b0 + 0] * c0 + lL[b0 + 7][b0 + 1] * c1 + lL[b0 + 7][b0 + 2] * c2 + lL[b0 + 7][b0 + 3] * c3 +
-             lL[b0 + 7][b0 + 4] * c4 + lL[b0 + 7][b0 + 5] * c5 + lL[b0 + 7][b0 + 6] * c6);
-    // Each lane still needs coefficients in columns that other lanes replace.
-    sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    if (lane < 1) lL[b0 + 1][b0 + lane] = c1;
-    if (lane < 2) lL[b0 + 2][b0 + lane] = c2;
-    if (lane < 3) lL[b0 + 3][b0 + lane] = c3;
-    if (lane < 4) lL[b0 + 4][b0 + lane] = c4;
-    if (lane < 5) lL[b0 + 5][b0 + lane] = c5;
-    if (lane < 6) lL[b0 + 6][b0 + lane] = c6;
-    if (lane < 7) lL[b0 + 7][b0 + lane] = c7;
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  if (sg < 4) {
-    const uint b = sg * 16, l8 = lane & 7, r_l = b + 8 + (lane >> 3);
-    const float4 aL = (float4)(lL[r_l][b + l8], lL[r_l + 2][b + l8], lL[r_l + 4][b + l8], lL[r_l + 6][b + l8]);
-    const float8 bT0 = (lane < 8)
-                           ? (float8)(lL[b + 0][b + lane], lL[b + 1][b + lane], lL[b + 2][b + lane], lL[b + 3][b + lane],
-                                      lL[b + 4][b + lane], lL[b + 5][b + lane], lL[b + 6][b + lane], lL[b + 7][b + lane])
-                           : (float8)(0.0f);
-    const float8 zv = intel_sub_group_tf32_tf32_matrix_mad_k8(aL, bT0, (float8)(0.0f));
-    if (lane < 8) STORE_F8_SLM_COL(lTmp, sg * 8, lane, zv);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (sg < 4) {
-    const uint b = sg * 16, l8 = lane & 7, r_t = b + 8 + (lane >> 3), z0 = sg * 8;
-    const float4 aT1 = (float4)(lL[r_t][b + 8 + l8], lL[r_t + 2][b + 8 + l8], lL[r_t + 4][b + 8 + l8],
-                                lL[r_t + 6][b + 8 + l8]);
-    const float8 bZ = (lane < 8)
-                          ? (float8)(lTmp[z0 + 0][lane], lTmp[z0 + 1][lane], lTmp[z0 + 2][lane], lTmp[z0 + 3][lane],
-                                     lTmp[z0 + 4][lane], lTmp[z0 + 5][lane], lTmp[z0 + 6][lane], lTmp[z0 + 7][lane])
-                          : (float8)(0.0f);
-    const float8 tv = -intel_sub_group_tf32_tf32_matrix_mad_k8(aT1, bZ, (float8)(0.0f));
-    if (lane < 8) STORE_F8_SLM_COL(lL, b + 8, b + lane, tv);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  if (sg < 4) {
-    const uint blk = (sg >> 1) * 32, rp = (sg & 1) * 8, z_off = (sg >> 1) * 16;
-    float8 zv = (float8)(0.0f);
-    for (uint kk = 0; kk < 16; kk += 8) {
-      const uint r_l = blk + 16 + rp + (lane >> 3), c_l = blk + kk + (lane & 7);
-      const float4 aL = (float4)(lL[r_l][c_l], lL[r_l + 2][c_l], lL[r_l + 4][c_l], lL[r_l + 6][c_l]);
-      const float8 bT0 = (float8)(lL[blk + kk + 0][blk + lane], lL[blk + kk + 1][blk + lane],
-                                  lL[blk + kk + 2][blk + lane], lL[blk + kk + 3][blk + lane],
-                                  lL[blk + kk + 4][blk + lane], lL[blk + kk + 5][blk + lane],
-                                  lL[blk + kk + 6][blk + lane], lL[blk + kk + 7][blk + lane]);
-      zv = intel_sub_group_tf32_tf32_matrix_mad_k8(aL, bT0, zv);
-    }
-    STORE_F8_SLM_COL(lTmp, z_off + rp, lane, zv);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (sg < 4) {
-    const uint blk = (sg >> 1) * 32, rp = (sg & 1) * 8, z_off = (sg >> 1) * 16;
-    float8 tv = (float8)(0.0f);
-    for (uint kk = 0; kk < 16; kk += 8) {
-      const uint r_t = blk + 16 + rp + (lane >> 3), c_t = blk + 16 + kk + (lane & 7);
-      const float4 aT1 = (float4)(lL[r_t][c_t], lL[r_t + 2][c_t], lL[r_t + 4][c_t], lL[r_t + 6][c_t]);
-      const float8 bZ = (float8)(lTmp[z_off + kk + 0][lane], lTmp[z_off + kk + 1][lane],
-                                 lTmp[z_off + kk + 2][lane], lTmp[z_off + kk + 3][lane],
-                                 lTmp[z_off + kk + 4][lane], lTmp[z_off + kk + 5][lane],
-                                 lTmp[z_off + kk + 6][lane], lTmp[z_off + kk + 7][lane]);
-      tv = intel_sub_group_tf32_tf32_matrix_mad_k8(aT1, bZ, tv);
-    }
-    STORE_F8_SLM_COL(lL, blk + 16 + rp, blk + lane, -tv);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-
-  {
-    const uint rp = (sg >> 1) * 8, cp = (sg & 1) * 16;
-    float8 zv = (float8)(0.0f);
-    for (uint kk = 0; kk < 32; kk += 8) {
-      const uint r_l = 32 + rp + (lane >> 3), c_l = kk + (lane & 7);
-      const float4 aL = (float4)(lL[r_l][c_l], lL[r_l + 2][c_l], lL[r_l + 4][c_l], lL[r_l + 6][c_l]);
-      const float8 bT0 = (float8)(lL[kk + 0][cp + lane], lL[kk + 1][cp + lane],
-                                  lL[kk + 2][cp + lane], lL[kk + 3][cp + lane],
-                                  lL[kk + 4][cp + lane], lL[kk + 5][cp + lane],
-                                  lL[kk + 6][cp + lane], lL[kk + 7][cp + lane]);
-      zv = intel_sub_group_tf32_tf32_matrix_mad_k8(aL, bT0, zv);
-    }
-    STORE_F8_SLM_COL(lTmp, rp, cp + lane, zv);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  {
-    const uint rp = (sg >> 1) * 8, cp = (sg & 1) * 16;
-    float8 tv = (float8)(0.0f);
-    for (uint kk = 0; kk < 32; kk += 8) {
-      const uint r_t = 32 + rp + (lane >> 3), c_t = 32 + kk + (lane & 7);
-      const float4 aT1 = (float4)(lL[r_t][c_t], lL[r_t + 2][c_t], lL[r_t + 4][c_t], lL[r_t + 6][c_t]);
-      const float8 bZ = (float8)(lTmp[kk + 0][cp + lane], lTmp[kk + 1][cp + lane],
-                                 lTmp[kk + 2][cp + lane], lTmp[kk + 3][cp + lane],
-                                 lTmp[kk + 4][cp + lane], lTmp[kk + 5][cp + lane],
-                                 lTmp[kk + 6][cp + lane], lTmp[kk + 7][cp + lane]);
-      tv = intel_sub_group_tf32_tf32_matrix_mad_k8(aT1, bZ, tv);
-    }
-    STORE_F8_SLM_COL(lL, 32 + rp, cp + lane, -tv);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
+  gdn_wy_invert64(lL, lTmp);
 
   // 3. W = T_inv @ (beta * gam_in * K) and U = T_inv @ (beta * V) via dpas_f16 (k=16) -> fp16 wu16.
   if (t0 < len) {
@@ -396,12 +240,12 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const half *u16, uint nch, __global
         #define DO_WU_COL(cb, wacc, uacc)                                                                          \
           do {                                                                                                     \
             const int x_pos = (int)(d_half + (cb) * 16);                                                           \
-            const float8 k0 = convert_float8(as_half8(blk_read_16b_8x16(k_base, w_d, len, pitch_u, x_pos, (int)kk))) * bgw0; \
-            const float8 k1 = convert_float8(as_half8(blk_read_16b_8x16(k_base, w_d, len, pitch_u, x_pos, (int)(kk + 8)))) * bgw1; \
-            const float8 v0 = convert_float8(as_half8(blk_read_16b_8x16(v_base, w_d, len, pitch_u, x_pos, (int)kk))) * bgu0; \
-            const float8 v1 = convert_float8(as_half8(blk_read_16b_8x16(v_base, w_d, len, pitch_u, x_pos, (int)(kk + 8)))) * bgu1; \
-            (wacc) = dpas_f16(aT, pack_dpas_b_f16(k0, k1), (wacc));                                              \
-            (uacc) = dpas_f16(aT, pack_dpas_b_f16(v0, v1), (uacc));                                              \
+            const float8 k0 = convert_float8(as_half8(sg_load_16b_8x16(k_base, w_d, len, pitch_u, x_pos, (int)kk))) * bgw0; \
+            const float8 k1 = convert_float8(as_half8(sg_load_16b_8x16(k_base, w_d, len, pitch_u, x_pos, (int)(kk + 8)))) * bgw1; \
+            const float8 v0 = convert_float8(as_half8(sg_load_16b_8x16(v_base, w_d, len, pitch_u, x_pos, (int)kk))) * bgu0; \
+            const float8 v1 = convert_float8(as_half8(sg_load_16b_8x16(v_base, w_d, len, pitch_u, x_pos, (int)(kk + 8)))) * bgu1; \
+            (wacc) = dpas_f16(aT, xmx_pack_f16_b(k0, k1), (wacc));                                              \
+            (uacc) = dpas_f16(aT, xmx_pack_f16_b(v0, v1), (uacc));                                              \
           } while (0)
         DO_WU_COL(0, w0, u0);
         DO_WU_COL(1, w1, u1);
@@ -409,14 +253,14 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const half *u16, uint nch, __global
         DO_WU_COL(3, w3, u3);
         #undef DO_WU_COL
       }
-      blk_write_16b_8x16(w_dst, w_d, len, w_d, (int)(d_half + 0),  (int)t0, w0);
-      blk_write_16b_8x16(w_dst, w_d, len, w_d, (int)(d_half + 16), (int)t0, w1);
-      blk_write_16b_8x16(w_dst, w_d, len, w_d, (int)(d_half + 32), (int)t0, w2);
-      blk_write_16b_8x16(w_dst, w_d, len, w_d, (int)(d_half + 48), (int)t0, w3);
-      blk_write_16b_8x16(u_dst, w_d, len, w_d, (int)(d_half + 0),  (int)t0, u0);
-      blk_write_16b_8x16(u_dst, w_d, len, w_d, (int)(d_half + 16), (int)t0, u1);
-      blk_write_16b_8x16(u_dst, w_d, len, w_d, (int)(d_half + 32), (int)t0, u2);
-      blk_write_16b_8x16(u_dst, w_d, len, w_d, (int)(d_half + 48), (int)t0, u3);
+      sg_store_f16_8x16(w_dst, w_d, len, w_d, (int)(d_half + 0),  (int)t0, w0);
+      sg_store_f16_8x16(w_dst, w_d, len, w_d, (int)(d_half + 16), (int)t0, w1);
+      sg_store_f16_8x16(w_dst, w_d, len, w_d, (int)(d_half + 32), (int)t0, w2);
+      sg_store_f16_8x16(w_dst, w_d, len, w_d, (int)(d_half + 48), (int)t0, w3);
+      sg_store_f16_8x16(u_dst, w_d, len, w_d, (int)(d_half + 0),  (int)t0, u0);
+      sg_store_f16_8x16(u_dst, w_d, len, w_d, (int)(d_half + 16), (int)t0, u1);
+      sg_store_f16_8x16(u_dst, w_d, len, w_d, (int)(d_half + 32), (int)t0, u2);
+      sg_store_f16_8x16(u_dst, w_d, len, w_d, (int)(d_half + 48), (int)t0, u3);
     }
   }
 }
@@ -453,9 +297,9 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const half *u16, uint nch, __global
         SLM_REDUCE_ROW((slot), rb + 4, lane), SLM_REDUCE_ROW((slot), rb + 5, lane), \
         SLM_REDUCE_ROW((slot), rb + 6, lane), SLM_REDUCE_ROW((slot), rb + 7, lane)); \
     const float8 out_v = (is_w)                                    \
-        ? (convert_float8(as_half8(blk_read_16b_8x16((dst_base), w_d, n, (dst_p), (c_x), (int)((r0) + rb)))) - rsum) \
+        ? (convert_float8(as_half8(sg_load_16b_8x16((dst_base), w_d, n, (dst_p), (c_x), (int)((r0) + rb)))) - rsum) \
         : (vload8(((r0) + rb) >> 3, g_in) * rsum);                 \
-    blk_write_16b_8x16((dst_base), w_d, n, (dst_p), (c_x), (int)((r0) + rb), out_v); \
+    sg_store_f16_8x16((dst_base), w_d, n, (dst_p), (c_x), (int)((r0) + rb), out_v); \
   } while (0)
 
 #define REDUCE_CHUNK_HALF16(src, src_p, r0, is_w, dst_base, dst_p, end_bar) \
@@ -465,14 +309,14 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const half *u16, uint nch, __global
       float8 b0 = (float8)(0.0f), b1 = (float8)(0.0f), b2 = (float8)(0.0f), b3 = (float8)(0.0f); \
       MAT_SLM_STEP16((src), (src_p), 0,  sb01a, sb01b, (r0), a0, a1, a2, a3, b0, b1, b2, b3); \
       MAT_SLM_STEP16((src), (src_p), 16, sb23a, sb23b, (r0), a0, a1, a2, a3, b0, b1, b2, b3); \
-      STORE_F8_SLM_COL(lRed[0][sg_d], 0,  lane, a0);                        \
-      STORE_F8_SLM_COL(lRed[0][sg_d], 8,  lane, a1);                        \
-      STORE_F8_SLM_COL(lRed[0][sg_d], 16, lane, a2);                        \
-      STORE_F8_SLM_COL(lRed[0][sg_d], 24, lane, a3);                        \
-      STORE_F8_SLM_COL(lRed[1][sg_d], 0,  lane, b0);                        \
-      STORE_F8_SLM_COL(lRed[1][sg_d], 8,  lane, b1);                        \
-      STORE_F8_SLM_COL(lRed[1][sg_d], 16, lane, b2);                        \
-      STORE_F8_SLM_COL(lRed[1][sg_d], 24, lane, b3);                        \
+      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 0,  lane, a0);                    \
+      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 8,  lane, a1);                    \
+      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 16, lane, a2);                    \
+      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 24, lane, a3);                    \
+      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 0,  lane, b0);                    \
+      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 8,  lane, b1);                    \
+      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 16, lane, b2);                    \
+      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 24, lane, b3);                    \
     }                                                                       \
     barrier(CLK_LOCAL_MEM_FENCE);                                           \
     if ((r0) + rb < n) {                                                    \
@@ -519,8 +363,8 @@ REQD_SG __kernel void p_gdn_state_recur(__global const half *u16, uint nch, __gl
     __global const float *g_in = gam + ((ulong)h * max_chunks + chunk_idx) * (2 * GDN_CHUNK);
     __global const float *g_ex = g_in + GDN_CHUNK;
 
-    const int8 sb01a = pack_dpas_b_f16(s0a, s1a), sb23a = pack_dpas_b_f16(s2a, s3a);
-    const int8 sb01b = pack_dpas_b_f16(s0b, s1b), sb23b = pack_dpas_b_f16(s2b, s3b);
+    const int8 sb01a = xmx_pack_f16_b(s0a, s1a), sb23a = xmx_pack_f16_b(s2a, s3a);
+    const int8 sb01b = xmx_pack_f16_b(s0b, s1b), sb23b = xmx_pack_f16_b(s2b, s3b);
 
     REDUCE_CHUNK_HALF16(w_base, w_d, 0,  1, u_base, w_d, 1);
     REDUCE_CHUNK_HALF16(w_base, w_d, 32, 1, u_base, w_d, 1);
@@ -546,17 +390,17 @@ REQD_SG __kernel void p_gdn_state_recur(__global const half *u16, uint nch, __gl
       const short8 ak2 = as_short8(vload8(2, kt_buf));
       const short8 ak3 = as_short8(vload8(3, kt_buf));
       const float8 ge0 = vload8(t0 >> 3, g_ex);
-      const float8 da0 = convert_float8(as_half8(blk_read_16b_8x16(u_base, w_d, n, w_d, c_xa, (int)t0))) * ge0;
-      const float8 db0 = convert_float8(as_half8(blk_read_16b_8x16(u_base, w_d, n, w_d, c_xb, (int)t0))) * ge0;
+      const float8 da0 = convert_float8(as_half8(sg_load_16b_8x16(u_base, w_d, n, w_d, c_xa, (int)t0))) * ge0;
+      const float8 db0 = convert_float8(as_half8(sg_load_16b_8x16(u_base, w_d, n, w_d, c_xb, (int)t0))) * ge0;
       const float8 ge1 = (t0 + 8 < n) ? vload8((t0 + 8) >> 3, g_ex) : (float8)(0.0f);
       const float8 da1 = (t0 + 8 < n)
-          ? convert_float8(as_half8(blk_read_16b_8x16(u_base, w_d, n, w_d, c_xa, (int)(t0 + 8)))) * ge1
+          ? convert_float8(as_half8(sg_load_16b_8x16(u_base, w_d, n, w_d, c_xa, (int)(t0 + 8)))) * ge1
           : (float8)(0.0f);
       const float8 db1 = (t0 + 8 < n)
-          ? convert_float8(as_half8(blk_read_16b_8x16(u_base, w_d, n, w_d, c_xb, (int)(t0 + 8)))) * ge1
+          ? convert_float8(as_half8(sg_load_16b_8x16(u_base, w_d, n, w_d, c_xb, (int)(t0 + 8)))) * ge1
           : (float8)(0.0f);
-      const int8 bDa = pack_dpas_b_f16(da0, da1);
-      const int8 bDb = pack_dpas_b_f16(db0, db1);
+      const int8 bDa = xmx_pack_f16_b(da0, da1);
+      const int8 bDb = xmx_pack_f16_b(db0, db1);
       s0a = dpas_f16(ak0, bDa, s0a);
       s1a = dpas_f16(ak1, bDa, s1a);
       s2a = dpas_f16(ak2, bDa, s2a);
@@ -618,11 +462,11 @@ REQD_SG __kernel void p_gdn_intra_out(__global const half *u16, uint nch, __glob
     // 1. M_qk = tril(Q @ K^T) in registers via dpas_f16 (k=16).
     float8 mq0 = (float8)(0.0f), mq1 = (float8)(0.0f), mq2 = (float8)(0.0f), mq3 = (float8)(0.0f);
     for (uint dd = 0; dd < Q_GDN_D; dd += 16) {
-      const short8 aQ = blk_read_16b_8x16(q_base, w_d, len, pitch_u, (int)dd, (int)r_sg);
-      mq0 = dpas_f16(aQ, blk_read_16b_b_cols16(k_base, w_d, len, pitch_u, dd, 0), mq0);
-      if (1 <= c_lim) mq1 = dpas_f16(aQ, blk_read_16b_b_cols16(k_base, w_d, len, pitch_u, dd, 16), mq1);
-      if (2 <= c_lim) mq2 = dpas_f16(aQ, blk_read_16b_b_cols16(k_base, w_d, len, pitch_u, dd, 32), mq2);
-      if (3 <= c_lim) mq3 = dpas_f16(aQ, blk_read_16b_b_cols16(k_base, w_d, len, pitch_u, dd, 48), mq3);
+      const short8 aQ = sg_load_16b_8x16(q_base, w_d, len, pitch_u, (int)dd, (int)r_sg);
+      mq0 = dpas_f16(aQ, sg_load_16b_t16x16(k_base, w_d, len, pitch_u, dd, 0), mq0);
+      if (1 <= c_lim) mq1 = dpas_f16(aQ, sg_load_16b_t16x16(k_base, w_d, len, pitch_u, dd, 16), mq1);
+      if (2 <= c_lim) mq2 = dpas_f16(aQ, sg_load_16b_t16x16(k_base, w_d, len, pitch_u, dd, 32), mq2);
+      if (3 <= c_lim) mq3 = dpas_f16(aQ, sg_load_16b_t16x16(k_base, w_d, len, pitch_u, dd, 48), mq3);
     }
 
     // 2. Scale M_qk by intra-chunk decays and zero the upper triangle.
@@ -649,27 +493,27 @@ REQD_SG __kernel void p_gdn_intra_out(__global const half *u16, uint nch, __glob
     #undef M_DEC
 
     // 3. Accumulate all 128 output columns using direct fp16 DPAS without subgroup shuffles.
-    float8 o0 = convert_float8(as_half8(blk_read_16b_8x16(r_base, w_d, len, pitch_raw, 0,   (int)r_sg)));
-    float8 o1 = convert_float8(as_half8(blk_read_16b_8x16(r_base, w_d, len, pitch_raw, 16,  (int)r_sg)));
-    float8 o2 = convert_float8(as_half8(blk_read_16b_8x16(r_base, w_d, len, pitch_raw, 32,  (int)r_sg)));
-    float8 o3 = convert_float8(as_half8(blk_read_16b_8x16(r_base, w_d, len, pitch_raw, 48,  (int)r_sg)));
-    float8 o4 = convert_float8(as_half8(blk_read_16b_8x16(r_base, w_d, len, pitch_raw, 64,  (int)r_sg)));
-    float8 o5 = convert_float8(as_half8(blk_read_16b_8x16(r_base, w_d, len, pitch_raw, 80,  (int)r_sg)));
-    float8 o6 = convert_float8(as_half8(blk_read_16b_8x16(r_base, w_d, len, pitch_raw, 96,  (int)r_sg)));
-    float8 o7 = convert_float8(as_half8(blk_read_16b_8x16(r_base, w_d, len, pitch_raw, 112, (int)r_sg)));
+    float8 o0 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_d, len, pitch_raw, 0,   (int)r_sg)));
+    float8 o1 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_d, len, pitch_raw, 16,  (int)r_sg)));
+    float8 o2 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_d, len, pitch_raw, 32,  (int)r_sg)));
+    float8 o3 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_d, len, pitch_raw, 48,  (int)r_sg)));
+    float8 o4 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_d, len, pitch_raw, 64,  (int)r_sg)));
+    float8 o5 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_d, len, pitch_raw, 80,  (int)r_sg)));
+    float8 o6 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_d, len, pitch_raw, 96,  (int)r_sg)));
+    float8 o7 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_d, len, pitch_raw, 112, (int)r_sg)));
 
     #define DO_MQ_DELTA(cp, mqv)                                                                 \
       if ((cp) <= c_lim) {                                                                       \
         const short8 aM = as_short8(convert_half8((mqv)));                                       \
         const int k0 = (int)((cp) * 16);                                                         \
-        o0 = dpas_f16(aM, blk_read_16b_vnni(d_base, w_d, len, w_d, 0,   k0), o0);               \
-        o1 = dpas_f16(aM, blk_read_16b_vnni(d_base, w_d, len, w_d, 16,  k0), o1);               \
-        o2 = dpas_f16(aM, blk_read_16b_vnni(d_base, w_d, len, w_d, 32,  k0), o2);               \
-        o3 = dpas_f16(aM, blk_read_16b_vnni(d_base, w_d, len, w_d, 48,  k0), o3);               \
-        o4 = dpas_f16(aM, blk_read_16b_vnni(d_base, w_d, len, w_d, 64,  k0), o4);               \
-        o5 = dpas_f16(aM, blk_read_16b_vnni(d_base, w_d, len, w_d, 80,  k0), o5);               \
-        o6 = dpas_f16(aM, blk_read_16b_vnni(d_base, w_d, len, w_d, 96,  k0), o6);               \
-        o7 = dpas_f16(aM, blk_read_16b_vnni(d_base, w_d, len, w_d, 112, k0), o7);               \
+        o0 = dpas_f16(aM, sg_load_16b_vnni(d_base, w_d, len, w_d, 0,   k0), o0);               \
+        o1 = dpas_f16(aM, sg_load_16b_vnni(d_base, w_d, len, w_d, 16,  k0), o1);               \
+        o2 = dpas_f16(aM, sg_load_16b_vnni(d_base, w_d, len, w_d, 32,  k0), o2);               \
+        o3 = dpas_f16(aM, sg_load_16b_vnni(d_base, w_d, len, w_d, 48,  k0), o3);               \
+        o4 = dpas_f16(aM, sg_load_16b_vnni(d_base, w_d, len, w_d, 64,  k0), o4);               \
+        o5 = dpas_f16(aM, sg_load_16b_vnni(d_base, w_d, len, w_d, 80,  k0), o5);               \
+        o6 = dpas_f16(aM, sg_load_16b_vnni(d_base, w_d, len, w_d, 96,  k0), o6);               \
+        o7 = dpas_f16(aM, sg_load_16b_vnni(d_base, w_d, len, w_d, 112, k0), o7);               \
       }
     DO_MQ_DELTA(0, mq0);
     DO_MQ_DELTA(1, mq1);
@@ -696,7 +540,7 @@ REQD_SG __kernel void p_gdn_intra_out(__global const half *u16, uint nch, __glob
 
     #define STORE_OUT16(cb, ov)                                                                                        \
       do {                                                                                                             \
-        const float8 zv = convert_float8(as_half8(blk_read_16b_8x16(z_base, w_d, len, pitch_raw, (int)((cb) * 16), (int)r_sg))); \
+        const float8 zv = convert_float8(as_half8(sg_load_16b_8x16(z_base, w_d, len, pitch_raw, (int)((cb) * 16), (int)r_sg))); \
         const float8 out_v = (ov) * inv_rms * norm[(cb) * 16 + lane] * native_recip(1.0f + exp(-zv));                     \
         ushort dst16[8];                                                                                               \
         vstore8(as_ushort8(convert_half8(out_v)), 0, dst16);                                                           \

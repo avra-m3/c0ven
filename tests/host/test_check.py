@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -186,7 +187,7 @@ def test_qwen4_profile_selects_gpu_and_edge_tests(monkeypatch: pytest.MonkeyPatc
                 "gpu",
                 "-R",
                 "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|"
-                "yarn_kernel|qwen4_features|qwen4_hc|qwen4_prompt_p2p|qwen4_qsa_selection|qwen4_kv16|qwen4_gdn_chunk|"
+                "yarn_kernel|kv16|qwen4_features|qwen4_hc|qwen4_prompt_p2p|qwen4_qsa_selection|qwen4_gdn_chunk|"
                 "qwen4_dflash_provider_gpu|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl)_test$",
             ],
         ),
@@ -194,6 +195,11 @@ def test_qwen4_profile_selects_gpu_and_edge_tests(monkeypatch: pytest.MonkeyPatc
         ("edges", ["--no-tests=error", "-R", "^(qwen4_api|qwen4_encoder)_test$"]),
     ]
     assert ctest.call_args_list[1].kwargs == {"extra_env": {"FLASH_MODEL": str(ROOT / "model.gguf")}}
+
+
+def test_both_profiles_run_shared_kv16():
+    assert not re.search(check.NON_FLASH_GPU_TESTS, "kv16_test")
+    assert re.search(check.QWEN4_GPU_TESTS, "kv16_test")
 
 
 def test_flash_next_profile_excludes_qwen4_gpu_tests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
