@@ -280,6 +280,9 @@ def test_host_page_budget_qwen4_deployed_saves_ordinary_ram(tmp_path: Path):
     # Verify payload-only subtraction: never subtract page-rounded padding from host_bytes.
     assert with_budget.kv_reserved_bytes == with_budget.streamed_kv_bytes < budget.kv
     assert with_budget.checkpoint_reserved_bytes == with_budget.checkpoint_bytes < budget.checkpoints
+    loaded = facts(kv_huge_bytes=with_budget.kv_reserved_bytes, checkpoint_huge_bytes=with_budget.checkpoint_bytes)
+    row = fit.info(fit.storage_rows(with_budget, loaded))["fit_hugetlb"]
+    assert row.endswith("kv_6.00GiB,ckpt_1.00GiB")
 
 
 def test_host_page_budget_2mib_rounding_and_validation(tmp_path: Path):

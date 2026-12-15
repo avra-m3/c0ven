@@ -238,7 +238,8 @@ def storage_rows(plan: MemoryPlan, facts: EngineFacts) -> list[Row]:
                 f"arena_{gib(plan.arena_hugetlb_claim)},ngram_{gib(plan.options.ngram_hugetlb)},"
                 f"kv_{gib(plan.options.kv_hugetlb)},ckpt_{gib(plan.options.checkpoint_hugetlb)}",
                 f"arena_{gib(facts.arena_huge_bytes)},ngram_{gib(facts.ngram_huge_bytes)},"
-                f"kv_{gib(facts.kv_huge_bytes)},ckpt_{gib(facts.checkpoint_huge_bytes)}",
+                f"kv_{gib(plan.options.slab_bytes(facts.kv_huge_bytes))},"
+                f"ckpt_{gib(plan.options.slab_bytes(facts.checkpoint_huge_bytes))}",
             )
         )
     rows += [

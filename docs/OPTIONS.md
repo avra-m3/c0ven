@@ -71,7 +71,7 @@ The pages left after that can hold streamed KV for the target model, then conver
 ([ADR-0093](adr/0093-hugetlb-host-pool.md)). Each must fit in full. If KV does not fit or a card cannot poll
 host flags, the pages remain available for checkpoints. The huge-page budget excludes draft KV.
 
-The `hugetlb` row compares the plan with the load. If a reserved mapping for KV or checkpoints fails, the engine
+The `hugetlb` row compares the plan with the load in whole huge pages. If a mapping for KV or checkpoints fails, the engine
 uses ordinary pinned memory for that buffer only if the host memory limit and `--ram-max` allow it.
 
 ## Long prompt pieces beside writers

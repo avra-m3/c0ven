@@ -194,6 +194,10 @@ class PlanOptions:
     huge_page: int = 2 * MIB
     """One reserved huge page (`Hugepagesize`), bytes."""
 
+    def slab_bytes(self, payload: int) -> int:
+        """Mapped bytes for a slab of `payload` bytes, rounded up to a whole number of huge pages."""
+        return -(-payload // self.huge_page) * self.huge_page
+
 
 @dataclass(frozen=True, slots=True)
 class Tiers:
@@ -414,11 +418,10 @@ class MemoryPlan:
             raise ValueError(f"ngram_hugetlb {ngram} must be in 0..{left} and a multiple of {page}")
         rem = left - ngram
         kv_need = max(0, self.streamed_kv_bytes - self.draft_kv_bytes)
-        kv_round = -(-kv_need // page) * page if (kv_staged and kv_need > 0) else 0
+        kv_round = self.options.slab_bytes(kv_need) if kv_staged else 0
         kv = kv_round if 0 < kv_round <= rem else 0
         rem -= kv
-        ckpt_need = self.checkpoint_bytes
-        ckpt_round = -(-ckpt_need // page) * page if (checkpoint_copy and ckpt_need > 0) else 0
+        ckpt_round = self.options.slab_bytes(self.checkpoint_bytes) if checkpoint_copy else 0
         checkpoints = ckpt_round if 0 < ckpt_round <= rem else 0
         rem -= checkpoints
         return HostPageBudget(arena, ngram, kv, checkpoints, rem)
