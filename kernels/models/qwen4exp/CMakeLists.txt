@@ -17,6 +17,8 @@ foreach(experts 512 256)
   engine_add_kernel_module(qwen4exp_prompt${suffix} SOURCE kernels/models/qwen4exp/prompt.cl
                            OPTIONS -DQ_EXPERTS=${experts} -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
 endforeach()
+# The BF16 products and hc_up_mix on sub-group block reads under ALCHEMIST_PREF_ON.
+include(${CMAKE_CURRENT_LIST_DIR}/alchemist/bf16_hpg.cmake)
 engine_add_kernel_module(qwen4exp_attn SOURCE kernels/models/qwen4exp/prompt_attn.cl
                          SOURCE_HPG kernels/models/qwen4exp/prompt_attn_hpg.cl
                          OPTIONS -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp
