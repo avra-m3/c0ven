@@ -40,8 +40,8 @@ pinned at load: 13,056 bytes a token of the KV cache, 13.7 GB for four 262,144-t
 `ZE_AFFINITY_MASK` limits which cards the engine sees. Useful engine flags through `--engine-arg`: `--no-draft`,
 `--no-vision`, `--deterministic`, `--checkpoints N`, `--ram-max GiB`, which refuses a configuration that would take
 more host memory, `--ngram-ram on|off`, which holds the n-gram table (28.8 GB) in RAM or leaves it in the file; by
-default it is in RAM when the host has room for it, `--hugepages`, which puts the expert arena in the host's reserved
-huge pages (see below), and `--card-memory GiB`, which limits the memory the engine takes on
+default it is in RAM when the host has room for it, `--hugepages`, which uses the host's reserved huge pages
+(see below), and `--card-memory GiB`, which limits the memory the engine takes on
 each card, for a card that also drives a desktop (`python -m engine --help` lists them all).
 
 ## Reserved huge pages
@@ -66,6 +66,13 @@ takes the pages left after that ([ADR-0070](adr/0070-the-ngram-table-takes-the-h
 whole when they and the host's memory hold it, or else a row cache of as many rows as they hold. To hold the table
 whole in them, reserve 27 GiB more than the arena needs, 13,824 pages of 2 MiB. The fit report's `ngram` and
 `hugetlb` rows say where the table is, how many rows its cache holds, and what each part takes.
+
+The pages left after that can hold streamed KV for the target model, then conversation checkpoints
+([ADR-0093](adr/0093-hugetlb-host-pool.md)). Each must fit in full. If KV does not fit or a card cannot poll
+host flags, the pages remain available for checkpoints. Draft KV stays in ordinary memory.
+
+The `hugetlb` row compares the plan with the load. If a reserved mapping for KV or checkpoints fails, the engine
+uses ordinary pinned memory for that buffer only if the host memory limit and `--ram-max` allow it.
 
 ## Long prompt pieces beside writers
 
