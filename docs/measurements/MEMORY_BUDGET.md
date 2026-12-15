@@ -265,7 +265,10 @@ is K and V for the whole context plus the draft window: 13,056 x context + 35,65
 | 2 x 262K | 46.84 GiB | 12.03 GiB | 6.44 GiB | 53.28 GiB | 18.47 GiB |
 | 4 x 262K | 46.84 GiB | 13.91 GiB | 12.88 GiB | 59.72 GiB | 26.79 GiB |
 
-The arena of experts not cached is (24,576 - cached) x 2,046,400 B, from the table above. Beside the pinned memory:
+The arena of experts not cached is (24,576 - cached) x 2,046,400 B, from the table above. With `--hugepages`, the
+engine's `HostPool` places the arena, the n-gram table or row cache, target streamed KV, and checkpoints in reserved
+huge pages in that order when pages remain ([ADR-0093](../adr/0093-hugetlb-host-pool.md)), counting those slabs apart
+from ordinary `MemAvailable`. Beside the pinned memory:
 the n-gram row cache (0.09-1.41 GiB for 1M-16M rows of 90 B), checkpoints (118,038,528 B each in this plan; about
 4.25 GiB each in the core at 262K, [record](MEASUREMENTS.md#2026-10-16-engine-start-and-quit)) and the two Python
 processes (the engine's measured 0.40-0.42 GiB RSS at `READY`, same record; the front end's not measured). These are

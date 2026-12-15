@@ -363,7 +363,8 @@ No card is kept busy to hold its clock up. In decode both cards stay at 2,400 MH
 | Where | What it holds |
 | --- | --- |
 | Each card's VRAM (`zeMemAllocDevice`) | The card's half of every layer's weights and of each cached expert, its KV pages and state heads, its buffers and recorded lists |
-| Pinned host memory (`zeMemAllocHost`) | Each card's K and V of every KV page. What both cards or the CPU read: step plans, the misses' jobs and answers, the one-row exchanges (and multi-row, prompt and vision exchanges without peer access, [ADR-0080](adr/0080-peer-exchanges-fall-back-to-host-memory.md)), the step's n-gram rows, the cards' candidates, the checkpoints, the image encoder's weights |
+| Pinned host memory (`zeMemAllocHost`) | Each card's K and V of every KV page (or small staging buffers when streamed KV lives in reserved huge pages), draft KV, checkpoints (or a single bounce buffer when checkpoints live in reserved huge pages), what both cards or the CPU read (step plans, the misses' jobs and answers, one-row exchanges and multi-row/prompt/vision exchanges without peer access, [ADR-0080](adr/0080-peer-exchanges-fall-back-to-host-memory.md), the step's n-gram rows, the cards' candidates), and the image encoder's weights |
+| Reserved huge pages (`HostPool`, `--hugepages`) | One pool owns every `MAP_HUGETLB` slab in priority order: the expert arena ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)), the n-gram table or row cache ([ADR-0070](adr/0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md)), target streamed KV, and conversation checkpoints ([ADR-0093](adr/0093-hugetlb-host-pool.md)). KV and checkpoint slabs are never imported into Level Zero; they stream through small `zeMemAllocHost` staging and bounce buffers |
 | The expert arena: the engine's own memory, from `mmap` in 1 GiB pieces, in huge pages while the host keeps free 2 MiB blocks; with `--hugepages`, in the host's reserved huge pages while they last ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)) | Every expert no card caches, each in one place. The CPU reads it for misses and copies from it for short prompt chunks, and the copy engines read it in place for longer chunks and swaps. The driver cannot move this memory under the host's reclaim, and it counts against the engine's cgroup ([ADR-0035](adr/0035-the-arena-in-the-engines-own-memory.md); [known limits](../README.md#known-limits)) |
 | RAM | The n-gram rows already read, in a cache of 1,048,576 rows; or the whole n-gram table, when the host has room for it ([ADR-0057](adr/0057-the-engine-reads-the-host-it-runs-on.md)). With `--hugepages` and `--ngram-ram auto`, the reserved huge pages the arena leaves at its largest hold the table, its first part when the rest fits the host's memory, or else a cache of as many rows as they hold ([ADR-0070](adr/0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md)) |
 | The SSD | The n-gram table, 28.8 GB, read with `O_DIRECT` past the page cache ([ADR-0015](adr/0015-ngram-table-on-the-ssd.md)), unless it is in RAM |
@@ -413,10 +414,12 @@ round. The engine thread chooses those rounds, and a round that refills the cach
 before.
 
 The KV cache streams ([ADR-0008](adr/0008-kv-cache.md), item 3). Each card keeps its K and V of every page in pinned
-host memory, and a ring of resident pages a layer in VRAM, up to 32,768 cells a slot. The prompt path writes the host
+host memory — or, with `--hugepages` when reserved huge pages remain after the arena and n-gram table, in a `HostPool`
+`MAP_HUGETLB` slab bridged by small persistent `zeMemAllocHost` staging buffers ([ADR-0093](adr/0093-hugetlb-host-pool.md))
+— and a ring of resident pages a layer in VRAM, up to 32,768 cells a slot. The prompt path writes the host
 copy and the resident copy where a page has one. Before a decode step's attention, `kvs_claim` gives every page the
 rows read a slot in the ring (by CLOCK: a slot read this step is never taken), and `kvs_gather` copies the missed
-pages in from host memory. A slot whose pages are claimed through its position skips both, through a second recorded
+pages in from host memory (via the host poll thread's staging doorbell when the KV slab is in reserved huge pages). A slot whose pages are claimed through its position skips both, through a second recorded
 list. The ring is backed as the slots need it and shares the cards with the expert cache like the pool. A slot no plan
 has computed for 5 minutes leaves the ring.
 
