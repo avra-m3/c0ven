@@ -17,6 +17,8 @@ foreach(experts 512 256)
   engine_add_kernel_module(qwen4exp_prompt${suffix} SOURCE kernels/models/qwen4exp/prompt.cl
                            OPTIONS -DQ_EXPERTS=${experts} -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
 endforeach()
+# matvec_bf16 with one sub-group a work-group, for the head's out product under ALCHEMIST_PREF_ON.
+engine_add_kernel_module(qwen4exp_bf16_rows SOURCE kernels/models/qwen4exp/alchemist/bf16_row_tile.cl)
 engine_add_kernel_module(qwen4exp_attn SOURCE kernels/models/qwen4exp/prompt_attn.cl
                          SOURCE_HPG kernels/models/qwen4exp/prompt_attn_hpg.cl
                          OPTIONS -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp
