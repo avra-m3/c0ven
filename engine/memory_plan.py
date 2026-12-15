@@ -399,7 +399,11 @@ class MemoryPlan:
         return self.checkpoint_bytes
 
     def host_page_budget(self, *, kv_staged: bool = True, checkpoint_copy: bool = True) -> HostPageBudget:
-        """Partition `options.hugetlb_pool` across arena -> n-gram -> streamed KV -> checkpoints (ADR-0070)."""
+        """Partition `options.hugetlb_pool` across arena -> n-gram -> streamed KV -> checkpoints (ADR-0070).
+
+        `kv_staged` enables placing the target streamed KV pool in remaining reserved huge pages when the whole
+        payload fits; `checkpoint_copy` enables placing conversation checkpoints in what remains after KV.
+        """
         if self.options.hugetlb_pool is None:
             return HostPageBudget(0, 0, 0, 0, 0)
         page = self.options.huge_page

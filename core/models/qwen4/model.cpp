@@ -1918,7 +1918,9 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
           if (card->layers[l].attn && !kv_flushed[card->dev][card->layers[l].idx]) flush_dec_kv(card->dev, l, rows, n);
     }
   }
-  if (*stuck_) throw std::runtime_error("card 0 gave up waiting for the CPU's experts");
+  if (*stuck_)
+    throw std::runtime_error(kv_staged_ ? "a card gave up waiting for the host (experts or staged KV)"
+                                        : "card 0 gave up waiting for the CPU's experts");
   if (kvs) {
     // The claim may have taken any other slot's pages; a step's slot that read every cell is claimed through its
     // position and kKvsAhead pages past it (one past the indexer's width claimed only the cells it chose).

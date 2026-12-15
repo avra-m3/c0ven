@@ -976,10 +976,19 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
           if (!has_short)
             for (uint32_t l : attn_l)
               ZE_CHECK(zeEventHostSignal((*pevents_)[pev(kKvShortReady, card.layers[l].idx, c)]));
+          auto wait_kv = [](ze_event_handle_t e) {
+            if (ze::queue_stuck()) throw std::runtime_error("kv_worker: the chunk's list is stuck");
+            const ze_result_t r = zeEventHostSynchronize(e, 60'000'000'000ull);
+            if (r == ZE_RESULT_NOT_READY) {
+              ze::mark_stuck();
+              throw std::runtime_error("kv_worker: the chunk's list stopped signalling");
+            }
+            ZE_CHECK(r);
+          };
           for (uint32_t l : attn_l) {
             Layer &L = card.layers[l];
             const uint32_t a = L.idx;
-            ZE_CHECK(zeEventHostSynchronize((*pevents_)[pev(kKvFlushReady, a, c)], UINT64_MAX));
+            wait_kv((*pevents_)[pev(kKvFlushReady, a, c)]);
             const uint8_t *src = p_kv_flush_host_[d][card_a % 2];
             for (uint32_t r = 0; r < nruns; r++) {
               for (uint32_t t = 0; t < runs[r].n; t++) {
@@ -994,7 +1003,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
             ZE_CHECK(zeEventHostSignal((*pevents_)[pev(kKvFlushDone, a, c)]));
             card_a++;
             if (has_short) {
-              ZE_CHECK(zeEventHostSynchronize((*pevents_)[pev(kKvShortCells, a, c)], UINT64_MAX));
+              wait_kv((*pevents_)[pev(kKvShortCells, a, c)]);
               for (uint32_t r = 0; r < nruns; r++) {
                 if (runs[r].n > PROMPT_SHORT_RUN) continue;
                 for (uint32_t k = 0; k < runs[r].n; k++) {
@@ -1019,7 +1028,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
                 const uint32_t t0 = ti * kKvTileTokens;
                 const bool active = r < nruns && runs[r].n > PROMPT_SHORT_RUN && t0 < runs[r].pos0;
                 if (active) {
-                  if (prev_done[ti % 2]) ZE_CHECK(zeEventHostSynchronize(prev_done[ti % 2], UINT64_MAX));
+                  if (prev_done[ti % 2]) wait_kv(prev_done[ti % 2]);
                   const uint32_t t1 = std::min(runs[r].pos0, t0 + kKvTileTokens);
                   const uint32_t slot = runs[r].slot;
                   uint8_t *dk = p_kv_tile_k_[d][ti % 2], *dv = p_kv_tile_v_[d][ti % 2];
