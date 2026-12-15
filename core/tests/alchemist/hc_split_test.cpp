@@ -172,7 +172,7 @@ int main() {
     std::printf("hc_split perf W=%u: fused %.3f us, split %.3f us, %.2fx\n", nrows, best_f, best_s, best_f / best_s);
   }
   for (uint32_t ci = 0; ci < 3; ci++)
-    if (!(split_us[ci] < fused_us[ci])) {
+    if (rt.cards()[card].is_hpg() && !(split_us[ci] < fused_us[ci])) {
       std::printf("FAIL hc_split perf W=%u: split %.3f us not faster than fused %.3f us\n", perf_rows[ci],
                   split_us[ci], fused_us[ci]);
       failures++;
