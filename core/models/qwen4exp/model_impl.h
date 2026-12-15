@@ -73,9 +73,9 @@ using model_ops::mv_module;
 using model_ops::write_down;
 
 // The 256-GRF expert modules carry a suffix (alchemist/moe_grf.h); nothing else differs from the shared name.
-inline std::string moe_module(uint32_t type, uint32_t W, bool down) {
+inline std::string moe_module(uint32_t type, uint32_t W, bool down, bool alch = alchemist_pref_on()) {
   std::string s = model_ops::moe_module(type, W, down);
-  if (!s.empty() && alchemist_pref_on()) {
+  if (!s.empty() && alch) {
     s = alchemist::moe_module_name(s);
   }
   return s;
