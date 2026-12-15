@@ -49,6 +49,7 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 | 4 | `encoder_test` | a text layer |
 | 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/` | free-running |
 | 6 | `batch_test`, `pack_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
+| 7 | `cpu_miss_perf_test` | the end-to-end windows |
 
 ## Tolerances
 

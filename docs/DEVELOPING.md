@@ -65,6 +65,7 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `swap_cadence_on_test` | 1 | `swap_cadence_test` at the Alchemist gaps of 16 and 32 plans; no card |
 | `swap_tuning_test` | 1 | the Alchemist swap cadence's bounds and the swap pool's worker count, and the upstream values with the switch off; no card |
 | `swap_tuning_on_test` | 1 | `swap_tuning_test` with `ALCHEMIST_PREF_ON=1`; no card |
+| `cpu_miss_perf_test` | 7 | a 256-token decode with the switch on and off, ABBA in fresh processes: fewer rounds a plan, less swap time a plan, misses within twice upstream's and a faster rate; needs two cards and the model |
 | `ze_smoke_test` | 2 | a kernel runs on every card, and one card waits on another's event |
 | `matvec_test` | 3 | the weight products of every quantised type on random blocks, and of every type the file holds on its rows, against ggml's dequantisation, 1e-5 |
 | `moe_test` | 3 | the decode step's grouped expert products of `moe.cl` equal `matvec.cl`'s bit for bit, for every type `moe.cl` takes on random blocks and every one the file holds on its experts, and every group size |
