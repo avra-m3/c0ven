@@ -73,7 +73,7 @@ using model_ops::mv_module;
 using model_ops::write_down;
 
 // The 256-GRF expert modules carry a suffix (alchemist/moe_grf.h); nothing else differs from the shared name.
-inline std::string moe_module(uint32_t type, uint32_t W, bool down, bool alch = alchemist_pref_on()) {
+inline std::string moe_module(uint32_t type, uint32_t W, bool down, bool alch) {
   std::string s = model_ops::moe_module(type, W, down);
   if (!s.empty() && alch) {
     s = alchemist::moe_module_name(s);
@@ -222,8 +222,6 @@ struct Model::Card {
   std::unique_ptr<ze::List> up;
   std::unique_ptr<ze::Queue> step_queue;                  // shared queue for split decode lists (!host_poll_)
   std::unique_ptr<ze::List> page_copy;                    // regular copy-engine list for whole-page disk tier transfers (state.cpp)
-  // The single-submission step's part events, per list key; they outlive the lists so a list never holds freed events.
-  std::map<uint32_t, std::unique_ptr<ze::EventPool>> split_events;
   std::map<uint32_t, std::unique_ptr<ze::List>> lists;    // the decode step, per width (kStepWidths)
   std::map<uint32_t, uint64_t *> trace;                 // their timestamps, with Options::trace
   std::unique_ptr<ze::List> commit;                     // a window's commit (CommitPlan)
@@ -289,11 +287,6 @@ struct Model::PromptCard {
   uint16_t *ub = nullptr;
   float *pv = nullptr, *gates = nullptr;
   uint16_t *w16 = nullptr;  // a dense weight dequantised to fp16
-  // The big tile's packed operands (kernels/gemm_big.cl, kernels/pack.cl): the largest dense matrix and the chunk's
-  // activations, in the DPAS layout.
-  uint32_t *wp = nullptr, *xp = nullptr;
-  uint64_t wcap = 0, xcap = 0;  // their words
-  bool big_ok = false;          // the tile passed the self-check on this card's driver
   uint32_t *prof = nullptr;  // [layer][expert] rows routed, with Options::profile_routing (card 0)
   // The experts the cards do not cache, streamed in on the copy engine: two layers' worth, used in turn.
   uint8_t *stage = nullptr;

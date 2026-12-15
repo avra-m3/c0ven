@@ -100,13 +100,14 @@ int main() {
     }
     const uint32_t all_types[] = {QT_IQ2_S, QT_IQ3_XXS, QT_IQ3_S, QT_IQ4_XS, QT_IQ2_XXS, QT_IQ2_XS, QT_IQ1_S,
                                   QT_IQ1_M, QT_Q2_K, QT_IQ4_NL, QT_Q2_0, QT_Q8_0, QT_Q5_1};
+    const bool alch = alchemist_pref_on() && rt.cards()[card].is_hpg();
     for (bool down : {false, true})
       for (uint32_t type : all_types)
         for (uint32_t W : {1u, 2u, 3u, 4u, 6u, 8u}) {
-          const std::string got = qwen4exp::detail::moe_module(type, W, down);
+          const std::string got = qwen4exp::detail::moe_module(type, W, down, alch);
           if (got.empty()) continue;
           const std::string base = lower(std::string("moe_") + ggml_type_label(type) + "_g" + std::to_string(W));
-          const std::string want = alchemist_pref_on() ? base + "_alch" : base;
+          const std::string want = alch ? base + "_alch" : base;
           if (got != want) {
             std::printf("FAIL moe_module %s, want %s\n", got.c_str(), want.c_str());
             failures++;
@@ -119,7 +120,7 @@ int main() {
             failures++;
           }
         }
-    if (!qwen4exp::detail::moe_module(QT_Q4_0, 8, false).empty()) {
+    if (!qwen4exp::detail::moe_module(QT_Q4_0, 8, false, alch).empty()) {
       std::printf("FAIL moe_module QT_Q4_0 is not empty\n");
       failures++;
     }
