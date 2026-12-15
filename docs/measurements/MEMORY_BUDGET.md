@@ -254,8 +254,9 @@ Spot check: 1 x 262K: 19,696,917,504 - 504,848,384 = 19,192,069,120; / 1,023,200
 
 ### RAM for the tensor split
 
-Pinned means Level Zero host memory (`zeMemAllocHost`), which both cards and the CPU read. The plan counts the
-35,651,584 B draft window per sequence. When the KV pool exceeds the resident window it adds 13,056 B per pool cell
+Pinned means Level Zero host memory (`zeMemAllocHost`), which both cards and the CPU read. The Flash-Next plan
+includes a 35,651,584 B allowance per sequence for the draft window even though the drafter keeps KV on the cards.
+When the KV pool exceeds the resident window the plan adds 13,056 B per pool cell
 for target K and V. The table gives each sequence its full context in the pool.
 
 | Sequences x context | Arena: every expert | Arena: only the experts not cached | Streamed KV | Pinned, every expert | Pinned, not cached only |

@@ -295,7 +295,7 @@ class MemoryPlan:
     kv_resident_cells: int
     ngram_bytes: int
     draft_kv_bytes: int = 0
-    """Draft-model host KV bytes included in `streamed_kv_bytes`, not placed in reserved huge pages."""
+    """The plan's draft KV allowance in `streamed_kv_bytes`, excluded from the huge-page budget."""
     card_weights: tuple[int, ...] = ()
     """Each card's weights; `weights_per_card` is the largest."""
     card_free: tuple[int, ...] = ()

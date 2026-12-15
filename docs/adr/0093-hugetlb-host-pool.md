@@ -19,7 +19,7 @@ Importing `MAP_HUGETLB` memory into Level Zero (`zexDriverImportExternalPointer`
    2. n-gram table or row cache (`--ngram-ram auto`),
    3. target streamed KV, when all cards support host flag polling and the full slab fits,
    4. conversation checkpoints (whole-slab: only when remaining reserved huge pages hold the full checkpoint payload).
-   Draft KV remains in `zeMemAllocHost` so the drafter's direct device paths stay unchanged.
+   Draft KV stays on the cards, outside this pool.
 3. **Staged transfers without external imports:** Neither `kv` nor `checkpoints` slabs are imported into Level Zero.
    - **Checkpoints:** `save_slot` and `load_slot` copy between card VRAM and a single persistent `zeMemAllocHost` bounce buffer, then `memcpy` to or from the `HostPool` checkpoint slab on the CPU.
    - **Streamed KV:** Small persistent `zeMemAllocHost` staging buffers bridge each card and the `HostPool` KV slab.
