@@ -59,6 +59,10 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `quant_test` | 1 | every quantised type's block size and fields against ggml's, the runs layout on random blocks, those blocks' values within the size of the files' weights, and ggml's CPU dot product against its dequantisation; no card |
 | `cpu_experts_test` | 1 | the CPU's expert path keeps its one pool job for every down type of the deepseek41 and Flash-Next files, and its results for several tokens at once equal one token's bit for bit, on random blocks. On ggml's own blocks of the types in its second list, against ggml's dots row by row, bit for bit: the one-job path, seen in the pool jobs a run starts, the three-job path at a K that is no whole number of h's tasks, down read through unequal parts against the whole row, equal parts against one dot per part, a run repeated; no card, no model |
 | `row_cache_test` | 1 | the n-gram table's row cache: a row put is found byte for byte, a row in the same slot replaces it, ids past 2^32, and the rows 17 GiB holds at 90 B a row and an 8-byte tag; no card, no model |
+| `pref_test` | 1 | `ALCHEMIST_PREF_ON` parsing and its once-read cached value with the switch off; no card |
+| `pref_on_test` | 1 | `pref_test` with `ALCHEMIST_PREF_ON=1`, the switch on; no card |
+| `spin_pool_test` | 1 | `Pool` with the switch off against the spin pool: every index once, the same sums, exceptions reach the caller after the pool stops calling `f`, the destructor returns, and the wake cost of a decode step's pattern. Alone, since the timings are the assertion; skipped on fewer than 12 cores |
+| `spin_pool_on_test` | 1 | `spin_pool_test` with `ALCHEMIST_PREF_ON=1`, where the pinned pool spins |
 | `ze_smoke_test` | 2 | a kernel runs on every card, and one card waits on another's event |
 | `matvec_test` | 3 | the weight products of every quantised type on random blocks, and of every type the file holds on its rows, against ggml's dequantisation, 1e-5 |
 | `moe_test` | 3 | the decode step's grouped expert products of `moe.cl` equal `matvec.cl`'s bit for bit, for every type `moe.cl` takes on random blocks and every one the file holds on its experts, and every group size |
@@ -137,6 +141,9 @@ pinned host memory ([ADR-0080](adr/0080-peer-exchanges-fall-back-to-host-memory.
 `ENGINE_NO_HOST_POLL`, `ENGINE_STAGE_FLUSH` and `ENGINE_1D_STAGE_COPY` (`1` or `0`) override the per-card Alchemist
 runtime flags for host-event decode splits, cache-line staging flushes and CPU-mapped prompt staging without 2D arena
 copies ([ADR-0082](adr/0082-intel-arc-alchemist-support.md)).
+
+`ALCHEMIST_PREF_ON` turns on the Alchemist paths gated by `alchemist_pref_on()`. It is read once at process start;
+unset, empty or `0` keeps the upstream path, and any other value turns it on.
 
 
 ## How a step runs
