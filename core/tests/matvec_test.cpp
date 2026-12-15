@@ -10,6 +10,7 @@
 #include "ggml.h"
 #include "load/gguf.h"
 #include "load/runs.h"
+#include "models/shared/quant_ops.h"
 #include "quant.h"
 #include "test_util.h"
 #include "ze/library.h"
@@ -66,8 +67,9 @@ int main() {
     std::vector<float> wref(rows * K);
     ggml_get_type_traits((ggml_type)type)->to_float(blocks, wref.data(), (int64_t)(rows * K));
 
-    const bool narrow_q8 = type == QT_Q8_0 && K == 2048 && rows % 4 == 0;
-    const uint32_t ntok = narrow_q8 ? 8 : 4;
+    const uint32_t step_lanes = model_ops::lanes_for(type, K);
+    const bool steps = model_ops::mv_entry(type, step_lanes, K, rows, 1) != "matvec";
+    const uint32_t ntok = steps ? 8 : 4;
     std::vector<uint8_t> act;
     std::vector<std::vector<uint8_t>> a8(ntok);
     for (uint32_t tk = 0; tk < ntok; tk++) {
@@ -120,21 +122,28 @@ int main() {
                     ks ? ks : 1, nt, rel, ok ? "ok" : "FAIL");
       }
     }
-    if (narrow_q8) {
-      const uint32_t r = rows, b = bpr, k = K, stride = a8[0].size();
-      const std::string mod = "matvec_q8_0_l16";
-      *dN = ntok;
-      up.launch(lib.get(card, mod, "matvec"), {dW, r, b, dA, k, stride, dN, dY, r, grids}, r / 4, 1, 1, 64);
-      up.synchronize();
-      std::vector<float> full(dY, dY + ntok * r);
-      for (uint32_t n = 1; n <= ntok; n++) {
-        *dN = n;
+    if (steps) {
+      const uint32_t r = rows, b = bpr, k = K, stride = a8[0].size(), group = 64 / step_lanes;
+      const auto mod = model_ops::mv_module(type, step_lanes);
+      auto product = [&](const std::string &name, uint32_t count) {
+        *dN = count;
         std::fill_n(dY, ntok * r, NAN);
-        uint32_t width = n == 5 || n == 7 ? n + 1 : n;
-        up.launch(lib.get(card, mod, "matvec_q8_2048_" + std::to_string(width)), {dW, r, dA, dN, dY}, r / 4, 1, 1, 64);
+        up.launch(lib.get(card, mod, name), {dW, r, b, dA, k, stride, dN, dY, r, grids},
+                  (r + group - 1) / group, 1, 1, 64);
         up.synchronize();
-        EXPECT(std::memcmp(dY, full.data(), n * r * sizeof(float)) == 0, "Q8_0 differs at %u tokens", n);
-        for (uint32_t i = n * r; i < ntok * r; i++) EXPECT(std::isnan(dY[i]), "Q8_0 wrote past token %u", n);
+      };
+      product("matvec", ntok);
+      std::vector<float> full(dY, dY + ntok * r);
+      for (uint32_t width : {1u, 2u, 3u, 4u, 6u, 8u}) {
+        const auto name = model_ops::mv_entry(type, step_lanes, k, r, width);
+        EXPECT(name != "matvec", "%s: missing width %u", mod.c_str(), width);
+        for (uint32_t n = 0; n <= width; n++) {
+          product(name, n);
+          EXPECT(std::memcmp(dY, full.data(), n * r * sizeof(float)) == 0, "%s %s differs at %u", mod.c_str(),
+                 name.c_str(), n);
+          for (uint32_t i = n * r; i < ntok * r; i++)
+            EXPECT(std::isnan(dY[i]), "%s %s wrote past token %u", mod.c_str(), name.c_str(), n);
+        }
       }
     }
     // A shard need not start at token zero. Compare its selected logits to the same full-head rows.
@@ -165,9 +174,9 @@ int main() {
     rt.free(dN);
   };
 
-  // Every type the engine reads, on random blocks: 300 rows of 2,560 values.
+  // Leave a partial work-group for every lane count.
   for (uint32_t type : test::quant_types()) {
-    const uint64_t rows = 300, K = 2560;
+    const uint64_t rows = 301, K = 2560;
     std::vector<uint8_t> blocks = test::random_blocks(type, rows * K / quant_block_values(type), rng);
     check(type, "random blocks", blocks.data(), rows, K);
   }

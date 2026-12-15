@@ -186,6 +186,11 @@ SHARED_FN u32 quant_pairs_sigma(u32 t) {
   return t == QT_IQ2_S || t == QT_IQ3_XXS || t == QT_IQ3_S || t == QT_Q4_K || t == QT_Q5_K || t == QT_Q6_K;
 }
 
+// Dense matvec modules with width-specific entry points (kernels/quant/matvec.cl).
+#define MATVEC_STEP_MODULE(type, lanes)                                                                        \
+  (((lanes) == 16 && ((type) == QT_Q8_0 || (type) == QT_IQ4_NL)) ||                                         \
+   ((lanes) == 8 && ((type) == QT_Q4_K || (type) == QT_Q5_K || (type) == QT_Q6_K || (type) == QT_IQ4_XS)))
+
 // The codebooks, packed into one buffer the core uploads to each card (from ggml-common.h at the pinned commit;
 // QUANT_FORMATS.md, "The codebooks").
 #define QGRID_IQ2S 0            // u64 x 1024
