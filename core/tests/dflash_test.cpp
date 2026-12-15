@@ -116,7 +116,7 @@ std::vector<float> conv(const std::vector<float> &x, const std::vector<float> &d
 // The CPU's final hidden rows of a block of n rows at positions pos0.., embedded as emb, over the context's features
 // feat (positions 0 .. feat.size() - 1).
 std::vector<float> reference(const std::string &dir, const std::vector<std::vector<float>> &feat,
-                             std::vector<float> h, uint32_t pos0, uint32_t n) {
+                             std::vector<float> h, uint32_t pos0, uint32_t n, bool causal) {
   const size_t nc = feat.size(), kvd = (size_t)DF_KV * DF_D, qd = (size_t)DF_H * DF_D;
   auto fc = tensor(dir, "fc.weight", (size_t)E * DF_FEAT);
   auto hnorm = tensor(dir, "hidden_norm.weight", E);
@@ -176,9 +176,10 @@ std::vector<float> reference(const std::string &dir, const std::vector<std::vect
         const uint32_t kh = hh / (DF_H / DF_KV);
         // The row sees positions within DF_WINDOW of its own (the context's index is its position).
         const size_t lo = pos0 + t + 1 > DF_WINDOW ? pos0 + t + 1 - DF_WINDOW : 0;
-        std::vector<double> s(K.size(), -1e300);
+        const size_t end = causal ? nc + t + 1 : K.size();
+        std::vector<double> s(end, -1e300);
         double mx = -1e30, sum = 0;
-        for (size_t j = lo; j < K.size(); j++) {
+        for (size_t j = lo; j < end; j++) {
           double dt = 0;
           for (uint32_t d = 0; d < DF_D; d++) dt += (double)Q[t][hh * DF_D + d] * K[j][kh * DF_D + d];
           s[j] = dt / std::sqrt((double)DF_D);
@@ -187,7 +188,7 @@ std::vector<float> reference(const std::string &dir, const std::vector<std::vect
         for (auto &e : s) sum += (e = std::exp(e - mx));
         for (uint32_t d = 0; d < DF_D; d++) {
           double acc = 0;
-          for (size_t j = lo; j < K.size(); j++) acc += s[j] * V[j][kh * DF_D + d];
+          for (size_t j = lo; j < end; j++) acc += s[j] * V[j][kh * DF_D + d];
           att[hh * DF_D + d] = (float)(acc / sum);
         }
       }
@@ -242,7 +243,13 @@ int main(int argc, char **argv) {
 #endif
   const std::string dir = dd ? dd : "/models/dflash";
   if (!tested::is_dflash_dir(dir)) return test::skip("no DFlash 2 files in " + dir);
-  const int32_t mask = tested::read_df_config(dir).mask_token;
+  const auto config = tested::read_df_config(dir);
+  const int32_t mask = config.mask_token;
+#ifdef TEST_QWEN4
+  const bool causal = config.is_causal;
+#else
+  constexpr bool causal = false;
+#endif
   EXPECT(argc >= 2, "usage: dflash_test <reference dir>");
   const uint32_t N = DF_WINDOW + 8, B = 8;
   std::vector<int32_t> toks;
@@ -294,7 +301,7 @@ int main(int argc, char **argv) {
     for (uint32_t t = 0; t < B; t++)
       to_float(te.data + (uint64_t)(t ? mask : toks[N]) * te.row_bytes(), &emb[(size_t)t * E], E);
   }
-  auto ref = reference(dir, feat, emb, N, B);
+  auto ref = reference(dir, feat, emb, N, B, causal);
   int failures = 0;
   // The head reads the block's rows after its first, so they are the ones normed.
   for (uint32_t t = 1; t < B; t++) {
