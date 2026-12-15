@@ -20,14 +20,12 @@
 #define ATT_PART (Q_ATT_D + 2)
 #define ATT_GQA (Q_ATT_H / Q_ATT_KV)
 
-REQD_SG __kernel void p_attn_rows(__global const float *Q, __global const uchar *kc, __global const uchar *vc,
-                                  __global const uint *pt, uint npp, uint nq, uint nkv, __global const uint *cells_all,
-                                  __global const uint *ncells, __global const PromptPlan *runs, __global float *part,
-                                  __global const uchar *hk, __global const uchar *hv) {
-  // Streamed (hk, hv given): the cells are read in place from the host copy, which holds every page; the 8-bit
-  // cache then holds only the resident pages, and a page index into it would read past its end.
-  __local float q[ATT_GQA][Q_ATT_D], p[ATT_GQA][ATT_SPLIT];
-  __local uint cl[ATT_SPLIT];
+static inline void p_attn_rows_impl(__global const float *Q, __global const uchar *kc, __global const uchar *vc,
+                                    __global const uint *pt, uint npp, uint nq, uint nkv,
+                                    __global const uint *cells_all, __global const uint *ncells,
+                                    __global const PromptPlan *runs, __global float *part, __global const uchar *hk,
+                                    __global const uchar *hv, bool staged, __local float (*q)[Q_ATT_D],
+                                    __local float (*p)[ATT_SPLIT], __local uint *cl) {
   uint c = get_group_id(0), y = get_group_id(1), s = get_group_id(2), d = get_local_id(0);
   __global const PromptPlan *pp = short_row(runs, y);
   if (!pp) return;
@@ -38,8 +36,12 @@ REQD_SG __kernel void p_attn_rows(__global const float *Q, __global const uchar 
   for (uint h = 0; h < ATT_GQA; h++) q[h][d] = Q[((ulong)r * nq + c * ATT_GQA + h) * 2 * Q_ATT_D + d];
   __global const uint *cells = cells_all + (ulong)r * Q_IDX_CELLS + i0;
   if (d < m) {
-    const uint pos = cells[d];
-    cl[d] = (uint)kv_cell(kv_page(pt, npp, pp->slot, pos), pos);
+    if (staged) {
+      cl[d] = y * Q_IDX_CELLS + i0 + d;
+    } else {
+      const uint pos = cells[d];
+      cl[d] = (uint)kv_cell(kv_page(pt, npp, pp->slot, pos), pos);
+    }
   }
   barrier(CLK_LOCAL_MEM_FENCE);
   __global const uchar *K = (hk ? hk : kc) + c * KV_HEAD_BYTES;
@@ -99,6 +101,28 @@ REQD_SG __kernel void p_attn_rows(__global const float *Q, __global const uchar 
     for (uint h = 0; h < ATT_GQA; h++) acc[h] += p[h][i] * v;
   }
   for (uint h = 0; h < ATT_GQA; h++) po[(ulong)h * ATT_SPLITS * ATT_PART + d] = acc[h];
+}
+
+REQD_SG __kernel void p_attn_rows(__global const float *Q, __global const uchar *kc, __global const uchar *vc,
+                                  __global const uint *pt, uint npp, uint nq, uint nkv, __global const uint *cells_all,
+                                  __global const uint *ncells, __global const PromptPlan *runs, __global float *part,
+                                  __global const uchar *hk, __global const uchar *hv) {
+  // Streamed (hk, hv given): the cells are read in place from the host copy, which holds every page; the 8-bit
+  // cache then holds only the resident pages, and a page index into it would read past its end.
+  __local float q[ATT_GQA][Q_ATT_D], p[ATT_GQA][ATT_SPLIT];
+  __local uint cl[ATT_SPLIT];
+  p_attn_rows_impl(Q, kc, vc, pt, npp, nq, nkv, cells_all, ncells, runs, part, hk, hv, false, q, p, cl);
+}
+
+// Staged KV streaming variant: hk and hv hold the gathered cells for short row y sequentially at [y * Q_IDX_CELLS + i].
+REQD_SG __kernel void p_attn_rows_staged(__global const float *Q, __global const uchar *kc, __global const uchar *vc,
+                                         __global const uint *pt, uint npp, uint nq, uint nkv,
+                                         __global const uint *cells_all, __global const uint *ncells,
+                                         __global const PromptPlan *runs, __global float *part,
+                                         __global const uchar *hk, __global const uchar *hv) {
+  __local float q[ATT_GQA][Q_ATT_D], p[ATT_GQA][ATT_SPLIT];
+  __local uint cl[ATT_SPLIT];
+  p_attn_rows_impl(Q, kc, vc, pt, npp, nq, nkv, cells_all, ncells, runs, part, hk, hv, true, q, p, cl);
 }
 
 // p_attn_rows' splits combined in order, then the output gate, into o16 as the long runs' kernels write it. Groups

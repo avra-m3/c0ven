@@ -596,6 +596,71 @@ __kernel void p_kv16(__global const uchar *kc, __global const uchar *vc, __globa
   }
 }
 
+// Staged KV streaming: converts the run's new Q8_0 cells directly from VRAM staging (sk, sv: [row][nkv]) into kh, vh.
+__kernel void p_kv16_new(__global const uchar *sk, __global const uchar *sv, uint nkv,
+                         __global const PromptPlan *pp, __global half *kh, __global half *vh) {
+  const uint g = get_global_id(0);
+  if (pp->n <= PROMPT_SHORT_RUN || g >= 2 * nkv * (Q_ATT_D / 32)) return;
+  const bool is_v = g >= nkv * (Q_ATT_D / 32);
+  const uint b = is_v ? g - nkv * (Q_ATT_D / 32) : g;
+  for (uint t = get_group_id(1); t < pp->n; t += get_num_groups(1)) {
+    __global const uchar *blk = (is_v ? sv : sk) + ((pp->row0 + t) * nkv) * KV_HEAD_BYTES +
+                                (b / (Q_ATT_D / 32)) * KV_HEAD_BYTES + (b % (Q_ATT_D / 32)) * Q8_BLOCK;
+    const float d = vload_half(0, (__global const half *)blk);
+    __global half *out = (is_v ? vh : kh) + ((ulong)(pp->pos0 + t) * nkv) * Q_ATT_D + 32 * b;
+    for (uint i = 0; i < 32; i++) out[i] = convert_half(d * (float)((__global const char *)blk)[2 + i]);
+  }
+}
+
+// Staged KV streaming: converts one contiguous tile [tile_start, tile_start + tile_len) of Q8_0 prefix cells from
+// pinned host buffers sk_tile, sv_tile into fp16 kh, vh via local memory.
+__kernel void p_kv16_tile(__global const uchar *sk_tile, __global const uchar *sv_tile, uint nkv,
+                          __global const PromptPlan *pp, uint tile_start, uint tile_cap, __global half *kh,
+                          __global half *vh) {
+  __local uint4 buf[2 * KV_PAGE_CELLS * Q_ATT_KV * KV_HEAD_BYTES / 16];
+  if (pp->n <= PROMPT_SHORT_RUN || tile_start >= pp->pos0) return;
+  const uint tile_len = min(tile_cap, pp->pos0 - tile_start);
+  const uint lid = get_local_id(0), W = get_local_size(0);
+  const uint cell_words = nkv * KV_HEAD_BYTES / 16, words = KV_PAGE_CELLS * cell_words;
+  const uint gid = get_group_id(0) * get_num_groups(1) + get_group_id(1), ng = get_num_groups(0) * get_num_groups(1);
+  for (uint c0 = gid * KV_PAGE_CELLS; c0 < tile_len; c0 += ng * KV_PAGE_CELLS) {
+    const uint m = min((uint)KV_PAGE_CELLS, tile_len - c0), m_words = m * cell_words;
+    const uint nb = m * nkv * (Q_ATT_D / 32);
+    __global const uint4 *sk = (__global const uint4 *)sk_tile + (ulong)c0 * cell_words;
+    __global const uint4 *sv = (__global const uint4 *)sv_tile + (ulong)c0 * cell_words;
+    for (uint i = lid; i < m_words; i += W) buf[i] = sk[i], buf[words + i] = sv[i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint j = lid; j < 2 * nb; j += W) {
+      const bool is_v = j >= nb;
+      const uint b = is_v ? j - nb : j, per = nkv * (Q_ATT_D / 32), c = b / per, h = (b % per) / (Q_ATT_D / 32),
+                 blk = b % (Q_ATT_D / 32);
+      __local const uchar *lb = (__local const uchar *)(buf + (is_v ? words : 0)) + (c * nkv + h) * KV_HEAD_BYTES +
+                                blk * Q8_BLOCK;
+      const float d = vload_half(0, (__local const half *)lb);
+      __global half *out = (is_v ? vh : kh) + ((ulong)(tile_start + c0 + c) * nkv + h) * Q_ATT_D + 32 * blk;
+      for (uint i = 0; i < 32; i++) out[i] = convert_half(d * (float)((__local const char *)lb)[2 + i]);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+}
+
+// Staged KV streaming: compacts short-run cell positions into out_cells/out_ncells indexed by short row y.
+// Groups (PROMPT_MAX_RUNS * PROMPT_SHORT_RUN), 256.
+__kernel void p_short_pack(__global const uint *cells_all, __global const uint *ncells,
+                           __global const PromptPlan *runs, __global uint *out_cells, __global uint *out_ncells) {
+  const uint y = get_group_id(0), d = get_local_id(0);
+  __global const PromptPlan *pp = short_row(runs, y);
+  if (!pp) {
+    if (d == 0) out_ncells[y] = 0;
+    return;
+  }
+  const uint r = pp->row0 + y % PROMPT_SHORT_RUN, n = ncells[r];
+  if (d == 0) out_ncells[y] = n;
+  __global const uint *src = cells_all + (ulong)r * Q_IDX_CELLS;
+  __global uint *dst = out_cells + (ulong)y * Q_IDX_CELLS;
+  for (uint i = d; i < n; i += get_local_size(0)) dst[i] = src[i];
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // The MoE block
 

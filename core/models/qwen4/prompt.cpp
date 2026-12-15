@@ -24,7 +24,8 @@ using namespace detail;
 namespace {
 
 // The events' kinds.
-constexpr uint32_t kEx = 0, kStaged = 1, kFree = 2, kNgram = 3, kIdx = 4, kMix = 5, kLast = 6, kRouted = 7, kXg = 8, kCpu = 9;
+constexpr uint32_t kEx = 0, kStaged = 1, kFree = 2, kNgram = 3, kIdx = 4, kMix = 5, kLast = 6, kRouted = 7, kXg = 8, kCpu = 9,
+                   kKvFlushReady = 10, kKvFlushDone = 11, kKvShortCells = 12, kKvShortReady = 13;
 
 uint32_t bucket(uint32_t n, uint32_t tmax) {
   uint32_t b = 64;
@@ -45,10 +46,22 @@ uint32_t lri_w(const Shape &s) { return (s.hc_lr + s.hc + 15) / 16 * 16; }
 
 }  // namespace
 
+uint32_t Model::pev_base() const {
+  const uint32_t C = ncards_;
+  return 9 * shape_.layers * C + 1 + shape_.attn_layers() * C + C;
+}
+
+uint32_t Model::pev_kv_tile(bool done, uint32_t attn, uint32_t run, uint32_t tile, uint32_t c) const {
+  const uint32_t C = ncards_;
+  return pev_base() + 4 * shape_.attn_layers() * C +
+         (((done ? 1u : 0u) * shape_.attn_layers() + attn) * PROMPT_MAX_RUNS + run) * kv_tiles_ * C + tile * C + c;
+}
+
 // kind kEx and kMix: (layer, exchange or block 0 or 1 as layer * 2 + which, card); kStaged, kFree, kRouted, kXg and
 // kCpu: (layer, card); kNgram: the one event the host signals when the chunk's n-gram rows are in; kLast: (0, card).
 uint32_t Model::pev(uint32_t kind, uint32_t layer, uint32_t c) const {
   const uint32_t C = ncards_, mix = 4 * shape_.layers * C + 1 + shape_.attn_layers() * C;
+  if (kind >= kKvFlushReady) return pev_base() + (kind - kKvFlushReady) * shape_.attn_layers() * C + layer * C + c;
   if (kind == kEx) return layer * C + c;  // layer here is 2 l + which
   if (kind == kNgram) return 4 * shape_.layers * C;
   if (kind == kIdx) return 4 * shape_.layers * C + 1 + layer * C + c;  // layer here is the attention layer's index
@@ -544,6 +557,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   };
 
   L.launch(q4("p_hc_init"), {pembed_, pp, P.R}, shape_.hc_dim() / 64, T, 1, 64);
+  uint32_t card_a = 0;
+  uint32_t prev_attn_idx[2] = {0, 0};
   for (uint32_t l = 0; l < shape_.layers; l++) {
     Layer &Ly = card.layers[l];
     HostLayer &hl = *host_layers_[l];
@@ -622,9 +637,18 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                                    kv_res_ ? P.kvst + (uint64_t)T * card.nkv * shape_.kv_head_bytes() : nullptr,
                                    Ly.where, yarn_fs_, yarn_low_, yarn_high_},
                card.nq + card.nkv, T, 1, shape_.att_key);
-      if (kv_res_)
-        L.launch(q4("p_kv_flush"), {P.kvst, P.kvst + (uint64_t)T * card.nkv * shape_.kv_head_bytes(), Ly.khost,
-                                    Ly.vhost, card.ptab, npp_, card.nkv, runs_p}, (T + 15) / 16, 1, 1, 256);
+      if (kv_res_) {
+        if (kv_staged_) {
+          if (card_a >= 2) L.wait({(*pevents_)[pev(kKvFlushDone, prev_attn_idx[card_a % 2], c)]});
+          L.copy(p_kv_flush_host_[card.dev][card_a % 2], P.kvst, (uint64_t)2 * T * card.nkv * shape_.kv_head_bytes(),
+                 (*pevents_)[pev(kKvFlushReady, Ly.idx, c)]);
+          prev_attn_idx[card_a % 2] = Ly.idx;
+          card_a++;
+        } else {
+          L.launch(q4("p_kv_flush"), {P.kvst, P.kvst + (uint64_t)T * card.nkv * shape_.kv_head_bytes(), Ly.khost,
+                                      Ly.vhost, card.ptab, npp_, card.nkv, runs_p}, (T + 15) / 16, 1, 1, 256);
+        }
+      }
       // The indexer, split by position: each card scores its own blocks, the cards swap their best, both merge.
       const uint32_t nbl = (nb_max + C - 1) / C;
       L.launch(q4("p_idx_prep"),
@@ -651,19 +675,45 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       }
       L.launch(q4("p_idx_merge"),
                {c0, c1, runs_p, P.merged, P.blocks, P.cells, P.ncells}, T, 1, 1, 1024);
-      // The short runs attend from the 8-bit cache, all in one launch.
-      L.launch(kernel(c, attn_module, "p_attn_rows"),
-               {P.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, P.cells, P.ncells, runs_p, P.apart, Ly.khost,
-                Ly.vhost},
-               card.nkv,
-               runs * PROMPT_SHORT_RUN, shape_.att_splits(), shape_.att_key);
+      if (kv_staged_) {
+        L.launch(q4("p_short_pack"),
+                 {P.cells, P.ncells, runs_p, p_short_cells_[card.dev], p_short_ncells_[card.dev]},
+                 runs * PROMPT_SHORT_RUN, 1, 1, 256, 1, 1, (*pevents_)[pev(kKvShortCells, Ly.idx, c)]);
+        L.wait({(*pevents_)[pev(kKvShortReady, Ly.idx, c)]});
+        L.launch(kernel(c, attn_module, "p_attn_rows_staged"),
+                 {P.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, P.cells, P.ncells, runs_p, P.apart,
+                  p_short_k_[card.dev], p_short_v_[card.dev]},
+                 card.nkv, runs * PROMPT_SHORT_RUN, shape_.att_splits(), shape_.att_key);
+      } else {
+        // The short runs attend from the 8-bit cache, all in one launch.
+        L.launch(kernel(c, attn_module, "p_attn_rows"),
+                 {P.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, P.cells, P.ncells, runs_p, P.apart, Ly.khost,
+                  Ly.vhost},
+                 card.nkv,
+                 runs * PROMPT_SHORT_RUN, shape_.att_splits(), shape_.att_key);
+      }
       L.launch(kernel(c, attn_module, "p_attn_rows_merge"), {P.Q, card.nq, P.ncells, runs_p, P.apart, P.o16},
                card.nq, runs * PROMPT_SHORT_RUN, 1, shape_.att_key);
       // kh and vh hold one sequence: each long run converts its own, then attends.
       const uint32_t xmx_rows = kAttXmxSubGroups / (P.hp / 8);
       for (uint32_t r = 0; r < runs; r++) {
-        L.launch(q4("p_kv16"), {Ly.kc, Ly.vc, card.ptab, npp_, card.nkv, run(r), P.kh, P.vh, Ly.khost, Ly.vhost},
-                 1, kKv16Groups, 1, 64);
+        if (kv_staged_) {
+          L.launch(q4("p_kv16_new"),
+                   {P.kvst, P.kvst + (uint64_t)T * card.nkv * shape_.kv_head_bytes(), card.nkv, run(r), P.kh, P.vh}, 1,
+                   std::min<uint32_t>(T, kKv16Groups), 1, 64);
+          for (uint32_t ti = 0; ti < kv_tiles_; ti++) {
+            const uint32_t tile_start = ti * kKvTileTokens, tile_cap = kKvTileTokens;
+            L.wait({(*pevents_)[pev_kv_tile(false, Ly.idx, r, ti, c)]});
+            L.launch(q4("p_kv16_tile"),
+                     {p_kv_tile_k_[card.dev][ti % 2], p_kv_tile_v_[card.dev][ti % 2], card.nkv, run(r), tile_start,
+                      tile_cap, P.kh, P.vh},
+                     1, std::min<uint32_t>(kKvTileTokens / KV_PAGE_CELLS, 2048u), 1, 64, 1, 1,
+                     (*pevents_)[pev_kv_tile(true, Ly.idx, r, ti, c)]);
+          }
+        } else {
+          L.launch(q4("p_kv16"), {Ly.kc, Ly.vc, card.ptab, npp_, card.nkv, run(r), P.kh, P.vh, Ly.khost, Ly.vhost},
+                   1, kKv16Groups, 1, 64);
+        }
         L.launch(kernel(c, attn_module, "p_attn_xmx"),
                  {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
                  (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
@@ -834,6 +884,24 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
       if (zeEventHostSignal((*pevents_)[pev(kind, l, c)]) != ZE_RESULT_SUCCESS) ze::mark_stuck();
   };
   std::vector<std::jthread> fetchers;
+  std::vector<std::jthread> kv_workers;
+  std::vector<std::exception_ptr> kv_err(ncards_);
+  bool has_short = false;
+  for (uint32_t r = 0; r < nruns; r++) has_short |= runs[r].n <= PROMPT_SHORT_RUN;
+  auto signal_kv_card = [&](uint32_t d) {
+    if (!kv_staged_ || ze::queue_stuck()) return;
+    const Card &card = *cards_[d];
+    const uint32_t c = card.c;
+    for (uint32_t l = card.l0; l < card.l1; l++) {
+      if (!card.layers[l].attn) continue;
+      const uint32_t a = card.layers[l].idx;
+      zeEventHostSignal((*pevents_)[pev(kKvFlushDone, a, c)]);
+      zeEventHostSignal((*pevents_)[pev(kKvShortReady, a, c)]);
+      for (uint32_t r = 0; r < R; r++)
+        for (uint32_t ti = 0; ti < kv_tiles_; ti++)
+          zeEventHostSignal((*pevents_)[pev_kv_tile(false, a, r, ti, c)]);
+    }
+  };
   if (fetch) {
     order.resize(shape_.layers);
     for (uint32_t l = 0; l < shape_.layers; l++) {
@@ -866,7 +934,11 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
     if (rare) signal_layers(kCpu, 0, next_cpu);
     if (fetch)
       for (uint32_t c = fetchers.size(); c < ncards_; c++) signal_layers(kStaged, c, 0);
+    if (kv_staged_)
+      for (uint32_t d = kv_workers.size(); d < ncards_; d++) signal_kv_card(d);
     for (auto &x : fetchers)
+      if (x.joinable()) x.join();
+    for (auto &x : kv_workers)
       if (x.joinable()) x.join();
     if (!ze::queue_stuck()) drain();
   };
@@ -887,6 +959,99 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
     }
     lists[c]->execute();
     ++submitted;
+  }
+  if (kv_staged_) {
+    for (uint32_t d = 0; d < ncards_; d++) {
+      kv_workers.emplace_back([&, d] {
+        try {
+          Card &card = *cards_[d];
+          const uint32_t c = card.c;
+          const uint64_t row_bytes = (uint64_t)card.nkv * shape_.kv_head_bytes();
+          const uint64_t v_off = (uint64_t)T * row_bytes;
+          ze_event_handle_t prev_done[2] = {nullptr, nullptr};
+          uint32_t card_a = 0;
+          std::vector<uint32_t> attn_l;
+          for (uint32_t l = card.l0; l < card.l1; l++)
+            if (card.layers[l].attn) attn_l.push_back(l);
+          if (!has_short)
+            for (uint32_t l : attn_l)
+              ZE_CHECK(zeEventHostSignal((*pevents_)[pev(kKvShortReady, card.layers[l].idx, c)]));
+          for (uint32_t l : attn_l) {
+            Layer &L = card.layers[l];
+            const uint32_t a = L.idx;
+            ZE_CHECK(zeEventHostSynchronize((*pevents_)[pev(kKvFlushReady, a, c)], UINT64_MAX));
+            const uint8_t *src = p_kv_flush_host_[d][card_a % 2];
+            for (uint32_t r = 0; r < nruns; r++) {
+              for (uint32_t t = 0; t < runs[r].n; t++) {
+                const uint32_t pos = runs[r].pos0 + t;
+                const uint32_t page = ptab_host_[(size_t)runs[r].slot * npp_ + pos / KV_PAGE_CELLS];
+                const uint64_t cell = kv_cell(page, pos);
+                const uint64_t src_row = row0[r] + t;
+                std::memcpy(L.khost + cell * row_bytes, src + src_row * row_bytes, row_bytes);
+                std::memcpy(L.vhost + cell * row_bytes, src + v_off + src_row * row_bytes, row_bytes);
+              }
+            }
+            ZE_CHECK(zeEventHostSignal((*pevents_)[pev(kKvFlushDone, a, c)]));
+            card_a++;
+            if (has_short) {
+              ZE_CHECK(zeEventHostSynchronize((*pevents_)[pev(kKvShortCells, a, c)], UINT64_MAX));
+              for (uint32_t r = 0; r < nruns; r++) {
+                if (runs[r].n > PROMPT_SHORT_RUN) continue;
+                for (uint32_t k = 0; k < runs[r].n; k++) {
+                  const uint32_t y = r * PROMPT_SHORT_RUN + k;
+                  const uint32_t nc = p_short_ncells_[d][y];
+                  const uint32_t *cpos = p_short_cells_[d] + (size_t)y * shape_.idx_cells();
+                  uint8_t *dk = p_short_k_[d] + (size_t)y * shape_.idx_cells() * row_bytes;
+                  uint8_t *dv = p_short_v_[d] + (size_t)y * shape_.idx_cells() * row_bytes;
+                  for (uint32_t i = 0; i < nc; i++) {
+                    const uint32_t pos = cpos[i];
+                    const uint32_t page = ptab_host_[(size_t)runs[r].slot * npp_ + pos / KV_PAGE_CELLS];
+                    const uint64_t cell = kv_cell(page, pos);
+                    std::memcpy(dk + (size_t)i * row_bytes, L.khost + cell * row_bytes, row_bytes);
+                    std::memcpy(dv + (size_t)i * row_bytes, L.vhost + cell * row_bytes, row_bytes);
+                  }
+                }
+              }
+              ZE_CHECK(zeEventHostSignal((*pevents_)[pev(kKvShortReady, a, c)]));
+            }
+            for (uint32_t r = 0; r < R; r++) {
+              for (uint32_t ti = 0; ti < kv_tiles_; ti++) {
+                const uint32_t t0 = ti * kKvTileTokens;
+                const bool active = r < nruns && runs[r].n > PROMPT_SHORT_RUN && t0 < runs[r].pos0;
+                if (active) {
+                  if (prev_done[ti % 2]) ZE_CHECK(zeEventHostSynchronize(prev_done[ti % 2], UINT64_MAX));
+                  const uint32_t t1 = std::min(runs[r].pos0, t0 + kKvTileTokens);
+                  const uint32_t slot = runs[r].slot;
+                  uint8_t *dk = p_kv_tile_k_[d][ti % 2], *dv = p_kv_tile_v_[d][ti % 2];
+                  for (uint32_t pos = t0; pos < t1;) {
+                    const uint32_t lp = pos / KV_PAGE_CELLS;
+                    const uint32_t page = ptab_host_[(size_t)slot * npp_ + lp];
+                    uint32_t pages = 1;
+                    while (pos + (pages + 1) * KV_PAGE_CELLS <= t1 &&
+                           ptab_host_[(size_t)slot * npp_ + lp + pages] == page + pages)
+                      pages++;
+                    const uint32_t cells = std::min<uint32_t>(pages * KV_PAGE_CELLS, t1 - pos);
+                    const uint64_t off = (uint64_t)(pos - t0) * row_bytes;
+                    const uint64_t src_off = kv_cell(page, 0) * row_bytes;
+                    const uint64_t bytes = (uint64_t)cells * row_bytes;
+                    std::memcpy(dk + off, L.khost + src_off, bytes);
+                    std::memcpy(dv + off, L.vhost + src_off, bytes);
+                    pos += cells;
+                  }
+                  ZE_CHECK(zeEventHostSignal((*pevents_)[pev_kv_tile(false, a, r, ti, c)]));
+                  prev_done[ti % 2] = (*pevents_)[pev_kv_tile(true, a, r, ti, c)];
+                } else {
+                  ZE_CHECK(zeEventHostSignal((*pevents_)[pev_kv_tile(false, a, r, ti, c)]));
+                }
+              }
+            }
+          }
+        } catch (...) {
+          kv_err[d] = std::current_exception();
+          signal_kv_card(d);
+        }
+      });
+    }
   }
   if (fetch) {
     for (uint32_t c = 0; c < ncards_; c++)
@@ -947,6 +1112,9 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
   if (rare) rare_experts(next_cpu);
   for (auto &x : fetchers) x.join();
   for (auto &e : fetch_err)
+    if (e) std::rethrow_exception(e);
+  for (auto &x : kv_workers) x.join();
+  for (auto &e : kv_err)
     if (e) std::rethrow_exception(e);
   drain();
   if (gather_next.joinable()) {

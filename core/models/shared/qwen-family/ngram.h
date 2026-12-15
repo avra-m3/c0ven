@@ -10,6 +10,7 @@
 #include "api/model.h"
 #include "load/gguf.h"
 #include "models/shared/row_cache.h"
+#include "util/host_pool.h"
 #include "util/parallel.h"
 
 namespace engine::qwen_family {
@@ -23,7 +24,7 @@ class Ngram {
   // loader_threads threads. huge_bytes lends reserved huge pages to the table or cache (ADR-0070);
   // if those pages cannot be mapped, reads use the normal row cache.
   explicit Ngram(const GgufModel &model, uint64_t cache_rows = 1u << 20, unsigned readers = 128, bool in_ram = false,
-                 unsigned loader_threads = 8, uint64_t huge_bytes = 0);
+                 unsigned loader_threads = 8, uint64_t huge_bytes = 0, HostPool *host_pool = nullptr);
   ~Ngram();
 
   // The 16 row ids for token t at a position whose two predecessors are p1 (just before) and p2 (kNoToken when
@@ -57,11 +58,8 @@ class Ngram {
 
   uint8_t *ram_ = nullptr;  // the whole table's rows, when in RAM
   size_t ram_bytes_ = 0;
-  struct Mapping {
-    void *at;
-    size_t bytes;
-  };
-  std::vector<Mapping> maps_;  // what the table in RAM or the cache in huge pages mapped, for the destructor
+  std::unique_ptr<HostPool> owned_pool_;
+  HostPool *host_pool_ = nullptr;
   uint64_t huge_bytes_ = 0;
   uint64_t rows_ = 0;
   uint64_t mult_[3];

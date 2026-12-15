@@ -612,6 +612,82 @@ REQD_SG __kernel void p_kv16(__global const uchar *kc, __global const uchar *vc,
     intel_sub_group_block_write_us8(out + 128, vload8(1, o));
   }
 }
+
+// Staged KV streaming: converts the run's new Q8_0 cells directly from VRAM staging (sk, sv: [row][nkv]) into kh, vh.
+REQD_SG __kernel void p_kv16_new(__global const uchar *sk, __global const uchar *sv, uint nkv,
+                                 __global const PromptPlan *pp, __global half *kh, __global half *vh) {
+  if (pp->n <= PROMPT_SHORT_RUN) return;
+  const uint lane = get_sub_group_local_id(), S = get_num_sub_groups(), rows = 2 * nkv;
+  for (uint i = get_group_id(1) * S + get_sub_group_id(); i < pp->n * rows; i += get_num_groups(1) * S) {
+    const uint t = i / rows, r = i % rows;
+    const bool is_v = r >= nkv;
+    const uint h = is_v ? r - nkv : r;
+    __global const uchar *row = (is_v ? sv : sk) + ((pp->row0 + t) * nkv + h) * KV_HEAD_BYTES;
+    ushort o[16];
+    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < 16; j++) {
+      __global const uchar *blk = row + (j / 2) * Q8_BLOCK;
+      const float d = vload_half(0, (__global const half *)blk);
+      o[j] = as_ushort(convert_half(d * (float)((__global const char *)blk)[2 + 16 * (j % 2) + lane]));
+    }
+    __global ushort *out = (__global ushort *)(is_v ? vh : kh) + ((ulong)(pp->pos0 + t) * nkv + h) * Q_ATT_D;
+    intel_sub_group_block_write_us8(out, vload8(0, o));
+    intel_sub_group_block_write_us8(out + 128, vload8(1, o));
+  }
+}
+
+// Staged KV streaming: converts one contiguous tile [tile_start, tile_start + tile_len) of Q8_0 prefix cells from
+// pinned host buffers sk_tile, sv_tile into fp16 kh, vh via local memory.
+REQD_SG __kernel void p_kv16_tile(__global const uchar *sk_tile, __global const uchar *sv_tile, uint nkv,
+                                  __global const PromptPlan *pp, uint tile_start, uint tile_cap, __global half *kh,
+                                  __global half *vh) {
+  __local uint4 buf[2 * KV_PAGE_CELLS * Q_ATT_KV * KV_HEAD_BYTES / 16];
+  if (pp->n <= PROMPT_SHORT_RUN || tile_start >= pp->pos0) return;
+  const uint tile_len = min(tile_cap, pp->pos0 - tile_start);
+  const uint lid = get_local_id(0), W = get_local_size(0);
+  const uint cell_words = nkv * KV_HEAD_BYTES / 16, words = KV_PAGE_CELLS * cell_words;
+  const uint gid = get_group_id(0) * get_num_groups(1) + get_group_id(1), ng = get_num_groups(0) * get_num_groups(1);
+  const uint lane = get_sub_group_local_id();
+  for (uint c0 = gid * KV_PAGE_CELLS; c0 < tile_len; c0 += ng * KV_PAGE_CELLS) {
+    const uint m = min((uint)KV_PAGE_CELLS, tile_len - c0), m_words = m * cell_words, rows = m * nkv;
+    __global const uint4 *sk = (__global const uint4 *)sk_tile + (ulong)c0 * cell_words;
+    __global const uint4 *sv = (__global const uint4 *)sv_tile + (ulong)c0 * cell_words;
+    for (uint i = lid; i < m_words; i += W) buf[i] = sk[i], buf[words + i] = sv[i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (uint r = get_sub_group_id(); r < 2 * rows; r += get_num_sub_groups()) {
+      const bool is_v = r >= rows;
+      const uint rr = is_v ? r - rows : r, c = rr / nkv, h = rr % nkv;
+      __local const uchar *row = (__local const uchar *)(buf + (is_v ? words : 0)) + rr * KV_HEAD_BYTES;
+      ushort o[16];
+      __attribute__((opencl_unroll_hint)) for (uint j = 0; j < 16; j++) {
+        __local const uchar *blk = row + (j / 2) * Q8_BLOCK;
+        const float d = vload_half(0, (__local const half *)blk);
+        o[j] = as_ushort(convert_half(d * (float)((__local const char *)blk)[2 + 16 * (j % 2) + lane]));
+      }
+      __global ushort *out =
+          (__global ushort *)(is_v ? vh : kh) + ((ulong)(tile_start + c0 + c) * nkv + h) * Q_ATT_D;
+      intel_sub_group_block_write_us8(out, vload8(0, o));
+      intel_sub_group_block_write_us8(out + 128, vload8(1, o));
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+}
+
+// Staged KV streaming: compacts short-run cell positions into out_cells/out_ncells indexed by short row y.
+// Groups (PROMPT_MAX_RUNS * PROMPT_SHORT_RUN), 256.
+__kernel void p_short_pack(__global const uint *cells_all, __global const uint *ncells,
+                           __global const PromptPlan *runs, __global uint *out_cells, __global uint *out_ncells) {
+  const uint y = get_group_id(0), d = get_local_id(0);
+  __global const PromptPlan *pp = short_row(runs, y);
+  if (!pp) {
+    if (d == 0) out_ncells[y] = 0;
+    return;
+  }
+  const uint r = pp->row0 + y % PROMPT_SHORT_RUN, n = ncells[r];
+  if (d == 0) out_ncells[y] = n;
+  __global const uint *src = cells_all + (ulong)r * Q_IDX_CELLS;
+  __global uint *dst = out_cells + (ulong)y * Q_IDX_CELLS;
+  for (uint i = d; i < n; i += get_local_size(0)) dst[i] = src[i];
+}
 // The MoE block
 
 // The router per row, as layer.cl's, by one sub-group of 32 per row: rl[t] holds the Q_EXPERTS router logits then the

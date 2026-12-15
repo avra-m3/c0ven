@@ -1290,16 +1290,21 @@ struct engine_ctx {
   // The checkpoints' pinned memory, each a slot's fixed state (docs/DESIGN.md, section 6): at open and at a wake, never
   // on the token path. Under mu.
   void pin_checkpoints() {
-    for (auto &ck : checkpoints) {
-      if (!ck.data) ck.data = static_cast<uint8_t *>(model->alloc_pinned(checkpoint_bytes));
-      ck.bytes = checkpoint_bytes;
+    std::vector<uint8_t *> ptrs;
+    model->alloc_checkpoints((uint32_t)checkpoints.size(), checkpoint_bytes, ptrs);
+    for (size_t i = 0; i < checkpoints.size(); i++) {
+      checkpoints[i].data = ptrs[i];
+      checkpoints[i].bytes = checkpoint_bytes;
     }
   }
   void unpin_checkpoints() {
+    std::vector<uint8_t *> ptrs;
+    ptrs.reserve(checkpoints.size());
     for (auto &ck : checkpoints) {
-      if (ck.data) model->free_pinned(ck.data);
+      ptrs.push_back(ck.data);
       ck = Checkpoint{};
     }
+    model->free_checkpoints(ptrs);
     if (bounce) model->free_pinned(bounce);
     bounce = nullptr;
     bounce_bytes = 0;
@@ -1351,6 +1356,8 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     opt.ngram_in_ram = (config->flags & ENGINE_CONFIG_NGRAM_RAM) != 0;
     opt.hugetlb_arena = (config->flags & ENGINE_CONFIG_HUGETLB) != 0;
     opt.ngram_huge_bytes = config->ngram_huge_bytes;
+    opt.kv_huge_bytes = config->kv_huge_bytes;
+    opt.checkpoint_huge_bytes = config->checkpoint_huge_bytes;
     auto e = std::make_unique<engine_ctx>();
     e->model = opener(config->model_path, opt);
     e->image_shape = e->model->image_shape();
@@ -1414,6 +1421,11 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->checkpoints.resize(nck);
     e->pin_checkpoints();
     e->info.checkpoints = nck;
+    const auto &li_huge = e->model->info();
+    e->info.arena_huge_bytes = li_huge.arena_huge_bytes;
+    e->info.kv_huge_bytes = li_huge.kv_huge_bytes;
+    e->info.checkpoint_huge_bytes = li_huge.checkpoint_huge_bytes;
+    e->info.huge_pages_mapped_bytes = li_huge.huge_pages_mapped_bytes;
     e->slots.resize(opt.slots);
     if (e->drafter) e->draft_live.resize(opt.slots);
     e->table.assign(opt.slots, std::vector<uint32_t>(e->info.pages_per_slot, 0));
@@ -1956,6 +1968,8 @@ engine_status engine_sleep(engine_ctx *e) {
   }
   e->asleep = true;
   for (uint32_t c = 0; c < ENGINE_MAX_CARDS; c++) e->info.device_bytes[c] = 0;
+  e->info.checkpoint_huge_bytes = 0;
+  e->info.huge_pages_mapped_bytes = e->model->info().huge_pages_mapped_bytes;
   return ENGINE_OK;
 }
 
@@ -1964,10 +1978,11 @@ engine_status engine_wake(engine_ctx *e, engine_info *info) {
   std::lock_guard<std::mutex> lk(e->mu);
   if (e->asleep) {
     try {
-      e->pin_checkpoints();
       e->model->wake();
+      e->pin_checkpoints();
     } catch (const std::exception &ex) {
       e->error = ex.what();
+      e->model->sleep();
       e->unpin_checkpoints();
       return ENGINE_ERROR;
     }
@@ -1985,6 +2000,10 @@ engine_status engine_wake(engine_ctx *e, engine_info *info) {
     e->info.fetch_rows = e->model->fetch_rows();
     e->info.decode_weight = e->model->decode_weight();
     e->info.load_seconds = li.seconds;
+    e->info.arena_huge_bytes = li.arena_huge_bytes;
+    e->info.kv_huge_bytes = li.kv_huge_bytes;
+    e->info.checkpoint_huge_bytes = li.checkpoint_huge_bytes;
+    e->info.huge_pages_mapped_bytes = li.huge_pages_mapped_bytes;
   }
   if (info) *info = e->info;
   return ENGINE_OK;
@@ -2049,6 +2068,7 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_config, checkpoints), ROW(engine_config, routing_profile), ROW(engine_config, mtp_dir),
       ROW(engine_config, draft_max), ROW(engine_config, draft_min_p), ROW(engine_config, vision_path),
       ROW(engine_config, kv_pages), ROW(engine_config, kv_resident_cells), ROW(engine_config, ngram_huge_bytes),
+      ROW(engine_config, kv_huge_bytes), ROW(engine_config, checkpoint_huge_bytes),
       SIZE(engine_config),
       ROW(engine_info, api_version), ROW(engine_info, cards), ROW(engine_info, slots), ROW(engine_info, max_ctx),
       ROW(engine_info, experts_per_layer), ROW(engine_info, vocab), ROW(engine_info, device_bytes),
@@ -2059,7 +2079,8 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_info, loader_bytes_per_s), ROW(engine_info, ngram_read_us), ROW(engine_info, copy_bytes_per_s),
       ROW(engine_info, expert_budget), ROW(engine_info, fetch_rows), ROW(engine_info, decode_weight),
       ROW(engine_info, ngram_cache_rows), ROW(engine_info, ngram_huge_bytes), ROW(engine_info, page_classes),
-      ROW(engine_info, checkpoint_layout),
+      ROW(engine_info, checkpoint_layout), ROW(engine_info, arena_huge_bytes), ROW(engine_info, kv_huge_bytes),
+      ROW(engine_info, checkpoint_huge_bytes), ROW(engine_info, huge_pages_mapped_bytes),
       SIZE(engine_info),
       ROW(engine_settings, temperature), ROW(engine_settings, top_k), ROW(engine_settings, top_p),
       ROW(engine_settings, max_tokens), ROW(engine_settings, seed), ROW(engine_settings, n_stop),
