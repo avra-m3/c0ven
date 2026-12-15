@@ -509,8 +509,8 @@ fresh server processes, with the lowest and highest in brackets.
 
 ### The Arc A770 pair
 
-Measured on two Intel Arc A770 cards with `ENGINE_NO_P2P=1`, a Release build, and [ADR-0016](../adr/0016-how-a-change-is-judged.md)'s
-deterministic switches. Each arm ran in fresh server processes, ABBA, ten runs an arm.
+Measured on two Intel Arc A770 cards with `ENGINE_NO_P2P=1` and a Release build. Four arms in one process, ABBA,
+five runs an arm.
 
 | Change | Value | Measured |
 | --- | --- | --- |
