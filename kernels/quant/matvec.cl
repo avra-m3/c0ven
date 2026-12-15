@@ -40,6 +40,11 @@ static inline void row_dot(__global const uchar *W, ulong n, uint r, uint bpr, _
     vstore8(vload8(k, (__global const uint *)W), 0, w);
     lo = hi = vload_half(k, (__global const half *)(W + n * 32));
     mn = mh = 0;
+#elif QTYPE == QT_IQ4_NL
+    uint4 codes = vload4(k, (__global const uint *)W);
+    for (uint i = 0; i < 4; i++) iq4_word(codes[i], &w[i], &w[4 + i], grid);
+    lo = hi = ld_half(FIELD(1, k));
+    mn = mh = 0;
 #else
     decode_unit(W, n, k, u % UNITS_PER_BLOCK, w, &lo, &hi, &mn, &mh GRID_ARG);
 #endif
@@ -66,7 +71,14 @@ static inline void matvec_rows(__global const uchar *W, uint rows, uint bpr, __g
   if (!valid) r = count - 1;  // lanes stay in the sub-group's reductions
   uint source = ids ? ids[r] - first : r;
   float acc[MAXT];
-  row_dot(W, (ulong)rows * bpr, source, bpr, act, K, act_stride, ntok, width, sg_lane() % LANES, LANES, acc GRID_ARG);
+#if QTYPE == QT_Q4_K || QTYPE == QT_Q5_K || QTYPE == QT_IQ4_NL
+  // The six- and eight-token lists also serve five and seven. Keep both loop bounds constant for the compiler.
+  if (width >= 6 && ntok < width)
+    row_dot(W, (ulong)rows * bpr, source, bpr, act, K, act_stride, ntok, width - 1, sg_lane() % LANES, LANES,
+            acc GRID_ARG);
+  else
+#endif
+    row_dot(W, (ulong)rows * bpr, source, bpr, act, K, act_stride, ntok, width, sg_lane() % LANES, LANES, acc GRID_ARG);
   if (valid && sg_lane() % LANES == 0)
     for (uint t = 0; t < ntok; t++) y[t * y_stride + r] = acc[t];
 }
@@ -106,17 +118,20 @@ static inline void q8_2048(__global const uchar *W, uint rows, __global const uc
 
 #if MAXT == 8 && MATVEC_STEP_MODULE(QTYPE, LANES)
 #if QTYPE == QT_Q8_0
-#define STEP_ROWS(N) if (*ntok_p) q8_2048(W, rows, act, *ntok_p, y, N)
+#define MV_STEP(N)                                                                                           \
+  REQD_SG __kernel void matvec_step_##N(__global const uchar *W, uint rows, __global const uchar *act,        \
+                                       __global const uint *ntok, __global float *y) {                        \
+    if (*ntok) q8_2048(W, rows, act, *ntok, y, N);                                                            \
+  }
 #else
-#define STEP_ROWS(N) matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, 0, 0, rows, N GRID_ARG)
-#endif
 #define MV_STEP(N)                                                                                              \
   REQD_SG __kernel void matvec_step_##N(__global const uchar *W, uint rows, uint bpr, __global const uchar *act, \
                                       uint K, uint act_stride, __global const uint *ntok_p, __global float *y,   \
                                       uint y_stride, __global const uchar *grids) {                             \
     LOAD_GRID(grids)                                                                                             \
-    STEP_ROWS(N);                                                                                                \
+    matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, 0, 0, rows, N GRID_ARG);                   \
   }
+#endif
 MV_STEP(1)
 MV_STEP(2)
 MV_STEP(3)
@@ -124,7 +139,6 @@ MV_STEP(4)
 MV_STEP(6)
 MV_STEP(8)
 #undef MV_STEP
-#undef STEP_ROWS
 #endif
 
 // Read only the count rows whose IDs are in [first, first + rows). The runs strides still span the full shard.

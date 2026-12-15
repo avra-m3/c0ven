@@ -45,13 +45,18 @@ inline std::string mv_module(uint32_t type, uint32_t lanes, uint32_t ntok = 1) {
   return s;
 }
 
+struct MvEntry {
+  std::string name;
+  bool compact = false;  // Q8_0 step kernels need only weights, rows, activations, token count and output.
+};
+
 // Only dense products use width-specific entries. Split-K and indexed products have their own entry points.
-inline std::string mv_entry(uint32_t type, uint32_t lanes, uint32_t K, uint32_t rows, uint32_t width) {
+inline MvEntry mv_entry(uint32_t type, uint32_t lanes, uint32_t K, uint32_t rows, uint32_t width) {
   // The Q8_0 entry has a fixed inner loop and writes whole groups of four rows.
-  if (type == QT_Q8_0 && (K != 2048 || rows % 4)) return "matvec";
+  if (type == QT_Q8_0 && (K != 2048 || rows % 4)) return {"matvec"};
   if (MATVEC_STEP_MODULE(type, lanes) && ((width >= 1 && width <= 4) || width == 6 || width == 8))
-    return "matvec_step_" + std::to_string(width);
-  return "matvec";
+    return {"matvec_step_" + std::to_string(width), type == QT_Q8_0};
+  return {"matvec"};
 }
 
 // The most assignments a group of a step of W rows holds (layer.cl's group_slots): W, at most MOE_GROUP_MAX.

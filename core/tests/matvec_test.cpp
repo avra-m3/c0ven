@@ -68,7 +68,7 @@ int main() {
     ggml_get_type_traits((ggml_type)type)->to_float(blocks, wref.data(), (int64_t)(rows * K));
 
     const uint32_t step_lanes = model_ops::lanes_for(type, K);
-    const bool steps = model_ops::mv_entry(type, step_lanes, K, rows, 1) != "matvec";
+    const bool steps = model_ops::mv_entry(type, step_lanes, K, rows, 1).name != "matvec";
     const uint32_t ntok = steps ? 8 : 4;
     std::vector<uint8_t> act;
     std::vector<std::vector<uint8_t>> a8(ntok);
@@ -125,24 +125,27 @@ int main() {
     if (steps) {
       const uint32_t r = rows, b = bpr, k = K, stride = a8[0].size(), group = 64 / step_lanes;
       const auto mod = model_ops::mv_module(type, step_lanes);
-      auto product = [&](const std::string &name, uint32_t count) {
+      auto product = [&](const model_ops::MvEntry &entry, uint32_t count) {
         *dN = count;
         std::fill_n(dY, ntok * r, NAN);
-        up.launch(lib.get(card, mod, name), {dW, r, b, dA, k, stride, dN, dY, r, grids},
-                  (r + group - 1) / group, 1, 1, 64);
+        auto kernel = lib.get(card, mod, entry.name);
+        if (entry.compact)
+          up.launch(kernel, {dW, r, dA, dN, dY}, r / 4, 1, 1, 64);
+        else
+          up.launch(kernel, {dW, r, b, dA, k, stride, dN, dY, r, grids}, (r + group - 1) / group, 1, 1, 64);
         up.synchronize();
       };
-      product("matvec", ntok);
+      product({"matvec"}, ntok);
       std::vector<float> full(dY, dY + ntok * r);
       for (uint32_t width : {1u, 2u, 3u, 4u, 6u, 8u}) {
-        const auto name = model_ops::mv_entry(type, step_lanes, k, r, width);
-        EXPECT(name != "matvec", "%s: missing width %u", mod.c_str(), width);
+        const auto entry = model_ops::mv_entry(type, step_lanes, k, r, width);
+        EXPECT(entry.name != "matvec", "%s: missing width %u", mod.c_str(), width);
         for (uint32_t n = 0; n <= width; n++) {
-          product(name, n);
+          product(entry, n);
           EXPECT(std::memcmp(dY, full.data(), n * r * sizeof(float)) == 0, "%s %s differs at %u", mod.c_str(),
-                 name.c_str(), n);
+                 entry.name.c_str(), n);
           for (uint32_t i = n * r; i < ntok * r; i++)
-            EXPECT(std::isnan(dY[i]), "%s %s wrote past token %u", mod.c_str(), name.c_str(), n);
+            EXPECT(std::isnan(dY[i]), "%s %s wrote past token %u", mod.c_str(), entry.name.c_str(), n);
         }
       }
     }
