@@ -185,6 +185,12 @@ class PlanOptions:
     """The reserved huge pages the n-gram table takes, bytes, a multiple of huge_page, from what the arena leaves
     (MemoryPlan.hugetlb_left): with ngram_in_ram the table's first part, otherwise its row cache. Not counted against
     host_memory."""
+    kv_hugetlb: int = 0
+    """The reserved huge pages the streamed target KV pool takes, bytes, a multiple of huge_page, from what
+    the arena and n-gram placement leave. 0: ordinary pinned memory."""
+    checkpoint_hugetlb: int = 0
+    """The reserved huge pages the checkpoint buffers take, bytes, a multiple of huge_page, from what the arena, n-gram
+    placement, and streamed KV leave. 0: ordinary pinned memory."""
     huge_page: int = 2 * MIB
     """One reserved huge page (`Hugepagesize`), bytes."""
 
@@ -258,6 +264,17 @@ class Tiers:
 
 
 @dataclass(frozen=True, slots=True)
+class HostPageBudget:
+    """Allocation of the host's reserved huge-page pool (`vm.nr_hugepages`) in ADR-0070 order."""
+
+    arena: int
+    ngram: int
+    kv: int
+    checkpoints: int
+    unassigned: int
+
+
+@dataclass(frozen=True, slots=True)
 class MemoryPlan:
     options: PlanOptions
     cards: int
@@ -277,6 +294,8 @@ class MemoryPlan:
     pages: int
     kv_resident_cells: int
     ngram_bytes: int
+    draft_kv_bytes: int = 0
+    """Draft-model host KV bytes included in `streamed_kv_bytes`, not placed in reserved huge pages."""
     card_weights: tuple[int, ...] = ()
     """Each card's weights; `weights_per_card` is the largest."""
     card_free: tuple[int, ...] = ()
@@ -366,12 +385,49 @@ class MemoryPlan:
         return max(NGRAM_CACHE_ROWS, o.ngram_hugetlb // (self.ngram_row_bytes + NGRAM_TAG_BYTES))
 
     @property
+    def kv_reserved_bytes(self) -> int:
+        """Streamed target KV payload bytes placed in reserved huge pages."""
+        if not self.options.kv_hugetlb:
+            return 0
+        return max(0, self.streamed_kv_bytes - self.draft_kv_bytes)
+
+    @property
+    def checkpoint_reserved_bytes(self) -> int:
+        """Checkpoint payload bytes placed in reserved huge pages."""
+        if not self.options.checkpoint_hugetlb:
+            return 0
+        return self.checkpoint_bytes
+
+    def host_page_budget(self, *, kv_staged: bool = True, checkpoint_copy: bool = True) -> HostPageBudget:
+        """Partition `options.hugetlb_pool` across arena -> n-gram -> streamed KV -> checkpoints (ADR-0070)."""
+        if self.options.hugetlb_pool is None:
+            return HostPageBudget(0, 0, 0, 0, 0)
+        page = self.options.huge_page
+        arena = self.arena_hugetlb_claim
+        left = self.hugetlb_left
+        ngram = self.options.ngram_hugetlb
+        if ngram < 0 or ngram > left or ngram % page != 0:
+            raise ValueError(f"ngram_hugetlb {ngram} must be in 0..{left} and a multiple of {page}")
+        rem = left - ngram
+        kv_need = max(0, self.streamed_kv_bytes - self.draft_kv_bytes)
+        kv_round = -(-kv_need // page) * page if (kv_staged and kv_need > 0) else 0
+        kv = kv_round if 0 < kv_round <= rem else 0
+        rem -= kv
+        ckpt_need = self.checkpoint_bytes
+        ckpt_round = -(-ckpt_need // page) * page if (checkpoint_copy and ckpt_need > 0) else 0
+        checkpoints = ckpt_round if 0 < ckpt_round <= rem else 0
+        rem -= checkpoints
+        return HostPageBudget(arena, ngram, kv, checkpoints, rem)
+
+    @property
     def host_bytes(self) -> int:
-        """The host memory the engine takes: the pinned total but for the arena's part in reserved huge pages, the
-        working estimate, and the n-gram table's part outside them when it is in RAM."""
+        """The host memory the engine takes: the pinned total but for the parts in reserved huge pages, the working
+        estimate, and the n-gram table's part outside them when it is in RAM."""
         return (
             self.pinned_bytes
             - self.arena_reserved_bytes
+            - self.kv_reserved_bytes
+            - self.checkpoint_reserved_bytes
             + self.options.host_working
             + self.ngram_host_bytes
             + self.host_caches_bytes
@@ -421,6 +477,9 @@ class MemoryPlan:
                     ("n-gram cache", f"{self.ngram_cache_rows:,} rows"),
                     ("reserved huge pages kept for the arena at its largest", gib(self.arena_hugetlb_claim)),
                     ("n-gram table or cache in reserved huge pages", gib(o.ngram_hugetlb)),
+                    ("streamed KV in reserved huge pages", gib(o.kv_hugetlb)),
+                    ("checkpoints in reserved huge pages", gib(o.checkpoint_hugetlb)),
+                    ("unassigned reserved huge pages", gib(self.host_page_budget().unassigned)),
                 ]
                 if o.hugetlb_pool is not None
                 else []
@@ -756,6 +815,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         pages=pages,
         kv_resident_cells=resident_cells,
         ngram_bytes=m.ngram_bytes,
+        draft_kv_bytes=o.slots * m.draft_kv_host,
         card_weights=weights,
         card_free=card_free,
         card_layer_experts=on_cards,

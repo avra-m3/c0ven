@@ -614,6 +614,8 @@ def open_from_plan(
         draft_dir=str(draft) if draft is not None else "",
         ngram_in_ram=options.ngram_in_ram,
         ngram_hugetlb=options.ngram_hugetlb,
+        kv_hugetlb=options.kv_hugetlb,
+        checkpoint_hugetlb=options.checkpoint_hugetlb,
         max_cards=mp.cards,
     )
     return config, mp

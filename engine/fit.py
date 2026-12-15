@@ -235,8 +235,10 @@ def storage_rows(plan: MemoryPlan, facts: EngineFacts) -> list[Row]:
                 "hugetlb",
                 "reserved huge pages",
                 gib(pool),
-                f"arena_{gib(plan.arena_hugetlb_claim)},ngram_{gib(plan.options.ngram_hugetlb)}",
-                f"ngram_{gib(facts.ngram_huge_bytes)}",
+                f"arena_{gib(plan.arena_hugetlb_claim)},ngram_{gib(plan.options.ngram_hugetlb)},"
+                f"kv_{gib(plan.options.kv_hugetlb)},ckpt_{gib(plan.options.checkpoint_hugetlb)}",
+                f"arena_{gib(facts.arena_huge_bytes)},ngram_{gib(facts.ngram_huge_bytes)},"
+                f"kv_{gib(facts.kv_huge_bytes)},ckpt_{gib(facts.checkpoint_huge_bytes)}",
             )
         )
     rows += [
@@ -257,13 +259,19 @@ def ngram_place(in_ram: bool, cache_rows: int, huge: int) -> str:
     return ",".join(cells)
 
 
-def storage_notes(facts: EngineFacts) -> list[str]:
+def storage_notes(facts: EngineFacts, plan: MemoryPlan | None = None) -> list[str]:
+    out: list[str] = []
     if 0 < facts.loader_bytes_per_s < LOADER_REFERENCE_BYTES_PER_S / 2:
-        return [
+        out.append(
             f"the model file reads at {facts.loader_bytes_per_s / 1e9:.2f} GB/s, under half the test machine's: loads "
             "and wakes take longer"
-        ]
-    return []
+        )
+    if plan is not None:
+        if plan.options.kv_hugetlb > 0 and facts.kv_huge_bytes == 0:
+            out.append("streamed KV fell back from reserved huge pages to ordinary pinned host memory")
+        if plan.options.checkpoint_hugetlb > 0 and facts.checkpoint_huge_bytes == 0:
+            out.append("checkpoints fell back from reserved huge pages to ordinary pinned host memory")
+    return out
 
 
 def info(rows: list[Row]) -> dict[str, str]:

@@ -433,6 +433,8 @@ class NativeEngine:
         if config.hugetlb_arena:
             c.flags |= abi.ConfigFlag.HUGETLB
         c.ngram_huge_bytes = config.ngram_hugetlb
+        c.kv_huge_bytes = config.kv_hugetlb
+        c.checkpoint_huge_bytes = config.checkpoint_hugetlb
         if config.reserve_bytes:
             c.reserve_bytes = config.reserve_bytes
         self._draft_dir = config.draft_dir.encode()
@@ -490,6 +492,10 @@ class NativeEngine:
             decode_weight=int(info.decode_weight),
             page_classes=int(info.page_classes),
             checkpoint_layout=int(info.checkpoint_layout),
+            arena_huge_bytes=int(info.arena_huge_bytes),
+            kv_huge_bytes=int(info.kv_huge_bytes),
+            checkpoint_huge_bytes=int(info.checkpoint_huge_bytes),
+            huge_pages_mapped_bytes=int(info.huge_pages_mapped_bytes),
             experts_floor=int(self._core.read_stats().experts_floor),
         )
 
