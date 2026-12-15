@@ -1327,6 +1327,11 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
   uint32_t stride = (uint32_t)a8_bytes(m.K);
   if (opt_.trace)
     list.label(std::string("matvec ") + ggml_type_label(m.type) + " " + std::to_string(m.rows) + "x" + std::to_string(m.K));
+  if (m.type == QT_Q8_0 && m.K == 2048 && W <= 8 && (m.rows == 256 || m.rows == 2048 || m.rows == 4096)) {
+    auto k = kernel(card.c, mv_module(m.type, lanes, W), "matvec_q8_2048_" + std::to_string(W));
+    list.launch(k, {m.p, m.rows, act, ntok, y}, m.rows / 4, 1, 1, 64, 1, 1, signal);
+    return;
+  }
   if (m.rows <= kMvKsRows && lanes == 8) {
     // Few rows: K split over 4 sub-groups of 8 lanes per row (matvec_ks), so that the card has enough of them.
     const uint32_t ks = 4;
