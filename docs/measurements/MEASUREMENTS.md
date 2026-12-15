@@ -507,6 +507,15 @@ fresh server processes, with the lowest and highest in brackets.
 | Time to the first token, doc-32k | 34.849 (34.826-34.902) s | [2026-11-12](#2026-11-12-arc-pro-b65) |
 | Greedy texts in six processes | one for each prompt: `text_hash` `0c12341c48f2` for doc-4k-qa and `bd7b09d205dc` for doc-32k in all six runs, 512 tokens each | [2026-11-12](#2026-11-12-arc-pro-b65) |
 
+### The Arc A770 pair
+
+Measured on two Intel Arc A770 cards with `ENGINE_NO_P2P=1` and a Release build. Four arms in one process, ABBA,
+five runs an arm.
+
+| Change | Value | Measured |
+| --- | --- | --- |
+| DFlash 2 drafts five tokens a round in place of seven | 128 greedy tokens: 47.40–47.93 in place of 45.46–46.29 tokens/s, 1.035–1.043x; the same greedy tokens | <a id="2026-12-09-alchemist-dflash-drafts"></a>[2026-12-09](#2026-12-09-alchemist-dflash-drafts) |
+
 ### Past the trained context
 
 The IQ3_S file with `--context 524288`, one slot, and the rotation scaled by YaRN. One request with `max_tokens` 64 on a

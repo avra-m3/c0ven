@@ -59,6 +59,8 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `quant_test` | 1 | every quantised type's block size and fields against ggml's, the runs layout on random blocks, those blocks' values within the size of the files' weights, and ggml's CPU dot product against its dequantisation; no card |
 | `cpu_experts_test` | 1 | the CPU's expert path keeps its one pool job for every down type of the deepseek41 and Flash-Next files, and its results for several tokens at once equal one token's bit for bit, on random blocks. On ggml's own blocks of the types in its second list, against ggml's dots row by row, bit for bit: the one-job path, seen in the pool jobs a run starts, the three-job path at a K that is no whole number of h's tasks, down read through unequal parts against the whole row, equal parts against one dot per part, a run repeated; no card, no model |
 | `row_cache_test` | 1 | the n-gram table's row cache: a row put is found byte for byte, a row in the same slot replaces it, ids past 2^32, and the rows 17 GiB holds at 90 B a row and an 8-byte tag; no card, no model |
+| `pref_test` | 1 | `ALCHEMIST_PREF_ON` parsing and its once-read cached value with the switch off; no card |
+| `pref_on_test` | 1 | `pref_test` with `ALCHEMIST_PREF_ON=1`, the switch on; no card |
 | `ze_smoke_test` | 2 | a kernel runs on every card, and one card waits on another's event |
 | `matvec_test` | 3 | the weight products of every quantised type on random blocks, and of every type the file holds on its rows, against ggml's dequantisation, 1e-5 |
 | `moe_test` | 3 | the decode step's grouped expert products of `moe.cl` equal `matvec.cl`'s bit for bit, for every type `moe.cl` takes on random blocks and every one the file holds on its experts, and every group size |
@@ -73,6 +75,9 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `ngram_single_test` | 1 | 128-value BF16 n-gram rows from a single GGUF, including a row across a page boundary; no model download |
 | `attn_test` | 3 | the prompt path's attention kernel, on both Xe2 and Xe-HPG, against double precision: dense and sparse rows, rows past 12,288 positions, keys that grow along the positions, both cards' head layouts, and cells past each row's count that must go unread; 2e-3 |
 | `vision_test` | 3 | the `qwen4exp` and `qwen4` image encoder kernels (Xe2 and Xe-HPG attention) against double precision: 1e-5 for f32 outputs, 2e-3 for fp16, 1e-2 for bf16 |
+| `dflash_drafts_test` | 1 | DFlash 2's default drafts per round: 5 with `ALCHEMIST_PREF_ON`, 7 without, with the protocol cap at 7; no card |
+| `dflash_drafts_api_test` | 5 | the C ABI with `ALCHEMIST_PREF_ON`: drafting with the DFlash drafter (and MTP when present) keeps its greedy tokens across two slots, penalties, windows and the prompt path; needs the model and the drafter directory |
+| `dflash_drafts_perf_test` | 7 | the default five drafts against an explicit seven, two arms a side in one process ABBA, five runs each: the same greedy tokens and faster; needs the model and the DFlash directory |
 | `encoder_test` | 4 | the image encoder against llama.cpp's rows for the same images and video frame pairs ([images](measurements/MEASUREMENTS.md#2026-10-17-encoder-reference), [pairs](measurements/MEASUREMENTS.md#2026-10-17-video-pair-reference)): mean cosine at least 0.999, least at least 0.95. Needs `$FLASH_REF_DIR/vision` and the `mmproj` file |
 | `batch_test` | 6 | a decode step of several rows (several sequences, a window of one, or windows of several in one step, each committed alone) gives each row exactly its single-row result |
 | `pack_test` | 6 | a prompt chunk of several sequences' runs, one of them from the middle of its prompt, gives each sequence exactly the candidates and the greedy tokens of its prompt read alone, with the CPU's part in a short chunk off; so do runs after a chunk's first that hold an image's block or start past the indexer's 2,051 cells and past 12,288 positions |
@@ -137,6 +142,9 @@ pinned host memory ([ADR-0080](adr/0080-peer-exchanges-fall-back-to-host-memory.
 `ENGINE_NO_HOST_POLL`, `ENGINE_STAGE_FLUSH` and `ENGINE_1D_STAGE_COPY` (`1` or `0`) override the per-card Alchemist
 runtime flags for host-event decode splits, cache-line staging flushes and CPU-mapped prompt staging without 2D arena
 copies ([ADR-0082](adr/0082-intel-arc-alchemist-support.md)).
+
+`ALCHEMIST_PREF_ON` turns on the Alchemist paths gated by `alchemist_pref_on()`. It is read once at process start;
+unset, empty or `0` keeps the upstream path, and any other value turns it on.
 
 
 ## How a step runs
