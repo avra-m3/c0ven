@@ -13,7 +13,7 @@ from typing import cast
 
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS, OpenConfig, SplitKind, Tensor
-from engine.memory_plan import MIB, MemoryPlan, ModelMemory, PlanOptions
+from engine.memory_plan import MIB, MemoryPlan, ModelMemory, PlanOptions, host_limit
 from engine.models.qwen4exp import numbers
 from engine.models.qwen4exp.draft import (
     DFLASH_FILES,
@@ -602,6 +602,7 @@ def open_from_plan(
         if served
         else ()
     )
+    limit = host_limit(mp.options) if options.hugetlb_pool is not None else None
     config = OpenConfig(
         shard_paths=tuple(str(p) for p in table.shard_paths),
         tensors=tensors,
@@ -617,6 +618,8 @@ def open_from_plan(
         deterministic=deterministic,
         draft_dir=str(draft) if draft is not None else "",
         ngram_in_ram=options.ngram_in_ram,
+        hugetlb_arena=options.hugetlb_pool is not None,
+        huge_fallback_bytes=None if limit is None else limit - mp.host_bytes,
         ngram_hugetlb=options.ngram_hugetlb,
         kv_hugetlb=options.kv_hugetlb,
         checkpoint_hugetlb=options.checkpoint_hugetlb,

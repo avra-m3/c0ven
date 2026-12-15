@@ -558,7 +558,7 @@ def reserve_per_sequence(m: ModelMemory, context: int) -> int:
 
 def plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     """The plan for the options. Raises PlanError, with options that fit where there are some, when the cards or the
-    host's memory are too small."""
+    host's memory are too small, or when a reserved slab budget cannot hold its payload."""
     if o.context == 0:
         o = replace(o, context=m.trained_context)
     try:
@@ -804,7 +804,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         cached = min(m.experts, (free - in_layer * stage) * m.layers // (share * m.layers - stage))
         staging_per_card = (m.experts - cached) * stage // m.layers
         arena = (m.experts - cached) * m.expert_bytes
-    return MemoryPlan(
+    result = MemoryPlan(
         options=o,
         cards=m.cards,
         usable_vram=vram,
@@ -835,3 +835,17 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         expert_bytes=m.expert_bytes,
         ngram_row_bytes=m.ngram_row_bytes,
     )
+    if o.kv_hugetlb or o.checkpoint_hugetlb:
+        # A caller can reuse the probe's budgets after changing the context, slots or checkpoint count.
+        if o.huge_page <= 0:
+            raise PlanError("huge_page must be positive")
+        left = result.hugetlb_left
+        for name, budget, payload in (
+            ("ngram_hugetlb", o.ngram_hugetlb, 0),
+            ("kv_hugetlb", o.kv_hugetlb, streamed - result.draft_kv_bytes),
+            ("checkpoint_hugetlb", o.checkpoint_hugetlb, checkpoints),
+        ):
+            if budget and (budget % o.huge_page or not payload <= budget <= left):
+                raise PlanError(f"{name} must cover {payload} bytes in whole huge pages, with {left} bytes available")
+            left -= budget
+    return result

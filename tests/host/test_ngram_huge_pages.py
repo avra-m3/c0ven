@@ -15,6 +15,7 @@ from engine.memory_plan import (
     GIB,
     NGRAM_CACHE_ROWS,
     MemoryPlan,
+    PlanError,
     PlanOptions,
     ngram_auto,
     ngram_fits,
@@ -297,6 +298,21 @@ def test_host_page_budget_2mib_rounding_and_validation(tmp_path: Path):
     bad = replace(p, options=replace(p.options, ngram_hugetlb=p.hugetlb_left + GIB))
     with pytest.raises(ValueError, match="ngram_hugetlb"):
         bad.host_page_budget()
+
+
+def test_reused_slab_budgets_must_still_fit_the_payload_and_pool():
+    opts = plan_options(context=65_536, slots=1, checkpoints=4, huge_page=GIB, hugetlb_pool=64 * GIB)
+    base = plan(MODEL, opts)
+    placed = replace(opts, kv_hugetlb=GIB, checkpoint_hugetlb=GIB)
+    assert plan(MODEL, placed).kv_reserved_bytes > 0
+    with pytest.raises(PlanError, match="kv_hugetlb"):
+        plan(MODEL, replace(placed, kv_tokens=524_288))
+    with pytest.raises(PlanError, match="checkpoint_hugetlb"):
+        plan(MODEL, replace(placed, checkpoints=16))
+    with pytest.raises(PlanError, match="checkpoint_hugetlb"):
+        plan(MODEL, replace(placed, hugetlb_pool=base.arena_hugetlb_claim + GIB))
+    with pytest.raises(PlanError, match="kv_hugetlb"):
+        plan(MODEL, replace(placed, kv_hugetlb=GIB - 1))
 
 
 def test_resident_flash_next_kv_leaves_the_last_page_for_checkpoints():

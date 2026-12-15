@@ -668,10 +668,6 @@ def main(argv: list[str] | None = None) -> int:
         print(protocol.Error(None, f"memory plan: {exc}").encode(), flush=True)
         return 1
     if options.hugetlb_pool is not None:
-        limit = host_limit(plan.options)
-        config = dataclasses.replace(
-            config, hugetlb_arena=True, huge_fallback_bytes=None if limit is None else limit - plan.host_bytes
-        )
         if (short := plan.arena_bytes - plan.arena_reserved_bytes) > 0:
             log.warning(
                 "--hugepages: the reserved huge pages hold %.1f of the arena's %.1f GiB; the other %.1f GiB is in"

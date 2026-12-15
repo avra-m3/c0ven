@@ -718,8 +718,12 @@ def test_hugetlb_fallback_past_host_limit_fails_serve() -> None:
     from engine.process import serve  # noqa: PLC0415
 
     gib = 2**30
-    opts = plan_options(slots=2, checkpoints=4, hugetlb_pool=32 * gib, huge_page=gib, host_memory=20 * gib)
-    cfg, mp = q4_setup.open_config(None, replace(opts, kv_hugetlb=2 * gib, checkpoint_hugetlb=gib))
+    opts = plan_options(
+        slots=2, context=262_144, checkpoints=4, hugetlb_pool=32 * gib, huge_page=gib, host_memory=20 * gib
+    )
+    cfg, mp = q4_setup.open_config(None, replace(opts, kv_hugetlb=6 * gib, checkpoint_hugetlb=gib))
+    assert cfg.hugetlb_arena
+    assert cfg.huge_fallback_bytes == 20 * gib - mp.host_bytes
     engine = MockEngine()
 
     def reject_fallback(facts: EngineFacts) -> str | None:
