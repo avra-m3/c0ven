@@ -43,12 +43,13 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 
 | Level | Tests | Missing |
 | --- | --- | --- |
-| 1 | `tests/host/`, `gguf_test`, `direct_test`, `mrope_test`, `yarn_test`, `experts_test`, `quant_test`, `cpu_experts_test`, `row_cache_test`, `step_fits_test`, `pref_test`, `pref_on_test` | ring buffers, the free list |
+| 1 | `tests/host/`, `gguf_test`, `direct_test`, `mrope_test`, `yarn_test`, `experts_test`, `quant_test`, `cpu_experts_test`, `row_cache_test`, `step_fits_test`, `pref_test`, `pref_on_test`, `dflash_drafts_test` | ring buffers, the free list |
 | 2 | `ze_smoke_test`, `topk_test`, `gemm_test`'s DPAS layout check | some builtins |
 | 3 | `matvec_test`, `moe_test`, `step_rows_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `kv16_test`, `vision_test` | |
 | 4 | `encoder_test` | a text layer |
-| 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/` | free-running |
+| 5 | `kl_test`, `api_test`, `dflash_drafts_api_test`, the tokenizer check in `tests/end_to_end/` | free-running |
 | 6 | `batch_test`, `pack_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
+| 7 | `dflash_drafts_perf_test` | the end-to-end windows |
 
 ## Tolerances
 

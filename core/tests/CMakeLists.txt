@@ -116,3 +116,22 @@ set_tests_properties(api_test qwen4_api_test PROPERTIES LABELS gpu SKIP_RETURN_C
 set_tests_properties(batch_test pack_test mtp_provider_gpu_test qwen4_mtp_provider_gpu_test dflash_provider_gpu_test
   qwen4_dflash_provider_gpu_test dflash_test qwen4_dflash_test kl_test qwen4_kl_test encoder_test qwen4_encoder_test
   api_test qwen4_api_test PROPERTIES FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+
+engine_test(dflash_drafts_test SOURCES alchemist/dflash_drafts_test.cpp)
+set_tests_properties(dflash_drafts_test PROPERTIES ENVIRONMENT "ALCHEMIST_PREF_ON=1")
+
+add_executable(dflash_drafts_api_test ${CMAKE_SOURCE_DIR}/core/tests/alchemist/dflash_drafts_api_test.c)
+target_link_libraries(dflash_drafts_api_test PRIVATE engine)
+target_include_directories(dflash_drafts_api_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME dflash_drafts_api_test COMMAND dflash_drafts_api_test /models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf)
+set_tests_properties(dflash_drafts_api_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 900
+  ENVIRONMENT "ALCHEMIST_PREF_ON=1" FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+add_dependencies(dflash_drafts_api_test ${kernels})
+
+add_executable(dflash_drafts_perf_test ${CMAKE_SOURCE_DIR}/core/tests/alchemist/dflash_drafts_perf_test.c)
+target_link_libraries(dflash_drafts_perf_test PRIVATE engine)
+target_include_directories(dflash_drafts_perf_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME dflash_drafts_perf_test COMMAND dflash_drafts_perf_test /models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf)
+set_tests_properties(dflash_drafts_perf_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 1800
+  ENVIRONMENT "ALCHEMIST_PREF_ON=1" FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+add_dependencies(dflash_drafts_perf_test ${kernels})
