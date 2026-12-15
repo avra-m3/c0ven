@@ -9,7 +9,10 @@
 #include "swiglu.h"
 #include "xmx.h"
 
-#define QG_SG (64 / XMX_LANES)  // sub-groups per work-group: 64 rows
+#ifndef QG_WIDTH
+#define QG_WIDTH 64
+#endif
+#define QG_SG (QG_WIDTH / XMX_LANES)
 #define MT (MOE_TILE / 8)       // dpas tiles of 8 assignments
 #if MOE_TILE % 64
 #error "moe_down_t takes half a tile as MT / 2 dpas tiles, a multiple of 4"
@@ -82,7 +85,7 @@ static inline __global const uchar *tile_base(__global const uchar *base, ulong 
   return base + (ulong)t.slot * slot_bytes;
 }
 
-// Work-groups (rows / 64, max tiles), 64 work-items. Tile y's assignments are rows t.start .. t.start + t.count of X
+// Work-groups (rows / QG_WIDTH, max tiles), QG_WIDTH work-items. Tile y's assignments are rows t.start .. t.start + t.count of X
 // (fp16, ldx apart, 2,560 wide), in the gate type's pair order (quant_pairs_sigma); h goes to the same rows of H (fp16,
 // rows wide), in the down type's order: sigma if hsigma. gate and up are rows x K slices of bpr blocks per row, up_off
 // bytes apart. A tile of up to MOE_TILE / 2 assignments takes half the dpas calls and loads of X.
@@ -309,7 +312,7 @@ static inline void down_tile(MoeTile t, __global const uchar *D, uint rows, uint
     xmx_qgemm_write_tile(acc[i], Y, rows, t.start + t.count, r0, r, t.start, i, block2d);
 }
 
-// Work-groups (rows / 64, max tiles), 64 work-items. y = down h: down is rows x K (K = units x 32 of this card's
+// Work-groups (rows / QG_WIDTH, max tiles), QG_WIDTH work-items. y = down h: down is rows x K (K = units x 32 of this card's
 // inputs, from block b0 of rows of bpr blocks); h rows are K wide; y goes to the tile's rows of Y (fp16, rows wide). A
 // tile of up to MOE_TILE / 2 assignments takes half the dpas calls and loads of h
 // (docs/measurements/MEASUREMENTS.md#2026-10-15-prompt-expert-down).

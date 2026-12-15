@@ -51,6 +51,17 @@ foreach(type ${ENGINE_QUANT_TYPES})
                            OPTIONS -DQTYPE=QT_${type} -DLAYOUT_FILE -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/kernels/quant)
 endforeach()
 
+# Wide prompt gate/up groups for the types whose codebooks are shared by ten sub-groups on Xe2.
+foreach(type IQ2_S IQ3_XXS IQ3_S)
+  string(TOLOWER ${type} lower)
+  engine_add_kernel_module(qgemm_${lower}_wide SOURCE kernels/quant/qgemm.cl
+                           OPTIONS -DQTYPE=QT_${type} -DQG_WIDTH=160 -cl-intel-256-GRF-per-thread
+                                   -I${CMAKE_SOURCE_DIR}/kernels/quant)
+endforeach()
+engine_add_kernel_module(qgemm_iq2_s_file_wide SOURCE kernels/quant/qgemm.cl
+                         OPTIONS -DQTYPE=QT_IQ2_S -DQG_WIDTH=160 -DLAYOUT_FILE -cl-intel-256-GRF-per-thread
+                                 -I${CMAKE_SOURCE_DIR}/kernels/quant)
+
 # The decode step's expert products for the experts' types, one module per type and largest group: moe_<type>_g<a>.
 foreach(type IQ2_S IQ3_XXS IQ3_S IQ4_XS IQ4_NL Q2_0 Q8_0 Q5_1 IQ2_XXS IQ2_XS IQ1_S IQ1_M Q2_K)
   string(TOLOWER ${type} lower)

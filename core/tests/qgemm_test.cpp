@@ -167,12 +167,16 @@ int main() {
     L.copy(dW, buf.data(), buf.size());
     uint64_t slot_bytes = buf.size();
     std::string mod = "qgemm_" + lower(ggml_type_label(type)) + (file ? "_file" : "");
+    const bool wide = half == 320 && !lib.spirv(card) && rt.cards()[card].ip() == "20.1.0" &&
+                      (type == QT_IQ2_S || (!file && (type == QT_IQ3_S || type == QT_IQ3_XXS)));
+    const uint32_t wg = wide ? 160 : 64;
+    if (wide) mod += "_wide";
     const uint32_t sig = quant_pairs_sigma(type);
     for (uint32_t hsig : {0u, 1u}) {  // h in its own order, or in sigma order for a down type that takes it
       std::fill(dOut, dOut + (size_t)nasg * half, 0x7e00);
       L.launch(lib.get(card, mod, "moe_gate_up_t"),
-               {dW, slot_bytes, dTiles, dN, half, bpr, up_off, sig ? dXp : dX, E, E, dOut, hsig, grids}, half / 64, 2,
-               1, 64);
+               {dW, slot_bytes, dTiles, dN, half, bpr, up_off, sig ? dXp : dX, E, E, dOut, hsig, grids}, half / wg, 2,
+               1, wg);
       L.synchronize();
       std::vector<uint16_t> back((size_t)nasg * half);
       for (size_t i = 0; i < back.size(); i++)
