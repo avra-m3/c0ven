@@ -61,6 +61,9 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `row_cache_test` | 1 | the n-gram table's row cache: a row put is found byte for byte, a row in the same slot replaces it, ids past 2^32, and the rows 17 GiB holds at 90 B a row and an 8-byte tag; no card, no model |
 | `pref_test` | 1 | `ALCHEMIST_PREF_ON` parsing and its once-read cached value with the switch off; no card |
 | `pref_on_test` | 1 | `pref_test` with `ALCHEMIST_PREF_ON=1`, the switch on; no card |
+| `split_single_test` | 1 | the single-submission runner's host cleanup: part counts other than misses + 1, 0 and 1 misses, a reset or execute failure, and failed signals or drains; no card |
+| `list_shared_test` | 2 | one list with a signal event at each part against a split list: the same bytes over repeated part waits and a whole-list wait |
+| `list_shared_perf_test` | 7 | the decode step's parts in one submission against one submission a part: 2 submits a step against 98, every output equal, and faster in ABBA order |
 | `ze_smoke_test` | 2 | a kernel runs on every card, and one card waits on another's event |
 | `matvec_test` | 3 | the weight products of every quantised type on random blocks, and of every type the file holds on its rows, against ggml's dequantisation, 1e-5 |
 | `moe_test` | 3 | the decode step's grouped expert products of `moe.cl` equal `matvec.cl`'s bit for bit, for every type `moe.cl` takes on random blocks and every one the file holds on its experts, and every group size |
@@ -163,8 +166,9 @@ unset, empty or `0` keeps the upstream path, and any other value turns it on.
 - Card 0 publishes each layer's routed experts and misses in host memory (`MissJob`). On Battlemage the host thread
   spins on them, computes the layer's misses with ggml ([`core/cpu/experts.cpp`](../core/cpu/experts.cpp)), writes the
   sum and raises a flag in host memory while card 0's `cpu_wait` kernel spins on it ([ADR-0011](adr/0011-cpu-gpu-signalling.md)).
-  On Alchemist each list splits around miss layers and waits on a Level Zero host event instead
-  ([ADR-0082](adr/0082-intel-arc-alchemist-support.md)).
+  On Alchemist each list signals a Level Zero host event at each miss layer and is submitted once a step when
+  `ALCHEMIST_PREF_ON` is set; the host waits each part's event and computes the misses as it arrives. The switch off
+  splits the list at those layers instead ([ADR-0082](adr/0082-intel-arc-alchemist-support.md)).
 - Each card returns its share of the vocabulary's 64 largest logits; the host merges them and samples.
 
 ## How a prompt chunk runs
