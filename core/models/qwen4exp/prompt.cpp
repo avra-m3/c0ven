@@ -786,9 +786,13 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     for (auto &ch : dm) ch = (char)std::tolower(ch);
     const uint32_t E = shape_.embd, ff = card.ff;
     uint8_t *stage = P.stage + ((l - card.l0) % 2) * P.stage_slot;
+    const bool wide = ff == 320 && E == 2560 && !lib_->spirv(dev) && rt_->cards()[dev].ip() == "20.1.0";
     if (Ly.cache) {
-      L.launch(kernel(dev, gm, "moe_gate_up_t"), {Ly.cache, Ly.slot_bytes, P.tiles_c, P.ntiles_c, ff, gbpr, Ly.up_off,
-                                                  P.xg, E, E, P.hg, hsig, card.grids}, ff / 64, mt, 1, 64);
+      const bool use_wide = wide && (Ly.gu_type == QT_IQ2_S || Ly.gu_type == QT_IQ3_XXS || Ly.gu_type == QT_IQ3_S);
+      const uint32_t wg = use_wide ? 160 : 64;
+      L.launch(kernel(dev, use_wide ? gm + "_wide" : gm, "moe_gate_up_t"),
+               {Ly.cache, Ly.slot_bytes, P.tiles_c, P.ntiles_c, ff, gbpr, Ly.up_off, P.xg, E, E, P.hg, hsig, card.grids},
+               ff / wg, mt, 1, wg);
       uint32_t dbpr = ff / dqk;
       L.launch(kernel(dev, dm, "moe_down_t"), {Ly.cache, Ly.slot_bytes, Ly.down_off, P.tiles_c, P.ntiles_c, E, dbpr,
                                                zero, P.hg, ff, P.yg, card.grids}, E / 64, mt, 1, 64);
@@ -799,11 +803,12 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     dense(Ly.sh_down, P.shh, ff, P.s, shape_.embd, false);
     if (P.stage_slot) L.wait({(*pevents_)[pev(kStaged, l, c)]});
     if (cpu_rows) L.wait({(*pevents_)[pev(kCpu, l, c)]});
-    if (!hl.pieces.empty())
-      L.launch(kernel(dev, gm + "_file", "moe_gate_up_t"), {stage, hl.stg_bytes, P.tiles_s, P.ntiles_s, ff, gbpr,
-                                                            hl.stg_up_off, P.xg, E, E, P.hg, hsig, card.grids},
-               ff / 64, mt, 1, 64);
     if (!hl.pieces.empty()) {
+      const bool use_wide = wide && Ly.gu_type == QT_IQ2_S;
+      const uint32_t wg = use_wide ? 160 : 64;
+      L.launch(kernel(dev, gm + (use_wide ? "_file_wide" : "_file"), "moe_gate_up_t"),
+               {stage, hl.stg_bytes, P.tiles_s, P.ntiles_s, ff, gbpr, hl.stg_up_off, P.xg, E, E, P.hg, hsig, card.grids},
+               ff / wg, mt, 1, wg);
       const bool part = hl.down_parts > 1;
       uint32_t dbpr = (part ? ff : shape_.ff) / dqk, b0 = part ? 0 : c * ff / dqk;
       L.launch(kernel(dev, dm + "_file", "moe_down_t"), {stage, hl.stg_bytes, hl.stg_down_off, P.tiles_s, P.ntiles_s,
