@@ -40,6 +40,8 @@ foreach(type ${ENGINE_QUANT_TYPES})
                              OPTIONS -DQTYPE=QT_${type} -DLANES=${lanes} -DMAXT=16 -I${CMAKE_SOURCE_DIR}/kernels/quant)
   endforeach()
 endforeach()
+# The modules of one-row steps under ALCHEMIST_PREF_ON: the same source with -DMAXT=1.
+include(${CMAKE_CURRENT_LIST_DIR}/models/qwen4exp/alchemist/maxt1.cmake)
 
 # The prompt path's quantised products, one module per type in the runs layout (qgemm_<type>), and also in the file's
 # layout (qgemm_<type>_file), for the experts streamed to the cards: any type may be an expert type.

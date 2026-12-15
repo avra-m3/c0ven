@@ -507,6 +507,14 @@ fresh server processes, with the lowest and highest in brackets.
 | Time to the first token, doc-32k | 34.849 (34.826-34.902) s | [2026-11-12](#2026-11-12-arc-pro-b65) |
 | Greedy texts in six processes | one for each prompt: `text_hash` `0c12341c48f2` for doc-4k-qa and `bd7b09d205dc` for doc-32k in all six runs, 512 tokens each | [2026-11-12](#2026-11-12-arc-pro-b65) |
 
+### An Intel Arc A770
+
+Measured on one Intel Arc A770 with `ENGINE_NO_P2P=1` and a Release build.
+
+| Change | Value | Measured |
+| --- | --- | --- |
+| Dense one-row products on `-DMAXT=1` modules in place of the `-DMAXT=8` modules | cold weight reads: gate/up Q4_K 15.563 → 9.718 µs (1.60x), Q5_K 13.171 → 8.872 (1.48x), Q6_K 10.276 → 8.945 (1.15x), IQ4_XS 12.153 → 10.362 (1.17x); down IQ4_NL 5.474 → 4.771 (1.15x), Q8_0 4.537 → 4.185 (1.08x); y bit for bit | <a id="2026-12-15-alchemist-maxt1"></a>[2026-12-15](#2026-12-15-alchemist-maxt1) |
+
 ### Past the trained context
 
 The IQ3_S file with `--context 524288`, one slot, and the rotation scaled by YaRN. One request with `max_tokens` 64 on a
