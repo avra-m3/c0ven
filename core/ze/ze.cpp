@@ -436,7 +436,10 @@ ze_kernel_handle_t Library::get(uint32_t card, const std::string &module, const 
   if (!m) {
     const Card &c = rt_.cards().at(card);
     if (spirv_.at(card)) {
-      auto opts = read_file(dir_ + "/" + module + ".options");
+      std::string opt_path = dir_ + "/" + module + ".options";
+      const std::string hpg_opt_path = dir_ + "/" + module + ".hpg.options";
+      if (c.is_hpg() && std::ifstream(hpg_opt_path)) opt_path = hpg_opt_path;
+      auto opts = read_file(opt_path);
       const std::string options(opts.begin(), opts.end());
       const std::string spv_dir = select_spirv_dir(c, spirv_dir_, hpg_spirv_dir_);
       m = std::make_unique<Module>(rt_, card, spv_dir + "/" + module + ".spv", &options);

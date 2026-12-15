@@ -83,15 +83,23 @@ if(NOT ENGINE_PREBUILT_KERNELS)
        ${CMAKE_SOURCE_DIR}/shared/*.h)
 endif()
 
-# engine_add_kernel_module(<name> SOURCE <file.cl> [SOURCE_HPG <hpg.cl>] [OPTIONS <build options>...])
+# engine_add_kernel_module(<name> SOURCE <file.cl> [SOURCE_HPG <hpg.cl>] [OPTIONS <build options>...]
+#                           [OPTIONS_HPG <Xe-HPG build options>...])
 # Writes <ip>/<name>.spv once per chip family, <ip>/<name>.bin for each device, and <name>.options: the -cl- options a
-# build from the SPIR-V needs. A model module also depends on its private and family headers.
+# build from the SPIR-V needs; OPTIONS_HPG applies only to the Xe-HPG build and its options go in <name>.hpg.options.
+# A model module also depends on its private and family headers.
 function(engine_add_kernel_module name)
-  cmake_parse_arguments(K "" "SOURCE;SOURCE_HPG" "OPTIONS" ${ARGN})
+  cmake_parse_arguments(K "" "SOURCE;SOURCE_HPG" "OPTIONS;OPTIONS_HPG" ${ARGN})
   set(native "-cl-fp32-correctly-rounded-divide-sqrt")
   foreach(o ${K_OPTIONS})
     if(o MATCHES "^-cl-")
       string(APPEND native " ${o}")
+    endif()
+  endforeach()
+  set(native_hpg "${native}")
+  foreach(o ${K_OPTIONS_HPG})
+    if(o MATCHES "^-cl-")
+      string(APPEND native_hpg " ${o}")
     endif()
   endforeach()
   if(ENGINE_PREBUILT_KERNELS)
@@ -130,7 +138,13 @@ function(engine_add_kernel_module name)
     endif()
   endif()
   list(JOIN K_OPTIONS " " opts)
+  list(JOIN K_OPTIONS_HPG " " opts_hpg)
   file(WRITE ${ENGINE_KERNEL_DIR}/${name}.options "${native}")
+  if(native_hpg STREQUAL native)
+    file(REMOVE ${ENGINE_KERNEL_DIR}/${name}.hpg.options)
+  else()
+    file(WRITE ${ENGINE_KERNEL_DIR}/${name}.hpg.options "${native_hpg}")
+  endif()
   foreach(family ${ENGINE_KERNEL_FAMILIES})
     set(spv_out ${ENGINE_KERNEL_DIR}/${_spv_ip_${family}})
     set(src_rel ${K_SOURCE})
@@ -138,6 +152,13 @@ function(engine_add_kernel_module name)
     if(family STREQUAL "hpg")
       if(K_SOURCE_HPG)
         set(src_rel ${K_SOURCE_HPG})
+      endif()
+      if(opts_hpg)
+        if(dev_opts)
+          string(APPEND dev_opts " ${opts_hpg}")
+        else()
+          set(dev_opts "${opts_hpg}")
+        endif()
       endif()
       if(dev_opts)
         string(APPEND dev_opts " -DENGINE_HPG")
@@ -165,10 +186,14 @@ function(engine_add_kernel_module name)
     endif()
     set(spv ${ENGINE_KERNEL_DIR}/${_spv_ip_${family}}/${name}.spv)
     set(out ${ENGINE_KERNEL_DIR}/${ip})
+    set(family_native "${native}")
+    if(family STREQUAL "hpg")
+      set(family_native "${native_hpg}")
+    endif()
     add_custom_command(
       OUTPUT ${out}/${name}.bin
       COMMAND ${ENGINE_OCLOC} compile -q -spirv_input -file ${spv} -device ${device}
-              -options "${native}"
+              -options "${family_native}"
               -out_dir ${out} -output ${name} -output_no_suffix
       DEPENDS ${spv}
       COMMENT "ocloc ${_spv_ip_${family}}/${name}.spv -> ${ip}/${name}.bin (${device})"
