@@ -6,6 +6,7 @@
 #include <string>
 
 #include "ggml.h"
+#include "models/qwen4exp/alchemist/moe_grf.h"
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/model.h"
 #include "models/shared/quant_ops.h"
@@ -68,9 +69,17 @@ using model_ops::blk;
 using model_ops::is_raw;
 using model_ops::lanes_for;
 using model_ops::moe_group_rows;
-using model_ops::moe_module;
 using model_ops::mv_module;
 using model_ops::write_down;
+
+// The 256-GRF expert modules carry a suffix (alchemist/moe_grf.h); nothing else differs from the shared name.
+inline std::string moe_module(uint32_t type, uint32_t W, bool down, bool alch) {
+  std::string s = model_ops::moe_module(type, W, down);
+  if (!s.empty() && alch) {
+    s = alchemist::moe_module_name(s);
+  }
+  return s;
+}
 
 }  // namespace detail
 

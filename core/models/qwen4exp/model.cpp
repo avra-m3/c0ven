@@ -1511,7 +1511,8 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     if (layer_split) L.split();
     if (Ly.cache) {
       const uint32_t A = moe_group_rows(W);
-      std::string gm = moe_module(Ly.gu_type, A, false), dm = moe_module(Ly.down_type, A, true);
+      const bool alch = alchemist_pref_on() && rt_->cards()[dev].is_hpg();
+      std::string gm = moe_module(Ly.gu_type, A, false, alch), dm = moe_module(Ly.down_type, A, true, alch);
       uint32_t rpw = gm.empty() ? 4 : MOE_WG_ROWS, lx = gm.empty() ? 64 : kSgSize * MOE_WG_ROWS / MOE_GU_ROWS(A);
       uint32_t gbpr = shape_.embd / quant_block_values(Ly.gu_type);
       uint32_t K = shape_.embd, xs = (uint32_t)a8_bytes(shape_.embd), per = shape_.used;
