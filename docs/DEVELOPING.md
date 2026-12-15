@@ -61,6 +61,10 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `row_cache_test` | 1 | the n-gram table's row cache: a row put is found byte for byte, a row in the same slot replaces it, ids past 2^32, and the rows 17 GiB holds at 90 B a row and an 8-byte tag; no card, no model |
 | `pref_test` | 1 | `ALCHEMIST_PREF_ON` parsing and its once-read cached value with the switch off; no card |
 | `pref_on_test` | 1 | `pref_test` with `ALCHEMIST_PREF_ON=1`, the switch on; no card |
+| `swap_cadence_test` | 1 | the swap cadence on made-up step times, and whether a round runs beside a prompt; no card |
+| `swap_cadence_on_test` | 1 | `swap_cadence_test` at the Alchemist gaps of 16 and 32 plans; no card |
+| `swap_tuning_test` | 1 | the Alchemist swap cadence's bounds and the swap pool's worker count, and the upstream values with the switch off; no card |
+| `swap_tuning_on_test` | 1 | `swap_tuning_test` with `ALCHEMIST_PREF_ON=1`; no card |
 | `ze_smoke_test` | 2 | a kernel runs on every card, and one card waits on another's event |
 | `matvec_test` | 3 | the weight products of every quantised type on random blocks, and of every type the file holds on its rows, against ggml's dequantisation, 1e-5 |
 | `moe_test` | 3 | the decode step's grouped expert products of `moe.cl` equal `matvec.cl`'s bit for bit, for every type `moe.cl` takes on random blocks and every one the file holds on its experts, and every group size |

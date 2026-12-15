@@ -507,6 +507,15 @@ fresh server processes, with the lowest and highest in brackets.
 | Time to the first token, doc-32k | 34.849 (34.826-34.902) s | [2026-11-12](#2026-11-12-arc-pro-b65) |
 | Greedy texts in six processes | one for each prompt: `text_hash` `0c12341c48f2` for doc-4k-qa and `bd7b09d205dc` for doc-32k in all six runs, 512 tokens each | [2026-11-12](#2026-11-12-arc-pro-b65) |
 
+### The Arc A770 pair
+
+Measured on two Intel Arc A770 cards with `ENGINE_NO_P2P=1`, a Release build, and [ADR-0016](../adr/0016-how-a-change-is-judged.md)'s
+deterministic switches. Each arm ran in fresh server processes, ABBA, six runs an arm.
+
+| Change | Value | Measured |
+| --- | --- | --- |
+| Swap rounds 16 plans apart, 32 at most, on one worker in place of 4/16 and three | decode 45.41 → 58.14 tokens/s, medians (40.98–48.15 → 53.00–61.96); `swap.round` 2.23 → 0.55 ms a step, 386 → 103 rounds | <a id="2026-12-11-alchemist-swap"></a>[2026-12-11](#2026-12-11-alchemist-swap) |
+
 ### Past the trained context
 
 The IQ3_S file with `--context 524288`, one slot, and the rotation scaled by YaRN. One request with `max_tokens` 64 on a
