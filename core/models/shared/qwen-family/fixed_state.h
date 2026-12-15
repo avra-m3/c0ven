@@ -2,7 +2,9 @@
 // synchronization with model steps and checks the slot before copying.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <cstring>
 
 namespace engine::qwen_family {
 
@@ -27,6 +29,13 @@ uint64_t fixed_state_bytes(const Cards &cards) {
 }
 
 template <class Cards>
+uint64_t max_fixed_state_region(const Cards &cards) {
+  uint64_t n = 0;
+  for (auto &card : cards) for_regions(*card, 0, [&](uint8_t *, uint64_t b) { n = std::max(n, b); });
+  return n;
+}
+
+template <class Cards>
 void read_fixed_state(const Cards &cards, uint32_t slot, uint8_t *dst) {
   for (auto &card : cards) {
     for_regions(*card, slot, [&](uint8_t *p, uint64_t b) {
@@ -45,6 +54,30 @@ void write_fixed_state(const Cards &cards, uint32_t slot, const uint8_t *src) {
       src += b;
     });
     card->up->synchronize();
+  }
+}
+
+template <class Cards>
+void read_fixed_state_staged(const Cards &cards, uint32_t slot, uint8_t *dst, uint8_t *bounce) {
+  for (auto &card : cards) {
+    for_regions(*card, slot, [&](uint8_t *p, uint64_t b) {
+      card->up->copy(bounce, p, b);
+      card->up->synchronize();
+      std::memcpy(dst, bounce, b);
+      dst += b;
+    });
+  }
+}
+
+template <class Cards>
+void write_fixed_state_staged(const Cards &cards, uint32_t slot, const uint8_t *src, uint8_t *bounce) {
+  for (auto &card : cards) {
+    for_regions(*card, slot, [&](uint8_t *p, uint64_t b) {
+      std::memcpy(bounce, src, b);
+      card->up->copy(p, bounce, b);
+      card->up->synchronize();
+      src += b;
+    });
   }
 }
 

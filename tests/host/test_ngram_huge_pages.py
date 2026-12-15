@@ -15,6 +15,7 @@ from engine.memory_plan import (
     GIB,
     NGRAM_CACHE_ROWS,
     MemoryPlan,
+    PlanError,
     PlanOptions,
     ngram_auto,
     ngram_fits,
@@ -157,12 +158,29 @@ def facts(**more: object) -> EngineFacts:
 
 def test_the_fit_report_says_where_the_table_went(tmp_path: Path):
     p = placed(options_for(a_host(tmp_path)))
-    rows = fit.info(fit.storage_rows(p, facts(ngram_cache_rows=p.ngram_cache_rows, ngram_huge_bytes=15 * GIB)))
+    budget = p.host_page_budget()
+    p = replace(
+        p,
+        options=replace(p.options, kv_hugetlb=budget.kv, checkpoint_hugetlb=budget.checkpoints),
+    )
+    rows = fit.info(
+        fit.storage_rows(
+            p,
+            facts(
+                ngram_cache_rows=p.ngram_cache_rows,
+                arena_huge_bytes=p.arena_hugetlb_claim,
+                ngram_huge_bytes=15 * GIB,
+            ),
+        )
+    )
     assert (
         rows["fit_ngram"]
         == "76us_a_4KiB_read/file,cache_164.3M_rows,15.00GiB_huge/file,cache_164.3M_rows,15.00GiB_huge"
     )
-    assert rows["fit_hugetlb"] == "36.00GiB/arena_21.00GiB,ngram_15.00GiB/ngram_15.00GiB"
+    assert (
+        rows["fit_hugetlb"] == "36.00GiB/arena_21.00GiB,ngram_15.00GiB,kv_0.00GiB,ckpt_0.00GiB/"
+        "arena_21.00GiB,ngram_15.00GiB,kv_0.00GiB,ckpt_0.00GiB"
+    )
     whole = placed(options_for(a_host(tmp_path / "b", free_pages=60)))
     assert fit.info(fit.storage_rows(whole, facts(ngram_in_ram=True, ngram_huge_bytes=27 * GIB)))["fit_ngram"] == (
         "76us_a_4KiB_read/RAM,27.00GiB_huge/RAM,27.00GiB_huge"
@@ -184,3 +202,146 @@ def test_the_plan_rows_name_both_claims(tmp_path: Path):
     assert rows["n-gram table or cache in reserved huge pages"].endswith("(15.00 GiB)")
     without = plan(MODEL, options_for(a_host(tmp_path / "b", available_gib=40), hugepages=False))
     assert "n-gram cache" not in dict(without.rows())
+
+
+def test_host_page_budget_strict_adr0070_order(tmp_path: Path):
+    """Arena and n-gram take priority over KV and checkpoints (ADR-0070); Flash-Next keeps its 14 GiB cache."""
+    # Pool 36 GiB: arena keeps 21 GiB, n-gram cache fills all remaining 15 GiB -> kv & checkpoints get 0.
+    p = placed(options_for(a_host(tmp_path, free_pages=36)))
+    budget = p.host_page_budget()
+    assert (budget.arena, budget.ngram, budget.kv, budget.checkpoints, budget.unassigned) == (
+        21 * GIB,
+        15 * GIB,
+        0,
+        0,
+        0,
+    )
+
+    # Pool 48 GiB with n-gram cache capped at 14 GiB -> 13 GiB remains for KV and checkpoints.
+    p48 = plan(MODEL, replace(options_for(a_host(tmp_path / "c", free_pages=48)), ngram_hugetlb=14 * GIB))
+    b48 = p48.host_page_budget()
+    assert b48.arena == 21 * GIB
+    assert b48.ngram == 14 * GIB
+    assert b48.kv > 0
+    assert b48.kv == -(-p48.streamed_kv_bytes // GIB) * GIB
+    assert b48.checkpoints > 0
+    assert b48.checkpoints == -(-p48.checkpoint_bytes // GIB) * GIB
+    assert b48.arena + b48.ngram + b48.kv + b48.checkpoints + b48.unassigned == 48 * GIB
+
+    # Partial fit refusal: leave enough huge pages for checkpoints (1 GiB), not enough for full KV (10 GiB).
+    ckpt_only = plan(
+        MODEL,
+        replace(
+            options_for(a_host(tmp_path / "d", free_pages=22)),
+            ngram_hugetlb=0,
+        ),
+    )
+    b_partial = ckpt_only.host_page_budget()
+    assert b_partial.kv == 0
+    assert b_partial.checkpoints == GIB
+    assert b_partial.unassigned == 0
+
+
+def test_kv_slab_packs_buffers_without_padding() -> None:
+    from engine.models.qwen4 import setup as qwen4_setup  # noqa: PLC0415
+
+    page = 2 << 20
+    opts = plan_options(cards=2, slots=1, context=32_768, kv_tokens=34_888, hugetlb_pool=64 * GIB, huge_page=page)
+    _, p = qwen4_setup.open_config(None, opts, draft=None)
+    assert p.host_page_budget().kv == 181 * page
+
+
+def test_host_page_budget_qwen4_deployed_saves_ordinary_ram(tmp_path: Path):
+    from engine.models.qwen4 import setup as qwen4_setup  # noqa: PLC0415
+
+    h = a_host(tmp_path, free_pages=35, available_gib=25)
+    opts = PlanOptions(
+        cards=2,
+        usable_vram=24 * GIB,
+        slots=4,
+        context=262_144,
+        kv_tokens=524_288,
+        checkpoints=4,
+        hugetlb_pool=h.huge_pages_free,
+        huge_page=h.huge_page_size or GIB,
+    )
+    _, base = qwen4_setup.open_config(None, opts, draft=None)
+    budget = base.host_page_budget()
+    assert budget.kv == 6 * GIB  # ~5.31 GiB rounded up to 1 GiB huge pages
+    assert budget.checkpoints == GIB  # ~0.39 GiB rounded up to 1 GiB huge pages
+    _, with_budget = qwen4_setup.open_config(
+        None,
+        replace(opts, kv_hugetlb=budget.kv, checkpoint_hugetlb=budget.checkpoints),
+        draft=None,
+    )
+    saved = base.host_bytes - with_budget.host_bytes
+    assert saved == with_budget.streamed_kv_bytes + with_budget.checkpoint_bytes
+    assert 5.5 * GIB < saved < 6.0 * GIB
+    # Verify payload-only subtraction: never subtract page-rounded padding from host_bytes.
+    assert with_budget.kv_reserved_bytes == with_budget.streamed_kv_bytes < budget.kv
+    assert with_budget.checkpoint_reserved_bytes == with_budget.checkpoint_bytes < budget.checkpoints
+    loaded = facts(kv_huge_bytes=with_budget.kv_reserved_bytes, checkpoint_huge_bytes=with_budget.checkpoint_bytes)
+    row = fit.info(fit.storage_rows(with_budget, loaded))["fit_hugetlb"]
+    assert row.endswith("kv_6.00GiB,ckpt_1.00GiB")
+
+
+def test_host_page_budget_2mib_rounding_and_validation(tmp_path: Path):
+    from engine.memory_plan import MIB  # noqa: PLC0415
+
+    h = a_host(tmp_path, free_pages=30 * 512, page_kib=2048, available_gib=40)
+    opts = options_for(h, slots=1, context=65_536, checkpoints=2, hugetlb_pool=30 * GIB, huge_page=2 * MIB)
+    p = plan(MODEL, opts)
+    b = p.host_page_budget()
+    target_kv = p.streamed_kv_bytes - p.draft_kv_bytes
+    assert b.kv == -(-target_kv // (2 * MIB)) * (2 * MIB)
+    assert b.checkpoints == -(-p.checkpoint_bytes // (2 * MIB)) * (2 * MIB)
+    assert b.kv % (2 * MIB) == 0
+    assert b.checkpoints % (2 * MIB) == 0
+
+    bad = replace(p, options=replace(p.options, ngram_hugetlb=p.hugetlb_left + GIB))
+    with pytest.raises(ValueError, match="ngram_hugetlb"):
+        bad.host_page_budget()
+
+
+def test_reused_slab_budgets_must_still_fit_the_payload_and_pool():
+    opts = plan_options(context=65_536, slots=1, checkpoints=4, huge_page=GIB, hugetlb_pool=64 * GIB)
+    base = plan(MODEL, opts)
+    placed = replace(opts, kv_hugetlb=GIB, checkpoint_hugetlb=GIB)
+    assert plan(MODEL, placed).kv_reserved_bytes > 0
+    with pytest.raises(PlanError, match="kv_hugetlb"):
+        plan(MODEL, replace(placed, kv_tokens=524_288))
+    with pytest.raises(PlanError, match="checkpoint_hugetlb"):
+        plan(MODEL, replace(placed, checkpoints=16))
+    with pytest.raises(PlanError, match="checkpoint_hugetlb"):
+        plan(MODEL, replace(placed, hugetlb_pool=base.arena_hugetlb_claim + GIB))
+    with pytest.raises(PlanError, match="kv_hugetlb"):
+        plan(MODEL, replace(placed, kv_hugetlb=GIB - 1))
+
+
+def test_resident_flash_next_kv_leaves_the_last_page_for_checkpoints():
+    o = plan_options(context=16_384, slots=1, checkpoints=4, huge_page=GIB)
+    claim = plan(MODEL, replace(o, hugetlb_pool=64 * GIB)).arena_hugetlb_claim
+    p = plan(MODEL, replace(o, hugetlb_pool=claim + GIB))
+    assert p.streamed_kv_bytes == p.draft_kv_bytes
+    assert p.host_page_budget().kv == 0
+    assert p.host_page_budget().checkpoints == GIB
+
+
+def test_grouped_flash_next_rounds_to_page_classes():
+    grouped = model_memory(from_tsv(), cards=3, widths=(2, 1))
+    p = plan(grouped, plan_options(cards=3, context=32_768, kv_tokens=32_769))
+    assert p.streamed_kv_bytes - p.draft_kv_bytes == 8194 * 4 * grouped.kv_cell_host
+
+
+def test_no_host_polling_leaves_kv_in_ordinary_ram():
+    o = plan_options(context=65_536, slots=1, checkpoints=4, huge_page=GIB)
+    claim = plan(MODEL, replace(o, hugetlb_pool=64 * GIB)).arena_hugetlb_claim
+    p = plan(MODEL, replace(o, hugetlb_pool=claim + GIB))
+    assert p.host_page_budget().kv == GIB
+    budget = p.host_page_budget(kv_staged=False)
+    assert budget.kv == 0
+    assert budget.checkpoints == GIB
+    placed = plan(MODEL, replace(p.options, checkpoint_hugetlb=budget.checkpoints))
+    assert placed.host_bytes == p.host_bytes - p.checkpoint_bytes
+    with pytest.raises(ValueError, match="host memory"):
+        plan(MODEL, replace(placed.options, ram_max=placed.host_bytes - 1))

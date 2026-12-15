@@ -710,3 +710,36 @@ def test_qwen4exp_setup_plans_for_up_to_eight_cards() -> None:
     assert mp4.cards == 4
     assert config4.max_cards == 4
     assert mp4.experts_cached >= mp.experts_cached
+
+
+def test_hugetlb_fallback_past_host_limit_fails_serve() -> None:
+    from engine.api.interface import EngineFacts  # noqa: PLC0415
+    from engine.models.qwen4 import setup as q4_setup  # noqa: PLC0415
+    from engine.process import serve  # noqa: PLC0415
+
+    gib = 2**30
+    opts = plan_options(
+        slots=2, context=262_144, checkpoints=4, hugetlb_pool=32 * gib, huge_page=gib, host_memory=20 * gib
+    )
+    cfg, mp = q4_setup.open_config(None, replace(opts, kv_hugetlb=6 * gib, checkpoint_hugetlb=gib))
+    assert cfg.hugetlb_arena
+    assert cfg.huge_fallback_bytes == 20 * gib - mp.host_bytes
+    engine = MockEngine()
+
+    def reject_fallback(facts: EngineFacts) -> str | None:
+        assert facts.kv_huge_bytes == 0
+        return "huge-page fallback pushed ordinary host memory over the limit"
+
+    out = io.StringIO()
+    status = serve(
+        engine,
+        cfg,
+        rule=every_16k,
+        options=SchedulerOptions(),
+        stdin=io.StringIO("QUIT\n"),
+        stdout=out,
+        check_loaded=reject_fallback,
+    )
+    assert status == 1
+    assert out.getvalue().startswith("ERR - huge-page fallback")
+    assert len(mp.rows()) > 0

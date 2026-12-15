@@ -420,16 +420,12 @@ REQD_SG __kernel void gdn_commit(__global const float *u, uint nch, __global con
 }
 // Sparse attention (section 3). Local query head lh reads KV head lh / (nq / nkv).
 
-// Q rows hold nq heads of 512: query (256) then gate (256). K and V rows hold nkv heads of 256. Work-groups
-// [0, nq) norm and rotate the queries in place; [nq, nq + nkv) norm and rotate the keys and store keys and values in
-// the 8-bit cache at the row's position (3.2, 3.3, 3.7), in the page the table pt gives it (layout.h).
-// Groups (nq + nkv, width), 256.
-__kernel void attn_prep(__global float *Q, __global const float *K, __global const float *V, __global const float *qn,
-                        __global const float *kn, uint nq, uint nkv, __global uchar *kc, __global uchar *vc,
-                        __global const uint *pt, uint npp, __global const StepPlan *plan,
-                        __global const SlotRope *sr, __global uchar *kh, __global uchar *vh,
-                        __global const uint *where, float fs, uint yl, uint yh) {
-  __local float x[Q_ATT_D], y[Q_ATT_D], red[64];
+static inline void attn_prep_impl(__global float *Q, __global const float *K, __global const float *V,
+                                  __global const float *qn, __global const float *kn, uint nq, uint nkv,
+                                  __global uchar *kc, __global uchar *vc, __global const uint *pt, uint npp,
+                                  __global const StepPlan *plan, __global const SlotRope *sr, __global uchar *kh,
+                                  __global uchar *vh, __global const uint *where, float fs, uint yl, uint yh,
+                                  bool staged, __local float *x, __local float *y, __local float *red) {
   uint g = get_group_id(0), r = get_group_id(1), d = get_local_id(0);
   ROW_OR_RETURN(r)
   uint pos = plan->rows[r].pos;
@@ -446,12 +442,12 @@ __kernel void attn_prep(__global float *Q, __global const float *K, __global con
   }
   uint c = g - nq;
   const uint page = kv_page(pt, npp, plan->rows[r].slot, pos);
-  ulong cell = (kv_cell(page, pos) * nkv + c) * KV_HEAD_BYTES;
-  // Streamed (kh given): the host copy holds every page, and the resident copy is kept the same where the page has
-  // one (kvs_claim).
+  ulong cell = staged ? ((ulong)r * nkv + c) * KV_HEAD_BYTES : (kv_cell(page, pos) * nkv + c) * KV_HEAD_BYTES;
+  // Streamed (kh given): the host copy holds every page (or staging when staged), and the resident copy is kept the
+  // same where the page has one (kvs_claim).
   const uint rs = kh ? where[page] : KV_NO_PAGE;
   ulong rcell = rs != KV_NO_PAGE ? (kv_cell(rs, pos) * nkv + c) * KV_HEAD_BYTES : 0;
-  __global uchar *k1 = (kh ? kh : kc) + cell, *v1 = (kh ? vh : vc) + cell;
+  __global uchar *k1 = (kh ? kh : kc) + cell, *v1 = (vh ? vh : vc) + cell;
   y[d] = rv;
   barrier(CLK_LOCAL_MEM_FENCE);
   if (d < Q_ATT_D / 32) {
@@ -465,6 +461,29 @@ __kernel void attn_prep(__global float *Q, __global const float *K, __global con
     q8_0_store(y + 32 * d, v1 + d * Q8_BLOCK);
     if (rs != KV_NO_PAGE) q8_0_store(y + 32 * d, vc + rcell + d * Q8_BLOCK);
   }
+}
+
+// Q rows hold nq heads of 512: query (256) then gate (256). K and V rows hold nkv heads of 256. Work-groups
+// [0, nq) norm and rotate the queries in place; [nq, nq + nkv) norm and rotate the keys and store keys and values in
+// the 8-bit cache at the row's position (3.2, 3.3, 3.7), in the page the table pt gives it (layout.h).
+// Groups (nq + nkv, width), 256.
+__kernel void attn_prep(__global float *Q, __global const float *K, __global const float *V, __global const float *qn,
+                        __global const float *kn, uint nq, uint nkv, __global uchar *kc, __global uchar *vc,
+                        __global const uint *pt, uint npp, __global const StepPlan *plan,
+                        __global const SlotRope *sr, __global uchar *kh, __global uchar *vh,
+                        __global const uint *where, float fs, uint yl, uint yh) {
+  __local float x[Q_ATT_D], y[Q_ATT_D], red[64];
+  attn_prep_impl(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, plan, sr, kh, vh, where, fs, yl, yh, false, x, y, red);
+}
+
+// Staged KV streaming variant of attn_prep: writes the step's Q8_0 K and V rows into compact pinned staging buffers kh, vh.
+__kernel void attn_prep_staged(__global float *Q, __global const float *K, __global const float *V,
+                               __global const float *qn, __global const float *kn, uint nq, uint nkv,
+                               __global uchar *kc, __global uchar *vc, __global const uint *pt, uint npp,
+                               __global const StepPlan *plan, __global const SlotRope *sr, __global uchar *kh,
+                               __global uchar *vh, __global const uint *where, float fs, uint yl, uint yh) {
+  __local float x[Q_ATT_D], y[Q_ATT_D], red[64];
+  attn_prep_impl(Q, K, V, qn, kn, nq, nkv, kc, vc, pt, npp, plan, sr, kh, vh, where, fs, yl, yh, true, x, y, red);
 }
 
 // The indexer's keys are split by position between the cards (docs/DESIGN.md, section 4): block b belongs to card
@@ -1107,13 +1126,13 @@ __kernel void mtp_cells(__global const uint *first, __global const StepPlan *pla
 // slot's pages are claimed through its position): by CLOCK, a slot read this step is never taken, one read the
 // step before gets a second chance, any other is taken. The missed pages' (page, slot) pairs go to miss;
 // kvs_gather copies them in. One work-group of 1024.
-REQD_SG __kernel void kvs_claim(__global const uint *pt, uint npp, uint npages, __global const uint *cells_all,
-                                __global const uint *ncells, __global const StepPlan *plan, __global uint *where,
-                                __global uint *spage, __global uint *ref, __global uint *mark, __global uint *kst,
-                                uint ahead, __global uint *miss, uint maxmiss) {
-  __local uint nm;
+static inline void kvs_claim_core(__global const uint *pt, uint npp, uint npages, __global const uint *cells_all,
+                                  __global const uint *ncells, __global const StepPlan *plan, __global uint *where,
+                                  __global uint *spage, __global uint *ref, __global uint *mark, __global uint *kst,
+                                  uint ahead, __global uint *miss, uint maxmiss, __local uint *nm,
+                                  __global uint *req) {
   const uint lid = get_local_id(0), W = get_local_size(0), epoch = kst[1] + 1, R = kst[4];
-  if (lid == 0) nm = 0;
+  if (lid == 0) *nm = 0;
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint r = 0; r < plan->nrows; r++) {
     const uint n = ncells[r], slot = plan->rows[r].slot, pos0 = plan->rows[r].pos;
@@ -1136,13 +1155,13 @@ REQD_SG __kernel void kvs_claim(__global const uint *pt, uint npp, uint npages, 
         ref[s] = epoch;
         continue;
       }
-      const uint k = atomic_inc(&nm);
+      const uint k = atomic_inc(nm);
       if (k < maxmiss) miss[2 * k] = p;
     }
   }
   barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
   if (lid != 0) return;
-  const uint n = min(nm, maxmiss);
+  const uint n = min(*nm, maxmiss);
   uint hand = kst[0] < R ? kst[0] : 0;
   for (uint k = 0; k < n; k++) {
     const uint p = miss[2 * k];
@@ -1158,11 +1177,42 @@ REQD_SG __kernel void kvs_claim(__global const uint *pt, uint npp, uint npages, 
     where[p] = hand;
     ref[hand] = epoch;
     miss[2 * k + 1] = hand;
+    if (req) req[2 + k] = p;
     hand = hand + 1 < R ? hand + 1 : 0;
   }
   kst[0] = hand;
   kst[1] = epoch;
   kst[2] = n;
+  if (req) {
+    req[1] = n;
+    svm_release_fence();
+    svm_store_release_u32(req, plan->step);
+  }
+}
+
+REQD_SG __kernel void kvs_claim(__global const uint *pt, uint npp, uint npages, __global const uint *cells_all,
+                                __global const uint *ncells, __global const StepPlan *plan, __global uint *where,
+                                __global uint *spage, __global uint *ref, __global uint *mark, __global uint *kst,
+                                uint ahead, __global uint *miss, uint maxmiss) {
+  __local uint nm;
+  kvs_claim_core(pt, npp, npages, cells_all, ncells, plan, where, spage, ref, mark, kst, ahead, miss, maxmiss, &nm, 0);
+}
+
+// Staged KV streaming variant: publishes the missed page ids and signals the host doorbell `req` (`[seq, nmiss, pages...]`).
+REQD_SG __kernel void kvs_claim_staged(__global const uint *pt, uint npp, uint npages, __global const uint *cells_all,
+                                       __global const uint *ncells, __global const StepPlan *plan,
+                                       __global uint *where, __global uint *spage, __global uint *ref,
+                                       __global uint *mark, __global uint *kst, uint ahead, __global uint *miss,
+                                       uint maxmiss, __global uint *req) {
+  __local uint nm;
+  kvs_claim_core(pt, npp, npages, cells_all, ncells, plan, where, spage, ref, mark, kst, ahead, miss, maxmiss, &nm, req);
+}
+
+// One-work-item doorbell wait until the CPU has populated kvs_stage_ with kst[2] missed pages.
+__kernel void kvs_wait_staged(__global const uint *kst, uint maxmiss, __global const uint *ans,
+                              __global const StepPlan *plan, __global uint *stuck) {
+  if (min(kst[2], maxmiss) == 0) return;
+  if (!svm_wait_flag(ans, plan->step, 1u << 30)) *stuck = 1;
 }
 
 // The ring's size set to R: the slots from R up give up their pages, and the hand comes back inside. Between steps.
@@ -1197,19 +1247,33 @@ __kernel void kvs_drop(__global const uint *pt, uint npp, uint npages, uint slot
   }
 }
 
-// The missed pages' K and V from the host copies into their resident slots. Groups (any), 64; group g copies misses
-// g, g + groups, ...
-__kernel void kvs_gather(__global const uchar *kh, __global const uchar *vh, __global uchar *kc, __global uchar *vc,
-                         uint nkv, __global const uint *kst, __global const uint *miss, uint maxmiss) {
+static inline void kvs_gather_core(__global const uchar *kh, __global const uchar *vh, __global uchar *kc,
+                                   __global uchar *vc, uint nkv, __global const uint *kst,
+                                   __global const uint *miss, uint maxmiss, bool staged) {
   const uint lid = get_local_id(0), W = get_local_size(0), n = min(kst[2], maxmiss);
   const ulong words = (ulong)KV_PAGE_CELLS * nkv * KV_HEAD_BYTES / 16;
   for (uint k = get_group_id(0); k < n; k += get_num_groups(0)) {
-    const ulong p = miss[2 * k], s = miss[2 * k + 1];
-    __global const uint4 *sk = (__global const uint4 *)kh + p * words, *sv = (__global const uint4 *)vh + p * words;
+    const ulong src = staged ? k : miss[2 * k], s = miss[2 * k + 1];
+    __global const uint4 *sk = (__global const uint4 *)kh + src * words;
+    __global const uint4 *sv = (__global const uint4 *)vh + src * words;
     __global uint4 *dk = (__global uint4 *)kc + s * words, *dv = (__global uint4 *)vc + s * words;
     for (ulong i = lid; i < words; i += W) {
       dk[i] = sk[i];
       dv[i] = sv[i];
     }
   }
+}
+
+// The missed pages' K and V from the host copies into their resident slots. Groups (any), 64; group g copies misses
+// g, g + groups, ...
+__kernel void kvs_gather(__global const uchar *kh, __global const uchar *vh, __global uchar *kc, __global uchar *vc,
+                         uint nkv, __global const uint *kst, __global const uint *miss, uint maxmiss) {
+  kvs_gather_core(kh, vh, kc, vc, nkv, kst, miss, maxmiss, false);
+}
+
+// Staged KV streaming variant: copies compact missed pages 0 .. n - 1 from pinned host staging buffers kh, vh.
+__kernel void kvs_gather_staged(__global const uchar *kh, __global const uchar *vh, __global uchar *kc,
+                                __global uchar *vc, uint nkv, __global const uint *kst, __global const uint *miss,
+                                uint maxmiss) {
+  kvs_gather_core(kh, vh, kc, vc, nkv, kst, miss, maxmiss, true);
 }

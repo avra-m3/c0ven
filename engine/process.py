@@ -40,6 +40,7 @@ from engine.memory_plan import (
     MemoryPlan,
     PlanError,
     PlanOptions,
+    host_limit,
     ngram_auto,
     read_working,
     working_file,
@@ -250,9 +251,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--hugepages",
         action="store_true",
-        help="the expert arena in the host's reserved huge pages (vm.nr_hugepages), which the kernel never moves, so"
-        " no page move stops a card; what they cannot hold goes in ordinary memory. With --ngram-ram auto, the"
-        " n-gram table or its row cache takes the pages the arena leaves at its largest",
+        help="use the host's reserved huge pages (vm.nr_hugepages) in order: expert arena, n-gram table or cache, "
+        "streamed KV copies, and checkpoints; what does not fit stays in ordinary host memory",
     )
     p.add_argument(
         "--card-memory",
@@ -370,6 +370,7 @@ def serve(
     cost_file: Path | None = None,
     swap_watch: SwapWatch | None = None,
     disk: Callable[[EngineFacts], DiskTier] | None = None,
+    check_loaded: Callable[[EngineFacts], str | None] | None = None,
 ) -> int:
     """`disk` makes the disk tier for the loaded engine; it outlives each sleep's scheduler."""
     swap_watch = swap_watch or SwapWatch()
@@ -379,11 +380,13 @@ def serve(
     writer.start()
 
     def loaded(facts: EngineFacts, load: Load) -> str | None:
-        """INFO and READY for a load; or, past the swap-out limit, the reason to fail."""
+        """INFO and READY for a load; or, past the swap-out or fallback limit, the reason to fail."""
         measured = load.facts()
         pages = int(measured.get("pswpout", "0"))
         if swapout_limit_mib is not None and pages * 4096 > swapout_limit_mib * 2**20:
             return f"the host swapped out {pages * 4096 / 2**20:.0f} MiB while loading, over {swapout_limit_mib:g}"
+        if check_loaded is not None and (reason := check_loaded(facts)) is not None:
+            return reason
         rows, notes = fit_report(facts) if fit_report is not None else ([], [])
         if rows:
             fit.write(rows, notes)
@@ -628,22 +631,43 @@ def main(argv: list[str] | None = None) -> int:
         cost = working.with_name(f"cost-{working.name.removeprefix('working-')}")
         if (kept := read_working(working)) is not None:
             options = dataclasses.replace(options, working_per_card=kept)
+    mem_total = the_host.mem_total if the_host is not None else None
     try:
-        config, plan = model.open_config(
-            args.model if native else None, options, args.deterministic, draft, args.table_cache, **workers
-        )
-        mem_total = the_host.mem_total if the_host is not None else None
-        in_ram, ngram_huge = ngram_placement(args.ngram_ram, plan, mem_total) if native else (False, 0)
-        if in_ram or ngram_huge:
-            options = dataclasses.replace(options, ngram_in_ram=in_ram, ngram_hugetlb=ngram_huge)
+        if native and options.hugetlb_pool:
+            probe_opts = dataclasses.replace(options, host_memory=None, ram_max=None)
+            _, probe_plan = model.open_config(
+                args.model, probe_opts, args.deterministic, draft, args.table_cache, **workers
+            )
+            probe_plan = dataclasses.replace(probe_plan, options=options)
+            in_ram, ngram_huge = ngram_placement(args.ngram_ram, probe_plan, mem_total)
+            budget = dataclasses.replace(
+                probe_plan,
+                options=dataclasses.replace(options, ngram_in_ram=in_ram, ngram_hugetlb=ngram_huge),
+            ).host_page_budget(kv_staged=all(c.host_flag_polling for c in used[: probe_plan.cards]))
+            options = dataclasses.replace(
+                options,
+                ngram_in_ram=in_ram,
+                ngram_hugetlb=ngram_huge,
+                kv_hugetlb=budget.kv,
+                checkpoint_hugetlb=budget.checkpoints,
+            )
             config, plan = model.open_config(
                 args.model, options, args.deterministic, draft, args.table_cache, **workers
             )
+        else:
+            config, plan = model.open_config(
+                args.model if native else None, options, args.deterministic, draft, args.table_cache, **workers
+            )
+            in_ram, ngram_huge = ngram_placement(args.ngram_ram, plan, mem_total) if native else (False, 0)
+            if in_ram or ngram_huge:
+                options = dataclasses.replace(options, ngram_in_ram=in_ram, ngram_hugetlb=ngram_huge)
+                config, plan = model.open_config(
+                    args.model, options, args.deterministic, draft, args.table_cache, **workers
+                )
     except PlanError as exc:
         print(protocol.Error(None, f"memory plan: {exc}").encode(), flush=True)
         return 1
     if options.hugetlb_pool is not None:
-        config = dataclasses.replace(config, hugetlb_arena=True)
         if (short := plan.arena_bytes - plan.arena_reserved_bytes) > 0:
             log.warning(
                 "--hugepages: the reserved huge pages hold %.1f of the arena's %.1f GiB; the other %.1f GiB is in"
@@ -659,6 +683,41 @@ def main(argv: list[str] | None = None) -> int:
                 "table" if options.ngram_in_ram else f"cache, {plan.ngram_cache_rows:,} rows",
                 plan.arena_hugetlb_claim / GIB,
             )
+        if options.kv_hugetlb:
+            log.info(
+                "--hugepages: %.2f GiB of reserved huge pages budgeted for streamed KV (%.2f GiB payload)",
+                options.kv_hugetlb / GIB,
+                plan.kv_reserved_bytes / GIB,
+            )
+        if options.checkpoint_hugetlb:
+            log.info(
+                "--hugepages: %.2f GiB of reserved huge pages budgeted for checkpoints (%.2f GiB payload)",
+                options.checkpoint_hugetlb / GIB,
+                plan.checkpoint_reserved_bytes / GIB,
+            )
+
+    def check_hugetlb_fallback(facts: EngineFacts) -> str | None:
+        fell_back = 0
+        if config.kv_hugetlb > 0 and facts.kv_huge_bytes == 0:
+            log.warning(
+                "--hugepages: streamed KV fell back from reserved huge pages to ordinary pinned host memory (%.2f GiB)",
+                plan.kv_reserved_bytes / GIB,
+            )
+            fell_back += plan.kv_reserved_bytes
+        if config.checkpoint_hugetlb > 0 and facts.checkpoint_huge_bytes == 0:
+            log.warning(
+                "--hugepages: checkpoints fell back from reserved huge pages to ordinary pinned host memory (%.2f GiB)",
+                plan.checkpoint_reserved_bytes / GIB,
+            )
+            fell_back += plan.checkpoint_reserved_bytes
+        limit = host_limit(plan.options)
+        if fell_back > 0 and limit is not None and plan.host_bytes + fell_back > limit:
+            return (
+                f"huge-page fallback pushed ordinary host memory to {(plan.host_bytes + fell_back) / GIB:.1f} GiB, "
+                f"over the {limit / GIB:.1f} GiB limit"
+            )
+        return None
+
     if reserve := card_reserve([c.memory for c in used], args.card_memory):
         config = dataclasses.replace(config, reserve_bytes=reserve)
     if vision is not None:
@@ -692,6 +751,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.kv_disk is not None
             else None
         ),
+        check_loaded=check_hugetlb_fallback if native else None,
     )
     # A stuck queue makes the driver's teardown at a normal exit wait forever, so the process skips it. serve has
     # flushed the protocol's lines by now. Otherwise the process exits normally: the teardown stops the driver's loop on
@@ -764,6 +824,6 @@ def report(
     notes = (
         fit.card_notes(plan, comparable, working_core)
         + fit.notes(the_host, bool(os.environ.get("ENGINE_UNLOCKED_ARENA")))
-        + fit.storage_notes(facts)
+        + fit.storage_notes(facts, plan)
     )
     return rows, notes

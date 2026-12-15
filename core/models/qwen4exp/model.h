@@ -31,6 +31,7 @@
 #include "models/shared/qwen-family/ngram.h"
 #include "quant.h"
 #include "step.h"
+#include "util/host_pool.h"
 #include "util/parallel.h"
 #include "ze/library.h"
 #include "ze/ze.h"
@@ -163,6 +164,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void load_slot(uint32_t slot, const uint8_t *src) override;
   void *alloc_pinned(size_t bytes) override;
   void free_pinned(void *p) override;
+  void alloc_checkpoints(uint32_t count, uint64_t slot_bytes, std::vector<uint8_t *> &out) override;
+  void free_checkpoints(std::vector<uint8_t *> &ptrs) override;
 
   // wake loads the cards as the constructor did, with the experts cached at the sleep.
   void sleep() override;
@@ -275,7 +278,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void fetch_experts(uint32_t c, const std::vector<std::vector<uint32_t>> &order, bool rare);
   // A short chunk's uncached experts that kCpuRows rows or fewer picked, on one card: each layer's, on this thread and
   // the workers, as the chunk reads back the layer's inputs.
-  void rare_experts();
+  void rare_experts(uint32_t &layer);
   ze::List &prompt_list(Card &card, uint32_t T, uint32_t runs);
   uint32_t pev(uint32_t kind, uint32_t layer, uint32_t c) const;
   Mat mat(Card &card, const GgufTensor &t, const std::vector<std::pair<uint64_t, uint64_t>> &rows,
@@ -352,7 +355,10 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void release_expert(uint32_t l, uint32_t e);               // its pages of the file back to the host
   uint8_t *spare_piece(uint64_t need);
   uint8_t *arena_piece(uint64_t need);
-  void *hugetlb_piece();
+  void init_kv_host(bool first);
+  void flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t n);
+  uint32_t pev_base() const;
+  uint32_t pev_kv_tile(bool done, uint32_t attn, uint32_t run, uint32_t tile, uint32_t c) const;
   double measure_host_read();
   unsigned loader_threads();
   double measure_copy(uint32_t card);
@@ -379,6 +385,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   ImageShape image_shape_;
   Shape shape_;  // the file's sizes; those still fixed at build time equal it once the constructor has checked them
   std::string layer_module_, prompt_module_;  // the kernels built for shape_.experts
+  std::unique_ptr<HostPool> host_pool_;
   std::unique_ptr<ze::Runtime> rt_;
   std::unique_ptr<ze::Library> lib_;
   std::unique_ptr<ze::EventPool> events_;
@@ -406,6 +413,26 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
                            // card, at most; 0: every page resident
   uint16_t *xg_host_ = nullptr;  // the inputs of what the CPU computes in a short chunk; kept across sleeps
   std::vector<uint8_t *> kv_host_;  // the host copies of K and V, [card][attention layer][K, V]; kept across sleeps
+  std::vector<uint32_t> ptab_host_; // host mirror of card->ptab, [slot][pages_per_slot()]
+  uint8_t *ckpt_bounce_ = nullptr;   // pinned bounce buffer for staged huge-page checkpoints (state.cpp)
+  uint64_t ckpt_bounce_bytes_ = 0;
+  bool kv_staged_ = false;
+  static constexpr uint32_t kKvTileTokens = 16384;
+  uint32_t kv_tiles_ = 0;
+  uint32_t kvs_req_stride_ = 0;
+  std::vector<std::vector<uint8_t *>> dec_kv_out_k_;
+  std::vector<std::vector<uint8_t *>> dec_kv_out_v_;
+  std::vector<uint32_t *> kvs_req_;
+  std::vector<uint32_t *> kvs_ans_;
+  std::vector<uint8_t *> kvs_stage_k_;
+  std::vector<uint8_t *> kvs_stage_v_;
+  std::vector<std::array<uint8_t *, 2>> p_kv_flush_host_;
+  std::vector<std::array<uint8_t *, 2>> p_kv_tile_k_;
+  std::vector<std::array<uint8_t *, 2>> p_kv_tile_v_;
+  std::vector<uint32_t *> p_short_cells_;
+  std::vector<uint32_t *> p_short_ncells_;
+  std::vector<uint8_t *> p_short_k_;
+  std::vector<uint8_t *> p_short_v_;
   std::vector<uint32_t> kvs_to_;    // [slot] the position its pages are claimed through (kvs_claim), 0: not settled
   uint32_t ring_level_ = 0;         // the ring's size on the cards (kst[4])
   uint32_t nslots_cached_ = 0;
@@ -524,7 +551,6 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   uint64_t huge_pieces_ = 0;
   uint64_t thp_pieces_ = 0;    // the pieces not from reserved huge pages, which huge_pieces_ counts
   bool thp_settled_ = false;   // huge_pieces_ is set
-  bool hugetlb_short_ = false;  // the reserved huge pages ran out, and the log said so
   int arena_lock_errno_ = 0;            // why mlock2 failed for a piece; 0: every piece is locked
   uint32_t tmax_ = 0;
   uint32_t last_width_ = 1;  // the width of the last decode step

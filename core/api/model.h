@@ -57,6 +57,10 @@ struct Options {
   // Bytes of the host's reserved huge pages for the n-gram table: with ngram_in_ram its first part, without it the row
   // cache (models/shared/qwen-family/ngram.h). A multiple of the huge page size; 0: none.
   uint64_t ngram_huge_bytes = 0;
+  // Bytes of the host's reserved huge pages allowed for streamed target KV and slot checkpoints; 0: none.
+  uint64_t kv_huge_bytes = 0;
+  uint64_t checkpoint_huge_bytes = 0;
+  uint64_t huge_fallback_bytes = UINT64_MAX;  // ordinary memory available if KV or checkpoint mappings fail
   // A profile to choose the cached experts by (tools/route_profile.cpp); empty: the first experts of each layer;
   // none: the model's own.
   std::optional<std::string> routing_profile;
@@ -95,6 +99,10 @@ struct LoadInfo {
   double ngram_read_us = 0;          // one 4 KiB row read from the file, when the table is not in RAM
   uint64_t ngram_cache_rows = 0;     // rows the n-gram cache holds
   uint64_t ngram_huge_bytes = 0;     // the n-gram table's or its cache's bytes in reserved huge pages
+  uint64_t arena_huge_bytes = 0;         // reserved huge page bytes mapped for the arena
+  uint64_t kv_huge_bytes = 0;            // payload bytes of streamed target KV in reserved huge pages
+  uint64_t checkpoint_huge_bytes = 0;    // payload bytes of checkpoints in reserved huge pages
+  uint64_t huge_pages_mapped_bytes = 0;  // total reserved huge page bytes mapped across the host pool
   double copy_bytes_per_s[kMaxCards]{};  // each card's copy engine reading pinned host memory
 };
 
@@ -232,6 +240,17 @@ class Model {
   virtual void load_slot(uint32_t slot, const uint8_t *src) = 0;
   virtual void *alloc_pinned(size_t bytes) = 0;
   virtual void free_pinned(void *p) = 0;
+  // Allocates or frees `count` checkpoint buffers of `slot_bytes` together, allowing models to back them from a
+  // shared host pool instead of per-slot driver host allocations.
+  virtual void alloc_checkpoints(uint32_t count, uint64_t slot_bytes, std::vector<uint8_t *> &out) {
+    out.assign(count, nullptr);
+    for (uint32_t i = 0; i < count; i++) out[i] = static_cast<uint8_t *>(alloc_pinned(slot_bytes));
+  }
+  virtual void free_checkpoints(std::vector<uint8_t *> &ptrs) {
+    for (uint8_t *p : ptrs)
+      if (p) free_pinned(p);
+    ptrs.clear();
+  }
 
   // Sleep (ADR-0032): sleep frees all the model holds on the cards and keeps the runtime, kernels, host buffers and
   // arena. wake loads the cards again, and throws, leaving the model asleep, when they no longer fit. Slots are empty

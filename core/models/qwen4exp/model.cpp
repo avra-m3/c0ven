@@ -229,8 +229,10 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   pool_ = std::make_unique<Pool>(opt_.cpu_threads > 1 ? opt_.cpu_threads - 1 : 0, true);
   cpu_ = std::make_unique<CpuExperts>(*pool_);
   info_.loader_threads = loader_threads();
+  host_pool_ = std::make_unique<HostPool>();
   ngram_ = std::make_unique<qwen_family::Ngram>(gguf_, 1u << 20, 128, opt_.ngram_in_ram, info_.loader_threads,
-                                   opt_.ngram_huge_bytes);
+                                   opt_.ngram_huge_bytes, host_pool_.get());
+  kv_tiles_ = opt_.max_ctx ? (opt_.max_ctx + kKvTileTokens - 1) / kKvTileTokens : 0;
   info_.ngram_in_ram = ngram_->in_ram();
   info_.ngram_cache_rows = ngram_->cache_rows();
   info_.ngram_huge_bytes = ngram_->huge_bytes();
@@ -323,6 +325,136 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+void Model::init_kv_host(bool first) {
+  if (!kv_res_) return;
+  const size_t slots_h = (size_t)page_classes_ * shape_.attn_layers() * 2;
+  if (first) {
+    kv_host_.assign(slots_h, nullptr);
+    HostSlab *slab = nullptr;
+    uint64_t total_kv_bytes = 0;
+    for (const auto &card : cards_) {
+      const uint64_t row_bytes = (uint64_t)card->nkv * shape_.kv_head_bytes();
+      const uint64_t layer_bytes = (uint64_t)kv_pages_ * KV_PAGE_CELLS * row_bytes;
+      for (uint32_t l = card->l0; l < card->l1; l++)
+        if (card->layers[l].attn) total_kv_bytes += 2 * layer_bytes;
+    }
+    if (opt_.kv_huge_bytes > 0) {
+      if (!host_poll_) {
+        std::fprintf(stderr,
+                     "engine: kv: staged huge-page KV requires host polling; using ordinary pinned host memory\n");
+      } else {
+        slab = host_pool_->alloc_slab(HostPoolTag::kv, total_kv_bytes, opt_.kv_huge_bytes);
+        if (!slab)
+          std::fprintf(stderr,
+                       "engine: kv: no reserved huge pages for %.2f GiB KV pool; using ordinary pinned host memory\n",
+                       total_kv_bytes / 1073741824.0);
+      }
+    }
+    if (!slab && opt_.kv_huge_bytes) host_pool_->check_fallback(HostPoolTag::kv, total_kv_bytes, opt_.huge_fallback_bytes);
+    if (slab) {
+      kv_staged_ = true;
+      for (const auto &card : cards_) {
+        const uint64_t layer_bytes = (uint64_t)kv_pages_ * KV_PAGE_CELLS * card->nkv * shape_.kv_head_bytes();
+        for (uint32_t l = card->l0; l < card->l1; l++) {
+          const Layer &L = card->layers[l];
+          if (!L.attn) continue;
+          const size_t h = ((size_t)card->c * shape_.attn_layers() + L.idx) * 2;
+          // Only the CPU reads this slab. Each KV page spans whole cache lines; the plan allows no padding.
+          kv_host_[h] = slab->carve(layer_bytes, 64);
+          kv_host_[h + 1] = slab->carve(layer_bytes, 64);
+        }
+      }
+      kvs_req_stride_ = ((2 + kvs_max_miss(shape_) + 15) / 16) * 16;
+      dec_kv_out_k_.resize(ncards_);
+      dec_kv_out_v_.resize(ncards_);
+      kvs_req_.assign(ncards_, nullptr);
+      kvs_ans_.assign(ncards_, nullptr);
+      kvs_stage_k_.assign(ncards_, nullptr);
+      kvs_stage_v_.assign(ncards_, nullptr);
+      p_kv_flush_host_.resize(ncards_);
+      p_kv_tile_k_.resize(ncards_);
+      p_kv_tile_v_.resize(ncards_);
+      p_short_cells_.assign(ncards_, nullptr);
+      p_short_ncells_.assign(ncards_, nullptr);
+      p_short_k_.assign(ncards_, nullptr);
+      p_short_v_.assign(ncards_, nullptr);
+      const size_t short_rows = (size_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN;
+      for (uint32_t d = 0; d < ncards_; d++) {
+        const Card &card = *cards_[d];
+        const uint64_t row_bytes = (uint64_t)card.nkv * shape_.kv_head_bytes();
+        const uint64_t page_bytes = KV_PAGE_CELLS * row_bytes;
+        dec_kv_out_k_[d].assign(shape_.attn_layers(), nullptr);
+        dec_kv_out_v_[d].assign(shape_.attn_layers(), nullptr);
+        for (uint32_t l = card.l0; l < card.l1; l++) {
+          const Layer &L = card.layers[l];
+          if (!L.attn) continue;
+          dec_kv_out_k_[d][L.idx] = static_cast<uint8_t *>(rt_->alloc_host((size_t)STEP_MAX_ROWS * row_bytes));
+          dec_kv_out_v_[d][L.idx] = static_cast<uint8_t *>(rt_->alloc_host((size_t)STEP_MAX_ROWS * row_bytes));
+        }
+        const size_t req_bytes = (size_t)shape_.attn_layers() * kvs_req_stride_ * 4;
+        kvs_req_[d] = static_cast<uint32_t *>(rt_->alloc_host(req_bytes));
+        std::memset(kvs_req_[d], 0, req_bytes);
+        const size_t ans_bytes = (size_t)shape_.attn_layers() * 64;
+        kvs_ans_[d] = static_cast<uint32_t *>(rt_->alloc_host(ans_bytes));
+        std::memset(kvs_ans_[d], 0, ans_bytes);
+        kvs_stage_k_[d] = static_cast<uint8_t *>(rt_->alloc_host((size_t)kvs_max_miss(shape_) * page_bytes));
+        kvs_stage_v_[d] = static_cast<uint8_t *>(rt_->alloc_host((size_t)kvs_max_miss(shape_) * page_bytes));
+        if (tmax_ > 0) {
+          for (int slot = 0; slot < 2; slot++) {
+            p_kv_flush_host_[d][slot] = static_cast<uint8_t *>(rt_->alloc_host((size_t)2 * tmax_ * row_bytes));
+            p_kv_tile_k_[d][slot] = static_cast<uint8_t *>(rt_->alloc_host((size_t)kKvTileTokens * row_bytes));
+            p_kv_tile_v_[d][slot] = static_cast<uint8_t *>(rt_->alloc_host((size_t)kKvTileTokens * row_bytes));
+          }
+          p_short_cells_[d] = static_cast<uint32_t *>(rt_->alloc_host(short_rows * shape_.idx_cells() * 4));
+          p_short_ncells_[d] = static_cast<uint32_t *>(rt_->alloc_host(short_rows * 4));
+          p_short_k_[d] = static_cast<uint8_t *>(rt_->alloc_host(short_rows * shape_.idx_cells() * row_bytes));
+          p_short_v_[d] = static_cast<uint8_t *>(rt_->alloc_host(short_rows * shape_.idx_cells() * row_bytes));
+        }
+      }
+      if (tmax_ > 0) {
+        const uint32_t W = page_classes_;
+        pevents_ = std::make_unique<ze::EventPool>(
+            *rt_, pev_base() + 4 * shape_.attn_layers() * W +
+                      2 * shape_.attn_layers() * PROMPT_MAX_RUNS * kv_tiles_ * W);
+      }
+    } else {
+      for (const auto &card : cards_) {
+        const uint64_t layer_bytes = (uint64_t)kv_pages_ * KV_PAGE_CELLS * card->nkv * shape_.kv_head_bytes();
+        for (uint32_t l = card->l0; l < card->l1; l++) {
+          const Layer &L = card->layers[l];
+          if (!L.attn) continue;
+          const size_t h = ((size_t)card->c * shape_.attn_layers() + L.idx) * 2;
+          kv_host_[h] = static_cast<uint8_t *>(rt_->alloc_host(layer_bytes));
+          kv_host_[h + 1] = static_cast<uint8_t *>(rt_->alloc_host(layer_bytes));
+        }
+      }
+    }
+  }
+  for (auto &card : cards_) {
+    for (uint32_t l = card->l0; l < card->l1; l++) {
+      Layer &L = card->layers[l];
+      if (!L.attn) continue;
+      const size_t h = ((size_t)card->c * shape_.attn_layers() + L.idx) * 2;
+      L.khost = kv_host_[h];
+      L.vhost = kv_host_[h + 1];
+    }
+  }
+}
+
+void Model::flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t n) {
+  Card &card = *cards_[dev];
+  Layer &L = card.layers[l];
+  const uint64_t row_bytes = (uint64_t)card.nkv * shape_.kv_head_bytes();
+  const uint8_t *sk = dec_kv_out_k_[dev][L.idx];
+  const uint8_t *sv = dec_kv_out_v_[dev][L.idx];
+  for (uint32_t r = 0; r < n; r++) {
+    const uint32_t page = ptab_host_[(size_t)rows[r].slot * npp_ + rows[r].pos / KV_PAGE_CELLS];
+    const uint64_t cell = kv_cell(page, rows[r].pos);
+    std::memcpy(L.khost + cell * row_bytes, sk + (size_t)r * row_bytes, row_bytes);
+    std::memcpy(L.vhost + cell * row_bytes, sv + (size_t)r * row_bytes, row_bytes);
+  }
+}
+
 // Everything on the cards, from the file: the weights, each card's share of the cached experts, the state and the
 // buffers, the recorded lists, and a warm-up chunk. first: the constructor's load, which also chooses the cached
 // experts and fills the arena with the others; after a sleep, the cards cache the experts they cached when they slept.
@@ -367,6 +499,7 @@ void Model::load_cards(bool first) {
     for (auto &card : cards_)
       if (card->last()) load_dflash(*card);
   load_experts(first);
+  init_kv_host(first);
   ring_sync();
   miss_layers_.clear();
   for (uint32_t l = 0; l < shape_.layers; l++)
@@ -432,6 +565,9 @@ void Model::load_cards(bool first) {
   info_.experts_per_layer = experts_cached();
   if (share_) log_share("loaded");
   info_.arena_anon = opt_.anon_arena;
+  info_.arena_huge_bytes = host_pool_->mapped_bytes(HostPoolTag::arena);
+  info_.kv_huge_bytes = host_pool_->payload_bytes(HostPoolTag::kv);
+  info_.huge_pages_mapped_bytes = host_pool_->total_mapped_bytes();
   info_.vocab = shape_.vocab;
   for (uint32_t c = 0; c < ncards_; c++) info_.device_bytes[c] = rt_->device_bytes(c);
   // The file's pages back to the host, but the token embedding's, which each step reads: everything else is on the
@@ -514,23 +650,6 @@ static uint64_t free_huge_blocks() {
   return bytes;
 }
 
-// One arena piece from the host's reserved huge pages (vm.nr_hugepages), of the default huge page size; null when
-// too few are free. The kernel never moves or swaps these pages, so the cards' bindings of them stay valid and need no
-// lock. A private mapping reserves its pages at mmap, so a short pool fails here and not at a later fault.
-void *Model::hugetlb_piece() {
-  void *m = mmap(nullptr, kArenaPiece, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB, -1, 0);
-  if (m != MAP_FAILED) return m;
-  if (!hugetlb_short_) {
-    const int e = errno;
-    std::fprintf(stderr,
-                 "engine: the arena: no reserved huge pages for piece %zu (mmap: %s); it and the pieces after it "
-                 "are in the process's own memory\n",
-                 anon_pieces_.size(), std::strerror(e));
-    hugetlb_short_ = true;
-  }
-  return nullptr;
-}
-
 // need bytes of the arena, in pieces of 1 GiB, as small pieces are slower to allocate and to read
 // (docs/measurements/MEASUREMENTS.md#2026-10-13-design-inputs). With Options::anon_arena (the default, ADR-0035) a piece is the
 // process's own memory, 2 MiB aligned for huge pages, which the driver cannot take from the CPU; without it, the
@@ -538,10 +657,11 @@ void *Model::hugetlb_piece() {
 // pages first, and from the process's own memory once they run out.
 uint8_t *Model::arena_piece(uint64_t need) {
   if (arena_left_ < need) {
-    void *reserved = opt_.anon_arena && opt_.hugetlb_arena ? hugetlb_piece() : nullptr;
+    void *reserved = opt_.anon_arena && opt_.hugetlb_arena ? host_pool_->alloc_arena_piece(kArenaPiece, anon_pieces_.size())
+                                                           : nullptr;
     if (reserved) {
       arena_at_ = static_cast<uint8_t *>(reserved);
-      anon_pieces_.push_back({reserved, kArenaPiece, arena_at_, 0, false, true});
+      anon_pieces_.push_back({nullptr, 0, arena_at_, 0, false, true});
     } else if (opt_.anon_arena) {
       const uint64_t huge = 2ull << 20, bytes = kArenaPiece + huge;
       void *m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -698,7 +818,8 @@ Model::~Model() {
   if (swap_bg_.joinable()) swap_bg_.join();
   if (move_bg_.joinable()) move_bg_.join();
   if (remap_bg_.joinable()) remap_bg_.join();
-  for (const AnonPiece &a : anon_pieces_) munmap(a.map, a.map_bytes);
+  for (const AnonPiece &a : anon_pieces_)
+    if (a.map) munmap(a.map, a.map_bytes);
 }
 
 const GgufTensor &Model::src(const std::string &name) {
@@ -890,15 +1011,6 @@ void Model::load_card(Card &card) {
           L.vc = upload<uint8_t>(card, nullptr, kv_res_ * page_bytes);
         }
         ring_level_ = ring_level_ ? std::min(ring_level_, R0) : R0;
-        const size_t h = ((size_t)card.c * shape_.attn_layers() + L.idx) * 2;
-        if (kv_host_.size() < (size_t)page_classes_ * shape_.attn_layers() * 2)
-          kv_host_.resize((size_t)page_classes_ * shape_.attn_layers() * 2, nullptr);
-        if (!kv_host_[h]) {
-          kv_host_[h] = static_cast<uint8_t *>(rt_->alloc_host(kv_pages_ * page_bytes));
-          kv_host_[h + 1] = static_cast<uint8_t *>(rt_->alloc_host(kv_pages_ * page_bytes));
-        }
-        L.khost = kv_host_[h];
-        L.vhost = kv_host_[h + 1];
         std::vector<uint32_t> none(std::max<size_t>(kv_pages_, kv_res_), KV_NO_PAGE), zero(none.size(), 0);
         L.where = upload<uint32_t>(card, none.data(), (size_t)kv_pages_ * 4);
         L.spage = upload<uint32_t>(card, none.data(), (size_t)kv_res_ * 4);
@@ -955,6 +1067,7 @@ void Model::load_card(Card &card) {
     // Each slot's own run of pages while they fit in the pool; page 0 past it, until set_pages.
     std::vector<uint32_t> t((size_t)S * npp_);
     for (size_t i = 0; i < t.size(); i++) t[i] = i < kv_pages_ ? (uint32_t)i : 0;
+    if (card.dev == 0) ptab_host_ = t;
     card.ptab = upload<uint32_t>(card, t.data(), t.size() * 4);
   }
   if (card.holds(1)) {
@@ -1448,8 +1561,10 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       bf16mv(Ly.idx_w, shape_.idx_h * shape_.idx_d + shape_.idx_d, shape_.embd, card.xbf16, card.idxq);
       L.together(false);
       L.together(true);
-      L.launch(q4("attn_prep"), {card.Q, card.Kt, card.Vt, Ly.qn, Ly.kn, card.nq, card.nkv, Ly.kc, Ly.vc, card.ptab,
-                                 npp_, plan, rope_, Ly.khost, Ly.vhost, Ly.where, yarn_fs_, yarn_low_, yarn_high_},
+      L.launch(q4(kv_staged_ ? "attn_prep_staged" : "attn_prep"),
+               {card.Q, card.Kt, card.Vt, Ly.qn, Ly.kn, card.nq, card.nkv, Ly.kc, Ly.vc, card.ptab,
+                npp_, plan, rope_, kv_staged_ ? dec_kv_out_k_[card.dev][Ly.idx] : Ly.khost,
+                kv_staged_ ? dec_kv_out_v_[card.dev][Ly.idx] : Ly.vhost, Ly.where, yarn_fs_, yarn_low_, yarn_high_},
                card.nq + card.nkv, W, 1, shape_.att_key);
       // The indexer, split by position: each card scores its own blocks and sends its best; both merge the same.
       L.launch(q4("idx_prep"),
@@ -1473,10 +1588,24 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       L.launch(q4("idx_merge"), {cand, C, rows_apart_c, plan, card.merged, card.blocks, card.bscores, card.cells,
                                  card.ncells}, W, 1, 1, 1024);
       if (kv_res_ && kvs) {  // streamed: every page the rows read gets a resident copy before the attention reads it
-        L.launch(q4("kvs_claim"), {card.ptab, npp_, kv_pages_, card.cells, card.ncells, plan, Ly.where, Ly.spage,
-                                   Ly.ref, Ly.mark, Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_)}, 1, 1, 1, 1024);
-        L.launch(q4("kvs_gather"), {Ly.khost, Ly.vhost, Ly.kc, Ly.vc, card.nkv, Ly.kst, Ly.miss, kvs_max_miss(shape_)},
-                 1024, 1, 1, 64);
+        if (kv_staged_) {
+          L.launch(q4("kvs_claim_staged"),
+                   {card.ptab, npp_, kv_pages_, card.cells, card.ncells, plan, Ly.where, Ly.spage, Ly.ref, Ly.mark,
+                    Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_), kvs_req_[card.dev] + (size_t)Ly.idx * kvs_req_stride_},
+                   1, 1, 1, 1024);
+          L.launch(q4("kvs_wait_staged"),
+                   {Ly.kst, kvs_max_miss(shape_), kvs_ans_[card.dev] + (size_t)16 * Ly.idx, plan, stuck_},
+                   1, 1, 1, 1);
+          L.launch(q4("kvs_gather_staged"),
+                   {kvs_stage_k_[card.dev], kvs_stage_v_[card.dev], Ly.kc, Ly.vc, card.nkv, Ly.kst, Ly.miss,
+                    kvs_max_miss(shape_)},
+                   1024, 1, 1, 64);
+        } else {
+          L.launch(q4("kvs_claim"), {card.ptab, npp_, kv_pages_, card.cells, card.ncells, plan, Ly.where, Ly.spage,
+                                     Ly.ref, Ly.mark, Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_)}, 1, 1, 1, 1024);
+          L.launch(q4("kvs_gather"), {Ly.khost, Ly.vhost, Ly.kc, Ly.vc, card.nkv, Ly.kst, Ly.miss, kvs_max_miss(shape_)},
+                   1024, 1, 1, 64);
+        }
       }
       L.launch(q4("attn_split"), {card.Q, Ly.kc, Ly.vc, card.ptab, npp_, card.nq, card.nkv, card.cells, card.ncells,
                                   plan, card.att, Ly.where}, card.nkv, W, shape_.att_splits(), shape_.att_key);
@@ -1830,7 +1959,49 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   } else {
     for (uint32_t c = ncards_; c-- > 0;) cards_[c]->lists.at(key)->execute();
     gather_ngram();
+    std::vector<std::vector<bool>> kv_flushed;
+    if (kv_staged_) kv_flushed.assign(ncards_, std::vector<bool>(shape_.attn_layers(), false));
     for (uint32_t l = 0; l < shape_.layers; l++) {
+      if (kv_staged_ && kvs && shape_.attn(l)) {
+        const uint32_t g = layer_group_[l];
+        for (uint32_t ci = 0; ci < group_width(g); ci++) {
+          Card &card = group_card(g, ci);
+          const uint32_t d = card.dev;
+          Layer &L = card.layers[l];
+          const uint32_t a = L.idx;
+          uint32_t *req = kvs_req_[d] + (size_t)a * kvs_req_stride_;
+          std::atomic_ref<uint32_t> kseq(req[0]);
+          auto kt0 = std::chrono::steady_clock::now();
+          for (uint32_t k = 0; kseq.load(std::memory_order_acquire) != step; k++) {
+            _mm_pause();
+            if ((k & 0xffff) == 0 && std::chrono::steady_clock::now() - kt0 > std::chrono::seconds(10)) {
+              ze::mark_stuck();
+              throw std::runtime_error("card did not publish layer " + std::to_string(l) + "'s KV misses");
+            }
+          }
+          const uint32_t nmiss = std::min(req[1], kvs_max_miss(shape_));
+          if (nmiss > 0) {
+            flush_dec_kv(d, l, rows, n);
+            kv_flushed[d][a] = true;
+            const uint64_t pb = (uint64_t)KV_PAGE_CELLS * card.nkv * shape_.kv_head_bytes();
+            uint8_t *sk = kvs_stage_k_[d], *sv = kvs_stage_v_[d];
+            if (nmiss >= 64) {
+              pool_->run(nmiss, [&](uint64_t k) {
+                const uint32_t p = req[2 + k];
+                std::memcpy(sk + k * pb, L.khost + (uint64_t)p * pb, pb);
+                std::memcpy(sv + k * pb, L.vhost + (uint64_t)p * pb, pb);
+              });
+            } else {
+              for (uint32_t k = 0; k < nmiss; k++) {
+                const uint32_t p = req[2 + k];
+                std::memcpy(sk + (uint64_t)k * pb, L.khost + (uint64_t)p * pb, pb);
+                std::memcpy(sv + (uint64_t)k * pb, L.vhost + (uint64_t)p * pb, pb);
+              }
+            }
+            std::atomic_ref<uint32_t>(kvs_ans_[d][16 * a]).store(step, std::memory_order_release);
+          }
+        }
+      }
       // The layer's records (ADR-0011): spin until card 0 publishes each row's for this step; then all the rows'
       // misses at once, each expert's weights read once.
       jobs.clear();
@@ -1857,8 +2028,15 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
       std::atomic_ref<uint32_t>(ans_seq_[16 * l]).store(step, std::memory_order_release);
     }
     for (auto &card : cards_) card->lists.at(key)->synchronize();
+    if (kv_staged_) {
+      for (auto &card : cards_)
+        for (uint32_t l = card->l0; l < card->l1; l++)
+          if (card->layers[l].attn && !kv_flushed[card->dev][card->layers[l].idx]) flush_dec_kv(card->dev, l, rows, n);
+    }
   }
-  if (*stuck_) throw std::runtime_error("card 0 gave up waiting for the CPU's experts");
+  if (*stuck_)
+    throw std::runtime_error(kv_staged_ ? "a card gave up waiting for the host (experts or staged KV)"
+                                        : "card 0 gave up waiting for the CPU's experts");
   if (kvs) {
     // The claim may have taken any other slot's pages; a step's slot that read every cell is claimed through its
     // position and kKvsAhead pages past it (one past the indexer's width claimed only the cells it chose).

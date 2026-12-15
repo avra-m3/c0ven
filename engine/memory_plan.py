@@ -185,8 +185,18 @@ class PlanOptions:
     """The reserved huge pages the n-gram table takes, bytes, a multiple of huge_page, from what the arena leaves
     (MemoryPlan.hugetlb_left): with ngram_in_ram the table's first part, otherwise its row cache. Not counted against
     host_memory."""
+    kv_hugetlb: int = 0
+    """The reserved huge pages the streamed target KV pool takes, bytes, a multiple of huge_page, from what
+    the arena and n-gram placement leave. 0: ordinary pinned memory."""
+    checkpoint_hugetlb: int = 0
+    """The reserved huge pages the checkpoint buffers take, bytes, a multiple of huge_page, from what the arena, n-gram
+    placement, and streamed KV leave. 0: ordinary pinned memory."""
     huge_page: int = 2 * MIB
     """One reserved huge page (`Hugepagesize`), bytes."""
+
+    def slab_bytes(self, payload: int) -> int:
+        """Mapped bytes for a slab of `payload` bytes, rounded up to a whole number of huge pages."""
+        return -(-payload // self.huge_page) * self.huge_page
 
 
 @dataclass(frozen=True, slots=True)
@@ -258,6 +268,17 @@ class Tiers:
 
 
 @dataclass(frozen=True, slots=True)
+class HostPageBudget:
+    """Allocation of the host's reserved huge-page pool (`vm.nr_hugepages`) in ADR-0070 order."""
+
+    arena: int
+    ngram: int
+    kv: int
+    checkpoints: int
+    unassigned: int
+
+
+@dataclass(frozen=True, slots=True)
 class MemoryPlan:
     options: PlanOptions
     cards: int
@@ -277,6 +298,8 @@ class MemoryPlan:
     pages: int
     kv_resident_cells: int
     ngram_bytes: int
+    draft_kv_bytes: int = 0
+    """The plan's draft KV allowance in `streamed_kv_bytes`, excluded from the huge-page budget."""
     card_weights: tuple[int, ...] = ()
     """Each card's weights; `weights_per_card` is the largest."""
     card_free: tuple[int, ...] = ()
@@ -366,12 +389,52 @@ class MemoryPlan:
         return max(NGRAM_CACHE_ROWS, o.ngram_hugetlb // (self.ngram_row_bytes + NGRAM_TAG_BYTES))
 
     @property
+    def kv_reserved_bytes(self) -> int:
+        """Streamed target KV payload bytes placed in reserved huge pages."""
+        if not self.options.kv_hugetlb:
+            return 0
+        return max(0, self.streamed_kv_bytes - self.draft_kv_bytes)
+
+    @property
+    def checkpoint_reserved_bytes(self) -> int:
+        """Checkpoint payload bytes placed in reserved huge pages."""
+        if not self.options.checkpoint_hugetlb:
+            return 0
+        return self.checkpoint_bytes
+
+    def host_page_budget(self, *, kv_staged: bool = True, checkpoint_copy: bool = True) -> HostPageBudget:
+        """Partition `options.hugetlb_pool` across arena -> n-gram -> streamed KV -> checkpoints (ADR-0070).
+
+        `kv_staged` enables placing the target streamed KV pool in remaining reserved huge pages when the whole
+        payload fits; `checkpoint_copy` enables placing conversation checkpoints in what remains after KV.
+        """
+        if self.options.hugetlb_pool is None:
+            return HostPageBudget(0, 0, 0, 0, 0)
+        page = self.options.huge_page
+        arena = self.arena_hugetlb_claim
+        left = self.hugetlb_left
+        ngram = self.options.ngram_hugetlb
+        if ngram < 0 or ngram > left or ngram % page != 0:
+            raise ValueError(f"ngram_hugetlb {ngram} must be in 0..{left} and a multiple of {page}")
+        rem = left - ngram
+        kv_need = max(0, self.streamed_kv_bytes - self.draft_kv_bytes)
+        kv_round = self.options.slab_bytes(kv_need) if kv_staged else 0
+        kv = kv_round if 0 < kv_round <= rem else 0
+        rem -= kv
+        ckpt_round = self.options.slab_bytes(self.checkpoint_bytes) if checkpoint_copy else 0
+        checkpoints = ckpt_round if 0 < ckpt_round <= rem else 0
+        rem -= checkpoints
+        return HostPageBudget(arena, ngram, kv, checkpoints, rem)
+
+    @property
     def host_bytes(self) -> int:
-        """The host memory the engine takes: the pinned total but for the arena's part in reserved huge pages, the
-        working estimate, and the n-gram table's part outside them when it is in RAM."""
+        """The host memory the engine takes: the pinned total but for the parts in reserved huge pages, the working
+        estimate, and the n-gram table's part outside them when it is in RAM."""
         return (
             self.pinned_bytes
             - self.arena_reserved_bytes
+            - self.kv_reserved_bytes
+            - self.checkpoint_reserved_bytes
             + self.options.host_working
             + self.ngram_host_bytes
             + self.host_caches_bytes
@@ -421,6 +484,12 @@ class MemoryPlan:
                     ("n-gram cache", f"{self.ngram_cache_rows:,} rows"),
                     ("reserved huge pages kept for the arena at its largest", gib(self.arena_hugetlb_claim)),
                     ("n-gram table or cache in reserved huge pages", gib(o.ngram_hugetlb)),
+                    ("streamed KV in reserved huge pages", gib(o.kv_hugetlb)),
+                    ("checkpoints in reserved huge pages", gib(o.checkpoint_hugetlb)),
+                    (
+                        "unassigned reserved huge pages",
+                        gib(self.hugetlb_left - o.ngram_hugetlb - o.kv_hugetlb - o.checkpoint_hugetlb),
+                    ),
                 ]
                 if o.hugetlb_pool is not None
                 else []
@@ -492,7 +561,7 @@ def reserve_per_sequence(m: ModelMemory, context: int) -> int:
 
 def plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     """The plan for the options. Raises PlanError, with options that fit where there are some, when the cards or the
-    host's memory are too small."""
+    host's memory are too small, or when a reserved slab budget cannot hold its payload."""
     if o.context == 0:
         o = replace(o, context=m.trained_context)
     try:
@@ -688,8 +757,9 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     resident_cells = min(o.context, m.resident_cells)
     host_pages = pages
     if m.host_kv_only_if_streamed:
-        # The core rounds the pool up to the card count and sizes each slot's resident share in whole pages.
-        pool_pages = -(-pages // m.cards) * m.cards
+        # Each layer group stripes pages over its ranks, not over all physical cards.
+        classes = m.page_classes or m.cards
+        pool_pages = -(-pages // classes) * classes
         resident_pages = o.slots * -(-resident_cells // PAGE_CELLS)
         host_pages = pool_pages if 0 < resident_pages < pool_pages else 0
     streamed = host_pages * PAGE_CELLS * m.kv_cell_host + o.slots * m.draft_kv_host
@@ -737,7 +807,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         cached = min(m.experts, (free - in_layer * stage) * m.layers // (share * m.layers - stage))
         staging_per_card = (m.experts - cached) * stage // m.layers
         arena = (m.experts - cached) * m.expert_bytes
-    return MemoryPlan(
+    result = MemoryPlan(
         options=o,
         cards=m.cards,
         usable_vram=vram,
@@ -756,6 +826,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         pages=pages,
         kv_resident_cells=resident_cells,
         ngram_bytes=m.ngram_bytes,
+        draft_kv_bytes=o.slots * m.draft_kv_host,
         card_weights=weights,
         card_free=card_free,
         card_layer_experts=on_cards,
@@ -767,3 +838,17 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         expert_bytes=m.expert_bytes,
         ngram_row_bytes=m.ngram_row_bytes,
     )
+    if o.kv_hugetlb or o.checkpoint_hugetlb:
+        # A caller can reuse the probe's budgets after changing the context, slots or checkpoint count.
+        if o.huge_page <= 0:
+            raise PlanError("huge_page must be positive")
+        left = result.hugetlb_left
+        for name, budget, payload in (
+            ("ngram_hugetlb", o.ngram_hugetlb, 0),
+            ("kv_hugetlb", o.kv_hugetlb, streamed - result.draft_kv_bytes),
+            ("checkpoint_hugetlb", o.checkpoint_hugetlb, checkpoints),
+        ):
+            if budget and (budget % o.huge_page or not payload <= budget <= left):
+                raise PlanError(f"{name} must cover {payload} bytes in whole huge pages, with {left} bytes available")
+            left -= budget
+    return result

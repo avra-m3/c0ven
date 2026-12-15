@@ -160,6 +160,12 @@ class OpenConfig:
     """Bytes of the host's reserved huge pages for the n-gram table, a multiple of their size: with ngram_in_ram its
     first part, otherwise its row cache, as many rows as they hold. If the core cannot map them, the table is read from
     the file with the default cache. 0: none."""
+    kv_hugetlb: int = 0
+    """Budget of reserved huge pages the core may use for streamed host KV copies, bytes; 0: ordinary pinned memory."""
+    checkpoint_hugetlb: int = 0
+    """Budget of reserved huge pages the core may use for slot checkpoint buffers, bytes; 0: ordinary pinned memory."""
+    huge_fallback_bytes: int | None = None
+    """Ordinary bytes allowed for failed KV and checkpoint mappings together. None: unlimited; 0: fail the load."""
     max_cards: int = 0
     """Cards to use (1 to ENGINE_MAX_CARDS); 0 lets the core use up to ENGINE_MAX_CARDS."""
 
@@ -207,6 +213,14 @@ class EngineFacts:
     """KV page pool classes (p % page_classes == logical % page_classes); 0 falls back to max(1, cards)."""
     checkpoint_layout: int = 0
     """Opaque card-layout identifier for saved KV pages and slot state; zero for a fixed layout."""
+    arena_huge_bytes: int = 0
+    """Arena bytes backed by reserved huge pages."""
+    kv_huge_bytes: int = 0
+    """Streamed host KV payload bytes backed by reserved huge pages."""
+    checkpoint_huge_bytes: int = 0
+    """Checkpoint payload bytes backed by reserved huge pages."""
+    huge_pages_mapped_bytes: int = 0
+    """Total reserved huge-page bytes mapped across arena, n-gram, KV and checkpoints, including page padding."""
     experts_floor: int | None = None
     """Experts per layer the core keeps room for with the whole KV pool backed; None: not reported."""
 

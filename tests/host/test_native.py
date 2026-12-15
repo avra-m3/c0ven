@@ -740,3 +740,36 @@ def test_open_refuses_more_than_max_cards() -> None:
         NativeEngine(core=fake).open(replace(open_config(), shard_paths=("m.gguf",), max_cards=abi.MAX_CARDS + 1))
     assert exc.value.code is ErrorCode.INVALID_ARGUMENT
     assert "ZE_AFFINITY_MASK" in str(exc.value)
+
+
+def test_open_wires_hugetlb_kv_and_checkpoint_budgets_and_reads_facts() -> None:
+    fake = FakeCore()
+    cfg = replace(
+        open_config(),
+        shard_paths=("m.gguf",),
+        hugetlb_arena=True,
+        kv_hugetlb=6 * 2**30,
+        checkpoint_hugetlb=2**30,
+        huge_fallback_bytes=0,
+    )
+    orig_open = fake.open
+
+    def open_with_facts(c: abi.CConfig) -> abi.CInfo:
+        info = orig_open(c)
+        info.arena_huge_bytes = 8 * 2**30
+        info.kv_huge_bytes = 5_700_000_000
+        info.checkpoint_huge_bytes = 400_000_000
+        info.huge_pages_mapped_bytes = 15 * 2**30
+        return info
+
+    fake.open = open_with_facts  # type: ignore[method-assign]
+    facts = NativeEngine(core=fake).open(cfg)
+    assert fake.config is not None
+    assert fake.config.kv_huge_bytes == 6 * 2**30
+    assert fake.config.checkpoint_huge_bytes == 2**30
+    assert fake.config.flags & abi.ConfigFlag.LIMIT_HUGE_FALLBACK
+    assert fake.config.huge_fallback_bytes == 0
+    assert facts.arena_huge_bytes == 8 * 2**30
+    assert facts.kv_huge_bytes == 5_700_000_000
+    assert facts.checkpoint_huge_bytes == 400_000_000
+    assert facts.huge_pages_mapped_bytes == 15 * 2**30

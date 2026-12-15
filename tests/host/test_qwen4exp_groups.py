@@ -134,6 +134,15 @@ def test_scheduler_uses_facts_page_classes_for_three_cards() -> None:
     assert sched.state.pool.classes == 2
 
 
+def test_checkpoint_history_counts_the_ranks_holding_layer_one() -> None:
+    pair = model_memory(TABLE, cards=3, widths=(2, 1))
+    single = model_memory(TABLE, cards=3, widths=(1, 2))
+    assert pair.checkpoint_bytes == single.checkpoint_bytes + ple_history_bytes(TABLE)
+    page = 2 << 20
+    opts = plan_options(cards=2, checkpoints=8, hugetlb_pool=64 * GIB, huge_page=page)
+    assert plan(model_memory(TABLE, cards=2), opts).host_page_budget().checkpoints == 452 * page
+
+
 def test_grouped_model_memory_replicates_ple_history_across_groups() -> None:
     single_ple = qwen_family.model_memory(TABLE, 2, {}, split_of, WORKING_BY_CARDS, widths=(1, 1))
     replicated_ple = qwen_family.model_memory(

@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 26
+#define ENGINE_API_VERSION 27
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -64,6 +64,10 @@ typedef struct {
                                   own memory; without it the row cache, as many rows as they hold, when that is more
                                   than the default 1,048,576. If they cannot be mapped, the log says so and the table
                                   is read from the file with the default cache. 0: none */
+  uint64_t kv_huge_bytes;      /* bytes of the host's reserved huge pages allowed for streamed target KV; 0: none */
+  uint64_t checkpoint_huge_bytes;  /* bytes of the host's reserved huge pages allowed for slot checkpoints; 0: none */
+  uint64_t huge_fallback_bytes;    /* with LIMIT_HUGE_FALLBACK, combined ordinary bytes allowed if requested KV
+                                      or checkpoint slabs fail, including on wake; 0 forbids fallback */
 } engine_config;
 
 #define ENGINE_CONFIG_EXPERTS_SET 1u  /* experts_per_layer is meaningful, 0 included */
@@ -78,6 +82,7 @@ typedef struct {
 #define ENGINE_CONFIG_NGRAM_RAM 16u   /* the whole n-gram table read into RAM at open, rows served from it */
 #define ENGINE_CONFIG_HUGETLB 32u     /* the expert arena in the host's reserved huge pages (vm.nr_hugepages) while they
                                          last, the rest in the process's own memory; the log says how many pieces */
+#define ENGINE_CONFIG_LIMIT_HUGE_FALLBACK 64u  /* enforce huge_fallback_bytes before pinning; otherwise unlimited */
 
 /* What open reports. */
 typedef struct {
@@ -119,6 +124,10 @@ typedef struct {
   uint64_t ngram_huge_bytes;   /* the n-gram table's or its cache's bytes in reserved huge pages */
   uint32_t page_classes;       /* KV page pool classes: logical page i maps to p with p % page_classes == i % page_classes */
   uint64_t checkpoint_layout;  /* opaque identifier of the card layout of saved KV pages and checkpoint state */
+  uint64_t arena_huge_bytes;        /* reserved huge page bytes mapped for the expert arena */
+  uint64_t kv_huge_bytes;           /* payload bytes of streamed target KV backed by reserved huge pages */
+  uint64_t checkpoint_huge_bytes;   /* payload bytes of slot checkpoints backed by reserved huge pages */
+  uint64_t huge_pages_mapped_bytes; /* total reserved huge page bytes currently mapped across the host pool */
 } engine_info;
 
 /* A request's sampling and stopping, copied once by admit. The core samples in llama.cpp's order: penalties, top-k,
@@ -431,7 +440,7 @@ typedef struct {
   uint32_t xe_cores;
   int32_t pcie_gen;            /* the link's most, as the driver reports it; -1: unknown */
   int32_t pcie_width;          /* lanes; -1: unknown */
-  uint32_t reserved;
+  uint32_t host_flag_polling;  /* nonzero if the card can wait for host flags during decode */
   int64_t pcie_bytes_per_s;    /* -1: unknown */
 } engine_card;
 

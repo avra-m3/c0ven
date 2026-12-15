@@ -13,7 +13,7 @@ from typing import cast
 
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS, OpenConfig, SplitKind, Tensor
-from engine.memory_plan import MIB, MemoryPlan, ModelMemory, PlanOptions
+from engine.memory_plan import MIB, MemoryPlan, ModelMemory, PlanOptions, host_limit
 from engine.models.qwen4exp import numbers
 from engine.models.qwen4exp.draft import (
     DFLASH_FILES,
@@ -435,7 +435,6 @@ def model_memory(
     split_key = 2 * FP16 * key_values // PAGE_CELLS
     gdn_state = deltanet_state_bytes(table)
     ple_state = ple_history_bytes(table)
-    checkpoint_bytes = kinds.count(LayerKind.DELTANET) * gdn_state + (cards if replicate_ple_history else 1) * ple_state
     draft_kv = numbers.DRAFT_WINDOW * _q8(draft_kv_cell(shapes, kv_values))
 
     widths_use = tuple(widths) if widths else parse_group_widths(os.environ.get("ENGINE_GROUPS", ""), cards)
@@ -443,6 +442,9 @@ def model_memory(
         (1536 * MIB if "fc.weight" in shapes else 2048 * MIB) if shapes else 0
     )
     groups = plan_groups(cards, card_vram, table.layers, head_draft, widths_use)
+    # Each rank holding layer 1 keeps the full history, even when the group splits its weights.
+    ple_copies = cards if replicate_ple_history else sum(g.w for g in groups if g.l0 <= 1 < g.l1)
+    checkpoint_bytes = kinds.count(LayerKind.DELTANET) * gdn_state + ple_copies * ple_state
 
     if len(groups) == 1:
         draft_kv_planned = draft_kv // cards
@@ -479,6 +481,7 @@ def model_memory(
             resident_cells=numbers.RESIDENT_CELLS,
             kv_cell_host=kv_cell,
             draft_kv_host=draft_kv,
+            host_kv_only_if_streamed=True,
             checkpoint_bytes=checkpoint_bytes,
             max_context=numbers.MAX_YARN_SCALE * table.context_length,
             trained_context=table.context_length,
@@ -522,7 +525,7 @@ def model_memory(
             holds_ple = grp.l0 <= 1 < grp.l1
             g_kv = card_attn[d] * _q8(kv_values) // w
             g_idx = card_attn[d] * _q8(key_values) // w
-            ple_reserve = ple_state if replicate_ple_history else (ple_state // w if holds_ple else 0)
+            ple_reserve = ple_state if replicate_ple_history or holds_ple else 0
             g_state = card_gdn[d] * gdn_state // w + ple_reserve
             g_dkv = draft_kv // w if is_last else 0
             out.append(g_kv * min(o.context, numbers.RESIDENT_CELLS) + g_idx * o.context + g_state + g_dkv)
@@ -558,6 +561,7 @@ def model_memory(
         resident_cells=numbers.RESIDENT_CELLS,
         kv_cell_host=kv_cell,
         draft_kv_host=draft_kv,
+        host_kv_only_if_streamed=True,
         checkpoint_bytes=checkpoint_bytes,
         max_context=numbers.MAX_YARN_SCALE * table.context_length,
         trained_context=table.context_length,
@@ -598,6 +602,7 @@ def open_from_plan(
         if served
         else ()
     )
+    limit = host_limit(mp.options) if options.hugetlb_pool is not None else None
     config = OpenConfig(
         shard_paths=tuple(str(p) for p in table.shard_paths),
         tensors=tensors,
@@ -613,7 +618,11 @@ def open_from_plan(
         deterministic=deterministic,
         draft_dir=str(draft) if draft is not None else "",
         ngram_in_ram=options.ngram_in_ram,
+        hugetlb_arena=options.hugetlb_pool is not None,
+        huge_fallback_bytes=None if limit is None else limit - mp.host_bytes,
         ngram_hugetlb=options.ngram_hugetlb,
+        kv_hugetlb=options.kv_hugetlb,
+        checkpoint_hugetlb=options.checkpoint_hugetlb,
         max_cards=mp.cards,
     )
     return config, mp
