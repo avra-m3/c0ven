@@ -507,9 +507,9 @@ fresh server processes, with the lowest and highest in brackets.
 | Time to the first token, doc-32k | 34.849 (34.826-34.902) s | [2026-11-12](#2026-11-12-arc-pro-b65) |
 | Greedy texts in six processes | one for each prompt: `text_hash` `0c12341c48f2` for doc-4k-qa and `bd7b09d205dc` for doc-32k in all six runs, 512 tokens each | [2026-11-12](#2026-11-12-arc-pro-b65) |
 
-### The Arc A770 pair
+### An Intel Arc A770
 
-Measured on two Intel Arc A770 cards with `ENGINE_NO_P2P=1` and a Release build.
+Measured on one Intel Arc A770 with `ENGINE_NO_P2P=1` and a Release build.
 
 | Change | Value | Measured |
 | --- | --- | --- |
