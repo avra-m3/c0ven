@@ -456,9 +456,9 @@ std::unique_ptr<ze::List> Model::prompt_copies(Card &card, const Staging &st, ui
 }
 
 // The list for chunks of up to T rows in up to `runs` runs (1 or PROMPT_MAX_RUNS).
-ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
+ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs, bool compact) {
   PromptCard &P = *card.pc;
-  const uint32_t key = runs << 16 | T;
+  const uint32_t key = prompt_key(T, runs, compact);
   auto it = P.lists.find(key);
   if (it != P.lists.end()) return *it->second;
   auto list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular);
@@ -737,7 +737,9 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       }
       L.launch(kernel(dev, "qwen4exp_attn", "p_attn_rows_merge"), {P.Q, card.nq, P.ncells, runs_p, P.apart, P.o16},
                card.nq, runs * PROMPT_SHORT_RUN, 1, shape_.att_key);
-      const uint32_t xmx_rows = kAttXmxSubGroups / (P.hp / 8);
+      const uint32_t subgroups = compact ? Q_ATT_COMPACT_SG : kAttXmxSubGroups;
+      const uint32_t xmx_rows = subgroups / (P.hp / 8);
+      const char *attn = compact ? "qwen4exp_attn_compact" : "qwen4exp_attn";
       for (uint32_t r = 0; r < runs; r++) {
         if (kv_staged_) {
           L.launch(q4("p_kv16_new"),
@@ -756,9 +758,9 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
           L.launch(q4("p_kv16"), {Ly.kc, Ly.vc, card.ptab, npp_, card.nkv, run(r), P.kh, P.vh, Ly.khost, Ly.vhost},
                    1, kKv16Groups, 1, 64);
         }
-        L.launch(kernel(dev, "qwen4exp_attn", "p_attn_xmx"),
+        L.launch(kernel(dev, attn, "p_attn_xmx"),
                  {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
-                 (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
+                 (T + xmx_rows - 1) / xmx_rows, 1, 16 * subgroups);
       }
       dense(Ly.o, P.o16, nqo, P.part, shape_.embd, true, peer_part(0), sent(0));
     }
@@ -920,8 +922,10 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
   const bool rare = ncards_ == 1 && card_fetch[0] && T <= kFetchRows && cards_[0]->pc->xg_host != nullptr;
   std::vector<ze::List *> lists;
   for (auto &card : cards_) {
-    lists.push_back(&prompt_list(*card, T, R));
-    card->pc->last = R << 16 | T;
+    const bool compact = card->C == ncards_ &&
+                         compact_attention(rt_->cards()[card->dev], ncards_, n, nruns, runs[0].pos0);
+    lists.push_back(&prompt_list(*card, T, R, compact));
+    card->pc->last = prompt_key(T, R, compact);
   }
 
   ++plan_->step;

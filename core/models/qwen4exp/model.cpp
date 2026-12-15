@@ -546,7 +546,11 @@ void Model::load_cards(bool first) {
     // as decode windows, so a chunk of several runs is seldom under 256 rows; a smaller one's lists are recorded when
     // first used.
     for (uint32_t T = 64;; T = std::min(2 * T, tmax_)) {
-      for (auto &card : cards_) prompt_list(*card, T, 1);
+      for (auto &card : cards_) {
+        prompt_list(*card, T, 1);
+        if (card->C == ncards_ && compact_attention(rt_->cards()[card->dev], ncards_, T, 1, 0))
+          prompt_list(*card, T, 1, true);
+      }
       if (T >= 256)
         for (auto &card : cards_) prompt_list(*card, T, PROMPT_MAX_RUNS);
       if (T == tmax_) break;

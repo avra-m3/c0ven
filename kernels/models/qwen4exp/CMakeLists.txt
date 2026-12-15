@@ -21,6 +21,10 @@ engine_add_kernel_module(qwen4exp_attn SOURCE kernels/models/qwen4exp/prompt_att
                          SOURCE_HPG kernels/models/qwen4exp/prompt_attn_hpg.cl
                          OPTIONS -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp
                                  -I${CMAKE_SOURCE_DIR}/kernels/models/qwen4exp)
+engine_add_kernel_module(qwen4exp_attn_compact SOURCE kernels/models/qwen4exp/prompt_attn.cl
+                         SOURCE_HPG kernels/models/qwen4exp/prompt_attn_hpg.cl
+                         OPTIONS -DQ_COMPACT_ATTN -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp
+                                 -I${CMAKE_SOURCE_DIR}/kernels/models/qwen4exp)
 engine_add_kernel_module(qwen4exp_gdn SOURCE kernels/models/qwen4exp/prompt_gdn.cl
                          OPTIONS -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
 engine_add_kernel_module(qwen4exp_gdn_chunk SOURCE kernels/models/qwen4exp/prompt_gdn_chunk.cl

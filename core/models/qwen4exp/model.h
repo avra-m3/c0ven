@@ -279,7 +279,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // A short chunk's uncached experts that kCpuRows rows or fewer picked, on one card: each layer's, on this thread and
   // the workers, as the chunk reads back the layer's inputs.
   void rare_experts(uint32_t &layer);
-  ze::List &prompt_list(Card &card, uint32_t T, uint32_t runs);
+  ze::List &prompt_list(Card &card, uint32_t T, uint32_t runs, bool compact = false);
   uint32_t pev(uint32_t kind, uint32_t layer, uint32_t c) const;
   Mat mat(Card &card, const GgufTensor &t, const std::vector<std::pair<uint64_t, uint64_t>> &rows,
           const std::vector<std::pair<uint64_t, uint64_t>> &cols = {});

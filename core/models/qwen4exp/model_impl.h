@@ -20,6 +20,16 @@ using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;  // [start, start + c
 
 inline constexpr uint32_t kSgSize = 16;  // the kernels' SG_SIZE
 inline constexpr uint32_t kAttXmxSubGroups = Q_ATT_XMX_SG;
+// The compact list is for a full initial chunk, not every run in the same bucket.
+inline bool compact_attention(const ze::Card &device, uint32_t cards, uint32_t n, uint32_t runs, uint32_t pos0) {
+  return (device.ip_version >> 22) == 20 && runs == 1 && pos0 == 0 &&
+         ((cards == 2 && n == 256) || (cards == 1 && n == 128));
+}
+
+inline constexpr uint32_t prompt_key(uint32_t rows, uint32_t runs, bool compact) {
+  return (uint32_t(compact) << 31) | (runs << 16) | rows;
+}
+
 // The fewest rows of a prompt chunk at which the two cards split the hyper-connections
 // (docs/measurements/MEASUREMENTS.md#2026-10-17-hc-split).
 inline constexpr uint32_t kHcSplitRows = 2048;

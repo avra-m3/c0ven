@@ -11,6 +11,11 @@
 // Keep P below exp(8) in fp16 without rescaling O at every step.
 #define ATT_MAX_SLACK 8.0f
 
+// Dense V reads issued together before their dpas calls.
+#ifndef Q_ATT_V_BATCH
+#define Q_ATT_V_BATCH 2
+#endif
+
 // One SIMD16 sub-group, eight query heads. q points at their first slot, hp slots per dimension.
 // qs is the sub-group's private 2048-word slice of local memory. cells lists n > 0 positions for KV head c.
 // Each lane returns its partial softmax sums and holds dimension 16*j + lane of the numerators in o[j].
@@ -84,12 +89,11 @@ static inline float8 qwen_attn_xmx(__global const ushort *q, uint hp, __local us
     __attribute__((opencl_unroll_hint)) for (uint u = 0; u < 2; u++) {
       if (whole[u]) {
         // 16 positions by 32 dimensions in one 2D block read that pairs the rows: the two B operands as they are.
-        // Two reads go out before their dpas calls.
-        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m += 2) {
-          uint w[2][16];
-          __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 2; i++)
+        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m += Q_ATT_V_BATCH) {
+          uint w[Q_ATT_V_BATCH][16];
+          __attribute__((opencl_unroll_hint)) for (uint i = 0; i < Q_ATT_V_BATCH; i++)
             sg_load_16b_vnni_x2(vb, Q_ATT_D * 2, height, pitch, 32 * (m + i), g0[u][0], w[i]);
-          __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 2; i++) {
+          __attribute__((opencl_unroll_hint)) for (uint i = 0; i < Q_ATT_V_BATCH; i++) {
             o[2 * (m + i)] = dpas_f16(P[u], as_int8(vload8(0, w[i])), o[2 * (m + i)]);
             o[2 * (m + i) + 1] = dpas_f16(P[u], as_int8(vload8(0, w[i] + 8)), o[2 * (m + i) + 1]);
           }

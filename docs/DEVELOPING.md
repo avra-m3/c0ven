@@ -170,7 +170,10 @@ consecutive tokens of up to four sequences (`Model::prompt_runs`):
 - Each card records a list per chunk size (powers of two from 64, and `prompt_chunk`) for a single run at load, and
   one for several runs from 256 rows; a smaller list for several runs is recorded when first used. The kernels read
   the chunk's plan and its runs' (`PromptPlan` in [`shared/step.h`](../shared/step.h)) from host memory, so a list
-  serves any chunk up to its size. The row-wise kernels take all the chunk's rows at once. The kernels that follow a
+  serves any chunk up to its size. Flash-Next on Xe2 also records a list with four sub-groups per attention
+  work-group for a single run at position zero: exactly 256 rows split by head over two cards or 128 on one.
+  A partial bucket, a continuation or several runs use the ordinary list.
+  The row-wise kernels take all the chunk's rows at once. The kernels that follow a
   sequence (the convolutions, the DeltaNet recurrence, attention and its indexer, the PLE history, the rows the head
   reads) also run once for all the runs: each work-group finds its run from its row, or takes the run of its group
   index. The fp16 copy of a sequence's K and V (`p_kv16`) and the attention that reads it run once per run, as the

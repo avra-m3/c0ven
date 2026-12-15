@@ -22,7 +22,8 @@ int main() {
   ze::Runtime rt;
   ze::Library lib(rt);
   static_assert(Q_ATT_XMX_SG % (Q_ATT_KV * Q_ATT_SLOTS / 8) == 0, "a group must cover whole Flash-Next rows");
-  const uint32_t card = 0, n = 41;  // One row in Flash-Next's last work-group with either card count.
+  static_assert(Q_ATT_COMPACT_SG % (Q_ATT_KV * Q_ATT_SLOTS / 8) == 0);
+  const uint32_t card = 0;
   ze::List L(rt, card, ze::List::immediate);
   std::mt19937 rng(5);
   std::normal_distribution<float> normal(0.0f, 1.0f);
@@ -33,11 +34,16 @@ int main() {
     bool rising;
     uint32_t cards;
     uint32_t heads = Q_ATT_H;
+    uint32_t n = 41;  // One row in the last work-group with either card count.
+    bool compact = false;
   };
   for (Case cs : {Case{0, false, 2}, Case{1500, false, 2}, Case{2100, false, 2}, Case{4000, false, 2},
                   Case{20000, false, 2}, Case{1000, true, 2}, Case{20000, true, 2}, Case{2100, false, 1},
                   Case{20000, true, 1}, Case{2100, false, 1, 16u}, Case{0, false, 2, 16u},
-                  Case{1000, true, 2, 16u}}) {
+                  Case{1000, true, 2, 16u}, Case{0, false, 2, Q_ATT_H, 256, true},
+                  Case{0, false, 1, Q_ATT_H, 128, true}}) {
+    if (cs.compact && (rt.cards()[card].ip_version >> 22) != 20) continue;
+    const uint32_t n = cs.n;
     const uint32_t pos0 = cs.pos0, ctx = pos0 + n;
     const uint32_t gqa = cs.heads / Q_ATT_KV, slots = ((gqa + 7) / 8) * 8;
     const uint32_t nq = cs.heads / cs.cards, nkv = Q_ATT_KV / cs.cards, hp = nkv * slots;
@@ -123,7 +129,8 @@ int main() {
     auto *o16 = static_cast<uint16_t *>(rt.alloc_host((ref.size() + guard) * sizeof(uint16_t)));
     std::fill_n(o16, ref.size() + guard, 0x7e00);
     L.synchronize();
-    const uint32_t sub_groups = cs.heads == 16u ? 16u : Q_ATT_XMX_SG;
+    const uint32_t sub_groups = cs.compact ? Q_ATT_COMPACT_SG : (cs.heads == 16u ? 16u : Q_ATT_XMX_SG);
+    if (cs.compact) module = "qwen4exp_attn_compact";
     const uint32_t rows = sub_groups / (hp / 8);
     L.launch(lib.get(card, module, "p_attn_xmx"), {dqt, dQ, dkh, dvh, nq, hp, nkv, dcells, dn, pp, o16}, 1,
              (n + rows - 1) / rows, 1, 16 * sub_groups);
