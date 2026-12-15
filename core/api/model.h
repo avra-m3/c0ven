@@ -60,6 +60,7 @@ struct Options {
   // Bytes of the host's reserved huge pages allowed for streamed target KV and slot checkpoints; 0: none.
   uint64_t kv_huge_bytes = 0;
   uint64_t checkpoint_huge_bytes = 0;
+  uint64_t huge_fallback_bytes = UINT64_MAX;  // ordinary memory available if KV or checkpoint mappings fail
   // A profile to choose the cached experts by (tools/route_profile.cpp); empty: the first experts of each layer;
   // none: the model's own.
   std::optional<std::string> routing_profile;

@@ -29,7 +29,7 @@ def test_fields_do_not_overlap():
 def test_sizes_from_the_header():
     """Sizes worked out by hand from engine_api.h, on x86-64."""
     assert abi.MAX_CARDS == 8
-    assert ctypes.sizeof(abi.CConfig) == 112
+    assert ctypes.sizeof(abi.CConfig) == 120
     assert ctypes.sizeof(abi.CInfo) == 368
     assert ctypes.sizeof(abi.CCard) == 120
     assert ctypes.sizeof(abi.CSettings) == 80

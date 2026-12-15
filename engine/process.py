@@ -643,7 +643,7 @@ def main(argv: list[str] | None = None) -> int:
             budget = dataclasses.replace(
                 probe_plan,
                 options=dataclasses.replace(options, ngram_in_ram=in_ram, ngram_hugetlb=ngram_huge),
-            ).host_page_budget()
+            ).host_page_budget(kv_staged=all(c.host_flag_polling for c in used[: probe_plan.cards]))
             options = dataclasses.replace(
                 options,
                 ngram_in_ram=in_ram,
@@ -668,7 +668,10 @@ def main(argv: list[str] | None = None) -> int:
         print(protocol.Error(None, f"memory plan: {exc}").encode(), flush=True)
         return 1
     if options.hugetlb_pool is not None:
-        config = dataclasses.replace(config, hugetlb_arena=True)
+        limit = host_limit(plan.options)
+        config = dataclasses.replace(
+            config, hugetlb_arena=True, huge_fallback_bytes=None if limit is None else limit - plan.host_bytes
+        )
         if (short := plan.arena_bytes - plan.arena_reserved_bytes) > 0:
             log.warning(
                 "--hugepages: the reserved huge pages hold %.1f of the arena's %.1f GiB; the other %.1f GiB is in"

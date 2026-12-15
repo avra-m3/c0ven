@@ -241,6 +241,15 @@ def test_host_page_budget_strict_adr0070_order(tmp_path: Path):
     assert b_partial.unassigned == 0
 
 
+def test_kv_slab_packs_buffers_without_padding() -> None:
+    from engine.models.qwen4 import setup as qwen4_setup  # noqa: PLC0415
+
+    page = 2 << 20
+    opts = plan_options(cards=2, slots=1, context=32_768, kv_tokens=34_888, hugetlb_pool=64 * GIB, huge_page=page)
+    _, p = qwen4_setup.open_config(None, opts, draft=None)
+    assert p.host_page_budget().kv == 181 * page
+
+
 def test_host_page_budget_qwen4_deployed_saves_ordinary_ram(tmp_path: Path):
     from engine.models.qwen4 import setup as qwen4_setup  # noqa: PLC0415
 
@@ -276,7 +285,7 @@ def test_host_page_budget_2mib_rounding_and_validation(tmp_path: Path):
     from engine.memory_plan import MIB  # noqa: PLC0415
 
     h = a_host(tmp_path, free_pages=30 * 512, page_kib=2048, available_gib=40)
-    opts = options_for(h, slots=1, context=16_384, checkpoints=2, hugetlb_pool=30 * GIB, huge_page=2 * MIB)
+    opts = options_for(h, slots=1, context=65_536, checkpoints=2, hugetlb_pool=30 * GIB, huge_page=2 * MIB)
     p = plan(MODEL, opts)
     b = p.host_page_budget()
     target_kv = p.streamed_kv_bytes - p.draft_kv_bytes
@@ -288,3 +297,32 @@ def test_host_page_budget_2mib_rounding_and_validation(tmp_path: Path):
     bad = replace(p, options=replace(p.options, ngram_hugetlb=p.hugetlb_left + GIB))
     with pytest.raises(ValueError, match="ngram_hugetlb"):
         bad.host_page_budget()
+
+
+def test_resident_flash_next_kv_leaves_the_last_page_for_checkpoints():
+    o = plan_options(context=16_384, slots=1, checkpoints=4, huge_page=GIB)
+    claim = plan(MODEL, replace(o, hugetlb_pool=64 * GIB)).arena_hugetlb_claim
+    p = plan(MODEL, replace(o, hugetlb_pool=claim + GIB))
+    assert p.streamed_kv_bytes == p.draft_kv_bytes
+    assert p.host_page_budget().kv == 0
+    assert p.host_page_budget().checkpoints == GIB
+
+
+def test_grouped_flash_next_rounds_to_page_classes():
+    grouped = model_memory(from_tsv(), cards=3, widths=(2, 1))
+    p = plan(grouped, plan_options(cards=3, context=32_768, kv_tokens=32_769))
+    assert p.streamed_kv_bytes - p.draft_kv_bytes == 8194 * 4 * grouped.kv_cell_host
+
+
+def test_no_host_polling_leaves_kv_in_ordinary_ram():
+    o = plan_options(context=65_536, slots=1, checkpoints=4, huge_page=GIB)
+    claim = plan(MODEL, replace(o, hugetlb_pool=64 * GIB)).arena_hugetlb_claim
+    p = plan(MODEL, replace(o, hugetlb_pool=claim + GIB))
+    assert p.host_page_budget().kv == GIB
+    budget = p.host_page_budget(kv_staged=False)
+    assert budget.kv == 0
+    assert budget.checkpoints == GIB
+    placed = plan(MODEL, replace(p.options, checkpoint_hugetlb=budget.checkpoints))
+    assert placed.host_bytes == p.host_bytes - p.checkpoint_bytes
+    with pytest.raises(ValueError, match="host memory"):
+        plan(MODEL, replace(placed.options, ram_max=placed.host_bytes - 1))

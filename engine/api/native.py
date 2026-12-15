@@ -193,6 +193,7 @@ def cards(path: Path | None = None) -> list[Card]:
                     int(c.pcie_gen),
                     int(c.pcie_width),
                     int(c.pcie_bytes_per_s),
+                    host_flag_polling=bool(c.host_flag_polling),
                 )
                 for c in found[: n.value]
             ]
@@ -435,6 +436,9 @@ class NativeEngine:
         c.ngram_huge_bytes = config.ngram_hugetlb
         c.kv_huge_bytes = config.kv_hugetlb
         c.checkpoint_huge_bytes = config.checkpoint_hugetlb
+        if config.huge_fallback_bytes is not None:
+            c.flags |= abi.ConfigFlag.LIMIT_HUGE_FALLBACK
+            c.huge_fallback_bytes = config.huge_fallback_bytes
         if config.reserve_bytes:
             c.reserve_bytes = config.reserve_bytes
         self._draft_dir = config.draft_dir.encode()

@@ -884,7 +884,6 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
       if (zeEventHostSignal((*pevents_)[pev(kind, l, c)]) != ZE_RESULT_SUCCESS) ze::mark_stuck();
   };
   std::vector<std::jthread> fetchers;
-  std::vector<std::jthread> kv_workers;
   std::vector<std::exception_ptr> kv_err(ncards_);
   bool has_short = false;
   for (uint32_t r = 0; r < nruns; r++) has_short |= runs[r].n <= PROMPT_SHORT_RUN;
@@ -911,6 +910,8 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
                 [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
     }
   }
+  // Even when a stuck queue skips cleanup, join before destroying the workers' captures.
+  std::vector<std::jthread> kv_workers;
   uint32_t submitted = 0, next_cpu = 0;
   bool ngram_signaled = false;
   auto drain = [&] {

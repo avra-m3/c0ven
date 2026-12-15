@@ -71,6 +71,7 @@ void Model::alloc_checkpoints(uint32_t count, uint64_t slot_bytes, std::vector<u
       info_.huge_pages_mapped_bytes = host_pool_->total_mapped_bytes();
       return;
     }
+    host_pool_->check_fallback(HostPoolTag::checkpoints, total, opt_.huge_fallback_bytes);
   }
   try {
     for (uint32_t i = 0; i < count; i++) out[i] = static_cast<uint8_t *>(rt_->alloc_host(slot_bytes));
@@ -84,14 +85,12 @@ void Model::alloc_checkpoints(uint32_t count, uint64_t slot_bytes, std::vector<u
 }
 
 void Model::free_checkpoints(std::vector<uint8_t *> &ptrs) {
-  bool pooled = false;
-  for (uint8_t *p : ptrs)
-    if (p && host_pool_ && host_pool_->contains(p)) {
-      pooled = true;
-      break;
-    }
-  if (pooled) {
+  // A failed wake can leave a slab without any published slot pointers.
+  if (host_pool_ && host_pool_->slab(HostPoolTag::checkpoints)) {
     host_pool_->release_slab(HostPoolTag::checkpoints);
+    if (ckpt_bounce_) rt_->free(ckpt_bounce_);
+    ckpt_bounce_ = nullptr;
+    ckpt_bounce_bytes_ = 0;
   } else {
     for (uint8_t *p : ptrs)
       if (p) rt_->free(p);

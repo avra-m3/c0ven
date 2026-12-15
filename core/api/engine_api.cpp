@@ -1358,6 +1358,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     opt.ngram_huge_bytes = config->ngram_huge_bytes;
     opt.kv_huge_bytes = config->kv_huge_bytes;
     opt.checkpoint_huge_bytes = config->checkpoint_huge_bytes;
+    if (config->flags & ENGINE_CONFIG_LIMIT_HUGE_FALLBACK) opt.huge_fallback_bytes = config->huge_fallback_bytes;
     auto e = std::make_unique<engine_ctx>();
     e->model = opener(config->model_path, opt);
     e->image_shape = e->model->image_shape();
@@ -2049,6 +2050,7 @@ engine_status engine_cards(engine_card *cards, uint32_t cap, uint32_t *n) {
       o.xe_cores = c.xe_cores;
       o.pcie_gen = c.pcie_gen;
       o.pcie_width = c.pcie_width;
+      o.host_flag_polling = c.host_flag_polling;
       o.pcie_bytes_per_s = c.pcie_bytes_per_s;
     }
     return ENGINE_OK;
@@ -2069,6 +2071,7 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_config, draft_max), ROW(engine_config, draft_min_p), ROW(engine_config, vision_path),
       ROW(engine_config, kv_pages), ROW(engine_config, kv_resident_cells), ROW(engine_config, ngram_huge_bytes),
       ROW(engine_config, kv_huge_bytes), ROW(engine_config, checkpoint_huge_bytes),
+      ROW(engine_config, huge_fallback_bytes),
       SIZE(engine_config),
       ROW(engine_info, api_version), ROW(engine_info, cards), ROW(engine_info, slots), ROW(engine_info, max_ctx),
       ROW(engine_info, experts_per_layer), ROW(engine_info, vocab), ROW(engine_info, device_bytes),
@@ -2125,7 +2128,7 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_slot_stats, lookup_accepted), SIZE(engine_slot_stats),
       ROW(engine_card, name), ROW(engine_card, pci), ROW(engine_card, memory), ROW(engine_card, device_id),
       ROW(engine_card, ip_version), ROW(engine_card, xe_cores), ROW(engine_card, pcie_gen),
-      ROW(engine_card, pcie_width), ROW(engine_card, reserved), ROW(engine_card, pcie_bytes_per_s), SIZE(engine_card),
+      ROW(engine_card, pcie_width), ROW(engine_card, host_flag_polling), ROW(engine_card, pcie_bytes_per_s), SIZE(engine_card),
       ROW(engine_abi_row, name), ROW(engine_abi_row, offset), ROW(engine_abi_row, size), SIZE(engine_abi_row),
   };
 #undef ROW

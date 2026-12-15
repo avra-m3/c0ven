@@ -229,12 +229,12 @@ and the drafter: `model_memory` in `engine/models/qwen4exp/memory.py`, about 3.4
 
 ### The reserve per sequence, per card
 
-| Context | K and V (one head, at most 32,768 cells) | Indexer keys (half the blocks) | Recurrent state (half the heads) | Draft KV (half) | Per sequence |
+| Context | K and V (one head, at most 32,768 cells) | Indexer keys (half the blocks) | Recurrent state (half the heads, full PLE history) | Draft KV (half) | Per sequence |
 | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4,096 | 26,738,688 | 3,342,336 | 59,019,264 | 17,825,792 | 106,926,080 |
-| 32,768 | 213,909,504 | 26,738,688 | 59,019,264 | 17,825,792 | 317,493,248 |
-| 131,072 | 213,909,504 | 106,954,752 | 59,019,264 | 17,825,792 | 397,709,312 |
-| 262,144 | 213,909,504 | 213,909,504 | 59,019,264 | 17,825,792 | 504,664,064 |
+| 4,096 | 26,738,688 | 3,342,336 | 59,203,584 | 17,825,792 | 107,110,400 |
+| 32,768 | 213,909,504 | 26,738,688 | 59,203,584 | 17,825,792 | 317,677,568 |
+| 131,072 | 213,909,504 | 106,954,752 | 59,203,584 | 17,825,792 | 397,893,632 |
+| 262,144 | 213,909,504 | 213,909,504 | 59,203,584 | 17,825,792 | 504,848,384 |
 
 ### What is left for experts
 
@@ -243,36 +243,36 @@ hold the same count: floor(free / 1,023,200).
 
 | Sequences x context | Free per card | Experts cached | Share of 24,576 | Not cached |
 | --- | ---: | ---: | ---: | ---: |
-| 1 x 32K | 19,379,424,256 | 18,940 | 77.1% | 5,636 |
-| 2 x 32K | 19,061,931,008 | 18,629 | 75.8% | 5,947 |
-| 4 x 32K | 18,426,944,512 | 18,009 | 73.3% | 6,567 |
-| 1 x 262K | 19,192,253,440 | 18,757 | 76.3% | 5,819 |
-| 2 x 262K | 18,687,589,376 | 18,263 | 74.3% | 6,313 |
-| 4 x 262K | 17,678,261,248 | 17,277 | 70.3% | 7,299 |
+| 1 x 32K | 19,379,239,936 | 18,939 | 77.1% | 5,637 |
+| 2 x 32K | 19,061,562,368 | 18,629 | 75.8% | 5,947 |
+| 4 x 32K | 18,426,207,232 | 18,008 | 73.3% | 6,568 |
+| 1 x 262K | 19,192,069,120 | 18,756 | 76.3% | 5,820 |
+| 2 x 262K | 18,687,220,736 | 18,263 | 74.3% | 6,313 |
+| 4 x 262K | 17,677,523,968 | 17,276 | 70.3% | 7,300 |
 
-Spot check: 1 x 262K: 19,696,917,504 - 504,664,064 = 19,192,253,440; / 1,023,200 = 18,757.1, so 18,757.
+Spot check: 1 x 262K: 19,696,917,504 - 504,848,384 = 19,192,069,120; / 1,023,200 = 18,756.9, so 18,756.
 
 ### RAM for the tensor split
 
-Pinned means Level Zero host memory (`zeMemAllocHost`), which both cards and the CPU read. Streamed KV per sequence
-is K and V for the whole context plus the draft window: 13,056 x context + 35,651,584.
+Pinned means Level Zero host memory (`zeMemAllocHost`), which both cards and the CPU read. The plan counts the
+35,651,584 B draft window per sequence. When the KV pool exceeds the resident window it adds 13,056 B per pool cell
+for target K and V. The table gives each sequence its full context in the pool.
 
 | Sequences x context | Arena: every expert | Arena: only the experts not cached | Streamed KV | Pinned, every expert | Pinned, not cached only |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1 x 32K | 46.84 GiB | 10.74 GiB | 0.43 GiB | 47.27 GiB | 11.17 GiB |
-| 4 x 32K | 46.84 GiB | 12.52 GiB | 1.73 GiB | 48.56 GiB | 14.24 GiB |
+| 1 x 32K | 46.84 GiB | 10.74 GiB | 0.03 GiB | 46.87 GiB | 10.78 GiB |
+| 4 x 32K | 46.84 GiB | 12.52 GiB | 0.13 GiB | 46.97 GiB | 12.65 GiB |
 | 1 x 262K | 46.84 GiB | 11.09 GiB | 3.22 GiB | 50.06 GiB | 14.31 GiB |
 | 2 x 262K | 46.84 GiB | 12.03 GiB | 6.44 GiB | 53.28 GiB | 18.47 GiB |
-| 4 x 262K | 46.84 GiB | 13.91 GiB | 12.88 GiB | 59.72 GiB | 26.79 GiB |
+| 4 x 262K | 46.84 GiB | 13.91 GiB | 12.88 GiB | 59.72 GiB | 26.80 GiB |
 
 The arena of experts not cached is (24,576 - cached) x 2,046,400 B, from the table above. With `--hugepages`, the
 engine's `HostPool` places the arena, the n-gram table or row cache, target streamed KV, and checkpoints in reserved
 huge pages in that order when pages remain ([ADR-0093](../adr/0093-hugetlb-host-pool.md)), counting those slabs apart
-from ordinary `MemAvailable`. Beside the pinned memory:
-the n-gram row cache (0.09-1.41 GiB for 1M-16M rows of 90 B), checkpoints (118,038,528 B each in this plan; about
-4.25 GiB each in the core at 262K, [record](MEASUREMENTS.md#2026-10-16-engine-start-and-quit)) and the two Python
-processes (the engine's measured 0.40-0.42 GiB RSS at `READY`, same record; the front end's not measured). These are
-ordinary memory, not large contiguous pages. Level Zero's host allocations do not count against the user's lock limit
+from ordinary `MemAvailable`. The table excludes the n-gram row cache, checkpoints and the two Python processes.
+Each checkpoint holds 118,407,168 B: the GDN state plus two copies of the layer 1 PLE history, one per card.
+The engine process uses [0.40-0.42 GiB RSS at `READY`](MEASUREMENTS.md#2026-10-16-engine-start-and-quit);
+the front end is unmeasured. Level Zero's host allocations do not count against the user's lock limit
 ([the host memory record](MEASUREMENTS.md#2026-10-12-host-memory)).
 
 With `--hugepages` the arena takes the host's free reserved huge pages first, and the plan keeps for it the pieces it
@@ -295,7 +295,7 @@ Measured on the host on 2026-10-13, with nothing else on the cards ([the design-
 | Allocated before the host began to swap (compaction and page-cache reclaim from ~12 GiB on) | ~25 GiB |
 | The same probe on 2026-10-12, before swapping | 45 GiB |
 
-One or two sequences with the not-cached arena (11.2-18.5 GiB) fit inside the range where the host only compacts
+One or two sequences with the not-cached arena (10.8-18.5 GiB) fit inside the range where the host only compacts
 and reclaims page cache. Four at 262K (26.8 GiB) reach the edge. An arena of every expert does not fit.
 
 ## Experts in three tiers

@@ -336,7 +336,7 @@ void Model::init_kv_host(bool first) {
       const uint64_t row_bytes = (uint64_t)card->nkv * shape_.kv_head_bytes();
       const uint64_t layer_bytes = (uint64_t)kv_pages_ * KV_PAGE_CELLS * row_bytes;
       for (uint32_t l = card->l0; l < card->l1; l++)
-        if (card->layers[l].attn) total_kv_bytes += 2 * align256(layer_bytes);
+        if (card->layers[l].attn) total_kv_bytes += 2 * layer_bytes;
     }
     if (opt_.kv_huge_bytes > 0) {
       if (!host_poll_) {
@@ -350,6 +350,7 @@ void Model::init_kv_host(bool first) {
                        total_kv_bytes / 1073741824.0);
       }
     }
+    if (!slab && opt_.kv_huge_bytes) host_pool_->check_fallback(HostPoolTag::kv, total_kv_bytes, opt_.huge_fallback_bytes);
     if (slab) {
       kv_staged_ = true;
       for (const auto &card : cards_) {
@@ -358,8 +359,9 @@ void Model::init_kv_host(bool first) {
           const Layer &L = card->layers[l];
           if (!L.attn) continue;
           const size_t h = ((size_t)card->c * shape_.attn_layers() + L.idx) * 2;
-          kv_host_[h] = slab->carve(layer_bytes, 256);
-          kv_host_[h + 1] = slab->carve(layer_bytes, 256);
+          // Only the CPU reads this slab. Each KV page spans whole cache lines; the plan allows no padding.
+          kv_host_[h] = slab->carve(layer_bytes, 64);
+          kv_host_[h + 1] = slab->carve(layer_bytes, 64);
         }
       }
       kvs_req_stride_ = ((2 + kvs_max_miss(shape_) + 15) / 16) * 16;

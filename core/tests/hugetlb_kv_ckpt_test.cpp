@@ -1,4 +1,4 @@
-// Level 5/6 GPU test: reserved huge-page backing for checkpoints and staged KV streaming on Qwen4.
+// Reserved huge-page backing for checkpoints and staged KV streaming on both Qwen models.
 // Verifies C ABI hugetlb reporting, /proc/self/smaps Private_Hugetlb mappings, sleep/wake slab reacquisition,
 // multi-chunk prefill (p_kv16_new + p_kv16_tile), packed short+long prompts (p_short_pack + p_attn_rows_staged),
 // decode hits & misses, copy_cells/read_pages/write_pages, and bit-for-bit agreement with ordinary pinned memory.
@@ -13,7 +13,13 @@
 #include <vector>
 
 #include "engine_api.h"
+#ifdef TEST_QWEN4
 #include "models/qwen4/model.h"
+namespace tested = engine::qwen4;
+#else
+#include "models/qwen4exp/model.h"
+namespace tested = engine::qwen4exp;
+#endif
 #include "test_util.h"
 
 using namespace engine;
@@ -23,17 +29,20 @@ namespace {
 uint64_t free_hugepage_bytes() {
   std::ifstream f("/proc/meminfo");
   if (!f) return 0;
-  uint64_t free_pages = 0, page_kib = 0;
+  uint64_t free_pages = 0, reserved = 0, page_kib = 0;
   for (std::string line; std::getline(f, line);) {
     if (line.rfind("HugePages_Free:", 0) == 0) {
       std::istringstream ss(line.substr(15));
       ss >> free_pages;
+    } else if (line.rfind("HugePages_Rsvd:", 0) == 0) {
+      std::istringstream ss(line.substr(15));
+      ss >> reserved;
     } else if (line.rfind("Hugepagesize:", 0) == 0) {
       std::istringstream ss(line.substr(13));
       ss >> page_kib;
     }
   }
-  return free_pages * page_kib * 1024ull;
+  return free_pages > reserved ? (free_pages - reserved) * page_kib * 1024ull : 0;
 }
 
 bool has_private_hugetlb_mapping() {
@@ -49,7 +58,7 @@ bool has_private_hugetlb_mapping() {
   return false;
 }
 
-bool same_candidates(const std::vector<qwen4::Candidate> &a, const std::vector<qwen4::Candidate> &b) {
+bool same_candidates(const std::vector<Candidate> &a, const std::vector<Candidate> &b) {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); i++) {
     if (a[i].token != b[i].token || std::memcmp(&a[i].logit, &b[i].logit, 4) != 0) return false;
@@ -58,13 +67,13 @@ bool same_candidates(const std::vector<qwen4::Candidate> &a, const std::vector<q
 }
 
 struct TraceResult {
-  std::vector<std::vector<qwen4::Candidate>> snaps;
+  std::vector<std::vector<Candidate>> snaps;
   std::vector<uint8_t> ckpt0_bytes;
   std::vector<uint8_t> page0_bytes;
 };
 
 TraceResult run_kv_trace(const std::string &path, uint64_t kv_huge_bytes) {
-  qwen4::Options opt;
+  Options opt;
   opt.hugetlb_arena = true;
   opt.slots = 2;
   opt.max_ctx = 40960;
@@ -75,7 +84,7 @@ TraceResult run_kv_trace(const std::string &path, uint64_t kv_huge_bytes) {
   opt.adapt_swaps = false;
   opt.share_kv = false;
 
-  qwen4::Model model(path, opt);
+  tested::Model model(path, opt);
   const auto &info = model.info();
   if (kv_huge_bytes > 0) {
     if (info.arena_bytes > 0) {
@@ -95,11 +104,11 @@ TraceResult run_kv_trace(const std::string &path, uint64_t kv_huge_bytes) {
   std::vector<int32_t> seed(kSeedLen);
   for (uint32_t i = 0; i < kSeedLen; i++) seed[i] = (int32_t)((733u * i + 17u) % 150000u) + 10;
 
-  std::vector<qwen4::Candidate> last;
+  std::vector<Candidate> last;
   for (uint32_t pos = 0; pos < kSeedLen;) {
     const uint32_t n = std::min<uint32_t>(4096, kSeedLen - pos);
-    const int32_t p1 = pos > 0 ? seed[pos - 1] : qwen4::kNoToken;
-    const int32_t p2 = pos > 1 ? seed[pos - 2] : qwen4::kNoToken;
+    const int32_t p1 = pos > 0 ? seed[pos - 1] : kNoToken;
+    const int32_t p2 = pos > 1 ? seed[pos - 2] : kNoToken;
     last = model.prompt(0, pos, seed.data() + pos, n, p1, p2);
     pos += n;
   }
@@ -110,9 +119,9 @@ TraceResult run_kv_trace(const std::string &path, uint64_t kv_huge_bytes) {
   std::vector<int32_t> long_cont(96);
   for (uint32_t i = 0; i < long_cont.size(); i++) long_cont[i] = (int32_t)((911u * i + 5u) % 150000u) + 10;
   const std::vector<int32_t> short_run = {120, 450, 890, 1234, 5678, 9012, 345, 678};
-  const qwen4::Model::PromptRun runs[2] = {
+  const tested::Model::PromptRun runs[2] = {
       {0, kSeedLen, long_cont.data(), (uint32_t)long_cont.size(), seed.back(), seed[seed.size() - 2]},
-      {1, 0, short_run.data(), (uint32_t)short_run.size(), qwen4::kNoToken, qwen4::kNoToken},
+      {1, 0, short_run.data(), (uint32_t)short_run.size(), kNoToken, kNoToken},
   };
   auto packed = model.prompt_runs(runs, 2);
   res.snaps.push_back(packed[0]);
@@ -122,7 +131,7 @@ TraceResult run_kv_trace(const std::string &path, uint64_t kv_huge_bytes) {
   int32_t tok0 = packed[0][0].token, p1_0 = long_cont.back();
   int32_t tok1 = packed[1][0].token, p1_1 = short_run.back();
   for (uint32_t d = 0; d < 3; d++) {
-    const qwen4::StepIn batch[2] = {
+    const StepIn batch[2] = {
         {0, kSeedLen + (uint32_t)long_cont.size() + d, tok0, p1_0, long_cont[long_cont.size() - 2]},
         {1, (uint32_t)short_run.size() + d, tok1, p1_1, short_run[short_run.size() - 2]},
     };
@@ -285,11 +294,21 @@ void test_c_abi_checkpoints_and_sleep(const std::string &path) {
 
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
+#ifdef TEST_QWEN4
   const char *file = std::getenv("QWEN4_35B_GGUF");
   if (!file || !*file) return test::skip("set QWEN4_35B_GGUF");
   if (free_hugepage_bytes() < (8ull << 30)) return test::skip("host has < 8 GiB free reserved huge pages");
-
   const std::string path = file;
+#else
+  const std::string path = test::model_path();
+  if (path.empty()) return test::skip("set FLASH_MODEL or FLASH_MODEL_DIR");
+  if (free_hugepage_bytes() < (32ull << 30)) return test::skip("host has < 32 GiB free reserved huge pages");
+#endif
+  {
+    ze::Runtime rt(1);
+    for (const auto &card : rt.cards())
+      if (!card.host_flag_polling) return test::skip("staged KV requires host flag polling");
+  }
   const TraceResult ref = run_kv_trace(path, 0);
   const TraceResult staged = run_kv_trace(path, 4ull << 30);
 

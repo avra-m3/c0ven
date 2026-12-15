@@ -5,9 +5,8 @@
 
 #include <cstdint>
 #include <cstdio>
-#include <map>
 #include <stdexcept>
-#include <vector>
+#include <thread>
 
 #include "test_util.h"
 
@@ -16,11 +15,6 @@ using namespace engine;
 namespace {
 
 struct FakeAllocator {
-  struct Block {
-    std::vector<uint8_t> storage;
-    int flags = 0;
-  };
-  std::map<uint8_t *, Block> blocks;
   size_t map_calls = 0;
   size_t unmap_calls = 0;
   bool fail_hugetlb = false;
@@ -34,20 +28,30 @@ struct FakeAllocator {
             errno = ENOMEM;
             return MAP_FAILED;
           }
-          if (addr != nullptr && (flags & MAP_FIXED)) return addr;
-          auto buf = std::vector<uint8_t>(len, 0);
-          uint8_t *p = buf.data();
-          blocks.emplace(p, Block{std::move(buf), flags});
-          return p;
+          // Exercise real address ranges without committing gigabytes in the CPU suite.
+          return mmap(addr, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | (flags & MAP_FIXED), -1, 0);
         },
-        .unmap = [this](void *addr, size_t /*len*/) -> int {
+        .unmap = [this](void *addr, size_t len) -> int {
           ++unmap_calls;
-          blocks.erase(static_cast<uint8_t *>(addr));
-          return 0;
+          const int rc = munmap(addr, len);
+          EXPECT(rc == 0, "unmap failed");
+          return rc;
         },
     };
   }
 };
+
+void test_kv_cache_line_packing() {
+  FakeAllocator fake;
+  constexpr size_t page = 2 << 20;
+  HostPool pool(fake.hooks(page));
+  // Two ranks, ten attention layers, 8,722 four-cell pages per K or V buffer.
+  constexpr size_t buffer = 8722 * 1088;
+  HostSlab *kv = pool.alloc_slab(HostPoolTag::kv, 40 * buffer, 181 * page);
+  EXPECT(kv != nullptr, "KV needs exactly 181 huge pages");
+  for (size_t i = 0; i < 40; ++i)
+    EXPECT(kv->carve(buffer, 64) == kv->base() + i * buffer, "unexpected KV padding");
+}
 
 void test_slab_rounding_and_carve(size_t page_size) {
   FakeAllocator fake;
@@ -74,7 +78,7 @@ void test_slab_rounding_and_carve(size_t page_size) {
     EXPECT(pool.contains(kv->base()), "contains base");
     EXPECT(pool.contains(kv->base() + payload - 1), "contains payload end");
     EXPECT(pool.contains(kv->base() + expected_mapped - 1), "contains mapped end");
-    EXPECT(!pool.contains(kv->base() - 1), "contains before base");
+    EXPECT(!pool.contains(reinterpret_cast<void *>(reinterpret_cast<uintptr_t>(kv->base()) - 1)), "contains before base");
     EXPECT(!pool.contains(kv->base() + expected_mapped), "contains past end");
     EXPECT(!pool.contains(nullptr), "contains nullptr");
 
@@ -98,7 +102,7 @@ void test_slab_rounding_and_carve(size_t page_size) {
     EXPECT(reacquired != nullptr, "reacquire after release should succeed");
     EXPECT(pool.mapped_bytes(HostPoolTag::checkpoints) == page_size, "reacquired mapped mismatch");
   }
-  EXPECT(fake.blocks.empty(), "destructor must unmap all slabs");
+  EXPECT(fake.map_calls == fake.unmap_calls, "destructor must unmap all slabs");
 }
 
 void test_budget_and_fallback() {
@@ -120,6 +124,34 @@ void test_budget_and_fallback() {
   EXPECT(pool.alloc_arena_piece(1ull << 30, 0) == nullptr, "failed arena piece returns nullptr");
   EXPECT(pool.alloc_arena_piece(1ull << 30, 1) == nullptr, "second failed arena piece returns nullptr");
   EXPECT(pool.mapped_bytes(HostPoolTag::arena) == 0, "failed arena piece adds no mapped bytes");
+}
+
+void test_fallback_limit() {
+  HostPool pool;
+  auto refused = [&](HostPoolTag tag, uint64_t bytes, uint64_t limit) {
+    try {
+      pool.check_fallback(tag, bytes, limit);
+      return false;
+    } catch (const std::runtime_error &) {
+      return true;
+    }
+  };
+  EXPECT(refused(HostPoolTag::kv, 1, 0), "zero headroom must forbid fallback");
+  EXPECT(refused(HostPoolTag::checkpoints, 101, 100), "checkpoint pool alone exceeds the limit");
+  pool.check_fallback(HostPoolTag::kv, 60, 100);
+  EXPECT(refused(HostPoolTag::checkpoints, 41, 100), "checkpoint pool must account for pinned KV");
+  for (int wake = 0; wake < 2; wake++) pool.check_fallback(HostPoolTag::checkpoints, 40, 100);
+}
+
+void test_lookup_during_arena_growth() {
+  FakeAllocator fake;
+  HostPool pool(fake.hooks(4096));
+  const auto *checkpoint = pool.alloc_slab(HostPoolTag::checkpoints, 4096, 4096);
+  EXPECT(checkpoint, "checkpoint allocation failed");
+  std::jthread swaps([&] {
+    for (size_t i = 0; i < 256; i++) EXPECT(pool.alloc_arena_piece(4096, i), "arena growth failed");
+  });
+  for (int i = 0; i < 4096; i++) EXPECT(pool.contains(checkpoint->base()), "lost checkpoint during arena growth");
 }
 
 void test_multi_tag_accounting() {
@@ -151,9 +183,12 @@ void test_multi_tag_accounting() {
 }  // namespace
 
 int main() {
+  test_kv_cache_line_packing();
   test_slab_rounding_and_carve(2ull << 20);
   test_slab_rounding_and_carve(1ull << 30);
   test_budget_and_fallback();
+  test_fallback_limit();
+  test_lookup_during_arena_growth();
   test_multi_tag_accounting();
   std::printf("PASS: host_pool_test\n");
   return 0;

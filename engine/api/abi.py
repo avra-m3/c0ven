@@ -22,7 +22,8 @@ version 22 the n-gram table or its cache in them (`ngram_huge_bytes`) and the ca
 (ADR-0070); version 24 widens per-card `engine_info` arrays to `MAX_CARDS` (8); version 25 the disk tier's files:
 `engine_save_pages`, `engine_load_pages`, `engine_save_checkpoint` and `engine_load_checkpoint` (ADR-0083).
 Version 26 adds the page class count and disk layout key.
-Version 27 adds `kv_huge_bytes` and `checkpoint_huge_bytes` to `engine_config`, and `arena_huge_bytes`, `kv_huge_bytes`,
+Version 27 reports host flag polling in `engine_card` and adds `kv_huge_bytes`, `checkpoint_huge_bytes` and
+`huge_fallback_bytes` to `engine_config`, and `arena_huge_bytes`, `kv_huge_bytes`,
 `checkpoint_huge_bytes` and `huge_pages_mapped_bytes` to `engine_info`.
 """
 
@@ -66,6 +67,7 @@ class ConfigFlag(IntEnum):
     SHARE_KV = 8
     NGRAM_RAM = 16
     HUGETLB = 32
+    LIMIT_HUGE_FALLBACK = 64
 
 
 class CEventKind(IntEnum):
@@ -120,6 +122,7 @@ class CConfig(ctypes.Structure):
         ("ngram_huge_bytes", ctypes.c_uint64),
         ("kv_huge_bytes", ctypes.c_uint64),
         ("checkpoint_huge_bytes", ctypes.c_uint64),
+        ("huge_fallback_bytes", ctypes.c_uint64),
     )
 
 
@@ -324,7 +327,7 @@ class CCard(ctypes.Structure):
         ("xe_cores", ctypes.c_uint32),
         ("pcie_gen", ctypes.c_int32),
         ("pcie_width", ctypes.c_int32),
-        ("reserved", ctypes.c_uint32),
+        ("host_flag_polling", ctypes.c_uint32),
         ("pcie_bytes_per_s", ctypes.c_int64),
     )
 

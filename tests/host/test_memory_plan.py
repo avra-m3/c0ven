@@ -67,17 +67,17 @@ def test_a_dflash_drafter_counts_the_mtp_layers_ring(monkeypatch: pytest.MonkeyP
 def test_the_sizes_follow_the_layers():
     """MEMORY_BUDGET.md's sizes for this file. Half its layers are 6 attention and 18 DeltaNet."""
     assert (MODEL.layers, MODEL.experts) == (48, 48 * 512)
-    assert (MODEL.kv_cell_host, MODEL.checkpoint_bytes) == (13_056, 118_038_528)
+    assert (MODEL.kv_cell_host, MODEL.checkpoint_bytes) == (13_056, 118_407_168)
     half = model_memory(TensorTable(tuple(t for t in TABLE.tensors if t.layer < 24), fields=TABLE.fields))
     assert (half.layers, half.experts) == (24, 24 * 512)
     assert half.kv_cell_host == 6 * 1_088
     assert half.indexer_cell_per_card == 6 * 136 // 2
-    assert half.checkpoint_bytes == 18 * 3_268_608 + 368_640
+    assert half.checkpoint_bytes == 18 * 3_268_608 + 2 * 368_640
 
 
 @pytest.mark.parametrize(
     ("context", "expected"),
-    [(4_096, 106_926_080), (32_768, 317_493_248), (131_072, 397_709_312), (262_144, 504_664_064)],
+    [(4_096, 107_110_400), (32_768, 317_677_568), (131_072, 397_893_632), (262_144, 504_848_384)],
 )
 def test_reserve_per_sequence(context: int, expected: int):
     """MEMORY_BUDGET.md, "The reserve per sequence, per card"."""
@@ -86,7 +86,7 @@ def test_reserve_per_sequence(context: int, expected: int):
 
 @pytest.mark.parametrize(
     ("slots", "context", "cached"),
-    [(1, 32_768, 18_940), (2, 32_768, 18_629), (4, 32_768, 18_009), (1, 262_144, 18_757), (4, 262_144, 17_277)],
+    [(1, 32_768, 18_939), (2, 32_768, 18_629), (4, 32_768, 18_008), (1, 262_144, 18_756), (4, 262_144, 17_276)],
 )
 def test_experts_with_every_weight_halved(slots: int, context: int, cached: int):
     """MEMORY_BUDGET.md halves every weight outside the experts; with its figures the plan gives its counts."""
@@ -105,8 +105,8 @@ def test_the_split_rules_keep_some_weights_whole():
     half the dense bytes, and fewer experts than MEMORY_BUDGET.md counts."""
     p = plan(MODEL, plan_options(slots=1, context=262_144))
     assert MODEL.weights_per_card > 2_257_086_720
-    assert p.experts_cached < 18_757
-    assert p.free_per_card == 24_385_683_456 - MODEL.weights_per_card - 831_015_936 - p.working_per_card - 504_664_064
+    assert p.experts_cached < 18_756
+    assert p.free_per_card == 24_385_683_456 - MODEL.weights_per_card - 831_015_936 - p.working_per_card - 504_848_384
     assert p.experts_cached // 48 * (MODEL.expert_bytes // 2) * 48 + p.prompt_staging_per_card <= p.free_per_card
 
 
@@ -194,10 +194,10 @@ def test_the_checkpoints_are_pinned_at_the_cores_size():
     """A checkpoint is a slot's running state only, at any context; the KV of its positions stays in its pages
     (ADR-0033). The checkpoints are in the pinned total."""
     p = plan(MODEL, plan_options(slots=1, context=262_144, checkpoints=8))
-    assert p.checkpoint_bytes == 8 * 118_038_528
-    assert p.pinned_bytes == p.arena_bytes + p.streamed_kv_bytes + 8 * 118_038_528
+    assert p.checkpoint_bytes == 8 * 118_407_168
+    assert p.pinned_bytes == p.arena_bytes + p.streamed_kv_bytes + 8 * 118_407_168
     none = plan(MODEL, plan_options(slots=1, context=262_144, checkpoints=0))
-    assert none.pinned_bytes == p.pinned_bytes - 8 * 118_038_528
+    assert none.pinned_bytes == p.pinned_bytes - 8 * 118_407_168
 
 
 @pytest.mark.parametrize("slots", [1, 2, 4, 8])

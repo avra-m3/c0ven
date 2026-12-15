@@ -92,6 +92,7 @@ void *HostPool::alloc_arena_piece(size_t bytes, size_t piece_index) {
   if (bytes == 0) return nullptr;
   void *m = do_map(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB);
   if (m != MAP_FAILED) {
+    std::lock_guard lock(mappings_mu_);
     mappings_.push_back({static_cast<uint8_t *>(m), bytes, bytes, HostPoolTag::arena, true});
     return m;
   }
@@ -192,6 +193,14 @@ HostSlab *HostPool::alloc_slab(HostPoolTag tag, size_t payload_bytes, size_t bud
   return slabs_[idx].get();
 }
 
+void HostPool::check_fallback(HostPoolTag tag, uint64_t bytes, uint64_t limit) {
+  const uint64_t used = tag == HostPoolTag::checkpoints ? kv_fallback_bytes_ : 0;
+  if (used > limit || bytes > limit - used)
+    throw std::runtime_error(std::string(host_pool_tag_name(tag)) +
+                             ": huge-page fallback exceeds the ordinary host memory limit");
+  if (tag == HostPoolTag::kv) kv_fallback_bytes_ = bytes;
+}
+
 HostSlab *HostPool::slab(HostPoolTag tag) { return slabs_[tag_index(tag)].get(); }
 
 const HostSlab *HostPool::slab(HostPoolTag tag) const { return slabs_[tag_index(tag)].get(); }
@@ -203,6 +212,7 @@ void HostPool::release_slab(HostPoolTag tag) {
 }
 
 uint64_t HostPool::payload_bytes(HostPoolTag tag) const {
+  std::lock_guard lock(mappings_mu_);
   uint64_t sum = 0;
   for (const Mapping &m : mappings_)
     if (m.tag == tag && m.hugetlb) sum += m.payload_bytes;
@@ -210,6 +220,7 @@ uint64_t HostPool::payload_bytes(HostPoolTag tag) const {
 }
 
 uint64_t HostPool::mapped_bytes(HostPoolTag tag) const {
+  std::lock_guard lock(mappings_mu_);
   uint64_t sum = 0;
   for (const Mapping &m : mappings_)
     if (m.tag == tag && m.hugetlb) sum += m.mapped_bytes;
@@ -217,6 +228,7 @@ uint64_t HostPool::mapped_bytes(HostPoolTag tag) const {
 }
 
 uint64_t HostPool::total_mapped_bytes() const {
+  std::lock_guard lock(mappings_mu_);
   uint64_t sum = 0;
   for (const Mapping &m : mappings_)
     if (m.hugetlb) sum += m.mapped_bytes;
@@ -225,6 +237,7 @@ uint64_t HostPool::total_mapped_bytes() const {
 
 bool HostPool::contains(const void *p) const {
   if (!p) return false;
+  std::lock_guard lock(mappings_mu_);
   const auto addr = reinterpret_cast<uintptr_t>(p);
   for (const Mapping &m : mappings_) {
     const auto lo = reinterpret_cast<uintptr_t>(m.base);

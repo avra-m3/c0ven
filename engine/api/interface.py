@@ -164,6 +164,8 @@ class OpenConfig:
     """Budget of reserved huge pages the core may use for streamed host KV copies, bytes; 0: ordinary pinned memory."""
     checkpoint_hugetlb: int = 0
     """Budget of reserved huge pages the core may use for slot checkpoint buffers, bytes; 0: ordinary pinned memory."""
+    huge_fallback_bytes: int | None = None
+    """Ordinary bytes allowed for failed KV and checkpoint mappings together. None: unlimited; 0: fail the load."""
     max_cards: int = 0
     """Cards to use (1 to ENGINE_MAX_CARDS); 0 lets the core use up to ENGINE_MAX_CARDS."""
 
@@ -218,7 +220,7 @@ class EngineFacts:
     checkpoint_huge_bytes: int = 0
     """Checkpoint payload bytes backed by reserved huge pages."""
     huge_pages_mapped_bytes: int = 0
-    """Total reserved huge-page slab bytes mapped across arena, KV, and checkpoints."""
+    """Total reserved huge-page bytes mapped across arena, n-gram, KV and checkpoints, including page padding."""
     experts_floor: int | None = None
     """Experts per layer the core keeps room for with the whole KV pool backed; None: not reported."""
 

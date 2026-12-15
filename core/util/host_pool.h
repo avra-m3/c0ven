@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace engine {
@@ -74,6 +75,9 @@ class HostPool {
   const HostSlab *slab(HostPoolTag tag) const;
   void release_slab(HostPoolTag tag);
 
+  // Before pinning a failed slab's replacement. KV persists across wakes; each checkpoint pool replaces the last.
+  void check_fallback(HostPoolTag tag, uint64_t bytes, uint64_t limit);
+
   // Actual backed payload bytes per tag (or 0 when not backed in the pool).
   uint64_t payload_bytes(HostPoolTag tag) const;
   // Page-rounded MAP_HUGETLB bytes currently mapped per tag or across the entire pool.
@@ -103,7 +107,10 @@ class HostPool {
   Hooks hooks_;
   size_t huge_page_size_ = 0;
   bool arena_short_ = false;
+  uint64_t kv_fallback_bytes_ = 0;
   std::unique_ptr<HostSlab> slabs_[4];
+  // Only arena growth overlaps lookups. Other mappings change at open, sleep or wake with swaps stopped.
+  mutable std::mutex mappings_mu_;
   std::vector<Mapping> mappings_;
 };
 

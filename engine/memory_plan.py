@@ -483,7 +483,10 @@ class MemoryPlan:
                     ("n-gram table or cache in reserved huge pages", gib(o.ngram_hugetlb)),
                     ("streamed KV in reserved huge pages", gib(o.kv_hugetlb)),
                     ("checkpoints in reserved huge pages", gib(o.checkpoint_hugetlb)),
-                    ("unassigned reserved huge pages", gib(self.host_page_budget().unassigned)),
+                    (
+                        "unassigned reserved huge pages",
+                        gib(self.hugetlb_left - o.ngram_hugetlb - o.kv_hugetlb - o.checkpoint_hugetlb),
+                    ),
                 ]
                 if o.hugetlb_pool is not None
                 else []
@@ -751,8 +754,9 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     resident_cells = min(o.context, m.resident_cells)
     host_pages = pages
     if m.host_kv_only_if_streamed:
-        # The core rounds the pool up to the card count and sizes each slot's resident share in whole pages.
-        pool_pages = -(-pages // m.cards) * m.cards
+        # Each layer group stripes pages over its ranks, not over all physical cards.
+        classes = m.page_classes or m.cards
+        pool_pages = -(-pages // classes) * classes
         resident_pages = o.slots * -(-resident_cells // PAGE_CELLS)
         host_pages = pool_pages if 0 < resident_pages < pool_pages else 0
     streamed = host_pages * PAGE_CELLS * m.kv_cell_host + o.slots * m.draft_kv_host

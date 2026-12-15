@@ -48,7 +48,7 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 | 3 | `matvec_test`, `moe_test`, `step_rows_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `qwen4_kv16_test`, `vision_test` | |
 | 4 | `encoder_test` | a text layer |
 | 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/` | free-running |
-| 6 | `batch_test`, `pack_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
+| 6 | `batch_test`, `pack_test`, `hugetlb_kv_ckpt_test`, `qwen4exp_hugetlb_kv_ckpt_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
 
 ## Tolerances
 

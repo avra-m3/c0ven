@@ -66,6 +66,8 @@ typedef struct {
                                   is read from the file with the default cache. 0: none */
   uint64_t kv_huge_bytes;      /* bytes of the host's reserved huge pages allowed for streamed target KV; 0: none */
   uint64_t checkpoint_huge_bytes;  /* bytes of the host's reserved huge pages allowed for slot checkpoints; 0: none */
+  uint64_t huge_fallback_bytes;    /* with LIMIT_HUGE_FALLBACK, combined ordinary bytes allowed if requested KV
+                                      or checkpoint slabs fail, including on wake; 0 forbids fallback */
 } engine_config;
 
 #define ENGINE_CONFIG_EXPERTS_SET 1u  /* experts_per_layer is meaningful, 0 included */
@@ -80,6 +82,7 @@ typedef struct {
 #define ENGINE_CONFIG_NGRAM_RAM 16u   /* the whole n-gram table read into RAM at open, rows served from it */
 #define ENGINE_CONFIG_HUGETLB 32u     /* the expert arena in the host's reserved huge pages (vm.nr_hugepages) while they
                                          last, the rest in the process's own memory; the log says how many pieces */
+#define ENGINE_CONFIG_LIMIT_HUGE_FALLBACK 64u  /* enforce huge_fallback_bytes before pinning; otherwise unlimited */
 
 /* What open reports. */
 typedef struct {
@@ -437,7 +440,7 @@ typedef struct {
   uint32_t xe_cores;
   int32_t pcie_gen;            /* the link's most, as the driver reports it; -1: unknown */
   int32_t pcie_width;          /* lanes; -1: unknown */
-  uint32_t reserved;
+  uint32_t host_flag_polling;  /* nonzero if the card can wait for host flags during decode */
   int64_t pcie_bytes_per_s;    /* -1: unknown */
 } engine_card;
 
