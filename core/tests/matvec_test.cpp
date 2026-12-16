@@ -66,7 +66,8 @@ int main() {
     std::vector<float> wref(rows * K);
     ggml_get_type_traits((ggml_type)type)->to_float(blocks, wref.data(), (int64_t)(rows * K));
 
-    const uint32_t ntok = 4;
+    const bool narrow_q8 = type == QT_Q8_0 && K == 2048 && rows % 4 == 0;
+    const uint32_t ntok = narrow_q8 ? 8 : 4;
     std::vector<uint8_t> act;
     std::vector<std::vector<uint8_t>> a8(ntok);
     for (uint32_t tk = 0; tk < ntok; tk++) {
@@ -119,6 +120,23 @@ int main() {
                     ks ? ks : 1, nt, rel, ok ? "ok" : "FAIL");
       }
     }
+    if (narrow_q8) {
+      const uint32_t r = rows, b = bpr, k = K, stride = a8[0].size();
+      const std::string mod = "matvec_q8_0_l16";
+      *dN = ntok;
+      up.launch(lib.get(card, mod, "matvec"), {dW, r, b, dA, k, stride, dN, dY, r, grids}, r / 4, 1, 1, 64);
+      up.synchronize();
+      std::vector<float> full(dY, dY + ntok * r);
+      for (uint32_t n = 1; n <= ntok; n++) {
+        *dN = n;
+        std::fill_n(dY, ntok * r, NAN);
+        uint32_t width = n == 5 || n == 7 ? n + 1 : n;
+        up.launch(lib.get(card, mod, "matvec_q8_2048_" + std::to_string(width)), {dW, r, dA, dN, dY}, r / 4, 1, 1, 64);
+        up.synchronize();
+        EXPECT(std::memcmp(dY, full.data(), n * r * sizeof(float)) == 0, "Q8_0 differs at %u tokens", n);
+        for (uint32_t i = n * r; i < ntok * r; i++) EXPECT(std::isnan(dY[i]), "Q8_0 wrote past token %u", n);
+      }
+    }
     // A shard need not start at token zero. Compare its selected logits to the same full-head rows.
     if (type == QT_Q6_K && rows > 8) {
       constexpr uint32_t first = 4096, count = 3;
@@ -153,6 +171,9 @@ int main() {
     std::vector<uint8_t> blocks = test::random_blocks(type, rows * K / quant_block_values(type), rng);
     check(type, "random blocks", blocks.data(), rows, K);
   }
+
+  auto q8 = test::random_blocks(QT_Q8_0, 256 * 64, rng);
+  check(QT_Q8_0, "Qwen4 decode", q8.data(), 256, 2048);
 
   // Every quantised type of the file; the first tensor of each, by name order.
   std::string path = test::model_path();

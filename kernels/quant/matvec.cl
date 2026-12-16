@@ -72,6 +72,47 @@ REQD_SG __kernel void matvec(__global const uchar *W, uint rows, uint bpr, __glo
   matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, 0, 0, rows GRID_ARG);
 }
 
+#if QTYPE == QT_Q8_0 && LANES == 16 && MAXT == 8
+#include "a8.h"
+
+// Four whole output rows per group, 2,048 columns. Keep row_dot's two half sums and lane order at every width.
+static inline void q8_2048(__global const uchar *W, uint rows, __global const uchar *act, uint ntok,
+                           __global float *y, uint width) {
+  const uint r = get_group_id(0) * WG_SG + sg_id();
+  float acc[MAXT] = {0};
+  for (uint u = sg_lane(); u < 64; u += LANES) {
+    uint w[8];
+    vstore8(vload8(r * 64 + u, (__global const uint *)W), 0, w);
+    float dw = vload_half(r * 64 + u, (__global const half *)(W + rows * 2048));
+    for (uint t = 0; t < width; t++) {
+      // Lists can be wider than the step. Repeat its last activation and discard those outputs.
+      __global const uchar *a = act + min(t, ntok - 1) * A8_BYTES(2048);
+      uint q[8];
+      vstore8(vload8(u, (__global const uint *)a), 0, q);
+      float da = ((__global const float *)(a + 2048))[u];
+      acc[t] += da * unit_dot(w, q, dw, dw, 0, 0);
+    }
+  }
+  for (uint t = 0; t < width; t++) {
+    float sum = sg_sum(acc[t]);
+    if (sg_lane() == 0 && t < ntok) y[t * rows + r] = sum;
+  }
+}
+
+#define Q8_STEP(N)                                                                                           \
+  REQD_SG __kernel void matvec_q8_2048_##N(__global const uchar *W, uint rows, __global const uchar *act,     \
+                                          __global const uint *ntok, __global float *y) {                      \
+    if (*ntok) q8_2048(W, rows, act, *ntok, y, N);                                                            \
+  }
+Q8_STEP(1)
+Q8_STEP(2)
+Q8_STEP(3)
+Q8_STEP(4)
+Q8_STEP(6)
+Q8_STEP(8)
+#undef Q8_STEP
+#endif
+
 // Read only the count rows whose IDs are in [first, first + rows). The runs strides still span the full shard.
 REQD_SG __kernel void matvec_indexed(__global const uchar *W, uint rows, uint bpr, __global const uchar *act, uint K,
                                      uint act_stride, __global const uint *ntok_p, __global float *y, uint y_stride,
