@@ -83,26 +83,36 @@ if(NOT ENGINE_PREBUILT_KERNELS)
        ${CMAKE_SOURCE_DIR}/shared/*.h)
 endif()
 
-# engine_add_kernel_module(<name> SOURCE <file.cl> [SOURCE_HPG <hpg.cl>] [OPTIONS <build options>...])
-# Writes <ip>/<name>.spv once per chip family, <ip>/<name>.bin for each device, and <name>.options: the -cl- options a
-# build from the SPIR-V needs. A model module also depends on its private and family headers.
+# Each family's .options beside its .spv holds the flags for both native builds and compilation at load.
+# NATIVE_HPG adds backend flags only for Xe-HPG. A model module also depends on its private and family headers.
 function(engine_add_kernel_module name)
-  cmake_parse_arguments(K "" "SOURCE;SOURCE_HPG" "OPTIONS" ${ARGN})
+  cmake_parse_arguments(K "" "SOURCE;SOURCE_HPG" "OPTIONS;NATIVE_HPG" ${ARGN})
   set(native "-cl-fp32-correctly-rounded-divide-sqrt")
   foreach(o ${K_OPTIONS})
     if(o MATCHES "^-cl-")
       string(APPEND native " ${o}")
     endif()
   endforeach()
-  if(ENGINE_PREBUILT_KERNELS)
-    if(NOT EXISTS ${ENGINE_KERNEL_DIR}/${name}.options)
-      message(FATAL_ERROR "ENGINE_PREBUILT_KERNELS=ON missing ${name}.options in ${ENGINE_KERNEL_DIR}")
+  foreach(family ${ENGINE_KERNEL_FAMILIES})
+    set(native_${family} "${native}")
+    if(family STREQUAL "hpg" AND K_NATIVE_HPG)
+      list(JOIN K_NATIVE_HPG " " extra)
+      string(APPEND native_${family} " ${extra}")
     endif()
-    foreach(family ${ENGINE_KERNEL_FAMILIES})
-      if(NOT EXISTS ${ENGINE_KERNEL_DIR}/${_spv_ip_${family}}/${name}.spv)
-        message(FATAL_ERROR "ENGINE_PREBUILT_KERNELS=ON missing ${ENGINE_KERNEL_DIR}/${_spv_ip_${family}}/${name}.spv")
+    set(base ${ENGINE_KERNEL_DIR}/${_spv_ip_${family}}/${name})
+    if(ENGINE_PREBUILT_KERNELS)
+      if(NOT EXISTS ${base}.spv OR NOT EXISTS ${base}.options)
+        message(FATAL_ERROR "ENGINE_PREBUILT_KERNELS=ON requires both ${base}.spv and ${base}.options")
       endif()
-    endforeach()
+      file(READ ${base}.options flags)
+      if(NOT flags STREQUAL "${native_${family}}")
+        message(FATAL_ERROR "ENGINE_PREBUILT_KERNELS=ON stale ${base}.options")
+      endif()
+    else()
+      file(CONFIGURE OUTPUT ${base}.options CONTENT "${native_${family}}")
+    endif()
+  endforeach()
+  if(ENGINE_PREBUILT_KERNELS)
     foreach(ip ${ENGINE_KERNEL_IPS})
       if(NOT EXISTS ${ENGINE_KERNEL_DIR}/${ip}/${name}.bin)
         message(FATAL_ERROR "ENGINE_PREBUILT_KERNELS=ON missing ${ENGINE_KERNEL_DIR}/${ip}/${name}.bin")
@@ -130,7 +140,6 @@ function(engine_add_kernel_module name)
     endif()
   endif()
   list(JOIN K_OPTIONS " " opts)
-  file(WRITE ${ENGINE_KERNEL_DIR}/${name}.options "${native}")
   foreach(family ${ENGINE_KERNEL_FAMILIES})
     set(spv_out ${ENGINE_KERNEL_DIR}/${_spv_ip_${family}})
     set(src_rel ${K_SOURCE})
@@ -168,9 +177,9 @@ function(engine_add_kernel_module name)
     add_custom_command(
       OUTPUT ${out}/${name}.bin
       COMMAND ${ENGINE_OCLOC} compile -q -spirv_input -file ${spv} -device ${device}
-              -options "${native}"
+              -options "${native_${family}}"
               -out_dir ${out} -output ${name} -output_no_suffix
-      DEPENDS ${spv}
+      DEPENDS ${spv} ${ENGINE_KERNEL_DIR}/${_spv_ip_${family}}/${name}.options
       COMMENT "ocloc ${_spv_ip_${family}}/${name}.spv -> ${ip}/${name}.bin (${device})"
       VERBATIM)
     list(APPEND outputs ${out}/${name}.bin)

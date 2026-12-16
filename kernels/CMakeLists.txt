@@ -66,8 +66,13 @@ engine_add_kernel_module(qgemm_iq2_s_file_wide SOURCE kernels/quant/qgemm.cl
 foreach(type IQ2_S IQ3_XXS IQ3_S IQ4_XS IQ4_NL Q2_0 Q8_0 Q5_1 IQ2_XXS IQ2_XS IQ1_S IQ1_M Q2_K)
   string(TOLOWER ${type} lower)
   foreach(a 1 2 3 4 6 8)
+    set(hpg_flags "")
+    if(type STREQUAL "IQ3_S" AND (a EQUAL 4 OR a EQUAL 8))
+      set(hpg_flags -cl-intel-256-GRF-per-thread)
+    endif()
     engine_add_kernel_module(moe_${lower}_g${a} SOURCE kernels/quant/moe.cl
-                             OPTIONS -DQTYPE=QT_${type} -DGROUP=${a} -I${CMAKE_SOURCE_DIR}/kernels/quant)
+                             OPTIONS -DQTYPE=QT_${type} -DGROUP=${a} -I${CMAKE_SOURCE_DIR}/kernels/quant
+                             NATIVE_HPG ${hpg_flags})
   endforeach()
 endforeach()
 
