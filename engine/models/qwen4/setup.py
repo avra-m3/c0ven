@@ -6,7 +6,7 @@ from pathlib import Path
 
 from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import OpenConfig
-from engine.memory_plan import MemoryPlan, PlanError, PlanOptions, plan
+from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.qwen4.tensors import split_of, table_of
 from engine.models.qwen4exp.draft import DFLASH_FILES
 from engine.models.qwen4exp.turns import ChatTokens
@@ -79,7 +79,7 @@ def open_config(
         draft_kv_host=0,  # MTP and DFlash keep their draft KV on the cards.
     )
     mp = plan(memory, options)
-    return open_from_plan(
+    config, mp = open_from_plan(
         table,
         options,
         mp,
@@ -89,3 +89,5 @@ def open_config(
         deterministic=deterministic,
         cpu_workers=cpu_workers,
     )
+    spare = mp.hugetlb_left - options.ngram_hugetlb - options.kv_hugetlb - options.checkpoint_hugetlb
+    return replace(config, hugetlb_vision=spare >= GIB), mp

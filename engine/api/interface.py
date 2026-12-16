@@ -168,6 +168,8 @@ class OpenConfig:
     """Ordinary bytes allowed for failed KV and checkpoint mappings together. None: unlimited; 0: fail the load."""
     max_cards: int = 0
     """Cards to use (1 to ENGINE_MAX_CARDS); 0 lets the core use up to ENGINE_MAX_CARDS."""
+    hugetlb_vision: bool = False
+    """Allow up to 1 GiB of spare reserved pages for packed Qwen4 image weights on supporting builds."""
 
 
 @dataclass(frozen=True, slots=True)

@@ -433,6 +433,8 @@ class NativeEngine:
             c.flags |= abi.ConfigFlag.NGRAM_RAM
         if config.hugetlb_arena:
             c.flags |= abi.ConfigFlag.HUGETLB
+        if config.hugetlb_vision:
+            c.flags |= abi.ConfigFlag.HUGETLB_VISION
         c.ngram_huge_bytes = config.ngram_hugetlb
         c.kv_huge_bytes = config.kv_hugetlb
         c.checkpoint_huge_bytes = config.checkpoint_hugetlb

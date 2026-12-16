@@ -68,6 +68,7 @@ class ConfigFlag(IntEnum):
     NGRAM_RAM = 16
     HUGETLB = 32
     LIMIT_HUGE_FALLBACK = 64
+    HUGETLB_VISION = 128
 
 
 class CEventKind(IntEnum):

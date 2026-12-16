@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -141,7 +142,7 @@ void Model::load_vision(bool first) {
 
   const uint32_t C = ncards_;
   if (first) {
-    // The 16-bit weights, stage by stage, into pinned host memory.
+    // Pack once. The slab and driver allocations survive sleep.
     const LayerOffsets lo = layer_offsets();
     for (uint32_t s = 0; s < kVLayers; s++) vstage_len_.push_back(lo.bytes);
     vstage_len_.push_back(align256((uint64_t)kMerge * kMerge * 2));
@@ -152,7 +153,17 @@ void Model::load_vision(bool first) {
       total += b;
       vstage_bytes_ = std::max(vstage_bytes_, b);
     }
-    vw_ = static_cast<uint8_t *>(rt_->alloc_host(total));
+#ifdef ENGINE_STREAM_VISION_WEIGHTS
+    if (opt_.hugetlb_vision) {
+      if (auto *slab = host_pool_->alloc_slab(HostPoolTag::vision, total, 1ull << 30)) {
+        vw_ = slab->carve(total);
+        vstage_ = static_cast<uint8_t *>(rt_->alloc_host(2 * vstage_bytes_));
+        std::fprintf(stderr, "engine: vision: %llu bytes in reserved pages, two pinned slots of %llu bytes each\n",
+                     (unsigned long long)total, (unsigned long long)vstage_bytes_);
+      }
+    }
+#endif
+    if (!vw_) vw_ = static_cast<uint8_t *>(rt_->alloc_host(total));
     std::memset(vw_, 0, total);
     for (uint32_t l = 0; l < kVLayers; l++) {
       uint8_t *st = vw_ + vstage_off_[l];
@@ -256,6 +267,7 @@ void Model::encode_image(const Image &im, float *out) {
   const uint32_t F = im.frames;
   if (!im.pixels || (F != 1 && F != kFramesMax) || !W || im.grid_h % 2 || im.grid_w % 2 || W > vmax_tokens_)
     throw std::runtime_error("an image the encoder cannot take");
+  if (ze::queue_stuck()) throw std::runtime_error("cannot encode an image on a stuck queue");
   wait_commit();
   // Two cards when each has windows to take.
   const uint32_t C = W >= 2 ? ncards_ : 1, Call = ncards_;
@@ -288,8 +300,29 @@ void Model::encode_image(const Image &im, float *out) {
   // A stage's weights into its slot, once the stage two before has finished with it.
   auto stage = [&](uint32_t c, uint32_t s) {
     VisionCard &V = *cards_[c]->vc;
+    uint8_t *src = vw_ + vstage_off_[s];
+    if (vstage_) {
+      uint8_t *slot = vstage_ + (s % 2) * vstage_bytes_;
+      if (c == 0) {
+        // Both cards read the same host slot. Their device slots have separate compute fences below.
+        if (s >= 2) {
+          for (uint32_t peer = 0; peer < C; peer++) {
+            const auto r = zeEventHostSynchronize(ev(0, s - 2, peer), 60'000'000'000ull);
+            if (r != ZE_RESULT_SUCCESS) ze::mark_stuck();
+            ZE_CHECK(r);
+          }
+        }
+        const uint64_t bytes = vstage_len_[s];
+        constexpr uint64_t chunk = 1 << 20;
+        pool_->run((bytes + chunk - 1) / chunk, [&](uint64_t i) {
+          const uint64_t at = i * chunk;
+          std::memcpy(slot + at, src + at, std::min<uint64_t>(chunk, bytes - at));
+        });
+      }
+      src = slot;
+    }
     if (s >= 2) V.copy->wait({ev(1, s - 2, c)});
-    V.copy->copy(V.slot[s % 2], vw_ + vstage_off_[s], vstage_len_[s], ev(0, s, c));
+    V.copy->copy(V.slot[s % 2], src, vstage_len_[s], ev(0, s, c));
   };
   for (uint32_t c = 0; c < C; c++) {
     VisionCard &V = *cards_[c]->vc;

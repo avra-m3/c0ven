@@ -1387,6 +1387,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     opt.ngram_in_ram = (config->flags & ENGINE_CONFIG_NGRAM_RAM) != 0;
     opt.hugetlb_arena = (config->flags & ENGINE_CONFIG_HUGETLB) != 0;
     opt.ngram_huge_bytes = config->ngram_huge_bytes;
+    opt.hugetlb_vision = (config->flags & ENGINE_CONFIG_HUGETLB_VISION) != 0;
     opt.kv_huge_bytes = config->kv_huge_bytes;
     opt.checkpoint_huge_bytes = config->checkpoint_huge_bytes;
     if (config->flags & ENGINE_CONFIG_LIMIT_HUGE_FALLBACK) opt.huge_fallback_bytes = config->huge_fallback_bytes;

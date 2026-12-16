@@ -269,11 +269,23 @@ def test_host_page_budget_qwen4_deployed_saves_ordinary_ram(tmp_path: Path):
     budget = base.host_page_budget()
     assert budget.kv == 6 * GIB  # ~5.31 GiB rounded up to 1 GiB huge pages
     assert budget.checkpoints == GIB  # ~0.39 GiB rounded up to 1 GiB huge pages
-    _, with_budget = qwen4_setup.open_config(
+    cfg, with_budget = qwen4_setup.open_config(
         None,
         replace(opts, kv_hugetlb=budget.kv, checkpoint_hugetlb=budget.checkpoints),
         draft=None,
     )
+    assert cfg.hugetlb_vision
+    tight, _ = qwen4_setup.open_config(
+        None,
+        replace(
+            opts,
+            hugetlb_pool=base.arena_hugetlb_claim + budget.kv + budget.checkpoints,
+            kv_hugetlb=budget.kv,
+            checkpoint_hugetlb=budget.checkpoints,
+        ),
+        draft=None,
+    )
+    assert not tight.hugetlb_vision
     saved = base.host_bytes - with_budget.host_bytes
     assert saved == with_budget.streamed_kv_bytes + with_budget.checkpoint_bytes
     assert 5.5 * GIB < saved < 6.0 * GIB

@@ -19,6 +19,7 @@ const char *host_pool_tag_name(HostPoolTag tag) {
     case HostPoolTag::ngram: return "ngram";
     case HostPoolTag::kv: return "kv";
     case HostPoolTag::checkpoints: return "checkpoints";
+    case HostPoolTag::vision: return "vision";
   }
   return "unknown";
 }
@@ -183,7 +184,7 @@ void HostPool::release_ngram() { remove_tag_mappings(HostPoolTag::ngram); }
 
 HostSlab *HostPool::alloc_slab(HostPoolTag tag, size_t payload_bytes, size_t budget_bytes) {
   if (tag == HostPoolTag::arena || tag == HostPoolTag::ngram)
-    throw std::logic_error("alloc_slab serves kv and checkpoints slabs");
+    throw std::logic_error("alloc_slab serves KV, checkpoint and vision slabs");
   const size_t idx = tag_index(tag);
   if (slabs_[idx]) throw std::logic_error(std::string("duplicate HostPool slab for ") + host_pool_tag_name(tag));
   if (payload_bytes == 0 || budget_bytes == 0) return nullptr;
