@@ -118,14 +118,22 @@ static inline void q8_2048(__global const uchar *W, uint rows, __global const uc
 
 #if (MAXT == 8 || QTYPE == QT_Q8_0) && MATVEC_STEP_MODULE(QTYPE, LANES)
 #if QTYPE == QT_Q8_0
+#if MAXT == 8
+#define MV_STEP(N)                                                                                           \
+  REQD_SG __kernel void matvec_step_##N(__global const uchar *W, uint rows, __global const uchar *act,        \
+                                       __global const uint *ntok, __global float *y) {                        \
+    if (*ntok) q8_2048(W, rows, act, *ntok, y, N);                                                            \
+  }
+#else
 // The second group in y takes the last four or eight tokens of a wide list.
 #define MV_STEP(N)                                                                                           \
   REQD_SG __kernel void matvec_step_##N(__global const uchar *W, uint rows, __global const uchar *act,        \
                                        __global const uint *ntok, __global float *y) {                        \
-    const uint t = N > 8 ? 8 * get_group_id(1) : 0;                                                         \
-    const uint width = N <= 8 ? N : (N == 12 && t ? 4 : 8);                                                 \
+    const uint t = 8 * get_group_id(1);                                                                     \
+    const uint width = N == 12 && t ? 4 : 8;                                                                \
     if (*ntok > t) q8_2048(W, rows, act + t * A8_BYTES(2048), *ntok - t, y + t * rows, width);              \
   }
+#endif
 #else
 #define MV_STEP(N)                                                                                              \
   REQD_SG __kernel void matvec_step_##N(__global const uchar *W, uint rows, uint bpr, __global const uchar *act, \
