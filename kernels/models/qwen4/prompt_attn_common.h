@@ -152,23 +152,18 @@ REQD_SG __kernel void p_attn_rows_merge(__global const float *Q, uint nq, __glob
 #endif
 static inline uint idx_own_x(uint nb, uint c, uint C) { return nb > c ? (nb - c + C - 1) / C : 0; }
 
-#define IDX_ENTRY p_idx_score_xmx
 #define IDX_XMX_ROWS 16
 #define IDX_XMX_TB 2
+#define IDX_ENTRY p_idx_score_xmx
 #include "index_score.h"
 
 #ifndef ENGINE_HPG
-#define IDX_ENTRY p_idx_score_xmx_small
-#define IDX_XMX_ROWS 8
-#define IDX_XMX_TB 1
+#define IDX_ENTRY p_idx_score_xmx_banded
+#define IDX_BANDED
 #include "index_score.h"
-
-#define IDX_ENTRY p_idx_score_xmx_large
-#define IDX_XMX_ROWS 16
-#define IDX_XMX_TB 2
-#define IDX_NO_UNROLL
-#include "index_score.h"
-#undef IDX_NO_UNROLL
+#undef IDX_BANDED
 #endif
 
+#undef IDX_XMX_ROWS
+#undef IDX_XMX_TB
 #endif
