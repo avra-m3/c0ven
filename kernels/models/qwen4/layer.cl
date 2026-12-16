@@ -22,6 +22,11 @@
 
 #include "qwen-family/rotary.h"
 
+// The final sibling has its own physical KV cell but the same logical position as its primary.
+static inline uint fork_back(__global const StepPlan *plan, uint r) {
+  return plan->rows[r].flags >> STEP_FORK_SHIFT;
+}
+
 // One Q8_0 block of 32 values from local memory into dst (d = max|x| / 127, q = round(x / d)).
 static inline void q8_0_store(__local const float *x, __global uchar *dst) {
   float amax = 0.0f;
@@ -190,12 +195,13 @@ __kernel void gdn_conv(__global const float *m, __global const float *w, __globa
   __global const float *k = w + ch * Q_GDN_CONV;
   const bool window = plan->window != 0;
   for (uint r = 0; r < plan->nrows; r++) {
-    uint pos = plan->rows[r].pos;
+    uint back = fork_back(plan, r), at = r - back;
+    uint pos = plan->rows[r].pos - back;
     __global float *st = state + plan->rows[r].slot * slot_stride;
     float mv[Q_GDN_HIST];
     for (uint d = 1; d <= Q_GDN_HIST; d++)
-      mv[Q_GDN_HIST - d] = window && r >= d && plan->rows[r - d].slot == plan->rows[r].slot
-                               ? m[(ulong)(r - d) * nch + ch]
+      mv[Q_GDN_HIST - d] = window && at >= d && plan->rows[at - d].slot == plan->rows[r].slot
+                               ? m[(ulong)(at - d) * nch + ch]
                                : st[((pos + Q_GDN_HIST - d) % Q_GDN_HIST) * nch + ch];
     float mt = m[(ulong)r * nch + ch];
     float acc = k[0] * mv[0];
@@ -274,7 +280,13 @@ REQD_SG __kernel void gdn_recur(__global const float *u, uint nch, __global cons
   // the common case, (lv, 0) takes it without looking for runs.
   const uint nr = plan->nrows, g = get_group_id(1);
   uint r0 = 0, r1 = nr;
-  if (!window) {
+  // A second group replays just the common prefix in registers. Only the first writes prefix outputs.
+  const uint back = window ? fork_back(plan, nr - 1) : 0;
+  const bool side = back && g == 1;
+  if (back) {
+    if (g > 1) return;
+    r1 = side ? nr - back : nr - 1;
+  } else if (!window) {
     if (plan->apart) r0 = g, r1 = min(g + 1, nr);
     else if (g > 0) return;
   } else if (plan->rows[nr - 1].slot != plan->rows[0].slot) {
@@ -286,7 +298,8 @@ REQD_SG __kernel void gdn_recur(__global const float *u, uint nch, __global cons
     return;
   }
   float st[GDN_PER];
-  for (uint r = r0; r < r1; r++) {
+  for (uint irow = r0; irow < r1; irow++) {
+    uint r = side && irow + 1 == r1 ? nr - 1 : irow;
     __global float *sr = S + plan->rows[r].slot * slot_stride + col;
     if (r == r0 || !window || plan->rows[r].slot != plan->rows[r - 1].slot) gdn_load(sr, p, st);
     __global const float *ur = u + (ulong)r * nch;
@@ -300,11 +313,12 @@ REQD_SG __kernel void gdn_recur(__global const float *u, uint nch, __global cons
     // The gates (2.2): ab rows hold alpha[nvh] then beta_raw[nvh]; gb rows keep g[nvh] then beta[nvh] for the commit.
     __global const float *a = ab + (ulong)r * 2 * nvh;
     const float g = A[lv] * softplus(a[lv] + dt[lv]), beta = sigmoid(a[nvh + lv]);
+    float out = gdn_step(st, p, k, q, v, exp(g), beta);
+    if (side && r != nr - 1) continue;
     if (lid == 0) {
       gb[(ulong)r * 2 * nvh + lv] = g;
       gb[(ulong)r * 2 * nvh + nvh + lv] = beta;
     }
-    float out = gdn_step(st, p, k, q, v, exp(g), beta);
     if (!window) gdn_store(sr, p, st);
     out *= rsqrt((float)Q_GDN_D);
     float ss = wg_sum(p == 0 ? out * out : 0.0f, red);
@@ -435,7 +449,7 @@ static inline void attn_prep_impl(__global float *Q, __global const float *K, __
   float ss = wg_sum(v * v, red);
   x[d] = v * rsqrt(ss / (float)Q_ATT_D + Q_EPS) * (is_q ? qn[d] : kn[d]);
   barrier(CLK_LOCAL_MEM_FENCE);
-  float rv = rope(x, d, pos - sr[plan->rows[r].slot].delta, fs, yl, yh);
+  float rv = rope(x, d, pos - fork_back(plan, r) - sr[plan->rows[r].slot].delta, fs, yl, yh);
   if (is_q) {
     q[g * 2 * Q_ATT_D + d] = rv;
     return;
@@ -507,7 +521,7 @@ __kernel void idx_prep(__global float *iq, __global const float *qn, __global uc
     float ss = wg_sum(v * v, red);
     x[d] = v * rsqrt(ss / (float)Q_IDX_D + Q_EPS) * qn[d];
     barrier(CLK_LOCAL_MEM_FENCE);
-    row[g * Q_IDX_D + d] = rope(x, d, pos - sr[plan->rows[r].slot].delta, fs, yl, yh);
+    row[g * Q_IDX_D + d] = rope(x, d, pos - fork_back(plan, r) - sr[plan->rows[r].slot].delta, fs, yl, yh);
     return;
   }
   if (b % C != c) return;
@@ -515,6 +529,30 @@ __kernel void idx_prep(__global float *iq, __global const float *qn, __global uc
   barrier(CLK_LOCAL_MEM_FENCE);
   ulong lp = kv_cell(kv_page(pt, npp, plan->rows[r].slot, pos) / C, pos);
   if (d < Q_IDX_D / 32) q8_0_store(x + 32 * d, raw + lp * IDX_KEY_BYTES + d * Q8_BLOCK);
+}
+
+// Both cells are in the same unfinished block. The next ordinary row will pool it if it closes it.
+__kernel void fork_kv(__global uchar *kc, __global uchar *vc, __global uchar *kh, __global uchar *vh,
+                      __global const uint *where, __global uchar *raw, __global const uint *pt,
+                      uint npp, uint slot, uint src, uint dst, uint nkv, uint c, uint C) {
+  uint page = kv_page(pt, npp, slot, src);
+  uint resident = where ? where[page] : page;
+  uint bytes = nkv * KV_HEAD_BYTES;
+  for (uint i = get_local_id(0); i < bytes; i += get_local_size(0)) {
+    if (resident != KV_NO_PAGE) {
+      ulong a = kv_cell(resident, src) * bytes + i, b = kv_cell(resident, dst) * bytes + i;
+      kc[b] = kc[a];
+      vc[b] = vc[a];
+    }
+    if (kh) {
+      ulong a = kv_cell(page, src) * bytes + i, b = kv_cell(page, dst) * bytes + i;
+      kh[b] = kh[a];
+      vh[b] = vh[a];
+    }
+  }
+  if (src / Q_IDX_BLOCK % C == c)
+    for (uint i = get_local_id(0); i < IDX_KEY_BYTES; i += get_local_size(0))
+      raw[kv_cell(page / C, dst) * IDX_KEY_BYTES + i] = raw[kv_cell(page / C, src) * IDX_KEY_BYTES + i];
 }
 
 // Pools the block a row completes (its position is a block's last), on the block's card: the mean of its 4 raw keys,
@@ -528,7 +566,7 @@ __kernel void idx_pool(__global const uchar *raw, __global const uint *pt, uint 
   ROW_OR_RETURN(r)
   uint pos = plan->rows[r].pos, slot = plan->rows[r].slot;
   uint b = pos / Q_IDX_BLOCK;
-  if (pos % Q_IDX_BLOCK != Q_IDX_BLOCK - 1 || b % C != c) return;
+  if (fork_back(plan, r) || pos % Q_IDX_BLOCK != Q_IDX_BLOCK - 1 || b % C != c) return;
   const uint lpage = kv_page(pt, npp, slot, pos) / C;
   __global const uchar *rk = raw + kv_cell(lpage, 0) * IDX_KEY_BYTES;
   float mean = 0.0f;
@@ -552,7 +590,7 @@ __kernel void idx_score(__global const float *iq, __global const float *pooled, 
                         uint nb_max, __global const StepPlan *plan, __global float *scores, uint c, uint C) {
   uint lb = get_global_id(0), r = get_group_id(1);
   ROW_OR_RETURN(r)
-  uint nkv = plan->rows[r].pos + 1;
+  uint nkv = plan->rows[r].pos + 1 - fork_back(plan, r);
   if (nkv <= Q_IDX_CELLS || lb >= idx_own(nkv / Q_IDX_BLOCK, c, C)) return;
   const uint page = kv_page(pt, npp, plan->rows[r].slot, (lb * C + c) * Q_IDX_BLOCK);
   __global const float *K = pooled + (ulong)(page / C) * Q_IDX_D;
@@ -576,7 +614,7 @@ REQD_SG __kernel void idx_cand(__global const float *scores, uint nb_max, __glob
   __local uint scan[TOPK_WG];
   uint r = get_group_id(0), lid = get_local_id(0);
   ROW_OR_RETURN(r)
-  uint nkv = plan->rows[r].pos + 1;
+  uint nkv = plan->rows[r].pos + 1 - fork_back(plan, r);
   __global uint *cand = cand_all + (ulong)r * Q_IDX_CAND;
   if (nkv <= Q_IDX_CELLS) {
     if (lid == 0) cand[0] = 0;
@@ -611,10 +649,11 @@ REQD_SG __kernel void idx_merge(__global const uint *cand_all, uint C, uint widt
   __local uint mb[2 * Q_IDX_BLOCKS], lb[2][Q_IDX_BLOCKS];
   uint r = get_group_id(0), lid = get_local_id(0);
   ROW_OR_RETURN(r)
-  uint nkv = plan->rows[r].pos + 1;
+  uint nkv = plan->rows[r].pos + 1 - fork_back(plan, r);
   __global uint *cells = cells_all + (ulong)r * Q_IDX_CELLS;
   if (nkv <= Q_IDX_CELLS) {
-    for (uint i = lid; i < nkv; i += TOPK_WG) cells[i] = i;
+    for (uint i = lid; i < nkv; i += TOPK_WG)
+      cells[i] = i + (i + 1 == nkv ? fork_back(plan, r) : 0);
     if (lid == 0) ncells[r] = nkv;
     return;
   }
@@ -650,7 +689,7 @@ REQD_SG __kernel void idx_merge(__global const uint *cand_all, uint C, uint widt
     for (uint k = 0; k < Q_IDX_BLOCK; k++) cells[lid * Q_IDX_BLOCK + k] = first + k;
   }
   const uint tail = nkv % Q_IDX_BLOCK;
-  if (lid < tail) cells[Q_IDX_TOPK + lid] = nkv - tail + lid;
+  if (lid < tail) cells[Q_IDX_TOPK + lid] = nkv - tail + lid + (lid + 1 == tail ? fork_back(plan, r) : 0);
   if (lid == 0) ncells[r] = Q_IDX_TOPK + tail;
 }
 
@@ -1038,13 +1077,14 @@ __kernel void ple_conv(__global const float *N, __global const float *v, __globa
   __global const float *k = w + ch * Q_GDN_CONV;
   const bool window = plan->window != 0;
   for (uint r = 0; r < plan->nrows; r++) {
-    uint pos = plan->rows[r].pos;
+    uint back = fork_back(plan, r), at = r - back;
+    uint pos = plan->rows[r].pos - back;
     __global float *h = hist + plan->rows[r].slot * slot_stride;
     float nv[Q_GDN_HIST];
     for (uint jj = 0; jj < Q_GDN_HIST; jj++) {
       uint d = Q_PLE_DIL * (Q_GDN_HIST - jj);
-      nv[jj] = window && r >= d && plan->rows[r - d].slot == plan->rows[r].slot
-                   ? N[(ulong)(r - d) * Q_HC_DIM + ch]
+      nv[jj] = window && at >= d && plan->rows[at - d].slot == plan->rows[r].slot
+                   ? N[(ulong)(at - d) * Q_HC_DIM + ch]
                    : h[((pos + Q_PLE_HIST - d) % Q_PLE_HIST) * Q_HC_DIM + ch];
     }
     float nt = N[(ulong)r * Q_HC_DIM + ch];

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -111,6 +112,8 @@ struct LoadInfo {
 struct StepIn {
   uint32_t slot = 0, pos = 0;
   int32_t token = 0, p1 = -1, p2 = -1, p3 = -1;
+  // A terminal sibling stores KV at pos, but reads the history of the row fork_back places earlier.
+  uint32_t fork_back = 0;
 };
 
 enum class StepInput { decode, prompt_prefix, prompt_last };
@@ -198,6 +201,10 @@ class Model {
   // row only. Unscored rows come back empty.
   virtual std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool window = false,
                                                    StepInput input = StepInput::decode) = 0;
+  // A fork_back row ends a single-slot decode window. Its position and its primary share a page.
+  // On a hit, promote the last step's sibling before commit, under the same single-thread rule as step.
+  virtual bool terminal_forks() const { return false; }
+  virtual void promote_terminal() { throw std::logic_error("terminal sibling not supported"); }
   // Whether step takes these rows now. A step of up to STEP_MAX_RUN rows always fits; a wider one may need more of the
   // cards' memory than the model holds for it.
   virtual bool step_fits(const StepIn *rows, uint32_t n) const {

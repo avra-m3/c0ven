@@ -16,6 +16,7 @@ using Run = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // slot, positi
 
 enum class Graph { mtp, dflash };
 Graph graph;
+bool offer_sibling = false;
 
 struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::DflashPasses {
   explicit RoundModel(const Options &opt) : FakeModel(opt) {
@@ -26,6 +27,9 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
                                                           std::span<const uint32_t>{});
   }
   std::unique_ptr<Drafter> provider;
+  bool promoted = false;
+  bool terminal_forks() const override { return graph == Graph::dflash; }
+  void promote_terminal() override { promoted = true; }
   bool fixed_drafts = false, lookup_prompt = false;
   Drafter *drafter() override { return provider.get(); }
   std::vector<std::vector<int32_t>> guesses;
@@ -101,6 +105,10 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
       EXPECT(it != runs.end(), "decode context and block must share a pass");
       std::vector<Logits> block{first(b.slot, b.pos - 1, it->row0 + it->n - 1)};
       for (uint32_t k = 1; k + 1 < b.n; k++) block.push_back(later(b.slot, b.pos - 1 + k));
+      if (offer_sibling && b.pos == 2 && block.size() == 3) {
+        block[1] = {{5, 0.1f}, {7, 0}};
+        block[2] = {{6, 0.2f}, {8, 0}};
+      }
       out.push_back(std::move(block));
     }
     return out;
@@ -188,6 +196,24 @@ void unequal_windows(int32_t poison) {
   engine_close(e);
 }
 
+#ifdef ENGINE_TERMINAL_FORK
+void terminal_window(bool side) {
+  offer_sibling = true;
+  engine_ctx *e = prime({{{4, 5, 6}, {}}});
+  offer_sibling = false;
+  const int32_t pick = side ? 7 : 5, next = side ? 14 : 13;
+  model->target = {{{4, 1}}, {{pick, 1}}, {{13, 1}}, {{14, 1}}};
+  auto tokens = run_plan(e, {0});
+  EXPECT((model->inputs == std::vector<Row>{{0, 2, 2}, {0, 3, 4}, {0, 4, 5}, {0, 5, 7}}), "fork inputs");
+  EXPECT(model->promoted == side, "wrong branch");
+  EXPECT((tokens == std::vector<Row>{{0, 3, 4}, {0, 4, pick}, {0, 5, next}}), "wrong branch samples");
+  EXPECT((model->successors == std::vector<Row>{{0, 2, 4}, {0, 3, pick}, {0, 4, next}}), "wrong context");
+  const auto st = stats(e);
+  EXPECT(st.layer_drafts_2 == 2 && st.layer_drafts_3 == 0 && st.layer_accepted_2 == 1, "fork counters");
+  engine_close(e);
+}
+#endif
+
 void partial_window() {
   engine_ctx *e = prime({{{4, 5, 6}, seeded()}});
   // At position 3 the anchor 2 is penalised. The draw picks 4; greedy would take 3.
@@ -249,6 +275,12 @@ int main() {
     unequal_windows(0);
     unequal_windows(15);
     partial_window();
+#ifdef ENGINE_TERMINAL_FORK
+    if (g == Graph::dflash) {
+      terminal_window(false);
+      terminal_window(true);
+    }
+#endif
     unequal_budgets();
     lookup_wins();
   }
