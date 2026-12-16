@@ -51,6 +51,13 @@ foreach(type ${ENGINE_QUANT_TYPES})
                            OPTIONS -DQTYPE=QT_${type} -DLAYOUT_FILE -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/kernels/quant)
 endforeach()
 
+foreach(type Q5_K Q6_K)
+  string(TOLOWER ${type} lower)
+  engine_add_kernel_module(qgemm_${lower}_banded SOURCE kernels/quant/qgemm.cl
+                           OPTIONS -DQTYPE=QT_${type} -DDOWN_BANDS -cl-intel-256-GRF-per-thread
+                                   -I${CMAKE_SOURCE_DIR}/kernels/quant)
+endforeach()
+
 # Wide prompt gate/up groups for the types whose codebooks are shared by ten sub-groups on Xe2.
 foreach(type IQ2_S IQ3_XXS IQ3_S)
   string(TOLOWER ${type} lower)
