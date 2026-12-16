@@ -200,6 +200,9 @@ SHARED_FN u32 quant_pairs_sigma(u32 t) {
   (((lanes) == 16 && ((type) == QT_Q8_0 || (type) == QT_IQ4_NL)) ||                                         \
    ((lanes) == 8 && ((type) == QT_Q4_K || (type) == QT_Q5_K || (type) == QT_Q6_K || (type) == QT_IQ4_XS)))
 
+// Short dense rows use the full argument list, including Q8_0.
+#define MATVEC_HPG_SHORT(type, lanes) ((lanes) == 4 && ((type) == QT_IQ4_NL || (type) == QT_Q8_0))
+
 // The codebooks, packed into one buffer the core uploads to each card (from ggml-common.h at the pinned commit;
 // QUANT_FORMATS.md, "The codebooks").
 #define QGRID_IQ2S 0            // u64 x 1024
