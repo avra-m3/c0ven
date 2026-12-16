@@ -9,6 +9,7 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "load/direct.h"
 #include "models/qwen4/model_impl.h"
 #include "models/qwen4/vision_buffers.h"
 
@@ -47,6 +48,38 @@ LayerOffsets layer_offsets() {
   o.down = align256(o.up + (uint64_t)kVFF * kVD * 2);
   o.bytes = align256(o.down + (uint64_t)kVD * kVFFP * 2);
   return o;
+}
+
+// A null destination checks the file at load even when the first read waits for an image.
+void vision_stage(const GgufModel &g, uint32_t s, uint32_t embd, uint8_t *dst, DirectReader *reader = nullptr,
+                  uint8_t *scratch = nullptr) {
+  auto put = [&](const std::string &name, uint64_t offset, uint64_t elements, bool pad = false) {
+    const auto &t = g.tensor(name);
+    if (t.type != QT_BF16 || t.elements() != elements) throw std::runtime_error("unexpected tensor " + name);
+    if (!dst) return;
+    const auto *src = reader ? reader->read(t.shard, t.offset, elements * 2, scratch) : t.data;
+    if (!pad) {
+      std::memcpy(dst + offset, src, elements * 2);
+      return;
+    }
+    for (uint32_t r = 0; r < kVD; r++) {
+      auto *row = dst + offset + (uint64_t)r * kVFFP * 2;
+      std::memcpy(row, src + (uint64_t)r * kVFF * 2, kVFF * 2);
+      std::memset(row + kVFF * 2, 0, (kVFFP - kVFF) * 2);
+    }
+  };
+  if (s < kVLayers) {
+    const auto lo = layer_offsets();
+    const std::string prefix = "v.blk." + std::to_string(s) + ".";
+    put(prefix + "attn_qkv.weight", lo.qkv, 3ull * kVD * kVD);
+    put(prefix + "attn_out.weight", lo.out, 1ull * kVD * kVD);
+    put(prefix + "ffn_up.weight", lo.up, 1ull * kVFF * kVD);
+    put(prefix + "ffn_down.weight", lo.down, 1ull * kVD * kVFF, true);
+  } else if (s == kVLayers) {
+    put("mm.0.weight", 0, 1ull * kMerge * kMerge);
+  } else {
+    put("mm.2.weight", 0, 1ull * kMerge * embd);
+  }
 }
 
 // The event of kind k (0 staged, 1 free: per stage; 2 kv sent, 3 attention done: per layer) for card c.
@@ -152,21 +185,15 @@ void Model::load_vision(bool first) {
       total += b;
       vstage_bytes_ = std::max(vstage_bytes_, b);
     }
+#ifdef ENGINE_STREAM_VISION_WEIGHTS
+    vision_reader_ = std::make_unique<DirectReader>(g.files(), info_.loader_threads);
+    total = 2 * vstage_bytes_;
+    for (uint32_t s = 0; s < kStages; s++) vstage_off_[s] = (s % 2) * vstage_bytes_;
+#endif
     vw_ = static_cast<uint8_t *>(rt_->alloc_host(total));
     std::memset(vw_, 0, total);
-    for (uint32_t l = 0; l < kVLayers; l++) {
-      uint8_t *st = vw_ + vstage_off_[l];
-      std::memcpy(st + lo.qkv, tensor(vblk(l, "attn_qkv.weight"), QT_BF16, 3ull * kVD * kVD).data, 3ull * kVD * kVD * 2);
-      std::memcpy(st + lo.out, tensor(vblk(l, "attn_out.weight"), QT_BF16, 1ull * kVD * kVD).data, 1ull * kVD * kVD * 2);
-      std::memcpy(st + lo.up, tensor(vblk(l, "ffn_up.weight"), QT_BF16, 1ull * kVFF * kVD).data, 1ull * kVFF * kVD * 2);
-      const uint8_t *down = tensor(vblk(l, "ffn_down.weight"), QT_BF16, 1ull * kVD * kVFF).data;
-      for (uint32_t r = 0; r < kVD; r++)
-        std::memcpy(st + lo.down + (uint64_t)r * kVFFP * 2, down + (uint64_t)r * kVFF * 2, kVFF * 2);
-    }
-    std::memcpy(vw_ + vstage_off_[kVLayers], tensor("mm.0.weight", QT_BF16, 1ull * kMerge * kMerge).data,
-                1ull * kMerge * kMerge * 2);
-    std::memcpy(vw_ + vstage_off_[kVLayers + 1], tensor("mm.2.weight", QT_BF16, 1ull * kMerge * shape_.embd).data,
-                1ull * kMerge * shape_.embd * 2);
+    for (uint32_t s = 0; s < kStages; s++)
+      vision_stage(g, s, shape_.embd, vision_reader_ ? nullptr : vw_ + vstage_off_[s]);
 
     // The largest image the regions hold, on every card.
     std::vector<const uint64_t *> region_bytes;
@@ -256,7 +283,10 @@ void Model::encode_image(const Image &im, float *out) {
   const uint32_t F = im.frames;
   if (!im.pixels || (F != 1 && F != kFramesMax) || !W || im.grid_h % 2 || im.grid_w % 2 || W > vmax_tokens_)
     throw std::runtime_error("an image the encoder cannot take");
+  if (ze::queue_stuck()) throw std::runtime_error("cannot encode an image on a stuck queue");
   wait_commit();
+  AlignedBuffer scratch;
+  if (vision_reader_) scratch = aligned_buffer(vstage_bytes_ + 2 * DirectReader::kAlign);
   // Two cards when each has windows to take.
   const uint32_t C = W >= 2 ? ncards_ : 1, Call = ncards_;
   std::memcpy(vpix_, im.pixels, (size_t)N * kVPatch * F);
@@ -288,6 +318,22 @@ void Model::encode_image(const Image &im, float *out) {
   // A stage's weights into its slot, once the stage two before has finished with it.
   auto stage = [&](uint32_t c, uint32_t s) {
     VisionCard &V = *cards_[c]->vc;
+    if (vision_reader_ && c == 0) {
+      // The host slot is shared. Both copies must finish before reuse, independently of device slot reuse.
+      try {
+        if (s >= 2)
+          for (uint32_t peer = 0; peer < C; peer++)
+            ZE_CHECK(zeEventHostSynchronize(ev(0, s - 2, peer), 60'000'000'000ull));
+        vision_stage(*vgguf_, s, shape_.embd, vw_ + vstage_off_[s], vision_reader_.get(), scratch.get());
+      } catch (...) {
+        // A failed read can leave a partially submitted image. Drain before another image resets the events.
+        for (uint32_t peer = 0; peer < C; peer++) {
+          cards_[peer]->vc->list->synchronize();
+          cards_[peer]->vc->copy->synchronize();
+        }
+        throw;
+      }
+    }
     if (s >= 2) V.copy->wait({ev(1, s - 2, c)});
     V.copy->copy(V.slot[s % 2], vw_ + vstage_off_[s], vstage_len_[s], ev(0, s, c));
   };

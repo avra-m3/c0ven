@@ -579,7 +579,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // The image encoder (vision.cpp).
   std::unique_ptr<GgufModel> vgguf_;
   uint32_t vmax_tokens_ = 0;
-  uint8_t *vw_ = nullptr;  // pinned host memory: the layers' and the merger's 16-bit weights, stage by stage
+  std::unique_ptr<DirectReader> vision_reader_;  // keeps the original projector open across images
+  uint8_t *vw_ = nullptr;  // pinned weights or two host slots
   std::vector<uint64_t> vstage_off_, vstage_len_;
   uint64_t vstage_bytes_ = 0;  // the largest stage
   uint8_t *vpix_ = nullptr;    // pinned host memory: an image's pixels on their way to the cards
