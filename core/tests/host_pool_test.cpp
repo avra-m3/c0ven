@@ -105,6 +105,26 @@ void test_slab_rounding_and_carve(size_t page_size) {
   EXPECT(fake.map_calls == fake.unmap_calls, "destructor must unmap all slabs");
 }
 
+void test_padding() {
+  FakeAllocator fake;
+  constexpr size_t page = 2 << 20;
+  HostPool pool(fake.hooks(page));
+  const auto kv = HostPoolTag::kv, table = HostPoolTag::ngram;
+  EXPECT(!pool.claim_padding(kv, 1), "no slab");
+  auto *slab = pool.alloc_slab(kv, page - 127, page);
+  EXPECT(slab && !pool.claim_padding(kv, 65), "alignment leaves only one cache line");
+  EXPECT(pool.claim_padding(kv, 64) == slab->base() + page - 64, "exact fit");
+  EXPECT(!pool.claim_padding(kv, 1), "no second claim");
+  EXPECT(slab->carve(page - 127) == slab->base(), "padding must not consume KV");
+  EXPECT(pool.payload_bytes(kv) == page - 127 && pool.mapped_bytes(kv) == page, "KV accounting");
+  EXPECT(pool.map_ngram_ram(page + 4096, page) != nullptr, "partial table");
+  EXPECT(!pool.claim_padding(table, 1), "no padding in the ordinary tail");
+  pool.release_ngram();
+  auto *base = pool.map_ngram_ram(page - 4096, page);
+  EXPECT(base && pool.claim_padding(table, 4096) == base + page - 4096, "cache after the table");
+  EXPECT(pool.total_mapped_bytes() == 2 * page, "no extra pages");
+}
+
 void test_budget_and_fallback() {
   FakeAllocator fake;
   constexpr size_t k2M = 2ull << 20;
@@ -184,6 +204,7 @@ void test_multi_tag_accounting() {
 
 int main() {
   test_kv_cache_line_packing();
+  test_padding();
   test_slab_rounding_and_carve(2ull << 20);
   test_slab_rounding_and_carve(1ull << 30);
   test_budget_and_fallback();

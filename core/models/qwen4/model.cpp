@@ -26,6 +26,7 @@
 #include "models/qwen4/expert_budget.h"
 #include "models/qwen4/layout.h"
 #include "models/qwen4/packed_weights.h"
+#include "models/shared/qwen-family/token_embedding.h"
 #include "models/shared/split_decode.h"
 #include "quant.h"
 #include "util/cache_dir.h"
@@ -454,6 +455,7 @@ void Model::load_cards(bool first) {
     for (auto &card : cards_) load_dflash(*card);
   load_experts(first);
   init_kv_host(first);
+  if (first) token_embedding_ = qwen_family::token_embedding(gguf_, *host_pool_, *reader_);
   ring_sync();
   miss_layers_.clear();
   for (uint32_t l = 0; l < shape_.layers; l++)
@@ -537,7 +539,7 @@ void Model::load_cards(bool first) {
   // cards or in the arena now, and a swap reads its experts again. Otherwise the mapping holds most of the file in
   // the page cache (docs/measurements/MEASUREMENTS.md#2026-10-14-decode-stalls) on a host short of memory (MEASUREMENTS.md#the-test-machine).
   for (const auto &[name, t] : gguf_.tensors())
-    if (name != "token_embd.weight") gguf_.release(t);
+    if (name != "token_embd.weight" || t.data != token_embedding_.data) gguf_.release(t);
   // Every page of the arena mapped for the CPU before the first step, after a sleep too. The load wrote them all,
   // but the CPU's mappings may be gone, and an expert's first miss would fault
   // (docs/measurements/MEASUREMENTS.md#2026-10-15-arena-touch).
@@ -1832,7 +1834,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   plan_->window = window ? 1 : 0;
   plan_->apart = apart ? 1u : 0u;
   plan_->step++;
-  const GgufTensor &te = gguf_.tensor("token_embd.weight");
+  const GgufTensor &te = token_embedding_;
   auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
   const uint32_t E = shape_.embd;  // a local: the plan's writes below may alias a member
   for (uint32_t r = 0; r < n; r++) {

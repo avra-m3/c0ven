@@ -74,8 +74,13 @@ Ngram::Ngram(const GgufModel &model, uint64_t cache_rows, unsigned readers, bool
   const bool huge_cache =
       !in_ram && huge_bytes && RowCache::slots_in(huge_bytes, row_bytes_) > cache_rows && map_cache(huge_bytes);
   if (!huge_cache) {
-    cache_mem_.resize((RowCache::bytes_for(cache_rows, row_bytes_) + 7) / 8);
-    cache_.init(reinterpret_cast<uint8_t *>(cache_mem_.data()), cache_rows, row_bytes_);
+    const size_t bytes = RowCache::bytes_for(cache_rows, row_bytes_);
+    auto *cache = ram_ ? host_pool_->claim_padding(HostPoolTag::ngram, bytes) : nullptr;
+    if (!cache) {
+      cache_mem_.resize((bytes + 7) / 8);
+      cache = reinterpret_cast<uint8_t *>(cache_mem_.data());
+    }
+    cache_.init(cache, cache_rows, row_bytes_);
   }
   if (ram_) {
     // The table read in 1 GiB ranges, each widened to the file's alignment into a buffer, then copied in place.
