@@ -642,7 +642,9 @@ every one.
 With the experimental CMake option `ENGINE_TERMINAL_FORK=ON`, a lone greedy Qwen4 writer without penalties
 can replace the last draft with a second candidate at an earlier position
 ([ADR-0095](adr/0095-terminal-sibling.md)). After a probability stop it can also keep the primary path
-and use the first spare row for a runner-up ([ADR-0096](adr/0096-spare-terminal-row.md)). Both choices
+and use the first spare row for a runner-up ([ADR-0096](adr/0096-spare-terminal-row.md)).
+The writer prices the extra row from its verification times and the target's picks, including opportunities
+it declines ([ADR-0097](adr/0097-price-spare-rows.md)). Both choices
 require the full DFlash vocabulary and a scratch cell in the candidate's KV page. The target still chooses
 every token. Both alternatives count as drafts at their shared depth.
 

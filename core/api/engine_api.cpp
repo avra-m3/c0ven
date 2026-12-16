@@ -107,6 +107,7 @@ struct Slot {
   uint32_t windows_end = UINT32_MAX;  // where the last prompt piece read as decode windows ended
   engine::Lookup lookup;        // the slot's own tokens, for drafts from earlier runs of them
   engine::DraftOdds odds;
+  engine::SpareRowPrice spare_price;
   uint32_t asked = 0;           // the drafts asked of the draft layer for drafts, which may hold fewer
   uint64_t choice = 0;          // the trial's choice that shared out drafts (TrialPick); 0 for drafts made otherwise
   bool lookup_round = false;    // drafts holds the lookup's drafts
@@ -928,10 +929,13 @@ struct engine_ctx {
     std::vector<StepIn> rows{row0};
     for (uint32_t j = 0; j < k; j++) rows.push_back(row_after(rows.back(), drafts[j]));
     const auto sibling = slots[s].sibling;
+    bool offered = false;
     if (sibling && k == drafts.size()) {
       const uint32_t scratch = k + sibling->append;
-      if (scratch < STEP_MAX_RUN && scratch < info.max_ctx - p && scratch < mapped_cells(s) - p &&
-          sibling->depth + 1 < scratch && scratch - sibling->depth - 1 <= (p + scratch) % KV_PAGE_CELLS) {
+      const bool fits = scratch < STEP_MAX_RUN && scratch < info.max_ctx - p && scratch < mapped_cells(s) - p &&
+                        sibling->depth + 1 < scratch && scratch - sibling->depth - 1 <= (p + scratch) % KV_PAGE_CELLS;
+      offered = fits && sibling->append;
+      if (fits && (!offered || slots[s].spare_price.take(k + 1, sibling->score))) {
         k = scratch;
         rows.resize(k + 1);
         rows.back() = row_after(rows[sibling->depth], sibling->token);
@@ -970,6 +974,15 @@ struct engine_ctx {
       swap_cadence.step((uint32_t)rows.size(), ss.layers_missed, (t1 - t0) * 1e-6);
       Slot &sl = slots[s];
       if (!current(seq)) return;
+#ifdef ENGINE_TERMINAL_FORK
+      if (!sl.lookup_round && model->terminal_forks() && settings.temperature <= 0 && !pen) {
+        sl.spare_price.window(k + 1, (t1 - t0) * 1e-6, a + 1);
+        if (offered) {
+          const bool hit = picks.size() > sibling->depth && picks[sibling->depth] == sibling->token;
+          sl.spare_price.observe(sibling->score, hit);
+        }
+      }
+#endif
       count_round(rows.size(), t1 - t0, ss);
       count_run(sl, sl.lookup_round, k, a, drafts.size(), false, rows.back().fork_back);
       if (sl.lookup_round)

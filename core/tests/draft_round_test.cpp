@@ -17,6 +17,7 @@ using Run = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // slot, positi
 enum class Graph { mtp, dflash };
 Graph graph;
 bool offer_sibling = false, spare_row = false;
+float primary_logit = 0.1f;
 
 struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::DflashPasses {
   explicit RoundModel(const Options &opt) : FakeModel(opt) {
@@ -106,7 +107,7 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
       std::vector<Logits> block{first(b.slot, b.pos - 1, it->row0 + it->n - 1)};
       for (uint32_t k = 1; k + 1 < b.n; k++) block.push_back(later(b.slot, b.pos - 1 + k));
       if (offer_sibling && b.pos == 2 && block.size() == 3) {
-        block[1] = {{5, 0.1f}, {7, 0}};
+        block[1] = {{5, primary_logit}, {7, 0}};
         block[2] = spare_row ? Logits{{6, 0.2f}, {8, 0}, {9, 0}} : Logits{{6, 0.2f}, {8, 0}};
       }
       out.push_back(std::move(block));
@@ -197,6 +198,20 @@ void unequal_windows(int32_t poison) {
 }
 
 #ifdef ENGINE_TERMINAL_FORK
+void declined_sibling() {
+  offer_sibling = spare_row = true;
+  primary_logit = 2;
+  engine_ctx *e = prime({{{4, 5, 6}, {}}});
+  offer_sibling = false;
+  primary_logit = 0.1f;
+  model->target = {{{4, 1}}, {{7, 1}}, {{13, 1}}};
+  const auto tokens = run_plan(e, {0});
+  EXPECT((model->inputs == std::vector<Row>{{0, 2, 2}, {0, 3, 4}, {0, 4, 5}}), "unexpected spare row");
+  EXPECT((tokens == std::vector<Row>{{0, 3, 4}, {0, 4, 7}}), "declined sibling must stop at correction");
+  EXPECT(!model->promoted && stats(e).layer_drafts_2 == 1, "declined sibling counted as verified");
+  engine_close(e);
+}
+
 void terminal_window(bool side, bool spare = false) {
   spare_row = spare;
   offer_sibling = true;
@@ -279,6 +294,7 @@ int main() {
     partial_window();
 #ifdef ENGINE_TERMINAL_FORK
     if (g == Graph::dflash) {
+      declined_sibling();
       terminal_window(false);
       terminal_window(true);
       terminal_window(false, true);

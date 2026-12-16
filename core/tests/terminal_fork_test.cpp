@@ -30,10 +30,27 @@ int main() {
   const auto spare = terminal_fork(Rows{tie}, 0, true);
   if (!spare || !spare->append || spare->depth || spare->token != 2)
     throw std::runtime_error("unused row did not preserve the primary");
-  if (terminal_fork(Rows{tie}, 2, true) || terminal_fork(Rows{likely}, 0, true) ||
-      terminal_fork(Rows{tie}, 0, false))
-    throw std::runtime_error("cross-page, unlikely or unbudgeted sibling");
+  if (terminal_fork(Rows{tie}, 2, true) || terminal_fork(Rows{tie}, 0, false))
+    throw std::runtime_error("cross-page or unbudgeted sibling");
   const auto local = terminal_fork(Rows{tie, tie, tie, tie}, 2, true);
   if (!local || local->append || local->depth != 1)
     throw std::runtime_error("best reachable replacement lost");
+  SpareRowPrice price;
+  const auto weak = terminal_fork(Rows{likely}, 0, true);
+  if (!weak || !weak->append || price.take(2, weak->score))
+    throw std::runtime_error("weak sibling must be observable but declined at first");
+  if (price.take(2, 0.2) || !price.take(2, 0.3) || price.take(STEP_MAX_RUN, 0.5))
+    throw std::runtime_error("wrong cold decision");
+  for (int i = 0; i < 16; ++i) {
+    price.window(2, 10, 2);
+    price.window(3, 11, 2);
+    price.window(4, 15, 2);
+  }
+  if (!price.take(2, 0.2) || price.take(3, 0.4))
+    throw std::runtime_error("width cost ignored");
+  for (int i = 0; i < 48; ++i) price.observe(0.3, false);
+  if (price.take(2, 0.3) || !price.take(2, 0.4))
+    throw std::runtime_error("misses must affect only their score band");
+  for (int i = 0; i < 48; ++i) price.observe(0.3, true);
+  if (!price.take(2, 0.3)) throw std::runtime_error("declined wins did not restore the row");
 }
