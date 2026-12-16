@@ -11,7 +11,7 @@
 
 namespace engine {
 
-enum class HostPoolTag { arena, ngram, kv, checkpoints };
+enum class HostPoolTag { arena, ngram, kv, checkpoints, vision };
 
 const char *host_pool_tag_name(HostPoolTag tag);
 
@@ -113,7 +113,7 @@ class HostPool {
   size_t huge_page_size_ = 0;
   bool arena_short_ = false;
   uint64_t kv_fallback_bytes_ = 0;
-  std::unique_ptr<HostSlab> slabs_[4];
+  std::unique_ptr<HostSlab> slabs_[static_cast<size_t>(HostPoolTag::vision) + 1];
   // Only arena growth overlaps lookups. Other mappings change at open, sleep or wake with swaps stopped.
   mutable std::mutex mappings_mu_;
   std::vector<Mapping> mappings_;

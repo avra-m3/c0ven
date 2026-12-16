@@ -195,6 +195,10 @@ void test_multi_tag_accounting() {
   EXPECT(pool.contains(arena0) && pool.contains(ngram_cache) && pool.contains(kv->base()) && pool.contains(ckpt->base()),
          "pool should contain all active tags");
 
+  EXPECT(!pool.alloc_slab(HostPoolTag::vision, k1G, 0), "vision needs spare pages");
+  auto *vision = pool.alloc_slab(HostPoolTag::vision, k1G / 2, k1G);
+  EXPECT(vision && pool.total_mapped_bytes() == 5 * k1G, "vision should take one page");
+  pool.release_slab(HostPoolTag::vision);
   pool.release_ngram();
   EXPECT(pool.mapped_bytes(HostPoolTag::ngram) == 0, "released ngram mapped should be 0");
   EXPECT(pool.total_mapped_bytes() == 3 * k1G, "total mapped after ngram release");

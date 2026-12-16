@@ -54,6 +54,7 @@ struct Options {
   // The arena's pieces from the host's reserved huge pages (vm.nr_hugepages) while they last, then as anon_arena's:
   // pages the kernel never moves, so it never stops a card to bind one again. Needs anon_arena.
   bool hugetlb_arena = false;
+  bool hugetlb_vision = false;  // up to 1 GiB after the other reservations
   bool ngram_in_ram = false;                // the whole n-gram table in RAM
   // Bytes of the host's reserved huge pages for the n-gram table: with ngram_in_ram its first part, without it the row
   // cache (models/shared/qwen-family/ngram.h). A multiple of the huge page size; 0: none.

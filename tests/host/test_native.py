@@ -750,6 +750,7 @@ def test_open_wires_hugetlb_kv_and_checkpoint_budgets_and_reads_facts() -> None:
         hugetlb_arena=True,
         kv_hugetlb=6 * 2**30,
         checkpoint_hugetlb=2**30,
+        hugetlb_vision=True,
         huge_fallback_bytes=0,
     )
     orig_open = fake.open
@@ -767,6 +768,7 @@ def test_open_wires_hugetlb_kv_and_checkpoint_budgets_and_reads_facts() -> None:
     assert fake.config is not None
     assert fake.config.kv_huge_bytes == 6 * 2**30
     assert fake.config.checkpoint_huge_bytes == 2**30
+    assert fake.config.flags & abi.ConfigFlag.HUGETLB_VISION
     assert fake.config.flags & abi.ConfigFlag.LIMIT_HUGE_FALLBACK
     assert fake.config.huge_fallback_bytes == 0
     assert facts.arena_huge_bytes == 8 * 2**30

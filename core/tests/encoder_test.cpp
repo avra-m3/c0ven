@@ -58,6 +58,9 @@ int main(int argc, char **argv) {
 
   Options opt;
   opt.hugetlb_arena = true;
+#ifdef TEST_QWEN4
+  opt.hugetlb_vision = true;
+#endif
   opt.max_cards = argc > 2 ? (uint32_t)std::stoul(argv[2]) : 2;
   opt.max_ctx = 8192;
   opt.vision_path = vision;

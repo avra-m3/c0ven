@@ -84,6 +84,10 @@ typedef struct {
                                          last, the rest in the process's own memory; the log says how many pieces */
 #define ENGINE_CONFIG_LIMIT_HUGE_FALLBACK 64u  /* enforce huge_fallback_bytes before pinning; otherwise unlimited */
 
+/* Allow Qwen4 builds with staged vision weights up to 1 GiB of spare reserved huge pages.
+   When unset or the slab cannot be mapped, the packed weights stay in pinned host memory. */
+#define ENGINE_CONFIG_HUGETLB_VISION 128u
+
 /* What open reports. */
 typedef struct {
   uint32_t api_version;
