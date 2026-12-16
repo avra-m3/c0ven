@@ -401,7 +401,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   bool p2p_ = false;       // cards 0 and 1 can copy device memory directly (ze::Runtime::peer_access)
   bool host_poll_ = true;     // cards support EU polling of host-written decode completion flags
   bool copy_2d_arena_ = true;  // cards support 2D copy_rows over host arena strides above 256 KiB
-  std::vector<uint32_t> miss_layers_;       // layers split on host events when !host_poll_
+  std::vector<uint32_t> miss_layers_;       // layers with a host event pair when !host_poll_
   std::unique_ptr<ze::EventPool> miss_events_;
   uint32_t npp_ = 0;       // pages per slot's row of the table: the context's, rounded up to a multiple of the cards
   uint32_t kv_pages_ = 0;  // pages in the pool

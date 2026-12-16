@@ -164,13 +164,14 @@ class EventPool {
   EventPool &operator=(const EventPool &) = delete;
   ze_event_handle_t operator[](uint32_t i) const { return events_.at(i); }
   uint32_t size() const { return (uint32_t)events_.size(); }
+  void synchronize(uint32_t i) const;  // host wait with the list deadline
 
  private:
   ze_event_pool_handle_t pool_ = nullptr;
   std::vector<ze_event_handle_t> events_;
 };
 
-// A command queue on one card, shared when recording a regular list in parts (List::split).
+// A command queue on one card, shared across regular lists.
 class Queue {
  public:
   Queue(Runtime &rt, uint32_t card, bool copy_engine = false, bool in_order = true);
@@ -228,25 +229,16 @@ class List {
   void label(std::string name) { label_ = std::move(name); }  // names the next launch in the trace instead
   const std::vector<std::string> &trace_names() const { return trace_names_; }
 
-  void split();                       // regular lists: close the current part and start another on the same queue
   void close();                       // regular lists: end recording
   void execute();                     // regular lists: submit on the card's queue (does not wait)
-  void execute_part(uint32_t part);   // regular lists: submit one part of a split list
   void synchronize();                 // waits for everything submitted so far
-  void synchronize_part(uint32_t part);  // waits for one submitted part of a split list
   void reset_list();                  // regular lists: empty it for recording again
-  uint32_t nparts() const { return (uint32_t)parts_.size(); }
 
   uint32_t card() const { return card_; }
   Kind kind() const { return kind_; }
 
  private:
   friend class Runtime;
-  struct Part {
-    ze_command_list_handle_t list = nullptr;
-    ze_fence_handle_t fence = nullptr;
-    bool submitted = false;
-  };
   // Marks the thread inside the list's calls (ENGINE_CHECK_LISTS): another thread's call throws, and the same
   // thread's nested calls pass.
   struct OneUser {
@@ -257,18 +249,13 @@ class List {
   };
   std::atomic<std::thread::id> user_{};
 
-  Runtime &rt_;
   uint32_t card_;
-  uint32_t ordinal_;
   Kind kind_;
   bool in_order_, together_ = false, owns_queue_ = true;
   ze_command_list_handle_t list_ = nullptr;
   ze_command_queue_handle_t queue_ = nullptr;
   ze_fence_handle_t fence_ = nullptr;
   bool submitted_ = false;
-  std::vector<Part> parts_;
-  std::vector<ze_event_pool_handle_t> split_pools_;
-  std::vector<ze_event_handle_t> split_events_;
   uint64_t *trace_ = nullptr;
   size_t trace_cap_ = 0;
   std::vector<std::string> trace_names_;

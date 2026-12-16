@@ -60,6 +60,12 @@ int main(int argc, char **argv) {
   opt.slots = S;
   opt.max_ctx = 1024;
   opt.prompt_chunk = 0;
+  const bool events = argc > 2 && std::string(argv[2]) == "events";
+  if (events) {
+    // Even on cards that fit the full model, every layer needs the host handoff.
+    opt.experts_per_layer = (int32_t)GgufModel(path).get_int("qwen4exp.expert_count") - 1;
+    opt.trace = true;
+  }
   qwen4exp::Model model(path, opt);
   auto row = [&](uint32_t s, uint32_t i) {
     const auto &q = seqs[s];
@@ -73,6 +79,11 @@ int main(int argc, char **argv) {
       auto r = row(s, i);
       alone[s].push_back(model.step(&r, 1)[0]);
     }
+  }
+  if (events) {
+    const auto trace = model.step_trace(0);
+    EXPECT(!trace.empty(), "host-event decode has no trace");
+    for (const auto &r : trace) EXPECT(r.kernel != "cpu_wait", "host-event decode polled the CPU");
   }
   int failures = 0;
   // Committing an unscored prompt window must leave the next window's last score unchanged.

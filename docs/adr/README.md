@@ -101,4 +101,5 @@ make it worth deciding again.
 | [0097](0097-huge-page-padding.md) | Use reserved page padding for the token embedding and n-gram cache | draft | KV and the embedding have different lifetimes |
 | [0098](0098-stream-vision-weights.md) | Stream Qwen4 image weights through two pinned host slots on request at build time | draft | the projector can share a reserved slab without reducing the KV budget |
 | [0099](0099-vision-in-spare-pages.md) | Pack Qwen4 image weights once in spare reserved pages; supersedes ADR-0098 | draft | the driver can safely read the slab on both cards |
+| [0101](0101-host-event-decode.md) | Submit one decode list per card per group with host events; supersedes the host polling fallback in ADR-0082 item 3 | draft | a supported driver delays a router signal until list completion |
 | [0102](0102-qwen4-dflash-prompt-window.md) | Fill Qwen4 DFlash context from the prompt window | draft | checkpoints include draft KV or a layer needs longer history |
