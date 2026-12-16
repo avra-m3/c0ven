@@ -71,8 +71,9 @@ int main() {
     const bool steps = model_ops::mv_entry(type, step_lanes, K, rows, 1).name != "matvec";
     const uint32_t ntok = steps ? 8 : 4;
     std::vector<uint8_t> act;
-    std::vector<std::vector<uint8_t>> a8(ntok);
-    for (uint32_t tk = 0; tk < ntok; tk++) {
+    const uint32_t capacity = steps && type == QT_Q8_0 ? 16 : ntok;
+    std::vector<std::vector<uint8_t>> a8(capacity);
+    for (uint32_t tk = 0; tk < capacity; tk++) {
       std::vector<float> x(K);
       for (auto &v : x) v = normal(rng) * (tk + 1);
       a8[tk] = quantize_a8(x);
@@ -80,7 +81,7 @@ int main() {
     }
     auto *dW = static_cast<uint8_t *>(rt.alloc_device(card, runs.size()));
     auto *dA = static_cast<uint8_t *>(rt.alloc_device(card, act.size()));
-    auto *dY = static_cast<float *>(rt.alloc_host(rows * ntok * sizeof(float)));
+    auto *dY = static_cast<float *>(rt.alloc_host(rows * capacity * sizeof(float)));
     auto *dN = static_cast<uint32_t *>(rt.alloc_host(sizeof(uint32_t)));  // the kernels read the token count here
     up.copy(dW, runs.data(), runs.size());
     up.copy(dA, act.data(), act.size());
@@ -124,27 +125,29 @@ int main() {
     }
     if (steps) {
       const uint32_t r = rows, b = bpr, k = K, stride = a8[0].size(), group = 64 / step_lanes;
-      const auto mod = model_ops::mv_module(type, step_lanes);
+      auto mod = model_ops::mv_module(type, step_lanes, capacity);
       auto product = [&](const model_ops::MvEntry &entry, uint32_t count) {
         *dN = count;
-        std::fill_n(dY, ntok * r, NAN);
+        std::fill_n(dY, capacity * r, NAN);
         auto kernel = lib.get(card, mod, entry.name);
-        if (entry.compact)
-          up.launch(kernel, {dW, r, dA, dN, dY}, r / 4, 1, 1, 64);
+        if (entry.token_tiles)
+          up.launch(kernel, {dW, r, dA, dN, dY}, r / 4, entry.token_tiles, 1, 64);
         else
           up.launch(kernel, {dW, r, b, dA, k, stride, dN, dY, r, grids}, (r + group - 1) / group, 1, 1, 64);
         up.synchronize();
       };
-      product({"matvec"}, ntok);
-      std::vector<float> full(dY, dY + ntok * r);
-      for (uint32_t width : {1u, 2u, 3u, 4u, 6u, 8u}) {
+      product({"matvec"}, capacity);
+      std::vector<float> full(dY, dY + capacity * r);
+      for (uint32_t width : {1u, 2u, 3u, 4u, 6u, 8u, 12u, 16u}) {
+        if (width > capacity) continue;
+        mod = model_ops::mv_module(type, step_lanes, width);
         const auto entry = model_ops::mv_entry(type, step_lanes, k, r, width);
         EXPECT(entry.name != "matvec", "%s: missing width %u", mod.c_str(), width);
         for (uint32_t n = 0; n <= width; n++) {
           product(entry, n);
           EXPECT(std::memcmp(dY, full.data(), n * r * sizeof(float)) == 0, "%s %s differs at %u", mod.c_str(),
                  entry.name.c_str(), n);
-          for (uint32_t i = n * r; i < ntok * r; i++)
+          for (uint32_t i = n * r; i < capacity * r; i++)
             EXPECT(std::isnan(dY[i]), "%s %s wrote past token %u", mod.c_str(), entry.name.c_str(), n);
         }
       }
