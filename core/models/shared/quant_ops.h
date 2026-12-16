@@ -50,8 +50,12 @@ struct MvEntry {
   bool compact = false;  // Q8_0 step kernels need only weights, rows, activations, token count and output.
 };
 
-// Only dense products use width-specific entries. Split-K and indexed products have their own entry points.
-inline MvEntry mv_entry(uint32_t type, uint32_t lanes, uint32_t K, uint32_t rows, uint32_t width) {
+inline const char *mv_ks_entry(uint32_t type, uint32_t width, bool hpg) {
+  return hpg && width == 1 && MATVEC_STEP_MODULE(type, 8) ? "matvec_ks_1" : "matvec_ks";
+}
+
+inline MvEntry mv_entry(uint32_t type, uint32_t lanes, uint32_t K, uint32_t rows, uint32_t width, bool hpg = false) {
+  if (hpg && width == 1 && MATVEC_HPG_SHORT(type, lanes)) return {"matvec_step_1"};
   // The Q8_0 entry has a fixed inner loop and writes whole groups of four rows.
   if (type == QT_Q8_0 && (K != 2048 || rows % 4)) return {"matvec"};
   if (MATVEC_STEP_MODULE(type, lanes) && ((width >= 1 && width <= 4) || width == 6 || width == 8))
