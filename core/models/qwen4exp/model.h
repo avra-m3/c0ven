@@ -386,6 +386,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   Shape shape_;  // the file's sizes; those still fixed at build time equal it once the constructor has checked them
   std::string layer_module_, prompt_module_;  // the kernels built for shape_.experts
   std::unique_ptr<HostPool> host_pool_;
+  GgufTensor token_embedding_;
   std::unique_ptr<ze::Runtime> rt_;
   std::unique_ptr<ze::Library> lib_;
   std::unique_ptr<ze::EventPool> events_;

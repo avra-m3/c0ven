@@ -165,6 +165,20 @@ uint8_t *HostPool::map_ngram_cache(size_t huge_bytes) {
   return static_cast<uint8_t *>(m);
 }
 
+uint8_t *HostPool::claim_padding(HostPoolTag tag, size_t bytes) {
+  if (!bytes || (tag != HostPoolTag::kv && tag != HostPoolTag::ngram)) return nullptr;
+  std::lock_guard lock(mappings_mu_);
+  for (auto &m : mappings_) {
+    if (m.tag != tag || !m.hugetlb || m.padding_claimed) continue;
+    const size_t slack = m.mapped_bytes - m.payload_bytes;
+    const size_t pad = (-m.payload_bytes) & 63;
+    if (pad > slack || bytes > slack - pad) return nullptr;
+    m.padding_claimed = true;
+    return m.base + m.payload_bytes + pad;
+  }
+  return nullptr;
+}
+
 void HostPool::release_ngram() { remove_tag_mappings(HostPoolTag::ngram); }
 
 HostSlab *HostPool::alloc_slab(HostPoolTag tag, size_t payload_bytes, size_t budget_bytes) {

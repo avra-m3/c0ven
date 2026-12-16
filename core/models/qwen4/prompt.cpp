@@ -848,7 +848,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
   prows_[0] = std::min(n, T / 2), prows_[1] = n - prows_[0];  // each card's rows when they split (prompt_list)
   head_plan_->nrows = nruns;
   head_plan_->nhead = nruns;
-  const GgufTensor &te = gguf_.tensor("token_embd.weight");
+  const GgufTensor &te = token_embedding_;
   auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
   std::vector<uint32_t> row0(nruns);
   for (uint32_t r = 0, at = 0; r < PROMPT_MAX_RUNS; r++) {

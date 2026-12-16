@@ -486,7 +486,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
     return W;
   };
   if (nb) {
-    const GgufTensor &te = gguf_.tensor("token_embd.weight");
+    const GgufTensor &te = token_embedding_;
     auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
     uint32_t r = 0, h = 0;
     for (uint32_t b = 0; b < nblocks; b++) {

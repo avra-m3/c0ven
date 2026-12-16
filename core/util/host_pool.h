@@ -78,6 +78,10 @@ class HostPool {
   // Before pinning a failed slab's replacement. KV persists across wakes; each checkpoint pool replaces the last.
   void check_fallback(HostPoolTag tag, uint64_t bytes, uint64_t limit);
 
+  // At open, claim a mapping's page rounding once, after the primary payload. Returns a cache-line aligned
+  // pointer valid until the mapping is released, or nullptr if absent, already claimed or too small.
+  uint8_t *claim_padding(HostPoolTag tag, size_t bytes);
+
   // Actual backed payload bytes per tag (or 0 when not backed in the pool).
   uint64_t payload_bytes(HostPoolTag tag) const;
   // Page-rounded MAP_HUGETLB bytes currently mapped per tag or across the entire pool.
@@ -96,6 +100,7 @@ class HostPool {
     size_t payload_bytes = 0;
     HostPoolTag tag = HostPoolTag::arena;
     bool hugetlb = true;
+    bool padding_claimed = false;
   };
 
   static constexpr size_t tag_index(HostPoolTag tag) { return static_cast<size_t>(tag); }

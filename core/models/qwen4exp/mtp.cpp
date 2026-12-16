@@ -151,7 +151,7 @@ std::vector<std::vector<Candidate>> Model::run_mtp(const StepIn *rows, uint32_t 
   mplan_->window = 0;
   mplan_->pad = (uint32_t)src_rows;
   mplan_->pad2[0] = (uint32_t)(src_rows >> 32);
-  const GgufTensor &te = gguf_.tensor("token_embd.weight");
+  const GgufTensor &te = token_embedding_;
   auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
   const uint32_t E = mtp_shape_->target.embd;  // a local: the plan's writes below may alias a member
   for (uint32_t r = 0; r < n; r++) {
