@@ -29,6 +29,7 @@ engine_test(ngram_test SOURCES ngram_test.cpp)
 engine_test(ngram_single_test SOURCES ngram_single_test.cpp)
 engine_test(row_cache_test SOURCES row_cache_test.cpp)
 engine_test(draft_gate_test SOURCES draft_gate_test.cpp)
+engine_test(terminal_fork_test SOURCES terminal_fork_test.cpp)
 engine_test(lookup_test SOURCES lookup_test.cpp)
 engine_test(json_test SOURCES json_test.cpp)
 engine_test(swap_cadence_test SOURCES swap_cadence_test.cpp)
@@ -93,6 +94,7 @@ engine_test(mtp_provider_test SOURCES mtp_provider_test.cpp)
 engine_test(dflash_provider_test SOURCES dflash_provider_test.cpp)
 engine_test(dflash_provider_gpu_test GPU SOURCES dflash_provider_gpu_test.cpp)
 engine_test(qwen4_dflash_provider_gpu_test GPU SOURCES dflash_provider_gpu_test.cpp)
+engine_test(qwen4_terminal_fork_test GPU SOURCES qwen4_terminal_fork_test.cpp)
 target_compile_definitions(qwen4_dflash_provider_gpu_test PRIVATE TEST_QWEN4)
 engine_test(dflash_test GPU SOURCES dflash_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
 engine_test(qwen4_dflash_test GPU SOURCES dflash_test.cpp ARGS ${CMAKE_SOURCE_DIR}/reference)
@@ -118,5 +120,5 @@ set_tests_properties(api_test qwen4_api_test PROPERTIES LABELS gpu SKIP_RETURN_C
 
 # Numerical agreement cannot make a run with the wrong arena backing pass.
 set_tests_properties(batch_test pack_test mtp_provider_gpu_test qwen4_mtp_provider_gpu_test dflash_provider_gpu_test
-  qwen4_dflash_provider_gpu_test dflash_test qwen4_dflash_test kl_test qwen4_kl_test encoder_test qwen4_encoder_test
-  api_test qwen4_api_test PROPERTIES FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+  qwen4_dflash_provider_gpu_test qwen4_terminal_fork_test dflash_test qwen4_dflash_test kl_test qwen4_kl_test encoder_test
+  qwen4_encoder_test api_test qwen4_api_test PROPERTIES FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
