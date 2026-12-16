@@ -466,9 +466,9 @@ int main() {
     EXPECT(wide(slots(2, 3, 3), 7, 16, dear).empty(), "dear");
     const SharedChoice dc = choose_shared_drafts(slots(2, 3, 3), 7, 16, dear, dr);
     double dear_best = 0;
-    for (uint32_t k = 4; k <= 7; k++) {
-      const double ms = dear.ms(2 * k + 2) + dr.ms(2 * k + 2);
-      dear_best = std::max(dear_best, (2.0 * k + 2) / ms);
+    for (uint32_t rows = 9; rows <= 16; rows++) {
+      const double ms = dear.ms(rows) + dr.ms(rows);
+      dear_best = std::max(dear_best, rows / ms);
     }
     EXPECT(!dc.wide.empty() && !dc.wide_ahead && std::fabs(dc.wide_tokens / dc.wide_ms - dear_best) < 1e-9 &&
                dc.even_ms > 0,
@@ -485,6 +485,16 @@ int main() {
         return r <= rows;
       };
     };
+    // Eleven rows fit four writers, but not two drafts each. Rotate the three extra rows.
+    const SharedChoice a = choose_shared_drafts(slots(4, 3, 3), 7, 16, w, dr, 0, up_to(11));
+    const SharedChoice b = choose_shared_drafts(slots(4, 3, 3), 7, 16, w, dr, 1, up_to(11));
+    EXPECT(a.wide == v({2, 2, 2, 1}) && b.wide == v({1, 2, 2, 2}), "11 rows fit");
+    EXPECT(a.wide_ahead && b.wide_ahead && a.wide_tokens == 11 && a.wide_ms == b.wide_ms, "11 rows, estimates");
+    // Even when all rows fit, avoid a jump in cost at twelve rows.
+    RoundTimes jump;
+    for (int i = 0; i < 4; i++)
+      for (uint32_t rows = 4; rows <= 16; rows++) jump.add(rows, rows < 12 ? 25 : 60, 0);
+    EXPECT(wide(slots(4, 3, 3), 7, 16, jump) == a.wide, "11 rows fastest");
     const SharedChoice twelve = choose_shared_drafts(slots(2, 3, 3), 7, 16, w, dr, 0, up_to(12));
     EXPECT(twelve.even == v({3, 3}) && twelve.wide == v({5, 5}) && std::fabs(twelve.wide_tokens - 12) < 1e-6 &&
                std::fabs(twelve.wide_ms - 50.5) < 1e-6,

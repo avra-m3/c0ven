@@ -172,18 +172,18 @@ std::vector<uint32_t> split_drafts(const std::vector<DraftOdds> &slots, uint32_t
                                    uint32_t first = 0, uint32_t *turns = nullptr);
 
 // The drafts each of several writing slots may make for their next round
-// (docs/adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md): one count k for all of
+// (docs/adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md): a window for all of
 // them, shared out as split_drafts shares it, worth the slots' expected tokens (each the row sampled last and its
 // drafts accepted, at each place's acceptance and share made: place_expected) over the round's time, the window's
 // (window.ms) and the draft layer's pass after it (drafter, by the window's rows), at the rows the draft layer is
-// expected to make (place_drafts). Where k leaves some slots one draft more than others, split_drafts gives them
+// expected to make (drafts_made). Where it leaves some slots one draft more than others, split_drafts gives them
 // from first, and the core moves first on a choice at a time; so a slot's tokens and the round's time are their
 // means over the turns of split_drafts' close slots.
-// - even: the k with the most tokens a millisecond of a step of kEvenRows rows, and at least 1 while a slot's first
+// - even: the count k with the most tokens a millisecond of a step of kEvenRows rows, and at least 1 while a slot's first
 //   draft has been checked in fewer than kFirstChecks rounds; kSharedDrafts while fewer than two widths are timed.
-// - wide: a k whose rows are more than kEvenRows, of a step of max_rows, that gives more tokens a millisecond in all
+// - wide: a width past kEvenRows up to max_rows, including partial turns, giving more tokens a millisecond in all
 //   and its slowest slot at least the tokens a millisecond of the even split's slowest (ahead); the one with the most.
-//   Where none does, the k with the most tokens a millisecond, not ahead: the trial takes it only on its checks, so
+//   Where none does, the fastest width, not ahead: the trial takes it only on its checks, so
 //   that a wide width priced too high is timed again. Empty with max_rows at most kEvenRows. While fewer than two
 //   widths are timed: kSharedDrafts + 1 each of max_rows rows, so that a wider width is timed. Where fits is given,
 //   only a split it holds is taken: the core asks whether the cards' memory takes the round (Model::step_fits).

@@ -334,11 +334,12 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
   // A count of the whole step's rows that gives more tokens a millisecond in total, and its slowest slot no fewer
   // than the even split's slowest (ahead); else, for the trial's checks, the one with the most tokens a millisecond.
   double best_rate = 0;
-  for (uint32_t k = 1; k <= draft_max; k++) {
-    if (width(even_drafts(n, k, max_rows, draft_max)) <= kEvenRows) continue;
+  // The best window may end between whole turns of the slots. Price each width once, including partial turns.
+  const uint32_t limit = width(even_drafts(n, draft_max, max_rows, draft_max));
+  for (uint32_t rows = std::max(kEvenRows, n) + 1; rows <= limit; rows++) {
     double t = 0, low = 0;
     std::vector<uint32_t> d;
-    const double m = price(k, max_rows, t, low, d);
+    const double m = price(draft_max, rows, t, low, d);
     const bool ahead = low / m >= even_low / even_ms && t / m > even_tokens / even_ms;
     const bool better = c.wide.empty() || (ahead != c.wide_ahead ? ahead : t / m > best_rate);
     if (better && (!fits || fits(d))) {
