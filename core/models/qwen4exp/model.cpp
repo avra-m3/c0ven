@@ -1454,7 +1454,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   // The hyper-connection mix of block i (0: mixer, 1: MoE) into card.x and its a8 card.xa8. down's 320 rows and
   // inject's 4 follow each other in memory: one product (matvec_bf16_ks, a work-group per row) writes lr then the
   // inject values into lri.
-  // normed: the exchange before it did the norm (hc_combine_norm).
+  // normed: the exchange before it did the norm.
   auto hc_mix = [&](const float *norm, const uint16_t *down, const uint16_t *up, float *lri, bool normed) {
     const uint32_t post = shape_.hc_lr, lw = shape_.hc_lr + shape_.hc;
     if (!normed) L.launch(q4("rms_norm"), {card.R, norm, plan, card.n, card.xb16}, shape_.hc, W, 1, 256);
@@ -1472,11 +1472,15 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     if (C > 1) L.wait({(*events_)[ev(layer, base + (1 - c))]});
     const uint32_t lw = shape_.hc_lr + shape_.hc;
     const uint32_t rows_apart = STEP_MAX_ROWS;  // each card's block in ex1_ and ex2_ holds STEP_MAX_ROWS rows
-    if (next_norm)
+    if (next_norm && !rt_->cards()[dev].is_hpg()) {
       L.launch(q4("hc_combine_norm"), {partials, C, rows_apart, inj, lw, next_norm, plan, card.R, card.n, card.xb16},
                shape_.hc, W, 1, 256);
-    else
-      L.launch(q4("hc_combine"), {partials, C, rows_apart, inj, lw, plan, card.R}, shape_.embd / 64, W, 1, 64);
+    } else {
+      // On Xe-HPG, spread the combine across columns and read each partial once for all four streams.
+      L.launch(q4(next_norm ? "hc_combine_pair" : "hc_combine"), {partials, C, rows_apart, inj, lw, plan, card.R},
+               shape_.embd / 64, W, 1, 64);
+      if (next_norm) L.launch(q4("rms_norm"), {card.R, next_norm, plan, card.n, card.xb16}, shape_.hc, W, 1, 256);
+    }
   };
   const size_t ex_layer = (size_t)page_classes_ * STEP_MAX_ROWS * shape_.embd;  // floats per layer in ex1_ and ex2_
   const bool peer = C > 1 && card.p2p && W > 1;
