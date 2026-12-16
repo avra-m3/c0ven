@@ -125,6 +125,8 @@ class ModelMemory:
     """The maximum supported slot count, if the model limits it."""
     host_kv_only_if_streamed: bool = False
     """Charge main KV host backing only when the pool exceeds the native resident allocation."""
+    prefer_resident_pool: bool = False
+    """For a uniform tensor split, keep the whole KV pool on the cards if every expert still fits."""
 
     def __post_init__(self) -> None:
         if self.card_weights and len(self.card_weights) != self.cards:
@@ -762,6 +764,13 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         pool_pages = -(-pages // classes) * classes
         resident_pages = o.slots * -(-resident_cells // PAGE_CELLS)
         host_pages = pool_pages if 0 < resident_pages < pool_pages else 0
+        if host_pages and m.prefer_resident_pool:
+            # The core allocates equal whole pages per slot. Replan once so every reserve and host charge agrees.
+            cells = -(-pool_pages // o.slots) * PAGE_CELLS
+            extra = (cells - resident_cells) * o.slots * m.kv_cell_per_card
+            all_experts = m.experts * -(-m.expert_bytes // m.cards)
+            if cells <= o.context and free >= all_experts + extra:
+                return _plan(replace(m, resident_cells=cells), o)
     streamed = host_pages * PAGE_CELLS * m.kv_cell_host + o.slots * m.draft_kv_host
     checkpoints = o.checkpoints * m.checkpoint_bytes
     on_cards: tuple[tuple[int, ...], ...] = ()
