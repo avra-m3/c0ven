@@ -53,7 +53,8 @@ typedef struct {
   const char *mtp_dir;         /* drafter directory (docs/MODEL_FILES.md); null or empty: no drafting */
   uint32_t draft_max;          /* drafts per round at most, 1-7; default: 3 for MTP, 7 for DFlash 2 */
   float draft_min_p;           /* a draft is the request's sampler's pick from the drafter's candidates; drafting
-                                  stops at one whose probability under the sampler is below this; default 0.5 */
+                                  stops below this probability if positive. Zero: use the drafter's policy (full
+                                  Qwen4 DFlash scores a lone greedy block by cost after warm-up, otherwise 0.5) */
   const char *vision_path;     /* the image encoder's file (the mmproj GGUF); null: no images. Needs the prompt path */
   uint32_t kv_pages;           /* the KV cache's pages of 4 cells, rounded up to a multiple of page_classes;
                                   default: slots x the context's */
@@ -303,8 +304,8 @@ typedef struct {
                                   held fewer rows than its drafts */
   uint64_t layer_stop_p;       /* those that stopped at a draft below draft_min_p; the rest stopped at the context's
                                   end or the slot's pages */
-  uint64_t layer_stop_choice;  /* those that reached the fewer drafts the core chose for a round of several writing
-                                  slots, below the slot's share of the rows and draft_max */
+  uint64_t layer_stop_choice;  /* those shortened by the core's prefix choice or by its choice below a writing
+                                  slot's share of a shared window */
 } engine_stats;
 
 /* One slot's counters since admit: its own decode, not its prompt. */

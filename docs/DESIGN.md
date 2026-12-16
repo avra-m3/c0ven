@@ -452,8 +452,8 @@ slot's run and `layer_accepted_1` to `_7` those accepted there, so `layer_accept
 runs that verified n drafts whose first n were all accepted. `layer_stop_max`, `layer_stop_share`, `layer_stop_p` and
 `layer_stop_choice` count, of the same runs, those whose drafting reached `draft_max`, those that reached the fewer
 drafts the round's share gave the slot (or whose window held fewer rows than its drafts), those that stopped at a draft
-below `draft_min_p`, and those that reached the fewer drafts the core chose for a round of several writing slots
-(`choose_shared_drafts`), below the slot's share; the rest stopped at the context's end or the slot's pages. A run of drafts from the slot's own tokens
+below `draft_min_p`, and those shortened by the core's prefix choice or its choice below a slot's share of a shared
+window (`choose_shared_drafts`); the rest stopped at the context's end or the slot's pages. A run of drafts from the slot's own tokens
 counts in none of these. `engine_read_stats` copies them out, awake or asleep; `engine_read_slot_stats` gives one
 admitted slot's: its steps, rounds, drafts and the accepted ones, and the part from its own tokens
 ([ADR-0049](adr/0049-counters-in-the-core-read-by-a-snapshot-call.md)).
@@ -635,9 +635,10 @@ share of the prompt steps' time, so a round gives them more tokens in the same t
 ([ADR-0071](adr/0071-writers-draft-while-a-slot-reads-its-prompt.md), `core/api/draft_gate.h`). A step whose rows
 include a prompt token, and a writer's row in a prompt chunk, run no drafts. A draft is accepted while it
 equals what the main model samples at its place, and the main model samples one more token after the accepted ones. The
-accepted rows are committed, and the draft layer reads them and drafts again. Drafting stops at a draft whose
-probability under the request's sampler is below 0.5. Drafts never change the tokens, because the main model samples
-every one.
+accepted rows are committed, and the draft layer reads them and drafts again. A positive `draft_min_p` stops drafting at a pick
+below that probability. The default floor is 0.5 except for a lone greedy Qwen4 DFlash proposal with the full
+vocabulary. After 32 passes and a timed window, the core chooses the prefix with the most expected tokens per
+millisecond ([ADR-0094](adr/0094-price-the-current-draft.md)). The main model still samples every token.
 
 A lone writing slot may draft from its own tokens instead: when its last tokens match an earlier run of 12 or more,
 the tokens that followed that run are drafts, up to 7. The round takes them when they give more tokens a millisecond

@@ -96,3 +96,4 @@ make it worth deciding again.
 | [0091](0091-limit-the-qwen4-draft-output-vocabulary.md) | Qwen4 DFlash may score only the target token IDs in a vocabulary map | draft | the drafter supplies a trained, smaller output head |
 | [0092](0092-qwen4-qsa-block-selection.md) | Qwen4 selects whole indexer blocks and the unfinished tail | draft | the checkpoint changes its sparse attention mask |
 | [0093](0093-hugetlb-host-pool.md) | One `HostPool` owns all `MAP_HUGETLB` slabs in priority order (arena, n-gram, streamed KV, checkpoints) with staged `zeMemAllocHost` transfers and no external pointer imports; ABI version 27; supersedes ADR-0070 item 7 | draft | Level Zero imports `MAP_HUGETLB` safely on two cards or a new large host pool is added outside `HostPool` |
+| [0094](0094-price-the-current-draft.md) | Choose a prefix of a lone greedy Qwen4 DFlash proposal by expected tokens per millisecond | draft | the drafter gives conditional probabilities along each path |

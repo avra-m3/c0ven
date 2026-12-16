@@ -74,7 +74,7 @@ enum DraftStop : uint8_t {
   kStopMax,    // reached draft_max
   kStopShare,  // reached the fewer drafts the round's share of the window's rows gave it
   kStopP,      // a draft fell below draft_min_p
-  kStopChoice, // reached the fewer drafts the round's choice (shared_drafts) gave it, below its share of the rows
+  kStopChoice, // the core chose a shorter prefix or fewer drafts than the slot's share of the rows
 };
 
 // engine_stats' counters by a draft's position in its slot's run, 1 to kDepths (a run holds STEP_MAX_RUN rows).
@@ -179,6 +179,7 @@ struct engine_ctx {
   std::vector<Checkpoint> checkpoints;
   uint32_t draft_max = 0;  // drafts per round at most: engine_config.draft_max, or the model's default
   double draft_min_p = 0.5;
+  bool price_prefixes = false;
   bool swaps = false;  // ENGINE_CONFIG_SWAPS
   std::mutex mu;
   std::condition_variable cv, events_cv, idle_cv;
@@ -422,8 +423,21 @@ struct engine_ctx {
       drafter->reset(run.sequence, target.rows[run.row0 - target.first].pos);
       draft_live[run.sequence.slot] = run.sequence.incarnation;
     }
-    engine::SampleProposals sampler(sampling, draft_min_p);
-    return drafter->advance(target, confirmed, requests, sampler);
+    // Keep the probability floor during warm-up so the costs include several widths.
+    const bool price = price_prefixes && requests.size() == 1 && sampling.front().settings.temperature <= 0 &&
+                       stats.draft_passes >= 32 && window_times.ms(1) > 0;
+    std::vector<double> probabilities;
+    engine::SampleProposals sampler(sampling, price ? 0 : draft_min_p, price ? &probabilities : nullptr);
+    auto out = drafter->advance(target, confirmed, requests, sampler);
+    if (price) {
+      const double pass_ms = 1e-6 * stats.draft_ns / stats.draft_passes;
+      const uint32_t depth = engine::proposal_depth(probabilities, window_times, pass_ms);
+      if (depth < out.front().tokens.size()) {
+        out.front().tokens.resize(depth);
+        out.front().stop = engine::ProposalStop::choice;
+      }
+    }
+    return out;
   }
 
   void finish_drafts(std::vector<engine::Proposal> out, uint64_t choice_id = 0) {
@@ -433,6 +447,7 @@ struct engine_ctx {
       Slot &sl = slots[r.sequence.slot];
       if (!current(r.sequence) || sl.done) continue;
       DraftStop stop = kStopNone;
+      if (p.stop == engine::ProposalStop::choice) stop = kStopChoice;
       if (p.stop == engine::ProposalStop::probability) stop = kStopP;
       if (p.stop == engine::ProposalStop::budget)
         stop = reached(p.tokens.size(), r.max_tokens, share_limit((uint32_t)requests.size(), r.max_tokens));
@@ -1399,6 +1414,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
       e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_RUN - 1,
                                                    e->drafter->max_tokens()})
                                        : e->drafter->default_tokens();
+      e->price_prefixes = !config->draft_min_p && e->drafter->prices_prefixes();
       e->draft_min_p = config->draft_min_p > 0 ? config->draft_min_p : e->drafter->default_min_p();
     } else if (config->draft_min_p > 0) {
       e->draft_min_p = config->draft_min_p;

@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "api/lookup.h"
+
 namespace engine {
 
 bool penalised(const engine_settings &s) {
@@ -75,11 +77,28 @@ std::pair<int32_t, double> sample_p(const std::vector<Candidate> &cand, const en
   return {c[k - 1].token, p[k - 1] / sum};
 }
 
+uint32_t proposal_depth(std::span<const double> probabilities, const WindowTimes &window, double pass_ms) {
+  double expected = 1, prefix = 1, best = 1 / (window.ms(1) + pass_ms);
+  uint32_t depth = 0;
+  for (uint32_t i = 0; i < probabilities.size(); i++) {
+    // A pick contributes only when every pick through it agrees with the target.
+    prefix *= probabilities[i];
+    expected += prefix;
+    double rate = expected / (window.ms(i + 2) + pass_ms);
+    if (rate > best) {
+      best = rate;
+      depth = i + 1;
+    }
+  }
+  return depth;
+}
+
 int32_t SampleProposals::pick(uint32_t request, uint32_t position, const std::vector<Candidate> &candidates) {
   if (request >= requests_.size() || candidates.empty()) throw std::invalid_argument("invalid proposal sampler input");
   DraftSampling &s = requests_[request];
   const auto [token, probability] = sample_p(candidates, s.settings, position, s.history);
   if (!(probability >= min_probability_)) return kNoToken;
+  if (probabilities_) probabilities_->push_back(probability);
   if (penalised(s.settings)) s.history.push_back(token);
   return token;
 }

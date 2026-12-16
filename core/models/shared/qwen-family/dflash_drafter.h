@@ -55,12 +55,13 @@ class DflashDrafter final : public Drafter {
  public:
   DflashDrafter(DflashPasses &passes, uint32_t slots, uint32_t max_ctx, uint32_t vocab,
                 std::span<const uint32_t> layers, DfFeature feature = DfFeature::layer_mean,
-                double default_min_p = 0.5)
+                double default_min_p = 0.5, bool prices_prefixes = false)
       : Drafter(slots, max_ctx, vocab),
         passes_(passes),
         layers_(layers),
         feature_(feature),
-        default_min_p_(default_min_p) {}
+        default_min_p_(default_min_p),
+        prices_prefixes_(prices_prefixes) {}
   DraftInputs inputs() const override {
     DraftInputs in{false, true, true};
     (feature_ == DfFeature::layer_mean ? in.layer_mean_bf16 : in.layer_attention_input_bf16) = layers_;
@@ -69,6 +70,7 @@ class DflashDrafter final : public Drafter {
   bool proposes_from_history() const override { return true; }
   uint32_t default_tokens() const override { return STEP_MAX_RUN - 1; }
   uint32_t max_tokens() const override { return STEP_MAX_RUN - 1; }
+  bool prices_prefixes() const override { return prices_prefixes_; }
   double default_min_p() const override { return default_min_p_; }
 
  private:
@@ -81,6 +83,7 @@ class DflashDrafter final : public Drafter {
   std::span<const uint32_t> layers_;
   DfFeature feature_;
   double default_min_p_;
+  bool prices_prefixes_;
 };
 
 }  // namespace engine::qwen_family

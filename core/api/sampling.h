@@ -30,15 +30,22 @@ struct DraftSampling {
   std::vector<int32_t> history;  // penalty window through the sampled anchor
 };
 
+class WindowTimes;
+// Best expected tokens per millisecond, including the sampled anchor and the draft pass after verification.
+// Probabilities are the current block's picks in order. Ties keep the shorter prefix.
+uint32_t proposal_depth(std::span<const double> probabilities, const WindowTimes &window, double pass_ms);
+
 class SampleProposals final : public ProposalSampler {
  public:
-  SampleProposals(std::span<DraftSampling> requests, double min_probability)
-      : requests_(requests), min_probability_(min_probability) {}
+  SampleProposals(std::span<DraftSampling> requests, double min_probability,
+                  std::vector<double> *probabilities = nullptr)
+      : requests_(requests), min_probability_(min_probability), probabilities_(probabilities) {}
   int32_t pick(uint32_t request, uint32_t position, const std::vector<Candidate> &candidates) override;
 
  private:
   std::span<DraftSampling> requests_;
   double min_probability_;
+  std::vector<double> *probabilities_;  // for a single block only
 };
 
 }  // namespace engine

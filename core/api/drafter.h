@@ -37,7 +37,7 @@ struct DraftRequest {
   uint32_t max_tokens;  // new tokens only; the engine owns the reason for this limit
 };
 
-enum class ProposalStop { unavailable, budget, probability };
+enum class ProposalStop { unavailable, budget, probability, choice };
 struct Proposal {
   std::vector<int32_t> tokens;
   ProposalStop stop = ProposalStop::unavailable;
@@ -66,6 +66,8 @@ class Drafter {
   virtual bool proposes_from_history() const { return false; }
   virtual uint32_t default_tokens() const = 0;
   virtual uint32_t max_tokens() const = 0;
+  // Can score a whole block before the engine chooses how much to verify.
+  virtual bool prices_prefixes() const { return false; }
   virtual double default_min_p() const { return 0.5; }
   void reset(DraftSequence sequence, uint32_t first_valid_position);
   void release(DraftSequence sequence);

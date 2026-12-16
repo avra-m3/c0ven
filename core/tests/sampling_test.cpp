@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "api/lookup.h"
 #include "api/sampling.h"
 #include "test_util.h"
 
@@ -137,6 +138,29 @@ int main() {
     std::vector<engine::DraftSampling> ds{{s, {}}};
     engine::SampleProposals proposals(ds, 0.5);
     EXPECT(throws([&] { proposals.pick(0, 0, all_nan); }), "SampleProposals rejects NaN");
+  }
+
+  {
+    engine::WindowTimes times;
+    times.add(1, 10);
+    times.add(2, 12);
+    times.add(3, 14);
+    std::vector<engine::DraftSampling> ds{{greedy(), {}}};
+    std::vector<double> probs;
+    engine::SampleProposals block(ds, 0, &probs);
+    const std::vector<Candidate> tied{{1, 0}, {2, 0}, {3, 0}};
+    EXPECT(block.pick(0, 1, tied) == 1, "block retains low confidence picks");
+    EXPECT(block.pick(0, 2, tied) == 1, "second position");
+    EXPECT(probs.size() == 2 && probs[0] == 1.0 / 3 && probs[1] == probs[0], "greedy probabilities");
+    EXPECT(engine::proposal_depth(probs, times, 2) == 1, "second pick needs the first to match");
+    EXPECT(engine::proposal_depth(probs, times, 20) == 2, "costly passes favour longer prefixes");
+    probs = {0.2};
+    EXPECT(engine::proposal_depth(probs, times, 0) == 0, "prefer the plain step on ties");
+    probs = {0.15, 1, 1};
+    times.add(4, 14);
+    EXPECT(engine::proposal_depth(probs, times, 0) == 3, "later picks can justify an expensive first row");
+    engine::SampleProposals floor(ds, 0.5);
+    EXPECT(floor.pick(0, 1, tied) == engine::kNoToken, "explicit probability floor");
   }
 
   std::printf("sampling_test: ok\n");
