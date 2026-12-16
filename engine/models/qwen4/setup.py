@@ -73,6 +73,7 @@ def open_config(
             dflash_value_bytes=2,
             mtp_expert_bytes=mtp_expert_bytes,
         ),
+        prefer_resident_pool=True,
         min_context=64,
         context_multiple=4,
         max_slots=MAX_STEP_SLOTS,

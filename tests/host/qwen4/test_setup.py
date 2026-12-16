@@ -99,6 +99,27 @@ def test_resident_qwen4_pool_without_a_drafter_fits_the_host():
     assert plan.streamed_kv_bytes == 0
 
 
+@pytest.mark.parametrize(("slots", "pool", "cells"), [(1, 0, 262_144), (4, 524_288, 131_072), (3, 262_145, 87_384)])
+def test_spare_vram_covers_the_aligned_pool(slots: int, pool: int, cells: int):
+    options = plan_options(cards=2, slots=slots, context=262_144, kv_tokens=pool, usable_vram=48 * 2**30)
+    cfg, mp = setup.open_config(None, options)
+    assert cfg.kv_resident_cells == mp.kv_resident_cells == cells
+    assert mp.streamed_kv_bytes == 0
+    assert mp.experts_cached == mp.experts_total
+
+
+def test_residency_never_displaces_an_expert_on_the_smaller_card():
+    large = 48 * 2**30
+    _, full = setup.open_config(None, plan_options(cards=2, context=262_144, usable_vram=large))
+    minimum = large - full.free_per_card + full.experts_total * ((full.expert_bytes + 1) // 2)
+    for delta, cells in [(0, 262_144), (-1, 32_768)]:
+        opts = plan_options(cards=2, context=262_144, usable_vram=large, card_vram=(large, minimum + delta))
+        cfg, mp = setup.open_config(None, opts)
+        assert cfg.kv_resident_cells == cells
+        assert mp.experts_cached == mp.experts_total
+        assert mp.streamed_kv_bytes == (0 if delta == 0 else 262_144 * 10_880)
+
+
 def test_qwen4_streamed_pool_backs_every_card_aligned_page(tmp_path: Path):
     (tmp_path / "mtp-manifest.json").symlink_to(COMMITTED / "mtp-Qwen4-35B-A3B.json")
     options = plan_options(cards=2, context=32_768, kv_tokens=32_769)
