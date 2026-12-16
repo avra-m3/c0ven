@@ -3,6 +3,7 @@
 #include <numeric>
 #include <vector>
 
+#include "models/qwen4/index_tile.h"
 #include "models/qwen4/kernel_sizes.h"
 #include "models/qwen4/layout.h"
 #include "test_util.h"
@@ -28,6 +29,42 @@ std::vector<uint32_t> expected(uint32_t positions, uint32_t r) {
   return cells;
 }
 
+// A partial final block gives the two partitions different causal limits. Untouched scores stay negative.
+void check_index_tiles(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+  using namespace engine::qwen4::detail;
+  constexpr uint32_t rows = 64, pages = 262144 / Q_IDX_BLOCK, stride = pages / 2;
+  auto *plan = static_cast<PromptPlan *>(rt.alloc_host(sizeof(PromptPlan)));
+  *plan = {rows, 255003 - rows, 0, 0};
+  auto *pt = static_cast<uint32_t *>(rt.alloc_host(pages * sizeof(uint32_t)));
+  std::iota(pt, pt + pages, 0u);
+  std::mt19937 rng(19);
+  auto input = [&](uint32_t count) {
+    auto *values = static_cast<uint16_t *>(rt.alloc_host(count * sizeof(uint16_t)));
+    for (uint32_t i = 0; i < count; ++i) values[i] = ggml_fp32_to_fp16((int(rng() % 257) - 128) / 256.0f);
+    return values;
+  };
+  auto *q = input(rows * Q_IDX_H * Q_IDX_D), *k = input(stride * Q_IDX_D);
+  auto *ql = input(rows * Q_IDX_H * Q_IDX_D), *kl = input(stride * Q_IDX_D);
+  auto *out = static_cast<float *>(rt.alloc_host(rows * stride * sizeof(float)));
+  for (uint32_t c : {0u, 1u}) {
+    auto run = [&](IndexTile tile) {
+      std::fill_n(out, rows * stride, -1.0f);
+      const auto g = index_launch(tile);
+      list.launch(lib.get(0, "qwen4_35b_attn", g.entry), {q, ql, k, kl, pt, pages, stride, plan, out, c, 2u},
+                  stride / g.blocks, rows / g.rows, 1, g.local);
+      list.synchronize();
+    };
+    run(IndexTile::stock);
+    EXPECT(out[0] >= 0 && out[stride - 1] == -1, "partition %u: missing score or overwritten padding", c);
+    const std::vector<float> reference(out, out + rows * stride);
+    for (auto tile : {IndexTile::small, IndexTile::large}) {
+      run(tile);
+      EXPECT(!std::memcmp(reference.data(), out, reference.size() * sizeof(float)),
+             "%s: partition %u differs from stock", index_launch(tile).entry, c);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -35,6 +72,7 @@ int main() {
   ze::Runtime rt;
   ze::Library lib(rt);
   ze::List list(rt, 0, ze::List::immediate);
+  if (!rt.cards()[0].is_hpg()) check_index_tiles(rt, lib, list);
   constexpr uint32_t rows = 8, max_blocks = 1030, guard = 0xffffffffu;
   auto words = [&](size_t n) { return static_cast<uint32_t *>(rt.alloc_host(n * sizeof(uint32_t))); };
   auto floats = [&](size_t n) { return static_cast<float *>(rt.alloc_host(n * sizeof(float))); };

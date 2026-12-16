@@ -1,8 +1,6 @@
-// The prompt path: a chunk of up to prompt_chunk tokens, in runs of consecutive tokens of up to PROMPT_MAX_RUNS
-// sequences, in one pass on both cards (docs/DEVELOPING.md, "How a prompt chunk runs"). Each card records lists per
-// chunk size (the powers of two from 64, and prompt_chunk) at load, one for a run and one for several; the kernels
-// read the plans (PromptPlan) in host memory, so a list serves every chunk up to its size. The kernels that follow a
-// sequence run once for all the runs, but for p_kv16 and the long runs' attention, once a run. The cards exchange fp16 partial sums twice per layer (ADR-0030).
+// Each card records prompt lists by bucket, run count and index tile. The kernels read PromptPlan in host memory.
+// Most kernels follow all runs together. KV conversion and long attention run once per sequence.
+// The cards exchange fp16 partial sums twice per layer (ADR-0030).
 #include <immintrin.h>
 #include <sys/resource.h>
 
@@ -443,9 +441,9 @@ std::unique_ptr<ze::List> Model::prompt_copies(Card &card, const Staging &st, ui
 }
 
 // The list for chunks of up to T rows in up to `runs` runs (1 or PROMPT_MAX_RUNS).
-ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
+ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs, IndexTile tile) {
   PromptCard &P = *card.pc;
-  const uint32_t key = runs << 16 | T;
+  const uint32_t key = prompt_key(T, runs, tile);
   auto it = P.lists.find(key);
   if (it != P.lists.end()) return *it->second;
   auto list = std::make_unique<ze::List>(*rt_, card.c, ze::List::regular);
@@ -660,9 +658,10 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.launch(q4("p_idx_ksplit"), {Ly.pooled, card.ptab, npp_, nbl, runs_p, P.ikh, P.ikl, c, C}, nbl, 1, runs,
                shape_.idx_d);
       L.launch(q4("p_idx_qsplit"), {P.iq, P.iqh, P.iql}, T, 1, 1, shape_.idx_d);
-      L.launch(kernel(c, attn_module, "p_idx_score_xmx"),
-               {P.iqh, P.iql, P.ikh, P.ikl, card.ptab, npp_, nbl, runs_p, P.scores, c, C}, (nbl + kIdxXmxBlocks - 1) / kIdxXmxBlocks,
-               (T + kIdxXmxRows - 1) / kIdxXmxRows, runs, 16 * kIdxXmxSg);
+      const auto grid = index_launch(tile);
+      L.launch(kernel(c, attn_module, grid.entry),
+               {P.iqh, P.iql, P.ikh, P.ikl, card.ptab, npp_, nbl, runs_p, P.scores, c, C},
+               (nbl + grid.blocks - 1) / grid.blocks, (T + grid.rows - 1) / grid.rows, runs, grid.local);
       L.launch(q4("p_idx_cand"), {P.scores, nbl, runs_p, P.blocks, P.bscores, P.cand, c, C}, T, 1, 1, 1024);
       const uint32_t *c0 = P.cand, *c1 = nullptr;
       if (C > 1) {
@@ -838,9 +837,10 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
   const bool fetch = T <= fetch_rows() && cards_[0]->pc->stage_cpu;
   const bool rare = fetch && T <= kFetchRows && cards_[0]->pc->xg_host;
   std::vector<ze::List *> lists;
+  const auto tile = index_tile(b60_pair_, opt_.max_ctx, runs[0].pos0 + n, n, T, nruns);
   for (auto &card : cards_) {
-    lists.push_back(&prompt_list(*card, T, R));
-    card->pc->last = R << 16 | T;
+    lists.push_back(&prompt_list(*card, T, R, tile));
+    card->pc->last = prompt_key(T, R, tile);
   }
 
   ++plan_->step;

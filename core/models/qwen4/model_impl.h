@@ -29,8 +29,6 @@ inline constexpr uint32_t kFetchRows = 1024;
 // In such a chunk on one card, an uncached expert that this many rows or fewer picked is computed by the CPU instead of
 // copied to the card (prompt.cpp, rare_experts; docs/measurements/MEASUREMENTS.md#2026-11-05-rare-experts-on-the-cpu).
 inline constexpr uint32_t kCpuRows = 3;
-// p_idx_score_xmx's work-group (prompt_attn.cl): IDX_XMX_ROWS rows by kIdxXmxSg sub-groups of 16 IDX_XMX_TB blocks.
-inline constexpr uint32_t kIdxXmxRows = 16, kIdxXmxSg = 4, kIdxXmxBlocks = 16 * 2 * kIdxXmxSg;
 // The streamed pool (kvs_claim): the logical pages a claim takes past each row's, so the steps that open them need
 // no claim; the pages a row's claim takes at most; and the size of a step's miss list.
 inline constexpr uint32_t kKvsAhead = 32;
@@ -286,9 +284,9 @@ struct Model::PromptCard {
   // results. Null where the CPU computes no expert of a chunk.
   uint16_t *xg_host = nullptr;
   uint8_t *yg_cpu = nullptr;
-  std::map<uint32_t, std::unique_ptr<ze::List>> lists;  // per chunk size recorded
-  std::map<uint32_t, uint64_t *> trace;                 // per chunk size, with Options::trace
-  uint32_t last = 0;                                     // the chunk size run last
+  std::map<uint32_t, std::unique_ptr<ze::List>> lists;  // per bucket, run count and index tile
+  std::map<uint32_t, uint64_t *> trace;                 // same keys as lists, with Options::trace
+  uint32_t last = 0;                                     // the list key run last
   // Regions A and B, free between chunks: the image encoder's activations live there (vision.cpp).
   uint8_t *reg[2] = {};
   uint64_t reg_bytes[2] = {};

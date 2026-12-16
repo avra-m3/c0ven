@@ -498,13 +498,19 @@ void Model::load_cards(bool first) {
       }
   }
   if (tmax_) {
+    constexpr uint32_t b60 = 0xe211;
+    b60_pair_ = ncards_ == 2 && rt_->cards()[0].device_id == b60 && rt_->cards()[1].device_id == b60;
     for (auto &card : cards_) record_prompt_copy(*card);
     vision_slots();
     // Every chunk size's lists now, so no request waits for one to be recorded. The engine reads a short prompt piece
     // as decode windows, so a chunk of several runs is seldom under 256 rows; a smaller one's lists are recorded when
     // first used.
     for (uint32_t T = 64;; T = std::min(2 * T, tmax_)) {
-      for (auto &card : cards_) prompt_list(*card, T, 1);
+      const auto tile = full_index_tile(b60_pair_, opt_.max_ctx, T);
+      for (auto &card : cards_) {
+        prompt_list(*card, T, 1);
+        if (tile != IndexTile::stock) prompt_list(*card, T, 1, tile);
+      }
       if (T >= 256)
         for (auto &card : cards_) prompt_list(*card, T, PROMPT_MAX_RUNS);
       if (T == tmax_) break;
