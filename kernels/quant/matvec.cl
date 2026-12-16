@@ -26,41 +26,59 @@ static inline float lanes_sum(float x) {
 #endif
 }
 
-// Accumulates row r's dot products with ntok activations (a8, K values, act_stride bytes apart) into acc: the
-// lane's units u0, u0 + du, ..., then the sum over the row's lanes.
+// A nonzero width fixes the token loop at list recording time. The last activation fills unused places;
+// the caller writes only ntok results. Width zero skips unused places inside the loop.
 static inline void row_dot(__global const uchar *W, ulong n, uint r, uint bpr, __global const uchar *act, uint K,
-                           uint act_stride, uint ntok, uint u0, uint du, float acc[MAXT] GRID_PARAM) {
-  uint units = K / 32;
-  for (uint t = 0; t < MAXT; t++) acc[t] = 0.0f;
-  for (uint u = u0; u < units; u += du) {
+                           uint act_stride, uint ntok, uint width, uint u0, uint du, float acc[MAXT] GRID_PARAM) {
+  const uint limit = width ? width : MAXT;
+  for (uint t = 0; t < limit; t++) acc[t] = 0.0f;
+  for (uint u = u0; u < K / 32; u += du) {
     uint w[8];
     float lo, hi, mn, mh;
     ulong k = (ulong)r * bpr + u / UNITS_PER_BLOCK;
+#if QTYPE == QT_Q8_0
+    vstore8(vload8(k, (__global const uint *)W), 0, w);
+    lo = hi = vload_half(k, (__global const half *)(W + n * 32));
+    mn = mh = 0;
+#elif QTYPE == QT_IQ4_NL
+    uint4 codes = vload4(k, (__global const uint *)W);
+    for (uint i = 0; i < 4; i++) iq4_word(codes[i], &w[i], &w[4 + i], grid);
+    lo = hi = ld_half(FIELD(1, k));
+    mn = mh = 0;
+#else
     decode_unit(W, n, k, u % UNITS_PER_BLOCK, w, &lo, &hi, &mn, &mh GRID_ARG);
-    for (uint t = 0; t < MAXT; t++) {
-      if (t < ntok) {
+#endif
+    for (uint t = 0; t < limit; t++) {
+      if (width || t < ntok) {
+        __global const uchar *a = act + (width ? min(t, ntok - 1) : t) * act_stride;
         uint q[8];
-        float da = load_act(act + t * act_stride, K, u, q);
+        vstore8(vload8(u, (__global const uint *)a), 0, q);
+        float da = ((__global const float *)(a + K))[u];
         acc[t] += da * unit_dot(w, q, lo, hi, mn, mh);
       }
     }
   }
-  for (uint t = 0; t < MAXT; t++) acc[t] = lanes_sum(acc[t]);
+  for (uint t = 0; t < limit; t++) acc[t] = lanes_sum(acc[t]);
 }
 
-// y[t * y_stride + r] = W[r] . x_t for r < rows, t < *ntok_p <= MAXT: the step plan's rows, read at run time, so a
-// list recorded for a width computes only the rows of the step it runs
-// (docs/measurements/MEASUREMENTS.md#2026-11-11-products-read-the-steps-rows). The slice holds rows * bpr blocks.
 static inline void matvec_rows(__global const uchar *W, uint rows, uint bpr, __global const uchar *act, uint K,
                                uint act_stride, __global const uint *ntok_p, __global float *y, uint y_stride,
-                               __global const uint *ids, uint first, uint count GRID_PARAM) {
+                               __global const uint *ids, uint first, uint count, uint width GRID_PARAM) {
   const uint ntok = *ntok_p;
+  if (!ntok) return;
   uint r = (get_group_id(0) * WG_SG + sg_id()) * RPS + sg_lane() / LANES;
   bool valid = r < count;
   if (!valid) r = count - 1;  // lanes stay in the sub-group's reductions
   uint source = ids ? ids[r] - first : r;
   float acc[MAXT];
-  row_dot(W, (ulong)rows * bpr, source, bpr, act, K, act_stride, ntok, sg_lane() % LANES, LANES, acc GRID_ARG);
+#if QTYPE == QT_Q4_K || QTYPE == QT_Q5_K || QTYPE == QT_IQ4_NL
+  // The six- and eight-token lists also serve five and seven. Keep both loop bounds constant for the compiler.
+  if (width >= 6 && ntok < width)
+    row_dot(W, (ulong)rows * bpr, source, bpr, act, K, act_stride, ntok, width - 1, sg_lane() % LANES, LANES,
+            acc GRID_ARG);
+  else
+#endif
+    row_dot(W, (ulong)rows * bpr, source, bpr, act, K, act_stride, ntok, width, sg_lane() % LANES, LANES, acc GRID_ARG);
   if (valid && sg_lane() % LANES == 0)
     for (uint t = 0; t < ntok; t++) y[t * y_stride + r] = acc[t];
 }
@@ -69,12 +87,10 @@ REQD_SG __kernel void matvec(__global const uchar *W, uint rows, uint bpr, __glo
                              uint act_stride, __global const uint *ntok_p, __global float *y, uint y_stride,
                              __global const uchar *grids) {
   LOAD_GRID(grids)
-  matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, 0, 0, rows GRID_ARG);
+  matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, 0, 0, rows, 0 GRID_ARG);
 }
 
 #if QTYPE == QT_Q8_0 && LANES == 16 && MAXT == 8
-#include "a8.h"
-
 // Four whole output rows per group, 2,048 columns. Keep row_dot's two half sums and lane order at every width.
 static inline void q8_2048(__global const uchar *W, uint rows, __global const uchar *act, uint ntok,
                            __global float *y, uint width) {
@@ -98,19 +114,31 @@ static inline void q8_2048(__global const uchar *W, uint rows, __global const uc
     if (sg_lane() == 0 && t < ntok) y[t * rows + r] = sum;
   }
 }
+#endif
 
-#define Q8_STEP(N)                                                                                           \
-  REQD_SG __kernel void matvec_q8_2048_##N(__global const uchar *W, uint rows, __global const uchar *act,     \
-                                          __global const uint *ntok, __global float *y) {                      \
+#if MAXT == 8 && MATVEC_STEP_MODULE(QTYPE, LANES)
+#if QTYPE == QT_Q8_0
+#define MV_STEP(N)                                                                                           \
+  REQD_SG __kernel void matvec_step_##N(__global const uchar *W, uint rows, __global const uchar *act,        \
+                                       __global const uint *ntok, __global float *y) {                        \
     if (*ntok) q8_2048(W, rows, act, *ntok, y, N);                                                            \
   }
-Q8_STEP(1)
-Q8_STEP(2)
-Q8_STEP(3)
-Q8_STEP(4)
-Q8_STEP(6)
-Q8_STEP(8)
-#undef Q8_STEP
+#else
+#define MV_STEP(N)                                                                                              \
+  REQD_SG __kernel void matvec_step_##N(__global const uchar *W, uint rows, uint bpr, __global const uchar *act, \
+                                      uint K, uint act_stride, __global const uint *ntok_p, __global float *y,   \
+                                      uint y_stride, __global const uchar *grids) {                             \
+    LOAD_GRID(grids)                                                                                             \
+    matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, 0, 0, rows, N GRID_ARG);                   \
+  }
+#endif
+MV_STEP(1)
+MV_STEP(2)
+MV_STEP(3)
+MV_STEP(4)
+MV_STEP(6)
+MV_STEP(8)
+#undef MV_STEP
 #endif
 
 // Read only the count rows whose IDs are in [first, first + rows). The runs strides still span the full shard.
@@ -118,7 +146,7 @@ REQD_SG __kernel void matvec_indexed(__global const uchar *W, uint rows, uint bp
                                      uint act_stride, __global const uint *ntok_p, __global float *y, uint y_stride,
                                      __global const uchar *grids, __global const uint *ids, uint first, uint count) {
   LOAD_GRID(grids)
-  matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, ids, first, count GRID_ARG);
+  matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, ids, first, count, 0 GRID_ARG);
 }
 
 // matvec with K split over the work-group's ks sub-groups (ks <= 8): a slice of few rows has too few sub-groups
@@ -135,7 +163,7 @@ REQD_SG __kernel void matvec_ks(__global const uchar *W, uint rows, uint bpr, __
   bool valid = r < rows;
   if (!valid) r = rows - 1;
   float acc[MAXT];
-  row_dot(W, (ulong)rows * bpr, r, bpr, act, K, act_stride, ntok, sg_lane() % LANES + LANES * s, LANES * ks,
+  row_dot(W, (ulong)rows * bpr, r, bpr, act, K, act_stride, ntok, 0, sg_lane() % LANES + LANES * s, LANES * ks,
           acc GRID_ARG);
   for (uint t = 0; t < ntok; t++) part[t][s][sg_lane()] = acc[t];
   barrier(CLK_LOCAL_MEM_FENCE);

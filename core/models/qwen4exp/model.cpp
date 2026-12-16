@@ -1390,7 +1390,12 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
                 16 * ks, 1, 1, signal);
     return;
   }
-  auto k = kernel(card.dev, mv_module(m.type, lanes, W), "matvec");
+  auto entry = model_ops::mv_entry(m.type, lanes, m.K, m.rows, W);
+  auto k = kernel(card.dev, mv_module(m.type, lanes, W), entry.name);
+  if (entry.compact) {
+    list.launch(k, {m.p, m.rows, act, ntok, y}, m.rows / 4, 1, 1, 64, 1, 1, signal);
+    return;
+  }
   uint32_t rows_per_wg = 4 * (16 / lanes);
   list.launch(k, {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids},
               (m.rows + rows_per_wg - 1) / rows_per_wg, 1, 1, 64, 1, 1, signal);
