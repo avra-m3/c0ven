@@ -100,6 +100,7 @@ struct Slot {
   uint32_t generated = 0;
   bool done = false;
   std::vector<int32_t> drafts;  // the draft layer's proposals for the positions after next
+  std::optional<engine::TerminalFork> sibling;
   DraftStop draft_stop = kStopNone;  // why the draft layer's drafts in drafts end where they do
   std::vector<SlotImage> images;
   bool stalled = false;         // STALLED was sent, and no page has been mapped since
@@ -119,9 +120,13 @@ struct Slot {
   // Its drafts: d, of ask asked, ended by stop, shared out by the trial's choice from (0 for none). Every change to
   // drafts goes through these, so choice is always that of the drafts held.
   void set_drafts(std::vector<int32_t> d, uint32_t ask, DraftStop stop, uint64_t from = 0) {
+    sibling.reset();
     drafts = std::move(d), asked = ask, draft_stop = stop, choice = from;
   }
-  void clear_drafts() { drafts.clear(), draft_stop = kStopNone, choice = 0; }
+  void clear_drafts() {
+    sibling.reset();
+    drafts.clear(), draft_stop = kStopNone, choice = 0;
+  }
 };
 
 // A used slot no plan has computed for this long leaves the streamed pool's resident ring (kv_resident): the cards'
@@ -412,6 +417,9 @@ struct engine_ctx {
   void request_draft(DraftSequence seq, uint32_t most, std::vector<int32_t> hist) {
     const Slot &sl = slots[seq.slot];
     requests.push_back({seq, sl.fed, sl.next, most});
+#ifdef ENGINE_TERMINAL_FORK
+    requests.back().allow_sibling = model->terminal_forks() && sl.settings.temperature <= 0 && !penalised(sl.settings);
+#endif
     sampling.push_back({sl.settings, std::move(hist)});
   }
 
@@ -437,6 +445,7 @@ struct engine_ctx {
       if (p.stop == engine::ProposalStop::budget)
         stop = reached(p.tokens.size(), r.max_tokens, share_limit((uint32_t)requests.size(), r.max_tokens));
       sl.set_drafts(std::move(p.tokens), r.max_tokens, stop, choice_id);
+      sl.sibling = p.sibling;
     }
   }
 
@@ -494,7 +503,8 @@ struct engine_ctx {
   }
   // drafted: the slot's drafts before the window took k of them; short: the window's rows, not the context or the
   // slot's pages, took fewer.
-  void count_run(Slot &sl, bool lookup, uint32_t k, uint32_t a, size_t drafted = 0, bool short_window = false) {
+  void count_run(Slot &sl, bool lookup, uint32_t k, uint32_t a, size_t drafted = 0, bool short_window = false,
+                 uint32_t fork_back = 0) {
     sl.stats.steps++;
     sl.stats.rounds++;
     sl.stats.drafts += k;
@@ -512,7 +522,8 @@ struct engine_ctx {
       stats.layer_drafts += k;
       stats.layer_accepted += a;
       stats.layer_ns += round_ns;
-      for (uint32_t j = 0; j < k && j < kDepths; j++) stats.*kDraftsAt[j] += 1;
+      for (uint32_t j = 0; j < k && j < kDepths; j++)
+        stats.*kDraftsAt[j + 1 == k ? j - fork_back : j] += 1;
       for (uint32_t j = 0; j < a && j < kDepths; j++) stats.*kAcceptedAt[j] += 1;
       const DraftStop why = k < drafted ? (short_window ? kStopShare : kStopNone) : sl.draft_stop;
       stats.layer_stop_max += why == kStopMax;
@@ -916,6 +927,14 @@ struct engine_ctx {
     k = std::min(k, mapped_cells(s) - 1 - p);  // decode checked p under the same lock
     std::vector<StepIn> rows{row0};
     for (uint32_t j = 0; j < k; j++) rows.push_back(row_after(rows.back(), drafts[j]));
+    const auto sibling = slots[s].sibling;
+    // The last physical cell is scratch. Keep the linear tail if it is not in the sibling's page.
+    if (sibling && k == drafts.size() && sibling->depth + 1 < k &&
+        k - sibling->depth - 1 <= (p + k) % KV_PAGE_CELLS) {
+      rows.back() = row_after(rows[sibling->depth], sibling->token);
+      rows.back().pos = p + k;
+      rows.back().fork_back = k - sibling->depth - 1;
+    }
     const uint64_t t0 = now_ns();
     const auto settings = slots[s].settings;
     auto hist = penalty_window(slots[s].tokens, settings);
@@ -924,10 +943,18 @@ struct engine_ctx {
     std::vector<int32_t> picks;
     const bool pen = penalised(settings);
     uint32_t a = 0;
-    for (; a <= k; a++) {
+    const uint32_t primary = k - (rows.back().fork_back != 0);
+    for (; a <= primary; a++) {
       if (pen) hist.push_back(rows[a].token);
       picks.push_back(sample_p(out[a], settings, p + a + 1, hist).first);
-      if (a == k || drafts[a] != picks[a]) break;
+      if (rows.back().fork_back && a == sibling->depth && picks[a] == sibling->token) {
+        model->promote_terminal();
+        rows[a + 1] = row_after(rows[a], sibling->token);
+        picks.push_back(sample_p(out.back(), settings, p + a + 2, hist).first);
+        a++;
+        break;
+      }
+      if (a == primary || drafts[a] != picks[a]) break;
     }
     model->commit(s, p, a + 1);
     {
@@ -940,11 +967,11 @@ struct engine_ctx {
       Slot &sl = slots[s];
       if (!current(seq)) return;
       count_round(rows.size(), t1 - t0, ss);
-      count_run(sl, sl.lookup_round, k, a, drafts.size());
+      count_run(sl, sl.lookup_round, k, a, drafts.size(), false, rows.back().fork_back);
       if (sl.lookup_round)
         sl.odds.lookup_round(a, k);
       else if (k)
-        sl.odds.layer_round(a, k);
+        sl.odds.layer_round(a, primary);
       sl.lookup_round = false;
       for (uint32_t j = 0; j <= a; j++) sl.tokens.push_back(rows[j].token);
       sl.fed = p + a + 1;

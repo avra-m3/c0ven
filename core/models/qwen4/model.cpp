@@ -1646,6 +1646,47 @@ void Model::record_commit(Card &card) {
   L.close();
 }
 
+// Only the winning path may reach the deferred state update and DFlash context pass. The sibling
+// never completes its logical block, so its raw index key suffices; there is no pooled key to move.
+void Model::promote_terminal() {
+  const uint32_t src = plan_->nrows - 1;
+  const StepRow leaf = plan_->rows[src];
+  const uint32_t back = leaf.flags >> STEP_FORK_SHIFT;
+  if (!back || back >= src) throw std::logic_error("no terminal sibling");
+  const uint32_t dst = src - back;
+  for (auto &card : cards_) {
+    auto move = [&](auto *buf, size_t stride) {
+      card->up->copy(buf + dst * stride, buf + src * stride, stride * sizeof(*buf));
+    };
+    for (auto &layer : card->layers) {
+      if (layer.attn) {
+        // Staged pages are ordinary host pointers, never kernel arguments.
+        if (kv_staged_) {
+          const auto page = ptab_host_[(size_t)leaf.slot * npp_ + leaf.pos / KV_PAGE_CELLS];
+          const size_t bytes = (size_t)card->nkv * shape_.kv_head_bytes();
+          for (auto *base : {layer.khost, layer.vhost})
+            std::memcpy(base + kv_cell(page, leaf.pos - back) * bytes, base + kv_cell(page, leaf.pos) * bytes, bytes);
+        }
+        card->up->launch(kernel(card->c, layer_module_, "fork_kv"),
+                         {layer.kc, layer.vc, kv_staged_ ? nullptr : layer.khost, kv_staged_ ? nullptr : layer.vhost,
+                          layer.where, layer.raw, card->ptab,
+                          npp_, leaf.slot, leaf.pos, leaf.pos - back, card->nkv, card->c, ncards_},
+                         1, 1, 1, 256);
+      } else {
+        move(layer.wu, card->nch);
+        move(layer.wm, card->nch);
+        move(layer.wgb, 2 * card->nvh);
+      }
+    }
+    move(card->N, shape_.hc_dim());
+    move(card->df->feat, DF_FEAT);
+  }
+  for (auto &card : cards_) card->up->synchronize();
+  plan_->rows[dst].token = leaf.token;
+  // DFlash validates the entire producing window, including its unconfirmed suffix.
+  plan_->rows[src].flags = STEP_ROW_LOGITS;
+}
+
 void Model::commit(uint32_t slot, uint32_t pos0, uint32_t n) {
   CommitRun run{n, pos0, slot, 0};
   commit_runs(&run, 1);
@@ -1766,6 +1807,10 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   for (uint32_t r = 0; r < n; r++) {
     if (rows[r].slot >= opt_.slots) throw std::runtime_error("slot out of range");
     if (rows[r].pos >= opt_.max_ctx) throw std::runtime_error("position past the context");
+    const uint32_t back = rows[r].fork_back;
+    if (back && (!window || input != StepInput::decode || !terminal_forks() || r + 1 != n || n > STEP_MAX_RUN ||
+                 rows[r].slot != rows[0].slot || back >= r || back > rows[r].pos % KV_PAGE_CELLS))
+      throw std::logic_error("invalid terminal sibling");
   }
   if (!step_fits(rows, n)) throw std::logic_error("the ring cannot hold the step's claims");
   wait_commit();
@@ -1791,7 +1836,8 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
   const uint32_t E = shape_.embd;  // a local: the plan's writes below may alias a member
   for (uint32_t r = 0; r < n; r++) {
-    plan_->rows[r] = {rows[r].slot, rows[r].pos, (uint32_t)rows[r].token, r + plan_->nhead >= n ? STEP_ROW_LOGITS : 0};
+    const uint32_t flags = (r + plan_->nhead >= n ? STEP_ROW_LOGITS : 0) | (rows[r].fork_back << STEP_FORK_SHIFT);
+    plan_->rows[r] = {rows[r].slot, rows[r].pos, (uint32_t)rows[r].token, flags};
     to_float(te.data + (uint64_t)rows[r].token * te.row_bytes(), embed_ + (size_t)r * E, E);
     bool first = true;  // the slot's first row of the step sets its rotation
     for (uint32_t q = 0; q < r; q++) first = first && rows[q].slot != rows[r].slot;

@@ -639,6 +639,11 @@ accepted rows are committed, and the draft layer reads them and drafts again. Dr
 probability under the request's sampler is below 0.5. Drafts never change the tokens, because the main model samples
 every one.
 
+With the experimental CMake option `ENGINE_TERMINAL_FORK=ON`, a lone greedy Qwen4 writer without penalties
+can spend the last row on a second candidate at an earlier position
+([ADR-0095](adr/0095-terminal-sibling.md)). This requires the full DFlash vocabulary. The probability floor limits the main path, not the runner-up. The target still chooses
+every token. Both alternatives count as drafts at their shared depth.
+
 A lone writing slot may draft from its own tokens instead: when its last tokens match an earlier run of 12 or more,
 the tokens that followed that run are drafts, up to 7. The round takes them when they give more tokens a millisecond
 than the draft layer's, by how often each source's drafts were accepted for the slot lately and by the times of the

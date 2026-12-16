@@ -4,6 +4,7 @@
 #include <span>
 
 #include "api/model.h"
+#include "api/terminal_fork.h"
 
 namespace engine {
 
@@ -35,12 +36,14 @@ struct DraftRequest {
   uint32_t anchor_pos;
   int32_t anchor;
   uint32_t max_tokens;  // new tokens only; the engine owns the reason for this limit
+  bool allow_sibling = false;  // full-vocabulary greedy picks without penalties
 };
 
 enum class ProposalStop { unavailable, budget, probability };
 struct Proposal {
   std::vector<int32_t> tokens;
   ProposalStop stop = ProposalStop::unavailable;
+  std::optional<TerminalFork> sibling = {};
 };
 
 // Each request has its own sampler history, initially through its anchor. pick samples at the absolute position,

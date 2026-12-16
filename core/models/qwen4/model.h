@@ -116,6 +116,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::vector<std::vector<Candidate>> step(const StepIn *rows, uint32_t n, bool window = false,
                                            StepInput input = StepInput::decode) override;
   // step_fits_ring at the ring's size now.
+  bool terminal_forks() const override { return df_on_ && df_vocab_.ids.empty(); }
+  void promote_terminal() override;
   bool step_fits(const StepIn *rows, uint32_t n) const override;
   // Draft-layer passes run beside a commit's work on the cards.
   void commit(uint32_t slot, uint32_t pos0, uint32_t n) override;

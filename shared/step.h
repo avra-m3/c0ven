@@ -33,6 +33,7 @@ typedef struct {
   u32 flags;  // STEP_ROW_*
 } StepRow;
 
+#define STEP_FORK_SHIFT 1u  // Qwen4 terminal sibling: flags above bit zero count rows back to the primary
 #define STEP_ROW_LOGITS 1u  // the row's logits are wanted
 
 typedef struct {
