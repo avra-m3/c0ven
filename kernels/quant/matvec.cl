@@ -193,7 +193,7 @@ static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 static inline void row_dot_g(__global const uchar *W, ulong n, uint r, uint bpr, __global const uchar *act, uint K,
                              uint act_stride, uint div, const uint asg[MOE_GROUP_MAX], uint na,
                              float acc[MOE_GROUP_MAX] GRID_PARAM) {
-#if QTYPE == QT_Q4_K || QTYPE == QT_Q5_K || QTYPE == QT_Q6_K
+#if MAXT == 8 && (LANES == 16 || LANES == 4) && (QTYPE == QT_Q4_K || QTYPE == QT_Q5_K || QTYPE == QT_Q6_K)
   // The whole group shares na. A single assignment needs only one accumulator and one lane reduction.
   if (na == 1) {
     float one[MAXT];
