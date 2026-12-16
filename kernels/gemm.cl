@@ -27,23 +27,33 @@ static inline float post(float x, uint mode) {
   return x;
 }
 
+static inline void gemm_step(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *X, uint ldx,
+                             uint T, uint n0, uint t0, uint k, float8 acc[TM][TN]) {
+  ushort a[8 * TM];
+  __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM / 4; i++)
+    sg_load_rows32(X, K * 2, T, ldx * 2, k, t0 + 32 * i, a + 32 * i);
+  uint b[TN][8];
+  __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
+    sg_load_cols16(W, K * 2, N, ldw * 2, k / 2, n0 + 16 * j, b[j]);
+  __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++) {
+    short8 av = as_short8(vload8(i, a));
+    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
+      acc[i][j] = DPAS(av, as_int8(vload8(0, b[j])), acc[i][j]);
+  }
+}
+
 // The sub-group's tile: 8 TM tokens from t0 by 16 TN rows from n0.
 static inline void gemm_acc(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *X, uint ldx,
                             uint T, uint n0, uint t0, float8 acc[TM][TN]) {
   __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++)
     __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++) acc[i][j] = (float8)0.0f;
   for (uint k = 0; k < K; k += 16) {
-    ushort a[8 * TM];
-    __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM / 4; i++)
-      sg_load_rows32(X, K * 2, T, ldx * 2, k, t0 + 32 * i, a + 32 * i);
-    uint b[TN][8];
-    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
-      sg_load_cols16(W, K * 2, N, ldw * 2, k / 2, n0 + 16 * j, b[j]);
-    __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++) {
-      short8 av = as_short8(vload8(i, a));
-      __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
-        acc[i][j] = DPAS(av, as_int8(vload8(0, b[j])), acc[i][j]);
-    }
+    gemm_step(W, N, K, ldw, X, ldx, T, n0, t0, k, acc);
+#ifdef GEMM_PAIR
+    k += 16;
+    if (k >= K) break;
+    gemm_step(W, N, K, ldw, X, ldx, T, n0, t0, k, acc);
+#endif
   }
 }
 

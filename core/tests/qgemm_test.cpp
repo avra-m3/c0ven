@@ -132,6 +132,7 @@ int main() {
   L.synchronize();
 
   // moe_gate_up_t on rows f0 .. f0 + half of gate and up, F rows of E values each (the file's layout).
+  const bool g21 = !lib.spirv(card) && rt.cards()[card].ip() == "20.1.0";
   auto gate_up = [&](uint32_t type, const std::string &name, const uint8_t *gd, const uint8_t *ud, uint32_t half,
                      uint32_t f0, bool file) {
     const uint32_t bpr = E / quant_block_values(type);
@@ -171,6 +172,7 @@ int main() {
                       (type == QT_IQ2_S || (!file && (type == QT_IQ3_S || type == QT_IQ3_XXS)));
     const uint32_t wg = wide ? 160 : 64;
     if (wide) mod += "_wide";
+    if (g21 && !file && type == QT_Q4_K) mod += "_u8";
     const uint32_t sig = quant_pairs_sigma(type);
     for (uint32_t hsig : {0u, 1u}) {  // h in its own order, or in sigma order for a down type that takes it
       std::fill(dOut, dOut + (size_t)nasg * half, 0x7e00);
@@ -229,8 +231,12 @@ int main() {
     std::fill(dOut, dOut + (size_t)nasg * E, 0x7e00);
     uint64_t slot_bytes = buf.size(), down_off = 0;
     std::string mod = "qgemm_" + lower(ggml_type_label(type)) + (file ? "_file" : "");
+    if (g21 && !file && type == QT_Q4_K) mod += "_u8";
+    const bool wide = g21 && file && type == QT_IQ1_M;
+    if (wide) mod += "_w128";
+    const uint32_t wg = wide ? 128 : 64;
     L.launch(lib.get(card, mod, "moe_down_t"),
-             {dW, slot_bytes, down_off, dTiles, dN, E, bpr, b0, dH, half, dOut, grids}, E / 64, 2, 1, 64);
+             {dW, slot_bytes, down_off, dTiles, dN, E, bpr, b0, dH, half, dOut, grids}, E / wg, 2, 1, wg);
     L.synchronize();
     std::string what = std::string("moe_down_t ") + ggml_type_label(type) + (file ? " file " : " runs ") + name;
     ck.check(what.c_str(), ref, dOut);

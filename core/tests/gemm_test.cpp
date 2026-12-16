@@ -128,6 +128,22 @@ int main() {
           std::printf("%s T %4u N %4u K %5u mode %u: band %u %s\n", bf ? "bf16" : "fp16", s.T, s.N, s.K, mode, band,
                       same ? "same bits" : "FAIL, not the plain order's bits");
         }
+        if (!lib.spirv(card) && rt.cards()[card].ip() == "20.1.0") {
+          const char *mod = bf ? "gemm_bf16_t4n2s11_u2" : "gemm_f16_t4n2_u2";
+          const uint32_t sg = bf ? 11 : 4;
+          for (uint32_t band : {0u, 4u}) {
+            std::fill(dY, dY + (size_t)s.T * s.N, NAN);
+            L.launch(lib.get(card, mod, "gemm"),
+                     {dW, s.N, s.K, s.K, dX, s.K, dT, dY, s.N, zero, mode, scale, null, band, zero, zero},
+                     (s.N + 32 * sg - 1) / (32 * sg), (s.T + 31) / 32, 1, 16 * sg);
+            L.synchronize();
+            if (std::memcmp(y0.data(), dY, y0.size() * 4)) {
+              std::printf("FAIL %s T %u N %u K %u mode %u band %u differs from plain product\n",
+                          mod, s.T, s.N, s.K, mode, band);
+              ++failures;
+            }
+          }
+        }
         if (bf) {
           for (auto [tn, sg] : {std::pair<uint32_t, uint32_t>{2, 4}, {1, 4}, {2, 9}, {2, 11}}) {
             std::fill(dY, dY + (size_t)s.T * s.N, NAN);

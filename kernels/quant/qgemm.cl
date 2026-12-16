@@ -12,6 +12,17 @@
 #ifndef QG_WIDTH
 #define QG_WIDTH 64
 #endif
+// Both batched formats store whole blocks of eight units. Each group advances in the original K order.
+#if defined(QG_BATCH) && !defined(ENGINE_HPG)
+#if (QTYPE != QT_Q4_K && QTYPE != QT_IQ1_M) || 8 % QG_BATCH
+#error "QG_BATCH must divide a weight block"
+#endif
+#define QG_UNITS \
+  for (uint base_u = 0; base_u < units; base_u += QG_BATCH) \
+    __attribute__((opencl_unroll_hint)) for (uint u = base_u; u < base_u + QG_BATCH; u++)
+#else
+#define QG_UNITS for (uint u = 0; u < units; u++)
+#endif
 #define QG_SG (QG_WIDTH / XMX_LANES)
 #define MT (MOE_TILE / 8)       // dpas tiles of 8 assignments
 #if MOE_TILE % 64
@@ -111,7 +122,7 @@ static inline void gate_up_tile(MoeTile t, __global const uchar *G, __global con
   uint8 rg = unit_raw(G, n, (ulong)rr * bpr, 0), ru = unit_raw(U, n, (ulong)rr * bpr, 0);
 #endif
 #ifdef HAS_KBLOCK_RAW
-  for (uint u = 0; u < units; u++) {
+  QG_UNITS {
     const uint s = u % UNITS_PER_BLOCK;
     const kscale_t sg = kraw_scale(bg, s), su = kraw_scale(bu, s);
     XMX_QGEMM_STAGE_A(u, X, K, t.start + t.count, ldx, 32 * u, t.start, nt);
@@ -154,7 +165,7 @@ static inline void gate_up_tile(MoeTile t, __global const uchar *G, __global con
     __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++) au[i] = xmx_dpas_f16(a[i], b, au[i]);
   }
 #else
-  for (uint u = 0; u < units; u++) {
+  QG_UNITS {
     xmx_a_t a[2][MT];
     XMX_QGEMM_LOAD_A(u, X, K, t.start + t.count, ldx, 32 * u, t.start, nt, a);
     uint pr[16];
@@ -247,7 +258,7 @@ static inline void down_tile(MoeTile t, __global const uchar *D, uint rows, uint
   uint8 rd = unit_raw(D, n, (ulong)rr * bpr + b0, 0);
 #endif
 #ifdef HAS_KBLOCK_RAW
-  for (uint u = 0; u < units; u++) {
+  QG_UNITS {
     const uint ub = b0 * UNITS_PER_BLOCK + u, s = ub % UNITS_PER_BLOCK;
     const kscale_t sd = kraw_scale(bd, s);
     XMX_QGEMM_STAGE_A(u, Hin, K, t.start + t.count, K, 32 * u, t.start, nt);
@@ -273,7 +284,7 @@ static inline void down_tile(MoeTile t, __global const uchar *D, uint rows, uint
     __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++) acc[i] = xmx_dpas_f16(a[i], b, acc[i]);
   }
 #else
-  for (uint u = 0; u < units; u++) {
+  QG_UNITS {
     xmx_a_t a[2][MT];
     XMX_QGEMM_LOAD_A(u, Hin, K, t.start + t.count, K, 32 * u, t.start, nt, a);
     int8 b[2];

@@ -478,6 +478,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   const float one = 1.0f;
   const uint32_t zero = 0;
   const uint32_t nb_max = opt_.max_ctx / shape_.idx_block, mt = max_tiles(T, shape_.used, shape_.experts);
+  const bool g21 = !lib_->spirv(dev) && rt_->cards()[dev].ip() == "20.1.0";
   auto gemm = [&](bool bf16, const uint16_t *W, uint32_t N, uint32_t K, const uint16_t *x, uint32_t ldx, void *y,
                   uint32_t ldy, bool yhalf, uint32_t mode, float scale, ze_event_handle_t sig = nullptr,
                   uint32_t tm = 8, uint32_t tn = 2, uint16_t *y2 = nullptr, uint32_t sg = 4,
@@ -485,9 +486,15 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     uint32_t yh = yhalf ? 1 : 0;
     const uint32_t *n = nt ? nt : &pplan_->n;
     if (!rows) rows = T;
+    const bool paired = g21 && tm == 8 && tn == 2 && sg == 4;
+    if (paired) {
+      tm = 4;
+      sg = bf16 ? 11 : 4;
+    }
     std::string mod = bf16 ? "gemm_bf16" : "gemm_f16";
     if (tm != 8 || tn != 2) mod += "_t" + std::to_string(tm) + "n" + std::to_string(tn);
     if (sg != 4) mod += "s" + std::to_string(sg);
+    if (paired) mod += "_u2";
     if (opt_.trace) L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
     const uint32_t band = (uint64_t)N * K * 2 > (18u << 20) ? 4 : 0;
     uint32_t y2_r1 = y2 ? rows : zero;
@@ -785,16 +792,21 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     for (auto &ch : gm) ch = (char)std::tolower(ch);
     for (auto &ch : dm) ch = (char)std::tolower(ch);
     const uint32_t E = shape_.embd, ff = card.ff;
+    const std::string cached_gu = g21 && Ly.gu_type == QT_Q4_K ? gm + "_u8" : gm;
+    const std::string cached_down = g21 && Ly.down_type == QT_Q4_K ? dm + "_u8" : dm;
+    const bool wide_down = g21 && Ly.down_type == QT_IQ1_M && E % 128 == 0;
+    const std::string file_down = dm + (wide_down ? "_file_w128" : "_file");
+    const uint32_t down_wg = wide_down ? 128 : 64;
     uint8_t *stage = P.stage + ((l - card.l0) % 2) * P.stage_slot;
-    const bool wide = ff == 320 && E == 2560 && !lib_->spirv(dev) && rt_->cards()[dev].ip() == "20.1.0";
+    const bool wide = ff == 320 && E == 2560 && g21;
     if (Ly.cache) {
       const bool use_wide = wide && (Ly.gu_type == QT_IQ2_S || Ly.gu_type == QT_IQ3_XXS || Ly.gu_type == QT_IQ3_S);
       const uint32_t wg = use_wide ? 160 : 64;
-      L.launch(kernel(dev, use_wide ? gm + "_wide" : gm, "moe_gate_up_t"),
+      L.launch(kernel(dev, use_wide ? gm + "_wide" : cached_gu, "moe_gate_up_t"),
                {Ly.cache, Ly.slot_bytes, P.tiles_c, P.ntiles_c, ff, gbpr, Ly.up_off, P.xg, E, E, P.hg, hsig, card.grids},
                ff / wg, mt, 1, wg);
       uint32_t dbpr = ff / dqk;
-      L.launch(kernel(dev, dm, "moe_down_t"), {Ly.cache, Ly.slot_bytes, Ly.down_off, P.tiles_c, P.ntiles_c, E, dbpr,
+      L.launch(kernel(dev, cached_down, "moe_down_t"), {Ly.cache, Ly.slot_bytes, Ly.down_off, P.tiles_c, P.ntiles_c, E, dbpr,
                                                zero, P.hg, ff, P.yg, card.grids}, E / 64, mt, 1, 64);
     }
     dense(Ly.sh_gate, P.x16, shape_.embd, P.shg, ff, false);
@@ -811,8 +823,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                ff / wg, mt, 1, wg);
       const bool part = hl.down_parts > 1;
       uint32_t dbpr = (part ? ff : shape_.ff) / dqk, b0 = part ? 0 : c * ff / dqk;
-      L.launch(kernel(dev, dm + "_file", "moe_down_t"), {stage, hl.stg_bytes, hl.stg_down_off, P.tiles_s, P.ntiles_s,
-                                                         E, dbpr, b0, P.hg, ff, P.yg, card.grids}, E / 64, mt, 1, 64);
+      L.launch(kernel(dev, file_down, "moe_down_t"), {stage, hl.stg_bytes, hl.stg_down_off, P.tiles_s, P.ntiles_s,
+                                                         E, dbpr, b0, P.hg, ff, P.yg, card.grids}, E / down_wg, mt, 1, down_wg);
     }
     if (P.stage_slot) L.signal((*pevents_)[pev(kFree, l, c)]);
     L.launch(q4("p_moe_combine"), {P.yg, P.inv, P.w, P.s, P.rl, pp, P.part, peer_part(1)},

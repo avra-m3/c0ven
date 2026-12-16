@@ -9,6 +9,11 @@ engine_add_kernel_module(gemm_f16 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm
                          OPTIONS -cl-intel-256-GRF-per-thread)
 engine_add_kernel_module(gemm_bf16 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
                          OPTIONS -DBF16 -cl-intel-256-GRF-per-thread)
+# Native prompt variants keep their own launch grids and use the default register mode.
+engine_add_kernel_module(gemm_f16_t4n2_u2 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
+                         OPTIONS -DTM=4 -DTN=2 -DGEMM_PAIR)
+engine_add_kernel_module(gemm_bf16_t4n2s11_u2 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
+                         OPTIONS -DBF16 -DTM=4 -DTN=2 -DGEMM_SG=11 -DGEMM_PAIR)
 # bf16 with tiles of 4 tokens, for the prompt's products whose K or N is short (kernels/gemm.cl).
 engine_add_kernel_module(gemm_bf16_t4n2 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
                          OPTIONS -DBF16 -DTM=4 -DTN=2)
@@ -50,6 +55,13 @@ foreach(type ${ENGINE_QUANT_TYPES})
   engine_add_kernel_module(qgemm_${lower}_file SOURCE kernels/quant/qgemm.cl
                            OPTIONS -DQTYPE=QT_${type} -DLAYOUT_FILE -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/kernels/quant)
 endforeach()
+
+engine_add_kernel_module(qgemm_q4_k_u8 SOURCE kernels/quant/qgemm.cl
+                         OPTIONS -DQTYPE=QT_Q4_K -DQG_BATCH=8 -cl-intel-256-GRF-per-thread
+                                 -I${CMAKE_SOURCE_DIR}/kernels/quant)
+engine_add_kernel_module(qgemm_iq1_m_file_w128 SOURCE kernels/quant/qgemm.cl
+                         OPTIONS -DQTYPE=QT_IQ1_M -DLAYOUT_FILE -DQG_WIDTH=128 -DQG_BATCH=2
+                                 -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/kernels/quant)
 
 # Wide prompt gate/up groups for the types whose codebooks are shared by ten sub-groups on Xe2.
 foreach(type IQ2_S IQ3_XXS IQ3_S)
