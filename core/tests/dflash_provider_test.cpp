@@ -84,6 +84,10 @@ struct Passes : DflashPasses {
 }  // namespace
 
 int main() {
+  for (uint32_t width = 1; width <= STEP_MAX_ROWS; width *= 2) {
+    check(df_attn_groups(1, width) == 1, "a single block only needs row zero");
+    check(df_attn_groups(2, width) == width, "a second block can start after the first row");
+  }
   Passes lists;
   const uint32_t layers[] = {0, 4, 6, 11, 13};
   DflashDrafter provider(lists, 3, 32, 1024, layers);

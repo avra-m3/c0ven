@@ -395,6 +395,7 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     L.launch(df("df_finish"), {partial(x, 0), C, D.dyn, base, pl, D.h}, E / 64, W, 1, 64);
     x++;
   };
+  const uint32_t attn_groups = qwen_family::df_attn_groups(opt_.slots, W);
   const uint32_t qkvd = qd + 2 * kd;
   for (uint32_t l = 0; l < DF_LAYERS; l++) {
     DfCard::Layer &Ly = D.layers[l];
@@ -406,7 +407,8 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     bf16mv(Ly.qkv, qkvd, E, D.xcb, D.qkv);
     L.launch(df("df_prep"), {D.qkv, D.qkv + qd, D.qkv + qd + kd, qkvd, D.q, Ly.qn, Ly.kn, nq, nkv, Ly.rk, Ly.rv, pl},
              nq + nkv, W, 1, DF_D);
-    L.launch(df("df_attn"), {D.q, Ly.rk, Ly.rv, nq, nkv, pl, D.part}, nq / DF_ATTN_HEADS, W, DF_SPLITS, DF_D);
+    L.launch(df("df_attn"), {D.q, Ly.rk, Ly.rv, nq, nkv, pl, D.part},
+             nq / DF_ATTN_HEADS, attn_groups, DF_SPLITS, DF_D);
     L.launch(df("df_merge"), {nq, pl, D.part, D.o, D.ob}, nq, W, 1, DF_D);
     bf16mv(Ly.o, E, qd, D.ob, partial(x, c), event());
     exchange(Ly.abase);

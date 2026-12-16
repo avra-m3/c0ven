@@ -150,7 +150,7 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
 // share their keys and values, so the work-group of its first row reads each cell once for all of them: it covers
 // the cells from the first row's lo (the block's smallest) in splits of DF_SPLIT, for one KV head's DF_GQA query
 // heads, and masks the cells before each row's own lo. Per row, query head and split it writes the weighted sum of V,
-// then the scores' maximum and sum (DF_PART floats). Groups (nkv, width, DF_SPLITS), DF_D.
+// then the scores' maximum and sum (DF_PART floats). Groups (nkv, one slot ? 1 : width, DF_SPLITS), DF_D.
 #define DF_SPLIT 64
 #define DF_SPLITS ((DF_WINDOW + STEP_MAX_RUN + DF_SPLIT - 1) / DF_SPLIT)  // a block's: its rows are at most a run's
 #define DF_PART (DF_D + 2)

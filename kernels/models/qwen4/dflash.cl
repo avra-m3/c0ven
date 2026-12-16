@@ -145,7 +145,7 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
 // One work-group scores a DF_SPLIT slice of the ring for four query heads and all the rows of a block.
 // The tile covers half a KV head's eight query heads. Each row sees positions from its own lo
 // through its own pos when plan->causal is set, or through the block's last otherwise.
-// Groups (nq / DF_ATTN_HEADS, width, DF_SPLITS), DF_D.
+// Groups (nq / DF_ATTN_HEADS, one slot ? 1 : width, DF_SPLITS), DF_D.
 #define DF_GQA (DF_H / DF_KV)
 #if DF_GQA % DF_ATTN_HEADS
 #error "a KV head must cover whole query-head tiles"

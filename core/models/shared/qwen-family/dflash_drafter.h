@@ -17,6 +17,12 @@ uint32_t df_context_plan(DraftPlan &plan, TargetRows view, std::span<const Confi
                          const StepPlan &step, const PromptPlan *prompt,
                          std::array<DfUpload, PROMPT_MAX_RUNS> &uploads);
 
+// Only block starts score attention. One slot has at most one block, at row zero.
+// Packed blocks can start anywhere in the recorded row bucket.
+constexpr uint32_t df_attn_groups(uint32_t slots, uint32_t width) {
+  return slots == 1 ? 1 : width;
+}
+
 // Each card's block list waits on its context list. Submit every card before the first host wait.
 template <class ContextList, class BlockList>
 void df_execute(uint32_t cards, uint32_t nctx, uint32_t nblockrows, ContextList context, BlockList block) {

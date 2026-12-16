@@ -4,6 +4,7 @@
 #include <cmath>
 
 #include "models/qwen4/layout.h"
+#include "models/shared/qwen-family/dflash_drafter.h"
 #include "test_util.h"
 #include "ze/library.h"
 
@@ -14,10 +15,15 @@ int main() {
   ze::Runtime rt;
   ze::Library lib(rt);
   ze::List list(rt, 0, ze::List::immediate);
-  for (bool small : {false, true}) {
+  struct Case {
+    bool small;
+    uint32_t start, slots;
+  };
+  for (auto [small, start, slots] : {Case{false, 63, 2}, Case{true, 63, 2},
+                                    Case{false, DF_WINDOW - 1, 1}, Case{true, DF_WINDOW - 1, 1}}) {
     const char *module = small ? "qwen4_35b_dflash" : "qwen4exp_dflash";
     const uint32_t nq = small ? 16 : 32, nkv = small ? 2 : 8;
-    const uint32_t rows = small ? 8 : 3, start = 63, end = start + rows;
+    const uint32_t rows = small ? 8 : 3, end = start + rows;
     auto buf = [&](size_t n) { return static_cast<float *>(rt.alloc_host(n * sizeof(float))); };
     auto *q = buf(rows * nq * DF_D), *k = buf(end * nkv * DF_D), *v = buf(end * nkv * DF_D);
     auto *part = buf(rows * nq * DF_SPLITS * DF_PART), *out = buf(rows * nq * DF_D);
@@ -60,7 +66,7 @@ int main() {
       plan->causal = causal ? 1u : 0u;
       std::fill_n(out, rows * nq * DF_D, NAN);
       list.launch(lib.get(0, module, "df_attn"), {q, rk, rv, nq, nkv, plan, part},
-                  nq / DF_ATTN_HEADS, rows, DF_SPLITS, DF_D);
+                  nq / DF_ATTN_HEADS, qwen_family::df_attn_groups(slots, rows), DF_SPLITS, DF_D);
       list.launch(lib.get(0, module, "df_merge"), {nq, plan, part, out, outb}, nq, rows, 1, DF_D);
       list.synchronize();
       for (uint32_t r = 0; r < rows; r++)
