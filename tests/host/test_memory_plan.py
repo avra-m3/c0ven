@@ -322,6 +322,25 @@ def test_the_working_memory_is_the_models_estimate_unless_the_options_give_one()
     assert given.free_per_card == plan(MODEL, plan_options()).free_per_card - 2**30
 
 
+@pytest.mark.parametrize(
+    ("context", "single", "pair"),
+    [(1024, 2 << 20, 1 << 20), (4356, 4352 * 1089 * 4, 4352 * 545 * 4), (262144, 1088 << 20, 544 << 20)],
+)
+def test_prompt_scratch_per_rank(context: int, single: int, pair: int):
+    """FP16 K/V dominates at short contexts. Otherwise each rank needs scores for its own blocks."""
+    options = plan_options(cards=2, slots=1, draft=False, context=context)
+    assert MODEL.working_of is not None
+    # One slot with a full pool: each pooled key and the split copy cost 128 bytes per cell across ranks.
+    assert MODEL.working_of(options, context) == pair + 13 * 64 * context - MODEL.draft_kv_per_card
+
+    grouped = model_memory(TABLE, cards=3, widths=(1, 2))
+    assert grouped.card_working_of is not None
+    # The pair holds eight attention layers and the draft ring. The single rank holds four.
+    last = pair + 9 * 64 * context - grouped.draft_kv_per_card
+    first = single + 5 * 128 * context
+    assert grouped.card_working_of(replace(options, cards=3), context) == (last, last, first)
+
+
 MEASURED_RESERVE = 512 * 2**20
 """The core's reserve when the figures below were measured, on c0ven 212daad and 05cab3e, with cards of CARD_MEMORY."""
 DFLASH_SHAPES = {f"layers.{n}.self_attn.k_proj.weight": (1024, 2560) for n in range(5)}
@@ -352,7 +371,9 @@ def test_the_working_memory_estimate_is_what_the_core_reported(
     options = plan_options(cards=cards, slots=slots, context=context, kv_tokens=kv_tokens, draft=drafter is not None)
     planned = plan(model, options).working_per_card - (CORE_RESERVE - MEASURED_RESERVE)
     weight_delta = {1: -337_633_280, 2: 503_664_640}[cards]
-    assert (planned + weight_delta) / 2**30 == pytest.approx(core_gib, abs=0.04)
+    # The measured loads held FP16 K and V separately. Scores are larger at all these contexts.
+    separate_kv = context * 2048 // cards
+    assert (planned + separate_kv + weight_delta) / 2**30 == pytest.approx(core_gib, abs=0.04)
 
 
 @pytest.mark.parametrize(
@@ -368,13 +389,13 @@ def test_the_plans_experts_are_the_cores_before_it_lends_kv_memory(
     *, cards: int, slots: int, context: int, draft: bool, core_experts: int
 ):
     """The core's "at least" count a layer, from a load of each set of options, with its 2 layers of staging. The
-    card's memory is the size the core read then, past its reserve then."""
+    card's memory is the size the core read then, past its reserve and separate FP16 K/V buffers then."""
     options = plan_options(
         cards=cards,
         slots=slots,
         context=context,
         draft=draft,
-        usable_vram=CARD_MEMORY + CORE_RESERVE - MEASURED_RESERVE,
+        usable_vram=CARD_MEMORY + CORE_RESERVE - MEASURED_RESERVE - context * 2048 // cards,
     )
     assert plan(model_memory(TABLE, cards), options).experts_cached // 48 == pytest.approx(core_experts, abs=2)
 

@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "models/qwen4exp/model_impl.h"
+#include "models/shared/qwen-family/prompt_scratch.h"
 
 namespace engine::qwen4exp {
 
@@ -119,8 +120,7 @@ void Model::load_prompt(Card &card) {
   // Region B: DeltaNet (z, u, raw, and m aliased with gdn_wu, gdn_kt, gdn_gam) or attention (Q, K, V, iq, scores,
   // blocks, bscores, cells).
   {
-    // The scores of this card's blocks only, as p_idx_score_xmx writes them: rows nbl apart.
-    const uint64_t nbl = (opt_.max_ctx / shape_.idx_block + card.C - 1) / card.C;
+    const auto scratch = qwen_family::prompt_scratch(T, opt_.max_ctx, shape_.idx_block, card.C, card.nkv, shape_.att_key);
     const uint64_t gdn_chunks = (T + 63) / 64 + PROMPT_MAX_RUNS;
     const uint64_t m_bytes = T * card.nch * 4;
     const uint64_t wu_bytes = T * 2 * card.nvh * shape_.gdn_d * 2;
@@ -131,7 +131,7 @@ void Model::load_prompt(Card &card) {
     const uint64_t wy_bytes = align256(wu_bytes) + align256(kt_bytes) + align256(gam_bytes);
     uint64_t att[] = {T * card.nq * 2 * shape_.att_key * 4, T * card.nkv * shape_.att_key * 4,
                       T * card.nkv * shape_.att_key * 4,
-                      T * (shape_.idx_h + 1) * shape_.idx_d * 4, T * nbl * 4, T * (shape_.idx_blocks() + 1) * 4,
+                      T * (shape_.idx_h + 1) * shape_.idx_d * 4, scratch.bytes, T * (shape_.idx_blocks() + 1) * 4,
                       T * (shape_.idx_blocks() + 1) * 4, T * shape_.idx_cells() * 4};
     uint64_t sg = std::max(align256(m_bytes), wy_bytes), sa = 0;
     for (uint64_t b : gdn_live) sg += align256(b);
@@ -152,13 +152,12 @@ void Model::load_prompt(Card &card) {
     void **ap[] = {(void **)&P.Q, (void **)&P.K, (void **)&P.V, (void **)&P.iq, (void **)&P.scores,
                    (void **)&P.blocks, (void **)&P.bscores, (void **)&P.cells};
     for (int i = 0; i < 8; i++) *ap[i] = at, at += align256(att[i]);
+    scratch.bind(P);
   }
   P.ncells = u32(T);
   P.cand = u32(T * shape_.idx_cand());
   if (card.C == 1 || card.p2p) P.cand_peer = u32(T * shape_.idx_cand());
   P.merged = f32(T * 2 * (shape_.idx_blocks() + 1));
-  P.kh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
-  P.vh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
   P.apart = f32((uint64_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN * card.nq * shape_.att_splits() * (shape_.att_key + 2));
   P.hp = card.nkv * Q_ATT_SLOTS;
   P.qt = u16(T * shape_.att_key * P.hp);
