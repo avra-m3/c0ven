@@ -928,12 +928,16 @@ struct engine_ctx {
     std::vector<StepIn> rows{row0};
     for (uint32_t j = 0; j < k; j++) rows.push_back(row_after(rows.back(), drafts[j]));
     const auto sibling = slots[s].sibling;
-    // The last physical cell is scratch. Keep the linear tail if it is not in the sibling's page.
-    if (sibling && k == drafts.size() && sibling->depth + 1 < k &&
-        k - sibling->depth - 1 <= (p + k) % KV_PAGE_CELLS) {
-      rows.back() = row_after(rows[sibling->depth], sibling->token);
-      rows.back().pos = p + k;
-      rows.back().fork_back = k - sibling->depth - 1;
+    if (sibling && k == drafts.size()) {
+      const uint32_t scratch = k + sibling->append;
+      if (scratch < STEP_MAX_RUN && scratch < info.max_ctx - p && scratch < mapped_cells(s) - p &&
+          sibling->depth + 1 < scratch && scratch - sibling->depth - 1 <= (p + scratch) % KV_PAGE_CELLS) {
+        k = scratch;
+        rows.resize(k + 1);
+        rows.back() = row_after(rows[sibling->depth], sibling->token);
+        rows.back().pos = p + k;
+        rows.back().fork_back = k - sibling->depth - 1;
+      }
     }
     const uint64_t t0 = now_ns();
     const auto settings = slots[s].settings;

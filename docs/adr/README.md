@@ -97,3 +97,4 @@ make it worth deciding again.
 | [0092](0092-qwen4-qsa-block-selection.md) | Qwen4 selects whole indexer blocks and the unfinished tail | draft | the checkpoint changes its sparse attention mask |
 | [0093](0093-hugetlb-host-pool.md) | One `HostPool` owns all `MAP_HUGETLB` slabs in priority order (arena, n-gram, streamed KV, checkpoints) with staged `zeMemAllocHost` transfers and no external pointer imports; ABI version 27; supersedes ADR-0070 item 7 | draft | Level Zero imports `MAP_HUGETLB` safely on two cards or a new large host pool is added outside `HostPool` |
 | [0095](0095-terminal-sibling.md) | Verify one terminal Qwen4 DFlash sibling in the same KV page | draft | the branch has descendants or crosses pages |
+| [0096](0096-spare-terminal-row.md) | Rank same-page siblings and allow a spare row after a probability stop | draft | the scheduler prices the row from recent windows |

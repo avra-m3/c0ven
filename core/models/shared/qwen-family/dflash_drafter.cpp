@@ -92,7 +92,8 @@ std::vector<Proposal> DflashDrafter::propose(TargetRows target, std::span<const 
       p.tokens.push_back(id);
     }
     if (r.allow_sibling && requests.size() == 1)
-      p.sibling = terminal_fork(std::span(candidates[b]).first(p.tokens.size()));
+      p.sibling = terminal_fork(std::span(candidates[b]).first(p.tokens.size()), r.anchor_pos,
+                                p.stop == ProposalStop::probability);
     if (p.tokens.size() == r.max_tokens) p.stop = ProposalStop::budget;
   }
   return result;

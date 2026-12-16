@@ -640,8 +640,10 @@ probability under the request's sampler is below 0.5. Drafts never change the to
 every one.
 
 With the experimental CMake option `ENGINE_TERMINAL_FORK=ON`, a lone greedy Qwen4 writer without penalties
-can spend the last row on a second candidate at an earlier position
-([ADR-0095](adr/0095-terminal-sibling.md)). This requires the full DFlash vocabulary. The probability floor limits the main path, not the runner-up. The target still chooses
+can replace the last draft with a second candidate at an earlier position
+([ADR-0095](adr/0095-terminal-sibling.md)). After a probability stop it can also keep the primary path
+and use the first spare row for a runner-up ([ADR-0096](adr/0096-spare-terminal-row.md)). Both choices
+require the full DFlash vocabulary and a scratch cell in the candidate's KV page. The target still chooses
 every token. Both alternatives count as drafts at their shared depth.
 
 A lone writing slot may draft from its own tokens instead: when its last tokens match an earlier run of 12 or more,
