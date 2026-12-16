@@ -16,7 +16,7 @@ using Run = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // slot, positi
 
 enum class Graph { mtp, dflash };
 Graph graph;
-bool offer_sibling = false;
+bool offer_sibling = false, spare_row = false;
 
 struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::DflashPasses {
   explicit RoundModel(const Options &opt) : FakeModel(opt) {
@@ -107,7 +107,7 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
       for (uint32_t k = 1; k + 1 < b.n; k++) block.push_back(later(b.slot, b.pos - 1 + k));
       if (offer_sibling && b.pos == 2 && block.size() == 3) {
         block[1] = {{5, 0.1f}, {7, 0}};
-        block[2] = {{6, 0.2f}, {8, 0}};
+        block[2] = spare_row ? Logits{{6, 0.2f}, {8, 0}, {9, 0}} : Logits{{6, 0.2f}, {8, 0}};
       }
       out.push_back(std::move(block));
     }
@@ -197,7 +197,8 @@ void unequal_windows(int32_t poison) {
 }
 
 #ifdef ENGINE_TERMINAL_FORK
-void terminal_window(bool side) {
+void terminal_window(bool side, bool spare = false) {
+  spare_row = spare;
   offer_sibling = true;
   engine_ctx *e = prime({{{4, 5, 6}, {}}});
   offer_sibling = false;
@@ -210,6 +211,7 @@ void terminal_window(bool side) {
   EXPECT((model->successors == std::vector<Row>{{0, 2, 4}, {0, 3, pick}, {0, 4, next}}), "wrong context");
   const auto st = stats(e);
   EXPECT(st.layer_drafts_2 == 2 && st.layer_drafts_3 == 0 && st.layer_accepted_2 == 1, "fork counters");
+  EXPECT(st.layer_stop_p == unsigned(spare), "wrong probability stop");
   engine_close(e);
 }
 #endif
@@ -279,6 +281,8 @@ int main() {
     if (g == Graph::dflash) {
       terminal_window(false);
       terminal_window(true);
+      terminal_window(false, true);
+      terminal_window(true, true);
     }
 #endif
     unequal_budgets();

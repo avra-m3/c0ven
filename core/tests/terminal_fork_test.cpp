@@ -27,4 +27,13 @@ int main() {
   expect(Rows(STEP_MAX_RUN, tie));
   // An earlier, less likely runner-up can win after weighting by the chance of reaching each fork.
   expect({{{6, 10000}, {7, 9999.5f}}, tie, tie}, 0, 7);
+  const auto spare = terminal_fork(Rows{tie}, 0, true);
+  if (!spare || !spare->append || spare->depth || spare->token != 2)
+    throw std::runtime_error("unused row did not preserve the primary");
+  if (terminal_fork(Rows{tie}, 2, true) || terminal_fork(Rows{likely}, 0, true) ||
+      terminal_fork(Rows{tie}, 0, false))
+    throw std::runtime_error("cross-page, unlikely or unbudgeted sibling");
+  const auto local = terminal_fork(Rows{tie, tie, tie, tie}, 2, true);
+  if (!local || local->append || local->depth != 1)
+    throw std::runtime_error("best reachable replacement lost");
 }

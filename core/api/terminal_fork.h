@@ -11,15 +11,20 @@ namespace engine {
 struct TerminalFork {
   uint32_t depth;  // zero-based index in the draft, excluding the anchor
   int32_t token;
+  bool append = false;  // use a spare row instead of replacing the tail
 };
 
 // Each row holds distinct candidates sorted by descending logit. The top token is the linear draft.
-// Use its last row for a sibling only when the estimated probability of reaching the sibling is higher.
+// With an anchor, rank only siblings that share a page with their scratch cell.
 // DFlash gives marginal scores for all positions in one pass, so path products are estimates.
-inline std::optional<TerminalFork> terminal_fork(std::span<const std::vector<Candidate>> rows) {
-  if (rows.size() < 2 || rows.size() >= STEP_MAX_RUN) return {};
-  double prefix = 1, best = 0;
-  TerminalFork fork{};
+inline std::optional<TerminalFork> terminal_fork(
+    std::span<const std::vector<Candidate>> rows, std::optional<uint32_t> anchor = {}, bool spare = false) {
+  if (rows.empty() || rows.size() >= STEP_MAX_RUN) return {};
+  double prefix = 1, best = 0, extra = 0;
+  TerminalFork fork{}, added{};
+  const auto same_page = [&](size_t depth, size_t scratch) {
+    return !anchor || (*anchor + depth + 1) / KV_PAGE_CELLS == (*anchor + scratch) / KV_PAGE_CELLS;
+  };
   for (uint32_t j = 0; j < rows.size(); j++) {
     const auto &row = rows[j];
     if (row.empty()) return {};
@@ -27,16 +32,20 @@ inline std::optional<TerminalFork> terminal_fork(std::span<const std::vector<Can
     for (const auto &c : row) sum += std::exp(double(c.logit) - row.front().logit);
     if (!std::isfinite(sum)) return {};
     prefix /= sum;
-    // The final position has no primary row left if we spend it on a fork.
-    if (j + 1 < rows.size() && row.size() >= 2) {
-      const double score = prefix * std::exp(double(row[1].logit) - row.front().logit);
-      if (score > best) {
-        best = score;
-        fork = {j, row[1].token};
-      }
+    if (row.size() < 2) continue;
+    const double score = prefix * std::exp(double(row[1].logit) - row.front().logit);
+    if (j + 1 < rows.size() && same_page(j, rows.size()) && score > best) {
+      best = score;
+      fork = {j, row[1].token};
+    }
+    if (spare && same_page(j, rows.size() + 1) && score > extra) {
+      extra = score;
+      added = {j, row[1].token, true};
     }
   }
   if (best > prefix) return fork;
+  // An extra target row must pay its own cost even if the primary wins.
+  if (extra >= 0.25 && rows.size() + 1 < STEP_MAX_RUN) return added;
   return {};
 }
 
