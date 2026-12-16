@@ -1392,8 +1392,8 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
   }
   auto entry = model_ops::mv_entry(m.type, lanes, m.K, m.rows, W);
   auto k = kernel(card.dev, mv_module(m.type, lanes, W), entry.name);
-  if (entry.compact) {
-    list.launch(k, {m.p, m.rows, act, ntok, y}, m.rows / 4, 1, 1, 64, 1, 1, signal);
+  if (entry.token_tiles) {
+    list.launch(k, {m.p, m.rows, act, ntok, y}, m.rows / 4, entry.token_tiles, 1, 64, 1, 1, signal);
     return;
   }
   uint32_t rows_per_wg = 4 * (16 / lanes);
