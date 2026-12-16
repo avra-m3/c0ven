@@ -71,7 +71,7 @@ int main() {
     const bool steps = model_ops::mv_entry(type, step_lanes, K, rows, 1).name != "matvec";
     const uint32_t ntok = steps ? 8 : 4;
     std::vector<uint8_t> act;
-    const uint32_t capacity = steps && type == QT_Q8_0 ? 16 : ntok;
+    const uint32_t capacity = model_ops::mv_entry(type, step_lanes, K, rows, 16).token_tiles ? 16 : ntok;
     std::vector<std::vector<uint8_t>> a8(capacity);
     for (uint32_t tk = 0; tk < capacity; tk++) {
       std::vector<float> x(K);
@@ -188,6 +188,10 @@ int main() {
   }
 
   auto q8 = test::random_blocks(QT_Q8_0, 256 * 64, rng);
+  for (uint32_t width : {12u, 16u}) {
+    EXPECT(model_ops::mv_entry(QT_Q8_0, 16, 2048, 4096, width).token_tiles == 2, "missing Q8 tile");
+    EXPECT(model_ops::mv_entry(QT_Q8_0, 16, 2048, 4100, width).name == "matvec", "tiled large Q8 matrix");
+  }
   check(QT_Q8_0, "Qwen4 decode", q8.data(), 256, 2048);
 
   // Every quantised type of the file; the first tensor of each, by name order.

@@ -54,7 +54,8 @@ struct MvEntry {
 inline MvEntry mv_entry(uint32_t type, uint32_t lanes, uint32_t K, uint32_t rows, uint32_t width) {
   // The Q8_0 entry has a fixed inner loop and writes whole groups of four rows.
   if (type == QT_Q8_0 && (K != 2048 || rows % 4)) return {"matvec"};
-  if (type == QT_Q8_0 && lanes == 16 && (width == 12 || width == 16))
+  // Both tiles read the weights. Keep large matrices, including the vocabulary head, on one read.
+  if (type == QT_Q8_0 && lanes == 16 && rows <= 4096 && (width == 12 || width == 16))
     return {"matvec_step_" + std::to_string(width), 2};
   if (MATVEC_STEP_MODULE(type, lanes) && ((width >= 1 && width <= 4) || width == 6 || width == 8))
     return {"matvec_step_" + std::to_string(width), type == QT_Q8_0 ? 1u : 0u};
