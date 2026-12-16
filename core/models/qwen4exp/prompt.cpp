@@ -478,31 +478,61 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   const float one = 1.0f;
   const uint32_t zero = 0;
   const uint32_t nb_max = opt_.max_ctx / shape_.idx_block, mt = max_tiles(T, shape_.used, shape_.experts);
-  auto gemm = [&](bool bf16, const uint16_t *W, uint32_t N, uint32_t K, const uint16_t *x, uint32_t ldx, void *y,
-                  uint32_t ldy, bool yhalf, uint32_t mode, float scale, ze_event_handle_t sig = nullptr,
-                  uint32_t tm = 8, uint32_t tn = 2, uint16_t *y2 = nullptr, uint32_t sg = 4,
-                  const uint32_t *nt = nullptr, uint32_t rows = 0) {
-    uint32_t yh = yhalf ? 1 : 0;
+  // Pack into the idle region: A during DeltaNet and attention, B during the mix, PLE and experts.
+  // Dense weights already have P.w16, exactly N*K values. Only BF16 weights can use padded rows.
+  enum Idle { idleA, idleB };
+  const bool hpg = rt_->cards()[dev].is_hpg();
+  auto gemm = [&](Idle idle, const uint16_t *W, uint32_t N, uint32_t K, const uint16_t *x, uint32_t ldx, void *y,
+                  uint32_t ldy, bool yhalf, uint32_t tm = 8, uint32_t tn = 2, uint32_t sg = 4,
+                  const uint32_t *nt = nullptr, uint32_t rows = 0, const Mat *m = nullptr,
+                  uint16_t *y2 = nullptr, ze_event_handle_t sig = nullptr) {
+    const uint32_t yh = yhalf ? 1 : 0;
     const uint32_t *n = nt ? nt : &pplan_->n;
     if (!rows) rows = T;
-    std::string mod = bf16 ? "gemm_bf16" : "gemm_f16";
+    std::string mod = m ? "gemm_f16" : "gemm_bf16";
+    uint32_t capacity = 0;
+    const uint64_t weight_bytes = m ? 0 : align256((uint64_t)((N + 7) & ~7u) * K * 2);
+    if (hpg && rows >= 128 && N >= 128 && K % 32 == 0 && (!m || N % 8 == 0) && P.reg_bytes[idle] > weight_bytes) {
+      const uint64_t fit = (P.reg_bytes[idle] - weight_bytes) / (2ull * K);
+      capacity = std::min<uint64_t>(fit / 128 * 128, rows);
+    }
+    if (m) {
+      std::string qmod = std::string("qgemm_") + ggml_type_label(m->type);
+      for (auto &ch : qmod) ch = (char)std::tolower(ch);
+      const uint32_t units = K / 32;
+      if (capacity)
+        L.launch(kernel(dev, qmod, "dequant_packed"), {m->p, N, m->bpr, units, P.w16, card.grids},
+                 (units + 7) / 8, N / 8, 1, 64);
+      else
+        L.launch(kernel(dev, qmod, "dequant_f16"), {m->p, N, m->bpr, zero, units, P.w16, K, card.grids},
+                 (N * units + 63) / 64, 1, 1, 64);
+    }
+    if (capacity) {
+      auto *wp = m ? P.w16 : reinterpret_cast<uint16_t *>(P.reg[idle]);
+      auto *xp = P.reg[idle] + weight_bytes;
+      auto pack = kernel(dev, mod, "pack_gemm");
+      if (!m) L.launch(pack, {W, N, K, K, n, zero, 1u, wp}, (K + 127) / 128, (N + 7) / 8, 1, 64);
+      for (uint32_t first = 0; first < rows; first += capacity) {
+        const uint32_t count = std::min(rows - first, capacity);
+        L.launch(pack, {x, count, K, ldx, n, first, zero, xp}, (K + 127) / 128, (count + 7) / 8, 1, 64);
+        if (opt_.trace) L.label(mod + " packed " + std::to_string(N) + "x" + std::to_string(K));
+        L.launch(kernel(dev, mod, "gemm_packed"), {wp, xp, N, K, n, first, count, y, ldy, yh, y2},
+                 (N + 127) / 128, (count + 127) / 128, 1, 128, 1, 1, first + count == rows ? sig : nullptr);
+      }
+      return;
+    }
+    if (opt_.trace) L.label(mod + " " + std::to_string(N) + "x" + std::to_string(K));
     if (tm != 8 || tn != 2) mod += "_t" + std::to_string(tm) + "n" + std::to_string(tn);
     if (sg != 4) mod += "s" + std::to_string(sg);
-    if (opt_.trace) L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
     const uint32_t band = (uint64_t)N * K * 2 > (18u << 20) ? 4 : 0;
     uint32_t y2_r1 = y2 ? rows : zero;
-    L.launch(kernel(dev, mod, "gemm"), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, band, zero, y2_r1},
+    L.launch(kernel(dev, mod, "gemm"), {W, N, K, K, x, ldx, n, y, ldy, yh, zero, one, y2, band, zero, y2_r1},
              (N + kSgSize * tn * sg - 1) / (kSgSize * tn * sg), (rows + 8 * tm - 1) / (8 * tm), 1, kSgSize * sg, 1,
              1, sig);
   };
-  auto dense = [&](const Mat &m, const uint16_t *x, uint32_t ldx, void *y, uint32_t ldy, bool yhalf,
+  auto dense = [&](Idle idle, const Mat &m, const uint16_t *x, uint32_t ldx, void *y, uint32_t ldy, bool yhalf,
                    uint16_t *y2 = nullptr, ze_event_handle_t sig = nullptr) {
-    std::string mod = std::string("qgemm_") + ggml_type_label(m.type);
-    for (auto &ch : mod) ch = (char)std::tolower(ch);
-    const uint32_t units = m.K / 32;
-    L.launch(kernel(dev, mod, "dequant_f16"), {m.p, m.rows, m.bpr, zero, units, P.w16, m.K, card.grids},
-             (m.rows * units + 63) / 64, 1, 1, 64);
-    gemm(false, P.w16, m.rows, m.K, x, ldx, y, ldy, yhalf, 0, 1.0f, sig, 8, 2, y2);
+    gemm(idle, P.w16, m.rows, m.K, x, ldx, y, ldy, yhalf, 8, 2, 4, nullptr, T, &m, y2, sig);
   };
   PromptCard *peer = C > 1 && gp2p ? group_card(card.g, 1 - c).pc.get() : nullptr;
   const bool split = C > 1 && gp2p && T >= kHcSplitRows;
@@ -558,15 +588,15 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     const uint32_t lrw = lri_w(shape_), lr_cols = shape_.hc_lr + shape_.hc;
     float *lr = P.lr + (size_t)r0 * lrw;
     if (rows >= 1024)
-      gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 2,
-           nullptr, (lr_cols + 31) / 32, nown, rows);
+      gemm(idleB, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 4, 2,
+           (lr_cols + 31) / 32, nown, rows);
     else
-      gemm(true, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 0, one, nullptr, 4, 1,
-           nullptr, 4, nown, rows);
+      gemm(idleB, Ly.hc_down[i], lr_cols, shape_.hc_dim(), nb, shape_.hc_dim(), lr, lrw, false, 4, 1,
+           4, nown, rows);
     L.launch(q4("p_hc_lr"), {P.lr, lrw, pp, P.lrb, P.inj[i], r0, r1}, (lr_cols + 63) / 64, rows, 1,
              64);
-    gemm(true, Ly.hc_up[i], shape_.hc_dim(), shape_.hc_lr, P.lrb + (size_t)r0 * shape_.hc_lr, shape_.hc_lr,
-         P.a + (size_t)r0 * shape_.hc_dim(), shape_.hc_dim(), true, 0, one, nullptr, 4, 2, nullptr, 4, nown, rows);
+    gemm(idleB, Ly.hc_up[i], shape_.hc_dim(), shape_.hc_lr, P.lrb + (size_t)r0 * shape_.hc_lr, shape_.hc_lr,
+         P.a + (size_t)r0 * shape_.hc_dim(), shape_.hc_dim(), true, 4, 2, 4, nown, rows);
     const bool send = r1 - r0 < T;
     L.launch(q4("p_hc_mix"), {P.R, P.rr, Ly.hc_norm[i], P.a, pp, P.x16, P.xb, r0, r1, send ? peer->x16 : nullptr,
                               send ? peer->xb : nullptr},
@@ -610,8 +640,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.wait({(*pevents_)[pev(kNgram, 0, 0)]});
       // The rows as bf16, from host memory in one copy: a kernel reading them there is slow.
       L.copy(P.ub, pngram16_, (size_t)T * shape_.embd * 2);
-      gemm(true, card.ple_k, shape_.hc_dim(), shape_.embd, P.ub, shape_.embd, P.pk, shape_.hc_dim(), false, 0, one);
-      gemm(true, card.ple_v, shape_.embd, shape_.embd, P.ub, shape_.embd, P.pv, shape_.embd, false, 0, one);
+      gemm(idleB, card.ple_k, shape_.hc_dim(), shape_.embd, P.ub, shape_.embd, P.pk, shape_.hc_dim(), false);
+      gemm(idleB, card.ple_v, shape_.embd, shape_.embd, P.ub, shape_.embd, P.pv, shape_.embd, false);
       L.launch(q4("p_ple_gate"), {P.pk, P.R, card.ple_gk, card.ple_gq, pp, P.gates}, shape_.hc, T, 1, 256);
       L.launch(q4("p_ple_norm"), {P.pv, P.gates, card.ple_gc, pp, P.N}, shape_.hc, T, 1, 256);
       L.launch(q4("p_ple_conv"), {P.N, P.pv, P.gates, card.ple_conv, card.ple_hist, card.ple_stride, runs_p, P.R},
@@ -633,10 +663,9 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     auto sent = [&](uint32_t which) { return C > 1 ? (*pevents_)[pev(kEx, 2 * l + which, c)] : nullptr; };
     if (!Ly.attn) {
       const uint32_t nch = card.nch, nvo = card.nvh * shape_.gdn_d;
-      const bool hpg = rt_->cards()[dev].is_hpg();
-      dense(Ly.qkv, P.x16, shape_.embd, P.m, nch, false);
-      dense(Ly.z, P.x16, shape_.embd, hpg ? (void *)P.z : (void *)P.z16, nvo, !hpg);
-      gemm(true, Ly.ab, 2 * card.nvh, shape_.embd, P.xb, shape_.embd, P.ab, 2 * card.nvh, false, 0, one, nullptr, 4, 1);
+      dense(idleA, Ly.qkv, P.x16, shape_.embd, P.m, nch, false);
+      dense(idleA, Ly.z, P.x16, shape_.embd, hpg ? (void *)P.z : (void *)P.z16, nvo, !hpg);
+      gemm(idleA, Ly.ab, 2 * card.nvh, shape_.embd, P.xb, shape_.embd, P.ab, 2 * card.nvh, false, 4, 1);
       if (hpg) {
         L.launch(q4("p_gdn_conv"), {P.m, Ly.conv, Ly.conv_state, Ly.conv_stride, nch, runs_p, P.u}, (nch + 63) / 64, T,
                  1, 64);
@@ -669,14 +698,14 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                   P.o16},
                  card.nvh, chunks, runs, 64);
       }
-      dense(Ly.out, P.o16, nvo, P.part, shape_.embd, true, peer_part(0), sent(0));
+      dense(idleA, Ly.out, P.o16, nvo, P.part, shape_.embd, true, peer_part(0), sent(0));
     } else {
       const uint32_t nqo = card.nq * shape_.att_key;
-      dense(Ly.q, P.x16, shape_.embd, P.Q, card.nq * 2 * shape_.att_key, false);
-      dense(Ly.k, P.x16, shape_.embd, P.K, card.nkv * shape_.att_key, false);
-      dense(Ly.v, P.x16, shape_.embd, P.V, card.nkv * shape_.att_key, false);
-      gemm(true, Ly.idx_w, (shape_.idx_h + 1) * shape_.idx_d, shape_.embd, P.xb, shape_.embd, P.iq,
-           (shape_.idx_h + 1) * shape_.idx_d, false, 0, one);
+      dense(idleA, Ly.q, P.x16, shape_.embd, P.Q, card.nq * 2 * shape_.att_key, false);
+      dense(idleA, Ly.k, P.x16, shape_.embd, P.K, card.nkv * shape_.att_key, false);
+      dense(idleA, Ly.v, P.x16, shape_.embd, P.V, card.nkv * shape_.att_key, false);
+      gemm(idleA, Ly.idx_w, (shape_.idx_h + 1) * shape_.idx_d, shape_.embd, P.xb, shape_.embd, P.iq,
+           (shape_.idx_h + 1) * shape_.idx_d, false);
       L.launch(q4("p_attn_prep"), {P.Q, P.K, P.V, Ly.qn, Ly.kn, card.nq, card.nkv, Ly.kc, Ly.vc, card.ptab, npp_,
                                    runs_p, ppos_, pstride, P.qt, P.hp, kv_res_ ? P.kvst : nullptr,
                                    kv_res_ ? P.kvst + (uint64_t)T * card.nkv * shape_.kv_head_bytes() : nullptr,
@@ -760,13 +789,13 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                  {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
                  (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
       }
-      dense(Ly.o, P.o16, nqo, P.part, shape_.embd, true, peer_part(0), sent(0));
+      dense(idleA, Ly.o, P.o16, nqo, P.part, shape_.embd, true, peer_part(0), sent(0));
     }
     exchange(l, 0, P.inj[0], Ly.hc_norm[1]);
 
     // The MoE block.
     hc_mix(Ly, 1, true, 2 * l + 1);
-    gemm(true, Ly.router, shape_.experts + 1, shape_.embd, P.xb, shape_.embd, P.rl, shape_.experts + 1, false, 0, one);
+    gemm(idleB, Ly.router, shape_.experts + 1, shape_.embd, P.xb, shape_.embd, P.rl, shape_.experts + 1, false);
     L.launch(q4("p_router"), {P.rl, pp, P.ids, P.w}, (T + 3) / 4, 1, 1, 128);
     const uint32_t nasg = T * shape_.used;
     L.launch(q4("p_moe_count"), {P.ids, pp, P.cnt}, (nasg + 63) / 64, 1, 1, 64);
@@ -797,10 +826,10 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.launch(kernel(dev, dm, "moe_down_t"), {Ly.cache, Ly.slot_bytes, Ly.down_off, P.tiles_c, P.ntiles_c, E, dbpr,
                                                zero, P.hg, ff, P.yg, card.grids}, E / 64, mt, 1, 64);
     }
-    dense(Ly.sh_gate, P.x16, shape_.embd, P.shg, ff, false);
-    dense(Ly.sh_up, P.x16, shape_.embd, P.shu, ff, false);
+    dense(idleB, Ly.sh_gate, P.x16, shape_.embd, P.shg, ff, false);
+    dense(idleB, Ly.sh_up, P.x16, shape_.embd, P.shu, ff, false);
     L.launch(q4("p_swiglu"), {P.shg, P.shu, ff, pp, P.shh}, (ff + 63) / 64, T, 1, 64);
-    dense(Ly.sh_down, P.shh, ff, P.s, shape_.embd, false);
+    dense(idleB, Ly.sh_down, P.shh, ff, P.s, shape_.embd, false);
     if (P.stage_slot) L.wait({(*pevents_)[pev(kStaged, l, c)]});
     if (cpu_rows) L.wait({(*pevents_)[pev(kCpu, l, c)]});
     if (!hl.pieces.empty()) {

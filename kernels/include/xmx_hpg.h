@@ -9,6 +9,20 @@
 
 typedef int8 xmx_a_t;
 
+// Packed 8x16 tiles hold eight words per lane, component first.
+static inline void xmx_pack_tile(__global uint *dst, int8 v) {
+  intel_sub_group_block_write8(dst, as_uint8(v));
+}
+
+static inline void xmx_stage_tile(__local uint *dst, __global const uint *src, bool valid) {
+  uint8 v = valid ? intel_sub_group_block_read8(src) : (uint8)0;
+  intel_sub_group_block_write8(dst, v);
+}
+
+static inline int8 xmx_read_tile(__local const uint *src) {
+  return as_int8(intel_sub_group_block_read8(src));
+}
+
 static inline float8 xmx_dpas_f16(xmx_a_t a, int8 b, float8 c) {
   return intel_sub_group_f16_f16_matrix_mad_k16(a, b, c);
 }
