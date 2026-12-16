@@ -30,11 +30,12 @@ std::vector<uint32_t> expected(uint32_t positions, uint32_t r) {
 }
 
 // A partial final block gives the two partitions different causal limits. Untouched scores stay negative.
-void check_index_tiles(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+void check_index_tiles(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t rows, uint32_t end,
+                       uint32_t capacity) {
   using namespace engine::qwen4::detail;
-  constexpr uint32_t rows = 64, pages = 262144 / Q_IDX_BLOCK, stride = pages / 2;
+  const uint32_t pages = capacity / Q_IDX_BLOCK, stride = pages / 2;
   auto *plan = static_cast<PromptPlan *>(rt.alloc_host(sizeof(PromptPlan)));
-  *plan = {rows, 255003 - rows, 0, 0};
+  *plan = {rows, end - rows, 0, 0};
   auto *pt = static_cast<uint32_t *>(rt.alloc_host(pages * sizeof(uint32_t)));
   std::iota(pt, pt + pages, 0u);
   std::mt19937 rng(19);
@@ -51,17 +52,15 @@ void check_index_tiles(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
       std::fill_n(out, rows * stride, -1.0f);
       const auto g = index_launch(tile);
       list.launch(lib.get(0, "qwen4_35b_attn", g.entry), {q, ql, k, kl, pt, pages, stride, plan, out, c, 2u},
-                  stride / g.blocks, rows / g.rows, 1, g.local);
+                  (stride + g.blocks - 1) / g.blocks, (rows + g.rows - 1) / g.rows, 1, g.local);
       list.synchronize();
     };
     run(IndexTile::stock);
     EXPECT(out[0] >= 0 && out[stride - 1] == -1, "partition %u: missing score or overwritten padding", c);
     const std::vector<float> reference(out, out + rows * stride);
-    for (auto tile : {IndexTile::small, IndexTile::large}) {
-      run(tile);
-      EXPECT(!std::memcmp(reference.data(), out, reference.size() * sizeof(float)),
-             "%s: partition %u differs from stock", index_launch(tile).entry, c);
-    }
+    run(IndexTile::banded);
+    EXPECT(!std::memcmp(reference.data(), out, reference.size() * sizeof(float)),
+           "banded: %u rows, partition %u differs from stock", rows, c);
   }
 }
 
@@ -72,7 +71,11 @@ int main() {
   ze::Runtime rt;
   ze::Library lib(rt);
   ze::List list(rt, 0, ze::List::immediate);
-  if (!rt.cards()[0].is_hpg()) check_index_tiles(rt, lib, list);
+  if (!rt.cards()[0].is_hpg()) {
+    check_index_tiles(rt, lib, list, 64, 255003, 262144);
+    // An odd grid width and a final incomplete band expose dropped or repeated groups.
+    for (uint32_t n : {128u, 256u, 271u, 449u}) check_index_tiles(rt, lib, list, n, 16387, 17408);
+  }
   constexpr uint32_t rows = 8, max_blocks = 1030, guard = 0xffffffffu;
   auto words = [&](size_t n) { return static_cast<uint32_t *>(rt.alloc_host(n * sizeof(uint32_t))); };
   auto floats = [&](size_t n) { return static_cast<float *>(rt.alloc_host(n * sizeof(float))); };
