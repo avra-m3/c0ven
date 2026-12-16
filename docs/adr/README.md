@@ -99,3 +99,4 @@ make it worth deciding again.
 | [0095](0095-terminal-sibling.md) | Verify one terminal Qwen4 DFlash sibling in the same KV page | draft | the branch has descendants or crosses pages |
 | [0096](0096-spare-terminal-row.md) | Rank same-page siblings and allow a spare row after a probability stop | draft | the scheduler prices the row from recent windows |
 | [0097](0097-huge-page-padding.md) | Use reserved page padding for the token embedding and n-gram cache | draft | KV and the embedding have different lifetimes |
+| [0098](0098-stream-vision-weights.md) | Stream Qwen4 image weights through two pinned host slots on request at build time | draft | the projector can share a reserved slab without reducing the KV budget |
