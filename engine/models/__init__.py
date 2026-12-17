@@ -16,6 +16,10 @@ if TYPE_CHECKING:
 class ModelSetup(Protocol):
     """What the engine process and `tools/plan.py` take from a model's setup module."""
 
+    def prompt_block(self) -> int:
+        """Preferred alignment in rows for intermediate prompt spans, or one for unrestricted splits."""
+        ...
+
     def open_config(
         self,
         model: Path | None,

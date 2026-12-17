@@ -670,9 +670,9 @@ struct engine_ctx {
   }
 
   // Pieces of different slots through the prompt path as one chunk: the experts are staged once for all their rows
-  // (Model::prompt_runs). Writing slots join it while it has runs to spare (add_writers). Runs on the engine thread.
+  // (Model::prompt_runs). Models may also take writers in spare runs. Runs on the engine thread.
   void prompt_chunk(uint32_t plan, std::vector<Piece> &pieces) {
-    {
+    if (model->prompt_writers()) {
       std::lock_guard<std::mutex> lk(mu);
       add_writers(pieces);
     }

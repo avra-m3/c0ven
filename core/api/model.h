@@ -235,6 +235,8 @@ class Model {
                                                           const int32_t *next = nullptr, uint32_t next_n = 0) = 0;
   // The most rows a prompt chunk takes; 0: no prompt path, one token a step.
   virtual uint32_t prompt_chunk() const = 0;
+  // May the prompt path advance a writer by one row instead of using a decode step?
+  virtual bool prompt_writers() const { return true; }
   // The most rows a chunk may have and fetch only the uncached experts its router picks; a longer one copies every
   // uncached expert. 0 when the cards cache every expert, and every chunk is staged one way.
   virtual uint32_t fetch_rows() const = 0;

@@ -723,7 +723,10 @@ def main(argv: list[str] | None = None) -> int:
     if vision is not None:
         config = dataclasses.replace(config, vision_path=str(vision))
     sched = SchedulerOptions(
-        prompt_budget_ms=args.prompt_budget_ms, decode_share=args.decode_share, chunk_rows=args.chunk_rows
+        prompt_budget_ms=args.prompt_budget_ms,
+        decode_share=args.decode_share,
+        chunk_rows=args.chunk_rows,
+        prompt_block=model.prompt_block(),
     )
     rule: CheckpointRule = model.checkpoint_rule(args.model if native else None, args.table_cache)
     engine = make_engine(args.backend, args.realtime, arch)

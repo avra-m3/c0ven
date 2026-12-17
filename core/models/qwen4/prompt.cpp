@@ -114,7 +114,8 @@ void Model::load_prompt(Card &card) {
   {
     // The scores of this card's blocks only, as p_idx_score_xmx writes them: rows nbl apart.
     const uint64_t nbl = (opt_.max_ctx / shape_.idx_block + ncards_ - 1) / ncards_;
-    const uint64_t gdn_chunks = (T + 63) / 64;
+    // Each run rounds up separately. The sum of ceilings exceeds the ceiling of the sum by at most runs - 1.
+    const uint64_t gdn_chunks = (T + 63) / 64 + PROMPT_MAX_RUNS - 1;
     const uint64_t kt_bytes = (uint64_t)card.nkh * gdn_chunks * shape_.gdn_d * 64 * 4;
     const uint64_t gam_bytes = (uint64_t)card.nvh * gdn_chunks * 128 * 4;
     const uint64_t wu_bytes =
@@ -604,19 +605,19 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                64);
       L.launch(q4("p_gdn_l2norm"), {P.u, nch, pp}, 2 * card.nkh, T, 1, shape_.gdn_d);
       L.launch(q4("p_gdn_gates"), {P.ab, Ly.A, Ly.dt, card.nvh, pp, P.gb}, 1, T, 1, 64);
-      if (rt_->cards()[c].is_hpg() || runs > 1 || T < 256) {
+      if (rt_->cards()[c].is_hpg()) {
         L.launch(kernel(c, "qwen4_35b_gdn", "p_gdn_recur"),
                  {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw}, card.nvh * 8, 1, runs, 64);
         L.launch(q4("p_gdn_out"), {P.raw, P.z, Ly.ssm_norm, card.nvh, pp, P.o16}, card.nvh, T, 1, shape_.gdn_d);
       } else {
-        const uint32_t chunks = (T + 63) / 64;
+        const uint32_t chunks = (T + 63) / 64, stride = chunks + runs - 1;
         const uint64_t wu_stride = T;
         L.launch(kernel(c, "qwen4_35b_gdn_chunk", "p_gdn_wy_prep"),
-                 {P.u, nch, P.gb, card.nkh, card.nvh, runs_p, P.gdn_wu, wu_stride, P.gdn_kt, P.gdn_gam, chunks},
+                 {P.u, nch, P.gb, card.nkh, card.nvh, runs_p, P.gdn_wu, wu_stride, P.gdn_kt, P.gdn_gam, stride},
                  card.nvh, chunks, runs, 128);
         L.launch(kernel(c, "qwen4_35b_gdn_chunk", "p_gdn_state_recur"),
                  {P.u, nch, P.gdn_wu, wu_stride, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw, P.gdn_kt,
-                  P.gdn_gam, chunks},
+                  P.gdn_gam, stride},
                  card.nvh, shape_.gdn_d / 32, runs, 128);
         L.launch(kernel(c, "qwen4_35b_gdn_chunk", "p_gdn_intra_out"),
                  {P.u, nch, P.gb, P.gdn_wu, wu_stride, card.nkh, card.nvh, runs_p, P.raw, P.z, Ly.ssm_norm, P.o16},

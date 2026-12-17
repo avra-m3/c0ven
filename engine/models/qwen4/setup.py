@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from engine.api.abi import MAX_STEP_SLOTS
-from engine.api.interface import OpenConfig
+from engine.api.interface import PROMPT_RUNS, OpenConfig
 from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.qwen4.tensors import split_of, table_of
 from engine.models.qwen4exp.draft import DFLASH_FILES
@@ -21,12 +21,19 @@ from engine.models.qwen_family import (
 )
 from engine.scheduler import CheckpointRule
 
-__all__ = ["checkpoint_rule", "draft_dir", "open_config", "vision_file"]
+__all__ = ["checkpoint_rule", "draft_dir", "open_config", "prompt_block", "vision_file"]
 
 
 # Fixed working bytes past the reserve and native weights.
 # See docs/measurements/MEASUREMENTS.md#2026-12-06-qwen-weight-fit.
-_WORKING = {1: 1_211_416_576, 2: 991_420_416}
+# Reserve a partial block per extra run for transposed keys and the two decay vectors, split by head.
+_PACKED = (PROMPT_RUNS - 1) * 64 * (16 * 128 + 2 * 32) * 4
+_WORKING = {1: 1_211_416_576 + _PACKED, 2: 991_420_416 + _PACKED // 2}
+
+
+def prompt_block() -> int:
+    """Keep intermediate spans on the WY recurrence grid."""
+    return 64
 
 
 def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> CheckpointRule:

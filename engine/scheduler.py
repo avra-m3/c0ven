@@ -57,7 +57,7 @@ from engine.api.interface import (
 from engine.seqstate.checkpoints import Checkpoint
 from engine.seqstate.disk import BLOCK, BLOCK_PAGES, MIN_TOKENS, Chain, DiskTier, Entry, chain_of, storable
 from engine.seqstate.manager import SeqState, pages_for
-from engine.timing import STRETCH, CostModel, short_rows, whole_rows
+from engine.timing import STRETCH, WINDOW_ROWS_RANGE, CostModel, short_rows, whole_rows
 
 log = logging.getLogger("engine.scheduler")
 
@@ -93,6 +93,8 @@ class SchedulerOptions:
     """Cells assigned at once when a slot's lookahead runs short. Each plan with page changes costs the core a write to
     the cards' page tables (ADR-0033), so they come in batches. Admission reserves lookahead plus batch cells after the
     prompt (ADR-0068)."""
+    prompt_block: int = 1
+    """Preferred split alignment in rows between checkpoints. One allows any split."""
 
 
 class Phase(Enum):
@@ -604,6 +606,15 @@ class Scheduler:
             rows = min(rows, fits)
             if rows <= 0:
                 break
+            until_mark = r.next_mark() - r.next_pos
+            if o.prompt_block > 1 and rows < until_mark:
+                # Leave enough rows for the tail to stay on the prompt path even if the window limit rises.
+                limit_rows = min(rows, until_mark - WINDOW_ROWS_RANGE[1] - 1)
+                aligned = limit_rows // o.prompt_block * o.prompt_block
+                if aligned > window:
+                    rows = aligned
+                elif plan.prompt:
+                    break  # Try a fresh budget. The first reader must still make progress.
             self.state.grow(r.slot, r.next_pos + rows)
             if pages_for(r.next_pos + rows) > len(seq.pages):
                 raise AssertionError("prompt span without its pages")

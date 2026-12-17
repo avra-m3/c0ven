@@ -37,7 +37,7 @@ int main() {
   // 1. Multi-run plans (unaligned row0, boundary lengths, g=-120 resets) vs FP64 scalar delta rule + fused gate/norm.
   {
     constexpr uint32_t D = Q_GDN_D, keys = 2, heads = 4, nch = (2 * keys + heads) * D;
-    constexpr uint32_t rows = 208, slots = 5, max_chunks = (rows + 63) / 64 + PROMPT_MAX_RUNS;
+    constexpr uint32_t rows = 208, slots = 5, max_chunks = (rows + 63) / 64 + PROMPT_MAX_RUNS - 1;
     constexpr uint64_t stride = heads * D * D + 16;
     auto floats = [&](size_t n) { return static_cast<float *>(rt.alloc_host(n * sizeof(float))); };
     float *u = floats(rows * nch), *gb = floats(rows * 2 * heads), *wu = floats(rows * nch);
@@ -154,6 +154,12 @@ int main() {
     runs[2] = {7, 1, 1, 193};
     runs[3] = {};
     check("multi_run_2");
+    // Seven chunks from four runs in a buffer of just over three full chunks.
+    runs[0] = {65, 0, 0, 0};
+    runs[1] = {65, 0, 1, 65};
+    runs[2] = {65, 0, 2, 130};
+    runs[3] = {13, 0, 3, 195};
+    check("four_partial_chunks");
 
     // Identity Q, K and V isolate each column of both halves of the score tile, on even and odd rows.
     std::fill_n(runs, PROMPT_MAX_RUNS, PromptPlan{});

@@ -32,7 +32,7 @@ from engine.models.qwen_family import (
 if TYPE_CHECKING:
     from engine.scheduler import CheckpointRule
 
-__all__ = ["checkpoint_rule", "draft_dir", "memory_plan", "open_config", "vision_file"]
+__all__ = ["checkpoint_rule", "draft_dir", "memory_plan", "open_config", "prompt_block", "vision_file"]
 
 
 def memory_plan(
@@ -63,6 +63,11 @@ def table_of(model: Path | None, table_cache: Path | None) -> TensorTable:
     """The model's tensor table, read once for `open_config` and `checkpoint_rule`; without a model file, the
     committed IQ3_S one."""
     return decoder_table(file_table(model, table_cache)) if model is not None else from_tsv()
+
+
+def prompt_block() -> int:
+    """The sequential recurrence can stop at any token."""
+    return 1
 
 
 def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> CheckpointRule:

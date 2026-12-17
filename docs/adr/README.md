@@ -101,3 +101,4 @@ make it worth deciding again.
 | [0097](0097-huge-page-padding.md) | Use reserved page padding for the token embedding and n-gram cache | draft | KV and the embedding have different lifetimes |
 | [0098](0098-stream-vision-weights.md) | Stream Qwen4 image weights through two pinned host slots on request at build time | draft | the projector can share a reserved slab without reducing the KV budget |
 | [0099](0099-vision-in-spare-pages.md) | Pack Qwen4 image weights once in spare reserved pages; supersedes ADR-0098 | draft | the driver can safely read the slab on both cards |
+| [0100](0100-qwen4-prompt-blocks.md) | Qwen4 aligns prompt pieces and keeps writers on decode steps; supersedes ADR-0053 item 1 for Qwen4 | draft | a writer can use decode arithmetic in a prompt chunk or the core carries a partial recurrence block |

@@ -761,3 +761,37 @@ def test_a_reading_slot_stopped_for_a_stalled_writer_does_not_take_its_pages_bac
     assert run.errors() == []
     for rid in reqs:
         assert run.tokens(rid) == alone.tokens(rid)
+
+
+def test_partial_spans_keep_the_recurrence_grid_and_a_prompt_tail():
+    run = make(open_config(slots=2, context=8192), options=SchedulerOptions(prompt_block=64))
+    run.add(1, prompt(3235), 2)
+    run.add(2, prompt(4353, start=17), 2)
+    run.until_idle()
+    assert not run.errors()
+    assert [s.count for s in run.engine.plans[0].prompt] == [3235, 1088]
+    assert [s.count for p in run.engine.plans for s in p.prompt if s.slot == 1] == [1088, 3265]
+
+    solo = make(open_config(slots=1, context=8192), options=SchedulerOptions(prompt_block=64))
+    solo.add(1, prompt(4353), 2)
+    solo.until_idle()
+    assert [s.count for p in solo.engine.plans for s in p.prompt] == [4096, 257]
+
+
+def test_prompt_block_respects_checkpoints_and_small_budgets():
+    run = make(
+        open_config(slots=1, context=8192, checkpoints=2),
+        rule=lambda _: [(4501, False)],
+        options=SchedulerOptions(prompt_block=64),
+    )
+    run.add(1, prompt(5000), 2)
+    run.until_idle()
+    assert [s.count for p in run.engine.plans for s in p.prompt] == [4224, 277, 499]
+    assert not run.errors()
+
+    tiny = make(open_config(slots=2), options=SchedulerOptions(prompt_block=64, chunk_rows=32))
+    tiny.add(1, prompt(100), 2)
+    tiny.add(2, prompt(103, start=7), 2)
+    tiny.until_idle()
+    assert not tiny.errors()
+    assert len(tiny.tokens(1)) == len(tiny.tokens(2)) == 2
