@@ -66,8 +66,8 @@ def table_of(model: Path | None, table_cache: Path | None) -> TensorTable:
 
 
 def prompt_block() -> int:
-    """Allow unrestricted prompt splits."""
-    return 1
+    """Align intermediate prompt spans to the FP16 WY recurrence blocks on Xe2."""
+    return 64
 
 
 def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> CheckpointRule:

@@ -16,6 +16,7 @@ from engine.process import model_module
 def test_the_setup_module_is_a_model_setup():
     found: ModelSetup = setup  # basedpyright checks the module against the Protocol
     assert model_module("qwen4exp") is found
+    assert found.prompt_block() == 64
 
 
 def test_draft_dir_prefers_dflash(tmp_path: Path):

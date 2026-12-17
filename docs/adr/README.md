@@ -102,3 +102,4 @@ make it worth deciding again.
 | [0098](0098-stream-vision-weights.md) | Stream Qwen4 image weights through two pinned host slots on request at build time | draft | the projector can share a reserved slab without reducing the KV budget |
 | [0099](0099-vision-in-spare-pages.md) | Pack Qwen4 image weights once in spare reserved pages; supersedes ADR-0098 | draft | the driver can safely read the slab on both cards |
 | [0100](0100-qwen4-prompt-blocks.md) | Qwen4 aligns prompt pieces and keeps writers on decode steps; supersedes ADR-0053 item 1 for Qwen4 | draft | a writer can use decode arithmetic in a prompt chunk or the core carries a partial recurrence block |
+| [0101](0101-flash-next-prompt-blocks.md) | Flash-Next keeps writer rows on decode and prefers whole prompt recurrence blocks; supersedes ADR-0053 item 1 for Flash-Next | draft | partial blocks can carry over or writers can use decode arithmetic in a prompt chunk |

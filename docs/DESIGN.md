@@ -503,14 +503,15 @@ writers longest. These come from chunk times and writers' gaps measured at piece
 ([the record](measurements/MEASUREMENTS.md#2026-11-01-full-prompt-pieces),
 [the rule](measurements/MEASUREMENTS.md#2026-11-01-piece-rule-with-a-slow-split)).
 
-Beside writers a whole chunk is `--chunk-rows` less three rows, 4,349, since Flash-Next adds the writers' rows only
-while a chunk is short of 4,352 rows ([ADR-0053](adr/0053-writers-rows-ride-in-a-prompt-chunk.md)). When such a
+Beside writers the time budget prices a whole chunk as `--chunk-rows` less three rows, 4,349. This is the
+conservative limit for a model that can add three writer rows ([ADR-0053](adr/0053-writers-rows-ride-in-a-prompt-chunk.md)). When such a
 chunk, priced on the second line, costs at most 1.6 times the budget, a piece beside writers is a whole chunk
 instead, or the rows left before the prompt's end or its next checkpoint, and other prompts may join a chunk up to a
 whole one while the plan stays within 1.6 times the budget
 ([ADR-0069](adr/0069-a-prompt-piece-may-be-a-whole-chunk-when-the-budget-fits-one.md)). Just past the fetch path a
 chunk reads fewer rows a second than a 1,021-row piece, so a piece that leaves the fetch path goes to a whole chunk.
-Qwen4 keeps writers on decode steps. Within the same limits the scheduler prefers whole recurrence blocks
+Qwen4 and [Flash-Next](adr/0101-flash-next-prompt-blocks.md) keep writers on decode steps.
+Within the same limits the scheduler prefers whole recurrence blocks
 for unfinished spans and leaves a tail long enough for the prompt path. Checkpoints and progress under a
 small budget take priority ([ADR-0100](adr/0100-qwen4-prompt-blocks.md)).
 

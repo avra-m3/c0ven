@@ -145,6 +145,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::vector<std::vector<Candidate>> prompt_runs(const PromptRun *runs, uint32_t nruns, const int32_t *next = nullptr,
                                                   uint32_t next_n = 0) override;
   uint32_t prompt_chunk() const override { return tmax_; }
+  // A writer uses the decode path even when it shares the cards with prompt readers.
+  bool prompt_writers() const override { return false; }
   uint32_t fetch_rows() const override;
   // About a decode token's time over a prompt row's on this model's kernels. A constant for now; it should one day be
   // derived from the GGUF, since the time ratio follows the file's layout and quantization
