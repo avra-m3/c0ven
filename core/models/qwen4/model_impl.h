@@ -247,7 +247,6 @@ struct Model::PromptCard {
   float *rr = nullptr;  // the streams' 1 / rms, per row
   // So do DeltaNet and attention.
   float *m = nullptr, *z = nullptr, *u = nullptr, *raw = nullptr;
-  float *gdn_wu = nullptr, *gdn_kt = nullptr, *gdn_gam = nullptr;
   float *Q = nullptr, *K = nullptr, *V = nullptr, *iq = nullptr, *scores = nullptr, *bscores = nullptr;
   uint32_t *blocks = nullptr, *cells = nullptr, *ncells = nullptr;
   uint32_t *cand = nullptr, *cand_peer = nullptr;  // the indexer's candidates: this card's, and the other card's

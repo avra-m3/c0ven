@@ -110,17 +110,12 @@ void Model::load_prompt(Card &card) {
     P.pk = reinterpret_cast<float *>(r);
     P.N = reinterpret_cast<float *>(r + align256(T * shape_.hc_dim() * 4));
   }
-  // Region B: DeltaNet (m/gdn_wu, z, u, raw, gdn_kt, gdn_gam) or attention (Q, K, V, iq, scores, blocks, bscores, cells).
+  // Region B: DeltaNet (m, z, u, raw) or attention (Q, K, V, iq, scores, blocks, bscores, cells).
   {
     // The scores of this card's blocks only, as p_idx_score_xmx writes them: rows nbl apart.
     const uint64_t nbl = (opt_.max_ctx / shape_.idx_block + ncards_ - 1) / ncards_;
-    const uint64_t gdn_chunks = (T + 63) / 64;
-    const uint64_t kt_bytes = (uint64_t)card.nkh * gdn_chunks * shape_.gdn_d * 64 * 4;
-    const uint64_t gam_bytes = (uint64_t)card.nvh * gdn_chunks * 128 * 4;
-    const uint64_t wu_bytes =
-        card.nch >= 2 * card.nvh * shape_.gdn_d ? 0 : (uint64_t)T * 2 * card.nvh * shape_.gdn_d * 4;
     uint64_t gdn[] = {T * card.nch * 4, T * card.nvh * shape_.gdn_d * 4, T * card.nch * 4,
-                      T * card.nvh * shape_.gdn_d * 4, kt_bytes, gam_bytes, wu_bytes};
+                      T * card.nvh * shape_.gdn_d * 4};
     uint64_t att[] = {T * card.nq * 2 * shape_.att_key * 4, T * card.nkv * shape_.att_key * 4,
                       T * card.nkv * shape_.att_key * 4,
                       T * (shape_.idx_h + 1) * shape_.idx_d * 4, T * nbl * 4, T * shape_.idx_blocks() * 4,
@@ -131,9 +126,8 @@ void Model::load_prompt(Card &card) {
     P.reg_bytes[1] = std::max(sg, sa);
     uint8_t *r = P.reg[1] = dev(P.reg_bytes[1]);
     uint8_t *at = r;
-    float **gp[] = {&P.m, &P.z, &P.u, &P.raw, &P.gdn_kt, &P.gdn_gam};
-    for (int i = 0; i < 6; i++) *gp[i] = reinterpret_cast<float *>(at), at += align256(gdn[i]);
-    P.gdn_wu = wu_bytes ? reinterpret_cast<float *>(at) : P.m;
+    float **gp[] = {&P.m, &P.z, &P.u, &P.raw};
+    for (int i = 0; i < 4; i++) *gp[i] = reinterpret_cast<float *>(at), at += align256(gdn[i]);
     at = r;
     void **ap[] = {(void **)&P.Q, (void **)&P.K, (void **)&P.V, (void **)&P.iq, (void **)&P.scores,
                    (void **)&P.blocks, (void **)&P.bscores, (void **)&P.cells};
@@ -606,24 +600,9 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
                64);
       L.launch(q4("p_gdn_l2norm"), {P.u, nch, pp}, 2 * card.nkh, T, 1, shape_.gdn_d);
       L.launch(q4("p_gdn_gates"), {P.ab, Ly.A, Ly.dt, card.nvh, pp, P.gb}, 1, T, 1, 64);
-      if (rt_->cards()[c].is_hpg() || runs > 1 || T < 256) {
-        L.launch(kernel(c, "qwen4_35b_gdn", "p_gdn_recur"),
-                 {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw}, card.nvh * 8, 1, runs, 64);
-        L.launch(q4("p_gdn_out"), {P.raw, P.z, Ly.ssm_norm, card.nvh, pp, P.o16}, card.nvh, T, 1, shape_.gdn_d);
-      } else {
-        const uint32_t chunks = (T + 63) / 64;
-        const uint64_t wu_stride = T;
-        L.launch(kernel(c, "qwen4_35b_gdn_chunk", "p_gdn_wy_prep"),
-                 {P.u, nch, P.gb, card.nkh, card.nvh, runs_p, P.gdn_wu, wu_stride, P.gdn_kt, P.gdn_gam, chunks},
-                 card.nvh, chunks, runs, 128);
-        L.launch(kernel(c, "qwen4_35b_gdn_chunk", "p_gdn_state_recur"),
-                 {P.u, nch, P.gdn_wu, wu_stride, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw, P.gdn_kt,
-                  P.gdn_gam, chunks},
-                 card.nvh, shape_.gdn_d / 32, runs, 128);
-        L.launch(kernel(c, "qwen4_35b_gdn_chunk", "p_gdn_intra_out"),
-                 {P.u, nch, P.gb, P.gdn_wu, wu_stride, card.nkh, card.nvh, runs_p, P.raw, P.z, Ly.ssm_norm, P.o16},
-                 card.nvh, chunks, runs, 128);
-      }
+      L.launch(kernel(c, "qwen4_35b_gdn", "p_gdn_recur"),
+               {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw}, card.nvh * 8, 1, runs, 64);
+      L.launch(q4("p_gdn_out"), {P.raw, P.z, Ly.ssm_norm, card.nvh, pp, P.o16}, card.nvh, T, 1, shape_.gdn_d);
       uint16_t *p0_dst = peer_part(0);
       dense(Ly.out, P.o16, nvo, P.part, shape_.embd, true, p0_dst, sent(0), p0_dst ? peer_r0 : zero,
             p0_dst ? peer_r1 : zero);
