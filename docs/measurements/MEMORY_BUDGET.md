@@ -299,6 +299,14 @@ Measured on the host on 2026-10-13, with nothing else on the cards ([the design-
 One or two sequences with the not-cached arena (10.8-18.5 GiB) fit inside the range where the host only compacts
 and reclaims page cache. Four at 262K (26.8 GiB) reach the edge. An arena of every expert does not fit.
 
+## Qwen4 DFlash prompt scratch
+
+The [prompt window](../adr/0102-qwen4-dflash-prompt-window.md) uses the existing prompt budget.
+Per row, the PLE input (2 bytes per channel), PLE value (4) and shared expert output (4) cover five
+BF16 features (10 bytes per channel). The shared expert writes into region B after the mixer finishes.
+The context products reuse region B and the mixed input. On the host, the packed plan takes five
+16-byte `PromptPlan` entries in place of the feature tails. Only the existing KV ring scales with slots.
+
 ## Experts in three tiers
 
 A model whose experts do not all fit in VRAM and host memory declares an SSD tier (`ModelMemory.ssd_tier`). The plan

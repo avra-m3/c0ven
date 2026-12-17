@@ -131,7 +131,6 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::vector<Candidate> mtp_draft(uint32_t slot, uint32_t pos, int32_t token, uint32_t src_row);
   void mtp_start(uint32_t slot, uint32_t first) override;
   DfCandidates df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blocks, uint32_t nblocks);
-  void df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end);
   void df_start(uint32_t slot, uint32_t first) override;
   // For tests: card 0's features of the last decode step's row r (DF_FEAT bf16 values), and the last block pass's
   // final normed rows the head read, each block's after its first (STEP_MAX_ROWS x embd).
@@ -471,7 +470,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   uint32_t *dtop_idx_ = nullptr, *dtop_n_ = nullptr;
   float *dtop_val_ = nullptr;
   std::unique_ptr<ze::EventPool> devents_;
-  uint16_t *pfeat_ = nullptr;      // [run][STEP_MAX_RUN][DF_FEAT]: each prompt run's last rows' features
+  PromptPlan *dfprompt_ = nullptr;  // packed row count, then each run's suffix in the context product
   std::vector<uint32_t> dffirst_;  // [slot] the first position its ring holds
   float *embed_ = nullptr;   // the token's embedding row
   float *ngram_u_ = nullptr; // its n-gram rows

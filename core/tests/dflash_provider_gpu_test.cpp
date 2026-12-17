@@ -109,17 +109,21 @@ int main() {
     EXPECT(launches == trace(model), "changed the DFlash block list");
   }
 
-  // The first run spans more rows than p_df_feat captures. Start inside its tail, before a second run's rows.
+  // Compare a full context with the same block restricted to the final two rows.
   const int32_t tokens[] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
-  const engine::Model::PromptRun prompts[] = {{0, 0, tokens, 12, kNoToken, kNoToken}, {1, 0, tokens, 2, kNoToken, kNoToken}};
+  engine::Model::PromptRun prompts[] = {{0, 0, tokens, 12, kNoToken, kNoToken}, {1, 0, tokens, 2, kNoToken, kNoToken}};
+  prompts[0].draft_rows = 12;
+  prompts[1].draft_rows = 2;
   model.reset_slot(0);
   model.reset_slot(1);
   model.prompt_runs(prompts, 2);
   const StepIn tail[] = {{0, 10, 20}, {0, 11, 21}, {1, 0, 10}, {1, 1, 11}};
   model.df_start(0, 10);
   model.df_start(1, 0);
+#ifndef TEST_QWEN4
   model.df_context_prompt(tail, 2, 12);
   model.df_context_prompt(tail + 2, 2, 14);
+#endif
   const DfBlock prompt_block[] = {{0, 12, 60, 4}};
   const auto prev = model.df_pass(nullptr, 0, prompt_block, 1);
   provider->reset(a, 10);
@@ -132,5 +136,14 @@ int main() {
   EXPECT(got[0].tokens.size() == 3, "prompt block was short");
   for (uint32_t k = 0; k < 3; k++)
     EXPECT(got[0].tokens[k] == prev[0][k].at(0).token, "different proposal from the prompt tail");
+#ifdef TEST_QWEN4
+  std::array<StepIn, 12> full{};
+  for (uint32_t i = 0; i < full.size(); ++i) full[i] = {0, i, tokens[i]};
+  provider->reset(a, 0);
+  const ConfirmedRun all[] = {{a, 0, 12, 60}};
+  provider->advance({RowSource::prompt, 0, full}, all, {}, greedy);
+  const auto wide = model.df_pass(nullptr, 0, prompt_block, 1);
+  EXPECT(wide[0][0].at(0).logit != prev[0][0].at(0).logit, "older prompt rows had no effect");
+#endif
   return 0;
 }

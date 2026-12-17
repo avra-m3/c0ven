@@ -597,6 +597,25 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < nt2; i++) rounds += tr[i].kind == ENGINE_TIMING_ROUND;
     CHECK(rounds > 0, "no draft round ran");
     printf("drafting: the 32 tokens of two slots drafting together, %u and %u draft rounds\n", rounds2, rounds);
+#ifdef TEST_QWEN4
+    if (dk == 1) {
+      /* Reuse the target pages in a new incarnation. The checkpoint has no draft ring. */
+      CHECK(engine_release(e, 0) == ENGINE_OK, "release");
+      CHECK(admit(e, 0, &s, prompt_long, nl) == ENGINE_OK, "admit checkpoint prefix");
+      engine_step_plan prefix = {0};
+      prefix.kv_free = kv_free;
+      prefix.npieces = 1;
+      prefix.pieces[0].tokens = long_piece;
+      CHECK(engine_submit(e, &prefix) == ENGINE_OK, "submit checkpoint prefix");
+      CHECK(engine_checkpoint(e, 0, 0) == ENGINE_OK, "checkpoint: %s", engine_last_error(e));
+      CHECK(engine_release(e, 0) == ENGINE_OK, "release checkpoint prefix");
+      CHECK(admit(e, 0, &s, prompt_long, nl) == ENGINE_OK, "readmit checkpoint prefix");
+      CHECK(engine_restore(e, 0, 0) == ENGINE_OK, "restore: %s", engine_last_error(e));
+      n = run_with(e, 0, long_piece, out, 64);
+      CHECK(n == 32, "DFlash after restore: %d tokens", n);
+      for (int i = 0; i < n; i++) CHECK(out[i] == undrafted_long[i], "DFlash after restore, token %d", i);
+    }
+#endif
     engine_close(e);
   }
 

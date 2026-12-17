@@ -104,7 +104,7 @@ struct Slot {
   DraftStop draft_stop = kStopNone;  // why the draft layer's drafts in drafts end where they do
   std::vector<SlotImage> images;
   bool stalled = false;         // STALLED was sent, and no page has been mapped since
-  uint32_t windows_end = UINT32_MAX;  // where the last prompt piece read as decode windows ended
+  uint32_t windows_end = UINT32_MAX;  // end of the last prompt piece that fed continuous draft context
   engine::Lookup lookup;        // the slot's own tokens, for drafts from earlier runs of them
   engine::DraftOdds odds;
   uint32_t asked = 0;           // the drafts asked of the draft layer for drafts, which may hold fewer
@@ -557,6 +557,7 @@ struct engine_ctx {
     std::vector<int32_t> toks, next;  // next: the slot's piece expected after this one, for its n-gram rows
     int32_t p1 = kNoToken, p2 = kNoToken, p3 = kNoToken;  // the tokens before pos0, p1 the nearest
     bool windowed = false, restart = false;
+    uint32_t draft_rows = 0;
     bool writer = false;  // a writing slot's next token, read beside the prompt pieces (add_writers)
   };
 
@@ -589,6 +590,7 @@ struct engine_ctx {
       image |= im.first < pos0 + n && im.first + (im.grid_h / 2) * (im.grid_w / 2) > pos0;
     pi.windowed = n <= window && !image;
     pi.restart = sl.windows_end != pos0;
+    if (drafter) pi.draft_rows = drafter->prompt_suffix(n, left - n);
     // The piece expected next, of the same size, so its n-gram rows are read while this one runs. A short one is
     // read as windows, which gather their own rows.
     const uint32_t nn = std::min(left - n, pc.tokens ? std::min(pc.tokens, info.prompt_chunk) : info.prompt_chunk);
@@ -618,6 +620,7 @@ struct engine_ctx {
       const StepIn r0 = row_at(s, sl.fed, sl.next, sl.tokens);
       pi.p1 = r0.p1, pi.p2 = r0.p2, pi.p3 = r0.p3;
       pi.writer = true;
+      pi.draft_rows = 1;
       rows++;
       pieces.push_back(std::move(pi));
     }
@@ -645,7 +648,7 @@ struct engine_ctx {
   // The prompt pass retains the tail of each run. A writer contributes one context row and asks for no guesses.
   void prompt_tail(const Piece &pi, const std::vector<Candidate> &cand, uint32_t end) {
     const DraftSequence seq{pi.slot, pi.incarnation};
-    const uint32_t k = std::min<uint32_t>(pi.n, STEP_MAX_RUN);
+    const uint32_t k = pi.draft_rows;
     {
       std::lock_guard<std::mutex> lk(mu);
       if (!current(seq)) return;
@@ -653,16 +656,17 @@ struct engine_ctx {
       if (!drafter) return;
       Slot &sl = slots[pi.slot];
       if (!pi.writer) {
-        sl.prime_draft = true;  // a long chunk does not feed the draft KV before its final tail
-        if (pi.after != kNoToken || sl.done) return;
+        if (!drafter->prompt_window() || pi.restart || k != pi.n) sl.prime_draft = true;
+        if (!k || sl.done) return;
+        if (drafter->prompt_window()) sl.windows_end = sl.fed;
       }
       begin_drafts();
-      confirm_draft(seq, end - k, k, sl.next);
-      if (!pi.writer) request_draft(seq, draft_max, draft_history(sl));
+      confirm_draft(seq, end - k, k, pi.after == kNoToken ? sl.next : pi.after);
+      if (!pi.writer && pi.after == kNoToken) request_draft(seq, draft_max, draft_history(sl));
     }
-    std::array<StepIn, STEP_MAX_RUN> tail;
+    std::vector<StepIn> tail(k);
     for (uint32_t i = 0; i < k; i++) tail[i] = {pi.slot, pi.pos0 + pi.n - k + i, pi.toks[pi.n - k + i]};
-    auto d = advance_drafts({engine::RowSource::prompt, end - k, std::span(tail.data(), k)});
+    auto d = advance_drafts({engine::RowSource::prompt, end - k, tail});
     if (!d.empty()) {
       std::lock_guard<std::mutex> lk(mu);
       finish_drafts(std::move(d));
@@ -679,7 +683,7 @@ struct engine_ctx {
     std::vector<engine::Model::PromptRun> runs;
     uint32_t n = 0, wrote = 0;
     for (const Piece &pi : pieces) {
-      runs.push_back({pi.slot, pi.pos0, pi.toks.data(), pi.n, pi.p1, pi.p2, pi.p3});
+      runs.push_back({pi.slot, pi.pos0, pi.toks.data(), pi.n, pi.p1, pi.p2, pi.p3, pi.draft_rows});
       n += pi.n;
       wrote += pi.writer;
     }
@@ -754,13 +758,15 @@ struct engine_ctx {
       model->commit(pi.slot, pi.pos0 + i, w);
       const bool end = last && pi.after == kNoToken;
       const bool context = drafter && (!end || drafter->proposes_from_history());
-      if (context) {
+      const uint32_t skip = drafter && drafter->prompt_window() ? pi.n - pi.draft_rows : 0;
+      if (context && i + w > skip) {
         {
           std::lock_guard<std::mutex> lk(mu);
           if (!current(seq)) return;
-          if (i == 0 && pi.restart) slots[pi.slot].prime_draft = true;
+          if (i <= skip && (pi.restart || skip)) slots[pi.slot].prime_draft = true;
           begin_drafts();
-          confirm_draft(seq, 0, w, last ? pi.after : pi.toks[i + w]);
+          const uint32_t start = std::max(skip, i) - i;
+          confirm_draft(seq, start, w - start, last ? pi.after : pi.toks[i + w]);
         }
         advance_drafts({engine::RowSource::decode, 0, rows});
       }
@@ -776,7 +782,7 @@ struct engine_ctx {
         stats.window_ns += t1 - t0;
         piece_read(pi, out.back());
         Slot &sl = slots[pi.slot];
-        sl.windows_end = sl.fed;
+        if (!skip || pi.draft_rows) sl.windows_end = sl.fed;
         if (!drafter || !end || sl.done) return;
         begin_drafts();
         if (!context) {

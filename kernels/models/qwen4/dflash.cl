@@ -21,24 +21,24 @@ REQD_SG __kernel void df_feat(__global const ushort *x, uint k, __global const S
     df_copy_feat(x + (ulong)r * Q_EMBD, out + (ulong)r * DF_FEAT + k * Q_EMBD);
 }
 
-// Each run keeps its last STEP_MAX_RUN rows. Only the card that owns prompt row t writes it.
-REQD_SG __kernel void p_df_feat(__global const ushort *x, __global const PromptPlan *runs, uint k, uint r0, uint r1,
+// Concatenate the reachable suffixes in run order, skipping empty ones.
+REQD_SG __kernel void p_df_feat(__global const ushort *x, __global const PromptPlan *runs, uint k,
+                                __global const PromptPlan *packed,
                                 __global ushort *out) {
   const uint z = get_group_id(2), j = get_group_id(1);
-  const uint n = runs[z].n, m = min(n, (uint)STEP_MAX_RUN);
+  const uint n = runs[z].n, m = packed[z].n;
   if (j >= m) return;
   const uint t = runs[z].row0 + n - m + j;
-  if (t < r0 || t >= r1) return;
-  df_copy_feat(x + (ulong)t * Q_EMBD, out + ((ulong)z * STEP_MAX_RUN + j) * DF_FEAT + k * Q_EMBD);
+  df_copy_feat(x + (ulong)t * Q_EMBD, out + ((ulong)packed[z].row0 + j) * DF_FEAT + k * Q_EMBD);
 }
 
 // Norms, convolution and rotary preparation for a block drafter.
 // RMS norm of row r with weight w (no +1): into out and as bf16 into outb, each when not null. Groups (width), 256.
-__kernel void df_norm(__global const float *x, __global const float *w, __global const DraftPlan *plan,
+__kernel void df_norm(__global const float *x, __global const float *w, __global const uint *nrows,
                       __global float *out, __global ushort *outb) {
   __local float red[64];
   uint r = get_group_id(0);
-  if (r >= plan->nrows) return;
+  if (r >= *nrows) return;
   __global const float *xr = x + (ulong)r * Q_EMBD;
   float ss = 0.0f;
   for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) ss += xr[i] * xr[i];
@@ -121,11 +121,22 @@ static inline float df_rope(__local const float *x, uint d, uint pos) {
 // keys and values in the slot's ring at the row's position. Groups (nq + nkv, width), DF_D.
 __kernel void df_prep(__global const float *Q, __global const float *K, __global const float *V, uint ld,
                       __global float *Qout, __global const float *qn, __global const float *kn, uint nq, uint nkv,
-                      __global half *rk, __global half *rv, __global const DraftPlan *plan) {
+                      __global half *rk, __global half *rv, __global const DraftPlan *plan,
+                      __global const PromptPlan *packed) {
   __local float x[DF_D], red[64];
   uint g = get_group_id(0), r = get_group_id(1), d = get_local_id(0);
-  if (r >= plan->nrows || plan->rows[r].slot == DRAFT_NO_SLOT) return;
-  const uint pos = plan->rows[r].pos;
+  uint pos, slot;
+  if (packed) {
+    if (r >= packed->n) return;
+    ++packed;
+    while (r >= packed->row0 + packed->n) ++packed;
+    pos = packed->pos0 + r - packed->row0;
+    slot = packed->slot;
+  } else {
+    if (r >= plan->nrows || plan->rows[r].slot == DRAFT_NO_SLOT) return;
+    pos = plan->rows[r].pos;
+    slot = plan->rows[r].slot;
+  }
   const bool is_q = g < nq;
   float v = is_q ? Q[(ulong)r * ld + g * DF_D + d] : K[(ulong)r * ld + (g - nq) * DF_D + d];
   float ss = wg_sum(v * v, red);
@@ -137,7 +148,7 @@ __kernel void df_prep(__global const float *Q, __global const float *K, __global
     return;
   }
   const uint c = g - nq;
-  const ulong cell = ((ulong)plan->rows[r].slot * DF_RING + pos % DF_RING) * nkv + c;
+  const ulong cell = ((ulong)slot * DF_RING + pos % DF_RING) * nkv + c;
   vstore_half_rte(y, cell * DF_D + d, rk);
   vstore_half_rte(V[(ulong)r * ld + c * DF_D + d], cell * DF_D + d, rv);
 }

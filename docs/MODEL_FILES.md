@@ -184,6 +184,8 @@ Its [target IDs](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/blob/cb9d
 select the [following layer](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen3_vl.py#L1666-L1674)'s
 [mixed attention input](https://github.com/sgl-project/sglang/blob/b69214f35e86050e9e7663fefb0836c2b630b323/python/sglang/srt/models/qwen4_exp.py#L1968-L1984).
 The Qwen4 DFlash drafter stores its sliding keys and values in FP16 and accumulates attention in FP32.
+Its `sliding_window` is 2,048 positions. The [prompt path](adr/0102-qwen4-dflash-prompt-window.md) fills that
+window from the rows the target reads, including image rows.
 For raw MTP, [fetch the Qwen4 head](#the-mtp-layer) when the GGUF omits the embedded NextN block. Its router has 256
 experts and a 2,048-value embedding; the Flash-Next head cannot be used. When the GGUF embeds a NextN block
 (`blk.40.nextn.*`), the engine loads it directly without a separate `mtp/` directory (standalone MTP GGUFs are not
