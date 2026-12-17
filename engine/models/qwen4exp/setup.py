@@ -66,7 +66,7 @@ def table_of(model: Path | None, table_cache: Path | None) -> TensorTable:
 
 
 def prompt_block() -> int:
-    """The sequential recurrence can stop at any token."""
+    """Allow unrestricted prompt splits."""
     return 1
 
 
