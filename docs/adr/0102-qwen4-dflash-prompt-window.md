@@ -8,6 +8,7 @@
 [Qwen4 DFlash 2](../MODEL_FILES.md#qwen4-35b-a3b) attends over a sliding window of 2,048 positions.
 Keeping only the last decode run after a chunk leaves most of the first block's history empty.
 The prompt path already puts each selected layer's mixed input on both cards.
+With the same output tokens, the window improves [draft acceptance on short and long prompts](../measurements/MEASUREMENTS.md#2026-12-17-qwen4-dflash-prompt-window).
 
 ## Decision
 
