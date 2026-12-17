@@ -100,6 +100,26 @@ int main() {
   check(mapped.default_min_p() == 0.55, "configured DFlash probability floor not preserved");
   Picks pick;
   const DraftSequence a{0, 1}, b{1, 1}, z{2, 1};
+  {
+    DflashDrafter wide(lists, 3, 8192, 1024, layers, DfFeature::attention_input, 0.5, 2048);
+    check(!wide.prompt_suffix(1024, 2048) && wide.prompt_suffix(1024, 1536) == 512 &&
+              wide.prompt_suffix(1024, 512) == 1024 && wide.prompt_suffix(512, 0) == 512,
+          "window split across chunks");
+    check(wide.prompt_suffix(4096, 0) == 2048 && wide.prompt_suffix(7, 0) == 7, "window or restore bound");
+    check(!provider.prompt_suffix(32, 1) && provider.prompt_suffix(32, 0) == STEP_MAX_RUN, "final tail only");
+    const PromptPlan source[1 + PROMPT_MAX_RUNS] = {{21}, {20, 40, 0, 0}, {1, 99, 1, 20}};
+    const PromptPlan packed[1 + PROMPT_MAX_RUNS] = {{18}, {17, 43, 0, 0}, {1, 99, 1, 17}};
+    std::array<StepIn, 21> meta{};
+    meta[3].pos = 43;
+    meta[20].pos = 99;
+    const TargetRows prompt_view{RowSource::prompt, 0, meta};
+    ConfirmedRun suffix[] = {{a, 3, 17, 7}, {b, 20, 1, 9}};
+    check_df_suffixes(prompt_view, suffix, source, packed);
+    for (auto bad : {ConfirmedRun{a, 2, 18, 7}, ConfirmedRun{a, 3, 18, 7}, ConfirmedRun{z, 3, 17, 7}}) {
+      suffix[0] = bad;
+      invalid([&] { check_df_suffixes(prompt_view, suffix, source, packed); });
+    }
+  }
   const StepIn rows[] = {{0, 0, 5}, {0, 1, 6}, {0, 2, 7}, {0, 3, 8}, {1, 0, 9}, {1, 1, 10}};
   lists.step.nrows = 6;
   for (uint32_t i = 0; i < 6; i++) lists.step.rows[i] = {rows[i].slot, rows[i].pos, (uint32_t)rows[i].token, 0};

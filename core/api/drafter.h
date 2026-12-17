@@ -1,6 +1,7 @@
 // A target lends its bound drafter to the engine thread. Row metadata borrows no device address (ADR-0085).
 #pragma once
 
+#include <algorithm>
 #include <span>
 
 #include "api/model.h"
@@ -67,6 +68,13 @@ class Drafter {
   virtual DraftInputs inputs() const = 0;
   // Can ingest a final row before its successor is known and later propose from the sampled anchor alone.
   virtual bool proposes_from_history() const { return false; }
+  // Rows before the prompt end to ingest across chunks. Zero keeps only the final step-sized tail.
+  virtual uint32_t prompt_window() const { return 0; }
+  uint32_t prompt_suffix(uint32_t rows, uint32_t remaining) const {
+    const uint32_t window = prompt_window();
+    if (!window) return remaining ? 0 : std::min<uint32_t>(rows, STEP_MAX_RUN);
+    return remaining >= window ? 0 : std::min(rows, window - remaining);
+  }
   virtual uint32_t default_tokens() const = 0;
   virtual uint32_t max_tokens() const = 0;
   virtual double default_min_p() const { return 0.5; }

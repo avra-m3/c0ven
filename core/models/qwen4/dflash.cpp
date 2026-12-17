@@ -230,9 +230,7 @@ void Model::init_dflash() {
   dtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(ncards_ * STEP_MAX_ROWS * 4));
   // The exchanges' events, then one a card: its context pass is done (each list runs on a queue of its own).
   devents_ = std::make_unique<ze::EventPool>(*rt_, (2 * DF_LAYERS + 1) * ncards_);
-  const size_t pf = (size_t)PROMPT_MAX_RUNS * STEP_MAX_RUN * DF_FEAT * 2;
-  pfeat_ = static_cast<uint16_t *>(rt_->alloc_host(pf));
-  std::memset(pfeat_, 0, pf);
+  dfprompt_ = static_cast<PromptPlan *>(rt_->alloc_host((1 + PROMPT_MAX_RUNS) * sizeof(PromptPlan)));
   dffirst_.assign(opt_.slots, 0);
 }
 
@@ -351,14 +349,14 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     // The context: fc and its norm, then each layer's keys and values of it (the layers' inputs never see it).
     bf16mv(D.fc, E, DF_FEAT, D.feat, D.ctx);
     float *no_out = nullptr;
-    L.launch(df("df_norm"), {D.ctx, D.hnorm, pl, no_out, D.ctxb}, W, 1, 1, 256);
+    L.launch(df("df_norm"), {D.ctx, D.hnorm, nrows, no_out, D.ctxb}, W, 1, 1, 256);
     const float *no_q = nullptr;
     float *no_qout = nullptr;
     const uint32_t kvd = 2 * kd;
     for (uint32_t l = 0; l < DF_LAYERS; l++) {
       DfCard::Layer &Ly = D.layers[l];
       bf16mv(Ly.qkv + (size_t)qd * E, kvd, E, D.ctxb, D.qkv);  // k and v
-      L.launch(df("df_prep"), {no_q, D.qkv, D.qkv + kd, kvd, no_qout, Ly.qn, Ly.kn, zero, nkv, Ly.rk, Ly.rv, pl}, nkv,
+      L.launch(df("df_prep"), {no_q, D.qkv, D.qkv + kd, kvd, no_qout, Ly.qn, Ly.kn, zero, nkv, Ly.rk, Ly.rv, pl, nullptr}, nkv,
                W, 1, DF_D);
     }
     L.signal((*devents_)[2 * DF_LAYERS * C + c]);
@@ -400,18 +398,18 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     DfCard::Layer &Ly = D.layers[l];
     // Attention: the norm, the convolution before it, q k v, the queries and keys normed and turned, the block's
     // keys and values into the ring, attention over the ring, o; then the convolution after it.
-    L.launch(df("df_norm"), {D.h, Ly.in_norm, pl, D.x, D.xb}, W, 1, 1, 256);
+    L.launch(df("df_norm"), {D.h, Ly.in_norm, nrows, D.x, D.xb}, W, 1, 1, 256);
     bf16mv(Ly.akp, DF_KP, E, D.xb, D.dyn);
     L.launch(df("df_conv"), {D.x, D.dyn, Ly.abase, pl, D.xc, D.xcb}, E / 64, W, 1, 64);
     bf16mv(Ly.qkv, qkvd, E, D.xcb, D.qkv);
-    L.launch(df("df_prep"), {D.qkv, D.qkv + qd, D.qkv + qd + kd, qkvd, D.q, Ly.qn, Ly.kn, nq, nkv, Ly.rk, Ly.rv, pl},
+    L.launch(df("df_prep"), {D.qkv, D.qkv + qd, D.qkv + qd + kd, qkvd, D.q, Ly.qn, Ly.kn, nq, nkv, Ly.rk, Ly.rv, pl, nullptr},
              nq + nkv, W, 1, DF_D);
     L.launch(df("df_attn"), {D.q, Ly.rk, Ly.rv, nq, nkv, pl, D.part}, nq / DF_ATTN_HEADS, W, DF_SPLITS, DF_D);
     L.launch(df("df_merge"), {nq, pl, D.part, D.o, D.ob}, nq, W, 1, DF_D);
     bf16mv(Ly.o, E, qd, D.ob, partial(x, c), event());
     exchange(Ly.abase);
     // The MLP, between its own convolutions.
-    L.launch(df("df_norm"), {D.h, Ly.post_norm, pl, D.x, D.xb}, W, 1, 1, 256);
+    L.launch(df("df_norm"), {D.h, Ly.post_norm, nrows, D.x, D.xb}, W, 1, 1, 256);
     bf16mv(Ly.mkp, DF_KP, E, D.xb, D.dyn);
     L.launch(df("df_conv"), {D.x, D.dyn, Ly.mbase, pl, D.xc, D.xcb}, E / 64, W, 1, 64);
     bf16mv(Ly.gu, 2 * D.ff, E, D.xcb, D.gu);
@@ -456,16 +454,14 @@ DfCandidates Model::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blo
 
 DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                  std::span<const DfBlock> blocks) {
-  std::array<qwen_family::DfUpload, PROMPT_MAX_RUNS> uploads;
-  const uint32_t n = df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, uploads);
-  for (uint32_t i = 0; i < n; i++) {
-    const auto [src, dst, count] = uploads[i];
-    for (auto &card : cards_)
-      card->up->copy(card->df->feat + (size_t)dst * DF_FEAT, pfeat_ + (size_t)src * DF_FEAT,
-                     (size_t)count * DF_FEAT * 2);
+  if (view.source == RowSource::prompt) {
+    qwen_family::check_df_suffixes(view, runs, pplan_, dfprompt_);
+    dfcplan_->nrows = 0;  // prompt_list already wrote the ring
+    if (blocks.empty()) return {};
+  } else {
+    std::array<qwen_family::DfUpload, PROMPT_MAX_RUNS> uploads;
+    df_context_plan(*dfcplan_, view, runs, *plan_, nullptr, uploads);
   }
-  if (n)
-    for (auto &card : cards_) card->up->synchronize();
   return df_submit(blocks.data(), (uint32_t)blocks.size());
 }
 
@@ -534,28 +530,6 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
     }
   }
   return out;
-}
-
-void Model::df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) {
-  if (!df_on_) throw std::runtime_error("DFlash 2 is not loaded");
-  if (n == 0 || n > STEP_MAX_RUN) throw std::runtime_error("a prompt context takes 1 to STEP_MAX_RUN rows");
-  // The run that ends at row end: p_df_feat kept its last rows' features.
-  for (uint32_t r = 0; r < PROMPT_MAX_RUNS; r++) {
-    const PromptPlan &pp = pplan_[1 + r];
-    if (pp.n == 0 || pp.row0 + pp.n != end) continue;
-    // Only the run's rows in its last chunk have features: a shorter run gives fewer context rows.
-    const uint32_t m = std::min<uint32_t>(pp.n, STEP_MAX_RUN);
-    if (n > m) {
-      rows += n - m;
-      n = m;
-    }
-    const uint16_t *src = pfeat_ + ((size_t)r * STEP_MAX_RUN + m - n) * DF_FEAT;
-    for (auto &card : cards_) card->up->copy(card->df->feat, src, (size_t)n * DF_FEAT * 2);
-    for (auto &card : cards_) card->up->synchronize();
-    df_pass(rows, n, nullptr, 0);
-    return;
-  }
-  throw std::runtime_error("no prompt run ends at that row");
 }
 
 void Model::df_start(uint32_t slot, uint32_t first) {

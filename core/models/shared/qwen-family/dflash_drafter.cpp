@@ -5,6 +5,21 @@
 
 namespace engine::qwen_family {
 
+void check_df_suffixes(TargetRows view, std::span<const ConfirmedRun> runs, const PromptPlan *prompt,
+                       const PromptPlan *packed) {
+  for (const auto &run : runs) {
+    if (!prompt || !packed) throw std::invalid_argument("no DFlash prompt");
+    uint32_t j = 1;
+    while (j <= PROMPT_MAX_RUNS && (!packed[j].n || packed[j].slot != run.sequence.slot)) ++j;
+    if (j > PROMPT_MAX_RUNS) throw std::invalid_argument("no projected DFlash run");
+    const auto &p = prompt[j];
+    const uint32_t end = p.row0 + p.n;
+    if (run.row0 < end - packed[j].n || run.row0 >= end || run.n > end - run.row0 ||
+        view.rows[run.row0 - view.first].pos != p.pos0 + (run.row0 - p.row0))
+      throw std::invalid_argument("DFlash context outside projected suffix");
+  }
+}
+
 uint32_t df_context_plan(DraftPlan &plan, TargetRows view, std::span<const ConfirmedRun> runs,
                          const StepPlan &step, const PromptPlan *prompt,
                          std::array<DfUpload, PROMPT_MAX_RUNS> &uploads) {

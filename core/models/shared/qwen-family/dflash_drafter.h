@@ -7,6 +7,10 @@
 
 namespace engine::qwen_family {
 
+// Confirm only rows projected by the latest prompt pass. Both tables start with the total row count.
+void check_df_suffixes(TargetRows view, std::span<const ConfirmedRun> runs, const PromptPlan *prompt,
+                       const PromptPlan *packed);
+
 // Host indices into p_df_feat's [run][tail row] buffer and the packed context for this pass, in feature rows.
 struct DfUpload {
   uint32_t src, dst, n;
@@ -55,18 +59,20 @@ class DflashDrafter final : public Drafter {
  public:
   DflashDrafter(DflashPasses &passes, uint32_t slots, uint32_t max_ctx, uint32_t vocab,
                 std::span<const uint32_t> layers, DfFeature feature = DfFeature::layer_mean,
-                double default_min_p = 0.5)
+                double default_min_p = 0.5, uint32_t prompt_window = 0)
       : Drafter(slots, max_ctx, vocab),
         passes_(passes),
         layers_(layers),
         feature_(feature),
-        default_min_p_(default_min_p) {}
+        default_min_p_(default_min_p),
+        prompt_window_(prompt_window) {}
   DraftInputs inputs() const override {
     DraftInputs in{false, true, true};
     (feature_ == DfFeature::layer_mean ? in.layer_mean_bf16 : in.layer_attention_input_bf16) = layers_;
     return in;
   }
   bool proposes_from_history() const override { return true; }
+  uint32_t prompt_window() const override { return prompt_window_; }
   uint32_t default_tokens() const override { return STEP_MAX_RUN - 1; }
   uint32_t max_tokens() const override { return STEP_MAX_RUN - 1; }
   double default_min_p() const override { return default_min_p_; }
@@ -81,6 +87,7 @@ class DflashDrafter final : public Drafter {
   std::span<const uint32_t> layers_;
   DfFeature feature_;
   double default_min_p_;
+  uint32_t prompt_window_;
 };
 
 }  // namespace engine::qwen_family

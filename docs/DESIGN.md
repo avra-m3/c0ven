@@ -667,8 +667,10 @@ input of the block after each configured layer. Each decode step and prompt chun
 A pass first adds the last step's rows to each slot's context: their hidden states become each layer's keys and values, in a ring of the slot's last 2,112
 positions. Then each drafting slot's block, its token sampled last followed by mask tokens, attends to the ring and to
 itself, and the main model's head gives the candidates of each row after the block's first: one pass gives all of a
-slot's drafts. After a prompt the context is the prompt's last 8 rows (`core/models/qwen4exp/dflash.cpp`,
-[ADR-0050](adr/0050-dflash-2-drafts.md)).
+slot's drafts. Flash-Next starts from the last chunk's final 8 rows ([ADR-0050](adr/0050-dflash-2-drafts.md)).
+Qwen4 projects each chunk's part of the last 2,048 prompt rows into the ring, starting no earlier than a
+checkpoint restore. A piece read as decode steps supplies its own rows once. Writers in a chunk append one row
+each ([ADR-0102](adr/0102-qwen4-dflash-prompt-window.md)).
 
 The MTP layer is split across the cards as an attention layer is. A split prompt shares only the last
 `STEP_MAX_RUN` residual rows of each run between cards. MTP rejects a prompt row outside that tail before

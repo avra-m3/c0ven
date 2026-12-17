@@ -169,14 +169,17 @@ void Model::load_prompt(Card &card) {
   P.shg = f32(T * card.ff);
   P.shu = f32(T * card.ff);
   P.shh = u16(T * card.ff);
-  P.s = f32(T * shape_.embd);
+  // The shared expert runs after attention or DeltaNet releases region B.
+  P.s = df_on_ ? P.m : f32(T * shape_.embd);
   P.part = u16(T * shape_.embd);
   if (ncards_ == 1 || p2p_) {
     P.recv[0] = u16(T * shape_.embd);
     P.recv[1] = u16(T * shape_.embd);
   }
-  P.ub = u16(T * shape_.embd);
-  P.pv = f32(T * shape_.embd);
+  // PLE ends before the first possible feature (the input of layer 1). Its two buffers and the
+  // shared expert's former space hold the five BF16 features, one copy per card.
+  P.ub = u16(T * (df_on_ ? DF_FEAT : shape_.embd));
+  P.pv = df_on_ ? reinterpret_cast<float *>(P.ub + T * shape_.embd) : f32(T * shape_.embd);
   P.gates = f32(T * shape_.hc);
   uint64_t w16 = 0;
   for (auto &L : card.layers)
@@ -579,12 +582,11 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       }
     }
     hc_mix(Ly, 0, l >= 2, 2 * l);  // after layer 0 the PLE module stands between the combine and the norm
-    // Each run's last rows use the same mixed BF16 input as decode; only its owner writes a row.
+    // After the mix exchange both cards have every row.
     for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++) {
       if (l != dfc_.attention_inputs[k]) continue;
-      const uint32_t f0 = split || c == 0 ? r0 : 0, f1 = split || c == 0 ? r1 : 0;
-      L.launch(kernel(c, shape_.module("dflash"), "p_df_feat"), {P.xb, runs_p, k, f0, f1, pfeat_}, shape_.embd / DF_FEAT_TILE,
-               STEP_MAX_RUN, runs, 64);
+      L.launch(kernel(c, shape_.module("dflash"), "p_df_feat"), {P.xb, runs_p, k, dfprompt_ + 1, P.ub},
+               shape_.embd / DF_FEAT_TILE, std::min<uint32_t>(T, DF_WINDOW), runs, 64);
     }
     // Where this card's partial of exchange `which` also goes, and the event that says it is there.
     auto peer_part = [&](uint32_t which) -> uint16_t * {
@@ -786,6 +788,22 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   // Each run's last row's head, as in the decode step: run r's in row r.
   L.launch(q4("p_take_last"), {P.R, runs_p, card.R}, shape_.hc_dim() / 64, 1, runs, 64);
   record_head(L, card, head_plan_, runs);
+  if (df_on_) {
+    // One product over the packed suffixes. Region B and the mixed input are free after the last layer.
+    DfCard &D = *card.df;
+    const uint32_t E = DF_EMBD, kd = D.nkv * DF_D, qd = D.nq * DF_D;
+    const uint32_t rows = std::min<uint32_t>(T, runs * DF_WINDOW);
+    const uint32_t *count = &dfprompt_->n;
+    auto df = [&](const char *name) { return kernel(c, shape_.module("dflash"), name); };
+    gemm(true, D.fc, E, DF_FEAT, P.ub, DF_FEAT, P.m, E, false, 0, one, nullptr, 4, 2, nullptr, 4, count, rows);
+    L.launch(df("df_norm"), {P.m, D.hnorm, count, nullptr, P.xb}, rows, 1, 1, 256);
+    for (auto &ly : D.layers) {
+      gemm(true, ly.qkv + (size_t)qd * E, 2 * kd, E, P.xb, E, P.m, 2 * kd, false, 0, one, nullptr, 4, 1,
+           nullptr, 4, count, rows);
+      L.launch(df("df_prep"), {nullptr, P.m, P.m + kd, 2 * kd, nullptr, nullptr, ly.kn, zero, D.nkv,
+                               ly.rk, ly.rv, nullptr, dfprompt_}, D.nkv, rows, 1, DF_D);
+    }
+  }
   L.close();
   ze::List &ref = *list;
   P.lists[key] = std::move(list);
@@ -808,7 +826,9 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
     const PromptRun &q = runs[r];
     if (q.slot >= opt_.slots) throw std::runtime_error("slot out of range");
     if (q.n == 0 || q.n > tmax_) throw std::runtime_error("prompt chunk out of range");
-    if (q.pos0 + q.n > opt_.max_ctx) throw std::runtime_error("prompt past the context");
+    if (q.pos0 > opt_.max_ctx || q.n > opt_.max_ctx - q.pos0) throw std::runtime_error("prompt past the context");
+    if (df_on_ && q.draft_rows > std::min<uint32_t>(q.n, DF_WINDOW))
+      throw std::invalid_argument("DFlash suffix past the run or window");
     for (uint32_t k = 0; k < r; k++)
       if (runs[k].slot == q.slot) throw std::runtime_error("a prompt chunk takes one run a sequence");
     n += q.n;
@@ -845,6 +865,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
 
   ++plan_->step;
   pplan_[0] = {n, runs[0].pos0, runs[0].slot, 0};
+  if (df_on_) std::fill_n(dfprompt_, 1 + PROMPT_MAX_RUNS, PromptPlan{});
   prows_[0] = std::min(n, T / 2), prows_[1] = n - prows_[0];  // each card's rows when they split (prompt_list)
   head_plan_->nrows = nruns;
   head_plan_->nhead = nruns;
@@ -859,6 +880,10 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
     const PromptRun &q = runs[r];
     row0[r] = at;
     pplan_[1 + r] = {q.n, q.pos0, q.slot, at};
+    if (df_on_) {
+      dfprompt_[1 + r] = {q.draft_rows, q.pos0 + q.n - q.draft_rows, q.slot, dfprompt_->n};
+      dfprompt_->n += q.draft_rows;
+    }
     // The positions of the run's cells, from its first block's first cell (step.h).
     uint32_t *ppos = ppos_ + (size_t)r * ppos_run();
     const uint32_t base = q.pos0 / shape_.idx_block * shape_.idx_block;
