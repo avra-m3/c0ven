@@ -101,16 +101,4 @@ SHARED_ASSERT(KV_PAGE_CELLS == Q_IDX_BLOCK, "a page is one indexer block");  // 
 #endif
 #define KV_NO_PAGE 0xffffffffu
 
-// A cell's index in the pool, from the page holding it and its position in the sequence.
-SHARED_FN u64 kv_cell(u32 page, u32 pos) { return (u64)page * KV_PAGE_CELLS + pos % KV_PAGE_CELLS; }
-
-#ifdef __OPENCL_C_VERSION__
-// The page holding a slot's position: from the slot's row of the table (npp entries), or with no table the slot's own
-// run of npp pages.
-static inline uint kv_page(__global const uint *pt, uint npp, uint slot, uint pos) {
-  uint i = slot * npp + pos / KV_PAGE_CELLS;
-  return pt ? pt[i] : i;
-}
-#endif
-
 #endif

@@ -5,6 +5,7 @@
 // that follows a sequence takes one run's plan, its row t being the chunk's row0 + t. The recurrence (prompt_gdn.cl)
 // and attention (prompt_attn.cl) are modules of their own.
 #include "builtins.h"
+#include "attention_cells.h"
 #include "hc.h"
 #include "layout.h"
 #define GDN_K Q_GDN_D
@@ -519,8 +520,7 @@ __kernel void p_idx_merge(__global const uint *c0, __global const uint *c1, __gl
   uint nkv = pp->pos0 + t - pp->row0 + 1;
   __global uint *cells = cells_all + (ulong)t * Q_IDX_CELLS;
   if (nkv <= Q_IDX_CELLS) {
-    for (uint i = lid; i < nkv; i += TOPK_WG) cells[i] = i;
-    if (lid == 0) ncells[t] = nkv;
+    causal_cells(nkv, cells, ncells + t);
     return;
   }
   __global const uint *lists[2] = {c0 + (ulong)t * IDX_CAND, c1 ? c1 + (ulong)t * IDX_CAND : 0};

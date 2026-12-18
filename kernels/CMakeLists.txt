@@ -2,6 +2,7 @@
 
 engine_add_kernel_module(smoke SOURCE kernels/smoke.cl)
 engine_add_kernel_module(common SOURCE kernels/common.cl)
+engine_add_kernel_module(attention_bf16 SOURCE kernels/attention_bf16.cl OPTIONS -cl-intel-256-GRF-per-thread)
 engine_add_kernel_module(gdn_bf16 SOURCE kernels/gdn_bf16.cl OPTIONS -cl-intel-256-GRF-per-thread)
 engine_add_kernel_module(gemm_f16 SOURCE kernels/gemm.cl OPTIONS -cl-intel-256-GRF-per-thread)
 engine_add_kernel_module(gemm_bf16 SOURCE kernels/gemm.cl OPTIONS -DBF16 -cl-intel-256-GRF-per-thread)

@@ -45,7 +45,9 @@ def _capture(
     weights: Weights,
     pattern: str,
     tensors: dict[str, torch.Tensor],
+    *,
     gdp_cache: bool,
+    mqa_cache: bool,
 ) -> None:
     def stream(module: torch.nn.Module, name: str) -> None:
         def load(m: torch.nn.Module, args: tuple) -> None:
@@ -72,6 +74,13 @@ def _capture(
             record(m, args, cache.get_conv_state(m.layer_idx, state_idx=0), key=f"gdp.{i}.conv")
             record(m, args, state, key=f"gdp.{i}.state")
 
+        def mqa(m: torch.nn.Module, args: tuple, kwargs: dict, output: tuple) -> None:
+            # The cache holds one KV head before eager attention repeats it for the query heads.
+            slot = kwargs["cache"].layers[m.layer_idx]
+            record(m, args, kwargs["hidden_states"], key=f"mqa.{i}.input")
+            record(m, args, slot.keys, key=f"mqa.{i}.key")
+            record(m, args, slot.values, key=f"mqa.{i}.value")
+
         def router(m: torch.nn.Module, args: tuple, output: tuple[torch.Tensor, ...]) -> None:
             logits, scores, ids = output
             tensors[f"router.{i + 1}.ids"] = ids.contiguous()
@@ -93,6 +102,12 @@ def _capture(
         )
         if pattern[i] == "*":
             layer.self_attn.indexer.register_forward_hook(lambda m, a, y: record(m, a, y, key=f"index.{i}"))
+            if mqa_cache:
+                layer.self_attn.register_forward_hook(mqa, with_kwargs=True)
+                layer.self_attn.q_proj.register_forward_hook(lambda m, a, y: record(m, a, y, key=f"mqa.{i}.query"))
+                layer.self_attn.o_proj.register_forward_pre_hook(
+                    lambda m, a: record(m, a, a[0], key=f"mqa.{i}.context")
+                )
         elif gdp_cache:
             layer.self_attn.register_forward_hook(gdp, with_kwargs=True)
             layer.self_attn.in_proj_qkv.register_forward_hook(lambda m, a, y: record(m, a, y, key=f"gdp.{i}.projected"))
@@ -109,7 +124,7 @@ def _capture(
 
 
 @torch.inference_mode()
-def _run(out: Path, start: float, gdp_cache: bool) -> dict[str, object]:
+def _run(out: Path, start: float, gdp_cache: bool, mqa_cache: bool) -> dict[str, object]:
     source = Path(transformers.__file__).parent
     hf = source / "models/mistral5_nemochonk"
     hashes = {
@@ -129,13 +144,15 @@ def _run(out: Path, start: float, gdp_cache: bool) -> dict[str, object]:
     with torch.device("meta"):
         model = Mistral5NemochonkForCausalLM(weights.config).eval()
     tensors = {}
-    _capture(model, weights, pattern, tensors, gdp_cache)
+    _capture(model, weights, pattern, tensors, gdp_cache=gdp_cache, mqa_cache=mqa_cache)
+    length = 0
     cache = None
     greedy = []
     files = {}
     for step in range(8):
         tensors.clear()
         tensors["input_ids"] = ids
+        length += ids.numel()
         output = model(input_ids=ids, use_cache=True, cache=cache)
         cache = output.cache
         if cache is None:
@@ -144,6 +161,11 @@ def _run(out: Path, start: float, gdp_cache: bool) -> dict[str, object]:
         for i, symbol in enumerate(pattern):
             if tensors[f"residual.{i}"].shape != (1, ids.numel(), 3, 3072):
                 raise ValueError(f"bad residual {i}")
+            if symbol == "*" and mqa_cache:
+                for name in ("key", "value"):
+                    kv = tensors[f"mqa.{i}.{name}"]
+                    if kv.shape != (1, 1, length, 256) or kv.dtype != torch.bfloat16:
+                        raise ValueError(f"bad MQA {name} at {i}")
             if symbol == "E":
                 picks = tensors[f"router.{i}.ids"]
                 scores = tensors[f"router.{i}.weights"]
@@ -188,6 +210,11 @@ def _run(out: Path, start: float, gdp_cache: bool) -> dict[str, object]:
             " gdp.M: normalized input, projected QKV, gated out_proj input, post-step conv and state."
             if gdp_cache
             else ""
+        )
+        + (
+            " mqa.*: normalized input, q_proj query, o_proj input context, post-step single-head key and value."
+            if mqa_cache
+            else ""
         ),
     )
 
@@ -197,6 +224,7 @@ def _main() -> None:
     parser.add_argument("--mem-floor", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--gdp-cache", action="store_true", help="save GDP activations and post-step cache")
+    parser.add_argument("--mqa-cache", action="store_true", help="save MQA activations and post-step cache")
     args = parser.parse_args()
     floor = args.mem_floor << 30
     low = _memory()
@@ -218,7 +246,7 @@ def _main() -> None:
     watcher = threading.Thread(target=guard, daemon=True)
     watcher.start()
     try:
-        manifest = _run(args.output, start, args.gdp_cache)
+        manifest = _run(args.output, start, args.gdp_cache, args.mqa_cache)
     finally:
         stop.set()
         watcher.join()

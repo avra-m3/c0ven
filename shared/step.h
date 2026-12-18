@@ -92,4 +92,16 @@ SHARED_ASSERT(sizeof(StepPlan) == 16 + 16 * STEP_MAX_ROWS, "StepPlan layout");
 // (include/engine_api.h, docs/DESIGN.md section 4).
 #define KV_PAGE_CELLS 4
 
+// A cell's index in the pool, from the page holding it and its position in the sequence.
+SHARED_FN u64 kv_cell(u32 page, u32 pos) { return (u64)page * KV_PAGE_CELLS + pos % KV_PAGE_CELLS; }
+
+#ifdef __OPENCL_C_VERSION__
+// The page holding a slot's position: from the slot's row of the table (npp entries), or with no table the slot's own
+// run of npp pages.
+static inline uint kv_page(__global const uint *pt, uint npp, uint slot, uint pos) {
+  uint i = slot * npp + pos / KV_PAGE_CELLS;
+  return pt ? pt[i] : i;
+}
+#endif
+
 #endif
