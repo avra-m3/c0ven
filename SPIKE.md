@@ -15,8 +15,9 @@ unlocked pages that could swap out. The host was actively swapping.
 
 The [exchange measurements and long trace](#two-card-decode-decision)
 support trying the physical split. The planning estimate is 36.05 decode
-tokens/s at 8,192 prompt tokens. The [two-card forward check](#two-card-forward-check)
-fails the numerical gate. Serving still admits one card.
+tokens/s at 8,192 prompt tokens. Serving admits one or two cards through
+the normal planner. The [same-input mixer checks](#same-input-mixer-checks)
+find no split-only failures. Served split throughput is unmeasured.
 
 This spike reads the original preview safetensors at revision
 `734979ee6f2e51b194a223139ce58b00f7a6dde2`. This is the agreed exception to
@@ -153,8 +154,7 @@ with GPU work and reuses one staged expert across many rows.
 ## Physical split design (proposed)
 
 Keep one engine, scheduler and slot table. Split every layer across both
-cards ([ADR-0023](docs/adr/0023-two-cards-tensor-split.md)). Keep the
-one-card admission guard until the checks below pass.
+cards ([ADR-0023](docs/adr/0023-two-cards-tensor-split.md)).
 
 ### Shared implementation and ownership
 
@@ -250,8 +250,9 @@ shared code. Measure natural placement separately.
 
 ## Two-card forward check
 
-`NANO_SPLIT_CHECK=1` enables a native test with two visible cards and a
-split manifest after the 28 placement rows. Both lists submit before either
+With two visible cards the planner appends a `card_slice` manifest
+after the 28 placement rows. The pool has equal numbers of even and odd
+pages. Both lists submit before either
 host wait. A mixer chains its tiles, including the sparse candidate exchange
 and output reduction. The host synchronizes at mixer and MoE boundaries.
 The [exchange benchmark](#two-card-decode-decision) chains more work between
@@ -342,6 +343,78 @@ binding errors or Qwen wakes. Swap counters are system-wide page deltas
 | Short live | 5922/0 | 3402/0 | 903/0 | 6661/0 |
 | Long live | 7098/0 | 4008/0 | 1524/0 | 1763/0 |
 | Slot isolation | — | 7966/0 | — | — |
+
+### Same-input mixer checks
+
+`checks-7c3c/` uses the live routes and matched placement above. The
+short prompt has 27 tokens and seven decode steps. The long prompt has
+2,338 tokens and two decode steps. The instrumented D129 run reproduces
+all seven original trace files for each length. The split records its
+own output before loading the corresponding D129 residual on both cards
+for the next entry. This also supplies the pre-mixer shortcut to MoE.
+The caches start empty and advance on each card.
+
+All 72 normalized inputs, the shortcut inputs, embedding output, latent
+down projections and head inputs match byte for byte. So do the GDP
+states, route IDs and weights, index scores and full logits. All 4,760
+short and 21,569,536 long active cell IDs match. The long cell files
+differ in unused positions beyond the row counts. A stable sort of the
+scores reproduces all 2,336 sparse selections (`cells.log`).
+
+`342c-check.py` runs HF and independent FP64 on the captured BF16
+inputs. Each step checks the embedding, 72 block outputs before the
+residual write, 32 GDP states, the shared FFN, down projection and
+routed sum at each of 28 MoEs, and the full head. The split runs
+1,572 decode ranks on GPU and 661 arena and 287 disk misses on CPU.
+All prompt ranks run on GPU. Of 138,291 unequal MoE output elements,
+4,868 differ only in the shared branch with identical routed sums.
+Every other change is on a row with a changed routed sum (`moe.log`).
+
+Both configurations pass the same 2,029 of 2,090 checks with each FP64
+error at most 1.5 times HF's, without a floor. They miss the same 61.
+With the L2 floor both pass 2,050. With the strict HF alternative both
+pass all 2,090 (`summary.log`, `short-checks.tsv`, `long-checks.tsv`).
+
+The largest split versus D129 relative L2 is 0.001143 at short step 3,
+MoE 26. The two errors against FP64 are 0.006287 and 0.006271. The
+largest peak/RMS is 0.106424 at long prompt GDP 29. Its peak is one
+BF16 step, −15.0625 versus −15.125. The state is identical. Both
+peak errors against FP64 are 0.389729. These differences are consistent
+with splitting FP32 sums before BF16 rounding (`rounding.log`).
+
+The accumulated residual and state failures above remain diagnostics.
+The same-input check tests the split. A trajectory compares different
+inputs as soon as the preceding residuals diverge.
+
+The four captures use `ENGINE_UNLOCKED_ARENA=1`, a 5 GiB host floor
+and 13 GiB fully locked in 1 GiB HugeTLB pages. System swap in/out
+in pages is 7948/0 and 681/0 for short one and two cards, 1592/0
+and 6759/115379 for long. Loki shows no copy-engine or binding error.
+
+### Two-card admission
+
+`checks-7c3c/planner.py` calls `open_config` without a split flag.
+For the four fixed trajectories it limits the device budget to
+14,410,336,958 bytes per card to match the control tiers. The placement
+files, tokens, full logits and greedy IDs match the guarded two-card
+runs byte for byte. All 44 HF logit checks pass with the archived
+one-card controls (`regress.log`, `logits.log`).
+
+With both cards' full budgets and two slots the planner places 10,551
+experts on GPU and 3,785 in the arena. Checkpoint restore, page reuse,
+slot isolation, logits and all nine peer-state comparisons pass.
+`342c-commands.txt` lists the commands. `review.log` covers the runs
+and 30 seconds on either side. No copy-engine or binding errors or
+Qwen wakes appear. All arenas use locked 1 GiB HugeTLB pages with
+`ENGINE_UNLOCKED_ARENA=1` and a 5 GiB host floor.
+
+| Two-card run | Arena GiB | pswpin / pswpout |
+|---|---:|---:|
+| Short forced | 13 | 1673 / 0 |
+| Short live | 13 | 362 / 0 |
+| Long forced | 13 | 2790 / 69080 |
+| Long live | 13 | 3814 / 2028 |
+| Two slots | 12 | 20372 / 721 |
 
 ### One-card controls for the split
 
@@ -458,6 +531,15 @@ copy-engine reset at the second. Neither check found another client,
 Chromium VRAM use or a Qwen wake. Both devices returned to their
 idle usage. The completed controls record client details during up
 to ten extra probes of a D128 increase.
+
+Both interrupted D129 runs with copy-engine errors use `27abab3` on
+one card (`checks-7c3b/342b-run.py`). That build has no split buffers,
+peer mappings or paired event pools. The errors coincide with forced
+container stops. Their cause within the one-card stack is unknown.
+On normal split exits `Pair::run` waits on both lists. Prompt staging
+waits for both transfer lists before releasing source data and for both
+compute lists before returning. The lists are destroyed before their
+event pools, and the runtime outlives the allocations.
 
 ## Two-card load check
 
@@ -653,7 +735,7 @@ or binding failures for any run with 30 seconds on either side.
 The original Nano 95B-A7B checkpoint generates text through the same CLI,
 frontend, scheduler, native engine and OpenAI stream used by the
 [serving check](#serving-text-on-one-card). All 72 schedule entries run.
-There is no GGUF conversion or full expert expansion. Serving uses one B60.
+There is no GGUF conversion or full expert expansion. Serving uses one or two B60s.
 The [native load check](#two-card-load-check) and
 [forward check](#two-card-forward-check) also run on two.
 
@@ -1342,7 +1424,7 @@ server is launched.
 
 ## Forward execution
 
-`engine_admit` and `engine_submit` run the text schedule on one card. The 32 GDP
+`engine_admit` and `engine_submit` run the text schedule on one or two cards. The 32 GDP
 mixers retain convolution and recurrent state. Eight attention mixers share the
 engine page table across their separate key, value and index caches. Mixer scratch
 holds 64 rows. Each of the 72 entries writes back to the three-stream residual.

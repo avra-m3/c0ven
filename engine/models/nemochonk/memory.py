@@ -16,23 +16,28 @@ _WORKING = 1_600_663_296  # Estimate: use the existing engine's working set as a
 def memory_plan(memory: ModelMemory, options: PlanOptions) -> MemoryPlan:
     """Plan Nano's device KV pool and per-slot GDP. Raise PlanError for invalid sizes or a short budget."""
     options = replace(options, draft=False)
-    if not options.kv_tokens and not options.cached_prefix_pages and options.context % PAGE_CELLS == 0:
+    if not options.kv_tokens and not options.cached_prefix_pages and options.context % (PAGE_CELLS * memory.cards) == 0:
         return plan(memory, options)
 
     # The shared planner multiplies KV by slots. Charge the physical pool once with the
     # fixed buffers during placement, then report it alongside the slots' GDP reserve.
     if options.kv_tokens < 0 or options.cached_prefix_pages < 0:
         raise PlanError("negative Nano KV pool size")
-    pages = (
-        -(-options.kv_tokens // PAGE_CELLS)
-        if options.kv_tokens
-        else options.slots * -(-options.context // PAGE_CELLS) + options.cached_prefix_pages
-    )
+    # Every slot starts on class zero. PagePool requires equal capacity in each class.
+    group = PAGE_CELLS * memory.cards
+    if options.kv_tokens:
+        if options.kv_tokens < options.context:
+            raise PlanError("Nano KV pool is smaller than one context")
+        pages = -(-options.kv_tokens // group) * memory.cards
+    else:
+        per_slot = -(-options.context // group)
+        prefix = -(-options.cached_prefix_pages // memory.cards)
+        pages = (options.slots * per_slot + prefix) * memory.cards
     pool = pages * PAGE_CELLS * (memory.kv_cell_per_card + memory.indexer_cell_per_card)
     working = memory.working_per_card if options.working_per_card is None else options.working_per_card
     mp = plan(
         replace(memory, kv_cell_per_card=0, indexer_cell_per_card=0),
-        replace(options, working_per_card=working + pool),
+        replace(options, working_per_card=working + pool, kv_tokens=pages * PAGE_CELLS, cached_prefix_pages=0),
     )
     return replace(mp, options=options, working_per_card=working, reserve_per_card=mp.reserve_per_card + pool)
 
