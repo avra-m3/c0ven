@@ -3,6 +3,7 @@
 engine_add_kernel_module(smoke SOURCE kernels/smoke.cl)
 engine_add_kernel_module(xmx_tiles_test SOURCE kernels/xmx_tiles_test.cl)
 engine_add_kernel_module(common SOURCE kernels/common.cl)
+engine_add_kernel_module(gdn_bf16 SOURCE kernels/gdn_bf16.cl OPTIONS -cl-intel-256-GRF-per-thread)
 # The same for the decode steps of up to 8 rows (STEP_NARROW_ROWS, shared/step.h).
 engine_add_kernel_module(common_r8 SOURCE kernels/common.cl OPTIONS -DSTEP_ROWS=8)
 engine_add_kernel_module(gemm_f16 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl

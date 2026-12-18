@@ -1,0 +1,33 @@
+// Single sequence GDP. Each mixer owns its history and state; projections share scratch.
+#pragma once
+
+#include "models/nemochonk/residency.h"
+#include "step.h"
+#include "ze/library.h"
+
+namespace engine::nemochonk {
+
+struct GDP {
+  static constexpr uint32_t heads = 24, updates = 3, key = 128, value = 64;
+  static constexpr uint32_t E = 3072, Q = heads * key, V = heads * value, C = Q + updates * (Q + V);
+  static constexpr uint32_t state_size = V * key;
+  ze::Library &lib;
+  const Residency &weights;
+  uint32_t card;
+
+  struct Cache {
+    uint16_t *history;  // [3,C], oldest first
+    float *state;       // [heads,value,key]
+  };
+  struct Scratch {
+    float *m, *z, *a, *b, *u, *gb, *raw, *out;
+    uint16_t *projected, *gated;
+  };
+
+  // Input, gated and output have capacity rounded up to eight rows. counts holds the number
+  // of valid rows in each tile. The prompt plan and counts must live through command completion.
+  void record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
+              const uint16_t *input, Cache cache, Scratch s, uint16_t *output) const;
+};
+
+}  // namespace engine::nemochonk

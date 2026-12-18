@@ -28,9 +28,10 @@ bool matches(const SafetensorsSource &source) {
   return includes(source.params, {
       {"dim", 3072}, {"n_layers", 72}, {"hybrid_layer_pattern", kPattern}, {"hidden_dim", 12288},
       {"vocab_size", 262144}, {"n_heads", 16}, {"n_kv_heads", 1}, {"head_dim", 256},
-      {"ffn_type", "squared_relu"}, {"dsa", {{"n_heads", 4}, {"head_dim", 128}}},
+      {"ffn_type", "squared_relu"}, {"norm_eps", 1e-5}, {"dsa", {{"n_heads", 4}, {"head_dim", 128}}},
       {"gdp", {{"n_qk_heads", 24}, {"n_v_heads", 24}, {"qk_head_dim", 128}, {"v_head_dim", 64},
-               {"num_householder", 3}, {"conv_kernel_size", 4}}},
+               {"num_householder", 3}, {"conv_kernel_size", 4}, {"output_gate", "mamba2"},
+               {"decay", {{"activation", "softplus"}, {"lower_bound", nullptr}}}}},
       {"residual", {{"wide_residual", {{"num_residuals", 3}}}}},
       {"moe", {{"num_experts", 512}, {"num_experts_per_tok", 10}, {"expert_hidden_dim", 4096},
                {"expert_latent_dim", 768}, {"num_shared_experts", 1}, {"shortcut_moe_pos1", true},
