@@ -343,6 +343,122 @@ binding errors or Qwen wakes. Swap counters are system-wide page deltas
 | Long live | 7098/0 | 4008/0 | 1524/0 | 1763/0 |
 | Slot isolation | — | 7966/0 | — | — |
 
+### One-card controls for the split
+
+The [held-out requests](#one-b60-with-freed-host-memory) on D129 give
+identical IDs on `27abab3` and `c26f9de`: 2,313 of 2,313. Both match
+all nine archived text hash prefixes and the full per-expert counts.
+`checks-7c3b/held.log` compares the raw IDs captured at `Tokens.encode`
+in the two runs. The earlier archive has no ID stream. Both runs use
+the same routing plan hash, 23 GiB arena and expert placement as
+`checks-7b`. The client reads the archived request bodies directly.
+
+On D129, `27abab3` with the trace hooks in
+`checks-7c3b-handover/342-7c3b-hooks.patch` reproduces the one-card
+`925921b` traces byte for byte. This covers both lengths and both
+routing modes. The 40 file comparisons include placement, inputs,
+residuals, states, routes, cells, scores, logits and greedy IDs
+(`checks-7c3b/{short,long}-checks.log`). Each run uses the same
+13 GiB arena as the [two-card check](#two-card-forward-check).
+The four parity checks still exit 1 with the older one-card traces.
+The one-card failures predate the shared kernel changes.
+
+`checks-7c3b/parity.tsv` joins the 2,288 checks by case, routing,
+step, schedule entry and output. It gives HF and both native errors
+against FP64, their ratios and each decision. The L2 floor does not
+apply to peak/RMS. At the [dense example](#two-card-forward-check)
+both devices have L2 0.003738 and peak/RMS 0.111948 against FP64;
+HF has 0.003705 and 0.040044. Keeping W1 in FP32 still gives 2.796
+times the HF peak error **after** the activation, W2 and residual write.
+
+| Output | Checks | D129 HF / fallback / fail | Split HF / fallback / fail | Both fail |
+|---|---:|---:|---:|---:|
+| Residual | 1,584 | 46 / 1,320 / 218 | 46 / 1,318 / 220 | 86 |
+| GDP state | 704 | 30 / 618 / 56 | 29 / 625 / 50 | 16 |
+
+The 102 shared failures leave 172 unique to D129 and 168 unique to
+the split. These comparisons measure accumulated trajectories. They
+do not isolate the local arithmetic of a mixer on identical inputs.
+The [earlier long comparison](#accumulated-error-against-fp64)
+covers only the live prompt residuals.
+
+### Sparse selection on the fixed trajectories
+
+`checks-7c3b/342b-ranking.py` sorts each causal prefix of the archived
+FP32 scores, with lower logical positions first for ties. All 9,344
+sparse selections match the device, including the two-card merge.
+HF uses `topk` on its own scores. On each long run 175 HF queries tie
+at the boundary. All 175 HF sets differ from a stable sort of HF scores.
+The scoring inputs are BF16. The dot products and weighted sums are FP32.
+
+The HF test checks **every changed cell** against the HF cutoff. The
+boundary gap is a different quantity: HF score at rank 2,048 minus HF
+score at rank 2,049, in BF16 ULPs at the first score. The last three
+columns partition the failing queries by that gap (`cut.log`).
+
+| Long run | Same set | Changes all within one ULP | Failed, tie | Failed, gap (0,1] | Failed, gap >1 |
+|---|---:|---:|---:|---:|---:|
+| Forced D129 | 438 | 543 | 123 | 952 | 280 |
+| Forced pair | 439 | 517 | 129 | 968 | 283 |
+| Live D129 | 270 | 230 | 162 | 1,336 | 338 |
+| Live pair | 270 | 215 | 160 | 1,348 | 343 |
+
+`cutoff.tsv` pairs the highest HF score lost with the lowest HF score
+added for each failed query. Recomputing the scores in FP64 from saved
+HF queries, keys and weights preserves the HF order in all 1,244 wide
+cases. Passing the two preceding residuals through the same CPU indexer
+with BF16 tensor boundaries and FP64 scoring reverses 1,228 of these
+pairs and gives 15 exact zero ties. Upstream drift can thus move cells
+well beyond the original boundary. A narrow boundary alone does not
+explain all the changes.
+
+For example, on the live pair at entry 5, row 2,304, HF scores positions
+686 and 284 at −0.218449 and −0.238681. Native scores are −0.240081
+and −0.223819. The replay from native residuals gives −0.240081 and
+−0.223820. On the forced pair at entry 39, row 2,310, positions 942
+and 506 go from 0.004654 and zero to zero and 0.017213. The HF gap
+is 140.60 ULPs. On D129 alone, positions 1,486 and 147 at the same
+row go from 0.007466 and zero to two zeroes. The lower position wins.
+
+The remaining wide pair is at entry 12, row 2,213, forced split.
+HF scores positions 1,592 and 2,146 at −1.524925 and −1.579076.
+The CPU replay from native residuals narrows the difference to 0.001493
+but keeps the order. `replay.log` uses the captured device indexer
+operands. With the device's normalized input, FP64 query projection
+gives scores −1.545951 and −1.546053. Rounding that query to BF16
+matches all 512 device elements and reverses the order to −1.543655
+and −1.543086. FP64 scoring on captured operands confirms the device
+order for all 283 wide forced split pairs. The extra copies leave all
+seven output traces byte-identical. The HF cutoff failures count
+trajectory differences even when both selectors rank correctly.
+
+### Control run records
+
+`checks-7c3b/342b-commands.txt` lists the commands. `review.log` gives
+the arena lines, system-wide swap deltas and Loki queries. All runs
+set `ENGINE_UNLOCKED_ARENA=1` and a 5 GiB floor. All allocated arenas
+are fully locked in 1 GiB HugeTLB pages. The completed runs have no
+copy-engine reset, binding error or Qwen wake in the query windows.
+The CPU replay overlaps some native checks.
+
+| Run | Arena GiB | pswpin / pswpout |
+|---|---:|---:|
+| Served `27abab3` | 23 | 59145 / 0 |
+| Served `c26f9de` | 23 | 9969 / 0 |
+| Short forced / live, `27abab3` | 13 | 188 / 0 and 245 / 0 |
+| Long forced / live, `27abab3` | 13 | 1904 / 4682 and 3041 / 44293 |
+| Long forced split with index operands | 13 | 2397 / 60085 |
+
+Three earlier served attempts are excluded. `base-http` stopped one
+host expert short of the plan (23 GiB, 390 / 0). The D128 usage guard
+stopped `base-ok` during the second request (23 GiB, 440 / 0) and
+`base-held` before arena allocation (5561 / 0). Loki shows a D129
+copy-engine memory CAT error at the first of these two stops and a
+copy-engine reset at the second. Neither check found another client,
+Chromium VRAM use or a Qwen wake. Both devices returned to their
+idle usage. The completed controls record client details during up
+to ten extra probes of a D128 increase.
+
 ## Two-card load check
 
 [`check_nemochonk_split.py`](tools/check_nemochonk_split.py) uses
