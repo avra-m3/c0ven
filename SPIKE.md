@@ -15,7 +15,8 @@ unlocked pages that could swap out. The host was actively swapping.
 
 The [exchange measurements and long trace](#two-card-decode-decision)
 support trying the physical split. The planning estimate is 36.05 decode
-tokens/s at 8,192 prompt tokens. Two-card inference is unmeasured.
+tokens/s at 8,192 prompt tokens. The [two-card forward check](#two-card-forward-check)
+fails the numerical gate. Serving still admits one card.
 
 This spike reads the original preview safetensors at revision
 `734979ee6f2e51b194a223139ce58b00f7a6dde2`. This is the agreed exception to
@@ -247,6 +248,101 @@ shared code. Measure natural placement separately.
    Include the short Q8 prompt and streamed-cache cases. The smaller Qwen4
    checkpoint needs a newer model implementation than the spike base.
 
+## Two-card forward check
+
+`NANO_SPLIT_CHECK=1` enables a native test with two visible cards and a
+split manifest after the 28 placement rows. Both lists submit before either
+host wait. A mixer chains its tiles, including the sparse candidate exchange
+and output reduction. The host synchronizes at mixer and MoE boundaries.
+The [exchange benchmark](#two-card-decode-decision) chains more work between
+host waits. Its estimate is not a measurement of this forward pass.
+
+Each rank owns 12 GDP heads and eight query heads. Both keep the single
+KV head. The physical page parity selects the index-key owner. Each rank
+returns up to 2,048 candidates in logical order. Merging by position before
+the final selection keeps the tie break independent of card order.
+The ranks add FP32 partials in card order before BF16 rounding. A prompt
+miss stages both halves from one whole expert. A decode miss runs once
+on the shared CPU workers. Both ranks read that result at the missed route
+position, without adding it twice.
+
+The shared planner uses the measured 25,669,140,480 bytes per B60,
+current available host memory, a 16 GiB host cap and a 5 GiB floor. At
+context 4,096 and one slot the one-card profile places 3,857 experts
+on GPU, 4,088 in the arena and 6,391 on disk. The paired run uses the
+same layer counts and all 512 priority counts per layer. Packed GPU bytes
+are 12,891,389,952 on D129 alone and 6,445,694,976 on each card together.
+The 13,663,469,568 host bytes occupy 13 locked 1 GiB HugeTLB pieces with
+`ENGINE_UNLOCKED_ARENA=1`. Disk payload is 21,360,869,376 bytes.
+
+[`check_nemochonk_parity.py`](tools/check_nemochonk_parity.py) uses fixed
+27+7 and 2,338+2 token inputs. Forced runs use the saved HF IDs and weights.
+In live runs each trajectory selects its own routes. Each step checks
+72 residuals, 32 GDP states, eight sets of causal selections and the
+262,144 logits for the next token. The [FP64 rule](#what-the-correctness-checks-establish)
+applies independently to each device configuration. The checker reports
+the device's own score cutoff separately and retains the HF cutoff test
+even when the preceding residuals already differ.
+
+All four checker invocations exit 1. Each cell below gives failures
+on D129 alone / both cards. The short run has 576 residual and 256 state
+checks per configuration. The long run has 216 and 96. The last column
+counts queries with a selection difference outside one BF16 ULP of the
+HF cutoff. All 2,336 sparse queries per long run respect the ranking
+of the device's own scores. The HF test also reflects upstream drift.
+
+| Input and routes | Residual | GDP state | HF cutoff |
+|---|---:|---:|---:|
+| Short forced | 50 / 76 | 18 / 20 | 0 / 0 |
+| Long forced | 9 / 25 | 7 / 14 | 1,355 / 1,380 |
+| Short live | 100 / 103 | 15 / 10 | 0 / 0 |
+| Long live | 59 / 16 | 16 / 6 | 1,836 / 1,851 |
+
+All forced failures on residuals and states exceed the FP64 peak limit
+alone. Live failures include relative L2. Across both live inputs,
+19,572 of 66,472 expert sets differ from HF on D129, 19,983 on the pair,
+and 19,747 between the two runs. The forced IDs and weights match HF
+bit for bit. All 44 full-logit checks pass, including top token. Maximum
+KL(HF‖device) is 0.000866843 on D129 and 0.000339601 on the pair.
+`checks-7c3/342-7c3-*-check.log` holds per-step errors and route counts.
+The archive includes the GPU traces and hashes for the independent FP64
+files. `342-7c3-commands.log` gives the commands to regenerate them.
+
+In forced short decode step 7 the first GDP residual matches HF exactly
+on both configurations. The next dense residual fails on both. HF rounds
+W1 to BF16 before activation. Native keeps FP32 through activation.
+Channel 6,728 gives 192 versus 193 after BF16 rounding. The W2 result at
+channel 47 rounds to −115 versus −115.5, and residual `[2,47]` to −8.375
+versus −8.4375. The independent FP64 trajectory gives −8.3810554.
+`342-7c3-dense-final.log` isolates this difference. It does not account
+for all failures.
+
+[`nemochonk_slots`](core/tests/nemochonk_slots.cpp) restores a 2,051-token
+prefix, recycles a dirty page and copies partial pages of both parities.
+The two continuations run separately, then together in opposite prompt
+and decode orders. Checkpoint bytes, full logits and returned candidates
+match. All nine peer-state comparisons pass on the two-card model.
+
+The eight forward replays also read the actual cell counts on each card
+and compare peer route IDs and weight bits. Each replay reproduces its
+own placement, residuals, logits, greedy IDs, routes, GDP states, selected
+cells and raw scores byte for byte (`342-7c3-audit.log`).
+
+All 17 GPU runs use `ENGINE_UNLOCKED_ARENA=1`. Native accounting reports
+13,958,643,712 locked HugeTLB bytes in 1 GiB pages and zero ordinary,
+THP or 2 MiB HugeTLB bytes in each arena. Minimum available host memory
+is 29,897,740 KiB. `342-7c3-review.log` shows no copy-engine resets,
+binding errors or Qwen wakes. Swap counters are system-wide page deltas
+(`pswpin/pswpout`); the CPU reference runs concurrently.
+
+| Input and routes | D129 | Two cards | D129 replay | Two-card replay |
+|---|---:|---:|---:|---:|
+| Short forced | 815/1 | 862/19098 | 1635/0 | 1128/0 |
+| Long forced | 4821/128372 | 2478/0 | 1682/0 | 2325/0 |
+| Short live | 5922/0 | 3402/0 | 903/0 | 6661/0 |
+| Long live | 7098/0 | 4008/0 | 1524/0 | 1763/0 |
+| Slot isolation | — | 7966/0 | — | — |
+
 ## Two-card load check
 
 [`check_nemochonk_split.py`](tools/check_nemochonk_split.py) uses
@@ -441,9 +537,9 @@ or binding failures for any run with 30 seconds on either side.
 The original Nano 95B-A7B checkpoint generates text through the same CLI,
 frontend, scheduler, native engine and OpenAI stream used by the
 [serving check](#serving-text-on-one-card). All 72 schedule entries run.
-There is no GGUF conversion or full expert expansion. The model runs on
-one B60. The [native load check](#two-card-load-check) uses both cards.
-The forward still requires one.
+There is no GGUF conversion or full expert expansion. Serving uses one B60.
+The [native load check](#two-card-load-check) and
+[forward check](#two-card-forward-check) also run on two.
 
 | Source | Use in the spike |
 |---|---|
