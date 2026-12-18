@@ -55,7 +55,7 @@ Weights load_weights(const SafetensorsSource &source) {
     files.tensors.erase(it);
     return part;
   };
-  auto add = [&](const std::string &name, const Shape &shape, uint32_t type = QT_BF16) {
+  auto add = [&](const std::string &name, const Shape &shape, uint32_t type = QT_BF16) -> Weight & {
     Weight w{type, shape};
     if (type == QT_MXFP4) {
       const auto rows = shape[0], cols = shape[1];
@@ -66,7 +66,11 @@ Weights load_weights(const SafetensorsSource &source) {
     } else {
       w.data = span(name, type == QT_F32 ? "F32" : "BF16", shape);
     }
-    result.tensors.emplace(name, std::move(w));
+    return result.tensors.emplace(name, std::move(w)).first->second;
+  };
+  auto projection = [&](const std::string &base, uint64_t rows, uint64_t cols) {
+    auto &w = add(base + ".weight", {rows, cols});
+    w.qscale = span(base + ".qscale_weight", "F32", {rows, cols / 32});
   };
   add("norm.weight", {3072});
   add("output.weight", {262144, 3072});
@@ -104,21 +108,21 @@ Weights load_weights(const SafetensorsSource &source) {
       add(a + "indexer.weights_proj.weight", {4, 3072});
       add(a + "indexer.wk.weight", {128, 3072});
       add(a + "indexer.wq_b.weight", {512, 3072});
-      add(a + "wk.weight", {256, 3072});
-      add(a + "wo.weight", {3072, 4096});
-      add(a + "wq.weight", {4096, 3072});
-      add(a + "wv.weight", {256, 3072});
+      projection(a + "wk", 256, 3072);
+      projection(a + "wo", 3072, 4096);
+      projection(a + "wq", 4096, 3072);
+      projection(a + "wv", 256, 3072);
     } else if (tag == '-') {
-      add(layer + "ffn.ffn.w1.weight", {12288, 3072});
-      add(layer + "ffn.ffn.w2.weight", {3072, 12288});
+      projection(layer + "ffn.ffn.w1", 12288, 3072);
+      projection(layer + "ffn.ffn.w2", 3072, 12288);
     } else {
       add(layer + "gate.weight", {512, 3072});
       add(layer + "router_biases", {512}, QT_F32);
       add(layer + "routed_expert_down_proj.weight", {768, 3072});
       add(layer + "routed_expert_norm.weight", {768});
       add(layer + "routed_expert_up_proj.weight", {3072, 768});
-      add(layer + "shared_experts.w1.weight", {4096, 3072});
-      add(layer + "shared_experts.w2.weight", {3072, 4096});
+      projection(layer + "shared_experts.w1", 4096, 3072);
+      projection(layer + "shared_experts.w2", 3072, 4096);
       add(layer + "shortcut_moe_pre_norm.weight", {3072});
       add(layer + "shortcut_moe_reader.read_logit", {3});
       for (int expert = 0; expert < 512; ++expert) {
@@ -130,7 +134,7 @@ Weights load_weights(const SafetensorsSource &source) {
   }
   for (const auto &[name, t] : files.tensors) {
     if (!name.starts_with("mtp_") && !name.starts_with("vision_") && !name.starts_with("patch_merger.") &&
-        !name.starts_with("pre_mm_projector_norm.") && !name.ends_with(".qscale_weight"))
+        !name.starts_with("pre_mm_projector_norm.") && !name.ends_with(".attention.indexer.wq_b.qscale_weight"))
       throw std::runtime_error(name + ": unexpected Nano tensor");
   }
   return result;

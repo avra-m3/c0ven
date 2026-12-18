@@ -3,8 +3,40 @@
 #include "builtins.h"
 #include "math.h"
 #include "step.h"
+#include "hc.h"
 #include "swiglu.h"
 #include "xmx.h"
+
+// BF16 static hyper-connections. Grids cover [streams * width, tokens] for the gather,
+// one group per token for the read and RMSNorm, and [width, tokens] for the write.
+__kernel void hc_embed_bf16(__global const ushort *table, __global const uint *ids, uint width, uint streams,
+                            __global ushort *R) {
+  uint i = get_global_id(0), t = get_group_id(1);
+  R[(ulong)t * streams * width + i] = table[hc_source(ids[t], width, i)];
+}
+
+REQD_SG __kernel void hc_read_norm_bf16(__global const ushort *R, uint width, uint streams,
+                                       __global const ushort *reader, __global const ushort *gamma, float eps,
+                                       __global ushort *read, __global ushort *norm) {
+  __local float red[64];
+  ulong base = (ulong)get_group_id(0) * width;
+  float ss = 0;
+  for (uint i = get_local_id(0); i < width; i += get_local_size(0)) {
+    float x = hc_round(hc_read(streams, width, i, 0, 0, R + base * streams, reader));
+    read[base + i] = f32_to_bf16(x);
+    ss += x * x;
+  }
+  float rs = hc_rms(ss, width, eps, red);
+  for (uint i = get_local_id(0); i < width; i += get_local_size(0))
+    norm[base + i] = f32_to_bf16(bf16_to_f32(read[base + i]) * rs * bf16_to_f32(gamma[i]));
+}
+
+__kernel void hc_write_bf16(__global ushort *R, uint width, uint streams, __global const ushort *writer,
+                            __global const ushort *retention, float max_forget, __global const ushort *block) {
+  uint i = get_global_id(0);
+  ulong base = (ulong)get_group_id(1) * width;
+  hc_write(streams, width, i, bf16_to_f32(block[base + i]), 0, 0, R + base * streams, writer, retention, max_forget);
+}
 
 // a8 activations (a8.h): x[t * x_stride + i] for i < K, t < ntok, into rows at out + t * (K + K / 8). One sub-group
 // per 32 values, two per lane: groups ceil(K / 32 ntok / 4), 64.

@@ -1,0 +1,35 @@
+// Nano's static connections. All buffers are BF16 except the uint32 token IDs.
+#pragma once
+
+#include "models/nemochonk/residency.h"
+#include "ze/library.h"
+
+namespace engine::nemochonk {
+
+struct Connections {
+  ze::Library &lib;
+  const Residency &weights;
+  uint32_t card, width, streams;
+  float eps, max_forget;
+
+  void embed(ze::List &list, uint32_t rows, const uint32_t *ids, uint16_t *residual) const {
+    list.launch(lib.get(card, "common", "hc_embed_bf16"),
+                {weights.trunk.at("tok_embeddings.weight"), ids, width, streams, residual},
+                width * streams / 64, rows, 1, 64);
+  }
+
+  void read(ze::List &list, uint32_t rows, const uint16_t *residual, const std::string &reader,
+            const std::string &norm, uint16_t *collapsed, uint16_t *normalized) const {
+    list.launch(lib.get(card, "common", "hc_read_norm_bf16"),
+                {residual, width, streams, weights.trunk.at(reader + ".read_logit"),
+                 weights.trunk.at(norm + ".weight"), eps, collapsed, normalized}, rows, 1, 1, 256);
+  }
+
+  void write(ze::List &list, uint32_t rows, uint16_t *residual, const std::string &writer, const uint16_t *block) const {
+    list.launch(lib.get(card, "common", "hc_write_bf16"),
+                {residual, width, streams, weights.trunk.at(writer + ".write_logit"),
+                 weights.trunk.at(writer + ".discount.retention_logit"), max_forget, block}, width / 64, rows, 1, 64);
+  }
+};
+
+}  // namespace engine::nemochonk

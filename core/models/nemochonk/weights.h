@@ -19,6 +19,7 @@ struct Weight {
   std::vector<uint64_t> shape;  // logical, outermost first
   DiskSpan data;
   std::optional<DiskSpan> scale;  // separate E8M0 bytes for MXFP4
+  std::optional<DiskSpan> qscale;  // F32 per 32 BF16 weights, used only at load
 };
 
 struct Weights {
