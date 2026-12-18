@@ -13,10 +13,9 @@ Qwen4 held most of the hugepage pool. Only 2 GiB of the 6.52 GiB of
 resident arena data used HugeTLB. The remaining 4.52 GiB used ordinary,
 unlocked pages that could swap out. The host was actively swapping.
 
-The [two-card projection](#two-b60s-and-freed-host-memory-projection)
-uses the smaller arena as its starting point. The freed-memory control
-already beats its 5 ms split scenario. A second card has to save more
-time than the split costs. Two-card inference is unmeasured.
+The [exchange measurements and long trace](#two-card-decode-decision)
+support trying the physical split. The planning estimate is 36.05 decode
+tokens/s at 8,192 prompt tokens. Two-card inference is unmeasured.
 
 This spike reads the original preview safetensors at revision
 `734979ee6f2e51b194a223139ce58b00f7a6dde2`. This is the agreed exception to
@@ -209,21 +208,8 @@ per rank before `route_sum`, then `Router::finish`, `route_add` and
 the residual write. Count the final host candidate join and CPU miss
 waits separately.
 
-First benchmark the actual one-row list chain against Qwen's one-row
-host exchange and a local-only control. Verify both receivers with changing
-patterns. After warmup report median and p95 per round and per chain,
-including submission and waits, for 3 KiB embedding halves, 12 KiB
-outputs, 42 KiB MoE and up to 16 KiB candidates. [Bulk bandwidth](#peer-copies)
-does not price these dependencies.
-
-From the [36.561 ms control](#one-b60-with-freed-host-memory), scaling
-5.735 ms CPU work by `16,353 / 155,712` gives an estimated 0.60 ms join
-instead of 4.96 ms. Holding the 19.93 ms non-MoE and 3.08 ms GPU expert
-costs fixed gives `32.20 + 0.081 × added µs/round` ms at long context:
-about 30.3 tok/s at 10 µs, break-even near 54 µs. This sensitivity
-estimate assumes unchanged overlap and no savings from split products.
-Halving GPU expert time alone would save another 1.54 ms. Measure
-non-MoE time separately: replicated work and smaller products limit gains.
+The [one-row benchmark](#one-row-exchanges) measures the dependency
+chain separately from the model arithmetic.
 
 ### Placement and acceptance
 
@@ -260,6 +246,145 @@ shared code. Measure natural placement separately.
 5. Run Qwen3.8 IQ3_S main versus branch end to end on the same hardware.
    Include the short Q8 prompt and streamed-cache cases. The smaller Qwen4
    checkpoint needs a newer model implementation than the spike base.
+
+## Two-card decode decision
+
+**Go for implementation.** The estimate below clears 1.15 × the
+[27.36 tok/s control](#one-b60-with-freed-host-memory), or 31.464 tok/s
+(31.782 ms/step). The main uncertainty is how much time shorter products
+save in the real lists. The measured incremental peer exchange costs
+0.238 ms for the entire sparse chain.
+
+### One-row exchanges
+
+Build `nemochonk_exchange` and run `core/tests/nemochonk_exchange` from
+the build tree with both B60s visible. The [source](core/tests/nemochonk_exchange.cpp)
+uses the regular lists of Qwen `Model::record`, with [test kernels](core/tests/nemochonk_exchange.cl)
+in place of model products. Both cards produce and consume in schedule
+order. Each next producer depends on the preceding receive. The local
+control reads its own device buffer twice. Host mode writes each partial
+directly into host memory as in Qwen one-row decode. Peer mode copies
+into the other card. Both exchanges signal events and wait for the peer.
+Every trial checks every received word on both cards against trial,
+round, sender and offset. Readback and verification are outside timing.
+
+Wall µs, median / nearest-rank p95 of 120 chains after 20 warmups.
+Timing includes event resets, both submissions and both completion waits.
+The last column divides each sample by its round count.
+
+| Rounds | Path | Chain µs | Amortized µs/round |
+|---:|---|---:|---:|
+| 73 | Local | 92.470 / 101.558 | 1.267 / 1.391 |
+| 73 | Host | 459.117 / 473.019 | 6.289 / 6.480 |
+| 73 | Peer | 312.061 / 322.476 | 4.275 / 4.417 |
+| 81 | Local | 101.397 / 107.008 | 1.252 / 1.321 |
+| 81 | Host | 502.305 / 515.561 | 6.201 / 6.365 |
+| 81 | Peer | 339.659 / 361.271 | 4.193 / 4.460 |
+
+`--single` charges both submissions and waits to **each** exchange.
+The chain has one embedding, 44 outputs, 28 MoEs and zero or eight
+candidate exchanges. Separate trials run in the order below. Clock
+changes can affect comparisons between sizes.
+
+| Payload per direction | Local µs | Host µs | Peer µs |
+|---|---:|---:|---:|
+| 3 KiB embedding | 10.385 / 11.162 | 13.271 / 14.869 | 14.012 / 15.329 |
+| 12 KiB output | 9.603 / 10.951 | 13.211 / 19.858 | 13.035 / 14.569 |
+| 42 KiB MoE | 9.679 / 10.410 | 16.728 / 18.125 | 10.786 / 12.785 |
+| 16 KiB candidates | 6.883 / 7.304 | 10.961 / 12.925 | 9.609 / 10.521 |
+
+### Split work at long context
+
+`NANO_TRACE_POS=8320` captures one D129 row of the 8,192-token case.
+The response hash `b2f7e9ca560cdc8f` matches the control. The 23 GiB
+arena is all HugeTLB. Fresh RAM sizing adds six host experts; the traced
+row has the same 227 GPU, 51 host and two disk ranks as the control.
+Both this trace and [position 256](#steady-decode-and-batching) have
+1,192 paired timestamps with zero drops. The table counts logical weight
+bytes once per row, not measured bus traffic. Times are one-card device
+ms including timestamp overhead. Each `mv_xmx_bf16` is assigned by
+schedule entry and launch order.
+
+| Projection | Bytes now | Bytes/card | Pos 256 ms | Pos 8320 ms |
+|---|---:|---:|---:|---:|
+| GDP heads, gates and O | 3,944,742,912 | 1,972,371,456 | 10.358 | 10.365 |
+| Attention Q/O | 402,653,184 | 201,326,592 | 1.055 | 1.066 |
+| Dense W1/W2 | 603,979,776 | 301,989,888 | 1.638 | 1.689 |
+| Vocabulary | 1,610,612,736 | 805,306,368 | 3.560 | 3.559 |
+| K/V | 25,165,824 | 25,165,824 | 0.150 | 0.152 |
+| Index projections | 31,653,888 | 31,653,888 | 0.238 | 0.237 |
+| Shared W1/W2 inside MoE | 1,409,286,144 | 704,643,072 | 3.533 | 3.548 |
+| Router inside MoE | 88,080,384 | 88,080,384 | 0.338 | 0.329 |
+| Latent down/up inside MoE | 264,241,152 | 264,241,152 | 0.895 | 0.907 |
+
+Outside `moe.run`, 249 split projections take 16.679 ms and 40 replicated
+ones take 0.389 ms. The remaining 3.302 ms bring the long device total
+outside MoE to 20.370 ms. Of these remaining launches, 1.311 ms follows
+the split heads and channels, 1.512 ms stays replicated (including
+residual reads, norms and writes), 0.476 ms scores and selects index
+keys, and 0.004 ms embeds one 6,144-byte row. Keep all this time in
+the estimate. The selected KV spans 16,777,216 B on each card. Page
+owners divide 17,041,408 B of index keys; GDP state and history fall
+from 28,409,856 to 14,204,928 B/card per slot.
+
+The 532 launches inside MoE take 10.486 ms. Shared FFN projections are
+inside the resident list but outside `gpu_ms`. The 227 GPU ranks read
+758,710,272 logical MXFP4 bytes including scales. Their 56 grouped
+products take 2.959 ms. The split halves each rank's bytes but adds
+more GPU ranks. The following residual write is outside `moe.run`.
+
+### Estimate from the 8,192-token control
+
+Use the three untraced requests for wall time. The trace prices savings
+only. For each split BF16 projection except the tiny GDP decay and beta
+products, estimate savings as half the time above 8.714 µs, floored at
+zero. This fixed-cost proxy is the mean of the 64 decay and beta launches.
+For example, the GDP 3,072-row Q and 1,536-row gate at the same input
+width take 49.35 and 27.06 µs; the rule predicts 29.03 µs for half Q.
+The summed savings are 7.254 ms outside MoE and 1.530 ms for shared W1/W2.
+
+Use the [projected GPU coverage](#two-b60s-and-freed-host-memory-projection)
+of 97.465% across all lengths as a proxy for long context (76.860% now).
+Charge all scaled CPU time to the new join. Replace the old join only
+once; it already includes exposed disk waits.
+
+```text
+GPU expert estimate = 3.108 × 0.97465 / 0.76860 / 2 = 1.971 ms
+CPU join estimate   = 5.463 × 0.02535 / 0.23140     = 0.598 ms
+Peer increment      = (339.659 − 101.397) / 1000    = 0.238 ms
+GPU savings         = 7.254 + 1.530 + 3.108 − 1.971 = 9.921 ms
+Estimated step      = 36.278 − 4.416 + 0.598 + 0.238 − f × 9.921 ms
+```
+
+`f` is the assumed fraction of GPU savings realized on the critical path.
+Use half for planning to allow for smaller kernels, load imbalance and
+lost overlap. It is a sensitivity choice, not a measured efficiency.
+At half, estimated non-MoE time per card before exchanges is 16.743 ms
+device (20.370 − 7.254/2), or 16.555 ms on the untraced wall baseline
+(20.182 − 7.254/2). The traces include instrumentation; do not add
+device and wall times.
+
+| Fraction | Estimated step | Estimated tok/s | Change vs 27.36 |
+|---:|---:|---:|---:|
+| None | 32.699 ms | 30.58 | +11.8% |
+| Half | 27.738 ms | 36.05 | +31.8% |
+| All | 22.777 ms | 43.90 | +60.5% |
+
+The half case leaves 4.04 ms for additional costs such as merging
+candidates, packing partials, host orchestration and uneven arrivals.
+Host exchange instead of peer gives 35.84 tok/s in that case. If the
+join stays unchanged and only half the non-MoE savings appear, charging
+the full p95 peer chain gives 30.29 tok/s, below the threshold.
+
+`checks-7c1/` holds the commands, samples, traces and calculations.
+The first 81-round peer median was 339.349 µs before adding `--single`.
+Host swap pages in/out including probes were 1,597/0 for the trace,
+62/0 for the first chains, 45/0 for single rounds and 48/0 for the
+reported chains. `ENGINE_UNLOCKED_ARENA=1` was set. The D129 trace
+minimum was 30.26 GiB available with `--mem-floor 5`. Only the approved
+idle Chromium client was visible alongside the runs. Both cards returned
+to 27,267,072 B used. Loki found no matching wakes, copy-engine resets
+or binding failures for any run with 30 seconds on either side.
 
 ## What runs and where it comes from
 
