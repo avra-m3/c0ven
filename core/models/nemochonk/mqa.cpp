@@ -1,5 +1,6 @@
 #include "models/nemochonk/mqa.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace engine::nemochonk {
@@ -61,14 +62,23 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     list.launch(kernel("attn_transpose"), {s.query, s.qt}, H, rows, 1, D);
     list.launch(kernel("p_attn_xmx"),
                 {s.qt, cache.pages, cache.key, cache.value, H, H, 1u, selected.cells, selected.count, prompt,
-                 s.context, cache.npp, cache.pool_cells}, 1, (rows + 7) / 8, 1, 256);
+                 s.prompt_context, cache.npp}, 1, (rows + 7) / 8, 1, 256);
+    // Keep PV in FP32 through Wo to avoid rounding the context and the mixer separately.
+    auto *wo = weights.trunk.at(prefix + "wo.weight");
+    for (uint32_t r = 0; r < rows; r += 8) {
+      uint32_t n = std::min(8u, rows - r);
+      list.launch(lib.get(card, "common", "matvec_bf16"),
+                  {wo, E, Q, s.prompt_context + r * Q, Q, n, s.projection, E, 0u, 1.f, 16u}, E / 4, 1, 1, 64);
+      list.launch(lib.get(card, "common", "to_bf16_rows"),
+                  {s.projection, E, E, counts + r / 8, output + r * E}, E / 64, n, 1, 64);
+    }
   } else {
     list.launch(kernel("attn_split"),
                 {s.query, cache.key, cache.value, cache.pages, cache.npp, H, 1u, selected.cells, selected.count,
                  step, s.part}, 1, 1, budget / 64, D);
     list.launch(kernel("attn_merge"), {H, selected.count, step, s.part, s.context}, H, 1, 1, D);
+    linear("wo.weight", E, Q, s.context, output);
   }
-  linear("wo.weight", E, Q, s.context, output);
 }
 
 }  // namespace engine::nemochonk
