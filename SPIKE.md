@@ -338,6 +338,124 @@ active GB/s uses the sum of read batch durations.
 `NANO_TRACE_POS` adds paired device timestamps around each kernel of the first
 matching slot-zero decode. The separate trace run is excluded from the matrix.
 
+### D129 served results
+
+The records are in `checks-6b/` under the checkpoint. Each slot count has
+one server launch, context 8,704, three cycles of 128, 2,048 and 8,192 tokens.
+All 27 streams finish at length with zero cached tokens. The two launches
+have different available RAM. The planner and loader agree on packed bytes:
+
+| Slots | Available host B | Device B | Arena B | Disk B |
+|---:|---:|---:|---:|---:|
+| 1 | 15889047552 | 12844597248 | 7002193920 | 28068937728 |
+| 2 | 14551302144 | 12727615488 | 5665259520 | 29522853888 |
+
+The B60 reports 25,669,140,480 bytes before the normal reserve. All launches
+use `ENGINE_UNLOCKED_ARENA=1` and `--mem-floor 5`. Minimum available GiB and
+host-wide swap pages in/out including load and teardown: one slot 9.29,
+171382/102479; two slots 10.11, 307705/226264; trace 10.45, 36670/79582.
+All three release probes return to 25,641,873,408 free bytes. Kernel log
+queries find no copy-engine reset, binding error or hang. Swapping and the
+different tier sizes confound a comparison based on slot count alone.
+
+Runs are slots × tokens per request, then repetition. Rates are tokens/s.
+Prefill and Decode are aggregate. Native counts only prompt forward time.
+Per slot lists scheduler rates in first-token event order. TTFT and HTTP
+rates follow request order (engineers, students). HTTP spans visible deltas:
+a hidden first control can precede visible text by another prompt chunk.
+Latency pools scheduler intervals within each run, with nearest-rank p95.
+Swap counts cover just the requests, in pages. The second table gives ms
+per ordinary decode step, plus routing shares and decimal disk rates.
+Forward sums native row wall times. Writers counts output rows handled by
+the prompt path outside these steps.
+
+| Run | Prefill | Native | TTFT s | Decode | Per slot | HTTP per request | Mean ms | p50 | p95 | Swap in/out |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1×128.1 | 43.30 | 43.32 | 3.08 | 8.00 | 8.00 | 8.02 | 124.99 | 122.76 | 155.92 | 10290/2355 |
+| 1×128.2 | 42.28 | 42.30 | 3.11 | 7.44 | 7.44 | 7.45 | 134.46 | 133.18 | 169.33 | 12219/8217 |
+| 1×128.3 | 41.43 | 41.44 | 3.17 | 7.40 | 7.40 | 7.42 | 135.07 | 134.74 | 169.42 | 10599/4396 |
+| 1×2048.1 | 191.08 | 191.10 | 10.80 | 6.98 | 6.98 | 7.00 | 143.23 | 140.19 | 180.09 | 4185/1373 |
+| 1×2048.2 | 139.29 | 139.30 | 14.80 | 6.99 | 6.99 | 7.01 | 143.04 | 138.90 | 188.20 | 17294/7512 |
+| 1×2048.3 | 183.59 | 183.62 | 11.25 | 7.16 | 7.16 | 7.18 | 139.63 | 136.79 | 176.14 | 70598/3214 |
+| 1×8192.1 | 183.78 | 183.80 | 44.66 | 7.55 | 7.55 | 7.57 | 132.42 | 132.79 | 165.27 | 11742/46551 |
+| 1×8192.2 | 182.47 | 182.49 | 44.98 | 7.46 | 7.46 | 7.47 | 134.13 | 133.57 | 167.79 | 17615/19769 |
+| 1×8192.3 | 182.06 | 182.08 | 45.10 | 7.34 | 7.34 | 7.36 | 136.17 | 136.41 | 167.97 | 10334/2781 |
+| 2×128.1 | 41.17 | 41.18 | 6.44/6.44 | 7.07 | 3.53/3.53 | 3.54/3.54 | 283.03 | 284.89 | 334.41 | 65152/52895 |
+| 2×128.2 | 41.84 | 41.85 | 6.29/6.29 | 7.38 | 3.69/3.69 | 3.70/3.70 | 271.02 | 269.37 | 318.63 | 19980/5110 |
+| 2×128.3 | 40.56 | 40.57 | 6.48/6.48 | 7.60 | 3.80/3.80 | 3.81/3.81 | 263.04 | 260.44 | 315.46 | 14801/21955 |
+| 2×2048.1 | 190.27 | 191.19 | 21.54/21.69 | 6.47 | 3.24/3.75 | 3.76/3.76 | 287.33 | 270.17 | 310.49 | 28620/24101 |
+| 2×2048.2 | 158.07 | 158.75 | 25.92/26.07 | 6.17 | 3.09/3.76 | 3.77/3.77 | 294.63 | 266.28 | 330.99 | 16897/3442 |
+| 2×2048.3 | 191.69 | 192.73 | 21.38/21.52 | 6.29 | 3.15/3.62 | 3.63/3.63 | 296.47 | 255.85 | 521.50 | 17305/990 |
+| 2×8192.1 | 109.77 | 144.31 | 149.35/50.12 | 3.82 | 3.60/7.37 | 7.38/3.60 | 206.93 | 134.43 | 183.35 | 83746/35095 |
+| 2×8192.2 | 112.20 | 144.86 | 50.82/146.14 | 3.87 | 3.81/6.94 | 3.82/6.96 | 203.21 | 134.48 | 182.22 | 32110/58126 |
+| 2×8192.3 | 111.50 | 143.98 | 51.87/147.05 | 3.99 | 3.79/7.69 | 3.79/7.71 | 197.01 | 127.26 | 171.55 | 27821/23075 |
+
+| Run | Steps | Writers | Forward | GPU experts | CPU | Disk wait | Overlap | Join | Non-MoE | GPU/arena/disk % | GB/s | Active |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1×128.1 | 256 | 0 | 124.94 | 2.05 | 20.08 | 77.72 | 6.68 | 91.68 | 20.27 | 45.03/11.43/43.53 | 3.28 | 4.83 |
+| 1×128.2 | 256 | 0 | 134.42 | 2.04 | 20.55 | 87.32 | 6.63 | 101.75 | 20.11 | 45.03/11.43/43.53 | 3.05 | 4.35 |
+| 1×128.3 | 256 | 0 | 135.02 | 2.04 | 22.13 | 85.71 | 6.69 | 101.68 | 20.26 | 45.03/11.43/43.53 | 3.03 | 4.39 |
+| 1×2048.1 | 256 | 0 | 143.17 | 1.96 | 25.46 | 89.72 | 6.77 | 109.00 | 20.58 | 42.33/11.89/45.78 | 3.01 | 4.38 |
+| 1×2048.2 | 256 | 0 | 142.97 | 1.96 | 26.02 | 88.35 | 6.79 | 108.18 | 20.76 | 42.33/11.89/45.78 | 3.01 | 4.43 |
+| 1×2048.3 | 256 | 0 | 139.58 | 1.96 | 21.95 | 90.65 | 6.58 | 106.58 | 20.37 | 42.33/11.89/45.78 | 3.08 | 4.40 |
+| 1×8192.1 | 256 | 0 | 132.37 | 2.05 | 20.16 | 85.05 | 6.65 | 99.10 | 20.57 | 45.45/11.41/43.14 | 3.07 | 4.41 |
+| 1×8192.2 | 256 | 0 | 134.08 | 2.06 | 21.76 | 84.27 | 6.75 | 99.79 | 20.83 | 45.45/11.41/43.14 | 3.03 | 4.42 |
+| 1×8192.3 | 256 | 0 | 136.11 | 2.06 | 22.87 | 85.13 | 6.81 | 101.74 | 20.85 | 45.45/11.41/43.14 | 2.98 | 4.36 |
+| 2×128.1 | 256 | 0 | 282.94 | 3.94 | 43.37 | 185.40 | 13.22 | 216.61 | 40.55 | 42.09/9.60/48.31 | 3.21 | 4.58 |
+| 2×128.2 | 256 | 0 | 270.94 | 3.93 | 40.07 | 177.68 | 13.08 | 205.75 | 40.33 | 42.09/9.60/48.31 | 3.35 | 4.79 |
+| 2×128.3 | 256 | 0 | 262.97 | 3.90 | 33.50 | 178.04 | 12.84 | 199.54 | 39.88 | 42.09/9.60/48.31 | 3.46 | 4.83 |
+| 2×2048.1 | 256 | 1 | 266.29 | 3.97 | 38.54 | 174.20 | 13.06 | 200.91 | 40.58 | 42.87/9.27/47.86 | 3.37 | 4.83 |
+| 2×2048.2 | 256 | 1 | 265.66 | 3.97 | 39.59 | 172.61 | 13.05 | 200.11 | 40.77 | 42.87/9.27/47.86 | 3.38 | 4.87 |
+| 2×2048.3 | 256 | 1 | 275.82 | 3.93 | 31.41 | 192.75 | 12.85 | 212.05 | 40.24 | 42.87/9.27/47.86 | 3.26 | 4.44 |
+| 2×8192.1 | 506 | 6 | 137.19 | 2.06 | 20.40 | 89.47 | 6.66 | 103.76 | 20.67 | 45.08/9.05/45.86 | 3.14 | 4.51 |
+| 2×8192.2 | 506 | 6 | 135.83 | 2.06 | 20.65 | 87.62 | 6.69 | 102.21 | 20.71 | 45.29/8.91/45.80 | 3.17 | 4.59 |
+| 2×8192.3 | 506 | 6 | 129.12 | 2.08 | 18.35 | 83.75 | 6.62 | 96.12 | 20.57 | 45.35/8.87/45.77 | 3.33 | 4.82 |
+
+
+The two-slot 128-token requests share all 256 decode steps. At 2,048,
+511 rows share 256 steps and one writer joins prefill. At 8,192 the first
+stream ends before the second starts emitting. Six writers join prompt
+chunks and 506 ordinary steps each carry one row. The second visible TTFT
+is 146–149 s. A p95 near 180 ms misses the few multi-second interruptions.
+The per-slot rates cannot be added to obtain throughput.
+
+The harness hashes concatenated visible and reasoning text. The one-slot
+hashes repeat at all lengths. The engineers request changes hash between
+slot counts at 128 and 2,048. At 8,192 it has three hashes across the paired
+runs, one matching the single run. Students repeats at each length. The
+timings include every run. Placement and prompt scheduling differ; these
+records cannot isolate the cause of the greedy divergence.
+
+### Steady decode and batching
+
+`342-6b-profile/server.log` at position 256, slot zero, has 1,192 kernel
+pairs and zero drops. The 145.87 ms forward spends 124.88 ms inside MoE
+and 20.99 ms outside. Of 280 routed ranks, 91 hit the device, 39 the arena
+and 150 disk. The worker reads 503,808,000 aligned bytes in 103.06 ms,
+waits 95.73 ms for pending batches and spends 23.05 ms on CPU misses.
+The resident list overlaps miss work for 6.74 ms. The engine thread spends
+112.59 ms joining the worker and 27.06 ms in 221 list waits (8.87 ms within
+MoE), leaving 6.21 ms elsewhere. The request alone swaps 22729/11762 pages.
+
+Paired device timestamps total 28.69 ms, including timestamp overhead.
+`mv_xmx_bf16` takes 21.77 ms over 429 launches, including 3.56 ms for
+the head. Next are `hc_read_norm_bf16` (2.35 ms, 101), `moe_down_g`
+(1.37 ms, 56), `hc_write_bf16` (0.40 ms, 72), `route_sigmoid` (0.32 ms,
+28) and `gdn_decode` (0.29 ms, 32).
+
+Batching only the grouped resident expert kernels across two slots has
+little room to help. An optimistic *estimate* charges two rows the time of
+one, saving half the measured 3.92 and 3.96 ms, or 1.96 and 1.98 ms per
+ordinary step at 128 and 2,048. That is about 0.7% of 272 and 269 ms before
+overlap. If the miss worker still finishes last the saving can be zero.
+At 8,192 no ordinary step has two rows to combine. This estimate leaves
+the shared branch, CPU work and disk requests unchanged.
+
+The shared planner rejects the Qwen3.8 Flash Next GSQ RCO IQ3_S shards:
+even one context token without draft or checkpoints needs 31.80 GiB host
+memory against 9.21 GiB after the floor (`342-6b-qwen.log`). No Qwen
+server is launched.
+
 ## Forward execution
 
 `engine_admit` and `engine_submit` run the text schedule on one card. The 32 GDP
