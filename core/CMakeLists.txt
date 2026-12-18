@@ -8,6 +8,7 @@ add_library(engine_core STATIC
   cpu/experts.cpp
   cpu/features.cpp
   cpu/multirow.cpp
+  cpu/mxfp4.cpp
   load/backing.cpp
   load/codebooks.cpp
   load/direct.cpp

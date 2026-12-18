@@ -6,6 +6,7 @@
 #include <memory>
 
 #include "cpu/arena.h"
+#include "cpu/experts.h"
 #include "load/direct.h"
 #include "models/nemochonk/weights.h"
 
@@ -26,7 +27,12 @@ struct ResidentExpert {
   Tier tier;
   uint8_t *data;  // null for disk, otherwise the four parts without gaps
   std::array<DiskSpan, 4> spans;  // W1 codes, W1 scales, W2 codes, W2 scales
+
+  // Borrow the original planes until compute_many returns. Keep the arena or this expert's lease alive.
+  ExpertWeights cpu_weights(const DiskBacking::Lease *lease = nullptr) const;
 };
+
+std::array<DiskSpan, 4> expert_spans(const Weights &weights, uint32_t layer, uint32_t id);
 
 class Residency {
  public:
