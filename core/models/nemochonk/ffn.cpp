@@ -8,6 +8,7 @@ namespace engine::nemochonk {
 void FFN::record(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
                  const uint16_t *input, Scratch s, uint16_t *output) const {
   if (!index || !rows) throw std::invalid_argument("invalid Nano FFN run");
+  if (bf16_hidden && !s.hidden_bf16) throw std::invalid_argument("missing BF16 hidden tile");
   // The shared expert is named after the preceding mixer in the checkpoint.
   const auto prefix = "layers." + std::to_string(index - is_shared) + (is_shared ? ".shared_experts." : ".ffn.ffn.");
   const auto width = is_shared ? shared : dense;
@@ -20,12 +21,25 @@ void FFN::record(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, 
     const auto n = std::min(8u, rows - r);
     list.launch(mv, {w1, width, E, E, input + r * E, count, s.hidden, width, 0u, 1.f, width, 4u, none},
                 width / 16, 1, 1, 64);
-    // Rounding the squared activation to BF16 before W2 amplifies errors in outlier channels.
-    list.launch(activate, {s.hidden, s.hidden, 0u}, n * width / 128, 1, 1, 128);
-    list.launch(lib.get(card, "common", "matvec_bf16"),
-                {w2, E, width, s.hidden, width, n, s.down, E, 0u, 1.f, 16u}, E / 4, 1, 1, 64);
-    list.launch(lib.get(card, "common", "to_bf16_rows"), {s.down, E, E, count, output + r * E}, E / 64, n, 1, 64);
+    if (bf16_hidden)
+      list.launch(activate, {s.hidden, s.hidden_bf16, 2u}, n * width / 128, 1, 1, 128);
+    else
+      list.launch(activate, {s.hidden, s.hidden, 0u}, n * width / 128, 1, 1, 128);
+    record_w2(list, w2, width, n, count, s, output + r * E);
   }
+}
+
+void FFN::record_w2(ze::List &list, const uint8_t *w2, uint32_t width, uint32_t n, const uint32_t *count,
+                    Scratch s, uint16_t *output) const {
+  if (bf16_hidden) {
+    list.launch(lib.get(card, "common", "mv_xmx_bf16"),
+                {w2, E, width, width, s.hidden_bf16, count, s.down, E, 0u, 1.f, E, 4u, output}, E / 16, 1, 1, 64);
+    return;
+  }
+  // Rounding the squared activation to BF16 before W2 amplifies errors in outlier channels.
+  list.launch(lib.get(card, "common", "matvec_bf16"),
+              {w2, E, width, s.hidden, width, n, s.down, E, 0u, 1.f, 16u}, E / 4, 1, 1, 64);
+  list.launch(lib.get(card, "common", "to_bf16_rows"), {s.down, E, E, count, output}, E / 64, n, 1, 64);
 }
 
 }  // namespace engine::nemochonk

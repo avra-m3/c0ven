@@ -33,6 +33,9 @@ _NANO: dict[str, Any] = {
         "shortcut_moe_pos1": True,
         "experts_fake_quant": "mxfp4",
         "use_load_balancing_bias": True,
+        "routed_scale": 3.16,
+        "router_bias_space": "score",
+        "renorm_strategy": "NORMALIZED_SIGMOID",
     },
     "gdp": {
         "n_qk_heads": 24,

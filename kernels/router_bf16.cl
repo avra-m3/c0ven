@@ -1,0 +1,42 @@
+// One subgroup per token. Bias affects membership only; the selected sigmoid values
+// are normalized without bias and scaled together.
+#include "hc.h"
+#include "topk.h"
+#define RT_SG SG_SIZE
+#define RT_EXPERTS 512
+#define RT_USED 10
+#include "route.h"
+
+REQD_SG __kernel void route_sigmoid(__global const float *logits, __global const float *bias, float scale,
+                                   __global int *ids, __global float *weights) {
+  __local uint2 cand[RT_SLM];
+  uint key[RT_PER];
+  const uint lane = sg_lane(), row = get_group_id(0);
+  logits += row * RT_EXPERTS;
+  for (uint j = 0; j < RT_PER; ++j) {
+    uint id = lane + j * RT_SG;
+    key[j] = topk_key(hc_gate(logits[id]) + bias[id] + 0.0f);
+  }
+  uint id = rt_top(key, cand).y;
+  float v = lane < RT_USED ? hc_gate(logits[id]) : 0.f;
+  float total = sg_sum(v);
+  if (lane < RT_USED) {
+    ids[row * RT_USED + lane] = id;
+    weights[row * RT_USED + lane] = v / (total + 1e-20f) * scale;
+  }
+}
+
+// One work-group per token after the expert reduction.
+REQD_SG __kernel void latent_norm(__global const ushort *sum, __global const ushort *gamma, uint width,
+                                 float eps, __global ushort *norm) {
+  __local float red[64];
+  uint base = get_group_id(0) * width;
+  float ss = 0;
+  for (uint i = get_local_id(0); i < width; i += get_local_size(0)) {
+    float x = bf16_to_f32(sum[base + i]);
+    ss += x * x;
+  }
+  float rs = hc_rms(ss, width, eps, red);
+  for (uint i = get_local_id(0); i < width; i += get_local_size(0))
+    norm[base + i] = f32_to_bf16(bf16_to_f32(sum[base + i]) * rs * bf16_to_f32(gamma[i]));
+}

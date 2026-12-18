@@ -1,12 +1,12 @@
-// The router's top 10 (docs/spec/MODEL_LAYER.md, 4.2) by one sub-group of RT_SG lanes for a row of Q_EXPERTS logits, lane
-// holding experts lane + RT_SG j: layer.cl's with sub-groups of 16, prompt.cl's with 32. The includer defines RT_SG.
-#ifndef KERNELS_QWEN4EXP_ROUTE_H
-#define KERNELS_QWEN4EXP_ROUTE_H
+// The router's top 10 (docs/spec/MODEL_LAYER.md, 4.2) by one sub-group of RT_SG lanes for a row of RT_EXPERTS keys.
+// Lane l holds experts l + RT_SG j. Qwen decode uses 16 lanes, prompt 32. The caller supplies the ranking keys.
+#ifndef KERNELS_ROUTE_H
+#define KERNELS_ROUTE_H
 
-#if Q_EXPERTS % RT_SG
+#if RT_EXPERTS % RT_SG
 #error "a row of logits must fill the sub-group's lanes"
 #endif
-#define RT_PER (Q_EXPERTS / RT_SG)
+#define RT_PER (RT_EXPERTS / RT_SG)
 #define RT_CAND (2 * RT_SG)       // the candidates rt_top ranks in registers
 #define RT_SLM (RT_CAND + RT_SG)  // rt_top's local memory: the candidates, then a spare entry per lane
 
@@ -48,7 +48,7 @@ static inline uint2 rt_top(const uint key[RT_PER], __local uint2 *cand) {
   const uint m = max(max(m0, m1), max(m2, m3));
   uint above = 0;
   for (uint l = 0; l < RT_SG; l++) above += sub_group_broadcast(m, l) > m;
-  const uint t = sub_group_reduce_min(above < Q_USED ? m : 0xffffffffu);
+  const uint t = sub_group_reduce_min(above < RT_USED ? m : 0xffffffffu);
   uint mask = 0;
   for (uint j = 0; j < RT_PER; j++) mask |= (uint)(key[j] >= t) << j;
   const uint nc = popcount(mask), n = sub_group_reduce_add(nc);
@@ -59,9 +59,9 @@ static inline uint2 rt_top(const uint key[RT_PER], __local uint2 *cand) {
       cand[(mask >> j) & 1 ? base + popcount(mask & ((1u << j) - 1)) : RT_CAND + lane] =
           (uint2)(key[j], lane + RT_SG * j);
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    // Past n, (0, Q_EXPERTS): it goes before no candidate.
-    const uint2 c0 = lane < n ? cand[lane] : (uint2)(0, Q_EXPERTS);
-    const uint2 c1 = lane + RT_SG < n ? cand[lane + RT_SG] : (uint2)(0, Q_EXPERTS);
+    // Past n, (0, RT_EXPERTS): it goes before no candidate.
+    const uint2 c0 = lane < n ? cand[lane] : (uint2)(0, RT_EXPERTS);
+    const uint2 c1 = lane + RT_SG < n ? cand[lane + RT_SG] : (uint2)(0, RT_EXPERTS);
     uint r0 = 0, r1 = 0;
     for (uint i = 0; i < RT_SG; i++) {
       const uint ok = sub_group_broadcast(c0.x, i), oe = sub_group_broadcast(c0.y, i);
@@ -75,24 +75,24 @@ static inline uint2 rt_top(const uint key[RT_PER], __local uint2 *cand) {
         r1 += ok > c1.x || (ok == c1.x && oe < c1.y);
       }
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    if (lane < n && r0 < Q_USED) cand[r0] = c0;
-    if (lane + RT_SG < n && r1 < Q_USED) cand[r1] = c1;
+    if (lane < n && r0 < RT_USED) cand[r0] = c0;
+    if (lane + RT_SG < n && r1 < RT_USED) cand[r1] = c1;
     sub_group_barrier(CLK_LOCAL_MEM_FENCE);
-    return cand[lane < Q_USED ? lane : 0];
+    return cand[lane < RT_USED ? lane : 0];
   }
   uint q[3] = {0, 0, 0}, qj[3] = {0, 0, 0}, lk = 0, lj = 0;
   rt_fill(key, true, true, lk, lj, q, qj);
   uint2 win = (uint2)(0, 0);
-  for (uint k = 0; k < Q_USED; k++) {
+  for (uint k = 0; k < RT_USED; k++) {
     const uint best = sub_group_reduce_max(q[0]);
-    const uint e = q[0] == best ? lane + RT_SG * qj[0] : Q_EXPERTS;
+    const uint e = q[0] == best ? lane + RT_SG * qj[0] : RT_EXPERTS;
     const uint we = sub_group_reduce_min(e);
-    if (lane == k || (k == 0 && lane >= Q_USED)) win = (uint2)(best, we);
+    if (lane == k || (k == 0 && lane >= RT_USED)) win = (uint2)(best, we);
     if (we == e) {
       lk = q[0], lj = qj[0];
       q[0] = q[1], qj[0] = qj[1], q[1] = q[2], qj[1] = qj[2], q[2] = 0;
     }
-    if (k + 1 < Q_USED && sub_group_reduce_max((uint)(q[0] == 0))) rt_fill(key, q[0] == 0, false, lk, lj, q, qj);
+    if (k + 1 < RT_USED && sub_group_reduce_max((uint)(q[0] == 0))) rt_fill(key, q[0] == 0, false, lk, lj, q, qj);
   }
   return win;
 }
