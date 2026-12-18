@@ -1,6 +1,7 @@
 #include "backing.h"
 
 #include <atomic>
+#include <chrono>
 #include <stdexcept>
 
 #include "direct.h"
@@ -56,6 +57,16 @@ DiskBacking::Lease DiskBacking::acquire(std::span<const DiskSpan> spans) {
     return lease;
   }
   throw std::runtime_error("no free disk staging slot");
+}
+
+std::future<DiskBacking::Batch> DiskBacking::prefetch(std::vector<std::vector<DiskSpan>> requests) {
+  if (requests.empty() || requests.size() > slots_.size()) throw std::invalid_argument("invalid disk batch size");
+  using Clock = std::chrono::steady_clock;
+  return std::async(std::launch::async, [this, batch = std::move(requests), start = Clock::now()] {
+    std::vector<Lease> leases(batch.size());
+    reader_.pool().run(batch.size(), [&](size_t i) { leases[i] = acquire(batch[i]); });
+    return Batch{std::move(leases), std::chrono::duration<double>(Clock::now() - start).count()};
+  });
 }
 
 }  // namespace engine

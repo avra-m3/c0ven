@@ -91,6 +91,13 @@ void check_reads(const std::string &a, const std::string &b) {
   DiskBacking backing(reader, 1, 3 * DirectReader::kAlign);
   const DiskSpan pair[] = {{0, 4093, 4011}, {0, 12345, 53}};
   const DiskSpan edge[] = {{0, end - 71, 71}, {1, 0, 173}};
+  DiskBacking ring(reader, 2, 3 * DirectReader::kAlign);
+  {
+    auto batch = ring.prefetch({{pair[0], pair[1]}, {edge[0], edge[1]}}).get();
+    compare("prefetched first scale", a, pair[1], batch.leases.at(0).part(1));
+    compare("prefetched next shard", b, edge[1], batch.leases.at(1).part(1));
+    rejects<std::runtime_error>("reuse during prefetch consumption", 4011, [&] { ring.acquire(pair); });
+  }
   std::latch ready(1), finish(1);
   std::thread worker;
   {
@@ -116,6 +123,9 @@ void check_reads(const std::string &a, const std::string &b) {
   rejects("over capacity after alignment (16384 B)", 4, [&] { backing.acquire(too_big); });
   rejects("offset overflow", 8, [&] { backing.acquire(overflow); });
   EXPECT(::truncate(a.c_str(), end - 1) == 0, "truncating %s", a.c_str());
+  rejects<std::runtime_error>("truncated prefetch", 71, [&] { ring.prefetch({{edge[1]}, {edge[0]}}).get(); });
+  auto retry = ring.prefetch({{edge[1]}, {pair[0]}}).get();
+  compare("second slot after prefetch error", a, pair[0], retry.leases.at(1).part(0));
   const DiskSpan truncated[] = {edge[1], edge[0]};
   rejects("truncated shard tail", edge[0].bytes, [&] { backing.acquire(truncated); });
   compare("reuse after failed read", b, edge[1], backing.acquire(std::span(edge).last(1)).part(0));
