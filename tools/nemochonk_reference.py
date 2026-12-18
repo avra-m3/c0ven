@@ -41,7 +41,11 @@ def _swap() -> list[int]:
 
 
 def _capture(
-    model: Mistral5NemochonkForCausalLM, weights: Weights, pattern: str, tensors: dict[str, torch.Tensor]
+    model: Mistral5NemochonkForCausalLM,
+    weights: Weights,
+    pattern: str,
+    tensors: dict[str, torch.Tensor],
+    gdp_cache: bool,
 ) -> None:
     def stream(module: torch.nn.Module, name: str) -> None:
         def load(m: torch.nn.Module, args: tuple) -> None:
@@ -59,6 +63,15 @@ def _capture(
         tensors[key] = output.detach().clone().contiguous()
 
     def layer_hooks(layer: torch.nn.Module, i: int) -> None:
+        def gdp(m: torch.nn.Module, args: tuple, kwargs: dict, output: torch.Tensor) -> None:
+            cache = kwargs["cache"]
+            state = cache.get_recurrent_state(m.layer_idx, state_idx=0)
+            if state.dtype != torch.float32:
+                raise ValueError(f"expected FP32 recurrent state at {i}")
+            record(m, args, kwargs["hidden_states"], key=f"gdp.{i}.input")
+            record(m, args, cache.get_conv_state(m.layer_idx, state_idx=0), key=f"gdp.{i}.conv")
+            record(m, args, state, key=f"gdp.{i}.state")
+
         def router(m: torch.nn.Module, args: tuple, output: tuple[torch.Tensor, ...]) -> None:
             logits, scores, ids = output
             tensors[f"router.{i + 1}.ids"] = ids.contiguous()
@@ -80,6 +93,10 @@ def _capture(
         )
         if pattern[i] == "*":
             layer.self_attn.indexer.register_forward_hook(lambda m, a, y: record(m, a, y, key=f"index.{i}"))
+        elif gdp_cache:
+            layer.self_attn.register_forward_hook(gdp, with_kwargs=True)
+            layer.self_attn.in_proj_qkv.register_forward_hook(lambda m, a, y: record(m, a, y, key=f"gdp.{i}.projected"))
+            layer.self_attn.out_proj.register_forward_pre_hook(lambda m, a: record(m, a, a[0], key=f"gdp.{i}.gated"))
 
     for name in ("embed_tokens", "hc_head", "norm"):
         stream(getattr(model.model, name), name)
@@ -92,7 +109,7 @@ def _capture(
 
 
 @torch.inference_mode()
-def _run(out: Path, start: float) -> dict[str, object]:
+def _run(out: Path, start: float, gdp_cache: bool) -> dict[str, object]:
     source = Path(transformers.__file__).parent
     hf = source / "models/mistral5_nemochonk"
     hashes = {
@@ -112,7 +129,7 @@ def _run(out: Path, start: float) -> dict[str, object]:
     with torch.device("meta"):
         model = Mistral5NemochonkForCausalLM(weights.config).eval()
     tensors = {}
-    _capture(model, weights, pattern, tensors)
+    _capture(model, weights, pattern, tensors, gdp_cache)
     cache = None
     greedy = []
     files = {}
@@ -166,7 +183,12 @@ def _run(out: Path, start: float) -> dict[str, object]:
         },
         harness={p.name: _digest(p) for p in (Path(__file__), Path(__file__).with_name("nemochonk_hf_weights.py"))},
         mode="HF eager CPU BF16 dequantized, BF16 indexer/KV, FP32 head; cached steps 1..7",
-        keys="Zero-based schedule. residual.[0..71] = [batch,token,stream,width] after entry; router.E.* at E entry.",
+        keys="Zero-based schedule. residual.[0..71] = [batch,token,stream,width] after entry; router.E.* at E entry."
+        + (
+            " gdp.M: normalized input, projected QKV, gated out_proj input, post-step conv and state."
+            if gdp_cache
+            else ""
+        ),
     )
 
 
@@ -174,6 +196,7 @@ def _main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mem-floor", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--gdp-cache", action="store_true", help="save GDP activations and post-step cache")
     args = parser.parse_args()
     floor = args.mem_floor << 30
     low = _memory()
@@ -195,7 +218,7 @@ def _main() -> None:
     watcher = threading.Thread(target=guard, daemon=True)
     watcher.start()
     try:
-        manifest = _run(args.output, start)
+        manifest = _run(args.output, start, args.gdp_cache)
     finally:
         stop.set()
         watcher.join()

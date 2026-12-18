@@ -11,6 +11,7 @@ from engine.safetensors import Index, Tensor, read_headers, read_index, read_jso
 LAYER_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
 _NANO: dict[str, Any] = {
     "dim": 3072,
+    "norm_eps": 1e-5,
     "hidden_dim": 12288,
     "vocab_size": 262144,
     "tied_embeddings": False,
@@ -40,6 +41,7 @@ _NANO: dict[str, Any] = {
         "conv_kernel_size": 4,
         "num_householder": 3,
         "output_gate": "mamba2",
+        "decay": {"activation": "softplus", "lower_bound": None},
     },
     "dsa": {"n_heads": 4, "head_dim": 128, "topk": 2048},
     "residual": {"wide_residual": {"num_residuals": 3, "wide_embedding": False}},
@@ -77,7 +79,7 @@ class TensorTable:
 def _check(actual: dict[str, Any], expected: dict[str, Any], prefix: str = "") -> None:
     for key, want in expected.items():
         got = actual.get(key)
-        if type(got) is not type(want):
+        if key not in actual or type(got) is not type(want):
             raise ValueError(f"unsupported Nano parameter: {prefix}{key}")
         if isinstance(want, dict):
             _check(cast(dict[str, Any], got), cast(dict[str, Any], want), f"{prefix}{key}.")

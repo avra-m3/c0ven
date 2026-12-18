@@ -7,6 +7,8 @@
 #include "builtins.h"
 #include "hc.h"
 #include "layout.h"
+#define GDN_K Q_GDN_D
+#include "gdn.h"
 #include "moe_tile.h"
 #include "step.h"
 #include "topk.h"
@@ -255,10 +257,7 @@ __kernel void p_gdn_conv(__global const float *m, __global const float *w, __glo
     mv[3 - d] = t >= d ? m[(ulong)(t - d) * nch + ch] : st[((pos + 3 - d) % 3) * nch + ch];
   mv[3] = m[(ulong)t * nch + ch];
   __global const float *k = w + ch * Q_GDN_CONV;
-  float acc = k[0] * mv[0];
-  acc += k[1] * mv[1];
-  acc += k[2] * mv[2];
-  acc += k[3] * mv[3];
+  float acc = gdn_conv4(vload4(0, k), vload4(0, mv));
   u[(ulong)t * nch + ch] = silu(acc);
 }
 
