@@ -159,10 +159,10 @@ one-card admission guard until the checks below pass.
 
 Use `engine/memory_plan.py:plan` and `_layer_experts` with the existing
 `SplitKind` rules in `engine/models/{qwen4exp,nemochonk}/split.py`.
-Check native offsets and lengths against Nano's `card_slice`. Extract
-the range checks and row/column gathering from Qwen `Model::mat`,
-`load_card` and `load_experts` (`core/models/qwen4exp/model.cpp`) into
-`core/load` for both loaders. Keep `DirectReader`. Safetensors spans,
+The [split load check](#two-card-load-check) uses Nano's `card_slice`.
+Qwen `Model::mat`, `load_card` and `load_experts` use the range checks
+and gathers in `core/load/split.h`. Nano uses the same column gather
+after `DirectReader` reads each tile. Safetensors spans,
 BF16 conversion with matching scale groups and separate MXFP4 planes
 belong in Nano `load_weights` and `Residency`, outside GGUF conversion.
 
@@ -190,8 +190,8 @@ Both cards consume that host result once per rank.
 
 ### Exchanges and first measurement
 
-Factor Qwen `Model::record`'s `send_peer`/`exchange` and `step` submission
-into shared helpers over `core/ze/ze.h` (`Runtime`, `EventPool`, `List`).
+Qwen `Model::record` and `step` share `Exchange`, `submit_step` and
+`wait_step` in `core/ze/ze.h` with the exchange benchmark.
 One context, per-card queues and submitters. Submit both lists before
 waiting, including across today's synchronous mixer and MoE boundaries.
 Alternate receive buffers, order reuse after the peer consumes them
@@ -246,6 +246,56 @@ shared code. Measure natural placement separately.
 5. Run Qwen3.8 IQ3_S main versus branch end to end on the same hardware.
    Include the short Q8 prompt and streamed-cache cases. The smaller Qwen4
    checkpoint needs a newer model implementation than the spike base.
+
+## Two-card load check
+
+[`check_nemochonk_split.py`](tools/check_nemochonk_split.py) uses
+`model_memory`, `memory_plan` and `card_slice` with the smaller measured
+card capacity and current `MemAvailable`. The native
+[readback](core/tests/nemochonk_split.cpp) first captures the one-card
+trunk on D129 with no experts staged. It compares both devices in 8 MiB
+tiles against that 9,996,280,254-byte file. The checker derives axes from
+projection roles and shapes separately from the loader. All 393 row
+splits, 73 column splits and 590 replicas match byte for byte.
+
+At context 8,704, one slot, eight checkpoints and no draft, both B60s
+report 25,669,140,480 B each. Available host memory is 31,774,392,320 B,
+the shared plan uses 16,119,627,808 B and the floor is 5 GiB. This is
+the conservative state and index budget, before a split forward.
+
+| Bytes | Plan | Readback |
+|---|---:|---:|
+| Trunk per card | 5,203,172,286 | 5,203,172,286 |
+| Packed GPU experts per card | 17,655,889,920 | 17,655,889,920 |
+| Whole host experts | 12,603,949,056 | 12,603,949,056 |
+| Disk experts | 0 | 0 |
+
+Payload excludes alignment. Rounding each trunk allocation to 256 B
+adds 76,098 B per card. Both device counters match the resulting
+22,859,138,304 B. All 12 mapped arena pieces are locked 1 GiB HugeTLB,
+with no 2 MiB HugeTLB, THP or ordinary pages in either pass.
+
+The shipped profile places 10,565 experts on both cards and 3,771
+whole in the arena. A second load reverses the priority within each
+layer for coverage only. Together they check both GPU halves of all
+14,336 experts against fresh reads of the four original planes per ID,
+including W2 scales by column. Host copies match the whole planes.
+The one-card capture and the two placements are load tests only.
+
+Before and after extraction, 530 host tests and 18 native tests pass.
+The IQ3_S GGUF test also compares gathers to mapped BF16, F32 and
+IQ4_NL bytes. On D129, `hc_test` emits the same 4,547,040 bytes of
+labels and checked values for Qwen prompt and decode with one and two
+partials. The shared exchange benchmark verifies both receivers in
+all six chain cases. Neither check is full Qwen inference. The separate
+27 GiB n-gram RAM test exceeds the available budget with the floor.
+
+`checks-7c2/` holds commands, logs, manifests and Qwen outputs. Swap
+pages in/out including probes: Qwen before 118/0, after 5/0, exchange
+24/0, capture 6,462/77,708, interrupted split 10,889/843, complete
+split 1,981/0. The monitor stopped the first attempt on a DNS failure.
+Loki shows no wake, copy-engine reset or binding error in the run
+windows. The complete split sampled at least 30,669,924 KiB available.
 
 ## Two-card decode decision
 
@@ -392,8 +442,8 @@ The original Nano 95B-A7B checkpoint generates text through the same CLI,
 frontend, scheduler, native engine and OpenAI stream used by the
 [serving check](#serving-text-on-one-card). All 72 schedule entries run.
 There is no GGUF conversion or full expert expansion. The model runs on
-one B60. The split and memory planner accept two cards offline; the native
-forward does not yet execute across cards.
+one B60. The [native load check](#two-card-load-check) uses both cards.
+The forward still requires one.
 
 | Source | Use in the spike |
 |---|---|
