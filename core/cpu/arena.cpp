@@ -129,6 +129,15 @@ Arena::Piece Arena::new_piece() {
   return {at, 0, thp};
 }
 
+uint64_t Arena::piece_budget(uint64_t piece_bytes, uint64_t need, uint64_t count) {
+  if (!need || need > piece_bytes) throw std::invalid_argument("anon_arena: invalid allocation size");
+  // A slot cannot straddle pieces, so each full piece loses its unused tail.
+  const auto per_piece = piece_bytes / need;
+  const auto pieces = count / per_piece + (count % per_piece != 0);
+  if (pieces > UINT64_MAX / piece_bytes) throw std::overflow_error("anon_arena: piece budget overflow");
+  return pieces * piece_bytes;
+}
+
 uint8_t *Arena::allocate(uint64_t need) {
   if (!need || need > bytes_) throw std::invalid_argument("anon_arena: invalid allocation size");
   if (pieces_.empty() || bytes_ - pieces_.back().used < need) {

@@ -31,6 +31,10 @@ class Arena {
   Arena(const Arena &) = delete;
   Arena &operator=(const Arena &) = delete;
 
+  // Mapping bytes for count allocations of need bytes each in an empty arena.
+  // Throws invalid_argument for need outside 1..piece_bytes, overflow_error if the total cannot fit.
+  static uint64_t piece_budget(uint64_t piece_bytes, uint64_t need, uint64_t count);
+
   // 1..piece_bytes contiguous bytes, valid until destruction. Mapping and lock failures
   // throw unless ENGINE_UNLOCKED_ARENA permits continuing after a lock failure.
   uint8_t *allocate(uint64_t need);
