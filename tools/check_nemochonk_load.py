@@ -12,6 +12,7 @@ from engine.models import safetensors_architecture
 from engine.models.nemochonk.memory import model_memory
 from engine.models.nemochonk.tensors import read_table
 from tools.check import meminfo_gib
+from tools.nemochonk_products import prepare, verify_products
 from tools.nemochonk_readback import verify
 
 
@@ -51,7 +52,7 @@ def _resident(pid: int, pci: str) -> int:
     return sum(clients.values())
 
 
-def _run(binary: Path, model: Path, output: Path, pci: str, floor: int) -> None:
+def _run(binary: Path, model: Path, output: Path, pci: str, floor: int, *, products: bool) -> None:
     if safetensors_architecture(model) != "nemochonk":
         raise ValueError("expected Nano")
     table = read_table(model)
@@ -75,6 +76,13 @@ def _run(binary: Path, model: Path, output: Path, pci: str, floor: int) -> None:
     print("plan layer/gpu/host/disk", rows)
     output.mkdir()
     cmd = [binary, model, output, pci]
+    layer, gpu, host, _ = rows[0]
+    if products:
+        prepare(output, gpu, host)
+        cmd.append(Path("products"))
+        _, free = _probe(binary, "before")
+        if int(meminfo_gib() * GIB) - mp.arena_bytes < floor + 3 * GIB:
+            raise RuntimeError("not enough host memory for arena, layer staging and floor")
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         assert proc.stdin is not None
         assert proc.stdout is not None
@@ -86,8 +94,10 @@ def _run(binary: Path, model: Path, output: Path, pci: str, floor: int) -> None:
         def watch_card() -> None:
             while not stop.wait(0.5):
                 try:
+                    previous = _resident(proc.pid, pci)
                     _, remaining = map(int, subprocess.check_output([binary, "--probe"], text=True, timeout=5).split())
-                    ours = _resident(proc.pid, pci)
+                    # An entire cache can be freed while Sysman is sampling.
+                    ours = max(previous, _resident(proc.pid, pci))
                     limit = ours + 128 * 2**20 if ours else expected + CORE_RESERVE
                     if free - remaining <= min(limit, expected + CORE_RESERVE):
                         continue
@@ -123,7 +133,10 @@ def _run(binary: Path, model: Path, output: Path, pci: str, floor: int) -> None:
             if proc.poll() is None:
                 proc.terminate()
     _probe(binary, "released")
-    verify(model, output)
+    if products:
+        verify_products(model, output, layer, gpu, host)
+    else:
+        verify(model, output)
 
 
 def main() -> None:
@@ -134,6 +147,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--node", required=True)
     parser.add_argument("--mem-floor", type=int, required=True)
+    parser.add_argument("--products", action="store_true")
     args = parser.parse_args()
     nodes = list(Path("/dev/dri").iterdir())
     if nodes != [Path("/dev/dri") / args.node] or not nodes[0].is_char_device():
@@ -159,7 +173,7 @@ def main() -> None:
     guard = threading.Thread(target=watch, daemon=True)
     guard.start()
     try:
-        _run(args.binary, args.model, args.output, pci, floor)
+        _run(args.binary, args.model, args.output, pci, floor, products=args.products)
     finally:
         done.set()
         guard.join()

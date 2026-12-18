@@ -30,10 +30,12 @@ engine_test(swap_cadence_test SOURCES swap_cadence_test.cpp)
 engine_test(open_model_test SOURCES open_model_test.cpp)
 engine_test(nemochonk_test SOURCES nemochonk_test.cpp)
 # Invoked by tools/check_nemochonk_load.py with a measured placement and a single isolated card.
-add_executable(nemochonk_load nemochonk_load.cpp nemochonk_hash.cpp ${ENGINE_GGML_DIR}/vendor/hash/sha256/sha256.c)
+add_executable(nemochonk_load nemochonk_load.cpp nemochonk_hash.cpp nemochonk_products.cpp nemochonk_qwen.cpp
+               ${ENGINE_GGML_DIR}/vendor/hash/sha256/sha256.c)
 target_include_directories(nemochonk_load PRIVATE ${ENGINE_GGML_DIR}/vendor/hash)
 target_link_libraries(nemochonk_load PRIVATE engine_core engine_ggml engine_warnings)
-add_dependencies(nemochonk_load kernel_mxfp4)
+add_dependencies(nemochonk_load kernel_mxfp4 kernel_moe_mxfp4 kernel_moe_iq4_nl_g1 kernel_moe_iq4_nl_g4
+                 kernel_qgemm_iq4_nl)
 engine_test(shape_test SOURCES shape_test.cpp)
 engine_test(model_values_test SOURCES model_values_test.cpp)
 engine_test(step_in_test SOURCES step_in_test.cpp)

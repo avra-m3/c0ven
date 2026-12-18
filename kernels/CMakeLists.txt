@@ -17,6 +17,7 @@ engine_add_kernel_module(gemm_bf16_t4n2s11 SOURCE kernels/gemm.cl
 add_subdirectory(models/qwen4exp)
 
 engine_add_kernel_module(mxfp4 SOURCE kernels/quant/mxfp4.cl)
+engine_add_kernel_module(moe_mxfp4 SOURCE kernels/quant/moe_mxfp4.cl OPTIONS -cl-intel-256-GRF-per-thread)
 
 # Weight types with matrix-vector and prompt products.
 set(ENGINE_QUANT_TYPES Q8_0 Q4_0 Q5_0 Q5_1 Q2_0 IQ4_NL IQ4_XS Q2_K Q3_K Q4_K Q5_K Q6_K IQ1_S IQ1_M IQ2_XXS IQ2_XS

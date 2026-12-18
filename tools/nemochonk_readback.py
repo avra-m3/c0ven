@@ -3,6 +3,7 @@
 import json
 import re
 from collections import Counter
+from collections.abc import Callable
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
@@ -33,14 +34,8 @@ def _pairs(output: Path) -> dict[tuple[str, str], str]:
     return tiers
 
 
-def verify(model: Path, output: Path) -> None:
-    """Check two or more distinct experts per tier in output against model.
-
-    Both paths are read-only directories. Print hashes and bit comparisons.
-    Raise ValueError on invalid readbacks or differences. File and checkpoint
-    lookup errors propagate.
-    """
-    pairs = _pairs(output)
+def checkpoint_reader(model: Path) -> Callable[[str], npt.NDArray[np.uint8]]:
+    """Read a named U8 matrix from model by file offset. Raise on invalid spans or I/O errors."""
     mapping = json.loads((model / "consolidated.safetensors.index.json").read_bytes())["weight_map"]
 
     @cache
@@ -64,6 +59,18 @@ def verify(model: Path, output: Path) -> None:
             raise ValueError(f"{name}: short read")
         return np.frombuffer(data, np.uint8).reshape(rows, cols)
 
+    return read
+
+
+def verify(model: Path, output: Path) -> None:
+    """Check two or more distinct experts per tier in output against model.
+
+    Both paths are read-only directories. Print hashes and bit comparisons.
+    Raise ValueError on invalid readbacks or differences. File and checkpoint
+    lookup errors propagate.
+    """
+    pairs = _pairs(output)
+    read = checkpoint_reader(model)
     for (layer, expert), tier in pairs.items():
         stem = output / f"{tier}-{layer}-{expert}"
         prefix = f"layers.{layer}.experts.{expert}"
