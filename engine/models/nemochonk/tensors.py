@@ -1,0 +1,225 @@
+"""NemoChonk Nano's physical tensors, including the weights skipped by the text engine."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+from engine.safetensors import Index, Tensor, read_headers, read_index, read_json
+
+LAYER_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+_NANO: dict[str, Any] = {
+    "dim": 3072,
+    "hidden_dim": 12288,
+    "vocab_size": 262144,
+    "tied_embeddings": False,
+    "n_layers": 72,
+    "n_heads": 16,
+    "n_kv_heads": 1,
+    "head_dim": 256,
+    "hybrid_layer_pattern": LAYER_PATTERN,
+    "layer_naming_convention": "megatron",
+    "ffn_type": "squared_relu",
+    "moe": {
+        "num_experts": 512,
+        "num_experts_per_tok": 10,
+        "num_shared_experts": 1,
+        "expert_latent_dim": 768,
+        "expert_hidden_dim": 4096,
+        "expert_latent_rms_norm": True,
+        "shortcut_moe_pos1": True,
+        "experts_fake_quant": "mxfp4",
+        "use_load_balancing_bias": True,
+    },
+    "gdp": {
+        "n_qk_heads": 24,
+        "n_v_heads": 24,
+        "qk_head_dim": 128,
+        "v_head_dim": 64,
+        "conv_kernel_size": 4,
+        "num_householder": 3,
+        "output_gate": "mamba2",
+    },
+    "dsa": {"n_heads": 4, "head_dim": 128, "topk": 2048},
+    "residual": {"wide_residual": {"num_residuals": 3, "wide_embedding": False}},
+    "converted": {"PackMxfp4RoutedExperts": True},
+    "quantization": {
+        "qformat_weight": "fp8_e4m3",
+        "qscheme_weight": "BLOCK",
+        "block_size_in": 32,
+        "block_size_out": 1,
+        "use_ue8m0_for_qscales": True,
+        "quantize_attn_projections": True,
+        "quantize_indexer_q_projection": True,
+    },
+}
+
+
+@dataclass(frozen=True, slots=True)
+class FileTensor(Tensor):
+    """Stored tensor plus inventory role, file layer number (-1 outside text layers) and whether to load its bytes."""
+
+    role: str
+    layer: int
+    loaded: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TensorTable:
+    """Paths indexed by FileTensor.shard, all physical tensors in file order and the checkpoint's params.json."""
+
+    shard_paths: tuple[Path, ...]
+    tensors: tuple[FileTensor, ...]
+    params: dict[str, Any]
+
+
+def _check(actual: dict[str, Any], expected: dict[str, Any], prefix: str = "") -> None:
+    for key, want in expected.items():
+        got = actual.get(key)
+        if type(got) is not type(want):
+            raise ValueError(f"unsupported Nano parameter: {prefix}{key}")
+        if isinstance(want, dict):
+            _check(cast(dict[str, Any], got), cast(dict[str, Any], want), f"{prefix}{key}.")
+        elif got != want:
+            raise ValueError(f"unsupported Nano parameter: {prefix}{key}")
+
+
+def _checkpoint(model: Path) -> tuple[Index, dict[str, Any]]:
+    root = model if model.is_dir() else model.parent
+    params = read_json(root / "params.json")
+    _check(params, _NANO)
+    return read_index(model), params
+
+
+def recognize(model: Path) -> bool:
+    """True for a Nano directory, index or indexed shard with matching params. Unreadable inputs return False."""
+    try:
+        _checkpoint(model)
+    except ValueError, OSError:
+        return False
+    return True
+
+
+def _classify(params: dict[str, Any], headers: tuple[Tensor, ...]) -> tuple[FileTensor, ...]:
+    remaining = {t.name: t for t in headers}
+    classified: dict[str, FileTensor] = {}
+    dim = params["dim"]
+    residuals = params["residual"]["wide_residual"]["num_residuals"]
+    block = params["quantization"]["block_size_in"]
+
+    def add(name: str, *shape: int, dtype: str = "BF16", kind: str = "") -> None:
+        parts = name.split(".")
+        layer = int(parts[1]) if parts[0] == "layers" else -1
+        role = "text." + (kind or parts[2 if layer >= 0 else 0])
+        t = remaining.pop(name, None)
+        if t is None:
+            raise ValueError(f"missing Nano tensor: {name}")
+        if t.dtype != dtype or t.shape != shape:
+            raise ValueError(f"{name}: expected {dtype} {shape}, got {t.dtype} {t.shape}")
+        loaded = role != "text.fp8.qscale_weight"
+        classified[name] = FileTensor(name, dtype, t.shape, t.shard, t.offset, t.nbytes, role, layer, loaded)
+
+    def pair(base: str, rows: int, cols: int, *, packed: bool = False) -> None:
+        if packed:
+            add(f"{base}.weight", rows, cols // 2, dtype="U8", kind="mxfp4.weight")
+            add(f"{base}.weight_scale", rows, cols // block, dtype="U8", kind="mxfp4.weight_scale")
+        else:
+            add(f"{base}.weight", rows, cols, kind="fp8.weight")
+            add(f"{base}.qscale_weight", rows, cols // block, dtype="F32", kind="fp8.qscale_weight")
+
+    def connection(base: str) -> None:
+        for key in ("reader.read_logit", "writer.write_logit", "writer.discount.retention_logit"):
+            add(f"{base}_connection.{key}", residuals)
+
+    def gdp(base: str) -> None:
+        g = params["gdp"]
+        q = g["n_qk_heads"] * g["qk_head_dim"]
+        v = g["n_v_heads"] * g["v_head_dim"]
+        h = g["num_householder"]
+        for key, width in (("q", q), ("k", q * h), ("v", v * h)):
+            add(f"{base}.w{key}.weight", width, dim)
+            add(f"{base}.{key}_conv1d.weight", width, g["conv_kernel_size"])
+        add(f"{base}.decay.A_log", g["n_v_heads"])
+        add(f"{base}.decay.dt_bias", g["n_v_heads"])
+        add(f"{base}.w_beta.weight", g["n_v_heads"] * h, dim)
+        add(f"{base}.w_decay.weight", g["n_v_heads"], dim)
+        add(f"{base}.o_norm.weight", v)
+        add(f"{base}.wo_gate.weight", v, dim)
+        add(f"{base}.wo.weight", dim, v)
+
+    def attention(base: str) -> None:
+        q = params["n_heads"] * params["head_dim"]
+        kv = params["n_kv_heads"] * params["head_dim"]
+        dsa = params["dsa"]
+        width = dsa["head_dim"]
+        pair(f"{base}.wq", q, dim)
+        pair(f"{base}.wk", kv, dim)
+        pair(f"{base}.wv", kv, dim)
+        pair(f"{base}.wo", dim, q)
+        pair(f"{base}.indexer.wq_b", width * dsa["n_heads"], dim)
+        add(f"{base}.indexer.wk.weight", width, dim)
+        add(f"{base}.indexer.weights_proj.weight", dsa["n_heads"], dim)
+        for key in ("weight", "bias"):
+            add(f"{base}.indexer.k_norm.{key}", width)
+            add(f"{base}.indexer.q_input_norm.{key}", dim)
+
+    def experts(base: str) -> None:
+        moe = params["moe"]
+        count = moe["num_experts"]
+        latent = moe["expert_latent_dim"]
+        hidden = moe["expert_hidden_dim"]
+        add(f"{base}.gate.weight", count, dim)
+        add(f"{base}.router_biases", count, dtype="F32")
+        add(f"{base}.shortcut_moe_pre_norm.weight", dim)
+        add(f"{base}.routed_expert_norm.weight", latent)
+        add(f"{base}.routed_expert_down_proj.weight", latent, dim)
+        add(f"{base}.routed_expert_up_proj.weight", dim, latent)
+        pair(f"{base}.shared_experts.w1", hidden, dim)
+        pair(f"{base}.shared_experts.w2", dim, hidden)
+        for expert in range(count):
+            pair(f"{base}.experts.{expert}.w1", hidden, latent, packed=True)
+            pair(f"{base}.experts.{expert}.w2", latent, hidden, packed=True)
+
+    add("tok_embeddings.weight", params["vocab_size"], dim)
+    add("output.weight", params["vocab_size"], dim)
+    add("norm.weight", dim)
+    add("wide_residual_readout.read_logit", residuals)
+    for i, tag in enumerate(params["hybrid_layer_pattern"]):
+        # Shortcut MoE and its FFN connection use the preceding attention layer's file number.
+        base = f"layers.{i - (tag == 'E')}"
+        branch = "attention" if tag in "M*" else "ffn"
+        add(f"{base}.{branch}_norm.weight", dim)
+        connection(f"{base}.{branch}")
+        if tag == "M":
+            gdp(f"{base}.attention")
+        elif tag == "*":
+            attention(f"{base}.attention")
+        elif tag == "E":
+            add(f"{base}.shortcut_moe_reader.read_logit", residuals)
+            experts(base)
+        else:
+            pair(f"{base}.ffn.ffn.w1", params["hidden_dim"], dim)
+            pair(f"{base}.ffn.ffn.w2", dim, params["hidden_dim"])
+
+    for name, t in remaining.items():
+        if name.startswith(("vision_", "patch_merger.", "pre_mm_projector_norm.")):
+            role = "vision"
+        elif name.startswith("mtp_"):
+            base, _, field = name.rpartition(".")
+            if t.dtype == "U8":
+                role = f"mtp.mxfp4.{field}"
+            elif field == "qscale_weight" or (field == "weight" and base + ".qscale_weight" in remaining):
+                role = f"mtp.fp8.{field}"
+            else:
+                role = "mtp.other"
+        else:
+            raise ValueError(f"unexpected Nano tensor: {name}")
+        classified[name] = FileTensor(name, t.dtype, t.shape, t.shard, t.offset, t.nbytes, role, -1, False)
+    return tuple(classified[t.name] for t in headers)
+
+
+def read_table(model: Path) -> TensorTable:
+    """Read a directory, index or shard. Raise ValueError for invalid or incomplete text weights, OSError on I/O."""
+    index, params = _checkpoint(model)
+    return TensorTable(index.shard_paths, _classify(params, read_headers(index)), params)

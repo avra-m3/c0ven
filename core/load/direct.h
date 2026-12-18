@@ -1,4 +1,8 @@
-// O_DIRECT reads bypass the page cache (ADR-0032). Opening a file fails if its filesystem refuses O_DIRECT.
+// O_DIRECT keeps model loads out of the host page cache (ADR-0032). A filesystem that refuses it stops the
+// engine, as for the n-gram table (ADR-0015). read splits the aligned enclosing range into 1 MiB pieces;
+// probe_threads finds the fastest pool size (8 on the T500, docs/measurements/MEASUREMENTS.md#2026-10-16-load-read-rates).
+// read_one uses the caller's thread. Both return the first requested byte inside the aligned buffer.
+// A short final read is valid only when all missing bytes are padding beyond EOF.
 #pragma once
 
 #include <atomic>

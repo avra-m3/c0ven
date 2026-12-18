@@ -46,7 +46,7 @@ from engine.memory_plan import (
     working_file,
     write_working,
 )
-from engine.models import ModelSetup
+from engine.models import ModelSetup, safetensors_architecture
 from engine.models.select import file_family
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
 from engine.seqstate.disk import DiskTier
@@ -143,7 +143,13 @@ class State(Enum):
 
 
 def architecture(model: Path) -> str:
-    """The model implementation selected by the first shard's architecture and embedding width. `model` is any shard."""
+    """The model implementation selected by the first shard's architecture and embedding width, or a safetensors
+    directory, index or shard's identified architecture. `model` is any shard."""
+    if model.is_dir() or model.name.endswith((".safetensors", ".safetensors.index.json")):
+        try:
+            return safetensors_architecture(model)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(str(exc)) from exc
     return file_family(model)
 
 

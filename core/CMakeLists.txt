@@ -15,6 +15,7 @@ add_library(engine_core STATIC
   load/direct.cpp
   load/gguf.cpp
   load/runs.cpp
+  load/safetensors.cpp
   models/open.cpp
   models/shared/qwen-family/dflash_drafter.cpp
   models/shared/qwen-family/groups.cpp
@@ -33,6 +34,7 @@ endif()
 target_include_directories(engine_core_build INTERFACE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/shared
                            ${CMAKE_SOURCE_DIR}/include)
 target_include_directories(engine_core_build SYSTEM INTERFACE ${ENGINE_GGML_INCLUDE_DIR})
+target_include_directories(engine_core SYSTEM PRIVATE ${ENGINE_GGML_DIR}/vendor)
 target_include_directories(engine_core PRIVATE ${ENGINE_GGML_SRC_DIR})
 # The core links no ggml: each library below links one level's (cmake/ggml.cmake), and the tests the first level's.
 target_link_libraries(engine_core_build INTERFACE PkgConfig::LEVEL_ZERO Threads::Threads)
@@ -62,6 +64,7 @@ if(ENGINE_CHECK_LISTS)
 endif()
 
 # Each model adds its own sources; models/open.cpp selects by the GGUF header.
+add_subdirectory(models/nemochonk)
 add_subdirectory(models/qwen4exp)
 add_subdirectory(models/qwen4)
 

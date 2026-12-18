@@ -1,0 +1,139 @@
+#include "models/nemochonk/weights.h"
+
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+#include "load/safetensors.h"
+#include "quant.h"
+
+namespace engine::nemochonk {
+namespace {
+
+constexpr std::string_view kPattern = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+using Shape = std::vector<uint64_t>;
+
+bool includes(const nlohmann::json &params, const nlohmann::json &required) {
+  for (const auto &[key, value] : required.items()) {
+    if (!params.contains(key)) return false;
+    const auto &actual = params.at(key);
+    if (value.is_object() ? !includes(actual, value) : actual != value) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool matches(const SafetensorsSource &source) {
+  return includes(source.params, {
+      {"dim", 3072}, {"n_layers", 72}, {"hybrid_layer_pattern", kPattern}, {"hidden_dim", 12288},
+      {"vocab_size", 262144}, {"n_heads", 16}, {"n_kv_heads", 1}, {"head_dim", 256},
+      {"ffn_type", "squared_relu"}, {"dsa", {{"n_heads", 4}, {"head_dim", 128}}},
+      {"gdp", {{"n_qk_heads", 24}, {"n_v_heads", 24}, {"qk_head_dim", 128}, {"v_head_dim", 64},
+               {"num_householder", 3}, {"conv_kernel_size", 4}}},
+      {"residual", {{"wide_residual", {{"num_residuals", 3}}}}},
+      {"moe", {{"num_experts", 512}, {"num_experts_per_tok", 10}, {"expert_hidden_dim", 4096},
+               {"expert_latent_dim", 768}, {"num_shared_experts", 1}, {"shortcut_moe_pos1", true},
+               {"experts_fake_quant", "mxfp4"}}},
+      {"quantization", {{"block_size_in", 32}, {"block_size_out", 1}, {"qformat_weight", "fp8_e4m3"}}},
+      {"converted", {{"PackMxfp4RoutedExperts", true}}}});
+}
+
+Weights load_weights(const std::string &path) {
+  return load_weights(SafetensorsSource(path));
+}
+
+Weights load_weights(const SafetensorsSource &source) {
+  if (!matches(source)) throw std::runtime_error("params.json: expected NemoChonk Nano MXFP4");
+  auto files = source.read();
+  Weights result{std::move(files.paths)};
+  auto span = [&](const std::string &name, const char *dtype, const Shape &shape) {
+    const auto it = files.tensors.find(name);
+    if (it == files.tensors.end() || it->second.dtype != dtype || it->second.shape != shape)
+      throw std::runtime_error(name + ": missing or wrong dtype or shape");
+    const auto part = it->second.span;
+    files.tensors.erase(it);
+    return part;
+  };
+  auto add = [&](const std::string &name, const Shape &shape, uint32_t type = QT_BF16) {
+    Weight w{type, shape};
+    if (type == QT_MXFP4) {
+      const auto rows = shape[0], cols = shape[1];
+      w.data = span(name, "U8", {rows, cols / 2});
+      w.scale = span(name + "_scale", "U8", {rows, cols / quant_block_values(type)});
+      if (w.data.bytes + w.scale->bytes != rows * cols / quant_block_values(type) * quant_block_bytes(type))
+        throw std::runtime_error(name + ": wrong MXFP4 byte length");
+    } else {
+      w.data = span(name, type == QT_F32 ? "F32" : "BF16", shape);
+    }
+    result.tensors.emplace(name, std::move(w));
+  };
+  add("norm.weight", {3072});
+  add("output.weight", {262144, 3072});
+  add("tok_embeddings.weight", {262144, 3072});
+  add("wide_residual_readout.read_logit", {3});
+  for (size_t i = 0; i < kPattern.size(); ++i) {
+    const char tag = kPattern[i];
+    // Shortcut MoE shares the preceding attention layer's number.
+    const auto layer = "layers." + std::to_string(i - (tag == 'E')) + ".";
+    const auto block = layer + (tag == 'M' || tag == '*' ? "attention" : "ffn");
+    add(block + "_norm.weight", {3072});
+    add(block + "_connection.reader.read_logit", {3});
+    add(block + "_connection.writer.discount.retention_logit", {3});
+    add(block + "_connection.writer.write_logit", {3});
+    const auto a = block + ".";
+    if (tag == 'M') {
+      add(a + "decay.A_log", {24});
+      add(a + "decay.dt_bias", {24});
+      add(a + "k_conv1d.weight", {9216, 4});
+      add(a + "q_conv1d.weight", {3072, 4});
+      add(a + "v_conv1d.weight", {4608, 4});
+      add(a + "o_norm.weight", {1536});
+      add(a + "w_beta.weight", {72, 3072});
+      add(a + "w_decay.weight", {24, 3072});
+      add(a + "wk.weight", {9216, 3072});
+      add(a + "wo.weight", {3072, 1536});
+      add(a + "wo_gate.weight", {1536, 3072});
+      add(a + "wq.weight", {3072, 3072});
+      add(a + "wv.weight", {4608, 3072});
+    } else if (tag == '*') {
+      for (const auto *suffix : {"bias", "weight"}) {
+        add(a + "indexer.k_norm." + suffix, {128});
+        add(a + "indexer.q_input_norm." + suffix, {3072});
+      }
+      add(a + "indexer.weights_proj.weight", {4, 3072});
+      add(a + "indexer.wk.weight", {128, 3072});
+      add(a + "indexer.wq_b.weight", {512, 3072});
+      add(a + "wk.weight", {256, 3072});
+      add(a + "wo.weight", {3072, 4096});
+      add(a + "wq.weight", {4096, 3072});
+      add(a + "wv.weight", {256, 3072});
+    } else if (tag == '-') {
+      add(layer + "ffn.ffn.w1.weight", {12288, 3072});
+      add(layer + "ffn.ffn.w2.weight", {3072, 12288});
+    } else {
+      add(layer + "gate.weight", {512, 3072});
+      add(layer + "router_biases", {512}, QT_F32);
+      add(layer + "routed_expert_down_proj.weight", {768, 3072});
+      add(layer + "routed_expert_norm.weight", {768});
+      add(layer + "routed_expert_up_proj.weight", {3072, 768});
+      add(layer + "shared_experts.w1.weight", {4096, 3072});
+      add(layer + "shared_experts.w2.weight", {3072, 4096});
+      add(layer + "shortcut_moe_pre_norm.weight", {3072});
+      add(layer + "shortcut_moe_reader.read_logit", {3});
+      for (int expert = 0; expert < 512; ++expert) {
+        const auto base = layer + "experts." + std::to_string(expert);
+        add(base + ".w1.weight", {4096, 768}, QT_MXFP4);
+        add(base + ".w2.weight", {768, 4096}, QT_MXFP4);
+      }
+    }
+  }
+  for (const auto &[name, t] : files.tensors) {
+    if (!name.starts_with("mtp_") && !name.starts_with("vision_") && !name.starts_with("patch_merger.") &&
+        !name.starts_with("pre_mm_projector_norm.") && !name.ends_with(".qscale_weight"))
+      throw std::runtime_error(name + ": unexpected Nano tensor");
+  }
+  return result;
+}
+
+}  // namespace engine::nemochonk

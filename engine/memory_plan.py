@@ -125,8 +125,12 @@ class ModelMemory:
     """The maximum supported slot count, if the model limits it."""
     host_kv_only_if_streamed: bool = False
     """Charge main KV host backing only when the pool exceeds the native resident allocation."""
+    ssd_headroom: int | None = None
+    """Required free host bytes after planning, separate from --ram-max. None keeps the default SSD arena margin."""
 
     def __post_init__(self) -> None:
+        if self.ssd_headroom is not None and (not self.ssd_tier or self.ssd_headroom < 0):
+            raise ValueError("an explicit host floor needs an SSD tier and a nonnegative byte count")
         if self.card_weights and len(self.card_weights) != self.cards:
             raise ValueError(f"{len(self.card_weights)} card weights for {self.cards} cards")
         if self.layer_expert_bytes and len(self.layer_expert_bytes) != self.layers:
@@ -569,15 +573,15 @@ def plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     except PlanError as exc:
         if not exc.args[0].startswith("the cards are"):
             raise
-        raise PlanError(f"{exc} {_what_fits(m, o, host_limit(o))}") from None
-    limit = host_limit(o)
+        raise PlanError(f"{exc} {_what_fits(m, o, _plan_limit(m, o))}") from None
+    limit = _plan_limit(m, o)
     if limit is not None and p.host_bytes > limit:
         raise PlanError(
             f"the engine needs {p.host_bytes / GIB:.1f} GiB of host memory ({p.pinned_bytes / GIB:.1f} GiB pinned: "
             f"arena {p.arena_bytes / GIB:.1f}, streamed KV {p.streamed_kv_bytes / GIB:.1f}, checkpoints "
             f"{p.checkpoint_bytes / GIB:.1f}; working set {o.host_working / GIB:.1f}, an estimate"
             f"{f'; Engram cache and staging rings {p.host_caches_bytes / GIB:.1f}' if p.host_caches_bytes else ''}), "
-            f"over the {limit / GIB:.1f} GiB {_limit_name(o)}. {_what_fits(m, o, limit)}"
+            f"over the {limit / GIB:.1f} GiB {_limit_name(_after_floor(m, o))}. {_what_fits(m, o, limit)}"
         )
     return p
 
@@ -622,6 +626,16 @@ def ngram_auto(p: MemoryPlan, mem_total: int | None) -> tuple[bool, int]:
 def host_limit(o: PlanOptions) -> int | None:
     known = [v for v in (o.host_memory, o.ram_max) if v is not None]
     return min(known) if known else None
+
+
+def _after_floor(m: ModelMemory, o: PlanOptions) -> PlanOptions:
+    if m.ssd_headroom is None or o.host_memory is None:
+        return o
+    return replace(o, host_memory=max(0, o.host_memory - m.ssd_headroom))
+
+
+def _plan_limit(m: ModelMemory, o: PlanOptions) -> int | None:
+    return host_limit(_after_floor(m, o))
 
 
 def _limit_name(o: PlanOptions) -> str:
@@ -677,12 +691,13 @@ def _arena_budget(m: ModelMemory, o: PlanOptions, pinned_outside_arena: int) -> 
     """What a model with an SSD tier may give its arena: the reserved huge pages' whole pieces, and what the host can
     spare; the host's part is 0 when it has none to spare, or is not known."""
     reserved = (o.hugetlb_pool or 0) // ARENA_PIECE * ARENA_PIECE
-    limit = host_limit(o)
+    limit = _plan_limit(m, o)
     if limit is None:
         return reserved
     ngram = max(0, m.ngram_bytes - o.ngram_hugetlb) if o.ngram_in_ram else 0
     caches = m.engram_cache + m.ssd_staging_ring + m.prompt_host_ring
-    return reserved + max(0, limit - pinned_outside_arena - o.host_working - ngram - caches - SSD_TIER_HEADROOM)
+    margin = SSD_TIER_HEADROOM if m.ssd_headroom is None else 0
+    return reserved + max(0, limit - pinned_outside_arena - o.host_working - ngram - caches - margin)
 
 
 def _layer_experts(
