@@ -85,7 +85,7 @@ def _calibration(path: Path) -> list[list[int]]:
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != "5911ef481c253a2978d11c239d4bb2d5ad5fa91006ddbbbd05c6889a8299153e":
         raise ValueError("expected the short router fixture")
-    result = []
+    result: list[list[int]] = []
     for layer in range(28):
         counts = [0] * 512
         offset = layer * 34 * 23632 + 27 * (23632 - 80)
@@ -119,7 +119,7 @@ def _run(
     layer, gpu, host, _ = rows[0]
     if routed is not None:
         with (output / "plan").open("w") as layout:
-            profile = _calibration(routed / "profile.bin") if forward else [[] for _ in rows]
+            profile: list[list[int]] = _calibration(routed / "profile.bin") if forward else [[] for _ in rows]
             for row, counts in zip(rows, profile, strict=True):
                 print(*row, *counts, file=layout)
         name = "nemochonk_forward" if forward else "nemochonk_routed"
