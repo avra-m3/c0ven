@@ -22,6 +22,7 @@ _NANO: dict[str, Any] = {
     "hybrid_layer_pattern": LAYER_PATTERN,
     "layer_naming_convention": "megatron",
     "ffn_type": "squared_relu",
+    "squared_relu_tanh_clamp_scale": 16.0,
     "moe": {
         "num_experts": 512,
         "num_experts_per_tok": 10,

@@ -8,6 +8,7 @@
 #include <numeric>
 #include <stdexcept>
 
+#include "activation.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "multirow.h"
@@ -275,10 +276,7 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
     for (size_t i = 0; i < R; i++) {
       float h[kRowsH];
       if (mx) {
-        for (uint32_t r = 0; r < kRowsH; ++r) {
-          const float z = std::max(g[i * kRowsH + r], 0.0f);
-          h[r] = z * z;
-        }
+        for (uint32_t r = 0; r < kRowsH; ++r) h[r] = softcapped_relu2(g[i * kRowsH + r]);
         mxfp4_quantize(h, hq_.data() + js[i] * hq_bytes + (r0 / hblk) * hblk_bytes, kRowsH);
         continue;
       }

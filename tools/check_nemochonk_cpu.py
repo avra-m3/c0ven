@@ -21,6 +21,10 @@ from tools.nemochonk_readback import checkpoint_reader
 Array = npt.NDArray[np.float32]
 
 
+def _activation(x: Array) -> Array:
+    return np.square(np.maximum(16 * np.tanh(x / 16), 0))
+
+
 def _dot(stem: Path, x: Array, weight: Array) -> tuple[Array, float]:
     raw = np.fromfile(stem.with_suffix(stem.suffix + ".q"), np.int8).reshape(len(x), -1, 36)
     scale = raw[:, :, 32:].view("<f4")
@@ -61,10 +65,12 @@ def _check(model: Path, folder: Path, layer: int, ids: list[int], inputs: Array)
             ]
             stem = folder / f"{tokens}-{i}"
             g, dot1 = _dot(stem.with_suffix(".w1"), x, w1)
-            y, dot2 = _dot(stem.with_suffix(".w2"), np.square(np.maximum(g, 0)), w2)
+            hidden = np.fromfile(stem.with_suffix(".hidden"), "<f4").reshape(g.shape)
+            np.testing.assert_array_max_ulp(hidden, _activation(g), maxulp=6)
+            y, dot2 = _dot(stem.with_suffix(".w2"), hidden, w2)
             got = np.fromfile(stem.with_suffix(".out"), "<f4").reshape(x.shape)
             np.testing.assert_array_equal(y, got)
-            ref = np.square(np.maximum(x @ w1.T, 0)) @ w2.T
+            ref = _activation(x @ w1.T) @ w2.T
             mix += np.float32((i + 1) / 10) * ref
             worst[i // 2] = np.maximum(worst[i // 2], [*_error(got, ref), dot1, dot2])
         actual = np.fromfile(folder / f"{tokens}.mix", "<f4").reshape(x.shape)

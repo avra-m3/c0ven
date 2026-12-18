@@ -7,6 +7,7 @@
 #include <iostream>
 #include <stdexcept>
 
+#include "activation.h"
 #include "cpu/mxfp4.h"
 #include "models/nemochonk/residency.h"
 #include "quant.h"
@@ -62,7 +63,8 @@ void verify(Pool &pool, const Path &out, const std::vector<ExpertWeights> &sampl
       const auto &e = sample[i];
       const auto stem = (out / (std::to_string(tokens) + "-" + std::to_string(i))).string();
       auto h = project(stem + ".w1", e.gate, e.gate_scales, x.data(), F, E, tokens);
-      for (auto &v : h) v = v > 0 ? v * v : 0;
+      for (auto &v : h) v = softcapped_relu2(v);
+      save(stem + ".hidden", h.data(), h.size() * sizeof(float));
       auto expected = project(stem + ".w2", e.down, e.down_scales, h.data(), E, F, tokens);
       std::vector<float> y(tokens * E);
       std::vector<CpuExperts::Job> jobs;

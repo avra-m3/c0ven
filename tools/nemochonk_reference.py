@@ -48,6 +48,7 @@ def _capture(
     *,
     gdp_cache: bool,
     mqa_cache: bool,
+    ffn_input: bool = False,
 ) -> None:
     def stream(module: torch.nn.Module, name: str) -> None:
         def load(m: torch.nn.Module, args: tuple) -> None:
@@ -87,11 +88,21 @@ def _capture(
             tensors[f"router.{i + 1}.weights"] = scores.contiguous()
             tensors[f"router.{i + 1}.logits"] = logits.contiguous()
 
+        def check_shared(m: torch.nn.Module, args: tuple) -> None:
+            # Only the routed branch takes its input from the pre-mixer residual.
+            x = tensors[f"ffn_input.{end}"]
+            if args[0].dtype != x.dtype or not torch.equal(args[0].view(torch.int16), x.view(torch.int16)):
+                raise ValueError(f"shared input differs from MLP input at {end}")
+
         end = i
         if layer.mlp is not None:
             end += 1
             layer.ffn_hc.register_forward_pre_hook(lambda m, a: record(m, a, a[0], key=f"residual.{i}"))
+            if ffn_input:
+                layer.mlp.register_forward_pre_hook(lambda m, a: record(m, a, a[0], key=f"ffn_input.{end}"))
             if pattern[end] == "E":
+                if ffn_input:
+                    layer.mlp.shared_experts.register_forward_pre_hook(check_shared)
                 layer.mlp.gate.register_forward_hook(router)
                 layer.mlp.experts.register_forward_hook(lambda m, a, y: record(m, a, y, key=f"routed.{end}"))
                 layer.mlp.shared_experts.register_forward_hook(lambda m, a, y: record(m, a, y, key=f"shared.{end}"))
@@ -124,7 +135,7 @@ def _capture(
 
 
 @torch.inference_mode()
-def _run(out: Path, start: float, gdp_cache: bool, mqa_cache: bool) -> dict[str, object]:
+def _run(out: Path, start: float, gdp_cache: bool, mqa_cache: bool, ffn_input: bool) -> dict[str, object]:
     source = Path(transformers.__file__).parent
     hf = source / "models/mistral5_nemochonk"
     hashes = {
@@ -144,7 +155,7 @@ def _run(out: Path, start: float, gdp_cache: bool, mqa_cache: bool) -> dict[str,
     with torch.device("meta"):
         model = Mistral5NemochonkForCausalLM(weights.config).eval()
     tensors = {}
-    _capture(model, weights, pattern, tensors, gdp_cache=gdp_cache, mqa_cache=mqa_cache)
+    _capture(model, weights, pattern, tensors, gdp_cache=gdp_cache, mqa_cache=mqa_cache, ffn_input=ffn_input)
     length = 0
     cache = None
     greedy = []
@@ -166,6 +177,10 @@ def _run(out: Path, start: float, gdp_cache: bool, mqa_cache: bool) -> dict[str,
                     kv = tensors[f"mqa.{i}.{name}"]
                     if kv.shape != (1, 1, length, 256) or kv.dtype != torch.bfloat16:
                         raise ValueError(f"bad MQA {name} at {i}")
+            if ffn_input and symbol in "-E":
+                x = tensors[f"ffn_input.{i}"]
+                if x.shape != (1, ids.numel(), 3072) or x.dtype != torch.bfloat16:
+                    raise ValueError(f"bad FFN input at {i}")
             if symbol == "E":
                 picks = tensors[f"router.{i}.ids"]
                 scores = tensors[f"router.{i}.weights"]
@@ -215,7 +230,8 @@ def _run(out: Path, start: float, gdp_cache: bool, mqa_cache: bool) -> dict[str,
             " mqa.*: normalized input, q_proj query, o_proj input context, post-step single-head key and value."
             if mqa_cache
             else ""
-        ),
+        )
+        + (" ffn_input.[-/E]: normalized dense or shared expert input [batch,token,width]." if ffn_input else ""),
     )
 
 
@@ -225,6 +241,7 @@ def _main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--gdp-cache", action="store_true", help="save GDP activations and post-step cache")
     parser.add_argument("--mqa-cache", action="store_true", help="save MQA activations and post-step cache")
+    parser.add_argument("--ffn-input", action="store_true", help="save normalized dense and shared expert inputs")
     args = parser.parse_args()
     floor = args.mem_floor << 30
     low = _memory()
@@ -246,7 +263,7 @@ def _main() -> None:
     watcher = threading.Thread(target=guard, daemon=True)
     watcher.start()
     try:
-        manifest = _run(args.output, start, args.gdp_cache, args.mqa_cache)
+        manifest = _run(args.output, start, args.gdp_cache, args.mqa_cache, args.ffn_input)
     finally:
         stop.set()
         watcher.join()

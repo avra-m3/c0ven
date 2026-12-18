@@ -37,7 +37,7 @@ class CpuExperts {
 
   // y = sum over k of w[k] * down_k(silu(gate_k x) * (up_k x)), the experts taken in order, gate_k x and up_k x
   // clamped first when shape.swiglu_limit is above 0.
-  // For two QT_MXFP4 matrices the activation is squared ReLU on W1 alone. All planes are borrowed until return.
+  // For two QT_MXFP4 matrices W1 takes softcapped squared ReLU. All planes are borrowed until return.
   void compute(const ExpertShape &shape, const std::vector<ExpertWeights> &experts, const std::vector<float> &w,
                const float *x, float *y);
 
