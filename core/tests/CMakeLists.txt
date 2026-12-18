@@ -110,3 +110,9 @@ add_test(NAME api_test COMMAND api_test /models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S
 set_tests_properties(api_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 TIMEOUT 900)
 get_property(kernels GLOBAL PROPERTY ENGINE_KERNEL_TARGETS)
 add_dependencies(api_test ${kernels})
+
+# Standalone two-card benchmark. Keep its module out of the GPU tests' dependencies.
+engine_add_kernel_module(nemochonk_exchange SOURCE core/tests/nemochonk_exchange.cl)
+add_executable(nemochonk_exchange nemochonk_exchange.cpp)
+target_link_libraries(nemochonk_exchange PRIVATE engine_core engine_warnings)
+add_dependencies(nemochonk_exchange kernel_nemochonk_exchange)
