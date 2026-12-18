@@ -130,9 +130,9 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
     return device_.back().get();
   };
   const auto before = rt.device_bytes(0);
-  Allocation stage(static_cast<uint8_t *>(rt.alloc_host(slice + DirectReader::kAlign)), Free{rt});
-  if (!stage || reinterpret_cast<uintptr_t>(stage.get()) % DirectReader::kAlign)
-    throw std::runtime_error("unaligned Nano staging buffer");
+  // O_DIRECT needs pinnable process pages. The driver's host mapping can reject pread with EFAULT.
+  auto scratch = aligned_buffer(slice + DirectReader::kAlign);
+  Allocation stage(static_cast<uint8_t *>(rt.alloc_host(slice)), Free{rt});
   ze::List copy(rt, 0, ze::List::immediate, true);
   uint64_t allocated = 0;
   for (auto it = trunk.begin(); it != trunk.end();) {
@@ -151,14 +151,16 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
       const auto &s = w.tensors.at(it->first).data;
       for (uint64_t pos = 0; pos < s.bytes; pos += slice) {
         const auto n = std::min(slice, s.bytes - pos);
-        const auto *src = reader_.read(s.shard, s.offset + pos, n, stage.get());
-        copy.copy(dst + pos, src, n);
+        const auto *src = reader_.read(s.shard, s.offset + pos, n, scratch.get());
+        std::memcpy(stage.get(), src, n);
+        copy.copy(dst + pos, stage.get(), n);
         copy.synchronize();
       }
       dst += padded(s.bytes);
     }
   }
   if (rt.device_bytes(0) - before != allocated) throw std::runtime_error("Nano trunk allocation mismatch");
+  scratch.reset();
 
   uint64_t gpu = 0, host = 0, disk = 0;
   size_t first = 0;

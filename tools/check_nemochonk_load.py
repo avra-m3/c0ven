@@ -28,6 +28,29 @@ def _probe(binary: Path, phase: str) -> tuple[int, int]:
     return total, free
 
 
+def _resident(pid: int, pci: str) -> int:
+    """Bytes charged to this child's xe clients, or zero if fdinfo lacks VRAM accounting."""
+    clients: dict[str, int] = {}
+    try:
+        for path in Path(f"/proc/{pid}/fdinfo").iterdir():
+            try:
+                text = path.read_text()
+            except FileNotFoundError:
+                continue
+            if pci not in text:
+                continue
+            info = dict(line.split(":", 1) for line in text.splitlines() if ":" in line)
+            if "drm-client-id" in info:
+                clients[info["drm-client-id"]] = sum(
+                    int(v.split()[0]) * 1024
+                    for k, v in info.items()
+                    if k.startswith("drm-resident-vram") and v.strip().endswith("KiB")
+                )
+    except OSError:
+        return 0
+    return sum(clients.values())
+
+
 def _run(binary: Path, model: Path, output: Path, pci: str, floor: int) -> None:
     if safetensors_architecture(model) != "nemochonk":
         raise ValueError("expected Nano")
@@ -55,6 +78,27 @@ def _run(binary: Path, model: Path, output: Path, pci: str, floor: int) -> None:
     with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
         assert proc.stdin is not None
         assert proc.stdout is not None
+        stop = threading.Event()
+        # Compare the global change with our xe client, including runtime allocations.
+        # Without fdinfo, bound them by the same reserve used by the planner.
+        expected = mp.weights_per_card + tiers.bytes_of(tiers.vram)
+
+        def watch_card() -> None:
+            while not stop.wait(0.5):
+                try:
+                    _, remaining = map(int, subprocess.check_output([binary, "--probe"], text=True, timeout=5).split())
+                    ours = _resident(proc.pid, pci)
+                    limit = ours + 128 * 2**20 if ours else expected + CORE_RESERVE
+                    if free - remaining <= min(limit, expected + CORE_RESERVE):
+                        continue
+                    print(f"unexpected device use: free_B={remaining} xe_client_B={ours}, stopping load", flush=True)
+                except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                    print(f"device monitor failed: {exc}", flush=True)
+                proc.terminate()
+                return
+
+        monitor = threading.Thread(target=watch_card, daemon=True)
+        monitor.start()
         try:
             print(total - CORE_RESERVE, mp.weights_per_card, mp.arena_bytes, file=proc.stdin)
             for row in rows:
@@ -66,7 +110,7 @@ def _run(binary: Path, model: Path, output: Path, pci: str, floor: int) -> None:
                 if line.strip() == "LOADED":
                     _, remaining = _probe(binary, "loaded")
                     used = free - remaining
-                    print(f"Sysman delta_B={used}")
+                    print(f"Sysman delta_B={used} xe_client_B={_resident(proc.pid, pci)}")
                     if used < mp.weights_per_card + tiers.bytes_of(tiers.vram):
                         raise RuntimeError("device memory delta below planned weight payload")
                     observed = True
@@ -74,6 +118,8 @@ def _run(binary: Path, model: Path, output: Path, pci: str, floor: int) -> None:
             if proc.wait() or not observed:
                 raise RuntimeError(f"load verification failed: exit {proc.returncode}")
         finally:
+            stop.set()
+            monitor.join()
             if proc.poll() is None:
                 proc.terminate()
     _probe(binary, "released")
