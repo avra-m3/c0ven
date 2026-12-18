@@ -13,6 +13,7 @@
 
 #include "models/nemochonk/residency.h"
 #include "nemochonk_hash.h"
+#include "nemochonk_products.h"
 #include "ze/ze.h"
 
 namespace {
@@ -117,7 +118,7 @@ void sample(ze::Runtime &rt, Residency &load, const std::filesystem::path &out) 
   }
 }
 
-void run(const char *path, const char *out, const char *pci) {
+void run(const char *path, const char *out, const char *pci, bool matmul) {
   uint64_t budget, trunk, host;
   require(bool(std::cin >> budget >> trunk >> host), "missing plan");
   std::vector<LayerPlan> plan(28);
@@ -132,7 +133,8 @@ void run(const char *path, const char *out, const char *pci) {
             << " allocated_before_B=" << rt.device_bytes(0) << '\n';
   const auto start = Clock::now();
   const auto weights = load_weights(path);
-  Residency load(rt, weights, plan);
+  auto owner = std::make_unique<Residency>(rt, weights, plan);
+  auto &load = *owner;
   const double elapsed = std::chrono::duration<double>(Clock::now() - start).count();
   std::set<std::pair<uint32_t, uint32_t>> ids;
   uint64_t gpu = 0, arena = 0, disk = 0, dense = 0;
@@ -156,6 +158,7 @@ void run(const char *path, const char *out, const char *pci) {
   std::cout << "LOADED" << std::endl;
   std::string ack;
   require(bool(std::cin >> ack) && ack == "verify", "missing loaded-memory observation");
+  if (matmul) return products(rt, std::move(owner), out);
   sample(rt, load, out);
   std::cout << "device_with_test_scratch_B=" << rt.device_bytes(0) << std::endl;
   verify_resident(rt, weights, load);
@@ -165,7 +168,7 @@ void run(const char *path, const char *out, const char *pci) {
 int main(int argc, char **argv) try {
   std::cout << std::unitbuf;
   if (argc == 2 && std::string(argv[1]) == "--probe") probe();
-  else if (argc == 4) run(argv[1], argv[2], argv[3]);
+  else if (argc == 4 || (argc == 5 && std::string(argv[4]) == "products")) run(argv[1], argv[2], argv[3], argc == 5);
   else throw std::runtime_error("use tools/check_nemochonk_load.py");
   return 0;
 } catch (const std::exception &e) {

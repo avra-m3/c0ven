@@ -1,0 +1,94 @@
+// MXFP4 expert products. Each slot holds matrices of N x K codes followed by one E8M0 byte per 32 values.
+// Assignment a reads x[a * K ..] and writes y[a * N ..]. N is a multiple of 64 and K a multiple of 32.
+#include "builtins.h"
+#include "moe_tile.h"
+
+static inline void init_pairs(local half2 *pairs) {
+  const half values[16] = {0, 0.5h, 1, 1.5h, 2, 3, 4, 6, -0.0h, -0.5h, -1, -1.5h, -2, -3, -4, -6};
+  for (uint i = get_local_id(0); i < 256; i += get_local_size(0))
+    pairs[i] = (half2)(values[i & 15], values[i >> 4]);
+  barrier(CLK_LOCAL_MEM_FENCE);
+}
+
+// Scale before rounding to half. Scale byte 0 (2^-127) rounds every code to signed zero; 255 denotes NaN.
+static inline float scale_f32(uint e) { return as_float(e == 255 ? 0x7fc00000u : e << 23); }
+
+static inline half8 unpack8(uint q, float scale, local const half2 *pairs) {
+  half8 w = (half8)(pairs[q & 255], pairs[(q >> 8) & 255], pairs[(q >> 16) & 255], pairs[q >> 24]);
+  return convert_half8_rte(convert_float8(w) * scale);
+}
+
+// Four adjacent lanes share a scale and read one 32-value block. Reuse each lane's weights for up to four rows.
+REQD_SG __attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void moe_mxfp4_g(global const uchar *cache, ulong slot_bytes, ulong matrix_offset, global const MoeGroup *groups,
+                        global const uint *ngroups, uint N, uint K, global const half *x, global float *y) {
+  if (get_group_id(1) >= *ngroups) return;
+  local half2 pairs[256];
+  init_pairs(pairs);
+  global const MoeGroup *g = groups + get_group_id(1);
+  global const uchar *codes = cache + (ulong)g->slot * slot_bytes + matrix_offset;
+  global const uchar *scales = codes + N * K / 2;
+  const uint r = get_group_id(0) * MOE_WG_ROWS + sg_id() * 4 + sg_lane() / 4;
+  const uint lane = sg_lane() & 3, n = g->n;
+  uint asg[4];
+  float acc[4] = {0};
+  for (uint i = 0; i < 4; i++) asg[i] = i < n ? g->asg[i] : 0;
+  for (uint u = 0; u < K / 32; u++) {
+    uint b = r * (K / 32) + u;
+    uint q = ld_u32(codes + 16 * b + 4 * lane);
+    half8 w = unpack8(q, scale_f32(scales[b]), pairs);
+    for (uint i = 0; i < 4; i++) {
+      if (i < n) {
+        half8 a = vload8(4 * u + lane, x + (ulong)asg[i] * K);
+        acc[i] += dot(convert_float4(a.lo), convert_float4(w.lo)) + dot(convert_float4(a.hi), convert_float4(w.hi));
+      }
+    }
+  }
+  for (uint i = 0; i < 4; i++) {
+    if (i < n) {
+      float v = acc[i] + sg_xor(acc[i], 1);
+      v += sg_xor(v, 2);
+      if (lane == 0) y[(ulong)asg[i] * N + r] = v;
+    }
+  }
+}
+
+// Each lane supplies one output column to DPAS. The 2D reads zero-fill past the tile's last assignment.
+static inline void product_tile(global const uchar *codes, MoeTile t, uint N, uint K, global const half *x,
+                                global float *y, local const half2 *pairs, const uint chunks) {
+  const uint r = get_group_id(0) * 64 + sg_id() * SG_SIZE + sg_lane();
+  global const uchar *scales = codes + N * K / 2;
+  float8 acc[MOE_TILE / 8];
+  for (uint i = 0; i < 4 * chunks; i++) acc[i] = (float8)0;
+  for (uint u = 0; u < K / 32; u++) {
+    uint b = r * (K / 32) + u;
+    uint4 q = vload4(b, (global const uint *)codes);
+    float scale = scale_f32(scales[b]);
+    for (uint h = 0; h < 2; h++) {
+      int8 w = as_int8((half16)(unpack8(q[2 * h], scale, pairs), unpack8(q[2 * h + 1], scale, pairs)));
+      for (uint c = 0; c < chunks; c++) {
+        ushort a[32];
+        sg_load_rows32((global const ushort *)x, K * 2, t.start + t.count, K * 2, 32 * u + 16 * h, t.start + 32 * c, a);
+        for (uint i = 0; i < 4; i++)
+          acc[4 * c + i] = dpas_f16(as_short8(vload8(i, a)), w, acc[4 * c + i]);
+      }
+    }
+  }
+  for (uint i = 0; i < 4 * chunks; i++)
+    for (uint j = 0; j < 8; j++)
+      if (8 * i + j < t.count) y[(ulong)(t.start + 8 * i + j) * N + r] = acc[i][j];
+}
+
+REQD_SG __attribute__((reqd_work_group_size(64, 1, 1)))
+kernel void moe_mxfp4_t(global const uchar *cache, ulong slot_bytes, ulong matrix_offset, global const MoeTile *tiles,
+                        global const uint *ntiles, uint N, uint K, global const half *x, global float *y) {
+  if (get_group_id(1) >= *ntiles) return;
+  local half2 pairs[256];
+  init_pairs(pairs);
+  MoeTile t = tiles[get_group_id(1)];
+  global const uchar *codes = cache + (ulong)t.slot * slot_bytes + matrix_offset;
+  if (t.count <= 32)
+    product_tile(codes, t, N, K, x, y, pairs, 1);
+  else
+    product_tile(codes, t, N, K, x, y, pairs, 2);
+}
