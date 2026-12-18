@@ -1,9 +1,10 @@
-// Single-card Nano text weights and packed routed experts.
+// Nano text weights and packed routed experts.
 #pragma once
 
 #include <array>
 #include <map>
 #include <memory>
+#include <span>
 
 #include "cpu/arena.h"
 #include "cpu/experts.h"
@@ -24,12 +25,19 @@ struct LayerPlan {
 
 enum class Tier { gpu, host, disk };
 
+// Card 0's file slice, relative to the tensor start. Card 1 gets the other half or a replica.
+struct SplitTensor {
+  std::string name;
+  uint64_t rows, row_bytes, stride;
+};
+
 struct ResidentExpert {
   uint32_t layer, id;
   Tier tier;
   uint8_t *data;  // null for disk, otherwise the four parts without gaps
   std::array<DiskSpan, 4> spans;  // W1 codes, W1 scales, W2 codes, W2 scales
   uint32_t slot = UINT32_MAX;  // packed GPU cache slot, absent on host and disk
+  uint8_t *data1 = nullptr;  // card 1's four packed planes for a two-card GPU expert
 
   // Borrow the original planes until compute_many returns. Keep the arena or this expert's lease alive.
   ExpertWeights cpu_weights(const DiskBacking::Lease *lease = nullptr) const;
@@ -39,11 +47,13 @@ std::array<DiskSpan, 4> expert_spans(const Weights &weights, uint32_t layer, uin
 
 class Residency {
  public:
-  // rt must outlive this object. The weights and plan are borrowed only during loading.
-  Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan);
+  // rt must outlive this object. Other inputs are borrowed during loading. For two cards,
+  // supply one slice per loaded file tensor, including expert scales but excluding qscale.
+  Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
+            std::span<const SplitTensor> split = {});
 
   std::vector<ResidentExpert> experts;  // [plan row][expert ID], independent of cache slot
-  std::map<std::string, uint8_t *> trunk;
+  std::map<std::string, uint8_t *> trunk, trunk1;
   DiskBacking &backing() { return backing_; }
   DirectReader &reader() { return reader_; }
   cpu::Arena &arena() { return arena_; }
