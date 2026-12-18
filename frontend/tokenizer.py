@@ -1,6 +1,7 @@
 """The tokenizer and the incremental detokenizer (ADR-0004: Hugging Face `tokenizers`).
 
-The model ships a Hugging Face `tokenizer.json`. The GGUF carries the same vocabulary and merges
+Load Hugging Face `tokenizer.json` or build byte-level BPE from Tekken's ranked bytes.
+For Flash-Next the GGUF carries the same vocabulary and merges
 (`tokenizer.ggml.*`), so without the JSON the tokenizer is rebuilt from them, as the JSON describes it: the normalizer
 and pre-tokenizer that `tokenizer.ggml.pre` names, byte-level BPE, and the added tokens matched whole. For Flash-Next,
 reference/prompts.jsonl checks it end to end (tests/end_to_end/qwen4exp/test_model_text.py).
@@ -8,6 +9,8 @@ reference/prompts.jsonl checks it end to end (tests/end_to_end/qwen4exp/test_mod
 
 from __future__ import annotations
 
+import json
+from base64 import b64decode
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,7 +42,58 @@ USER_DEFINED = 4
 
 
 def from_json(path: Path) -> Tokenizer:
+    """Load Tekken from a file named tekken.json, otherwise a Hugging Face tokenizer.
+
+    File and parser errors propagate. Inconsistent Tekken ranks or sizes raise ValueError.
+    """
+    if path.name == "tekken.json":
+        return _tekken(path)
     return Tokenizer.from_file(str(path))
+
+
+def _tekken(path: Path) -> Tokenizer:
+    data = json.loads(path.read_bytes())
+    config = data["config"]
+    offset: int = config["default_num_special_tokens"]
+    size: int = config["default_vocab_size"]
+    specials: list[str] = []
+    for row in data["special_tokens"]:
+        if row["rank"] != len(specials):
+            raise ValueError("Tekken special ranks must start at zero and be consecutive")
+        specials.append(row["token_str"])
+    if len(specials) != offset or size < offset + 256:
+        raise ValueError("inconsistent Tekken vocabulary sizes")
+
+    # ByteLevel keeps printable bytes and maps the rest in byte order starting at U+0100.
+    alphabet = set(pre_tokenizers.ByteLevel.alphabet())
+    extra = iter(sorted(c for c in alphabet if ord(c) >= 256))
+    chars = [chr(b) if chr(b) in alphabet else next(extra) for b in range(256)]
+    vocab: dict[str, int] = {}
+    pairs: list[tuple[str, str]] = []
+    for rank, row in enumerate(data["vocab"][: size - offset]):
+        raw = b64decode(row["token_bytes"], validate=True)
+        if row["rank"] != rank or not raw or (rank < 256 and raw != bytes([rank])):
+            raise ValueError(f"invalid Tekken vocabulary at rank {rank}")
+        word = "".join(chars[b] for b in raw)
+        # Tekken ranks the result, not the pair. Every split into two earlier entries has that priority.
+        for i in range(1, len(word)):
+            if word[:i] in vocab and word[i:] in vocab:
+                pairs.append((word[:i], word[i:]))
+        vocab[word] = offset + rank
+    vocab.update({s: i for i, s in enumerate(specials)})
+    if len(vocab) != size:
+        raise ValueError("missing or duplicate Tekken tokens")
+    tk = Tokenizer(models.BPE(vocab=vocab, merges=pairs, ignore_merges=True))
+    tk.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(config["pattern"]), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    tk.decoder = decoders.ByteLevel()
+    tk.add_special_tokens(specials)  # pyright: ignore[reportUnknownMemberType]: the stub's list is untyped
+    tk.encode_special_tokens = True  # Chat delimiters are inserted by id. Their spellings in user text are ordinary.
+    return tk
 
 
 def from_vocabulary(tokens: Sequence[str], merges: Sequence[str], token_types: Sequence[int], pre: str) -> Tokenizer:
@@ -82,8 +136,13 @@ def from_vocabulary(tokens: Sequence[str], merges: Sequence[str], token_types: S
 
 
 def encode(tk: Tokenizer, text: str) -> list[int]:
-    """Special tokens in the rendered text are matched whole; nothing is added (the model has no BOS)."""
+    """Encode text without adding tokens. Tekken treats special spellings as text; HF follows its added tokens."""
     return list(tk.encode(text, add_special_tokens=False).ids)
+
+
+def decode(tk: Tokenizer, ids: Sequence[int]) -> str:
+    """Decode token ids together, keeping special tokens and replacing incomplete UTF-8."""
+    return tk.decode(list(ids), skip_special_tokens=False)
 
 
 @dataclass(slots=True)
@@ -101,8 +160,8 @@ class Detokenizer:
 
     def push(self, token_ids: Sequence[int]) -> str:
         self.ids.extend(token_ids)
-        prefix_text = self._decode(self.ids[self._prefix : self._read])
-        text = self._decode(self.ids[self._prefix :])
+        prefix_text = decode(self.tokenizer, self.ids[self._prefix : self._read])
+        text = decode(self.tokenizer, self.ids[self._prefix :])
         if text.endswith("�") or len(text) <= len(prefix_text):
             return ""
         new = text[len(prefix_text) :]
@@ -112,10 +171,7 @@ class Detokenizer:
 
     def flush(self) -> str:
         """Whatever is held back, replacement characters and all: the end of the output."""
-        prefix_text = self._decode(self.ids[self._prefix : self._read])
-        text = self._decode(self.ids[self._prefix :])
+        prefix_text = decode(self.tokenizer, self.ids[self._prefix : self._read])
+        text = decode(self.tokenizer, self.ids[self._prefix :])
         self._prefix = self._read = len(self.ids)
         return text[len(prefix_text) :]
-
-    def _decode(self, ids: Sequence[int]) -> str:
-        return self.tokenizer.decode(list(ids), skip_special_tokens=False)
