@@ -5,7 +5,8 @@ import os
 from pathlib import Path
 
 from engine.memory_plan import MemoryPlan, PlanError
-from engine.models.nemochonk.tensors import LAYER_PATTERN
+from engine.models.nemochonk.split import card_slice
+from engine.models.nemochonk.tensors import LAYER_PATTERN, TensorTable
 
 _SHIPPED = Path(__file__).with_name("routing_profile.tsv")
 _LAYERS = tuple(i - 1 for i, kind in enumerate(LAYER_PATTERN) if kind == "E")
@@ -52,19 +53,28 @@ def routing_counts() -> dict[int, list[int]]:
     return {layer: [0] * _EXPERTS for layer in _LAYERS}
 
 
-def routing_profile(mp: MemoryPlan) -> bytes:
-    """Encode a one-card Nano plan for native open. Raise PlanError for incompatible tiers.
+def routing_profile(mp: MemoryPlan, table: TensorTable | None = None) -> bytes:
+    """Encode Nano tiers and, on two cards, the loaded tensor slices from the required table.
+
+    Raise PlanError for incompatible tiers or a missing split table. Invalid slices raise ValueError or KeyError.
 
     Read layer/expert/count triples from ENGINE_CACHE_DIR/nemochonk-routing_profile.tsv,
     then the shipped profile. Without usable counts, native placement follows expert ID.
     """
     tiers = mp.tiers
-    if mp.cards != 1 or tiers is None or len(tiers.vram) != len(_LAYERS):
-        raise PlanError("expected a single-card Nano tier plan")
+    if mp.cards not in (1, 2) or tiers is None or len(tiers.vram) != len(_LAYERS):
+        raise PlanError("expected a Nano tier plan")
     counts = routing_counts()
     rows: list[str] = []
     for layer, gpu, host, disk in zip(_LAYERS, tiers.vram, tiers.arena, tiers.ssd, strict=True):
         if min(gpu, host, disk) < 0 or gpu + host + disk != _EXPERTS:
             raise PlanError(f"invalid Nano tier capacities at layer {layer}")
         rows.append(" ".join(map(str, (layer, gpu, host, disk, *counts[layer]))))
+    if mp.cards == 2:
+        if table is None:
+            raise PlanError("missing Nano split table")
+        for t in table.tensors:
+            if t.loaded:
+                part = card_slice(t, 0, mp.cards)
+                rows.append(f"{t.name} {part.rows} {part.row_bytes} {part.stride}")
     return ("\n".join(rows) + "\n").encode("ascii")

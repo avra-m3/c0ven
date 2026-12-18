@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-from dataclasses import replace
 from pathlib import Path
 
 from engine.api.interface import PAGE_CELLS, OpenConfig, Tensor
@@ -16,7 +15,7 @@ from engine.scheduler import every_16k as checkpoint_positions
 
 __all__ = ["MAX_SERVE_CARDS", "checkpoint_positions", "draft_dir", "open_config", "vision_file"]
 
-MAX_SERVE_CARDS = 1
+MAX_SERVE_CARDS = 2
 
 # shared/quant.h: both physical planes belong to a single packed format.
 _TYPE = {"BF16": 30, "F32": 0, "U8": 256}
@@ -44,14 +43,14 @@ def open_config(
     """Plan text tensors from a directory, index or shard under the given card and host limits.
 
     Read fresh headers regardless of table_cache. Pass deterministic and the CPU worker count
-    (overridden by ENGINE_CPU_WORKERS) to open. One card gets a native placement; two cards are
-    for offline estimates. Raise PlanError for invalid files, options or drafts.
+    (overridden by ENGINE_CPU_WORKERS) to open. Two cards share one placement and split the
+    resident weights. Raise PlanError for invalid files, options or drafts.
     """
     if model is None or draft is not None or options.ngram_in_ram:
         raise PlanError("NemoChonk needs a text checkpoint without a draft or n-gram table")
     if options.cards not in (1, 2):
         raise PlanError("NemoChonk needs one or two cards")
-    if options.cards == 1 and (options.context % PAGE_CELLS or options.context > 131_072):
+    if options.context % PAGE_CELLS or options.context > 131_072:
         raise PlanError(f"Nano context must be a multiple of {PAGE_CELLS} up to 131072")
     try:
         table = read_table(model)
@@ -77,13 +76,9 @@ def open_config(
         eos_ids=(2,),  # </s> in the checkpoint's Tekken v15 special tokens
         vocab_size=table.params["vocab_size"],
         deterministic=deterministic,
+        max_cards=options.cards,
+        fixed_placement=True,
+        prompt_chunk=min(options.context, 2368),
+        routing_profile=routing_profile(mp, table),
     )
-    if options.cards == 1:
-        config = replace(
-            config,
-            max_cards=1,
-            fixed_placement=True,
-            prompt_chunk=min(options.context, 2368),
-            routing_profile=routing_profile(mp),
-        )
     return config, mp

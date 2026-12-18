@@ -158,20 +158,24 @@ def test_text_plan(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _E
             assert min(vram, arena, ssd) >= 0
             assert vram + arena + ssd == 512
         assert config.experts_cached == plan.experts_cached == sum(tiers.vram)
+        assert config.max_cards == cards <= MAX_SERVE_CARDS
+        assert config.fixed_placement
+        assert config.prompt_chunk == 2368
+        assert config.reserve_bytes == 0
+        layers = sorted(e.layer for e in inventory.values() if e.role == "text.gate")
+        rows = config.routing_profile.splitlines()
+        for row, layer, gpu, arena, ssd in zip(rows[:28], layers, tiers.vram, tiers.arena, tiers.ssd, strict=True):
+            values = list(map(int, row.split()))
+            assert len(values) == 516
+            assert values[:4] == [layer, gpu, arena, ssd]
         if cards == 1:
-            assert config.max_cards == MAX_SERVE_CARDS == 1
-            assert config.fixed_placement
-            assert config.prompt_chunk == 2368
-            assert config.reserve_bytes == 0
-            layers = sorted(e.layer for e in inventory.values() if e.role == "text.gate")
-            rows = config.routing_profile.splitlines()
             assert len(rows) == 28
-            for row, layer, gpu, arena, ssd in zip(rows, layers, tiers.vram, tiers.arena, tiers.ssd, strict=True):
-                values = list(map(int, row.split()))
-                assert len(values) == 516
-                assert values[:4] == [layer, gpu, arena, ssd]
         else:
-            assert not config.routing_profile
+            for row, tensor in zip(rows[28:], config.tensors, strict=True):
+                name, count, width, stride = row.decode().split()
+                assert name == tensor.name
+                assert int(width) <= int(stride)
+                assert int(count) * int(width) == tensor.nbytes // (1 if tensor.split == SplitKind.WHOLE else 2)
         assert tiers.bytes_of(tiers.arena) == plan.arena_bytes
         disk.append(tiers.bytes_of(tiers.ssd))
         print(
@@ -190,6 +194,14 @@ def test_shared_pool(nano: Path):
     assert mp.reserve_per_card == 3 * 28_409_856 + config.pages * PAGE_CELLS * 10_240
     assert mp.streamed_kv_bytes == 0
     assert mp.checkpoint_bytes == options.checkpoints * (28_409_856 + 4)
+
+
+@pytest.mark.parametrize(("kv_tokens", "pages"), [(0, 3 * 514), (2052, 514)])
+def test_split_page_classes(nano: Path, kv_tokens: int, pages: int):
+    options = PlanOptions(cards=2, slots=3, context=2052, kv_tokens=kv_tokens, usable_vram=24 * GIB)
+    config, mp = open_config(nano, options)
+    assert config.pages == mp.pages == pages
+    assert mp.reserve_per_card == 3 * 28_409_856 + pages * PAGE_CELLS * 10_240
 
 
 def test_host_floor_and_cap(nano: Path):

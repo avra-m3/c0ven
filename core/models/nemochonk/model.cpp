@@ -554,9 +554,8 @@ std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) {
   const auto w = load_weights(src);
   if (!opt.routing_profile) throw std::runtime_error("Nano requires a measured routing profile");
   const uint64_t pool = opt.kv_pages ? uint64_t(opt.kv_pages) * KV_PAGE_CELLS : uint64_t(opt.slots) * opt.max_ctx;
-  const auto *test = std::getenv("NANO_SPLIT_CHECK");
-  const bool split_test = opt.max_cards == 2 && test && std::strcmp(test, "1") == 0;
-  if (!opt.slots || (opt.max_cards != 1 && !split_test) || !opt.max_ctx || opt.max_ctx > 131072 || opt.max_ctx % KV_PAGE_CELLS ||
+  if (!opt.slots || (opt.max_cards != 1 && opt.max_cards != 2) || !opt.max_ctx || opt.max_ctx > 131072 ||
+      opt.max_ctx % KV_PAGE_CELLS || opt.kv_pages % opt.max_cards ||
       pool < opt.max_ctx || pool > UINT32_MAX || (opt.kv_resident && opt.kv_resident < opt.max_ctx) ||
       !opt.prompt_chunk || opt.prompt_chunk > 131072 || opt.share_kv || opt.adapt_swaps ||
       !opt.mtp_dir.empty() || !opt.vision_path.empty() || !opt.candidates || opt.candidates > 64)
@@ -576,7 +575,7 @@ std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) {
   }
   file.exceptions(std::ios::badbit);
   std::vector<SplitTensor> split;
-  if (split_test) {
+  if (opt.max_cards == 2) {
     SplitTensor s;
     while (file >> s.name) {
       if (!(file >> s.rows >> s.row_bytes >> s.stride)) throw std::runtime_error("incomplete Nano split");
