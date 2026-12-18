@@ -2,11 +2,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
 #include "models/nemochonk/misses.h"
+#include "models/nemochonk/staging.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -54,6 +56,7 @@ struct Moe::Impl {
   Misses misses{cpu, weights.backing()};
   Experts gpu;
   FFN ffn{router.hc.lib, weights, router.hc.card};
+  std::optional<StageBuffers> stage;
   ze::List list, resident;
   uint32_t *counts = b.alloc<uint32_t>(cap / 8, true);
   uint16_t *read = b.alloc<uint16_t>(cap * E), *norm = b.alloc<uint16_t>(cap * E);
@@ -64,8 +67,8 @@ struct Moe::Impl {
   Router::Selection gate{b.alloc<float>(cap * N), b.alloc<int32_t>(cap * K), b.alloc<float>(cap * K)};
   int32_t *ids = b.alloc<int32_t>(cap * K, true);
   uint8_t *on_host = b.alloc<uint8_t>(cap * K, true);
-  uint16_t *input = b.alloc<uint16_t>(cap * D, true);
-  float *host = b.alloc<float>(cap * K * D, true);
+  uint16_t *input = b.alloc<uint16_t>(D, true);
+  float *host = b.alloc<float>(K * D, true);
   uint64_t *ts = b.alloc<uint64_t>(2, true);
 
   Impl(ze::Runtime &rt, Router r, Residency &w, uint32_t rows, unsigned threads)
@@ -74,7 +77,7 @@ struct Moe::Impl {
         resident(rt, b.card, ze::List::regular) {}
 
   MoeTimes run(uint32_t layer, uint32_t n, const uint16_t *pre, const uint16_t *post,
-               uint16_t *sum, uint16_t *output, const Routes *forced) {
+               uint16_t *sum, uint16_t *output, const Routes *forced, bool prompt) {
     const auto start = Clock::now();
     auto &hc = router.hc;
     const auto prefix = "layers." + std::to_string(layer) + ".";
@@ -104,8 +107,8 @@ struct Moe::Impl {
       const auto id = uint32_t(ids[j]);
       if (id >= N) throw std::runtime_error("router ID out of range");
       const auto &e = entries[id];
-      on_host[j] = e.tier != Tier::gpu;
-      if (on_host[j]) {
+      on_host[j] = !prompt && e.tier != Tier::gpu;
+      if (e.tier != Tier::gpu) {
         jobs.push_back({j / K, id, j % K});
         ++(e.tier == Tier::host ? t.host : t.disk);
       } else {
@@ -113,44 +116,65 @@ struct Moe::Impl {
         ++t.gpu;
       }
     }
-    misses.submit(entries, jobs, n);
+    std::optional<Staging> transfers;
+    if (!prompt) {
+      misses.submit(entries, jobs, n);
+    } else if (!jobs.empty()) {
+      if (!stage)
+        stage.emplace(b.rt, b.card, b.alloc<uint8_t>(StageBuffers::bytes),
+                      b.alloc<uint64_t>(3 * StageBuffers::batches, true));
+      transfers.emplace(*stage, weights.backing(), entries, jobs, t);
+    }
     router.project_input(list, layer, batch, norm, down);
-    if (!jobs.empty()) list.copy(input, down, n * D * sizeof(uint16_t));
+    if (!prompt && !jobs.empty()) list.copy(input, down, D * sizeof(uint16_t));
     list.synchronize();
-    auto future = misses.execute(input, host);
-    // Submit the expert products and independent shared branch together. No dependency
-    // on a host result until the reduction reads the missed ranks in host USM.
+    std::future<MissStats> future;
+    if (!prompt) future = misses.execute(input, host);
+    // Submit the expert products and independent shared branch together. Decode needs
+    // host results only when the reduction reads the missed ranks in host USM.
     resident.reset_list();
     resident.timestamp(ts);
     resident.barrier();
-    gpu.record(resident, cache, n, hits, down, products, n == 1);
+    gpu.record(resident, cache, n, hits, down, products, !prompt);
     resident.barrier();
     resident.timestamp(ts + 1);
     hc.read(resident, n, post, prefix + "ffn_connection.reader", prefix + "ffn_norm", read, norm);
     ffn.record(resident, layer + 1, true, n, counts, norm, scratch, shared);
+    if (transfers) transfers->record(resident, gpu, n, down, products, hits.size());
     resident.close();
-    const auto launch = Clock::now();
-    resident.execute();
-    resident.synchronize();
-    const auto join = Clock::now();
-    const bool pending = future.wait_for(Clock::duration::zero()) != std::future_status::ready;
-    auto stats = future.get();
-    if (pending) t.join_ms = ms(Clock::now() - join);
+    const auto &card = b.rt.cards()[b.card];
+    MissStats stats;
+    Clock::time_point launch, join;
+    if (transfers) {
+      transfers->run(resident, card);
+    } else {
+      launch = Clock::now();
+      resident.execute();
+      resident.synchronize();
+      join = Clock::now();
+      if (future.valid()) {
+        const bool pending = future.wait_for(Clock::duration::zero()) != std::future_status::ready;
+        stats = future.get();
+        if (pending) t.join_ms = ms(Clock::now() - join);
+      }
+    }
     list.launch(hc.lib.get(b.card, "router_bf16", "route_sum"),
                 {products, host, on_host, gate.weights, sum}, n * D / 128, 1, 1, 128);
     router.finish(list, layer, batch, sum, latent, up);
     list.launch(hc.lib.get(b.card, "router_bf16", "route_add"), {shared, up, output}, n * E / 128, 1, 1, 128);
     list.synchronize();
     t.wall_ms = ms(Clock::now() - start);
-    const auto &card = b.rt.cards()[b.card];
     if (t.gpu) t.gpu_ms = 1000. * ((ts[1] - ts[0]) & card.timestamp_mask) / card.timer_hz;
-    t.disk_bytes = stats.disk_bytes;
-    t.read_ms = 1000 * stats.disk_seconds;
-    t.wait_ms = 1000 * stats.disk_wait_seconds;
-    t.cpu_ms = 1000 * stats.cpu_seconds;
-    for (const auto &i : stats.disk)
-      t.read_overlap_ms += std::max(0., ms(std::min(i.end, join) - std::max(i.begin, launch)));
-    t.overlap_ms = overlap(stats, launch, join);
+    t.gpu_ms += t.staged_gpu_ms;
+    if (!prompt) {
+      t.disk_bytes = stats.disk_bytes;
+      t.read_ms = 1000 * stats.disk_seconds;
+      t.wait_ms = 1000 * stats.disk_wait_seconds;
+      t.cpu_ms = 1000 * stats.cpu_seconds;
+      for (const auto &i : stats.disk)
+        t.read_overlap_ms += std::max(0., ms(std::min(i.end, join) - std::max(i.begin, launch)));
+      t.overlap_ms = overlap(stats, launch, join);
+    }
     return t;
   }
 };
@@ -162,8 +186,8 @@ Moe::Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, 
 Moe::~Moe() = default;
 Router::Selection Moe::selected() const { return impl_->gate; }
 MoeTimes Moe::run(uint32_t layer, uint32_t n, const uint16_t *pre, const uint16_t *post,
-                  uint16_t *sum, uint16_t *output, const Routes *forced) {
-  return impl_->run(layer, n, pre, post, sum, output, forced);
+                  uint16_t *sum, uint16_t *output, const Routes *forced, bool prompt) {
+  return impl_->run(layer, n, pre, post, sum, output, forced, prompt || n > 1);
 }
 
 }  // namespace engine::nemochonk
