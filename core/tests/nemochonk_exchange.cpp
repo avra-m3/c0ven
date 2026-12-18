@@ -73,10 +73,10 @@ void run(ze::Runtime &rt, ze::Library &lib, const std::vector<unsigned> &sizes, 
       Word *incoming = path == host ? block(1 - c, 1 - c) : path == peer ? block(c, 1 - c) : own;
       const Word flip = r && path != local ? sender : 0;
       const unsigned groups = sizes[r] / 64;
-      const auto signal = events ? (*events)[2 * r + c] : nullptr;
-      list.launch(produce, {previous, flip, own}, groups, 1, 1, 64, 1, 1, path == host ? signal : nullptr);
-      if (path == peer) list.copy(block(1 - c, c), own, sizes[r] * sizeof(Word), signal);
-      if (events) list.wait({(*events)[2 * r + 1 - c]});
+      ze::Exchange exchange{list, events.get(), 2 * r};
+      list.launch(produce, {previous, flip, own}, groups, 1, 1, 64, 1, 1, path == host ? exchange.signal() : nullptr);
+      if (path == peer) exchange.send(block(1 - c, c), own, sizes[r] * sizeof(Word));
+      exchange.wait_peer();
       list.launch(consume, {own, incoming, seen}, groups, 1, 1, 64);
       previous = seen + 1;
       seen += 2 * sizes[r];
@@ -88,16 +88,15 @@ void run(ze::Runtime &rt, ze::Library &lib, const std::vector<unsigned> &sizes, 
   }
 
   using Clock = std::chrono::steady_clock;
+  auto list_at = [&](unsigned c) -> ze::List & { return *lists[c]; };
   std::array<double, samples> times{};
   for (unsigned t = 0; t < warm + samples; ++t) {
     // Unique (trial, round, sender, word) within this invocation.
     const Word base = ++sequence * trial;
     for (unsigned c : {0u, 1u}) *b[c].seed = base + c * sender;
     const auto start = Clock::now();
-    if (events)
-      for (unsigned i = 0; i < events->size(); ++i) ZE_CHECK(zeEventHostReset((*events)[i]));
-    for (auto &list : lists) list->execute();
-    for (auto &list : lists) list->synchronize();
+    ze::submit_step(events.get(), lists.size(), list_at);
+    ze::wait_step(lists.size(), list_at);
     const double us = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 
     for (auto &read : reads) read->execute();

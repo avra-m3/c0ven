@@ -18,6 +18,7 @@
 #include "ggml.h"
 #include "load/routing.h"
 #include "load/runs.h"
+#include "load/split.h"
 #include "models/qwen4exp/layout.h"
 #include "quant.h"
 #include "util/cache_dir.h"
@@ -27,6 +28,19 @@ namespace engine::qwen4exp {
 using namespace detail;
 
 namespace {
+
+Ranges byte_columns(const GgufTensor &t, const Ranges &cols) {
+  const uint64_t qk = quant_block_values(t.type), bb = quant_block_bytes(t.type);
+  Ranges bytes;
+  for (auto [start, count] : cols) {
+    if (start % qk || count % qk)
+      throw std::runtime_error(t.name + ": a column range does not fall on " + ggml_type_label(t.type) + " blocks");
+    if (start > t.shape[0] || count > t.shape[0] - start)
+      throw std::runtime_error(t.name + ": column range outside the row");
+    bytes.push_back({start / qk * bb, count / qk * bb});
+  }
+  return bytes;
+}
 
 // A routing profile (tools/route_profile.cpp): lines "layer expert count", '#' starting a comment line.
 std::vector<uint64_t> read_routing_profile(const std::string &path, uint32_t layers, uint32_t experts) {
@@ -80,38 +94,24 @@ template DraftPlan *Model::upload<DraftPlan>(Card &, const void *, size_t);
 Model::Mat Model::mat(Card &card, const GgufTensor &t, const Ranges &rows, const Ranges &cols) {
   Mat m;
   m.type = t.type;
-  uint64_t qk = quant_block_values(t.type);
-  uint64_t bpr_full = t.shape[0] / qk;
-  Ranges bc = cols.empty() ? Ranges{{0, bpr_full}} : Ranges{};
-  for (auto &c : cols) {
-    if (c.first % qk || c.second % qk)
-      throw std::runtime_error(t.name + ": a column range does not fall on " + ggml_type_label(t.type) + " blocks");
-    bc.push_back({c.first / qk, c.second / qk});
-  }
-  uint64_t nb = 0, nr = 0;
-  for (auto &r : bc) nb += r.second;
-  for (auto &r : rows) nr += r.second;
+  const uint64_t qk = quant_block_values(t.type), bb = quant_block_bytes(t.type);
+  const auto bc = byte_columns(t, cols);
+  const uint64_t nr = split::checked_count(rows, t.rows());
+  const uint64_t nb = cols.empty() ? t.shape[0] / qk : split::checked_count(bc, t.row_bytes(), bb) / bb;
   m.rows = (uint32_t)nr;
   m.bpr = (uint32_t)nb;
   m.K = (uint32_t)(nb * qk);
-  std::vector<uint8_t> buf(nr * nb * quant_block_bytes(t.type));
+  std::vector<uint8_t> buf(split::gather_bytes(t.bytes, t.row_bytes(), rows, bc, bb));
   if (is_raw(t.type)) {
-    uint8_t *dst = buf.data();
-    uint32_t bb = quant_block_bytes(t.type);
-    for (auto &rr : rows)
-      for (uint64_t r = rr.first; r < rr.first + rr.second; r++)
-        for (auto &c : bc) {
-          std::memcpy(dst, t.data + r * t.row_bytes() + c.first * bb, c.second * bb);
-          dst += c.second * bb;
-        }
+    split::gather(buf, {t.data, t.bytes}, t.row_bytes(), rows, bc, bb);
   } else {
     std::vector<SliceSpec> specs;
     if (cols.empty()) {
-      for (auto &rr : rows) specs.push_back({t.data, t.row_bytes(), rr.first, rr.second, 0, bpr_full});
+      for (auto &rr : rows) specs.push_back({t.data, t.row_bytes(), rr.first, rr.second, 0, nb});
     } else {
       for (auto &rr : rows)
         for (uint64_t r = rr.first; r < rr.first + rr.second; r++)
-          for (auto &c : bc) specs.push_back({t.data, t.row_bytes(), r, 1, c.first, c.second});
+          for (auto &c : bc) specs.push_back({t.data, t.row_bytes(), r, 1, c.first / bb, c.second / bb});
     }
     to_runs(t.type, specs, buf.data());
   }
@@ -590,12 +590,10 @@ void Model::load_card(Card &card) {
     const GgufTensor &t = src(name);
     if (t.type != QT_F32)
       throw std::runtime_error(t.name + " is " + ggml_type_label(t.type) + "; the engine reads it as F32");
-    const float *src = reinterpret_cast<const float *>(t.data);
-    std::vector<float> v;
-    for (auto &r : idx)
-      for (uint64_t i = r.first; i < r.first + r.second; i++)
-        v.insert(v.end(), src + i * width, src + (i + 1) * width);
-    return upload<float>(card, v.data(), v.size() * 4);
+    const uint64_t stride = width * sizeof(float);
+    std::vector<uint8_t> v(split::gather_bytes(t.bytes, stride, idx));
+    split::gather(v, {t.data, t.bytes}, stride, idx);
+    return upload<float>(card, v.data(), v.size());
   };
 
   // The GDN heads of this card: key heads [kh0, kh0 + nkh), value heads kh + gdn_kh j, j-major.
@@ -628,14 +626,18 @@ void Model::load_card(Card &card) {
       L.z = mat(card, src(blk(l, "attn_gate.weight")), z_rows);
       L.out = mat(card, src(blk(l, "ssm_out.weight")), {{0, shape_.embd}}, out_cols);
       {
-        std::vector<uint16_t> v;
+        std::vector<uint8_t> v;
         for (const char *n : {"ssm_alpha.weight", "ssm_beta.weight"}) {
           const GgufTensor &t = src(blk(l, n));
           const std::vector<uint16_t> w = bf16_values(t);
-          const uint64_t K = t.shape[0];
-          for (auto &r : vh) v.insert(v.end(), w.begin() + r.first * K, w.begin() + (r.first + r.second) * K);
+          const uint64_t stride = t.shape[0] * sizeof(uint16_t);
+          const std::span<const uint8_t> bytes{reinterpret_cast<const uint8_t *>(w.data()), w.size() * 2};
+          const auto size = split::gather_bytes(bytes.size(), stride, vh);
+          const auto offset = v.size();
+          v.resize(offset + size);
+          split::gather({v.data() + offset, size}, bytes, stride, vh);
         }
-        L.ab = up16(v);
+        L.ab = upload<uint16_t>(card, v.data(), v.size());
       }
       std::vector<std::pair<uint64_t, uint64_t>> ch;  // conv channels follow qkv's rows
       for (auto &r : qkv_rows) ch.push_back(r);
@@ -817,10 +819,11 @@ void Model::load_experts(bool first) {
   uint64_t per_set = 0;
   for (uint32_t l = 0; l < shape_.layers; l++) {
     const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
-    Card &c0 = *cards_[0];
-    uint64_t gb = runs_bytes(g.type, (uint64_t)c0.ff * (shape_.embd / quant_block_values(g.type)));
-    uint64_t db = runs_bytes(d.type, (uint64_t)shape_.embd * (c0.ff / quant_block_values(d.type)));
     for (auto &card : cards_) {
+      const Ranges ff{{card->c * card->ff, card->ff}};
+      const auto gb = split::gather_bytes(g.bytes / shape_.experts, g.row_bytes(), ff);
+      const auto db = split::gather_bytes(d.bytes / shape_.experts, d.row_bytes(), {{0, shape_.embd}},
+                                          byte_columns(d, ff), quant_block_bytes(d.type));
       Layer &L = card->layers[l];
       L.gu_type = g.type;
       L.down_type = d.type;
@@ -1112,9 +1115,10 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
     L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
              shape_.hc_dim() / 128, 1, 1, 128);
   };
+  auto round = [&](uint32_t layer, uint32_t base) { return ze::Exchange{L, events_.get(), ev(layer, base)}; };
   // next_norm: the norm of the block that follows, done with the combine, or null.
   auto exchange = [&](float *partials, uint32_t layer, uint32_t base, const float *inj, const float *next_norm) {
-    if (C > 1) L.wait({(*events_)[ev(layer, base + (1 - c))]});
+    if (C > 1) round(layer, base).wait_peer();
     const uint32_t lw = shape_.hc_lr + shape_.hc;
     const uint32_t rows_apart = STEP_MAX_ROWS;  // each card's block in ex1_ and ex2_ holds STEP_MAX_ROWS rows
     if (next_norm)
@@ -1131,12 +1135,11 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
   const bool peer = C > 1 && W > 1;
   auto xp_block = [&](const Card &to, uint32_t k) { return to.xp + ((size_t)k * C + c) * STEP_MAX_ROWS * shape_.embd; };
   auto send_peer = [&](uint32_t k, uint32_t layer, uint32_t base) {
-    L.copy(xp_block(*cards_[1 - c], k), xp_block(card, k), (size_t)W * shape_.embd * 4,
-           (*events_)[ev(layer, base + c)]);
+    round(layer, base).send(xp_block(*cards_[1 - c], k), xp_block(card, k), (size_t)W * shape_.embd * 4);
   };
   auto out_product = [&](const Mat &m, float *p1, uint32_t layer) {
     if (W == 1) {
-      matvec(L, card, m, card.oa8, p1, W, (*events_)[ev(layer, c)]);
+      matvec(L, card, m, card.oa8, p1, W, round(layer, 0).signal());
       return;
     }
     if (peer) {
@@ -1145,7 +1148,7 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
       return;
     }
     matvec(L, card, m, card.oa8, card.yo, W);
-    L.copy(p1, card.yo, (size_t)W * shape_.embd * 4, (*events_)[ev(layer, c)]);
+    round(layer, 0).send(p1, card.yo, (size_t)W * shape_.embd * 4);
   };
 
   L.launch(q4("hc_init"), {embed_, plan, card.R}, shape_.hc_dim() / 64, W, 1, 64);
@@ -1201,9 +1204,9 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
       // host memory a pair at a time.
       uint32_t *cand = icand_ + (size_t)Ly.idx * C * STEP_MAX_ROWS * shape_.idx_cand();
       L.launch(q4("idx_cand"), {card.scores, nbl, plan, card.blocks, card.bscores, card.icand, c, C}, W, 1, 1, 1024);
-      L.copy(cand + (size_t)c * STEP_MAX_ROWS * shape_.idx_cand(), card.icand, (size_t)W * shape_.idx_cand() * 4,
-             (*events_)[idx_ev(Ly.idx, c)]);
-      if (C > 1) L.wait({(*events_)[idx_ev(Ly.idx, 1 - c)]});
+      ze::Exchange candidates{L, events_.get(), idx_ev(Ly.idx, 0)};
+      candidates.send(cand + (size_t)c * STEP_MAX_ROWS * shape_.idx_cand(), card.icand, (size_t)W * shape_.idx_cand() * 4);
+      if (C > 1) candidates.wait_peer();
       const uint32_t rows_apart_c = STEP_MAX_ROWS;
       L.launch(q4("idx_merge"), {cand, C, rows_apart_c, plan, card.merged, card.blocks, card.bscores, card.cells,
                                  card.ncells}, W, 1, 1, 1024);
@@ -1284,7 +1287,7 @@ void Model::record(Card &card, uint32_t W, bool kvs) {
       send_peer(1, l, C);
     } else {
       L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, p2},
-               shape_.embd / 64, W, 1, 64, 1, 1, (*events_)[ev(l, C + c)]);
+               shape_.embd / 64, W, 1, 64, 1, 1, round(l, C).signal());
     }
     // The next layer's first norm with this combine, but before layer 1, whose PLE module changes R first.
     normed = l + 1 < shape_.layers && l + 1 != 1;
@@ -1437,8 +1440,8 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
     for (uint32_t q = 0; q < r; q++) first = first && rows[q].slot != rows[r].slot;
     if (first) set_rope(rows[r].slot, rows[r].pos, true);
   }
-  for (uint32_t i = 0; i < events_->size(); i++) ZE_CHECK(zeEventHostReset((*events_)[i]));
-  for (uint32_t c = ncards_; c-- > 0;) cards_[c]->lists.at(key)->execute();
+  auto list_at = [&](uint32_t c) -> ze::List & { return *cards_[c]->lists.at(key); };
+  ze::submit_step(events_.get(), ncards_, [&](uint32_t i) -> ze::List & { return list_at(ncards_ - 1 - i); });
   // The n-gram rows, all read at once while the cards run layer 0 (ADR-0015); they wait for the event before layer 1.
   {
     int32_t t[STEP_MAX_ROWS], p1[STEP_MAX_ROWS], p2[STEP_MAX_ROWS];
@@ -1477,7 +1480,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
     cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
     std::atomic_ref<uint32_t>(ans_seq_[16 * l]).store(step, std::memory_order_release);
   }
-  for (auto &card : cards_) card->lists.at(key)->synchronize();
+  ze::wait_step(ncards_, list_at);
   if (*stuck_) throw std::runtime_error("card 0 gave up waiting for the CPU's experts");
   if (kvs) {
     // The claim may have taken any other slot's pages; a step's slot that read every cell is claimed through its
