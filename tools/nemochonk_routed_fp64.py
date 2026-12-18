@@ -9,9 +9,9 @@ import json
 import math
 import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import BinaryIO, NamedTuple
+from typing import BinaryIO, NamedTuple, Protocol
 
 import numpy as np
 import torch
@@ -26,6 +26,14 @@ from tools.nemochonk_inventory import ROOT
 from tools.nemochonk_readback import checkpoint_reader
 from tools.nemochonk_reference import _memory, _swap
 from tools.nemochonk_router_reference import _REF
+
+
+class _Gate(Protocol):
+    @property
+    def ids(self) -> torch.Tensor: ...
+
+    @property
+    def weights(self) -> torch.Tensor: ...
 
 
 class _Replay(NamedTuple):
@@ -82,7 +90,7 @@ def _matrix(read: Callable[[str], np.ndarray], key: str, rows: int, cols: int) -
 
 
 def _expert_sum(
-    read: Callable[[str], np.ndarray], layer: int, down: torch.Tensor, gates: list[_Replay]
+    read: Callable[[str], np.ndarray], layer: int, down: torch.Tensor, gates: Sequence[_Gate]
 ) -> list[torch.Tensor]:
     # One product per distinct (expert, token), even when gate order or weights differ.
     groups: dict[int, list[tuple[int, int, int]]] = {}
