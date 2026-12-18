@@ -167,3 +167,46 @@ for the miss worker after GPU synchronization. These intervals are not additive.
 `wall_ms` includes routing through the final addition, excluding fixture I/O. Active
 bandwidth divides aligned bytes by summed batch times; wall bandwidth divides the same
 bytes by summed MoE times. Both use decimal GB.
+
+### D129 results
+
+The snapshot's `checks-5h/342-5h-{rs3,rl3}-check.log` records every comparison. Each path
+matches the selected sets for all 952 short and 65,520 long rows. The strict checker exits
+1: per path, 13 routed sums and four MoE outputs exceed the short peak limit, and 15 sums
+and 23 outputs exceed the long peak limit. All pass L2. The independent FP64 check resolves
+all 110 exceptions across both paths (`342-5h-{rs3,rl3}/result-oracle.log`). It checks
+whole layer-steps, including rows inside the direct limits. The largest long relative L2
+is 0.01335 for the sum and 0.01390 for the output.
+
+The long replay starts with 19,743,072,256 host bytes available. Sysman reports 25,669,140,480
+card bytes. The planner includes its usual 1 GiB reserve. Of 14,336 experts, 3,857 are on
+the GPU, 3,238 in the host arena and 7,241 on disk. The two paths have identical hit counts
+(`342-5h-rl3/result/placement.tsv` and `342-5h-rl3-audit.log`).
+
+| Phase | GPU | Host | Disk |
+|---|---:|---:|---:|
+| 2,338 prompt tokens | 198,191 (30.27%) | 147,899 (22.59%) | 308,550 (47.13%) |
+| Two decode steps | 421 (75.18%) | 53 (9.46%) | 86 (15.36%) |
+
+Times in ms, summed over all 28 MoEs (`342-5h-rl3/result/{forced,own}/times.tsv`):
+
+| Routes and step | GPU experts | CPU misses | Disk wait | Overlap | Wall |
+|---|---:|---:|---:|---:|---:|
+| HF 1 | 3.073 | 10.643 | 92.993 | 7.184 | 108.921 |
+| HF 2 | 3.090 | 8.576 | 84.641 | 5.845 | 98.786 |
+| GPU 1 | 3.041 | 12.080 | 36.100 | 7.151 | 54.613 |
+| GPU 2 | 3.088 | 8.691 | 36.740 | 5.968 | 51.730 |
+
+Each path reads 288,849,920 aligned bytes during decode. GPU routing achieves 3.516 GB/s
+active and 2.716 GB/s over MoE wall time. Forced routing achieves 1.549 and 1.391 GB/s.
+Only the GPU-selected active rate falls in the 2.9–6.6 GB/s reference range. Forced
+routing runs first, then GPU routing. Two steps per path cannot
+isolate the cause of the bandwidth difference. Disk wait dominates both. On the long
+GPU-routed prompt, CPU misses take 8.403 s of 12.681 s wall time. Grouping by expert
+reuses a single read across many tokens, but each token still needs both products.
+
+`ENGINE_UNLOCKED_ARENA=1` is set. System swap deltas in/out are 4,044/170,173 pages
+for the short run and 98,866/468,674 for the long run. Minimum available memory is
+9,870,454,784 and 9,344,950,272 bytes respectively. The kernel log query returns no
+copy-engine resets or binding errors (`342-5h-{rs3,rl3}/run.times.kernel.log`).
+These are layer replays with independent inputs, not full-model generation timings.
