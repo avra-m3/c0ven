@@ -1,7 +1,9 @@
 #include "models/nemochonk/mqa.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 
 namespace engine::nemochonk {
 
@@ -15,6 +17,11 @@ void project(ze::List &list, const MQA &m, const std::string &name, uint32_t row
                 (n + 15) / 16, 1, 1, 64);
 }
 }  // namespace
+
+bool MQA::default_fp32_prompt() {
+  const char *mode = std::getenv("NANO_ATTN_FP32");
+  return mode && std::string_view(mode) == "1";
+}
 
 void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
                  const uint16_t *input, Cache cache, uint16_t *index_cache, Selection selected, IndexScratch s,
@@ -44,6 +51,20 @@ void MQA::causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected
   list.launch(lib.get(card, "attention_bf16", "attn_causal"), {pos, selected.cells, selected.count}, rows, 1, 1, 128);
 }
 
+void MQA::record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt, Cache cache,
+                        Selection selected, Scratch s) const {
+  if (fp32_prompt) {
+    if (!s.prompt_context) throw std::invalid_argument("missing FP32 prompt context");
+    list.launch(lib.get(card, "attention_bf16", "p_attn_fp32"),
+                {s.qt, cache.pages, cache.key, cache.value, H, H, 1u, selected.cells, selected.count, prompt,
+                 s.prompt_context, cache.npp}, 1, (rows + 7) / 8, 1, 256);
+  } else {
+    list.launch(lib.get(card, "attention_bf16", "p_attn_xmx"),
+                {s.qt, cache.pages, cache.key, cache.value, H, H, 1u, selected.cells, selected.count, prompt,
+                 s.context, cache.npp, cache.pool_cells}, 1, (rows + 7) / 8, 1, 256);
+  }
+}
+
 void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
                  const StepPlan *step, const uint16_t *input, Cache cache, Selection selected, Scratch s,
                  uint16_t *output) const {
@@ -60,9 +81,14 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
               rows, 1, 1, D);
   if (prompt) {
     list.launch(kernel("attn_transpose"), {s.query, s.qt}, H, rows, 1, D);
-    list.launch(kernel("p_attn_xmx"),
-                {s.qt, cache.pages, cache.key, cache.value, H, H, 1u, selected.cells, selected.count, prompt,
-                 s.prompt_context, cache.npp}, 1, (rows + 7) / 8, 1, 256);
+    record_prompt(list, rows, prompt, cache, selected, s);
+  } else {
+    list.launch(kernel("attn_split"),
+                {s.query, cache.key, cache.value, cache.pages, cache.npp, H, 1u, selected.cells, selected.count,
+                 step, s.part}, 1, 1, budget / 64, D);
+    list.launch(kernel("attn_merge"), {H, selected.count, step, s.part, s.context}, H, 1, 1, D);
+  }
+  if (prompt && fp32_prompt) {
     // Keep PV in FP32 through Wo to avoid rounding the context and the mixer separately.
     auto *wo = weights.trunk.at(prefix + "wo.weight");
     for (uint32_t r = 0; r < rows; r += 8) {
@@ -73,10 +99,6 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                   {s.projection, E, E, counts + r / 8, output + r * E}, E / 64, n, 1, 64);
     }
   } else {
-    list.launch(kernel("attn_split"),
-                {s.query, cache.key, cache.value, cache.pages, cache.npp, H, 1u, selected.cells, selected.count,
-                 step, s.part}, 1, 1, budget / 64, D);
-    list.launch(kernel("attn_merge"), {H, selected.count, step, s.part, s.context}, H, 1, 1, D);
     linear("wo.weight", E, Q, s.context, output);
   }
 }

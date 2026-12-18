@@ -43,9 +43,6 @@ inline uint32_t step_width(uint32_t n) {
     if (W >= n) return W;
   return STEP_MAX_ROWS;
 }
-// A prompt token's weight in the swap counts against a written token's 1: there are many, and decode is what the
-// cache serves.
-inline constexpr float kPromptRouting = 0.05f;
 // The main layers whose outputs DFlash 2 reads, in the order of its features (zero-based; the model's
 // target_layer_ids).
 inline constexpr uint32_t kDfTargetLayers[DF_LAYERS] = {5, 15, 25, 35, 45};

@@ -1,4 +1,4 @@
-"""Load and check a text checkpoint on a single isolated render node. No inference."""
+"""Check loading, expert products or routed replay on a single isolated render node."""
 
 import argparse
 import os
@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 
 from engine.api.interface import CORE_RESERVE
-from engine.memory_plan import GIB, PlanOptions, plan
+from engine.memory_plan import GIB, MemoryPlan, PlanOptions, plan
 from engine.models import safetensors_architecture
 from engine.models.nemochonk.memory import model_memory
 from engine.models.nemochonk.tensors import read_table
@@ -44,16 +44,16 @@ def _resident(pid: int, pci: str) -> int:
             info = dict(line.split(":", 1) for line in text.splitlines() if ":" in line)
             if "drm-client-id" in info:
                 clients[info["drm-client-id"]] = sum(
-                    int(v.split()[0]) * 1024
+                    int(v.split()[0]) * {"B": 1, "KiB": 1024, "MiB": 2**20, "GiB": 2**30}[v.split()[1]]
                     for k, v in info.items()
-                    if k.startswith("drm-resident-vram") and v.strip().endswith("KiB")
+                    if k.startswith("drm-resident-vram") and len(v.split()) == 2
                 )
     except OSError:
         return 0
     return sum(clients.values())
 
 
-def _run(binary: Path, model: Path, output: Path, pci: str, floor: int, *, products: bool) -> None:
+def _placement(binary: Path, model: Path, floor: int) -> tuple[MemoryPlan, list[tuple[int, int, int, int]], int, int]:
     if safetensors_architecture(model) != "nemochonk":
         raise ValueError("expected Nano")
     table = read_table(model)
@@ -75,12 +75,27 @@ def _run(binary: Path, model: Path, output: Path, pci: str, floor: int, *, produ
         f"disk_B={tiers.bytes_of(tiers.ssd)}"
     )
     print("plan layer/gpu/host/disk", rows)
+    return mp, rows, total, free
+
+
+def _run(
+    binary: Path, model: Path, output: Path, pci: str, floor: int, *, products: bool, routed: Path | None, case: str
+) -> None:
+    mp, rows, total, free = _placement(binary, model, floor)
+    tiers = mp.tiers
+    assert tiers is not None
     output.mkdir()
     cmd = [binary, model, output, pci]
     layer, gpu, host, _ = rows[0]
-    if products:
+    if routed is not None:
+        with (output / "plan").open("w") as layout:
+            for row in rows:
+                print(*row, file=layout)
+        cmd = [binary.with_name("nemochonk_routed"), model, routed, output, Path(case), Path(pci)]
+    elif products:
         prepare(output, gpu, host)
         cmd.append(Path("products"))
+    if products or routed is not None:
         _, free = _probe(binary, "before")
         if int(meminfo_gib() * GIB) - mp.arena_bytes < floor + 3 * GIB:
             raise RuntimeError("not enough host memory for arena, layer staging and floor")
@@ -93,13 +108,13 @@ def _run(binary: Path, model: Path, output: Path, pci: str, floor: int, *, produ
         expected = mp.weights_per_card + tiers.bytes_of(tiers.vram)
 
         def watch_card() -> None:
-            while not stop.wait(0.5):
+            while not stop.wait(0.05 if routed is not None else 0.5):
                 try:
                     previous = _resident(proc.pid, pci)
                     _, remaining = map(int, subprocess.check_output([binary, "--probe"], text=True, timeout=5).split())
                     # An entire cache can be freed while Sysman is sampling.
                     ours = max(previous, _resident(proc.pid, pci))
-                    limit = ours + 128 * 2**20 if ours else expected + CORE_RESERVE
+                    limit = ours + 128 * 2**20 if ours or routed is not None else expected + CORE_RESERVE
                     if free - remaining <= min(limit, expected + CORE_RESERVE):
                         continue
                     print(f"unexpected device use: free_B={remaining} xe_client_B={ours}, stopping load", flush=True)
@@ -111,10 +126,11 @@ def _run(binary: Path, model: Path, output: Path, pci: str, floor: int, *, produ
         monitor = threading.Thread(target=watch_card, daemon=True)
         monitor.start()
         try:
-            print(total - CORE_RESERVE, mp.weights_per_card, mp.arena_bytes, file=proc.stdin)
-            for row in rows:
-                print(*row, file=proc.stdin)
-            proc.stdin.flush()
+            if routed is None:
+                print(total - CORE_RESERVE, mp.weights_per_card, mp.arena_bytes, file=proc.stdin)
+                for row in rows:
+                    print(*row, file=proc.stdin)
+                proc.stdin.flush()
             observed = False
             for line in proc.stdout:
                 print(line, end="")
@@ -134,6 +150,8 @@ def _run(binary: Path, model: Path, output: Path, pci: str, floor: int, *, produ
             if proc.poll() is None:
                 proc.terminate()
     _probe(binary, "released")
+    if routed is not None:
+        return
     if products:
         verify_products(model, output, layer, gpu, host)
     else:
@@ -148,7 +166,10 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--node", required=True)
     parser.add_argument("--mem-floor", type=int, required=True)
-    parser.add_argument("--products", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--products", action="store_true")
+    mode.add_argument("--routed", type=Path, help="input.bin and calibration profile.bin for nemochonk_routed")
+    parser.add_argument("--case", choices=("short", "long"), default="short")
     args = parser.parse_args()
     nodes = list(Path("/dev/dri").iterdir())
     if nodes != [Path("/dev/dri") / args.node] or not nodes[0].is_char_device():
@@ -166,15 +187,17 @@ def main() -> None:
         nonlocal low
         while not done.wait(0.05):
             low = min(low, int(meminfo_gib() * GIB))
-            if low < floor:
-                print(f"MemAvailable floor breached at {low} B; terminating proof container", flush=True)
+            if low < floor + (GIB // 2 if args.routed is not None else 0):
+                print(f"MemAvailable guard at {low} B; terminating proof container", flush=True)
                 print(f"pswpin/pswpout before={before} after={swap_pages()}", flush=True)
                 os._exit(1)
 
     guard = threading.Thread(target=watch, daemon=True)
     guard.start()
     try:
-        _run(args.binary, args.model, args.output, pci, floor, products=args.products)
+        _run(
+            args.binary, args.model, args.output, pci, floor, products=args.products, routed=args.routed, case=args.case
+        )
     finally:
         done.set()
         guard.join()

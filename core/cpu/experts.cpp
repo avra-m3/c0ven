@@ -167,8 +167,10 @@ void CpuExperts::compute(const ExpertShape &s, const std::vector<ExpertWeights> 
 }
 
 void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs, uint32_t ntok, const float *x,
-                              uint64_t x_stride, float *y, uint64_t y_stride) {
+                              uint64_t x_stride, float *y, uint64_t y_stride, std::span<const size_t> scatter) {
   const uint32_t E = s.n_embd, F = s.n_ff, n = (uint32_t)jobs.size();
+  if (!scatter.empty() && (scatter.size() != jobs.size() || !mxfp4(s) || y_stride < E))
+    throw std::invalid_argument("invalid MXFP4 output rows");
   if (n == 0) {
     for (uint32_t t = 0; t < ntok; t++)
       for (uint32_t i = 0; i < E; i++) y[t * y_stride + i] = 0.0f;
@@ -222,8 +224,12 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
       for (size_t r = r0; r < r1; ++r) {
         float v[kRowsTogether];
         mxfp4_dot(k, codes + r * (k / 2), scales + r * (k / 32), a, count, v);
-        for (uint32_t i = 0; i < count; ++i)
-          out[(down ? js[first + i] * kRowsDown : (first + i) * kRowsH) + r - r0] = v[i];
+        for (uint32_t i = 0; i < count; ++i) {
+          if (down && !scatter.empty())
+            y[scatter[js[first + i]] * y_stride + r] = v[i];
+          else
+            out[(down ? js[first + i] * kRowsDown : (first + i) * kRowsH) + r - r0] = v[i];
+        }
       }
     }
   };
@@ -292,9 +298,16 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
     for (uint32_t j : js)
       dq->from_float(hf_.data() + (size_t)j * F + (size_t)b * hr, hq_.data() + j * hq_bytes + (size_t)(b * hr / hblk) * hblk_bytes, hr);
   };
-  // Down: tasks of kRowsDown rows of every expert, each summing its rows of y over the jobs in order.
+  // Summed outputs need one task per row tile across all experts to preserve addition order.
+  // Scattered outputs are disjoint, so each expert's tiles can run independently.
   const uint32_t et = (E + kRowsDown - 1) / kRowsDown;
+  const uint64_t ndown = scatter.empty() ? et : uint64_t(nd) * et;
   auto down = [&](uint64_t t) {
+    if (!scatter.empty()) {
+      const uint32_t r0 = uint32_t(t % et) * kRowsDown;
+      packed_rows(uint32_t(t / et), r0, std::min(E, r0 + kRowsDown), true, nullptr);
+      return;
+    }
     const uint32_t r0 = (uint32_t)t * kRowsDown, r1 = std::min(E, r0 + kRowsDown);
     thread_local std::vector<float> outv;
     outv.resize((size_t)n * kRowsDown);
@@ -326,7 +339,7 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
     // One pool job, so the workers wake once: the down tasks come after every gate and up task, and wait for them
     // to finish. The pool hands out tasks in order, so by then each of those is running on some thread.
     std::atomic<uint64_t> gu_done{0};
-    pool_.run(ngu + et, [&](uint64_t task) {
+    pool_.run(ngu + ndown, [&](uint64_t task) {
       if (task < ngu) {
         gate_up(task);
         gu_done.fetch_add(1, std::memory_order_release);
@@ -340,7 +353,7 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
   // n_ff no multiple of h's rows: h whole, after every row's gate and up.
   pool_.run(ngu, gate_up);
   pool_.run(n, [&](uint64_t j) { dq->from_float(hf_.data() + j * F, hq_.data() + j * hq_bytes, F); });
-  pool_.run(et, down);
+  pool_.run(ndown, down);
 }
 
 }  // namespace engine

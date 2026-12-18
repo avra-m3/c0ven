@@ -3,6 +3,22 @@
 #include "builtins.h"
 #include "moe_tile.h"
 
+// Gather in product order. Assignment numbers keep their original row and rank across tiles.
+// Groups (width / 128, assignments), 128. Decode needs float input for quantize_a8.
+kernel void moe_gather_bf16(global const ushort *x, global const uint *asg, uint ranks, uint width,
+                            uint decode, global void *dst) {
+  uint a = get_group_id(1), i = get_global_id(0);
+  float v = bf16_to_f32(x[(ulong)(asg[a] / ranks) * width + i]);
+  if (decode) ((global float *)dst)[a * width + i] = v;
+  else ((global half *)dst)[a * width + i] = convert_half_rte(v);
+}
+
+// Only resident assignments have a source row. Leave the other ranks for the miss path.
+kernel void moe_scatter_f32(global const float *src, global const uint *asg, uint width, global float *y) {
+  uint a = get_group_id(1), i = get_global_id(0);
+  y[(ulong)asg[a] * width + i] = src[a * width + i];
+}
+
 static inline void init_pairs(local half2 *pairs) {
   const half values[16] = {0, 0.5h, 1, 1.5h, 2, 3, 4, 6, -0.0h, -0.5h, -1, -1.5h, -2, -3, -4, -6};
   for (uint i = get_local_id(0); i < 256; i += get_local_size(0))

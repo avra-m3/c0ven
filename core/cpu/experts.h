@@ -3,7 +3,9 @@
 // first converted to each weight type's dot-product type (docs/spec/MODEL_LAYER.md, section 6).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #include "util/parallel.h"
@@ -48,8 +50,10 @@ class CpuExperts {
     uint32_t tok = 0;
     float w = 0;
   };
+  // For MXFP4, an optional distinct output row per job scatters unweighted products. The caller
+  // supplies space through the largest row index. Other rows are untouched.
   void compute_many(const ExpertShape &shape, const std::vector<Job> &jobs, uint32_t ntok, const float *x,
-                    uint64_t x_stride, float *y, uint64_t y_stride);
+                    uint64_t x_stride, float *y, uint64_t y_stride, std::span<const size_t> scatter = {});
 
   // The rows of h compute_many makes at a time in its one pool job: 32, or one block of the down's dot-product type
   // when that is longer. 0 when n_ff is not a multiple of them; compute_many then runs three pool jobs, which is slower.

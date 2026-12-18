@@ -26,6 +26,27 @@ REQD_SG __kernel void route_sigmoid(__global const float *logits, __global const
   }
 }
 
+// One writer per latent channel. The rank order follows the gate; all ten
+// contributions accumulate in FP32 before the BF16 boundary at latent RMSNorm.
+__kernel void route_sum(__global const float *products, __global const float *misses,
+                        __global const uchar *on_host, __global const float *weights,
+                        __global ushort *sum) {
+  uint i = get_global_id(0), row = i / 768, col = i % 768;
+  float v = 0;
+  for (uint k = 0; k < RT_USED; k++) {
+    uint job = row * RT_USED + k;
+    float x = (on_host[job] ? misses : products)[job * 768 + col];
+    v = fma(x, weights[job], v);
+  }
+  sum[i] = f32_to_bf16(v);
+}
+
+__kernel void route_add(__global const ushort *shared_out, __global const ushort *up,
+                        __global ushort *output) {
+  uint i = get_global_id(0);
+  output[i] = f32_to_bf16(bf16_to_f32(shared_out[i]) + bf16_to_f32(up[i]));
+}
+
 // One work-group per token after the expert reduction.
 REQD_SG __kernel void latent_norm(__global const ushort *sum, __global const ushort *gamma, uint width,
                                  float eps, __global ushort *norm) {

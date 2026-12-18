@@ -8,7 +8,12 @@
 #define ATT_KV 1
 #define ATT_D 256
 #define ATT_CELLS 2048
+#define ATT_TWO_PASS
 #include "attention_prompt.h"
+#undef ATT_TWO_PASS
+#define ATT_FP32_PV
+#include "attention_prompt.h"
+#undef ATT_FP32_PV
 #include "attention_decode.h"
 
 __kernel void attn_causal(uint pos, __global uint *cells, __global uint *count) {

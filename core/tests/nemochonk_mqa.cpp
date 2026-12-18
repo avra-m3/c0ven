@@ -56,7 +56,8 @@ int main(int argc, char **argv) try {
   auto bf16 = [&](size_t n) { return static_cast<uint16_t *>(alloc(n * 2)); };
   auto f32 = [&](size_t n) { return static_cast<float *>(alloc(n * 4)); };
   MQA::Scratch scratch{f32(8 * Q), f32(MQA::parts), bf16(capacity * Q), bf16(capacity * D),
-                       bf16(capacity * D), bf16(capacity * Q), bf16(capacity * Q), f32(capacity * Q)};
+                       bf16(capacity * D), bf16(capacity * Q), bf16(capacity * Q)};
+  if (mqa.fp32_prompt) scratch.prompt_context = f32(capacity * Q);
   MQA::Selection selected{static_cast<uint32_t *>(alloc(capacity * budget * 4)),
                           static_cast<uint32_t *>(alloc(capacity * 4))};
   auto *input = bf16(capacity * E), *output = bf16(capacity * E);
@@ -109,9 +110,7 @@ int main(int argc, char **argv) try {
     ze::List batch(rt, 0, ze::List::regular);
     batch.timestamp(ts);
     batch.barrier();
-    batch.launch(lib.get(0, "attention_bf16", "p_attn_xmx"),
-                 {scratch.qt, cache.pages, cache.key, cache.value, MQA::H, MQA::H, 1u, selected.cells,
-                  selected.count, pp, scratch.prompt_context, cache.npp}, 1, (prompt + 7) / 8, 1, 256);
+    mqa.record_prompt(batch, prompt, pp, cache, selected, scratch);
     batch.barrier();
     batch.timestamp(ts + 1);
     batch.close();
@@ -128,9 +127,10 @@ int main(int argc, char **argv) try {
     std::array<double, 9> times;
     for (auto &t : times) t = run() * 1e6;
     std::sort(times.begin(), times.end());
-    std::printf("p_attn_xmx layer=%u prompt=%u isolated warmup_ms=%.2f samples=%zu launches/sample=1 "
+    std::printf("%s layer=%u prompt=%u isolated warmup_ms=%.2f samples=%zu launches/sample=1 "
                 "us/launch min/median/max=%.3f/%.3f/%.3f\n",
-                layer, prompt, warmup * 1e3, times.size(), times.front(), times[times.size() / 2], times.back());
+                mqa.fp32_prompt ? "p_attn_fp32" : "p_attn_xmx", layer, prompt, warmup * 1e3, times.size(),
+                times.front(), times[times.size() / 2], times.back());
   };
   uint32_t layers = 0, poison = 0x7fc07fc0;
   for (uint32_t i = 0; i < pattern.size(); ++i) {
@@ -152,7 +152,7 @@ int main(int argc, char **argv) try {
         list.fill(selected.cells, &poison, 4, size_t(rows) * budget * 4);
         list.fill(selected.count, &poison, 4, rows * 4);
         list.fill(scratch.context, &poison, 4, size_t(rows) * Q * 2);
-        if (!step) list.fill(scratch.prompt_context, &poison, 4, size_t(rows) * Q * 4);
+        if (!step && mqa.fp32_prompt) list.fill(scratch.prompt_context, &poison, 4, size_t(rows) * Q * 4);
         if (sparse) {
           list.fill(index_scratch.scores, &poison, 4, size_t(rows) * length * sizeof(float));
           mqa.select(list, i, rows, counts, pos, 0u, input, cache, index_cache, selected, index_scratch,
@@ -170,7 +170,7 @@ int main(int argc, char **argv) try {
         }
         save(scratch.query, size_t(rows) * Q * 2, sparse);
         // The replay ABI records BF16 context even when Wo consumed FP32.
-        if (!step)
+        if (!step && mqa.fp32_prompt)
           for (uint32_t r = 0; r < rows; r += 8)
             list.launch(lib.get(0, "common", "to_bf16_rows"),
                         {scratch.prompt_context + r * Q, Q, Q, counts + r / 8, scratch.context + r * Q},

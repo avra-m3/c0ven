@@ -8,6 +8,7 @@
 #include <thread>
 #include <utility>
 
+#include "load/routing.h"
 #include "load/runs.h"
 #include "models/qwen4exp/model_impl.h"
 
@@ -30,7 +31,7 @@ void Model::note_prompt_routing() {
   const uint32_t z = 0;
   cards_[0]->up->fill(P->prof, &z, 4, v.size() * 4);
   cards_[0]->up->synchronize();
-  for (size_t i = 0; i < v.size(); i++) use_[i] += kPromptRouting * (float)v[i];
+  add_prompt_routing(use_, v);
 }
 
 // A round applies the previous round's choice: the incoming experts' halves into their cache slots and the maps,

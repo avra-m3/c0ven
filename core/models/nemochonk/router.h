@@ -26,6 +26,8 @@ struct Router {
   void begin(ze::List &list, uint32_t layer, Batch batch, const uint16_t *pre_mixer, uint16_t *read,
              uint16_t *norm, uint16_t *down, Selection selected) const;
   void gate(ze::List &list, uint32_t layer, Batch batch, const uint16_t *norm, Selection selected) const;
+  // Kept separate so the disk reads can start as soon as gate IDs reach the host.
+  void project_input(ze::List &list, uint32_t layer, Batch batch, const uint16_t *norm, uint16_t *down) const;
 
   // Apply RMSNorm after the weighted expert sum [rows,latent], then project back to [rows,E].
   void finish(ze::List &list, uint32_t layer, Batch batch, const uint16_t *sum, uint16_t *norm, uint16_t *up) const;

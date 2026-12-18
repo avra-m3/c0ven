@@ -15,11 +15,15 @@ page tables, padding and scratch space.
 
 ## Prompt attention precision
 
-The BF16 prompt path keeps scaled QK scores, online softmax, PV and the input to the output
+Prompt attention defaults to two passes on XMX, with BF16 QK operands, probabilities and
+context. Its pooled long-prompt relative L2 against FP64 is 0.008937; HF's is 0.008936.
+Two of 48 comparisons exceed the HF peak limit; both pass the mixer rule below.
+
+`NANO_ATTN_FP32=1` keeps scaled QK scores, online softmax, PV and the input to the output
 projection in FP32. It rounds the mixer output to BF16. The eager reference rounds the scores,
 probabilities and context to BF16. The comparison against HF retains its original limits.
 
-On the 2,338-token document and 27-token chat, respectively, 12 of 48 and 4 of 128 mixer
+With that opt-in on the 2,338-token document and 27-token chat, respectively, 12 of 48 and 4 of 128 mixer
 comparisons exceed the HF peak/RMS limit of 0.12. All pass relative L2 ≤ 0.015. The two modes
 have identical prompt outputs. The peak failures cover 307 distinct long and 8 distinct short
 layer/row pairs. These are explained reference-rounding exceedances: for every affected mixer
@@ -50,7 +54,7 @@ For a comparison outside those limits, both errors against FP64 must be no great
 for the whole output and for each offending row. The oracle widens the same BF16 input and
 both MXFP8-round-tripped BF16 weights and computes both products and the activation in FP64.
 
-Dense and shared FFNs use `mv_xmx_bf16` for W1 and `matvec_bf16` for W2. Keeping the
+Dense and shared FFNs use `mv_xmx_bf16` for both projections by default. Keeping the
 activation in FP32 until after W2 avoids an extra rounding of the squared values. Under the
 strict row-by-row rule above, seven BF16-hidden comparisons fail. With FP32 storage, 243 of 256
 pass directly against HF. The other 13 exceed the HF peak limit. All 13 outputs and all 32
@@ -71,8 +75,8 @@ outputs give these counts (`checks-5g/342-5g-policy.log`):
 | Two-pass BF16 prompt attention, long replay | 46 | 2 | 0 |
 | FP32 through Wo, long replay | 36 | 12 | 0 |
 
-`FFN::bf16_hidden` selects the XMX path. `nemochonk_ffn` sets it with `NANO_FFN_BF16=1`.
-The default remains FP32. `nemochonk_w2` measures W2 on the same activated rows, with a
+`NANO_FFN_FP32=1` switches W2 to `matvec_bf16` with FP32 hidden values.
+`nemochonk_w2` measures W2 on the same activated rows, with a
 BF16 output on both paths. Its `hidden.bin` contains FP32 rows in schedule order, 27 then
 2,338 per layer. The fixture uses the saved post-mixer residual, HF FFN reader and norm,
 then FP32 W1 and activation. Input conversion is outside the timed region.
@@ -118,5 +122,48 @@ Across the five affected long gate mixers, FP64 selects different experts from b
 and GPU on 186 rows. The comparison checks both the weights on the agreed IDs and the
 full 512 entries with zeroes for unselected experts. See `checks-5g/342-5g-report.log`,
 `342-5g-rlong-norm.log` and `342-5g-r{short,long}-full.log` in the checkpoint directory.
-The return projection takes the saved HF expert sum. This replay does not execute the
-routed experts.
+The router-only replay takes the saved HF expert sum for the return projection.
+
+## Routed layer replay
+
+`nemochonk_routed` runs every MoE from the two saved residuals around its mixer, first
+with HF IDs and weights, then with the GPU gate. Both runs use the same resident weights.
+The shared expert reads the post-mixer residual. The shortcut projects the pre-mixer
+residual into the latent space. The GPU sums ten weighted products in FP32, rounds to BF16,
+normalizes, projects back to 3,072 channels and adds the shared output.
+
+The shared planner sets capacities from the card and `MemAvailable` at load, with a
+4,096-position context and 5 GiB host floor. The short HF prompt supplies 27 calibration
+rows. Neither its decode nor the long prompt contributes counts. Qwen and Nano use the
+same prompt count weight and cold-cache ranking in `core/load/routing.h`. Ties go to the
+lower ID. The hottest experts fill the card, the next fill the arena, and the remainder
+stay on disk. Placement is fixed during the comparison. Short prompt hit rates are
+in-sample.
+
+Resident prompt jobs group by slot into FP16 tiles. Decode uses grouped A8 products.
+`CpuExperts::compute_many` handles the host and disk jobs with A8 and scatters unweighted
+products into the assigned ranks. Disk prefetch starts after selection, before the latent
+projection. The reader pool reads independent planes concurrently. One prompt batch holds
+its leases through CPU completion while the next batch fills the other staging slots.
+
+`tools.check_nemochonk_routed prepare DIR --case long --router LONG --profile SHORT/ref.bin
+--mem-floor 5` takes the two router fixtures. For `--case short` use the short router
+directory; its `ref.bin` is the default profile. In the isolated GPU container, pass
+`--routed DIR --case long` to `tools.check_nemochonk_load` with the load probe binary and
+a new output directory. The routed binary must be next to the probe. Use
+`tools.check_nemochonk_routed check OUT --case long --mem-floor 5` on the CPU, then
+`tools.nemochonk_routed_fp64 OUT --case long --router LONG --mem-floor 5` for every
+layer-step outside relative L2 0.035 or peak/RMS 0.18. The FP64 replay uses the saved
+latent input, HF routing, native MXFP4 weights, FP64 latent norm and up projection, and
+the shared FFN oracle. Both branches stay in FP64 through addition.
+
+Each `times.tsv` row covers one MoE. `gpu_ms` uses device timestamps around the resident
+expert list, excluding the shared FFN. `cpu_ms` includes miss preparation and both CPU
+products. `read_ms` measures submission to completion for each read batch. `wait_ms` is
+the CPU worker's blocked wait for unfinished reads. `overlap_ms` intersects the union of
+read and CPU intervals with the host submission-to-completion window for resident and
+shared work. `read_overlap_ms` counts just the read intersection. `join_ms` is the wait
+for the miss worker after GPU synchronization. These intervals are not additive.
+`wall_ms` includes routing through the final addition, excluding fixture I/O. Active
+bandwidth divides aligned bytes by summed batch times; wall bandwidth divides the same
+bytes by summed MoE times. Both use decimal GB.

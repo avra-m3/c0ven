@@ -1,6 +1,7 @@
 // Bounded staging for one expert per slot. Each part can come from a different file.
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -44,16 +45,19 @@ class DiskBacking {
   // bytes. Throws on empty input, overflow, excess size or read failure. If all slots are in use,
   // throws std::runtime_error without waiting.
   Lease acquire(std::span<const DiskSpan> spans);
+  size_t capacity() const { return slots_.size(); }
 
   struct Batch {
     std::vector<Lease> leases;
     double seconds;  // worker time from submission to completion, excluding any wait by the consumer
+    std::chrono::steady_clock::time_point begin, end;
   };
   // Issue one batch of misses ahead of use, in input order. The reader's pool must be idle
   // and both reader and backing must live until get(). Each result owns its slot through completion.
   std::future<Batch> prefetch(std::vector<std::vector<DiskSpan>> requests);
 
  private:
+  Lease reserve(std::span<const DiskSpan> spans);
   DirectReader &reader_;
   const uint64_t slot_bytes_;
   std::vector<std::shared_ptr<Slot>> slots_;
