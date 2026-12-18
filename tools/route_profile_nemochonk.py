@@ -1,7 +1,8 @@
 """Collect Nano routing with a fresh one-slot server and convert the native counts after shutdown.
 
-Start with NANO_ROUTE_COUNTS=/path/routes.tsv. Run `collect DIR` against port 8080,
-stop the server normally, then run `convert DIR` with routes.tsv in DIR.
+Start with NANO_ROUTE_COUNTS=/path/routes.tsv. Run `python -m tools.route_profile_nemochonk collect DIR`
+against port 8080, stop the server normally, then run `python -m tools.route_profile_nemochonk convert DIR`
+with routes.tsv in DIR. Use the profile at a41d242 for the original calibration run.
 """
 
 import argparse
