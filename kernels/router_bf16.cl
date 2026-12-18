@@ -28,14 +28,17 @@ REQD_SG __kernel void route_sigmoid(__global const float *logits, __global const
 
 // One writer per latent channel. The rank order follows the gate; all ten
 // contributions accumulate in FP32 before the BF16 boundary at latent RMSNorm.
-__kernel void route_sum(__global const float *products, __global const float *misses,
+__kernel void route_sum(__global const float *products, __global const float *products1,
+                        __global const float *misses,
                         __global const uchar *on_host, __global const float *weights,
                         __global ushort *sum) {
   uint i = get_global_id(0), row = i / 768, col = i % 768;
   float v = 0;
   for (uint k = 0; k < RT_USED; k++) {
     uint job = row * RT_USED + k;
-    float x = (on_host[job] ? misses : products)[job * 768 + col];
+    uint j = job * 768 + col;
+    // A decode miss already spans the full intermediate width.
+    float x = on_host[job] ? misses[j] : products1 ? products[j] + products1[j] : products[j];
     v = fma(x, weights[job], v);
   }
   sum[i] = f32_to_bf16(v);

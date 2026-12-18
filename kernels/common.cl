@@ -4,8 +4,20 @@
 #include "hc.h"
 #include "swiglu.h"
 
+__kernel void sum_pair_bf16(__global const float *first, __global const float *second, __global ushort *out) {
+  uint i = get_global_id(0);
+  out[i] = f32_to_bf16(first[i] + second[i]);
+}
+
 // BF16 static hyper-connections. Grids cover [streams * width, tokens] for the gather,
 // one group per token for the read and RMSNorm, and [width, tokens] for the write.
+__kernel void hc_embed_pair(__global const ushort *first, __global const ushort *second, uint width, uint streams,
+                            __global ushort *R) {
+  uint i = get_global_id(0), t = get_group_id(1), col = i % width;
+  uint src = t * (width / 2) + col % (width / 2);
+  R[(ulong)t * streams * width + i] = col < width / 2 ? first[src] : second[src];
+}
+
 __kernel void hc_embed_bf16(__global const ushort *table, __global const uint *ids, uint width, uint streams,
                             __global ushort *R) {
   uint i = get_global_id(0), t = get_group_id(1);

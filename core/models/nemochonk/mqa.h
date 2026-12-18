@@ -27,17 +27,24 @@ struct MQA {
   struct Scratch {
     float *projection, *part;
     uint16_t *query, *key, *value, *qt, *context;
-    float *prompt_context = nullptr;  // [rows,Q] only for fp32_prompt, rounded only after Wo
+    float *prompt_context = nullptr;  // [rows,local Q width] for fp32_prompt, rounded only after Wo
+    float *out = nullptr;  // [rows,E] FP32 Wo partial on two cards
   };
   struct IndexScratch {
     uint16_t *norm, *query, *key, *weights;  // padded rows of 3072, 512, 128 and 4
-    float *scores, *best;                   // rows of pos + rows and budget
+    float *scores, *best;                   // local scores at stride pos+rows; best at stride budget (single only)
+    void *candidates = nullptr;             // two-card rows of budget uint positions then budget float scores
   };
 
-  // One contiguous run. The index cache uses the same page table as K/V, 128 BF16 values per cell.
+  // One contiguous run. Each index cell holds 128 BF16 values. With two cards, physical
+  // and logical page IDs have the same parity; card p keeps pages 2i+p at local page i.
+  // If pos+rows exceeds budget on two cards, exchange candidates and call merge before record.
   void select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
               const uint16_t *input, Cache cache, uint16_t *index_cache, Selection selected, IndexScratch s,
               float *projection) const;
+
+  void merge(ze::List &list, uint32_t rows, uint32_t pos, Selection selected, const void *local,
+             const void *remote, float *scores) const;
 
   void causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected) const;
   // Prompt attention alone, from transposed queries and populated pages to context or prompt_context.
@@ -45,6 +52,7 @@ struct MQA {
                      Selection selected, Scratch scratch) const;
   // A prompt run or one decode row. Plans describe a single slot, starting at row zero.
   // counts gives valid rows per XMX tile. Pad input and context to the next eight rows.
+  // On two cards, use half the query heads, pass null output and reduce scratch.out.
   void record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
               const StepPlan *step, const uint16_t *input, Cache cache, Selection selected, Scratch scratch,
               uint16_t *output) const;

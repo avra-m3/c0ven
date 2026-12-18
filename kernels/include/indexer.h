@@ -24,8 +24,23 @@ static inline float index_score(__global const index_operand *q, __global const 
   return score;
 }
 
-// Scores are in logical order. A merged multi-card list needs a second lookup from rank to block;
-// a replicated token index already has the final cell numbers.
+// The two lists contain disjoint, increasing logical IDs. Inserting each ID at its
+// rank across both lists preserves topk_select's tie break even across card boundaries.
+static inline void index_insert(__global const uint *ids, __global const float *values, uint n,
+                                __global const uint *other, uint m, __local uint *merged_ids,
+                                __global float *merged) {
+  for (uint i = get_local_id(0); i < n; i += TOPK_WG) {
+    uint id = ids[i], lo = 0, hi = m;
+    while (lo < hi) {
+      uint mid = (lo + hi) / 2;
+      if (other[mid] < id) lo = mid + 1; else hi = mid;
+    }
+    merged_ids[i + lo] = id;
+    merged[i + lo] = values[i];
+  }
+}
+
+// Scores are in logical order. Merged lists need a second lookup from rank to block or token.
 static inline void index_merge(__global const float *scores, uint total, uint want, __local const uint *ids,
                                __global uint *out, __global float *best, __local uint *hist, __local uint *scan) {
   topk_select(scores, total, want, out, best, hist, scan);

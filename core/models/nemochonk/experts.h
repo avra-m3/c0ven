@@ -11,14 +11,16 @@ namespace engine::nemochonk {
 
 class Experts {
  public:
-  static constexpr uint64_t slot_bytes = 2ull * 768 * 4096 * (quant_block_values(QT_MXFP4) / 2 + 1) /
+  static constexpr uint32_t hidden = 4096;
+  static constexpr uint64_t slot_bytes = 2ull * 768 * hidden * (quant_block_values(QT_MXFP4) / 2 + 1) /
                                          quant_block_values(QT_MXFP4);
   struct Job {
     uint32_t row, expert, slot, rank;
   };
 
   // rt and lib outlive the scratch. Allow one outstanding list per instance.
-  Experts(ze::Runtime &rt, ze::Library &lib, uint32_t card, uint32_t max_rows);
+  // Split slots pack half the W1 rows and matching W2 columns. Sum the two FP32 outputs per rank.
+  Experts(ze::Runtime &rt, ze::Library &lib, uint32_t card, uint32_t max_rows, bool split = false);
   ~Experts();
 
   // cache starts at packed slot zero. Jobs in any order name distinct (row,rank) pairs.

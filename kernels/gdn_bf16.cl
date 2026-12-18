@@ -2,16 +2,12 @@
 #define GDN_K 128
 #define GDN_V 64
 #define GDN_U 3
-#define HEADS 24
-#define Q_WIDTH (HEADS * GDN_K)
-#define V_WIDTH (HEADS * GDN_V)
-#define CHANNELS (Q_WIDTH + GDN_U * (Q_WIDTH + V_WIDTH))
 #include "gdn.h"
 #include "gdn_prompt.h"
 #include "hc.h"
 
 __kernel void gdn_project(__global const float *m, __global ushort *x) {
-  ulong i = get_group_id(1) * CHANNELS + get_global_id(0);
+  ulong i = get_group_id(1) * get_global_size(0) + get_global_id(0);
   x[i] = f32_to_bf16(m[i]);
 }
 
@@ -19,58 +15,59 @@ __kernel void gdn_project(__global const float *m, __global ushort *x) {
 // activation each round to BF16; normalize queries and keys only after that rounding.
 REQD_SG __kernel void gdn_conv_bf16(__global const ushort *x, __global const ushort *qw,
                                     __global const ushort *kw, __global const ushort *vw,
-                                    __global const ushort *history, __global float *u) {
+                                    __global const ushort *history, __global float *u, uint q_width) {
   __local float red[64];
   uint c = get_global_id(0), t = get_group_id(1);
-  const uint end_k = (1 + GDN_U) * Q_WIDTH;
-  __global const ushort *w = c < Q_WIDTH ? qw + c * 4 :
-                             c < end_k ? kw + (c - Q_WIDTH) * 4 : vw + (c - end_k) * 4;
+  const uint channels = get_global_size(0), end_k = (1 + GDN_U) * q_width;
+  __global const ushort *w = c < q_width ? qw + c * 4 :
+                             c < end_k ? kw + (c - q_width) * 4 : vw + (c - end_k) * 4;
   float4 taps, values;
   for (uint i = 0; i < 4; i++) {
     uint r = t + i;
     taps[i] = bf16_to_f32(w[i]);
-    values[i] = bf16_to_f32(r < 3 ? history[r * CHANNELS + c] : x[(r - 3) * CHANNELS + c]);
+    values[i] = bf16_to_f32(r < 3 ? history[r * channels + c] : x[(r - 3) * channels + c]);
   }
   float a = hc_round(gdn_conv4(taps, values));
   float v = hc_round(a / (1.0f + exp(-a)));
   if (c < end_k) v *= rsqrt(wg_sum(v * v, red) + 1e-6f);
-  u[t * CHANNELS + c] = v;
+  u[t * channels + c] = v;
 }
 
 __kernel void gdn_save_bf16(__global const ushort *x, uint rows, __global ushort *history) {
-  uint c = get_global_id(0);
+  uint c = get_global_id(0), channels = get_global_size(0);
   for (uint i = 0; i < 3; i++) {
     uint r = rows + i;
-    history[i * CHANNELS + c] = r < 3 ? history[r * CHANNELS + c] : x[(r - 3) * CHANNELS + c];
+    history[i * channels + c] = r < 3 ? history[r * channels + c] : x[(r - 3) * channels + c];
   }
 }
 
 __kernel void gdn_gates_bf16(__global const float *a, __global const float *b, __global const ushort *log_a,
-                             __global const ushort *dt, __global float *gb) {
+                             __global const ushort *dt, __global float *gb, uint heads) {
   uint h = get_local_id(0), t = get_group_id(1);
-  if (h >= HEADS) return;
-  gb += t * HEADS * (1 + GDN_U);
-  float x = hc_round(a[t * HEADS + h]) + bf16_to_f32(dt[h]);
+  if (h >= heads) return;
+  gb += t * heads * (1 + GDN_U);
+  float x = hc_round(a[t * heads + h]) + bf16_to_f32(dt[h]);
   gb[h] = -exp(bf16_to_f32(log_a[h])) * (x > 20.0f ? x : log1p(exp(x)));
   for (uint i = 0; i < GDN_U; i++)
-    gb[HEADS + h * GDN_U + i] = hc_gate(hc_round(b[(t * HEADS + h) * GDN_U + i]));
+    gb[heads + h * GDN_U + i] = hc_gate(hc_round(b[(t * heads + h) * GDN_U + i]));
 }
 
 // One group per value head. Load all the keys once, then carry the column in registers.
 REQD_SG __kernel void gdn_decode(__global const float *u, __global const float *gb, __global float *state,
                                  __global float *raw) {
   __local float q[GDN_K], k[GDN_U * GDN_K];
+  const uint heads = get_num_groups(0), q_width = heads * GDN_K;
   uint h = get_group_id(0), lid = get_local_id(0), j = lid / GDN_PARTS, p = lid % GDN_PARTS;
   if (lid < GDN_K) q[lid] = u[h * GDN_K + lid];
   for (uint i = lid; i < GDN_U * GDN_K; i += get_local_size(0))
-    k[i] = u[Q_WIDTH + h * GDN_U * GDN_K + i];
+    k[i] = u[q_width + h * GDN_U * GDN_K + i];
   __global float *col = state + (h * GDN_V + j) * GDN_K;
   float s[GDN_PER], out = 0;
   gdn_load(col, p, s);
   barrier(CLK_LOCAL_MEM_FENCE);
   for (uint i = 0; i < GDN_U; i++) {
-    float v = u[(1 + GDN_U) * Q_WIDTH + (h * GDN_U + i) * GDN_V + j];
-    out = gdn_step(s, p, k + i * GDN_K, q, v, i ? 1.0f : exp(gb[h]), gb[HEADS + h * GDN_U + i]);
+    float v = u[(1 + GDN_U) * q_width + (h * GDN_U + i) * GDN_V + j];
+    out = gdn_step(s, p, k + i * GDN_K, q, v, i ? 1.0f : exp(gb[h]), gb[heads + h * GDN_U + i]);
   }
   gdn_store(col, p, s);
   if (!p) raw[h * GDN_V + j] = out * rsqrt((float)GDN_K);
@@ -79,7 +76,7 @@ REQD_SG __kernel void gdn_decode(__global const float *u, __global const float *
 REQD_SG __kernel void gdn_gated_bf16(__global const float *raw, __global const float *z,
                                      __global const ushort *norm, __global ushort *y) {
   __local float red[64];
-  uint j = get_global_id(0), i = get_group_id(1) * V_WIDTH + j;
+  uint j = get_global_id(0), i = get_group_id(1) * get_global_size(0) + j;
   float gate = hc_round(z[i]);
   float v = hc_round(raw[i]) * (gate / (1.0f + exp(-gate)));
   y[i] = f32_to_bf16(v * hc_rms(v * v, GDN_V, 1e-5f, red) * bf16_to_f32(norm[j]));

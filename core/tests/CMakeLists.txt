@@ -120,3 +120,7 @@ add_dependencies(nemochonk_exchange kernel_nemochonk_exchange)
 # tools/check_nemochonk_split.py supplies the live placement and the one-card capture.
 add_executable(nemochonk_split nemochonk_split.cpp)
 target_link_libraries(nemochonk_split PRIVATE engine_core engine_ggml engine_warnings)
+add_executable(nemochonk_slots nemochonk_slots.cpp)
+target_include_directories(nemochonk_slots SYSTEM PRIVATE ${ENGINE_GGML_DIR}/vendor)
+target_link_libraries(nemochonk_slots PRIVATE engine_core engine_ggml engine_warnings)
+add_dependencies(nemochonk_slots nemochonk_forward)

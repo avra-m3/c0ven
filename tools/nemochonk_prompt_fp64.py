@@ -17,7 +17,7 @@ from tools.check_nemochonk_ffn import _oracle
 from tools.check_nemochonk_hc import _error
 from tools.check_nemochonk_sparse import _reference
 from tools.nemochonk_attention_double import _attention
-from tools.nemochonk_gdp_fp64 import _prompt
+from tools.nemochonk_gdp_fp64 import _forward, _prompt, _weights
 from tools.nemochonk_hf_weights import Weights
 from tools.nemochonk_inventory import ROOT
 from tools.nemochonk_readback import checkpoint_reader
@@ -34,7 +34,15 @@ def _norm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5) * weight
 
 
-def _trajectory(w: Weights, ids: list[int], pattern: str, out: Path) -> Iterator[torch.Tensor]:
+def _trajectory(
+    w: Weights,
+    ids: list[int],
+    pattern: str,
+    out: Path,
+    *,
+    steps: tuple[int, ...] = (),
+    forced: dict[int, _Selection] | None = None,
+) -> Iterator[torch.Tensor]:
     read = checkpoint_reader(ROOT)
     initial = torch.cat([w._read("tok_embeddings.weight", token, 1) for token in ids]).double()
     residual = initial[:, None, :].expand(-1, 3, -1)
@@ -52,7 +60,17 @@ def _trajectory(w: Weights, ids: list[int], pattern: str, out: Path) -> Iterator
         keep = 1 - forget * (-w._read(base + "writer.discount.retention_logit").double()).sigmoid()
         reader = w._read(base + "reader.read_logit").double().sigmoid()
         x = _norm(reader.reshape(3) @ residual, w._read(block + "_norm.weight").double())
-        if tag == "M":
+        if tag == "M" and steps:
+            params = _weights(w, i)
+            cache = None
+            parts = []
+            for step, rows in enumerate(x.split(steps)):
+                part, cache = _forward(params, rows, w.config.rms_norm_eps, cache)
+                parts.append(part)
+                cache[1].transpose(1, 2).contiguous().numpy().tofile(out / f"state-{i}-{step}.bin")
+            y = torch.cat(parts)
+            del params
+        elif tag == "M":
             y = _prompt(w, i, x)
         elif tag == "*":
             with torch.device("meta"):
@@ -65,10 +83,13 @@ def _trajectory(w: Weights, ids: list[int], pattern: str, out: Path) -> Iterator
         else:
             pre = w._read(prefix + "shortcut_moe_reader.read_logit").double().sigmoid()
             gate = _norm(pre.reshape(3) @ shortcut, w._read(prefix + "shortcut_moe_pre_norm.weight").double())
-            scores = (gate @ w._read(prefix + "gate.weight").double().T).sigmoid()
-            picks = (scores + w._read(prefix + "router_biases").double()).topk(10).indices
-            selected = scores.gather(1, picks)
-            weights = 3.16 * selected / (selected.sum(1, keepdim=True) + 1e-20)
+            if forced is None:
+                scores = (gate @ w._read(prefix + "gate.weight").double().T).sigmoid()
+                picks = (scores + w._read(prefix + "router_biases").double()).topk(10).indices
+                selected = scores.gather(1, picks)
+                weights = 3.16 * selected / (selected.sum(1, keepdim=True) + 1e-20)
+            else:
+                picks, weights = forced[i]
             picks.numpy().tofile(out / f"ids-{i}.bin")
             latent = gate @ w._read(prefix + "routed_expert_down_proj.weight").double().T
             routed = _expert_sum(read, i, latent, [_Selection(picks, weights)])[0]

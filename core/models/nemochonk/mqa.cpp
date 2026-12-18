@@ -10,10 +10,11 @@ namespace engine::nemochonk {
 namespace {
 void project(ze::List &list, const MQA &m, const std::string &name, uint32_t rows, const uint32_t *counts,
              uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest, float *scratch) {
-  auto *w = m.weights.trunk.at(name);
+  auto *w = (m.card ? m.weights.trunk1 : m.weights.trunk).at(name);
   for (uint32_t r = 0; r < rows; r += 8)
     list.launch(m.lib.get(m.card, "common", "mv_xmx_bf16"),
-                {w, n, k, k, x + r * k, counts + r / 8, scratch, n, 0u, 1.f, n, 4u, dest + r * n},
+                {w, n, k, k, x + r * k, counts + r / 8, dest ? scratch : scratch + r * n, n, 0u, 1.f, n, 4u,
+                 dest ? dest + r * n : nullptr},
                 (n + 15) / 16, 1, 1, 64);
 }
 }  // namespace
@@ -29,21 +30,38 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   if (!rows || rows > cache.pool_cells || pos > cache.pool_cells - rows)
     throw std::invalid_argument("invalid index span");
   const auto prefix = "layers." + std::to_string(layer) + ".attention.indexer.";
+  const auto &trunk = card ? weights.trunk1 : weights.trunk;
+  const uint32_t cards = weights.trunk1.empty() ? 1 : 2;
+  const uint32_t length = pos + rows;
   auto kernel = [&](const char *name) { return lib.get(card, "index_bf16", name); };
   auto norm = [&](const std::string &name, const uint16_t *x, uint16_t *y, uint32_t width, uint32_t npp) {
-    list.launch(kernel("index_norm"), {x, weights.trunk.at(prefix + name + ".weight"),
-                weights.trunk.at(prefix + name + ".bias"), width, y, cache.pages, npp, slot, pos}, rows, 1, 1, 128);
+    list.launch(kernel("index_norm"), {x, trunk.at(prefix + name + ".weight"), trunk.at(prefix + name + ".bias"),
+                width, y, cache.pages, npp, slot, pos, cards, card}, rows, 1, 1, 128);
   };
   norm("q_input_norm", input, s.norm, E, 0);
   project(list, *this, prefix + "wq_b.weight", rows, counts, 512, E, s.norm, s.query, projection);
   project(list, *this, prefix + "wk.weight", rows, counts, 128, E, input, s.key, projection);
   norm("k_norm", s.key, index_cache, 128, cache.npp);
   project(list, *this, prefix + "weights_proj.weight", rows, counts, 4, E, input, s.weights, projection);
-  uint32_t length = pos + rows;
-  list.launch(kernel("index_scores"), {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, length, s.scores},
-              (length + 63) / 64, rows, 1, 64);
-  list.launch(kernel("index_select"), {s.scores, length, pos, budget, selected.cells, selected.count, s.best},
-              rows, 1, 1, 1024);
+  const uint32_t pages = (length + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
+  const uint32_t span = ((pages + cards - 1) / cards) * KV_PAGE_CELLS;
+  list.launch(kernel("index_scores"),
+              {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, length, s.scores, cards, card},
+              (span + 63) / 64, rows, 1, 64);
+  if (cards == 2) {
+    if (length <= budget) return causal(list, pos, rows, selected);
+    if (!s.candidates) throw std::invalid_argument("missing index candidates");
+    list.launch(kernel("index_candidates"), {s.scores, length, pos, budget, card, s.candidates}, rows, 1, 1, 1024);
+  } else {
+    list.launch(kernel("index_select"), {s.scores, length, pos, budget, selected.cells, selected.count, s.best},
+                rows, 1, 1, 1024);
+  }
+}
+
+void MQA::merge(ze::List &list, uint32_t rows, uint32_t pos, Selection selected, const void *local,
+                const void *remote, float *scores) const {
+  list.launch(lib.get(card, "index_bf16", "index_join"),
+              {local, remote, card, pos + rows, pos, budget, scores, selected.cells, selected.count}, rows, 1, 1, 1024);
 }
 
 void MQA::causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected) const {
@@ -53,15 +71,18 @@ void MQA::causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected
 
 void MQA::record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt, Cache cache,
                         Selection selected, Scratch s) const {
+  const uint32_t h = weights.trunk1.empty() ? H : H / 2;
+  const uint32_t group_rows = 16 / (h / 8);
+  const uint32_t groups = (rows + group_rows - 1) / group_rows;
   if (fp32_prompt) {
     if (!s.prompt_context) throw std::invalid_argument("missing FP32 prompt context");
     list.launch(lib.get(card, "attention_bf16", "p_attn_fp32"),
-                {s.qt, cache.pages, cache.key, cache.value, H, H, 1u, selected.cells, selected.count, prompt,
-                 s.prompt_context, cache.npp}, 1, (rows + 7) / 8, 1, 256);
+                {s.qt, cache.pages, cache.key, cache.value, h, h, 1u, selected.cells, selected.count, prompt,
+                 s.prompt_context, cache.npp}, 1, groups, 1, 256);
   } else {
     list.launch(lib.get(card, "attention_bf16", "p_attn_xmx"),
-                {s.qt, cache.pages, cache.key, cache.value, H, H, 1u, selected.cells, selected.count, prompt,
-                 s.context, cache.npp, cache.pool_cells}, 1, (rows + 7) / 8, 1, 256);
+                {s.qt, cache.pages, cache.key, cache.value, h, h, 1u, selected.cells, selected.count, prompt,
+                 s.context, cache.npp, cache.pool_cells}, 1, groups, 1, 256);
   }
 }
 
@@ -69,37 +90,44 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                  const StepPlan *step, const uint16_t *input, Cache cache, Selection selected, Scratch s,
                  uint16_t *output) const {
   if (!rows || (!!prompt == !!step) || (step && rows != 1)) throw std::invalid_argument("invalid MQA run");
+  const bool dual = !weights.trunk1.empty();
+  const uint32_t h = dual ? H / 2 : H, q = h * D;
+  if (dual ? !s.out : !output) throw std::invalid_argument("missing MQA output");
   const auto prefix = "layers." + std::to_string(layer) + ".attention.";
   auto kernel = [&](const char *name) { return lib.get(card, "attention_bf16", name); };
   auto linear = [&](const char *name, uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest) {
     project(list, *this, prefix + name, rows, counts, n, k, x, dest, s.projection);
   };
-  linear("wq.weight", Q, E, input, s.query);
+  linear("wq.weight", q, E, input, s.query);
   linear("wk.weight", D, E, input, s.key);
   linear("wv.weight", D, E, input, s.value);
   list.launch(kernel("attn_store"), {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step},
               rows, 1, 1, D);
   if (prompt) {
-    list.launch(kernel("attn_transpose"), {s.query, s.qt}, H, rows, 1, D);
+    list.launch(kernel("attn_transpose"), {s.query, s.qt}, h, rows, 1, D);
     record_prompt(list, rows, prompt, cache, selected, s);
   } else {
-    list.launch(kernel("attn_split"),
-                {s.query, cache.key, cache.value, cache.pages, cache.npp, H, 1u, selected.cells, selected.count,
+    list.launch(kernel(dual ? "attn_split8" : "attn_split"),
+                {s.query, cache.key, cache.value, cache.pages, cache.npp, h, 1u, selected.cells, selected.count,
                  step, s.part}, 1, 1, budget / 64, D);
-    list.launch(kernel("attn_merge"), {H, selected.count, step, s.part, s.context}, H, 1, 1, D);
+    list.launch(kernel(dual ? "attn_merge8" : "attn_merge"), {h, selected.count, step, s.part, s.context},
+                h, 1, 1, D);
   }
   if (prompt && fp32_prompt) {
     // Keep PV in FP32 through Wo to avoid rounding the context and the mixer separately.
-    auto *wo = weights.trunk.at(prefix + "wo.weight");
+    auto *wo = (card ? weights.trunk1 : weights.trunk).at(prefix + "wo.weight");
     for (uint32_t r = 0; r < rows; r += 8) {
       uint32_t n = std::min(8u, rows - r);
       list.launch(lib.get(card, "common", "matvec_bf16"),
-                  {wo, E, Q, s.prompt_context + r * Q, Q, n, s.projection, E, 0u, 1.f, 16u}, E / 4, 1, 1, 64);
+                  {wo, E, q, s.prompt_context + r * q, q, n, dual ? s.out + r * E : s.projection, E, 0u, 1.f, 16u},
+                  E / 4, 1, 1, 64);
+      if (dual) continue;
       list.launch(lib.get(card, "common", "to_bf16_rows"),
                   {s.projection, E, E, counts + r / 8, output + r * E}, E / 64, n, 1, 64);
     }
   } else {
-    linear("wo.weight", E, Q, s.context, output);
+    project(list, *this, prefix + "wo.weight", rows, counts, E, q, s.context, dual ? nullptr : output,
+            dual ? s.out : s.projection);
   }
 }
 

@@ -1,4 +1,4 @@
-// Nano trunk mixers. Calls complete on card zero before returning.
+// Nano trunk mixers. Calls complete on all cards before returning.
 #pragma once
 
 #include <cstddef>
@@ -21,12 +21,12 @@ class Mixers {
   void reset(uint32_t slot = 0);
   uint32_t kv_pages() const;
   uint32_t pages_per_slot() const;
-  // Map n logical pages from first to physical IDs in the host array.
+  // Map n logical pages from first to physical IDs in the host array. On two cards parity must match.
   void set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n);
-  // Copy the first cells of a physical page across all K, V and index caches.
+  // Copy the first cells of a physical page across K, V and index caches. Both IDs must share a class.
   void copy_page(uint32_t dst, uint32_t src, uint32_t cells);
 
-  // The host checkpoint holds only GDP. The caller keeps the corresponding pages and position.
+  // The host checkpoint holds only GDP in full head order. The caller keeps the pages and position.
   size_t checkpoint_bytes() const;
   void save(uint32_t slot, void *dst);
   void load(uint32_t slot, const void *src);
@@ -39,16 +39,24 @@ class Mixers {
   // Serialize with all state changes. Invalid mappings and device errors throw.
   StateHash state_hash(uint32_t slot, uint32_t tokens);
 
-  // Replay diagnostics. Borrow this layer's device buffers until destruction.
+  // Single-card replay diagnostics. Borrow this layer's device buffers until destruction.
   GDP::Cache gdp_cache(uint32_t schedule_index, uint32_t slot = 0);
   struct GdpCapture {
     uint16_t *projected, *gated;  // Caller-owned device BF16 [n,GDP::C] and [n,GDP::V].
   };
 
+  // Next attention run: write logical positions to host [n,2048], min(pos+r+1,2048)
+  // valid entries per row. Throw if the two cards disagree. If pos+n > 2048,
+  // optional host_scores [n,pos+n] receives raw scores, zero after pos+r.
+  void capture_cells(uint32_t *host_cells, float *host_scores = nullptr);
+
   // Append n consecutive tokens at pos to the M or * at schedule_index. Decode takes one row.
   // Both device BF16 buffers have 3072 columns and capacity rounded up to eight rows.
   void run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized,
            uint16_t *output, const GdpCapture *capture = nullptr, uint32_t slot = 0);
+  // Same contract on two cards, with one input and output per card.
+  void run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized0,
+                const uint16_t *normalized1, uint16_t *output0, uint16_t *output1, uint32_t slot = 0);
 
  private:
   struct Impl;

@@ -54,7 +54,11 @@ class Moe {
   // Set prompt for a one-row prompt. Multiple rows always use the GPU prompt path.
   MoeTimes run(uint32_t layer, uint32_t rows, const uint16_t *pre, const uint16_t *post,
                uint16_t *routed, uint16_t *output, const Routes *forced, bool prompt = false);
-  Router::Selection selected() const;
+  // Both cards supply the same residuals and receive the same routed and combined outputs.
+  MoeTimes run_pair(uint32_t layer, uint32_t rows, const uint16_t *pre0, const uint16_t *pre1,
+                    const uint16_t *post0, const uint16_t *post1, uint16_t *sum0, uint16_t *sum1,
+                    uint16_t *output0, uint16_t *output1, const Routes *forced, bool prompt = false);
+  Router::Selection selected(uint32_t card = 0) const;
 
  private:
   struct Impl;

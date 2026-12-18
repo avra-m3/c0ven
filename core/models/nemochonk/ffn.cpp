@@ -14,12 +14,24 @@ bool FFN::default_bf16_hidden() {
 
 void FFN::record(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
                  const uint16_t *input, Scratch s, uint16_t *output) const {
+  tiles(list, index, is_shared, rows, counts, input, s, output, nullptr);
+}
+
+void FFN::record_partial(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
+                         const uint16_t *input, Scratch s, float *partial) const {
+  if (!partial) throw std::invalid_argument("missing Nano FFN partial");
+  tiles(list, index, is_shared, rows, counts, input, s, nullptr, partial);
+}
+
+void FFN::tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
+                const uint16_t *input, Scratch s, uint16_t *output, float *partial) const {
   if (!index || !rows) throw std::invalid_argument("invalid Nano FFN run");
   if (bf16_hidden && !s.hidden_bf16) throw std::invalid_argument("missing BF16 hidden tile");
   // The shared expert is named after the preceding mixer in the checkpoint.
   const auto prefix = "layers." + std::to_string(index - is_shared) + (is_shared ? ".shared_experts." : ".ffn.ffn.");
-  const auto width = is_shared ? shared : dense;
-  auto *w1 = weights.trunk.at(prefix + "w1.weight"), *w2 = weights.trunk.at(prefix + "w2.weight");
+  const auto width = (is_shared ? shared : dense) / (partial ? 2 : 1);
+  const auto &trunk = card ? weights.trunk1 : weights.trunk;
+  auto *w1 = trunk.at(prefix + "w1.weight"), *w2 = trunk.at(prefix + "w2.weight");
   auto mv = lib.get(card, "common", "mv_xmx_bf16");
   auto activate = lib.get(card, "ffn_bf16", "ffn_activate");
   const void *none = nullptr;
@@ -32,7 +44,8 @@ void FFN::record(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, 
       list.launch(activate, {s.hidden, s.hidden_bf16, 2u}, n * width / 128, 1, 1, 128);
     else
       list.launch(activate, {s.hidden, s.hidden, 0u}, n * width / 128, 1, 1, 128);
-    record_w2(list, w2, width, n, count, s, output + r * E);
+    if (partial) s.down = partial + r * E;
+    record_w2(list, w2, width, n, count, s, output ? output + r * E : nullptr);
   }
 }
 
@@ -46,7 +59,8 @@ void FFN::record_w2(ze::List &list, const uint8_t *w2, uint32_t width, uint32_t 
   // Rounding the squared activation to BF16 before W2 amplifies errors in outlier channels.
   list.launch(lib.get(card, "common", "matvec_bf16"),
               {w2, E, width, s.hidden, width, n, s.down, E, 0u, 1.f, 16u}, E / 4, 1, 1, 64);
-  list.launch(lib.get(card, "common", "to_bf16_rows"), {s.down, E, E, count, output}, E / 64, n, 1, 64);
+  if (output)
+    list.launch(lib.get(card, "common", "to_bf16_rows"), {s.down, E, E, count, output}, E / 64, n, 1, 64);
 }
 
 }  // namespace engine::nemochonk
