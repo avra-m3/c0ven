@@ -427,10 +427,7 @@ def model_memory(
     kv_values, key_values = _widths(table)
     kv_cell = attention * _q8(kv_values)
     indexer_cell = attention * _q8(key_values)
-    # The prompt path's fp16 K and V for each context token (prompt.cpp, `P.kh`, `P.vh`). Per pool token: each
-    # attention layer's pooled indexer key in f32, one for each page (model.cpp, `L.pooled`), and one fp16 copy of
-    # those keys split in two halves (prompt.cpp, `P.ikh`, `P.ikl`).
-    fp16_kv = FP16 * kv_values
+    # Each layer's pooled indexer key per page and one fp16 copy split in two halves (P.ikh, P.ikl).
     pooled_key = F32 * key_values // PAGE_CELLS
     split_key = 2 * FP16 * key_values // PAGE_CELLS
     gdn_state = deltanet_state_bytes(table)
@@ -446,14 +443,20 @@ def model_memory(
     ple_copies = cards if replicate_ple_history else sum(g.w for g in groups if g.l0 <= 1 < g.l1)
     checkpoint_bytes = kinds.count(LayerKind.DELTANET) * gdn_state + ple_copies * ple_state
 
+    def prompt_scratch(context: int, width: int) -> int:
+        # One page per indexer block. Both FP16 head rows and the chunk's row count keep the spans
+        # 256-byte aligned (prompt_scratch.h).
+        rows = min(PROMPT_CHUNK, context // 64 * 64)
+        blocks = -(-(context // PAGE_CELLS) // width)
+        return max(F32 * rows * blocks, FP16 * kv_values * context // width)
+
     if len(groups) == 1:
         draft_kv_planned = draft_kv // cards
 
         def working_of(o: PlanOptions, pool: int) -> int:
             """What the core holds beside the plan's rows, and the difference between its K and V and indexer keys and
             those rows: the plan counts a draft ring on each slot, and raw keys for each slot's whole context."""
-            rows = min(PROMPT_CHUNK, o.context // 64 * 64)
-            by_context = (rows + fp16_kv) * o.context // cards
+            by_context = prompt_scratch(o.context, cards)
             by_pool = (attention * pooled_key + split_key) * pool // cards
             drafter = o.slots * (kv_per_slot(shapes, o.context, cards, dflash_value_bytes) if o.draft else 0)
             return (
@@ -532,13 +535,12 @@ def model_memory(
         return tuple(out)
 
     def card_working_of(o: PlanOptions, pool: int) -> tuple[int, ...]:
-        rows = min(PROMPT_CHUNK, o.context // 64 * 64)
         out: list[int] = []
         for d, grp in enumerate(by_card):
             w = grp.w
             is_last = grp.g == last_g
             g_idx = card_attn[d] * _q8(key_values) // w
-            by_context = (rows + fp16_kv) * o.context // w
+            by_context = prompt_scratch(o.context, w)
             by_pool = (card_attn[d] * pooled_key + split_key) * pool // w
             drafter = o.slots * (kv_per_slot(shapes, o.context, w, dflash_value_bytes) if (o.draft and is_last) else 0)
             g_dkv_planned = draft_kv // w if is_last else 0
