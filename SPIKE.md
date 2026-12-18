@@ -424,7 +424,89 @@ hashes repeat at all lengths. The engineers request changes hash between
 slot counts at 128 and 2,048. At 8,192 it has three hashes across the paired
 runs, one matching the single run. Students repeats at each length. The
 timings include every run. Placement and prompt scheduling differ; these
-records cannot isolate the cause of the greedy divergence.
+records alone cannot isolate the cause of the greedy divergence. See the
+[slot isolation checks](#slot-isolation-checks).
+
+### Slot isolation checks
+
+`checks-6b2/` contains the 128-token engineers (A) and students (B) requests
+from the served benchmark. `ENGINE_AUDIT_PICKS=1` records the prompt ID
+digest at admission, the sampled ID and 64 candidate logits per output row
+before detokenization. Nine significant digits round-trip FP32. The `.ids`
+files hold little-endian signed 32-bit IDs, including reasoning controls.
+
+The explicit host limit is 8 GiB. A context of 20,184 for one slot offsets
+the second slot's GDP state and KV at 8,704 tokens each. Both use the normal
+reserve and the same shipped counts. The SHA-256 covers every byte of the
+combined routing file passed to native open, including layer capacities.
+Expert ID breaks ties. A separate one-slot control at context 8,704 restores
+the larger GPU tier without changing the host limit.
+
+`NANO_AUDIT_STATE=1` is a separate diagnostic. It locks the model around
+paired snapshots so a legitimate peer update cannot race the comparison.
+The hash covers the peer's convolution history and recurrence, physical page
+IDs and whole live pages of keys, values and index keys, including the last
+partial page. Admission brackets the slot reset. Release brackets the host
+`used` flag change. Ordinary equality runs leave this diagnostic off.
+
+The fixed plan SHA-256 is
+`7b8db4ab1848b5238f1559290886b2a91785f7ba70d7c48ace39aa1f50a7a219`.
+It places 12,727,615,488 expert bytes on the device, 5,073,666,048 in
+the arena and 30,114,447,360 on disk. A has the same 257 IDs and all
+16,448 candidate ID/logit pairs alone, with the second slot idle, and in
+three simultaneous A+B runs. B repeats exactly too. Each pair has one
+256-row prompt chunk, no prompt windows and 512 ordinary rows in 256
+steps. Neither writer joins prefill.
+
+| ID file | SHA-256 |
+|---|---|
+| A, five runs | `ef85e7cb87e37b7067f160d2dee36f0b1a4d0934d074298e1958b6cc3e693d8b` |
+| B, three runs | `c7640947ef1211ef585c263edc03cec5c4f289dc0b92e18c3f120d174901c80c` |
+
+Both original 128-token text hashes reproduce with **one** slot. The
+fixed plan gives `d2e69bb7e23db07d`. Increasing GPU placement to
+12,844,597,248 bytes gives `4fea4a806e0df97b`. The first different top-64
+scores are at output index 67 (zero-based), input position 194. Both
+use A8 decode; GPU/arena/disk assignments are 139/27/114 and 140/27/113.
+The first different ID is at index 145. Placement suffices to change the
+winner. The counters do not identify a particular arithmetic instruction.
+
+In a separate test B arrives after A starts writing. A's position 143
+joins B's prompt as one row. The first different scores are on precisely
+that row (output index 16). The prompt path uses FP16 expert tiles with
+GPU staging and zero CPU miss time instead of A8 decode. The first
+different ID is at index 54. The table gives the top two raw logits.
+
+| Output index | Path | Winner ID:logit | Runner-up ID:logit | Margin |
+|---:|---|---|---|---:|
+| 145 | Fixed | 25318:17.6674995 | 11077:17.5233517 | 0.1441478 |
+| 145 | Larger GPU tier | 11077:17.584383 | 25318:17.4822006 | 0.1021824 |
+| 54 | Ordinary decode | 18567:21.6864319 | 6817:21.5908012 | 0.0956307 |
+| 54 | One packed writer row | 4106:21.5716515 | 6817:21.5611229 | 0.0105286 |
+
+With B already live, A's admission, prompt, 31 decode rows and release
+leave B's hashes unchanged. The two arrival orders give 136 matching
+before/after pairs with live peer pages. The other 27 checks cover an
+admitted peer before its first prompt. No mismatch occurs. The 8,192-token
+records show different first packed positions (8294, 8308, 8309). The
+controlled writer case demonstrates the mechanism without replaying those
+three long schedules.
+
+All four runs use unlocked D129 with the 5 GiB host floor. Kernel queries
+find no copy-engine resets, binding errors or hangs. Swap is host-wide.
+
+| Launch | Minimum available GiB | Swap pages in/out |
+|---|---:|---:|
+| Fixed solo | 10.85 | 9711/46874 |
+| Idle and three pairs | 11.46 | 73091/85882 |
+| Live state and packed writer | 11.35 | 32522/105307 |
+| Larger GPU tier | 11.74 | 12192/39458 |
+
+Qwen4-35B-A3B UD-Q4_K_XL fits the planner at `2e8589c` (4.44 GiB
+host at 8,192 tokens). The spike's Qwen3.8 loader rejects both Q4 and Q6
+at `blk.0.hc_attn_down_inject.weight`. The separate Qwen4 implementation
+is absent at the spike's base `bd4b081`. These files cannot provide a
+main-versus-spike served comparison.
 
 ### Steady decode and batching
 
