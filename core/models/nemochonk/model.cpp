@@ -1,6 +1,8 @@
 #include "models/nemochonk/model.h"
 
 #include <algorithm>
+#include <array>
+#include <bitset>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -20,7 +22,7 @@ using Candidates = std::vector<Candidate>;
 using Batch = std::vector<Candidates>;
 constexpr uint32_t E = Router::E, V = 262144;
 
-[[noreturn]] void unsupported() { throw std::runtime_error("unsupported Nano single-sequence operation"); }
+[[noreturn]] void unsupported() { throw std::runtime_error("unsupported Nano operation"); }
 
 class Nano final : public Model {
   ze::Runtime rt;
@@ -32,9 +34,14 @@ class Nano final : public Model {
   Mixers mixers;
   Moe moe;
   std::string pattern;
-  uint32_t context, capacity, k, position = 0;
+  uint32_t context, capacity, k;
+  struct Slot {
+    uint32_t position = 0, pending = 0, row0 = 0;
+  };
+  std::vector<Slot> slots;
   LoadInfo load;
   StepStats stats;
+  std::bitset<72> missed;
   uint16_t *residual, *shortcut, *collapsed, *norm, *block, *sum;
   uint32_t *ids, *counts, *one, *indices, *got;
   float *logits, *values;
@@ -74,12 +81,15 @@ class Nano final : public Model {
     return result;
   }
 
-  Batch forward(uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all) {
-    if (!n || n > capacity || pos != position || n > context - position)
+  void validate(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n) const {
+    const auto &s = slots.at(slot);
+    if (!tokens || !n || n > capacity || s.pending || pos != s.position || n > context - pos)
       throw std::invalid_argument("invalid Nano position or length");
     for (uint32_t i = 0; i < n; ++i)
       if (uint32_t(tokens[i]) >= V) throw std::invalid_argument("invalid Nano token");
-    stats = {};
+  }
+
+  void forward(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result) {
     std::vector<uint32_t> live((n + 7) / 8, 8);
     live.back() = (n - 1) % 8 + 1;
     list.copy(counts, live.data(), live.size() * 4);
@@ -95,8 +105,10 @@ class Nano final : public Model {
       if (tag == 'E') {
         list.synchronize();
         auto t = moe.run(layer, n, shortcut, residual, sum, block, nullptr, prompt);
-        stats.misses += t.host + t.disk;
-        stats.layers_missed += (t.host + t.disk != 0);
+        if (!prompt && (t.host || t.disk)) {
+          stats.misses += t.host + t.disk;
+          missed.set(i);
+        }
         if (times.is_open())
           times << pos << '\t' << i << '\t' << n << '\t' << t.gpu << '\t' << t.host << '\t' << t.disk << '\t'
                 << t.disk_bytes << '\t' << t.gpu_ms << '\t' << t.cpu_ms << '\t' << t.read_ms << '\t' << t.wait_ms
@@ -109,16 +121,14 @@ class Nano final : public Model {
           dense.record(list, i, false, n, counts, norm, scratch, block);
         } else {
           list.synchronize();
-          mixers.run(i, pos, n, prompt, norm, block);
+          mixers.run(i, pos, n, prompt, norm, block, nullptr, slot);
         }
       }
       hc.write(list, n, residual, base + "_connection.writer", block);
       dump(trace, residual, bytes);
     }
-    Batch result;
     for (uint32_t r = all ? 0 : n - 1; r < n; ++r) result.push_back(head(residual + size_t(r) * 3 * E, r + 1 == n));
-    position += n;
-    return result;
+    stats.layers_missed = uint32_t(missed.count());
   }
 
  public:
@@ -131,12 +141,13 @@ class Nano final : public Model {
            3,
            src.params.at("norm_eps"),
            src.params.at("residual").at("wide_residual").at("retention").at("max_forget")},
-        mixers(rt, lib, weights, o.max_ctx, o.prompt_chunk),
+        mixers(rt, lib, weights, o.max_ctx, o.prompt_chunk, o.slots, o.kv_pages),
         moe(rt, {hc, src.params.at("moe").at("routed_scale")}, weights, o.prompt_chunk, o.cpu_threads),
         pattern(src.params.at("hybrid_layer_pattern").get<std::string>()),
         context(o.max_ctx),
         capacity(o.prompt_chunk),
-        k(o.candidates) {
+        k(o.candidates),
+        slots(o.slots) {
     const size_t rows = (capacity + 7) / 8 * 8;
     residual = device<uint16_t>(rows * 3 * E);
     shortcut = device<uint16_t>(rows * 3 * E);
@@ -182,34 +193,97 @@ class Nano final : public Model {
   }
   void elapsed(double seconds) { load.seconds = seconds; }
   Batch prompt_runs(const PromptRun *runs, uint32_t n, const int32_t *, uint32_t) override {
-    if (n != 1 || runs->slot) unsupported();
-    return forward(runs->pos0, runs->tokens, runs->n, true, false);
+    if (!runs || !n || n > PROMPT_MAX_RUNS) throw std::invalid_argument("invalid Nano prompt batch");
+    uint32_t left = capacity;
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto &r = runs[i];
+      if (r.n > left) throw std::invalid_argument("Nano prompt exceeds chunk");
+      for (uint32_t j = 0; j < i; ++j)
+        if (runs[j].slot == r.slot) throw std::invalid_argument("duplicate Nano prompt slot");
+      validate(r.slot, r.pos0, r.tokens, r.n);
+      left -= r.n;
+    }
+    stats = {};
+    missed.reset();
+    Batch result;
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto &r = runs[i];
+      // Writers packed beside prompts also stage their misses on the GPU, even for one row.
+      forward(r.slot, r.pos0, r.tokens, r.n, true, false, result);
+      slots[r.slot].position += r.n;
+    }
+    return result;
   }
   Batch step(const StepIn *rows, uint32_t n, bool window, bool prompt) override {
-    if (!n || (n > 1 && !(window && prompt))) unsupported();
-    std::vector<int32_t> tokens;
-    for (uint32_t i = 0; i < n; ++i) {
-      if (rows[i].slot || rows[i].pos != position + i) unsupported();
-      tokens.push_back(rows[i].token);
+    if (!rows || !n || n > STEP_MAX_ROWS) throw std::invalid_argument("invalid Nano step");
+    if (window && !prompt) unsupported();
+    std::array<int32_t, STEP_MAX_ROWS> tokens;
+    CommitPlan plan{};
+    for (uint32_t i = 0; i < n;) {
+      const auto &first = rows[i];
+      for (uint32_t j = 0; j < plan.nruns; ++j)
+        if (plan.runs[j].slot == first.slot) throw std::invalid_argument("duplicate Nano step slot");
+      const uint32_t start = i;
+      do {
+        if (rows[i].pos != first.pos + (i - start)) throw std::invalid_argument("nonconsecutive Nano step");
+        tokens[i] = rows[i].token;
+        ++i;
+      } while (i < n && rows[i].slot == first.slot);
+      validate(first.slot, first.pos, tokens.data() + start, i - start);
+      plan.runs[plan.nruns++] = {i - start, first.pos, first.slot, start};
     }
-    return forward(position, tokens.data(), n, prompt, true);
+    stats = {};
+    missed.reset();
+    Batch result;
+    for (uint32_t i = 0; i < plan.nruns; ++i) {
+      const auto &r = plan.runs[i];
+      if (prompt) {
+        forward(r.slot, r.pos0, tokens.data() + r.row0, r.n, true, true, result);
+      } else {
+        for (uint32_t j = 0; j < r.n; ++j)
+          forward(r.slot, r.pos0 + j, tokens.data() + r.row0 + j, 1, false, true, result);
+      }
+      auto &s = slots[r.slot];
+      if (window) {
+        s.pending = r.n;
+        s.row0 = r.row0;
+      } else {
+        s.position += r.n;
+      }
+    }
+    return result;
   }
   void reset_slot(uint32_t s) override {
-    if (s) unsupported();
-    mixers.reset();
-    position = 0;
+    mixers.reset(s);
+    slots.at(s) = {};
   }
-  // With no speculation every row commits in forward, including short prompt windows.
+  // Without drafting, only forced prompt windows need a commit. GDP advances in place;
+  // the slot cannot run or be checkpointed until the whole window commits.
   void commit(uint32_t s, uint32_t pos, uint32_t n) override {
-    if (s || pos + n != position) unsupported();
+    const CommitRun run{n, pos, s, 0};
+    commit_runs(&run, 1);
   }
-  void commit_runs(const CommitRun *, uint32_t) override { unsupported(); }
+  void commit_runs(const CommitRun *runs, uint32_t n) override {
+    if (!runs || !n || n > STEP_MAX_ROWS) throw std::invalid_argument("invalid Nano commit");
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto &r = runs[i];
+      const auto &s = slots.at(r.slot);
+      if (!s.pending || s.pending != r.n || s.position != r.pos0 || s.row0 != r.row0)
+        throw std::invalid_argument("expected a full Nano prompt window");
+      for (uint32_t j = 0; j < i; ++j)
+        if (runs[j].slot == r.slot) throw std::invalid_argument("duplicate Nano commit slot");
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+      auto &s = slots[runs[i].slot];
+      s.position += s.pending;
+      s.pending = 0;
+    }
+  }
   void set_pages(uint32_t s, uint32_t first, const uint32_t *p, uint32_t n) override {
-    if (s) unsupported();
-    mixers.set_pages(first, p, n);
+    mixers.set_pages(s, first, p, n);
   }
-  uint32_t kv_pages() const override { return context / KV_PAGE_CELLS; }
-  uint32_t pages_per_slot() const override { return kv_pages(); }
+  uint32_t kv_pages() const override { return mixers.kv_pages(); }
+  uint32_t pages_per_slot() const override { return mixers.pages_per_slot(); }
   void copy_cells(uint32_t from, uint32_t to, uint32_t cells) override { mixers.copy_page(to, from, cells); }
   void kv_need(uint32_t used, uint32_t) override {
     if (used > kv_pages()) unsupported();
@@ -248,16 +322,20 @@ class Nano final : public Model {
   std::vector<Batch> df_pass(const StepIn *, uint32_t, const DraftBlock *, uint32_t) override { unsupported(); }
   void df_context_prompt(const StepIn *, uint32_t, uint32_t) override { unsupported(); }
   void draft_start(uint32_t, uint32_t) override { unsupported(); }
-  uint64_t slot_state_bytes() override { return mixers.checkpoint_bytes() + sizeof(position); }
+  uint64_t slot_state_bytes() override { return mixers.checkpoint_bytes() + sizeof(uint32_t); }
   void save_slot(uint32_t s, uint8_t *dst) override {
-    if (s) unsupported();
-    mixers.save(dst);
+    if (slots.at(s).pending) throw std::invalid_argument("uncommitted Nano window");
+    const auto position = slots[s].position;
+    mixers.save(s, dst);
     std::memcpy(dst + mixers.checkpoint_bytes(), &position, sizeof(position));
   }
   void load_slot(uint32_t s, const uint8_t *src) override {
-    if (s) unsupported();
-    mixers.load(src);
+    if (!src || slots.at(s).pending) throw std::invalid_argument("invalid Nano restore");
+    uint32_t position;
     std::memcpy(&position, src + mixers.checkpoint_bytes(), sizeof(position));
+    if (position > context) throw std::invalid_argument("invalid Nano checkpoint position");
+    mixers.load(s, src);
+    slots[s].position = position;
   }
   void *alloc_pinned(size_t bytes) override { return rt.alloc_host(bytes); }
   void free_pinned(void *p) override { rt.free(p); }
@@ -270,10 +348,11 @@ std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) {
   const auto start = std::chrono::steady_clock::now();
   const auto w = load_weights(src);
   if (!opt.routing_profile) throw std::runtime_error("Nano requires a measured routing profile");
-  if (opt.slots != 1 || opt.max_cards != 1 || !opt.max_ctx || opt.max_ctx > 131072 || opt.max_ctx % KV_PAGE_CELLS ||
-      (opt.kv_resident && opt.kv_resident < opt.max_ctx) || opt.prompt_chunk > 131072 ||
-      (opt.kv_pages && opt.kv_pages != opt.max_ctx / KV_PAGE_CELLS) || opt.share_kv || opt.adapt_swaps ||
-      !opt.mtp_dir.empty() || !opt.vision_path.empty() || !opt.prompt_chunk || !opt.candidates || opt.candidates > 64)
+  const uint64_t pool = opt.kv_pages ? uint64_t(opt.kv_pages) * KV_PAGE_CELLS : uint64_t(opt.slots) * opt.max_ctx;
+  if (!opt.slots || opt.max_cards != 1 || !opt.max_ctx || opt.max_ctx > 131072 || opt.max_ctx % KV_PAGE_CELLS ||
+      pool < opt.max_ctx || pool > UINT32_MAX || (opt.kv_resident && opt.kv_resident < opt.max_ctx) ||
+      !opt.prompt_chunk || opt.prompt_chunk > 131072 || opt.share_kv || opt.adapt_swaps ||
+      !opt.mtp_dir.empty() || !opt.vision_path.empty() || !opt.candidates || opt.candidates > 64)
     unsupported();
   std::ifstream file(*opt.routing_profile);
   file.exceptions(std::ios::badbit | std::ios::failbit);

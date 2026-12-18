@@ -146,11 +146,19 @@ class OpenConfig:
     """The drafter, a directory or a file as the model's setup finds it (models/<arch>/setup.py); empty: no
     drafting."""
     vision_path: str = ""
+    """The image encoder's file (the mmproj GGUF, spec/MODEL_VISION.md); empty: no images."""
     ngram_in_ram: bool = False
     """Read the whole n-gram table into RAM at open, and serve every row from it."""
     reserve_bytes: int = 0
     """Device memory each card leaves free beyond what the engine counts; 0: the core's default, CORE_RESERVE."""
-    """The image encoder's file (the mmproj GGUF, spec/MODEL_VISION.md); empty: no images."""
+    max_cards: int = 0
+    """Limit native model parallelism to this many cards; zero uses the core default."""
+    prompt_chunk: int = 0
+    """Maximum rows in a native prompt pass; zero uses the core default."""
+    fixed_placement: bool = False
+    """Keep expert and KV budgets fixed, without adaptive swaps or lending KV memory."""
+    routing_profile: bytes = b""
+    """Model-specific placement data consumed at native open. Empty lets the core choose its profile."""
 
 
 @dataclass(frozen=True, slots=True)

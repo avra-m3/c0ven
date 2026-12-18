@@ -170,8 +170,9 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     effort = kwargs.get("reasoning_effort")
     asked = body.get("reasoning_effort")
     if effort is None and isinstance(asked, str):
-        if asked not in EFFORTS:
-            raise BadRequest(f"reasoning_effort {asked!r} is not one of {sorted(EFFORTS)}")
+        accepted = EFFORTS + efforts.openai_extra
+        if asked not in accepted:
+            raise BadRequest(f"reasoning_effort {asked!r} is not one of {sorted(accepted)}")
         effort = None if asked == "none" else efforts.nearest(asked)
     fmt = body.get("response_format")
     if isinstance(fmt, dict) and cast(JSONObject, fmt).get("type") in ("json_object", "json_schema"):

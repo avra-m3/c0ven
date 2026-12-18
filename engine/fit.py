@@ -194,9 +194,13 @@ def tier_rows(
         mean = t.bytes_of((1,) * len(t.vram)) // len(t.vram)
         in_vram = plan.prompt_staging_per_card // plan.layers // max(1, -(-mean // plan.cards))
         in_arena = plan.prompt_host_ring_bytes // plan.layers // max(1, mean)
-        rows.append(
-            Row("prompt_staging", "experts a layer prompt staging costs", "", f"{in_vram}_VRAM,{in_arena}_arena")
-        )
+        if not in_vram and not in_arena:
+            size = f"{gib(plan.prompt_staging_per_card)}_VRAM,{gib(plan.prompt_host_ring_bytes)}_arena"
+            rows.append(Row("prompt_staging", "shared prompt staging", "", size))
+        else:
+            rows.append(
+                Row("prompt_staging", "experts a layer prompt staging costs", "", f"{in_vram}_VRAM,{in_arena}_arena")
+            )
     return rows
 
 

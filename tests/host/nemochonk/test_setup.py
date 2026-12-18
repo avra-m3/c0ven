@@ -11,9 +11,10 @@ from typing import Any, NamedTuple
 
 import pytest
 
-from engine.api.interface import OpenConfig, SplitKind
+from engine.api.interface import PAGE_CELLS, OpenConfig, SplitKind
 from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.nemochonk.memory import model_memory
+from engine.models.nemochonk.setup import MAX_SERVE_CARDS, open_config
 from engine.models.nemochonk.split import card_slice
 from engine.models.nemochonk.tensors import read_table
 from engine.process import architecture, model_module
@@ -157,6 +158,20 @@ def test_text_plan(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _E
             assert min(vram, arena, ssd) >= 0
             assert vram + arena + ssd == 512
         assert config.experts_cached == plan.experts_cached == sum(tiers.vram)
+        if cards == 1:
+            assert config.max_cards == MAX_SERVE_CARDS == 1
+            assert config.fixed_placement
+            assert config.prompt_chunk == 2368
+            assert config.reserve_bytes == 0
+            layers = sorted(e.layer for e in inventory.values() if e.role == "text.gate")
+            rows = config.routing_profile.splitlines()
+            assert len(rows) == 28
+            for row, layer, gpu, arena, ssd in zip(rows, layers, tiers.vram, tiers.arena, tiers.ssd, strict=True):
+                values = list(map(int, row.split()))
+                assert len(values) == 516
+                assert values[:4] == [layer, gpu, arena, ssd]
+        else:
+            assert not config.routing_profile
         assert tiers.bytes_of(tiers.arena) == plan.arena_bytes
         disk.append(tiers.bytes_of(tiers.ssd))
         print(
@@ -165,6 +180,16 @@ def test_text_plan(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _E
         )
         assert tiers.bytes_of(tiers.vram) + plan.arena_bytes + disk[-1] == expert_bytes
     assert disk[0] > disk[1] >= 0
+
+
+def test_shared_pool(nano: Path):
+    options = PlanOptions(cards=1, slots=3, context=2048, kv_tokens=2049, usable_vram=24 * GIB)
+    config, mp = open_config(nano, options)
+    assert config.prompt_chunk == 2048
+    assert config.pages == math.ceil(2049 / PAGE_CELLS)
+    assert mp.reserve_per_card == 3 * 28_409_856 + config.pages * PAGE_CELLS * 10_240
+    assert mp.streamed_kv_bytes == 0
+    assert mp.checkpoint_bytes == options.checkpoints * (28_409_856 + 4)
 
 
 def test_host_floor_and_cap(nano: Path):

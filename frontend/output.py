@@ -198,16 +198,23 @@ class OutputParser:
     """The buffer's first `_scanned` characters hold no whole mark that the current mode looks for."""
     _name_from: int = 0
     """No call name starts before this offset in the buffer."""
+    _think_end: str | None = THINK_END
 
     def __post_init__(self) -> None:
         self._mode = _Mode.REASONING if self.thinking else _Mode.CONTENT
+
+    def reasoning_boundary(self, thinking: bool) -> None:
+        """Switch on a control token. Only trailing whitespace is pending; literal tags remain text."""
+        self._drop(len(self._buffer))
+        self._think_end = None
+        self._switch(_Mode.REASONING if thinking else _Mode.CONTENT)
 
     def feed(self, text: str) -> Iterator[Piece]:
         self._buffer += text
         while True:
             match self._mode:
                 case _Mode.REASONING:
-                    if not (yield from self._until(THINK_END, Reasoning)):
+                    if not (yield from self._until(self._think_end, Reasoning)):
                         return
                     self._switch(_Mode.CONTENT)
                 case _Mode.CONTENT:

@@ -187,7 +187,7 @@ def make_engine(backend: str, realtime: bool = False, arch: str | None = None) -
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="python -m engine", description=(__doc__ or "").splitlines()[0])
     p.add_argument("--backend", choices=BACKENDS, default="native")
-    p.add_argument("--model", type=Path, help="the GGUF file (any shard); needed by the native backend")
+    p.add_argument("--model", type=Path, help="GGUF shard or indexed safetensors checkpoint for the native backend")
     p.add_argument("--arch", help="the architecture, when there is no model file (mock, reference)")
     p.add_argument("--slots", type=int, default=1)
     p.add_argument("--context", type=int, default=262_144)
@@ -530,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
         except EngineError as exc:
             print(protocol.Error(None, f"cards: {exc}").encode(), flush=True)
             return 1
-    used = cards[:2]
+    used = cards[: getattr(model, "MAX_SERVE_CARDS", 2)]
     card_size = card_memory([c.memory for c in used], args.card_memory)
     if card_size is None and not native:
         from engine.api.mock import CARD_MEMORY  # noqa: PLC0415
@@ -588,6 +588,16 @@ def main(argv: list[str] | None = None) -> int:
         config = dataclasses.replace(config, reserve_bytes=reserve)
     if vision is not None:
         config = dataclasses.replace(config, vision_path=str(vision))
+    if plan.tiers is not None:
+        log.info(
+            "placement bytes: card=%d host_limit=%s host_plan=%d experts device=%d arena=%d disk=%d",
+            plan.usable_vram,
+            options.host_memory,
+            plan.host_bytes,
+            plan.tiers.bytes_of(plan.tiers.vram),
+            plan.arena_bytes,
+            plan.tiers.bytes_of(plan.tiers.ssd),
+        )
     sched = SchedulerOptions(
         prompt_budget_ms=args.prompt_budget_ms, decode_share=args.decode_share, chunk_rows=args.chunk_rows
     )
@@ -601,7 +611,7 @@ def main(argv: list[str] | None = None) -> int:
         stdout=sys.stdout,
         info=lambda: {"backend": args.backend, "arch": arch, "experts_planned": str(plan.experts_per_layer)},
         swapout_limit_mib=args.swapout_limit_mib,
-        fit_report=(lambda facts: report(the_host, cards, plan, config.cpu_workers, facts, working=working))
+        fit_report=(lambda facts: report(the_host, used, plan, config.cpu_workers, facts, working=working))
         if the_host is not None
         else None,
         cost_file=cost,

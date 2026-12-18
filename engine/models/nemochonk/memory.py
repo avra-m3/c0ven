@@ -2,13 +2,39 @@
 
 from __future__ import annotations
 
-from engine.api.interface import CORE_RESERVE
-from engine.memory_plan import GIB, ModelMemory
+from dataclasses import replace
+
+from engine.api.interface import CORE_RESERVE, PAGE_CELLS
+from engine.memory_plan import GIB, MemoryPlan, ModelMemory, PlanError, PlanOptions, plan
 from engine.models.nemochonk.split import bytes_per_card
 from engine.models.nemochonk.tensors import TensorTable
 
 _ALIGN = 4096  # DirectReader::kAlign
 _WORKING = 1_600_663_296  # Estimate: use the existing engine's working set as a proxy.
+
+
+def memory_plan(memory: ModelMemory, options: PlanOptions) -> MemoryPlan:
+    """Plan Nano's device KV pool and per-slot GDP. Raise PlanError for invalid sizes or a short budget."""
+    options = replace(options, draft=False)
+    if not options.kv_tokens and not options.cached_prefix_pages and options.context % PAGE_CELLS == 0:
+        return plan(memory, options)
+
+    # The shared planner multiplies KV by slots. Charge the physical pool once with the
+    # fixed buffers during placement, then report it alongside the slots' GDP reserve.
+    if options.kv_tokens < 0 or options.cached_prefix_pages < 0:
+        raise PlanError("negative Nano KV pool size")
+    pages = (
+        -(-options.kv_tokens // PAGE_CELLS)
+        if options.kv_tokens
+        else options.slots * -(-options.context // PAGE_CELLS) + options.cached_prefix_pages
+    )
+    pool = pages * PAGE_CELLS * (memory.kv_cell_per_card + memory.indexer_cell_per_card)
+    working = memory.working_per_card if options.working_per_card is None else options.working_per_card
+    mp = plan(
+        replace(memory, kv_cell_per_card=0, indexer_cell_per_card=0),
+        replace(options, working_per_card=working + pool),
+    )
+    return replace(mp, options=options, working_per_card=working, reserve_per_card=mp.reserve_per_card + pool)
 
 
 def _expert_sizes(table: TensorTable, layers: set[int]) -> tuple[int, int]:
@@ -31,8 +57,8 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
     """Estimate bytes for a checked text table on one or two cards. Raises ValueError for invalid
     card counts or inconsistent expert layouts. The planner counts only layers with routed experts.
 
-    Each card reserves the full context for the single KV head and the indexer. The host backs KV only.
-    Estimate: keep all GDP state per card and one whole copy per checkpoint. Budget one layer's top-k
+    Each card holds the shared pool of KV and index keys. There is no host copy. Each slot has its
+    own GDP state. A checkpoint saves this state and the position. Budget one layer's top-k
     misses per staging batch. Decode and prompt have separate aligned host buffers; prompt also holds
     each card's packed share. The host arena and cache count payload bytes without read padding.
     """
@@ -68,9 +94,9 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
         state_per_card=state,
         draft_kv_per_card=0,
         resident_cells=context,
-        kv_cell_host=kv,
+        kv_cell_host=0,
         draft_kv_host=0,
-        checkpoint_bytes=state,
+        checkpoint_bytes=state + 4,  # Nano::save_slot appends the uint32 position.
         max_context=context,
         ngram_bytes=0,
         ssd_tier=True,
