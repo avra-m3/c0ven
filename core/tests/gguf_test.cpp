@@ -4,6 +4,8 @@
 
 #include "load/direct.h"
 #include "load/gguf.h"
+#include "load/runs.h"
+#include "load/split.h"
 #include "quant.h"
 #include "test_util.h"
 
@@ -57,6 +59,39 @@ int main() {
     return ok;
   };
   const auto &qkv = m.tensor("blk.0.attn_qkv.weight");
+  // Compare ordered gathers with the original shard offsets, including one
+  // down expert, where a column is a packed block rather than a scalar.
+  for (const char *name : {"blk.0.ssm_alpha.weight", "blk.0.ssm_conv1d.weight", "blk.0.ffn_down_exps.weight"}) {
+    const auto &t = m.tensor(name);
+    const auto rows = t.shape[1], stride = t.row_bytes(), block = uint64_t(quant_block_bytes(t.type));
+    const auto *src = t.data + (t.shape.size() == 3 ? 7 * rows * stride : 0);
+    for (uint64_t c : {0, 1}) {
+      const bool down = &t == &ex;
+      const uint64_t width = down ? stride / 2 : stride;
+      engine::split::Ranges rr, cols;
+      if (down) {
+        rr = {{0, rows}};
+        cols = {{c * width, width}};
+        EXPECT(width * rows == engine::runs_bytes(t.type, rows * (320 / quant_block_values(t.type))),
+               "down slot size");
+      } else {
+        for (uint64_t r = 0; r < rows; r += 16) rr.emplace_back(r + c * 8, 8);
+      }
+      std::vector<uint8_t> got(rows * stride / 2);
+      engine::split::gather(got, {src, rows * stride}, stride, rr, cols, block);
+      for (uint64_t i = 0; i < got.size() / width; ++i) {
+        const auto offset = down ? i * stride + c * width : (16 * (i / 8) + c * 8 + i % 8) * stride;
+        EXPECT(!std::memcmp(got.data() + i * width, src + offset, width), "%s gather", name);
+      }
+    }
+  }
+  for (const engine::split::Ranges &bad : {engine::split::Ranges{{UINT64_MAX, 2}}, {{0, 1}}, {{2, UINT64_MAX}}}) {
+    try {
+      engine::split::gather_bytes(16, 8, {{0, 2}}, bad, 2);
+      EXPECT(false, "accepted invalid split");
+    } catch (const std::invalid_argument &) {
+    }
+  }
   EXPECT(same(qkv, 0, qkv.bytes, true), "blk.0.attn_qkv.weight read with O_DIRECT differs from the mapping");
   const uint64_t ed = ex.bytes / 512;
   EXPECT(same(ex, 7 * ed, ed, false), "expert 7 of blk.0.ffn_down_exps.weight differs");
