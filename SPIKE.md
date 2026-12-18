@@ -150,6 +150,98 @@ tokens/s. Placement can change the generated sequence. The decode
 formula does not predict prefill: the prompt path already overlaps reads
 with GPU work and reuses one staged expert across many rows.
 
+## Physical split design (proposed)
+
+Keep one engine, scheduler and slot table. Split every layer across both
+cards ([ADR-0023](docs/adr/0023-two-cards-tensor-split.md)). Keep the
+one-card admission guard until the checks below pass.
+
+### Shared implementation and ownership
+
+Use `engine/memory_plan.py:plan` and `_layer_experts` with the existing
+`SplitKind` rules in `engine/models/{qwen4exp,nemochonk}/split.py`.
+Check native offsets and lengths against Nano's `card_slice`. Extract
+the range checks and row/column gathering from Qwen `Model::mat`,
+`load_card` and `load_experts` (`core/models/qwen4exp/model.cpp`) into
+`core/load` for both loaders. Keep `DirectReader`. Safetensors spans,
+BF16 conversion with matching scale groups and separate MXFP4 planes
+belong in Nano `load_weights` and `Residency`, outside GGUF conversion.
+
+| Tensor or state | Each card |
+|---|---|
+| Embedding and output | Gather 1,536 embedding columns from each into both residuals. Project 131,072 vocabulary rows locally. Share Qwen `record_head`/`step`'s `topk_rows` and host merge by logit then token ID. |
+| GDP | Own 12 heads with their convolution history, gates and FP32 state per slot. Keep all three ordered updates per head. Offset replicated `o_norm` by `card × 768`. Split O by input columns. |
+| Attention | Eight Q heads and corresponding O columns. Both need the single BF16 KV head, so both store it under the same page IDs. Replicate index projections, split index keys by page parity. |
+| Dense and shared FFNs | W1 rows and matching W2 columns: 6,144 dense or 2,048 shared channels. Replicate residual streams, norms, shortcut reader, router and latent projections. |
+| Routed experts | Same IDs and slots via `apply_placement` and `core/load/routing.h:expert_order`. Split each expert's 4,096 hidden channels equally, W1 rows and W2 columns with corresponding 32-value scale blocks. |
+
+Parameterize `GDP::record` and `gdn_bf16.cl` by local heads, retaining
+the shared `gdn_step` recurrence. `Mixers::save/load` gathers/scatters
+both shards in canonical head order with one slot position. Use
+`SeqState` page classes and Qwen's candidate exchange (`Model::record`,
+`prompt_runs`). Extend `MQA::select` and `kernels/include/indexer.h`
+for causal **tokens**, not pooled blocks: merge up to 2,048 score/position
+pairs per side in logical order with the existing tie rule. Write keys
+even for dense prefixes.
+
+Use the same packed slice for `Experts::record` and `Staging::record`.
+Stage prompt misses on both GPUs. Card 0 submits each whole decode
+miss once through `Misses::submit` and `CpuExperts::compute_many`.
+Both cards consume that host result once per rank.
+
+### Exchanges and first measurement
+
+Factor Qwen `Model::record`'s `send_peer`/`exchange` and `step` submission
+into shared helpers over `core/ze/ze.h` (`Runtime`, `EventPool`, `List`).
+One context, per-card queues and submitters. Submit both lists before
+waiting, including across today's synchronous mixer and MoE boundaries.
+Alternate receive buffers, order reuse after the peer consumes them
+and reset events only after both lists finish.
+Use peer copies with event signals, no peer atomics
+([ADR-0030](docs/adr/0030-exchanges-into-the-other-card.md)).
+
+Per decode row: one embedding gather, 32 GDP and eight attention O sums,
+four dense W2 sums and 28 MoE exchanges: **73 bidirectional rounds**,
+**81** when the causal prefix exceeds 2,048. The extra eight merge index
+candidates before attention. Pack shared W2 and ten 768-wide expert
+partials together. Add FP32 halves in card order before BF16 rounding,
+per rank before `route_sum`, then `Router::finish`, `route_add` and
+the residual write. Count the final host candidate join and CPU miss
+waits separately.
+
+First benchmark the actual one-row list chain against Qwen's one-row
+host exchange and a local-only control. Verify both receivers with changing
+patterns. After warmup report median and p95 per round and per chain,
+including submission and waits, for 3 KiB embedding halves, 12 KiB
+outputs, 42 KiB MoE and up to 16 KiB candidates. [Bulk bandwidth](#peer-copies)
+does not price these dependencies.
+
+From the [36.561 ms control](#one-b60-with-freed-host-memory), scaling
+5.735 ms CPU work by `16,353 / 155,712` gives an estimated 0.60 ms join
+instead of 4.96 ms. Holding the 19.93 ms non-MoE and 3.08 ms GPU expert
+costs fixed gives `32.20 + 0.081 × added µs/round` ms at long context:
+about 30.3 tok/s at 10 µs, break-even near 54 µs. This sensitivity
+estimate assumes unchanged overlap and no savings from split products.
+Halving GPU expert time alone would save another 1.54 ms. Measure
+non-MoE time separately: replicated work and smaller products limit gains.
+
+### Placement and acceptance
+
+Start with the [conservative plan](#two-b60s-and-freed-host-memory-projection):
+10,565 split experts, 3,771 whole in 12 HugeTLB pieces, zero disk at the
+measured RAM with 5 GiB free. Replan from fresh capacities, charging
+local GDP and index keys, replicated KV, alignment and exchange scratch.
+Check loader bytes against the new plan before claiming placement.
+
+For parity, cap both runs to the same one-card expert IDs **and tiers**
+per layer. Reassemble slices, compare forced then live routes, all 72
+residuals, recurrent state, selected cells and full logits on fixed short
+and long continuations. Apply the [original HF or independent FP64
+rule](#what-the-correctness-checks-establish) to each run. Check checkpoint
+restore, page reuse and [slot isolation](#slot-isolation-checks) on both
+cards. Run Qwen host and native regressions before and after extracting
+shared code. Measure natural placement separately.
+
 ### Measurements for the split
 
 1. Measure both cards' usable memory and available host RAM. Compare planner
