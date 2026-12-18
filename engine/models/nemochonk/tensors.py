@@ -58,7 +58,7 @@ _NANO: dict[str, Any] = {
 
 @dataclass(frozen=True, slots=True)
 class FileTensor(Tensor):
-    """Stored tensor plus inventory role, file layer number (-1 outside text layers) and whether to load its bytes."""
+    """Stored tensor, role, file layer (-1 outside text layers) and whether its bytes occupy resident storage."""
 
     role: str
     layer: int
@@ -117,6 +117,7 @@ def _classify(params: dict[str, Any], headers: tuple[Tensor, ...]) -> tuple[File
             raise ValueError(f"missing Nano tensor: {name}")
         if t.dtype != dtype or t.shape != shape:
             raise ValueError(f"{name}: expected {dtype} {shape}, got {t.dtype} {t.shape}")
+        # The loader consumes projection scales in scratch; the BF16 indexer needs no scale.
         loaded = role != "text.fp8.qscale_weight"
         classified[name] = FileTensor(name, dtype, t.shape, t.shard, t.offset, t.nbytes, role, layer, loaded)
 

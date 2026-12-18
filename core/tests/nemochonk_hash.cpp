@@ -2,7 +2,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <tuple>
@@ -38,10 +41,27 @@ std::string hex(const Digest &digest) {
   return s;
 }
 
+// Independent E4M3FN grid in floating point. The smallest spacing is 2^-9.
+void reference_fp8(uint8_t *src, const uint8_t *scales, size_t bytes) {
+  for (size_t i = 0; i < bytes; i += 2) {
+    float scale;
+    uint16_t b;
+    std::memcpy(&scale, scales + i / 64 * 4, 4);
+    std::memcpy(&b, src + i, 2);
+    float x = std::clamp(std::bit_cast<float>(uint32_t(b) << 16) / scale, -448.f, 448.f);
+    int exp;
+    std::frexp(x, &exp);
+    float step = std::ldexp(1.f, std::max(-9, exp - 4));
+    b = std::bit_cast<uint32_t>(std::nearbyint(x / step) * step * scale) >> 16;
+    std::memcpy(src + i, &b, 2);
+  }
+}
+
 void verify_trunk(ze::List &copy, const Weights &weights, Residency &loaded) {
   constexpr uint64_t chunk = 16 << 20;
   auto disk = aligned_buffer(chunk + 2 * DirectReader::kAlign);
   auto gpu = aligned_buffer(chunk);
+  auto scales = aligned_buffer(chunk / 16 + 2 * DirectReader::kAlign);
   uint64_t count = 0, bytes = 0;
   for (const auto &[name, weight] : weights.tensors) {
     if (weight.scale) continue;
@@ -52,6 +72,11 @@ void verify_trunk(ze::List &copy, const Weights &weights, Residency &loaded) {
       copy.copy(gpu.get(), data + pos, n);
       copy.synchronize();
       const auto *src = loaded.reader().read(span.shard, span.offset + pos, n, disk.get());
+      if (weight.qscale) {
+        const auto &q = *weight.qscale;
+        const auto *s = loaded.reader().read(q.shard, q.offset + pos / 16, n / 16, scales.get());
+        reference_fp8(disk.get() + (src - disk.get()), s, n);
+      }
       if (std::memcmp(src, gpu.get(), n))
         throw std::runtime_error("trunk mismatch: " + name + " chunk at " + std::to_string(pos));
     }
@@ -137,6 +162,34 @@ void verify_tier(ze::List &copy, const Weights &weights, Residency &loaded, Tier
 }
 
 }  // namespace
+
+void verify_projections(ze::Runtime &rt, const Weights &weights, Residency &loaded, const std::filesystem::path &file) {
+  std::ifstream in(file);
+  std::map<std::string, std::string> expected;
+  for (std::string name, hash; in >> name >> hash;)
+    if (!expected.emplace(name, hash).second) throw std::runtime_error("duplicate HF projection");
+  if (expected.size() != 96) throw std::runtime_error("missing HF projection hashes");
+  ze::List copy(rt, 0, ze::List::immediate, true);
+  constexpr uint64_t chunk = 16 << 20;
+  auto buf = aligned_buffer(chunk);
+  uint64_t bytes = 0;
+  for (const auto &[name, weight] : weights.tensors) {
+    if (!weight.qscale) continue;
+    sha256_t hash;
+    sha256_init(&hash);
+    for (uint64_t pos = 0; pos < weight.data.bytes; pos += chunk) {
+      const auto n = std::min(chunk, weight.data.bytes - pos);
+      copy.copy(buf.get(), loaded.trunk.at(name) + pos, n);
+      copy.synchronize();
+      sha256_update(&hash, buf.get(), n);
+      bytes += n;
+    }
+    if (hex(finish(hash)) != expected.at(name)) throw std::runtime_error("HF MXFP8 mismatch: " + name);
+    expected.erase(name);
+  }
+  if (!expected.empty()) throw std::runtime_error("unverified HF projection");
+  std::cout << "HF MXFP8 SHA256 matched 96 resident projections bytes=" << bytes << '\n';
+}
 
 void verify_resident(ze::Runtime &rt, const Weights &weights, Residency &loaded) {
   ze::List copy(rt, 0, ze::List::immediate, true);

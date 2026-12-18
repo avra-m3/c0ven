@@ -4,9 +4,11 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <set>
 #include <stdexcept>
 
+#include "load/mxfp8.h"
 #include "quant.h"
 #include "ze/ze.h"
 
@@ -68,7 +70,7 @@ std::array<DiskSpan, 4> expert_spans(const Weights &w, uint32_t layer, uint32_t 
     const auto it = w.tensors.find(name);
     if (it == w.tensors.end()) throw std::runtime_error(name + ": missing expert weight");
     const auto &t = it->second;
-    if (t.type != QT_MXFP4 || !t.scale || t.shape.size() != 2 || t.shape[0] != rows || t.shape[1] != cols)
+    if (t.type != QT_MXFP4 || !t.scale || t.qscale || t.shape.size() != 2 || t.shape[0] != rows || t.shape[1] != cols)
       throw std::runtime_error(name + ": invalid packed expert");
     check_span(w, t.data, codes, name);
     check_span(w, *t.scale, scales, name);
@@ -136,6 +138,11 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
       bytes *= dim;
     }
     check_span(w, t.data, bytes, name);
+    if (t.qscale) {
+      if (t.type != QT_BF16 || t.shape.size() != 2 || t.shape[1] % 32)
+        throw std::runtime_error(name + ": invalid MXFP8 projection");
+      check_span(w, *t.qscale, bytes / 16, name);
+    }
     payload += bytes;
     trunk.emplace(name, nullptr);
   }
@@ -168,11 +175,30 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
     allocated += size;
     for (; it != end; ++it) {
       it->second = dst;
-      const auto &s = w.tensors.at(it->first).data;
+      const auto &weight = w.tensors.at(it->first);
+      const auto &s = weight.data;
       for (uint64_t pos = 0; pos < s.bytes; pos += slice) {
         const auto n = std::min(slice, s.bytes - pos);
         const auto *src = reader_.read(s.shard, s.offset + pos, n, scratch.get());
         std::memcpy(stage.get(), src, n);
+        if (weight.qscale) {
+          const auto &q = *weight.qscale;
+          const auto *scale = reader_.read(q.shard, q.offset + pos / 16, n / 16, scratch.get());
+          constexpr uint64_t piece = DirectReader::kPiece;
+          static_assert(piece % 64 == 0 && slice % piece == 0);
+          // Pool workers must return normally, even for a malformed checkpoint.
+          std::array<std::exception_ptr, slice / piece> errors{};
+          reader_.pool().run((n + piece - 1) / piece, [&](uint64_t i) {
+            const auto start = i * piece, bytes = std::min(piece, n - start);
+            try {
+              mxfp8_roundtrip({stage.get() + start, bytes}, {scale + start / 16, bytes / 16});
+            } catch (...) {
+              errors[i] = std::current_exception();
+            }
+          });
+          for (const auto &error : errors)
+            if (error) std::rethrow_exception(error);
+        }
         copy.copy(dst + pos, stage.get(), n);
         copy.synchronize();
       }

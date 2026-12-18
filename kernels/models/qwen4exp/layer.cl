@@ -5,6 +5,7 @@
 // width and return past nrows. Recurrent state updates row by row; all rows' K and V are stored before any attends.
 #include "a8.h"
 #include "builtins.h"
+#include "hc.h"
 #include "layout.h"
 #include "moe_tile.h"
 #include "step.h"
@@ -16,18 +17,6 @@
 static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 static inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 static inline float softplus(float x) { return x > 20.0f ? x : log(1.0f + exp(x)); }
-
-// Sum over the work-group (at most 1024 work-items, sub-groups of 16). red has 64 floats.
-static inline float wg_sum(float v, __local float *red) {
-  v = sg_sum(v);
-  uint nsg = get_num_sub_groups();
-  if (sg_lane() == 0) red[sg_id()] = v;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float t = 0.0f;
-  for (uint i = 0; i < nsg; i++) t += red[i];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  return t;
-}
 
 static inline float wg_max(float v, __local float *red) {
   v = sg_max(v);
@@ -81,7 +70,7 @@ static inline float q8_0_load(__global const uchar *row, uint d) {
 __kernel void hc_init(__global const float *x, __global const StepPlan *plan, __global float *R) {
   uint i = get_global_id(0), r = get_group_id(1);
   ROW_OR_RETURN(r)
-  R[(ulong)r * Q_HC_DIM + i] = x[(ulong)r * Q_EMBD + i % Q_EMBD];
+  R[(ulong)r * Q_HC_DIM + i] = x[hc_source(r, Q_EMBD, i)];
 }
 
 // The four streams' RMS norms: out[r][s] = in[r][s] / rms * gamma[s], and as bf16 into outb when it is not null
@@ -94,8 +83,7 @@ __kernel void rms_norm(__global const float *in, __global const float *gamma, __
   ulong base = (ulong)r * Q_HC_DIM + (ulong)g * Q_EMBD;
   float ss = 0.0f;
   for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) ss += in[base + i] * in[base + i];
-  ss = wg_sum(ss, red);
-  float rs = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  float rs = hc_rms(ss, Q_EMBD, Q_EPS, red);
   for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) {
     float v = in[base + i] * rs * gamma[g * Q_EMBD + i];
     out[base + i] = v;
@@ -109,10 +97,8 @@ __kernel void hc_mix(__global const float *n, __global const float *a, __global 
                      __global float *x) {
   uint i = get_global_id(0), r = get_group_id(1);
   ROW_OR_RETURN(r)
-  float acc = 0.0f;
-  for (uint s = 0; s < Q_HC; s++)
-    acc += n[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] * sigmoid(a[(ulong)r * Q_HC_DIM + i * Q_HC + s]);
-  x[(ulong)r * Q_EMBD + i] = acc * 0.25f;
+  ulong base = (ulong)r * Q_HC_DIM;
+  x[(ulong)r * Q_EMBD + i] = hc_read(Q_HC, Q_EMBD, i, n + base, a + base, 0, 0);
 }
 
 // The up projection and hc_mix in one, on the XMX units: dpas up projection of lrb (8 bf16 rows of Q_HC_LR, all read;
@@ -161,8 +147,7 @@ __kernel void hc_combine(__global const float *P, uint ncards, uint width, __glo
   ROW_OR_RETURN(r)
   float y = 0.0f;
   for (uint c = 0; c < ncards; c++) y += P[((ulong)c * width + r) * Q_EMBD + i];
-  for (uint s = 0; s < Q_HC; s++)
-    R[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] += 2.0f * sigmoid(inject[r * inj_stride + s] * 0.25f) * y;
+  hc_write(Q_HC, Q_EMBD, i, y, R + (ulong)r * Q_HC_DIM, inject + r * inj_stride, 0, 0, 0, 0);
 }
 
 // hc_combine, then rms_norm of the block that follows (gamma) into out and outb, in one pass: the same sums in the
@@ -173,7 +158,7 @@ __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, 
   __local float red[64];
   uint s = get_group_id(0), r = get_group_id(1);
   ROW_OR_RETURN(r)
-  const float g = 2.0f * sigmoid(inject[r * inj_stride + s] * 0.25f);
+  const float g = hc_gain(inject[r * inj_stride + s], Q_HC);
   ulong base = (ulong)r * Q_HC_DIM + (ulong)s * Q_EMBD;
   // Every load first, so they are in flight together (P may be in host memory), then the updates.
   float v[Q_EMBD / 256], y[Q_EMBD / 256], y1[Q_EMBD / 256];
@@ -188,12 +173,11 @@ __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, 
     uint i = get_local_id(0) + 256 * k;
     float yy = y[k];
     if (ncards > 1) yy += y1[k];
-    v[k] = v[k] + g * yy;
+    v[k] = hc_update(v[k], yy, g, 0, 0, s);
     R[base + i] = v[k];
     ss += v[k] * v[k];
   }
-  ss = wg_sum(ss, red);
-  float rs = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  float rs = hc_rms(ss, Q_EMBD, Q_EPS, red);
   for (uint k = 0; k < Q_EMBD / 256; k++) {
     uint i = get_local_id(0) + 256 * k;
     float o = v[k] * rs * gamma[s * Q_EMBD + i];

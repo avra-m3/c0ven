@@ -5,6 +5,7 @@
 // that follows a sequence takes one run's plan, its row t being the chunk's row0 + t. The recurrence (prompt_gdn.cl)
 // and attention (prompt_attn.cl) are modules of their own.
 #include "builtins.h"
+#include "hc.h"
 #include "layout.h"
 #include "moe_tile.h"
 #include "step.h"
@@ -16,17 +17,6 @@
 static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 static inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 static inline float softplus(float x) { return x > 20.0f ? x : log(1.0f + exp(x)); }
-
-static inline float wg_sum(float v, __local float *red) {
-  v = sg_sum(v);
-  uint nsg = get_num_sub_groups();
-  if (sg_lane() == 0) red[sg_id()] = v;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float t = 0.0f;
-  for (uint i = 0; i < nsg; i++) t += red[i];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  return t;
-}
 
 static inline float wg_max(float v, __local float *red) {
   v = sg_max(v);
@@ -118,7 +108,7 @@ static inline float q8_0_load(__global const uchar *row, uint d) {
 __kernel void p_hc_init(__global const float *e, __global const PromptPlan *pp, __global float *R) {
   uint i = get_global_id(0), t = get_group_id(1);
   ROW_OR_RETURN(t)
-  R[(ulong)t * Q_HC_DIM + i] = e[(ulong)t * Q_EMBD + i % Q_EMBD];
+  R[(ulong)t * Q_HC_DIM + i] = e[hc_source(t, Q_EMBD, i)];
 }
 
 // The four streams' RMS norms of R[t], as bf16 for the bf16 products: outb[t][s] = R[t][s] * rr[t][s] * gamma[s],
@@ -131,8 +121,7 @@ __kernel void p_hc_norm(__global const float *in, __global const float *gamma, _
   ulong base = (ulong)t * Q_HC_DIM + (ulong)s * Q_EMBD;
   float ss = 0.0f;
   for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) ss += in[base + i] * in[base + i];
-  ss = wg_sum(ss, red);
-  float r = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  float r = hc_rms(ss, Q_EMBD, Q_EPS, red);
   if (get_local_id(0) == 0) rr[t * Q_HC + s] = r;
   for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0))
     outb[base + i] = f32_to_bf16(in[base + i] * r * gamma[s * Q_EMBD + i]);
@@ -196,8 +185,7 @@ __kernel void p_hc_combine(__global const half *p0, __global const half *p1, __g
   ulong at = (ulong)t * Q_EMBD + i;
   float y = vload_half(at, p0);
   if (p1) y += vload_half(at, p1);
-  for (uint s = 0; s < Q_HC; s++)
-    R[(ulong)t * Q_HC_DIM + s * Q_EMBD + i] += 2.0f * sigmoid(inj[t * Q_HC + s] * 0.25f) * y;
+  hc_write(Q_HC, Q_EMBD, i, y, R + (ulong)t * Q_HC_DIM, inj + t * Q_HC, 0, 0, 0, 0);
 }
 
 // p_hc_combine, then p_hc_norm of the block that follows (gamma), in one pass over R: one work-group per row and
@@ -208,7 +196,7 @@ __kernel void p_hc_combine_norm(__global const half *p0, __global const half *p1
   __local float red[64];
   uint s = get_group_id(0), t = r0 + get_group_id(1), lid = get_local_id(0);
   OWN_ROW_OR_RETURN(t)
-  const float g = 2.0f * sigmoid(inj[t * Q_HC + s] * 0.25f);
+  const float g = hc_gain(inj[t * Q_HC + s], Q_HC);
   const ulong base = (ulong)t * Q_HC_DIM + (ulong)s * Q_EMBD;
   float v[Q_EMBD / 256];
   float ss = 0.0f;
@@ -217,12 +205,11 @@ __kernel void p_hc_combine_norm(__global const half *p0, __global const half *p1
     ulong at = (ulong)t * Q_EMBD + i;
     float y = vload_half(at, p0);
     if (p1) y += vload_half(at, p1);
-    v[k] = R[base + i] + g * y;
+    v[k] = hc_update(R[base + i], y, g, 0, 0, s);
     R[base + i] = v[k];
     ss += v[k] * v[k];
   }
-  ss = wg_sum(ss, red);
-  float r = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  float r = hc_rms(ss, Q_EMBD, Q_EPS, red);
   if (lid == 0) rr[t * Q_HC + s] = r;
   for (uint k = 0; k < Q_EMBD / 256; k++) {
     uint i = lid + 256 * k;

@@ -13,6 +13,7 @@ add_library(engine_core STATIC
   load/codebooks.cpp
   load/direct.cpp
   load/gguf.cpp
+  load/mxfp8.cpp
   load/runs.cpp
   load/safetensors.cpp
   models/open.cpp
