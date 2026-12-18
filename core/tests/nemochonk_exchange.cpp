@@ -5,16 +5,20 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
 
 namespace {
 namespace ze = engine::ze;
 using Word = uint32_t;
-constexpr Word sender = 1u << 14, step = 1u << 15, trial = 1u << 22;
+constexpr Word sender = 1u << 14, step = 1u << 15;
 constexpr unsigned warm = 20, samples = 120;
 static_assert(6 * (warm + samples) < 1024);
+static_assert(12 * (warm + samples) < 65536);
 constexpr unsigned stride = 42 * 1024 / sizeof(Word);
 static_assert(stride < sender);
 
@@ -37,10 +41,10 @@ struct Buffers {
   Word *seed, *slots, *seen, *readback;
 };
 
-void run(ze::Runtime &rt, ze::Library &lib, bool sparse, Path path, unsigned &sequence) {
+void run(ze::Runtime &rt, ze::Library &lib, const std::vector<unsigned> &sizes, Path path, unsigned &sequence) {
   const char *name = path == local ? "local" : path == host ? "host" : "peer";
-  const auto sizes = schedule(sparse);
   const unsigned rounds = sizes.size();
+  const Word trial = 1u << (rounds == 1 ? 16 : 22);
   size_t bytes = 0;
   for (auto n : sizes) bytes += n * sizeof(Word);
   std::printf("config path=%s rounds=%u bytes_per_sender=%zu warm=%u samples=%u\n", name, rounds, bytes, warm, samples);
@@ -86,7 +90,7 @@ void run(ze::Runtime &rt, ze::Library &lib, bool sparse, Path path, unsigned &se
   using Clock = std::chrono::steady_clock;
   std::array<double, samples> times{};
   for (unsigned t = 0; t < warm + samples; ++t) {
-    // Unique (trial, round, sender, word) across both schedules and all paths.
+    // Unique (trial, round, sender, word) within this invocation.
     const Word base = ++sequence * trial;
     for (unsigned c : {0u, 1u}) *b[c].seed = base + c * sender;
     const auto start = Clock::now();
@@ -130,7 +134,9 @@ void run(ze::Runtime &rt, ze::Library &lib, bool sparse, Path path, unsigned &se
 }
 }  // namespace
 
-int main() try {
+int main(int argc, char **argv) try {
+  const bool single = argc == 2 && std::string_view(argv[1]) == "--single";
+  if (argc != 1 && !single) throw std::invalid_argument("usage: nemochonk_exchange [--single]");
   ze::Runtime rt(2);
   ze::Library lib(rt);
   for (unsigned c : {0u, 1u}) {
@@ -141,8 +147,15 @@ int main() try {
     if (!access) throw std::runtime_error("peer access unavailable");
   }
   unsigned sequence = 0;
-  for (bool sparse : {false, true})
-    for (auto path : {local, host, peer}) run(rt, lib, sparse, path, sequence);
+  auto measure = [&](const std::vector<unsigned> &sizes) {
+    for (auto path : {local, host, peer}) run(rt, lib, sizes, path, sequence);
+  };
+  if (single) {
+    // Charge a full pair of submissions and completion waits to every round.
+    for (unsigned kib : {3u, 12u, 42u, 16u}) measure({kib * 1024u / unsigned(sizeof(Word))});
+  } else {
+    for (bool sparse : {false, true}) measure(schedule(sparse));
+  }
   return 0;
 } catch (const std::exception &e) {
   std::fprintf(stderr, "%s\n", e.what());
