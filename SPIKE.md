@@ -1,9 +1,141 @@
 # NemoChonk Nano preview
 
+**One Intel Arc Pro B60 serves about 15 decode tokens/s on the held-out
+technical text.** At one slot the three prompt lengths average 13.38,
+16.17 and 15.43 tokens/s. Prefill reaches about 188 tokens/s for 2,048
+and 8,192 tokens. The 128-token case takes about 3.2 seconds to first
+visible text. These are [served measurements](#held-out-routing-comparison)
+with an unlocked host arena and active swap, not a hardware ceiling.
+
+**Two B60s with enough free RAM could plausibly reach the mid-20s in
+decode tokens/s** if the split costs around 5 ms per token and CPU work
+scales with misses. This is a [projection](#two-b60s-and-freed-host-memory-projection),
+not a two-card run. The main opportunity is removing disk waits. A larger
+GPU cache also reduces the remaining CPU work. No measured result here
+assumes a second card doubles throughput.
+
 This spike reads the original preview safetensors at revision
 `734979ee6f2e51b194a223139ce58b00f7a6dde2`. This is the agreed exception to
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
+
+## Two B60s and freed host memory (projection)
+
+This is an offline calculation for one slot at context 8,704. The shared
+planner uses D129's measured 25,669,140,480 B as a proxy for **each** card,
+with the normal reserve, eight checkpoint buffers and no draft. The second
+card is unmeasured. `342-6d-plan.log` records the inputs and boundary check.
+
+| Packed expert bytes | Device total | Host arena | Disk |
+|---|---:|---:|---:|
+| One B60, original benchmark | 12,844,597,248 | 7,002,193,920 | 28,068,937,728 |
+| Two B60s, same available host memory | 35,311,779,840 | 7,002,193,920 | 5,601,755,136 |
+| Two B60s, enough host memory | 35,311,779,840 | 12,603,949,056 | 0 |
+
+Each expert occupies 3,342,336 B. The split leaves 17,657,312,578 B free
+per card for 1,671,168 B expert slices, enough for 10,565 of 14,336 experts across the
+pair. The other 3,771 need host storage. The minimum available memory in
+the planner is 12,603,949,056 B of experts + 227,278,880 B of checkpoints
+plus 67,174,400 B of rings + 3 GiB estimated working set + 5 GiB floor =
+21,488,336,928 B (20.013 GiB). This is a placement threshold, not assurance
+of residency under memory pressure. A second card alone still leaves a disk
+tier at the original host budget.
+
+`checks-6c/342-6d-project.sh` applies the frozen profile's per-layer ranking to the
+held-out **decode** counts. This reproduces the measured one-card tier
+totals exactly: 489,408 GPU, 71,670 host and 84,042 disk. The two-card
+plan would put 628,767 of the same 645,120 assignments on the GPUs
+(97.47%) and 16,353 in RAM. The held-out counts measure coverage;
+they never select which experts to cache.
+
+Estimate the exposed host tail by replacing the measured worker join.
+The one-card step averages 67.545 ms. Removing the 34.529 ms join leaves
+33.016 ms, including the resident list. Scale 10.112 ms of CPU work by
+`16,353 / (71,670 + 84,042) = 0.1050` and charge all 1.062 ms to the
+critical path. Do not subtract disk wait again. With no disk reads:
+
+| Assumed net cost of splitting a token | Estimated step | Estimated tokens/s |
+|---:|---:|---:|
+| 0 ms | 34.08 ms | 29.34 |
+| 5 ms | 39.08 ms | 25.59 |
+| 10 ms | 44.08 ms | 22.69 |
+
+These are sensitivity cases, not bounds. The added cost covers transfers,
+barriers and the net change in GPU work. The calculation otherwise holds
+non-join time and routing fixed. Smaller batches can lose CPU efficiency;
+charging the full present CPU time with zero split overhead gives 23.19
+tokens/s. Placement can change the generated sequence. Neither peer bandwidth
+nor synchronization latency has been measured on the pair. The decode
+formula does not predict prefill: the prompt path already overlaps reads
+with GPU work and reuses one staged expert across many rows.
+
+### Measurements for the freed-resource rerun
+
+1. Measure both cards' usable memory and available host RAM. Compare planner
+   and loader bytes, actual page backing, swap deltas, disk reads and kernel
+   errors. Confirm that the arena stays resident.
+2. Establish a one-card control with freed RAM. Compare the original and
+   calibrated profiles at identical capacities. Record prompt and decode
+   routing separately, including CPU misses and worker joins.
+3. Implement and check the physical split before timing it. Verify per-card
+   weight slices, page ownership, reductions, GDP state and logits against
+   the single-card reference. Measure peer transfer and barrier time.
+4. Repeat the served matrix on both cards with 256 decode intervals, at
+   least three repetitions, one and two slots and maximum fitting concurrency.
+   Record TTFT, token latency tails, packed writer rows and aggregate throughput.
+5. Run Qwen3.8 IQ3_S main versus branch end to end on the same hardware.
+   Include the short Q8 prompt and streamed-cache cases. The smaller Qwen4
+   checkpoint needs a newer model implementation than the spike base.
+
+## What runs and where it comes from
+
+The original Nano 95B-A7B checkpoint generates text through the same CLI,
+frontend, scheduler, native engine and OpenAI stream used by the
+[serving check](#serving-text-on-one-card). All 72 schedule entries run.
+There is no GGUF conversion or full expert expansion. The model runs on
+one B60. The split and memory planner accept two cards offline; the native
+forward does not yet execute across cards.
+
+| Source | Use in the spike |
+|---|---|
+| [B60 Bible, sections 3–4 and 6–10](https://github.com/avra-m3/flash-next-b60/blob/f496ca8d0ce09eb36ac40ed9771b4f49cf376da5/docs/B60_BIBLE.md) | Hardware guidance for DPAS tiles, grouped expert work, staging, sparse attention and hybrid decode. |
+| [c0ven Qwen base](https://github.com/avra-m3/c0ven/tree/bd4b08181f08d9bd8816df87c32a67ab8382a5d4) | Shared Level Zero execution, loader and tier planner, hyper-connections, DeltaNet recurrence, attention, indexer, routing, CPU miss workers, paged sequence state and serving. Nano has its own model schedule, dimensions, MXFP4 products and activation. |
+| [Mistral vLLM preview](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3) | MXFP4 unpacking and MXFP8 projection scaling checks in `tools/check_nemochonk_mistral.py` and `tools/nemochonk_qscale.py`. |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/80ca635e13fe0baadbb82861e5937b0400ce7ba2) | Independent C and Python unpackers and repacker. `tools/check_nemochonk_llama.py` checks the conversion between consecutive low-nibble-first codes and ggml's paired halves. |
+| [Transformers draft](https://github.com/huggingface/transformers/pull/52217) | Independent eager CPU oracle at `793e698992c59d7ccf369ae999b24f2d3244f957`. `mistral-common` 1.13.1 supplies the independent Tekken chat check. |
+
+The loader matches E4M3FN rounding for 96 projections. Eight indexer query
+weights stay BF16. Packed experts use E2M1 codes and one biased E8M0 scale
+per 32 values. Prompt misses stage onto the card in alternating groups of
+five. Decode misses use the shared CPU worker pool, including aligned disk
+reads. The host does no other model arithmetic in served inference.
+Placement is static. Text chat excludes vision, tools, speculative decoding
+and in-process sleep. FP8 KV and index keys are deferred. The speed defaults
+use BF16 XMX for prompt attention and FFN W2, with FP32 accumulation and
+FP32 GDP recurrence. The [precision checks](#precision-choices) include the
+FP32 alternatives.
+
+## What the correctness checks establish
+
+The tokenizer matches the reference prompt and nine combinations of turns
+and reasoning effort. Isolated and chained tests cover the residual streams,
+GDP, paged NoPE attention, sparse indexer, dense and shared FFNs and the
+router. All 66,472 expert sets match on saved reference inputs. The
+[routed replay](#routed-layer-replay) checks both forced and own routes.
+These are separate from the [full forward](#full-vocabulary-and-residuals):
+all 11 sampled top-1 decisions agree with HF on the fixed continuations,
+with worst full-vocabulary KL 0.000760. Free generation answers Paris and
+Rome and stops on EOS.
+
+Strict HF limits have exceptions. The fallback requires **both** relative
+L2 against independent FP64 ≤ `max(0.015, 1.5 × HF relative L2)` and
+peak/RMS ≤ `1.5 × HF peak/RMS` for the complete mixer or state. A passing
+aggregate does not imply every row agrees. All 384 GDP mixer/state checks
+and all 72 [long prompt trajectory](#accumulated-error-against-fp64)
+entries pass; 626 device rows still exceed the individual diagnostic at
+entry 71. The [slot checks](#slot-isolation-checks) distinguish changes in
+arithmetic from changes to peer state. These tests establish neither FP8
+equivalence nor stable long-form greedy outputs across placements.
 
 ## Attention cache precision
 
@@ -293,8 +425,8 @@ queries show no copy-engine resets, binding errors or hangs in any interval.
 
 The server reads `nemochonk-routing_profile.tsv` in `ENGINE_CACHE_DIR` if
 present, otherwise `engine/models/nemochonk/routing_profile.tsv`. Like Qwen's
-shipped profile, the file holds layer, expert and count triples. The shipped
-counts cover the 27-token calibration prompt only. No cache file is required
+shipped profile, the file holds layer, expert and count triples. The default
+is the [ten-conversation calibration](#held-out-routing-comparison). No cache file is required
 or written. Invalid files are skipped with a warning. Without either profile
 all counts are zero and ties follow expert ID.
 
@@ -338,7 +470,109 @@ active GB/s uses the sum of read batch durations.
 `NANO_TRACE_POS` adds paired device timestamps around each kernel of the first
 matching slot-zero decode. The separate trace run is excluded from the matrix.
 
+### Held-out routing comparison
+
+Qwen's `tools/route_profile.cpp` reads reference prompts and their saved
+greedy continuations through the prompt path (45,845 tokens in the shipped
+file). It constructs a Qwen model and assumes 48 layers. The Nano version
+uses the same count-and-rank method with 28 routed layers. It records actual
+prefill and decode selections separately, before placement can be changed
+by the new profile. For each expert the TSV stores `prompt + 20 × decode`.
+The shared `add_prompt_routing` multiplies by 0.05, giving each decode
+assignment weight 1. `expert_order` resolves ties by expert ID.
+
+The inputs are `docs/CACHING.md`, `docs/TESTING.md`, `docs/OPTIONS.md`,
+`engine/timing.py`, `core/api/sampling.cpp`, the opening of Jane Austen's
+public-domain *Pride and Prejudice*, and four multi-turn chats on gardening,
+rail travel, statistics and fiction. The benchmark uses `docs/DESIGN.md`
+only. No calibration input shares a 16-word span with the benchmark prompts.
+All ten requests use the previous 27-token profile. Their 12,037 prompt
+rows and 2,560 decode rows give 4,087,160 routed assignments. Each layer
+has `10 × (12037 + 20 × 2560) = 632370` weighted counts.
+
+To collect, point `NANO_ROUTE_COUNTS` at `DIR/routes.tsv` on a fresh
+one-slot server and run `python -m tools.route_profile_nemochonk collect DIR`.
+Stop the server normally, then run `python -m tools.route_profile_nemochonk
+convert DIR`. The converter checks layer totals against HTTP usage. The
+tested file has SHA-256 `ea0b31481c57c63b96be459765e770633a49e305048df6dd0bd204959ee6a974`.
+The held-out launch reads it through the cache override. The shipped file
+without an override produces the identical combined plan digest
+`011f885507cdad35e064582ae1f6ef18055f23f11bd755452f74c4cd045ae68b`.
+
+The same `tools/check.py` requests, order, 8,704 context, one slot and
+10,517,872,672 B host plan give identical tier capacities to the
+[original run](#d129-served-results). The served inputs match byte for
+byte. Each length has three 257-token responses with no reuse. The
+profile was frozen before evaluation. The new run also tallies selected
+IDs already on the host for the two-card estimate. This adds a counter
+increment per assignment, with no extra GPU transfers. All nine new decode rates exceed
+the best old rate at their respective lengths. Generated text repeats
+within each length but changes with placement, so this measures live
+greedy traffic, not the same forced token sequence.
+
+| Tokens | Profile | Prefill tok/s | Decode tok/s (range) | GPU / arena / disk % | Disk GB/s (active) |
+|---:|---|---:|---:|---:|---:|
+| 128 | 27-token | 42.34 | 7.61 (7.40–8.00) | 45.03 / 11.43 / 43.53 | 3.12 (4.52) |
+| 128 | New | 41.49 | 13.38 (11.38–14.90) | 73.73 / 11.61 / 14.66 | 1.85 (3.39) |
+| 2,048 | 27-token | 171.32 | 7.04 (6.98–7.16) | 42.33 / 11.89 / 45.78 | 3.03 (4.40) |
+| 2,048 | New | 187.55 | 16.17 (15.45–17.58) | 77.00 / 10.77 / 12.23 | 1.86 (3.91) |
+| 8,192 | 27-token | 182.77 | 7.45 (7.34–7.55) | 45.45 / 11.41 / 43.14 | 3.02 (4.40) |
+| 8,192 | New | 187.74 | 15.43 (15.23–15.71) | 76.86 / 10.94 / 12.20 | 1.77 (3.66) |
+
+Mean ms per decode step. The worker join includes exposed CPU and disk
+work. Columns overlap as described above.
+
+| Tokens | Profile | Step | GPU experts | CPU | Disk wait | Overlap | Join | Non-MoE |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 27-token | 131.51 | 2.04 | 20.92 | 83.58 | 6.67 | 98.37 | 20.21 |
+| 128 | New | 75.73 | 3.02 | 11.34 | 37.06 | 6.01 | 42.65 | 20.05 |
+| 2,048 | 27-token | 141.96 | 1.96 | 24.48 | 89.57 | 6.71 | 107.92 | 20.57 |
+| 2,048 | New | 62.08 | 3.12 | 9.06 | 25.55 | 5.46 | 29.35 | 20.13 |
+| 8,192 | 27-token | 134.24 | 2.05 | 21.60 | 84.82 | 6.74 | 100.21 | 20.75 |
+| 8,192 | New | 64.82 | 3.12 | 9.94 | 26.98 | 5.59 | 31.59 | 20.46 |
+
+The average of nine request rates rises from 7.37 to 14.99 tok/s.
+Disk routing falls from 44.15% to 13.03%. Average disk wait falls from
+85.99 to 29.86 ms and the worker join from 102.17 to 34.53 ms. GPU
+expert time grows by about 1 ms. Lower disk GB/s reflects fewer bytes
+needed per token. Short prefill is slightly slower. The two-slot numbers
+below still use the original profile.
+
+| Tokens | Repeat | Prefill tok/s | TTFT s | Decode tok/s | Mean / p50 / p95 ms | Swap pages in/out |
+|---:|---:|---:|---:|---:|---:|---:|
+| 128 | 1 | 40.73 | 3.33 | 11.38 | 87.86 / 74.37 / 178.11 | 4265/38715 |
+| 128 | 2 | 42.81 | 3.10 | 14.90 | 67.12 / 64.20 / 97.91 | 17305/4780 |
+| 128 | 3 | 40.92 | 3.25 | 13.85 | 72.20 / 70.30 / 107.56 | 4917/1137 |
+| 2,048 | 1 | 187.06 | 11.08 | 15.45 | 64.74 / 60.71 / 97.12 | 7305/11399 |
+| 2,048 | 2 | 188.97 | 10.96 | 15.47 | 64.63 / 62.10 / 101.21 | 10647/22311 |
+| 2,048 | 3 | 186.60 | 11.09 | 17.58 | 56.87 / 53.95 / 83.56 | 1695/326 |
+| 8,192 | 1 | 189.89 | 43.28 | 15.71 | 63.64 / 60.71 / 95.58 | 52190/12584 |
+| 8,192 | 2 | 182.88 | 44.95 | 15.35 | 65.16 / 61.21 / 100.12 | 54730/3928 |
+| 8,192 | 3 | 190.44 | 43.16 | 15.23 | 65.68 / 62.44 / 100.47 | 9336/47873 |
+
+`checks-6c/` holds the native counters, requests, per-step timings and
+planner calculations. All launches use D129, `ENGINE_UNLOCKED_ARENA=1`
+and `--mem-floor 5`. Host-wide swap includes startup and shutdown below.
+
+| Launch | Minimum available GiB | Swap pages in/out |
+|---|---:|---:|
+| Calibration | 9.59 | 113232/189658 |
+| Read-only cache directory, startup failed | 10.04 | 1942/29640 |
+| Unwritable cache directory, startup failed | 10.05 | 1849/2502 |
+| Held-out requests | 9.53 | 163801/161325 |
+
+The calibration wrapper exited 127 after conversion because its shell
+file changed while it ran. The engine exited zero. Independent checks
+match every raw count to the converted file and the layer totals to the
+served rows. Both failed startups stopped at the working-memory cache
+write, before any benchmark requests. The successful run mounts only the
+profile read-only in a writable cache directory. All release probes show
+the initial free memory. Kernel queries show no copy-engine reset,
+binding error or hang. Swap activity limits the precision of the comparison.
+
 ### D129 served results
+
+These baseline runs use the original 27-token profile at `a41d242`.
 
 The records are in `checks-6b/` under the checkpoint. Each slot count has
 one server launch, context 8,704, three cycles of 128, 2,048 and 8,192 tokens.
