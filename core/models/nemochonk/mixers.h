@@ -5,14 +5,9 @@
 #include <cstdint>
 #include <memory>
 
-namespace engine::ze {
-class Runtime;
-class Library;
-}  // namespace engine::ze
+#include "models/nemochonk/gdp.h"
 
 namespace engine::nemochonk {
-
-class Residency;
 
 class Mixers {
  public:
@@ -32,10 +27,16 @@ class Mixers {
   void save(void *dst);
   void load(const void *src);
 
+  // Replay diagnostics. Borrow this layer's device buffers until destruction.
+  GDP::Cache gdp_cache(uint32_t schedule_index);
+  struct GdpCapture {
+    uint16_t *projected, *gated;  // Caller-owned device BF16 [n,GDP::C] and [n,GDP::V].
+  };
+
   // Append n consecutive tokens at pos to the M or * at schedule_index. Decode takes one row.
   // Both device BF16 buffers have 3072 columns and capacity rounded up to eight rows.
   void run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized,
-           uint16_t *output);
+           uint16_t *output, const GdpCapture *capture = nullptr);
 
  private:
   struct Impl;

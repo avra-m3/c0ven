@@ -88,11 +88,22 @@ def _read(f: BinaryIO, ref: torch.Tensor) -> torch.Tensor:
 
 
 @torch.inference_mode()
-def _run(description: str | None, directory: Path, digest: str, tag: str, *, prepare: _Action, check: _Action) -> None:
+def _run(
+    description: str | None,
+    directory: Path,
+    digest: str,
+    tag: str,
+    *,
+    prepare: _Action,
+    check: _Action,
+    long_reference: Callable[[ExitStack], tuple[str, list[int], list[safe_open]]] | None = None,
+) -> None:
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("mode", choices=["prepare", "check"])
     parser.add_argument("directory", type=Path)
     parser.add_argument("--mem-floor", type=int, default=5, help="minimum available GiB")
+    if long_reference:
+        parser.add_argument("--long", action="store_true")
     args = parser.parse_args()
     low = _memory()
     floor = (args.mem_floor << 30) + (512 << 20)
@@ -113,7 +124,12 @@ def _run(description: str | None, directory: Path, digest: str, tag: str, *, pre
     watcher.start()
     try:
         with ExitStack() as stack:
-            sha, layers, dumps = _reference(stack, directory, digest, tag)
+            if long_reference and args.long:
+                if low < floor + (5 << 30):
+                    raise RuntimeError("insufficient memory for long reference and projections")
+                sha, layers, dumps = long_reference(stack)
+            else:
+                sha, layers, dumps = _reference(stack, directory, digest, tag)
             print("manifest.sha256", sha)
             receipt = args.directory / "manifest.sha256"
             if args.mode == "prepare":
