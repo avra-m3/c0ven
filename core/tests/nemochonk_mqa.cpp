@@ -1,5 +1,8 @@
 // Replay each MQA mixer with HF-seeded pages and independently with GPU-carried pages.
 #include <algorithm>
+#include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -53,7 +56,7 @@ int main(int argc, char **argv) try {
   auto bf16 = [&](size_t n) { return static_cast<uint16_t *>(alloc(n * 2)); };
   auto f32 = [&](size_t n) { return static_cast<float *>(alloc(n * 4)); };
   MQA::Scratch scratch{f32(8 * Q), f32(MQA::parts), bf16(capacity * Q), bf16(capacity * D),
-                       bf16(capacity * D), bf16(capacity * Q), bf16(capacity * Q)};
+                       bf16(capacity * D), bf16(capacity * Q), bf16(capacity * Q), f32(capacity * Q)};
   MQA::Selection selected{static_cast<uint32_t *>(alloc(capacity * budget * 4)),
                           static_cast<uint32_t *>(alloc(capacity * 4))};
   auto *input = bf16(capacity * E), *output = bf16(capacity * E);
@@ -100,6 +103,35 @@ int main(int argc, char **argv) try {
     field(cache.value, D);
     if (sparse) field(index_cache, index_dim);
   };
+  const bool time_prompt = sparse && std::getenv("NANO_ATTN_TIME");
+  auto *ts = time_prompt ? static_cast<uint64_t *>(alloc(2 * sizeof(uint64_t), true)) : nullptr;
+  auto benchmark = [&](uint32_t layer, const MQA::Cache &cache) {
+    ze::List batch(rt, 0, ze::List::regular);
+    batch.timestamp(ts);
+    batch.barrier();
+    batch.launch(lib.get(0, "attention_bf16", "p_attn_xmx"),
+                 {scratch.qt, cache.pages, cache.key, cache.value, MQA::H, MQA::H, 1u, selected.cells,
+                  selected.count, pp, scratch.prompt_context, cache.npp}, 1, (prompt + 7) / 8, 1, 256);
+    batch.barrier();
+    batch.timestamp(ts + 1);
+    batch.close();
+    const auto &card = rt.cards()[0];
+    auto run = [&] {
+      batch.execute();
+      batch.synchronize();
+      const auto ticks = (ts[1] - ts[0]) & card.timestamp_mask;
+      if (!ticks || !card.timer_hz) throw std::runtime_error("invalid device timestamps");
+      return double(ticks) / card.timer_hz;
+    };
+    double warmup = 0;
+    while (warmup < 0.2) warmup += run();
+    std::array<double, 9> times;
+    for (auto &t : times) t = run() * 1e6;
+    std::sort(times.begin(), times.end());
+    std::printf("p_attn_xmx layer=%u prompt=%u isolated warmup_ms=%.2f samples=%zu launches/sample=1 "
+                "us/launch min/median/max=%.3f/%.3f/%.3f\n",
+                layer, prompt, warmup * 1e3, times.size(), times.front(), times[times.size() / 2], times.back());
+  };
   uint32_t layers = 0, poison = 0x7fc07fc0;
   for (uint32_t i = 0; i < pattern.size(); ++i) {
     if (pattern[i] != '*') continue;
@@ -120,6 +152,7 @@ int main(int argc, char **argv) try {
         list.fill(selected.cells, &poison, 4, size_t(rows) * budget * 4);
         list.fill(selected.count, &poison, 4, rows * 4);
         list.fill(scratch.context, &poison, 4, size_t(rows) * Q * 2);
+        if (!step) list.fill(scratch.prompt_context, &poison, 4, size_t(rows) * Q * 4);
         if (sparse) {
           list.fill(index_scratch.scores, &poison, 4, size_t(rows) * length * sizeof(float));
           mqa.select(list, i, rows, counts, pos, 0u, input, cache, index_cache, selected, index_scratch,
@@ -136,9 +169,16 @@ int main(int argc, char **argv) try {
           save(index_scratch.scores, size_t(rows) * length * sizeof(float));
         }
         save(scratch.query, size_t(rows) * Q * 2, sparse);
+        // The replay ABI records BF16 context even when Wo consumed FP32.
+        if (!step)
+          for (uint32_t r = 0; r < rows; r += 8)
+            list.launch(lib.get(0, "common", "to_bf16_rows"),
+                        {scratch.prompt_context + r * Q, Q, Q, counts + r / 8, scratch.context + r * Q},
+                        Q / 64, counts[r / 8], 1, 64);
         save(scratch.context, size_t(rows) * Q * 2, sparse);
         save(selected.count, rows * 4);
         save(selected.cells, size_t(rows) * budget * 4);
+        if (time_prompt && step == 0 && mode == 0) benchmark(i, cache);
       }
     }
     std::cout << "MQA layer=" << i << " prompt=" << prompt << " decode=" << steps - 1 << " isolated+chained\n";

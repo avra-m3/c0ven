@@ -25,6 +25,7 @@ struct MQA {
   struct Scratch {
     float *projection, *part;
     uint16_t *query, *key, *value, *qt, *context;
+    float *prompt_context;  // [rows,Q], rounded only after Wo
   };
   struct IndexScratch {
     uint16_t *norm, *query, *key, *weights;  // padded rows of 3072, 512, 128 and 4
