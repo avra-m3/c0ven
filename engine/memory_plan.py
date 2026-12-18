@@ -230,6 +230,9 @@ class Tiers:
         it. The arena keeps what it holds, and the SSD takes the difference."""
         planned = sum(self.vram)
         layers = len(self.vram)
+        # The core reports a truncated mean. Do not lose the remainder when the counts agree.
+        if layers and experts_per_layer == planned // layers:
+            return self
         totals = [v + a + s for v, a, s in zip(self.vram, self.arena, self.ssd, strict=True)]
         vram = tuple(
             min(t, round(v * experts_per_layer * layers / planned) if planned else experts_per_layer)

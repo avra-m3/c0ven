@@ -680,6 +680,29 @@ def test_open_asks_for_the_arena_in_reserved_huge_pages():
     assert fake.opened == (abi.ConfigFlag.HUGETLB, None)
 
 
+def test_fixed_placement_reaches_core_only_during_open():
+    class ProfileCore(FakeCore):
+        def open(self, config: abi.CConfig) -> abi.CInfo:
+            assert config.max_cards == 1
+            assert config.prompt_chunk == 128
+            assert not config.flags & (abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV)
+            self.path = Path(config.routing_profile.decode())
+            assert self.path.read_bytes() == b"placement\n"
+            return super().open(config)
+
+    fake = ProfileCore()
+    config = replace(
+        open_config(),
+        shard_paths=("model.safetensors",),
+        max_cards=1,
+        prompt_chunk=128,
+        fixed_placement=True,
+        routing_profile=b"placement\n",
+    )
+    NativeEngine(core=fake).open(config)
+    assert not fake.path.exists()
+
+
 def test_sleep_and_wake_give_the_same_tokens_after():
     run = make()
     prompt = prompt_of(70)

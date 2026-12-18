@@ -422,12 +422,13 @@ class NativeEngine:
         c.slots = config.slots
         c.max_ctx = config.max_context
         c.max_cards = config.max_cards
+        c.prompt_chunk = config.prompt_chunk
         c.cpu_threads = config.cpu_workers
         c.checkpoints = config.checkpoints
         c.kv_pages = config.pages
         c.kv_resident_cells = config.kv_resident_cells
         # Adaptive swaps but with ADR-0016's switches; drafting when the draft layer is given (ADR-0029).
-        if not config.deterministic:
+        if not config.deterministic and not config.fixed_placement:
             c.flags |= abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
         if config.ngram_in_ram:
             c.flags |= abi.ConfigFlag.NGRAM_RAM
@@ -449,7 +450,15 @@ class NativeEngine:
         self._vision_path = config.vision_path.encode()
         if self._vision_path:
             c.vision_path = self._vision_path
-        info = self._core.open(c)
+        if config.routing_profile:
+            # The ABI takes a filename. Keep the plan private to this load, including on read-only roots.
+            with os.fdopen(os.memfd_create("routing-profile"), "wb") as profile:
+                profile.write(config.routing_profile)
+                profile.flush()
+                c.routing_profile = f"/proc/self/fd/{profile.fileno()}".encode()
+                info = self._core.open(c)
+        else:
+            info = self._core.open(c)
         if info.api_version != abi.ABI_VERSION:
             self._core.close()
             raise EngineError(ErrorCode.ABI_MISMATCH, f"core has ABI {info.api_version}, Python {abi.ABI_VERSION}")
@@ -466,7 +475,7 @@ class NativeEngine:
             info.prompt_chunk,
             info.drafting,
             info.image_tokens_max,
-            not config.deterministic,
+            bool(c.flags & abi.ConfigFlag.SWAPS),
             info.load_seconds,
         )
         return self._facts(info)

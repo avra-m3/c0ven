@@ -142,7 +142,7 @@ class State(Enum):
     ASLEEP = "asleep"
 
 
-def architecture(model: Path) -> str:
+def architecture(model: Path, hint: str | None = None, cache: Path | None = None) -> str:
     """The model implementation selected by the first shard's architecture and embedding width, or a safetensors
     directory, index or shard's identified architecture. `model` is any shard."""
     if model.is_dir() or model.name.endswith((".safetensors", ".safetensors.index.json")):
@@ -150,7 +150,7 @@ def architecture(model: Path) -> str:
             return safetensors_architecture(model)
         except (ValueError, OSError) as exc:
             raise SystemExit(str(exc)) from exc
-    return file_family(model)
+    return file_family(model, hint, cache)
 
 
 def model_module(arch: str) -> ModelSetup:
@@ -212,7 +212,7 @@ def ngram_placement(mode: str, plan: MemoryPlan, mem_total: int | None) -> tuple
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="python -m engine", description=(__doc__ or "").splitlines()[0])
     p.add_argument("--backend", choices=BACKENDS, default="native")
-    p.add_argument("--model", type=Path, help="the GGUF file (any shard); needed by the native backend")
+    p.add_argument("--model", type=Path, help="GGUF shard or indexed safetensors checkpoint for the native backend")
     p.add_argument("--arch", help="the architecture, when there is no model file (mock, reference)")
     p.add_argument("--slots", type=int, default=1)
     p.add_argument("--context", type=int, default=0, help="tokens per slot; default: the model file's context length")
@@ -590,9 +590,9 @@ def main(argv: list[str] | None = None) -> int:
     if len(cards) > abi.MAX_CARDS:
         print(protocol.Error(None, abi.too_many_cards_error(len(cards))).encode(), flush=True)
         return 1
-    arch = args.arch if args.model is None else file_family(args.model, args.arch, args.table_cache)
+    arch = args.arch if args.model is None else architecture(args.model, args.arch, args.table_cache)
     model = model_module(arch)
-    used = cards
+    used = cards[: getattr(model, "MAX_SERVE_CARDS", len(cards))]
     card_size = card_memory([c.memory for c in used], args.card_memory)
     if card_size is None and not native:
         from engine.api.mock import CARD_MEMORY  # noqa: PLC0415
@@ -728,6 +728,16 @@ def main(argv: list[str] | None = None) -> int:
         config = dataclasses.replace(config, reserve_bytes=reserve)
     if vision is not None:
         config = dataclasses.replace(config, vision_path=str(vision))
+    if plan.tiers is not None:
+        log.info(
+            "placement bytes: card=%d host_limit=%s host_plan=%d experts device=%d arena=%d disk=%d",
+            plan.usable_vram,
+            options.host_memory,
+            plan.host_bytes,
+            plan.tiers.bytes_of(plan.tiers.vram),
+            plan.arena_bytes,
+            plan.tiers.bytes_of(plan.tiers.ssd),
+        )
     sched = SchedulerOptions(
         prompt_budget_ms=args.prompt_budget_ms, decode_share=args.decode_share, chunk_rows=args.chunk_rows
     )
@@ -742,7 +752,7 @@ def main(argv: list[str] | None = None) -> int:
         stdout=sys.stdout,
         info=lambda: {"backend": args.backend, "arch": arch, "experts_planned": str(plan.experts_per_layer)},
         swapout_limit_mib=args.swapout_limit_mib,
-        fit_report=(lambda facts: report(the_host, cards, plan, config.cpu_workers, facts, working=working))
+        fit_report=(lambda facts: report(the_host, used, plan, config.cpu_workers, facts, working=working))
         if the_host is not None
         else None,
         cost_file=cost,

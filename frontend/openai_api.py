@@ -193,8 +193,9 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
             effort = None
             enable = False
     elif isinstance(asked, str):
-        if asked not in EFFORTS:
-            raise BadRequest(f"reasoning_effort {asked!r} is not one of {sorted(EFFORTS)}")
+        accepted = EFFORTS + efforts.openai_extra
+        if asked not in accepted:
+            raise BadRequest(f"reasoning_effort {asked!r} is not one of {sorted(accepted)}")
         if asked in THINKING_OFF:
             enable = False
         else:

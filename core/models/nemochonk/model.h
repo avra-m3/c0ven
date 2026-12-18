@@ -1,4 +1,4 @@
-// Single-sequence Nano text execution through the engine's model interface.
+// Nano text execution through the engine's model interface.
 #pragma once
 
 #include "api/model.h"

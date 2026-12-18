@@ -25,10 +25,27 @@ def test_version_prints_the_projects_version(capsys: pytest.CaptureFixture[str])
 def test_the_native_engine_gets_the_architecture_and_the_table_cache():
     """So the engine reads the GGUF's tensor table once per front end, and its header never."""
     args = parse_args(["--model", "/models/m-00001-of-00002.gguf", "--slots", "2"])
+    assert (args.context, args.sleep_mode) == (262_144, "keep")
     argv = engine_argv(args, "qwen4exp", Path("/tmp/cache"))
     assert argv[argv.index("--model") + 1] == "/models/m-00001-of-00002.gguf"
     assert argv[argv.index("--arch") + 1] == "qwen4exp"
     assert argv[argv.index("--table-cache") + 1] == "/tmp/cache"
+
+
+def test_nano_cli(tmp_path: Path):
+    for path in (tmp_path, tmp_path / "consolidated.safetensors.index.json", tmp_path / "a.safetensors"):
+        args = parse_args(["--model", str(path)])
+        assert (args.context, args.sleep_mode) == (131_072, "exit")
+        argv = engine_argv(args, "nemochonk")
+        assert argv[argv.index("--model") + 1] == str(path)
+        assert argv[argv.index("--arch") + 1] == "nemochonk"
+        assert argv[argv.index("--context") + 1] == "131072"
+    base = ["--model", str(tmp_path)]
+    assert parse_args([*base, "--context", "4096", "--sleep-mode", "exit"]).context == 4096
+    for option, value in (("--context", "131073"), ("--sleep-mode", "keep")):
+        with pytest.raises(SystemExit) as exc:
+            parse_args([*base, option, value])
+        assert exc.value.code == 2
 
 
 def test_the_mock_engine_has_no_model_file():
