@@ -7,7 +7,6 @@
 #include <string>
 #include <vector>
 
-#include "models/nemochonk/gdp.h"
 #include "models/nemochonk/mqa.h"
 
 namespace engine::nemochonk {
@@ -169,14 +168,22 @@ void Mixers::copy_page(uint32_t dst, uint32_t src, uint32_t cells) {
   m.list.synchronize();
 }
 
+GDP::Cache Mixers::gdp_cache(uint32_t schedule_index) {
+  auto *cache = impl_->layers.at(schedule_index).gdp;
+  if (!cache) throw std::invalid_argument("expected a Nano GDP schedule index");
+  return {cache->history, cache->state};
+}
+
 void Mixers::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized,
-                 uint16_t *output) {
+                 uint16_t *output, const GdpCapture *capture) {
   auto &m = *impl_;
   if (!normalized || !output || !n || n > m.max_rows || n > m.context || pos > m.context - n || (!prompt && n != 1) ||
       schedule_index >= m.layers.size())
     throw std::invalid_argument("invalid Nano mixer run");
   const auto &layer = m.layers[schedule_index];
   if (!layer.gdp && !layer.index) throw std::invalid_argument("expected a Nano mixer schedule index");
+  if (capture && (!layer.gdp || !capture->projected || !capture->gated))
+    throw std::invalid_argument("invalid Nano GDP capture");
   auto *step = static_cast<StepPlan *>(m.step.ptr);
   *step = {};
   step->nrows = 1;
@@ -193,6 +200,10 @@ void Mixers::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt,
       auto *s = static_cast<GdpTile *>(m.workspace.ptr);
       m.gdp.record(m.list, schedule_index, rows, plan->counts, pp, normalized + offset, {cache->history, cache->state},
                    s->scratch(), output + offset);
+      if (capture) {
+        m.list.copy(capture->projected + size_t(r) * GDP::C, s->projected, rows * GDP::C * sizeof(uint16_t));
+        m.list.copy(capture->gated + size_t(r) * GDP::V, s->gated, rows * GDP::V * sizeof(uint16_t));
+      }
     } else {
       auto *s = static_cast<MqaTile *>(m.workspace.ptr);
       MQA::Selection selected{s->cells, s->count};
