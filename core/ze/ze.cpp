@@ -482,6 +482,16 @@ EventPool::EventPool(Runtime &rt, uint32_t count, bool timestamps) {
   }
 }
 
+void EventPool::synchronize(uint32_t i) const {
+  const ze_result_t r = zeEventHostSynchronize(events_.at(i), kListWaitNs);
+  if (r == ZE_RESULT_NOT_READY) {
+    stuck = true;
+    throw std::runtime_error("event " + std::to_string(i) + " did not signal in " +
+                             std::to_string(kListWaitNs / 1'000'000'000ull) + " s");
+  }
+  check(r, "zeEventHostSynchronize");
+}
+
 EventPool::~EventPool() {
   if (stuck) return;
   for (auto e : events_) zeEventDestroy(e);
@@ -504,11 +514,11 @@ Queue::~Queue() {
 }
 
 List::List(Runtime &rt, uint32_t card, Kind kind, bool copy_engine, bool in_order)
-    : rt_(rt), card_(card), kind_(kind), in_order_(in_order) {
+    : card_(card), kind_(kind), in_order_(in_order) {
   const Card &c = rt.cards().at(card);
-  ordinal_ = copy_engine && c.copy_ordinal != UINT32_MAX ? c.copy_ordinal : c.compute_ordinal;
+  const uint32_t ordinal = copy_engine && c.copy_ordinal != UINT32_MAX ? c.copy_ordinal : c.compute_ordinal;
   ze_command_queue_desc_t qd = {ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC};
-  qd.ordinal = ordinal_;
+  qd.ordinal = ordinal;
   qd.mode = ZE_COMMAND_QUEUE_MODE_ASYNCHRONOUS;
   qd.flags = kind == immediate && in_order ? ZE_COMMAND_QUEUE_FLAG_IN_ORDER : 0;
   if (kind == immediate) {
@@ -516,19 +526,16 @@ List::List(Runtime &rt, uint32_t card, Kind kind, bool copy_engine, bool in_orde
   } else {
     ZE_CHECK(zeCommandQueueCreate(rt.context(), c.device, &qd, &queue_));
     ze_command_list_desc_t ld = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
-    ld.commandQueueGroupOrdinal = ordinal_;
+    ld.commandQueueGroupOrdinal = ordinal;
     ld.flags = in_order ? ZE_COMMAND_LIST_FLAG_IN_ORDER : 0;
     ZE_CHECK(zeCommandListCreate(rt.context(), c.device, &ld, &list_));
     ze_fence_desc_t fd = {ZE_STRUCTURE_TYPE_FENCE_DESC};
     ZE_CHECK(zeFenceCreate(queue_, &fd, &fence_));
-    parts_.push_back({list_, fence_, false});
   }
 }
 
 List::List(Runtime &rt, Queue &queue, bool trace)
-    : rt_(rt),
-      card_(queue.card()),
-      ordinal_(queue.ordinal()),
+    : card_(queue.card()),
       kind_(regular),
       in_order_(queue.in_order()),
       owns_queue_(false),
@@ -536,12 +543,11 @@ List::List(Runtime &rt, Queue &queue, bool trace)
   (void)trace;
   const Card &c = rt.cards().at(card_);
   ze_command_list_desc_t ld = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
-  ld.commandQueueGroupOrdinal = ordinal_;
+  ld.commandQueueGroupOrdinal = queue.ordinal();
   ld.flags = in_order_ ? ZE_COMMAND_LIST_FLAG_IN_ORDER : 0;
   ZE_CHECK(zeCommandListCreate(rt.context(), c.device, &ld, &list_));
   ze_fence_desc_t fd = {ZE_STRUCTURE_TYPE_FENCE_DESC};
   ZE_CHECK(zeFenceCreate(queue_, &fd, &fence_));
-  parts_.push_back({list_, fence_, false});
 }
 
 #if defined(ENGINE_CHECK_LISTS) || !defined(NDEBUG)
@@ -565,16 +571,8 @@ List::OneUser::~OneUser() {
 
 List::~List() {
   if (stuck) return;
-  if (kind_ == immediate) {
-    if (list_) zeCommandListDestroy(list_);
-  } else {
-    for (Part &p : parts_) {
-      if (p.fence) zeFenceDestroy(p.fence);
-      if (p.list) zeCommandListDestroy(p.list);
-    }
-    for (ze_event_handle_t e : split_events_) zeEventDestroy(e);
-    for (ze_event_pool_handle_t pool : split_pools_) zeEventPoolDestroy(pool);
-  }
+  if (fence_) zeFenceDestroy(fence_);
+  if (list_) zeCommandListDestroy(list_);
   if (owns_queue_ && queue_) zeCommandQueueDestroy(queue_);
 }
 
@@ -673,40 +671,6 @@ void List::timestamp(uint64_t *dst) {
   ZE_CHECK(zeCommandListAppendWriteGlobalTimestamp(list_, dst, nullptr, 0, nullptr));
 }
 
-void List::split() {
-  ONE_USER;
-  if (kind_ != regular) throw std::runtime_error("split() on an immediate list");
-  constexpr uint32_t kSplitPoolEvents = 64;
-  const uint32_t idx = static_cast<uint32_t>(split_events_.size() % kSplitPoolEvents);
-  if (idx == 0) {
-    ze_event_pool_desc_t pd = {ZE_STRUCTURE_TYPE_EVENT_POOL_DESC};
-    pd.flags = ZE_EVENT_POOL_FLAG_HOST_VISIBLE;
-    pd.count = kSplitPoolEvents;
-    ze_event_pool_handle_t pool = nullptr;
-    ze_device_handle_t dev = rt_.cards().at(card_).device;
-    ZE_CHECK(zeEventPoolCreate(rt_.context(), &pd, 1, &dev, &pool));
-    split_pools_.push_back(pool);
-  }
-  ze_event_desc_t ed = {ZE_STRUCTURE_TYPE_EVENT_DESC};
-  ed.index = idx;
-  ed.signal = ZE_EVENT_SCOPE_FLAG_HOST;
-  ed.wait = ZE_EVENT_SCOPE_FLAG_HOST;
-  ze_event_handle_t ev = nullptr;
-  ZE_CHECK(zeEventCreate(split_pools_.back(), &ed, &ev));
-  split_events_.push_back(ev);
-  ZE_CHECK(zeCommandListAppendBarrier(list_, ev, 0, nullptr));
-  ZE_CHECK(zeCommandListClose(list_));
-  ze_command_list_desc_t ld = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
-  ld.commandQueueGroupOrdinal = ordinal_;
-  ld.flags = in_order_ ? ZE_COMMAND_LIST_FLAG_IN_ORDER : 0;
-  ZE_CHECK(zeCommandListCreate(rt_.context(), rt_.cards().at(card_).device, &ld, &list_));
-  ZE_CHECK(zeCommandListAppendBarrier(list_, nullptr, 1, &ev));
-  ze_fence_desc_t fd = {ZE_STRUCTURE_TYPE_FENCE_DESC};
-  ZE_CHECK(zeFenceCreate(queue_, &fd, &fence_));
-  parts_.push_back({list_, fence_, false});
-  together_ = false;
-}
-
 void List::close() {
   ONE_USER;
   if (kind_ == regular) ZE_CHECK(zeCommandListClose(list_));
@@ -715,19 +679,9 @@ void List::close() {
 void List::execute() {
   ONE_USER;
   if (kind_ != regular) throw std::runtime_error("execute() on an immediate list");
-  execute_part(0);
-}
-
-void List::execute_part(uint32_t part) {
-  ONE_USER;
-  if (kind_ != regular) throw std::runtime_error("execute_part() on an immediate list");
-  if (part == 0)
-    for (ze_event_handle_t e : split_events_) ZE_CHECK(zeEventHostReset(e));
-  Part &p = parts_.at(part);
-  if (p.submitted) ZE_CHECK(zeFenceReset(p.fence));
-  ZE_CHECK(zeCommandQueueExecuteCommandLists(queue_, 1, &p.list, p.fence));
-  p.submitted = true;
-  if (part == 0) submitted_ = true;
+  if (submitted_) ZE_CHECK(zeFenceReset(fence_));
+  ZE_CHECK(zeCommandQueueExecuteCommandLists(queue_, 1, &list_, fence_));
+  submitted_ = true;
 }
 
 bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why) {
@@ -783,7 +737,6 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
     r = zeCommandQueueExecuteCommandLists(peer.queue_, 1, &peer.list_, peer.fence_);
     if (!check_peer_probe(r, tag + "zeCommandQueueExecuteCommandLists", why)) return false;
     peer.submitted_ = true;
-    peer.parts_[0].submitted = true;
     r = zeFenceHostSynchronize(peer.fence_, kListWaitNs);
     if (!check_peer_probe(r, tag + "zeFenceHostSynchronize", why, true)) return false;
     return true;
@@ -849,14 +802,8 @@ void List::synchronize() {
     check(r, "zeCommandListHostSynchronize");
     return;
   }
-  synchronize_part(0);
-}
-
-void List::synchronize_part(uint32_t part) {
-  ONE_USER;
-  Part &p = parts_.at(part);
-  if (!p.submitted) return;
-  const ze_result_t r = zeFenceHostSynchronize(p.fence, kListWaitNs);
+  if (!submitted_) return;
+  const ze_result_t r = zeFenceHostSynchronize(fence_, kListWaitNs);
   if (r == ZE_RESULT_NOT_READY) {
     stuck = true;
     throw std::runtime_error("card " + std::to_string(card_) + " did not finish a list in " +
@@ -869,23 +816,8 @@ void List::synchronize_part(uint32_t part) {
 void List::reset_list() {
   ONE_USER;
   if (kind_ == regular) {
-    for (size_t i = 1; i < parts_.size(); i++) {
-      if (parts_[i].fence) zeFenceDestroy(parts_[i].fence);
-      if (parts_[i].list) zeCommandListDestroy(parts_[i].list);
-    }
-    parts_.resize(1);
-    for (ze_event_handle_t e : split_events_) zeEventDestroy(e);
-    split_events_.clear();
-    for (ze_event_pool_handle_t pool : split_pools_) zeEventPoolDestroy(pool);
-    split_pools_.clear();
-    Part &p = parts_[0];
-    if (p.submitted) {
-      ZE_CHECK(zeFenceReset(p.fence));
-      p.submitted = false;
-    }
-    ZE_CHECK(zeCommandListReset(p.list));
-    list_ = p.list;
-    fence_ = p.fence;
+    if (submitted_) ZE_CHECK(zeFenceReset(fence_));
+    ZE_CHECK(zeCommandListReset(list_));
     submitted_ = false;
     together_ = false;
   }
