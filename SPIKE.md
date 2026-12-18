@@ -4,8 +4,10 @@
 technical text.** At one slot the three prompt lengths average 13.38,
 16.17 and 15.43 tokens/s. Prefill reaches about 188 tokens/s for 2,048
 and 8,192 tokens. The 128-token case takes about 3.2 seconds to first
-visible text. These are [served measurements](#held-out-routing-comparison)
-with an unlocked host arena and active swap, not a hardware ceiling.
+visible text. In these [served measurements](#held-out-routing-comparison)
+Qwen4 held most of the hugepage pool. Only 2 GiB of the 6.52 GiB of
+resident arena data used HugeTLB. The remaining 4.52 GiB used ordinary,
+unlocked pages that could swap out. The host was actively swapping.
 
 **Two B60s with enough free RAM could plausibly reach the mid-20s in
 decode tokens/s** if the split costs around 5 ms per token and CPU work
@@ -553,6 +555,13 @@ below still use the original profile.
 `checks-6c/` holds the native counters, requests, per-step timings and
 planner calculations. All launches use D129, `ENGINE_UNLOCKED_ARENA=1`
 and `--mem-floor 5`. Host-wide swap includes startup and shutdown below.
+
+The `engine: the arena:` lines in `checks-6b/`, `checks-6b2/` and
+`checks-6c/` report the backing from `/proc/self/smaps`. Every launch
+used two 1 GiB HugeTLB pages, no 2 MiB HugeTLB pages and no transparent
+hugepages. The rest was ordinary and unlocked. The one-slot matrix and
+the calibrated runs report 4,856,414,208 ordinary bytes each. The other
+launches used smaller arenas.
 
 | Launch | Minimum available GiB | Swap pages in/out |
 |---|---:|---:|
