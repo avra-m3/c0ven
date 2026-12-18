@@ -242,12 +242,70 @@ addition gives -198. The FP64 products sum to -199.549436 with HF routing and
 The largest individual term error is 0.111. Rounding during addition accounts
 for 1.3125 of HF's 1.549436 error.
 
-## Single-sequence forward
+## Serving text on one card
 
-`engine_open` dispatches the safetensors source to Nano. The spike takes a measured
-`routing_profile` from `tools.check_nemochonk_load --forward DIR`: each of 28 rows
-gives the checkpoint layer, GPU, arena and disk capacities and 512 calibration counts.
-The native model ranks the experts once. A missing profile fails before device allocation.
+With one B60 visible, `ENGINE_LIBRARY` pointing at the built library and `MODEL`
+the original checkpoint directory:
+
+```bash
+ENGINE_UNLOCKED_ARENA=1 python -m frontend --model "$MODEL" --name nano --context 4096 --slots 1
+```
+
+The frontend also accepts the index or any of its shards. It reads `tekken.json`
+beside the index. The built-in template inserts controls by ID, so their spellings
+in user text stay ordinary text. The default effort is `high`. `low` and `max`
+are also available. The OpenAI stream puts the text between controls 34 and 35
+in `reasoning_content`, the answer in `content` and stops on token 2. This path
+accepts text without tools. Sleep exits the engine and wake reloads it.
+
+The shared scheduler assigns each sequence a slot. The slot owns its position,
+GDP state and page table. The KV and index keys live in one device pool. By
+default it holds a full context per slot. `--kv-tokens` sizes the pool separately.
+Context defaults to 131,072 tokens and must be a multiple of four up to that
+limit. A checkpoint saves one slot's GDP state and position; seqstate retains
+the corresponding pages. Within a step the model runs the slots in order,
+reusing the same scratch. It does not batch their matrix products together.
+
+`checks-6a/342-6a-single/low.sse` records the streamed answer `Paris` from
+`/v1/chat/completions`. With two slots and `--kv-tokens 4096`, the France
+and Italy requests give the same reasoning text, answers (`Paris`, `Rome`)
+and token counts alone and together. The pair takes 94 decode rows in 51
+steps. Two 84-token system and user prompts share one 168-row prompt chunk
+(`342-6a-packed.log` and `342-6a-packed/metrics.json`).
+
+All runs use unlocked arenas on D129, a 5 GiB host floor and the normal
+device reserve. Swap counts are host-wide pages.
+
+| Run | Minimum available GiB | Pages in | Pages out |
+|---|---:|---:|---:|
+| one | 10.16 | 8,204 | 2,789 |
+| two | 10.69 | 11,054 | 0 |
+| single | 9.86 | 54,722 | 27,996 |
+| paired | 9.90 | 42,115 | 12,955 |
+| packed | 9.72 | 11,140 | 9,054 |
+
+The `two` and `paired` monitors report unexpected allocation during shutdown:
+Sysman still counts memory after the Xe client disappears. Both engine children
+exit with status zero and the final probe shows the card idle. The kernel
+queries show no copy-engine resets, binding errors or hangs in any interval.
+
+### Routing at launch
+
+The server reads `nemochonk-routing_profile.tsv` in `ENGINE_CACHE_DIR` if
+present, otherwise `engine/models/nemochonk/routing_profile.tsv`. Like Qwen's
+shipped profile, the file holds layer, expert and count triples. The shipped
+counts cover the 27-token calibration prompt only. No cache file is required
+or written. Invalid files are skipped with a warning. Without either profile
+all counts are zero and ties follow expert ID.
+
+The shared memory planner sets the capacities at each load. The native adapter
+passes a private in-memory file through `engine_open`'s `routing_profile` field.
+Each of 28 rows gives the checkpoint layer, GPU, arena and disk capacities and
+512 counts. The native model ranks the experts once. Adaptive swaps and KV
+lending are off. Direct C callers must supply this combined plan, as
+`tools.check_nemochonk_load --forward DIR` does.
+
+## Forward execution
 
 `engine_admit` and `engine_submit` run the text schedule on one card. The 32 GDP
 mixers retain convolution and recurrent state. Eight attention mixers share the
