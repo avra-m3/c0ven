@@ -1,29 +1,33 @@
-// Resident routed experts. A batch contains only the assignments whose weights are on this card.
+// Routed experts in a resident cache or a prompt staging half.
 #pragma once
 
 #include <memory>
 #include <span>
 
+#include "quant.h"
 #include "ze/library.h"
 
 namespace engine::nemochonk {
 
 class Experts {
  public:
+  static constexpr uint64_t slot_bytes = 2ull * 768 * 4096 * (quant_block_values(QT_MXFP4) / 2 + 1) /
+                                         quant_block_values(QT_MXFP4);
   struct Job {
     uint32_t row, expert, slot, rank;
   };
 
-  // rt and lib outlive the scratch. Allow one outstanding batch per instance.
+  // rt and lib outlive the scratch. Allow one outstanding list per instance.
   Experts(ze::Runtime &rt, ze::Library &lib, uint32_t card, uint32_t max_rows);
   ~Experts();
 
   // cache starts at packed slot zero. Jobs in any order name distinct (row,rank) pairs.
   // BF16 input [rows,768], FP32 output [rows,10,768]. Unassigned ranks stay untouched.
-  // Jobs are copied here. Keep cache, input, output and this instance alive and unchanged
-  // through execution, including any replays. Decode uses A8; prompt uses FP16 tiles.
+  // Jobs are copied here. first_job reserves their host metadata after earlier batches
+  // on the same ordered list. Keep the buffers alive through execution and the weights
+  // stable during their products. Decode uses A8; prompt uses FP16 tiles.
   void record(ze::List &list, const uint8_t *cache, uint32_t rows, std::span<const Job> jobs,
-              const uint16_t *input, float *output, bool decode);
+              const uint16_t *input, float *output, bool decode, size_t first_job = 0);
 
  private:
   struct Scratch;

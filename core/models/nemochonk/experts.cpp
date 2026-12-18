@@ -15,8 +15,6 @@ namespace {
 
 constexpr uint32_t width = Router::latent, hidden = 4096, ranks = Router::used, chunk_rows = 512;
 constexpr size_t row_bytes = hidden * (sizeof(float) + sizeof(uint16_t));
-constexpr uint64_t slot_bytes = 2ull * width * hidden * (quant_block_values(QT_MXFP4) / 2 + 1) /
-                                quant_block_values(QT_MXFP4);
 
 // Each chunk has a count, one assignment per job and at most one group or tile per job.
 constexpr size_t metadata(size_t jobs) {
@@ -44,7 +42,7 @@ struct Experts::Scratch {
   // The list consumes each host slice later, but can reuse the same device space in order.
   Scratch(ze::Runtime &rt, ze::Library &library, uint32_t id, uint32_t rows)
       : lib(library), card(id), max_rows(rows), capacity(std::min(rows, chunk_rows) * ranks),
-        host(static_cast<uint8_t *>(rt.alloc_host(metadata(capacity) * ((rows - 1) / chunk_rows + 1))), Free{rt}),
+        host(static_cast<uint8_t *>(rt.alloc_host(metadata(1) * rows * ranks)), Free{rt}),
         device(static_cast<uint8_t *>(rt.alloc_device(id, capacity * row_bytes + metadata(capacity))), Free{rt}) {}
 };
 
@@ -56,9 +54,9 @@ Experts::Experts(ze::Runtime &rt, ze::Library &lib, uint32_t card, uint32_t max_
 Experts::~Experts() = default;
 
 void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::span<const Job> jobs,
-                     const uint16_t *input, float *output, bool decode) {
+                     const uint16_t *input, float *output, bool decode, size_t first_job) {
   auto &s = *scratch_;
-  if (list.card() != s.card || rows > s.max_rows || jobs.size() > rows * ranks)
+  if (list.card() != s.card || rows > s.max_rows || first_job > rows * ranks || jobs.size() > rows * ranks - first_job)
     throw std::invalid_argument("invalid Nano expert batch");
   if (jobs.empty()) return;
   if (!cache || !input || !output) throw std::invalid_argument("missing Nano expert buffer");
@@ -77,7 +75,8 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
   auto *packed = s.device.get() + s.capacity * hidden * sizeof(float);
   auto *num = reinterpret_cast<uint32_t *>(packed + s.capacity * hidden * sizeof(uint16_t));
   auto *asg = num + 1;
-  auto *host = s.host.get();
+  // Even a one-job batch fits its count and record in one stride.
+  auto *host = s.host.get() + metadata(1) * first_job;
   const auto total = uint32_t(sorted.size());
   for (uint32_t first = 0; first < total;) {
     const auto n = std::min(s.capacity, total - first);
@@ -131,7 +130,7 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
     product(width, hidden, slot_bytes / 2);
     list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_scatter_f32"), {fp, asg, width, output}, width / 128, n, 1, 128);
     first += n;
-    host += metadata(s.capacity);
+    host += metadata(n);
   }
 }
 

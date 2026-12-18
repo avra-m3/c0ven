@@ -1,5 +1,6 @@
 // Replay every MoE from its two saved residuals. One placement spans prompt and decode.
 #include <algorithm>
+#include <array>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -14,10 +15,12 @@ using namespace engine;
 using namespace engine::nemochonk;
 
 int main(int argc, char **argv) try {
-  if (argc != 6) throw std::invalid_argument("expected model, fixture, output, short|long, PCI address");
+  if (argc != 6) throw std::invalid_argument("expected model, fixture, output, short|long|probe, PCI address");
   const std::string which = argv[4];
-  if (which != "short" && which != "long") throw std::invalid_argument("invalid replay mode");
-  const uint32_t prompt = which == "short" ? 27 : 2338, steps = which == "short" ? 8 : 3;
+  const bool probe = which == "probe";
+  if (which != "short" && which != "long" && !probe) throw std::invalid_argument("invalid replay mode");
+  // Order control: long prompt and its two decode inputs, then seven independent short decode inputs.
+  const uint32_t prompt = which == "short" ? 27 : 2338, steps = which == "short" ? 8 : probe ? 10 : 3;
   const std::filesystem::path dir(argv[2]), out(argv[3]);
   SafetensorsSource source(argv[1]);
   const auto weights = load_weights(source);
@@ -65,7 +68,9 @@ int main(int argc, char **argv) try {
   std::vector<float> w(prompt * K);
   Routes forced{ids.data(), w.data()};
   std::vector<char> stage(prompt * 3 * E * 2);
-  for (const std::string mode : {"forced", "own"}) {
+  std::array<std::string, 2> modes{"forced", "own"};
+  if (probe) std::swap(modes[0], modes[1]);
+  for (const auto &mode : modes) {
     std::filesystem::create_directory(out / mode);
     std::ifstream in(dir / "input.bin", std::ios::binary);
     std::ofstream result(out / mode / "output.bin", std::ios::binary), times(out / mode / "times.tsv");

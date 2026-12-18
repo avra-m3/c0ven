@@ -1,7 +1,9 @@
 """Check loading, expert products or routed replay on a single isolated render node."""
 
 import argparse
+import hashlib
 import os
+import struct
 import subprocess
 import threading
 from pathlib import Path
@@ -78,8 +80,36 @@ def _placement(binary: Path, model: Path, floor: int) -> tuple[MemoryPlan, list[
     return mp, rows, total, free
 
 
+def _calibration(path: Path) -> list[list[int]]:
+    # Layer-major 5g records: count only the short prompt, never its suffix.
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != "5911ef481c253a2978d11c239d4bb2d5ad5fa91006ddbbbd05c6889a8299153e":
+        raise ValueError("expected the short router fixture")
+    result = []
+    for layer in range(28):
+        counts = [0] * 512
+        offset = layer * 34 * 23632 + 27 * (23632 - 80)
+        for row in range(27):
+            ids = struct.unpack_from("<10I", data, offset + row * 40)
+            if len(set(ids)) != 10 or max(ids) >= 512:
+                raise ValueError("invalid calibration IDs")
+            for expert in ids:
+                counts[expert] += 1
+        result.append(counts)
+    return result
+
+
 def _run(
-    binary: Path, model: Path, output: Path, pci: str, floor: int, *, products: bool, routed: Path | None, case: str
+    binary: Path,
+    model: Path,
+    output: Path,
+    pci: str,
+    floor: int,
+    *,
+    products: bool,
+    routed: Path | None,
+    case: str,
+    forward: bool,
 ) -> None:
     mp, rows, total, free = _placement(binary, model, floor)
     tiers = mp.tiers
@@ -89,9 +119,11 @@ def _run(
     layer, gpu, host, _ = rows[0]
     if routed is not None:
         with (output / "plan").open("w") as layout:
-            for row in rows:
-                print(*row, file=layout)
-        cmd = [binary.with_name("nemochonk_routed"), model, routed, output, Path(case), Path(pci)]
+            profile = _calibration(routed / "profile.bin") if forward else [[] for _ in rows]
+            for row, counts in zip(rows, profile, strict=True):
+                print(*row, *counts, file=layout)
+        name = "nemochonk_forward" if forward else "nemochonk_routed"
+        cmd = [binary.with_name(name), model, routed, output, Path(case), Path(pci)]
     elif products:
         prepare(output, gpu, host)
         cmd.append(Path("products"))
@@ -115,7 +147,8 @@ def _run(
                     # An entire cache can be freed while Sysman is sampling.
                     ours = max(previous, _resident(proc.pid, pci))
                     limit = ours + 128 * 2**20 if ours or routed is not None else expected + CORE_RESERVE
-                    if free - remaining <= min(limit, expected + CORE_RESERVE):
+                    budget = total - CORE_RESERVE if forward else expected + CORE_RESERVE
+                    if free - remaining <= min(limit, budget):
                         continue
                     print(f"unexpected device use: free_B={remaining} xe_client_B={ours}, stopping load", flush=True)
                 except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -169,8 +202,11 @@ def main() -> None:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--products", action="store_true")
     mode.add_argument("--routed", type=Path, help="input.bin and calibration profile.bin for nemochonk_routed")
-    parser.add_argument("--case", choices=("short", "long"), default="short")
+    mode.add_argument("--forward", type=Path, help="tokens.bin and short profile.bin for the engine replay")
+    parser.add_argument("--case", choices=("short", "long", "greedy", "probe"), default="short")
     args = parser.parse_args()
+    if (args.case == "probe" and not args.routed) or (args.case == "greedy" and not args.forward):
+        parser.error("probe requires --routed; greedy requires --forward")
     nodes = list(Path("/dev/dri").iterdir())
     if nodes != [Path("/dev/dri") / args.node] or not nodes[0].is_char_device():
         raise RuntimeError(f"expected only {args.node}, found {nodes}")
@@ -187,7 +223,7 @@ def main() -> None:
         nonlocal low
         while not done.wait(0.05):
             low = min(low, int(meminfo_gib() * GIB))
-            if low < floor + (GIB // 2 if args.routed is not None else 0):
+            if low < floor + (GIB // 2 if args.routed or args.forward else 0):
                 print(f"MemAvailable guard at {low} B; terminating proof container", flush=True)
                 print(f"pswpin/pswpout before={before} after={swap_pages()}", flush=True)
                 os._exit(1)
@@ -196,7 +232,15 @@ def main() -> None:
     guard.start()
     try:
         _run(
-            args.binary, args.model, args.output, pci, floor, products=args.products, routed=args.routed, case=args.case
+            args.binary,
+            args.model,
+            args.output,
+            pci,
+            floor,
+            products=args.products,
+            routed=args.routed or args.forward,
+            case=args.case,
+            forward=args.forward is not None,
         )
     finally:
         done.set()
