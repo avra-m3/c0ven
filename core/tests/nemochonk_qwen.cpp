@@ -23,7 +23,7 @@ void bench_qwen(ze::Runtime &rt, const std::vector<uint32_t> &routes, uint32_t t
   const uint32_t bpr = K / quant_block_values(type), stride = K + K / 8;
   const uint64_t slot_bytes = runs_bytes(type, N * bpr), down_off = 0;
   const bool prefill = tokens == 512;
-  if ((!prefill && tokens != 1 && tokens != 4) || routes.size() != tokens * per)
+  if ((!prefill && (tokens < 1 || tokens > 4)) || routes.size() != tokens * per)
     throw std::invalid_argument("invalid Qwen route shape");
 
   std::array<uint32_t, experts> counts{};

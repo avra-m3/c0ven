@@ -34,16 +34,33 @@ def _inputs(tokens: int, w: int, routes: npt.NDArray[np.uint32]) -> npt.NDArray[
     return np.square(x)
 
 
+_WIDTHS = (1, 2, 3, 4, 512)
+
+
 def prepare(output: Path, gpu: int, host: int) -> None:
-    """Write routes and gathered FP16 operands to output. Raise on insufficient tier sizes or I/O errors."""
-    for tokens in (1, 4, 512):
+    """Write routes and FP16 and pre-quantization FP32 inputs. Raise on insufficient tier sizes or I/O errors."""
+    for tokens in _WIDTHS:
         routes = _routes(tokens, gpu, host)
         routes.tofile(output / f"{tokens}.routes")
         for w in (1, 2):
             x = _inputs(tokens, w, routes)
             if tokens == 512:
                 x = x[routes.ravel().argsort(kind="stable")]
+            else:
+                x.tofile(output / f"{tokens}.w{w}.f32")
             x.astype("<f2").tofile(output / f"{tokens}.w{w}.x")
+
+
+def _unpack(path: Path, x: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+    rows, k = x.shape
+    raw = np.fromfile(path, np.int8).reshape(rows, k + k // 8)
+    scales = raw[:, k:].view("<f4")
+    blocks = x.reshape(rows, -1, 32)
+    np.testing.assert_allclose(scales, np.max(np.abs(blocks), axis=2) / 127, rtol=2e-7, atol=0)
+    restored = raw[:, :k].astype(np.float32).reshape(blocks.shape) * scales[:, :, None]
+    if not np.all(np.abs(restored - blocks) <= scales[:, :, None] * 0.5001):
+        raise ValueError(f"{path}: quantization error beyond half a step")
+    return restored.reshape(x.shape)
 
 
 def verify_products(model: Path, output: Path, layer: int, gpu: int, host: int) -> None:
@@ -52,14 +69,23 @@ def verify_products(model: Path, output: Path, layer: int, gpu: int, host: int) 
     Raise on missing tiers, invalid products or I/O errors. Each expert must pass both error bounds.
     """
     read = checkpoint_reader(model)
-    for tokens in (1, 4, 512):
+    for tokens in _WIDTHS:
         routes = _routes(tokens, gpu, host)
         ids = routes.ravel()
         for w, n in ((1, 4096), (2, 768)):
             x = _inputs(tokens, w, routes)
-            y = np.fromfile(output / f"{tokens}.w{w}.y", "<f4").reshape(ids.size, n)
+            stem = f"{tokens}.w{w}"
+            y = np.fromfile(output / f"{stem}.y", "<f4").reshape(ids.size, n)
+            a8 = None
             if tokens == 512:
                 y = y[ids.argsort(kind="stable").argsort()]
+            else:
+                qa = _unpack(output / f"{stem}.a8", x)
+                ay = np.fromfile(output / f"{stem}.a8.y", "<f4").reshape(y.shape)
+                if not np.isfinite(ay).all():
+                    raise ValueError(f"nonfinite A8 result: {stem}")
+                a8 = qa, ay
+            a8_max = np.zeros(3)
             if not np.isfinite(y).all():
                 raise ValueError(f"nonfinite GPU result: tokens={tokens} w{w}")
             worst = np.zeros((3, 2))
@@ -80,7 +106,23 @@ def verify_products(model: Path, output: Path, layer: int, gpu: int, host: int) 
                 if rel > 0.001 or peak > 0.005:
                     raise ValueError(f"{prefix} tokens={tokens} rel_L2={rel} peak/RMS={peak}")
                 worst[tier] = np.maximum(worst[tier], [rel, peak])
+                if a8 is not None:
+                    quantized, result = a8
+                    diff = (result[rows] - ref).astype(np.float64)
+                    l2 = np.sqrt(np.mean(diff * diff)) / rms
+                    maximum = np.max(np.abs(diff)) / rms
+                    # Isolate arithmetic from activation rounding using the device's actual A8 bytes.
+                    expected = quantized[rows].astype(np.float64) @ weight.astype(np.float64).T
+                    ratio = np.max(np.abs(result[rows] - expected)) / np.max(np.abs(expected))
+                    if not (l2 <= 0.02 and maximum <= 0.12 and ratio <= 1e-5):
+                        raise ValueError(
+                            f"{prefix} tokens={tokens} A8 rel_L2={l2} peak/RMS={maximum} arithmetic={ratio}"
+                        )
+                    a8_max = np.maximum(a8_max, [l2, maximum, ratio])
             if min(counts) < 2:
                 raise ValueError("missing tier coverage")
             print(f"FP32 tokens={tokens} w{w} values={y.size} gpu/host/disk={counts} "
                   f"worst_rel_L2={worst[:, 0].max():.7g} worst_peak/RMS={worst[:, 1].max():.7g}")
+            if a8 is not None:
+                print(f"A8 tokens={tokens} w{w} values={y.size} gpu/host/disk={counts} "
+                      f"worst_rel_L2={a8_max[0]:.7g} worst_peak/RMS={a8_max[1]:.7g} arithmetic={a8_max[2]:.7g}")
