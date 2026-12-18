@@ -11,6 +11,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <optional>
 
 #include "load/safetensors.h"
@@ -41,8 +42,41 @@ class Nano final : public Model {
   uint32_t context, capacity, k;
   struct Slot {
     uint32_t position = 0, pending = 0, row0 = 0;
+    bool admitted = false;
   };
   std::vector<Slot> slots;
+  // Admission and release hold the engine mutex; forwards run without it. Never
+  // call back into the engine while holding this lock, even between snapshots.
+  std::mutex audit_mutex;
+  std::vector<Mixers::StateHash> audit_before;
+  std::unique_lock<std::mutex> audit_lock() {
+    if (audit_before.empty()) return {};
+    return std::unique_lock<std::mutex>(audit_mutex);
+  }
+
+  void snapshot(uint32_t actor) {
+    for (uint32_t i = 0; i < audit_before.size(); ++i) {
+      const auto &s = slots[i];
+      if (i != actor && s.admitted) audit_before[i] = mixers.state_hash(i, s.position + s.pending);
+    }
+  }
+
+  void check(uint32_t actor, const char *op, uint32_t pos = 0, uint32_t rows = 0) {
+    for (uint32_t i = 0; i < audit_before.size(); ++i) {
+      const auto &s = slots[i];
+      if (i == actor || !s.admitted) continue;
+      const auto &a = audit_before[i];
+      const auto b = mixers.state_hash(i, s.position + s.pending);
+      const bool ok = a.gdp == b.gdp && a.pages == b.pages && a.page_bytes == b.page_bytes;
+      std::fprintf(stderr,
+                   "NANO_AUDIT_STATE op=%s slot=%u pos=%u rows=%u peer=%u tokens=%u gdp_bytes=%zu page_bytes=%zu "
+                   "gdp_before=%016" PRIx64 " gdp_after=%016" PRIx64 " pages_before=%016" PRIx64
+                   " pages_after=%016" PRIx64 " ok=%d\n",
+                   op, actor, pos, rows, i, s.position + s.pending, mixers.checkpoint_bytes(), b.page_bytes,
+                   a.gdp, b.gdp, a.pages, b.pages, int(ok));
+      if (!ok) throw std::runtime_error("Nano peer state changed during " + std::string(op));
+    }
+  }
   LoadInfo load;
   StepStats stats;
   std::bitset<72> missed;
@@ -98,6 +132,13 @@ class Nano final : public Model {
   }
 
   void forward(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result) {
+    if (audit_before.empty()) return compute(slot, pos, tokens, n, prompt, all, result);
+    snapshot(slot);
+    compute(slot, pos, tokens, n, prompt, all, result);
+    check(slot, prompt ? "prompt" : "decode", pos, n);
+  }
+
+  void compute(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result) {
     using Clock = std::chrono::steady_clock;
     using Ms = std::chrono::duration<double, std::milli>;
     std::optional<ze::ListProfile> profile;
@@ -224,6 +265,8 @@ class Nano final : public Model {
       load.expert_budget[0] += p.gpu * Experts::slot_bytes;
     }
     load.experts_per_layer /= plan.size();
+    if (const auto *flag = std::getenv("NANO_AUDIT_STATE"); flag && std::strcmp(flag, "1") == 0)
+      audit_before.resize(o.slots);
     if (const auto *flag = std::getenv("NANO_BENCH")) bench = std::strcmp(flag, "1") == 0;
     if (const auto *p = std::getenv("NANO_TRACE_POS"); bench && p) {
       const auto *end = p + std::strlen(p);
@@ -248,6 +291,7 @@ class Nano final : public Model {
   }
   void elapsed(double seconds) { load.seconds = seconds; }
   Batch prompt_runs(const PromptRun *runs, uint32_t n, const int32_t *, uint32_t) override {
+    auto lock = audit_lock();
     if (!runs || !n || n > PROMPT_MAX_RUNS) throw std::invalid_argument("invalid Nano prompt batch");
     uint32_t left = capacity;
     for (uint32_t i = 0; i < n; ++i) {
@@ -270,6 +314,7 @@ class Nano final : public Model {
     return result;
   }
   Batch step(const StepIn *rows, uint32_t n, bool window, bool prompt) override {
+    auto lock = audit_lock();
     if (!rows || !n || n > STEP_MAX_ROWS) throw std::invalid_argument("invalid Nano step");
     if (window && !prompt) unsupported();
     std::array<int32_t, STEP_MAX_ROWS> tokens;
@@ -309,8 +354,26 @@ class Nano final : public Model {
     return result;
   }
   void reset_slot(uint32_t s) override {
+    auto lock = audit_lock();
+    snapshot(s);
     mixers.reset(s);
     slots.at(s) = {};
+    slots[s].admitted = true;
+    check(s, "reset");
+  }
+  void audit_release(uint32_t s, bool after) override {
+    if (audit_before.empty()) return;
+    // engine_release pairs these calls on one thread around the used flag.
+    // Transfer ownership only after the first snapshot succeeds.
+    if (!after) {
+      auto lock = audit_lock();
+      snapshot(s);
+      lock.release();
+    } else {
+      std::lock_guard<std::mutex> lock(audit_mutex, std::adopt_lock);
+      slots.at(s).admitted = false;
+      check(s, "release");
+    }
   }
   // Without drafting, only forced prompt windows need a commit. GDP advances in place;
   // the slot cannot run or be checkpointed until the whole window commits.
@@ -319,6 +382,7 @@ class Nano final : public Model {
     commit_runs(&run, 1);
   }
   void commit_runs(const CommitRun *runs, uint32_t n) override {
+    auto lock = audit_lock();
     if (!runs || !n || n > STEP_MAX_ROWS) throw std::invalid_argument("invalid Nano commit");
     for (uint32_t i = 0; i < n; ++i) {
       const auto &r = runs[i];
@@ -335,11 +399,15 @@ class Nano final : public Model {
     }
   }
   void set_pages(uint32_t s, uint32_t first, const uint32_t *p, uint32_t n) override {
+    auto lock = audit_lock();
     mixers.set_pages(s, first, p, n);
   }
   uint32_t kv_pages() const override { return mixers.kv_pages(); }
   uint32_t pages_per_slot() const override { return mixers.pages_per_slot(); }
-  void copy_cells(uint32_t from, uint32_t to, uint32_t cells) override { mixers.copy_page(to, from, cells); }
+  void copy_cells(uint32_t from, uint32_t to, uint32_t cells) override {
+    auto lock = audit_lock();
+    mixers.copy_page(to, from, cells);
+  }
   void kv_need(uint32_t used, uint32_t) override {
     if (used > kv_pages()) unsupported();
   }
@@ -385,6 +453,7 @@ class Nano final : public Model {
     std::memcpy(dst + mixers.checkpoint_bytes(), &position, sizeof(position));
   }
   void load_slot(uint32_t s, const uint8_t *src) override {
+    auto lock = audit_lock();
     if (!src || slots.at(s).pending) throw std::invalid_argument("invalid Nano restore");
     uint32_t position;
     std::memcpy(&position, src + mixers.checkpoint_bytes(), sizeof(position));

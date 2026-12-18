@@ -25,6 +25,7 @@ ctypes releases the GIL for every call through a CDLL, so `engine_wait` never ho
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import logging
 import math
 import os
@@ -248,6 +249,8 @@ class CtypesCore:
 
     def admit(self, slot: int, settings: abi.CSettings, prompt: Sequence[int]) -> None:
         ids = (ctypes.c_int32 * len(prompt))(*prompt)
+        if os.getenv("ENGINE_AUDIT_PICKS") == "1":
+            log.info("ADMIT %d %s", slot, hashlib.sha256(bytes(ids)).hexdigest())
         self._check(self._lib.engine_admit(self._ctx, slot, ctypes.byref(settings), ids, len(prompt)), "admit")
 
     def admit_images(self, slot: int, images: Sequence[Image]) -> None:
@@ -409,6 +412,7 @@ class NativeEngine:
         if self._vision_path:
             c.vision_path = self._vision_path
         if config.routing_profile:
+            log.info("Routing plan SHA256 %s", hashlib.sha256(config.routing_profile).hexdigest())
             # The ABI takes a filename. Keep the plan private to this load, including on read-only roots.
             with os.fdopen(os.memfd_create("routing-profile"), "wb") as profile:
                 profile.write(config.routing_profile)
