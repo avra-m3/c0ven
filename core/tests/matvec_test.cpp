@@ -92,19 +92,21 @@ int main() {
       for (uint32_t nt : {1u, ntok}) {
         std::string mod = std::string("matvec_") + ggml_type_label(type) + "_l" + std::to_string(lanes);
         for (auto &c : mod) c = (char)std::tolower(c);
-        std::fill(dY, dY + rows * ntok, NAN);
-        *dN = nt;
         uint32_t rows32 = (uint32_t)rows, bpr32 = (uint32_t)bpr, K32 = (uint32_t)K, stride = (uint32_t)a8[0].size();
-        uint32_t ystride = rows32;
-        if (ks == 0) {
-          uint32_t groups = (rows32 + 4 * (16 / lanes) - 1) / (4 * (16 / lanes));
-          up.launch(lib.get(card, mod, "matvec"), {dW, rows32, bpr32, dA, K32, stride, dN, dY, ystride, grids}, groups,
-                    1, 1, 64);
-        } else {
-          up.launch(lib.get(card, mod, "matvec_ks"), {dW, rows32, bpr32, dA, K32, stride, dN, dY, ystride, grids, ks},
-                    (rows32 + 16 / lanes - 1) / (16 / lanes), 1, 1, 16 * ks);
-        }
-        up.synchronize();
+        auto product = [&](const std::string &name, uint32_t count) {
+          std::fill(dY, dY + rows * ntok, NAN);
+          *dN = count;
+          auto kernel = lib.get(card, mod, name);
+          if (ks == 0) {
+            uint32_t groups = (rows32 + 4 * (16 / lanes) - 1) / (4 * (16 / lanes));
+            up.launch(kernel, {dW, rows32, bpr32, dA, K32, stride, dN, dY, rows32, grids}, groups, 1, 1, 64);
+          } else {
+            up.launch(kernel, {dW, rows32, bpr32, dA, K32, stride, dN, dY, rows32, grids, ks},
+                      (rows32 + 16 / lanes - 1) / (16 / lanes), 1, 1, 16 * ks);
+          }
+          up.synchronize();
+        };
+        product(ks ? "matvec_ks" : "matvec", nt);
         double maxerr = 0, maxref = 0;
         for (uint32_t tk = 0; tk < nt; tk++)
           for (uint64_t r = 0; r < rows; r++) {
@@ -120,6 +122,27 @@ int main() {
         std::printf("%-8s %-28s rows %4llu x %5llu, lanes %2u, K split %u, tokens %u: max error %.2e %s\n",
                     ggml_type_label(type), what.c_str(), (unsigned long long)rows, (unsigned long long)K, lanes,
                     ks ? ks : 1, nt, rel, ok ? "ok" : "FAIL");
+
+        // Compare each width-one entry with the same lane count and split checked against ggml above.
+        if (nt != 1 || lanes != step_lanes || !rt.cards()[card].is_hpg()) continue;
+        std::string name;
+        if (ks == 4 && rows <= 512 && MATVEC_STEP_MODULE(type, lanes)) {
+          name = model_ops::mv_ks_entry(type, 1, true);
+          EXPECT(name == "matvec_ks_1", "%s: missing split width one", mod.c_str());
+        } else if (!ks && MATVEC_HPG_SHORT(type, lanes)) {
+          auto entry = model_ops::mv_entry(type, lanes, K32, rows32, 1, true);
+          EXPECT(entry.name == "matvec_step_1" && !entry.compact, "%s: missing short width one", mod.c_str());
+          name = entry.name;
+        } else {
+          continue;
+        }
+        std::vector<float> full(dY, dY + rows);
+        for (uint32_t n : {0u, 1u}) {
+          product(name, n);
+          EXPECT(std::memcmp(dY, full.data(), n * rows * sizeof(float)) == 0, "%s %s differs", mod.c_str(), name.c_str());
+          for (uint64_t i = n * rows; i < ntok * rows; i++)
+            EXPECT(std::isnan(dY[i]), "%s %s wrote past token %u", mod.c_str(), name.c_str(), n);
+        }
       }
     }
     if (steps) {
@@ -183,6 +206,12 @@ int main() {
     std::vector<uint8_t> blocks = test::random_blocks(type, rows * K / quant_block_values(type), rng);
     check(type, "random blocks", blocks.data(), rows, K);
   }
+
+  for (uint32_t type : {QT_IQ4_NL, QT_Q8_0})
+    for (uint32_t K : {320u, 640u}) {
+      auto blocks = test::random_blocks(type, 2560 * K / 32, rng);
+      check(type, "shared down", blocks.data(), 2560, K);
+    }
 
   auto q8 = test::random_blocks(QT_Q8_0, 256 * 64, rng);
   check(QT_Q8_0, "Qwen4 decode", q8.data(), 256, 2048);
