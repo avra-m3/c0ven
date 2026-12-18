@@ -295,6 +295,110 @@ the maximum is 0.94240 at row 498 and the final row is 0.06993. The maximum
 peak/RMS is 28.47. These measurements (`342-5i-drift.log`) do not establish
 the quality of long continuations.
 
+### Where long prompt rows separate
+
+`tools/nemochonk_drift.py` compares each 9,216-value row with its HF residual.
+`checks-5j/342-5j-rows.tsv` contains both prompts at every entry. Positions and
+entries start at zero. The first sustained change is the first of three entries
+where the long quantile is at least 1.5 times the short one. This describes two
+different prompts. It is not a numerical acceptance limit.
+
+| Entry | Operation | Short p95 | Long p95 | Worst long row | Row L2 |
+|---:|---|---:|---:|---:|---:|
+| 7 | GDP | .00504 | .00522 | 1042 | .00875 |
+| 8 | MoE | .00665 | .01200 | 1593 | .04552 |
+| 30 | attention | .01983 | .10289 | 2266 | .61227 |
+| 46 | MoE | .02215 | .24950 | 1679 | 1.15114 |
+| 63 | GDP | .03480 | .43158 | 2141 | 1.31720 |
+| 67 | MoE | .08796 | .63034 | 950 | 1.11704 |
+| 71 | dense | .05480 | .44958 | 498 | .94240 |
+
+The p95 separates at entry 8 and the median at 20. Both cross the ratio at
+entry 0 only briefly. The initial outlier at position 1593 ends at .0876.
+Position 498 starts at .0046 at entry 8. It reaches .2914 at 46 and .9623
+at 63. The maximum using each row's own RMS is 35.74 at entry 65, position
+1883. The whole-entry peak uses a different denominator.
+
+At entry 71 the four position quartiles have p95 .3584, .4284, .4448 and
+.5330. The 117 rows in the upper tail have median HF norm 874.68 against
+853.91 overall. Low norms matter earlier: at 46 the corresponding medians
+are 402.49 and 551.21. Token 1046 occurs in 19 of the 117 rows and 134 of
+2,338 overall. Of 327 positions that end a repeated eight-token sequence,
+63 are in the tail. Even in the last quartile the rates are 41/182 for
+repeats and 9/402 otherwise. Across entries the tail rates immediately
+before, at and after 64-row boundaries are 5.02%, 3.28% and 2.55%
+(`342-5j-drift-focused.log`).
+
+### Long GDP replay
+
+`tools/nemochonk_gdp_reference.py` streams the GDP hooks to `reference-5j-gdp`.
+All 336 original dtype, shape and byte hashes match at each of the three steps.
+`nemochonk_gdp` uses `Mixers::run` with the production scratch and 64-token
+tiles. Each mixer starts with its own saved normalized input. Isolated decode
+imports the previous HF state and three convolution samples. Chained decode
+keeps the device cache from the preceding call.
+
+The short binary output matches the original 512 checks byte for byte. On
+2,338 + 2 tokens, 22 of 192 comparisons exceed peak/RMS .12. These are the
+same 11 prompt results in both modes: entries 0, 2, 36, 38, 43, 45, 47, 59,
+61, 68 and 70. Both decode steps pass throughout. Maximum mixer relative L2
+is .002001 and maximum recurrent state relative L2 is .0001574 rounded up.
+The worst peak/RMS (.36532) comes from row 87, channel 47 at entry 38:
+HF −39.5, device −39.75. This row also has the largest relative L2 of the
+74,816 prompt rows, .005019. The p95 at tile starts is .001341 against
+.001369 elsewhere (`342-5j-{long-check,tiles}.log`).
+
+`tools/nemochonk_gdp_fp64.py` recomputes the projections, convolution, three
+ordered updates per token, gated norm and output projection in double precision
+for all 24 heads. All 384 mixer and state comparisons pass the FP64 rule
+(`342-5j-oracle.log`). The largest device/HF error ratios are 1.0123 for L2
+and 1.3112 for peak/RMS. At entry 38 the prompt mixer errors against FP64
+are .005116/.29210 for HF and .005119/.38299 for the device (L2/peak).
+
+Both replays use unlocked arenas on D129 with a 5 GiB host floor. Minimum
+available GiB and system swap pages in/out are 16.71 and 66,563/0 for short,
+16.51 and 55,871/269,538 for long. Neither interval nor the wider kernel
+log query shows a copy-engine reset, binding error or GPU hang.
+
+### Accumulated error against FP64
+
+`tools/nemochonk_prompt_fp64.py` starts at the original token embeddings and
+propagates its own residual through all 72 entries. It uses the checkpoint's
+converted projection weights, decodes individual packed experts on demand and
+computes its own sparse attention and expert selections. It reads neither HF
+nor engine activations as model inputs. The comparison uses the saved long
+prompt from `checks-5i`, with no decode steps. `342-5j-double.log` reports
+each entire entry against the same FP64 tensor.
+
+| Entry | HF L2 | Device L2 | HF peak/RMS | Device peak/RMS |
+|---:|---:|---:|---:|---:|
+| 8 | .01035 | .00995 | .527 | .527 |
+| 20 | .01718 | .01675 | 1.993 | 2.219 |
+| 30 | .05669 | .05601 | 4.811 | 3.126 |
+| 46 | .09666 | .09545 | 11.353 | 13.581 |
+| 63 | .21179 | .20824 | 24.131 | 24.333 |
+| 67 | .27438 | .27522 | 29.443 | 31.321 |
+| 70 | .19589 | .19739 | 15.641 | 23.273 |
+| 71 | .19649 | .19774 | 25.613 | 19.944 |
+
+All entries satisfy device L2 ≤ max(.015, 1.5 × HF L2) and device peak/RMS
+≤ 1.5 × HF peak/RMS. The largest device/HF ratios are 1.00796 at 69 for L2
+and 1.48795 at 70 for peak/RMS. The growth also occurs in HF against FP64.
+The results support accumulated rounding and sensitivity to discrete choices,
+with no evidence of a long GDP recurrence defect.
+
+At entries 6, 8 and 67, saved HF and independent FP64 expert sets differ on
+130, 222 and 1,372 rows. Applying the same double-precision router to HF and
+device residuals gives 92, 175 and 1,349 rows with different sets. These are
+reconstructed decisions, not device ID captures (`342-5j-compare.log`).
+
+The entry criterion does not bound individual rows. At entry 71, applying
+both limits per row puts 626 device rows outside one or both limits, or
+664 HF rows with the roles reversed. At position 498 the HF and device L2
+errors against FP64 are .7052 and .7094. At 1883 they are .3255 and .8072.
+At entry 8, position 1593, they are .0463 and .0090. `342-5j-vs64.tsv` holds
+both errors and both peaks for all 168,336 long prompt rows.
+
 ### First end-to-end timings
 
 Times start at `engine_submit` and end at the completion event. They include
