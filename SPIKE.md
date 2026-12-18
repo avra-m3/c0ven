@@ -1,5 +1,10 @@
 # NemoChonk Nano preview
 
+This spike reads the original preview safetensors at revision
+`734979ee6f2e51b194a223139ce58b00f7a6dde2`. This is the agreed exception to
+the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
+Expert codes and scales stay packed through loading and staging.
+
 ## Attention cache precision
 
 Mistral's `params.json` sets `dsa.fp8_indexer` and `dsa.fp8_kv_cache`. The spike defers both.
@@ -141,10 +146,11 @@ stay on disk. Placement is fixed during the comparison. Short prompt hit rates a
 in-sample.
 
 Resident prompt jobs group by slot into FP16 tiles. Decode uses grouped A8 products.
-`CpuExperts::compute_many` handles the host and disk jobs with A8 and scatters unweighted
+`CpuExperts::compute_many` handles decode misses with A8 and scatters unweighted
 products into the assigned ranks. Disk prefetch starts after selection, before the latent
-projection. The reader pool reads independent planes concurrently. One prompt batch holds
-its leases through CPU completion while the next batch fills the other staging slots.
+projection. The reader pool reads independent planes concurrently. In the archived
+`checks-5h` baseline, prompt misses also use the CPU. One batch holds its leases
+through CPU completion while the next batch fills the other staging slots.
 
 `tools.check_nemochonk_routed prepare DIR --case long --router LONG --profile SHORT/ref.bin
 --mem-floor 5` takes the two router fixtures. For `--case short` use the short router
@@ -210,3 +216,155 @@ for the short run and 98,866/468,674 for the long run. Minimum available memory 
 9,870,454,784 and 9,344,950,272 bytes respectively. The kernel log query returns no
 copy-engine resets or binding errors (`342-5h-{rs3,rl3}/run.times.kernel.log`).
 These are layer replays with independent inputs, not full-model generation timings.
+
+### Largest routed difference
+
+The long baseline has a peak/RMS of 2.637162 at schedule entry 55, prompt row 9,
+latent channel 177 (zero-based). Both routes use GPU FP16 tiles for all ten experts.
+The weighted terms in HF accumulation order are in `checks-5i/342-5i-worst.log`.
+
+| Expert | HF BF16 | FP64 with HF gate |
+|---:|---:|---:|
+| 14 | -18 | -18.065897 |
+| 88 | -18.5 | -18.542819 |
+| 110 | -14.8125 | -14.864095 |
+| 164 | -23.875 | -23.909307 |
+| 177 | -13.3125 | -13.316480 |
+| 218 | -26.125 | -26.023234 |
+| 220 | -25.875 | -25.913956 |
+| 234 | -14.1875 | -14.228148 |
+| 276 | -16.5 | -16.449677 |
+| 331 | -28.125 | -28.235824 |
+
+Summing HF's rounded terms in full precision gives -199.3125. Sequential BF16
+addition gives -198. The FP64 products sum to -199.549436 with HF routing and
+-199.549452 with GPU routing. Both GPU results are -200, the nearest BF16 value.
+The largest individual term error is 0.111. Rounding during addition accounts
+for 1.3125 of HF's 1.549436 error.
+
+## Single-sequence forward
+
+`engine_open` dispatches the safetensors source to Nano. The spike takes a measured
+`routing_profile` from `tools.check_nemochonk_load --forward DIR`: each of 28 rows
+gives the checkpoint layer, GPU, arena and disk capacities and 512 calibration counts.
+The native model ranks the experts once. A missing profile fails before device allocation.
+
+`engine_admit` and `engine_submit` run the text schedule on one card. The 32 GDP
+mixers retain convolution and recurrent state. Eight attention mixers share the
+engine page table across their separate key, value and index caches. Mixer scratch
+holds 64 rows. Each of the 72 entries writes back to the three-stream residual.
+The final reader and norm feed the BF16 head with FP32 accumulation. The shared
+`topk_rows` kernel returns candidates to the engine sampler.
+
+Qwen's `record_prompt_copy` streams all uncached experts for large chunks.
+`fetch_experts` transfers selected misses for smaller ones. Nano uses selected
+misses for both sizes: the measured plan budgets ten packed experts for staging,
+less than two entire uncached layers. The copy list alternates between two
+five-expert halves. A staged event releases the compute list, and a free event
+allows reuse after the products. Disk leases last through the transfer. Both
+resident and staged prompt products use the same FP16 tiles.
+
+### Full vocabulary and residuals
+
+`nemochonk_forward` admits the prompt and fixed continuation together. It submits
+the prompt as one piece and feeds the remaining reference tokens one at a time.
+The checker hashes the pinned HF data, verifies the engine candidates against
+the full logits and computes KL(HF‖engine) in FP64 over 262,144 entries.
+`checks-5i/342-5i-{s2,l}-check.log` has all 792 residual comparisons. The independent
+PyTorch audit agrees with NumPy. The first differing residual in both prompts
+is entry 0, token 2. Every top token agrees and every KL is below 0.05.
+
+| Input | Step | Top ID | KL | Final residual relative L2 |
+|---|---:|---:|---:|---:|
+| Short | 0 | 34 | 6.7113e-11 | 0.02372 |
+| Short | 1 | 1073 | 2.4843e-5 | 0.02322 |
+| Short | 2 | 2731 | 1.1080e-5 | 0.01482 |
+| Short | 3 | 14852 | 9.5068e-6 | 0.01070 |
+| Short | 4 | 1376 | 1.0040e-4 | 0.01292 |
+| Short | 5 | 3236 | 3.5239e-5 | 0.02244 |
+| Short | 6 | 1058 | 7.5979e-4 | 0.01768 |
+| Short | 7 | 8217 | 6.4692e-4 | 0.01415 |
+| Long | 0 | 34 | 1.9001e-9 | 0.19863 |
+| Long | 1 | 1073 | 4.5075e-5 | 0.04776 |
+| Long | 2 | 2731 | 2.8816e-6 | 0.03810 |
+
+Step 0 compares the last prompt position's logits but the entire prompt's residual.
+Long-prompt drift is substantial inside the stack. Relative L2 reaches 0.27960
+at entry 67. At entry 71 the median row is 0.07584, the 95th percentile is 0.44958,
+the maximum is 0.94240 at row 498 and the final row is 0.06993. The maximum
+peak/RMS is 28.47. These measurements (`342-5i-drift.log`) do not establish
+the quality of long continuations.
+
+### First end-to-end timings
+
+Times start at `engine_submit` and end at the completion event. They include
+the head, candidate selection and per-layer timing instrumentation. Weight
+loading, tokenization and residual and logit dumps are outside the timed runs.
+The isolated D129 uses `ENGINE_UNLOCKED_ARENA=1`, `--mem-floor 5`, a 4,096-token
+context and the default BF16 XMX paths.
+
+For the same independent long MoE inputs and GPU routing, wall time falls
+from 12.681 s with CPU misses to 7.104 s with staging. The planner sees
+different available memory: 308,550 disk assignments before, 300,509 after.
+The comparison includes both placement and storage variation. The separate
+full forward takes 10.810 s for 2,338 tokens, of which 6.595 s is MoE.
+Staging waits occupy 3.969 s of device time. The GPU spends 0.562 s on expert
+products. A larger staging window could keep more reads outstanding, at the
+cost of resident experts. The current implementation launches and synchronizes
+each mixer separately.
+
+`342-5i-times.log` sums each step's 28 MoE rows. Prompt `gpu_ms` includes staged
+products. `stage_wait_ms` measures device waits on transfers. `wait_ms` is the
+host wait on disk reads. The submission window for `overlap_ms` includes device
+waits, so overlap is not a measure of hidden cost. For decode, GPU work outside
+the experts is included only in wall time.
+
+| Run | Prefill ms | Decode rows | Mean ms/row | Tokens/s | GPU experts ms | CPU misses ms | Disk wait ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Short free greedy | 215.09 | 63 | 73.80 | 13.55 | 2.91 | 11.13 | 35.92 |
+| Short fixed | 227.74 | 7 | 67.00 | 14.92 | 3.10 | 9.51 | 30.47 |
+| Long fixed | 10810.08 | 2 | 65.38 | 15.30 | 3.11 | 10.24 | 28.62 |
+
+The free run feeds back the sampled ID for 63 steps. The answer to “What is the
+capital of France? Answer in one word.” is `Paris`. EOS is token 52. The fixed
+64-token measurement includes twelve tokens after EOS. The raw decode and IDs
+are in `342-5i-g-audit.log`.
+
+### Disk order control
+
+In the isolated replay, seven short decode inputs read 1,158,758,400 bytes per
+path at 3.603 GB/s forced and 3.923 GB/s GPU-selected. Two long decode inputs
+read 285,491,200 bytes at 1.465 and 3.869 GB/s. The order control runs the
+GPU gate first, then the forced gate. Each sees the long prompt, its two
+decode inputs and the seven independent short decode inputs. These are replay
+inputs, not a nine-token continuation. Both read 1,269,596,160 decode bytes.
+The GPU gate reaches 2.965 GB/s and forced routing 1.226 GB/s.
+
+Every selected set matches. Rank order can change the order of disk requests.
+Even the 117 nonempty batches with identical disk order take 228 ms total
+on GPU routing versus 575 ms forced. Six forced batches in the second step
+each take over 33 ms. Neither order alone explains the gap. The measured
+interval includes reader scheduling. System swap is high during this control.
+`342-5i-rates.log` gives the individual rates and identical-order totals.
+
+### Run conditions
+
+Sysman reports 25,669,140,480 bytes. The shared planner keeps the normal
+1 GiB reserve and places 12,891,389,952 bytes of experts on the card. The
+long timed run starts with 20,542,083,072 available host bytes and assigns
+11,621,302,272 expert bytes to the arena and 23,403,036,672 to disk. Each
+load measures memory again. System swap deltas are pages. The kernel log
+queries for every interval and the wider window find no copy-engine reset,
+GPU hang or binding error (`checks-5i/342-5i-*/run.times.kernel.log`).
+
+| Run | Log suffix | In | Out |
+|---|---|---:|---:|
+| Short isolated | rs | 46884 | 152850 |
+| Short load stopped by guard at 5,532,655,616 B | s | 5684 | 74158 |
+| Short trace | s2 | 6856 | 67560 |
+| Long trace | l | 30299 | 336872 |
+| Long timed | lt | 30528 | 51652 |
+| Free greedy | g | 15662 | 4395 |
+| Long isolated | rl | 116186 | 60062 |
+| Short timed | st | 8858 | 58925 |
+| Order control | reverse | 352471 | 413598 |
