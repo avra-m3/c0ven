@@ -178,3 +178,10 @@ set_tests_properties(api_test qwen4_api_test PROPERTIES LABELS gpu SKIP_RETURN_C
 set_tests_properties(batch_test pack_test mtp_provider_gpu_test qwen4_mtp_provider_gpu_test dflash_provider_gpu_test
   qwen4_dflash_provider_gpu_test qwen4_terminal_fork_test dflash_test qwen4_dflash_test kl_test qwen4_kl_test encoder_test
   qwen4_encoder_test api_test qwen4_api_test PROPERTIES FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+add_dependencies(api_test ${kernels})
+
+# Standalone two-card benchmark. Keep its module out of the GPU tests' dependencies.
+engine_add_kernel_module(nemochonk_exchange SOURCE core/tests/nemochonk_exchange.cl)
+add_executable(nemochonk_exchange nemochonk_exchange.cpp)
+target_link_libraries(nemochonk_exchange PRIVATE engine_core engine_warnings)
+add_dependencies(nemochonk_exchange kernel_nemochonk_exchange)
