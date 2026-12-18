@@ -11,10 +11,11 @@ REV = "734979ee6f2e51b194a223139ce58b00f7a6dde2"
 ROOT = Path("/models/lode") / MODEL / REV
 OUT = Path(__file__).resolve().parents[1] / "docs/model"
 WIDTH = {"U8": 1, "BF16": 2, "F32": 4}
+_Tensors = dict[str, tuple[str, tuple[int, ...]]]
 
 
-def _unique(pairs):
-    result = {}
+def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
     for key, value in pairs:
         if key in result:
             raise ValueError(f"duplicate JSON key: {key}")
@@ -22,23 +23,22 @@ def _unique(pairs):
     return result
 
 
-def _headers():
-    index = json.loads((ROOT / "consolidated.safetensors.index.json").read_bytes(),
-                       object_pairs_hook=_unique)
-    mapping = index["weight_map"]
+def _headers() -> tuple[_Tensors, dict[str, str], int]:
+    index = json.loads((ROOT / "consolidated.safetensors.index.json").read_bytes(), object_pairs_hook=_unique)
+    mapping: dict[str, str] = index["weight_map"]
     shards = sorted(ROOT.glob("*.safetensors"))
     if {p.name for p in shards} != set(mapping.values()):
         raise ValueError("shard set differs from index")
-    tensors = {}
+    tensors: _Tensors = {}
     total = 0
     for path in shards:
         size = path.stat().st_size
         with path.open("rb", buffering=0) as f:
-            length, = struct.unpack("<Q", f.read(8))
+            (length,) = struct.unpack("<Q", f.read(8))
             if not 0 < length <= min(size - 8, 100_000_000):
                 raise ValueError(f"invalid header length: {path}")
             header = json.loads(f.read(length), object_pairs_hook=_unique)
-        spans = []
+        spans: list[tuple[int, int, str]] = []
         for name, entry in header.items():
             if name == "__metadata__":
                 continue
@@ -67,11 +67,11 @@ def _headers():
     return tensors, mapping, total
 
 
-def _pairs(tensors):
+def _pairs(tensors: _Tensors) -> dict[str, str]:
     # Expected sites and logical (output, input) dimensions from params.json.
-    roles = {}
+    roles: dict[str, str] = {}
 
-    def pair(base, rows, cols, packed=False):
+    def pair(base: str, rows: int, cols: int, packed: bool = False) -> None:
         scope = "mtp" if base.startswith("mtp_") else "text"
         if packed:
             kind, weight, scale = "mxfp4", ("U8", (rows, cols // 2)), "weight_scale"
@@ -87,7 +87,7 @@ def _pairs(tensors):
     pattern = json.loads((ROOT / "params.json").read_bytes())["hybrid_layer_pattern"]
     # Shortcut MoE stores E tensors under the preceding attention layer.
     layers = [(f"layers.{i - (tag == 'E')}", tag) for i, tag in enumerate(pattern)]
-    for layer, tag in layers + [("mtp_layers.0", "*"), ("mtp_layers.0", "E")]:
+    for layer, tag in [*layers, ("mtp_layers.0", "*"), ("mtp_layers.0", "E")]:
         if tag == "*":
             for proj, rows in (("wq", 4096), ("wk", 256), ("wv", 256), ("indexer.wq_b", 512)):
                 pair(f"{layer}.attention.{proj}", rows, 3072)
@@ -105,7 +105,7 @@ def _pairs(tensors):
     return roles
 
 
-def _other(name, dtype):
+def _other(name: str, dtype: str) -> str:
     if dtype == "U8" or name.endswith((".weight_scale", ".qscale_weight")):
         raise ValueError(f"unexpected quantized tensor: {name}")
     if name.startswith(("vision_", "patch_merger.", "pre_mm_projector_norm.")):
@@ -114,13 +114,14 @@ def _other(name, dtype):
         return "mtp.other"
     if name.startswith("layers."):
         return "text." + name.split(".")[2]
-    return "text." + name.split(".")[0]
+    return "text." + name.split(".", maxsplit=1)[0]
 
 
-def _main():
+def _main() -> None:
     tensors, mapping, total = _headers()
     roles = _pairs(tensors)
-    counts, sizes = Counter(), Counter()
+    counts: Counter[tuple[str, str]] = Counter()
+    sizes: Counter[tuple[str, str]] = Counter()
     rows = ["name\tdtype\tshape\trole\tshard"]
     for name, (dtype, shape) in sorted(tensors.items()):
         role = roles.get(name) or _other(name, dtype)
