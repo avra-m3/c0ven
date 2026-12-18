@@ -1,0 +1,204 @@
+#include "models/nemochonk/residency.h"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <set>
+#include <stdexcept>
+
+#include "quant.h"
+#include "ze/ze.h"
+
+namespace engine::nemochonk {
+namespace {
+
+constexpr uint64_t gib = 1ull << 30, slice = 32ull << 20, alignment = 256;
+constexpr uint32_t layers = 28, per_layer = 512, slots = 10;
+constexpr uint64_t values = 4096 * 768, codes = values / 2, scales = values / quant_block_values(QT_MXFP4);
+constexpr uint64_t packed = 2 * (codes + scales);
+// Each part is a whole number of blocks. An unaligned start adds at most one block.
+static_assert(codes % DirectReader::kAlign == 0 && scales % DirectReader::kAlign == 0);
+constexpr uint64_t slot_bytes = packed + 4 * DirectReader::kAlign;
+static_assert(slots * packed <= slice);
+static_assert(gib + layers * per_layer / (gib / packed) * (gib % packed) +
+              slots * slot_bytes + slice + DirectReader::kAlign < 3 * gib);
+
+uint64_t host_budget(const ze::Runtime &rt, const std::vector<LayerPlan> &plan) {
+  if (rt.ncards() != 1) throw std::invalid_argument("Nano residency requires exactly one visible card");
+  if (plan.size() != layers) throw std::invalid_argument("expected 28 Nano MoE layers");
+  std::set<uint32_t> seen;
+  uint64_t bytes = 0;
+  for (const auto &p : plan) {
+    if (!seen.insert(p.layer).second || uint64_t(p.gpu) + p.host + p.disk != per_layer)
+      throw std::invalid_argument("duplicate layer or wrong expert count at layer " + std::to_string(p.layer));
+    bytes += p.host * packed;
+  }
+  return bytes;
+}
+
+void check_span(const Weights &w, const DiskSpan &s, uint64_t bytes, const std::string &name) {
+  if (s.shard >= w.paths.size() || !bytes || s.bytes != bytes)
+    throw std::runtime_error(name + ": invalid shard or byte count");
+  DirectReader::span(s.offset, s.bytes);
+}
+
+std::array<DiskSpan, 4> parts(const Weights &w, uint32_t layer, uint32_t id) {
+  const auto base = "layers." + std::to_string(layer) + ".experts." + std::to_string(id);
+  auto matrix = [&](const std::string &name, uint64_t rows, uint64_t cols) -> const Weight & {
+    const auto it = w.tensors.find(name);
+    if (it == w.tensors.end()) throw std::runtime_error(name + ": missing expert weight");
+    const auto &t = it->second;
+    if (t.type != QT_MXFP4 || !t.scale || t.shape.size() != 2 || t.shape[0] != rows || t.shape[1] != cols)
+      throw std::runtime_error(name + ": invalid packed expert");
+    check_span(w, t.data, codes, name);
+    check_span(w, *t.scale, scales, name);
+    return t;
+  };
+  const auto &w1 = matrix(base + ".w1.weight", 4096, 768);
+  const auto &w2 = matrix(base + ".w2.weight", 768, 4096);
+  return {w1.data, *w1.scale, w2.data, *w2.scale};
+}
+
+uint64_t padded(uint64_t bytes) {
+  return (bytes + alignment - 1) / alignment * alignment;
+}
+
+void load_batch(DirectReader &reader, DiskBacking &backing, ze::List &copy, uint8_t *stage,
+                std::span<const ResidentExpert> batch) {
+  std::array<DiskBacking::Lease, slots> leases;
+  const bool gpu = batch.front().tier == Tier::gpu;
+  reader.pool().run(batch.size(), [&](uint64_t i) {
+    const auto &e = batch[i];
+    leases[i] = backing.acquire(e.spans);
+    auto *dst = gpu ? stage + i * packed : e.data;
+    for (size_t j = 0; j < e.spans.size(); ++j) {
+      const auto part = leases[i].part(j);
+      std::memcpy(dst, part.data(), part.size());
+      dst += part.size();
+    }
+  });
+  if (gpu) {
+    copy.copy(batch.front().data, stage, batch.size() * packed);
+    copy.synchronize();
+  }
+}
+
+}  // namespace
+
+void Residency::Free::operator()(uint8_t *p) const noexcept {
+  try {
+    rt.free(p);
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "engine: Nano allocation release: %s\n", e.what());
+  }
+}
+
+Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan)
+    : arena_(gib, cpu::Arena::Policy::thp, host_budget(rt, plan)),
+      reader_(w.paths), backing_(reader_, slots, slot_bytes) {
+  experts.reserve(layers * per_layer);
+  for (const auto &p : plan) {
+    for (uint32_t id = 0; id < per_layer; ++id) {
+      const auto tier = id < p.gpu ? Tier::gpu : id < p.gpu + p.host ? Tier::host : Tier::disk;
+      experts.push_back({p.layer, id, tier, nullptr, parts(w, p.layer, id)});
+    }
+  }
+
+  uint64_t payload = 0;
+  for (const auto &[name, t] : w.tensors) {
+    if (t.type == QT_MXFP4) continue;
+    if ((t.type != QT_BF16 && t.type != QT_F32) || t.scale || t.shape.empty())
+      throw std::runtime_error(name + ": invalid trunk weight");
+    uint64_t bytes = t.type == QT_BF16 ? 2 : 4;
+    for (auto dim : t.shape) {
+      if (!dim || dim > 2 * gib / bytes) throw std::runtime_error(name + ": invalid trunk shape");
+      bytes *= dim;
+    }
+    check_span(w, t.data, bytes, name);
+    payload += bytes;
+    trunk.emplace(name, nullptr);
+  }
+  if (trunk.empty() || trunk.size() + experts.size() * 2 != w.tensors.size())
+    throw std::runtime_error("incomplete Nano weight coverage");
+
+  auto allocate = [&](uint64_t bytes) {
+    Allocation block(static_cast<uint8_t *>(rt.alloc_device(0, bytes, alignment)), Free{rt});
+    if (!block || reinterpret_cast<uintptr_t>(block.get()) % alignment)
+      throw std::runtime_error("invalid Nano device address");
+    device_.push_back(std::move(block));
+    return device_.back().get();
+  };
+  const auto before = rt.device_bytes(0);
+  Allocation stage(static_cast<uint8_t *>(rt.alloc_host(slice + DirectReader::kAlign)), Free{rt});
+  if (!stage || reinterpret_cast<uintptr_t>(stage.get()) % DirectReader::kAlign)
+    throw std::runtime_error("unaligned Nano staging buffer");
+  ze::List copy(rt, 0, ze::List::immediate, true);
+  uint64_t allocated = 0;
+  for (auto it = trunk.begin(); it != trunk.end();) {
+    auto end = it;
+    uint64_t size = 0;
+    while (end != trunk.end()) {
+      const auto n = padded(w.tensors.at(end->first).data.bytes);
+      if (size && size + n > gib) break;
+      size += n;
+      ++end;
+    }
+    auto *dst = allocate(size);
+    allocated += size;
+    for (; it != end; ++it) {
+      it->second = dst;
+      const auto &s = w.tensors.at(it->first).data;
+      for (uint64_t pos = 0; pos < s.bytes; pos += slice) {
+        const auto n = std::min(slice, s.bytes - pos);
+        const auto *src = reader_.read(s.shard, s.offset + pos, n, stage.get());
+        copy.copy(dst + pos, src, n);
+        copy.synchronize();
+      }
+      dst += padded(s.bytes);
+    }
+  }
+  if (rt.device_bytes(0) - before != allocated) throw std::runtime_error("Nano trunk allocation mismatch");
+
+  uint64_t gpu = 0, host = 0, disk = 0;
+  size_t first = 0;
+  for (const auto &p : plan) {
+    auto layer = std::span(experts).subspan(first, per_layer);
+    first += per_layer;
+    auto *cache = p.gpu ? allocate(p.gpu * packed) : nullptr;
+    for (auto &e : layer) {
+      if (e.tier == Tier::disk) {
+        disk += packed;
+        continue;
+      }
+      if (e.tier == Tier::gpu) {
+        e.data = cache + e.id * packed;
+        gpu += packed;
+      } else {
+        e.data = arena_.allocate(packed);
+        host += packed;
+      }
+      if (!e.data || reinterpret_cast<uintptr_t>(e.data) % alignment)
+        throw std::runtime_error("invalid Nano expert address");
+    }
+    for (auto range : {layer.first(p.gpu), layer.subspan(p.gpu, p.host)}) {
+      while (!range.empty()) {
+        const auto n = std::min<size_t>(slots, range.size());
+        load_batch(reader_, backing_, copy, stage.get(), range.first(n));
+        range = range.subspan(n);
+      }
+    }
+  }
+  stage.reset();
+  uint64_t used = 0;
+  for (const auto &piece : arena_.pieces()) used += piece.used;
+  if (used != host || rt.device_bytes(0) - before != allocated + gpu || gpu + host + disk != experts.size() * packed)
+    throw std::runtime_error("Nano expert residency byte mismatch");
+  arena_.settle();
+  std::fprintf(stderr, "engine: Nano bytes: trunk payload %" PRIu64 ", allocated %" PRIu64
+                       "; packed experts GPU %" PRIu64 ", host %" PRIu64 ", disk %" PRIu64
+                       "; arena mapped %" PRIu64 "\n",
+               payload, allocated, gpu, host, disk, arena_.pieces().size() * gib);
+}
+
+}  // namespace engine::nemochonk
