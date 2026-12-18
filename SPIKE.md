@@ -1,7 +1,11 @@
 # NemoChonk Nano preview
 
-**One Intel Arc Pro B60 serves about 15 decode tokens/s on the held-out
-technical text.** At one slot the three prompt lengths average 13.38,
+**One Intel Arc Pro B60 serves 27.36 decode tokens/s on average with
+[23 GiB of HugeTLB backing](#one-b60-with-freed-host-memory).** The
+one-slot control uses the calibrated profile. It averages 26.83, 27.68
+and 27.56 tokens/s after prompts of 128, 2,048 and 8,192 tokens.
+
+With less host memory the same three lengths average 13.38,
 16.17 and 15.43 tokens/s. Prefill reaches about 188 tokens/s for 2,048
 and 8,192 tokens. The 128-token case takes about 3.2 seconds to first
 visible text. In these [served measurements](#held-out-routing-comparison)
@@ -9,24 +13,100 @@ Qwen4 held most of the hugepage pool. Only 2 GiB of the 6.52 GiB of
 resident arena data used HugeTLB. The remaining 4.52 GiB used ordinary,
 unlocked pages that could swap out. The host was actively swapping.
 
-**Two B60s with enough free RAM could plausibly reach the mid-20s in
-decode tokens/s** if the split costs around 5 ms per token and CPU work
-scales with misses. This is a [projection](#two-b60s-and-freed-host-memory-projection),
-not a two-card run. The main opportunity is removing disk waits. A larger
-GPU cache also reduces the remaining CPU work. No measured result here
-assumes a second card doubles throughput.
+The [two-card projection](#two-b60s-and-freed-host-memory-projection)
+uses the smaller arena as its starting point. The freed-memory control
+already beats its 5 ms split scenario. A second card has to save more
+time than the split costs. Two-card inference is unmeasured.
 
 This spike reads the original preview safetensors at revision
 `734979ee6f2e51b194a223139ce58b00f7a6dde2`. This is the agreed exception to
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
 
+## One B60 with freed host memory
+
+`checks-7b/` under the checkpoint holds the D129 control at `dbfa0f2`.
+It uses the [held-out requests](#held-out-routing-comparison), one slot,
+8,704 context, eight checkpoints, no draft and the shipped calibrated
+profile. The cases and the per-expert prompt and decode counts match
+`checks-6c/342-6c-held/` byte for byte. All nine response hashes match.
+Each response has 257 tokens and 256 timed decode intervals. The mean
+of the nine server rates rises from 14.99 to 27.36 tokens/s (+82.49%).
+The archived profile is `checks-6c/342-6c-cal/nemochonk-routing_profile.tsv`.
+The empty file in `342-6c-held/` is the mount point under the bind mount.
+
+| Prompt tokens | Prefill tok/s | First visible token (s) | Decode tok/s, three runs | Mean | Mean p95 gap (ms) |
+|---:|---:|---:|---|---:|---:|
+| 128 | 76.84 | 1.73 | 26.80 / 26.76 / 26.93 | 26.83 | 47.17 |
+| 2,048 | 250.51 | 8.23 | 27.82 / 27.59 / 27.63 | 27.68 | 42.47 |
+| 8,192 | 247.03 | 33.23 | 27.48 / 27.57 / 27.65 | 27.56 | 42.87 |
+
+The shared planner sees 33,030,565,888 B available and budgets
+27,660,714,016 B with `--mem-floor 5`. The loader matches the plan:
+
+| Packed expert bytes | GPU | Host arena | Disk |
+|---|---:|---:|---:|
+| Smaller arena | 12,844,597,248 | 7,002,193,920 | 28,068,937,728 |
+| Freed RAM | 12,844,597,248 | 24,145,035,264 | 10,926,096,384 |
+
+The 7,224 host experts fit 321 to a 1 GiB piece. The allocator budgets
+the last partial piece too. Of 34 free, unreserved pages, the arena uses
+23. `342-7b-freed/server.log` reports the mappings from `/proc/self/smaps`:
+
+```text
+engine: the arena: 0.01 s; locked in memory; resident bytes: HugeTLB 1 GiB 24696061952, HugeTLB 2 MiB 0, THP 0, ordinary 0
+```
+
+HugeTLB cannot swap. `ENGINE_UNLOCKED_ARENA=1` permits a fallback.
+The Python fit report warns that the arena is unlocked based on that
+flag alone (`engine/process.py`). Its 0.00 GiB counts `AnonHugePages`
+only (`engine/fit.py`), which excludes explicit HugeTLB.
+
+Mean ms per decode interval, with [overlapping counters](#held-out-routing-comparison):
+
+| Arena | Step | GPU experts | CPU | Disk wait | Overlap | Join | Non-MoE |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Smaller | 67.545 | 3.086 | 10.112 | 29.861 | 5.684 | 34.529 | 20.212 |
+| Freed RAM | 36.561 | 3.075 | 5.735 | 3.482 | 4.307 | 4.964 | 19.933 |
+
+The worker join accounts for 29.57 ms of the 30.98 ms reduction.
+Of 645,120 decode assignments, 489,408 still hit the GPU. Host hits
+rise from 71,670 to 143,388 and disk hits fall from 84,042 to 12,324
+(13.03% to 1.91%). Aligned decode reads fall from 282,273,546,240 to
+41,392,865,280 B. Across 31,104 prompt rows, disk assignments fall from
+2,322,492 to 491,556 and aligned reads from 354,257,633,280 to
+112,248,422,400 B. Prompt misses still run on the GPU. Arena size,
+page backing and host load changed together.
+
+Minimum available RAM is 30.39 GiB. Host swap pages in/out are
+13,837/0 from before load through engine exit (163,801/161,325 with
+less RAM), or 14,009/0 including the outer checks. Two startup attempts
+served no requests: the client check lacked process ancestry (298/0),
+then a transient 28,672 B D128 increase stopped startup (449/0).
+The completed run checks D129 ancestry and resamples any D128 increase.
+The approved Chromium client on D128 reports zero VRAM and execution
+cycles. The 53 D128 and wake checks found no sustained increase or
+Qwen wake. Both cards returned to 27,267,072 B used. No copy-engine
+reset or binding error matched the kernel queries in `342-7b-review.log`.
+
+### Peer copies
+
+Both cards report 25,669,140,480 B total and 25,641,873,408 B free
+before the probe. The normal 1 GiB reserve leaves 24,595,398,656 B
+per card before model allocations. Level Zero reports peer access in
+both directions and no peer atomics. `342-7b-peer.cpp` times 32
+synchronous pushes of 64 MiB per direction after warmup and verifies
+the destination against the source pattern. D128 (`03:00.0`) to D129
+(`08:00.0`) reaches 22.327 GB/s, the reverse 22.428 GB/s.
+The probe records 98/0 host swap pages in/out. Bulk transfers do not
+measure per-layer synchronization.
+
 ## Two B60s and freed host memory (projection)
 
 This is an offline calculation for one slot at context 8,704. The shared
-planner uses D129's measured 25,669,140,480 B as a proxy for **each** card,
-with the normal reserve, eight checkpoint buffers and no draft. The second
-card is unmeasured. `342-6d-plan.log` records the inputs and boundary check.
+planner uses 25,669,140,480 B for each card, matching the
+[two Sysman readings](#peer-copies), with the normal reserve, eight
+checkpoint buffers and no draft. `342-6d-plan.log` records the inputs and boundary check.
 
 | Packed expert bytes | Device total | Host arena | Disk |
 |---|---:|---:|---:|
@@ -51,7 +131,7 @@ plan would put 628,767 of the same 645,120 assignments on the GPUs
 they never select which experts to cache.
 
 Estimate the exposed host tail by replacing the measured worker join.
-The one-card step averages 67.545 ms. Removing the 34.529 ms join leaves
+The smaller-arena step averages 67.545 ms. Removing the 34.529 ms join leaves
 33.016 ms, including the resident list. Scale 10.112 ms of CPU work by
 `16,353 / (71,670 + 84,042) = 0.1050` and charge all 1.062 ms to the
 critical path. Do not subtract disk wait again. With no disk reads:
@@ -66,19 +146,19 @@ These are sensitivity cases, not bounds. The added cost covers transfers,
 barriers and the net change in GPU work. The calculation otherwise holds
 non-join time and routing fixed. Smaller batches can lose CPU efficiency;
 charging the full present CPU time with zero split overhead gives 23.19
-tokens/s. Placement can change the generated sequence. Neither peer bandwidth
-nor synchronization latency has been measured on the pair. The decode
+tokens/s. Placement can change the generated sequence. The decode
 formula does not predict prefill: the prompt path already overlaps reads
 with GPU work and reuses one staged expert across many rows.
 
-### Measurements for the freed-resource rerun
+### Measurements for the split
 
 1. Measure both cards' usable memory and available host RAM. Compare planner
    and loader bytes, actual page backing, swap deltas, disk reads and kernel
    errors. Confirm that the arena stays resident.
-2. Establish a one-card control with freed RAM. Compare the original and
-   calibrated profiles at identical capacities. Record prompt and decode
-   routing separately, including CPU misses and worker joins.
+2. Use the [calibrated D129 control](#one-b60-with-freed-host-memory).
+   Record prompt and decode routing separately, including CPU misses and
+   worker joins. A comparison with the original profile at these larger
+   capacities remains unmeasured.
 3. Implement and check the physical split before timing it. Verify per-card
    weight slices, page ownership, reductions, GDP state and logits against
    the single-card reference. Measure peer transfer and barrier time.
