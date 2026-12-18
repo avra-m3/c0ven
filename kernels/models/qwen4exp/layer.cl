@@ -12,7 +12,10 @@
 #include "gdn.h"
 #include "moe_tile.h"
 #include "step.h"
-#include "topk.h"
+#include "indexer.h"
+#if Q_IDX_H != 4 || Q_IDX_D != 128
+#error "index_score requires four 128-wide heads"
+#endif
 
 #define RT_SG SG_SIZE
 #include "route.h"
@@ -457,13 +460,7 @@ __kernel void idx_score(__global const float *iq, __global const float *pooled, 
   const uint page = kv_page(pt, npp, plan->rows[r].slot, (lb * C + c) * Q_IDX_BLOCK);
   __global const float *K = pooled + (ulong)(page / C) * Q_IDX_D;
   __global const float *q = iq + (ulong)r * (Q_IDX_H + 1) * Q_IDX_D;
-  float score = 0.0f;
-  for (uint h = 0; h < Q_IDX_H; h++) {
-    float dot = 0.0f;
-    for (uint i = 0; i < Q_IDX_D; i++) dot += q[h * Q_IDX_D + i] * K[i];
-    score += fmax(dot, 0.0f);
-  }
-  scores[(ulong)r * nb_max + lb] = score;
+  scores[(ulong)r * nb_max + lb] = index_score(q, K, 0);
 }
 
 // A row's candidates on this card: its best Q_IDX_BLOCKS + 1 blocks, in block order, as (block, score) pairs, after
@@ -549,10 +546,7 @@ __kernel void idx_merge(__global const uint *cand_all, uint C, uint width, __glo
   uint nb = nkv / Q_IDX_BLOCK, tail = nkv - nb * Q_IDX_BLOCK;
   uint extra = Q_IDX_CELLS - Q_IDX_TOPK - tail;  // cells of the 513th block: 3 - tail
   uint want = Q_IDX_BLOCKS + (extra > 0 ? 1 : 0);
-  topk_select(merged, total, want, blocks, bscores, hist, scan);
-  barrier(CLK_GLOBAL_MEM_FENCE);
-  for (uint i = lid; i < want; i += TOPK_WG) blocks[i] = mb[blocks[i]];
-  barrier(CLK_GLOBAL_MEM_FENCE);
+  index_merge(merged, total, want, mb, blocks, bscores, hist, scan);
   // The 513th best is the lowest score among the chosen (the last such in block order); want <= TOPK_WG.
   uint worst = want;
   if (extra > 0) {

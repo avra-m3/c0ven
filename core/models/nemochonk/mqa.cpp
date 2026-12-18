@@ -4,6 +4,40 @@
 
 namespace engine::nemochonk {
 
+namespace {
+void project(ze::List &list, const MQA &m, const std::string &name, uint32_t rows, const uint32_t *counts,
+             uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest, float *scratch) {
+  auto *w = m.weights.trunk.at(name);
+  for (uint32_t r = 0; r < rows; r += 8)
+    list.launch(m.lib.get(m.card, "common", "mv_xmx_bf16"),
+                {w, n, k, k, x + r * k, counts + r / 8, scratch, n, 0u, 1.f, n, 4u, dest + r * n},
+                (n + 15) / 16, 1, 1, 64);
+}
+}  // namespace
+
+void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
+                 const uint16_t *input, Cache cache, uint16_t *index_cache, Selection selected, IndexScratch s,
+                 float *projection) const {
+  if (!rows || rows > cache.pool_cells || pos > cache.pool_cells - rows)
+    throw std::invalid_argument("invalid index span");
+  const auto prefix = "layers." + std::to_string(layer) + ".attention.indexer.";
+  auto kernel = [&](const char *name) { return lib.get(card, "index_bf16", name); };
+  auto norm = [&](const std::string &name, const uint16_t *x, uint16_t *y, uint32_t width, uint32_t npp) {
+    list.launch(kernel("index_norm"), {x, weights.trunk.at(prefix + name + ".weight"),
+                weights.trunk.at(prefix + name + ".bias"), width, y, cache.pages, npp, slot, pos}, rows, 1, 1, 128);
+  };
+  norm("q_input_norm", input, s.norm, E, 0);
+  project(list, *this, prefix + "wq_b.weight", rows, counts, 512, E, s.norm, s.query, projection);
+  project(list, *this, prefix + "wk.weight", rows, counts, 128, E, input, s.key, projection);
+  norm("k_norm", s.key, index_cache, 128, cache.npp);
+  project(list, *this, prefix + "weights_proj.weight", rows, counts, 4, E, input, s.weights, projection);
+  uint32_t length = pos + rows;
+  list.launch(kernel("index_scores"), {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, length, s.scores},
+              (length + 63) / 64, rows, 1, 64);
+  list.launch(kernel("index_select"), {s.scores, length, pos, budget, selected.cells, selected.count, s.best},
+              rows, 1, 1, 1024);
+}
+
 void MQA::causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected) const {
   if (!rows || rows > budget || pos > budget - rows) throw std::invalid_argument("MQA needs sparse selection");
   list.launch(lib.get(card, "attention_bf16", "attn_causal"), {pos, selected.cells, selected.count}, rows, 1, 1, 128);
@@ -15,16 +49,12 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   if (!rows || (!!prompt == !!step) || (step && rows != 1)) throw std::invalid_argument("invalid MQA run");
   const auto prefix = "layers." + std::to_string(layer) + ".attention.";
   auto kernel = [&](const char *name) { return lib.get(card, "attention_bf16", name); };
-  auto project = [&](const char *name, uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest) {
-    auto *w = weights.trunk.at(prefix + name);
-    for (uint32_t r = 0; r < rows; r += 8)
-      list.launch(lib.get(card, "common", "mv_xmx_bf16"),
-                  {w, n, k, k, x + r * k, counts + r / 8, s.projection, n, 0u, 1.f, n, 4u, dest + r * n},
-                  n / 16, 1, 1, 64);
+  auto linear = [&](const char *name, uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest) {
+    project(list, *this, prefix + name, rows, counts, n, k, x, dest, s.projection);
   };
-  project("wq.weight", Q, E, input, s.query);
-  project("wk.weight", D, E, input, s.key);
-  project("wv.weight", D, E, input, s.value);
+  linear("wq.weight", Q, E, input, s.query);
+  linear("wk.weight", D, E, input, s.key);
+  linear("wv.weight", D, E, input, s.value);
   list.launch(kernel("attn_store"), {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step},
               rows, 1, 1, D);
   if (prompt) {
@@ -38,7 +68,7 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                  step, s.part}, 1, 1, budget / 64, D);
     list.launch(kernel("attn_merge"), {H, selected.count, step, s.part, s.context}, H, 1, 1, D);
   }
-  project("wo.weight", E, Q, s.context, output);
+  linear("wo.weight", E, Q, s.context, output);
 }
 
 }  // namespace engine::nemochonk

@@ -46,9 +46,9 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
     routes = p["moe"]["num_experts_per_tok"]
     context = p["max_position_embeddings"]
 
-    # Estimate: one byte per value plus four scale bytes per 128 values.
-    kv = pattern.count("*") * 2 * (p["head_dim"] // 128) * 132
-    indexer = pattern.count("*") * (p["dsa"]["head_dim"] // 128) * 132
+    # One BF16 key and value per position, plus a separate BF16 index key.
+    kv = pattern.count("*") * 2 * p["head_dim"] * 2
+    indexer = pattern.count("*") * p["dsa"]["head_dim"] * 2
     g = p["gdp"]
     # FP32 recurrent matrices and BF16 convolution history for Q and each Householder K/V pair.
     q = g["n_qk_heads"] * g["qk_head_dim"]
