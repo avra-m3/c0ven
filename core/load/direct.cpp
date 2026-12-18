@@ -10,6 +10,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <limits>
 #include <stdexcept>
 
 namespace engine {
@@ -22,17 +24,19 @@ uint64_t file_size(const std::string &path) {
   return (uint64_t)st.st_size;
 }
 
-// pread until the range is in or the file ends; returns the bytes read.
-uint64_t pread_all(int fd, uint8_t *dst, uint64_t bytes, uint64_t offset, const std::string &path) {
+// A short read at EOF can leave the next offset and destination unaligned. Only padding may be missing.
+void read_piece(int fd, uint8_t *dst, uint64_t bytes, uint64_t offset, uint64_t end, const std::string &path) {
+  const uint64_t required = std::min(bytes, end - offset);
   uint64_t got = 0;
-  while (got < bytes) {
-    ssize_t n = ::pread(fd, dst + got, bytes - got, (off_t)(offset + got));
+  while (got < required) {
+    constexpr uint64_t kMaxRead = 1ull << 30;
+    ssize_t n = ::pread(fd, dst + got, std::min(bytes - got, kMaxRead), (off_t)(offset + got));
     if (n < 0 && errno == EINTR) continue;
     if (n < 0) throw std::runtime_error("reading " + path + ": " + std::strerror(errno));
-    if (n == 0) break;  // the end of the file, inside the last aligned block
     got += (uint64_t)n;
+    if (!n || got % DirectReader::kAlign) break;
   }
-  return got;
+  if (got < required) throw std::runtime_error(path + " is shorter than its tensor table says");
 }
 
 }  // namespace
@@ -41,7 +45,8 @@ void AlignedFree::operator()(uint8_t *p) const { std::free(p); }
 
 AlignedBuffer aligned_buffer(uint64_t bytes) {
   void *p = nullptr;
-  bytes = (bytes + DirectReader::kAlign - 1) / DirectReader::kAlign * DirectReader::kAlign;
+  if (bytes > SIZE_MAX - (DirectReader::kAlign - 1)) throw std::overflow_error("staging buffer size overflow");
+  bytes = (bytes + (DirectReader::kAlign - 1)) / DirectReader::kAlign * DirectReader::kAlign;
   if (::posix_memalign(&p, DirectReader::kAlign, bytes ? bytes : DirectReader::kAlign) != 0)
     throw std::runtime_error("cannot allocate a staging buffer of " + std::to_string(bytes) + " B");
   return AlignedBuffer(static_cast<uint8_t *>(p));
@@ -62,6 +67,20 @@ DirectReader::DirectReader(const std::vector<std::string> &paths, unsigned threa
 
 DirectReader::~DirectReader() {
   for (int fd : fds_) ::close(fd);
+}
+
+void DirectReader::ReadPool::run(uint64_t n, const std::function<void(uint64_t)> &f) {
+  std::atomic_flag failed{};
+  std::exception_ptr error;
+  Pool::run(n, [&](uint64_t i) {
+    if (failed.test(std::memory_order_relaxed)) return;
+    try {
+      f(i);
+    } catch (...) {
+      if (!failed.test_and_set()) error = std::current_exception();
+    }
+  });
+  if (error) std::rethrow_exception(error);
 }
 
 unsigned DirectReader::probe_threads(const std::string &path, double *rate) {
@@ -93,29 +112,29 @@ std::string DirectReader::largest(const std::vector<std::string> &paths) {
 }
 
 uint64_t DirectReader::span(uint64_t offset, uint64_t bytes) {
-  const uint64_t a = offset / kAlign * kAlign, b = (offset + bytes + kAlign - 1) / kAlign * kAlign;
+  constexpr uint64_t limit = std::numeric_limits<off_t>::max() / kAlign * kAlign;
+  if (offset > limit || bytes > limit - offset) throw std::overflow_error("direct read range exceeds off_t");
+  const uint64_t a = offset / kAlign * kAlign, b = (offset + bytes + (kAlign - 1)) / kAlign * kAlign;
+  if (b - a > SIZE_MAX) throw std::overflow_error("direct read span exceeds size_t");
   return b - a;
 }
 
 const uint8_t *DirectReader::read_one(uint32_t file, uint64_t offset, uint64_t bytes, uint8_t *buf) const {
   const uint64_t a = offset / kAlign * kAlign, n = span(offset, bytes);
-  const uint64_t got = pread_all(fds_.at(file), buf, n, a, paths_.at(file));
-  if (got < offset + bytes - a) throw std::runtime_error(paths_.at(file) + " is shorter than its tensor table says");
+  read_piece(fds_.at(file), buf, n, a, offset + bytes, paths_.at(file));
   bytes_read_ += n;
   return buf + (offset - a);
 }
 
 const uint8_t *DirectReader::read(uint32_t file, uint64_t offset, uint64_t bytes, uint8_t *buf) {
   const uint64_t a = offset / kAlign * kAlign, n = span(offset, bytes);
-  const uint64_t pieces = (n + kPiece - 1) / kPiece;
-  std::atomic<uint64_t> short_pieces{0};
+  const int fd = fds_.at(file);
+  const auto &path = paths_.at(file);
+  const uint64_t pieces = n / kPiece + (n % kPiece != 0);
   pool_.run(pieces, [&](uint64_t i) {
     const uint64_t at = i * kPiece, len = std::min(kPiece, n - at);
-    const uint64_t got = pread_all(fds_.at(file), buf + at, len, a + at, paths_.at(file));
-    // Only the file's last block may come back short, and only past the range.
-    if (got < len && a + at + got < offset + bytes) short_pieces++;
+    read_piece(fd, buf + at, len, a + at, offset + bytes, path);
   });
-  if (short_pieces) throw std::runtime_error(paths_.at(file) + " is shorter than its tensor table says");
   bytes_read_ += n;
   return buf + (offset - a);
 }

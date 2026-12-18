@@ -1,0 +1,61 @@
+#include "backing.h"
+
+#include <atomic>
+#include <stdexcept>
+
+#include "direct.h"
+
+namespace engine {
+
+struct DiskBacking::Slot {
+  explicit Slot(uint64_t bytes) : data(aligned_buffer(bytes)) {}
+  AlignedBuffer data;
+  std::atomic_flag busy{};
+  std::vector<std::span<const uint8_t>> parts;
+};
+
+DiskBacking::DiskBacking(DirectReader &reader, size_t slots, uint64_t slot_bytes)
+    : reader_(reader), slot_bytes_(slot_bytes) {
+  if (!slots || !slot_bytes || slot_bytes % DirectReader::kAlign || slots > SIZE_MAX / slot_bytes)
+    throw std::runtime_error("invalid disk staging budget");
+  slots_.reserve(slots);
+  for (size_t i = 0; i < slots; ++i) slots_.push_back(std::make_shared<Slot>(slot_bytes));
+}
+
+std::span<const uint8_t> DiskBacking::Lease::part(size_t index) const {
+  if (!slot_) throw std::out_of_range("empty disk lease");
+  return slot_->parts.at(index);
+}
+
+DiskBacking::Lease DiskBacking::acquire(std::span<const DiskSpan> spans) {
+  // Even one byte occupies a whole aligned block. This also bounds the part table.
+  if (spans.empty() || spans.size() > slot_bytes_ / DirectReader::kAlign)
+    throw std::runtime_error("invalid disk span count");
+  uint64_t left = slot_bytes_;
+  for (const auto &s : spans) {
+    if (!s.bytes || s.offset > INT64_MAX || s.bytes > INT64_MAX - s.offset)
+      throw std::runtime_error("invalid disk span");
+    const auto n = DirectReader::span(s.offset, s.bytes);
+    if (n > left) throw std::runtime_error("disk spans exceed staging slot");
+    left -= n;
+  }
+
+  for (const auto &slot : slots_) {
+    if (slot->busy.test_and_set()) continue;
+    // A separate owner per acquisition releases the slot even if allocation or a read throws.
+    Lease lease;
+    lease.slot_ = std::shared_ptr<Slot>(slot.get(), [slot](Slot *) { slot->busy.clear(); });
+    slot->parts.clear();
+    slot->parts.reserve(spans.size());
+    auto *dst = slot->data.get();
+    for (const auto &s : spans) {
+      const auto *p = reader_.read_one(s.shard, s.offset, s.bytes, dst);
+      slot->parts.emplace_back(p, s.bytes);
+      dst += DirectReader::span(s.offset, s.bytes);
+    }
+    return lease;
+  }
+  throw std::runtime_error("no free disk staging slot");
+}
+
+}  // namespace engine
