@@ -1,0 +1,33 @@
+// NoPE MQA: projection bytes enter the page pool directly, without Q/K normalization or rotation.
+#include "builtins.h"
+#include "step.h"
+#include "attention_cells.h"
+#define ATT_BF16
+#define ATT_HEADS 16
+#define ATT_SLOTS 16
+#define ATT_KV 1
+#define ATT_D 256
+#define ATT_CELLS 2048
+#include "attention_prompt.h"
+#include "attention_decode.h"
+
+__kernel void attn_causal(uint pos, __global uint *cells, __global uint *count) {
+  uint r = get_group_id(0);
+  causal_cells(pos + r + 1, cells + (ulong)r * ATT_CELLS, count + r);
+}
+
+__kernel void attn_store(__global const ushort *k, __global const ushort *v,
+                         __global ushort *kc, __global ushort *vc, __global const uint *pt,
+                         uint npp, __global const PromptPlan *prompt, __global const StepPlan *step) {
+  uint r = get_group_id(0), d = get_local_id(0);
+  uint slot = prompt ? prompt->slot : step->rows[r].slot;
+  uint pos = prompt ? prompt->pos0 + r : step->rows[r].pos;
+  ulong to = kv_cell(kv_page(pt, npp, slot, pos), pos) * ATT_D + d;
+  kc[to] = k[r * ATT_D + d];
+  vc[to] = v[r * ATT_D + d];
+}
+
+__kernel void attn_transpose(__global const ushort *q, __global ushort *qt) {
+  uint h = get_group_id(0), r = get_group_id(1), d = get_local_id(0);
+  qt[(r * ATT_D + d) * ATT_SLOTS + h] = q[(r * ATT_HEADS + h) * ATT_D + d];
+}
