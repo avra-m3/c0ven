@@ -206,6 +206,12 @@ void nano(ze::Runtime &rt, ze::Library &lib, uint8_t *cache, const Path &out, ui
   copy.copy(records, prompt ? static_cast<const void *>(tiles.data()) : groups.data(), bytes);
   copy.synchronize();
   const auto kernel = lib.get(0, "moe_mxfp4", prompt ? "moe_mxfp4_t" : "moe_mxfp4_g");
+  const uint32_t rows = uint32_t(routes.size()), mode = prompt ? 1 : 0;
+  const auto chain = (out / (std::to_string(tokens) + ".chain")).string();
+  void *w1 = nullptr;
+  auto activate = [&](void *dst) {
+    copy.launch(lib.get(0, "ffn_bf16", "ffn_activate"), {w1, dst, mode}, rows * 4096 / 128, 1, 1, 128);
+  };
   for (uint32_t w : {1u, 2u}) {
     const auto stem = out / (std::to_string(tokens) + ".w" + std::to_string(w));
     const uint32_t n = w == 1 ? 4096 : 768, k = w == 1 ? 768 : 4096;
@@ -219,49 +225,81 @@ void nano(ze::Runtime &rt, ze::Library &lib, uint8_t *cache, const Path &out, ui
     copy.fill(dy, &nan, sizeof(nan), y.size() * sizeof(float));
     copy.synchronize();
     uint32_t turn = 0;
-    const double sec = time_product(rt, tokens, [&](ze::List &list) {
+    auto product = [&](ze::List &list) {
       const auto *batch = records + (prompt ? 0 : (turn++ % sets) * used * sizeof(MoeGroup));
       list.launch(kernel, {cache, slot, offset, batch, num, n, k, dx, dy}, n / (prompt ? 64 : MOE_WG_ROWS), count, 1,
                   prompt ? 64 : 128);
-    });
+    };
+    const double sec = time_product(rt, tokens, product);
     std::cout << "MXFP4 w" << w << " tokens=" << tokens << " groups_or_tiles=" << count << " us=" << sec * 1e6
               << " weight_B=" << count * slot / 2 << " GB/s=" << count * slot / 2 / sec / 1e9
               << " TFLOP/s=" << 2.0 * tokens * used * n * k / sec / 1e12 << '\n';
     copy.copy(y.data(), dy, y.size() * sizeof(float));
     copy.synchronize();
     write(stem.string() + ".y", y);
+    if (prompt && w == 2) {
+      copy.fill(dy, &nan, sizeof(nan), y.size() * sizeof(float));
+      activate(dx);
+      product(copy);
+      copy.synchronize();
+    }
     rt.free(dx);
     if (!prompt) {
       // Both projections are single matrices. Qwen's gate/up also applies SwiGLU.
       const auto down = lib.get(0, "moe_mxfp4_g" + std::to_string(tokens), "moe_down_g");
-      const uint32_t stride = k + k / 8, rows = uint32_t(routes.size()), bpr = k / 32;
-      const auto fp = read<float>(stem.string() + ".f32", rows * k);
+      const uint32_t stride = k + k / 8, bpr = k / 32;
+      auto fp = read<float>(stem.string() + ".f32", rows * k);
       auto *src = rt.alloc_device(0, fp.size() * sizeof(float));
       auto *act = rt.alloc_device(0, rows * stride);
       copy.copy(src, fp.data(), fp.size() * sizeof(float));
-      copy.launch(lib.get(0, "common", "quantize_a8"), {src, k, k, rows, act}, (rows * bpr + 3) / 4, 1, 1, 64);
+      auto quantize = [&] {
+        copy.launch(lib.get(0, "common", "quantize_a8"), {src, k, k, rows, act}, (rows * bpr + 3) / 4, 1, 1, 64);
+      };
+      quantize();
       std::vector<uint8_t> a8(rows * stride);
       copy.copy(a8.data(), act, a8.size());
       copy.fill(dy, &nan, sizeof(nan), y.size() * sizeof(float));
       copy.synchronize();
       write(stem.string() + ".a8", a8);
-      rt.free(src);
       const uint32_t lx = 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, tokens);
       const void *grids = nullptr;  // MXFP4's table is part of the kernel.
       turn = 0;
-      const double elapsed = time_product(rt, tokens, [&](ze::List &list) {
+      auto a8_product = [&](ze::List &list) {
         const auto *batch = records + (turn++ % sets) * used * sizeof(MoeGroup);
         list.launch(down, {cache, slot, batch, num, n, bpr, offset, act, k, stride, dy, grids},
                     n / MOE_WG_ROWS, count, 1, lx);
-      });
+      };
+      const double elapsed = time_product(rt, tokens, a8_product);
       std::cout << "MXFP4-A8 w" << w << " tokens=" << tokens << " groups=" << count << " us=" << elapsed * 1e6
                 << " weight_B=" << count * slot / 2 << " GB/s=" << count * slot / 2 / elapsed / 1e9 << '\n';
       copy.copy(y.data(), dy, y.size() * sizeof(float));
       copy.synchronize();
       write(stem.string() + ".a8.y", y);
+      if (w == 2) {
+        copy.fill(dy, &nan, sizeof(nan), y.size() * sizeof(float));
+        activate(src);
+        quantize();
+        turn = 0;
+        for (uint32_t s = 0; s < sets; ++s) a8_product(copy);
+        copy.copy(fp.data(), src, fp.size() * sizeof(float));
+        copy.copy(a8.data(), act, a8.size());
+        copy.synchronize();
+        write(chain + ".f32", fp);
+        write(chain + ".a8", a8);
+      }
+      rt.free(src);
       rt.free(act);
     }
-    rt.free(dy);
+    if (w == 1) {
+      // The final timed product leaves all assignments on device, including all eight decode sets.
+      w1 = dy;
+    } else {
+      copy.copy(y.data(), dy, y.size() * sizeof(float));
+      copy.synchronize();
+      write(chain + ".y", y);
+      rt.free(w1);
+      rt.free(dy);
+    }
   }
   rt.free(records);
   rt.free(num);
