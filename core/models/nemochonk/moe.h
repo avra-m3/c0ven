@@ -13,18 +13,35 @@ struct Routes {
 };
 
 struct MoeTimes {
+  // Routed ranks by placement. GPU and host bytes are packed weights per rank,
+  // not bus traffic. Disk bytes sum aligned read requests per distinct expert.
   uint32_t gpu = 0, host = 0, disk = 0;
-  uint64_t disk_bytes = 0;
-  // gpu_ms covers expert products including staged batches. Overlap uses the submitted
-  // list's wall interval (including waits), intersected with reads and CPU work or copies.
-  double gpu_ms = 0, cpu_ms = 0, read_ms = 0, wait_ms = 0, overlap_ms = 0, join_ms = 0, wall_ms = 0;
-  double read_overlap_ms = 0;
+  uint64_t gpu_bytes = 0, host_bytes = 0, disk_bytes = 0;
+
+  // Device time for routed expert products (including staged batches), excluding
+  // the shared FFN. CPU time is elapsed miss batch work, including input prep
+  // and compute for arena and disk experts, excluding waits for disk leases.
+  double gpu_ms = 0, cpu_ms = 0;
+  // Each read spans prefetch submission through reader pool completion. Wait
+  // counts only time retrieving pending batches on the consuming thread.
+  double read_ms = 0, wait_ms = 0;
+  // Host interval from list submission through synchronization (includes shared
+  // FFN and waits), intersected with the union of reads and CPU work (prompt:
+  // copies instead of CPU work). read_overlap_ms uses only the reads.
+  double overlap_ms = 0, read_overlap_ms = 0;
+  // Join is the pending CPU future's tail after list synchronization. Wall
+  // spans MoE entry through the final route add, excluding the residual writer.
+  double join_ms = 0, wall_ms = 0;
   // Prompt transfers count distinct experts, while gpu/host/disk count routed ranks.
   uint32_t staged_host = 0, staged_disk = 0, stage_batches = 0;
   uint64_t copy_bytes = 0;
   // Copy intervals include submission through completion. stage_wait_ms is device time
   // waiting for staged events, distinct from the host's wait_ms for disk leases.
   double copy_ms = 0, read_copy_overlap_ms = 0, stage_wait_ms = 0, staged_gpu_ms = 0;
+
+  // Sum sequential layers of one forward. Overlapping fields are not additive
+  // with one another; wall_ms is the elapsed time inside MoE calls.
+  MoeTimes &operator+=(const MoeTimes &layer);
 };
 
 class Moe {

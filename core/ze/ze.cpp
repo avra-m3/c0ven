@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -364,6 +365,14 @@ List::~List() {
   if (queue_) zeCommandQueueDestroy(queue_);
 }
 
+static thread_local ListProfile *profile = nullptr;
+
+ListProfile::ListProfile(uint64_t *ts, size_t cap) : ticks(ts), capacity(cap), previous(profile) {
+  if (ticks) launches.reserve(cap);
+  profile = this;
+}
+ListProfile::~ListProfile() { profile = previous; }
+
 void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_t gx, uint32_t gy, uint32_t gz,
                   uint32_t lx, uint32_t ly, uint32_t lz, ze_event_handle_t signal,
                   std::initializer_list<ze_event_handle_t> wait) {
@@ -382,16 +391,31 @@ void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_
   ZE_CHECK(zeKernelSetGroupSize(k, lx, ly, lz));
   ze_group_count_t g = {gx, gy, gz};
   std::vector<ze_event_handle_t> w(wait);
+  uint64_t *pair = nullptr;
+  if (profile && profile->ticks) {
+    if (in_order_ && profile->launches.size() < profile->capacity) {
+      pair = profile->ticks + 2 * profile->launches.size();
+      timestamp(pair);
+    } else {
+      ++profile->dropped;
+    }
+  }
   ZE_CHECK(zeCommandListAppendLaunchKernel(list_, k, &g, signal, (uint32_t)w.size(), w.empty() ? nullptr : w.data()));
   if (!in_order_ && (!together_ || trace_)) barrier();
-  if (trace_ && trace_names_.size() + 1 < trace_cap_) {
+  if (pair) timestamp(pair + 1);
+  const bool tracing = trace_ && trace_names_.size() + 1 < trace_cap_;
+  if (tracing || pair) {
     size_t len = 0;
     ZE_CHECK(zeKernelGetName(k, &len, nullptr));
     std::string name(len, '\0');
     ZE_CHECK(zeKernelGetName(k, &len, name.data()));
     if (!name.empty() && name.back() == '\0') name.pop_back();
-    trace_names_.push_back(label_.empty() ? name : label_);
-    timestamp(trace_ + trace_names_.size());
+    const auto &key = label_.empty() ? name : label_;
+    if (pair) profile->launches.push_back({profile->group, key});
+    if (tracing) {
+      trace_names_.push_back(key);
+      timestamp(trace_ + trace_names_.size());
+    }
   }
   label_.clear();
 }
@@ -459,8 +483,14 @@ constexpr uint64_t kListWaitNs = 60'000'000'000ull;
 
 void List::synchronize() {
   if (kind_ != immediate && !submitted_) return;
+  using Clock = std::chrono::steady_clock;
+  const auto start = profile ? Clock::now() : Clock::time_point{};
   const ze_result_t r = kind_ == immediate ? zeCommandListHostSynchronize(list_, kListWaitNs)
                                            : zeFenceHostSynchronize(fence_, kListWaitNs);
+  if (profile) {
+    profile->wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    ++profile->waits;
+  }
   if (r == ZE_RESULT_NOT_READY) {
     queue_stuck = true;
     throw std::runtime_error("card " + std::to_string(card_) + " did not finish a list in " +

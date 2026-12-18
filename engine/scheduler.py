@@ -21,6 +21,8 @@ The core keeps decoding between plans, so a plan is built only when something ch
 from __future__ import annotations
 
 import dataclasses
+import os
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -454,6 +456,8 @@ class Scheduler:
         now = self.clock()
         match event.kind:
             case EventKind.TOKEN:
+                if os.getenv("ENGINE_TOKEN_TIMING") == "1":
+                    print(f"token_time {r.slot} {r.generated} {r.t_admit} {now}", file=sys.stderr)
                 if r.t_first is None:
                     r.t_first = now
                 r.phase = Phase.DECODE
