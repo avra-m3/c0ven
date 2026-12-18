@@ -1,9 +1,15 @@
 #include "models/nemochonk/moe.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
 #include <optional>
 #include <stdexcept>
+#include <string>
 
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
@@ -30,6 +36,32 @@ double overlap(MissStats &stats, Clock::time_point begin, Clock::time_point end)
   }
   return total;
 }
+
+struct RouteCounts {
+  struct Layer {
+    std::array<uint64_t, N> prompt{}, decode{};
+  };
+  std::string path;
+  std::map<uint32_t, Layer> layers;
+
+  explicit RouteCounts(const char *file) : path(file) {}
+  ~RouteCounts() {
+    auto *f = std::fopen(path.c_str(), "w");
+    if (!f) {
+      std::perror(path.c_str());
+      return;
+    }
+    std::fprintf(f, "# layer\texpert\tprompt\tdecode\n");
+    for (const auto &[layer, rows] : layers) {
+      for (uint32_t e = 0; e < N; ++e) {
+        if (rows.prompt[e] || rows.decode[e])
+          std::fprintf(f, "%u\t%u\t%" PRIu64 "\t%" PRIu64 "\n", layer, e, rows.prompt[e], rows.decode[e]);
+      }
+    }
+    const bool failed = std::ferror(f);
+    if (std::fclose(f) || failed) std::fprintf(stderr, "cannot write route counts to %s\n", path.c_str());
+  }
+};
 
 struct Buffers {
   ze::Runtime &rt;
@@ -96,11 +128,15 @@ struct Moe::Impl {
   uint16_t *input = b.alloc<uint16_t>(D, true);
   float *host = b.alloc<float>(K * D, true);
   uint64_t *ts = b.alloc<uint64_t>(2, true);
+  std::unique_ptr<RouteCounts> routes;
 
   Impl(ze::Runtime &rt, Router r, Residency &w, uint32_t rows, unsigned threads)
       : router(r), weights(w), cap((rows + 7) / 8 * 8), b{rt, r.hc.card, {}}, pool(threads - 1),
         gpu(rt, r.hc.lib, b.card, rows), list(rt, b.card, ze::List::immediate),
-        resident(rt, b.card, ze::List::regular) {}
+        resident(rt, b.card, ze::List::regular) {
+    if (const auto *path = std::getenv("NANO_ROUTE_COUNTS"); path && *path)
+      routes = std::make_unique<RouteCounts>(path);
+  }
 
   MoeTimes run(uint32_t layer, uint32_t n, const uint16_t *pre, const uint16_t *post,
                uint16_t *sum, uint16_t *output, const Routes *forced, bool prompt) {
@@ -202,6 +238,11 @@ struct Moe::Impl {
       for (const auto &i : stats.disk)
         t.read_overlap_ms += std::max(0., ms(std::min(i.end, join) - std::max(i.begin, launch)));
       t.overlap_ms = overlap(stats, launch, join);
+    }
+    if (routes) {
+      auto &rows = routes->layers[layer];
+      auto &selected = prompt ? rows.prompt : rows.decode;
+      for (uint32_t j = 0; j < n * K; ++j) ++selected[ids[j]];
     }
     return t;
   }
