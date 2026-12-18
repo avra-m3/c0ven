@@ -104,3 +104,19 @@ unbiased probabilities by ID. `tools/check_nemochonk_router.py` checks the gate 
 saved normalized row and from the GPU shortcut separately. It matches weights by ID with
 absolute tolerance `1e-4`. A changed set is always reported. A near tie requires the HF
 10th/11th margin and every exchanged score's distance from 10th place to be at most `2e-6`.
+
+Both paths match all 952 short and 65,520 long HF sets. From the saved normalized row,
+the largest weight errors are `4.77e-7` and `5.96e-7`. From the pre-mixer residual, one
+short and nine long prompt rows exceed `1e-4`. The largest difference is `0.000316203`.
+The shortcut read is bitwise exact. RMSNorm rounds some values to adjacent BF16 numbers;
+the normalized output at schedule index 19 also exceeds the shortcut reader's peak limit
+on the long prompt. All latent projections and latent norms pass directly.
+
+The strict checker exits 1 on both replays. The separate FP64 check starts at the saved
+reader output and keeps RMSNorm in FP64. All affected mixers meet both FP64 limits.
+Across the five affected long gate mixers, FP64 selects different experts from both HF
+and GPU on 186 rows. The comparison checks both the weights on the agreed IDs and the
+full 512 entries with zeroes for unselected experts. See `checks-5g/342-5g-report.log`,
+`342-5g-rlong-norm.log` and `342-5g-r{short,long}-full.log` in the checkpoint directory.
+The return projection takes the saved HF expert sum. This replay does not execute the
+routed experts.
