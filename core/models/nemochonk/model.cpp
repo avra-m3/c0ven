@@ -3,11 +3,15 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <charconv>
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <optional>
 
 #include "load/safetensors.h"
 #include "models/nemochonk/experts.h"
@@ -48,6 +52,10 @@ class Nano final : public Model {
   FFN::Scratch scratch;
   std::ofstream trace, full, predictions, times;
   std::vector<char> staging;
+  bool bench = false;
+  uint32_t trace_pos = UINT32_MAX;
+  static constexpr size_t max_launches = 4096;
+  uint64_t *trace_ticks = nullptr;
 
   template <class T>
   T *device(size_t n) {
@@ -90,6 +98,14 @@ class Nano final : public Model {
   }
 
   void forward(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result) {
+    using Clock = std::chrono::steady_clock;
+    using Ms = std::chrono::duration<double, std::milli>;
+    std::optional<ze::ListProfile> profile;
+    const bool detail = bench && !prompt && slot == 0 && pos == trace_pos;
+    if (bench) profile.emplace(detail ? trace_ticks : nullptr, max_launches);
+    MoeTimes total;
+    double moe_ms = 0, moe_wait_ms = 0;
+    const auto start = bench ? Clock::now() : Clock::time_point{};
     std::vector<uint32_t> live((n + 7) / 8, 8);
     live.back() = (n - 1) % 8 + 1;
     list.copy(counts, live.data(), live.size() * 4);
@@ -97,6 +113,7 @@ class Nano final : public Model {
     hc.embed(list, n, ids, residual);
     const size_t bytes = size_t(n) * 3 * E * 2;
     for (uint32_t i = 0; i < pattern.size(); ++i) {
+      if (detail) profile->group = int(i);
       const char tag = pattern[i];
       const uint32_t layer = i - (tag == 'E');
       const auto base = "layers." + std::to_string(layer) + (tag == '-' || tag == 'E' ? ".ffn" : ".attention");
@@ -104,7 +121,14 @@ class Nano final : public Model {
       if (pattern[i + 1] == 'E') list.copy(shortcut, residual, bytes);
       if (tag == 'E') {
         list.synchronize();
+        const double waited = bench ? profile->wait_ms : 0;
+        const auto before = bench ? Clock::now() : Clock::time_point{};
         auto t = moe.run(layer, n, shortcut, residual, sum, block, nullptr, prompt);
+        if (bench) {
+          moe_ms += Ms(Clock::now() - before).count();
+          moe_wait_ms += profile->wait_ms - waited;
+          total += t;
+        }
         if (!prompt && (t.host || t.disk)) {
           stats.misses += t.host + t.disk;
           missed.set(i);
@@ -127,8 +151,32 @@ class Nano final : public Model {
       hc.write(list, n, residual, base + "_connection.writer", block);
       dump(trace, residual, bytes);
     }
+    if (detail) profile->group = int(pattern.size());
     for (uint32_t r = all ? 0 : n - 1; r < n; ++r) result.push_back(head(residual + size_t(r) * 3 * E, r + 1 == n));
     stats.layers_missed = uint32_t(missed.count());
+    if (!bench) return;
+    const double wall_ms = Ms(Clock::now() - start).count();
+    std::fprintf(stderr,
+                 "NANO_BENCH pos=%u slot=%u rows=%u prompt=%d wall_ms=%.6f non_moe_ms=%.6f moe_ms=%.6f "
+                 "host_wait_ms=%.6f moe_host_wait_ms=%.6f waits=%zu traced=%d launches=%zu dropped=%zu "
+                 "gpu=%u host=%u disk=%u gpu_bytes=%" PRIu64 " host_bytes=%" PRIu64 " disk_bytes=%" PRIu64
+                 " gpu_ms=%.6f cpu_ms=%.6f read_ms=%.6f wait_ms=%.6f overlap_ms=%.6f read_overlap_ms=%.6f "
+                 "join_ms=%.6f moe_wall_ms=%.6f\n",
+                 pos, slot, n, int(prompt), wall_ms, wall_ms - moe_ms, moe_ms, profile->wait_ms, moe_wait_ms,
+                 profile->waits, int(detail), profile->launches.size(), profile->dropped, total.gpu, total.host,
+                 total.disk, total.gpu_bytes, total.host_bytes, total.disk_bytes, total.gpu_ms, total.cpu_ms,
+                 total.read_ms, total.wait_ms, total.overlap_ms, total.read_overlap_ms, total.join_ms, total.wall_ms);
+    if (detail) {
+      trace_pos = UINT32_MAX;
+      const auto &card = rt.cards()[0];
+      for (size_t j = 0; j < profile->launches.size(); ++j) {
+        const auto &launch = profile->launches[j];
+        const auto *pair = profile->ticks + 2 * j;
+        const double us = 1e6 * ((pair[1] - pair[0]) & card.timestamp_mask) / card.timer_hz;
+        std::fprintf(stderr, "NANO_KERNEL pos=%u slot=%u launch=%zu index=%d kernel=%s us=%.6f\n",
+                     pos, slot, j, launch.group, launch.name.c_str(), us);
+      }
+    }
   }
 
  public:
@@ -176,6 +224,13 @@ class Nano final : public Model {
       load.expert_budget[0] += p.gpu * Experts::slot_bytes;
     }
     load.experts_per_layer /= plan.size();
+    if (const auto *flag = std::getenv("NANO_BENCH")) bench = std::strcmp(flag, "1") == 0;
+    if (const auto *p = std::getenv("NANO_TRACE_POS"); bench && p) {
+      const auto *end = p + std::strlen(p);
+      const auto parsed = std::from_chars(p, end, trace_pos);
+      if (parsed.ec != std::errc{} || parsed.ptr != end) throw std::invalid_argument("invalid NANO_TRACE_POS");
+      trace_ticks = static_cast<uint64_t *>(rt.alloc_host(2 * max_launches * sizeof(uint64_t)));
+    }
     if (auto *dir = std::getenv("NANO_TRACE_DIR")) {
       for (auto *f : {&trace, &full, &predictions}) f->exceptions(std::ios::badbit | std::ios::failbit);
       trace.open(std::filesystem::path(dir) / "residuals.bin", std::ios::binary);

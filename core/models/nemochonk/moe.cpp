@@ -46,6 +46,32 @@ struct Buffers {
 };
 }  // namespace
 
+MoeTimes &MoeTimes::operator+=(const MoeTimes &layer) {
+  gpu += layer.gpu;
+  host += layer.host;
+  disk += layer.disk;
+  gpu_bytes += layer.gpu_bytes;
+  host_bytes += layer.host_bytes;
+  disk_bytes += layer.disk_bytes;
+  gpu_ms += layer.gpu_ms;
+  cpu_ms += layer.cpu_ms;
+  read_ms += layer.read_ms;
+  wait_ms += layer.wait_ms;
+  overlap_ms += layer.overlap_ms;
+  read_overlap_ms += layer.read_overlap_ms;
+  join_ms += layer.join_ms;
+  wall_ms += layer.wall_ms;
+  staged_host += layer.staged_host;
+  staged_disk += layer.staged_disk;
+  stage_batches += layer.stage_batches;
+  copy_bytes += layer.copy_bytes;
+  copy_ms += layer.copy_ms;
+  read_copy_overlap_ms += layer.read_copy_overlap_ms;
+  stage_wait_ms += layer.stage_wait_ms;
+  staged_gpu_ms += layer.staged_gpu_ms;
+  return *this;
+}
+
 struct Moe::Impl {
   Router router;
   Residency &weights;
@@ -164,6 +190,8 @@ struct Moe::Impl {
     list.launch(hc.lib.get(b.card, "router_bf16", "route_add"), {shared, up, output}, n * E / 128, 1, 1, 128);
     list.synchronize();
     t.wall_ms = ms(Clock::now() - start);
+    t.gpu_bytes = t.gpu * Experts::slot_bytes;
+    t.host_bytes = t.host * Experts::slot_bytes;
     if (t.gpu) t.gpu_ms = 1000. * ((ts[1] - ts[0]) & card.timestamp_mask) / card.timer_hz;
     t.gpu_ms += t.staged_gpu_ms;
     if (!prompt) {

@@ -305,6 +305,39 @@ Each of 28 rows gives the checkpoint layer, GPU, arena and disk capacities and
 lending are off. Direct C callers must supply this combined plan, as
 `tools.check_nemochonk_load --forward DIR` does.
 
+## Served benchmark method
+
+`tools/check_nemochonk_serve.py` uses `tools.check.Client.together` on the
+OpenAI endpoint. The two requests ask for a tutorial for engineers or students.
+Their excerpts start at offsets 0 and 500 Tekken tokens from section 1 of
+`docs/DESIGN.md`. The sizes include the low-effort template. The harness rejects
+prefix reuse, early stops and wrong lengths. Temperature is zero. The first of
+257 output tokens comes from prefill, leaving 256 decode intervals per request.
+
+`CHECK_STREAM_TIMING=1` keeps the client's nonempty stream arrivals and usage.
+TTFT ends at the first visible delta, including reasoning. `ENGINE_TOKEN_TIMING=1`
+records scheduler token events, including controls the frontend consumes.
+Their gaps measure per-token latency. Aggregate decode divides all intervals by
+the time from the first slot's first token to the last slot's last token.
+It includes any remaining prompt work. Per-slot rates use each slot's own span.
+Aggregate prefill counts both prompts from first admission to last first token.
+Native prompt time alone excludes interleaved decode.
+
+`NANO_BENCH=1` logs a forward per slot, in execution order. Divide the sums of
+ordinary decode rows by the core's `steps` delta to price a scheduler step.
+Writers packed with prompt runs use GPU staging and count separately. Device
+ticks bracket the resident expert products. CPU miss time includes preparing
+and computing both arena and disk ranks. Disk wait counts only pending reads
+on the miss worker. Overlap is the intersection of the resident GPU list
+(including shared FFN) with the union of CPU computation and reads. Join is the
+main thread's remaining wait for the miss worker. These intervals overlap.
+Non-MoE time is elapsed GPU-path time outside the MoE calls, including launch
+and synchronization. Disk GB/s uses aligned bytes over decode forward time;
+active GB/s uses the sum of read batch durations.
+
+`NANO_TRACE_POS` adds paired device timestamps around each kernel of the first
+matching slot-zero decode. The separate trace run is excluded from the matrix.
+
 ## Forward execution
 
 `engine_admit` and `engine_submit` run the text schedule on one card. The 32 GDP
