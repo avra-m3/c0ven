@@ -1,0 +1,53 @@
+// Bounded staging for one expert per slot. Each part can come from a different file.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
+
+namespace engine {
+
+class DirectReader;
+
+struct DiskSpan {
+  uint32_t shard;  // file index in DirectReader
+  uint64_t offset, bytes;  // absolute byte offset and length within that file
+};
+
+class DiskBacking {
+  struct Slot;
+
+ public:
+  // Borrows reader through the last acquire. Allocates slots buffers of slot_bytes each.
+  // Throws on zero sizes, a budget not divisible by 4096, overflow or allocation failure.
+  DiskBacking(DirectReader &reader, size_t slots, uint64_t slot_bytes);
+  DiskBacking(const DiskBacking &) = delete;
+  DiskBacking &operator=(const DiskBacking &) = delete;
+
+  // Keep a copy or move the lease to the completion worker until all consumers finish.
+  // The last copy releases the slot. Leases can outlive both the backing and the reader.
+  class Lease {
+   public:
+    // Exact bytes of the zero-based input span, borrowed until the last lease goes away.
+    // Throws std::out_of_range for an invalid index or an empty lease.
+    std::span<const uint8_t> part(size_t index) const;
+
+   private:
+    friend class DiskBacking;
+    std::shared_ptr<Slot> slot_;
+  };
+
+  // Concurrent calls read independently. Each nonempty span consumes its own DirectReader::span
+  // bytes. Throws on empty input, overflow, excess size or read failure. If all slots are in use,
+  // throws std::runtime_error without waiting.
+  Lease acquire(std::span<const DiskSpan> spans);
+
+ private:
+  DirectReader &reader_;
+  const uint64_t slot_bytes_;
+  std::vector<std::shared_ptr<Slot>> slots_;
+};
+
+}  // namespace engine
