@@ -11,7 +11,8 @@ def test_profile_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("ENGINE_CACHE_DIR", str(tmp_path))
     shipped = placement.routing_counts()
     assert len(shipped) == 28
-    assert all(len(row) == 512 and sum(row) == 27 * 10 for row in shipped.values())
+    # Ten selected experts per row. Decode contributes twenty times the weight of prefill.
+    assert all(len(row) == 512 and sum(row) == (12_037 + 20 * 2_560) * 10 for row in shipped.values())
 
     cache = tmp_path / "nemochonk-routing_profile.tsv"
     triples = "".join(f"{layer} 511 2\n" for layer in shipped)
