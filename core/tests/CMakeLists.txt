@@ -34,8 +34,10 @@ add_executable(nemochonk_load nemochonk_load.cpp nemochonk_hash.cpp nemochonk_pr
                ${ENGINE_GGML_DIR}/vendor/hash/sha256/sha256.c)
 target_include_directories(nemochonk_load PRIVATE ${ENGINE_GGML_DIR}/vendor/hash)
 target_link_libraries(nemochonk_load PRIVATE engine_core engine_ggml engine_warnings)
-add_dependencies(nemochonk_load kernel_mxfp4 kernel_moe_mxfp4 kernel_moe_iq4_nl_g1 kernel_moe_iq4_nl_g4
-                 kernel_qgemm_iq4_nl)
+add_dependencies(nemochonk_load kernel_mxfp4 kernel_moe_mxfp4 kernel_common kernel_qgemm_iq4_nl)
+foreach(width 1 2 3 4)
+  add_dependencies(nemochonk_load kernel_moe_iq4_nl_g${width} kernel_moe_mxfp4_g${width})
+endforeach()
 engine_test(shape_test SOURCES shape_test.cpp)
 engine_test(model_values_test SOURCES model_values_test.cpp)
 engine_test(step_in_test SOURCES step_in_test.cpp)

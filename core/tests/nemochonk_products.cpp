@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <iostream>
@@ -11,6 +12,7 @@
 
 #include "moe_tile.h"
 #include "nemochonk_time.h"
+#include "ze/library.h"
 
 namespace engine::nemochonk {
 
@@ -117,7 +119,53 @@ uint8_t *stage(ze::Runtime &rt, std::unique_ptr<Residency> load) {
   return cache;
 }
 
-void nano(ze::Runtime &rt, ze::Module &module, uint8_t *cache, const Path &out, uint32_t tokens,
+template <typename T>
+void write(const Path &path, const std::vector<T> &data) {
+  std::ofstream file(path, std::ios::binary);
+  file.exceptions(std::ios::failbit | std::ios::badbit);
+  file.write(reinterpret_cast<const char *>(data.data()), data.size() * sizeof(T));
+  file.close();
+}
+
+// Isolate small E8M0 exponents that could disappear under larger terms in a real dot product.
+void check_scales(ze::Runtime &rt, ze::Library &lib) {
+  constexpr uint32_t n = 64, k = 32, bpr = 1, stride = 36, count = 1;
+  constexpr uint64_t bytes = n * 17, offset = 0;
+  std::array<uint8_t, bytes> w{};
+  std::array<float, n> y{};
+  for (uint32_t i = 0; i < n; ++i) {
+    w[i * 16] = 0xd7;  // +6, -3
+    w[16 * n + i] = 77 + i % 46;
+  }
+  std::array<uint8_t, stride> a{};
+  a[0] = 127;
+  a[1] = 64;
+  const float scale = 0.125f;
+  std::memcpy(a.data() + k, &scale, sizeof(scale));
+  const MoeGroup group{0, 1, {0}};
+  auto *cache = rt.alloc_device(0, bytes);
+  auto *act = rt.alloc_device(0, stride);
+  auto *out = rt.alloc_device(0, sizeof(y));
+  auto *groups = rt.alloc_device(0, sizeof(group));
+  auto *num = rt.alloc_device(0, sizeof(count));
+  const void *grids = nullptr;
+  ze::List list(rt, 0, ze::List::immediate);
+  list.copy(cache, w.data(), bytes);
+  list.copy(act, a.data(), stride);
+  list.copy(groups, &group, sizeof(group));
+  list.copy(num, &count, sizeof(count));
+  list.launch(lib.get(0, "moe_mxfp4_g1", "moe_down_g"),
+              {cache, bytes, groups, num, n, bpr, offset, act, k, stride, out, grids}, n / MOE_WG_ROWS, 1, 1, 128);
+  list.copy(y.data(), out, sizeof(y));
+  list.synchronize();
+  for (uint32_t i = 0; i < n; ++i)
+    if (y[i] != std::ldexp((6 * 127 - 3 * 64) * scale, int(w[16 * n + i]) - 127))
+      throw std::runtime_error("incorrect MXFP4 A8 exponent or nibble order");
+  for (auto *p : {cache, act, out, groups, num}) rt.free(p);
+  std::cout << "A8 isolated E8M0 codes=77..122 exact\n";
+}
+
+void nano(ze::Runtime &rt, ze::Library &lib, uint8_t *cache, const Path &out, uint32_t tokens,
           const std::vector<uint32_t> &routes) {
   const bool prompt = tokens == 512;
   std::vector<MoeTile> tiles;
@@ -157,7 +205,7 @@ void nano(ze::Runtime &rt, ze::Module &module, uint8_t *cache, const Path &out, 
   copy.copy(num, &count, sizeof(count));
   copy.copy(records, prompt ? static_cast<const void *>(tiles.data()) : groups.data(), bytes);
   copy.synchronize();
-  const auto kernel = module.kernel(prompt ? "moe_mxfp4_t" : "moe_mxfp4_g");
+  const auto kernel = lib.get(0, "moe_mxfp4", prompt ? "moe_mxfp4_t" : "moe_mxfp4_g");
   for (uint32_t w : {1u, 2u}) {
     const auto stem = out / (std::to_string(tokens) + ".w" + std::to_string(w));
     const uint32_t n = w == 1 ? 4096 : 768, k = w == 1 ? 768 : 4096;
@@ -181,11 +229,38 @@ void nano(ze::Runtime &rt, ze::Module &module, uint8_t *cache, const Path &out, 
               << " TFLOP/s=" << 2.0 * tokens * used * n * k / sec / 1e12 << '\n';
     copy.copy(y.data(), dy, y.size() * sizeof(float));
     copy.synchronize();
-    std::ofstream file(stem.string() + ".y", std::ios::binary);
-    file.exceptions(std::ios::failbit | std::ios::badbit);
-    file.write(reinterpret_cast<const char *>(y.data()), y.size() * sizeof(float));
-    file.close();
+    write(stem.string() + ".y", y);
     rt.free(dx);
+    if (!prompt) {
+      // Both projections are single matrices. Qwen's gate/up also applies SwiGLU.
+      const auto down = lib.get(0, "moe_mxfp4_g" + std::to_string(tokens), "moe_down_g");
+      const uint32_t stride = k + k / 8, rows = uint32_t(routes.size()), bpr = k / 32;
+      const auto fp = read<float>(stem.string() + ".f32", rows * k);
+      auto *src = rt.alloc_device(0, fp.size() * sizeof(float));
+      auto *act = rt.alloc_device(0, rows * stride);
+      copy.copy(src, fp.data(), fp.size() * sizeof(float));
+      copy.launch(lib.get(0, "common", "quantize_a8"), {src, k, k, rows, act}, (rows * bpr + 3) / 4, 1, 1, 64);
+      std::vector<uint8_t> a8(rows * stride);
+      copy.copy(a8.data(), act, a8.size());
+      copy.fill(dy, &nan, sizeof(nan), y.size() * sizeof(float));
+      copy.synchronize();
+      write(stem.string() + ".a8", a8);
+      rt.free(src);
+      const uint32_t lx = 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, tokens);
+      const void *grids = nullptr;  // MXFP4's table is part of the kernel.
+      turn = 0;
+      const double elapsed = time_product(rt, tokens, [&](ze::List &list) {
+        const auto *batch = records + (turn++ % sets) * used * sizeof(MoeGroup);
+        list.launch(down, {cache, slot, batch, num, n, bpr, offset, act, k, stride, dy, grids},
+                    n / MOE_WG_ROWS, count, 1, lx);
+      });
+      std::cout << "MXFP4-A8 w" << w << " tokens=" << tokens << " groups=" << count << " us=" << elapsed * 1e6
+                << " weight_B=" << count * slot / 2 << " GB/s=" << count * slot / 2 / elapsed / 1e9 << '\n';
+      copy.copy(y.data(), dy, y.size() * sizeof(float));
+      copy.synchronize();
+      write(stem.string() + ".a8.y", y);
+      rt.free(act);
+    }
     rt.free(dy);
   }
   rt.free(records);
@@ -195,14 +270,16 @@ void nano(ze::Runtime &rt, ze::Module &module, uint8_t *cache, const Path &out, 
 
 void products(ze::Runtime &rt, std::unique_ptr<Residency> load, const Path &out) {
   auto *cache = stage(rt, std::move(load));
-  ze::Module module(rt, 0, ENGINE_KERNEL_DIR "/" + rt.cards()[0].ip() + "/moe_mxfp4.bin");
-  for (uint32_t tokens : {1u, 4u, 512u}) {
+  ze::Library lib(rt);
+  check_scales(rt, lib);
+  constexpr uint32_t widths[] = {1, 2, 3, 4, 512};
+  for (uint32_t tokens : widths) {
     const auto routes = read<uint32_t>(out / (std::to_string(tokens) + ".routes"),
                                        tokens * used * (tokens == 512 ? 1 : sets));
-    nano(rt, module, cache, out, tokens, routes);
+    nano(rt, lib, cache, out, tokens, routes);
   }
   rt.free(cache);
-  for (uint32_t tokens : {1u, 4u, 512u}) {
+  for (uint32_t tokens : widths) {
     auto routes = read<uint32_t>(out / (std::to_string(tokens) + ".routes"),
                                  tokens * used * (tokens == 512 ? 1 : sets));
     routes.resize(tokens * used);
