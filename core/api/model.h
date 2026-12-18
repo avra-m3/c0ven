@@ -187,6 +187,8 @@ class Model {
 
   // Zeroes a slot's state, before a new sequence, and forgets its images.
   virtual void reset_slot(uint32_t slot) = 0;
+  // Optional diagnostic snapshots on either side of the host's release flag change, under the engine lock.
+  virtual void audit_release(uint32_t, bool) {}
 
   // The images of the prompt a slot reads, in order, their blocks apart. The pixels are read when the first prompt
   // chunk that holds part of an image's block runs, so they must live until then. Throws for an image it refuses.

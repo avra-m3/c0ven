@@ -31,6 +31,14 @@ class Mixers {
   void save(uint32_t slot, void *dst);
   void load(uint32_t slot, const void *src);
 
+  struct StateHash {
+    uint64_t gdp, pages;
+    size_t page_bytes;
+  };
+  // Read GDP, the device page IDs and whole K/V/index pages covering tokens.
+  // Serialize with all state changes. Invalid mappings and device errors throw.
+  StateHash state_hash(uint32_t slot, uint32_t tokens);
+
   // Replay diagnostics. Borrow this layer's device buffers until destruction.
   GDP::Cache gdp_cache(uint32_t schedule_index, uint32_t slot = 0);
   struct GdpCapture {

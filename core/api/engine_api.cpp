@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -367,7 +368,22 @@ struct engine_ctx {
   // samples, emits and ends the request if it must. Under mu.
   void produce(uint32_t s, const std::vector<Candidate> &cand) {
     Slot &sl = slots[s];
-    emit_token(s, sample_p(cand, sl.settings, sl.fed, penalty_window(sl.tokens, sl.settings)).first, sl.fed);
+    const auto token = sample_p(cand, sl.settings, sl.fed, penalty_window(sl.tokens, sl.settings)).first;
+    static const bool audit = [] {
+      const char *flag = std::getenv("ENGINE_AUDIT_PICKS");
+      return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (audit) {
+      // Record the sampled ID separately: the frontend consumes control tokens and merges byte fragments.
+      std::string scores;
+      for (const auto &c : cand) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), " %d:%.9g", c.token, c.logit);
+        scores += buf;
+      }
+      std::fprintf(stderr, "PICK %u %u %d%s\n", s, sl.generated, token, scores.c_str());
+    }
+    emit_token(s, token, sl.fed);
   }
 
   // The tokens before a slot's first draft, for its penalties: what it has fed, then the token sampled last. Under mu.
@@ -1555,11 +1571,18 @@ engine_status engine_release(engine_ctx *e, uint32_t slot) {
   if (!e) return ENGINE_BAD_ARGUMENT;
   std::lock_guard<std::mutex> lk(e->mu);
   if (slot >= e->slots.size()) return ENGINE_BAD_ARGUMENT;
-  if (e->drafter && e->slots[slot].used) {
-    e->retire_due = true;
-    e->cv.notify_one();
+  try {
+    e->model->audit_release(slot, false);
+    if (e->drafter && e->slots[slot].used) {
+      e->retire_due = true;
+      e->cv.notify_one();
+    }
+    e->slots[slot].used = false;
+    e->model->audit_release(slot, true);
+  } catch (const std::exception &ex) {
+    e->error = ex.what();
+    return ENGINE_ERROR;
   }
-  e->slots[slot].used = false;
   return ENGINE_OK;
 }
 

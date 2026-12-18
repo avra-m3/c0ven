@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstring>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -70,6 +72,12 @@ struct Mixers::Impl {
   Allocation recurrent, attention, workspace, table, plans, step;
   // Admission can reset a free slot while the engine thread computes another.
   ze::List list, admission;
+  struct Audit {
+    Allocation buffer;
+    ze::List list;
+    Audit(ze::Runtime &rt, size_t bytes) : buffer{rt, rt.alloc_host(bytes)}, list(rt, 0, ze::List::immediate) {}
+  };
+  std::unique_ptr<Audit> audit;
   struct Layer {
     Recurrent *gdp = nullptr;
     MQA::Cache kv{};
@@ -140,6 +148,68 @@ Mixers::Mixers(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint
 Mixers::~Mixers() = default;
 
 size_t Mixers::checkpoint_bytes() const { return gdp_layers * sizeof(Recurrent); }
+
+Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens) {
+  auto &m = *impl_;
+  const uint32_t count = (tokens + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
+  if (tokens > m.context || count > m.mapped.at(slot)) throw std::runtime_error("unmapped Nano audit prefix");
+  if (!m.audit) m.audit = std::make_unique<Impl::Audit>(m.recurrent.rt, checkpoint_bytes());
+  auto &list = m.audit->list;
+  auto *buffer = static_cast<char *>(m.audit->buffer.ptr);
+  // GDP and each page plane are whole 64-bit words. Rotate so repeated
+  // changes to sign bits in different words do not simply cancel.
+  static_assert(sizeof(Recurrent) % 8 == 0 && (MQA::D * 2) % 8 == 0 && (index_dim * 2) % 8 == 0);
+  auto mix = [](uint64_t &hash, uint64_t word) { hash = std::rotl((hash ^ word) * 1099511628211ull, 23); };
+  auto fold = [&](uint64_t &hash, size_t bytes) {
+    for (size_t i = 0; i < bytes; i += 8) {
+      uint64_t word;
+      std::memcpy(&word, buffer + i, sizeof(word));
+      mix(hash, word);
+    }
+  };
+  constexpr uint64_t seed = 14695981039346656037ull;
+  StateHash result{seed, seed, 0};
+  std::vector<uint32_t> pages(count);
+  if (count)
+    list.copy(pages.data(), static_cast<uint32_t *>(m.table.ptr) + size_t(slot) * m.npp, count * sizeof(uint32_t));
+  list.copy(buffer, m.state(slot), checkpoint_bytes());
+  list.synchronize();
+  fold(result.gdp, checkpoint_bytes());
+  for (auto page : pages) {
+    if (page >= kv_pages()) throw std::runtime_error("invalid Nano audit page ID");
+    mix(result.pages, page);
+  }
+
+  // Reuse the GDP buffer even for long contexts. Consecutive physical pages need only one copy per plane.
+  size_t used = 0;
+  auto flush = [&] {
+    if (!used) return;
+    list.synchronize();
+    fold(result.pages, used);
+    result.page_bytes += used;
+    used = 0;
+  };
+  auto plane = [&](const uint16_t *base, size_t width) {
+    const size_t stride = KV_PAGE_CELLS * width * sizeof(uint16_t);
+    for (size_t i = 0; i < count;) {
+      size_t end = i + 1;
+      while (end < count && pages[end] == pages[end - 1] + 1 && (end - i + 1) * stride <= checkpoint_bytes()) ++end;
+      const size_t bytes = (end - i) * stride;
+      if (used + bytes > checkpoint_bytes()) flush();
+      list.copy(buffer + used, reinterpret_cast<const char *>(base) + pages[i] * stride, bytes);
+      used += bytes;
+      i = end;
+    }
+  };
+  for (const auto &layer : m.layers) {
+    if (!layer.index) continue;
+    plane(layer.kv.key, MQA::D);
+    plane(layer.kv.value, MQA::D);
+    plane(layer.index, index_dim);
+  }
+  flush();
+  return result;
+}
 
 uint32_t Mixers::kv_pages() const { return impl_->pool / KV_PAGE_CELLS; }
 uint32_t Mixers::pages_per_slot() const { return impl_->npp; }
