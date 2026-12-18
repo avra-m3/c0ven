@@ -44,7 +44,7 @@ from engine.memory_plan import (
     working_file,
     write_working,
 )
-from engine.models import ModelSetup
+from engine.models import ModelSetup, safetensors_architecture
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
 from engine.timing import CostModel
 
@@ -139,7 +139,12 @@ class State(Enum):
 
 
 def architecture(model: Path) -> str:
-    """The GGUF's `general.architecture`, read from the first shard. `model` is any shard."""
+    """Read GGUF `general.architecture` or identify a safetensors directory, index or shard."""
+    if model.is_dir() or model.name.endswith((".safetensors", ".safetensors.index.json")):
+        try:
+            return safetensors_architecture(model)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(str(exc)) from exc
     first = first_shard(model)
     reader = gguf.GGUFReader(first)
     field = reader.get_field("general.architecture")
@@ -569,7 +574,9 @@ def main(argv: list[str] | None = None) -> int:
             args.model if native else None, options, args.deterministic, draft, args.table_cache, **workers
         )
         mem_total = the_host.mem_total if the_host is not None else None
-        if native and (args.ngram_ram == "on" or (args.ngram_ram == "auto" and ngram_fits(plan, mem_total))):
+        if native and (
+            args.ngram_ram == "on" or (args.ngram_ram == "auto" and plan.ngram_bytes and ngram_fits(plan, mem_total))
+        ):
             options = dataclasses.replace(options, ngram_in_ram=True)
             config, plan = model.open_config(
                 args.model, options, args.deterministic, draft, args.table_cache, **workers

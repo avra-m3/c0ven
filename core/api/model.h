@@ -1,6 +1,6 @@
 // The model as the C ABI's code drives it (api/engine_api.cpp): the values passed both ways, and the calls made. Each
-// architecture's class in models/<arch>/ derives from Model, and open_model picks the class by the file's
-// general.architecture (ADR-0061).
+// architecture's class in models/<arch>/ derives from Model. open_model dispatches by GGUF general.architecture
+// (ADR-0061) or the parameters beside indexed safetensors.
 #pragma once
 
 #include <cstddef>
@@ -279,8 +279,7 @@ class Model {
   virtual NgramStats ngram_stats() const = 0;
 };
 
-// Opens the model file at path (its first shard) as its general.architecture says. Throws for an architecture the
-// engine does not run, naming it.
+// Opens a first GGUF shard or checks a safetensors directory, index or shard. Throws for unsupported execution.
 std::unique_ptr<Model> open_model(const std::string &path, const Options &opt);
 
 }  // namespace engine
