@@ -101,6 +101,19 @@ int main() {
     std::vector<double> ref(wf.begin(), wf.end());
     std::string what = std::string("dequant_f16 ") + ggml_type_label(type) + " " + name;
     ck.check(what.c_str(), ref, dO);
+    if (rt.cards()[card].is_hpg() && rows % 8 == 0) {
+      auto *packed = static_cast<uint16_t *>(rt.alloc_host((size_t)rows * K * 2, 64));
+      L.launch(lib.get(card, "qgemm_" + lower(ggml_type_label(type)), "dequant_packed"),
+               {dW, rows, bpr, units, packed, grids}, (units + 7) / 8, rows / 8, 1, 64);
+      L.synchronize();
+      for (uint32_t r = 0; r < rows; r++)
+        for (uint32_t k = 0; k < K; k++) {
+          const size_t tile = (size_t)(r / 8) * (K / 16) + k / 16;
+          const size_t pos = tile * 128 + (k % 16 / 2) * 16 + (r % 8) * 2 + k % 2;
+          EXPECT(packed[pos] == dO[(size_t)r * K + k], "%s packed row %u column %u", what.c_str(), r, k);
+        }
+      rt.free(packed);
+    }
     rt.free(dW);
     rt.free(dO);
   };
