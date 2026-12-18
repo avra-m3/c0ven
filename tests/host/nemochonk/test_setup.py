@@ -169,8 +169,8 @@ def test_text_plan(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _E
 
 def test_host_floor_and_cap(nano: Path):
     memory = model_memory(read_table(nano), 1)
-    assert memory.kv_cell_per_card == 4224
-    assert memory.indexer_cell_per_card == 1056
+    assert memory.kv_cell_per_card == 8192
+    assert memory.indexer_cell_per_card == 2048
     assert memory.state_per_card == 28_409_856
     with pytest.raises(PlanError, match="host memory"):
         plan(memory, PlanOptions(usable_vram=24 * GIB, context=4096, host_memory=7 * GIB))

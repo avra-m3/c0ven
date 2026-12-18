@@ -69,6 +69,16 @@ REQD_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *
   float8 o[16];
   for (uint j = 0; j < 16; j++) o[j] = (float8)0.0f;
   float8 mrow = (float8)(-INFINITY), lrow = (float8)0.0f;  // lrow: each lane's own part of the sums
+#ifdef ATT_BF16
+  // The eager BF16 boundary is after softmax across the entire selection. Recompute QK to avoid
+  // storing a score matrix for every head. The second pass uses the first pass's fixed max and sum.
+  float8 denom = (float8)1.f;
+  for (uint pass = 0; pass < 2; pass++) {
+    if (pass) {
+      for (uint x = 1; x < 16; x *= 2) lrow += intel_sub_group_shuffle_xor(lrow, x);
+      denom = lrow;
+    }
+#endif
   for (uint i0 = 0; i0 < n; i0 += 32) {
     // Two tiles of 16 cells: lane = cell, component = head. A tile is "runs" when its cells are 4 runs of 4
     // consecutive positions and every lane has one; g0 holds each run's first position.
@@ -98,7 +108,20 @@ REQD_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *
       }
 #ifdef ATT_BF16
       s0 = s0 + s1;
-      for (uint h = 0; h < 8; h++) s0[h] = bf16_to_f32(f32_to_bf16(s0[h])) * (1.f / 16.f);
+      for (uint h = 0; h < 8; h++) {
+        // DPAS reduction order can flip BF16 rounding near a midpoint. Revisit that narrow band
+        // in FP32, accumulating the high then low member of each BF16 pair as in VDPBF16PS.
+        if (abs((int)(as_uint(s0[h]) & 65535u) - 32768) <= 16) {
+          float dot = 0.f;
+          for (uint d = 0; d < ATT_D; d += 2) {
+            uint pair = krow[d / 2];
+            dot += bf16_to_f32(q[(d + 1) * hp + h]) * bf16_to_f32(pair >> 16);
+            dot += bf16_to_f32(q[d * hp + h]) * bf16_to_f32(pair & 65535u);
+          }
+          s0[h] = dot;
+        }
+        s0[h] = bf16_to_f32(f32_to_bf16(s0[h])) * (1.f / 16.f);
+      }
       s1 = (float8)0;
 #endif
       s[u] = valid[u] ? s0 + s1 : (float8)(-INFINITY);
@@ -116,25 +139,18 @@ REQD_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *
       mrow = mn;
     }
     const float8 ea = exp(s[0] - mrow), eb = exp(s[1] - mrow);
-    lrow += ea + eb;
 #ifdef ATT_BF16
-    // Round probabilities after normalization. The tile sum is restored before the online merge.
-    float8 denom = ea + eb;
-    for (uint x = 1; x < 16; x *= 2) denom += intel_sub_group_shuffle_xor(denom, x);
-    denom = select(denom, (float8)1.f, denom == 0.f);
+    if (!pass) {
+      lrow += ea + eb;
+      continue;
+    }
     short8 P[2] = {att_pack(ea / denom), att_pack(eb / denom)};
 #else
+    lrow += ea + eb;
     short8 P[2] = {att_pack(ea), att_pack(eb)};
 #endif
     // O += P V, a quarter of the dimensions at a time: B[k][n] = V[cell k][d + n], cells paired in each 32-bit word.
     __attribute__((opencl_unroll_hint)) for (uint qd = 0; qd < 4; qd++) {
-#ifdef ATT_BF16
-      float8 previous[4];
-      for (uint j = 0; j < 4; j++) {
-        previous[j] = o[4 * qd + j];
-        o[4 * qd + j] = (float8)0;
-      }
-#endif
       __attribute__((opencl_unroll_hint)) for (uint u = 0; u < 2; u++) {
         if (runs[u]) {
           // A run's 4 positions by 32 dimensions in one 2D block read: lane n gets dimension n, then n + 16, of the
@@ -174,15 +190,17 @@ REQD_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *
           o[4 * qd + j] = ATT_DPAS(P[u], as_int8(vload8(0, pr)), o[4 * qd + j]);
         }
       }
-#ifdef ATT_BF16
-      for (uint j = 0; j < 4; j++) o[4 * qd + j] = previous[j] + o[4 * qd + j] * denom;
-#endif
     }
   }
+#ifdef ATT_BF16
+  }
+#endif
   // Out: head c * heads_per_kv + hk0 + m, dimension 64 (j / 4) + 16 (j % 4) + lane.
+#ifndef ATT_BF16
   for (uint x = 1; x < 16; x *= 2) lrow += intel_sub_group_shuffle_xor(lrow, x);
   float lr[8];
   vstore8(lrow, 0, lr);
+#endif
   for (uint j = 0; j < 16; j++) {
     float ov[8];
     vstore8(o[j], 0, ov);
@@ -191,7 +209,7 @@ REQD_SG __kernel void p_attn_xmx(__global const half *qt, __global const float *
       if (hk0 + m >= ATT_HEADS / ATT_KV) break;
       uint h = c * (ATT_HEADS / ATT_KV) + hk0 + m;
 #ifdef ATT_BF16
-      o16[((ulong)t * nq + h) * ATT_D + d] = f32_to_bf16(ov[m] / lr[m]);
+      o16[((ulong)t * nq + h) * ATT_D + d] = f32_to_bf16(ov[m]);
 #else
       float gate = Q[((ulong)t * nq + h) * 2 * ATT_D + ATT_D + d];
       o16[((ulong)t * nq + h) * ATT_D + d] = convert_half(ov[m] / lr[m] * sigmoid(gate));

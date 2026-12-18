@@ -26,6 +26,15 @@ struct MQA {
     float *projection, *part;
     uint16_t *query, *key, *value, *qt, *context;
   };
+  struct IndexScratch {
+    uint16_t *norm, *query, *key, *weights;  // padded rows of 3072, 512, 128 and 4
+    float *scores, *best;                   // rows of pos + rows and budget
+  };
+
+  // One contiguous run. The index cache uses the same page table as K/V, 128 BF16 values per cell.
+  void select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
+              const uint16_t *input, Cache cache, uint16_t *index_cache, Selection selected, IndexScratch s,
+              float *projection) const;
 
   void causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected) const;
   // A prompt run or one decode row. Plans describe a single slot, starting at row zero.

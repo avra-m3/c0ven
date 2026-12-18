@@ -19,7 +19,7 @@
 #include "plan.h"
 #include "ring_commit.h"
 #include "step.h"
-#include "topk.h"
+#include "indexer.h"
 
 #define RT_EXPERTS Q_EXPERTS
 #define RT_USED Q_USED
@@ -524,10 +524,7 @@ IDX_SG __kernel void p_idx_merge(__global const uint *c0, __global const uint *c
   uint nb = nkv / Q_IDX_BLOCK, tail = nkv - nb * Q_IDX_BLOCK;
   uint extra = Q_IDX_CELLS - Q_IDX_TOPK - tail;
   uint want = Q_IDX_BLOCKS + (extra > 0 ? 1 : 0);
-  topk_select(merged, total, want, blocks, bscores, hist, scan);
-  barrier(CLK_GLOBAL_MEM_FENCE);
-  for (uint i = lid; i < want; i += TOPK_WG) blocks[i] = mb[blocks[i]];
-  barrier(CLK_GLOBAL_MEM_FENCE);
+  index_merge(merged, total, want, mb, blocks, bscores, hist, scan);
   // The 513th best is the lowest score among the chosen (the last such in block order); want <= TOPK_WG.
   uint worst = want;
   if (extra > 0) {
