@@ -43,7 +43,26 @@ void check_span(const Weights &w, const DiskSpan &s, uint64_t bytes, const std::
   DirectReader::span(s.offset, s.bytes);
 }
 
-std::array<DiskSpan, 4> parts(const Weights &w, uint32_t layer, uint32_t id) {
+}  // namespace
+
+ExpertWeights ResidentExpert::cpu_weights(const DiskBacking::Lease *lease) const {
+  if (tier == Tier::gpu || (tier == Tier::disk) != bool(lease) || (!lease && !data))
+    throw std::invalid_argument("expected host expert or disk lease");
+  auto plane = [&](size_t i) {
+    if (!lease) return static_cast<const uint8_t *>(data + (i / 2) * (packed / 2) + (i % 2) * codes);
+    auto part = lease->part(i);
+    if (part.size() != spans[i].bytes) throw std::invalid_argument("wrong expert plane size");
+    return part.data();
+  };
+  ExpertWeights result;
+  result.gate = plane(0);
+  result.gate_scales = plane(1);
+  result.down = plane(2);
+  result.down_scales = plane(3);
+  return result;
+}
+
+std::array<DiskSpan, 4> expert_spans(const Weights &w, uint32_t layer, uint32_t id) {
   const auto base = "layers." + std::to_string(layer) + ".experts." + std::to_string(id);
   auto matrix = [&](const std::string &name, uint64_t rows, uint64_t cols) -> const Weight & {
     const auto it = w.tensors.find(name);
@@ -60,6 +79,7 @@ std::array<DiskSpan, 4> parts(const Weights &w, uint32_t layer, uint32_t id) {
   return {w1.data, *w1.scale, w2.data, *w2.scale};
 }
 
+namespace {
 uint64_t padded(uint64_t bytes) {
   return (bytes + alignment - 1) / alignment * alignment;
 }
@@ -101,7 +121,7 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
   for (const auto &p : plan) {
     for (uint32_t id = 0; id < per_layer; ++id) {
       const auto tier = id < p.gpu ? Tier::gpu : id < p.gpu + p.host ? Tier::host : Tier::disk;
-      experts.push_back({p.layer, id, tier, nullptr, parts(w, p.layer, id)});
+      experts.push_back({p.layer, id, tier, nullptr, expert_spans(w, p.layer, id)});
     }
   }
 

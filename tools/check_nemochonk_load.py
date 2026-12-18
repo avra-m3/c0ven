@@ -16,7 +16,8 @@ from tools.nemochonk_products import prepare, verify_products
 from tools.nemochonk_readback import verify
 
 
-def _swap() -> tuple[int, int]:
+def swap_pages() -> tuple[int, int]:
+    """Return host-wide pages swapped in and out since boot. Propagate procfs errors."""
     vm = dict(line.split() for line in Path("/proc/vmstat").read_text().splitlines())
     return int(vm["pswpin"]), int(vm["pswpout"])
 
@@ -157,7 +158,7 @@ def main() -> None:
     if args.mem_floor != 5 or os.environ.get("ENGINE_UNLOCKED_ARENA") != "1":
         raise ValueError("expected --mem-floor 5 and ENGINE_UNLOCKED_ARENA=1")
     floor = args.mem_floor * GIB
-    before = _swap()
+    before = swap_pages()
     low = int(meminfo_gib() * GIB)
     done = threading.Event()
 
@@ -167,7 +168,7 @@ def main() -> None:
             low = min(low, int(meminfo_gib() * GIB))
             if low < floor:
                 print(f"MemAvailable floor breached at {low} B; terminating proof container", flush=True)
-                print(f"pswpin/pswpout before={before} after={_swap()}", flush=True)
+                print(f"pswpin/pswpout before={before} after={swap_pages()}", flush=True)
                 os._exit(1)
 
     guard = threading.Thread(target=watch, daemon=True)
@@ -177,7 +178,7 @@ def main() -> None:
     finally:
         done.set()
         guard.join()
-        after = _swap()
+        after = swap_pages()
         print(f"MemAvailable low_B={low} pswpin/pswpout before={before} after={after}")
         print(f"swap pages in={after[0] - before[0]} out={after[1] - before[1]}")
 

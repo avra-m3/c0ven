@@ -36,6 +36,8 @@ engine_test(json_test SOURCES json_test.cpp)
 engine_test(swap_cadence_test SOURCES swap_cadence_test.cpp)
 engine_test(open_model_test SOURCES open_model_test.cpp)
 engine_test(nemochonk_test SOURCES nemochonk_test.cpp)
+add_executable(nemochonk_cpu nemochonk_cpu.cpp nemochonk_cpu_bench.cpp)
+target_link_libraries(nemochonk_cpu PRIVATE engine_core engine_ggml engine_warnings)
 # Invoked by tools/check_nemochonk_load.py with a measured placement and a single isolated card.
 add_executable(nemochonk_load nemochonk_load.cpp nemochonk_hash.cpp nemochonk_products.cpp nemochonk_qwen.cpp
                ${ENGINE_GGML_DIR}/vendor/hash/sha256/sha256.c)

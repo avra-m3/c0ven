@@ -11,11 +11,21 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "multirow.h"
+#include "mxfp4.h"
+#include "quant.h"
 
 namespace engine {
 
 namespace {
 constexpr uint32_t kRowsPerTask = 64;
+
+bool mxfp4(const ExpertShape &s) {
+  if (s.gate_type != QT_MXFP4 && s.down_type != QT_MXFP4) return false;
+  if (s.gate_type != QT_MXFP4 || s.down_type != QT_MXFP4 || !s.n_embd || !s.n_ff ||
+      s.n_embd % 32 || s.n_ff % 32 || s.swiglu_limit != 0)
+    throw std::invalid_argument("invalid MXFP4 expert shape");
+  return true;
+}
 
 // silu(g) * u, with g and u clamped first when limit is above 0 (ExpertShape::swiglu_limit).
 inline float swiglu_one(float g, float u, float limit) {
@@ -101,6 +111,7 @@ void down_rows(DotRows dr, const ggml_type_traits_cpu *dt, const ExpertWeights &
 CpuExperts::CpuExperts(Pool &pool) : pool_(pool) { ggml_cpu_init(); }
 
 uint32_t CpuExperts::h_rows(const ExpertShape &s) {
+  if (mxfp4(s)) return kRowsH;
   const auto *dt = ggml_get_type_traits_cpu((ggml_type)s.down_type);
   const uint32_t rows = std::lcm(kRowsH, (uint32_t)ggml_blck_size(dt->vec_dot_type));
   return rows <= kMaxRowsH && s.n_ff % rows == 0 ? rows : 0;
@@ -109,6 +120,11 @@ uint32_t CpuExperts::h_rows(const ExpertShape &s) {
 void CpuExperts::compute(const ExpertShape &s, const std::vector<ExpertWeights> &experts, const std::vector<float> &w,
                          const float *x, float *y) {
   const uint32_t E = s.n_embd, F = s.n_ff, n = (uint32_t)experts.size();
+  if (mxfp4(s)) {
+    std::vector<Job> jobs;
+    for (uint32_t i = 0; i < n; ++i) jobs.push_back({experts[i], 0, w.at(i)});
+    return compute_many(s, jobs, 1, x, E, y, E);
+  }
   for (uint32_t i = 0; i < E; i++) y[i] = 0.0f;
   if (n == 0) return;
   const auto *gt = ggml_get_type_traits_cpu((ggml_type)s.gate_type);
@@ -157,19 +173,29 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
       for (uint32_t i = 0; i < E; i++) y[t * y_stride + i] = 0.0f;
     return;
   }
-  const auto *gt = ggml_get_type_traits_cpu((ggml_type)s.gate_type);
-  const auto *dt = ggml_get_type_traits_cpu((ggml_type)s.down_type);
-  const auto *gq = ggml_get_type_traits_cpu(gt->vec_dot_type);
-  const auto *dq = ggml_get_type_traits_cpu(dt->vec_dot_type);
-  if (!gt->vec_dot || !dt->vec_dot) throw std::runtime_error("ggml has no CPU dot product for an expert type");
-  const size_t grow = ggml_row_size((ggml_type)s.gate_type, E);
-  const size_t xq_bytes = ggml_row_size(gt->vec_dot_type, E), hq_bytes = ggml_row_size(dt->vec_dot_type, F);
+  const bool mx = mxfp4(s);
+  const auto *gt = mx ? nullptr : ggml_get_type_traits_cpu((ggml_type)s.gate_type);
+  const auto *dt = mx ? nullptr : ggml_get_type_traits_cpu((ggml_type)s.down_type);
+  const auto *gq = mx ? nullptr : ggml_get_type_traits_cpu(gt->vec_dot_type);
+  const auto *dq = mx ? nullptr : ggml_get_type_traits_cpu(dt->vec_dot_type);
+  if (!mx && (!gt->vec_dot || !dt->vec_dot)) throw std::runtime_error("ggml has no CPU dot product for an expert type");
+  const size_t grow = mx ? E / 2 : ggml_row_size((ggml_type)s.gate_type, E);
+  const size_t xq_bytes = mx ? E / 32 * 36 : ggml_row_size(gt->vec_dot_type, E);
+  const size_t hq_bytes = mx ? F / 32 * 36 : ggml_row_size(dt->vec_dot_type, F);
   xqm_.resize((size_t)ntok * xq_bytes);
-  for (uint32_t t = 0; t < ntok; t++) gq->from_float(x + t * x_stride, xqm_.data() + t * xq_bytes, E);
+  for (uint32_t t = 0; t < ntok; t++) {
+    auto *dst = xqm_.data() + t * xq_bytes;
+    if (mx) mxfp4_quantize(x + t * x_stride, dst, E);
+    else gq->from_float(x + t * x_stride, dst, E);
+  }
   // The distinct experts, each with its jobs.
   std::vector<const uint8_t *> distinct;
   std::vector<std::vector<uint32_t>> of;
   for (uint32_t j = 0; j < n; j++) {
+    const auto &ew = jobs[j].expert;
+    if (mx && (!ew.gate || !ew.down || !ew.gate_scales || !ew.down_scales || ew.down_parts != 1 ||
+               ew.up || jobs[j].tok >= ntok))
+      throw std::invalid_argument("invalid MXFP4 miss");
     size_t d = 0;
     while (d < distinct.size() && distinct[d] != jobs[j].expert.gate) d++;
     if (d == distinct.size()) distinct.push_back(jobs[j].expert.gate), of.emplace_back();
@@ -178,7 +204,28 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
   const uint32_t nd = (uint32_t)distinct.size();
   hq_.resize((size_t)n * hq_bytes);
   // The types' dots of one weight row against several activations, where the type allows.
-  const DotRows gr = dot_rows_for(s.gate_type), dr = dot_rows_for(s.down_type);
+  const DotRows gr = mx ? nullptr : dot_rows_for(s.gate_type), dr = mx ? nullptr : dot_rows_for(s.down_type);
+  auto packed_rows = [&](uint32_t d, uint32_t r0, uint32_t r1, bool down, float *out) {
+    const auto &js = of[d];
+    const auto &ew = jobs[js.front()].expert;
+    const auto *codes = down ? ew.down : ew.gate;
+    const auto *scales = down ? ew.down_scales : ew.gate_scales;
+    const uint32_t k = down ? F : E;
+    for (size_t first = 0; first < js.size(); first += kRowsTogether) {
+      const auto count = uint32_t(std::min<size_t>(js.size() - first, kRowsTogether));
+      const void *a[kRowsTogether];
+      for (uint32_t i = 0; i < count; ++i) {
+        auto j = js[first + i];
+        a[i] = down ? hq_.data() + j * hq_bytes : xqm_.data() + jobs[j].tok * xq_bytes;
+      }
+      for (size_t r = r0; r < r1; ++r) {
+        float v[kRowsTogether];
+        mxfp4_dot(k, codes + r * (k / 2), scales + r * (k / 32), a, count, v);
+        for (uint32_t i = 0; i < count; ++i)
+          out[(down ? js[first + i] * kRowsDown : (first + i) * kRowsH) + r - r0] = v[i];
+      }
+    }
+  };
   // Rows [r0, r1) of matrix m against every job of expert d, into out, a job's rows kRowsH apart.
   auto dots = [&](uint32_t d, const uint8_t *m, uint32_t r0, uint32_t r1, float *out) {
     const std::vector<uint32_t> &js = of[d];
@@ -202,8 +249,8 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
   // h = silu(gate) * up, quantised to the down's dot-product type in place: blocks of that type never straddle hr
   // rows (a multiple of its block size), so they come out as quantising the whole row would make them. With hr past
   // kRowsH, or none, h waits in hf_ for the rest of its block or of its row.
-  const int64_t hblk = ggml_blck_size(dt->vec_dot_type);
-  const size_t hblk_bytes = ggml_type_size(dt->vec_dot_type);
+  const int64_t hblk = mx ? 32 : ggml_blck_size(dt->vec_dot_type);
+  const size_t hblk_bytes = mx ? 36 : ggml_type_size(dt->vec_dot_type);
   const uint32_t hr = h_rows(s);
   const uint32_t ft = (F + kRowsH - 1) / kRowsH;
   const bool in_place = hr == kRowsH;
@@ -220,10 +267,21 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
     thread_local std::vector<float> gu;
     gu.resize(2 * R * kRowsH);
     float *g = gu.data(), *u = g + R * kRowsH;
-    dots(d, ew.gate, r0, r1, g);
-    dots(d, ew.up, r0, r1, u);
+    if (mx) packed_rows(d, r0, r1, false, g);
+    else {
+      dots(d, ew.gate, r0, r1, g);
+      dots(d, ew.up, r0, r1, u);
+    }
     for (size_t i = 0; i < R; i++) {
       float h[kRowsH];
+      if (mx) {
+        for (uint32_t r = 0; r < kRowsH; ++r) {
+          const float z = std::max(g[i * kRowsH + r], 0.0f);
+          h[r] = z * z;
+        }
+        mxfp4_quantize(h, hq_.data() + js[i] * hq_bytes + (r0 / hblk) * hblk_bytes, kRowsH);
+        continue;
+      }
       for (uint32_t r = 0; r < r1 - r0; r++) h[r] = swiglu_one(g[i * kRowsH + r], u[i * kRowsH + r], s.swiglu_limit);
       if (in_place)
         dq->from_float(h, hq_.data() + js[i] * hq_bytes + (size_t)(r0 / hblk) * hblk_bytes, r1 - r0);
@@ -245,6 +303,10 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
     float *out = outv.data();
     for (uint32_t d = 0; d < nd; d++) {
       const ExpertWeights &ew = jobs[of[d][0]].expert;
+      if (mx) {
+        packed_rows(d, r0, r1, true, out);
+        continue;
+      }
       if (dr && of[d].size() > 1) {
         for (uint32_t r = r0; r < r1; r++)
           down_rows(dr, dt, ew, r, E, F, s.down_type, hq_.data(), hq_bytes, of[d], out + (r - r0), kRowsDown);

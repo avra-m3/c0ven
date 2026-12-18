@@ -1,5 +1,5 @@
 // The CPU's share of the routed experts: the misses, computed whole with ggml's CPU kernels on the weights in
-// the file's layout (docs/DESIGN.md, section 9, "The CPU side"; ADR-0004). As the reference does, the activation is
+// the file's layout (docs/DESIGN.md, section 9, "The CPU side"; ADR-0004), or native MXFP4 with A8. The activation is
 // first converted to each weight type's dot-product type (docs/spec/MODEL_LAYER.md, section 6).
 #pragma once
 
@@ -18,6 +18,8 @@ struct ExpertWeights {
   const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;
   uint32_t down_parts = 1;
   uint16_t down_blocks[2] = {0, 0};
+  // MXFP4: gate and down are W1 and W2 codes. The two scale planes may be disjoint disk spans.
+  const uint8_t *gate_scales = nullptr, *down_scales = nullptr;
 };
 
 struct ExpertShape {
@@ -35,6 +37,7 @@ class CpuExperts {
 
   // y = sum over k of w[k] * down_k(silu(gate_k x) * (up_k x)), the experts taken in order, gate_k x and up_k x
   // clamped first when shape.swiglu_limit is above 0.
+  // For two QT_MXFP4 matrices the activation is squared ReLU on W1 alone. All planes are borrowed until return.
   void compute(const ExpertShape &shape, const std::vector<ExpertWeights> &experts, const std::vector<float> &w,
                const float *x, float *y);
 
