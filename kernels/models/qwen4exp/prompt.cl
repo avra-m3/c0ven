@@ -24,6 +24,8 @@
 #define RT_EXPERTS Q_EXPERTS
 #define RT_USED Q_USED
 #define RT_SG 32
+#define RT_EXPERTS Q_EXPERTS
+#define RT_USED Q_USED
 #include "route.h"
 
 #include "qwen-family/kv16.h"

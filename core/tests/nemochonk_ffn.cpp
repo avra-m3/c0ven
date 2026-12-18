@@ -1,8 +1,10 @@
 // Replay each saved FFN input in schedule order, then step order.
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 #include "load/safetensors.h"
 #include "models/nemochonk/ffn.h"
@@ -25,13 +27,15 @@ int main(int argc, char **argv) try {
   ze::Runtime rt;
   ze::Library lib(rt);
   Residency trunk(rt, weights, plan);
-  FFN ffn{lib, trunk, 0};
+  const char *mode = std::getenv("NANO_FFN_BF16");
+  FFN ffn{lib, trunk, 0, mode && std::string_view(mode) == "1"};
   ze::List list(rt, 0, ze::List::immediate);
   constexpr uint32_t capacity = 32, E = FFN::E, tile = 8 * FFN::dense;
   auto *input = static_cast<uint16_t *>(rt.alloc_device(0, capacity * E * 2));
   auto *output = static_cast<uint16_t *>(rt.alloc_device(0, capacity * E * 2));
   FFN::Scratch s{static_cast<float *>(rt.alloc_device(0, tile * 4)),
                  static_cast<float *>(rt.alloc_device(0, 8 * E * 4))};
+  if (ffn.bf16_hidden) s.hidden_bf16 = static_cast<uint16_t *>(rt.alloc_device(0, tile * 2));
   auto *counts = static_cast<uint32_t *>(rt.alloc_host(capacity / 8 * 4));
   std::vector<char> stage(capacity * E * 2);
   uint32_t poison = 0x7fc07fc0, dense = 0, shared = 0;
@@ -47,6 +51,7 @@ int main(int argc, char **argv) try {
       list.fill(input, &poison, 4, stage.size());
       list.fill(output, &poison, 4, stage.size());
       list.fill(s.hidden, &poison, 4, tile * 4);
+      if (s.hidden_bf16) list.fill(s.hidden_bf16, &poison, 4, tile * 2);
       list.fill(s.down, &poison, 4, 8 * E * 4);
       list.copy(input, stage.data(), bytes);
       ffn.record(list, i, expert, rows, counts, input, s, output);
@@ -57,8 +62,10 @@ int main(int argc, char **argv) try {
   }
   if (dense != 4 || shared != 28 || in.peek() != EOF) throw std::runtime_error("unexpected FFN coverage");
   out.close();
-  std::cout << "dense=" << dense << " shared=" << shared << " steps=8\n";
+  std::cout << "dense=" << dense << " shared=" << shared << " steps=8 hidden="
+            << (ffn.bf16_hidden ? "bf16" : "fp32") << '\n';
   rt.free(counts);
+  if (s.hidden_bf16) rt.free(s.hidden_bf16);
   rt.free(s.hidden);
   rt.free(s.down);
   rt.free(output);

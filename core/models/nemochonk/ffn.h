@@ -11,16 +11,22 @@ struct FFN {
   ze::Library &lib;
   const Residency &weights;
   uint32_t card;
+  bool bf16_hidden = false;
 
   struct Scratch {
-    float *hidden;  // eight rows of the intermediate width, activated in place
+    float *hidden;  // eight rows of the intermediate width
     float *down;    // eight rows of E
+    uint16_t *hidden_bf16 = nullptr;  // separate eight-row tile required only for BF16 hidden
   };
 
   // The schedule index of '-' or 'E'. Input and output are BF16 [rows,E]; pad the input
   // to eight rows. counts holds the live row count for each consecutive eight-row tile.
   void record(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
               const uint16_t *input, Scratch scratch, uint16_t *output) const;
+
+  // One activated tile, n = *count in [1,8]. W2 is BF16 [E,width]; output is BF16 [n,E].
+  void record_w2(ze::List &list, const uint8_t *w2, uint32_t width, uint32_t n, const uint32_t *count,
+                 Scratch scratch, uint16_t *output) const;
 };
 
 }  // namespace engine::nemochonk

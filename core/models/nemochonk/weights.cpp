@@ -36,6 +36,8 @@ bool matches(const SafetensorsSource &source) {
       {"residual", {{"wide_residual", {{"num_residuals", 3}}}}},
       {"moe", {{"num_experts", 512}, {"num_experts_per_tok", 10}, {"expert_hidden_dim", 4096},
                {"expert_latent_dim", 768}, {"num_shared_experts", 1}, {"shortcut_moe_pos1", true},
+               {"expert_latent_rms_norm", true}, {"use_load_balancing_bias", true}, {"routed_scale", 3.16},
+               {"router_bias_space", "score"}, {"renorm_strategy", "NORMALIZED_SIGMOID"},
                {"experts_fake_quant", "mxfp4"}}},
       {"quantization", {{"block_size_in", 32}, {"block_size_out", 1}, {"qformat_weight", "fp8_e4m3"}}},
       {"converted", {{"PackMxfp4RoutedExperts", true}}}});
