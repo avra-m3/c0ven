@@ -14,11 +14,14 @@
 #include <mutex>
 #include <optional>
 
+#include "api/candidates.h"
 #include "load/safetensors.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
 #include "models/nemochonk/mixers.h"
 #include "models/nemochonk/moe.h"
+#include "models/nemochonk/pair.h"
+#include "models/nemochonk/parity.h"
 #include "models/nemochonk/placement.h"
 
 namespace engine::nemochonk {
@@ -33,9 +36,11 @@ class Nano final : public Model {
   ze::Runtime rt;
   ze::Library lib{rt};
   ze::List list{rt, 0, ze::List::immediate};
+  std::optional<ze::List> peer_trace;
   Residency weights;
   Connections hc;
-  FFN dense{lib, weights, 0};
+  std::optional<Pair> pair;
+  std::optional<Parity> parity;
   Mixers mixers;
   Moe moe;
   std::string pattern;
@@ -80,10 +85,13 @@ class Nano final : public Model {
   LoadInfo load;
   StepStats stats;
   std::bitset<72> missed;
-  uint16_t *residual, *shortcut, *collapsed, *norm, *block, *sum;
-  uint32_t *ids, *counts, *one, *indices, *got;
-  float *logits, *values;
-  FFN::Scratch scratch;
+  struct Lane {
+    uint16_t *residual, *shortcut, *collapsed, *norm, *block, *sum;
+    uint32_t *ids, *counts, *one, *indices, *got;
+    float *logits, *values, *partial, *remote;
+    FFN::Scratch scratch;
+  };
+  std::array<Lane, 2> lanes{};
   std::ofstream trace, full, predictions, times;
   std::vector<char> staging;
   bool bench = false;
@@ -91,9 +99,23 @@ class Nano final : public Model {
   static constexpr size_t max_launches = 4096;
   uint64_t *trace_ticks = nullptr;
 
-  template <class T>
-  T *device(size_t n) {
-    return static_cast<T *>(rt.alloc_device(0, n * sizeof(T)));
+  template <class F>
+  void record(F f) {
+    for (uint32_t c = 0; c < rt.ncards(); ++c) {
+      auto connection = hc;
+      connection.card = c;
+      f(pair ? pair->list(c) : list, lanes[c], connection);
+    }
+  }
+
+  // Both lists must be submitted before either side waits for its peer.
+  void flush() {
+    if (pair) {
+      pair->run();
+      pair->begin();
+    } else {
+      list.synchronize();
+    }
   }
 
   void dump(std::ofstream &out, const void *src, size_t bytes) {
@@ -104,20 +126,30 @@ class Nano final : public Model {
     out.write(staging.data(), bytes);
   }
 
-  Candidates head(const uint16_t *last, bool capture) {
-    hc.read(list, 1, last, "wide_residual_readout", "norm", collapsed, norm);
-    const void *none = nullptr;
-    list.launch(lib.get(0, "common", "mv_xmx_bf16"),
-                {weights.trunk.at("output.weight"), V, E, E, norm, one, logits, V, 0u, 1.f, V, 4u, none}, V / 16, 1, 1,
-                64);
-    list.launch(lib.get(0, "common", "topk_rows"), {logits, V, V, k, 0u, one, indices, values, got}, 1, 1, 1, 1024);
-    list.synchronize();
-    if (capture) dump(full, logits, V * sizeof(float));
-    if (!*got || *got > k) throw std::runtime_error("invalid Nano candidate count");
+  Candidates head(uint32_t row, bool capture) {
+    const uint32_t width = V / rt.ncards();
+    const bool save = capture && full.is_open();
+    if (save) staging.resize(V * sizeof(float));
+    record([&](ze::List &q, Lane &d, const Connections &h) {
+      const uint32_t c = h.card;
+      h.read(q, 1, d.residual + size_t(row) * 3 * E, "wide_residual_readout", "norm", d.collapsed, d.norm);
+      const void *none = nullptr;
+      q.launch(lib.get(c, "common", "mv_xmx_bf16"),
+               {h.trunk().at("output.weight"), width, E, E, d.norm, d.one, d.logits, width, 0u, 1.f, width, 4u, none},
+               width / 16, 1, 1, 64);
+      q.launch(lib.get(c, "common", "topk_rows"),
+               {d.logits, width, width, k, c * width, d.one, d.indices, d.values, d.got}, 1, 1, 1, 1024);
+      if (save) q.copy(staging.data() + c * width * sizeof(float), d.logits, width * sizeof(float));
+    });
+    flush();
+    if (save) full.write(staging.data(), staging.size());
     Candidates result;
-    for (uint32_t i = 0; i < *got; ++i) result.push_back({int32_t(indices[i]), values[i]});
-    std::sort(result.begin(), result.end(),
-              [](Candidate a, Candidate b) { return a.logit == b.logit ? a.token < b.token : a.logit > b.logit; });
+    for (uint32_t c = 0; c < rt.ncards(); ++c) {
+      auto &d = lanes[c];
+      if (!*d.got || *d.got > k) throw std::runtime_error("invalid Nano candidate count");
+      for (uint32_t i = 0; i < *d.got; ++i) result.push_back({int32_t(d.indices[i]), d.values[i]});
+    }
+    merge_candidates(result, k);
     if (capture && predictions.is_open())
       predictions.write(reinterpret_cast<const char *>(&result.front().token), sizeof(int32_t));
     return result;
@@ -149,9 +181,19 @@ class Nano final : public Model {
     const auto start = bench ? Clock::now() : Clock::time_point{};
     std::vector<uint32_t> live((n + 7) / 8, 8);
     live.back() = (n - 1) % 8 + 1;
-    list.copy(counts, live.data(), live.size() * 4);
-    list.copy(ids, tokens, n * 4);
-    hc.embed(list, n, ids, residual);
+    auto &a = lanes[0];
+    auto &b = lanes[1];
+    record([&](ze::List &q, Lane &d, const Connections &h) {
+      q.copy(d.counts, live.data(), live.size() * 4);
+      q.copy(d.ids, tokens, n * 4);
+      if (!pair) return h.embed(q, n, d.ids, d.residual);
+      const uint32_t c = h.card;
+      q.launch(lib.get(c, "common", "hc_embed_bf16"),
+               {h.trunk().at("tok_embeddings.weight"), d.ids, E / 2, 1u, d.collapsed}, E / 128, n, 1, 64);
+      pair->exchange(c, 0, lanes[1 - c].block, d.collapsed, size_t(n) * E);
+      q.launch(lib.get(c, "common", "hc_embed_pair"),
+               {c ? d.block : d.collapsed, c ? d.collapsed : d.block, E, 3u, d.residual}, E * 3 / 64, n, 1, 64);
+    });
     const size_t bytes = size_t(n) * 3 * E * 2;
     for (uint32_t i = 0; i < pattern.size(); ++i) {
       if (detail) profile->group = int(i);
@@ -159,12 +201,15 @@ class Nano final : public Model {
       const uint32_t layer = i - (tag == 'E');
       const auto base = "layers." + std::to_string(layer) + (tag == '-' || tag == 'E' ? ".ffn" : ".attention");
       // The shortcut gate reads the residual before the preceding mixer overwrites it.
-      if (pattern[i + 1] == 'E') list.copy(shortcut, residual, bytes);
       if (tag == 'E') {
-        list.synchronize();
+        flush();
         const double waited = bench ? profile->wait_ms : 0;
         const auto before = bench ? Clock::now() : Clock::time_point{};
-        auto t = moe.run(layer, n, shortcut, residual, sum, block, nullptr, prompt);
+        const auto *forced = parity ? parity->force(n) : nullptr;
+        auto t = pair ? moe.run_pair(layer, n, a.shortcut, b.shortcut, a.residual, b.residual,
+                                     a.sum, b.sum, a.block, b.block, forced, prompt)
+                      : moe.run(layer, n, a.shortcut, a.residual, a.sum, a.block, forced, prompt);
+        if (parity) parity->routes(list, moe, n, peer_trace ? &*peer_trace : nullptr);
         if (bench) {
           moe_ms += Ms(Clock::now() - before).count();
           moe_wait_ms += profile->wait_ms - waited;
@@ -181,19 +226,42 @@ class Nano final : public Model {
                 << t.staged_host << '\t' << t.staged_disk << '\t' << t.copy_bytes << '\t' << t.copy_ms << '\t'
                 << t.read_copy_overlap_ms << '\t' << t.stage_wait_ms << '\t' << t.staged_gpu_ms << '\n';
       } else {
-        hc.read(list, n, residual, base + "_connection.reader", base + "_norm", collapsed, norm);
-        if (tag == '-') {
-          dense.record(list, i, false, n, counts, norm, scratch, block);
-        } else {
-          list.synchronize();
-          mixers.run(i, pos, n, prompt, norm, block, nullptr, slot);
+        record([&](ze::List &q, Lane &d, const Connections &h) {
+          if (pattern[i + 1] == 'E') q.copy(d.shortcut, d.residual, bytes);
+          h.read(q, n, d.residual, base + "_connection.reader", base + "_norm", d.collapsed, d.norm);
+          if (tag != '-') return;
+          FFN dense{lib, weights, h.card};
+          if (!pair) return dense.record(q, i, false, n, d.counts, d.norm, d.scratch, d.block);
+          dense.record_partial(q, i, false, n, d.counts, d.norm, d.scratch, d.partial);
+          pair->reduce(h.card, 0, d.partial, d.remote, lanes[1 - h.card].remote, d.block, n * E);
+        });
+        if (tag != '-') {
+          flush();
+          if (parity && tag == '*') parity->capture(mixers, pos, n);
+          if (pair)
+            mixers.run_pair(i, pos, n, prompt, a.norm, b.norm, a.block, b.block, slot);
+          else
+            mixers.run(i, pos, n, prompt, a.norm, a.block, nullptr, slot);
+          if (parity && tag == '*') parity->cells(pos, n);
         }
       }
-      hc.write(list, n, residual, base + "_connection.writer", block);
-      dump(trace, residual, bytes);
+      record([&](ze::List &q, Lane &d, const Connections &h) {
+        h.write(q, n, d.residual, base + "_connection.writer", d.block);
+      });
+      if (trace.is_open()) {
+        if (pair) flush();
+        dump(trace, a.residual, bytes);
+        if (pair) {
+          std::vector<char> peer(bytes);
+          pair->list(1).copy(peer.data(), b.residual, bytes);
+          flush();
+          if (peer != staging) throw std::runtime_error("Nano residual replicas differ at " + std::to_string(i));
+        }
+      }
     }
     if (detail) profile->group = int(pattern.size());
-    for (uint32_t r = all ? 0 : n - 1; r < n; ++r) result.push_back(head(residual + size_t(r) * 3 * E, r + 1 == n));
+    for (uint32_t r = all ? 0 : n - 1; r < n; ++r) result.push_back(head(r, r + 1 == n));
+    if (parity) parity->states(mixers, slot);
     stats.layers_missed = uint32_t(missed.count());
     if (!bench) return;
     const double wall_ms = Ms(Clock::now() - start).count();
@@ -221,8 +289,9 @@ class Nano final : public Model {
   }
 
  public:
-  Nano(const SafetensorsSource &src, const Options &o, const Weights &w, const std::vector<LayerPlan> &plan)
-      : weights(rt, w, plan),
+  Nano(const SafetensorsSource &src, const Options &o, const Weights &w, const std::vector<LayerPlan> &plan,
+       std::span<const SplitTensor> split)
+      : weights(rt, w, plan, split),
         hc{lib,
            weights,
            0,
@@ -238,31 +307,41 @@ class Nano final : public Model {
         k(o.candidates),
         slots(o.slots) {
     const size_t rows = (capacity + 7) / 8 * 8;
-    residual = device<uint16_t>(rows * 3 * E);
-    shortcut = device<uint16_t>(rows * 3 * E);
-    collapsed = device<uint16_t>(rows * E);
-    norm = device<uint16_t>(rows * E);
-    block = device<uint16_t>(rows * E);
-    sum = device<uint16_t>(rows * Router::latent);
-    ids = device<uint32_t>(rows);
-    counts = device<uint32_t>(rows / 8);
-    one = device<uint32_t>(1);
+    load.cards = rt.ncards();
+    if (load.cards == 2) pair.emplace(rt, lib, 1);
     uint32_t single = 1;
-    list.copy(one, &single, 4);
-    list.synchronize();
-    logits = device<float>(V);
-    indices = static_cast<uint32_t *>(rt.alloc_host(k * 4));
-    values = static_cast<float *>(rt.alloc_host(k * 4));
-    got = static_cast<uint32_t *>(rt.alloc_host(4));
-    scratch = {device<float>(8 * FFN::dense), device<float>(8 * E), device<uint16_t>(8 * FFN::dense)};
-    load.cards = 1;
+    record([&](ze::List &q, Lane &d, const Connections &h) {
+      auto bf = [&](size_t n) { return static_cast<uint16_t *>(rt.alloc_device(h.card, n * 2)); };
+      auto fp = [&](size_t n) { return static_cast<float *>(rt.alloc_device(h.card, n * 4)); };
+      auto u32 = [&](size_t n) { return static_cast<uint32_t *>(rt.alloc_device(h.card, n * 4)); };
+      d.residual = bf(rows * 3 * E);
+      d.shortcut = bf(rows * 3 * E);
+      d.collapsed = bf(rows * E);
+      d.norm = bf(rows * E);
+      d.block = bf(rows * E);
+      d.sum = bf(rows * Router::latent);
+      d.ids = u32(rows);
+      d.counts = u32(rows / 8);
+      d.one = u32(1);
+      q.copy(d.one, &single, 4);
+      d.logits = fp(V / load.cards);
+      d.indices = static_cast<uint32_t *>(rt.alloc_host(k * 4));
+      d.values = static_cast<float *>(rt.alloc_host(k * 4));
+      d.got = static_cast<uint32_t *>(rt.alloc_host(4));
+      d.scratch = {fp(8 * FFN::dense), fp(8 * E), bf(8 * FFN::dense)};
+      if (pair) {
+        d.partial = fp(rows * E);
+        d.remote = fp(rows * E);
+      }
+      load.device_bytes[h.card] = rt.device_bytes(h.card);
+    });
+    flush();
     load.vocab = V;
-    load.device_bytes[0] = rt.device_bytes(0);
     load.arena_anon = true;
     for (const auto &p : plan) {
       load.experts_per_layer += p.gpu;
       load.arena_bytes += p.host * Experts::slot_bytes;
-      load.expert_budget[0] += p.gpu * Experts::slot_bytes;
+      for (uint32_t c = 0; c < load.cards; ++c) load.expert_budget[c] += p.gpu * Experts::slot_bytes / load.cards;
     }
     load.experts_per_layer /= plan.size();
     if (const auto *flag = std::getenv("NANO_AUDIT_STATE"); flag && std::strcmp(flag, "1") == 0)
@@ -275,6 +354,8 @@ class Nano final : public Model {
       trace_ticks = static_cast<uint64_t *>(rt.alloc_host(2 * max_launches * sizeof(uint64_t)));
     }
     if (auto *dir = std::getenv("NANO_TRACE_DIR")) {
+      if (auto *mode = std::getenv("NANO_PARITY")) parity.emplace(dir, mode);
+      if (pair && parity) peer_trace.emplace(rt, 1, ze::List::immediate);
       for (auto *f : {&trace, &full, &predictions}) f->exceptions(std::ios::badbit | std::ios::failbit);
       trace.open(std::filesystem::path(dir) / "residuals.bin", std::ios::binary);
       full.open(std::filesystem::path(dir) / "logits.bin", std::ios::binary);
@@ -473,7 +554,9 @@ std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) {
   const auto w = load_weights(src);
   if (!opt.routing_profile) throw std::runtime_error("Nano requires a measured routing profile");
   const uint64_t pool = opt.kv_pages ? uint64_t(opt.kv_pages) * KV_PAGE_CELLS : uint64_t(opt.slots) * opt.max_ctx;
-  if (!opt.slots || opt.max_cards != 1 || !opt.max_ctx || opt.max_ctx > 131072 || opt.max_ctx % KV_PAGE_CELLS ||
+  const auto *test = std::getenv("NANO_SPLIT_CHECK");
+  const bool split_test = opt.max_cards == 2 && test && std::strcmp(test, "1") == 0;
+  if (!opt.slots || (opt.max_cards != 1 && !split_test) || !opt.max_ctx || opt.max_ctx > 131072 || opt.max_ctx % KV_PAGE_CELLS ||
       pool < opt.max_ctx || pool > UINT32_MAX || (opt.kv_resident && opt.kv_resident < opt.max_ctx) ||
       !opt.prompt_chunk || opt.prompt_chunk > 131072 || opt.share_kv || opt.adapt_swaps ||
       !opt.mtp_dir.empty() || !opt.vision_path.empty() || !opt.candidates || opt.candidates > 64)
@@ -492,9 +575,18 @@ std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) {
     for (uint32_t id = 0; id < Router::experts; ++id) file >> counts.emplace_back();
   }
   file.exceptions(std::ios::badbit);
+  std::vector<SplitTensor> split;
+  if (split_test) {
+    SplitTensor s;
+    while (file >> s.name) {
+      if (!(file >> s.rows >> s.row_bytes >> s.stride)) throw std::runtime_error("incomplete Nano split");
+      split.push_back(s);
+    }
+    if (split.empty()) throw std::runtime_error("missing Nano split");
+  }
   if (!(file >> std::ws).eof()) throw std::runtime_error("trailing Nano routing profile entries");
   apply_placement(plan, counts);
-  auto model = std::make_unique<Nano>(src, opt, w, plan);
+  auto model = std::make_unique<Nano>(src, opt, w, plan, split);
   model->elapsed(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
   return model;
 }

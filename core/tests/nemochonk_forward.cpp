@@ -59,7 +59,7 @@ int32_t run(engine_ctx *e, const engine_step_plan &plan, uint32_t step, uint32_t
 }  // namespace
 
 int main(int argc, char **argv) try {
-  if (argc != 6) throw std::invalid_argument("expected model, fixture, output, short|long|greedy, PCI address");
+  if (argc != 6) throw std::invalid_argument("expected model, fixture, output, short|long|greedy, PCI[,PCI]");
   const std::string mode = argv[4];
   const bool greedy = mode == "greedy";
   if (!greedy && mode != "short" && mode != "long") throw std::invalid_argument("invalid mode");
@@ -78,14 +78,18 @@ int main(int argc, char **argv) try {
       (trace ? setenv("NANO_TRACE_DIR", out.c_str(), 1) : unsetenv("NANO_TRACE_DIR")))
     throw std::runtime_error("cannot set Nano environment");
 
-  engine_card card{};
+  const std::string pci = argv[5];
+  const uint32_t expected = pci.find(',') == std::string::npos ? 1 : 2;
+  engine_card cards[2]{};
   uint32_t count;
-  check(nullptr, engine_cards(&card, 1, &count), "cards");
-  if (count != 1 || std::string(card.pci) != argv[5]) throw std::runtime_error("unexpected card");
+  check(nullptr, engine_cards(cards, 2, &count), "cards");
+  if (count != expected || std::string(cards[0].pci) + (expected == 2 ? std::string(",") + cards[1].pci : "") != pci)
+    throw std::runtime_error("unexpected cards or PCI order");
   engine_config cfg{};
   cfg.model_path = argv[1];
   cfg.routing_profile = profile.c_str();
-  cfg.max_cards = cfg.slots = 1;
+  cfg.max_cards = expected;
+  cfg.slots = 1;
   cfg.cpu_threads = 16;
   cfg.prompt_chunk = mode == "long" ? 2368 : 32;
   cfg.max_ctx = 4096;
@@ -93,7 +97,7 @@ int main(int argc, char **argv) try {
   engine_ctx *e = nullptr;
   check(nullptr, engine_open(&cfg, &info, &e), "open");
   std::unique_ptr<engine_ctx, decltype(&engine_close)> ctx(e, engine_close);
-  if (info.api_version != ENGINE_API_VERSION || info.cards != 1 || info.slots != 1 || info.drafting ||
+  if (info.api_version != ENGINE_API_VERSION || info.cards != expected || info.slots != 1 || info.drafting ||
       info.prompt_chunk < prompt || info.pages_per_slot < cfg.max_ctx / 4 || info.kv_pages < cfg.max_ctx / 4)
     throw std::runtime_error("unexpected engine configuration");
   for (int32_t id : tokens)
@@ -148,6 +152,13 @@ int main(int argc, char **argv) try {
       stats.step_rows != steps - 1)
     throw std::runtime_error("unexpected prompt or decode counts");
   check(e, engine_release(e, 0), "release");
+  if (const auto *mode_name = std::getenv("NANO_PARITY")) {
+    std::ofstream record;
+    record.exceptions(std::ios::badbit | std::ios::failbit);
+    record.open(out / "parity.txt");
+    record << mode << ' ' << mode_name << ' ' << pci << '\n';
+    record.close();
+  }
   std::cout << std::setprecision(12) << "prefill_rows=" << prompt << " prefill_ms=" << prefill
             << " decode_rows=" << steps - 1 << " decode_ms=" << decode << " decode_tps=" << 1000 * (steps - 1) / decode
             << '\n';

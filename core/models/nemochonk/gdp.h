@@ -16,8 +16,8 @@ struct GDP {
   uint32_t card;
 
   struct Cache {
-    uint16_t *history;  // [3,C], oldest first
-    float *state;       // [heads,value,key]
+    uint16_t *history;  // [3,local channels], oldest first, Q|K|V within each row
+    float *state;       // [local heads,value,key]
   };
   struct Scratch {
     float *m, *z, *a, *b, *u, *gb, *raw, *out;
@@ -26,6 +26,7 @@ struct GDP {
 
   // Input, gated and output have capacity rounded up to eight rows. counts holds the number
   // of valid rows in each tile. The prompt plan and counts must live through command completion.
+  // On two cards, pass null output and sum the two FP32 s.out rows before rounding.
   void record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
               const uint16_t *input, Cache cache, Scratch s, uint16_t *output) const;
 };

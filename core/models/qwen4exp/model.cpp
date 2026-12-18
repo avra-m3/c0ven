@@ -19,6 +19,7 @@
 #include <sys/stat.h>
 #include <thread>
 
+#include "api/candidates.h"
 #include "ggml.h"
 #include "load/routing.h"
 #include "load/runs.h"
@@ -2058,10 +2059,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
       for (uint32_t i = 0; i < top_n_[c * STEP_MAX_ROWS + r - h0]; i++)
         o.push_back({(int32_t)top_idx_[base + i], top_val_[base + i]});
     }
-    std::sort(o.begin(), o.end(), [](const Candidate &a, const Candidate &b) {
-      return a.logit != b.logit ? a.logit > b.logit : a.token < b.token;
-    });
-    if (o.size() > opt_.candidates) o.resize(opt_.candidates);
+    merge_candidates(o, opt_.candidates);
   }
   return out;
 }

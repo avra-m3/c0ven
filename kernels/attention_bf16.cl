@@ -15,6 +15,12 @@
 #include "attention_prompt.h"
 #undef ATT_FP32_PV
 #include "attention_decode.h"
+// Decode keeps all queries of one KV head in local memory. Size it to the card's shard.
+#undef ATT_HEADS
+#define ATT_HEADS 8
+#define attn_split attn_split8
+#define attn_merge attn_merge8
+#include "attention_decode.h"
 
 __kernel void attn_causal(uint pos, __global uint *cells, __global uint *count) {
   uint r = get_group_id(0);
@@ -34,5 +40,6 @@ __kernel void attn_store(__global const ushort *k, __global const ushort *v,
 
 __kernel void attn_transpose(__global const ushort *q, __global ushort *qt) {
   uint h = get_group_id(0), r = get_group_id(1), d = get_local_id(0);
-  qt[(r * ATT_D + d) * ATT_SLOTS + h] = q[(r * ATT_HEADS + h) * ATT_D + d];
+  uint heads = get_num_groups(0);
+  qt[(r * ATT_D + d) * heads + h] = q[(r * heads + h) * ATT_D + d];
 }

@@ -25,9 +25,17 @@ struct FFN {
   void record(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
               const uint16_t *input, Scratch scratch, uint16_t *output) const;
 
+  // Split intermediate width. Keep W2 in FP32 [rows,E] until the peer sum.
+  void record_partial(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
+                      const uint16_t *input, Scratch scratch, float *partial) const;
+
   // One activated tile, n = *count in [1,8]. W2 is BF16 [E,width]; output is BF16 [n,E].
   void record_w2(ze::List &list, const uint8_t *w2, uint32_t width, uint32_t n, const uint32_t *count,
                  Scratch scratch, uint16_t *output) const;
+
+ private:
+  void tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
+             const uint16_t *input, Scratch scratch, uint16_t *output, float *partial) const;
 };
 
 }  // namespace engine::nemochonk
