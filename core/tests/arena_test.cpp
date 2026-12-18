@@ -34,6 +34,28 @@ struct Totals {
   bool operator==(const Totals &) const = default;
 };
 
+void piece_budget() {
+  check(Arena::piece_budget(gib, huge, 512) == gib, "extra piece for exact fit");
+  check(Arena::piece_budget(gib, huge, 513) == 2 * gib, "missing partial piece");
+  // Three slots fit per piece. Seven slots total less than two pieces but need three.
+  const uint64_t need = huge / 4 + 256;
+  Arena arena(huge, Policy::ordinary);
+  for (unsigned count = 0; count <= 7; ++count) {
+    if (count) arena.allocate(need);
+    const auto budget = Arena::piece_budget(huge, need, count);
+    const auto mapped = arena.pieces().size() * huge;
+    if (budget != mapped)
+      throw std::runtime_error(std::to_string(count) + " slots: budget " + std::to_string(budget) +
+                               ", mapped " + std::to_string(mapped));
+  }
+  try {
+    Arena::piece_budget(gib, gib, UINT64_MAX);
+  } catch (const std::overflow_error &) {
+    return;
+  }
+  throw std::runtime_error("piece budget wrapped");
+}
+
 // A later swap can need another piece after prompt copies have bound the first.
 void growth() {
   Arena arena(huge, Policy::ordinary);
@@ -93,6 +115,7 @@ int main(int argc, char **argv) try {
     probe("1 GiB HugeTLB", Policy::thp, gib, 1, gib);
   } else {
     check(argc == 1, "usage: arena_test [--hugetlb-1g]");
+    piece_budget();
     growth();
     probe("direct THP", Policy::request_thp, huge, 1);
     probe("ordinary rollover", Policy::ordinary, huge, 2);

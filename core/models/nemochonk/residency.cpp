@@ -31,7 +31,7 @@ uint64_t host_budget(const ze::Runtime &rt, const std::vector<LayerPlan> &plan) 
   if (rt.ncards() != 1) throw std::invalid_argument("Nano residency requires exactly one visible card");
   if (plan.size() != layers) throw std::invalid_argument("expected 28 Nano MoE layers");
   std::set<uint32_t> seen;
-  uint64_t bytes = 0;
+  uint64_t count = 0;
   for (const auto &p : plan) {
     if (!seen.insert(p.layer).second || uint64_t(p.gpu) + p.host + p.disk != per_layer)
       throw std::invalid_argument("duplicate layer or wrong expert count at layer " + std::to_string(p.layer));
@@ -41,9 +41,9 @@ uint64_t host_budget(const ze::Runtime &rt, const std::vector<LayerPlan> &plan) 
       if (p.order.size() != per_layer || !ids.all())
         throw std::invalid_argument("invalid expert permutation at layer " + std::to_string(p.layer));
     }
-    bytes += p.host * packed;
+    count += p.host;
   }
-  return bytes;
+  return cpu::Arena::piece_budget(gib, packed, count);
 }
 
 void check_span(const Weights &w, const DiskSpan &s, uint64_t bytes, const std::string &name) {
