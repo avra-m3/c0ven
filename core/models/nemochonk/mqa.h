@@ -13,6 +13,8 @@ struct MQA {
   ze::Library &lib;
   const Residency &weights;
   uint32_t card;
+  static bool default_fp32_prompt();
+  bool fp32_prompt = default_fp32_prompt();
 
   struct Cache {
     uint16_t *key, *value;  // one BF16 head per physical cell
@@ -25,7 +27,7 @@ struct MQA {
   struct Scratch {
     float *projection, *part;
     uint16_t *query, *key, *value, *qt, *context;
-    float *prompt_context;  // [rows,Q], rounded only after Wo
+    float *prompt_context = nullptr;  // [rows,Q] only for fp32_prompt, rounded only after Wo
   };
   struct IndexScratch {
     uint16_t *norm, *query, *key, *weights;  // padded rows of 3072, 512, 128 and 4
@@ -38,6 +40,9 @@ struct MQA {
               float *projection) const;
 
   void causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected) const;
+  // Prompt attention alone, from transposed queries and populated pages to context or prompt_context.
+  void record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt, Cache cache,
+                     Selection selected, Scratch scratch) const;
   // A prompt run or one decode row. Plans describe a single slot, starting at row zero.
   // counts gives valid rows per XMX tile. Pad input and context to the next eight rows.
   void record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,

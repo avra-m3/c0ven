@@ -1,10 +1,8 @@
 // Replay each saved FFN input in schedule order, then step order.
 #include <algorithm>
-#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
-#include <string_view>
 
 #include "load/safetensors.h"
 #include "models/nemochonk/ffn.h"
@@ -27,8 +25,7 @@ int main(int argc, char **argv) try {
   ze::Runtime rt;
   ze::Library lib(rt);
   Residency trunk(rt, weights, plan);
-  const char *mode = std::getenv("NANO_FFN_BF16");
-  FFN ffn{lib, trunk, 0, mode && std::string_view(mode) == "1"};
+  FFN ffn{lib, trunk, 0};
   ze::List list(rt, 0, ze::List::immediate);
   constexpr uint32_t capacity = 32, E = FFN::E, tile = 8 * FFN::dense;
   auto *input = static_cast<uint16_t *>(rt.alloc_device(0, capacity * E * 2));

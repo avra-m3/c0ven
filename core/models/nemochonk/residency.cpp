@@ -1,6 +1,7 @@
 #include "models/nemochonk/residency.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -34,6 +35,12 @@ uint64_t host_budget(const ze::Runtime &rt, const std::vector<LayerPlan> &plan) 
   for (const auto &p : plan) {
     if (!seen.insert(p.layer).second || uint64_t(p.gpu) + p.host + p.disk != per_layer)
       throw std::invalid_argument("duplicate layer or wrong expert count at layer " + std::to_string(p.layer));
+    if (!p.order.empty()) {
+      std::bitset<per_layer> ids;
+      for (auto id : p.order) ids.set(id);
+      if (p.order.size() != per_layer || !ids.all())
+        throw std::invalid_argument("invalid expert permutation at layer " + std::to_string(p.layer));
+    }
     bytes += p.host * packed;
   }
   return bytes;
@@ -121,9 +128,11 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
       reader_(w.paths), backing_(reader_, slots, slot_bytes) {
   experts.reserve(layers * per_layer);
   for (const auto &p : plan) {
-    for (uint32_t id = 0; id < per_layer; ++id) {
-      const auto tier = id < p.gpu ? Tier::gpu : id < p.gpu + p.host ? Tier::host : Tier::disk;
+    for (uint32_t slot = 0; slot < per_layer; ++slot) {
+      const auto id = p.order.empty() ? slot : p.order[slot];
+      const auto tier = slot < p.gpu ? Tier::gpu : slot < p.gpu + p.host ? Tier::host : Tier::disk;
       experts.push_back({p.layer, id, tier, nullptr, expert_spans(w, p.layer, id)});
+      if (tier == Tier::gpu) experts.back().slot = slot;
     }
   }
 
@@ -220,7 +229,7 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
         continue;
       }
       if (e.tier == Tier::gpu) {
-        e.data = cache + e.id * packed;
+        e.data = cache + e.slot * packed;
         gpu += packed;
       } else {
         e.data = arena_.allocate(packed);
@@ -236,6 +245,9 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
         range = range.subspan(n);
       }
     }
+    // Batched copies need contiguous cache slots. Routing indexes the finished layer by ID.
+    if (!p.order.empty())
+      std::sort(layer.begin(), layer.end(), [](const auto &a, const auto &b) { return a.id < b.id; });
   }
   stage.reset();
   uint64_t used = 0;

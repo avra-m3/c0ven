@@ -11,7 +11,8 @@ struct FFN {
   ze::Library &lib;
   const Residency &weights;
   uint32_t card;
-  bool bf16_hidden = false;
+  static bool default_bf16_hidden();
+  bool bf16_hidden = default_bf16_hidden();
 
   struct Scratch {
     float *hidden;  // eight rows of the intermediate width

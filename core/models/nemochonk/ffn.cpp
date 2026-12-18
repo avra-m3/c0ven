@@ -1,9 +1,16 @@
 #include "models/nemochonk/ffn.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 
 namespace engine::nemochonk {
+
+bool FFN::default_bf16_hidden() {
+  const char *mode = std::getenv("NANO_FFN_FP32");
+  return !mode || std::string_view(mode) != "1";
+}
 
 void FFN::record(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
                  const uint16_t *input, Scratch s, uint16_t *output) const {

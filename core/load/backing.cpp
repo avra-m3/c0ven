@@ -28,7 +28,7 @@ std::span<const uint8_t> DiskBacking::Lease::part(size_t index) const {
   return slot_->parts.at(index);
 }
 
-DiskBacking::Lease DiskBacking::acquire(std::span<const DiskSpan> spans) {
+DiskBacking::Lease DiskBacking::reserve(std::span<const DiskSpan> spans) {
   // Even one byte occupies a whole aligned block. This also bounds the part table.
   if (spans.empty() || spans.size() > slot_bytes_ / DirectReader::kAlign)
     throw std::runtime_error("invalid disk span count");
@@ -46,26 +46,51 @@ DiskBacking::Lease DiskBacking::acquire(std::span<const DiskSpan> spans) {
     // A separate owner per acquisition releases the slot even if allocation or a read throws.
     Lease lease;
     lease.slot_ = std::shared_ptr<Slot>(slot.get(), [slot](Slot *) { slot->busy.clear(); });
-    slot->parts.clear();
-    slot->parts.reserve(spans.size());
-    auto *dst = slot->data.get();
-    for (const auto &s : spans) {
-      const auto *p = reader_.read_one(s.shard, s.offset, s.bytes, dst);
-      slot->parts.emplace_back(p, s.bytes);
-      dst += DirectReader::span(s.offset, s.bytes);
-    }
+    slot->parts.resize(spans.size());
     return lease;
   }
   throw std::runtime_error("no free disk staging slot");
+}
+
+DiskBacking::Lease DiskBacking::acquire(std::span<const DiskSpan> spans) {
+  auto lease = reserve(spans);
+  auto *dst = lease.slot_->data.get();
+  for (size_t i = 0; i < spans.size(); ++i) {
+    const auto &s = spans[i];
+    lease.slot_->parts[i] = {reader_.read_one(s.shard, s.offset, s.bytes, dst), s.bytes};
+    dst += DirectReader::span(s.offset, s.bytes);
+  }
+  return lease;
 }
 
 std::future<DiskBacking::Batch> DiskBacking::prefetch(std::vector<std::vector<DiskSpan>> requests) {
   if (requests.empty() || requests.size() > slots_.size()) throw std::invalid_argument("invalid disk batch size");
   using Clock = std::chrono::steady_clock;
   return std::async(std::launch::async, [this, batch = std::move(requests), start = Clock::now()] {
-    std::vector<Lease> leases(batch.size());
-    reader_.pool().run(batch.size(), [&](size_t i) { leases[i] = acquire(batch[i]); });
-    return Batch{std::move(leases), std::chrono::duration<double>(Clock::now() - start).count()};
+    // A decode often needs only one expert. Let its disjoint planes use the pool
+    // concurrently. Slot ownership and part storage stay fixed until all reads join.
+    struct Read {
+      DiskSpan span;
+      uint8_t *dst;
+      std::span<const uint8_t> *part;
+    };
+    std::vector<Lease> leases;
+    std::vector<Read> reads;
+    for (const auto &request : batch) {
+      auto &slot = *leases.emplace_back(reserve(request)).slot_;
+      auto *dst = slot.data.get();
+      for (size_t i = 0; i < request.size(); ++i) {
+        const auto &s = request[i];
+        reads.push_back({s, dst, &slot.parts[i]});
+        dst += DirectReader::span(s.offset, s.bytes);
+      }
+    }
+    reader_.pool().run(reads.size(), [&](size_t i) {
+      const auto &[s, dst, part] = reads[i];
+      *part = {reader_.read_one(s.shard, s.offset, s.bytes, dst), s.bytes};
+    });
+    const auto end = Clock::now();
+    return Batch{std::move(leases), std::chrono::duration<double>(end - start).count(), start, end};
   });
 }
 
