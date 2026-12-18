@@ -4,18 +4,14 @@
 #include <array>
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <immintrin.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 #include <string>
-#include <sys/mman.h>
 #include <sys/stat.h>
 #include <thread>
 
@@ -270,7 +266,7 @@ void Model::load_cards(bool first) {
                first ? ", the arena with them" : "");
   reader_.reset();
   if (first && opt_.anon_arena) {
-    settle_arena();
+    anon_arena_.settle();
     info_.host_read_bytes_per_s = measure_host_read();
   }
   for (auto &card : cards_) {
@@ -387,85 +383,20 @@ void Model::wake() {
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// The host's free memory in blocks of 2 MiB or more, from /proc/buddyinfo: a line per zone, then the free blocks of
-// each order. All the memory there could be if the file cannot be read.
-static uint64_t free_huge_blocks() {
-  std::ifstream f("/proc/buddyinfo");
-  if (!f) return UINT64_MAX;
-  uint64_t bytes = 0;
-  const int huge_order = 9;
-  for (std::string line; std::getline(f, line);) {
-    std::istringstream words(line);
-    std::string node, id, zone, name;
-    words >> node >> id >> zone >> name;
-    uint64_t count;
-    for (int order = 0; words >> count; order++)
-      if (order >= huge_order) bytes += count * (4096ull << order);
-  }
-  return bytes;
-}
-
 // need bytes of the arena, in pieces of 1 GiB, as small pieces are slower to allocate and to read
 // (docs/measurements/MEASUREMENTS.md#2026-10-13-design-inputs). With Options::anon_arena (the default, ADR-0035) a piece is the
 // process's own memory, 2 MiB aligned for huge pages, which the driver cannot take from the CPU; without it, the
 // driver's host memory (DESIGN.md, section 6).
 uint8_t *Model::arena_piece(uint64_t need) {
+  if (opt_.anon_arena) return anon_arena_.allocate(need);
   if (arena_left_ < need) {
-    if (opt_.anon_arena) {
-      const uint64_t huge = 2ull << 20, bytes = kArenaPiece + huge;
-      void *m = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-      if (m == MAP_FAILED) throw std::runtime_error("anon_arena: mmap of a piece failed");
-      // Locked as the load fills it: a page the kernel swaps out drops the cards' userptr bindings of it, and a copy
-      // that faults it back in under reclaim can fail and reset the copy engine. A memory lock too small for it
-      // (Docker's default) stops the load, unless ENGINE_UNLOCKED_ARENA is set (docs/DEVELOPING.md).
-      if (mlock2(m, bytes, MLOCK_ONFAULT) != 0) {
-        const int e = errno;
-        if (!std::getenv("ENGINE_UNLOCKED_ARENA")) {
-          munmap(m, bytes);
-          throw std::runtime_error(std::string("anon_arena: the arena cannot be locked in memory (mlock2: ") +
-                                   std::strerror(e) +
-                                   "); run the container with --ulimit memlock=-1:-1, or set ENGINE_UNLOCKED_ARENA=1 "
-                                   "to load it unlocked");
-        }
-        if (!arena_lock_errno_) arena_lock_errno_ = e;
-      }
-      arena_at_ = reinterpret_cast<uint8_t *>((reinterpret_cast<uintptr_t>(m) + huge - 1) & ~(huge - 1));
-      // The pieces that may take huge pages: settled at the first piece, before any is filled.
-      if (anon_pieces_.empty()) {
-        const uint64_t blocks = free_huge_blocks();
-        huge_pieces_ = blocks > kKeepFreeHuge ? (blocks - kKeepFreeHuge) / kArenaPiece : 0;
-      }
-      const bool in_huge = anon_pieces_.size() < huge_pieces_;
-      anon_pieces_.push_back({m, bytes, arena_at_, 0, in_huge});
-      madvise(arena_at_, kArenaPiece, in_huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
-    } else {
-      arena_at_ = static_cast<uint8_t *>(rt_->alloc_host(kArenaPiece));
-    }
+    arena_at_ = static_cast<uint8_t *>(rt_->alloc_host(kArenaPiece));
     arena_left_ = kArenaPiece;
   }
   uint8_t *p = arena_at_;
   arena_at_ += need;
   arena_left_ -= need;
-  if (opt_.anon_arena && !anon_pieces_.empty()) anon_pieces_.back().used = kArenaPiece - arena_left_;
   return p;
-}
-
-// Each huge piece's filled part in huge pages before any list binds it (record_prompt_copy). Compaction moves small
-// pages, locked ones too while vm.compact_unevictable_allowed is 1, but not huge ones, and khugepaged would collapse
-// the small ones later, under the bindings. Best effort: a range the kernel cannot collapse now stays in small pages.
-void Model::settle_arena() {
-  const uint64_t huge = 2ull << 20;
-  const auto t0 = std::chrono::steady_clock::now();
-  uint64_t ranges = 0, collapsed = 0;
-  for (const AnonPiece &a : anon_pieces_)
-    for (uint64_t o = 0; o + huge <= a.used; o += huge, ranges++)
-      if (a.in_huge && madvise(a.at + o, huge, MADV_COLLAPSE) == 0) collapsed++;
-  const std::string lock = arena_lock_errno_ ? std::string("not locked (mlock2: ") + std::strerror(arena_lock_errno_) +
-                                                   "), so the kernel may swap it out"
-                                             : "locked in memory";
-  std::fprintf(stderr, "engine: the arena: %llu of %llu 2 MiB ranges in huge pages, in %.2f s; %s\n",
-               (unsigned long long)collapsed, (unsigned long long)ranges,
-               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), lock.c_str());
 }
 
 // The loader's thread count: probed on the largest shard, and kept in ENGINE_CACHE_DIR beside the draft layer's
@@ -536,7 +467,7 @@ double Model::measure_copy(uint32_t card) {
 double Model::measure_host_read() {
   constexpr uint64_t kTask = 4ull << 20, kMost = 4ull << 30;
   std::vector<const uint64_t *> tasks;
-  for (const AnonPiece &a : anon_pieces_)
+  for (const auto &a : anon_arena_.pieces())
     for (uint64_t o = 0; o + kTask <= a.used && tasks.size() * kTask < kMost; o += kTask)
       tasks.push_back(reinterpret_cast<const uint64_t *>(a.at + o));
   if (tasks.empty()) return 0;
@@ -559,7 +490,6 @@ Model::~Model() {
   if (swap_bg_.joinable()) swap_bg_.join();
   if (move_bg_.joinable()) move_bg_.join();
   if (remap_bg_.joinable()) remap_bg_.join();
-  for (const AnonPiece &a : anon_pieces_) munmap(a.map, a.map_bytes);
 }
 
 const GgufTensor &Model::src(const std::string &name) {

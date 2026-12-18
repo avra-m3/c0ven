@@ -4,6 +4,7 @@ add_library(engine_core STATIC
   api/lookup.cpp
   api/swap_cadence.cpp
   api/sampling.cpp
+  cpu/arena.cpp
   cpu/experts.cpp
   cpu/features.cpp
   cpu/multirow.cpp
