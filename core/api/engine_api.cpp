@@ -275,6 +275,12 @@ struct engine_ctx {
     return n;
   }
 
+  static bool stops(const engine_settings &settings, int32_t token) {
+    for (uint32_t i = 0; i < settings.n_stop && i < ENGINE_MAX_STOP; i++)
+      if (settings.stop[i] == token) return true;
+    return false;
+  }
+
   // Emits tok, the slot's token for position pos, and ends the request if it must. Returns whether it ended. Under
   // mu.
   bool emit_token(uint32_t s, int32_t tok, uint32_t pos) {
@@ -282,8 +288,7 @@ struct engine_ctx {
     sl.next = tok;
     sl.generated++;
     emit({ENGINE_EVENT_TOKEN, s, tok, pos});
-    bool stop_tok = false;
-    for (uint32_t i = 0; i < sl.settings.n_stop && i < ENGINE_MAX_STOP; i++) stop_tok |= sl.settings.stop[i] == tok;
+    const bool stop_tok = stops(sl.settings, tok);
     if (stop_tok || sl.generated >= sl.settings.max_tokens) {
       sl.done = true;
       emit({ENGINE_EVENT_DONE, s, tok, stop_tok ? (uint32_t)ENGINE_DONE_STOP : (uint32_t)ENGINE_DONE_LENGTH});
@@ -323,6 +328,12 @@ struct engine_ctx {
     return h;
   }
 
+  // The next proposal writes a shifted cell before the target gets a chance to clip its window.
+  // Only the engine thread changes an admitted slot's mapping between passes.
+  bool feedback_fits(uint32_t slot, uint32_t pos, size_t made) const {
+    return pos + made + 1 < info.max_ctx && pos + made - 2 < mapped_cells(slot);
+  }
+
   // The slot's drafts, up to draft_max, from a catch-up's last row's candidates (row src of its pass); pos is the
   // first draft's position and hist the tokens before it (draft_history). A draft is the request's sampler's pick with
   // its position's uniform, so the main model accepts it when it samples the same; drafting stops below draft_min_p.
@@ -333,7 +344,7 @@ struct engine_ctx {
     std::pair<int32_t, double> pick = sample_p(first, st, pos, hist);
     if (first.empty() || pick.second < draft_min_p) return d;
     d.push_back(pick.first);
-    while (d.size() < draft_max && pos + d.size() + 1 < info.max_ctx) {
+    while (d.size() < draft_max && feedback_fits(s, pos, d.size())) {
       auto c = model->mtp_draft(s, pos + (uint32_t)d.size() - 2, d.back(), src);
       src = 0;
       if (penalised(st)) hist.push_back(d.back());
@@ -369,7 +380,7 @@ struct engine_ctx {
       if (pick.second < draft_min_p) continue;
       d[i].push_back(pick.first);
       src[i] = sd.src;
-      if (d[i].size() < sd.most && sd.pos + 2 < info.max_ctx) live.push_back((uint32_t)i);
+      if (d[i].size() < sd.most && feedback_fits(sd.slot, sd.pos, d[i].size())) live.push_back((uint32_t)i);
     }
     while (!live.empty()) {
       std::vector<StepIn> rows;
@@ -388,7 +399,7 @@ struct engine_ctx {
         std::pair<int32_t, double> pick = sample_p(c[k], sd.settings, sd.pos + (uint32_t)d[i].size(), sd.hist);
         if (pick.second < draft_min_p) continue;
         d[i].push_back(pick.first);
-        if (d[i].size() < sd.most && sd.pos + d[i].size() + 1 < info.max_ctx) still.push_back(i);
+        if (d[i].size() < sd.most && feedback_fits(sd.slot, sd.pos, d[i].size())) still.push_back(i);
       }
       live = std::move(still);
     }
@@ -821,6 +832,7 @@ struct engine_ctx {
     uint64_t t0 = now_ns();
     auto out = model->step(rows.data(), (uint32_t)rows.size());
     std::vector<StepIn> mr;  // the draft layer's catch-up: each row with the token after it
+    std::vector<uint32_t> source;
     {
       std::lock_guard<std::mutex> lk(mu);
       const uint64_t t1 = now_ns();
@@ -838,6 +850,7 @@ struct engine_ctx {
         uint32_t s = who[i];
         Slot &sl = slots[s];
         if (!sl.used) continue;
+        source.push_back((uint32_t)i);  // a cancelled peer can leave a gap in the capture
         sl.tokens.push_back(rows[i].token);
         sl.fed = rows[i].pos + 1;
         if (sl.fed < sl.prompt.size()) {
@@ -883,7 +896,7 @@ struct engine_ctx {
         if (sl.used && !sl.done && (mr.size() == 1 ? sl.fed >= sl.prompt.size() : !read)) keep.push_back(i);
       }
     }
-    auto dc = model->mtp_catchup(mr.data(), (uint32_t)mr.size(), keep);
+    auto dc = model->mtp_catchup(mr.data(), (uint32_t)mr.size(), keep, source.data());
     if (mr.size() != 1) {
       std::vector<DraftSeed> seeds;
       {
@@ -918,16 +931,21 @@ struct engine_ctx {
     if (slots[s].used && !slots[s].done) slots[s].drafts = d;
   }
 
+  // Leave room for the correction or bonus. A matching stop is itself the last pick, never another input.
+  uint32_t window_limit(uint32_t s, uint32_t p) const {
+    const Slot &sl = slots[s];
+    return std::min({info.max_ctx - p, mapped_cells(s) - p, sl.settings.max_tokens - sl.generated}) - 1;
+  }
+
   // A draft round for one slot (docs/spec/STRATA_DECODE.md, sections 1-3): row 0 (the token sampled last) and the
   // drafts verified in one window; the drafts accepted while each equals the token sampled after the row before it,
   // and the next token after them; the accepted rows committed; the draft layer catches up and drafts again.
   void round(uint32_t plan, StepIn row0, const std::vector<int32_t> &drafts) {
     const uint32_t s = row0.slot, p = row0.pos;
-    uint32_t k = (uint32_t)std::min<size_t>(drafts.size(), info.max_ctx - 1 - p);
-    k = std::min<uint32_t>(k, STEP_MAX_ROWS - 1);
+    uint32_t k = (uint32_t)std::min<size_t>(drafts.size(), STEP_MAX_ROWS - 1);
     {
       std::lock_guard<std::mutex> lk(mu);
-      k = std::min(k, mapped_cells(s) - 1 - p);  // the window's rows only where the slot has pages (decode checked p)
+      k = std::min(k, window_limit(s, p));
     }
     std::vector<StepIn> rows{row0};
     for (uint32_t j = 0; j < k; j++) rows.push_back(row_after(rows.back(), drafts[j]));
@@ -946,7 +964,7 @@ struct engine_ctx {
     for (; a <= k; a++) {
       if (pen) hist.push_back(rows[a].token);
       picks.push_back(sample_p(out[a], settings, p + a + 1, hist).first);
-      if (a == k || drafts[a] != picks[a]) break;
+      if (a == k || drafts[a] != picks[a] || stops(settings, picks[a])) break;
     }
     model->commit(s, p, a + 1);
     bool done;
@@ -999,8 +1017,7 @@ struct engine_ctx {
       std::lock_guard<std::mutex> lk(mu);
       for (uint32_t i = 0; i < ns; i++) {
         const uint32_t s = row0[i].slot, p = row0[i].pos;
-        uint32_t ki = (uint32_t)std::min<size_t>(drafts[i].size(), info.max_ctx - 1 - p);
-        ki = std::min(ki, mapped_cells(s) - 1 - p);
+        uint32_t ki = (uint32_t)std::min<size_t>(drafts[i].size(), window_limit(s, p));
         ki = std::min<uint32_t>(ki, STEP_MAX_ROWS - (uint32_t)rows.size() - (ns - i));
         start[i] = (uint32_t)rows.size();
         k[i] = ki;
@@ -1030,7 +1047,7 @@ struct engine_ctx {
       for (; a <= k[i]; a++) {
         if (pen) hist[i].push_back(rows[start[i] + a].token);
         picks[i].push_back(sample_p(out[start[i] + a], settings[i], p + a + 1, hist[i]).first);
-        if (a == k[i] || drafts[i][a] != picks[i][a]) break;
+        if (a == k[i] || drafts[i][a] != picks[i][a] || stops(settings[i], picks[i][a])) break;
       }
       acc[i] = a;
       runs.push_back({a + 1, p, row0[i].slot, start[i]});
