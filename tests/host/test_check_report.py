@@ -97,7 +97,13 @@ def test_replay(tmp_path: Path):
     assert "fresh ABBA" in report["next_comparisons"][0]
     summary = (outputs[0] / "summary.md").read_text()
     assert summary.index("## All legs") < summary.index("## Matching subsets")
-    assert "total 2.000 → 5.000 (+150.00%)" in summary
+    assert summary.index("## Legacy verdicts") < summary.index("## Findings") < summary.index("## Coverage gaps")
+    findings = summary.split("## Findings")[1].split("## Coverage gaps")[0]
+    assert "decode -58.33%; all 2 B below all 2 A" in findings
+    assert "total +150.00%; all 2 B above all 2 A" in findings
+    assert "TTFT" not in findings
+    assert "Coverage gaps: 0" in findings
+    assert "total 2.000 [2.000, 2.000] → 5.000 [4.000, 6.000] (+150.00%)" in summary
     assert "1 shared full signatures, 1 shared request hashes" in summary
 
 
@@ -144,6 +150,38 @@ def test_missing_and_partial_evidence(tmp_path: Path):
     assert "stray/results.jsonl:4: invalid JSON" in text
     assert "stray/results.jsonl:1: missing arm" in text
     assert "coverage incomplete" in text
+    assert "Coverage gaps: 4" in text
+
+
+def test_comparisons_first_across_roots(tmp_path: Path):
+    screen, rounds, out = tmp_path / "screen", tmp_path / "rounds", tmp_path / "out"
+    _run(screen, "B", 3)
+    _run(screen / "stray", "B", 2)
+    _block(rounds)
+    for i, (arm, seconds) in enumerate(zip("ABBA", (2, 2, 6, 2), strict=True), 1):
+        _run(rounds, arm, seconds, run=i)
+    main([str(screen), "--also", str(rounds), "--out", str(out)])
+    text = (out / "summary.md").read_text()
+    assert "#2 check rounds test/sample: total +100.00%; ranges overlap" in text
+    for section in ("All legs", "Draft acceptance by source"):
+        lines = text.split(f"## {section}")[1].split("## ")[0]
+        assert lines.index("#2 paired") < lines.index("#2 check rounds") < lines.index("#1 candidate")
+        assert lines.index("#2 check rounds") < lines.index("#1 diagnostic")
+
+
+@pytest.mark.parametrize("also", [False, True])
+def test_reject_directory_without_evidence(tmp_path: Path, capsys: pytest.CaptureFixture[str], *, also: bool):
+    empty, valid, out = tmp_path / "empty", tmp_path / "check", tmp_path / "out"
+    empty.mkdir()
+    _run(valid, "B", 3)
+    if also:
+        (empty / "README.md").write_text("unrelated")
+    args = [str(valid), "--also"] if also else []
+    with pytest.raises(SystemExit) as exc:
+        main([*args, str(empty), "--out", str(out)])
+    assert exc.value.code == 2
+    assert f"no recognized check evidence in {empty}" in capsys.readouterr().err
+    assert not out.exists()
 
 
 def test_unmatched_slow_leg_stays_in_all_legs(tmp_path: Path):

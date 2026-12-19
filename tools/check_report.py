@@ -13,9 +13,19 @@ from typing import cast
 from tools.check_coverage import Coverage, read_coverage, read_summary
 from tools.check_devices import read_devices
 from tools.check_evidence import Record, Source, read_evidence
-from tools.check_metrics import Comparison, Group, Metrics, Output, Range, request_comparisons, summarize
+from tools.check_metrics import Comparison, Group, Metrics, Output, Population, Range, request_comparisons, summarize
 
 type Inventory = dict[str, list[str]]
+_METRICS = (("decode", "decode"), ("first_token", "TTFT"), ("seconds", "total"))
+_ORDER = ("paired", "check rounds", "candidate", "historical", "diagnostic")
+
+
+@dataclass
+class _Details:
+    population: Population
+    performance: list[str] = field(default_factory=list)
+    matches: list[str] = field(default_factory=list)
+    acceptance: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -24,37 +34,40 @@ class _Summary:
     verdicts: list[str] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
     suites: list[str] = field(default_factory=list)
-    performance: list[str] = field(default_factory=list)
-    matches: list[str] = field(default_factory=list)
-    acceptance: list[str] = field(default_factory=list)
+    details: list[_Details] = field(default_factory=list)
+    findings: list[str] = field(default_factory=list)
     diagnostics: list[str] = field(default_factory=list)
     questions: list[str] = field(default_factory=list)
     next_steps: list[str] = field(default_factory=list)
 
     def markdown(self) -> str:
         lines = ["# Archived offline replay", "", "Private evidence. No new statistical or merge verdict."]
+        ordered = sorted(self.details, key=lambda item: _ORDER.index(item.population))
+        performance = [line for item in ordered for line in item.performance]
+        matches = [line for item in ordered for line in item.matches]
         for title, items in (
             ("What was read", self.inputs),
             ("Legacy verdicts", self.verdicts),
+            ("Findings", [*self.findings, f"Coverage gaps: {len(self.gaps)} entries across the supplied checks."]),
             ("Coverage gaps", self.gaps),
             ("CTest suites", self.suites),
-            ("All legs", self.performance),
-            ("Matching subsets", self.matches),
-            ("Draft acceptance by source", self.acceptance),
+            ("All legs", performance),
+            ("Matching subsets", matches),
+            ("Draft acceptance by source", [line for item in ordered for line in item.acceptance]),
             ("Diagnostics and notes", self.diagnostics),
             ("Unresolved questions", self.questions),
             ("Next comparisons", self.next_steps),
         ):
             lines.extend(("", f"## {title}", ""))
-            if items is self.performance:
+            if items is performance:
                 lines.extend(
                     (
-                        "Medians A → B (change from A). Lower is better for TTFT and max request duration (seconds); "
+                        "Median [min, max] A → B (change from A). Lower is better for TTFT and max duration (seconds); "
                         "higher is better for decode (tok/s). Duration is not makespan.",
                         "",
                     )
                 )
-            if items is self.matches:
+            if items is matches:
                 lines.extend(
                     ("Mode, request ID and 16-digit streamed output hash (includes tool data), not tokens.", "")
                 )
@@ -85,19 +98,27 @@ def _coverage(summary: _Summary, label: str, coverage: Coverage) -> None:
         summary.questions.append(f"{label}: coverage incomplete. Which gaps affect the comparison?")
 
 
-def _value(value: float | None) -> str:
-    return "—" if value is None else f"{value:.3f}"
+def _value(value: Range) -> str:
+    if value.median is None or value.minimum is None or value.maximum is None:
+        return "—"
+    return f"{value.median:.3f} [{value.minimum:.3f}, {value.maximum:.3f}]"
+
+
+def _separation(a: Range, b: Range) -> str:
+    if a.minimum is not None and b.maximum is not None and b.maximum < a.minimum:
+        return f"all {b.count} B below all {a.count} A"
+    if b.minimum is not None and a.maximum is not None and b.minimum > a.maximum:
+        return f"all {b.count} B above all {a.count} A"
+    return "ranges overlap"
 
 
 def _timing(comparison: Comparison) -> str:
     counts = ", ".join(f"{len(data.legs)} {arm or '?'}" for arm, data in comparison.arms.items())
     cells: list[str] = []
-    for key, name in (("decode", "decode"), ("first_token", "TTFT"), ("seconds", "total")):
+    for key, name in _METRICS:
         delta = comparison.deltas[key]
         change = f"{delta.percent:+.2f}%" if delta.percent is not None else "not compared"
-        values = [
-            _value(getattr(data, key).median) if (data := comparison.arms.get(arm)) else "—" for arm in ("A", "B")
-        ]
+        values = [_value(getattr(data, key)) if (data := comparison.arms.get(arm)) else "—" for arm in ("A", "B")]
         cells.append(f"{name} {' → '.join(values)} ({change})")
     reasons = dict.fromkeys(d.reason for d in comparison.deltas.values() if d.reason)
     return "; ".join([counts, *cells, *reasons])
@@ -109,33 +130,39 @@ def _rate(rate: Range) -> str:
     return f"{rate.minimum:.1%} to {rate.maximum:.1%} (n={rate.count})"
 
 
-def _describe(summary: _Summary, label: str, group: Group, metrics: Metrics) -> None:
+def _describe(summary: _Summary, label: str, group: Group, metrics: Metrics) -> _Details:
+    details = _Details(group.population)
     name = f"{label} {group.population} {group.config}/{group.scenario}"
     if group.investigation and group.investigation != Path():
         name += f" [{group.investigation}]"
     all_legs = metrics.all_legs
-    summary.performance.append(f"{name}: {_timing(all_legs)}")
+    details.performance.append(f"{name}: {_timing(all_legs)}")
     for arm, data in all_legs.arms.items():
         rates = ", ".join(f"{source} {_rate(rate)}" for source, rate in data.rates.items())
-        summary.acceptance.append(f"{name} {arm}: {rates or 'unavailable'}")
+        details.acceptance.append(f"{name} {arm}: {rates or 'unavailable'}")
     if {"A", "B"} <= all_legs.arms.keys():
-        summary.matches.append(
+        details.matches.append(
             f"{name}: {len(metrics.matching)} shared full signatures, {len(metrics.shared)} shared request hashes"
         )
         if not metrics.shared:
             summary.questions.append(f"{name}: no shared output across arms in the recorded hashes. Was work equal?")
         for signature, comparison in metrics.matching.items():
             hashes = ", ".join("/".join(key) for key in signature)
-            summary.matches.append(f"{name} full {hashes}: {_timing(comparison)}")
+            details.matches.append(f"{name} full {hashes}: {_timing(comparison)}")
         for key, comparison in metrics.shared.items():
-            summary.matches.append(f"{name} request {'/'.join(key)}: {_timing(comparison)}")
-    losses = [
-        key
-        for key, delta in all_legs.deltas.items()
-        if delta.percent is not None and (delta.percent < 0 if delta.better == "higher" else delta.percent > 0)
-    ]
+            details.matches.append(f"{name} request {'/'.join(key)}: {_timing(comparison)}")
+    losses: list[str] = []
+    for key, metric in _METRICS:
+        delta = all_legs.deltas[key]
+        if delta.percent is None or (delta.percent >= 0 if delta.better == "higher" else delta.percent <= 0):
+            continue
+        losses.append(metric)
+        a, b = (getattr(all_legs.arms[arm], key) for arm in ("A", "B"))
+        reason = f"; {delta.reason}" if delta.reason else ""
+        summary.findings.append(f"{name}: {metric} {delta.percent:+.2f}%; {_separation(a, b)}{reason}")
     if losses:
         summary.next_steps.append(f"{name}: fresh ABBA to check the observed loss in {', '.join(losses)}.")
+    return details
 
 
 def _comparison(comparison: Comparison, verdicts: dict[Path, str]) -> Record:
@@ -238,6 +265,8 @@ def _relative(root: Path, value: object) -> object:
 
 def _archive(root: Path, label: str, inventory: Inventory, summary: _Summary) -> Record:
     evidence = read_evidence(root)
+    if not any(source.files for source in evidence.sources):
+        raise ValueError(f"no recognized check evidence in {root}")
     check = evidence.sources[0]
     coverage = read_coverage(check, inventory)
     groups = Counter(s.leg.group for s in evidence.sources if s.leg)
@@ -276,13 +305,14 @@ def _archive(root: Path, label: str, inventory: Inventory, summary: _Summary) ->
     verdict = coverage.legacy_verdict or ""
     failure = re.search(r"Verdict: \*\*fail: run (\d+) \(([AB])", verdict)
     for group, metrics in summarize(evidence).items():
-        if failure and group.investigation == root:
-            arm = metrics.all_legs.arms.get(failure[2])
-            if arm and any(str(leg.run) == failure[1] for leg in arm.legs):
-                summary.performance.append(f"{label} {group.scenario} run {failure[1]}: {verdict}")
         if group.investigation and group.investigation.is_absolute():
             group = Group(group.population, group.config, group.scenario, group.investigation.relative_to(root))
-        _describe(summary, label, group, metrics)
+        details = _describe(summary, label, group, metrics)
+        if failure and group.investigation == Path():
+            arm = metrics.all_legs.arms.get(failure[2])
+            if arm and any(str(leg.run) == failure[1] for leg in arm.legs):
+                details.performance.append(f"{label} {group.scenario} run {failure[1]}: {verdict}")
+        summary.details.append(details)
         populations.append(_population(group, metrics, verdicts))
     return {
         "label": label,
