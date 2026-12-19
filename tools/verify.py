@@ -155,6 +155,14 @@ def _quick(name: str, messages: dict[str, check.Rec]) -> tuple[Stream, ...]:
     return tuple(_stream(pid, mode, body) for pid, body in requests)
 
 
+def quick_streams(reference: bytes) -> tuple[tuple[Stream, ...], ...]:
+    """Return ordered quick request identities from the runner's messages.jsonl bytes.
+    Invalid JSON or missing messages raise ValueError or KeyError.
+    """
+    messages: dict[str, check.Rec] = {(row := json.loads(line))["id"]: row for line in reference.splitlines() if line}
+    return tuple(_quick(name, messages) for name in check.QUICK)
+
+
 @dataclass(frozen=True)
 class Plan:
     """Offline inputs, ordered device request, served contract and uncalibrated budget in seconds.
@@ -223,7 +231,6 @@ def _assemble(inputs: check.Rec) -> Plan:
     budget = verify_budget.plan(_CASES, None, None, target=target, cap=cap)
     reference = (_ROOT / "reference/messages.jsonl").read_bytes()
     require(digest(reference) == inputs["messages"], "reference messages changed")
-    messages: dict[str, check.Rec] = {(row := json.loads(line))["id"]: row for line in reference.splitlines() if line}
 
     def command(tree: str) -> tuple[str, ...]:
         return tuple(check.server_command(Path(tree), Path(inputs["model"]), 8455, _SETUP.config, ()))
@@ -232,7 +239,7 @@ def _assemble(inputs: check.Rec) -> Plan:
         command(inputs["a"]),
         command(inputs["b"]),
         _stream("warm-up", "alone", check.warmup_body()),
-        tuple(_quick(name, messages) for name in check.QUICK),
+        quick_streams(reference),
     )
     return Plan(encode(inputs), selection, served, budget)
 

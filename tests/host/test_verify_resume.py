@@ -192,7 +192,7 @@ def test_run_block(tmp_path: Path, stop: str):
         assert not (first.directory / "events.jsonl").exists()
 
 
-def attempt_rows(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
+def attempt_rows(root: Path, attempt: int = 17, *, quick: Served | None = None) -> tuple[Path, list[Row]]:
     """Write synthetic server logs and return the event path and editable ABBA rows for block two."""
     directory = root / f"block-2-attempt-{attempt}"
     directory.mkdir(exist_ok=True)
@@ -227,20 +227,20 @@ def attempt_rows(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
                 )
             )
 
-        def send(name: str, label: str, mode: str, digest: str) -> None:
+        def send(name: str, stream: Stream) -> None:
             start = (len(rows) + 89) * 10**9
             emit(
                 "warm-up" if name == "warm-up" else "request",
                 name,
                 arm=arm,
                 config="deployed",
-                mode=mode,
-                id=label,
+                mode=stream.mode,
+                id=stream.name,
                 status=200,
                 error=None,
                 bad=[],
                 finish="stop",
-                input_sha256=digest * 64,
+                input_sha256=stream.input_sha256,
                 response_sha256=hashlib.sha256(b'[{"content":"ok"}]').hexdigest(),
                 deltas=[{"content": "ok"}],
                 send_ns=start,
@@ -264,13 +264,14 @@ def attempt_rows(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
                 after={"engine": engine, "core": {"steps": 3}},
             )
 
-        emit("start", "server", command=[arm.lower(), "--serve"], scenarios=["short", "mixed"], log=log)
-        send("warm-up", "warm-up", "alone", "a")
-        send("short", "edit", "alone", "b")
-        counters("short")
-        send("mixed", "edit", "at once", "d")
-        send("mixed", "tool", "at once", "c")
-        counters("mixed")
+        scenarios = check.QUICK if quick else ("short", "mixed")
+        emit("start", "server", command=[arm.lower(), "--serve"], scenarios=list(scenarios), log=log)
+        contract = quick or PAIR
+        send("warm-up", contract.warmup)
+        for name, streams in zip(scenarios, contract.requests, strict=True):
+            for stream in reversed(streams):
+                send(name, stream)
+            counters(name)
         emit("end", "server", engine=engine, failures=[], mem_low_gib=5, swapped_pages=1)
 
     server(1, "A", 5)

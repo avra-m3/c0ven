@@ -49,12 +49,27 @@ class Served:
 
 
 @dataclass(frozen=True, kw_only=True)
+class QuickScope:
+    """Independent admission inputs for a quick review. Use the canonical model filename,
+    visible ordinals in execution order and the approved peak memory ceiling in GiB.
+    Rounding changes require an A/B KL check. Label synthetic evidence at admission.
+    """
+
+    model: str
+    ordinals: tuple[int, ...]
+    capacity_gib: float
+    rounding: bool
+    simulated: bool
+
+
+@dataclass(frozen=True, kw_only=True)
 class Comparison:
     """Reconstruct from verified inputs on each admission. Use a unique run ID, clean commit IDs,
     verified build tree hashes and hashes of the toolchain, dependencies, image and fixture manifest.
     Cases include the initial seed and warm-up policy. Supply one served contract per budget group
     (None for non-ABBA), the runner arguments, objective, limit policy and budgets in seconds.
-    Memory floor is in GiB; swap limit counts pages across all attempts. Invalid inputs raise ValueError.
+    Memory floor is in GiB; swap limit counts pages across all attempts. Supply quick independently
+    of policy.json for a quick verdict. Invalid inputs raise ValueError.
     """
 
     run_id: str
@@ -77,6 +92,7 @@ class Comparison:
     cap: float | None
     floor_gib: float
     swap_limit: int
+    quick: QuickScope | None = None
 
     def __post_init__(self) -> None:
         for sha in (self.base, self.head, self.runner):
@@ -106,7 +122,10 @@ class Comparison:
 
 
 def _plan(plan: Comparison) -> bytes:
-    return _encode({"version": 1, **asdict(plan)})
+    row = asdict(plan)
+    if plan.quick is None:
+        row.pop("quick")
+    return _encode({"version": 1, **row})
 
 
 def freeze(root: Path, plan: Comparison) -> None:

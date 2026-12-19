@@ -10,12 +10,51 @@ from typing import Any
 import pytest
 
 from tests.host import test_verify_resume as f
+from tools import check, check_ctest, verify
 from tools import verify_resume as resume
-from tools.verify_evidence import Measure, profile_key
-from tools.verify_files import digest, encode
-from tools.verify_judge import Calibration, Cost
+from tools.verify_budget import History, Leg
+from tools.verify_evidence import profile_key
+from tools.verify_files import digest, encode, parse
+from tools.verify_judge import Calibration, Claim
+from tools.verify_policy import Threshold, compile_quick, quick_measures, quick_targets
 
 _SECRET = "/secret/@person <!-- verification:end -->"
+_PRIMARY = "short:gpqa-1:ttft_s"
+_CASES = tuple(replace(f.SHORT, workload=name) for name in check.QUICK)
+
+
+def _quick(shard: str) -> resume.Served:
+    return resume.Served(
+        ("a", "--model", shard),
+        ("b", "--model", shard),
+        resume.Stream("warm-up", "alone", digest(check.request_bytes(check.warmup_body()))),
+        verify.quick_streams(Path("reference/messages.jsonl").read_bytes()),
+    )
+
+
+def test_single_device_no_claim_without_approvals():
+    scope = resume.QuickScope(
+        model="Qwen4-35B-A3B-Q4_K_M.gguf", ordinals=(1,), capacity_gib=18, rounding=False, simulated=False
+    )
+    hardware = replace(f.PROFILE, devices=("second",))
+    served = _quick(scope.model)
+    frozen = compile_quick(scope, hardware, served, blocks=2, thresholds={}, source=None, claim=None)
+    assert frozen.objective == "no gain claimed"
+    policy = parse(frozen.data)
+    assert policy["claim"] is None
+    assert policy["suites"] == check_ctest.REQUIRED["qwen4"]
+    assert set(policy["gates"]) == {"numerical", "encoder", "task", "safety"}
+    assert policy["limits"] == {"server_errors": 0, "capacity": 18, "max_gap_s": check.GAP_S}
+    assert policy["m"] == 104
+    sample = policy["samples"]["short"]
+    assert sample["source"] is None
+    assert all(m["cost"]["margin"] is None and m["marked"] is None for m in sample["measures"].values())
+    assert sample["measures"]["four:agent-turn4:decode_tps"]["cost"]["kind"] == "throughput"
+    assert sample["measures"]["mixed:lookup"]["cost"]["kind"] == "acceptance"
+    with pytest.raises(ValueError, match="acceptance loss"):
+        quick_measures(hardware, served, blocks=2, thresholds={"short:layer": Threshold(1)})
+    with pytest.raises(ValueError, match="different quick request inventory"):
+        quick_targets(replace(served, requests=served.requests[:-1]))
 
 
 def _fixture(
@@ -25,41 +64,76 @@ def _fixture(
     slow: bool = False,
     count: int = 3,
     maximum: int = 10,
-    inventory: tuple[str, ...] = ("encoder_test",),
+    inventory: tuple[str, ...] = (),
     ordinals: tuple[int, ...] = (0, 1),
     runtime: str = "1.2.3",
     model: str = "Qwen3.8-Flash-Next-Q4_K_M.gguf",
     shard: str = "/secret/renamed.gguf",
+    narrow: str = "",
 ) -> dict[str, Any]:
     hardware = replace(f.PROFILE, runtime=runtime)
     profile = profile_key(hardware)
-    cost = Cost("duration", 3, 0.01, calibration=Calibration(0.000001, 9, profile))
-    measures = {
-        key: asdict(Measure(name, "ttft_s", cost, stream))
-        for key, name, stream in ((_SECRET, "short", f.ONE), ("two", "mixed", f.TWO), ("three", "mixed", f.THREE))
+    pair = _quick(shard)
+    admitted = resume.QuickScope(
+        model="Qwen3.8-Flash-Next-Q4_K_M.gguf",
+        ordinals=ordinals,
+        capacity_gib=max(0, maximum),
+        rounding=True,
+        simulated=True,
+    )
+    thresholds = {
+        key: Threshold(0 if metric in ("layer", "lookup") else 0.01, calibration=Calibration(0.000001, 9, profile))
+        for key, (_, _, metric) in quick_targets(pair).items()
     }
-    scope = dict(profile=profile, cases=[asdict(f.SHORT), asdict(f.MIXED)], measures=measures)
+
+    if narrow == "unapproved":
+        thresholds["four:group_tps"] = replace(thresholds["four:group_tps"], margin=None)
+    planned = quick_measures(hardware, pair, blocks=3, thresholds=thresholds)
+    measures = {key: asdict(value) for key, value in planned.items()}
+    if narrow == "ttft":
+        measures = {key: value for key, value in measures.items() if value["metric"] == "ttft_s"}
+    elif narrow == "metric":
+        measures.pop("mixed:agent-turn2:p99_gap_s")
+    elif narrow == "source":
+        measures.pop("four:lookup")
+    scope = dict(profile=profile, cases=[asdict(case) for case in _CASES], measures=measures)
     history = encode(dict(scope=digest(encode(scope)), references=[_SECRET], seconds=40, validated=list(measures)))
     (root / f"history-{digest(history)}.json").write_bytes(history)
-    policy = encode(
-        dict(
-            version=1,
-            profile=profile,
-            ordinals=ordinals,
-            samples={"short": dict(measures=measures, source=digest(history))},
-            m=6,
-            claim=dict(primary=_SECRET, gain=0.02),
-            gates=["numerical"],
-            limits={"capacity": maximum},
-            suites={"gpu": inventory},
-            model=model,
-            simulated=True,
-        )
+    frozen = compile_quick(
+        admitted, hardware, pair, blocks=3, thresholds=thresholds, source=digest(history), claim=Claim(_PRIMARY, 0.02)
     )
+    row = parse(frozen.data)
+    row["samples"]["short"]["measures"] = measures
+    row["m"] = 2 * len(measures)
+    row["model"] = model
+    row["limits"]["capacity"] = maximum
+    if narrow == "test":
+        row["suites"]["gpu"].remove("kl_test")
+    elif narrow == "gate":
+        row["gates"].remove("numerical")
+    elif narrow == "rounding":
+        row["gates"].remove("kl_ab")
+    elif narrow == "ceiling":
+        row["limits"].pop("server_errors")
+    elif narrow == "relaxed":
+        row["limits"]["capacity"] += 1
+    if inventory:
+        row["suites"]["extra"] = inventory
+    policy = encode(row)
+    if not narrow and not inventory and model == admitted.model and maximum >= 0:
+        assert policy == frozen.data
+        assert digest(policy) == frozen.sha256
     (root / "policy.json").write_bytes(policy)
     ids: list[str] = []
     receipts: list[str] = []
-    pair = replace(f.PAIR, command_a=("a", "--model", shard), command_b=("b", "--model", shard))
+    costs = History(
+        hardware,
+        f.COSTS.builds,
+        {
+            (f.SHORT.setup, check.QUICK, "A"): Leg(1, 1, 1, 7),
+            (f.SHORT.setup, check.QUICK, "B"): Leg(1, 1, 1, 7),
+        },
+    )
     for index in range(1, count + 1):
         folder = root if index == 1 else root / f"repeat-{index}"
         folder.mkdir(exist_ok=True)
@@ -70,33 +144,56 @@ def _fixture(
             profile=hardware,
             head=f.PLAN.base if control else f.PLAN.head,
             limits=digest(policy),
-            objective=f"gain:{_SECRET}",
-            cases=(optional, f.SHORT, f.MIXED),
+            objective=frozen.objective,
+            quick=None if narrow == "scope" else admitted,
+            cases=(optional, *_CASES),
             served=(None, pair),
             cap=140,
             swap_limit=20,
         )
         ids.append(plan.plan_id)
         resume.freeze(folder, plan)
-        attempt = resume.begin(folder, plan, 2, f.ORIGIN, replace(f.COSTS, profile=hardware))
-        path, rows = f.attempt_rows(folder, 1)
+        attempt = resume.begin(folder, plan, 2, f.ORIGIN, costs)
+        path, rows = f.attempt_rows(folder, 1, quick=pair)
         for row in rows:
             row["plan_id"] = plan.plan_id
+            row["monotonic_ns"] //= 2
             payload = row["payload"]
             if row["kind"] == "start":
                 payload["command"] = pair.command_a if row["arm"] == "A" else pair.command_b
-            if row["kind"] == "request" and row["arm"] == "B":
-                ns = (600 if slow else 400) * 10**6
-                payload["arrivals_ns"] = [payload["send_ns"] + ns]
+            if row["kind"] in ("warm-up", "request"):
+                payload["finish_ns"] = row["monotonic_ns"]
+                start = payload["send_ns"] = payload["finish_ns"] - 10**9
+                ns = (500 if row["arm"] == "A" else 600 if slow else 400) * 10**6
+                payload["arrivals_ns"] = [start + ns, start + ns + 200_000_000]
                 payload["ttft"] = ns / 1e9
+                payload["tokens"] = payload["completion_tokens"] = payload["usage"]["completion_tokens"] = 2
+                payload["deltas"] = [{"content": "o"}, {"content": "k"}]
+                payload["response_sha256"] = digest(encode(payload["deltas"])[:-1])
             if row["kind"] == "scenario_counters":
                 pid = payload["process_before"].split(":")[0]
                 payload["process_before"] = payload["process_after"] = f"{pid}:{index}"
+                accepted = 6 if row["arm"] == "B" else 5
+                counters = dict(
+                    layer_drafts=10,
+                    lookup_drafts=10,
+                    layer_accepted=accepted,
+                    lookup_accepted=accepted,
+                    rounds=10,
+                    round_ns=1000000,
+                )
+                payload["before"]["core"] = dict.fromkeys(counters, 0)
+                payload["after"]["core"] = counters
         path.write_bytes(b"".join(map(encode, rows)))
         resume.finish(folder, plan, attempt, f.END, "complete")
         receipts.append(digest((attempt.directory / "receipt.json").read_bytes()))
-    log = b"1/1 Test #1: encoder_test .... Passed 0.10 sec\n"
-    (root / "ctest-gpu.log").write_bytes(log)
+    logs: dict[str, str] = {}
+    for step, tests in parse(policy)["suites"].items():
+        log = "".join(
+            f"{i}/{len(tests)} Test #{i}: {test} .... Passed 0.10 sec\n" for i, test in enumerate(tests, 1)
+        ).encode()
+        (root / f"ctest-{step}.log").write_bytes(log)
+        logs[step] = digest(log)
     devices = dict(
         physical=f.PROFILE.devices,
         requested_count=2,
@@ -112,10 +209,10 @@ def _fixture(
     return dict(
         plans=ids,
         receipts={"short": receipts},
-        logs={"gpu": digest(log)},
+        logs=logs,
         devices=devices,
-        gates={"numerical": "pass"},
-        limits={"capacity": 8},
+        gates=dict.fromkeys(parse(policy)["gates"], "pass"),
+        limits={key: {"capacity": 8, "server_errors": 0, "max_gap_s": 0.2}[key] for key in parse(policy)["limits"]},
         omitted=[],
         untraced=True,
     )
@@ -145,15 +242,17 @@ def test_report_and_staleness(tmp_path: Path):
     markdown = _cli(root, "--format", "pr", "--out", str(out))
     assert markdown == _cli(root) == (out / "pr.md").read_text()
     assert "**simulated, passed**" in markdown
-    assert "None detected in the tested scope." in markdown
-    assert "| Short #1 | TTFT (s) (primary), lower is better | 0.500 | 0.400 | \N{MINUS SIGN}20.00% |" in markdown
-    assert "Mixed #2" in markdown
+    assert "output or work differed" in markdown
+    assert "| Short #49 | TTFT (s) (primary), lower is better | 0.500 | 0.400 | \N{MINUS SIGN}20.00% |" in markdown
+    assert "Mixed #23" in markdown
     assert markdown.count("<!-- verification:end -->") == 1
     assert "secret" not in markdown
     private = json.loads((out / "report.json").read_bytes())
     assert private["success"]
     assert private["elapsed_seconds"] == 120
-    evidence = private["review"]["decision"]["findings"][_SECRET]["evidence"]
+    assert len(private["review"]["decision"]["findings"]) == 52
+    assert private["policy"]["suites"] == check_ctest.REQUIRED["flash-next"]
+    evidence = private["review"]["decision"]["findings"][_PRIMARY]["evidence"]
     assert evidence["references"] == final["receipts"]["short"]
     assert evidence["profile"] == profile_key(replace(f.PROFILE, runtime="1.2.3"))
     assert "**simulated, stale**" in _cli(root, "--head", "a" * 40)
@@ -166,8 +265,30 @@ def test_partial_preserves_regression(tmp_path: Path):
     assert "did not pass, partial run" in markdown
     assert "Regression: regressed." in markdown
     assert "confirmed loss" in markdown
-    assert "Investigation required: Short + mixed: TTFT (s) worse on every request." in markdown
-    assert "Short + mixed: 3/3 ABBA blocks" in markdown
+    assert "Investigation required: Four + mixed + short: TTFT (s) worse on every request." in markdown
+    assert "Four + mixed + short: 3/3 ABBA blocks" in markdown
+
+
+@pytest.mark.parametrize(
+    "change", ["scope", "ttft", "metric", "source", "test", "gate", "rounding", "ceiling", "relaxed"]
+)
+def test_narrow_inventory_with_new_history_plan_receipts_and_final(tmp_path: Path, change: str):
+    _seal(tmp_path, _fixture(tmp_path, narrow=change))
+    report = json.loads(_cli(tmp_path, "--format", "json"))
+    assert not report["success"]
+    decision = report["review"]["decision"]
+    assert decision["coverage"] == "blocked"
+    assert decision["benefit"] == "improved"
+    assert any("missing" in reason for reason in decision["reasons"])
+
+
+def test_no_approval_cannot_clear_a_calibrated_cost(tmp_path: Path):
+    _seal(tmp_path, _fixture(tmp_path, narrow="unapproved"))
+    report = json.loads(_cli(tmp_path, "--format", "json"))
+    assert not report["success"]
+    decision = report["review"]["decision"]
+    assert decision["regression"] == "inconclusive"
+    assert "four:group_tps: missing or invalid loss margin" in decision["reasons"]
 
 
 def test_control_has_no_gain(tmp_path: Path):
@@ -246,10 +367,10 @@ def test_absolute_cost_domain(tmp_path: Path, observed: int, maximum: int, succe
 
 @pytest.mark.parametrize("counter", ["1/2", "0/1", "2/1"])
 def test_contradictory_ctest_progress(tmp_path: Path, counter: str):
-    final = _fixture(tmp_path)
+    final = _fixture(tmp_path, inventory=("encoder_test",))
     log = f"{counter} Test #7: encoder_test .... Passed 0.10 sec\n".encode()
-    (tmp_path / "ctest-gpu.log").write_bytes(log)
-    final["logs"]["gpu"] = digest(log)
+    (tmp_path / "ctest-extra.log").write_bytes(log)
+    final["logs"]["extra"] = digest(log)
     _seal(tmp_path, final)
     assert "Coverage: blocked. Correctness: unknown." in _cli(tmp_path)
 
@@ -262,8 +383,8 @@ def test_parallel_ctest_progress(tmp_path: Path, second: str):
         "1/2 Test #51: matvec_test .... Passed 0.01 sec\n"
         f"{second}: encoder_test .... Passed 0.10 sec\n"
     ).encode()
-    (tmp_path / "ctest-gpu.log").write_bytes(log)
-    final["logs"]["gpu"] = digest(log)
+    (tmp_path / "ctest-extra.log").write_bytes(log)
+    final["logs"]["extra"] = digest(log)
     _seal(tmp_path, final)
     assert json.loads(_cli(tmp_path, "--format", "json"))["success"] == (second == "2/2 Test #7")
 
@@ -274,7 +395,7 @@ def test_parallel_ctest_progress(tmp_path: Path, second: str):
 def test_missing_and_conflicting_evidence(tmp_path: Path, change: str):
     final = _fixture(tmp_path, count=1 if change == "partial" else 3)
     if change == "coverage":
-        (tmp_path / "ctest-gpu.log").write_text(f"1/1 Test #1: encoder_test .... Skipped 0.1 sec\n{_SECRET}")
+        (tmp_path / "ctest-edges.log").write_text(f"1/1 Test #1: encoder_test .... Skipped 0.1 sec\n{_SECRET}")
     elif change == "limit":
         final["limits"] = {}
     elif change == "gates":

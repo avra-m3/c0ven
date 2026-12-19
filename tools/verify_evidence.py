@@ -39,6 +39,11 @@ _KINDS: dict[Metric, Kind] = {
 }
 
 
+def metric_kind(metric: Metric) -> Kind:
+    """Return the cost direction and units for a served metric. Unknown names raise KeyError."""
+    return _KINDS[metric]
+
+
 @dataclass(frozen=True)
 class Measure:
     """Bind a planned cost to one workload and metric. Supply the exact frozen stream for

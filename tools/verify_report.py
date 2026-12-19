@@ -19,8 +19,9 @@ from tools.verify_budget import Case, Profile, Setup
 from tools.verify_evidence import Measure, Sample, observations, profile_key
 from tools.verify_files import digest, encode, parse, publish, raw, require
 from tools.verify_judge import Calibration, Claim, Correctness, Cost, Family, HardLimit
+from tools.verify_policy import inventory_gaps
 from tools.verify_repeat import Group, review
-from tools.verify_resume import CandidateFailure, Comparison, Served, Stream
+from tools.verify_resume import CandidateFailure, Comparison, QuickScope, Served, Stream
 
 type Row = dict[str, Any]
 
@@ -33,6 +34,10 @@ def _comparison(path: Path) -> Comparison:
     profile["devices"] = tuple(profile["devices"])
     row["profile"] = Profile(**profile)
     row["argv"] = tuple(row["argv"])
+    if "quick" in row:
+        scope = row["quick"]
+        scope["ordinals"] = tuple(scope["ordinals"])
+        row["quick"] = QuickScope(**scope)
     for case in row["cases"]:
         require(type(case["mandatory"]) is bool and type(case["share"]) is bool, "invalid case")
         case["setup"] = Setup(**case["setup"])
@@ -252,19 +257,13 @@ def _review(root: Path) -> tuple[ReviewedCheck, Row]:
     require(claim is None or claim.gain is None or _number(claim.gain), "invalid gain")
     require(plan.objective == (f"gain:{claim.primary}" if claim else "no gain claimed"), "changed objective")
     groups = observations(runs, samples)
-    gaps: list[str] = []
+    gaps = inventory_gaps(plan, policy, samples)
     ids = [p.plan_id for _, p in runs]
     final = _final(root, ids, groups, gaps)
     coverage = _inventory(root, policy, final, gaps)
     devices = _hardware(final.get("devices", {}), plan.profile, policy["ordinals"], gaps)
     model = _model(plan, policy["model"], gaps)
     workloads = {key: m.workload for sample in samples.values() for key, m in sample.measures.items()}
-    measured = {(m.workload, m.stream) for s in samples.values() for m in s.measures.values()}
-    for cases, served in zip(verify_budget.groups(plan.cases), plan.served, strict=True):
-        if served is not None:
-            for case, streams in zip(cases, served.requests, strict=True):
-                if case.mandatory and any((case.workload, stream) not in measured for stream in streams):
-                    gaps.append(f"{case.workload}: missing request costs")
     omitted = set(_names(final.get("omitted", [])))
     omitted.update(c.workload for c in plan.cases if c.mandatory and c.workload not in workloads.values())
     for name in sorted(omitted):
