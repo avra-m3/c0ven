@@ -864,9 +864,14 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
 static std::chrono::steady_clock::time_point profile_start() {
   return profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 }
-static void profile_wait(std::chrono::steady_clock::time_point start) {
+static void profile_wait(std::chrono::steady_clock::time_point start, uint32_t card) {
   if (!profile) return;
-  profile->wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  profile->wait_ms += elapsed;
+  if (card < 2) {
+    profile->card_wait_ms[card] += elapsed;
+    ++profile->card_waits[card];
+  }
   ++profile->waits;
 }
 
@@ -875,7 +880,7 @@ void List::synchronize() {
   if (kind_ == immediate) {
     const auto start = profile_start();
     const ze_result_t r = zeCommandListHostSynchronize(list_, kListWaitNs);
-    profile_wait(start);
+    profile_wait(start, card_);
     if (r == ZE_RESULT_NOT_READY) {
       stuck = true;
       throw std::runtime_error("card " + std::to_string(card_) + " did not finish a list in " +
@@ -894,7 +899,7 @@ void List::synchronize_part(uint32_t part) {
   if (!p.submitted) return;
   const auto start = profile_start();
   const ze_result_t r = zeFenceHostSynchronize(p.fence, kListWaitNs);
-  profile_wait(start);
+  profile_wait(start, card_);
   if (r == ZE_RESULT_NOT_READY) {
     stuck = true;
     throw std::runtime_error("card " + std::to_string(card_) + " did not finish a list in " +

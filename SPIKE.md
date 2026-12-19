@@ -1,7 +1,8 @@
 # NemoChonk Nano preview
 
-**One Intel Arc Pro B60 serves 27.36 decode tokens/s on average with
-[23 GiB of HugeTLB backing](#one-b60-with-freed-host-memory).** The
+**Two Intel Arc Pro B60s serve [40.78 decode tokens/s](#served-split-before-chaining)
+on average with one slot.** One Intel Arc Pro B60 serves 27.36 decode tokens/s with
+[23 GiB of HugeTLB backing](#one-b60-with-freed-host-memory). The
 one-slot control uses the calibrated profile. It averages 26.83, 27.68
 and 27.56 tokens/s after prompts of 128, 2,048 and 8,192 tokens.
 
@@ -17,12 +18,102 @@ The [exchange measurements and long trace](#two-card-decode-decision)
 support trying the physical split. The planning estimate is 36.05 decode
 tokens/s at 8,192 prompt tokens. Serving admits one or two cards through
 the normal planner. The [same-input mixer checks](#same-input-mixer-checks)
-find no split-only failures. Served split throughput is unmeasured.
+find no split-only failures.
 
 This spike reads the original preview safetensors at revision
 `734979ee6f2e51b194a223139ce58b00f7a6dde2`. This is the agreed exception to
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
+
+## Served split before chaining
+
+`checks-7c4a/` holds the two-card runs on `02a36ad` with the normal planner,
+context 8,704, the shipped routing profile and [served benchmark method](#served-benchmark-method).
+All 27 streams finish at 257 tokens with no prefix reuse. The first request
+is the one-card control request. Two slots add the students request.
+Rates are aggregate tokens/s, mean [range] across three runs. TTFT is
+mean seconds to visible text in request order. Gaps are means of each run's
+scheduler percentiles in ms.
+
+| Slots | Prompt | Prefill | Decode | TTFT | p50 | p95 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 111.94 [110.83–113.63] | 40.80 [39.42–41.58] | 1.19 | 24.08 | 25.47 |
+| 1 | 2,048 | 401.67 [395.37–406.91] | 41.04 [40.71–41.24] | 5.13 | 24.19 | 25.48 |
+| 1 | 8,192 | 401.81 [397.63–406.69] | 40.51 [39.64–40.96] | 20.43 | 24.45 | 25.92 |
+| 2 | 128 | 112.66 [102.48–124.67] | 41.37 [41.23–41.53] | 2.35 / 2.35 | 48.09 | 50.39 |
+| 2 | 2,048 | 403.81 [402.65–405.15] | 29.25 [29.12–29.35] | 10.15 / 10.20 | 48.43 | 50.40 |
+| 2 | 8,192 | 332.76 [332.19–333.46] | 15.57 [15.52–15.63] | 31.51 / 40.45 | 24.38 | 25.54 |
+
+One-slot decode gains 49.0% over [27.36](#one-b60-with-freed-host-memory).
+Two slots execute separate forwards. Aggregate decode includes prompt work
+after the first scheduler token. At 2,048 the first stream has one gap of
+5.057–5.091 s. At 8,192 the first scheduler tokens are 26.488–26.670 s
+apart. Either request can go first. Visible TTFT is 22.55–22.81 s for the
+earlier one and 49.18–49.37 s for the later one. The 511 ordinary rows
+take 511 steps, versus 256 steps for 511 rows at 2,048. In each case
+one more writer shares a prompt run.
+
+Mean ms per scheduler step for ordinary decode, excluding those writers.
+GPU experts sum the slower card per layer. Fence time includes GPU execution.
+Join is one shared CPU miss worker wait. Neither is an extra charge on top of wall time.
+
+| Slots | Prompt | Wall | Non-MoE | MoE | GPU experts | CPU | Join | Fence | Host syncs |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | All | 24.375 | 14.758 | 9.617 | 2.292 | 0.686 | 0.075 | 19.845 | 396.55 |
+| 2 | 128 | 48.290 | 28.958 | 19.332 | 4.553 | 1.862 | 0.213 | 39.177 | 799.22 |
+| 2 | 2,048 | 48.505 | 29.414 | 19.091 | 4.581 | 1.306 | 0.117 | 39.629 | 791.05 |
+| 2 | 8,192 | 24.492 | 14.932 | 9.560 | 2.296 | 0.644 | 0.053 | 20.047 | 396.34 |
+
+The planner and loader place 10,565 experts across both GPUs and 3,771
+in host memory for one slot, 10,495 and 3,841 for two. No disk reads.
+One slot hits GPU weights for 629,451 of 645,120 decode ranks. The CPU
+handles 15,669 misses. For two slots the counts are 1,253,061 and 35,499.
+The prompt path stages 612,801 and 1,184,364 missed ranks respectively
+for GPU execution, including six packed writers in the two-slot run.
+
+### Per-card decode before chaining
+
+`NANO_BENCH=1 NANO_PAIR_BENCH=1` adds timestamps and barriers to a separate
+one-cycle replay. One slot averages 24.931 ms per forward with these probes.
+All nine visible response hashes match the corresponding matrix cases.
+For the engineers request, hashes differ between one and two slots at
+128 and 2,048. The runs use different placements and prompt batches.
+
+Mean ms per scheduler step, with the three lengths weighted equally.
+Device timestamps span each list, grouped by whether it runs inside MoE.
+Experts, send and peer wait are included in the list times. Send includes
+the copy and signal. Peer measures the subsequent event wait. Both include
+probe barriers. Each row exchanges 73 times at 128 and 81 at longer lengths.
+The host waits on D128 first, so D129 fence time measures only the remainder.
+
+| Slots | Card | Non-MoE | MoE | Experts | Send | Peer | Host fence | Syncs |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | D128 | 11.850 | 7.731 | 2.264 | 0.253 | 0.248 | 19.980 | 198.27 |
+| 1 | D129 | 11.803 | 7.651 | 2.269 | 0.253 | 0.151 | 0.171 | 198.27 |
+| 2 | D128 | 19.652 | 12.905 | 3.778 | 0.418 | 0.404 | 33.214 | 331.10 |
+| 2 | D129 | 19.575 | 12.741 | 3.775 | 0.416 | 0.248 | 0.282 | 331.10 |
+
+The shared worker join takes 0.047 / 0.111 ms for one / two slots.
+The host candidate merge takes 0.004 / 0.007 ms. `profile.log` breaks
+out each length. The one-slot forward spends 4.780 ms outside host
+fence waits, including list construction, submission and CPU joins.
+
+All five launches use `ENGINE_UNLOCKED_ARENA=1` and `--mem-floor 5`.
+Each maps 12,884,901,888 B locked on 1 GiB HugeTLB pages, with no
+ordinary backing. Minimum available RAM across runs is 31.18 GiB.
+Loki finds no copy-engine or binding errors. No foreign activity appears.
+Host swap pages in/out including probes:
+
+| Run | In | Out |
+|---|---:|---:|
+| Matrix, one slot | 39,912 | 168 |
+| Matrix, two slots | 56,441 | 440 |
+| Profile, missing `gdn_bf16.bin`, no tokens | 638 | 0 |
+| Profile, one slot | 1,207 | 37 |
+| Profile, two slots | 34,547 | 11 |
+
+Both completed profiles mount the matrix kernel binaries read-only.
+`commands.txt`, `binaries.txt` and `review.log` record the launches and checks.
 
 ## One B60 with freed host memory
 

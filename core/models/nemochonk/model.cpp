@@ -98,6 +98,7 @@ class Nano final : public Model {
   uint32_t trace_pos = UINT32_MAX;
   static constexpr size_t max_launches = 4096;
   uint64_t *trace_ticks = nullptr;
+  uint64_t *pair_ticks = nullptr;
 
   template <class F>
   void record(F f) {
@@ -143,6 +144,9 @@ class Nano final : public Model {
     });
     flush();
     if (save) full.write(staging.data(), staging.size());
+    using Clock = std::chrono::steady_clock;
+    auto *profile = PairProfile::active;
+    const auto start = profile ? Clock::now() : Clock::time_point{};
     Candidates result;
     for (uint32_t c = 0; c < rt.ncards(); ++c) {
       auto &d = lanes[c];
@@ -150,6 +154,7 @@ class Nano final : public Model {
       for (uint32_t i = 0; i < *d.got; ++i) result.push_back({int32_t(d.indices[i]), d.values[i]});
     }
     merge_candidates(result, k);
+    if (profile) profile->merge_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
     if (capture && predictions.is_open())
       predictions.write(reinterpret_cast<const char *>(&result.front().token), sizeof(int32_t));
     return result;
@@ -176,6 +181,11 @@ class Nano final : public Model {
     std::optional<ze::ListProfile> profile;
     const bool detail = bench && !prompt && slot == 0 && pos == trace_pos;
     if (bench) profile.emplace(detail ? trace_ticks : nullptr, max_launches);
+    std::optional<PairProfile> split;
+    if (pair_ticks && !prompt) {
+      split.emplace(pair_ticks);
+      pair->begin();
+    }
     MoeTimes total;
     double moe_ms = 0, moe_wait_ms = 0;
     const auto start = bench ? Clock::now() : Clock::time_point{};
@@ -206,9 +216,11 @@ class Nano final : public Model {
         const double waited = bench ? profile->wait_ms : 0;
         const auto before = bench ? Clock::now() : Clock::time_point{};
         const auto *forced = parity ? parity->force(n) : nullptr;
+        if (split) split->moe = true;
         auto t = pair ? moe.run_pair(layer, n, a.shortcut, b.shortcut, a.residual, b.residual,
                                      a.sum, b.sum, a.block, b.block, forced, prompt)
                       : moe.run(layer, n, a.shortcut, a.residual, a.sum, a.block, forced, prompt);
+        if (split) split->moe = false;
         if (parity) parity->routes(list, moe, n, peer_trace ? &*peer_trace : nullptr);
         if (bench) {
           moe_ms += Ms(Clock::now() - before).count();
@@ -265,6 +277,28 @@ class Nano final : public Model {
     stats.layers_missed = uint32_t(missed.count());
     if (!bench) return;
     const double wall_ms = Ms(Clock::now() - start).count();
+    if (split) {
+      std::fprintf(stderr, "NANO_MERGE pos=%u slot=%u merge_ms=%.6f\n", pos, slot, split->merge_ms);
+      for (auto [c, ts] : split->exchanges) {
+        auto &lane = split->lanes[c];
+        const auto mask = rt.cards()[c].timestamp_mask;
+        lane.send += (ts[1] - ts[0]) & mask;
+        lane.peer += (ts[2] - ts[1]) & mask;
+      }
+      for (unsigned c = 0; c < 2; ++c) {
+        const auto &lane = split->lanes[c];
+        const auto &dev = rt.cards()[c];
+        const double ms = 1000. / dev.timer_hz;
+        std::fprintf(stderr,
+                     "NANO_PAIR pos=%u slot=%u card=%u pci=%s other_ms=%.6f routed_ms=%.6f expert_ms=%.6f "
+                     "send_ms=%.6f peer_ms=%.6f rounds=%zu fence_ms=%.6f syncs=%zu\n",
+                     pos, slot, c, dev.pci.c_str(), lane.other * ms, lane.routed * ms, lane.expert_ms,
+                     lane.send * ms, lane.peer * ms, split->exchanges.size() / 2, profile->card_wait_ms[c],
+                     profile->card_waits[c]);
+      }
+      split.reset();
+      pair->begin();
+    }
     std::fprintf(stderr,
                  "NANO_BENCH pos=%u slot=%u rows=%u prompt=%d wall_ms=%.6f non_moe_ms=%.6f moe_ms=%.6f "
                  "host_wait_ms=%.6f moe_host_wait_ms=%.6f waits=%zu traced=%d launches=%zu dropped=%zu "
@@ -347,6 +381,8 @@ class Nano final : public Model {
     if (const auto *flag = std::getenv("NANO_AUDIT_STATE"); flag && std::strcmp(flag, "1") == 0)
       audit_before.resize(o.slots);
     if (const auto *flag = std::getenv("NANO_BENCH")) bench = std::strcmp(flag, "1") == 0;
+    if (const auto *p = std::getenv("NANO_PAIR_BENCH"); bench && pair && p && std::strcmp(p, "1") == 0)
+      pair_ticks = static_cast<uint64_t *>(rt.alloc_host(PairProfile::capacity * sizeof(uint64_t)));
     if (const auto *p = std::getenv("NANO_TRACE_POS"); bench && p) {
       const auto *end = p + std::strlen(p);
       const auto parsed = std::from_chars(p, end, trace_pos);
