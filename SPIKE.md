@@ -25,6 +25,62 @@ This spike reads the original preview safetensors at revision
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
 
+## Target verification with forced proposals
+
+`open_verifier` uses the [two-card draft placement](#sequential-draft-weights)
+offline. It takes tokens from the caller. Serving still opens the text
+table and reports drafting disabled.
+
+`Nano::step` verifies one `StepPlan` in one [split decode](#batched-split-decode)
+chain. A slot has one consecutive run. The first input is the pending
+target token, followed by the proposed tokens. Each convolution reads
+the slot's committed history and earlier projections in its run. One
+GDP group per head and run carries its FP32 state across rows, with
+three updates per row. The group saves each row's result and the history
+kernel saves the corresponding three BF16 projections. The committed
+state stays in place.
+
+`commit_runs` checks the entire set of runs before either card copies
+state. For `a` accepted proposals, the copy takes all 32 layers from
+snapshot `row0 + a`. The slot advances by `a + 1`. The correction or
+bonus is the next input. KV and index writes stay in their mapped pages.
+The index score and attention kernels use each row's logical prefix,
+so the next pass overwrites a rejected cell before reading it. The
+mapping can extend beyond the committed length.
+
+`checks-8c/win{1,2}` holds the plans and output of
+[`nemochonk_slots`](core/tests/nemochonk_slots.cpp). The context is
+2,056 tokens. A 2,047-token prefix crosses the 2,048-cell boundary
+inside the window. The second slot starts at 27. Both use reversed
+page pairs. All acceptance lengths at depths one through three pass.
+One slot also takes eight rows. Mixed runs verify in the opposite
+order to commit. Each of 13 windows has one `NANO_CHAIN` record with
+28 requests and 81 rounds.
+
+At identical placement, 100 full logit vectors match serial target
+decode byte for byte. The checks include the rejected continuation,
+the correction or bonus and decode through the overwritten tail.
+All 201 candidate lists agree with the full logits. GDP, convolution
+history, position, both KV replicas and the live index keys match
+exactly at commit and after continuation.
+
+The [working estimate](#sequential-draft-weights) covers eight GDP
+snapshots and eight rows of logits even for one slot. Host candidate
+buffers also hold eight rows. Each card
+allocates 23,452,897,296 B for one slot and 23,451,655,192 B for two.
+The corresponding budgets after the 1 GiB reserve are 24,595,167,488
+and 24,593,929,472 B. Both runs use `ENGINE_UNLOCKED_ARENA=1`, a
+5 GiB free host floor and 14 GiB entirely on locked 1 GiB HugeTLB
+pages. System swap pages in/out are 3,244/1,383 and 7,354/0.
+
+The four no-draft controls match the [batched split](#solo-and-batched-rows)
+plans, tokens, logits and greedy choices byte for byte. All 44 logit
+checks pass, including the archived one-card controls. The slot replay
+passes 11 idle-peer audits, checkpoint restore and page reuse. All 35
+ordinary batched rows match solo. `checks-8c/review.log` gives backing
+and swap per run. Loki shows no Qwen wake, copy-engine reset or binding
+error across the eight runs.
+
 ## Draft expert precision
 
 The offline draft uses the [prompt tiles](kernels/quant/moe_mxfp4.cl#L102-L139)
