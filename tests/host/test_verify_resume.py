@@ -1,14 +1,18 @@
 """Synthetic private run directories. No server, model, git checkout or device needed."""
 
+import argparse
 import hashlib
+import itertools
 import json
 import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from tools import check
 from tools.verify_budget import Case, History, Leg, Profile, Setup, plan
 from tools.verify_resume import (
     Boundary,
@@ -22,6 +26,7 @@ from tools.verify_resume import (
     freeze,
     progress,
     recover,
+    run_block,
 )
 
 PROFILE = Profile("local", ("first", "second"), "driver", "runtime", "mask", "peer", "recipe")
@@ -61,6 +66,130 @@ PLAN = Comparison(
 END = Boundary(True, 40, 6)
 NOW = Boundary(True, 55, 8)
 type Row = dict[str, Any]
+
+
+@pytest.mark.parametrize("stop", ["none", "candidate", "guard", "crash", "drift"])
+def test_run_block(tmp_path: Path, stop: str):
+    args = argparse.Namespace(
+        a=tmp_path / "main",
+        out=tmp_path,
+        model="model",
+        devices=2,
+        test_profile="flash",
+        skip=[],
+        engine_arg=[],
+        baseline_key="",
+        claim=None,
+        rounding=False,
+        baselines=None,
+        port=9000,
+        mem_floor=5,
+        pause=0,
+    )
+
+    def checkout(tree: Path, *args: str) -> str:
+        return PLAN.base if tree == tmp_path / "main" else PLAN.head
+
+    def stream(label: str, body: Row) -> Stream:
+        wire = json.dumps(body | {"temperature": 0, "stream": True, "stream_options": {"include_usage": True}})
+        return Stream(label, "alone", hashlib.sha256(wire.encode()).hexdigest())
+
+    with patch.object(check, "git", side_effect=checkout):
+        runner = check.Check(args)
+    warm = stream(
+        "warm-up",
+        {
+            "messages": [{"role": "user", "content": "What is the capital of France?"}],
+            "max_tokens": 16,
+            "chat_template_kwargs": {"enable_thinking": False},
+        },
+    )
+    short = stream("gpqa-1", check.reference_body(runner.messages, "gpqa-1", "short", 2048))
+    served = Served(tuple(runner.command("A", "deployed")), tuple(runner.command("B", "deployed")), warm, ((short,),))
+    frozen = replace(
+        PLAN, cases=(replace(LEFT, setup=replace(SETUP, arms="B")), SHORT), served=(None, served), cap=None
+    )
+    freeze(tmp_path, frozen)
+    # Neither index starts at one. The abandoned directory must stay separate.
+    first = begin(tmp_path, frozen, 2, Boundary(True, 0, 0), None)
+    finish(tmp_path, frozen, first, Boundary(True, 1, 0), "interrupted", reason="operator")
+    folder = tmp_path / "block-2-attempt-2"
+    ticks = itertools.count(2)
+
+    def boundary() -> Boundary:
+        now = next(ticks)
+        return Boundary(stop != "guard" or now != 3, now, 0)
+
+    def metrics(*args: object) -> tuple[int, Row]:
+        return 200, {"engine": {"pid": str(spawn.call_count), "cards": "2"}, "core": {"rounds": 2}}
+
+    def snapshot(raw: Row) -> check.vm.Snapshot:
+        return check.vm.Snapshot(f"{spawn.call_count}:1", raw["core"])
+
+    def launch(*args: object, **kwargs: Any) -> MagicMock:
+        kwargs["stdout"].write(b"ready\n")
+        return MagicMock(poll=MagicMock(return_value=None))
+
+    def response() -> MagicMock:
+        if spawn.call_count == 2 and stop == "crash":
+            raise KeyboardInterrupt
+        reply = MagicMock(status=200)
+        if spawn.call_count == 2 and stop == "candidate":
+            reply.status = 503
+            reply.read.return_value = b"unavailable"
+        reply.__iter__.return_value = [
+            b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}',
+            b'data: {"choices":[],"usage":{"completion_tokens":1,"prompt_tokens":42}}',
+            b"data: [DONE]",
+        ]
+        return reply
+
+    def execute() -> None:
+        state = run_block(tmp_path, frozen, 2, runner, boundary)
+        assert state.completed == frozenset({(SHORT,)})
+
+    with (
+        patch.object(check, "git", side_effect=checkout),
+        patch.object(check, "head", return_value="test"),
+        patch.object(check.subprocess, "Popen", side_effect=launch) as spawn,
+        patch.object(check, "stop_tree") as cleanup,
+        patch.object(check, "meminfo_gib", return_value=20),
+        patch.object(check, "swapped_out", return_value=0),
+        patch.object(check.time, "monotonic_ns", side_effect=itertools.count(1, 1000)),
+        patch.object(check.Client, "get", side_effect=metrics),
+        patch.object(check, "_snapshot", side_effect=snapshot),
+        patch.object(check.http.client, "HTTPConnection") as http,
+    ):
+        http.return_value.getresponse.side_effect = response
+        if stop == "drift":
+            args.port += 1
+            with pytest.raises(ValueError, match="server command"):
+                execute()
+            assert progress(tmp_path, frozen).count == 1
+            spawn.assert_not_called()
+            return
+        if stop == "none":
+            execute()
+            assert (folder / "sealed").exists()
+            assert len((folder / "events.jsonl").read_text().splitlines()) == 20
+            with pytest.raises(ValueError, match="unexpected block"):
+                execute()
+        else:
+            error = {"crash": KeyboardInterrupt, "candidate": CandidateFailure, "guard": ValueError}[stop]
+            with pytest.raises(error):
+                execute()
+            with pytest.raises(CandidateFailure if stop == "candidate" else ValueError):
+                execute()
+            assert not (folder / "receipt.json").exists()
+            if stop == "crash":
+                assert progress(tmp_path, frozen).pending is not None
+            else:
+                assert json.loads((folder / "outcome.json").read_bytes())["kind"] == stop
+        expected = {"none": "ABBA", "guard": "A", "candidate": "AB", "crash": "AB"}[stop]
+        assert [call.kwargs["cwd"] for call in spawn.call_args_list] == [runner.tree(arm) for arm in expected]
+        assert cleanup.call_count == len(expected)
+        assert not runner.runs
+        assert not (first.directory / "events.jsonl").exists()
 
 
 def _attempt(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
