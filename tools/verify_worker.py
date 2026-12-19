@@ -51,6 +51,27 @@ class _Device(ct.Structure):
 class _Pci(ct.Structure):
     _fields_ = [*_HEADER, ("address", _U * 4), ("speed", ct.c_int32 * 2), ("bandwidth", ct.c_int64)]
 
+    def bdf(self) -> str:
+        domain, bus, slot, function = self.address
+        return f"{domain:04x}:{bus:02x}:{slot:02x}.{function:x}"
+
+
+class _SysPci(_Pci):
+    _fields_ = [("counters", ct.c_uint8 * 3)]
+
+
+class _Module(ct.Structure):
+    _fields_ = [
+        *_HEADER,
+        ("kind", _U),
+        ("on_subdevice", ct.c_uint8),
+        ("subdevice", _U),
+        ("location", _U),
+        ("physical_size", ct.c_uint64),
+        ("bus_width", ct.c_int32),
+        ("channels", ct.c_int32),
+    ]
+
 
 class _Memory(ct.Structure):
     _fields_ = [*_HEADER, ("health", _U), ("free", ct.c_uint64), ("size", ct.c_uint64)]
@@ -65,8 +86,10 @@ def _call(fn: Callable[..., int], *args: object) -> None:
 def _handles(fn: Callable[..., int], *args: object) -> list[ct.c_void_p]:
     n = _U()
     _call(fn, *args, ct.byref(n), None)
-    if not 0 < n.value <= 65536:
-        raise ValueError(f"missing or invalid count from {fn.__name__}")
+    if not n.value:
+        return []
+    if n.value > 65536:
+        raise ValueError(f"invalid count from {fn.__name__}")
     result = (ct.c_void_p * n.value)()
     _call(fn, *args, ct.byref(n), result)
     if len(result) != n.value or not all(result) or len(set(result)) != n.value:
@@ -74,28 +97,77 @@ def _handles(fn: Callable[..., int], *args: object) -> list[ct.c_void_p]:
     return [ct.c_void_p(handle) for handle in result]
 
 
+def _compute(ze: ct.CDLL) -> tuple[ct.c_void_p, list[tuple[ct.c_void_p, _Device]]]:
+    # Runtime takes the first driver with GPUs, preserving zeDeviceGet order within that driver.
+    for driver in _handles(ze.zeDriverGet):
+        gpus: list[tuple[ct.c_void_p, _Device]] = []
+        for dev in _handles(ze.zeDeviceGet, driver):
+            props = _Device(0x20006)  # ZE_STRUCTURE_TYPE_DEVICE_PROPERTIES_1_2
+            _call(ze.zeDeviceGetProperties, dev, ct.byref(props))
+            if props.kind == 1:
+                gpus.append((dev, props))
+        if gpus:
+            return driver, gpus
+    raise ValueError("no visible compute GPU")
+
+
+def _sysman(ze: ct.CDLL, wanted: set[str]) -> dict[str, ct.c_void_p]:
+    # Sysman may see more devices than the masked compute driver. Only read memory on matched roots.
+    _call(ze.zesInit, 0)
+    devices: dict[str, ct.c_void_p] = {}
+    for driver in _handles(ze.zesDriverGet):
+        for dev in _handles(ze.zesDeviceGet, driver):
+            pci = _SysPci(2)
+            if ze.zesDevicePciGetProperties(dev, ct.byref(pci)) != 0:
+                continue
+            address = pci.bdf()
+            if address in wanted:
+                if address in devices:
+                    raise ValueError("ambiguous Sysman PCI address")
+                devices[address] = dev
+    if devices.keys() != wanted:
+        raise ValueError("missing Sysman device for compute GPU")
+    return devices
+
+
+def _free(ze: ct.CDLL, device: ct.c_void_p, capacity: int) -> int:
+    total = free = 0
+    for module in _handles(ze.zesDeviceEnumMemoryModules, device):
+        props = _Module(0xB)
+        _call(ze.zesMemoryGetProperties, module, ct.byref(props))
+        if props.location != 1:  # ZES_MEM_LOC_DEVICE
+            continue
+        state = _Memory(0x1E)
+        _call(ze.zesMemoryGetState, module, ct.byref(state))
+        if not state.size or state.free > state.size:
+            raise ValueError("invalid Sysman device memory state")
+        total += state.size
+        free += state.free
+    if not 0 < total <= capacity:
+        raise ValueError("missing or inconsistent device-local memory")
+    return free
+
+
 def _probe() -> dict[str, Any]:
-    # native.cards initializes the loader. Use those same masked compute handles for Sysman.
     cards = native.cards()
     ze = ct.CDLL("libze_loader.so.1")
-    (driver,) = _handles(ze.zeDriverGet)
+    driver, gpus = _compute(ze)
     props, api = _Driver(1), _U()
     _call(ze.zeDriverGetProperties, driver, ct.byref(props))
     _call(ze.zeDriverGetApiVersion, driver, ct.byref(api))
     if not props.version or not api.value:
         raise ValueError("unknown Level Zero driver or API version")
     rows: list[dict[str, Any]] = []
-    for card, dev in zip(cards, _handles(ze.zeDeviceGet, driver), strict=True):
-        p, pci = _Device(3), _Pci(0x10008)
-        _call(ze.zeDeviceGetProperties, dev, ct.byref(p))
+    addresses: set[str] = set()
+    for card, (dev, p) in zip(cards, gpus, strict=True):
+        pci = _Pci(0x10008)
         _call(ze.zeDevicePciGetPropertiesExt, dev, ct.byref(pci))
-        domain, bus, slot, function = pci.address
-        address = f"{domain:04x}:{bus:02x}:{slot:02x}.{function:x}"
-        if p.kind != 1 or p.flags & 2 or not any(p.uuid) or address != card.pci or p.device != card.device_id:
+        address = pci.bdf()
+        if p.flags & 2 or not any(p.uuid) or address != card.pci or p.device != card.device_id:
             raise ValueError("cannot identify the engine's root GPU")
-        (module,) = _handles(ze.zesDeviceEnumMemoryModules, dev)
-        state = _Memory(0x1E)
-        _call(ze.zesMemoryGetState, module, ct.byref(state))
+        if address in addresses:
+            raise ValueError("ambiguous compute PCI address")
+        addresses.add(address)
         rows.append(
             dict(
                 pci=address,
@@ -105,9 +177,11 @@ def _probe() -> dict[str, Any]:
                 ip=card.ip,
                 memory=card.memory,
                 host_flag_polling=card.host_flag_polling,
-                free=state.free,
             )
         )
+    devices = _sysman(ze, addresses)
+    for row in rows:
+        row["free"] = _free(ze, devices[row["pci"]], row["memory"])
     # API compatibility alone does not identify an installed loader or compute runtime.
     paths = {Path(line.split()[-1]) for line in Path("/proc/self/maps").read_text().splitlines()}
     versions: list[str] = []

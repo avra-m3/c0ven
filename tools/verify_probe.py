@@ -42,7 +42,8 @@ class _Checkout:
             env[_MASK] = self.mask
         env["ENGINE_LIBRARY"] = str(self.tree / "build/core/libengine.so")
         if "probe" in request:
-            env["ZES_ENABLE_SYSMAN"] = "1"
+            # The worker calls zesInit separately. Do not ask zeInit for legacy Sysman handles.
+            env.pop("ZES_ENABLE_SYSMAN", None)
         result = subprocess.run(
             [self.tree / ".venv/bin/python", "-I", "-B", _WORKER],
             input=encode(request),

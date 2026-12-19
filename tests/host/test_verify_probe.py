@@ -1,5 +1,6 @@
 """Real checkout planners with synthetic model metadata, devices and Linux resource files."""
 
+import ctypes as ct
 import io
 import os
 import runpy
@@ -93,6 +94,7 @@ def _probe(mask: str, free: int | None) -> check.Rec:
 @pytest.mark.parametrize("saved", [True, False])
 def test_reserved_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool):
     plan = _plan(tmp_path, monkeypatch, saved=saved)
+    monkeypatch.setenv("ZES_ENABLE_SYSMAN", "1")
     _arm(tmp_path / "a", 0)
     _arm(tmp_path / "b", MIB)
     _host(tmp_path)
@@ -108,7 +110,7 @@ def test_reserved_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sav
         if "probe" not in parse(kwargs["input"]):
             assert mask == "2"
             return original(args, input=kwargs["input"], cwd=tree, env=env, capture_output=True, timeout=120)
-        assert env["ZES_ENABLE_SYSMAN"] == "1"
+        assert "ZES_ENABLE_SYSMAN" not in env
         probes.append((tree.name, mask))
         data = _probe(mask, 48 * GIB - (MIB if tree.name == "b" else 0))
         return subprocess.CompletedProcess(args, 0, encode(data))
@@ -121,6 +123,7 @@ def test_reserved_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sav
         result = plan.admit_reserved(lambda: 8 * GIB)
     assert probes == [("a", "2,7"), ("a", "2"), ("a", "7"), ("a", "2"), ("b", "2")]
     assert os.environ.get("ZE_AFFINITY_MASK") == (None if saved else "2,7")
+    assert os.environ["ZES_ENABLE_SYSMAN"] == "1"
     assert result.target.mask == "2"
     assert result.target.cards[0].physical == "0000:02:00.0/" + "2" * 32
     assert result.resources.ordinary == 332 * GIB
@@ -187,51 +190,116 @@ def test_missing_reservations_and_group_usage_block(tmp_path: Path):
         verify_probe.resources((GIB,), 0, tmp_path)
 
 
-@pytest.mark.parametrize("address", ["0000:02:00.0", "0000:07:00.0"])
-def test_native_join(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], address: str):
-    monkeypatch.setenv("ZE_AFFINITY_MASK", "2")
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        ("", ""),
+        ("wrong compute order", "root GPU"),
+        ("no GPUs", "no visible compute GPU"),
+        ("missing", "missing Sysman"),
+        ("duplicate", "ambiguous Sysman"),
+        ("host only", "device-local"),
+        ("no modules", "device-local"),
+        ("repeated module", "ambiguous enumeration"),
+        ("over capacity", "device-local"),
+        ("unknown size", "memory state"),
+        ("free exceeds size", "memory state"),
+        ("init failed", "zesInit failed"),
+    ],
+)
+def test_native_join(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fault: str, reason: str
+):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
     monkeypatch.setattr(sys, "path", sys.path.copy())
-    card = SimpleNamespace(pci=address, device_id=11, memory=16 * GIB, ip="12.55.8", host_flag_polling=False)
+    cards = [
+        SimpleNamespace(pci=f"0000:0{i}:00.0", device_id=11, memory=16 * GIB, ip="12.55.8", host_flag_polling=False)
+        for i in (2, 7)
+    ]
     maps = ""
     for name in ("libze_loader.so.1", "libze_intel_gpu.so.1"):
         path = tmp_path / name
         path.write_bytes(name.encode())
         maps += f"mapping {path}\n"
 
-    def handles(*args: Any):
-        count, out = args[-2:]
-        count._obj.value = 1
-        if out is not None:
-            out[0] = 3
-        return 0
+    def handles(choices: dict[int, list[int]]):
+        def enumerate_handles(*args: Any):
+            key = args[0].value if len(args) == 3 else 0
+            values = choices[key]
+            count, out = args[-2:]
+            if out is not None:
+                assert count._obj.value == len(values)
+                out[:] = values
+            count._obj.value = len(values)
+            return 0
 
-    def properties(handle: object, out: Any):
+        return enumerate_handles
+
+    def zesInit(flags: int):  # noqa: N802
+        assert flags == 0
+        return int(fault == "init failed")
+
+    def properties(handle: ct.c_void_p, out: Any):
+        key = handle.value
+        assert key is not None
         row = out._obj
         if not hasattr(row, "stype"):
+            assert key == 12
             row.value = 65537
         elif row.stype == 1:
+            assert key == 12
             row.version = 42
-        elif row.stype == 3:
-            row.kind, row.vendor, row.device, row.uuid[0] = 1, 0x8086, 11, 5
+        elif row.stype == 0x20006:
+            row.kind = 1 if key in (22, 27) else 2
+            row.vendor, row.device, row.uuid[0] = 0x8086, 11, key
         elif row.stype == 0x10008:
-            row.address[1] = 2
+            row.address[1] = {22: 2, 27: 7}[key]
+        elif row.stype == 2:
+            assert ct.sizeof(row) == 56
+            bus = {31: 9, 32: 2, 37: 7}[key]
+            if key == 32 and fault == "missing":
+                return 1
+            if key == 31 and fault == "duplicate":
+                bus = 7
+            ct.c_uint32.from_buffer(row, 20).value = bus
+        elif row.stype == 0xB:
+            assert ct.sizeof(row) == 48
+            ct.c_uint32.from_buffer(row, 28).value = int(key != 40 and fault != "host only")
         else:
             assert row.stype == 0x1E
-            row.free = 15 * GIB
+            assert ct.sizeof(row) == 40
+            free, size = {41: (7, 8), 42: (8, 8), 47: (0, 16)}[key]
+            if key == 41:
+                if fault == "unknown size":
+                    free = size = 0
+                if fault == "free exceeds size":
+                    free = 9
+                if fault == "over capacity":
+                    size = 9
+            ct.c_uint64.from_buffer(row, 24).value = free * GIB
+            ct.c_uint64.from_buffer(row, 32).value = size * GIB
         return 0
 
     ze = MagicMock()
-    ze.zeDriverGet = ze.zeDeviceGet = ze.zesDeviceEnumMemoryModules = handles
+    ze.zeDriverGet = handles({0: [10, 11] if fault == "no GPUs" else [10, 11, 12, 13]})
+    order = [27, 21, 22] if fault == "wrong compute order" else [22, 21, 27]
+    ze.zeDeviceGet = handles({10: [], 11: [20], 12: order})
+    ze.zesInit = zesInit
+    ze.zesDriverGet = handles({0: [14, 15]})
+    ze.zesDeviceGet = handles({14: [37, 31], 15: [32]})
+    modules = {"no modules": [], "repeated module": [41, 41]}.get(fault, [41, 40, 42])
+    ze.zesDeviceEnumMemoryModules = handles({32: modules, 37: [47]})
     ze.zeDriverGetProperties = ze.zeDriverGetApiVersion = ze.zeDeviceGetProperties = properties
-    ze.zeDevicePciGetPropertiesExt = ze.zesMemoryGetState = properties
+    ze.zeDevicePciGetPropertiesExt = ze.zesDevicePciGetProperties = properties
+    ze.zesMemoryGetProperties = ze.zesMemoryGetState = properties
     with (
-        patch("engine.api.native.cards", return_value=[card]) as discover,
+        patch("engine.api.native.cards", return_value=cards) as discover,
         patch("ctypes.CDLL", return_value=ze),
         patch.object(Path, "read_text", return_value=maps),
         patch("sys.stdin", io.StringIO('{"probe":true}')),
     ):
-        if address != "0000:02:00.0":
-            with pytest.raises(ValueError, match="root GPU"):
+        if reason:
+            with pytest.raises(ValueError, match=reason):
                 runpy.run_path("tools/verify_worker.py", run_name="__main__")
             return
         runpy.run_path("tools/verify_worker.py", run_name="__main__")
@@ -239,16 +307,17 @@ def test_native_join(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: py
     data = parse(capsys.readouterr().out.encode())
     assert data["driver"] == "42"
     assert data["runtime"].startswith("1.1:")
-    assert data["mask"] == "2"
+    assert data["mask"] == "2,7"
     assert data["rows"] == [
         dict(
-            pci=address,
-            uuid="05" + "00" * 15,
+            pci=f"0000:0{bus}:00.0",
+            uuid=uuid + "00" * 15,
             vendor=0x8086,
             ip="12.55.8",
             discrete=True,
             host_flag_polling=False,
             memory=16 * GIB,
-            free=15 * GIB,
+            free=free,
         )
+        for bus, uuid, free in ((2, "16", 15 * GIB), (7, "1b", 0))
     ]
