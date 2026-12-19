@@ -8,7 +8,7 @@ import re
 import stat
 import sys
 from pathlib import Path, PureWindowsPath
-from typing import NamedTuple, TypeGuard, cast
+from typing import Any, NamedTuple, TypeGuard, cast
 
 _Record = dict[str, object]
 
@@ -218,6 +218,28 @@ def _load(manifest: Path, requested: list[str]) -> dict[str, list[_File]]:
 
 
 REFERENCE = Path(__file__).resolve().parents[1] / "reference"
+_DOWNLOADS_SHA256 = "f438e49e3571927e5436fa1f6512a3918f146dbf84ab82629161767342e46c1d"
+
+
+def downloads() -> dict[str, Any]:
+    """Read the checkout's pinned download list. Raise ValueError on any change to its bytes."""
+    path = REFERENCE / "downloads.json"
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != _DOWNLOADS_SHA256:
+        raise ValueError(f"{path}: wrong download manifest sha256")
+    return json.loads(raw)
+
+
+def mtp_pins(head: dict[str, Any]) -> dict[str, tuple[int, str]]:
+    """Return filename to (bytes, SHA-256) for a download list's MTP head, including its flat manifest.
+    Read tensor pins only from the authenticated checkout copy. Raise ValueError on a manifest mismatch."""
+    path = REFERENCE.parent / head["manifest"]
+    raw = path.read_bytes()
+    pin = (len(raw), hashlib.sha256(raw).hexdigest())
+    if pin != (head["size"], head["sha256"]):
+        raise ValueError(f"{path}: wrong MTP manifest size or sha256")
+    tensors: dict[str, Any] = json.loads(raw)
+    return {"mtp-manifest.json": pin, **{name: (t["bytes"], t["sha256"]) for name, t in tensors.items()}}
 
 
 def reference_pins() -> dict[str, tuple[int, str]]:

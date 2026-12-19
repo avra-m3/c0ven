@@ -12,7 +12,7 @@ import gguf
 import numpy as np
 import pytest
 
-from tools import check
+from tools import check, fixtures
 
 
 def _model(path: Path, width: int, *, embedded: bool = False, tensor: str = "output.weight") -> None:
@@ -47,7 +47,25 @@ def assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     mtp = tmp_path / "models/mtp"
     mtp.mkdir()
     (mtp / "mtp.weight").write_bytes(b"\x80\x3f")
-    (mtp / "mtp-manifest.json").write_text('{"mtp.weight":{"dtype":"BF16","shape":[1]}}')
+
+    # Independent tiny checkpoints stand in for the two public download records.
+    def pin(value: bytes) -> dict[str, object]:
+        return {"size": len(value), "sha256": hashlib.sha256(value).hexdigest()}
+
+    heads: dict[str, dict[str, object]] = {}
+    files: dict[str, dict[str, object]] = {}
+    for family, prefix, tensor_name, value, shape in (
+        ("flash-next", "", "mtp.weight", b"\x80\x3f", [1]),
+        ("qwen4", "qwen4/", "mtp.fc_embedding.weight", b"\x00\x00", [1, 1]),
+    ):
+        files[prefix + "dflash/config.json"] = pin(b"{}")
+        files[prefix + "dflash/model.safetensors"] = pin(b"weights")
+        tensor = {"dtype": "BF16", "shape": shape, "bytes": len(value), "sha256": hashlib.sha256(value).hexdigest()}
+        manifest = tmp_path / f"{family}.json"
+        manifest.write_text(json.dumps({tensor_name: tensor}))
+        heads[family] = {"manifest": str(manifest), **pin(manifest.read_bytes())}
+    (tmp_path / "models/mtp/mtp-manifest.json").write_bytes((tmp_path / "flash-next.json").read_bytes())
+    monkeypatch.setattr(fixtures, "downloads", lambda: {"files": files, "mtp": heads})
     (tmp_path / "models/mmproj-Qwen3.8-Flash-Next-BF16.gguf").write_bytes(b"projector")
     monkeypatch.setattr(check, "FLASH_CPU_PROJECTOR", (9, hashlib.sha256(b"projector").hexdigest()))
     _model(tmp_path / "flash.gguf", 2560)
@@ -81,6 +99,34 @@ def _run(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
 
 def test_preflight_only(assets: Path, monkeypatch: pytest.MonkeyPatch):
     assert _run(monkeypatch, "--preflight-only") == 0
+
+
+@pytest.mark.parametrize(
+    "name", ["dflash/model.safetensors", "dflash/config.json", "mtp/mtp.weight", "mtp/mtp-manifest.json"]
+)
+def test_changed_drafter(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str):
+    path = assets / "models" / name
+    cache = assets / "identities.json"
+    digests = fixtures.Digests()
+    digests.digest(path, path.stat())
+    cache.write_text(json.dumps(digests.entries))
+    args = ("--preflight-only", "--no-served", "--identities", str(cache))
+    assert _run(monkeypatch, *args) == 0
+    original = path.read_bytes()
+    path.write_bytes(
+        original.replace(b'"bytes": 2', b'"bytes": 4') if name.endswith("manifest.json") else b"x" * len(original)
+    )
+    assert _run(monkeypatch, *args) == 1
+    assert f"{path}: wrong sha256" in capsys.readouterr().out
+
+
+def test_changed_served_drafter(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    shutil.copytree(assets / "models/dflash", assets / "served")
+    args = ("--preflight-only", "--engine-arg=--draft-dir=served")
+    assert _run(monkeypatch, *args) == 0
+    (assets / "served/model.safetensors").write_bytes(b"changed")
+    assert _run(monkeypatch, *args) == 1
+    assert "served/model.safetensors: wrong sha256" in capsys.readouterr().out
 
 
 def test_snapshot_shard_paths(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
@@ -254,8 +300,7 @@ def test_qwen4_drafters(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: p
     args = ("--preflight-only", "--test-profile", "qwen4")
     assert _run(monkeypatch, *args) == 1
     assert f"{assets}/mtp/mtp-manifest.json" in capsys.readouterr().out
-    tensor = {"mtp.fc_embedding.weight": {"dtype": "BF16", "shape": [1, 1]}}
-    (assets / "mtp/mtp-manifest.json").write_text(json.dumps(tensor))
+    (assets / "mtp/mtp-manifest.json").write_bytes((assets / "qwen4.json").read_bytes())
     (assets / "mtp/mtp.fc_embedding.weight").write_bytes(b"\x00\x00")
     bad = "--engine-arg=--draft-dir=missing"
     assert _run(monkeypatch, *args, bad) == 1
@@ -268,6 +313,10 @@ def test_qwen4_drafters(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: p
     assert "mmproj-BF16.gguf: wrong size" in capsys.readouterr().out
     monkeypatch.setattr(check, "QWEN4_CPU_PROJECTOR", (9, hashlib.sha256(b"projector").hexdigest()))
     assert _run(monkeypatch, *args, "--engine-arg=--draft-dir=df") == 0
+    (assets / "df/model.safetensors").write_bytes(b"changed")
+    assert _run(monkeypatch, *args, "--no-served") == 1
+    assert "df/model.safetensors: wrong sha256" in capsys.readouterr().out
+    (assets / "df/model.safetensors").write_bytes(b"weights")
     (assets / "reference/qwen4/vision/vid64.emb").write_bytes(b"candidate")
     assert _run(monkeypatch, *args) == 1
     assert "reference/qwen4/vision/vid64.emb" in capsys.readouterr().out

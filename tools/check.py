@@ -583,13 +583,37 @@ def _model(label: str, path: Path, profile: str) -> None:
         raise Stop(f"{label}: expected {profile} at {path}, got {arch} with embedding length {width}")
 
 
-def _drafter(label: str, directory: Path, kind: str | None = None) -> None:
+def _draft_pins(profile: str, kind: str) -> dict[str, tuple[int, str]]:
+    data = fixtures.downloads()
+    if kind == "mtp":
+        return fixtures.mtp_pins(data["mtp"][profile])
+    prefix = "qwen4/" if profile == "qwen4" else ""
+    files = data["files"]
+    if kind == "dflash":
+        prefix += "dflash/"
+        names = ["config.json", "model.safetensors"]
+    else:
+        names = [Path(p).name for p in files if Path(p).parent == Path(prefix) and p.endswith(".gguf")]
+    return {name: (files[prefix + name]["size"], files[prefix + name]["sha256"]) for name in names}
+
+
+def _verify_draft_file(path: Path, pin: tuple[int, str], digests: fixtures.Digests) -> None:
+    # A loose tensor directory may link to a read-only model store. Check the bytes at each selected target.
+    target = path.resolve()
+    fixtures.verify(target.parent, digests, pins={target.name: pin})
+
+
+def _drafter(label: str, directory: Path, profile: str, digests: fixtures.Digests, kind: str | None = None) -> None:
     if not directory.is_dir():
         raise Stop(f"{label}: missing or not a directory: {directory}")
     weights = directory / "model.safetensors"
     if kind == "dflash" or (kind is None and weights.is_file()):
         _file(label, weights)
         _file(label, directory / "config.json")
+        if profile == "qwen4" and (directory / "draft-vocab.u32").exists():
+            raise Stop(f"{label}: unpinned drafter vocabulary: {directory}/draft-vocab.u32")
+        for name, pin in _draft_pins(profile, "dflash").items():
+            _verify_draft_file(directory / name, pin, digests)
         return
     if weights.is_file() or (directory / "dflash-manifest.json").is_file():
         raise Stop(f"{label}: expected flat MTP tensors, found DFlash data in {directory}")
@@ -615,6 +639,8 @@ def _drafter(label: str, directory: Path, kind: str | None = None) -> None:
         _file(label, path)
         if path.stat().st_size != 2 * math.prod(dims):
             raise Stop(f"{label}: {path} does not match BF16 shape {dims}")
+    for name, pin in _draft_pins(profile, "mtp").items():
+        _verify_draft_file(directory / name, pin, digests)
 
 
 @dataclass
@@ -713,7 +739,7 @@ class Check:
             for kind in ("dflash", "mtp"):
                 key = f"FLASH_{kind.upper()}_DIR"
                 draft = Path(env.get(key, directory / kind)).resolve()
-                _drafter(key, draft, kind)
+                _drafter(key, draft, args.test_profile, digests, kind)
                 self.test_env[key] = str(draft)
             projector = directory / "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
             _file("encoder projector", projector)
@@ -725,7 +751,7 @@ class Check:
                 if not env.get(key):
                     raise Stop(f"missing {key}")
                 directory = Path(env[key]).resolve()
-                _drafter(key, directory, kind)
+                _drafter(key, directory, args.test_profile, digests, kind)
                 self.test_env[key] = str(directory)
 
     def _served_inputs(self, digests: fixtures.Digests, listed: set[Path]) -> None:
@@ -747,10 +773,16 @@ class Check:
                     if path.is_file():
                         try:
                             qwen_family.read_draft_shapes(path, engine.model, engine.table_cache)
+                            shards = qwen_family.file_table(engine.model, engine.table_cache).shard_paths
+                            pins = _draft_pins(args.test_profile, "embedded")
+                            for shard in shards:
+                                if shard.name not in pins:
+                                    raise Stop(f"--draft-dir: unpinned embedded MTP shard: {shard}")
+                                _verify_draft_file(shard, pins[shard.name], digests)
                         except (OSError, ValueError) as exc:
                             raise Stop(f"--draft-dir: {path}: {exc}") from exc
                     else:
-                        _drafter("--draft-dir", path)
+                        _drafter("--draft-dir", path, args.test_profile, digests)
 
         claim = {"prompt": "long", "near-full": "long-two"}.get(args.claim)
         pins = {p: (size, h) for s, (p, size, h) in LONG_FILES.items() if s == claim or not self.skip.get(s)}
@@ -1273,7 +1305,7 @@ def main() -> None:
     p.add_argument("--fixture-manifest", type=Path, help="trusted cases for this check")
     p.add_argument("--fixture-root", type=Path, help="bundle root (defaults to FLASH_REF_DIR)")
     p.add_argument("--fixture-case", action="append", help="case to verify; repeat for more (default: all)")
-    p.add_argument("--identities", type=Path, help="trusted local cache from tools.fixtures verify --write-identities")
+    p.add_argument("--identities", type=Path, help="trusted cache from tools.check_fetch or tools.fixtures verify")
     p.add_argument("--out", type=Path, required=True, help="directory for results.jsonl, summary.md and the logs")
     p.add_argument(
         "--test-profile", choices=("flash-next", "qwen4"), default="flash-next", help="which model tests to run"
@@ -1298,7 +1330,7 @@ def main() -> None:
     p.add_argument("--pause", type=float, default=10, help="seconds between runs, for the cards to settle")
     p.add_argument("--mem-floor", type=float, default=22, help="GiB of MemAvailable under which a run is stopped")
     a = p.parse_args()
-    if (a.fixture_root or a.fixture_case or a.identities) and not a.fixture_manifest:
+    if (a.fixture_root or a.fixture_case) and not a.fixture_manifest:
         p.error("--fixture-manifest is needed for bundle options")
     if a.model is None:
         key = "QWEN4_35B_GGUF" if a.test_profile == "qwen4" else "FLASH_MODEL"

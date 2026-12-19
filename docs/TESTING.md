@@ -77,14 +77,16 @@ uv run --locked python -m tools.check_fetch --dir "$models" --write-identities "
 uv run --locked python -m tools.check_fetch --dir "$models" --offline
 export FLASH_MODEL_DIR="$models"
 export FLASH_MODEL="$models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
-uv run --locked python -I tools/check.py --a . --preflight-only --out /tmp/check-flash
+uv run --locked python -I tools/check.py --a . --preflight-only --out /tmp/check-flash \
+  --identities "$HOME/check-identities.json"
 uv run --locked python -I tools/check.py --a . --preflight-only --out /tmp/check-qwen4 \
+  --identities "$HOME/check-identities.json" \
   --test-profile qwen4 --model "$models/qwen4/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" \
   --qwen4-dflash-dir "$models/qwen4/dflash" --qwen4-mtp-dir "$models/qwen4/mtp"
 ```
 
 Use `--a .` only to check inputs. For a comparison give `--a` the baseline checkout.
-`--offline` repeats the full file check without writing model files. The
+`--offline` repeats the full file check without writing files. It cannot be combined with `--write-identities`. The
 [download list](../reference/downloads.json) pins Hub revisions, byte counts and SHA-256 values.
 The tokenizer and template are in each model's GGUF metadata. Whole files need no conversion.
 For MTP, `tools.mtp_fetch` requests the exact bytes of each tensor and copies the repository's flat
@@ -208,6 +210,10 @@ outcome, including extra tests. A failure in any test stops the check. The step'
 `ctest-<step>.log` and `ctest-<step>.xml`.
 
 Pass `--fixture-manifest manifest.json --fixture-root bundle --identities identities.json` for a verified bundle.
+The default inputs also accept `--identities` alone. Preflight checks the CTest drafters and each server's
+selected drafter against the download pins. A loose MTP head needs the exact flat manifest and every tensor.
+An embedded head needs the pinned model shards. DFlash needs the pinned config and weights; the optional
+Qwen4 `draft-vocab.u32` has no pinned calibration and blocks the check.
 Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR` or `reference/`.
 Both profiles require `.grid`, `.u8` and `.emb` files for `img8`, `img64`, `img192`, `img252`, `img4096`,
 `vid64` and `vid252`. The runner pins the reference manifest, including both projector hashes.
