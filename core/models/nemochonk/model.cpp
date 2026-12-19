@@ -18,6 +18,7 @@
 #include "load/safetensors.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
+#include "models/nemochonk/head.h"
 #include "models/nemochonk/mixers.h"
 #include "models/nemochonk/moe.h"
 #include "models/nemochonk/pair.h"
@@ -105,8 +106,8 @@ class Nano final : public Model {
   LoadInfo load;
   StepStats stats;
   std::bitset<72> missed;
-  struct Lane {
-    uint16_t *residual, *shortcut, *collapsed, *norm, *block, *sum;
+  struct Lane : HeadBuffers<E> {
+    uint16_t *residual, *shortcut, *block, *sum;
     uint16_t *target, *deferred, *draft_hidden[2];
     uint32_t *ids, *counts, *one, *indices, *got;
     float *logits, *values, *partial, *remote;
@@ -162,8 +163,9 @@ class Nano final : public Model {
         h.read(q, rows, d.residual + size_t(row) * 3 * E, "wide_residual_readout", "norm", d.collapsed, d.norm);
       const auto *count = chain || rows > 1 ? d.counts : d.one;
       const void *none = nullptr;
+      const auto *input = d.input(q, row, rows, normalized);
       q.launch(lib.get(c, "common", "mv_xmx_bf16"),
-               {h.trunk().at("output.weight"), width, E, E, d.norm + (normalized ? row * E : 0),
+               {h.trunk().at("output.weight"), width, E, E, input,
                 count, d.logits, width, 0u, 1.f, width, 4u, none},
                width / 16, 1, 1, 64);
       q.launch(lib.get(c, "common", "topk_rows"),
@@ -700,7 +702,7 @@ class Nano final : public Model {
         capacity(o.prompt_chunk),
         k(o.candidates),
         slots(o.slots) {
-    const size_t rows = (capacity + 7) / 8 * 8;
+    const size_t rows = HeadBuffers<E>::padded_rows(capacity);
     load.cards = rt.ncards();
     if (load.cards == 2) pair.emplace(rt, lib, Moe::rounds);
     if (!weights.draft_experts.empty()) history.resize(o.slots);
@@ -712,8 +714,7 @@ class Nano final : public Model {
       auto u32 = [&](size_t n) { return static_cast<uint32_t *>(rt.alloc_device(h.card, n * 4)); };
       d.residual = bf(rows * 3 * E);
       d.shortcut = bf(rows * 3 * E);
-      d.collapsed = bf(rows * E);
-      d.norm = bf(rows * E);
+      d.allocate(capacity, bf);
       if (!weights.draft_experts.empty()) {
         d.target = bf(rows * E);
         d.deferred = bf(size_t(o.slots) * E);

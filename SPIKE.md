@@ -149,6 +149,36 @@ respectively, including the failed prefill. `events.log` shows no
 copy-engine reset, binding error or Qwen wake. `commands.txt` identifies
 the harness and raw inputs, picks and metrics.
 
+### Prompt head input bounds
+
+[`mv_xmx_bf16`](kernels/common.cl) reads eight BF16 rows before it
+limits stores to the live count. For a captured prompt of length `n`,
+the last row starts at `n - 1`. At `a9d66107` the head passes that
+address directly. Its exclusive read end is `n + 7` rows. With 2,368
+allocated rows, length 2,361 fits exactly. Length 2,362 exceeds the
+allocation by 6,144 bytes per card and 2,368 by 43,008 bytes
+(`7 × 3,072 × 2`). This is a possible cause of the resets in
+`checks-8e1/`; the logs do not identify the faulting instruction.
+
+The [head](core/models/nemochonk/head.h) uses the normalized address
+when eight rows fit. Otherwise it copies the live BF16 row to the start
+of the same card's collapse scratch after normalization. Both buffers
+round the positive chunk capacity up to a multiple of eight. The copy
+needs no extra device allocation or planner allowance. Fresh readouts,
+chained verification and draft decode start at row zero. The other
+Nano XMX projections use eight-row steps in padded buffers or fixed
+tiles, including the MTP input projection.
+
+Run `ctest -R '^nemochonk_head_test$' -V` in the build directory.
+The [host test](core/tests/nemochonk_head_test.cpp) uses the production
+allocation and address selection with host storage and `memcpy`. It
+checks the eight-row extent and every live BF16 word for each prompt
+length through capacities 1, 8, 9, 31, 2,367, 2,368 and 2,369, and
+decode widths 1–8. With the original `return norm + (normalized ? row
+* E : 0);` in `input`, the first failure at capacity 2,368 is length
+2,362. All cases pass with the copy. This checks neither device command
+execution nor recovery of the 8,192-token request.
+
 ## Draft history and catch-up
 
 The two-card `open_verifier` captures `d.norm` for every target row
