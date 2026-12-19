@@ -67,15 +67,49 @@ says otherwise.
 
 ## Test data
 
+From a clean checkout, choose a model directory on a filesystem that supports direct reads
+([MODEL_FILES.md](MODEL_FILES.md)). These commands need no GPU. The download includes both Qwen4
+quants, the Flash-Next IQ3_S shards, both projectors and both sets of DFlash and MTP weights.
+
+```bash
+models=$HOME/c0ven-models
+uv run --locked python -m tools.check_fetch --dir "$models" --write-identities "$HOME/check-identities.json"
+uv run --locked python -m tools.check_fetch --dir "$models" --offline
+export FLASH_MODEL_DIR="$models"
+export FLASH_MODEL="$models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
+uv run --locked python -I tools/check.py --a . --preflight-only --out /tmp/check-flash
+uv run --locked python -I tools/check.py --a . --preflight-only --out /tmp/check-qwen4 \
+  --test-profile qwen4 --model "$models/qwen4/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf" \
+  --qwen4-dflash-dir "$models/qwen4/dflash" --qwen4-mtp-dir "$models/qwen4/mtp"
+```
+
+Use `--a .` only to check inputs. For a comparison give `--a` the baseline checkout.
+`--offline` repeats the full file check without writing model files. The
+[download list](../reference/downloads.json) pins Hub revisions, byte counts and SHA-256 values.
+The tokenizer and template are in each model's GGUF metadata. Whole files need no conversion.
+For MTP, `tools.mtp_fetch` requests the exact bytes of each tensor and copies the repository's flat
+manifest beside them ([commands and ranges](MODEL_FILES.md#the-mtp-layer)). The Hub publishes hashes for
+whole shards; the flat manifests give each range's hash. No full BF16 checkpoint is needed.
+
+The [reference manifest](../reference/manifest.json) covers the checkout's inputs and answers.
+`tools.fixtures verify --manifest reference/manifest.json --root reference --model-root "$models"`
+checks them and the two projectors. `--model-root` moves only model roles (including drafters,
+tokenizers and templates) out of the bundle root. Omit it for a self-contained bundle.
+The [encoder recipe](../tools/vision_refs/README.md) gives the synthetic inputs, NASA photograph
+credit and preprocessing. The transcripts use this repository's MIT-licensed source, tests and docs
+([prompt sources](measurements/REFERENCE_OUTPUTS.md)). The KL dumps and encoder rows are numeric
+outputs. The model terms are [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/de4b8e4d43b917e7706784d8bb445c9af86a3540/LICENSE)
+and [Apache 2.0 for Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920).
+
 | Data | Where | Found by |
 | --- | --- | --- |
 | Small vectors (a few KB): wrapper results, hand-made kernel inputs | committed, beside the tests | relative path |
 | The reference prompts and greedy tokens | committed, `reference/` | relative path |
-| The BF16 base dump, `kl-base-bf16.bin` (41 MB) | not in Git; [REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-kl-set) says how to make it and gives its sha256 | `FLASH_REF_DIR` |
+| The BF16 base dump, `kl-base-bf16.bin` (41 MB) | committed, `reference/` ([REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-kl-set)) | `FLASH_REF_DIR`, default `reference/` |
 | The Qwen4 BF16 base dump, `qwen4-kl-base-bf16.bin` (41 MB) | committed, `reference/` ([REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-qwen4-base)) | absolute path from CMake |
 | llama.cpp's KL base (8.1 GB) | not distributed, and read by no check; [REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md) says how to make it | `FLASH_REF_DIR` |
-| The check's long prompts, `check/long-255k.json` and `check/prompts-2x240k.json` (0.8 and 1.6 MB) | not in Git; `tools/fixtures.py` holds their sizes and sha256 | `FLASH_REF_DIR` |
-| Flash-Next encoder rows | `$FLASH_REF_DIR/vision` ([record](measurements/MEASUREMENTS.md#2026-10-17-encoder-reference)) | `FLASH_REF_DIR` |
+| The check's long prompts, `check/long-255k.json` and `check/prompts-2x240k.json` (0.8 and 1.6 MB) | committed, `reference/check/` | `FLASH_REF_DIR`, default `reference/` |
+| Flash-Next encoder rows | `reference/vision` | CMake; the runner accepts `FLASH_REF_DIR/vision` after checking the pins |
 | Qwen4 encoder rows | `reference/qwen4/vision` in the checkout | absolute path from CMake |
 | The model | the machine, `/models` in the container ([MODEL_FILES.md](MODEL_FILES.md)) | `FLASH_MODEL_DIR`, default `/models` |
 | DeepSeek-V4.1-Flash's first GGUF shard, for `tests/end_to_end/deepseek41/` | the machine | `DEEPSEEK41_MODEL_DIR`, no default |
@@ -174,16 +208,18 @@ outcome, including extra tests. A failure in any test stops the check. The step'
 `ctest-<step>.log` and `ctest-<step>.xml`.
 
 Pass `--fixture-manifest manifest.json --fixture-root bundle --identities identities.json` for a verified bundle.
-Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR`. The encoder
-edge requires the `.grid`, `.u8` and `.emb` files for `img8` on both profiles and `img64`, `img252`, `vid64`
-and `vid252` on Flash-Next. `tools/fixtures.py` pins these files and the Qwen4 projector.
+Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR` or `reference/`.
+Both profiles require `.grid`, `.u8` and `.emb` files for `img8`, `img64`, `img192`, `img252`, `img4096`,
+`vid64` and `vid252`. The runner pins the reference manifest, including both projector hashes.
 Any additional `.emb` in the selected directory must be an `expected_files` entry.
 Select `.emb` answers in one directory per run. The runner sets
 `ENGINE_ENCODER_REF_DIR` to that directory for both builds. Without bundle answers it uses the defaults in the
 table above. The `encoder` row in `results.jsonl` requires every pinned and selected embedding by file stem.
 A missing, skipped, extra or incomplete subcase blocks the check. Each comparison needs a mean row cosine of
 at least 0.999 and a minimum of at least 0.95.
-The Flash-Next encoder reads `mmproj-Qwen3.8-Flash-Next-BF16.gguf` in `FLASH_MODEL_DIR` (default `/models`).
+The Flash-Next encoder reads `mmproj-Qwen3.8-Flash-Next-BF16.gguf` in `FLASH_MODEL_DIR`.
+The runner defaults that directory to the Flash-Next shard's parent. It checks both `dflash/` and `mtp/`
+there for the Flash-Next CTests. Set `FLASH_DFLASH_DIR` or `FLASH_MTP_DIR` to override their paths.
 The Qwen4 encoder reads `mmproj-BF16.gguf` beside `QWEN4_35B_GGUF`.
 
 For Qwen4, pass `--test-profile qwen4` and the Qwen4 first shard to `--model` or `QWEN4_35B_GGUF`.
