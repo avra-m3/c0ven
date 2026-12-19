@@ -6,6 +6,7 @@ import math
 import os
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from itertools import pairwise
@@ -622,3 +623,66 @@ def finish(
         raise
     _publish(outcome, _record(attempt, plan, kind=kind, reason=reason, end=asdict(end), receipt_sha256=_digest(data)))
     _seal(path, data, failures)
+
+
+def run_block(
+    root: Path,
+    plan: Comparison,
+    block: int,
+    runner: check.Check,
+    boundary: Callable[[], Boundary],
+    *,
+    history: verify_budget.History | None = None,
+) -> Progress:
+    """Run one one-based ABBA group under the caller's lock and live guard. Supply the frozen
+    directory, plan rebuilt from verified inputs, preflighted runner with both builds ready, cumulative
+    guard sampler and local cost history. The caller owns seed isolation and host eligibility.
+
+    Return checked progress. Admission errors, guard stops and candidate failures raise as in begin
+    and finish. A crash or missing final accounting requires explicit reconciliation. Never retry here.
+    """
+    ordered = groups(plan.cases)
+    _require(type(block) is int and 1 <= block <= len(ordered), "invalid block")
+    cases = ordered[block - 1]
+    contract = plan.served[block - 1]
+    config = cases[0].setup.config
+    names = tuple(case.workload for case in cases)
+    if contract is None or config not in check.CONFIGS:
+        raise ValueError("expected a served ABBA configuration")
+    _require(
+        tuple(runner.command("A", config)) == contract.command_a
+        and tuple(runner.command("B", config)) == contract.command_b,
+        "different server command",
+    )
+    _require(
+        check.git(runner.a, "rev-parse", "HEAD") == plan.base and check.git(runner.b, "rev-parse", "HEAD") == plan.head,
+        "different checkout",
+    )
+    _require(runner.args.mem_floor == plan.floor_gib, "different memory floor")
+    _require((1 if config == "one-card" else runner.devices) == len(plan.profile.devices), "different device count")
+    attempt = begin(root, plan, block, boundary(), history, built=frozenset(("A", "B")))
+    end = attempt.start
+    sampled = 0
+
+    def guard(run: check.Run) -> None:
+        nonlocal end, sampled
+        previous, end = end, boundary()
+        sampled = run.n
+        _advance(previous, end, plan)
+        _require(run.mem_low_gib >= plan.floor_gib, "memory below floor")
+        _require(0 <= run.swapped_pages <= end.pages - previous.pages, "inconsistent leg swap")
+
+    bound = runner.for_attempt(attempt.directory, plan.plan_id, attempt.number, block)
+    early = bound.check_quick if config == "deployed" and names == check.QUICK else None
+    try:
+        bound.round(config, names, early, after_leg=guard)
+    except check.CandidateStop as exc:
+        finish(root, plan, attempt, end, "candidate", reason=str(exc))
+        raise
+    except Exception as exc:
+        if sampled != len(bound.runs):
+            end = boundary()
+        finish(root, plan, attempt, end, "guard", reason=str(exc) or type(exc).__name__)
+        raise
+    finish(root, plan, attempt, end, "complete")
+    return progress(root, plan)

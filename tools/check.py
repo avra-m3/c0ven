@@ -645,6 +645,10 @@ class Blocked(Stop):
     """Required evidence or hardware is missing."""
 
 
+class CandidateStop(Stop):
+    """A B leg failed or exceeded the comparison limits."""
+
+
 def _private_output(path: Path, *, append: bool) -> BinaryIO:
     # Never truncate on open: validate the opened inode before changing permissions or contents.
     flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
@@ -797,7 +801,7 @@ class Check:
         self.runs: list[Run] = []
         self._attempt = time.time_ns()
         self._sequence = itertools.count()
-        self._blocks = itertools.count(1)
+        self._blocks: Iterator[int] = itertools.count(1)
         self._configured: dict[Path, Rec] = {}
         self._requested: str | None = None
         self.steps: list[Step] = []
@@ -1045,6 +1049,35 @@ class Check:
             raise Stop(line)
         return line
 
+    def command(self, arm: str, config: str) -> list[str]:
+        """Return fresh server arguments for arm A or B. Unknown configurations raise KeyError."""
+        return [
+            str(self.tree(arm) / ".venv/bin/python"),
+            "-m",
+            "frontend",
+            "--model",
+            str(self.args.model),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.args.port),
+            *CONFIGS[config][0],
+            *self.engine_args,
+        ]
+
+    def for_attempt(self, out: Path, plan_id: str, attempt: int, block: int) -> Check:
+        """Bind one round to an admitted directory, frozen digest and one-based attempt and block.
+        The copy owns its run history and counters. Keep shared preflight inputs fixed through the round.
+        """
+        runner = copy.copy(self)
+        runner.out = out
+        runner._plan_id = plan_id
+        runner._attempt = attempt
+        runner._blocks = iter((block,))
+        runner._sequence = itertools.count()
+        runner.runs = []
+        return runner
+
     def served(self, arm: str, config: str, scenarios: Sequence[str], *, block: int | None = None, leg: int = 1) -> Run:
         """Run a fresh server. A standalone leg gets its own block; round supplies both indices for ABBA."""
         run = Run(len(self.runs) + 1, arm, config, tuple(scenarios), start=utc())
@@ -1076,25 +1109,12 @@ class Check:
                 events.write((event.to_json() + "\n").encode())
 
         tree = self.tree(arm)
-        flags, extra = CONFIGS[config]
         env = (
             self._gpu_env(one_card=config == "one-card")
-            | extra
+            | CONFIGS[config][1]
             | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so")}
         )
-        cmd = [
-            str(tree / ".venv/bin/python"),
-            "-m",
-            "frontend",
-            "--model",
-            str(self.args.model),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(self.args.port),
-            *flags,
-            *self.engine_args,
-        ]
+        cmd = self.command(arm, config)
         log = self.out / f"server-{self._attempt}-{run.n:02d}-{arm}-{config}.log"
         emit(
             "start",
@@ -1237,18 +1257,24 @@ class Check:
         config: str,
         scenarios: Sequence[str],
         after_b1: Callable[[Run, Run], None] | None = None,
+        *,
+        after_leg: Callable[[Run], None] | None = None,
     ) -> list[Run]:
-        """One ABBA round. Each B run fails against the A run before it; `after_b1` may stop the round early."""
+        """Return fresh ABBA runs for config and ordered scenarios. Check guards after each settled leg
+        and call after_b1 with A1 and B1 after comparison. Stop or callback errors abort the round.
+        """
         out: list[Run] = []
         block = next(self._blocks)
         for leg, arm in enumerate("ABBA", 1):
             run = self.served(arm, config, scenarios, block=block, leg=leg)
             out.append(run)
+            if after_leg:
+                after_leg(run)
             if arm == "B":
                 a = out[0]
                 bad = run.failures + (against_a(a, run) if not a.failures else [])
                 if bad:
-                    raise Stop(f"run {run.n} (B): {'; '.join(bad)}")
+                    raise CandidateStop(f"run {run.n} (B): {'; '.join(bad)}")
                 if len(out) == 2 and after_b1:
                     after_b1(a, run)
             elif run.failures:
@@ -1284,11 +1310,13 @@ class Check:
     def slow(self, runs: Sequence[Run]) -> list[str]:
         return slower([r for r in runs if r.arm == "A"], [r for r in runs if r.arm == "B"], QUICK)
 
-    def step3(self) -> tuple[Step, list[Run]]:
-        def early(a1: Run, b1: Run) -> None:
-            if slow := quick_stop(a1, b1):
-                raise Stop(f"needs work: B1 slower than A1 by more than twice the spread: {'; '.join(slow)}")
+    @staticmethod
+    def check_quick(a1: Run, b1: Run) -> None:
+        """Raise CandidateStop if any quick scenario exceeds twice its usual spread on B1 against A1."""
+        if slow := quick_stop(a1, b1):
+            raise CandidateStop(f"needs work: B1 slower than A1 by more than twice the spread: {'; '.join(slow)}")
 
+    def step3(self) -> tuple[Step, list[Run]]:
         # The host is read here, after the GPU tests and with no server up, so the check's own work does not count.
         self.host = self.fingerprint()
         self.base = self.load_base()
@@ -1301,7 +1329,7 @@ class Check:
                 return Step("3. Quick round", ran, "pass"), []
             say(f"slower than main's stored runs in {', '.join(slow)}: fresh ABBA rounds decide")
             screen = f"B B against main's stored runs, slower in {', '.join(slow)}; then "
-        runs = self.round("deployed", QUICK, early)
+        runs = self.round("deployed", QUICK, self.check_quick)
         if self.slow(runs):  # after one round, chance alone gives this 1 time in 6
             runs += self.round("deployed", QUICK)
         self.save_base(runs)
