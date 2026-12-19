@@ -87,6 +87,68 @@ ordinary unlocked bytes, no HugeTLB, with 92,841/20,520 system swap
 pages in/out (`checks-8d2/qwen38.log`). There is no paired no-draft
 result or established cause.
 
+### Served draft timings before a device failure
+
+`checks-8e1/` records the [served benchmark](#served-benchmark-method)
+on two B60s at `fb06964b`, context 8,704, one slot. The first 8,192-token
+request with `--draft-max 1` fails before the first output token.
+`d11/server.log` reports `zeFenceHostSynchronize returned 0x70000001`.
+At 07:54:59.982 UTC on 2026-12-19, Loki records compute engine resets
+(`class=ccs`) on both 03:00.0 and 08:00.0, with memory CAT errors
+and unsuccessful fault responses (`-EINVAL`). The cause is unknown.
+No depth-two, depth-three, two-chat or separate profiling run follows.
+
+The ordinary `--no-draft` plan keeps 10,562 target experts on the cards.
+Drafting moves 634 to the host (2,119,041,024 B). The matched control
+runs `--no-draft` with the draft planner's expert tiers. Its 28 routing
+rows match the draft run byte for byte. Both keep 9,928 target experts
+on the cards. All 514 completed draft IDs match the matched control.
+The ordinary control first differs from the matched one at zero-based
+output indices 123, 16 and 74 in prompt length order, in every repeat.
+The ordinary comparison therefore includes different continuations.
+
+Each control gives the mean of three requests per length. The two
+draft samples are single observations, with no repeat or speedup claim.
+Prefill and net decode are scheduler tokens/s. TTFT is seconds to visible
+text. Gaps are mean per-request scheduler percentiles in ms. `analysis.log`
+also gives ranges for prefill, TTFT and gaps.
+
+| Plan | Prompt | Prefill | TTFT | Decode [range] | Gap p50 / p95 |
+|---|---:|---:|---:|---:|---:|
+| Ordinary | 128 | 117.68 | 1.13 | 44.72 [44.67–44.77] | 22.23 / 23.02 |
+| Matched | 128 | 103.20 | 1.29 | 44.51 [44.33–44.61] | 22.35 / 23.19 |
+| Depth 1 | 128 | 89.74 | 1.51 | 55.17 | 27.15 / 29.30 |
+| Ordinary | 2,048 | 403.58 | 5.10 | 44.33 [44.31–44.37] | 22.45 / 23.14 |
+| Matched | 2,048 | 376.61 | 5.47 | 43.99 [43.91–44.10] | 22.61 / 23.55 |
+| Depth 1 | 2,048 | 372.68 | 5.53 | 57.82 | 27.08 / 30.01 |
+| Ordinary | 8,192 | 402.21 | 20.41 | 43.73 [43.68–43.79] | 22.75 / 23.55 |
+| Matched | 8,192 | 374.19 | 21.93 | 43.75 [43.67–43.80] | 22.75 / 23.48 |
+
+At 128 tokens, 92 of 123 verified native proposals match (74.8%).
+At 2,048, 91 of 106 match (85.8%). At depth one these are both
+conditional and cumulative rates. There are 229 two-row native
+windows and two one-row windows with no room for a proposal.
+The two requests also take 40 and 43 ordinary steps. Only the second
+uses lookup: three eight-row windows, 12 of 21 proposals accepted.
+At lookup depths 1 through 7 the conditional counts are 2/3, 2/2,
+2/2, 2/2, 2/2, 1/2 and 1/1. The cumulative prefixes match in two
+of three windows through depth five and one of three thereafter.
+`VERIFY` excludes unused proposals before selection and clipping.
+
+The verification forwards sum to 3,012 and 2,753 ms (`NANO_STEP`).
+The corresponding `round_ns` totals include another 139 and 123 ms
+for sampling, commit and other round work. The scheduler spans exceed
+`round_ns` plus `step_ns` by 559 and 527 ms. These differences do
+not isolate catch-up or proposal cost.
+
+`ENGINE_UNLOCKED_ARENA=1` permits fallback. The ordinary, matched and
+draft launches use 12, 14 and 14 GiB of locked 1 GiB HugeTLB pages
+with no ordinary remainder or disk experts. The host floor is 5 GiB.
+System swap pages in/out are 8,075/584, 8,464/3,720 and 2,599/18,066
+respectively, including the failed prefill. `events.log` shows no
+copy-engine reset, binding error or Qwen wake. `commands.txt` identifies
+the harness and raw inputs, picks and metrics.
+
 ## Draft history and catch-up
 
 The two-card `open_verifier` captures `d.norm` for every target row
