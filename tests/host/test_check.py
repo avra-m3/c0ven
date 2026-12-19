@@ -265,7 +265,6 @@ def test_rounding_pairs_matching_kl_dumps(
 ):
     monkeypatch.setenv("FLASH_REF_DIR", str(tmp_path))
     runner = parse_check(monkeypatch, tmp_path, "--test-profile", profile, "--rounding", *claim)
-    runner.missing.clear()
     runs = [run("A", {"long": 10.0}), run("B", {"long": 8.0})]
     ok = check.subprocess.CompletedProcess[str]([], 0)
     results = [ok, ok, check.subprocess.CompletedProcess[str]([], 0, stdout="decode result\n", stderr="")]
@@ -307,7 +306,6 @@ def test_rounding_pairs_matching_kl_dumps(
 
 def test_prompt_kl_failure_keeps_decode_result(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     runner = parse_check(monkeypatch, tmp_path, "--claim", "prompt", "--rounding")
-    runner.missing.clear()
     runs = [run("A", {"long": 10.0}), run("B", {"long": 8.0})]
     ok = check.subprocess.CompletedProcess[str]([], 0, stdout="decode result\n", stderr="")
     fail = check.subprocess.CompletedProcess[str]([], 1, stdout="", stderr="bad dump")

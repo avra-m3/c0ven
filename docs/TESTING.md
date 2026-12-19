@@ -74,8 +74,9 @@ says otherwise.
 | The BF16 base dump, `kl-base-bf16.bin` (41 MB) | not in Git; [REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-kl-set) says how to make it and gives its sha256 | `FLASH_REF_DIR` |
 | The Qwen4 BF16 base dump, `qwen4-kl-base-bf16.bin` (41 MB) | committed, `reference/` ([REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-qwen4-base)) | absolute path from CMake |
 | llama.cpp's KL base (8.1 GB) | not distributed, and read by no check; [REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md) says how to make it | `FLASH_REF_DIR` |
-| The check's long prompts, `check/long-255k.json` and `check/prompts-2x240k.json` (0.8 and 1.6 MB) | not in Git; `tools/check.py` holds their sha256 | `FLASH_REF_DIR` |
-| The encoder's reference rows | the machine, `$FLASH_REF_DIR/vision` ([record](measurements/MEASUREMENTS.md#2026-10-17-encoder-reference)) | `FLASH_REF_DIR` |
+| The check's long prompts, `check/long-255k.json` and `check/prompts-2x240k.json` (0.8 and 1.6 MB) | not in Git; `tools/fixtures.py` holds their sha256 | `FLASH_REF_DIR` |
+| Flash-Next encoder rows | `$FLASH_REF_DIR/vision` ([record](measurements/MEASUREMENTS.md#2026-10-17-encoder-reference)) | `FLASH_REF_DIR` |
+| Qwen4 encoder rows | `reference/qwen4/vision` in the checkout | absolute path from CMake |
 | The model | the machine, `/models` in the container ([MODEL_FILES.md](MODEL_FILES.md)) | `FLASH_MODEL_DIR`, default `/models` |
 | DeepSeek-V4.1-Flash's first GGUF shard, for `tests/end_to_end/deepseek41/` | the machine | `DEEPSEEK41_MODEL_DIR`, no default |
 
@@ -121,7 +122,10 @@ in axis order, `[]` for unshaped data or `null` if unknown). Only `dimensions` m
 Use slash-separated paths relative to the bundle root. No path may contain `..` or a link that resolves outside it.
 
 The verifier checks only listed files' sizes and hashes. It does not infer provenance or decode tensor shapes.
-Tests that scan a directory must reject unlisted files they would consume, such as extra `.emb` files.
+For large immutable files, add `--write-identities identities.json` at import. Keep this local file with the
+trusted manifest, outside the candidate's control. It contains absolute paths. At admission, `tools/check.py`
+reuses a digest only when the file's device, inode, size, modification time and change time still match. It
+rehashes changed files before the first test. Without the cache it hashes every selected file.
 
 ## Where tests run
 
@@ -154,14 +158,25 @@ checkout (A), and stops at the first failure. Both trees are built first. Each r
 python3 tools/check.py --a <main checkout> --model <first shard> --out <dir> [--claim decode|prompt|near-full] [--rounding]
 ```
 
-For Qwen4, pass `--test-profile qwen4` and the Qwen4 first shard to `--model`. The profile runs the shared
+Before queuing work, run the same command with `--preflight-only`. It needs no GPU. A normal check repeats
+preflight before step 2. `--no-served` omits the server and edge inputs. A claim still needs its long prompt
+even if `--skip` excludes that edge.
+
+Pass `--fixture-manifest manifest.json --fixture-root bundle --identities identities.json` for a verified bundle.
+Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR`. Each `.emb`
+in the selected encoder directory must be an `expected_files` entry or part of the pinned Qwen4 `img8` set.
+The encoder tries a fixed list of names and uses the ones present.
+
+For Qwen4, pass `--test-profile qwen4` and the Qwen4 first shard to `--model` or `QWEN4_35B_GGUF`.
+Keep `FLASH_MODEL` (or its fallback `CHECK_MODEL`) on Flash-Next for `qgemm_test`. The profile runs the shared
 kernel tests, the Qwen4 feature, drafter and `qwen4_kl_test` checks, and the Qwen4 API and encoder edges. It uses
 Qwen4 rows in `matvec_test`, and `--rounding` runs `qwen4_kl_test --ab` against `reference/qwen4-kl-base-bf16.bin`. Set
 `--qwen4-dflash-dir` and `--qwen4-mtp-dir` for the drafter CTests, or set `QWEN4_DFLASH_DIR` and `QWEN4_MTP_DIR`. The
 default Flash-Next profile omits the `qwen4_*` CTests from step 2 and step 5.
 
 Repeat `--engine-arg=FLAG` to pass engine flags to both servers, for example `--engine-arg=--no-draft` or
-`--engine-arg=--draft-dir=<dir>`. The CTest directories and the served drafter are independent. Leave out
+`--engine-arg=--draft-dir=<dir>`. The CTest directories and the served drafter are independent. DFlash needs
+`config.json` and `model.safetensors`. Flat MTP needs `mtp-manifest.json` and a file per tensor. Leave out
 `--baselines` to run a fresh A arm and neither read nor write stored runs.
 
 | Step | What runs | Stops the change when |
@@ -222,8 +237,8 @@ the answer follows from it. A change that moves rounding is judged by `kl_test -
 
 The prompts are from `reference/messages.jsonl`, each first message tagged with its scenario's name so no scenario
 shares a prefix with another. Long and long-two read `$FLASH_REF_DIR/check/long-255k.json` and
-`$FLASH_REF_DIR/check/prompts-2x240k.json`, agent transcripts over this repository whose sha256 the tool holds. A
-scenario whose file is missing does not run, and the check cannot pass.
+`$FLASH_REF_DIR/check/prompts-2x240k.json`, agent transcripts over this repository. A missing or changed selected
+prompt stops preflight.
 
 After warm-up, `results.jsonl` records the draft layer's and lookup's accepted and verified token counts for each
 scenario, from `/metrics` before and after its requests; the rate is null if no drafts were verified.

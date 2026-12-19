@@ -2,12 +2,16 @@
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
+
+from tools import fixtures
 
 type Record = dict[str, Any]
 
@@ -43,6 +47,24 @@ def manifest(tmp_path: Path) -> Record:
         "tolerance_source": "exact integer arithmetic",
     }
     return {"schema_version": 1, "cases": [case]}
+
+
+def test_recheck_identities(tmp_path: Path, manifest: Record):
+    cache = tmp_path / "identities.json"
+    assert _run(tmp_path, manifest, "--write-identities", str(cache)).returncode == 0
+    shard = tmp_path / "model/shard"
+    digests = fixtures.Digests(cache)
+    path = tmp_path / "manifest.json"
+    with patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as hashed:
+        assert fixtures.verify(tmp_path, digests, manifest=path) == {tmp_path / "answers/double"}
+        hashed.assert_not_called()
+        os.utime(shard, (1, 1))
+        fixtures.verify(tmp_path, digests, manifest=path)
+        hashed.assert_called_once()
+        shard.write_bytes(b"\x03")
+        with pytest.raises(ValueError, match="model/shard: wrong sha256"):
+            fixtures.verify(tmp_path, digests, manifest=path)
+        assert hashed.call_count == 2
 
 
 def _run(root: Path, manifest: Record | str, *args: str) -> subprocess.CompletedProcess[str]:

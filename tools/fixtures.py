@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import stat
 import sys
@@ -23,11 +24,23 @@ _TEXT = (
 )
 _FILES = ("model_shards", "projector", "tokenizer", "template", "drafter", "inputs", "expected_files")
 
+# Digest-only pins for existing data that predates the bundle format.
+LONG_FILES = {
+    "long": ("check/long-255k.json", "447e3776e994ed6a8e8dd3ede881ebf290a0cec1db1311e57ab01f6633ee8485"),
+    "long-two": ("check/prompts-2x240k.json", "e9e00097ce7be14f0198a23483584893c89cae34e78777bb3d8929a4100ae35f"),
+}
+QWEN4_VISION = {
+    "img8.emb": "5c653290ad4134bbe26a0e9afc7551eb049c1b8d3791ae1bf3d060ef398f16ff",
+    "img8.grid": "6877e78528998686d837a16ecd62292512ce15177593d4d21485a0d7a616197b",
+    "img8.u8": "b3c7fdf016bf6e5543bfc830035ff3e6f8fdd7c2e7272b20ad99fcd3706cd1eb",
+}
+
 
 class _File(NamedTuple):
     path: str
-    size: int
+    size: int | None
     digest: str
+    expected: bool = False
 
 
 class _Failure(Exception):
@@ -143,14 +156,44 @@ def _case_files(name: str, case: _Record) -> list[_File]:
             raise _Failure(2, f"invalid {role}", name)
         for index, entry in enumerate(cast(list[object], files)):
             try:
-                result.append(_parse_file(name, entry))
+                result.append(_parse_file(name, entry)._replace(expected=role == "expected_files"))
             except _Failure as exc:
                 raise _Failure(exc.code, f"{role}[{index}]: {exc}", name, exc.path) from exc
     return result
 
 
-def _check_file(root: Path, name: str, entry: _File, digests: dict[Path, str]) -> None:
-    path, size, digest = entry
+def _identity(info: os.stat_result) -> list[int]:
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+class Digests:
+    """Reuse SHA-256 results for unchanged local files. Only load a trusted verifier's cache."""
+
+    def __init__(self, cache: Path | None = None) -> None:
+        self.entries: dict[str, object] = {}
+        if cache is not None:
+            data = json.loads(cache.read_text())
+            if not _record(data):
+                raise ValueError(f"{cache}: expected an identity cache")
+            self.entries = data
+
+    def digest(self, target: Path, info: os.stat_result) -> str:
+        """Hash an absolute file given its current stat, raising OSError if it changes during the read."""
+        key = str(target)
+        identity = _identity(info)
+        cached = self.entries.get(key)
+        if _record(cached) and cached.get("identity") == identity and isinstance(value := cached.get("sha256"), str):
+            return value
+        with target.open("rb") as stream:
+            value = hashlib.file_digest(stream, "sha256").hexdigest()
+        if _identity(target.stat()) != identity:
+            raise OSError(f"{target} changed during verification")
+        self.entries[key] = {"identity": identity, "sha256": value}
+        return value
+
+
+def _check_file(root: Path, name: str, entry: _File, digests: Digests) -> None:
+    path, size, digest, _ = entry
 
     try:
         target = (root / path).resolve()
@@ -159,25 +202,46 @@ def _check_file(root: Path, name: str, entry: _File, digests: dict[Path, str]) -
         info = target.stat()
         if not stat.S_ISREG(info.st_mode):
             raise _Failure(7, "not a regular file", name, path)
-        if info.st_size != size:
+        if size is not None and info.st_size != size:
             raise _Failure(8, f"wrong size: expected {size}, got {info.st_size}", name, path)
-        # Several cases can share the same large model shards.
-        if target not in digests:
-            with target.open("rb") as stream:
-                digests[target] = hashlib.file_digest(stream, "sha256").hexdigest()
-        if digests[target] != digest:
-            raise _Failure(9, f"wrong sha256: expected {digest}, got {digests[target]}", name, path)
+        actual = digests.digest(target, info)
+        if actual != digest:
+            raise _Failure(9, f"wrong sha256: expected {digest}, got {actual}", name, path)
     except FileNotFoundError as exc:
         raise _Failure(7, "missing file", name, path) from exc
     except OSError as exc:
-        raise _Failure(7, f"cannot read file: {exc.strerror}", name, path) from exc
+        raise _Failure(7, f"cannot read file: {exc}", name, path) from exc
 
 
-def _verify(root: Path, cases: dict[str, list[_File]]) -> None:
-    digests: dict[Path, str] = {}
+def _verify(root: Path, cases: dict[str, list[_File]], digests: Digests) -> None:
     for name, files in cases.items():
         for entry in files:
             _check_file(root, name, entry, digests)
+
+
+def _load(manifest: Path, requested: list[str]) -> dict[str, list[_File]]:
+    return _select(json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=_unique), requested)
+
+
+def verify(
+    root: Path,
+    digests: Digests,
+    *,
+    manifest: Path | None = None,
+    requested: list[str] | None = None,
+    pins: dict[str, str] | None = None,
+) -> set[Path]:
+    """Verify bundle cases or relative digest pins. Return absolute answer paths or raise ValueError/OSError."""
+    root = root.resolve()
+    try:
+        if manifest is not None:
+            cases = _load(manifest, requested or [])
+        else:
+            cases = {"pinned": [_File(path, None, digest, True) for path, digest in (pins or {}).items()]}
+        _verify(root, cases, digests)
+    except _Failure as exc:
+        raise ValueError(": ".join(filter(None, (exc.case, str(root / (exc.path or "")), str(exc))))) from exc
+    return {root / entry.path for files in cases.values() for entry in files if entry.expected}
 
 
 def _main() -> int:
@@ -186,12 +250,15 @@ def _main() -> int:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--case", action="append", default=[])
+    parser.add_argument("--write-identities", type=Path)
     parser.add_argument("--json", action="store_true")
     try:
         args = parser.parse_args()
-        manifest = json.loads(args.manifest.read_text(encoding="utf-8"), object_pairs_hook=_unique)
-        cases = _select(manifest, args.case)
-        _verify(args.root.resolve(), cases)
+        cases = _load(args.manifest, args.case)
+        digests = Digests()
+        _verify(args.root.resolve(), cases, digests)
+        if args.write_identities:
+            args.write_identities.write_text(json.dumps(digests.entries))
     except _Failure as exc:
         failure = exc
     except (argparse.ArgumentError, OSError, ValueError) as exc:

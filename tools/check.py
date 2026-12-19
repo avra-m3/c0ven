@@ -15,6 +15,7 @@ import hashlib
 import http.client
 import itertools
 import json
+import math
 import os
 import re
 import signal
@@ -26,7 +27,12 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+if __package__:
+    from tools import fixtures
+else:
+    import fixtures
 
 type Body = dict[str, Any]
 type Rec = dict[str, Any]
@@ -43,11 +49,7 @@ CONFIGS: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {
     "one-card": (ONE_SLOT, {"ZE_AFFINITY_MASK": "0"}),
     "same-tokens": ((*DEPLOYED, "--engine-arg=--deterministic", "--engine-arg=--checkpoints=0"), {}),
 }
-# The long prompts are test data under FLASH_REF_DIR (TESTING.md, test data): file name and sha256.
-LONG_FILES = {
-    "long": ("check/long-255k.json", "447e3776e994ed6a8e8dd3ede881ebf290a0cec1db1311e57ab01f6633ee8485"),
-    "long-two": ("check/prompts-2x240k.json", "e9e00097ce7be14f0198a23483584893c89cae34e78777bb3d8929a4100ae35f"),
-}
+LONG_FILES = fixtures.LONG_FILES
 QUICK = ("short", "four", "mixed")
 EDGE_TESTS = "^(api|vision|encoder)_test$"
 NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*)_test$"
@@ -547,6 +549,45 @@ class Stop(Exception):
     """The change fails a step; the message says why."""
 
 
+def _file(label: str, path: Path) -> None:
+    if not path.is_file():
+        raise Stop(f"{label}: missing or not a regular file: {path}")
+
+
+def _drafter(label: str, directory: Path, kind: str | None = None) -> None:
+    if not directory.is_dir():
+        raise Stop(f"{label}: missing or not a directory: {directory}")
+    weights = directory / "model.safetensors"
+    if kind == "dflash" or (kind is None and weights.is_file()):
+        _file(label, weights)
+        _file(label, directory / "config.json")
+        return
+    if weights.is_file() or (directory / "dflash-manifest.json").is_file():
+        raise Stop(f"{label}: expected flat MTP tensors, found DFlash data in {directory}")
+    manifest = directory / "mtp-manifest.json"
+    _file(label, manifest)
+    try:
+        tensors = json.loads(manifest.read_text())
+    except ValueError as exc:
+        raise Stop(f"{manifest}: {exc}") from exc
+    if not isinstance(tensors, dict) or not tensors:
+        raise Stop(f"{manifest}: expected a nonempty map of flat MTP tensors")
+    for name, entry in cast(Rec, tensors).items():
+        if not name.startswith("mtp.") or Path(name).name != name or not isinstance(entry, dict):
+            raise Stop(f"{manifest}: invalid tensor {name!r}")
+        tensor = cast(Rec, entry)
+        shape = tensor.get("shape")
+        if tensor.get("dtype") != "BF16" or not isinstance(shape, list) or not shape:
+            raise Stop(f"{manifest}: expected BF16 tensor with a shape: {name}")
+        dims = cast(list[int], shape)
+        if any(type(n) is not int or n < 1 for n in dims):
+            raise Stop(f"{manifest}: invalid shape for {name}")
+        path = directory / name
+        _file(label, path)
+        if path.stat().st_size != 2 * math.prod(dims):
+            raise Stop(f"{label}: {path} does not match BF16 shape {dims}")
+
+
 @dataclass
 class Step:
     name: str
@@ -570,7 +611,7 @@ class Check:
         self.a: Path = a.a.resolve()
         self.out: Path = a.out.resolve()
         self.out.mkdir(parents=True, exist_ok=True)
-        self.ref_dir = Path(os.environ.get("FLASH_REF_DIR", "."))
+        self.ref_dir = Path(os.environ.get("FLASH_REF_DIR", ".")).resolve()
         self.skip: dict[str, str] = {k: v for k, _, v in (str(s).partition("=") for s in a.skip)}
         self.runs: list[Run] = []
         self.steps: list[Step] = []
@@ -578,11 +619,6 @@ class Check:
         self.verdict = "running"
         lines = (self.b / "reference/messages.jsonl").read_text().splitlines()
         self.messages: dict[str, Rec] = {(r := json.loads(x))["id"]: r for x in lines if x.strip()}
-        self.missing = {
-            s: f"{p} missing or not its sha256"
-            for s, (p, digest) in LONG_FILES.items()
-            if not (self.ref_dir / p).is_file() or sha256(self.ref_dir / p) != digest
-        }
         self.host: Rec = {}
         self.key: Rec = {
             "a": git(self.a, "rev-parse", "HEAD"),
@@ -595,6 +631,71 @@ class Check:
             self.key["engine_args"] = self.engine_args
         self.store: Path | None = a.baselines / f"{self.key['a']}.json" if a.baselines else None
         self.base: list[Run] = []
+
+    def preflight(self) -> None:
+        """Check selected inputs before step 2 and freeze CTest paths. Raise Stop on a missing or invalid asset."""
+        try:
+            self._test_inputs()
+            digests = fixtures.Digests(self.args.identities)
+            listed: set[Path] = set()
+            if self.args.fixture_manifest:
+                listed = fixtures.verify(
+                    self.args.fixture_root or self.ref_dir,
+                    digests,
+                    manifest=self.args.fixture_manifest,
+                    requested=self.args.fixture_case,
+                )
+            if not self.args.no_served:
+                self._served_inputs(digests, listed)
+        except (ValueError, OSError) as exc:
+            raise Stop(str(exc)) from exc
+
+    def _test_inputs(self) -> None:
+        args = self.args
+        env = os.environ | self.test_env
+        flash = env.get("FLASH_MODEL") or env.get("CHECK_MODEL")
+        if not flash and self.qwen4:
+            raise Stop("set FLASH_MODEL or CHECK_MODEL to the Flash-Next shard for qgemm_test")
+        shared = Path(flash or args.model).resolve()
+        _file("FLASH_MODEL (CHECK_MODEL)", shared)
+        self.test_env["FLASH_MODEL"] = str(shared)
+        self.test_env["FLASH_REF_DIR"] = str(self.ref_dir)
+        if self.qwen4:
+            _file("QWEN4_35B_GGUF", args.model)
+            if shared.samefile(args.model):
+                raise Stop(f"FLASH_MODEL must be Flash-Next, not QWEN4_35B_GGUF: {shared}")
+            for kind in ("dflash", "mtp"):
+                key = f"QWEN4_{kind.upper()}_DIR"
+                if not env.get(key):
+                    raise Stop(f"missing {key}")
+                directory = Path(env[key]).resolve()
+                _drafter(key, directory, kind)
+                self.test_env[key] = str(directory)
+
+    def _served_inputs(self, digests: fixtures.Digests, listed: set[Path]) -> None:
+        args = self.args
+        _file("--model", args.model)
+        flags: list[str] = args.engine_arg
+        if "--no-draft" not in flags:
+            parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+            parser.add_argument("--draft-dir", type=Path)
+            draft: Path | None = parser.parse_known_args(flags)[0].draft_dir
+            if draft is not None:
+                for tree in {self.a, self.b}:
+                    path = tree / draft
+                    if not (path.is_file() and path.samefile(args.model)):
+                        _drafter("--draft-dir", path)
+
+        claim = {"prompt": "long", "near-full": "long-two"}.get(args.claim)
+        pins = {p: h for s, (p, h) in LONG_FILES.items() if s == claim or not self.skip.get(s)}
+        vision = self.b / "reference/qwen4/vision" if self.qwen4 else self.ref_dir / "vision"
+        fixtures.verify(self.ref_dir, digests, pins=pins)
+        if self.qwen4:
+            listed |= fixtures.verify(vision, digests, pins=fixtures.QWEN4_VISION)
+        if vision.exists():
+            for path in vision.iterdir():
+                if path.name.endswith(".emb") and path not in listed:
+                    raise Stop(f"unlisted encoder reference: {path}")
 
     def fingerprint(self) -> Rec:
         info = {x.split(":")[0]: int(x.split()[1]) for x in Path("/proc/meminfo").read_text().splitlines()}
@@ -845,23 +946,18 @@ class Check:
             ran = f"decode, {rounds} rounds deployed: short, four, mixed"
             yield self.claim_step(ran, signs, runs, QUICK)
         elif claim == "prompt":
-            runs = self.needs("long", lambda: self.round("one-slot", ["long"]))
+            runs = self.round("one-slot", ["long"])
             self.save_base(runs)
             signs = {"long": far_apart(self.times(runs, "A", "long", True), self.times(runs, "B", "long", True))}
             yield self.claim_step("prompt, one round one slot: long (first token)", signs, runs, ["long"])
         elif claim == "near-full":
-            runs = self.needs("long-two", lambda: self.round("deployed", ["long-two"]))
+            runs = self.round("deployed", ["long-two"])
             signs = {"long-two": far_apart(self.times(runs, "A", "long-two"), self.times(runs, "B", "long-two"))}
             yield self.claim_step("near full, one round deployed: long-two", signs, runs, ["long-two"])
         if self.args.rounding:
             yield self.kl_ab()
             if claim == "prompt":
                 yield self.kl_ab(prompt=512)
-
-    def needs(self, scenario: str, then: Callable[[], list[Run]]) -> list[Run]:
-        if scenario in self.missing:
-            raise Stop(f"{scenario} cannot run: {self.missing[scenario]}")
-        return then()
 
     def claim_step(self, ran: str, signs: dict[str, int], runs: Sequence[Run], scenarios: Sequence[str]) -> Step:
         words = {1: "faster", 0: "level", -1: "slower"}
@@ -928,7 +1024,7 @@ class Check:
         ):
             if scenario in ran:
                 continue
-            why = self.skip.get(scenario) or self.missing.get(scenario)
+            why = self.skip.get(scenario)
             if why:
                 not_run.append(f"{scenario} ({why})")
                 say(f"edges: {scenario} not run: {why}")
@@ -958,6 +1054,10 @@ class Check:
     def main(self) -> int:
         say(f"check of {head(self.b)} against {head(self.a)}")
         try:
+            self.preflight()
+            if self.args.preflight_only:
+                say("preflight passed")
+                return 0
             self.steps.append(self.step2())
             quick: list[Run] = []
             if not self.args.no_served:
@@ -1023,7 +1123,12 @@ def client_ready(client: Client, proc: subprocess.Popen[bytes]) -> bool | None:
 def main() -> None:
     p = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     p.add_argument("--a", type=Path, required=True, help="main's checkout, built, the A arm")
-    p.add_argument("--model", type=Path, default=os.environ.get("FLASH_MODEL"), help="the first shard (FLASH_MODEL)")
+    p.add_argument("--model", type=Path, help="the first shard (defaults to the profile's model variable)")
+    p.add_argument("--preflight-only", action="store_true", help="check inputs without running tests or servers")
+    p.add_argument("--fixture-manifest", type=Path, help="trusted cases for this check")
+    p.add_argument("--fixture-root", type=Path, help="bundle root (defaults to FLASH_REF_DIR)")
+    p.add_argument("--fixture-case", action="append", help="case to verify; repeat for more (default: all)")
+    p.add_argument("--identities", type=Path, help="trusted local cache from tools.fixtures verify --write-identities")
     p.add_argument("--out", type=Path, required=True, help="directory for results.jsonl, summary.md and the logs")
     p.add_argument(
         "--test-profile", choices=("flash-next", "qwen4"), default="flash-next", help="which model tests to run"
@@ -1048,10 +1153,16 @@ def main() -> None:
     p.add_argument("--pause", type=float, default=10, help="seconds between runs, for the cards to settle")
     p.add_argument("--mem-floor", type=float, default=22, help="GiB of MemAvailable under which a run is stopped")
     a = p.parse_args()
+    if (a.fixture_root or a.fixture_case or a.identities) and not a.fixture_manifest:
+        p.error("--fixture-manifest is needed for bundle options")
     if a.model is None:
-        p.error("--model or FLASH_MODEL is needed")
+        key = "QWEN4_35B_GGUF" if a.test_profile == "qwen4" else "FLASH_MODEL"
+        model = os.environ.get(key) or (os.environ.get("CHECK_MODEL") if key == "FLASH_MODEL" else None)
+        if not model:
+            p.error(f"--model or {key} is needed")
+        a.model = Path(model)
+    a.model = a.model.resolve()
     if a.test_profile == "qwen4":
-        a.model = a.model.resolve()
         for name in ("qwen4_dflash_dir", "qwen4_mtp_dir"):
             if (path := getattr(a, name)) is not None:
                 setattr(a, name, path.resolve())
