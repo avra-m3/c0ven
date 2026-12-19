@@ -85,6 +85,8 @@ says otherwise.
 
 ### Verify a fixture bundle
 
+See [Generate encoder references](../tools/vision_refs/README.md) for the CPU recipe for both projectors.
+
 With a local bundle and its trusted JSON manifest, run on CPU, offline:
 
 ```bash

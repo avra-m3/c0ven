@@ -55,7 +55,7 @@ int main(int argc, char **argv) {
   const std::string dir = selected ? selected : (argc > 1 ? argv[1] : fallback);
   if (!std::ifstream(vision)) return test::skip("no " + vision);
   std::vector<std::string> names;
-  for (const char *n : {"img8", "img64", "img252", "img4096", "vid64", "vid252"})
+  for (const char *n : {"img8", "img64", "img192", "img252", "img4096", "vid64", "vid252"})
     if (std::ifstream(dir + "/" + n + ".emb")) names.push_back(n);
   if (names.empty()) return test::skip("no reference embeddings in " + dir);
 
