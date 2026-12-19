@@ -57,6 +57,7 @@ class Nano final : public Model {
     bool captured = false;
   };
   std::vector<History> history;
+  bool serve_draft = false;
   std::vector<StepIn> captured;
   StepPlan feedback{};
   uint32_t bank = 0;
@@ -703,6 +704,7 @@ class Nano final : public Model {
     load.cards = rt.ncards();
     if (load.cards == 2) pair.emplace(rt, lib, Moe::rounds);
     if (!weights.draft_experts.empty()) history.resize(o.slots);
+    serve_draft = !o.mtp_dir.empty();
     uint32_t single = 1;
     record([&](ze::List &q, Lane &d, const Connections &h) {
       auto bf = [&](size_t n) { return static_cast<uint16_t *>(rt.alloc_device(h.card, n * 2)); };
@@ -989,10 +991,10 @@ class Nano final : public Model {
   }
   uint32_t image_tokens_max() const override { return 0; }
   ImageShape image_shape() const override { return {}; }
-  bool drafting() const override { return false; }
+  bool drafting() const override { return serve_draft; }
   bool dflash() const override { return false; }
-  uint32_t draft_max_default() const override { return 0; }
-  uint32_t draft_max_cap() const override { return 0; }
+  uint32_t draft_max_default() const override { return draft_max_cap(); }
+  uint32_t draft_max_cap() const override { return serve_draft ? 3 : 0; }
   Batch mtp_catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep, const uint32_t *from) override {
     auto lock = audit_lock();
     return catchup(rows, n, keep, from, 0);
@@ -1025,7 +1027,9 @@ class Nano final : public Model {
   void draft_start(uint32_t slot, uint32_t first) override {
     auto lock = audit_lock();
     // Nano always reads from zero, even when the caller supplies only a tail.
-    if (history.empty() || first > history.at(slot).valid) throw std::invalid_argument("invalid Nano draft start");
+    // A short prompt window can start immediately after restore, before publish fills the deferred pair.
+    if (history.empty() || (first > history.at(slot).valid && first != slots.at(slot).position))
+      throw std::invalid_argument("invalid Nano draft start");
   }
   uint64_t slot_state_bytes() override {
     return mixers.checkpoint_bytes() + (history.empty() ? 0 : hidden_bytes) + sizeof(uint32_t);
@@ -1080,7 +1084,7 @@ static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &
       opt.max_ctx % KV_PAGE_CELLS || opt.kv_pages % opt.max_cards ||
       pool < opt.max_ctx || pool > UINT32_MAX || (opt.kv_resident && opt.kv_resident < opt.max_ctx) ||
       !opt.prompt_chunk || opt.prompt_chunk > 131072 || opt.share_kv || opt.adapt_swaps ||
-      !opt.mtp_dir.empty() || !opt.vision_path.empty() || !opt.candidates || opt.candidates > 64)
+      !opt.vision_path.empty() || !opt.candidates || opt.candidates > 64)
     unsupported();
   std::ifstream file(*opt.routing_profile);
   file.exceptions(std::ios::badbit | std::ios::failbit);
@@ -1112,7 +1116,12 @@ static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &
   return model;
 }
 
-std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) { return build(src, opt, false); }
+std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) {
+  const bool draft = !opt.mtp_dir.empty();
+  if (draft && (opt.max_cards != 2 || !std::filesystem::equivalent(src.directory, opt.mtp_dir)))
+    throw std::invalid_argument("Nano MTP requires two cards and the target checkpoint directory");
+  return build(src, opt, draft);
+}
 
 std::unique_ptr<Model> open_verifier(const SafetensorsSource &src, const Options &opt) {
   if (opt.max_cards != 2) unsupported();
