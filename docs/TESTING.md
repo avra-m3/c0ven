@@ -210,9 +210,10 @@ outcome, including extra tests. A failure in any test stops the check. The step'
 `ctest-<step>.log` and `ctest-<step>.xml`.
 
 Pass `--fixture-manifest manifest.json --fixture-root bundle --identities identities.json` for a verified bundle.
-The default inputs also accept `--identities` alone. Preflight checks the CTest drafters and each server's
-selected drafter against the download pins. A loose MTP head needs the exact flat manifest and every tensor.
-An embedded head needs the pinned model shards. DFlash needs the pinned config and weights; the optional
+The default inputs also accept `--identities` alone. Pass the first GGUF shard under its published name.
+Preflight checks every model shard and selected drafter for CTest and both servers against the download pins.
+This covers the embedded tokenizer, template and any embedded MTP head even with `--no-draft`.
+A loose MTP head needs the exact flat manifest and every tensor. DFlash needs the pinned config and weights; the optional
 Qwen4 `draft-vocab.u32` has no pinned calibration and blocks the check.
 Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR` or `reference/`.
 Both profiles require `.grid`, `.u8` and `.emb` files for `img8`, `img64`, `img192`, `img252`, `img4096`,
@@ -224,7 +225,8 @@ table above. The `encoder` row in `results.jsonl` requires every pinned and sele
 A missing, skipped, extra or incomplete subcase blocks the check. Each comparison needs a mean row cosine of
 at least 0.999 and a minimum of at least 0.95.
 The Flash-Next encoder reads `mmproj-Qwen3.8-Flash-Next-BF16.gguf` in `FLASH_MODEL_DIR`.
-The runner defaults that directory to the Flash-Next shard's parent. It checks both `dflash/` and `mtp/`
+Preflight also checks each server's selected projector, including a separate `--engine-arg=--vision=PATH`.
+The runner defaults `FLASH_MODEL_DIR` to the Flash-Next shard's parent. It checks both `dflash/` and `mtp/`
 there for the Flash-Next CTests. Set `FLASH_DFLASH_DIR` or `FLASH_MTP_DIR` to override their paths.
 The Qwen4 encoder reads `mmproj-BF16.gguf` beside `QWEN4_35B_GGUF`.
 

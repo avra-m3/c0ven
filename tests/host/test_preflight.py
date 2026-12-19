@@ -19,6 +19,7 @@ def _model(path: Path, width: int, *, embedded: bool = False, tensor: str = "out
     writer = gguf.GGUFWriter(path, "qwen4exp")
     writer.add_embedding_length(width)
     writer.add_block_count(2)
+    writer.add_tokenizer_model("gpt2")
     writer.add_tensor(tensor, np.zeros((4, 4), dtype=np.float32))
     if embedded:
         writer.add_nextn_predict_layers(1)
@@ -70,6 +71,13 @@ def assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(check, "FLASH_CPU_PROJECTOR", (9, hashlib.sha256(b"projector").hexdigest()))
     _model(tmp_path / "flash.gguf", 2560)
     _model(tmp_path / "qwen.gguf", 2048)
+    _model(tmp_path / "embedded.gguf", 2560, embedded=True)
+    _model(tmp_path / "second.gguf", 2560, tensor="token_embd.weight")
+    files["flash.gguf"] = pin((tmp_path / "flash.gguf").read_bytes())
+    files["qwen4/qwen.gguf"] = pin((tmp_path / "qwen.gguf").read_bytes())
+    files["embedded.gguf"] = pin((tmp_path / "embedded.gguf").read_bytes())
+    files["Model-00001-of-00002.gguf"] = files["flash.gguf"]
+    files["Model-00002-of-00002.gguf"] = pin((tmp_path / "second.gguf").read_bytes())
     (tmp_path / "reference").mkdir()
     for name in ("messages.jsonl", "prompts.jsonl", "kl-set.jsonl", "qwen4-kl-base-bf16.bin", "kl-base-bf16.bin"):
         root = tmp_path if name == "kl-base-bf16.bin" else tmp_path / "reference"
@@ -99,6 +107,44 @@ def _run(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
 
 def test_preflight_only(assets: Path, monkeypatch: pytest.MonkeyPatch):
     assert _run(monkeypatch, "--preflight-only") == 0
+
+
+@pytest.mark.parametrize("selection", ["ctest", "served"])
+def test_changed_gguf(
+    assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], selection: str
+):
+    path = assets / "flash.gguf"
+    args = ("--preflight-only", "--no-served")
+    if selection == "served":
+        path = assets / "embedded.gguf"
+        args = ("--preflight-only", "--model", path.name, "--engine-arg=--no-draft")
+    assert _run(monkeypatch, *args) == 0
+    data = path.read_bytes()
+    path.write_bytes(data.replace(b"gpt2", b"gpt3"))
+    assert _run(monkeypatch, *args) == 1
+    assert f"{path}: wrong sha256" in capsys.readouterr().out
+
+
+def test_unpinned_model(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    shutil.copyfile(assets / "flash.gguf", assets / "unknown.gguf")
+    assert _run(monkeypatch, "--preflight-only", "--model", "unknown.gguf") == 1
+    assert "--model: unpinned model shard" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_served_projector(
+    assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], explicit: bool
+):
+    path = assets / ("other.gguf" if explicit else "mmproj-other.gguf")
+    args = ["--preflight-only"]
+    if explicit:
+        args.append(f"--engine-arg=--vision={path.name}")
+    path.write_bytes(b"projector")
+    assert _run(monkeypatch, *args) == 0
+    path.write_bytes(b"corrupted")
+    assert _run(monkeypatch, *args) == 1
+    assert f"{path}: wrong sha256" in capsys.readouterr().out
+    assert _run(monkeypatch, *args, "--engine-arg=--no-vision") == 0
 
 
 @pytest.mark.parametrize(
@@ -140,7 +186,7 @@ def test_snapshot_shard_paths(assets: Path, monkeypatch: pytest.MonkeyPatch, cap
     assert _run(monkeypatch, "--preflight-only") == 1
     assert str(second) in capsys.readouterr().out
 
-    _model(assets / "def456", 2560, tensor="token_embd.weight")
+    shutil.copyfile(assets / "second.gguf", assets / "def456")
     second.symlink_to("../def456")
     with patch.object(check.Check, "main", autospec=True, return_value=0) as start:
         assert _run(monkeypatch, "--model", str(first.relative_to(assets))) == 0
@@ -168,6 +214,10 @@ def test_snapshot_shard_paths(assets: Path, monkeypatch: pytest.MonkeyPatch, cap
         runner.served("B", "deployed", ())
     cmd = server.call_args.args[0]
     assert cmd[cmd.index("--model") + 1] == str(first)
+    data = second.read_bytes()
+    second.write_bytes(data[:-1] + b"X")
+    assert _run(monkeypatch, "--preflight-only", "--no-served") == 1
+    assert f"{assets}/def456: wrong sha256" in capsys.readouterr().out
 
 
 def test_isolated_entry_point(assets: Path):
@@ -225,7 +275,6 @@ def test_automatic_draft(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: 
     (assets / "mtp/mtp-manifest.json").write_text("{}")
     assert _run(monkeypatch, "--preflight-only") == 1
     assert "mtp-manifest.json: expected a nonempty map" in capsys.readouterr().out
-    _model(assets / "embedded.gguf", 2560, embedded=True)
     args = ("--preflight-only", "--model", "embedded.gguf")
     assert _run(monkeypatch, *args) == 1
     assert "missing embedded MTP tensor" in capsys.readouterr().out
@@ -313,6 +362,12 @@ def test_qwen4_drafters(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: p
     assert "mmproj-BF16.gguf: wrong size" in capsys.readouterr().out
     monkeypatch.setattr(check, "QWEN4_CPU_PROJECTOR", (9, hashlib.sha256(b"projector").hexdigest()))
     assert _run(monkeypatch, *args, "--engine-arg=--draft-dir=df") == 0
+    model = assets / "qwen.gguf"
+    data = model.read_bytes()
+    model.write_bytes(data[:-1] + b"X")
+    assert _run(monkeypatch, *args, "--no-served") == 1
+    assert f"{model}: wrong sha256" in capsys.readouterr().out
+    model.write_bytes(data)
     (assets / "df/model.safetensors").write_bytes(b"changed")
     assert _run(monkeypatch, *args, "--no-served") == 1
     assert "df/model.safetensors: wrong sha256" in capsys.readouterr().out

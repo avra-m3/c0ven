@@ -567,7 +567,7 @@ def _file(label: str, path: Path) -> None:
         raise Stop(f"{label}: missing or not a regular file: {path}")
 
 
-def _model(label: str, path: Path, profile: str) -> None:
+def _model(label: str, path: Path, profile: str, digests: fixtures.Digests) -> None:
     from engine.models import qwen_family, select  # noqa: PLC0415
 
     _file(label, path)
@@ -581,24 +581,29 @@ def _model(label: str, path: Path, profile: str) -> None:
     expected = ("qwen4", 2048) if profile == "qwen4" else ("qwen4exp", 2560)
     if (family, width) != expected:
         raise Stop(f"{label}: expected {profile} at {path}, got {arch} with embedding length {width}")
+    if not table.shard_paths or path != table.shard_paths[0]:
+        raise Stop(f"{label}: expected the first GGUF shard at {path}")
+    prefix = "qwen4/" if profile == "qwen4" else ""
+    files = fixtures.downloads()["files"]
+    for shard in table.shard_paths:
+        entry = files.get(prefix + shard.name)
+        if not entry or not shard.name.endswith(".gguf") or shard.name.startswith("mmproj-"):
+            raise Stop(f"{label}: unpinned model shard: {shard}")
+        _verify_model_file(shard, (entry["size"], entry["sha256"]), digests)
 
 
 def _draft_pins(profile: str, kind: str) -> dict[str, tuple[int, str]]:
     data = fixtures.downloads()
     if kind == "mtp":
         return fixtures.mtp_pins(data["mtp"][profile])
-    prefix = "qwen4/" if profile == "qwen4" else ""
+    prefix = "qwen4/dflash/" if profile == "qwen4" else "dflash/"
     files = data["files"]
-    if kind == "dflash":
-        prefix += "dflash/"
-        names = ["config.json", "model.safetensors"]
-    else:
-        names = [Path(p).name for p in files if Path(p).parent == Path(prefix) and p.endswith(".gguf")]
+    names = ["config.json", "model.safetensors"]
     return {name: (files[prefix + name]["size"], files[prefix + name]["sha256"]) for name in names}
 
 
-def _verify_draft_file(path: Path, pin: tuple[int, str], digests: fixtures.Digests) -> None:
-    # A loose tensor directory may link to a read-only model store. Check the bytes at each selected target.
+def _verify_model_file(path: Path, pin: tuple[int, str], digests: fixtures.Digests) -> None:
+    # Snapshots and loose tensors may link to a read-only model store. Check the bytes at each selected target.
     target = path.resolve()
     fixtures.verify(target.parent, digests, pins={target.name: pin})
 
@@ -613,7 +618,7 @@ def _drafter(label: str, directory: Path, profile: str, digests: fixtures.Digest
         if profile == "qwen4" and (directory / "draft-vocab.u32").exists():
             raise Stop(f"{label}: unpinned drafter vocabulary: {directory}/draft-vocab.u32")
         for name, pin in _draft_pins(profile, "dflash").items():
-            _verify_draft_file(directory / name, pin, digests)
+            _verify_model_file(directory / name, pin, digests)
         return
     if weights.is_file() or (directory / "dflash-manifest.json").is_file():
         raise Stop(f"{label}: expected flat MTP tensors, found DFlash data in {directory}")
@@ -640,7 +645,7 @@ def _drafter(label: str, directory: Path, profile: str, digests: fixtures.Digest
         if path.stat().st_size != 2 * math.prod(dims):
             raise Stop(f"{label}: {path} does not match BF16 shape {dims}")
     for name, pin in _draft_pins(profile, "mtp").items():
-        _verify_draft_file(directory / name, pin, digests)
+        _verify_model_file(directory / name, pin, digests)
 
 
 @dataclass
@@ -730,7 +735,7 @@ class Check:
         if not flash and self.qwen4:
             raise Stop("set FLASH_MODEL or CHECK_MODEL to the Flash-Next shard for qgemm_test")
         shared = Path(flash or args.model).absolute()
-        _model("FLASH_MODEL (CHECK_MODEL)", shared, "flash-next")
+        _model("FLASH_MODEL (CHECK_MODEL)", shared, "flash-next", digests)
         self.test_env["FLASH_MODEL"] = str(shared)
         self.test_env["FLASH_REF_DIR"] = str(self.ref_dir)
         directory = Path(env.get("FLASH_MODEL_DIR", shared.parent)).resolve()
@@ -745,7 +750,7 @@ class Check:
             _file("encoder projector", projector)
             fixtures.verify(directory, digests, pins={projector.name: FLASH_CPU_PROJECTOR})
         if self.qwen4:
-            _model("QWEN4_35B_GGUF", args.model, "qwen4")
+            _model("QWEN4_35B_GGUF", args.model, "qwen4", digests)
             for kind in ("dflash", "mtp"):
                 key = f"QWEN4_{kind.upper()}_DIR"
                 if not env.get(key):
@@ -759,7 +764,7 @@ class Check:
         from engine.models import qwen_family  # noqa: PLC0415
 
         args = self.args
-        _model("--model", args.model, args.test_profile)
+        _model("--model", args.model, args.test_profile, digests)
         try:
             engine = process.parse_args(["--model", str(args.model), *args.engine_arg])
         except SystemExit as exc:
@@ -773,12 +778,6 @@ class Check:
                     if path.is_file():
                         try:
                             qwen_family.read_draft_shapes(path, engine.model, engine.table_cache)
-                            shards = qwen_family.file_table(engine.model, engine.table_cache).shard_paths
-                            pins = _draft_pins(args.test_profile, "embedded")
-                            for shard in shards:
-                                if shard.name not in pins:
-                                    raise Stop(f"--draft-dir: unpinned embedded MTP shard: {shard}")
-                                _verify_draft_file(shard, pins[shard.name], digests)
                         except (OSError, ValueError) as exc:
                             raise Stop(f"--draft-dir: {path}: {exc}") from exc
                     else:
@@ -806,6 +805,12 @@ class Check:
         pins = QWEN4_VISION if self.qwen4 else FLASH_VISION
         if self.qwen4:
             fixtures.verify(projector.parent, digests, pins={projector.name: QWEN4_CPU_PROJECTOR})
+        if engine.backend == "native" and not engine.no_vision:
+            served = engine.vision or qwen_family.vision_file(engine.model)
+            if served is not None:
+                pin = QWEN4_CPU_PROJECTOR if self.qwen4 else FLASH_CPU_PROJECTOR
+                for path in {self.a / served, self.b / served}:
+                    _verify_model_file(path, pin, digests)
         listed |= fixtures.verify(vision, digests, pins=pins)
         # Match directory aliases, but keep a distinct name for an unlisted symlink to a listed answer.
         listed = {path.parent.resolve() / path.name for path in listed}
@@ -1338,8 +1343,8 @@ def main() -> None:
         if not model:
             p.error(f"--model or {key} is needed")
         a.model = Path(model)
-    # Flash-Next snapshots name the other shards and locate the drafter relative to the link, not its blob.
-    a.model = a.model.resolve() if a.test_profile == "qwen4" else a.model.absolute()
+    # Snapshots name the other shards and locate the drafter relative to the link, not its blob.
+    a.model = a.model.absolute()
     if a.test_profile == "qwen4":
         for name in ("qwen4_dflash_dir", "qwen4_mtp_dir"):
             if (path := getattr(a, name)) is not None:
