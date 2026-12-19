@@ -15,6 +15,7 @@ class Case:
     Families and kernel paths are alternatives. Devices refers to the frozen selection or its first member.
     Features, manifest fixture IDs and backing modes are all required. Context and resident KV are per slot,
     KV budget is total (all in tokens); zero means unused. Huge-page floor is free reserved GiB.
+    A blocker is a gap in the check itself that more resources cannot fill.
     """
 
     step: str
@@ -31,6 +32,7 @@ class Case:
     kv_tokens: int = 0
     kv_resident: int = 0
     huge_gib: int = 0
+    blocker: str | None = None
 
 
 @dataclass(frozen=True)
@@ -44,7 +46,8 @@ class Target:
 @dataclass(frozen=True)
 class Card:
     """Visible ordinal, observed architecture and usable kernel path for this case on this card.
-    Only count a matching binary or family-specific SPIR-V with its build options. None means unknown.
+    Use the direct binary for smoke. For Library calls report the selected route: a matching binary or
+    family-specific SPIR-V with its build options. None means unknown.
     """
 
     ordinal: int
@@ -94,6 +97,8 @@ def applicability(case: Case, target: Target, available: Available, *, skipped: 
         return Applicability("not-applicable", ("requires " + " or ".join(case.families),))
 
     gaps: list[str] = []
+    if case.blocker:
+        gaps.append(case.blocker)
     expected = ids[:1] if case.devices == "first" else ids
     if tuple(c.ordinal for c in available.cards) != expected:
         gaps.append(f"expected devices {expected}")
@@ -115,7 +120,6 @@ def applicability(case: Case, target: Target, available: Available, *, skipped: 
 
 
 _SYNTHETIC = {
-    "ze_smoke",
     "step_rows",
     "topk",
     "gemm",
@@ -136,6 +140,9 @@ _SYNTHETIC = {
 def _ctest(step: str, name: str, model: tuple[str, str]) -> Case:
     stem = name.removesuffix("_test")
     case = Case(step, name)
+    if stem == "ze_smoke":
+        # ze_smoke_test.cpp opens <ip>/smoke.bin directly. Only its peer probe uses ze::Library.
+        return replace(case, paths=("aot",))
     if stem in _SYNTHETIC:
         return case
     if stem == "gdn_chunk":
@@ -176,7 +183,10 @@ def _ctest(step: str, name: str, model: tuple[str, str]) -> Case:
             return load(4096, 1, fixtures=(f"{profile}-kl",))
         case "api":
             # The final shared-KV open is larger than the initial 1024-token open.
-            return load(65536, 2, "mtp", "dflash", "checkpoints", "shared-kv")
+            api = load(65536, 2, "mtp", "dflash", "checkpoints", "shared-kv")
+            if qwen and model[1] != "UD-Q4_K_XL":
+                return replace(api, blocker=f"api_test.c has no greedy reference for {model[1]}")
+            return api
         case "encoder":
             images = ("img8", "img64", "img192", "img252", "img4096", "vid64", "vid252")
             encoder = load(8192, 1, "projector", fixtures=tuple(f"{profile}-{image}" for image in images))

@@ -11,7 +11,7 @@ from tools.check_ctest import REQUIRED
 
 PAIR = Target("Xe2", (3, 1))
 FIRST = Card(3, "Xe2", "aot")
-SECOND = Card(1, "Xe2", "spirv")
+SECOND = Card(1, "Xe2", "aot")
 FLASH = ("flash-next", "IQ3_S")
 Q4 = ("qwen4", "UD-Q4_K_XL")
 Q6 = ("qwen4", "UD-Q6_K_XL")
@@ -60,7 +60,12 @@ def test_full_pair_keeps_every_trusted_test_and_served_edge(model: tuple[str, st
     for case in cases:
         resources = replace(full, cards=(FIRST,)) if case.name == "one-card" else full
         result = applicability(case, PAIR, resources)
-        assert result.status == "required", (case.name, result.reasons)
+        if model == Q6 and case.name == "qwen4_api_test":
+            assert case.model == Q6
+            assert result.status == "blocked"
+            assert result.reasons == ("api_test.c has no greedy reference for UD-Q6_K_XL",)
+        else:
+            assert result.status == "required", (case.name, result.reasons)
         assert applicability(case, PAIR, resources, skipped=True).status == "blocked"
 
 
@@ -97,9 +102,17 @@ def test_architecture_scope_and_kernel_fallback():
     assert applicability(chunk, target, resources).status == "not-applicable"
     assert applicability(chunk, Target("Xe2", (5,)), resources).status == "blocked"
     assert applicability(chunk, Target("unknown", (5,)), resources).status == "blocked"
-    smoke = FLASH_CASES["ze_smoke_test"]
-    assert applicability(smoke, target, resources).status == "required"
-    assert applicability(smoke, target, Available((Card(5, "Xe-HPG", None),))).status == "blocked"
+    gemm = FLASH_CASES["gemm_test"]
+    assert applicability(gemm, target, resources).status == "required"
+    assert applicability(gemm, target, Available((Card(5, "Xe-HPG", None),))).status == "blocked"
+
+
+def test_direct_smoke_binary_required_on_every_card_even_with_peer_fallback():
+    resources = Available((FIRST, replace(SECOND, path="spirv")))
+    smoke = applicability(FLASH_CASES["ze_smoke_test"], PAIR, resources)
+    assert smoke.status == "blocked"
+    assert smoke.reasons == ("device 1: missing compatible kernel",)
+    assert applicability(FLASH_CASES["ze_smoke_test:peer_access"], PAIR, resources).status == "required"
 
 
 @pytest.mark.parametrize("ids", [(), (1, 1), (0, 1, 2), (-1,)])
