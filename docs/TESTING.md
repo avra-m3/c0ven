@@ -294,6 +294,8 @@ uv run --locked python -m tools.verify plan --a ../main --runner . \
 `--devices 1,0` requests the second visible device, then the first. Ordinals start at zero **after** applying
 `ZE_AFFINITY_MASK`. They are not entries to write into that variable. The planner prints the enclosing mask and
 the requested order. It neither changes the mask nor assumes that its text proves physical device order.
+The engine uses Level Zero enumeration order. Admission can narrow the visible set but blocks requests
+that would require reordering it.
 `--description host.json` takes a saved inventory in visible order, for example:
 
 ```json
@@ -303,6 +305,8 @@ the requested order. It neither changes the mask nor assumes that its text prove
 The saved mask must match an inherited mask. If none is inherited, the saved mask constrains the plan.
 `auto` selects the full inventory of one or two devices. For more, choose a subset. Without an inventory,
 `auto` stays unresolved. Both arms still need a live check of device order, effective affinity and capacity.
+Saved `capacity_gib` may be exact or rounded to two decimal places as in the fit report. Live capacities
+must match in bytes.
 
 The new private directory holds `plan.json`. Keep its printed SHA-256 separately. In the same clean runner,
 `tools.verify.load(path, expected_id)` reads the plan using a `pathlib.Path` and that digest. It checks the runner

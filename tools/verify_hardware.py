@@ -54,11 +54,11 @@ class Inventory:
 
 @dataclass(frozen=True)
 class Target:
-    """Frozen inventory, selected visible indices and narrower root mask to verify in a fresh process."""
+    """Enclosing inventory, requested visible indices and effective mask to verify in a fresh process."""
 
     inventory: Inventory
     ordinals: tuple[int, ...]
-    mask: str
+    mask: str | None
 
     @property
     def cards(self) -> tuple[Card, ...]:
@@ -90,7 +90,15 @@ def resolve(plan: Plan, inventory: Inventory) -> Target:
     order = selection.ordinals or tuple(range(len(rows)))
     require(1 <= len(order) <= 2, "select an explicit subset of one or two GPUs")
     require(max(order) < len(rows), "requested GPU missing")
-    target = Target(inventory, order, ",".join(str(rows[i].root) for i in order))
+    # The core takes zeDeviceGet order. Filtering can omit roots but cannot permute them.
+    selected = {rows[i].root for i in order}
+    observed = tuple(i for i, card in enumerate(rows) if card.root in selected)
+    require(order == observed, "requested GPU order is not representable by Level Zero affinity filtering")
+    mask = inventory.mask
+    if len(selected) < len(rows):
+        entries = mask.split(",") if mask is not None else [str(card.root) for card in rows]
+        mask = ",".join(entry for entry in entries if int(entry) in selected)
+    target = Target(inventory, order, mask)
     require(len({c.family for c in target.cards}) == 1, "unsupported mixed GPU families")
     for card in target.cards:
         require(type(card.memory) is int and card.memory > 0, "missing GPU capacity")
@@ -98,7 +106,9 @@ def resolve(plan: Plan, inventory: Inventory) -> Target:
     if selection.devices:
         for saved, card in zip(selection.devices, target.cards, strict=True):
             require(saved.family in (None, card.family) and saved.ip in (None, card.ip), "saved GPU changed")
-            require(saved.capacity_gib in (None, card.memory / GIB), "saved capacity changed")
+            # engine.fit.gib writes two decimal places. Live inventories still compare integer bytes.
+            gib = card.memory / GIB
+            require(saved.capacity_gib in (None, gib, round(gib, 2)), "saved capacity changed")
     return target
 
 
@@ -219,7 +229,11 @@ def admit(plan: Plan, inventory: Inventory, a: Arm, b: Arm) -> Eligibility:
         require(arm.profile == inputs["profile"] and arm.shards == tuple(inputs["shards"]), "model changed")
         deployed = tuple(check.server_command(Path(inputs[tree]), model, 8455, "deployed", ()))
         require(command == deployed and command[9:] == check.DEPLOYED, "quick workload changed")
-        require(arm.effective == expected, "effective GPU order, affinity or host profile changed")
+        require(
+            tuple(c.physical for c in arm.effective.visible) == tuple(c.physical for c in target.cards),
+            "observed GPU order changed or does not match the request",
+        )
+        require(arm.effective == expected, "effective GPU capacity, affinity or host profile changed")
         require((arm.draft is None) == (arm.draft_digest is None), "missing draft identity")
         if arm.draft is not None:
             require(
