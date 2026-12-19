@@ -19,6 +19,7 @@ import math
 import os
 import re
 import signal
+import stat
 import statistics
 import subprocess
 import sys
@@ -28,7 +29,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, BinaryIO, cast
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -644,6 +645,29 @@ class Blocked(Stop):
     """Required evidence or hardware is missing."""
 
 
+def _private_output(path: Path, *, append: bool) -> BinaryIO:
+    # Never truncate on open: validate the opened inode before changing permissions or contents.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    if append:
+        flags |= os.O_APPEND
+    try:
+        fd = os.open(path, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+                raise Blocked(f"{path}: expected an owned regular file with a single link")
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+            if not append:
+                os.ftruncate(fd, 0)
+            return os.fdopen(fd, "ab" if append else "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+    except OSError as exc:
+        raise Blocked(f"cannot open private output {path}: {exc}") from exc
+
+
 def _file(label: str, path: Path) -> None:
     if not path.is_file():
         raise Stop(f"{label}: missing or not a regular file: {path}")
@@ -1048,8 +1072,8 @@ class Check:
                 payload={"run": run.n, **payload},
             )
             path = self.out / "events.jsonl"
-            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as events:
-                events.write(event.to_json() + "\n")
+            with _private_output(path, append=True) as events:
+                events.write((event.to_json() + "\n").encode())
 
         tree = self.tree(arm)
         flags, extra = CONFIGS[config]
@@ -1088,7 +1112,7 @@ class Check:
         swap0 = swapped_out()
         low = [meminfo_gib()]
         done = threading.Event()
-        with log.open("wb") as f:
+        with _private_output(log, append=False) as f:
             # The server stays in this process group, so a guard that kills the check kills the server too.
             try:
                 proc = subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, cwd=tree)

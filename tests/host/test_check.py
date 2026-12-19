@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import threading
 from pathlib import Path
@@ -175,6 +176,77 @@ def parse_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *args: str) -> 
         check.main()
     assert exc.value.code == 0
     return run_check.call_args.args[0]  # type: ignore[reportAny]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_private_outputs_before_first_write(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, existing: bool):
+    with patch.object(check.time, "time_ns", return_value=42):
+        runner = parse_check(monkeypatch, tmp_path, "--pause", "0")
+    events = runner.out / "events.jsonl"
+    log = runner.out / "server-42-01-B-deployed.log"
+    if existing:
+        for path in (events, log):
+            path.write_bytes(b"prior\n")
+            path.chmod(0o666)
+    encode = vm.Event.to_json
+
+    def before_write(event: vm.Event):
+        assert stat.S_IMODE(events.stat().st_mode) == 0o600
+        return encode(event)
+
+    def launch(*args: object, **kwargs: Any):
+        output = kwargs["stdout"]
+        info = os.fstat(output.fileno())
+        assert stat.S_IMODE(info.st_mode) == 0o600
+        assert info.st_size == 0
+        output.write(b"private log\n")
+        events.chmod(0o644)  # Each subsequent append must secure its reopened descriptor too.
+        raise FileNotFoundError("no server")
+
+    mask = os.umask(0)
+    try:
+        with (
+            patch.object(vm.Event, "to_json", before_write),
+            patch.object(check.subprocess, "Popen", side_effect=launch),
+            pytest.raises(FileNotFoundError, match="no server"),
+        ):
+            runner.served("B", "deployed", ())
+    finally:
+        os.umask(mask)
+    assert log.read_bytes() == b"private log\n"
+    lines = events.read_text().splitlines()
+    if existing:
+        assert lines.pop(0) == "prior"
+    assert [json.loads(line)["kind"] for line in lines] == ["start", "failure"]
+    assert stat.S_IMODE(events.stat().st_mode) == stat.S_IMODE(log.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize("filename", ["events.jsonl", "server-42-01-B-deployed.log"])
+@pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo", "directory"])
+def test_private_outputs_refuse_unsafe_destinations(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, filename: str, kind: str
+):
+    with patch.object(check.time, "time_ns", return_value=42):
+        runner = parse_check(monkeypatch, tmp_path)
+    target = tmp_path / "other"
+    target.write_bytes(b"preserve me")
+    target.chmod(0o644)
+    path = runner.out / filename
+    if kind == "symlink":
+        path.symlink_to(target)
+    elif kind == "hardlink":
+        path.hardlink_to(target)
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.mkdir()
+    original = path.lstat()
+    with patch.object(check.subprocess, "Popen") as launch, pytest.raises(check.Blocked, match=re.escape(filename)):
+        runner.served("B", "deployed", ())
+    launch.assert_not_called()
+    assert path.lstat().st_mode == original.st_mode
+    assert target.read_bytes() == b"preserve me"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
 
 
 def _response(usage: check.Rec | None = None):
