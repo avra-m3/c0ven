@@ -74,6 +74,7 @@ def _hardware(h: Hardware) -> str:
 @dataclass
 class _Section:
     failures: list[str] = field(default_factory=list)
+    saved: list[str] = field(default_factory=list)
     losses: list[str] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
     questions: list[str] = field(default_factory=list)
@@ -86,9 +87,15 @@ class _Section:
 
 
 def _coverage(s: _Section, c: PublicCheck) -> None:
-    if c.verdict == "failed":
-        s.failures.append("The saved check failed. Review the failed step before repeating it.")
-    elif c.verdict in ("blocked", "incomplete"):
+    if "test" in c.saved_failures:
+        s.failures.append("A saved test or run failed. Review the failed step before repeating it.")
+    if "slowdown" in c.saved_failures:
+        s.losses.append("The saved check reported a slowdown. Repeat the affected comparison.")
+    if "no gain" in c.saved_failures:
+        s.saved.append("The saved check did not confirm the claimed speed gain. Review the claim timings.")
+    if "other" in c.saved_failures:
+        s.saved.append("The saved check failed (reason not classified). Review the original verdict.")
+    if c.verdict in ("blocked", "incomplete"):
         s.gaps.append(f"Saved check {c.verdict}. Obtain a final result.")
     for suite in c.suites:
         counts = Counter(status.replace("_", " ") for _, status, _ in suite.tests)
@@ -155,7 +162,9 @@ def _devices(s: _Section, c: PublicCheck) -> None:
             missing.append("number opened")
         if missing:
             s.questions.append(f"Confirm missing hardware information: {', '.join(missing)}.")
-    for model in c.models:
+    if not c.models or "unknown" in c.models:
+        s.questions.append("Model unknown. Confirm the model family and quantization.")
+    for model in c.models or ["unknown"]:
         s.tested.append(f"Model: `{model}`.")
     if c.blocks:
         blocks = c.blocks - c.excluded
@@ -166,6 +175,16 @@ def _lengths(values: tuple[int, ...]) -> str:
     if not values:
         return "unknown"
     return str(values[0]) if len(values) == 1 else f"{values[0]}\N{EN DASH}{values[-1]}"
+
+
+def _separated(w: Workload, m: Measure) -> bool:
+    if min(w.runs) <= 1 or (m.base.count, m.candidate.count) != w.runs:
+        return False
+    baseline = m.base.maximum if m.lower else m.base.minimum
+    candidate = m.candidate.minimum if m.lower else m.candidate.maximum
+    return (
+        baseline is not None and candidate is not None and (candidate > baseline if m.lower else candidate < baseline)
+    )
 
 
 def _scenario(s: _Section, w: Workload, prefix: str) -> None:
@@ -216,15 +235,8 @@ def _scenario(s: _Section, w: Workload, prefix: str) -> None:
         if m.worse:
             if m.name in _TIMING:
                 losses.append(f"{_LABEL[m.name]} {_change(m)}")
-                if min(a, b) > 1 and m.base.count == a and m.candidate.count == b:
-                    baseline = m.base.maximum if m.lower else m.base.minimum
-                    candidate = m.candidate.minimum if m.lower else m.candidate.maximum
-                    if (
-                        baseline is not None
-                        and candidate is not None
-                        and (candidate > baseline if m.lower else candidate < baseline)
-                    ):
-                        losses[-1] += f" (all {b} candidate runs worse than all {a} base runs)"
+                if _separated(w, m):
+                    losses[-1] += f" (all {b} candidate runs worse than all {a} base runs)"
             elif m.name in _RATES:
                 rates.append(f"{m.name} {span} ({_change(m)})")
             elif m.name == "windows":
@@ -292,7 +304,7 @@ def render(checks: list[PublicCheck]) -> str:
     headline: list[str] = []
     if any(c.stale for c in checks):
         headline.append("stale")
-    if any(s.failures for s in sections):
+    if any(s.failures for s in sections) or any(c.verdict == "failed" for c in checks):
         headline.append("failure recorded")
     if any(c.verdict == "blocked" for c in checks):
         headline.append("blocked")
@@ -301,7 +313,7 @@ def render(checks: list[PublicCheck]) -> str:
     if all(c.workloads and all(w.population == "candidate" for w in c.workloads) for c in checks):
         headline.append("candidate-only screen")
     if losses:
-        w, m = max(losses, key=lambda item: abs(item[1].change or 0))
+        w, m = max(losses, key=lambda item: (_separated(*item), abs(item[1].change or 0)))
         headline.append(f"{w.name.capitalize()} {('decode' if m.name == 'decode' else _LABEL[m.name])} {_change(m)}")
     coverage = "incomplete" if any(s.gaps for s in sections) else "complete"
     headline.append(f"coverage {coverage}")
@@ -316,12 +328,17 @@ def render(checks: list[PublicCheck]) -> str:
         result = "incomplete" if s.gaps else "complete"
         correctness = "failure recorded" if s.failures else "not reassessed"
         regression = "slowdown observed" if s.losses else "not established"
+        if "slowdown" in c.saved_failures:
+            regression = "saved slowdown"
+        elif "no gain" in c.saved_failures and not s.losses:
+            regression = "no gain reported, slowdown not established"
+        benefit = "claimed gain not confirmed" if "no gain" in c.saved_failures else "not assessed"
         base, head = (v[:12] if v else "unknown" for v in (c.base, c.head))
         lines.append(
             f"- {p}`{base}` → `{head}`. Saved verdict: {c.verdict}. Coverage: {result}. "
-            f"Correctness: {correctness}. Regression: {regression}. Benefit: not assessed."
+            f"Correctness: {correctness}. Regression: {regression}. Benefit: {benefit}."
         )
-    flags = [line for key in ("failures", "losses", "gaps", "questions", "notes") for line in collect(key)]
+    flags = [line for key in ("failures", "saved", "losses", "gaps", "questions", "notes") for line in collect(key)]
     lines.append("")
     rows = [row for s in sections for row in s.rows]
     extra = [row for s in sections for row in s.extra]

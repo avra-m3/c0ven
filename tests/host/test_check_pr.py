@@ -37,6 +37,9 @@ _CLEAN = (
 
 def _archive(root: Path, speed: float = 11, family: str = "Xe2", *, skip: bool = False):
     root.mkdir()
+    (root / "server-run.log").write_text(
+        "frontend.engine starting the engine: engine --model /models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf\n"
+    )
     (root / "summary.md").write_text("# Check of `bbbbbbb change` against `aaaaaaa base`\nVerdict: **pass**.\n")
     (root / "ctest-gpu.log").write_text("1/1 Test #1: ze_smoke_test ... Passed 0.01 sec\n")
     status = "***Skipped" if skip else "Passed"
@@ -86,6 +89,7 @@ None detected in the tested scope.
 ### Tested on
 
 - {_GPU}
+- Model: `Qwen4-35B-A3B UD-Q4_K_XL`.
 
 ### What ran
 
@@ -133,6 +137,7 @@ def test_loss_and_skip(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
 ### Tested on
 
 - {_GPU}
+- Model: `Qwen4-35B-A3B UD-Q4_K_XL`.
 
 ### What ran
 
@@ -175,11 +180,13 @@ def test_blocked(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
 - GPU count: 2 requested. Verify the requested devices.
 - Tested commits missing. Confirm both revisions.
 - Confirm missing hardware information: runtime, full GPU and kernel details, number opened.
+- Model unknown. Confirm the model family and quantization.
 - No paired timings. Supply comparable base and candidate runs.
 
 ### Tested on
 
 - GPUs: 2 requested (request only).
+- Model: `unknown`.
 
 ### What ran
 
@@ -213,7 +220,9 @@ None detected in the tested scope.
 ### Tested on
 
 - Check 1: {_GPU}
+- Check 1: Model: `Qwen4-35B-A3B UD-Q4_K_XL`.
 - Check 2: GPUs: 1 observed, 1 opened, Xe-HPG 16 GiB class aot, runtime 1.2.3.
+- Check 2: Model: `Qwen4-35B-A3B UD-Q4_K_XL`.
 
 ### What ran
 
@@ -341,3 +350,105 @@ def test_screen_and_fresh_work(tmp_path: Path, capsys: pytest.CaptureFixture[str
     conflict = _print(args, capsys)
     assert "different hardware" in conflict
     assert "10.000 | 8.000 | not compared" in conflict
+
+
+@pytest.mark.parametrize(
+    ("reason", "result"),
+    [
+        ("no gain: long level", "no gain reported, slowdown not established"),
+        ("no gain: short faster, four slower, mixed level", "saved slowdown"),
+        ("needs work: B1 slower than A1 by more than twice the spread: four: 11.00 s against 9.00 s", "saved slowdown"),
+        ("slower than main after 2 rounds in short, mixed", "saved slowdown"),
+        ("long: first token 12.3 s against main's 10.0 s", "saved slowdown"),
+        ("run 2 (B): short: 24.0 s against A's 10.0 s", "saved slowdown"),
+        ("unrecognized private-detail", "not established"),
+        ("run 2 (B): swapped out 500000 pages against A's 10", "not established"),
+    ],
+)
+def test_saved_speed_and_unclassified_failures(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], reason: str, result: str
+):
+    root = tmp_path / "run"
+    args = _archive(root)
+    (root / "summary.md").write_text(f"Verdict: **fail: {reason}**.")
+    text = _print(args, capsys)
+    assert f"Correctness: not reassessed. Regression: {result}." in text
+    assert "Review the failed step" not in text
+    assert "private-detail" not in text
+    if result == "not established":
+        assert "saved check failed (reason not classified)" in text
+    if reason.startswith("no gain"):
+        assert "Benefit: claimed gain not confirmed" in text
+    (root / "ctest-edges.log").write_text("1/1 Test #1: encoder_test ... ***Failed 0.01 sec\n")
+    assert f"Correctness: failure recorded. Regression: {result}." in _print(args, capsys)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "run 2 (B): different output",
+        "kl_test --ab decode only: mismatch (private)",
+        "50% tests passed, 1 tests failed out of 2 (private/ctest-gpu.log)",
+    ],
+)
+def test_saved_test_failure(tmp_path: Path, capsys: pytest.CaptureFixture[str], reason: str):
+    root = tmp_path / "run"
+    args = _archive(root)
+    (root / "summary.md").write_text(f"Verdict: **fail: {reason}**.")
+    text = _print(args, capsys)
+    assert "Correctness: failure recorded. Regression: not established." in text
+    assert "private" not in text
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected"),
+    [
+        ("Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "Flash-Next IQ3_XXS"),
+        ("Qwen4-35B-A3B-UD-Q6_K_XL.gguf", "Qwen4-35B-A3B UD-Q6_K_XL"),
+        ("Qwen4-35B-A3B-@private.gguf", "unknown"),
+        ("private-UD-Q4_K_XL.gguf", "unknown"),
+        ("Qwen4-35B-A3B-Q8_0.gguf<script>", "unknown"),
+        ("", "unknown"),
+    ],
+)
+def test_model_allowlist(tmp_path: Path, capsys: pytest.CaptureFixture[str], filename: str, expected: str):
+    root = tmp_path / "run"
+    args = _archive(root)
+    (root / "server-run.log").write_text(
+        f"frontend.engine starting the engine: engine --model=/private/{filename}\n" if filename else ""
+    )
+    text = _print(args, capsys)
+    assert f"Model: `{expected}`" in text
+    assert "private" not in text
+    assert "<script>" not in text
+    if expected == "unknown":
+        assert "Model unknown" in text
+        assert "None detected" not in text
+
+
+def test_headline_prefers_separated_ranges(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    root = tmp_path / "run"
+    args = _archive(root)
+    with (root / "results.jsonl").open("w") as stream:
+        for i, arm in enumerate("ABBAABBA", 1):
+            process = {"run": i, "arm": arm, "config": "deployed"}
+            for name in ("short", "four", "mixed"):
+                request: Record = process | {
+                    "scenario": name,
+                    "id": "x",
+                    "mode": "alone",
+                    "seconds": 20,
+                    "ttft": 10,
+                    "decode_tps": 100,
+                }
+                if arm == "B":
+                    if name == "four":
+                        request["ttft"] = 9 if i == 2 else 10.202
+                    else:
+                        request["decode_tps"] = 98.44 if name == "short" else 99
+                stream.write(json.dumps(request) + "\n")
+            stream.write(json.dumps(process | {"scenario": "end", "failures": []}) + "\n")
+    text = _print(args, capsys)
+    assert text.startswith(_START + "Short decode \N{MINUS SIGN}1.56%;")
+    assert "Four: TTFT (s) +2.02%" in text
+    assert "all 4 candidate runs worse than all 4 base runs" in text

@@ -65,7 +65,7 @@ class Devices:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """Private file, phase, device evidence, read problem and optional run settings and cumulative counters."""
+    """Private file, phase, device evidence, read problem, counters, run settings and optional model filename."""
 
     file: Path
     phase: str
@@ -178,10 +178,8 @@ def _startup(path: Path) -> Snapshot:
     model = None
     with path.open(errors="replace") as log:
         for line in log:
-            if "frontend.engine starting the engine:" in line and re.search(
-                r" --model (?:\S*/)?Qwen3\.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002\.gguf(?:\s|$)", line
-            ):
-                model = "Flash-Next IQ3_S"
+            if "frontend.engine starting the engine:" in line and (arg := re.search(r" --model(?:=|\s+)(\S+)", line)):
+                model = Path(arg[1]).name
             if line.startswith(("engine: no peer access between cards ", "engine: peer access disabled by ")) and (
                 line.rstrip().endswith("; exchanges go through host memory")
             ):

@@ -7,12 +7,13 @@ from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import get_args
+from typing import Literal, get_args
 
 from tools.check_coverage import Coverage, Status
 from tools.check_devices import Device, Devices, Snapshot
 from tools.check_evidence import Diagnostic, Evidence, EvidenceProblem, OutcomeFailure, Record
 from tools.check_metrics import Arm, Group, Metrics, Population, Range
+from tools.model_fetch import MODELS
 
 _REASONS = (
     *get_args(EvidenceProblem.__value__),
@@ -134,6 +135,45 @@ _TESTS = frozenset(
     ]
 )
 _SCENARIOS = ("long", "long-two", "short", "four", "mixed", "same-tokens", "one-card")
+_FAMILIES = {"Qwen3.8-Flash-Next": "Flash-Next", "Qwen4-35B-A3B": "Qwen4-35B-A3B"}
+_QUANTS = frozenset(MODELS) | {"Q4_K_M", "Q5_K_M", "Q6_K", "Q4_0", "Q4_K_S", "Q5_K_S"}
+type SavedFailure = Literal["slowdown", "no gain", "test", "other"]
+
+
+def _model(filename: str) -> str | None:
+    stem = re.sub(r"(?:-[0-9]{5}-of-[0-9]{5})?\.gguf$", "", filename)
+    for prefix, family in _FAMILIES.items():
+        if filename.endswith(".gguf") and stem.startswith(prefix + "-"):
+            quant = stem[len(prefix) + 1 :].removeprefix("GSQ-RCO-")
+            if quant in _QUANTS:
+                return f"{family} {quant}"
+    return None
+
+
+def _failure(text: str) -> list[SavedFailure]:
+    """Classify Check's Stop messages without publishing their arguments."""
+    if text.startswith("fail: no gain: "):
+        return ["no gain", "slowdown"] if re.search(r" slower(?:, |$)", text) else ["no gain"]
+    if text.startswith(
+        (
+            "fail: needs work: B1 slower than A1 by more than twice the spread",
+            "fail: slower than main after 2 rounds in ",
+        )
+    ) or re.match(
+        r"fail: (?:long: first token [0-9.]+ s against main's |run [0-9]+ \(B\): \S+: [0-9.]+ s against A's )", text
+    ):
+        return ["slowdown"]
+    if re.match(r"fail: run [0-9]+ \(B\): swapped out ", text):
+        return ["other"]
+    if re.match(
+        r"fail: (?:(?:qwen4_)?kl_test (?:--ab |decode only |prompt=)|run [0-9]+ \((?:B|A, main)\): |"
+        r"(?:long(?: on main|-two)?|same-tokens|one-card): |(?:rc [0-9]+|[0-9]+% tests passed.*) \(.*ctest-)",
+        text,
+    ):
+        return ["test"]
+    return ["other"]
+
+
 _EMPTY = Range(0, None, None, None)
 
 
@@ -201,6 +241,7 @@ class PublicCheck:
     head: str | None
     stale: bool
     verdict: str
+    saved_failures: list[SavedFailure]
     suites: list[PublicSuite]
     omitted: list[tuple[str, str]]
     hardware: list[Hardware]
@@ -349,10 +390,12 @@ def public_check(
         problems["different_commits"] = None
     stale = bool(head and tested and not (head.lower().startswith(tested) or tested.startswith(head.lower())))
     outcomes: set[str] = set()
+    failures: dict[SavedFailure, None] = {}
     for line in verdicts:
         text, closed, _ = line.partition("Verdict: **")[2].partition("**")
         if text.startswith("fail"):
             outcomes.add("failed")
+            failures.update(dict.fromkeys(_failure(text)))
         elif text.startswith("blocked"):
             outcomes.add("blocked")
         elif closed and text in ("pass", "pass, with edges not run"):
@@ -392,7 +435,9 @@ def public_check(
         or any(any(card) for card in h.cards)
         or not any(other.visible == h.visible and other.opened is not None for other in hardware)
     ]
-    models = list(dict.fromkeys(s.model for s in all_snapshots if s.model in ("Flash-Next IQ3_S",)))
+    models = list(dict.fromkeys(_model(s.model) or "unknown" for s in all_snapshots if s.model is not None))
+    if len(models) > 1:
+        problems["different_models"] = None
     profiles = {tuple((c[0], c[1]) for c in h.cards) for h in hardware if any(c[0] for c in h.cards)}
     paths = {tuple(c[2:] for c in h.cards) for h in hardware if any(c[2] or c[3] for c in h.cards)}
     if len(paths) > 1:
@@ -401,7 +446,7 @@ def public_check(
         len({v for h in hardware if (v := getattr(h, k)) is not None}) > 1 for k in ("runtime", "opened", "visible")
     ):
         problems["different_hardware"] = None
-    compatible = "different_hardware" not in problems and "different_commits" not in problems
+    compatible = not {"different_hardware", "different_commits", "different_models"}.intersection(problems)
     workloads = [
         _workload(g, m, snapshots, comparable=compatible and g.population in ("paired", "check rounds"))
         for g, m in comparisons.items()
@@ -414,6 +459,7 @@ def public_check(
         tested,
         stale,
         verdict,
+        list(failures),
         suites,
         omitted,
         hardware,
