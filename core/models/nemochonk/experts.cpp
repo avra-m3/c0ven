@@ -39,6 +39,24 @@ struct Experts::Scratch {
   uint64_t slot_stride;
   std::unique_ptr<uint8_t, Free> host, device;
 
+  void decode_product(ze::List &list, const uint8_t *cache, const void *groups, const uint32_t *num,
+                      uint32_t n, uint32_t count, uint32_t largest, uint32_t out, uint32_t k,
+                      uint64_t offset, float *output, bool clear = false) {
+    auto *fp = reinterpret_cast<float *>(device.get());
+    auto *packed = device.get() + capacity * local_hidden * sizeof(float);
+    const uint32_t blocks = k / 32, stride = k + k / 8;
+    list.launch(lib.get(card, "common", "quantize_a8"), {fp, k, k, n, packed}, n * blocks / 4, 1, 1, 64);
+    // Dynamic dispatch skips missed ranks. The activation and next quantization still span all ranks.
+    if (clear) {
+      const uint32_t zero = 0;
+      list.fill(output, &zero, sizeof(zero), n * out * sizeof(float));
+    }
+    const void *grids = nullptr;  // MXFP4's table is part of the kernel.
+    list.launch(lib.get(card, "moe_mxfp4_g" + std::to_string(largest), "moe_down_g"),
+                {cache, slot_stride, groups, num, out, blocks, offset, packed, k, stride, output, grids},
+                out / MOE_WG_ROWS, count, 1, 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, largest));
+  }
+
   // The list consumes each host slice later, but can reuse the same device space in order.
   Scratch(ze::Runtime &rt, ze::Library &library, uint32_t id, uint32_t rows, uint32_t parts)
       : lib(library), card(id), max_rows(rows), capacity(std::min(rows, chunk_rows) * ranks),
@@ -54,6 +72,25 @@ Experts::Experts(ze::Runtime &rt, ze::Library &lib, uint32_t card, uint32_t max_
 }
 
 Experts::~Experts() = default;
+
+void Experts::record_decode(ze::List &list, const uint8_t *cache, const uint32_t *slots, const int32_t *ids,
+                            const uint16_t *input, float *output, uint8_t *mask, uint32_t *request) {
+  auto &s = *scratch_;
+  auto *fp = reinterpret_cast<float *>(s.device.get());
+  auto *num = reinterpret_cast<uint32_t *>(s.device.get() + s.capacity * s.local_hidden *
+                                                              (sizeof(float) + sizeof(uint16_t)));
+  auto *asg = num + 1;
+  auto *groups = asg + ranks;
+  list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_decode_groups"),
+              {ids, slots, Router::experts, ranks, mask, request, num, asg, groups}, 1, 1, 1, 1);
+  if (!cache) return;
+  list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_gather_bf16"),
+              {input, asg, ranks, width, 1u, fp}, width / 128, ranks, 1, 128);
+  s.decode_product(list, cache, groups, num, ranks, ranks, 1, s.local_hidden, width, 0, fp, true);
+  list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate"), {fp, fp, 0u},
+              ranks * s.local_hidden / 128, 1, 1, 128);
+  s.decode_product(list, cache, groups, num, ranks, ranks, 1, width, s.local_hidden, s.slot_stride / 2, output);
+}
 
 void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::span<const Job> jobs,
                      const uint16_t *input, float *output, bool decode, size_t first_job) {
@@ -119,12 +156,7 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
         return;
       }
       // Both projections are single matrices. The gate/up kernel would also apply SwiGLU.
-      const uint32_t blocks = k / 32, stride = k + k / 8;
-      list.launch(s.lib.get(s.card, "common", "quantize_a8"), {fp, k, k, n, packed}, n * blocks / 4, 1, 1, 64);
-      const void *grids = nullptr;  // MXFP4's table is part of the kernel.
-      list.launch(s.lib.get(s.card, "moe_mxfp4_g" + std::to_string(largest), "moe_down_g"),
-                  {cache, s.slot_stride, batch, num, out, blocks, offset, packed, k, stride, fp, grids},
-                  out / MOE_WG_ROWS, count, 1, 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, largest));
+      s.decode_product(list, cache, batch, num, n, count, largest, out, k, offset, fp);
     };
     product(s.local_hidden, width, 0);
     list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate"), {fp, src, decode ? 0u : 1u},

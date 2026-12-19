@@ -1,7 +1,35 @@
 // MXFP4 expert products. Each slot holds matrices of N x K codes followed by one E8M0 byte per 32 values.
 // Assignment a reads x[a * K ..] and writes y[a * N ..]. N is a multiple of 64 and K a multiple of 32.
 #include "builtins.h"
+#include "doorbell.h"
 #include "moe_tile.h"
+
+// One decode row. Keep the original rank as the activation index in both products.
+kernel void moe_decode_groups(global const uint *ids, global const uint *slots, uint experts, uint ranks,
+                              global uchar *mask, global uint *request,
+                              global uint *count, global uint *asg, global MoeGroup *groups) {
+  if (request) publish_request(request, 1);
+  uint n = 0;
+  for (uint i = 0; i < ranks; ++i) {
+    asg[i] = i;
+    uint slot = ids[i] < experts ? slots[ids[i]] : ~0u;
+    mask[i] = slot == ~0u;
+    if (slot == ~0u) continue;
+    groups[n].slot = slot;
+    groups[n].n = 1;
+    groups[n++].asg[0] = i;
+  }
+  *count = n;
+}
+
+kernel void moe_decode_join(global const uchar *mask, uint ranks, global const uint *answer, global uint *stuck) {
+  for (uint i = 0; i < ranks; i++) {
+    if (mask[i]) {
+      await_answer(answer, 1, stuck);
+      return;
+    }
+  }
+}
 
 // Gather in product order. Assignment numbers keep their original row and rank across tiles.
 // Groups (width / 128, assignments), 128. Decode needs float input for quantize_a8.

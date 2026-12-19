@@ -1,6 +1,6 @@
 # NemoChonk Nano preview
 
-**Two Intel Arc Pro B60s serve [40.78 decode tokens/s](#served-split-before-chaining)
+**Two Intel Arc Pro B60s serve [43.92 decode tokens/s](#served-split-with-chained-decode)
 on average with one slot.** One Intel Arc Pro B60 serves 27.36 decode tokens/s with
 [23 GiB of HugeTLB backing](#one-b60-with-freed-host-memory). The
 one-slot control uses the calibrated profile. It averages 26.83, 27.68
@@ -24,6 +24,154 @@ This spike reads the original preview safetensors at revision
 `734979ee6f2e51b194a223139ce58b00f7a6dde2`. This is the agreed exception to
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
+
+## Served split with chained decode
+
+The one-slot average rises from [40.78](#served-split-before-chaining) to
+43.92 tokens/s (+7.7%), 60.5% above the [one-card control](#one-b60-with-freed-host-memory).
+`checks-7c4b/` holds the same [served matrix](#served-benchmark-method),
+with three repetitions at context 8,704. All 27 streams return 257 tokens
+with zero prefix reuse. Rates are aggregate tokens/s, mean [range]. TTFT
+is mean seconds to visible text in request order. Gaps are means of each
+run's scheduler percentiles in ms.
+
+| Slots | Prompt | Prefill | Decode | TTFT | p50 | p95 |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 128 | 117.79 [112.61–125.28] | 44.33 [43.89–44.79] | 1.13 | 22.34 | 23.79 |
+| 1 | 2,048 | 401.97 [397.21–406.74] | 44.12 [43.75–44.32] | 5.12 | 22.49 | 23.36 |
+| 1 | 8,192 | 401.87 [399.74–404.01] | 43.31 [42.53–43.92] | 20.42 | 22.87 | 24.64 |
+| 2 | 128 | 107.36 [103.05–110.18] | 44.13 [43.84–44.62] | 2.46 / 2.46 | 44.98 | 46.88 |
+| 2 | 2,048 | 396.64 [390.05–403.49] | 30.38 [30.15–30.73] | 10.35 / 10.37 | 45.39 | 47.61 |
+| 2 | 8,192 | 339.47 [336.86–343.17] | 16.39 [16.25–16.49] | 31.38 / 39.86 | 22.80 | 23.79 |
+
+Both runs use the same expert placement as before chaining. The one-slot
+routing counts are byte-identical. Two slots still run ordinary rows
+serially. `NANO_STEP` measures each forward including its timing output.
+The second-row mean includes zero for steps with only one row.
+
+| Prompt | Two-row steps / steps per repeat | First ms | Second ms | Total ms |
+|---:|---:|---:|---:|---:|
+| 128 | 256 / 256 | 22.706 | 22.607 | 45.313 |
+| 2,048 | 255 / 256 | 22.848 | 22.748 | 45.596 |
+| 8,192 | 0 / 512 | 22.936 | 0 | 22.936 |
+
+At 2,048 one writer runs with the other prompt. At 8,192 the first
+stream completes before the second starts decoding. The aggregate rate
+includes the intervening prompt work. The streams' first scheduler tokens
+are 25.229–25.574 seconds apart.
+
+At 2,048 with two slots, both response hashes differ from the earlier
+matrix in the second repetition. The students request produces visible
+text first. Reversing launch order on `482592b4` reproduces both hashes
+(`order-check.log`). The other 25 streams match the earlier matrix.
+Two-slot routing files differ, including a change from six packed writers
+to three. With `NANO_BENCH` and route counting off, all three one-slot
+hashes match the chained matrix.
+
+### Cost per chained row
+
+One-slot ordinary forward time falls from 24.375 to 22.739 ms, a saving
+of 1.636 ms. The host issues one list per card. Its 16.438 ms servicing
+requests includes 15.668 ms polling and 0.770 ms handling them. This
+overlaps GPU work. The final two fences take 2.887 ms together. Compare
+the whole 19.325 ms service and fence interval with 19.845 ms in fences
+before chaining. Time outside those intervals falls from 4.530 to
+3.414 ms, including 2.689 ms recording and 0.051 ms submitting the
+chained lists. These are host intervals, not an attribution of GPU idle time.
+
+The resident product interval grows from 2.292 to 2.461 ms per row,
+including device construction of the live groups. CPU miss compute rises
+from 0.686 to 0.742 ms. The 0.209 ms device join includes every layer's
+mask check. Before chaining the 0.075 ms host join counted only pending
+futures after a list completed. These intervals measure different work.
+
+Mean ms per scheduler step from a separate one-cycle replay with paired
+timestamps. Lengths carry equal weight. Send, peer wait, join and expert
+time are included in the list spans. `analysis.log` has the individual lengths.
+
+| Slots | Card | Non-MoE | MoE | Experts | Send | Peer wait | Join | Host fence | Syncs |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | D128 | 11.573 | 7.829 | 2.436 | 0.231 | 0.173 | 0.141 | 2.897 | 1 |
+| 1 | D129 | 11.573 | 7.817 | 2.438 | 0.233 | 0.230 | 0.142 | 0.001 | 1 |
+| 2 | D128 | 19.212 | 13.057 | 4.061 | 0.381 | 0.282 | 0.260 | 4.817 | 1.665 |
+| 2 | D129 | 19.221 | 13.030 | 4.043 | 0.381 | 0.421 | 0.259 | 0.002 | 1.665 |
+
+`gaps.log` replays `482592b4` with device timestamps from the end of
+each list to the start of the next in the same row. For one slot the
+197.27 gaps per card total 5.112 ms on D128 and 5.238 ms on D129
+(25.9 and 26.5 µs per gap). At two slots they total 8.557 and
+8.789 ms per scheduler step. A chained row has no gaps between lists.
+These gaps include time the host spends recording. They overlap the host
+intervals above. Recording now precedes the single submission.
+
+One-slot device changes in ms, chained minus the gap replay (`compare.log`):
+
+| Card | Non-MoE | MoE | Experts | Send | Peer wait |
+|---|---:|---:|---:|---:|---:|
+| D128 | −0.279 | +0.098 | +0.172 | −0.023 | −0.067 |
+| D129 | −0.232 | +0.167 | +0.168 | −0.020 | +0.077 |
+
+The host candidate merge takes 0.0046 ms, versus 0.0044 in the gap replay.
+Two slots take 0.0075 versus 0.0072 ms per step.
+
+### Chained decode checks
+
+`checks-7c4b/iso/` repeats the [same-input checks](#same-input-mixer-checks).
+For decode the list saves each block output and both residual replicas
+before copying in the corresponding one-card residual. No intermediate
+fence is needed to substitute the next input. Both runs have identical
+normalized inputs, gate activations, down projections, routes, GDP states,
+scores and head inputs. All 4,760 short and 21,569,536 long active cells
+match, including 2,336 sparse rows checked against a stable sort.
+Both FP64 result tables match `checks-7c3c/` byte for byte. Of 2,090
+comparisons, 2,029 pass the literal FP64 test on both paths, 61 miss
+on both and none fail only on the split. All pass the original combined
+rule. The largest relative L2 difference between the two paths is 0.00114317.
+
+The native build without the substitution overlay reproduces the previous
+split's plans, token IDs, full logits and greedy predictions byte for byte
+on all four short/long, forced/live trajectories. All 44 HF logit checks
+pass with the archived one-card control. The slot test passes all nine
+idle-peer checks, checkpoint restore, page reuse, isolation and logits.
+Its four ordinary decode rows and the trajectories' 18 decode rows all
+emit `NANO_CHAIN`.
+
+Before and after the doorbell extraction, 18 native CPU tests and 532 host
+tests pass. Both Qwen kernel variants build on both target IPs. The native
+router and grouped router binaries differ beyond the two common changed
+words in the other kernels (`qwen-detail.log`). This run does not test
+Qwen inference. The build script includes `nemochonk_forward` so each
+build compiles its own mixer kernels.
+
+All 19 launches set `ENGINE_UNLOCKED_ARENA=1` and `--mem-floor 5`.
+The arenas are locked, entirely backed by 1 GiB HugeTLB pages. Minimum
+sampled available memory is 28,057,788 KiB. No foreign activity, copy-engine
+or binding errors appear. `review.log` includes the Loki queries and backing
+lines. Swap counts are host-wide pages including probes. The admission
+checks overlap the CPU oracle. The two smoke builds precede the final
+matrix. `profile-smoke1` uses CPU events, `profile-bell1` uses doorbells.
+
+| Run | Locked GiB | Swap in / out |
+|---|---:|---:|
+| profile-smoke1 | 12 | 614 / 54 |
+| profile-bell1 | 12 | 3,169 / 10,312 |
+| matrix1 | 12 | 38,941 / 5,833 |
+| matrix2 | 12 | 11,327 / 11,311 |
+| profile1 | 12 | 7,675 / 0 |
+| profile2 | 12 | 3,201 / 0 |
+| profile-gaps1 | 12 | 1,461 / 0 |
+| profile-gaps2 | 12 | 9,237 / 0 |
+| short-one | 13 | 791 / 0 |
+| short-two | 13 | 1,237 / 0 |
+| long-one | 13 | 7,428 / 68,863 |
+| long-two | 13 | 11,941 / 80,088 |
+| admit-short-forced | 13 | 3,478 / 21 |
+| admit-short-live | 13 | 3,365 / 35 |
+| admit-long-forced | 13 | 6,674 / 7,904 |
+| admit-long-live | 13 | 10,538 / 2,080 |
+| admit-slots-live | 12 | 6,646 / 697 |
+| reverse2 | 12 | 3,031 / 1,744 |
+| untimed1 | 12 | 3,922 / 1,807 |
 
 ## Served split before chaining
 
@@ -285,7 +433,7 @@ Both cards consume that host result once per rank.
 Qwen `Model::record` and `step` share `Exchange`, `submit_step` and
 `wait_step` in `core/ze/ze.h` with the exchange benchmark.
 One context, per-card queues and submitters. Submit both lists before
-waiting, including across today's synchronous mixer and MoE boundaries.
+waiting, including across the prompt's synchronous mixer and MoE boundaries.
 Alternate receive buffers, order reuse after the peer consumes them
 and reset events only after both lists finish.
 Use peer copies with event signals, no peer atomics
@@ -343,11 +491,29 @@ shared code. Measure natural placement separately.
 
 With two visible cards the planner appends a `card_slice` manifest
 after the 28 placement rows. The pool has equal numbers of even and odd
-pages. Both lists submit before either
-host wait. A mixer chains its tiles, including the sparse candidate exchange
-and output reduction. The host synchronizes at mixer and MoE boundaries.
-The [exchange benchmark](#two-card-decode-decision) chains more work between
-host waits. Its estimate is not a measurement of this forward pass.
+pages. Both lists submit before either host wait. Prompt runs synchronize
+at mixer and MoE boundaries. Each ordinary decode row chains the full
+forward from embedding to vocabulary candidates on one list per card.
+The [exchange benchmark](#two-card-decode-decision) measures peer rounds
+in isolation.
+
+Each peer copy signals a distinct event. Alternating mixer buffers protect
+the preceding round's input until both sides have reached the next round.
+The cards use separate receive space for embedding, dense FFNs and MoEs.
+Between two uses of a dense or MoE buffer there is always another exchange.
+Both fences complete before `submit_step` resets the events for the next row.
+
+Each card forms MXFP4 groups from the live gate IDs and slot map on the GPU.
+Card zero publishes the IDs and projected BF16 input to host memory. While
+the lists run, the submitting thread reads the 28 requests in order and
+runs missed ranks on the shared CPU pool. The CPU and GPUs use Qwen's
+bounded [doorbell](docs/measurements/MEASUREMENTS.md#2026-10-11-doorbell)
+protocol. A layer with no misses needs no CPU response. Otherwise both cards
+wait for one answer before `route_sum`. Separate host buffers per layer
+keep answers live through the final fences. Those fences protect the host
+candidate merge before sampling. No intermediate list completion is required,
+including for the trace: diagnostic copies are recorded in place and checked
+after completion.
 
 Each rank owns 12 GDP heads and eight query heads. Both keep the single
 KV head. The physical page parity selects the index-key owner. Each rank
@@ -1201,6 +1367,16 @@ Non-MoE time is elapsed GPU-path time outside the MoE calls, including launch
 and synchronization. Disk GB/s uses aligned bytes over decode forward time;
 active GB/s uses the sum of read batch durations.
 
+For chained rows `NANO_CHAIN` reports host list recording, submission and
+miss service. `await_ms` is the part of service spent polling for requests.
+`NANO_STEP` times the first ordinary row and all subsequent serial rows.
+`NANO_BENCH` uses the sum of the slower card's device span per MoE for
+`moe_ms`, and the remaining wall time for `non_moe_ms`. The old host
+MoE wait and worker overlap fields are inapplicable and stay zero.
+`join_ms` spans the device join kernels, including the no-miss check.
+`NANO_PAIR` measures non-MoE device time by subtracting each card's
+own MoE intervals from its list span.
+
 `NANO_TRACE_POS` adds paired device timestamps around each kernel of the first
 matching slot-zero decode. The separate trace run is excluded from the matrix.
 
@@ -1680,8 +1856,7 @@ The comparison includes both placement and storage variation. The separate
 full forward takes 10.810 s for 2,338 tokens, of which 6.595 s is MoE.
 Staging waits occupy 3.969 s of device time. The GPU spends 0.562 s on expert
 products. A larger staging window could keep more reads outstanding, at the
-cost of resident experts. The current implementation launches and synchronizes
-each mixer separately.
+cost of resident experts. These one-card runs launch and synchronize each mixer separately.
 
 `342-5i-times.log` sums each step's 28 MoE rows. Prompt `gpu_ms` includes staged
 products. `stage_wait_ms` measures device waits on transfers. `wait_ms` is the

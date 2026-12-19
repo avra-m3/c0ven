@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "api/candidates.h"
+#include "cpu/doorbell.h"
 #include "ggml.h"
 #include "load/routing.h"
 #include "load/runs.h"
@@ -1462,13 +1463,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
     HostLayer &hl = *host_layers_[l];
     for (uint32_t r = 0; r < n; r++) {
       MissJob &J = jobs_[(size_t)l * STEP_MAX_ROWS + r];
-      std::atomic_ref<uint32_t> seq(J.seq);
-      auto t0 = std::chrono::steady_clock::now();
-      for (uint32_t k = 0; seq.load(std::memory_order_acquire) != step; k++) {
-        _mm_pause();
-        if ((k & 0xffff) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10))
-          throw std::runtime_error("card 0 did not publish layer " + std::to_string(l) + "'s experts");
-      }
+      cpu::await_request(J.seq, step, l);
       const uint32_t nm = J.nmiss;
       if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, prompt ? kPromptRouting : 1.0f);
       if (nm == 0) continue;  // the skip
@@ -1479,7 +1474,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
     stats_.misses += (uint32_t)jobs.size();
     stats_.layers_missed++;
     cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
-    std::atomic_ref<uint32_t>(ans_seq_[16 * l]).store(step, std::memory_order_release);
+    cpu::publish_answer(ans_seq_[16 * l], step);
   }
   ze::wait_step(ncards_, list_at);
   if (*stuck_) throw std::runtime_error("card 0 gave up waiting for the CPU's experts");

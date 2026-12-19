@@ -168,7 +168,8 @@ struct Mixers::Impl {
 
   template <unsigned count>
   void run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *const *normalized,
-           uint16_t *const *output, const GdpCapture *diagnostics, uint32_t slot);
+           uint16_t *const *output, const GdpCapture *diagnostics, uint32_t slot,
+           Pair *chain = nullptr, uint32_t *next_round = nullptr);
   void transfer(uint32_t slot, void *dst, const void *src);
 };
 
@@ -373,16 +374,18 @@ void Mixers::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt,
 }
 
 void Mixers::run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized0,
-                      const uint16_t *normalized1, uint16_t *output0, uint16_t *output1, uint32_t slot) {
+                      const uint16_t *normalized1, uint16_t *output0, uint16_t *output1, uint32_t slot,
+                      Pair *chain, uint32_t *next_round) {
+  if (chain && (prompt || !next_round)) throw std::invalid_argument("invalid Nano mixer chain");
   const uint16_t *inputs[]{normalized0, normalized1};
   uint16_t *outputs[]{output0, output1};
-  impl_->run<2>(schedule_index, pos, n, prompt, inputs, outputs, nullptr, slot);
+  impl_->run<2>(schedule_index, pos, n, prompt, inputs, outputs, nullptr, slot, chain, next_round);
 }
 
 template <unsigned count>
 void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt,
                        const uint16_t *const *normalized, uint16_t *const *output, const GdpCapture *diagnostics,
-                       uint32_t slot) {
+                       uint32_t slot, Pair *chain, uint32_t *next_round) {
   if (count != cards.size() || !n || n > max_rows || n > context || pos > context - n || (!prompt && n != 1) ||
       schedule_index >= cards.front()->layers.size() || pos + n > mapped.at(slot) * KV_PAGE_CELLS)
     throw std::invalid_argument("invalid Nano mixer run");
@@ -407,8 +410,9 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
   decode->rows[0].pos = pos;
   // Plans live until the final fence. Only the device scratch can be overwritten between tiles.
   auto *plan = static_cast<Plans *>(plans.ptr);
-  if (pair) pair->begin();
-  uint32_t round = 0;
+  auto *commands = chain ? chain : pair.get();
+  if (pair && !chain) pair->begin();
+  uint32_t round = chain ? *next_round : 0;
   for (uint32_t r = 0; r < n; ++plan) {
     const auto rows = std::min(tile, n - r);
     const auto length = pos + r + rows;
@@ -420,7 +424,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
     for (uint32_t c = 0; c < count; ++c) {
       auto &card = *cards[c];
       const auto &layer = card.layers[schedule_index];
-      auto &list = pair ? pair->list(c) : card.list;
+      auto &list = commands ? commands->list(c) : card.list;
       const auto *input = normalized[c] + offset;
       auto *dest = pair ? nullptr : output[c] + offset;
       auto *local = card.buffers();
@@ -461,7 +465,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
                            width * sizeof(float), rows);
         }
         if (pair && sparse) {
-          pair->exchange(c, round, peer->remote[round % 2], index.candidates, rows * MQA::budget * 2 * sizeof(float));
+          commands->exchange(c, round, peer->remote[round % 2], index.candidates, rows * MQA::budget * 2 * sizeof(float));
           card.mqa.merge(list, rows, pos + r, selected, index.candidates, local->remote[round % 2], index.scores);
         }
         if (cells) {
@@ -478,40 +482,47 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
       }
       if (pair) {
         const auto sum = round + sparse;
-        pair->reduce(c, sum, partial, local->remote[sum % 2], peer->remote[sum % 2], output[c] + offset, rows * GDP::E);
+        commands->reduce(c, sum, partial, local->remote[sum % 2], peer->remote[sum % 2], output[c] + offset, rows * GDP::E);
       }
     }
     round += 1 + sparse;
     r += rows;
   }
-  if (pair)
+  if (chain)
+    *next_round = round;
+  else if (pair)
     pair->run();
   else
     cards.front()->list.synchronize();
   if (!cells && !raw) return;
-  for (uint32_t r = 0; r < n; ++r) {
-    const auto active = pos + r + 1;
-    if (cells)
-      for (uint32_t c = 0; c < count; ++c)
-        if (counts_seen[size_t(c) * n + r] != std::min(active, MQA::budget))
-          throw std::runtime_error("Nano attention selected the wrong number of cells");
-    if (cells && pair) {
-      const auto start = size_t(r) * MQA::budget;
-      if (!std::equal(cells + start, cells + start + std::min(active, MQA::budget), peer_cells.data() + start))
-        throw std::runtime_error("Nano attention cards selected different cells");
-    }
-    if (!raw) continue;
-    auto *row = raw + r * stride;
-    // Expand card zero in place, backwards so compact columns survive until their last read.
-    if (pair) {
-      const auto *other = compact.data() + r * (stride / 2);
-      for (auto t = active; t-- > 0;) {
-        const auto page = t / KV_PAGE_CELLS;
-        row[t] = (page % 2 ? other : row)[page / 2 * KV_PAGE_CELLS + t % KV_PAGE_CELLS];
+  auto check = [=, this, counts_seen = std::move(counts_seen), peer_cells = std::move(peer_cells),
+                compact = std::move(compact)] {
+    for (uint32_t r = 0; r < n; ++r) {
+      const auto active = pos + r + 1;
+      if (cells)
+        for (uint32_t c = 0; c < count; ++c)
+          if (counts_seen[size_t(c) * n + r] != std::min(active, MQA::budget))
+            throw std::runtime_error("Nano attention selected the wrong number of cells");
+      if (cells && pair) {
+        const auto start = size_t(r) * MQA::budget;
+        if (!std::equal(cells + start, cells + start + std::min(active, MQA::budget), peer_cells.data() + start))
+          throw std::runtime_error("Nano attention cards selected different cells");
       }
+      if (!raw) continue;
+      auto *row = raw + r * stride;
+      // Expand card zero in place, backwards so compact columns survive until their last read.
+      if (pair) {
+        const auto *other = compact.data() + r * (stride / 2);
+        for (auto t = active; t-- > 0;) {
+          const auto page = t / KV_PAGE_CELLS;
+          row[t] = (page % 2 ? other : row)[page / 2 * KV_PAGE_CELLS + t % KV_PAGE_CELLS];
+        }
+      }
+      std::fill(row + active, row + stride, 0.f);
     }
-    std::fill(row + active, row + stride, 0.f);
-  }
+  };
+  if (chain) chain->after(std::move(check));
+  else check();
 }
 
 }  // namespace engine::nemochonk

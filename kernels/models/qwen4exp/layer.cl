@@ -6,6 +6,7 @@
 #include "a8.h"
 #include "attention_cells.h"
 #include "builtins.h"
+#include "doorbell.h"
 #include "hc.h"
 #include "layout.h"
 #define GDN_K Q_GDN_D
@@ -622,9 +623,7 @@ static inline void rt_publish(__global MissJob *job, uint n, __global const Step
   sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
   if (sg_lane() == 0) {
     job->nmiss = n;
-    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_release, memory_scope_all_svm_devices);
-    atomic_store_explicit((volatile __global atomic_uint *)&job->seq, plan->step, memory_order_release,
-                          memory_scope_all_svm_devices);
+    publish_request(&job->seq, plan->step);
   }
 }
 
@@ -669,12 +668,7 @@ __kernel void cpu_wait(__global const uint *nmiss, __global const uint *ans_seq,
   uint any = 0;
   for (uint r = 0; r < plan->nrows; r++) any += nmiss[r];
   if (any == 0) return;
-  const uint want = plan->step;
-  for (uint i = 0; i < (1u << 30); i++) {
-    atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
-    if (*(volatile __global const uint *)ans_seq == want) return;
-  }
-  *stuck = 1;
+  await_answer(ans_seq, plan->step, stuck);
 }
 
 // This card's partial sum of the block (4.3, 4.4) for row r: the cached experts' outputs y[r][k] weighted in rank

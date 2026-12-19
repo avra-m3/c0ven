@@ -130,6 +130,12 @@ void Misses::submit(std::span<const ResidentExpert> layer, std::span<const MissJ
   pending_ = std::move(p);
 }
 
+MissStats Misses::compute(const uint16_t *input, float *output) {
+  if (!pending_ || !input || !output) throw std::logic_error("invalid Nano miss service");
+  auto work = std::move(pending_);
+  return work->run(cpu_, backing_, input, output);
+}
+
 std::future<MissStats> Misses::execute(const uint16_t *input, float *output) {
   if (!pending_) throw std::logic_error("Nano misses not submitted");
   if (pending_->host.empty() && pending_->disk.empty()) {

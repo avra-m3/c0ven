@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "cpu/doorbell.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
 #include "models/nemochonk/misses.h"
@@ -139,6 +140,23 @@ struct Lane {
 }  // namespace
 
 struct Moe::Impl {
+  struct Packet {
+    uint32_t slots[N];
+    int32_t ids[K], forced_ids[K];
+    float forced_weights[K];
+    uint16_t input[D];
+    alignas(64) uint32_t request, answer, stuck[2];
+    float output[K * D];
+    uint64_t ticks[2][6];
+  };
+  struct Layer {
+    std::span<const ResidentExpert> entries;
+    const uint8_t *cache[2]{};
+    MoeTimes times;
+    bool timed = false;
+  };
+  std::array<Layer, layers> plan{};
+  Packet *packets = nullptr;
   Residency &weights;
   Lane first;
   std::optional<Lane> second;
@@ -161,6 +179,20 @@ struct Moe::Impl {
     if (!w.trunk1.empty()) {
       second.emplace(rt, r, rows, 1, true);
       pair.emplace(rt, r.hc.lib, 1);
+      if (w.experts.size() == layers * N) {
+        packets = b.alloc<Packet>(layers, true);
+        for (uint32_t i = 0; i < layers; ++i) {
+          auto &p = plan[i];
+          p.entries = std::span(w.experts).subspan(i * N, N);
+          for (const auto &e : p.entries) {
+            packets[i].slots[e.id] = e.slot;
+            if (e.slot == 0) {
+              p.cache[0] = e.data;
+              p.cache[1] = e.data1;
+            }
+          }
+        }
+      }
     } else {
       immediate.emplace(rt, b.card, ze::List::immediate);
       resident.emplace(rt, b.card, ze::List::regular);
@@ -169,10 +201,16 @@ struct Moe::Impl {
       routes = std::make_unique<RouteCounts>(path);
   }
 
-  struct IO {
-    const uint16_t *pre, *post;
-    uint16_t *sum, *output;
-  };
+  void finish(uint32_t layer, uint32_t n, uint32_t c, Lane &l, ze::List &list, IO io,
+              const float *answers, const uint8_t *mask) {
+    auto &hc = l.router.hc;
+    auto *p0 = c ? l.remote : l.products, *p1 = c ? l.products : l.remote;
+    list.launch(hc.lib.get(hc.card, "router_bf16", "route_sum"),
+                {p0, p1, answers, mask, l.gate.weights, io.sum}, n * D / 128, 1, 1, 128);
+    l.router.finish(list, layer, {n, counts, l.scratch.down}, io.sum, l.latent, l.up);
+    list.launch(hc.lib.get(hc.card, "router_bf16", "route_add"), {l.shared, l.up, io.output},
+                n * E / 128, 1, 1, 128);
+  }
   MoeTimes run(uint32_t layer, uint32_t n, std::span<const IO> io, const Routes *forced, bool prompt) {
     const auto start = Clock::now();
     if (io.size() != (pair ? 2u : 1u)) throw std::invalid_argument("Nano MoE card count mismatch");
@@ -235,13 +273,7 @@ struct Moe::Impl {
     std::future<MissStats> future;
     if (!prompt) future = misses.execute(input, host);
     auto finish = [&](uint32_t c, Lane &l, ze::List &list) {
-      auto &hc = l.router.hc;
-      auto *p0 = c ? l.remote : l.products, *p1 = c ? l.products : l.remote;
-      list.launch(hc.lib.get(hc.card, "router_bf16", "route_sum"),
-                  {p0, p1, host, on_host, l.gate.weights, io[c].sum}, n * D / 128, 1, 1, 128);
-      l.router.finish(list, layer, batch(l), io[c].sum, l.latent, l.up);
-      list.launch(hc.lib.get(hc.card, "router_bf16", "route_add"), {l.shared, l.up, io[c].output},
-                  n * E / 128, 1, 1, 128);
+      this->finish(layer, n, c, l, list, io[c], host, on_host);
     };
     // Submit the expert products and independent shared branch together. Decode needs
     // host results only when the reduction reads the missed ranks in host USM.
@@ -331,6 +363,142 @@ Moe::Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, 
   impl_ = std::make_unique<Impl>(rt, router, weights, capacity, threads);
 }
 Moe::~Moe() = default;
+
+void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO first, IO second,
+                 const Routes *forced, bool timed) {
+  auto &m = *impl_;
+  auto &plan = m.plan.at(index);
+  if (!m.packets || plan.entries.front().layer != layer || round >= rounds)
+    throw std::invalid_argument("invalid Nano decode placement or exchange");
+  auto &p = m.packets[index];
+  plan.timed = timed;
+  if (forced) {
+    std::copy_n(forced->ids, K, p.forced_ids);
+    std::copy_n(forced->weights, K, p.forced_weights);
+  }
+  *m.counts = 1;
+  const auto prefix = "layers." + std::to_string(layer) + ".";
+  p.request = p.answer = p.stuck[0] = p.stuck[1] = 0;
+  for (unsigned c = 0; c < 2; ++c) {
+    auto &l = c ? *m.second : m.first;
+    auto &peer = c ? m.first : *m.second;
+    auto &q = chain.list(c);
+    auto io = c ? second : first;
+    auto &hc = l.router.hc;
+    Router::Batch batch{1, m.counts, l.scratch.down};
+    auto mark = [&](unsigned i) {
+      if (!timed) return;
+      q.timestamp(p.ticks[c] + i);
+      q.barrier();
+    };
+    mark(0);
+    hc.read(q, 1, io.pre, prefix + "shortcut_moe_reader", prefix + "shortcut_moe_pre_norm", l.read, l.norm);
+    if (forced) {
+      q.copy(l.gate.ids, p.forced_ids, sizeof(p.forced_ids));
+      q.copy(l.gate.weights, p.forced_weights, sizeof(p.forced_weights));
+    } else {
+      l.router.gate(q, layer, batch, l.norm, l.gate);
+    }
+    if (!c) q.copy(p.ids, l.gate.ids, sizeof(p.ids));
+    l.router.project_input(q, layer, batch, l.norm, l.down);
+    if (!c) q.copy(p.input, l.down, sizeof(p.input));
+    // Gate logits die after top-k. Keep the per-rank mask there until route_sum.
+    auto *mask = reinterpret_cast<uint8_t *>(l.gate.logits);
+    mark(1);
+    l.gpu.record_decode(q, plan.cache[c], p.slots, l.gate.ids, l.down, l.products, mask,
+                        c ? nullptr : &p.request);
+    mark(2);
+    hc.read(q, 1, io.post, prefix + "ffn_connection.reader", prefix + "ffn_norm", l.read, l.norm);
+    l.ffn.record_partial(q, layer + 1, true, 1, m.counts, l.norm, l.scratch, l.products + K * D);
+    chain.exchange(c, round, peer.remote, l.products, (K * D + E) * sizeof(float));
+    q.launch(hc.lib.get(c, "common", "sum_pair_bf16"),
+             {(c ? l.remote : l.products) + K * D, (c ? l.products : l.remote) + K * D, l.shared},
+             E / 64, 1, 1, 64);
+    mark(3);
+    q.launch(hc.lib.get(c, "moe_mxfp4", "moe_decode_join"), {mask, K, &p.answer, &p.stuck[c]}, 1, 1, 1, 1);
+    mark(4);
+    m.finish(layer, 1, c, l, q, io, p.output, mask);
+    mark(5);
+  }
+}
+
+double Moe::service(Pair &chain) {
+  auto &m = *impl_;
+  double waiting = 0;
+  uint32_t i = 0;
+  try {
+    for (; i < layers; ++i) {
+      auto &p = m.packets[i];
+      auto &plan = m.plan[i];
+      auto &t = plan.times;
+      t = {};
+      const auto start = Clock::now();
+      cpu::await_request(p.request, 1, plan.entries.front().layer);
+      waiting += ms(Clock::now() - start);
+      std::array<MissJob, K> jobs;
+      uint32_t n = 0;
+      for (uint32_t j = 0; j < K; ++j) {
+        const auto id = uint32_t(p.ids[j]);
+        if (id >= N) throw std::runtime_error("router ID out of range");
+        const auto &e = plan.entries[id];
+        if (e.tier != Tier::gpu) {
+          jobs[n++] = {0, id, j};
+          ++(e.tier == Tier::host ? t.host : t.disk);
+        } else {
+          ++t.gpu;
+        }
+        if (m.routes) ++m.routes->layers[e.layer].decode[id];
+      }
+      if (n) {
+        m.misses.submit(plan.entries, std::span(jobs).first(n), 1);
+        const auto stats = m.misses.compute(p.input, p.output);
+        cpu::publish_answer(p.answer, 1);
+        t.disk_bytes = stats.disk_bytes;
+        t.read_ms = 1000 * stats.disk_seconds;
+        t.wait_ms = 1000 * stats.disk_wait_seconds;
+        t.cpu_ms = 1000 * stats.cpu_seconds;
+      }
+    }
+  } catch (...) {
+    // A read or routing error must not strand either queue waiting for an answer.
+    for (; i < layers; ++i) {
+      auto &p = m.packets[i];
+      std::fill_n(p.output, K * D, 0.f);
+      cpu::publish_answer(p.answer, 1);
+    }
+    chain.wait();
+    throw;
+  }
+  return waiting;
+}
+
+MoeTimes Moe::result(uint32_t index) const {
+  auto &m = *impl_;
+  auto t = m.plan.at(index).times;
+  t.gpu_bytes = t.gpu * Experts::slot_bytes;
+  t.host_bytes = t.host * Experts::slot_bytes;
+  for (unsigned c = 0; c < 2; ++c) {
+    if (m.packets[index].stuck[c]) throw std::runtime_error("Nano timed out waiting for CPU experts");
+    if (!m.plan[index].timed) continue;
+    const auto &dev = m.b.rt.cards()[c];
+    auto *ts = m.packets[index].ticks[c];
+    auto ticks = [&](unsigned i, unsigned j) { return (ts[j] - ts[i]) & dev.timestamp_mask; };
+    const double scale = 1000. / dev.timer_hz;
+    const double expert = t.gpu ? ticks(1, 2) * scale : 0;
+    t.gpu_ms = std::max(t.gpu_ms, expert);
+    t.join_ms = std::max(t.join_ms, ticks(3, 4) * scale);
+    t.wall_ms = std::max(t.wall_ms, ticks(0, 5) * scale);
+    if (auto *profile = PairProfile::active) {
+      auto &lane = profile->lanes[c];
+      lane.expert_ms += expert;
+      lane.routed += ticks(0, 5);
+      lane.other -= ticks(0, 5);
+      lane.join_ms += ticks(3, 4) * scale;
+    }
+  }
+  return t;
+}
+
 Router::Selection Moe::selected(uint32_t card) const {
   if (card == 0) return impl_->first.gate;
   if (card == 1 && impl_->second) return impl_->second->gate;
@@ -338,13 +506,13 @@ Router::Selection Moe::selected(uint32_t card) const {
 }
 MoeTimes Moe::run(uint32_t layer, uint32_t n, const uint16_t *pre, const uint16_t *post,
                   uint16_t *sum, uint16_t *output, const Routes *forced, bool prompt) {
-  const Impl::IO io[] = {{pre, post, sum, output}};
+  const IO io[] = {{pre, post, sum, output}};
   return impl_->run(layer, n, io, forced, prompt || n > 1);
 }
 MoeTimes Moe::run_pair(uint32_t layer, uint32_t n, const uint16_t *pre0, const uint16_t *pre1,
                        const uint16_t *post0, const uint16_t *post1, uint16_t *sum0, uint16_t *sum1,
                        uint16_t *output0, uint16_t *output1, const Routes *forced, bool prompt) {
-  const Impl::IO io[] = {{pre0, post0, sum0, output0}, {pre1, post1, sum1, output1}};
+  const IO io[] = {{pre0, post0, sum0, output0}, {pre1, post1, sum1, output1}};
   return impl_->run(layer, n, io, forced, prompt || n > 1);
 }
 

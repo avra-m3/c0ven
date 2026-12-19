@@ -1,6 +1,7 @@
 // Paired regular lists. A round owns two sender events until both lists finish.
 #pragma once
 
+#include <functional>
 #include <stdexcept>
 #include <vector>
 
@@ -23,7 +24,7 @@ struct PairProfile {
   double merge_ms = 0;
   struct Lane {
     uint64_t other = 0, routed = 0, send = 0, peer = 0;
-    double expert_ms = 0;
+    double expert_ms = 0, join_ms = 0;
   } lanes[2];
   struct Transfer {
     uint32_t card;
@@ -43,6 +44,7 @@ class Pair {
   ze::List first_, second_;
   uint64_t *span_[2]{};
   uint64_t mask_[2];
+  std::vector<std::function<void()>> deferred_;
 
  public:
   Pair(ze::Runtime &rt, ze::Library &lib, uint32_t rounds)
@@ -52,6 +54,8 @@ class Pair {
 
   ze::List &list(uint32_t c) { return c ? second_ : first_; }
   ze::EventPool &events() { return events_; }
+  // Diagnostic readbacks borrow their destination until the paired fences complete.
+  void after(std::function<void()> f) { deferred_.push_back(std::move(f)); }
   void begin() {
     first_.reset_list();
     second_.reset_list();
@@ -75,6 +79,8 @@ class Pair {
   }
   void wait() {
     ze::wait_step(2, [&](uint32_t c) -> ze::List & { return list(c); });
+    for (auto &f : deferred_) f();
+    deferred_.clear();
     if (auto *p = PairProfile::active) {
       for (unsigned c = 0; c < 2; ++c) {
         auto &lane = p->lanes[c];

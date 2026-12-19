@@ -10,6 +10,7 @@
 
 #include "models/nemochonk/mixers.h"
 #include "models/nemochonk/moe.h"
+#include "models/nemochonk/pair.h"
 
 namespace engine::nemochonk {
 class Parity {
@@ -54,7 +55,26 @@ class Parity {
     return &selected_;
   }
 
-  void routes(ze::List &list, const Moe &moe, uint32_t n, ze::List *peer) {
+  void routes(ze::List &list, const Moe &moe, uint32_t n, ze::List *peer, Pair *chain = nullptr) {
+    if (chain) {
+      std::vector<int32_t> ids(2 * Router::used);
+      std::vector<float> weights(ids.size());
+      for (unsigned c = 0; c < 2; ++c) {
+        const auto s = moe.selected(c);
+        chain->list(c).copy(ids.data() + c * Router::used, s.ids, Router::used * sizeof(int32_t));
+        chain->list(c).copy(weights.data() + c * Router::used, s.weights, Router::used * sizeof(float));
+      }
+      chain->after([this, ids = std::move(ids), weights = std::move(weights)]() mutable {
+        if (!std::equal(ids.begin(), ids.begin() + Router::used, ids.begin() + Router::used) ||
+            std::memcmp(weights.data(), weights.data() + Router::used, Router::used * sizeof(float)))
+          throw std::runtime_error("Nano route replicas differ");
+        ids.resize(Router::used);
+        weights.resize(Router::used);
+        write(routes_, ids);
+        write(routes_, weights);
+      });
+      return;
+    }
     const auto s = moe.selected();
     ids_.resize(n * Router::used);
     weights_.resize(ids_.size());
@@ -81,7 +101,15 @@ class Parity {
     mixers.capture_cells(cells_.data(), scores_.empty() ? nullptr : scores_.data());
   }
 
-  void cells(uint32_t pos, uint32_t n) {
+  void cells(uint32_t pos, uint32_t n, Pair *chain = nullptr) {
+    if (chain) {
+      chain->after([this, pos, cells = std::move(cells_), scores = std::move(scores_)] {
+        write(cell_file_, std::vector<uint32_t>{std::min(2048u, pos + 1)});
+        write(cell_file_, cells);
+        if (!scores.empty()) write(score_file_, scores);
+      });
+      return;
+    }
     std::vector<uint32_t> counts(n);
     for (uint32_t i = 0; i < n; ++i) counts[i] = std::min(2048u, pos + i + 1);
     write(cell_file_, counts);
