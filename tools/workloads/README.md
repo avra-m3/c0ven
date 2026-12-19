@@ -75,6 +75,16 @@ history, a wrong call, a cache miss and opposite rate changes, run:
 uv run --locked pytest -qs tests/host/test_workloads.py::test_review
 ```
 
+The selected histories are fixed timing inputs and have no task-success oracle. A deterministic tool
+fixture lives in [`reference/workloads/tool_fixture.json`](../../reference/workloads/tool_fixture.json);
+[`tools/workloads/oracle.py`](oracle.py) validates normalized names and arguments, returns saved results only to
+matching calls, assembles streamed call deltas and checks the fixture's independent final answer. A wrong call
+or an unsupported branch prevents credit; no live tool runs. Its offline checks are:
+
+```sh
+uv run --locked pytest -qs tests/host/test_workload_oracle.py
+```
+
 Source data: [NVIDIA Open-SWE-Traces](https://huggingface.co/datasets/nvidia/Open-SWE-Traces)
 (excerpts with reconstructed result links) and [TraceLab](https://huggingface.co/datasets/UW-SyFI/TraceLab)
 © 2026 SyFI Lab, University of Washington (aggregate statistics), both
