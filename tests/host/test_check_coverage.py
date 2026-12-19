@@ -174,6 +174,12 @@ def test_absent_edges_after_gpu_failure(tmp_path: Path):
     assert edges.tests == {"api_test": Outcome("not_reached")}
 
 
+def test_custom_finished_verdict(tmp_path: Path):
+    (tmp_path / "summary.md").write_text("Verdict: **control pair complete**.\n")
+    source = read_evidence(tmp_path).sources[0]
+    assert read_coverage(source, {"edges": ["api_test"]}).suites["edges"].status == "missing_evidence"
+
+
 def test_absent_edges_on_stopped_or_running_check(tmp_path: Path):
     (tmp_path / "results.jsonl").write_text('{"step":"gpu","rc":0,"summary":"100% tests passed"}\n')
     for verdict in ("fail: no gain: long level", "running"):

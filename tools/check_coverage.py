@@ -158,7 +158,7 @@ def read_coverage(source: Source, inventories: Mapping[str, Sequence[str]] | Non
                     omitted[match[1]] = Outcome("omitted", (number,), match[2], summary)
 
     # Check stops on failure. The optional matvec command follows gpu and precedes edges.
-    stopped = verdict is not None and not verdict.split("Verdict: **", 1)[1].startswith("pass")
+    stopped = verdict is not None and verdict.split("Verdict: **", 1)[1].startswith(("fail", "running"))
     earlier = {"matvec": ("gpu",), "edges": ("gpu", "matvec")}
     reached = commands | {step for step, suite in suites.items() if not suite.log_missing}
     # Quick served runs and claims follow GPU tests but can stop the check before edges.
