@@ -12,11 +12,67 @@ import re
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
+from importlib.machinery import PathFinder
 from pathlib import Path
 
-if not __package__:
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_ROOT = Path(__file__).absolute().parents[1].resolve()
+_SOURCES = {
+    "tools": "tools/__init__.py",
+    "engine": "engine/__init__.py",
+    "engine.gguf_files": "engine/gguf_files.py",
+    "tools.verify": "tools/verify.py",
+    "tools.check": "tools/check.py",
+    "tools.check_ctest": "tools/check_ctest.py",
+    "tools.check_devices": "tools/check_devices.py",
+    "tools.check_evidence": "tools/check_evidence.py",
+    "tools.fixtures": "tools/fixtures.py",
+    "tools.verify_budget": "tools/verify_budget.py",
+    "tools.verify_files": "tools/verify_files.py",
+    "tools.verify_metrics": "tools/verify_metrics.py",
+    "tools.verify_resume": "tools/verify_resume.py",
+}
+_TRACKED = (*_SOURCES.values(), "reference/messages.jsonl", "reference/manifest.json", "uv.lock")
 
+
+def _commit(tree: Path, *tracked: str) -> str:
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", "--no-optional-locks", "-C", str(tree), *args], text=True).strip()
+
+    if Path(git("rev-parse", "--show-toplevel")).resolve() != tree:
+        raise ValueError("expected checkout root")
+    if git("status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError(f"dirty checkout: {tree}")
+    if tracked:
+        entries = git("ls-files", "--stage", "--", *tracked).splitlines()
+        regular = {line.split("\t", 1)[1] for line in entries if line.startswith(("100644 ", "100755 "))}
+        if regular != set(tracked):
+            raise ValueError("linked or untracked runner input")
+    return git("rev-parse", "HEAD")
+
+
+def _check_paths() -> None:
+    for name in _TRACKED:
+        path = _ROOT / name
+        if path.resolve() != path or not path.is_file():
+            raise ValueError(f"linked or missing runner input: {name}")
+    # Ask the finder directly: importing a child to inspect its origin would first run the package initializer.
+    for module, name in _SOURCES.items():
+        parent = _ROOT if "." not in module else (_ROOT / name).parent
+        spec = PathFinder.find_spec(module, [str(parent)])
+        if spec is None or spec.origin != str(_ROOT / name):
+            raise ValueError(f"unexpected runner import: {module}")
+
+
+if not __package__:
+    try:
+        _check_paths()
+        _commit(_ROOT, *_TRACKED)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"invalid runner: {exc}")
+    sys.path.insert(0, str(_ROOT))
+
+# Local imports must follow the standalone runner checks.
+# ruff: noqa: E402
 from engine.gguf_files import shard_paths
 from tools import check, verify_budget
 from tools.check_devices import Device, device_evidence
@@ -24,7 +80,6 @@ from tools.verify_budget import Budget, Case, Setup
 from tools.verify_files import digest, encode, parse, publish, raw, require
 from tools.verify_resume import Served, Stream
 
-_ROOT = Path(__file__).resolve().parents[1]
 _SETUP = Setup("deployed", "empty private scheduler cache per leg", "one warm-up; settle 10 s after each leg")
 _CASES = tuple(Case(name, _SETUP, True, "quick served regression check", True) for name in check.QUICK)
 _RECHECK = (
@@ -91,17 +146,6 @@ def select(request: str, mask: str | None, description: check.Rec | None) -> Sel
     return Selection(request, mask, order, chosen, saved.driver_version, saved.runtime_version)
 
 
-def _commit(tree: Path, *tracked: str) -> str:
-    def git(*args: str) -> str:
-        return subprocess.check_output(["git", "--no-optional-locks", "-C", str(tree), *args], text=True).strip()
-
-    require(Path(git("rev-parse", "--show-toplevel")).resolve() == tree, "expected checkout root")
-    require(not git("status", "--porcelain", "--untracked-files=normal"), f"dirty checkout: {tree}")
-    if tracked:
-        git("ls-files", "--error-unmatch", "--", *tracked)
-    return git("rev-parse", "HEAD")
-
-
 def _stream(name: str, mode: str, body: check.Body) -> Stream:
     return Stream(name, mode, digest(check.request_bytes(body)))
 
@@ -151,26 +195,11 @@ class Plan:
 
 def _runner(tree: Path) -> str:
     require(tree == _ROOT, "invoke tools/verify.py from the selected runner checkout")
-    require(Path(__file__).resolve() == tree / "tools/verify.py", "foreign planner")
-    tracked = ["tools/verify.py", "reference/messages.jsonl", "reference/manifest.json", "uv.lock"]
-    for module in (
-        "tools.check",
-        "tools.check_ctest",
-        "tools.check_devices",
-        "tools.check_evidence",
-        "tools.fixtures",
-        "tools.verify_budget",
-        "tools.verify_files",
-        "tools.verify_metrics",
-        "tools.verify_resume",
-        "engine.gguf_files",
-    ):
-        name = module.replace(".", "/") + ".py"
-        require(Path(sys.modules[module].__file__ or "").resolve() == tree / name, "foreign runner module")
-        tracked.append(name)
-    for name in tracked:
-        require((tree / name).resolve() == tree / name, "linked runner input")
-    return _commit(tree, *tracked)
+    _check_paths()
+    for module, name in _SOURCES.items():
+        source = __file__ if module == "tools.verify" else sys.modules[module].__file__
+        require(Path(source or "").resolve() == tree / name, "foreign runner module")
+    return _commit(tree, *_TRACKED)
 
 
 def _assemble(inputs: check.Rec) -> Plan:
