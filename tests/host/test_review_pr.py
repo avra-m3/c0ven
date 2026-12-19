@@ -263,6 +263,22 @@ def test_inconsistent_ctest_inventory_blocks_a_clean_review(suite: Suite):
     assert "another private test" not in output
 
 
+def test_passed_suite_requires_a_passing_test():
+    case = _check(119, 120, 121)
+    tests = {"encoder_test": Outcome("not_applicable")}
+    case.coverage.suites["gpu"] = Suite(Path("x"), (), "passed", tests)
+    output = render_reviews([case])
+    assert "Coverage: blocked. Correctness: unknown." in output
+    assert "suite marked passed without a passing test" in output
+
+    tests["matvec_test"] = Outcome("passed")
+    case.coverage.suites["gpu"].required = ("matvec_test",)
+    output = render_reviews([case])
+    assert "GPU: 1 not applicable, 1 passed." in output
+    assert "Coverage: complete. Correctness: pass." in output
+    assert "None detected in the tested scope." in output
+
+
 def test_explicitly_inapplicable_suite_needs_no_log():
     case = _check(119, 120, 121)
     case.coverage.suites["edges"] = Suite(Path("x"), (), "not_applicable", {}, log_missing=True)

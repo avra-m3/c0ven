@@ -632,8 +632,8 @@ def _scope(s: _Section, check: ReviewedCheck) -> tuple[str, Correctness]:
         statuses = {status for _, status, _ in suite.tests}
         if suite.status == "not_applicable" and (source.required or statuses - {"not_applicable"}):
             s.gaps.append(f"{suite.name}: tests conflict with the declared scope. Confirm the selection.")
-        if suite.status == "passed" and not suite.tests:
-            s.gaps.append(f"{suite.name}: no test results. Supply the test inventory and results.")
+        if suite.status == "passed" and "passed" not in statuses:
+            s.gaps.append(f"{suite.name}: suite marked passed without a passing test. Check the inventory and results.")
         incomplete = bool(suite.tests) and suite.status in ("missing_evidence", "not_reached")
         if suite.status not in statuses and (incomplete or suite.status in ("skipped", "omitted")):
             s.gaps.append(f"{suite.name}: suite {suite.status.replace('_', ' ')}. Supply the test results.")
