@@ -11,7 +11,7 @@ from typing import Literal, cast
 
 from engine.host import Card
 from tools.check_devices import Device, Devices, Exchange, device_evidence
-from tools.verify_metrics import Event
+from tools.verify_metrics import Event, Kind
 
 
 @dataclass(frozen=True)
@@ -59,7 +59,7 @@ class Route:
 
 @dataclass(frozen=True)
 class Placement:
-    """One log line's KV page counts and range of experts cached per layer, including the guaranteed floor."""
+    """KV page counts and cached experts per layer: range, floor and mean printed to tenths."""
 
     line: int
     backed: int
@@ -67,6 +67,7 @@ class Placement:
     minimum: int
     maximum: int
     floor: int
+    mean: float
 
 
 @dataclass(frozen=True)
@@ -106,7 +107,7 @@ _OPEN = re.compile(
 )
 _PLACEMENT = re.compile(
     r"engine: [^:]+: KV pages (\d{1,10}) backed, (\d{1,10}) in use"
-    r"(?:; resident ring \d+ of \d+ pages, \d+ wanted)?; experts cached a layer \d+\.\d "
+    r"(?:; resident ring \d+ of \d+ pages, \d+ wanted)?; experts cached a layer (\d{1,10}\.\d) "
     r"\((\d{1,10})-(\d{1,10}), at least (\d{1,10})\); \d+ blocks spare"
 )
 _SPIRV = re.compile(
@@ -114,7 +115,7 @@ _SPIRV = re.compile(
     r" \(.+, IP [^)]+\): no kernels are built for this chip, which is untested; "
     r"its kernels are compiled from SPIR-V at load)"
 )
-_GROUP = re.compile(r"g(\d{1,5})\[(\d{1,5}(?:,\d{1,5})*)\] layers (\d{1,5})-(\d{1,5})(?: \((p2p|host)\))?")
+_GROUP = re.compile(r"g(\d)\[(\d(?:,\d)?)\] layers (\d{1,5})-(\d{1,5})(?: \((p2p|host)\))?")
 
 
 def _routes(line: int, text: str) -> list[Route]:
@@ -124,18 +125,23 @@ def _routes(line: int, text: str) -> list[Route]:
         return [Route(line, None, exchange="host-staged")]
     if re.fullmatch(r"engine: no peer access between cards 0 and 1 \(.+\); exchanges go through host memory", text):
         return [Route(line, (0, 1), exchange="host-staged")]
-    header = re.fullmatch(r"engine: (\d{1,5}) cards in (\d{1,5}) groups: (.+)", text)
+    header = re.fullmatch(r"engine: ([2-8]) cards in ([2-8]) groups: (.+)", text)
     if not header:
         return []
     routes: list[Route] = []
     seen: list[int] = []
+    next_layer = 0
+    # plan_groups assigns sorted pairs and sorted singles independently, in the chosen width order.
+    previous = {1: -1, 2: -1}
     for i, group in enumerate(header[3].split(", ")):
         match = _GROUP.fullmatch(group)
-        if not match or int(match[1]) != i or int(match[3]) > int(match[4]):
+        if not match or int(match[1]) != i or int(match[3]) != next_layer or int(match[4]) < next_layer:
             return []
+        next_layer = int(match[4]) + 1
         cards = tuple(map(int, match[2].split(",")))
-        if (len(cards) > 1) != bool(match[5]):
+        if (len(cards) == 2) != bool(match[5]) or cards[0] > cards[-1] or cards[0] <= previous[len(cards)]:
             return []
+        previous[len(cards)] = cards[0]
         seen.extend(cards)
         mode: Exchange | None = None
         if match[5]:
@@ -161,9 +167,12 @@ def server_log(source: str, text: str) -> ServerLog:
             if cards:
                 visible.append(FitCard(line, match[2].partition(",")[0], replace(cards[0], usable_gib=None)))
         elif match := _PLACEMENT.fullmatch(row):
-            backed, used, low, high, floor = map(int, match.groups())
-            if floor <= low <= high:
-                placements.append(Placement(line, backed, used, low, high, floor))
+            backed, used = int(match[1]), int(match[2])
+            mean = float(match[3])
+            low, high, floor = map(int, match.groups()[3:])
+            # A nonconstant layer count can still round to either endpoint.
+            if used <= backed and floor <= low <= mean <= high:
+                placements.append(Placement(line, backed, used, low, high, floor, mean))
         elif match := re.fullmatch(r"engine: +(reserved huge pages|n-gram table) +\S+ / \S+ / (\S+)", row):
             if match[2] != "-":
                 backing.append(Backing(line, match[1], match[2]))
@@ -188,13 +197,14 @@ def _core(value: object) -> str | None:
 
 @dataclass(frozen=True)
 class Runtime:
-    """One labelled /metrics snapshot. Fit cards are visible; opened_count is independent.
+    """One labelled /metrics snapshot with the engine PID. Fit cards are visible; opened_count is independent.
 
     Experts per layer: at load, last plan mean and guaranteed floor. Backing retains the core's units.
     Cached tokens, prompt pieces read as windows and major faults are cumulative across requests.
     """
 
     source: str
+    pid: int | None
     devices: Devices
     loaded_experts: int | None
     experts_cached: int | None
@@ -209,6 +219,9 @@ class Runtime:
 def metrics(source: str, snapshot: Mapping[str, object]) -> Runtime:
     """Decode a labelled raw snapshot, preserving missing counters and excluding plan limits and requests."""
     engine = _object(snapshot.get("engine"))
+    pid = engine.get("pid")
+    if isinstance(pid, str) and re.fullmatch(r"[0-9]{1,10}", pid):
+        pid = int(pid)
     devices = device_evidence(dict(engine))
     observed = devices.observed
     if observed is not None and not isinstance(engine.get("devices"), list):
@@ -217,6 +230,7 @@ def metrics(source: str, snapshot: Mapping[str, object]) -> Runtime:
     core = _object(snapshot.get("core"))
     return Runtime(
         source,
+        pid if type(pid) is int and 0 < pid < 2**31 else None,
         replace(devices, observed=observed, requested=None, requested_count=None),
         int(experts) if isinstance(experts, str) and re.fullmatch(r"[0-9]{1,10}", experts) else _count(experts),
         _count(core.get("experts_cached")),
@@ -238,15 +252,30 @@ def _counts(value: object) -> tuple[int, ...] | None:
 
 @dataclass(frozen=True)
 class Observation:
-    """Event source and sequence, request instance, usage cache tokens and source emission times in ns.
+    """Source and private Event envelope, usage cache tokens and source emission times in ns.
 
-    Scenario events carry ordered prompt piece sizes in rows and before/after snapshots.
+    Scenario events carry ordered prompt piece sizes in rows, snapshots and process lifetime IDs.
     End events carry the load snapshot and native drafting bit. Fields outside their scope stay unknown.
     """
 
     source: str
+    kind: Kind
+    plan_id: str
+    attempt: int
+    block: int
+    leg: int
+    arm: str
+    config: str
+    scenario: str
     sequence: int
+    utc: str
+    monotonic_ns: int
     request_instance: str | None
+    mode: str | None
+    process_before: str | None = None
+    process_after: str | None = None
+    same_process: bool | None = None
+    """False for conflicting identities, None without lifetime evidence. Equal PIDs alone do not suffice."""
     cached_tokens: int | None = None
     emissions_ns: tuple[int, ...] | None = None
     prompt_pieces: tuple[int, ...] | None = None
@@ -255,9 +284,39 @@ class Observation:
     actual_drafter: Literal["off", "mtp", "dflash"] | None = None
 
 
+def _process(value: object) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _continuity(first: str | None, last: str | None, before: Runtime, after: Runtime) -> bool | None:
+    if before.pid is not None and after.pid is not None and before.pid != after.pid:
+        return False
+    for identity, snapshot in ((first, before), (last, after)):
+        # check._snapshot uses PID:start ticks. Other lifetime IDs are opaque.
+        match = re.fullmatch(r"([0-9]{1,10}):[0-9]+", identity or "")
+        if match and snapshot.pid is not None and int(match[1]) != snapshot.pid:
+            return False
+    return first == last if first and last else None
+
+
 def observe(source: str, event: Event) -> Observation:
-    """Read one event from a labelled stream. Ignore unsupported, incomplete or inconsistent samples."""
-    result = Observation(source, event.sequence, event.request_instance)
+    """Read one event. Retain both snapshots for diagnosis; only same_process=True permits counter deltas."""
+    result = Observation(
+        source=source,
+        kind=event.kind,
+        plan_id=event.plan_id,
+        attempt=event.attempt,
+        block=event.block,
+        leg=event.leg,
+        arm=event.arm,
+        config=event.config,
+        scenario=event.scenario,
+        sequence=event.sequence,
+        utc=event.utc,
+        monotonic_ns=event.monotonic_ns,
+        request_instance=event.request_instance,
+        mode=event.mode,
+    )
     data = event.payload
     ref = f"{source}#{event.sequence}"
     if event.kind in ("request", "warm-up"):
@@ -274,10 +333,21 @@ def observe(source: str, event: Event) -> Observation:
         return replace(result, cached_tokens=cached, emissions_ns=times)
     if event.kind == "scenario_counters":
         pieces = _counts(data.get("prompt_pieces"))
-        snapshots = tuple(metrics(f"{ref}.{phase}", _object(data.get(phase))) for phase in ("before", "after"))
-        if pieces is not None and 0 in pieces:
+        before = metrics(f"{ref}.before", _object(data.get("before")))
+        after = metrics(f"{ref}.after", _object(data.get("after")))
+        first = _process(data.get("process_before"))
+        last = _process(data.get("process_after"))
+        same = _continuity(first, last, before, after)
+        if same is False or (pieces is not None and 0 in pieces):
             pieces = None
-        return replace(result, prompt_pieces=pieces, snapshots=snapshots)
+        return replace(
+            result,
+            prompt_pieces=pieces,
+            snapshots=(before, after),
+            process_before=first,
+            process_after=last,
+            same_process=same,
+        )
     if event.kind == "end":
         enabled = data.get("drafting_enabled")
         provider = data.get("actual_drafter")

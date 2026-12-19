@@ -1,6 +1,11 @@
 """Offline observations from synthetic server logs, metrics and private events."""
 
+from dataclasses import replace
+
+import pytest
+
 from engine.host import Card
+from tools.check_devices import device_evidence
 from tools.verify_execution import inventory, metrics, observe, server_log
 from tools.verify_metrics import Event, Json, Kind
 
@@ -50,6 +55,22 @@ def test_visibility_does_not_identify_the_opened_card():
     assert a.usable_gib is a.kernel_path is b.exchange is None
 
 
+def test_missing_native_ip_keeps_ordinal_capacity_and_order():
+    missing = "X,4.00GiB,IP_unknown,8_Xe_cores,unknown"
+    engine = {"fit_card1": "Y,8.00GiB,IP_20.1.0,8_Xe_cores,unknown/unused/-", "fit_card0": f"{missing}/3.00GiB/-"}
+    shared = device_evidence(engine).observed
+    assert shared
+    assert shared[0].usable_gib == 3
+    assert shared[0].ip is shared[0].family is None
+    snap = metrics("metrics", {"engine": engine})
+    assert [(c.ordinal, c.ip, c.capacity_gib) for c in snap.devices.observed or ()] == [(0, None, 4), (1, "20.1.0", 8)]
+    log = server_log("server", f"engine:   card 0  {missing} / 3.00GiB / -")
+    assert log.visible[0].device.ordinal == 0
+    assert log.visible[0].device.capacity_gib == 4
+    assert log.visible[0].device.ip is None
+    assert log.visible[0].device.usable_gib is None
+
+
 def test_log_preserves_loads_and_changes_in_expert_capacity():
     prefix = "2026-01-01 00:00:00,001 engine.native core open: 1 card(s), 6 experts per layer, prompt chunk 64, "
     log = server_log(
@@ -92,6 +113,79 @@ engine: no peer access between cards 0 and 1 (probe failed); exchanges go throug
     assert (fallback.cards, fallback.kernel_target) == ((0,), "spirv")
     assert (first.exchange, second.exchange, second.layers) == ("host-staged", "peer", (4, 7))
     assert (staged.line, staged.exchange) == (6, "host-staged")
+
+
+@pytest.mark.parametrize(
+    "groups",
+    [
+        "3 cards in 2 groups: g0[0,1] layers 0-3 (host), g1[2] layers 3-7",
+        "3 cards in 2 groups: g0[0,1] layers 0-3 (host), g1[2] layers 5-7",
+        "3 cards in 2 groups: g0[0,1] layers 1-3 (host), g1[2] layers 4-7",
+        "3 cards in 2 groups: g0[1,0] layers 0-3 (host), g1[2] layers 4-7",
+        "4 cards in 2 groups: g0[0,1,2] layers 0-3 (p2p), g1[3] layers 4-7",
+        "4 cards in 2 groups: g0[1,2] layers 0-3 (p2p), g1[0,3] layers 4-7 (host)",
+        "2 cards in 2 groups: g0[1] layers 0-3, g1[0] layers 4-7",
+    ],
+)
+def test_reject_impossible_partition_as_a_whole(groups: str):
+    assert not server_log("log", f"engine: {groups}").routes
+
+
+def test_nonadjacent_pairs_and_independent_single_order():
+    text = "engine: 5 cards in 3 groups: g0[1,4] layers 0-0 (p2p), g1[0] layers 1-3, g2[2,3] layers 4-7 (host)"
+    assert [r.cards for r in server_log("log", text).routes] == [(1, 4), (0,), (2, 3)]
+
+
+def test_page_and_mean_bounds_allow_rounded_endpoints():
+    rows = [
+        f"engine: loaded: KV pages 5 backed, {used} in use; "
+        f"experts cached a layer {mean} (6-9, at least 5); 0 blocks spare"
+        for used, mean in [(6, "7.0"), (2, "5.9"), (2, "9.1"), (5, "6.0"), (0, "9.0")]
+    ]
+    placements = server_log("log", "\n".join(rows)).placements
+    assert [(p.line, p.mean) for p in placements] == [(4, 6.0), (5, 9.0)]
+
+
+def test_sequence_resets_do_not_alias_event_provenance():
+    event = _event("request")
+    first = observe("events", event)
+    second = observe("events", replace(event, attempt=1))
+    assert first != second
+    assert (first.kind, first.plan_id, first.attempt, first.block, first.leg) == ("request", "plan", 0, 3, 2)
+    assert (first.arm, first.config, first.scenario, first.mode) == ("B", "test", "turn", "alone")
+    assert (first.utc, first.monotonic_ns, first.sequence) == ("2026-01-01T00:00:00Z", 10, 17)
+    assert first != observe("events", replace(event, kind="warm-up"))
+
+
+@pytest.mark.parametrize(
+    ("first", "last", "pid", "same"),
+    [
+        ("5:11", "5:21", 5, False),
+        ("5:11", "5:11", 6, False),
+        ("7:11", "7:11", 5, False),
+        ("5:11", "5:11", 5, True),
+        (None, None, 5, None),
+        (None, None, 6, False),
+    ],
+)
+def test_snapshot_lifetimes(first: str | None, last: str | None, pid: int, same: bool | None):
+    event = _event(
+        "scenario_counters",
+        process_before=first,
+        process_after=last,
+        before={"engine": {"pid": "5"}, "totals": {"cached_tokens": 2}},
+        after={"engine": {"pid": pid}, "totals": {"cached_tokens": 6}},
+        prompt_pieces=[1, 3],
+    )
+    result = observe("events", event)
+    assert (result.process_before, result.process_after) == (first, last)
+    assert result.same_process is same
+    assert [(s.pid, s.cached_tokens) for s in result.snapshots] == [(5, 2), (pid, 6)]
+    if same is False:
+        assert result.prompt_pieces is None
+    if same is True:
+        assert result.prompt_pieces == (1, 3)
+    assert observe("events", _event("end", engine={"pid": "9"})).snapshots[0].pid == 9
 
 
 def test_do_not_promote_configuration_or_client_arrivals():

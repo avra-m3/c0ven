@@ -116,7 +116,7 @@ def _device(row: Record) -> Device:
 def _fit(value: object) -> Record:
     # engine.fit writes host / plan / core. A visible card can be unused by the plan.
     match = re.fullmatch(
-        r"[^,]+,([0-9]+(?:\.[0-9]+)?)GiB,IP_([0-9]+\.[0-9]+\.[0-9]+),[^/]+/"
+        r"[^,]+,([0-9]+(?:\.[0-9]+)?)GiB,IP_(?:([0-9]+\.[0-9]+\.[0-9]+)|unknown),[^/]+/"
         r"\s*(?:([0-9]+(?:\.[0-9]+)?)GiB|unused|-)\s*/\s*-",
         _text(value) or "",
     )
