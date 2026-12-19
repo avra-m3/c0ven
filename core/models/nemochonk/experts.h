@@ -27,7 +27,7 @@ class Experts {
   // BF16 input [rows,768], FP32 output [rows,10,768]. Unassigned ranks stay untouched.
   // Jobs are copied here. first_job reserves their host metadata after earlier batches
   // on the same ordered list. Keep the buffers alive through execution and the weights
-  // stable during their products. Decode uses A8; prompt uses FP16 tiles.
+  // stable during their products. Set decode for A8 groups; prompt and draft use FP16 tiles.
   void record(ze::List &list, const uint8_t *cache, uint32_t rows, std::span<const Job> jobs,
               const uint16_t *input, float *output, bool decode, size_t first_job = 0);
 
