@@ -125,13 +125,14 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     assert memory.draft_per_card == 944_582_656
     assert memory.weights_per_card == 5_203_248_384
     assert memory.prompt_staging_per_card == 10 * 3_342_336 // 2
-    assert memory.checkpoint_bytes == 28_409_856 + 4
+    assert memory.checkpoint_bytes == 28_409_856 + 6144 + 4
     for slots, tokens, pages in ((1, 0, 514), (3, 2053, 514), (3, 0, 1542)):
         opts = PlanOptions(slots=slots, kv_tokens=tokens, cards=2, context=2052, usable_vram=24 * GIB)
         mp = memory_plan(memory, opts)
         assert mp.pages == pages
         assert mp.reserve_per_card == slots * 14_204_928 + pages * PAGE_CELLS * 9 * (1024 + 128)
         assert mp.working_per_card >= memory.working_per_card + 8 * 14_204_928
+        assert memory_plan(memory, opts, prompt_chunk=2369).working_per_card == mp.working_per_card + 8 * 6144
         assert mp.experts_total == 28 * 512
         assert mp.experts_cached == mp.free_per_card // (memory.expert_bytes // 2)
         assert mp.free_per_card == (
