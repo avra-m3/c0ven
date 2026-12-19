@@ -18,7 +18,15 @@ from tools.verify_judge import Calibration, Cost
 _SECRET = "/secret/@person <!-- verification:end -->"
 
 
-def _fixture(root: Path, *, control: bool = False, slow: bool = False, count: int = 3) -> dict[str, Any]:
+def _fixture(
+    root: Path,
+    *,
+    control: bool = False,
+    slow: bool = False,
+    count: int = 3,
+    maximum: int = 10,
+    inventory: tuple[str, ...] = ("encoder_test",),
+) -> dict[str, Any]:
     hardware = replace(f.PROFILE, runtime="1.2.3")
     profile = profile_key(hardware)
     cost = Cost("duration", 3, 0.01, calibration=Calibration(0.000001, 9, profile))
@@ -37,8 +45,8 @@ def _fixture(root: Path, *, control: bool = False, slow: bool = False, count: in
             m=6,
             claim=dict(primary=_SECRET, gain=0.02),
             gates=["numerical"],
-            limits={"capacity": 10},
-            suites={"gpu": ["encoder_test"]},
+            limits={"capacity": maximum},
+            suites={"gpu": inventory},
             model="Qwen3.8-Flash-Next-Q4_K_M.gguf",
             simulated=True,
         )
@@ -154,6 +162,38 @@ def test_control_has_no_gain(tmp_path: Path):
     markdown = _cli(tmp_path)
     assert "unchanged control" in markdown
     assert "Benefit: no meaningful gain." in markdown
+
+
+@pytest.mark.parametrize(("observed", "maximum", "success"), [(-1, 10, False), (-2, -1, False), (0, 0, True)])
+def test_absolute_cost_domain(tmp_path: Path, observed: int, maximum: int, success: bool):
+    final = _fixture(tmp_path, maximum=maximum)
+    final["limits"]["capacity"] = observed
+    _seal(tmp_path, final)
+    assert json.loads(_cli(tmp_path, "--format", "json"))["success"] is success
+
+
+@pytest.mark.parametrize("counter", ["1/2", "0/1", "2/1"])
+def test_contradictory_ctest_progress(tmp_path: Path, counter: str):
+    final = _fixture(tmp_path)
+    log = f"{counter} Test #7: encoder_test .... Passed 0.10 sec\n".encode()
+    (tmp_path / "ctest-gpu.log").write_bytes(log)
+    final["logs"]["gpu"] = digest(log)
+    _seal(tmp_path, final)
+    assert "Coverage: blocked. Correctness: unknown." in _cli(tmp_path)
+
+
+@pytest.mark.parametrize("second", ["2/2 Test #7", "2/3 Test #7", "1/2 Test #7", "2/2 Test #51"])
+def test_parallel_ctest_progress(tmp_path: Path, second: str):
+    final = _fixture(tmp_path, inventory=("encoder_test", "matvec_test"))
+    log = (
+        "    Start 7: encoder_test\n    Start 51: matvec_test\n"
+        "1/2 Test #51: matvec_test .... Passed 0.01 sec\n"
+        f"{second}: encoder_test .... Passed 0.10 sec\n"
+    ).encode()
+    (tmp_path / "ctest-gpu.log").write_bytes(log)
+    final["logs"]["gpu"] = digest(log)
+    _seal(tmp_path, final)
+    assert json.loads(_cli(tmp_path, "--format", "json"))["success"] == (second == "2/2 Test #7")
 
 
 @pytest.mark.parametrize(

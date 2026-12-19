@@ -47,7 +47,7 @@ class Coverage:
 
 # CMake v4.2.0, Source/CTest/cmCTestRunTest.cxx (EndTest) and cmCTestTestHandler.cxx
 # (GetTestStatus). Exception text is system-dependent and failure reasons can span lines.
-_RESULT = re.compile(r"\s*(\d+)/(\d+)\s+Test\s+#\d+:\s+(.+?)\s*\.{3,}\s*(.*)")
+_RESULT = re.compile(r"\s*(\d+)/(\d+)\s+Test\s+#(\d+):\s+(.+?)\s*\.{3,}\s*(.*)")
 _TIMED = re.compile(r"(.*?)\s*\d+\.\d+\s+sec\s*$")
 _LISTED = re.compile(r"\s*\d+\s+-\s+(.+?)\s+\(([^)]+)\)(?:\s+.*)?$")
 
@@ -76,9 +76,10 @@ def _record(tests: dict[str, Outcome], name: str, result: Outcome) -> None:
     tests[name] = result
 
 
-def read_ctest(log: Path, inventory: Sequence[str] | None = None) -> Suite:
+def read_ctest(log: Path, inventory: Sequence[str] | None = None, *, strict_counts: bool = False) -> Suite:
     """Read one log. Only an explicit inventory establishes selection. Missing logs yield missing evidence;
     other I/O errors propagate. An empty inventory declares the suite inapplicable unless tests actually ran.
+    With strict_counts, require a complete set of result positions and distinct CTest IDs for a pass.
     """
     required = tuple(inventory) if inventory is not None else None
     tests: dict[str, Outcome] = {}
@@ -90,12 +91,30 @@ def read_ctest(log: Path, inventory: Sequence[str] | None = None) -> Suite:
         lines = []
     listed = False
     done = total = 0
+    positions: set[int] = set()
+    identifiers: set[int] = set()
+    coherent = True
     started: dict[str, int] = {}
     for number, line in enumerate(lines, 1):
         if match := _RESULT.match(line):
-            done, total = int(match[1]), int(match[2])
-            started.pop(match[3], None)
-            _record(tests, match[3], _outcome(match[4], number))
+            done, total, identifier = int(match[1]), int(match[2]), int(match[3])
+            # Parallel workers need not finish in inventory order. Test IDs can be sparse.
+            if (
+                required is None
+                or total != len(required)
+                or not 1 <= done <= total
+                or done in positions
+                or not identifier
+                or identifier in identifiers
+                or match[4] in tests
+            ):
+                coherent = False
+            positions.add(done)
+            identifiers.add(identifier)
+            started.pop(match[4], None)
+            _record(tests, match[4], _outcome(match[5], number))
+        elif re.match(r"\s*\d+/\d+\s+Test\b", line):
+            coherent = False
         elif listed and (match := _LISTED.match(line)):
             started.pop(match[1], None)
             status: Status = "skipped" if match[2] in ("Skipped", "Disabled") else "failed"
@@ -123,6 +142,8 @@ def read_ctest(log: Path, inventory: Sequence[str] | None = None) -> Suite:
     else:
         priority = ("missing_evidence", "not_reached", "skipped", "passed")
         status = min(tests.values(), key=lambda item: priority.index(item.status)).status
+        if strict_counts and status == "passed" and (not coherent or len(positions) != len(required)):
+            status = "missing_evidence"
     return Suite(log, required, status, tests, log_missing)
 
 

@@ -130,11 +130,12 @@ def _inventory(root: Path, policy: Row, final: Row, gaps: list[str]) -> Coverage
             sealed = logs.get(step) == checksum
             if not sealed:
                 gaps.append(f"{step}: unsealed CTest log")
-        suite = suites[step] = read_ctest(path, required)
+        suite = suites[step] = read_ctest(path, required, strict_counts=True)
         if not sealed and suite.status == "passed":
             suite.status = "missing_evidence"
         if (
             not required
+            or suite.status == "missing_evidence"
             or suite.tests.keys() != set(required)
             or any(test.status not in ("passed", "failed") for test in suite.tests.values())
         ):
@@ -249,6 +250,10 @@ def _review(root: Path) -> tuple[ReviewedCheck, Row]:
     for key, maximum in maxima.items():
         observed = values.get(key)
         require(_number(maximum) and (observed is None or _number(observed)), "invalid limit")
+        # These are absolute costs, not signed block effects. Zero is a valid ceiling.
+        if maximum < 0 or (observed is not None and observed < 0):
+            gaps.append(f"{key}: negative hard limit or reading")
+            continue
         limits[key] = HardLimit(observed, maximum)
 
     elapsed = pages = 0
