@@ -226,3 +226,54 @@ def test_hard_limits_use_typed_measurements_and_allowlisted_names():
 def test_duration_units_follow_the_metric(metric: str, label: str):
     output = render_reviews([_check(119, 120, 121, metric=metric, cost=Cost("duration", 3, 0.02))])
     assert f"| {label} (primary), lower is better | 100.000 | 120.000 | +20.00% |" in output
+
+
+@pytest.mark.parametrize("extra", [Device(), Device(family="Alchemist", capacity_gib=8, kernel_path="jit")])
+def test_visible_card_cannot_stand_in_for_an_unidentified_open_card(extra: Device):
+    case = _check(119, 120, 121)
+    card = Device(family="Xe2", capacity_gib=15.8, kernel_path="aot")
+    devices = Devices((extra, card), opened_count=1, runtime_version="1.2.3")
+    output = render_reviews([replace(case, devices=devices)])
+    assert "Coverage: blocked. Correctness: pass." in output
+    assert "GPU inventory does not identify the devices opened" in output
+    assert "2 observed, 1 opened, runtime 1.2.3" in output
+    assert "Xe2" not in output
+    assert "Alchemist" not in output
+
+
+@pytest.mark.parametrize(
+    "suite",
+    [
+        Suite(Path("x"), ("encoder_test",), "missing_evidence", {"encoder_test": Outcome("passed")}),
+        Suite(Path("x"), ("encoder_test",), "not_reached", {"encoder_test": Outcome("passed")}),
+        Suite(Path("x"), ("encoder_test",), "passed", {}),
+        Suite(Path("x"), ("encoder_test",), "passed", {"encoder_test": Outcome("not_applicable")}),
+        Suite(Path("x"), (_PRIVATE,), "passed", {"another private test": Outcome("passed")}),
+        Suite(Path("x"), None, "passed", {"encoder_test": Outcome("passed")}),
+        Suite(Path("x"), ("encoder_test",), "not_applicable", {"encoder_test": Outcome("passed")}),
+    ],
+)
+def test_inconsistent_ctest_inventory_blocks_a_clean_review(suite: Suite):
+    case = _check(119, 120, 121)
+    case.coverage.suites["gpu"] = suite
+    output = render_reviews([case])
+    assert "did not pass, partial run" in output
+    assert "Coverage: blocked. Correctness: unknown." in output
+    assert "secret" not in output
+    assert "another private test" not in output
+
+
+def test_explicitly_inapplicable_suite_needs_no_log():
+    case = _check(119, 120, 121)
+    case.coverage.suites["edges"] = Suite(Path("x"), (), "not_applicable", {}, log_missing=True)
+    output = render_reviews([case])
+    assert "Edges: not applicable." in output
+    assert "Coverage: complete. Correctness: pass." in output
+    assert "None detected in the tested scope." in output
+
+
+@pytest.mark.parametrize(("reviewed", "supplied"), [(5, 1), (1, 5), (5, 2), (None, 1), (1, None), (None, 5), (5, None)])
+def test_hard_limit_outcomes_must_match_in_both_directions(reviewed: int | None, supplied: int | None):
+    case = _check(119, 120, 121, limits={"capacity": HardLimit(reviewed, 2)})
+    with pytest.raises(ValueError, match="hard limit evidence contradicts"):
+        render_reviews([replace(case, limits={"capacity": HardLimit(supplied, 2)})])

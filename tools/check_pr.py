@@ -4,9 +4,9 @@ import math
 import re
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from tools.check_coverage import Coverage
+from tools.check_coverage import Coverage, Outcome, Suite
 from tools.check_devices import Devices
 from tools.check_metrics import Range
 from tools.check_public import (
@@ -588,7 +588,15 @@ def _limit_value(value: float | None) -> str:
 
 def _limits(s: _Section, check: ReviewedCheck) -> None:
     labels = {"long TTFT": "Long TTFT", "latency": "Latency", "capacity": "Capacity"}
-    for action in check.review.decision.actions:
+    actions = check.review.decision.actions
+    for key, limit in check.limits.items():
+        missing = limit.observed is None or not math.isfinite(limit.observed) or not math.isfinite(limit.maximum)
+        exceeded = not missing and limit.observed is not None and limit.observed > limit.maximum
+        if missing != (f"supply hard limit evidence: {key}" in actions) or exceeded != (
+            f"investigate hard limit: {key}" in actions
+        ):
+            raise ValueError("hard limit evidence contradicts the review")
+    for action in actions:
         code, _, key = action.partition(": ")
         if code not in ("investigate hard limit", "supply hard limit evidence"):
             continue
@@ -604,13 +612,31 @@ def _limits(s: _Section, check: ReviewedCheck) -> None:
             s.gaps.append(f"{facts} Limit check incomplete. Supply the missing measurement or ceiling.")
 
 
+def _inventory(suite: Suite) -> Suite:
+    # Reconcile private names before the public projection merges unknown names.
+    tests = suite.tests.copy()
+    for name in suite.required or ():
+        if name not in tests or tests[name].status == "not_applicable":
+            tests[name] = Outcome("missing_evidence")
+    return replace(suite, tests=tests)
+
+
 def _scope(s: _Section, check: ReviewedCheck) -> tuple[str, Correctness]:
     d = check.review.decision
-    suites, omitted = public_coverage(check.coverage)
+    inventory = {step: _inventory(suite) for step, suite in check.coverage.suites.items()}
+    suites, omitted = public_coverage(replace(check.coverage, suites=inventory))
     _suites(s, suites)
-    for suite in suites:
-        if suite.status in ("skipped", "omitted") and not any(status == suite.status for _, status, _ in suite.tests):
-            s.gaps.append(f"{suite.name}: suite {suite.status}. Supply the test results.")
+    for source, suite in zip(inventory.values(), suites, strict=True):
+        if source.required is None and suite.status != "unknown_selection":
+            s.gaps.append(f"{suite.name}: selection unknown. Supply the test inventory.")
+        statuses = {status for _, status, _ in suite.tests}
+        if suite.status == "not_applicable" and (source.required or statuses - {"not_applicable"}):
+            s.gaps.append(f"{suite.name}: tests conflict with the declared scope. Confirm the selection.")
+        if suite.status == "passed" and not suite.tests:
+            s.gaps.append(f"{suite.name}: no test results. Supply the test inventory and results.")
+        incomplete = bool(suite.tests) and suite.status in ("missing_evidence", "not_reached")
+        if suite.status not in statuses and (incomplete or suite.status in ("skipped", "omitted")):
+            s.gaps.append(f"{suite.name}: suite {suite.status.replace('_', ' ')}. Supply the test results.")
     correctness = d.correctness
     if s.failures:
         correctness = "fail"
@@ -622,11 +648,14 @@ def _scope(s: _Section, check: ReviewedCheck) -> tuple[str, Correctness]:
     # Omitted workloads and device gaps affect coverage, independently of CTest outcomes.
     _omissions(s, omitted)
     hardware = public_hardware(check.devices)
-    _devices(s, [hardware] if _hardware(hardware) else [], [public_model(check.model)])
     if hardware.opened is None:
         s.gaps.append("GPU use unverified. Supply the number of devices opened by the engine.")
-    elif hardware.opened > sum(card[0] is not None for card in hardware.cards):
-        s.gaps.append("GPU inventory incomplete. Confirm the devices used by the engine.")
+    identified = hardware.opened == hardware.visible and all(card[0] for card in hardware.cards)
+    if hardware.opened and not identified:
+        s.gaps.append("GPU inventory does not identify the devices opened. Supply the engine's device list.")
+    if not hardware.opened or not identified:
+        hardware = replace(hardware, cards=())
+    _devices(s, [hardware] if _hardware(hardware) else [], [public_model(check.model)])
     _limits(s, check)
     coverage = "blocked" if s.gaps else d.coverage
     if coverage == "blocked":
@@ -697,7 +726,7 @@ def render_reviews(checks: list[ReviewedCheck], *, pr_head: str | None = None) -
     """Render one replaceable Markdown section, keeping each reviewed profile separate.
 
     Optional PR head checks freshness only. Raise ValueError for no profiles, mismatched
-    request keys, receipts or readings, or a gain assigned to a control.
+    request keys, receipts or readings, contradictory hard limits, or a gain assigned to a control.
     """
     if not checks:
         raise ValueError("need a reviewed profile")
