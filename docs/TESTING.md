@@ -212,3 +212,22 @@ commit ID to `--head` to flag a report that tested a different commit.
 
 Exit code 0 means the report was produced, even if the saved check failed or stopped early. Invalid arguments,
 an invalid inventory, a directory with no recognized evidence or a file read or write error give exit code 2.
+
+### Compare test suites offline
+
+[`tools.verify_suite.select`](../tools/verify_suite.py) takes case templates, setup costs, the original test
+names, required routine classes and past evidence for one hardware profile. Mark every required correctness,
+boundary and scope-specific test `required`. Give each batch of compatible cases a setup key. Charge its loads
+and fresh processes once. Use measured totals across both arms and all repeats, excluding setup from case time.
+Use separate keys for different process lifetimes. Leave unavailable costs `None`.
+
+Give each incident a target per metric and the expected direction (`loss`, `gain` or `clear` for a control).
+Use recorded decisions with source references. Leave missing cells out of `Evidence.flags`; the table shows
+them as unknown. A noisy control may be inconclusive. The selector adds detections and routine classes per
+extra second, then removes redundant cases one at a time. This is a greedy estimate, not a minimum-cost proof.
+
+Freeze the proposal before testing another change. Call `Selection.validate` on untouched incidents and,
+for routine excerpts, separate repositories. A missed regression, unresolved target, false control flag or
+untested class keeps the original suite. Once inspected, that evidence cannot be a fresh holdout again.
+`before` and `after` simulate serial lock time to decision using the same costs. They do not measure savings
+or change the required checks. See [the host examples](../tests/host/test_verify_suite.py).

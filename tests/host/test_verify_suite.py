@@ -1,0 +1,139 @@
+"""Synthetic flags test the selector independently of the statistical decision rules."""
+
+from dataclasses import replace
+
+import pytest
+
+from tools.verify_suite import Case, Evidence, Flag, Setup, Target, select
+
+DECODE = Target("slow", "decode", "loss")
+ACCEPT = Target("better", "accept", "gain")
+CONTROL = Target("same", "decode", "clear")
+METRICS = frozenset({"decode", "accept"})
+BOUNDARY = Case("limit", "loaded", 30, frozenset({"capacity"}), required=True)
+OLD = Case("old", "cold", 40, METRICS, frozenset({"edit"}))
+SHORT = Case("short", "loaded", 2, METRICS)
+EDIT = Case("edit", "loaded", 9, METRICS, frozenset({"edit"}))
+SETUPS = {"loaded": Setup(21, 4), "cold": Setup(50, 8)}
+CLASSES = frozenset({"edit"})
+TRAIN = Evidence(
+    (DECODE, ACCEPT, CONTROL),
+    frozenset({"repo-a"}),
+    {
+        ("old", "slow", "decode"): Flag("loss", "a"),
+        ("old", "better", "accept"): Flag("gain", "b"),
+        ("old", "same", "decode"): Flag("clear", "c"),
+        ("short", "slow", "decode"): Flag("loss", "d"),
+        ("short", "same", "decode"): Flag("clear", "e"),
+        ("edit", "slow", "decode"): Flag("loss", "f"),
+        ("edit", "better", "accept"): Flag("gain", "g"),
+        ("edit", "same", "decode"): Flag("clear", "h"),
+    },
+)
+UNSEEN = Evidence(
+    (Target("stall", "decode", "loss"),),
+    frozenset({"repo-b"}),
+    {("old", "stall", "decode"): Flag("loss", "i"), ("edit", "stall", "decode"): Flag("clear", "j")},
+)
+
+
+def test_load_cost_and_reverse_pruning():
+    # At 1/2, short beats edit's 3/9. Edit then adds the gain and class and makes short redundant.
+    cold = replace(OLD, seconds=1)
+    plan = select((BOUNDARY, cold, SHORT, EDIT), SETUPS, ("limit", "old"), CLASSES, TRAIN)
+    assert plan.proposed == (BOUNDARY, EDIT)
+    assert len(plan.table) == 12
+    assert [c.outcome for c in plan.table[:3]] == ["unknown"] * 3
+    assert plan.before.minutes == 102 / 60
+    assert plan.before.processes == 12
+    assert plan.after.minutes == 1
+    assert plan.after.first_loss_seconds == 60
+    assert plan.after.processes == 4
+    assert plan.after.detected == {DECODE, ACCEPT}
+    assert not plan.after.missing_classes
+    assert not plan.after.unresolved
+
+
+def test_unseen_miss_retains_original_without_refitting():
+    plan = select((BOUNDARY, OLD, SHORT, EDIT), SETUPS, ("limit", "old"), CLASSES, TRAIN)
+    failed = plan.validate(UNSEEN)
+    assert failed.before.detected == failed.after.missed == set(UNSEEN.targets)
+    assert failed.retain == (BOUNDARY, OLD)
+    assert failed.blockers == ("held-out gaps or false flags", "held-out routine classes lack evidence")
+    assert plan.proposed == (BOUNDARY, EDIT)
+    assert plan.validate(replace(UNSEEN, flags={})).after.unresolved == set(UNSEEN.targets)
+    with pytest.raises(ValueError, match="overlaps"):
+        plan.validate(replace(UNSEEN, repositories=TRAIN.repositories))
+    with pytest.raises(ValueError, match="overlaps"):
+        plan.validate(replace(UNSEEN, targets=(Target("slow", "accept", "gain"),)))
+
+
+def test_validated_on_disjoint_evidence():
+    plan = select((BOUNDARY, OLD, SHORT, EDIT), SETUPS, ("limit", "old"), CLASSES, TRAIN)
+    other = Evidence(
+        (Target("drop", "accept", "loss"),), frozenset({"repo-c"}), {("edit", "drop", "accept"): Flag("loss", "k")}
+    )
+    result = plan.validate(other)
+    assert not result.blockers
+    assert result.retain == (BOUNDARY, EDIT)
+    assert result.before.unresolved == result.after.detected == set(other.targets)
+
+
+def test_untested_routine_case_cannot_borrow_boundary_detection():
+    plan = select((BOUNDARY, OLD, SHORT, EDIT), SETUPS, ("limit", "old"), CLASSES, TRAIN)
+    other = Evidence(
+        (Target("overflow", "capacity", "loss"),),
+        frozenset({"repo-c"}),
+        {("limit", "overflow", "capacity"): Flag("loss", "k")},
+    )
+    result = plan.validate(other)
+    assert result.blockers == ("held-out routine classes lack evidence",)
+    assert result.retain == plan.original
+
+
+def test_wrong_way_false_control_and_noisy_control():
+    flags = dict(TRAIN.flags)
+    flags["short", "same", "decode"] = Flag("gain", "bad")
+    flags["edit", "better", "accept"] = Flag("loss", "wrong")
+    flags["edit", "same", "decode"] = Flag("inconclusive", "noise")
+    plan = select(
+        (BOUNDARY, OLD, SHORT, EDIT), SETUPS, ("limit", "short", "edit"), CLASSES, replace(TRAIN, flags=flags)
+    )
+    assert [c.case for c in plan.before.false_flags] == [SHORT]
+    assert plan.before.unresolved == {CONTROL}
+    assert plan.before.missed == {ACCEPT}
+    assert plan.proposed == (BOUNDARY, OLD)
+    assert not plan.after.false_flags
+
+
+def test_unknown_cost_and_missing_detections_are_not_free_wins():
+    mandatory = replace(BOUNDARY, seconds=None)
+    setups = {**SETUPS, "cold": Setup(None, None)}
+    pool = (mandatory, OLD, SHORT, replace(EDIT, seconds=None))
+    plan = select(pool, setups, ("limit", "old"), CLASSES, TRAIN)
+    assert plan.proposed == (mandatory, SHORT)
+    assert plan.after.minutes is plan.after.first_loss_seconds is plan.before.processes is None
+    assert plan.after.unresolved == {ACCEPT}
+    assert plan.after.missing_classes == {"edit"}
+    assert "selection gaps or false flags" in plan.validate(UNSEEN).blockers
+
+
+def test_required_false_flag_cannot_be_pruned():
+    required = replace(SHORT, required=True)
+    flags = {**TRAIN.flags, ("short", "same", "decode"): Flag("loss", "false")}
+    plan = select((OLD, required, EDIT), SETUPS, ("short", "old"), CLASSES, replace(TRAIN, flags=flags))
+    assert required in plan.proposed
+    assert [c.case for c in plan.after.false_flags] == [required]
+    assert "selection gaps or false flags" in plan.validate(UNSEEN).blockers
+
+
+def test_reject_ambiguous_or_out_of_scope_inputs():
+    pool = (BOUNDARY, OLD, SHORT, EDIT)
+    with pytest.raises(ValueError, match="original"):
+        select(pool, SETUPS, ("old",), CLASSES, TRAIN)
+    with pytest.raises(ValueError, match="duplicate target"):
+        select(pool, SETUPS, ("limit",), CLASSES, replace(TRAIN, targets=(DECODE, DECODE)))
+    with pytest.raises(ValueError, match="unmatched"):
+        select(pool, SETUPS, ("limit",), CLASSES, replace(TRAIN, targets=(DECODE,)))
+    with pytest.raises(ValueError, match="case time"):
+        replace(EDIT, seconds=float("nan"))
