@@ -100,6 +100,42 @@ earlier differences within this mixer. The combined FFN passes.
 At depth three on independent inputs the device selects expert 195
 over 238 by .000755. Both references select 238.
 
+The [decode products](core/models/nemochonk/experts.cpp#L148-L167)
+quantize the down projection and the activated W1 output in groups
+of 32. The [A8 scale and reciprocal](kernels/include/a8.h#L9-L15)
+are FP32. In the two-row case the shortcut norm and down projection
+match eager and BF16-rounded FP64 exactly. The gate weights differ by
+at most 1.20e-7. Replacing them with either reference's weights leaves
+the rounded expert sum unchanged.
+
+`checks-8b2/causal/precision-final.log` isolates A8 on the captured
+down projection. It uses the original MXFP4 planes, device gate weights
+and FP64 products, activation, reduction, norm and projection. The
+ten individual expert products are reconstructions. The first device
+capture after the down projection is the [weighted sum](core/models/nemochonk/model.cpp#L476-L484).
+Before the final BF16 boundaries, channel 2953 is −17.35059 without
+A8, −17.84156 with A8 before W1 alone, −17.31625 before W2 alone
+and −17.81355 with both. The
+largest single-expert changes with both are −.10817 for expert 66,
+−.09803 for 172 and −.08670 for 4. Each replaces just that expert
+in the unquantized control. RMS normalization makes these changes
+nonadditive.
+
+With both A8 inputs, rounding the [rank sum](kernels/router_bf16.cl#L31-L52),
+[latent and up projection](core/models/nemochonk/router.cpp#L35-L42)
+at their BF16 boundaries gives −17.84819, −17.84152 and −17.875.
+All 768 sums, 768 latent values and 3,072 outputs match the capture.
+Using FP64 scales instead changes the code at input 110: the exact
+ratio is −63.5, the FP32 reciprocal product −63.499996. This changes
+294 rounded sum elements but leaves the rounded peak channel unchanged.
+
+With fixed activated inputs, splitting W2 at 2,048 channels or using
+one FP32 product gives the same rounded outputs. A separate PyTorch
+FP32 control from W1 onward differs from the device in one rounded
+sum element (506), one latent and 49 outputs for either split. Forward,
+reverse and expert-ID reduction orders all retain −17.875. The first
+A8 boundary explains the peak failure without a split-specific error.
+
 The independent depth-three logits miss the limits for 2 and 2,048
 rows. Device relative L2 and peak/RMS against FP64 are .01754/.08892
 and .00504/.04597 respectively. Eager gives .00648/.04577 and
