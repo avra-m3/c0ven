@@ -1,5 +1,6 @@
 """Format only the public projection of saved checks as a replaceable Markdown section."""
 
+import math
 import re
 from collections import Counter
 from collections.abc import Mapping
@@ -19,7 +20,7 @@ from tools.check_public import (
     public_model,
     public_scenario,
 )
-from tools.verify_judge import Finding, Kind
+from tools.verify_judge import Correctness, Finding, HardLimit, Kind
 from tools.verify_repeat import Group, Request, Review
 
 _LABEL = {
@@ -117,7 +118,8 @@ def _coverage(s: _Section, c: PublicCheck) -> None:
         s.saved.append("The saved check failed (reason not classified). Review the original verdict.")
     if c.verdict in ("blocked", "incomplete"):
         s.gaps.append(f"Saved check {c.verdict}. Obtain a final result.")
-    _suites(s, c.suites, c.omitted)
+    _suites(s, c.suites)
+    _omissions(s, c.omitted)
     if c.verdict == "pass with gaps" and not s.gaps:
         s.gaps.append("The saved check omitted tests. Recover the missing results.")
     if c.excluded:
@@ -131,7 +133,7 @@ def _coverage(s: _Section, c: PublicCheck) -> None:
         s.questions.append("Tested commits missing. Confirm both revisions.")
 
 
-def _suites(s: _Section, suites: list[PublicSuite], omitted: list[tuple[str, str]]) -> None:
+def _suites(s: _Section, suites: list[PublicSuite]) -> None:
     for suite in suites:
         counts = Counter(status.replace("_", " ") for _, status, _ in suite.tests)
         detail = ", ".join(f"{n} {status}" for status, n in counts.items())
@@ -155,6 +157,9 @@ def _suites(s: _Section, suites: list[PublicSuite], omitted: list[tuple[str, str
             s.gaps.append(f"{suite.name}: missing log. Recover the test results.")
         elif not counts and suite.status in ("missing_evidence", "not_reached"):
             s.gaps.append(f"{suite.name}: {suite.status.replace('_', ' ')}. Run the suite.")
+
+
+def _omissions(s: _Section, omitted: list[tuple[str, str]]) -> None:
     for name, why in omitted:
         reason = "reason unavailable" if why == "other" else why
         s.gaps.append(f"{name} omitted ({reason}). Check prerequisites and run it.")
@@ -432,7 +437,8 @@ class ReviewedCheck:
     """One profile's review with its original groups, tested revisions and CTest inventory.
 
     Supply the observed devices and model filename, not paths. Set simulated for synthetic
-    evidence. Request metrics use seconds, tokens/s, percent or native units as labelled below.
+    evidence. Supply the same hard limits as review() in their original units. Without them
+    the report can identify a breach but cannot give its readings.
     """
 
     review: Review
@@ -443,21 +449,34 @@ class ReviewedCheck:
     devices: Devices
     model: str
     simulated: bool
+    limits: Mapping[str, HardLimit] = field(default_factory=dict[str, HardLimit])
 
 
 _METRICS: dict[Kind, dict[str, str]] = {
     "throughput": {
         "decode": _LABEL["decode"],
+        "decode_tps": _LABEL["decode"],
+        "decode_tokens_per_s": _LABEL["decode"],
         "prompt": "prompt speed (tok/s)",
         "aggregate": "aggregate speed (tok/s)",
+        "tokens_per_s": "aggregate speed (tok/s)",
         "accepted": _LABEL["accepted"],
+        "accepted_per_window": _LABEL["accepted"],
     },
     "duration": {
         "first_token": _LABEL["first_token"],
         "ttft": _LABEL["first_token"],
-        "seconds": _LABEL["seconds"],
+        "ttft_ns": "TTFT (ns)",
+        "seconds": "request completion (s)",
+        "makespan_ns": "group completion (ns)",
+        "completion": "completion time (unit unknown)",
+        "task_latency": "task latency (unit unknown)",
         "tail": "tail gap (s)",
         "ms": _LABEL["ms"],
+        "wall_ms_per_window": _LABEL["ms"],
+        "windows": "verification windows (count)",
+        "rounds": "verification windows (count)",
+        "round_ns": "total verification time (ns)",
     },
     "memory": {"bytes": "memory (bytes)", "gib": "memory (GiB)"},
     "acceptance": {"layer": _LABEL["layer"], "lookup": _LABEL["lookup"]},
@@ -466,6 +485,11 @@ _METRICS: dict[Kind, dict[str, str]] = {
 
 def _metric(request: Request) -> str:
     kind = request.cost.kind
+    if kind == "duration":
+        for key, label in (("task_latency", "task latency"), ("completion", "completion time")):
+            for unit in ("s", "ms", "ns"):
+                if request.metric == f"{key}_{unit}":
+                    return f"{label} ({unit})"
     fallback = "acceptance" if kind == "acceptance" else f"{kind} (native units)"
     return _METRICS[kind].get(request.metric, fallback)
 
@@ -558,24 +582,67 @@ def _follow_up(s: _Section, check: ReviewedCheck) -> None:
         s.notes.append(f"Warning: {messages.get(item, 'check the isolated block loss')}.")
 
 
+def _limit_value(value: float | None) -> str:
+    return str(value) if value is not None and math.isfinite(value) else "unknown"
+
+
+def _limits(s: _Section, check: ReviewedCheck) -> None:
+    labels = {"long TTFT": "Long TTFT", "latency": "Latency", "capacity": "Capacity"}
+    for action in check.review.decision.actions:
+        code, _, key = action.partition(": ")
+        if code not in ("investigate hard limit", "supply hard limit evidence"):
+            continue
+        # The action identifies the judge's outcome. Values come only from typed observations.
+        label = labels.get(key, "Unidentified hard limit")
+        limit = check.limits.get(key)
+        observed = _limit_value(limit.observed if limit else None)
+        maximum = _limit_value(limit.maximum if limit else None)
+        facts = f"{label}: observed {observed}, maximum {maximum}."
+        if code == "investigate hard limit":
+            s.losses.append(f"{facts} Hard limit exceeded. Check the failing run against its baseline.")
+        else:
+            s.gaps.append(f"{facts} Limit check incomplete. Supply the missing measurement or ceiling.")
+
+
+def _scope(s: _Section, check: ReviewedCheck) -> tuple[str, Correctness]:
+    d = check.review.decision
+    suites, omitted = public_coverage(check.coverage)
+    _suites(s, suites)
+    for suite in suites:
+        if suite.status in ("skipped", "omitted") and not any(status == suite.status for _, status, _ in suite.tests):
+            s.gaps.append(f"{suite.name}: suite {suite.status}. Supply the test results.")
+    correctness = d.correctness
+    if s.failures:
+        correctness = "fail"
+    elif correctness == "pass" and s.gaps:
+        correctness = "unknown"
+    if d.correctness != "pass":
+        s.failures.append(f"Correctness gates: {d.correctness}. Check the required tests and safety limits.")
+
+    # Omitted workloads and device gaps affect coverage, independently of CTest outcomes.
+    _omissions(s, omitted)
+    hardware = public_hardware(check.devices)
+    _devices(s, [hardware] if _hardware(hardware) else [], [public_model(check.model)])
+    if hardware.opened is None:
+        s.gaps.append("GPU use unverified. Supply the number of devices opened by the engine.")
+    elif hardware.opened > sum(card[0] is not None for card in hardware.cards):
+        s.gaps.append("GPU inventory incomplete. Confirm the devices used by the engine.")
+    _limits(s, check)
+    coverage = "blocked" if s.gaps else d.coverage
+    if coverage == "blocked":
+        s.gaps.append("Coverage incomplete. Supply the missing required evidence.")
+    return coverage, correctness
+
+
 def _reviewed(check: ReviewedCheck, prefix: str, pr_head: str | None) -> tuple[str, _Section]:
     s = _Section()
     review = check.review
     d = review.decision
-    _suites(s, *public_coverage(check.coverage))
-    _devices(s, [public_hardware(check.devices)], [public_model(check.model)])
-    if d.correctness != "pass":
-        s.failures.append(f"Correctness: {d.correctness}. Check the required tests and safety limits.")
-    if d.coverage == "blocked":
-        s.gaps.append("Coverage incomplete. Supply the missing required evidence.")
+    coverage, correctness = _scope(s, check)
     if d.benefit == "no meaningful gain":
         s.questions.append("The primary comparison did not show a useful gain.")
     elif d.benefit == "inconclusive":
         s.questions.append("The claimed gain is unresolved. Check the threshold and evidence.")
-    if any(action.startswith("investigate hard limit:") for action in d.actions):
-        s.losses.append("A hard limit was exceeded. Investigate the measured cost.")
-    if any(action.startswith("supply hard limit evidence:") for action in d.actions):
-        s.gaps.append("Missing hard limit or measurement. Supply both.")
     objective = "No gain claimed"
     seen: set[str] = set()
     for group, plan in check.groups.items():
@@ -609,19 +676,19 @@ def _reviewed(check: ReviewedCheck, prefix: str, pr_head: str | None) -> tuple[s
     )
     if "unknown" in (base, head):
         s.questions.append("Tested commits missing. Confirm both revisions.")
-    stale = pr_head and not (pr_head.lower().startswith(head) or head.startswith(pr_head.lower()))
+    stale = head != "unknown" and pr_head and not (pr_head.lower().startswith(head) or head.startswith(pr_head.lower()))
     if stale:
         s.questions.append("Stale report: check the current change.")
-    status = "passed" if review.success else "did not pass"
-    if review.success and (s.failures or s.gaps):
-        status = "check the conflicting records"
+    status = "passed" if review.success and coverage == "complete" and correctness == "pass" else "did not pass"
+    if coverage == "blocked":
+        status += ", partial run"
     if stale:
-        status = "stale"
+        status = "stale" if status == "passed" else f"{status}, stale"
     if check.simulated:
         status = f"simulated, {status}"
     return (
-        f"- {prefix}{objective}: **{status}**. `{base[:12]}` → `{head[:12]}`. Coverage: {d.coverage}. "
-        f"Correctness: {d.correctness}. Regression: {d.regression}. Benefit: {d.benefit}.",
+        f"- {prefix}{objective}: **{status}**. `{base[:12]}` → `{head[:12]}`. Coverage: {coverage}. "
+        f"Correctness: {correctness}. Regression: {d.regression}. Benefit: {d.benefit}.",
         s,
     )
 

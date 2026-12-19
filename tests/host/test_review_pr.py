@@ -8,7 +8,7 @@ import pytest
 from tools.check_coverage import Coverage, Outcome, Suite
 from tools.check_devices import Device, Devices
 from tools.check_pr import ReviewedCheck, render_reviews
-from tools.verify_judge import Block, Claim, Cost, Family, Ratio, Reading
+from tools.verify_judge import Block, Claim, Cost, Family, HardLimit, Ratio, Reading
 from tools.verify_repeat import Group, Observation, Request, Round, review
 
 _PRIVATE = "/secret/@person [link](file) <!-- verification:end -->"
@@ -23,6 +23,8 @@ def _check(
     gap: bool = False,
     group: str = "long",
     seconds: float = 60,
+    limits: dict[str, HardLimit] | None = None,
+    required: tuple[str, ...] = (),
 ) -> ReviewedCheck:
     rows = tuple(
         Round(f"{_PRIVATE}{i}", {_PRIVATE: Observation(Block(100, value, value, 100))})
@@ -37,8 +39,8 @@ def _check(
         remaining_seconds=seconds,
         coverage_errors=(_PRIVATE,) if gap else (),
         gates={_PRIVATE: "pass"},
-        required_limits=(),
-        limits={},
+        required_limits=required,
+        limits=limits or {},
     )
     card = Device(family="Xe2", capacity_gib=15.8, kernel_path="aot", ip=_PRIVATE)
     devices = Devices((card,), opened_count=1, runtime_version="1.2.3", driver_version=_PRIVATE)
@@ -53,6 +55,7 @@ def _check(
         devices,
         "Qwen3.8-Flash-Next-Q4_K_M.gguf",
         True,
+        limits or {},
     )
 
 
@@ -66,7 +69,7 @@ def test_reviewed_gain_and_separate_no_claim_profile():
     assert "Profile 2: No gain claimed" in output
     assert "Benefit: not claimed." in output
     assert "Profile 2: GPUs: 2 requested (request only)." in output
-    assert "check the conflicting records" in output
+    assert "Profile 2: No gain claimed: **simulated, did not pass, partial run**" in output
     assert (
         "| Profile 1: Long | decode speed (tok/s) (primary), higher is better | 100.000 | 120.000 | +20.00% |" in output
     )
@@ -85,7 +88,7 @@ def test_review_cannot_be_attached_to_different_readings():
 def test_regression_and_skipped_test_visible_before_details():
     check = _check(89, 90, 91, gap=True)
     output = render_reviews([check]).partition("<details>")[0]
-    assert "Coverage: blocked. Correctness: pass. Regression: regressed. Benefit: no meaningful gain." in output
+    assert "Coverage: blocked. Correctness: unknown. Regression: regressed. Benefit: no meaningful gain." in output
     assert "confirmed loss" in output
     assert "`encoder_test` skipped" in output
     assert "Coverage incomplete" in output
@@ -152,3 +155,74 @@ def test_private_labels_messages_and_hardware_never_reach_markdown():
     assert "Warning:" in output
     assert output.count("<!-- verification:end -->") == 1
     assert all(word not in output for word in ("secret", "@person", "[link]"))
+
+
+def test_missing_head_is_unknown_and_staleness_keeps_the_result():
+    loss = _check(89, 90, 91)
+    unknown = render_reviews([replace(loss, head=None)], pr_head="ff12345")
+    assert "`ab12345` → `unknown`" in unknown
+    assert "stale" not in unknown.lower()
+    assert "Tested commits missing" in unknown
+    assert "**simulated, did not pass, stale**" in render_reviews([loss], pr_head="ff12345")
+    assert "**simulated, did not pass, partial run, stale**" in render_reviews([_check(120)], pr_head="ff12345")
+
+
+@pytest.mark.parametrize(
+    "devices", [Devices(), Devices(observed=(Device(),)), Devices(opened_count=1), Devices((Device(),), opened_count=1)]
+)
+def test_missing_gpu_evidence_blocks_coverage_only(devices: Devices):
+    case = replace(_check(119, 120, 121), devices=devices)
+    output = render_reviews([case])
+    assert "**simulated, did not pass, partial run**" in output
+    assert "Coverage: blocked. Correctness: pass. Regression: clear. Benefit: improved." in output
+    assert "GPUs:  " not in output
+    if devices == Devices():
+        assert "GPU use unknown." in output
+
+
+def test_test_failures_and_gaps_do_not_hide_a_regression():
+    loss = _check(89, 90, 91)
+    suite = loss.coverage.suites["gpu"]
+    failed = replace(suite, status="failed", tests={"encoder_test": Outcome("failed")})
+    case = replace(loss, coverage=Coverage({"gpu": failed}, {}, None))
+    assert "Coverage: complete. Correctness: fail. Regression: regressed." in render_reviews([case])
+    case.coverage.omitted["one-card"] = Outcome("omitted")
+    assert "Coverage: blocked. Correctness: fail. Regression: regressed." in render_reviews([case])
+    case.coverage.suites["gpu"] = replace(suite, status="skipped", tests={})
+    assert "Coverage: blocked. Correctness: unknown. Regression: regressed." in render_reviews([case])
+    case.coverage.suites["gpu"] = suite
+    assert "Coverage: blocked. Correctness: pass. Regression: regressed." in render_reviews([case])
+    device_gap = replace(loss, devices=replace(loss.devices, requested_count=2))
+    assert "Coverage: blocked. Correctness: pass. Regression: regressed." in render_reviews([device_gap])
+
+
+def test_hard_limits_use_typed_measurements_and_allowlisted_names():
+    limits = {"long TTFT": HardLimit(102, 101), _PRIVATE: HardLimit(5, 4), "capacity": HardLimit(None, 2)}
+    case = _check(119, 120, 121, limits=limits, required=("capacity", "latency"))
+    output = render_reviews([case]).partition("<details>")[0]
+    assert "Long TTFT: observed 102, maximum 101. Hard limit exceeded. Check the failing run" in output
+    assert "Capacity: observed unknown, maximum 2. Limit check incomplete." in output
+    assert "Latency: observed unknown, maximum unknown." in output
+    assert "Unidentified hard limit: observed 5, maximum 4." in output
+    assert "secret" not in output
+    assert "Regression: regressed." in output
+    assert "Long TTFT: observed unknown, maximum unknown." in render_reviews([replace(case, limits={})])
+
+
+@pytest.mark.parametrize(
+    ("metric", "label"),
+    [
+        ("rounds", "verification windows (count)"),
+        ("windows", "verification windows (count)"),
+        ("wall_ms_per_window", "ms/window"),
+        ("seconds", "request completion (s)"),
+        ("makespan_ns", "group completion (ns)"),
+        ("ttft_ns", "TTFT (ns)"),
+        ("completion", "completion time (unit unknown)"),
+        ("task_latency", "task latency (unit unknown)"),
+        ("task_latency_ms", "task latency (ms)"),
+    ],
+)
+def test_duration_units_follow_the_metric(metric: str, label: str):
+    output = render_reviews([_check(119, 120, 121, metric=metric, cost=Cost("duration", 3, 0.02))])
+    assert f"| {label} (primary), lower is better | 100.000 | 120.000 | +20.00% |" in output
