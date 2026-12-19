@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -255,8 +256,101 @@ def test_previous_spend_cannot_cover_new_evidence(tmp_path: Path, end: Boundary)
     _write(path, rows)
     with pytest.raises(ValueError, match="inconsistent"):
         finish(tmp_path, PLAN, attempt, end, "complete")
-    with pytest.raises(ValueError, match="missing completion receipt"):
+    with pytest.raises(ValueError, match="invalid completion"):
         begin(tmp_path, PLAN, 2, end, COSTS)
+
+
+def _crash_at_link(root: Path, monkeypatch: pytest.MonkeyPatch, name: str, *, failure: bool = False) -> Path:
+    freeze(root, PLAN)
+    attempt = begin(root, PLAN, 2, ORIGIN, COSTS)
+    events, rows = _attempt(root, attempt.number)
+    if failure:
+        request = rows[2]["payload"]
+        sent = request["finish_ns"] - 400_000_000
+        request.update(send_ns=sent, arrivals_ns=[sent + 100_000_000], ttft=0.1, seconds=0.4)
+    _write(events, rows)
+    link = os.link
+
+    def crash(src: str | Path, dst: Path):
+        if dst == attempt.directory / name:
+            raise SystemExit("power loss")
+        link(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", crash)
+        with pytest.raises(SystemExit, match="power loss"):
+            finish(root, PLAN, attempt, END, "complete")
+    assert (attempt.directory / "outcome.json").is_file()
+    assert not (attempt.directory / name).exists()
+    return attempt.directory
+
+
+@pytest.mark.parametrize("name", ["receipt.json", "sealed"])
+def test_resume_publication_without_repeating_the_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str):
+    directory = _crash_at_link(tmp_path, monkeypatch, name)
+    intent = (directory / "outcome.json").read_bytes()
+    state = progress(tmp_path, PLAN)
+    assert state.completed == frozenset({(SHORT, MIXED)})
+    assert state.last == END
+    assert state == progress(tmp_path, PLAN)
+    assert hashlib.sha256((directory / "receipt.json").read_bytes()).hexdigest() == json.loads(intent)["receipt_sha256"]
+    with pytest.raises(ValueError, match="reset"):
+        begin(tmp_path, PLAN, 1, ORIGIN, COSTS)
+    assert begin(tmp_path, PLAN, 1, END, COSTS).number == 2
+
+
+def test_crash_before_receipt_retains_candidate_stop(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    directory = _crash_at_link(tmp_path, monkeypatch, "receipt.json", failure=True)
+    for block in (2, 1):
+        with pytest.raises(CandidateFailure, match="run 6: short"):
+            begin(tmp_path, PLAN, block, NOW, COSTS)
+    assert json.loads((directory / "receipt.json").read_bytes())["candidate_failures"]
+
+
+def test_changed_candidate_cannot_be_resealed_as_success(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    directory = _crash_at_link(tmp_path, monkeypatch, "receipt.json", failure=True)
+    events = directory / "events.jsonl"
+    rows = [json.loads(line) for line in events.read_bytes().splitlines()]
+    request = rows[2]["payload"]
+    sent = request["finish_ns"] - 1_000_000_000
+    request.update(send_ns=sent, arrivals_ns=[sent + 500_000_000], ttft=0.5, seconds=1)
+    _write(events, rows)
+    with pytest.raises(ValueError, match="changed completion evidence"):
+        begin(tmp_path, PLAN, 1, NOW, COSTS)
+    assert not (directory / "receipt.json").exists()
+
+
+@pytest.mark.parametrize("damage", ["partial", "valid edit", "receipt"])
+def test_crash_does_not_authorize_changed_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str):
+    directory = _crash_at_link(tmp_path, monkeypatch, "sealed" if damage == "receipt" else "receipt.json")
+    receipt = directory / "receipt.json"
+    if damage == "receipt":
+        receipt.write_bytes(b"{}")
+    elif damage == "partial":
+        events = directory / "events.jsonl"
+        events.write_bytes(b"\n".join(events.read_bytes().splitlines()[:16]) + b"\n")
+    else:
+        next(directory.glob("*.log")).write_text("another valid server log\n")
+    with pytest.raises(ValueError, match=r"incomplete block|changed completion evidence|receipt mismatch"):
+        progress(tmp_path, PLAN)
+    assert not (directory / "sealed").exists()
+    assert (receipt.read_bytes() if receipt.exists() else None) == (b"{}" if damage == "receipt" else None)
+
+
+def test_missing_sealed_receipt_is_not_recreated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    directory = _crash_at_link(tmp_path, monkeypatch, "receipt.json")
+    progress(tmp_path, PLAN)
+    damaged = tmp_path / "damaged"
+    damaged.mkdir()
+    freeze(damaged, PLAN)
+    copy = damaged / directory.name
+    copy.mkdir()
+    for source in directory.iterdir():
+        if source.name != "receipt.json":
+            os.link(source, copy / source.name)
+    with pytest.raises(ValueError, match="missing regular file"):
+        progress(damaged, PLAN)
+    assert not (copy / "receipt.json").exists()
 
 
 @pytest.fixture

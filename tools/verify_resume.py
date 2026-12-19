@@ -468,13 +468,30 @@ def _outcome(kind: str, reason: str, end: Boundary, attempt: Attempt, plan: Comp
         raise CandidateFailure(reason)
     if kind == "guard":
         raise ValueError(f"guard stop: {reason}")
+    if kind == "invalid":
+        raise ValueError(f"invalid completion: {reason}")
     _require(kind in ("interrupted", "complete"), "unknown attempt outcome")
     _advance(attempt.start, end, plan)
+
+
+def _seal(path: Path, data: bytes, failures: list[str]) -> None:
+    # Once sealed, loss of the receipt is damage, not an interrupted publication.
+    receipt = path / "receipt.json"
+    if receipt.exists(follow_symlinks=False):
+        _require(_raw(receipt) == data, "receipt mismatch")
+        _sync_directory(path)
+    else:
+        _publish(receipt, data)
+    os.link(path / "outcome.json", path / "sealed")
+    _sync_directory(path)
+    if failures:
+        raise CandidateFailure("; ".join(failures))
 
 
 def progress(root: Path, plan: Comparison) -> Progress:
     """Replay a frozen run under exclusive access. Recheck the live host before using recovered work.
 
+    Finish interrupted receipt publication only for the exact validated evidence pinned by the outcome.
     A pending attempt needs trusted final accounting and an explicit outcome, even after a crash.
     CandidateFailure or ValueError stops the run on hard failure, drift or invalid state. I/O errors propagate.
     """
@@ -499,6 +516,10 @@ def progress(root: Path, plan: Comparison) -> Progress:
             _require(raw == _record(attempt, plan), "invalid attempt start")
             _advance(last, start, plan)
             outcome = path / "outcome.json"
+            sealed = path / "sealed"
+            published = sealed.exists(follow_symlinks=False)
+            if published:
+                _require(_raw(sealed) == _raw(outcome), "invalid completion seal")
             if not outcome.exists(follow_symlinks=False):
                 _require(
                     index == len(directories) and not (path / "receipt.json").exists(follow_symlinks=False),
@@ -509,16 +530,27 @@ def progress(root: Path, plan: Comparison) -> Progress:
             row = _object(raw)
             last = Boundary(**row["end"])
             kind, reason = row["kind"], row["reason"]
-            _require(raw == _record(attempt, plan, kind=kind, reason=reason, end=asdict(last)), "invalid outcome")
+            pin = {"receipt_sha256": row["receipt_sha256"]} if "receipt_sha256" in row else {}
+            expected = _record(attempt, plan, kind=kind, reason=reason, end=asdict(last), **pin)
+            _require(raw == expected, "invalid outcome")
         except (KeyError, TypeError, OverflowError, RecursionError) as exc:
             raise ValueError("invalid attempt state") from exc
         _outcome(kind, reason, last, attempt, plan)
         if kind == "complete":
+            if pin and not published:
+                _require(index == len(directories), "unfinished earlier publication")
+                data, failures = _receipt(path, plan, block, number, last, start=start, sync=True)
+                _require(_digest(data) == pin["receipt_sha256"], "changed completion evidence")
+                _seal(path, data, failures)
+                completed.add(ordered[block - 1])
+                continue
+            if pin:
+                _require(_digest(_raw(path / "receipt.json")) == pin["receipt_sha256"], "changed receipt")
             cases = recover(root, plan, block, number, last, start=start, exact=True)
             _require(bool(cases), "missing completion receipt")
             completed.add(cases)
         else:
-            _require(not (path / "receipt.json").exists(follow_symlinks=False), "unexpected receipt")
+            _require(not published and not (path / "receipt.json").exists(follow_symlinks=False), "unexpected receipt")
     return Progress(frozenset(completed), len(directories), last, None)
 
 
@@ -577,7 +609,16 @@ def finish(
     """
     path = _directory(root, plan, attempt.block, attempt.number)
     _require(path == attempt.directory and _raw(path / "start.json") == _record(attempt, plan), "foreign attempt")
-    _publish(path / "outcome.json", _record(attempt, plan, kind=kind, reason=reason, end=asdict(end)))
-    _outcome(kind, reason, end, attempt, plan)
-    if kind == "complete":
-        complete(root, plan, attempt.block, attempt.number, end, start=attempt.start)
+    outcome = path / "outcome.json"
+    if kind != "complete":
+        _publish(outcome, _record(attempt, plan, kind=kind, reason=reason, end=asdict(end)))
+        _outcome(kind, reason, end, attempt, plan)
+        return
+    try:
+        _advance(attempt.start, end, plan)
+        data, failures = _receipt(path, plan, attempt.block, attempt.number, end, start=attempt.start, sync=True)
+    except (ValueError, OSError) as exc:
+        _publish(outcome, _record(attempt, plan, kind="invalid", reason=str(exc), end=asdict(end)))
+        raise
+    _publish(outcome, _record(attempt, plan, kind=kind, reason=reason, end=asdict(end), receipt_sha256=_digest(data)))
+    _seal(path, data, failures)
