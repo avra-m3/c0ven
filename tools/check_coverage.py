@@ -132,14 +132,16 @@ def read_coverage(source: Source, inventories: Mapping[str, Sequence[str]] | Non
     steps = {"gpu", "edges", *inventories}
     steps.update(path.stem.removeprefix("ctest-") for path in source.files if path.match("ctest-*.log"))
     omitted: dict[str, Outcome] = {}
+    commands: set[str] = set()
     failed: set[str] = set()
     for row in source.rows:
         if row.kind == "command" and isinstance(step := row.data["step"], str) and "/" not in step:
-            steps.add(step)
+            commands.add(step)
             if row.data["rc"] != 0:
                 failed.add(step)
         elif row.kind == "note" and (match := re.fullmatch(r"(?:edges: )?(\S+) not run: (.+)", str(row.data["note"]))):
             omitted[match[1]] = Outcome("omitted", (row.line,), match[2], row.file)
+    steps.update(commands)
     suites = {step: read_ctest(source.directory / f"ctest-{step}.log", inventories.get(step)) for step in sorted(steps)}
     for step in failed:
         suites[step].status = "failed"
@@ -154,4 +156,16 @@ def read_coverage(source: Source, inventories: Mapping[str, Sequence[str]] | Non
                 reasons = line.split("; not run: ", 1)[1].removesuffix(" |")
                 for match in re.finditer(r"(?:^|, )(\S+) \((.+?)\)(?=, \S+ \(|$)", reasons):
                     omitted[match[1]] = Outcome("omitted", (number,), match[2], summary)
+
+    # Check stops on failure. The optional matvec command follows gpu and precedes edges.
+    stopped = verdict is not None and not verdict.split("Verdict: **", 1)[1].startswith("pass")
+    earlier = {"matvec": ("gpu",), "edges": ("gpu", "matvec")}
+    for step, suite in suites.items():
+        if step in commands or not suite.log_missing or suite.required == ():
+            continue
+        if stopped or any(suites[s].status == "failed" for s in earlier.get(step, ()) if s in suites):
+            suite.status = "not_reached"
+            suite.tests = {name: Outcome("not_reached") for name in suite.tests}
+        elif suite.required is None:
+            suite.status = "unknown_selection"
     return Coverage(suites, omitted, verdict)

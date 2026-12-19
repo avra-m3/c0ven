@@ -163,6 +163,36 @@ def test_missing_log_and_explicit_empty_inventory(tmp_path: Path):
     assert report.suites["edges"].status == "not_applicable"
 
 
+def test_absent_edges_after_gpu_failure(tmp_path: Path):
+    (tmp_path / "results.jsonl").write_text('{"step":"gpu","rc":8,"summary":"rc 8"}\n')
+    (source,) = read_evidence(tmp_path).sources
+    assert read_coverage(source).suites["edges"].status == "not_reached"
+    edges = read_coverage(source, {"edges": ["api_test"]}).suites["edges"]
+    assert edges.status == "not_reached"
+    assert edges.tests == {"api_test": Outcome("not_reached")}
+
+
+def test_absent_edges_on_stopped_or_running_check(tmp_path: Path):
+    (tmp_path / "results.jsonl").write_text('{"step":"gpu","rc":0,"summary":"100% tests passed"}\n')
+    for verdict in ("fail: no gain: long level", "running"):
+        (tmp_path / "summary.md").write_text(f"start to finish. Verdict: **{verdict}**.\n")
+        (source,) = read_evidence(tmp_path).sources
+        report = read_coverage(source)
+        assert report.suites["gpu"].status == "missing_evidence"
+        assert report.suites["edges"].status == "not_reached"
+
+
+def test_absent_step_without_stop_evidence(tmp_path: Path):
+    (source,) = read_evidence(tmp_path).sources
+    assert read_coverage(source).suites["gpu"].status == "unknown_selection"
+    (tmp_path / "summary.md").write_text("start to finish. Verdict: **pass**.\n")
+    (source,) = read_evidence(tmp_path).sources
+    assert read_coverage(source).suites["edges"].status == "unknown_selection"
+    edges = read_coverage(source, {"edges": ["api_test"]}).suites["edges"]
+    assert edges.status == "missing_evidence"
+    assert edges.tests == {"api_test": Outcome("missing_evidence")}
+
+
 def test_command_failure_without_log(tmp_path: Path):
     (tmp_path / "results.jsonl").write_text('{"step":"gpu","rc":8,"summary":"rc 8"}\n')
     (source,) = read_evidence(tmp_path).sources
