@@ -160,14 +160,15 @@ typedef struct {
  * mapped from its logical page 0 up, with no gap; admit unmaps them all. A slot reads and writes only through its
  * mapped pages: reaching a position past them stalls (ENGINE_EVENT_STALLED) until a plan maps more. Drafts stop
  * short of them. A page may be mapped in several slots, for a shared prefix: a slot
- * writes the cells of the positions it computes, so a page is shared only once its 4 cells are computed. */
+ * writes the cells of the positions it computes, so a page is shared only once its 4 cells are computed.
+ * With Nano MTP the last prefix cell depends on the next token: copy its page even at a page boundary. */
 #define ENGINE_NO_PAGE 0xffffffffu
 typedef struct {
   uint32_t slot;
   uint32_t logical;            /* at most the slot's mapped pages: the next one, or one mapped already */
   uint32_t page;               /* the page it maps to; ENGINE_NO_PAGE: unmap logical and every page after it */
   uint32_t source;             /* with cells: the page to copy from first */
-  uint32_t cells;              /* 0-3: copy the first cells cells of source into page, then map it (the partial last
+  uint32_t cells;              /* 0-3 (also 4 with Nano MTP): copy the first cells cells of source into page, then map it (the partial last
                                   page of a shared prefix); source and page alike modulo page_classes */
 } engine_page_change;
 

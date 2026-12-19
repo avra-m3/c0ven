@@ -26,6 +26,7 @@ class Mixers {
   uint32_t pages_per_slot() const;
   // Map n logical pages from first to physical IDs in the host array. On two cards parity must match.
   void set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n);
+  void unmap_pages(uint32_t slot, uint32_t first);
   // Copy the first cells of a physical page across K, V and index caches. Both IDs must share a class.
   void copy_page(uint32_t dst, uint32_t src, uint32_t cells);
 
