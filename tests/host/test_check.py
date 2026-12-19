@@ -310,6 +310,9 @@ def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     assert end["actual_drafter"] is end["drafting_enabled"] is None
     assert warm["usage"] is warm["tokens"] is warm["decode_tps"] is None
     assert req["usage"] == usage
+    assert req["decode_policy"] == "complete"
+    results = [json.loads(line) for line in (runner.out / "results.jsonl").read_text().splitlines()]
+    assert [row["decode_policy"] for row in results if "decode_tps" in row] == ["complete", "complete"]
     assert req["path"] == connection.return_value.request.call_args.args[1] == "/v1/chat/completions"
     assert req["tokens"] == req["completion_tokens"] == 7
     assert req["timing"]["chunk_gaps_ns"]["count"] == 1

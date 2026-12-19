@@ -85,6 +85,20 @@ FINISHES = ("stop", "length", "tool_calls")
 CHAT_PATH = "/v1/chat/completions"
 
 
+def decode_mean(requests: Sequence[Rec], *, legacy: bool = False) -> tuple[float | None, int]:
+    """Mean decode tokens/s and number of measured rates. Only unmarked archives omit missing and zero rates."""
+    speeds = [
+        rate
+        for row in requests
+        if isinstance(rate := row.get("decode_tps"), int | float)
+        and not isinstance(rate, bool)
+        and math.isfinite(rate)
+        and (rate or not legacy)
+    ]
+    complete = len(speeds) == len(requests)
+    return (statistics.fmean(speeds) if speeds and (legacy or complete) else None, len(speeds))
+
+
 @dataclass
 class Run:
     """One fresh server: its requests, and what made it fail."""
@@ -99,6 +113,7 @@ class Run:
     swapped_pages: int = 0
     mem_low_gib: float = 0.0
     load_s: float = 0.0
+    _legacy_decode: bool = field(default=False, init=False)
 
     def ran(self, scenario: str) -> bool:
         """Whether any of the scenario's requests ran: a run stops at its first failure."""
@@ -112,13 +127,14 @@ class Run:
         return max(r["ttft"] or 0.0 for r in self.requests if r["scenario"] == scenario)
 
     def decode(self, scenario: str) -> float | None:
-        """Mean tokens/s when all requests have a measured decode rate."""
-        tps = [r["decode_tps"] for r in self.requests if r["scenario"] == scenario]
-        return statistics.fmean(tps) if tps and None not in tps else None
+        """Mean tokens/s for the scenario, using the recording's decode policy."""
+        requests = [r for r in self.requests if r["scenario"] == scenario]
+        return decode_mean(requests, legacy=self._legacy_decode)[0]
 
     def stored(self) -> Rec:
         """What a stored run keeps: enough for the verdicts, not the text."""
         keep = ("scenario", "seconds", "ttft", "decode_tps")
+        policy = {} if self._legacy_decode else {"decode_policy": "complete"}
         return {
             "n": self.n,
             "arm": self.arm,
@@ -126,13 +142,14 @@ class Run:
             "scenarios": list(self.scenarios),
             "start": self.start,
             "swapped_pages": self.swapped_pages,
-            "requests": [{k: r[k] for k in keep} for r in self.requests],
+            "requests": [{k: r[k] for k in keep} | policy for r in self.requests],
         }
 
     @staticmethod
     def from_stored(rec: Rec) -> Run:
         run = Run(rec["n"], rec["arm"], rec["config"], tuple(rec["scenarios"]), start=rec["start"])
         run.swapped_pages, run.requests = rec["swapped_pages"], rec["requests"]
+        run._legacy_decode = not any("decode_policy" in r for r in run.requests)
         return run
 
 
@@ -399,6 +416,7 @@ class Client:
             "tokens": made,
             "max_gap": gap / 1e9 if gap is not None else None,
             "decode_tps": timing.decode_tokens_per_s,
+            "decode_policy": "complete",
             "sha": hashlib.sha256("".join(text).encode()).hexdigest()[:16],
         }
         bad: list[str] = []
