@@ -158,12 +158,16 @@ class Cost:
     """One protected workload, request and metric, named by its plan key.
 
     Set blocks before sampling. Margin is the largest acceptable loss in effect units.
-    None means unapproved. Kind fixes the direction and units.
+    None means unapproved. Kind fixes the direction and units. Mark unchanged
+    comparisons as controls. A positive calibrated variance, in squared block
+    effect units for this profile, sets a floor on the sample variance.
     """
 
     kind: Kind
     blocks: int
     margin: float | None
+    control: bool = False
+    calibrated_variance: float | None = None
 
 
 class Claim(NamedTuple):
@@ -240,8 +244,17 @@ def _bounds(
     if errors:
         return None
     values = [effect.value for effect in effects if effect.value is not None]
+    spread = stdev(values)
+    if cost.calibrated_variance is not None:
+        if not math.isfinite(cost.calibrated_variance) or cost.calibrated_variance <= 0:
+            errors.append("invalid calibrated variance")
+            return None
+        spread = max(spread, math.sqrt(cost.calibrated_variance))
+    if spread == 0:
+        errors.append("zero observed variance without calibrated variance")
+        return None
     try:
-        radius = t_critical(n - 1, family.alpha / family.m) * stdev(values) / math.sqrt(n)
+        radius = t_critical(n - 1, family.alpha / family.m) * spread / math.sqrt(n)
     except ArithmeticError as error:
         errors.append(str(error))
         return None
@@ -261,21 +274,22 @@ def _compare(cost: Cost, data: Evidence, family: Family, claim: Claim | None) ->
     if cost.margin is None or not _approved(cost.margin):
         reasons.append("missing or invalid loss margin")
     elif bounds:
-        # A permissive speed policy cannot authorize a loss of acceptance.
-        margin = 0.0 if cost.kind == "acceptance" else cost.margin
-        if bounds.lower > margin:
+        if bounds.lower > cost.margin:
             regression = "regressed"
             reasons.append("confirmed loss beyond limit")
-        elif bounds.upper <= margin:
+        elif bounds.upper <= cost.margin:
             regression = "clear"
         else:
             reasons.append("loss limit unresolved")
 
     benefit: Benefit = "not claimed"
     if claim:
-        benefit = "inconclusive"
+        benefit = "no meaningful gain" if cost.control else "inconclusive"
         if claim.gain is None or not _approved(claim.gain):
             reasons.append("missing or invalid useful gain")
+        elif cost.control:
+            if bounds and bounds.upper < -claim.gain:
+                reasons.append("calibration warning: apparent gain on unchanged control")
         elif bounds:
             if bounds.upper < -claim.gain:
                 benefit = "improved"
@@ -330,13 +344,15 @@ def judge(
     *,
     coverage_errors: tuple[str, ...],
     gates: Mapping[str, Correctness],
+    required_limits: tuple[str, ...],
     limits: Mapping[str, HardLimit],
 ) -> Decision:
     """Judge one profile without pooling requests or dropping planned comparisons.
 
-    Supply all required numerical and safety gates (empty means unknown), hard ceilings
-    and external coverage gaps. Missing evidence blocks coverage. Raise ValueError for
-    an empty plan, an undeclared primary or an undersized bound family.
+    Supply numerical and safety gates (empty means unknown) and external coverage gaps.
+    Declare required limit names before measuring. Check every supplied limit, even
+    extra ones. Missing evidence blocks coverage. Raise ValueError for an empty plan,
+    an undeclared primary or an undersized bound family.
     """
     if not plan or family.m < 2 * len(plan):
         raise ValueError("plan needs two bounds per cost")
@@ -368,15 +384,23 @@ def judge(
             actions.append(f"review comparison: {name}")
         if len(data.blocks) != cost.blocks or not data.blocks or any(effect.errors for effect in result.effects):
             blocked = True
-    for name, (observed, maximum) in limits.items():
-        if observed is None or not math.isfinite(observed) or not math.isfinite(maximum):
+    for name in dict.fromkeys((*required_limits, *limits)):
+        limit = limits.get(name)
+        if (
+            limit is None
+            or limit.observed is None
+            or not math.isfinite(limit.observed)
+            or not math.isfinite(limit.maximum)
+        ):
             outcomes.add("inconclusive")
             blocked = True
+            if name in required_limits and correctness != "fail":
+                correctness = "unknown"
             reasons.append(f"{name}: unavailable hard limit or observation")
             actions.append(f"supply hard limit evidence: {name}")
-        elif observed > maximum:
+        elif limit.observed > limit.maximum:
             outcomes.add("regressed")
-            reasons.append(f"{name}: {observed} exceeds hard limit {maximum}")
+            reasons.append(f"{name}: {limit.observed} exceeds hard limit {limit.maximum}")
             actions.append(f"investigate hard limit: {name}")
     regression: Regression = "clear"
     if "regressed" in outcomes:

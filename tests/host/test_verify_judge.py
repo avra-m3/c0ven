@@ -73,12 +73,13 @@ def _single(cost: Cost, data: Evidence, claim: Claim | None = None):
         claim,
         coverage_errors=(),
         gates={"numerical": "pass"},
+        required_limits=(),
         limits={},
     )
 
 
-def _pair(a: float, b: float) -> Evidence:
-    return Evidence((Block(a, b, b, a),) * 2, validated=True)
+def _blocks(a: float, *candidates: float) -> Evidence:
+    return Evidence(tuple(Block(a, b, b, a) for b in candidates), validated=True)
 
 
 def test_bounds_count_blocks_not_legs():
@@ -102,7 +103,9 @@ def test_bounds_count_blocks_not_legs():
     [
         (1, Evidence((Block(5, 1, 1, 5),), True), "two blocks"),
         (2, Evidence((Block(5, 1, 1, 5),) * 2, False), "unvalidated"),
-        (3, _pair(5, 1), "expected 3"),
+        (3, _blocks(5, 1, 2), "expected 3"),
+        (2, _blocks(5, 1, 1), "zero observed variance"),
+        (3, _blocks(5, 8, 8, 8), "zero observed variance"),
         (2, Evidence((Block(5, None, 1, 5), Block(5, 1, 1, 5)), True), "b1"),
         (2, Evidence((Block(5, 1, 1, 5),) * 2, True, ("device changed",)), "device changed"),
     ],
@@ -116,30 +119,71 @@ def test_no_bound_without_valid_fixed_sample(count: int, data: Evidence, reason:
     assert not result.success
 
 
+def test_calibration_provides_spread_for_constant_effects():
+    # Two equal losses of 2 points. Calibrated variance 2 gives SE sqrt(2/2)=1.
+    data = _blocks(75, 73, 73)
+    result = _single(Cost("acceptance", 2, 1, calibrated_variance=2), data)
+    bounds = result.findings["cost"].bounds
+    assert bounds is not None
+    assert bounds.upper == pytest.approx(2 + 1 / math.tan(math.pi * 0.025))
+    assert result.regression == "inconclusive"
+    for invalid in (0, -1, math.nan, math.inf):
+        finding = _single(Cost("acceptance", 2, 1, calibrated_variance=invalid), data).findings["cost"]
+        assert finding.bounds is None
+        assert "invalid calibrated variance" in finding.reasons
+
+
 def test_no_implied_margin_or_gain():
-    result = _single(Cost("duration", 2, None), _pair(10, 1), Claim("cost", None))
+    result = _single(Cost("duration", 2, None), _blocks(10, 1, 2), Claim("cost", None))
     assert result.regression == "inconclusive"
     assert result.benefit == "inconclusive"
     assert result.reasons == ("cost: missing or invalid loss margin", "cost: missing or invalid useful gain")
 
 
 def test_control_and_no_claim():
-    cost = Cost("duration", 2, 0)
-    control = _single(cost, _pair(10, 10), Claim("cost", 0))
+    cost = Cost("duration", 2, 0, control=True)
+    control = _single(cost, _blocks(10, 10, 10), Claim("cost", 0))
     assert control.benefit == "no meaningful gain"
-    assert control.regression == "clear"
+    assert control.regression == "inconclusive"
     assert not control.success
-    fix = _single(cost, _pair(10, 10))
+    # For 2 blocks, radius = 12.706 * log(91/90)/2 < .071, gain > .094.
+    noisy = _single(cost, _blocks(100, 90, 91), Claim("cost", 0.01))
+    assert noisy.benefit == "no meaningful gain"
+    assert noisy.regression == "clear"
+    assert noisy.reasons == ("cost: calibration warning: apparent gain on unchanged control",)
+    assert not noisy.success
+    fix = _single(Cost("duration", 2, 0), _blocks(100, 90, 91))
     assert fix.benefit == "not claimed"
     assert fix.success
     assert block_effect("duration", Block(3, 10, 3, 10)).value == 0
 
 
-def test_loss_ceiling_is_inclusive_but_gain_must_exceed_threshold():
-    cost = Cost("duration", 2, math.log(1.01))
-    assert _single(cost, _pair(100, 101)).regression == "clear"
-    assert _single(cost, _pair(100, 102)).regression == "regressed"
-    assert _single(cost, _pair(101, 100), Claim("cost", math.log(1.01))).benefit == "no meaningful gain"
+def test_loss_and_gain_thresholds():
+    # Mean loss 1 point, SD .1. Bounds 1 +/- 4.303 * .1/sqrt(3) lie in (.75, 1.25).
+    data = _blocks(75, 73.9, 74, 74.1)
+    assert _single(Cost("acceptance", 3, 1.25), data).regression == "clear"
+    assert _single(Cost("acceptance", 3, 0.75), data).regression == "regressed"
+    gain = _blocks(75, 75.9, 76, 76.1)
+    assert _single(Cost("acceptance", 3, 0), gain, Claim("cost", 1.25)).benefit == "no meaningful gain"
+
+
+@pytest.mark.parametrize("limits", [{}, {"long TTFT": HardLimit(None, 101)}])
+def test_missing_required_limit(limits: dict[str, HardLimit]):
+    result = judge(
+        {"cost": Cost("duration", 2, 0)},
+        {"cost": _blocks(100, 90, 91)},
+        Family(2),
+        None,
+        coverage_errors=(),
+        gates={"numerical": "pass"},
+        required_limits=("long TTFT",),
+        limits=limits,
+    )
+    assert result.coverage == "blocked"
+    assert result.correctness == "unknown"
+    assert result.regression == "inconclusive"
+    assert result.reasons == ("long TTFT: unavailable hard limit or observation",)
+    assert not result.success
 
 
 def test_hard_failure_with_one_block():
@@ -150,6 +194,7 @@ def test_hard_failure_with_one_block():
         None,
         coverage_errors=(),
         gates={},
+        required_limits=("long TTFT",),
         limits={"long TTFT": HardLimit(102, 100 * 1.01)},
     )
     assert result.findings["long"].bounds is None
@@ -159,14 +204,16 @@ def test_hard_failure_with_one_block():
 
 
 def test_memory_only_win():
-    # Memory halves (log 2 saved > log 1.25), with identical speed.
+    # df=2, t(.0125) < 6.21. Memory saves at least log(1024/516) minus
+    # 6.21 * .008/sqrt(3) > log(1.25). Speed varies by .1%, radius < .004.
     result = judge(
-        {"memory": Cost("memory", 2, 0), "speed": Cost("throughput", 2, 0)},
-        {"memory": _pair(1024, 512), "speed": _pair(90, 90)},
+        {"memory": Cost("memory", 3, 0), "speed": Cost("throughput", 3, math.log(1.01))},
+        {"memory": _blocks(1024, 508, 512, 516), "speed": _blocks(100, 99.9, 100, 100.1)},
         Family(4),
         Claim("memory", math.log(1.25)),
         coverage_errors=(),
         gates={"numerical": "pass"},
+        required_limits=("long TTFT",),
         limits={"long TTFT": HardLimit(101, 100 * 1.01)},
     )
     assert result.success
@@ -174,21 +221,24 @@ def test_memory_only_win():
     assert result.regression == "clear"
 
 
-def test_faster_windows_cannot_buy_acceptance():
-    # Window duration halves but acceptance falls by two points in every block.
+@pytest.mark.parametrize(("margin", "expected"), [(1, "regressed"), (3, "clear")])
+def test_faster_windows_cannot_buy_acceptance(margin: float, expected: str):
+    # df=2, t(.0125) < 6.21. Loss 2 +/- 6.21 * .1/sqrt(3) stays between 1 and 3.
+    # Window log cost is near -log(2), SD < .021, radius < .076.
     result = judge(
-        {"window": Cost("duration", 2, 0), "acceptance": Cost("acceptance", 2, 3)},
-        {"window": _pair(10, 5), "acceptance": _pair(75, 73)},
+        {"window": Cost("duration", 3, 0), "acceptance": Cost("acceptance", 3, margin)},
+        {"window": _blocks(10, 4.9, 5, 5.1), "acceptance": _blocks(75, 72.9, 73, 73.1)},
         Family(4),
         Claim("window", 0.1),
         coverage_errors=(),
         gates={"numerical": "pass"},
+        required_limits=(),
         limits={},
     )
     assert result.benefit == "improved"
-    assert result.regression == "regressed"
-    assert result.findings["acceptance"].regression == "regressed"
-    assert not result.success
+    assert result.regression == expected
+    assert result.findings["acceptance"].regression == expected
+    assert result.success == (expected == "clear")
 
 
 def test_second_dispute_and_missing_case_stay_in_family():
@@ -202,6 +252,7 @@ def test_second_dispute_and_missing_case_stay_in_family():
         Claim("first", 1),
         coverage_errors=(),
         gates={"numerical": "pass"},
+        required_limits=(),
         limits={},
     )
     assert result.coverage == "blocked"
@@ -215,18 +266,20 @@ def test_second_dispute_and_missing_case_stay_in_family():
         assert finding.bounds.upper == pytest.approx(1 + 1 / math.tan(math.pi * 0.05 / 6))
         assert f"review comparison: {name}" in result.actions
     with pytest.raises(ValueError, match="two bounds"):
-        judge(plan, {}, Family(4), None, coverage_errors=(), gates={}, limits={})
+        judge(plan, {}, Family(4), None, coverage_errors=(), gates={}, required_limits=(), limits={})
 
 
 def test_independent_failures():
     invalid = Evidence((), False, ("driver changed",), ("different work",), ("record",), ("output differs",))
     result = judge(
-        {"decode": Cost("throughput", 2, 0), "kernel": Cost("duration", 2, None)},
-        {"decode": _pair(100, 90), "kernel": invalid},
+        # Decode loss > log(100/91), SD < .012, radius < .044.
+        {"decode": Cost("throughput", 3, 0), "kernel": Cost("duration", 2, None)},
+        {"decode": _blocks(100, 89, 90, 91), "kernel": invalid},
         Family(4),
         None,
         coverage_errors=("missing encoder",),
         gates={"numerical": "fail", "server": "unknown"},
+        required_limits=("long TTFT", "capacity"),
         limits={"long TTFT": HardLimit(102, 100 * 1.01), "capacity": HardLimit(None, 2)},
     )
     assert result.coverage == "blocked"
