@@ -23,6 +23,7 @@ def main() -> None:
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--capacity", type=int, required=True, help="smaller Sysman total, bytes")
     parser.add_argument("--mem-floor", type=int, required=True, help="minimum available host GiB")
+    parser.add_argument("--step", choices=("short", "long"), help="replay a target trace instead of load readback")
     args = parser.parse_args()
     if len(list(Path("/dev/dri").glob("renderD*"))) != 2 or os.getenv("ENGINE_UNLOCKED_ARENA") != "1":
         raise RuntimeError("expected two cards and ENGINE_UNLOCKED_ARENA=1")
@@ -50,9 +51,12 @@ def main() -> None:
         flush=True,
     )
     with args.manifest.open("xb") as out:
-        out.write(f"{mp.weights_per_card} {gpu} {mp.arena_bytes} {tiers.bytes_of(tiers.ssd)}\n".encode())
+        if not args.step:
+            out.write(f"{mp.weights_per_card} {gpu} {mp.arena_bytes} {tiers.bytes_of(tiers.ssd)}\n".encode())
         out.write(routing_profile(mp, table))
     cmd = [args.binary, args.model, args.manifest, "--draft", args.reference, str(mp.draft_per_card)]
+    if args.step:
+        cmd = [args.binary, args.model, args.reference, args.manifest.parent, args.step]
     subprocess.run(cmd, check=True)
 
 
