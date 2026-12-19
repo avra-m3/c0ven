@@ -237,3 +237,84 @@ def test_first_loss_follows_execution_order_even_across_shared_setups():
     assert plan.after.processes == 12
     with pytest.raises(ValueError, match="planned order"):
         select(pool, SETUPS, original, frozenset(), train, planned_order=("quick", "quick", "old"))
+
+
+@pytest.mark.parametrize("noisy", [False, True])
+def test_prefer_supported_detection_before_cost(noisy: bool):
+    cheap = replace(SHORT, seconds=10)
+    supported = replace(EDIT, seconds=12)
+    flags = {
+        ("short", "slow", "decode"): Flag("loss", "a"),
+        ("edit", "slow", "decode"): Flag("loss", "b"),
+        ("edit", "same", "decode"): Flag("clear", "c"),
+    }
+    if noisy:
+        flags["short", "same", "decode"] = Flag("inconclusive", "d")
+    train = Evidence((DECODE, CONTROL), frozenset({"repo-a"}), flags)
+    plan = select((cheap, supported), SETUPS, ("edit",), frozenset(), train)
+    assert plan.proposed == (supported,)
+    assert plan.after.first_loss_seconds == 33
+    held = replace(UNSEEN, flags={("edit", "stall", "decode"): Flag("loss", "e")})
+    assert not plan.validate(held).blockers
+    assert plan.validate(replace(held, repositories=frozenset())).blockers == ("missing repository split",)
+
+
+def test_unmeasured_class_does_not_displace_evidenced_case():
+    required = replace(SHORT, required=True)
+    empty = replace(OLD, setup="loaded", seconds=5, protects=frozenset({"other"}))
+    measured = replace(EDIT, seconds=8)
+    train = Evidence(
+        (DECODE, CONTROL),
+        TRAIN.repositories,
+        {key: value for key, value in TRAIN.flags.items() if key[0] != "old" and key[2] == "decode"},
+    )
+    plan = select((required, empty, measured), SETUPS, ("short", "old"), CLASSES, train)
+    assert plan.before.missing_classes == {"edit"}
+    assert plan.proposed == (required, measured)
+    assert not plan.after.missing_classes
+    held = replace(UNSEEN, flags={("short", "stall", "decode"): Flag("loss", "h")})
+    result = plan.validate(held)
+    assert result.after.missing_classes == {"edit"}
+    assert result.retain == plan.original
+    assert not plan.validate(replace(held, flags={("edit", "stall", "decode"): Flag("loss", "i")})).blockers
+
+
+@pytest.mark.parametrize("opposite", [False, True])
+def test_opposing_flag_survives_another_cases_detection(opposite: bool):
+    decode_only = replace(SHORT, protects=frozenset({"decode"}))
+    second = Target("drop", "accept", "loss")
+    direction = "gain" if opposite else "clear"
+    train = Evidence(
+        (DECODE, CONTROL, second, Target("stable", "accept", "clear")),
+        TRAIN.repositories,
+        {
+            ("short", "slow", "decode"): Flag("loss", "a"),
+            ("short", "same", "decode"): Flag("clear", "b"),
+            ("edit", "slow", "decode"): Flag(direction, "c"),
+            ("edit", "same", "decode"): Flag("clear", "d"),
+            ("edit", "drop", "accept"): Flag("loss", "e"),
+            ("edit", "stable", "accept"): Flag("clear", "f"),
+        },
+    )
+    held = Evidence(
+        (*UNSEEN.targets, replace(second, incident="new")),
+        UNSEEN.repositories,
+        {
+            ("short", "stall", "decode"): Flag("loss", "g"),
+            ("edit", "stall", "decode"): Flag(direction, "h"),
+            ("edit", "new", "accept"): Flag("loss", "i"),
+        },
+    )
+    plan = select((decode_only, EDIT), SETUPS, ("short",), frozenset(), train)
+    result = plan.validate(held)
+    assert plan.proposed == (decode_only, EDIT)
+    assert result.after.detected == set(held.targets)
+    assert not result.after.missed
+    if opposite:
+        assert result.blockers == ("selection wrong-direction flags", "held-out wrong-direction flags")
+        assert [c.flag for c in plan.after.wrong_direction] == [Flag("gain", "c")]
+        assert [(c.case, c.flag) for c in result.after.wrong_direction] == [(EDIT, Flag("gain", "h"))]
+        assert result.retain == plan.original
+    else:
+        assert not result.blockers
+        assert not result.after.wrong_direction

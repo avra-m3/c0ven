@@ -228,13 +228,17 @@ first use. Case selection order does not set the clock.
 
 Give each incident a target per metric and the expected direction (`loss`, `gain` or `clear` for a control).
 Use recorded decisions with source references. Leave missing cells out of `Evidence.flags`; the table shows
-them as unknown. A noisy control may be inconclusive. The selector adds detections and routine classes per
-extra second, then removes redundant cases one at a time. This is a greedy estimate, not a minimum-cost proof.
+them as unknown. A noisy control may be inconclusive. Prefer cases with clear training controls for their
+detections and no opposing flags. Within each group, add detections and routine classes per extra second,
+then remove redundant cases one at a time. A class counts only when a case in it detects an effect or clears
+a control in the partition being scored. This is a greedy estimate, not a minimum-cost proof.
 
 Freeze the proposal before testing another change. Call `Selection.validate` on untouched incidents and,
-for routine excerpts, separate repositories. Only held-out rows for selected cases count as held-out detections.
+for routine excerpts, separate repositories. If either partition names repositories, both must name them.
+Only held-out rows for selected cases count as held-out detections.
 Each detecting case needs a clear control for the same metric in either partition. A missed regression,
 unresolved target, false control flag or untested class keeps the original suite. Once inspected, that
-evidence cannot be a fresh holdout again.
+evidence cannot be a fresh holdout again. An opposite direction blocks replacement even if another case
+detects the effect. A case finding no effect does not contradict another case's detection.
 `before` and `after` simulate serial lock time to decision using the same costs. They do not measure savings
 or change the required checks. See [the host examples](../tests/host/test_verify_suite.py).

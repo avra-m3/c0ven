@@ -69,6 +69,20 @@ class Cell:
     flag: Flag | None
     outcome: Outcome
 
+    @property
+    def wrong_direction(self) -> bool:
+        """An opposite sign for an expected effect, distinct from finding no effect."""
+        return self.outcome == "missed" and self.flag is not None and self.flag.direction in ("gain", "loss")
+
+    @property
+    def unchecked_control(self) -> bool:
+        """An applicable control without a conclusive decision."""
+        return (
+            self.target.expected == "clear"
+            and self.target.metric in self.case.protects
+            and self.outcome in ("unknown", "inconclusive")
+        )
+
 
 @dataclass(frozen=True)
 class Evidence:
@@ -120,6 +134,7 @@ class Replay:
     """Simulated serial lock minutes to decision and fresh processes, including repeats. First loss is the
     end of the first completed case that detected one. A missing cost propagates as None.
     Unresolved targets lack a conclusive answer or have an unchecked applicable control.
+    wrong_direction retains each opposing flag even if another case detected the target.
     """
 
     minutes: float | None
@@ -129,7 +144,12 @@ class Replay:
     missed: frozenset[Target]
     unresolved: frozenset[Target]
     false_flags: tuple[Cell, ...]
+    wrong_direction: tuple[Cell, ...]
     missing_classes: frozenset[str]
+
+
+def _tested(cells: tuple[Cell, ...]) -> set[Case]:
+    return {c.case for c in cells if c.outcome in ("detected", "clear")}
 
 
 def _replay(
@@ -143,13 +163,8 @@ def _replay(
     missed = frozenset(c.target for c in selected if c.outcome == "missed") - detected
     unresolved = frozenset(c.target for c in cells) - detected - missed
     unresolved -= {c.target for c in selected if c.outcome in ("clear", "false flag")}
-    unresolved |= {
-        c.target
-        for c in selected
-        if c.target.expected == "clear"
-        and c.target.metric in c.case.protects
-        and c.outcome in ("unknown", "inconclusive")
-    }
+    unresolved |= {c.target for c in selected if c.unchecked_control}
+    tested = _tested(cells)
     loaded: set[str] = set()
     for case in cases:
         if case.setup not in loaded:
@@ -158,7 +173,8 @@ def _replay(
             elapsed = None if elapsed is None or setup.seconds is None else elapsed + setup.seconds
             processes = None if processes is None or setup.processes is None else processes + setup.processes
         elapsed = None if elapsed is None or case.seconds is None else elapsed + case.seconds
-        classes -= case.routine
+        if case in tested:
+            classes -= case.routine
         if first_loss is None and any(
             c.case == case and c.outcome == "detected" and c.target.expected == "loss" for c in selected
         ):
@@ -171,6 +187,7 @@ def _replay(
         missed,
         unresolved,
         tuple(c for c in selected if c.outcome == "false flag"),
+        tuple(c for c in selected if c.wrong_direction),
         classes,
     )
 
@@ -207,7 +224,8 @@ class Selection:
         reasons: list[str] = []
         if not unseen.targets or not any(t.expected == "loss" for t in unseen.targets):
             reasons.append("no held-out regression")
-        if self.classes and (not self.repositories or not unseen.repositories):
+        needs_split = self.classes or self.repositories or unseen.repositories
+        if needs_split and (not self.repositories or not unseen.repositories):
             reasons.append("missing repository split")
         selected = [c for c in (*self.table, *table) if c.case in self.proposed]
         controls = {(c.case.name, c.target.metric) for c in selected if c.outcome == "clear"}
@@ -216,16 +234,12 @@ class Selection:
             reasons.append(f"missing clear control for {name}: {metric}")
         if not controls and not detections:
             reasons.append("no control")
-        for label, replay, cells in (("selection", self.after, self.table), ("held-out", after, table)):
-            if replay.missed or replay.unresolved or replay.false_flags or replay.missing_classes:
+        for label, replay in (("selection", self.after), ("held-out", after)):
+            if replay.missed or replay.unresolved or replay.false_flags:
                 reasons.append(f"{label} gaps or false flags")
-            tested = {
-                k
-                for c in cells
-                if c.case in self.proposed and c.outcome in ("detected", "clear")
-                for k in c.case.routine
-            }
-            if self.classes - tested:
+            if replay.wrong_direction:
+                reasons.append(f"{label} wrong-direction flags")
+            if replay.missing_classes:
                 reasons.append(f"{label} routine classes lack evidence")
         return Validation(table, before, after, tuple(reasons), self.original if reasons else self.proposed)
 
@@ -254,7 +268,7 @@ def select(
     required routine classes and training evidence. Both suites must include all mandatory cases.
     planned_order lists all pool names in intended run order; skip unselected cases. By default
     keep original order and append new names alphabetically. Pool order only breaks selection ties.
-    Raise ValueError for inconsistent inputs. Unknown costs and false controls exclude optional cases.
+    Raise ValueError for inconsistent inputs. Unknown added time and false controls exclude optional cases.
     """
     index = {case.name: case for case in cases}
     required = [case for case in cases if case.required]
@@ -275,25 +289,29 @@ def select(
     table = training.table(cases)
     hits = {case: {c.target for c in table if c.case == case and c.outcome == "detected"} for case in cases}
     excluded = {c.case for c in table if c.outcome == "false flag"}
+    tested = _tested(table)
+    routine_classes = {case: case.routine & classes if case in tested else frozenset[str]() for case in cases}
+    controls = {(c.case, c.target.metric) for c in table if c.outcome == "clear"}
+    unsupported = {c.case for c in table if c.outcome == "detected" and (c.case, c.target.metric) not in controls}
+    blocked = {c.case for c in table if c.unchecked_control or c.wrong_direction}
 
     def coverage(group: list[Case]) -> tuple[set[Target], set[str]]:
-        return {t for c in group for t in hits[c]}, {k for c in group for k in c.routine if k in classes}
+        return {t for c in group for t in hits[c]}, {k for c in group for k in routine_classes[c]}
 
     chosen = required.copy()
     while True:
         covered, routine = coverage(chosen)
-        scores: dict[Case, tuple[float, float]] = {}
+        scores: dict[Case, tuple[bool, bool, float, float]] = {}
         for case in cases:
             if case in chosen or case in excluded or case.seconds is None:
                 continue
             setup = 0 if any(c.setup == case.setup for c in chosen) else setups[case.setup].seconds
             # Multiple incidents of the same kind count once per step. Pruning still checks every incident.
-            added = len({(t.metric, t.expected) for t in hits[case] - covered}) + len(
-                (case.routine & classes) - routine
-            )
+            added = len({(t.metric, t.expected) for t in hits[case] - covered}) + len(routine_classes[case] - routine)
             if added and setup is not None:
                 cost = case.seconds + setup
-                scores[case] = added / cost, -cost
+                # Keep unique evidence visible even when no supported alternative exists.
+                scores[case] = case not in blocked, case not in unsupported, added / cost, -cost
         if not scores:
             break
         chosen.append(max(scores, key=scores.__getitem__))
