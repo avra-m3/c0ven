@@ -416,6 +416,10 @@ token and decode rate), for the change's record. The host tests check the verdic
 [`python -m tools.check_report`](../tools/check_report.py) reads saved check directories and reports slowdowns,
 failures and missing tests. It never starts a server, runs tests or decides whether to merge a change.
 
+Request rows and stored baselines marked `decode_policy: "complete"` require a rate for every request in
+the scenario. If a leg lacks a rate, the report keeps the measured values but leaves the arm's decode median
+and the comparison blank. Unmarked archives reproduce the mean of the available nonzero rates.
+
 ```bash
 python -m tools.check_report check-one --also check-two --inventory tests.json --out report
 python -m tools.check_report check-one --format pr --head abc1234
