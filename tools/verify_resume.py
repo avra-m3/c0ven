@@ -11,9 +11,9 @@ from datetime import datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import Any, Literal
 
-from tools import check
+from tools import check, verify_budget
 from tools.verify_budget import Case, Profile, groups
 
 
@@ -159,6 +159,9 @@ class Boundary:
         _require(type(self.pages) is int and 0 <= self.pages <= plan.swap_limit, "invalid cumulative swap")
 
 
+_ORIGIN = Boundary(True, 0, 0)
+
+
 def _unique(items: list[tuple[str, Any]]) -> check.Rec:
     result = dict(items)
     _require(len(result) == len(items), "duplicate JSON key")
@@ -219,7 +222,7 @@ def _topology(cards: object, profile: Profile) -> None:
 
 
 class CandidateFailure(RuntimeError):
-    """A complete comparison hit a hard A/B stop. Report the saved failure; do not retry it."""
+    """A comparison hit a hard stop. Report the saved failure; do not retry it."""
 
 
 def _evidence(
@@ -337,11 +340,19 @@ def _directory(root: Path, plan: Comparison, block: int, attempt: int) -> Path:
 
 
 def _receipt(
-    directory: Path, plan: Comparison, block: int, attempt: int, end: Boundary, *, sync: bool = False
+    directory: Path,
+    plan: Comparison,
+    block: int,
+    attempt: int,
+    end: Boundary,
+    *,
+    sync: bool = False,
+    start: Boundary,
 ) -> tuple[bytes, list[str]]:
     end.check(plan)
+    spent = Boundary(True, end.elapsed - start.elapsed, end.pages - start.pages)
     try:
-        artifacts, runs = _evidence(directory, plan, block, attempt, end, sync=sync)
+        artifacts, runs = _evidence(directory, plan, block, attempt, spent, sync=sync)
     except (KeyError, TypeError, OverflowError, RecursionError, ValueError) as exc:
         raise ValueError(f"invalid block evidence: {exc}") from exc
     a, b = (runs[0], runs[3]), runs[1:3]
@@ -359,28 +370,41 @@ def _receipt(
     return _encode(dict(fields, sha256=_digest(_encode(fields)))), failures
 
 
-def complete(root: Path, plan: Comparison, block: int, attempt: int, end: Boundary) -> None:
+def complete(
+    root: Path, plan: Comparison, block: int, attempt: int, end: Boundary, *, start: Boundary = _ORIGIN
+) -> None:
     """Seal closed events.jsonl and logs in block-{block}-attempt-{attempt} after successful guard checks.
 
     Block is one-based; the attempt is the event attempt ID. The caller holds exclusive access and
-    supplies the verified plan and cumulative end boundary. Slower scenarios stay in the receipt.
+    supplies the verified plan and cumulative boundaries (start defaults to run origin).
     Hard A/B stops raise CandidateFailure after publication. Invalid evidence raises ValueError;
     I/O errors propagate, including FileExistsError on a second publication.
     """
     directory = _directory(root, plan, block, attempt)
-    data, failures = _receipt(directory, plan, block, attempt, end, sync=True)
+    start.check(plan)
+    data, failures = _receipt(directory, plan, block, attempt, end, sync=True, start=start)
     _sync_directory(root)
     _publish(directory / "receipt.json", data)
     if failures:
         raise CandidateFailure("; ".join(failures))
 
 
-def recover(root: Path, plan: Comparison, block: int, attempt: int, current: Boundary) -> tuple[Case, ...]:
+def recover(
+    root: Path,
+    plan: Comparison,
+    block: int,
+    attempt: int,
+    current: Boundary,
+    *,
+    start: Boundary = _ORIGIN,
+    exact: bool = False,
+) -> tuple[Case, ...]:
     """Return the whole verified group for budget.plan's completed set, or () without a receipt.
 
     Supply the reverified plan and current cumulative guard state under a new reservation. As in
     complete, use one-based blocks. A saved hard stop raises CandidateFailure again. Invalid receipts
-    or drift raise ValueError; I/O errors propagate.
+    or drift raise ValueError; I/O errors propagate. Supply cumulative start to bound this attempt's
+    costs (default run origin). Set exact when current is the recorded end of this attempt.
     """
     current.check(plan)
     directory = _directory(root, plan, block, attempt)
@@ -392,9 +416,168 @@ def recover(root: Path, plan: Comparison, block: int, attempt: int, current: Bou
         end = Boundary(**_object(data)["end"])
     except (KeyError, TypeError, OverflowError, RecursionError, ValueError) as exc:
         raise ValueError("invalid receipt") from exc
-    expected, failures = _receipt(directory, plan, block, attempt, end)
+    start.check(plan)
+    _require(not exact or current == end, "different attempt end")
+    expected, failures = _receipt(directory, plan, block, attempt, end, start=start)
     _require(data == expected, "receipt mismatch")
-    _require(current.elapsed >= end.elapsed and current.pages >= end.pages, "guard totals reset")
+    _advance(end, current, plan)
     if failures:
         raise CandidateFailure("; ".join(failures))
     return groups(plan.cases)[block - 1]
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """One-based block and run-wide attempt number, private output directory and cumulative start."""
+
+    block: int
+    number: int
+    directory: Path
+    start: Boundary
+
+
+@dataclass(frozen=True)
+class Progress:
+    """Verified groups, attempt count, last cumulative boundary and any attempt awaiting reconciliation."""
+
+    completed: frozenset[tuple[Case, ...]]
+    count: int
+    last: Boundary
+    pending: Attempt | None
+
+
+def _advance(previous: Boundary, current: Boundary, plan: Comparison) -> None:
+    current.check(plan)
+    _require(current.elapsed >= previous.elapsed and current.pages >= previous.pages, "guard totals reset")
+
+
+def _record(attempt: Attempt, plan: Comparison, **fields: object) -> bytes:
+    data = dict(
+        version=1,
+        plan_id=plan.plan_id,
+        block=attempt.block,
+        attempt=attempt.number,
+        start=asdict(attempt.start),
+        **fields,
+    )
+    return _encode(dict(data, sha256=_digest(_encode(data))))
+
+
+def _outcome(kind: str, reason: str, end: Boundary, attempt: Attempt, plan: Comparison) -> None:
+    if kind == "candidate":
+        raise CandidateFailure(reason)
+    if kind == "guard":
+        raise ValueError(f"guard stop: {reason}")
+    _require(kind in ("interrupted", "complete"), "unknown attempt outcome")
+    _advance(attempt.start, end, plan)
+
+
+def progress(root: Path, plan: Comparison) -> Progress:
+    """Replay a frozen run under exclusive access. Recheck the live host before using recovered work.
+
+    A pending attempt needs trusted final accounting and an explicit outcome, even after a crash.
+    CandidateFailure or ValueError stops the run on hard failure, drift or invalid state. I/O errors propagate.
+    """
+    _require(_raw(root / "plan.json") == _plan(plan), "comparison changed")
+    directories: list[tuple[int, int, Path]] = []
+    for path in root.iterdir():
+        if path.name.startswith("block-"):
+            match = re.fullmatch(r"block-([1-9]\d*)-attempt-([1-9]\d*)", path.name)
+            if not match:
+                raise ValueError("unexpected attempt directory")
+            directories.append((int(match[2]), int(match[1]), path))
+    completed: set[tuple[Case, ...]] = set()
+    ordered = groups(plan.cases)
+    last = _ORIGIN
+    for index, (number, block, path) in enumerate(sorted(directories), 1):
+        _require(index == number and path == _directory(root, plan, block, number), "invalid attempt sequence")
+        _require(plan.served[block - 1] is not None and ordered[block - 1] not in completed, "unexpected block")
+        raw = _raw(path / "start.json")
+        try:
+            start = Boundary(**_object(raw)["start"])
+            attempt = Attempt(block, number, path, start)
+            _require(raw == _record(attempt, plan), "invalid attempt start")
+            _advance(last, start, plan)
+            outcome = path / "outcome.json"
+            if not outcome.exists(follow_symlinks=False):
+                _require(
+                    index == len(directories) and not (path / "receipt.json").exists(follow_symlinks=False),
+                    "missing attempt outcome",
+                )
+                return Progress(frozenset(completed), index, start, attempt)
+            raw = _raw(outcome)
+            row = _object(raw)
+            last = Boundary(**row["end"])
+            kind, reason = row["kind"], row["reason"]
+            _require(raw == _record(attempt, plan, kind=kind, reason=reason, end=asdict(last)), "invalid outcome")
+        except (KeyError, TypeError, OverflowError, RecursionError) as exc:
+            raise ValueError("invalid attempt state") from exc
+        _outcome(kind, reason, last, attempt, plan)
+        if kind == "complete":
+            cases = recover(root, plan, block, number, last, start=start, exact=True)
+            _require(bool(cases), "missing completion receipt")
+            completed.add(cases)
+        else:
+            _require(not (path / "receipt.json").exists(follow_symlinks=False), "unexpected receipt")
+    return Progress(frozenset(completed), len(directories), last, None)
+
+
+def begin(
+    root: Path,
+    plan: Comparison,
+    block: int,
+    current: Boundary,
+    history: verify_budget.History | None,
+    *,
+    built: frozenset[verify_budget.Arm] = frozenset(),
+) -> Attempt:
+    """Under exclusive access admit a one-based served block using live cumulative totals, local costs
+    and verified builds. Return a fresh directory and event identity. Raises as progress, plus ValueError
+    for pending, completed or deferred work. Keep exclusive access through finish.
+    """
+    state = progress(root, plan)
+    _require(state.pending is None, "unresolved attempt")
+    _advance(state.last, current, plan)
+    number = state.count + 1
+    path = _directory(root, plan, block, number)
+    cases = groups(plan.cases)[block - 1]
+    _require(plan.served[block - 1] is not None and cases not in state.completed, "unexpected block")
+    budget = verify_budget.plan(
+        plan.cases,
+        plan.profile,
+        history,
+        target=plan.target,
+        cap=plan.cap,
+        elapsed=current.elapsed,
+        built=built,
+        completed=state.completed,
+    )
+    _require(cases[0] not in budget.uncovered, "deferred block")
+    attempt = Attempt(block, number, path, current)
+    path.mkdir()
+    _sync_directory(root)
+    _publish(path / "start.json", _record(attempt, plan))
+    return attempt
+
+
+def finish(
+    root: Path,
+    plan: Comparison,
+    attempt: Attempt,
+    end: Boundary,
+    kind: Literal["complete", "interrupted", "candidate", "guard"],
+    *,
+    reason: str = "",
+) -> None:
+    """Close the pending attempt once under exclusive access with trusted cumulative final totals.
+
+    Record a diagnostic reason for early stops. Only a confirmed benign interruption permits retry.
+    Hard stops persist before raising CandidateFailure or ValueError. Complete requires closed evidence;
+    invalid evidence or accounting blocks recovery. I/O errors propagate.
+    """
+    path = _directory(root, plan, attempt.block, attempt.number)
+    _require(path == attempt.directory and _raw(path / "start.json") == _record(attempt, plan), "foreign attempt")
+    _publish(path / "outcome.json", _record(attempt, plan, kind=kind, reason=reason, end=asdict(end)))
+    _outcome(kind, reason, end, attempt, plan)
+    if kind == "complete":
+        complete(root, plan, attempt.block, attempt.number, end, start=attempt.start)
