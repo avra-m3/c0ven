@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "models/nemochonk/gdp.h"
 
@@ -32,6 +33,8 @@ class Mixers {
   size_t checkpoint_bytes() const;
   void save(uint32_t slot, void *dst);
   void load(uint32_t slot, const void *src);
+  // Publish the last retained GDP snapshot of each validated run on both cards.
+  void commit_runs(const CommitPlan &plan);
 
   struct StateHash {
     uint64_t gdp, pages;
@@ -39,7 +42,8 @@ class Mixers {
   };
   // Read GDP, the device page IDs and whole K/V/index pages covering tokens.
   // Serialize with all state changes. Invalid mappings and device errors throw.
-  StateHash state_hash(uint32_t slot, uint32_t tokens);
+  // With valid, collect only live target cells in card/layer/plane order.
+  StateHash state_hash(uint32_t slot, uint32_t tokens, std::vector<uint8_t> *valid = nullptr);
 
   // Single-card replay diagnostics. Borrow this layer's device buffers until destruction.
   GDP::Cache gdp_cache(uint32_t schedule_index, uint32_t slot = 0);
@@ -56,7 +60,7 @@ class Mixers {
   // Both device BF16 buffers have 3072 columns and capacity rounded up to eight rows.
   void run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized,
            uint16_t *output, const GdpCapture *capture = nullptr, uint32_t slot = 0);
-  // For split decode, batch names n distinct slots and their positions. Capture stride is the
+  // Split decode takes distinct slots or, for a window, one consecutive run per slot. Capture stride is the
   // longest prefix. All mixers on chain share that plan and borrow buffers until wait().
   void run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized0,
                 const uint16_t *normalized1, uint16_t *output0, uint16_t *output1, uint32_t slot = 0,

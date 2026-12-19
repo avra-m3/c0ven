@@ -31,7 +31,7 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   list.launch(kernel("gdn_conv_bf16"),
               {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
                cache.history, s.u, q, cache.step, cache.slot_bytes}, c / key, rows, 1, key);
-  list.launch(kernel("gdn_save_bf16"), {s.projected, rows, cache.history, cache.step, cache.slot_bytes},
+  list.launch(kernel("gdn_save_bf16"), {s.projected, rows, cache.history, cache.step, cache.slot_bytes, cache.window_history},
               c / 128, prompt ? 1 : rows, 1, 128);
   list.launch(kernel("gdn_gates_bf16"), {s.a, s.b, weight("decay.A_log"), weight("decay.dt_bias"), s.gb, h},
               1, rows, 1, 32);
@@ -39,7 +39,7 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     list.launch(kernel("p_gdn_recur"), {s.u, c, s.gb, cache.state, uint64_t(v * key), h, h, prompt, s.raw},
                 v / 16, 1, 1, 64);
   } else {
-    list.launch(kernel("gdn_decode"), {s.u, s.gb, cache.state, s.raw, cache.step, cache.slot_bytes},
+    list.launch(kernel("gdn_decode"), {s.u, s.gb, cache.state, s.raw, cache.step, cache.slot_bytes, cache.window_state},
                 h, rows, 1, value * 4);
   }
   auto *norm = weight("o_norm.weight") + card * v * sizeof(uint16_t);

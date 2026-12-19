@@ -83,7 +83,7 @@ struct Allocation {
 struct Card {
   GDP gdp;
   MQA mqa;
-  Allocation recurrent, attention, workspace, table, exchange;
+  Allocation recurrent, snapshots, attention, workspace, table, exchange;
   // Admission can reset a free slot while the engine thread computes another.
   ze::List list, admission;
   struct Layer {
@@ -110,6 +110,7 @@ struct Card {
       : gdp{lib, weights, id},
         mqa{lib, weights, id},
         recurrent{rt, rt.alloc_device(id, slots * (checkpoint / rt.ncards()))},
+        snapshots{rt, weights.draft_experts.empty() ? nullptr : rt.alloc_device(id, STEP_MAX_ROWS * (checkpoint / 2))},
         attention{rt, rt.alloc_device(id, (mqa_layers + !weights.draft_experts.empty()) * layer_words * sizeof(uint16_t))},
         workspace{rt, rt.alloc_device(id, rt.ncards() == 2 ? scratch_bytes<2>(context) : scratch_bytes<1>(context))},
         table{rt, rt.alloc_device(id, sizeof(uint32_t) * npp * slots)},
@@ -198,7 +199,7 @@ Mixers::~Mixers() = default;
 
 size_t Mixers::checkpoint_bytes() const { return checkpoint; }
 
-Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens) {
+Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens, std::vector<uint8_t> *valid) {
   auto &m = *impl_;
   const uint32_t count = (tokens + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
   if (tokens > m.context || count > m.mapped.at(slot)) throw std::runtime_error("unmapped Nano audit prefix");
@@ -218,6 +219,7 @@ Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens) {
   };
   constexpr uint64_t seed = 14695981039346656037ull;
   StateHash result{seed, seed, 0};
+  if (valid) valid->clear();
   save(slot, buffer);
   fold(result.gdp, checkpoint_bytes());
   if (!count) return result;
@@ -239,16 +241,18 @@ Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens) {
     auto flush = [&] {
       if (!used) return;
       list.synchronize();
+      if (valid) valid->insert(valid->end(), buffer, buffer + used);
       fold(result.pages, used);
       result.page_bytes += used;
       used = 0;
     };
-    auto plane = [&](const uint16_t *base, size_t width, const std::vector<uint32_t> &ids) {
+    auto plane = [&](const uint16_t *base, size_t width, const std::vector<uint32_t> &ids, bool tail) {
       const size_t stride = KV_PAGE_CELLS * width * sizeof(uint16_t);
       for (size_t i = 0; i < ids.size();) {
         size_t end = i + 1;
         while (end < ids.size() && ids[end] == ids[end - 1] + 1 && (end - i + 1) * stride <= checkpoint) ++end;
-        const size_t bytes = (end - i) * stride;
+        size_t bytes = (end - i) * stride;
+        if (valid && tail && end == ids.size()) bytes -= (count * KV_PAGE_CELLS - tokens) * width * sizeof(uint16_t);
         if (used + bytes > checkpoint) flush();
         list.copy(buffer + used, reinterpret_cast<const char *>(base) + ids[i] * stride, bytes);
         used += bytes;
@@ -257,9 +261,10 @@ Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens) {
     };
     for (const auto &layer : card->layers) {
       if (!layer.index) continue;
-      plane(layer.kv.key, MQA::D, pages);
-      plane(layer.kv.value, MQA::D, pages);
-      plane(layer.index, index_dim, owned);
+      if (valid && &layer == &card->layers[draft_layer]) continue;
+      plane(layer.kv.key, MQA::D, pages, true);
+      plane(layer.kv.value, MQA::D, pages, true);
+      plane(layer.index, index_dim, owned, pages.back() % rt.ncards() == list.card());
     }
     flush();
   }
@@ -320,6 +325,18 @@ void Mixers::save(uint32_t slot, void *dst) {
 void Mixers::load(uint32_t slot, const void *src) {
   if (!src) throw std::invalid_argument("missing Nano checkpoint source");
   impl_->transfer(slot, nullptr, src);
+}
+
+void Mixers::commit_runs(const CommitPlan &plan) {
+  // Row-major checkpoints keep all layers of the chosen prefix in one device copy.
+  for (auto &card : impl_->cards) {
+    auto *rows = static_cast<Recurrent<2> *>(card->snapshots.ptr);
+    for (uint32_t i = 0; i < plan.nruns; ++i) {
+      const auto &r = plan.runs[i];
+      card->list.copy(card->state<2>(r.slot), rows + (r.row0 + r.n - 1) * gdp_layers, checkpoint / 2);
+    }
+  }
+  for (auto &card : impl_->cards) card->list.synchronize();
 }
 
 void Mixers::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) {
@@ -393,6 +410,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
     throw std::invalid_argument("invalid Nano mixer run");
   if (batch) {
     if (prompt || n > STEP_MAX_ROWS || batch->nrows != n) throw std::invalid_argument("invalid Nano decode batch");
+    if (batch->window && !cards.front()->snapshots.ptr) throw std::invalid_argument("missing Nano window storage");
     for (uint32_t r = 0; r < n; ++r) {
       const auto &row = batch->rows[r];
       if (row.pos >= context || row.pos >= mapped.at(row.slot) * KV_PAGE_CELLS)
@@ -448,9 +466,14 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
       if (!layer.index) {
         auto *s = static_cast<GdpTile<count> *>(card.workspace.ptr);
         auto *cache = card.state<count>(batch ? 0 : slot) + layer.gdp;
+        GDP::Cache target{cache->history, cache->state, multi, checkpoint / count};
+        if (batch && batch->window) {
+          auto *row = static_cast<Recurrent<count> *>(card.snapshots.ptr) + layer.gdp;
+          target.window_history = row->history;
+          target.window_state = row->state;
+        }
         card.gdp.record(list, schedule_index, rows, plan->counts, pp, input,
-                        {cache->history, cache->state, multi, checkpoint / count},
-                        s->scratch(), dest);
+                        target, s->scratch(), dest);
         partial = s->channels;
         if (diagnostics) {
           list.copy(diagnostics->projected + size_t(r) * GDP::C, s->projected, rows * GDP::C * sizeof(uint16_t));
