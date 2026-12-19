@@ -150,20 +150,19 @@ def _replay(
         and c.target.metric in c.case.protects
         and c.outcome in ("unknown", "inconclusive")
     }
-    # Keep the first occurrence of each batch and the order within it.
-    for key in dict.fromkeys(case.setup for case in cases):
-        setup = setups[key]
-        elapsed = None if elapsed is None or setup.seconds is None else elapsed + setup.seconds
-        processes = None if processes is None or setup.processes is None else processes + setup.processes
-        for case in cases:
-            if case.setup != key:
-                continue
-            elapsed = None if elapsed is None or case.seconds is None else elapsed + case.seconds
-            classes -= case.routine
-            if first_loss is None and any(
-                c.case == case and c.outcome == "detected" and c.target.expected == "loss" for c in selected
-            ):
-                first_loss = elapsed
+    loaded: set[str] = set()
+    for case in cases:
+        if case.setup not in loaded:
+            loaded.add(case.setup)
+            setup = setups[case.setup]
+            elapsed = None if elapsed is None or setup.seconds is None else elapsed + setup.seconds
+            processes = None if processes is None or setup.processes is None else processes + setup.processes
+        elapsed = None if elapsed is None or case.seconds is None else elapsed + case.seconds
+        classes -= case.routine
+        if first_loss is None and any(
+            c.case == case and c.outcome == "detected" and c.target.expected == "loss" for c in selected
+        ):
+            first_loss = elapsed
     return Replay(
         None if elapsed is None else elapsed / 60,
         processes,
@@ -210,7 +209,12 @@ class Selection:
             reasons.append("no held-out regression")
         if self.classes and (not self.repositories or not unseen.repositories):
             reasons.append("missing repository split")
-        if not any(c.target.expected == "clear" for c in (*self.table, *table)):
+        selected = [c for c in (*self.table, *table) if c.case in self.proposed]
+        controls = {(c.case.name, c.target.metric) for c in selected if c.outcome == "clear"}
+        detections = {(c.case.name, c.target.metric) for c in selected if c.outcome == "detected"}
+        for name, metric in sorted(detections - controls):
+            reasons.append(f"missing clear control for {name}: {metric}")
+        if not controls and not detections:
             reasons.append("no control")
         for label, replay, cells in (("selection", self.after, self.table), ("held-out", after, table)):
             if replay.missed or replay.unresolved or replay.false_flags or replay.missing_classes:
@@ -243,9 +247,13 @@ def select(
     original: tuple[str, ...],
     classes: frozenset[str],
     training: Evidence,
+    *,
+    planned_order: tuple[str, ...] | None = None,
 ) -> Selection:
-    """Freeze a proposal for one profile from ordered templates, batch costs, old case names,
+    """Freeze a proposal for one profile from templates, batch costs, old execution order,
     required routine classes and training evidence. Both suites must include all mandatory cases.
+    planned_order lists all pool names in intended run order; skip unselected cases. By default
+    keep original order and append new names alphabetically. Pool order only breaks selection ties.
     Raise ValueError for inconsistent inputs. Unknown costs and false controls exclude optional cases.
     """
     index = {case.name: case for case in cases}
@@ -260,6 +268,10 @@ def select(
     ):
         raise ValueError("invalid original suite")
     baseline = tuple(index[name] for name in original)
+    if planned_order is None:
+        planned_order = (*original, *sorted(index.keys() - set(original)))
+    if len(planned_order) != len(index) or set(planned_order) != index.keys():
+        raise ValueError("planned order must list each case once")
     table = training.table(cases)
     hits = {case: {c.target for c in table if c.case == case and c.outcome == "detected"} for case in cases}
     excluded = {c.case for c in table if c.outcome == "false flag"}
@@ -290,7 +302,7 @@ def select(
         smaller = [c for c in chosen if c != case]
         if not case.required and coverage(smaller) == coverage(chosen):
             chosen = smaller
-    proposed = tuple(chosen)
+    proposed = tuple(index[name] for name in planned_order if index[name] in chosen)
     return Selection(
         cases,
         baseline,

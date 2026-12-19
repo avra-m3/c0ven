@@ -221,13 +221,20 @@ boundary and scope-specific test `required`. Give each batch of compatible cases
 and fresh processes once. Use measured totals across both arms and all repeats, excluding setup from case time.
 Use separate keys for different process lifetimes. Leave unavailable costs `None`.
 
+List the original cases in execution order. For a different schedule, pass `planned_order` with every pool
+name once. The proposal skips unselected cases. The default keeps the original order and appends new cases
+alphabetically. First loss is the end of the first detecting case in that order, with each setup charged on
+first use. Case selection order does not set the clock.
+
 Give each incident a target per metric and the expected direction (`loss`, `gain` or `clear` for a control).
 Use recorded decisions with source references. Leave missing cells out of `Evidence.flags`; the table shows
 them as unknown. A noisy control may be inconclusive. The selector adds detections and routine classes per
 extra second, then removes redundant cases one at a time. This is a greedy estimate, not a minimum-cost proof.
 
 Freeze the proposal before testing another change. Call `Selection.validate` on untouched incidents and,
-for routine excerpts, separate repositories. A missed regression, unresolved target, false control flag or
-untested class keeps the original suite. Once inspected, that evidence cannot be a fresh holdout again.
+for routine excerpts, separate repositories. Only held-out rows for selected cases count as held-out detections.
+Each detecting case needs a clear control for the same metric in either partition. A missed regression,
+unresolved target, false control flag or untested class keeps the original suite. Once inspected, that
+evidence cannot be a fresh holdout again.
 `before` and `after` simulate serial lock time to decision using the same costs. They do not measure savings
 or change the required checks. See [the host examples](../tests/host/test_verify_suite.py).

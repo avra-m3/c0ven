@@ -59,7 +59,11 @@ def test_unseen_miss_retains_original_without_refitting():
     failed = plan.validate(UNSEEN)
     assert failed.before.detected == failed.after.missed == set(UNSEEN.targets)
     assert failed.retain == (BOUNDARY, OLD)
-    assert failed.blockers == ("held-out gaps or false flags", "held-out routine classes lack evidence")
+    assert failed.blockers == (
+        "missing clear control for edit: accept",
+        "held-out gaps or false flags",
+        "held-out routine classes lack evidence",
+    )
     assert plan.proposed == (BOUNDARY, EDIT)
     assert plan.validate(replace(UNSEEN, flags={})).after.unresolved == set(UNSEEN.targets)
     with pytest.raises(ValueError, match="overlaps"):
@@ -73,10 +77,21 @@ def test_validated_on_disjoint_evidence():
     other = Evidence(
         (Target("drop", "accept", "loss"),), frozenset({"repo-c"}), {("edit", "drop", "accept"): Flag("loss", "k")}
     )
-    result = plan.validate(other)
+    unsupported = plan.validate(other)
+    assert unsupported.blockers == ("missing clear control for edit: accept",)
+    assert unsupported.retain == plan.original
+    control = Target("stable", "accept", "clear")
+    result = plan.validate(
+        replace(
+            other,
+            targets=(*other.targets, control),
+            flags={**other.flags, ("edit", "stable", "accept"): Flag("clear", "l")},
+        )
+    )
     assert not result.blockers
     assert result.retain == (BOUNDARY, EDIT)
-    assert result.before.unresolved == result.after.detected == set(other.targets)
+    assert result.before.unresolved == {*other.targets, control}
+    assert result.after.detected == set(other.targets)
 
 
 def test_untested_routine_case_cannot_borrow_boundary_detection():
@@ -87,7 +102,11 @@ def test_untested_routine_case_cannot_borrow_boundary_detection():
         {("limit", "overflow", "capacity"): Flag("loss", "k")},
     )
     result = plan.validate(other)
-    assert result.blockers == ("held-out routine classes lack evidence",)
+    assert result.blockers == (
+        "missing clear control for edit: accept",
+        "missing clear control for limit: capacity",
+        "held-out routine classes lack evidence",
+    )
     assert result.retain == plan.original
 
 
@@ -137,3 +156,84 @@ def test_reject_ambiguous_or_out_of_scope_inputs():
         select(pool, SETUPS, ("limit",), CLASSES, replace(TRAIN, targets=(DECODE,)))
     with pytest.raises(ValueError, match="case time"):
         replace(EDIT, seconds=float("nan"))
+
+
+def test_required_case_needs_its_own_unseen_detection():
+    limit = replace(BOUNDARY, protects=frozenset({"decode", "capacity"}))
+    train = Evidence(
+        (DECODE, CONTROL),
+        frozenset(),
+        {
+            ("limit", "slow", "decode"): Flag("loss", "a"),
+            ("limit", "same", "decode"): Flag("clear", "b"),
+        },
+    )
+    plan = select((limit, SHORT), SETUPS, ("limit", "short"), frozenset(), train)
+    assert plan.proposed == (limit,)
+    assert plan.after.detected == {DECODE}
+    loss = Target("fresh", "decode", "loss")
+    held = Evidence((loss,), frozenset(), {("short", "fresh", "decode"): Flag("loss", "c")})
+    result = plan.validate(held)
+    assert result.before.detected == result.after.unresolved == {loss}
+    assert not result.after.detected
+    assert result.retain == plan.original
+    confirmed = plan.validate(replace(held, flags={("limit", "fresh", "decode"): Flag("loss", "d")}))
+    assert confirmed.after.detected == {loss}
+    assert not confirmed.blockers
+
+
+def test_dropped_control_and_unprotected_loss_stay_visible():
+    train = Evidence(
+        (DECODE, CONTROL),
+        frozenset(),
+        {
+            ("short", "slow", "decode"): Flag("loss", "a"),
+            ("edit", "same", "decode"): Flag("clear", "b"),
+        },
+    )
+    plan = select((SHORT, EDIT), SETUPS, ("short", "edit"), frozenset(), train)
+    assert plan.proposed == (SHORT,)
+    assert plan.after.unresolved == {CONTROL}
+    unseen = Evidence((Target("new", "decode", "loss"),), frozenset(), {("short", "new", "decode"): Flag("loss", "c")})
+    result = plan.validate(unseen)
+    assert "selection gaps or false flags" in result.blockers
+    assert result.retain == plan.original
+    rare = Target("overflow", "capacity", "loss")
+    missing = replace(
+        train, targets=(*train.targets, rare), flags={**train.flags, ("short", "same", "decode"): Flag("clear", "d")}
+    )
+    plan = select((SHORT, EDIT), SETUPS, ("short", "edit"), frozenset(), missing)
+    assert plan.after.unresolved == {rare}
+    assert plan.validate(unseen).retain == plan.original
+
+
+def test_columns_are_unique_per_incident_and_metric():
+    other = Target("slow", "accept", "clear")
+    train = Evidence(
+        (DECODE, other),
+        frozenset(),
+        {
+            ("short", "slow", "decode"): Flag("loss", "a"),
+            ("short", "slow", "accept"): Flag("clear", "a"),
+        },
+    )
+    assert [c.outcome for c in train.table((SHORT,))] == ["detected", "clear"]
+    with pytest.raises(ValueError, match="duplicate target"):
+        replace(train, targets=(DECODE, replace(DECODE, expected="clear"))).table((SHORT,))
+
+
+def test_first_loss_follows_execution_order_even_across_shared_setups():
+    long = replace(SHORT, name="long", seconds=640, required=True)
+    quick = replace(SHORT, name="quick", seconds=300, required=True)
+    cold = replace(OLD, required=True)
+    train = Evidence((DECODE,), frozenset(), {("long", "slow", "decode"): Flag("loss", "a")})
+    pool = (quick, long, cold)
+    original = ("long", "quick", "old")
+    default = select(pool, SETUPS, original, frozenset(), train)
+    assert default.before.first_loss_seconds == default.after.first_loss_seconds == 661
+    plan = select(pool, SETUPS, original, frozenset(), train, planned_order=("quick", "old", "long"))
+    assert plan.before.first_loss_seconds == 661
+    assert plan.after.first_loss_seconds == 1051  # 21 + 300 + 50 + 40 + 640
+    assert plan.after.processes == 12
+    with pytest.raises(ValueError, match="planned order"):
+        select(pool, SETUPS, original, frozenset(), train, planned_order=("quick", "quick", "old"))
