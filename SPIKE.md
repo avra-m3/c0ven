@@ -25,6 +25,67 @@ This spike reads the original preview safetensors at revision
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
 
+## Draft expert precision
+
+The offline draft uses the [prompt tiles](kernels/quant/moe_mxfp4.cl#L102-L139)
+for every routed W1 and W2, even with a single row. They unpack MXFP4
+in registers, read FP16 activations and accumulate in FP32. The
+[dispatch](core/models/nemochonk/moe.cpp#L295-L296) leaves target decode
+on A8. Serving still disables drafting.
+
+For the [five prompts](#a8-decode-control), 415 same-input checks pass
+directly and 20 by the [FP64 rule](#precision-choices). All 15 greedy
+IDs agree with eager and FP64. On identical head inputs all 960 ranks
+agree. All 4,439 expert sets match. On the long prompt the first step
+differs from eager on 14 sparse rows and from FP64 on 159. At depth
+three FP64 differs by two cells (`checks-8b3/summary.log`).
+
+Independent trajectories still have decision differences and 15 numerical
+exceptions: one at depth one, five at depth two and nine at depth three.
+All logits pass. Top-64 overlap ranges from 62 to 64 with either reference.
+All ten feedback rows match the preceding normalized output bit for bit.
+Rebuilding attention from captured history gives relative L2 against FP64
+of .00610 to .01032. Omitting the preceding row raises it to .04496 to
+1.19446 (`history.log`).
+
+On the [original failing input](#a8-decode-control), channel 2953 moves
+from −17.875 to −17.375. The routed up projection's relative L2 and
+peak/RMS against FP64 fall from .00999/.31690 to .00367/.04498.
+Against eager they are .00767/.09072, within the direct limits.
+`checks-8b3/original/recheck.log` uses A8 feedback to reproduce the
+two-row control byte for byte and measures both paths on its inputs.
+With FP16 feedback the second input changes. The corresponding FP16
+projection reads −17.625 at that channel and passes directly.
+
+`checks-8b3/compare.log` compares the two paths at the same down projection,
+expert IDs and weights for each of the 15 new decode rows. Against FP64
+products from those inputs, median relative L2 of the weighted sum drops
+from .0047 to .0016. It falls on every row. Median peak/RMS falls from
+.0316 to .0183, though individual peaks can rise.
+
+The timing build repeats each row with both expert paths in A8, tile,
+tile, A8 order. After four warmups it records 20 samples per path per
+row. Each card times its own expert products between barriers. The host
+times the whole MoE call through both fences, including the shared FFN
+and exchange. These are warm repeated rows, not end-to-end token times.
+All five traces, candidate lists, logits and greedy IDs from this build
+match the separate uninstrumented runs byte for byte (`paired.log`).
+
+| Interval | A8 median µs | FP16 median µs | Median of per-row median differences µs |
+|---|---:|---:|---:|
+| Card 0 experts | 82.50 | 162.29 | +79.84 |
+| Card 1 experts | 82.55 | 162.29 | +79.61 |
+| Both cards, MoE wall | 291.17 | 368.57 | +77.70 |
+
+The short no-draft control reproduces the `checks-7e1` plan, tokens,
+logits and greedy IDs byte for byte. With `ENGINE_UNLOCKED_ARENA=1` and
+a 5 GiB free host floor the arena uses only locked 1 GiB HugeTLB pages:
+14 per draft run, 13 for the control. System swap pages in/out are
+11,160/0, 4,660/0, 4,396/0, 3,349/0 and 5,824/0 in increasing prompt
+length order, 114,927/0 for the control. The paired runs record 2,754/0
+to 38,797/0, the original-input replay 4,568/0. Loki shows no Qwen wake,
+copy-engine reset or binding error.
+
 ## Three draft predictions
 
 The offline replay uses the same draft block at each depth. The
@@ -48,6 +109,8 @@ starts with the next recorded prompt token. All subsequent inputs come
 from the draft. The 14-row case fills the last position. With context 16
 the replay rejects 15, 16 and 17 rows before weight loading. At 2,048
 rows the second prediction makes the first sparse selection.
+
+### A8 decode control
 
 | Rows | Context | First input | Draft IDs | System swap pages in/out |
 |---:|---:|---:|---|---:|
