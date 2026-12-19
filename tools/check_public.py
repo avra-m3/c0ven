@@ -253,12 +253,23 @@ class PublicCheck:
     excluded: int
 
 
-def _hardware(snapshot: Snapshot) -> Hardware:
-    view = public_view(snapshot.devices)
+def public_hardware(devices: Devices) -> Hardware:
+    """Return counts, public card properties and a recognized runtime version for one observation."""
+    view = public_view(devices)
     cards = tuple((c["family"], c["memory_class_gib"], c["kernel_path"], c["exchange"]) for c in view["devices"] or ())
     return Hardware(
         view["requested_count"], view["observed_count"], view["opened_count"], cards, view["runtime_version"]
     )
+
+
+def public_scenario(name: str | None) -> str:
+    """Return the known scenario name or a generic workload label."""
+    return name if name is not None and name in _SCENARIOS else "other workload"
+
+
+def public_model(filename: str) -> str:
+    """Return family and quantization for a recognized model filename, otherwise unknown."""
+    return _model(filename) or "unknown"
 
 
 def _work(pair: list[Snapshot]) -> tuple[int, float, float] | None:
@@ -290,7 +301,7 @@ def _workload(group: Group, metrics: Metrics, snapshots: dict[Path, list[Snapsho
     empty = Arm([], 0, _EMPTY, _EMPTY, _EMPTY, {})
     a, b = (data.arms.get(key, empty) for key in ("A", "B"))
     runs = len(a.legs), len(b.legs)
-    name = group.scenario if group.scenario in _SCENARIOS else "other workload"
+    name = public_scenario(group.scenario)
     rows = [row for arm in (a, b) for leg in arm.legs for row in leg.requests]
     measured = [leg for arm in (a, b) for leg in arm.legs]
     incomplete = any(leg.ttft_count != len(leg.requests) or leg.decode_count != len(leg.requests) for leg in measured)
@@ -407,24 +418,11 @@ def public_check(
     verdict = next(v for v in ("failed", "blocked", "incomplete", "pass with gaps", "pass") if v in outcomes)
     if any(s.leg is None for s in evidence.sources[1:]):
         problems["unclassified_run"] = None
-    suites: list[PublicSuite] = []
-    for step, suite in coverage.suites.items():
-        name = {"gpu": "GPU", "edges": "Edges", "matvec": "Matvec"}.get(step, "Other suite")
-        tests: tuple[tuple[str, Status, str], ...] = tuple(
-            (t if t in _TESTS else "other test", o.status, _reason(o.reason)) for t, o in suite.tests.items()
-        )
-        suites.append(PublicSuite(name, suite.status, tests, suite.log_missing))
-    omitted = [
-        (
-            n if n in _SCENARIOS else "other workload",
-            "memory limit" if o.reason == "its load takes the host under the memory floor on main too" else "other",
-        )
-        for n, o in coverage.omitted.items()
-    ]
+    suites, omitted = public_coverage(coverage)
     all_snapshots = [s for group in snapshots.values() for s in group]
     if any(s.problem for s in all_snapshots):
         problems["unreadable_device_data"] = None
-    hardware = list(dict.fromkeys(_hardware(s) for s in all_snapshots))
+    hardware = list(dict.fromkeys(public_hardware(s.devices) for s in all_snapshots))
     hardware = [h for h in hardware if h != Hardware(None, None, None, (), None)]
     hardware = [
         h
@@ -435,7 +433,7 @@ def public_check(
         or any(any(card) for card in h.cards)
         or not any(other.visible == h.visible and other.opened is not None for other in hardware)
     ]
-    models = list(dict.fromkeys(_model(s.model) or "unknown" for s in all_snapshots if s.model is not None))
+    models = list(dict.fromkeys(public_model(s.model) for s in all_snapshots if s.model is not None))
     if len(models) > 1:
         problems["different_models"] = None
     profiles = {tuple((c[0], c[1]) for c in h.cards) for h in hardware if any(c[0] for c in h.cards)}
@@ -470,3 +468,22 @@ def public_check(
         len(evidence.blocks),
         sum(b.excluded for b in evidence.blocks),
     )
+
+
+def public_coverage(coverage: Coverage) -> tuple[list[PublicSuite], list[tuple[str, str]]]:
+    """Project suite outcomes and omitted scenarios without log paths or private reasons."""
+    suites: list[PublicSuite] = []
+    for step, suite in coverage.suites.items():
+        name = {"gpu": "GPU", "edges": "Edges", "matvec": "Matvec"}.get(step, "Other suite")
+        tests: tuple[tuple[str, Status, str], ...] = tuple(
+            (t if t in _TESTS else "other test", o.status, _reason(o.reason)) for t, o in suite.tests.items()
+        )
+        suites.append(PublicSuite(name, suite.status, tests, suite.log_missing))
+    omitted = [
+        (
+            public_scenario(n),
+            "memory limit" if o.reason == "its load takes the host under the memory floor on main too" else "other",
+        )
+        for n, o in coverage.omitted.items()
+    ]
+    return suites, omitted

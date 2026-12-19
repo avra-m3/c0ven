@@ -1,10 +1,26 @@
 """Format only the public projection of saved checks as a replaceable Markdown section."""
 
+import re
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+from tools.check_coverage import Coverage
+from tools.check_devices import Devices
 from tools.check_metrics import Range
-from tools.check_public import Hardware, Measure, PublicCheck, Workload
+from tools.check_public import (
+    Hardware,
+    Measure,
+    PublicCheck,
+    PublicSuite,
+    Workload,
+    public_coverage,
+    public_hardware,
+    public_model,
+    public_scenario,
+)
+from tools.verify_judge import Finding, Kind
+from tools.verify_repeat import Group, Request, Review
 
 _LABEL = {
     "decode": "decode speed (tok/s)",
@@ -37,13 +53,17 @@ def _span(key: str, data: Range) -> str:
 
 
 def _change(m: Measure) -> str:
-    if m.change is None:
+    return _delta(m.change, m.name in _RATES)
+
+
+def _delta(change: float | None, points: bool) -> str:
+    if change is None:
         return "not compared"
-    unit = " percentage points" if m.name in _RATES else "%"
-    if m.change == 0:
+    unit = " percentage points" if points else "%"
+    if change == 0:
         return "unchanged"
-    sign = "\N{MINUS SIGN}" if m.change < 0 else "+"
-    value = f"{abs(m.change):.2f}"
+    sign = "\N{MINUS SIGN}" if change < 0 else "+"
+    value = f"{abs(change):.2f}"
     return f"{sign}{'<0.01' if value == '0.00' else value}{unit}"
 
 
@@ -97,7 +117,22 @@ def _coverage(s: _Section, c: PublicCheck) -> None:
         s.saved.append("The saved check failed (reason not classified). Review the original verdict.")
     if c.verdict in ("blocked", "incomplete"):
         s.gaps.append(f"Saved check {c.verdict}. Obtain a final result.")
-    for suite in c.suites:
+    _suites(s, c.suites, c.omitted)
+    if c.verdict == "pass with gaps" and not s.gaps:
+        s.gaps.append("The saved check omitted tests. Recover the missing results.")
+    if c.excluded:
+        s.gaps.append(f"{c.excluded} incomplete or invalid blocks. Repeat each full block.")
+    for problem in c.problems:
+        target = s.failures if problem.startswith("failed") else s.gaps
+        target.append(f"Saved evidence: {problem.replace('_', ' ')}. Check the original records.")
+    if c.stale:
+        s.questions.append("Stale report: the tested head differs. Check the current change.")
+    if not c.head or not c.base:
+        s.questions.append("Tested commits missing. Confirm both revisions.")
+
+
+def _suites(s: _Section, suites: list[PublicSuite], omitted: list[tuple[str, str]]) -> None:
+    for suite in suites:
         counts = Counter(status.replace("_", " ") for _, status, _ in suite.tests)
         detail = ", ".join(f"{n} {status}" for status, n in counts.items())
         s.suites.append(f"{suite.name}: {detail or suite.status.replace('_', ' ')}.")
@@ -120,27 +155,16 @@ def _coverage(s: _Section, c: PublicCheck) -> None:
             s.gaps.append(f"{suite.name}: missing log. Recover the test results.")
         elif not counts and suite.status in ("missing_evidence", "not_reached"):
             s.gaps.append(f"{suite.name}: {suite.status.replace('_', ' ')}. Run the suite.")
-    for name, why in c.omitted:
+    for name, why in omitted:
         reason = "reason unavailable" if why == "other" else why
         s.gaps.append(f"{name} omitted ({reason}). Check prerequisites and run it.")
-    if c.verdict == "pass with gaps" and not s.gaps:
-        s.gaps.append("The saved check omitted tests. Recover the missing results.")
-    if c.excluded:
-        s.gaps.append(f"{c.excluded} incomplete or invalid blocks. Repeat each full block.")
-    for problem in c.problems:
-        target = s.failures if problem.startswith("failed") else s.gaps
-        target.append(f"Saved evidence: {problem.replace('_', ' ')}. Check the original records.")
-    if c.stale:
-        s.questions.append("Stale report: the tested head differs. Check the current change.")
-    if not c.head or not c.base:
-        s.questions.append("Tested commits missing. Confirm both revisions.")
 
 
-def _devices(s: _Section, c: PublicCheck) -> None:
-    if not c.hardware:
+def _devices(s: _Section, hardware: list[Hardware], models: list[str]) -> None:
+    if not hardware:
         s.tested.append("GPU use unknown.")
         s.questions.append("No hardware record. Confirm which GPUs ran.")
-    for h in c.hardware:
+    for h in hardware:
         text = _hardware(h)
         if h.requested and (h.opened if h.opened is not None else h.visible or 0) < h.requested:
             s.gaps.append(f"GPU count: {text}. Verify the requested devices.")
@@ -149,26 +173,23 @@ def _devices(s: _Section, c: PublicCheck) -> None:
         if h.opened == 0 or h.visible == 0:
             s.gaps.append("No GPUs recorded in use. Verify device availability.")
         s.tested.append(f"GPUs: {text}.")
-    if c.hardware:
+    if hardware:
         missing: list[str] = []
-        if not any(h.runtime for h in c.hardware):
+        if not any(h.runtime for h in hardware):
             missing.append("runtime")
-        cards = [card for h in c.hardware for card in h.cards if any(card)]
+        cards = [card for h in hardware for card in h.cards if any(card)]
         if not cards or any(not all(card[:3]) for card in cards):
             missing.append("full GPU and kernel details")
-        if any((h.opened or 0) > 1 for h in c.hardware) and not any(card[3] for card in cards):
+        if any((h.opened or 0) > 1 for h in hardware) and not any(card[3] for card in cards):
             missing.append("transfer path")
-        if not any(h.opened is not None for h in c.hardware):
+        if not any(h.opened is not None for h in hardware):
             missing.append("number opened")
         if missing:
             s.questions.append(f"Confirm missing hardware information: {', '.join(missing)}.")
-    if not c.models or "unknown" in c.models:
+    if not models or "unknown" in models:
         s.questions.append("Model unknown. Confirm the model family and quantization.")
-    for model in c.models or ["unknown"]:
+    for model in models or ["unknown"]:
         s.tested.append(f"Model: `{model}`.")
-    if c.blocks:
-        blocks = c.blocks - c.excluded
-        s.tested.append(f"Fresh ABBA blocks (base, candidate, candidate, base): {blocks} complete, {4 * blocks} runs.")
 
 
 def _lengths(values: tuple[int, ...]) -> str:
@@ -272,7 +293,10 @@ def _scenario(s: _Section, w: Workload, prefix: str) -> None:
 def _describe(c: PublicCheck, prefix: str) -> _Section:
     s = _Section()
     _coverage(s, c)
-    _devices(s, c)
+    _devices(s, c.hardware, c.models)
+    if c.blocks:
+        blocks = c.blocks - c.excluded
+        s.tested.append(f"Fresh ABBA blocks (base, candidate, candidate, base): {blocks} complete, {4 * blocks} runs.")
     for w in c.workloads:
         _scenario(s, w, prefix)
     for population in dict.fromkeys(w.population for w in c.workloads):
@@ -296,9 +320,6 @@ def render(checks: list[PublicCheck]) -> str:
     """Return a newline-terminated GitHub section for nonempty, independently projected archives in input order."""
     prefixes = [f"Check {i}: " if len(checks) > 1 else "" for i in range(1, len(checks) + 1)]
     sections = [_describe(c, p) for c, p in zip(checks, prefixes, strict=True)]
-
-    def collect(field_name: str) -> list[str]:
-        return [f"- {p}{line}" for p, s in zip(prefixes, sections, strict=True) for line in getattr(s, field_name)]
 
     losses = [(w, m) for c in checks for w in c.workloads for m in w.measures if m.worse and m.name in _TIMING]
     headline: list[str] = []
@@ -340,11 +361,8 @@ def render(checks: list[PublicCheck]) -> str:
             f"- {p}`{base}` → `{head}`. Saved verdict: {c.verdict}. Coverage: {result}. "
             f"Correctness: {correctness}. Regression: {regression}. Benefit: {benefit}."
         )
-    flags = [line for key in ("failures", "saved", "losses", "gaps", "questions", "notes") for line in collect(key)]
     lines.append("")
-    rows = [row for s in sections for row in s.rows]
-    extra = [row for s in sections for row in s.extra]
-    if rows or extra:
+    if any(s.rows or s.extra for s in sections):
         lines.extend(
             [
                 "Higher decode speed (tokens per second after the first token) is better. "
@@ -368,6 +386,16 @@ def render(checks: list[PublicCheck]) -> str:
                 "",
             ]
         )
+    return _finish(lines, prefixes, sections)
+
+
+def _finish(lines: list[str], prefixes: list[str], sections: list[_Section]) -> str:
+    def collect(field_name: str) -> list[str]:
+        return [f"- {p}{line}" for p, s in zip(prefixes, sections, strict=True) for line in getattr(s, field_name)]
+
+    flags = [line for key in ("failures", "saved", "losses", "gaps", "questions", "notes") for line in collect(key)]
+    rows = [row for s in sections for row in s.rows]
+    extra = [row for s in sections for row in s.extra]
     lines.extend(
         [
             "### Red flags",
@@ -397,3 +425,221 @@ def render(checks: list[PublicCheck]) -> str:
         lines.extend(["", *_TABLE, *extra])
     lines.extend(["", "</details>", "<!-- verification:end -->", ""])
     return "\n".join(lines)
+
+
+@dataclass(frozen=True)
+class ReviewedCheck:
+    """One profile's review with its original groups, tested revisions and CTest inventory.
+
+    Supply the observed devices and model filename, not paths. Set simulated for synthetic
+    evidence. Request metrics use seconds, tokens/s, percent or native units as labelled below.
+    """
+
+    review: Review
+    groups: Mapping[str, Group]
+    base: str | None
+    head: str | None
+    coverage: Coverage
+    devices: Devices
+    model: str
+    simulated: bool
+
+
+_METRICS: dict[Kind, dict[str, str]] = {
+    "throughput": {
+        "decode": _LABEL["decode"],
+        "prompt": "prompt speed (tok/s)",
+        "aggregate": "aggregate speed (tok/s)",
+        "accepted": _LABEL["accepted"],
+    },
+    "duration": {
+        "first_token": _LABEL["first_token"],
+        "ttft": _LABEL["first_token"],
+        "seconds": _LABEL["seconds"],
+        "tail": "tail gap (s)",
+        "ms": _LABEL["ms"],
+    },
+    "memory": {"bytes": "memory (bytes)", "gib": "memory (GiB)"},
+    "acceptance": {"layer": _LABEL["layer"], "lookup": _LABEL["lookup"]},
+}
+
+
+def _metric(request: Request) -> str:
+    kind = request.cost.kind
+    fallback = "acceptance" if kind == "acceptance" else f"{kind} (native units)"
+    return _METRICS[kind].get(request.metric, fallback)
+
+
+def _finding(s: _Section, prefix: str, name: str, request: Request, result: Finding) -> None:
+    kind = request.cost.kind
+    points = kind == "acceptance"
+    direction = "higher" if kind in ("acceptance", "throughput") else "lower"
+    label = _metric(request)
+    target = f"{name}, {label}"
+    if request.cost.control:
+        label += " (unchanged control)"
+    if result.benefit != "not claimed":
+        label += " (primary)"
+    a, b = result.a, result.b
+    data = result.evidence
+    invalid = data.host_errors or data.comparison_errors or any(effect.errors for effect in result.effects)
+    delta = None
+    if a and b and not invalid:
+        delta = b.median - a.median if points else 100 * (b.median / a.median - 1)
+
+    def value(v: float) -> str:
+        return f"{v:.1f}%" if points else f"{v:.3f}"
+
+    left, right = (value(arm.median) if arm else "—" for arm in (a, b))
+    s.rows.append(f"| {prefix}{name} | {label}, {direction} is better | {left} | {right} | {_delta(delta, points)} |")
+    if result.regression == "regressed":
+        s.losses.append(f"{target}: confirmed loss beyond the limit. Investigate the regression.")
+    elif invalid:
+        s.questions.append(f"{target}: invalid comparison. Check the host, work and readings, including denominators.")
+    elif result.regression == "inconclusive":
+        s.questions.append(f"{target}: loss not ruled out. Check the sample, calibration and loss limit.")
+    if data.differences:
+        s.questions.append(f"{target}: output or work differed. Check identical work before attributing a cause.")
+    if request.cost.control and "calibration warning: apparent gain on unchanged control" in result.reasons:
+        s.questions.append(f"{target}: apparent gain on an unchanged control. Check calibration.")
+    spans = [f"{value(arm.minimum)} to {value(arm.maximum)}" if arm else "—" for arm in (a, b)]
+    detail = f"{target}: ranges {spans[0]} → {spans[1]}."
+    if result.bounds:
+        unit = "percentage points" if points else "log cost ratio"
+        detail += f" Loss bounds ({unit}): {result.bounds.lower:.5g} to {result.bounds.upper:.5g}."
+    s.details.append(detail)
+
+
+def _follow_up(s: _Section, check: ReviewedCheck) -> None:
+    review = check.review
+    # Review messages embed private keys. Match known forms, never print the original.
+    messages = {"host validation failed": "host validation failed"}
+    for group, plan in check.groups.items():
+        name = public_scenario(group).capitalize()
+        for key, request in plan.requests.items():
+            metric = _metric(request)
+            messages[f"{group}: {request.metric} worse on every request"] = f"{name}: {metric} worse on every request"
+            for reason in (
+                "falling acceptance",
+                "still worse on confirmation",
+                "marked loss without room for confirmation",
+                "marked loss awaiting confirmation",
+                "invalid comparison",
+            ):
+                messages[f"{key}: {reason}"] = f"{name}, {metric}: {reason}"
+            for index in range(1, len(plan.history) + 1):
+                suffix = "worse on every request in this block"
+                messages[f"{group}: block {index}: {request.metric} {suffix}"] = (
+                    f"{name}, block {index}: {metric} worse on every request in this block"
+                )
+        remaining = next(iter(plan.requests.values())).cost.blocks - len(plan.history)
+        estimate = "unknown" if plan.seconds is None else f"{plan.seconds} seconds"
+        outstanding = f"{remaining} blocks outstanding"
+        messages[f"{group}: {outstanding}, time per block: {estimate}"] = (
+            f"{name}: {remaining} blocks left, time per block: {estimate}"
+        )
+        for reason in (
+            "multiple marked losses",
+            "not started",
+            "unresolved at fixed block cap",
+            "marked loss confirmation already used",
+            outstanding,
+        ):
+            messages[f"{group}: {reason}"] = f"{name}: {reason}"
+    for item in review.investigate:
+        s.questions.append(f"Investigation required: {messages.get(item, 'check the recorded loss')}.")
+    for item in review.stopped:
+        if item not in ("mandatory coverage, gate or regression stop", "primary gain ruled out"):
+            s.questions.append(f"Stopped: {messages.get(item, 'check remaining work and run limits')}.")
+    for group, reason in review.repeat.items():
+        action = "finish the planned sample" if reason == "finish fixed sample" else "confirm a marked loss"
+        s.questions.append(f"Next: run one more {public_scenario(group)} block to {action}.")
+    for item in review.warnings:
+        s.notes.append(f"Warning: {messages.get(item, 'check the isolated block loss')}.")
+
+
+def _reviewed(check: ReviewedCheck, prefix: str, pr_head: str | None) -> tuple[str, _Section]:
+    s = _Section()
+    review = check.review
+    d = review.decision
+    _suites(s, *public_coverage(check.coverage))
+    _devices(s, [public_hardware(check.devices)], [public_model(check.model)])
+    if d.correctness != "pass":
+        s.failures.append(f"Correctness: {d.correctness}. Check the required tests and safety limits.")
+    if d.coverage == "blocked":
+        s.gaps.append("Coverage incomplete. Supply the missing required evidence.")
+    if d.benefit == "no meaningful gain":
+        s.questions.append("The primary comparison did not show a useful gain.")
+    elif d.benefit == "inconclusive":
+        s.questions.append("The claimed gain is unresolved. Check the threshold and evidence.")
+    if any(action.startswith("investigate hard limit:") for action in d.actions):
+        s.losses.append("A hard limit was exceeded. Investigate the measured cost.")
+    if any(action.startswith("supply hard limit evidence:") for action in d.actions):
+        s.gaps.append("Missing hard limit or measurement. Supply both.")
+    objective = "No gain claimed"
+    seen: set[str] = set()
+    for group, plan in check.groups.items():
+        name = public_scenario(group).capitalize()
+        count = len(plan.history)
+        if not plan.requests:
+            raise ValueError("empty request group")
+        planned = next(iter(plan.requests.values())).cost.blocks
+        s.suites.append(f"{name}: {count}/{planned} ABBA blocks recorded ({4 * count} legs).")
+        for i, (key, request) in enumerate(plan.requests.items(), 1):
+            if key in seen or key not in d.findings:
+                raise ValueError("review and request plan differ")
+            seen.add(key)
+            result = d.findings[key]
+            if (
+                result.evidence.references != tuple(row.receipt for row in plan.history)
+                or result.evidence.blocks
+                != tuple(row.readings[key].block for row in plan.history if key in row.readings)
+                or (request.cost.control and result.benefit == "improved")
+            ):
+                raise ValueError("review and supplied evidence differ")
+            scope = name if len(plan.requests) == 1 else f"{name} #{i}"
+            if result.benefit != "not claimed":
+                objective = f"Improve {scope} {_metric(request)}"
+            _finding(s, prefix, scope, request, result)
+    if seen != set(d.findings):
+        raise ValueError("review and request plan differ")
+    _follow_up(s, check)
+    base, head = (
+        v.lower() if v and re.fullmatch("[0-9a-fA-F]{7,40}", v) else "unknown" for v in (check.base, check.head)
+    )
+    if "unknown" in (base, head):
+        s.questions.append("Tested commits missing. Confirm both revisions.")
+    stale = pr_head and not (pr_head.lower().startswith(head) or head.startswith(pr_head.lower()))
+    if stale:
+        s.questions.append("Stale report: check the current change.")
+    status = "passed" if review.success else "did not pass"
+    if review.success and (s.failures or s.gaps):
+        status = "check the conflicting records"
+    if stale:
+        status = "stale"
+    if check.simulated:
+        status = f"simulated, {status}"
+    return (
+        f"- {prefix}{objective}: **{status}**. `{base[:12]}` → `{head[:12]}`. Coverage: {d.coverage}. "
+        f"Correctness: {d.correctness}. Regression: {d.regression}. Benefit: {d.benefit}.",
+        s,
+    )
+
+
+def render_reviews(checks: list[ReviewedCheck], *, pr_head: str | None = None) -> str:
+    """Render one replaceable Markdown section, keeping each reviewed profile separate.
+
+    Optional PR head checks freshness only. Raise ValueError for no profiles, mismatched
+    request keys, receipts or readings, or a gain assigned to a control.
+    """
+    if not checks:
+        raise ValueError("need a reviewed profile")
+    lines = ["<!-- verification:start -->", "## Verification", ""]
+    prefixes = [f"Profile {i}: " if len(checks) > 1 else "" for i in range(1, len(checks) + 1)]
+    sections: list[_Section] = []
+    for prefix, check in zip(prefixes, checks, strict=True):
+        headline, section = _reviewed(check, prefix, pr_head)
+        lines.append(headline)
+        sections.append(section)
+    lines.append("")
+    return _finish(lines, prefixes, sections)
