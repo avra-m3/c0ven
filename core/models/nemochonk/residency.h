@@ -17,6 +17,12 @@ class Runtime;
 
 namespace engine::nemochonk {
 
+// The draft block follows the target schedule but has its own checkpoint namespace.
+inline constexpr uint32_t draft_layer = 72;
+inline std::string layer_prefix(uint32_t layer) {
+  return layer == draft_layer ? "mtp_layers.0." : "layers." + std::to_string(layer) + ".";
+}
+
 struct LayerPlan {
   uint32_t layer, gpu, host, disk;
   // GPU slots first, then arena and disk. Empty means ascending IDs for load-only tests.

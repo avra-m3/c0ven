@@ -28,7 +28,7 @@ void FFN::tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, c
   if (!index || !rows) throw std::invalid_argument("invalid Nano FFN run");
   if (bf16_hidden && !s.hidden_bf16) throw std::invalid_argument("missing BF16 hidden tile");
   // The shared expert is named after the preceding mixer in the checkpoint.
-  const auto prefix = "layers." + std::to_string(index - is_shared) + (is_shared ? ".shared_experts." : ".ffn.ffn.");
+  const auto prefix = layer_prefix(index - is_shared) + (is_shared ? "shared_experts." : "ffn.ffn.");
   const auto width = (is_shared ? shared : dense) / (partial ? 2 : 1);
   const auto &trunk = card ? weights.trunk1 : weights.trunk;
   auto *w1 = trunk.at(prefix + "w1.weight"), *w2 = trunk.at(prefix + "w2.weight");

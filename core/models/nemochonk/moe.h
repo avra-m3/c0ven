@@ -61,6 +61,11 @@ class Moe {
                     const uint16_t *post0, const uint16_t *post1, uint16_t *sum0, uint16_t *sum1,
                     uint16_t *output0, uint16_t *output1, const Routes *forced, bool prompt = false);
   Router::Selection selected(uint32_t card = 0) const;
+  struct Products {
+    const uint16_t *shortcut, *shared_input, *down, *shared, *latent, *up;
+  };
+  // Card zero's BF16 products after a synchronous draft run. Borrow until the next MoE.
+  Products products() const;
 
   // At most eight sparse candidate exchanges in addition to the 73 mandatory rounds.
   static constexpr uint32_t rounds = 81, layers = 28;

@@ -91,7 +91,7 @@ struct Card {
     MQA::Cache kv{};
     uint16_t *index = nullptr;
   };
-  std::array<Layer, 72> layers{};
+  std::array<Layer, draft_layer + 1> layers{};
 
   template <unsigned cards>
   Recurrent<cards> *state(uint32_t slot) {
@@ -110,7 +110,7 @@ struct Card {
       : gdp{lib, weights, id},
         mqa{lib, weights, id},
         recurrent{rt, rt.alloc_device(id, slots * (checkpoint / rt.ncards()))},
-        attention{rt, rt.alloc_device(id, mqa_layers * layer_words * sizeof(uint16_t))},
+        attention{rt, rt.alloc_device(id, (mqa_layers + !weights.draft_experts.empty()) * layer_words * sizeof(uint16_t))},
         workspace{rt, rt.alloc_device(id, rt.ncards() == 2 ? scratch_bytes<2>(context) : scratch_bytes<1>(context))},
         table{rt, rt.alloc_device(id, sizeof(uint32_t) * npp * slots)},
         exchange{rt, rt.ncards() == 2 ? rt.alloc_device(id, sizeof(ExchangeTile)) : nullptr},
@@ -119,19 +119,21 @@ struct Card {
     auto *pages = static_cast<uint32_t *>(table.ptr);
     size_t ng = 0, na = 0;
     for (size_t i = 0; i < layers.size(); ++i) {
-      const auto prefix = "layers." + std::to_string(i) + ".attention.";
+      const auto prefix = layer_prefix(i) + "attention.";
       if (weights.trunk.contains(prefix + "w_decay.weight")) {
         if (ng == gdp_layers) throw std::invalid_argument("too many Nano GDP layers");
         layers[i].gdp = ng++;
       } else if (weights.trunk.contains(prefix + "indexer.wk.weight")) {
-        if (na == mqa_layers) throw std::invalid_argument("too many Nano MQA layers");
+        if ((i == draft_layer) != (na == mqa_layers) || (i == draft_layer && weights.draft_experts.empty()))
+          throw std::invalid_argument("invalid Nano MQA schedule");
         auto *key = static_cast<uint16_t *>(attention.ptr) + na++ * layer_words;
         auto *value = key + size_t(pool) * MQA::D;
         layers[i].kv = {key, value, pages, npp, pool};
         layers[i].index = value + size_t(pool) * MQA::D;
       }
     }
-    if (ng != gdp_layers || na != mqa_layers) throw std::invalid_argument("incomplete Nano mixer schedule");
+    if (ng != gdp_layers || na != mqa_layers + !weights.draft_experts.empty())
+      throw std::invalid_argument("incomplete Nano mixer schedule");
     const uint32_t zero = 0;
     list.fill(recurrent.ptr, &zero, sizeof(zero), slots * (checkpoint / rt.ncards()));
     list.synchronize();

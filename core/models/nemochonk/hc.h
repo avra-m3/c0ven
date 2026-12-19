@@ -14,6 +14,11 @@ struct Connections {
 
   const auto &trunk() const { return card ? weights.trunk1 : weights.trunk; }
 
+  void rms(ze::List &list, uint32_t rows, const uint16_t *input, const std::string &name, uint16_t *out) const {
+    list.launch(lib.get(card, "router_bf16", "latent_norm"),
+                {input, trunk().at(name + ".weight"), width, eps, out}, rows, 1, 1, 256);
+  }
+
   void embed(ze::List &list, uint32_t rows, const uint32_t *ids, uint16_t *residual) const {
     list.launch(lib.get(card, "common", "hc_embed_bf16"),
                 {trunk().at("tok_embeddings.weight"), ids, width, streams, residual},
