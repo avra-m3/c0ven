@@ -26,17 +26,17 @@ bool MQA::default_fp32_prompt() {
 
 void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
                  const uint16_t *input, Cache cache, uint16_t *index_cache, Selection selected, IndexScratch s,
-                 float *projection) const {
-  if (!rows || rows > cache.pool_cells || pos > cache.pool_cells - rows)
+                 float *projection, const StepPlan *step) const {
+  if (!rows || rows > cache.pool_cells || pos > cache.pool_cells - (step ? 1 : rows))
     throw std::invalid_argument("invalid index span");
   const auto prefix = "layers." + std::to_string(layer) + ".attention.indexer.";
   const auto &trunk = card ? weights.trunk1 : weights.trunk;
   const uint32_t cards = weights.trunk1.empty() ? 1 : 2;
-  const uint32_t length = pos + rows;
+  const uint32_t length = pos + (step ? 1 : rows);
   auto kernel = [&](const char *name) { return lib.get(card, "index_bf16", name); };
   auto norm = [&](const std::string &name, const uint16_t *x, uint16_t *y, uint32_t width, uint32_t npp) {
     list.launch(kernel("index_norm"), {x, trunk.at(prefix + name + ".weight"), trunk.at(prefix + name + ".bias"),
-                width, y, cache.pages, npp, slot, pos, cards, card}, rows, 1, 1, 128);
+                width, y, cache.pages, npp, slot, pos, cards, card, step}, rows, 1, 1, 128);
   };
   norm("q_input_norm", input, s.norm, E, 0);
   project(list, *this, prefix + "wq_b.weight", rows, counts, 512, E, s.norm, s.query, projection);
@@ -46,12 +46,12 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   const uint32_t pages = (length + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
   const uint32_t span = ((pages + cards - 1) / cards) * KV_PAGE_CELLS;
   list.launch(kernel("index_scores"),
-              {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, length, s.scores, cards, card},
+              {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, length, s.scores, cards, card, step},
               (span + 63) / 64, rows, 1, 64);
   if (cards == 2) {
-    if (length <= budget) return causal(list, pos, rows, selected);
+    if (length <= budget) return causal(list, pos, rows, selected, step);
     if (!s.candidates) throw std::invalid_argument("missing index candidates");
-    list.launch(kernel("index_candidates"), {s.scores, length, pos, budget, card, s.candidates}, rows, 1, 1, 1024);
+    list.launch(kernel("index_candidates"), {s.scores, length, pos, budget, card, s.candidates, step}, rows, 1, 1, 1024);
   } else {
     list.launch(kernel("index_select"), {s.scores, length, pos, budget, selected.cells, selected.count, s.best},
                 rows, 1, 1, 1024);
@@ -59,14 +59,15 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
 }
 
 void MQA::merge(ze::List &list, uint32_t rows, uint32_t pos, Selection selected, const void *local,
-                const void *remote, float *scores) const {
+                const void *remote, float *scores, const StepPlan *step) const {
   list.launch(lib.get(card, "index_bf16", "index_join"),
-              {local, remote, card, pos + rows, pos, budget, scores, selected.cells, selected.count}, rows, 1, 1, 1024);
+              {local, remote, card, pos + (step ? 1 : rows), pos, budget, scores, selected.cells, selected.count, step},
+              rows, 1, 1, 1024);
 }
 
-void MQA::causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected) const {
-  if (!rows || rows > budget || pos > budget - rows) throw std::invalid_argument("MQA needs sparse selection");
-  list.launch(lib.get(card, "attention_bf16", "attn_causal"), {pos, selected.cells, selected.count}, rows, 1, 1, 128);
+void MQA::causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected, const StepPlan *step) const {
+  if (!rows || rows > budget || pos > budget - (step ? 1 : rows)) throw std::invalid_argument("MQA needs sparse selection");
+  list.launch(lib.get(card, "attention_bf16", "attn_causal"), {pos, selected.cells, selected.count, step}, rows, 1, 1, 128);
 }
 
 void MQA::record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt, Cache cache,
@@ -89,7 +90,7 @@ void MQA::record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt,
 void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
                  const StepPlan *step, const uint16_t *input, Cache cache, Selection selected, Scratch s,
                  uint16_t *output) const {
-  if (!rows || (!!prompt == !!step) || (step && rows != 1)) throw std::invalid_argument("invalid MQA run");
+  if (!rows || (!!prompt == !!step) || (step && rows > STEP_MAX_ROWS)) throw std::invalid_argument("invalid MQA run");
   const bool dual = !weights.trunk1.empty();
   const uint32_t h = dual ? H / 2 : H, q = h * D;
   if (dual ? !s.out : !output) throw std::invalid_argument("missing MQA output");
@@ -109,9 +110,9 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   } else {
     list.launch(kernel(dual ? "attn_split8" : "attn_split"),
                 {s.query, cache.key, cache.value, cache.pages, cache.npp, h, 1u, selected.cells, selected.count,
-                 step, s.part}, 1, 1, budget / 64, D);
+                 step, s.part}, 1, rows, budget / 64, D);
     list.launch(kernel(dual ? "attn_merge8" : "attn_merge"), {h, selected.count, step, s.part, s.context},
-                h, 1, 1, D);
+                h, rows, 1, D);
   }
   if (prompt && fp32_prompt) {
     // Keep PV in FP32 through Wo to avoid rounding the context and the mixer separately.

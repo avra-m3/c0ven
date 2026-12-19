@@ -59,17 +59,24 @@ class Nano final : public Model {
     return std::unique_lock<std::mutex>(audit_mutex);
   }
 
-  void snapshot(uint32_t actor) {
+  static bool active(uint32_t slot, uint32_t actor, const StepPlan *batch) {
+    if (batch)
+      for (uint32_t r = 0; r < batch->nrows; ++r)
+        if (batch->rows[r].slot == slot) return true;
+    return slot == actor;
+  }
+
+  void snapshot(uint32_t actor, const StepPlan *batch = nullptr) {
     for (uint32_t i = 0; i < audit_before.size(); ++i) {
       const auto &s = slots[i];
-      if (i != actor && s.admitted) audit_before[i] = mixers.state_hash(i, s.position + s.pending);
+      if (!active(i, actor, batch) && s.admitted) audit_before[i] = mixers.state_hash(i, s.position + s.pending);
     }
   }
 
-  void check(uint32_t actor, const char *op, uint32_t pos = 0, uint32_t rows = 0) {
+  void check(uint32_t actor, const char *op, uint32_t pos = 0, uint32_t rows = 0, const StepPlan *batch = nullptr) {
     for (uint32_t i = 0; i < audit_before.size(); ++i) {
       const auto &s = slots[i];
-      if (i == actor || !s.admitted) continue;
+      if (active(i, actor, batch) || !s.admitted) continue;
       const auto &a = audit_before[i];
       const auto b = mixers.state_hash(i, s.position + s.pending);
       const bool ok = a.gdp == b.gdp && a.pages == b.pages && a.page_bytes == b.page_bytes;
@@ -131,20 +138,23 @@ class Nano final : public Model {
     std::chrono::steady_clock::time_point start;
     double record = 0, submit = 0, service = 0, await = 0;
   };
-  Candidates head(uint32_t row, bool capture, ChainTimes *chain) {
+  void head(uint32_t row, uint32_t rows, bool capture, ChainTimes *chain, Batch &out) {
     const uint32_t width = V / rt.ncards();
     const bool save = capture && full.is_open();
-    if (save) staging.resize(V * sizeof(float));
+    if (save) staging.resize(size_t(rows) * V * sizeof(float));
     record([&](ze::List &q, Lane &d, const Connections &h) {
       const uint32_t c = h.card;
-      h.read(q, 1, d.residual + size_t(row) * 3 * E, "wide_residual_readout", "norm", d.collapsed, d.norm);
+      h.read(q, rows, d.residual + size_t(row) * 3 * E, "wide_residual_readout", "norm", d.collapsed, d.norm);
+      const auto *count = chain ? d.counts : d.one;
       const void *none = nullptr;
       q.launch(lib.get(c, "common", "mv_xmx_bf16"),
-               {h.trunk().at("output.weight"), width, E, E, d.norm, d.one, d.logits, width, 0u, 1.f, width, 4u, none},
+               {h.trunk().at("output.weight"), width, E, E, d.norm, count, d.logits, width, 0u, 1.f, width, 4u, none},
                width / 16, 1, 1, 64);
       q.launch(lib.get(c, "common", "topk_rows"),
-               {d.logits, width, width, k, c * width, d.one, d.indices, d.values, d.got}, 1, 1, 1, 1024);
-      if (save) q.copy(staging.data() + c * width * sizeof(float), d.logits, width * sizeof(float));
+               {d.logits, width, width, k, c * width, count, d.indices, d.values, d.got}, rows, 1, 1, 1024);
+      if (save)
+        q.copy_rows(staging.data() + c * width * sizeof(float), V * sizeof(float), d.logits,
+                    width * sizeof(float), width * sizeof(float), rows);
     });
     using Clock = std::chrono::steady_clock;
     if (chain) {
@@ -165,17 +175,19 @@ class Nano final : public Model {
     if (save) full.write(staging.data(), staging.size());
     auto *profile = PairProfile::active;
     const auto start = profile ? Clock::now() : Clock::time_point{};
-    Candidates result;
-    for (uint32_t c = 0; c < rt.ncards(); ++c) {
-      auto &d = lanes[c];
-      if (!*d.got || *d.got > k) throw std::runtime_error("invalid Nano candidate count");
-      for (uint32_t i = 0; i < *d.got; ++i) result.push_back({int32_t(d.indices[i]), d.values[i]});
+    for (uint32_t r = 0; r < rows; ++r) {
+      auto &result = out.emplace_back();
+      for (uint32_t c = 0; c < rt.ncards(); ++c) {
+        auto &d = lanes[c];
+        if (!d.got[r] || d.got[r] > k) throw std::runtime_error("invalid Nano candidate count");
+        for (uint32_t i = 0; i < d.got[r]; ++i)
+          result.push_back({int32_t(d.indices[r * k + i]), d.values[r * k + i]});
+      }
+      merge_candidates(result, k);
+      if (capture && predictions.is_open())
+        predictions.write(reinterpret_cast<const char *>(&result.front().token), sizeof(int32_t));
     }
-    merge_candidates(result, k);
     if (profile) profile->merge_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-    if (capture && predictions.is_open())
-      predictions.write(reinterpret_cast<const char *>(&result.front().token), sizeof(int32_t));
-    return result;
   }
 
   void validate(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n) const {
@@ -186,14 +198,15 @@ class Nano final : public Model {
       if (uint32_t(tokens[i]) >= V) throw std::invalid_argument("invalid Nano token");
   }
 
-  void forward(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result) {
-    if (audit_before.empty()) return compute(slot, pos, tokens, n, prompt, all, result);
-    snapshot(slot);
-    compute(slot, pos, tokens, n, prompt, all, result);
-    check(slot, prompt ? "prompt" : "decode", pos, n);
+  void forward(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result,
+               const StepPlan *batch = nullptr) {
+    snapshot(slot, batch);
+    compute(slot, pos, tokens, n, prompt, all, result, batch);
+    check(slot, prompt ? "prompt" : "decode", pos, n, batch);
   }
 
-  void compute(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result) {
+  void compute(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result,
+               const StepPlan *batch) {
     using Clock = std::chrono::steady_clock;
     using Ms = std::chrono::duration<double, std::milli>;
     std::optional<ze::ListProfile> profile;
@@ -249,9 +262,9 @@ class Nano final : public Model {
       if (tag == 'E' && chain) {
         writers.at(routed) = i;
         moe.record(*chain, round++, routed++, layer, {a.shortcut, a.residual, a.sum, a.block},
-                   {b.shortcut, b.residual, b.sum, b.block}, parity ? parity->force(1) : nullptr,
-                   bench || times.is_open());
-        if (parity) parity->routes(list, moe, 1, nullptr, chain);
+                   {b.shortcut, b.residual, b.sum, b.block}, parity ? parity->force(n) : nullptr,
+                   bench || times.is_open(), n);
+        if (parity) parity->routes(list, moe, n, nullptr, chain);
       } else if (tag == 'E') {
         flush();
         const double waited = bench ? profile->wait_ms : 0;
@@ -283,7 +296,7 @@ class Nano final : public Model {
           if (!chain) flush();
           if (parity && tag == '*') parity->capture(mixers, pos, n);
           if (pair)
-            mixers.run_pair(i, pos, n, prompt, a.norm, b.norm, a.block, b.block, slot, chain, &round);
+            mixers.run_pair(i, pos, n, prompt, a.norm, b.norm, a.block, b.block, slot, chain, &round, batch);
           else
             mixers.run(i, pos, n, prompt, a.norm, a.block, nullptr, slot);
           if (parity && tag == '*') parity->cells(pos, n, chain);
@@ -314,7 +327,10 @@ class Nano final : public Model {
     }
     if (detail) profile->group = int(pattern.size());
     if (chain && (routed != Moe::layers || round > Moe::rounds)) throw std::runtime_error("invalid Nano schedule");
-    for (uint32_t r = all ? 0 : n - 1; r < n; ++r) result.push_back(head(r, r + 1 == n, chain ? &timing : nullptr));
+    if (chain)
+      head(0, n, true, &timing, result);
+    else
+      for (uint32_t r = all ? 0 : n - 1; r < n; ++r) head(r, 1, r + 1 == n, nullptr, result);
     for (uint32_t j = 0; j < routed; ++j) account(writers[j], moe.result(j));
     if (parity) parity->states(mixers, slot);
     stats.layers_missed = uint32_t(missed.count());
@@ -407,10 +423,11 @@ class Nano final : public Model {
       d.counts = u32(rows / 8);
       d.one = u32(1);
       q.copy(d.one, &single, 4);
-      d.logits = fp(V / load.cards);
-      d.indices = static_cast<uint32_t *>(rt.alloc_host(k * 4));
-      d.values = static_cast<float *>(rt.alloc_host(k * 4));
-      d.got = static_cast<uint32_t *>(rt.alloc_host(4));
+      const auto writers = pair ? std::min<uint32_t>(o.slots, STEP_MAX_ROWS) : 1u;
+      d.logits = fp(writers * V / load.cards);
+      d.indices = static_cast<uint32_t *>(rt.alloc_host(writers * k * 4));
+      d.values = static_cast<float *>(rt.alloc_host(writers * k * 4));
+      d.got = static_cast<uint32_t *>(rt.alloc_host(writers * 4));
       d.scratch = {fp(8 * FFN::dense), fp(8 * E), bf(8 * FFN::dense)};
       if (pair) {
         d.partial = fp(rows * E);
@@ -504,7 +521,19 @@ class Nano final : public Model {
     using Clock = std::chrono::steady_clock;
     const bool time_rows = bench && !prompt && pair;
     const auto start = time_rows ? Clock::now() : Clock::time_point{};
-    auto first_end = start;
+    if (pair && !prompt && n == plan.nruns) {
+      StepPlan batch{};
+      batch.nrows = n;
+      for (uint32_t r = 0; r < n; ++r)
+        batch.rows[r] = {rows[r].slot, rows[r].pos, uint32_t(rows[r].token), STEP_ROW_LOGITS};
+      forward(rows[0].slot, rows[0].pos, tokens.data(), n, false, true, result, &batch);
+      for (uint32_t r = 0; r < n; ++r) ++slots[rows[r].slot].position;
+      if (time_rows) {
+        using Ms = std::chrono::duration<double, std::milli>;
+        std::fprintf(stderr, "NANO_STEP rows=%u wall_ms=%.6f\n", n, Ms(Clock::now() - start).count());
+      }
+      return result;
+    }
     for (uint32_t i = 0; i < plan.nruns; ++i) {
       const auto &r = plan.runs[i];
       if (prompt) {
@@ -512,7 +541,6 @@ class Nano final : public Model {
       } else {
         for (uint32_t j = 0; j < r.n; ++j) {
           forward(r.slot, r.pos0 + j, tokens.data() + r.row0 + j, 1, false, true, result);
-          if (time_rows && !i && !j) first_end = Clock::now();
         }
       }
       auto &s = slots[r.slot];
@@ -522,11 +550,6 @@ class Nano final : public Model {
       } else {
         s.position += r.n;
       }
-    }
-    if (time_rows) {
-      using Ms = std::chrono::duration<double, std::milli>;
-      const double rest = n == 1 ? 0 : Ms(Clock::now() - first_end).count();
-      std::fprintf(stderr, "NANO_STEP rows=%u first_ms=%.6f rest_ms=%.6f\n", n, Ms(first_end - start).count(), rest);
     }
     return result;
   }

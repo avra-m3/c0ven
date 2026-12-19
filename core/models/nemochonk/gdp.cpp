@@ -6,7 +6,7 @@ namespace engine::nemochonk {
 
 void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
                  const uint16_t *input, Cache cache, Scratch s, uint16_t *output) const {
-  if (!rows || (!prompt && rows != 1)) throw std::invalid_argument("expected one decode row or a GDP prompt");
+  if (!rows || (!prompt && rows != 1 && !cache.step)) throw std::invalid_argument("missing GDP decode plan");
   const auto prefix = "layers." + std::to_string(layer) + ".attention.";
   const uint32_t h = weights.trunk1.empty() ? heads : heads / 2;
   const uint32_t q = h * key, v = h * value, c = q + updates * (q + v);
@@ -30,15 +30,17 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   list.launch(kernel("gdn_project"), {s.m, s.projected}, c / 128, rows, 1, 128);
   list.launch(kernel("gdn_conv_bf16"),
               {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
-               cache.history, s.u, q}, c / key, rows, 1, key);
-  list.launch(kernel("gdn_save_bf16"), {s.projected, rows, cache.history}, c / 128, 1, 1, 128);
+               cache.history, s.u, q, cache.step, cache.slot_bytes}, c / key, rows, 1, key);
+  list.launch(kernel("gdn_save_bf16"), {s.projected, rows, cache.history, cache.step, cache.slot_bytes},
+              c / 128, prompt ? 1 : rows, 1, 128);
   list.launch(kernel("gdn_gates_bf16"), {s.a, s.b, weight("decay.A_log"), weight("decay.dt_bias"), s.gb, h},
               1, rows, 1, 32);
   if (prompt) {
     list.launch(kernel("p_gdn_recur"), {s.u, c, s.gb, cache.state, uint64_t(v * key), h, h, prompt, s.raw},
                 v / 16, 1, 1, 64);
   } else {
-    list.launch(kernel("gdn_decode"), {s.u, s.gb, cache.state, s.raw}, h, 1, 1, value * 4);
+    list.launch(kernel("gdn_decode"), {s.u, s.gb, cache.state, s.raw, cache.step, cache.slot_bytes},
+                h, rows, 1, value * 4);
   }
   auto *norm = weight("o_norm.weight") + card * v * sizeof(uint16_t);
   list.launch(kernel("gdn_gated_bf16"), {s.raw, s.z, norm, s.gated}, h, rows, 1, value);

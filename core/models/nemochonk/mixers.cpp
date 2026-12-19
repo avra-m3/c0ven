@@ -44,7 +44,8 @@ struct GdpTile {
 template <unsigned cards>
 struct MqaTile {
   static constexpr auto q = MQA::Q / cards;
-  float projection[8 * std::max(q, MQA::E)], part[MQA::parts / cards], context32[tile * q];
+  float projection[8 * std::max(q, MQA::E)], part[(cards == 2 ? STEP_MAX_ROWS : 1) * MQA::parts / cards];
+  float context32[tile * q];
   uint16_t query[tile * q], key[tile * MQA::D], value[tile * MQA::D];
   uint16_t qt[tile * q], context[tile * q];
   uint32_t cells[tile * MQA::budget], count[tile];
@@ -169,7 +170,7 @@ struct Mixers::Impl {
   template <unsigned count>
   void run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *const *normalized,
            uint16_t *const *output, const GdpCapture *diagnostics, uint32_t slot,
-           Pair *chain = nullptr, uint32_t *next_round = nullptr);
+           Pair *chain = nullptr, uint32_t *next_round = nullptr, const StepPlan *batch = nullptr);
   void transfer(uint32_t slot, void *dst, const void *src);
 };
 
@@ -375,20 +376,30 @@ void Mixers::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt,
 
 void Mixers::run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized0,
                       const uint16_t *normalized1, uint16_t *output0, uint16_t *output1, uint32_t slot,
-                      Pair *chain, uint32_t *next_round) {
+                      Pair *chain, uint32_t *next_round, const StepPlan *batch) {
   if (chain && (prompt || !next_round)) throw std::invalid_argument("invalid Nano mixer chain");
   const uint16_t *inputs[]{normalized0, normalized1};
   uint16_t *outputs[]{output0, output1};
-  impl_->run<2>(schedule_index, pos, n, prompt, inputs, outputs, nullptr, slot, chain, next_round);
+  impl_->run<2>(schedule_index, pos, n, prompt, inputs, outputs, nullptr, slot, chain, next_round, batch);
 }
 
 template <unsigned count>
 void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt,
                        const uint16_t *const *normalized, uint16_t *const *output, const GdpCapture *diagnostics,
-                       uint32_t slot, Pair *chain, uint32_t *next_round) {
-  if (count != cards.size() || !n || n > max_rows || n > context || pos > context - n || (!prompt && n != 1) ||
-      schedule_index >= cards.front()->layers.size() || pos + n > mapped.at(slot) * KV_PAGE_CELLS)
+                       uint32_t slot, Pair *chain, uint32_t *next_round, const StepPlan *batch) {
+  if (count != cards.size() || !n || n > max_rows || schedule_index >= cards.front()->layers.size())
     throw std::invalid_argument("invalid Nano mixer run");
+  if (batch) {
+    if (prompt || n > STEP_MAX_ROWS || batch->nrows != n) throw std::invalid_argument("invalid Nano decode batch");
+    for (uint32_t r = 0; r < n; ++r) {
+      const auto &row = batch->rows[r];
+      if (row.pos >= context || row.pos >= mapped.at(row.slot) * KV_PAGE_CELLS)
+        throw std::invalid_argument("unmapped Nano decode row");
+      pos = std::max(pos, row.pos);
+    }
+  } else if (n > context || pos > context - n || (!prompt && n != 1) || pos + n > mapped.at(slot) * KV_PAGE_CELLS) {
+    throw std::invalid_argument("invalid Nano mixer span");
+  }
   for (uint32_t c = 0; c < count; ++c)
     if (!normalized[c] || !output[c]) throw std::invalid_argument("missing Nano mixer buffer");
   const auto &first = cards.front()->layers[schedule_index];
@@ -397,17 +408,19 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
     throw std::invalid_argument("invalid Nano GDP capture");
   auto *cells = first.index ? std::exchange(capture, nullptr) : nullptr;
   auto *raw = first.index ? std::exchange(scores, nullptr) : nullptr;
-  const size_t stride = pos + n;
+  const size_t stride = pos + (batch ? 1 : n);
   if (stride <= MQA::budget) raw = nullptr;
   std::vector<uint32_t> peer_cells(cells && pair ? size_t(n) * MQA::budget : 0);
   std::vector<uint32_t> counts_seen(cells ? size_t(n) * count : 0);
   // Odd pages never hold more than half of a prefix.
   std::vector<float> compact(raw && pair ? (stride / 2) * n : 0);
-  // Both plans name slot zero within the selected slot's state and page-table row.
+  // A batch addresses the whole pool; contiguous runs rebase their slot to zero.
   auto *decode = static_cast<StepPlan *>(step.ptr);
   *decode = {};
   decode->nrows = 1;
   decode->rows[0].pos = pos;
+  if (batch) *decode = *batch;
+  const auto *multi = batch ? decode : nullptr;
   // Plans live until the final fence. Only the device scratch can be overwritten between tiles.
   auto *plan = static_cast<Plans *>(plans.ptr);
   auto *commands = chain ? chain : pair.get();
@@ -415,7 +428,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
   uint32_t round = chain ? *next_round : 0;
   for (uint32_t r = 0; r < n; ++plan) {
     const auto rows = std::min(tile, n - r);
-    const auto length = pos + r + rows;
+    const auto length = pos + r + (batch ? 1 : rows);
     const bool sparse = first.index && length > MQA::budget;
     plan->prompt = {rows, pos + r, 0, 0};
     for (uint32_t j = 0; j < rows; j += 8) plan->counts[j / 8] = std::min(8u, rows - j);
@@ -432,8 +445,9 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
       float *partial;
       if (!layer.index) {
         auto *s = static_cast<GdpTile<count> *>(card.workspace.ptr);
-        auto *cache = card.state<count>(slot) + layer.gdp;
-        card.gdp.record(list, schedule_index, rows, plan->counts, pp, input, {cache->history, cache->state},
+        auto *cache = card.state<count>(batch ? 0 : slot) + layer.gdp;
+        card.gdp.record(list, schedule_index, rows, plan->counts, pp, input,
+                        {cache->history, cache->state, multi, checkpoint / count},
                         s->scratch(), dest);
         partial = s->channels;
         if (diagnostics) {
@@ -442,7 +456,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         }
       } else {
         auto kv = layer.kv;
-        kv.pages += size_t(slot) * npp;
+        if (!batch) kv.pages += size_t(slot) * npp;
         auto *s = static_cast<MqaTile<count> *>(card.workspace.ptr);
         auto index = s->index();
         MQA::Selection selected{s->cells, s->count};
@@ -450,7 +464,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         // Populate keys even for dense tiles if a later query can exceed the budget.
         if (pair || context > MQA::budget)
           card.mqa.select(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
-                          selected, index, s->projection);
+                          selected, index, s->projection, multi);
         else
           card.mqa.causal(list, pos + r, rows, selected);
         if (raw) {
@@ -466,7 +480,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         }
         if (pair && sparse) {
           commands->exchange(c, round, peer->remote[round % 2], index.candidates, rows * MQA::budget * 2 * sizeof(float));
-          card.mqa.merge(list, rows, pos + r, selected, index.candidates, local->remote[round % 2], index.scores);
+          card.mqa.merge(list, rows, pos + r, selected, index.candidates, local->remote[round % 2], index.scores, multi);
         }
         if (cells) {
           list.copy(counts_seen.data() + size_t(c) * n + r, s->count, rows * sizeof(uint32_t));
@@ -498,7 +512,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
   auto check = [=, this, counts_seen = std::move(counts_seen), peer_cells = std::move(peer_cells),
                 compact = std::move(compact)] {
     for (uint32_t r = 0; r < n; ++r) {
-      const auto active = pos + r + 1;
+      const auto active = (multi ? multi->rows[r].pos : pos + r) + 1;
       if (cells)
         for (uint32_t c = 0; c < count; ++c)
           if (counts_seen[size_t(c) * n + r] != std::min(active, MQA::budget))

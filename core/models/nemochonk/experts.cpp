@@ -9,6 +9,7 @@
 #include "models/nemochonk/router.h"
 #include "moe_tile.h"
 #include "quant.h"
+#include "step/width.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -73,23 +74,24 @@ Experts::Experts(ze::Runtime &rt, ze::Library &lib, uint32_t card, uint32_t max_
 
 Experts::~Experts() = default;
 
-void Experts::record_decode(ze::List &list, const uint8_t *cache, const uint32_t *slots, const int32_t *ids,
+void Experts::record_decode(ze::List &list, const uint8_t *cache, uint32_t rows, const uint32_t *slots, const int32_t *ids,
                             const uint16_t *input, float *output, uint8_t *mask, uint32_t *request) {
   auto &s = *scratch_;
   auto *fp = reinterpret_cast<float *>(s.device.get());
   auto *num = reinterpret_cast<uint32_t *>(s.device.get() + s.capacity * s.local_hidden *
                                                               (sizeof(float) + sizeof(uint16_t)));
   auto *asg = num + 1;
-  auto *groups = asg + ranks;
+  const uint32_t n = rows * ranks, width_limit = std::min(4u, step_width(rows));
+  auto *groups = asg + n;
   list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_decode_groups"),
-              {ids, slots, Router::experts, ranks, mask, request, num, asg, groups}, 1, 1, 1, 1);
+              {ids, slots, Router::experts, n, mask, request, num, asg, groups, width_limit}, 1, 1, 1, 128);
   if (!cache) return;
   list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_gather_bf16"),
-              {input, asg, ranks, width, 1u, fp}, width / 128, ranks, 1, 128);
-  s.decode_product(list, cache, groups, num, ranks, ranks, 1, s.local_hidden, width, 0, fp, true);
+              {input, asg, ranks, width, 1u, fp}, width / 128, n, 1, 128);
+  s.decode_product(list, cache, groups, num, n, n, width_limit, s.local_hidden, width, 0, fp, true);
   list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate"), {fp, fp, 0u},
-              ranks * s.local_hidden / 128, 1, 1, 128);
-  s.decode_product(list, cache, groups, num, ranks, ranks, 1, width, s.local_hidden, s.slot_stride / 2, output);
+              n * s.local_hidden / 128, 1, 1, 128);
+  s.decode_product(list, cache, groups, num, n, n, width_limit, width, s.local_hidden, s.slot_stride / 2, output);
 }
 
 void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::span<const Job> jobs,

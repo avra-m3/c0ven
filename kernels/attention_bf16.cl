@@ -22,9 +22,9 @@
 #define attn_merge attn_merge8
 #include "attention_decode.h"
 
-__kernel void attn_causal(uint pos, __global uint *cells, __global uint *count) {
+__kernel void attn_causal(uint pos, __global uint *cells, __global uint *count, __global const StepPlan *step) {
   uint r = get_group_id(0);
-  causal_cells(pos + r + 1, cells + (ulong)r * ATT_CELLS, count + r);
+  causal_cells((step ? step->rows[r].pos : pos + r) + 1, cells + (ulong)r * ATT_CELLS, count + r);
 }
 
 __kernel void attn_store(__global const ushort *k, __global const ushort *v,

@@ -5,6 +5,7 @@
 #include "gdn.h"
 #include "gdn_prompt.h"
 #include "hc.h"
+#include "step.h"
 
 __kernel void gdn_project(__global const float *m, __global ushort *x) {
   ulong i = get_group_id(1) * get_global_size(0) + get_global_id(0);
@@ -15,15 +16,20 @@ __kernel void gdn_project(__global const float *m, __global ushort *x) {
 // activation each round to BF16; normalize queries and keys only after that rounding.
 REQD_SG __kernel void gdn_conv_bf16(__global const ushort *x, __global const ushort *qw,
                                     __global const ushort *kw, __global const ushort *vw,
-                                    __global const ushort *history, __global float *u, uint q_width) {
+                                    __global const ushort *history, __global float *u, uint q_width,
+                                    __global const StepPlan *step, ulong stride) {
   __local float red[64];
   uint c = get_global_id(0), t = get_group_id(1);
   const uint channels = get_global_size(0), end_k = (1 + GDN_U) * q_width;
+  if (step) {
+    history += step->rows[t].slot * (stride / sizeof(ushort));
+    x += t * channels;
+  }
   __global const ushort *w = c < q_width ? qw + c * 4 :
                              c < end_k ? kw + (c - q_width) * 4 : vw + (c - end_k) * 4;
   float4 taps, values;
   for (uint i = 0; i < 4; i++) {
-    uint r = t + i;
+    uint r = step ? i : t + i;
     taps[i] = bf16_to_f32(w[i]);
     values[i] = bf16_to_f32(r < 3 ? history[r * channels + c] : x[(r - 3) * channels + c]);
   }
@@ -33,8 +39,15 @@ REQD_SG __kernel void gdn_conv_bf16(__global const ushort *x, __global const ush
   u[t * channels + c] = v;
 }
 
-__kernel void gdn_save_bf16(__global const ushort *x, uint rows, __global ushort *history) {
+__kernel void gdn_save_bf16(__global const ushort *x, uint rows, __global ushort *history,
+                            __global const StepPlan *step, ulong stride) {
   uint c = get_global_id(0), channels = get_global_size(0);
+  if (step) {
+    uint t = get_group_id(1);
+    history += step->rows[t].slot * (stride / sizeof(ushort));
+    x += t * channels;
+    rows = 1;
+  }
   for (uint i = 0; i < 3; i++) {
     uint r = rows + i;
     history[i * channels + c] = r < 3 ? history[r * channels + c] : x[(r - 3) * channels + c];
@@ -54,9 +67,14 @@ __kernel void gdn_gates_bf16(__global const float *a, __global const float *b, _
 
 // One group per value head. Load all the keys once, then carry the column in registers.
 REQD_SG __kernel void gdn_decode(__global const float *u, __global const float *gb, __global float *state,
-                                 __global float *raw) {
+                                 __global float *raw, __global const StepPlan *step, ulong stride) {
   __local float q[GDN_K], k[GDN_U * GDN_K];
   const uint heads = get_num_groups(0), q_width = heads * GDN_K;
+  const uint t = get_group_id(1);
+  if (step) state += step->rows[t].slot * (stride / sizeof(float));
+  u += t * heads * (GDN_K + GDN_U * (GDN_K + GDN_V));
+  gb += t * heads * (1 + GDN_U);
+  raw += t * heads * GDN_V;
   uint h = get_group_id(0), lid = get_local_id(0), j = lid / GDN_PARTS, p = lid % GDN_PARTS;
   if (lid < GDN_K) q[lid] = u[h * GDN_K + lid];
   for (uint i = lid; i < GDN_U * GDN_K; i += get_local_size(0))

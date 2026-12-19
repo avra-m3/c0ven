@@ -69,7 +69,7 @@ class Moe {
     uint16_t *sum, *output;
   };
   void record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO first, IO second,
-              const Routes *forced, bool timed);
+              const Routes *forced, bool timed, uint32_t rows);
   // After submit, handle CPU ranks in order while both lists run. Always drain before reuse.
   double service(Pair &chain);
   MoeTimes result(uint32_t index) const;

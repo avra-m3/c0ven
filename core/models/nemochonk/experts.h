@@ -31,8 +31,8 @@ class Experts {
   void record(ze::List &list, const uint8_t *cache, uint32_t rows, std::span<const Job> jobs,
               const uint16_t *input, float *output, bool decode, size_t first_job = 0);
 
-  // One row with device-selected IDs. slots maps each ID to a cache slot or UINT32_MAX.
-  void record_decode(ze::List &list, const uint8_t *cache, const uint32_t *slots, const int32_t *ids,
+  // Device-selected IDs. slots maps each ID to a cache slot or UINT32_MAX.
+  void record_decode(ze::List &list, const uint8_t *cache, uint32_t rows, const uint32_t *slots, const int32_t *ids,
                      const uint16_t *input, float *output, uint8_t *mask, uint32_t *request);
 
  private:

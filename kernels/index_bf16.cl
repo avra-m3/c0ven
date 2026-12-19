@@ -22,10 +22,12 @@ static inline uint index_owned(uint n, uint card) {
 // LayerNorm precedes the query projection and follows the key projection. Only keys are paged.
 REQD_SG __kernel void index_norm(__global const ushort *x, __global const ushort *w, __global const ushort *b,
                                  uint width, __global ushort *out, __global const uint *pt, uint npp,
-                                 uint slot, uint pos, uint cards, uint card) {
+                                 uint slot, uint pos, uint cards, uint card, __global const StepPlan *step) {
   __local float red[64];
   uint r = get_group_id(0), d = get_local_id(0);
-  if (npp && (pos + r) / KV_PAGE_CELLS % cards != card) return;
+  pos = step ? step->rows[r].pos : pos + r;
+  if (step) slot = step->rows[r].slot;
+  if (npp && pos / KV_PAGE_CELLS % cards != card) return;
   x += r * width;
   float sum = 0.f;
   for (uint i = d; i < width; i += 128) sum += bf16_to_f32(x[i]);
@@ -35,16 +37,17 @@ REQD_SG __kernel void index_norm(__global const ushort *x, __global const ushort
     ss += t * t;
   }
   float inv = rsqrt(wg_sum(ss, red) / width + 1.e-6f);
-  ulong row = npp ? index_cell(pt, npp, slot, pos + r, cards) : r;
+  ulong row = npp ? index_cell(pt, npp, slot, pos, cards) : r;
   for (uint i = d; i < width; i += 128)
     out[row * width + i] = f32_to_bf16((bf16_to_f32(x[i]) - mean) * inv * bf16_to_f32(w[i]) + bf16_to_f32(b[i]));
 }
 
 __kernel void index_scores(__global const ushort *q, __global const ushort *keys, __global const ushort *weights,
                            __global const uint *pt, uint npp, uint slot, uint length, __global float *scores,
-                           uint cards, uint card) {
+                           uint cards, uint card, __global const StepPlan *step) {
   uint i = get_global_id(0), r = get_group_id(1), t = index_position(i, cards, card);
-  if (t >= length) return;
+  if (t >= (step ? step->rows[r].pos + 1 : length)) return;
+  if (step) slot = step->rows[r].slot;
   ulong cell = index_cell(pt, npp, slot, t, cards);
   scores[(ulong)r * length + i] = index_score(q + r * 512, keys + cell * 128, weights + r * 4);
 }
@@ -52,9 +55,9 @@ __kernel void index_scores(__global const ushort *q, __global const ushort *keys
 // Each card can contribute at most budget tokens. Counts follow from the causal prefix,
 // including the partial final page, so no count travels with the two candidate planes.
 REQD_SG __kernel void index_candidates(__global const float *scores, uint length, uint pos, uint budget,
-                                       uint card, __global uint *pairs) {
+                                       uint card, __global uint *pairs, __global const StepPlan *step) {
   __local uint hist[TOPK_HIST], scan[TOPK_WG];
-  uint r = get_group_id(0), n = index_owned(pos + r + 1, card);
+  uint r = get_group_id(0), n = index_owned((step ? step->rows[r].pos : pos + r) + 1, card);
   __global uint *ids = pairs + (ulong)r * 2 * budget;
   __global float *values = (__global float *)(ids + budget);
   uint got = topk_select(scores + (ulong)r * length, n, budget, ids, values, hist, scan);
@@ -64,9 +67,9 @@ REQD_SG __kernel void index_candidates(__global const float *scores, uint length
 
 REQD_SG __kernel void index_join(__global const uint *a, __global const uint *b, uint card, uint length,
                                  uint pos, uint budget, __global float *scores, __global uint *cells,
-                                 __global uint *count) {
+                                 __global uint *count, __global const StepPlan *step) {
   __local uint hist[TOPK_HIST], scan[TOPK_WG], ids[2 * 2048];
-  uint r = get_group_id(0), n = pos + r + 1;
+  uint r = get_group_id(0), n = (step ? step->rows[r].pos : pos + r) + 1;
   cells += (ulong)r * budget;
   if (n <= budget) {
     causal_cells(n, cells, count + r);
