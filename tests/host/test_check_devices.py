@@ -12,6 +12,11 @@ from tools.check_metrics import Comparison, Delta, Metrics
 from tools.check_public import public_view
 
 
+@pytest.mark.parametrize("version", ["192.168.1.", "192.168.1", "192.168.1.2", "10.0.0.1", "10.0.0001.2"])
+def test_runtime_rejects_address_like_values(version: str):
+    assert public_view(Devices(runtime_version=version))["runtime_version"] is None
+
+
 def test_one_visible_card():
     data = device_evidence(
         {

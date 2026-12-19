@@ -63,7 +63,7 @@ def public_view(
         "opened_count": devices.opened_count,
         "devices": None if devices.observed is None else [_device(card) for card in devices.observed],
         "runtime_version": runtime
-        if runtime and re.fullmatch(r"[0-9]{1,3}\.[0-9]{1,3}(?:\.[0-9]{1,6}|\.[0-9]{4,6}\.[0-9]{1,3})?", runtime)
+        if runtime and re.fullmatch(r"[0-9]{1,2}\.[0-9]{1,2}(?:\.[0-9]{1,6}|\.[1-9][0-9]{3,5}\.[0-9]{1,3})?", runtime)
         else None,
         "diagnostics": [_reason(d) for d in diagnostics],
     }
