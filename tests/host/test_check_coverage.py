@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from tools.check_coverage import Outcome, read_coverage, read_ctest
 from tools.check_evidence import read_evidence
 
@@ -180,6 +182,41 @@ def test_absent_edges_on_stopped_or_running_check(tmp_path: Path):
         report = read_coverage(source)
         assert report.suites["gpu"].status == "missing_evidence"
         assert report.suites["edges"].status == "not_reached"
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        '{"step":"edges","rc":8}',
+        '{"step":"claim","claim":"prompt","signs":{"long":0},"runs":[1]}',
+        '{"run":1,"arm":"B","config":"deployed","scenario":"end","failures":["stopped"]}',
+    ],
+)
+def test_later_rows_prove_gpu_stage_reached(tmp_path: Path, row: str):
+    (tmp_path / "summary.md").write_text("start to finish. Verdict: **fail: stopped**.\n")
+    (tmp_path / "results.jsonl").write_text(row + "\n")
+    (source,) = read_evidence(tmp_path).sources
+    report = read_coverage(source, {"matvec": ["matvec_test"]})
+    assert report.suites["gpu"].status == "unknown_selection"
+    assert report.suites["matvec"].status == "missing_evidence"
+    assert report.suites["matvec"].tests == {"matvec_test": Outcome("missing_evidence")}
+
+
+def test_later_log_proves_gpu_stage_reached(tmp_path: Path):
+    (tmp_path / "summary.md").write_text("start to finish. Verdict: **fail: long: first token late**.\n")
+    (tmp_path / "ctest-edges.log").write_text("1/1 Test #41: api_test .... Passed 1.00 sec\n")
+    (source,) = read_evidence(tmp_path).sources
+    assert read_coverage(source).suites["gpu"].status == "unknown_selection"
+    assert read_coverage(source, {"gpu": ["sample"]}).suites["gpu"].status == "missing_evidence"
+
+
+def test_served_edge_proves_edges_reached(tmp_path: Path):
+    (tmp_path / "summary.md").write_text("start to finish. Verdict: **fail: one-card: stopped**.\n")
+    (tmp_path / "results.jsonl").write_text(
+        '{"run":1,"arm":"B","config":"one-card","scenario":"end","failures":["stopped"]}\n'
+    )
+    (source,) = read_evidence(tmp_path).sources
+    assert read_coverage(source).suites["edges"].status == "unknown_selection"
 
 
 def test_absent_step_without_stop_evidence(tmp_path: Path):

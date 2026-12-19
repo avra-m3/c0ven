@@ -160,10 +160,20 @@ def read_coverage(source: Source, inventories: Mapping[str, Sequence[str]] | Non
     # Check stops on failure. The optional matvec command follows gpu and precedes edges.
     stopped = verdict is not None and not verdict.split("Verdict: **", 1)[1].startswith("pass")
     earlier = {"matvec": ("gpu",), "edges": ("gpu", "matvec")}
+    reached = commands | {step for step, suite in suites.items() if not suite.log_missing}
+    # Quick served runs and claims follow GPU tests but can stop the check before edges.
+    if any(row.kind in ("claim", "end") for row in source.rows):
+        reached.update(("gpu", "matvec"))
+    if any(row.kind == "end" and row.key.config in ("same-tokens", "one-card") for row in source.rows):
+        reached.add("edges")
+    for later, prior in earlier.items():
+        if later in reached:
+            reached.update(prior)
     for step, suite in suites.items():
         if step in commands or not suite.log_missing or suite.required == ():
             continue
-        if stopped or any(suites[s].status == "failed" for s in earlier.get(step, ()) if s in suites):
+        prior_failed = any(suites[s].status == "failed" for s in earlier.get(step, ()) if s in suites)
+        if step not in reached and (stopped or prior_failed):
             suite.status = "not_reached"
             suite.tests = {name: Outcome("not_reached") for name in suite.tests}
         elif suite.required is None:
