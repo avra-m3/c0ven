@@ -1,10 +1,10 @@
 """Check a change on the cards: GPU tests, served runs against main in ABBA order, the edge cases, and a verdict.
 
-    python3 tools/check.py --a <main checkout> --model <first shard> --out <dir> [--claim decode|prompt|near-full]
+    python3 -I tools/check.py --a <main checkout> --model <first shard> --out <dir>
 
 Run from the change's checkout (B); both checkouts are built (`build/`) and have their `.venv`. The steps, scenarios
 and verdicts are TESTING.md's, section "Checking a change". It stops at the first failure and writes `results.jsonl`
-and `summary.md` to `--out` as it goes. Standard library only, so any Python 3.14 runs it.
+and `summary.md` to `--out` as it goes.
 """
 
 from __future__ import annotations
@@ -15,21 +15,28 @@ import hashlib
 import http.client
 import itertools
 import json
+import math
 import os
 import re
 import signal
 import statistics
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-type Body = dict[str, Any]
-type Rec = dict[str, Any]
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools import check_ctest, fixtures
+
+Body = dict[str, Any]
+Rec = dict[str, Any]
 
 # Every configuration puts the expert arena in the host's reserved huge pages (`--hugepages`, OPTIONS.md), so the memory
 # plan counts them as room for it; a host without them keeps the arena in ordinary memory.
@@ -40,22 +47,22 @@ ONE_SLOT = ("--slots", "1", "--context", "262144", *HUGE)
 CONFIGS: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {
     "deployed": (DEPLOYED, {}),
     "one-slot": (ONE_SLOT, {}),
-    "one-card": (ONE_SLOT, {"ZE_AFFINITY_MASK": "0"}),
+    "one-card": (ONE_SLOT, {}),
     "same-tokens": ((*DEPLOYED, "--engine-arg=--deterministic", "--engine-arg=--checkpoints=0"), {}),
 }
-# The long prompts are test data under FLASH_REF_DIR (TESTING.md, test data): file name and sha256.
+PINS = fixtures.reference_pins()
+FLASH_CPU_PROJECTOR = PINS["mmproj-Qwen3.8-Flash-Next-BF16.gguf"]
+QWEN4_CPU_PROJECTOR = PINS["qwen4/mmproj-BF16.gguf"]
+FLASH_VISION = {Path(p).name: pin for p, pin in PINS.items() if p.startswith("vision/")}
+QWEN4_VISION = {Path(p).name: pin for p, pin in PINS.items() if p.startswith("qwen4/vision/")}
 LONG_FILES = {
-    "long": ("check/long-255k.json", "447e3776e994ed6a8e8dd3ede881ebf290a0cec1db1311e57ab01f6633ee8485"),
-    "long-two": ("check/prompts-2x240k.json", "e9e00097ce7be14f0198a23483584893c89cae34e78777bb3d8929a4100ae35f"),
+    key: (path, *PINS[path])
+    for key, path in (("long", "check/long-255k.json"), ("long-two", "check/prompts-2x240k.json"))
 }
 QUICK = ("short", "four", "mixed")
 EDGE_TESTS = "^(api|vision|encoder)_test$"
-NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*)_test$"
-QWEN4_GPU_TESTS = (
-    "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|yarn_kernel|"
-    "kv16|qwen4_features|qwen4_hc|qwen4_prompt_p2p|qwen4_qsa_selection|qwen4_gdn_chunk|"
-    "qwen4_dflash_provider_gpu|qwen4_terminal_fork|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl)_test$"
-)
+NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*|hugetlb_kv_ckpt)_test$"
+QWEN4_GPU_TESTS = check_ctest.QWEN4_GPU_TESTS
 QWEN4_EDGE_TESTS = "^(qwen4_api|qwen4_encoder)_test$"
 ERROR = re.compile(r"\berror\b|traceback|the engine failed|did not (publish|finish)", re.IGNORECASE)
 GAP_S = 60.0  # no token for this long while a request is open fails the run
@@ -257,7 +264,7 @@ class Client:
                 k: body["core"][k] for k in ("layer_drafts", "layer_accepted", "lookup_drafts", "lookup_accepted")
             }
             return counts if all(type(v) is int and v >= 0 for v in counts.values()) else {}
-        except OSError, http.client.HTTPException, KeyError, TypeError:
+        except (OSError, http.client.HTTPException, KeyError, TypeError):
             return {}
 
     def send(self, scenario: str, mode: str, pid: str, body: Body, first: threading.Event | None = None) -> Rec:
@@ -284,6 +291,9 @@ class Client:
                     if data == b"[DONE]":
                         break
                     chunk: Rec = json.loads(data)
+                    if chunk.get("error") is not None:
+                        err = str(chunk["error"]) or "stream error"
+                        break
                     usage = chunk.get("usage") or usage
                     choices: list[Rec] = chunk.get("choices") or []
                     for choice in choices:
@@ -334,7 +344,8 @@ class Client:
         with self.lock:
             if scenario != "warm-up":
                 self.run.requests.append(rec)
-                self.run.failures.extend(f"{scenario} {pid}: {x}" for x in bad)
+            label = scenario if scenario == "warm-up" else f"{scenario} {pid}"
+            self.run.failures.extend(f"{label}: {x}" for x in bad)
             self.write(rec)
             ttft = f"{rec['ttft']:.2f}" if rec["ttft"] is not None else "-"
             note = f" FAIL {'; '.join(bad)}" if bad else ""
@@ -481,7 +492,7 @@ def descendants(pid: int) -> list[int]:
         if d.name.isdigit():
             try:
                 ppid = int((d / "stat").read_text().rsplit(")", 1)[1].split()[1])
-            except OSError, IndexError, ValueError:
+            except (OSError, IndexError, ValueError):
                 continue
             children.setdefault(ppid, []).append(int(d.name))
     out: list[int] = []
@@ -547,6 +558,91 @@ class Stop(Exception):
     """The change fails a step; the message says why."""
 
 
+class Blocked(Stop):
+    """Required evidence or hardware is missing."""
+
+
+def _file(label: str, path: Path) -> None:
+    if not path.is_file():
+        raise Stop(f"{label}: missing or not a regular file: {path}")
+
+
+def _model(label: str, path: Path, profile: str) -> None:
+    from engine.models import qwen_family, select  # noqa: PLC0415
+
+    _file(label, path)
+    try:
+        table = qwen_family.file_table(path, None)
+        arch = table.architecture
+        width = table.field(f"{arch}.embedding_length")
+        family = select.family(arch, width)
+    except (OSError, ValueError, IndexError) as exc:
+        raise Stop(f"{label}: cannot read GGUF {path}: {exc}") from exc
+    expected = ("qwen4", 2048) if profile == "qwen4" else ("qwen4exp", 2560)
+    if (family, width) != expected:
+        raise Stop(f"{label}: expected {profile} at {path}, got {arch} with embedding length {width}")
+
+
+def _draft_pins(profile: str, kind: str) -> dict[str, tuple[int, str]]:
+    data = fixtures.downloads()
+    if kind == "mtp":
+        return fixtures.mtp_pins(data["mtp"][profile])
+    prefix = "qwen4/" if profile == "qwen4" else ""
+    files = data["files"]
+    if kind == "dflash":
+        prefix += "dflash/"
+        names = ["config.json", "model.safetensors"]
+    else:
+        names = [Path(p).name for p in files if Path(p).parent == Path(prefix) and p.endswith(".gguf")]
+    return {name: (files[prefix + name]["size"], files[prefix + name]["sha256"]) for name in names}
+
+
+def _verify_draft_file(path: Path, pin: tuple[int, str], digests: fixtures.Digests) -> None:
+    # A loose tensor directory may link to a read-only model store. Check the bytes at each selected target.
+    target = path.resolve()
+    fixtures.verify(target.parent, digests, pins={target.name: pin})
+
+
+def _drafter(label: str, directory: Path, profile: str, digests: fixtures.Digests, kind: str | None = None) -> None:
+    if not directory.is_dir():
+        raise Stop(f"{label}: missing or not a directory: {directory}")
+    weights = directory / "model.safetensors"
+    if kind == "dflash" or (kind is None and weights.is_file()):
+        _file(label, weights)
+        _file(label, directory / "config.json")
+        if profile == "qwen4" and (directory / "draft-vocab.u32").exists():
+            raise Stop(f"{label}: unpinned drafter vocabulary: {directory}/draft-vocab.u32")
+        for name, pin in _draft_pins(profile, "dflash").items():
+            _verify_draft_file(directory / name, pin, digests)
+        return
+    if weights.is_file() or (directory / "dflash-manifest.json").is_file():
+        raise Stop(f"{label}: expected flat MTP tensors, found DFlash data in {directory}")
+    manifest = directory / "mtp-manifest.json"
+    _file(label, manifest)
+    try:
+        tensors = json.loads(manifest.read_text())
+    except ValueError as exc:
+        raise Stop(f"{manifest}: {exc}") from exc
+    if not isinstance(tensors, dict) or not tensors:
+        raise Stop(f"{manifest}: expected a nonempty map of flat MTP tensors")
+    for name, entry in cast(Rec, tensors).items():
+        if not name.startswith("mtp.") or Path(name).name != name or not isinstance(entry, dict):
+            raise Stop(f"{manifest}: invalid tensor {name!r}")
+        tensor = cast(Rec, entry)
+        shape = tensor.get("shape")
+        if tensor.get("dtype") != "BF16" or not isinstance(shape, list) or not shape:
+            raise Stop(f"{manifest}: expected BF16 tensor with a shape: {name}")
+        dims = cast(list[int], shape)
+        if any(type(n) is not int or n < 1 for n in dims):
+            raise Stop(f"{manifest}: invalid shape for {name}")
+        path = directory / name
+        _file(label, path)
+        if path.stat().st_size != 2 * math.prod(dims):
+            raise Stop(f"{label}: {path} does not match BF16 shape {dims}")
+    for name, pin in _draft_pins(profile, "mtp").items():
+        _verify_draft_file(directory / name, pin, digests)
+
+
 @dataclass
 class Step:
     name: str
@@ -557,9 +653,12 @@ class Step:
 class Check:
     def __init__(self, a: argparse.Namespace) -> None:
         self.args = a
+        self.devices: int = a.devices
+        self.mask = os.environ.get("ZE_AFFINITY_MASK")
         self.qwen4 = a.test_profile == "qwen4"
         self.engine_args = [f"--engine-arg={flag}" for flag in a.engine_arg]
         self.test_env: dict[str, str] = {}
+        self.encoder_cases: list[str] = []
         if self.qwen4:
             self.test_env["QWEN4_35B_GGUF"] = str(a.model)
             if a.qwen4_dflash_dir is not None:
@@ -570,7 +669,7 @@ class Check:
         self.a: Path = a.a.resolve()
         self.out: Path = a.out.resolve()
         self.out.mkdir(parents=True, exist_ok=True)
-        self.ref_dir = Path(os.environ.get("FLASH_REF_DIR", "."))
+        self.ref_dir = Path(os.environ.get("FLASH_REF_DIR", self.b / "reference")).resolve()
         self.skip: dict[str, str] = {k: v for k, _, v in (str(s).partition("=") for s in a.skip)}
         self.runs: list[Run] = []
         self.steps: list[Step] = []
@@ -578,15 +677,12 @@ class Check:
         self.verdict = "running"
         lines = (self.b / "reference/messages.jsonl").read_text().splitlines()
         self.messages: dict[str, Rec] = {(r := json.loads(x))["id"]: r for x in lines if x.strip()}
-        self.missing = {
-            s: f"{p} missing or not its sha256"
-            for s, (p, digest) in LONG_FILES.items()
-            if not (self.ref_dir / p).is_file() or sha256(self.ref_dir / p) != digest
-        }
         self.host: Rec = {}
         self.key: Rec = {
             "a": git(self.a, "rev-parse", "HEAD"),
             "model": str(a.model),
+            "devices": self.devices,
+            "affinity": self.mask,
             "messages": sha256(self.b / "reference/messages.jsonl"),
             "scenarios": hashlib.sha256(repr((CONFIGS, LONG_FILES, QUICK)).encode()).hexdigest(),
             "extra": a.baseline_key,
@@ -595,6 +691,129 @@ class Check:
             self.key["engine_args"] = self.engine_args
         self.store: Path | None = a.baselines / f"{self.key['a']}.json" if a.baselines else None
         self.base: list[Run] = []
+
+    def preflight(self) -> None:
+        """Check selected inputs before step 2 and freeze CTest paths. Raise Stop on a missing or invalid asset."""
+        try:
+            digests = fixtures.Digests(self.args.identities)
+            self._test_inputs(digests)
+            repo = self.b / "reference"
+            names = ["kl-set.jsonl", "prompts.jsonl", "messages.jsonl"]
+            if self.qwen4:
+                names.append("qwen4-kl-base-bf16.bin")
+            else:
+                name = "kl-base-bf16.bin"
+                fixtures.verify(self.ref_dir, digests, pins={name: PINS[name]})
+            fixtures.verify(repo, digests, pins={name: PINS[name] for name in names})
+            listed: set[Path] = set()
+            if self.args.fixture_manifest:
+                listed = fixtures.verify(
+                    self.args.fixture_root or self.ref_dir,
+                    digests,
+                    manifest=self.args.fixture_manifest,
+                    requested=self.args.fixture_case,
+                )
+            if not self.args.no_served:
+                self._served_inputs(digests, listed)
+        except ImportError as exc:
+            raise Stop(f"GGUF preflight needs the project dependencies ({exc}); run uv sync --locked") from exc
+        except (ValueError, OSError) as exc:
+            raise Stop(str(exc)) from exc
+
+    def _test_inputs(self, digests: fixtures.Digests) -> None:
+        from engine.models import qwen_family  # noqa: PLC0415
+
+        args = self.args
+        qwen_family.file_table.cache_clear()
+        env = os.environ | self.test_env
+        flash = env.get("FLASH_MODEL") or env.get("CHECK_MODEL")
+        if not flash and self.qwen4:
+            raise Stop("set FLASH_MODEL or CHECK_MODEL to the Flash-Next shard for qgemm_test")
+        shared = Path(flash or args.model).absolute()
+        _model("FLASH_MODEL (CHECK_MODEL)", shared, "flash-next")
+        self.test_env["FLASH_MODEL"] = str(shared)
+        self.test_env["FLASH_REF_DIR"] = str(self.ref_dir)
+        directory = Path(env.get("FLASH_MODEL_DIR", shared.parent)).resolve()
+        self.test_env["FLASH_MODEL_DIR"] = str(directory)
+        if not self.qwen4:
+            for kind in ("dflash", "mtp"):
+                key = f"FLASH_{kind.upper()}_DIR"
+                draft = Path(env.get(key, directory / kind)).resolve()
+                _drafter(key, draft, args.test_profile, digests, kind)
+                self.test_env[key] = str(draft)
+            projector = directory / "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+            _file("encoder projector", projector)
+            fixtures.verify(directory, digests, pins={projector.name: FLASH_CPU_PROJECTOR})
+        if self.qwen4:
+            _model("QWEN4_35B_GGUF", args.model, "qwen4")
+            for kind in ("dflash", "mtp"):
+                key = f"QWEN4_{kind.upper()}_DIR"
+                if not env.get(key):
+                    raise Stop(f"missing {key}")
+                directory = Path(env[key]).resolve()
+                _drafter(key, directory, args.test_profile, digests, kind)
+                self.test_env[key] = str(directory)
+
+    def _served_inputs(self, digests: fixtures.Digests, listed: set[Path]) -> None:
+        from engine import process  # noqa: PLC0415
+        from engine.models import qwen_family  # noqa: PLC0415
+
+        args = self.args
+        _model("--model", args.model, args.test_profile)
+        try:
+            engine = process.parse_args(["--model", str(args.model), *args.engine_arg])
+        except SystemExit as exc:
+            raise Stop("invalid engine arguments") from exc
+        if engine.model != args.model:
+            raise Stop(f"engine --model {engine.model} differs from --model {args.model}")
+        if engine.backend == "native" and not engine.no_draft:
+            draft: Path | None = engine.draft_dir or qwen_family.draft_dir(engine.model, engine.table_cache)
+            if draft is not None:
+                for path in {self.a / draft, self.b / draft}:
+                    if path.is_file():
+                        try:
+                            qwen_family.read_draft_shapes(path, engine.model, engine.table_cache)
+                            shards = qwen_family.file_table(engine.model, engine.table_cache).shard_paths
+                            pins = _draft_pins(args.test_profile, "embedded")
+                            for shard in shards:
+                                if shard.name not in pins:
+                                    raise Stop(f"--draft-dir: unpinned embedded MTP shard: {shard}")
+                                _verify_draft_file(shard, pins[shard.name], digests)
+                        except (OSError, ValueError) as exc:
+                            raise Stop(f"--draft-dir: {path}: {exc}") from exc
+                    else:
+                        _drafter("--draft-dir", path, args.test_profile, digests)
+
+        claim = {"prompt": "long", "near-full": "long-two"}.get(args.claim)
+        pins = {p: (size, h) for s, (p, size, h) in LONG_FILES.items() if s == claim or not self.skip.get(s)}
+        fixtures.verify(self.ref_dir, digests, pins=pins)
+        if self.qwen4:
+            projector = args.model.parent / "mmproj-BF16.gguf"
+            vision = self.b / "reference/qwen4/vision"
+        else:
+            directory = Path(self.test_env["FLASH_MODEL_DIR"])
+            projector = directory / "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+            vision = self.ref_dir / "vision"
+        _file("encoder projector", projector)
+        if not os.access(projector, os.R_OK):
+            raise Stop(f"cannot read encoder projector: {projector}")
+        directories = {path.parent.resolve() for path in listed if path.suffix == ".emb"}
+        if len(directories) > 1:
+            raise Stop("select encoder answers in one directory with --fixture-case")
+        vision = next(iter(directories), vision.resolve())
+        if not vision.is_dir():
+            raise Stop(f"missing encoder reference directory: {vision}")
+        pins = QWEN4_VISION if self.qwen4 else FLASH_VISION
+        if self.qwen4:
+            fixtures.verify(projector.parent, digests, pins={projector.name: QWEN4_CPU_PROJECTOR})
+        listed |= fixtures.verify(vision, digests, pins=pins)
+        # Match directory aliases, but keep a distinct name for an unlisted symlink to a listed answer.
+        listed = {path.parent.resolve() / path.name for path in listed}
+        for path in vision.iterdir():
+            if path.name.endswith(".emb") and path not in listed:
+                raise Stop(f"unlisted encoder reference: {path}")
+        self.encoder_cases = sorted(path.stem for path in listed if path.parent == vision and path.suffix == ".emb")
+        self.test_env["ENGINE_ENCODER_REF_DIR"] = str(vision)
 
     def fingerprint(self) -> Rec:
         info = {x.split(":")[0]: int(x.split()[1]) for x in Path("/proc/meminfo").read_text().splitlines()}
@@ -645,19 +864,37 @@ class Check:
     def tree(self, arm: str) -> Path:
         return self.a if arm == "A" else self.b
 
+    def _gpu_env(self, *, one_card: bool = False) -> dict[str, str]:
+        if os.environ.get("ZE_AFFINITY_MASK") != self.mask:
+            raise Blocked("ZE_AFFINITY_MASK changed during the check")
+        env = os.environ | {"ENGINE_EXPECT_GPUS": str(1 if one_card else self.devices)}
+        if one_card and self.devices > 1:
+            first = "0" if self.mask is None else self.mask.split(",")[0]
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", first):
+                raise Blocked("cannot narrow ZE_AFFINITY_MASK for one-card")
+            env["ZE_AFFINITY_MASK"] = first
+        return env
+
     def ctest(self, name: str, args: Sequence[str], *, extra_env: dict[str, str] | None = None) -> str:
-        log = self.out / f"ctest-{name}.log"
-        env = os.environ | {"ENGINE_EXPECT_GPUS": "2"} | self.test_env | (extra_env or {})
-        with log.open("wb") as f:
-            cmd = ["ctest", *args, "--output-on-failure"]
-            rc = subprocess.run(cmd, check=False, cwd=self.b / "build", env=env, stdout=f, stderr=subprocess.STDOUT)
-            rc = rc.returncode
-        text = log.read_text(errors="replace")
-        line = next((x.strip() for x in text.splitlines() if "tests passed" in x), f"rc {rc}")
+        env = self._gpu_env() | self.test_env | (extra_env or {})
+        row = check_ctest.run(self.b / "build", self.out, self.args.test_profile, name, args, env=env)
+        line = row["summary"]
+        verdict = row["verdict"]
+        if name == "edges" and row["returncode"] is not None:
+            test = "qwen4_encoder_test" if self.qwen4 else "encoder_test"
+            output = row["results"][test].pop("output", "")
+            evidence = check_ctest.encoder(self.args.test_profile, self.encoder_cases, output)
+            self.write(evidence)
+            line += f"; {evidence['summary']}"
+            if verdict == "pass" or evidence["verdict"] == "fail":
+                verdict = evidence["verdict"]
+        self.write(row)
         say(f"  {line}")
-        self.write({"step": name, "rc": rc, "summary": line})
-        if rc:
-            raise Stop(f"{line} ({log})")
+        self.write({"step": name, "rc": row["returncode"], "summary": line})
+        if verdict == "blocked":
+            raise Blocked(line)
+        if verdict == "fail":
+            raise Stop(line)
         return line
 
     def served(self, arm: str, config: str, scenarios: Sequence[str]) -> Run:
@@ -665,7 +902,11 @@ class Check:
         self.runs.append(run)
         tree = self.tree(arm)
         flags, extra = CONFIGS[config]
-        env = os.environ | extra | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so")}
+        env = (
+            self._gpu_env(one_card=config == "one-card")
+            | extra
+            | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so")}
+        )
         cmd = [
             str(tree / ".venv/bin/python"),
             "-m",
@@ -709,6 +950,24 @@ class Check:
             if proc.poll() is None and not run.failures:
                 run.load_s = time.monotonic() - t0
                 say(f"  loaded in {run.load_s:.1f} s")
+                try:
+                    status, metrics = client.get("/metrics")
+                    cards = metrics["engine"]["cards"] if status == 200 else None
+                except (OSError, http.client.HTTPException, KeyError, TypeError) as exc:
+                    raise Blocked(f"cannot verify server card count: {exc}") from exc
+                expected = env["ENGINE_EXPECT_GPUS"]
+                self.write(
+                    {
+                        "note": "cards",
+                        "event": "cards",
+                        "v": 1,
+                        "run": run.n,
+                        "expected_cards": int(expected),
+                        "cards": cards,
+                    }
+                )
+                if str(cards) != expected:
+                    raise Blocked(f"server expected {expected} cards, observed {cards}")
                 client.send(
                     "warm-up",
                     "alone",
@@ -720,9 +979,9 @@ class Check:
                     },
                 )
                 for s in scenarios:
-                    run_scenario(s, client, self.messages, self.ref_dir)
                     if run.failures:
                         break
+                    run_scenario(s, client, self.messages, self.ref_dir)
             elif proc.poll() is not None and not run.failures:
                 run.failures.append(f"server exited with {proc.returncode} while loading")
         finally:
@@ -845,23 +1104,18 @@ class Check:
             ran = f"decode, {rounds} rounds deployed: short, four, mixed"
             yield self.claim_step(ran, signs, runs, QUICK)
         elif claim == "prompt":
-            runs = self.needs("long", lambda: self.round("one-slot", ["long"]))
+            runs = self.round("one-slot", ["long"])
             self.save_base(runs)
             signs = {"long": far_apart(self.times(runs, "A", "long", True), self.times(runs, "B", "long", True))}
             yield self.claim_step("prompt, one round one slot: long (first token)", signs, runs, ["long"])
         elif claim == "near-full":
-            runs = self.needs("long-two", lambda: self.round("deployed", ["long-two"]))
+            runs = self.round("deployed", ["long-two"])
             signs = {"long-two": far_apart(self.times(runs, "A", "long-two"), self.times(runs, "B", "long-two"))}
             yield self.claim_step("near full, one round deployed: long-two", signs, runs, ["long-two"])
         if self.args.rounding:
             yield self.kl_ab()
             if claim == "prompt":
                 yield self.kl_ab(prompt=512)
-
-    def needs(self, scenario: str, then: Callable[[], list[Run]]) -> list[Run]:
-        if scenario in self.missing:
-            raise Stop(f"{scenario} cannot run: {self.missing[scenario]}")
-        return then()
 
     def claim_step(self, ran: str, signs: dict[str, int], runs: Sequence[Run], scenarios: Sequence[str]) -> Step:
         words = {1: "faster", 0: "level", -1: "slower"}
@@ -875,7 +1129,7 @@ class Check:
         mode = f"prompt={prompt}" if prompt else "decode only"
         prefix = f"kl-prompt-{prompt}" if prompt else "kl"
         model_var = "QWEN4_35B_GGUF" if self.qwen4 else "FLASH_MODEL"
-        env = os.environ | {model_var: str(self.args.model.resolve())}
+        env = self._gpu_env() | {model_var: str(self.args.model)}
         test = "qwen4_kl_test" if self.qwen4 else "kl_test"
         base = self.b / "reference/qwen4-kl-base-bf16.bin" if self.qwen4 else self.ref_dir / "kl-base-bf16.bin"
         dumps = {arm: self.out / f"{prefix}-{arm}.bin" for arm in "AB"}
@@ -885,17 +1139,22 @@ class Check:
             with log.open("wb") as f:
                 cmd = [
                     str(self.tree(arm) / f"build/core/tests/{test}"),
-                    "../reference/kl-set.jsonl",
+                    str(self.b / "reference/kl-set.jsonl"),
                     str(base),
-                    "2",
+                    str(self.devices),
                     str(prompt),
                     str(dump),
                 ]
                 rc = subprocess.run(
                     cmd, check=False, cwd=self.tree(arm) / "build", env=env, stdout=f, stderr=subprocess.STDOUT
                 ).returncode
+            if rc == 77:
+                raise Blocked(f"{test} {mode} skipped on {arm} ({log})")
             if rc:
                 raise Stop(f"{test} {mode} on {arm} rc {rc} ({log})")
+            cards = check_ctest.kl_cards(log.read_text(errors="replace"))
+            if cards != self.devices:
+                raise Blocked(f"{test} on {arm}: expected {self.devices} cards, observed {cards} ({log})")
         out = subprocess.run(
             [str(self.b / f"build/core/tests/{test}"), "--ab", str(base), str(dumps["A"]), str(dumps["B"])],
             check=False,
@@ -915,7 +1174,7 @@ class Check:
         not_run: list[str] = []
         if self.qwen4:
             say("edges: qwen4_api_test, qwen4_encoder_test")
-            results.append(f"tests {self.ctest('edges', ['--no-tests=error', '-R', QWEN4_EDGE_TESTS])}")
+            results.append(f"tests {self.ctest('edges', ['-R', QWEN4_EDGE_TESTS])}")
         else:
             say("edges: api_test, vision_test, encoder_test")
             results.append(f"tests {self.ctest('edges', ['-R', EDGE_TESTS])}")
@@ -928,7 +1187,7 @@ class Check:
         ):
             if scenario in ran:
                 continue
-            why = self.skip.get(scenario) or self.missing.get(scenario)
+            why = self.skip.get(scenario)
             if why:
                 not_run.append(f"{scenario} ({why})")
                 say(f"edges: {scenario} not run: {why}")
@@ -958,6 +1217,13 @@ class Check:
     def main(self) -> int:
         say(f"check of {head(self.b)} against {head(self.a)}")
         try:
+            try:
+                self.preflight()
+            except Stop as exc:
+                raise Blocked(f"preflight: {exc}") from exc
+            if self.args.preflight_only:
+                say("preflight passed")
+                return 0
             self.steps.append(self.step2())
             quick: list[Run] = []
             if not self.args.no_served:
@@ -970,6 +1236,8 @@ class Check:
                 self.steps.append(self.step5(ran))
             not_run = any("not run" in s.verdict for s in self.steps)
             self.verdict = "pass, with edges not run" if not_run else "pass"
+        except Blocked as e:
+            self.verdict = f"blocked: {e}"
         except Stop as e:
             self.verdict = f"fail: {e}"
         say(self.verdict)
@@ -986,7 +1254,9 @@ class Check:
             "| Step | What ran | Verdict |",
             "| --- | --- | --- |",
         ]
-        lines += [f"| {s.name} | {s.ran.replace('|', r'\|')} | {s.verdict} |" for s in self.steps]
+        for step in self.steps:
+            ran = step.ran.replace("|", r"\|")
+            lines.append(f"| {step.name} | {ran} | {step.verdict} |")
         lines += [
             "",
             "| Run | Arm | Config | Start (UTC) | Scenario | Time, s | First token, s | Decode, tokens/s | "
@@ -1023,7 +1293,19 @@ def client_ready(client: Client, proc: subprocess.Popen[bytes]) -> bool | None:
 def main() -> None:
     p = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     p.add_argument("--a", type=Path, required=True, help="main's checkout, built, the A arm")
-    p.add_argument("--model", type=Path, default=os.environ.get("FLASH_MODEL"), help="the first shard (FLASH_MODEL)")
+    p.add_argument(
+        "--devices",
+        type=int,
+        choices=(1, 2),
+        default=2,
+        help="required visible GPU count (default: 2); select devices with ZE_AFFINITY_MASK",
+    )
+    p.add_argument("--model", type=Path, help="the first shard (defaults to the profile's model variable)")
+    p.add_argument("--preflight-only", action="store_true", help="check inputs without running tests or servers")
+    p.add_argument("--fixture-manifest", type=Path, help="trusted cases for this check")
+    p.add_argument("--fixture-root", type=Path, help="bundle root (defaults to FLASH_REF_DIR)")
+    p.add_argument("--fixture-case", action="append", help="case to verify; repeat for more (default: all)")
+    p.add_argument("--identities", type=Path, help="trusted cache from tools.check_fetch or tools.fixtures verify")
     p.add_argument("--out", type=Path, required=True, help="directory for results.jsonl, summary.md and the logs")
     p.add_argument(
         "--test-profile", choices=("flash-next", "qwen4"), default="flash-next", help="which model tests to run"
@@ -1048,13 +1330,28 @@ def main() -> None:
     p.add_argument("--pause", type=float, default=10, help="seconds between runs, for the cards to settle")
     p.add_argument("--mem-floor", type=float, default=22, help="GiB of MemAvailable under which a run is stopped")
     a = p.parse_args()
+    if (a.fixture_root or a.fixture_case) and not a.fixture_manifest:
+        p.error("--fixture-manifest is needed for bundle options")
     if a.model is None:
-        p.error("--model or FLASH_MODEL is needed")
+        key = "QWEN4_35B_GGUF" if a.test_profile == "qwen4" else "FLASH_MODEL"
+        model = os.environ.get(key) or (os.environ.get("CHECK_MODEL") if key == "FLASH_MODEL" else None)
+        if not model:
+            p.error(f"--model or {key} is needed")
+        a.model = Path(model)
+    # Flash-Next snapshots name the other shards and locate the drafter relative to the link, not its blob.
+    a.model = a.model.resolve() if a.test_profile == "qwen4" else a.model.absolute()
     if a.test_profile == "qwen4":
-        a.model = a.model.resolve()
         for name in ("qwen4_dflash_dir", "qwen4_mtp_dir"):
             if (path := getattr(a, name)) is not None:
                 setattr(a, name, path.resolve())
+    # The standalone entry point also runs under an isolated system Python. Only the GGUF checks need the venv.
+    if __name__ == "__main__":
+        venv = Path(__file__).resolve().parents[1] / ".venv"
+        python = venv / "bin/python"
+        if python.is_file() and Path(sys.prefix).resolve() != venv.resolve():
+            os.execv(python, [str(python), "-I", __file__, *sys.argv[1:]])
+        if sys.version_info < (3, 14):
+            p.error("GGUF preflight needs Python 3.14 and the project dependencies; run uv sync --locked")
     raise SystemExit(Check(a).main())
 
 

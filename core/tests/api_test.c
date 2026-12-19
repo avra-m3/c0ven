@@ -186,8 +186,9 @@ int main(int argc, char **argv) {
   CHECK(argc <= 2, "usage: qwen4_api_test [first shard]");
   const char *model = argc == 2 ? argv[1] : getenv("QWEN4_35B_GGUF");
 #else
-  CHECK(argc == 2, "usage: api_test <first shard>");
-  const char *model = argv[1];
+  CHECK(argc <= 2, "usage: api_test [first shard]");
+  const char *model = argc == 2 ? argv[1] : getenv("FLASH_MODEL");
+  if (!model) model = "/models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf";
 #endif
   FILE *f = model ? fopen(model, "rb") : NULL;
   if (!f) {
