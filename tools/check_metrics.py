@@ -1,4 +1,8 @@
-"""Reproduce saved check timings. A leg contributes at most once to each scenario."""
+"""Reproduce saved check timings. A leg contributes at most once to each scenario.
+
+Failed legs stay in their population and its medians. Every affected delta names the
+failed arms, even for a candidate screen without a baseline. Such deltas are descriptive only.
+"""
 
 import math
 import re
@@ -8,10 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-from tools.check import Run
+from tools.check import QUICK, Run
 from tools.check_evidence import Evidence, Record, Row, Source
 
-type Population = Literal["candidate", "historical", "paired", "diagnostic"]
+type Population = Literal["candidate", "historical", "paired", "check rounds", "diagnostic"]
 type Output = tuple[str, str, str]  # mode, request id, streamed text and tool data sha (not a token trace)
 
 
@@ -59,7 +63,7 @@ class Arm:
 
 @dataclass(frozen=True)
 class Delta:
-    """Percent change from A to B, preferred direction and reason if unavailable."""
+    """Percent change from A to B, preferred direction and reason if unavailable or affected by failure."""
 
     percent: float | None
     better: Literal["lower", "higher"]
@@ -115,10 +119,8 @@ def _sample(run: int | None, arm: str | None, rows: list[Row], requests: list[Re
             rates[name] = _number(counts.get("rate")) if verified and verified > 0 else None
 
     durations = [v for r in requests if (v := _number(r.get("seconds"))) is not None]
-    ttfts = [_number(r.get("ttft")) for r in requests]
+    ttfts = [v for r in requests if (v := _number(r.get("ttft"))) is not None]
     speeds = [v for r in requests if (v := _number(r.get("decode_tps")))]
-    # Run uses zero for missing TTFT and an empty rate list. Keep its display values, but
-    # distinguish them from observations when summarising legs.
     return Sample(
         run,
         arm,
@@ -127,9 +129,9 @@ def _sample(run: int | None, arm: str | None, rows: list[Row], requests: list[Re
         failed,
         rates,
         max(durations, default=None) if len(durations) == len(requests) else None,
-        max((t or 0.0 for t in ttfts), default=None),
-        statistics.fmean(speeds) if speeds else (0.0 if requests else None),
-        sum(t is not None for t in ttfts),
+        max(ttfts, default=None),
+        statistics.fmean(speeds) if speeds else None,
+        len(ttfts),
         len(speeds),
     )
 
@@ -145,8 +147,8 @@ def _arm(legs: list[Sample]) -> Arm:
         legs,
         sum(leg.failed for leg in legs),
         _range(leg.seconds for leg in legs),
-        _range(leg.first_token for leg in legs if leg.ttft_count),
-        _range(leg.decode for leg in legs if leg.decode_count),
+        _range(leg.first_token for leg in legs),
+        _range(leg.decode for leg in legs),
         {name: _range(leg.rates.get(name) for leg in legs) for name in sources},
     )
 
@@ -156,11 +158,12 @@ def _compare(legs: list[Sample], population: Population) -> Comparison:
     for leg in legs:
         grouped.setdefault(leg.arm, []).append(leg)
     arms = {arm: _arm(samples) for arm, samples in grouped.items()}
+    failures = [f"failed leg in {arm}" for arm, summary in arms.items() if summary.failed]
     deltas: dict[str, Delta] = {}
     for metric in ("seconds", "first_token", "decode"):
         reason = next((f"missing arm {arm}" for arm in ("A", "B") if arm not in arms), None)
         percent = None
-        if not reason and population != "paired":
+        if not reason and population not in ("paired", "check rounds"):
             reason = "unpaired evidence"
         if not reason:
             a, b = (getattr(arms[arm], metric).median for arm in ("A", "B"))
@@ -170,6 +173,8 @@ def _compare(legs: list[Sample], population: Population) -> Comparison:
                 reason = "zero baseline"
             else:
                 percent = 100 * (b / a - 1)
+        if failures:
+            reason = "; ".join([reason, *failures] if reason else failures)
         deltas[metric] = Delta(percent, "higher" if metric == "decode" else "lower", reason)
     return Comparison(arms, deltas)
 
@@ -223,9 +228,45 @@ def _samples(source: Source) -> Iterable[tuple[str | None, str | None, Sample]]:
             yield config, scenario, _sample(run, arm, records + ends, requests, failed)
 
 
+def _root_populations(source: Source, samples: list[tuple[str | None, str | None, Sample]]) -> dict[int, Population]:
+    """Index complete check rounds and screens by the scenario's first line in results.jsonl."""
+    suspect = {d.line for d in source.diagnostics if not d.is_outcome and d.reason != "repeated row"}
+    bad_runs = {r.key.run for r in source.rows if r.line in suspect}
+    groups: dict[tuple[str | None, str | None], list[Sample]] = {}
+    for config, name, leg in samples:
+        groups.setdefault((config, name), []).append(leg)
+    result: dict[int, Population] = {}
+    for (config, name), legs in groups.items():
+        order = "".join(leg.arm if leg.arm in ("A", "B") else "?" for leg in legs)
+        # A stored screen can precede the fresh quick or decode rounds.
+        start = 0
+        if order == "B" * len(legs):
+            start = len(legs)
+        elif config == "deployed" and name in QUICK and order.startswith("BBA"):
+            start = 2
+        for leg in legs[:start]:
+            if leg.run not in bad_runs:
+                result[leg.rows[0].line] = "candidate"
+
+        # long_against_main starts with B. A prompt claim instead uses Check.round.
+        pattern = "BA" if (config, name, order) == ("one-slot", "long", "BA") else "ABBA"
+        for offset in range(start, len(legs), len(pattern)):
+            if not order.startswith(pattern, offset):
+                break
+            batch = legs[offset : offset + len(pattern)]
+            first = batch[0].run
+            if first is None or any(
+                leg.run != first + i or leg.run in bad_runs or leg.seconds is None for i, leg in enumerate(batch)
+            ):
+                continue
+            for leg in batch:
+                result[leg.rows[0].line] = "check rounds"
+    return result
+
+
 def summarize(evidence: Evidence, stored: Sequence[Run] = ()) -> dict[Group, Metrics]:
     """Summarise one check and optional Run.from_stored baselines without modifying either.
-    Only complete ABBA blocks support comparisons. Unmapped reruns and incomplete evidence are diagnostic.
+    Compare complete ABBA blocks separately from root check rounds. Unmapped reruns and partial rounds are diagnostic.
     """
     groups: dict[Group, list[Sample]] = {}
     samples_by_source = {s.directory: list(_samples(s)) for s in evidence.sources}
@@ -242,8 +283,7 @@ def summarize(evidence: Evidence, stored: Sequence[Run] = ()) -> dict[Group, Met
             paired.update((s.directory, config, scenario) for s in block.legs)
     for source in evidence.sources:
         samples = samples_by_source[source.directory]
-        suspect = {d.line for d in source.diagnostics if not d.is_outcome and d.reason != "repeated row"}
-        suspect_processes = {(r.key.run, r.key.arm, r.key.config) for r in source.rows if r.line in suspect}
+        root = _root_populations(source, samples) if source is evidence.sources[0] else {}
         malformed = any(d.reason == "invalid JSON" for d in source.diagnostics)
         for config, scenario, sample in samples:
             population: Population = "diagnostic"
@@ -252,12 +292,8 @@ def summarize(evidence: Evidence, stored: Sequence[Run] = ()) -> dict[Group, Met
                 if source.leg and (source.directory, config, scenario) in paired:
                     population = "paired"
                     investigation = source.leg.block.parent / source.leg.group
-                elif (
-                    source is evidence.sources[0]
-                    and (sample.run, sample.arm, config) not in suspect_processes
-                    and all(s.arm == "B" for c, name, s in samples if (c, name) == (config, scenario))
-                ):
-                    population = "candidate"
+                else:
+                    population = root.get(sample.rows[0].line, "diagnostic")
             groups.setdefault(Group(population, config, scenario, investigation), []).append(sample)
     for run in stored:
         for name in run.scenarios:

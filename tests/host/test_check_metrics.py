@@ -67,7 +67,8 @@ def test_paired(tmp_path: Path):
     assert b.first_token == Range(2, 4, 3, 5)
     assert a.decode == Range(2, 25, 20, 30)
     assert b.decode == Range(2, 17.5, 15, 20)
-    assert comparison.deltas["seconds"] == Delta(50, "lower", None)
+    assert comparison.deltas["seconds"] == Delta(50, "lower", "failed leg in B")
+    assert all(delta.reason == "failed leg in B" for delta in comparison.deltas.values())
     assert comparison.deltas["decode"].percent == pytest.approx(-30)
     assert b.failed == 1
     assert b.legs[0].failed
@@ -83,6 +84,7 @@ def test_paired(tmp_path: Path):
     assert metrics.shared[x].arms["A"].decode.median == 10
     assert list(metrics.matching) == [(x, y)]
     assert metrics.matching[x, y].arms["B"].seconds == Range(1, 20, 20, 20)
+    assert metrics.matching[x, y].deltas["seconds"].reason == "failed leg in B"
     for leg in a.legs + b.legs:
         original = Run(1, "B", "simple", ("batch",), requests=leg.requests)
         assert leg.seconds == original.seconds("batch")
@@ -94,9 +96,62 @@ def test_no_observations(tmp_path: Path):
     _write(tmp_path, "B", [_request("x", 3, None, None, "a"), _request("y", 2, None, 0, "b")])
     (group,) = summarize(read_evidence(tmp_path)).values()
     arm = group.all_legs.arms["B"]
-    assert arm.legs[0].decode == 0
-    assert arm.legs[0].first_token == 0
+    assert arm.legs[0].decode is None
+    assert arm.legs[0].first_token is None
     assert arm.first_token == arm.decode == Range(0, None, None, None)
+
+
+def test_failed_candidate(tmp_path: Path):
+    _write(tmp_path, "B", [_request("x", 3, 1, 7, "a")], failed=True)
+    screen = summarize(read_evidence(tmp_path))[Group("candidate", "simple", "batch", tmp_path)].all_legs
+    assert screen.arms["B"].failed == 1
+    assert screen.arms["B"].decode == Range(1, 7, 7, 7)
+    assert screen.deltas["decode"] == Delta(None, "higher", "missing arm A; failed leg in B")
+
+
+def _root_run(run: int, arm: str, config: str, names: tuple[str, ...], rate: int) -> list[Record]:
+    base = {"run": run, "arm": arm, "config": config}
+    rows: list[Record] = []
+    for name in names:
+        scenario = base | {"scenario": name}
+        rows.append(scenario | _request("x", 6, 2, rate, "f"))
+        rows.append(scenario | {"draft_acceptance": None})
+    rows.append(base | {"scenario": "end", "failures": []})
+    return rows
+
+
+@pytest.mark.parametrize("screen", [False, True])
+def test_root_quick_and_claim_rounds(tmp_path: Path, screen: bool):
+    names = ("short", "four", "mixed")
+    rows: list[Record] = []
+    if screen:
+        for n in (1, 2):
+            rows.extend(_root_run(n, "B", "deployed", names, 3))
+    # A rates 8,12,16,20: median 14. B rates 4,6,8,10: median 7, down 50%.
+    for n, (arm, rate) in enumerate(zip("ABBAABBA", (8, 4, 6, 12, 16, 8, 10, 20), strict=True), 3 if screen else 1):
+        rows.extend(_root_run(n, arm, "deployed", names, rate))
+    (tmp_path / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    groups = summarize(read_evidence(tmp_path))
+    assert len(groups) == (6 if screen else 3)
+    for name in names:
+        rounds = groups[Group("check rounds", "deployed", name, tmp_path)].all_legs
+        assert rounds.arms["A"].decode == Range(4, 14, 8, 20)
+        assert rounds.arms["B"].decode == Range(4, 7, 4, 10)
+        assert rounds.deltas["decode"] == Delta(-50, "higher", None)
+        if screen:
+            candidate = groups[Group("candidate", "deployed", name, tmp_path)].all_legs
+            assert [leg.run for leg in candidate.arms["B"].legs] == [1, 2]
+
+
+def test_root_long_and_interrupted_round(tmp_path: Path):
+    rows = _root_run(1, "B", "one-slot", ("long",), 15) + _root_run(2, "A", "one-slot", ("long",), 10)
+    rows += _root_run(3, "A", "deployed", ("long-two",), 10) + _root_run(4, "B", "deployed", ("long-two",), 20)
+    (tmp_path / "results.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    groups = summarize(read_evidence(tmp_path))
+    long = groups[Group("check rounds", "one-slot", "long", tmp_path)].all_legs
+    assert long.deltas["decode"] == Delta(50, "higher", None)
+    partial = groups[Group("diagnostic", "deployed", "long-two", tmp_path)].all_legs
+    assert partial.deltas["decode"] == Delta(None, "higher", "unpaired evidence")
 
 
 def test_partial_scenario(tmp_path: Path):
