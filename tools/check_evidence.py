@@ -198,7 +198,7 @@ def _check(source: Source) -> None:
         runs.setdefault(process, row.line)
         if row.kind == "end":
             ends.add(process)
-            if "failures" not in data:
+            if data.get("failures") is None:
                 issues.append(Diagnostic("missing failures", row.line))
             elif data["failures"]:
                 issues.append(Diagnostic("failed process", row.line))

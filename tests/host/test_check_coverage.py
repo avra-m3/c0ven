@@ -52,9 +52,29 @@ def test_failure_and_list_only_skip(tmp_path: Path):
     suite = read_ctest(log, ["missing", "broken", "optional"])
     assert suite.status == "failed"
     assert suite.tests == {
-        "missing": Outcome("skipped", (1,)),
-        "broken": Outcome("failed", (2,)),
+        "missing": Outcome("failed", (1,)),
+        "broken": Outcome("failed", (2, 6), "Failed"),
         "optional": Outcome("skipped", (4,), "Disabled"),
+    }
+
+
+def test_list_only_outcomes(tmp_path: Path):
+    log = tmp_path / "ctest-gpu.log"
+    log.write_text(
+        "The following tests did not run:\n"
+        "\t 3 - optional (Skipped)\n"
+        "\t 4 - missing (Not Run)\n\n"
+        "The following tests FAILED:\n"
+        "\t 5 - slow (Timeout)\n"
+        "\t 6 - broken (Failed)\n"
+    )
+    suite = read_ctest(log)
+    assert suite.status == "failed"
+    assert suite.tests == {
+        "optional": Outcome("skipped", (2,), "Skipped"),
+        "missing": Outcome("failed", (3,), "Not Run"),
+        "slow": Outcome("failed", (6,), "Timeout"),
+        "broken": Outcome("failed", (7,), "Failed"),
     }
 
 
@@ -87,6 +107,19 @@ def test_missing_log_and_explicit_empty_inventory(tmp_path: Path):
     assert report.suites["gpu"].status == "missing_evidence"
     assert report.suites["gpu"].tests == {"required": Outcome("missing_evidence")}
     assert report.suites["edges"].status == "not_applicable"
+
+
+def test_command_failure_without_log(tmp_path: Path):
+    (tmp_path / "results.jsonl").write_text('{"step":"gpu","rc":8,"summary":"rc 8"}\n')
+    (source,) = read_evidence(tmp_path).sources
+    suite = read_coverage(source, {"gpu": ["required"]}).suites["gpu"]
+    assert suite.status == "failed"
+    assert suite.log_missing
+    assert suite.tests == {"required": Outcome("missing_evidence")}
+    unknown = read_coverage(source).suites["gpu"]
+    assert unknown.status == "failed"
+    assert unknown.log_missing
+    assert unknown.tests == {}
 
 
 def test_command_failure_and_omissions(tmp_path: Path):

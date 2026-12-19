@@ -25,12 +25,13 @@ class Outcome:
 
 @dataclass
 class Suite:
-    """Log path, ordered required names (None if unknown), suite status and outcomes keyed by test name."""
+    """Log path, ordered required names (None if unknown), status, outcomes by name and whether the log was absent."""
 
     log: Path
     required: tuple[str, ...] | None
     status: Status
     tests: dict[str, Outcome]
+    log_missing: bool = False
 
 
 @dataclass
@@ -45,7 +46,7 @@ class Coverage:
 _RESULT = re.compile(
     r"\s*(\d+)/(\d+)\s+Test\s+#\d+:\s+(.+?)\s+\.+\s*(?:\*+)?"
     r"(Passed|Skipped|Not Run|Failed|Timeout|Exception|Subprocess aborted|SEGFAULT|ILLEGAL|INTERRUPT|NUMERICAL)"
-    r"\b(?:(.*?)\s+[\d.]+\s+sec|\s+\((Disabled)\))\s*$"
+    r"\b(?:(.*?)\s+[\d.]+\s+sec|\s+\((Disabled|Skipped)\))\s*$"
 )
 _LISTED = re.compile(r"\s*\d+\s+-\s+(.+?)\s+\((.+)\)\s*$")
 
@@ -66,9 +67,11 @@ def read_ctest(log: Path, inventory: Sequence[str] | None = None) -> Suite:
     """
     required = tuple(inventory) if inventory is not None else None
     tests: dict[str, Outcome] = {}
+    log_missing = False
     try:
         lines = log.read_text(errors="replace").splitlines()
     except FileNotFoundError:
+        log_missing = True
         lines = []
     listed = False
     done = total = 0
@@ -80,15 +83,16 @@ def read_ctest(log: Path, inventory: Sequence[str] | None = None) -> Suite:
             status: Status = "failed"
             if label == "Passed":
                 status = "passed"
-            elif label in ("Skipped", "Not Run"):
+            elif label == "Skipped" or (label == "Not Run" and detail.strip("()") in ("Disabled", "Skipped")):
                 status = "skipped"
             _record(tests, name, Outcome(status, (number,), detail or None))
         elif listed and (match := _LISTED.match(line)):
-            _record(tests, match[1], Outcome("skipped", (number,), match[2]))
+            status = "skipped" if match[2] in ("Skipped", "Disabled") else "failed"
+            _record(tests, match[1], Outcome(status, (number,), match[2]))
         elif match := re.match(r"\s*Start\s+\d+:\s+(.+)", line):
             started.add(match[1].strip())
         else:
-            listed = line.strip() == "The following tests did not run:"
+            listed = line.strip() in ("The following tests did not run:", "The following tests FAILED:")
 
     # A hole in a complete log is different from the unseen tail of an interrupted ordered run.
     if required is not None:
@@ -106,7 +110,7 @@ def read_ctest(log: Path, inventory: Sequence[str] | None = None) -> Suite:
     else:
         priority = ("missing_evidence", "not_reached", "skipped", "passed")
         status = min(tests.values(), key=lambda item: priority.index(item.status)).status
-    return Suite(log, required, status, tests)
+    return Suite(log, required, status, tests, log_missing)
 
 
 def read_coverage(source: Source, inventories: Mapping[str, Sequence[str]] | None = None) -> Coverage:
@@ -127,8 +131,7 @@ def read_coverage(source: Source, inventories: Mapping[str, Sequence[str]] | Non
             omitted[match[1]] = Outcome("omitted", (row.line,), match[2], row.file)
     suites = {step: read_ctest(source.directory / f"ctest-{step}.log", inventories.get(step)) for step in sorted(steps)}
     for step in failed:
-        if suites[step].status != "missing_evidence":
-            suites[step].status = "failed"
+        suites[step].status = "failed"
 
     verdict = None
     summary = source.directory / "summary.md"

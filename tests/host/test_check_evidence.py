@@ -91,6 +91,13 @@ def test_end_without_failures_is_unknown(tmp_path: Path):
     assert paired.legs[1].diagnostics == [Diagnostic("missing failures", 2)]
 
 
+def test_end_with_null_failures_is_unknown(tmp_path: Path):
+    write(block(tmp_path) / "2-B", REQUEST, END | {"failures": None})
+    (paired,) = read_evidence(tmp_path).blocks
+    assert paired.excluded
+    assert paired.legs[1].diagnostics == [Diagnostic("missing failures", 2)]
+
+
 def test_invalid_run(tmp_path: Path):
     write(tmp_path, REQUEST | {"run": True}, END | {"run": "1"})
     (source,) = read_evidence(tmp_path).sources
