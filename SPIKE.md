@@ -25,6 +25,63 @@ This spike reads the original preview safetensors at revision
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
 
+## Draft history and catch-up
+
+The two-card `open_verifier` captures `d.norm` for every target row
+before the next forward reuses scratch. It pairs row i with input token
+i + 1. The [Mistral proposer](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py#L330-L438)
+uses the last row to start a [three-step prediction](#three-draft-predictions).
+Serving still disables drafting.
+
+`prompt_runs` publishes all known pairs, including the pair across a
+chunk boundary. Each slot defers its last normalized row until the next
+token is known. The draft layer needs only its input projection,
+attention norm and key, value and index stores for history. A target
+window publishes pairs only after `commit_runs` validates every run.
+Accepted inputs replace speculative feedback. The remaining suffix
+is outside the causal prefix.
+
+`mtp_catchup` checks shifted tokens and source rows against the committed
+part of the capture. `mtp_catchup_prompt` addresses a tail by its end
+in the packed chunk. Only terminal rows in `keep` run attention, the
+[packed FP16 expert path](#draft-expert-precision) and the head.
+`mtp_drafts` gathers the preceding pass in caller order. Each pass
+checks its own positions against the context and mapped pages.
+
+A checkpoint holds GDP, the deferred BF16 row (6,144 B) and the target
+position. Pages retain the preceding pairs. Reset requires a fresh
+mapping. A fork must copy the last prefix page even at a page boundary:
+the next token determines its last draft cell. Earlier full pages may
+stay shared. The offline caller owns page allocation and copies. The
+serving scheduler does not yet supply this copy or report unmaps to
+the verifier.
+
+`checks-8d1/winhistory/samples.log` compares a mixed prompt chunk and
+two windows of native proposals with forced acceptance counts (0, 3)
+and (2, 1). The [test](core/tests/nemochonk_slots.cpp) takes the final
+three target streams from the trace, selects the retained rows and
+replays the full draft block from position zero. At lengths 2,047,
+27, 2,048, 31, 2,051 and 33, every live byte of both KV replicas and
+the striped index matches. All 18 subsequent full logit vectors match
+exactly. The test also checks invalid commits, reordered gathers,
+private tails, slot reuse and the 2,056-token context limit. This does
+not measure acceptance rate.
+
+The history run allocates 23,454,265,020 B per card against a budget
+of 24,594,863,360 B after the 1 GiB reserve. The plan includes the
+padded prompt capture, two eight-row feedback banks and one deferred
+row per slot. All [13 verification windows](#target-verification-with-forced-proposals)
+pass again. The short no-draft plan, tokens, logits and greedy choices
+match `checks-7e1` byte for byte. The slot and eight-writer controls pass.
+
+`checks-8d1/review.log` records `ENGINE_UNLOCKED_ARENA=1`, a 5 GiB
+host floor and only locked 1 GiB HugeTLB backing. The history and
+one- and two-slot window runs use 14 GiB each. System swap pages in/out
+are 2,363/8,716, 9,632/0 and 48,091/0 respectively. The short, slot
+and batch controls use 13, 12 and 13 GiB with 6,331/0, 8,194/0 and
+7,936/0 pages. Loki shows no Qwen wake, copy-engine reset or binding
+error.
+
 ## Target verification with forced proposals
 
 `open_verifier` uses the [two-card draft placement](#sequential-draft-weights)
