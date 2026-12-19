@@ -67,13 +67,13 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `gemm_test` | 2, 3 | the prompt path's fp16 and bf16 products on the XMX units, including the bf16 4-token, 1- and 2-row-tile and 9- and 11-sub-group variants, and the DPAS register layout, 2e-3 |
 | `swiglu_limit_test` | 3 | the experts' gate and up kernels built with and without `-DSWIGLU_LIMIT`, against double precision on random IQ4_XS weights: 1e-5 for the decode kernels, which also agree bit for bit, 2e-3 for the prompt path's; no model needed |
 | `qgemm_test` | 3 | the prompt path's quantised products, on random blocks of every type and on the file's weights: dense weights dequantised to fp16, the experts decoded on the fly in both layouts, 2e-3 |
-| `kl_test` | 5 | the engine's distribution against the BF16 checkpoint's on the KL set, teacher-forced one token a step: mean KL at most 0.170, top-1 agreement at least 83.5%. Needs `$FLASH_REF_DIR/kl-base-bf16.bin` |
+| `kl_test` | 5 | the engine's distribution against the BF16 checkpoint's on the KL set, teacher-forced one token a step: mean KL at most 0.170, top-1 agreement at least 83.5%. Reads `reference/kl-base-bf16.bin` by default |
 | `qwen4_features_test` | 3 | BF16 features from the Qwen4 attention input, including packed prompt suffixes; no model file |
 | `dflash_attn_test` | 3 | DFlash 2 attention on both model shapes against a direct softmax; no model file |
 | `ngram_single_test` | 1 | 128-value BF16 n-gram rows from a single GGUF, including a row across a page boundary; no model download |
 | `attn_test` | 3 | the prompt path's attention kernel, on both Xe2 and Xe-HPG, against double precision: dense and sparse rows, rows past 12,288 positions, keys that grow along the positions, both cards' head layouts, and cells past each row's count that must go unread; 2e-3 |
 | `vision_test` | 3 | the `qwen4exp` and `qwen4` image encoder kernels (Xe2 and Xe-HPG attention) against double precision: 1e-5 for f32 outputs, 2e-3 for fp16, 1e-2 for bf16 |
-| `encoder_test` | 4 | the image encoder against llama.cpp's rows for the same images and video frame pairs ([images](measurements/MEASUREMENTS.md#2026-10-17-encoder-reference), [pairs](measurements/MEASUREMENTS.md#2026-10-17-video-pair-reference)): mean cosine at least 0.999, least at least 0.95. Needs `$FLASH_REF_DIR/vision` and the `mmproj` file |
+| `encoder_test` | 4 | the image encoder against llama.cpp's rows for the same images and video frame pairs ([images](measurements/MEASUREMENTS.md#2026-10-17-encoder-reference), [pairs](measurements/MEASUREMENTS.md#2026-10-17-video-pair-reference)): mean cosine at least 0.999, least at least 0.95. Needs `reference/vision` and the `mmproj` file |
 | `batch_test` | 6 | a decode step of several rows (several sequences, a window of one, or windows of several in one step, each committed alone) gives each row exactly its single-row result |
 | `pack_test` | 6 | a prompt chunk of several sequences' runs, one of them from the middle of its prompt, gives each sequence exactly the candidates and the greedy tokens of its prompt read alone, with the CPU's part in a short chunk off; so do runs after a chunk's first that hold an image's block or start past the indexer's 2,051 cells and past 12,288 positions |
 | `api_test` | 5 | the C ABI from C: 32 greedy tokens, the first 19 equal to llama.cpp's (token 19 is a near tie), release and admit again, a stop token, short prompt pieces read as decode windows, a 108-token prompt by the prompt path, two requests in one step, a checkpoint restored into another slot that shares the first slot's pages and copies the page the checkpoint ends inside, one token read after a restore, the timing records; with the draft layer's tensors (`FLASH_MTP_DIR`, by default `/models/mtp`), drafting gives the same tokens alone and with two slots drafting in one window; with adaptive swaps, three requests keep their first 16 tokens |
@@ -92,7 +92,7 @@ For Qwen4, set `QWEN4_35B_GGUF` to a GGUF or its first shard and run
 `python -m pytest tests/end_to_end/qwen4/test_model.py` to check the tokenizer, template and memory plan
 without a card. With [the matching projector](MODEL_FILES.md#qwen4-35b-a3b) beside the first shard, run
 `ctest --test-dir build -R '^qwen4_encoder_test$' --output-on-failure` to compare the image encoder on two cards
-with [the reference rows](../reference/qwen4/vision/img8.emb).
+with [the reference rows](../reference/qwen4/vision/).
 `qwen4_encoder_test <reference-dir> <cards> <projector.gguf>` overrides these defaults.
 The reference image is 128 by 64 pixels. Its RGB bytes at column `x`, row `y` are `2*x`, `4*y` and
 `(x + 3*y) % 256`. The [CPU recipe](../tools/vision_refs/README.md) generates the rows with llama.cpp/mtmd
@@ -112,7 +112,7 @@ after them. Given a path, it writes the engine's dump there. `kl_test --compare 
 dumps without a card and without the gate. `kl_test --ab <base dump> <before> <after> [set]` compares a change's two
 dumps with the base and gives the change in mean KL with its 95% interval, the figure a change is judged by
 ([ADR-0054](adr/0054-the-bf16-checkpoint-is-the-end-to-end-reference.md)). A dump named without a directory is read
-from `FLASH_REF_DIR`.
+from `FLASH_REF_DIR` when set. Otherwise `kl-base-bf16.bin` comes from `reference/`.
 
 `ENGINE_CACHE_DIR` keeps the draft layer's quantised experts between loads. When it is set, a load reads them
 from that directory instead of quantising the BF16 tensors again (about 43 s for both cards,

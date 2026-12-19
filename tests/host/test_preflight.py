@@ -12,7 +12,7 @@ import gguf
 import numpy as np
 import pytest
 
-from tools import check, fixtures
+from tools import check
 
 
 def _model(path: Path, width: int, *, embedded: bool = False, tensor: str = "output.weight") -> None:
@@ -38,11 +38,26 @@ def assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("FLASH_REF_DIR", str(tmp_path))
     monkeypatch.setenv("FLASH_MODEL_DIR", str(tmp_path / "models"))
     (tmp_path / "models").mkdir()
+    for key in ("FLASH_DFLASH_DIR", "FLASH_MTP_DIR"):
+        monkeypatch.delenv(key, raising=False)
+    df = tmp_path / "models/dflash"
+    df.mkdir()
+    (df / "config.json").write_text("{}")
+    (df / "model.safetensors").write_bytes(b"weights")
+    mtp = tmp_path / "models/mtp"
+    mtp.mkdir()
+    (mtp / "mtp.weight").write_bytes(b"\x80\x3f")
+    (mtp / "mtp-manifest.json").write_text('{"mtp.weight":{"dtype":"BF16","shape":[1]}}')
     (tmp_path / "models/mmproj-Qwen3.8-Flash-Next-BF16.gguf").write_bytes(b"projector")
+    monkeypatch.setattr(check, "FLASH_CPU_PROJECTOR", (9, hashlib.sha256(b"projector").hexdigest()))
     _model(tmp_path / "flash.gguf", 2560)
     _model(tmp_path / "qwen.gguf", 2048)
     (tmp_path / "reference").mkdir()
-    (tmp_path / "reference/messages.jsonl").write_text('{"id":"example"}')
+    for name in ("messages.jsonl", "prompts.jsonl", "kl-set.jsonl", "qwen4-kl-base-bf16.bin", "kl-base-bf16.bin"):
+        root = tmp_path if name == "kl-base-bf16.bin" else tmp_path / "reference"
+        data = b'{"id":"example"}'
+        (root / name).write_bytes(data)
+        monkeypatch.setitem(check.PINS, name, (len(data), hashlib.sha256(data).hexdigest()))
     (tmp_path / "check").mkdir()
     for scenario, data in (("long", b'{"text":"a"}'), ("long-two", b'[{"text":"b"},{"text":"c"}]')):
         name = check.LONG_FILES[scenario][0]
@@ -52,7 +67,7 @@ def assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     # Hand-computed row for the one-dimensional identity projection of 3.
     data = b"\x03"
     (tmp_path / "vision/img8.emb").write_bytes(data)
-    monkeypatch.setattr(fixtures, "FLASH_VISION", {"img8.emb": (1, hashlib.sha256(data).hexdigest())})
+    monkeypatch.setattr(check, "FLASH_VISION", {"img8.emb": (1, hashlib.sha256(data).hexdigest())})
     return tmp_path
 
 
@@ -131,7 +146,18 @@ def test_flash_projector(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: 
     projector.rename(assets / projector.name)
     assert _run(monkeypatch, "--preflight-only") == 1
     assert f"encoder projector: missing or not a regular file: {projector}" in capsys.readouterr().out
-    assert _run(monkeypatch, "--preflight-only", "--no-served") == 0
+    # pack_test also reads the projector when served runs are omitted.
+    assert _run(monkeypatch, "--preflight-only", "--no-served") == 1
+    projector.write_bytes(b"candidate")
+    assert _run(monkeypatch, "--preflight-only") == 1
+    assert f"{projector}: wrong sha256" in capsys.readouterr().out
+
+
+def test_changed_kl_override(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    base = assets / "kl-base-bf16.bin"
+    base.write_bytes(b"x" * base.stat().st_size)
+    assert _run(monkeypatch, "--preflight-only", "--no-served") == 1
+    assert f"{base}: wrong sha256" in capsys.readouterr().out
 
 
 def test_long_size(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
@@ -240,7 +266,7 @@ def test_qwen4_drafters(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: p
     (assets / "mmproj-BF16.gguf").write_bytes(b"projector")
     assert _run(monkeypatch, *args) == 1
     assert "mmproj-BF16.gguf: wrong size" in capsys.readouterr().out
-    monkeypatch.setattr(fixtures, "QWEN4_CPU_PROJECTOR", (9, hashlib.sha256(b"projector").hexdigest()))
+    monkeypatch.setattr(check, "QWEN4_CPU_PROJECTOR", (9, hashlib.sha256(b"projector").hexdigest()))
     assert _run(monkeypatch, *args, "--engine-arg=--draft-dir=df") == 0
     (assets / "reference/qwen4/vision/vid64.emb").write_bytes(b"candidate")
     assert _run(monkeypatch, *args) == 1

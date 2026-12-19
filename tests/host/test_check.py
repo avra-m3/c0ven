@@ -294,7 +294,7 @@ def test_rounding_pairs_matching_kl_dumps(
         for call, tree, dump in ((a, tmp_path, dumps[0]), (b, ROOT, dumps[1])):
             assert call.args[0] == [
                 str(tree / "build/core/tests" / test),
-                "../reference/kl-set.jsonl",
+                str(ROOT / "reference/kl-set.jsonl"),
                 str(base),
                 "2",
                 prompt,

@@ -50,7 +50,15 @@ CONFIGS: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {
     "one-card": (ONE_SLOT, {}),
     "same-tokens": ((*DEPLOYED, "--engine-arg=--deterministic", "--engine-arg=--checkpoints=0"), {}),
 }
-LONG_FILES = fixtures.LONG_FILES
+PINS = fixtures.reference_pins()
+FLASH_CPU_PROJECTOR = PINS["mmproj-Qwen3.8-Flash-Next-BF16.gguf"]
+QWEN4_CPU_PROJECTOR = PINS["qwen4/mmproj-BF16.gguf"]
+FLASH_VISION = {Path(p).name: pin for p, pin in PINS.items() if p.startswith("vision/")}
+QWEN4_VISION = {Path(p).name: pin for p, pin in PINS.items() if p.startswith("qwen4/vision/")}
+LONG_FILES = {
+    key: (path, *PINS[path])
+    for key, path in (("long", "check/long-255k.json"), ("long-two", "check/prompts-2x240k.json"))
+}
 QUICK = ("short", "four", "mixed")
 EDGE_TESTS = "^(api|vision|encoder)_test$"
 NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*|hugetlb_kv_ckpt)_test$"
@@ -635,7 +643,7 @@ class Check:
         self.a: Path = a.a.resolve()
         self.out: Path = a.out.resolve()
         self.out.mkdir(parents=True, exist_ok=True)
-        self.ref_dir = Path(os.environ.get("FLASH_REF_DIR", ".")).resolve()
+        self.ref_dir = Path(os.environ.get("FLASH_REF_DIR", self.b / "reference")).resolve()
         self.skip: dict[str, str] = {k: v for k, _, v in (str(s).partition("=") for s in a.skip)}
         self.runs: list[Run] = []
         self.steps: list[Step] = []
@@ -661,8 +669,16 @@ class Check:
     def preflight(self) -> None:
         """Check selected inputs before step 2 and freeze CTest paths. Raise Stop on a missing or invalid asset."""
         try:
-            self._test_inputs()
             digests = fixtures.Digests(self.args.identities)
+            self._test_inputs(digests)
+            repo = self.b / "reference"
+            names = ["kl-set.jsonl", "prompts.jsonl", "messages.jsonl"]
+            if self.qwen4:
+                names.append("qwen4-kl-base-bf16.bin")
+            else:
+                name = "kl-base-bf16.bin"
+                fixtures.verify(self.ref_dir, digests, pins={name: PINS[name]})
+            fixtures.verify(repo, digests, pins={name: PINS[name] for name in names})
             listed: set[Path] = set()
             if self.args.fixture_manifest:
                 listed = fixtures.verify(
@@ -678,7 +694,7 @@ class Check:
         except (ValueError, OSError) as exc:
             raise Stop(str(exc)) from exc
 
-    def _test_inputs(self) -> None:
+    def _test_inputs(self, digests: fixtures.Digests) -> None:
         from engine.models import qwen_family  # noqa: PLC0415
 
         args = self.args
@@ -691,6 +707,17 @@ class Check:
         _model("FLASH_MODEL (CHECK_MODEL)", shared, "flash-next")
         self.test_env["FLASH_MODEL"] = str(shared)
         self.test_env["FLASH_REF_DIR"] = str(self.ref_dir)
+        directory = Path(env.get("FLASH_MODEL_DIR", shared.parent)).resolve()
+        self.test_env["FLASH_MODEL_DIR"] = str(directory)
+        if not self.qwen4:
+            for kind in ("dflash", "mtp"):
+                key = f"FLASH_{kind.upper()}_DIR"
+                draft = Path(env.get(key, directory / kind)).resolve()
+                _drafter(key, draft, kind)
+                self.test_env[key] = str(draft)
+            projector = directory / "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+            _file("encoder projector", projector)
+            fixtures.verify(directory, digests, pins={projector.name: FLASH_CPU_PROJECTOR})
         if self.qwen4:
             _model("QWEN4_35B_GGUF", args.model, "qwen4")
             for kind in ("dflash", "mtp"):
@@ -732,8 +759,7 @@ class Check:
             projector = args.model.parent / "mmproj-BF16.gguf"
             vision = self.b / "reference/qwen4/vision"
         else:
-            directory = Path(os.environ.get("FLASH_MODEL_DIR", "/models")).resolve()
-            self.test_env["FLASH_MODEL_DIR"] = str(directory)
+            directory = Path(self.test_env["FLASH_MODEL_DIR"])
             projector = directory / "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
             vision = self.ref_dir / "vision"
         _file("encoder projector", projector)
@@ -745,9 +771,9 @@ class Check:
         vision = next(iter(directories), vision.resolve())
         if not vision.is_dir():
             raise Stop(f"missing encoder reference directory: {vision}")
-        pins = fixtures.QWEN4_VISION if self.qwen4 else fixtures.FLASH_VISION
+        pins = QWEN4_VISION if self.qwen4 else FLASH_VISION
         if self.qwen4:
-            fixtures.verify(projector.parent, digests, pins={projector.name: fixtures.QWEN4_CPU_PROJECTOR})
+            fixtures.verify(projector.parent, digests, pins={projector.name: QWEN4_CPU_PROJECTOR})
         listed |= fixtures.verify(vision, digests, pins=pins)
         # Match directory aliases, but keep a distinct name for an unlisted symlink to a listed answer.
         listed = {path.parent.resolve() / path.name for path in listed}
@@ -1081,7 +1107,7 @@ class Check:
             with log.open("wb") as f:
                 cmd = [
                     str(self.tree(arm) / f"build/core/tests/{test}"),
-                    "../reference/kl-set.jsonl",
+                    str(self.b / "reference/kl-set.jsonl"),
                     str(base),
                     str(self.devices),
                     str(prompt),

@@ -24,45 +24,13 @@ _TEXT = (
 )
 _FILES = ("model_shards", "projector", "tokenizer", "template", "drafter", "inputs", "expected_files")
 
-# Size in bytes and SHA-256 for existing data that predates the bundle format.
-LONG_FILES = {
-    "long": ("check/long-255k.json", 800574, "447e3776e994ed6a8e8dd3ede881ebf290a0cec1db1311e57ab01f6633ee8485"),
-    "long-two": (
-        "check/prompts-2x240k.json",
-        1602938,
-        "e9e00097ce7be14f0198a23483584893c89cae34e78777bb3d8929a4100ae35f",
-    ),
-}
-QWEN4_VISION = {
-    "img8.emb": (65544, "4ef4090c77a3782d54eb6827f07de3809cc6ab30572b3c6c5357087e4e609fd6"),
-    "img8.grid": (4, "6877e78528998686d837a16ecd62292512ce15177593d4d21485a0d7a616197b"),
-    "img8.u8": (24576, "b3c7fdf016bf6e5543bfc830035ff3e6f8fdd7c2e7272b20ad99fcd3706cd1eb"),
-}
-QWEN4_CPU_PROJECTOR = (902822144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e")
-FLASH_VISION = {
-    "img8.emb": (81928, "1f0612438b77ac5f17356fd3b109c2443b0f07aab6111be75203829c1b643dff"),
-    "img8.grid": QWEN4_VISION["img8.grid"],
-    "img8.u8": QWEN4_VISION["img8.u8"],
-    "img64.emb": (655368, "50c58c79456a4cae403faec60a16332668f1bed477b61f751feb398f3621c641"),
-    "img64.grid": (8, "1f6b708be08f46e5c4d4ec96da68eeb509630ba3990c13724f81570449f116cb"),
-    "img64.u8": (196608, "cc60216f049600303cff5678e3b1b965e9acee893b0531326efdcceb1fa85851"),
-    "img252.emb": (2580488, "f071607b4d64b3e0240f6e3ced1d235bdcc8ee141589182b04f6b5f4941398bb"),
-    "img252.grid": (8, "4564d40f77008958fdf1fbd997630a44dcd339ca54fbaf3261f1d5195bd4c2f8"),
-    "img252.u8": (774144, "c94204e88655d8fd9db698123e5d567064e22eb0717fce846f68f43e2e7b0041"),
-    "vid64.emb": (655368, "b74e1e9228500c8e6179b9529bd12f0ae97c8dd065aa8bc8326576964efa6385"),
-    "vid64.grid": (8, "eb3a962c57830a997532a56055f16e1b9ea78355666cf60685ca8e3efc11c28c"),
-    "vid64.u8": (393216, "9b2305def046ed5d850d302a3e12719b63b195189b89422c359e3e0ae04c4dfc"),
-    "vid252.emb": (2580488, "0647fab3294b847abbd66cde22d41365eea85dcd66ebef12f697eb94436a3730"),
-    "vid252.grid": (8, "d971c848ce74372161231c4c9d21a02aaf8db0d0cd9f11f7bc398bf9a79c9aa5"),
-    "vid252.u8": (1548288, "70effca111f6084a26540fcc25bcf021754d75cb798ad6690dbf3fc1926ce664"),
-}
-
 
 class _File(NamedTuple):
     path: str
     size: int
     digest: str
     expected: bool = False
+    model: bool = False
 
 
 class _Failure(Exception):
@@ -178,7 +146,11 @@ def _case_files(name: str, case: _Record) -> list[_File]:
             raise _Failure(2, f"invalid {role}", name)
         for index, entry in enumerate(cast(list[object], files)):
             try:
-                result.append(_parse_file(name, entry)._replace(expected=role == "expected_files"))
+                result.append(
+                    _parse_file(name, entry)._replace(
+                        expected=role == "expected_files", model=role not in ("inputs", "expected_files")
+                    )
+                )
             except _Failure as exc:
                 raise _Failure(exc.code, f"{role}[{index}]: {exc}", name, exc.path) from exc
     return result
@@ -215,7 +187,7 @@ class Digests:
 
 
 def _check_file(root: Path, name: str, entry: _File, digests: Digests) -> None:
-    path, size, digest, _ = entry
+    path, size, digest = entry.path, entry.size, entry.digest
 
     try:
         target = (root / path).resolve()
@@ -235,14 +207,28 @@ def _check_file(root: Path, name: str, entry: _File, digests: Digests) -> None:
         raise _Failure(7, f"cannot read file: {exc}", name, path) from exc
 
 
-def _verify(root: Path, cases: dict[str, list[_File]], digests: Digests) -> None:
+def _verify(root: Path, cases: dict[str, list[_File]], digests: Digests, model_root: Path | None = None) -> None:
     for name, files in cases.items():
         for entry in files:
-            _check_file(root, name, entry, digests)
+            _check_file(model_root if entry.model and model_root else root, name, entry, digests)
 
 
 def _load(manifest: Path, requested: list[str]) -> dict[str, list[_File]]:
     return _select(json.loads(manifest.read_text(encoding="utf-8"), object_pairs_hook=_unique), requested)
+
+
+REFERENCE = Path(__file__).resolve().parents[1] / "reference"
+
+
+def reference_pins() -> dict[str, tuple[int, str]]:
+    """Return the runner's trusted relative paths, byte counts and SHA-256 values.
+    Raise ValueError if the checkout's reference manifest differs from the pinned bytes."""
+    path = REFERENCE / "manifest.json"
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != "2d84f0391c1f8d1f0497f280cbdae376e7fdebd22a492305e9e90f58ec228d14":
+        raise ValueError(f"{path}: wrong reference manifest sha256")
+    cases = _select(json.loads(data, object_pairs_hook=_unique), [])
+    return {f.path: (f.size, f.digest) for files in cases.values() for f in files}
 
 
 def verify(
@@ -252,15 +238,17 @@ def verify(
     manifest: Path | None = None,
     requested: list[str] | None = None,
     pins: dict[str, tuple[int, str]] | None = None,
+    model_root: Path | None = None,
 ) -> set[Path]:
-    """Verify bundle cases or relative digest pins. Return absolute answer paths or raise ValueError/OSError."""
+    """Check cases or pins under root. Model roles use model_root when given.
+    Return absolute answer paths or raise ValueError/OSError."""
     root = root.resolve()
     try:
         if manifest is not None:
             cases = _load(manifest, requested or [])
         else:
             cases = {"pinned": [_File(path, size, digest, True) for path, (size, digest) in (pins or {}).items()]}
-        _verify(root, cases, digests)
+        _verify(root, cases, digests, model_root.resolve() if model_root else None)
     except _Failure as exc:
         raise ValueError(": ".join(filter(None, (exc.case, str(root / (exc.path or "")), str(exc))))) from exc
     return {root / entry.path for files in cases.values() for entry in files if entry.expected}
@@ -271,6 +259,9 @@ def _main() -> int:
     parser.add_argument("command", choices=["verify"])
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument(
+        "--model-root", type=Path, help="separate root for model files including projectors and drafters"
+    )
     parser.add_argument("--case", action="append", default=[])
     parser.add_argument("--write-identities", type=Path)
     parser.add_argument("--json", action="store_true")
@@ -278,7 +269,7 @@ def _main() -> int:
         args = parser.parse_args()
         cases = _load(args.manifest, args.case)
         digests = Digests()
-        _verify(args.root.resolve(), cases, digests)
+        _verify(args.root.resolve(), cases, digests, args.model_root.resolve() if args.model_root else None)
         if args.write_identities:
             args.write_identities.write_text(json.dumps(digests.entries))
     except _Failure as exc:

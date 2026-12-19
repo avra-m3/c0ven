@@ -45,7 +45,7 @@ int main(int argc, char **argv) {
   const std::string path = test::model_path();
   if (path.empty()) return test::skip("model not found under FLASH_MODEL_DIR");
   const char *rd = std::getenv("FLASH_REF_DIR");
-  const std::string fallback = std::string(rd ? rd : "/scratch/probes") + "/vision";
+  const std::string fallback = std::string(rd ? rd : "reference") + "/vision";
   const char *md = std::getenv("FLASH_MODEL_DIR");
   const std::string vision =
       argc > 3 ? argv[3] : std::string(md ? md : "/models") + "/mmproj-Qwen3.8-Flash-Next-BF16.gguf";

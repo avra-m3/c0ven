@@ -9,17 +9,19 @@ import gguf
 import numpy as np
 import pytest
 
-from tools import fixtures
+from tools import check, fixtures
 from tools.vision_refs import generate
 
 
 def test_pinned_pixels(tmp_path: Path):
     inputs = {case.name: case for case in generate.inputs()}
     assert set(inputs) == {"img8", "img64", "img192", "img252", "img4096", "vid64", "vid252"}
-    for name, (size, digest) in fixtures.FLASH_VISION.items():
-        if name.endswith(".u8"):
+    for name, (size, digest) in check.FLASH_VISION.items():
+        if name.endswith(".u8") and name != "img192.u8":
             data = generate.pixels(inputs[Path(name).stem], tmp_path)
             assert (len(data), hashlib.sha256(data).hexdigest()) == (size, digest)
+    photo_bytes = (fixtures.REFERENCE / "vision/img192.u8").read_bytes()
+    assert (len(photo_bytes), hashlib.sha256(photo_bytes).hexdigest()) == check.FLASH_VISION["img192.u8"]
     largest = inputs["img4096"]
     assert largest.h * largest.w == 4 * 4096
     photo = tmp_path / "image"
