@@ -7,7 +7,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, cast
 
-type Kind = Literal["command", "request", "warm-up", "aggregate", "end", "note", "unexpected"]
+type Kind = Literal["command", "claim", "request", "warm-up", "aggregate", "end", "note", "unexpected"]
+type OutcomeFailure = Literal["failed request", "failed process"]
+type EvidenceProblem = Literal[
+    "invalid JSON",
+    "unexpected shape",
+    "conflicting duplicate",
+    "missing arm",
+    "arm differs from directory",
+    "missing end",
+    "multiple processes in one leg",
+]
 type Record = dict[str, Any]
 
 
@@ -62,9 +72,14 @@ class Row:
 class Diagnostic:
     """Problem in a source, with the affected and original line numbers where known."""
 
-    reason: str
+    reason: OutcomeFailure | EvidenceProblem
     line: int | None = None
     original: int | None = None
+
+    @property
+    def is_outcome(self) -> bool:
+        """A recorded failure is evidence, even when it prevents a successful run."""
+        return self.reason in ("failed request", "failed process")
 
 
 @dataclass
@@ -80,7 +95,7 @@ class Source:
 
 @dataclass
 class Block:
-    """One group within a block path. Any problem excludes the block from decisions."""
+    """One group within a block path, with structural problems and per-leg diagnostics."""
 
     path: Path
     group: str
@@ -90,7 +105,7 @@ class Block:
     @property
     def excluded(self) -> bool:
         """Whether the block is incomplete or has suspect evidence."""
-        return bool(self.problems or any(s.diagnostics for s in self.legs))
+        return bool(self.problems) or any(not d.is_outcome for s in self.legs for d in s.diagnostics)
 
 
 @dataclass
@@ -104,6 +119,8 @@ class Evidence:
 def _kind(data: Record) -> Kind:
     if "step" in data and "rc" in data:
         return "command"
+    if data.get("step") == "claim" and {"claim", "signs", "runs"} <= data.keys():
+        return "claim"
     if "id" in data and "mode" in data:
         return "warm-up" if data.get("scenario") == "warm-up" else "request"
     if "draft_acceptance" in data:
@@ -158,7 +175,7 @@ def _check(source: Source) -> None:
         first = seen.setdefault((row.kind, key, step), row)
         if first.data != data:
             issues.append(Diagnostic("conflicting duplicate", row.line, first.line))
-        if row.kind == "command":
+        if row.kind in ("command", "claim"):
             continue
         if not key.arm:
             issues.append(Diagnostic("missing arm", row.line))

@@ -103,6 +103,65 @@ def test_command_conflicts_are_local_to_one_step(tmp_path: Path):
     assert read_evidence(tmp_path).sources[0].diagnostics == [Diagnostic("conflicting duplicate", 3, 1)]
 
 
+def test_claim_without_return_code(tmp_path: Path):
+    claim = {"step": "claim", "claim": "prompt", "signs": {"long": -1}, "runs": [1, 2, 3, 4]}
+    write(tmp_path, claim)
+    (root,) = read_evidence(tmp_path).sources
+    assert not root.diagnostics
+    assert root.rows[0].kind == "claim"
+    assert root.rows[0].data == claim
+
+
+def test_failed_process_is_an_outcome(tmp_path: Path):
+    write(block(tmp_path) / "2-B", REQUEST, END | {"failures": ["server error"]})
+    (paired,) = read_evidence(tmp_path).blocks
+    assert not paired.excluded
+    assert paired.legs[1].diagnostics == [Diagnostic("failed process", 2)]
+    assert paired.legs[1].rows[1].data["failures"] == ["server error"]
+
+
+def test_failed_requests_are_outcomes(tmp_path: Path):
+    write(
+        block(tmp_path) / "2-B",
+        REQUEST | {"bad": ["finish None"]},
+        REQUEST | {"id": "q", "error": "timeout"},
+        REQUEST | {"id": "r", "status": 503},
+        END,
+    )
+    (paired,) = read_evidence(tmp_path).blocks
+    assert not paired.excluded
+    assert paired.legs[1].diagnostics == [Diagnostic("failed request", i) for i in (1, 2, 3)]
+
+
+def test_arm_differs_from_directory(tmp_path: Path):
+    write(block(tmp_path) / "1-A", REQUEST, END)
+    (paired,) = read_evidence(tmp_path).blocks
+    assert paired.excluded
+    assert paired.legs[0].diagnostics == [Diagnostic("arm differs from directory", i) for i in (1, 2)]
+
+
+def test_multiple_processes_in_one_leg(tmp_path: Path):
+    write(block(tmp_path) / "2-B", REQUEST, END, REQUEST | {"run": 2}, END | {"run": 2})
+    (paired,) = read_evidence(tmp_path).blocks
+    assert paired.excluded
+    assert paired.legs[1].diagnostics == [Diagnostic("multiple processes in one leg")]
+
+
+def test_mixed_configurations(tmp_path: Path):
+    write(block(tmp_path) / "2-B", REQUEST | {"config": "one-slot"}, END | {"config": "one-slot"})
+    (paired,) = read_evidence(tmp_path).blocks
+    assert paired.excluded
+    assert paired.problems == ["different configurations"]
+
+
+def test_extra_leg(tmp_path: Path):
+    write(block(tmp_path) / "1-B", REQUEST, END)
+    (paired,) = read_evidence(tmp_path).blocks
+    assert paired.excluded
+    assert paired.problems == ["extra legs"]
+    assert len(paired.legs) == 5
+
+
 def test_unclassified_source_and_explicit_mapping(tmp_path: Path):
     leaf = tmp_path / "other"
     write(leaf, REQUEST | {"bad": ["finish None"]}, {"unknown": 1}, END | {"run": 2})
