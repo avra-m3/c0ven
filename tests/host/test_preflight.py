@@ -87,7 +87,9 @@ def test_snapshot_shard_paths(assets: Path, monkeypatch: pytest.MonkeyPatch, cap
     runner.preflight()
     ok = subprocess.CompletedProcess[str]([], 0, stdout="", stderr="")
     with (
-        patch.object(check.check_ctest, "run", return_value={"rc": 0, "summary": "ok", "verdict": "pass"}) as ctest,
+        patch.object(
+            check.check_ctest, "run", return_value={"returncode": 0, "summary": "ok", "verdict": "pass"}
+        ) as ctest,
         patch.object(check.check_ctest, "kl_cards", return_value=2),
         patch.object(subprocess, "run", return_value=ok) as launch,
     ):

@@ -189,7 +189,8 @@ def test_qwen4_profile_selects_gpu_and_edge_tests(monkeypatch: pytest.MonkeyPatc
                 "-R",
                 "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|"
                 "yarn_kernel|kv16|qwen4_features|qwen4_hc|qwen4_prompt_p2p|qwen4_qsa_selection|qwen4_gdn_chunk|"
-                "qwen4_dflash_provider_gpu|qwen4_terminal_fork|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl)_test$",
+                "qwen4_dflash_provider_gpu|qwen4_terminal_fork|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl|"
+                "hugetlb_kv_ckpt)_test$",
             ],
         ),
         ("matvec", ["-L", "gpu", "-R", "^matvec_test$"]),
@@ -210,7 +211,7 @@ def test_flash_next_profile_excludes_qwen4_gpu_tests(monkeypatch: pytest.MonkeyP
         runner.step5({"same-tokens", "long", "long-two", "one-card"})
 
     assert [call.args[:2] for call in ctest.call_args_list] == [
-        ("gpu", ["-L", "gpu", "-E", "^(api|vision|encoder|qwen4_.*)_test$"]),
+        ("gpu", ["-L", "gpu", "-E", "^(api|vision|encoder|qwen4_.*|hugetlb_kv_ckpt)_test$"]),
         ("edges", ["-R", "^(api|vision|encoder)_test$"]),
     ]
 
@@ -226,7 +227,9 @@ def test_qwen4_profile_passes_model_and_drafter_paths(monkeypatch: pytest.Monkey
         "--qwen4-mtp-dir",
         "draft-mtp",
     )
-    with patch.object(check.check_ctest, "run", return_value={"rc": 0, "summary": "ok", "verdict": "pass"}) as spawn:
+    with patch.object(
+        check.check_ctest, "run", return_value={"returncode": 0, "summary": "ok", "verdict": "pass"}
+    ) as spawn:
         runner.ctest("gpu", ["-L", "gpu"])
     env = spawn.call_args.kwargs["env"]
     assert env["ENGINE_EXPECT_GPUS"] == "2"
@@ -376,7 +379,6 @@ def test_gpu_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, device
         "dflash_attn",
         "attn",
         "kv16",
-        "hugetlb_kv_ckpt",
         "qwen4exp_hugetlb_kv_ckpt",
         "yarn_kernel",
         "batch",
@@ -395,23 +397,24 @@ def test_gpu_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, device
         f'<testcase name="{name}_test" status="run"><system-out>{output.get(name, "")}</system-out></testcase>'
         for name in reversed(names)
     )
-    (ctest_build / "suite").write_text(
-        f'<testsuite>{suite}<testcase name="new_test" status="fail"><failure message="Failed"/></testcase></testsuite>'
-    )
+    (ctest_build / "suite").write_text(f'<testsuite>{suite}<testcase name="new_test" status="run"/></testsuite>')
     if devices != observed:
         with pytest.raises(check.Blocked, match="ze_smoke_test: expected 2 cards, observed 1"):
             runner.step2()
         return
     runner.step2()
     row, legacy = [json.loads(line) for line in (runner.out / "results.jsonl").read_text().splitlines()]
-    assert row["schema_version"] == 1
+    assert row["event"] == row["note"] == "ctest"
+    assert row["v"] == 1
+    assert row.keys().isdisjoint({"step", "rc"})
+    assert row["results"]["hugetlb_kv_ckpt_test"] == {"status": "not_applicable", "reason": "Qwen4 test; Flash profile"}
     assert row["verdict"] == "pass"
     assert set(row["required"]) == {f"{name}_test" for name in names}
     assert "new_test" in row["selected"]
-    assert row["results"]["new_test"]["status"] == "failed"
+    assert row["results"]["new_test"]["status"] == "passed"
     assert row["results"]["ze_smoke_test"]["cards"] == devices
-    assert legacy == {"step": "gpu", "rc": 8, "summary": "21 required tests passed"}
-    filters = ["-L", "gpu", "-E", "^(api|vision|encoder|qwen4_.*)_test$"]
+    assert legacy == {"step": "gpu", "rc": 0, "summary": "20 required tests passed"}
+    filters = ["-L", "gpu", "-E", "^(api|vision|encoder|qwen4_.*|hugetlb_kv_ckpt)_test$"]
     assert [json.loads(line) for line in (ctest_build / "calls").read_text().splitlines()] == [
         [[*filters, "--show-only=json-v1"], str(devices), mask],
         [
@@ -453,8 +456,24 @@ def test_ctest_verdict(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, case:
     row = json.loads((runner.out / "results.jsonl").read_text().splitlines()[0])
     assert row["verdict"] == verdict
     if case is None:
-        assert row["rc"] == 8
+        assert row["returncode"] == 8
         assert "No tests" in (runner.out / "ctest-matvec.log").read_text()
+
+
+def test_extra_failure_fails_step(ctest_build: Path, monkeypatch: pytest.MonkeyPatch):
+    runner = parse_check(monkeypatch, ctest_build.parent)
+    runner.b = ctest_build.parent
+    _discover(ctest_build, ["api_test", "vision_test", "encoder_test", "new_test"])
+    (ctest_build / "suite").write_text(
+        '<testsuite><testcase name="api_test" status="run"/><testcase name="vision_test" status="run"/>'
+        '<testcase name="encoder_test" status="run"/>'
+        '<testcase name="new_test" status="fail"><failure message="Failed"/></testcase></testsuite>'
+    )
+    with pytest.raises(check.Stop, match="failed: new_test"):
+        runner.ctest("edges", ["-L", "gpu"])
+    row, legacy = [json.loads(line) for line in (runner.out / "results.jsonl").read_text().splitlines()]
+    assert row["verdict"] == "fail"
+    assert legacy["rc"] == 8
 
 
 def test_missing_inventory_stops_before_execution(ctest_build: Path, monkeypatch: pytest.MonkeyPatch):
@@ -464,6 +483,8 @@ def test_missing_inventory_stops_before_execution(ctest_build: Path, monkeypatch
     with pytest.raises(check.Blocked, match="missing from discovery: qwen4_encoder_test"):
         runner.step5(set())
     assert len((ctest_build / "calls").read_text().splitlines()) == 1
+    with pytest.raises(check.Blocked, match=r"missing from discovery: .*hugetlb_kv_ckpt_test"):
+        runner.step2()
 
 
 def test_kl_checks_loaded_devices(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -506,6 +527,10 @@ def test_warm_up_stops_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stat
         response.read.return_value = b"unavailable"
         response.__iter__.return_value = [b"data: " + json.dumps(chunk).encode()]
         result = runner.served("B", "one-card", ["one-card"])
+        cards = json.loads((runner.out / "results.jsonl").read_text().splitlines()[0])
+        assert cards["event"] == cards["note"] == "cards"
+        assert cards["v"] == 1
+        assert cards.keys().isdisjoint({"step", "rc"})
         assert spawn.call_args.kwargs["env"]["ZE_AFFINITY_MASK"] == "3"
         assert not result.requests
         assert any("warm-up" in s and why in s for s in result.failures)

@@ -168,7 +168,8 @@ even if `--skip` excludes that edge.
 The one-card edge uses the first entry of that mask, or device 0 without a mask. Use a fresh output directory.
 For each step the runner compares CTest discovery and JUnit results with the required names in `tools/check_ctest.py`.
 A missing, disabled or skipped required test blocks the check. `results.jsonl` records the selection and each
-outcome, including extra tests. The step's log and JUnit file are `ctest-<step>.log` and `ctest-<step>.xml`.
+outcome, including extra tests. A failure in any test stops the check. The step's log and JUnit file are
+`ctest-<step>.log` and `ctest-<step>.xml`.
 
 Pass `--fixture-manifest manifest.json --fixture-root bundle --identities identities.json` for a verified bundle.
 Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR`. The encoder
@@ -183,7 +184,8 @@ Keep `FLASH_MODEL` (or its fallback `CHECK_MODEL`) on Flash-Next for `qgemm_test
 kernel tests, the Qwen4 feature, drafter and `qwen4_kl_test` checks, and the Qwen4 API and encoder edges. It uses
 Qwen4 rows in `matvec_test`, and `--rounding` runs `qwen4_kl_test --ab` against `reference/qwen4-kl-base-bf16.bin`. Set
 `--qwen4-dflash-dir` and `--qwen4-mtp-dir` for the drafter CTests, or set `QWEN4_DFLASH_DIR` and `QWEN4_MTP_DIR`. The
-default Flash-Next profile omits the `qwen4_*` CTests from step 2 and step 5.
+default Flash-Next profile omits the `qwen4_*` CTests from step 2 and step 5. Qwen4 runs `hugetlb_kv_ckpt_test`;
+Flash-Next runs `qwen4exp_hugetlb_kv_ckpt_test`.
 
 Repeat `--engine-arg=FLAG` to pass engine flags to both servers, for example `--engine-arg=--no-draft` or
 `--engine-arg=--draft-dir=<dir>`. Preflight reads the GGUF architecture and embedding length for each model.

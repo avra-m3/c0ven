@@ -53,7 +53,7 @@ CONFIGS: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {
 LONG_FILES = fixtures.LONG_FILES
 QUICK = ("short", "four", "mixed")
 EDGE_TESTS = "^(api|vision|encoder)_test$"
-NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*)_test$"
+NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*|hugetlb_kv_ckpt)_test$"
 QWEN4_GPU_TESTS = check_ctest.QWEN4_GPU_TESTS
 QWEN4_EDGE_TESTS = "^(qwen4_api|qwen4_encoder)_test$"
 ERROR = re.compile(r"\berror\b|traceback|the engine failed|did not (publish|finish)", re.IGNORECASE)
@@ -814,7 +814,7 @@ class Check:
         self.write(row)
         line = row["summary"]
         say(f"  {line}")
-        self.write({"step": name, "rc": row["rc"], "summary": line})
+        self.write({"step": name, "rc": row["returncode"], "summary": line})
         if row["verdict"] == "blocked":
             raise Blocked(line)
         if row["verdict"] == "fail":
@@ -880,7 +880,16 @@ class Check:
                 except (OSError, http.client.HTTPException, KeyError, TypeError) as exc:
                     raise Blocked(f"cannot verify server card count: {exc}") from exc
                 expected = env["ENGINE_EXPECT_GPUS"]
-                self.write({"run": run.n, "expected_cards": int(expected), "cards": cards})
+                self.write(
+                    {
+                        "note": "cards",
+                        "event": "cards",
+                        "v": 1,
+                        "run": run.n,
+                        "expected_cards": int(expected),
+                        "cards": cards,
+                    }
+                )
                 if str(cards) != expected:
                     raise Blocked(f"server expected {expected} cards, observed {cards}")
                 client.send(
