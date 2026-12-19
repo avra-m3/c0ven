@@ -299,16 +299,20 @@ struct engine_ctx {
     return sl.done;
   }
 
+  static bool audit_picks() {
+    static const bool audit = [] {
+      const char *flag = std::getenv("ENGINE_AUDIT_PICKS");
+      return flag && std::strcmp(flag, "1") == 0;
+    }();
+    return audit;
+  }
+
   // After a slot computed position fed - 1 and its candidates are known (the last prompt position or a decode row):
   // samples, emits and ends the request if it must. Under mu.
   void produce(uint32_t s, const std::vector<Candidate> &cand) {
     Slot &sl = slots[s];
     const auto token = sample_p(cand, sl.settings, sl.fed, penalty_window(sl.tokens, sl.settings)).first;
-    static const bool audit = [] {
-      const char *flag = std::getenv("ENGINE_AUDIT_PICKS");
-      return flag && std::strcmp(flag, "1") == 0;
-    }();
-    if (audit) {
+    if (audit_picks()) {
       // Record the sampled ID separately: the frontend consumes control tokens and merges byte fragments.
       std::string scores;
       for (const auto &c : cand) {
@@ -937,6 +941,16 @@ struct engine_ctx {
     return std::min({info.max_ctx - p, mapped_cells(s) - p, sl.settings.max_tokens - sl.generated}) - 1;
   }
 
+  static void audit_run(uint32_t s, uint32_t p, bool lookup, const std::vector<int32_t> &drafts, uint32_t k,
+                        const std::vector<int32_t> &picks) {
+    if (!audit_picks()) return;
+    std::string ids;
+    for (uint32_t i = 0; i < k; ++i) ids += " " + std::to_string(drafts[i]);
+    ids += " target";
+    for (auto id : picks) ids += " " + std::to_string(id);
+    std::fprintf(stderr, "VERIFY %u %u %s%s\n", s, p, lookup ? "lookup" : "layer", ids.c_str());
+  }
+
   // A draft round for one slot (docs/spec/STRATA_DECODE.md, sections 1-3): row 0 (the token sampled last) and the
   // drafts verified in one window; the drafts accepted while each equals the token sampled after the row before it,
   // and the next token after them; the accepted rows committed; the draft layer catches up and drafts again.
@@ -979,6 +993,7 @@ struct engine_ctx {
       if (!sl.used) return;
       count_round(rows.size(), t1 - t0, ss);
       count_run(sl, sl.lookup_round, k, a);
+      audit_run(s, p, sl.lookup_round, drafts, k, picks);
       if (sl.lookup_round)
         sl.odds.lookup_round(a, k);
       else if (k)
@@ -1068,6 +1083,7 @@ struct engine_ctx {
         Slot &sl = slots[s];
         if (!sl.used) continue;
         count_run(sl, false, k[i], a);
+        audit_run(s, p, false, drafts[i], k[i], picks[i]);
         if (k[i]) sl.odds.layer_round(a, k[i]);
         for (uint32_t j = 0; j <= a; j++) sl.tokens.push_back(rows[start[i] + j].token);
         sl.fed = p + a + 1;

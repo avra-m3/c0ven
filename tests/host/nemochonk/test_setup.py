@@ -155,7 +155,9 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     assert planned == memory_plan(memory, opts, prompt_chunk=opts.context)
     assert enabled.private_prefix_tail and Path(enabled.draft_dir) == nano
     assert b"mtp_linear.weight " in enabled.routing_profile
-    assert len(enabled.tensors) == len(config.tensors) + len(draft)
+    assert {t.name for t in enabled.tensors} == {t.name for t in config.tensors} | {
+        t.name for t in draft if not t.name.endswith(".qscale_weight")
+    }
     with pytest.raises(PlanError, match="same checkpoint"):
         open_config(nano, opts, draft=nano.parent)
 
