@@ -1,0 +1,181 @@
+"""Synthetic selections and resources for the offline check inventory."""
+
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from tools.check_cases import Available, Card, Target, applicability, inventory
+from tools.check_ctest import REQUIRED
+
+PAIR = Target("Xe2", (3, 1))
+FIRST = Card(3, "Xe2", "aot")
+SECOND = Card(1, "Xe2", "spirv")
+FLASH = ("flash-next", "IQ3_S")
+Q4 = ("qwen4", "UD-Q4_K_XL")
+Q6 = ("qwen4", "UD-Q6_K_XL")
+FLASH_CASES = {c.name: c for c in inventory(*FLASH)}
+QWEN_CASES = {c.name: c for c in inventory(*Q4)}
+
+
+@pytest.mark.parametrize("model", [FLASH, Q4, Q6])
+def test_full_pair_keeps_every_trusted_test_and_served_edge(model: tuple[str, str]):
+    cases = inventory(*model)
+    expected = REQUIRED[model[0]]
+    assert [(c.step, c.name) for c in cases if c.step in expected] == [
+        (step, name) for step, names in expected.items() for name in names
+    ]
+    assert [c.name for c in cases if c.step == "served"] == [
+        "short",
+        "four",
+        "mixed",
+        "same-tokens",
+        "long",
+        "long-two",
+        "one-card",
+    ]
+    manifest = Path(__file__).parents[2] / "reference/manifest.json"
+    full = Available(
+        (FIRST, SECOND),
+        models=(FLASH, model),
+        features=(
+            "fp16-xmx",
+            "projector",
+            "mtp",
+            "dflash",
+            "checkpoints",
+            "shared-kv",
+            "host-flag-polling",
+            "deterministic",
+        ),
+        fixtures=tuple(row["id"] for row in json.loads(manifest.read_text())["cases"]),
+        backing=("arena-hugetlb", "kv-pinned", "kv-hugetlb", "checkpoint-hugetlb", "vision-hugetlb"),
+        context=262144,
+        slots=8,
+        kv_tokens=524288,
+        kv_resident=20000,
+        huge_gib=32,
+    )
+    for case in cases:
+        resources = replace(full, cards=(FIRST,)) if case.name == "one-card" else full
+        result = applicability(case, PAIR, resources)
+        assert result.status == "required", (case.name, result.reasons)
+        assert applicability(case, PAIR, resources, skipped=True).status == "blocked"
+
+
+def test_only_declared_single_excludes_peer_probe():
+    single = Target("Xe2", (3,))
+    resources = Available((FIRST,))
+    exchange = QWEN_CASES["ze_smoke_test:peer_access"]
+    assert applicability(exchange, single, resources).status == "not-applicable"
+    assert applicability(exchange, PAIR, resources).status == "blocked"
+    for name in ("ze_smoke_test", "qwen4_prompt_p2p_test", "qwen4_hc_test"):
+        assert applicability(QWEN_CASES[name], single, resources).status == "required"
+
+
+@pytest.mark.parametrize(
+    "cards",
+    [
+        (),
+        (FIRST,),
+        (SECOND, FIRST),
+        (FIRST, FIRST),
+        (FIRST, SECOND, FIRST),
+        (FIRST, replace(SECOND, family="Xe-HPG")),
+        (FIRST, replace(SECOND, path=None)),
+    ],
+)
+def test_missing_or_changed_pair_blocks_smoke(cards: tuple[Card, ...]):
+    assert applicability(FLASH_CASES["ze_smoke_test"], PAIR, Available(cards)).status == "blocked"
+
+
+def test_architecture_scope_and_kernel_fallback():
+    target = Target("Xe-HPG", (5,))
+    resources = Available((Card(5, "Xe-HPG", "spirv"),))
+    chunk = FLASH_CASES["gdn_chunk_test"]
+    assert applicability(chunk, target, resources).status == "not-applicable"
+    assert applicability(chunk, Target("Xe2", (5,)), resources).status == "blocked"
+    assert applicability(chunk, Target("unknown", (5,)), resources).status == "blocked"
+    smoke = FLASH_CASES["ze_smoke_test"]
+    assert applicability(smoke, target, resources).status == "required"
+    assert applicability(smoke, target, Available((Card(5, "Xe-HPG", None),))).status == "blocked"
+
+
+@pytest.mark.parametrize("ids", [(), (1, 1), (0, 1, 2), (-1,)])
+def test_invalid_selection_never_exempts_exchange(ids: tuple[int, ...]):
+    peer = FLASH_CASES["ze_smoke_test:peer_access"]
+    assert applicability(peer, Target("Xe2", ids), Available(())).status == "blocked"
+
+
+def test_encoder_reports_missing_video_fixture_and_projector():
+    encoder = QWEN_CASES["qwen4_encoder_test"]
+    resources = Available(
+        (FIRST, SECOND),
+        models=(Q4,),
+        fixtures=("qwen4-img8", "qwen4-img64", "qwen4-img192", "qwen4-img252", "qwen4-img4096", "qwen4-vid64"),
+        backing=("arena-hugetlb", "vision-hugetlb"),
+        context=8192,
+        slots=1,
+        kv_tokens=8192,
+    )
+    assert applicability(encoder, PAIR, resources).reasons == ("features: projector", "fixtures: qwen4-vid252")
+
+
+def test_qwen_rows_and_shared_flash_inputs_are_distinct():
+    resources = Available((FIRST, SECOND), models=(Q4,))
+    assert applicability(QWEN_CASES["matvec_test"], PAIR, resources).status == "required"
+    for name in ("qgemm_test", "moe_test"):
+        assert applicability(QWEN_CASES[name], PAIR, resources).status == "blocked"
+    assert applicability(QWEN_CASES["matvec_test"], PAIR, replace(resources, models=(Q6,))).status == "blocked"
+    with pytest.raises(ValueError, match="unsupported check model"):
+        inventory("qwen4", "IQ3_S")
+
+
+def test_checkpoint_requirements_follow_the_compiled_model():
+    resources = Available(
+        (FIRST, SECOND),
+        models=(FLASH, Q4),
+        features=("checkpoints", "host-flag-polling"),
+        backing=("arena-hugetlb", "kv-pinned", "kv-hugetlb", "checkpoint-hugetlb"),
+        context=40960,
+        slots=2,
+        kv_tokens=81920,
+        kv_resident=20000,
+        huge_gib=8,
+    )
+    flash = FLASH_CASES["qwen4exp_hugetlb_kv_ckpt_test"]
+    qwen = QWEN_CASES["hugetlb_kv_ckpt_test"]
+    assert applicability(flash, PAIR, resources).reasons == ("huge_gib: need 32",)
+    assert applicability(qwen, PAIR, resources).status == "required"
+    for missing in (
+        replace(resources, features=("checkpoints",)),
+        replace(resources, backing=("arena-hugetlb",)),
+        replace(resources, kv_resident=19999),
+        replace(resources, huge_gib=7),
+    ):
+        assert applicability(qwen, PAIR, missing).status == "blocked"
+
+
+def test_smaller_workload_cannot_cover_the_boundary():
+    case = FLASH_CASES["long-two"]
+    full = Available(
+        (FIRST, SECOND),
+        models=(FLASH,),
+        fixtures=("suite", "long-two"),
+        backing=("arena-hugetlb",),
+        context=262144,
+        slots=4,
+        kv_tokens=524288,
+    )
+    for smaller in (
+        replace(full, fixtures=("suite", "long")),
+        replace(full, context=262143),
+        replace(full, slots=2),
+        replace(full, kv_tokens=524287),
+    ):
+        assert applicability(case, PAIR, smaller).status == "blocked"
+    edge = FLASH_CASES["one-card"]
+    assert applicability(edge, PAIR, full).status == "blocked"
+    assert applicability(edge, PAIR, replace(full, cards=(SECOND,))).status == "blocked"
+    assert applicability(edge, PAIR, replace(full, cards=(FIRST,), slots=1, kv_tokens=262144)).status == "required"
