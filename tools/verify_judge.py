@@ -3,7 +3,7 @@
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from statistics import mean, median, stdev
+from statistics import mean, median, variance
 from typing import Literal, NamedTuple
 
 type Kind = Literal["duration", "throughput", "memory", "acceptance"]
@@ -154,20 +154,36 @@ class Bounds(NamedTuple):
 
 
 @dataclass(frozen=True)
+class Calibration:
+    """Independent control blocks for the same metric and hardware profile.
+
+    Variance is the sample variance of log effects or percentage-point differences
+    (log units squared or points squared). df is the calibration block count minus one.
+    With shared variance, pool as ((n-1)*s² + df*variance)/(n-1+df) for n comparison
+    blocks of sample variance s². Use n-1+df degrees of freedom and the comparison
+    mean alone. If s² is larger, retain at least the comparison-only interval width.
+    """
+
+    variance: float
+    df: int
+    profile: str
+
+
+@dataclass(frozen=True)
 class Cost:
     """One protected workload, request and metric, named by its plan key.
 
     Set blocks before sampling. Margin is the largest acceptable loss in effect units.
     None means unapproved. Kind fixes the direction and units. Mark unchanged
-    comparisons as controls. A positive calibrated variance, in squared block
-    effect units for this profile, sets a floor on the sample variance.
+    comparisons as controls. Optional calibration must match the observed profile.
+    Sample SD below 1e-9 effect units counts as zero and requires calibration.
     """
 
     kind: Kind
     blocks: int
     margin: float | None
     control: bool = False
-    calibrated_variance: float | None = None
+    calibration: Calibration | None = None
 
 
 class Claim(NamedTuple):
@@ -182,7 +198,8 @@ class Evidence:
     """All blocks for a cost, with local validation of variability and independence.
 
     Host and comparison errors invalidate these blocks only. Keep references to
-    source records and output differences even for invalid comparisons.
+    source records and output differences even for invalid comparisons. Supply
+    the observed hardware profile key when using calibration.
     """
 
     blocks: tuple[Block, ...]
@@ -191,6 +208,7 @@ class Evidence:
     comparison_errors: tuple[str, ...] = ()
     references: tuple[str, ...] = ()
     differences: tuple[str, ...] = ()
+    profile: str | None = None
 
 
 class Arm(NamedTuple):
@@ -229,6 +247,18 @@ class Finding:
     reasons: tuple[str, ...]
 
 
+def _radius(n: int, sample: float, alpha: float, calibration: Calibration | None) -> float:
+    df = n - 1
+    if calibration is None:
+        return t_critical(df, alpha) * math.sqrt(sample / n)
+    pooled_df = df + calibration.df
+    pooled = (df * sample + calibration.df * calibration.variance) / pooled_df
+    radius = t_critical(pooled_df, alpha) * math.sqrt(pooled / n)
+    if sample > calibration.variance:
+        radius = max(radius, t_critical(df, alpha) * math.sqrt(sample / n))
+    return radius
+
+
 def _bounds(
     cost: Cost, data: Evidence, effects: tuple[Effect, ...], family: Family, errors: list[str]
 ) -> Bounds | None:
@@ -239,22 +269,27 @@ def _bounds(
         errors.append("need at least two blocks")
     if not data.validated:
         errors.append("unvalidated block variability or independence")
+    calibration = cost.calibration
+    if calibration is not None:
+        if not math.isfinite(calibration.variance) or calibration.variance <= 0:
+            errors.append("invalid calibrated variance")
+        if calibration.df < 1:
+            errors.append("invalid calibration degrees of freedom")
+        if not calibration.profile.strip() or calibration.profile != data.profile:
+            errors.append("missing or mismatched calibration profile")
     for index, effect in enumerate(effects, 1):
         errors.extend(f"block {index} {error}" for error in effect.errors)
     if errors:
         return None
     values = [effect.value for effect in effects if effect.value is not None]
-    spread = stdev(values)
-    if cost.calibrated_variance is not None:
-        if not math.isfinite(cost.calibrated_variance) or cost.calibrated_variance <= 0:
-            errors.append("invalid calibrated variance")
+    sample = variance(values)
+    if math.sqrt(sample) < 1e-9:
+        sample = 0.0
+        if calibration is None:
+            errors.append("zero or near-zero observed variance without calibration")
             return None
-        spread = max(spread, math.sqrt(cost.calibrated_variance))
-    if spread == 0:
-        errors.append("zero observed variance without calibrated variance")
-        return None
     try:
-        radius = t_critical(n - 1, family.alpha / family.m) * spread / math.sqrt(n)
+        radius = _radius(n, sample, family.alpha / family.m, calibration)
     except ArithmeticError as error:
         errors.append(str(error))
         return None
@@ -284,15 +319,16 @@ def _compare(cost: Cost, data: Evidence, family: Family, claim: Claim | None) ->
 
     benefit: Benefit = "not claimed"
     if claim:
-        benefit = "no meaningful gain" if cost.control else "inconclusive"
+        benefit = "inconclusive"
         if claim.gain is None or not _approved(claim.gain):
             reasons.append("missing or invalid useful gain")
-        elif cost.control:
-            if bounds and bounds.upper < -claim.gain:
-                reasons.append("calibration warning: apparent gain on unchanged control")
         elif bounds:
             if bounds.upper < -claim.gain:
-                benefit = "improved"
+                if cost.control:
+                    benefit = "no meaningful gain"
+                    reasons.append("calibration warning: apparent gain on unchanged control")
+                else:
+                    benefit = "improved"
             elif bounds.lower >= -claim.gain:
                 benefit = "no meaningful gain"
                 reasons.append("useful gain ruled out")

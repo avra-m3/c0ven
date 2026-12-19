@@ -1,12 +1,14 @@
 """Hand-calculated comparisons for the fixed-block judge."""
 
 import math
+from dataclasses import replace
 
 import pytest
 
 from tools.verify_judge import (
     Arm,
     Block,
+    Calibration,
     Claim,
     Cost,
     Evidence,
@@ -106,6 +108,7 @@ def test_bounds_count_blocks_not_legs():
         (3, _blocks(5, 1, 2), "expected 3"),
         (2, _blocks(5, 1, 1), "zero observed variance"),
         (3, _blocks(5, 8, 8, 8), "zero observed variance"),
+        (2, _blocks(1, 1.04, 1.04 + 1e-10), "near-zero observed variance"),
         (2, Evidence((Block(5, None, 1, 5), Block(5, 1, 1, 5)), True), "b1"),
         (2, Evidence((Block(5, 1, 1, 5),) * 2, True, ("device changed",)), "device changed"),
     ],
@@ -119,18 +122,52 @@ def test_no_bound_without_valid_fixed_sample(count: int, data: Evidence, reason:
     assert not result.success
 
 
-def test_calibration_provides_spread_for_constant_effects():
-    # Two equal losses of 2 points. Calibrated variance 2 gives SE sqrt(2/2)=1.
-    data = _blocks(75, 73, 73)
-    result = _single(Cost("acceptance", 2, 1, calibrated_variance=2), data)
+@pytest.mark.parametrize(
+    ("data", "calibrated", "se"),
+    [
+        # Losses 2,2: s²=0. Pooled variance (1*0 + 1*4)/2=2, SE sqrt(2/2)=1.
+        (_blocks(75, 73, 73), 4, 1),
+        # Losses 1,3: s²=2. Pooled variance (1*2 + 1*6)/2=4, SE sqrt(4/2).
+        (_blocks(75, 74, 72), 6, math.sqrt(2)),
+    ],
+)
+def test_pooled_bounds(data: Evidence, calibrated: float, se: float):
+    cost = Cost("acceptance", 2, 1, calibration=Calibration(calibrated, 1, "local"))
+    result = _single(cost, replace(data, profile="local"))
     bounds = result.findings["cost"].bounds
     assert bounds is not None
-    assert bounds.upper == pytest.approx(2 + 1 / math.tan(math.pi * 0.025))
+    # Both means are 2. With df=1+1=2, t/sqrt(2+t²) = 1-2*.025.
+    radius = math.sqrt(2 * 0.95**2 / (1 - 0.95**2)) * se
+    assert bounds.lower == pytest.approx(2 - radius)
+    assert bounds.upper == pytest.approx(2 + radius)
     assert result.regression == "inconclusive"
-    for invalid in (0, -1, math.nan, math.inf):
-        finding = _single(Cost("acceptance", 2, 1, calibrated_variance=invalid), data).findings["cost"]
-        assert finding.bounds is None
-        assert "invalid calibrated variance" in finding.reasons
+
+
+def test_quiet_calibration_cannot_narrow_noisier_sample():
+    # Losses 1,3: mean 2, SE 1. Retain the df=1 Cauchy radius despite 30 extra df.
+    data = replace(_blocks(75, 74, 72), profile="local")
+    cost = Cost("acceptance", 2, 1, calibration=Calibration(0.01, 30, "local"))
+    bounds = _single(cost, data).findings["cost"].bounds
+    assert bounds is not None
+    assert bounds.upper == pytest.approx(2 + 1 / math.tan(math.pi * 0.025))
+
+
+@pytest.mark.parametrize(
+    ("calibration", "reason"),
+    [
+        (Calibration(0, 1, "local"), "invalid calibrated variance"),
+        (Calibration(-1, 1, "local"), "invalid calibrated variance"),
+        (Calibration(math.nan, 1, "local"), "invalid calibrated variance"),
+        (Calibration(math.inf, 1, "local"), "invalid calibrated variance"),
+        (Calibration(2, 0, "local"), "invalid calibration degrees of freedom"),
+        (Calibration(2, 1, "other"), "missing or mismatched calibration profile"),
+    ],
+)
+def test_invalid_calibration(calibration: Calibration, reason: str):
+    data = replace(_blocks(75, 73, 73), profile="local")
+    finding = _single(Cost("acceptance", 2, 1, calibration=calibration), data).findings["cost"]
+    assert finding.bounds is None
+    assert reason in finding.reasons
 
 
 def test_no_implied_margin_or_gain():
@@ -143,7 +180,7 @@ def test_no_implied_margin_or_gain():
 def test_control_and_no_claim():
     cost = Cost("duration", 2, 0, control=True)
     control = _single(cost, _blocks(10, 10, 10), Claim("cost", 0))
-    assert control.benefit == "no meaningful gain"
+    assert control.benefit == "inconclusive"
     assert control.regression == "inconclusive"
     assert not control.success
     # For 2 blocks, radius = 12.706 * log(91/90)/2 < .071, gain > .094.
@@ -156,6 +193,22 @@ def test_control_and_no_claim():
     assert fix.benefit == "not claimed"
     assert fix.success
     assert block_effect("duration", Block(3, 10, 3, 10)).value == 0
+
+
+@pytest.mark.parametrize(("margin", "expected"), [(0.03, "regressed"), (0.04, "inconclusive"), (0.05, "clear")])
+def test_control_reports_loss_against_declared_margin(margin: float, expected: str):
+    # log(1.04) ~= .03922, SD ~= .00096. df=2 radius ~= 4.303*.00096/sqrt(3) = .00239.
+    data = _blocks(100, 103.9, 104, 104.1)
+    for control in (True, False):
+        result = _single(Cost("duration", 3, margin, control=control), data, Claim("cost", 0))
+        assert result.regression == expected
+        assert result.benefit == "no meaningful gain"
+        assert "cost: useful gain ruled out" in result.reasons
+        if expected == "regressed":
+            assert "cost: confirmed loss beyond limit" in result.reasons
+        elif expected == "inconclusive":
+            assert "cost: loss limit unresolved" in result.reasons
+        assert not result.success
 
 
 def test_loss_and_gain_thresholds():
