@@ -1,4 +1,4 @@
-// Single sequence GDP. Each mixer owns its history and state; projections share scratch.
+// GDP. Each slot and mixer owns its history and state; projections share scratch.
 #pragma once
 
 #include "models/nemochonk/residency.h"

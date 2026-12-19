@@ -57,19 +57,20 @@ class Parity {
 
   void routes(ze::List &list, const Moe &moe, uint32_t n, ze::List *peer, Pair *chain = nullptr) {
     if (chain) {
-      std::vector<int32_t> ids(2 * Router::used);
+      const auto ranks = n * Router::used;
+      std::vector<int32_t> ids(2 * ranks);
       std::vector<float> weights(ids.size());
       for (unsigned c = 0; c < 2; ++c) {
         const auto s = moe.selected(c);
-        chain->list(c).copy(ids.data() + c * Router::used, s.ids, Router::used * sizeof(int32_t));
-        chain->list(c).copy(weights.data() + c * Router::used, s.weights, Router::used * sizeof(float));
+        chain->list(c).copy(ids.data() + c * ranks, s.ids, ranks * sizeof(int32_t));
+        chain->list(c).copy(weights.data() + c * ranks, s.weights, ranks * sizeof(float));
       }
-      chain->after([this, ids = std::move(ids), weights = std::move(weights)]() mutable {
-        if (!std::equal(ids.begin(), ids.begin() + Router::used, ids.begin() + Router::used) ||
-            std::memcmp(weights.data(), weights.data() + Router::used, Router::used * sizeof(float)))
+      chain->after([this, ranks, ids = std::move(ids), weights = std::move(weights)]() mutable {
+        if (!std::equal(ids.begin(), ids.begin() + ranks, ids.begin() + ranks) ||
+            std::memcmp(weights.data(), weights.data() + ranks, ranks * sizeof(float)))
           throw std::runtime_error("Nano route replicas differ");
-        ids.resize(Router::used);
-        weights.resize(Router::used);
+        ids.resize(ranks);
+        weights.resize(ranks);
         write(routes_, ids);
         write(routes_, weights);
       });
@@ -95,23 +96,26 @@ class Parity {
     write(routes_, weights_);
   }
 
-  void capture(Mixers &mixers, uint32_t pos, uint32_t n) {
+  void capture(Mixers &mixers, uint32_t pos, uint32_t n, const StepPlan *batch) {
     cells_.assign(size_t(n) * 2048, UINT32_MAX);
-    scores_.assign(pos + n > 2048 ? size_t(n) * (pos + n) : 0, 0);
+    auto length = pos + (batch ? 1 : n);
+    if (batch)
+      for (uint32_t i = 0; i < n; ++i) length = std::max(length, batch->rows[i].pos + 1);
+    scores_.assign(length > 2048 ? size_t(n) * length : 0, 0);
     mixers.capture_cells(cells_.data(), scores_.empty() ? nullptr : scores_.data());
   }
 
-  void cells(uint32_t pos, uint32_t n, Pair *chain = nullptr) {
+  void cells(uint32_t pos, uint32_t n, Pair *chain, const StepPlan *batch) {
+    std::vector<uint32_t> counts(n);
+    for (uint32_t i = 0; i < n; ++i) counts[i] = std::min(2048u, (batch ? batch->rows[i].pos : pos + i) + 1);
     if (chain) {
-      chain->after([this, pos, cells = std::move(cells_), scores = std::move(scores_)] {
-        write(cell_file_, std::vector<uint32_t>{std::min(2048u, pos + 1)});
+      chain->after([this, counts = std::move(counts), cells = std::move(cells_), scores = std::move(scores_)] {
+        write(cell_file_, counts);
         write(cell_file_, cells);
         if (!scores.empty()) write(score_file_, scores);
       });
       return;
     }
-    std::vector<uint32_t> counts(n);
-    for (uint32_t i = 0; i < n; ++i) counts[i] = std::min(2048u, pos + i + 1);
     write(cell_file_, counts);
     write(cell_file_, cells_);
     if (!scores_.empty()) write(score_file_, scores_);

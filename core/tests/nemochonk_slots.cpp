@@ -1,5 +1,6 @@
 // Compare uninterrupted Nano execution with checkpoint forks on the same placement.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +17,7 @@
 #include "models/nemochonk/gdp.h"
 #include "models/nemochonk/model.h"
 #include "models/nemochonk/mqa.h"
+#include "step.h"
 
 namespace {
 using namespace engine;
@@ -166,6 +168,11 @@ void exercise(Model &m, Trace &trace) {
   const uint32_t spare = m.kv_pages() - 1;
   m.copy_cells(a[page + 1], spare, da.pos % KV_PAGE_CELLS);
   m.set_pages(0, page + 1, &spare, 1);
+  // Keep the idle-peer checks for both writers before letting them advance together.
+  trace.comparisons.emplace_back(sa, trace.record(m.step(&da, 1)));
+  trace.comparisons.emplace_back(sb, trace.record(m.step(&db, 1)));
+  cp.restore(0, da.pos, state_a);
+  cp.restore(1, db.pos, state_b);
   const StepIn steps[] = {da, db};
   const auto s = trace.record(m.step(steps, 2), 2);
   trace.comparisons.emplace_back(sa, s);
@@ -174,16 +181,69 @@ void exercise(Model &m, Trace &trace) {
   m.reset_slot(0);
   require(cp.save(1, db.pos + 1) == final_b, "peer changed during reset");
 }
+
+// Rewind the GDP state after each step. At the same position the next KV write
+// replaces the previous trial's cell before attention can read it.
+void batches(Model &m, Trace &trace, const char *path) {
+  constexpr uint32_t writers = STEP_MAX_ROWS;
+  std::vector<int32_t> tokens(2339);
+  std::ifstream file(path, std::ios::binary);
+  require(bool(file.read(reinterpret_cast<char *>(tokens.data()), tokens.size() * sizeof(int32_t))), "long tokens");
+  Checkpoints cp{m};
+  std::array<State, writers> before, after;
+  std::array<StepIn, writers> rows;
+  std::array<size_t, writers> solo;
+  std::array<uint32_t, writers> misses;
+  m.kv_need(m.kv_pages());
+  for (uint32_t s = 0; s < writers; ++s) {
+    // Six equal prefixes exercise a resident group larger than the four-member product.
+    const uint32_t length = s == 0 ? 2338 : s == 1 ? 127 : 27;
+    std::vector<uint32_t> pages(length / KV_PAGE_CELLS + 1);
+    std::iota(pages.begin(), pages.end(), s * m.pages_per_slot());
+    m.reset_slot(s);
+    m.set_pages(s, 0, pages.data(), uint32_t(pages.size()));
+    for (uint32_t pos = 0; pos < length;) {
+      const auto r = row_at(s, pos, tokens[pos], tokens);
+      Model::PromptRun run{s, pos, tokens.data() + pos, std::min(m.prompt_chunk(), length - pos), r.p1, r.p2, r.p3};
+      trace.record(m.prompt_runs(&run, 1));
+      pos += run.n;
+    }
+    rows[s] = row_at(s, length, tokens[length], tokens);
+    before[s] = cp.save(s, length);
+    solo[s] = trace.record(m.step(&rows[s], 1));
+    misses[s] = m.last_stats().misses;
+    after[s] = cp.save(s, length + 1);
+  }
+  for (uint32_t n = 2; n <= writers; ++n) {
+    std::array<StepIn, writers> plan;
+    uint32_t expected = 0;
+    for (uint32_t r = 0; r < n; ++r) {
+      const auto s = (r + 1) % n;
+      plan[r] = rows[s];
+      cp.restore(s, rows[s].pos, before[s]);
+      expected += misses[s];
+    }
+    const auto start = trace.record(m.step(plan.data(), n), n);
+    require(expected && expected == m.last_stats().misses, "missing or miscounted CPU ranks");
+    for (uint32_t r = 0; r < n; ++r) {
+      const auto s = plan[r].slot;
+      require(cp.save(s, rows[s].pos + 1) == after[s], "batch GDP state for slot " + std::to_string(s));
+      trace.comparisons.emplace_back(solo[s], start + r);
+    }
+    std::printf("batch width=%u misses=%u GDP bytes match solo\n", n, expected);
+  }
+}
 }  // namespace
 
 int main(int argc, char **argv) try {
-  require(argc == 3 || argc == 4, "usage: nemochonk_slots MODEL_DIR PROFILE [cards]");
+  require(argc >= 3 && argc <= 5, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [long-tokens.bin]]");
   engine::Options opt;
   opt.max_cards = opt.slots = 2;
-  if (argc == 4) {
+  if (argc >= 4) {
     require(std::string(argv[3]) == "1" || std::string(argv[3]) == "2", "expected 1 or 2 cards");
     opt.max_cards = uint32_t(argv[3][0] - '0');
   }
+  if (argc == 5) opt.slots = STEP_MAX_ROWS;
   opt.max_ctx = 4096;
   opt.prompt_chunk = 256;
   opt.routing_profile = argv[2];
@@ -195,10 +255,16 @@ int main(int argc, char **argv) try {
   require(info.cards == opt.max_cards && info.vocab == 262144 && model->prompt_chunk() == opt.prompt_chunk,
           "unexpected Nano configuration");
   for (uint32_t i = 0; i < info.cards; ++i) require(info.device_bytes[i] != 0, "empty card");
-  exercise(*model, trace);
+  if (argc == 5)
+    batches(*model, trace, argv[4]);
+  else
+    exercise(*model, trace);
   model.reset();
   trace.verify(info.vocab, opt.candidates);
-  std::printf("Nano slots: %u cards, checkpoint, page reuse, isolation and logits OK\n", info.cards);
+  if (argc == 5)
+    std::printf("Nano batches: %u cards, permuted slots, mixed prefixes, misses and full logits OK\n", info.cards);
+  else
+    std::printf("Nano slots: %u cards, checkpoint, page reuse, isolation and logits OK\n", info.cards);
   return 0;
 } catch (const std::exception &e) {
   std::fprintf(stderr, "nemochonk_slots: %s\n", e.what());

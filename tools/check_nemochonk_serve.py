@@ -16,7 +16,10 @@ def prompts(model: Path, size: int, slots: int) -> list[tuple[str, dict[str, obj
     template = TekkenTemplate(tk)
     source = Path("docs/DESIGN.md").read_text()
     requests: list[tuple[str, dict[str, object]]] = []
-    for i, audience in enumerate(("engineers", "students")[:slots]):
+    audiences = ("engineers", "students", "teachers", "designers", "scientists", "managers", "analysts", "developers")
+    if not 1 <= slots <= len(audiences):
+        raise ValueError("expected 1 to 8 writers")
+    for i, audience in enumerate(audiences[:slots]):
         instruction = (
             f"Write a detailed 2000-word tutorial for {audience} on building an inference server. "
             "Use the following excerpt as a starting point. Include ten numbered sections with worked examples, "

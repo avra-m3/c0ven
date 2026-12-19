@@ -294,12 +294,12 @@ class Nano final : public Model {
         if (chain && tag == '-') ++round;
         if (tag != '-') {
           if (!chain) flush();
-          if (parity && tag == '*') parity->capture(mixers, pos, n);
+          if (parity && tag == '*') parity->capture(mixers, pos, n, batch);
           if (pair)
             mixers.run_pair(i, pos, n, prompt, a.norm, b.norm, a.block, b.block, slot, chain, &round, batch);
           else
             mixers.run(i, pos, n, prompt, a.norm, a.block, nullptr, slot);
-          if (parity && tag == '*') parity->cells(pos, n, chain);
+          if (parity && tag == '*') parity->cells(pos, n, chain, batch);
         }
       }
       record([&](ze::List &q, Lane &d, const Connections &h) {
@@ -332,7 +332,13 @@ class Nano final : public Model {
     else
       for (uint32_t r = all ? 0 : n - 1; r < n; ++r) head(r, 1, r + 1 == n, nullptr, result);
     for (uint32_t j = 0; j < routed; ++j) account(writers[j], moe.result(j));
-    if (parity) parity->states(mixers, slot);
+    if (parity) {
+      if (batch) {
+        for (uint32_t r = 0; r < n; ++r) parity->states(mixers, batch->rows[r].slot);
+      } else {
+        parity->states(mixers, slot);
+      }
+    }
     stats.layers_missed = uint32_t(missed.count());
     if (!bench) return;
     const double wall_ms = Ms(Clock::now() - start).count();
@@ -398,8 +404,9 @@ class Nano final : public Model {
            3,
            src.params.at("norm_eps"),
            src.params.at("residual").at("wide_residual").at("retention").at("max_forget")},
-        mixers(rt, lib, weights, o.max_ctx, o.prompt_chunk, o.slots, o.kv_pages),
-        moe(rt, {hc, src.params.at("moe").at("routed_scale")}, weights, o.prompt_chunk, o.cpu_threads),
+        mixers(rt, lib, weights, o.max_ctx, std::max<uint32_t>(STEP_MAX_ROWS, o.prompt_chunk), o.slots, o.kv_pages),
+        moe(rt, {hc, src.params.at("moe").at("routed_scale")}, weights,
+            std::max<uint32_t>(STEP_MAX_ROWS, o.prompt_chunk), o.cpu_threads),
         pattern(src.params.at("hybrid_layer_pattern").get<std::string>()),
         context(o.max_ctx),
         capacity(o.prompt_chunk),
