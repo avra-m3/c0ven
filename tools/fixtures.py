@@ -11,16 +11,15 @@ from typing import NamedTuple, TypeGuard, cast
 
 type _Record = dict[str, object]
 
+_SOURCES = ("input_provenance", "reference_implementation", "tolerance_source")
 _TEXT = (
+    *_SOURCES,
     "model_family",
     "quantization",
-    "input_provenance",
     "licence",
     "preprocessing",
-    "reference_implementation",
     "reference_revision",
     "build_flags",
-    "tolerance_source",
 )
 _FILES = ("model_shards", "projector", "tokenizer", "template", "drafter", "inputs", "expected_files")
 
@@ -45,9 +44,15 @@ def _record(value: object) -> TypeGuard[_Record]:
 
 def _unique(pairs: list[tuple[str, object]]) -> _Record:
     row: _Record = {}
-    for key, value in pairs:
+    for position, (key, value) in enumerate(pairs, start=1):
         if key in row:
-            raise _Failure(2, f"duplicate JSON key: {key}")
+            name, path = row.get("id"), row.get("path")
+            raise _Failure(
+                2,
+                f"duplicate JSON key: {key} at object member {position}",
+                name if isinstance(name, str) else None,
+                path if isinstance(path, str) else None,
+            )
         row[key] = value
     return row
 
@@ -64,20 +69,22 @@ def _keys(row: _Record, fields: tuple[str, ...], name: str | None = None, path: 
 def _select(manifest: object, requested: list[str]) -> dict[str, list[_File]]:
     if not _record(manifest):
         raise _Failure(2, "expected a manifest object")
-    version = manifest.get("schema_version")
+    if "schema_version" not in manifest:
+        raise _Failure(2, "missing schema_version")
+    version = manifest["schema_version"]
     if type(version) is not int or version != 1:
         raise _Failure(3, f"unknown schema version: {version!r}")
     _keys(manifest, ("schema_version", "cases"))
     if not isinstance(manifest.get("cases"), list):
         raise _Failure(2, "expected a cases array")
     cases: dict[str, list[_File]] = {}
-    for row in cast(list[object], manifest["cases"]):
+    for index, row in enumerate(cast(list[object], manifest["cases"])):
         if not _record(row) or not isinstance(name := row.get("id"), str) or not name.strip():
-            raise _Failure(2, "expected a nonempty case id")
+            raise _Failure(2, f"cases[{index}]: expected a nonempty case id")
         if name != name.strip():
-            raise _Failure(2, "case id has surrounding whitespace", name)
+            raise _Failure(2, f"cases[{index}]: case id has surrounding whitespace", name)
         if name in cases:
-            raise _Failure(4, "duplicate case id", name)
+            raise _Failure(4, f"cases[{index}]: duplicate case id", name)
         cases[name] = _case_files(name, row)
     for name in requested:
         if name not in cases:
@@ -109,7 +116,10 @@ def _case_files(name: str, case: _Record) -> list[_File]:
     _keys(case, ("id", *_TEXT, "seed", "positions", *_FILES), name)
     for key in _TEXT:
         value = case[key]
-        if value is not None and not (isinstance(value, str) and value.strip()):
+        required = key in _SOURCES or (key == "quantization" and case["model_family"] is not None)
+        if value is None and not required:
+            continue
+        if not isinstance(value, str) or not value.strip():
             raise _Failure(2, f"invalid {key}", name)
     if case["seed"] is not None and type(case["seed"]) is not int:
         raise _Failure(2, "invalid seed", name)
@@ -126,7 +136,11 @@ def _case_files(name: str, case: _Record) -> list[_File]:
             continue
         if not isinstance(files, list):
             raise _Failure(2, f"invalid {role}", name)
-        result.extend(_parse_file(name, entry) for entry in cast(list[object], files))
+        for index, entry in enumerate(cast(list[object], files)):
+            try:
+                result.append(_parse_file(name, entry))
+            except _Failure as exc:
+                raise _Failure(exc.code, f"{role}[{index}]: {exc}", name, exc.path) from exc
     return result
 
 
@@ -183,7 +197,8 @@ def _main() -> int:
     if "--json" in sys.argv[1:]:
         print(json.dumps({"code": failure.code, "case": failure.case, "path": failure.path, "error": str(failure)}))
     else:
-        print(": ".join(filter(None, (failure.case, failure.path, str(failure)))))
+        name = "''" if failure.case == "" else failure.case
+        print(": ".join(filter(None, (name, failure.path, str(failure)))))
     return failure.code
 
 

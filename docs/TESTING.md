@@ -106,9 +106,14 @@ The manifest has `schema_version` (integer `1`) and `cases` (array). Each case r
   List each shard and each drafter file separately. A tokenizer embedded in a shard can name the same file.
   For an encoder case, `.grid` and `.u8` are inputs and `.emb` holds the expected rows.
 
-Use `null` for unknown case metadata and `[]` for an unused role. Neither `id` nor `expected_files` may be null
-or empty. A non-null `model_family` requires a nonempty `model_shards` array. For a model-free case such as a
-prompt preprocessing check, set `model_family` to `null` and `model_shards` to `[]`.
+Every case names the input source (`input_provenance`), the independent implementation that produced the answers
+(`reference_implementation`) and the rule that sets the tolerance (`tolerance_source`). These fields, `id` and
+`expected_files` cannot be null or empty. Never use answers from the candidate. A non-null `model_family` also
+requires a nonempty `quantization` and at least one file in `model_shards`. For a model-free case such as a
+prompt preprocessing check, set `model_family` and `quantization` to `null` and `model_shards` to `[]`.
+
+Use `[]` for an unused file role and `null` for other unknown or inapplicable metadata. For example, the input
+licence may be unknown, and hand calculations have no `reference_revision` or `build_flags`.
 
 Every file requires `path`, `size` in bytes, `sha256` (64 lowercase hex digits) and `dimensions` (positive integers
 in axis order, `[]` for unshaped data or `null` if unknown). Only `dimensions` may be null in a file record.

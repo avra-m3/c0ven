@@ -94,12 +94,20 @@ def test_escape(tmp_path: Path, manifest: Record, path: str):
     assert (error["case"], error["path"]) == ("double", path)
 
 
+def test_internal_link(tmp_path: Path, manifest: Record):
+    (tmp_path / "link").symlink_to("inputs")
+    manifest["cases"][0]["inputs"][0]["path"] = "link"
+    _verify(tmp_path, manifest, 0)
+
+
 def test_duplicate(tmp_path: Path, manifest: Record):
     manifest["cases"] *= 2
     assert _verify(tmp_path, manifest, 4)["case"] == "double"
 
 
 def test_schema(tmp_path: Path, manifest: Record):
+    del manifest["schema_version"]
+    assert "missing schema_version" in _verify(tmp_path, manifest, 2)["error"]
     manifest["schema_version"] = 2
     assert "unknown schema version" in _verify(tmp_path, manifest, 3)["error"]
 
@@ -121,11 +129,42 @@ def test_unknown_fields(tmp_path: Path, manifest: Record):
 
 def test_duplicate_key(tmp_path: Path, manifest: Record):
     raw = json.dumps(manifest).replace('"seed": null', '"seed": 1, "seed": null')
-    assert "duplicate JSON key: seed" in _verify(tmp_path, raw, 2)["error"]
+    error = _verify(tmp_path, raw, 2)
+    assert error["case"] == "double"
+    assert "duplicate JSON key: seed at object member" in error["error"]
 
 
 def test_bad_arguments(tmp_path: Path, manifest: Record):
     assert "--case" in _verify(tmp_path, manifest, 2, "--case")["error"]
+    result = _run(tmp_path, manifest, "--case", "")
+    assert result.returncode == 5
+    assert "''" in result.stdout
+
+
+def test_bad_case(tmp_path: Path, manifest: Record):
+    manifest["cases"].append(None)
+    assert "cases[1]" in _verify(tmp_path, manifest, 2)["error"]
+
+
+@pytest.mark.parametrize("key", ["reference_implementation", "input_provenance", "tolerance_source", "quantization"])
+def test_required_text(tmp_path: Path, manifest: Record, key: str):
+    manifest["cases"][0][key] = None
+    error = _verify(tmp_path, manifest, 2)
+    assert error["case"] == "double"
+    assert key in error["error"]
+
+
+@pytest.mark.parametrize(("key", "value"), [("seed", True), ("inputs", "inputs")])
+def test_wrong_type(tmp_path: Path, manifest: Record, key: str, value: object):
+    manifest["cases"][0][key] = value
+    assert key in _verify(tmp_path, manifest, 2)["error"]
+
+
+def test_float_size(tmp_path: Path, manifest: Record):
+    manifest["cases"][0]["inputs"][0]["size"] = 2.0
+    error = _verify(tmp_path, manifest, 2)
+    assert "inputs[0]" in error["error"]
+    assert "size" in error["error"]
 
 
 @pytest.mark.parametrize("name", [" double", "double "])
