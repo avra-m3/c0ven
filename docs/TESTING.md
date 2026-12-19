@@ -265,6 +265,46 @@ A change that adds or changes a kernel:
 3. if it claims to be faster, runs level 7 and links its row in [MEASUREMENTS.md](measurements/MEASUREMENTS.md);
 4. lists in its commit message the commands run, the counts passed and skipped, and the largest error per test.
 
+## Planning a quick comparison offline
+
+Run the reviewed checkout's planner from the candidate checkout (B). The baseline (A) is the default runner.
+For a separate reviewed runner, use its interpreter and script and pass the same checkout as `--runner`:
+
+```bash
+runner=../reviewed
+"$runner/.venv/bin/python" -I "$runner/tools/verify.py" plan \
+  --a ../main --runner "$runner" --model /path/to/first.gguf --devices auto --out ./verify-run
+```
+
+`-I` keeps B and `PYTHONPATH` off the import path. The runner supplies the quick prompts, request definitions and
+dependency lock. All three checkouts must be clean. `--b` overrides the current directory. To use B itself as the
+reviewed runner, run this in B:
+
+```bash
+uv run --locked python -m tools.verify plan --a ../main --runner . \
+  --model /path/to/first.gguf --devices auto --out ./verify-run
+```
+
+`--devices 1,0` requests the second visible device, then the first. Ordinals start at zero **after** applying
+`ZE_AFFINITY_MASK`. They are not entries to write into that variable. The planner prints the enclosing mask and
+the requested order. It neither changes the mask nor assumes that its text proves physical device order.
+`--description host.json` takes a saved inventory in visible order, for example:
+
+```json
+{"affinity_mask":"2,4","devices":[{"ordinal":0,"family":"Xe2"},{"ordinal":1,"family":"Xe2"}]}
+```
+
+The saved mask must match an inherited mask. If none is inherited, the saved mask constrains the plan.
+`auto` selects the full inventory of one or two devices. For more, choose a subset. Without an inventory,
+`auto` stays unresolved. Both arms still need a live check of device order, effective affinity and capacity.
+
+The new private directory holds `plan.json`. Keep its printed SHA-256 separately. In the same clean runner,
+`tools.verify.load(path, expected_id)` reads the plan using a `pathlib.Path` and that digest. It checks the runner
+revision and reconstructs the quick ABBA requests. The plan hashes all model shards but does not validate model
+compatibility or start a server. `--target` is a soft target in seconds (default 900). `--cap` is a hard limit
+in seconds. Costs are unknown without a verified timing profile, so a hard cap defers the block. The plan lists
+the checks still required before execution.
+
 ## Checking a change
 
 [`tools/check.py`](../tools/check.py) runs levels 2 to 7 for one change, from its checkout (B) against main's

@@ -1,6 +1,6 @@
-"""Plan a private quick ABBA comparison offline. Run from the candidate checkout.
+"""Plan a private quick ABBA comparison offline. Invoke the trusted runner from the candidate checkout.
 
-    python -m tools.verify plan --a ../main --model model.gguf --devices auto --out run
+    ../main/.venv/bin/python -I ../main/tools/verify.py plan --a ../main --model model.gguf --out run
 
 The plan records intent. Only a separate, guarded admission can freeze a resume Comparison.
 """
@@ -13,6 +13,9 @@ import subprocess
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from engine.gguf_files import shard_paths
 from tools import check, verify_budget
@@ -88,12 +91,14 @@ def select(request: str, mask: str | None, description: check.Rec | None) -> Sel
     return Selection(request, mask, order, chosen, saved.driver_version, saved.runtime_version)
 
 
-def _commit(tree: Path) -> str:
+def _commit(tree: Path, *tracked: str) -> str:
     def git(*args: str) -> str:
         return subprocess.check_output(["git", "--no-optional-locks", "-C", str(tree), *args], text=True).strip()
 
     require(Path(git("rev-parse", "--show-toplevel")).resolve() == tree, "expected checkout root")
     require(not git("status", "--porcelain", "--untracked-files=normal"), f"dirty checkout: {tree}")
+    if tracked:
+        git("ls-files", "--error-unmatch", "--", *tracked)
     return git("rev-parse", "HEAD")
 
 
@@ -126,7 +131,7 @@ class Plan:
         """Canonical private plan bytes for write-once publication."""
         return encode(
             dict(
-                version=1,
+                version=2,
                 kind="offline-quick",
                 eligibility="pending",
                 recheck=_RECHECK,
@@ -144,10 +149,35 @@ class Plan:
         return digest(self.serialize())
 
 
+def _runner(tree: Path) -> str:
+    require(tree == _ROOT, "invoke tools/verify.py from the selected runner checkout")
+    require(Path(__file__).resolve() == tree / "tools/verify.py", "foreign planner")
+    tracked = ["tools/verify.py", "reference/messages.jsonl", "reference/manifest.json", "uv.lock"]
+    for module in (
+        "tools.check",
+        "tools.check_ctest",
+        "tools.check_devices",
+        "tools.check_evidence",
+        "tools.fixtures",
+        "tools.verify_budget",
+        "tools.verify_files",
+        "tools.verify_metrics",
+        "tools.verify_resume",
+        "engine.gguf_files",
+    ):
+        name = module.replace(".", "/") + ".py"
+        require(Path(sys.modules[module].__file__ or "").resolve() == tree / name, "foreign runner module")
+        tracked.append(name)
+    for name in tracked:
+        require((tree / name).resolve() == tree / name, "linked runner input")
+    return _commit(tree, *tracked)
+
+
 def _assemble(inputs: check.Rec) -> Plan:
     for key in ("base", "head", "runner"):
         require(bool(re.fullmatch("[0-9a-f]{40}", inputs[key])), "invalid commit identity")
-    require(inputs["runner"] == inputs["head"], "expected candidate runner")
+    require(inputs["runner"] == _runner(Path(inputs["runner_root"])), "runner commit changed")
+    require(inputs["dependencies"] == check.sha256(_ROOT / "uv.lock"), "runner dependencies changed")
     require(inputs["profile"] in ("flash-next", "qwen4"), "invalid model profile")
     require(inputs["objective"] == "quick served regression check", "invalid objective")
     require(all(Path(inputs[key]).is_absolute() for key in ("a", "b", "model")), "expected absolute paths")
@@ -179,7 +209,7 @@ def _assemble(inputs: check.Rec) -> Plan:
 
 
 def load(path: Path, expected_id: str) -> Plan:
-    """Read a private offline plan with its separately retained SHA-256 and matching runner references.
+    """Read a private offline plan with its separately retained SHA-256 in the original clean runner checkout.
     Reject drift or malformed data with ValueError. I/O errors propagate. Does not admit execution.
     """
     data = raw(path)
@@ -188,14 +218,15 @@ def load(path: Path, expected_id: str) -> Plan:
         plan = _assemble(parse(data)["inputs"])
         require(plan.serialize() == data, "offline plan does not match its inputs")
         return plan
-    except (AttributeError, KeyError, TypeError, OverflowError) as exc:
+    except (AttributeError, KeyError, TypeError, OverflowError, RecursionError, subprocess.CalledProcessError) as exc:
         raise ValueError("invalid offline plan") from exc
 
 
 def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
-    a = args.a.resolve()
-    require(Path.cwd() == _ROOT, "run from the candidate checkout root")
-    base, head = _commit(a), _commit(_ROOT)
+    a, b = args.a.resolve(), args.b.resolve()
+    runner = (args.runner or a).resolve()
+    revision = _runner(runner)
+    base, head = _commit(a), _commit(b)
     model = args.model.absolute()
     shards = shard_paths(model)
     require(bool(shards) and model == shards[0], "expected first model shard")
@@ -208,10 +239,11 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
         dict(
             argv=argv,
             a=str(a),
-            b=str(_ROOT),
+            b=str(b),
             base=base,
             head=head,
-            runner=head,
+            runner_root=str(runner),
+            runner=revision,
             objective="quick served regression check",
             profile=args.test_profile,
             model=str(model),
@@ -232,6 +264,10 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     p = parser.add_subparsers(required=True).add_parser("plan", help="freeze a quick served comparison offline")
     p.add_argument("--a", type=Path, required=True, help="clean baseline checkout")
+    p.add_argument("--b", type=Path, default=Path.cwd(), help="clean candidate checkout (default: current directory)")
+    p.add_argument(
+        "--runner", type=Path, help="clean checkout executing this planner and supplying inputs (default: A)"
+    )
     p.add_argument("--model", type=Path, required=True, help="first GGUF shard")
     p.add_argument("--test-profile", choices=("flash-next", "qwen4"), default="flash-next")
     p.add_argument("--devices", default="auto", help="auto or visible ordinals in order, e.g. 1,0")
@@ -247,10 +283,16 @@ def main(argv: list[str] | None = None) -> None:
         # A private run inside the checkout must leave its tracked and untracked status clean.
         publish(options.out / ".gitignore", b"*\n")
         publish(options.out / "plan.json", plan.serialize())
+    except RecursionError:
+        parser.error("invalid nested JSON input")
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
     print(f"{options.out / 'plan.json'} SHA-256 {plan.plan_id}")
-    print(f"Visible ordinals: {plan.selection.ordinals or 'auto (pending)'}; eligibility pending on both arms")
+    print(f"Runner: {plan.inputs['runner']} at {_ROOT}")
+    print(
+        f"Visible ordinals within ZE_AFFINITY_MASK={plan.selection.mask or '<unset>'}: "
+        f"{plan.selection.ordinals or 'auto (pending)'}; eligibility pending on both arms"
+    )
     print(f"Target {options.target:g} s; cap {options.cap if options.cap is not None else 'none'} (seconds)")
     for block in plan.budget.blocks:
         print("ABBA: estimate unknown, cumulative unknown (no verified timing profile);", block.deferred or "planned")

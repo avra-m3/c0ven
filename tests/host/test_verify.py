@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -64,8 +66,9 @@ def test_offline_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap
     saved.write_text('{"affinity_mask":"2,4","devices":[{"ordinal":0},{"ordinal":1}]}')
     out = tmp_path / "run"
     args = ["plan", "--a", str(tmp_path), "--model", str(model), "--out", str(out)]
-    args += ["--devices", "1,0", "--description", str(saved), "--cap", "60"]
-    with patch("tools.verify._commit", side_effect=["a" * 40, "b" * 40]), patch("subprocess.Popen") as launch:
+    args += ["--runner", ".", "--devices", "1,0", "--description", str(saved), "--cap", "60"]
+    commits = ["b" * 40, "a" * 40, "b" * 40, "b" * 40]
+    with patch("tools.verify._commit", side_effect=commits), patch("subprocess.Popen") as launch:
         verify.main(args)
         launch.assert_not_called()
     path = out / "plan.json"
@@ -75,7 +78,8 @@ def test_offline_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap
     assert "unknown cost under hard cap" in output
     assert path.stat().st_mode & 0o077 == out.stat().st_mode & 0o077 == 0
     saved.write_text("{}")
-    plan = verify.load(path, digest(data))
+    with patch("tools.verify._commit", return_value="b" * 40):
+        plan = verify.load(path, digest(data))
     assert plan.plan_id == digest(data)
     assert plan.selection.ordinals == (1, 0)
     assert plan.inputs["shards"] == [digest(b"first"), digest(b"second")]
@@ -93,5 +97,90 @@ def test_offline_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap
     path.write_bytes(encode(changed))
     with pytest.raises(ValueError, match="changed"):
         verify.load(path, plan.plan_id)
-    with pytest.raises(ValueError, match="does not match"):
+    with patch("tools.verify._commit", return_value="b" * 40), pytest.raises(ValueError, match="does not match"):
         verify.load(path, digest(path.read_bytes()))
+
+
+def test_deeply_nested_plan(tmp_path: Path):
+    data = b'{"inputs":' + b"[" * 5000 + b"]" * 5000 + b"}"
+    path = tmp_path / "plan.json"
+    path.write_bytes(data)
+    with pytest.raises(ValueError, match="invalid offline plan"):
+        verify.load(path, digest(data))
+
+
+def _checkout(tree: Path) -> str:
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=tree, text=True).strip()
+
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", tree.name)
+    return git("rev-parse", "HEAD")
+
+
+def test_independent_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    a, b, runner = (tmp_path / name for name in ("baseline", "candidate", "runner"))
+    a.mkdir()
+    (a / "baseline").write_text("A")
+    (b / "tools").mkdir(parents=True)
+    (b / "tools/__init__.py").write_text("raise RuntimeError('candidate judge')")
+    (b / "reference").mkdir()
+    (b / "reference/messages.jsonl").write_text("candidate prompts")
+    (b / "uv.lock").write_text("candidate dependencies")
+    for pattern in (
+        "tools/*.py",
+        "engine/__init__.py",
+        "engine/gguf_files.py",
+        "reference/messages.jsonl",
+        "reference/manifest.json",
+        "uv.lock",
+        ".gitignore",
+    ):
+        for source in Path().glob(pattern):
+            dest = runner / source
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(source.read_bytes())
+    base, head, revision = map(_checkout, (a, b, runner))
+    monkeypatch.setenv("PYTHONPATH", str(b))
+    monkeypatch.delenv("ZE_AFFINITY_MASK", raising=False)
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"synthetic")
+    out = tmp_path / "out"
+    command = [sys.executable, "-I", str(runner / "tools/verify.py"), "plan"]
+    command += ["--a", str(a), "--model", str(model), "--out", str(out)]
+    wrong = subprocess.run(command, cwd=b, capture_output=True, text=True, check=False)
+    assert wrong.returncode == 2
+    assert "selected runner checkout" in wrong.stderr
+    command += ["--runner", str(runner)]
+    subprocess.run(command, cwd=b, check=True)
+    data = (out / "plan.json").read_bytes()
+    saved = json.loads(data)
+    inputs = saved["inputs"]
+    assert (inputs["base"], inputs["head"], inputs["runner"]) == (base, head, revision)
+    assert len({base, head, revision}) == 3
+    assert inputs["messages"] == check.sha256(runner / "reference/messages.jsonl")
+    assert inputs["dependencies"] == check.sha256(runner / "uv.lock")
+    assert saved["served"]["command_b"][0] == str(b / ".venv/bin/python")
+    with pytest.raises(ValueError, match="selected runner checkout"):
+        verify.load(out / "plan.json", digest(data))
+    loader = [
+        sys.executable,
+        "-I",
+        "-c",
+        "import sys,pathlib; sys.path.insert(0,sys.argv[1]); from tools.verify import load; "
+        "load(pathlib.Path(sys.argv[2]),sys.argv[3])",
+        str(runner),
+        str(out / "plan.json"),
+        digest(data),
+    ]
+    subprocess.run(loader, cwd=b, check=True)
+    (runner / "unreviewed").write_text("dirty")
+    for invocation in (loader, command):
+        result = subprocess.run(invocation, cwd=b, capture_output=True, text=True, check=False)
+        assert result.returncode != 0
+        assert "dirty checkout" in result.stderr
+    _checkout(runner)
+    drift = subprocess.run(loader, cwd=b, capture_output=True, text=True, check=False)
+    assert drift.returncode != 0
+    assert "runner commit changed" in drift.stderr
