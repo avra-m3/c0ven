@@ -44,14 +44,21 @@ of at least 2,048 tokens. Selection excludes held-out repositories. It takes rea
 then tail, without repeating repositories. It prefers terminal text, unseen partitions, outcomes and
 categories, then fewer total input tokens and finally case ID. Source outcomes never grade new responses.
 
-The OpenAI parser and `frontend.generate.render` use the pinned Flash-Next tokenizer and template,
-with the teacher's thinking flags. Original sampling parameters are unknown; the manifest records replay
+Full extraction fetches the first `gguf_header_bytes` bytes of the first [IQ3_S shard](../../docs/MODEL_FILES.md).
+The digest for `iq3.header` covers just this range. With the tensor count set to zero in a temporary copy,
+`frontend.model.load` reads the same vocabulary, `qwen35` splits, template and defaults as the server.
+Extraction checks the IDs for `## Heading` and renders every serialized request again through the OpenAI
+parser and `frontend.generate.render` with the teacher's thinking flags. `tokens_sha256` hashes the compact
+JSON array of token IDs without a newline. Restore checks the original request bytes and needs only the
+catalog and two replay partitions. Original sampling parameters are unknown; the manifest records replay
 defaults. Output length counts the separately rendered continuation without the end marker. Draft positions
 are possible positions after the first token, not observed proposals. Terminal text is observable, but
 the source lacks finish reasons. Leave generation free to end naturally.
 
 ## Reading the profiles
 
+`source_rounds` counts all assistant messages. `rounds` counts those profiled; `skipped_rounds` counts the
+rest. One ambiguous result in `diagnostics` can exclude many later rounds. `pool` counts excerpts by class.
 Each pair is the nearest-rank median and 90th percentile of known rounds. For histories, prefix means the
 common input token prefix with the preceding request, zero at a cold start. For TraceLab it means provider
 cache accounting. Neither measures engine reuse. The provider tables describe separate populations and

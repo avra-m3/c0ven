@@ -10,10 +10,21 @@ from pathlib import Path
 
 import duckdb
 
-from frontend.model import load
-from tools.workloads.extract import CLASSES, SEED, Row, attempts, excerpts, linked, packed, request, sample
+from frontend.model import Model
+from tools.workloads.extract import (
+    CLASSES,
+    SEED,
+    Row,
+    attempts,
+    excerpts,
+    linked,
+    packed,
+    request,
+    sample,
+    verify_tokens,
+)
 from tools.workloads.profile import providers
-from tools.workloads.sources import CATALOG, FILES, PARTITIONS, prepare
+from tools.workloads.sources import CATALOG, FILES, METADATA_BYTES, PARTITIONS, prepare, served_model
 
 
 def select(pool: list[Row]) -> list[Row]:
@@ -57,8 +68,7 @@ def _profile(rows: list[Row]) -> Row:
     return result
 
 
-def _build(db: duckdb.DuckDBPyConnection, cache: Path, out: Path) -> Row:
-    model = load(None, cache / "tokenizer.json", cache / "chat_template.jinja")
+def _build(db: duckdb.DuckDBPyConnection, cache: Path, out: Path, model: Model) -> Row:
     pool: list[Row] = []
     profiles: Row = {"providers": providers(db, cache)}
     grouped: dict[str, list[Row]] = {"sample": [], "held-out": []}
@@ -77,9 +87,15 @@ def _build(db: duckdb.DuckDBPyConnection, cache: Path, out: Path) -> Row:
         )
     selected = select(pool)
     for group, turns in grouped.items():
+        held = group == "held-out"
+        subset = [s for s in sessions if s["holdout"] == held]
+        total = sum(s["rounds"] for s in subset)
         profiles[group] = _profile(turns) | {
-            "skips": skips[group],
-            "sessions": sum(s["holdout"] == (group == "held-out") for s in sessions),
+            "source_rounds": total,
+            "skipped_rounds": total - len(turns),
+            "diagnostics": skips[group],
+            "sessions": len(subset),
+            "pool": Counter(c["class"] for c in pool if (c["role"] == "held-out") == held),
         }
     profiles["selected"] = _profile([t for c in selected for t in c["turns"]])
     profiles["selected"]["sessions"] = len(selected)
@@ -104,6 +120,8 @@ def _build(db: duckdb.DuckDBPyConnection, cache: Path, out: Path) -> Row:
         "seed": SEED,
         "recipe": "python -m tools.workloads CACHE OUT --download",
         "sources": FILES,
+        "gguf_header_bytes": METADATA_BYTES,
+        "tokens_sha256_format": "SHA-256 of compact JSON array of input token IDs, no trailing newline",
         "config": "v2.0",
         "catalog": CATALOG,
         "attribution": "Excerpts adapted from NVIDIA Open-SWE-Traces and aggregate statistics from "
@@ -120,7 +138,7 @@ def _build(db: duckdb.DuckDBPyConnection, cache: Path, out: Path) -> Row:
     }
 
 
-def _restore(db: duckdb.DuckDBPyConnection, cache: Path, out: Path, manifest: Row) -> None:
+def _restore(db: duckdb.DuckDBPyConnection, cache: Path, out: Path, manifest: Row, model: Model | None) -> None:
     cases: list[Row] = manifest["cases"]
     ids = {p: [c["trajectory_id"] for c in cases if c["partition"] == path] for p, path in PARTITIONS.items()}
     rows = {r["trajectory_id"]: r for r in attempts(db, cache, ids)}
@@ -137,6 +155,8 @@ def _restore(db: duckdb.DuckDBPyConnection, cache: Path, out: Path, manifest: Ro
                 raise ValueError(f"{case['id']}: request hash mismatch at {i}")
             bodies.append(body + b"\n")
     data = b"".join(bodies)
+    if model is not None:
+        verify_tokens(model, data, cases)
     digest = hashlib.sha256(data).hexdigest()
     if manifest.setdefault("requests_sha256", digest) != digest:
         raise ValueError("requests.jsonl digest mismatch")
@@ -156,13 +176,15 @@ def main() -> None:
     split = prepare(args.cache, args.download, args.restore is not None)
     args.out.mkdir(parents=True, exist_ok=True)
     with duckdb.connect(config={"threads": 1, "memory_limit": "3GB"}) as db:
+        model = None
         if args.restore:
             manifest = json.loads(args.restore.read_text())
             if manifest.get("version") != 1 or not manifest.get("cases") or not manifest.get("requests_sha256"):
                 raise ValueError("invalid frozen workload manifest")
         else:
-            manifest = _build(db, args.cache, args.out)
-        _restore(db, args.cache, args.out, manifest)
+            model = served_model(args.cache)
+            manifest = _build(db, args.cache, args.out, model)
+        _restore(db, args.cache, args.out, manifest, model)
         manifest["split"] = split
         (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
 

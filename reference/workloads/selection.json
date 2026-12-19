@@ -23,21 +23,19 @@
       "https://huggingface.co/datasets/UW-SyFI/TraceLab/resolve/v0.0.2/data/v0.0.2/timing_events/train.parquet",
       "a207499989d4f004a6807698c33ad6da57cd30fd45404188bf8593fc4d3b9296"
     ],
-    "tokenizer.json": [
-      "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/de4b8e4d43b917e7706784d8bb445c9af86a3540/tokenizer.json",
-      "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3"
-    ],
-    "chat_template.jinja": [
-      "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/de4b8e4d43b917e7706784d8bb445c9af86a3540/chat_template.jinja",
-      "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041"
+    "iq3.header": [
+      "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+      "5d071ae2f15ef134cdc409e602717a8766479e003d670d5565542842003e3b06"
     ]
   },
+  "gguf_header_bytes": 10946752,
+  "tokens_sha256_format": "SHA-256 of compact JSON array of input token IDs, no trailing newline",
   "config": "v2.0",
   "catalog": "https://huggingface.co/api/datasets/nvidia/Open-SWE-Traces/revision/ff9795fd83e47a856aacbbe8c3775ba5ec3100c8?blobs=true",
   "attribution": "Excerpts adapted from NVIDIA Open-SWE-Traces and aggregate statistics from TraceLab © 2026 SyFI Lab, University of Washington. CC BY 4.0 https://creativecommons.org/licenses/by/4.0/",
   "settings": {
     "temperature": 1.0,
-    "top_p": 0.95,
+    "top_p": 0.949999988079071,
     "top_k": 20,
     "min_p": 0.0,
     "penalty_last_n": 0,

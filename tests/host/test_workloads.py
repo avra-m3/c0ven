@@ -1,21 +1,61 @@
 """Tiny histories with hand-counted tokens and rounds. No downloads or engine process."""
 
+import hashlib
 import json
 from collections import Counter
 from pathlib import Path
 
 import duckdb
+import gguf
 import pytest
 from tokenizers import Tokenizer, models
 
 import protocol
 from frontend.model import Model
 from frontend.template import ChatTemplate
+from frontend.tokenizer import encode
 from tools.workloads.__main__ import select
-from tools.workloads.extract import Row, excerpts, linked, packed, request, sample
+from tools.workloads.extract import Row, excerpts, linked, packed, request, sample, verify_tokens
 from tools.workloads.profile import providers
 from tools.workloads.review import review
-from tools.workloads.sources import FILES, PARTITIONS, REVISION, prepare
+from tools.workloads.sources import FILES, PARTITIONS, REPLAY, REVISION, SWE, prepare, served_model
+
+
+def test_replay_sources_alone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    entries: list[Row] = []
+    for key, path in PARTITIONS.items():
+        name = f"{key}.parquet"
+        data = key.encode()
+        (tmp_path / name).write_bytes(data)
+        digest = hashlib.sha256(data).hexdigest()
+        for mapping in (FILES, REPLAY):
+            monkeypatch.setitem(mapping, name, (SWE, digest))
+        entries.append({"rfilename": f"data/example/{path}", "lfs": {"sha256": digest}})
+    (tmp_path / "catalog.json").write_bytes(packed({"sha": REVISION, "siblings": entries}))
+    assert prepare(tmp_path, download=False, restore=True) == "example"
+
+
+def test_served_heading(tmp_path: Path):
+    # Pad the small BPE table to the real IDs. No downloaded tokenizer or tensor data.
+    tokens = [f"unused{i}" for i in range(49623)]
+    word = "ĠHeading"
+    tokens[:11] = ["a", "b", "#", *word]
+    tokens[550] = "##"
+    for i in range(2, len(word)):
+        tokens[100 + i] = word[:i]
+    tokens[49622] = word
+    writer = gguf.GGUFWriter(tmp_path / "iq3.header", "qwen4exp")
+    writer.add_tokenizer_pre("qwen35")
+    writer.add_token_list(tokens)
+    writer.add_token_types([1] * len(tokens))
+    writer.add_token_merges(["# #", *(f"{word[:i]} {word[i]}" for i in range(1, len(word)))])
+    writer.add_chat_template("{{ messages[0].content }}")
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    model = served_model(tmp_path)
+    assert encode(model.tokenizer, "## Heading") == [550, 49622]
 
 
 def test_wrong_split_and_corrupt_cache(tmp_path: Path):
@@ -143,6 +183,12 @@ def test_fixed_history_and_real_dependency(tmp_path: Path):
         (t["input_tokens_total"], t["prefix_tokens"], t["newly_append_tokens"], t["output_tokens"]) for t in turns
     ] == [(2, 0, 2, 1), (6, 2, 4, 2)]
     assert turns[1]["finish_reason"] is None
+    data = b"".join(packed(request(rows[0], i)) + b"\n" for i in (1, 3))
+    verify_tokens(model, data, cases)
+    for field, value in (("input_tokens_total", 3), ("tokens_sha256", "wrong")):
+        bad = dict(turns[0], **{field: value})
+        with pytest.raises(ValueError, match="stored request token mismatch"):
+            verify_tokens(model, data, [{"turns": [bad, turns[1]]}])
     body = request(rows[0], 3)
     assert body["tools"][0]["function"]["name"] == "read"
     assert body["messages"][-1]["tool_call_id"] == "first"

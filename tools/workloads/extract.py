@@ -108,6 +108,16 @@ def request(row: Row, index: int) -> Row:
     }
 
 
+def verify_tokens(model: Model, data: bytes, cases: list[Row]) -> None:
+    """Re-render stored JSONL in manifest order. Reject mismatched counts, token digests or line counts."""
+    turns = (turn for case in cases for turn in case["turns"])
+    for line, turn in zip(data.splitlines(), turns, strict=True):
+        req, _ = openai_api.parse(json.loads(line), model.defaults, model.template.efforts)
+        ids = generate.render(model, req).ids
+        if len(ids) != turn["input_tokens_total"] or hashlib.sha256(packed(ids)).hexdigest() != turn["tokens_sha256"]:
+            raise ValueError(f"stored request token mismatch: {turn['input_sha256']}")
+
+
 def _turn(model: Model, row: Row, i: int, previous: list[int]) -> tuple[Row, list[int]]:
     body = request(row, i)
     req, _ = openai_api.parse(body, model.defaults, model.template.efforts)

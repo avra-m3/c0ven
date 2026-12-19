@@ -166,10 +166,17 @@
         950
       ]
     },
-    "skips": {
+    "source_rounds": 915,
+    "skipped_rounds": 554,
+    "diagnostics": {
       "ambiguous or orphan tool result": 20
     },
-    "sessions": 32
+    "sessions": 32,
+    "pool": {
+      "short-tools": 127,
+      "reasoning-edit": 64,
+      "large-result": 31
+    }
   },
   "held-out": {
     "rounds": 56,
@@ -206,10 +213,17 @@
         652
       ]
     },
-    "skips": {
+    "source_rounds": 432,
+    "skipped_rounds": 376,
+    "diagnostics": {
       "ambiguous or orphan tool result": 10
     },
-    "sessions": 12
+    "sessions": 12,
+    "pool": {
+      "short-tools": 17,
+      "large-result": 3,
+      "reasoning-edit": 9
+    }
   },
   "selected": {
     "rounds": 5,
