@@ -52,7 +52,7 @@ def test_failure_and_list_only_skip(tmp_path: Path):
     suite = read_ctest(log, ["missing", "broken", "optional"])
     assert suite.status == "failed"
     assert suite.tests == {
-        "missing": Outcome("failed", (1,)),
+        "missing": Outcome("failed", (1,), "Not Run"),
         "broken": Outcome("failed", (2, 6), "Failed"),
         "optional": Outcome("skipped", (4,), "Disabled"),
     }
@@ -89,9 +89,32 @@ def test_labelled_failures_and_exception_without_time_separator(tmp_path: Path):
     )
     suite = read_ctest(log)
     assert suite.tests == {
-        "api_test": Outcome("failed", (1, 3), ": SegFault"),
+        "api_test": Outcome("failed", (1, 3), "Exception: SegFault"),
         "qgemm_test": Outcome("failed", (4,), "Failed"),
         "dflash_test": Outcome("failed", (5,), "Subprocess aborted"),
+    }
+
+
+def test_failure_results_without_summary(tmp_path: Path):
+    log = tmp_path / "ctest-gpu.log"
+    log.write_text(
+        "1/7 Test #1: killed ....Subprocess killed***Exception:   0.57 sec\n"
+        "2/7 Test #2: illegal ...***Exception: Illegal  0.10 sec\n"
+        "3/7 Test #3: timed .....***Timeout (SIGTERM)  3.00 sec\n"
+        "4/7 Test #4: pattern ...***Failed  Required regular expression not found. Regex=[ok\n"
+        "]  0.12 sec\n"
+        "5/7 Test #5: unknown ...Unexpected result  0.50 sec\n"
+        "6/7 Test #6: signal ....Subprocess killed***Exception:"
+    )
+    suite = read_ctest(log)
+    assert suite.status == "failed"
+    assert suite.tests == {
+        "killed": Outcome("failed", (1,), "Subprocess killed***Exception:"),
+        "illegal": Outcome("failed", (2,), "Exception: Illegal"),
+        "timed": Outcome("failed", (3,), "Timeout (SIGTERM)"),
+        "pattern": Outcome("failed", (4,), "Failed  Required regular expression not found. Regex=[ok"),
+        "unknown": Outcome("failed", (6,), "Unexpected result"),
+        "signal": Outcome("failed", (7,), "Subprocess killed***Exception:"),
     }
 
 
@@ -101,19 +124,33 @@ def test_interrupted_run(tmp_path: Path):
     suite = read_ctest(log, ["first", "second", "last"])
     assert suite.tests == {
         "first": Outcome("passed", (1,)),
-        "second": Outcome("missing_evidence"),
+        "second": Outcome("missing_evidence", (2,), "started but unfinished"),
         "last": Outcome("not_reached"),
     }
     unknown = read_ctest(log)
     assert unknown.status == "unknown_selection"
-    assert list(unknown.tests) == ["first"]
+    assert unknown.tests == {
+        "first": Outcome("passed", (1,)),
+        "second": Outcome("missing_evidence", (2,), "started but unfinished"),
+    }
+
+
+def test_start_without_result_or_inventory(tmp_path: Path):
+    log = tmp_path / "ctest-edges.log"
+    log.write_text("    Start 41: api_test\n")
+    suite = read_ctest(log)
+    assert suite.status == "unknown_selection"
+    assert suite.tests == {"api_test": Outcome("missing_evidence", (1,), "started but unfinished")}
 
 
 def test_disabled_without_time_and_truncated_pass(tmp_path: Path):
     log = tmp_path / "ctest-gpu.log"
     log.write_text("1/2 Test #1: optional ....***Not Run (Disabled)\n    Start 2: next\n2/2 Test #2: next .... Passed")
     suite = read_ctest(log, ["optional", "next"])
-    assert suite.tests == {"optional": Outcome("skipped", (1,), "Disabled"), "next": Outcome("missing_evidence")}
+    assert suite.tests == {
+        "optional": Outcome("skipped", (1,), "Disabled"),
+        "next": Outcome("missing_evidence", (3,), "incomplete result"),
+    }
 
 
 def test_missing_log_and_explicit_empty_inventory(tmp_path: Path):

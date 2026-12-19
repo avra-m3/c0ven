@@ -43,19 +43,32 @@ class Coverage:
     legacy_verdict: str | None
 
 
-_RESULT = re.compile(
-    r"\s*(\d+)/(\d+)\s+Test\s+#\d+:\s+(.+?)\s+\.+\s*(?:\*+)?"
-    r"(Passed|Skipped|Not Run|Failed|Timeout|Exception|Subprocess aborted|SEGFAULT|ILLEGAL|INTERRUPT|NUMERICAL)"
-    r"(?=\W|\d)(?:(.*?)\s*[\d.]+\s+sec|\s+\((Disabled|Skipped)\))\s*$"
-)
+# CMake v4.2.0, Source/CTest/cmCTestRunTest.cxx (EndTest) and cmCTestTestHandler.cxx
+# (GetTestStatus). Exception text is system-dependent and failure reasons can span lines.
+_RESULT = re.compile(r"\s*(\d+)/(\d+)\s+Test\s+#\d+:\s+(.+?)\s*\.{3,}\s*(.*)")
+_TIMED = re.compile(r"(.*?)\s*\d+\.\d+\s+sec\s*$")
 _LISTED = re.compile(r"\s*\d+\s+-\s+(.+?)\s+\(([^)]+)\)(?:\s+.*)?$")
+
+
+def _outcome(text: str, number: int) -> Outcome:
+    timed = _TIMED.fullmatch(text)
+    result = (timed[1] if timed else text).strip().removeprefix("***")
+    if not result:
+        return Outcome("missing_evidence", (number,), "incomplete result")
+    if result in ("Passed", "Skipped"):
+        if not timed:
+            return Outcome("missing_evidence", (number,), "incomplete result")
+        return Outcome("passed" if result == "Passed" else "skipped", (number,))
+    if result in ("Not Run (Disabled)", "Not Run (Skipped)"):
+        return Outcome("skipped", (number,), result.removeprefix("Not Run (").removesuffix(")"))
+    return Outcome("failed", (number,), result)
 
 
 def _record(tests: dict[str, Outcome], name: str, result: Outcome) -> None:
     previous = tests.get(name)
     if previous:
         # A repeated mention must not turn a failure into a skip or a skip into a pass.
-        order = ("failed", "skipped", "passed")
+        order = ("failed", "missing_evidence", "skipped", "passed")
         worst = min(previous, result, key=lambda item: order.index(item.status))
         result = Outcome(worst.status, previous.lines + result.lines, worst.reason or result.reason)
     tests[name] = result
@@ -75,31 +88,29 @@ def read_ctest(log: Path, inventory: Sequence[str] | None = None) -> Suite:
         lines = []
     listed = False
     done = total = 0
-    started: set[str] = set()
+    started: dict[str, int] = {}
     for number, line in enumerate(lines, 1):
         if match := _RESULT.match(line):
             done, total = int(match[1]), int(match[2])
-            name, label, detail = match[3], match[4], (match[6] or match[5]).strip()
-            status: Status = "failed"
-            if label == "Passed":
-                status = "passed"
-            elif label == "Skipped" or (label == "Not Run" and detail.strip("()") in ("Disabled", "Skipped")):
-                status = "skipped"
-            _record(tests, name, Outcome(status, (number,), detail or None))
+            started.pop(match[3], None)
+            _record(tests, match[3], _outcome(match[4], number))
         elif listed and (match := _LISTED.match(line)):
-            status = "skipped" if match[2] in ("Skipped", "Disabled") else "failed"
+            started.pop(match[1], None)
+            status: Status = "skipped" if match[2] in ("Skipped", "Disabled") else "failed"
             _record(tests, match[1], Outcome(status, (number,), match[2]))
         elif match := re.match(r"\s*Start\s+\d+:\s+(.+)", line):
-            started.add(match[1].strip())
+            started[match[1].strip()] = number
         else:
             listed = line.strip() in ("The following tests did not run:", "The following tests FAILED:")
 
     # A hole in a complete log is different from the unseen tail of an interrupted ordered run.
+    interrupted = required is not None and done < total == len(required) and tuple(tests) == required[:done]
+    for name, number in started.items():
+        _record(tests, name, Outcome("missing_evidence", (number,), "started but unfinished"))
     if required is not None:
-        interrupted = done < total == len(required) and tuple(tests) == required[:done]
         for name in required:
             if name not in tests:
-                tests[name] = Outcome("not_reached" if interrupted and name not in started else "missing_evidence")
+                tests[name] = Outcome("not_reached" if interrupted else "missing_evidence")
 
     if not tests:
         status = "not_applicable" if required == () else "missing_evidence"
