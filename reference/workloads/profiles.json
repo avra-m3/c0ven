@@ -1,0 +1,282 @@
+{
+  "providers": {
+    "claude": {
+      "rounds": 305445,
+      "multi_call_rounds": 27450,
+      "calls": 305005,
+      "calls_with_known_status": 304290,
+      "reported_tool_errors": 14031,
+      "input_tokens_total": {
+        "known": 305445,
+        "p50_p90": [
+          149779,
+          543374
+        ]
+      },
+      "prefix_tokens": {
+        "known": 305445,
+        "p50_p90": [
+          141239,
+          526592
+        ]
+      },
+      "newly_append_tokens": {
+        "known": 305445,
+        "p50_p90": [
+          992,
+          6025
+        ]
+      },
+      "output_tokens": {
+        "known": 305445,
+        "p50_p90": [
+          354,
+          2064
+        ]
+      },
+      "tools": {
+        "known": 305445,
+        "p50_p90": [
+          1,
+          1
+        ]
+      },
+      "span_ms": {
+        "known": 305445,
+        "p50_p90": [
+          7408,
+          33782
+        ]
+      },
+      "longest_tool_ms": {
+        "known": 262085,
+        "p50_p90": [
+          127,
+          12053
+        ]
+      },
+      "sessions": 5319,
+      "sessions_with_tools": 4876,
+      "turns_p50_p90": [
+        14,
+        107
+      ],
+      "summed_round_span_ms": 19316253390,
+      "median_session_median_gap_ms": 85.0,
+      "sessions_with_gap": 4830
+    },
+    "codex": {
+      "rounds": 360008,
+      "multi_call_rounds": 64636,
+      "calls": 438814,
+      "calls_with_known_status": 299607,
+      "reported_tool_errors": 21422,
+      "input_tokens_total": {
+        "known": 360008,
+        "p50_p90": [
+          123895,
+          208960
+        ]
+      },
+      "prefix_tokens": {
+        "known": 360008,
+        "p50_p90": [
+          119680,
+          206208
+        ]
+      },
+      "newly_append_tokens": {
+        "known": 360008,
+        "p50_p90": [
+          1086,
+          7724
+        ]
+      },
+      "output_tokens": {
+        "known": 360008,
+        "p50_p90": [
+          188,
+          831
+        ]
+      },
+      "tools": {
+        "known": 360008,
+        "p50_p90": [
+          1,
+          3
+        ]
+      },
+      "span_ms": {
+        "known": 360008,
+        "p50_p90": [
+          2902,
+          14885
+        ]
+      },
+      "longest_tool_ms": {
+        "known": 311941,
+        "p50_p90": [
+          604,
+          14946
+        ]
+      },
+      "sessions": 2739,
+      "sessions_with_tools": 2368,
+      "turns_p50_p90": [
+        24,
+        241
+      ],
+      "summed_round_span_ms": 3621854773,
+      "median_session_median_gap_ms": 1613.0,
+      "sessions_with_gap": 2641
+    }
+  },
+  "sample": {
+    "rounds": 361,
+    "types": {
+      "tool_calls": 349,
+      "text": 12
+    },
+    "multi_call_rounds": 20,
+    "input_tokens_total": {
+      "known": 361,
+      "p50_p90": [
+        20820,
+        70043
+      ]
+    },
+    "prefix_tokens": {
+      "known": 361,
+      "p50_p90": [
+        19954,
+        67429
+      ]
+    },
+    "newly_append_tokens": {
+      "known": 361,
+      "p50_p90": [
+        642,
+        5416
+      ]
+    },
+    "output_tokens": {
+      "known": 361,
+      "p50_p90": [
+        150,
+        950
+      ]
+    },
+    "source_rounds": 915,
+    "skipped_rounds": 554,
+    "diagnostics": {
+      "ambiguous or orphan tool result": 20
+    },
+    "sessions": 32,
+    "pool": {
+      "short-tools": 127,
+      "reasoning-edit": 64,
+      "large-result": 31
+    }
+  },
+  "held-out": {
+    "rounds": 56,
+    "types": {
+      "tool_calls": 54,
+      "text": 2
+    },
+    "multi_call_rounds": 10,
+    "input_tokens_total": {
+      "known": 56,
+      "p50_p90": [
+        10705,
+        34817
+      ]
+    },
+    "prefix_tokens": {
+      "known": 56,
+      "p50_p90": [
+        9998,
+        34102
+      ]
+    },
+    "newly_append_tokens": {
+      "known": 56,
+      "p50_p90": [
+        715,
+        7900
+      ]
+    },
+    "output_tokens": {
+      "known": 56,
+      "p50_p90": [
+        127,
+        652
+      ]
+    },
+    "source_rounds": 432,
+    "skipped_rounds": 376,
+    "diagnostics": {
+      "ambiguous or orphan tool result": 10
+    },
+    "sessions": 12,
+    "pool": {
+      "short-tools": 17,
+      "large-result": 3,
+      "reasoning-edit": 9
+    }
+  },
+  "selected": {
+    "rounds": 5,
+    "types": {
+      "text": 1,
+      "tool_calls": 4
+    },
+    "multi_call_rounds": 0,
+    "input_tokens_total": {
+      "known": 5,
+      "p50_p90": [
+        8788,
+        25201
+      ]
+    },
+    "prefix_tokens": {
+      "known": 5,
+      "p50_p90": [
+        0,
+        7927
+      ]
+    },
+    "newly_append_tokens": {
+      "known": 5,
+      "p50_p90": [
+        7790,
+        25201
+      ]
+    },
+    "output_tokens": {
+      "known": 5,
+      "p50_p90": [
+        111,
+        553
+      ]
+    },
+    "sessions": 3
+  },
+  "gaps": [
+    "observed timing",
+    "measured cache reuse",
+    "task success oracle",
+    "claude input_tokens_total at or above p90",
+    "claude prefix_tokens at or above p90",
+    "claude output_tokens at or above p90",
+    "codex input_tokens_total at or above p90",
+    "codex prefix_tokens at or above p90",
+    "codex output_tokens at or above p90",
+    "sample input_tokens_total at or above p90",
+    "sample prefix_tokens at or above p90",
+    "sample output_tokens at or above p90",
+    "held-out input_tokens_total at or above p90",
+    "held-out prefix_tokens at or above p90",
+    "held-out output_tokens at or above p90"
+  ]
+}
