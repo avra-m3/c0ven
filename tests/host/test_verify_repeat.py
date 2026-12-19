@@ -108,16 +108,45 @@ def test_confirmation_does_not_replace_or_retry_the_original():
     # log(100/80) > .2.
     original = _group("x", 80, marked=0.2)
     assert _review({"long": original}).repeat == {"long": "confirm marked loss: x"}
-    for second in (80, 110):
+    for second in (80, 99):
         result = _review({"long": _group("x", 80, second, marked=0.2)})
         assert not result.repeat
         assert "long: marked loss confirmation already used" in result.stopped
+        if second == 99:
+            assert "x: still worse on confirmation" in result.investigate
         data = result.decision.findings["x"].evidence
         assert data.blocks == (Block(100, 80, 80, 100), Block(100, second, second, 100))
         assert data.references == ("x-0", "x-1")
     capped = _review({"long": _group("x", 105, 106, 80, marked=0.2)})
     assert not capped.repeat
     assert "x: marked loss without room for confirmation" in capped.investigate
+
+
+@pytest.mark.parametrize("second", [100, 110])
+def test_normal_confirmation_leaves_the_remaining_fixed_sample(second: int):
+    group = _group("x", 80, second, marked=0.2)
+    result = _review({"long": group}, 12)
+    assert result.repeat == {"long": "finish fixed sample"}
+    assert not result.stopped
+    assert result.decision.findings["x"].bounds is None
+    assert not _review({"long": group}, 11).repeat
+    complete = _review({"long": _group("x", 80, second, 130, marked=0.2)})
+    assert not complete.repeat
+    finding = complete.decision.findings["x"]
+    assert finding.evidence.references == ("x-0", "x-1", "x-2")
+    assert finding.evidence.blocks[0] == Block(100, 80, 80, 100)
+    assert finding.bounds is not None
+    # The first loss still contributes: even with two faster blocks, no gain is established.
+    assert finding.bounds.upper > 0
+
+
+def test_new_outlier_cannot_restart_confirmation():
+    group = _group("x", 80, 110, 80, marked=0.2)
+    request = replace(group.requests["x"], cost=Cost("throughput", 4, 0.02))
+    result = _review({"long": replace(group, requests={"x": request})})
+    assert not result.repeat
+    assert "long: multiple marked losses" in result.investigate
+    assert "long: 1 blocks outstanding" in result.stopped
 
 
 def _pair(right: float) -> Group:
@@ -152,6 +181,32 @@ def test_consistency_is_strict_and_request_local():
     assert not incomplete.investigate
     assert not incomplete.repeat
     assert not incomplete.success
+
+
+def test_one_losing_block_is_not_a_full_history_loss():
+    pair = _pair(100)
+    # Both geometric mean rates exceed 100: .9999 * 1.001 * 1.002 > 1.
+    rows = tuple(
+        Round(str(i), {key: Observation(Block(100, b, b, 100)) for key in pair.requests})
+        for i, b in enumerate((99.99, 100.1, 100.2))
+    )
+    result = _review({"pair": replace(pair, history=rows)})
+    assert result.success
+    assert not result.investigate
+    assert result.warnings == ("pair: block 1: decode worse on every request in this block",)
+
+
+def test_matched_history_loss_even_without_a_shared_bad_block():
+    pair = _pair(100)
+    # .999 * 1.0001 * 1 < 1 for each request. Neither loss occurs in the other's block.
+    rows = tuple(
+        Round(str(i), {"left": Observation(Block(100, lft, lft, 100)), "right": Observation(Block(100, r, r, 100))})
+        for i, (lft, r) in enumerate(((99.9, 100.01), (100.01, 99.9), (100, 100)))
+    )
+    result = _review({"pair": replace(pair, history=rows)})
+    assert result.decision.regression == "clear"
+    assert result.investigate == ("pair: decode worse on every request",)
+    assert not result.success
 
 
 def test_valid_served_regression_survives_missing_coverage_and_invalid_kernel():

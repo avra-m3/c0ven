@@ -64,12 +64,14 @@ class Review:
     """Judge result, one next block per eligible group, pending investigations and reasons to wait.
 
     Repeat keys follow plan order; each value names the reason. Recompute after every block.
+    Warnings identify isolated block losses, separate from full-history investigations.
     """
 
     decision: Decision
     repeat: Mapping[str, str]
     investigate: tuple[str, ...]
     stopped: tuple[str, ...]
+    warnings: tuple[str, ...]
 
     @property
     def success(self) -> bool:
@@ -127,11 +129,17 @@ def _evidence(group: Group, key: str, receipts: Counter[str], profile: str) -> E
 
 
 def _screen(
-    name: str, group: Group, findings: Mapping[str, Finding], investigate: list[str], stopped: list[str]
+    name: str,
+    group: Group,
+    findings: Mapping[str, Finding],
+    investigate: list[str],
+    stopped: list[str],
+    *,
+    warnings: list[str],
 ) -> str | None:
     # A screen can prompt investigation without enough samples for inference.
     by_metric: dict[str, list[tuple[float, ...]]] = {}
-    marked: list[tuple[str, int]] = []
+    marked: list[tuple[str, float | None]] = []
     for key, request in group.requests.items():
         finding = findings[key]
         data = finding.evidence
@@ -143,21 +151,32 @@ def _screen(
             continue
         rows.append(values)
         if request.marked is not None:
-            marked.extend((key, i) for i, loss in enumerate(values) if loss > request.marked)
+            for i, loss in enumerate(values):
+                if loss > request.marked:
+                    marked.append((key, values[i + 1] if i + 1 < len(values) else None))
         if request.cost.kind == "acceptance" and values and mean(values) > 0 and finding.regression != "clear":
             investigate.append(f"{key}: falling acceptance")
     for metric, rows in by_metric.items():
-        if all(rows) and (
-            all(mean(row) > 0 for row in rows) or any(min(column) > 0 for column in zip(*rows, strict=True))
-        ):
+        if not all(rows):
+            continue
+        if all(mean(row) > 0 for row in rows):
             investigate.append(f"{name}: {metric} worse on every request")
+        else:
+            for index, column in enumerate(zip(*rows, strict=True), 1):
+                if min(column) > 0:
+                    warnings.append(f"{name}: block {index}: {metric} worse on every request in this block")
     if not marked:
         return None
-    key, index = marked[0]
+    key, confirmation = marked[0]
     if len(marked) > 1:
         investigate.append(f"{name}: multiple marked losses")
-    elif index == len(group.history) - 1:
+    elif confirmation is None:
         return key
+    elif confirmation <= 0:
+        # The next planned block was the sole confirmation. Keep both in the fixed sample.
+        return None
+    else:
+        investigate.append(f"{key}: still worse on confirmation")
     if len(group.history) < group.requests[key].cost.blocks:
         stopped.append(f"{name}: marked loss confirmation already used")
     return None
@@ -208,6 +227,7 @@ def review(
     )
     stopped: list[str] = []
     investigate: list[str] = []
+    warnings: list[str] = []
     repeat: dict[str, str] = {}
     if coverage_errors or decision.correctness != "pass" or decision.regression == "regressed":
         stopped.append("mandatory coverage, gate or regression stop")
@@ -219,7 +239,7 @@ def review(
     for name, group in groups.items():
         count = len(group.history)
         local: list[str] = []
-        confirmation = _screen(name, group, decision.findings, investigate, local)
+        confirmation = _screen(name, group, decision.findings, investigate, local, warnings=warnings)
         stopped.extend(local)
         if not count:
             stopped.append(f"{name}: not started")
@@ -243,4 +263,4 @@ def review(
             remaining_seconds -= group.seconds
         if confirmation and name not in repeat:
             investigate.append(f"{confirmation}: marked loss awaiting confirmation")
-    return Review(decision, repeat, tuple(investigate), tuple(stopped))
+    return Review(decision, repeat, tuple(investigate), tuple(stopped), tuple(warnings))
