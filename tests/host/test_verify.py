@@ -124,6 +124,9 @@ def _runner_files(runner: Path, links: dict[Path, Path]) -> None:
         "tools/*.py",
         "engine/__init__.py",
         "engine/gguf_files.py",
+        "engine/memory_plan.py",
+        "engine/api/__init__.py",
+        "engine/api/interface.py",
         "reference/messages.jsonl",
         "reference/manifest.json",
         "uv.lock",
@@ -138,7 +141,19 @@ def _runner_files(runner: Path, links: dict[Path, Path]) -> None:
                 dest.write_bytes(source.read_bytes())
 
 
-@pytest.mark.parametrize("name", ["tools/__init__.py", "engine/__init__.py", "tools/check.py", "engine/gguf_files.py"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "tools/__init__.py",
+        "engine/__init__.py",
+        "tools/check.py",
+        "engine/gguf_files.py",
+        "engine/api/__init__.py",
+        "engine/api/interface.py",
+        "engine/memory_plan.py",
+        "tools/verify_hardware.py",
+    ],
+)
 def test_linked_runner_input(tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("PYTHONPATH", raising=False)
     monkeypatch.delenv("ZE_AFFINITY_MASK", raising=False)

@@ -19,7 +19,10 @@ _ROOT = Path(__file__).absolute().parents[1].resolve()
 _SOURCES = {
     "tools": "tools/__init__.py",
     "engine": "engine/__init__.py",
+    "engine.api": "engine/api/__init__.py",
+    "engine.api.interface": "engine/api/interface.py",
     "engine.gguf_files": "engine/gguf_files.py",
+    "engine.memory_plan": "engine/memory_plan.py",
     "tools.verify": "tools/verify.py",
     "tools.check": "tools/check.py",
     "tools.check_ctest": "tools/check_ctest.py",
@@ -28,6 +31,7 @@ _SOURCES = {
     "tools.fixtures": "tools/fixtures.py",
     "tools.verify_budget": "tools/verify_budget.py",
     "tools.verify_files": "tools/verify_files.py",
+    "tools.verify_hardware": "tools/verify_hardware.py",
     "tools.verify_metrics": "tools/verify_metrics.py",
     "tools.verify_resume": "tools/verify_resume.py",
 }
@@ -57,7 +61,7 @@ def _check_paths() -> None:
             raise ValueError(f"linked or missing runner input: {name}")
     # Ask the finder directly: importing a child to inspect its origin would first run the package initializer.
     for module, name in _SOURCES.items():
-        parent = _ROOT if "." not in module else (_ROOT / name).parent
+        parent = _ROOT.joinpath(*module.split(".")[:-1])
         spec = PathFinder.find_spec(module, [str(parent)])
         if spec is None or spec.origin != str(_ROOT / name):
             raise ValueError(f"unexpected runner import: {module}")
@@ -74,7 +78,7 @@ if not __package__:
 # Local imports must follow the standalone runner checks.
 # ruff: noqa: E402
 from engine.gguf_files import shard_paths
-from tools import check, verify_budget
+from tools import check, verify_budget, verify_hardware
 from tools.check_devices import Device, device_evidence
 from tools.verify_budget import Budget, Case, Setup
 from tools.verify_files import digest, encode, parse, publish, raw, require
@@ -191,6 +195,12 @@ class Plan:
     def plan_id(self) -> str:
         """SHA-256 of the canonical private file, distinct from a guarded comparison ID."""
         return digest(self.serialize())
+
+    def admit(
+        self, inventory: verify_hardware.Inventory, a: verify_hardware.Arm, b: verify_hardware.Arm
+    ) -> verify_hardware.Eligibility:
+        """Check the enclosing inventory and both arms under reservation. See verify_hardware.admit for errors."""
+        return verify_hardware.admit(self, inventory, a, b)
 
 
 def _runner(tree: Path) -> str:

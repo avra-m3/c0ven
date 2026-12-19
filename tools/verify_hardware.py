@@ -1,0 +1,252 @@
+"""Private hardware admission for a loaded quick plan. All observations come from the reservation owner."""
+
+import re
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from engine.api.interface import CORE_RESERVE
+from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, ngram_auto
+from tools import check
+from tools.verify_files import require
+
+if TYPE_CHECKING:
+    from engine.models import ModelSetup
+    from tools.verify import Plan
+
+
+@dataclass(frozen=True)
+class Card:
+    """One visible GPU. Physical ID and Level Zero root index must be independently known.
+    Vendor is the PCI vendor ID, ip the dotted architecture, memory the engine's reported bytes.
+    Discrete and host_flag_polling are observed device and runtime properties.
+    """
+
+    physical: str
+    root: int
+    vendor: int
+    ip: str
+    memory: int
+    discrete: bool
+    host_flag_polling: bool
+
+    @property
+    def family(self) -> str:
+        """Supported family, or ValueError for an unknown target."""
+        require(self.vendor == 0x8086 and self.discrete is True, "expected a discrete Intel GPU")
+        if re.fullmatch(r"20\.[12]\.[0-9]+", self.ip):
+            return "Xe2"
+        if re.fullmatch(r"12\.5[567]\.[0-9]+", self.ip):
+            return "Xe-HPG"
+        raise ValueError("unsupported GPU IP")
+
+
+@dataclass(frozen=True)
+class Inventory:
+    """Private host identity, driver and runtime versions, inherited mask and full visible list in probe order."""
+
+    host: str
+    driver: str
+    runtime: str
+    mask: str | None
+    visible: tuple[Card, ...]
+
+
+@dataclass(frozen=True)
+class Target:
+    """Frozen inventory, selected visible indices and narrower root mask to verify in a fresh process."""
+
+    inventory: Inventory
+    ordinals: tuple[int, ...]
+    mask: str
+
+    @property
+    def cards(self) -> tuple[Card, ...]:
+        """Selected cards in requested order."""
+        return tuple(self.inventory.visible[i] for i in self.ordinals)
+
+
+def resolve(plan: Plan, inventory: Inventory) -> Target:
+    """Resolve the loaded plan against a trusted inventory. Raise ValueError on ambiguity or drift.
+    A mask filters roots; its text order does not establish either visible order or execution order.
+    """
+    selection = plan.selection
+    rows = inventory.visible
+    require(bool(rows), "no visible GPU")
+    require(all(s.strip() for s in (inventory.host, inventory.driver, inventory.runtime)), "missing host or version")
+    require(selection.mask == inventory.mask, "inherited affinity changed")
+    require(
+        selection.driver in (None, inventory.driver) and selection.runtime in (None, inventory.runtime),
+        "saved driver or runtime changed",
+    )
+    roots = {c.root for c in rows}
+    require(all(type(c.root) is int and c.root >= 0 and c.physical.strip() for c in rows), "missing GPU identity")
+    require(len(roots) == len({c.physical for c in rows}) == len(rows), "ambiguous GPU identity")
+    if inventory.mask is not None:
+        entries = inventory.mask.split(",")
+        require(len(entries) == len(rows) and set(entries) == {str(i) for i in roots}, "ambiguous root mask")
+    if (saved_inventory := plan.inputs["description"]) is not None:
+        require(len(saved_inventory["devices"]) == len(rows), "visible inventory changed")
+    order = selection.ordinals or tuple(range(len(rows)))
+    require(1 <= len(order) <= 2, "select an explicit subset of one or two GPUs")
+    require(max(order) < len(rows), "requested GPU missing")
+    target = Target(inventory, order, ",".join(str(rows[i].root) for i in order))
+    require(len({c.family for c in target.cards}) == 1, "unsupported mixed GPU families")
+    for card in target.cards:
+        require(type(card.memory) is int and card.memory > 0, "missing GPU capacity")
+        require(type(card.host_flag_polling) is bool, "unknown KV staging path")
+    if selection.devices:
+        for saved, card in zip(selection.devices, target.cards, strict=True):
+            require(saved.family in (None, card.family) and saved.ip in (None, card.ip), "saved GPU changed")
+            require(saved.capacity_gib in (None, card.memory / GIB), "saved capacity changed")
+    return target
+
+
+@dataclass(frozen=True)
+class Resources:
+    """Available bytes in effective GPU order, MemTotal, production host limit, ordinary RAM after
+    reservation guards and cgroup headroom, free reserved huge pages in bytes and page size in bytes.
+    """
+
+    free: tuple[int, ...]
+    total: int
+    limit: int
+    ordinary: int
+    huge: int
+    page: int
+
+
+@dataclass(frozen=True)
+class Arm:
+    """Trusted inputs for one checkout: offline plan ID, commit, verified model profile and shard digests,
+    resolved draft path and content digest (both None if absent), and that checkout's production model setup.
+    Effective is a second inventory under the narrowed mask. Resources are observed before loading.
+    """
+
+    plan_id: str
+    commit: str
+    profile: str
+    shards: tuple[str, ...]
+    draft: Path | None
+    draft_digest: str | None
+    setup: ModelSetup
+    effective: Inventory
+    resources: Resources
+
+
+@dataclass(frozen=True)
+class Eligibility:
+    """Private planning result for one workload and physical target. A and B are estimates, not executed paths.
+    Keep the resource sample separate from the target when rechecking the reservation.
+    """
+
+    plan_id: str
+    target: Target
+    draft_digest: str | None
+    resources: Resources
+    a: MemoryPlan
+    b: MemoryPlan
+
+
+class CapacityRegression(ValueError):
+    """A fits and B's planner reports a capacity shortfall under the same conditions."""
+
+
+def _capacity(arm: Arm, model: Path) -> MemoryPlan:
+    require(arm.setup.draft_dir(model) == arm.draft, "automatic drafter changed")
+    cards, ram = arm.effective.visible, arm.resources
+    sizes = tuple(c.memory for c in cards)
+    # The deployed command has no card limit or working-set cache. Keep the engine's reported
+    # capacities for layout; a busy GPU must not induce a different split.
+    options = PlanOptions(
+        cards=len(cards),
+        card_vram=sizes,
+        usable_vram=min(sizes),
+        slots=4,
+        context=262144,
+        kv_tokens=524288,
+        checkpoints=8,
+        draft=arm.draft is not None,
+        host_memory=ram.limit,
+        hugetlb_pool=ram.huge,
+        huge_page=ram.page,
+    )
+
+    def compute(o: PlanOptions) -> MemoryPlan:
+        _, result = arm.setup.open_config(model, o, draft=arm.draft)
+        require(result.options == o and result.cards == len(cards), "planner changed quick workload or devices")
+        return result
+
+    # Match engine.process: the initial probe can exceed ordinary RAM before slabs move to huge pages.
+    probe = compute(replace(options, host_memory=None) if ram.huge else options)
+    in_ram, huge = ngram_auto(replace(probe, options=options), ram.total)
+    options = replace(options, ngram_in_ram=in_ram, ngram_hugetlb=huge)
+    if ram.huge:
+        pages = replace(probe, options=options).host_page_budget(kv_staged=all(c.host_flag_polling for c in cards))
+        options = replace(options, kv_hugetlb=pages.kv, checkpoint_hugetlb=pages.checkpoints)
+    result = compute(options) if options != probe.options else probe
+    if result.host_bytes > ram.ordinary:
+        raise PlanError(f"ordinary RAM budget exceeded: need {result.host_bytes} bytes, have {ram.ordinary}")
+    return result
+
+
+def admit(plan: Plan, inventory: Inventory, a: Arm, b: Arm) -> Eligibility:
+    """Check both trusted production setups against one loaded offline plan and enclosing inventory.
+    Raise CapacityRegression for a stable candidate shortfall, ValueError for drift or blocked admission.
+    Setup and I/O errors propagate. No device access, environment changes or execution authorization.
+    """
+    target = resolve(plan, inventory)
+    inputs = plan.inputs
+    expected = replace(inventory, mask=target.mask, visible=target.cards)
+    require(
+        check.DEPLOYED
+        == (
+            "--slots",
+            "4",
+            "--context",
+            "262144",
+            "--kv-tokens",
+            "524288",
+            "--default-max-tokens",
+            "32768",
+            "--engine-arg=--hugepages",
+        ),
+        "unknown deployed options",
+    )
+    model = Path(inputs["model"])
+    for arm, key, tree, command in ((a, "base", "a", plan.served.command_a), (b, "head", "b", plan.served.command_b)):
+        require(arm.plan_id == plan.plan_id and arm.commit == inputs[key], "wrong plan or checkout")
+        require(arm.profile == inputs["profile"] and arm.shards == tuple(inputs["shards"]), "model changed")
+        deployed = tuple(check.server_command(Path(inputs[tree]), model, 8455, "deployed", ()))
+        require(command == deployed and command[9:] == check.DEPLOYED, "quick workload changed")
+        require(arm.effective == expected, "effective GPU order, affinity or host profile changed")
+        require((arm.draft is None) == (arm.draft_digest is None), "missing draft identity")
+        if arm.draft is not None:
+            require(
+                arm.draft.is_absolute() and bool(re.fullmatch("[0-9a-f]{64}", arm.draft_digest or "")),
+                "invalid draft identity",
+            )
+    require(a.draft_digest == b.draft_digest, "drafter changed")
+    ram = a.resources
+    require(ram == b.resources, "host resources changed")
+    require(
+        all(type(n) is int and n >= 0 for n in (*ram.free, ram.total, ram.limit, ram.ordinary, ram.huge, ram.page)),
+        "unknown resource budget",
+    )
+    require(
+        0 < ram.ordinary <= ram.limit <= ram.total
+        and ram.page > 0
+        and ram.huge % ram.page == 0
+        and ram.limit + ram.huge <= ram.total,
+        "invalid host budget",
+    )
+    for card, free in zip(target.cards, ram.free, strict=True):
+        require(0 < free <= card.memory and card.memory - free <= CORE_RESERVE, "insufficient free GPU memory")
+    left = _capacity(a, model)
+    try:
+        right = _capacity(b, model)
+    except PlanError as exc:
+        if str(exc).startswith(("the cards are ", "the engine needs ", "ordinary RAM budget exceeded:")):
+            raise CapacityRegression(f"candidate capacity regression: {exc}") from exc
+        raise
+    return Eligibility(plan.plan_id, target, a.draft_digest, ram, left, right)
