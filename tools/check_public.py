@@ -35,10 +35,11 @@ def _reason(value: object) -> str:
 
 
 def _device(card: Device) -> Record:
-    size = card.capacity_gib if card.capacity_gib is not None else card.usable_gib
+    size = card.capacity_gib
+    bucket = next((limit for limit in (8, 12, 16, 24, 32, 48) if size is not None and 0 < size <= limit), None)
     return {
         "family": card.family if card.family in ("Xe2", "Xe-HPG", "Battlemage", "Alchemist") else None,
-        "memory_class_gib": round(size) if size is not None else None,
+        "memory_class_gib": bucket,
         "kernel_path": card.kernel_path if card.kernel_path in ("aot", "spirv", "jit") else None,
         "exchange": card.exchange if card.exchange in ("peer", "host-staged") else None,
     }
@@ -52,6 +53,7 @@ def public_view(
 ) -> Record:
     """Return new JSON data for one snapshot and optional coverage and scenario.
     Include generic device fields, status counts, all-leg deltas in percent and diagnostic codes.
+    Positive reported capacity rounds up to 8, 12, 16, 24, 32 or 48 GiB; other sizes yield null.
     Unknown text in reasons becomes `other`; unknown device values become null.
     """
     runtime = devices.runtime_version

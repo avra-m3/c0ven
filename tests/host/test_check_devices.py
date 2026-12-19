@@ -85,6 +85,42 @@ def test_legacy_snapshots_stay_separate(tmp_path: Path):
     assert "observed[1]" not in single.missing
 
 
+@pytest.mark.parametrize("row", [{"uuid": "x", "pci": "0000:03:00.0"}, {"ordinal": "0"}, None, "invalid", {}])
+def test_unreadable_device_keeps_its_position(tmp_path: Path, row: object):
+    data = {"requested": [0, 1], "devices": [{"ordinal": 0, "ip": "20.1.0"}, row]}
+    (tmp_path / "host.json").write_text(json.dumps(data))
+    (snapshot,) = read_devices(read_evidence(tmp_path).sources[0])
+    assert snapshot.problem == "unreadable device row"
+    assert snapshot.devices.unreadable_rows == (1,)
+    assert snapshot.devices.observed == (Device(0, "Xe2", "20.1.0"), Device())
+    assert snapshot.devices.observed_count == 2
+    assert "observed[1]" not in snapshot.devices.missing
+    assert "observed[1].ordinal" in snapshot.devices.missing
+    assert public_view(snapshot.devices)["observed_count"] == 2
+
+
+def test_public_memory_classes_use_only_reported_capacity():
+    sizes = (None, 0, 6.5, 8, 8.1, 12, 14, 20, 32, 40, 48, 49, 3735928559)
+    devices = Devices(tuple(Device(capacity_gib=size, usable_gib=4) for size in sizes))
+    view = public_view(devices)
+    assert [card["memory_class_gib"] for card in view["devices"]] == [
+        None,
+        None,
+        8,
+        8,
+        12,
+        12,
+        16,
+        24,
+        32,
+        48,
+        48,
+        None,
+        None,
+    ]
+    assert "3735928559" not in json.dumps(view)
+
+
 def test_unknown_and_zero():
     assert device_evidence({}).observed_count is None
     assert device_evidence({"devices": []}).observed_count == 0

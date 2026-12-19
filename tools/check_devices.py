@@ -48,6 +48,11 @@ class Devices:
         return len(self.observed) if self.observed is not None else None
 
     @property
+    def unreadable_rows(self) -> tuple[int, ...]:
+        """Zero-based positions of device rows with no readable fields."""
+        return tuple(i for i, card in enumerate(self.observed or ()) if card == Device())
+
+    @property
     def missing(self) -> tuple[str, ...]:
         """Unknown fields by list position, including requested devices without a corresponding observation."""
         names = [f.name for f in fields(self) if getattr(self, f.name) is None]
@@ -129,7 +134,7 @@ def _legacy(data: Record) -> tuple[Device, ...] | None:
 
 def device_evidence(data: Record) -> Devices:
     """Decode one host or engine object. `devices` holds Device fields in observed order.
-    `requested` is auto or an ordered JSON list. Ignore invalid values and unknown keys.
+    `requested` is auto or an ordered JSON list. Invalid fields stay unknown; every list entry keeps its place.
     """
     selection = data.get("requested")
     requested: tuple[int, ...] | Literal["auto"] | None = "auto" if selection == "auto" else None
@@ -141,8 +146,9 @@ def device_evidence(data: Record) -> Devices:
         cards = int(cards)
     rows = data.get("devices")
     if isinstance(rows, list):
-        valid = [_device(cast(Record, row)) for row in cast(list[object], rows) if isinstance(row, dict)]
-        observed = tuple(card for card in valid if card != Device()) or (None if rows else ())
+        observed = tuple(
+            _device(cast(Record, row)) if isinstance(row, dict) else Device() for row in cast(list[object], rows)
+        )
     else:
         observed = _legacy(data)
     return Devices(
@@ -201,7 +207,9 @@ def read_devices(source: Source) -> list[Snapshot]:
                 if phases and path.name == "host.json":
                     metadata = ("requested", "requested_count", "driver_version", "runtime_version", "affinity_mask")
                     row = {k: data[k] for k in metadata if k in data} | row
-                result.append(Snapshot(path, phase, device_evidence(row)))
+                devices = device_evidence(row)
+                problem = "unreadable device row" if devices.unreadable_rows else None
+                result.append(Snapshot(path, phase, devices, problem))
             else:
                 result.append(Snapshot(path, phase, Devices(), "unexpected shape"))
     return result
