@@ -307,6 +307,21 @@ prompt stops preflight.
 After warm-up, `results.jsonl` records the draft layer's and lookup's accepted and verified token counts for each
 scenario, from `/metrics` before and after its requests; the rate is null if no drafts were verified.
 
+Keep `events.jsonl` and server logs private. The check appends version 1 events under a plan hash and a new
+attempt number per invocation. Each fresh server is one leg. A standalone leg has its own block. The start event
+names the requested drafter. After load, the end event records the path and kind selected by the served
+configuration, separate from the CTest inputs. The engine's fit rows give placement and memory use where available.
+
+Request events include the SHA-256 of the posted bytes, the output deltas (including tool calls), their SHA-256
+as compact JSON with sorted keys, and the server's usage object. Missing usage leaves the token count and rates
+unknown. The client times output chunks, which can contain several tokens. Gap percentiles use nearest rank
+(round the percentile times the sample count up). The stream supplies no token emission times.
+
+The check writes the buffered requests after the second `/metrics` read. One `scenario_counters` event holds
+both snapshots, including page faults, and the shared work. Counter differences require the same engine PID
+and process start time. Expert swap time is separate from host swap-out. The group rate divides all completion
+tokens by the time from earliest send to latest finish. The summary keeps the slowest request time.
+
 The check writes each request and each run's swap and lowest `MemAvailable` to `results.jsonl`, and `summary.md`:
 the steps with their verdicts and a table of every run (arm, configuration, start time, each scenario's time, first
 token and decode rate), for the change's record and its pull request. The host tests check the verdicts

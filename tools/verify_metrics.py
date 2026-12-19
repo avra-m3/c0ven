@@ -180,6 +180,20 @@ class Stream:
 
 
 @dataclass(frozen=True)
+class ClientStream:
+    """Output-only arrival times on the client's monotonic clock, in ns.
+
+    SSE reports the completion count in a separate usage record, never per chunk.
+    A missing count still permits measuring the arrival gaps and group elapsed time.
+    """
+
+    send_ns: int
+    arrivals_ns: Sequence[int]
+    finish_ns: int
+    completion_tokens: int | None
+
+
+@dataclass(frozen=True)
 class Gaps:
     """Count and nearest-rank percentiles (one-based ceil(p * count)) of consecutive gaps in ns."""
 
@@ -207,31 +221,39 @@ def _gaps(times: Sequence[int]) -> Gaps | None:
 class Timing:
     """Completion count, time to first output, legacy decode rate and separate gap samples."""
 
-    tokens: int
+    tokens: int | None
     ttft_ns: int | None
     decode_tokens_per_s: float | None
     chunk_gaps_ns: Gaps | None
     emission_gaps_ns: Gaps | None
 
 
-def stream_timing(stream: Stream) -> Timing:
+def stream_timing(stream: Stream | ClientStream) -> Timing:
     """Measure output chunks only. Bad clock order invalidates that clock's measurements.
 
     Negative or noninteger token counts raise ValueError. Incomplete source timestamps
     yield no emission sample. Decode needs a positive first-to-last output span.
     """
-    if any(type(c.tokens) is not int or c.tokens < 0 for c in stream.chunks):
-        raise ValueError("invalid chunk token count")
-    tokens = sum(c.tokens for c in stream.chunks)
-    emissions = stream.emissions_ns
+    if isinstance(stream, ClientStream):
+        tokens = stream.completion_tokens
+        if tokens is not None and (type(tokens) is not int or tokens < 0):
+            raise ValueError("invalid completion token count")
+        arrivals = all_times = stream.arrivals_ns
+        emissions = None
+    else:
+        if any(type(c.tokens) is not int or c.tokens < 0 for c in stream.chunks):
+            raise ValueError("invalid chunk token count")
+        tokens = sum(c.tokens for c in stream.chunks)
+        emissions = stream.emissions_ns
+        arrivals = [c.arrival_ns for c in stream.chunks if c.tokens]
+        all_times = [c.arrival_ns for c in stream.chunks]
     source = _gaps(emissions) if emissions is not None and len(emissions) == tokens else None
-    arrivals = [c.arrival_ns for c in stream.chunks if c.tokens]
-    times = [stream.send_ns, *(c.arrival_ns for c in stream.chunks), stream.finish_ns]
+    times = [stream.send_ns, *all_times, stream.finish_ns]
     if any(b < a for a, b in pairwise(times)):
         return Timing(tokens, None, None, None, source)
     first = arrivals[0] - stream.send_ns if arrivals else None
     span = arrivals[-1] - arrivals[0] if arrivals else 0
-    decode = (tokens - 1) * 1e9 / span if span > 0 else None
+    decode = (tokens - 1) * 1e9 / span if span > 0 and tokens else None
     return Timing(tokens, first, decode, _gaps(arrivals), source)
 
 
@@ -244,10 +266,12 @@ class Group:
     tokens_per_s: float | None
 
 
-def group_timing(streams: Sequence[Stream]) -> Group:
+def group_timing(streams: Sequence[Stream | ClientStream]) -> Group:
     """Count all completions from earliest send to latest finish. See stream_timing for errors."""
     timings = tuple(map(stream_timing, streams))
     if not streams or any(t.chunk_gaps_ns is None for t in timings):
         return Group(timings, None, None)
     span = max(s.finish_ns for s in streams) - min(s.send_ns for s in streams)
-    return Group(timings, span, sum(t.tokens for t in timings) * 1e9 / span if span else None)
+    counts = [t.tokens for t in timings if t.tokens is not None]
+    rate = sum(counts) * 1e9 / span if span and len(counts) == len(timings) else None
+    return Group(timings, span, rate)
