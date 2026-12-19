@@ -36,6 +36,13 @@ struct MQA {
     void *candidates = nullptr;             // two-card rows of budget uint positions then budget float scores
   };
 
+  // Populate history without projecting queries or evaluating attention.
+  void store_index(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos,
+                   uint32_t slot, const uint16_t *input, Cache cache, uint16_t *index_cache, IndexScratch s,
+                   float *projection, const StepPlan *step) const;
+  void store(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
+             const StepPlan *step, const uint16_t *input, Cache cache, Scratch s) const;
+
   // With step, pos is the largest row position. Otherwise rows start at pos in slot. Physical
   // and logical page IDs have the same parity; card p keeps pages 2i+p at local page i.
   // If any prefix exceeds budget on two cards, exchange candidates and call merge before record.

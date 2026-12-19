@@ -199,7 +199,7 @@ Mixers::~Mixers() = default;
 
 size_t Mixers::checkpoint_bytes() const { return checkpoint; }
 
-Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens, std::vector<uint8_t> *valid) {
+Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens, std::vector<uint8_t> *valid, bool draft) {
   auto &m = *impl_;
   const uint32_t count = (tokens + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
   if (tokens > m.context || count > m.mapped.at(slot)) throw std::runtime_error("unmapped Nano audit prefix");
@@ -261,7 +261,7 @@ Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens, std::vector
     };
     for (const auto &layer : card->layers) {
       if (!layer.index) continue;
-      if (valid && &layer == &card->layers[draft_layer]) continue;
+      if (valid && (&layer == &card->layers[draft_layer]) != draft) continue;
       plane(layer.kv.key, MQA::D, pages, true);
       plane(layer.kv.value, MQA::D, pages, true);
       plane(layer.index, index_dim, owned, pages.back() % rt.ncards() == list.card());
@@ -391,6 +391,33 @@ void Mixers::capture_cells(uint32_t *host_cells, float *host_scores) {
 void Mixers::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized,
                  uint16_t *output, const GdpCapture *capture, uint32_t slot) {
   impl_->run<1>(schedule_index, pos, n, prompt, &normalized, &output, capture, slot);
+}
+
+void Mixers::store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16_t *first, const uint16_t *second) {
+  auto &m = *impl_;
+  if (!m.pair || !m.cards.front()->layers[draft_layer].index || !n || n > m.max_rows ||
+      pos > m.context || n > m.context - pos || pos + n > m.mapped.at(slot) * KV_PAGE_CELLS)
+    throw std::invalid_argument("invalid Nano draft span");
+  auto *plan = static_cast<Plans *>(m.plans.ptr);
+  m.pair->begin();
+  for (uint32_t r = 0; r < n; r += tile, ++plan) {
+    const auto rows = std::min(tile, n - r);
+    plan->prompt = {rows, pos + r, 0, 0};
+    for (uint32_t j = 0; j < rows; j += 8) plan->counts[j / 8] = std::min(8u, rows - j);
+    for (uint32_t c = 0; c < 2; ++c) {
+      auto &card = *m.cards[c];
+      const auto &layer = card.layers[draft_layer];
+      auto kv = layer.kv;
+      kv.pages += size_t(slot) * m.npp;
+      auto *s = static_cast<MqaTile<2> *>(card.workspace.ptr);
+      auto &list = m.pair->list(c);
+      const auto *input = (c ? second : first) + size_t(r) * MQA::E;
+      card.mqa.store_index(list, draft_layer, rows, plan->counts, pos + r, 0, input, kv, layer.index,
+                           s->index(), s->projection, nullptr);
+      card.mqa.store(list, draft_layer, rows, plan->counts, &plan->prompt, nullptr, input, kv, s->scratch());
+    }
+  }
+  m.pair->run();
 }
 
 void Mixers::run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized0,
