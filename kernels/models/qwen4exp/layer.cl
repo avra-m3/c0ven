@@ -690,52 +690,13 @@ __kernel void moe_combine(__global const float *y, __global const float *w, __gl
   out[(ulong)r * Q_EMBD + i] = acc;
 }
 
-// The step's cached experts grouped (MoeGroup): every assignment a = r * Q_USED + k of the plan's rows whose slot is
-// on the card joins its expert's group. A row routes to 10 distinct experts, so a group has at most one assignment
-// per row: STEP_MAX_ROWS <= MOE_GROUP_MAX. Groups are numbered by their first assignment, and members ordered, so
-// the result does not depend on scheduling. One work-group of 128 (>= STEP_MAX_ROWS * Q_USED).
-static inline void group_slots(__global const int *slots, __global const StepPlan *plan, __global MoeGroup *groups,
-                               __global uint *ngroups, __local int *sl, __local uint *head_of, __local uint *scan) {
-  const uint a = get_local_id(0), n = plan->nrows * Q_USED;
-  sl[a] = a < n ? slots[a] : -1;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  int s = sl[a];
-  uint leader = a, rank = 0;
-  if (s >= 0)
-    for (uint b = 0; b < a; b++)
-      if (sl[b] == s) {
-        if (leader == a) leader = b;
-        rank++;
-      }
-  bool head = s >= 0 && leader == a;
-  scan[a] = head ? 1 : 0;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint off = 1; off < 128; off <<= 1) {
-    uint v = a >= off ? scan[a - off] : 0;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    scan[a] += v;
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  if (head) head_of[a] = scan[a] - 1;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (s >= 0) {
-    uint g = head_of[leader];
-    groups[g].asg[rank] = a;
-    if (head) {
-      uint cnt = 0;
-      for (uint b = a; b < n; b++) cnt += sl[b] == s;
-      groups[g].slot = s;
-      groups[g].n = cnt;
-    }
-  }
-  if (a == 127) *ngroups = scan[127];
-}
+#include "group_slots.h"
 
 __kernel void moe_group(__global const int *slots, __global const StepPlan *plan, __global MoeGroup *groups,
                         __global uint *ngroups) {
   __local int sl[128];
   __local uint head_of[128], scan[128];
-  group_slots(slots, plan, groups, ngroups, sl, head_of, scan);
+  group_slots(slots, plan->nrows * Q_USED, MOE_GROUP_MAX, groups, ngroups, sl, head_of, scan);
 }
 
 // group_slots for a step of one row, by its sub-group: lane a < Q_USED holds assignment a's slot.
@@ -808,7 +769,7 @@ REQD_SG __kernel void router_group(__global const float *rl, __global const int 
   if (sg < plan->nrows)
     route(sg, rl, slot_map, x, ids_all, w_all, slots_all, nmiss, jobs ? jobs + sg : 0, plan, cand + sg * RT_SLM);
   barrier(CLK_GLOBAL_MEM_FENCE);
-  group_slots(slots_all, plan, groups, ngroups, sl, head_of, scan);
+  group_slots(slots_all, plan->nrows * Q_USED, MOE_GROUP_MAX, groups, ngroups, sl, head_of, scan);
 }
 
 // swiglu_rows, stored only as a8 (a8.h) into ha (rows ff + ff / 8 bytes apart): silu(g) * u for 32 of a row's ff

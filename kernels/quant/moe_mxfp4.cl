@@ -3,23 +3,24 @@
 #include "builtins.h"
 #include "doorbell.h"
 #include "moe_tile.h"
+#include "group_slots.h"
 
-// One decode row. Keep the original rank as the activation index in both products.
+// Keep the original row and rank as the activation index in both products.
 kernel void moe_decode_groups(global const uint *ids, global const uint *slots, uint experts, uint ranks,
                               global uchar *mask, global uint *request,
-                              global uint *count, global uint *asg, global MoeGroup *groups) {
-  if (request) publish_request(request, 1);
-  uint n = 0;
-  for (uint i = 0; i < ranks; ++i) {
-    asg[i] = i;
-    uint slot = ids[i] < experts ? slots[ids[i]] : ~0u;
-    mask[i] = slot == ~0u;
-    if (slot == ~0u) continue;
-    groups[n].slot = slot;
-    groups[n].n = 1;
-    groups[n++].asg[0] = i;
+                              global uint *count, global uint *asg, global MoeGroup *groups, uint limit) {
+  local int sl[128];
+  local uint head_of[128], scan[128];
+  uint i = get_local_id(0);
+  if (!i && request) publish_request(request, 1);
+  // The assignment array doubles as the slot map until the group's local copy is complete.
+  if (i < ranks) {
+    asg[i] = ids[i] < experts ? slots[ids[i]] : ~0u;
+    mask[i] = asg[i] == ~0u;
   }
-  *count = n;
+  group_slots((global const int *)asg, ranks, limit, groups, count, sl, head_of, scan);
+  if (i < ranks)
+    asg[i] = i;
 }
 
 kernel void moe_decode_join(global const uchar *mask, uint ranks, global const uint *answer, global uint *stuck) {

@@ -41,16 +41,16 @@ struct MQA {
   // If pos+rows exceeds budget on two cards, exchange candidates and call merge before record.
   void select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
               const uint16_t *input, Cache cache, uint16_t *index_cache, Selection selected, IndexScratch s,
-              float *projection) const;
+              float *projection, const StepPlan *step = nullptr) const;
 
   void merge(ze::List &list, uint32_t rows, uint32_t pos, Selection selected, const void *local,
-             const void *remote, float *scores) const;
+             const void *remote, float *scores, const StepPlan *step = nullptr) const;
 
-  void causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected) const;
+  void causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected, const StepPlan *step = nullptr) const;
   // Prompt attention alone, from transposed queries and populated pages to context or prompt_context.
   void record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt, Cache cache,
                      Selection selected, Scratch scratch) const;
-  // A prompt run or one decode row. Plans describe a single slot, starting at row zero.
+  // One prompt run or a decode step with one row per slot.
   // counts gives valid rows per XMX tile. Pad input and context to the next eight rows.
   // On two cards, use half the query heads, pass null output and reduce scratch.out.
   void record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,

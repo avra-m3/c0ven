@@ -18,6 +18,8 @@ struct GDP {
   struct Cache {
     uint16_t *history;  // [3,local channels], oldest first, Q|K|V within each row
     float *state;       // [local heads,value,key]
+    const StepPlan *step = nullptr;
+    uint64_t slot_bytes = 0;
   };
   struct Scratch {
     float *m, *z, *a, *b, *u, *gb, *raw, *out;

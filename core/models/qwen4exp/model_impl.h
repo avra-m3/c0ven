@@ -10,6 +10,7 @@
 #include "models/qwen4exp/model.h"
 #include "moe_tile.h"
 #include "quant.h"
+#include "step/width.h"
 
 namespace engine::qwen4exp {
 
@@ -35,14 +36,6 @@ inline constexpr uint32_t kKvsAhead = 32;
 inline uint32_t kvs_max_miss(const Shape &s) { return STEP_MAX_ROWS * (s.idx_blocks() + 2 + kKvsAhead); }
 inline constexpr uint32_t kKvsSkipList = 16;
 inline constexpr uint32_t kMvKsRows = 512;  // dense products of up to this many rows split K (matvec_ks)
-// The decode step's widths, each with its own lists: a step runs the smallest of at least its rows, and its products
-// and expert kernels compute that many.
-inline constexpr uint32_t kStepWidths[] = {1, 2, 3, 4, 6, 8};
-inline uint32_t step_width(uint32_t n) {
-  for (uint32_t W : kStepWidths)
-    if (W >= n) return W;
-  return STEP_MAX_ROWS;
-}
 // The main layers whose outputs DFlash 2 reads, in the order of its features (zero-based; the model's
 // target_layer_ids).
 inline constexpr uint32_t kDfTargetLayers[DF_LAYERS] = {5, 15, 25, 35, 45};
