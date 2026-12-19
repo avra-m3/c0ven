@@ -11,6 +11,7 @@
 #include "models/shared/quant_ops.h"
 #include "moe_tile.h"
 #include "quant.h"
+#include "step/width.h"
 
 namespace engine::qwen4 {
 
@@ -41,14 +42,6 @@ inline uint32_t step_list_key(uint32_t width, bool kvs, bool head, bool tiled_gd
   return width + (kvs ? 0 : STEP_MAX_ROWS) + (head ? 0 : 2 * STEP_MAX_ROWS) + (tiled_gdn ? 4 * STEP_MAX_ROWS : 0);
 }
 inline constexpr uint32_t kMvKsRows = 512;  // dense products of up to this many rows split K (matvec_ks)
-// The decode step's widths, each with its own lists: a step runs the smallest of at least its rows, and its products
-// and expert kernels compute that many.
-inline constexpr uint32_t kStepWidths[] = {1, 2, 3, 4, 6, 8, 12, 16};
-inline uint32_t step_width(uint32_t n) {
-  for (uint32_t W : kStepWidths)
-    if (W >= n) return W;
-  return STEP_MAX_ROWS;
-}
 // The module a list of W decode rows takes its step kernels from: base's build for the steps of up to
 // STEP_NARROW_ROWS rows (base_r8) up to that many, base past it; and its grouping work-group (moe_group,
 // router_group).

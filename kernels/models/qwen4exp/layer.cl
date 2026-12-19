@@ -4,9 +4,23 @@
 // are tokens of several sequences or a draft window's positions; row r is at r * width, grids are recorded for the
 // width and return past nrows. Recurrent state updates row by row; all rows' K and V are stored before any attends.
 #include "a8.h"
-#include "attn_merge.h"
+#include "attention_cells.h"
 #include "builtins.h"
 #include "layout.h"
+#define ATT_D Q_ATT_D
+#define ATT_HEADS Q_ATT_H
+#define ATT_KV Q_ATT_KV
+#define ATT_CELLS Q_IDX_CELLS
+#define ATT_SCALE Q_ATT_SCALE
+#include "attention_decode.h"
+#define HC_STREAMS Q_HC
+#define HC_MEAN Q_HC_MEAN
+#include "hc.h"
+#define GDN_K Q_GDN_D
+#include "gdn.h"
+#define INDEX_HEADS Q_IDX_H
+#define INDEX_DIM Q_IDX_D
+#include "indexer.h"
 #include "math.h"
 #include "moe_tile.h"
 #include "plan.h"
@@ -50,7 +64,7 @@ static inline float q8_0_load(__global const uchar *row, uint d) {
 __kernel void hc_init(__global const float *x, __global const StepPlan *plan, __global float *R) {
   uint i = get_global_id(0), r = get_group_id(1);
   ROW_OR_RETURN(r)
-  R[(ulong)r * Q_HC_DIM + i] = x[(ulong)r * Q_EMBD + i % Q_EMBD];
+  R[(ulong)r * Q_HC_DIM + i] = x[hc_source(r, Q_EMBD, i)];
 }
 
 // The four streams' RMS norms: out[r][s] = in[r][s] / rms * gamma[s], and as bf16 into outb when it is not null
@@ -63,8 +77,7 @@ __kernel void rms_norm(__global const float *in, __global const float *gamma, __
   ulong base = (ulong)r * Q_HC_DIM + (ulong)g * Q_EMBD;
   float ss = 0.0f;
   for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) ss += in[base + i] * in[base + i];
-  ss = wg_sum(ss, red);
-  float rs = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  float rs = hc_rms(ss, Q_EMBD, Q_EPS, red);
   for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) {
     float v = in[base + i] * rs * gamma[g * Q_EMBD + i];
     out[base + i] = v;
@@ -78,10 +91,7 @@ __kernel void hc_mix(__global const float *n, __global const float *a, __global 
                      __global float *x) {
   uint i = get_global_id(0), r = get_group_id(1);
   ROW_OR_RETURN(r)
-  float acc = 0.0f;
-  for (uint s = 0; s < Q_HC; s++)
-    acc += n[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] * sigmoid(a[(ulong)r * Q_HC_DIM + i * Q_HC + s]);
-  x[(ulong)r * Q_EMBD + i] = acc * Q_HC_MEAN;
+  x[(ulong)r * Q_EMBD + i] = hc_read(r, Q_EMBD, Q_HC_DIM, i, n, a);
 }
 
 // The up projection and hc_mix in one, on the XMX units: dpas up projection of lrb (bf16 rows of Q_HC_LR, in tiles of
@@ -140,7 +150,7 @@ __kernel void hc_combine(__global const float *P, uint ncards, uint width, __glo
   float y = 0.0f;
   for (uint c = 0; c < ncards; c++) y += P[((ulong)c * width + r) * Q_EMBD + i];
   for (uint s = 0; s < Q_HC; s++)
-    R[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] += 2.0f * sigmoid(inject[r * inj_stride + s] * Q_HC_MEAN) * y;
+    R[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] += hc_gain(inject[r * inj_stride + s]) * y;
 }
 
 // hc_combine, then rms_norm of the block that follows (gamma) into out and outb, in one pass: the same sums in the
@@ -151,7 +161,7 @@ __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, 
   __local float red[64];
   uint s = get_group_id(0), r = get_group_id(1);
   ROW_OR_RETURN(r)
-  const float g = 2.0f * sigmoid(inject[r * inj_stride + s] * Q_HC_MEAN);
+  const float g = hc_gain(inject[r * inj_stride + s]);
   ulong base = (ulong)r * Q_HC_DIM + (ulong)s * Q_EMBD;
   // Every load first, so they are in flight together (P may be in host memory), then the updates.
   float v[Q_EMBD / 256], y[Q_EMBD / 256], y1[Q_EMBD / 256];
@@ -166,12 +176,11 @@ __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, 
     uint i = get_local_id(0) + 256 * k;
     float yy = y[k];
     if (ncards > 1) yy += y1[k];
-    v[k] = v[k] + g * yy;
+    v[k] = hc_update(v[k], yy, g);
     R[base + i] = v[k];
     ss += v[k] * v[k];
   }
-  ss = wg_sum(ss, red);
-  float rs = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  float rs = hc_rms(ss, Q_EMBD, Q_EPS, red);
   for (uint k = 0; k < Q_EMBD / 256; k++) {
     uint i = get_local_id(0) + 256 * k;
     float o = v[k] * rs * gamma[s * Q_EMBD + i];
@@ -226,44 +235,6 @@ __kernel void gdn_conv_commit(__global const float *wm, __global float *state, u
   uint ch = get_global_id(0);
   if (ch >= nch) return;
   ring_commit_channel(wm, nch, state, slot_stride, nch, 0u, ch, Q_GDN_HIST, cp);
-}
-
-// The recurrence's state by column: value column j of a head is 4 neighbouring lanes of one sub-group, lane part p
-// holding the column's state entries S[j][32p .. 32p+31] in registers. Sums over the column's 128 entries are each
-// lane's 32 in order, then the 4 parts by xor shuffles, which give all 4 lanes the same bits.
-#define GDN_PARTS 4
-#define GDN_PER (Q_GDN_D / GDN_PARTS)
-static inline float gdn_sum4(float x) {
-  x += sub_group_shuffle_xor(x, 1);
-  return x + sub_group_shuffle_xor(x, 2);
-}
-
-static inline void gdn_load(__global const float *col, uint p, float s[GDN_PER]) {
-  for (uint m = 0; m < GDN_PER / 4; m++) {
-    float4 v = vload4(m, col + GDN_PER * p);
-    s[4 * m] = v.x, s[4 * m + 1] = v.y, s[4 * m + 2] = v.z, s[4 * m + 3] = v.w;
-  }
-}
-
-static inline void gdn_store(__global float *col, uint p, const float s[GDN_PER]) {
-  for (uint m = 0; m < GDN_PER / 4; m++)
-    vstore4((float4)(s[4 * m], s[4 * m + 1], s[4 * m + 2], s[4 * m + 3]), m, col + GDN_PER * p);
-}
-
-// One row's step of the recurrence (2.5) on a lane's part of column j: s <- s decay + k (beta (v - decay s . k)),
-// returning s . q. The commit replays it, so both use this one function.
-static inline float gdn_step(float s[GDN_PER], uint p, __local const float *k, __local const float *q, float v,
-                             float decay, float beta) {
-  float sk = 0.0f;
-  for (uint i = 0; i < GDN_PER; i++) sk += s[i] * decay * k[GDN_PER * p + i];
-  sk = gdn_sum4(sk);
-  float dj = beta * (v - sk);
-  float out = 0.0f;
-  for (uint i = 0; i < GDN_PER; i++) {
-    s[i] = s[i] * decay + k[GDN_PER * p + i] * dj;
-    out += s[i] * q[GDN_PER * p + i];
-  }
-  return gdn_sum4(out);
 }
 
 // The recurrence (2.5) and the gated output norm (2.6), row after row: one work-group of 512 per local value head,
@@ -488,9 +459,6 @@ __kernel void idx_pool(__global const uchar *raw, __global const uint *pt, uint 
   pooled[(ulong)lpage * Q_IDX_D + d] = rope3(blk, d, t, h, w, fs, yl, yh);
 }
 
-// This card's blocks complete at a row's position: b < nb with b % C == c, local indices 0 .. own - 1.
-static inline uint idx_own(uint nb, uint c, uint C) { return nb > c ? (nb - c + C - 1) / C : 0; }
-
 // score[lb] = sum_h relu(iq_h . K_b) for this card's blocks complete at the row's position (3.4, step 4), by local
 // index lb (block lb C + c); rows nb_max apart. Groups (ceil(nb_max / 64), width), 64.
 __kernel void idx_score(__global const float *iq, __global const float *pooled, __global const uint *pt, uint npp,
@@ -502,13 +470,7 @@ __kernel void idx_score(__global const float *iq, __global const float *pooled, 
   const uint page = kv_page(pt, npp, plan->rows[r].slot, (lb * C + c) * Q_IDX_BLOCK);
   __global const float *K = pooled + (ulong)(page / C) * Q_IDX_D;
   __global const float *q = iq + (ulong)r * (Q_IDX_H + 1) * Q_IDX_D;
-  float score = 0.0f;
-  for (uint h = 0; h < Q_IDX_H; h++) {
-    float dot = 0.0f;
-    for (uint i = 0; i < Q_IDX_D; i++) dot += q[h * Q_IDX_D + i] * K[i];
-    score += fmax(dot, 0.0f);
-  }
-  scores[(ulong)r * nb_max + lb] = score;
+  scores[(ulong)r * nb_max + lb] = index_score(q, K);
 }
 
 // A row's candidates on this card: its best Q_IDX_BLOCKS + 1 blocks, in block order, as (block, score) pairs, after
@@ -537,16 +499,6 @@ REQD_SG __kernel void idx_cand(__global const float *scores, uint nb_max, __glob
   if (lid == 0) cand[0] = got;
 }
 
-// How many of the n increasing blocks in l are below b.
-static inline uint idx_below(__local const uint *l, uint n, uint b) {
-  uint lo = 0, hi = n;
-  while (lo < hi) {
-    uint mid = (lo + hi) / 2;
-    if (l[mid] < b) lo = mid + 1; else hi = mid;
-  }
-  return lo;
-}
-
 // The cells row r attends to (3.4, steps 5-6), increasing, into cells[r] (Q_IDX_CELLS apart) and ncells[r], alike on
 // all cards: every cached position up to llama.cpp's 2,051; beyond, the tail after the last whole block, the 512 best
 // blocks and the first cells of the 513th, from the cards' candidates (cand: C blocks of width rows, IDX_CAND words a
@@ -562,8 +514,7 @@ REQD_SG __kernel void idx_merge(__global const uint *cand_all, uint C, uint widt
   uint nkv = plan->rows[r].pos + 1;
   __global uint *cells = cells_all + (ulong)r * Q_IDX_CELLS;
   if (nkv <= Q_IDX_CELLS) {
-    for (uint i = lid; i < nkv; i += TOPK_WG) cells[i] = i;
-    if (lid == 0) ncells[r] = nkv;
+    causal_cells(nkv, lid, TOPK_WG, cells, ncells + r);
     return;
   }
   // The cards' lists (C is 1 or 2) are host memory: read in one round trip, a count and a pair per work-item (a list
@@ -624,85 +575,13 @@ REQD_SG __kernel void idx_merge(__global const uint *cand_all, uint C, uint widt
 // of that KV head, loading K and V once for all of them, and writes each head's unnormalised output, max and sum into
 // part (ATT_PART floats a head and split); attn_merge combines the splits in order. Groups (nkv, width, ATT_SPLITS),
 // 256.
-#define ATT_SPLIT 64
-#define ATT_SPLITS ((Q_IDX_CELLS + ATT_SPLIT - 1) / ATT_SPLIT)
-#define ATT_PART (Q_ATT_D + 2)
-#define ATT_GQA (Q_ATT_H / Q_ATT_KV)
 REQD_SG __kernel void attn_split(__global const float *Q, __global const uchar *kc, __global const uchar *vc,
                                  __global const uint *pt, uint npp, uint nq, uint nkv, __global const uint *cells_all,
                                  __global const uint *ncells, __global const StepPlan *plan, __global float *part,
                                  __global const uint *where) {
-  __local float q[ATT_GQA][Q_ATT_D], p[ATT_GQA][ATT_SPLIT];
+  __local float q[ATT_GQA][ATT_D], p[ATT_GQA][ATT_SPLIT];
   __local uint cl[ATT_SPLIT];
-  uint c = get_group_id(0), r = get_group_id(1), s = get_group_id(2), d = get_local_id(0);
-  ROW_OR_RETURN(r)
-  uint n = ncells[r], i0 = s * ATT_SPLIT;
-  if (i0 >= n) return;
-  uint m = min((uint)ATT_SPLIT, n - i0);
-  for (uint h = 0; h < ATT_GQA; h++) q[h][d] = Q[((ulong)r * nq + c * ATT_GQA + h) * 2 * Q_ATT_D + d];
-  __global const uint *cells = cells_all + (ulong)r * Q_IDX_CELLS + i0;
-  if (d < m) {
-    const uint pos = cells[d], page = kv_page(pt, npp, plan->rows[r].slot, pos);
-    cl[d] = (uint)kv_cell(where ? where[page] : page, pos);  // streamed: the page's resident copy (kvs_claim)
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  __global const uchar *K = kc + c * KV_HEAD_BYTES;
-  __global const uchar *V = vc + c * KV_HEAD_BYTES;
-  ulong cell_bytes = (ulong)nkv * KV_HEAD_BYTES;
-  uint lane = sg_lane(), sg = sg_id(), nsg = get_num_sub_groups();
-  for (uint i = sg; i < m; i += nsg) {
-    // Lane l holds values 16l .. 16l+15: half of block l/2.
-    __global const uchar *blk = K + cl[i] * cell_bytes + (lane / 2) * Q8_BLOCK;
-    float db = vload_half(0, (__global const half *)blk);
-    char16 v = vload16(0, (__global const char *)(blk + 2 + 16 * (lane % 2)));
-    float kv[16] = {v.s0, v.s1, v.s2, v.s3, v.s4, v.s5, v.s6, v.s7, v.s8, v.s9, v.sa, v.sb, v.sc, v.sd, v.se, v.sf};
-    for (uint h = 0; h < ATT_GQA; h++) {
-      __local const float *qh = &q[h][16 * lane];
-      float part_ = 0.0f;
-      for (uint t = 0; t < 16; t++) part_ += qh[t] * kv[t];
-      float dot = sub_group_reduce_add(db * part_);
-      if (lane == 0) p[h][i] = dot * Q_ATT_SCALE;
-    }
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  __global float *po = part + (((ulong)r * nq + c * ATT_GQA) * ATT_SPLITS + s) * ATT_PART;
-  if (sg < ATT_GQA) {
-    float mx = -INFINITY;
-    for (uint i = lane; i < m; i += SG_SIZE) mx = fmax(mx, p[sg][i]);
-    mx = sub_group_reduce_max(mx);
-    float sum = 0.0f;
-    for (uint i = lane; i < m; i += SG_SIZE) {
-      float e = exp(p[sg][i] - mx);
-      p[sg][i] = e;
-      sum += e;
-    }
-    sum = sub_group_reduce_add(sum);
-    if (lane == 0) {
-      po[(ulong)sg * ATT_SPLITS * ATT_PART + Q_ATT_D] = mx;
-      po[(ulong)sg * ATT_SPLITS * ATT_PART + Q_ATT_D + 1] = sum;
-    }
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  __global const uchar *vb = V + (d / 32) * Q8_BLOCK;
-  float acc[ATT_GQA];
-  for (uint h = 0; h < ATT_GQA; h++) acc[h] = 0.0f;
-  // Eight cells' loads issued together, then summed in order.
-  uint i = 0;
-  for (; i + 8 <= m; i += 8) {
-    float v[8];
-    for (uint j = 0; j < 8; j++) {
-      __global const uchar *b = vb + cl[i + j] * cell_bytes;
-      v[j] = vload_half(0, (__global const half *)b) * (float)((__global const char *)b)[2 + d % 32];
-    }
-    for (uint j = 0; j < 8; j++)
-      for (uint h = 0; h < ATT_GQA; h++) acc[h] += p[h][i + j] * v[j];
-  }
-  for (; i < m; i++) {
-    __global const uchar *b = vb + cl[i] * cell_bytes;
-    float v = vload_half(0, (__global const half *)b) * (float)((__global const char *)b)[2 + d % 32];
-    for (uint h = 0; h < ATT_GQA; h++) acc[h] += p[h][i] * v;
-  }
-  for (uint h = 0; h < ATT_GQA; h++) po[(ulong)h * ATT_SPLITS * ATT_PART + d] = acc[h];
+  attn_split_impl(Q, kc, vc, pt, npp, nq, nkv, cells_all, ncells, plan, part, where, q, p, cl);
 }
 
 // The splits of attn_split combined in order, then the output gate; unless oa is null, the rows also go to oa as a8
@@ -710,20 +589,8 @@ REQD_SG __kernel void attn_split(__global const float *Q, __global const uchar *
 REQD_SG __kernel void attn_merge(__global const float *Q, uint nq, __global const uint *ncells,
                                  __global const StepPlan *plan, __global const float *part, __global float *out,
                                  __global uchar *oa) {
-  __local float os[Q_ATT_D];
-  uint lh = get_group_id(0), r = get_group_id(1), d = get_local_id(0);
-  ROW_OR_RETURN(r)
-  uint ns = (ncells[r] + ATT_SPLIT - 1) / ATT_SPLIT;
-  __global const float *pt = part + ((ulong)r * nq + lh) * ATT_SPLITS * ATT_PART;
-  const float v = attn_merge_splits(pt, ns, ATT_PART, Q_ATT_D, d, 0.0f, false, false);
-  float gate = Q[((ulong)r * nq + lh) * 2 * Q_ATT_D + Q_ATT_D + d];
-  const float y = v * sigmoid(gate);
-  out[((ulong)r * nq + lh) * Q_ATT_D + d] = y;
-  if (!oa) return;
-  os[d] = y;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  const uint K = nq * Q_ATT_D, i = sg_id();
-  if (i < Q_ATT_D / 32) a8_store(vload2(sg_lane(), os + 32 * i), oa + (ulong)r * (K + K / 8), K, lh * 8 + i);
+  __local float os[ATT_D];
+  attn_merge_impl(Q, nq, ncells, plan, part, out, oa, os);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
