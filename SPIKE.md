@@ -25,60 +25,54 @@ This spike reads the original preview safetensors at revision
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
 
-## Batched split decode (proposed)
+## Batched split decode
 
 `decode` in `core/api/engine_api.cpp` already passes one `StepIn` per
 ready slot to `Model::step`. In `core/models/qwen4exp/model.cpp`, `step`
 fills one `StepPlan` (`shared/step.h`) and submits one recorded list per
 card. `record` and `record_head` use the smallest fitting `step_width`
-(`model_impl.h`: 1, 2, 3, 4, 6 or 8). Four writers therefore share one
+(`core/step/width.h`: 1, 2, 3, 4, 6 or 8). Four writers therefore share one
 width-four pass. Only live rows return candidates, in input order.
 
-In `core/models/nemochonk/model.cpp`, replace `Nano::step`'s loop over
-ordinary two-card writers with one `forward` on that same plan. Keep
-dependent positions of one slot ordered and packed prompt writers on
-the prompt path. Record Nano's existing `Pair` once per batch: sparse
-rounds depend on the live positions. Batch `head` too, with row-strided
-logits and `topk_rows`, then service misses and wait once before merging
-each row's candidates. Charge enlarged scratch and host packets to the planner.
+In `core/models/nemochonk/model.cpp`, `Nano::step` calls `forward` once
+for ordinary two-card writers on that same plan. Dependent positions of
+one slot run in order. Packed prompt writers stay on the prompt path.
+One `Pair` records the batch through `head`, with row-strided logits
+and `topk_rows`. One service loop and one fence pair precede the merge
+of each row's candidates. The planner budgets seven extra rows of logits
+and attention partials per card and a 256 KiB host packet per MoE layer.
 
 Qwen uses width-aware A8 `matvec` for quantized weights. Nano's GDP,
 attention and index projections, dense and shared FFNs, router, latent
 products and vocabulary use Qwen's BF16 path. `mv_xmx_bf16` in
 `kernels/common.cl` already reads eight activation rows and computes
-an 8 × 16 XMX tile even for one token. Supply the live count, pad storage
-to eight and keep the same K splits and FP32 reduction order.
+an 8 × 16 XMX tile even for one token. The live count controls writes.
+Storage covers eight rows with the same K splits and FP32 reduction order.
 
-Follow Qwen's `gdn_conv`/`gdn_recur` and `idx_score`/`idx_merge` in
-`kernels/models/qwen4exp/layer.cl`. In `mixers.cpp`, `gdp.cpp` and
-`mqa.cpp` under `core/models/nemochonk/`, replace the single rebased
-slot with each plan row's slot and position. Index convolution history
-and FP32 GDP state by slot, keeping three ordered updates per head.
-Use the full page table for `attn_store` and `attn_split8`, with separate
-partials per row for `attn_merge8`.
-Extend `MQA::select` and the index kernels to score each row's causal
-prefix, not `pos + row`. Nano selects tokens, unlike Qwen's pooled blocks.
-Store index keys even for dense rows. If any prefix exceeds 2,048, exchange
-candidate buffers once per attention layer; dense rows ignore their slice.
-Merge sparse rows by score then lower logical position.
+Each plan row indexes convolution history and FP32 GDP state by slot,
+with three ordered updates per head. `attn_store` and `attn_split8` use
+the full page table. `attn_merge8` has separate partials per row.
+`MQA::select` scores each row's causal prefix at the longest prefix's
+stride. Nano selects tokens, unlike Qwen's pooled blocks. Dense rows
+also store index keys. If any prefix exceeds 2,048, the cards exchange
+candidates once per attention layer. Dense rows ignore their slice.
+Sparse rows merge by score then lower logical position.
 
-Extract `router_group`'s `group_slots` into a shared kernel header.
-Keep Nano's sigmoid gate. In `Experts::record_decode`, group resident
-assignments `10 × row + rank` by cache slot. Different experts get
-separate groups. Split repeated IDs into groups of at most four for
-MXFP4 (`kernels/CMakeLists.txt`), retaining Qwen's eight-member limit
-for its formats. Use `kernels/quant/moe.cl:moe_down_g` for both A8
-products, with Nano's activation between them. Preserve assignment
-indices through both products and sum in rank order.
+After Nano's sigmoid gate, `Experts::record_decode` uses Qwen's
+`group_slots` from `kernels/include/group_slots.h` to group resident
+assignments `10 × row + rank` by cache slot. The largest compiled group
+has four members for MXFP4 and eight for Qwen. Both A8 products use
+`kernels/quant/moe.cl:moe_down_g`, with Nano's activation between them.
+Assignment indices survive both products for the sum in rank order.
 
 Qwen collects per-row misses into one `CpuExperts::compute_many` call
-per missed layer. Widen `Moe::record` and `service` to publish all IDs
+per missed layer. `Moe::record` and `service` publish all IDs
 and latent rows from card zero under one layer doorbell. `Misses::submit`
 already groups jobs by expert for `compute_many` and scatters unweighted
 results by row and rank. Both cards wait only if any rank missed and
 use each whole CPU result once in place of the two GPU partials.
 
-Keep [peer event order](#two-card-forward-check). Per direction, multiply
+In [peer event order](#two-card-forward-check), each direction scales
 each [payload](#one-row-exchanges) by live rows: 3 KiB embedding, 12 KiB
 per output, 42 KiB per MoE (all rank products followed by all shared
 partials), 16 KiB per candidate round. That is 73 or 81 rounds per batch.
@@ -97,16 +91,27 @@ and exposed CPU waits. Assume unchanged overlap and no expert reuse.
 slots. Report the [8,192-token scheduling gap](#served-split-with-chained-decode)
 separately: the baseline has no paired decode steps there.
 
-Replay each row solo and batched at fixed placement, tokens and starting
-state. Permute slots, mix dense and sparse prefixes, and cover shared and
-distinct experts and misses. Require byte identity for unchanged arithmetic,
-including state, active cells, routes, mixer outputs, logits and candidates
-on identical inputs. For changed rounding, check each row's mixer separately
-on identical inputs and cache: GPU relative L2 and peak/RMS against independent
-FP64 must each be ≤ 1.5 × HF's corresponding error, and L2 ≤ 0.015.
-Then repeat [slot isolation](#slot-isolation-checks), restore and page reuse,
-the [same-input gate](#same-input-mixer-checks) and all 44 full-logit checks.
-Rerun Qwen regressions around shared changes.
+### Solo and batched rows
+
+`core/tests/nemochonk_slots.cpp` replays fixed tokens at the same placement
+and starting state. The permuted batches have two through eight rows.
+One prefix has 2,338 tokens, another 127. Six identical 27-token prefixes
+exercise groups larger than four. CPU misses range from 42 to 108 per step.
+All 35 batched rows match solo GDP checkpoints and full-vocabulary logits
+byte for byte. The test also checks the merged candidates against the logits.
+
+The diagnostic build in `checks-7e1/projections.py` compares 1,130 captures
+per row (8,299,072 bytes) including both cards' XMX outputs, active cells,
+routes and mixer residuals. All match solo exactly (`projections8.log`).
+The [slot isolation](#slot-isolation-checks) replay passes 11 idle-peer
+audits, restore and page reuse. Forced and live runs match the archived
+plans, tokens, logits and greedy IDs on both sequences. All 44 full-logit
+comparisons pass (`admit.log`, `logits.log`).
+
+The shared code passes 18 native tests before and after. The host suite
+passes 532 tests before and 533 after, including the new placement budget
+test. The driver-backed two-card Qwen short KL dump matches
+`checks-7d-qwen/head-short-driver/dump.bin` byte for byte over 4,955 positions.
 
 ## Served split with chained decode
 
