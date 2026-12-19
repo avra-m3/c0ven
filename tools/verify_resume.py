@@ -212,9 +212,19 @@ def _stream(row: check.Rec, payload: check.Rec) -> Stream:
     return Stream(payload["id"], row["mode"], payload["input_sha256"])
 
 
+def _topology(cards: object, profile: Profile) -> None:
+    # The engine publishes decimal strings. Do not coerce boolean, padded or fractional counts.
+    expected = len(profile.devices)
+    _require((type(cards) is int and cards == expected) or cards == str(expected), "unexpected card count")
+
+
+class CandidateFailure(RuntimeError):
+    """A complete comparison hit a hard A/B stop. Report the saved failure; do not retry it."""
+
+
 def _evidence(
     directory: Path, plan: Comparison, block: int, attempt: int, end: Boundary, *, sync: bool
-) -> dict[str, str]:
+) -> tuple[dict[str, str], list[check.Run]]:
     cases = groups(plan.cases)[block - 1]
     contract = plan.served[block - 1]
     if contract is None:
@@ -293,8 +303,7 @@ def _evidence(
                 snapshot = counters[key]
                 _require(type(snapshot["core"]) is dict and bool(snapshot["core"]), "missing raw counters")
                 _require(str(snapshot["engine"]["pid"]) == pid.split(":")[0], "foreign snapshot")
-                count = snapshot["engine"]["cards"]
-                _require(type(count) is int and count == len(plan.profile.devices), "foreign topology")
+                _topology(snapshot["engine"]["cards"], plan.profile)
             before, after = counters["before"]["core"], counters["after"]["core"]
             _require("steps" in before or "rounds" in before, "missing engine counters")
             for key in ("rounds", "steps", "layer_drafts", "layer_accepted", "lookup_drafts", "lookup_accepted"):
@@ -306,19 +315,16 @@ def _evidence(
         assert process is not None
         processes.add(process)
         outcome = take("end", "server")
-        cards = outcome["engine"]["cards"]
         _require(str(outcome["engine"]["pid"]) == process.split(":")[0], "different loaded engine")
-        _require(type(cards) is int and cards == len(plan.profile.devices), "unexpected card count")
+        _topology(outcome["engine"]["cards"], plan.profile)
         low = outcome["mem_low_gib"]
         _require(_number(low) and low >= plan.floor_gib and outcome["failures"] == [], "invalid leg boundary")
         run.swapped_pages = outcome["swapped_pages"]
         _require(type(run.swapped_pages) is int and run.swapped_pages >= 0, "invalid leg swap")
-        if arm == "B":
-            _require(not check.against_a(runs[0], run), "candidate failed against baseline")
     _require(next(rows, None) is None, "unexpected trailing events")
     _require((clock - first) / 1e9 <= end.elapsed, "inconsistent elapsed time")
     _require(sum(r.swapped_pages for r in runs) <= end.pages, "inconsistent swap total")
-    return artifacts
+    return artifacts, runs
 
 
 def _directory(root: Path, plan: Comparison, block: int, attempt: int) -> Path:
@@ -332,34 +338,49 @@ def _directory(root: Path, plan: Comparison, block: int, attempt: int) -> Path:
 
 def _receipt(
     directory: Path, plan: Comparison, block: int, attempt: int, end: Boundary, *, sync: bool = False
-) -> bytes:
+) -> tuple[bytes, list[str]]:
     end.check(plan)
     try:
-        artifacts = _evidence(directory, plan, block, attempt, end, sync=sync)
+        artifacts, runs = _evidence(directory, plan, block, attempt, end, sync=sync)
     except (KeyError, TypeError, OverflowError, RecursionError, ValueError) as exc:
         raise ValueError(f"invalid block evidence: {exc}") from exc
-    fields = dict(version=1, plan_id=plan.plan_id, block=block, attempt=attempt, end=asdict(end), artifacts=artifacts)
-    return _encode(dict(fields, sha256=_digest(_encode(fields))))
+    a, b = (runs[0], runs[3]), runs[1:3]
+    failures = [f"run {run.n}: {reason}" for run in b for reason in check.against_a(a[0], run)]
+    fields = dict(
+        version=1,
+        plan_id=plan.plan_id,
+        block=block,
+        attempt=attempt,
+        end=asdict(end),
+        artifacts=artifacts,
+        slower=check.slower(a, b, a[0].scenarios),
+        candidate_failures=failures,
+    )
+    return _encode(dict(fields, sha256=_digest(_encode(fields)))), failures
 
 
 def complete(root: Path, plan: Comparison, block: int, attempt: int, end: Boundary) -> None:
     """Seal closed events.jsonl and logs in block-{block}-attempt-{attempt} after successful guard checks.
 
     Block is one-based; the attempt is the event attempt ID. The caller holds exclusive access and
-    supplies the verified plan and cumulative end boundary. Invalid evidence raises ValueError;
+    supplies the verified plan and cumulative end boundary. Slower scenarios stay in the receipt.
+    Hard A/B stops raise CandidateFailure after publication. Invalid evidence raises ValueError;
     I/O errors propagate, including FileExistsError on a second publication.
     """
     directory = _directory(root, plan, block, attempt)
-    data = _receipt(directory, plan, block, attempt, end, sync=True)
+    data, failures = _receipt(directory, plan, block, attempt, end, sync=True)
     _sync_directory(root)
     _publish(directory / "receipt.json", data)
+    if failures:
+        raise CandidateFailure("; ".join(failures))
 
 
 def recover(root: Path, plan: Comparison, block: int, attempt: int, current: Boundary) -> tuple[Case, ...]:
     """Return the whole verified group for budget.plan's completed set, or () without a receipt.
 
     Supply the reverified plan and current cumulative guard state under a new reservation. As in
-    complete, use one-based blocks. Invalid receipts or drift raise ValueError; I/O errors propagate.
+    complete, use one-based blocks. A saved hard stop raises CandidateFailure again. Invalid receipts
+    or drift raise ValueError; I/O errors propagate.
     """
     current.check(plan)
     directory = _directory(root, plan, block, attempt)
@@ -371,6 +392,9 @@ def recover(root: Path, plan: Comparison, block: int, attempt: int, current: Bou
         end = Boundary(**_object(data)["end"])
     except (KeyError, TypeError, OverflowError, RecursionError, ValueError) as exc:
         raise ValueError("invalid receipt") from exc
-    _require(data == _receipt(directory, plan, block, attempt, end), "receipt mismatch")
+    expected, failures = _receipt(directory, plan, block, attempt, end)
+    _require(data == expected, "receipt mismatch")
     _require(current.elapsed >= end.elapsed and current.pages >= end.pages, "guard totals reset")
+    if failures:
+        raise CandidateFailure("; ".join(failures))
     return groups(plan.cases)[block - 1]
