@@ -25,6 +25,75 @@ This spike reads the original preview safetensors at revision
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
 
+## First draft prediction
+
+The [offline replay](core/tests/nemochonk_draft.cpp) reads the last target
+residual at each prompt position from `checks-7e1/admit-{short,long}-live`.
+The target's three streams collapse through `wide_residual_readout` and
+`norm`. Position i pairs that result with the shared embedding of token
+i + 1. The last token comes from the target's full-vocabulary greedy
+choice. There are 26 or 2,337 history rows and one decode row.
+
+The [Mistral block](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/mtp.py#L170-L297)
+uses one residual stream. Card zero projects `mtp_norm_e` of the embedding.
+Card one projects `mtp_norm_h` of the target output. The FP32 sum rounds
+to BF16. This row feeds both the attention norm and the shortcut norm.
+The shared FFN reads the normalized sum of that row and NoPE attention.
+The routed and shared outputs add before the final residual addition.
+`mtp_norm` feeds the target vocabulary projection and candidate merge.
+The separate draft KV and index layer shares the target page map and
+mixer scratch. Serving opens only the text weights.
+
+The [reference](tools/nemochonk_mtp_reference.py) reads original shards.
+HF omits MTP. The eager check uses its router, expert and activation
+modules with the draft weights. The FP64 forward keeps its own top-k
+choices. The [checker](tools/check_nemochonk_mtp.py) runs both from the
+same target residuals and again from captured mixer inputs. Each run
+reports the history and the single decode row separately.
+
+On identical mixer inputs 77 of 86 comparisons pass directly. The other
+nine pass the [FP64 rule](#precision-choices). All 2,365 expert sets match
+both references. Maximum absolute eager weight error is 4.77e-7. Both
+cards agree on all 378 short and 2,692,096 long causal cells. Sorting the
+native scores reproduces all 290 sparse selections. Eager selects different
+sets on 14 rows (90 replacements), all within one BF16 ULP of the cutoff.
+FP64 differs on 159 rows (262 replacements). Both last-row sets match.
+The last normalized rows match eager exactly on identical residuals.
+With identical head input both references agree on all 64 ranks.
+
+Both independent trajectories and the device predict 1073 after token 34
+on both prompts. The 64 candidate IDs match as sets. The device IDs and
+values match a full sort of its 262,144 logits. The table gives same-rank
+counts and relative L2 errors for the single prediction.
+
+| Prompt | Same rank eager / FP64 | Device norm vs FP64 | Device logits vs FP64 | KL(eager‖device) |
+|---|---:|---:|---:|---:|
+| 27 | 49 / 48 | .006857 | .008309 | 2.350e-7 |
+| 2,338 | 39 / 33 | .006645 | .007581 | 4.470e-6 |
+
+The independent trajectories miss two peak/RMS limits on the decode
+row. Against FP64, short attention scores .44006 device versus .24875
+eager, and the long residual before `mtp_norm` scores .10924 versus
+.06197. With identical inputs the short attention peak against eager
+is .00958 and the long addition is exact. On the long trajectory, 33
+sparse selections differ from eager, nine beyond one ULP. One expert
+set differs. Three short and 140 long rows exceed 1e-4 absolute error
+on the 512 routing weights, counting unselected experts as zero.
+
+`checks-8b1/` holds commands, raw captures and checksums. With context
+8,704, one slot and 2,368 prompt rows of capacity, each B60 allocates
+23,399,126,952 B against 25,667,859,456 B planned, including the 1 GiB
+reserve. Beyond weights and 104,448,000 B of state and pages this leaves
+542,122,664 B of actual working allocations. The replay needs neither
+target miss staging nor verification snapshots. All 23,650 routed ranks
+run on GPU. The short no-draft control matches the earlier placement,
+tokens, logits and greedy choices byte for byte.
+
+With `ENGINE_UNLOCKED_ARENA=1` and a 5 GiB free host floor, each draft
+run maps 14 GiB and the control 13 GiB, all locked 1 GiB HugeTLB pages.
+System swap pages in/out are 15,226/0 short, 2,828/0 long and 12,453/0
+control. Loki shows no Qwen wake, copy-engine reset or binding error.
+
 ## Sequential draft weights
 
 `read_table(..., draft=True)` and native `load_weights(path, true)` include
