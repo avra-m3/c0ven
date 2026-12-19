@@ -10,13 +10,13 @@ from typing import Any
 import pytest
 
 from tests.host import test_verify_resume as f
-from tools import check, check_ctest, verify
+from tools import check, check_ctest, verify, verify_policy
 from tools import verify_resume as resume
 from tools.verify_budget import History, Leg
 from tools.verify_evidence import profile_key
 from tools.verify_files import digest, encode, parse
 from tools.verify_judge import Calibration, Claim
-from tools.verify_policy import Threshold, compile_quick, quick_measures, quick_targets
+from tools.verify_policy import Threshold, approval_digest, compile_quick, quick_measures, quick_targets
 
 _SECRET = "/secret/@person <!-- verification:end -->"
 _PRIMARY = "short:gpqa-1:ttft_s"
@@ -34,7 +34,12 @@ def _quick(shard: str) -> resume.Served:
 
 def test_single_device_no_claim_without_approvals():
     scope = resume.QuickScope(
-        model="Qwen4-35B-A3B-Q4_K_M.gguf", ordinals=(1,), capacity_gib=18, rounding=False, simulated=False
+        model="Qwen4-35B-A3B-Q4_K_M.gguf",
+        ordinals=(1,),
+        capacity_gib=18,
+        rounding=False,
+        simulated=False,
+        approvals=approval_digest(blocks=2, thresholds={}, source=None, claim=None),
     )
     hardware = replace(f.PROFILE, devices=("second",))
     served = _quick(scope.model)
@@ -74,19 +79,12 @@ def _fixture(
     hardware = replace(f.PROFILE, runtime=runtime)
     profile = profile_key(hardware)
     pair = _quick(shard)
-    admitted = resume.QuickScope(
-        model="Qwen3.8-Flash-Next-Q4_K_M.gguf",
-        ordinals=ordinals,
-        capacity_gib=max(0, maximum),
-        rounding=True,
-        simulated=True,
-    )
     thresholds = {
         key: Threshold(0 if metric in ("layer", "lookup") else 0.01, calibration=Calibration(0.000001, 9, profile))
         for key, (_, _, metric) in quick_targets(pair).items()
     }
 
-    if narrow == "unapproved":
+    if narrow in ("unapproved", "margin"):
         thresholds["four:group_tps"] = replace(thresholds["four:group_tps"], margin=None)
     planned = quick_measures(hardware, pair, blocks=3, thresholds=thresholds)
     measures = {key: asdict(value) for key, value in planned.items()}
@@ -96,11 +94,26 @@ def _fixture(
         measures.pop("mixed:agent-turn2:p99_gap_s")
     elif narrow == "source":
         measures.pop("four:lookup")
+    elif narrow == "margin":
+        measures["four:group_tps"]["cost"]["margin"] = 0.01
+    elif narrow == "marked":
+        measures["four:group_tps"]["marked"] = 1
+    elif narrow == "variance":
+        measures["four:group_tps"]["cost"]["calibration"]["variance"] = 0.0000001
     scope = dict(profile=profile, cases=[asdict(case) for case in _CASES], measures=measures)
     history = encode(dict(scope=digest(encode(scope)), references=[_SECRET], seconds=40, validated=list(measures)))
     (root / f"history-{digest(history)}.json").write_bytes(history)
+    claim = Claim(_PRIMARY, 0.02)
+    admitted = resume.QuickScope(
+        model="Qwen3.8-Flash-Next-Q4_K_M.gguf",
+        ordinals=ordinals,
+        capacity_gib=max(0, maximum),
+        rounding=True,
+        simulated=True,
+        approvals=approval_digest(blocks=3, thresholds=thresholds, source=digest(history), claim=claim),
+    )
     frozen = compile_quick(
-        admitted, hardware, pair, blocks=3, thresholds=thresholds, source=digest(history), claim=Claim(_PRIMARY, 0.02)
+        admitted, hardware, pair, blocks=3, thresholds=thresholds, source=digest(history), claim=claim
     )
     row = parse(frozen.data)
     row["samples"]["short"]["measures"] = measures
@@ -117,6 +130,14 @@ def _fixture(
         row["limits"].pop("server_errors")
     elif narrow == "relaxed":
         row["limits"]["capacity"] += 1
+    elif narrow == "gain":
+        row["claim"]["gain"] = 0.01
+    elif narrow == "objective":
+        row["claim"] = None
+    elif narrow == "history-source":
+        different = encode(dict(parse(history), references=["other control"]))
+        (root / f"history-{digest(different)}.json").write_bytes(different)
+        row["samples"]["short"]["source"] = digest(different)
     if inventory:
         row["suites"]["extra"] = inventory
     policy = encode(row)
@@ -144,7 +165,7 @@ def _fixture(
             profile=hardware,
             head=f.PLAN.base if control else f.PLAN.head,
             limits=digest(policy),
-            objective=frozen.objective,
+            objective="no gain claimed" if narrow == "objective" else frozen.objective,
             quick=None if narrow == "scope" else admitted,
             cases=(optional, *_CASES),
             served=(None, pair),
@@ -289,6 +310,29 @@ def test_no_approval_cannot_clear_a_calibrated_cost(tmp_path: Path):
     decision = report["review"]["decision"]
     assert decision["regression"] == "inconclusive"
     assert "four:group_tps: missing or invalid loss margin" in decision["reasons"]
+
+
+@pytest.mark.parametrize("change", ["margin", "marked", "variance", "gain", "objective", "history-source"])
+def test_readmission_cannot_replace_approvals(tmp_path: Path, change: str):
+    _seal(tmp_path, _fixture(tmp_path, narrow=change))
+    report = json.loads(_cli(tmp_path, "--format", "json"))
+    assert not report["success"]
+    decision = report["review"]["decision"]
+    assert decision["coverage"] == "blocked"
+    assert "policy contradicts admission approvals" in decision["reasons"]
+
+
+def test_compiler_cannot_supply_missing_margin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    def substitute(*args: Any, **kwargs: Any):
+        measures = quick_measures(*args, **kwargs)
+        item = measures["four:group_tps"]
+        assert item.cost.margin is None
+        measures["four:group_tps"] = replace(item, cost=replace(item.cost, margin=0.01))
+        return measures
+
+    monkeypatch.setattr(verify_policy, "quick_measures", substitute)
+    with pytest.raises(ValueError, match="compiled costs contradict"):
+        _fixture(tmp_path, narrow="unapproved")
 
 
 def test_control_has_no_gain(tmp_path: Path):

@@ -53,6 +53,7 @@ class QuickScope:
     """Independent admission inputs for a quick review. Use the canonical model filename,
     visible ordinals in execution order and the approved peak memory ceiling in GiB.
     Rounding changes require an A/B KL check. Label synthetic evidence at admission.
+    Bind approvals with verify_policy.approval_digest from the original decision inputs.
     """
 
     model: str
@@ -60,6 +61,7 @@ class QuickScope:
     capacity_gib: float
     rounding: bool
     simulated: bool
+    approvals: str
 
 
 @dataclass(frozen=True, kw_only=True)

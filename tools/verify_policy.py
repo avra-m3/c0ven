@@ -48,6 +48,26 @@ def _approved(value: float) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value >= 0
 
 
+def approval_digest(
+    *, blocks: int, thresholds: Mapping[str, Threshold], source: str | None, claim: Claim | None
+) -> str:
+    """Bind trusted decisions before compilation: ABBA count, approvals by target, local history
+    SHA-256 and primary claim including gain. An absent threshold means all its fields are unknown.
+    Nonfinite values raise ValueError. This digest detects drift, not replacement of the whole run.
+    """
+    rules = {key: asdict(rule) for key, rule in thresholds.items() if rule != Threshold(None)}
+    return digest(encode(dict(blocks=blocks, thresholds=rules, source=source, claim=claim)))
+
+
+def _matches(scope: QuickScope, measures: Mapping[str, Measure], source: str | None, claim: Claim | None) -> bool:
+    # Reconstruct decisions from the costs actually judged, independently of quick_measures.
+    counts = {m.cost.blocks for m in measures.values()}
+    if len(counts) != 1 or any(m.fixed_work or m.cost.control for m in measures.values()):
+        return False
+    rules = {key: Threshold(m.cost.margin, m.marked, m.cost.calibration) for key, m in measures.items()}
+    return scope.approvals == approval_digest(blocks=counts.pop(), thresholds=rules, source=source, claim=claim)
+
+
 def _inventory(scope: QuickScope, profile: Profile) -> tuple[dict[str, list[str]], tuple[str, ...], dict[str, float]]:
     family = public_model(scope.model).split()[0]
     require(family in ("Flash-Next", "Qwen4-35B-A3B"), "unknown quick model or quantization")
@@ -138,7 +158,12 @@ def compile_quick(
     a comparison. Invalid inputs raise ValueError. Runner reference read errors propagate.
     """
     suites, gates, limits = _inventory(scope, profile)
+    require(
+        scope.approvals == approval_digest(blocks=blocks, thresholds=thresholds, source=source, claim=claim),
+        "changed admission approvals",
+    )
     measures = quick_measures(profile, served, blocks=blocks, thresholds=thresholds)
+    require(_matches(scope, measures, source, claim), "compiled costs contradict admission approvals")
     require(source is None or bool(re.fullmatch("[0-9a-f]{64}", source)), "invalid history digest")
     if source is None:
         require(all(m.cost.calibration is None for m in measures.values()), "calibration without history")
@@ -193,6 +218,9 @@ def inventory_gaps(plan: Comparison, policy: dict[str, Any], samples: Mapping[st
     if tuple(c.workload for c in cases if c.mandatory and c.setup.config == "deployed") != check.QUICK:
         return [*gaps, "different quick workloads"]
     measures = samples[check.QUICK[0]].measures
+    claim = Claim(**policy["claim"]) if policy["claim"] is not None else None
+    if not _matches(scope, measures, policy["samples"][check.QUICK[0]]["source"], claim):
+        gaps.append("policy contradicts admission approvals")
     actual = {key: (m.workload, m.stream, m.metric) for key, m in measures.items()}
     for key, target in quick_targets(served).items():
         if actual.get(key) != target:
