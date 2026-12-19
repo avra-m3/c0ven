@@ -4,7 +4,8 @@ Python's part of the sequence-state manager. It hands out integers and records w
 holds the bytes. Every change to a slot's page table becomes a `PageChange` in the next step plan.
 
 A sequence admitted from a checkpoint at position p shares the checkpoint's full pages and gets its own copy of the
-partial page p // 4 (its first p % 4 cells), since it will write the cells after them.
+partial page p // 4 (its first p % 4 cells), since it will write the cells after them. A shifted draft
+also writes cell p - 1, so its final page is private even at a page boundary.
 
 On two cards logical page i must be a page of class i % 2 (`PagePool`), so reservations are counted per class.
 """
@@ -51,7 +52,11 @@ class Admission:
 
 
 class SeqState:
-    def __init__(self, slots: int, pages: int, checkpoints: int, max_kept: int = 2, classes: int = 1) -> None:
+    def __init__(
+        self, slots: int, pages: int, checkpoints: int, max_kept: int = 2, classes: int = 1,
+        *, private_prefix_tail: bool = False,
+    ) -> None:
+        self.private_prefix_tail = private_prefix_tail
         self.pool = PagePool(pages, classes)
         self.checkpoints = CheckpointPool(checkpoints, self.pool, max_kept)
         self.sequences: dict[int, Sequence] = {}
@@ -69,18 +74,28 @@ class SeqState:
         if not self._free_slots:
             return None
         ck = self.checkpoints.longest_prefix(prompt)
-        shared = len(ck.tokens) // PAGE_CELLS if ck is not None else 0
+        shared = self._shared(len(ck.tokens)) if ck else 0
         need = self.pool.split(shared, pages_for(len(prompt) + max_new))
         while not self.pool.can_reserve(need):
             victim = self.checkpoints.victim()
             if victim is None or victim is ck:
                 others = [c for c in self.checkpoints if c is not ck and not c.users and c.ready]
                 if not others:
+                    # A private tail may need the last page held by this checkpoint.
+                    if self.private_prefix_tail and ck and not ck.users and ck.ready:
+                        self.checkpoints.remove(ck.id)
+                        self.drops.append(ck.id)
+                        ck = None
+                        need = self.pool.split(0, pages_for(len(prompt) + max_new))
+                        continue
                     return None
                 victim = min(others, key=lambda c: (c.kept, c.used))
             self.checkpoints.remove(victim.id)
             self.drops.append(victim.id)
         return Admission(self._free_slots[-1], ck, sum(need), need)
+
+    def _shared(self, cells: int) -> int:
+        return max(0, cells - int(self.private_prefix_tail)) // PAGE_CELLS
 
     def admit(self, admission: Admission, prompt: tuple[int, ...], max_new: int) -> Sequence:
         slot = self._free_slots.pop()
@@ -93,7 +108,8 @@ class SeqState:
         if ck is not None:
             self.checkpoints.touch(ck)
             ck.users.add(slot)
-            full, partial = divmod(seq.start, PAGE_CELLS)
+            full = self._shared(seq.start)
+            partial = seq.start - full * PAGE_CELLS
             for logical in range(full):
                 physical = ck.pages[logical]
                 self.pool.incref(physical)
@@ -167,4 +183,6 @@ class SeqState:
         if seq.source is not None:
             seq.source.users.discard(slot)
         self._changes = [c for c in self._changes if c.slot != slot]
+        if self.private_prefix_tail:
+            self._changes.append(PageChange(PageOp.UNASSIGN, slot, 0))
         self._free_slots.append(slot)

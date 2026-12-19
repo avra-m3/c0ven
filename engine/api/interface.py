@@ -107,7 +107,7 @@ class PageOp(IntEnum):
     """Logical page `logical` of `slot` is physical page `physical`."""
     COPY = 1
     """Copy the first `cells` cells of physical page `source` into `physical`, then assign it as ASSIGN does.
-    For the partial last page of a reused prefix."""
+    For the writable last page of a reused prefix."""
     UNASSIGN = 2
     """Logical page `logical` of `slot` and every page after it are no longer mapped."""
 
@@ -159,6 +159,10 @@ class OpenConfig:
     """Keep expert and KV budgets fixed, without adaptive swaps or lending KV memory."""
     routing_profile: bytes = b""
     """Model-specific placement data consumed at native open. Empty lets the core choose its profile."""
+    private_prefix_tail: bool = False
+    """Copy even an aligned final prefix page when its last cell depends on the next token."""
+    draft_max: int = 0
+    """Maximum native proposals per round. Zero selects the model default."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +200,8 @@ class EngineFacts:
     decode_weight: int = 0
     """What a decode token is worth in prompt rows when the scheduler sizes a prompt piece beside writers. 0: decode
     does not count."""
+    private_prefix_tail: bool = False
+    """The last prefix page must be writable even when full."""
 
 
 IMAGE_PATCH_BYTES = 768

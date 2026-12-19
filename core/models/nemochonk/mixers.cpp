@@ -353,6 +353,11 @@ void Mixers::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uin
   mapped = std::max(mapped, first + n);
 }
 
+void Mixers::unmap_pages(uint32_t slot, uint32_t first) {
+  auto &mapped = impl_->mapped.at(slot);
+  mapped = std::min(mapped, first);
+}
+
 void Mixers::copy_page(uint32_t dst, uint32_t src, uint32_t cells) {
   auto &m = *impl_;
   if (dst >= kv_pages() || src >= kv_pages() || cells > KV_PAGE_CELLS || (m.pair && dst % 2 != src % 2))

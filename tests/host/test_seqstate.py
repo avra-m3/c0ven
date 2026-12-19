@@ -107,6 +107,52 @@ def test_resume_shares_full_pages_and_copies_the_partial_one():
     assert s.pool.free == 32
 
 
+@pytest.mark.parametrize("position", [7, 8, 9])
+def test_shifted_fork_and_cancel(position: int):
+    s = SeqState(2, 16, 1, classes=2, private_prefix_tail=True)
+    prompt = tuple(range(12))
+    a = s.plan_admission(prompt, 4)
+    assert a
+    first = s.admit(a, prompt, 4)
+    s.grow(first.slot, position)
+    s.take_changes(100)
+    ck = s.checkpoint(first.slot, position, False)
+    assert ck
+    ck.ready = True
+    fork = (*prompt[:position], 99)
+    b = s.plan_admission(fork, 15 - position)
+    assert b and b.checkpoint is ck
+    tail = (position - 1) // 4
+    assert b.need == s.pool.split(tail, 4)
+    second = s.admit(b, fork, 15 - position)
+    assert first.pages[:tail] == second.pages[:tail]
+    assert first.pages[tail] != second.pages[tail]
+    copy = s.take_changes(100)[-1]
+    assert copy.op is PageOp.COPY and copy.source == first.pages[tail]
+    assert copy.cells == position - 4 * tail
+    s.grow(second.slot, 16)
+    s.release(second.slot)
+    changes = s.take_changes(100)
+    assert len(changes) == 1 and changes[0].op is PageOp.UNASSIGN and changes[0].logical == 0
+    assert s.pool.refs(second.pages[tail]) == 0
+
+
+def test_shifted_tail_cannot_deadlock_one_context_pool():
+    s = SeqState(1, 4, 1, classes=2, private_prefix_tail=True)
+    prompt = tuple(range(16))
+    a = s.plan_admission(prompt, 0)
+    assert a
+    seq = s.admit(a, prompt, 0)
+    s.grow(seq.slot, 16)
+    ck = s.checkpoint(seq.slot, 8, False)
+    assert ck
+    ck.ready = True
+    s.release(seq.slot)
+    b = s.plan_admission(prompt, 0)
+    assert b and b.checkpoint is None and b.need == (2, 2)
+    assert s.drops == [ck.id]
+
+
 def test_checkpoints_are_evicted_least_recently_used_kept_last():
     pool = PagePool(8)
     cps = CheckpointPool(2, pool, max_kept=1)
