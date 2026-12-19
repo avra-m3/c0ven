@@ -420,24 +420,63 @@ in execution order. Only `run_id` changes. Each directory counts its own elapsed
 from zero; the report sums them against the original limits. Keep traces outside these directories.
 The reader rechecks sealed attempts and never completes an interrupted publication.
 
-The runner sets `Comparison.limits` to the SHA-256 of `policy.json` before the first attempt. Set `objective`
-to `gain:<primary key>` or `no gain claimed`. The policy has `version: 1`, the `verify_evidence.profile_key`
-in `profile`, the planned number of one-sided bounds `m`, a `claim` object (`primary`, `gain`) or null,
-the required gate names `gates`, hard ceilings `limits` by name, required test names `suites` by step,
-the `model` filename, a `simulated` boolean and `samples` by first workload of each served block.
+#### Private producer contract
 
-Each sample has `measures` (cost key to `dataclasses.asdict(verify_evidence.Measure)`) and `source`.
-Use null for unknown time and unvalidated variability. Otherwise use the SHA-256 of `history-<sha256>.json`.
-This local validation record contains `seconds` per block or null, `validated` cost keys, nonempty source
-`references` and `scope`. Compute `scope` with `verify_files.digest(verify_files.encode(scope))` on the
-object with `profile`, the ordered `cases` of this block as dictionaries and `measures`. The reader trusts
-the runner's validation of independence and variance. It checks the binding, not the underlying experiment.
+Use `tools.verify_files.encode` for canonical JSON with a final newline, `digest` for lowercase SHA-256 of
+exact bytes and `dataclasses.asdict` for dataclasses. Write the following files in the first run directory.
+Set `Comparison.limits` to the digest of `policy.json` before the first attempt. Set `Comparison.objective`
+to `gain:<primary key>` or `no gain claimed`. `policy.json` has exactly these keys:
 
-Publish `final.json` once, with ordered `plans` (comparison IDs), ordered receipt hashes by group in
-`receipts`, `logs` (step to SHA-256 of `ctest-<step>.log`), `gates` (name to `pass`, `fail` or `unknown`),
-observed `limits` by name, `omitted` workload names, `untraced: true` and `devices` (the `device_evidence`
-object with `physical` IDs in profile order). Add `sha256` computed over the other fields with the same
-encoding. These hashes detect changes within a trusted archive. See the
+- `version` (integer 1), `simulated` (boolean), `profile` (`verify_evidence.profile_key(plan.profile)`)
+  and `ordinals` (selected indices in the original visible inventory, in execution order).
+- `model`: canonical first-shard filename identifying family and quantization, recognized by
+  `check_public.public_model`. Both served commands in every block take the same `--model <shard.gguf>`.
+  The private path can name a renamed shard. The runner verifies its identity; a recognized filename
+  must agree with the descriptor.
+- `m`: number of planned one-sided bounds, at least twice the cost count. `claim`: null or
+  `{"primary": "<cost key>", "gain": <minimum useful gain or null>}` in the judge's effect units.
+- `gates`: required names. `limits`: hard ceilings by name, in the same nonnegative absolute units as
+  the observations. `suites`: step to ordered list of required test names. Each inventory must be nonempty
+  for success. Step names use lowercase ASCII letters, digits, hyphens and underscores.
+- `samples`: one entry per served group from `verify_budget.groups(plan.cases)`, keyed by its first workload,
+  including unstarted groups. Each entry has exactly `measures` and `source`. Map globally unique cost keys
+  to `asdict(verify_evidence.Measure)` in `measures`. Cover every mandatory stream, with additional shared
+  costs as needed. Use null `source` for unknown time and unvalidated variability.
+
+Otherwise `source` is the digest of `history-<digest>.json`. This local record contains `seconds` per block
+or null, a list of `validated` cost keys, a nonempty list of source `references` and `scope`. For that group:
+
+```python
+scope = digest(encode({"profile": policy["profile"], "cases": [asdict(c) for c in cases],
+                       "measures": policy["samples"][cases[0].workload]["measures"]}))
+```
+
+Use all cases in plan order. A calibration also needs its cost key in `validated` and the same profile.
+The runner verifies independence and variance. The reader checks the binding to that record.
+
+Publish `final.json` once, with exactly these keys:
+
+- `plans`: comparison IDs in execution order, first run then repeats. `receipts`: same keys as `samples`.
+  For **each** group, list the digests of its sealed `receipt.json` files in run and attempt order.
+  Skip interrupted attempts. Use `[]` for a group without a completed block.
+- `logs`: step to digest of `ctest-<step>.log`. A complete suite has one result per required name,
+  distinct positive test IDs and all completion positions from 1 through the inventory size, each with
+  that total. Concurrent tests may finish in any order.
+- `gates`: gate name to `pass`, `fail` or `unknown`. `limits`: ceiling name to observed value or null.
+  Use the keys from `policy.json` for logs, gates and limits. Missing evidence blocks success.
+- `omitted`: list of omitted workload names. `untraced`: true. `devices`: the observation below.
+- `sha256`: `digest(encode(record))` before adding `sha256`.
+
+The `devices` object uses `check_devices.device_evidence`. Set `cards` and `requested_count` to the number
+of selected devices. Supply `driver_version`, `runtime_version`, `affinity_mask` and `physical` from the
+profile's driver, runtime, effective affinity and ordered physical IDs. Runtime is a recognized dotted version
+or `major.minor:<loader SHA-256>:<driver SHA-256>`; hashes stay private. The nested `devices` array lists
+the opened cards in that same order. Each row includes its `physical` ID, `ordinal`, `family`, `capacity_gib`,
+`kernel_path` and, for multiple cards, `exchange` matching the profile transport. Use the original visible
+ordinals, strictly increasing integers in 0…65535, even for a subset such as `[1, 3]`. If supplied,
+`requested` must equal `ordinals`. The mask text does not determine enumeration order.
+
+These hashes detect changes within a trusted archive. See the
 [synthetic example](../tests/host/test_verify_report.py) for a complete directory.
 
 ### Compare test suites offline

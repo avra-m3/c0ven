@@ -656,6 +656,8 @@ def _scope(s: _Section, check: ReviewedCheck) -> tuple[str, Correctness]:
     # Omitted workloads and device gaps affect coverage, independently of CTest outcomes.
     _omissions(s, omitted)
     hardware = public_hardware(check.devices)
+    if check.devices.runtime_fingerprinted:
+        hardware = replace(hardware, runtime="identified privately")
     if hardware.opened is None:
         s.gaps.append("GPU use unverified. Supply the number of devices opened by the engine.")
     identified = hardware.opened == hardware.visible and all(card[0] for card in hardware.cards)

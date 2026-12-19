@@ -26,8 +26,12 @@ def _fixture(
     count: int = 3,
     maximum: int = 10,
     inventory: tuple[str, ...] = ("encoder_test",),
+    ordinals: tuple[int, ...] = (0, 1),
+    runtime: str = "1.2.3",
+    model: str = "Qwen3.8-Flash-Next-Q4_K_M.gguf",
+    shard: str = "/secret/renamed.gguf",
 ) -> dict[str, Any]:
-    hardware = replace(f.PROFILE, runtime="1.2.3")
+    hardware = replace(f.PROFILE, runtime=runtime)
     profile = profile_key(hardware)
     cost = Cost("duration", 3, 0.01, calibration=Calibration(0.000001, 9, profile))
     measures = {
@@ -41,19 +45,21 @@ def _fixture(
         dict(
             version=1,
             profile=profile,
+            ordinals=ordinals,
             samples={"short": dict(measures=measures, source=digest(history))},
             m=6,
             claim=dict(primary=_SECRET, gain=0.02),
             gates=["numerical"],
             limits={"capacity": maximum},
             suites={"gpu": inventory},
-            model="Qwen3.8-Flash-Next-Q4_K_M.gguf",
+            model=model,
             simulated=True,
         )
     )
     (root / "policy.json").write_bytes(policy)
     ids: list[str] = []
     receipts: list[str] = []
+    pair = replace(f.PAIR, command_a=("a", "--model", shard), command_b=("b", "--model", shard))
     for index in range(1, count + 1):
         folder = root if index == 1 else root / f"repeat-{index}"
         folder.mkdir(exist_ok=True)
@@ -66,7 +72,7 @@ def _fixture(
             limits=digest(policy),
             objective=f"gain:{_SECRET}",
             cases=(optional, f.SHORT, f.MIXED),
-            served=(None, f.PAIR),
+            served=(None, pair),
             cap=140,
             swap_limit=20,
         )
@@ -77,6 +83,8 @@ def _fixture(
         for row in rows:
             row["plan_id"] = plan.plan_id
             payload = row["payload"]
+            if row["kind"] == "start":
+                payload["command"] = pair.command_a if row["arm"] == "A" else pair.command_b
             if row["kind"] == "request" and row["arm"] == "B":
                 ns = (600 if slow else 400) * 10**6
                 payload["arrivals_ns"] = [payload["send_ns"] + ns]
@@ -93,7 +101,10 @@ def _fixture(
         physical=f.PROFILE.devices,
         requested_count=2,
         cards=2,
-        devices=[dict(ordinal=i, family="Xe2", capacity_gib=16, kernel_path="aot", exchange="peer") for i in range(2)],
+        devices=[
+            dict(ordinal=i, physical=identity, family="Xe2", capacity_gib=16, kernel_path="aot", exchange="peer")
+            for i, identity in zip(ordinals, hardware.devices, strict=True)
+        ],
         driver_version=f.PROFILE.driver,
         runtime_version=hardware.runtime,
         affinity_mask=f.PROFILE.affinity,
@@ -162,6 +173,65 @@ def test_control_has_no_gain(tmp_path: Path):
     markdown = _cli(tmp_path)
     assert "unchanged control" in markdown
     assert "Benefit: no meaningful gain." in markdown
+
+
+@pytest.mark.parametrize("change", ["missing", "duplicate", "reversed", "shifted", "physical", "requested", "boolean"])
+def test_ordered_open_devices(tmp_path: Path, change: str):
+    final = _fixture(tmp_path, ordinals=(1, 3))
+    devices = final["devices"]
+    rows = devices["devices"]
+    if change == "missing":
+        rows[0].pop("ordinal")
+    elif change == "duplicate":
+        rows[1]["ordinal"] = 1
+    elif change == "reversed":
+        rows.reverse()
+    elif change == "shifted":
+        rows[0]["ordinal"] = 0
+    elif change == "physical":
+        rows[1]["physical"] = _SECRET
+    elif change == "requested":
+        devices["requested"] = [0, 1]
+    else:
+        rows[0]["ordinal"] = True
+    _seal(tmp_path, final)
+    markdown = _cli(tmp_path)
+    assert "Coverage: blocked." in markdown
+    assert "secret" not in markdown
+
+
+def test_selected_subset_and_private_runtime(tmp_path: Path):
+    runtime = "1.5:" + "a" * 64 + ":" + "b" * 64
+    final = _fixture(tmp_path, ordinals=(1, 3), runtime=runtime)
+    _seal(tmp_path, final)
+    markdown = _cli(tmp_path)
+    assert "**simulated, passed**" in markdown
+    assert "runtime identified privately" in markdown
+    assert "aaaaaaaa" not in markdown
+    assert "bbbbbbbb" not in markdown
+
+
+@pytest.mark.parametrize("model", ["unknown.gguf", "Qwen3.8-Flash-Next.gguf", _SECRET])
+def test_missing_model_or_quantization(tmp_path: Path, model: str):
+    _seal(tmp_path, _fixture(tmp_path, model=model))
+    markdown = _cli(tmp_path)
+    assert "Coverage: blocked." in markdown
+    assert "secret" not in markdown
+
+
+def test_model_conflicts_with_command(tmp_path: Path):
+    _seal(tmp_path, _fixture(tmp_path, shard="/secret/Qwen3.8-Flash-Next-Q5_K_M.gguf"))
+    markdown = _cli(tmp_path)
+    assert "Coverage: blocked." in markdown
+    assert "secret" not in markdown
+
+
+@pytest.mark.parametrize("runtime", ["unknown", "1.5:" + "a" * 64, _SECRET])
+def test_unidentified_runtime(tmp_path: Path, runtime: str):
+    _seal(tmp_path, _fixture(tmp_path, runtime=runtime))
+    markdown = _cli(tmp_path)
+    assert "Coverage: blocked." in markdown
+    assert "secret" not in markdown
 
 
 @pytest.mark.parametrize(("observed", "maximum", "success"), [(-1, 10, False), (-2, -1, False), (0, 0, True)])

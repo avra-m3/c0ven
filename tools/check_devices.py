@@ -48,6 +48,11 @@ class Devices:
         return len(self.observed) if self.observed is not None else None
 
     @property
+    def runtime_fingerprinted(self) -> bool:
+        """Whether the private runtime identity has a Level Zero API version and loader and driver hashes."""
+        return bool(re.fullmatch(r"[0-9]+\.[0-9]+(?::[0-9a-f]{64}){2}", self.runtime_version or ""))
+
+    @property
     def unreadable_rows(self) -> tuple[int, ...]:
         """Zero-based positions of device rows with no readable fields."""
         return tuple(i for i, card in enumerate(self.observed or ()) if card == Device())

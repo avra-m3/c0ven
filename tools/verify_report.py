@@ -14,7 +14,7 @@ from tools import verify_budget
 from tools.check_coverage import Coverage, Outcome, Suite, read_ctest
 from tools.check_devices import Devices, device_evidence
 from tools.check_pr import ReviewedCheck, render_reviews
-from tools.check_public import public_hardware
+from tools.check_public import public_hardware, public_model
 from tools.verify_budget import Case, Profile, Setup
 from tools.verify_evidence import Measure, Sample, observations, profile_key
 from tools.verify_files import digest, encode, parse, publish, raw, require
@@ -161,26 +161,61 @@ def _final(root: Path, ids: list[str], groups: dict[str, Group], gaps: list[str]
     return row
 
 
-def _hardware(data: Row, profile: Profile, gaps: list[str]) -> Devices:
+def _hardware(data: Row, profile: Profile, ordinals: list[int], gaps: list[str]) -> Devices:
     n = len(profile.devices)
     if not data:
         gaps.append("missing hardware")
         return Devices(requested_count=n)
     devices = device_evidence(data)
     public = public_hardware(devices)
+    # The effective mask filters devices. Its text order is not the original visible order.
+    rows: list[Row] = data.get("devices", [])
     if (
-        data.get("physical") != list(profile.devices)
+        type(ordinals) is not list
+        or not all(type(i) is int and 0 <= i <= 65535 for i in ordinals)
+        or ordinals != sorted(set(ordinals))
+        or len(ordinals) != n
+        or [card.ordinal for card in devices.observed or ()] != ordinals
+        or ("requested" in data and devices.requested != tuple(ordinals))
+        or type(data.get("requested_count")) is not int
+        or data["requested_count"] != n
+        or data.get("physical") != list(profile.devices)
+        or [row.get("physical") for row in rows] != list(profile.devices)
         or devices.opened_count != n
         or devices.observed_count != n
         or devices.requested_count != n
         or devices.driver_version != profile.driver
         or devices.runtime_version != profile.runtime
+        or not (public.runtime or devices.runtime_fingerprinted)
         or devices.affinity_mask != profile.affinity
         or any(not all(card[:3]) for card in public.cards)
         or (n > 1 and any(card[3] != profile.transport for card in public.cards))
     ):
         gaps.append("incomplete or conflicting hardware")
+        return Devices(requested_count=n)
     return devices
+
+
+def _model(plan: Comparison, descriptor: str, gaps: list[str]) -> str:
+    # The runner supplies a canonical family/quantization even for a renamed first shard.
+    label = public_model(descriptor)
+    paths: set[str] = set()
+    for served in plan.served:
+        if served is None:
+            continue
+        for command in (served.command_a, served.command_b):
+            if command.count("--model") != 1 or any(arg.startswith("--model=") for arg in command):
+                gaps.append("missing or ambiguous served model")
+                return ""
+            path = command[command.index("--model") + 1]
+            paths.add(path)
+            if not path.endswith(".gguf") or public_model(Path(path).name) not in ("unknown", label):
+                gaps.append("model conflicts with the served command")
+                return ""
+    if label == "unknown" or len(paths) != 1:
+        gaps.append("missing or conflicting model family or quantization")
+        return ""
+    return descriptor
 
 
 def _review(root: Path) -> tuple[ReviewedCheck, Row]:
@@ -191,7 +226,19 @@ def _review(root: Path) -> tuple[ReviewedCheck, Row]:
     policy = parse(data)
     require(
         set(policy)
-        == {"version", "profile", "samples", "m", "claim", "gates", "limits", "suites", "model", "simulated"}
+        == {
+            "version",
+            "profile",
+            "ordinals",
+            "samples",
+            "m",
+            "claim",
+            "gates",
+            "limits",
+            "suites",
+            "model",
+            "simulated",
+        }
         and type(policy["version"]) is int
         and policy["version"] == 1
         and bool(policy["model"].strip())
@@ -209,7 +256,8 @@ def _review(root: Path) -> tuple[ReviewedCheck, Row]:
     ids = [p.plan_id for _, p in runs]
     final = _final(root, ids, groups, gaps)
     coverage = _inventory(root, policy, final, gaps)
-    devices = _hardware(final.get("devices", {}), plan.profile, gaps)
+    devices = _hardware(final.get("devices", {}), plan.profile, policy["ordinals"], gaps)
+    model = _model(plan, policy["model"], gaps)
     workloads = {key: m.workload for sample in samples.values() for key, m in sample.measures.items()}
     measured = {(m.workload, m.stream) for s in samples.values() for m in s.measures.values()}
     for cases, served in zip(verify_budget.groups(plan.cases), plan.served, strict=True):
@@ -277,7 +325,7 @@ def _review(root: Path) -> tuple[ReviewedCheck, Row]:
         limits=limits,
     )
     check = ReviewedCheck(
-        result, groups, plan.base, plan.head, coverage, devices, policy["model"], policy["simulated"], limits, workloads
+        result, groups, plan.base, plan.head, coverage, devices, model, policy["simulated"], limits, workloads
     )
     private: Row = dict(
         plans=ids,
