@@ -109,8 +109,34 @@ def _plan(plan: Comparison) -> bytes:
     return _encode({"version": 1, **asdict(plan)})
 
 
-def freeze(root: Path, plan: Comparison) -> None:
-    """Publish plan.json once in an existing private run directory. I/O errors propagate."""
+def _check_admission(root: Path, plan: Comparison, manifest: bytes | None = None) -> None:
+    offline = root / "offline.json"
+    admission = root / "admission.json"
+    if plan.argv[0] != "plan":
+        _require(manifest is None, "unexpected admission manifest")
+        _require(not any(p.exists(follow_symlinks=False) for p in (offline, admission)), "unbound offline plan")
+        return
+    data = _raw(admission) if manifest is None else manifest
+    _require(_digest(data) == plan.fixtures, "admission changed")
+    _require(_digest(_raw(offline)) == _object(data).get("offline_sha256"), "offline plan changed")
+
+
+def _check_plan(root: Path, plan: Comparison) -> None:
+    _require(_raw(root / "plan.json") == _plan(plan), "comparison changed")
+    _check_admission(root, plan)
+
+
+def freeze(root: Path, plan: Comparison, manifest: bytes | None = None) -> None:
+    """Publish plan.json once in an existing private run directory under exclusive access.
+    For an offline plan supply the manifest from Plan.comparison. Retry an interrupted freeze with
+    identical inputs. Drift raises ValueError. I/O errors including an existing plan propagate.
+    """
+    if manifest is not None:
+        _check_admission(root, plan, manifest)
+        path = root / "admission.json"
+        if not path.exists(follow_symlinks=False) and not (root / "plan.json").exists(follow_symlinks=False):
+            _publish(path, manifest)
+    _check_admission(root, plan)
     _publish(root / "plan.json", _plan(plan))
 
 
@@ -282,7 +308,7 @@ def _evidence(
 
 
 def _directory(root: Path, plan: Comparison, block: int, attempt: int) -> Path:
-    _require(_raw(root / "plan.json") == _plan(plan), "comparison changed")
+    _check_plan(root, plan)
     _require(type(block) is int and 1 <= block <= len(plan.served), "unknown block")
     _require(type(attempt) is int and attempt >= 0, "invalid attempt")
     directory = root / f"block-{block}-attempt-{attempt}"
@@ -446,7 +472,7 @@ def progress(root: Path, plan: Comparison) -> Progress:
     A pending attempt needs trusted final accounting and an explicit outcome, even after a crash.
     CandidateFailure or ValueError stops the run on hard failure, drift or invalid state. I/O errors propagate.
     """
-    _require(_raw(root / "plan.json") == _plan(plan), "comparison changed")
+    _check_plan(root, plan)
     directories: list[tuple[int, int, Path]] = []
     for path in root.iterdir():
         if path.name.startswith("block-"):

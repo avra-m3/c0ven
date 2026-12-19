@@ -67,7 +67,7 @@ def _plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, saved: bool = Fals
         args.extend(["--description", str(description)])
     else:
         monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
-    path = tmp_path / "run/plan.json"
+    path = tmp_path / "run/offline.json"
     with patch("tools.verify._commit", return_value="a" * 40):
         verify.main([*args, "--model", str(model), "--out", str(path.parent)])
         return verify.load(path, digest(path.read_bytes()))

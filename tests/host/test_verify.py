@@ -71,10 +71,11 @@ def test_offline_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap
     with patch("tools.verify._commit", side_effect=commits), patch("subprocess.Popen") as launch:
         verify.main(args)
         launch.assert_not_called()
-    path = out / "plan.json"
+    path = out / "offline.json"
     data = path.read_bytes()
     output = capsys.readouterr().out
-    assert digest(data) in output
+    assert f"{path} SHA-256 {digest(data)}" in output
+    assert not (out / "plan.json").exists()
     assert "unknown cost under hard cap" in output
     assert path.stat().st_mode & 0o077 == out.stat().st_mode & 0o077 == 0
     saved.write_text("{}")
@@ -182,7 +183,7 @@ def test_linked_runner_input(tmp_path: Path, name: str, monkeypatch: pytest.Monk
     original = _checkout(clean)
     package = [sys.executable, "-m", "tools.verify", *args]
     subprocess.run(package, cwd=clean, check=True)
-    data = (clean / "out/plan.json").read_text().replace(str(clean), str(linked)).replace(original, revision)
+    data = (clean / "out/offline.json").read_text().replace(str(clean), str(linked)).replace(original, revision)
     plan = tmp_path / "plan.json"
     plan.write_text(data)
     loader = [
@@ -222,7 +223,7 @@ def test_independent_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert "selected runner checkout" in wrong.stderr
     command += ["--runner", str(runner)]
     subprocess.run(command, cwd=b, check=True)
-    data = (out / "plan.json").read_bytes()
+    data = (out / "offline.json").read_bytes()
     saved = json.loads(data)
     inputs = saved["inputs"]
     assert (inputs["base"], inputs["head"], inputs["runner"]) == (base, head, revision)
@@ -231,7 +232,7 @@ def test_independent_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert inputs["dependencies"] == check.sha256(runner / "uv.lock")
     assert saved["served"]["command_b"][0] == str(b / ".venv/bin/python")
     with pytest.raises(ValueError, match="selected runner checkout"):
-        verify.load(out / "plan.json", digest(data))
+        verify.load(out / "offline.json", digest(data))
     loader = [
         sys.executable,
         "-I",
@@ -239,7 +240,7 @@ def test_independent_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "import sys,pathlib; sys.path.insert(0,sys.argv[1]); from tools.verify import load; "
         "load(pathlib.Path(sys.argv[2]),sys.argv[3])",
         str(runner),
-        str(out / "plan.json"),
+        str(out / "offline.json"),
         digest(data),
     ]
     subprocess.run(loader, cwd=b, check=True)

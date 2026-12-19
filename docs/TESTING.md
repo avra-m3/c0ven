@@ -308,12 +308,44 @@ The saved mask must match an inherited mask. If none is inherited, the saved mas
 Saved `capacity_gib` may be exact or rounded to two decimal places as in the fit report. Live capacities
 must match in bytes.
 
-The new private directory holds `plan.json`. Keep its printed SHA-256 separately. In the same clean runner,
+The new private directory holds `offline.json` (version 2). Keep its printed SHA-256 separately. In the same clean runner,
 `tools.verify.load(path, expected_id)` reads the plan using a `pathlib.Path` and that digest. It checks the runner
 revision and reconstructs the quick ABBA requests. The plan hashes all model shards but does not validate model
 compatibility or start a server. `--target` is a soft target in seconds (default 900). `--cap` is a hard limit
 in seconds. Costs are unknown without a verified timing profile, so a hard cap defers the block. The plan lists
 the checks still required before execution.
+
+### Freeze a quick comparison
+
+The reservation owner has exclusive access to the run directory. Load `offline.json` with the retained
+digest and obtain fresh eligibility from `plan.admit_reserved(guard)`. For synthetic observations use
+`plan.admit(inventory, a, b)`. Neither result authorizes execution. Once the builds and policy are verified:
+
+```python
+comparison, manifest = plan.comparison(
+    eligibility, run_id=run_id, build_a=build_a, build_b=build_b, toolchain=toolchain,
+    image=image, transport=transport, build=recipe, limits=digest(raw(root / "policy.json")),
+    floor_gib=floor_gib, swap_limit=swap_limit,
+)
+verify_resume.freeze(root, comparison, manifest)
+```
+
+Use `digest`, `raw` and `publish` from `tools.verify_files`. Supply SHA-256 digests for both build trees,
+the toolchain and the image. Set the policy claim to null and its ordinals to `eligibility.target.ordinals`.
+The profile uses the selected physical IDs in order, the effective mask (`unset` for no mask), transport
+and build recipe. The objective is `no gain claimed`.
+
+`freeze` publishes `admission.json`, then `plan.json` (version 1) in the same directory. Both are
+write-once. The admission file is the canonical JSON object with `version` 1, `offline_sha256` equal to
+the retained digest, `target` from `dataclasses.asdict(eligibility.target)` and `draft_sha256` equal to
+`eligibility.draft_digest` or null. `Comparison.fixtures` hashes these bytes. `Comparison.argv` preserves
+the planning arguments, starting with `plan`, which requires both files on recovery. Receipts use the
+digest of `plan.json`. For each repeat, publish identical `offline.json` bytes in the repeat directory
+and freeze with a new run ID. Only the first directory holds `policy.json`.
+
+On resume, reload the offline plan, repeat admission and rebuild the comparison with the original run ID.
+Pass it to `verify_resume.progress(root, comparison)` under the guard. A changed admission or offline file
+blocks recovery. Free memory is checked afresh and stays outside the comparison identity.
 
 ## Checking a change
 

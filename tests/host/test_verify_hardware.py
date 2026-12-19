@@ -11,9 +11,9 @@ from engine.models.qwen4exp import setup
 from engine.models.qwen4exp.draft import COMMITTED
 from engine.models.qwen4exp.memory import model_memory
 from engine.models.qwen4exp.tensors import from_tsv
-from tools import check, verify
-from tools.verify_files import encode
-from tools.verify_hardware import Arm, CapacityRegression, Card, Inventory, Resources, resolve
+from tools import check, verify, verify_resume
+from tools.verify_files import digest, encode, parse
+from tools.verify_hardware import Arm, CapacityRegression, Card, Eligibility, Inventory, Resources, resolve
 from tools.verify_resume import Served, Stream
 
 FIRST = Card("left", 7, 0x8086, "20.1.0", 16 * GIB, True, True)
@@ -54,6 +54,82 @@ def _probe(host: Inventory, mask: str | None) -> Inventory:
 def _arm(quick: verify.Plan, host: Inventory = HOST, ram: Resources = RAM) -> Arm:
     effective = _probe(host, resolve(quick, host).mask)
     return Arm(quick.plan_id, "a", "flash-next", ("file",), None, None, setup, effective, ram)
+
+
+def test_offline_admission_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"synthetic")
+    root = tmp_path / "run"
+    offline = root / "offline.json"
+    with patch("tools.verify._commit", return_value="a" * 40):
+        verify.main(["plan", "--a", ".", "--model", str(model), "--out", str(root)])
+        original = offline.read_bytes()
+        quick = verify.load(offline, digest(original))
+
+    def admit(plan: verify.Plan, ram: Resources) -> Eligibility:
+        arm = replace(_arm(plan, ram=ram), commit="a" * 40, shards=(digest(b"synthetic"),))
+        with patch.object(setup, "table_of", return_value=TABLE), patch.object(setup, "draft_dir", return_value=None):
+            return plan.admit(HOST, arm, arm)
+
+    def comparison(plan: verify.Plan, eligibility: Eligibility):
+        return plan.comparison(
+            eligibility,
+            run_id="first",
+            build_a="1" * 64,
+            build_b="2" * 64,
+            toolchain="3" * 64,
+            image="4" * 64,
+            transport="peer",
+            build="release",
+            limits="5" * 64,
+            floor_gib=1,
+            swap_limit=10,
+        )
+
+    eligible = admit(quick, RAM)
+    with pytest.raises(ValueError, match="wrong offline plan"):
+        comparison(quick, replace(eligible, plan_id="0" * 64))
+    frozen, manifest = comparison(quick, eligible)
+    offline.write_bytes(original + b" ")
+    with pytest.raises(ValueError, match="offline plan changed"):
+        verify_resume.freeze(root, frozen, manifest)
+    assert not (root / "plan.json").exists()
+    offline.write_bytes(original)
+    verify_resume.freeze(root, frozen, manifest)
+    with pytest.raises(FileExistsError):
+        verify_resume.freeze(root, frozen, manifest)
+    assert offline.read_bytes() == original
+    assert parse(original)["version"] == 2
+    admitted = parse((root / "plan.json").read_bytes())
+    assert admitted["version"] == 1
+    assert admitted["fixtures"] == digest(manifest)
+    assert parse(manifest)["offline_sha256"] == digest(original)
+    assert frozen.plan_id == digest((root / "plan.json").read_bytes())
+    start = verify_resume.Boundary(True, 1, 0)
+    attempt = verify_resume.begin(root, frozen, 1, start, None)
+    end = verify_resume.Boundary(True, 2, 1)
+    verify_resume.finish(root, frozen, attempt, end, "interrupted", reason="operator")
+
+    with patch("tools.verify._commit", return_value="a" * 40):
+        loaded = verify.load(offline, digest(original))
+    fresh = admit(loaded, replace(RAM, ordinary=RAM.ordinary - GIB))
+    rebuilt, _ = comparison(loaded, fresh)
+    state = verify_resume.progress(root, rebuilt)
+    assert state.last == end
+    assert not state.completed
+    assert verify_resume.begin(root, rebuilt, 1, end, None).number == 2
+    changed, _ = comparison(loaded, replace(fresh, draft_digest="f" * 64))
+    with pytest.raises(ValueError, match="comparison changed"):
+        verify_resume.progress(root, changed)
+    offline.write_bytes(original + b" ")
+    with pytest.raises(ValueError, match="offline plan changed"):
+        verify_resume.progress(root, rebuilt)
+    with pytest.raises(ValueError, match="offline plan changed"):
+        verify_resume.recover(root, rebuilt, 1, 1, end)
+    (root / "admission.json").write_bytes(encode(parse(manifest) | {"offline_sha256": digest(offline.read_bytes())}))
+    with pytest.raises(ValueError, match="admission changed"):
+        verify_resume.progress(root, rebuilt)
 
 
 def test_selection_is_in_probe_order_not_mask_order():

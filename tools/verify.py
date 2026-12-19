@@ -90,7 +90,7 @@ from tools import check, verify_budget, verify_hardware, verify_probe
 from tools.check_devices import Device, device_evidence
 from tools.verify_budget import Budget, Case, Setup
 from tools.verify_files import digest, encode, parse, publish, raw, require
-from tools.verify_resume import Served, Stream
+from tools.verify_resume import Comparison, Served, Stream
 
 _SETUP = Setup("deployed", "empty private scheduler cache per leg", "one warm-up; settle 10 s after each leg")
 _CASES = tuple(Case(name, _SETUP, True, "quick served regression check", True) for name in check.QUICK)
@@ -215,6 +215,70 @@ class Plan:
         require(_assemble(self.inputs) == self, "offline plan changed")
         return verify_probe.observe(self, guard, _commit)
 
+    def comparison(
+        self,
+        eligibility: verify_hardware.Eligibility,
+        *,
+        run_id: str,
+        build_a: str,
+        build_b: str,
+        toolchain: str,
+        image: str,
+        transport: str,
+        build: str,
+        limits: str,
+        floor_gib: float,
+        swap_limit: int,
+    ) -> tuple[Comparison, bytes]:
+        """Return the quick comparison and its private admission manifest for verify_resume.freeze.
+
+        Supply this plan's fresh eligibility, unique run ID, verified build tree, toolchain and image
+        digests, transport and build recipe, policy.json digest, GiB floor and cumulative swap page limit.
+        Rebuild with the same ID on resume. Invalid identities raise ValueError.
+        """
+        require(eligibility.plan_id == self.plan_id, "wrong offline plan")
+        require(bool(re.fullmatch("[0-9a-f]{64}", limits)), "expected policy SHA-256")
+        target = eligibility.target
+        inventory = target.inventory
+        require(verify_hardware.resolve(self, inventory) == target, "different admission target")
+        profile = verify_budget.Profile(
+            inventory.host,
+            tuple(card.physical for card in target.cards),
+            inventory.driver,
+            inventory.runtime,
+            target.mask or "unset",
+            transport,
+            build,
+        )
+        # Free memory varies between reservations. Only the stable target and fixture identities belong here.
+        manifest = encode(
+            dict(version=1, offline_sha256=self.plan_id, target=asdict(target), draft_sha256=eligibility.draft_digest)
+        )
+        inputs = self.inputs
+        comparison = Comparison(
+            run_id=run_id,
+            base=inputs["base"],
+            head=inputs["head"],
+            runner=inputs["runner"],
+            build_a=build_a,
+            build_b=build_b,
+            toolchain=toolchain,
+            dependencies=inputs["dependencies"],
+            image=image,
+            fixtures=digest(manifest),
+            profile=profile,
+            cases=tuple(case for block in self.budget.blocks for case in block.cases),
+            served=(self.served,),
+            argv=tuple(inputs["argv"]),
+            objective="no gain claimed",
+            limits=limits,
+            target=inputs["target"],
+            cap=inputs["cap"],
+            floor_gib=floor_gib,
+            swap_limit=swap_limit,
+        )
+        return comparison, manifest
+
 
 def _runner(tree: Path) -> str:
     require(tree == _ROOT, "invoke tools/verify.py from the selected runner checkout")
@@ -334,12 +398,12 @@ def main(argv: list[str] | None = None) -> None:
         options.out.mkdir(mode=0o700, parents=True)
         # A private run inside the checkout must leave its tracked and untracked status clean.
         publish(options.out / ".gitignore", b"*\n")
-        publish(options.out / "plan.json", plan.serialize())
+        publish(options.out / "offline.json", plan.serialize())
     except RecursionError:
         parser.error("invalid nested JSON input")
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
-    print(f"{options.out / 'plan.json'} SHA-256 {plan.plan_id}")
+    print(f"{options.out / 'offline.json'} SHA-256 {plan.plan_id}")
     print(f"Runner: {plan.inputs['runner']} at {_ROOT}")
     print(
         f"Visible ordinals within ZE_AFFINITY_MASK={plan.selection.mask or '<unset>'}: "
