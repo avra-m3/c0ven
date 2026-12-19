@@ -4,12 +4,24 @@ import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
 from tools.verify_budget import Case, History, Leg, Profile, Setup, plan
-from tools.verify_resume import Boundary, CandidateFailure, Comparison, Served, Stream, complete, freeze, recover
+from tools.verify_resume import (
+    Boundary,
+    CandidateFailure,
+    Comparison,
+    Served,
+    Stream,
+    begin,
+    complete,
+    finish,
+    freeze,
+    progress,
+    recover,
+)
 
 PROFILE = Profile("local", ("first", "second"), "driver", "runtime", "mask", "peer", "recipe")
 SETUP = Setup("deployed", "seed", "warm")
@@ -52,7 +64,7 @@ type Row = dict[str, Any]
 
 def _attempt(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
     directory = root / f"block-2-attempt-{attempt}"
-    directory.mkdir()
+    directory.mkdir(exist_ok=True)
     rows: list[Row] = []
 
     def server(leg: int, arm: str, run: int) -> None:
@@ -139,6 +151,112 @@ def _attempt(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
 
 def _write(path: Path, rows: list[Row]) -> None:
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+ORIGIN = Boundary(True, 0, 0)
+COSTS = History(
+    PROFILE,
+    {"A": 0, "B": 0},
+    {
+        (case.setup, names, arm): Leg(1, 1, 1, 7 if case == SHORT else 0)
+        for case, names in [(LEFT, ("left",)), (SHORT, ("short", "mixed")), (RIGHT, ("right",))]
+        for arm in ("A", "B")
+    },
+)
+
+
+@pytest.mark.parametrize("legs", [0, 1, 2, 3, 4])
+def test_reconcile_interruption_before_fresh_attempt(tmp_path: Path, legs: int):
+    freeze(tmp_path, PLAN)
+    first = begin(tmp_path, PLAN, 2, ORIGIN, COSTS)
+    path, rows = _attempt(tmp_path, first.number)
+    _write(path, rows[: legs * 8])
+    saved = path.read_bytes()
+    with pytest.raises(ValueError, match="unresolved"):
+        begin(tmp_path, PLAN, 2, END, COSTS)
+    pending = progress(tmp_path, PLAN).pending
+    assert pending is not None
+    assert pending == first
+    finish(tmp_path, PLAN, pending, END, "interrupted", reason="operator cancelled")
+    for reset in (Boundary(True, 39, 6), Boundary(True, 40, 5)):
+        with pytest.raises(ValueError, match="reset"):
+            begin(tmp_path, PLAN, 2, reset, COSTS)
+    retry = begin(tmp_path, PLAN, 2, END, COSTS)
+    fresh, rows = _attempt(tmp_path, retry.number)
+    _write(fresh, rows)
+    end = Boundary(True, 80, 10)
+    finish(tmp_path, PLAN, retry, end, "complete")
+    state = progress(tmp_path, PLAN)
+    assert state.completed == frozenset({(SHORT, MIXED)})
+    assert state.last == end
+    assert path.read_bytes() == saved
+    with pytest.raises(ValueError, match="unexpected block"):
+        begin(tmp_path, PLAN, 2, end, COSTS)
+    with pytest.raises(FileExistsError):
+        finish(tmp_path, PLAN, retry, end, "interrupted")
+    fresh.write_text("changed")
+    with pytest.raises(ValueError, match="invalid block evidence"):
+        progress(tmp_path, PLAN)
+
+
+@pytest.mark.parametrize(
+    ("kind", "end", "error"),
+    [
+        ("candidate", END, CandidateFailure),
+        ("guard", Boundary(False, 11, 0), ValueError),
+        ("guard", Boundary(True, 11, 12), ValueError),
+    ],
+)
+def test_early_stop_is_terminal_across_restart(
+    tmp_path: Path, kind: Literal["candidate", "guard"], end: Boundary, error: type[Exception]
+):
+    freeze(tmp_path, PLAN)
+    attempt = begin(tmp_path, PLAN, 2, ORIGIN, COSTS)
+    path, rows = _attempt(tmp_path, attempt.number)
+    _write(path, rows[:16])
+    with pytest.raises(error, match="hard failure"):
+        finish(tmp_path, PLAN, attempt, end, kind, reason="hard failure")
+    assert json.loads((attempt.directory / "outcome.json").read_bytes())["end"]["pages"] == end.pages
+    for block in (2, 3):
+        with pytest.raises(error, match="hard failure"):
+            begin(tmp_path, PLAN, block, NOW, COSTS)
+    with pytest.raises(FileExistsError):
+        finish(tmp_path, PLAN, attempt, NOW, "interrupted")
+
+
+def test_partial_costs_exhaust_budget(tmp_path: Path):
+    freeze(tmp_path, PLAN)
+    first = begin(tmp_path, PLAN, 2, ORIGIN, COSTS)
+    finish(tmp_path, PLAN, first, Boundary(True, 61, 6), "interrupted")
+    with pytest.raises(ValueError, match="deferred"):
+        begin(tmp_path, PLAN, 2, progress(tmp_path, PLAN).last, COSTS)
+
+
+def test_interruption_cannot_clear_guard_breach(tmp_path: Path):
+    freeze(tmp_path, PLAN)
+    attempt = begin(tmp_path, PLAN, 2, END, COSTS)
+    with pytest.raises(ValueError, match="cumulative swap"):
+        finish(tmp_path, PLAN, attempt, Boundary(True, 50, 11), "interrupted")
+    with pytest.raises(ValueError, match="cumulative swap"):
+        begin(tmp_path, PLAN, 2, NOW, COSTS)
+    outcome = attempt.directory / "outcome.json"
+    row = json.loads(outcome.read_bytes())
+    row["end"]["pages"] = 6
+    outcome.write_text(json.dumps(row))
+    with pytest.raises(ValueError, match="invalid outcome"):
+        progress(tmp_path, PLAN)
+
+
+@pytest.mark.parametrize("end", [Boundary(True, 60, 10), Boundary(True, 80, 9)])
+def test_previous_spend_cannot_cover_new_evidence(tmp_path: Path, end: Boundary):
+    freeze(tmp_path, PLAN)
+    attempt = begin(tmp_path, PLAN, 2, END, COSTS)
+    path, rows = _attempt(tmp_path, attempt.number)
+    _write(path, rows)
+    with pytest.raises(ValueError, match="inconsistent"):
+        finish(tmp_path, PLAN, attempt, end, "complete")
+    with pytest.raises(ValueError, match="missing completion receipt"):
+        begin(tmp_path, PLAN, 2, end, COSTS)
 
 
 @pytest.fixture
