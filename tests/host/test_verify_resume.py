@@ -192,7 +192,8 @@ def test_run_block(tmp_path: Path, stop: str):
         assert not (first.directory / "events.jsonl").exists()
 
 
-def _attempt(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
+def attempt_rows(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
+    """Write synthetic server logs and return the event path and editable ABBA rows for block two."""
     directory = root / f"block-2-attempt-{attempt}"
     directory.mkdir(exist_ok=True)
     rows: list[Row] = []
@@ -299,7 +300,7 @@ COSTS = History(
 def test_reconcile_interruption_before_fresh_attempt(tmp_path: Path, legs: int):
     freeze(tmp_path, PLAN)
     first = begin(tmp_path, PLAN, 2, ORIGIN, COSTS)
-    path, rows = _attempt(tmp_path, first.number)
+    path, rows = attempt_rows(tmp_path, first.number)
     _write(path, rows[: legs * 8])
     saved = path.read_bytes()
     with pytest.raises(ValueError, match="unresolved"):
@@ -312,7 +313,7 @@ def test_reconcile_interruption_before_fresh_attempt(tmp_path: Path, legs: int):
         with pytest.raises(ValueError, match="reset"):
             begin(tmp_path, PLAN, 2, reset, COSTS)
     retry = begin(tmp_path, PLAN, 2, END, COSTS)
-    fresh, rows = _attempt(tmp_path, retry.number)
+    fresh, rows = attempt_rows(tmp_path, retry.number)
     _write(fresh, rows)
     end = Boundary(True, 80, 10)
     finish(tmp_path, PLAN, retry, end, "complete")
@@ -342,7 +343,7 @@ def test_early_stop_is_terminal_across_restart(
 ):
     freeze(tmp_path, PLAN)
     attempt = begin(tmp_path, PLAN, 2, ORIGIN, COSTS)
-    path, rows = _attempt(tmp_path, attempt.number)
+    path, rows = attempt_rows(tmp_path, attempt.number)
     _write(path, rows[:16])
     with pytest.raises(error, match="hard failure"):
         finish(tmp_path, PLAN, attempt, end, kind, reason="hard failure")
@@ -381,7 +382,7 @@ def test_interruption_cannot_clear_guard_breach(tmp_path: Path):
 def test_previous_spend_cannot_cover_new_evidence(tmp_path: Path, end: Boundary):
     freeze(tmp_path, PLAN)
     attempt = begin(tmp_path, PLAN, 2, END, COSTS)
-    path, rows = _attempt(tmp_path, attempt.number)
+    path, rows = attempt_rows(tmp_path, attempt.number)
     _write(path, rows)
     with pytest.raises(ValueError, match="inconsistent"):
         finish(tmp_path, PLAN, attempt, end, "complete")
@@ -392,7 +393,7 @@ def test_previous_spend_cannot_cover_new_evidence(tmp_path: Path, end: Boundary)
 def _crash_at_link(root: Path, monkeypatch: pytest.MonkeyPatch, name: str, *, failure: bool = False) -> Path:
     freeze(root, PLAN)
     attempt = begin(root, PLAN, 2, ORIGIN, COSTS)
-    events, rows = _attempt(root, attempt.number)
+    events, rows = attempt_rows(root, attempt.number)
     if failure:
         request = rows[2]["payload"]
         sent = request["finish_ns"] - 400_000_000
@@ -485,7 +486,7 @@ def test_missing_sealed_receipt_is_not_recreated(tmp_path: Path, monkeypatch: py
 @pytest.fixture
 def evidence(tmp_path: Path):
     freeze(tmp_path, PLAN)
-    path, rows = _attempt(tmp_path)
+    path, rows = attempt_rows(tmp_path)
     _write(path, rows)
     return path, rows
 
@@ -534,7 +535,7 @@ def test_restart_whole_interrupted_block(tmp_path: Path, evidence: tuple[Path, l
     with pytest.raises(ValueError, match=r"incomplete|empty"):
         complete(tmp_path, PLAN, 2, 17, END)
     assert not (path.parent / "receipt.json").exists()
-    retry, fresh = _attempt(tmp_path, 18)
+    retry, fresh = attempt_rows(tmp_path, 18)
     _write(retry, fresh)
     complete(tmp_path, PLAN, 2, 18, NOW)
     assert recover(tmp_path, PLAN, 2, 17, NOW) == ()
@@ -560,7 +561,7 @@ def test_hard_failure_in_server_log_invalidates_clean_events(tmp_path: Path, evi
 
 def test_mixed_full_legs_do_not_make_a_pair(tmp_path: Path, evidence: tuple[Path, list[Row]]):
     path, rows = evidence
-    _, fresh = _attempt(tmp_path, 18)
+    _, fresh = attempt_rows(tmp_path, 18)
     _write(path, rows[:16] + fresh[16:])
     with pytest.raises(ValueError, match="foreign event"):
         complete(tmp_path, PLAN, 2, 17, END)
@@ -633,7 +634,7 @@ def test_exact_topology_at_each_boundary(
 def test_single_device_is_not_a_boolean(tmp_path: Path, cards: str | int):
     single = replace(PLAN, profile=replace(PROFILE, devices=("second",)))
     freeze(tmp_path, single)
-    path, rows = _attempt(tmp_path)
+    path, rows = attempt_rows(tmp_path)
     for row in rows:
         row["plan_id"] = single.plan_id
         payload = row["payload"]

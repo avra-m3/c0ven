@@ -446,6 +446,22 @@ def progress(root: Path, plan: Comparison) -> Progress:
     A pending attempt needs trusted final accounting and an explicit outcome, even after a crash.
     CandidateFailure or ValueError stops the run on hard failure, drift or invalid state. I/O errors propagate.
     """
+    return _replay(root, plan, None)
+
+
+def completed_attempts(root: Path, plan: Comparison) -> tuple[Attempt, ...]:
+    """Read sealed ABBA attempts in execution order under exclusive access to a frozen run.
+
+    Revalidate as in progress without finishing publication. An unresolved attempt or
+    unsealed completion raises ValueError. Interrupted attempts contribute no observations.
+    """
+    attempts: list[Attempt] = []
+    state = _replay(root, plan, attempts)
+    _require(state.pending is None, "unresolved attempt")
+    return tuple(attempts)
+
+
+def _replay(root: Path, plan: Comparison, offline: list[Attempt] | None) -> Progress:
     _require(_raw(root / "plan.json") == _plan(plan), "comparison changed")
     directories: list[tuple[int, int, Path]] = []
     for path in root.iterdir():
@@ -488,6 +504,9 @@ def progress(root: Path, plan: Comparison) -> Progress:
             raise ValueError("invalid attempt state") from exc
         _outcome(kind, reason, last, attempt, plan)
         if kind == "complete":
+            if offline is not None:
+                _require(bool(pin) and published, "unsealed completion")
+                offline.append(attempt)
             if pin and not published:
                 _require(index == len(directories), "unfinished earlier publication")
                 data, failures = _receipt(path, plan, block, number, last, start=start, sync=True)

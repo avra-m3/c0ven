@@ -37,12 +37,14 @@ class Round:
     """One complete block, identified by its unique receipt. Host errors affect every request.
 
     Keep diagnostics outside this history. A trace supplied as timing invalidates the group.
+    Profile binds a receipt to the observed timing identity.
     """
 
     receipt: str
     readings: Mapping[str, Observation]
     host_errors: tuple[str, ...] = ()
     traced: bool = False
+    profile: str | None = None
 
 
 @dataclass(frozen=True)
@@ -207,6 +209,8 @@ def review(
     evidence: dict[str, Evidence] = {}
     counts: dict[str, int] = {}
     for name, group in groups.items():
+        if any(row.profile is not None and row.profile != profile for row in group.history):
+            raise ValueError("different observation profile")
         if not name.strip() or any(row.readings.keys() - group.requests.keys() for row in group.history):
             raise ValueError("empty group name or undeclared reading")
         counts[name] = _check(group)
