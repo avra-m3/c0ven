@@ -53,6 +53,7 @@ class Residency {
             std::span<const SplitTensor> split = {});
 
   std::vector<ResidentExpert> experts;  // [plan row][expert ID], independent of cache slot
+  std::vector<ResidentExpert> draft_experts;  // optional, GPU slot == expert ID at every depth
   std::map<std::string, uint8_t *> trunk, trunk1;
   DiskBacking &backing() { return backing_; }
   DirectReader &reader() { return reader_; }

@@ -28,8 +28,8 @@ struct Weights {
 };
 
 bool matches(const SafetensorsSource &source);
-Weights load_weights(const SafetensorsSource &source);
-Weights load_weights(const std::string &path);
+Weights load_weights(const SafetensorsSource &source, bool draft = false);
+Weights load_weights(const std::string &path, bool draft = false);
 
 }  // namespace nemochonk
 }  // namespace engine

@@ -25,6 +25,66 @@ This spike reads the original preview safetensors at revision
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
 
+## Sequential draft weights
+
+`read_table(..., draft=True)` and native `load_weights(path, true)` include
+one block for all three prediction depths. Serving still opens the text table.
+The [inventory](docs/model/nemochonk_inventory.md) has 2,081 `mtp_` tensors
+with 1,878,470,656 payload bytes. Seven projections use the same file-order
+MXFP8 round trip as the target. The indexer query stays BF16. The eight F32
+scale arrays occupy no device storage.
+
+The [Mistral input projection](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/mtp.py#L95-L119)
+takes embedding columns first, hidden columns second. Each card gets one
+half of `mtp_linear`, eight Q heads and the matching O columns. Shared and
+routed FFNs split at channel 2,048. Norms, router, latent projections,
+index projections and the one KV head are replicated. Embedding and output
+belong to the target. All 512 draft experts use their IDs as GPU slots.
+
+The [split check](tools/check_nemochonk_draft.py) reads both cards back
+against an [independent reference](tools/nemochonk_draft_reference.py).
+It reads raw shard headers, casts through `ml_dtypes.float8_e4m3fn` and
+keeps the original packed planes. All 25 non-expert tensors and 2,048
+expert planes match byte for byte, including both copies of each replica.
+At 25,669,140,480 B per B60, one slot and context 8,704, the plan places
+9,936 target experts on the cards and 4,400 in RAM. The ordinary text
+plan fits 10,562 on the cards. The difference of 626 includes the buffer
+estimates below.
+
+| Loaded weights | Bytes per card |
+|---|---:|
+| Target trunk, including 76,098 B of alignment | 5,203,248,384 |
+| Target experts | 16,604,725,248 |
+| Draft trunk | 88,944,640 |
+| Draft experts | 855,638,016 |
+| Planner and both device counters | 22,752,556,288 |
+
+The load test allocates no inference buffers. The draft plan charges
+14,204,928 B of GDP per slot per card, half the state. Host checkpoints
+keep both halves and a four-byte position. Each of the 2,176 physical
+pages holds four cells. Per cell and layer, both cards keep 1,024 B of
+BF16 KV each and split the 256 B index key by page parity. The eight
+target layers take 80,216,064 B per card. One prospective draft pool
+takes 10,027,008 B. The text-only plan retains its full GDP and index
+reserves for placement compatibility.
+
+The working *estimate* of 2,794,143,488 B per card includes the usual
+1 GiB reserve, the target working estimate and eight logit and attention
+partial rows. Actual text logits and host candidates have only one writer
+at one slot. Verification needs up to `STEP_MAX_ROWS` even then. The
+estimate adds eight GDP snapshots (113,639,424 B), one BF16 hidden row
+per slot plus two per verification row (104,448 B), and FP32 projection
+partials and scores (475,136 B). It assumes sequential reuse of target
+mixer and MoE scratch. Target prompt staging adds 16,711,680 B separately.
+The draft bank needs no miss staging.
+
+`checks-8a/` holds the commands, raw output and checksums. The no-draft
+short live control reproduces the previous placement file, tokens, logits
+and greedy choices exactly. With `ENGINE_UNLOCKED_ARENA=1` and a 5 GiB
+floor the loader and control map 14 and 13 GiB respectively, all locked
+1 GiB HugeTLB pages. Swap pages in/out are 239/0 and 314/0. Loki records
+no Qwen wake, copy-engine reset or binding error.
+
 ## Batched split decode
 
 `decode` in `core/api/engine_api.cpp` already passes one `StepIn` per

@@ -107,7 +107,7 @@ def recognize(model: Path) -> bool:
     return True
 
 
-def _classify(params: dict[str, Any], headers: tuple[Tensor, ...]) -> tuple[FileTensor, ...]:
+def _classify(params: dict[str, Any], headers: tuple[Tensor, ...], draft: bool = False) -> tuple[FileTensor, ...]:
     remaining = {t.name: t for t in headers}
     classified: dict[str, FileTensor] = {}
     dim = params["dim"]
@@ -118,13 +118,15 @@ def _classify(params: dict[str, Any], headers: tuple[Tensor, ...]) -> tuple[File
         parts = name.split(".")
         layer = int(parts[1]) if parts[0] == "layers" else -1
         role = "text." + (kind or parts[2 if layer >= 0 else 0])
+        if name.startswith("mtp_"):
+            role = "mtp." + (kind or "other")
         t = remaining.pop(name, None)
         if t is None:
             raise ValueError(f"missing Nano tensor: {name}")
         if t.dtype != dtype or t.shape != shape:
             raise ValueError(f"{name}: expected {dtype} {shape}, got {t.dtype} {t.shape}")
         # The loader consumes projection scales in scratch; the BF16 indexer needs no scale.
-        loaded = role != "text.fp8.qscale_weight"
+        loaded = kind != "fp8.qscale_weight"
         classified[name] = FileTensor(name, dtype, t.shape, t.shard, t.offset, t.nbytes, role, layer, loaded)
 
     def pair(base: str, rows: int, cols: int, *, packed: bool = False) -> None:
@@ -209,10 +211,32 @@ def _classify(params: dict[str, Any], headers: tuple[Tensor, ...]) -> tuple[File
             pair(f"{base}.ffn.ffn.w1", params["hidden_dim"], dim)
             pair(f"{base}.ffn.ffn.w2", dim, params["hidden_dim"])
 
+    if draft:
+        _check(
+            params,
+            {
+                "mtp": {
+                    "n_layers": 1,
+                    "depth": 3,
+                    "target_activation_layers": "-1",
+                    "norm_strategy": "megatron",
+                    "is_moe": True,
+                    "shortcut_moe": True,
+                    "nope": "nope",
+                    "dsa": {"n_heads": 4, "head_dim": 128, "topk": 2048},
+                }
+            },
+        )
+        pair("mtp_linear", dim, 2 * dim)
+        for norm in ("mtp_norm_e", "mtp_norm_h", "mtp_norm", "mtp_layers.0.attention_norm", "mtp_layers.0.ffn_norm"):
+            add(f"{norm}.weight", dim)
+        attention("mtp_layers.0.attention")
+        experts("mtp_layers.0")
+
     for name, t in remaining.items():
         if name.startswith(("vision_", "patch_merger.", "pre_mm_projector_norm.")):
             role = "vision"
-        elif name.startswith("mtp_"):
+        elif not draft and name.startswith("mtp_"):
             base, _, field = name.rpartition(".")
             if t.dtype == "U8":
                 role = f"mtp.mxfp4.{field}"
@@ -226,7 +250,8 @@ def _classify(params: dict[str, Any], headers: tuple[Tensor, ...]) -> tuple[File
     return tuple(classified[t.name] for t in headers)
 
 
-def read_table(model: Path) -> TensorTable:
-    """Read a directory, index or shard. Raise ValueError for invalid or incomplete text weights, OSError on I/O."""
+def read_table(model: Path, *, draft: bool = False) -> TensorTable:
+    """Read a directory, index or shard. With draft, validate and include the shared-depth MTP block.
+    Raise ValueError for invalid or incomplete requested weights, OSError on I/O."""
     index, params = _checkpoint(model)
-    return TensorTable(index.shard_paths, _classify(params, read_headers(index)), params)
+    return TensorTable(index.shard_paths, _classify(params, read_headers(index), draft), params)

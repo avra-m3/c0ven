@@ -81,8 +81,7 @@ static std::string expert_name(uint32_t layer, uint32_t id) {
   return "layers." + std::to_string(layer) + ".experts." + std::to_string(id);
 }
 
-std::array<DiskSpan, 4> expert_spans(const Weights &w, uint32_t layer, uint32_t id) {
-  const auto base = expert_name(layer, id);
+static std::array<DiskSpan, 4> expert_spans(const Weights &w, const std::string &base) {
   auto matrix = [&](const std::string &name, uint64_t rows, uint64_t cols) -> const Weight & {
     const auto it = w.tensors.find(name);
     if (it == w.tensors.end()) throw std::runtime_error(name + ": missing expert weight");
@@ -96,6 +95,10 @@ std::array<DiskSpan, 4> expert_spans(const Weights &w, uint32_t layer, uint32_t 
   const auto &w1 = matrix(base + ".w1.weight", 4096, 768);
   const auto &w2 = matrix(base + ".w2.weight", 768, 4096);
   return {w1.data, *w1.scale, w2.data, *w2.scale};
+}
+
+std::array<DiskSpan, 4> expert_spans(const Weights &w, uint32_t layer, uint32_t id) {
+  return expert_spans(w, expert_name(layer, id));
 }
 
 namespace {
@@ -126,9 +129,8 @@ Layout layout(const Descriptors &descriptors, const std::string &name, uint64_t 
 
 using ExpertLayout = std::array<uint64_t, 4>;
 
-ExpertLayout expert_layout(const Descriptors &descriptors, const Weights &w, const ResidentExpert &e) {
+ExpertLayout expert_layout(const Descriptors &descriptors, const Weights &w, const std::string &base) {
   ExpertLayout strides{};
-  const auto base = expert_name(e.layer, e.id);
   for (size_t i : {0, 2}) {
     const auto name = base + (i ? ".w2.weight" : ".w1.weight");
     const auto rows = w.tensors.at(name).shape.front();
@@ -241,7 +243,7 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
       const auto tier = slot < p.gpu ? Tier::gpu : slot < p.gpu + p.host ? Tier::host : Tier::disk;
       experts.push_back({p.layer, id, tier, nullptr, expert_spans(w, p.layer, id)});
       if (cards == 2) {
-        const auto layout = expert_layout(descriptors, w, experts.back());
+        const auto layout = expert_layout(descriptors, w, expert_name(p.layer, id));
         if (experts.size() == 1) strides = layout;
         if (strides != layout) throw std::invalid_argument("inconsistent Nano expert layouts");
       }
@@ -249,6 +251,17 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
     }
   }
 
+  if (w.tensors.contains("mtp_linear.weight")) {
+    if (cards != 2) throw std::invalid_argument("Nano MTP needs two cards");
+    draft_experts.reserve(per_layer);
+    for (uint32_t id = 0; id < per_layer; ++id) {
+      const auto base = "mtp_" + expert_name(0, id);
+      if (expert_layout(descriptors, w, base) != strides)
+        throw std::invalid_argument(base + ": inconsistent Nano draft split");
+      draft_experts.push_back({0, id, Tier::gpu, nullptr, expert_spans(w, base), id});
+    }
+  }
+  const auto count = experts.size() + draft_experts.size();
   uint64_t payload = 0;
   std::map<std::string, Layout> parts;
   for (const auto &[name, t] : w.tensors) {
@@ -270,9 +283,9 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
     payload += part.bytes;
     parts.emplace(name, part);
   }
-  if (parts.empty() || parts.size() + experts.size() * 2 != w.tensors.size())
+  if (parts.empty() || parts.size() + count * 2 != w.tensors.size())
     throw std::runtime_error("incomplete Nano weight coverage");
-  if (cards == 2 && descriptors.size() != parts.size() + experts.size() * 4)
+  if (cards == 2 && descriptors.size() != parts.size() + count * 4)
     throw std::invalid_argument("unexpected Nano split tensor");
 
   auto allocate = [&](uint32_t card, uint64_t bytes) {
@@ -317,10 +330,7 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
   scratch.reset();
 
   uint64_t gpu = 0, host = 0, disk = 0;
-  size_t first = 0;
-  for (const auto &p : plan) {
-    auto layer = std::span(experts).subspan(first, per_layer);
-    first += per_layer;
+  auto load_layer = [&](std::span<ResidentExpert> layer, const LayerPlan &p) {
     const auto card_bytes = packed / cards;
     auto *cache = p.gpu ? allocate(0, p.gpu * card_bytes) : nullptr;
     auto *cache1 = p.gpu && cards == 2 ? allocate(1, p.gpu * card_bytes) : nullptr;
@@ -350,11 +360,17 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
     // Batched copies need contiguous cache slots. Routing indexes the finished layer by ID.
     if (!p.order.empty())
       std::sort(layer.begin(), layer.end(), [](const auto &a, const auto &b) { return a.id < b.id; });
+  };
+  if (!draft_experts.empty()) load_layer(draft_experts, {0, per_layer, 0, 0});
+  size_t first = 0;
+  for (const auto &p : plan) {
+    load_layer(std::span(experts).subspan(first, per_layer), p);
+    first += per_layer;
   }
   stage.reset();
   uint64_t used = 0;
   for (const auto &piece : arena_.pieces()) used += piece.used;
-  if (used != host || gpu * cards + host + disk != experts.size() * packed)
+  if (used != host || gpu * cards + host + disk != count * packed)
     throw std::runtime_error("Nano expert residency byte mismatch");
   arena_.settle();
   for (uint32_t card = 0; card < cards; ++card) {

@@ -64,6 +64,21 @@ int main() {
   EXPECT(counts[QT_BF16] == 1028 && bytes[QT_BF16] == 9996222910, "wrong BF16 inventory");
   EXPECT(counts[QT_F32] == 28 && bytes[QT_F32] == 57344, "wrong router inventory");
   check_expert(weights, dir);
+  const auto draft = engine::nemochonk::load_weights(path, true);
+  uint64_t physical = 0, payload = 0;
+  for (const auto &[name, w] : draft.tensors) {
+    if (!name.starts_with("mtp_")) continue;
+    ++physical;
+    payload += w.data.bytes;
+    for (const auto &s : {w.scale, w.qscale}) {
+      if (!s) continue;
+      ++physical;
+      payload += s->bytes;
+    }
+  }
+  // The indexer scale is checked on input and discarded.
+  EXPECT(physical + 1 == 2081 && payload + 512 * 96 * 4 == 1878470656, "wrong draft inventory");
+  EXPECT(draft.tensors.size() == weights.tensors.size() + 1049, "unexpected draft weight count");
   for (const auto &input : {(dir / "consolidated.safetensors.index.json").string(), weights.paths.back()}) {
     try {
       engine::open_model(input, {});

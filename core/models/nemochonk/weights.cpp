@@ -43,11 +43,11 @@ bool matches(const SafetensorsSource &source) {
       {"converted", {{"PackMxfp4RoutedExperts", true}}}});
 }
 
-Weights load_weights(const std::string &path) {
-  return load_weights(SafetensorsSource(path));
+Weights load_weights(const std::string &path, bool draft) {
+  return load_weights(SafetensorsSource(path), draft);
 }
 
-Weights load_weights(const SafetensorsSource &source) {
+Weights load_weights(const SafetensorsSource &source, bool draft) {
   if (!matches(source)) throw std::runtime_error("params.json: expected NemoChonk Nano MXFP4");
   auto files = source.read();
   Weights result{std::move(files.paths)};
@@ -75,6 +75,36 @@ Weights load_weights(const SafetensorsSource &source) {
   auto projection = [&](const std::string &base, uint64_t rows, uint64_t cols) {
     auto &w = add(base + ".weight", {rows, cols});
     w.qscale = span(base + ".qscale_weight", "F32", {rows, cols / 32});
+  };
+  auto attention = [&](const std::string &a) {
+    for (const auto *suffix : {"bias", "weight"}) {
+      add(a + "indexer.k_norm." + suffix, {128});
+      add(a + "indexer.q_input_norm." + suffix, {3072});
+    }
+    add(a + "indexer.weights_proj.weight", {4, 3072});
+    add(a + "indexer.wk.weight", {128, 3072});
+    add(a + "indexer.wq_b.weight", {512, 3072});
+    // The indexer uses the original BF16 values. Validate the unused draft scale too.
+    if (a.starts_with("mtp_")) span(a + "indexer.wq_b.qscale_weight", "F32", {512, 96});
+    projection(a + "wk", 256, 3072);
+    projection(a + "wo", 3072, 4096);
+    projection(a + "wq", 4096, 3072);
+    projection(a + "wv", 256, 3072);
+  };
+  auto experts = [&](const std::string &layer) {
+    add(layer + "gate.weight", {512, 3072});
+    add(layer + "router_biases", {512}, QT_F32);
+    add(layer + "routed_expert_down_proj.weight", {768, 3072});
+    add(layer + "routed_expert_norm.weight", {768});
+    add(layer + "routed_expert_up_proj.weight", {3072, 768});
+    projection(layer + "shared_experts.w1", 4096, 3072);
+    projection(layer + "shared_experts.w2", 3072, 4096);
+    add(layer + "shortcut_moe_pre_norm.weight", {3072});
+    for (int expert = 0; expert < 512; ++expert) {
+      const auto base = layer + "experts." + std::to_string(expert);
+      add(base + ".w1.weight", {4096, 768}, QT_MXFP4);
+      add(base + ".w2.weight", {768, 4096}, QT_MXFP4);
+    }
   };
   add("norm.weight", {3072});
   add("output.weight", {262144, 3072});
@@ -105,39 +135,34 @@ Weights load_weights(const SafetensorsSource &source) {
       add(a + "wq.weight", {3072, 3072});
       add(a + "wv.weight", {4608, 3072});
     } else if (tag == '*') {
-      for (const auto *suffix : {"bias", "weight"}) {
-        add(a + "indexer.k_norm." + suffix, {128});
-        add(a + "indexer.q_input_norm." + suffix, {3072});
-      }
-      add(a + "indexer.weights_proj.weight", {4, 3072});
-      add(a + "indexer.wk.weight", {128, 3072});
-      add(a + "indexer.wq_b.weight", {512, 3072});
-      projection(a + "wk", 256, 3072);
-      projection(a + "wo", 3072, 4096);
-      projection(a + "wq", 4096, 3072);
-      projection(a + "wv", 256, 3072);
+      attention(a);
     } else if (tag == '-') {
       projection(layer + "ffn.ffn.w1", 12288, 3072);
       projection(layer + "ffn.ffn.w2", 3072, 12288);
     } else {
-      add(layer + "gate.weight", {512, 3072});
-      add(layer + "router_biases", {512}, QT_F32);
-      add(layer + "routed_expert_down_proj.weight", {768, 3072});
-      add(layer + "routed_expert_norm.weight", {768});
-      add(layer + "routed_expert_up_proj.weight", {3072, 768});
-      projection(layer + "shared_experts.w1", 4096, 3072);
-      projection(layer + "shared_experts.w2", 3072, 4096);
-      add(layer + "shortcut_moe_pre_norm.weight", {3072});
+      experts(layer);
       add(layer + "shortcut_moe_reader.read_logit", {3});
-      for (int expert = 0; expert < 512; ++expert) {
-        const auto base = layer + "experts." + std::to_string(expert);
-        add(base + ".w1.weight", {4096, 768}, QT_MXFP4);
-        add(base + ".w2.weight", {768, 4096}, QT_MXFP4);
-      }
     }
   }
+  if (draft) {
+    if (!includes(source.params, {{"mtp", {
+            {"n_layers", 1}, {"depth", 3}, {"target_activation_layers", "-1"}, {"norm_strategy", "megatron"},
+            {"is_moe", true}, {"shortcut_moe", true}, {"nope", "nope"},
+            {"dsa", {{"n_heads", 4}, {"head_dim", 128}, {"topk", 2048}}}}}}))
+      throw std::runtime_error("params.json: expected Nano sequential MTP");
+    projection("mtp_linear", 3072, 6144);
+    for (const auto *norm : {"mtp_norm_e", "mtp_norm_h", "mtp_norm", "mtp_layers.0.attention_norm",
+                             "mtp_layers.0.ffn_norm"})
+      add(std::string(norm) + ".weight", {3072});
+    attention("mtp_layers.0.attention.");
+    experts("mtp_layers.0.");
+  }
   for (const auto &[name, t] : files.tensors) {
-    if (!name.starts_with("mtp_") && !name.starts_with("vision_") && !name.starts_with("patch_merger.") &&
+    if (name.starts_with("mtp_")) {
+      if (draft) throw std::runtime_error(name + ": unexpected Nano draft tensor");
+      continue;
+    }
+    if (!name.starts_with("vision_") && !name.starts_with("patch_merger.") &&
         !name.starts_with("pre_mm_projector_norm.") && !name.ends_with(".attention.indexer.wq_b.qscale_weight"))
       throw std::runtime_error(name + ": unexpected Nano tensor");
   }
