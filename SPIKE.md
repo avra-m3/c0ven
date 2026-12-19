@@ -25,13 +25,30 @@ This spike reads the original preview safetensors at revision
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
 
+## Native draft serving
+
+On two B60s, `python -m frontend --model PATH --draft-max 1` enables
+the preview's embedded MTP block. Use `2` or `3` for deeper proposals.
+The default and `--no-draft` open only the text table. The
+[planner](engine/models/nemochonk/setup.py) includes the [draft weights](#sequential-draft-weights)
+and [history buffers](#draft-history-and-catch-up) before assigning
+target experts. All three depths use the same placement.
+
+The [shared engine](core/api/engine_api.cpp) samples proposals and
+target rows with the request's penalties and position-based random
+numbers. The confidence cutoff remains 0.5. `--draft-max` caps the
+native layer. A lone writer can also use the shared token lookup.
+`layer_drafts` and `layer_accepted` exclude `lookup_drafts` and
+`lookup_accepted`. `ENGINE_AUDIT_PICKS=1` logs `VERIFY` with the slot,
+pending input position, proposal source and IDs, then `target` and
+the sampled IDs through the correction or bonus.
+
 ## Draft history and catch-up
 
 The two-card `open_verifier` captures `d.norm` for every target row
 before the next forward reuses scratch. It pairs row i with input token
 i + 1. The [Mistral proposer](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py#L330-L438)
 uses the last row to start a [three-step prediction](#three-draft-predictions).
-Serving still disables drafting.
 
 `prompt_runs` publishes all known pairs, including the pair across a
 chunk boundary. Each slot defers its last normalized row until the next
@@ -52,9 +69,10 @@ A checkpoint holds GDP, the deferred BF16 row (6,144 B) and the target
 position. Pages retain the preceding pairs. Reset requires a fresh
 mapping. A fork must copy the last prefix page even at a page boundary:
 the next token determines its last draft cell. Earlier full pages may
-stay shared. The offline caller owns page allocation and copies. The
-serving scheduler does not yet supply this copy or report unmaps to
-the verifier.
+stay shared. [Sequence state](engine/seqstate/manager.py) reserves the
+copy in its page class and queues an unmap on release. A draft pass
+checks its shifted write against the mapping before verification
+clips the target window to the pages and remaining token budget.
 
 `checks-8d1/winhistory/samples.log` compares a mixed prompt chunk and
 two windows of native proposals with forced acceptance counts (0, 3)
@@ -85,8 +103,7 @@ error.
 ## Target verification with forced proposals
 
 `open_verifier` uses the [two-card draft placement](#sequential-draft-weights)
-offline. It takes tokens from the caller. Serving still opens the text
-table and reports drafting disabled.
+offline. It takes tokens from the caller.
 
 `Nano::step` verifies one `StepPlan` in one [split decode](#batched-split-decode)
 chain. A slot has one consecutive run. The first input is the pending
@@ -144,7 +161,7 @@ The offline draft uses the [prompt tiles](kernels/quant/moe_mxfp4.cl#L102-L139)
 for every routed W1 and W2, even with a single row. They unpack MXFP4
 in registers, read FP16 activations and accumulate in FP32. The
 [dispatch](core/models/nemochonk/moe.cpp#L295-L296) leaves target decode
-on A8. Serving still disables drafting.
+on A8.
 
 For the [five prompts](#a8-decode-control), 415 same-input checks pass
 directly and 20 by the [FP64 rule](#precision-choices). All 15 greedy
@@ -399,7 +416,7 @@ control. Loki shows no Qwen wake, copy-engine reset or binding error.
 ## Sequential draft weights
 
 `read_table(..., draft=True)` and native `load_weights(path, true)` include
-one block for all three prediction depths. Serving still opens the text table.
+one block for all three prediction depths.
 The [inventory](docs/model/nemochonk_inventory.md) has 2,081 `mtp_` tensors
 with 1,878,470,656 payload bytes. Seven projections use the same file-order
 MXFP8 round trip as the target. The indexer query stays BF16. The eight F32

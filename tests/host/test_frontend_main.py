@@ -40,9 +40,16 @@ def test_nano_cli(tmp_path: Path):
         assert argv[argv.index("--model") + 1] == str(path)
         assert argv[argv.index("--arch") + 1] == "nemochonk"
         assert argv[argv.index("--context") + 1] == "131072"
+        assert "--draft-max" not in argv
     base = ["--model", str(tmp_path)]
+    for depth in ("1", "2", "3"):
+        argv = engine_argv(parse_args([*base, "--draft-max", depth]), "nemochonk")
+        assert argv[argv.index("--draft-max") + 1] == depth
+    assert "--no-draft" in engine_argv(parse_args([*base, "--no-draft"]), "nemochonk")
+    with pytest.raises(SystemExit):
+        parse_args([*base, "--no-draft", "--draft-max", "1"])
     assert parse_args([*base, "--context", "4096", "--sleep-mode", "exit"]).context == 4096
-    for option, value in (("--context", "131073"), ("--sleep-mode", "keep")):
+    for option, value in (("--context", "131073"), ("--sleep-mode", "keep"), ("--draft-max", "4")):
         with pytest.raises(SystemExit) as exc:
             parse_args([*base, option, value])
         assert exc.value.code == 2

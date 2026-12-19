@@ -61,8 +61,14 @@ class Admission:
 
 class SeqState:
     def __init__(
-        self, slots: int, pages: int, checkpoints: int, max_kept: int = 2, classes: int = 1,
-        *, private_prefix_tail: bool = False,
+        self,
+        slots: int,
+        pages: int,
+        checkpoints: int,
+        max_kept: int = 2,
+        classes: int = 1,
+        *,
+        private_prefix_tail: bool = False,
     ) -> None:
         self.private_prefix_tail = private_prefix_tail
         self.pool = PagePool(pages, classes)
