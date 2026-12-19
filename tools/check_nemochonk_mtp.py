@@ -15,10 +15,10 @@ from tools.nemochonk_reference import _memory, _swap
 _Trace = dict[str, torch.Tensor]
 
 
-def _capture(path: Path, n: int) -> _Trace:
+def _capture(path: Path, n: int) -> list[_Trace]:
     parts = []
     with (path / "residuals.bin").open("rb") as f:
-        for rows, end in ((n - 1, n - 1), (1, n)):
+        for rows, end in ((n - 1, n - 1), (1, n), (1, n + 1), (1, n + 2)):
             data = {}
 
             def read(
@@ -41,7 +41,9 @@ def _capture(path: Path, n: int) -> _Trace:
             read("cells", 2048, torch.int32)
             if end > 2048:
                 read("scores", end, torch.float)
-                data["scores"] = torch.nn.functional.pad(data["scores"], (0, n - end))
+                data["scores"] = torch.nn.functional.pad(data["scores"], (0, max(0, n - end)))
+            elif n > 2048:
+                data["scores"] = torch.zeros(rows, n)
             for name in ("attention", "post", "shortcut", "shared_input"):
                 read(name)
             read("gate", 512, torch.float)
@@ -53,26 +55,33 @@ def _capture(path: Path, n: int) -> _Trace:
                 read(name)
             parts.append(data)
         assert not f.read(1)
-    got = {name: torch.cat([part[name] for part in parts]) for name in parts[0]}
-    got["logits"] = torch.from_numpy(np.fromfile(path / "logits.bin", "<f4")).reshape(1, 262144)
-    for key, value in got.items():
-        assert value.isfinite().all(), key
-    return got
+    chain = [{name: torch.cat([part[name] for part in parts[:2]]) for name in parts[0]}, *parts[2:]]
+    logits = torch.from_numpy(np.fromfile(path / "logits.bin", "<f4")).reshape(3, 262144)
+    for i, got in enumerate(chain):
+        got["logits"] = logits[i : i + 1]
+        for key, value in got.items():
+            assert value.isfinite().all(), key
+        if i:
+            assert torch.equal(got["target"], chain[i - 1]["normalized"][-1:])
+    return chain
 
 
 def _decisions(got: _Trace, eager: _Trace, double: _Trace) -> int:
     n = len(got["ids"])
-    visible = torch.zeros(n, n, dtype=torch.bool)
+    visible = torch.zeros_like(eager["visible"])
+    start = visible.size(1) - n
     for i, row in enumerate(got["cells"]):
-        cells = row[: min(i + 1, 2048)].long()
+        pos = start + i
+        cells = row[: min(pos + 1, 2048)].long()
         assert cells.min() >= 0
-        assert cells.max() <= i
+        assert cells.max() <= pos
         assert len(cells.unique()) == len(cells)
         visible[i, cells] = True
-        if i >= 2048:
-            ranked = got["scores"][i, : i + 1].argsort(descending=True, stable=True)[:2048]
+        if pos >= 2048:
+            ranked = got["scores"][i, : pos + 1].argsort(descending=True, stable=True)[:2048]
             assert torch.equal(cells.sort().values, ranked.sort().values)
-    print("causal cells", int(visible.sum()), "ranked sparse rows", max(n - 2048, 0))
+    sparse = max(0, 2048 - start)
+    print("causal cells", int(visible.sum()), "ranked sparse rows", max(n - sparse, 0))
     ids = got["ids"].long()
     assert ids.min() >= 0
     assert ids.max() < 512
@@ -93,15 +102,15 @@ def _decisions(got: _Trace, eager: _Trace, double: _Trace) -> int:
             int(changed_ids[-1]),
         )
     wide = 0
-    if n > 2048:
+    if n > sparse:
         scores = eager["scores"]
         active = scores.isfinite()
-        raw = got["scores"][2048:][active]
+        raw = got["scores"][sparse:][active]
         oracle = double["scores"][active]
         print("sparse scores eager/device vs FP64", _error(oracle, scores[active]), _error(oracle, raw))
         cut = scores.topk(2048).values[:, -1:]
         ulp = torch.where(cut == 0, 2.0**-133, torch.exp2((cut.frexp().exponent - 8).clamp_min(-133).float()))
-        changed = (visible ^ eager["visible"])[2048:]
+        changed = (visible ^ eager["visible"])[sparse:]
         wide = int((changed & ((scores - cut).abs() > ulp)).any(1).sum())
         print("outside one BF16 ULP", wide)
 
@@ -115,14 +124,15 @@ def _decisions(got: _Trace, eager: _Trace, double: _Trace) -> int:
     return wide + int(((delta > 1e-4) | swaps).sum())
 
 
-def _candidates(path: Path, got: _Trace, eager: _Trace, double: _Trace) -> None:
-    top = np.fromfile(path / "candidates.bin", dtype=[("id", "<i4"), ("value", "<f4")])
+def _candidates(path: Path, step: int, got: _Trace, eager: _Trace, double: _Trace) -> bool:
+    top = np.fromfile(path / "candidates.bin", dtype=[("id", "<i4"), ("value", "<f4")]).reshape(3, 64)[step]
     logits = got["logits"][0]
     order = logits.argsort(descending=True, stable=True)[:64].numpy()
     assert np.array_equal(top["id"], order)
     assert np.array_equal(top["value"], logits[order].numpy())
-    assert np.fromfile(path / "greedy.bin", "<i4").tolist() == [order[0]]
+    assert np.fromfile(path / "greedy.bin", "<i4").reshape(3)[step] == order[0]
     print("native candidates exactly match full sort", len(top), "greedy", order[0])
+    agree = True
     for name, ref in (("eager", eager), ("fp64", double)):
         scores = ref["logits"][0].double()
         expected = scores.argsort(descending=True, stable=True)[:64].numpy()
@@ -138,16 +148,16 @@ def _candidates(path: Path, got: _Trace, eager: _Trace, double: _Trace) -> None:
             "KL",
             float(kl),
         )
-        assert expected[0] == order[0]
+        agree &= bool(expected[0] == order[0])
+    return agree
 
 
-def _check(path: Path, got: _Trace, ref: _Reference, isolated: bool) -> list[str | tuple[str, int]]:
-    eager = ref.forward(torch.bfloat16, got if isolated else None)
-    double = ref.forward(torch.double, got if isolated else None)
+def _check(path: Path, step: int, got: _Trace, eager: _Trace, double: _Trace) -> list[str | tuple[str, int]]:
     fails = []
     if _decisions(got, eager, double):
         fails.append("decisions")
-    _candidates(path, got, eager, double)
+    if not _candidates(path, step, got, eager, double):
+        fails.append("greedy")
     print("field rows eager_vs_fp64_L2_peak device_vs_fp64_L2_peak device_vs_eager_L2_peak verdict")
     for key, x in got.items():
         if key in ("cells", "ids", "weights", "scores"):
@@ -179,6 +189,7 @@ def _main() -> None:
     parser.add_argument("target", type=Path)
     parser.add_argument("capture", type=Path)
     parser.add_argument("case", choices=("short", "long"))
+    parser.add_argument("--prefix", type=int)
     parser.add_argument("--mem-floor", type=int, required=True)
     args = parser.parse_args()
     low = _memory()
@@ -197,18 +208,32 @@ def _main() -> None:
                 os._exit(2)
 
     threading.Thread(target=guard, daemon=True).start()
-    n = 27 if args.case == "short" else 2338
-    got = _capture(args.capture, n)
-    ref = _Reference(*_inputs(args.target, n))
-    assert torch.equal(got["embedding"], ref.embedding)
-    print(args.case, "independent trajectory")
-    trajectory = _check(args.capture, got, ref, False)
-    print("trajectory exceptions", trajectory)
-    print(args.case, "same-input mixers")
-    fails = _check(args.capture, got, ref, True)
-    print("same-input exceptions", fails)
+    prompt = 27 if args.case == "short" else 2338
+    n = prompt if args.prefix is None else args.prefix
+    ref = _Reference(*_inputs(args.target, prompt, n))
+    chain = _capture(args.capture, n)
+    failed = False
+    for isolated in (False, True):
+        label = "same-input" if isolated else "trajectory"
+        previous: dict[torch.dtype, _Trace] = {}
+        history: dict[torch.dtype, list[torch.Tensor]] = {torch.bfloat16: [], torch.double: []}
+        for step, got in enumerate(chain):
+            print(args.case, n, label, "depth", step + 1)
+            results = {}
+            for dtype, rows in history.items():
+                result = ref.forward(
+                    dtype, got if isolated else None, previous.get(dtype), torch.cat(rows) if rows else None
+                )
+                results[dtype] = result
+                previous[dtype] = got if isolated else result
+                rows.append(previous[dtype]["attn_input"].to(dtype))
+                if isolated:
+                    assert torch.equal(result["embedding"], got["embedding"])
+            fails = _check(args.capture, step, got, results[torch.bfloat16], results[torch.double])
+            print(label, "exceptions", fails)
+            failed |= bool(fails) and (isolated or "greedy" in fails)
     print("min_available_B", low, "swap delta", [a - b for a, b in zip(_swap(), before, strict=True)])
-    if fails:
+    if failed:
         raise SystemExit(1)
 
 

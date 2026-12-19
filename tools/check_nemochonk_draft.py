@@ -24,11 +24,13 @@ def main() -> None:
     parser.add_argument("--capacity", type=int, required=True, help="smaller Sysman total, bytes")
     parser.add_argument("--mem-floor", type=int, required=True, help="minimum available host GiB")
     parser.add_argument("--step", choices=("short", "long"), help="replay a target trace instead of load readback")
+    parser.add_argument("--prefix", type=int, help="use the first N prompt rows and the following token")
+    parser.add_argument("--context", type=int, default=8704)
     args = parser.parse_args()
     if len(list(Path("/dev/dri").glob("renderD*"))) != 2 or os.getenv("ENGINE_UNLOCKED_ARENA") != "1":
         raise RuntimeError("expected two cards and ENGINE_UNLOCKED_ARENA=1")
     available = int(meminfo_gib() * GIB)
-    options = PlanOptions(cards=2, context=8704, usable_vram=args.capacity, host_memory=available)
+    options = PlanOptions(cards=2, context=args.context, usable_vram=args.capacity, host_memory=available)
     text = memory_plan(model_memory(read_table(args.model), 2), replace(options, draft=False))
     table = read_table(args.model, draft=True)
     memory = model_memory(table, 2)
@@ -57,6 +59,8 @@ def main() -> None:
     cmd = [args.binary, args.model, args.manifest, "--draft", args.reference, str(mp.draft_per_card)]
     if args.step:
         cmd = [args.binary, args.model, args.reference, args.manifest.parent, args.step]
+        prompt = 27 if args.step == "short" else 2338
+        cmd.extend([str(prompt if args.prefix is None else args.prefix), str(args.context)])
     subprocess.run(cmd, check=True)
 
 

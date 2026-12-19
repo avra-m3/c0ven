@@ -94,6 +94,7 @@ class Nano final : public Model {
   std::bitset<72> missed;
   struct Lane {
     uint16_t *residual, *shortcut, *collapsed, *norm, *block, *sum;
+    uint16_t *draft_hidden[2];
     uint32_t *ids, *counts, *one, *indices, *got;
     float *logits, *values, *partial, *remote;
     FFN::Scratch scratch;
@@ -400,7 +401,8 @@ class Nano final : public Model {
   }
 
  public:
-  Candidates draft(const uint16_t *target, const int32_t *next, uint32_t pos, uint32_t n, bool prompt) {
+  Candidates draft(const uint16_t *target, const int32_t *next, uint32_t pos, uint32_t n, uint32_t depth) {
+    const bool prompt = depth == 0;
     if (!pair || !trace.is_open() || !n || n > capacity || (!prompt && n != 1)) unsupported();
     auto &a = lanes[0];
     auto &b = lanes[1];
@@ -409,9 +411,14 @@ class Nano final : public Model {
     live.back() = (n - 1) % 8 + 1;
     embed(next, n, live.data(), 1);
     record([&](ze::List &q, Lane &d, const Connections &h) {
-      q.copy(d.shortcut, target, 3 * bytes);
-      h.read(q, n, d.shortcut, "wide_residual_readout", "norm", d.collapsed, d.norm);
-      // Row-parallel [embedding | target]. Each side normalizes only its own half.
+      if (target) {
+        q.copy(d.shortcut, target, 3 * bytes);
+        h.read(q, n, d.shortcut, "wide_residual_readout", "norm", d.collapsed, d.norm);
+      } else {
+        // Only the target has three streams. The previous draft already includes mtp_norm.
+        q.copy(d.norm, d.draft_hidden[(depth - 1) % 2], bytes);
+      }
+      // Row-parallel [embedding | hidden]. Each side normalizes only its own half.
       if (h.card)
         h.rms(q, n, d.norm, "mtp_norm_h", d.block);
       else
@@ -452,7 +459,10 @@ class Nano final : public Model {
         q.launch(lib.get(h.card, "router_bf16", "route_add"),
                  {final ? d.residual : d.shortcut, d.block, final ? d.collapsed : d.residual},
                  n * E / 128, 1, 1, 128);
-        if (final) h.rms(q, n, d.collapsed, "mtp_norm", d.norm);
+        if (final) {
+          h.rms(q, n, d.collapsed, "mtp_norm", d.norm);
+          if (!prompt) q.copy(d.draft_hidden[depth % 2], d.norm, bytes);
+        }
       });
       flush();
     };
@@ -519,6 +529,8 @@ class Nano final : public Model {
       d.shortcut = bf(rows * 3 * E);
       d.collapsed = bf(rows * E);
       d.norm = bf(rows * E);
+      if (!weights.draft_experts.empty())
+        for (auto &hidden : d.draft_hidden) hidden = bf(E);
       d.block = bf(rows * E);
       d.sum = bf(rows * Router::latent);
       d.ids = u32(rows);
@@ -813,13 +825,23 @@ static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &
 
 std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) { return build(src, opt, false); }
 
-Candidates replay_draft(const SafetensorsSource &src, const Options &opt, const uint16_t *residual,
-                        const int32_t *tokens, uint32_t rows) {
-  if (rows < 2 || rows > opt.max_ctx || rows - 1 > opt.prompt_chunk || opt.max_cards != 2) unsupported();
+Batch replay_draft(const SafetensorsSource &src, const Options &opt, const uint16_t *residual,
+                   const int32_t *tokens, uint32_t rows) {
+  constexpr uint32_t depths = 3;
+  if (rows < 2 || rows > opt.max_ctx || opt.max_ctx - rows < depths - 1)
+    throw std::invalid_argument("draft replay needs history and room for three predictions");
+  if (rows - 1 > opt.prompt_chunk || opt.max_cards != 2 || src.params.at("mtp").at("depth") != depths) unsupported();
   for (uint32_t i = 0; i <= rows; ++i)
     if (uint32_t(tokens[i]) >= V) throw std::invalid_argument("invalid draft input token");
   auto model = build(src, opt, true);
-  model->draft(residual, tokens + 1, 0, rows - 1, true);
-  return model->draft(residual + size_t(rows - 1) * 3 * E, tokens + rows, rows - 1, 1, false);
+  model->draft(residual, tokens + 1, 0, rows - 1, 0);
+  Batch result;
+  int32_t next = tokens[rows];
+  for (uint32_t depth = 1; depth <= depths; ++depth) {
+    const auto *target = depth == 1 ? residual + size_t(rows - 1) * 3 * E : nullptr;
+    result.push_back(model->draft(target, &next, rows + depth - 2, 1, depth));
+    next = result.back().at(0).token;
+  }
+  return result;
 }
 }  // namespace engine::nemochonk

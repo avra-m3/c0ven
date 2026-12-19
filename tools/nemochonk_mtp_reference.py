@@ -1,4 +1,4 @@
-"""First Nano draft step, Mistral 16916ca8 nvidia/mtp.py:170-192,271-297.
+"""Sequential Nano draft, Mistral 16916ca8 nvidia/mtp.py:170-192,271-297.
 
 HF omits the block. Bind its text primitives to the original draft tensors.
 The double path keeps its own activations, attention mask and routes.
@@ -21,16 +21,20 @@ _ATTN = _LAYER + "attention."
 _INDEX = _ATTN + "indexer."
 
 
-def _inputs(path: Path, n: int) -> tuple[Tensor, Tensor]:
-    tokens = torch.from_file(str(path / "tokens.bin"), dtype=torch.int32, size=n)
-    logits = torch.from_file(str(path / "logits.bin"), size=262144)
-    next_id = torch.from_file(str(path / "greedy.bin"), dtype=torch.int32, size=1)
-    assert logits.argmax() == next_id[0]
+def _inputs(path: Path, prompt: int, n: int) -> tuple[Tensor, Tensor]:
+    assert 2 <= n <= prompt
+    tokens = torch.from_file(str(path / "tokens.bin"), dtype=torch.int32, size=prompt)
+    if n == prompt:
+        logits = torch.from_file(str(path / "logits.bin"), size=262144)
+        next_id = torch.from_file(str(path / "greedy.bin"), dtype=torch.int32, size=1)
+        assert logits.argmax() == next_id[0]
+    else:
+        next_id = tokens[n : n + 1]
     with (path / "residuals.bin").open("rb") as f:
         size = n * 3 * 3072 * 2
-        f.seek(71 * size)
+        f.seek(71 * prompt * 3 * 3072 * 2)
         residual = torch.frombuffer(bytearray(f.read(size)), dtype=torch.bfloat16).view(n, 3, 3072)
-    return residual, torch.cat((tokens[1:], next_id))
+    return residual, torch.cat((tokens[1:n], next_id))
 
 
 class _Bank:
@@ -73,7 +77,7 @@ class _Reference:
             self.params[key] = value
         return self.params[key]
 
-    def attention(self, x: Tensor, out: dict[str, Tensor]) -> Tensor:
+    def attention(self, x: Tensor, out: dict[str, Tensor], history: Tensor | None) -> Tensor:
         dtype = x.dtype
         acc = torch.double if dtype == torch.double else torch.float
 
@@ -89,20 +93,24 @@ class _Reference:
                 1e-6,
             )
 
-        visible = torch.ones(len(x), len(x), dtype=torch.bool).tril_()
-        if len(x) > 2048:
-            tail = x[2048:]
+        # Rebuild K, V and index keys from this trajectory's inputs, independent of device paging.
+        keys = x if history is None else torch.cat([history, x])
+        start_pos = len(keys) - len(x)
+        visible = torch.ones(len(x), len(keys), dtype=torch.bool).tril_(start_pos)
+        if len(keys) > 2048:
+            sparse = max(0, 2048 - start_pos)
+            tail = x[sparse:]
             q = linear(ln(tail, "q_input_norm"), "indexer.wq_b").view(-1, 4, 128)
-            k = ln(linear(x, "indexer.wk"), "k_norm")
+            k = ln(linear(keys, "indexer.wk"), "k_norm")
             weights = linear(tail, "indexer.weights_proj").to(acc) * 0.5
             dots = (q.to(acc) @ k.to(acc).T * 128**-0.5).relu()
-            scores = (weights[:, None] @ dots).squeeze(1).masked_fill(~visible[2048:], -torch.inf)
+            scores = (weights[:, None] @ dots).squeeze(1).masked_fill(~visible[sparse:], -torch.inf)
             out["scores"] = scores
             picks = scores.topk(2048).indices
-            visible[2048:].zero_().scatter_(1, picks, True)
+            visible[sparse:].zero_().scatter_(1, picks, True)
         out["visible"] = visible
         q = linear(x, "wq").view(-1, 16, 256)
-        k, v = linear(x, "wk"), linear(x, "wv")
+        k, v = linear(keys, "wk"), linear(keys, "wv")
         chunks = []
         for start in range(0, len(x), 64):
             rows = slice(start, start + 64)
@@ -124,9 +132,21 @@ class _Reference:
             result[rows] += weights[rows, ranks, None] * y
         return result
 
-    def forward(self, dtype: torch.dtype, inputs: dict[str, Tensor] | None = None) -> dict[str, Tensor]:
+    def forward(
+        self,
+        dtype: torch.dtype,
+        inputs: dict[str, Tensor] | None = None,
+        previous: dict[str, Tensor] | None = None,
+        history: Tensor | None = None,
+    ) -> dict[str, Tensor]:
         # Isolated replay seeds the mixer boundaries only. All choices are recomputed.
-        out = {"embedding": self.embedding.to(dtype)}
+        assert (previous is None) == (history is None)
+        if previous is None:
+            embedding = self.embedding
+        else:
+            token = int(previous["logits"].argmax())
+            embedding = self.w._read("tok_embeddings.weight", token, 1)
+        out = {"embedding": embedding.to(dtype)}
 
         def source(name: str) -> Tensor:
             return out[name] if inputs is None else inputs[name].to(dtype)
@@ -138,13 +158,16 @@ class _Reference:
         def proj(x: Tensor, key: str) -> Tensor:
             return fn.linear(x, self.weight(_LAYER + key).to(dtype))
 
-        reader = (
-            self.w._read("wide_residual_readout.read_logit")
-            .to(torch.double if dtype == torch.double else torch.float)
-            .sigmoid()
-            .reshape(3)
-        )
-        out["target"] = norm(reader.to(dtype) @ self.residual.to(dtype), "norm")
+        if previous is None:
+            reader = (
+                self.w._read("wide_residual_readout.read_logit")
+                .to(torch.double if dtype == torch.double else torch.float)
+                .sigmoid()
+                .reshape(3)
+            )
+            out["target"] = norm(reader.to(dtype) @ self.residual.to(dtype), "norm")
+        else:
+            out["target"] = previous["normalized"][-1:].to(dtype)
         e = out["norm_e"] = norm(out["embedding"], "mtp_norm_e")
         h = out["norm_h"] = norm(source("target"), "mtp_norm_h")
         w = self.weight("mtp_linear").to(dtype)
@@ -154,7 +177,7 @@ class _Reference:
         out["linear"] = fn.linear(torch.cat([e, h], dim=1), w)
         x = source("linear")
         out["attn_input"] = norm(x, _LAYER + "attention_norm")
-        out["attention"] = self.attention(source("attn_input"), out)
+        out["attention"] = self.attention(source("attn_input"), out, history)
         out["post"] = x + source("attention")
         out["shortcut"] = norm(x, _LAYER + "shortcut_moe_pre_norm")
         out["shared_input"] = norm(source("post"), _LAYER + "ffn_norm")
