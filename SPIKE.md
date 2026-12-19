@@ -43,6 +43,50 @@ native layer. A lone writer can also use the shared token lookup.
 pending input position, proposal source and IDs, then `target` and
 the sampled IDs through the correction or bonus.
 
+`checks-8d2/compare.log` compares IDs before the frontend consumes
+control tokens. Seven requests per setting give 225 IDs, including a
+seeded request with penalties, two concurrent requests and limits of
+one and two tokens. All IDs match a serial target with the draft
+plan's 28 routing rows (356 device experts per layer on average).
+The ordinary `--no-draft` server places 378 per layer and also matches.
+
+| Native limit | Verified | Accepted | First mismatches |
+|---|---:|---:|---:|
+| Off | 0 | 0 | 0 |
+| 1 | 106 | 82 | 24 |
+| 2 | 155 | 100 | 37 |
+| 3 | 195 | 105 | 51 |
+
+These are smoke counts. Verified includes the suffix after the first
+mismatch. Lookup contributes zero. In `http3/server.log` at position
+128 the proposals are `1073 2731 14852`. The target picks `1073 3482`.
+Verification resumes at 130, rejects the first proposal, and resumes
+again at 131.
+
+The shared scheduler check uses checkpoint marks at 64 and 67 to
+exercise full and partial copies with different following tokens.
+It records 12 restores, four stalls with one-cell lookahead and
+208 accepted out of 387 native proposals. All 531 non-cancelled IDs
+match serial, including reuse after cancellation and a 507-token
+prompt with five tokens left. The [forced windows](#target-verification-with-forced-proposals)
+and six history replays also pass.
+
+`checks-8d2/review.log` records `ENGINE_UNLOCKED_ARENA=1`, a 5 GiB
+host floor and only locked 1 GiB HugeTLB pages for Nano. HTTP off,
+one, two and three use 12, 14, 14 and 14 GiB. System swap pages in/out
+are 1,053/0, 6,027/550, 900/1,221 and 954/0. Serial and native use
+14 GiB each with 1,962/1,722 and 3,285/0. The log gives the window
+and slot runs separately. Loki shows no copy reset, binding error or
+Qwen wake during the Nano checks.
+
+The shared Qwen regression is incomplete. Qwen3.8 IQ3_S with MTP
+finishes two 64-token requests. The third hits
+`zeFenceHostSynchronize returned 0x70000001`. Loki records
+`VM worker error: -16` on both devices. The Qwen arena uses 9,822,732,288
+ordinary unlocked bytes, no HugeTLB, with 92,841/20,520 system swap
+pages in/out (`checks-8d2/qwen38.log`). There is no paired no-draft
+result or established cause.
+
 ## Draft history and catch-up
 
 The two-card `open_verifier` captures `d.norm` for every target row
