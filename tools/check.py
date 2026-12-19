@@ -748,7 +748,7 @@ class Check:
                 self.test_env[key] = str(draft)
             projector = directory / "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
             _file("encoder projector", projector)
-            fixtures.verify(directory, digests, pins={projector.name: FLASH_CPU_PROJECTOR})
+            _verify_model_file(projector, FLASH_CPU_PROJECTOR, digests)
         if self.qwen4:
             _model("QWEN4_35B_GGUF", args.model, "qwen4", digests)
             for kind in ("dflash", "mtp"):
@@ -804,7 +804,7 @@ class Check:
             raise Stop(f"missing encoder reference directory: {vision}")
         pins = QWEN4_VISION if self.qwen4 else FLASH_VISION
         if self.qwen4:
-            fixtures.verify(projector.parent, digests, pins={projector.name: QWEN4_CPU_PROJECTOR})
+            _verify_model_file(projector, QWEN4_CPU_PROJECTOR, digests)
         if engine.backend == "native" and not engine.no_vision:
             served = engine.vision or qwen_family.vision_file(engine.model)
             if served is not None:

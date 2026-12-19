@@ -237,6 +237,37 @@ def test_symlinked_vision(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys:
     assert "unlisted encoder reference" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("profile", ["flash-next", "qwen4"])
+def test_ctest_projector_snapshot(
+    assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], profile: str
+):
+    target = assets / "blob"
+    args = ["--preflight-only", "--test-profile", profile]
+    if profile == "flash-next":
+        args.append("--no-served")
+        projector = assets / "models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+        projector.rename(target)
+    else:
+        # Exercise the encoder edge independently of server projector discovery.
+        args.extend(["--model", "models/qwen.gguf", "--engine-arg=--no-vision", "--engine-arg=--no-draft"])
+        shutil.copyfile(assets / "qwen.gguf", assets / "models/qwen.gguf")
+        monkeypatch.setenv("QWEN4_DFLASH_DIR", "models/dflash")
+        monkeypatch.setenv("QWEN4_MTP_DIR", "mtp")
+        (assets / "mtp").mkdir()
+        shutil.copyfile(assets / "qwen4.json", assets / "mtp/mtp-manifest.json")
+        (assets / "mtp/mtp.fc_embedding.weight").write_bytes(b"\x00\x00")
+        shutil.copytree(assets / "vision", assets / "reference/qwen4/vision")
+        monkeypatch.setattr(check, "QWEN4_VISION", check.FLASH_VISION)
+        monkeypatch.setattr(check, "QWEN4_CPU_PROJECTOR", (9, hashlib.sha256(b"qwen4proj").hexdigest()))
+        projector = assets / "models/mmproj-BF16.gguf"
+        target.write_bytes(b"qwen4proj")
+    projector.symlink_to("../blob")
+    assert _run(monkeypatch, *args) == 0
+    target.write_bytes(b"corrupted")
+    assert _run(monkeypatch, *args) == 1
+    assert f"{target}: wrong sha256" in capsys.readouterr().out
+
+
 def test_flash_projector(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     projector = assets / "models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
     projector.rename(assets / projector.name)
