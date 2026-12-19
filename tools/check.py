@@ -33,7 +33,7 @@ from typing import Any, cast
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools import fixtures
+from tools import check_ctest, fixtures
 
 Body = dict[str, Any]
 Rec = dict[str, Any]
@@ -47,18 +47,14 @@ ONE_SLOT = ("--slots", "1", "--context", "262144", *HUGE)
 CONFIGS: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {
     "deployed": (DEPLOYED, {}),
     "one-slot": (ONE_SLOT, {}),
-    "one-card": (ONE_SLOT, {"ZE_AFFINITY_MASK": "0"}),
+    "one-card": (ONE_SLOT, {}),
     "same-tokens": ((*DEPLOYED, "--engine-arg=--deterministic", "--engine-arg=--checkpoints=0"), {}),
 }
 LONG_FILES = fixtures.LONG_FILES
 QUICK = ("short", "four", "mixed")
 EDGE_TESTS = "^(api|vision|encoder)_test$"
 NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*)_test$"
-QWEN4_GPU_TESTS = (
-    "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|yarn_kernel|"
-    "kv16|qwen4_features|qwen4_hc|qwen4_prompt_p2p|qwen4_qsa_selection|qwen4_gdn_chunk|"
-    "qwen4_dflash_provider_gpu|qwen4_terminal_fork|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl)_test$"
-)
+QWEN4_GPU_TESTS = check_ctest.QWEN4_GPU_TESTS
 QWEN4_EDGE_TESTS = "^(qwen4_api|qwen4_encoder)_test$"
 ERROR = re.compile(r"\berror\b|traceback|the engine failed|did not (publish|finish)", re.IGNORECASE)
 GAP_S = 60.0  # no token for this long while a request is open fails the run
@@ -287,6 +283,9 @@ class Client:
                     if data == b"[DONE]":
                         break
                     chunk: Rec = json.loads(data)
+                    if chunk.get("error") is not None:
+                        err = str(chunk["error"]) or "stream error"
+                        break
                     usage = chunk.get("usage") or usage
                     choices: list[Rec] = chunk.get("choices") or []
                     for choice in choices:
@@ -337,7 +336,8 @@ class Client:
         with self.lock:
             if scenario != "warm-up":
                 self.run.requests.append(rec)
-                self.run.failures.extend(f"{scenario} {pid}: {x}" for x in bad)
+            label = scenario if scenario == "warm-up" else f"{scenario} {pid}"
+            self.run.failures.extend(f"{label}: {x}" for x in bad)
             self.write(rec)
             ttft = f"{rec['ttft']:.2f}" if rec["ttft"] is not None else "-"
             note = f" FAIL {'; '.join(bad)}" if bad else ""
@@ -550,6 +550,10 @@ class Stop(Exception):
     """The change fails a step; the message says why."""
 
 
+class Blocked(Stop):
+    """Required evidence or hardware is missing."""
+
+
 def _file(label: str, path: Path) -> None:
     if not path.is_file():
         raise Stop(f"{label}: missing or not a regular file: {path}")
@@ -615,6 +619,8 @@ class Step:
 class Check:
     def __init__(self, a: argparse.Namespace) -> None:
         self.args = a
+        self.devices: int = a.devices
+        self.mask = os.environ.get("ZE_AFFINITY_MASK")
         self.qwen4 = a.test_profile == "qwen4"
         self.engine_args = [f"--engine-arg={flag}" for flag in a.engine_arg]
         self.test_env: dict[str, str] = {}
@@ -640,6 +646,8 @@ class Check:
         self.key: Rec = {
             "a": git(self.a, "rev-parse", "HEAD"),
             "model": str(a.model),
+            "devices": self.devices,
+            "affinity": self.mask,
             "messages": sha256(self.b / "reference/messages.jsonl"),
             "scenarios": hashlib.sha256(repr((CONFIGS, LONG_FILES, QUICK)).encode()).hexdigest(),
             "extra": a.baseline_key,
@@ -789,19 +797,28 @@ class Check:
     def tree(self, arm: str) -> Path:
         return self.a if arm == "A" else self.b
 
+    def _gpu_env(self, *, one_card: bool = False) -> dict[str, str]:
+        if os.environ.get("ZE_AFFINITY_MASK") != self.mask:
+            raise Blocked("ZE_AFFINITY_MASK changed during the check")
+        env = os.environ | {"ENGINE_EXPECT_GPUS": str(1 if one_card else self.devices)}
+        if one_card and self.devices > 1:
+            first = "0" if self.mask is None else self.mask.split(",")[0]
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", first):
+                raise Blocked("cannot narrow ZE_AFFINITY_MASK for one-card")
+            env["ZE_AFFINITY_MASK"] = first
+        return env
+
     def ctest(self, name: str, args: Sequence[str], *, extra_env: dict[str, str] | None = None) -> str:
-        log = self.out / f"ctest-{name}.log"
-        env = os.environ | {"ENGINE_EXPECT_GPUS": "2"} | self.test_env | (extra_env or {})
-        with log.open("wb") as f:
-            cmd = ["ctest", *args, "--output-on-failure"]
-            rc = subprocess.run(cmd, check=False, cwd=self.b / "build", env=env, stdout=f, stderr=subprocess.STDOUT)
-            rc = rc.returncode
-        text = log.read_text(errors="replace")
-        line = next((x.strip() for x in text.splitlines() if "tests passed" in x), f"rc {rc}")
+        env = self._gpu_env() | self.test_env | (extra_env or {})
+        row = check_ctest.run(self.b / "build", self.out, self.args.test_profile, name, args, env=env)
+        self.write(row)
+        line = row["summary"]
         say(f"  {line}")
-        self.write({"step": name, "rc": rc, "summary": line})
-        if rc:
-            raise Stop(f"{line} ({log})")
+        self.write({"step": name, "rc": row["rc"], "summary": line})
+        if row["verdict"] == "blocked":
+            raise Blocked(line)
+        if row["verdict"] == "fail":
+            raise Stop(line)
         return line
 
     def served(self, arm: str, config: str, scenarios: Sequence[str]) -> Run:
@@ -809,7 +826,11 @@ class Check:
         self.runs.append(run)
         tree = self.tree(arm)
         flags, extra = CONFIGS[config]
-        env = os.environ | extra | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so")}
+        env = (
+            self._gpu_env(one_card=config == "one-card")
+            | extra
+            | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so")}
+        )
         cmd = [
             str(tree / ".venv/bin/python"),
             "-m",
@@ -853,6 +874,15 @@ class Check:
             if proc.poll() is None and not run.failures:
                 run.load_s = time.monotonic() - t0
                 say(f"  loaded in {run.load_s:.1f} s")
+                try:
+                    status, metrics = client.get("/metrics")
+                    cards = metrics["engine"]["cards"] if status == 200 else None
+                except (OSError, http.client.HTTPException, KeyError, TypeError) as exc:
+                    raise Blocked(f"cannot verify server card count: {exc}") from exc
+                expected = env["ENGINE_EXPECT_GPUS"]
+                self.write({"run": run.n, "expected_cards": int(expected), "cards": cards})
+                if str(cards) != expected:
+                    raise Blocked(f"server expected {expected} cards, observed {cards}")
                 client.send(
                     "warm-up",
                     "alone",
@@ -864,9 +894,9 @@ class Check:
                     },
                 )
                 for s in scenarios:
-                    run_scenario(s, client, self.messages, self.ref_dir)
                     if run.failures:
                         break
+                    run_scenario(s, client, self.messages, self.ref_dir)
             elif proc.poll() is not None and not run.failures:
                 run.failures.append(f"server exited with {proc.returncode} while loading")
         finally:
@@ -1014,7 +1044,7 @@ class Check:
         mode = f"prompt={prompt}" if prompt else "decode only"
         prefix = f"kl-prompt-{prompt}" if prompt else "kl"
         model_var = "QWEN4_35B_GGUF" if self.qwen4 else "FLASH_MODEL"
-        env = os.environ | {model_var: str(self.args.model)}
+        env = self._gpu_env() | {model_var: str(self.args.model)}
         test = "qwen4_kl_test" if self.qwen4 else "kl_test"
         base = self.b / "reference/qwen4-kl-base-bf16.bin" if self.qwen4 else self.ref_dir / "kl-base-bf16.bin"
         dumps = {arm: self.out / f"{prefix}-{arm}.bin" for arm in "AB"}
@@ -1026,15 +1056,20 @@ class Check:
                     str(self.tree(arm) / f"build/core/tests/{test}"),
                     "../reference/kl-set.jsonl",
                     str(base),
-                    "2",
+                    str(self.devices),
                     str(prompt),
                     str(dump),
                 ]
                 rc = subprocess.run(
                     cmd, check=False, cwd=self.tree(arm) / "build", env=env, stdout=f, stderr=subprocess.STDOUT
                 ).returncode
+            if rc == 77:
+                raise Blocked(f"{test} {mode} skipped on {arm} ({log})")
             if rc:
                 raise Stop(f"{test} {mode} on {arm} rc {rc} ({log})")
+            cards = check_ctest.kl_cards(log.read_text(errors="replace"))
+            if cards != self.devices:
+                raise Blocked(f"{test} on {arm}: expected {self.devices} cards, observed {cards} ({log})")
         out = subprocess.run(
             [str(self.b / f"build/core/tests/{test}"), "--ab", str(base), str(dumps["A"]), str(dumps["B"])],
             check=False,
@@ -1054,7 +1089,7 @@ class Check:
         not_run: list[str] = []
         if self.qwen4:
             say("edges: qwen4_api_test, qwen4_encoder_test")
-            results.append(f"tests {self.ctest('edges', ['--no-tests=error', '-R', QWEN4_EDGE_TESTS])}")
+            results.append(f"tests {self.ctest('edges', ['-R', QWEN4_EDGE_TESTS])}")
         else:
             say("edges: api_test, vision_test, encoder_test")
             results.append(f"tests {self.ctest('edges', ['-R', EDGE_TESTS])}")
@@ -1097,7 +1132,10 @@ class Check:
     def main(self) -> int:
         say(f"check of {head(self.b)} against {head(self.a)}")
         try:
-            self.preflight()
+            try:
+                self.preflight()
+            except Stop as exc:
+                raise Blocked(f"preflight: {exc}") from exc
             if self.args.preflight_only:
                 say("preflight passed")
                 return 0
@@ -1113,6 +1151,8 @@ class Check:
                 self.steps.append(self.step5(ran))
             not_run = any("not run" in s.verdict for s in self.steps)
             self.verdict = "pass, with edges not run" if not_run else "pass"
+        except Blocked as e:
+            self.verdict = f"blocked: {e}"
         except Stop as e:
             self.verdict = f"fail: {e}"
         say(self.verdict)
@@ -1168,6 +1208,13 @@ def client_ready(client: Client, proc: subprocess.Popen[bytes]) -> bool | None:
 def main() -> None:
     p = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     p.add_argument("--a", type=Path, required=True, help="main's checkout, built, the A arm")
+    p.add_argument(
+        "--devices",
+        type=int,
+        choices=(1, 2),
+        default=2,
+        help="required visible GPU count (default: 2); select devices with ZE_AFFINITY_MASK",
+    )
     p.add_argument("--model", type=Path, help="the first shard (defaults to the profile's model variable)")
     p.add_argument("--preflight-only", action="store_true", help="check inputs without running tests or servers")
     p.add_argument("--fixture-manifest", type=Path, help="trusted cases for this check")

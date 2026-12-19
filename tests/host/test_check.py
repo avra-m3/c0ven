@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -192,7 +193,7 @@ def test_qwen4_profile_selects_gpu_and_edge_tests(monkeypatch: pytest.MonkeyPatc
             ],
         ),
         ("matvec", ["-L", "gpu", "-R", "^matvec_test$"]),
-        ("edges", ["--no-tests=error", "-R", "^(qwen4_api|qwen4_encoder)_test$"]),
+        ("edges", ["-R", "^(qwen4_api|qwen4_encoder)_test$"]),
     ]
     assert ctest.call_args_list[1].kwargs == {"extra_env": {"FLASH_MODEL": str(ROOT / "model.gguf")}}
 
@@ -225,7 +226,7 @@ def test_qwen4_profile_passes_model_and_drafter_paths(monkeypatch: pytest.Monkey
         "--qwen4-mtp-dir",
         "draft-mtp",
     )
-    with patch.object(check.subprocess, "run", return_value=check.subprocess.CompletedProcess([], 0)) as spawn:
+    with patch.object(check.check_ctest, "run", return_value={"rc": 0, "summary": "ok", "verdict": "pass"}) as spawn:
         runner.ctest("gpu", ["-L", "gpu"])
     env = spawn.call_args.kwargs["env"]
     assert env["ENGINE_EXPECT_GPUS"] == "2"
@@ -272,6 +273,7 @@ def test_rounding_pairs_matching_kl_dumps(
         results += [ok, ok, check.subprocess.CompletedProcess[str]([], 0, stdout="prompt result\n", stderr="")]
     with (
         patch.object(runner, "round", return_value=runs),
+        patch.object(check.check_ctest, "kl_cards", return_value=2),
         patch.object(check.subprocess, "run", side_effect=results) as spawn,
     ):
         steps = list(runner.step4([]))
@@ -311,8 +313,200 @@ def test_prompt_kl_failure_keeps_decode_result(monkeypatch: pytest.MonkeyPatch, 
     fail = check.subprocess.CompletedProcess[str]([], 1, stdout="", stderr="bad dump")
     with (
         patch.object(runner, "round", return_value=runs),
+        patch.object(check.check_ctest, "kl_cards", return_value=2),
         patch.object(check.subprocess, "run", side_effect=[ok] * 5 + [fail]),
         pytest.raises(check.Stop, match=r"--ab prompt=512: rc 1 .*kl-prompt-512-ab.log"),
     ):
         runner.steps.extend(runner.step4([]))
     assert runner.steps[-1].verdict == "decode result"
+
+
+@pytest.fixture
+def ctest_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    build = tmp_path / "build"
+    build.mkdir()
+    exe = tmp_path / "ctest"
+    exe.write_text(
+        f"#!{sys.executable}\n"
+        + """
+import json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+with Path("calls").open("a") as stream:
+    print(json.dumps([args, os.getenv("ENGINE_EXPECT_GPUS"), os.getenv("ZE_AFFINITY_MASK")]), file=stream)
+if "--show-only=json-v1" in args:
+    print(Path("discovery").read_text())
+else:
+    if not Path("suite").exists():
+        print("No tests were found!!!")
+        sys.exit(8 if "--no-tests=error" in args else 0)
+    Path(args[args.index("--output-junit") + 1]).write_bytes(Path("suite").read_bytes())
+    print("100% tests passed")
+    sys.exit(8 if "<failure" in Path("suite").read_text() else 0)
+"""
+    )
+    exe.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    return build
+
+
+def _discover(build: Path, names: list[str]):
+    tests = [{"name": name, "command": [f"/bin/{name}"], "properties": []} for name in names]
+    (build / "discovery").write_text(
+        json.dumps({"kind": "ctestInfo", "version": {"major": 1, "minor": 0}, "tests": tests})
+    )
+
+
+@pytest.mark.parametrize(("devices", "mask", "observed"), [(1, "3", 1), (2, "3,1", 2), (2, "3", 1)])
+def test_gpu_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, devices: int, mask: str, observed: int):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", mask)
+    monkeypatch.setenv("ENGINE_EXPECT_GPUS", "99")
+    runner = parse_check(monkeypatch, ctest_build.parent, "--devices", str(devices))
+    runner.b = ctest_build.parent
+    names = [
+        "ze_smoke",
+        "matvec",
+        "moe",
+        "step_rows",
+        "topk",
+        "gemm",
+        "qgemm",
+        "swiglu_limit",
+        "gdn_chunk",
+        "dflash_attn",
+        "attn",
+        "kv16",
+        "hugetlb_kv_ckpt",
+        "qwen4exp_hugetlb_kv_ckpt",
+        "yarn_kernel",
+        "batch",
+        "pack",
+        "mtp_provider_gpu",
+        "dflash_provider_gpu",
+        "dflash",
+        "kl",
+    ]
+    _discover(ctest_build, [f"{name}_test" for name in names] + ["new_test"])
+    output = {
+        "ze_smoke": f"PASS: {observed} card(s)",
+        "kl": f"loaded in 1.2 s: {devices} card(s), 0 experts per layer cached",
+    }
+    suite = "".join(
+        f'<testcase name="{name}_test" status="run"><system-out>{output.get(name, "")}</system-out></testcase>'
+        for name in reversed(names)
+    )
+    (ctest_build / "suite").write_text(
+        f'<testsuite>{suite}<testcase name="new_test" status="fail"><failure message="Failed"/></testcase></testsuite>'
+    )
+    if devices != observed:
+        with pytest.raises(check.Blocked, match="ze_smoke_test: expected 2 cards, observed 1"):
+            runner.step2()
+        return
+    runner.step2()
+    row, legacy = [json.loads(line) for line in (runner.out / "results.jsonl").read_text().splitlines()]
+    assert row["schema_version"] == 1
+    assert row["verdict"] == "pass"
+    assert set(row["required"]) == {f"{name}_test" for name in names}
+    assert "new_test" in row["selected"]
+    assert row["results"]["new_test"]["status"] == "failed"
+    assert row["results"]["ze_smoke_test"]["cards"] == devices
+    assert legacy == {"step": "gpu", "rc": 8, "summary": "21 required tests passed"}
+    filters = ["-L", "gpu", "-E", "^(api|vision|encoder|qwen4_.*)_test$"]
+    assert [json.loads(line) for line in (ctest_build / "calls").read_text().splitlines()] == [
+        [[*filters, "--show-only=json-v1"], str(devices), mask],
+        [
+            [*filters, "--no-tests=error", "--output-junit", str(runner.out / "ctest-gpu.xml"), "--output-on-failure"],
+            str(devices),
+            mask,
+        ],
+    ]
+
+
+@pytest.mark.parametrize(
+    ("case", "verdict", "reason"),
+    [
+        ('<testcase name="matvec_test" status="run"/>', "pass", "required tests passed"),
+        ('<testcase name="matvec_test" status="fail"><failure message="Failed"/></testcase>', "fail", "failed"),
+        (
+            '<testcase name="matvec_test" status="notrun"><skipped message="SKIP_RETURN_CODE=77"/>'
+            "<system-out>missing weights</system-out></testcase>",
+            "blocked",
+            "missing weights",
+        ),
+        ('<testcase name="matvec_test" status="disabled"/>', "blocked", "not run"),
+        ("", "blocked", "missing"),
+        (None, "blocked", "xml"),
+    ],
+)
+def test_ctest_verdict(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, case: str | None, verdict: str, reason: str):
+    runner = parse_check(monkeypatch, ctest_build.parent, "--test-profile", "qwen4")
+    runner.b = ctest_build.parent
+    _discover(ctest_build, ["matvec_test"])
+    if case is not None:
+        (ctest_build / "suite").write_text(f"<testsuite>{case}</testsuite>")
+    args = ["-L", "gpu", "-R", "^matvec_test$"]
+    if verdict == "pass":
+        assert reason in runner.ctest("matvec", args)
+    else:
+        with pytest.raises(check.Blocked if verdict == "blocked" else check.Stop, match=reason):
+            runner.ctest("matvec", args)
+    row = json.loads((runner.out / "results.jsonl").read_text().splitlines()[0])
+    assert row["verdict"] == verdict
+    if case is None:
+        assert row["rc"] == 8
+        assert "No tests" in (runner.out / "ctest-matvec.log").read_text()
+
+
+def test_missing_inventory_stops_before_execution(ctest_build: Path, monkeypatch: pytest.MonkeyPatch):
+    runner = parse_check(monkeypatch, ctest_build.parent, "--test-profile", "qwen4")
+    runner.b = ctest_build.parent
+    _discover(ctest_build, ["qwen4_api_test", "other_test"])
+    with pytest.raises(check.Blocked, match="missing from discovery: qwen4_encoder_test"):
+        runner.step5(set())
+    assert len((ctest_build / "calls").read_text().splitlines()) == 1
+
+
+def test_kl_checks_loaded_devices(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "3")
+    runner = parse_check(monkeypatch, tmp_path, "--devices", "1")
+    exe = tmp_path / "build/core/tests/kl_test"
+    exe.parent.mkdir(parents=True)
+    exe.write_text(
+        '#!/bin/sh\n[ "$3:$ENGINE_EXPECT_GPUS:$ZE_AFFINITY_MASK" = "1:1:3" ] || exit 1\n'
+        'echo "loaded in 0.1 s: 2 card(s), 0 experts per layer cached"\n'
+    )
+    exe.chmod(0o755)
+    with pytest.raises(check.Blocked, match="kl_test on A: expected 1 cards, observed 2"):
+        runner.kl_ab()
+
+
+@pytest.mark.parametrize(
+    ("status", "chunk", "why"),
+    [
+        (503, {}, "status 503"),
+        (200, {}, "finish None"),
+        (200, {"choices": [{"finish_reason": "stop"}], "error": "bad stream"}, "bad stream"),
+    ],
+)
+def test_warm_up_stops_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: int, chunk: check.Rec, why: str):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "3,1")
+    runner = parse_check(monkeypatch, tmp_path, "--pause", "0")
+    with (
+        patch.object(check.subprocess, "Popen") as spawn,
+        patch.object(check, "client_ready", return_value=True),
+        patch.object(check, "stop_tree"),
+        patch.object(runner, "summary"),
+        patch.object(Client, "get", return_value=(200, {"engine": {"cards": "1"}})),
+        patch.object(check.http.client, "HTTPConnection") as connection,
+        patch.object(check, "run_scenario") as scenario,
+    ):
+        spawn.return_value.poll.return_value = None
+        response = connection.return_value.getresponse.return_value
+        response.status = status
+        response.read.return_value = b"unavailable"
+        response.__iter__.return_value = [b"data: " + json.dumps(chunk).encode()]
+        result = runner.served("B", "one-card", ["one-card"])
+        assert spawn.call_args.kwargs["env"]["ZE_AFFINITY_MASK"] == "3"
+        assert not result.requests
+        assert any("warm-up" in s and why in s for s in result.failures)
+        scenario.assert_not_called()

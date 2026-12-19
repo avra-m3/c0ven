@@ -164,6 +164,12 @@ Before queuing work, run the same command with `--preflight-only`. It needs no G
 preflight before step 2. `--no-served` omits the server and edge inputs. A claim still needs its long prompt
 even if `--skip` excludes that edge.
 
+`--devices` is the required visible GPU count (1 or 2, default 2). Set `ZE_AFFINITY_MASK` to select a subset.
+The one-card edge uses the first entry of that mask, or device 0 without a mask. Use a fresh output directory.
+For each step the runner compares CTest discovery and JUnit results with the required names in `tools/check_ctest.py`.
+A missing, disabled or skipped required test blocks the check. `results.jsonl` records the selection and each
+outcome, including extra tests. The step's log and JUnit file are `ctest-<step>.log` and `ctest-<step>.xml`.
+
 Pass `--fixture-manifest manifest.json --fixture-root bundle --identities identities.json` for a verified bundle.
 Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR`. The encoder
 edge requires the `.grid`, `.u8` and `.emb` files for `img8` on both profiles and `img64`, `img252`, `vid64`

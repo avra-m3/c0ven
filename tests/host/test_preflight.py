@@ -86,11 +86,15 @@ def test_snapshot_shard_paths(assets: Path, monkeypatch: pytest.MonkeyPatch, cap
     runner: check.Check = start.call_args.args[0]
     runner.preflight()
     ok = subprocess.CompletedProcess[str]([], 0, stdout="", stderr="")
-    with patch.object(subprocess, "run", return_value=ok) as launch:
+    with (
+        patch.object(check.check_ctest, "run", return_value={"rc": 0, "summary": "ok", "verdict": "pass"}) as ctest,
+        patch.object(check.check_ctest, "kl_cards", return_value=2),
+        patch.object(subprocess, "run", return_value=ok) as launch,
+    ):
         runner.ctest("gpu", ["-L", "gpu"])
         runner.kl_ab()
-    ctest, a, b, _ = launch.call_args_list
-    for call in (ctest, a, b):
+    a, b, _ = launch.call_args_list
+    for call in (ctest.call_args, a, b):
         assert call.kwargs["env"]["FLASH_MODEL"] == str(first)
     with (
         patch.object(subprocess, "Popen", side_effect=FileNotFoundError("no server")) as server,
