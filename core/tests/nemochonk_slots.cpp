@@ -233,10 +233,172 @@ void batches(Model &m, Trace &trace, const char *path) {
     std::printf("batch width=%u misses=%u GDP bytes match solo\n", n, expected);
   }
 }
+
+template <typename F>
+void invalid(F f) {
+  try {
+    f();
+  } catch (const std::logic_error &) {
+    return;
+  }
+  throw std::runtime_error("accepted invalid window operation");
+}
+
+void windows(Model &m, Trace &trace, const char *path, uint32_t slots) {
+  using nemochonk::target_cells;
+  constexpr uint32_t prefix = nemochonk::MQA::budget - 1;
+  require(!m.drafting() && m.pages_per_slot() * KV_PAGE_CELLS == prefix + 9, "verification configuration");
+  std::vector<int32_t> tokens(prefix + 1);
+  std::ifstream file(path, std::ios::binary);
+  require(bool(file.read(reinterpret_cast<char *>(tokens.data()), tokens.size() * sizeof(int32_t))), "prompt tokens");
+  Checkpoints cp{m};
+  struct Run {
+    uint32_t slot, pos, depth, accept;
+    State base, accepted, cells, final, final_cells;
+    std::vector<StepIn> greedy, forced;
+    std::vector<size_t> solo, proposed;
+    uint32_t misses;
+  };
+  std::vector<Run> runs(slots);
+  for (uint32_t s = 0; s < slots; ++s) {
+    auto &r = runs[s];
+    r.slot = s;
+    r.pos = s ? 27 : prefix;
+    m.reset_slot(s);
+    // Reverse the page pairs, keeping the logical parity of each index shard.
+    std::vector<uint32_t> pages(m.pages_per_slot());
+    for (uint32_t i = 0; i < pages.size(); ++i) pages[i] = (s + 1) * m.pages_per_slot() - 2 - (i & ~1u) + i % 2;
+    m.set_pages(s, 0, pages.data(), pages.size());
+    Model::PromptRun prompt{s, 0, tokens.data(), r.pos, -1, -1, -1};
+    trace.record(m.prompt_runs(&prompt, 1));
+    r.base = cp.save(s, r.pos);
+  }
+  auto serial = [&](Run &r, uint32_t depth, uint32_t accept) {
+    r.depth = depth;
+    r.accept = accept;
+    r.misses = 0;
+    r.greedy.clear();
+    r.solo.clear();
+    cp.restore(r.slot, r.pos, r.base);
+    auto row = row_at(r.slot, r.pos, tokens[r.pos], tokens);
+    for (uint32_t i = 0; i <= depth + 1; ++i) {
+      r.greedy.push_back(row);
+      const auto id = trace.record(m.step(&row, 1));
+      r.solo.push_back(id);
+      if (i <= accept) r.misses += m.last_stats().misses;
+      if (i == accept) {
+        r.accepted = cp.save(r.slot, row.pos + 1);
+        r.cells = target_cells(m, r.slot);
+        require(r.cells.size() == size_t(row.pos + 1) * 8 * (4 * 256 + 128) * 2, "valid cell bytes");
+      }
+      row = row_after(row, trace.rows[id].front().token);
+    }
+    r.final = cp.save(r.slot, row.pos);
+    r.final_cells = target_cells(m, r.slot);
+    r.forced.assign(r.greedy.begin(), r.greedy.begin() + accept + 1);
+    r.proposed.assign(r.solo.begin(), r.solo.begin() + accept + 1);
+    // Run the rejected continuation independently too. Its cells remain dirty on rewind.
+    if (accept < depth) {
+      cp.restore(r.slot, r.pos + accept + 1, r.accepted);
+      for (uint32_t i = accept + 1; i <= depth; ++i) {
+        r.forced.push_back(row_after(r.forced.back(), r.greedy[i].token ^ 1));
+        r.proposed.push_back(trace.record(m.step(&r.forced.back(), 1)));
+        r.misses += m.last_stats().misses;
+      }
+    }
+    cp.restore(r.slot, r.pos, r.base);
+  };
+  auto trial = [&](uint32_t depth, uint32_t accept) {
+    serial(runs[0], depth, accept);
+    if (slots == 2) serial(runs[1], 3, 3 - accept);
+    std::vector<StepIn> plan;
+    std::vector<CommitRun> commits(slots);
+    uint32_t misses = 0;
+    for (uint32_t s = slots; s-- > 0;) {
+      auto &r = runs[s];
+      commits[s] = {r.accept + 1, r.pos, s, uint32_t(plan.size())};
+      plan.insert(plan.end(), r.forced.begin(), r.forced.end());
+      misses += r.misses;
+    }
+    const uint32_t n = plan.size();
+    auto broken = plan;
+    ++broken.back().pos;
+    invalid([&] { m.step(broken.data(), n, true); });
+    if (slots == 2) {
+      broken = plan;
+      broken.back().slot = 1;
+      invalid([&] { m.step(broken.data(), n, true); });
+    }
+    const auto first = trace.record(m.step(plan.data(), n, true), n);
+    require(m.last_stats().misses == misses, "window miss count");
+    for (const auto &r : runs) {
+      const auto start = first + commits[r.slot].row0;
+      for (uint32_t i = 0; i <= r.depth; ++i) trace.comparisons.emplace_back(r.proposed[i], start + i);
+      uint32_t a = 0;
+      while (a < r.depth && trace.rows[start + a].front().token == r.forced[a + 1].token) ++a;
+      require(a == r.accept && trace.rows[start + a].front().token == r.greedy[a + 1].token, "correction or bonus");
+    }
+    invalid([&] { m.save_slot(0, cp.buffer); });
+    invalid([&] { m.load_slot(0, cp.buffer); });
+    invalid([&] { m.step(plan.data(), n, true); });
+    invalid([&] { m.commit_runs(nullptr, slots); });
+    invalid([&] { m.commit_runs(commits.data(), slots - 1); });
+    auto bad = commits;
+    auto reject = [&] { invalid([&] { m.commit_runs(bad.data(), slots); }); bad = commits; };
+    bad.back().n = 0;
+    reject();
+    bad.back().n = UINT32_MAX;
+    reject();
+    ++bad.back().pos0;
+    reject();
+    ++bad.back().row0;
+    reject();
+    bad.back().slot = slots;
+    reject();
+    if (slots == 2) {
+      bad.back() = bad.front();
+      reject();
+      m.commit_runs(commits.data(), slots);
+    } else {
+      m.commit(0, prefix, accept + 1);
+    }
+    invalid([&] { m.commit_runs(commits.data(), slots); });
+    for (const auto &r : runs) {
+      require(cp.save(r.slot, r.pos + r.accept + 1) == r.accepted, "accepted GDP/history");
+      require(target_cells(m, r.slot) == r.cells, "accepted KV/index");
+      // Consume the correction or bonus, overwrite the entire tail and read past it.
+      for (uint32_t i = r.accept + 1; i <= r.depth + 1; ++i)
+        trace.comparisons.emplace_back(r.solo[i], trace.record(m.step(&r.greedy[i], 1)));
+      require(cp.save(r.slot, r.pos + r.depth + 2) == r.final, "continued GDP/history");
+      require(target_cells(m, r.slot) == r.final_cells, "continued KV/index");
+    }
+    std::printf("window slots=%u rows=%u depth=%u accepted=%u peer=%u misses=%u GDP/history/KV/index OK\n",
+                slots, n, depth, accept, slots == 2 ? runs[1].accept : 0, misses);
+  };
+  if (slots == 1) {
+    for (uint32_t d = 1; d <= 3; ++d)
+      for (uint32_t a = 0; a <= d; ++a) trial(d, a);
+    trial(7, 1);
+    StepIn past{0, prefix + 9, tokens.back()};
+    invalid([&] { m.step(&past, 1, true); });
+    cp.restore(0, prefix, runs[0].base);
+    const auto &rows = runs[0].greedy;
+    trace.comparisons.emplace_back(runs[0].solo[0], trace.record(m.step(rows.data(), 1)));
+    trace.comparisons.emplace_back(runs[0].solo[1], trace.record(m.step(rows.data() + 1, 1)));
+    auto over = std::vector<StepIn>(rows.begin() + 2, rows.end());
+    over.push_back(past);
+    invalid([&] { m.step(over.data(), STEP_MAX_ROWS, true); });
+    require(cp.save(0, prefix + 2) == runs[0].accepted, "context overflow changed state");
+  } else {
+    trial(3, 0);
+    trial(3, 2);
+    trial(1, 1);
+  }
+}
 }  // namespace
 
 int main(int argc, char **argv) try {
-  require(argc >= 3 && argc <= 5, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [long-tokens.bin]]");
+  require(argc >= 3 && argc <= 6, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [long-tokens.bin [window-slots]]]");
   engine::Options opt;
   opt.max_cards = opt.slots = 2;
   if (argc >= 4) {
@@ -246,22 +408,34 @@ int main(int argc, char **argv) try {
   if (argc == 5) opt.slots = STEP_MAX_ROWS;
   opt.max_ctx = 4096;
   opt.prompt_chunk = 256;
+  if (argc == 6) {
+    require(std::string(argv[5]) == "1" || std::string(argv[5]) == "2", "window slots");
+    opt.slots = argv[5][0] - '0';
+    opt.max_ctx = 2056;
+    opt.prompt_chunk = 2048;
+  }
   opt.routing_profile = argv[2];
   Trace trace;
   trace.start();
   const engine::SafetensorsSource source(argv[1]);
-  auto model = engine::nemochonk::open(source, opt);
+  auto model = argc == 6 ? engine::nemochonk::open_verifier(source, opt) : engine::nemochonk::open(source, opt);
   const auto info = model->info();
   require(info.cards == opt.max_cards && info.vocab == 262144 && model->prompt_chunk() == opt.prompt_chunk,
           "unexpected Nano configuration");
   for (uint32_t i = 0; i < info.cards; ++i) require(info.device_bytes[i] != 0, "empty card");
-  if (argc == 5)
+  if (argc == 6) {
+    std::printf("device_B=%zu,%zu\n", size_t(info.device_bytes[0]), size_t(info.device_bytes[1]));
+    windows(*model, trace, argv[4], opt.slots);
+  } else if (argc == 5)
     batches(*model, trace, argv[4]);
   else
     exercise(*model, trace);
   model.reset();
   trace.verify(info.vocab, opt.candidates);
-  if (argc == 5)
+  if (argc == 6)
+    std::printf("Nano windows: %zu full logits comparisons, %zu candidate lists OK\n", trace.comparisons.size(),
+                trace.rows.size());
+  else if (argc == 5)
     std::printf("Nano batches: %u cards, permuted slots, mixed prefixes, misses and full logits OK\n", info.cards);
   else
     std::printf("Nano slots: %u cards, checkpoint, page reuse, isolation and logits OK\n", info.cards);
