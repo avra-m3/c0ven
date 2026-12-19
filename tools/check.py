@@ -1,6 +1,6 @@
 """Check a change on the cards: GPU tests, served runs against main in ABBA order, the edge cases, and a verdict.
 
-    uv run --locked python tools/check.py --a <main checkout> --model <first shard> --out <dir>
+    python3 -I tools/check.py --a <main checkout> --model <first shard> --out <dir>
 
 Run from the change's checkout (B); both checkouts are built (`build/`) and have their `.venv`. The steps, scenarios
 and verdicts are TESTING.md's, section "Checking a change". It stops at the first failure and writes `results.jsonl`
@@ -33,12 +33,10 @@ from typing import Any, cast
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from engine import process
-from engine.models import qwen_family, select
 from tools import fixtures
 
-type Body = dict[str, Any]
-type Rec = dict[str, Any]
+Body = dict[str, Any]
+Rec = dict[str, Any]
 
 # Every configuration puts the expert arena in the host's reserved huge pages (`--hugepages`, OPTIONS.md), so the memory
 # plan counts them as room for it; a host without them keeps the arena in ordinary memory.
@@ -262,7 +260,7 @@ class Client:
                 k: body["core"][k] for k in ("layer_drafts", "layer_accepted", "lookup_drafts", "lookup_accepted")
             }
             return counts if all(type(v) is int and v >= 0 for v in counts.values()) else {}
-        except OSError, http.client.HTTPException, KeyError, TypeError:
+        except (OSError, http.client.HTTPException, KeyError, TypeError):
             return {}
 
     def send(self, scenario: str, mode: str, pid: str, body: Body, first: threading.Event | None = None) -> Rec:
@@ -486,7 +484,7 @@ def descendants(pid: int) -> list[int]:
         if d.name.isdigit():
             try:
                 ppid = int((d / "stat").read_text().rsplit(")", 1)[1].split()[1])
-            except OSError, IndexError, ValueError:
+            except (OSError, IndexError, ValueError):
                 continue
             children.setdefault(ppid, []).append(int(d.name))
     out: list[int] = []
@@ -558,6 +556,8 @@ def _file(label: str, path: Path) -> None:
 
 
 def _model(label: str, path: Path, profile: str) -> None:
+    from engine.models import qwen_family, select  # noqa: PLC0415
+
     _file(label, path)
     try:
         table = qwen_family.file_table(path, None)
@@ -664,10 +664,14 @@ class Check:
                 )
             if not self.args.no_served:
                 self._served_inputs(digests, listed)
+        except ImportError as exc:
+            raise Stop(f"GGUF preflight needs the project dependencies ({exc}); run uv sync --locked") from exc
         except (ValueError, OSError) as exc:
             raise Stop(str(exc)) from exc
 
     def _test_inputs(self) -> None:
+        from engine.models import qwen_family  # noqa: PLC0415
+
         args = self.args
         qwen_family.file_table.cache_clear()
         env = os.environ | self.test_env
@@ -689,6 +693,9 @@ class Check:
                 self.test_env[key] = str(directory)
 
     def _served_inputs(self, digests: fixtures.Digests, listed: set[Path]) -> None:
+        from engine import process  # noqa: PLC0415
+        from engine.models import qwen_family  # noqa: PLC0415
+
         args = self.args
         _model("--model", args.model, args.test_profile)
         try:
@@ -711,11 +718,24 @@ class Check:
 
         claim = {"prompt": "long", "near-full": "long-two"}.get(args.claim)
         pins = {p: (size, h) for s, (p, size, h) in LONG_FILES.items() if s == claim or not self.skip.get(s)}
-        vision = self.b / "reference/qwen4/vision" if self.qwen4 else self.ref_dir / "vision"
         fixtures.verify(self.ref_dir, digests, pins=pins)
+        if self.qwen4:
+            projector = args.model.parent / "mmproj-BF16.gguf"
+            vision = self.b / "reference/qwen4/vision"
+        else:
+            directory = Path(os.environ.get("FLASH_MODEL_DIR", "/models")).resolve()
+            self.test_env["FLASH_MODEL_DIR"] = str(directory)
+            projector = directory / "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+            vision = self.ref_dir / "vision"
+        _file("encoder projector", projector)
+        if not os.access(projector, os.R_OK):
+            raise Stop(f"cannot read encoder projector: {projector}")
+        vision = vision.resolve()
         if not vision.is_dir():
             raise Stop(f"missing encoder reference directory: {vision}")
         listed |= fixtures.verify(vision, digests, pins=fixtures.QWEN4_VISION if self.qwen4 else fixtures.FLASH_VISION)
+        # Match directory aliases, but keep a distinct name for an unlisted symlink to a listed answer.
+        listed = {path.parent.resolve() / path.name for path in listed}
         for path in vision.iterdir():
             if path.name.endswith(".emb") and path not in listed:
                 raise Stop(f"unlisted encoder reference: {path}")
@@ -1109,7 +1129,9 @@ class Check:
             "| Step | What ran | Verdict |",
             "| --- | --- | --- |",
         ]
-        lines += [f"| {s.name} | {s.ran.replace('|', r'\|')} | {s.verdict} |" for s in self.steps]
+        for step in self.steps:
+            ran = step.ran.replace("|", r"\|")
+            lines.append(f"| {step.name} | {ran} | {step.verdict} |")
         lines += [
             "",
             "| Run | Arm | Config | Start (UTC) | Scenario | Time, s | First token, s | Decode, tokens/s | "
@@ -1189,6 +1211,14 @@ def main() -> None:
         for name in ("qwen4_dflash_dir", "qwen4_mtp_dir"):
             if (path := getattr(a, name)) is not None:
                 setattr(a, name, path.resolve())
+    # The standalone entry point also runs under an isolated system Python. Only the GGUF checks need the venv.
+    if __name__ == "__main__":
+        venv = Path(__file__).resolve().parents[1] / ".venv"
+        python = venv / "bin/python"
+        if python.is_file() and Path(sys.prefix).resolve() != venv.resolve():
+            os.execv(python, [str(python), "-I", __file__, *sys.argv[1:]])
+        if sys.version_info < (3, 14):
+            p.error("GGUF preflight needs Python 3.14 and the project dependencies; run uv sync --locked")
     raise SystemExit(Check(a).main())
 
 

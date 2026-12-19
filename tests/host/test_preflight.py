@@ -3,6 +3,7 @@
 import hashlib
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -35,6 +36,9 @@ def assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("CHECK_MODEL", "flash.gguf")
     monkeypatch.setenv("FLASH_REF_DIR", str(tmp_path))
+    monkeypatch.setenv("FLASH_MODEL_DIR", str(tmp_path / "models"))
+    (tmp_path / "models").mkdir()
+    (tmp_path / "models/mmproj-Qwen3.8-Flash-Next-BF16.gguf").write_bytes(b"projector")
     _model(tmp_path / "flash.gguf", 2560)
     _model(tmp_path / "qwen.gguf", 2048)
     (tmp_path / "reference").mkdir()
@@ -62,6 +66,31 @@ def _run(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
 
 def test_preflight_only(assets: Path, monkeypatch: pytest.MonkeyPatch):
     assert _run(monkeypatch, "--preflight-only") == 0
+
+
+def test_isolated_entry_point(assets: Path):
+    script = Path(__file__).resolve().parents[2] / "tools/check.py"
+    cmd = [sys.executable, "-I", "-S", str(script)]
+    help_text = subprocess.run([*cmd, "--help"], capture_output=True, text=True, check=True)
+    assert "--preflight-only" in help_text.stdout
+
+
+def test_symlinked_vision(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    vision = assets / "vision"
+    vision.rename(assets / "rows")
+    vision.symlink_to("rows")
+    assert _run(monkeypatch, "--preflight-only") == 0
+    (vision / "copy.emb").write_bytes(b"\x03")
+    assert _run(monkeypatch, "--preflight-only") == 1
+    assert "unlisted encoder reference" in capsys.readouterr().out
+
+
+def test_flash_projector(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    projector = assets / "models/mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+    projector.rename(assets / projector.name)
+    assert _run(monkeypatch, "--preflight-only") == 1
+    assert f"encoder projector: missing or not a regular file: {projector}" in capsys.readouterr().out
+    assert _run(monkeypatch, "--preflight-only", "--no-served") == 0
 
 
 def test_long_size(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
@@ -164,6 +193,10 @@ def test_qwen4_drafters(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: p
     bad = "--engine-arg=--draft-dir=missing"
     assert _run(monkeypatch, *args, bad) == 1
     assert f"--draft-dir: missing or not a directory: {assets}/missing" in capsys.readouterr().out
+    (assets / "models/mmproj-BF16.gguf").write_bytes(b"wrong directory")
+    assert _run(monkeypatch, *args) == 1
+    assert f"encoder projector: missing or not a regular file: {assets}/mmproj-BF16.gguf" in capsys.readouterr().out
+    (assets / "mmproj-BF16.gguf").write_bytes(b"projector")
     assert _run(monkeypatch, *args, "--engine-arg=--draft-dir=df") == 0
     (assets / "reference/qwen4/vision/vid64.emb").write_bytes(b"candidate")
     assert _run(monkeypatch, *args) == 1

@@ -10,7 +10,7 @@ import sys
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple, TypeGuard, cast
 
-type _Record = dict[str, object]
+_Record = dict[str, object]
 
 _SOURCES = ("input_provenance", "reference_implementation", "tolerance_source")
 _TEXT = (

@@ -155,9 +155,11 @@ checkout (A), and stops at the first failure. Both trees are built first. Each r
 `/v1/chat/completions`, greedy, and the A arm runs inside the check, so nothing waits on stored results from main.
 
 ```bash
-uv run --locked python tools/check.py --a <main checkout> --model <first shard> --out <dir> [--claim decode|prompt|near-full] [--rounding]
+python3 -I tools/check.py --a <main checkout> --model <first shard> --out <dir> [--claim decode|prompt|near-full] [--rounding]
 ```
 
+The command accepts system Python 3.11 or later. `--help` needs only the standard library. GGUF checks use
+the runner checkout's `.venv` when present (`uv sync --locked`), otherwise the current project environment.
 Before queuing work, run the same command with `--preflight-only`. It needs no GPU. A normal check repeats
 preflight before step 2. `--no-served` omits the server and edge inputs. A claim still needs its long prompt
 even if `--skip` excludes that edge.
@@ -167,6 +169,8 @@ Repeat `--fixture-case ID` to select cases (default: all). The root defaults to 
 edge requires the `.grid`, `.u8` and `.emb` files for `img8` on both profiles and `img64`, `img252`, `vid64`
 and `vid252` on Flash-Next. `tools/fixtures.py` pins these files. Any additional `.emb` in the selected
 directory must be an `expected_files` entry. The encoder tries a fixed list of names and uses the ones present.
+The Flash-Next encoder reads `mmproj-Qwen3.8-Flash-Next-BF16.gguf` in `FLASH_MODEL_DIR` (default `/models`).
+The Qwen4 encoder reads `mmproj-BF16.gguf` beside `QWEN4_35B_GGUF`.
 
 For Qwen4, pass `--test-profile qwen4` and the Qwen4 first shard to `--model` or `QWEN4_35B_GGUF`.
 Keep `FLASH_MODEL` (or its fallback `CHECK_MODEL`) on Flash-Next for `qgemm_test`. The profile runs the shared
