@@ -18,8 +18,11 @@ _STEP_DEVICE = (MAX_STEP_SLOTS - 1) * 4 * (131_072 + 8 * 32 * (256 + 2))
 _PACKET = 256 * 1024
 
 
-def memory_plan(memory: ModelMemory, options: PlanOptions) -> MemoryPlan:
-    """Plan Nano's device KV pool and per-slot GDP. Raise PlanError for invalid sizes or a short budget."""
+def memory_plan(memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int = 2368) -> MemoryPlan:
+    """Plan Nano's device KV pool and per-slot GDP. prompt_chunk bounds captured draft input rows.
+
+    Raise PlanError for invalid sizes or a short budget.
+    """
     draft = bool(memory.draft_per_card)
     if draft and not options.draft:
         raise PlanError("use a text-only Nano table without drafting")
@@ -44,12 +47,15 @@ def memory_plan(memory: ModelMemory, options: PlanOptions) -> MemoryPlan:
     pool = pages * PAGE_CELLS * (memory.kv_cell_per_card + memory.indexer_cell_per_card)
     working = memory.working_per_card if options.working_per_card is None else options.working_per_card
     if draft:
-        # Prospective only. One sequential MQA pool, replicated KV and page-striped index.
+        if not 0 < prompt_chunk <= 131072:
+            raise PlanError("invalid Nano draft prompt capacity")
+        # One sequential MQA pool, replicated KV and page-striped index.
         pool += pages * PAGE_CELLS * (2 * 256 * 2 + 128 * 2 // memory.cards)
         # Budget a GDP commit choice for every verification row, even for a single writer.
         # The target working estimate already includes eight logit and softmax rows.
         rows = MAX_STEP_SLOTS
-        hidden = (options.slots + 2 * rows) * 3072 * 2
+        # Deferred target per slot, two feedback banks and the entire padded target capture.
+        hidden = (options.slots + 2 * rows + -(-prompt_chunk // rows) * rows) * 3072 * 2
         # Estimate extra input/peer partials and index scores. Reuse target mixer and MoE scratch.
         scratch = rows * (2 * 3072 + options.context) * 4
         working += rows * memory.state_per_card + hidden + scratch
@@ -133,7 +139,7 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
         resident_cells=context,
         kv_cell_host=0,
         draft_kv_host=0,
-        checkpoint_bytes=state + 4,  # Nano::save_slot appends the uint32 position.
+        checkpoint_bytes=state + (3072 * 2 if draft else 0) + 4,  # Deferred BF16 row, then uint32 position.
         max_context=context,
         ngram_bytes=0,
         ssd_tier=True,
