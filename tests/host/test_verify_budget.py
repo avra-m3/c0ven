@@ -67,6 +67,16 @@ def test_cap_never_splits_a_block_or_counts_a_build_twice():
     assert [b.cumulative for b in budget.blocks] == [0, 0, 0]
 
 
+def test_zero_cost_block_fits_at_the_cap_only_with_a_verified_build():
+    case = replace(EDGE, mandatory=True)
+    history = History(PROFILE, {"B": 20}, {(SINGLE, ("edge",), "B"): Leg(0, 0, 0, 0)})
+    budget = plan((case,), PROFILE, history, target=30, elapsed=20, cap=20, built=frozenset({"B"}))
+    assert not budget.uncovered
+    assert budget.blocks[0].seconds == 0
+    assert budget.blocks[0].cumulative == 20
+    assert plan((case,), PROFILE, history, target=30, elapsed=20, cap=20).uncovered == (case,)
+
+
 def test_resume_charges_actual_elapsed_time_even_after_an_interruption():
     elapsed = 83  # First block finished later than estimated.
     resumed = plan((KL, EDGE), PROFILE, HISTORY, target=120, cap=107, elapsed=elapsed, built=frozenset({"A", "B"}))

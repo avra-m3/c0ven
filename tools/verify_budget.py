@@ -203,7 +203,7 @@ def plan(
         reason = None
         if stopped:
             reason = "not reached after mandatory block"
-        elif cap is not None and (cumulative is None or cumulative >= cap or finish is None or finish > cap):
+        elif cap is not None and (finish is None or finish > cap):
             reason = "unknown cost under hard cap" if finish is None else "hard cap"
             stopped = case.mandatory
         elif not case.mandatory:
