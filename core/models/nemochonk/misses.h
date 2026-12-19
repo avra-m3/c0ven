@@ -38,6 +38,8 @@ class Misses {
   // Host BF16 [rows,768] to unweighted float [rows,10,768]. Writes only submitted ranks.
   // Keep buffers alive and get the result (or read error) before the next submit.
   std::future<MissStats> execute(const uint16_t *input, float *output);
+  // Same buffers as execute. The caller services an already submitted GPU step.
+  MissStats compute(const uint16_t *input, float *output);
 
  private:
   struct Pending;

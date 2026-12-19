@@ -1,4 +1,4 @@
-// Nano trunk mixers. Calls complete on all cards before returning.
+// Nano trunk mixers. Standalone calls complete on all cards before returning.
 #pragma once
 
 #include <cstddef>
@@ -8,6 +8,8 @@
 #include "models/nemochonk/gdp.h"
 
 namespace engine::nemochonk {
+
+class Pair;
 
 class Mixers {
  public:
@@ -54,9 +56,11 @@ class Mixers {
   // Both device BF16 buffers have 3072 columns and capacity rounded up to eight rows.
   void run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized,
            uint16_t *output, const GdpCapture *capture = nullptr, uint32_t slot = 0);
-  // Same contract on two cards, with one input and output per card.
+  // Same contract on two cards. For one decode row, chain borrows buffers until wait()
+  // and advances *next_round. All chained mixers share one slot and position.
   void run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized0,
-                const uint16_t *normalized1, uint16_t *output0, uint16_t *output1, uint32_t slot = 0);
+                const uint16_t *normalized1, uint16_t *output0, uint16_t *output1, uint32_t slot = 0,
+                Pair *chain = nullptr, uint32_t *next_round = nullptr);
 
  private:
   struct Impl;

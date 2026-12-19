@@ -7,6 +7,8 @@
 
 namespace engine::nemochonk {
 
+class Pair;
+
 struct Routes {
   const int32_t *ids;
   const float *weights;
@@ -29,8 +31,8 @@ struct MoeTimes {
   // FFN and waits), intersected with the union of reads and CPU work (prompt:
   // copies instead of CPU work). read_overlap_ms uses only the reads.
   double overlap_ms = 0, read_overlap_ms = 0;
-  // Join is the pending CPU future's tail after list synchronization. Wall
-  // spans MoE entry through the final route add, excluding the residual writer.
+  // Join is the CPU future's tail after list synchronization. In a chain,
+  // join and wall are the slower card's device join kernel and MoE span.
   double join_ms = 0, wall_ms = 0;
   // Prompt transfers count distinct experts, while gpu/host/disk count routed ranks.
   uint32_t staged_host = 0, staged_disk = 0, stage_batches = 0;
@@ -59,6 +61,18 @@ class Moe {
                     const uint16_t *post0, const uint16_t *post1, uint16_t *sum0, uint16_t *sum1,
                     uint16_t *output0, uint16_t *output1, const Routes *forced, bool prompt = false);
   Router::Selection selected(uint32_t card = 0) const;
+
+  // At most eight sparse candidate exchanges in addition to the 73 mandatory rounds.
+  static constexpr uint32_t rounds = 81, layers = 28;
+  struct IO {
+    const uint16_t *pre, *post;
+    uint16_t *sum, *output;
+  };
+  void record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO first, IO second,
+              const Routes *forced, bool timed);
+  // After submit, handle CPU ranks in order while both lists run. Always drain before reuse.
+  double service(Pair &chain);
+  MoeTimes result(uint32_t index) const;
 
  private:
   struct Impl;

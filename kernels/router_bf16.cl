@@ -38,7 +38,14 @@ __kernel void route_sum(__global const float *products, __global const float *pr
     uint job = row * RT_USED + k;
     uint j = job * 768 + col;
     // A decode miss already spans the full intermediate width.
-    float x = on_host[job] ? misses[j] : products1 ? products[j] + products1[j] : products[j];
+    float x;
+    if (on_host[job]) {
+      // The CPU can publish while this list runs. Acquire again on each consuming work-item.
+      atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+      x = ((volatile __global const float *)misses)[j];
+    } else {
+      x = products1 ? products[j] + products1[j] : products[j];
+    }
     v = fma(x, weights[job], v);
   }
   sum[i] = f32_to_bf16(v);
