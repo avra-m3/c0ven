@@ -82,6 +82,34 @@ says otherwise.
 **A test whose data is missing, or fails its sha256 check, skips and names the file. It never passes**
 ([ADR-0012](adr/0012-correctness-reference.md), decision 5). A run reports how many tests it skipped.
 
+### Verify a fixture bundle
+
+With a local bundle and its trusted JSON manifest, run on CPU, offline:
+
+```bash
+uv run --locked python -m tools.fixtures verify --manifest manifest.json --root bundle
+```
+
+Repeat `--case ID` to check selected cases. The default is all cases. `--json` prints one object with the exit
+`code` and either the verified `cases` or the first `error` with `case` and `path` (null when unavailable).
+Exit codes: 0 verified, 2 invalid manifest or arguments, 3 unknown schema version, 4 duplicate ID, 5 empty
+selection or unknown ID, 6 unsafe path, 7 missing or unreadable file, 8 wrong size, 9 wrong SHA-256.
+
+The manifest has `schema_version` (integer `1`) and `cases` (array). Each case requires all these fields:
+
+- A unique nonempty string `id`. Text fields: `model_family`, `quantization`, `input_provenance`, `licence`,
+  `preprocessing`, `reference_implementation`, `reference_revision`, `build_flags` and `tolerance_source`.
+- Integer `seed` and an array of zero-based token `positions`.
+- Arrays of files: `model_shards`, `projector`, `tokenizer`, `template`, `drafter`, `inputs` and `expected_files`.
+  List each shard and each drafter file separately. A tokenizer embedded in a shard can name the same file.
+  For an encoder case, `.grid` and `.u8` are inputs and `.emb` holds the expected rows.
+
+Use `null` for unknown metadata and `[]` for an unused role. `id` and a nonempty `expected_files` are mandatory.
+Every file requires `path` (slash-separated, relative to the bundle root, no `..` or links outside it),
+`size` in bytes, `sha256` (64 lowercase hex digits) and `dimensions` (positive integers in axis order,
+`[]` for unshaped data or `null` if unknown). Verification checks the listed files' sizes and hashes.
+It does not infer missing provenance or decode tensor shapes.
+
 ## Where tests run
 
 Level 1 runs anywhere, without a card. With the container, every kernel can also be compiled with `ocloc`.
