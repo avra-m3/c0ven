@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from tools.verify_budget import Case, History, Leg, Profile, Setup, plan
-from tools.verify_resume import Boundary, Comparison, Served, Stream, complete, freeze, recover
+from tools.verify_resume import Boundary, CandidateFailure, Comparison, Served, Stream, complete, freeze, recover
 
 PROFILE = Profile("local", ("first", "second"), "driver", "runtime", "mask", "peer", "recipe")
 SETUP = Setup("deployed", "seed", "warm")
@@ -58,7 +58,7 @@ def _attempt(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
     def server(leg: int, arm: str, run: int) -> None:
         log = f"server-{attempt}-{run:02}-{arm}-deployed.log"
         (directory / log).write_text(f"loaded {run}\n")
-        engine = {"cards": 2, "pid": 100 + run}
+        engine = {"cards": "2", "pid": str(100 + run)}
         process = f"{100 + run}:777"
 
         def emit(kind: str, scenario: str, **payload: Any) -> None:
@@ -258,7 +258,7 @@ def test_mixed_full_legs_do_not_make_a_pair(tmp_path: Path, evidence: tuple[Path
         (7, "payload.failures", ["bad"]),
         (15, "payload.mem_low_gib", 4),
         (15, "payload.swapped_pages", 5),
-        (31, "payload.engine", {"cards": 1, "pid": 108}),
+        (31, "payload.engine", {"cards": "1", "pid": "108"}),
     ],
 )
 def test_invalid_event_cannot_be_sealed(
@@ -273,6 +273,63 @@ def test_invalid_event_cannot_be_sealed(
     with pytest.raises(ValueError, match="invalid block evidence"):
         complete(tmp_path, PLAN, 2, 17, END)
     assert not (path.parent / "receipt.json").exists()
+
+
+@pytest.mark.parametrize("location", ["before", "after", "end"])
+@pytest.mark.parametrize("cards", ["1", "02", "2 ", "+2", "2.0", True, 2.0, None])
+def test_exact_topology_at_each_boundary(
+    tmp_path: Path, evidence: tuple[Path, list[Row]], location: str, cards: object
+):
+    path, rows = evidence
+    sample = rows[7]["payload"] if location == "end" else rows[3]["payload"][location]
+    sample["engine"] = dict(sample["engine"], cards=cards)
+    _write(path, rows)
+    with pytest.raises(ValueError, match="unexpected card count"):
+        complete(tmp_path, PLAN, 2, 17, END)
+
+
+@pytest.mark.parametrize("cards", ["1", 1, True])
+def test_single_device_is_not_a_boolean(tmp_path: Path, cards: str | int):
+    single = replace(PLAN, profile=replace(PROFILE, devices=("second",)))
+    freeze(tmp_path, single)
+    path, rows = _attempt(tmp_path)
+    for row in rows:
+        row["plan_id"] = single.plan_id
+        payload = row["payload"]
+        if row["kind"] == "scenario_counters":
+            for key in ("before", "after"):
+                payload[key]["engine"]["cards"] = cards
+        elif row["kind"] == "end":
+            payload["engine"]["cards"] = cards
+    _write(path, rows)
+    if cards is True:
+        with pytest.raises(ValueError, match="unexpected card count"):
+            complete(tmp_path, single, 2, 17, END)
+    else:
+        complete(tmp_path, single, 2, 17, END)
+        assert recover(tmp_path, single, 2, 17, NOW) == (SHORT, MIXED)
+
+
+@pytest.mark.parametrize("baseline_ms", [800, 500, 400])
+def test_retain_slower_candidate(tmp_path: Path, evidence: tuple[Path, list[Row]], baseline_ms: int):
+    path, rows = evidence
+    for index in (2, 26):
+        request = rows[index]["payload"]
+        sent = request["finish_ns"] - baseline_ms * 1_000_000
+        request.update(send_ns=sent, arrivals_ns=[sent + 100_000_000], ttft=0.1, seconds=baseline_ms / 1000)
+    _write(path, rows)
+    if baseline_ms == 400:
+        # Both B legs take more than twice A's time. The hard stop must survive a restart.
+        with pytest.raises(CandidateFailure, match="run 6: short"):
+            complete(tmp_path, PLAN, 2, 17, END)
+        with pytest.raises(CandidateFailure, match="run 7: short"):
+            recover(tmp_path, PLAN, 2, 17, NOW)
+    else:
+        complete(tmp_path, PLAN, 2, 17, END)
+        assert recover(tmp_path, PLAN, 2, 17, NOW) == (SHORT, MIXED)
+    receipt = json.loads((path.parent / "receipt.json").read_bytes())
+    assert receipt["slower"] == ["short"]
+    assert len(receipt["candidate_failures"]) == (2 if baseline_ms == 400 else 0)
 
 
 @pytest.mark.parametrize("part", ["events", "log", "receipt", "plan", "end"])
