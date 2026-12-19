@@ -1,7 +1,7 @@
 # NemoChonk Nano preview
 
-**Two Intel Arc Pro B60s serve [43.92 decode tokens/s](#served-split-with-chained-decode)
-on average with one slot.** One Intel Arc Pro B60 serves 27.36 decode tokens/s with
+**Two Intel Arc Pro B60s serve [44.35, 81.28 and 152.23 aggregate decode tokens/s](#served-batched-split)
+with one, two and eight slots after 128 prompt tokens.** One Intel Arc Pro B60 serves 27.36 decode tokens/s with
 [23 GiB of HugeTLB backing](#one-b60-with-freed-host-memory). The
 one-slot control uses the calibrated profile. It averages 26.83, 27.68
 and 27.56 tokens/s after prompts of 128, 2,048 and 8,192 tokens.
@@ -86,10 +86,7 @@ replicated router and latent products for MoE. Charge the remaining
 8.999 ms per row, including state, attention, transfers, distinct experts
 and exposed CPU waits. Assume unchanged overlap and no expert reuse.
 `13.740 + 8.999 × rows` gives 31.74 ms for two (15.87 ms/row) and
-49.74 ms for four (12.43 ms/row). Measure by actual batch width in the
-[served matrix](#served-benchmark-method) at one, two and maximum fitting
-slots. Report the [8,192-token scheduling gap](#served-split-with-chained-decode)
-separately: the baseline has no paired decode steps there.
+49.74 ms for four (12.43 ms/row).
 
 ### Solo and batched rows
 
@@ -112,6 +109,59 @@ The shared code passes 18 native tests before and after. The host suite
 passes 532 tests before and 533 after, including the new placement budget
 test. The driver-backed two-card Qwen short KL dump matches
 `checks-7d-qwen/head-short-driver/dump.bin` byte for byte over 4,955 positions.
+
+The [same-input gate](#same-input-mixer-checks) gives byte-identical
+short and long TSVs to `checks-7c4b`. Of 2,090 comparisons, 2,029 meet
+the literal 1.5× ratios on both placements. The same 61 miss on both.
+There are no split-only misses. All pass the original combined rule.
+
+## Served batched split
+
+`checks-7e1/` holds the [served matrix](#served-benchmark-method) at
+context 8,704. Eight slots fit, the API limit. All 99 streams return
+257 tokens without prefix reuse. The table gives mean aggregate tokens/s
+over three runs, the mean time between the earliest and latest first
+scheduler events, and ordinary decode steps summed over the runs.
+The step column reads `live rows × steps`. Prompt writers are separate.
+
+| Slots | Prompt | Prefill | Decode [range] | First gap (s) | Ordinary steps |
+|---:|---:|---:|---:|---:|---|
+| 1 | 128 | 110.01 | 44.35 [44.07–44.51] | 0 | 1 × 768 |
+| 1 | 2,048 | 397.93 | 43.87 [43.78–43.96] | 0 | 1 × 768 |
+| 1 | 8,192 | 401.25 | 43.17 [42.89–43.61] | 0 | 1 × 768 |
+| 2 | 128 | 111.88 | 81.28 [80.85–81.67] | <0.001 | 2 × 768 |
+| 2 | 2,048 | 396.53 | 43.89 [43.65–44.04] | 5.20 | 1 × 3, 2 × 765 |
+| 2 | 8,192 | 334.13 | 15.99 [15.29–16.40] | 26.14 | 1 × 1,535 |
+| 8 | 128 | 110.35 | 152.23 [148.83–155.73] | 4.42 | 8 × 768 |
+| 8 | 2,048 | 219.31 | 27.06 [25.94–28.37] | 69.46 | 1 × 1,398, 2 × 1,586, 3 × 511 |
+| 8 | 8,192 | 296.80 | 10.09 [10.09–10.10] | 196.76 | 1 × 5,629, 2 × 255 |
+
+At 128 tokens, two slots reach 1.84× the [serial rate](#served-split-with-chained-decode).
+The 1,533 paired steps in the two-slot run average 24.92 ms, or
+12.46 ms/row against the 15.87 ms estimate. Eight live rows take
+35.28 ms, or 4.41 ms/row. `NANO_STEP` measures the native call.
+Aggregate decode includes gaps from the first scheduler event to the
+last across all requests, so it can fall well below the native rate.
+
+No step in this matrix has four live rows. A separate four-slot control
+at 128 prompt tokens gives 768 four-row steps across three runs.
+They average 30.77 ms, or 7.69 ms/row against the 12.43 ms estimate.
+Aggregate decode is 130.13 [125.62–137.46] tokens/s (`control4.analysis.log`).
+The arena uses 13 GiB of locked 1 GiB HugeTLB pages, with no ordinary
+remainder or disk experts. System swap in/out is 6,956/5,478 pages.
+
+At 8,192 tokens the two-slot scheduler never pairs ordinary rows.
+With eight slots, 255 steps have two rows and none have more. The mean
+of individual stream rates is 41.18 and 39.60 tokens/s respectively
+(`results.log`). The gap between starts accounts for the low aggregate
+rate. At 2,048 tokens, two-slot response hashes swap between the first
+two repeats relative to the serial run. Both pairs occur in both builds.
+
+The one-, two- and eight-slot arenas use 12, 12 and 14 GiB of locked
+1 GiB HugeTLB pages with no ordinary remainder or disk experts. System
+swap in/out in pages is 12,548/4,942, 19,141/57,665 and 289,821/18,451.
+`review.log` gives backing, swap and Loki checks per run. No copy-engine
+or binding errors appear. External `xpu-smi` events recur.
 
 ## Served split with chained decode
 
