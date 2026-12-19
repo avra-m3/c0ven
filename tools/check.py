@@ -248,6 +248,35 @@ def reference_body(messages: dict[str, Rec], pid: str, tag: str, max_tokens: int
     return body
 
 
+def quick_requests(name: str, messages: dict[str, Rec]) -> tuple[str, list[tuple[str, Body]]]:
+    """Scheduling mode and ordered requests for one QUICK scenario. The late reader comes last.
+    Raise ValueError for other scenarios and KeyError for missing reference data.
+    """
+    if name == "short":
+        return "alone", [("gpqa-1", reference_body(messages, "gpqa-1", name, SHORT_TOKENS))]
+    if name == "four":
+        mode, ids = "at once", [f"agent-turn{i}" for i in range(1, 5)]
+    elif name == "mixed":
+        mode, ids = "writers then one", ["gpqa-2", "gpqa-3", "gpqa-4", "agent-turn2"]
+    else:
+        raise ValueError(f"unknown quick scenario {name}")
+    return mode, [(pid, reference_body(messages, pid, name, 512)) for pid in ids]
+
+
+def warmup_body() -> Body:
+    """Fresh chat body sent once before the measured requests in each leg."""
+    return {
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "max_tokens": 16,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+def request_bytes(body: Body) -> bytes:
+    """Encode a chat body exactly as sent. JSON encoding errors propagate."""
+    return json.dumps(body | {"temperature": 0, "stream": True, "stream_options": {"include_usage": True}}).encode()
+
+
 def file_body(row: Rec, max_tokens: int) -> Body:
     body: Body = {"messages": row["messages"], "max_tokens": max_tokens}
     if row.get("tools"):
@@ -328,8 +357,7 @@ class Client:
 
     def send(self, scenario: str, mode: str, pid: str, body: Body, first: threading.Event | None = None) -> Rec:
         """Buffer one greedy stream until flush. Signal first on output or an empty stream's end."""
-        body = body | {"temperature": 0, "stream": True, "stream_options": {"include_usage": True}}
-        request = json.dumps(body).encode()
+        request = request_bytes(body)
         with self.lock:
             request_id = f"{self.run.n}:{scenario}:{pid}:{mode}:{next(self._request_ids)}"
         arrivals: list[int] = []
@@ -544,12 +572,14 @@ def run_scenario(name: str, client: Client, messages: dict[str, Rec], ref_dir: P
 
     raw_before, before = client.snapshot()
     notes: list[Rec] = []
-    if name == "short":
-        client.send(name, "alone", *ref("gpqa-1", max_tokens=SHORT_TOKENS))
-    elif name == "four":
-        client.together(name, "at once", [ref(f"agent-turn{i}") for i in range(1, 5)])
-    elif name == "mixed":
-        client.after_first(name, "writers then one", [ref("gpqa-2"), ref("gpqa-3"), ref("gpqa-4")], ref("agent-turn2"))
+    if name in QUICK:
+        mode, requests = quick_requests(name, messages)
+        if name == "short":
+            client.send(name, mode, *requests[0])
+        elif name == "four":
+            client.together(name, mode, requests)
+        else:
+            client.after_first(name, mode, requests[:-1], requests[-1])
     elif name == "long":
         row: Rec = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
         client.send(name, "alone", str(row["id"]), file_body(row, 256))
@@ -888,6 +918,25 @@ class Step:
     verdict: str
 
 
+def server_command(tree: Path, model: Path, port: int, config: str, engine_args: Sequence[str]) -> list[str]:
+    """Fresh command for a checkout, first shard, HTTP port, CONFIGS key and wrapped engine flags.
+    Unknown configurations raise KeyError.
+    """
+    return [
+        str(tree / ".venv/bin/python"),
+        "-m",
+        "frontend",
+        "--model",
+        str(model),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        *CONFIGS[config][0],
+        *engine_args,
+    ]
+
+
 class Check:
     def __init__(self, a: argparse.Namespace) -> None:
         self.args = a
@@ -1180,19 +1229,7 @@ class Check:
 
     def command(self, arm: str, config: str) -> list[str]:
         """Return fresh server arguments for arm A or B. Unknown configurations raise KeyError."""
-        return [
-            str(self.tree(arm) / ".venv/bin/python"),
-            "-m",
-            "frontend",
-            "--model",
-            str(self.args.model),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(self.args.port),
-            *CONFIGS[config][0],
-            *self.engine_args,
-        ]
+        return server_command(self.tree(arm), self.args.model, self.args.port, config, self.engine_args)
 
     def for_attempt(self, out: Path, plan_id: str, attempt: int, block: int) -> Check:
         """Bind one round to an admitted directory, frozen digest and one-based attempt and block.
@@ -1322,16 +1359,7 @@ class Check:
                 loaded = {"engine": metrics["engine"]}
                 initial_engine = metrics.get("engine") if isinstance(metrics.get("engine"), dict) else {}
                 active = "warm-up"
-                client.send(
-                    "warm-up",
-                    "alone",
-                    "warm-up",
-                    {
-                        "messages": [{"role": "user", "content": "What is the capital of France?"}],
-                        "max_tokens": 16,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                    },
-                )
+                client.send("warm-up", "alone", "warm-up", warmup_body())
                 client.flush()
                 for s in scenarios:
                     if run.failures:
