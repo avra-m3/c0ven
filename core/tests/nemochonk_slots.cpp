@@ -39,12 +39,12 @@ struct Trace {
     fs::remove_all(dir, ec);
   }
 
-  void start() {
+  void start(bool residuals = false) {
     auto path = (fs::temp_directory_path() / "nano-slots-XXXXXX").string();
     require(mkdtemp(path.data()), "cannot create trace directory");
     dir = path;
     // Keep the head outputs without writing every trunk layer to disk.
-    fs::create_symlink("/dev/null", dir / "residuals.bin");
+    if (!residuals) fs::create_symlink("/dev/null", dir / "residuals.bin");
     require(!setenv("NANO_TRACE_DIR", dir.c_str(), 1) && !setenv("NANO_AUDIT_STATE", "1", 1), "trace setup");
   }
 
@@ -83,6 +83,7 @@ struct Checkpoints {
   Model &m;
   size_t bytes = m.slot_state_bytes();
   uint8_t *buffer = static_cast<uint8_t *>(m.alloc_pinned(bytes));
+  std::vector<std::vector<uint32_t>> mappings{};
   ~Checkpoints() { m.free_pinned(buffer); }
 
   State save(uint32_t slot, uint32_t pos) {
@@ -95,6 +96,7 @@ struct Checkpoints {
   void restore(uint32_t slot, uint32_t pos, const State &state) {
     m.reset_slot(slot);
     require(save(slot, 0) == State(bytes), "reset left recurrent state");
+    if (!mappings.empty()) m.set_pages(slot, 0, mappings.at(slot).data(), mappings[slot].size());
     std::memcpy(buffer, state.data(), bytes);
     m.load_slot(slot, buffer);
     require(save(slot, pos) == state, "checkpoint round trip");
@@ -269,6 +271,7 @@ void windows(Model &m, Trace &trace, const char *path, uint32_t slots) {
     std::vector<uint32_t> pages(m.pages_per_slot());
     for (uint32_t i = 0; i < pages.size(); ++i) pages[i] = (s + 1) * m.pages_per_slot() - 2 - (i & ~1u) + i % 2;
     m.set_pages(s, 0, pages.data(), pages.size());
+    cp.mappings.push_back(pages);
     Model::PromptRun prompt{s, 0, tokens.data(), r.pos, -1, -1, -1};
     trace.record(m.prompt_runs(&prompt, 1));
     r.base = cp.save(s, r.pos);
@@ -395,6 +398,199 @@ void windows(Model &m, Trace &trace, const char *path, uint32_t slots) {
     trial(1, 1);
   }
 }
+// Reconstruct the independent three-stream replay input from the target trace,
+// before any readout, row gather, commit or shifted-token handling.
+struct Replay {
+  static constexpr size_t width = 3 * 3072;
+  std::vector<uint16_t> residual;
+  std::vector<int32_t> tokens;
+  std::array<size_t, 3> predictions{};
+  State cells;
+
+  void append(const Trace &trace, uint32_t trailing, const int32_t *ids, uint32_t n) {
+    const auto path = trace.dir / "residuals.bin";
+    std::ifstream file(path, std::ios::binary);
+    file.seekg(fs::file_size(path) - trailing * width * 2);
+    const auto start = residual.size();
+    residual.resize(start + n * width);
+    require(bool(file.read(reinterpret_cast<char *>(residual.data() + start), n * width * 2)), "target trace");
+    tokens.insert(tokens.end(), ids, ids + n);
+  }
+
+  void check(Model &m, Trace &trace) const {
+    State fresh;
+    const auto n = uint32_t(tokens.size() - 1);
+    require(residual.size() == n * width && cells.size() == n * (4 * 256 + 128) * 2, "draft replay size");
+    const auto start = trace.record(nemochonk::replay_draft(m, residual.data(), tokens.data(), n, fresh), 3);
+    require(cells == fresh, "draft K/V/index differ from full replay at " + std::to_string(n));
+    for (size_t j = 0; j < 3; ++j) trace.comparisons.emplace_back(predictions[j], start + j);
+    std::printf("full replay rows=%u live_bytes=%zu both K/V replicas and striped index exact\n", n, cells.size());
+  }
+};
+
+void histories(Model &m, Trace &trace, const char *path) {
+  using nemochonk::draft_cells;
+  Checkpoints cp{m};
+  require(cp.bytes == 28409856 + 6144 + 4 && !m.drafting(), "draft checkpoint or serving");
+  std::vector<int32_t> tokens(2056);
+  std::ifstream file(path, std::ios::binary);
+  require(bool(file.read(reinterpret_cast<char *>(tokens.data()), tokens.size() * 4)), "long tokens");
+  const uint32_t pages = m.pages_per_slot();
+  for (uint32_t s : {0u, 1u}) {
+    m.reset_slot(s);
+    auto &ids = cp.mappings.emplace_back(pages);
+    for (uint32_t p = 0; p < pages; ++p) ids[p] = (s + 1) * pages - 2 - (p & ~1u) + p % 2;
+    m.set_pages(s, 0, ids.data(), s ? pages : 512);
+  }
+  const auto &a = cp.mappings[0];
+  const auto &b = cp.mappings[1];
+  std::array<Replay, 2> runs;
+  Model::PromptRun first{0, 0, tokens.data(), 2020, -1, -1, -1};
+  trace.record(m.prompt_runs(&first, 1));
+  runs[0].append(trace, first.n, tokens.data(), first.n);
+  require(draft_cells(m, 0).size() == 2019 * 2304, "missing early prompt pairs");
+  Model::PromptRun pieces[]{{1, 0, tokens.data(), 27, -1, -1, -1},
+                            {0, 2020, tokens.data() + 2020, 27, -1, -1, -1}};
+  trace.record(m.prompt_runs(pieces, 2), 2);
+  runs[1].append(trace, 27 * 73, tokens.data(), 27);
+  runs[0].append(trace, 27, tokens.data() + 2020, 27);
+  std::array<uint32_t, 2> pos{2047, 27};
+  std::vector<Replay> references;
+  // Save all three predictions in slot order while reversing the feedback gather twice.
+  auto extend = [&](size_t start) {
+    for (uint32_t s : {0u, 1u}) {
+      runs[s].cells = draft_cells(m, s);
+      runs[s].predictions[0] = start + s;
+    }
+    StepIn rows[]{{1, pos[1], trace.rows[start + 1][0].token}, {0, pos[0], trace.rows[start][0].token}};
+    const uint32_t reverse[]{1, 0}, bad[]{1, 1};
+    invalid([&] { m.mtp_drafts(rows, 2, bad); });
+    const auto second = trace.record(m.mtp_drafts(rows, 2, reverse), 2);
+    for (uint32_t s : {0u, 1u}) {
+      runs[s].predictions[1] = second + 1 - s;
+      rows[s] = {s, pos[s] + 1, trace.rows[second + 1 - s][0].token};
+    }
+    if (pos[0] == 2047) {
+      invalid([&] { m.mtp_drafts(rows, 2, reverse); });
+      m.set_pages(0, 512, a.data() + 512, pages - 512);
+    }
+    const auto third = trace.record(m.mtp_drafts(rows, 2, reverse), 2);
+    invalid([&] { m.mtp_draft(0, pos[0] + 2, 1, 0); });
+    for (uint32_t s : {0u, 1u}) {
+      runs[s].predictions[2] = third + s;
+      require(runs[s].cells == draft_cells(m, s), "feedback changed committed cells");
+      references.push_back(runs[s]);
+    }
+  };
+  StepIn tails[]{{1, 26, tokens[27]}, {0, 2046, tokens[2047]}};
+  for (uint32_t s : {0u, 1u}) runs[s].tokens.push_back(tokens[pos[s]]);
+  m.draft_start(0, 2039);
+  trace.record(m.mtp_catchup_prompt(tails, 1, 27, {0}));
+  StepIn tail[8];
+  for (uint32_t i = 0; i < 8; ++i) tail[i] = {0, 2039 + i, tokens[2040 + i]};
+  const auto solo = trace.record(m.mtp_catchup_prompt(tail, 8, 54, {7}));
+  const uint32_t src[]{26, 53};
+  const auto start = trace.record(m.mtp_catchup(tails, 2, {1, 0}, src), 2);
+  trace.comparisons.emplace_back(solo, start);
+  trace.comparisons.emplace_back(solo - 1, start + 1);
+  extend(start);
+  auto window = [&](uint32_t left, uint32_t right) {
+    const uint32_t accepted[]{left, right};
+    StepIn plan[8];
+    CommitRun commits[2];
+    for (uint32_t s : {0u, 1u}) {
+      const auto row = 4 * (1 - s);
+      commits[s] = {accepted[s] + 1, pos[s], s, row};
+      plan[row] = {s, pos[s], runs[s].tokens.back()};
+      for (uint32_t j = 1; j <= 3; ++j)
+        plan[row + j] = {s, pos[s] + j, trace.rows[runs[s].predictions[j - 1]][0].token};
+    }
+    const auto base = trace.record(m.step(plan, 8, true), 8);
+    CommitRun bad[]{commits[0], commits[0]};
+    invalid([&] { m.commit_runs(bad, 2); });
+    bad[1] = commits[1];
+    bad[1].n = 5;
+    invalid([&] { m.commit_runs(bad, 2); });
+    for (uint32_t s : {0u, 1u}) require(draft_cells(m, s) == runs[s].cells, "invalid commit wrote history");
+    m.commit_runs(commits, 2);
+    invalid([&] { m.commit_runs(commits, 2); });
+    std::vector<StepIn> shifted;
+    std::vector<uint32_t> from, keep;
+    for (const auto &c : commits) {
+      auto &run = runs[c.slot];
+      run.tokens.pop_back();
+      for (uint32_t j = 0; j < c.n; ++j) {
+        const auto i = c.row0 + j;
+        run.append(trace, 8 - i, &plan[i].token, 1);
+        const auto next = j + 1 < c.n ? plan[i + 1].token : trace.rows[base + i][0].token;
+        shifted.push_back({c.slot, plan[i].pos, next});
+        from.push_back(i);
+      }
+      keep.push_back(shifted.size() - 1);
+      run.tokens.push_back(shifted.back().token);
+      pos[c.slot] += c.n;
+    }
+    auto wrong = from;
+    wrong.back() = wrong.front();
+    invalid([&] { m.mtp_catchup(shifted.data(), shifted.size(), keep, wrong.data()); });
+    invalid([&] { m.mtp_catchup(shifted.data(), shifted.size(), {keep[0], keep[0]}, from.data()); });
+    extend(trace.record(m.mtp_catchup(shifted.data(), shifted.size(), keep, from.data()), 2));
+    std::printf("native proposals forced acceptance=%u,%u reordered catch-up and feedback OK\n", left, right);
+  };
+  window(0, 3);
+  window(2, 1);
+
+  // Restore an aligned checkpoint with a shared head and two private tails.
+  const auto saved = cp.save(0, pos[0]);
+  const auto live = draft_cells(m, 0);
+  const auto boundary = pos[0] + 1;
+  StepIn last{0, pos[0], runs[0].tokens.back()};
+  trace.record(m.step(&last, 1));
+  const auto fork = cp.save(0, boundary);
+  const auto prefix = draft_cells(m, 0);
+  require(boundary == 2052, "aligned checkpoint");
+  m.reset_slot(1);
+  require(draft_cells(m, 1).empty(), "reset kept draft history");
+  std::memcpy(cp.buffer, fork.data(), cp.bytes);
+  m.load_slot(1, cp.buffer);
+  StepIn next{1, boundary, tokens[boundary]};
+  invalid([&] { m.step(&next, 1); });
+  m.set_pages(1, 0, a.data(), boundary / 4);
+  m.set_pages(1, boundary / 4, &b.back(), 1);
+  invalid([&] { m.step(&next, 1); });
+  m.copy_cells(a[512], b[512], 4);
+  m.set_pages(1, 512, &b[512], 1);
+  require(draft_cells(m, 1) == prefix, "aligned prefix copy");
+  const auto branch = trace.record(m.step(&next, 1));
+  const auto branch_cells = draft_cells(m, 1);
+  next.slot = 0;
+  next.token ^= 1;
+  trace.record(m.step(&next, 1));
+  require(draft_cells(m, 1) == branch_cells && draft_cells(m, 0) != branch_cells, "fork isolation");
+  m.reset_slot(1);
+  cp.restore(0, boundary, fork);
+  next.token ^= 1;
+  trace.comparisons.emplace_back(branch, trace.record(m.step(&next, 1)));
+  require(draft_cells(m, 0) == branch_cells, "fork replay");
+  cp.restore(0, pos[0], saved);
+  m.copy_cells(a[512], b[512], 3);
+  m.set_pages(0, 512, &b[512], 1);
+  trace.record(m.step(&last, 1));
+  require(draft_cells(m, 0) == prefix && live == prefix, "partial page deferred replay");
+  StepIn end[4];
+  for (uint32_t j = 0; j < 4; ++j) end[j] = {0, boundary + j, tokens[boundary + j]};
+  trace.record(m.step(end, 4, true), 4);
+  m.commit(0, boundary, 4);
+  const StepIn final{0, 2055, trace.rows.back()[0].token};
+  const uint32_t index = 3;
+  trace.record(m.mtp_catchup(&final, 1, {0}, &index));
+  invalid([&] { m.mtp_draft(0, 2056, 1, 0); });
+  require(draft_cells(m, 0).size() == 2056 * 2304, "context end");
+  std::puts("checkpoint, aligned/partial copy, reset, reuse, isolation, unmapped and context limits OK");
+  m.reset_slot(0);
+  m.set_pages(0, 0, a.data(), pages);
+  for (const auto &run : references) run.check(m, trace);
+}
 }  // namespace
 
 int main(int argc, char **argv) try {
@@ -408,15 +604,16 @@ int main(int argc, char **argv) try {
   if (argc == 5) opt.slots = STEP_MAX_ROWS;
   opt.max_ctx = 4096;
   opt.prompt_chunk = 256;
+  const bool history = argc == 6 && std::string(argv[5]) == "history";
   if (argc == 6) {
-    require(std::string(argv[5]) == "1" || std::string(argv[5]) == "2", "window slots");
-    opt.slots = argv[5][0] - '0';
+    require(history || std::string(argv[5]) == "1" || std::string(argv[5]) == "2", "window slots");
+    opt.slots = history ? 2 : argv[5][0] - '0';
     opt.max_ctx = 2056;
-    opt.prompt_chunk = 2048;
+    opt.prompt_chunk = history ? 2056 : 2048;
   }
   opt.routing_profile = argv[2];
   Trace trace;
-  trace.start();
+  trace.start(history);
   const engine::SafetensorsSource source(argv[1]);
   auto model = argc == 6 ? engine::nemochonk::open_verifier(source, opt) : engine::nemochonk::open(source, opt);
   const auto info = model->info();
@@ -425,7 +622,10 @@ int main(int argc, char **argv) try {
   for (uint32_t i = 0; i < info.cards; ++i) require(info.device_bytes[i] != 0, "empty card");
   if (argc == 6) {
     std::printf("device_B=%zu,%zu\n", size_t(info.device_bytes[0]), size_t(info.device_bytes[1]));
-    windows(*model, trace, argv[4], opt.slots);
+    if (history)
+      histories(*model, trace, argv[4]);
+    else
+      windows(*model, trace, argv[4], opt.slots);
   } else if (argc == 5)
     batches(*model, trace, argv[4]);
   else
