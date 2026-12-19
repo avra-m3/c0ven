@@ -224,6 +224,9 @@ int ab(const Dump &base, const Dump &before, const Dump &after, const std::vecto
 
 std::string ref_path(const std::string &name) {
   const char *d = std::getenv("FLASH_REF_DIR");
+#ifdef KL_REFERENCE_DIR
+  if (!d && name == "kl-base-bf16.bin") d = KL_REFERENCE_DIR;
+#endif
   return name.find('/') == std::string::npos && d ? std::string(d) + "/" + name : name;
 }
 
