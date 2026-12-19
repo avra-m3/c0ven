@@ -132,6 +132,9 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
         assert mp.pages == pages
         assert mp.reserve_per_card == slots * 14_204_928 + pages * PAGE_CELLS * 9 * (1024 + 128)
         assert mp.working_per_card >= memory.working_per_card + 8 * 14_204_928
+        warmed = memory_plan(memory, replace(opts, working_per_card=mp.working_per_card))
+        assert warmed.tiers == mp.tiers
+        assert warmed.working_per_card == mp.working_per_card
         assert memory_plan(memory, opts, prompt_chunk=2369).working_per_card == mp.working_per_card + 8 * 6144
         assert mp.experts_total == 28 * 512
         assert mp.experts_cached == mp.free_per_card // (memory.expert_bytes // 2)

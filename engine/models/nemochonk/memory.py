@@ -58,7 +58,8 @@ def memory_plan(memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int 
         hidden = (options.slots + 2 * rows + -(-prompt_chunk // rows) * rows) * 3072 * 2
         # Estimate extra input/peer partials and index scores. Reuse target mixer and MoE scratch.
         scratch = rows * (2 * 3072 + options.context) * 4
-        working += rows * memory.state_per_card + hidden + scratch
+        # A cached working set already includes the draft buffers (the cache key includes the drafter).
+        working = max(working, memory.working_per_card + rows * memory.state_per_card + hidden + scratch)
     mp = plan(
         replace(memory, kv_cell_per_card=0, indexer_cell_per_card=0),
         replace(options, working_per_card=working + pool, kv_tokens=pages * PAGE_CELLS, cached_prefix_pages=0),
