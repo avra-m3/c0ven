@@ -13,7 +13,6 @@ import numpy as np
 import pytest
 
 from tools import check, fixtures
-from tools.vision_refs import generate
 
 
 def _model(path: Path, width: int, *, embedded: bool = False, tensor: str = "output.weight") -> None:
@@ -239,8 +238,10 @@ def test_qwen4_drafters(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: p
     assert _run(monkeypatch, *args) == 1
     assert f"encoder projector: missing or not a regular file: {assets}/mmproj-BF16.gguf" in capsys.readouterr().out
     (assets / "mmproj-BF16.gguf").write_bytes(b"projector")
+    assert _run(monkeypatch, *args) == 1
+    assert "mmproj-BF16.gguf: wrong size" in capsys.readouterr().out
+    monkeypatch.setattr(fixtures, "QWEN4_CPU_PROJECTOR", (9, hashlib.sha256(b"projector").hexdigest()))
     assert _run(monkeypatch, *args, "--engine-arg=--draft-dir=df") == 0
-    _check_cpu_pin(assets, monkeypatch, args, capsys)
     (assets / "reference/qwen4/vision/vid64.emb").write_bytes(b"candidate")
     assert _run(monkeypatch, *args) == 1
     assert "reference/qwen4/vision/vid64.emb" in capsys.readouterr().out
@@ -248,32 +249,6 @@ def test_qwen4_drafters(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: p
     monkeypatch.setenv("FLASH_MODEL", "qwen.gguf")
     assert _run(monkeypatch, *args) == 1
     assert "FLASH_MODEL (CHECK_MODEL): expected flash-next" in capsys.readouterr().out
-
-
-def _check_cpu_pin(
-    assets: Path, monkeypatch: pytest.MonkeyPatch, args: tuple[str, ...], capsys: pytest.CaptureFixture[str]
-):
-    img = assets / "reference/qwen4/vision/img8.emb"
-    original = img.read_bytes()
-    data = original[:-1] + bytes([original[-1] ^ 1])
-    img.write_bytes(data)
-    monkeypatch.setattr(fixtures, "QWEN4_CPU_IMG8", (len(data), hashlib.sha256(data).hexdigest()))
-    assert _run(monkeypatch, *args) == 1
-    assert "img8.emb: wrong sha256" in capsys.readouterr().out
-    root = img.parent.parent
-    model = root / "projector.gguf"
-    model.write_bytes(b"projector")
-    case = generate.manifest_case(
-        root, generate.inputs()[0], "qwen4", 2048, flags="test", model=generate.file_entry(root, model)
-    )
-    manifest = root / "manifest.json"
-    manifest.write_text(json.dumps({"schema_version": 1, "cases": [case]}))
-    selected = (*args, "--fixture-manifest", str(manifest), "--fixture-root", str(root))
-    assert _run(monkeypatch, *selected) == 1
-    assert "mmproj-BF16.gguf: wrong size" in capsys.readouterr().out
-    monkeypatch.setattr(fixtures, "QWEN4_CPU_PROJECTOR", (9, hashlib.sha256(b"projector").hexdigest()))
-    assert _run(monkeypatch, *selected) == 0
-    img.write_bytes(original)
 
 
 def test_encoder_bundle(assets: Path, monkeypatch: pytest.MonkeyPatch):

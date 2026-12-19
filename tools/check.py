@@ -746,10 +746,8 @@ class Check:
         if not vision.is_dir():
             raise Stop(f"missing encoder reference directory: {vision}")
         pins = fixtures.QWEN4_VISION if self.qwen4 else fixtures.FLASH_VISION
-        img8 = vision / "img8.emb"
-        if self.qwen4 and img8 in listed and digests.digest(img8, img8.stat()) == fixtures.QWEN4_CPU_IMG8[1]:
+        if self.qwen4:
             fixtures.verify(projector.parent, digests, pins={projector.name: fixtures.QWEN4_CPU_PROJECTOR})
-            pins = {**pins, "img8.emb": fixtures.QWEN4_CPU_IMG8}
         listed |= fixtures.verify(vision, digests, pins=pins)
         # Match directory aliases, but keep a distinct name for an unlisted symlink to a listed answer.
         listed = {path.parent.resolve() / path.name for path in listed}

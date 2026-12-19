@@ -176,10 +176,9 @@ outcome, including extra tests. A failure in any test stops the check. The step'
 Pass `--fixture-manifest manifest.json --fixture-root bundle --identities identities.json` for a verified bundle.
 Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR`. The encoder
 edge requires the `.grid`, `.u8` and `.emb` files for `img8` on both profiles and `img64`, `img252`, `vid64`
-and `vid252` on Flash-Next. `tools/fixtures.py` pins these files. For Qwen4 a manifest that explicitly
-lists `img8.emb` can also use the [CPU recipe's](../tools/vision_refs/README.md) exact embedding hash
-with its pinned projector. Both versions require the same input bytes. Any additional `.emb` in the selected
-directory must be an `expected_files` entry. Select `.emb` answers in one directory per run. The runner sets
+and `vid252` on Flash-Next. `tools/fixtures.py` pins these files and the Qwen4 projector.
+Any additional `.emb` in the selected directory must be an `expected_files` entry.
+Select `.emb` answers in one directory per run. The runner sets
 `ENGINE_ENCODER_REF_DIR` to that directory for both builds. Without bundle answers it uses the defaults in the
 table above. The `encoder` row in `results.jsonl` requires every pinned and selected embedding by file stem.
 A missing, skipped, extra or incomplete subcase blocks the check. Each comparison needs a mean row cosine of
