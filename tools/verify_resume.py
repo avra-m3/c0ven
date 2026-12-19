@@ -1,7 +1,5 @@
 """Private receipts for complete served comparisons. Each attempt keeps its own block directory."""
 
-import hashlib
-import json
 import math
 import os
 import re
@@ -11,24 +9,17 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-from typing import Any, Literal
+from typing import Literal
 
 from tools import check, verify_budget
 from tools.verify_budget import Case, Profile, groups
-
-
-def _encode(value: object) -> bytes:
-    return (json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode()
-
-
-def _digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
-
-
-def _require(condition: bool, message: str) -> None:
-    if not condition:
-        raise ValueError(message)
+from tools.verify_files import digest as _digest
+from tools.verify_files import encode as _encode
+from tools.verify_files import parse as _object
+from tools.verify_files import publish as _publish
+from tools.verify_files import raw as _raw
+from tools.verify_files import require as _require
+from tools.verify_files import sync_directory as _sync_directory
 
 
 def _number(value: object) -> bool:
@@ -118,24 +109,6 @@ def _plan(plan: Comparison) -> bytes:
     return _encode({"version": 1, **asdict(plan)})
 
 
-def _publish(path: Path, data: bytes) -> None:
-    # A crash can leave a temporary file. Only the final name counts, and never replaces an earlier receipt.
-    with NamedTemporaryFile(dir=path.parent) as tmp:
-        tmp.write(data)
-        tmp.flush()
-        os.fsync(tmp.fileno())
-        os.link(tmp.name, path)
-    _sync_directory(path.parent)
-
-
-def _sync_directory(directory: Path) -> None:
-    fd = os.open(directory, os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def freeze(root: Path, plan: Comparison) -> None:
     """Publish plan.json once in an existing private run directory. I/O errors propagate."""
     _publish(root / "plan.json", _plan(plan))
@@ -161,29 +134,6 @@ class Boundary:
 
 
 _ORIGIN = Boundary(True, 0, 0)
-
-
-def _unique(items: list[tuple[str, Any]]) -> check.Rec:
-    result = dict(items)
-    _require(len(result) == len(items), "duplicate JSON key")
-    return result
-
-
-def _object(data: bytes) -> check.Rec:
-    row: check.Rec = json.loads(data.decode(), object_pairs_hook=_unique)
-    _require(type(row) is dict, "expected JSON object")
-    _encode(row)  # Reject nonfinite numbers even in nested payloads.
-    return row
-
-
-def _raw(path: Path, *, sync: bool = False) -> bytes:
-    _require(path.is_file() and not path.is_symlink(), f"missing regular file: {path.name}")
-    with path.open("rb") as file:
-        data = file.read()
-        if sync:
-            os.fsync(file.fileno())
-    _require(bool(data.strip()), f"empty file: {path.name}")
-    return data
 
 
 def _stream(row: check.Rec, payload: check.Rec) -> Stream:
