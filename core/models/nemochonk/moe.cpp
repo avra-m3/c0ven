@@ -292,7 +292,8 @@ struct Moe::Impl {
       auto &list = pair ? pair->list(c) : *resident;
       list.timestamp(l.ts);
       list.barrier();
-      l.gpu.record(list, cache[c], n, hits, l.down, l.products, !prompt);
+      // Draft feedback amplifies A8 rounding before W1. Keep both products on the prompt FP16 tiles.
+      l.gpu.record(list, cache[c], n, hits, l.down, l.products, !prompt && !draft);
       list.barrier();
       list.timestamp(l.ts + 1);
       if (draft)
