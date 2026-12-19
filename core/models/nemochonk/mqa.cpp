@@ -29,7 +29,7 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                  float *projection, const StepPlan *step) const {
   if (!rows || rows > cache.pool_cells || pos > cache.pool_cells - (step ? 1 : rows))
     throw std::invalid_argument("invalid index span");
-  const auto prefix = "layers." + std::to_string(layer) + ".attention.indexer.";
+  const auto prefix = layer_prefix(layer) + "attention.indexer.";
   const auto &trunk = card ? weights.trunk1 : weights.trunk;
   const uint32_t cards = weights.trunk1.empty() ? 1 : 2;
   const uint32_t length = pos + (step ? 1 : rows);
@@ -94,7 +94,7 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   const bool dual = !weights.trunk1.empty();
   const uint32_t h = dual ? H / 2 : H, q = h * D;
   if (dual ? !s.out : !output) throw std::invalid_argument("missing MQA output");
-  const auto prefix = "layers." + std::to_string(layer) + ".attention.";
+  const auto prefix = layer_prefix(layer) + "attention.";
   auto kernel = [&](const char *name) { return lib.get(card, "attention_bf16", name); };
   auto linear = [&](const char *name, uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest) {
     project(list, *this, prefix + name, rows, counts, n, k, x, dest, s.projection);
