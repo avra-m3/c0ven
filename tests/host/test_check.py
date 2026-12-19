@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from tools import check
+from tools import verify_metrics as vm
 from tools.check import (
     QUICK,
     Client,
@@ -144,7 +147,7 @@ def test_past_stored_allows_the_scenario_spread_for_drift():
 def test_draft_acceptance_uses_only_this_scenarios_verified_tokens():
     before = {"layer_drafts": 100, "layer_accepted": 70, "lookup_drafts": 9, "lookup_accepted": 6}
     after = before | {"layer_drafts": 104, "layer_accepted": 71}
-    snapshots = iter([(200, {"core": before}), (200, {"core": after})])
+    snapshots = iter([(200, {"engine": {"pid": str(os.getpid())}, "core": core}) for core in (before, after)])
     rows: list[dict[str, Any]] = []
     client = Client(0, run("B", {}), rows.append)
     with patch.object(client, "get", side_effect=snapshots) as get, patch.object(client, "send") as send:
@@ -156,8 +159,8 @@ def test_draft_acceptance_uses_only_this_scenarios_verified_tokens():
         "layer": {"verified": 4, "accepted": 1, "rate": 0.25},
         "lookup": {"verified": 0, "accepted": 0, "rate": None},
     }
-    assert draft_acceptance(after, before) is None
-    assert draft_acceptance({}, after) is None
+    assert draft_acceptance(vm.scenario_work(vm.Snapshot("p", after), vm.Snapshot("p", before))) is None
+    assert draft_acceptance(vm.scenario_work(vm.Snapshot("p", {}), vm.Snapshot("p", after))) is None
 
 
 def parse_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *args: str) -> check.Check:
@@ -172,6 +175,162 @@ def parse_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *args: str) -> 
         check.main()
     assert exc.value.code == 0
     return run_check.call_args.args[0]  # type: ignore[reportAny]
+
+
+def _response(usage: check.Rec | None = None):
+    reply = MagicMock(status=200)
+    chunks: list[check.Rec] = [
+        {"choices": [{"delta": {"role": "assistant", "content": ""}}]},
+        {"choices": [{"delta": {"reasoning_content": "private reasoning"}}]},
+        {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "read"}}]}}]},
+        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+    ]
+    if usage is not None:
+        chunks.append({"choices": [], "usage": usage})
+    reply.__iter__.return_value = [b"data: " + json.dumps(chunk).encode() for chunk in chunks] + [b"data: [DONE]"]
+    return reply
+
+
+def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path, "--pause", "0")
+    (tmp_path / "served").mkdir()
+    (tmp_path / "served/model.safetensors").touch()
+    engine = {"cards": "2", "pid": str(os.getpid()), "experts_cached": "32"}
+    before = {
+        "layer_drafts": 5,
+        "layer_accepted": 3,
+        "lookup_drafts": 7,
+        "lookup_accepted": 2,
+        "rounds": 11,
+        "round_ns": 100,
+        "major_faults": 8,
+    }
+    after = {
+        "layer_drafts": 14,
+        "layer_accepted": 9,
+        "lookup_drafts": 10,
+        "lookup_accepted": 4,
+        "rounds": 15,
+        "round_ns": 12_000_100,
+        "major_faults": 10,
+    }
+    usage = {"completion_tokens": 7, "prompt_tokens": 21, "prompt_tokens_details": {"cached_tokens": 15}}
+    snapshots = [(200, {"engine": engine, "core": core}) for core in ({}, before, after)]
+    with (
+        patch.object(runner, "_draft", Path("served")),
+        patch.object(runner, "_requested", "auto"),
+        patch.object(check, "head", return_value="test"),
+        patch.object(check.subprocess, "Popen") as spawn,
+        patch.object(check, "client_ready", return_value=True),
+        patch.object(check, "stop_tree"),
+        patch.object(Client, "get", side_effect=snapshots) as get,
+        patch.object(check.http.client, "HTTPConnection") as connection,
+    ):
+        spawn.return_value.poll.return_value = None
+        connection.return_value.getresponse.side_effect = [_response(), _response(usage)]
+        run = runner.served("A", "deployed", ["short"], block=4, leg=4)
+    assert not run.failures
+    assert get.call_count == 3
+    events = [vm.Event.from_json(line) for line in (runner.out / "events.jsonl").read_text().splitlines()]
+    assert [e.kind for e in events] == ["start", "warm-up", "request", "scenario_counters", "end"]
+    assert [e.sequence for e in events] == [0, 1, 2, 3, 4]
+    assert (runner.out / "events.jsonl").stat().st_mode & 0o077 == 0
+    assert {(e.arm, e.block, e.leg) for e in events} == {("A", 4, 4)}
+    assert len({(e.plan_id, e.attempt) for e in events}) == 1
+    start, warm, req, counters, end = [json.loads(e.to_json())["payload"] for e in events]
+    assert start["requested_drafter"] == "auto"
+    assert end["draft_path"] == str(tmp_path / "served")
+    assert end["actual_drafter"] == "dflash"
+    assert warm["usage"] is warm["tokens"] is warm["decode_tps"] is None
+    assert req["usage"] == usage
+    assert req["path"] == connection.return_value.request.call_args.args[1] == "/v1/chat/completions"
+    assert req["tokens"] == req["completion_tokens"] == 7
+    assert req["timing"]["chunk_gaps_ns"]["count"] == 1
+    assert req["timing"]["emission_gaps_ns"] is None
+    assert req["finish"] == "tool_calls"
+    assert req["deltas"][1]["tool_calls"][0]["function"]["name"] == "read"
+    assert req["input_sha256"] == hashlib.sha256(connection.return_value.request.call_args.args[2]).hexdigest()
+    expected = b'[{"reasoning_content":"private reasoning"},{"tool_calls":[{"function":{"name":"read"},"index":0}]}]'
+    assert req["response_sha256"] == hashlib.sha256(expected).hexdigest()
+    assert "before" not in req
+    assert "work" not in req
+    assert counters["before"]["core"] == before
+    assert counters["after"]["core"] == after
+    assert counters["work"]["accepted_per_window"] == 2
+    assert counters["work"]["wall_ms_per_window"] == 3
+    assert counters["work"]["layer"]["verified"] == 9
+    assert counters["work"]["deltas"]["steps"] is None
+    assert counters["makespan_ns"] == req["finish_ns"] - req["send_ns"]
+    for filename in ("summary.md", "results.jsonl"):
+        assert "private reasoning" not in (runner.out / filename).read_text()
+
+
+@pytest.mark.parametrize("count", [None, -1, True, "3"])
+def test_missing_or_invalid_completion_count(count: object):
+    rows: list[check.Rec] = []
+    client = Client(0, run("A", {}), rows.append)
+    with (
+        patch.object(check.http.client, "HTTPConnection") as connection,
+        patch.object(
+            check.time, "monotonic_ns", side_effect=[n * 10**9 for n in (1, 1, 2, 5, 5, 6, 6, 6, 6, 7, 9, 9, 10, 11)]
+        ),
+    ):
+        connection.return_value.getresponse.side_effect = [
+            _response({"completion_tokens": 10}),
+            _response({"completion_tokens": count}),
+        ]
+        client.send("four", "at once", "a", {})
+        client.send("four", "at once", "b", {})
+        assert not rows
+        group = client.flush()
+    assert group.makespan_ns == 10_000_000_000
+    assert group.tokens_per_s is None
+    assert rows[0]["decode_tps"] == 3
+    assert rows[1]["tokens"] is rows[1]["decode_tps"] is None
+    assert rows[1]["ttft"] == 1
+    assert rows[1]["max_gap"] == 2
+
+
+def test_concurrent_requests_share_one_counter_interval():
+    rows: list[check.Rec] = []
+    events: list[check.Rec] = []
+    client = Client(0, run("A", {}), rows.append, lambda kind, _, data: events.append({"kind": kind, **data}))
+    barrier = threading.Barrier(4, timeout=5)
+
+    def reply():
+        barrier.wait()
+        return _response({"completion_tokens": 5})
+
+    metrics = [(200, {"engine": {"pid": os.getpid()}, "core": {"rounds": n}}) for n in (2, 8)]
+    messages = {f"agent-turn{i}": {"messages": [{"content": "hello"}]} for i in range(1, 5)}
+    with patch.object(client, "get", side_effect=metrics), patch.object(check.http.client, "HTTPConnection") as conn:
+        conn.return_value.getresponse.side_effect = reply
+        run_scenario("four", client, messages, ROOT)
+    assert [e["kind"] for e in events] == ["request"] * 4 + ["scenario_counters"]
+    requests = events[:4]
+    assert max(e["send_ns"] for e in requests) < min(e["finish_ns"] for e in requests)
+    span = max(e["finish_ns"] for e in requests) - min(e["send_ns"] for e in requests)
+    assert events[-1]["makespan_ns"] == span
+    assert events[-1]["tokens_per_s"] == 20_000_000_000 / span
+    assert events[-1]["work"]["deltas"]["rounds"] == 6
+    assert all("work" not in e for e in requests)
+
+
+def test_scenario_rejects_restarted_engine():
+    rows: list[check.Rec] = []
+    client = Client(0, run("A", {}), rows.append)
+    snapshots = [
+        (200, {"engine": {"pid": pid}, "core": {"rounds": n}}) for pid, n in ((os.getpid(), 1), (os.getppid(), 9))
+    ]
+    with (
+        patch.object(client, "get", side_effect=snapshots),
+        patch.object(client, "send"),
+        patch.object(client, "emit") as emit,
+    ):
+        run_scenario("short", client, {"gpqa-1": {"messages": [{"content": "hello"}]}}, ROOT)
+    work = emit.call_args.args[2]["work"]
+    assert work["deltas"]["rounds"] is None
+    assert work["reasons"]["rounds"] == "missing or changed process identity"
 
 
 def test_qwen4_profile_selects_gpu_and_edge_tests(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
@@ -588,6 +747,8 @@ def test_warm_up_stops_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stat
         response.read.return_value = b"unavailable"
         response.__iter__.return_value = [b"data: " + json.dumps(chunk).encode()]
         result = runner.served("B", "one-card", ["one-card"])
+        events = [vm.Event.from_json(line) for line in (runner.out / "events.jsonl").read_text().splitlines()]
+        assert [e.kind for e in events] == ["start", "warm-up", "failure", "end"]
         cards = json.loads((runner.out / "results.jsonl").read_text().splitlines()[0])
         assert cards["event"] == cards["note"] == "cards"
         assert cards["v"] == 1

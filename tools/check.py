@@ -25,7 +25,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -34,6 +34,9 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import check_cases, check_ctest, check_long, fixtures
+
+if sys.version_info >= (3, 14):  # The isolated launcher re-execs in the project environment.
+    from tools import verify_metrics as vm
 
 Body = dict[str, Any]
 Rec = dict[str, Any]
@@ -78,6 +81,7 @@ DRIFT = {"mem_avail_gib": 6.0, "swap_used_gib": 2.0, "card0_free_gib": 1.0, "car
 BUSY_MAX = 0.25
 SWAP_PAGES = 1 << 18  # 1 GiB of 4 KiB pages: more swapped out than the A run fails the B run
 FINISHES = ("stop", "length", "tool_calls")
+CHAT_PATH = "/v1/chat/completions"
 
 
 @dataclass
@@ -106,9 +110,10 @@ class Run:
     def first_token(self, scenario: str) -> float:
         return max(r["ttft"] or 0.0 for r in self.requests if r["scenario"] == scenario)
 
-    def decode(self, scenario: str) -> float:
-        tps = [r["decode_tps"] for r in self.requests if r["scenario"] == scenario and r["decode_tps"]]
-        return statistics.fmean(tps) if tps else 0.0
+    def decode(self, scenario: str) -> float | None:
+        """Mean tokens/s when all requests have a measured decode rate."""
+        tps = [r["decode_tps"] for r in self.requests if r["scenario"] == scenario]
+        return statistics.fmean(tps) if tps and None not in tps else None
 
     def stored(self) -> Rec:
         """What a stored run keeps: enough for the verdicts, not the text."""
@@ -234,11 +239,37 @@ def file_body(row: Rec, max_tokens: int) -> Body:
     return body
 
 
+def _snapshot(raw: Rec) -> vm.Snapshot:
+    # The engine is a child of the HTTP server. Field 22 distinguishes reused PIDs within this boot.
+    pid = str(raw["engine"].get("pid", ""))
+    process = ""
+    if pid.isascii() and pid.isdecimal():
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            process = f"{pid}:{int(stat[19])}"
+        except (IndexError, ValueError, OSError):
+            pass
+    return vm.Snapshot(process, raw.get("core") or {})
+
+
+@dataclass
+class _Response:
+    row: Rec
+    stream: vm.ClientStream
+    usage: Rec | None
+    request: bytes
+    deltas: list[Rec]
+
+
 class Client:
     """Streams requests to one server and records each as a line of results.jsonl."""
 
-    def __init__(self, port: int, run: Run, write: Callable[[Rec], None]) -> None:
+    def __init__(
+        self, port: int, run: Run, write: Callable[[Rec], None], emit: Callable[[vm.Kind, str, Rec], None] | None = None
+    ) -> None:
         self.port, self.run, self.write = port, run, write
+        self.emit = emit
+        self.pending: list[_Response] = []
         self.lock = threading.Lock()
 
     def get(self, path: str, timeout: float = 30) -> tuple[int, Any]:
@@ -254,30 +285,31 @@ class Client:
         except ValueError:
             return r.status, None
 
-    def draft_counts(self) -> dict[str, int]:
-        """The cumulative verified and accepted counts from /metrics, or an empty mapping if unavailable."""
+    def snapshot(self) -> tuple[Rec, vm.Snapshot]:
+        """Read /metrics once. Keep the failure reason if the snapshot is unavailable."""
         try:
             status, body = self.get("/metrics", 5)
-            if status != 200:
-                return {}
-            counts = {
-                k: body["core"][k] for k in ("layer_drafts", "layer_accepted", "lookup_drafts", "lookup_accepted")
-            }
-            return counts if all(type(v) is int and v >= 0 for v in counts.values()) else {}
-        except (OSError, http.client.HTTPException, KeyError, TypeError):
-            return {}
+            if status == 200 and isinstance(body, dict):
+                raw = cast(Rec, body)
+                if isinstance(raw.get("core"), dict) and isinstance(raw.get("engine"), dict):
+                    return raw, _snapshot(raw)
+            return {"status": status, "body": body}, vm.Snapshot("", {})
+        except (OSError, http.client.HTTPException) as exc:
+            return {"error": str(exc)}, vm.Snapshot("", {})
 
     def send(self, scenario: str, mode: str, pid: str, body: Body, first: threading.Event | None = None) -> Rec:
-        """One greedy streamed request. `first` is set at its first token, or when it ends without one."""
+        """Buffer one greedy stream until flush. Signal first on output or an empty stream's end."""
         body = body | {"temperature": 0, "stream": True, "stream_options": {"include_usage": True}}
-        sent = time.perf_counter()
-        arrivals: list[float] = []
+        request = json.dumps(body).encode()
+        arrivals: list[int] = []
         text: list[str] = []
-        usage: Rec = {}
+        deltas: list[Rec] = []
+        usage: Rec | None = None
         finish, status, err = None, None, None
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=900)
+        sent = time.monotonic_ns()
         try:
-            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=900)
-            c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+            c.request("POST", CHAT_PATH, request, {"Content-Type": "application/json"})
             r = c.getresponse()
             status = r.status
             if status != 200:
@@ -290,11 +322,13 @@ class Client:
                     data = line[5:].strip()
                     if data == b"[DONE]":
                         break
+                    arrived = time.monotonic_ns()
                     chunk: Rec = json.loads(data)
                     if chunk.get("error") is not None:
                         err = str(chunk["error"]) or "stream error"
                         break
-                    usage = chunk.get("usage") or usage
+                    if isinstance(chunk.get("usage"), dict):
+                        usage = chunk["usage"]
                     choices: list[Rec] = chunk.get("choices") or []
                     for choice in choices:
                         delta: Rec = choice.get("delta") or {}
@@ -302,19 +336,24 @@ class Client:
                         if delta.get("tool_calls"):
                             piece += json.dumps(delta["tool_calls"], sort_keys=True)
                         if piece:
-                            arrivals.append(time.perf_counter() - sent)
+                            arrivals.append(arrived)
+                            deltas.append(delta)
                             text.append(piece)
                             if first is not None:
                                 first.set()
                         finish = choice.get("finish_reason") or finish
-            c.close()
-        except (OSError, http.client.HTTPException, ValueError) as e:
+        except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
             err = f"{type(e).__name__}: {e}"
-        if first is not None:
-            first.set()
-        gaps = [y - x for x, y in itertools.pairwise(arrivals)]
-        made = int(usage.get("completion_tokens") or 0)
-        span = arrivals[-1] - arrivals[0] if len(arrivals) > 1 else 0.0
+        finally:
+            ended = time.monotonic_ns()
+            if first is not None:
+                first.set()
+            c.close()
+        count = (usage or {}).get("completion_tokens")
+        made = count if type(count) is int and count >= 0 else None
+        stream = vm.ClientStream(sent, arrivals, ended, made)
+        timing = vm.stream_timing(stream)
+        gap = timing.chunk_gaps_ns.maximum if timing.chunk_gaps_ns else None
         rec: Rec = {
             "run": self.run.n,
             "arm": self.run.arm,
@@ -324,13 +363,13 @@ class Client:
             "id": pid,
             "status": status,
             "error": err,
-            "ttft": arrivals[0] if arrivals else None,
-            "seconds": time.perf_counter() - sent,
+            "ttft": timing.ttft_ns / 1e9 if timing.ttft_ns is not None else None,
+            "seconds": (ended - sent) / 1e9,
             "finish": finish,
-            "prompt_tokens": usage.get("prompt_tokens"),
+            "prompt_tokens": (usage or {}).get("prompt_tokens"),
             "tokens": made,
-            "max_gap": max(gaps) if gaps else None,
-            "decode_tps": (made - 1) / span if span else None,
+            "max_gap": gap / 1e9 if gap is not None else None,
+            "decode_tps": timing.decode_tokens_per_s,
             "sha": hashlib.sha256("".join(text).encode()).hexdigest()[:16],
         }
         bad: list[str] = []
@@ -338,22 +377,51 @@ class Client:
             bad.append(f"status {status} {err or ''}".strip())
         if finish not in FINISHES:
             bad.append(f"finish {finish}")
-        if gaps and max(gaps) > GAP_S:
-            bad.append(f"no token for {max(gaps):.0f} s")
+        if gap is not None and gap > GAP_S * 1e9:
+            bad.append(f"no token for {gap / 1e9:.0f} s")
         rec["bad"] = bad
         with self.lock:
             if scenario != "warm-up":
                 self.run.requests.append(rec)
             label = scenario if scenario == "warm-up" else f"{scenario} {pid}"
             self.run.failures.extend(f"{label}: {x}" for x in bad)
+            self.pending.append(_Response(rec, stream, usage, request, deltas))
+        return rec
+
+    def flush(self) -> vm.Group:
+        """After all streams finish, write private evidence and the legacy rows. Return group timing."""
+        pending, self.pending = self.pending, []
+        group = vm.group_timing([p.stream for p in pending])
+        for p, timing in zip(pending, group.timings, strict=True):
+            rec = p.row
+            scenario = rec["scenario"]
+            if self.emit:
+                response = json.dumps(p.deltas, sort_keys=True, separators=(",", ":")).encode()
+                self.emit(
+                    "warm-up" if scenario == "warm-up" else "request",
+                    scenario,
+                    {
+                        **rec,
+                        **asdict(p.stream),
+                        "path": CHAT_PATH,
+                        "timing": asdict(timing),
+                        "usage": p.usage,
+                        "input_sha256": hashlib.sha256(p.request).hexdigest(),
+                        "response_sha256": hashlib.sha256(response).hexdigest(),
+                        "deltas": p.deltas,
+                        "emissions_ns": None,
+                    },
+                )
             self.write(rec)
             ttft = f"{rec['ttft']:.2f}" if rec["ttft"] is not None else "-"
+            decode = f"{rec['decode_tps']:.1f}" if rec["decode_tps"] is not None else "-"
+            bad = rec["bad"]
             note = f" FAIL {'; '.join(bad)}" if bad else ""
             say(
-                f"  {scenario} {mode} {pid}: prompt {rec['prompt_tokens']}, {made} out, first token {ttft} s, "
-                f"decode {rec['decode_tps'] or 0:.1f} tokens/s, {rec['seconds']:.1f} s, {finish}{note}"
+                f"  {scenario} {rec['mode']} {rec['id']}: prompt {rec['prompt_tokens']}, {rec['tokens']} out, "
+                f"first token {ttft} s, decode {decode} tokens/s, {rec['seconds']:.1f} s, {rec['finish']}{note}"
             )
-        return rec
+        return group
 
     def together(self, scenario: str, mode: str, reqs: Sequence[tuple[str, Body]]) -> list[Rec]:
         out: list[Rec] = [{} for _ in reqs]
@@ -389,25 +457,19 @@ class Client:
         return [*out, last]
 
 
-def draft_acceptance(before: dict[str, int], after: dict[str, int]) -> Rec | None:
-    """Per-source verified and accepted tokens between snapshots, or None if counters are missing or reset."""
-    out: Rec = {}
-    for source in ("layer", "lookup"):
-        keys = (f"{source}_drafts", f"{source}_accepted")
-        if not all(k in before and k in after for k in keys):
-            return None
-        drafts, accepted = (after[k] - before[k] for k in keys)
-        if not 0 <= accepted <= drafts:
-            return None
-        out[source] = {"verified": drafts, "accepted": accepted, "rate": accepted / drafts if drafts else None}
-    return out
+def draft_acceptance(work: vm.Work) -> Rec | None:
+    """The legacy row requires valid counts from both sources."""
+    if any(x.accepted is None or x.verified is None for x in (work.layer, work.lookup)):
+        return None
+    return {"layer": asdict(work.layer), "lookup": asdict(work.lookup)}
 
 
 def run_scenario(name: str, client: Client, messages: dict[str, Rec], ref_dir: Path) -> None:
     def ref(pid: str, tag: str = name, max_tokens: int = 512) -> tuple[str, Body]:
         return pid, reference_body(messages, pid, tag, max_tokens)
 
-    before = client.draft_counts()
+    raw_before, before = client.snapshot()
+    notes: list[Rec] = []
     if name == "short":
         client.send(name, "alone", *ref("gpqa-1", max_tokens=SHORT_TOKENS))
     elif name == "four":
@@ -434,16 +496,36 @@ def run_scenario(name: str, client: Client, messages: dict[str, Rec], ref_dir: P
             # the request beside this one, and an expert run on a card and one run on the CPU round differently.
             if len(set(shas.values())) != 1:
                 say(f"  note: same-tokens {pid}: different text {shas}, expected for now")
-                client.write({"note": "same-tokens", "id": pid, "text": shas})
+                notes.append({"note": "same-tokens", "id": pid, "text": shas})
     else:
         raise ValueError(f"unknown scenario {name}")
+    raw_after, after = client.snapshot()
+    group = client.flush()
+    for note in notes:
+        client.write(note)
+    work = vm.scenario_work(before, after)
+    if client.emit:
+        client.emit(
+            "scenario_counters",
+            name,
+            {
+                "before": raw_before,
+                "after": raw_after,
+                "process_before": before.process or None,
+                "process_after": after.process or None,
+                "work": asdict(work),
+                "makespan_ns": group.makespan_ns,
+                "tokens_per_s": group.tokens_per_s,
+                "prompt_pieces": None,
+            },
+        )
     client.write(
         {
             "run": client.run.n,
             "arm": client.run.arm,
             "config": client.run.config,
             "scenario": name,
-            "draft_acceptance": draft_acceptance(before, client.draft_counts()),
+            "draft_acceptance": draft_acceptance(work),
         }
     )
 
@@ -698,6 +780,11 @@ class Check:
         self.ref_dir = Path(os.environ.get("FLASH_REF_DIR", self.b / "reference")).resolve()
         self.skip: dict[str, str] = {k: v for k, _, v in (str(s).partition("=") for s in a.skip)}
         self.runs: list[Run] = []
+        self._attempt = time.time_ns()
+        self._sequence = itertools.count()
+        self._blocks = itertools.count(1)
+        self._draft: Path | None = None
+        self._requested: str | None = None
         self.steps: list[Step] = []
         self.started = utc()
         self.verdict = "running"
@@ -715,6 +802,16 @@ class Check:
         }
         if self.engine_args:
             self.key["engine_args"] = self.engine_args
+        plan = dict(
+            self.key,
+            b=git(self.b, "rev-parse", "HEAD"),
+            profile=a.test_profile,
+            claim=a.claim,
+            rounding=a.rounding,
+            skip=self.skip,
+            fresh=a.baselines is None,
+        )
+        self._plan_id = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
         self.store: Path | None = a.baselines / f"{self.key['a']}.json" if a.baselines else None
         self.base: list[Run] = []
 
@@ -804,8 +901,10 @@ class Check:
             raise Stop("invalid engine arguments") from exc
         if engine.model != args.model:
             raise Stop(f"engine --model {engine.model} differs from --model {args.model}")
+        self._requested = "off" if engine.no_draft else str(engine.draft_dir or "auto")
         if engine.backend == "native" and not engine.no_draft:
             draft: Path | None = engine.draft_dir or qwen_family.draft_dir(engine.model, engine.table_cache)
+            self._draft = draft
             if draft is not None:
                 for path in {self.a / draft, self.b / draft}:
                     if path.is_file():
@@ -935,9 +1034,36 @@ class Check:
             raise Stop(line)
         return line
 
-    def served(self, arm: str, config: str, scenarios: Sequence[str]) -> Run:
+    def served(self, arm: str, config: str, scenarios: Sequence[str], *, block: int | None = None, leg: int = 1) -> Run:
+        """Run a fresh server. A standalone leg gets its own block; round supplies both indices for ABBA."""
         run = Run(len(self.runs) + 1, arm, config, tuple(scenarios), start=utc())
         self.runs.append(run)
+        block_id = next(self._blocks) if block is None else block
+
+        def emit(kind: vm.Kind, scenario: str, payload: Rec) -> None:
+            seq = next(self._sequence)
+            stream = kind in ("request", "warm-up")
+            event = vm.Event(
+                version=1,
+                kind=kind,
+                plan_id=self._plan_id,
+                attempt=self._attempt,
+                block=block_id,
+                leg=leg,
+                arm=arm,
+                config=config,
+                scenario=scenario,
+                sequence=seq,
+                utc=datetime.now(UTC).isoformat(),
+                monotonic_ns=time.monotonic_ns(),
+                request_instance=f"{run.n}:{seq}" if stream else None,
+                mode=payload.get("mode") if stream else None,
+                payload={"run": run.n, **payload},
+            )
+            path = self.out / "events.jsonl"
+            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as events:
+                events.write(event.to_json() + "\n")
+
         tree = self.tree(arm)
         flags, extra = CONFIGS[config]
         env = (
@@ -958,14 +1084,29 @@ class Check:
             *flags,
             *self.engine_args,
         ]
-        log = self.out / f"server-{run.n:02d}-{arm}-{config}.log"
+        log = self.out / f"server-{self._attempt}-{run.n:02d}-{arm}-{config}.log"
+        emit(
+            "start",
+            "server",
+            {
+                "command": cmd,
+                "log": log.name,
+                "scenarios": list(scenarios),
+                "requested_drafter": self._requested,
+                "host": self.host,
+            },
+        )
         say(f"run {run.n}: {arm} {config}: {', '.join(scenarios)}")
         swap0 = swapped_out()
         low = [meminfo_gib()]
         done = threading.Event()
         with log.open("wb") as f:
             # The server stays in this process group, so a guard that kills the check kills the server too.
-            proc = subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, cwd=tree)
+            try:
+                proc = subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, cwd=tree)
+            except OSError as exc:
+                emit("failure", "server", {"error": str(exc)})
+                raise
 
         def watch() -> None:
             # Below the floor the server is stopped and the run fails, so the check reports it and goes on.
@@ -976,8 +1117,11 @@ class Check:
                     proc.terminate()
                     return
 
-        threading.Thread(target=watch, daemon=True).start()
-        client = Client(self.args.port, run, self.write)
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        client = Client(self.args.port, run, self.write, emit)
+        loaded: Rec = {}
+        active = "server"
         t0 = time.monotonic()
         try:
             while client_ready(client, proc) is False:
@@ -1006,6 +1150,22 @@ class Check:
                 )
                 if str(cards) != expected:
                     raise Blocked(f"server expected {expected} cards, observed {cards}")
+                path = tree / self._draft if self._draft is not None else None
+                drafter = None
+                if self._requested is not None:
+                    if path is None:
+                        drafter = "off"
+                    elif (path / "model.safetensors").is_file():
+                        drafter = "dflash"
+                    elif path.is_file() or (path / "mtp-manifest.json").is_file():
+                        drafter = "mtp"
+                loaded = {
+                    "engine": metrics["engine"],
+                    "actual_drafter": drafter,
+                    "drafter_source": "served configuration",
+                    "draft_path": str(path.resolve()) if path else None,
+                }
+                active = "warm-up"
                 client.send(
                     "warm-up",
                     "alone",
@@ -1016,20 +1176,41 @@ class Check:
                         "chat_template_kwargs": {"enable_thinking": False},
                     },
                 )
+                client.flush()
                 for s in scenarios:
                     if run.failures:
                         break
+                    active = s
                     run_scenario(s, client, self.messages, self.ref_dir)
             elif proc.poll() is not None and not run.failures:
                 run.failures.append(f"server exited with {proc.returncode} while loading")
+        except Exception as exc:
+            emit("failure", active, {"error": str(exc)})
+            raise
         finally:
-            stop_tree(proc)
             done.set()
+            watcher.join()
+            stop_tree(proc)
+            if low[0] < self.args.mem_floor:
+                emit("guard", active, {"mem_low_gib": low[0], "floor_gib": self.args.mem_floor})
         errors = [x for x in log.read_text(errors="replace").splitlines() if ERROR.search(x)]
         if errors:
             run.failures.append(f"{len(errors)} error lines in {log.name}, first: {errors[0][:160]}")
         run.swapped_pages = swapped_out() - swap0
         run.mem_low_gib = low[0]
+        if run.failures:
+            emit("failure", active, {"failures": run.failures})
+        emit(
+            "end",
+            "server",
+            {
+                **loaded,
+                "load_s": run.load_s or None,
+                "mem_low_gib": run.mem_low_gib,
+                "swapped_pages": run.swapped_pages,
+                "failures": run.failures,
+            },
+        )
         self.write(
             {
                 "run": run.n,
@@ -1059,8 +1240,9 @@ class Check:
     ) -> list[Run]:
         """One ABBA round. Each B run fails against the A run before it; `after_b1` may stop the round early."""
         out: list[Run] = []
-        for arm in "ABBA":
-            run = self.served(arm, config, scenarios)
+        block = next(self._blocks)
+        for leg, arm in enumerate("ABBA", 1):
+            run = self.served(arm, config, scenarios, block=block, leg=leg)
             out.append(run)
             if arm == "B":
                 a = out[0]
@@ -1309,9 +1491,11 @@ class Check:
                         f"{'; '.join(r.failures)} |"
                     )
                     continue
+                rate = r.decode(s)
+                decode = f"{rate:.1f}" if rate is not None else "-"
                 lines.append(
                     f"| {r.n} | {r.arm} | {r.config} | {r.start} | {s} | {r.seconds(s):.2f} | "
-                    f"{r.first_token(s):.2f} | {r.decode(s):.1f} | {r.swapped_pages} | "
+                    f"{r.first_token(s):.2f} | {decode} | {r.swapped_pages} | "
                     f"{'; '.join(r.failures)} |"
                 )
         lines += ["", "Time is the scenario's slowest request, first token its latest, decode its requests' mean."]
