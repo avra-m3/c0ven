@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from engine.api.interface import CORE_RESERVE
 from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, ngram_auto
@@ -11,7 +11,6 @@ from tools import check
 from tools.verify_files import require
 
 if TYPE_CHECKING:
-    from engine.models import ModelSetup
     from tools.verify import Plan
 
 
@@ -126,6 +125,12 @@ class Resources:
     page: int
 
 
+class _Setup(Protocol):
+    def draft_dir(self, model: Path) -> Path | None: ...
+
+    def open_config(self, model: Path, options: PlanOptions, *, draft: Path | None) -> tuple[object, MemoryPlan]: ...
+
+
 @dataclass(frozen=True)
 class Arm:
     """Trusted inputs for one checkout: offline plan ID, commit, verified model profile and shard digests,
@@ -139,7 +144,7 @@ class Arm:
     shards: tuple[str, ...]
     draft: Path | None
     draft_digest: str | None
-    setup: ModelSetup
+    setup: _Setup
     effective: Inventory
     resources: Resources
 

@@ -22,6 +22,7 @@ _SOURCES = {
     "engine.api": "engine/api/__init__.py",
     "engine.api.interface": "engine/api/interface.py",
     "engine.gguf_files": "engine/gguf_files.py",
+    "engine.host": "engine/host.py",
     "engine.memory_plan": "engine/memory_plan.py",
     "tools.verify": "tools/verify.py",
     "tools.check": "tools/check.py",
@@ -32,10 +33,17 @@ _SOURCES = {
     "tools.verify_budget": "tools/verify_budget.py",
     "tools.verify_files": "tools/verify_files.py",
     "tools.verify_hardware": "tools/verify_hardware.py",
+    "tools.verify_live": "tools/verify_live.py",
     "tools.verify_metrics": "tools/verify_metrics.py",
     "tools.verify_resume": "tools/verify_resume.py",
 }
-_TRACKED = (*_SOURCES.values(), "reference/messages.jsonl", "reference/manifest.json", "uv.lock")
+_TRACKED = (
+    *_SOURCES.values(),
+    "tools/verify_worker.py",
+    "reference/messages.jsonl",
+    "reference/manifest.json",
+    "uv.lock",
+)
 
 
 def _commit(tree: Path, *tracked: str) -> str:
@@ -78,7 +86,7 @@ if not __package__:
 # Local imports must follow the standalone runner checks.
 # ruff: noqa: E402
 from engine.gguf_files import shard_paths
-from tools import check, verify_budget, verify_hardware
+from tools import check, verify_budget, verify_hardware, verify_live
 from tools.check_devices import Device, device_evidence
 from tools.verify_budget import Budget, Case, Setup
 from tools.verify_files import digest, encode, parse, publish, raw, require
@@ -201,6 +209,11 @@ class Plan:
     ) -> verify_hardware.Eligibility:
         """Check the enclosing inventory and both arms under reservation. See verify_hardware.admit for errors."""
         return verify_hardware.admit(self, inventory, a, b)
+
+    def admit_reserved(self, guard: verify_live.Guard) -> verify_hardware.Eligibility:
+        """Probe both builds under the caller's reservation. See verify_live.observe for guard and errors."""
+        require(_assemble(self.inputs) == self, "offline plan changed")
+        return verify_live.observe(self, guard, _commit)
 
 
 def _runner(tree: Path) -> str:

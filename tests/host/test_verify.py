@@ -78,8 +78,9 @@ def test_offline_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap
     assert "unknown cost under hard cap" in output
     assert path.stat().st_mode & 0o077 == out.stat().st_mode & 0o077 == 0
     saved.write_text("{}")
-    with patch("tools.verify._commit", return_value="b" * 40):
+    with patch("tools.verify._commit", return_value="b" * 40), patch("subprocess.Popen") as launch:
         plan = verify.load(path, digest(data))
+        launch.assert_not_called()
     assert plan.plan_id == digest(data)
     assert plan.selection.ordinals == (1, 0)
     assert plan.inputs["shards"] == [digest(b"first"), digest(b"second")]
@@ -124,6 +125,7 @@ def _runner_files(runner: Path, links: dict[Path, Path]) -> None:
         "tools/*.py",
         "engine/__init__.py",
         "engine/gguf_files.py",
+        "engine/host.py",
         "engine/memory_plan.py",
         "engine/api/__init__.py",
         "engine/api/interface.py",
@@ -152,6 +154,8 @@ def _runner_files(runner: Path, links: dict[Path, Path]) -> None:
         "engine/api/interface.py",
         "engine/memory_plan.py",
         "tools/verify_hardware.py",
+        "tools/verify_worker.py",
+        "tools/verify_live.py",
     ],
 )
 def test_linked_runner_input(tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch):
