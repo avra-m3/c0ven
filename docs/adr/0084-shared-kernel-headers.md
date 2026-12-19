@@ -25,8 +25,16 @@ model-private copy.
    - `moe_group.h` — deterministic `MoeGroup` packing (`group_slots`, `group_row`)
    - `moe_prompt.h` — prompt MoE count, tile scan, fill, block scatter, and weighted pair combine
    - `attn_merge.h` — split-KV `(out, max, sum)` merge with optional sink logit and empty-split guard
+   - `attention_cells.h` — dense causal cell-list fill
+   - `attention_decode.h` — paged decode attention splits and output-gate merge
+   - `gdn.h` — FP32 Gated DeltaNet decode step and state loads/stores
+   - `gdn_prompt.h` — FP32 Gated DeltaNet prompt recurrence
+   - `hc.h` — hyper-connection source, RMSNorm, read, gain, and update helpers
+   - `indexer.h` — sparse-attention block scoring and owned-block helpers
    - `ring_commit.h` — `CommitPlan` ring commit and `PromptPlan` tail save
    - `vit.h` — 2 x 2 merge-window coordinates, single-sub-group LayerNorm, and 256-GRF XMX bidirectional attention
+   - `qwen-family/` — helpers shared by the two Qwen implementations where Qwen-specific dimensions or layouts apply
+     (attention XMX, KV conversion, RoPE, GDN WY, and prompt-attention common operations)
 2. `cmake/kernels.cmake` adds `-I${CMAKE_SOURCE_DIR}/kernels/shared` beside `kernels/include/` and `shared/`.
    `shared/step.h` holds `KV_NO_PAGE`, `kv_cell`, and `kv_ring_cell` beside `KV_PAGE_CELLS` so C++ and OpenCL share
    one definition.
