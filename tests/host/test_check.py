@@ -193,8 +193,6 @@ def _response(usage: check.Rec | None = None):
 
 def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     runner = parse_check(monkeypatch, tmp_path, "--pause", "0")
-    (tmp_path / "served").mkdir()
-    (tmp_path / "served/model.safetensors").touch()
     engine = {"cards": "2", "pid": str(os.getpid()), "experts_cached": "32"}
     before = {
         "layer_drafts": 5,
@@ -217,8 +215,6 @@ def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     usage = {"completion_tokens": 7, "prompt_tokens": 21, "prompt_tokens_details": {"cached_tokens": 15}}
     snapshots = [(200, {"engine": engine, "core": core}) for core in ({}, before, after)]
     with (
-        patch.object(runner, "_draft", Path("served")),
-        patch.object(runner, "_requested", "auto"),
         patch.object(check, "head", return_value="test"),
         patch.object(check.subprocess, "Popen") as spawn,
         patch.object(check, "client_ready", return_value=True),
@@ -238,9 +234,8 @@ def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     assert {(e.arm, e.block, e.leg) for e in events} == {("A", 4, 4)}
     assert len({(e.plan_id, e.attempt) for e in events}) == 1
     start, warm, req, counters, end = [json.loads(e.to_json())["payload"] for e in events]
-    assert start["requested_drafter"] == "auto"
-    assert end["draft_path"] == str(tmp_path / "served")
-    assert end["actual_drafter"] == "dflash"
+    assert start["requested_drafter"] is None
+    assert end["actual_drafter"] is end["drafting_enabled"] is None
     assert warm["usage"] is warm["tokens"] is warm["decode_tps"] is None
     assert req["usage"] == usage
     assert req["path"] == connection.return_value.request.call_args.args[1] == "/v1/chat/completions"
@@ -316,11 +311,24 @@ def test_concurrent_requests_share_one_counter_interval():
     assert all("work" not in e for e in requests)
 
 
-def test_scenario_rejects_restarted_engine():
+def test_refused_connection_still_has_ordered_client_times():
+    client = Client(0, run("A", {}), lambda _: None)
+    with patch.object(check.http.client.HTTPConnection, "connect", side_effect=ConnectionRefusedError("refused")):
+        row = client.send("short", "alone", "a", {})
+    assert "ConnectionRefusedError" in row["error"]
+    assert client.pending[0].stream.send_ns <= client.pending[0].stream.finish_ns
+    group = client.flush()
+    assert group.makespan_ns is not None
+    assert group.tokens_per_s is None
+
+
+@pytest.mark.parametrize("pids", [(os.getpid(), os.getppid()), (None, None), (2**40, 2**40)])
+def test_scenario_requires_proven_engine_identity(pids: tuple[int | None, int | None]):
     rows: list[check.Rec] = []
     client = Client(0, run("A", {}), rows.append)
     snapshots = [
-        (200, {"engine": {"pid": pid}, "core": {"rounds": n}}) for pid, n in ((os.getpid(), 1), (os.getppid(), 9))
+        (200, {"engine": {"pid": pid} if pid else {}, "core": {"rounds": n}})
+        for pid, n in zip(pids, (1, 9), strict=True)
     ]
     with (
         patch.object(client, "get", side_effect=snapshots),

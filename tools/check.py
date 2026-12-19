@@ -699,9 +699,13 @@ def _draft_pins(profile: str, kind: str) -> dict[str, tuple[int, str]]:
     data = fixtures.downloads()
     if kind == "mtp":
         return fixtures.mtp_pins(data["mtp"][profile])
-    prefix = "qwen4/dflash/" if profile == "qwen4" else "dflash/"
+    prefix = "qwen4/" if profile == "qwen4" else ""
     files = data["files"]
-    names = ["config.json", "model.safetensors"]
+    if kind == "dflash":
+        prefix += "dflash/"
+        names = ["config.json", "model.safetensors"]
+    else:
+        names = [Path(p).name for p in files if Path(p).parent == Path(prefix) and p.endswith(".gguf")]
     return {name: (files[prefix + name]["size"], files[prefix + name]["sha256"]) for name in names}
 
 
@@ -711,7 +715,7 @@ def _verify_model_file(path: Path, pin: tuple[int, str], digests: fixtures.Diges
     fixtures.verify(target.parent, digests, pins={target.name: pin})
 
 
-def _drafter(label: str, directory: Path, profile: str, digests: fixtures.Digests, kind: str | None = None) -> None:
+def _drafter(label: str, directory: Path, profile: str, digests: fixtures.Digests, kind: str | None = None) -> str:
     if not directory.is_dir():
         raise Stop(f"{label}: missing or not a directory: {directory}")
     weights = directory / "model.safetensors"
@@ -722,7 +726,7 @@ def _drafter(label: str, directory: Path, profile: str, digests: fixtures.Digest
             raise Stop(f"{label}: unpinned drafter vocabulary: {directory}/draft-vocab.u32")
         for name, pin in _draft_pins(profile, "dflash").items():
             _verify_model_file(directory / name, pin, digests)
-        return
+        return "dflash"
     if weights.is_file() or (directory / "dflash-manifest.json").is_file():
         raise Stop(f"{label}: expected flat MTP tensors, found DFlash data in {directory}")
     manifest = directory / "mtp-manifest.json"
@@ -749,6 +753,23 @@ def _drafter(label: str, directory: Path, profile: str, digests: fixtures.Digest
             raise Stop(f"{label}: {path} does not match BF16 shape {dims}")
     for name, pin in _draft_pins(profile, "mtp").items():
         _verify_model_file(directory / name, pin, digests)
+    return "mtp"
+
+
+def _runtime_drafting(log: str) -> Rec:
+    # Native reports the core's enabled bit, not which provider it opened. Multiple loads are ambiguous.
+    states = re.findall(
+        r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} engine\.native core open: \d+ card\(s\), "
+        r"\d+ experts per layer, prompt chunk \d+, drafting ([01]), images up to ",
+        log,
+        re.MULTILINE,
+    )
+    enabled = states[0] == "1" if len(states) == 1 else None
+    return {
+        "drafting_enabled": enabled,
+        "actual_drafter": "off" if enabled is False else None,
+        "drafting_source": "engine.native core open" if enabled is not None else None,
+    }
 
 
 @dataclass
@@ -783,7 +804,7 @@ class Check:
         self._attempt = time.time_ns()
         self._sequence = itertools.count()
         self._blocks = itertools.count(1)
-        self._draft: Path | None = None
+        self._configured: dict[Path, Rec] = {}
         self._requested: str | None = None
         self.steps: list[Step] = []
         self.started = utc()
@@ -902,18 +923,32 @@ class Check:
         if engine.model != args.model:
             raise Stop(f"engine --model {engine.model} differs from --model {args.model}")
         self._requested = "off" if engine.no_draft else str(engine.draft_dir or "auto")
+        draft: Path | None = None
         if engine.backend == "native" and not engine.no_draft:
-            draft: Path | None = engine.draft_dir or qwen_family.draft_dir(engine.model, engine.table_cache)
-            self._draft = draft
-            if draft is not None:
-                for path in {self.a / draft, self.b / draft}:
-                    if path.is_file():
-                        try:
-                            qwen_family.read_draft_shapes(path, engine.model, engine.table_cache)
-                        except (OSError, ValueError) as exc:
-                            raise Stop(f"--draft-dir: {path}: {exc}") from exc
-                    else:
-                        _drafter("--draft-dir", path, args.test_profile, digests)
+            draft = engine.draft_dir or qwen_family.draft_dir(engine.model, engine.table_cache)
+        for tree in {self.a, self.b}:
+            path = tree / draft if draft is not None else None
+            if path is None:
+                kind = "off"
+            elif path.is_file():
+                try:
+                    qwen_family.read_draft_shapes(path, engine.model, engine.table_cache)
+                    shards = qwen_family.file_table(engine.model, engine.table_cache).shard_paths
+                    pins = _draft_pins(args.test_profile, "embedded")
+                    for shard in shards:
+                        if shard.name not in pins:
+                            raise Stop(f"--draft-dir: unpinned embedded MTP shard: {shard}")
+                        _verify_model_file(shard, pins[shard.name], digests)
+                except (OSError, ValueError) as exc:
+                    raise Stop(f"--draft-dir: {path}: {exc}") from exc
+                kind = "mtp"
+            else:
+                kind = _drafter("--draft-dir", path, args.test_profile, digests)
+            self._configured[tree] = {
+                "configured_drafter": kind,
+                "configured_draft_path": str(path.resolve()) if path else None,
+                "configuration_source": "served preflight",
+            }
 
         claim = {"prompt": "long", "near-full": "long-two"}.get(args.claim)
         pins = {p: (size, h) for s, (p, size, h) in LONG_FILES.items() if s == claim or not self.skip.get(s)}
@@ -1093,6 +1128,7 @@ class Check:
                 "log": log.name,
                 "scenarios": list(scenarios),
                 "requested_drafter": self._requested,
+                **self._configured.get(tree, {}),
                 "host": self.host,
             },
         )
@@ -1150,21 +1186,7 @@ class Check:
                 )
                 if str(cards) != expected:
                     raise Blocked(f"server expected {expected} cards, observed {cards}")
-                path = tree / self._draft if self._draft is not None else None
-                drafter = None
-                if self._requested is not None:
-                    if path is None:
-                        drafter = "off"
-                    elif (path / "model.safetensors").is_file():
-                        drafter = "dflash"
-                    elif path.is_file() or (path / "mtp-manifest.json").is_file():
-                        drafter = "mtp"
-                loaded = {
-                    "engine": metrics["engine"],
-                    "actual_drafter": drafter,
-                    "drafter_source": "served configuration",
-                    "draft_path": str(path.resolve()) if path else None,
-                }
+                loaded = {"engine": metrics["engine"]}
                 active = "warm-up"
                 client.send(
                     "warm-up",
@@ -1193,7 +1215,8 @@ class Check:
             stop_tree(proc)
             if low[0] < self.args.mem_floor:
                 emit("guard", active, {"mem_low_gib": low[0], "floor_gib": self.args.mem_floor})
-        errors = [x for x in log.read_text(errors="replace").splitlines() if ERROR.search(x)]
+        server_log = log.read_text(errors="replace")
+        errors = [x for x in server_log.splitlines() if ERROR.search(x)]
         if errors:
             run.failures.append(f"{len(errors)} error lines in {log.name}, first: {errors[0][:160]}")
         run.swapped_pages = swapped_out() - swap0
@@ -1205,6 +1228,7 @@ class Check:
             "server",
             {
                 **loaded,
+                **_runtime_drafting(server_log),
                 "load_s": run.load_s or None,
                 "mem_low_gib": run.mem_low_gib,
                 "swapped_pages": run.swapped_pages,
