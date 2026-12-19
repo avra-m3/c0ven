@@ -175,7 +175,11 @@ Pass `--fixture-manifest manifest.json --fixture-root bundle --identities identi
 Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR`. The encoder
 edge requires the `.grid`, `.u8` and `.emb` files for `img8` on both profiles and `img64`, `img252`, `vid64`
 and `vid252` on Flash-Next. `tools/fixtures.py` pins these files. Any additional `.emb` in the selected
-directory must be an `expected_files` entry. The encoder tries a fixed list of names and uses the ones present.
+directory must be an `expected_files` entry. Select `.emb` answers in one directory per run. The runner sets
+`ENGINE_ENCODER_REF_DIR` to that directory for both builds. Without bundle answers it uses the defaults in the
+table above. The `encoder` row in `results.jsonl` requires every pinned and selected embedding by file stem.
+A missing, skipped, extra or incomplete subcase blocks the check. Each comparison needs a mean row cosine of
+at least 0.999 and a minimum of at least 0.95.
 The Flash-Next encoder reads `mmproj-Qwen3.8-Flash-Next-BF16.gguf` in `FLASH_MODEL_DIR` (default `/models`).
 The Qwen4 encoder reads `mmproj-BF16.gguf` beside `QWEN4_35B_GGUF`.
 

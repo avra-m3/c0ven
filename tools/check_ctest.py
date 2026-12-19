@@ -1,6 +1,7 @@
 """The runner's required CTest cases and the evidence for one invocation."""
 
 import json
+import math
 import re
 import subprocess
 import xml.etree.ElementTree as ET
@@ -50,6 +51,68 @@ def kl_cards(output: str) -> int | None:
     return int(match[1]) if match else None
 
 
+def encoder(profile: str, required: list[str], output: str) -> _Row:
+    """Judge one encoder's JUnit output against the verified embedding stems. Missing evidence blocks."""
+    results: dict[str, _Row] = {}
+    gaps: list[str] = []
+    ended = False
+    for line in output.splitlines():
+        if not line.startswith("SUBCASE"):
+            continue
+        if line == "SUBCASES END" and not ended:
+            ended = True
+            continue
+        fields = line.split()
+        if ended or len(fields) < 3 or fields[0] != "SUBCASE":
+            gaps.append(f"invalid record: {line}")
+            continue
+        _, name, status, *values = fields
+        if status == "run" and not values and name not in results:
+            results[name] = {"status": "run"}
+            continue
+        if name not in results or results[name]["status"] != "run":
+            gaps.append(f"unexpected record: {line}")
+            continue
+        if status == "skipped":
+            results[name] = {"status": status, "reason": " ".join(values)}
+        elif status in ("passed", "failed"):
+            try:
+                mean, minimum = map(float, values)
+            except ValueError:
+                if status == "failed":
+                    results[name] = {"status": status, "reason": " ".join(values)}
+                else:
+                    gaps.append(f"invalid record: {line}")
+                continue
+            if not math.isfinite(mean) or not math.isfinite(minimum):
+                results[name] = {"status": "failed", "reason": "non-finite cosine"}
+                continue
+            if mean < 0.999 or minimum < 0.95:
+                status = "failed"
+            results[name] = {"status": status, "mean_cos": mean, "min_cos": minimum}
+        else:
+            gaps.append(f"invalid record: {line}")
+    if not required or not ended or "Test output truncated" in output or "test output was removed" in output:
+        gaps.append("incomplete encoder output")
+    for name in sorted(results.keys() - set(required)):
+        gaps.append(f"unlisted: {name}")
+    for name in required:
+        result = results.setdefault(name, {"status": "missing"})
+        if result["status"] != "passed":
+            gaps.append(f"{name}: {result['status']} {result.get('reason', '')}".strip())
+    failed = any(result["status"] == "failed" for result in results.values())
+    return {
+        "event": "encoder",
+        "note": "encoder",
+        "v": 1,
+        "profile": profile,
+        "required": required,
+        "results": results,
+        "verdict": "fail" if failed else "blocked" if gaps else "pass",
+        "summary": "; ".join(gaps) or f"{len(required)} encoder subcases passed",
+    }
+
+
 def _outcome(case: ET.Element) -> _Row:
     status = case.get("status")
     output = case.findtext("system-out") or ""
@@ -84,6 +147,8 @@ def _reconcile(xml: Path, selected: dict[str, bool], results: dict[str, _Row]) -
         seen.add(name)
         if not selected.get(name):
             results[name] = _outcome(case)
+            if name in ("encoder_test", "qwen4_encoder_test"):
+                results[name]["output"] = case.findtext("system-out") or ""
 
 
 def run(build: Path, out: Path, profile: str, step: str, args: Sequence[str], *, env: dict[str, str]) -> _Row:
@@ -127,7 +192,17 @@ def run(build: Path, out: Path, profile: str, step: str, args: Sequence[str], *,
             if xml.exists():
                 raise ValueError(f"refusing stale JUnit file: {xml}")
             rc = subprocess.run(
-                [*cmd, "--no-tests=error", "--output-junit", str(xml), "--output-on-failure"],
+                [
+                    *cmd,
+                    "--no-tests=error",
+                    "--output-junit",
+                    str(xml),
+                    "--output-on-failure",
+                    "--test-output-size-passed",
+                    "1048576",
+                    "--test-output-size-failed",
+                    "1048576",
+                ],
                 cwd=build,
                 env=env,
                 stdout=stream,

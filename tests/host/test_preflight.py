@@ -85,6 +85,8 @@ def test_snapshot_shard_paths(assets: Path, monkeypatch: pytest.MonkeyPatch, cap
         assert _run(monkeypatch, "--model", str(first.relative_to(assets))) == 0
     runner: check.Check = start.call_args.args[0]
     runner.preflight()
+    assert runner.test_env["ENGINE_ENCODER_REF_DIR"] == str(assets / "vision")
+    assert runner.encoder_cases == ["img8"]
     ok = subprocess.CompletedProcess[str]([], 0, stdout="", stderr="")
     with (
         patch.object(
@@ -244,3 +246,43 @@ def test_qwen4_drafters(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: p
     monkeypatch.setenv("FLASH_MODEL", "qwen.gguf")
     assert _run(monkeypatch, *args) == 1
     assert "FLASH_MODEL (CHECK_MODEL): expected flash-next" in capsys.readouterr().out
+
+
+def test_encoder_bundle(assets: Path, monkeypatch: pytest.MonkeyPatch):
+    selected = assets / "bundle"
+    (assets / "vision").rename(selected)
+    (selected / "img64.emb").write_bytes(b"\x05")
+
+    def entry(name: str) -> dict[str, object]:
+        data = (assets / name).read_bytes()
+        return {"path": name, "size": len(data), "dimensions": [len(data)], "sha256": hashlib.sha256(data).hexdigest()}
+
+    (assets / "pixels").write_bytes(b"\x03\x05")
+    case = {
+        "id": "identity",
+        "model_family": "flash-next",
+        "quantization": "u8",
+        "model_shards": [entry("flash.gguf")],
+        "projector": [entry("models/mmproj-Qwen3.8-Flash-Next-BF16.gguf")],
+        "tokenizer": [],
+        "template": [],
+        "drafter": [],
+        "inputs": [entry("pixels")],
+        "input_provenance": "handwritten",
+        "licence": None,
+        "preprocessing": "none",
+        "reference_implementation": "hand arithmetic",
+        "reference_revision": None,
+        "build_flags": None,
+        "seed": None,
+        "positions": [0, 1],
+        "expected_files": [entry("bundle/img64.emb")],
+        "tolerance_source": "exact integer arithmetic",
+    }
+    (assets / "manifest.json").write_text(json.dumps({"schema_version": 1, "cases": [case]}))
+    with patch.object(check.Check, "main", autospec=True, return_value=0) as start:
+        assert _run(monkeypatch, "--fixture-manifest", "manifest.json") == 0
+    runner: check.Check = start.call_args.args[0]
+    runner.preflight()
+    assert runner.test_env["ENGINE_ENCODER_REF_DIR"] == str(selected)
+    assert runner.encoder_cases == ["img64", "img8"]

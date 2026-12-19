@@ -391,7 +391,7 @@ def test_gpu_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, device
     _discover(ctest_build, [f"{name}_test" for name in names] + ["new_test"])
     output = {
         "ze_smoke": f"PASS: {observed} card(s)",
-        "kl": f"loaded in 1.2 s: {devices} card(s), 0 experts per layer cached",
+        "kl": "x" * 1100 + f"\nloaded in 1.2 s: {devices} card(s), 0 experts per layer cached",
     }
     suite = "".join(
         f'<testcase name="{name}_test" status="run"><system-out>{output.get(name, "")}</system-out></testcase>'
@@ -418,7 +418,17 @@ def test_gpu_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, device
     assert [json.loads(line) for line in (ctest_build / "calls").read_text().splitlines()] == [
         [[*filters, "--show-only=json-v1"], str(devices), mask],
         [
-            [*filters, "--no-tests=error", "--output-junit", str(runner.out / "ctest-gpu.xml"), "--output-on-failure"],
+            [
+                *filters,
+                "--no-tests=error",
+                "--output-junit",
+                str(runner.out / "ctest-gpu.xml"),
+                "--output-on-failure",
+                "--test-output-size-passed",
+                "1048576",
+                "--test-output-size-failed",
+                "1048576",
+            ],
             str(devices),
             mask,
         ],
@@ -471,9 +481,60 @@ def test_extra_failure_fails_step(ctest_build: Path, monkeypatch: pytest.MonkeyP
     )
     with pytest.raises(check.Stop, match="failed: new_test"):
         runner.ctest("edges", ["-L", "gpu"])
-    row, legacy = [json.loads(line) for line in (runner.out / "results.jsonl").read_text().splitlines()]
+    encoder, row, legacy = [json.loads(line) for line in (runner.out / "results.jsonl").read_text().splitlines()]
+    assert encoder["verdict"] == "blocked"
     assert row["verdict"] == "fail"
     assert legacy["rc"] == 8
+
+
+@pytest.mark.parametrize(
+    ("tail", "verdict", "reason"),
+    [
+        ("SUBCASE img64 run\nSUBCASE img64 passed 0.999 0.95\nSUBCASES END", "pass", "2 encoder subcases passed"),
+        ("SUBCASES END", "blocked", "img64: missing"),
+        (
+            "SUBCASE img64 run\nSUBCASE img64 skipped 64 tokens over the limit\nSUBCASES END",
+            "blocked",
+            "over the limit",
+        ),
+        ("SUBCASE img64 run\nSUBCASE img64 passed 0.99899999 0.99\nSUBCASES END", "fail", "img64: failed"),
+        ("SUBCASE img64 run\nSUBCASE img64 passed 1 0.94999999\nSUBCASES END", "fail", "img64: failed"),
+        ("SUBCASE img64 run\nSUBCASE img64 failed 1 1\nSUBCASES END", "fail", "img64: failed"),
+        ("SUBCASE img64 run\nSUBCASE img64 passed nan 1\nSUBCASES END", "fail", "non-finite"),
+        (
+            "SUBCASE img64 run\nSUBCASE img64 passed 1 1\nSUBCASE other run\nSUBCASE other passed 1 1\nSUBCASES END",
+            "blocked",
+            "unlisted: other",
+        ),
+        ("SUBCASE img64 run\nSUBCASE img64 passed 1 1\nSUBCA", "blocked", "incomplete encoder output"),
+    ],
+)
+def test_encoder_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, tail: str, verdict: str, reason: str):
+    runner = parse_check(monkeypatch, ctest_build.parent, "--test-profile", "qwen4")
+    runner.b = ctest_build.parent
+    runner.encoder_cases = ["img8", "img64"]
+    _discover(ctest_build, ["qwen4_api_test", "qwen4_encoder_test"])
+    (ctest_build / "suite").write_text(
+        '<testsuite><testcase name="qwen4_api_test" status="run"/>'
+        '<testcase name="qwen4_encoder_test" status="run"><system-out>'
+        "loaded on 2 card(s); images up to 4096 tokens\nSUBCASE img8 run\n"
+        "img8     8 tokens: 1.0 ms (second run)\nSUBCASE img8 passed 0.9998 0.9993\n"
+        f"{tail}</system-out></testcase></testsuite>"
+    )
+    args = ["-R", check.QWEN4_EDGE_TESTS]
+    if verdict == "pass":
+        assert reason in runner.ctest("edges", args)
+    else:
+        with pytest.raises(check.Stop, match=reason) as stop:
+            runner.ctest("edges", args)
+        assert isinstance(stop.value, check.Blocked) == (verdict == "blocked")
+    row = json.loads((runner.out / "results.jsonl").read_text().splitlines()[0])
+    assert row["event"] == row["note"] == "encoder"
+    assert row["v"] == 1
+    assert row.keys().isdisjoint({"step", "rc"})
+    assert row["required"] == ["img8", "img64"]
+    assert row["verdict"] == verdict
+    assert row["results"]["img8"] == {"status": "passed", "mean_cos": 0.9998, "min_cos": 0.9993}
 
 
 def test_missing_inventory_stops_before_execution(ctest_build: Path, monkeypatch: pytest.MonkeyPatch):

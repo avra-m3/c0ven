@@ -624,6 +624,7 @@ class Check:
         self.qwen4 = a.test_profile == "qwen4"
         self.engine_args = [f"--engine-arg={flag}" for flag in a.engine_arg]
         self.test_env: dict[str, str] = {}
+        self.encoder_cases: list[str] = []
         if self.qwen4:
             self.test_env["QWEN4_35B_GGUF"] = str(a.model)
             if a.qwen4_dflash_dir is not None:
@@ -738,7 +739,10 @@ class Check:
         _file("encoder projector", projector)
         if not os.access(projector, os.R_OK):
             raise Stop(f"cannot read encoder projector: {projector}")
-        vision = vision.resolve()
+        directories = {path.parent.resolve() for path in listed if path.suffix == ".emb"}
+        if len(directories) > 1:
+            raise Stop("select encoder answers in one directory with --fixture-case")
+        vision = next(iter(directories), vision.resolve())
         if not vision.is_dir():
             raise Stop(f"missing encoder reference directory: {vision}")
         listed |= fixtures.verify(vision, digests, pins=fixtures.QWEN4_VISION if self.qwen4 else fixtures.FLASH_VISION)
@@ -747,6 +751,8 @@ class Check:
         for path in vision.iterdir():
             if path.name.endswith(".emb") and path not in listed:
                 raise Stop(f"unlisted encoder reference: {path}")
+        self.encoder_cases = sorted(path.stem for path in listed if path.parent == vision and path.suffix == ".emb")
+        self.test_env["ENGINE_ENCODER_REF_DIR"] = str(vision)
 
     def fingerprint(self) -> Rec:
         info = {x.split(":")[0]: int(x.split()[1]) for x in Path("/proc/meminfo").read_text().splitlines()}
@@ -811,13 +817,22 @@ class Check:
     def ctest(self, name: str, args: Sequence[str], *, extra_env: dict[str, str] | None = None) -> str:
         env = self._gpu_env() | self.test_env | (extra_env or {})
         row = check_ctest.run(self.b / "build", self.out, self.args.test_profile, name, args, env=env)
-        self.write(row)
         line = row["summary"]
+        verdict = row["verdict"]
+        if name == "edges" and row["returncode"] is not None:
+            test = "qwen4_encoder_test" if self.qwen4 else "encoder_test"
+            output = row["results"][test].pop("output", "")
+            evidence = check_ctest.encoder(self.args.test_profile, self.encoder_cases, output)
+            self.write(evidence)
+            line += f"; {evidence['summary']}"
+            if verdict == "pass" or evidence["verdict"] == "fail":
+                verdict = evidence["verdict"]
+        self.write(row)
         say(f"  {line}")
         self.write({"step": name, "rc": row["returncode"], "summary": line})
-        if row["verdict"] == "blocked":
+        if verdict == "blocked":
             raise Blocked(line)
-        if row["verdict"] == "fail":
+        if verdict == "fail":
             raise Stop(line)
         return line
 
