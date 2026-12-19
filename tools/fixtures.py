@@ -38,6 +38,9 @@ QWEN4_VISION = {
     "img8.grid": (4, "6877e78528998686d837a16ecd62292512ce15177593d4d21485a0d7a616197b"),
     "img8.u8": (24576, "b3c7fdf016bf6e5543bfc830035ff3e6f8fdd7c2e7272b20ad99fcd3706cd1eb"),
 }
+# tools/vision_refs uses an explicit flash-attention setting. Keep the checkout's original pin separate.
+QWEN4_CPU_IMG8 = (65544, "4ef4090c77a3782d54eb6827f07de3809cc6ab30572b3c6c5357087e4e609fd6")
+QWEN4_CPU_PROJECTOR = (902822144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e")
 FLASH_VISION = {
     "img8.emb": (81928, "1f0612438b77ac5f17356fd3b109c2443b0f07aab6111be75203829c1b643dff"),
     "img8.grid": QWEN4_VISION["img8.grid"],
