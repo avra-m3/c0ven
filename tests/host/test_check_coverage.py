@@ -78,6 +78,23 @@ def test_list_only_outcomes(tmp_path: Path):
     }
 
 
+def test_labelled_failures_and_exception_without_time_separator(tmp_path: Path):
+    log = tmp_path / "ctest-edges.log"
+    log.write_text(
+        "3/3 Test #41: api_test .........................***Exception: SegFault184.06 sec\n"
+        "The following tests FAILED:\n"
+        "\t 41 - api_test (SEGFAULT)                               gpu\n"
+        "\t 15 - qgemm_test (Failed)                               gpu\n"
+        "\t 27 - dflash_test (Subprocess aborted)                  gpu\n"
+    )
+    suite = read_ctest(log)
+    assert suite.tests == {
+        "api_test": Outcome("failed", (1, 3), ": SegFault"),
+        "qgemm_test": Outcome("failed", (4,), "Failed"),
+        "dflash_test": Outcome("failed", (5,), "Subprocess aborted"),
+    }
+
+
 def test_interrupted_run(tmp_path: Path):
     log = tmp_path / "ctest-gpu.log"
     log.write_text("1/3 Test #7: first .... Passed 0.12 sec\n    Start 9: second\n2/3 Test #9: sec")
@@ -120,6 +137,15 @@ def test_command_failure_without_log(tmp_path: Path):
     assert unknown.status == "failed"
     assert unknown.log_missing
     assert unknown.tests == {}
+
+
+def test_nonstandard_ctest_step_failure(tmp_path: Path):
+    (tmp_path / "results.jsonl").write_text('{"step":"extra","rc":8,"summary":"rc 8"}\n')
+    (tmp_path / "ctest-extra.log").write_text("1/1 Test #7: small ....   Passed   0.12 sec\n")
+    (source,) = read_evidence(tmp_path).sources
+    suite = read_coverage(source, {"extra": ["small"]}).suites["extra"]
+    assert suite.status == "failed"
+    assert suite.tests == {"small": Outcome("passed", (1,))}
 
 
 def test_command_failure_and_omissions(tmp_path: Path):

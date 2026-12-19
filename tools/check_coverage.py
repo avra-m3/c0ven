@@ -46,9 +46,9 @@ class Coverage:
 _RESULT = re.compile(
     r"\s*(\d+)/(\d+)\s+Test\s+#\d+:\s+(.+?)\s+\.+\s*(?:\*+)?"
     r"(Passed|Skipped|Not Run|Failed|Timeout|Exception|Subprocess aborted|SEGFAULT|ILLEGAL|INTERRUPT|NUMERICAL)"
-    r"\b(?:(.*?)\s+[\d.]+\s+sec|\s+\((Disabled|Skipped)\))\s*$"
+    r"(?=\W|\d)(?:(.*?)\s*[\d.]+\s+sec|\s+\((Disabled|Skipped)\))\s*$"
 )
-_LISTED = re.compile(r"\s*\d+\s+-\s+(.+?)\s+\((.+)\)\s*$")
+_LISTED = re.compile(r"\s*\d+\s+-\s+(.+?)\s+\(([^)]+)\)(?:\s+.*)?$")
 
 
 def _record(tests: dict[str, Outcome], name: str, result: Outcome) -> None:
@@ -123,7 +123,7 @@ def read_coverage(source: Source, inventories: Mapping[str, Sequence[str]] | Non
     omitted: dict[str, Outcome] = {}
     failed: set[str] = set()
     for row in source.rows:
-        if row.kind == "command" and (step := row.data["step"]) in ("gpu", "edges", "matvec"):
+        if row.kind == "command" and isinstance(step := row.data["step"], str) and "/" not in step:
             steps.add(step)
             if row.data["rc"] != 0:
                 failed.add(step)
