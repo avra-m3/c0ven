@@ -156,7 +156,8 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     assert b"mtp_" not in config.routing_profile
     enabled, planned = open_config(nano, opts, draft=nano)
     assert planned == memory_plan(memory, opts, prompt_chunk=opts.context)
-    assert enabled.private_prefix_tail and Path(enabled.draft_dir) == nano
+    assert enabled.private_prefix_tail
+    assert Path(enabled.draft_dir) == nano
     assert b"mtp_linear.weight " in enabled.routing_profile
     assert {t.name for t in enabled.tensors} == {t.name for t in config.tensors} | {
         t.name for t in draft if not t.name.endswith(".qscale_weight")
