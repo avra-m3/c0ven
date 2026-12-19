@@ -6,6 +6,7 @@ import csv
 import json
 import math
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -202,6 +203,20 @@ def test_split_page_classes(nano: Path, kv_tokens: int, pages: int):
     config, mp = open_config(nano, options)
     assert config.pages == mp.pages == pages
     assert mp.reserve_per_card == 3 * 28_409_856 + pages * PAGE_CELLS * 10_240
+
+
+def test_split_decode_budget(nano: Path):
+    table = read_table(nano)
+    solo = model_memory(table, 1)
+    split = model_memory(table, 2)
+    options = PlanOptions(cards=2, slots=8, context=8704, usable_vram=24 * GIB, host_memory=18 * GIB, draft=False)
+    current = plan(split, options)
+    old = plan(replace(split, working_per_card=solo.working_per_card, ssd_staging_ring=solo.ssd_staging_ring), options)
+    # Seven extra rows of logits and split softmax partials. CPU replies must survive all 28 layers.
+    assert old.free_per_card - current.free_per_card >= 7 * (131072 + 8 * 32 * 258) * 4
+    assert old.arena_bytes - current.arena_bytes >= 28 * 8 * 10 * 768 * 4 - split.expert_bytes
+    assert current.experts_cached < old.experts_cached
+    assert current.host_bytes <= options.host_memory - 5 * GIB
 
 
 def test_host_floor_and_cap(nano: Path):
