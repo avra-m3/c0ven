@@ -372,6 +372,7 @@ def test_saved_speed_and_unclassified_failures(
     args = _archive(root)
     (root / "summary.md").write_text(f"Verdict: **fail: {reason}**.")
     text = _print(args, capsys)
+    assert text.startswith(_START + "saved check failed;")
     assert f"Correctness: not reassessed. Regression: {result}." in text
     assert "Review the failed step" not in text
     assert "private-detail" not in text

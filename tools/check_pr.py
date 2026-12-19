@@ -304,7 +304,9 @@ def render(checks: list[PublicCheck]) -> str:
     headline: list[str] = []
     if any(c.stale for c in checks):
         headline.append("stale")
-    if any(s.failures for s in sections) or any(c.verdict == "failed" for c in checks):
+    if any(c.verdict == "failed" for c in checks):
+        headline.append("saved check failed")
+    elif any(s.failures for s in sections):
         headline.append("failure recorded")
     if any(c.verdict == "blocked" for c in checks):
         headline.append("blocked")
