@@ -20,6 +20,8 @@ struct GDP {
     float *state;       // [local heads,value,key]
     const StepPlan *step = nullptr;
     uint64_t slot_bytes = 0;
+    uint16_t *window_history = nullptr;
+    float *window_state = nullptr;
   };
   struct Scratch {
     float *m, *z, *a, *b, *u, *gb, *raw, *out;
