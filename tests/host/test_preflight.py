@@ -15,11 +15,11 @@ import pytest
 from tools import check, fixtures
 
 
-def _model(path: Path, width: int, *, embedded: bool = False) -> None:
+def _model(path: Path, width: int, *, embedded: bool = False, tensor: str = "output.weight") -> None:
     writer = gguf.GGUFWriter(path, "qwen4exp")
     writer.add_embedding_length(width)
     writer.add_block_count(2)
-    writer.add_tensor("output.weight", np.zeros((4, 4), dtype=np.float32))
+    writer.add_tensor(tensor, np.zeros((4, 4), dtype=np.float32))
     if embedded:
         writer.add_nextn_predict_layers(1)
         writer.add_tensor("blk.1.nextn.eh_proj.weight", np.zeros((4, 8), dtype=np.float32))
@@ -66,6 +66,39 @@ def _run(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
 
 def test_preflight_only(assets: Path, monkeypatch: pytest.MonkeyPatch):
     assert _run(monkeypatch, "--preflight-only") == 0
+
+
+def test_snapshot_shard_paths(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    snapshot = assets / "snapshot"
+    snapshot.mkdir()
+    first = snapshot / "Model-00001-of-00002.gguf"
+    second = snapshot / "Model-00002-of-00002.gguf"
+    (assets / "flash.gguf").rename(assets / "abc123")
+    first.symlink_to("../abc123")
+    monkeypatch.setenv("FLASH_MODEL", str(first.relative_to(assets)))
+    assert _run(monkeypatch, "--preflight-only") == 1
+    assert str(second) in capsys.readouterr().out
+
+    _model(assets / "def456", 2560, tensor="token_embd.weight")
+    second.symlink_to("../def456")
+    with patch.object(check.Check, "main", autospec=True, return_value=0) as start:
+        assert _run(monkeypatch, "--model", str(first.relative_to(assets))) == 0
+    runner: check.Check = start.call_args.args[0]
+    runner.preflight()
+    ok = subprocess.CompletedProcess[str]([], 0, stdout="", stderr="")
+    with patch.object(subprocess, "run", return_value=ok) as launch:
+        runner.ctest("gpu", ["-L", "gpu"])
+        runner.kl_ab()
+    ctest, a, b, _ = launch.call_args_list
+    for call in (ctest, a, b):
+        assert call.kwargs["env"]["FLASH_MODEL"] == str(first)
+    with (
+        patch.object(subprocess, "Popen", side_effect=FileNotFoundError("no server")) as server,
+        pytest.raises(FileNotFoundError, match="no server"),
+    ):
+        runner.served("B", "deployed", ())
+    cmd = server.call_args.args[0]
+    assert cmd[cmd.index("--model") + 1] == str(first)
 
 
 def test_isolated_entry_point(assets: Path):

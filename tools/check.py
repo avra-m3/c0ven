@@ -678,7 +678,7 @@ class Check:
         flash = env.get("FLASH_MODEL") or env.get("CHECK_MODEL")
         if not flash and self.qwen4:
             raise Stop("set FLASH_MODEL or CHECK_MODEL to the Flash-Next shard for qgemm_test")
-        shared = Path(flash or args.model).resolve()
+        shared = Path(flash or args.model).absolute()
         _model("FLASH_MODEL (CHECK_MODEL)", shared, "flash-next")
         self.test_env["FLASH_MODEL"] = str(shared)
         self.test_env["FLASH_REF_DIR"] = str(self.ref_dir)
@@ -1014,7 +1014,7 @@ class Check:
         mode = f"prompt={prompt}" if prompt else "decode only"
         prefix = f"kl-prompt-{prompt}" if prompt else "kl"
         model_var = "QWEN4_35B_GGUF" if self.qwen4 else "FLASH_MODEL"
-        env = os.environ | {model_var: str(self.args.model.resolve())}
+        env = os.environ | {model_var: str(self.args.model)}
         test = "qwen4_kl_test" if self.qwen4 else "kl_test"
         base = self.b / "reference/qwen4-kl-base-bf16.bin" if self.qwen4 else self.ref_dir / "kl-base-bf16.bin"
         dumps = {arm: self.out / f"{prefix}-{arm}.bin" for arm in "AB"}
@@ -1206,7 +1206,8 @@ def main() -> None:
         if not model:
             p.error(f"--model or {key} is needed")
         a.model = Path(model)
-    a.model = a.model.resolve()
+    # Flash-Next snapshots name the other shards and locate the drafter relative to the link, not its blob.
+    a.model = a.model.resolve() if a.test_profile == "qwen4" else a.model.absolute()
     if a.test_profile == "qwen4":
         for name in ("qwen4_dflash_dir", "qwen4_mtp_dir"):
             if (path := getattr(a, name)) is not None:
