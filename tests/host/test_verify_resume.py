@@ -14,6 +14,7 @@ import pytest
 
 from tools import check
 from tools.verify_budget import Case, History, Leg, Profile, Setup, plan
+from tools.verify_files import digest, encode, parse, publish
 from tools.verify_resume import (
     Boundary,
     CandidateFailure,
@@ -66,6 +67,52 @@ PLAN = Comparison(
 END = Boundary(True, 40, 6)
 NOW = Boundary(True, 55, 8)
 type Row = dict[str, Any]
+
+
+@pytest.mark.parametrize("supply_manifest", [True, False])
+def test_interrupted_freeze_pins_whole_comparison(tmp_path: Path, supply_manifest: bool):
+    offline = encode({"version": 2})
+    publish(tmp_path / "offline.json", offline)
+    manifest = encode(dict(version=1, offline_sha256=digest(offline), target={}, draft_sha256=None))
+    frozen = replace(PLAN, argv=("plan", "--quick"), fixtures=digest(manifest))
+    admission = tmp_path / "admission.json"
+    path = tmp_path / "plan.json"
+
+    def crash(destination: Path, data: bytes):
+        if destination == path:
+            raise OSError("stopped before plan")
+        publish(destination, data)
+
+    with patch("tools.verify_resume._publish", side_effect=crash), pytest.raises(OSError, match="stopped before plan"):
+        freeze(tmp_path, frozen, manifest)
+    pinned = admission.read_bytes()
+    assert parse(pinned) == {"comparison_sha256": frozen.plan_id, "manifest": parse(manifest)}
+    retry = manifest if supply_manifest else None
+    for drift in (
+        replace(frozen, run_id="second"),
+        replace(frozen, build_a="a" * 64),
+        replace(frozen, build_b="b" * 64),
+        replace(frozen, toolchain="c" * 64),
+        replace(frozen, image="d" * 64),
+        replace(frozen, limits="e" * 64),
+        replace(frozen, floor_gib=6),
+        replace(frozen, swap_limit=11),
+        replace(frozen, cap=None),
+        replace(frozen, profile=replace(PROFILE, transport="staged")),
+    ):
+        with pytest.raises(ValueError, match="comparison changed"):
+            freeze(tmp_path, drift, retry)
+        assert not path.exists()
+        assert admission.read_bytes() == pinned
+    freeze(tmp_path, frozen, retry)
+    assert admission.read_bytes() == pinned
+    assert digest(path.read_bytes()) == frozen.plan_id
+    assert progress(tmp_path, frozen).count == 0
+    admission.write_bytes(encode(parse(pinned) | {"comparison_sha256": "0" * 64}))
+    with pytest.raises(ValueError, match="comparison changed"):
+        progress(tmp_path, frozen)
+    with pytest.raises(ValueError, match="comparison changed"):
+        recover(tmp_path, frozen, 1, 1, END)
 
 
 @pytest.mark.parametrize("stop", ["none", "candidate", "guard", "crash", "drift"])

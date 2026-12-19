@@ -336,9 +336,13 @@ The profile uses the selected physical IDs in order, the effective mask (`unset`
 and build recipe. The objective is `no gain claimed`.
 
 `freeze` publishes `admission.json`, then `plan.json` (version 1) in the same directory. Both are
-write-once. The admission file is the canonical JSON object with `version` 1, `offline_sha256` equal to
-the retained digest, `target` from `dataclasses.asdict(eligibility.target)` and `draft_sha256` equal to
-`eligibility.draft_digest` or null. `Comparison.fixtures` hashes these bytes. `Comparison.argv` preserves
+write-once. The admission file has two keys: `comparison_sha256` hashes the exact intended `plan.json`
+bytes, and `manifest` holds the fixture object. If publication stops between files, retry `freeze` with
+the identical comparison. The saved manifest suffices when the caller omits it.
+
+`Comparison.fixtures` hashes only the canonical JSON bytes of `manifest`. Its keys are `version` 1,
+`offline_sha256` equal to the retained digest, `target` from `dataclasses.asdict(eligibility.target)` and
+`draft_sha256` equal to the lowercase SHA-256 of the drafter or null when absent. `Comparison.argv` preserves
 the planning arguments, starting with `plan`, which requires both files on recovery. Receipts use the
 digest of `plan.json`. For each repeat, publish identical `offline.json` bytes in the repeat directory
 and freeze with a new run ID. Only the first directory holds `policy.json`.

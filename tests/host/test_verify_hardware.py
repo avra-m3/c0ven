@@ -90,6 +90,9 @@ def test_offline_admission_and_resume(tmp_path: Path, monkeypatch: pytest.Monkey
     eligible = admit(quick, RAM)
     with pytest.raises(ValueError, match="wrong offline plan"):
         comparison(quick, replace(eligible, plan_id="0" * 64))
+    for invalid in ("", "a" * 63, "b" * 65, "A" * 64, "g" * 64, "0" * 64 + "\n"):
+        with pytest.raises(ValueError, match="invalid draft SHA-256"):
+            comparison(quick, replace(eligible, draft_digest=invalid))
     frozen, manifest = comparison(quick, eligible)
     offline.write_bytes(original + b" ")
     with pytest.raises(ValueError, match="offline plan changed"):
@@ -127,7 +130,10 @@ def test_offline_admission_and_resume(tmp_path: Path, monkeypatch: pytest.Monkey
         verify_resume.progress(root, rebuilt)
     with pytest.raises(ValueError, match="offline plan changed"):
         verify_resume.recover(root, rebuilt, 1, 1, end)
-    (root / "admission.json").write_bytes(encode(parse(manifest) | {"offline_sha256": digest(offline.read_bytes())}))
+    admission = root / "admission.json"
+    record = parse(admission.read_bytes())
+    record["manifest"]["offline_sha256"] = digest(offline.read_bytes())
+    admission.write_bytes(encode(record))
     with pytest.raises(ValueError, match="admission changed"):
         verify_resume.progress(root, rebuilt)
 

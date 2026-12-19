@@ -238,6 +238,11 @@ class Plan:
         """
         require(eligibility.plan_id == self.plan_id, "wrong offline plan")
         require(bool(re.fullmatch("[0-9a-f]{64}", limits)), "expected policy SHA-256")
+        draft = eligibility.draft_digest
+        require(
+            draft is None or (type(draft) is str and bool(re.fullmatch("[0-9a-f]{64}", draft))),
+            "invalid draft SHA-256",
+        )
         target = eligibility.target
         inventory = target.inventory
         require(verify_hardware.resolve(self, inventory) == target, "different admission target")
@@ -251,9 +256,7 @@ class Plan:
             build,
         )
         # Free memory varies between reservations. Only the stable target and fixture identities belong here.
-        manifest = encode(
-            dict(version=1, offline_sha256=self.plan_id, target=asdict(target), draft_sha256=eligibility.draft_digest)
-        )
+        manifest = encode(dict(version=1, offline_sha256=self.plan_id, target=asdict(target), draft_sha256=draft))
         inputs = self.inputs
         comparison = Comparison(
             run_id=run_id,

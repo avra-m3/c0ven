@@ -116,9 +116,23 @@ def _check_admission(root: Path, plan: Comparison, manifest: bytes | None = None
         _require(manifest is None, "unexpected admission manifest")
         _require(not any(p.exists(follow_symlinks=False) for p in (offline, admission)), "unbound offline plan")
         return
-    data = _raw(admission) if manifest is None else manifest
-    _require(_digest(data) == plan.fixtures, "admission changed")
-    _require(_digest(_raw(offline)) == _object(data).get("offline_sha256"), "offline plan changed")
+    # Only the inner manifest contributes to fixtures. The envelope pins the complete comparison,
+    # including its run ID, before plan.json becomes visible.
+    if manifest is None:
+        saved = _raw(admission)
+        fields: check.Rec = _object(saved).get("manifest", {})
+    else:
+        saved = _raw(admission) if admission.exists(follow_symlinks=False) else None
+        fields = _object(manifest)
+        _require(_encode(fields) == manifest, "noncanonical admission manifest")
+    _require(type(fields) is dict and _digest(_encode(fields)) == plan.fixtures, "admission changed")
+    _require(_digest(_raw(offline)) == fields.get("offline_sha256"), "offline plan changed")
+    expected = _encode(dict(comparison_sha256=plan.plan_id, manifest=fields))
+    if saved is None:
+        _require(not (root / "plan.json").exists(follow_symlinks=False), "missing admission")
+        _publish(admission, expected)
+    else:
+        _require(saved == expected, "comparison changed")
 
 
 def _check_plan(root: Path, plan: Comparison) -> None:
@@ -131,12 +145,7 @@ def freeze(root: Path, plan: Comparison, manifest: bytes | None = None) -> None:
     For an offline plan supply the manifest from Plan.comparison. Retry an interrupted freeze with
     identical inputs. Drift raises ValueError. I/O errors including an existing plan propagate.
     """
-    if manifest is not None:
-        _check_admission(root, plan, manifest)
-        path = root / "admission.json"
-        if not path.exists(follow_symlinks=False) and not (root / "plan.json").exists(follow_symlinks=False):
-            _publish(path, manifest)
-    _check_admission(root, plan)
+    _check_admission(root, plan, manifest)
     _publish(root / "plan.json", _plan(plan))
 
 
