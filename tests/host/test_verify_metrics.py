@@ -8,6 +8,7 @@ import pytest
 from tools.verify_metrics import (
     Acceptance,
     Chunk,
+    ClientStream,
     Event,
     Gaps,
     Snapshot,
@@ -115,6 +116,31 @@ def test_no_drafts():
 
 
 S = 1_000_000_000
+
+
+def test_client_group_uses_usage_even_when_one_stream_has_no_gap():
+    one = ClientStream(0, [S], 3 * S, 4)
+    many = ClientStream(S, [2 * S, 4 * S], 5 * S, 6)
+    group = group_timing([one, many])
+    assert group.makespan_ns == 5 * S
+    assert group.tokens_per_s == 2
+    assert group.timings[0].decode_tokens_per_s is None
+    assert group.timings[1].decode_tokens_per_s == 2.5
+    assert group_timing([one, replace(many, completion_tokens=None)]).tokens_per_s is None
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        ClientStream(-S, [S], 3 * S, 6),
+        ClientStream(0, [True], 3 * S, 6),
+        ClientStream(S, [4 * S, 2 * S], 5 * S, 6),
+        ClientStream(4 * S, [], 3 * S, 6),
+    ],
+)
+def test_bad_client_clock_invalidates_the_entire_group(bad: ClientStream):
+    group = group_timing([ClientStream(0, [S], 3 * S, 4), bad])
+    assert group.makespan_ns is group.tokens_per_s is None
 
 
 def test_simultaneous_streams():

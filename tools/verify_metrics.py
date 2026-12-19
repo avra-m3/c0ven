@@ -229,7 +229,7 @@ class Timing:
 
 
 def stream_timing(stream: Stream | ClientStream) -> Timing:
-    """Measure output chunks only. Bad clock order invalidates that clock's measurements.
+    """Measure output chunks only. Client times must be nonnegative integer ns in order.
 
     Negative or noninteger token counts raise ValueError. Incomplete source timestamps
     yield no emission sample. Decode needs a positive first-to-last output span.
@@ -249,7 +249,7 @@ def stream_timing(stream: Stream | ClientStream) -> Timing:
         all_times = [c.arrival_ns for c in stream.chunks]
     source = _gaps(emissions) if emissions is not None and len(emissions) == tokens else None
     times = [stream.send_ns, *all_times, stream.finish_ns]
-    if any(b < a for a, b in pairwise(times)):
+    if any(type(t) is not int or t < 0 for t in times) or any(b < a for a, b in pairwise(times)):
         return Timing(tokens, None, None, None, source)
     first = arrivals[0] - stream.send_ns if arrivals else None
     span = arrivals[-1] - arrivals[0] if arrivals else 0

@@ -6,7 +6,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import patch
+from typing import Any
+from unittest.mock import MagicMock, patch
 
 import gguf
 import numpy as np
@@ -124,9 +125,72 @@ def test_changed_served_drafter(assets: Path, monkeypatch: pytest.MonkeyPatch, c
     shutil.copytree(assets / "models/dflash", assets / "served")
     args = ("--preflight-only", "--engine-arg=--draft-dir=served")
     assert _run(monkeypatch, *args) == 0
+    shutil.copytree(assets / "models/dflash", assets / "base/served")
+    (assets / "base/served/model.safetensors").write_bytes(b"changed")
+    assert _run(monkeypatch, *args, "--a", "base") == 1
+    assert "base/served/model.safetensors: wrong sha256" in capsys.readouterr().out
     (assets / "served/model.safetensors").write_bytes(b"changed")
     assert _run(monkeypatch, *args) == 1
     assert "served/model.safetensors: wrong sha256" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("flags", "requested", "configured", "relative", "states", "enabled", "actual"),
+    [
+        ((), "auto", "dflash", "dflash", (), None, None),
+        (("--no-draft",), "off", "off", None, (), None, None),
+        (("--draft-dir=models/mtp",), "models/mtp", "mtp", "models/mtp", (1,), True, None),
+        (("--draft-dir=models/dflash",), "models/dflash", "dflash", "models/dflash", (0,), False, "off"),
+        ((), "auto", "dflash", "dflash", (0, 1), None, None),
+    ],
+)
+def test_verified_selection_is_not_a_runtime_observation(
+    assets: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    flags: tuple[str, ...],
+    requested: str,
+    configured: str,
+    relative: str | None,
+    states: tuple[int, ...],
+    enabled: bool | None,
+    actual: str | None,
+):
+    shutil.copytree(assets / "models/dflash", assets / "dflash")
+    with patch.object(check.Check, "main", autospec=True, return_value=0) as start:
+        assert _run(monkeypatch, "--pause", "0", *(f"--engine-arg={f}" for f in flags)) == 0
+    runner: check.Check = start.call_args.args[0]
+    runner.preflight()
+
+    def launch(*args: object, **kwargs: Any):
+        for flag in states:
+            kwargs["stdout"].write(
+                (
+                    "2026-01-01 00:00:00,012 engine.native core open: 2 card(s), 32 experts per layer, "
+                    f"prompt chunk 256, drafting {flag}, images up to 0 tokens, swaps 1, 1.0 s\n"
+                ).encode()
+            )
+        proc = MagicMock()
+        proc.poll.return_value = None
+        return proc
+
+    with (
+        patch.object(subprocess, "Popen", side_effect=launch),
+        patch.object(check, "client_ready", return_value=True),
+        patch.object(check, "stop_tree"),
+        patch.object(check.Client, "get", return_value=(200, {"engine": {"cards": "2"}})),
+        patch.object(check.Client, "send"),
+        patch.object(runner, "summary"),
+    ):
+        runner.served("B", "deployed", ())
+    first, last = [json.loads(line)["payload"] for line in (runner.out / "events.jsonl").read_text().splitlines()]
+    assert first["requested_drafter"] == requested
+    assert first["configured_drafter"] == configured
+    assert first["configured_draft_path"] == (str(assets / relative) if relative else None)
+    assert first["configuration_source"] == "served preflight"
+    assert last["actual_drafter"] == actual
+    assert last["drafting_enabled"] is enabled
+    assert last["drafting_source"] == ("engine.native core open" if enabled is not None else None)
 
 
 def test_snapshot_shard_paths(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):

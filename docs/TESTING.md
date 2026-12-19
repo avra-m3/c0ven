@@ -309,8 +309,10 @@ scenario, from `/metrics` before and after its requests; the rate is null if no 
 
 Keep `events.jsonl` and server logs private. The check appends version 1 events under a plan hash and a new
 attempt number per invocation. Each fresh server is one leg. A standalone leg has its own block. The start event
-names the requested drafter. After load, the end event records the path and kind selected by the served
-configuration, separate from the CTest inputs. The engine's fit rows give placement and memory use where available.
+records the requested drafter and the kind and path verified for that arm, separate from the CTest inputs.
+The end event reads the drafting flag from the native core's load log. A single load with drafting disabled
+establishes `actual_drafter: "off"`. An enabled flag does not identify the provider. Missing or ambiguous
+observations leave the flag and provider unknown. The engine's fit rows give placement and memory use where available.
 
 Request events include the SHA-256 of the posted bytes, the output deltas (including tool calls), their SHA-256
 as compact JSON with sorted keys, and the server's usage object. Missing usage leaves the token count and rates
