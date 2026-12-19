@@ -36,11 +36,13 @@ class Suite:
 
 @dataclass
 class Coverage:
-    """CTest suites by step, omitted served groups by name and the original summary verdict line, if present."""
+    """CTest suites by step, omitted groups, verbatim verdict with one-based line and first-line check heading."""
 
     suites: dict[str, Suite]
     omitted: dict[str, Outcome]
     legacy_verdict: str | None
+    verdict_line: int | None = None
+    heading: str | None = None
 
 
 # CMake v4.2.0, Source/CTest/cmCTestRunTest.cxx (EndTest) and cmCTestTestHandler.cxx
@@ -124,6 +126,35 @@ def read_ctest(log: Path, inventory: Sequence[str] | None = None) -> Suite:
     return Suite(log, required, status, tests, log_missing)
 
 
+@dataclass
+class Legacy:
+    """Verbatim check heading, verdict and one-based verdict line in summary.md, with explicit omissions."""
+
+    heading: str | None
+    verdict: str | None
+    line: int | None
+    omitted: dict[str, Outcome]
+
+
+def read_summary(source: Source) -> Legacy:
+    """Read an inventoried summary once. Missing fields stay unknown. File errors propagate."""
+    summary = source.directory / "summary.md"
+    result = Legacy(None, None, None, {})
+    if summary not in source.files:
+        return result
+    for number, line in enumerate(summary.read_text(errors="replace").splitlines(), 1):
+        if number == 1 and line.startswith("# Check of "):
+            result.heading = line
+        if "Verdict: **" in line and result.verdict is None:
+            result.verdict = line
+            result.line = number
+        if line.startswith("| 5. Edges |") and "; not run: " in line:
+            reasons = line.split("; not run: ", 1)[1].removesuffix(" |")
+            for match in re.finditer(r"(?:^|, )(\S+) \((.+?)\)(?=, \S+ \(|$)", reasons):
+                result.omitted[match[1]] = Outcome("omitted", (number,), match[2], summary)
+    return result
+
+
 def read_coverage(source: Source, inventories: Mapping[str, Sequence[str]] | None = None) -> Coverage:
     """Read a check root, with optional ordered inventories by CTest step. Summary lines refer to summary.md;
     note lines refer to results.jsonl. Missing summaries leave the verdict unknown. Other I/O errors propagate.
@@ -146,16 +177,9 @@ def read_coverage(source: Source, inventories: Mapping[str, Sequence[str]] | Non
     for step in failed:
         suites[step].status = "failed"
 
-    verdict = None
-    summary = source.directory / "summary.md"
-    if summary in source.files:
-        for number, line in enumerate(summary.read_text(errors="replace").splitlines(), 1):
-            if "Verdict: **" in line and verdict is None:
-                verdict = line
-            if line.startswith("| 5. Edges |") and "; not run: " in line:
-                reasons = line.split("; not run: ", 1)[1].removesuffix(" |")
-                for match in re.finditer(r"(?:^|, )(\S+) \((.+?)\)(?=, \S+ \(|$)", reasons):
-                    omitted[match[1]] = Outcome("omitted", (number,), match[2], summary)
+    legacy = read_summary(source)
+    verdict = legacy.verdict
+    omitted.update(legacy.omitted)
 
     # Check stops on failure. The optional matvec command follows gpu and precedes edges.
     stopped = verdict is not None and verdict.split("Verdict: **", 1)[1].startswith(("fail", "running"))
@@ -178,4 +202,4 @@ def read_coverage(source: Source, inventories: Mapping[str, Sequence[str]] | Non
             suite.tests = {name: Outcome("not_reached") for name in suite.tests}
         elif suite.required is None:
             suite.status = "unknown_selection"
-    return Coverage(suites, omitted, verdict)
+    return Coverage(suites, omitted, verdict, legacy.line, legacy.heading)

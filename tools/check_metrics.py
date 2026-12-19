@@ -179,6 +179,18 @@ def _compare(legs: list[Sample], population: Population) -> Comparison:
     return Comparison(arms, deltas)
 
 
+def request_comparisons(group: Group, metrics: Metrics) -> dict[tuple[str, str], Comparison]:
+    """Compare each (mode, request id) across legs regardless of output. Anonymous stored runs have no row keys."""
+    requests: dict[tuple[str, str], list[Sample]] = {}
+    for arm in metrics.all_legs.arms.values():
+        for leg in arm.legs:
+            for row in leg.rows:
+                if row.kind == "request" and row.key.mode and row.key.request_id:
+                    samples = requests.setdefault((row.key.mode, row.key.request_id), [])
+                    samples.append(_sample(leg.run, leg.arm, [row], [row.data], leg.failed))
+    return {key: _compare(samples, group.population) for key, samples in requests.items()}
+
+
 def _metrics(legs: list[Sample], population: Population) -> Metrics:
     outputs: dict[Output, dict[str | None, int]] = {}
     by_output: dict[Output, list[Sample]] = {}

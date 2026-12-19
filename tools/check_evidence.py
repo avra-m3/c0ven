@@ -238,9 +238,9 @@ def read_evidence(root: Path, map_leg: Callable[[Path], Leg | None] = path_leg) 
     for directory, children, names in root.walk(on_error=_raise):
         children.sort()
         files = tuple(directory / n for n in sorted(names) if any(Path(n).match(p) for p in patterns))
-        if directory != root and not files:
-            continue
         leg = map_leg(directory.relative_to(root)) if directory != root else None
+        if directory != root and not files and not leg:
+            continue
         source = Source(directory, leg, files, [], [])
         if "results.jsonl" in names:
             _read_rows(source, directory / "results.jsonl")
