@@ -184,6 +184,17 @@ def test_model_free(tmp_path: Path, manifest: Record):
     _verify(tmp_path, manifest, 0)
 
 
+@pytest.mark.parametrize("field", ["model_shards", "quantization"])
+def test_missing_family(tmp_path: Path, manifest: Record, field: str):
+    case = manifest["cases"][0]
+    value = case[field]
+    case.update(model_family=None, model_shards=[], quantization=None)
+    case[field] = value
+    error = _verify(tmp_path, manifest, 2)
+    assert error["case"] == "double"
+    assert field in error["error"]
+
+
 @pytest.mark.parametrize("key", ["licence", "expected_files", "sha256"])
 def test_schema_before_selection_and_hashing(tmp_path: Path, manifest: Record, key: str):
     # Reading the selected shard first would report a hash mismatch instead of the schema error.

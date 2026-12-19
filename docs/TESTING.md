@@ -109,7 +109,8 @@ The manifest has `schema_version` (integer `1`) and `cases` (array). Each case r
 Every case names the input source (`input_provenance`), the independent implementation that produced the answers
 (`reference_implementation`) and the rule that sets the tolerance (`tolerance_source`). These fields, `id` and
 `expected_files` cannot be null or empty. Never use answers from the candidate. A non-null `model_family` also
-requires a nonempty `quantization` and at least one file in `model_shards`. For a model-free case such as a
+requires a nonempty `quantization` and at least one file in `model_shards`. When `model_family` is null,
+`quantization` must be null and `model_shards` must be empty or null. For a model-free case such as a
 prompt preprocessing check, set `model_family` and `quantization` to `null` and `model_shards` to `[]`.
 
 Use `[]` for an unused file role and `null` for other unknown or inapplicable metadata. For example, the input

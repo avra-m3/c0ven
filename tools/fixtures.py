@@ -127,7 +127,12 @@ def _case_files(name: str, case: _Record) -> list[_File]:
         raise _Failure(2, "invalid positions", name)
     if not case["expected_files"]:
         raise _Failure(2, "empty expected_files", name)
-    if case["model_family"] is not None and not case["model_shards"]:
+    if case["model_family"] is None:
+        if case["model_shards"]:
+            raise _Failure(2, "nonempty model_shards require model_family", name)
+        if case["quantization"] is not None:
+            raise _Failure(2, "quantization requires model_family", name)
+    elif not case["model_shards"]:
         raise _Failure(2, "model_family requires nonempty model_shards", name)
     result: list[_File] = []
     for role in _FILES:
