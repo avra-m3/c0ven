@@ -188,7 +188,7 @@ def test_qwen4_profile_selects_gpu_and_edge_tests(monkeypatch: pytest.MonkeyPatc
                 "gpu",
                 "-R",
                 "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|"
-                "yarn_kernel|kv16|qwen4_features|qwen4_hc|qwen4_prompt_p2p|qwen4_qsa_selection|qwen4_gdn_chunk|"
+                "yarn_kernel|kv16|qwen4_gdn|qwen4_features|qwen4_hc|qwen4_prompt_p2p|qwen4_qsa_selection|qwen4_gdn_chunk|"
                 "qwen4_dflash_provider_gpu|qwen4_terminal_fork|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl|"
                 "hugetlb_kv_ckpt)_test$",
             ],

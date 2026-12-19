@@ -10,6 +10,32 @@ _QUANTS = {"flash-next": ("IQ3_S",), "qwen4": ("UD-Q4_K_XL", "UD-Q6_K_XL")}
 
 
 @dataclass(frozen=True)
+class Served:
+    """Native server choices after model discovery and engine flags. None for drafter means draftless;
+    mtp means flat tensors, embedded-mtp the model's own head. Projector means a vision file was selected.
+    Deterministic forces that mode on every scenario. Checkpoints overrides the runner's slot checkpoint count.
+    """
+
+    drafter: Literal["dflash", "mtp", "embedded-mtp"] | None
+    projector: bool
+    deterministic: bool = False
+    checkpoints: int | None = None
+
+    def features(self, *, same_tokens: bool = False) -> tuple[str, ...]:
+        """Required capabilities and selected assets, with the same-tokens defaults when requested."""
+        features = ["deterministic"] if self.deterministic or same_tokens else ["adaptive-swaps", "shared-kv"]
+        # The same-tokens runner always turns checkpoints off, whatever the other configuration says.
+        checkpoints = not same_tokens and (self.checkpoints is None or self.checkpoints > 0)
+        if checkpoints:
+            features.append("checkpoints")
+        if self.drafter:
+            features.append(self.drafter)
+        if self.projector:
+            features.append("projector")
+        return tuple(features)
+
+
+@dataclass(frozen=True)
 class Case:
     """Step and name identify a check. Model is the exact (profile, quant) input, absent for synthetic kernels.
     Families and kernel paths are alternatives. Devices refers to the frozen selection or its first member.
@@ -131,6 +157,7 @@ _SYNTHETIC = {
     "vision",
     "qwen4_features",
     "qwen4_hc",
+    "qwen4_gdn",
     "qwen4_prompt_p2p",
     "qwen4_qsa_selection",
     "qwen4_gdn_chunk",
@@ -202,9 +229,10 @@ def _ctest(step: str, name: str, model: tuple[str, str]) -> Case:
             raise ValueError(f"no requirements for {name}")
 
 
-def inventory(profile: str, quantization: str) -> tuple[Case, ...]:
-    """Return full CTest, smoke peer subcase and default served requirements for a pinned profile and quant.
-    Raise ValueError for unknown inputs or an unclassified trusted test. Served overrides need separate validation.
+def inventory(profile: str, quantization: str, *, served: Served | None = None) -> tuple[Case, ...]:
+    """Return CTest, smoke peer subcase and served requirements for a pinned profile and quant.
+    Supply resolved server choices or served cases block. Sizes follow check.CONFIGS; validate size overrides
+    separately. Raise ValueError for unknown models or an unclassified trusted test.
     """
     if quantization not in _QUANTS.get(profile, ()):
         raise ValueError(f"unsupported check model: {profile} {quantization}")
@@ -216,11 +244,13 @@ def inventory(profile: str, quantization: str) -> tuple[Case, ...]:
         "served",
         "short",
         model,
+        features=served.features() if served else (),
         fixtures=("suite",),
         backing=("arena-hugetlb",),
         context=262144,
         slots=4,
         kv_tokens=524288,
+        blocker=None if served else "unresolved server configuration",
     )
     one = replace(deployed, slots=1, kv_tokens=262144)
     return (
@@ -229,7 +259,7 @@ def inventory(profile: str, quantization: str) -> tuple[Case, ...]:
         deployed,
         replace(deployed, name="four"),
         replace(deployed, name="mixed"),
-        replace(deployed, name="same-tokens", features=("deterministic",)),
+        replace(deployed, name="same-tokens", features=served.features(same_tokens=True) if served else ()),
         replace(one, name="long", fixtures=("suite", "long")),
         replace(deployed, name="long-two", fixtures=("suite", "long-two")),
         replace(one, name="one-card", devices="first"),

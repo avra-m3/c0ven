@@ -3,10 +3,11 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 
 import pytest
 
-from tools.check_cases import Available, Card, Target, applicability, inventory
+from tools.check_cases import Available, Card, Served, Target, applicability, inventory
 from tools.check_ctest import REQUIRED
 
 PAIR = Target("Xe2", (3, 1))
@@ -15,13 +16,14 @@ SECOND = Card(1, "Xe2", "aot")
 FLASH = ("flash-next", "IQ3_S")
 Q4 = ("qwen4", "UD-Q4_K_XL")
 Q6 = ("qwen4", "UD-Q6_K_XL")
-FLASH_CASES = {c.name: c for c in inventory(*FLASH)}
-QWEN_CASES = {c.name: c for c in inventory(*Q4)}
+PLAIN = Served(drafter=None, projector=False)
+FLASH_CASES = {c.name: c for c in inventory(*FLASH, served=PLAIN)}
+QWEN_CASES = {c.name: c for c in inventory(*Q4, served=PLAIN)}
 
 
 @pytest.mark.parametrize("model", [FLASH, Q4, Q6])
 def test_full_pair_keeps_every_trusted_test_and_served_edge(model: tuple[str, str]):
-    cases = inventory(*model)
+    cases = inventory(*model, served=Served("dflash", projector=True))
     expected = REQUIRED[model[0]]
     assert [(c.step, c.name) for c in cases if c.step in expected] == [
         (step, name) for step, names in expected.items() for name in names
@@ -45,6 +47,7 @@ def test_full_pair_keeps_every_trusted_test_and_served_edge(model: tuple[str, st
             "mtp",
             "dflash",
             "checkpoints",
+            "adaptive-swaps",
             "shared-kv",
             "host-flag-polling",
             "deterministic",
@@ -175,6 +178,7 @@ def test_smaller_workload_cannot_cover_the_boundary():
     full = Available(
         (FIRST, SECOND),
         models=(FLASH,),
+        features=("adaptive-swaps", "shared-kv", "checkpoints"),
         fixtures=("suite", "long-two"),
         backing=("arena-hugetlb",),
         context=262144,
@@ -192,3 +196,57 @@ def test_smaller_workload_cannot_cover_the_boundary():
     assert applicability(edge, PAIR, full).status == "blocked"
     assert applicability(edge, PAIR, replace(full, cards=(SECOND,))).status == "blocked"
     assert applicability(edge, PAIR, replace(full, cards=(FIRST,), slots=1, kv_tokens=262144)).status == "required"
+
+
+DEPLOYED = Available(
+    (FIRST, SECOND),
+    models=(Q4,),
+    features=("adaptive-swaps", "shared-kv", "checkpoints"),
+    fixtures=("suite",),
+    backing=("arena-hugetlb",),
+    context=262144,
+    slots=4,
+    kv_tokens=524288,
+)
+
+
+def test_draftless_no_vision_is_explicit_and_independent_of_ctest():
+    unresolved = next(c for c in inventory(*Q4) if c.name == "short")
+    assert applicability(unresolved, PAIR, DEPLOYED).reasons == ("unresolved server configuration",)
+    assert applicability(QWEN_CASES["short"], PAIR, DEPLOYED).status == "required"
+    assert "projector" in QWEN_CASES["qwen4_encoder_test"].features
+    assert {"dflash", "mtp"} <= set(QWEN_CASES["qwen4_api_test"].features)
+
+
+@pytest.mark.parametrize("draft", ["dflash", "mtp", "embedded-mtp"])
+def test_only_resolved_server_assets_are_required(draft: Literal["dflash", "mtp", "embedded-mtp"]):
+    selected = inventory(*Q4, served=Served(draft, projector=True))
+    case = next(c for c in selected if c.name == "short")
+    assert applicability(case, PAIR, DEPLOYED).reasons == (f"features: {draft}", "features: projector")
+    ready = replace(DEPLOYED, features=(*DEPLOYED.features, draft, "projector"))
+    assert applicability(case, PAIR, ready).status == "required"
+    same = next(c for c in selected if c.name == "same-tokens")
+    assert same.features == ("deterministic", draft, "projector")
+
+
+def test_shared_kv_is_required_only_for_non_deterministic_serving():
+    resources = replace(DEPLOYED, features=("adaptive-swaps", "checkpoints", "deterministic"))
+    for case in QWEN_CASES.values():
+        if case.step == "served" and case.name != "same-tokens":
+            assert "features: shared-kv" in applicability(case, PAIR, resources).reasons
+    deterministic = replace(DEPLOYED, features=("deterministic",))
+    assert applicability(QWEN_CASES["same-tokens"], PAIR, deterministic).status == "required"
+    forced = inventory(*Q4, served=replace(PLAIN, deterministic=True, checkpoints=0))
+    assert all(c.features == ("deterministic",) for c in forced if c.step == "served")
+    # Same-tokens always disables checkpoints, even when the other scenarios ask for them.
+    same = next(c for c in inventory(*Q4, served=replace(PLAIN, checkpoints=4)) if c.name == "same-tokens")
+    assert same.features == ("deterministic",)
+    assert "checkpoints" in QWEN_CASES["short"].features
+
+
+def test_qwen4_gdn_kernel_is_required_without_a_model():
+    case = QWEN_CASES["qwen4_gdn_test"]
+    assert case.model is None
+    assert case.families == ("Xe2", "Xe-HPG")
+    assert case.paths == ("aot", "spirv")
+    assert applicability(case, PAIR, Available((FIRST, SECOND))).status == "required"
