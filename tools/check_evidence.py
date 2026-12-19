@@ -13,6 +13,9 @@ type EvidenceProblem = Literal[
     "invalid JSON",
     "unexpected shape",
     "conflicting duplicate",
+    "repeated row",
+    "invalid run",
+    "missing failures",
     "missing arm",
     "arm differs from directory",
     "missing end",
@@ -84,7 +87,7 @@ class Diagnostic:
 
 @dataclass
 class Source:
-    """One directory's evidence files, rows in file order and problems. An unmapped nested source is unclassified."""
+    """Files, rows in file order (exact keyed repeats appear only in diagnostics), and problems in one directory."""
 
     directory: Path
     leg: Leg | None
@@ -105,7 +108,9 @@ class Block:
     @property
     def excluded(self) -> bool:
         """Whether the block is incomplete or has suspect evidence."""
-        return bool(self.problems) or any(not d.is_outcome for s in self.legs for d in s.diagnostics)
+        return bool(self.problems) or any(
+            not d.is_outcome and d.reason != "repeated row" for s in self.legs for d in s.diagnostics
+        )
 
 
 @dataclass
@@ -161,21 +166,29 @@ def _read_rows(source: Source, path: Path) -> None:
 
 def _check(source: Source) -> None:
     issues = source.diagnostics
-    seen: dict[tuple[Kind, Key, str | None], Row] = {}
+    seen: dict[tuple[Kind, Key, str | None], dict[str, int]] = {}
     runs: dict[tuple[int | None, str | None, str | None], int] = {}
     ends: set[tuple[int | None, str | None, str | None]] = set()
-    for row in source.rows:
+    rows, source.rows = source.rows, []
+    for row in rows:
         key, data = row.key, row.data
+        # Notes have no reliable duplicate key. Keep distinct conflicting values for inspection.
+        if row.kind not in ("note", "unexpected"):
+            step = _text(data.get("step")) if row.kind == "command" else None
+            variants = seen.setdefault((row.kind, key, step), {})
+            value = json.dumps(data, sort_keys=True)
+            if value in variants:
+                issues.append(Diagnostic("repeated row", row.line, variants[value]))
+                continue
+            if variants:
+                issues.append(Diagnostic("conflicting duplicate", row.line, next(iter(variants.values()))))
+            variants[value] = row.line
+        source.rows.append(row)
+        if "run" in data and key.run is None:
+            issues.append(Diagnostic("invalid run", row.line))
         if row.kind == "unexpected":
             issues.append(Diagnostic("unexpected shape", row.line))
-        # Notes can repeat without a run number, so there is no reliable duplicate key for them.
-        if row.kind in ("note", "unexpected"):
-            continue
-        step = _text(data.get("step")) if row.kind == "command" else None
-        first = seen.setdefault((row.kind, key, step), row)
-        if first.data != data:
-            issues.append(Diagnostic("conflicting duplicate", row.line, first.line))
-        if row.kind in ("command", "claim"):
+        if row.kind in ("note", "unexpected", "command", "claim"):
             continue
         if not key.arm:
             issues.append(Diagnostic("missing arm", row.line))
@@ -185,7 +198,9 @@ def _check(source: Source) -> None:
         runs.setdefault(process, row.line)
         if row.kind == "end":
             ends.add(process)
-            if data.get("failures"):
+            if "failures" not in data:
+                issues.append(Diagnostic("missing failures", row.line))
+            elif data["failures"]:
                 issues.append(Diagnostic("failed process", row.line))
         if row.kind in ("request", "warm-up") and (
             data.get("bad") or data.get("error") or ("status" in data and data["status"] != 200)

@@ -1,0 +1,112 @@
+"""Coverage from hand-written check output."""
+
+from pathlib import Path
+
+from tools.check_coverage import Outcome, read_coverage, read_ctest
+from tools.check_evidence import read_evidence
+
+
+def test_inventory_and_unknown_selection(tmp_path: Path):
+    log = tmp_path / "ctest-gpu.log"
+    log.write_text(
+        "    Start 7: small\n"
+        "1/2 Test #7: small ....   Passed   0.12 sec\n"
+        "2/2 Test #9: large ....   Passed   0.34 sec\n"
+        "100% tests passed, 0 tests failed out of 2\n"
+    )
+    known = read_ctest(log, ["small", "large"])
+    assert known.status == "passed"
+    assert known.tests == {"small": Outcome("passed", (2,)), "large": Outcome("passed", (3,))}
+    unknown = read_ctest(log)
+    assert unknown.required is None
+    assert unknown.status == "unknown_selection"
+    extra = read_ctest(log, ["small", "large", "absent"])
+    assert extra.status == "missing_evidence"
+    assert extra.tests["absent"] == Outcome("missing_evidence")
+
+
+def test_skip_despite_headline(tmp_path: Path):
+    log = tmp_path / "ctest-edges.log"
+    log.write_text(
+        "1/2 Test #6: first ........   Passed   0.12 sec\n"
+        "2/2 Test #8: second .......***Skipped   0.03 sec\n"
+        "100% tests passed, 0 tests failed out of 2\n\n"
+        "The following tests did not run:\n"
+        "\t 8 - second (Skipped)\n"
+    )
+    suite = read_ctest(log, ["first", "second"])
+    assert suite.status == "skipped"
+    assert suite.tests == {"first": Outcome("passed", (1,)), "second": Outcome("skipped", (2, 6), "Skipped")}
+
+
+def test_failure_and_list_only_skip(tmp_path: Path):
+    log = tmp_path / "ctest-gpu.log"
+    log.write_text(
+        "1/3 Test #1: missing ....***Not Run   0.00 sec\n"
+        "2/3 Test #2: broken .....***Failed    0.01 sec\n"
+        "The following tests did not run:\n"
+        "  3 - optional (Disabled)\n"
+        "The following tests FAILED:\n"
+        "  2 - broken (Failed)\n"
+    )
+    suite = read_ctest(log, ["missing", "broken", "optional"])
+    assert suite.status == "failed"
+    assert suite.tests == {
+        "missing": Outcome("skipped", (1,)),
+        "broken": Outcome("failed", (2,)),
+        "optional": Outcome("skipped", (4,), "Disabled"),
+    }
+
+
+def test_interrupted_run(tmp_path: Path):
+    log = tmp_path / "ctest-gpu.log"
+    log.write_text("1/3 Test #7: first .... Passed 0.12 sec\n    Start 9: second\n2/3 Test #9: sec")
+    suite = read_ctest(log, ["first", "second", "last"])
+    assert suite.tests == {
+        "first": Outcome("passed", (1,)),
+        "second": Outcome("missing_evidence"),
+        "last": Outcome("not_reached"),
+    }
+    unknown = read_ctest(log)
+    assert unknown.status == "unknown_selection"
+    assert list(unknown.tests) == ["first"]
+
+
+def test_disabled_without_time_and_truncated_pass(tmp_path: Path):
+    log = tmp_path / "ctest-gpu.log"
+    log.write_text("1/2 Test #1: optional ....***Not Run (Disabled)\n    Start 2: next\n2/2 Test #2: next .... Passed")
+    suite = read_ctest(log, ["optional", "next"])
+    assert suite.tests == {"optional": Outcome("skipped", (1,), "Disabled"), "next": Outcome("missing_evidence")}
+
+
+def test_missing_log_and_explicit_empty_inventory(tmp_path: Path):
+    (tmp_path / "results.jsonl").write_text('{"step":"gpu","rc":0,"summary":"100% tests passed"}\n')
+    (source,) = read_evidence(tmp_path).sources
+    report = read_coverage(source, {"gpu": ["required"], "edges": []})
+    assert report.legacy_verdict is None
+    assert report.suites["gpu"].status == "missing_evidence"
+    assert report.suites["gpu"].tests == {"required": Outcome("missing_evidence")}
+    assert report.suites["edges"].status == "not_applicable"
+
+
+def test_command_failure_and_omissions(tmp_path: Path):
+    verdict = "start to finish. Verdict: **pass, with edges not run**."
+    (tmp_path / "summary.md").write_text(
+        f"# Check\n\n{verdict}\n\n"
+        "| 5. Edges | tests 100% tests passed | pass; not run: long (input missing), one-card (memory limit) |\n"
+    )
+    (tmp_path / "results.jsonl").write_text(
+        '{"step":"matvec","rc":1,"summary":"100% tests passed"}\n'
+        '{"note":"same-tokens","id":"a","text":["a","b"]}\n'
+        '{"note":"edges: long-two not run: no fixture"}\n'
+    )
+    (tmp_path / "ctest-matvec.log").write_text("1/1 Test #1: sample ... Passed 0.02 sec\n")
+    (source,) = read_evidence(tmp_path).sources
+    report = read_coverage(source, {"matvec": ["sample"]})
+    assert report.legacy_verdict == verdict
+    assert report.suites["matvec"].status == "failed"
+    assert report.omitted == {
+        "long": Outcome("omitted", (5,), "input missing", tmp_path / "summary.md"),
+        "one-card": Outcome("omitted", (5,), "memory limit", tmp_path / "summary.md"),
+        "long-two": Outcome("omitted", (3,), "no fixture", tmp_path / "results.jsonl"),
+    }

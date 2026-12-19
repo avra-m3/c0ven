@@ -75,6 +75,28 @@ def test_conflict_keeps_both_lines_and_partial_tail(tmp_path: Path):
     assert path.read_bytes().endswith(b'{"run":')
 
 
+def test_repeats_count_once_without_excluding_block(tmp_path: Path):
+    write(block(tmp_path) / "2-B", REQUEST, REQUEST, END, END)
+    (paired,) = read_evidence(tmp_path).blocks
+    assert not paired.excluded
+    source = paired.legs[1]
+    assert [row.line for row in source.rows] == [1, 3]
+    assert source.diagnostics == [Diagnostic("repeated row", 2, 1), Diagnostic("repeated row", 4, 3)]
+
+
+def test_end_without_failures_is_unknown(tmp_path: Path):
+    write(block(tmp_path) / "2-B", REQUEST, PROCESS | {"scenario": "end"})
+    (paired,) = read_evidence(tmp_path).blocks
+    assert paired.excluded
+    assert paired.legs[1].diagnostics == [Diagnostic("missing failures", 2)]
+
+
+def test_invalid_run(tmp_path: Path):
+    write(tmp_path, REQUEST | {"run": True}, END | {"run": "1"})
+    (source,) = read_evidence(tmp_path).sources
+    assert source.diagnostics == [Diagnostic("invalid run", 1), Diagnostic("invalid run", 2)]
+
+
 def test_missing_end_in_one_leg(tmp_path: Path):
     write(block(tmp_path) / "2-B", REQUEST)
     (paired,) = read_evidence(tmp_path).blocks
