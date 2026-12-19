@@ -23,7 +23,8 @@ matter. So the reference is pinned to `-ub 512`, and the engine's prompt chunkin
 | [`reference/kl-base-bf16.bin`](../../reference/kl-base-bf16.bin) | the BF16 checkpoint's log-probabilities on the KL set, in `kl_test`'s dump format | 41 MB |
 | [`reference/qwen4-kl-base-bf16.bin`](../../reference/qwen4-kl-base-bf16.bin) | the same for the Qwen4 BF16 checkpoint, read by `qwen4_kl_test` ([The Qwen4 base](#the-qwen4-base)) | 41 MB |
 
-Everything in `reference/` is text and holds no logits or log-probabilities, except `qwen4-kl-base-bf16.bin`.
+Both BF16 dumps contain log-probabilities. The [encoder fixtures](../TESTING.md#test-data) also include
+binary files: image and video patches (`.u8`) and reference embeddings (`.emb`).
 
 ## The reference
 
