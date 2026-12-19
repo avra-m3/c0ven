@@ -1,7 +1,7 @@
 // FP32 Gated DeltaNet decode arithmetic shared by model kernels.
-// The includer defines GDN_K (key head width). A value column is four neighbouring lanes of one sub-group; each lane
-// holds GDN_PER of its state rows. Sums over the column are each lane's rows in order, then the four lanes' parts by
-// xor shuffles, which give all four lanes the same bits.
+// The includer defines GDN_K (key head width) and GDN_PARTS (lanes per value column). A value column is GDN_PARTS
+// neighbouring lanes of one sub-group; each lane holds GDN_PER of its state rows. Sums over the column are each
+// lane's rows in order, then the lanes' parts by xor shuffles, which give all lanes the same bits.
 #ifndef KERNELS_SHARED_GDN_H
 #define KERNELS_SHARED_GDN_H
 
@@ -11,7 +11,10 @@
 #error "define GDN_K before including kernels/shared/gdn.h"
 #endif
 #ifndef GDN_PARTS
-#define GDN_PARTS 4
+#error "define GDN_PARTS before including kernels/shared/gdn.h"
+#endif
+#if GDN_PARTS != 4
+#error "gdn_sum4 sums four lane parts"
 #endif
 #define GDN_PER (GDN_K / GDN_PARTS)
 

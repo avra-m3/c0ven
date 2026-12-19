@@ -1,6 +1,6 @@
 // Paged decode attention over chosen cells, split across work-groups and merged in order.
-// The includer defines ATT_D (head width), ATT_HEADS (query heads), ATT_KV (KV heads), ATT_CELLS (row stride) and
-// ATT_SCALE (attention score scale).
+// The includer defines ATT_D (head width), ATT_HEADS (query heads), ATT_KV (KV heads), ATT_CELLS (row stride),
+// ATT_SCALE (attention score scale) and ATT_SPLIT (cells per split).
 #ifndef KERNELS_SHARED_ATTENTION_DECODE_H
 #define KERNELS_SHARED_ATTENTION_DECODE_H
 
@@ -25,8 +25,10 @@
 #ifndef ATT_SCALE
 #error "define ATT_SCALE before including kernels/shared/attention_decode.h"
 #endif
+#ifndef ATT_SPLIT
+#error "define ATT_SPLIT before including kernels/shared/attention_decode.h"
+#endif
 
-#define ATT_SPLIT 64
 #define ATT_SPLITS ((ATT_CELLS + ATT_SPLIT - 1) / ATT_SPLIT)
 #define ATT_PART (ATT_D + 2)
 #define ATT_GQA (ATT_HEADS / ATT_KV)

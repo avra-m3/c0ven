@@ -1484,7 +1484,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
                  shape_.gdn_d * GDN_PARTS);
       } else {
         L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
-                                   card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1, 4 * shape_.gdn_d);
+                                   card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1, shape_.gdn_d * GDN_PARTS);
       }
       out_product(Ly.out, p1, l);
     } else {

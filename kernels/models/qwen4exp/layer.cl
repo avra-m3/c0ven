@@ -12,6 +12,7 @@
 #define ATT_KV Q_ATT_KV
 #define ATT_CELLS Q_IDX_CELLS
 #define ATT_SCALE Q_ATT_SCALE
+#define ATT_SPLIT Q_ATT_SPLIT
 #include "attention_decode.h"
 #define HC_STREAMS Q_HC
 #define HC_MEAN Q_HC_MEAN

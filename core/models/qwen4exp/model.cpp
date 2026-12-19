@@ -1558,7 +1558,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
                                 Ly.wm}, card.nch / shape_.gdn_d, 1, 1, shape_.gdn_d);
       L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
                                  card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1,
-               4 * shape_.gdn_d);
+               shape_.gdn_d * GDN_PARTS);
       out_product(Ly.out, p1, l);
     } else {
       L.together(true);
@@ -1738,7 +1738,7 @@ void Model::record_commit(Card &card) {
     L.launch(q4("gdn_conv_commit"), {Ly.wm, Ly.conv_state, Ly.conv_stride, card.nch, cplan_}, (card.nch + 63) / 64, 1, 1,
              64);
     L.launch(q4("gdn_commit"), {Ly.wu, card.nch, Ly.wgb, Ly.S, Ly.S_stride, card.nkh, card.nvh, cplan_}, card.nvh, 1, 1,
-             4 * shape_.gdn_d);
+             shape_.gdn_d * GDN_PARTS);
   }
   if (card.holds(1))
     L.launch(q4("ple_commit"), {card.N, card.ple_hist, card.ple_stride, cplan_}, shape_.hc_dim() / 64, 1, 1, 64);

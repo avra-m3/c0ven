@@ -39,7 +39,9 @@ model-private copy.
    `shared/step.h` holds `KV_NO_PAGE`, `kv_cell`, and `kv_ring_cell` beside `KV_PAGE_CELLS` so C++ and OpenCL share
    one definition.
 3. Each header exposes inline helpers rather than standalone `__kernel` entrypoints, so models keep their own kernel
-   names, module layouts, and fused epilogues. `qwen4exp` is the base implementation for every extracted helper and
+   names, module layouts, launch geometry, and fused epilogues. Helpers take model-specific dimensions and work-group
+   geometry through the including model's layout constants (`ATT_*`, `HC_*`, `GDN_*`, `Q_*`). `qwen4exp` is the base
+   implementation for every extracted helper and
    migrates onto `kernels/shared/` alongside `qwen4`, which includes the shared headers with one contract across
    callers (`math.h`, `sync.h`, `route.h`, `moe_group.h`, `moe_prompt.h`, `ring_commit.h`, and `vit.h`;
    [ADR-0086](0086-isolate-the-qwen4-model.md) item 2).

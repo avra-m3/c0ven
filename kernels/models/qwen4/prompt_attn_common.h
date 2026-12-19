@@ -8,8 +8,8 @@ REQD_SG __kernel void p_attn_rows(__global const float *Q, __global const uchar 
                                   __global const uchar *hk, __global const uchar *hv) {
   // Streamed (hk, hv given): the cells are read in place from the host copy, which holds every page; the 8-bit
   // cache then holds only the resident pages, and a page index into it would read past its end.
-  __local float q[ATT_GQA][Q_ATT_D], p[ATT_GQA][ATT_SPLIT];
-  __local uint cl[ATT_SPLIT];
+  __local float q[ATT_GQA][Q_ATT_D], p[ATT_GQA][Q_ATT_SPLIT];
+  __local uint cl[Q_ATT_SPLIT];
   p_attn_rows_impl(Q, kc, vc, pt, npp, nq, nkv, cells_all, ncells, runs, part, hk, hv, false, q, p, cl);
 }
 
@@ -19,8 +19,8 @@ REQD_SG __kernel void p_attn_rows_staged(__global const float *Q, __global const
                                          __global const uint *cells_all, __global const uint *ncells,
                                          __global const PromptPlan *runs, __global float *part,
                                          __global const uchar *hk, __global const uchar *hv) {
-  __local float q[ATT_GQA][Q_ATT_D], p[ATT_GQA][ATT_SPLIT];
-  __local uint cl[ATT_SPLIT];
+  __local float q[ATT_GQA][Q_ATT_D], p[ATT_GQA][Q_ATT_SPLIT];
+  __local uint cl[Q_ATT_SPLIT];
   p_attn_rows_impl(Q, kc, vc, pt, npp, nq, nkv, cells_all, ncells, runs, part, hk, hv, true, q, p, cl);
 }
 
