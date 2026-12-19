@@ -42,8 +42,10 @@ class Mixers {
   };
   // Read GDP, the device page IDs and whole K/V/index pages covering tokens.
   // Serialize with all state changes. Invalid mappings and device errors throw.
-  // With valid, collect only live target cells in card/layer/plane order.
-  StateHash state_hash(uint32_t slot, uint32_t tokens, std::vector<uint8_t> *valid = nullptr);
+  // With valid, collect live target or draft cells in card/layer/plane order.
+  StateHash state_hash(uint32_t slot, uint32_t tokens, std::vector<uint8_t> *valid = nullptr, bool draft = false);
+  // Consecutive shifted pairs already normalized for the draft attention layer.
+  void store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16_t *first, const uint16_t *second);
 
   // Single-card replay diagnostics. Borrow this layer's device buffers until destruction.
   GDP::Cache gdp_cache(uint32_t schedule_index, uint32_t slot = 0);

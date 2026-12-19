@@ -24,6 +24,18 @@ bool MQA::default_fp32_prompt() {
   return mode && std::string_view(mode) == "1";
 }
 
+void MQA::store_index(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos,
+                      uint32_t slot, const uint16_t *input, Cache cache, uint16_t *index_cache, IndexScratch s,
+                      float *projection, const StepPlan *step) const {
+  const auto prefix = layer_prefix(layer) + "attention.indexer.";
+  const auto &trunk = card ? weights.trunk1 : weights.trunk;
+  const uint32_t cards = weights.trunk1.empty() ? 1 : 2;
+  project(list, *this, prefix + "wk.weight", rows, counts, 128, E, input, s.key, projection);
+  list.launch(lib.get(card, "index_bf16", "index_norm"),
+              {s.key, trunk.at(prefix + "k_norm.weight"), trunk.at(prefix + "k_norm.bias"),
+               128u, index_cache, cache.pages, cache.npp, slot, pos, cards, card, step}, rows, 1, 1, 128);
+}
+
 void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
                  const uint16_t *input, Cache cache, uint16_t *index_cache, Selection selected, IndexScratch s,
                  float *projection, const StepPlan *step) const {
@@ -34,14 +46,11 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   const uint32_t cards = weights.trunk1.empty() ? 1 : 2;
   const uint32_t length = pos + (step ? 1 : rows);
   auto kernel = [&](const char *name) { return lib.get(card, "index_bf16", name); };
-  auto norm = [&](const std::string &name, const uint16_t *x, uint16_t *y, uint32_t width, uint32_t npp) {
-    list.launch(kernel("index_norm"), {x, trunk.at(prefix + name + ".weight"), trunk.at(prefix + name + ".bias"),
-                width, y, cache.pages, npp, slot, pos, cards, card, step}, rows, 1, 1, 128);
-  };
-  norm("q_input_norm", input, s.norm, E, 0);
+  list.launch(kernel("index_norm"), {input, trunk.at(prefix + "q_input_norm.weight"),
+              trunk.at(prefix + "q_input_norm.bias"), E, s.norm, cache.pages, 0u, slot, pos, cards, card, step},
+              rows, 1, 1, 128);
   project(list, *this, prefix + "wq_b.weight", rows, counts, 512, E, s.norm, s.query, projection);
-  project(list, *this, prefix + "wk.weight", rows, counts, 128, E, input, s.key, projection);
-  norm("k_norm", s.key, index_cache, 128, cache.npp);
+  store_index(list, layer, rows, counts, pos, slot, input, cache, index_cache, s, projection, step);
   project(list, *this, prefix + "weights_proj.weight", rows, counts, 4, E, input, s.weights, projection);
   const uint32_t pages = (length + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
   const uint32_t span = ((pages + cards - 1) / cards) * KV_PAGE_CELLS;
@@ -87,6 +96,15 @@ void MQA::record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt,
   }
 }
 
+void MQA::store(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
+                const StepPlan *step, const uint16_t *input, Cache cache, Scratch s) const {
+  const auto prefix = layer_prefix(layer) + "attention.";
+  project(list, *this, prefix + "wk.weight", rows, counts, D, E, input, s.key, s.projection);
+  project(list, *this, prefix + "wv.weight", rows, counts, D, E, input, s.value, s.projection);
+  list.launch(lib.get(card, "attention_bf16", "attn_store"),
+              {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step}, rows, 1, 1, D);
+}
+
 void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
                  const StepPlan *step, const uint16_t *input, Cache cache, Selection selected, Scratch s,
                  uint16_t *output) const {
@@ -96,14 +114,8 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   if (dual ? !s.out : !output) throw std::invalid_argument("missing MQA output");
   const auto prefix = layer_prefix(layer) + "attention.";
   auto kernel = [&](const char *name) { return lib.get(card, "attention_bf16", name); };
-  auto linear = [&](const char *name, uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest) {
-    project(list, *this, prefix + name, rows, counts, n, k, x, dest, s.projection);
-  };
-  linear("wq.weight", q, E, input, s.query);
-  linear("wk.weight", D, E, input, s.key);
-  linear("wv.weight", D, E, input, s.value);
-  list.launch(kernel("attn_store"), {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step},
-              rows, 1, 1, D);
+  project(list, *this, prefix + "wq.weight", rows, counts, q, E, input, s.query, s.projection);
+  store(list, layer, rows, counts, prompt, step, input, cache, s);
   if (prompt) {
     list.launch(kernel("attn_transpose"), {s.query, s.qt}, h, rows, 1, D);
     record_prompt(list, rows, prompt, cache, selected, s);
