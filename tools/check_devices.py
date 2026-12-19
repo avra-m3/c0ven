@@ -65,12 +65,16 @@ class Devices:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """Private file, phase within it, device evidence and any read problem."""
+    """Private file, phase, device evidence, read problem and optional run settings and cumulative counters."""
 
     file: Path
     phase: str
     devices: Devices
     problem: str | None = None
+    core: Record | None = None
+    slots: int | None = None
+    context: int | None = None
+    model: str | None = None
 
 
 def _text(value: object) -> str | None:
@@ -162,11 +166,22 @@ def device_evidence(data: Record) -> Devices:
     )
 
 
-def _startup(path: Path) -> Devices:
+def _setting(value: object) -> int | None:
+    if isinstance(value, str) and re.fullmatch("[0-9]{1,9}", value):
+        value = int(value)
+    return value if type(value) is int and 0 < value < 10**9 else None
+
+
+def _startup(path: Path) -> Snapshot:
     data: Record = {}
     staged = False
+    model = None
     with path.open(errors="replace") as log:
         for line in log:
+            if "frontend.engine starting the engine:" in line and re.search(
+                r" --model (?:\S*/)?Qwen3\.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002\.gguf(?:\s|$)", line
+            ):
+                model = "Flash-Next IQ3_S"
             if line.startswith(("engine: no peer access between cards ", "engine: peer access disabled by ")) and (
                 line.rstrip().endswith("; exchanges go through host memory")
             ):
@@ -177,8 +192,8 @@ def _startup(path: Path) -> Devices:
                 data[f"fit_card{match[1]}"] = match[2]
     devices = device_evidence(data)
     if staged and devices.opened_count == devices.observed_count == 2 and devices.observed:
-        return replace(devices, observed=tuple(replace(card, exchange="host-staged") for card in devices.observed))
-    return devices
+        devices = replace(devices, observed=tuple(replace(card, exchange="host-staged") for card in devices.observed))
+    return Snapshot(path, "startup", devices, model=model)
 
 
 def read_devices(source: Source) -> list[Snapshot]:
@@ -188,7 +203,7 @@ def read_devices(source: Source) -> list[Snapshot]:
     result: list[Snapshot] = []
     for path in source.files:
         if path.match("server-*.log"):
-            result.append(Snapshot(path, "startup", _startup(path)))
+            result.append(_startup(path))
             continue
         if path.name != "host.json" and not path.match("metrics-*.json"):
             continue
@@ -200,8 +215,14 @@ def read_devices(source: Source) -> list[Snapshot]:
         data = cast(Record, raw) if isinstance(raw, dict) else {}
         phases = {k: data[k] for k in ("before", "after") if k in data}
         for phase, value in (phases or {"file": raw}).items():
+            core = None
             if path.match("metrics-*.json") and isinstance(value, dict):
+                counters = cast(Record, value).get("core")
+                if isinstance(counters, dict):
+                    core = cast(Record, counters)
                 value = cast(Record, value).get("engine")
+                if value is None and core is not None:
+                    value = {}
             if isinstance(value, dict):
                 row = cast(Record, value)
                 if phases and path.name == "host.json":
@@ -209,7 +230,17 @@ def read_devices(source: Source) -> list[Snapshot]:
                     row = {k: data[k] for k in metadata if k in data} | row
                 devices = device_evidence(row)
                 problem = "unreadable device row" if devices.unreadable_rows else None
-                result.append(Snapshot(path, phase, devices, problem))
+                result.append(
+                    Snapshot(
+                        path,
+                        phase,
+                        devices,
+                        problem,
+                        core,
+                        _setting(row.get("slots")),
+                        _setting(row.get("max_context")),
+                    )
+                )
             else:
                 result.append(Snapshot(path, phase, Devices(), "unexpected shape"))
     return result
