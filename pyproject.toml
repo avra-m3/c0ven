@@ -46,6 +46,8 @@ gguf = { git = "https://github.com/ggml-org/llama.cpp", rev = "3cf03257f219afbe7
 [tool.ruff]
 line-length = 120
 target-version = "py314"
+# These two files also parse under the system Python before the check enters the project environment.
+per-file-target-version = { "tools/check.py" = "py311", "tools/fixtures.py" = "py311" }
 extend-exclude = ["docs", "reference"]
 
 [tool.ruff.lint]

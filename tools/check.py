@@ -1,10 +1,10 @@
 """Check a change on the cards: GPU tests, served runs against main in ABBA order, the edge cases, and a verdict.
 
-    python3 tools/check.py --a <main checkout> --model <first shard> --out <dir> [--claim decode|prompt|near-full]
+    python3 -I tools/check.py --a <main checkout> --model <first shard> --out <dir>
 
 Run from the change's checkout (B); both checkouts are built (`build/`) and have their `.venv`. The steps, scenarios
 and verdicts are TESTING.md's, section "Checking a change". It stops at the first failure and writes `results.jsonl`
-and `summary.md` to `--out` as it goes. Standard library only, so any Python 3.14 runs it.
+and `summary.md` to `--out` as it goes.
 """
 
 from __future__ import annotations
@@ -15,21 +15,32 @@ import hashlib
 import http.client
 import itertools
 import json
+import math
 import os
 import re
 import signal
+import stat
 import statistics
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, cast
 
-type Body = dict[str, Any]
-type Rec = dict[str, Any]
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tools import check_ctest, fixtures
+
+if sys.version_info >= (3, 14):  # The isolated launcher re-execs in the project environment.
+    from tools import verify_metrics as vm
+
+Body = dict[str, Any]
+Rec = dict[str, Any]
 
 # Every configuration puts the expert arena in the host's reserved huge pages (`--hugepages`, OPTIONS.md), so the memory
 # plan counts them as room for it; a host without them keeps the arena in ordinary memory.
@@ -40,22 +51,22 @@ ONE_SLOT = ("--slots", "1", "--context", "262144", *HUGE)
 CONFIGS: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {
     "deployed": (DEPLOYED, {}),
     "one-slot": (ONE_SLOT, {}),
-    "one-card": (ONE_SLOT, {"ZE_AFFINITY_MASK": "0"}),
+    "one-card": (ONE_SLOT, {}),
     "same-tokens": ((*DEPLOYED, "--engine-arg=--deterministic", "--engine-arg=--checkpoints=0"), {}),
 }
-# The long prompts are test data under FLASH_REF_DIR (TESTING.md, test data): file name and sha256.
+PINS = fixtures.reference_pins()
+FLASH_CPU_PROJECTOR = PINS["mmproj-Qwen3.8-Flash-Next-BF16.gguf"]
+QWEN4_CPU_PROJECTOR = PINS["qwen4/mmproj-BF16.gguf"]
+FLASH_VISION = {Path(p).name: pin for p, pin in PINS.items() if p.startswith("vision/")}
+QWEN4_VISION = {Path(p).name: pin for p, pin in PINS.items() if p.startswith("qwen4/vision/")}
 LONG_FILES = {
-    "long": ("check/long-255k.json", "447e3776e994ed6a8e8dd3ede881ebf290a0cec1db1311e57ab01f6633ee8485"),
-    "long-two": ("check/prompts-2x240k.json", "e9e00097ce7be14f0198a23483584893c89cae34e78777bb3d8929a4100ae35f"),
+    key: (path, *PINS[path])
+    for key, path in (("long", "check/long-255k.json"), ("long-two", "check/prompts-2x240k.json"))
 }
 QUICK = ("short", "four", "mixed")
 EDGE_TESTS = "^(api|vision|encoder)_test$"
-NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*)_test$"
-QWEN4_GPU_TESTS = (
-    "^(ze_smoke|moe|step_rows|topk|gemm|qgemm|swiglu_limit|dflash_attn|attn|yarn_kernel|"
-    "kv16|qwen4_features|qwen4_hc|qwen4_prompt_p2p|qwen4_qsa_selection|qwen4_gdn_chunk|"
-    "qwen4_dflash_provider_gpu|qwen4_terminal_fork|qwen4_dflash|qwen4_mtp_provider_gpu|qwen4_kl)_test$"
-)
+NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*|hugetlb_kv_ckpt)_test$"
+QWEN4_GPU_TESTS = check_ctest.QWEN4_GPU_TESTS
 QWEN4_EDGE_TESTS = "^(qwen4_api|qwen4_encoder)_test$"
 ERROR = re.compile(r"\berror\b|traceback|the engine failed|did not (publish|finish)", re.IGNORECASE)
 GAP_S = 60.0  # no token for this long while a request is open fails the run
@@ -71,6 +82,21 @@ DRIFT = {"mem_avail_gib": 6.0, "swap_used_gib": 2.0, "card0_free_gib": 1.0, "car
 BUSY_MAX = 0.25
 SWAP_PAGES = 1 << 18  # 1 GiB of 4 KiB pages: more swapped out than the A run fails the B run
 FINISHES = ("stop", "length", "tool_calls")
+CHAT_PATH = "/v1/chat/completions"
+
+
+def decode_mean(requests: Sequence[Rec], *, legacy: bool = False) -> tuple[float | None, int]:
+    """Mean decode tokens/s and number of measured rates. Only unmarked archives omit missing and zero rates."""
+    speeds = [
+        rate
+        for row in requests
+        if isinstance(rate := row.get("decode_tps"), int | float)
+        and not isinstance(rate, bool)
+        and math.isfinite(rate)
+        and (rate or not legacy)
+    ]
+    complete = len(speeds) == len(requests)
+    return (statistics.fmean(speeds) if speeds and (legacy or complete) else None, len(speeds))
 
 
 @dataclass
@@ -87,6 +113,7 @@ class Run:
     swapped_pages: int = 0
     mem_low_gib: float = 0.0
     load_s: float = 0.0
+    _legacy_decode: bool = field(default=False, init=False)
 
     def ran(self, scenario: str) -> bool:
         """Whether any of the scenario's requests ran: a run stops at its first failure."""
@@ -99,13 +126,15 @@ class Run:
     def first_token(self, scenario: str) -> float:
         return max(r["ttft"] or 0.0 for r in self.requests if r["scenario"] == scenario)
 
-    def decode(self, scenario: str) -> float:
-        tps = [r["decode_tps"] for r in self.requests if r["scenario"] == scenario and r["decode_tps"]]
-        return statistics.fmean(tps) if tps else 0.0
+    def decode(self, scenario: str) -> float | None:
+        """Mean tokens/s for the scenario, using the recording's decode policy."""
+        requests = [r for r in self.requests if r["scenario"] == scenario]
+        return decode_mean(requests, legacy=self._legacy_decode)[0]
 
     def stored(self) -> Rec:
         """What a stored run keeps: enough for the verdicts, not the text."""
         keep = ("scenario", "seconds", "ttft", "decode_tps")
+        policy = {} if self._legacy_decode else {"decode_policy": "complete"}
         return {
             "n": self.n,
             "arm": self.arm,
@@ -113,13 +142,14 @@ class Run:
             "scenarios": list(self.scenarios),
             "start": self.start,
             "swapped_pages": self.swapped_pages,
-            "requests": [{k: r[k] for k in keep} for r in self.requests],
+            "requests": [{k: r[k] for k in keep} | policy for r in self.requests],
         }
 
     @staticmethod
     def from_stored(rec: Rec) -> Run:
         run = Run(rec["n"], rec["arm"], rec["config"], tuple(rec["scenarios"]), start=rec["start"])
         run.swapped_pages, run.requests = rec["swapped_pages"], rec["requests"]
+        run._legacy_decode = not any("decode_policy" in r for r in run.requests)
         return run
 
 
@@ -218,6 +248,35 @@ def reference_body(messages: dict[str, Rec], pid: str, tag: str, max_tokens: int
     return body
 
 
+def quick_requests(name: str, messages: dict[str, Rec]) -> tuple[str, list[tuple[str, Body]]]:
+    """Scheduling mode and ordered requests for one QUICK scenario. The late reader comes last.
+    Raise ValueError for other scenarios and KeyError for missing reference data.
+    """
+    if name == "short":
+        return "alone", [("gpqa-1", reference_body(messages, "gpqa-1", name, SHORT_TOKENS))]
+    if name == "four":
+        mode, ids = "at once", [f"agent-turn{i}" for i in range(1, 5)]
+    elif name == "mixed":
+        mode, ids = "writers then one", ["gpqa-2", "gpqa-3", "gpqa-4", "agent-turn2"]
+    else:
+        raise ValueError(f"unknown quick scenario {name}")
+    return mode, [(pid, reference_body(messages, pid, name, 512)) for pid in ids]
+
+
+def warmup_body() -> Body:
+    """Fresh chat body sent once before the measured requests in each leg."""
+    return {
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "max_tokens": 16,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+def request_bytes(body: Body) -> bytes:
+    """Encode a chat body exactly as sent. JSON encoding errors propagate."""
+    return json.dumps(body | {"temperature": 0, "stream": True, "stream_options": {"include_usage": True}}).encode()
+
+
 def file_body(row: Rec, max_tokens: int) -> Body:
     body: Body = {"messages": row["messages"], "max_tokens": max_tokens}
     if row.get("tools"):
@@ -227,11 +286,37 @@ def file_body(row: Rec, max_tokens: int) -> Body:
     return body
 
 
+def _snapshot(raw: Rec) -> vm.Snapshot:
+    # The engine is a child of the HTTP server. Field 22 distinguishes reused PIDs within this boot.
+    pid = str(raw["engine"].get("pid", ""))
+    process = ""
+    if pid.isascii() and pid.isdecimal():
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            process = f"{pid}:{int(stat[19])}"
+        except (IndexError, ValueError, OSError):
+            pass
+    return vm.Snapshot(process, raw.get("core") or {})
+
+
+@dataclass
+class _Response:
+    row: Rec
+    stream: vm.ClientStream
+    usage: Rec | None
+    request: bytes
+    deltas: list[Rec]
+
+
 class Client:
     """Streams requests to one server and records each as a line of results.jsonl."""
 
-    def __init__(self, port: int, run: Run, write: Callable[[Rec], None]) -> None:
+    def __init__(
+        self, port: int, run: Run, write: Callable[[Rec], None], emit: Callable[[vm.Kind, str, Rec], None] | None = None
+    ) -> None:
         self.port, self.run, self.write = port, run, write
+        self.emit = emit
+        self.pending: list[_Response] = []
         self.lock = threading.Lock()
 
     def get(self, path: str, timeout: float = 30) -> tuple[int, Any]:
@@ -247,30 +332,30 @@ class Client:
         except ValueError:
             return r.status, None
 
-    def draft_counts(self) -> dict[str, int]:
-        """The cumulative verified and accepted counts from /metrics, or an empty mapping if unavailable."""
+    def snapshot(self) -> tuple[Rec, vm.Snapshot]:
+        """Read /metrics once. Keep the failure reason if the snapshot is unavailable."""
         try:
             status, body = self.get("/metrics", 5)
-            if status != 200:
-                return {}
-            counts = {
-                k: body["core"][k] for k in ("layer_drafts", "layer_accepted", "lookup_drafts", "lookup_accepted")
-            }
-            return counts if all(type(v) is int and v >= 0 for v in counts.values()) else {}
-        except OSError, http.client.HTTPException, KeyError, TypeError:
-            return {}
+            if status == 200 and isinstance(body, dict):
+                raw = cast(Rec, body)
+                if isinstance(raw.get("core"), dict) and isinstance(raw.get("engine"), dict):
+                    return raw, _snapshot(raw)
+            return {"status": status, "body": body}, vm.Snapshot("", {})
+        except (OSError, http.client.HTTPException) as exc:
+            return {"error": str(exc)}, vm.Snapshot("", {})
 
     def send(self, scenario: str, mode: str, pid: str, body: Body, first: threading.Event | None = None) -> Rec:
-        """One greedy streamed request. `first` is set at its first token, or when it ends without one."""
-        body = body | {"temperature": 0, "stream": True, "stream_options": {"include_usage": True}}
-        sent = time.perf_counter()
-        arrivals: list[float] = []
+        """Buffer one greedy stream until flush. Signal first on output or an empty stream's end."""
+        request = request_bytes(body)
+        arrivals: list[int] = []
         text: list[str] = []
-        usage: Rec = {}
+        deltas: list[Rec] = []
+        usage: Rec | None = None
         finish, status, err = None, None, None
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=900)
+        sent = time.monotonic_ns()
         try:
-            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=900)
-            c.request("POST", "/v1/chat/completions", json.dumps(body), {"Content-Type": "application/json"})
+            c.request("POST", CHAT_PATH, request, {"Content-Type": "application/json"})
             r = c.getresponse()
             status = r.status
             if status != 200:
@@ -283,8 +368,13 @@ class Client:
                     data = line[5:].strip()
                     if data == b"[DONE]":
                         break
+                    arrived = time.monotonic_ns()
                     chunk: Rec = json.loads(data)
-                    usage = chunk.get("usage") or usage
+                    if chunk.get("error") is not None:
+                        err = str(chunk["error"]) or "stream error"
+                        break
+                    if isinstance(chunk.get("usage"), dict):
+                        usage = chunk["usage"]
                     choices: list[Rec] = chunk.get("choices") or []
                     for choice in choices:
                         delta: Rec = choice.get("delta") or {}
@@ -292,19 +382,24 @@ class Client:
                         if delta.get("tool_calls"):
                             piece += json.dumps(delta["tool_calls"], sort_keys=True)
                         if piece:
-                            arrivals.append(time.perf_counter() - sent)
+                            arrivals.append(arrived)
+                            deltas.append(delta)
                             text.append(piece)
                             if first is not None:
                                 first.set()
                         finish = choice.get("finish_reason") or finish
-            c.close()
-        except (OSError, http.client.HTTPException, ValueError) as e:
+        except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
             err = f"{type(e).__name__}: {e}"
-        if first is not None:
-            first.set()
-        gaps = [y - x for x, y in itertools.pairwise(arrivals)]
-        made = int(usage.get("completion_tokens") or 0)
-        span = arrivals[-1] - arrivals[0] if len(arrivals) > 1 else 0.0
+        finally:
+            ended = time.monotonic_ns()
+            if first is not None:
+                first.set()
+            c.close()
+        count = (usage or {}).get("completion_tokens")
+        made = count if type(count) is int and count >= 0 else None
+        stream = vm.ClientStream(sent, arrivals, ended, made)
+        timing = vm.stream_timing(stream)
+        gap = timing.chunk_gaps_ns.maximum if timing.chunk_gaps_ns else None
         rec: Rec = {
             "run": self.run.n,
             "arm": self.run.arm,
@@ -314,13 +409,14 @@ class Client:
             "id": pid,
             "status": status,
             "error": err,
-            "ttft": arrivals[0] if arrivals else None,
-            "seconds": time.perf_counter() - sent,
+            "ttft": timing.ttft_ns / 1e9 if timing.ttft_ns is not None else None,
+            "seconds": (ended - sent) / 1e9,
             "finish": finish,
-            "prompt_tokens": usage.get("prompt_tokens"),
+            "prompt_tokens": (usage or {}).get("prompt_tokens"),
             "tokens": made,
-            "max_gap": max(gaps) if gaps else None,
-            "decode_tps": (made - 1) / span if span else None,
+            "max_gap": gap / 1e9 if gap is not None else None,
+            "decode_tps": timing.decode_tokens_per_s,
+            "decode_policy": "complete",
             "sha": hashlib.sha256("".join(text).encode()).hexdigest()[:16],
         }
         bad: list[str] = []
@@ -328,21 +424,51 @@ class Client:
             bad.append(f"status {status} {err or ''}".strip())
         if finish not in FINISHES:
             bad.append(f"finish {finish}")
-        if gaps and max(gaps) > GAP_S:
-            bad.append(f"no token for {max(gaps):.0f} s")
+        if gap is not None and gap > GAP_S * 1e9:
+            bad.append(f"no token for {gap / 1e9:.0f} s")
         rec["bad"] = bad
         with self.lock:
             if scenario != "warm-up":
                 self.run.requests.append(rec)
-                self.run.failures.extend(f"{scenario} {pid}: {x}" for x in bad)
+            label = scenario if scenario == "warm-up" else f"{scenario} {pid}"
+            self.run.failures.extend(f"{label}: {x}" for x in bad)
+            self.pending.append(_Response(rec, stream, usage, request, deltas))
+        return rec
+
+    def flush(self) -> vm.Group:
+        """After all streams finish, write private evidence and the legacy rows. Return group timing."""
+        pending, self.pending = self.pending, []
+        group = vm.group_timing([p.stream for p in pending])
+        for p, timing in zip(pending, group.timings, strict=True):
+            rec = p.row
+            scenario = rec["scenario"]
+            if self.emit:
+                response = json.dumps(p.deltas, sort_keys=True, separators=(",", ":")).encode()
+                self.emit(
+                    "warm-up" if scenario == "warm-up" else "request",
+                    scenario,
+                    {
+                        **rec,
+                        **asdict(p.stream),
+                        "path": CHAT_PATH,
+                        "timing": asdict(timing),
+                        "usage": p.usage,
+                        "input_sha256": hashlib.sha256(p.request).hexdigest(),
+                        "response_sha256": hashlib.sha256(response).hexdigest(),
+                        "deltas": p.deltas,
+                        "emissions_ns": None,
+                    },
+                )
             self.write(rec)
             ttft = f"{rec['ttft']:.2f}" if rec["ttft"] is not None else "-"
+            decode = f"{rec['decode_tps']:.1f}" if rec["decode_tps"] is not None else "-"
+            bad = rec["bad"]
             note = f" FAIL {'; '.join(bad)}" if bad else ""
             say(
-                f"  {scenario} {mode} {pid}: prompt {rec['prompt_tokens']}, {made} out, first token {ttft} s, "
-                f"decode {rec['decode_tps'] or 0:.1f} tokens/s, {rec['seconds']:.1f} s, {finish}{note}"
+                f"  {scenario} {rec['mode']} {rec['id']}: prompt {rec['prompt_tokens']}, {rec['tokens']} out, "
+                f"first token {ttft} s, decode {decode} tokens/s, {rec['seconds']:.1f} s, {rec['finish']}{note}"
             )
-        return rec
+        return group
 
     def together(self, scenario: str, mode: str, reqs: Sequence[tuple[str, Body]]) -> list[Rec]:
         out: list[Rec] = [{} for _ in reqs]
@@ -378,31 +504,27 @@ class Client:
         return [*out, last]
 
 
-def draft_acceptance(before: dict[str, int], after: dict[str, int]) -> Rec | None:
-    """Per-source verified and accepted tokens between snapshots, or None if counters are missing or reset."""
-    out: Rec = {}
-    for source in ("layer", "lookup"):
-        keys = (f"{source}_drafts", f"{source}_accepted")
-        if not all(k in before and k in after for k in keys):
-            return None
-        drafts, accepted = (after[k] - before[k] for k in keys)
-        if not 0 <= accepted <= drafts:
-            return None
-        out[source] = {"verified": drafts, "accepted": accepted, "rate": accepted / drafts if drafts else None}
-    return out
+def draft_acceptance(work: vm.Work) -> Rec | None:
+    """The legacy row requires valid counts from both sources."""
+    if any(x.accepted is None or x.verified is None for x in (work.layer, work.lookup)):
+        return None
+    return {"layer": asdict(work.layer), "lookup": asdict(work.lookup)}
 
 
 def run_scenario(name: str, client: Client, messages: dict[str, Rec], ref_dir: Path) -> None:
     def ref(pid: str, tag: str = name, max_tokens: int = 512) -> tuple[str, Body]:
         return pid, reference_body(messages, pid, tag, max_tokens)
 
-    before = client.draft_counts()
-    if name == "short":
-        client.send(name, "alone", *ref("gpqa-1", max_tokens=SHORT_TOKENS))
-    elif name == "four":
-        client.together(name, "at once", [ref(f"agent-turn{i}") for i in range(1, 5)])
-    elif name == "mixed":
-        client.after_first(name, "writers then one", [ref("gpqa-2"), ref("gpqa-3"), ref("gpqa-4")], ref("agent-turn2"))
+    raw_before, before = client.snapshot()
+    notes: list[Rec] = []
+    if name in QUICK:
+        mode, requests = quick_requests(name, messages)
+        if name == "short":
+            client.send(name, mode, *requests[0])
+        elif name == "four":
+            client.together(name, mode, requests)
+        else:
+            client.after_first(name, mode, requests[:-1], requests[-1])
     elif name == "long":
         row: Rec = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
         client.send(name, "alone", str(row["id"]), file_body(row, 256))
@@ -423,16 +545,36 @@ def run_scenario(name: str, client: Client, messages: dict[str, Rec], ref_dir: P
             # the request beside this one, and an expert run on a card and one run on the CPU round differently.
             if len(set(shas.values())) != 1:
                 say(f"  note: same-tokens {pid}: different text {shas}, expected for now")
-                client.write({"note": "same-tokens", "id": pid, "text": shas})
+                notes.append({"note": "same-tokens", "id": pid, "text": shas})
     else:
         raise ValueError(f"unknown scenario {name}")
+    raw_after, after = client.snapshot()
+    group = client.flush()
+    for note in notes:
+        client.write(note)
+    work = vm.scenario_work(before, after)
+    if client.emit:
+        client.emit(
+            "scenario_counters",
+            name,
+            {
+                "before": raw_before,
+                "after": raw_after,
+                "process_before": before.process or None,
+                "process_after": after.process or None,
+                "work": asdict(work),
+                "makespan_ns": group.makespan_ns,
+                "tokens_per_s": group.tokens_per_s,
+                "prompt_pieces": None,
+            },
+        )
     client.write(
         {
             "run": client.run.n,
             "arm": client.run.arm,
             "config": client.run.config,
             "scenario": name,
-            "draft_acceptance": draft_acceptance(before, client.draft_counts()),
+            "draft_acceptance": draft_acceptance(work),
         }
     )
 
@@ -481,7 +623,7 @@ def descendants(pid: int) -> list[int]:
         if d.name.isdigit():
             try:
                 ppid = int((d / "stat").read_text().rsplit(")", 1)[1].split()[1])
-            except OSError, IndexError, ValueError:
+            except (OSError, IndexError, ValueError):
                 continue
             children.setdefault(ppid, []).append(int(d.name))
     out: list[int] = []
@@ -547,6 +689,135 @@ class Stop(Exception):
     """The change fails a step; the message says why."""
 
 
+class Blocked(Stop):
+    """Required evidence or hardware is missing."""
+
+
+class CandidateStop(Stop):
+    """A B leg failed or exceeded the comparison limits."""
+
+
+def _private_output(path: Path, *, append: bool) -> BinaryIO:
+    # Never truncate on open: validate the opened inode before changing permissions or contents.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    if append:
+        flags |= os.O_APPEND
+    try:
+        fd = os.open(path, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+                raise Blocked(f"{path}: expected an owned regular file with a single link")
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
+            if not append:
+                os.ftruncate(fd, 0)
+            return os.fdopen(fd, "ab" if append else "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+    except OSError as exc:
+        raise Blocked(f"cannot open private output {path}: {exc}") from exc
+
+
+def _file(label: str, path: Path) -> None:
+    if not path.is_file():
+        raise Stop(f"{label}: missing or not a regular file: {path}")
+
+
+def _model(label: str, path: Path, profile: str) -> None:
+    from engine.models import qwen_family, select  # noqa: PLC0415
+
+    _file(label, path)
+    try:
+        table = qwen_family.file_table(path, None)
+        arch = table.architecture
+        width = table.field(f"{arch}.embedding_length")
+        family = select.family(arch, width)
+    except (OSError, ValueError, IndexError) as exc:
+        raise Stop(f"{label}: cannot read GGUF {path}: {exc}") from exc
+    expected = ("qwen4", 2048) if profile == "qwen4" else ("qwen4exp", 2560)
+    if (family, width) != expected:
+        raise Stop(f"{label}: expected {profile} at {path}, got {arch} with embedding length {width}")
+
+
+def _draft_pins(profile: str, kind: str) -> dict[str, tuple[int, str]]:
+    data = fixtures.downloads()
+    if kind == "mtp":
+        return fixtures.mtp_pins(data["mtp"][profile])
+    prefix = "qwen4/" if profile == "qwen4" else ""
+    files = data["files"]
+    if kind == "dflash":
+        prefix += "dflash/"
+        names = ["config.json", "model.safetensors"]
+    else:
+        names = [Path(p).name for p in files if Path(p).parent == Path(prefix) and p.endswith(".gguf")]
+    return {name: (files[prefix + name]["size"], files[prefix + name]["sha256"]) for name in names}
+
+
+def _verify_draft_file(path: Path, pin: tuple[int, str], digests: fixtures.Digests) -> None:
+    # A loose tensor directory may link to a read-only model store. Check the bytes at each selected target.
+    target = path.resolve()
+    fixtures.verify(target.parent, digests, pins={target.name: pin})
+
+
+def _drafter(label: str, directory: Path, profile: str, digests: fixtures.Digests, kind: str | None = None) -> str:
+    if not directory.is_dir():
+        raise Stop(f"{label}: missing or not a directory: {directory}")
+    weights = directory / "model.safetensors"
+    if kind == "dflash" or (kind is None and weights.is_file()):
+        _file(label, weights)
+        _file(label, directory / "config.json")
+        if profile == "qwen4" and (directory / "draft-vocab.u32").exists():
+            raise Stop(f"{label}: unpinned drafter vocabulary: {directory}/draft-vocab.u32")
+        for name, pin in _draft_pins(profile, "dflash").items():
+            _verify_draft_file(directory / name, pin, digests)
+        return "dflash"
+    if weights.is_file() or (directory / "dflash-manifest.json").is_file():
+        raise Stop(f"{label}: expected flat MTP tensors, found DFlash data in {directory}")
+    manifest = directory / "mtp-manifest.json"
+    _file(label, manifest)
+    try:
+        tensors = json.loads(manifest.read_text())
+    except ValueError as exc:
+        raise Stop(f"{manifest}: {exc}") from exc
+    if not isinstance(tensors, dict) or not tensors:
+        raise Stop(f"{manifest}: expected a nonempty map of flat MTP tensors")
+    for name, entry in cast(Rec, tensors).items():
+        if not name.startswith("mtp.") or Path(name).name != name or not isinstance(entry, dict):
+            raise Stop(f"{manifest}: invalid tensor {name!r}")
+        tensor = cast(Rec, entry)
+        shape = tensor.get("shape")
+        if tensor.get("dtype") != "BF16" or not isinstance(shape, list) or not shape:
+            raise Stop(f"{manifest}: expected BF16 tensor with a shape: {name}")
+        dims = cast(list[int], shape)
+        if any(type(n) is not int or n < 1 for n in dims):
+            raise Stop(f"{manifest}: invalid shape for {name}")
+        path = directory / name
+        _file(label, path)
+        if path.stat().st_size != 2 * math.prod(dims):
+            raise Stop(f"{label}: {path} does not match BF16 shape {dims}")
+    for name, pin in _draft_pins(profile, "mtp").items():
+        _verify_draft_file(directory / name, pin, digests)
+    return "mtp"
+
+
+def _runtime_drafting(log: str) -> Rec:
+    # Native reports the core's enabled bit, not which provider it opened. Multiple loads are ambiguous.
+    states = re.findall(
+        r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} engine\.native core open: \d+ card\(s\), "
+        r"\d+ experts per layer, prompt chunk \d+, drafting ([01]), images up to ",
+        log,
+        re.MULTILINE,
+    )
+    enabled = states[0] == "1" if len(states) == 1 else None
+    return {
+        "drafting_enabled": enabled,
+        "actual_drafter": "off" if enabled is False else None,
+        "drafting_source": "engine.native core open" if enabled is not None else None,
+    }
+
+
 @dataclass
 class Step:
     name: str
@@ -554,12 +825,34 @@ class Step:
     verdict: str
 
 
+def server_command(tree: Path, model: Path, port: int, config: str, engine_args: Sequence[str]) -> list[str]:
+    """Fresh command for a checkout, first shard, HTTP port, CONFIGS key and wrapped engine flags.
+    Unknown configurations raise KeyError.
+    """
+    return [
+        str(tree / ".venv/bin/python"),
+        "-m",
+        "frontend",
+        "--model",
+        str(model),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        *CONFIGS[config][0],
+        *engine_args,
+    ]
+
+
 class Check:
     def __init__(self, a: argparse.Namespace) -> None:
         self.args = a
+        self.devices: int = a.devices
+        self.mask = os.environ.get("ZE_AFFINITY_MASK")
         self.qwen4 = a.test_profile == "qwen4"
         self.engine_args = [f"--engine-arg={flag}" for flag in a.engine_arg]
         self.test_env: dict[str, str] = {}
+        self.encoder_cases: list[str] = []
         if self.qwen4:
             self.test_env["QWEN4_35B_GGUF"] = str(a.model)
             if a.qwen4_dflash_dir is not None:
@@ -570,31 +863,176 @@ class Check:
         self.a: Path = a.a.resolve()
         self.out: Path = a.out.resolve()
         self.out.mkdir(parents=True, exist_ok=True)
-        self.ref_dir = Path(os.environ.get("FLASH_REF_DIR", "."))
+        self.ref_dir = Path(os.environ.get("FLASH_REF_DIR", self.b / "reference")).resolve()
         self.skip: dict[str, str] = {k: v for k, _, v in (str(s).partition("=") for s in a.skip)}
         self.runs: list[Run] = []
+        self._attempt = time.time_ns()
+        self._sequence = itertools.count()
+        self._blocks: Iterator[int] = itertools.count(1)
+        self._configured: dict[Path, Rec] = {}
+        self._requested: str | None = None
         self.steps: list[Step] = []
         self.started = utc()
         self.verdict = "running"
         lines = (self.b / "reference/messages.jsonl").read_text().splitlines()
         self.messages: dict[str, Rec] = {(r := json.loads(x))["id"]: r for x in lines if x.strip()}
-        self.missing = {
-            s: f"{p} missing or not its sha256"
-            for s, (p, digest) in LONG_FILES.items()
-            if not (self.ref_dir / p).is_file() or sha256(self.ref_dir / p) != digest
-        }
         self.host: Rec = {}
         self.key: Rec = {
             "a": git(self.a, "rev-parse", "HEAD"),
             "model": str(a.model),
+            "devices": self.devices,
+            "affinity": self.mask,
             "messages": sha256(self.b / "reference/messages.jsonl"),
             "scenarios": hashlib.sha256(repr((CONFIGS, LONG_FILES, QUICK)).encode()).hexdigest(),
             "extra": a.baseline_key,
         }
         if self.engine_args:
             self.key["engine_args"] = self.engine_args
+        plan = dict(
+            self.key,
+            b=git(self.b, "rev-parse", "HEAD"),
+            profile=a.test_profile,
+            claim=a.claim,
+            rounding=a.rounding,
+            skip=self.skip,
+            fresh=a.baselines is None,
+        )
+        self._plan_id = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
         self.store: Path | None = a.baselines / f"{self.key['a']}.json" if a.baselines else None
         self.base: list[Run] = []
+
+    def preflight(self) -> None:
+        """Check selected inputs before step 2 and freeze CTest paths. Raise Stop on a missing or invalid asset."""
+        try:
+            digests = fixtures.Digests(self.args.identities)
+            self._test_inputs(digests)
+            repo = self.b / "reference"
+            names = ["kl-set.jsonl", "prompts.jsonl", "messages.jsonl"]
+            if self.qwen4:
+                names.append("qwen4-kl-base-bf16.bin")
+            else:
+                name = "kl-base-bf16.bin"
+                fixtures.verify(self.ref_dir, digests, pins={name: PINS[name]})
+            fixtures.verify(repo, digests, pins={name: PINS[name] for name in names})
+            listed: set[Path] = set()
+            if self.args.fixture_manifest:
+                listed = fixtures.verify(
+                    self.args.fixture_root or self.ref_dir,
+                    digests,
+                    manifest=self.args.fixture_manifest,
+                    requested=self.args.fixture_case,
+                )
+            if not self.args.no_served:
+                self._served_inputs(digests, listed)
+        except ImportError as exc:
+            raise Stop(f"GGUF preflight needs the project dependencies ({exc}); run uv sync --locked") from exc
+        except (ValueError, OSError) as exc:
+            raise Stop(str(exc)) from exc
+
+    def _test_inputs(self, digests: fixtures.Digests) -> None:
+        from engine.models import qwen_family  # noqa: PLC0415
+
+        args = self.args
+        qwen_family.file_table.cache_clear()
+        env = os.environ | self.test_env
+        flash = env.get("FLASH_MODEL") or env.get("CHECK_MODEL")
+        if not flash and self.qwen4:
+            raise Stop("set FLASH_MODEL or CHECK_MODEL to the Flash-Next shard for qgemm_test")
+        shared = Path(flash or args.model).absolute()
+        _model("FLASH_MODEL (CHECK_MODEL)", shared, "flash-next")
+        self.test_env["FLASH_MODEL"] = str(shared)
+        self.test_env["FLASH_REF_DIR"] = str(self.ref_dir)
+        directory = Path(env.get("FLASH_MODEL_DIR", shared.parent)).resolve()
+        self.test_env["FLASH_MODEL_DIR"] = str(directory)
+        if not self.qwen4:
+            for kind in ("dflash", "mtp"):
+                key = f"FLASH_{kind.upper()}_DIR"
+                draft = Path(env.get(key, directory / kind)).resolve()
+                _drafter(key, draft, args.test_profile, digests, kind)
+                self.test_env[key] = str(draft)
+            projector = directory / "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+            _file("encoder projector", projector)
+            fixtures.verify(directory, digests, pins={projector.name: FLASH_CPU_PROJECTOR})
+        if self.qwen4:
+            _model("QWEN4_35B_GGUF", args.model, "qwen4")
+            for kind in ("dflash", "mtp"):
+                key = f"QWEN4_{kind.upper()}_DIR"
+                if not env.get(key):
+                    raise Stop(f"missing {key}")
+                directory = Path(env[key]).resolve()
+                _drafter(key, directory, args.test_profile, digests, kind)
+                self.test_env[key] = str(directory)
+
+    def _served_inputs(self, digests: fixtures.Digests, listed: set[Path]) -> None:
+        from engine import process  # noqa: PLC0415
+        from engine.models import qwen_family  # noqa: PLC0415
+
+        args = self.args
+        _model("--model", args.model, args.test_profile)
+        try:
+            engine = process.parse_args(["--model", str(args.model), *args.engine_arg])
+        except SystemExit as exc:
+            raise Stop("invalid engine arguments") from exc
+        if engine.model != args.model:
+            raise Stop(f"engine --model {engine.model} differs from --model {args.model}")
+        self._requested = "off" if engine.no_draft else str(engine.draft_dir or "auto")
+        draft: Path | None = None
+        if engine.backend == "native" and not engine.no_draft:
+            draft = engine.draft_dir or qwen_family.draft_dir(engine.model, engine.table_cache)
+        for tree in {self.a, self.b}:
+            path = tree / draft if draft is not None else None
+            if path is None:
+                kind = "off"
+            elif path.is_file():
+                try:
+                    qwen_family.read_draft_shapes(path, engine.model, engine.table_cache)
+                    shards = qwen_family.file_table(engine.model, engine.table_cache).shard_paths
+                    pins = _draft_pins(args.test_profile, "embedded")
+                    for shard in shards:
+                        if shard.name not in pins:
+                            raise Stop(f"--draft-dir: unpinned embedded MTP shard: {shard}")
+                        _verify_draft_file(shard, pins[shard.name], digests)
+                except (OSError, ValueError) as exc:
+                    raise Stop(f"--draft-dir: {path}: {exc}") from exc
+                kind = "mtp"
+            else:
+                kind = _drafter("--draft-dir", path, args.test_profile, digests)
+            self._configured[tree] = {
+                "configured_drafter": kind,
+                "configured_draft_path": str(path.resolve()) if path else None,
+                "configuration_source": "served preflight",
+            }
+
+        claim = {"prompt": "long", "near-full": "long-two"}.get(args.claim)
+        pins = {p: (size, h) for s, (p, size, h) in LONG_FILES.items() if s == claim or not self.skip.get(s)}
+        fixtures.verify(self.ref_dir, digests, pins=pins)
+        if self.qwen4:
+            projector = args.model.parent / "mmproj-BF16.gguf"
+            vision = self.b / "reference/qwen4/vision"
+        else:
+            directory = Path(self.test_env["FLASH_MODEL_DIR"])
+            projector = directory / "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
+            vision = self.ref_dir / "vision"
+        _file("encoder projector", projector)
+        if not os.access(projector, os.R_OK):
+            raise Stop(f"cannot read encoder projector: {projector}")
+        directories = {path.parent.resolve() for path in listed if path.suffix == ".emb"}
+        if len(directories) > 1:
+            raise Stop("select encoder answers in one directory with --fixture-case")
+        vision = next(iter(directories), vision.resolve())
+        if not vision.is_dir():
+            raise Stop(f"missing encoder reference directory: {vision}")
+        pins = QWEN4_VISION if self.qwen4 else FLASH_VISION
+        if self.qwen4:
+            fixtures.verify(projector.parent, digests, pins={projector.name: QWEN4_CPU_PROJECTOR})
+        listed |= fixtures.verify(vision, digests, pins=pins)
+        # Match directory aliases, but keep a distinct name for an unlisted symlink to a listed answer.
+        listed = {path.parent.resolve() / path.name for path in listed}
+        for path in vision.iterdir():
+            if path.name.endswith(".emb") and path not in listed:
+                raise Stop(f"unlisted encoder reference: {path}")
+        self.encoder_cases = sorted(path.stem for path in listed if path.parent == vision and path.suffix == ".emb")
+        self.test_env["ENGINE_ENCODER_REF_DIR"] = str(vision)
 
     def fingerprint(self) -> Rec:
         info = {x.split(":")[0]: int(x.split()[1]) for x in Path("/proc/meminfo").read_text().splitlines()}
@@ -645,48 +1083,117 @@ class Check:
     def tree(self, arm: str) -> Path:
         return self.a if arm == "A" else self.b
 
+    def _gpu_env(self, *, one_card: bool = False) -> dict[str, str]:
+        if os.environ.get("ZE_AFFINITY_MASK") != self.mask:
+            raise Blocked("ZE_AFFINITY_MASK changed during the check")
+        env = os.environ | {"ENGINE_EXPECT_GPUS": str(1 if one_card else self.devices)}
+        if one_card and self.devices > 1:
+            first = "0" if self.mask is None else self.mask.split(",")[0]
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", first):
+                raise Blocked("cannot narrow ZE_AFFINITY_MASK for one-card")
+            env["ZE_AFFINITY_MASK"] = first
+        return env
+
     def ctest(self, name: str, args: Sequence[str], *, extra_env: dict[str, str] | None = None) -> str:
-        log = self.out / f"ctest-{name}.log"
-        env = os.environ | {"ENGINE_EXPECT_GPUS": "2"} | self.test_env | (extra_env or {})
-        with log.open("wb") as f:
-            cmd = ["ctest", *args, "--output-on-failure"]
-            rc = subprocess.run(cmd, check=False, cwd=self.b / "build", env=env, stdout=f, stderr=subprocess.STDOUT)
-            rc = rc.returncode
-        text = log.read_text(errors="replace")
-        line = next((x.strip() for x in text.splitlines() if "tests passed" in x), f"rc {rc}")
+        env = self._gpu_env() | self.test_env | (extra_env or {})
+        row = check_ctest.run(self.b / "build", self.out, self.args.test_profile, name, args, env=env)
+        line = row["summary"]
+        verdict = row["verdict"]
+        if name == "edges" and row["returncode"] is not None:
+            test = "qwen4_encoder_test" if self.qwen4 else "encoder_test"
+            output = row["results"][test].pop("output", "")
+            evidence = check_ctest.encoder(self.args.test_profile, self.encoder_cases, output)
+            self.write(evidence)
+            line += f"; {evidence['summary']}"
+            if verdict == "pass" or evidence["verdict"] == "fail":
+                verdict = evidence["verdict"]
+        self.write(row)
         say(f"  {line}")
-        self.write({"step": name, "rc": rc, "summary": line})
-        if rc:
-            raise Stop(f"{line} ({log})")
+        self.write({"step": name, "rc": row["returncode"], "summary": line})
+        if verdict == "blocked":
+            raise Blocked(line)
+        if verdict == "fail":
+            raise Stop(line)
         return line
 
-    def served(self, arm: str, config: str, scenarios: Sequence[str]) -> Run:
+    def command(self, arm: str, config: str) -> list[str]:
+        """Return fresh server arguments for arm A or B. Unknown configurations raise KeyError."""
+        return server_command(self.tree(arm), self.args.model, self.args.port, config, self.engine_args)
+
+    def for_attempt(self, out: Path, plan_id: str, attempt: int, block: int) -> Check:
+        """Bind one round to an admitted directory, frozen digest and one-based attempt and block.
+        The copy owns its run history and counters. Keep shared preflight inputs fixed through the round.
+        """
+        runner = copy.copy(self)
+        runner.out = out
+        runner._plan_id = plan_id
+        runner._attempt = attempt
+        runner._blocks = iter((block,))
+        runner._sequence = itertools.count()
+        runner.runs = []
+        return runner
+
+    def served(self, arm: str, config: str, scenarios: Sequence[str], *, block: int | None = None, leg: int = 1) -> Run:
+        """Run a fresh server. A standalone leg gets its own block; round supplies both indices for ABBA."""
         run = Run(len(self.runs) + 1, arm, config, tuple(scenarios), start=utc())
         self.runs.append(run)
+        block_id = next(self._blocks) if block is None else block
+
+        def emit(kind: vm.Kind, scenario: str, payload: Rec) -> None:
+            seq = next(self._sequence)
+            stream = kind in ("request", "warm-up")
+            event = vm.Event(
+                version=1,
+                kind=kind,
+                plan_id=self._plan_id,
+                attempt=self._attempt,
+                block=block_id,
+                leg=leg,
+                arm=arm,
+                config=config,
+                scenario=scenario,
+                sequence=seq,
+                utc=datetime.now(UTC).isoformat(),
+                monotonic_ns=time.monotonic_ns(),
+                request_instance=f"{run.n}:{seq}" if stream else None,
+                mode=payload.get("mode") if stream else None,
+                payload={"run": run.n, **payload},
+            )
+            path = self.out / "events.jsonl"
+            with _private_output(path, append=True) as events:
+                events.write((event.to_json() + "\n").encode())
+
         tree = self.tree(arm)
-        flags, extra = CONFIGS[config]
-        env = os.environ | extra | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so")}
-        cmd = [
-            str(tree / ".venv/bin/python"),
-            "-m",
-            "frontend",
-            "--model",
-            str(self.args.model),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(self.args.port),
-            *flags,
-            *self.engine_args,
-        ]
-        log = self.out / f"server-{run.n:02d}-{arm}-{config}.log"
+        env = (
+            self._gpu_env(one_card=config == "one-card")
+            | CONFIGS[config][1]
+            | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so")}
+        )
+        cmd = self.command(arm, config)
+        log = self.out / f"server-{self._attempt}-{run.n:02d}-{arm}-{config}.log"
+        emit(
+            "start",
+            "server",
+            {
+                "command": cmd,
+                "log": log.name,
+                "scenarios": list(scenarios),
+                "requested_drafter": self._requested,
+                **self._configured.get(tree, {}),
+                "host": self.host,
+            },
+        )
         say(f"run {run.n}: {arm} {config}: {', '.join(scenarios)}")
         swap0 = swapped_out()
         low = [meminfo_gib()]
         done = threading.Event()
-        with log.open("wb") as f:
+        with _private_output(log, append=False) as f:
             # The server stays in this process group, so a guard that kills the check kills the server too.
-            proc = subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, cwd=tree)
+            try:
+                proc = subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, cwd=tree)
+            except OSError as exc:
+                emit("failure", "server", {"error": str(exc)})
+                raise
 
         def watch() -> None:
             # Below the floor the server is stopped and the run fails, so the check reports it and goes on.
@@ -697,8 +1204,11 @@ class Check:
                     proc.terminate()
                     return
 
-        threading.Thread(target=watch, daemon=True).start()
-        client = Client(self.args.port, run, self.write)
+        watcher = threading.Thread(target=watch, daemon=True)
+        watcher.start()
+        client = Client(self.args.port, run, self.write, emit)
+        loaded: Rec = {}
+        active = "server"
         t0 = time.monotonic()
         try:
             while client_ready(client, proc) is False:
@@ -709,30 +1219,64 @@ class Check:
             if proc.poll() is None and not run.failures:
                 run.load_s = time.monotonic() - t0
                 say(f"  loaded in {run.load_s:.1f} s")
-                client.send(
-                    "warm-up",
-                    "alone",
-                    "warm-up",
+                try:
+                    status, metrics = client.get("/metrics")
+                    cards = metrics["engine"]["cards"] if status == 200 else None
+                except (OSError, http.client.HTTPException, KeyError, TypeError) as exc:
+                    raise Blocked(f"cannot verify server card count: {exc}") from exc
+                expected = env["ENGINE_EXPECT_GPUS"]
+                self.write(
                     {
-                        "messages": [{"role": "user", "content": "What is the capital of France?"}],
-                        "max_tokens": 16,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                    },
+                        "note": "cards",
+                        "event": "cards",
+                        "v": 1,
+                        "run": run.n,
+                        "expected_cards": int(expected),
+                        "cards": cards,
+                    }
                 )
+                if str(cards) != expected:
+                    raise Blocked(f"server expected {expected} cards, observed {cards}")
+                loaded = {"engine": metrics["engine"]}
+                active = "warm-up"
+                client.send("warm-up", "alone", "warm-up", warmup_body())
+                client.flush()
                 for s in scenarios:
-                    run_scenario(s, client, self.messages, self.ref_dir)
                     if run.failures:
                         break
+                    active = s
+                    run_scenario(s, client, self.messages, self.ref_dir)
             elif proc.poll() is not None and not run.failures:
                 run.failures.append(f"server exited with {proc.returncode} while loading")
+        except Exception as exc:
+            emit("failure", active, {"error": str(exc)})
+            raise
         finally:
-            stop_tree(proc)
             done.set()
-        errors = [x for x in log.read_text(errors="replace").splitlines() if ERROR.search(x)]
+            watcher.join()
+            stop_tree(proc)
+            if low[0] < self.args.mem_floor:
+                emit("guard", active, {"mem_low_gib": low[0], "floor_gib": self.args.mem_floor})
+        server_log = log.read_text(errors="replace")
+        errors = [x for x in server_log.splitlines() if ERROR.search(x)]
         if errors:
             run.failures.append(f"{len(errors)} error lines in {log.name}, first: {errors[0][:160]}")
         run.swapped_pages = swapped_out() - swap0
         run.mem_low_gib = low[0]
+        if run.failures:
+            emit("failure", active, {"failures": run.failures})
+        emit(
+            "end",
+            "server",
+            {
+                **loaded,
+                **_runtime_drafting(server_log),
+                "load_s": run.load_s or None,
+                "mem_low_gib": run.mem_low_gib,
+                "swapped_pages": run.swapped_pages,
+                "failures": run.failures,
+            },
+        )
         self.write(
             {
                 "run": run.n,
@@ -759,17 +1303,24 @@ class Check:
         config: str,
         scenarios: Sequence[str],
         after_b1: Callable[[Run, Run], None] | None = None,
+        *,
+        after_leg: Callable[[Run], None] | None = None,
     ) -> list[Run]:
-        """One ABBA round. Each B run fails against the A run before it; `after_b1` may stop the round early."""
+        """Return fresh ABBA runs for config and ordered scenarios. Check guards after each settled leg
+        and call after_b1 with A1 and B1 after comparison. Stop or callback errors abort the round.
+        """
         out: list[Run] = []
-        for arm in "ABBA":
-            run = self.served(arm, config, scenarios)
+        block = next(self._blocks)
+        for leg, arm in enumerate("ABBA", 1):
+            run = self.served(arm, config, scenarios, block=block, leg=leg)
             out.append(run)
+            if after_leg:
+                after_leg(run)
             if arm == "B":
                 a = out[0]
                 bad = run.failures + (against_a(a, run) if not a.failures else [])
                 if bad:
-                    raise Stop(f"run {run.n} (B): {'; '.join(bad)}")
+                    raise CandidateStop(f"run {run.n} (B): {'; '.join(bad)}")
                 if len(out) == 2 and after_b1:
                     after_b1(a, run)
             elif run.failures:
@@ -805,11 +1356,13 @@ class Check:
     def slow(self, runs: Sequence[Run]) -> list[str]:
         return slower([r for r in runs if r.arm == "A"], [r for r in runs if r.arm == "B"], QUICK)
 
-    def step3(self) -> tuple[Step, list[Run]]:
-        def early(a1: Run, b1: Run) -> None:
-            if slow := quick_stop(a1, b1):
-                raise Stop(f"needs work: B1 slower than A1 by more than twice the spread: {'; '.join(slow)}")
+    @staticmethod
+    def check_quick(a1: Run, b1: Run) -> None:
+        """Raise CandidateStop if any quick scenario exceeds twice its usual spread on B1 against A1."""
+        if slow := quick_stop(a1, b1):
+            raise CandidateStop(f"needs work: B1 slower than A1 by more than twice the spread: {'; '.join(slow)}")
 
+    def step3(self) -> tuple[Step, list[Run]]:
         # The host is read here, after the GPU tests and with no server up, so the check's own work does not count.
         self.host = self.fingerprint()
         self.base = self.load_base()
@@ -822,7 +1375,7 @@ class Check:
                 return Step("3. Quick round", ran, "pass"), []
             say(f"slower than main's stored runs in {', '.join(slow)}: fresh ABBA rounds decide")
             screen = f"B B against main's stored runs, slower in {', '.join(slow)}; then "
-        runs = self.round("deployed", QUICK, early)
+        runs = self.round("deployed", QUICK, self.check_quick)
         if self.slow(runs):  # after one round, chance alone gives this 1 time in 6
             runs += self.round("deployed", QUICK)
         self.save_base(runs)
@@ -845,23 +1398,18 @@ class Check:
             ran = f"decode, {rounds} rounds deployed: short, four, mixed"
             yield self.claim_step(ran, signs, runs, QUICK)
         elif claim == "prompt":
-            runs = self.needs("long", lambda: self.round("one-slot", ["long"]))
+            runs = self.round("one-slot", ["long"])
             self.save_base(runs)
             signs = {"long": far_apart(self.times(runs, "A", "long", True), self.times(runs, "B", "long", True))}
             yield self.claim_step("prompt, one round one slot: long (first token)", signs, runs, ["long"])
         elif claim == "near-full":
-            runs = self.needs("long-two", lambda: self.round("deployed", ["long-two"]))
+            runs = self.round("deployed", ["long-two"])
             signs = {"long-two": far_apart(self.times(runs, "A", "long-two"), self.times(runs, "B", "long-two"))}
             yield self.claim_step("near full, one round deployed: long-two", signs, runs, ["long-two"])
         if self.args.rounding:
             yield self.kl_ab()
             if claim == "prompt":
                 yield self.kl_ab(prompt=512)
-
-    def needs(self, scenario: str, then: Callable[[], list[Run]]) -> list[Run]:
-        if scenario in self.missing:
-            raise Stop(f"{scenario} cannot run: {self.missing[scenario]}")
-        return then()
 
     def claim_step(self, ran: str, signs: dict[str, int], runs: Sequence[Run], scenarios: Sequence[str]) -> Step:
         words = {1: "faster", 0: "level", -1: "slower"}
@@ -875,7 +1423,7 @@ class Check:
         mode = f"prompt={prompt}" if prompt else "decode only"
         prefix = f"kl-prompt-{prompt}" if prompt else "kl"
         model_var = "QWEN4_35B_GGUF" if self.qwen4 else "FLASH_MODEL"
-        env = os.environ | {model_var: str(self.args.model.resolve())}
+        env = self._gpu_env() | {model_var: str(self.args.model)}
         test = "qwen4_kl_test" if self.qwen4 else "kl_test"
         base = self.b / "reference/qwen4-kl-base-bf16.bin" if self.qwen4 else self.ref_dir / "kl-base-bf16.bin"
         dumps = {arm: self.out / f"{prefix}-{arm}.bin" for arm in "AB"}
@@ -885,17 +1433,22 @@ class Check:
             with log.open("wb") as f:
                 cmd = [
                     str(self.tree(arm) / f"build/core/tests/{test}"),
-                    "../reference/kl-set.jsonl",
+                    str(self.b / "reference/kl-set.jsonl"),
                     str(base),
-                    "2",
+                    str(self.devices),
                     str(prompt),
                     str(dump),
                 ]
                 rc = subprocess.run(
                     cmd, check=False, cwd=self.tree(arm) / "build", env=env, stdout=f, stderr=subprocess.STDOUT
                 ).returncode
+            if rc == 77:
+                raise Blocked(f"{test} {mode} skipped on {arm} ({log})")
             if rc:
                 raise Stop(f"{test} {mode} on {arm} rc {rc} ({log})")
+            cards = check_ctest.kl_cards(log.read_text(errors="replace"))
+            if cards != self.devices:
+                raise Blocked(f"{test} on {arm}: expected {self.devices} cards, observed {cards} ({log})")
         out = subprocess.run(
             [str(self.b / f"build/core/tests/{test}"), "--ab", str(base), str(dumps["A"]), str(dumps["B"])],
             check=False,
@@ -915,7 +1468,7 @@ class Check:
         not_run: list[str] = []
         if self.qwen4:
             say("edges: qwen4_api_test, qwen4_encoder_test")
-            results.append(f"tests {self.ctest('edges', ['--no-tests=error', '-R', QWEN4_EDGE_TESTS])}")
+            results.append(f"tests {self.ctest('edges', ['-R', QWEN4_EDGE_TESTS])}")
         else:
             say("edges: api_test, vision_test, encoder_test")
             results.append(f"tests {self.ctest('edges', ['-R', EDGE_TESTS])}")
@@ -928,7 +1481,7 @@ class Check:
         ):
             if scenario in ran:
                 continue
-            why = self.skip.get(scenario) or self.missing.get(scenario)
+            why = self.skip.get(scenario)
             if why:
                 not_run.append(f"{scenario} ({why})")
                 say(f"edges: {scenario} not run: {why}")
@@ -958,6 +1511,13 @@ class Check:
     def main(self) -> int:
         say(f"check of {head(self.b)} against {head(self.a)}")
         try:
+            try:
+                self.preflight()
+            except Stop as exc:
+                raise Blocked(f"preflight: {exc}") from exc
+            if self.args.preflight_only:
+                say("preflight passed")
+                return 0
             self.steps.append(self.step2())
             quick: list[Run] = []
             if not self.args.no_served:
@@ -970,6 +1530,8 @@ class Check:
                 self.steps.append(self.step5(ran))
             not_run = any("not run" in s.verdict for s in self.steps)
             self.verdict = "pass, with edges not run" if not_run else "pass"
+        except Blocked as e:
+            self.verdict = f"blocked: {e}"
         except Stop as e:
             self.verdict = f"fail: {e}"
         say(self.verdict)
@@ -986,7 +1548,9 @@ class Check:
             "| Step | What ran | Verdict |",
             "| --- | --- | --- |",
         ]
-        lines += [f"| {s.name} | {s.ran.replace('|', r'\|')} | {s.verdict} |" for s in self.steps]
+        for step in self.steps:
+            ran = step.ran.replace("|", r"\|")
+            lines.append(f"| {step.name} | {ran} | {step.verdict} |")
         lines += [
             "",
             "| Run | Arm | Config | Start (UTC) | Scenario | Time, s | First token, s | Decode, tokens/s | "
@@ -1001,9 +1565,11 @@ class Check:
                         f"{'; '.join(r.failures)} |"
                     )
                     continue
+                rate = r.decode(s)
+                decode = f"{rate:.1f}" if rate is not None else "-"
                 lines.append(
                     f"| {r.n} | {r.arm} | {r.config} | {r.start} | {s} | {r.seconds(s):.2f} | "
-                    f"{r.first_token(s):.2f} | {r.decode(s):.1f} | {r.swapped_pages} | "
+                    f"{r.first_token(s):.2f} | {decode} | {r.swapped_pages} | "
                     f"{'; '.join(r.failures)} |"
                 )
         lines += ["", "Time is the scenario's slowest request, first token its latest, decode its requests' mean."]
@@ -1023,7 +1589,19 @@ def client_ready(client: Client, proc: subprocess.Popen[bytes]) -> bool | None:
 def main() -> None:
     p = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])
     p.add_argument("--a", type=Path, required=True, help="main's checkout, built, the A arm")
-    p.add_argument("--model", type=Path, default=os.environ.get("FLASH_MODEL"), help="the first shard (FLASH_MODEL)")
+    p.add_argument(
+        "--devices",
+        type=int,
+        choices=(1, 2),
+        default=2,
+        help="required visible GPU count (default: 2); select devices with ZE_AFFINITY_MASK",
+    )
+    p.add_argument("--model", type=Path, help="the first shard (defaults to the profile's model variable)")
+    p.add_argument("--preflight-only", action="store_true", help="check inputs without running tests or servers")
+    p.add_argument("--fixture-manifest", type=Path, help="trusted cases for this check")
+    p.add_argument("--fixture-root", type=Path, help="bundle root (defaults to FLASH_REF_DIR)")
+    p.add_argument("--fixture-case", action="append", help="case to verify; repeat for more (default: all)")
+    p.add_argument("--identities", type=Path, help="trusted cache from tools.check_fetch or tools.fixtures verify")
     p.add_argument("--out", type=Path, required=True, help="directory for results.jsonl, summary.md and the logs")
     p.add_argument(
         "--test-profile", choices=("flash-next", "qwen4"), default="flash-next", help="which model tests to run"
@@ -1048,13 +1626,28 @@ def main() -> None:
     p.add_argument("--pause", type=float, default=10, help="seconds between runs, for the cards to settle")
     p.add_argument("--mem-floor", type=float, default=22, help="GiB of MemAvailable under which a run is stopped")
     a = p.parse_args()
+    if (a.fixture_root or a.fixture_case) and not a.fixture_manifest:
+        p.error("--fixture-manifest is needed for bundle options")
     if a.model is None:
-        p.error("--model or FLASH_MODEL is needed")
+        key = "QWEN4_35B_GGUF" if a.test_profile == "qwen4" else "FLASH_MODEL"
+        model = os.environ.get(key) or (os.environ.get("CHECK_MODEL") if key == "FLASH_MODEL" else None)
+        if not model:
+            p.error(f"--model or {key} is needed")
+        a.model = Path(model)
+    # Flash-Next snapshots name the other shards and locate the drafter relative to the link, not its blob.
+    a.model = a.model.resolve() if a.test_profile == "qwen4" else a.model.absolute()
     if a.test_profile == "qwen4":
-        a.model = a.model.resolve()
         for name in ("qwen4_dflash_dir", "qwen4_mtp_dir"):
             if (path := getattr(a, name)) is not None:
                 setattr(a, name, path.resolve())
+    # The standalone entry point also runs under an isolated system Python. Only the GGUF checks need the venv.
+    if __name__ == "__main__":
+        venv = Path(__file__).resolve().parents[1] / ".venv"
+        python = venv / "bin/python"
+        if python.is_file() and Path(sys.prefix).resolve() != venv.resolve():
+            os.execv(python, [str(python), "-I", __file__, *sys.argv[1:]])
+        if sys.version_info < (3, 14):
+            p.error("GGUF preflight needs Python 3.14 and the project dependencies; run uv sync --locked")
     raise SystemExit(Check(a).main())
 
 
