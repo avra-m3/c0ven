@@ -108,7 +108,9 @@ For quality against the original weights, use [the Qwen4 BF16 reference](measure
 
 `kl_test <set> <base dump> [cards] [prompt tokens] [dump to write]` also runs by hand. Given a number of prompt
 tokens, it reads each segment's first ones through the prompt path, in chunks of up to 512, and scores the positions
-after them. Given a path, it writes the engine's dump there. `kl_test --compare <base dump> <dump> [set]` compares two
+after them. Given a path, it writes the engine's dump there. `kl_test --long <set> <base dump> [cards] [dump] [restored dump]`
+reads a long-position set, scores its windows through the prompt and decode paths, and optionally repeats the rows
+with a slot-state restore at each 16,384-token checkpoint boundary. `kl_test --compare <base dump> <dump> [set]` compares two
 dumps without a card and without the gate. `kl_test --ab <base dump> <before> <after> [set]` compares a change's two
 dumps with the base and gives the change in mean KL with its 95% interval, the figure a change is judged by
 ([ADR-0054](adr/0054-the-bf16-checkpoint-is-the-end-to-end-reference.md)). A dump named without a directory is read

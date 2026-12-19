@@ -111,6 +111,7 @@ and [Apache 2.0 for Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378
 | The Qwen4 BF16 base dump, `qwen4-kl-base-bf16.bin` (41 MB) | committed, `reference/` ([REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-qwen4-base)) | absolute path from CMake |
 | llama.cpp's KL base (8.1 GB) | not distributed, and read by no check; [REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md) says how to make it | `FLASH_REF_DIR` |
 | The check's long prompts, `check/long-255k.json` and `check/prompts-2x240k.json` (0.8 and 1.6 MB) | committed, `reference/check/` | `FLASH_REF_DIR`, default `reference/` |
+| Long-position references: `long-set.jsonl`, `flash-next-long-bf16.bin` and `qwen4-long-bf16.bin` | `reference/long/` when the reference bundle is present | `tools.check_long`, `kl_test --long` |
 | Flash-Next encoder rows | `reference/vision` | CMake; the runner accepts `FLASH_REF_DIR/vision` after checking the pins |
 | Qwen4 encoder rows | `reference/qwen4/vision` in the checkout | absolute path from CMake |
 | The model | the machine, `/models` in the container ([MODEL_FILES.md](MODEL_FILES.md)) | `FLASH_MODEL_DIR`, default `/models` |
@@ -164,6 +165,31 @@ For large immutable files, add `--write-identities identities.json` at import. K
 trusted manifest, outside the candidate's control. It contains absolute paths. At admission, `tools/check.py`
 reuses a digest only when the file's device, inode, size, modification time and change time still match. It
 rehashes changed files before the first test. Without the cache it hashes every selected file.
+
+### Long-position references
+
+The long-position bundle stores one independent BF16 reference dump for each family. Its rows name the prefix
+length, token IDs and scored windows; positions score the next token. `tools.check_long verify` validates the set,
+dump headers, checkpoint revision, window order, targets and greedy continuations. A missing, malformed or
+incomplete bundle blocks the long-position comparison instead of passing it.
+
+`kl_test --long <set> <base dump> [cards] [dump] [restored dump]` runs the engine over the set. It reads the prompt
+prefix through the prompt path and scores each window one token a step. When a restored path is requested, it saves
+the slot state at the largest 16,384-token boundary below each full prefix, resets and restores it, then continues.
+Both dumps are judged against the independent reference, not only against each other:
+
+```bash
+build/core/tests/kl_test --long reference/long/long-set.jsonl \
+  reference/long/flash-next-long-bf16.bin 2 /tmp/long.bin /tmp/long-restored.bin
+uv run --locked python -m tools.check_long evaluate --root reference/long \
+  --profile flash-next --quantization IQ3_S --candidate /tmp/long.bin --bars bars.json
+```
+
+Bars come from main's dump before any candidate is compared. `tools.check_long calibrate` records the stable margin
+above every main top-1 mismatch; stable positions require the candidate's top token to match the reference exactly.
+Near-tie positions compare mean KL and top-1 agreement against three standard errors around main's values. Bars are
+stored per model family and quantization; no IQ3_S threshold is used for Qwen4, and missing bars block the
+comparison. `--candidate` may be the uninterrupted or restored dump.
 
 ## Where tests run
 

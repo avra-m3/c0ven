@@ -33,7 +33,7 @@ from typing import Any, cast
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools import check_ctest, fixtures
+from tools import check_ctest, check_long, fixtures
 
 Body = dict[str, Any]
 Rec = dict[str, Any]
@@ -710,6 +710,15 @@ class Check:
                 name = "kl-base-bf16.bin"
                 fixtures.verify(self.ref_dir, digests, pins={name: PINS[name]})
             fixtures.verify(repo, digests, pins={name: PINS[name] for name in names})
+            long_root = self.ref_dir / "long"
+            if (long_root / "long-set.jsonl").exists() or (
+                long_root / check_long.FILES[self.args.test_profile]
+            ).exists():
+                rows, dump, set_sha, dump_sha = check_long.load_reference(long_root, self.args.test_profile)
+                say(
+                    f"long references: {len(rows)} rows, {len(dump.segments)} windows, "
+                    f"set {set_sha[:12]}, dump {dump_sha[:12]}"
+                )
             listed: set[Path] = set()
             if self.args.fixture_manifest:
                 listed = fixtures.verify(
