@@ -303,7 +303,9 @@ struct Moe::Impl {
     for (uint32_t c = 0; t.gpu && c < io.size(); ++c) {
       const auto &dev = b.rt.cards()[lane(c).b.card];
       const auto *ts = lane(c).ts;
-      t.gpu_ms = std::max(t.gpu_ms, 1000. * ((ts[1] - ts[0]) & dev.timestamp_mask) / dev.timer_hz);
+      const double elapsed = 1000. * ((ts[1] - ts[0]) & dev.timestamp_mask) / dev.timer_hz;
+      t.gpu_ms = std::max(t.gpu_ms, elapsed);
+      if (auto *p = PairProfile::active) p->lanes[c].expert_ms += elapsed;
     }
     t.gpu_ms += t.staged_gpu_ms;
     if (!prompt) {

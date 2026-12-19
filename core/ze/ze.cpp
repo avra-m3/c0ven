@@ -488,7 +488,12 @@ void List::synchronize() {
   const ze_result_t r = kind_ == immediate ? zeCommandListHostSynchronize(list_, kListWaitNs)
                                            : zeFenceHostSynchronize(fence_, kListWaitNs);
   if (profile) {
-    profile->wait_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    const double elapsed = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    profile->wait_ms += elapsed;
+    if (card_ < 2) {
+      profile->card_wait_ms[card_] += elapsed;
+      ++profile->card_waits[card_];
+    }
     ++profile->waits;
   }
   if (r == ZE_RESULT_NOT_READY) {

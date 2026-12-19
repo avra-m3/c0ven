@@ -136,6 +136,8 @@ struct ListProfile {
   uint64_t *ticks;
   size_t capacity, waits = 0, dropped = 0;
   double wait_ms = 0;
+  double card_wait_ms[2]{};
+  size_t card_waits[2]{};
   int group = -1;
   struct Launch {
     int group;
