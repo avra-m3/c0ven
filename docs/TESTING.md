@@ -327,5 +327,26 @@ tokens by the time from earliest send to latest finish. The summary keeps the sl
 
 The check writes each request and each run's swap and lowest `MemAvailable` to `results.jsonl`, and `summary.md`:
 the steps with their verdicts and a table of every run (arm, configuration, start time, each scenario's time, first
-token and decode rate), for the change's record and its pull request. The host tests check the verdicts
+token and decode rate), for the change's record. The host tests check the verdicts
 (`tests/host/test_check.py`).
+
+### Review saved checks offline
+
+[`python -m tools.check_report`](../tools/check_report.py) reads saved check directories and reports slowdowns,
+failures and missing tests. It never starts a server, runs tests or decides whether to merge a change.
+
+```bash
+python -m tools.check_report check-one --also check-two --inventory tests.json --out report
+python -m tools.check_report check-one --format pr --head abc1234
+```
+
+Repeat `--also` to include more checks. Each keeps its own results. The optional `--inventory` file lists the
+expected tests in order for each CTest step, for example `{"gpu":["ze_smoke_test"],"edges":["encoder_test"]}`.
+It applies to all directories. Without it, the report marks the test selection as unknown.
+
+Choose an `--out` directory outside the saved checks. Keep `report.json` and `summary.md` private. Only `pr.md`
+is for publication. `--format pr` prints that same Markdown and needs no output directory. Pass the pull request's
+commit ID to `--head` to flag a report that tested a different commit.
+
+Exit code 0 means the report was produced, even if the saved check failed or stopped early. Invalid arguments,
+an invalid inventory, a directory with no recognized evidence or a file read or write error give exit code 2.
