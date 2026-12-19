@@ -388,9 +388,10 @@ prompt stops preflight.
 After warm-up, `results.jsonl` records the draft layer's and lookup's accepted and verified token counts for each
 scenario, from `/metrics` before and after its requests; the rate is null if no drafts were verified.
 
-Keep `events.jsonl` and server logs private. The check appends version 1 events under a plan hash and a new
-attempt number per invocation. Each fresh server is one leg. A standalone leg has its own block. The start event
-records the requested drafter and the kind and path verified for that arm, separate from the CTest inputs.
+The check opens `events.jsonl` and server logs for the owner only (0600). Existing files must be regular files
+owned by the caller, with one link. The check refuses symbolic links. It appends version 1 events under a plan
+hash and a new attempt number per invocation. Each fresh server is one leg. A standalone leg has its own block.
+The start event records the requested drafter and the kind and path verified for that arm, separate from the CTest inputs.
 The end event reads the drafting flag from the native core's load log. A single load with drafting disabled
 establishes `actual_drafter: "off"`. An enabled flag does not identify the provider. Missing or ambiguous
 observations leave the flag and provider unknown. The engine's fit rows give placement and memory use where available.
