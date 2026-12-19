@@ -276,9 +276,15 @@ runner=../reviewed
   --a ../main --runner "$runner" --model /path/to/first.gguf --devices auto --out ./verify-run
 ```
 
-`-I` keeps B and `PYTHONPATH` off the import path. The runner supplies the quick prompts, request definitions and
-dependency lock. All three checkouts must be clean. `--b` overrides the current directory. To use B itself as the
-reviewed runner, run this in B:
+`-I` keeps B and `PYTHONPATH` off the import path. Start with a trusted interpreter, environment and reviewed
+script. Before importing local packages, the standalone script checks that its sources, including both package
+initializers, and its reference inputs are regular tracked files in the clean runner checkout. The runner supplies
+the quick prompts, request definitions and dependency lock. All three checkouts must be clean. `--b` overrides
+the current directory.
+
+Use the package form only in an already trusted checkout. Python runs `tools/__init__.py` before `-m tools.verify`
+or `import tools.verify` can check it. Creating and loading a plan both reject linked sources, but those checks
+cannot prevent code from running during an earlier import. To use B itself as the reviewed runner, run this in B:
 
 ```bash
 uv run --locked python -m tools.verify plan --a ../main --runner . \

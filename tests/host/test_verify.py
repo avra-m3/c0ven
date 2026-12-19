@@ -119,15 +119,7 @@ def _checkout(tree: Path) -> str:
     return git("rev-parse", "HEAD")
 
 
-def test_independent_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    a, b, runner = (tmp_path / name for name in ("baseline", "candidate", "runner"))
-    a.mkdir()
-    (a / "baseline").write_text("A")
-    (b / "tools").mkdir(parents=True)
-    (b / "tools/__init__.py").write_text("raise RuntimeError('candidate judge')")
-    (b / "reference").mkdir()
-    (b / "reference/messages.jsonl").write_text("candidate prompts")
-    (b / "uv.lock").write_text("candidate dependencies")
+def _runner_files(runner: Path, links: dict[Path, Path]) -> None:
     for pattern in (
         "tools/*.py",
         "engine/__init__.py",
@@ -140,7 +132,64 @@ def test_independent_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         for source in Path().glob(pattern):
             dest = runner / source
             dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(source.read_bytes())
+            if source in links:
+                dest.symlink_to(links[source])
+            else:
+                dest.write_bytes(source.read_bytes())
+
+
+@pytest.mark.parametrize("name", ["tools/__init__.py", "engine/__init__.py", "tools/check.py", "engine/gguf_files.py"])
+def test_linked_runner_input(tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("PYTHONPATH", raising=False)
+    monkeypatch.delenv("ZE_AFFINITY_MASK", raising=False)
+    clean, linked = tmp_path / "clean", tmp_path / "linked"
+    marker = tmp_path / "marker"
+    external = tmp_path / "external.py"
+    external.write_text(Path(name).read_text() + f"\nimport pathlib\npathlib.Path({str(marker)!r}).touch()\n")
+    _runner_files(linked, {Path(name): external})
+    revision = _checkout(linked)
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"synthetic")
+    args = ["plan", "--a", ".", "--runner", ".", "--model", str(model), "--out", "out"]
+    command = [sys.executable, "-I", "tools/verify.py", *args]
+    result = subprocess.run(command, cwd=linked, capture_output=True, text=True, check=False)
+    assert result.returncode != 0
+    assert f"linked or missing runner input: {name}" in result.stderr
+    assert not marker.exists()
+    assert not (linked / "out").exists()
+
+    # Give the loader an otherwise matching plan, even down to the linked checkout's own commit.
+    _runner_files(clean, {})
+    original = _checkout(clean)
+    package = [sys.executable, "-m", "tools.verify", *args]
+    subprocess.run(package, cwd=clean, check=True)
+    data = (clean / "out/plan.json").read_text().replace(str(clean), str(linked)).replace(original, revision)
+    plan = tmp_path / "plan.json"
+    plan.write_text(data)
+    loader = [
+        sys.executable,
+        "-c",
+        "import sys,pathlib; from tools.verify import load; load(pathlib.Path(sys.argv[1]),sys.argv[2])",
+        str(plan),
+        digest(plan.read_bytes()),
+    ]
+    for invocation in (package, loader):
+        result = subprocess.run(invocation, cwd=linked, capture_output=True, text=True, check=False)
+        assert result.returncode != 0
+        assert f"linked or missing runner input: {name}" in result.stderr
+    assert not (linked / "out").exists()
+
+
+def test_independent_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    a, b, runner = (tmp_path / name for name in ("baseline", "candidate", "runner"))
+    a.mkdir()
+    (a / "baseline").write_text("A")
+    (b / "tools").mkdir(parents=True)
+    (b / "tools/__init__.py").write_text("raise RuntimeError('candidate judge')")
+    (b / "reference").mkdir()
+    (b / "reference/messages.jsonl").write_text("candidate prompts")
+    (b / "uv.lock").write_text("candidate dependencies")
+    _runner_files(runner, {})
     base, head, revision = map(_checkout, (a, b, runner))
     monkeypatch.setenv("PYTHONPATH", str(b))
     monkeypatch.delenv("ZE_AFFINITY_MASK", raising=False)
