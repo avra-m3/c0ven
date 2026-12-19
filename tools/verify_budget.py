@@ -161,9 +161,11 @@ def plan(
     cap: Seconds = None,
     elapsed: float = 0,
     built: frozenset[Arm] = frozenset(),
+    completed: frozenset[tuple[Case, ...]] = frozenset(),
 ) -> Budget:
     """Plan outstanding cases against a soft target and optional hard cap, both in total seconds.
-    Supply actual elapsed lock time and independently verified builds on resume. Missing or mismatched
+    On resume pass the original cases, actual elapsed lock time, verified builds and whole recovered
+    groups. Removing cases before grouping could join two formerly separate blocks. Missing or mismatched
     history gives unknown costs. Keep mandatory blocks past the target; stop at the first mandatory
     block that cannot fit the cap. Optional work must fit alongside all mandatory work.
     Raises ValueError for invalid cases or negative or nonfinite durations.
@@ -172,7 +174,10 @@ def plan(
     _sum(cap)
     matched = history if profile is not None and history and history.profile == profile else None
     builds = matched.builds if matched else {}
-    estimates = tuple(_estimate(run, matched) for run in groups(cases))
+    ordered = groups(cases)
+    if not completed.issubset(ordered):
+        raise ValueError("expected complete groups from this plan")
+    estimates = tuple(_estimate(run, matched) for run in ordered if run not in completed)
     arms: tuple[Arm, ...] = ("A", "B")
 
     def setup_cost(needed: set[Arm] | frozenset[Arm]) -> Seconds:

@@ -1,0 +1,353 @@
+"""Synthetic private run directories. No server, model, git checkout or device needed."""
+
+import hashlib
+import json
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tools.verify_budget import Case, History, Leg, Profile, Setup, plan
+from tools.verify_resume import Boundary, Comparison, Served, Stream, complete, freeze, recover
+
+PROFILE = Profile("local", ("first", "second"), "driver", "runtime", "mask", "peer", "recipe")
+SETUP = Setup("deployed", "seed", "warm")
+LEFT = Case("left", SETUP, True, "drafts", True)
+SHORT = Case("short", replace(SETUP, seed="cold"), True, "speed", True)
+MIXED = replace(SHORT, workload="mixed")
+RIGHT = replace(LEFT, workload="right")
+WARM = Stream("warm-up", "alone", "a" * 64)
+ONE = Stream("edit", "alone", "b" * 64)
+TWO = Stream("tool", "at once", "c" * 64)
+THREE = Stream("edit", "at once", "d" * 64)
+SINGLE = Served(("a", "--serve"), ("b", "--serve"), WARM, ((ONE,),))
+PAIR = replace(SINGLE, requests=((ONE,), (TWO, THREE)))
+PLAN = Comparison(
+    run_id="independent-run",
+    base="1" * 40,
+    head="2" * 40,
+    runner="3" * 40,
+    build_a="4" * 64,
+    build_b="5" * 64,
+    toolchain="6" * 64,
+    dependencies="7" * 64,
+    image="8" * 64,
+    fixtures="9" * 64,
+    profile=PROFILE,
+    cases=(LEFT, SHORT, MIXED, RIGHT),
+    served=(SINGLE, PAIR, SINGLE),
+    argv=("verify", "--quick"),
+    objective="decode",
+    limits="default",
+    target=80,
+    cap=100,
+    floor_gib=5,
+    swap_limit=10,
+)
+END = Boundary(True, 40, 6)
+NOW = Boundary(True, 55, 8)
+type Row = dict[str, Any]
+
+
+def _attempt(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
+    directory = root / f"block-2-attempt-{attempt}"
+    directory.mkdir()
+    rows: list[Row] = []
+
+    def server(leg: int, arm: str, run: int) -> None:
+        log = f"server-{attempt}-{run:02}-{arm}-deployed.log"
+        (directory / log).write_text(f"loaded {run}\n")
+        engine = {"cards": 2, "pid": 100 + run}
+        process = f"{100 + run}:777"
+
+        def emit(kind: str, scenario: str, **payload: Any) -> None:
+            seq = len(rows) + 90
+            stream = kind in ("warm-up", "request")
+            rows.append(
+                dict(
+                    version=1,
+                    kind=kind,
+                    plan_id=PLAN.plan_id,
+                    attempt=attempt,
+                    block=2,
+                    leg=leg,
+                    arm=arm,
+                    config="deployed",
+                    scenario=scenario,
+                    sequence=seq,
+                    utc="2026-01-01T00:00:00Z",
+                    monotonic_ns=seq * 10**9,
+                    payload=dict(run=run, **payload),
+                    request_instance=f"{run}:{seq}" if stream else None,
+                    mode=payload.get("mode"),
+                )
+            )
+
+        def send(name: str, label: str, mode: str, digest: str) -> None:
+            start = (len(rows) + 89) * 10**9
+            emit(
+                "warm-up" if name == "warm-up" else "request",
+                name,
+                arm=arm,
+                config="deployed",
+                mode=mode,
+                id=label,
+                status=200,
+                error=None,
+                bad=[],
+                finish="stop",
+                input_sha256=digest * 64,
+                response_sha256=hashlib.sha256(b'[{"content":"ok"}]').hexdigest(),
+                deltas=[{"content": "ok"}],
+                send_ns=start,
+                arrivals_ns=[start + 500000000],
+                finish_ns=start + 10**9,
+                tokens=1,
+                usage={"completion_tokens": 1},
+                completion_tokens=1,
+                seconds=1,
+                ttft=0.5,
+            )
+            rows[-1]["payload"]["scenario"] = name
+
+        def counters(name: str) -> None:
+            emit(
+                "scenario_counters",
+                name,
+                process_before=process,
+                process_after=process,
+                before={"engine": engine, "core": {"steps": 1}},
+                after={"engine": engine, "core": {"steps": 3}},
+            )
+
+        emit("start", "server", command=[arm.lower(), "--serve"], scenarios=["short", "mixed"], log=log)
+        send("warm-up", "warm-up", "alone", "a")
+        send("short", "edit", "alone", "b")
+        counters("short")
+        send("mixed", "edit", "at once", "d")
+        send("mixed", "tool", "at once", "c")
+        counters("mixed")
+        emit("end", "server", engine=engine, failures=[], mem_low_gib=5, swapped_pages=1)
+
+    server(1, "A", 5)
+    server(2, "B", 6)
+    server(3, "B", 7)
+    server(4, "A", 8)
+    return directory / "events.jsonl", rows
+
+
+def _write(path: Path, rows: list[Row]) -> None:
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+@pytest.fixture
+def evidence(tmp_path: Path):
+    freeze(tmp_path, PLAN)
+    path, rows = _attempt(tmp_path)
+    _write(path, rows)
+    return path, rows
+
+
+def test_resume_charges_elapsed_and_preserves_group_boundaries(tmp_path: Path, evidence: tuple[Path, list[Row]]):
+    path, _ = evidence
+    assert recover(tmp_path, PLAN, 2, 17, NOW) == ()
+    complete(tmp_path, PLAN, 2, 17, END)
+    with pytest.raises(FileExistsError):
+        complete(tmp_path, PLAN, 2, 17, NOW)
+    with pytest.raises(FileExistsError):
+        freeze(tmp_path, replace(PLAN, run_id="other"))
+    receipt = json.loads((path.parent / "receipt.json").read_bytes())
+    assert receipt["end"] == {"eligible": True, "elapsed": 40, "pages": 6}
+    assert receipt["plan_id"] == hashlib.sha256((tmp_path / "plan.json").read_bytes()).hexdigest()
+    assert len(receipt["artifacts"]) == 5
+    found = recover(tmp_path, PLAN, 2, 17, NOW)
+    assert found == (SHORT, MIXED)
+    history = History(
+        PROFILE,
+        {"A": 2, "B": 3},
+        {
+            (SETUP, ("left",), "A"): Leg(1, 0, 1, 4),
+            (SETUP, ("left",), "B"): Leg(1, 0, 1, 4),
+            (SETUP, ("right",), "A"): Leg(1, 0, 1, 4),
+            (SETUP, ("right",), "B"): Leg(1, 0, 1, 4),
+        },
+    )
+    budget = plan(
+        PLAN.cases, PROFILE, history, target=80, cap=100, elapsed=NOW.elapsed, completed=frozenset((found, found))
+    )
+    assert [b.cases for b in budget.blocks] == [(LEFT,), (RIGHT,)]
+    # 55 already spent, 5 to build and four legs at 6 each. Another 24 would cross 100.
+    assert budget.blocks[0].cumulative == 84
+    assert budget.uncovered == (RIGHT,)
+    assert budget.remaining == 24
+    with pytest.raises(ValueError, match="complete groups"):
+        plan(PLAN.cases, PROFILE, None, target=80, completed=frozenset(((SHORT,),)))
+
+
+@pytest.mark.parametrize("count", [0, 8, 16, 24, 31])
+def test_restart_whole_interrupted_block(tmp_path: Path, evidence: tuple[Path, list[Row]], count: int):
+    path, rows = evidence
+    _write(path, rows[:count])
+    original = path.read_bytes()
+    with pytest.raises(ValueError, match=r"incomplete|empty"):
+        complete(tmp_path, PLAN, 2, 17, END)
+    assert not (path.parent / "receipt.json").exists()
+    retry, fresh = _attempt(tmp_path, 18)
+    _write(retry, fresh)
+    complete(tmp_path, PLAN, 2, 18, NOW)
+    assert recover(tmp_path, PLAN, 2, 17, NOW) == ()
+    assert recover(tmp_path, PLAN, 2, 18, NOW) == (SHORT, MIXED)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("suffix", [b'{"kind":', b'{"kind":"guard"}\n', b"\n"])
+def test_trailing_evidence_prevents_publication(tmp_path: Path, evidence: tuple[Path, list[Row]], suffix: bytes):
+    path, _ = evidence
+    with path.open("ab") as events:
+        events.write(suffix)
+    with pytest.raises(ValueError, match=r"partial event|unexpected trailing"):
+        complete(tmp_path, PLAN, 2, 17, END)
+
+
+def test_hard_failure_in_server_log_invalidates_clean_events(tmp_path: Path, evidence: tuple[Path, list[Row]]):
+    path, _ = evidence
+    (path.parent / "server-17-07-B-deployed.log").write_text("Traceback\n")
+    with pytest.raises(ValueError, match="server log error"):
+        complete(tmp_path, PLAN, 2, 17, END)
+
+
+def test_mixed_full_legs_do_not_make_a_pair(tmp_path: Path, evidence: tuple[Path, list[Row]]):
+    path, rows = evidence
+    _, fresh = _attempt(tmp_path, 18)
+    _write(path, rows[:16] + fresh[16:])
+    with pytest.raises(ValueError, match="foreign event"):
+        complete(tmp_path, PLAN, 2, 17, END)
+
+
+@pytest.mark.parametrize(
+    ("index", "key", "value"),
+    [
+        (0, "plan_id", "other"),
+        (7, "attempt", 18),
+        (16, "leg", 2),
+        (8, "arm", "A"),
+        (9, "block", 1),
+        (15, "config", "one-slot"),
+        (8, "kind", "guard"),
+        (23, "kind", "failure"),
+        (1, "version", True),
+        (2, "request_instance", "5:91"),
+        (6, "sequence", 98),
+        (11, "monotonic_ns", 2),
+        (3, "utc", "bad"),
+        (0, "payload.command", ["wrong"]),
+        (8, "payload.log", "../foreign"),
+        (0, "payload.scenarios", ["mixed", "short"]),
+        (1, "payload.status", 500),
+        (2, "payload.finish", None),
+        (4, "payload.error", "disconnect"),
+        (5, "payload.input_sha256", "d" * 64),
+        (9, "payload.bad", ["failed"]),
+        (10, "payload.run", 5),
+        (10, "payload.response_sha256", "0" * 64),
+        (10, "payload.arrivals_ns", []),
+        (10, "payload.seconds", float("nan")),
+        (11, "payload.process_after", "105:777"),
+        (6, "payload.before", {}),
+        (7, "payload.failures", ["bad"]),
+        (15, "payload.mem_low_gib", 4),
+        (15, "payload.swapped_pages", 5),
+        (31, "payload.engine", {"cards": 1, "pid": 108}),
+    ],
+)
+def test_invalid_event_cannot_be_sealed(
+    tmp_path: Path, evidence: tuple[Path, list[Row]], index: int, key: str, value: Any
+):
+    path, rows = evidence
+    if key.startswith("payload."):
+        rows[index]["payload"][key.split(".")[1]] = value
+    else:
+        rows[index][key] = value
+    _write(path, rows)
+    with pytest.raises(ValueError, match="invalid block evidence"):
+        complete(tmp_path, PLAN, 2, 17, END)
+    assert not (path.parent / "receipt.json").exists()
+
+
+@pytest.mark.parametrize("part", ["events", "log", "receipt", "plan", "end"])
+def test_recheck_sealed_bytes(tmp_path: Path, evidence: tuple[Path, list[Row]], part: str):
+    path, rows = evidence
+    complete(tmp_path, PLAN, 2, 17, END)
+    if part == "events":
+        rows[1]["utc"] = "2026-01-02T00:00:00Z"
+        _write(path, rows)
+    elif part == "log":
+        (path.parent / "server-17-06-B-deployed.log").write_text("other valid log")
+    elif part == "receipt":
+        (path.parent / "receipt.json").write_bytes(b'{"version":1')
+    elif part == "end":
+        receipt = path.parent / "receipt.json"
+        receipt.write_bytes(receipt.read_bytes().replace(b'"pages":6', b'"pages":4'))
+    else:
+        (tmp_path / "plan.json").write_text("{}")
+    with pytest.raises(ValueError, match=r"receipt mismatch|invalid receipt|comparison changed"):
+        recover(tmp_path, PLAN, 2, 17, NOW)
+
+
+@pytest.mark.parametrize(
+    "boundary",
+    [
+        Boundary(False, 55, 8),
+        Boundary(True, 55, 11),
+        Boundary(True, 101, 8),
+        Boundary(True, 39, 8),
+        Boundary(True, 55, 5),
+    ],
+)
+def test_guard_must_continue_across_reservations(tmp_path: Path, evidence: tuple[Path, list[Row]], boundary: Boundary):
+    with pytest.raises(ValueError, match="ineligible"):
+        complete(tmp_path, PLAN, 2, 17, Boundary(False, 40, 6))
+    complete(tmp_path, PLAN, 2, 17, END)
+    with pytest.raises(ValueError, match=r"ineligible|invalid cumulative swap|invalid elapsed|guard totals reset"):
+        recover(tmp_path, PLAN, 2, 17, boundary)
+
+
+def test_identity_is_rebuilt_at_admission(tmp_path: Path, evidence: tuple[Path, list[Row]]):
+    complete(tmp_path, PLAN, 2, 17, END)
+    changes = [
+        replace(PLAN, run_id="fresh"),
+        replace(PLAN, base="a" * 40),
+        replace(PLAN, head="b" * 40),
+        replace(PLAN, runner="c" * 40),
+        replace(PLAN, build_a="a" * 64),
+        replace(PLAN, build_b="b" * 64),
+        replace(PLAN, toolchain="c" * 64),
+        replace(PLAN, dependencies="d" * 64),
+        replace(PLAN, image="e" * 64),
+        replace(PLAN, fixtures="f" * 64),
+        replace(PLAN, target=81),
+        replace(PLAN, cap=None),
+        replace(PLAN, objective="prompt"),
+        replace(PLAN, limits="tight"),
+        replace(PLAN, argv=("verify",)),
+        replace(PLAN, cases=(LEFT, MIXED, SHORT, RIGHT)),
+        replace(PLAN, cases=(LEFT, replace(SHORT, workload="long"), MIXED, RIGHT)),
+        replace(PLAN, cases=(replace(LEFT, setup=replace(SETUP, seed="new")), SHORT, MIXED, RIGHT)),
+        replace(PLAN, cases=(replace(LEFT, setup=replace(SETUP, warmup="none")), SHORT, MIXED, RIGHT)),
+        replace(PLAN, served=(SINGLE, replace(PAIR, command_b=("new",)), SINGLE)),
+    ]
+    for profile in (
+        replace(PROFILE, devices=("second", "first")),
+        replace(PROFILE, devices=("first",)),
+        replace(PROFILE, driver="new"),
+        replace(PROFILE, runtime="new"),
+        replace(PROFILE, host="new"),
+        replace(PROFILE, affinity="new"),
+        replace(PROFILE, transport="staged"),
+        replace(PROFILE, build="other"),
+    ):
+        changes.append(replace(PLAN, profile=profile))
+    for changed in changes:
+        with pytest.raises(ValueError, match="comparison changed"):
+            recover(tmp_path, changed, 2, 17, NOW)
