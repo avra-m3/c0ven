@@ -38,6 +38,14 @@ def _review(
     )
 
 
+def test_unbound_round_cannot_complete_a_bound_sample():
+    group = _group("s", 120, 121, 122)
+    first, *rest = group.history
+    mixed = replace(group, history=(replace(first, profile="example"), *rest))
+    with pytest.raises(ValueError, match="mixed bound"):
+        _review({"short": mixed})
+
+
 def test_only_disputed_groups_fit_in_order():
     groups = {"short": _group("s", 120, 121, 122), "long": _group("l", 110)}
     result = _review(groups)

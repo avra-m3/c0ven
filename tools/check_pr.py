@@ -438,7 +438,8 @@ class ReviewedCheck:
 
     Supply the observed devices and model filename, not paths. Set simulated for synthetic
     evidence. Supply the same hard limits as review() in their original units. Without them
-    the report can identify a breach but cannot give its readings.
+    the report can identify a breach but cannot give its readings. Workloads maps cost
+    keys to scenario names when several scenarios share one block.
     """
 
     review: Review
@@ -450,6 +451,7 @@ class ReviewedCheck:
     model: str
     simulated: bool
     limits: Mapping[str, HardLimit] = field(default_factory=dict[str, HardLimit])
+    workloads: Mapping[str, str] = field(default_factory=dict[str, str])
 
 
 _METRICS: dict[Kind, dict[str, str]] = {
@@ -459,6 +461,7 @@ _METRICS: dict[Kind, dict[str, str]] = {
         "decode_tokens_per_s": _LABEL["decode"],
         "prompt": "prompt speed (tok/s)",
         "aggregate": "aggregate speed (tok/s)",
+        "group_tps": "aggregate speed (tok/s)",
         "tokens_per_s": "aggregate speed (tok/s)",
         "accepted": _LABEL["accepted"],
         "accepted_per_window": _LABEL["accepted"],
@@ -466,6 +469,11 @@ _METRICS: dict[Kind, dict[str, str]] = {
     "duration": {
         "first_token": _LABEL["first_token"],
         "ttft": _LABEL["first_token"],
+        "ttft_s": _LABEL["first_token"],
+        "total_s": _LABEL["seconds"],
+        "p99_gap_s": "p99 chunk gap (s)",
+        "makespan_s": "group completion (s)",
+        "ms_per_window": _LABEL["ms"],
         "ttft_ns": "TTFT (ns)",
         "seconds": "request completion (s)",
         "makespan_ns": "group completion (ns)",
@@ -693,7 +701,8 @@ def _reviewed(check: ReviewedCheck, prefix: str, pr_head: str | None) -> tuple[s
                 or (request.cost.control and result.benefit == "improved")
             ):
                 raise ValueError("review and supplied evidence differ")
-            scope = name if len(plan.requests) == 1 else f"{name} #{i}"
+            workload = public_scenario(check.workloads.get(key, group)).capitalize()
+            scope = workload if len(plan.requests) == 1 else f"{workload} #{i}"
             if result.benefit != "not claimed":
                 objective = f"Improve {scope} {_metric(request)}"
             _finding(s, prefix, scope, request, result)

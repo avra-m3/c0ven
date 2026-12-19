@@ -205,6 +205,9 @@ def review(
     if not profile.strip() or not math.isfinite(remaining_seconds) or remaining_seconds < 0:
         raise ValueError("need profile and finite nonnegative time remaining")
     receipts = Counter(row.receipt for group in groups.values() for row in group.history)
+    bound = {row.profile is not None for group in groups.values() for row in group.history}
+    if len(bound) > 1:
+        raise ValueError("mixed bound and unbound observations")
     plan: dict[str, Cost] = {}
     evidence: dict[str, Evidence] = {}
     counts: dict[str, int] = {}

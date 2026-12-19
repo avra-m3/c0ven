@@ -401,6 +401,45 @@ commit ID to `--head` to flag a report that tested a different commit.
 Exit code 0 means the report was produced, even if the saved check failed or stopped early. Invalid arguments,
 an invalid inventory, a directory with no recognized evidence or a file read or write error give exit code 2.
 
+### Review a sealed served comparison
+
+In a trusted checkout, give the reader exclusive access to a private comparison directory:
+
+```bash
+uv run --locked python -m tools.verify report ./verify-run --format pr --head abc1234
+uv run --locked python -m tools.verify report ./verify-run --out ./review
+```
+
+Both print the public section. `--out` also writes `pr.md` and the private `report.json` and `summary.md`
+in a new directory outside the evidence. `--format json` prints private data. Exit zero means the reader
+produced a report. Check `success` in the JSON. Missing evidence, a stale head or an open investigation
+prevents success. A plan awaiting admission has no results. Use `tools.check_report` for legacy archives.
+
+The runner writes a `verify_resume.Comparison` in the root, then one in each `repeat-2`, `repeat-3`, …
+in execution order. Only `run_id` changes. Each directory counts its own elapsed seconds and swapped pages
+from zero; the report sums them against the original limits. Keep traces outside these directories.
+The reader rechecks sealed attempts and never completes an interrupted publication.
+
+The runner sets `Comparison.limits` to the SHA-256 of `policy.json` before the first attempt. Set `objective`
+to `gain:<primary key>` or `no gain claimed`. The policy has `version: 1`, the `verify_evidence.profile_key`
+in `profile`, the planned number of one-sided bounds `m`, a `claim` object (`primary`, `gain`) or null,
+the required gate names `gates`, hard ceilings `limits` by name, required test names `suites` by step,
+the `model` filename, a `simulated` boolean and `samples` by first workload of each served block.
+
+Each sample has `measures` (cost key to `dataclasses.asdict(verify_evidence.Measure)`) and `source`.
+Use null for unknown time and unvalidated variability. Otherwise use the SHA-256 of `history-<sha256>.json`.
+This local validation record contains `seconds` per block or null, `validated` cost keys, nonempty source
+`references` and `scope`. Compute `scope` with `verify_files.digest(verify_files.encode(scope))` on the
+object with `profile`, the ordered `cases` of this block as dictionaries and `measures`. The reader trusts
+the runner's validation of independence and variance. It checks the binding, not the underlying experiment.
+
+Publish `final.json` once, with ordered `plans` (comparison IDs), ordered receipt hashes by group in
+`receipts`, `logs` (step to SHA-256 of `ctest-<step>.log`), `gates` (name to `pass`, `fail` or `unknown`),
+observed `limits` by name, `omitted` workload names, `untraced: true` and `devices` (the `device_evidence`
+object with `physical` IDs in profile order). Add `sha256` computed over the other fields with the same
+encoding. These hashes detect changes within a trusted archive. See the
+[synthetic example](../tests/host/test_verify_report.py) for a complete directory.
+
 ### Compare test suites offline
 
 [`tools.verify_suite.select`](../tools/verify_suite.py) takes case templates, setup costs, the original test

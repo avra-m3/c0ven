@@ -289,9 +289,14 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
 
 
 def main(argv: list[str] | None = None) -> None:
-    """Parse plan arguments (default sys.argv[1:]). Publish once or exit with a usage error."""
+    """Parse plan or report arguments (default sys.argv[1:]). Exit on invalid input."""
     parser = argparse.ArgumentParser(description=__doc__)
-    p = parser.add_subparsers(required=True).add_parser("plan", help="freeze a quick served comparison offline")
+    commands = parser.add_subparsers(required=True)
+    if __package__:
+        from tools import verify_report  # noqa: PLC0415
+
+        verify_report.register(commands.add_parser("report", help="review a saved comparison offline"))
+    p = commands.add_parser("plan", help="freeze a quick served comparison offline")
     p.add_argument("--a", type=Path, required=True, help="clean baseline checkout")
     p.add_argument("--b", type=Path, default=Path.cwd(), help="clean candidate checkout (default: current directory)")
     p.add_argument(
@@ -306,6 +311,9 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--out", type=Path, required=True, help="new private run directory")
     args = sys.argv[1:] if argv is None else argv
     options = parser.parse_args(args)
+    if hasattr(options, "report"):
+        options.report(options)
+        return
     try:
         plan = _prepare(options, args)
         options.out.mkdir(mode=0o700, parents=True)
