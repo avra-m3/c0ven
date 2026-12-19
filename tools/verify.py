@@ -33,7 +33,7 @@ _SOURCES = {
     "tools.verify_budget": "tools/verify_budget.py",
     "tools.verify_files": "tools/verify_files.py",
     "tools.verify_hardware": "tools/verify_hardware.py",
-    "tools.verify_live": "tools/verify_live.py",
+    "tools.verify_probe": "tools/verify_probe.py",
     "tools.verify_metrics": "tools/verify_metrics.py",
     "tools.verify_resume": "tools/verify_resume.py",
 }
@@ -86,7 +86,7 @@ if not __package__:
 # Local imports must follow the standalone runner checks.
 # ruff: noqa: E402
 from engine.gguf_files import shard_paths
-from tools import check, verify_budget, verify_hardware, verify_live
+from tools import check, verify_budget, verify_hardware, verify_probe
 from tools.check_devices import Device, device_evidence
 from tools.verify_budget import Budget, Case, Setup
 from tools.verify_files import digest, encode, parse, publish, raw, require
@@ -210,10 +210,10 @@ class Plan:
         """Check the enclosing inventory and both arms under reservation. See verify_hardware.admit for errors."""
         return verify_hardware.admit(self, inventory, a, b)
 
-    def admit_reserved(self, guard: verify_live.Guard) -> verify_hardware.Eligibility:
-        """Probe both builds under the caller's reservation. See verify_live.observe for guard and errors."""
+    def admit_reserved(self, guard: verify_probe.Guard) -> verify_hardware.Eligibility:
+        """Probe both builds under the caller's reservation. See verify_probe.observe for guard and errors."""
         require(_assemble(self.inputs) == self, "offline plan changed")
-        return verify_live.observe(self, guard, _commit)
+        return verify_probe.observe(self, guard, _commit)
 
 
 def _runner(tree: Path) -> str:

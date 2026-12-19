@@ -50,8 +50,7 @@ def _host(root: Path):
     (group.parent / "memory.current").write_text(str(20 * GIB))
 
 
-def _plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> verify.Plan:
-    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
+def _plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, saved: bool = False) -> verify.Plan:
     model = tmp_path / "test.gguf"
     writer = gguf.GGUFWriter(model, "qwen4exp")
     writer.add_embedding_length(2560)
@@ -60,6 +59,13 @@ def _plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> verify.Plan:
     writer.write_tensors_to_file()
     writer.close()
     args = ["plan", "--a", str(tmp_path / "a"), "--b", str(tmp_path / "b"), "--runner", ".", "--devices", "1"]
+    if saved:
+        monkeypatch.delenv("ZE_AFFINITY_MASK", raising=False)
+        description = tmp_path / "description.json"
+        description.write_text('{"affinity_mask":"2,7","devices":[{"ordinal":0},{"ordinal":1}]}')
+        args.extend(["--description", str(description)])
+    else:
+        monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
     path = tmp_path / "run/plan.json"
     with patch("tools.verify._commit", return_value="a" * 40):
         verify.main([*args, "--model", str(model), "--out", str(path.parent)])
@@ -84,8 +90,9 @@ def _probe(mask: str, free: int | None) -> check.Rec:
     return dict(mask=mask, driver="123", runtime="runtime", rows=rows)
 
 
-def test_reserved_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    plan = _plan(tmp_path, monkeypatch)
+@pytest.mark.parametrize("saved", [True, False])
+def test_reserved_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool):
+    plan = _plan(tmp_path, monkeypatch, saved=saved)
     _arm(tmp_path / "a", 0)
     _arm(tmp_path / "b", MIB)
     _host(tmp_path)
@@ -113,7 +120,7 @@ def test_reserved_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     ):
         result = plan.admit_reserved(lambda: 8 * GIB)
     assert probes == [("a", "2,7"), ("a", "2"), ("a", "7"), ("a", "2"), ("b", "2")]
-    assert os.environ["ZE_AFFINITY_MASK"] == "2,7"
+    assert os.environ.get("ZE_AFFINITY_MASK") == (None if saved else "2,7")
     assert result.target.mask == "2"
     assert result.target.cards[0].physical == "0000:02:00.0/" + "2" * 32
     assert result.resources.ordinary == 332 * GIB
@@ -147,8 +154,9 @@ def test_free_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, free: int 
         plan.admit_reserved(lambda: 0)
 
 
-def test_guard_and_drift_precede_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    plan = _plan(tmp_path, monkeypatch)
+@pytest.mark.parametrize("saved", [True, False])
+def test_guard_and_drift_precede_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, saved: bool):
+    plan = _plan(tmp_path, monkeypatch, saved=saved)
     with patch("tools.verify._commit", return_value="a" * 40), patch("subprocess.Popen") as launch:
         with pytest.raises(ValueError, match="reservation"):
             plan.admit_reserved(lambda: -1)
@@ -160,6 +168,10 @@ def test_guard_and_drift_precede_probe(tmp_path: Path, monkeypatch: pytest.Monke
         monkeypatch.setenv("ZE_AFFINITY_MASK", "2")
         with pytest.raises(ValueError, match="affinity"):
             plan.admit_reserved(lambda: 0)
+        if not saved:
+            monkeypatch.delenv("ZE_AFFINITY_MASK")
+            with pytest.raises(ValueError, match="affinity"):
+                plan.admit_reserved(lambda: 0)
         launch.assert_not_called()
 
 

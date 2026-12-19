@@ -194,14 +194,16 @@ def observe(plan: Plan, guard: Guard, commit: Callable[[Path], str]) -> Eligibil
     """
     inputs = plan.inputs
     a, b, model = (Path(inputs[key]) for key in ("a", "b", "model"))
-    mask = os.environ.get(_MASK)
-    require(mask == plan.selection.mask, "inherited affinity changed")
+    inherited = os.environ.get(_MASK)
+    mask = plan.selection.mask
+    # A saved inventory can supply a narrower mask when the planner inherited none.
+    require(inherited in (inputs["mask"], mask), "inherited affinity changed")
     if mask is not None:
         require(all(re.fullmatch("0|[1-9][0-9]*", s) for s in mask.split(",")), "unsupported root mask")
     floor = _floor(guard)
 
     def recheck() -> int:
-        require(_floor(guard) == floor and os.environ.get(_MASK) == mask, "reservation changed")
+        require(_floor(guard) == floor and os.environ.get(_MASK) == inherited, "reservation changed")
         return floor
 
     base, head = commit(a), commit(b)
