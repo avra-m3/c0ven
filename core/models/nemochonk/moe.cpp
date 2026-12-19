@@ -150,6 +150,7 @@ struct Moe::Impl {
     float output[STEP_MAX_ROWS * K * D];
     uint64_t ticks[2][6];
   };
+  static_assert(sizeof(Packet) <= 256 * 1024);  // engine/models/nemochonk/memory.py
   struct Layer {
     std::span<const ResidentExpert> entries;
     const uint8_t *cache[2]{};

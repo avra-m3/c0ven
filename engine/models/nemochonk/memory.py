@@ -11,6 +11,10 @@ from engine.models.nemochonk.tensors import TensorTable
 
 _ALIGN = 4096  # DirectReader::kAlign
 _WORKING = 1_600_663_296  # Estimate: use the existing engine's working set as a proxy.
+# Split decode, up to eight writers: seven extra FP32 logit and attention partial rows per card.
+_STEP_DEVICE = 7 * 4 * (131_072 + 8 * 32 * (256 + 2))
+# One 256 KiB host packet per MoE covers eight inputs, rank outputs, routes and doorbells.
+_PACKET = 256 * 1024
 
 
 def memory_plan(memory: ModelMemory, options: PlanOptions) -> MemoryPlan:
@@ -90,7 +94,7 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
         cards=cards,
         weights_per_card=sum(bytes_per_card(t, cards) for t in table.tensors),
         draft_per_card=0,
-        working_per_card=CORE_RESERVE + _WORKING,
+        working_per_card=CORE_RESERVE + _WORKING + (_STEP_DEVICE if cards == 2 else 0),
         layers=len(layers),
         experts=len(layers) * p["moe"]["num_experts"],
         expert_bytes=expert_bytes,
@@ -106,7 +110,7 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
         ngram_bytes=0,
         ssd_tier=True,
         ssd_headroom=5 * GIB,
-        ssd_staging_ring=routes * aligned,
+        ssd_staging_ring=routes * aligned + (len(layers) * _PACKET if cards == 2 else 0),
         prompt_host_ring=routes * aligned,
         prompt_staging_per_card=routes * (expert_bytes // cards),
         routes_per_row=routes,

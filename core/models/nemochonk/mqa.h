@@ -32,13 +32,13 @@ struct MQA {
   };
   struct IndexScratch {
     uint16_t *norm, *query, *key, *weights;  // padded rows of 3072, 512, 128 and 4
-    float *scores, *best;                   // local scores at stride pos+rows; best at stride budget (single only)
+    float *scores, *best;                   // scores at longest prefix stride; best at stride budget (single only)
     void *candidates = nullptr;             // two-card rows of budget uint positions then budget float scores
   };
 
-  // One contiguous run. Each index cell holds 128 BF16 values. With two cards, physical
+  // With step, pos is the largest row position. Otherwise rows start at pos in slot. Physical
   // and logical page IDs have the same parity; card p keeps pages 2i+p at local page i.
-  // If pos+rows exceeds budget on two cards, exchange candidates and call merge before record.
+  // If any prefix exceeds budget on two cards, exchange candidates and call merge before record.
   void select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
               const uint16_t *input, Cache cache, uint16_t *index_cache, Selection selected, IndexScratch s,
               float *projection, const StepPlan *step = nullptr) const;
