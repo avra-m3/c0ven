@@ -166,6 +166,8 @@ def test_partial_preserves_regression(tmp_path: Path):
     assert "did not pass, partial run" in markdown
     assert "Regression: regressed." in markdown
     assert "confirmed loss" in markdown
+    assert "Investigation required: Short + mixed: TTFT (s) worse on every request." in markdown
+    assert "Short + mixed: 3/3 ABBA blocks" in markdown
 
 
 def test_control_has_no_gain(tmp_path: Path):

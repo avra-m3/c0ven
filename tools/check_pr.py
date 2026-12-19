@@ -542,15 +542,28 @@ def _finding(s: _Section, prefix: str, name: str, request: Request, result: Find
     s.details.append(detail)
 
 
+def _group_label(check: ReviewedCheck, group: str, metric: str | None = None) -> str:
+    names = dict.fromkeys(
+        public_scenario(check.workloads.get(key, group))
+        for key, request in check.groups[group].requests.items()
+        if metric is None or request.metric == metric
+    )
+    return " + ".join(names)
+
+
 def _follow_up(s: _Section, check: ReviewedCheck) -> None:
     review = check.review
     # Review messages embed private keys. Match known forms, never print the original.
     messages = {"host validation failed": "host validation failed"}
     for group, plan in check.groups.items():
-        name = public_scenario(group).capitalize()
+        name = _group_label(check, group).capitalize()
         for key, request in plan.requests.items():
             metric = _metric(request)
-            messages[f"{group}: {request.metric} worse on every request"] = f"{name}: {metric} worse on every request"
+            affected = _group_label(check, group, request.metric).capitalize()
+            workload = public_scenario(check.workloads.get(key, group)).capitalize()
+            messages[f"{group}: {request.metric} worse on every request"] = (
+                f"{affected}: {metric} worse on every request"
+            )
             for reason in (
                 "falling acceptance",
                 "still worse on confirmation",
@@ -558,11 +571,11 @@ def _follow_up(s: _Section, check: ReviewedCheck) -> None:
                 "marked loss awaiting confirmation",
                 "invalid comparison",
             ):
-                messages[f"{key}: {reason}"] = f"{name}, {metric}: {reason}"
+                messages[f"{key}: {reason}"] = f"{workload}, {metric}: {reason}"
             for index in range(1, len(plan.history) + 1):
                 suffix = "worse on every request in this block"
                 messages[f"{group}: block {index}: {request.metric} {suffix}"] = (
-                    f"{name}, block {index}: {metric} worse on every request in this block"
+                    f"{affected}, block {index}: {metric} worse on every request in this block"
                 )
         remaining = next(iter(plan.requests.values())).cost.blocks - len(plan.history)
         estimate = "unknown" if plan.seconds is None else f"{plan.seconds} seconds"
@@ -585,7 +598,7 @@ def _follow_up(s: _Section, check: ReviewedCheck) -> None:
             s.questions.append(f"Stopped: {messages.get(item, 'check remaining work and run limits')}.")
     for group, reason in review.repeat.items():
         action = "finish the planned sample" if reason == "finish fixed sample" else "confirm a marked loss"
-        s.questions.append(f"Next: run one more {public_scenario(group)} block to {action}.")
+        s.questions.append(f"Next: run one more {_group_label(check, group)} block to {action}.")
     for item in review.warnings:
         s.notes.append(f"Warning: {messages.get(item, 'check the isolated block loss')}.")
 
@@ -685,7 +698,7 @@ def _reviewed(check: ReviewedCheck, prefix: str, pr_head: str | None) -> tuple[s
     objective = "No gain claimed"
     seen: set[str] = set()
     for group, plan in check.groups.items():
-        name = public_scenario(group).capitalize()
+        name = _group_label(check, group).capitalize()
         count = len(plan.history)
         if not plan.requests:
             raise ValueError("empty request group")

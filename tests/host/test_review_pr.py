@@ -112,6 +112,14 @@ def test_advisory_loss_and_required_investigation_have_different_outcomes():
     assert "Investigation required" in blocked
 
 
+def test_follow_up_uses_the_measured_workload():
+    check = _check(89, 90, 91, group="short", metric="layer", cost=Cost("acceptance", 3, 1))
+    output = render_reviews([replace(check, workloads={_PRIVATE: "mixed"})])
+    assert "Investigation required: Mixed," in output
+    assert "falling acceptance" in output
+    assert "Investigation required: Short" not in output
+
+
 def test_control_and_wrong_direction_duration():
     control = _check(119, 120, 121, cost=Cost("throughput", 3, 0.02, control=True))
     output = render_reviews([control])
