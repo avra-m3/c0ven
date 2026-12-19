@@ -234,6 +234,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="the drafter, a directory or a file; default: the one the model finds beside the model file",
     )
     p.add_argument("--no-draft", action="store_true", help="decode without the draft layer")
+    p.add_argument("--draft-max", type=int, choices=range(1, 8), help="native draft depth; opts Nano into MTP (1-3)")
     p.add_argument(
         "--vision",
         type=Path,
@@ -246,6 +247,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--realtime", action="store_true", help="the mock sleeps for the step times it reports")
     p.add_argument("--log-level", default="WARNING")
     args = p.parse_args(argv)
+    if args.draft_max and args.no_draft:
+        p.error("--draft-max conflicts with --no-draft")
     if args.backend == "native" and args.model is None:
         p.error("the native backend needs --model")
     if args.model is None and args.arch is None:
@@ -549,6 +552,11 @@ def main(argv: list[str] | None = None) -> int:
     draft: Path | None = None
     if native and not args.no_draft and args.model is not None:
         draft = args.draft_dir or model.draft_dir(args.model)
+        if arch == "nemochonk" and args.draft_max:
+            if args.draft_max > 3:
+                print(protocol.Error(None, "Nano supports draft depths 1-3").encode(), flush=True)
+                return 1
+            draft = draft or args.model
     workers: dict[str, int] = {}
     if the_host is not None:
         n, source = the_host.cpu_workers()
@@ -584,6 +592,8 @@ def main(argv: list[str] | None = None) -> int:
     except PlanError as exc:
         print(protocol.Error(None, f"memory plan: {exc}").encode(), flush=True)
         return 1
+    if args.draft_max:
+        config = dataclasses.replace(config, draft_max=args.draft_max)
     if reserve := card_reserve([c.memory for c in used], args.card_memory):
         config = dataclasses.replace(config, reserve_bytes=reserve)
     if vision is not None:

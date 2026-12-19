@@ -44,16 +44,19 @@ def open_config(
 
     Read fresh headers regardless of table_cache. Pass deterministic and the CPU worker count
     (overridden by ENGINE_CPU_WORKERS) to open. Two cards share one placement and split the
-    resident weights. Raise PlanError for invalid files, options or drafts.
+    resident weights. Pass the same checkpoint as draft to load its embedded MTP on two cards.
+    Raise PlanError for invalid files, options or drafts.
     """
-    if model is None or draft is not None or options.ngram_in_ram:
-        raise PlanError("NemoChonk needs a text checkpoint without a draft or n-gram table")
+    if model is None or options.ngram_in_ram:
+        raise PlanError("NemoChonk needs a text checkpoint without an n-gram table")
+    if draft is not None and draft.resolve() != model.resolve():
+        raise PlanError("Nano requires the same checkpoint for target and draft")
     if options.cards not in (1, 2):
         raise PlanError("NemoChonk needs one or two cards")
     if options.context % PAGE_CELLS or options.context > 131_072:
         raise PlanError(f"Nano context must be a multiple of {PAGE_CELLS} up to 131072")
     try:
-        table = read_table(model)
+        table = read_table(model, draft=draft is not None)
         memory = model_memory(table, options.cards)
         tensors = tuple(
             Tensor(t.name, _TYPE[t.dtype], t.shard, t.offset, t.nbytes, t.shape, split_of(t.name), t.layer)
@@ -62,7 +65,8 @@ def open_config(
         )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise PlanError(f"{model}: {exc}") from exc
-    mp = memory_plan(memory, options)
+    chunk = min(options.context, 2368)
+    mp = memory_plan(memory, options, prompt_chunk=chunk)
     config = OpenConfig(
         shard_paths=tuple(map(str, table.shard_paths)),
         tensors=tensors,
@@ -78,7 +82,9 @@ def open_config(
         deterministic=deterministic,
         max_cards=options.cards,
         fixed_placement=True,
-        prompt_chunk=min(options.context, 2368),
+        prompt_chunk=chunk,
+        draft_dir=str(Path(table.shard_paths[0]).parent) if draft is not None else "",
+        private_prefix_tail=draft is not None,
         routing_profile=routing_profile(mp, table),
     )
     return config, mp

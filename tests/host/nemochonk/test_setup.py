@@ -151,6 +151,13 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     assert not config.draft_dir
     assert text.experts_cached > mp.experts_cached
     assert b"mtp_" not in config.routing_profile
+    enabled, planned = open_config(nano, opts, draft=nano)
+    assert planned == memory_plan(memory, opts, prompt_chunk=opts.context)
+    assert enabled.private_prefix_tail and Path(enabled.draft_dir) == nano
+    assert b"mtp_linear.weight " in enabled.routing_profile
+    assert len(enabled.tensors) == len(config.tensors) + len(draft)
+    with pytest.raises(PlanError, match="same checkpoint"):
+        open_config(nano, opts, draft=nano.parent)
 
 
 def _check_config(config: OpenConfig, shards: tuple[Path, ...], inventory: dict[str, _Entry]):
