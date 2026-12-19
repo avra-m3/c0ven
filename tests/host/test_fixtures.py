@@ -45,9 +45,9 @@ def manifest(tmp_path: Path) -> Record:
     return {"schema_version": 1, "cases": [case]}
 
 
-def _run(root: Path, manifest: Record, *args: str) -> subprocess.CompletedProcess[str]:
+def _run(root: Path, manifest: Record | str, *args: str) -> subprocess.CompletedProcess[str]:
     path = root / "manifest.json"
-    path.write_text(json.dumps(manifest))
+    path.write_text(manifest if isinstance(manifest, str) else json.dumps(manifest))
     return subprocess.run(
         [sys.executable, "-m", "tools.fixtures", "verify", "--manifest", path, "--root", root, *args],
         capture_output=True,
@@ -56,7 +56,7 @@ def _run(root: Path, manifest: Record, *args: str) -> subprocess.CompletedProces
     )
 
 
-def _verify(root: Path, manifest: Record, code: int, *args: str) -> Record:
+def _verify(root: Path, manifest: Record | str, code: int, *args: str) -> Record:
     result = _run(root, manifest, "--json", *args)
     assert result.returncode == code, result
     report = json.loads(result.stdout)
@@ -102,6 +102,64 @@ def test_duplicate(tmp_path: Path, manifest: Record):
 def test_schema(tmp_path: Path, manifest: Record):
     manifest["schema_version"] = 2
     assert "unknown schema version" in _verify(tmp_path, manifest, 3)["error"]
+
+
+def test_unknown_fields(tmp_path: Path, manifest: Record):
+    error = _verify(tmp_path, {**manifest, "bundle_revision": 1}, 2)
+    assert "bundle_revision" in error["error"]
+    case = manifest["cases"][0]
+    case["tolerance"] = 0
+    error = _verify(tmp_path, manifest, 2)
+    assert error["case"] == "double"
+    assert "tolerance" in error["error"]
+    del case["tolerance"]
+    case["inputs"][0]["shape"] = [2]
+    error = _verify(tmp_path, manifest, 2)
+    assert error["path"] == "inputs"
+    assert "shape" in error["error"]
+
+
+def test_duplicate_key(tmp_path: Path, manifest: Record):
+    raw = json.dumps(manifest).replace('"seed": null', '"seed": 1, "seed": null')
+    assert "duplicate JSON key: seed" in _verify(tmp_path, raw, 2)["error"]
+
+
+def test_bad_arguments(tmp_path: Path, manifest: Record):
+    assert "--case" in _verify(tmp_path, manifest, 2, "--case")["error"]
+
+
+@pytest.mark.parametrize("name", [" double", "double "])
+def test_padded_id(tmp_path: Path, manifest: Record, name: str):
+    manifest["cases"][0]["id"] = name
+    assert _verify(tmp_path, manifest, 2)["case"] == name
+
+
+@pytest.mark.parametrize("shards", [None, []])
+def test_missing_model(tmp_path: Path, manifest: Record, shards: list[object] | None):
+    manifest["cases"][0]["model_shards"] = shards
+    assert "model_shards" in _verify(tmp_path, manifest, 2)["error"]
+
+
+def test_model_free(tmp_path: Path, manifest: Record):
+    manifest["cases"][0].update(model_family=None, model_shards=[], quantization=None)
+    _verify(tmp_path, manifest, 0)
+
+
+@pytest.mark.parametrize("key", ["licence", "expected_files", "sha256"])
+def test_schema_before_selection_and_hashing(tmp_path: Path, manifest: Record, key: str):
+    # Reading the selected shard first would report a hash mismatch instead of the schema error.
+    (tmp_path / "model/shard").write_bytes(b"\x03")
+    other: Record = {**manifest["cases"][0], "id": "other"}
+    if key == "licence":
+        del other[key]
+    elif key == "expected_files":
+        other[key] = []
+    else:
+        other["inputs"] = [{**other["inputs"][0], "sha256": "invalid"}]
+    manifest["cases"].append(other)
+    error = _verify(tmp_path, manifest, 2, "--case", "double")
+    assert error["case"] == "other"
+    assert key in error["error"]
 
 
 def test_missing_metadata(tmp_path: Path, manifest: Record):

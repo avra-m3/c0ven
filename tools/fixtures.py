@@ -5,8 +5,9 @@ import hashlib
 import json
 import re
 import stat
+import sys
 from pathlib import Path, PureWindowsPath
-from typing import TypeGuard, cast
+from typing import NamedTuple, TypeGuard, cast
 
 type _Record = dict[str, object]
 
@@ -24,6 +25,12 @@ _TEXT = (
 _FILES = ("model_shards", "projector", "tokenizer", "template", "drafter", "inputs", "expected_files")
 
 
+class _File(NamedTuple):
+    path: str
+    size: int
+    digest: str
+
+
 class _Failure(Exception):
     def __init__(self, code: int, message: str, case: str | None = None, path: str | None = None) -> None:
         super().__init__(message)
@@ -36,21 +43,42 @@ def _record(value: object) -> TypeGuard[_Record]:
     return isinstance(value, dict)
 
 
-def _select(manifest: object, requested: list[str]) -> dict[str, _Record]:
+def _unique(pairs: list[tuple[str, object]]) -> _Record:
+    row: _Record = {}
+    for key, value in pairs:
+        if key in row:
+            raise _Failure(2, f"duplicate JSON key: {key}")
+        row[key] = value
+    return row
+
+
+def _keys(row: _Record, fields: tuple[str, ...], name: str | None = None, path: str | None = None) -> None:
+    for key in row:
+        if key not in fields:
+            raise _Failure(2, f"unknown field: {key}", name, path)
+    for key in fields:
+        if key not in row:
+            raise _Failure(2, f"missing {key}", name, path)
+
+
+def _select(manifest: object, requested: list[str]) -> dict[str, list[_File]]:
     if not _record(manifest):
         raise _Failure(2, "expected a manifest object")
     version = manifest.get("schema_version")
     if type(version) is not int or version != 1:
         raise _Failure(3, f"unknown schema version: {version!r}")
+    _keys(manifest, ("schema_version", "cases"))
     if not isinstance(manifest.get("cases"), list):
         raise _Failure(2, "expected a cases array")
-    cases: dict[str, _Record] = {}
+    cases: dict[str, list[_File]] = {}
     for row in cast(list[object], manifest["cases"]):
         if not _record(row) or not isinstance(name := row.get("id"), str) or not name.strip():
             raise _Failure(2, "expected a nonempty case id")
+        if name != name.strip():
+            raise _Failure(2, "case id has surrounding whitespace", name)
         if name in cases:
             raise _Failure(4, "duplicate case id", name)
-        cases[name] = row
+        cases[name] = _case_files(name, row)
     for name in requested:
         if name not in cases:
             raise _Failure(5, "unknown case id", name)
@@ -63,16 +91,47 @@ def _numbers(value: object, minimum: int) -> bool:
     return isinstance(value, list) and all(type(n) is int and n >= minimum for n in cast(list[object], value))
 
 
-def _check_file(root: Path, name: str, entry: object, digests: dict[Path, str]) -> None:
+def _parse_file(name: str, entry: object) -> _File:
     if not _record(entry) or not isinstance(path := entry.get("path"), str) or not path:
         raise _Failure(2, "expected a file with a path", name)
+    _keys(entry, ("path", "size", "sha256", "dimensions"), name, path)
     if PureWindowsPath(path).anchor or "\\" in path or ".." in Path(path).parts or "\0" in path:
         raise _Failure(6, "unsafe path", name, path)
     size, digest = entry.get("size"), entry.get("sha256")
     if type(size) is not int or size < 0 or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
         raise _Failure(2, "invalid size or sha256", name, path)
-    if "dimensions" not in entry or (entry["dimensions"] is not None and not _numbers(entry["dimensions"], 1)):
-        raise _Failure(2, "missing or invalid dimensions", name, path)
+    if entry["dimensions"] is not None and not _numbers(entry["dimensions"], 1):
+        raise _Failure(2, "invalid dimensions", name, path)
+    return _File(path, size, digest)
+
+
+def _case_files(name: str, case: _Record) -> list[_File]:
+    _keys(case, ("id", *_TEXT, "seed", "positions", *_FILES), name)
+    for key in _TEXT:
+        value = case[key]
+        if value is not None and not (isinstance(value, str) and value.strip()):
+            raise _Failure(2, f"invalid {key}", name)
+    if case["seed"] is not None and type(case["seed"]) is not int:
+        raise _Failure(2, "invalid seed", name)
+    if case["positions"] is not None and not _numbers(case["positions"], 0):
+        raise _Failure(2, "invalid positions", name)
+    if not case["expected_files"]:
+        raise _Failure(2, "empty expected_files", name)
+    if case["model_family"] is not None and not case["model_shards"]:
+        raise _Failure(2, "model_family requires nonempty model_shards", name)
+    result: list[_File] = []
+    for role in _FILES:
+        files = case[role]
+        if files is None:
+            continue
+        if not isinstance(files, list):
+            raise _Failure(2, f"invalid {role}", name)
+        result.extend(_parse_file(name, entry) for entry in cast(list[object], files))
+    return result
+
+
+def _check_file(root: Path, name: str, entry: _File, digests: dict[Path, str]) -> None:
+    path, size, digest = entry
 
     try:
         target = (root / path).resolve()
@@ -95,51 +154,33 @@ def _check_file(root: Path, name: str, entry: object, digests: dict[Path, str]) 
         raise _Failure(7, f"cannot read file: {exc.strerror}", name, path) from exc
 
 
-def _verify(root: Path, cases: dict[str, _Record]) -> None:
+def _verify(root: Path, cases: dict[str, list[_File]]) -> None:
     digests: dict[Path, str] = {}
-    for name, case in cases.items():
-        for key in (*_TEXT, "seed", "positions", *_FILES):
-            if key not in case:
-                raise _Failure(2, f"missing {key}", name)
-        for key in _TEXT:
-            value = case[key]
-            if value is not None and not (isinstance(value, str) and value.strip()):
-                raise _Failure(2, f"invalid {key}", name)
-        if case["seed"] is not None and type(case["seed"]) is not int:
-            raise _Failure(2, "invalid seed", name)
-        if case["positions"] is not None and not _numbers(case["positions"], 0):
-            raise _Failure(2, "invalid positions", name)
-        for role in _FILES:
-            files = case[role]
-            if role == "expected_files" and not files:
-                raise _Failure(2, "empty expected_files", name)
-            if files is None:
-                continue
-            if not isinstance(files, list):
-                raise _Failure(2, f"invalid {role}", name)
-            for entry in cast(list[object], files):
-                _check_file(root, name, entry, digests)
+    for name, files in cases.items():
+        for entry in files:
+            _check_file(root, name, entry, digests)
 
 
 def _main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, exit_on_error=False, allow_abbrev=False)
     parser.add_argument("command", choices=["verify"])
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--case", action="append", default=[])
     parser.add_argument("--json", action="store_true")
-    args = parser.parse_args()
     try:
-        cases = _select(json.loads(args.manifest.read_text(encoding="utf-8")), args.case)
+        args = parser.parse_args()
+        manifest = json.loads(args.manifest.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+        cases = _select(manifest, args.case)
         _verify(args.root.resolve(), cases)
     except _Failure as exc:
         failure = exc
-    except (OSError, ValueError) as exc:
+    except (argparse.ArgumentError, OSError, ValueError) as exc:
         failure = _Failure(2, str(exc))
     else:
         print(json.dumps({"code": 0, "cases": list(cases)}) if args.json else "verified: " + ", ".join(cases))
         return 0
-    if args.json:
+    if "--json" in sys.argv[1:]:
         print(json.dumps({"code": failure.code, "case": failure.case, "path": failure.path, "error": str(failure)}))
     else:
         print(": ".join(filter(None, (failure.case, failure.path, str(failure)))))
