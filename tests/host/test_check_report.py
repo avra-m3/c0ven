@@ -43,6 +43,52 @@ def _report(out: Path) -> Record:
     return json.loads((out / "report.json").read_bytes())
 
 
+@pytest.mark.parametrize("complete", [False, True])
+def test_new_decode_rates_in_offline_reports(tmp_path: Path, *, complete: bool):
+    root, out = tmp_path / "check", tmp_path / "report"
+    root.mkdir()
+    # Base legs both average 10. Candidate legs average 20 and 30 only with the second rate present.
+    with (root / "results.jsonl").open("w") as stream:
+        for n, (arm, x, y) in enumerate(
+            [("A", 8, 12), ("B", 15, 25 if complete else None), ("B", 25, 35), ("A", 6, 14)], 1
+        ):
+            base = {"run": n, "arm": arm, "config": "deployed"}
+            for pid, speed in (("x", x), ("y", y)):
+                row = dict(
+                    base,
+                    scenario="four",
+                    mode="at once",
+                    id=pid,
+                    seconds=6,
+                    ttft=1,
+                    decode_tps=speed,
+                    decode_policy="complete",
+                    sha="a" * 16,
+                    tokens=100,
+                    prompt_tokens=50,
+                )
+                print(json.dumps(row), file=stream)
+            print(json.dumps(dict(base, scenario="end", failures=[])), file=stream)
+    main([str(root), "--out", str(out)])
+    (group,) = _report(out)["sources"][0]["populations"]
+    assert group["population"] == "check rounds"
+    for comparison in (group["all_legs"], group["matching"][0]):
+        a, b = comparison["arms"]
+        assert a["decode"]["median"] == 10
+        assert b["legs"][0]["decode_count"] == (2 if complete else 1)
+        assert b["legs"][0]["decode"] == (20 if complete else None)
+        assert b["legs"][1]["decode"] == 30
+        assert b["decode"]["median"] == (25 if complete else None)
+        assert comparison["deltas"]["decode"]["percent"] == (150 if complete else None)
+    for subset in ("requests", "shared"):
+        y = next(r for r in group[subset] if r["id"] == "y")
+        assert y["arms"][1]["decode"]["median"] == (30 if complete else None)
+    private = (out / "summary.md").read_text()
+    public = (out / "pr.md").read_text()
+    assert ("decode 10.000 [10.000, 10.000] → " + ("25.000" if complete else "— (not compared)")) in private
+    assert ("| decode speed (tok/s) | 10.000 | " + ("25.000 | +150.00%" if complete else "— | not compared")) in public
+
+
 def test_replay(tmp_path: Path):
     root, other = tmp_path / "check", tmp_path / "other"
     for index, directory in enumerate((root, other), 1):

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-from tools.check import QUICK, Run
+from tools.check import QUICK, Run, decode_mean
 from tools.check_evidence import Evidence, Record, Row, Source
 
 type Population = Literal["candidate", "historical", "paired", "check rounds", "diagnostic"]
@@ -120,7 +120,7 @@ def _sample(run: int | None, arm: str | None, rows: list[Row], requests: list[Re
 
     durations = [v for r in requests if (v := _number(r.get("seconds"))) is not None]
     ttfts = [v for r in requests if (v := _number(r.get("ttft"))) is not None]
-    speeds = [v for r in requests if (v := _number(r.get("decode_tps")))]
+    decode, count = decode_mean(requests, legacy=not any("decode_policy" in r for r in requests))
     return Sample(
         run,
         arm,
@@ -130,9 +130,9 @@ def _sample(run: int | None, arm: str | None, rows: list[Row], requests: list[Re
         rates,
         max(durations, default=None) if len(durations) == len(requests) else None,
         max(ttfts, default=None),
-        statistics.fmean(speeds) if speeds else None,
+        decode,
         len(ttfts),
-        len(speeds),
+        count,
     )
 
 
@@ -143,12 +143,16 @@ def _range(values: Iterable[float | None]) -> Range:
 
 def _arm(legs: list[Sample]) -> Arm:
     sources = sorted({name for leg in legs for name in leg.rates})
+    decode = _range(leg.decode for leg in legs)
+    # Dropping an incomplete leg would still let the remaining runs determine the comparison.
+    if decode.count != len(legs) and any("decode_policy" in r for leg in legs for r in leg.requests):
+        decode = Range(decode.count, None, None, None)
     return Arm(
         legs,
         sum(leg.failed for leg in legs),
         _range(leg.seconds for leg in legs),
         _range(leg.first_token for leg in legs),
-        _range(leg.decode for leg in legs),
+        decode,
         {name: _range(leg.rates.get(name) for leg in legs) for name in sources},
     )
 
