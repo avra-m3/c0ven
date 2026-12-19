@@ -74,7 +74,7 @@ says otherwise.
 | The BF16 base dump, `kl-base-bf16.bin` (41 MB) | not in Git; [REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-kl-set) says how to make it and gives its sha256 | `FLASH_REF_DIR` |
 | The Qwen4 BF16 base dump, `qwen4-kl-base-bf16.bin` (41 MB) | committed, `reference/` ([REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-qwen4-base)) | absolute path from CMake |
 | llama.cpp's KL base (8.1 GB) | not distributed, and read by no check; [REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md) says how to make it | `FLASH_REF_DIR` |
-| The check's long prompts, `check/long-255k.json` and `check/prompts-2x240k.json` (0.8 and 1.6 MB) | not in Git; `tools/fixtures.py` holds their sha256 | `FLASH_REF_DIR` |
+| The check's long prompts, `check/long-255k.json` and `check/prompts-2x240k.json` (0.8 and 1.6 MB) | not in Git; `tools/fixtures.py` holds their sizes and sha256 | `FLASH_REF_DIR` |
 | Flash-Next encoder rows | `$FLASH_REF_DIR/vision` ([record](measurements/MEASUREMENTS.md#2026-10-17-encoder-reference)) | `FLASH_REF_DIR` |
 | Qwen4 encoder rows | `reference/qwen4/vision` in the checkout | absolute path from CMake |
 | The model | the machine, `/models` in the container ([MODEL_FILES.md](MODEL_FILES.md)) | `FLASH_MODEL_DIR`, default `/models` |
@@ -155,7 +155,7 @@ checkout (A), and stops at the first failure. Both trees are built first. Each r
 `/v1/chat/completions`, greedy, and the A arm runs inside the check, so nothing waits on stored results from main.
 
 ```bash
-python3 tools/check.py --a <main checkout> --model <first shard> --out <dir> [--claim decode|prompt|near-full] [--rounding]
+uv run --locked python tools/check.py --a <main checkout> --model <first shard> --out <dir> [--claim decode|prompt|near-full] [--rounding]
 ```
 
 Before queuing work, run the same command with `--preflight-only`. It needs no GPU. A normal check repeats
@@ -163,9 +163,10 @@ preflight before step 2. `--no-served` omits the server and edge inputs. A claim
 even if `--skip` excludes that edge.
 
 Pass `--fixture-manifest manifest.json --fixture-root bundle --identities identities.json` for a verified bundle.
-Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR`. Each `.emb`
-in the selected encoder directory must be an `expected_files` entry or part of the pinned Qwen4 `img8` set.
-The encoder tries a fixed list of names and uses the ones present.
+Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR`. The encoder
+edge requires the `.grid`, `.u8` and `.emb` files for `img8` on both profiles and `img64`, `img252`, `vid64`
+and `vid252` on Flash-Next. `tools/fixtures.py` pins these files. Any additional `.emb` in the selected
+directory must be an `expected_files` entry. The encoder tries a fixed list of names and uses the ones present.
 
 For Qwen4, pass `--test-profile qwen4` and the Qwen4 first shard to `--model` or `QWEN4_35B_GGUF`.
 Keep `FLASH_MODEL` (or its fallback `CHECK_MODEL`) on Flash-Next for `qgemm_test`. The profile runs the shared
@@ -175,7 +176,9 @@ Qwen4 rows in `matvec_test`, and `--rounding` runs `qwen4_kl_test --ab` against 
 default Flash-Next profile omits the `qwen4_*` CTests from step 2 and step 5.
 
 Repeat `--engine-arg=FLAG` to pass engine flags to both servers, for example `--engine-arg=--no-draft` or
-`--engine-arg=--draft-dir=<dir>`. The CTest directories and the served drafter are independent. DFlash needs
+`--engine-arg=--draft-dir=<dir>`. Preflight reads the GGUF architecture and embedding length for each model.
+It uses the engine's argument parser and drafter search beside the served model. The CTest directories and the
+served drafter are independent. DFlash needs
 `config.json` and `model.safetensors`. Flat MTP needs `mtp-manifest.json` and a file per tensor. Leave out
 `--baselines` to run a fresh A arm and neither read nor write stored runs.
 

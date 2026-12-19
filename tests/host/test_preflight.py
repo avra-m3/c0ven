@@ -7,9 +7,25 @@ import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import gguf
+import numpy as np
 import pytest
 
-from tools import check
+from tools import check, fixtures
+
+
+def _model(path: Path, width: int, *, embedded: bool = False) -> None:
+    writer = gguf.GGUFWriter(path, "qwen4exp")
+    writer.add_embedding_length(width)
+    writer.add_block_count(2)
+    writer.add_tensor("output.weight", np.zeros((4, 4), dtype=np.float32))
+    if embedded:
+        writer.add_nextn_predict_layers(1)
+        writer.add_tensor("blk.1.nextn.eh_proj.weight", np.zeros((4, 8), dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
 
 
 @pytest.fixture
@@ -19,14 +35,20 @@ def assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("CHECK_MODEL", "flash.gguf")
     monkeypatch.setenv("FLASH_REF_DIR", str(tmp_path))
-    (tmp_path / "flash.gguf").write_bytes(b"flash")
+    _model(tmp_path / "flash.gguf", 2560)
+    _model(tmp_path / "qwen.gguf", 2048)
     (tmp_path / "reference").mkdir()
     (tmp_path / "reference/messages.jsonl").write_text('{"id":"example"}')
     (tmp_path / "check").mkdir()
     for scenario, data in (("long", b'{"text":"a"}'), ("long-two", b'[{"text":"b"},{"text":"c"}]')):
         name = check.LONG_FILES[scenario][0]
         (tmp_path / name).write_bytes(data)
-        monkeypatch.setitem(check.LONG_FILES, scenario, (name, hashlib.sha256(data).hexdigest()))
+        monkeypatch.setitem(check.LONG_FILES, scenario, (name, len(data), hashlib.sha256(data).hexdigest()))
+    (tmp_path / "vision").mkdir()
+    # Hand-computed row for the one-dimensional identity projection of 3.
+    data = b"\x03"
+    (tmp_path / "vision/img8.emb").write_bytes(data)
+    monkeypatch.setattr(fixtures, "FLASH_VISION", {"img8.emb": (1, hashlib.sha256(data).hexdigest())})
     return tmp_path
 
 
@@ -40,6 +62,59 @@ def _run(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
 
 def test_preflight_only(assets: Path, monkeypatch: pytest.MonkeyPatch):
     assert _run(monkeypatch, "--preflight-only") == 0
+
+
+def test_long_size(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    path = assets / "check/prompts-2x240k.json"
+    path.write_bytes(b"[]")
+    assert _run(monkeypatch, "--preflight-only") == 1
+    assert f"{path}: wrong size" in capsys.readouterr().out
+
+
+def test_abbreviated_draft(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    args = ("--preflight-only", "--engine-arg=--draft=bad")
+    assert _run(monkeypatch, *args) == 1
+    assert f"--draft-dir: missing or not a directory: {assets}/bad" in capsys.readouterr().out
+    assert _run(monkeypatch, *args, "--engine-arg=--no-draft") == 0
+
+
+def test_automatic_draft(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    (assets / "mtp").mkdir()
+    (assets / "mtp/mtp-manifest.json").write_text("{}")
+    assert _run(monkeypatch, "--preflight-only") == 1
+    assert "mtp-manifest.json: expected a nonempty map" in capsys.readouterr().out
+    _model(assets / "embedded.gguf", 2560, embedded=True)
+    args = ("--preflight-only", "--model", "embedded.gguf")
+    assert _run(monkeypatch, *args) == 1
+    assert "missing embedded MTP tensor" in capsys.readouterr().out
+    (assets / "dflash").mkdir()
+    (assets / "dflash/dflash-manifest.json").write_text("{}")
+    assert _run(monkeypatch, *args) == 1
+    assert "dflash" in capsys.readouterr().out
+    (assets / "dflash/config.json").write_text("{}")
+    (assets / "dflash/model.safetensors").write_bytes(b"weights")
+    assert _run(monkeypatch, *args) == 0
+
+
+def test_wrong_model_family(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    assert _run(monkeypatch, "--preflight-only", "--model", "qwen.gguf") == 1
+    assert "--model: expected flash-next" in capsys.readouterr().out
+    args = ("--preflight-only", "--test-profile", "qwen4", "--model")
+    assert _run(monkeypatch, *args, "flash.gguf") == 1
+    assert "QWEN4_35B_GGUF: expected qwen4" in capsys.readouterr().out
+    shutil.copyfile(assets / "qwen.gguf", assets / "copy.gguf")
+    monkeypatch.setenv("FLASH_MODEL", "copy.gguf")
+    assert _run(monkeypatch, *args, "qwen.gguf") == 1
+    assert "FLASH_MODEL (CHECK_MODEL): expected flash-next" in capsys.readouterr().out
+
+
+def test_missing_vision(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    (assets / "vision/img8.emb").rename(assets / "aside")
+    assert _run(monkeypatch, "--preflight-only") == 1
+    assert "vision/img8.emb: missing file" in capsys.readouterr().out
+    (assets / "vision").rename(assets / "unused")
+    assert _run(monkeypatch, "--preflight-only") == 1
+    assert f"missing encoder reference directory: {assets}/vision" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("missing", [True, False])
@@ -63,7 +138,6 @@ def test_long_failure_precedes_ctest(
 
 
 def test_extra_embedding(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
-    (assets / "vision").mkdir()
     (assets / "vision/img64.emb").write_bytes(b"candidate")
     assert _run(monkeypatch, "--preflight-only") == 1
     assert f"unlisted encoder reference: {assets}/vision/img64.emb" in capsys.readouterr().out
@@ -74,7 +148,6 @@ def test_qwen4_drafters(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: p
     monkeypatch.setenv("QWEN4_35B_GGUF", "qwen.gguf")
     monkeypatch.setenv("QWEN4_DFLASH_DIR", "df")
     monkeypatch.setenv("QWEN4_MTP_DIR", "mtp")
-    (assets / "qwen.gguf").write_bytes(b"qwen")
     (assets / "df").mkdir()
     (assets / "df/config.json").write_text("{}")
     (assets / "df/model.safetensors").write_bytes(b"weights")
@@ -98,4 +171,4 @@ def test_qwen4_drafters(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: p
     assert _run(monkeypatch, *args, "--no-served") == 0
     monkeypatch.setenv("FLASH_MODEL", "qwen.gguf")
     assert _run(monkeypatch, *args) == 1
-    assert "FLASH_MODEL must be Flash-Next" in capsys.readouterr().out
+    assert "FLASH_MODEL (CHECK_MODEL): expected flash-next" in capsys.readouterr().out

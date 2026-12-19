@@ -1,10 +1,10 @@
 """Check a change on the cards: GPU tests, served runs against main in ABBA order, the edge cases, and a verdict.
 
-    python3 tools/check.py --a <main checkout> --model <first shard> --out <dir> [--claim decode|prompt|near-full]
+    uv run --locked python tools/check.py --a <main checkout> --model <first shard> --out <dir>
 
 Run from the change's checkout (B); both checkouts are built (`build/`) and have their `.venv`. The steps, scenarios
 and verdicts are TESTING.md's, section "Checking a change". It stops at the first failure and writes `results.jsonl`
-and `summary.md` to `--out` as it goes. Standard library only, so any Python 3.14 runs it.
+and `summary.md` to `--out` as it goes.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import re
 import signal
 import statistics
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -29,10 +30,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
 
-if __package__:
-    from tools import fixtures
-else:
-    import fixtures
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from engine import process
+from engine.models import qwen_family, select
+from tools import fixtures
 
 type Body = dict[str, Any]
 type Rec = dict[str, Any]
@@ -554,6 +557,20 @@ def _file(label: str, path: Path) -> None:
         raise Stop(f"{label}: missing or not a regular file: {path}")
 
 
+def _model(label: str, path: Path, profile: str) -> None:
+    _file(label, path)
+    try:
+        table = qwen_family.file_table(path, None)
+        arch = table.architecture
+        width = table.field(f"{arch}.embedding_length")
+        family = select.family(arch, width)
+    except (OSError, ValueError, IndexError) as exc:
+        raise Stop(f"{label}: cannot read GGUF {path}: {exc}") from exc
+    expected = ("qwen4", 2048) if profile == "qwen4" else ("qwen4exp", 2560)
+    if (family, width) != expected:
+        raise Stop(f"{label}: expected {profile} at {path}, got {arch} with embedding length {width}")
+
+
 def _drafter(label: str, directory: Path, kind: str | None = None) -> None:
     if not directory.is_dir():
         raise Stop(f"{label}: missing or not a directory: {directory}")
@@ -652,18 +669,17 @@ class Check:
 
     def _test_inputs(self) -> None:
         args = self.args
+        qwen_family.file_table.cache_clear()
         env = os.environ | self.test_env
         flash = env.get("FLASH_MODEL") or env.get("CHECK_MODEL")
         if not flash and self.qwen4:
             raise Stop("set FLASH_MODEL or CHECK_MODEL to the Flash-Next shard for qgemm_test")
         shared = Path(flash or args.model).resolve()
-        _file("FLASH_MODEL (CHECK_MODEL)", shared)
+        _model("FLASH_MODEL (CHECK_MODEL)", shared, "flash-next")
         self.test_env["FLASH_MODEL"] = str(shared)
         self.test_env["FLASH_REF_DIR"] = str(self.ref_dir)
         if self.qwen4:
-            _file("QWEN4_35B_GGUF", args.model)
-            if shared.samefile(args.model):
-                raise Stop(f"FLASH_MODEL must be Flash-Next, not QWEN4_35B_GGUF: {shared}")
+            _model("QWEN4_35B_GGUF", args.model, "qwen4")
             for kind in ("dflash", "mtp"):
                 key = f"QWEN4_{kind.upper()}_DIR"
                 if not env.get(key):
@@ -674,28 +690,35 @@ class Check:
 
     def _served_inputs(self, digests: fixtures.Digests, listed: set[Path]) -> None:
         args = self.args
-        _file("--model", args.model)
-        flags: list[str] = args.engine_arg
-        if "--no-draft" not in flags:
-            parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-            parser.add_argument("--draft-dir", type=Path)
-            draft: Path | None = parser.parse_known_args(flags)[0].draft_dir
+        _model("--model", args.model, args.test_profile)
+        try:
+            engine = process.parse_args(["--model", str(args.model), *args.engine_arg])
+        except SystemExit as exc:
+            raise Stop("invalid engine arguments") from exc
+        if engine.model != args.model:
+            raise Stop(f"engine --model {engine.model} differs from --model {args.model}")
+        if engine.backend == "native" and not engine.no_draft:
+            draft: Path | None = engine.draft_dir or qwen_family.draft_dir(engine.model, engine.table_cache)
             if draft is not None:
-                for tree in {self.a, self.b}:
-                    path = tree / draft
-                    if not (path.is_file() and path.samefile(args.model)):
+                for path in {self.a / draft, self.b / draft}:
+                    if path.is_file():
+                        try:
+                            qwen_family.read_draft_shapes(path, engine.model, engine.table_cache)
+                        except (OSError, ValueError) as exc:
+                            raise Stop(f"--draft-dir: {path}: {exc}") from exc
+                    else:
                         _drafter("--draft-dir", path)
 
         claim = {"prompt": "long", "near-full": "long-two"}.get(args.claim)
-        pins = {p: h for s, (p, h) in LONG_FILES.items() if s == claim or not self.skip.get(s)}
+        pins = {p: (size, h) for s, (p, size, h) in LONG_FILES.items() if s == claim or not self.skip.get(s)}
         vision = self.b / "reference/qwen4/vision" if self.qwen4 else self.ref_dir / "vision"
         fixtures.verify(self.ref_dir, digests, pins=pins)
-        if self.qwen4:
-            listed |= fixtures.verify(vision, digests, pins=fixtures.QWEN4_VISION)
-        if vision.exists():
-            for path in vision.iterdir():
-                if path.name.endswith(".emb") and path not in listed:
-                    raise Stop(f"unlisted encoder reference: {path}")
+        if not vision.is_dir():
+            raise Stop(f"missing encoder reference directory: {vision}")
+        listed |= fixtures.verify(vision, digests, pins=fixtures.QWEN4_VISION if self.qwen4 else fixtures.FLASH_VISION)
+        for path in vision.iterdir():
+            if path.name.endswith(".emb") and path not in listed:
+                raise Stop(f"unlisted encoder reference: {path}")
 
     def fingerprint(self) -> Rec:
         info = {x.split(":")[0]: int(x.split()[1]) for x in Path("/proc/meminfo").read_text().splitlines()}
