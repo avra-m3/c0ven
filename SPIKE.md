@@ -25,6 +25,96 @@ This spike reads the original preview safetensors at revision
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
 
+## Three draft predictions
+
+The offline replay uses the same draft block at each depth. The
+[Mistral model](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/models/mistral/mistral_large5/nvidia/mtp.py#L273-L297)
+returns one tensor after `mtp_norm`. The
+[autoregressive proposer](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py#L330-L438)
+uses it for both the vocabulary projection and the next hidden input.
+The [input update](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/16916ca8d880553d3fa46e40715654c1b6d2f2c3/vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py#L641-L689)
+advances the token, position and sequence length.
+
+On each B60 two BF16 rows alternate as the source and destination of
+feedback. The pair costs 12,288 B per card. Depths two and three apply
+`mtp_norm_h` to the previous normalized draft and `mtp_norm_e` to the
+embedding of the previous greedy ID. The same paged KV and index layer
+extends by one position each time. The eager and FP64 checks rebuild
+keys and values from their own attention inputs. The same-input checks
+use the captured history and recompute the selections.
+
+The two full prompts start with the target greedy ID. A strict prefix
+starts with the next recorded prompt token. All subsequent inputs come
+from the draft. The 14-row case fills the last position. With context 16
+the replay rejects 15, 16 and 17 rows before weight loading. At 2,048
+rows the second prediction makes the first sparse selection.
+
+| Rows | Context | First input | Draft IDs | System swap pages in/out |
+|---:|---:|---:|---|---:|
+| 2 | 8 | 3745 | 1413, 1907, 1044 | 5,648/0 |
+| 14 | 16 | 14603 | 1460, 1327, 7856 | 57,701/0 |
+| 27 | 8,704 | 34 | 1073, 2731, 14852 | 4,332/0 |
+| 2,048 | 8,704 | 1032 | 1051, 1044, 1032 | 2,669/0 |
+| 2,338 | 8,704 | 34 | 1073, 2731, 14852 | 5,545/0 |
+
+`checks-8b2/` holds commands, captures and checksums. For both full
+prompts the plan and all bytes through prediction one match `checks-8b1/`.
+All ten feedback rows match the previous normalized row bit for bit.
+All 44,390 draft expert ranks run on GPU. The short no-draft control
+matches the earlier plan, tokens, logits and greedy IDs byte for byte.
+It records 4,583/0 system swap pages. With `ENGINE_UNLOCKED_ARENA=1`
+and a 5 GiB host floor, all arena pages are locked 1 GiB HugeTLB pages,
+14 per draft run and 13 for the control. Loki shows no Qwen wake,
+copy-engine reset or binding error.
+
+All 15 greedy choices agree with both independent trajectories. Top-64
+overlap ranges from 61 to 64 with eager and 62 to 64 with FP64. Each
+native list matches a full sort of all logits, including values. With
+the same head input all 960 ranks match both references.
+
+| Depth | Same-input direct | FP64 only | Outside both | Independent trajectory outside both |
+|---:|---:|---:|---:|---:|
+| 1 | 197 | 18 | 0 | 2 |
+| 2 | 107 | 2 | 1 | 8 |
+| 3 | 105 | 5 | 0 | 17 |
+
+Counts include the hidden input at each depth, so a normalized output
+outside the limits can recur as the next input. `summary.log` lists
+the failures separately from decision differences. On identical inputs
+all 4,439 expert sets match both references. Maximum absolute weight
+error against eager is 4.77e-7. All 294 sparse rows reproduce the native
+score ranking as sets. Only the original 14 rows differ from eager,
+within one BF16 ULP. FP64 differs by one more cell at depth three
+on the long prompt. With independent history that prompt differs from
+eager by two cells at each later depth, beyond one ULP at depth two.
+
+The same-input failure is the routed up projection at depth two
+with two prompt rows. Its shortcut input is identical. Against FP64,
+device L2 is .00999 and peak/RMS is .31690, versus eager .00725 and
+.13545. The peak exceeds .20317. Channel 2953 reads −17.875 on device,
+−17.25 eager and −17.43714 in FP64. The two expert sums differ.
+Normalizing each sum in FP64 and rounding to BF16 reproduces its latent
+exactly. Projecting each latent in FP64 and rounding also reproduces
+every output, including 2953 (`peak.log`). The projection amplifies
+earlier differences within this mixer. The combined FFN passes.
+At depth three on independent inputs the device selects expert 195
+over 238 by .000755. Both references select 238.
+
+The independent depth-three logits miss the limits for 2 and 2,048
+rows. Device relative L2 and peak/RMS against FP64 are .01754/.08892
+and .00504/.04597 respectively. Eager gives .00648/.04577 and
+.00762/.02936. Both cases pass with identical head inputs.
+
+For each of the ten later steps, rebuilding attention in FP64 from
+captured inputs gives device relative L2 of .00634 to .01346. Omitting
+the immediately preceding row raises it to .04410 to 1.19296
+(`history.log`). For the 27-row prompt at depth three, the device
+attention peak/RMS against the independent FP64 trajectory is 1.22010.
+In FP64, substituting only the current device input changes the peak
+by .34305 RMS. Substituting only earlier rows gives .33654, and both
+together give .67975. The remaining device peak against that last
+reference is .53819. Both input drift and attention arithmetic contribute.
+
 ## First draft prediction
 
 The [offline replay](core/tests/nemochonk_draft.cpp) reads the last target
