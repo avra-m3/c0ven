@@ -87,7 +87,8 @@ void compare(const uint8_t *actual, const uint8_t *expected, uint64_t n, const s
 enum class Layout { replica, rows, columns };
 
 Layout layout(const std::string &name, const Weight &t) {
-  if (name == "tok_embeddings.weight" || name.ends_with(".attention.wo.weight") || name.ends_with(".w2.weight"))
+  if (name == "tok_embeddings.weight" || name == "mtp_linear.weight" ||
+      name.ends_with(".attention.wo.weight") || name.ends_with(".w2.weight"))
     return Layout::columns;
   if (name == "output.weight" || name.ends_with(".w1.weight")) return Layout::rows;
   if (name.find(".attention.") == std::string::npos || name.find(".indexer.") != std::string::npos ||
@@ -100,14 +101,15 @@ Layout layout(const std::string &name, const Weight &t) {
 
 using Queues = std::array<ze::List *, 2>;
 
-uint64_t check_trunk(const Weights &w, const Residency &load, Queues queues, const char *path) {
-  std::ifstream in(path, std::ios::binary);
+uint64_t check_trunk(const Weights &w, const Residency &load, Queues queues, std::ifstream &in, bool draft) {
   in.exceptions(std::ios::failbit | std::ios::badbit);
   std::vector<uint8_t> ref(tile), actual(tile);
   uint64_t total = 0;
-  require(load.trunk.size() == load.trunk1.size() && load.trunk.size() + layers * ids * 2 == w.tensors.size(),
+  require(load.trunk.size() == load.trunk1.size() &&
+              load.trunk.size() + (layers * ids + load.draft_experts.size()) * 2 == w.tensors.size(),
           "incomplete trunk");
   for (const auto &[name, ptr] : load.trunk) {
+    if (name.starts_with("mtp_") != draft) continue;
     const auto &t = w.tensors.at(name);
     const std::array cards{ptr, load.trunk1.at(name)};
     require(t.type != QT_MXFP4 && cards[0] && cards[1] && cards[0] != cards[1], "bad trunk: " + name);
@@ -139,8 +141,52 @@ uint64_t check_trunk(const Weights &w, const Residency &load, Queues queues, con
       pos += n;
     }
   }
-  require(in.peek() == std::char_traits<char>::eof(), "trailing reference bytes");
   return total;
+}
+
+void check_draft(ze::Runtime &rt, const Weights &w, const Manifest &m, const char *path, uint64_t draft) {
+  Residency load(rt, w, m.plan, m.split);
+  require(load.draft_experts.size() == ids && load.experts.size() == layers * ids, "incomplete banks");
+  ze::List q0(rt, 0, ze::List::immediate, true), q1(rt, 1, ze::List::immediate, true);
+  std::ifstream in(path, std::ios::binary);
+  const auto trunk = check_trunk(w, load, {&q0, &q1}, in, true);
+  require(trunk + ids * half == draft, "draft allocation mismatch");
+  std::array<std::vector<uint8_t>, 2> actual;
+  for (auto &buf : actual) buf.resize(half);
+  std::vector<uint8_t> ref(2 * half);
+  for (size_t i = 0; i < ids; ++i) {
+    const auto &e = load.draft_experts[i];
+    require(e.id == i && e.slot == i && e.tier == Tier::gpu && e.data && e.data1, "bad draft slot");
+    q0.copy(actual[0].data(), e.data, half);
+    q1.copy(actual[1].data(), e.data1, half);
+    in.read(reinterpret_cast<char *>(ref.data()), ref.size());
+    q0.synchronize();
+    q1.synchronize();
+    // Reassemble W1 by rows, W2 by columns, independently for codes and scales.
+    uint64_t pos = 0;
+    for (auto rows : {1u, 768u}) {
+      for (auto bytes : {codes, scales}) {
+        const auto width = bytes / rows / 2;
+        for (uint32_t c : {0u, 1u})
+          for (uint32_t r = 0; r < rows; ++r)
+            compare(actual[c].data() + pos + r * width, ref.data() + 2 * pos + (2 * r + c) * width,
+                    width, "draft expert " + std::to_string(i), c, pos + r * width);
+        pos += bytes / 2;
+      }
+    }
+    require(pos == half, "short draft expert");
+  }
+  require(in.peek() == std::char_traits<char>::eof(), "trailing draft reference bytes");
+  uint64_t gpu = 0, host = 0, disk = 0;
+  for (const auto &e : load.experts) {
+    if (e.tier == Tier::gpu) gpu += half;
+    else (e.tier == Tier::host ? host : disk) += 2 * half;
+  }
+  require(gpu == m.gpu && host == m.host && disk == m.disk, "target placement mismatch");
+  for (uint32_t c : {0u, 1u})
+    require(rt.device_bytes(c) == m.trunk + m.gpu + draft, "planner mismatch on GPU " + std::to_string(c));
+  std::cout << "PASS: draft trunk/card=" << trunk << " packed/card=" << ids * half << " experts=" << ids
+            << " device0_B=" << rt.device_bytes(0) << " device1_B=" << rt.device_bytes(1) << std::endl;
 }
 
 void check_experts(const Weights &w, Residency &load, Queues queues, const Manifest &m, Coverage &seen) {
@@ -228,7 +274,9 @@ void verify(ze::Runtime &rt, const Weights &w, const Manifest &m, const char *pa
   for (uint32_t c : {0u, 1u})
     require(rt.device_bytes(c) == allocated + m.gpu, "allocation mismatch on GPU " + std::to_string(c));
   ze::List q0(rt, 0, ze::List::immediate, true), q1(rt, 1, ze::List::immediate, true);
-  const auto trunk = check_trunk(w, load, {&q0, &q1}, path);
+  std::ifstream in(path, std::ios::binary);
+  const auto trunk = check_trunk(w, load, {&q0, &q1}, in, false);
+  require(in.peek() == std::char_traits<char>::eof(), "trailing reference bytes");
   require(trunk == m.trunk, "trunk total mismatch");
   std::cout << "trunk_per_card_B=" << trunk << " device0_B=" << rt.device_bytes(0)
             << " device1_B=" << rt.device_bytes(1) << std::endl;
@@ -239,7 +287,8 @@ void verify(ze::Runtime &rt, const Weights &w, const Manifest &m, const char *pa
 int main(int argc, char **argv) try {
   require(argc >= 3, "nemochonk_split MODEL_DIR MANIFEST [--reference FILE | FILE [COVERAGE_MANIFEST ...]]");
   auto m = read_manifest(argv[2]);
-  const auto w = load_weights(argv[1]);
+  const bool draft = argc == 6 && std::string(argv[3]) == "--draft";
+  const auto w = load_weights(argv[1], draft);
   ze::Runtime rt;
   if (argc >= 4 && std::string(argv[3]) == "--reference") {
     require(argc == 5, "expected capture path");
@@ -247,6 +296,10 @@ int main(int argc, char **argv) try {
     return 0;
   }
   require(rt.ncards() == 2 && rt.cards()[0].pci != rt.cards()[1].pci, "expected two distinct GPUs");
+  if (draft) {
+    check_draft(rt, w, m, argv[4], std::stoull(argv[5]));
+    return 0;
+  }
   Coverage seen;
   const std::string path = argc >= 4 ? argv[3] : std::string(argv[2]) + ".reference";
   verify(rt, w, m, path.c_str(), seen);

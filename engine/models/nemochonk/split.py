@@ -15,6 +15,11 @@ _GLOBAL = {
     "output.weight": SplitKind.ROWS,
     "norm.weight": SplitKind.WHOLE,
     "wide_residual_readout.read_logit": SplitKind.WHOLE,
+    # File order is [embedding | hidden], one input projection per card.
+    "mtp_linear.weight": SplitKind.COLUMNS,
+    "mtp_norm_e.weight": SplitKind.WHOLE,
+    "mtp_norm_h.weight": SplitKind.WHOLE,
+    "mtp_norm.weight": SplitKind.WHOLE,
 }
 _ROWS = {
     "attention.wq.weight",
@@ -59,12 +64,12 @@ def split_of(name: str) -> SplitKind:
     """Split of a loaded text tensor by full file name. Raises KeyError for unknown names."""
     if name in _GLOBAL:
         return _GLOBAL[name]
-    if match := re.fullmatch(r"layers\.(\d+)\.(.+)", name):
+    if match := re.fullmatch(r"(?:mtp_)?layers\.(\d+)\.(.+)", name):
         layer, part = match.groups()
         if expert := re.fullmatch(r"experts\.\d+\.(w[12])\.weight(?:_scale)?", part):
             return SplitKind.EXPERT_ROWS if expert[1] == "w1" else SplitKind.EXPERT_COLUMNS
         if part in ("attention.wk.weight", "attention.wv.weight"):
-            return SplitKind.WHOLE if int(layer) in _SINGLE_KV else SplitKind.ROWS
+            return SplitKind.WHOLE if name.startswith("mtp_") or int(layer) in _SINGLE_KV else SplitKind.ROWS
         if part in _ROWS:
             return SplitKind.ROWS
         if part in _COLUMNS:

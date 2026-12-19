@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS
 from engine.memory_plan import GIB, MemoryPlan, ModelMemory, PlanError, PlanOptions, plan
 from engine.models.nemochonk.split import bytes_per_card
@@ -12,15 +13,19 @@ from engine.models.nemochonk.tensors import TensorTable
 _ALIGN = 4096  # DirectReader::kAlign
 _WORKING = 1_600_663_296  # Estimate: use the existing engine's working set as a proxy.
 # Split decode, up to eight writers: seven extra FP32 logit and attention partial rows per card.
-_STEP_DEVICE = 7 * 4 * (131_072 + 8 * 32 * (256 + 2))
+_STEP_DEVICE = (MAX_STEP_SLOTS - 1) * 4 * (131_072 + 8 * 32 * (256 + 2))
 # One 256 KiB host packet per MoE covers eight inputs, rank outputs, routes and doorbells.
 _PACKET = 256 * 1024
 
 
 def memory_plan(memory: ModelMemory, options: PlanOptions) -> MemoryPlan:
     """Plan Nano's device KV pool and per-slot GDP. Raise PlanError for invalid sizes or a short budget."""
-    options = replace(options, draft=False)
-    if not options.kv_tokens and not options.cached_prefix_pages and options.context % (PAGE_CELLS * memory.cards) == 0:
+    draft = bool(memory.draft_per_card)
+    if draft and not options.draft:
+        raise PlanError("use a text-only Nano table without drafting")
+    options = replace(options, draft=draft)
+    group = PAGE_CELLS * memory.cards
+    if not draft and not options.kv_tokens and not options.cached_prefix_pages and options.context % group == 0:
         return plan(memory, options)
 
     # The shared planner multiplies KV by slots. Charge the physical pool once with the
@@ -28,7 +33,6 @@ def memory_plan(memory: ModelMemory, options: PlanOptions) -> MemoryPlan:
     if options.kv_tokens < 0 or options.cached_prefix_pages < 0:
         raise PlanError("negative Nano KV pool size")
     # Every slot starts on class zero. PagePool requires equal capacity in each class.
-    group = PAGE_CELLS * memory.cards
     if options.kv_tokens:
         if options.kv_tokens < options.context:
             raise PlanError("Nano KV pool is smaller than one context")
@@ -39,6 +43,16 @@ def memory_plan(memory: ModelMemory, options: PlanOptions) -> MemoryPlan:
         pages = (options.slots * per_slot + prefix) * memory.cards
     pool = pages * PAGE_CELLS * (memory.kv_cell_per_card + memory.indexer_cell_per_card)
     working = memory.working_per_card if options.working_per_card is None else options.working_per_card
+    if draft:
+        # Prospective only. One sequential MQA pool, replicated KV and page-striped index.
+        pool += pages * PAGE_CELLS * (2 * 256 * 2 + 128 * 2 // memory.cards)
+        # Budget a GDP commit choice for every verification row, even for a single writer.
+        # The target working estimate already includes eight logit and softmax rows.
+        rows = MAX_STEP_SLOTS
+        hidden = (options.slots + 2 * rows) * 3072 * 2
+        # Estimate extra input/peer partials and index scores. Reuse target mixer and MoE scratch.
+        scratch = rows * (2 * 3072 + options.context) * 4
+        working += rows * memory.state_per_card + hidden + scratch
     mp = plan(
         replace(memory, kv_cell_per_card=0, indexer_cell_per_card=0),
         replace(options, working_per_card=working + pool, kv_tokens=pages * PAGE_CELLS, cached_prefix_pages=0),
@@ -67,7 +81,8 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
     card counts or inconsistent expert layouts. The planner counts only layers with routed experts.
 
     Each card holds the shared pool of KV and index keys. There is no host copy. Each slot has its
-    own GDP state. A checkpoint saves this state and the position. Budget one layer's top-k
+    own GDP state. A checkpoint saves this state and the position. An explicit draft table requires
+    two cards and charges aligned weights including the full draft bank. Budget one layer's top-k
     misses per staging batch. Decode and prompt have separate aligned host buffers; prompt also holds
     each card's packed share. The host arena and cache count payload bytes without read padding.
     """
@@ -90,17 +105,30 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
     v = g["n_v_heads"] * g["v_head_dim"]
     channels = q + g["num_householder"] * (q + v)
     state = pattern.count("M") * (4 * v * g["qk_head_dim"] + 2 * channels * (g["conv_kernel_size"] - 1))
+    draft = any(t.loaded and t.name.startswith("mtp_") for t in table.tensors)
+    if draft and cards != 2:
+        raise ValueError("Nano MTP needs two cards")
+    # Preserve text-only capacity, including its conservative full GDP and index reserves.
+    weights = draft_bytes = 0
+    for t in table.tensors:
+        size = bytes_per_card(t, cards)
+        if draft:
+            size = -(-size // 256) * 256  # Residency::padded
+        if t.name.startswith("mtp_"):
+            draft_bytes += size
+        else:
+            weights += size
     return ModelMemory(
         cards=cards,
-        weights_per_card=sum(bytes_per_card(t, cards) for t in table.tensors),
-        draft_per_card=0,
+        weights_per_card=weights,
+        draft_per_card=draft_bytes,
         working_per_card=CORE_RESERVE + _WORKING + (_STEP_DEVICE if cards == 2 else 0),
         layers=len(layers),
         experts=len(layers) * p["moe"]["num_experts"],
         expert_bytes=expert_bytes,
         kv_cell_per_card=kv,
-        indexer_cell_per_card=indexer,
-        state_per_card=state,
+        indexer_cell_per_card=indexer // cards if draft else indexer,
+        state_per_card=state // cards if draft else state,
         draft_kv_per_card=0,
         resident_cells=context,
         kv_cell_host=0,

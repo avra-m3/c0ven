@@ -14,7 +14,7 @@ import pytest
 
 from engine.api.interface import PAGE_CELLS, OpenConfig, SplitKind
 from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
-from engine.models.nemochonk.memory import model_memory
+from engine.models.nemochonk.memory import memory_plan, model_memory
 from engine.models.nemochonk.setup import MAX_SERVE_CARDS, open_config
 from engine.models.nemochonk.split import card_slice
 from engine.models.nemochonk.tensors import read_table
@@ -105,6 +105,51 @@ def test_file_table(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _
 def test_architecture(nano: Path, shards: tuple[Path, ...]):
     for path in (nano, nano / _INDEX, *shards):
         assert architecture(path) == "nemochonk", path
+
+
+def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
+    table = read_table(nano, draft=True)
+    draft = [t for t in table.tensors if t.name.startswith("mtp_")]
+    assert len(draft) == 2081
+    assert sum(t.nbytes for t in draft) == 1_878_470_656
+    for t in draft:
+        e = inventory[t.name]
+        assert (t.dtype, t.shape, t.shard, t.offset, t.nbytes, t.role) == e[:6]
+        assert t.loaded == (not t.name.endswith(".qscale_weight"))
+        if t.name == "mtp_linear.weight":
+            a, b = (card_slice(t, i, 2) for i in range(2))
+            assert (a.rows, a.row_bytes, a.stride, b.offset - a.offset) == (3072, 6144, 12288, 6144)
+    with pytest.raises(ValueError, match="two cards"):
+        model_memory(table, 1)
+    memory = model_memory(table, 2)
+    assert memory.draft_per_card == 944_582_656
+    assert memory.weights_per_card == 5_203_248_384
+    assert memory.prompt_staging_per_card == 10 * 3_342_336 // 2
+    assert memory.checkpoint_bytes == 28_409_856 + 4
+    for slots, tokens, pages in ((1, 0, 514), (3, 2053, 514), (3, 0, 1542)):
+        opts = PlanOptions(slots=slots, kv_tokens=tokens, cards=2, context=2052, usable_vram=24 * GIB)
+        mp = memory_plan(memory, opts)
+        assert mp.pages == pages
+        assert mp.reserve_per_card == slots * 14_204_928 + pages * PAGE_CELLS * 9 * (1024 + 128)
+        assert mp.working_per_card >= memory.working_per_card + 8 * 14_204_928
+        assert mp.experts_total == 28 * 512
+        assert mp.experts_cached == mp.free_per_card // (memory.expert_bytes // 2)
+        assert mp.free_per_card == (
+            24 * GIB
+            - memory.weights_per_card
+            - memory.draft_per_card
+            - mp.reserve_per_card
+            - mp.working_per_card
+            - memory.prompt_staging_per_card
+        )
+    with pytest.raises(PlanError, match="text-only"):
+        memory_plan(memory, replace(opts, draft=False))
+    config, text = open_config(nano, opts)
+    assert not text.options.draft
+    assert not text.draft_per_card
+    assert not config.draft_dir
+    assert text.experts_cached > mp.experts_cached
+    assert b"mtp_" not in config.routing_profile
 
 
 def _check_config(config: OpenConfig, shards: tuple[Path, ...], inventory: dict[str, _Entry]):
