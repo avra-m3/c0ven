@@ -188,6 +188,8 @@ struct Moe::Impl {
     uint32_t layer = UINT32_MAX, n = 0;
     uint32_t gpu_asg = 0, host_asg = 0, staged_host = 0;
     std::vector<Experts::Job> hits, staged;
+    std::vector<const ResidentExpert *> to_copy;
+    std::future<void> copy_done;
     Clock::time_point copy_start{};
     bool active = false;
   };
@@ -256,6 +258,7 @@ struct Moe::Impl {
   }
 
   void prefetch_stage(uint32_t layer, uint32_t n) {
+    if (prefetched.copy_done.valid()) prefetched.copy_done.get();
     prefetched.active = false;
     if (!pair || !n || n > cap || !full_stage_slots) return;
     auto entries = std::span(weights.experts);
@@ -264,10 +267,10 @@ struct Moe::Impl {
     entries = entries.first(N);
     prefetched.hits.clear();
     prefetched.staged.clear();
+    prefetched.to_copy.clear();
     prefetched.gpu_asg = prefetched.host_asg = prefetched.staged_host = 0;
     std::array<uint32_t, N> host_pos;
     host_pos.fill(UINT32_MAX);
-    std::vector<const ResidentExpert *> to_copy;
     for (uint32_t j = 0; j < n * K; ++j) {
       const auto id = uint32_t(ids[j]);
       if (id >= N) throw std::runtime_error("router ID out of range");
@@ -279,9 +282,9 @@ struct Moe::Impl {
       } else {
         auto &pos = host_pos[id];
         if (pos == UINT32_MAX) {
-          if (to_copy.size() >= full_stage_slots) return;
-          pos = uint32_t(to_copy.size());
-          to_copy.push_back(&e);
+          if (prefetched.to_copy.size() >= full_stage_slots) return;
+          pos = uint32_t(prefetched.to_copy.size());
+          prefetched.to_copy.push_back(&e);
         }
         prefetched.staged.push_back({j / K, id, pos, j % K});
         ++prefetched.host_asg;
@@ -289,17 +292,22 @@ struct Moe::Impl {
     }
     prefetched.layer = layer;
     prefetched.n = n;
-    prefetched.staged_host = uint32_t(to_copy.size());
+    prefetched.staged_host = uint32_t(prefetched.to_copy.size());
     prefetched.copy_start = Clock::now();
-    if (!to_copy.empty()) {
+    if (!prefetched.to_copy.empty()) {
       auto &s0 = first.staging(full_stage_slots);
       auto &s1 = second->staging(full_stage_slots);
-      const auto bytes = Experts::slot_bytes / 2;
-      for (size_t pos = 0; pos < to_copy.size(); ++pos) {
-        const auto *e = to_copy[pos];
-        s0.copy.copy(s0.weights + pos * bytes, e->data, bytes);
-        s1.copy.copy(s1.weights + pos * bytes, e->data + bytes, bytes);
-      }
+      prefetched.copy_done = std::async(std::launch::async, [this, &s0, &s1] {
+        const auto bytes = Experts::slot_bytes / 2;
+        pool.run(2, [&](uint64_t c) {
+          auto &s = c ? s1 : s0;
+          for (size_t pos = 0; pos < prefetched.to_copy.size(); ++pos) {
+            const auto *e = prefetched.to_copy[pos];
+            s.copy.copy(s.weights + pos * bytes, e->data + c * bytes, bytes);
+          }
+          s.copy.synchronize();
+        });
+      });
     }
     prefetched.active = true;
   }
@@ -320,11 +328,8 @@ struct Moe::Impl {
     t.host = prefetched.host_asg;
     t.staged_host = prefetched.staged_host;
     t.copy_bytes = t.staged_host * Experts::slot_bytes;
-    if (prefetched.staged_host) {
-      auto &s0 = first.staging(full_stage_slots);
-      auto &s1 = second->staging(full_stage_slots);
-      auto transfer = [&](uint32_t c) -> ze::List & { return c ? s1.copy : s0.copy; };
-      ze::wait_step(2, transfer);
+    if (prefetched.copy_done.valid()) {
+      prefetched.copy_done.get();
       t.copy_ms = ms(Clock::now() - prefetched.copy_start);
       t.overlap_ms = t.copy_ms;
     }
