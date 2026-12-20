@@ -42,6 +42,7 @@ _SOURCES = {
     "tools.verify_budget": "tools/verify_budget.py",
     "tools.verify_files": "tools/verify_files.py",
     "tools.verify_hardware": "tools/verify_hardware.py",
+    "tools.verify_history": "tools/verify_history.py",
     "tools.verify_probe": "tools/verify_probe.py",
     "tools.verify_metrics": "tools/verify_metrics.py",
     "tools.verify_report": "tools/verify_report.py",
@@ -98,7 +99,7 @@ if not __package__:
 # Local imports must follow the standalone runner checks.
 # ruff: noqa: E402
 from engine.gguf_files import shard_paths
-from tools import check, verify_budget, verify_hardware, verify_probe, verify_report, verify_resume
+from tools import check, verify_budget, verify_hardware, verify_history, verify_probe, verify_report, verify_resume
 from tools.check_devices import Device, device_evidence
 from tools.verify_budget import Budget, Case, Setup
 from tools.verify_files import digest, encode, files, files_digest, parse, publish, raw, require
@@ -267,9 +268,20 @@ def _streams(name: str, messages: dict[str, check.Rec], ref_dir: Path) -> tuple[
     return tuple(_stream(pid, mode, body) for mode, pid, body in check.scenario_requests(name, messages, ref_dir))
 
 
+def _cache(inputs: check.Rec) -> tuple[str | None, dict[str, str]]:
+    seed = inputs.get("seed")
+    seed_files = cast(dict[str, str], inputs.get("seed_files") or {})
+    # The reservation can supply the cache even when the offline planner ran elsewhere.
+    if seed is None and (inherited := os.environ.get("ENGINE_CACHE_DIR") or os.environ.get("ENGINE_MTP_CACHE_DIR")):
+        seed = str(Path(inherited).resolve())
+        seed_files = files(Path(seed), inherited=True)
+    require(seed is None or bool(seed_files), "empty verification cache")
+    return seed, seed_files
+
+
 @dataclass(frozen=True)
 class Plan:
-    """Offline inputs, ordered device request, served contracts and uncalibrated budget in seconds.
+    """Offline inputs, ordered device request, served contracts, budget in seconds and optional local calibration.
     The cases are the budget blocks' cases in order. Keep all fields private.
     """
 
@@ -278,6 +290,7 @@ class Plan:
     served: Served
     budget: Budget
     contracts: tuple[Served, ...] = ()
+    calibration: verify_history.Calibration | None = None
 
     @property
     def inputs(self) -> check.Rec:
@@ -308,6 +321,9 @@ class Plan:
         )
         if len(self.all_served) > 1:
             row["contracts"] = [asdict(contract) for contract in self.all_served]
+        if self.calibration:
+            row["history_comparison"] = self.calibration.comparison.plan_id
+            row["setup_s"] = self.calibration.setup
         return encode(row)
 
     @property
@@ -391,13 +407,7 @@ class Plan:
         inputs = self.inputs
         served = self.all_served
         require(len(served) == len(profiles), "missing served contract")
-        seed = inputs.get("seed")
-        seed_files = cast(dict[str, str], inputs.get("seed_files") or {})
-        # The reservation can supply the cache even when the offline planner ran elsewhere.
-        if seed is None and (inherited := os.environ.get("ENGINE_CACHE_DIR") or os.environ.get("ENGINE_MTP_CACHE_DIR")):
-            seed = str(Path(inherited).resolve())
-            seed_files = files(Path(seed), inherited=True)
-        require(seed is None or bool(seed_files), "empty verification cache")
+        seed, seed_files = _cache(inputs)
         comparison = Comparison(
             run_id=run_id,
             base=inputs["base"],
@@ -473,6 +483,35 @@ _OBJECTIVES = {
 }
 
 
+def _calibration(
+    inputs: check.Rec, selection: Selection, cases: tuple[Case, ...], contracts: tuple[Served, ...]
+) -> verify_history.Calibration | None:
+    if not inputs.get("history"):
+        return None
+    root = Path(inputs["history"])
+    saved = parse(raw(root / "offline.json"))
+    keys = ("base", "head", "runner", "dependencies", "profile", "model", "shards", "messages", "long", "engine_arg")
+    if encode(saved["selection"]) != encode(asdict(selection)):
+        return None
+    if any(saved["inputs"].get(key) != inputs.get(key) for key in keys):
+        return None
+    source = verify_history.read(root)
+    if source is None:
+        return None
+    old = source.comparison
+    if (
+        old.profile.host != verify_probe.host_identity()
+        or old.profile.build != "release"
+        or old.build_a != _build_digest(Path(inputs["a"]))
+        or old.build_b != _build_digest(Path(inputs["b"]))
+        or old.toolchain != _toolchain_digest()
+        or old.image != _image_digest()
+        or dict(old.seed_files) != _cache(inputs)[1]
+    ):
+        return None
+    return source.matching(cases, contracts)
+
+
 def _assemble(inputs: check.Rec) -> Plan:
     for key in ("base", "head", "runner"):
         require(bool(re.fullmatch("[0-9a-f]{40}", inputs[key])), "invalid commit identity")
@@ -516,7 +555,6 @@ def _assemble(inputs: check.Rec) -> Plan:
     selection = select(inputs["devices"], inputs["mask"], inputs["description"])
     target, cap = inputs["target"], inputs["cap"]
     require(type(target) is float and (cap is None or type(cap) is float), "invalid budget")
-    budget = verify_budget.plan(cases, None, None, target=target, cap=cap)
     reference = (_ROOT / "reference/messages.jsonl").read_bytes()
     require(digest(reference) == inputs["messages"], "reference messages changed")
     messages: dict[str, check.Rec] = {(row := json.loads(line))["id"]: row for line in reference.splitlines() if line}
@@ -529,14 +567,31 @@ def _assemble(inputs: check.Rec) -> Plan:
     warm = _stream("warm-up", "alone", check.warmup_body())
     contracts = tuple(
         Served(
-            command(inputs["a"], block.cases[0].setup.config),
-            command(inputs["b"], block.cases[0].setup.config),
+            command(inputs["a"], group[0].setup.config),
+            command(inputs["b"], group[0].setup.config),
             warm,
-            tuple(_streams(case.workload, messages, ref_dir) for case in block.cases),
+            tuple(_streams(case.workload, messages, ref_dir) for case in group),
         )
-        for block in budget.blocks
+        for group in verify_budget.groups(cases)
     )
-    return Plan(encode(inputs), selection, contracts[0], budget, contracts)
+    calibration = _calibration(inputs, selection, cases, contracts)
+    history = calibration.history if calibration else None
+    # Older prebuilt runs include both build checks in the admission time without a per-arm split.
+    built: frozenset[verify_budget.Arm] = frozenset(("A", "B")) if history and not history.builds else frozenset()
+    budget = verify_budget.plan(
+        cases,
+        history.profile if history else None,
+        history,
+        target=target,
+        cap=cap,
+        elapsed=calibration.setup if calibration else 0,
+        built=built,
+    )
+    if cap is not None and budget.blocks[0].deferred:
+        if budget.blocks[0].seconds is None:
+            raise ValueError("unknown cost under hard cap: supply matching --history or calibrate without --cap")
+        raise ValueError("first block exceeds --cap including setup; increase the limit or choose a smaller suite")
+    return Plan(encode(inputs), selection, contracts[0], budget, contracts, calibration)
 
 
 def load(path: Path, expected_id: str) -> Plan:
@@ -612,6 +667,7 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
             engine_arg=list(args.engine_arg),
             seed=str(seed) if seed else None,
             seed_files=seed_files,
+            history=str(args.history.resolve()) if args.history else None,
         )
     )
 
@@ -981,6 +1037,16 @@ def _standalone_reservation(
     with _locked(root / ".lock"), _standalone_guard(root, floor_gib, swap_limit) as tracker:
         eligible = offline.admit_reserved(tracker.guard)
         target = eligible.target
+        transport = "staged" if all(card.host_flag_polling for card in target.cards) else "peer"
+        build = "release"
+        calibration = offline.calibration
+        if calibration:
+            require(
+                calibration.target == encode(asdict(target))
+                and calibration.draft == eligible.draft_digest
+                and calibration.history.profile == offline.profile(0, target, target.inventory, transport, build),
+                "live hardware or draft differs from timing history",
+            )
         previous_mask = os.environ.get("ZE_AFFINITY_MASK")
         if target.mask is not None:
             os.environ["ZE_AFFINITY_MASK"] = target.mask
@@ -1002,8 +1068,13 @@ def _standalone_reservation(
             runner.build_seconds = {"A": (middle - started) / 1e9, "B": (finished - middle) / 1e9}
             toolchain = _toolchain_digest()
             image = _image_digest()
-            transport = "staged" if all(card.host_flag_polling for card in target.cards) else "peer"
-            build = "release"
+            if calibration:
+                old = calibration.comparison
+                require(
+                    (build_a, build_b, toolchain, image) == (old.build_a, old.build_b, old.toolchain, old.image)
+                    and _cache(inputs)[1] == dict(old.seed_files),
+                    "build or cache differs from timing history",
+                )
             data = offline.make_policy(eligible, transport=transport, build=build)
             reconcile: Callable[[Attempt], tuple[Literal["interrupted", "candidate", "guard"], str]] | None = None
             if reconcile_reason is not None:
@@ -1028,6 +1099,7 @@ def _standalone_reservation(
                 floor_gib=floor_gib,
                 swap_limit=swap_limit,
                 boundary=tracker.boundary,
+                history=calibration.history if calibration else None,
                 reconcile=reconcile,
                 finish=lambda plan: run_required_edges(root, runner, plan),
             )
@@ -1094,6 +1166,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--skip", action="append", default=[], metavar="SCENARIO=REASON", help="leave out a scenario")
     p.add_argument("--engine-arg", action="append", default=[], help="engine flag for both arms; use --engine-arg=FLAG")
     p.add_argument("--seed", type=Path, help="initial cache directory (defaults to the server cache at admission)")
+    p.add_argument("--history", type=Path, help="private completed run directory for matching local time estimates")
     p.add_argument(
         "--target", type=float, default=None, help="soft target in seconds (screen 240, standard 900, extended 1800)"
     )
@@ -1161,7 +1234,10 @@ def main(argv: list[str] | None = None) -> None:
     )
     print(f"Suite {inputs['suite']}; claim {inputs.get('claim') or 'none'}; rounding {bool(inputs.get('rounding'))}")
     print(f"Target {inputs['target']:g} s; cap {inputs['cap'] if inputs['cap'] is not None else 'none'} (seconds)")
-    print("Assumptions: no verified timing profile; unknown costs stay visible until measured on this profile.")
+    if plan.calibration:
+        print(f"Local history: {inputs['history']}; setup {plan.calibration.setup:g} s; recheck hardware on admission.")
+    else:
+        print("Assumptions: no verified timing profile; unknown costs stay visible until measured on this profile.")
     if inputs.get("skips"):
         for name, reason in sorted(inputs["skips"].items()):
             print(f"Skipped {name}: {reason}")

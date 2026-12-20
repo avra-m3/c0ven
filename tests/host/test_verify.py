@@ -71,7 +71,7 @@ def test_offline_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap
     saved.write_text('{"affinity_mask":"2,4","devices":[{"ordinal":0},{"ordinal":1}]}')
     out = tmp_path / "run"
     args = ["plan", "--a", str(tmp_path), "--model", str(model), "--out", str(out)]
-    args += ["--runner", ".", "--devices", "1,0", "--description", str(saved), "--cap", "60"]
+    args += ["--runner", ".", "--devices", "1,0", "--description", str(saved)]
     commits = ["b" * 40, "a" * 40, "b" * 40, "b" * 40]
     with patch("tools.verify._commit", side_effect=commits), patch("subprocess.Popen") as launch:
         verify.main(args)
@@ -81,7 +81,7 @@ def test_offline_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap
     output = capsys.readouterr().out
     assert f"{path} SHA-256 {digest(data)}" in output
     assert not (out / "plan.json").exists()
-    assert "unknown cost under hard cap" in output
+    assert "estimate unknown" in output
     assert path.stat().st_mode & 0o077 == out.stat().st_mode & 0o077 == 0
     saved.write_text("{}")
     with patch("tools.verify._commit", return_value="b" * 40), patch("subprocess.Popen") as launch:
@@ -92,7 +92,7 @@ def test_offline_round_trip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cap
     assert plan.inputs["shards"] == [digest(b"first"), digest(b"second")]
     assert plan.inputs["argv"] == args
     assert plan.budget.blocks[0].seconds is None
-    assert tuple(case.workload for case in plan.budget.uncovered) == check.QUICK
+    assert not plan.budget.uncovered
     assert [len(group) for group in plan.served.requests] == [1, 4, 4]
     messages = {row["id"]: row for row in map(json.loads, Path("reference/messages.jsonl").read_text().splitlines())}
     first = check.reference_body(messages, "gpqa-1", "short", check.SHORT_TOKENS)

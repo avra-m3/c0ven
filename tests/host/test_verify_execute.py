@@ -32,11 +32,12 @@ def _plan(
     monkeypatch: pytest.MonkeyPatch,
     *extra: str,
     seed: Path | None = None,
+    directory: str = "run",
 ) -> tuple[verify.Plan, Path, str]:
     monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
     model = tmp_path / "model.gguf"
     model.write_bytes(b"synthetic")
-    root = tmp_path / "run"
+    root = tmp_path / directory
     args = ["plan", "--a", str(tmp_path), "--runner", ".", "--model", str(model), "--out", str(root), *extra]
     if seed is not None:
         args += ["--seed", str(seed)]
@@ -216,6 +217,13 @@ def _execute(
             return _Reply(503)
         return _Reply()
 
+    clock = itertools.count(1, 1000)
+    slept = 0
+
+    def sleep(seconds: float):
+        nonlocal slept
+        slept += round(seconds * 1e9)
+
     with (
         patch.object(verify, "_commit", return_value=REVISION),
         patch.object(check, "git", return_value=REVISION),
@@ -224,8 +232,8 @@ def _execute(
         patch.object(check, "stop_tree"),
         patch.object(check, "meminfo_gib", return_value=64 if standalone else 20),
         patch.object(check, "swapped_out", return_value=0),
-        patch.object(check.time, "sleep"),
-        patch.object(check.time, "monotonic_ns", side_effect=itertools.count(1, 1000)),
+        patch.object(check.time, "sleep", side_effect=sleep if standalone else None),
+        patch.object(check.time, "monotonic_ns", side_effect=lambda: next(clock) + slept),
         patch.object(check.Client, "get", side_effect=metrics),
         patch.object(check, "_snapshot", side_effect=snapshot),
         patch.object(check.http.client, "HTTPConnection") as http,
@@ -480,16 +488,54 @@ def test_missing_guard_and_changed_identity_stop_before_launch(tmp_path: Path, m
         _execute(root, offline_id, plan, history=_history(plan))
 
 
-def test_cap_stops_before_a_block_that_cannot_fit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    plan, root, offline_id = _plan(tmp_path, monkeypatch, "--claim", "prompt", "--cap", "100")
-    history = _history(plan, cost=1.0)
-    # Quick block costs four legs of 4 s; the long block's 4 legs are estimated 100 s each, over the cap.
-    names = ("long",)
-    long_setup = verify_budget.groups(_cases(plan))[1][0].setup
-    for arm in ("A", "B"):
-        history.legs[long_setup, names, arm] = verify_budget.Leg(20, 20, 20, 40)
+@pytest.fixture
+def calibrated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    b = tmp_path / "candidate"
+    _build(tmp_path)
+    _build(b)
+    (b / "reference").symlink_to(Path.cwd() / "reference")
+    args = ("--b", str(b))
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--claim", "prompt", directory="calibration")
+    arm = _arm(plan)
+    with patch.object(setup, "table_of", return_value=TABLE), patch.object(setup, "draft_dir", return_value=None):
+        eligible = plan.admit(HOST, arm, arm)
+    with (
+        patch.object(verify.Plan, "admit_reserved", return_value=eligible) as probe,
+        patch.object(verify, "_available_gib", return_value=64),
+        patch.object(verify, "_swap_pages", return_value=0),
+        patch.object(verify, "_tool_version", return_value="test"),
+        patch("tools.verify_probe.host_identity", return_value=HOST.host),
+        patch.object(check.Check, "preflight"),
+        patch.object(check.Check, "step2") as gpu,
+        patch.object(check.Check, "ctest"),
+    ):
+        with monkeypatch.context() as work:
+            work.chdir(b)
+            state = _execute(root, offline_id, plan, history=None, standalone=True)
+        assert state.completed
+        gpu.reset_mock()
+        yield (*args, "--history", str(root)), probe, gpu, eligible
+
+
+def test_cap_stops_before_a_block_that_cannot_fit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, probe, gpu, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--claim", "prompt", "--cap", "60")
+    quick, long = plan.budget.blocks
+    assert quick.seconds is not None
+    assert 40 < quick.seconds < 41
+    assert quick.builds == (("A", 1e-6), ("B", 1e-6))
+    assert not long.builds
+    saved = parse(raw(tmp_path / "calibration/block-1-attempt-1/receipt.json"))
+    assert quick.cumulative == pytest.approx(saved["end"]["elapsed"], abs=1e-10)
+    assert quick.deferred is None
+    assert long.seconds is not None
+    assert long.seconds > 40
+    assert long.deferred == "hard cap"
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
     launches: list[dict[str, Any]] = []
-    state = _execute(root, offline_id, plan, history=history, launches=launches)
+    state = _execute(root, offline_id, plan, history=None, standalone=True, launches=launches)
+    gpu.assert_called_once()
     assert len(launches) == 4
     assert state.completed == frozenset({tuple(verify_budget.groups(_cases(plan))[0])})
     assert [case.workload for case in state.deferred] == ["long"]
@@ -499,12 +545,56 @@ def test_cap_stops_before_a_block_that_cannot_fit(tmp_path: Path, monkeypatch: p
     assert report["coverage"]["blocks"][1]["status"] == "not run"
 
 
-def test_unknown_cost_under_cap_defers_without_launching(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    plan, root, offline_id = _plan(tmp_path, monkeypatch, "--cap", "100")
-    state = _execute(root, offline_id, plan, history=None)
-    assert state.completed == frozenset()
-    assert [case.workload for case in state.deferred] == ["short", "four", "mixed"]
-    assert not (root / "block-1-attempt-1").exists()
+def test_unknown_cost_under_cap_refuses_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    with pytest.raises(SystemExit):
+        _plan(tmp_path, monkeypatch, "--cap", "100")
+    assert "unknown cost under hard cap" in capsys.readouterr().err
+    assert not (tmp_path / "run").exists()
+
+
+def test_saved_cost_over_cap_refuses_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, capsys: pytest.CaptureFixture[str]
+):
+    args, _, gpu, _ = calibrated
+    with pytest.raises(SystemExit):
+        _plan(tmp_path, monkeypatch, *args, "--cap", "39")
+    assert "first block exceeds" in capsys.readouterr().err
+    gpu.assert_not_called()
+    assert not (tmp_path / "run").exists()
+
+
+def test_history_rejects_changed_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, capsys: pytest.CaptureFixture[str]
+):
+    args, _, _, _ = calibrated
+    events = tmp_path / "calibration/block-1-attempt-1/events.jsonl"
+    events.write_bytes(events.read_bytes().replace(b'"kind":"request"', b'"kind":"other"', 1))
+    with pytest.raises(SystemExit):
+        _plan(tmp_path, monkeypatch, *args)
+    assert "invalid verification history" in capsys.readouterr().err
+
+
+def test_history_matches_host_build_and_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, probe, gpu, eligible = calibrated
+    with patch("tools.verify_probe.host_identity", return_value="other"):
+        other, _, _ = _plan(tmp_path, monkeypatch, *args, directory="foreign")
+        assert other.budget.blocks[0].seconds is None
+    changed, _, _ = _plan(tmp_path, monkeypatch, *args, "--engine-arg=--deterministic", directory="changed")
+    assert changed.budget.blocks[0].seconds is None
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--cap", "100")
+    assert plan.budget.blocks[0].seconds is not None
+    inventory = replace(HOST, driver="different")
+    probe.return_value = replace(eligible, plan_id=plan.plan_id, target=replace(eligible.target, inventory=inventory))
+    with monkeypatch.context() as work:
+        work.chdir(plan.inputs["b"])
+        with pytest.raises(ValueError, match="history"):
+            _execute(root, offline_id, plan, history=None, standalone=True)
+    gpu.assert_not_called()
+    (tmp_path / "build/core/libengine-v3.so").write_bytes(b"changed")
+    rebuilt, _, _ = _plan(tmp_path, monkeypatch, *args, directory="rebuilt")
+    assert rebuilt.budget.blocks[0].seconds is None
 
 
 def test_report_is_deterministic_and_detects_tampering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

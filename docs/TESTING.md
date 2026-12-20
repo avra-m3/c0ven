@@ -336,7 +336,19 @@ The planner prints each block's estimate, cumulative time, mandatory or optional
 work. Without a verified timing profile every estimate is unknown, and unknown costs stay visible. `--target` is a
 soft limit in seconds (screen 240, standard 900, extended 1800 by default). `--cap` is a hard limit in seconds:
 a block that cannot fit is deferred, never started partly, and remains listed as uncovered work. Mandatory work
-past the soft target shows the overrun.
+past the soft target shows the overrun. If the first block has no estimate or exceeds `--cap`, planning stops
+before the reservation. For a first measurement, run without `--cap`.
+
+Pass `--history /path/to/previous-run` to `plan` to estimate from a completed local run. Keep that directory
+available through resume. The planner checks the sealed receipts and event files. It matches the host boot and
+CPU affinity, device selection, builds, toolchain, image, model, cache contents, commands and ordered requests.
+The reservation checks the actual devices, driver, runtime, transport and draft against that run before GPU tests.
+
+Each arm's estimate averages its two legs. Load runs from server start to the warm-up request. Requests span
+the first send to the last response, so concurrent requests count once. The remaining leg time includes teardown
+and settling. The cumulative estimate charges admission and GPU tests once, plus one build check per arm.
+Both checkouts are prebuilt, so the build cost is the time to verify their artifacts. Before each block the
+runner replaces estimates for work already done with actual elapsed reservation time.
 
 `--seed DIR` freezes a cache directory at planning time. Otherwise admission freezes the server cache from
 `ENGINE_CACHE_DIR` or, if unset, `ENGINE_MTP_CACHE_DIR`. Each leg starts with private writable copies of the
