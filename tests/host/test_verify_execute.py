@@ -3,6 +3,9 @@
 import argparse
 import itertools
 import json
+import multiprocessing
+import os
+import signal
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
@@ -688,6 +691,102 @@ def test_exhausted_reservation_blocks_new_gpu_tests(
     gpu.assert_called_once()
     assert limit in verify_report.write(root)["coverage"]["blocks"][0]["reason"]
     assert not (root / "block-1-attempt-2").exists()
+
+
+def _kill_second_server(root: Path, offline_id: str):
+    launches: list[dict[str, Any]] = []
+
+    def kill(leg: int, _request: int) -> float:
+        if leg == 2:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return 0
+
+    def boot_time(_clock: int) -> int:
+        return (100 + 10 * len(launches)) * 10**9
+
+    with (
+        patch.object(verify, "_commit", return_value=REVISION),
+        patch.object(verify, "_available_gib", return_value=64),
+        patch.object(verify, "_swap_pages", side_effect=lambda: 100 + 3 * len(launches)),
+        patch.object(verify, "_tool_version", return_value="test"),
+        patch("tools.verify_probe.host_identity", return_value=HOST.host),
+        patch.object(check.time, "clock_gettime_ns", side_effect=boot_time),
+        patch.object(check.Check, "preflight"),
+        patch.object(check.Check, "step2"),
+        patch.object(check.Check, "ctest"),
+        patch.object(setup, "table_of", return_value=TABLE),
+        patch.object(setup, "draft_dir", return_value=None),
+    ):
+        plan = verify.load(root / "offline.json", offline_id)
+        arm = _arm(plan)
+        with patch.object(verify.Plan, "admit_reserved", return_value=plan.admit(HOST, arm, arm)):
+            _execute(root, offline_id, plan, history=None, standalone=True, launches=launches, response_delay=kill)
+
+
+@pytest.mark.parametrize("stop", ["resume", "time", "swap"])
+def test_reconcile_sigkill_mid_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, stop: str):
+    args, probe, gpu, eligible = calibrated
+    options = (*args, "--cap", "70") if stop == "time" else args[:2]
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *options)
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    child = multiprocessing.get_context("spawn").Process(target=_kill_second_server, args=(root, offline_id))
+    child.start()
+    child.join(timeout=30)
+    if child.is_alive():
+        child.kill()
+        child.join()
+        pytest.fail("child did not reach the second server")
+    assert child.exitcode == -signal.SIGKILL
+    end = root / "reservation-1/end.json"
+    first = root / "block-1-attempt-1"
+    events = raw(first / "events.jsonl")
+    assert not end.exists()
+    assert not (first / "outcome.json").exists()
+    launches: list[dict[str, Any]] = []
+
+    def resume(reason: str | None):
+        return _execute(root, offline_id, plan, history=None, standalone=True, launches=launches, reconcile=reason)
+
+    reason = "operator confirmed the kill"
+    with (
+        patch.object(verify, "_swap_pages", return_value=111 if stop == "swap" else 107),
+        patch.object(check.time, "clock_gettime_ns", return_value=(171 if stop == "time" else 121) * 10**9),
+    ):
+        with pytest.raises(ValueError, match="--reconcile"):
+            resume(None)
+        if stop == "resume":
+            with (
+                patch("tools.verify_probe.host_identity", return_value="rebooted"),
+                pytest.raises(ValueError, match="different host or boot"),
+            ):
+                resume(reason)
+            with (
+                patch.object(verify, "_swap_pages", return_value=102),
+                pytest.raises(ValueError, match="swap counter reset"),
+            ):
+                resume(reason)
+        assert not end.exists()
+        gpu.assert_not_called()
+        if stop != "resume":
+            for confirmation in (reason, None):
+                with pytest.raises(ValueError, match="time cap exceeded" if stop == "time" else "swap limit exceeded"):
+                    resume(confirmation)
+            gpu.assert_not_called()
+            assert not launches
+            return
+        state = resume(reason)
+    assert state.completed
+    assert state.last.pages == 7
+    assert state.last.elapsed >= 61
+    assert parse(raw(end))["elapsed"] >= 21
+    assert parse(raw(end))["pages"] == 7
+    assert raw(first / "events.jsonl") == events
+    assert not (first / "receipt.json").exists()
+    outcome = parse(raw(first / "outcome.json"))
+    assert (outcome["kind"], outcome["reason"]) == ("interrupted", reason)
+    assert [str(row["tree"]) for row in launches] == [plan.inputs[arm] for arm in "abba"]
+    assert (root / "block-1-attempt-2/sealed").exists()
 
 
 def test_cap_stops_before_a_block_that_cannot_fit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
