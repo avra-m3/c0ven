@@ -299,6 +299,34 @@ class List {
   std::string label_;
 };
 
+// One event per sender in card order. Signal on the producer launch for a direct
+// write or on the copy for a staged write. Only two-card rounds need a peer wait.
+struct Exchange {
+  List &list;
+  const EventPool *events;  // null for a local producer
+  uint32_t base;
+
+  ze_event_handle_t signal() const { return events ? (*events)[base + list.card()] : nullptr; }
+  void send(void *dst, const void *src, size_t bytes) const { list.copy(dst, src, bytes, signal()); }
+  void wait_peer() const {
+    if (events) list.wait({(*events)[base + (1 - list.card())]});
+  }
+};
+
+// The caller supplies lists in submission order. Host work may signal events
+// between submission and the completion waits.
+template <class ListAt>
+void submit_step(const EventPool *events, uint32_t count, ListAt list_at) {
+  if (events)
+    for (uint32_t i = 0; i < events->size(); ++i) ZE_CHECK(zeEventHostReset((*events)[i]));
+  for (uint32_t i = 0; i < count; ++i) list_at(i).execute();
+}
+
+template <class ListAt>
+void wait_step(uint32_t count, ListAt list_at) {
+  for (uint32_t i = 0; i < count; ++i) list_at(i).synchronize();
+}
+
 // Reads a whole file; throws if it cannot.
 std::vector<uint8_t> read_file(const std::string &path);
 
