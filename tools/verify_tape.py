@@ -369,7 +369,7 @@ def validate_restore(
 
 
 def check_leakage(first_x: RunEvidence, second_x: RunEvidence, other_y: RunEvidence) -> list[str]:
-    """Reject state leakage between a continuation and a second continuation from the same clean boundary."""
+    """Reject leakage between repeated X restores; other_y must come from the same checkpoint (cross-restore Y)."""
     reasons = [f"second continuation: {reason}" for reason in compare_runs(first_x, second_x)]
     for name, run in (("first", first_x), ("second", second_x), ("other", other_y)):
         if run.restores < 1:
@@ -400,7 +400,9 @@ def evaluate_experiment(
     """Run the full diagnostic check. Even an equivalent result stays diagnostic only and never authorizes reuse.
 
     A real difference gives equivalent=False; missing scores, drafts or draft state gives equivalent=None and
-    outcome="unknown" with no break-even number.
+    outcome="unknown" with no break-even number. Run order matters for leftovers: fresh Y runs before X leaves its
+    tail in the pages, then Y and X are restored from X's checkpoint so each sees the other's leftovers; restored_y
+    must be that cross-restore Y, not a checkpoint saved again by Y.
     """
     reasons: list[str] = []
     for label, uninterrupted, restored in (("X", uninterrupted_x, restored_x), ("Y", uninterrupted_y, restored_y)):
@@ -410,6 +412,12 @@ def evaluate_experiment(
                 uninterrupted, restored, prefix_len=prefix_len, tail_len=tail_len, checkpoint_id=checkpoint_id
             )
         )
+    if restored_x.restored_from != restored_y.restored_from:
+        reasons.append(
+            f"X and Y restored different checkpoints ({restored_x.restored_from} != {restored_y.restored_from})"
+        )
+    if restored_x.checkpoint_identity != restored_y.checkpoint_identity:
+        reasons.append("X and Y restored checkpoints with different identities")
     reasons.extend(check_leakage(restored_x, second_x, restored_y))
     reasons.extend(f"second X vs uninterrupted: {reason}" for reason in compare_runs(uninterrupted_x, second_x))
     if any(not _unavailable(reason) for reason in reasons):

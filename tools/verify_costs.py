@@ -1,8 +1,9 @@
 """Paired image costs and instrumentation overhead definitions and comparisons.
 
-Image cases pair a text-only request with the same request carrying an image, under default and staged backing,
-and separate cold encode, repeated encode and cache hit. Overhead comparisons require identical binaries and
-report missing metrics as unknown rather than zero.
+Image cases pair a text-only request with the same request carrying an image, under default card-to-card
+transfers and transfers staged through host memory, and separate first image encoding, repeated encoding and
+cached prompt reuse. Overhead comparisons require identical binaries and report missing metrics as unknown rather
+than zero.
 """
 
 from __future__ import annotations
@@ -49,7 +50,8 @@ def image_cases(images: Sequence[str] = ("img64", "img192")) -> tuple[ImageCase,
 class ImageSample:
     """Measured cost for one image case. None means unavailable, not zero.
 
-    backing and phase are observed from the run, never copied from the case label. Encoder and load times stay separate.
+    Transfer mode and phase are observed from the run, never copied from the case label. Encoder and load times
+    stay separate.
     """
 
     key: str

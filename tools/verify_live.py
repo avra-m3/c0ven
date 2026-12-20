@@ -13,12 +13,12 @@ import time
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
-from typing import Any, cast
 
 from engine.api.interface import (
     MAX_PAGE_CHANGES,
     PAGE_CELLS,
     Engine,
+    EngineFacts,
     Event,
     EventKind,
     OpenConfig,
@@ -28,7 +28,7 @@ from engine.api.interface import (
     SlotSettings,
     StepPlan,
 )
-from tools.verify_costs import ImageCase, ImageSample, OverheadSample
+from tools.verify_costs import Backing, ImageCase, ImageSample, OverheadSample, Phase
 from tools.verify_picks import Pick, parse_pick_line
 from tools.verify_tape import CheckpointBinding, Identity, RunEvidence, Step
 
@@ -55,12 +55,13 @@ class EngineTape:
     """Runs one fixed prefix and continuation on one Engine and records the observed RunEvidence.
 
     Drafting must be off (empty config.draft_dir): PICK scores cover only produce(), and drafting changes restore
-    work counters. With audit_picks true, ENGINE_AUDIT_PICKS=1 is set only around engine open; the core logs PICK
-    candidate scores at each sampling point in produce(), before the sampled token advances. The interface cannot
-    force a token other than the model's sample, and PICK lines do not cover forced prompt rows or draft-round
-    tokens emitted outside produce(); a step without a matching PICK keeps scores None and comparisons give an
-    unknown outcome. Draft proposals and draft state remain unobserved. Because PICK formatting runs under the
-    engine lock, use audit_picks false for timed runs and merge scored steps from a separate scored run.
+    work counters. With drafting off there is no draft state or proposal, so those fields are recorded as observed
+    empty (a target checkpoint carries no draft KV). With audit_picks true, ENGINE_AUDIT_PICKS=1 is set only around
+    engine open; the core logs PICK candidate scores at each sampling point in produce(), before the sampled token
+    advances. The interface cannot force a token other than the model's sample, and PICK lines do not cover forced
+    prompt rows or draft-round tokens emitted outside produce(); a step without a matching PICK keeps scores None
+    and comparisons give an unknown outcome. Because PICK formatting runs under the engine lock, use audit_picks
+    false for timed runs and merge scored steps from a separate scored run.
     """
 
     engine: Engine
@@ -69,6 +70,8 @@ class EngineTape:
     identity: Identity
     timeout_s: float = 120.0
     audit_picks: bool = False
+    opened_facts: EngineFacts | None = None
+    opened_load_s: float | None = None
 
     def __post_init__(self) -> None:
         if self.config.draft_dir:
@@ -76,19 +79,26 @@ class EngineTape:
                 "EngineTape requires drafting off: open the engine with an empty draft_dir so PICK covers every "
                 "sampled step and restore work counters are comparable"
             )
-        previous = os.environ.get("ENGINE_AUDIT_PICKS")
-        if self.audit_picks:
-            os.environ["ENGINE_AUDIT_PICKS"] = "1"
-        try:
-            start = time.monotonic()
-            self.facts = self.engine.open(self.config)
-            self.load_s = time.monotonic() - start
-        finally:
+        self._owns_engine = self.opened_facts is None
+        if self.opened_facts is not None:
+            if self.opened_load_s is None or self.opened_load_s < 0:
+                raise ValueError("opened_load_s must be a measured nonnegative duration")
+            self.facts = self.opened_facts
+            self.load_s = self.opened_load_s
+        else:
+            previous = os.environ.get("ENGINE_AUDIT_PICKS")
             if self.audit_picks:
-                if previous is None:
-                    os.environ.pop("ENGINE_AUDIT_PICKS", None)
-                else:
-                    os.environ["ENGINE_AUDIT_PICKS"] = previous
+                os.environ["ENGINE_AUDIT_PICKS"] = "1"
+            try:
+                start = time.monotonic()
+                self.facts = self.engine.open(self.config)
+                self.load_s = time.monotonic() - start
+            finally:
+                if self.audit_picks:
+                    if previous is None:
+                        os.environ.pop("ENGINE_AUDIT_PICKS", None)
+                    else:
+                        os.environ["ENGINE_AUDIT_PICKS"] = previous
         self._serial = 0
         self._runs = 0
         self._checkpoint_len: dict[int, int] = {}
@@ -96,7 +106,17 @@ class EngineTape:
         self.picks: list[Pick] = []
 
     def close(self) -> None:
-        self.engine.close()
+        if self._owns_engine:
+            self.engine.close()
+
+    @staticmethod
+    def _rows(stats: Mapping[str, object]) -> int:
+        total = 0
+        for key in ("prompt_rows", "window_rows"):
+            value = stats.get(key)
+            if type(value) is int:
+                total += value
+        return total
 
     def _events(self, engine: Engine, events: list[Event]) -> None:
         for event in events:
@@ -185,18 +205,13 @@ class EngineTape:
             prefill_s = 0.0
             save_s = 0.0
             prefill_rows = 0
-            processed_rows = 0
             tail_pieces: list[int] = []
-            if restore_id is not None:
-                prefill_rows = 0
-            else:
+            if restore_id is None:
                 prefill_start = time.monotonic()
-                events = self._plan(engine, [PromptSpan(0, 0, len(prefix), False)], [], EventKind.PROMPT_DONE)
+                self._plan(engine, [PromptSpan(0, 0, len(prefix), False)], [], EventKind.PROMPT_DONE)
                 prefill_s = time.monotonic() - prefill_start
-                for event in events:
-                    if event.kind == EventKind.PROMPT_DONE:
-                        prefill_rows += event.b
-                        processed_rows += event.b
+                prefix_stats = asdict(engine.stats())
+                prefill_rows = self._rows(prefix_stats) - self._rows(before)
             if save_to is not None:
                 save_start = time.monotonic()
                 engine.checkpoint(0, save_to)
@@ -211,12 +226,12 @@ class EngineTape:
             for event in collected:
                 if event.kind == EventKind.PROMPT_DONE:
                     tail_pieces.append(event.b)
-                    processed_rows += event.b
-            if restore_id is not None:
-                prefill_rows = processed_rows
             engine.release(0)
             after = asdict(engine.stats())
             delta = {key: after.get(key, 0) - before.get(key, 0) for key in after}
+            processed_rows = self._rows(after) - self._rows(before)
+            if restore_id is not None:
+                prefill_rows = processed_rows
         picks: list[Pick] = []
         if self.audit_picks:
             for line in captured:
@@ -241,7 +256,7 @@ class EngineTape:
             seen_tokens[slot] = generated + 1
             pick = by_key.get((slot, generated))
             scores = pick.scores if pick is not None and pick.token == event.a else None
-            steps.append(Step(int(event.b), int(event.a), scores, None))
+            steps.append(Step(int(event.b), int(event.a), scores, ()))
         evidence_save_s = save_s if save_to is not None else (binding.save_s if binding is not None else 0.0)
         # Observed only: the engine's restores counter is the only restore/reset movement it reports. A no-op
         # restore leaves it at zero, so both counts stay zero and validate_restore rejects the run.
@@ -265,6 +280,11 @@ class EngineTape:
             restores=restores,
             resets=restores,
             delta=delta,
+            placement=(
+                f"cards={self.facts.cards}",
+                f"experts_cached={after.get('experts_cached', 0)}",
+                f"experts_floor={after.get('experts_floor', 0)}",
+            ),
         )
 
     def _evidence(
@@ -288,16 +308,16 @@ class EngineTape:
         restores: int,
         resets: int,
         delta: Mapping[str, int],
+        placement: tuple[str, ...],
     ) -> RunEvidence:
         facts = self.facts
-        placement = (f"cards={facts.cards}", f"experts={facts.experts_cached}")
         backing = ("arena_hugetlb",) if getattr(facts, "arena_huge_bytes", 0) else ("arena_ordinary",)
         verified = int(delta.get("layer_drafts", 0)) + int(delta.get("lookup_drafts", 0))
         accepted = int(delta.get("layer_accepted", 0)) + int(delta.get("lookup_accepted", 0))
         return RunEvidence(
             identity=identity,
             steps=steps,
-            draft_state=None,
+            draft_state=(),
             placement=placement,
             prompt_pieces=pieces,
             backing=backing,
@@ -359,20 +379,24 @@ def image_sample_from_result(
     binary_sha256: str,
     load_ns: int | None,
     samples: int = 1,
+    backing: Backing | None = None,
+    phase: Phase | None = None,
+    encoder_ns: int | None = None,
 ) -> ImageSample:
-    """Turn one measured HTTP request result into an ImageSample, keeping unknown observations None."""
+    """Turn one measured HTTP request result into an ImageSample.
+
+    Result labels are never trusted for backing, phase or encoder time: callers pass those only when the engine or
+    frontend observed them, otherwise they stay None.
+    """
     request_ns = result.get("request_ns")
     cached = result.get("cached_tokens")
-    encoder = result.get("encoder_ns")
     finish = result.get("finish")
-    backing = result.get("backing")
-    phase = result.get("phase")
     return ImageSample(
         key=case.key,
         binary_sha256=binary_sha256,
-        backing=cast(Any, backing) if backing in ("default", "staged") else None,
-        phase=cast(Any, phase) if phase in ("cold-encode", "repeat-encode", "cache-hit") else None,
-        encoder_ns=encoder if type(encoder) is int and encoder >= 0 else None,
+        backing=backing if backing in ("default", "staged") else None,
+        phase=phase if phase in ("cold-encode", "repeat-encode", "cache-hit") else None,
+        encoder_ns=encoder_ns if type(encoder_ns) is int and encoder_ns >= 0 else None,
         request_ns=request_ns if type(request_ns) is int and request_ns >= 0 else None,
         load_ns=load_ns,
         cached_tokens=cached if type(cached) is int and cached >= 0 else None,

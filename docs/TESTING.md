@@ -452,40 +452,53 @@ an invalid inventory, a directory with no recognized evidence or a file read or 
 
 [`tools.verify_replay`](../tools/verify_replay.py) is the replay state machine. Fixed-history mode sends each
 recorded request body unchanged, keeps the injected delay separate from engine response time and records a break
-when the generated answer differs from the next recorded history. Closed-loop mode follows model-generated history,
-assembles streamed tool calls, validates each call against the deterministic fixture and returns only its matching
-saved result. Wrong calls, unsupported branches and truncation stop credit separately. Sampling flags are copied
-from the supplied body unchanged. The host tests drive both modes with fake streams.
+when the generated answer differs from the next recorded history. Closed-loop mode follows the model's own tool
+calls against a deterministic saved fixture, validates each call, returns only its matching saved result and
+stops on wrong or unsupported calls. Wrong calls, unsupported branches and truncation stop credit separately.
+Sampling flags are copied from the supplied body unchanged. The host tests drive both modes with fake streams.
 
-[`tools.verify_tape`](../tools/verify_tape.py) checks a controlled tape and checkpoint-restore experiment. Each step
-records the unforced target scores and draft proposals before a forced token advances. Comparisons reject observed
-differences in positions, tokens, scores, draft state, work, placement, prompt pieces and backing; restored runs must
-show their own observed reset and restore and no silent full prefill. A second continuation from the same clean
-boundary must match the first. Missing scores, draft proposals or draft state produce an explicit `unknown` outcome
-distinct from `different`, with no break-even number. Identities bind the arm, binary, model, tokenizer, prefix,
-settings and device layout, so cross-arm reuse is rejected. The cost profile pays the model load once per arm, the
-checkpoint save once on the reuse arm (from the saving run) and the remaining costs per continuation, then reports
-the break-even continuation count. Checkpoint reuse stays diagnostic only and is disabled for acceptance: restore
-resets drafting and omits the last row's logits.
+[`tools.verify_tape`](../tools/verify_tape.py) checks a controlled continuation and saved-state restore experiment.
+Each step records the scores the model gave candidate next tokens before choosing one (and, when observed, the
+guessed tokens proposed before it). Comparisons reject observed differences in positions, tokens, scores,
+guessed-token state and proposals, work, placement, prompt pieces and memory backing; restored runs must show
+observed restore and reset counters and no silent full recomputation. Rows processed come from the engine's own
+prompt-row counters, prompt pieces from its prompt-complete events, and placement from end-of-run engine counters.
+Fresh Y runs on clean pages before X leaves its tail in the pages; Y is then restored from X's checkpoint and
+compared with fresh Y, X is restored after Y and compared with fresh X, and a second X restore is checked too.
+Missing scores or other unobserved evidence produce an explicit `unknown` outcome distinct from `different`, with
+no break-even number. Identities bind the arm, binary, model, tokenizer, prefix, settings and device layout, so
+cross-arm reuse is rejected. The cost profile pays the model load once per arm, the checkpoint save once on the
+reuse arm from the saving run, and the remaining costs per continuation; it reports the break-even continuation
+count when the outcome is equivalent. Saved-state reuse stays diagnostic only and is disabled for acceptance:
+restore resets drafting and omits the last row's scores.
 
-[`tools.verify_costs`](../tools/verify_costs.py) defines paired text-only and multimodal image cases under default
-and staged backing, distinguishing cold encode, repeated encode and cache hit, with encoder and load time separate.
-Observed backing, phase, cache use and matching sample counts are validated before a pair is compared. It also
-compares instrumentation enabled and disabled only on identical binaries; missing metrics stay unknown.
-[`tools.verify_picks`](../tools/verify_picks.py) parses the core's `ENGINE_AUDIT_PICKS=1` PICK lines into typed
-`Pick` events carrying the caller's request identity. The flag is off by default and diagnostics only; when off,
-the core checks one cached boolean per sample and formats nothing. The core logs the candidate token:logit scores
-at each sampling point in `produce()`, before the sampled token advances. It does not log scores for forced prompt
-rows or for draft-round tokens emitted outside `produce()`, and the Engine interface cannot force a token other
-than the model's sample.
+The live tape runner requires the optional guessing-ahead layer (drafting) to be off, and refuses a configuration
+with it on: the score log only covers freely sampled tokens, and restore changes drafting work counters. With
+drafting off there is no guessed-token state or proposal to observe, so those fields are recorded as observed
+empty; target checkpoints carry no draft state.
+
+[`tools.verify_costs`](../tools/verify_costs.py) defines paired text-only and image cases under default card-to-card
+transfers and transfers staged through host memory, separating first image encoding, repeated encoding and cached
+prompt reuse. A sample's transfer mode, phase, encoder time and cache use must be observed from the run; case labels
+are never copied into samples. Missing observations stay unknown and block a comparison. It also compares timing
+collection enabled and disabled only on identical builds. The live cost driver observes transfer mode from the
+server startup log, marks cache-hit only when cached tokens are observed, and leaves encoder time unobserved.
+
+[`tools.verify_picks`](../tools/verify_picks.py) parses the core's diagnostic `ENGINE_AUDIT_PICKS=1` `PICK` lines
+into typed `Pick` events carrying the caller's request identity. The flag is off by default and diagnostics only;
+when off, the core checks one cached boolean per sample and formats nothing. At each token-sampling point in the
+core's sampling routine (`produce()`), the core writes the candidate token scores (logits) before the sampled token
+advances. It does not log scores for forced input rows or for guessed tokens emitted outside `produce()`, and the
+Engine interface cannot force a token other than the model's sample.
 
 [`tools.verify_live`](../tools/verify_live.py) holds the adapters that turn a live `Engine` tape, measured request
 results and binary hashes into `RunEvidence`, `ImageSample` and `OverheadSample` records without filling missing
-observations. `EngineTape` requires drafting off (an empty `draft_dir`): with drafting on, PICK covers only
-`produce()` steps and restore changes the work counters. When `audit_picks` is true it enables
-`ENGINE_AUDIT_PICKS`, captures each run's PICK lines separately, forwards non-PICK stderr and attaches matching
-scores to sampled token steps under that run's request identity. A step without a matching PICK line keeps
-`scores=None` and comparisons give an unknown outcome. Draft state and step proposals are unobserved (`None`).
-Because PICK formatting runs under the engine lock, timed runs use `audit_picks=False`; a separate scored run
-with `audit_picks=True` supplies steps and scores, merged by `merge_scored` after checking the same state and
-tokens.
+observations. `EngineTape` requires drafting off, records guessed-token fields as observed empty, takes processed
+and prefill rows from the engine's prompt-row counters and placement from end-of-run engine counters, enables the
+diagnostic score log only in scored runs, captures each run's `PICK` lines separately, forwards non-`PICK` stderr,
+and attaches matching scores to sampled token steps under that run's request identity. A step without a matching
+`PICK` line keeps `scores=None` and comparisons give an unknown outcome. Because `PICK` formatting runs under the
+engine lock, timed runs use `audit_picks=False`; a separate scored run with `audit_picks=True` supplies steps and
+scores, merged by `merge_scored` after checking the same state and tokens; the tape driver reports `different`
+rather than crashing when the two runs disagree. The image adapter never reads transfer mode, phase or encoder time
+from result labels; callers pass them only when observed.

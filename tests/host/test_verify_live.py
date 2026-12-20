@@ -8,19 +8,17 @@ from dataclasses import replace
 import pytest
 
 from engine.api.interface import EngineError, Event, EventKind, Image, SlotSettings
-from engine.api.mock import MockEngine
+from engine.api.mock import MockEngine, mix
 from tests.helpers import open_config
 from tools import verify_costs as vc
 from tools import verify_live as vl
 from tools import verify_tape as vt
 
 IDENTITY = vt.Identity("B", "b" * 64, "m" * 64, "t" * 64, "p" * 64, "s" * 64, ("Xe2:0", "Xe2:1"))
-OTHER_IDENTITY = vt.Identity("A", "b" * 64, "m" * 64, "t" * 64, "q" * 64, "s" * 64, ("Xe2:0", "Xe2:1"))
 SETTINGS = SlotSettings(0.0, 1.0, 1, 0.0, 0, 1.0, 0.0, 0.0, 0, 4)
 PREFIX = tuple(range(1, 21))
 TAIL = (30, 31, 32, 33)
-OTHER_PREFIX = tuple(range(50, 70))
-OTHER_TAIL = (40, 41, 42, 43)
+OTHER_TAIL = (31, 30, 32, 33)
 
 
 class PickingEngine(MockEngine):
@@ -74,6 +72,69 @@ class CounterlessRestoreEngine(MockEngine):
         return events
 
 
+class SilentReprefillEngine(MockEngine):
+    """A restore that silently re-reads the whole prefix: prompt_rows jumps permanently after restore."""
+
+    extra_rows = 0
+    pending_extra = False
+
+    def restore(self, slot: int, checkpoint_id: int) -> None:
+        self.pending_extra = True
+        super().restore(slot, checkpoint_id)
+
+    def poll(self, max_events: int = 256) -> list[Event]:
+        events = super().poll(max_events)
+        if self.pending_extra:
+            self.extra_rows += 10_000
+            self.pending_extra = False
+        return events
+
+    def stats(self):
+        stats = super().stats()
+        return replace(stats, prompt_rows=stats.prompt_rows + self.extra_rows)
+
+
+class StaleRestoreEngine(MockEngine):
+    """A restore that leaves stale state from the previous continuation in the slot."""
+
+    stale = 0
+    pending_stale = False
+
+    def restore(self, slot: int, checkpoint_id: int) -> None:
+        self.pending_stale = True
+        super().restore(slot, checkpoint_id)
+
+    def poll(self, max_events: int = 256) -> list[Event]:
+        events = super().poll(max_events)
+        if self.pending_stale and 0 in self._slots:
+            self._slots[0].state = mix(self._slots[0].state, self.stale)
+            self.pending_stale = False
+        return events
+
+    def release(self, slot: int) -> None:
+        self.stale = self._slots[slot].state
+        super().release(slot)
+
+
+class LoggingEngine(MockEngine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.log: list[tuple[str, tuple[int, ...]]] = []
+        self._prompt: tuple[int, ...] = ()
+
+    def admit(self, slot: int, settings: SlotSettings, prompt: tuple[int, ...], images: tuple[Image, ...] = ()) -> None:
+        self._prompt = tuple(prompt)
+        super().admit(slot, settings, prompt, images)
+
+    def restore(self, slot: int, checkpoint_id: int) -> None:
+        self.log.append(("restore", self._prompt[-4:]))
+        super().restore(slot, checkpoint_id)
+
+    def release(self, slot: int) -> None:
+        self.log.append(("release", self._prompt[-4:]))
+        super().release(slot)
+
+
 def _tape(
     engine: MockEngine | None = None, *, identity: vt.Identity = IDENTITY, audit_picks: bool = False
 ) -> vl.EngineTape:
@@ -96,48 +157,52 @@ def _assert_break_even(profile: vt.CostProfile, value: int | None) -> None:
         assert value == 1 or profile.savings_s(value - 1) < 0
 
 
-def _observed(run: vt.RunEvidence) -> vt.RunEvidence:
-    """Give a live run synthetic observed draft fields for testing the comparison outcome."""
-    return replace(
-        run,
-        draft_state=(7, 8),
-        steps=tuple(replace(step, drafts=(9,)) for step in run.steps),
-    )
+def _series(tape: vl.EngineTape, *, request_prefix: str = "x") -> dict[str, vt.RunEvidence]:
+    """Run fresh Y on clean pages, fresh X saving a checkpoint, then restores from X's checkpoint."""
+    fresh_y = tape.run(PREFIX, OTHER_TAIL, request_id=f"{request_prefix}-fresh-y")
+    fresh_x = tape.run(PREFIX, TAIL, save_to=0, request_id=f"{request_prefix}-fresh-x")
+    restored_y = tape.run(PREFIX, OTHER_TAIL, restore_from=0, request_id=f"{request_prefix}-restored-y")
+    restored_x = tape.run(PREFIX, TAIL, restore_from=0, request_id=f"{request_prefix}-restored-x")
+    second_x = tape.run(PREFIX, TAIL, restore_from=0, request_id=f"{request_prefix}-second-x")
+    return {
+        "fresh_x": fresh_x,
+        "restored_x": restored_x,
+        "fresh_y": fresh_y,
+        "restored_y": restored_y,
+        "second_x": second_x,
+    }
 
 
 def test_engine_tape_produces_uninterrupted_and_restored_evidence():
     tape = _tape()
     try:
-        fresh = tape.run(PREFIX, TAIL)
-        assert fresh.processed_rows == len(PREFIX) + len(TAIL)
-        assert fresh.prefill_rows == len(PREFIX)
-        assert fresh.checkpoint_identity is None
-        assert fresh.elapsed_s is not None
-        assert fresh.prefill_s is not None
-        assert fresh.prompt_pieces == (len(TAIL),)
-        assert fresh.steps
-        assert all(step.scores is None for step in fresh.steps)
-        assert all(step.drafts is None for step in fresh.steps)
-        assert fresh.draft_state is None
-        assert fresh.restores == fresh.resets == 0
-        saved = tape.run(PREFIX, TAIL, save_to=0)
-        assert saved.save_s is not None
-        assert saved.save_s >= 0
-        restored = tape.run(PREFIX, TAIL, restore_from=0)
-        assert restored.restored_from == 0
-        assert restored.checkpoint_identity == IDENTITY
-        assert restored.restores == restored.resets == 1
-        assert restored.save_s == saved.save_s
-        other = OTHER_IDENTITY
-        cross = tape.run(PREFIX, TAIL, restore_from=vt.CheckpointBinding(0, other))
-        assert cross.checkpoint_identity == other
-        assert any(
-            "checkpoint identity" in reason
-            for reason in vt.validate_restore(fresh, cross, prefix_len=len(PREFIX), tail_len=len(TAIL))
-        )
-        assert restored.processed_rows == len(TAIL)
-        assert restored.prefill_rows == len(TAIL)
-        assert restored.prompt_pieces == (len(TAIL),)
+        runs = _series(tape)
+        fresh_x = runs["fresh_x"]
+        fresh_y = runs["fresh_y"]
+        restored_x = runs["restored_x"]
+        restored_y = runs["restored_y"]
+        assert fresh_x.processed_rows == len(PREFIX) + len(TAIL)
+        assert fresh_x.prefill_rows == len(PREFIX)
+        assert fresh_x.checkpoint_identity is None
+        assert fresh_x.elapsed_s is not None
+        assert fresh_x.prefill_s is not None
+        assert fresh_x.prompt_pieces == (len(TAIL),)
+        assert fresh_x.steps
+        assert all(step.scores is None for step in fresh_x.steps)
+        assert all(step.drafts == () for step in fresh_x.steps)
+        assert fresh_x.draft_state == ()
+        assert fresh_x.restores == fresh_x.resets == 0
+        assert fresh_x.save_s is not None
+        assert fresh_x.save_s > 0
+        assert restored_x.restored_from == 0
+        assert restored_x.checkpoint_identity == IDENTITY
+        assert restored_x.restores == restored_x.resets == 1
+        assert restored_x.save_s == fresh_x.save_s
+        assert restored_x.processed_rows == len(TAIL)
+        assert restored_x.prefill_rows == len(TAIL)
+        assert restored_x.prompt_pieces == (len(TAIL),)
+        assert [step.token for step in restored_y.steps] == [step.token for step in fresh_y.steps]
+        assert restored_y.prompt_pieces == (len(OTHER_TAIL),)
     finally:
         tape.close()
 
@@ -164,6 +229,49 @@ def test_noop_restore_and_missing_counters_are_rejected():
         tape.close()
 
 
+def test_silent_full_recomputation_after_restore_is_caught_from_engine_counter():
+    tape = _tape(SilentReprefillEngine())
+    try:
+        fresh = tape.run(PREFIX, TAIL)
+        tape.run(PREFIX, TAIL, save_to=0)
+        restored = tape.run(PREFIX, TAIL, restore_from=0)
+        assert restored.processed_rows >= 10_000 + len(TAIL)
+        reasons = vt.validate_restore(fresh, restored, prefix_len=len(PREFIX), tail_len=len(TAIL), checkpoint_id=0)
+        assert any("silent full prefill" in reason for reason in reasons)
+    finally:
+        tape.close()
+
+
+def test_cross_continuation_restore_sees_leftover_pages_and_rejects_stale_state():
+    engine = LoggingEngine()
+    tape = _tape(engine)
+    try:
+        runs = _series(tape)
+        restores = [tail for kind, tail in engine.log if kind == "restore"]
+        assert restores == [OTHER_TAIL, TAIL, TAIL]
+        releases = [tail for kind, tail in engine.log if kind == "release"]
+        assert releases == [OTHER_TAIL, TAIL, OTHER_TAIL, TAIL, TAIL]
+        # The X tail tokens were left in the mock's pages before Y was restored from X's checkpoint.
+        assert any(30 in cells for cells in engine._pages.values())  # pyright: ignore[reportPrivateUsage]
+        assert [step.token for step in runs["restored_y"].steps] == [step.token for step in runs["fresh_y"].steps]
+        assert [step.token for step in runs["restored_x"].steps] == [step.token for step in runs["fresh_x"].steps]
+    finally:
+        tape.close()
+    stale = _tape(StaleRestoreEngine())
+    try:
+        runs = _series(stale)
+        reasons = vt.validate_restore(
+            runs["fresh_y"],
+            runs["restored_y"],
+            prefix_len=len(PREFIX),
+            tail_len=len(OTHER_TAIL),
+            checkpoint_id=0,
+        )
+        assert any("token" in reason for reason in reasons)
+    finally:
+        stale.close()
+
+
 def test_live_run_timings_feed_measured_break_even():
     tape = _tape()
     try:
@@ -187,78 +295,51 @@ def test_live_run_timings_feed_measured_break_even():
 
 
 def test_engine_tape_consumes_audit_picks_with_request_identity(capsys: pytest.CaptureFixture[str]):
-    tape_x = _tape(PickingEngine(warning="keep me"), audit_picks=True)
-    tape_y = _tape(PickingEngine(), identity=OTHER_IDENTITY, audit_picks=True)
+    tape = _tape(PickingEngine(warning="keep me"), audit_picks=True)
     try:
-        fresh_x = tape_x.run(PREFIX, TAIL, request_id="req-fresh-x")
-        saved_x = tape_x.run(PREFIX, TAIL, save_to=0, request_id="req-save-x")
-        restored_x = tape_x.run(PREFIX, TAIL, restore_from=0, request_id="req-restored-x")
-        second_x = tape_x.run(PREFIX, TAIL, restore_from=0, request_id="req-second-x")
-        fresh_y = tape_y.run(OTHER_PREFIX, OTHER_TAIL, request_id="req-fresh-y")
-        tape_y.run(OTHER_PREFIX, OTHER_TAIL, save_to=0, request_id="req-save-y")
-        restored_y = tape_y.run(OTHER_PREFIX, OTHER_TAIL, restore_from=0, request_id="req-restored-y")
+        runs = _series(tape)
+        fresh_x = runs["fresh_x"]
+        fresh_y = runs["fresh_y"]
         assert fresh_x.steps
         assert all(step.scores is not None for step in fresh_x.steps)
         first = fresh_x.steps[0]
         assert first.scores is not None
         assert first.scores[0] == vt.Score(first.token, 1.5)
-        assert [pick.request_id for pick in tape_x.picks][: len(fresh_x.steps)] == ["req-fresh-x"] * len(fresh_x.steps)
-        assert fresh_y.identity != fresh_x.identity
+        x_picks = tape.picks[len(fresh_y.steps) : len(fresh_y.steps) + len(fresh_x.steps)]
+        assert [pick.request_id for pick in x_picks] == ["x-fresh-x"] * len(fresh_x.steps)
         assert fresh_y.steps != fresh_x.steps
-        assert all(step.scores is not None for step in restored_x.steps)
+        assert all(step.scores is not None for step in runs["restored_x"].steps)
         assert "engine warning: keep me" in capsys.readouterr().err
-        assert saved_x.save_s is not None
-        unknown = vt.evaluate_experiment(
+        report = vt.evaluate_experiment(
             fresh_x,
-            restored_x,
+            runs["restored_x"],
             fresh_y,
-            restored_y,
-            second_x,
+            runs["restored_y"],
+            runs["second_x"],
             prefix_len=len(PREFIX),
             tail_len=len(TAIL),
             checkpoint_id=0,
         )
-        assert unknown.outcome == "unknown"
-        assert unknown.equivalent is None
-        assert any("draft" in reason for reason in unknown.reasons)
-        observed = vt.evaluate_experiment(
-            _observed(fresh_x),
-            _observed(restored_x),
-            _observed(fresh_y),
-            _observed(restored_y),
-            _observed(second_x),
-            prefix_len=len(PREFIX),
-            tail_len=len(TAIL),
-            checkpoint_id=0,
-        )
-        assert observed.outcome == "equivalent"
-        assert observed.equivalent is True
-        profile = vt.CostProfile.from_runs(fresh_x, restored_x, saving=saved_x)
-        assert observed.break_even_n == profile.break_even()
-        _assert_break_even(profile, observed.break_even_n)
+        assert report.outcome == "equivalent"
+        assert report.equivalent is True
+        assert report.break_even_n is not None
+        profile = vt.CostProfile.from_runs(fresh_x, runs["restored_x"], saving=fresh_x)
+        _assert_break_even(profile, report.break_even_n)
     finally:
-        tape_x.close()
-        tape_y.close()
+        tape.close()
 
 
 def test_partial_pick_coverage_gives_unknown_not_different():
-    tape_x = _tape(PickingEngine(score_every=3), audit_picks=True)
-    tape_y = _tape(PickingEngine(score_every=3), identity=OTHER_IDENTITY, audit_picks=True)
+    tape = _tape(PickingEngine(score_every=3), audit_picks=True)
     try:
-        fresh_x = _observed(tape_x.run(PREFIX, TAIL, request_id="x"))
-        tape_x.run(PREFIX, TAIL, save_to=0, request_id="xs")
-        restored_x = _observed(tape_x.run(PREFIX, TAIL, restore_from=0, request_id="xr"))
-        second_x = _observed(tape_x.run(PREFIX, TAIL, restore_from=0, request_id="x2"))
-        fresh_y = _observed(tape_y.run(OTHER_PREFIX, OTHER_TAIL, request_id="y"))
-        tape_y.run(OTHER_PREFIX, OTHER_TAIL, save_to=0, request_id="ys")
-        restored_y = _observed(tape_y.run(OTHER_PREFIX, OTHER_TAIL, restore_from=0, request_id="yr"))
-        assert any(step.scores is None for step in fresh_x.steps)
+        runs = _series(tape)
+        assert any(step.scores is None for step in runs["fresh_x"].steps)
         report = vt.evaluate_experiment(
-            fresh_x,
-            restored_x,
-            fresh_y,
-            restored_y,
-            second_x,
+            runs["fresh_x"],
+            runs["restored_x"],
+            runs["fresh_y"],
+            runs["restored_y"],
+            runs["second_x"],
             prefix_len=len(PREFIX),
             tail_len=len(TAIL),
             checkpoint_id=0,
@@ -268,8 +349,7 @@ def test_partial_pick_coverage_gives_unknown_not_different():
         assert report.break_even_n is None
         assert all("unavailable" in reason for reason in report.reasons)
     finally:
-        tape_x.close()
-        tape_y.close()
+        tape.close()
 
 
 def test_missing_or_malformed_pick_leaves_that_step_unknown():
@@ -308,8 +388,8 @@ def test_separate_timed_and_scored_runs_merge_scores_without_timing_penalty():
         assert merged.steps == scored.steps
         assert merged.decode_s == timed.decode_s
         assert merged.elapsed_s == timed.elapsed_s
-        assert merged.draft_state is None
-        different = scored_tape.run(OTHER_PREFIX, OTHER_TAIL, request_id="other")
+        assert merged.draft_state == ()
+        different = scored_tape.run(PREFIX, OTHER_TAIL, request_id="other")
         with pytest.raises(ValueError, match="tokens"):
             vl.merge_scored(timed, different)
     finally:
@@ -322,14 +402,31 @@ def test_cost_adapters_keep_missing_observations_unknown():
     case = next(c for c in cases if c.kind == "multimodal" and c.backing == "default" and c.phase == "cold-encode")
     sample = vl.image_sample_from_result(
         case,
-        {"request_ns": 10, "cached_tokens": None, "finish": "stop", "backing": "default", "phase": "cold-encode"},
+        {
+            "request_ns": 10,
+            "cached_tokens": None,
+            "finish": "stop",
+            "backing": "default",
+            "phase": "cold-encode",
+            "encoder_ns": 99,
+        },
         binary_sha256="a" * 64,
         load_ns=5,
     )
-    assert sample.backing == "default"
-    assert sample.phase == "cold-encode"
-    assert sample.cached_tokens is None
+    assert sample.backing is None
+    assert sample.phase is None
     assert sample.encoder_ns is None
+    assert sample.cached_tokens is None
+    observed = vl.image_sample_from_result(
+        case,
+        {"request_ns": 10, "cached_tokens": 0, "finish": "stop"},
+        binary_sha256="a" * 64,
+        load_ns=5,
+        backing="default",
+        phase="cold-encode",
+        encoder_ns=7,
+    )
+    assert (observed.backing, observed.phase, observed.encoder_ns) == ("default", "cold-encode", 7)
     off = vl.overhead_sample_from_results(
         "short", [{"request_ns": 10}, {"request_ns": 12}], binary_sha256="a" * 64, collection=False
     )

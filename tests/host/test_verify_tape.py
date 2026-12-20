@@ -155,6 +155,16 @@ def test_second_continuation_detects_leakage():
     assert any("second continuation" in reason for reason in report.reasons)
 
 
+def test_x_and_y_must_restore_the_same_checkpoint():
+    fresh, restored = _run(), _run(restored=True)
+    other = replace(restored, restored_from=1)
+    report = evaluate_experiment(
+        fresh, restored, fresh, other, restored, prefix_len=PREFIX, tail_len=TAIL, checkpoint_id=0
+    )
+    assert report.outcome == "different"
+    assert any("different checkpoints" in reason for reason in report.reasons)
+
+
 def test_cross_arm_and_identity_mismatch_are_rejected():
     other = Identity("A", "bin", "model", "tok", "prefix", "settings", ("Xe2:0", "Xe2:1"))
     reasons = identity_differences(IDENTITY, other)
