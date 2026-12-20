@@ -154,6 +154,25 @@ def test_fixed_history_splits_cold_and_follow_up_by_observed_cache_use():
     assert [turn.cached_tokens for turn in result.follow_ups] == [10]
 
 
+def test_fixed_history_accepts_recorded_answer_without_reasoning():
+    first = {"messages": [{"role": "user", "content": "q"}]}
+    second = {
+        "messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "x"},
+            {"role": "user", "content": "q2"},
+        ]
+    }
+    reply = Reply(chunks=({"reasoning_content": "think"}, {"content": "x"}), finish="stop")
+    result = run_fixed_history([HistoryTurn(first), HistoryTurn(second)], lambda body: reply)
+    assert result.turns[0].prefix_break is False
+    assert result.prefix_breaks == ()
+    recorded = copy.deepcopy(second)
+    recorded["messages"][1]["reasoning_content"] = "other"
+    mismatch = run_fixed_history([HistoryTurn(first), HistoryTurn(recorded)], lambda body: reply)
+    assert mismatch.turns[0].prefix_break is True
+
+
 def test_fixed_history_assembles_streamed_content_and_reasoning():
     reply = _reply(
         [

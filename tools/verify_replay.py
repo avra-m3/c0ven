@@ -180,7 +180,8 @@ def _assistant_matches(message: Row, assistant: Assistant) -> bool:
     expected = _assistant_key(assistant.message())
     recorded = _assistant_key(message)
     # A recorded answer can omit reasoning when the template does not keep it; compare calls and content then.
-    return (recorded[0], recorded[2]) == (expected[0], expected[2]) and (not expected[1] or recorded[1] == expected[1])
+    content_and_calls = (recorded[0], recorded[2]) == (expected[0], expected[2])
+    return content_and_calls and (not recorded[1] or recorded[1] == expected[1])
 
 
 def _next_recorded_answer(previous: Row, following: Row) -> Row | None:

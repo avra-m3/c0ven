@@ -98,7 +98,7 @@ class End:
     lookup_drafts: int = 0
     lookup_accepted: int = 0
     receive_gaps_ns: dict[str, int | None] | None = None
-    """Nearest-rank percentiles of front-end receive gaps, when C0VEN_TOKEN_TIMING=1; None when not collected."""
+    """Nearest-rank percentiles of front-end gaps between token chunks, when C0VEN_TOKEN_TIMING=1; else None."""
     prompt_pieces: tuple[int, ...] = ()
     """Prompt piece row counts reported by the engine for this request, in order."""
 
@@ -274,12 +274,11 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                 case protocol.Resume(reused=reused):
                     cached = reused
                 case protocol.Tokens(ids=ids):
-                    if collect_timing:
+                    if collect_timing and ids:
                         arrived = time.monotonic_ns()
-                        for _ in ids:
-                            if last_receive is not None:
-                                gaps.append(arrived - last_receive)
-                            last_receive = arrived
+                        if last_receive is not None:
+                            gaps.append(arrived - last_receive)
+                        last_receive = arrived
                     generated += len(ids)
                     kept = [i for i in ids if i not in model.stop_ids]
                     if reasoning_end is not None and reasoning_end in kept:
