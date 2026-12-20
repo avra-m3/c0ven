@@ -72,10 +72,14 @@ class _Checkout:
             require(bool(re.fullmatch("[0-9a-f]{32}", uuid)) and int(uuid, 16) != 0, "unknown device UUID")
             free.append(row.pop("free"))
             cards.append(Card(physical=f"{pci}/{uuid}", root=-1, **row))
-        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        require(bool(boot), "missing host identity")
-        identity = f"{boot}/{os.uname().release}/{sorted(os.sched_getaffinity(0))}"
-        return Inventory(identity, data["driver"], data["runtime"], self.mask, tuple(cards)), tuple(free)
+        return Inventory(host_identity(), data["driver"], data["runtime"], self.mask, tuple(cards)), tuple(free)
+
+
+def host_identity() -> str:
+    """Private boot, kernel and CPU affinity key without probing GPUs. Missing boot ID raises ValueError."""
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    require(bool(boot), "missing host identity")
+    return f"{boot}/{os.uname().release}/{sorted(os.sched_getaffinity(0))}"
 
 
 def _inventory(checkout: _Checkout) -> Inventory:

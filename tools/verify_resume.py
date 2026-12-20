@@ -526,10 +526,11 @@ def _seal(path: Path, data: bytes, failures: list[str]) -> None:
         raise CandidateFailure("; ".join(failures))
 
 
-def progress(root: Path, plan: Comparison) -> Progress:
+def progress(root: Path, plan: Comparison, *, publish: bool = True) -> Progress:
     """Replay a frozen run under exclusive access. Recheck the live host before using recovered work.
 
     Finish interrupted receipt publication only for the exact validated evidence pinned by the outcome.
+    With `publish=False` read history without changing it; reject unfinished publication.
     A pending attempt needs trusted final accounting and an explicit outcome, even after a crash.
     CandidateFailure or ValueError stops the run on hard failure, drift or invalid state. I/O errors propagate.
     """
@@ -575,6 +576,7 @@ def progress(root: Path, plan: Comparison) -> Progress:
             raise ValueError("invalid attempt state") from exc
         _outcome(kind, reason, last, attempt, plan)
         if kind == "complete":
+            _require(publish or published, "unsealed historical receipt")
             if pin and not published:
                 _require(index == len(directories), "unfinished earlier publication")
                 data, failures = _receipt(path, plan, block, number, last, start=start, sync=True)
