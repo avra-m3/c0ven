@@ -11,6 +11,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -359,15 +360,30 @@ def calibrate(
     )
 
 
-def evaluate(rows: list[Row], reference: Dump, candidate: Dump, bars: Bars, *, family: str) -> Result:
+def evaluate(
+    rows: list[Row],
+    reference: Dump,
+    candidate: Dump,
+    bars: Bars,
+    *,
+    family: str,
+    set_sha256: str,
+    reference_sha256: str,
+) -> Result:
     """Judge one candidate dump against the reference and calibrated bars."""
     if bars.family != family:
         raise ReferenceError(f"bars are for {bars.family}, not {family}")
+    if bars.set_sha256 != set_sha256:
+        raise ReferenceError("bars were calibrated for a different long set")
+    if bars.reference_sha256 != reference_sha256:
+        raise ReferenceError("bars were calibrated for a different reference dump")
     bind(reference, rows, family, greedy_targets=True)
     bind(candidate, rows, family, greedy_targets=False)
     values = _metrics(reference, candidate)
     stable = [(margin, match) for margin, match, _ in values if margin > bars.stable_margin]
     near = [(match, kl) for margin, match, kl in values if margin <= bars.stable_margin]
+    if bars.near_tie_count != len(near):
+        raise ReferenceError(f"bars expect {bars.near_tie_count} near-tie positions, reference has {len(near)}")
     mismatches = sum(not match for _, match in stable)
     near_kl = fmean(kl for _, kl in near) if near else 0.0
     near_top1 = sum(match for match, _ in near) / len(near) if near else 1.0
@@ -381,17 +397,53 @@ def evaluate(rows: list[Row], reference: Dump, candidate: Dump, bars: Bars, *, f
     return Result(not errors, len(stable), mismatches, len(near), near_kl, near_top1, tuple(errors))
 
 
+_HEX = re.compile("[0-9a-f]{64}")
+
+
 def _bars(row: dict[str, Any]) -> Bars:
+    keys = (
+        "family",
+        "quantization",
+        "stable_margin",
+        "near_tie_count",
+        "max_near_kl",
+        "min_near_top1",
+        "reference_sha256",
+        "set_sha256",
+        "main_sha256",
+    )
+    try:
+        values = {key: row[key] for key in keys}
+    except KeyError as exc:
+        raise ReferenceError(f"invalid bars: missing {exc}") from exc
+    family, quantization = values["family"], values["quantization"]
+    if not isinstance(family, str) or family not in FAMILIES:
+        raise ReferenceError(f"invalid bars family: {family!r}")
+    if not isinstance(quantization, str) or not quantization.strip():
+        raise ReferenceError("invalid bars quantization")
+    for name in ("stable_margin", "max_near_kl", "min_near_top1"):
+        value = values[name]
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ReferenceError(f"invalid bars {name}")
+    if values["stable_margin"] < 0 or values["max_near_kl"] < 0 or not 0 <= values["min_near_top1"] <= 1:
+        raise ReferenceError("bars values are out of range")
+    near_tie_count = values["near_tie_count"]
+    if type(near_tie_count) is not int or near_tie_count < 0:
+        raise ReferenceError("invalid bars near_tie_count")
+    for name in ("reference_sha256", "set_sha256", "main_sha256"):
+        value = values[name]
+        if not isinstance(value, str) or not _HEX.fullmatch(value):
+            raise ReferenceError(f"invalid bars {name}")
     return Bars(
-        cast(str, row["family"]),
-        cast(str, row["quantization"]),
-        float(row["stable_margin"]),
-        cast(int, row["near_tie_count"]),
-        float(row["max_near_kl"]),
-        float(row["min_near_top1"]),
-        cast(str, row["reference_sha256"]),
-        cast(str, row["set_sha256"]),
-        cast(str, row["main_sha256"]),
+        family,
+        quantization,
+        float(values["stable_margin"]),
+        near_tie_count,
+        float(values["max_near_kl"]),
+        float(values["min_near_top1"]),
+        cast(str, values["reference_sha256"]),
+        cast(str, values["set_sha256"]),
+        cast(str, values["main_sha256"]),
     )
 
 
@@ -486,7 +538,15 @@ def _main() -> int:
         if bar is None:
             raise ReferenceError(f"no calibrated bars for {args.profile} {args.quantization}")
         candidate = read_dump(args.candidate, args.profile)
-        result = evaluate(rows, reference, candidate, bar, family=args.profile)
+        result = evaluate(
+            rows,
+            reference,
+            candidate,
+            bar,
+            family=args.profile,
+            set_sha256=set_sha,
+            reference_sha256=reference_sha,
+        )
         print(
             f"{args.profile}: stable {result.stable_positions} ({result.stable_mismatches} mismatches), "
             f"near ties {result.near_positions}, KL {result.near_mean_kl:.6f}, top-1 {result.near_top1:.4f}"

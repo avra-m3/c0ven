@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import json
 import struct
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from tools import check_long
 from tools.check_long import Dump, Position, ReferenceError, Row, Segment
+
+SET_SHA = "a" * 64
+REF_SHA = "b" * 64
+MAIN_SHA = "c" * 64
 
 
 def _position(token: int, lp: float = -0.1, second: float = -0.2) -> Position:
@@ -164,13 +169,15 @@ def test_calibration_and_stable_or_near_tie_corruption() -> None:
         main,
         family="flash-next",
         quantization="IQ3_S",
-        reference_sha256="ref",
-        set_sha256="set",
-        main_sha256="main",
+        reference_sha256=REF_SHA,
+        set_sha256=SET_SHA,
+        main_sha256=MAIN_SHA,
     )
     assert bars.stable_margin == pytest.approx(0.01)
     assert bars.near_tie_count == 2
-    passed = check_long.evaluate([row], ref, main, bars, family="flash-next")
+    passed = check_long.evaluate(
+        [row], ref, main, bars, family="flash-next", set_sha256=SET_SHA, reference_sha256=REF_SHA
+    )
     assert passed.passed
     assert passed.stable_mismatches == 0
     changed = _dump(
@@ -186,7 +193,9 @@ def test_calibration_and_stable_or_near_tie_corruption() -> None:
             )
         ]
     )
-    result = check_long.evaluate([row], ref, changed, bars, family="flash-next")
+    result = check_long.evaluate(
+        [row], ref, changed, bars, family="flash-next", set_sha256=SET_SHA, reference_sha256=REF_SHA
+    )
     assert not result.passed
     assert result.stable_mismatches == 1
     assert any("stable position" in error for error in result.errors)
@@ -203,9 +212,58 @@ def test_calibration_and_stable_or_near_tie_corruption() -> None:
             )
         ]
     )
-    restored = check_long.evaluate([row], ref, bad_restore, bars, family="flash-next")
+    restored = check_long.evaluate(
+        [row], ref, bad_restore, bars, family="flash-next", set_sha256=SET_SHA, reference_sha256=REF_SHA
+    )
     assert not restored.passed
     assert any("near-tie" in error for error in restored.errors)
+
+
+def test_evaluate_rejects_stale_bars_and_near_tie_count() -> None:
+    row = _row(windows=((0, 2),))
+    ref = _dump(
+        [
+            Segment(
+                0,
+                2,
+                (
+                    Position(1, -0.1, (1, 2), (-0.1, -5.0)),
+                    Position(2, -0.1, (2, 1), (-0.1, -0.11)),
+                ),
+            )
+        ]
+    )
+    bars = check_long.calibrate(
+        [row],
+        ref,
+        ref,
+        family="flash-next",
+        quantization="IQ3_S",
+        reference_sha256=REF_SHA,
+        set_sha256=SET_SHA,
+        main_sha256=MAIN_SHA,
+    )
+    for set_sha, ref_sha in (("d" * 64, REF_SHA), (SET_SHA, "d" * 64)):
+        with pytest.raises(ReferenceError, match="different"):
+            check_long.evaluate(
+                [row],
+                ref,
+                ref,
+                bars,
+                family="flash-next",
+                set_sha256=set_sha,
+                reference_sha256=ref_sha,
+            )
+    with pytest.raises(ReferenceError, match="near-tie positions"):
+        check_long.evaluate(
+            [row],
+            ref,
+            ref,
+            replace(bars, near_tie_count=5),
+            family="flash-next",
+            set_sha256=SET_SHA,
+            reference_sha256=REF_SHA,
+        )
 
 
 def test_missing_or_unknown_bars_are_blocked(tmp_path: Path) -> None:
@@ -215,7 +273,7 @@ def test_missing_or_unknown_bars_are_blocked(tmp_path: Path) -> None:
     check_long.write_bars(
         path,
         [
-            check_long.Bars("flash-next", "IQ3_S", 0.1, 0, 0.0, 1.0, "r", "s", "m"),
+            check_long.Bars("flash-next", "IQ3_S", 0.1, 0, 0.0, 1.0, REF_SHA, SET_SHA, MAIN_SHA),
         ],
     )
     assert check_long.read_bars(path)["flash-next:IQ3_S"].quantization == "IQ3_S"

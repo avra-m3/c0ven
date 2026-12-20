@@ -368,8 +368,14 @@ int long_main(int argc, char **argv) {
 #endif
   const std::string base_path = ref_path(argv[3]);
   if (!std::ifstream(base_path)) return test::skip("the base dump is missing: " + base_path);
-  const std::vector<LongRow> rows = read_long_set(argv[2]);
-  for (const auto &row : rows) EXPECT(row.family == kFamily, "%s: wrong family %s for this model", row.id.c_str(), row.family.c_str());
+  const std::vector<LongRow> all_rows = read_long_set(argv[2]);
+  std::vector<LongRow> rows;
+  for (const auto &row : all_rows) {
+    EXPECT(row.family == "flash-next" || row.family == "qwen4", "%s: unknown family %s", row.id.c_str(),
+           row.family.c_str());
+    if (row.family == kFamily) rows.push_back(row);
+  }
+  EXPECT(!rows.empty(), "%s: no rows for %s", argv[2], kFamily);
   const Dump base = read_dump(base_path);
   size_t segments = 0, positions = 0;
   for (const auto &row : rows) {
