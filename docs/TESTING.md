@@ -392,19 +392,28 @@ The check opens `events.jsonl` and server logs for the owner only (0600). Existi
 owned by the caller, with one link. The check refuses symbolic links. It appends version 1 events under a plan
 hash and a new attempt number per invocation. Each fresh server is one leg. A standalone leg has its own block.
 The start event records the requested drafter and the kind and path verified for that arm, separate from the CTest inputs.
-The end event reads the drafting flag from the native core's load log. A single load with drafting disabled
-establishes `actual_drafter: "off"`. An enabled flag does not identify the provider. Missing or ambiguous
-observations leave the flag and provider unknown. The engine's fit rows give placement and memory use where available.
+The end event reads the drafting flag from the native core's load log and the drafter provider from the core's
+`engine: drafter:` line. A single load with drafting disabled establishes `actual_drafter: "off"`; a single load
+whose log names DFlash or MTP establishes that provider. Missing or ambiguous observations leave the flag and
+provider unknown. The engine's fit rows give placement and memory use where available.
 
 Request events include the SHA-256 of the posted bytes, the output deltas (including tool calls), their SHA-256
 as compact JSON with sorted keys, and the server's usage object. Missing usage leaves the token count and rates
 unknown. The client times output chunks, which can contain several tokens. Gap percentiles use nearest rank
-(round the percentile times the sample count up). The stream supplies no token emission times.
+(round the percentile times the sample count up). The front end records one monotonic timestamp for each token it
+receives and the prompt piece sizes reported by the engine; the check sends a request id header, reads them back
+from `/metrics`'s recent entries and writes them on the request event. Missing or malformed values stay null, and a
+concurrent scenario leaves its aggregate prompt piece order unknown.
 
 The check writes the buffered requests after the second `/metrics` read. One `scenario_counters` event holds
 both snapshots, including page faults, and the shared work. Counter differences require the same engine PID
 and process start time. Expert swap time is separate from host swap-out. The group rate divides all completion
 tokens by the time from earliest send to latest finish. The summary keeps the slowest request time.
+
+The check also writes `host.json` with the requested device count, affinity mask and observed engine card rows,
+and `metrics-<scenario>.json` with the raw before and after snapshots. Server logs keep the startup fit rows,
+placement, backing, peer or host-staged exchange, SPIR-V fallback and drafter lines. `tools.verify_execution`
+reads these files and the events; unknown fields stay unknown.
 
 The check writes each request and each run's swap and lowest `MemAvailable` to `results.jsonl`, and `summary.md`:
 the steps with their verdicts and a table of every run (arm, configuration, start time, each scenario's time, first
@@ -435,3 +444,24 @@ commit ID to `--head` to flag a report that tested a different commit.
 
 Exit code 0 means the report was produced, even if the saved check failed or stopped early. Invalid arguments,
 an invalid inventory, a directory with no recognized evidence or a file read or write error give exit code 2.
+
+### Replay, controlled tape and paired costs
+
+[`tools.verify_replay`](../tools/verify_replay.py) is the replay state machine. Fixed-history mode sends each
+recorded request body unchanged, keeps the injected delay separate from engine response time and records a break
+when the generated answer differs from the next recorded history. Closed-loop mode follows model-generated history,
+assembles streamed tool calls, validates each call against the deterministic fixture and returns only its matching
+saved result. Wrong calls, unsupported branches and truncation stop credit separately. Sampling flags are copied
+from the supplied body unchanged. The host tests drive both modes with fake streams.
+
+[`tools.verify_tape`](../tools/verify_tape.py) checks a controlled tape and checkpoint-restore experiment. Each step
+records the unforced target scores and draft proposals before a forced token advances. Comparisons reject different
+positions, tokens, scores, draft state, work, placement, prompt pieces and backing; restored runs must show their own
+reset and restore and no silent full prefill. A second continuation from the same clean boundary must match the first.
+Identities bind the arm, binary, model, tokenizer, prefix, settings and device layout, so cross-arm reuse is rejected.
+The cost profile includes loads, save, restore and resets and reports the break-even continuation count. Checkpoint
+reuse stays diagnostic only and is disabled for acceptance: restore resets drafting and omits the last row's logits.
+
+[`tools.verify_costs`](../tools/verify_costs.py) defines paired text-only and multimodal image cases under default
+and staged backing, distinguishing cold encode, repeated encode and cache hit, with encoder and load time separate.
+It also compares instrumentation enabled and disabled only on identical binaries; missing metrics stay unknown.
