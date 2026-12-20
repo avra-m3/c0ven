@@ -111,7 +111,7 @@ and [Apache 2.0 for Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378
 | The Qwen4 BF16 base dump, `qwen4-kl-base-bf16.bin` (41 MB) | committed, `reference/` ([REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-qwen4-base)) | absolute path from CMake |
 | llama.cpp's KL base (8.1 GB) | not distributed, and read by no check; [REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md) says how to make it | `FLASH_REF_DIR` |
 | The check's long prompts, `check/long-255k.json` and `check/prompts-2x240k.json` (0.8 and 1.6 MB) | committed, `reference/check/` | `FLASH_REF_DIR`, default `reference/` |
-| Long-position references: `long-set.jsonl`, `flash-next-long-bf16.bin` and `qwen4-long-bf16.bin` | `reference/long/` when the reference bundle is present | `tools.check_long`, `kl_test --long` |
+| Long-position references: `long-set.jsonl`, `flash-next-long-bf16.bin` and `qwen4-long-bf16.bin` | committed, `reference/long/` ([REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-long-position-references)) | `tools.check_long`, `kl_test --long` |
 | Flash-Next encoder rows | `reference/vision` | CMake; the runner accepts `FLASH_REF_DIR/vision` after checking the pins |
 | Qwen4 encoder rows | `reference/qwen4/vision` in the checkout | absolute path from CMake |
 | The model | the machine, `/models` in the container ([MODEL_FILES.md](MODEL_FILES.md)) | `FLASH_MODEL_DIR`, default `/models` |
