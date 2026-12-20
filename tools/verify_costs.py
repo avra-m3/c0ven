@@ -68,7 +68,8 @@ class ImageSample:
 
 @dataclass(frozen=True)
 class ImageComparison:
-    """Text-only versus multimodal for one paired case, with encoder and load time reported separately."""
+    """Text-only versus multimodal for one paired case that passed every check, with encoder and load time reported
+    separately. backing and phase are the observed values, which matched the case."""
 
     key: str
     paired: str
@@ -78,12 +79,14 @@ class ImageComparison:
     request_delta_ns: int | None
     load_delta_ns: int | None
     cached_tokens: int | None
-    issues: tuple[str, ...]
 
 
 @dataclass(frozen=True)
 class ImageMatrix:
-    """Comparisons for every complete pair and problems that prevent a comparison."""
+    """Comparisons for pairs that passed, and every problem that blocked a pair, each prefixed by its case key.
+
+    A blocked pair has no comparison, so it shows neither its labels nor a time difference.
+    """
 
     comparisons: tuple[ImageComparison, ...]
     issues: tuple[str, ...]
@@ -105,7 +108,9 @@ def compare_image_matrix(
 ) -> ImageMatrix:
     """Pair text-only and multimodal samples by case key.
 
-    Reject missing partners, duplicate samples and mixed binaries.
+    Reject missing partners, duplicate samples, mixed binaries and any unobserved or mismatched transfer mode, phase
+    or cache use. The engine reports no encode phase or encoder time, so only a cache hit, seen from cached tokens,
+    can be observed live; first and repeated encoding pairs stay blocked until something observes their phase.
     """
     by_key: dict[str, ImageSample] = {}
     issues: list[str] = []
@@ -178,17 +183,21 @@ def compare_image_matrix(
             local.append(f"unexpected finish {right.finish!r}")
         if left.encoder_ns is not None:
             local.append("text-only sample reported encoder time")
+        if local:
+            issues.extend(f"{case.key}: {reason}" for reason in local)
+            continue
+        if right.backing is None or right.phase is None:  # unreachable: both are checked above
+            continue
         comparisons.append(
             ImageComparison(
                 case.key,
                 partner.key,
-                case.backing,
-                partner.phase,
+                right.backing,
+                right.phase,
                 right.encoder_ns,
                 _difference(right.request_ns, left.request_ns),
                 _difference(right.load_ns, left.load_ns),
                 right.cached_tokens,
-                tuple(local),
             )
         )
     return ImageMatrix(tuple(comparisons), tuple(issues))

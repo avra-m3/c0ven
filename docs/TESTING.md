@@ -477,9 +477,10 @@ disabled for acceptance: restore resets drafting and omits the last row's scores
 [`tools.verify_costs`](../tools/verify_costs.py) defines paired text-only and image cases under default card-to-card
 transfers and transfers staged through host memory, separating first image encoding, repeated encoding and cached
 prompt reuse. A sample's transfer mode, phase, encoder time and cache use must be observed from the run; case labels
-are never copied into samples. Missing observations stay unknown and block a comparison. It also compares timing
-collection enabled and disabled only on identical builds. The live cost driver observes transfer mode from the
-server startup log, marks cache-hit only when cached tokens are observed, and leaves encoder time unobserved.
+are never copied into samples. A pair with any missing or mismatched observation is blocked: it gets no comparison,
+so it shows neither labels nor a time difference, and its problems are listed with the matrix's issues. The engine
+reports no encode phase and no encoder time, so a live run can observe only cache hits, from cached tokens; first
+and repeated encoding stay blocked. Timing collection enabled and disabled is compared only on identical builds.
 
 [`tools.verify_picks`](../tools/verify_picks.py) parses the core's diagnostic `ENGINE_AUDIT_PICKS=1` `PICK` lines
 into typed `Pick` events carrying the caller's request identity. The flag is off by default and diagnostics only;

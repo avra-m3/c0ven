@@ -62,8 +62,6 @@ def test_matrix_pairs_samples_and_keeps_encoder_and_load_separate():
     hit = next(c for c in report.comparisons if c.phase == "cache-hit" and c.backing == "default")
     assert hit.cached_tokens == 50
     assert hit.encoder_ns == 0
-    assert not hit.issues
-    assert not cold.issues
 
 
 def test_matrix_rejects_missing_pairs_mixed_binaries_and_zero_cache_hit():
@@ -84,10 +82,11 @@ def test_matrix_rejects_missing_pairs_mixed_binaries_and_zero_cache_hit():
         ),
     ]
     report = compare_image_matrix(pair, both)
-    comparison = report.comparisons[0]
-    assert "different binaries" in comparison.issues
-    assert "multimodal: cache hit reported no cached tokens" in comparison.issues
-    assert "cache hit ran the encoder" in comparison.issues
+    key = pair[0].key
+    assert not report.comparisons
+    assert f"{key}: different binaries" in report.issues
+    assert f"{key}: multimodal: cache hit reported no cached tokens" in report.issues
+    assert f"{key}: cache hit ran the encoder" in report.issues
     assert "different binaries in one image comparison" in report.issues
     unknown = compare_image_matrix(
         pair,
@@ -96,10 +95,10 @@ def test_matrix_rejects_missing_pairs_mixed_binaries_and_zero_cache_hit():
             ImageSample(pair[1].key, HASH, request_ns=12),
         ],
     )
-    assert unknown.comparisons[0].encoder_ns is None
-    assert unknown.comparisons[0].request_delta_ns == 2
-    assert "text: backing not observed" in unknown.comparisons[0].issues
-    assert "multimodal: phase not observed" in unknown.comparisons[0].issues
+    # A blocked pair shows no labels and no time difference; its problems are listed at the top level.
+    assert not unknown.comparisons
+    assert f"{key}: text: backing not observed" in unknown.issues
+    assert f"{key}: multimodal: phase not observed" in unknown.issues
     missing_hash = compare_image_matrix(
         pair,
         [
@@ -107,7 +106,8 @@ def test_matrix_rejects_missing_pairs_mixed_binaries_and_zero_cache_hit():
             ImageSample(pair[1].key, "", backing="default", phase="cache-hit", cached_tokens=50),
         ],
     )
-    assert "missing or invalid binary hash" in missing_hash.comparisons[0].issues
+    assert not missing_hash.comparisons
+    assert f"{key}: missing or invalid binary hash" in missing_hash.issues
     count = compare_image_matrix(
         pair,
         [
@@ -115,7 +115,8 @@ def test_matrix_rejects_missing_pairs_mixed_binaries_and_zero_cache_hit():
             ImageSample(pair[1].key, HASH, backing="default", phase="cache-hit", cached_tokens=50, samples=2),
         ],
     )
-    assert "sample counts differ (1 != 2)" in count.comparisons[0].issues
+    assert not count.comparisons
+    assert f"{key}: sample counts differ (1 != 2)" in count.issues
 
 
 def test_instrumentation_overhead_requires_same_binary_and_reports_unknown():
