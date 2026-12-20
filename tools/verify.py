@@ -19,6 +19,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass
 from importlib.machinery import PathFinder
 from pathlib import Path
+from subprocess import PIPE, Popen
 from typing import Any, Literal, Protocol, cast
 
 _ROOT = Path(__file__).absolute().parents[1].resolve()
@@ -900,8 +901,13 @@ def _recover_reservation(directory: Path, tracker: HostGuard, cap: float | None)
     pages = start.get("pswpout")
     if type(pages) is not int or not 0 <= pages <= tracker.started_pages:
         raise ValueError("reservation swap counter reset")
-    # There is no trustworthy stop time after a kill. Charge the entire gap through the next lock acquisition.
     now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    detection = directory / "detected.json"
+    if detection.exists(follow_symlinks=False):
+        detected = parse(raw(detection)).get("boot_ns")
+        if type(detected) is not int or not 0 <= detected <= now:
+            raise ValueError("invalid reservation stop time")
+        now = detected
     elapsed = 0.0
     total = 0
     checkpoints = [start, *(parse(raw(path)) for path in directory.glob("sample-*.json"))]
@@ -923,7 +929,7 @@ def _recover_reservation(directory: Path, tracker: HostGuard, cap: float | None)
 
 @contextmanager
 def _standalone_guard(
-    root: Path, floor_gib: float, swap_limit: int, cap: float | None, reconcile_reason: str | None
+    root: Path, floor_gib: float, swap_limit: int, cap: float | None, reconcile_reason: str | None, *, lock_fd: int
 ) -> Generator[tuple[HostGuard, Callable[[], Boundary]]]:
     # Include the cost of cleanup and interruptions outside the leg boundaries.
     boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
@@ -966,11 +972,18 @@ def _standalone_guard(
         publish(directory / f"sample-{samples}.json", encode(dict(boot_ns=stamp, boundary=asdict(boundary))))
         return boundary
 
-    try:
-        tracker.guard()
-        yield tracker, sample
-    finally:
-        publish(directory / "end.json", encode(asdict(tracker.boundary())))
+    # Inheriting the lock prevents a fast resume from racing the observer's final timestamp.
+    with Popen(
+        [sys.executable, "-I", "-S", _ROOT / "tools/verify_files.py", directory],
+        stdin=PIPE,
+        pass_fds=(lock_fd,),
+        start_new_session=True,
+    ):
+        try:
+            tracker.guard()
+            yield tracker, sample
+        finally:
+            publish(directory / "end.json", encode(asdict(tracker.boundary())))
 
 
 def _build_digest(tree: Path) -> str:
@@ -1055,11 +1068,11 @@ def _check_args(offline: Plan, root: Path, target: verify_hardware.Target, floor
 
 
 @contextmanager
-def _locked(path: Path) -> Generator[None]:
+def _locked(path: Path) -> Generator[int]:
     with path.open("a+b") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
-            yield
+            yield handle.fileno()
         finally:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
@@ -1093,9 +1106,12 @@ def _standalone_reservation(
     reconcile_reason: str | None,
 ) -> Generator[Reservation]:
     with (
-        _locked(root / ".lock"),
-        _standalone_guard(root, floor_gib, swap_limit, offline.inputs["cap"], reconcile_reason) as (tracker, sample),
+        _locked(root / ".lock") as lock_fd,
+        _standalone_guard(
+            root, floor_gib, swap_limit, offline.inputs["cap"], reconcile_reason, lock_fd=lock_fd
+        ) as held,
     ):
+        tracker, sample = held
         eligible = offline.admit_reserved(tracker.guard)
         target = eligible.target
         transport = "staged" if all(card.host_flag_polling for card in target.cards) else "peer"

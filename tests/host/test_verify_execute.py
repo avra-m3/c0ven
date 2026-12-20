@@ -6,6 +6,7 @@ import json
 import multiprocessing
 import os
 import signal
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
@@ -693,16 +694,18 @@ def test_exhausted_reservation_blocks_new_gpu_tests(
     assert not (root / "block-1-attempt-2").exists()
 
 
-def _kill_second_server(root: Path, offline_id: str):
+def _kill_second_server(root: Path, offline_id: str, duration: int):
+    os.setsid()
     launches: list[dict[str, Any]] = []
+    origin = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - duration * 10**9
 
     def kill(leg: int, _request: int) -> float:
         if leg == 2:
-            os.kill(os.getpid(), signal.SIGKILL)
+            os.killpg(os.getpid(), signal.SIGKILL)
         return 0
 
     def boot_time(_clock: int) -> int:
-        return (100 + 10 * len(launches)) * 10**9
+        return origin + 10 * len(launches) * 10**9
 
     with (
         patch.object(verify, "_commit", return_value=REVISION),
@@ -723,14 +726,15 @@ def _kill_second_server(root: Path, offline_id: str):
             _execute(root, offline_id, plan, history=None, standalone=True, launches=launches, response_delay=kill)
 
 
-@pytest.mark.parametrize("stop", ["resume", "time", "swap"])
+@pytest.mark.parametrize("stop", ["resume", "time", "swap", "wait"])
 def test_reconcile_sigkill_mid_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, stop: str):
     args, probe, gpu, eligible = calibrated
-    options = (*args, "--cap", "70") if stop == "time" else args[:2]
+    options = (*args, "--cap", "70") if stop in ("time", "wait") else args[:2]
     plan, root, offline_id = _plan(tmp_path, monkeypatch, *options)
     probe.return_value = replace(eligible, plan_id=plan.plan_id)
     monkeypatch.chdir(plan.inputs["b"])
-    child = multiprocessing.get_context("spawn").Process(target=_kill_second_server, args=(root, offline_id))
+    duration = 71 if stop == "time" else 21
+    child = multiprocessing.get_context("spawn").Process(target=_kill_second_server, args=(root, offline_id, duration))
     child.start()
     child.join(timeout=30)
     if child.is_alive():
@@ -749,9 +753,10 @@ def test_reconcile_sigkill_mid_block(tmp_path: Path, monkeypatch: pytest.MonkeyP
         return _execute(root, offline_id, plan, history=None, standalone=True, launches=launches, reconcile=reason)
 
     reason = "operator confirmed the kill"
+    later = time.clock_gettime_ns(time.CLOCK_BOOTTIME) + 3600 * 10**9
     with (
         patch.object(verify, "_swap_pages", return_value=111 if stop == "swap" else 107),
-        patch.object(check.time, "clock_gettime_ns", return_value=(171 if stop == "time" else 121) * 10**9),
+        patch.object(check.time, "clock_gettime_ns", return_value=later),
     ):
         with pytest.raises(ValueError, match="--reconcile"):
             resume(None)
@@ -768,7 +773,7 @@ def test_reconcile_sigkill_mid_block(tmp_path: Path, monkeypatch: pytest.MonkeyP
                 resume(reason)
         assert not end.exists()
         gpu.assert_not_called()
-        if stop != "resume":
+        if stop in ("time", "swap"):
             for confirmation in (reason, None):
                 with pytest.raises(ValueError, match="time cap exceeded" if stop == "time" else "swap limit exceeded"):
                     resume(confirmation)
@@ -778,7 +783,7 @@ def test_reconcile_sigkill_mid_block(tmp_path: Path, monkeypatch: pytest.MonkeyP
         state = resume(reason)
     assert state.completed
     assert state.last.pages == 7
-    assert state.last.elapsed >= 61
+    assert 61 <= state.last.elapsed < 70
     assert parse(raw(end))["elapsed"] >= 21
     assert parse(raw(end))["pages"] == 7
     assert raw(first / "events.jsonl") == events

@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import re
+import sys
+import time
 from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -44,6 +46,15 @@ def sync_directory(directory: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+if __name__ == "__main__":
+    # The writer belongs only to the runner. EOF also wakes this separate session after a process-group kill.
+    directory = Path(sys.argv[1])
+    sys.stdin.buffer.read(1)
+    detected = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    if not (directory / "end.json").exists():
+        publish(directory / "detected.json", encode({"boot_ns": detected}))
 
 
 def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
