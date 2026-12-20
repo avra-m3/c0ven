@@ -608,15 +608,15 @@ void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_
   std::vector<ze_event_handle_t> w(wait);
   uint64_t *pair = nullptr;
   if (profile && profile->ticks) {
-    if (in_order_ && profile->launches.size() < profile->capacity) {
+    if (card_ == 0 && profile->launches.size() < profile->capacity) {
       pair = profile->ticks + 2 * profile->launches.size();
       timestamp(pair);
-    } else {
+    } else if (card_ == 0) {
       ++profile->dropped;
     }
   }
   ZE_CHECK(zeCommandListAppendLaunchKernel(list_, k, &g, signal, (uint32_t)w.size(), w.empty() ? nullptr : w.data()));
-  if (!in_order_ && (!together_ || trace_)) barrier();
+  if (!in_order_ && (!together_ || trace_ || pair)) barrier();
   if (pair) timestamp(pair + 1);
   const bool tracing = trace_ && trace_names_.size() + 1 < trace_cap_;
   if (tracing || pair) {
