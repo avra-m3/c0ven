@@ -1,6 +1,7 @@
 """Render a private verification run directory as report.json and summary.md, offline."""
 
 import os
+import re
 import statistics
 import tempfile
 from pathlib import Path
@@ -9,6 +10,11 @@ from typing import Any
 from tools.verify_files import digest, encode, parse, raw, require
 
 Rec = dict[str, Any]
+
+
+def _reason(text: str) -> str:
+    # A filename can contain spaces. Keep the diagnosis before the path, not the rest of the line.
+    return re.sub(r"""(?<![\w.])['"]?(?:[A-Za-z]:[\\/]|/)[^\n]*""", "[path]", text)
 
 
 def _sealed(path: Path, required: tuple[str, ...]) -> Rec:
@@ -44,7 +50,7 @@ def _attempts(root: Path) -> list[Rec]:
                 outcome_path,
                 ("version", "plan_id", "block", "attempt", "start", "kind", "reason", "end", "sha256"),
             )
-            row.update(status=outcome["kind"], end=outcome["end"], reason=outcome["reason"])
+            row.update(status=outcome["kind"], end=outcome["end"], reason=_reason(outcome["reason"]))
             receipt_path = directory / "receipt.json"
             sealed = directory / "sealed"
             if receipt_path.exists():
@@ -64,7 +70,7 @@ def _attempts(root: Path) -> list[Rec]:
                 )
                 row.update(
                     slower=receipt["slower"],
-                    candidate_failures=receipt["candidate_failures"],
+                    candidate_failures=[_reason(reason) for reason in receipt["candidate_failures"]],
                     artifacts=receipt["artifacts"],
                 )
                 if "receipt_sha256" in outcome:
@@ -264,7 +270,7 @@ def build(root: Path) -> tuple[Rec, str]:
             "target": inputs["target"],
             "cap": inputs["cap"],
             "cases": inputs["cases"],
-            "skipped": inputs.get("skips", {}),
+            "skipped": {case: _reason(reason) for case, reason in inputs.get("skips", {}).items()},
         },
         "coverage": {"blocks": blocks, "attempts": attempts},
         "metrics": metrics,
@@ -306,7 +312,7 @@ def build(root: Path) -> tuple[Rec, str]:
         )
     if inputs.get("skips"):
         lines += ["", "Skipped cases:", ""]
-        lines += [f"- {name}: {reason}" for name, reason in sorted(inputs["skips"].items())]
+        lines += [f"- {name}: {reason}" for name, reason in sorted(report["plan"]["skipped"].items())]
     if metrics:
         lines += [
             "",

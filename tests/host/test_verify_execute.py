@@ -466,13 +466,17 @@ def test_arm_failure_is_a_terminal_result(tmp_path: Path, monkeypatch: pytest.Mo
 def test_io_error_is_an_interruption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     plan, root, offline_id = _plan(tmp_path, monkeypatch)
     with (
-        patch.object(check.Check, "served", side_effect=OSError("log unavailable")),
+        patch.object(check.Check, "served", side_effect=OSError(f"log unavailable: '{root}/private log'")),
         pytest.raises(OSError, match="log unavailable"),
     ):
         _execute(root, offline_id, plan, history=None)
     outcome = parse(raw(root / "block-1-attempt-1/outcome.json"))
     assert outcome["kind"] == "interrupted"
-    assert "log unavailable" in outcome["reason"]
+    assert str(root) in outcome["reason"]
+    report, summary = verify_report.build(root)
+    assert report["coverage"]["blocks"][0]["reason"].endswith("log unavailable: [path]")
+    assert str(root) not in summary
+    assert str(root) not in str(report)
     assert _execute(root, offline_id, plan, history=None, tick_start=3).completed
 
 
