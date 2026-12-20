@@ -151,24 +151,35 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
     list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_gather_bf16"),
                 {input, asg, ranks, width, uint32_t(decode), src}, width / 128, n, 1, 128);
 
-    auto product = [&](uint32_t out, uint32_t k, uint64_t offset) {
-      if (!decode) {
-        list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_mxfp4_t"),
-                    {cache, s.slot_stride, offset, batch, num, out, k, packed, fp}, out / 64, count, 1, 64);
-        return;
-      }
-      // Both projections are single matrices. The gate/up kernel would also apply SwiGLU.
-      s.decode_product(list, cache, batch, num, n, count, largest, out, k, offset, fp);
-    };
-    product(s.local_hidden, width, 0);
-    if ((n * s.local_hidden) % 512 == 0)
-      list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate4"), {fp, src, decode ? 0u : 1u},
-                  n * s.local_hidden / 512, 1, 1, 128);
-    else
-      list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate"), {fp, src, decode ? 0u : 1u},
-                  n * s.local_hidden / 128, 1, 1, 128);
-    product(width, s.local_hidden, s.slot_stride / 2);
-    list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_scatter_f32"), {fp, asg, width, output}, width / 128, n, 1, 128);
+    if (!decode && (s.local_hidden % 128 == 0) && (width % 128 == 0)) {
+      // Prompt fused path: W1 + softcapped_relu2 -> FP16 into fp (reused as half buffer),
+      // then W2 + indirect scatter directly into output (drops ffn_activate4 + moe_scatter_f32).
+      list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_mxfp4_w1_act"),
+                  {cache, s.slot_stride, uint64_t(0), batch, num, s.local_hidden, width, packed, fp},
+                  s.local_hidden / 128, count, 1, 64);
+      list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_mxfp4_w2_scatter"),
+                  {cache, s.slot_stride, s.slot_stride / 2, batch, num, width, s.local_hidden, fp, asg, output},
+                  width / 128, count, 1, 64);
+    } else {
+      auto product = [&](uint32_t out, uint32_t k, uint64_t offset) {
+        if (!decode) {
+          list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_mxfp4_t"),
+                      {cache, s.slot_stride, offset, batch, num, out, k, packed, fp}, out / 64, count, 1, 64);
+          return;
+        }
+        // Both projections are single matrices. The gate/up kernel would also apply SwiGLU.
+        s.decode_product(list, cache, batch, num, n, count, largest, out, k, offset, fp);
+      };
+      product(s.local_hidden, width, 0);
+      if ((n * s.local_hidden) % 512 == 0)
+        list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate4"), {fp, src, decode ? 0u : 1u},
+                    n * s.local_hidden / 512, 1, 1, 128);
+      else
+        list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate"), {fp, src, decode ? 0u : 1u},
+                    n * s.local_hidden / 128, 1, 1, 128);
+      product(width, s.local_hidden, s.slot_stride / 2);
+      list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_scatter_f32"), {fp, asg, width, output}, width / 128, n, 1, 128);
+    }
     first += n;
     host += metadata(n);
   }

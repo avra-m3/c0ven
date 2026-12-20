@@ -297,6 +297,8 @@ struct Moe::Impl {
     if (!prefetched.to_copy.empty()) {
       auto &s0 = first.staging(full_stage_slots);
       auto &s1 = second->staging(full_stage_slots);
+      ZE_CHECK(zeEventHostReset(s0.events[0]));
+      ZE_CHECK(zeEventHostReset(s1.events[0]));
       prefetched.copy_done = std::async(std::launch::async, [this, &s0, &s1] {
         const auto bytes = Experts::slot_bytes / 2;
         pool.run(2, [&](uint64_t c) {
@@ -306,6 +308,7 @@ struct Moe::Impl {
             s.copy.copy(s.weights + pos * bytes, e->data + c * bytes, bytes);
           }
           s.copy.synchronize();
+          ZE_CHECK(zeEventHostSignal(s.events[0]));
         });
       });
     }
@@ -328,11 +331,6 @@ struct Moe::Impl {
     t.host = prefetched.host_asg;
     t.staged_host = prefetched.staged_host;
     t.copy_bytes = t.staged_host * Experts::slot_bytes;
-    if (prefetched.copy_done.valid()) {
-      prefetched.copy_done.get();
-      t.copy_ms = ms(Clock::now() - prefetched.copy_start);
-      t.overlap_ms = t.copy_ms;
-    }
     pair->begin();
     for (uint32_t c = 0; c < 2; ++c) {
       auto &l = lane(c);
@@ -341,14 +339,17 @@ struct Moe::Impl {
       list.timestamp(l.ts);
       list.barrier();
       l.gpu.record(list, cache[c], n, prefetched.hits, l.down, l.products, false, 0);
-      if (!prefetched.staged.empty())
-        l.gpu.record(list, l.staging(full_stage_slots).weights, n, prefetched.staged, l.down, l.products, false,
-                     prefetched.hits.size());
-      list.barrier();
-      list.timestamp(l.ts + 1);
       hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", l.read, l.norm);
       auto *out_pkt = l.remote + size_t(n) * (D + E);
       l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D);
+      if (!prefetched.staged.empty()) {
+        auto &st = l.staging(full_stage_slots);
+        list.wait({st.events[0]});
+        list.barrier();
+        l.gpu.record(list, st.weights, n, prefetched.staged, l.down, l.products, false, prefetched.hits.size());
+      }
+      list.barrier();
+      list.timestamp(l.ts + 1);
       list.launch(hc.lib.get(c, "router_bf16", "route_sum_local"),
                   {l.products, l.gate.weights, out_pkt}, n * D / 128, 1, 1, 128);
       pair->exchange(c, 0, lane(1 - c).remote, out_pkt, size_t(n) * (D + E) * sizeof(float));
@@ -361,6 +362,11 @@ struct Moe::Impl {
                   n * E / 128, 1, 1, 128);
     }
     pair->run();
+    if (prefetched.copy_done.valid()) {
+      prefetched.copy_done.get();
+      t.copy_ms = ms(Clock::now() - prefetched.copy_start);
+      t.overlap_ms = t.copy_ms;
+    }
     t.wall_ms = ms(Clock::now() - start);
     t.gpu_bytes = t.gpu * Experts::slot_bytes;
     t.host_bytes = t.host * Experts::slot_bytes;
