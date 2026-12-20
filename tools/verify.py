@@ -320,6 +320,13 @@ class Plan:
         )
         if len(self.all_served) > 1:
             row["contracts"] = [asdict(contract) for contract in self.all_served]
+        if name := self.inputs.get("isolate"):
+            grouped = next(
+                i for i, block in enumerate(self.budget.blocks, 1) if any(c.workload == name for c in block.cases)
+            )
+            row["grouping_control"] = dict(
+                case=name, grouped=grouped, isolated=len(self.budget.blocks), tolerance=check.SPREAD[name]
+            )
         if self.calibration:
             row["history_comparison"] = self.calibration.comparison.plan_id
             row["setup_s"] = self.calibration.setup
@@ -538,6 +545,14 @@ def _assemble(inputs: check.Rec) -> Plan:
     mandatory = inputs.get("mandatory", list(check.QUICK))
     require(type(mandatory) is list and set(mandatory) <= set(names), "invalid mandatory cases")
     cases = _cases(tuple(names), frozenset(mandatory))
+    if (isolate := inputs.get("isolate")) is not None:
+        require(isolate in check.QUICK, "unknown grouping control")
+        grouped = [case for group in verify_budget.groups(cases) if len(group) > 1 for case in group]
+        source = next((case for case in grouped if case.workload == isolate), None)
+        if source is None:
+            raise ValueError(f"--isolate {isolate} must belong to a group of two or more selected cases")
+        # The requested control has its own receipt and history key, but exactly the original leg setup.
+        cases += (Case(f"isolated:{isolate}", source.setup, True, f"check order/cache effects on {isolate}"),)
     engine_arg = inputs.get("engine_arg", [])
     require(
         type(engine_arg) is list and all(type(flag) is str and flag.strip() for flag in engine_arg),
@@ -569,7 +584,7 @@ def _assemble(inputs: check.Rec) -> Plan:
             command(inputs["a"], group[0].setup.config),
             command(inputs["b"], group[0].setup.config),
             warm,
-            tuple(_streams(case.workload, messages, ref_dir) for case in group),
+            tuple(_streams(case.scenario, messages, ref_dir) for case in group),
         )
         for group in verify_budget.groups(cases)
     )
@@ -667,6 +682,7 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
             seed=str(seed) if seed else None,
             seed_files=seed_files,
             history=str(args.history.resolve()) if args.history else None,
+            isolate=args.isolate,
         )
     )
 
@@ -1162,6 +1178,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--engine-arg", action="append", default=[], help="engine flag for both arms; use --engine-arg=FLAG")
     p.add_argument("--seed", type=Path, help="initial cache directory (defaults to the server cache at admission)")
     p.add_argument("--history", type=Path, help="private completed run directory for matching local time estimates")
+    p.add_argument("--isolate", choices=check.QUICK, help="repeat a grouped case in a fresh ABBA block")
     p.add_argument(
         "--target", type=float, default=None, help="soft target in seconds (screen 240, standard 900, extended 1800)"
     )

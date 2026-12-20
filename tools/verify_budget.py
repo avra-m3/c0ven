@@ -59,6 +59,11 @@ class Case:
     reason: str
     share: bool = False
 
+    @property
+    def scenario(self) -> str:
+        """Server scenario, retaining the original prompt tags for an isolated control."""
+        return self.workload.removeprefix("isolated:")
+
 
 def groups(cases: tuple[Case, ...]) -> tuple[tuple[Case, ...], ...]:
     """Pack adjacent compatible cases in input order. Reject duplicate or unnamed work and missing reasons."""

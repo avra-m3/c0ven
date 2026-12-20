@@ -276,7 +276,7 @@ def _evidence(
     contract = plan.served[block - 1]
     if contract is None:
         raise ValueError("only a complete ABBA block can be reused")
-    names = tuple(c.workload for c in cases)
+    names = tuple(c.scenario for c in cases)
     config = cases[0].setup.config
     profile = plan.block_profile(block)
     expected_seed = _digest(_encode(dict(plan.seed_files)))
@@ -708,7 +708,7 @@ def run_block(
     cases = ordered[block - 1]
     contract = plan.served[block - 1]
     config = cases[0].setup.config
-    names = tuple(case.workload for case in cases)
+    names = tuple(case.scenario for case in cases)
     if contract is None or config not in check.CONFIGS:
         raise ValueError("expected a served ABBA configuration")
     _require(
