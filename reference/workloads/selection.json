@@ -1,0 +1,201 @@
+{
+  "version": 1,
+  "seed": "coding-1",
+  "recipe": "python -m tools.workloads CACHE OUT --download",
+  "sources": {
+    "default.parquet": [
+      "https://huggingface.co/datasets/nvidia/Open-SWE-Traces/resolve/ff9795fd83e47a856aacbbe8c3775ba5ec3100c8",
+      "3d7de59f88baec7c9cac9724395c714f65d7c086754596d672488a9baf86084c"
+    ],
+    "medium.parquet": [
+      "https://huggingface.co/datasets/nvidia/Open-SWE-Traces/resolve/ff9795fd83e47a856aacbbe8c3775ba5ec3100c8",
+      "8fa30bf0ab0c6b1bbe5212b01de39c79c0ae7b35f1dd51df5b49d50008b118fa"
+    ],
+    "rounds.parquet": [
+      "https://huggingface.co/datasets/UW-SyFI/TraceLab/resolve/v0.0.2/data/v0.0.2/rounds/train.parquet",
+      "cb8c2b1d23307090c8057c747f955663bacde16a49f84a3c5071a1e2e96a7ab8"
+    ],
+    "tool_calls.parquet": [
+      "https://huggingface.co/datasets/UW-SyFI/TraceLab/resolve/v0.0.2/data/v0.0.2/tool_calls/train.parquet",
+      "7186e0d86d3d870e5b374cc29678a4754fcb789ebee4f5ad86461dd02db6f68b"
+    ],
+    "timing_events.parquet": [
+      "https://huggingface.co/datasets/UW-SyFI/TraceLab/resolve/v0.0.2/data/v0.0.2/timing_events/train.parquet",
+      "a207499989d4f004a6807698c33ad6da57cd30fd45404188bf8593fc4d3b9296"
+    ],
+    "iq3.header": [
+      "https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/resolve/ed59f92082b1e93c0e96d60a8b11aab089b52f09/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+      "5d071ae2f15ef134cdc409e602717a8766479e003d670d5565542842003e3b06"
+    ]
+  },
+  "gguf_header_bytes": 10946752,
+  "tokens_sha256_format": "SHA-256 of compact JSON array of input token IDs, no trailing newline",
+  "config": "v2.0",
+  "catalog": "https://huggingface.co/api/datasets/nvidia/Open-SWE-Traces/revision/ff9795fd83e47a856aacbbe8c3775ba5ec3100c8?blobs=true",
+  "attribution": "Excerpts adapted from NVIDIA Open-SWE-Traces and aggregate statistics from TraceLab © 2026 SyFI Lab, University of Washington. CC BY 4.0 https://creativecommons.org/licenses/by/4.0/",
+  "settings": {
+    "temperature": 1.0,
+    "top_p": 0.949999988079071,
+    "top_k": 20,
+    "min_p": 0.0,
+    "penalty_last_n": 0,
+    "penalty_repeat": 1.0,
+    "penalty_freq": 0.0,
+    "penalty_present": 0.0,
+    "seed": 0
+  },
+  "original_sampling": null,
+  "state": "cold per case, sequential fixed history",
+  "timing": "synthetic zero delay after completion",
+  "tool_schema": "request.tools",
+  "linkage": "Infer missing result IDs only for one outstanding call; stop at ambiguous histories.",
+  "assertions": [
+    "no truncation",
+    "validate calls against request.tools"
+  ],
+  "task_success_oracle": null,
+  "cases": [
+    {
+      "repo": "googleapis/python-documentai-toolbox",
+      "license": "Apache-2.0",
+      "language": "python",
+      "instance_id": "googleapis_python-documentai-toolbox_pr7",
+      "trajectory_id": "00cf97f0-0e21-4a44-a6b0-9f754836e752",
+      "partition": "qwen38_flash_next/scale-swe/train-00000-of-00007.parquet",
+      "category": "feature-request",
+      "teacher": {
+        "name": "Qwen3.8-Flash-Next",
+        "enable_thinking": true,
+        "reasoning_effort": "xhigh"
+      },
+      "resolved": 0,
+      "id": "00cf97f0-0e21-4a44-a6b0-9f754836e752:reasoning-edit:44",
+      "class": "reasoning-edit",
+      "role": "routine",
+      "result_tokens": null,
+      "turns": [
+        {
+          "index": 44,
+          "input_sha256": "6feb5e59e42bd0f1326c2a0e6ac16e3da041985e4d53a754f306c0967bd59610",
+          "tokens_sha256": "3e677f9fc9439e494b910741bfeed9a9f2b30ea62a0df66a4f78ca3b7c2a91f2",
+          "input_tokens_total": 25201,
+          "prefix_tokens": 0,
+          "newly_append_tokens": 25201,
+          "output_tokens": 553,
+          "draft_positions": 552,
+          "tools": [],
+          "response_type": "text",
+          "finish_reason": null,
+          "terminal_text": true
+        }
+      ]
+    },
+    {
+      "repo": "platers/obsidian-linter",
+      "license": "MIT",
+      "language": "ts",
+      "instance_id": "platers__obsidian-linter-1119",
+      "trajectory_id": "e1bf0270-11ca-4d92-9f5d-37faeee9b5fc",
+      "partition": "qwen38_flash_next/swe-rebench-v2/thinking-medium/train-00000-of-00008.parquet",
+      "category": "bug-fix",
+      "teacher": {
+        "name": "Qwen3.8-Flash-Next",
+        "enable_thinking": true,
+        "reasoning_effort": "medium"
+      },
+      "resolved": 1,
+      "id": "e1bf0270-11ca-4d92-9f5d-37faeee9b5fc:short-tools:2",
+      "class": "short-tools",
+      "role": "routine",
+      "result_tokens": 872,
+      "turns": [
+        {
+          "index": 2,
+          "input_sha256": "53e2f87a8158c3d7dc67412e471c37afeffa45785c7b7f8cee59acbda37478b9",
+          "tokens_sha256": "5a4797dd9258aedb7ef9849e787e9bd739afb1c071e3915d4bc9dc14afa506ef",
+          "input_tokens_total": 7790,
+          "prefix_tokens": 0,
+          "newly_append_tokens": 7790,
+          "output_tokens": 111,
+          "draft_positions": 110,
+          "tools": [
+            "bash"
+          ],
+          "response_type": "tool_calls",
+          "finish_reason": null,
+          "terminal_text": false
+        },
+        {
+          "index": 4,
+          "input_sha256": "2b8f1a03f145778d04395cb314b6e231991f4a369b8996461c6fe6b8d2aca0d5",
+          "tokens_sha256": "e99d73e97c3bccdca37c4529b70373a320923bcad8f60cb6c72728bf63511e78",
+          "input_tokens_total": 8788,
+          "prefix_tokens": 7790,
+          "newly_append_tokens": 998,
+          "output_tokens": 57,
+          "draft_positions": 56,
+          "tools": [
+            "bash"
+          ],
+          "response_type": "tool_calls",
+          "finish_reason": null,
+          "terminal_text": false
+        }
+      ]
+    },
+    {
+      "repo": "planetlabs/gpq",
+      "license": "Apache-2.0",
+      "language": "go",
+      "instance_id": "planetlabs__gpq-91",
+      "trajectory_id": "d5bef453-a22f-44c8-8b13-cde43469cd40",
+      "partition": "qwen38_flash_next/swe-rebench-v2/thinking-medium/train-00000-of-00008.parquet",
+      "category": "enhancement",
+      "teacher": {
+        "name": "Qwen3.8-Flash-Next",
+        "enable_thinking": true,
+        "reasoning_effort": "medium"
+      },
+      "resolved": 0,
+      "id": "d5bef453-a22f-44c8-8b13-cde43469cd40:large-result:4",
+      "class": "large-result",
+      "role": "tail",
+      "result_tokens": 4460,
+      "turns": [
+        {
+          "index": 4,
+          "input_sha256": "0cca54b28750bc75900e796448c9065e0152d33d3c7164ce2934c2ed1116baeb",
+          "tokens_sha256": "b26b45d7daed0eed2c1942b25b3c735fafe8e23f173c94ba0d9fc188ac03233b",
+          "input_tokens_total": 7927,
+          "prefix_tokens": 0,
+          "newly_append_tokens": 7927,
+          "output_tokens": 78,
+          "draft_positions": 77,
+          "tools": [
+            "read"
+          ],
+          "response_type": "tool_calls",
+          "finish_reason": null,
+          "terminal_text": false
+        },
+        {
+          "index": 6,
+          "input_sha256": "788c7a1166caf782907d1d0f48081ff630147777718ad7a9433d181b2de672a3",
+          "tokens_sha256": "96034d1de885d6c4cd86fae86bc8a257b8ada389974a0fec78b6b365ac0007a1",
+          "input_tokens_total": 12481,
+          "prefix_tokens": 7927,
+          "newly_append_tokens": 4554,
+          "output_tokens": 142,
+          "draft_positions": 141,
+          "tools": [
+            "bash"
+          ],
+          "response_type": "tool_calls",
+          "finish_reason": null,
+          "terminal_text": false
+        }
+      ]
+    }
+  ],
+  "requests_sha256": "35f3c643544b918927a45264ed194e48401e2d43023c6ca682f2f7335abc6a1f"
+}
