@@ -133,6 +133,16 @@ def test_one_request():
     assert run.scheduler.state.pool.free == run.scheduler.state.pool.size
 
 
+def test_done_reports_the_prompt_piece_rows_in_order():
+    run = make(open_config(context=16384))
+    run.add(1, prompt(9000), 1)
+    run.until_idle()
+    done = run.done(1)
+    assert sum(done.pieces) == 9000
+    assert all(rows > 0 for rows in done.pieces)
+    assert len(done.pieces) >= 2
+
+
 def test_done_counts_the_wait_for_a_slot_and_the_steps():
     run = make(open_config(slots=1))
     run.add(1, prompt(9), 4)

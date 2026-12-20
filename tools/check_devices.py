@@ -116,7 +116,7 @@ def _device(row: Record) -> Device:
 def _fit(value: object) -> Record:
     # engine.fit writes host / plan / core. A visible card can be unused by the plan.
     match = re.fullmatch(
-        r"[^,]+,([0-9]+(?:\.[0-9]+)?)GiB,IP_([0-9]+\.[0-9]+\.[0-9]+),[^/]+/"
+        r"[^,]+,([0-9]+(?:\.[0-9]+)?)GiB,IP_(?:([0-9]+\.[0-9]+\.[0-9]+)|unknown),[^/]+/"
         r"\s*(?:([0-9]+(?:\.[0-9]+)?)GiB|unused|-)\s*/\s*-",
         _text(value) or "",
     )
@@ -203,7 +203,8 @@ def read_devices(source: Source) -> list[Snapshot]:
         if path.match("server-*.log"):
             result.append(_startup(path))
             continue
-        if path.name != "host.json" and not path.match("metrics-*.json"):
+        host_file = path.name == "host.json" or path.match("host-*.json")
+        if not host_file and not path.match("metrics-*.json"):
             continue
         try:
             raw: object = json.loads(path.read_bytes())
@@ -223,7 +224,7 @@ def read_devices(source: Source) -> list[Snapshot]:
                     value = {}
             if isinstance(value, dict):
                 row = cast(Record, value)
-                if phases and path.name == "host.json":
+                if phases and host_file:
                     metadata = ("requested", "requested_count", "driver_version", "runtime_version", "affinity_mask")
                     row = {k: data[k] for k in metadata if k in data} | row
                 devices = device_evidence(row)

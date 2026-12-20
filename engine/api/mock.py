@@ -361,6 +361,7 @@ class MockEngine:
                     raise PlanFault(op.slot, f"checkpoint {op.checkpoint} is not a strict prefix of the prompt")
                 s.state = ck.state
                 s.tokens = list(ck.tokens)
+                self._stats = replace(self._stats, restores=self._stats.restores + 1)
             case "drop":
                 self._checkpoints.pop(op.checkpoint, None)
             case _:

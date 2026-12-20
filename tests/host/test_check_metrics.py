@@ -85,11 +85,33 @@ def test_paired(tmp_path: Path):
     assert list(metrics.matching) == [(x, y)]
     assert metrics.matching[x, y].arms["B"].seconds == Range(1, 20, 20, 20)
     assert metrics.matching[x, y].deltas["seconds"].reason == "failed leg in B"
-    for leg in a.legs + b.legs:
+    for leg, expected in zip(a.legs + b.legs, (20, 30, 15, 20), strict=True):
         original = Run(1, "B", "simple", ("batch",), requests=leg.requests)
         assert leg.seconds == original.seconds("batch")
         assert leg.first_token == original.first_token("batch")
-        assert leg.decode == original.decode("batch")
+        archived = Run.from_stored(
+            {
+                "n": 1,
+                "arm": "B",
+                "config": "simple",
+                "scenarios": ["batch"],
+                "start": "",
+                "swapped_pages": 0,
+                "requests": leg.requests,
+            }
+        )
+        assert leg.decode == archived.decode("batch") == expected
+        assert original.decode("batch") == (None if leg is b.legs[0] else expected)
+
+
+@pytest.mark.parametrize(("second", "expected"), [(None, None), (25, 20)])
+def test_new_stored_rates_require_every_request(tmp_path: Path, second: int | None, expected: int | None):
+    requests = [dict(scenario="batch", seconds=5, ttft=1, decode_tps=rate) for rate in (15, second)]
+    live = Run(1, "A", "simple", ("batch",), requests=requests)
+    saved = Run.from_stored(json.loads(json.dumps(live.stored())))
+    (metrics,) = summarize(read_evidence(tmp_path), [saved]).values()
+    assert live.decode("batch") == saved.decode("batch") == expected
+    assert metrics.all_legs.arms["A"].decode.median == expected
 
 
 def test_no_observations(tmp_path: Path):
