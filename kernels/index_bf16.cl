@@ -54,53 +54,47 @@ __kernel void index_scores(__global const ushort *q, __global const ushort *keys
 }
 
 #ifndef ENGINE_HPG
-// Prompt XMX indexer: 4 subgroups cover 1 local KV page (64 keys) x 2 query rows (8 head vectors) via dpas_bf16.
-// Exact BF16xBF16->FP32 dot products; requires q and keys 64-byte aligned.
+// Prompt XMX indexer: 4 subgroups cover 64 local keys (16/subgroup) x 4 query rows (2 dpas_bf16 per key load).
+// Exact BF16xBF16->FP32 dot products; works for any KV_PAGE_CELLS (lane i loads its own paged key row).
 REQD_SG __attribute__((reqd_work_group_size(64, 1, 1)))
 __kernel void index_scores_xmx(__global const ushort *q, __global const ushort *keys, __global const ushort *weights,
                                __global const uint *pt, uint npp, uint slot, uint rows, uint length,
                                __global float *scores, uint cards, uint card) {
-  const uint pg_local = get_group_id(0);
-  const uint r0 = get_group_id(1) * 2;
-  const uint sg = sg_id();
-  const uint lane = sg_lane();
-  const uint i0 = pg_local * KV_PAGE_CELLS + sg * 16;
-  const uint t0 = index_position(i0, cards, card);
-  if (t0 >= length) return;
-  const uint phys_page = kv_page(pt, npp, slot, t0) / cards;
-  __global const ushort *kpage = keys + (ulong)phys_page * KV_PAGE_CELLS * 128;
-  float8 acc = (float8)0.f;
+  const uint i = get_global_id(0);
+  const uint r0 = get_group_id(1) * 4;
+  const uint t = index_position(i, cards, card);
+  const bool valid = t < length;
+  const ulong cell = valid ? index_cell(pt, npp, slot, t, cards) : 0ul;
+  __global const uint *krow = (__global const uint *)(keys + cell * 128);
+  const bool has_hi = (r0 + 2) < rows;
+  float8 acc0 = (float8)0.f, acc1 = (float8)0.f;
   __attribute__((opencl_unroll_hint)) for (uint d = 0; d < 128; d += 16) {
-    short8 a = sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)(r0 * 4));
-    int8 b = sg_load_16b_t16x16(kpage, 256, KV_PAGE_CELLS, 256, d, sg * 16);
-    acc = dpas_bf16(a, b, acc);
+    int8 b = valid ? as_int8(vload8(d >> 4, krow)) : (int8)0;
+    short8 a0 = sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)(r0 * 4));
+    acc0 = dpas_bf16(a0, b, acc0);
+    if (has_hi) {
+      short8 a1 = sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 2) * 4));
+      acc1 = dpas_bf16(a1, b, acc1);
+    }
   }
-  const uint t = t0 + lane;
-  if (t < length) {
-    float s0 = 0.f;
+  if (!valid) return;
+  const float s = 0.08838834764831845f;
+  float4 dots[4] = {acc0.lo, acc0.hi, acc1.lo, acc1.hi};
+  __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 4; m++) {
+    const uint r = r0 + m;
+    if (r >= rows) break;
+    float4 d4 = dots[m];
+    float sc = 0.f;
     if (weights) {
-      ushort4 w0 = vload4(r0, weights);
-      s0 += (bf16_to_f32(w0.s0) * .5f) * fmax(acc.s0 * 0.08838834764831845f, 0.f);
-      s0 += (bf16_to_f32(w0.s1) * .5f) * fmax(acc.s1 * 0.08838834764831845f, 0.f);
-      s0 += (bf16_to_f32(w0.s2) * .5f) * fmax(acc.s2 * 0.08838834764831845f, 0.f);
-      s0 += (bf16_to_f32(w0.s3) * .5f) * fmax(acc.s3 * 0.08838834764831845f, 0.f);
+      ushort4 w = vload4(r, weights);
+      sc += (bf16_to_f32(w.s0) * .5f) * fmax(d4.s0 * s, 0.f);
+      sc += (bf16_to_f32(w.s1) * .5f) * fmax(d4.s1 * s, 0.f);
+      sc += (bf16_to_f32(w.s2) * .5f) * fmax(d4.s2 * s, 0.f);
+      sc += (bf16_to_f32(w.s3) * .5f) * fmax(d4.s3 * s, 0.f);
     } else {
-      s0 = fmax(acc.s0, 0.f) + fmax(acc.s1, 0.f) + fmax(acc.s2, 0.f) + fmax(acc.s3, 0.f);
+      sc = fmax(d4.s0, 0.f) + fmax(d4.s1, 0.f) + fmax(d4.s2, 0.f) + fmax(d4.s3, 0.f);
     }
-    scores[(ulong)r0 * length + i0 + lane] = s0;
-    if (r0 + 1 < rows) {
-      float s1 = 0.f;
-      if (weights) {
-        ushort4 w1 = vload4(r0 + 1, weights);
-        s1 += (bf16_to_f32(w1.s0) * .5f) * fmax(acc.s4 * 0.08838834764831845f, 0.f);
-        s1 += (bf16_to_f32(w1.s1) * .5f) * fmax(acc.s5 * 0.08838834764831845f, 0.f);
-        s1 += (bf16_to_f32(w1.s2) * .5f) * fmax(acc.s6 * 0.08838834764831845f, 0.f);
-        s1 += (bf16_to_f32(w1.s3) * .5f) * fmax(acc.s7 * 0.08838834764831845f, 0.f);
-      } else {
-        s1 = fmax(acc.s4, 0.f) + fmax(acc.s5, 0.f) + fmax(acc.s6, 0.f) + fmax(acc.s7, 0.f);
-      }
-      scores[(ulong)(r0 + 1) * length + i0 + lane] = s1;
-    }
+    scores[(ulong)r * length + i] = sc;
   }
 }
 #endif
