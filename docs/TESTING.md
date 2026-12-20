@@ -265,7 +265,7 @@ A change that adds or changes a kernel:
 3. if it claims to be faster, runs level 7 and links its row in [MEASUREMENTS.md](measurements/MEASUREMENTS.md);
 4. lists in its commit message the commands run, the counts passed and skipped, and the largest error per test.
 
-## Planning a quick comparison offline
+## Planning a comparison offline
 
 Run the reviewed checkout's planner from the candidate checkout (B). The baseline (A) is the default runner.
 For a separate reviewed runner, use its interpreter and script and pass the same checkout as `--runner`:
@@ -279,8 +279,8 @@ runner=../reviewed
 `-I` keeps B and `PYTHONPATH` off the import path. Start with a trusted interpreter, environment and reviewed
 script. Before importing local packages, the standalone script checks that its sources, including both package
 initializers, and its reference inputs are regular tracked files in the clean runner checkout. The runner supplies
-the quick prompts, request definitions and dependency lock. All three checkouts must be clean. `--b` overrides
-the current directory.
+the prompts, request definitions, long inputs and dependency lock. All three checkouts must be clean. `--b`
+overrides the current directory.
 
 Use the package form only in an already trusted checkout. Python runs `tools/__init__.py` before `-m tools.verify`
 or `import tools.verify` can check it. Creating and loading a plan both reject linked sources, but those checks
@@ -308,14 +308,75 @@ The saved mask must match an inherited mask. If none is inherited, the saved mas
 Saved `capacity_gib` may be exact or rounded to two decimal places as in the fit report. Live capacities
 must match in bytes.
 
-The new private directory holds `offline.json` (version 2). Keep its printed SHA-256 separately. In the same clean runner,
-`tools.verify.load(path, expected_id)` reads the plan using a `pathlib.Path` and that digest. It checks the runner
-revision and reconstructs the quick ABBA requests. The plan hashes all model shards but does not validate model
-compatibility or start a server. `--target` is a soft target in seconds (default 900). `--cap` is a hard limit
-in seconds. Costs are unknown without a verified timing profile, so a hard cap defers the block. The plan lists
-the checks still required before execution.
+### Suites, scenarios and the time budget
 
-### Freeze a quick comparison
+`--suite` selects the planned scenarios. `screen` runs the short quick scenario for developer feedback and cannot
+certify a change. `standard` runs the three quick scenarios. `extended` adds the same-tokens, long, long-two and
+one-card boundaries. `investigation` takes an explicit `--cases` list and requires `--target`.
+
+| Scenario | Configuration | Work per leg |
+| --- | --- | --- |
+| `short` | deployed | one warm-up, then gpqa-1 alone with 2048 tokens out |
+| `four` | deployed | one warm-up, then four simultaneous agent turns |
+| `mixed` | deployed | one warm-up, then gpqa-2 to gpqa-4 and agent-turn2 after their first tokens |
+| `same-tokens` | same-tokens | gpqa-1 and edit-py alone, staggered, then concurrent; checkpoints off |
+| `long` | one-slot | one 255017-token prompt, 256 tokens out |
+| `long-two` | deployed | two near-full prompts at once, 512 tokens out each |
+| `one-card` | one-card | gpqa-1 alone, then gpqa-1 and edit-py at once on the first selected device |
+
+`--claim decode`, `prompt` or `near-full` records the objective and makes the scenario that judges it mandatory.
+`--rounding` records that paired KL is required. `--skip SCENARIO=REASON` leaves a scenario out and records the
+reason in the plan and report. `--engine-arg=FLAG` passes engine flags to both arms.
+
+Adjacent cases with the same configuration, requirement and fixed order share one ABBA block, so the quick
+scenarios run in one server per leg with one warm-up. Cold or state-changing cases stand alone. Each block is four
+fresh servers in order A, B, B, A.
+
+The planner prints each block's estimate, cumulative time, mandatory or optional cases, reasons and the uncovered
+work. Without a verified timing profile every estimate is unknown, and unknown costs stay visible. `--target` is a
+soft limit in seconds (screen 240, standard 900, extended 1800 by default). `--cap` is a hard limit in seconds:
+a block that cannot fit is deferred, never started partly, and remains listed as uncovered work. Mandatory work
+past the soft target shows the overrun. `--seed DIR` freezes an initial scheduler cache directory; every leg gets
+a private copy of its files and its own writable cache.
+
+The new private directory holds `offline.json` (version 2). Keep its printed SHA-256 separately. In the same clean
+runner, `tools.verify.load(path, expected_id)` reads the plan using a `pathlib.Path` and that digest. It checks the
+runner revision, model shards, long inputs, seed files and scenarios, and reconstructs every ABBA request contract.
+The plan does not validate model compatibility or start a server.
+
+### Run, resume and report
+
+Both checkouts must already be built by the documented build, with their `.venv` environments. Run from the
+candidate checkout (B):
+
+```bash
+uv run --locked python -m tools.verify run --plan ./verify-run/plan.json
+uv run --locked python -m tools.verify report ./verify-run
+```
+
+`run` takes the run directory, its `offline.json` or its `plan.json`. It holds an exclusive lock on the run
+directory, reads the portable host guard (22 GiB `MemAvailable` floor and a cumulative swap-page limit; override
+with `--mem-floor` and `--swap-limit`), admits the selected devices and both checkouts' memory plans, runs the
+required GPU tests, and compiles `policy.json` from the plan. It records build-tree, toolchain and image digests,
+then executes each planned ABBA block in order. Any hard stop stops the run; a deferred block is not started.
+`--reconcile REASON` resolves a pending attempt after an interrupted process; without it an unresolved attempt
+stops. `resume` takes the run directory and has the same options. A completed block is not repeated, a changed
+identity or policy blocks recovery, and an interrupted or guard-invalidated attempt stays diagnostic only.
+
+Each block attempt lives in `block-<block>-attempt-<attempt>` and holds `start.json`, append-only `events.jsonl`,
+server logs, per-leg cache directories and, only after all four legs and boundary checks pass, `outcome.json`,
+`receipt.json` and a `sealed` link. Receipts pin the event and log digests and record the starting and ending cache
+digests. The report reads the run directory offline and writes `report.json` and `summary.md` with block status,
+attempts, slower scenarios, candidate failures and per-scenario request medians. Rendering is repeatable and does
+not judge a claim.
+
+A local wrapper supplies its own lock, paths, admission, history and guards by calling the same library functions:
+`plan.admit_reserved(guard)`, `plan.comparison(...)`, `verify_resume.freeze(...)`,
+`verify_resume.progress(...)` and `verify.execute_plan(root, expected_id, run_id, reserve)`. The reservation
+callback yields a `verify.Reservation` with the compiled policy, preflighted runner, GPU test result, identity
+digests, floor, swap limit, guard sampler, optional local timing history and reconciliation callback.
+
+### Freeze a comparison
 
 The reservation owner has exclusive access to the run directory. Load `offline.json` with the retained
 digest and obtain fresh eligibility from `plan.admit_reserved(guard)`. For synthetic observations use
@@ -327,18 +388,19 @@ comparison, manifest = plan.comparison(
     image=image, transport=transport, build=recipe, limits=digest(raw(root / "policy.json")),
     floor_gib=floor_gib, swap_limit=swap_limit,
 )
-verify_resume.freeze(root, comparison, manifest)
+verify_resume.freeze(root, comparison, manifest, policy=raw(root / "policy.json"))
 ```
 
 Use `digest`, `raw` and `publish` from `tools.verify_files`. Supply SHA-256 digests for both build trees,
-the toolchain and the image. Set the policy claim to null and its ordinals to `eligibility.target.ordinals`.
-The profile uses the selected physical IDs in order, the effective mask (`unset` for no mask), transport
-and build recipe. The objective is `no gain claimed`.
+the toolchain and the image. The policy records the primary profile digest, model name, selected ordinals,
+claim, objective, cases, gates, limits and sample counts; its claim and objective must match the plan. The
+profile uses the selected physical IDs in order, the effective mask (`unset` for no mask), transport and
+build recipe. One-card blocks use their single selected device and its narrowed mask.
 
-`freeze` publishes `admission.json`, then `plan.json` (version 1) in the same directory. Both are
-write-once. The admission file has two keys: `comparison_sha256` hashes the exact intended `plan.json`
-bytes, and `manifest` holds the fixture object. If publication stops between files, retry `freeze` with
-the identical comparison. The saved manifest suffices when the caller omits it.
+`freeze` publishes `admission.json`, then `policy.json`, then `plan.json` (version 1) in the same directory.
+All are write-once. The admission file has two keys: `comparison_sha256` hashes the exact intended `plan.json`
+bytes, and `manifest` holds the fixture object. If publication stops between files, retry `freeze` with the
+identical comparison and policy. The saved manifest suffices when the caller omits it.
 
 `Comparison.fixtures` hashes only the canonical JSON bytes of `manifest`. Its keys are `version` 1,
 `offline_sha256` equal to the retained digest, `target` from `dataclasses.asdict(eligibility.target)` and
@@ -348,8 +410,8 @@ digest of `plan.json`. For each repeat, publish identical `offline.json` bytes i
 and freeze with a new run ID. Only the first directory holds `policy.json`.
 
 On resume, reload the offline plan, repeat admission and rebuild the comparison with the original run ID.
-Pass it to `verify_resume.progress(root, comparison)` under the guard. A changed admission or offline file
-blocks recovery. Free memory is checked afresh and stays outside the comparison identity.
+Pass it to `verify_resume.progress(root, comparison)` under the guard. A changed admission, policy or offline
+file blocks recovery. Free memory is checked afresh and stays outside the comparison identity.
 
 ## Checking a change
 
