@@ -117,6 +117,22 @@ class StaleRestoreEngine(MockEngine):
         super().release(slot)
 
 
+class ColdFirstRunEngine(PickingEngine):
+    """Restores perfectly, but the first run after open differs once, as a cold start might."""
+
+    admitted = 0
+
+    def admit(self, slot: int, settings: SlotSettings, prompt: tuple[int, ...], images: tuple[Image, ...] = ()) -> None:
+        super().admit(slot, settings, prompt, images)
+        self.admitted += 1
+
+    def poll(self, max_events: int = 256) -> list[Event]:
+        events = super().poll(max_events)
+        if self.admitted == 1 and 0 in self._slots:
+            self._slots[0].state = mix(self._slots[0].state, 7)
+        return events
+
+
 class LoggingEngine(MockEngine):
     def __init__(self) -> None:
         super().__init__()
@@ -193,8 +209,10 @@ def _assert_break_even(profile: vt.CostProfile, value: int | None) -> None:
 
 
 def _series(tape: vl.EngineTape, *, request_prefix: str = "x") -> dict[str, vt.RunEvidence]:
-    """Run fresh Y on clean pages, fresh X saving a checkpoint, a control fresh X, then restores from X's checkpoint."""
+    """Run fresh Y on clean pages and its control, fresh X saving a checkpoint and its control, then restores from
+    X's checkpoint."""
     fresh_y = tape.run(PREFIX, OTHER_TAIL, request_id=f"{request_prefix}-fresh-y")
+    control_y = tape.run(PREFIX, OTHER_TAIL, request_id=f"{request_prefix}-control-y")
     fresh_x = tape.run(PREFIX, TAIL, save_to=0, request_id=f"{request_prefix}-fresh-x")
     control_x = tape.run(PREFIX, TAIL, request_id=f"{request_prefix}-control-x")
     restored_y = tape.run(PREFIX, OTHER_TAIL, restore_from=0, request_id=f"{request_prefix}-restored-y")
@@ -207,6 +225,7 @@ def _series(tape: vl.EngineTape, *, request_prefix: str = "x") -> dict[str, vt.R
         "restored_y": restored_y,
         "second_x": second_x,
         "control_x": control_x,
+        "control_y": control_y,
     }
 
 
@@ -290,7 +309,7 @@ def test_cross_continuation_restore_sees_leftover_pages_and_rejects_stale_state(
         restores = [tail for kind, tail in engine.log if kind == "restore"]
         assert restores == [OTHER_TAIL, TAIL, TAIL]
         releases = [tail for kind, tail in engine.log if kind == "release"]
-        assert releases == [OTHER_TAIL, TAIL, TAIL, OTHER_TAIL, TAIL, TAIL]
+        assert releases == [OTHER_TAIL, OTHER_TAIL, TAIL, TAIL, OTHER_TAIL, TAIL, TAIL]
         # The X tail tokens were left in the mock's pages before Y was restored from X's checkpoint.
         assert any(30 in cells for cells in engine._pages.values())  # pyright: ignore[reportPrivateUsage]
         assert [step.token for step in runs["restored_y"].steps] == [step.token for step in runs["fresh_y"].steps]
@@ -345,7 +364,8 @@ def test_engine_tape_consumes_audit_picks_with_request_identity(capsys: pytest.C
         first = fresh_x.steps[0]
         assert first.scores is not None
         assert first.scores[0] == vt.Score(first.token, 1.5)
-        x_picks = tape.picks[len(fresh_y.steps) : len(fresh_y.steps) + len(fresh_x.steps)]
+        before_x = 2 * len(fresh_y.steps)  # fresh Y and its control run first
+        x_picks = tape.picks[before_x : before_x + len(fresh_x.steps)]
         assert [pick.request_id for pick in x_picks] == ["x-fresh-x"] * len(fresh_x.steps)
         assert fresh_y.steps != fresh_x.steps
         assert all(step.scores is not None for step in runs["restored_x"].steps)
@@ -357,6 +377,7 @@ def test_engine_tape_consumes_audit_picks_with_request_identity(capsys: pytest.C
             runs["restored_y"],
             runs["second_x"],
             control_x=runs["control_x"],
+            control_y=runs["control_y"],
             prefix_len=len(PREFIX),
             tail_len=len(TAIL),
             checkpoint_id=0,
@@ -368,6 +389,32 @@ def test_engine_tape_consumes_audit_picks_with_request_identity(capsys: pytest.C
         _assert_break_even(profile, report.break_even_n)
     finally:
         tape.close()
+
+
+def test_a_cold_first_run_gives_unknown_not_different():
+    tape = _tape(ColdFirstRunEngine(), audit_picks=True)
+    try:
+        runs = _series(tape)
+    finally:
+        tape.close()
+    # The restores match the later uninterrupted runs; only the first run after open drifted.
+    assert [s.token for s in runs["restored_y"].steps] == [s.token for s in runs["control_y"].steps]
+    assert [s.token for s in runs["restored_y"].steps] != [s.token for s in runs["fresh_y"].steps]
+    report = vt.evaluate_experiment(
+        runs["fresh_x"],
+        runs["restored_x"],
+        runs["fresh_y"],
+        runs["restored_y"],
+        runs["second_x"],
+        control_x=runs["control_x"],
+        control_y=runs["control_y"],
+        prefix_len=len(PREFIX),
+        tail_len=len(TAIL),
+        checkpoint_id=0,
+    )
+    assert report.outcome == "unknown"
+    assert report.break_even_n is None
+    assert any(reason.startswith("control Y: step 0: token") for reason in report.reasons)
 
 
 def test_partial_pick_coverage_gives_unknown_not_different():
@@ -382,6 +429,7 @@ def test_partial_pick_coverage_gives_unknown_not_different():
             runs["restored_y"],
             runs["second_x"],
             control_x=runs["control_x"],
+            control_y=runs["control_y"],
             prefix_len=len(PREFIX),
             tail_len=len(TAIL),
             checkpoint_id=0,

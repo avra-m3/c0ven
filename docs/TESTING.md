@@ -462,10 +462,12 @@ Each step records the scores the model gave candidate next tokens before choosin
 guessed tokens proposed before it). Comparisons are exact. They reject observed differences in positions, tokens,
 scores, guessed-token state and proposals, work, placement, prompt pieces and memory backing. A restored run must
 show the engine's restore counter move and must not recompute the whole prefix. The experiment needs a second
-uninterrupted X, the control, from the same process. If the control differs from the first uninterrupted X, exact
-comparisons cannot tell a bad restore from ordinary run-to-run variation, and the outcome is `unknown`. The engine
-is only reproducible with [ADR-0016](adr/0016-how-a-change-is-judged.md)'s switches (`--deterministic`), so a run
-without them will usually end there. Fresh Y runs on clean pages before X leaves its tail in the pages. Y is then
+uninterrupted X and a second uninterrupted Y, the controls, from the same process. If either control differs from
+its first uninterrupted run, exact comparisons cannot tell a bad restore from ordinary run-to-run variation, and the
+outcome is `unknown`. Fresh Y is the first run after the model loads, so its control also catches a first run that
+differs from later ones. The engine is only reproducible with
+[ADR-0016](adr/0016-how-a-change-is-judged.md)'s switches (`--deterministic`), so a run without them will usually
+end there. Fresh Y and its control run on clean pages before X leaves its tail in the pages. Y is then
 restored from X's checkpoint and compared with fresh Y, X is restored after Y and compared with fresh X, and a
 second X restore is checked too. Missing scores or other unobserved evidence also give `unknown`, which is distinct
 from `different`, and neither gives a break-even number. Identities bind the arm, binary, model, tokenizer, prefix,

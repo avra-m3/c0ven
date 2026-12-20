@@ -407,22 +407,27 @@ def evaluate_experiment(
     second_x: RunEvidence,
     *,
     control_x: RunEvidence,
+    control_y: RunEvidence,
     prefix_len: int,
     tail_len: int,
     checkpoint_id: int | None = None,
 ) -> ReuseReport:
     """Run the full diagnostic check. Even an equivalent result stays diagnostic only and never authorizes reuse.
 
-    control_x is a second uninterrupted X in the same process. Comparisons are exact, so they mean something only
-    when the two uninterrupted runs match exactly; when they do not, the outcome is unknown, never different.
-    A real difference gives equivalent=False; missing evidence gives equivalent=None and outcome="unknown", with no
-    break-even number in either case. Run order matters for leftovers: fresh Y runs before X leaves its
-    tail in the pages, then Y and X are restored from X's checkpoint so each sees the other's leftovers; restored_y
-    must be that cross-restore Y, not a checkpoint saved again by Y.
+    control_x and control_y are second uninterrupted runs of X and Y in the same process. Comparisons are exact, so
+    they mean something only when each pair of uninterrupted runs matches exactly; when either pair does not, the
+    outcome is unknown, never different. Fresh Y is the first run after the load, so its control also catches a
+    cold first run that differs from later ones. A real difference gives equivalent=False; missing evidence gives
+    equivalent=None and outcome="unknown", with no break-even number in either case. Run order matters for
+    leftovers: fresh Y and its control run before X leaves its tail in the pages, then Y and X are restored from
+    X's checkpoint so each sees the other's leftovers; restored_y must be that cross-restore Y, not a checkpoint
+    saved again by Y.
     """
-    control = [f"control: {reason}" for reason in compare_runs(uninterrupted_x, control_x)]
-    if control_x.restored_from is not None or control_x.restores:
-        control.append("control: the control run restored a checkpoint")
+    control: list[str] = []
+    for label, fresh, again in (("X", uninterrupted_x, control_x), ("Y", uninterrupted_y, control_y)):
+        control.extend(f"control {label}: {reason}" for reason in compare_runs(fresh, again))
+        if again.restored_from is not None or again.restores:
+            control.append(f"control {label}: the control run restored a checkpoint")
     if any(not _unavailable(reason) for reason in control):
         control.append("control: exact comparisons cannot judge the restore")
         return ReuseReport(None, tuple(control), None, True, REUSE_FOR_ACCEPTANCE, REUSE_LIMITATIONS)
