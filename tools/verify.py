@@ -994,8 +994,12 @@ def _standalone_reservation(
                 runner.step2()
             except check.Stop as exc:
                 raise ValueError(f"required GPU tests failed: {exc}") from exc
+            started = time.monotonic_ns()
             build_a = _build_digest(Path(inputs["a"]))
+            middle = time.monotonic_ns()
             build_b = _build_digest(b)
+            finished = time.monotonic_ns()
+            runner.build_seconds = {"A": (middle - started) / 1e9, "B": (finished - middle) / 1e9}
             toolchain = _toolchain_digest()
             image = _image_digest()
             transport = "staged" if all(card.host_flag_polling for card in target.cards) else "peer"

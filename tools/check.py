@@ -1035,6 +1035,7 @@ class Check:
         self.base: list[Run] = []
         self._seed: Path | None = None
         self._seed_files: dict[str, str] | None = None
+        self.build_seconds: dict[str, float] = {}
 
     def preflight(self) -> None:
         """Check selected inputs before step 2 and freeze CTest paths. Raise Stop on a missing or invalid asset."""
@@ -1375,6 +1376,7 @@ class Check:
                 "scenarios": list(scenarios),
                 "requested_drafter": self._requested,
                 **seed_before,
+                **({"build_s": self.build_seconds[arm]} if arm in self.build_seconds else {}),
                 **self._configured.get(tree, {}),
                 "host": self.host,
             },
