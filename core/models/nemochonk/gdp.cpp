@@ -19,16 +19,30 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     project_bf16(list, lib, card, weight(name), n, k, rows, counts, ntok, x,
                  yb ? nullptr : y, stride, yb, y);
   };
-  mv("wq.weight", q, E, input, s.m, c);
-  mv("wk.weight", q * updates, E, input, s.m + q, c);
-  mv("wv.weight", v * updates, E, input, s.m + q * (1 + updates), c);
+  if (prompt && rows > 8) {
+    mv("wq.weight", q, E, input, s.m, c, s.projected);
+    mv("wk.weight", q * updates, E, input, s.m + q, c, s.projected + q);
+    mv("wv.weight", v * updates, E, input, s.m + q * (1 + updates), c, s.projected + q * (1 + updates));
+  } else {
+    mv("wq.weight", q, E, input, s.m, c);
+    mv("wk.weight", q * updates, E, input, s.m + q, c);
+    mv("wv.weight", v * updates, E, input, s.m + q * (1 + updates), c);
+  }
   mv("wo_gate.weight", v, E, input, s.z, v);
   mv("w_decay.weight", h, E, input, s.a, h);
   mv("w_beta.weight", h * updates, E, input, s.b, h * updates);
-  list.launch(kernel("gdn_project"), {s.m, s.projected}, c / 128, rows, 1, 128);
-  list.launch(kernel("gdn_conv_bf16"),
-              {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
-               cache.history, s.u, q, cache.step, cache.slot_bytes}, c / key, rows, 1, key);
+  if (!prompt || rows <= 8)
+    list.launch(kernel("gdn_project"), {s.m, s.projected}, c / 128, rows, 1, 128);
+  if (prompt && rows > 8) {
+    list.launch(kernel("p_gdn_conv_bf16"),
+                {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
+                 cache.history, s.u, q, rows},
+                c / key, (rows + 63) / 64, 1, key);
+  } else {
+    list.launch(kernel("gdn_conv_bf16"),
+                {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
+                 cache.history, s.u, q, cache.step, cache.slot_bytes}, c / key, rows, 1, key);
+  }
   list.launch(kernel("gdn_save_bf16"), {s.projected, rows, cache.history, cache.step, cache.slot_bytes, cache.window_history},
               c / 128, prompt ? 1 : rows, 1, 128);
   list.launch(kernel("gdn_gates_bf16"), {s.a, s.b, weight("decay.A_log"), weight("decay.dt_bias"), s.gb, h},

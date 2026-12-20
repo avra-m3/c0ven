@@ -30,7 +30,7 @@ namespace engine::nemochonk {
 namespace {
 using Candidates = std::vector<Candidate>;
 using Batch = std::vector<Candidates>;
-constexpr uint32_t E = Router::E, V = 262144, ffn_tile = 256;
+constexpr uint32_t E = Router::E, V = 262144, ffn_tile = 1024;
 
 [[noreturn]] void unsupported() { throw std::runtime_error("unsupported Nano operation"); }
 

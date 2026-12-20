@@ -17,7 +17,7 @@
 namespace engine::nemochonk {
 namespace {
 
-constexpr uint32_t tile = 256, index_dim = 128;
+constexpr uint32_t tile = 512, index_dim = 128;
 constexpr size_t gdp_layers = 32, mqa_layers = 8;
 static_assert(GDP::E == MQA::E && tile % 8 == 0);
 
@@ -39,7 +39,7 @@ struct GdpTile {
   static constexpr uint32_t wy_nch = h * (2 * GDP::key + GDP::value);
   float channels[tile * c], z[tile * v], a[tile * h], b[tile * h * GDP::updates];
   float gb[tile * h * (1 + GDP::updates)], raw[tile * v];
-  uint16_t projected[tile * c], gated[tile * v];
+  alignas(64) uint16_t projected[tile * c], gated[tile * v];
   alignas(64) uint16_t wy_u16[wy_steps * wy_nch];
   alignas(64) uint16_t wy_w16[h * wy_steps * GDP::key];
   alignas(64) uint16_t wy_u[h * wy_steps * GDP::value];

@@ -31,23 +31,53 @@ REQD_SG __kernel void hc_read_norm_bf16(__global const ushort *R, uint width, ui
                                        __global const ushort *reader, __global const ushort *gamma, float eps,
                                        __global ushort *read, __global ushort *norm) {
   __local float red[64];
+  float g[4];
+  for (uint s = 0; s < streams; s++) g[s] = hc_round(hc_gate(bf16_to_f32(reader[s])));
   ulong base = (ulong)get_group_id(0) * width;
+  __global const ushort *rowR = R + base * streams;
+  float vals[16];
   float ss = 0;
-  for (uint i = get_local_id(0); i < width; i += get_local_size(0)) {
-    float x = hc_round(hc_read(streams, width, i, 0, 0, R + base * streams, reader));
+  uint k = 0;
+  for (uint i = get_local_id(0); i < width; i += get_local_size(0), ++k) {
+    float sum = 0.0f;
+    for (uint s = 0; s < streams; s++) sum += bf16_to_f32(rowR[s * width + i]) * g[s];
+    float x = hc_round(sum);
+    if (k < 16) vals[k] = x;
     read[base + i] = f32_to_bf16(x);
     ss += x * x;
   }
   float rs = hc_rms(ss, width, eps, red);
-  for (uint i = get_local_id(0); i < width; i += get_local_size(0))
-    norm[base + i] = f32_to_bf16(bf16_to_f32(read[base + i]) * rs * bf16_to_f32(gamma[i]));
+  k = 0;
+  for (uint i = get_local_id(0); i < width; i += get_local_size(0), ++k) {
+    float x = k < 16 ? vals[k] : bf16_to_f32(read[base + i]);
+    norm[base + i] = f32_to_bf16(x * rs * bf16_to_f32(gamma[i]));
+  }
 }
 
 __kernel void hc_write_bf16(__global ushort *R, uint width, uint streams, __global const ushort *writer,
                             __global const ushort *retention, float max_forget, __global const ushort *block) {
-  uint i = get_global_id(0);
+  uint i4 = get_global_id(0);
+  uint i = i4 * 4;
   ulong base = (ulong)get_group_id(1) * width;
-  hc_write(streams, width, i, bf16_to_f32(block[base + i]), 0, 0, R + base * streams, writer, retention, max_forget);
+  ushort4 bv = vload4(0, block + base + i);
+  float4 y = (float4)(bf16_to_f32(bv.s0), bf16_to_f32(bv.s1), bf16_to_f32(bv.s2), bf16_to_f32(bv.s3));
+  __global ushort *rowR = R + base * streams;
+  for (uint s = 0; s < streams; s++) {
+    float gain = hc_gain(bf16_to_f32(writer[s]), 1);
+    float keep = 1.0f;
+    if (retention) {
+      keep = hc_round(1.0f - max_forget * hc_gate(-bf16_to_f32(retention[s])));
+      gain = hc_round(gain);
+    }
+    ushort4 rv = vload4(0, rowR + s * width + i);
+    float4 x = (float4)(bf16_to_f32(rv.s0), bf16_to_f32(rv.s1), bf16_to_f32(rv.s2), bf16_to_f32(rv.s3));
+    if (retention) {
+      x = (float4)(hc_round(x.s0 * keep), hc_round(x.s1 * keep), hc_round(x.s2 * keep), hc_round(x.s3 * keep));
+    }
+    float4 out = x + gain * y;
+    vstore4((ushort4)(f32_to_bf16(out.s0), f32_to_bf16(out.s1), f32_to_bf16(out.s2), f32_to_bf16(out.s3)),
+            0, rowR + s * width + i);
+  }
 }
 
 // a8 activations (a8.h): x[t * x_stride + i] for i < K, t < ntok, into rows at out + t * (K + K / 8). One sub-group

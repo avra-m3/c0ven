@@ -46,6 +46,38 @@ REQD_SG __kernel void gdn_conv_bf16(__global const ushort *x, __global const ush
   u[t * channels + c] = v;
 }
 
+// Chunked prompt conv1d + SiLU + Q/K L2 norm: 1 workgroup processes 64 tokens sequentially in registers.
+// Grid: (channels / 128, ceil(rows / 64), 1), local: 128.
+REQD_SG __kernel void p_gdn_conv_bf16(__global const ushort *x, __global const ushort *qw,
+                                      __global const ushort *kw, __global const ushort *vw,
+                                      __global const ushort *history, __global float *u, uint q_width,
+                                      uint rows) {
+  __local float red[64];
+  const uint c = get_group_id(0) * 128 + get_local_id(0);
+  const uint t0 = get_group_id(1) * 64;
+  if (t0 >= rows) return;
+  const uint len = min(64u, rows - t0);
+  const uint channels = get_num_groups(0) * 128;
+  const uint end_k = (1 + GDN_U) * q_width;
+  __global const ushort *w = c < q_width ? qw + c * 4 :
+                             c < end_k ? kw + (c - q_width) * 4 : vw + (c - end_k) * 4;
+  const float4 taps = (float4)(bf16_to_f32(w[0]), bf16_to_f32(w[1]), bf16_to_f32(w[2]), bf16_to_f32(w[3]));
+#define LOAD_X(r) bf16_to_f32((r) < 0 ? history[(uint)((r) + 3) * channels + c] : x[(ulong)(r) * channels + c])
+  float v0 = LOAD_X((int)t0 - 3);
+  float v1 = LOAD_X((int)t0 - 2);
+  float v2 = LOAD_X((int)t0 - 1);
+#undef LOAD_X
+  for (uint dt = 0; dt < len; dt++) {
+    const uint t = t0 + dt;
+    float v3 = bf16_to_f32(x[(ulong)t * channels + c]);
+    float a = hc_round(gdn_conv4(taps, (float4)(v0, v1, v2, v3)));
+    float v = hc_round(a / (1.0f + exp(-a)));
+    if (c < end_k) v *= rsqrt(wg_sum(v * v, red) + 1e-6f);
+    u[(ulong)t * channels + c] = v;
+    v0 = v1; v1 = v2; v2 = v3;
+  }
+}
+
 __kernel void gdn_save_bf16(__global const ushort *x, uint rows, __global ushort *history,
                             __global const StepPlan *step, ulong stride, __global ushort *snapshots) {
   uint c = get_global_id(0), channels = get_global_size(0);

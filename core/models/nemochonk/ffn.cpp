@@ -35,12 +35,16 @@ void FFN::tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, c
   auto *w1 = trunk.at(prefix + "w1.weight"), *w2 = trunk.at(prefix + "w2.weight");
   auto activate = lib.get(card, "ffn_bf16", "ffn_activate");
   if (rows > 8 && bf16_hidden && s.tile > 8 && s.ntok) {
+    auto activate4 = lib.get(card, "ffn_bf16", "ffn_activate4");
     for (uint32_t r = 0; r < rows; r += s.tile) {
       const auto n = std::min(s.tile, rows - r);
       const auto *tile_ntok = s.ntok + r / s.tile;
       project_bf16(list, lib, card, w1, width, E, n, counts + r / 8, tile_ntok, input + size_t(r) * E,
                    s.hidden, width, nullptr, s.hidden);
-      list.launch(activate, {s.hidden, s.hidden_bf16, 2u}, n * width / 128, 1, 1, 128);
+      if ((n * width) % 512 == 0)
+        list.launch(activate4, {s.hidden, s.hidden_bf16, 2u}, n * width / 512, 1, 1, 128);
+      else
+        list.launch(activate, {s.hidden, s.hidden_bf16, 2u}, n * width / 128, 1, 1, 128);
       project_bf16(list, lib, card, w2, E, width, n, counts + r / 8, tile_ntok, s.hidden_bf16,
                    partial ? partial + size_t(r) * E : nullptr, E,
                    output ? output + size_t(r) * E : nullptr, s.down);

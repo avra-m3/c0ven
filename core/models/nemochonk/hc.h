@@ -35,7 +35,7 @@ struct Connections {
   void write(ze::List &list, uint32_t rows, uint16_t *residual, const std::string &writer, const uint16_t *block) const {
     list.launch(lib.get(card, "common_r8", "hc_write_bf16"),
                 {residual, width, streams, trunk().at(writer + ".write_logit"),
-                 trunk().at(writer + ".discount.retention_logit"), max_forget, block}, width / 64, rows, 1, 64);
+                 trunk().at(writer + ".discount.retention_logit"), max_forget, block}, width / 256, rows, 1, 64);
   }
 };
 

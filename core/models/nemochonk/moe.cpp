@@ -109,7 +109,7 @@ MoeTimes &MoeTimes::operator+=(const MoeTimes &layer) {
 }
 
 namespace {
-constexpr uint32_t ffn_tile = 256;
+constexpr uint32_t ffn_tile = 1024;
 
 struct Lane {
   Router router;
