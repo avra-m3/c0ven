@@ -1,7 +1,9 @@
 # Reference outputs: what "correct" means end to end
 
 The tokens and probabilities the engine is compared against, and how they were made: the BF16 checkpoint's
-distribution on the KL set, made with vLLM on 2026-10-29 ([The KL set](#the-kl-set)), which `kl_test` reads; and
+distribution on the KL set, made with vLLM on 2026-10-29 ([The KL set](#the-kl-set)), which `kl_test` reads; both
+families' BF16 references at long positions, made with vLLM on 2026-12-20
+([The long-position references](#the-long-position-references)), which `tools/check_long.py` reads; and
 llama.cpp's greedy tokens and KL base, made on 2026-10-11 and 2026-10-12 (the outputs of two prompts again on
 2026-10-18). The correctness rules they serve are [ADR-0054](../adr/0054-the-bf16-checkpoint-is-the-end-to-end-reference.md)
 end to end and [ADR-0012](../adr/0012-correctness-reference.md) for layers and kernels.
@@ -22,8 +24,11 @@ matter. So the reference is pinned to `-ub 512`, and the engine's prompt chunkin
 | [`reference/kl-set.jsonl`](../../reference/kl-set.jsonl) | the KL set: five segments of 1,000 tokens, each with its source, token ids and text; `tools/kl_set.py` makes it from `reference/kl-text/` and the files it names | 49 KB |
 | [`reference/kl-base-bf16.bin`](../../reference/kl-base-bf16.bin) | the BF16 checkpoint's log-probabilities on the KL set, in `kl_test`'s dump format | 41 MB |
 | [`reference/qwen4-kl-base-bf16.bin`](../../reference/qwen4-kl-base-bf16.bin) | the same for the Qwen4 BF16 checkpoint, read by `qwen4_kl_test` ([The Qwen4 base](#the-qwen4-base)) | 41 MB |
+| [`reference/long/long-set.jsonl`](../../reference/long/long-set.jsonl) | the long-position set: ten rows of up to 256,504 token ids with their scored windows ([The long-position references](#the-long-position-references)) | 7.1 MB |
+| [`reference/long/flash-next-long-bf16.bin`](../../reference/long/flash-next-long-bf16.bin) | the Flash-Next BF16 checkpoint's log-probabilities at those windows, read by `tools/check_long.py` | 50 MB |
+| [`reference/long/qwen4-long-bf16.bin`](../../reference/long/qwen4-long-bf16.bin) | the same for the Qwen4 BF16 checkpoint | 50 MB |
 
-Both BF16 dumps contain log-probabilities. The [encoder fixtures](../TESTING.md#test-data) also include
+The four BF16 dumps contain log-probabilities. The [encoder fixtures](../TESTING.md#test-data) also include
 binary files: image and video patches (`.u8`) and reference embeddings (`.emb`).
 
 ## The reference
@@ -333,6 +338,75 @@ engine's KL between the file and the engine ([record](MEASUREMENTS.md#2026-10-29
 The engine minus llama.cpp one token a step is -0.002, with a 95% interval of +/-0.006: the 0.158 is the file's loss.
 The engine against llama.cpp gives 0.035 and 93.5% top-1, and llama.cpp's two passes against each other 0.033 and
 93.2%. The build had the four AVX-512 options off; the rest is the line above.
+
+## The long-position references
+
+`tools/check_long.py` judges the engine at long positions against these files, one BF16 reference for each family
+([TESTING.md](../TESTING.md#long-position-references)). Qwen4's Q4 and Q6 files are both judged against the one Qwen4
+reference, each with its own bars.
+
+| Item | Value |
+| --- | --- |
+| Set | [`reference/long/long-set.jsonl`](../../reference/long/long-set.jsonl): ten rows, five for each family, flash-next's first; 7,134,131 bytes, sha256 `b1d7b833d69827cc649a4106068b947a412df8f5a3e739a2935d6cf54320076f` |
+| Rows | for each family, the first 4,096, 32,768 and 131,072 tokens of `long-255k`, the whole of `long-255k` and the whole of `long-1`, each followed by 1,024 greedy tokens |
+| Prompts | `reference/check/long-255k.json` (source `long-255k`) and the `long-1` entry of `reference/check/prompts-2x240k.json` (source `long-1`), rendered as the server renders a request with their messages, tools and `kwargs` (`frontend.openai_api.parse`, then `frontend.generate.render`), by `tools/long_refs/render.py` |
+| Windows | `[n - 256, 256]`, then for every row but the 4,096-token one `[b - 128, 256]` with `b = ((n - 1) // 16384) * 16384`, then `[n, 256]`, `[n + 384, 256]` and `[n + 768, 255]`, for a prompt of `n` tokens; a position scores the token after it |
+| Dumps | [`reference/long/flash-next-long-bf16.bin`](../../reference/long/flash-next-long-bf16.bin), version 1, and [`reference/long/qwen4-long-bf16.bin`](../../reference/long/qwen4-long-bf16.bin), version 2 with the Qwen4 revision, in [the dump format](#the-dump-format) with K = 1,024 |
+| Made | 2026-12-20 |
+
+| Row | Source | Prompt tokens |
+| --- | --- | ---: |
+| `flash-next-4096` | `long-255k` | 4,096 |
+| `flash-next-32768` | `long-255k` | 32,768 |
+| `flash-next-131072` | `long-255k` | 131,072 |
+| `flash-next-long-255k` | `long-255k` | 255,017 |
+| `flash-next-long-1` | `long-1` | 254,999 |
+| `qwen4-4096` | `long-255k` | 4,096 |
+| `qwen4-32768` | `long-255k` | 32,768 |
+| `qwen4-131072` | `long-255k` | 131,072 |
+| `qwen4-long-255k` | `long-255k` | 255,134 |
+| `qwen4-long-1` | `long-1` | 255,480 |
+
+### How they were made
+
+`tools/long_refs/render.py` renders the prompts with each family's tokenizer and chat template:
+
+| Family | Checkpoint | Tokenizer and template |
+| --- | --- | --- |
+| flash-next | `Qwen/Qwen3.8-Flash-Next` at `de4b8e4d43b917e7706784d8bb445c9af86a3540`, BF16 | `tokenizer.json` (sha256 `0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3`) and `chat_template.jinja` (`c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041`) |
+| qwen4 | `Qwen/Qwen4-35B-A3B` at `849378c8db0d4537b7c6731738147378729d8920`, BF16 | `tokenizer-compat/tokenizer.json` (`acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e`) and `tokenizer-compat/chat_template.jinja` (`33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0`), the template the front end segments |
+
+`tools/long_refs/generate.py` then runs vLLM on the family's five rows in one `generate` call: greedy, 1,024 new
+tokens each with `ignore_eos`, `prompt_logprobs=1024` and `logprobs=1024`. A position inside the prompt takes the
+prompt pass's log-probabilities. The last prompt position and the 1,023 continuation positions after it take the
+log-probabilities of the decode step that chose the next token, so every greedy token is the reference's top token
+there, as `check_long verify` requires. These are the scores the engine's `kl_test --long` is compared with: it reads
+the prompt through the prompt path and the continuation one token a step. Each position's 1,024 tokens are written
+highest first, ties to the lower id. `tools/long_refs/modal_app.py` runs it on Modal.
+
+Both families' `LLM` takes `dtype="bfloat16"`, `max_model_len=262144`, `max_logprobs=1024`,
+`max_num_batched_tokens=4096`, `enable_prefix_caching=False`, `enforce_eager=True`, `gpu_memory_utilization=0.85`,
+no images or video and `seed=0`, with `VLLM_USE_FLASHINFER_SAMPLER=0` set. The rest differs:
+
+| Item | flash-next | qwen4 |
+| --- | --- | --- |
+| Program | vLLM 0.32.0 from PyPI (PyTorch 2.13.0) on `nvidia/cuda:12.9.1-devel-ubuntu24.04` with Python 3.12 | vLLM `0.35.0rc1.dev267+g937ab3837`, the CI wheel of [The Qwen4 base](#the-qwen4-base) (vLLM 0.35.0 from PyPI does not register `Qwen4MoeForConditionalGeneration`), with PyTorch 2.14.0 on `nvidia/cuda:13.0.3-devel-ubuntu24.04` with Python 3.12 |
+| `LLM` | `tensor_parallel_size=2` | `tensor_parallel_size=1` |
+| Hardware | two B300s on Modal | one H200 on Modal |
+| Run | load 541 s, most of it vLLM compiling its FlashInfer kernels on first use; `generate` 75 s | load 519 s, most of it vLLM compiling its FlashInfer kernels on first use; `generate` 93 s |
+| Dump | 50,340,012 bytes, sha256 `59755577aa9803e6923434c7c58ac372b08b6df7409e66971cac32d6d7078cd8` | 50,340,052 bytes, sha256 `fee4c6e2a44e3e1b0579e7d976c9afe18690dab7e7f6e0a0a2022194175d51a8` |
+
+The prompt pass reads 4,096 tokens a step. Like llama.cpp's `-ub` ([What changes it](#what-changes-it)), a different
+step size would give slightly different values, and the decode steps run five rows together.
+
+Check both families with:
+
+```
+uv run --locked python -m tools.check_long verify --root reference/long --profile flash-next
+uv run --locked python -m tools.check_long verify --root reference/long --profile qwen4
+```
+
+Each prints 24 windows, the set's sha256 and its dump's sha256 above.
 
 ## How the engine is compared
 
