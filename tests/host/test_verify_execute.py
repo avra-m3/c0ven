@@ -228,6 +228,35 @@ def _execute(
         return verify.execute_plan(root, offline_id, "first", reserve)
 
 
+def _build(tree: Path) -> Path:
+    python = tree / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    build = tree / "build"
+    for name in ("core/libengine-v3.so", "core/tests/kl_test", "kernels/20.1.0/mm.bin", "kernels/mm.options"):
+        path = build / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name)
+    (build / "core/tests/kl_test").chmod(0o755)
+    return build
+
+
+def test_build_digest_tracks_runtime_artifacts_across_ctest(tmp_path: Path):
+    build_digest = verify._build_digest  # pyright: ignore[reportPrivateUsage]
+    build = _build(tmp_path)
+    log = build / "Testing/Temporary/LastTest.log"
+    log.parent.mkdir(parents=True)
+    log.write_text("first test run")
+    before = build_digest(tmp_path)
+    log.write_text("second test run")
+    assert build_digest(tmp_path) == before
+    (build / "core/libengine.so").symlink_to("libengine-v3.so")
+    for name in ("core/libengine-v3.so", "core/tests/kl_test", "kernels/20.1.0/mm.bin", "kernels/mm.options"):
+        before = build_digest(tmp_path)
+        (build / name).write_text("rebuilt")
+        assert build_digest(tmp_path) != before
+
+
 def test_abba_order_fresh_servers_and_isolated_seeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     seed = tmp_path / "seed"
     seed.mkdir()

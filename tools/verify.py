@@ -100,7 +100,7 @@ from engine.gguf_files import shard_paths
 from tools import check, verify_budget, verify_hardware, verify_probe, verify_report, verify_resume
 from tools.check_devices import Device, device_evidence
 from tools.verify_budget import Budget, Case, Setup
-from tools.verify_files import digest, encode, files, files_digest, parse, publish, raw, require
+from tools.verify_files import digest, encode, files_digest, parse, publish, raw, require
 from tools.verify_resume import Attempt, Boundary, Comparison, Progress, Served, Stream
 
 _SEED = "empty private scheduler cache per leg"
@@ -833,9 +833,20 @@ class HostGuard:
 
 
 def _build_digest(tree: Path) -> str:
-    require((tree / "build").is_dir() and not (tree / "build").is_symlink(), "missing build directory")
+    build = tree / "build"
+    require(build.is_dir() and not build.is_symlink(), "missing build directory")
     require((tree / ".venv/bin/python").is_file(), "missing checkout environment")
-    return files_digest(files(tree / "build"))
+    # CMake links libengine.so to one CPU variant. Hash the selected bytes and every selectable variant.
+    core = build / "core"
+    libraries = list(core.glob("libengine*.so"))
+    require(bool(libraries), "missing engine library")
+    tests = (path for path in (core / "tests").iterdir() if path.is_file() and os.access(path, os.X_OK))
+    kernels = (path for path in (build / "kernels").rglob("*") if path.suffix in {".bin", ".spv", ".options"})
+    manifest: dict[str, str] = {}
+    for path in (*libraries, *tests, *kernels):
+        require(path.is_file() and path.resolve().is_relative_to(build.resolve()), "invalid build artifact")
+        manifest[path.relative_to(build).as_posix()] = check.sha256(path)
+    return files_digest(manifest)
 
 
 def _tool_version(command: list[str]) -> str:
