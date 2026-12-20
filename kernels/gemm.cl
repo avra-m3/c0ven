@@ -129,8 +129,12 @@ REQD_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ldw, _
 #endif
         } else {
           __global float *yf2 = (__global float *)Y2 + (ulong)t * ldy + n0;
+#if TN == 2
+          sg_write_f32_2(yf2, (float2)(r[0][m], r[1][m]));
+#else
           __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
             sg_write_f32(yf2 + 16 * j, r[j][m]);
+#endif
         }
       }
   }

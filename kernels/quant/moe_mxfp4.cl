@@ -170,8 +170,11 @@ static inline void product_tile_fused(global const uchar *codes, MoeTile t, uint
           ushort a[32];
           sg_load_rows32((global const ushort *)x, K * 2, t.start + t.count, K * 2, 32 * (u + bu) + 16 * h,
                          t.start + 32 * c, a);
-          for (uint i = 0; i < 4; i++)
-            acc[4 * c + i] = dpas_f16(as_short8(vload8(i, a)), w, acc[4 * c + i]);
+          const uint rem = t.count - 32 * c;
+          acc[4 * c + 0] = dpas_f16(as_short8(vload8(0, a)), w, acc[4 * c + 0]);
+          if (rem > 8)  acc[4 * c + 1] = dpas_f16(as_short8(vload8(1, a)), w, acc[4 * c + 1]);
+          if (rem > 16) acc[4 * c + 2] = dpas_f16(as_short8(vload8(2, a)), w, acc[4 * c + 2]);
+          if (rem > 24) acc[4 * c + 3] = dpas_f16(as_short8(vload8(3, a)), w, acc[4 * c + 3]);
         }
       }
     }
