@@ -1,0 +1,212 @@
+"""Paired image costs and instrumentation overhead definitions and comparisons.
+
+Image cases pair a text-only request with the same request carrying an image, under default and staged backing,
+and separate cold encode, repeated encode and cache hit. Overhead comparisons require identical binaries and
+report missing metrics as unknown rather than zero.
+"""
+
+from __future__ import annotations
+
+import statistics
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Literal
+
+type Backing = Literal["default", "staged"]
+type Kind = Literal["text", "multimodal"]
+type Phase = Literal["cold-encode", "repeat-encode", "cache-hit"]
+PHASES: tuple[Phase, ...] = ("cold-encode", "repeat-encode", "cache-hit")
+BACKINGS: tuple[Backing, ...] = ("default", "staged")
+
+
+@dataclass(frozen=True)
+class ImageCase:
+    """One paired image-cost definition. `paired` names the other side of the text/multimodal pair."""
+
+    key: str
+    backing: Backing
+    kind: Kind
+    phase: Phase
+    image: str | None
+    paired: str
+
+
+def image_cases(images: Sequence[str] = ("img64", "img192")) -> tuple[ImageCase, ...]:
+    """Paired case definitions for each image, backing and encode phase."""
+    out: list[ImageCase] = []
+    for image in images:
+        for backing in BACKINGS:
+            for phase in PHASES:
+                text = f"{image}:{backing}:{phase}:text"
+                picture = f"{image}:{backing}:{phase}:multimodal"
+                out.append(ImageCase(text, backing, "text", phase, None, picture))
+                out.append(ImageCase(picture, backing, "multimodal", phase, image, text))
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class ImageSample:
+    """Measured cost for one image case. None means unavailable, not zero. Encoder and load times stay separate."""
+
+    key: str
+    binary_sha256: str
+    encoder_ns: int | None = None
+    request_ns: int | None = None
+    load_ns: int | None = None
+    cached_tokens: int | None = None
+    finish: str | None = None
+
+
+@dataclass(frozen=True)
+class ImageComparison:
+    """Text-only versus multimodal for one paired case, with encoder and load time reported separately."""
+
+    key: str
+    paired: str
+    backing: Backing
+    phase: Phase
+    encoder_ns: int | None
+    request_delta_ns: int | None
+    load_delta_ns: int | None
+    cached_tokens: int | None
+    issues: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ImageMatrix:
+    """Comparisons for every complete pair and problems that prevent a comparison."""
+
+    comparisons: tuple[ImageComparison, ...]
+    issues: tuple[str, ...]
+
+
+def _difference(a: int | None, b: int | None) -> int | None:
+    return None if a is None or b is None else a - b
+
+
+def compare_image_matrix(
+    cases: Sequence[ImageCase],
+    samples: Sequence[ImageSample],
+    *,
+    binary_sha256: str | None = None,
+) -> ImageMatrix:
+    """Pair text-only and multimodal samples by case key.
+
+    Reject missing partners, duplicate samples and mixed binaries.
+    """
+    by_key: dict[str, ImageSample] = {}
+    issues: list[str] = []
+    for sample in samples:
+        if sample.key in by_key:
+            issues.append(f"{sample.key}: duplicate sample")
+        else:
+            by_key[sample.key] = sample
+    binaries = {sample.binary_sha256 for sample in samples}
+    if binary_sha256 is not None:
+        binaries.add(binary_sha256)
+    if len(binaries) > 1:
+        issues.append("different binaries in one image comparison")
+    known = {case.key: case for case in cases}
+    for key in sorted(by_key.keys() - known.keys()):
+        issues.append(f"{key}: unknown case")
+    comparisons: list[ImageComparison] = []
+    seen: set[str] = set()
+    for case in cases:
+        if case.kind != "text" or case.key in seen:
+            continue
+        seen.add(case.key)
+        partner = known.get(case.paired)
+        if partner is None:
+            issues.append(f"{case.key}: missing paired case definition")
+            continue
+        left, right = by_key.get(case.key), by_key.get(partner.key)
+        if left is None or right is None:
+            issues.append(f"{case.key}: missing paired sample")
+            continue
+        local: list[str] = []
+        if left.binary_sha256 != right.binary_sha256:
+            local.append("different binaries")
+        if partner.kind != "multimodal" or partner.backing != case.backing or partner.phase != case.phase:
+            local.append("mismatched pair definition")
+        if partner.phase == "cache-hit" and right.cached_tokens == 0:
+            local.append("cache hit reported zero cached tokens")
+        if right.finish is not None and right.finish not in ("stop", "length", "tool_calls"):
+            local.append(f"unexpected finish {right.finish!r}")
+        if left.encoder_ns is not None:
+            local.append("text-only sample reported encoder time")
+        comparisons.append(
+            ImageComparison(
+                case.key,
+                partner.key,
+                case.backing,
+                partner.phase,
+                right.encoder_ns,
+                _difference(right.request_ns, left.request_ns),
+                _difference(right.load_ns, left.load_ns),
+                right.cached_tokens,
+                tuple(local),
+            )
+        )
+    return ImageMatrix(tuple(comparisons), tuple(issues))
+
+
+@dataclass(frozen=True)
+class OverheadSample:
+    """Timings from one binary with instrumentation collection enabled or disabled, by metric name in ns."""
+
+    name: str
+    binary_sha256: str
+    collection: bool
+    metrics: Mapping[str, tuple[int, ...]]
+
+
+@dataclass(frozen=True)
+class OverheadDelta:
+    """Median and range for each side and percent change from off to on; None where data is missing."""
+
+    metric: str
+    off_median: float | None
+    on_median: float | None
+    off_range: tuple[int, int] | None
+    on_range: tuple[int, int] | None
+    change_percent: float | None
+
+
+@dataclass(frozen=True)
+class InstrumentationComparison:
+    """One identical-binary comparison, with issues that make it invalid."""
+
+    name: str
+    same_binary: bool
+    deltas: tuple[OverheadDelta, ...]
+    issues: tuple[str, ...]
+
+
+def _summary(values: Sequence[int]) -> tuple[float | None, tuple[int, int] | None]:
+    if not values:
+        return None, None
+    return statistics.median(values), (min(values), max(values))
+
+
+def compare_instrumentation(off: OverheadSample, on: OverheadSample) -> InstrumentationComparison:
+    """Compare collection disabled with enabled. Reject different workloads, binaries or collection states."""
+    issues: list[str] = []
+    same = off.binary_sha256 == on.binary_sha256
+    if not same:
+        issues.append("different binaries")
+    if off.name != on.name:
+        issues.append("different workloads")
+    if off.collection:
+        issues.append("off sample has collection enabled")
+    if not on.collection:
+        issues.append("on sample has collection disabled")
+    metrics = sorted(set(off.metrics) | set(on.metrics))
+    deltas: list[OverheadDelta] = []
+    for metric in metrics:
+        a = off.metrics.get(metric, ())
+        b = on.metrics.get(metric, ())
+        am, ar = _summary(a)
+        bm, br = _summary(b)
+        change = 100 * (bm / am - 1) if am not in (None, 0) and bm is not None else None
+        deltas.append(OverheadDelta(metric, am, bm, ar, br, change))
+    return InstrumentationComparison(off.name, same, tuple(deltas), tuple(issues))
