@@ -389,8 +389,13 @@ then executes the scheduled ABBA blocks in order.
 `resume` takes the run directory and has the same options. It keeps completed blocks and restarts an interrupted
 block or one stopped by the memory guard from its first A leg, in a new attempt directory. All attempts count
 towards the same swap and time limits. A breached limit, changed identity or policy, broken baseline or failed
-candidate stops recovery. If a crash left an attempt without an outcome, `--reconcile REASON` confirms the
-interruption. Recovery still requires recorded reservation totals.
+candidate stops recovery.
+
+If a process was killed before it saved the outcome or reservation totals, use `resume ./verify-run
+--reconcile "confirmed process kill"` after confirming the interruption. The runner keeps the partial attempt
+for diagnosis. When `end.json` is missing it charges all time and host swap through the next reservation,
+including the wait between runs. It uses the largest elapsed estimate from the saved start and subsequent
+checkpoints. Recovery requires the original host and boot, a recorded starting point and continuous counters.
 
 Each `block-<block>-attempt-<attempt>` directory holds `start.json`, append-only `events.jsonl`, server logs,
 per-leg cache directories and the attempt's `outcome.json`. Only complete blocks get `receipt.json` and a

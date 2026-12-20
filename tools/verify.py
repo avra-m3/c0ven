@@ -101,7 +101,7 @@ from engine.gguf_files import shard_paths
 from tools import check, verify_budget, verify_hardware, verify_history, verify_probe, verify_report, verify_resume
 from tools.check_devices import Device, device_evidence
 from tools.verify_budget import Budget, Case, Setup
-from tools.verify_files import digest, encode, files, files_digest, parse, publish, raw, require
+from tools.verify_files import digest, encode, files, files_digest, parse, publish, raw, require, sync_directory
 from tools.verify_resume import Attempt, Boundary, Comparison, Progress, Served, Stream
 
 _SEED = "private copy of the initial scheduler state per leg"
@@ -894,14 +894,53 @@ class HostGuard:
         return Boundary(eligible, self.prior.elapsed + elapsed, self.prior.pages + pages)
 
 
+def _recover_reservation(directory: Path, tracker: HostGuard, cap: float | None) -> Boundary:
+    start = parse(raw(directory / "start.json"))
+    require(start.get("host") == verify_probe.host_identity(), "cannot recover reservation on a different host or boot")
+    pages = start.get("pswpout")
+    if type(pages) is not int or not 0 <= pages <= tracker.started_pages:
+        raise ValueError("reservation swap counter reset")
+    # There is no trustworthy stop time after a kill. Charge the entire gap through the next lock acquisition.
+    now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    elapsed = 0.0
+    total = 0
+    checkpoints = [start, *(parse(raw(path)) for path in directory.glob("sample-*.json"))]
+    for row in checkpoints:
+        then = row.get("boot_ns")
+        if type(then) is not int or not 0 <= then <= now:
+            raise ValueError("reservation clock reset")
+        try:
+            boundary = Boundary(**row["boundary"])
+        except (KeyError, TypeError) as exc:
+            raise ValueError("invalid reservation checkpoint") from exc
+        boundary.check_totals(tracker.swap_limit, cap)
+        elapsed = max(elapsed, boundary.elapsed + (now - then) / 1e9)
+        total = max(total, boundary.pages)
+    charged = start["boundary"]["pages"] + tracker.started_pages - pages
+    require(charged >= total, "reservation swap counter reset")
+    return Boundary(False, elapsed, charged)
+
+
 @contextmanager
-def _standalone_guard(root: Path, floor_gib: float, swap_limit: int, cap: float | None) -> Generator[HostGuard]:
+def _standalone_guard(
+    root: Path, floor_gib: float, swap_limit: int, cap: float | None, reconcile_reason: str | None
+) -> Generator[tuple[HostGuard, Callable[[], Boundary]]]:
     # Include the cost of cleanup and interruptions outside the leg boundaries.
+    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     tracker = HostGuard.start(floor_gib, swap_limit)
+    if reconcile_reason is not None:
+        require(bool(reconcile_reason.strip()), "empty reconciliation reason")
     count = len(list(root.glob("reservation-*")))
     if count:
-        row = parse(raw(root / f"reservation-{count}" / "end.json"))
-        prior = Boundary(**row)
+        previous = root / f"reservation-{count}"
+        require(previous.is_dir() and not previous.is_symlink(), "invalid reservation directory")
+        end = previous / "end.json"
+        if end.exists(follow_symlinks=False):
+            prior = Boundary(**parse(raw(end)))
+        else:
+            require(reconcile_reason is not None, "reservation missing end.json; use --reconcile REASON after a kill")
+            prior = _recover_reservation(previous, tracker, cap)
+            publish(end, encode(asdict(prior)))
         prior.check_totals(swap_limit, cap)
         require(cap is None or prior.elapsed < cap, "reservation time cap exhausted")
         tracker.prior = prior
@@ -909,9 +948,27 @@ def _standalone_guard(root: Path, floor_gib: float, swap_limit: int, cap: float 
         require(not any(root.glob("block-*")), "missing reservation accounting")
     directory = root / f"reservation-{count + 1}"
     directory.mkdir()
+    sync_directory(root)
+    start = dict(
+        host=verify_probe.host_identity(),
+        boot_ns=boot_ns,
+        pswpout=tracker.started_pages,
+        boundary=asdict(tracker.prior),
+    )
+    publish(directory / "start.json", encode(start))
+    samples = 0
+
+    def sample() -> Boundary:
+        nonlocal samples
+        stamp = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        boundary = tracker.boundary()
+        samples += 1
+        publish(directory / f"sample-{samples}.json", encode(dict(boot_ns=stamp, boundary=asdict(boundary))))
+        return boundary
+
     try:
         tracker.guard()
-        yield tracker
+        yield tracker, sample
     finally:
         publish(directory / "end.json", encode(asdict(tracker.boundary())))
 
@@ -1035,7 +1092,10 @@ def _standalone_reservation(
     swap_limit: int,
     reconcile_reason: str | None,
 ) -> Generator[Reservation]:
-    with _locked(root / ".lock"), _standalone_guard(root, floor_gib, swap_limit, offline.inputs["cap"]) as tracker:
+    with (
+        _locked(root / ".lock"),
+        _standalone_guard(root, floor_gib, swap_limit, offline.inputs["cap"], reconcile_reason) as (tracker, sample),
+    ):
         eligible = offline.admit_reserved(tracker.guard)
         target = eligible.target
         transport = "staged" if all(card.host_flag_polling for card in target.cards) else "peer"
@@ -1080,7 +1140,6 @@ def _standalone_reservation(
             reconcile: Callable[[Attempt], tuple[Literal["interrupted", "candidate", "guard"], str]] | None = None
             if reconcile_reason is not None:
                 reason = reconcile_reason.strip()
-                require(bool(reason), "empty reconciliation reason")
 
                 def interrupted(_attempt: Attempt) -> tuple[Literal["interrupted", "candidate", "guard"], str]:
                     return ("interrupted", reason)
@@ -1099,7 +1158,7 @@ def _standalone_reservation(
                 gpu_passed=True,
                 floor_gib=floor_gib,
                 swap_limit=swap_limit,
-                boundary=tracker.boundary,
+                boundary=sample,
                 history=calibration.history if calibration else None,
                 reconcile=reconcile,
                 finish=lambda plan: run_required_edges(root, runner, plan),
@@ -1186,7 +1245,7 @@ def main(argv: list[str] | None = None) -> None:
         q.add_argument("--run-id", help="stable run identity (default: the offline plan digest)")
         q.add_argument("--mem-floor", type=float, default=22.0, help="GiB MemAvailable floor (default 22)")
         q.add_argument("--swap-limit", type=int, default=1 << 18, help="cumulative swapped-out page limit")
-        q.add_argument("--reconcile", metavar="REASON", help="treat a pending attempt as an operator interruption")
+        q.add_argument("--reconcile", metavar="REASON", help="confirm an interruption and charge any unrecorded gap")
     r = sub.add_parser("report", help="render report.json and summary.md offline")
     r.add_argument("run_dir", type=Path, help="run directory")
     args = sys.argv[1:] if argv is None else argv
