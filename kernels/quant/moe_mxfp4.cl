@@ -163,13 +163,22 @@ static inline void product_tile_fused(global const uchar *codes, MoeTile t, uint
   }
   if (mode == 1) {
     global half *yh = (global half *)y;
+    const uint col0 = get_group_id(0) * 64 + sg_id() * SG_SIZE;
+    const uint pitch = N * 2;
     for (uint i = 0; i < 4 * chunks; i++) {
+      if (8 * i >= t.count) break;
       float v[8];
       vstore8(acc[i], 0, v);
       for (uint j = 0; j < 8; j++) {
-        const uint m = 8 * i + j;
-        if (m < t.count) yh[(ulong)(t.start + m) * N + r] = convert_half(softcapped_relu2(v[j]));
+        float x = v[j];
+        if (x <= 0.0f) {
+          v[j] = 0.0f;
+        } else {
+          float z = 16.0f * tanh(x * 0.0625f);
+          v[j] = z * z;
+        }
       }
+      sg_store_f16_8x16(yh, pitch, t.start + t.count, pitch, (int)col0, (int)(t.start + 8 * i), vload8(0, v));
     }
   } else {
     global float *yf = (global float *)y;

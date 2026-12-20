@@ -41,7 +41,7 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     list.launch(wy("p_gdp_conv_pack_wy"),
                 {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
                  cache.history, s.gb, h, rows, s.wy_u16, s.wy_gb},
-                c / key, (rows + 63) / 64, 1, key);
+                c / key, (rows + 63) / 64, 1, 64);
     list.launch(kernel("gdn_save_bf16"), {s.projected, rows, cache.history, cache.step, cache.slot_bytes, cache.window_history},
                 c / 128, 1, 1, 128);
     const uint32_t total_steps = rows * updates;

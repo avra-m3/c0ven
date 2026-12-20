@@ -17,7 +17,7 @@
 namespace engine::nemochonk {
 namespace {
 
-constexpr uint32_t tile = 512, gdp_tile = 1024, index_dim = 128;
+constexpr uint32_t tile = 512, gdp_tile = 1280, index_dim = 128;
 constexpr size_t gdp_layers = 32, mqa_layers = 8;
 static_assert(GDP::E == MQA::E && tile % 8 == 0 && gdp_tile % 8 == 0);
 

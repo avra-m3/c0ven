@@ -31,14 +31,14 @@ static inline float f8_get(float8 v, uint m) {
 }
 
 // Fused 64-token sliding-window conv1d + SiLU + Q/K L2 norm -> direct FP16 WY u16 + gb3.
-// Grid: (src_nch / 128, ceil(rows / 64), 1), local: 128.
+// Grid: (src_nch / 128, ceil(rows / 64), 1), local: 64 (4 sub-groups x 16 lanes, 2 channels/lane).
 REQD_SG __kernel void p_gdp_conv_pack_wy(__global const ushort *x, __global const ushort *qw,
                                          __global const ushort *kw, __global const ushort *vw,
                                          __global const ushort *history, __global const float *gb,
                                          uint nvh, uint rows, __global half *u16, __global float *gb3) {
-  __local float red[64];
-  const uint g = get_group_id(0), lid = get_local_id(0);
-  const uint c = g * 128 + lid;
+  __local float red[4];
+  const uint g = get_group_id(0), lid = get_local_id(0), sg = sg_id(), lane = sg_lane();
+  const uint c0 = g * 128 + lid * 2;
   const uint t0 = get_group_id(1) * 64;
   if (t0 >= rows) return;
   const uint len = min(64u, rows - t0);
@@ -46,26 +46,41 @@ REQD_SG __kernel void p_gdp_conv_pack_wy(__global const ushort *x, __global cons
   const uint end_k = (1 + GDN_U) * q_width;
   const uint channels = get_num_groups(0) * 128;
   const uint dst_nch = nvh * (2 * GDN_K + GDN_V);
-  __global const ushort *w = c < q_width ? qw + c * 4 :
-                             c < end_k ? kw + (c - q_width) * 4 : vw + (c - end_k) * 4;
-  const float4 taps = (float4)(bf16_to_f32(w[0]), bf16_to_f32(w[1]), bf16_to_f32(w[2]), bf16_to_f32(w[3]));
-#define LOAD_X(r) bf16_to_f32((r) < 0 ? history[(uint)((r) + 3) * channels + c] : x[(ulong)(r) * channels + c])
-  float v0 = LOAD_X((int)t0 - 3);
-  float v1 = LOAD_X((int)t0 - 2);
-  float v2 = LOAD_X((int)t0 - 1);
-#undef LOAD_X
+  __global const ushort *w0p = c0 < q_width ? qw + c0 * 4 :
+                               c0 < end_k ? kw + (c0 - q_width) * 4 : vw + (c0 - end_k) * 4;
+  __global const ushort *w1p = w0p + 4;
+  const float4 t_0 = (float4)(bf16_to_f32(w0p[0]), bf16_to_f32(w0p[1]), bf16_to_f32(w0p[2]), bf16_to_f32(w0p[3]));
+  const float4 t_1 = (float4)(bf16_to_f32(w1p[0]), bf16_to_f32(w1p[1]), bf16_to_f32(w1p[2]), bf16_to_f32(w1p[3]));
+#define LOAD_X2(r)                                                                                    \
+  ((r) < 0 ? vload2(0, history + (ulong)(uint)((r) + 3) * channels + c0)                              \
+           : vload2(0, x + (ulong)(r) * channels + c0))
+  ushort2 h0 = LOAD_X2((int)t0 - 3), h1 = LOAD_X2((int)t0 - 2), h2 = LOAD_X2((int)t0 - 1);
+  float2 v0 = (float2)(bf16_to_f32(h0.s0), bf16_to_f32(h0.s1));
+  float2 v1 = (float2)(bf16_to_f32(h1.s0), bf16_to_f32(h1.s1));
+  float2 v2 = (float2)(bf16_to_f32(h2.s0), bf16_to_f32(h2.s1));
+#undef LOAD_X2
   for (uint dt = 0; dt < len; dt++) {
     const uint t = t0 + dt;
-    float v3 = bf16_to_f32(x[(ulong)t * channels + c]);
-    float a = hc_round(gdn_conv4(taps, (float4)(v0, v1, v2, v3)));
-    float v = hc_round(a / (1.0f + exp(-a)));
-    if (c < end_k) v *= rsqrt(wg_sum(v * v, red) + 1e-6f);
-    const half vh = convert_half(v);
+    ushort2 h3 = vload2(0, x + (ulong)t * channels + c0);
+    float2 v3 = (float2)(bf16_to_f32(h3.s0), bf16_to_f32(h3.s1));
+    float a0 = hc_round(gdn_conv4(t_0, (float4)(v0.s0, v1.s0, v2.s0, v3.s0)));
+    float a1 = hc_round(gdn_conv4(t_1, (float4)(v0.s1, v1.s1, v2.s1, v3.s1)));
+    float u0 = hc_round(a0 / (1.0f + exp(-a0)));
+    float u1 = hc_round(a1 / (1.0f + exp(-a1)));
+    if (c0 < end_k) {
+      float s = sub_group_reduce_add(u0 * u0 + u1 * u1);
+      if (lane == 0) red[sg] = s;
+      barrier(CLK_LOCAL_MEM_FENCE);
+      float inv = rsqrt((red[0] + red[1]) + (red[2] + red[3]) + 1e-6f);
+      u0 *= inv;
+      u1 *= inv;
+    }
+    const half2 vh = (half2)(convert_half(u0), convert_half(u1));
     if (g < nvh) {
       const ulong step0 = (ulong)t * GDN_U;
-      u16[(step0 + 0) * dst_nch + g * GDN_K + lid] = (half)0.0h;
-      u16[(step0 + 1) * dst_nch + g * GDN_K + lid] = (half)0.0h;
-      u16[(step0 + 2) * dst_nch + g * GDN_K + lid] = vh;
+      vstore2((half2)(0.0h, 0.0h), 0, u16 + (step0 + 0) * dst_nch + g * GDN_K + lid * 2);
+      vstore2((half2)(0.0h, 0.0h), 0, u16 + (step0 + 1) * dst_nch + g * GDN_K + lid * 2);
+      vstore2(vh, 0, u16 + (step0 + 2) * dst_nch + g * GDN_K + lid * 2);
       if (lid == 0) {
         __global const float *gr = gb + (ulong)t * (1 + GDN_U) * nvh;
         for (uint s = 0; s < GDN_U; s++) {
@@ -73,15 +88,15 @@ REQD_SG __kernel void p_gdp_conv_pack_wy(__global const ushort *x, __global cons
           gb3[(step0 + s) * 2 * nvh + nvh + g] = gr[nvh + g * GDN_U + s];
         }
       }
-    } else if (c < end_k) {
+    } else if (c0 < end_k) {
       const uint idx = g - nvh;
       const uint hh = idx / GDN_U, s = idx % GDN_U;
-      u16[((ulong)t * GDN_U + s) * dst_nch + (nvh + hh) * GDN_K + lid] = vh;
+      vstore2(vh, 0, u16 + ((ulong)t * GDN_U + s) * dst_nch + (nvh + hh) * GDN_K + lid * 2);
     } else {
-      const uint c_v = c - end_k;
+      const uint c_v = c0 - end_k;
       const uint v_idx = c_v / GDN_V, d = c_v % GDN_V;
       const uint hh = v_idx / GDN_U, s = v_idx % GDN_U;
-      u16[((ulong)t * GDN_U + s) * dst_nch + 2 * nvh * GDN_K + hh * GDN_V + d] = vh;
+      vstore2(vh, 0, u16 + ((ulong)t * GDN_U + s) * dst_nch + 2 * nvh * GDN_K + hh * GDN_V + d);
     }
     v0 = v1; v1 = v2; v2 = v3;
   }
