@@ -15,7 +15,7 @@ import gguf
 from tokenizers import Tokenizer
 
 import protocol
-from frontend.template import ChatTemplate
+from frontend.template import ChatTemplate, TekkenTemplate
 from frontend.tokenizer import from_json, from_vocabulary
 
 
@@ -23,7 +23,7 @@ from frontend.tokenizer import from_json, from_vocabulary
 class Model:
     name: str
     tokenizer: Tokenizer
-    template: ChatTemplate
+    template: ChatTemplate | TekkenTemplate
     stop_ids: frozenset[int]
     """Tokens that end the output and are not shown: the end of a turn and the end of text."""
     defaults: protocol.Settings

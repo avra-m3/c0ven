@@ -21,8 +21,8 @@ from frontend.images import IMAGE_PAD, ImageError, PromptImage, expand, prepare
 from frontend.model import Model
 from frontend.output import Content, OutputParser, Piece, Reasoning, ToolCall, ToolCallError, ToolCallStart
 from frontend.prompt_segments import SegmentedPrompt
-from frontend.template import Conversation, TemplateFailed
-from frontend.tokenizer import Detokenizer, encode, think_end_control
+from frontend.template import Conversation, TekkenTemplate, TemplateFailed
+from frontend.tokenizer import Detokenizer, decode, encode, think_end_control
 
 
 class BadRequest(ValueError):
@@ -144,6 +144,11 @@ def render(model: Model, request: Request, image_tokens_max: int = 0) -> Prompt:
     except ImageError as exc:
         raise BadRequest(str(exc)) from None
     try:
+        if isinstance(model.template, TekkenTemplate):
+            if prepared or videos:
+                raise BadRequest("Nano accepts only text")
+            ids = model.template.ids(request.conversation)
+            return Prompt(decode(model.tokenizer, ids), ids, False)
         text = model.template.render(request.conversation)
     except TemplateFailed as exc:
         raise BadRequest(f"the chat template refused the conversation: {exc}") from None
@@ -232,14 +237,20 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
     """The output as pieces, then one End."""
     max_new = budget(engine, prompt, request.max_tokens)
     detok = Detokenizer(model.tokenizer)
-    reasoning_end = think_end_control(model.tokenizer) if prompt.thinking else None
-    parser = OutputParser(
-        prompt.thinking,
-        request.tool_schemas,
-        tools=request.tool_schemas is not None,
-        call_format=model.template.tool_calls,
-        reasoning_by_id=reasoning_end is not None,
-    )
+    controls: dict[int, bool] = {}
+    reasoning_end: int | None = None
+    if isinstance(model.template, TekkenTemplate):
+        controls = {model.template.think: True, model.template.end_think: False}
+        parser = OutputParser(False, tools=False)
+    else:
+        reasoning_end = think_end_control(model.tokenizer) if prompt.thinking else None
+        parser = OutputParser(
+            prompt.thinking,
+            request.tool_schemas,
+            tools=request.tool_schemas is not None,
+            call_format=model.template.tool_calls,
+            reasoning_by_id=reasoning_end is not None,
+        )
     stops = _StopStrings(request.stop)
     generated = 0
     cached = 0
@@ -264,8 +275,19 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
             "max_ns": ordered[-1] if count else None,
         }
 
-    def pieces(text: str) -> list[Piece]:
-        return list(parser.feed(text))
+    def pieces(ids: Sequence[int]) -> list[Piece]:
+        # Tekken's reasoning boundaries are token ids, even when both arrive in one event.
+        out: list[Piece] = []
+        pending: list[int] = []
+        for token in ids:
+            if token in controls:
+                out.extend(parser.feed(detok.push(pending) + detok.flush()))
+                pending.clear()
+                parser.reasoning_boundary(controls[token])
+            elif token not in model.stop_ids:
+                pending.append(token)
+        out.extend(parser.feed(detok.push(pending)))
+        return out
 
     done_pieces: tuple[int, ...] = ()
     async with aclosing(engine.generate(prompt.ids, max_new, request.settings, prompt.images)) as events:
@@ -280,16 +302,17 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                             gaps.append(arrived - last_receive)
                         last_receive = arrived
                     generated += len(ids)
-                    kept = [i for i in ids if i not in model.stop_ids]
+                    # pieces() drops stop ids after it sees Tekken's control tokens.
+                    kept = list(ids) if controls else [i for i in ids if i not in model.stop_ids]
                     if reasoning_end is not None and reasoning_end in kept:
                         at = kept.index(reasoning_end)
-                        for piece in pieces(detok.push(kept[:at]) + detok.flush()):
+                        for piece in parser.feed(detok.push(kept[:at]) + detok.flush()):
                             yield piece
                         for piece in parser.end_reasoning():
                             yield piece
                         kept = kept[at + 1 :]
                         reasoning_end = None
-                    for piece in pieces(detok.push(kept)):
+                    for piece in pieces(kept):
                         if isinstance(piece, Content):
                             out, hit = stops.push(piece.text)
                             if out:
@@ -311,7 +334,8 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                     done_pieces = done.pieces
                     cached = reused or cached
                     try:
-                        tail = pieces(detok.flush()) + list(parser.finish(cut=finish is not protocol.Finish.STOP))
+                        tail = list(parser.feed(detok.flush()))
+                        tail.extend(parser.finish(cut=finish is not protocol.Finish.STOP))
                     except ToolCallError as exc:
                         yield End(
                             Finish.ERROR,

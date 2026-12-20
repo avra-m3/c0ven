@@ -1,4 +1,4 @@
-"""The chat template (ADR-0004: `jinja2`, with the model's own template).
+"""The chat template (ADR-0004: `jinja2`, with the model's own template). Nano inserts Tekken controls by ID.
 
 The template is the GGUF's `tokenizer.chat_template` or the model's `chat_template.jinja`, rendered as Hugging Face's
 `apply_chat_template` renders it: a sandbox, `trim_blocks` and `lstrip_blocks`, a `tojson` that keeps non-ASCII text
@@ -17,9 +17,11 @@ from jinja2 import TemplateError, meta, nodes
 from jinja2.ext import Extension
 from jinja2.parser import Parser
 from jinja2.sandbox import ImmutableSandboxedEnvironment
+from tokenizers import Tokenizer
 
 from frontend.output import ToolCallFormat, call_format
 from frontend.prompt_segments import PromptSegments, mark_qwen4_data
+from frontend.tokenizer import decode, encode
 
 type JSON = Any
 
@@ -85,6 +87,8 @@ class Efforts:
 
     levels: tuple[str, ...]
     integers: bool
+    openai_extra: tuple[str, ...] = ()
+    """Additional top-level OpenAI request values accepted by this model."""
 
     def nearest(self, level: str) -> str | None:
         """The accepted level nearest to `level`, one of `LEVELS`; of two as near, the higher. None when the template
@@ -100,6 +104,60 @@ class Efforts:
         if isinstance(value, int) and not isinstance(value, bool) and self.integers:
             return value
         return None
+
+
+class TekkenTemplate:
+    """Nano's text chat. Insert controls by id so a message cannot supply a delimiter."""
+
+    source = "Tekken v15"
+    efforts = Efforts(("low", "high", "max"), integers=False, openai_extra=("max",))
+
+    def __init__(self, tokenizer: Tokenizer) -> None:
+        self.tokenizer = tokenizer
+        self.eos = self._id("</s>")
+        self.think = self._id("[THINK]")
+        self.end_think = self._id("[/THINK]")
+
+    def _id(self, spelling: str) -> int:
+        token = self.tokenizer.token_to_id(spelling)
+        if token is None:
+            raise TemplateFailed(f"missing Tekken control {spelling}")
+        return token
+
+    def ids(self, c: Conversation) -> list[int]:
+        """Encode text turns with model settings. Unsupported efforts, tools and roles raise TemplateFailed."""
+        if c.tools or any(m.get("tool_calls") or m["role"] == "tool" for m in c.messages):
+            raise TemplateFailed("Nano supports text chat without tools")
+        effort = "low" if c.enable_thinking is False else c.reasoning_effort or "high"
+        if effort not in self.efforts.levels:
+            raise TemplateFailed("Nano reasoning_effort must be low, high or max")
+        ids = [self._id("<s>")]
+
+        def block(tag: str, text: str) -> None:
+            ids.append(self._id(f"[{tag}]"))
+            ids.extend(encode(self.tokenizer, text))
+            ids.append(self._id(f"[/{tag}]"))
+
+        messages = c.messages
+        if messages and messages[0]["role"] == "system":
+            block("SYSTEM_PROMPT", messages[0]["content"])
+            messages = messages[1:]
+        block("MODEL_SETTINGS", json.dumps({"reasoning_effort": effort}))
+        for m in messages:
+            if m["role"] == "user":
+                block("INST", m["content"])
+            elif m["role"] == "assistant":
+                if c.preserve_thinking and m.get("reasoning_content"):
+                    block("THINK", m["reasoning_content"])
+                ids.extend(encode(self.tokenizer, m["content"]))
+                ids.append(self.eos)
+            else:
+                raise TemplateFailed("Nano accepts a system message only at the start")
+        return ids
+
+    def render(self, c: Conversation) -> str:
+        """Return the prompt with its controls visible. See ids for validation errors."""
+        return decode(self.tokenizer, self.ids(c))
 
 
 class ChatTemplate:
