@@ -6,15 +6,20 @@ The plan records intent. Only a separate, guarded admission can freeze a resume 
 """
 
 import argparse
+import fcntl
 import json
 import os
+import platform
 import re
 import subprocess
 import sys
+import time
+from collections.abc import Callable, Generator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass
 from importlib.machinery import PathFinder
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, Protocol, cast
 
 _ROOT = Path(__file__).absolute().parents[1].resolve()
 _SOURCES = {
@@ -38,6 +43,7 @@ _SOURCES = {
     "tools.verify_hardware": "tools/verify_hardware.py",
     "tools.verify_probe": "tools/verify_probe.py",
     "tools.verify_metrics": "tools/verify_metrics.py",
+    "tools.verify_report": "tools/verify_report.py",
     "tools.verify_resume": "tools/verify_resume.py",
 }
 _TRACKED = (
@@ -91,11 +97,11 @@ if not __package__:
 # Local imports must follow the standalone runner checks.
 # ruff: noqa: E402
 from engine.gguf_files import shard_paths
-from tools import check, verify_budget, verify_hardware, verify_probe
+from tools import check, verify_budget, verify_hardware, verify_probe, verify_report, verify_resume
 from tools.check_devices import Device, device_evidence
 from tools.verify_budget import Budget, Case, Setup
-from tools.verify_files import digest, encode, parse, publish, raw, require
-from tools.verify_resume import Comparison, Served, Stream
+from tools.verify_files import digest, encode, files, files_digest, parse, publish, raw, require
+from tools.verify_resume import Attempt, Boundary, Comparison, Progress, Served, Stream
 
 _SEED = "empty private scheduler cache per leg"
 _WARMUP = "one warm-up; settle 10 s after each leg"
@@ -418,6 +424,8 @@ class Plan:
             floor_gib=floor_gib,
             swap_limit=swap_limit,
             profiles=profiles,
+            seed=inputs.get("seed"),
+            seed_files=tuple(sorted(cast(dict[str, str], inputs.get("seed_files") or {}).items())),
         )
         return comparison, manifest
 
@@ -612,6 +620,418 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
     )
 
 
+class FrozenPolicy(Protocol):
+    """Trusted policy output: canonical policy.json bytes, its digest and the comparison objective."""
+
+    @property
+    def data(self) -> bytes: ...
+
+    @property
+    def sha256(self) -> str: ...
+
+    @property
+    def objective(self) -> str: ...
+
+
+@dataclass(frozen=True, kw_only=True)
+class Reservation:
+    """Caller-owned exclusive guard with fresh admission, verified builds, toolchain and image hashes,
+    transport and build recipe. Supply the compiled policy, preflighted runner and required GPU test result.
+    Sample cumulative reservation seconds and swap pages, including prior end checks, against the GiB floor
+    and page limit. History is local. Reconcile only a known pending attempt from trusted guard records.
+    """
+
+    eligibility: verify_hardware.Eligibility | None
+    build_a: str
+    build_b: str
+    toolchain: str
+    image: str
+    transport: str
+    build: str
+    policy: FrozenPolicy | None
+    runner: check.Check
+    gpu_passed: bool
+    floor_gib: float
+    swap_limit: int
+    boundary: Callable[[], Boundary]
+    history: verify_budget.History | None = None
+    reconcile: Callable[[Attempt], tuple[Literal["interrupted", "candidate", "guard"], str]] | None = None
+    finish: Callable[[Plan], None] | None = None
+
+
+def _admitted(root: Path, offline: Plan, run_id: str, held: Reservation) -> tuple[Comparison, Boundary]:
+    eligible = held.eligibility
+    if eligible is None:
+        raise ValueError("missing guarded admission")
+    require(held.gpu_passed is True, "required GPU tests did not pass")
+    runner = held.runner
+    require(runner.mask == eligible.target.mask == os.environ.get("ZE_AFFINITY_MASK"), "different effective mask")
+    require(runner.args.test_profile == offline.inputs["profile"] and runner.args.pause == 10, "different quick setup")
+    policy = held.policy
+    if policy is None:
+        raise ValueError("missing frozen policy")
+    data = policy.data
+    row = parse(data)
+    limits = digest(data)
+    require(encode(row) == data and policy.sha256 == limits, "invalid policy bytes")
+    plan, manifest = offline.comparison(
+        eligible,
+        run_id=run_id,
+        build_a=held.build_a,
+        build_b=held.build_b,
+        toolchain=held.toolchain,
+        image=held.image,
+        transport=held.transport,
+        build=held.build,
+        limits=limits,
+        floor_gib=held.floor_gib,
+        swap_limit=held.swap_limit,
+    )
+    require(
+        row.get("version") == 1
+        and row.get("profile") == digest(encode(asdict(plan.profile)))
+        and row.get("model") == Path(offline.inputs["model"]).name
+        and encode(row.get("ordinals")) == encode(eligible.target.ordinals)
+        and policy.objective == plan.objective
+        and row.get("claim") == offline.inputs.get("claim")
+        and all(row.get(key) for key in ("suites", "gates", "limits", "samples")),
+        "wrong policy",
+    )
+    initial = held.boundary()
+    initial.check(plan)
+    path = root / "policy.json"
+    frozen = (root / "plan.json").exists(follow_symlinks=False)
+    if frozen:
+        require(raw(path) == data, "policy changed")
+    else:
+        require(not any(root.glob("block-*")), "attempt without frozen comparison")
+        verify_resume.freeze(root, plan, manifest, policy=data)
+    return plan, initial
+
+
+def execute_plan(
+    root: Path,
+    expected_id: str,
+    run_id: str,
+    reserve: Callable[[Plan], AbstractContextManager[Reservation]],
+) -> Progress:
+    """Load private offline.json by independent digest and run or recover every planned ABBA block.
+
+    Reuse the unique run ID on restart. Each reserve call must acquire exclusive access, recheck inputs
+    and builds, admit the plan, isolate leg seeds and enforce continuous guards through cleanup.
+    Return receipt progress only, never a verdict. Unknown interruptions, drift and deferrals raise
+    ValueError or return remaining deferred cases. Candidate failures, reservation, runner and I/O
+    errors propagate.
+    """
+    offline = load(root / "offline.json", expected_id)
+    with reserve(offline) as held:
+        plan, initial = _admitted(root, offline, run_id, held)
+        state = verify_resume.progress(root, plan)
+        require(initial.elapsed >= state.last.elapsed and initial.pages >= state.last.pages, "guard totals reset")
+        if pending := state.pending:
+            if held.reconcile is None:
+                raise ValueError("unresolved attempt")
+            kind, reason = held.reconcile(pending)
+            require(kind in ("interrupted", "candidate", "guard") and bool(reason.strip()), "unknown interruption")
+            verify_resume.finish(root, plan, pending, initial, kind, reason=reason)
+            state = verify_resume.progress(root, plan)
+        if state.completed and len(state.completed) == len(verify_budget.groups(plan.cases)):
+            if held.finish is not None:
+                held.finish(offline)
+            return state
+
+        def sample() -> Boundary:
+            current = held.boundary()
+            require(current.elapsed >= initial.elapsed and current.pages >= initial.pages, "guard totals reset")
+            return current
+
+        ordered = verify_budget.groups(plan.cases)
+        for block, cases in enumerate(ordered, 1):
+            if cases in state.completed:
+                continue
+            try:
+                state = verify_resume.run_block(root, plan, block, held.runner, sample, history=held.history)
+            except verify_resume.Deferred:
+                current = sample()
+                budget = verify_budget.plan(
+                    plan.cases,
+                    plan.profile,
+                    held.history,
+                    target=plan.target,
+                    cap=plan.cap,
+                    elapsed=current.elapsed,
+                    built=frozenset(("A", "B")),
+                    completed=state.completed,
+                )
+                return Progress(state.completed, state.count, state.last, None, budget.uncovered)
+        if held.finish is not None:
+            held.finish(offline)
+        return state
+    raise ValueError("reservation suppressed execution failure")
+
+
+def execute_quick(
+    root: Path,
+    expected_id: str,
+    run_id: str,
+    reserve: Callable[[Plan], AbstractContextManager[Reservation]],
+) -> Progress:
+    """Run or recover the planned blocks. Kept as the single-group entry point name."""
+    return execute_plan(root, expected_id, run_id, reserve)
+
+
+class _BytesPolicy:
+    def __init__(self, data: bytes, objective: str) -> None:
+        self.data = data
+        self.objective = objective
+
+    @property
+    def sha256(self) -> str:
+        return digest(self.data)
+
+
+def _available_gib() -> float:
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) / (1 << 20)
+    raise ValueError("missing MemAvailable")
+
+
+def _swap_pages() -> int:
+    for line in Path("/proc/vmstat").read_text().splitlines():
+        if line.startswith("pswpout "):
+            return int(line.split()[1])
+    raise ValueError("missing pswpout")
+
+
+@dataclass
+class HostGuard:
+    """Portable host reservation guard: a MemAvailable floor and a cumulative swap-page limit."""
+
+    floor_gib: float
+    swap_limit: int
+    started_ns: int
+    started_pages: int
+
+    @classmethod
+    def start(cls, floor_gib: float, swap_limit: int) -> HostGuard:
+        require(floor_gib > 0 and swap_limit >= 0, "invalid host guard")
+        return cls(floor_gib, swap_limit, time.monotonic_ns(), _swap_pages())
+
+    def guard(self) -> int:
+        if _available_gib() < self.floor_gib:
+            raise ValueError("host memory floor")
+        if _swap_pages() - self.started_pages > self.swap_limit:
+            raise ValueError("host swap limit")
+        return int(self.floor_gib * (1 << 30))
+
+    def boundary(self) -> Boundary:
+        elapsed = (time.monotonic_ns() - self.started_ns) / 1e9
+        pages = _swap_pages() - self.started_pages
+        eligible = _available_gib() >= self.floor_gib and 0 <= pages <= self.swap_limit
+        return Boundary(eligible, elapsed, max(0, pages))
+
+
+def _build_digest(tree: Path) -> str:
+    require((tree / "build").is_dir() and not (tree / "build").is_symlink(), "missing build directory")
+    require((tree / ".venv/bin/python").is_file(), "missing checkout environment")
+    return files_digest(files(tree / "build"))
+
+
+def _tool_version(command: list[str]) -> str:
+    try:
+        out = subprocess.check_output(command, text=True, stderr=subprocess.STDOUT)
+    except OSError, subprocess.CalledProcessError:
+        return "missing"
+    return out.splitlines()[0].strip() if out.splitlines() else "missing"
+
+
+def _toolchain_digest() -> str:
+    return digest(
+        encode(
+            {
+                "python": platform.python_version(),
+                "cmake": _tool_version(["cmake", "--version"]),
+                "ninja": _tool_version(["ninja", "--version"]),
+                "cxx": _tool_version(["c++", "--version"]),
+                "ocloc": _tool_version(["ocloc", "--version"]),
+            }
+        )
+    )
+
+
+def _image_digest() -> str:
+    return digest(
+        encode(
+            {
+                "os": platform.system(),
+                "release": platform.release(),
+                "machine": platform.machine(),
+                "container": os.environ.get("C0VEN_VERIFY_IMAGE", "host"),
+            }
+        )
+    )
+
+
+def _check_args(offline: Plan, root: Path, target: verify_hardware.Target, floor_gib: float) -> argparse.Namespace:
+    inputs = offline.inputs
+    skips = [f"{name}={reason}" for name, reason in sorted(inputs.get("skips", {}).items())]
+    return argparse.Namespace(
+        a=Path(inputs["a"]),
+        out=root,
+        model=Path(inputs["model"]),
+        devices=len(target.cards),
+        test_profile=inputs["profile"],
+        skip=skips,
+        engine_arg=list(inputs.get("engine_arg", [])),
+        baseline_key="",
+        claim=inputs.get("claim"),
+        rounding=bool(inputs.get("rounding")),
+        baselines=None,
+        port=8455,
+        mem_floor=floor_gib,
+        pause=10,
+        qwen4_dflash_dir=None,
+        qwen4_mtp_dir=None,
+        no_served=False,
+        identities=None,
+        fixture_manifest=None,
+        fixture_root=None,
+        fixture_case=None,
+        vram_cmd=None,
+    )
+
+
+@contextmanager
+def _locked(path: Path) -> Generator[None]:
+    with path.open("a+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def run_required_edges(root: Path, runner: check.Check, plan: Plan) -> None:
+    """Run the paired numerical and CTest edges required by the plan once, after all blocks complete."""
+    marker = root / "edges.json"
+    if marker.exists(follow_symlinks=False):
+        require(parse(raw(marker)).get("plan_id") == plan.plan_id, "edges belong to another plan")
+        return
+    inputs = plan.inputs
+    try:
+        if inputs.get("rounding"):
+            runner.kl_ab()
+            if inputs.get("claim") == "prompt":
+                runner.kl_ab(prompt=512)
+        tests = check.QWEN4_EDGE_TESTS if runner.qwen4 else check.EDGE_TESTS
+        runner.ctest("edges", ["-R", tests])
+    except check.Stop as exc:
+        raise ValueError(f"required edges failed: {exc}") from exc
+    publish(marker, encode({"plan_id": plan.plan_id, "rounding": bool(inputs.get("rounding"))}))
+
+
+@contextmanager
+def _standalone_reservation(
+    root: Path,
+    offline: Plan,
+    *,
+    floor_gib: float,
+    swap_limit: int,
+    reconcile_reason: str | None,
+) -> Generator[Reservation]:
+    with _locked(root / ".lock"):
+        tracker = HostGuard.start(floor_gib, swap_limit)
+        eligible = offline.admit_reserved(tracker.guard)
+        target = eligible.target
+        previous_mask = os.environ.get("ZE_AFFINITY_MASK")
+        if target.mask is not None:
+            os.environ["ZE_AFFINITY_MASK"] = target.mask
+        try:
+            inputs = offline.inputs
+            b = Path(inputs["b"])
+            require(Path.cwd().resolve() == b, "run from the candidate checkout")
+            runner = check.Check(_check_args(offline, root, target, floor_gib))
+            try:
+                runner.preflight()
+                runner.step2()
+            except check.Stop as exc:
+                raise ValueError(f"required GPU tests failed: {exc}") from exc
+            build_a = _build_digest(Path(inputs["a"]))
+            build_b = _build_digest(b)
+            toolchain = _toolchain_digest()
+            image = _image_digest()
+            transport = "staged" if all(card.host_flag_polling for card in target.cards) else "peer"
+            build = "release"
+            data = offline.make_policy(eligible, transport=transport, build=build)
+            reconcile: Callable[[Attempt], tuple[Literal["interrupted", "candidate", "guard"], str]] | None = None
+            if reconcile_reason is not None:
+                reason = reconcile_reason.strip()
+                require(bool(reason), "empty reconciliation reason")
+
+                def interrupted(_attempt: Attempt) -> tuple[Literal["interrupted", "candidate", "guard"], str]:
+                    return ("interrupted", reason)
+
+                reconcile = interrupted
+            yield Reservation(
+                eligibility=eligible,
+                build_a=build_a,
+                build_b=build_b,
+                toolchain=toolchain,
+                image=image,
+                transport=transport,
+                build=build,
+                policy=_BytesPolicy(data, offline.objective),
+                runner=runner,
+                gpu_passed=True,
+                floor_gib=floor_gib,
+                swap_limit=swap_limit,
+                boundary=tracker.boundary,
+                reconcile=reconcile,
+                finish=lambda plan: run_required_edges(root, runner, plan),
+            )
+        finally:
+            if previous_mask is None:
+                os.environ.pop("ZE_AFFINITY_MASK", None)
+            else:
+                os.environ["ZE_AFFINITY_MASK"] = previous_mask
+
+
+def _run_root(path: Path) -> tuple[Path, Path]:
+    if path.is_dir():
+        return path, path / "offline.json"
+    if path.name in ("offline.json", "plan.json"):
+        return path.parent, path.parent / "offline.json"
+    raise ValueError("expected a run directory, offline.json or plan.json")
+
+
+def run_standalone(
+    path: Path,
+    *,
+    plan_id: str | None = None,
+    run_id: str | None = None,
+    floor_gib: float = 22.0,
+    swap_limit: int = 1 << 18,
+    reconcile_reason: str | None = None,
+) -> Progress:
+    """Run or resume a planned comparison in a private run directory without a wrapper."""
+    root, offline_path = _run_root(path)
+    expected_id = plan_id or digest(raw(offline_path))
+    offline = load(offline_path, expected_id)
+    try:
+        return execute_plan(
+            root,
+            expected_id,
+            run_id or offline.plan_id,
+            lambda plan: _standalone_reservation(
+                root, plan, floor_gib=floor_gib, swap_limit=swap_limit, reconcile_reason=reconcile_reason
+            ),
+        )
+    finally:
+        if (root / "plan.json").exists(follow_symlinks=False):
+            verify_report.write(root)
+
+
 def main(argv: list[str] | None = None) -> None:
     """Parse plan arguments (default sys.argv[1:]). Publish once or exit with a usage error."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -638,8 +1058,49 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--cap", type=float, help="hard limit in seconds, including builds")
     p.add_argument("--out", type=Path, required=True, help="new private run directory")
+    for name in ("run", "resume"):
+        q = sub.add_parser(
+            name, help="run or resume a planned comparison" + ("" if name == "run" else " in a directory")
+        )
+        if name == "run":
+            q.add_argument("--plan", type=Path, required=True, help="run directory, offline.json or plan.json")
+        else:
+            q.add_argument("run_dir", type=Path, help="run directory")
+        q.add_argument("--plan-id", help="retained SHA-256 of offline.json")
+        q.add_argument("--run-id", help="stable run identity (default: the offline plan digest)")
+        q.add_argument("--mem-floor", type=float, default=22.0, help="GiB MemAvailable floor (default 22)")
+        q.add_argument("--swap-limit", type=int, default=1 << 18, help="cumulative swapped-out page limit")
+        q.add_argument("--reconcile", metavar="REASON", help="treat a pending attempt as an operator interruption")
+    r = sub.add_parser("report", help="render report.json and summary.md offline")
+    r.add_argument("run_dir", type=Path, help="run directory")
     args = sys.argv[1:] if argv is None else argv
     options = parser.parse_args(args)
+    if options.command in ("run", "resume"):
+        path = options.plan if options.command == "run" else options.run_dir
+        try:
+            run_standalone(
+                path,
+                plan_id=options.plan_id,
+                run_id=options.run_id,
+                floor_gib=options.mem_floor,
+                swap_limit=options.swap_limit,
+                reconcile_reason=options.reconcile,
+            )
+        except RecursionError:
+            parser.error("invalid nested JSON input")
+        except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            parser.error(str(exc))
+        return
+    if options.command == "report":
+        try:
+            _, summary = verify_report.build(options.run_dir)
+            verify_report.write(options.run_dir)
+        except RecursionError:
+            parser.error("invalid nested JSON input")
+        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+            parser.error(str(exc))
+        print(summary, end="")
+        return
     try:
         plan = _prepare(options, args)
         options.out.mkdir(mode=0o700, parents=True)

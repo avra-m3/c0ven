@@ -1,0 +1,473 @@
+"""Synthetic execution of planned ABBA blocks: fake servers, real receipts and guards."""
+
+import argparse
+import itertools
+import json
+from contextlib import contextmanager
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+from engine.memory_plan import GIB, MIB
+from engine.models.qwen4exp import setup
+from engine.models.qwen4exp.tensors import from_tsv
+from tools import check, verify, verify_budget, verify_report, verify_resume
+from tools.verify_files import digest, encode, parse, raw
+from tools.verify_hardware import Arm, Card, Inventory, Resources
+
+FIRST = Card("left", 7, 0x8086, "20.1.0", 48 * GIB, True, True)
+SECOND = Card("right", 2, 0x8086, "20.1.0", 48 * GIB, True, True)
+HOST = Inventory("local", "driver", "runtime", "2,7", (FIRST, SECOND))
+RAM = Resources((FIRST.memory, SECOND.memory), 512 * GIB, 256 * GIB, 240 * GIB, 0, 2 * MIB)
+TABLE = from_tsv()
+REVISION = "a" * 40
+
+
+def _plan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *extra: str,
+    seed: Path | None = None,
+) -> tuple[verify.Plan, Path, str]:
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"synthetic")
+    root = tmp_path / "run"
+    args = ["plan", "--a", str(tmp_path), "--runner", ".", "--model", str(model), "--out", str(root), *extra]
+    if seed is not None:
+        args += ["--seed", str(seed)]
+    with patch("tools.verify._commit", return_value=REVISION):
+        verify.main(args)
+    data = raw(root / "offline.json")
+    with patch("tools.verify._commit", return_value=REVISION):
+        plan = verify.load(root / "offline.json", digest(data))
+    return plan, root, digest(data)
+
+
+def _arm(plan: verify.Plan) -> Arm:
+    return Arm(
+        plan.plan_id,
+        REVISION,
+        plan.inputs["profile"],
+        tuple(plan.inputs["shards"]),
+        None,
+        None,
+        setup,
+        HOST,
+        RAM,
+    )
+
+
+def _cases(plan: verify.Plan) -> tuple[verify_budget.Case, ...]:
+    return tuple(case for block in plan.budget.blocks for case in block.cases)
+
+
+def _history(plan: verify.Plan, cost: float = 1.0) -> verify_budget.History:
+    profile = verify_budget.Profile(
+        HOST.host, ("left", "right"), HOST.driver, HOST.runtime, HOST.mask or "unset", "peer", "release"
+    )
+    legs: dict[tuple[Any, ...], verify_budget.Leg] = {}
+    for block in verify_budget.groups(_cases(plan)):
+        names = tuple(case.workload for case in block)
+        for arm in ("A", "B"):
+            legs[block[0].setup, names, arm] = verify_budget.Leg(cost, cost, cost, cost)
+    return verify_budget.History(profile, {"A": cost, "B": cost}, legs)
+
+
+class _Policy:
+    def __init__(self, data: bytes, objective: str) -> None:
+        self.data = data
+        self.objective = objective
+
+    @property
+    def sha256(self) -> str:
+        return digest(self.data)
+
+
+def _args(plan: verify.Plan, root: Path, floor: float = 1) -> argparse.Namespace:
+    return argparse.Namespace(
+        a=Path(plan.inputs["a"]),
+        out=root,
+        model=Path(plan.inputs["model"]),
+        devices=2,
+        test_profile=plan.inputs["profile"],
+        skip=[],
+        engine_arg=list(plan.inputs.get("engine_arg", [])),
+        baseline_key="",
+        claim=plan.inputs.get("claim"),
+        rounding=bool(plan.inputs.get("rounding")),
+        baselines=None,
+        port=8455,
+        mem_floor=floor,
+        pause=10,
+    )
+
+
+class _Reply:
+    def __init__(self, status: int = 200, body: bytes = b"unavailable") -> None:
+        self.status = status
+        self._body = body
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __iter__(self):
+        return iter(
+            [
+                b'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}',
+                b'data: {"choices":[],"usage":{"completion_tokens":1,"prompt_tokens":42}}',
+                b"data: [DONE]",
+            ]
+        )
+
+
+def _execute(
+    root: Path,
+    offline_id: str,
+    plan: verify.Plan,
+    *,
+    history: verify_budget.History | None,
+    fail_leg: int | None = None,
+    candidate_leg: int | None = None,
+    reconcile: Any = None,
+    overrides: dict[str, Any] | None = None,
+    launches: list[dict[str, Any]] | None = None,
+    guard_fail_at: int | None = None,
+    tick_start: int = 1,
+) -> verify_resume.Progress:
+    launches = [] if launches is None else launches
+    overrides = overrides or {}
+    active = False
+    ticks = itertools.count(tick_start)
+    policy_data: bytes | None = None
+
+    def boundary() -> verify_resume.Boundary:
+        assert active
+        now = next(ticks)
+        return verify_resume.Boundary(guard_fail_at != len(launches), now, len(launches))
+
+    @contextmanager
+    def reserve(quick: verify.Plan):
+        nonlocal active, policy_data
+        assert not active
+        active = True
+        arm = _arm(quick)
+        with patch.object(setup, "table_of", return_value=TABLE), patch.object(setup, "draft_dir", return_value=None):
+            eligible = quick.admit(HOST, arm, arm)
+        transport = overrides.get("transport", "peer")
+        build = overrides.get("build", "release")
+        policy_data = quick.make_policy(eligible, transport=transport, build=build)
+        held = verify.Reservation(
+            eligibility=eligible,
+            build_a="1" * 64,
+            build_b="2" * 64,
+            toolchain="3" * 64,
+            image="4" * 64,
+            transport="peer",
+            build="release",
+            floor_gib=1,
+            swap_limit=100,
+            policy=_Policy(policy_data, quick.objective),
+            runner=check.Check(_args(quick, root)),
+            gpu_passed=True,
+            boundary=boundary,
+            history=history,
+            reconcile=reconcile,
+        )
+        try:
+            yield replace(held, **overrides)
+        finally:
+            active = False
+
+    def launch(*args: Any, **kwargs: Any) -> MagicMock:
+        assert active
+        assert policy_data is not None
+        assert (root / "policy.json").read_bytes() == policy_data
+        assert parse((root / "plan.json").read_bytes())["limits"] == digest(policy_data)
+        record: dict[str, Any] = {
+            "tree": kwargs["cwd"],
+            "env": kwargs["env"],
+            "command": [str(part) for part in args[0]] if args else [],
+        }
+        launches.append(record)
+        kwargs["stdout"].write(b"ready\n")
+        return MagicMock(poll=MagicMock(return_value=None))
+
+    def metrics(*args: object):
+        return 200, {"engine": {"pid": str(len(launches)), "cards": "2"}, "core": {"rounds": 2}}
+
+    def snapshot(raw: check.Rec):
+        return check.vm.Snapshot(f"{len(launches)}:1", raw["core"])
+
+    def response():
+        leg = len(launches)
+        if fail_leg is not None and leg == fail_leg:
+            raise KeyboardInterrupt
+        if candidate_leg is not None and leg == candidate_leg:
+            return _Reply(503)
+        return _Reply()
+
+    with (
+        patch.object(verify, "_commit", return_value=REVISION),
+        patch.object(check, "git", return_value=REVISION),
+        patch.object(check, "head", return_value="test"),
+        patch.object(check.subprocess, "Popen", side_effect=launch),
+        patch.object(check, "stop_tree"),
+        patch.object(check, "meminfo_gib", return_value=20),
+        patch.object(check, "swapped_out", return_value=0),
+        patch.object(check.time, "sleep"),
+        patch.object(check.time, "monotonic_ns", side_effect=itertools.count(1, 1000)),
+        patch.object(check.Client, "get", side_effect=metrics),
+        patch.object(check, "_snapshot", side_effect=snapshot),
+        patch.object(check.http.client, "HTTPConnection") as http,
+    ):
+        http.return_value.getresponse.side_effect = response
+        return verify.execute_plan(root, offline_id, "first", reserve)
+
+
+def test_abba_order_fresh_servers_and_isolated_seeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "cost.json").write_text('{"row_ms":1.0,"chunk_ms":2.0}\n')
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, seed=seed)
+    launches: list[dict[str, Any]] = []
+    state = _execute(root, offline_id, plan, history=_history(plan), launches=launches)
+    assert state.completed == frozenset({_cases(plan)})
+    assert state.deferred == ()
+    trees = [Path(record["tree"]).name for record in launches]
+    assert trees == [
+        Path(plan.inputs["a"]).name,
+        Path(plan.inputs["b"]).name,
+        Path(plan.inputs["b"]).name,
+        Path(plan.inputs["a"]).name,
+    ]
+    caches = [Path(record["env"]["ENGINE_CACHE_DIR"]) for record in launches]
+    assert len(set(caches)) == 4
+    for cache in caches:
+        assert (cache / "cost.json").read_text() == '{"row_ms":1.0,"chunk_ms":2.0}\n'
+    assert [record["env"]["ENGINE_EXPECT_GPUS"] for record in launches] == ["2"] * 4
+    assert len({record["env"]["ENGINE_LIBRARY"] for record in launches}) == 2
+    assert (root / "block-1-attempt-1" / "sealed").exists()
+    receipt = parse((root / "block-1-attempt-1" / "receipt.json").read_bytes())
+    assert receipt["slower"] == []
+    assert receipt["candidate_failures"] == []
+    report = verify_report.write(root)
+    assert report["coverage"]["blocks"][0]["status"] == "complete"
+    assert "short" in report["metrics"]["A"]
+
+
+@pytest.mark.parametrize("fail_leg", [1, 2, 3, 4])
+def test_failure_after_each_leg_is_restarted_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_leg: int):
+    plan, root, offline_id = _plan(tmp_path, monkeypatch)
+    launches: list[dict[str, Any]] = []
+    with pytest.raises(KeyboardInterrupt):
+        _execute(root, offline_id, plan, history=_history(plan), launches=launches, fail_leg=fail_leg)
+    assert len(launches) == fail_leg
+    first = root / "block-1-attempt-1"
+    assert (first / "start.json").exists()
+    assert not (first / "outcome.json").exists()
+    partial = (first / "events.jsonl").read_bytes()
+    assert partial
+    with pytest.raises(ValueError, match="unresolved"):
+        _execute(root, offline_id, plan, history=_history(plan), tick_start=100)
+    reconcile = MagicMock(return_value=("interrupted", "operator confirmed stop"))
+    resumed = _execute(
+        root, offline_id, plan, history=_history(plan), launches=launches, reconcile=reconcile, tick_start=100
+    )
+    assert resumed.completed
+    assert (first / "events.jsonl").read_bytes() == partial
+    assert not (first / "receipt.json").exists()
+    assert parse((first / "outcome.json").read_bytes())["kind"] == "interrupted"
+    assert (root / "block-1-attempt-2" / "sealed").exists()
+    assert len(launches) == fail_leg + 4
+    restarted = [Path(record["tree"]).name for record in launches[fail_leg:]]
+    assert restarted == [
+        Path(plan.inputs["a"]).name,
+        Path(plan.inputs["b"]).name,
+        Path(plan.inputs["b"]).name,
+        Path(plan.inputs["a"]).name,
+    ]
+
+
+def test_candidate_failure_stops_and_marks_remaining_blocks_not_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, "--claim", "prompt")
+    assert len(verify_budget.groups(_cases(plan))) == 2
+    launches: list[dict[str, Any]] = []
+    with pytest.raises(verify_resume.CandidateFailure, match="run 2"):
+        _execute(root, offline_id, plan, history=_history(plan), launches=launches, candidate_leg=2)
+    assert len(launches) == 2
+    assert parse((root / "block-1-attempt-1" / "outcome.json").read_bytes())["kind"] == "candidate"
+    with pytest.raises(verify_resume.CandidateFailure):
+        _execute(root, offline_id, plan, history=_history(plan))
+    report = verify_report.write(root)
+    blocks = report["coverage"]["blocks"]
+    assert blocks[0]["status"] == "candidate"
+    assert blocks[1]["status"] == "not run"
+
+
+def test_missing_guard_and_changed_identity_stop_before_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan, root, offline_id = _plan(tmp_path, monkeypatch)
+    for key, message in (
+        ("eligibility", "missing guarded admission"),
+        ("policy", "missing frozen policy"),
+        ("gpu_passed", "required GPU tests did not pass"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            _execute(root, offline_id, plan, history=_history(plan), overrides={key: None})
+        assert not (root / "plan.json").exists()
+    launches: list[dict[str, Any]] = []
+    _execute(root, offline_id, plan, history=_history(plan), launches=launches)
+    assert len(launches) == 4
+    with pytest.raises(ValueError, match="guard totals reset"):
+        _execute(
+            root,
+            offline_id,
+            plan,
+            history=_history(plan),
+            overrides={"boundary": lambda: verify_resume.Boundary(True, 0, 0)},
+        )
+    for key, message in (
+        ("build_a", "comparison changed"),
+        ("build_b", "comparison changed"),
+        ("toolchain", "comparison changed"),
+        ("image", "comparison changed"),
+        ("transport", "policy changed"),
+        ("build", "policy changed"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            _execute(root, offline_id, plan, history=_history(plan), overrides={key: "9" * 64})
+    changed = parse((root / "policy.json").read_bytes())
+    changed["simulated"] = True
+    (root / "policy.json").write_bytes(encode(changed))
+    with pytest.raises(ValueError, match="policy changed"):
+        _execute(root, offline_id, plan, history=_history(plan))
+
+
+def test_cap_stops_before_a_block_that_cannot_fit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, "--claim", "prompt", "--cap", "100")
+    history = _history(plan, cost=1.0)
+    # Quick block costs four legs of 4 s; the long block's 4 legs are estimated 100 s each, over the cap.
+    names = ("long",)
+    long_setup = verify_budget.groups(_cases(plan))[1][0].setup
+    for arm in ("A", "B"):
+        history.legs[long_setup, names, arm] = verify_budget.Leg(20, 20, 20, 40)
+    launches: list[dict[str, Any]] = []
+    state = _execute(root, offline_id, plan, history=history, launches=launches)
+    assert len(launches) == 4
+    assert state.completed == frozenset({tuple(verify_budget.groups(_cases(plan))[0])})
+    assert [case.workload for case in state.deferred] == ["long"]
+    assert not (root / "block-2-attempt-1").exists()
+    report = verify_report.write(root)
+    assert report["coverage"]["blocks"][0]["status"] == "complete"
+    assert report["coverage"]["blocks"][1]["status"] == "not run"
+
+
+def test_unknown_cost_under_cap_defers_without_launching(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, "--cap", "100")
+    state = _execute(root, offline_id, plan, history=None)
+    assert state.completed == frozenset()
+    assert [case.workload for case in state.deferred] == ["short", "four", "mixed"]
+    assert not (root / "block-1-attempt-1").exists()
+
+
+def test_report_is_deterministic_and_detects_tampering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan, root, offline_id = _plan(tmp_path, monkeypatch)
+    _execute(root, offline_id, plan, history=_history(plan))
+    _, first = verify_report.build(root)
+    verify_report.write(root)
+    saved = (root / "report.json").read_bytes(), (root / "summary.md").read_bytes()
+    verify_report.write(root)
+    assert ((root / "report.json").read_bytes(), (root / "summary.md").read_bytes()) == saved
+    assert verify_report.build(root)[1] == first
+    outcome = root / "block-1-attempt-1" / "outcome.json"
+    row = parse(outcome.read_bytes())
+    row["reason"] = "edited"
+    outcome.write_bytes(json.dumps(row).encode() + b"\n")
+    with pytest.raises(ValueError, match="changed record"):
+        verify_report.build(root)
+
+
+def test_standalone_run_resolves_paths_and_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan, root, offline_id = _plan(tmp_path, monkeypatch)
+    calls: list[tuple[Path, str]] = []
+    progress = verify_resume.Progress(frozenset(), 0, verify_resume.Boundary(True, 0, 0), None)
+
+    def fake_execute(run_root: Path, expected_id: str, run_id: str, reserve: Any):
+        calls.append((run_root, run_id))
+        assert expected_id == offline_id
+        assert reserve is not None
+        return progress
+
+    with (
+        patch.object(verify, "_commit", return_value=REVISION),
+        patch.object(verify, "execute_plan", side_effect=fake_execute),
+        patch.object(verify_report, "write", return_value={"ok": True}),
+    ):
+        state = verify.run_standalone(root / "plan.json")
+        assert state == progress
+        state = verify.run_standalone(root, plan_id=offline_id, run_id="again")
+        assert state == progress
+    assert calls == [(root, plan.plan_id), (root, "again")]
+    with (
+        patch.object(verify, "_commit", return_value=REVISION),
+        patch.object(verify, "execute_plan", side_effect=fake_execute),
+        patch.object(verify_report, "write", return_value={"ok": True}),
+    ):
+        verify.main(["resume", str(root), "--run-id", "third"])
+    assert calls[-1] == (root, "third")
+
+
+def test_required_edges_run_once_and_include_paired_kl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan, root, _ = _plan(tmp_path, monkeypatch, "--claim", "prompt", "--rounding")
+    runner = MagicMock()
+    runner.qwen4 = False
+    verify.run_required_edges(root, runner, plan)
+    assert runner.kl_ab.call_count == 2
+    assert runner.kl_ab.call_args_list[0].args == ()
+    assert runner.kl_ab.call_args_list[1].kwargs == {"prompt": 512}
+    runner.ctest.assert_called_once_with("edges", ["-R", check.EDGE_TESTS])
+    assert parse((root / "edges.json").read_bytes())["plan_id"] == plan.plan_id
+    runner.kl_ab.reset_mock()
+    runner.ctest.reset_mock()
+    verify.run_required_edges(root, runner, plan)
+    runner.kl_ab.assert_not_called()
+    runner.ctest.assert_not_called()
+    marker = parse((root / "edges.json").read_bytes())
+    marker["plan_id"] = "0" * 64
+    (root / "edges.json").write_bytes(encode(marker))
+    with pytest.raises(ValueError, match="another plan"):
+        verify.run_required_edges(root, runner, plan)
+
+
+def test_required_edges_failure_does_not_publish_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan, root, _ = _plan(tmp_path, monkeypatch)
+    runner = MagicMock()
+    runner.qwen4 = False
+    runner.ctest.side_effect = check.Stop("encoder failed")
+    with pytest.raises(ValueError, match="required edges failed: encoder failed"):
+        verify.run_required_edges(root, runner, plan)
+    assert not (root / "edges.json").exists()
+
+
+def test_host_guard_floor_and_swap(monkeypatch: pytest.MonkeyPatch):
+    values = {"avail": 30.0, "pages": 100}
+    monkeypatch.setattr(verify, "_available_gib", lambda: values["avail"])
+    monkeypatch.setattr(verify, "_swap_pages", lambda: values["pages"])
+    guard = verify.HostGuard.start(22.0, 10)
+    assert guard.guard() == 22 * (1 << 30)
+    boundary = guard.boundary()
+    assert boundary.eligible
+    assert boundary.pages == 0
+    assert boundary.elapsed >= 0
+    values["pages"] = 111
+    assert not guard.boundary().eligible
+    with pytest.raises(ValueError, match="host swap limit"):
+        guard.guard()
+    values["pages"] = 100
+    values["avail"] = 21.9
+    assert not guard.boundary().eligible
+    with pytest.raises(ValueError, match="host memory floor"):
+        guard.guard()

@@ -5,6 +5,7 @@ import hashlib
 import itertools
 import json
 import os
+import shutil
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
@@ -247,6 +248,9 @@ def _attempt(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
     def server(leg: int, arm: str, run: int) -> None:
         log = f"server-{attempt}-{run:02}-{arm}-deployed.log"
         (directory / log).write_text(f"loaded {run}\n")
+        cache = directory / f"cache-{attempt}-{run:02d}-{arm}-deployed"
+        cache.mkdir()
+        seed = digest(encode({}))
         engine = {"cards": "2", "pid": str(100 + run)}
         process = f"{100 + run}:777"
 
@@ -310,14 +314,29 @@ def _attempt(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
                 after={"engine": engine, "core": {"steps": 3}},
             )
 
-        emit("start", "server", command=[arm.lower(), "--serve"], scenarios=["short", "mixed"], log=log)
+        emit(
+            "start",
+            "server",
+            command=[arm.lower(), "--serve"],
+            scenarios=["short", "mixed"],
+            log=log,
+            seed_before=seed,
+        )
         send("warm-up", "warm-up", "alone", "a")
         send("short", "edit", "alone", "b")
         counters("short")
         send("mixed", "edit", "at once", "d")
         send("mixed", "tool", "at once", "c")
         counters("mixed")
-        emit("end", "server", engine=engine, failures=[], mem_low_gib=5, swapped_pages=1)
+        emit(
+            "end",
+            "server",
+            engine=engine,
+            failures=[],
+            mem_low_gib=5,
+            swapped_pages=1,
+            seed_after=seed,
+        )
 
     server(1, "A", 5)
     server(2, "B", 6)
@@ -522,7 +541,11 @@ def test_missing_sealed_receipt_is_not_recreated(tmp_path: Path, monkeypatch: py
     copy = damaged / directory.name
     copy.mkdir()
     for source in directory.iterdir():
-        if source.name != "receipt.json":
+        if source.name == "receipt.json":
+            continue
+        if source.is_dir():
+            shutil.copytree(source, copy / source.name)
+        else:
             os.link(source, copy / source.name)
     with pytest.raises(ValueError, match="missing regular file"):
         progress(damaged, PLAN)

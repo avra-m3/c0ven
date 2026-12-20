@@ -67,3 +67,21 @@ def raw(path: Path, *, sync: bool = False) -> bytes:
             os.fsync(file.fileno())
     require(bool(data.strip()), f"empty file: {path.name}")
     return data
+
+
+def files(path: Path) -> dict[str, str]:
+    """Digest every regular file under `path` by slash-separated relative name. Links and nonfiles raise ValueError."""
+    require(path.is_dir() and not path.is_symlink(), "expected a real directory")
+    result: dict[str, str] = {}
+    for child in sorted(path.rglob("*")):
+        require(not child.is_symlink(), "unexpected symlink")
+        if child.is_dir():
+            continue
+        require(child.is_file(), "unexpected non-file")
+        result[child.relative_to(path).as_posix()] = digest(child.read_bytes())
+    return result
+
+
+def files_digest(manifest: dict[str, str]) -> str:
+    """Digest a relative-name to SHA-256 manifest in canonical JSON."""
+    return digest(encode(manifest))

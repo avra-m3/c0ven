@@ -35,6 +35,8 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import check_cases, check_ctest, check_long, fixtures
+from tools.verify_files import files as _files
+from tools.verify_files import files_digest as _files_digest
 
 if sys.version_info >= (3, 14):  # The isolated launcher re-execs in the project environment.
     from tools import verify_metrics as vm
@@ -1029,6 +1031,8 @@ class Check:
         self._plan_id = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
         self.store: Path | None = a.baselines / f"{self.key['a']}.json" if a.baselines else None
         self.base: list[Run] = []
+        self._seed: Path | None = None
+        self._seed_files: dict[str, str] = {}
 
     def preflight(self) -> None:
         """Check selected inputs before step 2 and freeze CTest paths. Raise Stop on a missing or invalid asset."""
@@ -1267,9 +1271,19 @@ class Check:
         """Return fresh server arguments for arm A or B. Unknown configurations raise KeyError."""
         return server_command(self.tree(arm), self.args.model, self.args.port, config, self.engine_args)
 
-    def for_attempt(self, out: Path, plan_id: str, attempt: int, block: int) -> Check:
+    def for_attempt(
+        self,
+        out: Path,
+        plan_id: str,
+        attempt: int,
+        block: int,
+        *,
+        seed: Path | None = None,
+        seed_files: dict[str, str] | None = None,
+    ) -> Check:
         """Bind one round to an admitted directory, frozen digest and one-based attempt and block.
-        The copy owns its run history and counters. Keep shared preflight inputs fixed through the round.
+        The copy owns its run history and counters. Copy `seed` files into a fresh cache per leg.
+        Keep shared preflight inputs fixed through the round.
         """
         runner = copy.copy(self)
         runner.out = out
@@ -1278,6 +1292,8 @@ class Check:
         runner._blocks = iter((block,))
         runner._sequence = itertools.count()
         runner.runs = []
+        runner._seed = seed
+        runner._seed_files = dict(seed_files or {})
         return runner
 
     def served(self, arm: str, config: str, scenarios: Sequence[str], *, block: int | None = None, leg: int = 1) -> Run:
@@ -1311,11 +1327,27 @@ class Check:
                 events.write((event.to_json() + "\n").encode())
 
         tree = self.tree(arm)
+        cache = self.out / f"cache-{self._attempt}-{run.n:02d}-{arm}-{config}"
+        cache.mkdir(mode=0o700)
+        if self._seed is not None:
+            for relative, expected in sorted(self._seed_files.items()):
+                source = self._seed / relative
+                data = source.read_bytes()
+                if hashlib.sha256(data).hexdigest() != expected:
+                    raise Blocked(f"seed changed: {relative}")
+                destination = cache / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(data)
+        seed_before = _files_digest(_files(cache))
         extra = CONFIGS[config][1]
         env = (
             self._gpu_env(one_card=config == "one-card")
             | extra
-            | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so"), "C0VEN_TOKEN_TIMING": "1"}
+            | {
+                "ENGINE_LIBRARY": str(tree / "build/core/libengine.so"),
+                "ENGINE_CACHE_DIR": str(cache),
+                "C0VEN_TOKEN_TIMING": "1",
+            }
         )
         cmd = self.command(arm, config)
         log = self.out / f"server-{self._attempt}-{run.n:02d}-{arm}-{config}.log"
@@ -1327,6 +1359,7 @@ class Check:
                 "log": log.name,
                 "scenarios": list(scenarios),
                 "requested_drafter": self._requested,
+                "seed_before": seed_before,
                 **self._configured.get(tree, {}),
                 "host": self.host,
             },
@@ -1450,6 +1483,7 @@ class Check:
                 "load_s": run.load_s or None,
                 "mem_low_gib": run.mem_low_gib,
                 "swapped_pages": run.swapped_pages,
+                "seed_after": _files_digest(_files(cache)),
                 "failures": run.failures,
             },
         )

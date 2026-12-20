@@ -15,6 +15,8 @@ from tools import check, verify_budget
 from tools.verify_budget import Case, Profile, groups
 from tools.verify_files import digest as _digest
 from tools.verify_files import encode as _encode
+from tools.verify_files import files as _files
+from tools.verify_files import files_digest as _files_digest
 from tools.verify_files import parse as _object
 from tools.verify_files import publish as _publish
 from tools.verify_files import raw as _raw
@@ -77,6 +79,9 @@ class Comparison:
     cap: float | None
     floor_gib: float
     swap_limit: int
+    profiles: tuple[Profile, ...] = ()
+    seed: str | None = None
+    seed_files: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         for sha in (self.base, self.head, self.runner):
@@ -88,6 +93,24 @@ class Comparison:
         _require(_number(self.target) and (self.cap is None or _number(self.cap)), "invalid budget")
         _require(_number(self.floor_gib) and self.floor_gib > 0, "invalid memory floor")
         _require(type(self.swap_limit) is int and self.swap_limit >= 0, "invalid swap limit")
+        _require(not self.profiles or len(self.profiles) == len(groups(self.cases)), "missing block profile")
+        if self.seed is None:
+            _require(not self.seed_files, "unexpected seed files")
+        else:
+            _require(bool(self.seed) and Path(self.seed).is_absolute(), "invalid seed path")
+            _require(
+                all(
+                    type(name) is str
+                    and bool(name)
+                    and not name.startswith("/")
+                    and ".." not in Path(name).parts
+                    and type(sha) is str
+                    and bool(re.fullmatch("[0-9a-f]{64}", sha))
+                    for name, sha in self.seed_files
+                )
+                and len({name for name, _ in self.seed_files}) == len(self.seed_files),
+                "invalid seed manifest",
+            )
         for cases, contract in zip(groups(self.cases), self.served, strict=True):
             _require((contract is not None) == (cases[0].setup.arms == "ABBA"), "wrong served contract")
             if contract is None:
@@ -98,6 +121,10 @@ class Comparison:
                 for stream in streams:
                     _require(bool(stream.name.strip() and stream.mode.strip()), "missing request identity")
                     _require(bool(re.fullmatch("[0-9a-f]{64}", stream.input_sha256)), "invalid input hash")
+
+    def block_profile(self, block: int) -> Profile:
+        """Timing identity and device count for one one-based block."""
+        return self.profiles[block - 1] if self.profiles else self.profile
 
     @property
     def plan_id(self) -> str:
@@ -140,12 +167,21 @@ def _check_plan(root: Path, plan: Comparison) -> None:
     _check_admission(root, plan)
 
 
-def freeze(root: Path, plan: Comparison, manifest: bytes | None = None) -> None:
+def freeze(root: Path, plan: Comparison, manifest: bytes | None = None, *, policy: bytes | None = None) -> None:
     """Publish plan.json once in an existing private run directory under exclusive access.
-    For an offline plan supply the manifest from Plan.comparison. Retry an interrupted freeze with
-    identical inputs. Drift raises ValueError. I/O errors including an existing plan propagate.
+    For an offline plan supply the manifest from Plan.comparison. Supply canonical policy bytes to
+    publish them before the plan. Retry an interrupted freeze with identical inputs. Drift raises
+    ValueError. I/O errors including an existing plan propagate.
     """
+    if policy is not None:
+        _require(_digest(policy) == plan.limits, "wrong policy digest")
     _check_admission(root, plan, manifest)
+    if policy is not None:
+        path = root / "policy.json"
+        if path.exists(follow_symlinks=False):
+            _require(_raw(path) == policy, "policy changed")
+        else:
+            _publish(path, policy)
     _publish(root / "plan.json", _plan(plan))
 
 
@@ -211,6 +247,10 @@ class CandidateFailure(RuntimeError):
     """A comparison hit a hard stop. Report the saved failure; do not retry it."""
 
 
+class Deferred(ValueError):
+    """A block cannot start within the remaining budget; report it as uncovered work."""
+
+
 def _evidence(
     directory: Path, plan: Comparison, block: int, attempt: int, end: Boundary, *, sync: bool
 ) -> tuple[dict[str, str], list[check.Run]]:
@@ -220,6 +260,8 @@ def _evidence(
         raise ValueError("only a complete ABBA block can be reused")
     names = tuple(c.workload for c in cases)
     config = cases[0].setup.config
+    profile = plan.block_profile(block)
+    expected_seed = _digest(_encode(dict(plan.seed_files)))
     data = _raw(directory / "events.jsonl", sync=sync)
     _require(data.endswith(b"\n"), "partial event line")
     artifacts = {"events.jsonl": _digest(data)}
@@ -269,6 +311,7 @@ def _evidence(
         run = runs[-1]
         command = contract.command_a if arm == "A" else contract.command_b
         _require(start["command"] == list(command) and start["scenarios"] == list(names), "different workload")
+        _require(start.get("seed_before") == expected_seed, "different starting seed")
         log = f"server-{attempt}-{run.n:02d}-{arm}-{config}.log"
         _require(Path(log).name == log and start["log"] == log, "unexpected server log")
         raw = _raw(directory / log, sync=sync)
@@ -292,7 +335,7 @@ def _evidence(
                 snapshot = counters[key]
                 _require(type(snapshot["core"]) is dict and bool(snapshot["core"]), "missing raw counters")
                 _require(str(snapshot["engine"]["pid"]) == pid.split(":")[0], "foreign snapshot")
-                _topology(snapshot["engine"]["cards"], plan.profile)
+                _topology(snapshot["engine"]["cards"], profile)
             before, after = counters["before"]["core"], counters["after"]["core"]
             _require("steps" in before or "rounds" in before, "missing engine counters")
             for key in ("rounds", "steps", "layer_drafts", "layer_accepted", "lookup_drafts", "lookup_accepted"):
@@ -305,11 +348,16 @@ def _evidence(
         processes.add(process)
         outcome = take("end", "server")
         _require(str(outcome["engine"]["pid"]) == process.split(":")[0], "different loaded engine")
-        _topology(outcome["engine"]["cards"], plan.profile)
+        _topology(outcome["engine"]["cards"], profile)
         low = outcome["mem_low_gib"]
         _require(_number(low) and low >= plan.floor_gib and outcome["failures"] == [], "invalid leg boundary")
         run.swapped_pages = outcome["swapped_pages"]
         _require(type(run.swapped_pages) is int and run.swapped_pages >= 0, "invalid leg swap")
+        after = outcome.get("seed_after")
+        _require(type(after) is str and bool(re.fullmatch("[0-9a-f]{64}", after)), "missing seed digest")
+        cache = directory / f"cache-{attempt}-{run.n:02d}-{arm}-{config}"
+        _require(cache.is_dir() and not cache.is_symlink(), "missing leg cache")
+        _require(_files_digest(_files(cache)) == after, "seed changed")
     _require(next(rows, None) is None, "unexpected trailing events")
     _require((clock - first) / 1e9 <= end.elapsed, "inconsistent elapsed time")
     _require(sum(r.swapped_pages for r in runs) <= end.pages, "inconsistent swap total")
@@ -424,12 +472,13 @@ class Attempt:
 
 @dataclass(frozen=True)
 class Progress:
-    """Verified groups, attempt count, last cumulative boundary and any attempt awaiting reconciliation."""
+    """Verified groups, attempt count, last cumulative boundary, pending attempt and deferred work."""
 
     completed: frozenset[tuple[Case, ...]]
     count: int
     last: Boundary
     pending: Attempt | None
+    deferred: tuple[Case, ...] = ()
 
 
 def _advance(previous: Boundary, current: Boundary, plan: Comparison) -> None:
@@ -570,7 +619,8 @@ def begin(
         built=built,
         completed=state.completed,
     )
-    _require(cases[0] not in budget.uncovered, "deferred block")
+    if cases[0] in budget.uncovered:
+        raise Deferred("deferred block")
     attempt = Attempt(block, number, path, current)
     path.mkdir()
     _sync_directory(root)
@@ -644,7 +694,10 @@ def run_block(
         "different checkout",
     )
     _require(runner.args.mem_floor == plan.floor_gib, "different memory floor")
-    _require((1 if config == "one-card" else runner.devices) == len(plan.profile.devices), "different device count")
+    _require(
+        (1 if config == "one-card" else runner.devices) == len(plan.block_profile(block).devices),
+        "different device count",
+    )
     attempt = begin(root, plan, block, boundary(), history, built=frozenset(("A", "B")))
     end = attempt.start
     sampled = 0
@@ -657,7 +710,14 @@ def run_block(
         _require(run.mem_low_gib >= plan.floor_gib, "memory below floor")
         _require(0 <= run.swapped_pages <= end.pages - previous.pages, "inconsistent leg swap")
 
-    bound = runner.for_attempt(attempt.directory, plan.plan_id, attempt.number, block)
+    bound = runner.for_attempt(
+        attempt.directory,
+        plan.plan_id,
+        attempt.number,
+        block,
+        seed=Path(plan.seed) if plan.seed else None,
+        seed_files=dict(plan.seed_files),
+    )
     early = bound.check_quick if config == "deployed" and names == check.QUICK else None
     try:
         bound.round(config, names, early, after_leg=guard)
