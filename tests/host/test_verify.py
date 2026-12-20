@@ -156,7 +156,7 @@ def _runner_files(runner: Path, links: dict[Path, Path]) -> None:
         "engine/memory_plan.py",
         "tools/verify_hardware.py",
         "tools/verify_worker.py",
-        "tools/verify_live.py",
+        "tools/verify_probe.py",
     ],
 )
 def test_linked_runner_input(tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch):

@@ -1275,7 +1275,7 @@ class Check:
                 events.write((event.to_json() + "\n").encode())
 
         tree = self.tree(arm)
-        flags, extra = CONFIGS[config]
+        extra = CONFIGS[config][1]
         env = (
             self._gpu_env(one_card=config == "one-card")
             | extra
