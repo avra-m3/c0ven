@@ -5,9 +5,10 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 
+import numpy as np
 import pytest
 
-from engine.api.interface import EngineError, Event, EventKind, Image, SlotSettings
+from engine.api.interface import TIMING_DTYPE, EngineError, Event, EventKind, Image, SlotSettings
 from engine.api.mock import MockEngine, mix
 from tests.helpers import open_config
 from tools import verify_costs as vc
@@ -135,6 +136,40 @@ class LoggingEngine(MockEngine):
         super().release(slot)
 
 
+class SplitPassEngine(MockEngine):
+    """Reads each prompt span in its timing records as passes of at most two rows, whatever span was requested."""
+
+    def read_timing(self, max_records: int = 4096):  # pyright: ignore[reportIncompatibleMethodOverride]
+        records = super().read_timing(max_records)
+        out: list[np.void] = []
+        for record in records:
+            rows = int(record["aux"])
+            if rows <= 2:
+                out.append(record)
+                continue
+            while rows > 0:
+                piece = record.copy()
+                piece["aux"] = min(2, rows)
+                out.append(piece)
+                rows -= 2
+        return np.array(out, dtype=TIMING_DTYPE)
+
+
+class SilentTimingEngine(MockEngine):
+    """Keeps no timing records."""
+
+    def read_timing(self, max_records: int = 4096):  # pyright: ignore[reportIncompatibleMethodOverride]
+        return np.zeros(0, dtype=TIMING_DTYPE)
+
+
+class DraftingEngine(MockEngine):
+    """Verifies drafts: its draft round counter moves each step."""
+
+    def stats(self):
+        stats = super().stats()
+        return replace(stats, rounds=stats.plans, layer_drafts=stats.plans)
+
+
 def _tape(
     engine: MockEngine | None = None, *, identity: vt.Identity = IDENTITY, audit_picks: bool = False
 ) -> vl.EngineTape:
@@ -158,9 +193,10 @@ def _assert_break_even(profile: vt.CostProfile, value: int | None) -> None:
 
 
 def _series(tape: vl.EngineTape, *, request_prefix: str = "x") -> dict[str, vt.RunEvidence]:
-    """Run fresh Y on clean pages, fresh X saving a checkpoint, then restores from X's checkpoint."""
+    """Run fresh Y on clean pages, fresh X saving a checkpoint, a control fresh X, then restores from X's checkpoint."""
     fresh_y = tape.run(PREFIX, OTHER_TAIL, request_id=f"{request_prefix}-fresh-y")
     fresh_x = tape.run(PREFIX, TAIL, save_to=0, request_id=f"{request_prefix}-fresh-x")
+    control_x = tape.run(PREFIX, TAIL, request_id=f"{request_prefix}-control-x")
     restored_y = tape.run(PREFIX, OTHER_TAIL, restore_from=0, request_id=f"{request_prefix}-restored-y")
     restored_x = tape.run(PREFIX, TAIL, restore_from=0, request_id=f"{request_prefix}-restored-x")
     second_x = tape.run(PREFIX, TAIL, restore_from=0, request_id=f"{request_prefix}-second-x")
@@ -170,6 +206,7 @@ def _series(tape: vl.EngineTape, *, request_prefix: str = "x") -> dict[str, vt.R
         "fresh_y": fresh_y,
         "restored_y": restored_y,
         "second_x": second_x,
+        "control_x": control_x,
     }
 
 
@@ -191,12 +228,14 @@ def test_engine_tape_produces_uninterrupted_and_restored_evidence():
         assert all(step.scores is None for step in fresh_x.steps)
         assert all(step.drafts == () for step in fresh_x.steps)
         assert fresh_x.draft_state == ()
-        assert fresh_x.restores == fresh_x.resets == 0
+        assert fresh_x.restores == 0
+        assert fresh_x.resets is None
         assert fresh_x.save_s is not None
         assert fresh_x.save_s > 0
         assert restored_x.restored_from == 0
         assert restored_x.checkpoint_identity == IDENTITY
-        assert restored_x.restores == restored_x.resets == 1
+        assert restored_x.restores == 1
+        assert restored_x.resets is None
         assert restored_x.save_s == fresh_x.save_s
         assert restored_x.processed_rows == len(TAIL)
         assert restored_x.prefill_rows == len(TAIL)
@@ -221,10 +260,11 @@ def test_noop_restore_and_missing_counters_are_rejected():
     try:
         tape.run(PREFIX, TAIL, save_to=0)
         restored = tape.run(PREFIX, TAIL, restore_from=0)
-        assert restored.restores == restored.resets == 0
+        assert restored.restores == 0
+        assert restored.resets is None
         reasons = vt.validate_restore(tape.run(PREFIX, TAIL), restored, prefix_len=len(PREFIX), tail_len=len(TAIL))
         assert "no restore was performed" in reasons
-        assert "no reset was performed" in reasons
+        assert "no reset was performed" not in reasons
     finally:
         tape.close()
 
@@ -250,7 +290,7 @@ def test_cross_continuation_restore_sees_leftover_pages_and_rejects_stale_state(
         restores = [tail for kind, tail in engine.log if kind == "restore"]
         assert restores == [OTHER_TAIL, TAIL, TAIL]
         releases = [tail for kind, tail in engine.log if kind == "release"]
-        assert releases == [OTHER_TAIL, TAIL, OTHER_TAIL, TAIL, TAIL]
+        assert releases == [OTHER_TAIL, TAIL, TAIL, OTHER_TAIL, TAIL, TAIL]
         # The X tail tokens were left in the mock's pages before Y was restored from X's checkpoint.
         assert any(30 in cells for cells in engine._pages.values())  # pyright: ignore[reportPrivateUsage]
         assert [step.token for step in runs["restored_y"].steps] == [step.token for step in runs["fresh_y"].steps]
@@ -316,6 +356,7 @@ def test_engine_tape_consumes_audit_picks_with_request_identity(capsys: pytest.C
             fresh_y,
             runs["restored_y"],
             runs["second_x"],
+            control_x=runs["control_x"],
             prefix_len=len(PREFIX),
             tail_len=len(TAIL),
             checkpoint_id=0,
@@ -340,6 +381,7 @@ def test_partial_pick_coverage_gives_unknown_not_different():
             runs["fresh_y"],
             runs["restored_y"],
             runs["second_x"],
+            control_x=runs["control_x"],
             prefix_len=len(PREFIX),
             tail_len=len(TAIL),
             checkpoint_id=0,
@@ -437,3 +479,29 @@ def test_cost_adapters_keep_missing_observations_unknown():
     assert comparison.same_binary
     assert not comparison.issues
     assert comparison.deltas[0].change_percent == 100 * (12 / 11 - 1)
+
+
+def test_prompt_pieces_come_from_the_engine_timing_records():
+    tape = _tape(SplitPassEngine())
+    try:
+        run = tape.run(PREFIX, TAIL)
+        assert run.prompt_pieces == (2, 2)
+    finally:
+        tape.close()
+    silent = _tape(SilentTimingEngine())
+    try:
+        fresh = silent.run(PREFIX, TAIL)
+        assert fresh.prompt_pieces is None
+        assert "prompt pieces unavailable" in vt.compare_runs(fresh, fresh)
+    finally:
+        silent.close()
+
+
+def test_drafting_is_refused_from_engine_counters_even_with_a_synthetic_config():
+    engine = DraftingEngine()
+    real = replace(open_config(slots=1, context=128, checkpoints=2), draft_dir="/drafter")
+    facts = engine.open(real)
+    synthetic = replace(real, draft_dir="")
+    tape = vl.EngineTape(engine, synthetic, SETTINGS, IDENTITY, opened_facts=facts, opened_load_s=1.0)
+    with pytest.raises(RuntimeError, match="drafting observed"):
+        tape.run(PREFIX, TAIL)

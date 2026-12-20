@@ -102,6 +102,7 @@ def test_matching_restore_accepts_but_stays_diagnostic():
         fresh,
         restored,
         restored,
+        control_x=fresh,
         prefix_len=PREFIX,
         tail_len=TAIL,
         checkpoint_id=0,
@@ -120,7 +121,7 @@ def test_forced_token_match_cannot_hide_an_incorrect_unforced_score():
     # Tokens and positions are identical, yet the experiment rejects the state.
     assert [s.token for s in fresh.steps] == [s.token for s in restored.steps]
     assert not evaluate_experiment(
-        fresh, restored, fresh, restored, restored, prefix_len=PREFIX, tail_len=TAIL
+        fresh, restored, fresh, restored, restored, control_x=fresh, prefix_len=PREFIX, tail_len=TAIL
     ).equivalent
 
 
@@ -146,11 +147,13 @@ def test_second_continuation_detects_leakage():
     fresh_x, restored_x = _run(token=10), _run(restored=True, token=10)
     fresh_y, restored_y = _run(token=20), _run(restored=True, token=20)
     distinct = evaluate_experiment(
-        fresh_x, restored_x, fresh_y, restored_y, restored_x, prefix_len=PREFIX, tail_len=TAIL
+        fresh_x, restored_x, fresh_y, restored_y, restored_x, control_x=fresh_x, prefix_len=PREFIX, tail_len=TAIL
     )
     assert distinct.equivalent is True
     leaked = _run(restored=True, token=11)
-    report = evaluate_experiment(fresh_x, restored_x, fresh_y, restored_y, leaked, prefix_len=PREFIX, tail_len=TAIL)
+    report = evaluate_experiment(
+        fresh_x, restored_x, fresh_y, restored_y, leaked, control_x=fresh_x, prefix_len=PREFIX, tail_len=TAIL
+    )
     assert not report.equivalent
     assert any("second continuation" in reason for reason in report.reasons)
 
@@ -159,7 +162,7 @@ def test_x_and_y_must_restore_the_same_checkpoint():
     fresh, restored = _run(), _run(restored=True)
     other = replace(restored, restored_from=1)
     report = evaluate_experiment(
-        fresh, restored, fresh, other, restored, prefix_len=PREFIX, tail_len=TAIL, checkpoint_id=0
+        fresh, restored, fresh, other, restored, control_x=fresh, prefix_len=PREFIX, tail_len=TAIL, checkpoint_id=0
     )
     assert report.outcome == "different"
     assert any("different checkpoints" in reason for reason in report.reasons)
@@ -286,7 +289,9 @@ def test_measured_timings_drive_break_even_and_state_mismatch_has_none():
     fast = replace(restored, save_s=0.0, restore_s=0.0, elapsed_s=restored.decode_s + restored.reset_s)
     assert CostProfile.from_runs(fresh, fast).break_even() == 1
     assert CostProfile.from_runs(fresh, restored).break_even() == 2
-    mismatch = evaluate_experiment(fresh, fresh, fresh, restored, restored, prefix_len=PREFIX, tail_len=TAIL)
+    mismatch = evaluate_experiment(
+        fresh, fresh, fresh, restored, restored, control_x=fresh, prefix_len=PREFIX, tail_len=TAIL
+    )
     assert not mismatch.equivalent
     assert mismatch.outcome == "different"
     assert mismatch.break_even_n is None
@@ -321,6 +326,7 @@ def test_missing_scores_drafts_or_state_give_unknown_not_different():
         fresh,
         restored,
         restored,
+        control_x=unknown_scores,
         prefix_len=PREFIX,
         tail_len=TAIL,
     )
@@ -335,6 +341,7 @@ def test_missing_scores_drafts_or_state_give_unknown_not_different():
         fresh,
         restored,
         restored,
+        control_x=unknown_drafts,
         prefix_len=PREFIX,
         tail_len=TAIL,
     )
@@ -343,7 +350,46 @@ def test_missing_scores_drafts_or_state_give_unknown_not_different():
     assert any("draft proposals unavailable" in reason for reason in report.reasons)
     assert any("draft_state unavailable" in reason for reason in report.reasons)
     changed = replace(fresh, draft_state=(9, 10))
-    report = evaluate_experiment(changed, restored, fresh, restored, restored, prefix_len=PREFIX, tail_len=TAIL)
+    report = evaluate_experiment(
+        changed, restored, fresh, restored, restored, control_x=changed, prefix_len=PREFIX, tail_len=TAIL
+    )
     assert report.equivalent is False
     assert report.outcome == "different"
     assert any("draft_state differs" in reason for reason in report.reasons)
+
+
+def test_control_mismatch_gives_unknown_and_a_matching_control_keeps_comparisons_exact():
+    fresh, restored = _run(), _run(restored=True)
+    drifted = _run(logit=1.0 + 1e-7)
+    report = evaluate_experiment(
+        fresh, restored, fresh, restored, restored, control_x=drifted, prefix_len=PREFIX, tail_len=TAIL
+    )
+    assert report.outcome == "unknown"
+    assert report.break_even_n is None
+    assert "control: step 0: unforced scores differ" in report.reasons
+    assert any("cannot judge the restore" in reason for reason in report.reasons)
+    nudged = _run(restored=True, logit=1.0 + 1e-7)
+    report = evaluate_experiment(
+        fresh, nudged, fresh, restored, restored, control_x=fresh, prefix_len=PREFIX, tail_len=TAIL
+    )
+    assert report.outcome == "different"
+    assert "X: step 0: unforced scores differ" in report.reasons
+    report = evaluate_experiment(
+        fresh, restored, fresh, restored, restored, control_x=restored, prefix_len=PREFIX, tail_len=TAIL
+    )
+    assert report.outcome == "unknown"
+    assert "control: the control run restored a checkpoint" in report.reasons
+
+
+def test_unobserved_prompt_pieces_and_resets():
+    fresh, restored = _run(), _run(restored=True)
+    unseen = replace(restored, prompt_pieces=None)
+    report = evaluate_experiment(
+        fresh, unseen, fresh, restored, restored, control_x=fresh, prefix_len=PREFIX, tail_len=TAIL
+    )
+    assert report.outcome == "unknown"
+    assert "X: prompt pieces unavailable" in report.reasons
+    split = replace(restored, prompt_pieces=(1, TAIL - 1))
+    assert "prompt_pieces differs" in compare_runs(fresh, split)
+    no_counter = replace(restored, resets=None)
+    assert validate_restore(fresh, no_counter, prefix_len=PREFIX, tail_len=TAIL, checkpoint_id=0) == []

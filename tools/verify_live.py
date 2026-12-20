@@ -50,13 +50,20 @@ def _capture_stderr() -> Generator[list[str]]:
             lines.extend(capture.read().decode(errors="replace").splitlines())
 
 
+_DRAFT_COUNTERS = ("rounds", "layer_runs", "layer_drafts", "lookup_runs", "lookup_drafts")
+"""Engine counters that move only when drafts are verified."""
+
+
 @dataclass
 class EngineTape:
     """Runs one fixed prefix and continuation on one Engine and records the observed RunEvidence.
 
     Drafting must be off (empty config.draft_dir): PICK scores cover only produce(), and drafting changes restore
-    work counters. With drafting off there is no draft state or proposal, so those fields are recorded as observed
-    empty (a target checkpoint carries no draft KV). With audit_picks true, ENGINE_AUDIT_PICKS=1 is set only around
+    work counters. Each run also checks the engine's draft counters and raises if any moved, so an engine opened
+    elsewhere with drafting cannot pass. With drafting off there is no draft state or proposal, so those fields are
+    recorded as observed empty (a target checkpoint carries no draft KV). Prompt pieces are the row counts of the
+    engine's prompt-pass timing records for the continuation, None when it recorded none. The engine has no reset
+    counter, so resets stay None. With audit_picks true, ENGINE_AUDIT_PICKS=1 is set only around
     engine open; the core logs PICK candidate scores at each sampling point in produce(), before the sampled token
     advances. The interface cannot force a token other than the model's sample, and PICK lines do not cover forced
     prompt rows or draft-round tokens emitted outside produce(); a step without a matching PICK keeps scores None
@@ -117,6 +124,16 @@ class EngineTape:
             if type(value) is int:
                 total += value
         return total
+
+    @staticmethod
+    def _drain_timing(engine: Engine) -> list[int]:
+        """Read every pending timing record; return the row counts of the prompt passes among them."""
+        rows: list[int] = []
+        while True:
+            records = engine.read_timing(4096)
+            rows.extend(int(aux) for aux in records["aux"] if int(aux) > 0)
+            if len(records) < 4096:
+                return rows
 
     def _events(self, engine: Engine, events: list[Event]) -> None:
         for event in events:
@@ -205,7 +222,6 @@ class EngineTape:
             prefill_s = 0.0
             save_s = 0.0
             prefill_rows = 0
-            tail_pieces: list[int] = []
             if restore_id is None:
                 prefill_start = time.monotonic()
                 self._plan(engine, [PromptSpan(0, 0, len(prefix), False)], [], EventKind.PROMPT_DONE)
@@ -219,16 +235,19 @@ class EngineTape:
                 self._checkpoint_len[save_to] = len(prefix)
                 save_s = time.monotonic() - save_start
                 self.checkpoints[save_to] = CheckpointBinding(save_to, self.identity, save_s)
+            self._drain_timing(engine)
             decode_start = time.monotonic()
             collected = self._plan(engine, [PromptSpan(0, len(prefix), len(tail), True)], [], EventKind.FINISHED)
             collected.extend(engine.poll())
             decode_s = time.monotonic() - decode_start
-            for event in collected:
-                if event.kind == EventKind.PROMPT_DONE:
-                    tail_pieces.append(event.b)
             engine.release(0)
+            tail_pieces = self._drain_timing(engine)
             after = asdict(engine.stats())
             delta = {key: after.get(key, 0) - before.get(key, 0) for key in after}
+            drafted = [key for key in _DRAFT_COUNTERS if delta.get(key, 0)]
+            if drafted:
+                moved = ", ".join(drafted)
+                raise RuntimeError(f"drafting observed during a tape run ({moved}); open with drafting off")
             processed_rows = self._rows(after) - self._rows(before)
             if restore_id is not None:
                 prefill_rows = processed_rows
@@ -258,8 +277,8 @@ class EngineTape:
             scores = pick.scores if pick is not None and pick.token == event.a else None
             steps.append(Step(int(event.b), int(event.a), scores, ()))
         evidence_save_s = save_s if save_to is not None else (binding.save_s if binding is not None else 0.0)
-        # Observed only: the engine's restores counter is the only restore/reset movement it reports. A no-op
-        # restore leaves it at zero, so both counts stay zero and validate_restore rejects the run.
+        # The restores counter is the only restore movement the engine reports; a no-op restore leaves it at zero
+        # and validate_restore rejects the run. The engine reports no reset count.
         restores = int(delta.get("restores", 0))
         return self._evidence(
             identity=self.identity,
@@ -268,7 +287,7 @@ class EngineTape:
             tail_len=len(tail),
             restored_from=restore_id,
             checkpoint_identity=binding.identity if binding is not None else None,
-            pieces=tuple(tail_pieces),
+            pieces=tuple(tail_pieces) if tail_pieces else None,
             prefill_rows=prefill_rows,
             processed_rows=processed_rows,
             prefill_s=prefill_s,
@@ -278,7 +297,7 @@ class EngineTape:
             decode_s=decode_s,
             elapsed_s=time.monotonic() - started,
             restores=restores,
-            resets=restores,
+            resets=None,
             delta=delta,
             placement=(
                 f"cards={self.facts.cards}",
@@ -296,7 +315,7 @@ class EngineTape:
         tail_len: int,
         restored_from: int | None,
         checkpoint_identity: Identity | None,
-        pieces: tuple[int, ...],
+        pieces: tuple[int, ...] | None,
         prefill_rows: int,
         processed_rows: int,
         prefill_s: float,
@@ -306,7 +325,7 @@ class EngineTape:
         decode_s: float,
         elapsed_s: float,
         restores: int,
-        resets: int,
+        resets: int | None,
         delta: Mapping[str, int],
         placement: tuple[str, ...],
     ) -> RunEvidence:

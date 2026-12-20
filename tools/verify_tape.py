@@ -1,9 +1,9 @@
 """Controlled replay tape and checkpoint-restore experiment checks.
 
 A run records unforced target scores and draft proposals before each forced token. Comparisons reject any observed
-state, score, work, placement or backing difference and any silent full prefill; unobserved evidence gives an
-unknown outcome instead of looking like a difference. Checkpoint reuse is diagnostic only: restore resets drafting
-and omits the last row's logits, so acceptance never enables it.
+state, score, work, placement or backing difference and any silent full prefill. Unobserved evidence, or two
+uninterrupted runs that differ from each other, gives an unknown outcome. Checkpoint reuse is diagnostic only:
+restore resets drafting and omits the last row's logits, so acceptance never enables it.
 """
 
 from __future__ import annotations
@@ -82,13 +82,17 @@ def record_tape(
 
 @dataclass(frozen=True)
 class RunEvidence:
-    """Everything one uninterrupted or restored continuation measured, including work and cost."""
+    """Everything one uninterrupted or restored continuation measured, including work and cost.
+
+    prompt_pieces are the row counts of the engine's prompt passes for the continuation, None when unobserved.
+    resets is the observed reset count, None when the engine reports none.
+    """
 
     identity: Identity
     steps: tuple[Step, ...]
     draft_state: tuple[int, ...] | None
     placement: tuple[str, ...]
-    prompt_pieces: tuple[int, ...]
+    prompt_pieces: tuple[int, ...] | None
     backing: tuple[str, ...]
     verified: int
     accepted: int
@@ -97,7 +101,7 @@ class RunEvidence:
     processed_rows: int
     prefill_rows: int
     restores: int
-    resets: int
+    resets: int | None
     restored_from: int | None
     checkpoint_identity: Identity | None = None
     elapsed_s: float | None = None
@@ -301,8 +305,8 @@ def identity_differences(a: Identity, b: Identity) -> list[str]:
 def compare_runs(expected: RunEvidence, actual: RunEvidence) -> list[str]:
     """Differences in observed state, unforced scores, tokens, drafts, work, placement, prompt pieces and backing.
 
-    Unobserved scores, draft proposals or draft state produce explicit unavailable reasons, which give an unknown
-    outcome rather than a false difference.
+    Unobserved scores, draft proposals, draft state or prompt pieces produce explicit unavailable reasons, which give
+    an unknown outcome.
     """
     reasons = identity_differences(expected.identity, actual.identity)
     if len(expected.steps) != len(actual.steps):
@@ -324,7 +328,11 @@ def compare_runs(expected: RunEvidence, actual: RunEvidence) -> list[str]:
         reasons.append("draft_state unavailable")
     elif expected.draft_state != actual.draft_state:
         reasons.append("draft_state differs")
-    for name in ("placement", "prompt_pieces", "backing", "verified", "accepted", "windows", "ordinary_steps"):
+    if expected.prompt_pieces is None or actual.prompt_pieces is None:
+        reasons.append("prompt pieces unavailable")
+    elif expected.prompt_pieces != actual.prompt_pieces:
+        reasons.append("prompt_pieces differs")
+    for name in ("placement", "backing", "verified", "accepted", "windows", "ordinary_steps"):
         if getattr(expected, name) != getattr(actual, name):
             reasons.append(f"{name} differs")
     return reasons
@@ -342,7 +350,7 @@ def validate_restore(
     reasons = compare_runs(uninterrupted, restored)
     if restored.restores < 1:
         reasons.append("no restore was performed")
-    if restored.resets < 1:
+    if restored.resets is not None and restored.resets < 1:
         reasons.append("no reset was performed")
     if restored.restored_from is None:
         reasons.append("restored checkpoint is unidentified")
@@ -374,12 +382,17 @@ def check_leakage(first_x: RunEvidence, second_x: RunEvidence, other_y: RunEvide
     for name, run in (("first", first_x), ("second", second_x), ("other", other_y)):
         if run.restores < 1:
             reasons.append(f"{name}: no restore was performed")
-        if run.resets < 1:
+        if run.resets is not None and run.resets < 1:
             reasons.append(f"{name}: no reset was performed")
     return reasons
 
 
-_UNAVAILABLE = ("scores unavailable", "draft proposals unavailable", "draft_state unavailable")
+_UNAVAILABLE = (
+    "scores unavailable",
+    "draft proposals unavailable",
+    "draft_state unavailable",
+    "prompt pieces unavailable",
+)
 
 
 def _unavailable(reason: str) -> bool:
@@ -393,18 +406,27 @@ def evaluate_experiment(
     restored_y: RunEvidence,
     second_x: RunEvidence,
     *,
+    control_x: RunEvidence,
     prefix_len: int,
     tail_len: int,
     checkpoint_id: int | None = None,
 ) -> ReuseReport:
     """Run the full diagnostic check. Even an equivalent result stays diagnostic only and never authorizes reuse.
 
-    A real difference gives equivalent=False; missing scores, drafts or draft state gives equivalent=None and
-    outcome="unknown" with no break-even number. Run order matters for leftovers: fresh Y runs before X leaves its
+    control_x is a second uninterrupted X in the same process. Comparisons are exact, so they mean something only
+    when the two uninterrupted runs match exactly; when they do not, the outcome is unknown, never different.
+    A real difference gives equivalent=False; missing evidence gives equivalent=None and outcome="unknown", with no
+    break-even number in either case. Run order matters for leftovers: fresh Y runs before X leaves its
     tail in the pages, then Y and X are restored from X's checkpoint so each sees the other's leftovers; restored_y
     must be that cross-restore Y, not a checkpoint saved again by Y.
     """
-    reasons: list[str] = []
+    control = [f"control: {reason}" for reason in compare_runs(uninterrupted_x, control_x)]
+    if control_x.restored_from is not None or control_x.restores:
+        control.append("control: the control run restored a checkpoint")
+    if any(not _unavailable(reason) for reason in control):
+        control.append("control: exact comparisons cannot judge the restore")
+        return ReuseReport(None, tuple(control), None, True, REUSE_FOR_ACCEPTANCE, REUSE_LIMITATIONS)
+    reasons: list[str] = list(control)
     for label, uninterrupted, restored in (("X", uninterrupted_x, restored_x), ("Y", uninterrupted_y, restored_y)):
         reasons.extend(
             f"{label}: {reason}"

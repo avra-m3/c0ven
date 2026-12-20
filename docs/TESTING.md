@@ -459,23 +459,20 @@ Sampling flags are copied from the supplied body unchanged. The host tests drive
 
 [`tools.verify_tape`](../tools/verify_tape.py) checks a controlled continuation and saved-state restore experiment.
 Each step records the scores the model gave candidate next tokens before choosing one (and, when observed, the
-guessed tokens proposed before it). Comparisons reject observed differences in positions, tokens, scores,
-guessed-token state and proposals, work, placement, prompt pieces and memory backing; restored runs must show
-observed restore and reset counters and no silent full recomputation. Rows processed come from the engine's own
-prompt-row counters, prompt pieces from its prompt-complete events, and placement from end-of-run engine counters.
-Fresh Y runs on clean pages before X leaves its tail in the pages; Y is then restored from X's checkpoint and
-compared with fresh Y, X is restored after Y and compared with fresh X, and a second X restore is checked too.
-Missing scores or other unobserved evidence produce an explicit `unknown` outcome distinct from `different`, with
-no break-even number. Identities bind the arm, binary, model, tokenizer, prefix, settings and device layout, so
-cross-arm reuse is rejected. The cost profile pays the model load once per arm, the checkpoint save once on the
-reuse arm from the saving run, and the remaining costs per continuation; it reports the break-even continuation
-count when the outcome is equivalent. Saved-state reuse stays diagnostic only and is disabled for acceptance:
-restore resets drafting and omits the last row's scores.
-
-The live tape runner requires the optional guessing-ahead layer (drafting) to be off, and refuses a configuration
-with it on: the score log only covers freely sampled tokens, and restore changes drafting work counters. With
-drafting off there is no guessed-token state or proposal to observe, so those fields are recorded as observed
-empty; target checkpoints carry no draft state.
+guessed tokens proposed before it). Comparisons are exact. They reject observed differences in positions, tokens,
+scores, guessed-token state and proposals, work, placement, prompt pieces and memory backing. A restored run must
+show the engine's restore counter move and must not recompute the whole prefix. The experiment needs a second
+uninterrupted X, the control, from the same process. If the control differs from the first uninterrupted X, exact
+comparisons cannot tell a bad restore from ordinary run-to-run variation, and the outcome is `unknown`. The engine
+is only reproducible with [ADR-0016](adr/0016-how-a-change-is-judged.md)'s switches (`--deterministic`), so a run
+without them will usually end there. Fresh Y runs on clean pages before X leaves its tail in the pages. Y is then
+restored from X's checkpoint and compared with fresh Y, X is restored after Y and compared with fresh X, and a
+second X restore is checked too. Missing scores or other unobserved evidence also give `unknown`, which is distinct
+from `different`, and neither gives a break-even number. Identities bind the arm, binary, model, tokenizer, prefix,
+settings and device layout, so cross-arm reuse is rejected. The cost profile pays the model load once per arm, the
+checkpoint save once on the reuse arm from the saving run, and the remaining costs per continuation; it reports the
+break-even continuation count when the outcome is equivalent. Saved-state reuse stays diagnostic only and is
+disabled for acceptance: restore resets drafting and omits the last row's scores.
 
 [`tools.verify_costs`](../tools/verify_costs.py) defines paired text-only and image cases under default card-to-card
 transfers and transfers staged through host memory, separating first image encoding, repeated encoding and cached
@@ -493,12 +490,16 @@ Engine interface cannot force a token other than the model's sample.
 
 [`tools.verify_live`](../tools/verify_live.py) holds the adapters that turn a live `Engine` tape, measured request
 results and binary hashes into `RunEvidence`, `ImageSample` and `OverheadSample` records without filling missing
-observations. `EngineTape` requires drafting off, records guessed-token fields as observed empty, takes processed
-and prefill rows from the engine's prompt-row counters and placement from end-of-run engine counters, enables the
-diagnostic score log only in scored runs, captures each run's `PICK` lines separately, forwards non-`PICK` stderr,
-and attaches matching scores to sampled token steps under that run's request identity. A step without a matching
-`PICK` line keeps `scores=None` and comparisons give an unknown outcome. Because `PICK` formatting runs under the
-engine lock, timed runs use `audit_picks=False`; a separate scored run with `audit_picks=True` supplies steps and
-scores, merged by `merge_scored` after checking the same state and tokens; the tape driver reports `different`
-rather than crashing when the two runs disagree. The image adapter never reads transfer mode, phase or encoder time
-from result labels; callers pass them only when observed.
+observations. `EngineTape` requires drafting off. It refuses a configuration with a drafter, and it also raises if
+the engine's draft counters move during a run, so an engine opened elsewhere with drafting cannot pass. With drafting
+off there is no guessed-token state or proposal, so those fields are recorded as observed empty. Processed and
+prefill rows come from the engine's prompt-row counters, prompt pieces from the row counts of the engine's
+prompt-pass timing records for the continuation (unobserved when it kept none), and placement from end-of-run engine
+counters. The engine has no reset counter, so resets are recorded as unobserved and do not block a result. The
+diagnostic score log is enabled only in scored runs; each run's `PICK` lines are captured separately, other stderr
+is forwarded, and matching scores are attached to sampled token steps under that run's request identity. A step
+without a matching `PICK` line keeps `scores=None` and comparisons give an unknown outcome. Because `PICK` formatting
+runs under the engine lock, timed runs use `audit_picks=False`; a separate scored run with `audit_picks=True`
+supplies steps and scores, merged by `merge_scored`, which raises when the two runs did not observe the same state
+and tokens. The image adapter never reads transfer mode, phase or encoder time from result labels; callers pass them
+only when observed.
