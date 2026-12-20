@@ -263,6 +263,20 @@ def _response(usage: check.Rec | None = None):
     return reply
 
 
+def test_runtime_drafting_reads_only_an_explicit_provider():
+    runtime_drafting = check._runtime_drafting  # pyright: ignore[reportPrivateUsage]
+    open_line = (
+        "2026-01-01 00:00:00,001 engine.native core open: 2 card(s), 6 experts per layer, prompt chunk 64, "
+        "drafting 1, images up to 0 tokens, swaps 1, 1.0 s"
+    )
+    assert runtime_drafting(open_line + "\nengine: drafter: dflash\n")["actual_drafter"] == "dflash"
+    assert runtime_drafting(open_line + "\nengine: drafter: mtp\n")["actual_drafter"] == "mtp"
+    assert runtime_drafting(open_line)["actual_drafter"] is None
+    assert runtime_drafting(open_line + "\nengine: drafter: dflash\nengine: drafter: mtp\n")["actual_drafter"] is None
+    off = open_line.replace("drafting 1", "drafting 0")
+    assert runtime_drafting(off + "\nengine: drafter: dflash\n")["actual_drafter"] == "off"
+
+
 def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     runner = parse_check(monkeypatch, tmp_path, "--pause", "0")
     engine = {"cards": "2", "pid": str(os.getpid()), "experts_cached": "32"}
@@ -285,7 +299,12 @@ def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         "major_faults": 10,
     }
     usage = {"completion_tokens": 7, "prompt_tokens": 21, "prompt_tokens_details": {"cached_tokens": 15}}
-    snapshots = [(200, {"engine": engine, "core": core}) for core in ({}, before, after)]
+    recent = [{"request_id": "1:short:gpqa-1:alone:2", "emissions_ns": list(range(7)), "prompt_pieces": [21]}]
+    snapshots = [
+        (200, {"engine": engine, "core": {}}),
+        (200, {"engine": engine, "core": before}),
+        (200, {"engine": engine, "core": after, "recent": recent}),
+    ]
     with (
         patch.object(check, "head", return_value="test"),
         patch.object(check.subprocess, "Popen") as spawn,
@@ -317,6 +336,8 @@ def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     assert req["tokens"] == req["completion_tokens"] == 7
     assert req["timing"]["chunk_gaps_ns"]["count"] == 1
     assert req["timing"]["emission_gaps_ns"] is None
+    assert req["emissions_ns"] == list(range(7))
+    assert req["prompt_pieces"] == [21]
     assert req["finish"] == "tool_calls"
     assert req["deltas"][1]["tool_calls"][0]["function"]["name"] == "read"
     assert req["input_sha256"] == hashlib.sha256(connection.return_value.request.call_args.args[2]).hexdigest()
@@ -331,6 +352,13 @@ def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     assert counters["work"]["layer"]["verified"] == 9
     assert counters["work"]["deltas"]["steps"] is None
     assert counters["makespan_ns"] == req["finish_ns"] - req["send_ns"]
+    assert counters["prompt_pieces"] == [21]
+    host = json.loads((runner.out / "host.json").read_text())
+    assert (host["requested"], host["requested_count"]) == ("auto", 2)
+    assert host["before"] == host["after"] == engine
+    metrics = json.loads((runner.out / "metrics-short.json").read_text())
+    assert metrics["before"]["core"] == before
+    assert metrics["after"]["core"] == after
     for filename in ("summary.md", "results.jsonl"):
         assert "private reasoning" not in (runner.out / filename).read_text()
 

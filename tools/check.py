@@ -277,18 +277,28 @@ class _Response:
     usage: Rec | None
     request: bytes
     deltas: list[Rec]
+    request_id: str
 
 
 class Client:
     """Streams requests to one server and records each as a line of results.jsonl."""
 
     def __init__(
-        self, port: int, run: Run, write: Callable[[Rec], None], emit: Callable[[vm.Kind, str, Rec], None] | None = None
+        self,
+        port: int,
+        run: Run,
+        write: Callable[[Rec], None],
+        emit: Callable[[vm.Kind, str, Rec], None] | None = None,
+        save_metrics: Callable[[str, Rec, Rec], None] | None = None,
     ) -> None:
         self.port, self.run, self.write = port, run, write
         self.emit = emit
+        self.save_metrics = save_metrics
         self.pending: list[_Response] = []
         self.lock = threading.Lock()
+        self._request_ids = itertools.count(1)
+        self.last_raw: Rec | None = None
+        self.scenario_pieces: list[int] | None = None
 
     def get(self, path: str, timeout: float = 30) -> tuple[int, Any]:
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
@@ -310,6 +320,7 @@ class Client:
             if status == 200 and isinstance(body, dict):
                 raw = cast(Rec, body)
                 if isinstance(raw.get("core"), dict) and isinstance(raw.get("engine"), dict):
+                    self.last_raw = raw
                     return raw, _snapshot(raw)
             return {"status": status, "body": body}, vm.Snapshot("", {})
         except (OSError, http.client.HTTPException) as exc:
@@ -319,6 +330,8 @@ class Client:
         """Buffer one greedy stream until flush. Signal first on output or an empty stream's end."""
         body = body | {"temperature": 0, "stream": True, "stream_options": {"include_usage": True}}
         request = json.dumps(body).encode()
+        with self.lock:
+            request_id = f"{self.run.n}:{scenario}:{pid}:{mode}:{next(self._request_ids)}"
         arrivals: list[int] = []
         text: list[str] = []
         deltas: list[Rec] = []
@@ -327,7 +340,12 @@ class Client:
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=900)
         sent = time.monotonic_ns()
         try:
-            c.request("POST", CHAT_PATH, request, {"Content-Type": "application/json"})
+            c.request(
+                "POST",
+                CHAT_PATH,
+                request,
+                {"Content-Type": "application/json", "X-C0ven-Request-Id": request_id},
+            )
             r = c.getresponse()
             status = r.status
             if status != 200:
@@ -404,18 +422,44 @@ class Client:
                 self.run.requests.append(rec)
             label = scenario if scenario == "warm-up" else f"{scenario} {pid}"
             self.run.failures.extend(f"{label}: {x}" for x in bad)
-            self.pending.append(_Response(rec, stream, usage, request, deltas))
+            self.pending.append(_Response(rec, stream, usage, request, deltas, request_id))
         return rec
 
-    def flush(self) -> vm.Group:
+    def flush(self, recent: Sequence[Rec] = ()) -> vm.Group:
         """After all streams finish, write private evidence and the legacy rows. Return group timing."""
         pending, self.pending = self.pending, []
+        by_id: dict[str, Rec] = {}
+        for entry in recent:
+            key = entry.get("request_id")
+            if isinstance(key, str):
+                by_id[key] = entry
+        pieces: list[int] | None = None
+        if len(pending) == 1:
+            raw_pieces = by_id.get(pending[0].request_id, {}).get("prompt_pieces")
+            if isinstance(raw_pieces, list):
+                values = cast(list[object], raw_pieces)
+                if values and all(type(n) is int and n > 0 for n in values):
+                    pieces = [n for n in values if type(n) is int]
+        self.scenario_pieces = pieces
         group = vm.group_timing([p.stream for p in pending])
         for p, timing in zip(pending, group.timings, strict=True):
             rec = p.row
             scenario = rec["scenario"]
             if self.emit:
                 response = json.dumps(p.deltas, sort_keys=True, separators=(",", ":")).encode()
+                entry = by_id.get(p.request_id, {})
+                raw_emissions = entry.get("emissions_ns")
+                emissions: list[int] | None = None
+                if isinstance(raw_emissions, list):
+                    times = cast(list[object], raw_emissions)
+                    if all(type(t) is int and t >= 0 for t in times):
+                        emissions = [t for t in times if type(t) is int]
+                raw_pieces = entry.get("prompt_pieces")
+                prompt_pieces: list[int] | None = None
+                if isinstance(raw_pieces, list):
+                    sizes = cast(list[object], raw_pieces)
+                    if sizes and all(type(n) is int and n > 0 for n in sizes):
+                        prompt_pieces = [n for n in sizes if type(n) is int]
                 self.emit(
                     "warm-up" if scenario == "warm-up" else "request",
                     scenario,
@@ -428,7 +472,8 @@ class Client:
                         "input_sha256": hashlib.sha256(p.request).hexdigest(),
                         "response_sha256": hashlib.sha256(response).hexdigest(),
                         "deltas": p.deltas,
-                        "emissions_ns": None,
+                        "emissions_ns": emissions,
+                        "prompt_pieces": prompt_pieces,
                     },
                 )
             self.write(rec)
@@ -519,7 +564,13 @@ def run_scenario(name: str, client: Client, messages: dict[str, Rec], ref_dir: P
     else:
         raise ValueError(f"unknown scenario {name}")
     raw_after, after = client.snapshot()
-    group = client.flush()
+    if client.save_metrics:
+        client.save_metrics(name, raw_before, raw_after)
+    raw_recent = raw_after.get("recent")
+    recent: list[Rec] = []
+    if isinstance(raw_recent, list):
+        recent = [row for row in cast(list[object], raw_recent) if isinstance(row, dict)]
+    group = client.flush(recent)
     for note in notes:
         client.write(note)
     work = vm.scenario_work(before, after)
@@ -535,7 +586,7 @@ def run_scenario(name: str, client: Client, messages: dict[str, Rec], ref_dir: P
                 "work": asdict(work),
                 "makespan_ns": group.makespan_ns,
                 "tokens_per_s": group.tokens_per_s,
-                "prompt_pieces": None,
+                "prompt_pieces": client.scenario_pieces,
             },
         )
     client.write(
@@ -807,9 +858,11 @@ def _runtime_drafting(log: str) -> Rec:
         re.MULTILINE,
     )
     enabled = states[0] == "1" if len(states) == 1 else None
+    providers = re.findall(r"^engine: drafter: (dflash|mtp)$", log, re.MULTILINE)
+    provider = providers[0] if len(states) == 1 and len(providers) == 1 else None
     return {
         "drafting_enabled": enabled,
-        "actual_drafter": "off" if enabled is False else None,
+        "actual_drafter": "off" if enabled is False else provider if enabled is True else None,
         "drafting_source": "engine.native core open" if enabled is not None else None,
     }
 
@@ -1197,8 +1250,15 @@ class Check:
 
         watcher = threading.Thread(target=watch, daemon=True)
         watcher.start()
-        client = Client(self.args.port, run, self.write, emit)
+
+        def save_metrics(name: str, before: Rec, after: Rec) -> None:
+            path = self.out / f"metrics-{name}.json"
+            with _private_output(path, append=False) as stream:
+                stream.write((json.dumps({"before": before, "after": after}) + "\n").encode())
+
+        client = Client(self.args.port, run, self.write, emit, save_metrics)
         loaded: Rec = {}
+        initial_engine: Rec = {}
         active = "server"
         t0 = time.monotonic()
         try:
@@ -1229,6 +1289,7 @@ class Check:
                 if str(cards) != expected:
                     raise Blocked(f"server expected {expected} cards, observed {cards}")
                 loaded = {"engine": metrics["engine"]}
+                initial_engine = metrics.get("engine") if isinstance(metrics.get("engine"), dict) else {}
                 active = "warm-up"
                 client.send(
                     "warm-up",
@@ -1252,6 +1313,26 @@ class Check:
             emit("failure", active, {"error": str(exc)})
             raise
         finally:
+            last_engine = client.last_raw.get("engine") if isinstance(client.last_raw, dict) else None
+            if not isinstance(last_engine, dict):
+                last_engine = initial_engine
+            host_path = self.out / "host.json"
+            with _private_output(host_path, append=False) as stream:
+                stream.write(
+                    (
+                        json.dumps(
+                            {
+                                "requested": "auto",
+                                "requested_count": self.devices,
+                                "affinity_mask": self.mask,
+                                "before": initial_engine,
+                                "after": last_engine,
+                            },
+                            sort_keys=True,
+                        )
+                        + "\n"
+                    ).encode()
+                )
             done.set()
             watcher.join()
             stop_tree(proc)
