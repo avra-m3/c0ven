@@ -402,8 +402,8 @@ as compact JSON with sorted keys, and the server's usage object. Missing usage l
 unknown. The client times output chunks, which can contain several tokens. Gap percentiles use nearest rank
 (round the percentile times the sample count up). When `C0VEN_TOKEN_TIMING=1` (the check sets it; the front end
 leaves it off by default), the front end records nearest-rank percentiles of the gaps between token chunks it
-receives, labelled as front-end receive gaps rather than emission times, and the prompt piece sizes reported by
-the engine. The check sends a bounded request id
+receives, labelled as front-end receive gaps rather than emission times. The prompt piece sizes the engine
+reports are recorded whether or not the variable is set. The check sends a bounded request id
 header, reads them back from `/metrics`'s recent entries and writes them on the request event. Missing or
 malformed values stay null, and a concurrent scenario leaves its aggregate prompt piece order unknown.
 
