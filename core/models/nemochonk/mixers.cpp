@@ -63,7 +63,8 @@ struct MqaTile {
   uint16_t query[tile * q], key[tile * MQA::D], value[tile * MQA::D];
   uint16_t qt[tile * q], context[tile * q];
   uint32_t cells[tile * MQA::budget], count[tile];
-  uint16_t norm[tile * MQA::E], iq[tile * 4 * index_dim], ik[tile * index_dim], weights[tile * 4];
+  alignas(64) uint16_t norm[tile * MQA::E];
+  alignas(64) uint16_t iq[tile * 4 * index_dim], ik[tile * index_dim], weights[tile * 4];
   float best[tile * MQA::budget];
   // The score matrix follows this struct. Its stride is the current prefix length.
   MQA::IndexScratch index() { return {norm, iq, ik, weights, reinterpret_cast<float *>(this + 1), best}; }

@@ -281,6 +281,7 @@ class Nano final : public Model, public NativeDraft {
     auto &b = lanes[1];
     embed(tokens, n, live.data(), 3);
     const size_t bytes = size_t(n) * 3 * E * 2;
+    bool norm_ready = false, moe_norm_ready = false;
     for (uint32_t i = 0; i < pattern.size(); ++i) {
       if (detail) profile->group = int(i);
       const char tag = pattern[i];
@@ -315,11 +316,12 @@ class Nano final : public Model, public NativeDraft {
             prompt && pair && !chain && !parity && moe.can_prefetch() && i + 1 < pattern.size() && pattern[i + 1] == 'E';
         record([&](ze::List &q, Lane &d, const Connections &h) {
           if (prefetch_moe) {
-            moe.prefetch_gate(q, h.card, i, n, d.residual);
+            moe.prefetch_gate(q, h.card, i, n, d.residual, moe_norm_ready);
           } else if (i + 1 < pattern.size() && pattern[i + 1] == 'E') {
             q.copy(d.shortcut, d.residual, bytes);
           }
-          h.read(q, n, d.residual, base + "_connection.reader", base + "_norm", nullptr, d.norm);
+          if (!norm_ready)
+            h.read(q, n, d.residual, base + "_connection.reader", base + "_norm", nullptr, d.norm);
           if (tag != '-') return;
           FFN dense{lib, weights, h.card};
           if (!pair) return dense.record(q, i, false, n, d.counts, d.norm, d.scratch, d.block);
@@ -333,6 +335,8 @@ class Nano final : public Model, public NativeDraft {
             pair->reduce(h.card, chain ? round : 0, d.partial, d.remote, lanes[1 - h.card].remote, d.block, n * E);
           }
         });
+        norm_ready = false;
+        moe_norm_ready = false;
         if (chain && tag == '-') ++round;
         if (tag != '-') {
           if (!chain) flush();
@@ -350,9 +354,31 @@ class Nano final : public Model, public NativeDraft {
           dense_ms += Ms(Clock::now() - before_nm).count();
         }
       }
-      record([&](ze::List &q, Lane &d, const Connections &h) {
-        h.write(q, n, d.residual, base + "_connection.writer", d.block);
-      });
+      const bool fuse_next = !trace.is_open() && !parity && !chain && i + 1 < pattern.size() && pattern[i + 1] != 'E';
+      if (fuse_next) {
+        const char next_tag = pattern[i + 1];
+        const auto next_base = "layers." + std::to_string(i + 1) + (next_tag == '-' ? ".ffn" : ".attention");
+        const bool fuse_moe =
+            prompt && pair && moe.can_prefetch() && i + 2 < pattern.size() && pattern[i + 2] == 'E';
+        const auto moe_prefix = fuse_moe ? layer_prefix(i + 1) : std::string{};
+        record([&](ze::List &q, Lane &d, const Connections &h) {
+          if (fuse_moe) {
+            h.write_read(q, n, d.residual, base + "_connection.writer", d.block,
+                         next_base + "_connection.reader", next_base + "_norm", d.norm,
+                         moe_prefix + "shortcut_moe_reader", moe_prefix + "shortcut_moe_pre_norm",
+                         moe.norm_buf(h.card));
+          } else {
+            h.write_read(q, n, d.residual, base + "_connection.writer", d.block,
+                         next_base + "_connection.reader", next_base + "_norm", d.norm);
+          }
+        });
+        norm_ready = true;
+        moe_norm_ready = fuse_moe;
+      } else {
+        record([&](ze::List &q, Lane &d, const Connections &h) {
+          h.write(q, n, d.residual, base + "_connection.writer", d.block);
+        });
+      }
       if (trace.is_open() && chain) {
         std::vector<char> both(2 * bytes);
         chain->list(0).copy(both.data(), a.residual, bytes);

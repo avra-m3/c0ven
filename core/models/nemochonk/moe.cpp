@@ -241,7 +241,8 @@ struct Moe::Impl {
     list.launch(hc.lib.get(hc.card, "router_bf16", "route_add"), {l.shared, l.up, io.output},
                 n * E / 128, 1, 1, 128);
   }
-  void prefetch_gate(ze::List &list, uint32_t c, uint32_t layer, uint32_t n, const uint16_t *pre) {
+  void prefetch_gate(ze::List &list, uint32_t c, uint32_t layer, uint32_t n, const uint16_t *pre,
+                     bool norm_ready = false) {
     if (!pair || !n || n > cap || !full_stage_slots) return;
     if (c == 0) {
       for (uint32_t row = 0; row < n; row += 8) counts[row / 8] = std::min(8u, n - row);
@@ -251,7 +252,8 @@ struct Moe::Impl {
     auto &l = c ? *second : first;
     const auto prefix = layer_prefix(layer);
     const Router::Batch bch{n, counts, l.scratch.down, ntok};
-    l.router.hc.read(list, n, pre, prefix + "shortcut_moe_reader", prefix + "shortcut_moe_pre_norm", nullptr, l.norm);
+    if (!norm_ready)
+      l.router.hc.read(list, n, pre, prefix + "shortcut_moe_reader", prefix + "shortcut_moe_pre_norm", nullptr, l.norm);
     l.router.gate(list, layer, bch, l.norm, l.gate);
     if (!c) list.copy(ids, l.gate.ids, n * K * sizeof(int32_t));
     l.router.project_input(list, layer, bch, l.norm, l.down);
@@ -745,8 +747,13 @@ MoeTimes Moe::run_pair(uint32_t layer, uint32_t n, const uint16_t *pre0, const u
 
 bool Moe::can_prefetch() const { return impl_->full_stage_slots > 0; }
 
-void Moe::prefetch_gate(ze::List &list, uint32_t card, uint32_t layer, uint32_t rows, const uint16_t *pre) {
-  impl_->prefetch_gate(list, card, layer, rows, pre);
+uint16_t *Moe::norm_buf(uint32_t card) const {
+  return (card && impl_->second) ? impl_->second->norm : impl_->first.norm;
+}
+
+void Moe::prefetch_gate(ze::List &list, uint32_t card, uint32_t layer, uint32_t rows, const uint16_t *pre,
+                        bool norm_ready) {
+  impl_->prefetch_gate(list, card, layer, rows, pre, norm_ready);
 }
 
 void Moe::prefetch_stage(uint32_t layer, uint32_t rows) {

@@ -53,9 +53,15 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   project(list, *this, prefix + "weights_proj.weight", rows, counts, ntok, 4, E, input, s.weights, projection);
   const uint32_t pages = (length + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
   const uint32_t span = ((pages + cards - 1) / cards) * KV_PAGE_CELLS;
-  list.launch(kernel("index_scores"),
-              {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, length, s.scores, cards, card, step},
-              (span + 63) / 64, rows, 1, 64);
+  if (!step && rows >= 2 && (uintptr_t(s.query) & 63u) == 0 && (uintptr_t(index_cache) & 63u) == 0) {
+    list.launch(kernel("index_scores_xmx"),
+                {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, rows, length, s.scores, cards, card},
+                span / KV_PAGE_CELLS, (rows + 1) / 2, 1, 64);
+  } else {
+    list.launch(kernel("index_scores"),
+                {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, length, s.scores, cards, card, step},
+                (span + 63) / 64, rows, 1, 64);
+  }
   if (cards == 2) {
     if (length <= budget) return causal(list, pos, rows, selected, step);
     if (!s.candidates) throw std::invalid_argument("missing index candidates");

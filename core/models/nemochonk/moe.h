@@ -63,7 +63,9 @@ class Moe {
   // Shortcut-MoE prompt prefetch: record gate + project_input before the preceding mixer,
   // then start async host-to-GPU expert DMA while the mixer runs on the compute engine.
   bool can_prefetch() const;
-  void prefetch_gate(ze::List &list, uint32_t card, uint32_t layer, uint32_t rows, const uint16_t *pre);
+  uint16_t *norm_buf(uint32_t card) const;
+  void prefetch_gate(ze::List &list, uint32_t card, uint32_t layer, uint32_t rows, const uint16_t *pre,
+                     bool norm_ready = false);
   void prefetch_stage(uint32_t layer, uint32_t rows);
   Router::Selection selected(uint32_t card = 0) const;
   struct Products {

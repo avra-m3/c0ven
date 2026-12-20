@@ -109,6 +109,81 @@ __kernel void hc_write_bf16(__global ushort *R, uint width, uint streams, __glob
   }
 }
 
+// Bit-exact fused hc_write_bf16 + hc_read_norm_bf16 (+ optional second reader/norm for shortcut-MoE).
+// Eliminates re-reading the 3-stream residual R across consecutive layers.
+REQD_SG __kernel void hc_write_read_norm_bf16(
+    __global ushort *R, uint width, uint streams,
+    __global const ushort *writer, __global const ushort *retention, float max_forget, __global const ushort *block,
+    __global const ushort *reader1, __global const ushort *gamma1, float eps, __global ushort *norm1,
+    __global const ushort *reader2, __global const ushort *gamma2, __global ushort *norm2) {
+  __local float red[64];
+  float gain[4], keep[4], g1[4], g2[4];
+  for (uint s = 0; s < streams; s++) {
+    float g = hc_gain(bf16_to_f32(writer[s]), 1);
+    float kp = 1.0f;
+    if (retention) {
+      kp = hc_round(1.0f - max_forget * hc_gate(-bf16_to_f32(retention[s])));
+      g = hc_round(g);
+    }
+    gain[s] = g;
+    keep[s] = kp;
+    g1[s] = hc_round(hc_gate(bf16_to_f32(reader1[s])));
+    if (reader2) g2[s] = hc_round(hc_gate(bf16_to_f32(reader2[s])));
+  }
+  const ulong base = (ulong)get_group_id(0) * width;
+  __global ushort *rowR = R + base * streams;
+  const uint n4 = width >> 2;
+  float4 vals1[4], vals2[4];
+  float ss1 = 0.0f, ss2 = 0.0f;
+  uint k = 0;
+  for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+    ushort4 bv = vload4(i4, block + base);
+    float4 y = (float4)(bf16_to_f32(bv.s0), bf16_to_f32(bv.s1), bf16_to_f32(bv.s2), bf16_to_f32(bv.s3));
+    float4 sum1 = (float4)(0.0f), sum2 = (float4)(0.0f);
+    for (uint s = 0; s < streams; s++) {
+      ushort4 rv = vload4(i4, rowR + (ulong)s * width);
+      float4 x = (float4)(bf16_to_f32(rv.s0), bf16_to_f32(rv.s1), bf16_to_f32(rv.s2), bf16_to_f32(rv.s3));
+      if (retention) {
+        x = (float4)(hc_round(x.s0 * keep[s]), hc_round(x.s1 * keep[s]), hc_round(x.s2 * keep[s]), hc_round(x.s3 * keep[s]));
+      }
+      float4 out = x + gain[s] * y;
+      ushort4 out_b = (ushort4)(f32_to_bf16(out.s0), f32_to_bf16(out.s1), f32_to_bf16(out.s2), f32_to_bf16(out.s3));
+      vstore4(out_b, i4, rowR + (ulong)s * width);
+      float4 out_f = (float4)(bf16_to_f32(out_b.s0), bf16_to_f32(out_b.s1), bf16_to_f32(out_b.s2), bf16_to_f32(out_b.s3));
+      sum1 += out_f * g1[s];
+      if (reader2) sum2 += out_f * g2[s];
+    }
+    ushort4 xb1 = (ushort4)(f32_to_bf16(sum1.s0), f32_to_bf16(sum1.s1), f32_to_bf16(sum1.s2), f32_to_bf16(sum1.s3));
+    float4 xr1 = (float4)(bf16_to_f32(xb1.s0), bf16_to_f32(xb1.s1), bf16_to_f32(xb1.s2), bf16_to_f32(xb1.s3));
+    vals1[k] = xr1;
+    ss1 += xr1.s0 * xr1.s0 + xr1.s1 * xr1.s1 + xr1.s2 * xr1.s2 + xr1.s3 * xr1.s3;
+    if (reader2) {
+      ushort4 xb2 = (ushort4)(f32_to_bf16(sum2.s0), f32_to_bf16(sum2.s1), f32_to_bf16(sum2.s2), f32_to_bf16(sum2.s3));
+      float4 xr2 = (float4)(bf16_to_f32(xb2.s0), bf16_to_f32(xb2.s1), bf16_to_f32(xb2.s2), bf16_to_f32(xb2.s3));
+      vals2[k] = xr2;
+      ss2 += xr2.s0 * xr2.s0 + xr2.s1 * xr2.s1 + xr2.s2 * xr2.s2 + xr2.s3 * xr2.s3;
+    }
+  }
+  float rs1 = hc_rms(ss1, width, eps, red);
+  k = 0;
+  for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+    ushort4 gv = vload4(i4, gamma1);
+    float4 gf = (float4)(bf16_to_f32(gv.s0), bf16_to_f32(gv.s1), bf16_to_f32(gv.s2), bf16_to_f32(gv.s3));
+    float4 o = vals1[k] * rs1 * gf;
+    vstore4((ushort4)(f32_to_bf16(o.s0), f32_to_bf16(o.s1), f32_to_bf16(o.s2), f32_to_bf16(o.s3)), i4, norm1 + base);
+  }
+  if (reader2) {
+    float rs2 = hc_rms(ss2, width, eps, red);
+    k = 0;
+    for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+      ushort4 gv = vload4(i4, gamma2);
+      float4 gf = (float4)(bf16_to_f32(gv.s0), bf16_to_f32(gv.s1), bf16_to_f32(gv.s2), bf16_to_f32(gv.s3));
+      float4 o = vals2[k] * rs2 * gf;
+      vstore4((ushort4)(f32_to_bf16(o.s0), f32_to_bf16(o.s1), f32_to_bf16(o.s2), f32_to_bf16(o.s3)), i4, norm2 + base);
+    }
+  }
+}
+
 // a8 activations (a8.h): x[t * x_stride + i] for i < K, t < ntok, into rows at out + t * (K + K / 8). One sub-group
 // per 32 values, two per lane: groups ceil(K / 32 ntok / 4), 64.
 REQD_SG __kernel void quantize_a8(__global const float *x, uint K, uint x_stride, uint ntok, __global uchar *out) {
