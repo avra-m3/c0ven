@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 
 REUSE_FOR_ACCEPTANCE = False
 REUSE_LIMITATIONS = ("restore resets drafting state", "restore omits the last row's logits")
@@ -26,6 +26,14 @@ class Identity:
     prefix_sha256: str
     settings_sha256: str
     devices: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class CheckpointBinding:
+    """A saved checkpoint and the identity that created it; a restore carries this binding, not only its id."""
+
+    checkpoint_id: int
+    identity: Identity
 
 
 @dataclass(frozen=True)
@@ -88,45 +96,75 @@ class RunEvidence:
     restores: int
     resets: int
     restored_from: int | None
-    elapsed_s: float
-    prefill_s: float
-    save_s: float
-    restore_s: float
-    decode_s: float
-    reset_s: float
-    load_s: float
+    checkpoint_identity: Identity | None = None
+    elapsed_s: float | None = None
+    prefill_s: float | None = None
+    save_s: float | None = None
+    restore_s: float | None = None
+    decode_s: float | None = None
+    reset_s: float | None = None
+    load_s: float | None = None
 
 
 @dataclass(frozen=True)
 class CostProfile:
-    """Measured costs in seconds for one continuation or process, with optional differing overheads."""
+    """Measured costs in seconds for one continuation or process. Every required field must be present and valid."""
 
-    prefill_s: float
-    decode_s: float
-    save_s: float
-    restore_s: float
-    load_s: float = 0.0
-    fresh_reset_s: float = 0.0
-    reuse_reset_s: float = 0.0
-    fresh_extra_s: float = 0.0
-    reuse_extra_s: float = 0.0
+    prefill_s: float | None = None
+    decode_s: float | None = None
+    save_s: float | None = None
+    restore_s: float | None = None
+    load_s: float | None = None
+    fresh_reset_s: float | None = None
+    reuse_reset_s: float | None = None
+    fresh_extra_s: float | None = None
+    reuse_extra_s: float | None = None
+    reuse_decode_s: float | None = None
+
+    def __post_init__(self) -> None:
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if field.name == "reuse_decode_s" and value is None:
+                value = self.decode_s
+                object.__setattr__(self, "reuse_decode_s", value)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"{field.name} must be a finite nonnegative measured duration")
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f"{field.name} must be a finite nonnegative measured duration")
+        if self.fresh_slope() == 0 and self.reuse_slope() == 0 and self.reuse_intercept() == 0:
+            raise ValueError("costs are all zero")
+
+    def fresh_slope(self) -> float:
+        return (
+            cast_float(self.load_s)
+            + cast_float(self.fresh_reset_s)
+            + cast_float(self.prefill_s)
+            + cast_float(self.decode_s)
+            + cast_float(self.fresh_extra_s)
+        )
+
+    def reuse_slope(self) -> float:
+        return (
+            cast_float(self.reuse_reset_s)
+            + cast_float(self.restore_s)
+            + cast_float(self.reuse_decode_s)
+            + cast_float(self.reuse_extra_s)
+        )
+
+    def reuse_intercept(self) -> float:
+        return cast_float(self.load_s) + cast_float(self.prefill_s) + cast_float(self.save_s)
 
     def fresh_s(self, n: int) -> float:
         """N uninterrupted continuations, each paying its own load, reset, prefill, decode and overhead."""
         if n < 1:
             raise ValueError("n must be at least 1")
-        return n * (self.load_s + self.fresh_reset_s + self.prefill_s + self.decode_s + self.fresh_extra_s)
+        return n * self.fresh_slope()
 
     def reuse_s(self, n: int) -> float:
         """One prefix, save and N restores, each paying reset, restore, decode and overhead."""
         if n < 1:
             raise ValueError("n must be at least 1")
-        return (
-            self.load_s
-            + self.prefill_s
-            + self.save_s
-            + n * (self.reuse_reset_s + self.restore_s + self.decode_s + self.reuse_extra_s)
-        )
+        return self.reuse_intercept() + n * self.reuse_slope()
 
     def savings_s(self, n: int) -> float:
         """Fresh minus reuse time at N continuations; positive means reuse is cheaper."""
@@ -134,15 +172,62 @@ class CostProfile:
 
     def break_even(self) -> int | None:
         """The smallest N with nonnegative savings, or None when reuse never catches up."""
-        a = self.load_s + self.fresh_reset_s + self.prefill_s + self.decode_s + self.fresh_extra_s
-        c = self.reuse_reset_s + self.restore_s + self.decode_s + self.reuse_extra_s
-        b = self.load_s + self.prefill_s + self.save_s
-        if a <= c:
-            return 1 if b <= 0 else None
-        n = max(1, math.ceil(b / (a - c) - 1e-12))
-        while self.savings_s(n) < 0:
+        fresh, reuse, intercept = self.fresh_slope(), self.reuse_slope(), self.reuse_intercept()
+        if fresh <= reuse:
+            return 1 if intercept == 0 and fresh == reuse else None
+        n = max(1, math.ceil(intercept / (fresh - reuse) - 1e-12))
+        while self.savings_s(n) < -1e-12:
             n += 1
         return n
+
+    @classmethod
+    def from_runs(cls, uninterrupted: RunEvidence, restored: RunEvidence) -> CostProfile:
+        """Derive a profile from measured run timings, rejecting missing, negative or nonfinite durations."""
+
+        def value(run: RunEvidence, name: str) -> float:
+            raw = getattr(run, name)
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise ValueError(f"{name} must be a finite nonnegative measured duration")
+            if not math.isfinite(raw) or raw < 0:
+                raise ValueError(f"{name} must be a finite nonnegative measured duration")
+            return float(raw)
+
+        load = value(uninterrupted, "load_s")
+        prefill = value(uninterrupted, "prefill_s")
+        fresh_decode = value(uninterrupted, "decode_s")
+        fresh_reset = value(uninterrupted, "reset_s")
+        fresh_elapsed = value(uninterrupted, "elapsed_s")
+        fresh_parts = load + prefill + fresh_decode + fresh_reset
+        if fresh_elapsed < fresh_parts:
+            raise ValueError("uninterrupted elapsed_s is less than its measured parts")
+        reuse_load = value(restored, "load_s")
+        reuse_prefill = value(restored, "prefill_s")
+        reuse_save = value(restored, "save_s")
+        reuse_restore = value(restored, "restore_s")
+        reuse_reset = value(restored, "reset_s")
+        reuse_decode = value(restored, "decode_s")
+        reuse_elapsed = value(restored, "elapsed_s")
+        reuse_parts = reuse_load + reuse_prefill + reuse_save + reuse_restore + reuse_reset + reuse_decode
+        if reuse_elapsed < reuse_parts:
+            raise ValueError("restored elapsed_s is less than its measured parts")
+        return cls(
+            prefill_s=prefill,
+            decode_s=fresh_decode,
+            reuse_decode_s=reuse_decode,
+            save_s=reuse_save,
+            restore_s=reuse_restore,
+            load_s=load,
+            fresh_reset_s=fresh_reset,
+            reuse_reset_s=reuse_reset,
+            fresh_extra_s=fresh_elapsed - fresh_parts,
+            reuse_extra_s=reuse_elapsed - reuse_parts,
+        )
+
+
+def cast_float(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("expected a measured number")
+    return float(value)
 
 
 @dataclass(frozen=True)
@@ -217,12 +302,21 @@ def validate_restore(
         reasons.append("restored checkpoint is unidentified")
     elif checkpoint_id is not None and restored.restored_from != checkpoint_id:
         reasons.append(f"restored checkpoint {restored.restored_from} != {checkpoint_id}")
+    if restored.checkpoint_identity is None:
+        reasons.append("checkpoint identity missing")
+    else:
+        reasons.extend(
+            f"checkpoint identity: {reason}"
+            for reason in identity_differences(restored.identity, restored.checkpoint_identity)
+        )
     if restored.prefill_rows >= prefix_len:
         reasons.append(f"silent full prefill: {restored.prefill_rows} prefix rows processed")
     if restored.processed_rows >= prefix_len + tail_len:
         reasons.append(f"silent full prefill: {restored.processed_rows} rows processed for a {tail_len}-row tail")
-    if restored.processed_rows > tail_len:
-        reasons.append(f"processed {restored.processed_rows} rows beyond the {tail_len}-row tail")
+    if restored.processed_rows > tail_len + 1:
+        reasons.append(
+            f"processed {restored.processed_rows} rows beyond the {tail_len}-row tail (plus one re-read last row)"
+        )
     if restored.processed_rows <= 0:
         reasons.append("restored run processed no rows")
     return reasons
@@ -249,7 +343,6 @@ def evaluate_experiment(
     prefix_len: int,
     tail_len: int,
     checkpoint_id: int | None = None,
-    profile: CostProfile | None = None,
 ) -> ReuseReport:
     """Run the full diagnostic check. Even an equivalent result stays diagnostic only and never authorizes reuse."""
     reasons: list[str] = []
@@ -262,7 +355,12 @@ def evaluate_experiment(
         )
     reasons.extend(check_leakage(restored_x, second_x, restored_y))
     reasons.extend(f"second X vs uninterrupted: {reason}" for reason in compare_runs(uninterrupted_x, second_x))
-    break_even = profile.break_even() if profile is not None else None
+    break_even = None
+    if not reasons:
+        try:
+            break_even = CostProfile.from_runs(uninterrupted_x, restored_x).break_even()
+        except ValueError as exc:
+            reasons.append(f"cost: {exc}")
     return ReuseReport(not reasons, tuple(reasons), break_even, True, REUSE_FOR_ACCEPTANCE, REUSE_LIMITATIONS)
 
 

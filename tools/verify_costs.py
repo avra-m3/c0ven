@@ -7,6 +7,7 @@ report missing metrics as unknown rather than zero.
 
 from __future__ import annotations
 
+import re
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -46,15 +47,21 @@ def image_cases(images: Sequence[str] = ("img64", "img192")) -> tuple[ImageCase,
 
 @dataclass(frozen=True)
 class ImageSample:
-    """Measured cost for one image case. None means unavailable, not zero. Encoder and load times stay separate."""
+    """Measured cost for one image case. None means unavailable, not zero.
+
+    backing and phase are observed from the run, never copied from the case label. Encoder and load times stay separate.
+    """
 
     key: str
     binary_sha256: str
+    backing: Backing | None = None
+    phase: Phase | None = None
     encoder_ns: int | None = None
     request_ns: int | None = None
     load_ns: int | None = None
     cached_tokens: int | None = None
     finish: str | None = None
+    samples: int = 1
 
 
 @dataclass(frozen=True)
@@ -84,6 +91,10 @@ def _difference(a: int | None, b: int | None) -> int | None:
     return None if a is None or b is None else a - b
 
 
+def _hash(value: str | None) -> bool:
+    return bool(value and re.fullmatch(r"[0-9a-f]{64}", value))
+
+
 def compare_image_matrix(
     cases: Sequence[ImageCase],
     samples: Sequence[ImageSample],
@@ -101,10 +112,17 @@ def compare_image_matrix(
             issues.append(f"{sample.key}: duplicate sample")
         else:
             by_key[sample.key] = sample
-    binaries = {sample.binary_sha256 for sample in samples}
-    if binary_sha256 is not None:
-        binaries.add(binary_sha256)
-    if len(binaries) > 1:
+    if binary_sha256 is not None and not _hash(binary_sha256):
+        issues.append("invalid binary hash")
+    for sample in samples:
+        if not _hash(sample.binary_sha256):
+            issues.append(f"{sample.key}: missing or invalid binary hash")
+        if sample.samples < 1:
+            issues.append(f"{sample.key}: invalid sample count")
+    valid_binaries = {sample.binary_sha256 for sample in samples if _hash(sample.binary_sha256)}
+    if binary_sha256 is not None and _hash(binary_sha256):
+        valid_binaries.add(binary_sha256)
+    if len(valid_binaries) > 1:
         issues.append("different binaries in one image comparison")
     known = {case.key: case for case in cases}
     for key in sorted(by_key.keys() - known.keys()):
@@ -124,12 +142,36 @@ def compare_image_matrix(
             issues.append(f"{case.key}: missing paired sample")
             continue
         local: list[str] = []
-        if left.binary_sha256 != right.binary_sha256:
+        if not _hash(left.binary_sha256) or not _hash(right.binary_sha256):
+            local.append("missing or invalid binary hash")
+        elif left.binary_sha256 != right.binary_sha256:
             local.append("different binaries")
         if partner.kind != "multimodal" or partner.backing != case.backing or partner.phase != case.phase:
             local.append("mismatched pair definition")
-        if partner.phase == "cache-hit" and right.cached_tokens == 0:
-            local.append("cache hit reported zero cached tokens")
+        for name, sample in (("text", left), ("multimodal", right)):
+            if sample.backing is None:
+                local.append(f"{name}: backing not observed")
+            elif sample.backing != case.backing:
+                local.append(f"{name}: observed backing {sample.backing!r} differs from case {case.backing!r}")
+            if sample.phase is None:
+                local.append(f"{name}: phase not observed")
+            elif sample.phase != case.phase:
+                local.append(f"{name}: observed phase {sample.phase!r} differs from case {case.phase!r}")
+        if left.samples != right.samples:
+            local.append(f"sample counts differ ({left.samples} != {right.samples})")
+        for name, sample in (("text", left), ("multimodal", right)):
+            if sample.cached_tokens is None:
+                local.append(f"{name}: cache use unknown")
+            elif partner.phase == "cache-hit":
+                if sample.cached_tokens <= 0:
+                    local.append(f"{name}: cache hit reported no cached tokens")
+            elif sample.cached_tokens != 0:
+                local.append(f"{name}: {partner.phase} reported cached tokens")
+        if right.encoder_ns is not None:
+            if partner.phase == "cache-hit" and right.encoder_ns != 0:
+                local.append("cache hit ran the encoder")
+            if partner.phase != "cache-hit" and right.encoder_ns <= 0:
+                local.append(f"{partner.phase} reported no encoder time")
         if right.finish is not None and right.finish not in ("stop", "length", "tool_calls"):
             local.append(f"unexpected finish {right.finish!r}")
         if left.encoder_ns is not None:
@@ -191,8 +233,11 @@ def _summary(values: Sequence[int]) -> tuple[float | None, tuple[int, int] | Non
 def compare_instrumentation(off: OverheadSample, on: OverheadSample) -> InstrumentationComparison:
     """Compare collection disabled with enabled. Reject different workloads, binaries or collection states."""
     issues: list[str] = []
-    same = off.binary_sha256 == on.binary_sha256
-    if not same:
+    valid_off, valid_on = _hash(off.binary_sha256), _hash(on.binary_sha256)
+    same = valid_off and valid_on and off.binary_sha256 == on.binary_sha256
+    if not valid_off or not valid_on:
+        issues.append("missing or invalid binary hash")
+    elif not same:
         issues.append("different binaries")
     if off.name != on.name:
         issues.append("different workloads")
@@ -205,6 +250,16 @@ def compare_instrumentation(off: OverheadSample, on: OverheadSample) -> Instrume
     for metric in metrics:
         a = off.metrics.get(metric, ())
         b = on.metrics.get(metric, ())
+        if not a or not b:
+            issues.append(f"{metric}: missing samples")
+            deltas.append(OverheadDelta(metric, None, None, None, None, None))
+            continue
+        if len(a) != len(b):
+            issues.append(f"{metric}: sample counts differ ({len(a)} != {len(b)})")
+            am, ar = _summary(a)
+            bm, br = _summary(b)
+            deltas.append(OverheadDelta(metric, am, bm, ar, br, None))
+            continue
         am, ar = _summary(a)
         bm, br = _summary(b)
         change = 100 * (bm / am - 1) if am not in (None, 0) and bm is not None else None

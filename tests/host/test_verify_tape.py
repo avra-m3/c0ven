@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 
 import pytest
@@ -31,8 +32,17 @@ def _step(position: int, token: int, logit: float, drafts: tuple[int, ...] = ())
     return Step(position, token, (Score(token, logit), Score(token + 1, logit - 1)), drafts)
 
 
-def _run(*, restored: bool = False, token: int = 10, logit: float = 1.0, identity: Identity = IDENTITY) -> RunEvidence:
+def _run(
+    *,
+    restored: bool = False,
+    token: int = 10,
+    logit: float = 1.0,
+    identity: Identity = IDENTITY,
+    checkpoint_identity: Identity | None = None,
+) -> RunEvidence:
     steps = tuple(_step(PREFIX + i, token + i, logit + i) for i in range(TAIL))
+    load, prefill, decode, reset, save, restore = 0.2, 0.5, 0.4, 0.05, 0.1, 0.2
+    elapsed = load + prefill + decode + reset + (save + restore if restored else 0.0)
     return RunEvidence(
         identity=identity,
         steps=steps,
@@ -49,13 +59,16 @@ def _run(*, restored: bool = False, token: int = 10, logit: float = 1.0, identit
         restores=1 if restored else 0,
         resets=1 if restored else 0,
         restored_from=0 if restored else None,
-        elapsed_s=1.0,
-        prefill_s=0.5,
-        save_s=0.1,
-        restore_s=0.2,
-        decode_s=0.4,
-        reset_s=0.05,
-        load_s=2.0,
+        checkpoint_identity=(checkpoint_identity if checkpoint_identity is not None else identity)
+        if restored
+        else None,
+        elapsed_s=elapsed,
+        prefill_s=prefill,
+        save_s=save if restored else 0.0,
+        restore_s=restore if restored else 0.0,
+        decode_s=decode,
+        reset_s=reset,
+        load_s=load,
     )
 
 
@@ -81,7 +94,6 @@ def test_tape_records_unforced_scores_before_advancing_each_forced_token():
 def test_matching_restore_accepts_but_stays_diagnostic():
     fresh, restored = _run(), _run(restored=True)
     assert validate_restore(fresh, restored, prefix_len=PREFIX, tail_len=TAIL, checkpoint_id=0) == []
-    profile = CostProfile(prefill_s=100, decode_s=3, save_s=1, restore_s=2, load_s=30, reuse_reset_s=0.5)
     report = evaluate_experiment(
         fresh,
         restored,
@@ -91,9 +103,8 @@ def test_matching_restore_accepts_but_stays_diagnostic():
         prefix_len=PREFIX,
         tail_len=TAIL,
         checkpoint_id=0,
-        profile=profile,
     )
-    assert report == ReuseReport(True, (), profile.break_even(), True, False, report.limitations)
+    assert report == ReuseReport(True, (), 2, True, False, report.limitations)
     assert not report.acceptance_allowed
     assert report.diagnostic_only
     assert not REUSE_FOR_ACCEPTANCE
@@ -129,9 +140,14 @@ def test_silent_full_prefill_is_rejected():
 
 
 def test_second_continuation_detects_leakage():
-    fresh, restored = _run(), _run(restored=True)
+    fresh_x, restored_x = _run(token=10), _run(restored=True, token=10)
+    fresh_y, restored_y = _run(token=20), _run(restored=True, token=20)
+    distinct = evaluate_experiment(
+        fresh_x, restored_x, fresh_y, restored_y, restored_x, prefix_len=PREFIX, tail_len=TAIL
+    )
+    assert distinct.equivalent is True
     leaked = _run(restored=True, token=11)
-    report = evaluate_experiment(fresh, restored, fresh, restored, leaked, prefix_len=PREFIX, tail_len=TAIL)
+    report = evaluate_experiment(fresh_x, restored_x, fresh_y, restored_y, leaked, prefix_len=PREFIX, tail_len=TAIL)
     assert not report.equivalent
     assert any("second continuation" in reason for reason in report.reasons)
 
@@ -144,22 +160,49 @@ def test_cross_arm_and_identity_mismatch_are_rejected():
     reasons = identity_differences(IDENTITY, changed)
     assert "identity binary_sha256 differs" in reasons
     assert "device layout differs" in reasons
-    restored = _run(restored=True, identity=other)
+    restored = _run(restored=True, identity=other, checkpoint_identity=other)
     assert any(
         "identity arm differs" in reason
         for reason in validate_restore(_run(), restored, prefix_len=PREFIX, tail_len=TAIL)
+    )
+    cross = _run(restored=True, checkpoint_identity=other)
+    reasons = validate_restore(_run(), cross, prefix_len=PREFIX, tail_len=TAIL)
+    assert any("checkpoint identity: identity arm differs" in reason for reason in reasons)
+    missing = _run(restored=True)
+    missing = replace(missing, checkpoint_identity=None)
+    assert any(
+        "checkpoint identity missing" in reason
+        for reason in validate_restore(_run(), missing, prefix_len=PREFIX, tail_len=TAIL)
     )
 
 
 def test_break_even_includes_save_restore_reset_and_loads():
     profile = CostProfile(
-        prefill_s=10, decode_s=2, save_s=1, restore_s=1, load_s=5, fresh_reset_s=0.5, reuse_reset_s=0.5
+        prefill_s=10,
+        decode_s=2,
+        save_s=1,
+        restore_s=1,
+        load_s=5,
+        fresh_reset_s=0.5,
+        reuse_reset_s=0.5,
+        fresh_extra_s=0.0,
+        reuse_extra_s=0.0,
     )
     assert profile.fresh_s(1) == 17.5
     assert profile.reuse_s(1) == 19.5
     assert profile.break_even() == 2
     assert profile.savings_s(1) < 0 <= profile.savings_s(2)
-    never = CostProfile(prefill_s=1, decode_s=1, save_s=1, restore_s=2)
+    never = CostProfile(
+        prefill_s=1,
+        decode_s=1,
+        save_s=1,
+        restore_s=2,
+        load_s=0.0,
+        fresh_reset_s=0.0,
+        reuse_reset_s=0.0,
+        fresh_extra_s=0.0,
+        reuse_extra_s=0.0,
+    )
     assert never.break_even() is None
     first, savings = measured_break_even(profile, (1, 2, 3, 4))
     assert first == 2
@@ -167,3 +210,68 @@ def test_break_even_includes_save_restore_reset_and_loads():
     assert savings[1] >= 0 > savings[0]
     with pytest.raises(ValueError, match="positive"):
         measured_break_even(profile, (0,))
+    for kwargs in (
+        {
+            "prefill_s": 1,
+            "decode_s": 1,
+            "save_s": -1,
+            "restore_s": 1,
+            "load_s": 0,
+            "fresh_reset_s": 0,
+            "reuse_reset_s": 0,
+            "fresh_extra_s": 0,
+            "reuse_extra_s": 0,
+        },
+        {
+            "prefill_s": 1,
+            "decode_s": 1,
+            "save_s": 1,
+            "restore_s": 1,
+            "load_s": 0,
+            "fresh_reset_s": 0,
+            "reuse_reset_s": 0,
+            "fresh_extra_s": 0,
+            "reuse_extra_s": 0,
+            "reuse_decode_s": math.nan,
+        },
+        {
+            "prefill_s": 1,
+            "decode_s": 1,
+            "save_s": 1,
+            "restore_s": math.inf,
+            "load_s": 0,
+            "fresh_reset_s": 0,
+            "reuse_reset_s": 0,
+            "fresh_extra_s": 0,
+            "reuse_extra_s": 0,
+        },
+        {
+            "prefill_s": 0,
+            "decode_s": 0,
+            "save_s": 0,
+            "restore_s": 0,
+            "load_s": 0,
+            "fresh_reset_s": 0,
+            "reuse_reset_s": 0,
+            "fresh_extra_s": 0,
+            "reuse_extra_s": 0,
+        },
+    ):
+        with pytest.raises(ValueError, match=r"finite nonnegative|all zero"):
+            CostProfile(**kwargs)
+    with pytest.raises(ValueError, match="finite nonnegative"):
+        CostProfile(prefill_s=1, decode_s=1, save_s=1, restore_s=1)
+    bad = replace(_run(restored=True), save_s=None)
+    with pytest.raises(ValueError, match="save_s must be a finite nonnegative"):
+        CostProfile.from_runs(_run(), bad)
+
+
+def test_measured_timings_drive_break_even_and_state_mismatch_has_none():
+    fresh, restored = _run(), _run(restored=True)
+    assert restored.elapsed_s is not None
+    fast = replace(restored, save_s=0.0, restore_s=0.0, elapsed_s=restored.elapsed_s - 0.3)
+    assert CostProfile.from_runs(fresh, fast).break_even() == 1
+    assert CostProfile.from_runs(fresh, restored).break_even() == 2
+    mismatch = evaluate_experiment(fresh, fresh, fresh, restored, restored, prefix_len=PREFIX, tail_len=TAIL)
+    assert not mismatch.equivalent
+    assert mismatch.break_even_n is None
