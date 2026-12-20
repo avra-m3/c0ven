@@ -114,6 +114,46 @@ def test_fixed_history_records_a_break_when_generated_answer_differs_from_next_h
     assert result.prefix_breaks == (0,)
 
 
+def test_fixed_history_matches_only_the_recorded_next_answer():
+    u1 = {"role": "user", "content": "q1"}
+    a1 = {"role": "assistant", "content": "Looking."}
+    u2 = {"role": "user", "content": "q2"}
+    a2 = {"role": "assistant", "content": "The answer is 42."}
+    u3 = {"role": "user", "content": "q3"}
+    turns = [
+        HistoryTurn({"messages": [u1, a1, u2]}),
+        HistoryTurn({"messages": [u1, a1, u2, a2, u3]}),
+    ]
+    result = run_fixed_history(
+        turns, lambda body: _reply([{"content": "Looking."}]), clock=iter(range(0, 1000, 7)).__next__
+    )
+    assert result.prefix_breaks == (0,)
+    matching = run_fixed_history(
+        turns, lambda body: _reply([{"content": "The answer is 42."}]), clock=iter(range(0, 1000, 7)).__next__
+    )
+    assert matching.prefix_breaks == ()
+
+
+def test_fixed_history_splits_cold_and_follow_up_by_observed_cache_use():
+    replies = iter([_reply([{"content": "x"}], cached=10), _reply([{"content": "y"}], cached=0)])
+    turns = [
+        HistoryTurn({"messages": [{"role": "user", "content": "q1"}]}),
+        HistoryTurn(
+            {
+                "messages": [
+                    {"role": "user", "content": "q1"},
+                    {"role": "assistant", "content": "x"},
+                    {"role": "user", "content": "q2"},
+                ]
+            }
+        ),
+    ]
+    result = run_fixed_history(turns, lambda body: next(replies), clock=iter(range(0, 1000, 7)).__next__)
+    assert [turn.cold for turn in result.turns] == [False, True]
+    assert [turn.cached_tokens for turn in result.cold] == [0]
+    assert [turn.cached_tokens for turn in result.follow_ups] == [10]
+
+
 def test_fixed_history_assembles_streamed_content_and_reasoning():
     reply = _reply(
         [
@@ -219,6 +259,29 @@ def test_closed_loop_truncation_and_final_answer_check():
         max_turns=1,
     )
     assert limited.status == "truncated"
+
+
+@pytest.mark.parametrize("finish", [None, "content_filter", "stop"])
+def test_closed_loop_rejects_missing_cut_off_or_filtered_finishes(finish: str | None):
+    fixture = load_fixture(FIXTURE)
+    bad_tool = Reply(
+        tuple(_call_deltas("read_file", {"path": "src/value.txt"})),
+        finish,
+        {"prompt_tokens": 20, "completion_tokens": 2},
+    )
+    first = run_closed_loop(fixture, BASE, lambda body: bad_tool)
+    assert first.status != "passed"
+    final = Reply(({"content": "42"},), finish, {"prompt_tokens": 20, "completion_tokens": 1})
+    second = run_closed_loop(
+        fixture,
+        BASE,
+        lambda body: (
+            _reply(_call_deltas("read_file", {"path": "src/value.txt"}), finish="tool_calls", tokens=2)
+            if body["messages"][-1]["role"] == "user"
+            else final
+        ),
+    )
+    assert second.status != "passed"
 
 
 def test_closed_loop_keeps_injected_tool_time_out_of_engine_time():

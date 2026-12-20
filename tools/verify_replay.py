@@ -56,7 +56,7 @@ class TurnRecord:
     """One request's measured timing, usage and observed prefix continuity."""
 
     index: int
-    cold: bool
+    cold: bool | None
     engine_ns: int | None
     ttft_ns: int | None
     decode_tps: float | None
@@ -81,13 +81,18 @@ class Replay:
 
     @property
     def cold(self) -> tuple[TurnRecord, ...]:
-        """The first turn of the session, which pays the cold prefix."""
-        return tuple(turn for turn in self.turns if turn.cold)
+        """Turns observed with no cached prompt tokens."""
+        return tuple(turn for turn in self.turns if turn.cold is True)
 
     @property
     def follow_ups(self) -> tuple[TurnRecord, ...]:
-        """Turns after the first, which should reuse the preceding history."""
-        return tuple(turn for turn in self.turns if not turn.cold)
+        """Turns observed with reused prompt tokens."""
+        return tuple(turn for turn in self.turns if turn.cold is False)
+
+    @property
+    def unknown_cache(self) -> tuple[TurnRecord, ...]:
+        """Turns whose cached token count was unavailable, so cold or follow-up stays unknown."""
+        return tuple(turn for turn in self.turns if turn.cold is None)
 
     @property
     def injected_wait_ns(self) -> int:
@@ -178,15 +183,24 @@ def _assistant_matches(message: Row, assistant: Assistant) -> bool:
     return (recorded[0], recorded[2]) == (expected[0], expected[2]) and (not expected[1] or recorded[1] == expected[1])
 
 
-def _next_history_has(body: Row, assistant: Assistant) -> bool | None:
-    messages = body.get("messages")
-    if not isinstance(messages, list):
+def _next_recorded_answer(previous: Row, following: Row) -> Row | None:
+    previous_messages = previous.get("messages")
+    following_messages = following.get("messages")
+    if not isinstance(previous_messages, list) or not isinstance(following_messages, list):
         return None
-    rows = [cast(Row, item) for item in cast(list[object], messages) if isinstance(item, dict)]
-    assistants = [row for row in rows if row.get("role") == "assistant"]
-    if not assistants:
-        return False
-    return any(_assistant_matches(row, assistant) for row in assistants)
+    before = [cast(Row, item) for item in cast(list[object], previous_messages) if isinstance(item, dict)]
+    after = [cast(Row, item) for item in cast(list[object], following_messages) if isinstance(item, dict)]
+    if len(after) <= len(before) or after[: len(before)] != before:
+        return None
+    for row in after[len(before) :]:
+        if row.get("role") == "assistant":
+            return row
+    return None
+
+
+def _next_history_matches(previous: Row, following: Row, assistant: Assistant) -> bool | None:
+    recorded = _next_recorded_answer(previous, following)
+    return None if recorded is None else _assistant_matches(recorded, assistant)
 
 
 def _decode_rate(completion: int | None, engine_ns: int | None, ttft_ns: int | None) -> float | None:
@@ -208,7 +222,7 @@ def _turn(
     prompt, completion, cached = _usage(reply)
     return TurnRecord(
         index,
-        index == 0,
+        None if cached is None else cached == 0,
         engine_ns,
         reply.ttft_ns,
         _decode_rate(completion, engine_ns, reply.ttft_ns),
@@ -258,7 +272,7 @@ def run_fixed_history(
             return Replay("fixed-history", "error", str(exc), tuple(records))
         prefix_break = None
         if index + 1 < len(turns):
-            matched = _next_history_has(turns[index + 1].body, assistant)
+            matched = _next_history_matches(turn.body, turns[index + 1].body, assistant)
             prefix_break = None if matched is None else not matched
         records.append(
             _turn(
@@ -268,6 +282,23 @@ def run_fixed_history(
         if reply.error is not None:
             return Replay("fixed-history", "error", reply.error, tuple(records))
     return Replay("fixed-history", "completed", None, tuple(records))
+
+
+def _finish_problem(reply: Reply, *, expects_calls: bool) -> tuple[Status, str] | None:
+    if reply.error is not None:
+        return "error", reply.error
+    finish = reply.finish
+    if finish is None:
+        return "error", "missing finish reason"
+    if finish == "length":
+        return "truncated", "truncated at the token limit"
+    if finish == "content_filter":
+        return "error", "finish reason content_filter"
+    if expects_calls and finish != "tool_calls":
+        return "incorrect", f"tool call turn finished with {finish!r}"
+    if not expects_calls and finish != "stop":
+        return "incorrect", f"final answer finished with {finish!r}"
+    return None
 
 
 def _tool_messages(fixture: Fixture, assistant: Assistant, messages: list[Row], calls: list[Call]) -> list[Row]:
@@ -336,12 +367,11 @@ def run_closed_loop(
             records.append(
                 _turn(index, assistant, reply, engine_ns=after - before, injected_wait_ns=wait_ns, prefix_break=None)
             )
+            finish_problem = _finish_problem(reply, expects_calls=True)
+            if finish_problem is not None:
+                return Replay("closed-loop", finish_problem[0], finish_problem[1], tuple(records))
             if failure is not None:
                 return Replay("closed-loop", failure, reason, tuple(records))
-            if reply.error is not None:
-                return Replay("closed-loop", "error", reply.error, tuple(records))
-            if reply.finish == "length":
-                return Replay("closed-loop", "truncated", "tool call truncated at the token limit", tuple(records))
             _tool_messages(fixture, assistant, messages, list(assistant.calls))
             oracle_turns.append(
                 {
@@ -375,10 +405,9 @@ def run_closed_loop(
         records.append(
             _turn(index, assistant, reply, engine_ns=after - before, injected_wait_ns=wait_ns, prefix_break=None)
         )
-        if reply.error is not None:
-            return Replay("closed-loop", "error", reply.error, tuple(records))
-        if reply.finish == "length":
-            return Replay("closed-loop", "truncated", "answer truncated at the token limit", tuple(records))
+        finish_problem = _finish_problem(reply, expects_calls=False)
+        if finish_problem is not None:
+            return Replay("closed-loop", finish_problem[0], finish_problem[1], tuple(records))
         outcome = replay(fixture, oracle_turns)
         return Replay("closed-loop", cast(Status, outcome.status), outcome.reason, tuple(records))
     return Replay("closed-loop", "truncated", "turn limit reached before a final answer", tuple(records))
