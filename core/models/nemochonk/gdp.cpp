@@ -1,4 +1,5 @@
 #include "models/nemochonk/gdp.h"
+#include "models/nemochonk/gemm.h"
 
 #include <stdexcept>
 
@@ -12,14 +13,11 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   const uint32_t q = h * key, v = h * value, c = q + updates * (q + v);
   auto weight = [&](const char *name) { return (card ? weights.trunk1 : weights.trunk).at(prefix + name); };
   auto kernel = [&](const char *name) { return lib.get(card, "gdn_bf16", name); };
+  const uint32_t *ntok = prompt ? &prompt->n : nullptr;
   auto mv = [&](const char *name, uint32_t n, uint32_t k, const uint16_t *x, float *y, uint32_t stride,
                 uint16_t *yb = nullptr) {
-    for (uint32_t r = 0; r < rows; r += 8) {
-      auto *dest = yb ? yb + r * n : nullptr;
-      list.launch(lib.get(card, "common_r8", "mv_xmx_bf16"),
-                  {weight(name), n, k, k, x + r * k, counts + r / 8, y + r * stride, stride, 0u, 1.f, n, 4u, dest},
-                  (n + 15) / 16, 1, 1, 64);
-    }
+    project_bf16(list, lib, card, weight(name), n, k, rows, counts, ntok, x,
+                 yb ? nullptr : y, stride, yb, y);
   };
   mv("wq.weight", q, E, input, s.m, c);
   mv("wk.weight", q * updates, E, input, s.m + q, c);

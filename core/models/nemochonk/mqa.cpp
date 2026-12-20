@@ -1,4 +1,5 @@
 #include "models/nemochonk/mqa.h"
+#include "models/nemochonk/gemm.h"
 #include "models/nemochonk/rows.h"
 
 #include <algorithm>
@@ -10,13 +11,10 @@ namespace engine::nemochonk {
 
 namespace {
 void project(ze::List &list, const MQA &m, const std::string &name, uint32_t rows, const uint32_t *counts,
-             uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest, float *scratch) {
+             const uint32_t *ntok, uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest, float *scratch) {
   auto *w = (m.card ? m.weights.trunk1 : m.weights.trunk).at(name);
-  for (uint32_t r = 0; r < rows; r += 8)
-    list.launch(m.lib.get(m.card, "common_r8", "mv_xmx_bf16"),
-                {w, n, k, k, x + r * k, counts + r / 8, dest ? scratch : scratch + r * n, n, 0u, 1.f, n, 4u,
-                 dest ? dest + r * n : nullptr},
-                (n + 15) / 16, 1, 1, 64);
+  project_bf16(list, m.lib, m.card, w, n, k, rows, counts, ntok, x,
+               dest ? nullptr : scratch, n, dest, scratch);
 }
 }  // namespace
 
@@ -27,11 +25,11 @@ bool MQA::default_fp32_prompt() {
 
 void MQA::store_index(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos,
                       uint32_t slot, const uint16_t *input, Cache cache, uint16_t *index_cache, IndexScratch s,
-                      float *projection, const StepPlan *step) const {
+                      float *projection, const StepPlan *step, const uint32_t *ntok) const {
   const auto prefix = layer_prefix(layer) + "attention.indexer.";
   const auto &trunk = card ? weights.trunk1 : weights.trunk;
   const uint32_t cards = weights.trunk1.empty() ? 1 : 2;
-  project(list, *this, prefix + "wk.weight", rows, counts, 128, E, input, s.key, projection);
+  project(list, *this, prefix + "wk.weight", rows, counts, ntok, 128, E, input, s.key, projection);
   list.launch(lib.get(card, "index_bf16", "index_norm"),
               {s.key, trunk.at(prefix + "k_norm.weight"), trunk.at(prefix + "k_norm.bias"),
                128u, index_cache, cache.pages, cache.npp, slot, pos, cards, card, step}, rows, 1, 1, 128);
@@ -39,7 +37,7 @@ void MQA::store_index(ze::List &list, uint32_t layer, uint32_t rows, const uint3
 
 void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
                  const uint16_t *input, Cache cache, uint16_t *index_cache, Selection selected, IndexScratch s,
-                 float *projection, const StepPlan *step) const {
+                 float *projection, const StepPlan *step, const uint32_t *ntok) const {
   if (!rows || rows > cache.pool_cells || pos > cache.pool_cells - (step ? 1 : rows))
     throw std::invalid_argument("invalid index span");
   const auto prefix = layer_prefix(layer) + "attention.indexer.";
@@ -50,9 +48,9 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   list.launch(kernel("index_norm"), {input, trunk.at(prefix + "q_input_norm.weight"),
               trunk.at(prefix + "q_input_norm.bias"), E, s.norm, cache.pages, 0u, slot, pos, cards, card, step},
               rows, 1, 1, 128);
-  project(list, *this, prefix + "wq_b.weight", rows, counts, 512, E, s.norm, s.query, projection);
-  store_index(list, layer, rows, counts, pos, slot, input, cache, index_cache, s, projection, step);
-  project(list, *this, prefix + "weights_proj.weight", rows, counts, 4, E, input, s.weights, projection);
+  project(list, *this, prefix + "wq_b.weight", rows, counts, ntok, 512, E, s.norm, s.query, projection);
+  store_index(list, layer, rows, counts, pos, slot, input, cache, index_cache, s, projection, step, ntok);
+  project(list, *this, prefix + "weights_proj.weight", rows, counts, ntok, 4, E, input, s.weights, projection);
   const uint32_t pages = (length + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
   const uint32_t span = ((pages + cards - 1) / cards) * KV_PAGE_CELLS;
   list.launch(kernel("index_scores"),
@@ -100,8 +98,9 @@ void MQA::record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt,
 void MQA::store(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
                 const StepPlan *step, const uint16_t *input, Cache cache, Scratch s) const {
   const auto prefix = layer_prefix(layer) + "attention.";
-  project(list, *this, prefix + "wk.weight", rows, counts, D, E, input, s.key, s.projection);
-  project(list, *this, prefix + "wv.weight", rows, counts, D, E, input, s.value, s.projection);
+  const uint32_t *ntok = prompt ? &prompt->n : nullptr;
+  project(list, *this, prefix + "wk.weight", rows, counts, ntok, D, E, input, s.key, s.projection);
+  project(list, *this, prefix + "wv.weight", rows, counts, ntok, D, E, input, s.value, s.projection);
   list.launch(lib.get(card, "attention_bf16", "attn_store"),
               {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step}, rows, 1, 1, D);
 }
@@ -114,8 +113,9 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   const uint32_t h = dual ? H / 2 : H, q = h * D;
   if (dual ? !s.out : !output) throw std::invalid_argument("missing MQA output");
   const auto prefix = layer_prefix(layer) + "attention.";
+  const uint32_t *ntok = prompt ? &prompt->n : nullptr;
   auto kernel = [&](const char *name) { return lib.get(card, "attention_bf16", name); };
-  project(list, *this, prefix + "wq.weight", rows, counts, q, E, input, s.query, s.projection);
+  project(list, *this, prefix + "wq.weight", rows, counts, ntok, q, E, input, s.query, s.projection);
   store(list, layer, rows, counts, prompt, step, input, cache, s);
   if (prompt) {
     list.launch(kernel("attn_transpose"), {s.query, s.qt}, h, rows, 1, D);
@@ -140,7 +140,7 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                   {s.projection, E, E, counts + r / 8, output + r * E}, E / 64, n, 1, 64);
     }
   } else {
-    project(list, *this, prefix + "wo.weight", rows, counts, E, q, s.context, dual ? nullptr : output,
+    project(list, *this, prefix + "wo.weight", rows, counts, ntok, E, q, s.context, dual ? nullptr : output,
             dual ? s.out : s.projection);
   }
 }

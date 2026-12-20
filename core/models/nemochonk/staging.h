@@ -8,7 +8,7 @@
 namespace engine::nemochonk {
 
 struct StageBuffers {
-  static constexpr uint32_t half = 5, batches = (Router::experts + half - 1) / half;
+  static constexpr uint32_t half = 16, batches = (Router::experts + half - 1) / half + 64;
   static constexpr size_t bytes = 2 * half * Experts::slot_bytes;
   uint8_t *weights;  // bytes per device, or bytes / 2 each for two cards
   uint64_t *ticks;  // host, three per batch: before wait, after wait, after products

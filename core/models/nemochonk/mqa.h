@@ -39,7 +39,7 @@ struct MQA {
   // Populate history without projecting queries or evaluating attention.
   void store_index(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos,
                    uint32_t slot, const uint16_t *input, Cache cache, uint16_t *index_cache, IndexScratch s,
-                   float *projection, const StepPlan *step) const;
+                   float *projection, const StepPlan *step, const uint32_t *ntok = nullptr) const;
   void store(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
              const StepPlan *step, const uint16_t *input, Cache cache, Scratch s) const;
 
@@ -48,7 +48,7 @@ struct MQA {
   // If any prefix exceeds budget on two cards, exchange candidates and call merge before record.
   void select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
               const uint16_t *input, Cache cache, uint16_t *index_cache, Selection selected, IndexScratch s,
-              float *projection, const StepPlan *step = nullptr) const;
+              float *projection, const StepPlan *step = nullptr, const uint32_t *ntok = nullptr) const;
 
   void merge(ze::List &list, uint32_t rows, uint32_t pos, Selection selected, const void *local,
              const void *remote, float *scores, const StepPlan *step = nullptr) const;

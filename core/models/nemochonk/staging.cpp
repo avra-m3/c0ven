@@ -12,15 +12,22 @@ double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(
 Staging::Staging(StageBuffers &first, DiskBacking &reader, std::span<const ResidentExpert> layer,
                  std::span<const MissJob> jobs, MoeTimes &times, StageBuffers *second)
     : buffers{&first, second}, cards(second ? 2 : 1), backing(reader), t(times) {
-  if (backing.capacity() < 2 * StageBuffers::half) throw std::invalid_argument("insufficient Nano reader slots");
   std::vector<std::vector<MissJob>> groups(layer.size());
   for (auto j : jobs) groups[j.expert].push_back(j);
-  // Arena copies can start while the first disk batch is in flight. A mixed half
-  // has its disk experts last, in the same order as the leases.
+  const size_t disk_limit = std::max<size_t>(1, std::min<size_t>(StageBuffers::half, backing.capacity() / 2));
+  size_t first_disk_batch = SIZE_MAX;
+  // Arena copies can start while the first disk batch is in flight. Keep host and disk
+  // batches separate so host batches use full StageBuffers::half while disk respects reader capacity.
   for (auto tier : {Tier::host, Tier::disk}) {
+    const size_t limit = tier == Tier::host ? StageBuffers::half : disk_limit;
+    bool started = false;
     for (const auto &e : layer) {
       if (e.tier != tier || groups[e.id].empty()) continue;
-      if (batches.empty() || batches.back().experts.size() == StageBuffers::half) batches.emplace_back();
+      if (!started || batches.back().experts.size() == limit) {
+        batches.emplace_back();
+        started = true;
+        if (tier == Tier::disk && first_disk_batch == SIZE_MAX) first_disk_batch = batches.size() - 1;
+      }
       auto &batch = batches.back();
       const auto pos = uint32_t(batch.experts.size());
       batch.experts.push_back(&e);
@@ -28,9 +35,13 @@ Staging::Staging(StageBuffers &first, DiskBacking &reader, std::span<const Resid
       ++(tier == Tier::host ? t.staged_host : t.staged_disk);
     }
   }
+  if (batches.size() > StageBuffers::batches) throw std::invalid_argument("too many Nano staging batches");
   t.stage_batches = uint32_t(batches.size());
   t.copy_bytes = (t.staged_host + t.staged_disk) * Experts::slot_bytes;
-  if (t.staged_disk) prefetch(t.staged_host / StageBuffers::half);
+  if (t.staged_disk) {
+    if (backing.capacity() < 2) throw std::invalid_argument("insufficient Nano reader slots");
+    prefetch(first_disk_batch);
+  }
 }
 
 void Staging::prefetch(size_t index) {
@@ -65,8 +76,10 @@ void Staging::record(ze::List &list, Experts &gpu, uint32_t rows, const uint16_t
 
 void Staging::upload(size_t batch, size_t pos, const DiskBacking::Lease *lease) {
   const auto &e = *batches[batch].experts[pos];
-  if (cards == 1 && !lease) {
-    buffers[0]->copy.copy(slot(0, batch) + pos * Experts::slot_bytes, e.data, Experts::slot_bytes);
+  if (!lease) {
+    const auto bytes = Experts::slot_bytes / cards;
+    for (uint32_t c = 0; c < cards; ++c)
+      buffers[c]->copy.copy(slot(c, batch) + pos * bytes, e.data + c * bytes, bytes);
     return;
   }
   const auto w = e.cpu_weights(lease);

@@ -77,6 +77,18 @@ ExpertWeights ResidentExpert::cpu_weights(const DiskBacking::Lease *lease) const
   return result;
 }
 
+ExpertWeights ResidentExpert::cpu_weights_half(uint32_t card) const {
+  if (tier != Tier::host || !data || card >= 2)
+    throw std::invalid_argument("expected pre-split two-card host expert");
+  const uint8_t *base = data + card * (packed / 2);
+  ExpertWeights result;
+  result.gate = base;
+  result.gate_scales = base + codes / 2;
+  result.down = base + codes / 2 + scales / 2;
+  result.down_scales = base + codes + scales / 2;
+  return result;
+}
+
 static std::string expert_name(uint32_t layer, uint32_t id) {
   return "layers." + std::to_string(layer) + ".experts." + std::to_string(id);
 }
@@ -189,13 +201,13 @@ void load_trunk(DirectReader &reader, const Copies &copy, uint8_t *scratch, uint
 void load_batch(DirectReader &reader, DiskBacking &backing, const Copies &copy, uint8_t *stage,
                 std::span<const ResidentExpert> batch, const ExpertLayout &strides) {
   const bool gpu = batch.front().tier == Tier::gpu;
-  const auto cards = gpu ? copy.size() : 1;
+  const auto cards = copy.size();
   const auto card_bytes = packed / cards;
   reader.pool().run(batch.size(), [&](uint64_t i) {
     const auto &e = batch[i];
     const auto lease = backing.acquire(e.spans);
     for (uint32_t card = 0; card < cards; ++card) {
-      auto *dst = gpu ? stage + (card * batch.size() + i) * card_bytes : e.data;
+      auto *dst = gpu ? stage + (card * batch.size() + i) * card_bytes : e.data + card * card_bytes;
       for (size_t j = 0; j < e.spans.size(); ++j) {
         const auto part = lease.part(j);
         const auto n = part.size() / cards;
@@ -228,7 +240,8 @@ void Residency::Free::operator()(uint8_t *p) const noexcept {
 
 Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
                      std::span<const SplitTensor> split)
-    : arena_(gib, cpu::Arena::Policy::thp, host_budget(rt, plan, !split.empty())),
+    : split_host(rt.ncards() == 2),
+      arena_(gib, cpu::Arena::Policy::thp, host_budget(rt, plan, !split.empty())),
       reader_(w.paths), backing_(reader_, slots, slot_bytes) {
   const auto cards = rt.ncards();
   Descriptors descriptors;

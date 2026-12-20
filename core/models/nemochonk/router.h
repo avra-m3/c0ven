@@ -19,6 +19,7 @@ struct Router {
     uint32_t rows;
     const uint32_t *counts;  // live rows in each eight-row tile
     float *projection;       // [8,E]
+    const uint32_t *ntok = nullptr;  // total rows for prompt gemm_bf16
   };
 
   // Layer is the checkpoint mixer number preceding E. BF16 inputs to projections are

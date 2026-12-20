@@ -17,7 +17,7 @@
 namespace engine::nemochonk {
 namespace {
 
-constexpr uint32_t tile = 64, index_dim = 128;
+constexpr uint32_t tile = 256, index_dim = 128;
 constexpr size_t gdp_layers = 32, mqa_layers = 8;
 static_assert(GDP::E == MQA::E && tile % 8 == 0);
 
@@ -419,7 +419,7 @@ void Mixers::store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16
       auto &list = m.pair->list(c);
       const auto *input = (c ? second : first) + size_t(r) * MQA::E;
       card.mqa.store_index(list, draft_layer, rows, plan->counts, pos + r, 0, input, kv, layer.index,
-                           s->index(), s->projection, nullptr);
+                           s->index(), s->projection, nullptr, &plan->prompt.n);
       card.mqa.store(list, draft_layer, rows, plan->counts, &plan->prompt, nullptr, input, kv, s->scratch());
     }
   }
@@ -522,7 +522,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         // Populate keys even for dense tiles if a later query can exceed the budget.
         if (pair || context > MQA::budget)
           card.mqa.select(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
-                          selected, index, s->projection, multi);
+                          selected, index, s->projection, multi, prompt ? &plan->prompt.n : nullptr);
         else
           card.mqa.causal(list, pos + r, rows, selected);
         if (raw) {

@@ -1,4 +1,5 @@
 #include "models/nemochonk/ffn.h"
+#include "models/nemochonk/gemm.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -32,8 +33,21 @@ void FFN::tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, c
   const auto width = (is_shared ? shared : dense) / (partial ? 2 : 1);
   const auto &trunk = card ? weights.trunk1 : weights.trunk;
   auto *w1 = trunk.at(prefix + "w1.weight"), *w2 = trunk.at(prefix + "w2.weight");
-  auto mv = lib.get(card, "common_r8", "mv_xmx_bf16");
   auto activate = lib.get(card, "ffn_bf16", "ffn_activate");
+  if (rows > 8 && bf16_hidden && s.tile > 8 && s.ntok) {
+    for (uint32_t r = 0; r < rows; r += s.tile) {
+      const auto n = std::min(s.tile, rows - r);
+      const auto *tile_ntok = s.ntok + r / s.tile;
+      project_bf16(list, lib, card, w1, width, E, n, counts + r / 8, tile_ntok, input + size_t(r) * E,
+                   s.hidden, width, nullptr, s.hidden);
+      list.launch(activate, {s.hidden, s.hidden_bf16, 2u}, n * width / 128, 1, 1, 128);
+      project_bf16(list, lib, card, w2, E, width, n, counts + r / 8, tile_ntok, s.hidden_bf16,
+                   partial ? partial + size_t(r) * E : nullptr, E,
+                   output ? output + size_t(r) * E : nullptr, s.down);
+    }
+    return;
+  }
+  auto mv = lib.get(card, "common_r8", "mv_xmx_bf16");
   const void *none = nullptr;
   for (uint32_t r = 0; r < rows; r += 8) {
     auto *count = counts + r / 8;

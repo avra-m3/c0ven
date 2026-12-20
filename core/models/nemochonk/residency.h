@@ -47,6 +47,8 @@ struct ResidentExpert {
 
   // Borrow the original planes until compute_many returns. Keep the arena or this expert's lease alive.
   ExpertWeights cpu_weights(const DiskBacking::Lease *lease = nullptr) const;
+  // Borrow one card's half (hidden/2) of a pre-split two-card host expert.
+  ExpertWeights cpu_weights_half(uint32_t card) const;
 };
 
 std::array<DiskSpan, 4> expert_spans(const Weights &weights, uint32_t layer, uint32_t id);
@@ -61,6 +63,7 @@ class Residency {
   std::vector<ResidentExpert> experts;  // [plan row][expert ID], independent of cache slot
   std::vector<ResidentExpert> draft_experts;  // optional, GPU slot == expert ID at every depth
   std::map<std::string, uint8_t *> trunk, trunk1;
+  bool split_host = false;  // two-card host experts are pre-split [card0 | card1] for contiguous DMA
   DiskBacking &backing() { return backing_; }
   DirectReader &reader() { return reader_; }
   cpu::Arena &arena() { return arena_; }

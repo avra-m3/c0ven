@@ -109,6 +109,8 @@ MoeTimes &MoeTimes::operator+=(const MoeTimes &layer) {
 }
 
 namespace {
+constexpr uint32_t ffn_tile = 256;
+
 struct Lane {
   Router router;
   uint32_t cap;
@@ -121,7 +123,8 @@ struct Lane {
   uint16_t *up = b.alloc<uint16_t>(cap * E), *shared = b.alloc<uint16_t>(cap * E);
   // One packet per layer: [rows,K,D] expert products followed by [rows,E] shared W2.
   float *products, *remote;
-  FFN::Scratch scratch{b.alloc<float>(8 * FFN::shared), b.alloc<float>(8 * E), b.alloc<uint16_t>(8 * FFN::shared)};
+  FFN::Scratch scratch{b.alloc<float>(ffn_tile * FFN::shared), b.alloc<float>(8 * E),
+                       b.alloc<uint16_t>(ffn_tile * FFN::shared), ffn_tile, nullptr};
   Router::Selection gate{b.alloc<float>(cap * N), b.alloc<int32_t>(cap * K), b.alloc<float>(cap * K)};
   uint64_t *ts = b.alloc<uint64_t>(2, true);
 
@@ -169,8 +172,10 @@ struct Moe::Impl {
   uint32_t cap = first.cap;
   Pool pool;
   CpuExperts cpu{pool};
-  Misses misses{cpu, weights.backing()};
+  Misses misses{cpu, weights.backing(), weights.split_host};
   uint32_t *counts = b.alloc<uint32_t>(cap / 8, true);
+  uint32_t *ntok = b.alloc<uint32_t>(1, true);
+  uint32_t *ffn_counts = b.alloc<uint32_t>((cap + ffn_tile - 1) / ffn_tile, true);
   int32_t *ids = b.alloc<int32_t>(cap * K, true);
   uint8_t *on_host = b.alloc<uint8_t>(cap * K, true);
   uint16_t *input = b.alloc<uint16_t>(D, true);
@@ -179,8 +184,10 @@ struct Moe::Impl {
 
   Impl(ze::Runtime &rt, Router r, Residency &w, uint32_t rows, unsigned threads)
       : weights(w), first(rt, r, rows, r.hc.card, !w.trunk1.empty()), pool(threads - 1) {
+    first.scratch.ntok = ffn_counts;
     if (!w.trunk1.empty()) {
       second.emplace(rt, r, rows, 1, true);
+      second->scratch.ntok = ffn_counts;
       pair.emplace(rt, r.hc.lib, 1);
       if (w.experts.size() == layers * N) {
         packets = b.alloc<Packet>(layers, true);
@@ -210,7 +217,7 @@ struct Moe::Impl {
     auto *p0 = c ? l.remote : l.products, *p1 = c ? l.products : l.remote;
     list.launch(hc.lib.get(hc.card, "router_bf16", "route_sum"),
                 {p0, p1, answers, mask, l.gate.weights, io.sum}, n * D / 128, 1, 1, 128);
-    l.router.finish(list, layer, {n, counts, l.scratch.down}, io.sum, l.latent, l.up);
+    l.router.finish(list, layer, {n, counts, l.scratch.down, ntok}, io.sum, l.latent, l.up);
     list.launch(hc.lib.get(hc.card, "router_bf16", "route_add"), {l.shared, l.up, io.output},
                 n * E / 128, 1, 1, 128);
   }
@@ -218,7 +225,7 @@ struct Moe::Impl {
     const auto start = Clock::now();
     if (io.size() != (pair ? 2u : 1u)) throw std::invalid_argument("Nano MoE card count mismatch");
     auto lane = [&](uint32_t c) -> Lane & { return c ? *second : first; };
-    auto batch = [&](Lane &l) { return Router::Batch{n, counts, l.scratch.down}; };
+    auto batch = [&](Lane &l) { return Router::Batch{n, counts, l.scratch.down, ntok}; };
     auto record = [&](auto fn) {
       if (pair) pair->begin();
       for (uint32_t c = 0; c < io.size(); ++c)
@@ -233,6 +240,8 @@ struct Moe::Impl {
     if (entries.size() < N || !n || n > cap) throw std::invalid_argument("invalid MoE layer or rows");
     entries = entries.first(N);
     for (uint32_t row = 0; row < n; row += 8) counts[row / 8] = std::min(8u, n - row);
+    *ntok = n;
+    for (uint32_t row = 0; row < n; row += ffn_tile) ffn_counts[row / ffn_tile] = std::min(ffn_tile, n - row);
     if (forced) std::copy_n(forced->ids, n * K, ids);
     record([&](uint32_t c, Lane &l, ze::List &list) {
       if (draft)

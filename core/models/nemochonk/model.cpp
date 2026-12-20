@@ -30,7 +30,7 @@ namespace engine::nemochonk {
 namespace {
 using Candidates = std::vector<Candidate>;
 using Batch = std::vector<Candidates>;
-constexpr uint32_t E = Router::E, V = 262144;
+constexpr uint32_t E = Router::E, V = 262144, ffn_tile = 256;
 
 [[noreturn]] void unsupported() { throw std::runtime_error("unsupported Nano operation"); }
 
@@ -110,7 +110,7 @@ class Nano final : public Model, public NativeDraft {
   struct Lane : HeadBuffers<E> {
     uint16_t *residual, *shortcut, *block, *sum;
     uint16_t *target, *deferred, *draft_hidden[2];
-    uint32_t *ids, *counts, *one, *indices, *got;
+    uint32_t *ids, *counts, *ffn_counts, *one, *indices, *got;
     float *logits, *values, *partial, *remote;
     FFN::Scratch scratch;
   };
@@ -226,8 +226,11 @@ class Nano final : public Model, public NativeDraft {
   }
 
   void embed(const int32_t *tokens, uint32_t n, const uint32_t *live, uint32_t streams) {
+    std::vector<uint32_t> tile_live((n + ffn_tile - 1) / ffn_tile, ffn_tile);
+    tile_live.back() = (n - 1) % ffn_tile + 1;
     record([&](ze::List &q, Lane &d, const Connections &h) {
       q.copy(d.counts, live, (n + 7) / 8 * 4);
+      q.copy(d.ffn_counts, tile_live.data(), tile_live.size() * 4);
       q.copy(d.ids, tokens, n * 4);
       if (!pair) return h.embed(q, n, d.ids, d.residual);
       const uint32_t c = h.card;
@@ -725,6 +728,7 @@ class Nano final : public Model, public NativeDraft {
       d.sum = bf(rows * Router::latent);
       d.ids = u32(rows);
       d.counts = u32(rows / 8);
+      d.ffn_counts = u32((rows + ffn_tile - 1) / ffn_tile);
       d.one = u32(1);
       q.copy(d.one, &single, 4);
       const auto writers = !weights.draft_experts.empty() ? kRows :
@@ -733,7 +737,7 @@ class Nano final : public Model, public NativeDraft {
       d.indices = static_cast<uint32_t *>(rt.alloc_host(writers * k * 4));
       d.values = static_cast<float *>(rt.alloc_host(writers * k * 4));
       d.got = static_cast<uint32_t *>(rt.alloc_host(writers * 4));
-      d.scratch = {fp(8 * FFN::dense), fp(8 * E), bf(8 * FFN::dense)};
+      d.scratch = {fp(ffn_tile * FFN::dense), fp(8 * E), bf(ffn_tile * FFN::dense), ffn_tile, d.ffn_counts};
       if (pair) {
         d.partial = fp(rows * E);
         d.remote = fp(rows * E);

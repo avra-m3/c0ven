@@ -13,6 +13,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr uint32_t width = 768, ranks = 10;
 constexpr ExpertShape shape{QT_MXFP4, QT_MXFP4, width, 4096};
+constexpr ExpertShape half_shape{QT_MXFP4, QT_MXFP4, width, 2048};
 
 double seconds(Clock::duration d) {
   return std::chrono::duration<double>(d).count();
@@ -39,18 +40,40 @@ struct Misses::Pending {
     reads = backing.prefetch(std::move(requests));
   }
 
-  MissStats run(CpuExperts &cpu, DiskBacking &backing, const uint16_t *input, float *output) {
-    std::vector<float> x;
+  MissStats run(CpuExperts &cpu, DiskBacking &backing, const uint16_t *input, float *output, bool split_host) {
+    std::vector<float> x, halves;
     std::vector<CpuExperts::Job> jobs;
-    std::vector<size_t> scatter;
+    std::vector<size_t> scatter, half_scatter;
     std::vector<uint32_t> token(rows, UINT32_MAX);
     auto compute = [&](std::span<const uint32_t> ids, std::span<const DiskBacking::Lease> leases) {
       const auto begin = Clock::now();
+      const bool split = split_host && leases.empty();
       x.clear();
       jobs.clear();
       scatter.clear();
+      half_scatter.clear();
       for (size_t i = 0; i < ids.size(); ++i) {
         const auto id = ids[i];
+        if (split) {
+          const auto w0 = layer[id].cpu_weights_half(0), w1 = layer[id].cpu_weights_half(1);
+          for (const auto &job : by_id[id]) {
+            auto &t = token[job.row];
+            if (t == UINT32_MAX) {
+              t = uint32_t(x.size() / width);
+              const auto *src = input + size_t(job.row) * width;
+              x.resize(x.size() + width);
+              for (size_t k = 0; k < width; ++k)
+                x[size_t(t) * width + k] = std::bit_cast<float>(uint32_t(src[k]) << 16);
+            }
+            const size_t base = 2 * scatter.size();
+            jobs.push_back({w0, t, 1});
+            jobs.push_back({w1, t, 1});
+            half_scatter.push_back(base);
+            half_scatter.push_back(base + 1);
+            scatter.push_back(size_t(job.row) * ranks + job.rank);
+          }
+          continue;
+        }
         const auto weights = layer[id].cpu_weights(leases.empty() ? nullptr : &leases[i]);
         for (const auto &job : by_id[id]) {
           // Quantize a row once per batch, even when several of its ranks missed.
@@ -66,7 +89,19 @@ struct Misses::Pending {
           scatter.push_back(size_t(job.row) * ranks + job.rank);
         }
       }
-      cpu.compute_many(shape, jobs, uint32_t(x.size() / width), x.data(), width, output, width, scatter);
+      if (split) {
+        halves.resize(2 * scatter.size() * width);
+        cpu.compute_many(half_shape, jobs, uint32_t(x.size() / width), x.data(), width, halves.data(), width,
+                         half_scatter);
+        for (size_t i = 0; i < scatter.size(); ++i) {
+          const float *a = halves.data() + (2 * i) * width;
+          const float *b = a + width;
+          float *dst = output + scatter[i] * width;
+          for (size_t k = 0; k < width; ++k) dst[k] = a[k] + b[k];
+        }
+      } else {
+        cpu.compute_many(shape, jobs, uint32_t(x.size() / width), x.data(), width, output, width, scatter);
+      }
       for (auto slot : scatter) token[slot / ranks] = UINT32_MAX;
       const auto end = Clock::now();
       stats.cpu.push_back({begin, end});
@@ -95,7 +130,8 @@ struct Misses::Pending {
   }
 };
 
-Misses::Misses(CpuExperts &cpu, DiskBacking &backing) : cpu_(cpu), backing_(backing) {}
+Misses::Misses(CpuExperts &cpu, DiskBacking &backing, bool split_host)
+    : cpu_(cpu), backing_(backing), split_host_(split_host) {}
 Misses::~Misses() = default;
 
 void Misses::submit(std::span<const ResidentExpert> layer, std::span<const MissJob> jobs, uint32_t rows) {
@@ -133,7 +169,7 @@ void Misses::submit(std::span<const ResidentExpert> layer, std::span<const MissJ
 MissStats Misses::compute(const uint16_t *input, float *output) {
   if (!pending_ || !input || !output) throw std::logic_error("invalid Nano miss service");
   auto work = std::move(pending_);
-  return work->run(cpu_, backing_, input, output);
+  return work->run(cpu_, backing_, input, output, split_host_);
 }
 
 std::future<MissStats> Misses::execute(const uint16_t *input, float *output) {
@@ -146,10 +182,10 @@ std::future<MissStats> Misses::execute(const uint16_t *input, float *output) {
   }
   if (!input || !output) throw std::invalid_argument("missing Nano host buffers");
   return std::async(std::launch::async, [work = std::move(pending_), &cpu = cpu_, &backing = backing_,
-                                        input, output]() mutable {
+                                        input, output, split_host = split_host_]() mutable {
     // Join any outstanding prefetch before publishing a CPU exception to the caller.
     auto p = std::move(work);
-    return p->run(cpu, backing, input, output);
+    return p->run(cpu, backing, input, output, split_host);
   });
 }
 

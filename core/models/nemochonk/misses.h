@@ -28,7 +28,7 @@ struct MissStats {
 class Misses {
  public:
   // Exclusive use of two separate pools (CPU and backing's reader) until the future completes.
-  Misses(CpuExperts &cpu, DiskBacking &backing);
+  Misses(CpuExperts &cpu, DiskBacking &backing, bool split_host = false);
   ~Misses();
 
   // One layer indexed by expert ID. Starts the first reads before the activations arrive.
@@ -45,6 +45,7 @@ class Misses {
   struct Pending;
   CpuExperts &cpu_;
   DiskBacking &backing_;
+  bool split_host_ = false;
   std::unique_ptr<Pending> pending_;
 };
 

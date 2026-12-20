@@ -15,9 +15,11 @@ struct FFN {
   bool bf16_hidden = default_bf16_hidden();
 
   struct Scratch {
-    float *hidden;  // eight rows of the intermediate width
-    float *down;    // eight rows of E
-    uint16_t *hidden_bf16 = nullptr;  // separate eight-row tile required only for BF16 hidden
+    float *hidden;  // tile rows of the intermediate width
+    float *down;    // eight rows of E (mv_xmx_bf16 fallback)
+    uint16_t *hidden_bf16 = nullptr;  // separate tile required only for BF16 hidden
+    uint32_t tile = 8;                // rows capacity of hidden / hidden_bf16 (multiple of 8)
+    const uint32_t *ntok = nullptr;   // live rows per tile-sized chunk for prompt gemm_bf16
   };
 
   // The schedule index of '-' or 'E'. Input and output are BF16 [rows,E]; pad the input
