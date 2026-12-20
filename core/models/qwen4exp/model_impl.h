@@ -11,6 +11,7 @@
 #include "models/shared/quant_ops.h"
 #include "moe_tile.h"
 #include "quant.h"
+#include "step/width.h"
 
 namespace engine::qwen4exp {
 
@@ -29,8 +30,10 @@ inline constexpr uint32_t kFetchRows = 1024;
 // In such a chunk on one card, an uncached expert that this many rows or fewer picked is computed by the CPU instead of
 // copied to the card (prompt.cpp, rare_experts; docs/measurements/MEASUREMENTS.md#2026-11-05-rare-experts-on-the-cpu).
 inline constexpr uint32_t kCpuRows = 3;
-// p_idx_score_xmx's work-group (prompt_attn.cl): IDX_XMX_ROWS rows by kIdxXmxSg sub-groups of 16 IDX_XMX_TB blocks.
-inline constexpr uint32_t kIdxXmxRows = 16, kIdxXmxSg = 4, kIdxXmxBlocks = 16 * 2 * kIdxXmxSg;
+// p_idx_score_xmx's work-group (prompt_attn.cl, layout.h): Q_IDX_XMX_ROWS rows by Q_IDX_XMX_SG sub-groups of 16
+// Q_IDX_XMX_TB blocks.
+inline constexpr uint32_t kIdxXmxRows = Q_IDX_XMX_ROWS, kIdxXmxSg = Q_IDX_XMX_SG,
+                          kIdxXmxBlocks = Q_IDX_XMX_ROWS * Q_IDX_XMX_TB * kIdxXmxSg;
 // The streamed pool (kvs_claim): the logical pages a claim takes past each row's, so the steps that open them need
 // no claim; the pages a row's claim takes at most; and the size of a step's miss list.
 inline constexpr uint32_t kKvsAhead = 32;
@@ -41,14 +44,6 @@ inline uint32_t step_list_key(uint32_t width, bool kvs, bool head) {
   return width + (kvs ? 0 : STEP_MAX_ROWS) + (head ? 0 : 2 * STEP_MAX_ROWS);
 }
 inline constexpr uint32_t kMvKsRows = 512;  // dense products of up to this many rows split K (matvec_ks)
-// The decode step's widths, each with its own lists: a step runs the smallest of at least its rows, and its products
-// and expert kernels compute that many.
-inline constexpr uint32_t kStepWidths[] = {1, 2, 3, 4, 6, 8, 12, 16};
-inline uint32_t step_width(uint32_t n) {
-  for (uint32_t W : kStepWidths)
-    if (W >= n) return W;
-  return STEP_MAX_ROWS;
-}
 // The module a list of W decode rows takes its step kernels from: base's build for the steps of up to
 // STEP_NARROW_ROWS rows (base_r8) up to that many, base past it; and its grouping work-group (moe_group,
 // router_group).

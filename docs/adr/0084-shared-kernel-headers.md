@@ -25,13 +25,23 @@ model-private copy.
    - `moe_group.h` — deterministic `MoeGroup` packing (`group_slots`, `group_row`)
    - `moe_prompt.h` — prompt MoE count, tile scan, fill, block scatter, and weighted pair combine
    - `attn_merge.h` — split-KV `(out, max, sum)` merge with optional sink logit and empty-split guard
+   - `attention_cells.h` — dense causal cell-list fill
+   - `attention_decode.h` — paged decode attention splits and output-gate merge
+   - `gdn.h` — FP32 Gated DeltaNet decode step and state loads/stores
+   - `gdn_prompt.h` — FP32 Gated DeltaNet prompt recurrence
+   - `hc.h` — hyper-connection source, RMSNorm, read, gain, and update helpers
+   - `indexer.h` — sparse-attention block scoring and owned-block helpers
    - `ring_commit.h` — `CommitPlan` ring commit and `PromptPlan` tail save
    - `vit.h` — 2 x 2 merge-window coordinates, single-sub-group LayerNorm, and 256-GRF XMX bidirectional attention
+   - `qwen-family/` — helpers shared by the two Qwen implementations where Qwen-specific dimensions or layouts apply
+     (attention XMX, KV conversion, RoPE, GDN WY, and prompt-attention common operations)
 2. `cmake/kernels.cmake` adds `-I${CMAKE_SOURCE_DIR}/kernels/shared` beside `kernels/include/` and `shared/`.
    `shared/step.h` holds `KV_NO_PAGE`, `kv_cell`, and `kv_ring_cell` beside `KV_PAGE_CELLS` so C++ and OpenCL share
    one definition.
 3. Each header exposes inline helpers rather than standalone `__kernel` entrypoints, so models keep their own kernel
-   names, module layouts, and fused epilogues. `qwen4exp` is the base implementation for every extracted helper and
+   names, module layouts, launch geometry, and fused epilogues. Helpers take model-specific dimensions and work-group
+   geometry through the including model's layout constants (`ATT_*`, `HC_*`, `GDN_*`, `Q_*`). `qwen4exp` is the base
+   implementation for every extracted helper and
    migrates onto `kernels/shared/` alongside `qwen4`, which includes the shared headers with one contract across
    callers (`math.h`, `sync.h`, `route.h`, `moe_group.h`, `moe_prompt.h`, `ring_commit.h`, and `vit.h`;
    [ADR-0086](0086-isolate-the-qwen4-model.md) item 2).
