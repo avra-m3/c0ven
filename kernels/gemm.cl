@@ -48,7 +48,7 @@ static inline void gemm_acc(__global const ushort *W, uint N, uint K, uint ldw, 
 }
 
 // A work-group takes 8 TM tokens by 64 TN rows: groups (ceil(N / (64 TN)), ceil(max tokens / (8 TM))), 64 work-items.
-// K a multiple of 16; W, X 64-byte aligned, rows ldw, ldx elements apart, multiples of 32. Y: f32, or fp16 if yhalf.
+// K a multiple of 16; W, X 64-byte aligned, rows ldw, ldx elements apart, multiples of 32. Y: f32 (0), fp16 (1) or bf16 (2).
 // Y2 (yhalf only, N a multiple of 16 TN): the other card's copy of Y (rows [y2_r0, y2_r1)), rows ldy apart, 16-byte aligned. band > 0 runs
 // bands of `band` row blocks, every token block of one before the next. Neither tiles nor bands change a sum's order.
 REQD_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *X, uint ldx,
@@ -81,7 +81,8 @@ REQD_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ldw, _
       vstore8(acc[i][j], 0, r[j]);
       __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) r[j][m] = post(r[j][m] * scale, mode);
       if (yhalf)
-        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) h[j][m] = as_ushort(convert_half(r[j][m]));
+        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++)
+          h[j][m] = yhalf == 2 ? f32_to_bf16(r[j][m]) : as_ushort(convert_half(r[j][m]));
     }
     if (block2d) {
       __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++) {
@@ -101,7 +102,7 @@ REQD_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ldw, _
           uint t = t0 + 8 * i + m;
           if (t < T && n < N) {
             if (yhalf)
-              vstore_half(r[j][m], (ulong)t * ldy + n, (__global half *)Y);
+              ((__global ushort *)Y)[(ulong)t * ldy + n] = h[j][m];
             else
               Y[(ulong)t * ldy + n] = r[j][m];
           }
