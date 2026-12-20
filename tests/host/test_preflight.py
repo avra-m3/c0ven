@@ -110,7 +110,7 @@ def _q6_quantization(profile: str, model: Path) -> str:
 
 
 def _run(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
-    monkeypatch.setattr(sys, "argv", ["check.py", "--a", ".", "--out", "out", *args])
+    monkeypatch.setattr(sys, "argv", ["check.py", "--a", ".", "--out", "out", "--mem-floor", "0", *args])
     with pytest.raises(SystemExit) as stop:
         check.main()
     assert isinstance(stop.value.code, int)

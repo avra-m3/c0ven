@@ -168,7 +168,20 @@ def test_draft_acceptance_uses_only_this_scenarios_verified_tokens():
 def parse_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *args: str) -> check.Check:
     monkeypatch.chdir(ROOT)
     monkeypatch.setattr(
-        sys, "argv", ["check.py", "--a", str(tmp_path), "--model", "model.gguf", "--out", str(tmp_path / "out"), *args]
+        sys,
+        "argv",
+        [
+            "check.py",
+            "--a",
+            str(tmp_path),
+            "--model",
+            "model.gguf",
+            "--out",
+            str(tmp_path / "out"),
+            "--mem-floor",
+            "0",
+            *args,
+        ],
     )
     with (
         patch.object(check.Check, "main", autospec=True, return_value=0) as run_check,
