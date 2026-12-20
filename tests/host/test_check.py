@@ -33,6 +33,7 @@ from tools.check import (
     run_scenario,
     slower,
 )
+from tools.verify_execution import observe
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -338,6 +339,10 @@ def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     assert req["timing"]["emission_gaps_ns"] is None
     assert req["emissions_ns"] == list(range(7))
     assert req["prompt_pieces"] == [21]
+    request_obs = observe("events", events[2])
+    counters_obs = observe("events", events[3])
+    assert request_obs.emissions_ns == tuple(range(7))
+    assert counters_obs.prompt_pieces == (21,)
     assert req["finish"] == "tool_calls"
     assert req["deltas"][1]["tool_calls"][0]["function"]["name"] == "read"
     assert req["input_sha256"] == hashlib.sha256(connection.return_value.request.call_args.args[2]).hexdigest()
