@@ -336,8 +336,13 @@ The planner prints each block's estimate, cumulative time, mandatory or optional
 work. Without a verified timing profile every estimate is unknown, and unknown costs stay visible. `--target` is a
 soft limit in seconds (screen 240, standard 900, extended 1800 by default). `--cap` is a hard limit in seconds:
 a block that cannot fit is deferred, never started partly, and remains listed as uncovered work. Mandatory work
-past the soft target shows the overrun. `--seed DIR` freezes an initial scheduler cache directory; every leg gets
-a private copy of its files and its own writable cache.
+past the soft target shows the overrun.
+
+`--seed DIR` freezes a cache directory at planning time. Otherwise admission freezes the server cache from
+`ENGINE_CACHE_DIR` or, if unset, `ENGINE_MTP_CACHE_DIR`. Each leg starts with private writable copies of the
+scheduler costs, working memory and loader settings. Links to the keyed draft expert files avoid copying the
+weights. Keep the source files in place through resume. An empty source blocks the comparison. With no cache
+configured the server runs without one.
 
 The new private directory holds `offline.json` (version 2). Keep its printed SHA-256 separately. In the same clean
 runner, `tools.verify.load(path, expected_id)` reads the plan using a `pathlib.Path` and that digest. It checks the

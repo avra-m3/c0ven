@@ -248,8 +248,6 @@ def _attempt(root: Path, attempt: int = 17) -> tuple[Path, list[Row]]:
     def server(leg: int, arm: str, run: int) -> None:
         log = f"server-{attempt}-{run:02}-{arm}-deployed.log"
         (directory / log).write_text(f"loaded {run}\n")
-        cache = directory / f"cache-{attempt}-{run:02d}-{arm}-deployed"
-        cache.mkdir()
         seed = digest(encode({}))
         engine = {"cards": "2", "pid": str(100 + run)}
         process = f"{100 + run}:777"

@@ -3,6 +3,7 @@
 import argparse
 import itertools
 import json
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -138,6 +139,7 @@ def _execute(
     guard_fail_at: int | None = None,
     tick_start: int = 1,
     standalone: bool = False,
+    on_launch: Callable[[Path], None] | None = None,
 ) -> verify_resume.Progress:
     launches = [] if launches is None else launches
     overrides = overrides or {}
@@ -195,6 +197,8 @@ def _execute(
             "command": [str(part) for part in args[0]] if args else [],
         }
         launches.append(record)
+        if on_launch:
+            on_launch(Path(kwargs["env"]["ENGINE_CACHE_DIR"]))
         kwargs["stdout"].write(b"ready\n")
         return MagicMock(poll=MagicMock(return_value=None))
 
@@ -306,6 +310,56 @@ def test_standalone_resume_counts_both_reservations(tmp_path: Path, monkeypatch:
             assert state.count == 2
             assert state.last.pages == 10
             assert parse(raw(root / "block-1-attempt-2/start.json"))["start"]["elapsed"] >= 2 * first["elapsed"]
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_legs_inherit_private_scheduler_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, legacy: bool):
+    seed = tmp_path / "shared"
+    seed.mkdir()
+    monkeypatch.delenv("ENGINE_CACHE_DIR", raising=False)
+    monkeypatch.setenv("ENGINE_MTP_CACHE_DIR", str(seed if legacy else tmp_path / "unused"))
+    if not legacy:
+        monkeypatch.setenv("ENGINE_CACHE_DIR", str(seed))
+    initial = {
+        "cost-0123456789abcdef.json": b'{"row_ms":1,"chunk_ms":2}',
+        "working-0123456789abcdef.json": b'{"working_per_card":1234}',
+        "loader-1-2-3-4.txt": b"4 12345\n",
+    }
+    experts = seed / "mtp-experts-0123456789abcdef-card0.bin"
+    experts.write_bytes(b"quantised experts")
+    (seed / "unrelated").write_text("not part of the engine cache")
+    for name, data in initial.items():
+        (seed / name).write_bytes(data)
+    plan, root, offline_id = _plan(tmp_path, monkeypatch)
+    caches: set[Path] = set()
+
+    def update(cache: Path):
+        assert cache not in caches
+        caches.add(cache)
+        assert not (cache / "unrelated").exists()
+        for name, data in initial.items():
+            assert (cache / name).read_bytes() == data
+            assert not (cache / name).samefile(seed / name)
+            (cache / name).write_text(f"leg {len(caches)}")
+        assert (cache / experts.name).samefile(experts)
+
+    state = _execute(root, offline_id, plan, history=_history(plan), on_launch=update)
+    assert state.completed
+    assert len(caches) == 4
+    for name, data in initial.items():
+        assert (seed / name).read_bytes() == data
+    events = (root / "block-1-attempt-1/events.jsonl").read_text().splitlines()
+    rows = [json.loads(line) for line in events]
+    before = [row["payload"]["seed_before"] for row in rows if row["kind"] == "start"]
+    after = [row["payload"]["seed_after"] for row in rows if row["kind"] == "end"]
+    manifest = {name: digest(data) for name, data in initial.items()}
+    manifest[experts.name] = digest(b"quantised experts")
+    assert before == [digest(encode(manifest))] * 4
+    assert len(set(after)) == 4
+    assert before[0] not in after
+    experts.write_bytes(b"changed experts")
+    with pytest.raises(ValueError, match="comparison changed"):
+        _execute(root, offline_id, plan, history=_history(plan))
 
 
 def test_abba_order_fresh_servers_and_isolated_seeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

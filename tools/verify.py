@@ -101,10 +101,10 @@ from engine.gguf_files import shard_paths
 from tools import check, verify_budget, verify_hardware, verify_probe, verify_report, verify_resume
 from tools.check_devices import Device, device_evidence
 from tools.verify_budget import Budget, Case, Setup
-from tools.verify_files import digest, encode, files_digest, parse, publish, raw, require
+from tools.verify_files import digest, encode, files, files_digest, parse, publish, raw, require
 from tools.verify_resume import Attempt, Boundary, Comparison, Progress, Served, Stream
 
-_SEED = "empty private scheduler cache per leg"
+_SEED = "private copy of the initial scheduler state per leg"
 _WARMUP = "one warm-up; settle 10 s after each leg"
 _SETUP = Setup("deployed", _SEED, _WARMUP)
 _SAME_SETUP = Setup("same-tokens", _SEED, _WARMUP)
@@ -267,18 +267,6 @@ def _streams(name: str, messages: dict[str, check.Rec], ref_dir: Path) -> tuple[
     return tuple(_stream(pid, mode, body) for mode, pid, body in check.scenario_requests(name, messages, ref_dir))
 
 
-def _seed_files(path: Path) -> dict[str, str]:
-    require(path.is_dir() and not path.is_symlink(), "seed must be a real directory")
-    files: dict[str, str] = {}
-    for child in sorted(path.rglob("*")):
-        require(not child.is_symlink(), "linked seed file")
-        if child.is_dir():
-            continue
-        require(child.is_file(), "invalid seed file")
-        files[str(child.relative_to(path))] = check.sha256(child)
-    return files
-
-
 @dataclass(frozen=True)
 class Plan:
     """Offline inputs, ordered device request, served contracts and uncalibrated budget in seconds.
@@ -403,6 +391,13 @@ class Plan:
         inputs = self.inputs
         served = self.all_served
         require(len(served) == len(profiles), "missing served contract")
+        seed = inputs.get("seed")
+        seed_files = cast(dict[str, str], inputs.get("seed_files") or {})
+        # The reservation can supply the cache even when the offline planner ran elsewhere.
+        if seed is None and (inherited := os.environ.get("ENGINE_CACHE_DIR") or os.environ.get("ENGINE_MTP_CACHE_DIR")):
+            seed = str(Path(inherited).resolve())
+            seed_files = files(Path(seed), inherited=True)
+        require(seed is None or bool(seed_files), "empty verification cache")
         comparison = Comparison(
             run_id=run_id,
             base=inputs["base"],
@@ -425,8 +420,8 @@ class Plan:
             floor_gib=floor_gib,
             swap_limit=swap_limit,
             profiles=profiles,
-            seed=inputs.get("seed"),
-            seed_files=tuple(sorted(cast(dict[str, str], inputs.get("seed_files") or {}).items())),
+            seed=seed,
+            seed_files=tuple(sorted(seed_files.items())),
         )
         return comparison, manifest
 
@@ -517,7 +512,7 @@ def _assemble(inputs: check.Rec) -> Plan:
         require(inputs.get("seed_files") in (None, {}), "unexpected seed files")
     else:
         require(type(seed) is str and Path(seed).is_absolute(), "invalid seed path")
-        require(_seed_files(Path(seed)) == inputs.get("seed_files"), "seed changed")
+        require(files(Path(seed)) == inputs.get("seed_files"), "seed changed")
     selection = select(inputs["devices"], inputs["mask"], inputs["description"])
     target, cap = inputs["target"], inputs["cap"]
     require(type(target) is float and (cap is None or type(cap) is float), "invalid budget")
@@ -585,7 +580,7 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
         else "no gain claimed"
     )
     seed = args.seed.resolve() if args.seed else None
-    seed_files = _seed_files(seed) if seed else None
+    seed_files = files(seed) if seed else None
     require(all(path.is_file() and path.stat().st_size > 0 for path in shards), "missing or empty model shard")
     return _assemble(
         dict(
@@ -1094,7 +1089,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--rounding", action="store_true", help="the change moves rounding: paired KL is required")
     p.add_argument("--skip", action="append", default=[], metavar="SCENARIO=REASON", help="leave out a scenario")
     p.add_argument("--engine-arg", action="append", default=[], help="engine flag for both arms; use --engine-arg=FLAG")
-    p.add_argument("--seed", type=Path, help="initial scheduler cache directory copied per leg")
+    p.add_argument("--seed", type=Path, help="initial cache directory (defaults to the server cache at admission)")
     p.add_argument(
         "--target", type=float, default=None, help="soft target in seconds (screen 240, standard 900, extended 1800)"
     )

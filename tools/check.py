@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import stat
 import statistics
@@ -35,6 +36,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from tools import check_cases, check_ctest, check_long, fixtures
+from tools.verify_files import draft_cache
 from tools.verify_files import files as _files
 from tools.verify_files import files_digest as _files_digest
 
@@ -1282,7 +1284,8 @@ class Check:
         seed_files: dict[str, str] | None = None,
     ) -> Check:
         """Bind one round to an admitted directory, frozen digest and one-based attempt and block.
-        The copy owns its run history and counters. Copy `seed` files into a fresh cache per leg.
+        The copy owns its run history and counters. Copy mutable `seed` files and link keyed draft experts
+        per leg. Without a seed the server runs with caching disabled.
         Keep shared preflight inputs fixed through the round.
         """
         runner = copy.copy(self)
@@ -1298,19 +1301,18 @@ class Check:
 
     def _leg_cache(self, run: Run) -> Path | None:
         # Only a verification attempt owns a cache. Ordinary checks inherit the server's cache settings.
-        if self._seed_files is None:
+        if self._seed_files is None or self._seed is None:
             return None
         cache = self.out / f"cache-{self._attempt}-{run.n:02d}-{run.arm}-{run.config}"
         cache.mkdir(mode=0o700)
-        if self._seed is not None:
-            for relative, expected in sorted(self._seed_files.items()):
-                source = self._seed / relative
-                data = source.read_bytes()
-                if hashlib.sha256(data).hexdigest() != expected:
-                    raise Blocked(f"seed changed: {relative}")
-                destination = cache / relative
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(data)
+        for relative in self._seed_files:
+            source = self._seed / relative
+            destination = cache / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if draft_cache(relative):
+                destination.symlink_to(source)
+            else:
+                shutil.copyfile(source, destination)
         return cache
 
     def served(self, arm: str, config: str, scenarios: Sequence[str], *, block: int | None = None, leg: int = 1) -> Run:
@@ -1351,8 +1353,17 @@ class Check:
             | extra
             | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so"), "C0VEN_TOKEN_TIMING": "1"}
         )
-        if cache is not None:
-            env["ENGINE_CACHE_DIR"] = str(cache)
+        seed_before: Rec = {}
+        if self._seed_files is not None:
+            if cache is not None:
+                env["ENGINE_CACHE_DIR"] = str(cache)
+            else:
+                env.pop("ENGINE_CACHE_DIR", None)
+                env.pop("ENGINE_MTP_CACHE_DIR", None)
+            initial = _files(cache, experts_from=self._seed) if cache is not None else {}
+            if initial != self._seed_files:
+                raise Blocked("seed changed")
+            seed_before["seed_before"] = _files_digest(initial)
         cmd = self.command(arm, config)
         log = self.out / f"server-{self._attempt}-{run.n:02d}-{arm}-{config}.log"
         emit(
@@ -1363,7 +1374,7 @@ class Check:
                 "log": log.name,
                 "scenarios": list(scenarios),
                 "requested_drafter": self._requested,
-                **({"seed_before": _files_digest(_files(cache))} if cache is not None else {}),
+                **seed_before,
                 **self._configured.get(tree, {}),
                 "host": self.host,
             },
@@ -1478,6 +1489,10 @@ class Check:
         run.mem_low_gib = low[0]
         if run.failures:
             emit("failure", active, {"failures": run.failures})
+        seed_after: Rec = {}
+        if self._seed_files is not None:
+            final = _files(cache, experts_from=self._seed) if cache is not None else {}
+            seed_after["seed_after"] = _files_digest(final)
         emit(
             "end",
             "server",
@@ -1487,7 +1502,7 @@ class Check:
                 "load_s": run.load_s or None,
                 "mem_low_gib": run.mem_low_gib,
                 "swapped_pages": run.swapped_pages,
-                **({"seed_after": _files_digest(_files(cache))} if cache is not None else {}),
+                **seed_after,
                 "failures": run.failures,
             },
         )

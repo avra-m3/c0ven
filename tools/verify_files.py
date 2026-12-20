@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import re
+from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any
@@ -69,16 +71,48 @@ def raw(path: Path, *, sync: bool = False) -> bytes:
     return data
 
 
-def files(path: Path) -> dict[str, str]:
-    """Digest every regular file under `path` by slash-separated relative name. Links and nonfiles raise ValueError."""
+def draft_cache(name: str) -> bool:
+    """Whether this relative name is a keyed draft expert binary, replaced by rename on a cache miss."""
+    return re.fullmatch(r"mtp-experts-[0-9a-f]{16}-card[0-9]+\.bin", name) is not None
+
+
+def _file_digest(path: Path) -> str:
+    with path.open("rb") as src:
+        return hashlib.file_digest(src, "sha256").hexdigest()
+
+
+@lru_cache(maxsize=128)
+def _draft_digest(path: Path, _identity: tuple[int, ...]) -> str:
+    # Replaying each receipt after every leg must not reread gigabytes of unchanged experts.
+    return _file_digest(path)
+
+
+def files(path: Path, *, inherited: bool = False, experts_from: Path | None = None) -> dict[str, str]:
+    """SHA-256 by relative name. For an inherited cache, select only the engine's top-level cache entries.
+
+    Reject nonfiles and links except leg links to the matching draft binary in `experts_from`.
+    Invalid entries raise ValueError. I/O errors propagate.
+    """
     require(path.is_dir() and not path.is_symlink(), "expected a real directory")
     result: dict[str, str] = {}
-    for child in sorted(path.rglob("*")):
-        require(not child.is_symlink(), "unexpected symlink")
+    for child in sorted(path.iterdir() if inherited else path.rglob("*")):
+        name = child.relative_to(path).as_posix()
+        draft = draft_cache(name)
+        if inherited and not draft and not re.fullmatch(r"(cost|working)-.*\.json|loader-.*\.txt", name):
+            continue
+        if child.is_symlink():
+            child = child.readlink()
+            require(draft and experts_from is not None and child == experts_from / name, "unexpected symlink")
+            require(not child.is_symlink(), "linked draft source")
         if child.is_dir():
+            require(not draft, "invalid draft cache")
             continue
         require(child.is_file(), "unexpected non-file")
-        result[child.relative_to(path).as_posix()] = digest(child.read_bytes())
+        if draft:
+            st = child.stat()
+            result[name] = _draft_digest(child, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+        else:
+            result[name] = _file_digest(child)
     return result
 
 

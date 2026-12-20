@@ -356,8 +356,11 @@ def _evidence(
         after = outcome.get("seed_after")
         _require(type(after) is str and bool(re.fullmatch("[0-9a-f]{64}", after)), "missing seed digest")
         cache = directory / f"cache-{attempt}-{run.n:02d}-{arm}-{config}"
-        _require(cache.is_dir() and not cache.is_symlink(), "missing leg cache")
-        _require(_files_digest(_files(cache)) == after, "seed changed")
+        if plan.seed is None:
+            _require(not cache.exists(follow_symlinks=False) and after == expected_seed, "unexpected leg cache")
+        else:
+            _require(cache.is_dir() and not cache.is_symlink(), "missing leg cache")
+            _require(_files_digest(_files(cache, experts_from=Path(plan.seed))) == after, "seed changed")
     _require(next(rows, None) is None, "unexpected trailing events")
     _require((clock - first) / 1e9 <= end.elapsed, "inconsistent elapsed time")
     _require(sum(r.swapped_pages for r in runs) <= end.pages, "inconsistent swap total")
