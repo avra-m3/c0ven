@@ -8,7 +8,7 @@ import os
 import shutil
 from dataclasses import replace
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -180,7 +180,7 @@ def test_run_block(tmp_path: Path, stop: str):
 
     def response() -> MagicMock:
         if spawn.call_count == 2 and stop == "crash":
-            raise KeyboardInterrupt
+            raise SystemExit
         reply = MagicMock(status=200)
         if spawn.call_count == 2 and stop == "candidate":
             reply.status = 503
@@ -223,17 +223,21 @@ def test_run_block(tmp_path: Path, stop: str):
             with pytest.raises(ValueError, match="unexpected block"):
                 execute()
         else:
-            error = {"crash": KeyboardInterrupt, "candidate": CandidateFailure, "guard": ValueError}[stop]
+            error = {"crash": SystemExit, "candidate": CandidateFailure, "guard": ValueError}[stop]
             with pytest.raises(error):
                 execute()
-            with pytest.raises(CandidateFailure if stop == "candidate" else ValueError):
+            if stop == "guard":
                 execute()
+                assert (tmp_path / "block-2-attempt-3/sealed").exists()
+            else:
+                with pytest.raises(CandidateFailure if stop == "candidate" else ValueError):
+                    execute()
             assert not (folder / "receipt.json").exists()
             if stop == "crash":
                 assert progress(tmp_path, frozen).pending is not None
             else:
                 assert json.loads((folder / "outcome.json").read_bytes())["kind"] == stop
-        expected = {"none": "ABBA", "guard": "A", "candidate": "AB", "crash": "AB"}[stop]
+        expected = {"none": "ABBA", "guard": "AABBA", "candidate": "AB", "crash": "AB"}[stop]
         assert [call.kwargs["cwd"] for call in spawn.call_args_list] == [runner.tree(arm) for arm in expected]
         assert cleanup.call_count == len(expected)
         assert not runner.runs
@@ -394,25 +398,22 @@ def test_reconcile_interruption_before_fresh_attempt(tmp_path: Path, legs: int):
 
 
 @pytest.mark.parametrize(
-    ("kind", "end", "error"),
+    ("end", "reason"),
     [
-        ("candidate", END, CandidateFailure),
-        ("guard", Boundary(False, 11, 0), ValueError),
-        ("guard", Boundary(True, 11, 12), ValueError),
+        (Boundary(False, 11, 12), "cumulative swap limit exceeded"),
+        (Boundary(False, 101, 2), "time cap exceeded"),
     ],
 )
-def test_early_stop_is_terminal_across_restart(
-    tmp_path: Path, kind: Literal["candidate", "guard"], end: Boundary, error: type[Exception]
-):
+def test_exhausted_guard_survives_restart(tmp_path: Path, end: Boundary, reason: str):
     freeze(tmp_path, PLAN)
     attempt = begin(tmp_path, PLAN, 2, ORIGIN, COSTS)
     path, rows = _attempt(tmp_path, attempt.number)
     _write(path, rows[:16])
-    with pytest.raises(error, match="hard failure"):
-        finish(tmp_path, PLAN, attempt, end, kind, reason="hard failure")
+    with pytest.raises(ValueError, match=reason):
+        finish(tmp_path, PLAN, attempt, end, "guard", reason="host unsafe")
     assert json.loads((attempt.directory / "outcome.json").read_bytes())["end"]["pages"] == end.pages
     for block in (2, 3):
-        with pytest.raises(error, match="hard failure"):
+        with pytest.raises(ValueError, match=reason):
             begin(tmp_path, PLAN, block, NOW, COSTS)
     with pytest.raises(FileExistsError):
         finish(tmp_path, PLAN, attempt, NOW, "interrupted")
@@ -775,7 +776,9 @@ def test_guard_must_continue_across_reservations(tmp_path: Path, evidence: tuple
     with pytest.raises(ValueError, match="ineligible"):
         complete(tmp_path, PLAN, 2, 17, Boundary(False, 40, 6))
     complete(tmp_path, PLAN, 2, 17, END)
-    with pytest.raises(ValueError, match=r"ineligible|invalid cumulative swap|invalid elapsed|guard totals reset"):
+    with pytest.raises(
+        ValueError, match=r"ineligible|cumulative swap limit exceeded|time cap exceeded|guard totals reset"
+    ):
         recover(tmp_path, PLAN, 2, 17, boundary)
 
 

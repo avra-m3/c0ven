@@ -135,5 +135,13 @@ def read(root: Path) -> Calibration | None:
                 history.legs[cases[0].setup, tuple(case.workload for case in cases), arm] = leg
         require(setup >= 0, "invalid initial setup timing")
         return Calibration(plan, encode(manifest["target"]), manifest["draft_sha256"], setup, history)
-    except (KeyError, IndexError, TypeError, OverflowError, ValueError, resume.CandidateFailure) as exc:
+    except (
+        KeyError,
+        IndexError,
+        TypeError,
+        OverflowError,
+        ValueError,
+        resume.BaselineFailure,
+        resume.CandidateFailure,
+    ) as exc:
         raise ValueError(f"invalid verification history: {exc}") from exc

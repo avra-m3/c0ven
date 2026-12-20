@@ -376,9 +376,11 @@ directory, reads the portable host guard (22 GiB `MemAvailable` floor and a cumu
 with `--mem-floor` and `--swap-limit`), admits the selected devices and both checkouts' memory plans, runs the
 required GPU tests, and compiles `policy.json` from the plan. It records build-tree, toolchain and image digests,
 then executes each planned ABBA block in order. Any hard stop stops the run; a deferred block is not started.
-`--reconcile REASON` resolves a pending attempt after an interrupted process; without it an unresolved attempt
-stops. `resume` takes the run directory and has the same options. A completed block is not repeated, a changed
-identity or policy blocks recovery, and an interrupted or guard-invalidated attempt stays diagnostic only.
+`resume` takes the run directory and has the same options. It keeps completed blocks and restarts an interrupted
+block or one stopped by the memory guard from its first A leg, in a new attempt directory. All attempts count
+towards the same swap and time limits. A breached limit, changed identity or policy, broken baseline or failed
+candidate stops recovery. If a crash left an attempt without an outcome, `--reconcile REASON` confirms the
+interruption. Recovery still requires recorded reservation totals.
 
 Each block attempt lives in `block-<block>-attempt-<attempt>` and holds `start.json`, append-only `events.jsonl`,
 server logs, per-leg cache directories and, only after all four legs and boundary checks pass, `outcome.json`,

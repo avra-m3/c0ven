@@ -185,6 +185,10 @@ def freeze(root: Path, plan: Comparison, manifest: bytes | None = None, *, polic
     _publish(root / "plan.json", _plan(plan))
 
 
+class GuardStop(ValueError):
+    """Stop this reservation. A fresh reservation must recheck eligibility and all cumulative limits."""
+
+
 @dataclass(frozen=True)
 class Boundary:
     """Trusted guard result for this plan. Eligible requires all host and prior end checks to pass.
@@ -197,11 +201,21 @@ class Boundary:
     elapsed: float
     pages: int
 
+    def check_totals(self, swap_limit: int, cap: float | None) -> None:
+        """Validate recorded seconds and swap pages even for diagnostic stops. Raise ValueError on breach."""
+        _require(type(self.eligible) is bool, "invalid eligibility")
+        _require(_number(self.elapsed), "invalid elapsed time")
+        _require(type(self.pages) is int and self.pages >= 0, "invalid cumulative swap")
+        if self.pages > swap_limit:
+            raise GuardStop(f"cumulative swap limit exceeded: {self.pages} > {swap_limit} pages")
+        if cap is not None and self.elapsed > cap:
+            raise GuardStop(f"time cap exceeded: {self.elapsed:g} > {cap:g} seconds")
+
     def check(self, plan: Comparison) -> None:
         """Raise ValueError for ineligible state, invalid totals or a breached run limit."""
-        _require(self.eligible is True, "ineligible host boundary")
-        _require(_number(self.elapsed) and (plan.cap is None or self.elapsed <= plan.cap), "invalid elapsed time")
-        _require(type(self.pages) is int and 0 <= self.pages <= plan.swap_limit, "invalid cumulative swap")
+        self.check_totals(plan.swap_limit, plan.cap)
+        if not self.eligible:
+            raise GuardStop("ineligible host boundary")
 
 
 _ORIGIN = Boundary(True, 0, 0)
@@ -241,6 +255,10 @@ def _topology(cards: object, profile: Profile) -> None:
     # The engine publishes decimal strings. Do not coerce boolean, padded or fractional counts.
     expected = len(profile.devices)
     _require((type(cards) is int and cards == expected) or cards == str(expected), "unexpected card count")
+
+
+class BaselineFailure(RuntimeError):
+    """The baseline failed. No comparison can be made against it."""
 
 
 class CandidateFailure(RuntimeError):
@@ -484,8 +502,11 @@ class Progress:
     deferred: tuple[Case, ...] = ()
 
 
-def _advance(previous: Boundary, current: Boundary, plan: Comparison) -> None:
-    current.check(plan)
+def _advance(previous: Boundary, current: Boundary, plan: Comparison, *, diagnostic: bool = False) -> None:
+    if diagnostic:
+        current.check_totals(plan.swap_limit, plan.cap)
+    else:
+        current.check(plan)
     _require(current.elapsed >= previous.elapsed and current.pages >= previous.pages, "guard totals reset")
 
 
@@ -502,14 +523,14 @@ def _record(attempt: Attempt, plan: Comparison, **fields: object) -> bytes:
 
 
 def _outcome(kind: str, reason: str, end: Boundary, attempt: Attempt, plan: Comparison) -> None:
+    if kind == "baseline":
+        raise BaselineFailure(reason)
     if kind == "candidate":
         raise CandidateFailure(reason)
-    if kind == "guard":
-        raise ValueError(f"guard stop: {reason}")
     if kind == "invalid":
         raise ValueError(f"invalid completion: {reason}")
-    _require(kind in ("interrupted", "complete"), "unknown attempt outcome")
-    _advance(attempt.start, end, plan)
+    _require(kind in ("guard", "interrupted", "complete"), "unknown attempt outcome")
+    _advance(attempt.start, end, plan, diagnostic=kind != "complete")
 
 
 def _seal(path: Path, data: bytes, failures: list[str]) -> None:
@@ -532,7 +553,8 @@ def progress(root: Path, plan: Comparison, *, publish: bool = True) -> Progress:
     Finish interrupted receipt publication only for the exact validated evidence pinned by the outcome.
     With `publish=False` read history without changing it; reject unfinished publication.
     A pending attempt needs trusted final accounting and an explicit outcome, even after a crash.
-    CandidateFailure or ValueError stops the run on hard failure, drift or invalid state. I/O errors propagate.
+    BaselineFailure, CandidateFailure or ValueError stops the run on hard failure, drift or invalid state.
+    I/O errors propagate.
     """
     _check_plan(root, plan)
     directories: list[tuple[int, int, Path]] = []
@@ -638,15 +660,15 @@ def finish(
     plan: Comparison,
     attempt: Attempt,
     end: Boundary,
-    kind: Literal["complete", "interrupted", "candidate", "guard"],
+    kind: Literal["complete", "interrupted", "baseline", "candidate", "guard", "invalid"],
     *,
     reason: str = "",
 ) -> None:
     """Close the pending attempt once under exclusive access with trusted cumulative final totals.
 
-    Record a diagnostic reason for early stops. Only a confirmed benign interruption permits retry.
-    Hard stops persist before raising CandidateFailure or ValueError. Complete requires closed evidence;
-    invalid evidence or accounting blocks recovery. I/O errors propagate.
+    Guard trips and interruptions retain their costs but no completed legs. Arm failures persist and raise
+    BaselineFailure or CandidateFailure. Invalid evidence or accounting raises ValueError and blocks recovery.
+    I/O errors propagate.
     """
     path = _directory(root, plan, attempt.block, attempt.number)
     _require(path == attempt.directory and _raw(path / "start.json") == _record(attempt, plan), "foreign attempt")
@@ -678,8 +700,8 @@ def run_block(
     directory, plan rebuilt from verified inputs, preflighted runner with both builds ready, cumulative
     guard sampler and local cost history. The caller owns seed isolation and host eligibility.
 
-    Return checked progress. Admission errors, guard stops and candidate failures raise as in begin
-    and finish. A crash or missing final accounting requires explicit reconciliation. Never retry here.
+    Return checked progress. Admission errors, guard stops and arm failures raise as in begin and finish.
+    A crash or missing final accounting requires explicit reconciliation. Never retry here.
     """
     ordered = groups(plan.cases)
     _require(type(block) is int and 1 <= block <= len(ordered), "invalid block")
@@ -705,14 +727,13 @@ def run_block(
     )
     attempt = begin(root, plan, block, boundary(), history, built=frozenset(("A", "B")))
     end = attempt.start
-    sampled = 0
 
     def guard(run: check.Run) -> None:
-        nonlocal end, sampled
+        nonlocal end
         previous, end = end, boundary()
-        sampled = run.n
         _advance(previous, end, plan)
-        _require(run.mem_low_gib >= plan.floor_gib, "memory below floor")
+        if not run.mem_low_gib >= plan.floor_gib:
+            raise GuardStop("memory below floor")
         _require(0 <= run.swapped_pages <= end.pages - previous.pages, "inconsistent leg swap")
 
     bound = runner.for_attempt(
@@ -726,13 +747,20 @@ def run_block(
     early = bound.check_quick if config == "deployed" and names == check.QUICK else None
     try:
         bound.round(config, names, early, after_leg=guard)
+    except check.BaselineStop as exc:
+        finish(root, plan, attempt, end, "baseline", reason=str(exc))
+        raise
     except check.CandidateStop as exc:
         finish(root, plan, attempt, end, "candidate", reason=str(exc))
         raise
-    except Exception as exc:
-        if sampled != len(bound.runs):
-            end = boundary()
-        finish(root, plan, attempt, end, "guard", reason=str(exc) or type(exc).__name__)
+    except GuardStop as exc:
+        finish(root, plan, attempt, end, "guard", reason=str(exc))
+        raise
+    except (OSError, KeyboardInterrupt) as exc:
+        finish(root, plan, attempt, boundary(), "interrupted", reason=f"{type(exc).__name__}: {exc}")
+        raise
+    except (check.Stop, ValueError) as exc:
+        finish(root, plan, attempt, end, "invalid", reason=str(exc))
         raise
     finish(root, plan, attempt, end, "complete")
     return progress(root, plan)

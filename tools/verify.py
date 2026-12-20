@@ -8,7 +8,6 @@ The plan records intent. Only a separate, guarded admission can freeze a resume 
 import argparse
 import fcntl
 import json
-import math
 import os
 import platform
 import re
@@ -707,7 +706,7 @@ class Reservation:
     swap_limit: int
     boundary: Callable[[], Boundary]
     history: verify_budget.History | None = None
-    reconcile: Callable[[Attempt], tuple[Literal["interrupted", "candidate", "guard"], str]] | None = None
+    reconcile: Callable[[Attempt], tuple[Literal["interrupted", "baseline", "candidate", "guard"], str]] | None = None
     finish: Callable[[Plan], None] | None = None
 
 
@@ -784,7 +783,10 @@ def execute_plan(
             if held.reconcile is None:
                 raise ValueError("unresolved attempt")
             kind, reason = held.reconcile(pending)
-            require(kind in ("interrupted", "candidate", "guard") and bool(reason.strip()), "unknown interruption")
+            require(
+                kind in ("interrupted", "baseline", "candidate", "guard") and bool(reason.strip()),
+                "unknown interruption",
+            )
             verify_resume.finish(root, plan, pending, initial, kind, reason=reason)
             state = verify_resume.progress(root, plan)
         if state.completed and len(state.completed) == len(verify_budget.groups(plan.cases)):
@@ -881,35 +883,28 @@ class HostGuard:
     def boundary(self) -> Boundary:
         elapsed = (time.monotonic_ns() - self.started_ns) / 1e9
         pages = _swap_pages() - self.started_pages
-        eligible = (
-            _available_gib() >= self.floor_gib and elapsed >= 0 and 0 <= pages <= self.swap_limit - self.prior.pages
-        )
-        return Boundary(eligible, self.prior.elapsed + elapsed, self.prior.pages + max(0, pages))
+        require(elapsed >= 0 and pages >= 0, "guard totals reset")
+        eligible = _available_gib() >= self.floor_gib and pages <= self.swap_limit - self.prior.pages
+        return Boundary(eligible, self.prior.elapsed + elapsed, self.prior.pages + pages)
 
 
 @contextmanager
-def _standalone_guard(root: Path, floor_gib: float, swap_limit: int) -> Generator[HostGuard]:
-    # An interrupted leg has no outcome. Save its cost separately, under the reservation lock.
+def _standalone_guard(root: Path, floor_gib: float, swap_limit: int, cap: float | None) -> Generator[HostGuard]:
+    # Include the cost of cleanup and interruptions outside the leg boundaries.
     tracker = HostGuard.start(floor_gib, swap_limit)
     count = len(list(root.glob("reservation-*")))
     if count:
         row = parse(raw(root / f"reservation-{count}" / "end.json"))
         prior = Boundary(**row)
-        require(
-            prior.eligible is True
-            and type(prior.elapsed) in (int, float)
-            and math.isfinite(prior.elapsed)
-            and prior.elapsed >= 0
-            and type(prior.pages) is int
-            and 0 <= prior.pages <= swap_limit,
-            "invalid prior reservation boundary",
-        )
+        prior.check_totals(swap_limit, cap)
+        require(cap is None or prior.elapsed < cap, "reservation time cap exhausted")
         tracker.prior = prior
     else:
         require(not any(root.glob("block-*")), "missing reservation accounting")
     directory = root / f"reservation-{count + 1}"
     directory.mkdir()
     try:
+        tracker.guard()
         yield tracker
     finally:
         publish(directory / "end.json", encode(asdict(tracker.boundary())))
@@ -1034,7 +1029,7 @@ def _standalone_reservation(
     swap_limit: int,
     reconcile_reason: str | None,
 ) -> Generator[Reservation]:
-    with _locked(root / ".lock"), _standalone_guard(root, floor_gib, swap_limit) as tracker:
+    with _locked(root / ".lock"), _standalone_guard(root, floor_gib, swap_limit, offline.inputs["cap"]) as tracker:
         eligible = offline.admit_reserved(tracker.guard)
         target = eligible.target
         transport = "staged" if all(card.host_flag_polling for card in target.cards) else "peer"

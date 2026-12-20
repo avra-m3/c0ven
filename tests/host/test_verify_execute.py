@@ -133,7 +133,8 @@ def _execute(
     *,
     history: verify_budget.History | None,
     fail_leg: int | None = None,
-    candidate_leg: int | None = None,
+    crash: bool = False,
+    failed_response: int | None = None,
     reconcile: Any = None,
     overrides: dict[str, Any] | None = None,
     launches: list[dict[str, Any]] | None = None,
@@ -212,8 +213,10 @@ def _execute(
     def response():
         leg = len(launches)
         if fail_leg is not None and leg == fail_leg:
+            if crash:
+                raise SystemExit
             raise KeyboardInterrupt
-        if candidate_leg is not None and leg == candidate_leg:
+        if failed_response is not None and leg == failed_response:
             return _Reply(503)
         return _Reply()
 
@@ -302,14 +305,15 @@ def test_standalone_resume_counts_both_reservations(tmp_path: Path, monkeypatch:
         with pytest.raises(KeyboardInterrupt):
             _execute(root, offline_id, plan, history=None, standalone=True, fail_leg=1)
         first = parse(raw(root / "block-1-attempt-1/start.json"))["start"]
+        assert parse(raw(root / "block-1-attempt-1/outcome.json"))["kind"] == "interrupted"
         assert first["elapsed"] > 0
         assert first["pages"] == 6
 
         def resume():
-            return _execute(root, offline_id, plan, history=None, standalone=True, reconcile="confirmed stop")
+            return _execute(root, offline_id, plan, history=None, standalone=True)
 
         if more_pages == 5:
-            with pytest.raises(ValueError, match="ineligible host boundary"):
+            with pytest.raises(ValueError, match="cumulative swap limit exceeded"):
                 resume()
             assert not (root / "block-1-attempt-2").exists()
         else:
@@ -405,8 +409,8 @@ def test_abba_order_fresh_servers_and_isolated_seeds(tmp_path: Path, monkeypatch
 def test_failure_after_each_leg_is_restarted_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_leg: int):
     plan, root, offline_id = _plan(tmp_path, monkeypatch)
     launches: list[dict[str, Any]] = []
-    with pytest.raises(KeyboardInterrupt):
-        _execute(root, offline_id, plan, history=_history(plan), launches=launches, fail_leg=fail_leg)
+    with pytest.raises(SystemExit):
+        _execute(root, offline_id, plan, history=_history(plan), launches=launches, fail_leg=fail_leg, crash=True)
     assert len(launches) == fail_leg
     first = root / "block-1-attempt-1"
     assert (first / "start.json").exists()
@@ -434,20 +438,36 @@ def test_failure_after_each_leg_is_restarted_whole(tmp_path: Path, monkeypatch: 
     ]
 
 
-def test_candidate_failure_stops_and_marks_remaining_blocks_not_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize(("leg", "kind"), [(1, "baseline"), (2, "candidate")])
+def test_arm_failure_is_a_terminal_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, leg: int, kind: str):
     plan, root, offline_id = _plan(tmp_path, monkeypatch, "--claim", "prompt")
     assert len(verify_budget.groups(_cases(plan))) == 2
     launches: list[dict[str, Any]] = []
-    with pytest.raises(verify_resume.CandidateFailure, match="run 2"):
-        _execute(root, offline_id, plan, history=_history(plan), launches=launches, candidate_leg=2)
-    assert len(launches) == 2
-    assert parse((root / "block-1-attempt-1" / "outcome.json").read_bytes())["kind"] == "candidate"
-    with pytest.raises(verify_resume.CandidateFailure):
-        _execute(root, offline_id, plan, history=_history(plan))
+    error = verify_resume.BaselineFailure if kind == "baseline" else verify_resume.CandidateFailure
+    with pytest.raises(error, match=f"run {leg}"):
+        _execute(root, offline_id, plan, history=_history(plan), launches=launches, failed_response=leg)
+    assert parse((root / "block-1-attempt-1" / "outcome.json").read_bytes())["kind"] == kind
+    with pytest.raises(error, match=f"run {leg}"):
+        _execute(root, offline_id, plan, history=_history(plan), launches=launches)
+    assert len(launches) == leg
     report = verify_report.write(root)
     blocks = report["coverage"]["blocks"]
-    assert blocks[0]["status"] == "candidate"
+    assert blocks[0]["status"] == kind
+    assert f"run {leg}" in blocks[0]["reason"]
     assert blocks[1]["status"] == "not run"
+
+
+def test_io_error_is_an_interruption(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan, root, offline_id = _plan(tmp_path, monkeypatch)
+    with (
+        patch.object(check.Check, "served", side_effect=OSError("log unavailable")),
+        pytest.raises(OSError, match="log unavailable"),
+    ):
+        _execute(root, offline_id, plan, history=None)
+    outcome = parse(raw(root / "block-1-attempt-1/outcome.json"))
+    assert outcome["kind"] == "interrupted"
+    assert "log unavailable" in outcome["reason"]
+    assert _execute(root, offline_id, plan, history=None, tick_start=3).completed
 
 
 def test_missing_guard_and_changed_identity_stop_before_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -515,6 +535,65 @@ def calibrated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         assert state.completed
         gpu.reset_mock()
         yield (*args, "--history", str(root)), probe, gpu, eligible
+
+
+def test_guard_at_second_leg_restarts_whole_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, probe, _, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args)
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    launches: list[dict[str, Any]] = []
+
+    def run():
+        return _execute(root, offline_id, plan, history=None, standalone=True, launches=launches)
+
+    with (
+        patch.object(verify, "_available_gib", side_effect=lambda: 10 if len(launches) == 2 else 64),
+        patch.object(verify, "_swap_pages", side_effect=lambda: len(launches)),
+        pytest.raises(ValueError, match="ineligible host boundary"),
+    ):
+        run()
+    assert len(launches) == 2
+    first = root / "block-1-attempt-1"
+    events = raw(first / "events.jsonl")
+    assert parse(raw(first / "outcome.json"))["kind"] == "guard"
+    with patch.object(verify, "_swap_pages", side_effect=lambda: len(launches)):
+        result = run()
+    assert [str(row["tree"]) for row in launches] == [plan.inputs[arm] for arm in "ababba"]
+    assert result.last.pages == 6
+    assert result.last.elapsed >= 60
+    assert raw(first / "events.jsonl") == events
+    assert not (first / "receipt.json").exists()
+    assert (root / "block-1-attempt-2/sealed").exists()
+    assert [row["status"] for row in verify_report.write(root)["coverage"]["attempts"]] == ["guard", "complete"]
+
+
+@pytest.mark.parametrize("limit", ["time cap exceeded", "cumulative swap limit exceeded"])
+def test_exhausted_reservation_blocks_new_gpu_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, limit: str
+):
+    args, probe, gpu, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--cap", "50")
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    launches: list[dict[str, Any]] = []
+
+    def slow_second_leg():
+        if len(launches) == 2 and limit == "time cap exceeded":
+            check.time.sleep(35)
+
+    pages_per_leg = 6 if limit == "cumulative swap limit exceeded" else 0
+    with (
+        patch.object(check.Check, "summary", side_effect=slow_second_leg),
+        patch.object(verify, "_swap_pages", side_effect=lambda: len(launches) * pages_per_leg),
+    ):
+        for _ in range(2):
+            with pytest.raises(ValueError, match=limit):
+                _execute(root, offline_id, plan, history=None, standalone=True, launches=launches)
+    assert len(launches) == 2
+    gpu.assert_called_once()
+    assert limit in verify_report.write(root)["coverage"]["blocks"][0]["reason"]
+    assert not (root / "block-1-attempt-2").exists()
 
 
 def test_cap_stops_before_a_block_that_cannot_fit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
