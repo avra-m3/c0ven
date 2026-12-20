@@ -19,7 +19,7 @@ import pytest
 from engine.memory_plan import GIB, MIB
 from engine.models.qwen4exp import setup
 from engine.models.qwen4exp.tensors import from_tsv
-from tools import check, verify, verify_budget, verify_report, verify_resume
+from tools import check, verify, verify_budget, verify_history, verify_report, verify_resume
 from tools.verify_files import digest, encode, parse, raw
 from tools.verify_hardware import Arm, Card, Inventory, Resources
 
@@ -145,6 +145,7 @@ def _execute(
     guard_fail_at: int | None = None,
     tick_start: int = 1,
     standalone: bool = False,
+    cli: list[str] | None = None,
     on_launch: Callable[[Path], None] | None = None,
     response_delay: Callable[[int, int], float] | None = None,
 ) -> verify_resume.Progress:
@@ -252,6 +253,11 @@ def _execute(
         patch.object(check.http.client, "HTTPConnection") as http,
     ):
         http.return_value.getresponse.side_effect = response
+        if cli is not None:
+            verify.main(cli)
+            saved = verify_history.read(root)
+            assert saved is not None
+            return verify_resume.progress(root, saved.comparison, publish=False)
         if standalone:
             return verify.run_standalone(root, plan_id=offline_id, swap_limit=10, reconcile_reason=reconcile)
         return verify.execute_plan(root, offline_id, "first", reserve)
@@ -623,7 +629,7 @@ def test_unpriced_grouping_control_is_unknown_under_cap(
     assert len(state.deferred) == 1
     report, summary = verify_report.build(root)
     assert report["grouping_control"]["status"] == "unknown"
-    assert "unknown cost under hard cap" in summary
+    assert "deferred by the time cap: no estimate available" in summary
     assert not (root / "block-2-attempt-2").exists()
 
 
@@ -794,6 +800,73 @@ def test_reconcile_sigkill_mid_block(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert (root / "block-1-attempt-2/sealed").exists()
 
 
+def test_runtime_deferral_and_larger_resume_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, capsys: pytest.CaptureFixture[str]
+):
+    args, probe, gpu, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--claim", "prompt", "--cap", "100")
+    assert all(block.deferred is None for block in plan.budget.blocks)
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    launches: list[dict[str, Any]] = []
+
+    def cli(*args: str):
+        return _execute(root, offline_id, plan, history=None, standalone=True, launches=launches, cli=list(args))
+
+    def slow():
+        if len(launches) == 2:
+            check.time.sleep(30)
+
+    capsys.readouterr()
+    with patch.object(check.Check, "summary", side_effect=slow), pytest.raises(SystemExit) as stopped:
+        cli("run", "--plan", str(root))
+    assert stopped.value.code == 3
+    notice = capsys.readouterr().err.splitlines()
+    assert len(notice) == 1
+    assert "deferred by the time cap" in notice[0]
+    assert "long" in notice[0]
+    assert len(launches) == 4
+    report, summary = verify_report.build(root)
+    assert parse(raw(root / "report.json")) == report
+    assert (root / "summary.md").read_text() == summary
+    block = report["coverage"]["blocks"][1]
+    assert block["status"] == "deferred"
+    assert block["reason"] == "deferred by the time cap"
+    assert block["estimate_s"] == plan.budget.blocks[1].seconds
+    assert 70 < block["used_s"] < 71
+    assert block["remaining_s"] == 100 - block["used_s"]
+    assert report["coverage"]["uncovered"] == ["long"]
+    assert "deferred by the time cap" in summary
+    assert "40.00 s estimated" in summary
+    assert "70.00 s used" in summary
+    assert "30.00 s remaining" in summary
+    assert "Uncovered (1): long" in summary
+    frozen = {
+        name: raw(root / name) for name in ("offline.json", "plan.json", "policy.json", "block-1-attempt-1/sealed")
+    }
+    with pytest.raises(SystemExit) as lower:
+        cli("resume", str(root), "--cap", "80")
+    assert lower.value.code == 2
+    gpu.assert_called_once()
+    state = cli("resume", str(root), "--cap", "150")
+    assert len(state.completed) == 2
+    assert state.last.elapsed > 110
+    assert len(launches) == 8
+    assert all(raw(root / name) == data for name, data in frozen.items())
+    assert (root / "block-2-attempt-2/sealed").exists()
+    final = verify_report.write(root)
+    assert final["coverage"]["uncovered"] == []
+    assert final["coverage"]["blocks"][1]["status"] == "complete"
+    assert final["plan"]["cap"] == 150
+    assert final["plan"]["original_cap"] == 100
+    assert cli("resume", str(root)).completed == state.completed
+    assert len(launches) == 8
+    increase = root / "budget-2.json"
+    increase.write_bytes(encode(parse(raw(increase)) | {"cap": 200}))
+    with pytest.raises(ValueError, match="changed budget decision"):
+        verify_report.build(root)
+
+
 def test_cap_stops_before_a_block_that_cannot_fit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
     args, probe, gpu, eligible = calibrated
     plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--claim", "prompt", "--cap", "60")
@@ -819,7 +892,7 @@ def test_cap_stops_before_a_block_that_cannot_fit(tmp_path: Path, monkeypatch: p
     assert not (root / "block-2-attempt-1").exists()
     report = verify_report.write(root)
     assert report["coverage"]["blocks"][0]["status"] == "complete"
-    assert report["coverage"]["blocks"][1]["status"] == "not run"
+    assert report["coverage"]["blocks"][1]["status"] == "deferred"
 
 
 def test_unknown_cost_under_cap_refuses_plan(
