@@ -12,15 +12,10 @@ __kernel void sum_pair_bf16(__global const float *first, __global const float *s
   out[i] = f32_to_bf16(first[i] + second[i]);
 }
 
-__kernel void sum_pair_bf16_in(__global const ushort *first, __global const ushort *second, __global ushort *out) {
+__kernel void sum_pair_bf16_v4(__global const float *first, __global const float *second, __global ushort *out) {
   uint i4 = get_global_id(0);
-  ushort4 a = vload4(i4, first);
-  ushort4 b = vload4(i4, second);
-  vstore4((ushort4)(f32_to_bf16(bf16_to_f32(a.s0) + bf16_to_f32(b.s0)),
-                    f32_to_bf16(bf16_to_f32(a.s1) + bf16_to_f32(b.s1)),
-                    f32_to_bf16(bf16_to_f32(a.s2) + bf16_to_f32(b.s2)),
-                    f32_to_bf16(bf16_to_f32(a.s3) + bf16_to_f32(b.s3))),
-          i4, out);
+  float4 s = vload4(i4, first) + vload4(i4, second);
+  vstore4((ushort4)(f32_to_bf16(s.s0), f32_to_bf16(s.s1), f32_to_bf16(s.s2), f32_to_bf16(s.s3)), i4, out);
 }
 
 // BF16 static hyper-connections. Grids cover [streams * width, tokens] for the gather,
@@ -61,7 +56,7 @@ REQD_SG __kernel void hc_read_norm_bf16(__global const ushort *R, uint width, ui
       ushort4 xb = (ushort4)(f32_to_bf16(sum.s0), f32_to_bf16(sum.s1), f32_to_bf16(sum.s2), f32_to_bf16(sum.s3));
       float4 xr = (float4)(bf16_to_f32(xb.s0), bf16_to_f32(xb.s1), bf16_to_f32(xb.s2), bf16_to_f32(xb.s3));
       vals[k] = xr;
-      vstore4(xb, i4, read + base);
+      if (read) vstore4(xb, i4, read + base);
       ss += xr.s0 * xr.s0 + xr.s1 * xr.s1 + xr.s2 * xr.s2 + xr.s3 * xr.s3;
     }
     float rs = hc_rms(ss, width, eps, red);

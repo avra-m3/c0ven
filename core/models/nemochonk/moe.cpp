@@ -251,7 +251,7 @@ struct Moe::Impl {
     auto &l = c ? *second : first;
     const auto prefix = layer_prefix(layer);
     const Router::Batch bch{n, counts, l.scratch.down, ntok};
-    l.router.hc.read(list, n, pre, prefix + "shortcut_moe_reader", prefix + "shortcut_moe_pre_norm", l.read, l.norm);
+    l.router.hc.read(list, n, pre, prefix + "shortcut_moe_reader", prefix + "shortcut_moe_pre_norm", nullptr, l.norm);
     l.router.gate(list, layer, bch, l.norm, l.gate);
     if (!c) list.copy(ids, l.gate.ids, n * K * sizeof(int32_t));
     l.router.project_input(list, layer, bch, l.norm, l.down);
@@ -339,15 +339,14 @@ struct Moe::Impl {
       list.timestamp(l.ts);
       list.barrier();
       l.gpu.record(list, cache[c], n, prefetched.hits, l.down, l.products, false, 0);
-      hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", l.read, l.norm);
+      hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", nullptr, l.norm);
       auto *out_pkt = l.remote + size_t(n) * (D + E);
       const bool shared_y2 =
           n > 8 && l.ffn.bf16_hidden && l.scratch.tile > 8 && l.scratch.ntok &&
           (n % l.scratch.tile == 0 || n % l.scratch.tile > 8);
       if (shared_y2) {
-        auto *loc_sh = reinterpret_cast<uint16_t *>(out_pkt + size_t(n) * D);
-        auto *peer_sh = reinterpret_cast<uint16_t *>(lane(1 - c).remote + size_t(n) * D);
-        l.ffn.record_partial_bf16(list, layer + 1, true, n, counts, l.norm, l.scratch, loc_sh, peer_sh);
+        l.ffn.record_partial_y2(list, layer + 1, true, n, counts, l.norm, l.scratch,
+                                out_pkt + size_t(n) * D, lane(1 - c).remote + size_t(n) * D);
       } else {
         l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D);
       }
@@ -364,15 +363,12 @@ struct Moe::Impl {
       pair->exchange(c, 0, lane(1 - c).remote, out_pkt,
                      size_t(n) * (shared_y2 ? D : (D + E)) * sizeof(float));
       auto *p0 = c ? l.remote : out_pkt, *p1 = c ? out_pkt : l.remote;
-      list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"), {p0, p1, io[c].sum}, n * D / 64, 1, 1, 64);
-      if (shared_y2) {
-        auto *s0 = reinterpret_cast<const uint16_t *>(p0 + size_t(n) * D);
-        auto *s1 = reinterpret_cast<const uint16_t *>(p1 + size_t(n) * D);
-        list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16_in"), {s0, s1, l.shared}, n * E / 256, 1, 1, 64);
-      } else {
-        list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"),
-                    {p0 + size_t(n) * D, p1 + size_t(n) * D, l.shared}, n * E / 64, 1, 1, 64);
-      }
+      if (((n * D) & 255u) == 0)
+        list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16_v4"), {p0, p1, io[c].sum}, n * D / 256, 1, 1, 64);
+      else
+        list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"), {p0, p1, io[c].sum}, n * D / 64, 1, 1, 64);
+      list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16_v4"),
+                  {p0 + size_t(n) * D, p1 + size_t(n) * D, l.shared}, n * E / 256, 1, 1, 64);
       l.router.finish(list, layer, {n, counts, l.scratch.down, ntok}, io[c].sum, l.latent, l.up);
       list.launch(hc.lib.get(c, "router_bf16", "route_add"), {l.shared, l.up, io[c].output},
                   n * E / 128, 1, 1, 128);

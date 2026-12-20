@@ -31,9 +31,9 @@ struct FFN {
   void record_partial(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
                       const uint16_t *input, Scratch scratch, float *partial) const;
 
-  // Split intermediate width for prompt (rows > 8): write BF16 local partial and direct peer Y2.
-  void record_partial_bf16(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
-                           const uint16_t *input, Scratch scratch, uint16_t *local_bf16, uint16_t *peer_bf16) const;
+  // Split intermediate width for prompt (rows > 8): write FP32 local partial and direct peer FP32 Y2.
+  void record_partial_y2(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
+                         const uint16_t *input, Scratch scratch, float *partial, float *peer_partial) const;
 
   // One activated tile, n = *count in [1,8]. W2 is BF16 [E,width]; output is BF16 [n,E].
   void record_w2(ze::List &list, const uint8_t *w2, uint32_t width, uint32_t n, const uint32_t *count,

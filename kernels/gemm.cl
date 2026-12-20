@@ -78,7 +78,7 @@ REQD_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ldw, _
   // stores bound a short K's product.
   const uint esize = yhalf ? 2 : 4;
   const bool block2d = ((ldy * esize) % 64) == 0 && (((ulong)Y) % 64) == 0;
-  const bool write_y2 = Y2 && yhalf && t0 < y2_r1 && t0 + 8 * TM > y2_r0;
+  const bool write_y2 = Y2 && t0 < y2_r1 && t0 + 8 * TM > y2_r0;
   __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++) {
     ushort h[TN][8];
     float r[TN][8];
@@ -120,12 +120,18 @@ REQD_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ldw, _
         const uint t = t0 + 8 * i + m;
         if (t >= T) break;
         if (t < y2_r0 || t >= y2_r1) continue;
+        if (yhalf) {
 #if TN == 2
-        intel_sub_group_block_write_us2(Y2 + (ulong)t * ldy + n0, (ushort2)(h[0][m], h[1][m]));
+          intel_sub_group_block_write_us2(Y2 + (ulong)t * ldy + n0, (ushort2)(h[0][m], h[1][m]));
 #else
-        __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
-          intel_sub_group_block_write_us(Y2 + (ulong)t * ldy + n0 + 16 * j, h[j][m]);
+          __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
+            intel_sub_group_block_write_us(Y2 + (ulong)t * ldy + n0 + 16 * j, h[j][m]);
 #endif
+        } else {
+          __global float *yf2 = (__global float *)Y2 + (ulong)t * ldy + n0;
+          __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
+            sg_write_f32(yf2 + 16 * j, r[j][m]);
+        }
       }
   }
 }

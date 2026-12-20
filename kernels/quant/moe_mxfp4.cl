@@ -38,13 +38,15 @@ kernel void moe_decode_join(global const uchar *mask, uint ranks, global const u
 }
 
 // Gather in product order. Assignment numbers keep their original row and rank across tiles.
-// Groups (width / 128, assignments), 128. Decode needs float input for quantize_a8.
+// Groups (width / 256, assignments), 64 (ushort4 vectorized). Decode needs float input for quantize_a8.
 kernel void moe_gather_bf16(global const ushort *x, global const uint *asg, uint ranks, uint width,
                             uint decode, global void *dst) {
-  uint a = get_group_id(1), i = get_global_id(0);
-  float v = bf16_to_f32(x[(ulong)(asg[a] / ranks) * width + i]);
-  if (decode) ((global float *)dst)[a * width + i] = v;
-  else ((global half *)dst)[a * width + i] = convert_half_rte(v);
+  uint a = get_group_id(1), i4 = get_global_id(0);
+  uint src_row = asg[a] / ranks;
+  ushort4 xv = vload4(i4, x + (ulong)src_row * width);
+  float4 v = (float4)(bf16_to_f32(xv.s0), bf16_to_f32(xv.s1), bf16_to_f32(xv.s2), bf16_to_f32(xv.s3));
+  if (decode) vstore4(v, i4, (global float *)dst + (ulong)a * width);
+  else vstore4(convert_half4_rte(v), i4, (global half *)dst + (ulong)a * width);
 }
 
 // Only resident assignments have a source row. Leave the other ranks for the miss path.

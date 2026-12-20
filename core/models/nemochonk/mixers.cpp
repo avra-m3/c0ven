@@ -523,8 +523,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         }
         auto sc = s->scratch();
         if (pair && prompt && rows > 8) {
-          sc.out_bf16 = reinterpret_cast<uint16_t *>(local->local);
-          sc.peer_bf16 = reinterpret_cast<uint16_t *>(peer->remote[sum % 2]);
+          sc.peer_out = peer->remote[sum % 2];
           used_y2 = true;
         }
         card.gdp.record(list, schedule_index, rows, plan->counts, pp, input,
@@ -542,11 +541,17 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         MQA::Selection selected{s->cells, s->count};
         if (pair) index.candidates = local->local;
         // Populate keys even for dense tiles if a later query can exceed the budget.
-        if (pair || context > MQA::budget)
+        if (prompt && !sparse && !raw && !multi) {
+          if (pair || context > MQA::budget)
+            card.mqa.store_index(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
+                                 index, s->projection, nullptr, &plan->prompt.n);
+          card.mqa.causal(list, pos + r, rows, selected);
+        } else if (pair || context > MQA::budget) {
           card.mqa.select(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
                           selected, index, s->projection, multi, prompt ? &plan->prompt.n : nullptr);
-        else
+        } else {
           card.mqa.causal(list, pos + r, rows, selected);
+        }
         if (raw) {
           // Merge reuses the score matrix. Read the compact columns with this tile's pitch first.
           const auto pairs = length / (2 * KV_PAGE_CELLS);
@@ -572,8 +577,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         if (pair) {
           scratch.out = local->local;
           if (prompt && rows > 8 && !card.mqa.fp32_prompt) {
-            scratch.out_bf16 = reinterpret_cast<uint16_t *>(local->local);
-            scratch.peer_bf16 = reinterpret_cast<uint16_t *>(peer->remote[sum % 2]);
+            scratch.peer_out = peer->remote[sum % 2];
             used_y2 = true;
           }
         }
@@ -583,9 +587,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
       }
       if (pair) {
         if (used_y2) {
-          commands->reduce_bf16_y2(c, sum, reinterpret_cast<const uint16_t *>(local->local),
-                                   reinterpret_cast<const uint16_t *>(local->remote[sum % 2]),
-                                   output[c] + offset, rows * GDP::E);
+          commands->reduce_y2(c, sum, partial, local->remote[sum % 2], output[c] + offset, rows * GDP::E);
         } else {
           commands->reduce(c, sum, partial, local->remote[sum % 2], peer->remote[sum % 2], output[c] + offset, rows * GDP::E);
         }

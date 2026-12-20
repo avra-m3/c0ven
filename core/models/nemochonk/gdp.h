@@ -30,8 +30,8 @@ struct GDP {
     uint16_t *wy_u16 = nullptr, *wy_w16 = nullptr, *wy_u = nullptr, *wy_raw16 = nullptr, *wy_kt16 = nullptr;
     float *wy_gb = nullptr, *wy_gam = nullptr;
     uint32_t wy_max_chunks = 0;
-    // Optional BF16 direct peer-write targets for two-card prompt Wo (gemm_bf16 Y2).
-    uint16_t *out_bf16 = nullptr, *peer_bf16 = nullptr;
+    // Optional FP32 direct peer-write target for two-card prompt Wo (gemm_bf16 Y2).
+    float *peer_out = nullptr;
   };
 
   // Input, gated and output have capacity rounded up to eight rows. counts holds the number

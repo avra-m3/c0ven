@@ -87,7 +87,7 @@ void Experts::record_decode(ze::List &list, const uint8_t *cache, uint32_t rows,
               {ids, slots, Router::experts, n, mask, request, num, asg, groups, width_limit}, 1, 1, 1, 128);
   if (!cache) return;
   list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_gather_bf16"),
-              {input, asg, ranks, width, 1u, fp}, width / 128, n, 1, 128);
+              {input, asg, ranks, width, 1u, fp}, width / 256, n, 1, 64);
   s.decode_product(list, cache, groups, num, n, n, width_limit, s.local_hidden, width, 0, fp, true);
   list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate"), {fp, fp, 0u},
               n * s.local_hidden / 128, 1, 1, 128);
@@ -149,7 +149,7 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
     auto *batch = asg + n;
     void *src = decode ? static_cast<void *>(fp) : packed;
     list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_gather_bf16"),
-                {input, asg, ranks, width, uint32_t(decode), src}, width / 128, n, 1, 128);
+                {input, asg, ranks, width, uint32_t(decode), src}, width / 256, n, 1, 64);
 
     if (!decode && (s.local_hidden % 128 == 0) && (width % 128 == 0)) {
       // Prompt fused path: W1 + softcapped_relu2 -> FP16 into fp (reused as half buffer),
