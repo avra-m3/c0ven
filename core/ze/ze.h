@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <initializer_list>
 #include <map>
 #include <string>
@@ -276,7 +277,7 @@ class List {
 };
 
 // One event per sender in card order. Signal on the producer launch for a direct
-// write or on the copy for a staged write. Only two-card rounds need a peer wait.
+// write or on the copy for a staged write.
 struct Exchange {
   List &list;
   const EventPool *events;  // null for a local producer
@@ -284,8 +285,13 @@ struct Exchange {
 
   ze_event_handle_t signal() const { return events ? (*events)[base + list.card()] : nullptr; }
   void send(void *dst, const void *src, size_t bytes) const { list.copy(dst, src, bytes, signal()); }
+  void wait_from(uint32_t peer) const {
+    if (events) list.wait({(*events)[base + peer]});
+  }
+  // Two-card convenience wrapper.
   void wait_peer() const {
-    if (events) list.wait({(*events)[base + (1 - list.card())]});
+    if (list.card() >= 2) throw std::invalid_argument("Exchange::wait_peer requires a two-card exchange");
+    wait_from(1 - list.card());
   }
 };
 
