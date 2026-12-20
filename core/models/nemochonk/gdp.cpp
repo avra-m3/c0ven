@@ -83,7 +83,12 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   }
   auto *norm = weight("o_norm.weight") + card * v * sizeof(uint16_t);
   list.launch(kernel("gdn_gated_bf16"), {s.raw, s.z, norm, s.gated}, h, rows, 1, value);
-  mv("wo.weight", E, v, s.gated, s.out, E, h == heads ? output : nullptr);
+  if (h != heads && prompt && rows > 8 && s.out_bf16 && s.peer_bf16) {
+    project_bf16(list, lib, card, weight("wo.weight"), E, v, rows, counts, ntok, s.gated,
+                 nullptr, E, s.out_bf16, s.out, 0u, s.peer_bf16);
+  } else {
+    mv("wo.weight", E, v, s.gated, s.out, E, h == heads ? output : nullptr);
+  }
 }
 
 }  // namespace engine::nemochonk

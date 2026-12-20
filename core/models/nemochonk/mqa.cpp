@@ -139,6 +139,10 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
       list.launch(lib.get(card, "common_r8", "to_bf16_rows"),
                   {s.projection, E, E, counts + r / 8, output + r * E}, E / 64, n, 1, 64);
     }
+  } else if (dual && prompt && rows > 8 && s.out_bf16 && s.peer_bf16) {
+    auto *wo = (card ? weights.trunk1 : weights.trunk).at(prefix + "wo.weight");
+    project_bf16(list, lib, card, wo, E, q, rows, counts, ntok, s.context,
+                 nullptr, E, s.out_bf16, s.out, 0u, s.peer_bf16);
   } else {
     project(list, *this, prefix + "wo.weight", rows, counts, ntok, E, q, s.context, dual ? nullptr : output,
             dual ? s.out : s.projection);

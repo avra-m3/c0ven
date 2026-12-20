@@ -323,8 +323,17 @@ class Nano final : public Model, public NativeDraft {
           if (tag != '-') return;
           FFN dense{lib, weights, h.card};
           if (!pair) return dense.record(q, i, false, n, d.counts, d.norm, d.scratch, d.block);
-          dense.record_partial(q, i, false, n, d.counts, d.norm, d.scratch, d.partial);
-          pair->reduce(h.card, chain ? round : 0, d.partial, d.remote, lanes[1 - h.card].remote, d.block, n * E);
+          if (prompt && n > 8 && dense.bf16_hidden && d.scratch.tile > 8 && d.scratch.ntok &&
+              (n % d.scratch.tile == 0 || n % d.scratch.tile > 8)) {
+            auto *loc = reinterpret_cast<uint16_t *>(d.partial);
+            auto *rem = reinterpret_cast<uint16_t *>(d.remote);
+            auto *peer_rem = reinterpret_cast<uint16_t *>(lanes[1 - h.card].remote);
+            dense.record_partial_bf16(q, i, false, n, d.counts, d.norm, d.scratch, loc, peer_rem);
+            pair->reduce_bf16_y2(h.card, chain ? round : 0, loc, rem, d.block, n * E);
+          } else {
+            dense.record_partial(q, i, false, n, d.counts, d.norm, d.scratch, d.partial);
+            pair->reduce(h.card, chain ? round : 0, d.partial, d.remote, lanes[1 - h.card].remote, d.block, n * E);
+          }
         });
         if (chain && tag == '-') ++round;
         if (tag != '-') {

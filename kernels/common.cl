@@ -12,6 +12,17 @@ __kernel void sum_pair_bf16(__global const float *first, __global const float *s
   out[i] = f32_to_bf16(first[i] + second[i]);
 }
 
+__kernel void sum_pair_bf16_in(__global const ushort *first, __global const ushort *second, __global ushort *out) {
+  uint i4 = get_global_id(0);
+  ushort4 a = vload4(i4, first);
+  ushort4 b = vload4(i4, second);
+  vstore4((ushort4)(f32_to_bf16(bf16_to_f32(a.s0) + bf16_to_f32(b.s0)),
+                    f32_to_bf16(bf16_to_f32(a.s1) + bf16_to_f32(b.s1)),
+                    f32_to_bf16(bf16_to_f32(a.s2) + bf16_to_f32(b.s2)),
+                    f32_to_bf16(bf16_to_f32(a.s3) + bf16_to_f32(b.s3))),
+          i4, out);
+}
+
 // BF16 static hyper-connections. Grids cover [streams * width, tokens] for the gather,
 // one group per token for the read and RMSNorm, and [width, tokens] for the write.
 __kernel void hc_embed_pair(__global const ushort *first, __global const ushort *second, uint width, uint streams,

@@ -510,6 +510,8 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
       auto *local = card.buffers();
       auto *peer = pair ? cards[1 - c]->buffers() : nullptr;
       float *partial;
+      const auto sum = round + sparse;
+      bool used_y2 = false;
       if (!layer.index) {
         auto *s = static_cast<GdpTile<count> *>(card.workspace.ptr);
         auto *cache = card.state<count>(batch ? 0 : slot) + layer.gdp;
@@ -519,8 +521,14 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
           target.window_history = row->history;
           target.window_state = row->state;
         }
+        auto sc = s->scratch();
+        if (pair && prompt && rows > 8) {
+          sc.out_bf16 = reinterpret_cast<uint16_t *>(local->local);
+          sc.peer_bf16 = reinterpret_cast<uint16_t *>(peer->remote[sum % 2]);
+          used_y2 = true;
+        }
         card.gdp.record(list, schedule_index, rows, plan->counts, pp, input,
-                        target, s->scratch(), dest);
+                        target, sc, dest);
         partial = s->channels;
         if (diagnostics) {
           list.copy(diagnostics->projected + size_t(r) * GDP::C, s->projected, rows * GDP::C * sizeof(uint16_t));
@@ -560,15 +568,27 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
                     rows * MQA::budget * sizeof(uint32_t));
         }
         auto scratch = s->scratch();
-        // The local candidate buffer dies at merge, before Wo writes its FP32 partial.
-        if (pair) scratch.out = local->local;
+        // The local candidate buffer dies at merge, before Wo writes its partial.
+        if (pair) {
+          scratch.out = local->local;
+          if (prompt && rows > 8 && !card.mqa.fp32_prompt) {
+            scratch.out_bf16 = reinterpret_cast<uint16_t *>(local->local);
+            scratch.peer_bf16 = reinterpret_cast<uint16_t *>(peer->remote[sum % 2]);
+            used_y2 = true;
+          }
+        }
         card.mqa.record(list, schedule_index, rows, plan->counts, pp, prompt ? nullptr : decode, input,
                         kv, selected, scratch, dest);
         partial = scratch.out;
       }
       if (pair) {
-        const auto sum = round + sparse;
-        commands->reduce(c, sum, partial, local->remote[sum % 2], peer->remote[sum % 2], output[c] + offset, rows * GDP::E);
+        if (used_y2) {
+          commands->reduce_bf16_y2(c, sum, reinterpret_cast<const uint16_t *>(local->local),
+                                   reinterpret_cast<const uint16_t *>(local->remote[sum % 2]),
+                                   output[c] + offset, rows * GDP::E);
+        } else {
+          commands->reduce(c, sum, partial, local->remote[sum % 2], peer->remote[sum % 2], output[c] + offset, rows * GDP::E);
+        }
       }
     }
     round += 1 + sparse;

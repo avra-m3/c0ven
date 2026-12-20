@@ -341,7 +341,16 @@ struct Moe::Impl {
       l.gpu.record(list, cache[c], n, prefetched.hits, l.down, l.products, false, 0);
       hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", l.read, l.norm);
       auto *out_pkt = l.remote + size_t(n) * (D + E);
-      l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D);
+      const bool shared_y2 =
+          n > 8 && l.ffn.bf16_hidden && l.scratch.tile > 8 && l.scratch.ntok &&
+          (n % l.scratch.tile == 0 || n % l.scratch.tile > 8);
+      if (shared_y2) {
+        auto *loc_sh = reinterpret_cast<uint16_t *>(out_pkt + size_t(n) * D);
+        auto *peer_sh = reinterpret_cast<uint16_t *>(lane(1 - c).remote + size_t(n) * D);
+        l.ffn.record_partial_bf16(list, layer + 1, true, n, counts, l.norm, l.scratch, loc_sh, peer_sh);
+      } else {
+        l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D);
+      }
       if (!prefetched.staged.empty()) {
         auto &st = l.staging(full_stage_slots);
         list.wait({st.events[0]});
@@ -352,11 +361,18 @@ struct Moe::Impl {
       list.timestamp(l.ts + 1);
       list.launch(hc.lib.get(c, "router_bf16", "route_sum_local"),
                   {l.products, l.gate.weights, out_pkt}, n * D / 128, 1, 1, 128);
-      pair->exchange(c, 0, lane(1 - c).remote, out_pkt, size_t(n) * (D + E) * sizeof(float));
+      pair->exchange(c, 0, lane(1 - c).remote, out_pkt,
+                     size_t(n) * (shared_y2 ? D : (D + E)) * sizeof(float));
       auto *p0 = c ? l.remote : out_pkt, *p1 = c ? out_pkt : l.remote;
       list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"), {p0, p1, io[c].sum}, n * D / 64, 1, 1, 64);
-      list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"),
-                  {p0 + size_t(n) * D, p1 + size_t(n) * D, l.shared}, n * E / 64, 1, 1, 64);
+      if (shared_y2) {
+        auto *s0 = reinterpret_cast<const uint16_t *>(p0 + size_t(n) * D);
+        auto *s1 = reinterpret_cast<const uint16_t *>(p1 + size_t(n) * D);
+        list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16_in"), {s0, s1, l.shared}, n * E / 256, 1, 1, 64);
+      } else {
+        list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"),
+                    {p0 + size_t(n) * D, p1 + size_t(n) * D, l.shared}, n * E / 64, 1, 1, 64);
+      }
       l.router.finish(list, layer, {n, counts, l.scratch.down, ntok}, io[c].sum, l.latent, l.up);
       list.launch(hc.lib.get(c, "router_bf16", "route_add"), {l.shared, l.up, io[c].output},
                   n * E / 128, 1, 1, 128);

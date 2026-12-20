@@ -24,6 +24,24 @@ void FFN::record_partial(ze::List &list, uint32_t index, bool is_shared, uint32_
   tiles(list, index, is_shared, rows, counts, input, s, nullptr, partial);
 }
 
+void FFN::record_partial_bf16(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
+                              const uint16_t *input, Scratch s, uint16_t *local_bf16, uint16_t *peer_bf16) const {
+  if (!index || !rows || !local_bf16 || !peer_bf16 || rows <= 8 || !bf16_hidden || s.tile <= 8 || !s.ntok)
+    throw std::invalid_argument("invalid Nano FFN BF16 partial run");
+  const auto prefix = layer_prefix(index - is_shared) + (is_shared ? "shared_experts." : "ffn.ffn.");
+  const auto width = (is_shared ? shared : dense) / 2;
+  const auto &trunk = card ? weights.trunk1 : weights.trunk;
+  auto *w1 = trunk.at(prefix + "w1.weight"), *w2 = trunk.at(prefix + "w2.weight");
+  for (uint32_t r = 0; r < rows; r += s.tile) {
+    const auto n = std::min(s.tile, rows - r);
+    const auto *tile_ntok = s.ntok + r / s.tile;
+    project_bf16(list, lib, card, w1, width, E, n, counts + r / 8, tile_ntok, input + size_t(r) * E,
+                 nullptr, width, s.hidden_bf16, s.hidden, 3u);
+    project_bf16(list, lib, card, w2, E, width, n, counts + r / 8, tile_ntok, s.hidden_bf16,
+                 nullptr, E, local_bf16 + size_t(r) * E, s.down, 0u, peer_bf16 + size_t(r) * E);
+  }
+}
+
 void FFN::tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
                 const uint16_t *input, Scratch s, uint16_t *output, float *partial) const {
   if (!index || !rows) throw std::invalid_argument("invalid Nano FFN run");

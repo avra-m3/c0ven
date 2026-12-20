@@ -119,6 +119,14 @@ class Pair {
     list(c).launch(lib_.get(c, "common_r8", "sum_pair_bf16"), {c ? remote : local, c ? local : remote, out},
                    elements / 64, 1, 1, 64);
   }
+  void reduce_bf16_y2(uint32_t c, uint32_t round, const uint16_t *local, const uint16_t *remote, uint16_t *out,
+                      uint32_t elements) {
+    ze::Exchange transfer{list(c), &events_, round * 2};
+    list(c).signal(transfer.signal());
+    transfer.wait_peer();
+    list(c).launch(lib_.get(c, "common_r8", "sum_pair_bf16_in"),
+                   {c ? remote : local, c ? local : remote, out}, elements / 256, 1, 1, 64);
+  }
 };
 
 }  // namespace engine::nemochonk
