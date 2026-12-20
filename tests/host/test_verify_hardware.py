@@ -252,8 +252,9 @@ def test_candidate_shortfall_requires_stable_resources():
     candidate = MagicMock()
     candidate.draft_dir.return_value = None
 
-    def larger(model: Path, options: PlanOptions, *, draft: Path | None):
+    def larger(model: Path, options: PlanOptions, *, deterministic: bool, draft: Path | None):
         assert model == MODEL
+        assert not deterministic
         assert draft is None
         sizes = model_memory(TABLE, options.cards, {}, card_vram=options.card_vram)
         return None, plan(replace(sizes, card_weights=(17 * GIB, GIB)), options)
@@ -306,12 +307,28 @@ def test_extended_admission_checks_every_configuration_and_policy(tmp_path: Path
     root = tmp_path / "run"
     with patch("tools.verify._commit", return_value="a" * 40):
         verify.main(
-            ["plan", "--a", ".", "--runner", ".", "--model", str(model), "--out", str(root), "--suite", "extended"]
+            [
+                "plan",
+                "--a",
+                ".",
+                "--model",
+                str(model),
+                "--out",
+                str(root),
+                "--suite",
+                "extended",
+                "--engine-arg=--card-memory=32",
+            ]
         )
         quick = verify.load(root / "offline.json", digest((root / "offline.json").read_bytes()))
     arm = replace(_arm(quick), commit="a" * 40, shards=(digest(b"synthetic"),))
-    with patch.object(setup, "table_of", return_value=TABLE), patch.object(setup, "draft_dir", return_value=None):
+    with (
+        patch.object(setup, "table_of", return_value=TABLE),
+        patch.object(setup, "draft_dir", return_value=None),
+        patch.object(setup, "open_config", wraps=setup.open_config) as opened,
+    ):
         result = quick.admit(HOST, arm, arm)
+    assert all(call.kwargs["deterministic"] == (call.args[1].checkpoints == 0) for call in opened.call_args_list)
     fits = {config: (left, right) for config, left, right in result.fits}
     assert set(fits) == {"deployed", "same-tokens", "one-slot", "one-card"}
     deployed, same, long, card = (fits[name][0] for name in ("deployed", "same-tokens", "one-slot", "one-card"))
@@ -321,8 +338,9 @@ def test_extended_admission_checks_every_configuration_and_policy(tmp_path: Path
 
     assert shape(deployed) == (2, 4, 524288, 8)
     assert shape(same) == (2, 4, 524288, 0)
-    assert shape(long) == (2, 1, 262144, 8)
-    assert shape(card) == (1, 1, 262144, 8)
+    assert deployed.options.card_vram == (FIRST.memory, 32 * GIB)
+    assert shape(long) == (2, 1, 0, 8)
+    assert shape(card) == (1, 1, 0, 8)
     assert card.options.card_vram == (FIRST.memory,)
     assert result.a == deployed
     assert result.b == deployed

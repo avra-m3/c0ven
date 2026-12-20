@@ -150,9 +150,17 @@ def resources(free: tuple[int, ...], floor: int, root: Path = Path("/")) -> Reso
 class _Setup:
     checkout: _Checkout
     profile: str
+    flags: list[str]
 
-    def _read(self, model: Path, options: PlanOptions | None) -> check.Rec:
-        data = self.checkout.call(dict(model=str(model), options=asdict(options) if options else None))
+    def _read(self, model: Path, options: PlanOptions | None, deterministic: bool = False) -> check.Rec:
+        data = self.checkout.call(
+            dict(
+                model=str(model),
+                options=asdict(options) if options else None,
+                deterministic=deterministic,
+                flags=self.flags,
+            )
+        )
         require(data["profile"] == self.profile, "model profile changed")
         return data
 
@@ -160,8 +168,10 @@ class _Setup:
         draft = self._read(model, None)["draft"]
         return Path(draft) if draft is not None else None
 
-    def open_config(self, model: Path, options: PlanOptions, *, draft: Path | None) -> tuple[None, MemoryPlan]:
-        data = self._read(model, options)
+    def open_config(
+        self, model: Path, options: PlanOptions, *, deterministic: bool, draft: Path | None
+    ) -> tuple[None, MemoryPlan]:
+        data = self._read(model, options, deterministic)
         require(data["draft"] == (str(draft) if draft is not None else None), "drafter changed")
         if "error" in data:
             raise PlanError(data["error"])
@@ -227,7 +237,7 @@ def observe(plan: Plan, guard: Guard, commit: Callable[[Path], str]) -> Eligibil
         require(cards == target.cards, "effective device identity or order changed")
         require(all(type(n) is int and 0 <= n <= c.memory for n, c in zip(free, cards, strict=True)), "unknown VRAM")
         samples.append(free)
-        setup = _Setup(checkout, inputs["profile"])
+        setup = _Setup(checkout, inputs["profile"], inputs.get("engine_arg", []))
         draft = setup.draft_dir(model)
         arms.append((revision, setup, draft, _draft(draft, model, shards), replace(effective, visible=cards)))
     # Both planners get one host snapshot and the lower measured availability on each card.

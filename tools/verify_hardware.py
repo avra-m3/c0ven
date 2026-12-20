@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from engine.api.interface import CORE_RESERVE
-from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, ngram_auto
+from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions
 from tools import check
 from tools.verify_files import require
 
@@ -128,7 +128,9 @@ class Resources:
 class _Setup(Protocol):
     def draft_dir(self, model: Path) -> Path | None: ...
 
-    def open_config(self, model: Path, options: PlanOptions, *, draft: Path | None) -> tuple[object, MemoryPlan]: ...
+    def open_config(
+        self, model: Path, options: PlanOptions, *, deterministic: bool, draft: Path | None
+    ) -> tuple[object, MemoryPlan]: ...
 
 
 @dataclass(frozen=True)
@@ -169,23 +171,31 @@ class CapacityRegression(ValueError):
     """A fits and B's planner reports a capacity shortfall under the same conditions."""
 
 
-def _capacity(arm: Arm, model: Path, config: str) -> MemoryPlan:
+def _capacity(arm: Arm, model: Path, config: str, engine_args: list[str]) -> MemoryPlan:
+    from engine import process  # noqa: PLC0415
+    from frontend import __main__ as frontend  # noqa: PLC0415
+
+    try:
+        server = frontend.parse_args(["--model", str(model), *check.CONFIGS[config][0], *engine_args])
+        args = process.parse_args(frontend.engine_argv(server)[3:])
+    except SystemExit as exc:
+        raise ValueError("invalid engine arguments") from exc
+    require(args.model == model and args.backend == "native", "engine model or backend changed")
     require(arm.setup.draft_dir(model) == arm.draft, "automatic drafter changed")
     cards, ram = arm.effective.visible, arm.resources
-    sizes = tuple(c.memory for c in cards)
+    limit = round(args.card_memory * GIB) if args.card_memory is not None else None
+    sizes = tuple(min(c.memory, limit) if limit is not None else c.memory for c in cards)
     if config == "one-card":
         require(len(cards) == 1, "one-card needs one selected device")
-    slots, kv_tokens = (4, 524288) if config in ("deployed", "same-tokens") else (1, 262144)
-    # The deployed command has no card limit or working-set cache. Keep the engine's reported
-    # capacities for layout; a busy GPU must not induce a different split.
     options = PlanOptions(
         cards=len(cards),
         card_vram=sizes,
         usable_vram=min(sizes),
-        slots=slots,
-        context=262144,
-        kv_tokens=kv_tokens,
-        checkpoints=0 if config == "same-tokens" else 8,
+        slots=args.slots,
+        context=args.context,
+        kv_tokens=args.kv_tokens,
+        checkpoints=args.checkpoints,
+        ram_max=round(args.ram_max * GIB) if args.ram_max is not None else None,
         draft=arm.draft is not None,
         host_memory=ram.limit,
         hugetlb_pool=ram.huge,
@@ -193,13 +203,13 @@ def _capacity(arm: Arm, model: Path, config: str) -> MemoryPlan:
     )
 
     def compute(o: PlanOptions) -> MemoryPlan:
-        _, result = arm.setup.open_config(model, o, draft=arm.draft)
+        _, result = arm.setup.open_config(model, o, deterministic=args.deterministic, draft=arm.draft)
         require(result.options == o and result.cards == len(cards), "planner changed quick workload or devices")
         return result
 
     # Match engine.process: the initial probe can exceed ordinary RAM before slabs move to huge pages.
     probe = compute(replace(options, host_memory=None) if ram.huge else options)
-    in_ram, huge = ngram_auto(replace(probe, options=options), ram.total)
+    in_ram, huge = process.ngram_placement(args.ngram_ram, replace(probe, options=options), ram.total)
     options = replace(options, ngram_in_ram=in_ram, ngram_hugetlb=huge)
     if ram.huge:
         pages = replace(probe, options=options).host_page_budget(kv_staged=all(c.host_flag_polling for c in cards))
@@ -271,9 +281,9 @@ def admit(plan: Plan, inventory: Inventory, a: Arm, b: Arm) -> Eligibility:
             right_arm = replace(b, effective=replace(b.effective, visible=(first,)))
         else:
             left_arm, right_arm = a, b
-        left = _capacity(left_arm, model, config)
+        left = _capacity(left_arm, model, config, engine_args)
         try:
-            right = _capacity(right_arm, model, config)
+            right = _capacity(right_arm, model, config, engine_args)
         except PlanError as exc:
             if str(exc).startswith(("the cards are ", "the engine needs ", "ordinary RAM budget exceeded:")):
                 raise CapacityRegression(f"candidate capacity regression: {exc}") from exc

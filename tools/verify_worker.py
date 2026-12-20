@@ -197,16 +197,21 @@ def _probe() -> dict[str, Any]:
     )
 
 
-def _setup(model: Path, options: dict[str, Any] | None) -> dict[str, Any]:
+def _setup(model: Path, options: dict[str, Any] | None, deterministic: bool, flags: list[str]) -> dict[str, Any]:
+    from engine import process  # noqa: PLC0415
+
+    args = process.parse_args(["--model", str(model), *flags])
     arch = architecture(model)
     profile = {"qwen4exp": "flash-next", "qwen4": "qwen4"}[arch]
     setup = model_module(arch)
-    draft = setup.draft_dir(model)
+    draft = None if args.no_draft else args.draft_dir or setup.draft_dir(model)
+    if draft is not None:
+        draft = draft.absolute()
     result: dict[str, Any] = dict(profile=profile, draft=str(draft) if draft is not None else None)
     if options is not None:
         options["card_vram"] = tuple(options["card_vram"])
         try:
-            _, plan = setup.open_config(model, PlanOptions(**options), draft=draft)
+            _, plan = setup.open_config(model, PlanOptions(**options), deterministic=deterministic, draft=draft)
         except PlanError as exc:
             result["error"] = str(exc)
         else:
@@ -216,5 +221,8 @@ def _setup(model: Path, options: dict[str, Any] | None) -> dict[str, Any]:
 
 if __name__ == "__main__":
     request = json.load(sys.stdin)
-    response = _probe() if request == {"probe": True} else _setup(Path(request["model"]), request["options"])
+    if request == {"probe": True}:
+        response = _probe()
+    else:
+        response = _setup(Path(request["model"]), request["options"], request["deterministic"], request["flags"])
     print(json.dumps(response, allow_nan=False))
