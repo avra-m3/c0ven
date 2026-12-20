@@ -129,25 +129,22 @@ static inline void product_tile(global const uchar *codes, MoeTile t, uint N, ui
       if (8 * i + j < t.count) y[(ulong)(t.start + 8 * i + j) * N + r] = acc[i][j];
 }
 
-static inline half8 unpack8_shuf(uint q, ushort lut) {
-  return (half8)(
-      as_half(intel_sub_group_shuffle(lut, q & 15u)),
-      as_half(intel_sub_group_shuffle(lut, (q >> 4) & 15u)),
-      as_half(intel_sub_group_shuffle(lut, (q >> 8) & 15u)),
-      as_half(intel_sub_group_shuffle(lut, (q >> 12) & 15u)),
-      as_half(intel_sub_group_shuffle(lut, (q >> 16) & 15u)),
-      as_half(intel_sub_group_shuffle(lut, (q >> 20) & 15u)),
-      as_half(intel_sub_group_shuffle(lut, (q >> 24) & 15u)),
-      as_half(intel_sub_group_shuffle(lut, (q >> 28) & 15u)));
-}
-
-static inline half8 scale8_fast(half8 w, bool fast_e, half hs, float fs) {
-  if (fast_e) return w * hs;
-  return convert_half8_rte(convert_float8(w) * fs);
+static inline half8 unpack8_alu(uint q, bool fast_e, ushort eb, float fs) {
+  ushort8 nib = (ushort8)(q & 15u, (q >> 4) & 15u, (q >> 8) & 15u, (q >> 12) & 15u,
+                          (q >> 16) & 15u, (q >> 20) & 15u, (q >> 24) & 15u, (q >> 28) & 15u);
+  ushort8 mag = nib & (ushort8)7u;
+  ushort8 sign = (nib & (ushort8)8u) << 12;
+  ushort8 off = select((ushort8)0u, (ushort8)(mag << 9), convert_short8(mag >= (ushort8)2u));
+  if (fast_e) {
+    ushort8 base = select((ushort8)0u, (ushort8)eb, convert_short8(mag != (ushort8)0u));
+    return as_half8(sign | (base + off));
+  }
+  ushort8 base = select((ushort8)0u, (ushort8)0x3800u, convert_short8(mag != (ushort8)0u));
+  return convert_half8_rte(convert_float8(as_half8(sign | (base + off))) * fs);
 }
 
 // TN=1 (64 output cols/WG, 16 cols/subgroup): 2D block-read transpose of MXFP4 codes (2 blocks = 64 weights/row
-// per load), zero-SLM register-shuffle E2M1 dequant, and fast FP16 power-of-2 scale.
+// per load), zero-SLM SIMD bit-twiddling E2M1 dequant with fused E8M0 exponent scaling.
 // Fused W1 + softcapped_relu2 -> FP16 output (mode=1), or W2 + indirect scatter -> FP32 output (mode=2).
 // Requires N % 64 == 0 and K % 128 == 0 (codes pitch = K / 2 is a multiple of 64 bytes).
 static inline void product_tile_fused(global const uchar *codes, MoeTile t, uint N, uint K, global const half *x,
@@ -155,8 +152,6 @@ static inline void product_tile_fused(global const uchar *codes, MoeTile t, uint
   const uint col0 = get_group_id(0) * 64 + sg_id() * SG_SIZE;
   const uint lane = sg_lane();
   const uint r = col0 + lane;
-  const half e2m1[16] = {0, 0.5h, 1, 1.5h, 2, 3, 4, 6, -0.0h, -0.5h, -1, -1.5h, -2, -3, -4, -6};
-  const ushort lut = as_ushort(e2m1[lane]);
   const uint kb = K / 32;
   const uint pitch = K / 2;
   global const uchar *scales = codes + (ulong)N * pitch;
@@ -168,14 +163,13 @@ static inline void product_tile_fused(global const uchar *codes, MoeTile t, uint
     const ushort e2 = ld_u16(scales + (ulong)r * kb + u);
     __attribute__((opencl_unroll_hint)) for (uint bu = 0; bu < 2; bu++) {
       const uint e = bu == 0 ? (e2 & 255u) : (e2 >> 8);
-      const bool fast_e = (e >= 113u && e <= 140u);
-      const half hs = fast_e ? as_half((ushort)((e - 112u) << 10)) : (half)0;
+      const bool fast_e = (e >= 114u && e <= 140u);
+      const ushort eb = fast_e ? (ushort)((e - 113u) << 10) : (ushort)0;
       const float fs = fast_e ? 0.0f : scale_f32(e);
       __attribute__((opencl_unroll_hint)) for (uint h = 0; h < 2; h++) {
         const uint qlo = q8[4 * bu + 2 * h];
         const uint qhi = q8[4 * bu + 2 * h + 1];
-        const int8 w = as_int8((half16)(scale8_fast(unpack8_shuf(qlo, lut), fast_e, hs, fs),
-                                        scale8_fast(unpack8_shuf(qhi, lut), fast_e, hs, fs)));
+        const int8 w = as_int8((half16)(unpack8_alu(qlo, fast_e, eb, fs), unpack8_alu(qhi, fast_e, eb, fs)));
         for (uint c = 0; c < chunks; c++) {
           ushort a[32];
           sg_load_rows32((global const ushort *)x, K * 2, t.start + t.count, K * 2, 32 * (u + bu) + 16 * h,
