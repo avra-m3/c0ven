@@ -178,6 +178,18 @@ int main() {
           }
           rt.free(h1);
           rt.free(h2);
+          if (bf) {
+            auto *hb = static_cast<uint16_t *>(rt.alloc_host(n16 * 2));
+            std::fill(hb, hb + n16, 0xffff);
+            L.launch(k, {dW, s.N, s.K, s.K, dX, s.K, dT, (float *)hb, s.N, 2u, mode, scale, nullptr, zero, zero, s.T},
+                     (s.N + 127) / 128, (s.T + 63) / 64, 1, 64);
+            L.synchronize();
+            bool bf_ok = true;
+            for (size_t idx = 0; idx < n16 && bf_ok; idx++) bf_ok = hb[idx] == to_bf16(dY[idx]);
+            failures += !bf_ok;
+            std::printf("bf16 T %4u N %4u K %5u mode %u: bf16 Y %s\n", s.T, s.N, s.K, mode, bf_ok ? "ok" : "FAIL");
+            rt.free(hb);
+          }
         }
         double maxerr = 0, maxref = 0;
         for (uint32_t t = 0; t < s.T; t++)

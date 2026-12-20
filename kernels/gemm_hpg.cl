@@ -86,7 +86,7 @@ REQD_XMX_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ld
       for (uint m = 0; m < 8; m++) r[m] = post(r[m] * scale, mode);
       ushort h[8];
       if (yhalf)
-        for (uint m = 0; m < 8; m++) h[m] = as_ushort(convert_half(r[m]));
+        for (uint m = 0; m < 8; m++) h[m] = yhalf == 2 ? f32_to_bf16(r[m]) : as_ushort(convert_half(r[m]));
       const bool block16 = yhalf && (ldy % 8 == 0) && (((ulong)Y) % 16 == 0) && col0 + 8 <= N;
       for (uint m = 0; m < 8; m++) {
         const uint t = t0 + 8 * i + m;
