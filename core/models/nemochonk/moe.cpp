@@ -221,7 +221,7 @@ struct Moe::Impl {
           max_host = std::max(max_host, hcount);
           max_disk = std::max(max_disk, dcount);
         }
-        if (max_disk == 0 && max_host <= 160) full_stage_slots = max_host;
+        if (max_disk == 0 && max_host <= 224) full_stage_slots = max_host;
       }
     } else {
       immediate.emplace(rt, b.card, ze::List::immediate);
