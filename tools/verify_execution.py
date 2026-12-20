@@ -11,7 +11,7 @@ from typing import Literal, cast
 
 from engine.host import Card
 from tools.check_devices import Device, Devices, Exchange, device_evidence
-from tools.verify_metrics import Event, Kind
+from tools.verify_metrics import Event, Gaps, Kind
 
 
 @dataclass(frozen=True)
@@ -252,7 +252,8 @@ def _counts(value: object) -> tuple[int, ...] | None:
 
 @dataclass(frozen=True)
 class Observation:
-    """Source and private Event envelope, usage cache tokens and source emission times in ns.
+    """Source and private Event envelope, usage cache tokens, legacy source emission times and front-end receive-gap
+    percentiles in ns.
 
     Scenario events carry ordered prompt piece sizes in rows, snapshots and process lifetime IDs.
     End events carry the load snapshot and native drafting bit. Fields outside their scope stay unknown.
@@ -278,6 +279,7 @@ class Observation:
     """False for conflicting identities, None without lifetime evidence. Equal PIDs alone do not suffice."""
     cached_tokens: int | None = None
     emissions_ns: tuple[int, ...] | None = None
+    receive_gaps_ns: Gaps | None = None
     prompt_pieces: tuple[int, ...] | None = None
     snapshots: tuple[Runtime, ...] = ()
     drafting_enabled: bool | None = None
@@ -297,6 +299,26 @@ def _continuity(first: str | None, last: str | None, before: Runtime, after: Run
         if match and snapshot.pid is not None and int(match[1]) != snapshot.pid:
             return False
     return first == last if first and last else None
+
+
+def _receive_gaps(value: object) -> Gaps | None:
+    if not isinstance(value, dict):
+        return None
+    row = cast(dict[str, object], value)
+    count = _count(row.get("count"))
+    if count is None:
+        return None
+    names = ("p50_ns", "p95_ns", "p99_ns", "max_ns")
+    raw = [row.get(name) for name in names]
+    if count == 0:
+        return Gaps(0, None, None, None, None) if all(item is None for item in raw) else None
+    values = [_count(item) for item in raw]
+    if any(item is None for item in values):
+        return None
+    p50, p95, p99, maximum = cast(list[int], values)
+    if not p50 <= p95 <= p99 <= maximum:
+        return None
+    return Gaps(count, p50, p95, p99, maximum)
 
 
 def observe(source: str, event: Event) -> Observation:
@@ -330,7 +352,8 @@ def observe(source: str, event: Event) -> Observation:
             len(times) != _count(data.get("completion_tokens")) or any(a > b for a, b in pairwise(times))
         ):
             times = None
-        return replace(result, cached_tokens=cached, emissions_ns=times)
+        gaps = _receive_gaps(data.get("receive_gaps_ns"))
+        return replace(result, cached_tokens=cached, emissions_ns=times, receive_gaps_ns=gaps)
     if event.kind == "scenario_counters":
         pieces = _counts(data.get("prompt_pieces"))
         before = metrics(f"{ref}.before", _object(data.get("before")))

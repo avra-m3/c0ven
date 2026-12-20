@@ -7,6 +7,7 @@ Stop strings are matched in the content as it streams; the first one ends the ou
 
 from __future__ import annotations
 
+import os
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import aclosing
@@ -96,8 +97,8 @@ class End:
     accepted: int = 0
     lookup_drafts: int = 0
     lookup_accepted: int = 0
-    emissions_ns: tuple[int, ...] = ()
-    """Source monotonic timestamps, one per generated token, in the order the front end received them."""
+    receive_gaps_ns: dict[str, int | None] | None = None
+    """Nearest-rank percentiles of front-end receive gaps, when C0VEN_TOKEN_TIMING=1; None when not collected."""
     prompt_pieces: tuple[int, ...] = ()
     """Prompt piece row counts reported by the engine for this request, in order."""
 
@@ -242,7 +243,26 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
     stops = _StopStrings(request.stop)
     generated = 0
     cached = 0
-    emissions: list[int] = []
+    collect_timing = os.getenv("C0VEN_TOKEN_TIMING") == "1"
+    gaps: list[int] = []
+    last_receive: int | None = None
+
+    def gap_summary() -> dict[str, int | None] | None:
+        if not collect_timing:
+            return None
+        ordered = sorted(gaps)
+        count = len(ordered)
+
+        def rank(percent: int) -> int | None:
+            return ordered[(percent * count - 1) // 100] if count else None
+
+        return {
+            "count": count,
+            "p50_ns": rank(50),
+            "p95_ns": rank(95),
+            "p99_ns": rank(99),
+            "max_ns": ordered[-1] if count else None,
+        }
 
     def pieces(text: str) -> list[Piece]:
         return list(parser.feed(text))
@@ -254,9 +274,13 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                 case protocol.Resume(reused=reused):
                     cached = reused
                 case protocol.Tokens(ids=ids):
-                    arrived = time.monotonic_ns()
+                    if collect_timing:
+                        arrived = time.monotonic_ns()
+                        for _ in ids:
+                            if last_receive is not None:
+                                gaps.append(arrived - last_receive)
+                            last_receive = arrived
                     generated += len(ids)
-                    emissions.extend([arrived] * len(ids))
                     kept = [i for i in ids if i not in model.stop_ids]
                     if reasoning_end is not None and reasoning_end in kept:
                         at = kept.index(reasoning_end)
@@ -278,7 +302,7 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                                     generated,
                                     cached,
                                     stop_string=hit,
-                                    emissions_ns=tuple(emissions),
+                                    receive_gaps_ns=gap_summary(),
                                     prompt_pieces=done_pieces,
                                 )
                                 return
@@ -296,7 +320,7 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                             generated,
                             cached,
                             error=str(exc),
-                            emissions_ns=tuple(emissions),
+                            receive_gaps_ns=gap_summary(),
                             prompt_pieces=done_pieces,
                         )
                         return
@@ -312,7 +336,7 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                                     generated,
                                     cached,
                                     stop_string=hit,
-                                    emissions_ns=tuple(emissions),
+                                    receive_gaps_ns=gap_summary(),
                                     prompt_pieces=done_pieces,
                                 )
                                 return
@@ -340,7 +364,7 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                         accepted=done.accepted,
                         lookup_drafts=done.lookup_drafts,
                         lookup_accepted=done.lookup_accepted,
-                        emissions_ns=tuple(emissions),
+                        receive_gaps_ns=gap_summary(),
                         prompt_pieces=done.pieces,
                     )
                     return
@@ -351,7 +375,7 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                         generated,
                         cached,
                         error=message,
-                        emissions_ns=tuple(emissions),
+                        receive_gaps_ns=gap_summary(),
                     )
                     return
                 case _:

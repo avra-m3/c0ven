@@ -313,7 +313,8 @@ def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         "major_faults": 10,
     }
     usage = {"completion_tokens": 7, "prompt_tokens": 21, "prompt_tokens_details": {"cached_tokens": 15}}
-    recent = [{"request_id": "1:short:gpqa-1:alone:2", "emissions_ns": list(range(7)), "prompt_pieces": [21]}]
+    gaps = {"count": 6, "p50_ns": 1, "p95_ns": 2, "p99_ns": 3, "max_ns": 4}
+    recent = [{"request_id": "1:short:gpqa-1:alone:2", "receive_gaps_ns": gaps, "prompt_pieces": [21]}]
     snapshots = [
         (200, {"engine": engine, "core": {}}),
         (200, {"engine": engine, "core": before}),
@@ -350,11 +351,11 @@ def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     assert req["tokens"] == req["completion_tokens"] == 7
     assert req["timing"]["chunk_gaps_ns"]["count"] == 1
     assert req["timing"]["emission_gaps_ns"] is None
-    assert req["emissions_ns"] == list(range(7))
+    assert req["receive_gaps_ns"] == gaps
     assert req["prompt_pieces"] == [21]
     request_obs = observe("events", events[2])
     counters_obs = observe("events", events[3])
-    assert request_obs.emissions_ns == tuple(range(7))
+    assert request_obs.receive_gaps_ns == vm.Gaps(6, 1, 2, 3, 4)
     assert counters_obs.prompt_pieces == (21,)
     assert req["finish"] == "tool_calls"
     assert req["deltas"][1]["tool_calls"][0]["function"]["name"] == "read"
@@ -371,14 +372,62 @@ def test_served_events(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     assert counters["work"]["deltas"]["steps"] is None
     assert counters["makespan_ns"] == req["finish_ns"] - req["send_ns"]
     assert counters["prompt_pieces"] == [21]
-    host = json.loads((runner.out / "host.json").read_text())
+    host = json.loads((runner.out / "host-01.json").read_text())
     assert (host["requested"], host["requested_count"]) == ("auto", 2)
     assert host["before"] == host["after"] == engine
-    metrics = json.loads((runner.out / "metrics-short.json").read_text())
+    metrics = json.loads((runner.out / "metrics-01-short.json").read_text())
     assert metrics["before"]["core"] == before
     assert metrics["after"]["core"] == after
     for filename in ("summary.md", "results.jsonl"):
         assert "private reasoning" not in (runner.out / filename).read_text()
+
+
+def _leg(runner: check.Check, arm: str, cards: str, rounds: int) -> Run:
+    engine = {"cards": cards, "pid": str(os.getpid()), "experts_cached": "32"}
+    usage = {"completion_tokens": 7, "prompt_tokens": 21}
+    snapshots = [
+        (200, {"engine": engine, "core": {}}),
+        (200, {"engine": engine, "core": {"rounds": 1}}),
+        (200, {"engine": engine, "core": {"rounds": rounds}}),
+    ]
+    with (
+        patch.object(check, "head", return_value="test"),
+        patch.object(check.subprocess, "Popen") as spawn,
+        patch.object(check, "client_ready", return_value=True),
+        patch.object(check, "stop_tree"),
+        patch.object(Client, "get", side_effect=snapshots),
+        patch.object(check.http.client, "HTTPConnection") as connection,
+    ):
+        spawn.return_value.poll.return_value = None
+        connection.return_value.getresponse.side_effect = [_response(), _response(usage)]
+        config = "one-card" if cards == "1" else "deployed"
+        return runner.served(arm, config, ["short"])
+
+
+def test_each_leg_keeps_its_own_host_and_metrics_files(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path, "--pause", "0")
+    _leg(runner, "A", "2", 5)
+    _leg(runner, "B", "2", 9)
+    host_a = json.loads((runner.out / "host-01.json").read_text())
+    host_b = json.loads((runner.out / "host-02.json").read_text())
+    metrics_a = json.loads((runner.out / "metrics-01-short.json").read_text())
+    metrics_b = json.loads((runner.out / "metrics-02-short.json").read_text())
+    assert host_a["requested_count"] == host_b["requested_count"] == 2
+    assert metrics_a["after"]["core"] == {"rounds": 5}
+    assert metrics_b["after"]["core"] == {"rounds": 9}
+    assert not (runner.out / "host.json").exists()
+    assert not (runner.out / "metrics-short.json").exists()
+
+
+def test_one_card_leg_records_one_requested_card(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path, "--pause", "0")
+    _leg(runner, "B", "1", 9)
+    host = json.loads((runner.out / "host-01.json").read_text())
+    results = [json.loads(x) for x in (runner.out / "results.jsonl").read_text().splitlines()]
+    cards = [r for r in results if r.get("note") == "cards"]
+    assert cards[0]["expected_cards"] == 1
+    assert host["requested_count"] == 1
+    assert host["after"]["cards"] == "1"
 
 
 @pytest.mark.parametrize("count", [None, -1, True, "3"])

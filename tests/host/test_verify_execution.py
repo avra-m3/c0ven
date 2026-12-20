@@ -7,7 +7,7 @@ import pytest
 from engine.host import Card
 from tools.check_devices import device_evidence
 from tools.verify_execution import inventory, metrics, observe, server_log
-from tools.verify_metrics import Event, Json, Kind
+from tools.verify_metrics import Event, Gaps, Json, Kind
 
 
 def _event(kind: Kind, **payload: Json) -> Event:
@@ -197,6 +197,35 @@ def test_do_not_promote_configuration_or_client_arrivals():
     assert end.actual_drafter is None
     request = observe("events", _event("request", arrivals_ns=[4, 5], completion_tokens=2, cache_hit=True))
     assert request.cached_tokens is request.emissions_ns is None
+
+
+def test_real_cache_hit_is_observed_from_usage_not_a_flag():
+    event = _event(
+        "request",
+        usage={"prompt_tokens": 100, "prompt_tokens_details": {"cached_tokens": 80}},
+        completion_tokens=1,
+    )
+    observed = observe("events", event)
+    assert observed.cached_tokens == 80
+    assert observed.snapshots == ()
+    assert observe("events", _event("request", usage={"prompt_tokens": 100}, completion_tokens=1)).cached_tokens is None
+
+
+def test_receive_gaps_are_labelled_and_validated():
+    good: Json = {"count": 2, "p50_ns": 4, "p95_ns": 6, "p99_ns": 7, "max_ns": 7}
+    event = _event("request", completion_tokens=3, receive_gaps_ns=good)
+    assert observe("events", event).receive_gaps_ns == Gaps(2, 4, 6, 7, 7)
+    assert observe("events", _event("request", receive_gaps_ns={"count": 0})).receive_gaps_ns == Gaps(
+        0, None, None, None, None
+    )
+    bad_values: tuple[Json, ...] = (
+        {"count": 2, "p50_ns": 5, "p95_ns": 4, "p99_ns": 7, "max_ns": 7},
+        {"count": 2, "p50_ns": 4, "p95_ns": 6, "p99_ns": 7},
+        {"count": -1, "p50_ns": 1, "p95_ns": 1, "p99_ns": 1, "max_ns": 1},
+        "emissions",
+    )
+    for bad in bad_values:
+        assert observe("events", _event("request", receive_gaps_ns=bad)).receive_gaps_ns is None
 
 
 def test_cache_and_emissions_are_request_scoped():

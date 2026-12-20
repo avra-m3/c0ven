@@ -448,12 +448,22 @@ class Client:
             if self.emit:
                 response = json.dumps(p.deltas, sort_keys=True, separators=(",", ":")).encode()
                 entry = by_id.get(p.request_id, {})
-                raw_emissions = entry.get("emissions_ns")
-                emissions: list[int] | None = None
-                if isinstance(raw_emissions, list):
-                    times = cast(list[object], raw_emissions)
-                    if all(type(t) is int and t >= 0 for t in times):
-                        emissions = [t for t in times if type(t) is int]
+                raw_gaps = entry.get("receive_gaps_ns")
+                receive_gaps: Rec | None = None
+                if isinstance(raw_gaps, dict):
+                    gaps = cast(Rec, raw_gaps)
+                    count = gaps.get("count")
+                    values = [gaps.get(k) for k in ("p50_ns", "p95_ns", "p99_ns", "max_ns")]
+                    if (
+                        type(count) is int
+                        and count >= 0
+                        and all(v is None or (type(v) is int and v >= 0) for v in values)
+                        and (count == 0 or all(type(v) is int for v in values))
+                    ):
+                        receive_gaps = {
+                            "count": count,
+                            **dict(zip(("p50_ns", "p95_ns", "p99_ns", "max_ns"), values, strict=True)),
+                        }
                 raw_pieces = entry.get("prompt_pieces")
                 prompt_pieces: list[int] | None = None
                 if isinstance(raw_pieces, list):
@@ -472,7 +482,7 @@ class Client:
                         "input_sha256": hashlib.sha256(p.request).hexdigest(),
                         "response_sha256": hashlib.sha256(response).hexdigest(),
                         "deltas": p.deltas,
-                        "emissions_ns": emissions,
+                        "receive_gaps_ns": receive_gaps,
                         "prompt_pieces": prompt_pieces,
                     },
                 )
@@ -1199,7 +1209,7 @@ class Check:
         env = (
             self._gpu_env(one_card=config == "one-card")
             | extra
-            | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so")}
+            | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so"), "C0VEN_TOKEN_TIMING": "1"}
         )
         cmd = [
             str(tree / ".venv/bin/python"),
@@ -1252,7 +1262,7 @@ class Check:
         watcher.start()
 
         def save_metrics(name: str, before: Rec, after: Rec) -> None:
-            path = self.out / f"metrics-{name}.json"
+            path = self.out / f"metrics-{run.n:02d}-{name}.json"
             with _private_output(path, append=False) as stream:
                 stream.write((json.dumps({"before": before, "after": after}) + "\n").encode())
 
@@ -1316,14 +1326,14 @@ class Check:
             last_engine = client.last_raw.get("engine") if isinstance(client.last_raw, dict) else None
             if not isinstance(last_engine, dict):
                 last_engine = initial_engine
-            host_path = self.out / "host.json"
+            host_path = self.out / f"host-{run.n:02d}.json"
             with _private_output(host_path, append=False) as stream:
                 stream.write(
                     (
                         json.dumps(
                             {
                                 "requested": "auto",
-                                "requested_count": self.devices,
+                                "requested_count": int(env["ENGINE_EXPECT_GPUS"]),
                                 "affinity_mask": self.mask,
                                 "before": initial_engine,
                                 "after": last_engine,

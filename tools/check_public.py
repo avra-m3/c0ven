@@ -320,7 +320,11 @@ def _workload(group: Group, metrics: Metrics, snapshots: dict[Path, list[Snapsho
         for arm in (a, b):
             samples: list[tuple[int, float, float]] = []
             for leg in arm.legs:
-                pair = [s for s in snapshots[leg.rows[0].key.directory] if s.file.name == f"metrics-{name}.json"]
+                run = leg.rows[0].key.run if leg.rows else None
+                names = {f"metrics-{name}.json"}
+                if run is not None and group.scenario:
+                    names.add(f"metrics-{run:02d}-{group.scenario}.json")
+                pair = [s for s in snapshots[leg.rows[0].key.directory] if s.file.name in names]
                 for s in pair:
                     if s.slots or s.context:
                         settings[s.slots, s.context] = None

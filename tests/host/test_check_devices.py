@@ -174,6 +174,23 @@ def test_fit_reports_visible_and_opened(tmp_path: Path):
     assert startup.devices == Devices((Device(0, "Xe2", "20.2.0", 15.88, 10),), opened_count=1)
 
 
+def test_per_leg_files_are_read(tmp_path: Path):
+    (tmp_path / "host-02.json").write_text(
+        json.dumps({"requested": "auto", "requested_count": 1, "before": {"cards": "1"}, "after": {"cards": "1"}})
+    )
+    (tmp_path / "metrics-02-short.json").write_text(
+        json.dumps({"before": {"engine": {"cards": "1"}}, "after": {"engine": {"cards": "1"}}})
+    )
+    host_before, host_after, metrics_before, metrics_after = read_devices(read_evidence(tmp_path).sources[0])
+    assert host_before.file.name == "host-02.json"
+    assert host_before.phase == "before"
+    assert host_before.devices.requested_count == 1
+    assert host_after.phase == "after"
+    assert metrics_before.file.name == "metrics-02-short.json"
+    assert metrics_before.devices.opened_count == 1
+    assert metrics_after.phase == "after"
+
+
 def test_explicit_exchange_and_request(tmp_path: Path):
     (tmp_path / "host.json").write_text('{"requested":[0,1],"before":{"card0_free_gib":0}}')
     (tmp_path / "server-test.log").write_text(

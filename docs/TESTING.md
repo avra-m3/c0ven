@@ -400,20 +400,22 @@ provider unknown. The engine's fit rows give placement and memory use where avai
 Request events include the SHA-256 of the posted bytes, the output deltas (including tool calls), their SHA-256
 as compact JSON with sorted keys, and the server's usage object. Missing usage leaves the token count and rates
 unknown. The client times output chunks, which can contain several tokens. Gap percentiles use nearest rank
-(round the percentile times the sample count up). The front end records one monotonic timestamp for each token it
-receives and the prompt piece sizes reported by the engine; the check sends a request id header, reads them back
-from `/metrics`'s recent entries and writes them on the request event. Missing or malformed values stay null, and a
-concurrent scenario leaves its aggregate prompt piece order unknown.
+(round the percentile times the sample count up). When `C0VEN_TOKEN_TIMING=1` (the check sets it; the front end leaves it off by default), the front end records
+nearest-rank percentiles of the gaps between token chunks it receives, labelled as front-end receive gaps rather
+than emission times, and the prompt piece sizes reported by the engine. The check sends a bounded request id
+header, reads them back from `/metrics`'s recent entries and writes them on the request event. Missing or
+malformed values stay null, and a concurrent scenario leaves its aggregate prompt piece order unknown.
 
 The check writes the buffered requests after the second `/metrics` read. One `scenario_counters` event holds
 both snapshots, including page faults, and the shared work. Counter differences require the same engine PID
 and process start time. Expert swap time is separate from host swap-out. The group rate divides all completion
 tokens by the time from earliest send to latest finish. The summary keeps the slowest request time.
 
-The check also writes `host.json` with the requested device count, affinity mask and observed engine card rows,
-and `metrics-<scenario>.json` with the raw before and after snapshots. Server logs keep the startup fit rows,
-placement, backing, peer or host-staged exchange, SPIR-V fallback and drafter lines. `tools.verify_execution`
-reads these files and the events; unknown fields stay unknown.
+The check also writes `host-<run>.json` for each leg with the requested device count, affinity mask and observed
+engine card rows, and `metrics-<run>-<scenario>.json` with the raw before and after snapshots, so later legs do
+not overwrite earlier ones. The offline readers still accept the older `host.json` and `metrics-<scenario>.json`
+names. Server logs keep the startup fit rows, placement, backing, peer or host-staged exchange, SPIR-V fallback
+and drafter lines. `tools.verify_execution` reads these files and the events; unknown fields stay unknown.
 
 The check writes each request and each run's swap and lowest `MemAvailable` to `results.jsonl`, and `summary.md`:
 the steps with their verdicts and a table of every run (arm, configuration, start time, each scenario's time, first
@@ -464,4 +466,9 @@ reuse stays diagnostic only and is disabled for acceptance: restore resets draft
 
 [`tools.verify_costs`](../tools/verify_costs.py) defines paired text-only and multimodal image cases under default
 and staged backing, distinguishing cold encode, repeated encode and cache hit, with encoder and load time separate.
-It also compares instrumentation enabled and disabled only on identical binaries; missing metrics stay unknown.
+Observed backing, phase, cache use and matching sample counts are validated before a pair is compared. It also
+compares instrumentation enabled and disabled only on identical binaries; missing metrics stay unknown.
+[`tools.verify_live`](../tools/verify_live.py) holds the adapters that turn a live `Engine` tape, measured request
+results and binary hashes into `RunEvidence`, `ImageSample` and `OverheadSample` records without filling missing
+observations. The controlled-tape equivalence check still requires unforced scores, which the engine interface
+does not expose yet, so live tape evidence reports them as unavailable instead of passing.

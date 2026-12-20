@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
@@ -125,8 +126,8 @@ class Counters:
             "lookup_drafts": end.lookup_drafts,
             "lookup_accepted": end.lookup_accepted,
             "request_id": request_id,
-            "emissions_ns": list(end.emissions_ns) if end.emissions_ns else None,
-            "prompt_pieces": list(end.prompt_pieces) if end.prompt_pieces else None,
+            "receive_gaps_ns": end.receive_gaps_ns,
+            "prompt_pieces": list(end.prompt_pieces) if end.prompt_pieces and len(end.prompt_pieces) <= 512 else None,
         }
         self.recent.append(entry)
         del self.recent[:-12]
@@ -292,7 +293,8 @@ def create_app(
     ) -> Response:
         prompt = await render(req)
         req = replace(req, max_tokens=generate.budget(engine, prompt, req.max_tokens, default_max_tokens))
-        request_id = request.headers.get("x-c0ven-request-id")
+        supplied = request.headers.get("x-c0ven-request-id")
+        request_id = supplied if supplied and re.fullmatch(r"[A-Za-z0-9_.: -]{1,128}", supplied) else None
         pieces = recorded(generate.stream(model, engine, req, prompt), api, request_id)
         if not streaming:
             result = await _unless_gone(request, generate.collect(pieces))

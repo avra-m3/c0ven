@@ -234,7 +234,15 @@ def read_evidence(root: Path, map_leg: Callable[[Path], Leg | None] = path_leg) 
     """
     sources: list[Source] = []
     groups: dict[tuple[Path, str], list[Source]] = {}
-    patterns = ("results.jsonl", "summary.md", "host.json", "metrics-*.json", "ctest-*.log", "server-*.log")
+    patterns = (
+        "results.jsonl",
+        "summary.md",
+        "host.json",
+        "host-*.json",
+        "metrics-*.json",
+        "ctest-*.log",
+        "server-*.log",
+    )
     for directory, children, names in root.walk(on_error=_raise):
         children.sort()
         files = tuple(directory / n for n in sorted(names) if any(Path(n).match(p) for p in patterns))
