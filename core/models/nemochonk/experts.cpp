@@ -156,10 +156,10 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
       // then W2 + indirect scatter directly into output (drops ffn_activate4 + moe_scatter_f32).
       list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_mxfp4_w1_act"),
                   {cache, s.slot_stride, uint64_t(0), batch, num, s.local_hidden, width, packed, fp},
-                  s.local_hidden / 64, count, 1, 64);
+                  s.local_hidden / 128, count, 1, 128);
       list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_mxfp4_w2_scatter"),
                   {cache, s.slot_stride, s.slot_stride / 2, batch, num, width, s.local_hidden, fp, asg, output},
-                  width / 64, count, 1, 64);
+                  width / 128, count, 1, 128);
     } else {
       auto product = [&](uint32_t out, uint32_t k, uint64_t offset) {
         if (!decode) {
