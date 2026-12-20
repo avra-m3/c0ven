@@ -521,6 +521,7 @@ def test_missing_guard_and_changed_identity_stop_before_launch(tmp_path: Path, m
 @pytest.fixture
 def calibrated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     b = tmp_path / "candidate"
+    monkeypatch.setenv("FLASH_REF_DIR", str(b / "reference"))
     _build(tmp_path)
     _build(b)
     (b / "reference").symlink_to(Path.cwd() / "reference")
