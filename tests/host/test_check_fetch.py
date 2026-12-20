@@ -116,6 +116,7 @@ def test_prepare(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "reference_implementation": "hand arithmetic",
         "tolerance_source": "exact",
         "model_shards": [{"path": "weights", "dimensions": [1], **pin(b"\x02")}],
+        "source_model": None,
         "inputs": [{"path": "input", "dimensions": [1], **pin(b"\x03")}],
         "expected_files": [{"path": "double", "dimensions": [1], **pin(b"\x06")}],
     }

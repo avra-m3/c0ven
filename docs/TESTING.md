@@ -97,7 +97,7 @@ The [reference manifest](../reference/manifest.json) covers the checkout's input
 `tools.fixtures verify --manifest reference/manifest.json --root reference --model-root "$models"`
 checks them and the two projectors. `--model-root` moves only model roles (including drafters,
 tokenizers and templates) out of the bundle root. Omit it for a self-contained bundle.
-The [encoder recipe](../tools/vision_refs/README.md) gives the synthetic inputs, NASA photograph
+The [encoder recipe](#generate-encoder-references) gives the synthetic inputs, NASA photograph
 credit and preprocessing. The transcripts use this repository's MIT-licensed source, tests and docs
 ([prompt sources](measurements/REFERENCE_OUTPUTS.md)). The KL dumps and encoder rows are numeric
 outputs. The model terms are [Qwen Community License 1.0](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/blob/de4b8e4d43b917e7706784d8bb445c9af86a3540/LICENSE)
@@ -120,9 +120,56 @@ and [Apache 2.0 for Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378
 **A test whose data is missing, or fails its sha256 check, skips and names the file. It never passes**
 ([ADR-0012](adr/0012-correctness-reference.md), decision 5). A run reports how many tests it skipped.
 
-### Verify a fixture bundle
+### Generate encoder references
 
-See [Generate encoder references](../tools/vision_refs/README.md) for the CPU recipe for both projectors.
+Run from the c0ven root on little-endian Linux with Git, CMake, Ninja, GCC with OpenMP, curl and uv.
+Use a clean llama.cpp checkout and a fresh build directory outside both repositories. Keep the checkout
+in place: the generator checks its revision and uses its private mtmd headers.
+
+```sh
+work=$(mktemp -d)
+git init "$work/llama"
+git -C "$work/llama" fetch --depth=1 https://github.com/ggml-org/llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d
+git -C "$work/llama" checkout --detach FETCH_HEAD
+cmake -S "$work/llama" -B "$work/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DGGML_NATIVE=ON -DGGML_SYCL=OFF -DGGML_CUDA=OFF -DGGML_BLAS=OFF -DGGML_OPENMP=ON \
+  -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+  -DLLAMA_BUILD_TOOLS=ON -DMTMD_VIDEO=OFF -DBUILD_SHARED_LIBS=OFF
+cmake --build "$work/build" --target mtmd -j4
+curl -fLsS https://raw.githubusercontent.com/scikit-image/scikit-image/v0.22.0/skimage/data/astronaut.png \
+  -o "$work/astronaut.png"
+```
+
+Set `projector` to `mmproj-Qwen3.8-Flash-Next-BF16.gguf` or Qwen4-35B-A3B's `mmproj-BF16.gguf`.
+Use a new output directory per projector. The generator copies the GGUF into it. This is the only
+model file used, so it appears under both `model_shards` and `projector` in each case.
+
+```sh
+out="$work/bundle"
+uvx --from uv==0.12.22 uv run --locked python tools/vision_refs/generate.py \
+  "$work/build" "$projector" "$work/astronaut.png" "$out"
+uvx --from uv==0.12.22 uv run --locked python -m tools.fixtures verify \
+  --manifest "$out/manifest.json" --root "$out"
+```
+
+`img8` is a colour ramp. `img64`, `img252` and `img4096` use seeded random bytes, as do the
+two-frame pairs `vid64` and `vid252`. The synthetic inputs use the repository's MIT licence.
+`img192` is a 512 by 384 crop of NASA's public-domain photograph of Eileen Collins
+([source and terms](https://github.com/scikit-image/scikit-image/blob/v0.22.0/skimage/data/_fetchers.py#L380-L391)).
+The generator checks the original PNG's SHA-256 before cropping. These terms cover the inputs only.
+
+Each `vision/*.grid` gives patch height and width, then frame count (default one). `*.u8` stores four
+16 by 16 patches per token, in reading order within each 2 by 2 group. Within a patch the axes are
+frame, RGB channel, row and column. `encode.cpp` reconstructs each frame, normalizes the bytes and
+passes the batch to the CPU projector with flash attention disabled. A pair produces the same row count
+as a single frame. `*.emb` starts with two little-endian int32 values, row count and projection width,
+followed by float32 rows. The generator checks the width against the GGUF and the count against the grid.
+
+Native CPU builds can differ in rounding. Compare regenerated answers for identical inputs with the
+[encoder cosine gates](#tolerances), and keep the trusted manifest separate from the files
+it verifies. A new manifest alone does not replace the runner's pinned hashes.
+
+### Verify a fixture bundle
 
 With a local bundle and its trusted JSON manifest, run on CPU, offline:
 
@@ -145,13 +192,19 @@ The manifest has `schema_version` (integer `1`) and `cases` (array). Each case r
 - Arrays of files: `model_shards`, `projector`, `tokenizer`, `template`, `drafter`, `inputs` and `expected_files`.
   List each shard and each drafter file separately. A tokenizer embedded in a shard can name the same file.
   For an encoder case, `.grid` and `.u8` are inputs and `.emb` holds the expected rows.
+- `source_model`: either `null` or the identity of the public checkpoint that produced the expected answers when
+  its shards are not shipped in the bundle. It has `repository`, a 40-digit lowercase `revision`, `quantization`,
+  and nonempty `model_shards` plus `tokenizer` and `template` file lists with the same `path`, `size`, `sha256` and
+  `dimensions` fields. Its quantization must match the case's.
 
 Every case names the input source (`input_provenance`), the independent implementation that produced the answers
 (`reference_implementation`) and the rule that sets the tolerance (`tolerance_source`). These fields, `id` and
 `expected_files` cannot be null or empty. Never use answers from the candidate. A non-null `model_family` also
-requires a nonempty `quantization` and at least one file in `model_shards`. When `model_family` is null,
-`quantization` must be null and `model_shards` must be empty or null. For a model-free case such as a
-prompt preprocessing check, set `model_family` and `quantization` to `null` and `model_shards` to `[]`.
+requires a nonempty `quantization` and either at least one file in `model_shards` or a non-null `source_model`.
+When `model_family` is null, `quantization` must be null, `model_shards` must be empty or null and `source_model`
+must be null. For a model-free case such as a prompt preprocessing check, set `model_family` and `quantization`
+to `null`, `model_shards` to `[]` and `source_model` to `null`. The KL cases use `source_model` for the BF16
+checkpoint that produced their dumps; its shards are identified by digest but are not required in the bundle.
 
 Use `[]` for an unused file role and `null` for other unknown or inapplicable metadata. For example, the input
 licence may be unknown, and hand calculations have no `reference_revision` or `build_flags`.

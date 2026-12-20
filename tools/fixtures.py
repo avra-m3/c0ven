@@ -23,6 +23,7 @@ _TEXT = (
     "build_flags",
 )
 _FILES = ("model_shards", "projector", "tokenizer", "template", "drafter", "inputs", "expected_files")
+_SOURCE_MODEL = ("repository", "revision", "quantization", "model_shards", "tokenizer", "template")
 
 
 class _File(NamedTuple):
@@ -115,8 +116,39 @@ def _parse_file(name: str, entry: object) -> _File:
     return _File(path, size, digest)
 
 
+def _source_model(name: str, value: object, quantization: object) -> None:
+    if value is None:
+        return
+    if not _record(value):
+        raise _Failure(2, "invalid source_model", name)
+    _keys(value, _SOURCE_MODEL, name, "source_model")
+    for key in ("repository", "revision", "quantization"):
+        text = value[key]
+        if not isinstance(text, str) or not text.strip():
+            raise _Failure(2, f"invalid source_model.{key}", name)
+    if not re.fullmatch("[0-9a-f]{40}", cast(str, value["revision"])):
+        raise _Failure(2, "invalid source_model.revision", name)
+    if quantization is not None and value["quantization"] != quantization:
+        raise _Failure(2, "source_model.quantization differs from case", name)
+    for role in ("model_shards", "tokenizer", "template"):
+        files = value[role]
+        if not isinstance(files, list):
+            raise _Failure(2, f"invalid source_model.{role}", name)
+        if role == "model_shards" and not files:
+            raise _Failure(2, "source_model requires model_shards", name)
+        seen: set[str] = set()
+        for index, entry in enumerate(cast(list[object], files)):
+            try:
+                parsed = _parse_file(name, entry)
+            except _Failure as exc:
+                raise _Failure(exc.code, f"source_model.{role}[{index}]: {exc}", name, exc.path) from exc
+            if parsed.path in seen:
+                raise _Failure(2, f"duplicate source_model.{role} path", name, parsed.path)
+            seen.add(parsed.path)
+
+
 def _case_files(name: str, case: _Record) -> list[_File]:
-    _keys(case, ("id", *_TEXT, "seed", "positions", *_FILES), name)
+    _keys(case, ("id", *_TEXT, "seed", "positions", "source_model", *_FILES), name)
     for key in _TEXT:
         value = case[key]
         required = key in _SOURCES or (key == "quantization" and case["model_family"] is not None)
@@ -135,8 +167,11 @@ def _case_files(name: str, case: _Record) -> list[_File]:
             raise _Failure(2, "nonempty model_shards require model_family", name)
         if case["quantization"] is not None:
             raise _Failure(2, "quantization requires model_family", name)
-    elif not case["model_shards"]:
-        raise _Failure(2, "model_family requires nonempty model_shards", name)
+        if case["source_model"] is not None:
+            raise _Failure(2, "source_model requires model_family", name)
+    elif not case["model_shards"] and case["source_model"] is None:
+        raise _Failure(2, "model_family requires nonempty model_shards or source_model", name)
+    _source_model(name, case["source_model"], case["quantization"])
     result: list[_File] = []
     for role in _FILES:
         files = case[role]
@@ -247,7 +282,7 @@ def reference_pins() -> dict[str, tuple[int, str]]:
     Raise ValueError if the checkout's reference manifest differs from the pinned bytes."""
     path = REFERENCE / "manifest.json"
     data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != "2d84f0391c1f8d1f0497f280cbdae376e7fdebd22a492305e9e90f58ec228d14":
+    if hashlib.sha256(data).hexdigest() != "7e3859447d69ce6cd86dbafe344ee0baa03374013a659d4213d3db1e0c598484":
         raise ValueError(f"{path}: wrong reference manifest sha256")
     cases = _select(json.loads(data, object_pairs_hook=_unique), [])
     return {f.path: (f.size, f.digest) for files in cases.values() for f in files}

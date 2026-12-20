@@ -33,7 +33,7 @@ from typing import Any, cast
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools import check_ctest, check_long, fixtures
+from tools import check_cases, check_ctest, check_long, fixtures
 
 Body = dict[str, Any]
 Rec = dict[str, Any]
@@ -592,6 +592,27 @@ def _model(label: str, path: Path, profile: str, digests: fixtures.Digests) -> N
         _verify_model_file(shard, (entry["size"], entry["sha256"]), digests)
 
 
+def _quantization(profile: str, model: Path) -> str:
+    """The pinned check quantization named by the selected model's published shard."""
+    if profile == "flash-next":
+        if "IQ3_S" not in model.name:
+            raise Stop(f"unsupported check model: {profile} {model.name}")
+        return "IQ3_S"
+    for quant in ("UD-Q4_K_XL", "UD-Q6_K_XL"):
+        if quant in model.name:
+            return quant
+    raise Stop(f"unsupported check model: {profile} {model.name}")
+
+
+def check_blockers(profile: str, quantization: str, *, no_served: bool = False) -> list[str]:
+    """Declared gaps in the selected check's required cases, before any resources are queued."""
+    out: list[str] = []
+    for case in check_cases.inventory(profile, quantization):
+        if case.blocker and case.step != "served" and not (no_served and case.step == "edges"):
+            out.append(f"{case.name}: {case.blocker}")
+    return out
+
+
 def _draft_pins(profile: str, kind: str) -> dict[str, tuple[int, str]]:
     data = fixtures.downloads()
     if kind == "mtp":
@@ -702,6 +723,9 @@ class Check:
         try:
             digests = fixtures.Digests(self.args.identities)
             self._test_inputs(digests)
+            quant = _quantization(self.args.test_profile, self.args.model)
+            if blockers := check_blockers(self.args.test_profile, quant, no_served=self.args.no_served):
+                raise Stop("; ".join(blockers))
             repo = self.b / "reference"
             names = ["kl-set.jsonl", "prompts.jsonl", "messages.jsonl"]
             if self.qwen4:

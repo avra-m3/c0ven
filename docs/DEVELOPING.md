@@ -95,7 +95,7 @@ without a card. With [the matching projector](MODEL_FILES.md#qwen4-35b-a3b) besi
 with [the reference rows](../reference/qwen4/vision/).
 `qwen4_encoder_test <reference-dir> <cards> <projector.gguf>` overrides these defaults.
 The reference image is 128 by 64 pixels. Its RGB bytes at column `x`, row `y` are `2*x`, `4*y` and
-`(x + 3*y) % 256`. The [CPU recipe](../tools/vision_refs/README.md) generates the rows with llama.cpp/mtmd
+`(x + 3*y) % 256`. The [CPU recipe](TESTING.md#generate-encoder-references) generates the rows with llama.cpp/mtmd
 at `3cf03257f219afbe7334045ff7c6a06ac68c627d`. It uses GCC 12.2, a static Release build with `GGML_NATIVE`
 and `GGML_OPENMP` on and `GGML_BLAS`, `GGML_CUDA`, `GGML_SYCL` and `MTMD_VIDEO` off. The projector runs
 on four CPU threads with flash attention disabled. It takes the pixels as `v / 127.5f - 1.0f` without resizing.

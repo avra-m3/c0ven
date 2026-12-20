@@ -161,6 +161,7 @@ def manifest_case(
         "model_family": family,
         "quantization": "BF16",
         "model_shards": [model],
+        "source_model": None,
         "projector": [model],
         "drafter": None,
         "tokenizer": None,

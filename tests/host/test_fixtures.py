@@ -30,6 +30,7 @@ def manifest(tmp_path: Path) -> Record:
         "model_family": "multiply",
         "quantization": "u8",
         "model_shards": [_file(tmp_path, "model/shard", b"\x02")],
+        "source_model": None,
         "projector": [],
         "tokenizer": [],
         "template": [],
@@ -204,6 +205,38 @@ def test_missing_model(tmp_path: Path, manifest: Record, shards: list[object] | 
 def test_model_free(tmp_path: Path, manifest: Record):
     manifest["cases"][0].update(model_family=None, model_shards=[], quantization=None)
     _verify(tmp_path, manifest, 0)
+
+
+def _external(path: str, size: int = 4) -> Record:
+    return {"path": path, "size": size, "sha256": hashlib.sha256(b"x" * size).hexdigest(), "dimensions": None}
+
+
+def test_source_model_identity_is_validated_without_bundling_checkpoint(tmp_path: Path, manifest: Record):
+    source = {
+        "repository": "Qwen/Qwen3.8-Flash-Next",
+        "revision": "a" * 40,
+        "quantization": "BF16",
+        "model_shards": [_external("model-00001-of-00002.safetensors")],
+        "tokenizer": [_external("tokenizer.json")],
+        "template": [_external("chat_template.jinja")],
+    }
+    case = manifest["cases"][0]
+    case.update(model_family="flash-next", quantization="BF16", model_shards=[], source_model=source)
+    _verify(tmp_path, manifest, 0)
+    changes: list[tuple[dict[str, object], str]] = [
+        ({"revision": "short"}, "source_model.revision"),
+        ({"quantization": "Q4_K_M"}, "differs from case"),
+        ({"model_shards": []}, "requires model_shards"),
+        ({"model_shards": [_external("same"), _external("same")]}, "duplicate"),
+        ({"repository": None}, "source_model.repository"),
+    ]
+    for change, message in changes:
+        broken = json.loads(json.dumps(manifest))
+        broken["cases"][0]["source_model"].update(change)
+        assert message in _verify(tmp_path, broken, 2)["error"]
+    broken = json.loads(json.dumps(manifest))
+    broken["cases"][0].update(model_family=None, quantization=None, model_shards=[])
+    assert "source_model requires model_family" in _verify(tmp_path, broken, 2)["error"]
 
 
 @pytest.mark.parametrize("field", ["model_shards", "quantization"])

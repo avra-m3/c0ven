@@ -36,6 +36,7 @@ def assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for key in ("FLASH_MODEL", "QWEN4_MTP_DIR", "QWEN4_DFLASH_DIR", "QWEN4_35B_GGUF"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("CHECK_MODEL", "flash.gguf")
+    monkeypatch.setattr(check, "_quantization", _default_quantization)
     monkeypatch.setenv("FLASH_REF_DIR", str(tmp_path))
     monkeypatch.setenv("FLASH_MODEL_DIR", str(tmp_path / "models"))
     (tmp_path / "models").mkdir()
@@ -95,6 +96,16 @@ def assets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (tmp_path / "vision/img8.emb").write_bytes(data)
     monkeypatch.setattr(check, "FLASH_VISION", {"img8.emb": (1, hashlib.sha256(data).hexdigest())})
     return tmp_path
+
+
+def _default_quantization(profile: str, model: Path) -> str:
+    del model
+    return "IQ3_S" if profile == "flash-next" else "UD-Q4_K_XL"
+
+
+def _q6_quantization(profile: str, model: Path) -> str:
+    del profile, model
+    return "UD-Q6_K_XL"
 
 
 def _run(monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
@@ -410,6 +421,19 @@ def test_qwen4_drafters(assets: Path, monkeypatch: pytest.MonkeyPatch, capsys: p
     monkeypatch.setenv("FLASH_MODEL", "qwen.gguf")
     assert _run(monkeypatch, *args) == 1
     assert "FLASH_MODEL (CHECK_MODEL): expected flash-next" in capsys.readouterr().out
+    monkeypatch.delenv("FLASH_MODEL")
+    monkeypatch.setattr(check, "_quantization", _q6_quantization)
+    assert _run(monkeypatch, *args, "--engine-arg=--draft-dir=df") == 1
+    assert "api_test.c has no greedy reference for UD-Q6_K_XL" in capsys.readouterr().out
+
+
+def test_check_blockers_apply_declared_case_gaps():
+    assert check.check_blockers("flash-next", "IQ3_S") == []
+    assert check.check_blockers("qwen4", "UD-Q4_K_XL") == []
+    assert check.check_blockers("qwen4", "UD-Q6_K_XL") == [
+        "qwen4_api_test: api_test.c has no greedy reference for UD-Q6_K_XL"
+    ]
+    assert check.check_blockers("qwen4", "UD-Q6_K_XL", no_served=True) == []
 
 
 def test_encoder_bundle(assets: Path, monkeypatch: pytest.MonkeyPatch):
@@ -427,6 +451,7 @@ def test_encoder_bundle(assets: Path, monkeypatch: pytest.MonkeyPatch):
         "model_family": "flash-next",
         "quantization": "u8",
         "model_shards": [entry("flash.gguf")],
+        "source_model": None,
         "projector": [entry("models/mmproj-Qwen3.8-Flash-Next-BF16.gguf")],
         "tokenizer": [],
         "template": [],
