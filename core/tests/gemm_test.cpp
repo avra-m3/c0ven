@@ -108,7 +108,7 @@ int main() {
       L.copy(dW, W.data(), W.size() * 2);
       L.copy(dX, X.data(), X.size() * 2);
       L.synchronize();
-      for (uint32_t mode : {0u, 1u}) {
+      for (uint32_t mode : {0u, 1u, 3u}) {
         std::fill(dY, dY + (size_t)s.T * s.N, NAN);
         auto k = lib.get(card, bf ? "gemm_bf16" : "gemm_f16", "gemm");
         uint32_t zero = 0;
@@ -189,6 +189,27 @@ int main() {
             failures += !bf_ok;
             std::printf("bf16 T %4u N %4u K %5u mode %u: bf16 Y %s\n", s.T, s.N, s.K, mode, bf_ok ? "ok" : "FAIL");
             rt.free(hb);
+            // FP32 Y2 (yhalf=0): bit-exact copy of Y on [y2_r0, y2_r1) and sentinel preserved outside.
+            auto *f2 = static_cast<float *>(rt.alloc_host(n16 * 4));
+            const uint32_t y2_r0 = s.T >= 2 ? s.T / 3 : 0u;
+            const uint32_t y2_r1 = s.T >= 2 ? (2 * s.T) / 3 + 1 : s.T;
+            const float sentinel = -12345.5f;
+            std::fill(f2, f2 + n16, sentinel);
+            L.launch(k, {dW, s.N, s.K, s.K, dX, s.K, dT, dY, s.N, zero, mode, scale, (uint16_t *)f2, zero, y2_r0, y2_r1},
+                     (s.N + 127) / 128, (s.T + 63) / 64, 1, 64);
+            L.synchronize();
+            bool f2_ok = true;
+            for (uint32_t t = 0; t < s.T && f2_ok; t++) {
+              const size_t off = (size_t)t * s.N;
+              if (t >= y2_r0 && t < y2_r1)
+                f2_ok = std::memcmp(dY + off, f2 + off, (size_t)s.N * 4) == 0;
+              else
+                for (uint32_t col = 0; col < s.N; col++) f2_ok &= f2[off + col] == sentinel;
+            }
+            failures += !f2_ok;
+            std::printf("bf16 T %4u N %4u K %5u mode %u: fp32 Y2 [%u,%u) %s\n", s.T, s.N, s.K, mode, y2_r0, y2_r1,
+                        f2_ok ? "PASS" : "FAIL");
+            rt.free(f2);
           }
         }
         double maxerr = 0, maxref = 0;
@@ -198,6 +219,10 @@ int main() {
             for (uint32_t i = 0; i < s.K; i++) r += wf[(size_t)n * s.K + i] * xf[(size_t)t * s.K + i];
             r *= scale;
             if (mode == 1) r = r / (1 + std::exp(-r));
+            else if (mode == 3) {
+              if (r <= 0) r = 0;
+              else { double z = 16.0 * std::tanh(r * 0.0625); r = z * z; }
+            }
             maxref = std::max(maxref, std::fabs(r));
             double e = std::fabs(r - dY[(size_t)t * s.N + n]);
             maxerr = std::isnan(e) ? INFINITY : std::max(maxerr, e);
