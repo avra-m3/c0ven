@@ -137,6 +137,7 @@ def _execute(
     launches: list[dict[str, Any]] | None = None,
     guard_fail_at: int | None = None,
     tick_start: int = 1,
+    standalone: bool = False,
 ) -> verify_resume.Progress:
     launches = [] if launches is None else launches
     overrides = overrides or {}
@@ -183,10 +184,11 @@ def _execute(
             active = False
 
     def launch(*args: Any, **kwargs: Any) -> MagicMock:
-        assert active
-        assert policy_data is not None
-        assert (root / "policy.json").read_bytes() == policy_data
-        assert parse((root / "plan.json").read_bytes())["limits"] == digest(policy_data)
+        data = (root / "policy.json").read_bytes()
+        if not standalone:
+            assert active
+            assert data == policy_data
+        assert parse((root / "plan.json").read_bytes())["limits"] == digest(data)
         record: dict[str, Any] = {
             "tree": kwargs["cwd"],
             "env": kwargs["env"],
@@ -216,7 +218,7 @@ def _execute(
         patch.object(check, "head", return_value="test"),
         patch.object(check.subprocess, "Popen", side_effect=launch),
         patch.object(check, "stop_tree"),
-        patch.object(check, "meminfo_gib", return_value=20),
+        patch.object(check, "meminfo_gib", return_value=64 if standalone else 20),
         patch.object(check, "swapped_out", return_value=0),
         patch.object(check.time, "sleep"),
         patch.object(check.time, "monotonic_ns", side_effect=itertools.count(1, 1000)),
@@ -225,6 +227,8 @@ def _execute(
         patch.object(check.http.client, "HTTPConnection") as http,
     ):
         http.return_value.getresponse.side_effect = response
+        if standalone:
+            return verify.run_standalone(root, plan_id=offline_id, swap_limit=10, reconcile_reason=reconcile)
         return verify.execute_plan(root, offline_id, "first", reserve)
 
 
@@ -255,6 +259,53 @@ def test_build_digest_tracks_runtime_artifacts_across_ctest(tmp_path: Path):
         before = build_digest(tmp_path)
         (build / name).write_text("rebuilt")
         assert build_digest(tmp_path) != before
+
+
+@pytest.mark.parametrize("more_pages", [4, 5])
+def test_standalone_resume_counts_both_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, more_pages: int):
+    b = tmp_path / "candidate"
+    _build(tmp_path)
+    _build(b)
+    (b / "reference").symlink_to(Path.cwd() / "reference")
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, "--b", str(b))
+    monkeypatch.chdir(b)
+    arm = _arm(plan)
+    with patch.object(setup, "table_of", return_value=TABLE), patch.object(setup, "draft_dir", return_value=None):
+        eligible = plan.admit(HOST, arm, arm)
+    pages = 100
+
+    def step2():
+        nonlocal pages
+        pages += 6 if pages == 100 else more_pages
+
+    with (
+        patch.object(verify.Plan, "admit_reserved", return_value=eligible),
+        patch.object(verify, "_available_gib", return_value=64),
+        patch.object(verify, "_swap_pages", side_effect=lambda: pages),
+        patch.object(verify, "_tool_version", return_value="test"),
+        patch.object(check.Check, "preflight"),
+        patch.object(check.Check, "step2", side_effect=step2),
+        patch.object(check.Check, "ctest"),
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            _execute(root, offline_id, plan, history=None, standalone=True, fail_leg=1)
+        first = parse(raw(root / "block-1-attempt-1/start.json"))["start"]
+        assert first["elapsed"] > 0
+        assert first["pages"] == 6
+
+        def resume():
+            return _execute(root, offline_id, plan, history=None, standalone=True, reconcile="confirmed stop")
+
+        if more_pages == 5:
+            with pytest.raises(ValueError, match="ineligible host boundary"):
+                resume()
+            assert not (root / "block-1-attempt-2").exists()
+        else:
+            state = resume()
+            assert state.completed
+            assert state.count == 2
+            assert state.last.pages == 10
+            assert parse(raw(root / "block-1-attempt-2/start.json"))["start"]["elapsed"] >= 2 * first["elapsed"]
 
 
 def test_abba_order_fresh_servers_and_isolated_seeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

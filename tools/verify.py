@@ -8,6 +8,7 @@ The plan records intent. Only a separate, guarded admission can freeze a resume 
 import argparse
 import fcntl
 import json
+import math
 import os
 import platform
 import re
@@ -812,24 +813,55 @@ class HostGuard:
     swap_limit: int
     started_ns: int
     started_pages: int
+    prior: Boundary
 
     @classmethod
     def start(cls, floor_gib: float, swap_limit: int) -> HostGuard:
         require(floor_gib > 0 and swap_limit >= 0, "invalid host guard")
-        return cls(floor_gib, swap_limit, time.monotonic_ns(), _swap_pages())
+        return cls(floor_gib, swap_limit, time.monotonic_ns(), _swap_pages(), Boundary(True, 0, 0))
 
     def guard(self) -> int:
         if _available_gib() < self.floor_gib:
             raise ValueError("host memory floor")
-        if _swap_pages() - self.started_pages > self.swap_limit:
+        if not 0 <= _swap_pages() - self.started_pages <= self.swap_limit - self.prior.pages:
             raise ValueError("host swap limit")
         return int(self.floor_gib * (1 << 30))
 
     def boundary(self) -> Boundary:
         elapsed = (time.monotonic_ns() - self.started_ns) / 1e9
         pages = _swap_pages() - self.started_pages
-        eligible = _available_gib() >= self.floor_gib and 0 <= pages <= self.swap_limit
-        return Boundary(eligible, elapsed, max(0, pages))
+        eligible = (
+            _available_gib() >= self.floor_gib and elapsed >= 0 and 0 <= pages <= self.swap_limit - self.prior.pages
+        )
+        return Boundary(eligible, self.prior.elapsed + elapsed, self.prior.pages + max(0, pages))
+
+
+@contextmanager
+def _standalone_guard(root: Path, floor_gib: float, swap_limit: int) -> Generator[HostGuard]:
+    # An interrupted leg has no outcome. Save its cost separately, under the reservation lock.
+    tracker = HostGuard.start(floor_gib, swap_limit)
+    count = len(list(root.glob("reservation-*")))
+    if count:
+        row = parse(raw(root / f"reservation-{count}" / "end.json"))
+        prior = Boundary(**row)
+        require(
+            prior.eligible is True
+            and type(prior.elapsed) in (int, float)
+            and math.isfinite(prior.elapsed)
+            and prior.elapsed >= 0
+            and type(prior.pages) is int
+            and 0 <= prior.pages <= swap_limit,
+            "invalid prior reservation boundary",
+        )
+        tracker.prior = prior
+    else:
+        require(not any(root.glob("block-*")), "missing reservation accounting")
+    directory = root / f"reservation-{count + 1}"
+    directory.mkdir()
+    try:
+        yield tracker
+    finally:
+        publish(directory / "end.json", encode(asdict(tracker.boundary())))
 
 
 def _build_digest(tree: Path) -> str:
@@ -951,8 +983,7 @@ def _standalone_reservation(
     swap_limit: int,
     reconcile_reason: str | None,
 ) -> Generator[Reservation]:
-    with _locked(root / ".lock"):
-        tracker = HostGuard.start(floor_gib, swap_limit)
+    with _locked(root / ".lock"), _standalone_guard(root, floor_gib, swap_limit) as tracker:
         eligible = offline.admit_reserved(tracker.guard)
         target = eligible.target
         previous_mask = os.environ.get("ZE_AFFINITY_MASK")
