@@ -332,6 +332,17 @@ Adjacent cases with the same configuration, requirement and fixed order share on
 scenarios run in one server per leg with one warm-up. Cold or state-changing cases stand alone. Each block is four
 fresh servers in order A, B, B, A.
 
+`--isolate four` adds a final ABBA block with just `four`. Choose `short`, `four` or `mixed` from a group of
+at least two selected cases. The control uses the same commands, warm-up, initial cache and request bodies.
+It has its own cost estimate and follows the same cap as other requested blocks. Without the option there is
+no extra block.
+
+The report pairs corresponding legs and compares the slowest request time for that case in each. It shows
+the grouped time's change relative to isolation. A change in either direction beyond the case's
+[quick-round spread](#checking-a-change) on any leg flags a possible order/cache effect. This screens the
+grouping, not the change's performance. A missing or deferred control gives `unknown`. Control samples stay
+out of the main metrics and do not count as additional coverage.
+
 The planner prints each block's estimate, cumulative time, mandatory or optional cases, reasons and the uncovered
 work. Without a verified timing profile every estimate is unknown, and unknown costs stay visible. `--target` is a
 soft limit in seconds (screen 240, standard 900, extended 1800 by default). `--cap` is a hard limit in seconds:

@@ -79,25 +79,32 @@ def _attempts(root: Path) -> list[Rec]:
     return rows
 
 
-def _request_rows(events: Path) -> list[Rec]:
-    if not events.exists():
-        return []
+def _request_rows(events: Path, attempt: Rec, plan_id: str | None) -> list[Rec]:
+    data = raw(events)
+    require(digest(data) == attempt["artifacts"].get("events.jsonl"), "changed event evidence")
     rows: list[Rec] = []
-    for line in events.read_bytes().splitlines():
+    for line in data.splitlines():
         if not line:
             continue
         row = parse(line)
+        if plan_id:
+            require(
+                (row["plan_id"], row["block"], row["attempt"]) == (plan_id, attempt["block"], attempt["attempt"]),
+                "foreign grouping control evidence",
+            )
         if row.get("kind") != "request":
             continue
         payload = row.get("payload", {})
         rows.append(
             {
                 "arm": row.get("arm"),
+                "leg": row["leg"],
                 "config": row.get("config"),
                 "scenario": row.get("scenario"),
                 "id": payload.get("id"),
                 "mode": payload.get("mode"),
                 "seconds": payload.get("seconds"),
+                "duration_ns": payload["finish_ns"] - payload["send_ns"],
                 "ttft": payload.get("ttft"),
                 "decode_tps": payload.get("decode_tps"),
                 "tokens": payload.get("tokens"),
@@ -106,6 +113,44 @@ def _request_rows(events: Path) -> list[Rec]:
             }
         )
     return rows
+
+
+def _grouping(control: Rec, blocks: list[Rec], requests: dict[int, list[Rec]]) -> Rec:
+    grouped: int = control["grouped"]
+    isolated: int = control["isolated"]
+    for number in (grouped, isolated):
+        if number not in requests:
+            block = blocks[number - 1]
+            reason = block["reason"] or block["planned_reason"] or block["status"]
+            if block["status"] == "complete":
+                reason = "candidate failure"
+            return dict(control, status="unknown", reason=f"block {number}: {reason}")
+
+    # Run.seconds uses the slowest request in each leg. Pair ABBA positions so opposite effects
+    # on A and B (or on the two repeats) cannot cancel one another.
+    arms: dict[str, Rec] = {}
+    for arm, legs in (("A", (1, 4)), ("B", (2, 3))):
+        samples: list[Rec] = []
+        for leg in legs:
+            times: list[int] = []
+            for number in (grouped, isolated):
+                values = [
+                    r["duration_ns"]
+                    for r in requests[number]
+                    if r["scenario"] == control["case"] and r["arm"] == arm and r["leg"] == leg
+                ]
+                if not values or not all(type(ns) is int and ns > 0 for ns in values):
+                    return dict(control, status="unknown", reason=f"missing time for block {number}, leg {leg}")
+                times.append(max(values))
+            shared, alone = times
+            samples.append(
+                dict(leg=leg, grouped_s=shared / 1e9, isolated_s=alone / 1e9, delta=(shared - alone) / alone)
+            )
+        differs = any(abs(sample["delta"]) > control["tolerance"] for sample in samples)
+        arms[arm] = dict(status="different" if differs else "equal", samples=samples)
+    flagged = any(row["status"] == "different" for row in arms.values())
+    blocks[grouped - 1]["grouping_flagged"] = flagged
+    return dict(control, status="different" if flagged else "equal", arms=arms)
 
 
 def _metrics(rows: list[Rec]) -> dict[str, Any]:
@@ -150,9 +195,22 @@ def _show(row: Rec, key: str) -> str:
 def build(root: Path) -> tuple[Rec, str]:
     """Read a run directory and return its portable report object and Markdown summary."""
     require(root.is_dir() and not root.is_symlink(), "expected a run directory")
-    offline = parse(raw(root / "offline.json"))
+    offline_data = raw(root / "offline.json")
+    offline = parse(offline_data)
     inputs = offline["inputs"]
     attempts = _attempts(root)
+    control = offline.get("grouping_control")
+    plan_id = None
+    if control and attempts:
+        admission = parse(raw(root / "admission.json"))
+        comparison = raw(root / "plan.json")
+        plan_id = digest(comparison)
+        require(
+            admission["manifest"]["offline_sha256"] == digest(offline_data)
+            and digest(encode(admission["manifest"])) == parse(comparison)["fixtures"]
+            and admission["comparison_sha256"] == plan_id,
+            "changed grouping control plan",
+        )
     blocks: list[Rec] = []
     for index, block in enumerate(offline["budget"]["blocks"], 1):
         cases = [case["workload"] for case in block["cases"]]
@@ -172,6 +230,7 @@ def build(root: Path) -> tuple[Rec, str]:
             }
         )
     metrics: dict[str, Any] = {}
+    samples: dict[int, list[Rec]] = {}
     for row in attempts:
         if row["status"] != "complete":
             continue
@@ -181,7 +240,13 @@ def build(root: Path) -> tuple[Rec, str]:
         )
         if directory is None:
             continue
-        block_metrics = _metrics(_request_rows(directory / "events.jsonl"))
+        requests = _request_rows(directory / "events.jsonl", row, plan_id)
+        if control and row["block"] in (control["grouped"], control["isolated"]):
+            if not row["candidate_failures"]:
+                samples[row["block"]] = requests
+            if row["block"] == control["isolated"]:
+                continue
+        block_metrics = _metrics(requests)
         for arm, scenarios in block_metrics.items():
             for scenario, values in scenarios.items():
                 metrics.setdefault(arm, {}).setdefault(scenario, values)
@@ -198,7 +263,7 @@ def build(root: Path) -> tuple[Rec, str]:
             "devices": len(offline["selection"]["ordinals"] or []) or "pending",
             "target": inputs["target"],
             "cap": inputs["cap"],
-            "cases": [case["workload"] for block in offline["budget"]["blocks"] for case in block["cases"]],
+            "cases": inputs["cases"],
             "skipped": inputs.get("skips", {}),
         },
         "coverage": {"blocks": blocks, "attempts": attempts},
@@ -212,6 +277,19 @@ def build(root: Path) -> tuple[Rec, str]:
         f"Devices requested: {report['plan']['devices']}.",
         f"Target: {inputs['target']:g} s. Cap: {inputs['cap'] if inputs['cap'] is not None else 'none'} s.",
         "",
+    ]
+    if control:
+        result = _grouping(control, blocks, samples)
+        report["grouping_control"] = result
+        label = f"Grouping control for {control['case']} (tolerance {control['tolerance']:.1%})"
+        if result["status"] == "unknown":
+            message = f"unknown: {result['reason']}"
+        else:
+            message = "order/cache effect; grouping flagged" if result["status"] == "different" else "within tolerance"
+            for arm, item in result["arms"].items():
+                message += f"; {arm} " + ", ".join(f"{sample['delta']:+.2%}" for sample in item["samples"])
+        lines += [f"{label}: {message}.", ""]
+    lines += [
         "| Block | Config | Cases | Status | Attempts | Slower | Candidate failures |",
         "| --- | --- | --- | --- | ---: | --- | --- |",
     ]

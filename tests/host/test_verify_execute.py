@@ -142,6 +142,7 @@ def _execute(
     tick_start: int = 1,
     standalone: bool = False,
     on_launch: Callable[[Path], None] | None = None,
+    response_delay: Callable[[int, int], float] | None = None,
 ) -> verify_resume.Progress:
     launches = [] if launches is None else launches
     overrides = overrides or {}
@@ -210,8 +211,13 @@ def _execute(
     def snapshot(raw: check.Rec):
         return check.vm.Snapshot(f"{len(launches)}:1", raw["core"])
 
+    responses: dict[int, int] = {}
+
     def response():
         leg = len(launches)
+        if response_delay:
+            responses[leg] = responses.get(leg, 0) + 1
+            sleep(response_delay(leg, responses[leg]))
         if fail_leg is not None and leg == fail_leg:
             if crash:
                 raise SystemExit
@@ -535,6 +541,89 @@ def calibrated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         assert state.completed
         gpu.reset_mock()
         yield (*args, "--history", str(root)), probe, gpu, eligible
+
+
+@pytest.mark.parametrize(
+    ("case", "delay", "expected"),
+    [("four", 1.05, "equal"), ("four", 1.15, "different"), ("mixed", 1.05, "different")],
+)
+def test_grouping_control_compares_same_arm_and_seed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, *, case: str, delay: float, expected: str
+):
+    args, probe, _, eligible = calibrated
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "cost.json").write_text('{"row_ms":1,"chunk_ms":2}')
+    options = (*args[:2], "--isolate", case)
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *options, seed=seed)
+    grouped, isolated = plan.all_served
+    index = check.QUICK.index(case)
+    assert isolated == replace(grouped, requests=(grouped.requests[index],))
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    launches: list[dict[str, Any]] = []
+
+    def latency(leg: int, request: int) -> float:
+        # Delay the first request of this case, after warm-up and the preceding grouped requests.
+        if leg <= 4 and request == 2 + sum(len(group) for group in grouped.requests[:index]):
+            return 1
+        if leg > 4 and request == 2:
+            return delay if leg in (6, 7) else 1
+        return 0
+
+    with monkeypatch.context() as work:
+        work.chdir(plan.inputs["b"])
+        state = _execute(
+            root, offline_id, plan, history=None, standalone=True, launches=launches, response_delay=latency
+        )
+    assert len(state.completed) == 2
+    assert [str(row["tree"]) for row in launches] == [plan.inputs[a] for a in "abbaabba"]
+    caches = {Path(row["env"]["ENGINE_CACHE_DIR"]) for row in launches}
+    assert len(caches) == 8
+    assert all(raw(cache / "cost.json") == raw(seed / "cost.json") for cache in caches)
+    report, summary = verify_report.build(root)
+    control = report["grouping_control"]
+    assert control["status"] == expected
+    assert control["tolerance"] == check.SPREAD[case]
+    assert control["arms"]["A"]["status"] == "equal"
+    assert control["arms"]["B"]["status"] == expected
+    assert report["coverage"]["blocks"][0]["grouping_flagged"] == (expected == "different")
+    assert ("order/cache effect" in summary) == (expected == "different")
+    assert report["plan"]["cases"] == list(check.QUICK)
+    assert report["metrics"]["B"][case]["requests"] == 8
+    priced, _, _ = _plan(
+        tmp_path, monkeypatch, *options, "--history", str(root), "--cap", "60", seed=seed, directory="priced"
+    )
+    first, second = priced.budget.blocks
+    assert first.deferred is None
+    assert second.seconds is not None
+    assert second.seconds > 40
+    assert second.deferred == "hard cap"
+
+
+def test_unpriced_grouping_control_is_unknown_under_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any
+):
+    args, probe, _, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--isolate", "mixed", "--cap", "60")
+    assert plan.budget.blocks[1].deferred == "unknown cost under hard cap"
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    launches: list[dict[str, Any]] = []
+    state = _execute(root, offline_id, plan, history=None, standalone=True, launches=launches)
+    assert len(launches) == 4
+    assert len(state.deferred) == 1
+    report, summary = verify_report.build(root)
+    assert report["grouping_control"]["status"] == "unknown"
+    assert "unknown cost under hard cap" in summary
+    assert not (root / "block-2-attempt-2").exists()
+
+
+def test_isolation_requires_grouped_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    with pytest.raises(SystemExit):
+        _plan(tmp_path, monkeypatch, "--suite", "screen", "--isolate", "short")
+    assert "must belong to a group" in capsys.readouterr().err
 
 
 def test_guard_at_second_leg_restarts_whole_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
