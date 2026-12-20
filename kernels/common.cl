@@ -173,6 +173,7 @@ REQD_SG __kernel void hc_write_read_norm_bf16(
     vstore4((ushort4)(f32_to_bf16(o.s0), f32_to_bf16(o.s1), f32_to_bf16(o.s2), f32_to_bf16(o.s3)), i4, norm1 + base);
   }
   if (reader2) {
+    barrier(CLK_LOCAL_MEM_FENCE);
     float rs2 = hc_rms(ss2, width, eps, red);
     k = 0;
     for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
