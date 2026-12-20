@@ -23,6 +23,11 @@
 static inline float post(float x, uint mode) {
   if (mode == 1) return x / (1.0f + exp(-x));
   if (mode == 2) return 1.0f / (1.0f + exp(-x));
+  if (mode == 3) {
+    if (x <= 0.0f) return 0.0f;
+    float z = 16.0f * tanh(x * 0.0625f);
+    return z * z;
+  }
   return x;
 }
 
@@ -100,16 +105,20 @@ REQD_XMX_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ld
             Y[(ulong)t * ldy + n] = r[m];
         }
       }
-      if (Y2 && yhalf && t0 + 8 * i < y2_r1 && t0 + 8 * i + 8 > y2_r0) {
-        const bool y2_blk = (ldy % 8 == 0) && (((ulong)Y2) % 16 == 0) && col0 + 8 <= N;
+      if (Y2 && t0 + 8 * i < y2_r1 && t0 + 8 * i + 8 > y2_r0) {
+        const bool y2_blk = yhalf && (ldy % 8 == 0) && (((ulong)Y2) % 16 == 0) && col0 + 8 <= N;
         for (uint m = 0; m < 8; m++) {
           const uint t = t0 + 8 * i + m;
           if (t >= T) break;
           if (t < y2_r0 || t >= y2_r1) continue;
-          if (y2_blk)
-            intel_sub_group_block_write_us(Y2 + (ulong)t * ldy + col0, h[m]);
-          else if (n < N)
-            Y2[(ulong)t * ldy + n] = h[m];
+          if (yhalf) {
+            if (y2_blk)
+              intel_sub_group_block_write_us(Y2 + (ulong)t * ldy + col0, h[m]);
+            else if (n < N)
+              Y2[(ulong)t * ldy + n] = h[m];
+          } else if (n < N) {
+            ((__global float *)Y2)[(ulong)t * ldy + n] = r[m];
+          }
         }
       }
     }
