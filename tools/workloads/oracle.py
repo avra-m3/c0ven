@@ -176,6 +176,18 @@ def _required_done(required: tuple[Call, ...], executed: list[str]) -> bool:
     return all(any(key == _key(call) for key in pending) for call in required)
 
 
+def check_call(fixture: Fixture, call: Call) -> tuple[Literal["incorrect", "unsupported"] | None, str | None]:
+    """Whether a normalized call may use the fixture: None when it matches a saved result, else its failure."""
+    schema = _schema(fixture, call.name)
+    if schema is None:
+        return "unsupported", f"unknown tool {call.name}"
+    if not _validate(call.arguments, schema, call.name):
+        return "incorrect", f"invalid arguments for {call.name}"
+    if _key(call) not in fixture.saved_results:
+        return "unsupported", f"no saved result for {call.name}"
+    return None, None
+
+
 def replay(fixture: Fixture, turns: list[Row]) -> Outcome:
     """Run model turns against saved results only and check the required calls and independent final answer.
 
@@ -195,13 +207,9 @@ def replay(fixture: Fixture, turns: list[Row]) -> Outcome:
                     call = parse_call(raw)
                 except ValueError as exc:
                     return Outcome("incorrect", tuple(messages), str(exc))
-                schema = _schema(fixture, call.name)
-                if schema is None:
-                    return Outcome("unsupported", tuple(messages), f"unknown tool {call.name}")
-                if not _validate(call.arguments, schema, call.name):
-                    return Outcome("incorrect", tuple(messages), f"invalid arguments for {call.name}")
-                if _key(call) not in fixture.saved_results:
-                    return Outcome("unsupported", tuple(messages), f"no saved result for {call.name}")
+                failure, reason = check_call(fixture, call)
+                if failure is not None:
+                    return Outcome(failure, tuple(messages), reason)
                 parsed.append(call)
             base = len(messages)
             assistant_calls = [
