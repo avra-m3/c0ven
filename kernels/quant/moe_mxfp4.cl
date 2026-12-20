@@ -37,13 +37,15 @@ kernel void moe_decode_join(global const uchar *mask, uint ranks, global const u
 }
 
 // Gather in product order. Assignment numbers keep their original row and rank across tiles.
-// Groups (width / 128, assignments), 128. Decode needs float input for quantize_a8.
+// Groups (width / 256, assignments), 64 (ushort4 vectorized). Decode needs float input for quantize_a8.
 kernel void moe_gather_bf16(global const ushort *x, global const uint *asg, uint ranks, uint width,
                             uint decode, global void *dst) {
-  uint a = get_group_id(1), i = get_global_id(0);
-  float v = bf16_to_f32(x[(ulong)(asg[a] / ranks) * width + i]);
-  if (decode) ((global float *)dst)[a * width + i] = v;
-  else ((global half *)dst)[a * width + i] = convert_half_rte(v);
+  uint a = get_group_id(1), i4 = get_global_id(0);
+  uint src_row = asg[a] / ranks;
+  ushort4 xv = vload4(i4, x + (ulong)src_row * width);
+  float4 v = (float4)(bf16_to_f32(xv.s0), bf16_to_f32(xv.s1), bf16_to_f32(xv.s2), bf16_to_f32(xv.s3));
+  if (decode) vstore4(v, i4, (global float *)dst + (ulong)a * width);
+  else vstore4(convert_half4_rte(v), i4, (global half *)dst + (ulong)a * width);
 }
 
 // Only resident assignments have a source row. Leave the other ranks for the miss path.
@@ -126,6 +128,115 @@ static inline void product_tile(global const uchar *codes, MoeTile t, uint N, ui
   for (uint i = 0; i < 4 * chunks; i++)
     for (uint j = 0; j < 8; j++)
       if (8 * i + j < t.count) y[(ulong)(t.start + 8 * i + j) * N + r] = acc[i][j];
+}
+
+static inline half8 unpack8_fast(uint q, bool fast_e, half hs, float fs, local const half2 *pairs) {
+  half8 w = (half8)(pairs[q & 255], pairs[(q >> 8) & 255], pairs[(q >> 16) & 255], pairs[q >> 24]);
+  if (fast_e) return w * hs;
+  return convert_half8_rte(convert_float8(w) * fs);
+}
+
+// TN=1, 8 subgroups/WG (128 output cols/WG, 128 GRF): 2D block-read transpose of MXFP4 codes (2 blocks = 64 weights/row
+// per load), shared SLM pairs[256] LUT across 8 subgroups, and fast FP16 power-of-2 scale.
+// Fused W1 + softcapped_relu2 -> FP16 output (mode=1), or W2 + indirect scatter -> FP32 output (mode=2).
+// Requires N % 128 == 0 and K % 128 == 0 (codes pitch = K / 2 is a multiple of 64 bytes).
+static inline void product_tile_fused(global const uchar *codes, MoeTile t, uint N, uint K, global const half *x,
+                                      global void *y, global const uint *asg, local const half2 *pairs,
+                                      const uint chunks, const uint mode) {
+  const uint col0 = get_group_id(0) * 128 + sg_id() * SG_SIZE;
+  const uint lane = sg_lane();
+  const uint r = col0 + lane;
+  const uint kb = K / 32;
+  const uint pitch = K / 2;
+  global const uchar *scales = codes + (ulong)N * pitch;
+  float8 acc[MOE_TILE / 8];
+  for (uint i = 0; i < 4 * chunks; i++) acc[i] = (float8)0;
+  for (uint u = 0; u < kb; u += 2) {
+    uint q8[8];
+    sg_load_cols16((global const ushort *)codes, pitch, N, pitch, 4 * u, col0, q8);
+    const ushort e2 = ld_u16(scales + (ulong)r * kb + u);
+    __attribute__((opencl_unroll_hint)) for (uint bu = 0; bu < 2; bu++) {
+      const uint e = bu == 0 ? (e2 & 255u) : (e2 >> 8);
+      const bool fast_e = (e >= 113u && e <= 140u);
+      const half hs = fast_e ? as_half((ushort)((e - 112u) << 10)) : (half)0;
+      const float fs = fast_e ? 0.0f : scale_f32(e);
+      __attribute__((opencl_unroll_hint)) for (uint h = 0; h < 2; h++) {
+        const uint qlo = q8[4 * bu + 2 * h];
+        const uint qhi = q8[4 * bu + 2 * h + 1];
+        const int8 w = as_int8((half16)(unpack8_fast(qlo, fast_e, hs, fs, pairs),
+                                        unpack8_fast(qhi, fast_e, hs, fs, pairs)));
+        for (uint c = 0; c < chunks; c++) {
+          ushort a[32];
+          sg_load_rows32((global const ushort *)x, K * 2, t.start + t.count, K * 2, 32 * (u + bu) + 16 * h,
+                         t.start + 32 * c, a);
+          const uint rem = t.count - 32 * c;
+          acc[4 * c + 0] = dpas_f16(as_short8(vload8(0, a)), w, acc[4 * c + 0]);
+          if (rem > 8)  acc[4 * c + 1] = dpas_f16(as_short8(vload8(1, a)), w, acc[4 * c + 1]);
+          if (rem > 16) acc[4 * c + 2] = dpas_f16(as_short8(vload8(2, a)), w, acc[4 * c + 2]);
+          if (rem > 24) acc[4 * c + 3] = dpas_f16(as_short8(vload8(3, a)), w, acc[4 * c + 3]);
+        }
+      }
+    }
+  }
+  if (mode == 1) {
+    global half *yh = (global half *)y;
+    const uint ypitch = N * 2;
+    for (uint i = 0; i < 4 * chunks; i++) {
+      if (8 * i >= t.count) break;
+      float v[8];
+      vstore8(acc[i], 0, v);
+      for (uint j = 0; j < 8; j++) {
+        float x = v[j];
+        if (x <= 0.0f) {
+          v[j] = 0.0f;
+        } else {
+          float z = 16.0f * tanh(x * 0.0625f);
+          v[j] = z * z;
+        }
+      }
+      sg_store_f16_8x16(yh, ypitch, t.start + t.count, ypitch, (int)col0, (int)(t.start + 8 * i), vload8(0, v));
+    }
+  } else {
+    global float *yf = (global float *)y;
+    for (uint i = 0; i < 4 * chunks; i++) {
+      float v[8];
+      vstore8(acc[i], 0, v);
+      for (uint j = 0; j < 8; j++) {
+        const uint m = 8 * i + j;
+        if (m < t.count) yf[(ulong)asg[t.start + m] * N + r] = v[j];
+      }
+    }
+  }
+}
+
+REQD_SG __attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void moe_mxfp4_w1_act(global const uchar *cache, ulong slot_bytes, ulong matrix_offset,
+                             global const MoeTile *tiles, global const uint *ntiles, uint N, uint K,
+                             global const half *x, global half *y) {
+  if (get_group_id(1) >= *ntiles) return;
+  local half2 pairs[256];
+  init_pairs(pairs);
+  MoeTile t = tiles[get_group_id(1)];
+  global const uchar *codes = cache + (ulong)t.slot * slot_bytes + matrix_offset;
+  if (t.count <= 32)
+    product_tile_fused(codes, t, N, K, x, y, 0, pairs, 1, 1);
+  else
+    product_tile_fused(codes, t, N, K, x, y, 0, pairs, 2, 1);
+}
+
+REQD_SG __attribute__((reqd_work_group_size(128, 1, 1)))
+kernel void moe_mxfp4_w2_scatter(global const uchar *cache, ulong slot_bytes, ulong matrix_offset,
+                                 global const MoeTile *tiles, global const uint *ntiles, uint N, uint K,
+                                 global const half *x, global const uint *asg, global float *y) {
+  if (get_group_id(1) >= *ntiles) return;
+  local half2 pairs[256];
+  init_pairs(pairs);
+  MoeTile t = tiles[get_group_id(1)];
+  global const uchar *codes = cache + (ulong)t.slot * slot_bytes + matrix_offset;
+  if (t.count <= 32)
+    product_tile_fused(codes, t, N, K, x, y, asg, pairs, 1, 2);
+  else
+    product_tile_fused(codes, t, N, K, x, y, asg, pairs, 2, 2);
 }
 
 REQD_SG __attribute__((reqd_work_group_size(64, 1, 1)))
