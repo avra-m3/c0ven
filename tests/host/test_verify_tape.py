@@ -18,6 +18,7 @@ from tools.verify_tape import (
     evaluate_experiment,
     identity_differences,
     measured_break_even,
+    record_tape,
     validate_restore,
 )
 
@@ -56,6 +57,25 @@ def _run(*, restored: bool = False, token: int = 10, logit: float = 1.0, identit
         reset_s=0.05,
         load_s=2.0,
     )
+
+
+def test_tape_records_unforced_scores_before_advancing_each_forced_token():
+    order: list[str] = []
+
+    def score(position: int, before: tuple[int, ...]) -> tuple[Score, ...]:
+        order.append(f"score:{position}:{before}")
+        return (Score(99, 0.5),)
+
+    def advance(position: int, token: int) -> tuple[int, ...]:
+        order.append(f"advance:{position}:{token}")
+        return (token + 1,)
+
+    steps = record_tape((1, 2), (10, 11), score=score, advance=advance)
+    assert order == ["score:2:(1, 2)", "advance:2:10", "score:3:(1, 2, 10)", "advance:3:11"]
+    assert [(s.position, s.token, s.scores, s.drafts) for s in steps] == [
+        (2, 10, (Score(99, 0.5),), (11,)),
+        (3, 11, (Score(99, 0.5),), (12,)),
+    ]
 
 
 def test_matching_restore_accepts_but_stays_diagnostic():

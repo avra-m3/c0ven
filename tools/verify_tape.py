@@ -8,7 +8,7 @@ restore resets drafting and omits the last row's logits, so acceptance never ena
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 REUSE_FOR_ACCEPTANCE = False
@@ -44,6 +44,29 @@ class Step:
     token: int
     scores: tuple[Score, ...] | None
     drafts: tuple[int, ...] = ()
+
+
+def record_tape(
+    prefix: Sequence[int],
+    continuation: Sequence[int],
+    *,
+    score: Callable[[int, tuple[int, ...]], tuple[Score, ...] | None],
+    advance: Callable[[int, int], tuple[int, ...]],
+) -> tuple[Step, ...]:
+    """Record unforced scores and draft proposals before advancing each forced token in order.
+
+    `score(position, tokens_before)` returns the unforced target candidates before the step; `advance(position,
+    token)` feeds the fixed token and returns the draft proposals observed. Raising leaves the partial tape out.
+    """
+    steps: list[Step] = []
+    before = list(prefix)
+    for offset, token in enumerate(continuation):
+        position = len(prefix) + offset
+        scores = score(position, tuple(before))
+        drafts = advance(position, token)
+        steps.append(Step(position, token, scores, drafts))
+        before.append(token)
+    return tuple(steps)
 
 
 @dataclass(frozen=True)
