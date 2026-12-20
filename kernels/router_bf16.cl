@@ -51,6 +51,18 @@ __kernel void route_sum(__global const float *products, __global const float *pr
   sum[i] = f32_to_bf16(v);
 }
 
+// Local weighted reduction of one card's [n, 10, 768] expert products into [n, 768] FP32.
+__kernel void route_sum_local(__global const float *products, __global const float *weights,
+                              __global float *out) {
+  uint i = get_global_id(0), row = i / 768, col = i % 768;
+  float v = 0;
+  for (uint k = 0; k < RT_USED; k++) {
+    uint job = row * RT_USED + k;
+    v = fma(products[job * 768 + col], weights[job], v);
+  }
+  out[i] = v;
+}
+
 __kernel void route_add(__global const ushort *shared_out, __global const ushort *up,
                         __global ushort *output) {
   uint i = get_global_id(0);

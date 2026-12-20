@@ -283,10 +283,12 @@ struct Moe::Impl {
     } else if (!jobs.empty()) {
       transfers.emplace(first.staging(), weights.backing(), entries, jobs, t, second ? &second->staging() : nullptr);
     }
-    record([&](uint32_t c, Lane &l, ze::List &list) {
-      l.router.project_input(list, layer, batch(l), draft ? l.read : l.norm, l.down);
-      if (!c && !prompt && !jobs.empty()) list.copy(input, l.down, D * sizeof(uint16_t));
-    });
+    if (!prompt) {
+      record([&](uint32_t c, Lane &l, ze::List &list) {
+        l.router.project_input(list, layer, batch(l), draft ? l.read : l.norm, l.down);
+        if (!c && !jobs.empty()) list.copy(input, l.down, D * sizeof(uint16_t));
+      });
+    }
     std::future<MissStats> future;
     if (!prompt) future = misses.execute(input, host);
     auto finish = [&](uint32_t c, Lane &l, ze::List &list) {
@@ -295,11 +297,14 @@ struct Moe::Impl {
     // Submit the expert products and independent shared branch together. Decode needs
     // host results only when the reduction reads the missed ranks in host USM.
     const bool finish_in_pair = pair && (prompt || jobs.empty());
+    const bool compact_prompt = pair && prompt;
     if (pair) pair->begin();
     else resident->reset_list();
     for (uint32_t c = 0; c < io.size(); ++c) {
       auto &l = lane(c);
       auto &list = pair ? pair->list(c) : *resident;
+      if (prompt)
+        l.router.project_input(list, layer, batch(l), draft ? l.read : l.norm, l.down);
       list.timestamp(l.ts);
       list.barrier();
       // Draft feedback amplifies A8 rounding before W1. Keep both products on the prompt FP16 tiles.
@@ -310,12 +315,29 @@ struct Moe::Impl {
         l.router.hc.rms(list, n, io[c].post, prefix + "ffn_norm", l.norm);
       else
         l.router.hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", l.read, l.norm);
-      if (pair)
+      if (compact_prompt) {
+        auto *out_pkt = l.remote + size_t(n) * (D + E);
+        l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D);
+      } else if (pair) {
         l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, l.products + n * K * D);
-      else
+      } else {
         l.ffn.record(list, layer + 1, true, n, counts, l.norm, l.scratch, l.shared);
+      }
       if (transfers) transfers->record(list, l.gpu, n, l.down, l.products, hits.size(), c);
-      if (pair) {
+      if (compact_prompt) {
+        auto &hc = l.router.hc;
+        auto *out_pkt = l.remote + size_t(n) * (D + E);
+        list.launch(hc.lib.get(c, "router_bf16", "route_sum_local"),
+                    {l.products, l.gate.weights, out_pkt}, n * D / 128, 1, 1, 128);
+        pair->exchange(c, 0, lane(1 - c).remote, out_pkt, size_t(n) * (D + E) * sizeof(float));
+        auto *p0 = c ? l.remote : out_pkt, *p1 = c ? out_pkt : l.remote;
+        list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"), {p0, p1, io[c].sum}, n * D / 64, 1, 1, 64);
+        list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"),
+                    {p0 + size_t(n) * D, p1 + size_t(n) * D, l.shared}, n * E / 64, 1, 1, 64);
+        l.router.finish(list, layer, {n, counts, l.scratch.down, ntok}, io[c].sum, l.latent, l.up);
+        list.launch(hc.lib.get(c, "router_bf16", "route_add"), {l.shared, l.up, io[c].output},
+                    n * E / 128, 1, 1, 128);
+      } else if (pair) {
         pair->exchange(c, 0, lane(1 - c).remote, l.products, size_t(n) * (K * D + E) * sizeof(float));
         const auto offset = n * K * D;
         list.launch(l.router.hc.lib.get(c, "common_r8", "sum_pair_bf16"),

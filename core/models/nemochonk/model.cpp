@@ -256,7 +256,7 @@ class Nano final : public Model, public NativeDraft {
       pair->begin();
     }
     MoeTimes total;
-    double moe_ms = 0, moe_wait_ms = 0;
+    double moe_ms = 0, moe_wait_ms = 0, gdp_ms = 0, mqa_ms = 0, dense_ms = 0;
     const auto start = bench ? Clock::now() : Clock::time_point{};
     Pair *chain = pair && !prompt ? &*pair : nullptr;
     ChainTimes timing{start};
@@ -310,6 +310,7 @@ class Nano final : public Model, public NativeDraft {
         }
         account(i, t);
       } else {
+        const auto before_nm = bench ? Clock::now() : Clock::time_point{};
         record([&](ze::List &q, Lane &d, const Connections &h) {
           if (pattern[i + 1] == 'E') q.copy(d.shortcut, d.residual, bytes);
           h.read(q, n, d.residual, base + "_connection.reader", base + "_norm", d.collapsed, d.norm);
@@ -322,12 +323,17 @@ class Nano final : public Model, public NativeDraft {
         if (chain && tag == '-') ++round;
         if (tag != '-') {
           if (!chain) flush();
+          const auto before_mix = bench ? Clock::now() : Clock::time_point{};
           if (parity && tag == '*') parity->capture(mixers, pos, n, batch);
           if (pair)
             mixers.run_pair(i, pos, n, prompt, a.norm, b.norm, a.block, b.block, slot, chain, &round, batch);
           else
             mixers.run(i, pos, n, prompt, a.norm, a.block, nullptr, slot);
           if (parity && tag == '*') parity->cells(pos, n, chain, batch);
+          if (bench) (tag == '*' ? mqa_ms : gdp_ms) += Ms(Clock::now() - before_mix).count();
+        } else if (bench && !chain) {
+          flush();
+          dense_ms += Ms(Clock::now() - before_nm).count();
         }
       }
       record([&](ze::List &q, Lane &d, const Connections &h) {
@@ -412,15 +418,16 @@ class Nano final : public Model, public NativeDraft {
       pair->begin();
     }
     std::fprintf(stderr,
-                 "NANO_BENCH pos=%u slot=%u rows=%u prompt=%d wall_ms=%.6f non_moe_ms=%.6f moe_ms=%.6f "
+                 "NANO_BENCH pos=%u slot=%u rows=%u prompt=%d wall_ms=%.6f non_moe_ms=%.6f (gdp=%.1f mqa=%.1f dense=%.1f) moe_ms=%.6f "
                  "host_wait_ms=%.6f moe_host_wait_ms=%.6f waits=%zu traced=%d launches=%zu dropped=%zu "
                  "gpu=%u host=%u disk=%u gpu_bytes=%" PRIu64 " host_bytes=%" PRIu64 " disk_bytes=%" PRIu64
                  " gpu_ms=%.6f cpu_ms=%.6f read_ms=%.6f wait_ms=%.6f overlap_ms=%.6f read_overlap_ms=%.6f "
                  "join_ms=%.6f moe_wall_ms=%.6f\n",
-                 pos, slot, n, int(prompt), wall_ms, wall_ms - moe_ms, moe_ms, profile->wait_ms, moe_wait_ms,
-                 profile->waits, int(detail), profile->launches.size(), profile->dropped, total.gpu, total.host,
-                 total.disk, total.gpu_bytes, total.host_bytes, total.disk_bytes, total.gpu_ms, total.cpu_ms,
-                 total.read_ms, total.wait_ms, total.overlap_ms, total.read_overlap_ms, total.join_ms, total.wall_ms);
+                 pos, slot, n, int(prompt), wall_ms, wall_ms - moe_ms, gdp_ms, mqa_ms, dense_ms, moe_ms,
+                 profile->wait_ms, moe_wait_ms, profile->waits, int(detail), profile->launches.size(), profile->dropped,
+                 total.gpu, total.host, total.disk, total.gpu_bytes, total.host_bytes, total.disk_bytes, total.gpu_ms,
+                 total.cpu_ms, total.read_ms, total.wait_ms, total.overlap_ms, total.read_overlap_ms, total.join_ms,
+                 total.wall_ms);
     if (detail) {
       trace_pos = UINT32_MAX;
       const auto &card = rt.cards()[0];
