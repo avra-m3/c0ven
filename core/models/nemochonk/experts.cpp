@@ -151,7 +151,7 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
     list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_gather_bf16"),
                 {input, asg, ranks, width, uint32_t(decode), src}, width / 128, n, 1, 128);
 
-    if (!decode && (s.local_hidden % 64 == 0) && (width % 64 == 0)) {
+    if (!decode && (s.local_hidden % 128 == 0) && (width % 128 == 0)) {
       // Prompt fused path: W1 + softcapped_relu2 -> FP16 into fp (reused as half buffer),
       // then W2 + indirect scatter directly into output (drops ffn_activate4 + moe_scatter_f32).
       list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_mxfp4_w1_act"),
