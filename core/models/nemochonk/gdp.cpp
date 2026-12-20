@@ -33,45 +33,53 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   mv("w_beta.weight", h * updates, E, input, s.b, h * updates);
   if (!prompt || rows <= 8)
     list.launch(kernel("gdn_project"), {s.m, s.projected}, c / 128, rows, 1, 128);
-  if (prompt && rows > 8) {
-    list.launch(kernel("p_gdn_conv_bf16"),
+  const bool use_wy = prompt && rows >= 32 && s.wy_u16 && s.wy_max_chunks;
+  if (use_wy) {
+    list.launch(kernel("gdn_gates_bf16"), {s.a, s.b, weight("decay.A_log"), weight("decay.dt_bias"), s.gb, h},
+                1, rows, 1, 32);
+    auto wy = [&](const char *name) { return lib.get(card, "gdp_chunk", name); };
+    list.launch(wy("p_gdp_conv_pack_wy"),
                 {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
-                 cache.history, s.u, q, rows},
+                 cache.history, s.gb, h, rows, s.wy_u16, s.wy_gb},
                 c / key, (rows + 63) / 64, 1, key);
+    list.launch(kernel("gdn_save_bf16"), {s.projected, rows, cache.history, cache.step, cache.slot_bytes, cache.window_history},
+                c / 128, 1, 1, 128);
+    const uint32_t total_steps = rows * updates;
+    const uint32_t chunks = (total_steps + 63) / 64;
+    const uint32_t wy_nch = h * (2 * key + value);
+    list.launch(wy("p_gdp_wy_prep"),
+                {s.wy_u16, wy_nch, s.wy_gb, h, total_steps, s.wy_w16, s.wy_u, uint64_t(total_steps),
+                 s.wy_kt16, s.wy_gam, s.wy_max_chunks},
+                h, chunks, 1, 128);
+    list.launch(wy("p_gdp_state_recur"),
+                {s.wy_u16, wy_nch, s.wy_w16, s.wy_u, uint64_t(total_steps), cache.state, h, total_steps,
+                 s.wy_raw16, s.wy_kt16, s.wy_gam, s.wy_max_chunks},
+                h, value / 32, 1, 64);
+    list.launch(wy("p_gdp_intra_raw"),
+                {s.wy_u16, wy_nch, s.wy_gb, s.wy_u, uint64_t(total_steps), h, total_steps, s.wy_raw16, s.raw},
+                h, chunks, 1, 64);
   } else {
-    list.launch(kernel("gdn_conv_bf16"),
-                {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
-                 cache.history, s.u, q, cache.step, cache.slot_bytes}, c / key, rows, 1, key);
-  }
-  list.launch(kernel("gdn_save_bf16"), {s.projected, rows, cache.history, cache.step, cache.slot_bytes, cache.window_history},
-              c / 128, prompt ? 1 : rows, 1, 128);
-  list.launch(kernel("gdn_gates_bf16"), {s.a, s.b, weight("decay.A_log"), weight("decay.dt_bias"), s.gb, h},
-              1, rows, 1, 32);
-  if (prompt) {
-    if (rows >= 32 && s.wy_u16 && s.wy_max_chunks) {
-      const uint32_t total_steps = rows * updates;
-      const uint32_t chunks = (total_steps + 63) / 64;
-      const uint32_t wy_nch = h * (2 * key + value);
-      auto wy = [&](const char *name) { return lib.get(card, "gdp_chunk", name); };
-      list.launch(wy("p_gdp_pack_wy"), {s.u, c, s.gb, h, s.wy_u16, s.wy_gb}, h, rows, 1, key);
-      list.launch(wy("p_gdp_wy_prep"),
-                  {s.wy_u16, wy_nch, s.wy_gb, h, total_steps, s.wy_w16, s.wy_u, uint64_t(total_steps),
-                   s.wy_kt16, s.wy_gam, s.wy_max_chunks},
-                  h, chunks, 1, 128);
-      list.launch(wy("p_gdp_state_recur"),
-                  {s.wy_u16, wy_nch, s.wy_w16, s.wy_u, uint64_t(total_steps), cache.state, h, total_steps,
-                   s.wy_raw16, s.wy_kt16, s.wy_gam, s.wy_max_chunks},
-                  h, value / 32, 1, 64);
-      list.launch(wy("p_gdp_intra_raw"),
-                  {s.wy_u16, wy_nch, s.wy_gb, s.wy_u, uint64_t(total_steps), h, total_steps, s.wy_raw16, s.raw},
-                  h, chunks, 1, 64);
+    if (prompt && rows > 8) {
+      list.launch(kernel("p_gdn_conv_bf16"),
+                  {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
+                   cache.history, s.u, q, rows},
+                  c / key, (rows + 63) / 64, 1, key);
     } else {
+      list.launch(kernel("gdn_conv_bf16"),
+                  {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
+                   cache.history, s.u, q, cache.step, cache.slot_bytes}, c / key, rows, 1, key);
+    }
+    list.launch(kernel("gdn_save_bf16"), {s.projected, rows, cache.history, cache.step, cache.slot_bytes, cache.window_history},
+                c / 128, prompt ? 1 : rows, 1, 128);
+    list.launch(kernel("gdn_gates_bf16"), {s.a, s.b, weight("decay.A_log"), weight("decay.dt_bias"), s.gb, h},
+                1, rows, 1, 32);
+    if (prompt) {
       list.launch(kernel("p_gdn_recur"), {s.u, c, s.gb, cache.state, uint64_t(v * key), h, h, prompt, s.raw},
                   v / 16, 1, 1, 64);
+    } else {
+      list.launch(kernel("gdn_decode"), {s.u, s.gb, cache.state, s.raw, cache.step, cache.slot_bytes, cache.window_state},
+                  h, rows, 1, value * 4);
     }
-  } else {
-    list.launch(kernel("gdn_decode"), {s.u, s.gb, cache.state, s.raw, cache.step, cache.slot_bytes, cache.window_state},
-                h, rows, 1, value * 4);
   }
   auto *norm = weight("o_norm.weight") + card * v * sizeof(uint16_t);
   list.launch(kernel("gdn_gated_bf16"), {s.raw, s.z, norm, s.gated}, h, rows, 1, value);

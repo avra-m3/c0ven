@@ -17,9 +17,9 @@
 namespace engine::nemochonk {
 namespace {
 
-constexpr uint32_t tile = 512, index_dim = 128;
+constexpr uint32_t tile = 512, gdp_tile = 1024, index_dim = 128;
 constexpr size_t gdp_layers = 32, mqa_layers = 8;
-static_assert(GDP::E == MQA::E && tile % 8 == 0);
+static_assert(GDP::E == MQA::E && tile % 8 == 0 && gdp_tile % 8 == 0);
 
 template <unsigned cards>
 struct Recurrent {
@@ -34,12 +34,12 @@ static_assert(sizeof(Recurrent<1>) == 2 * sizeof(Recurrent<2>));
 template <unsigned cards>
 struct GdpTile {
   static constexpr auto h = GDP::heads / cards, c = GDP::C / cards, v = GDP::V / cards;
-  static constexpr uint32_t wy_steps = tile * GDP::updates;
+  static constexpr uint32_t wy_steps = gdp_tile * GDP::updates;
   static constexpr uint32_t wy_chunks = (wy_steps + 63) / 64;
   static constexpr uint32_t wy_nch = h * (2 * GDP::key + GDP::value);
-  float channels[tile * c], z[tile * v], a[tile * h], b[tile * h * GDP::updates];
-  float gb[tile * h * (1 + GDP::updates)], raw[tile * v];
-  alignas(64) uint16_t projected[tile * c], gated[tile * v];
+  float channels[gdp_tile * c], z[gdp_tile * v], a[gdp_tile * h], b[gdp_tile * h * GDP::updates];
+  float gb[gdp_tile * h * (1 + GDP::updates)], raw[gdp_tile * v];
+  alignas(64) uint16_t projected[gdp_tile * c], gated[gdp_tile * v];
   alignas(64) uint16_t wy_u16[wy_steps * wy_nch];
   alignas(64) uint16_t wy_w16[h * wy_steps * GDP::key];
   alignas(64) uint16_t wy_u[h * wy_steps * GDP::value];
@@ -72,13 +72,13 @@ struct MqaTile {
 
 struct ExchangeTile {
   // Round k+1's peer signal follows consumption of round k, so k+2 may reuse its destination.
-  static constexpr size_t words = tile * std::max(MQA::budget * 2, MQA::E);
+  static constexpr size_t words = std::max<size_t>(tile * MQA::budget * 2, gdp_tile * GDP::E);
   float remote[2][words], local[words];
 };
 
 struct Plans {
   PromptPlan prompt;
-  uint32_t counts[tile / 8];
+  uint32_t counts[gdp_tile / 8];
 };
 
 struct Allocation {
@@ -492,8 +492,9 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
   auto *commands = chain ? chain : pair.get();
   if (pair && !chain) pair->begin();
   uint32_t round = chain ? *next_round : 0;
+  const uint32_t step_tile = first.index ? tile : gdp_tile;
   for (uint32_t r = 0; r < n; ++plan) {
-    const auto rows = std::min(tile, n - r);
+    const auto rows = std::min(step_tile, n - r);
     const auto length = pos + r + (batch ? 1 : rows);
     const bool sparse = first.index && length > MQA::budget;
     plan->prompt = {rows, pos + r, 0, 0};

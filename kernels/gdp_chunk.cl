@@ -3,13 +3,15 @@
 //   step 3*t + 0: (q=0,   k=k_{t,0}, v=v_{t,0}, g=g_t, beta=beta_{t,0})
 //   step 3*t + 1: (q=0,   k=k_{t,1}, v=v_{t,1}, g=0,   beta=beta_{t,1})
 //   step 3*t + 2: (q=q_t, k=k_{t,2}, v=v_{t,2}, g=0,   beta=beta_{t,2}) -> raw[t]
-#include "builtins.h"
-#include "step.h"
-
 #define GDN_K 128
 #define GDN_V 64
 #define GDN_U 3
 #define GDN_CHUNK 64
+
+#include "builtins.h"
+#include "nano_gdn.h"
+#include "nano_hc.h"
+#include "step.h"
 
 #ifndef ENGINE_HPG
 
@@ -25,6 +27,63 @@ static inline float f8_get(float8 v, uint m) {
     case 5: return v.s5;
     case 6: return v.s6;
     default: return v.s7;
+  }
+}
+
+// Fused 64-token sliding-window conv1d + SiLU + Q/K L2 norm -> direct FP16 WY u16 + gb3.
+// Grid: (src_nch / 128, ceil(rows / 64), 1), local: 128.
+REQD_SG __kernel void p_gdp_conv_pack_wy(__global const ushort *x, __global const ushort *qw,
+                                         __global const ushort *kw, __global const ushort *vw,
+                                         __global const ushort *history, __global const float *gb,
+                                         uint nvh, uint rows, __global half *u16, __global float *gb3) {
+  __local float red[64];
+  const uint g = get_group_id(0), lid = get_local_id(0);
+  const uint c = g * 128 + lid;
+  const uint t0 = get_group_id(1) * 64;
+  if (t0 >= rows) return;
+  const uint len = min(64u, rows - t0);
+  const uint q_width = nvh * GDN_K;
+  const uint end_k = (1 + GDN_U) * q_width;
+  const uint channels = get_num_groups(0) * 128;
+  const uint dst_nch = nvh * (2 * GDN_K + GDN_V);
+  __global const ushort *w = c < q_width ? qw + c * 4 :
+                             c < end_k ? kw + (c - q_width) * 4 : vw + (c - end_k) * 4;
+  const float4 taps = (float4)(bf16_to_f32(w[0]), bf16_to_f32(w[1]), bf16_to_f32(w[2]), bf16_to_f32(w[3]));
+#define LOAD_X(r) bf16_to_f32((r) < 0 ? history[(uint)((r) + 3) * channels + c] : x[(ulong)(r) * channels + c])
+  float v0 = LOAD_X((int)t0 - 3);
+  float v1 = LOAD_X((int)t0 - 2);
+  float v2 = LOAD_X((int)t0 - 1);
+#undef LOAD_X
+  for (uint dt = 0; dt < len; dt++) {
+    const uint t = t0 + dt;
+    float v3 = bf16_to_f32(x[(ulong)t * channels + c]);
+    float a = hc_round(gdn_conv4(taps, (float4)(v0, v1, v2, v3)));
+    float v = hc_round(a / (1.0f + exp(-a)));
+    if (c < end_k) v *= rsqrt(wg_sum(v * v, red) + 1e-6f);
+    const half vh = convert_half(v);
+    if (g < nvh) {
+      const ulong step0 = (ulong)t * GDN_U;
+      u16[(step0 + 0) * dst_nch + g * GDN_K + lid] = (half)0.0h;
+      u16[(step0 + 1) * dst_nch + g * GDN_K + lid] = (half)0.0h;
+      u16[(step0 + 2) * dst_nch + g * GDN_K + lid] = vh;
+      if (lid == 0) {
+        __global const float *gr = gb + (ulong)t * (1 + GDN_U) * nvh;
+        for (uint s = 0; s < GDN_U; s++) {
+          gb3[(step0 + s) * 2 * nvh + g] = (s == 0) ? gr[g] : 0.0f;
+          gb3[(step0 + s) * 2 * nvh + nvh + g] = gr[nvh + g * GDN_U + s];
+        }
+      }
+    } else if (c < end_k) {
+      const uint idx = g - nvh;
+      const uint hh = idx / GDN_U, s = idx % GDN_U;
+      u16[((ulong)t * GDN_U + s) * dst_nch + (nvh + hh) * GDN_K + lid] = vh;
+    } else {
+      const uint c_v = c - end_k;
+      const uint v_idx = c_v / GDN_V, d = c_v % GDN_V;
+      const uint hh = v_idx / GDN_U, s = v_idx % GDN_U;
+      u16[((ulong)t * GDN_U + s) * dst_nch + 2 * nvh * GDN_K + hh * GDN_V + d] = vh;
+    }
+    v0 = v1; v1 = v2; v2 = v3;
   }
 }
 
@@ -474,6 +533,7 @@ REQD_SG __kernel void p_gdp_intra_raw(__global const half *u16, uint nch, __glob
 }
 
 #else
+__kernel void p_gdp_conv_pack_wy(void) {}
 __kernel void p_gdp_pack_wy(void) {}
 __kernel void p_gdp_wy_prep(void) {}
 __kernel void p_gdp_state_recur(void) {}
