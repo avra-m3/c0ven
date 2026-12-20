@@ -334,21 +334,20 @@ fresh servers in order A, B, B, A.
 
 `--isolate four` adds a final ABBA block with just `four`. Choose `short`, `four` or `mixed` from a group of
 at least two selected cases. The control uses the same commands, warm-up, initial cache and request bodies.
-It has its own cost estimate and follows the same cap as other requested blocks. Without the option there is
-no extra block.
+It has its own cost estimate and follows the same cap as other requested blocks.
 
 The report pairs corresponding legs and compares the slowest request time for that case in each. It shows
 the grouped time's change relative to isolation. A change in either direction beyond the case's
-[quick-round spread](#checking-a-change) on any leg flags a possible order/cache effect. This screens the
-grouping, not the change's performance. A missing or deferred control gives `unknown`. Control samples stay
+[quick-round spread](#checking-a-change) on any leg flags a possible order/cache effect.
+A missing or deferred control gives `unknown`. Control samples stay
 out of the main metrics and do not count as additional coverage.
 
 The planner prints each block's estimate, cumulative time, mandatory or optional cases, reasons and the uncovered
-work. Without a verified timing profile every estimate is unknown, and unknown costs stay visible. `--target` is a
+work. Estimates without matching history show as `unknown`. `--target` is a
 soft limit in seconds (screen 240, standard 900, extended 1800 by default). `--cap` is a hard limit in seconds:
 a block that cannot fit is deferred, never started partly, and remains listed as uncovered work. Mandatory work
 past the soft target shows the overrun. If the first block has no estimate or exceeds `--cap`, planning stops
-before the reservation. For a first measurement, run without `--cap`.
+before the reservation.
 
 Pass `--history /path/to/previous-run` to `plan` to estimate from a completed local run. Keep that directory
 available through resume. The planner checks the sealed receipts and event files. It matches the host boot and
@@ -367,7 +366,7 @@ scheduler costs, working memory and loader settings. Links to the keyed draft ex
 weights. Keep the source files in place through resume. An empty source blocks the comparison. With no cache
 configured the server runs without one.
 
-The new private directory holds `offline.json` (version 2). Keep its printed SHA-256 separately. In the same clean
+The run directory holds `offline.json` (version 2). Keep its printed SHA-256 separately. In the same clean
 runner, `tools.verify.load(path, expected_id)` reads the plan using a `pathlib.Path` and that digest. It checks the
 runner revision, model shards, long inputs, seed files and scenarios, and reconstructs every ABBA request contract.
 The plan does not validate model compatibility or start a server.
@@ -386,16 +385,16 @@ uv run --locked python -m tools.verify report ./verify-run
 directory, reads the portable host guard (22 GiB `MemAvailable` floor and a cumulative swap-page limit; override
 with `--mem-floor` and `--swap-limit`), admits the selected devices and both checkouts' memory plans, runs the
 required GPU tests, and compiles `policy.json` from the plan. It records build-tree, toolchain and image digests,
-then executes each planned ABBA block in order. Any hard stop stops the run; a deferred block is not started.
+then executes the scheduled ABBA blocks in order.
 `resume` takes the run directory and has the same options. It keeps completed blocks and restarts an interrupted
 block or one stopped by the memory guard from its first A leg, in a new attempt directory. All attempts count
 towards the same swap and time limits. A breached limit, changed identity or policy, broken baseline or failed
 candidate stops recovery. If a crash left an attempt without an outcome, `--reconcile REASON` confirms the
 interruption. Recovery still requires recorded reservation totals.
 
-Each block attempt lives in `block-<block>-attempt-<attempt>` and holds `start.json`, append-only `events.jsonl`,
-server logs, per-leg cache directories and, only after all four legs and boundary checks pass, `outcome.json`,
-`receipt.json` and a `sealed` link. Receipts pin the event and log digests and record the starting and ending cache
+Each `block-<block>-attempt-<attempt>` directory holds `start.json`, append-only `events.jsonl`, server logs,
+per-leg cache directories and the attempt's `outcome.json`. Only complete blocks get `receipt.json` and a
+`sealed` link. Receipts pin the event and log digests and record the starting and ending cache
 digests. The report reads the run directory offline and writes `report.json` and `summary.md` with block status,
 attempts, slower scenarios, candidate failures and per-scenario request medians. Rendering is repeatable and does
 not judge a claim.
@@ -436,8 +435,7 @@ identical comparison and policy. The saved manifest suffices when the caller omi
 `offline_sha256` equal to the retained digest, `target` from `dataclasses.asdict(eligibility.target)` and
 `draft_sha256` equal to the lowercase SHA-256 of the drafter or null when absent. `Comparison.argv` preserves
 the planning arguments, starting with `plan`, which requires both files on recovery. Receipts use the
-digest of `plan.json`. For each repeat, publish identical `offline.json` bytes in the repeat directory
-and freeze with a new run ID. Only the first directory holds `policy.json`.
+digest of `plan.json`.
 
 On resume, reload the offline plan, repeat admission and rebuild the comparison with the original run ID.
 Pass it to `verify_resume.progress(root, comparison)` under the guard. A changed admission, policy or offline

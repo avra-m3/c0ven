@@ -840,16 +840,6 @@ def execute_plan(
     raise ValueError("reservation suppressed execution failure")
 
 
-def execute_quick(
-    root: Path,
-    expected_id: str,
-    run_id: str,
-    reserve: Callable[[Plan], AbstractContextManager[Reservation]],
-) -> Progress:
-    """Run or recover the planned blocks. Kept as the single-group entry point name."""
-    return execute_plan(root, expected_id, run_id, reserve)
-
-
 class _BytesPolicy:
     def __init__(self, data: bytes, objective: str) -> None:
         self.data = data
@@ -1182,7 +1172,7 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument(
         "--target", type=float, default=None, help="soft target in seconds (screen 240, standard 900, extended 1800)"
     )
-    p.add_argument("--cap", type=float, help="hard limit in seconds, including builds")
+    p.add_argument("--cap", type=float, help="hard limit in seconds, including checks of both builds")
     p.add_argument("--out", type=Path, required=True, help="new private run directory")
     for name in ("run", "resume"):
         q = sub.add_parser(
