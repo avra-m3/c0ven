@@ -1032,7 +1032,7 @@ class Check:
         self.store: Path | None = a.baselines / f"{self.key['a']}.json" if a.baselines else None
         self.base: list[Run] = []
         self._seed: Path | None = None
-        self._seed_files: dict[str, str] = {}
+        self._seed_files: dict[str, str] | None = None
 
     def preflight(self) -> None:
         """Check selected inputs before step 2 and freeze CTest paths. Raise Stop on a missing or invalid asset."""
@@ -1296,6 +1296,23 @@ class Check:
         runner._seed_files = dict(seed_files or {})
         return runner
 
+    def _leg_cache(self, run: Run) -> Path | None:
+        # Only a verification attempt owns a cache. Ordinary checks inherit the server's cache settings.
+        if self._seed_files is None:
+            return None
+        cache = self.out / f"cache-{self._attempt}-{run.n:02d}-{run.arm}-{run.config}"
+        cache.mkdir(mode=0o700)
+        if self._seed is not None:
+            for relative, expected in sorted(self._seed_files.items()):
+                source = self._seed / relative
+                data = source.read_bytes()
+                if hashlib.sha256(data).hexdigest() != expected:
+                    raise Blocked(f"seed changed: {relative}")
+                destination = cache / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(data)
+        return cache
+
     def served(self, arm: str, config: str, scenarios: Sequence[str], *, block: int | None = None, leg: int = 1) -> Run:
         """Run a fresh server. A standalone leg gets its own block; round supplies both indices for ABBA."""
         run = Run(len(self.runs) + 1, arm, config, tuple(scenarios), start=utc())
@@ -1327,28 +1344,15 @@ class Check:
                 events.write((event.to_json() + "\n").encode())
 
         tree = self.tree(arm)
-        cache = self.out / f"cache-{self._attempt}-{run.n:02d}-{arm}-{config}"
-        cache.mkdir(mode=0o700)
-        if self._seed is not None:
-            for relative, expected in sorted(self._seed_files.items()):
-                source = self._seed / relative
-                data = source.read_bytes()
-                if hashlib.sha256(data).hexdigest() != expected:
-                    raise Blocked(f"seed changed: {relative}")
-                destination = cache / relative
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(data)
-        seed_before = _files_digest(_files(cache))
+        cache = self._leg_cache(run)
         extra = CONFIGS[config][1]
         env = (
             self._gpu_env(one_card=config == "one-card")
             | extra
-            | {
-                "ENGINE_LIBRARY": str(tree / "build/core/libengine.so"),
-                "ENGINE_CACHE_DIR": str(cache),
-                "C0VEN_TOKEN_TIMING": "1",
-            }
+            | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so"), "C0VEN_TOKEN_TIMING": "1"}
         )
+        if cache is not None:
+            env["ENGINE_CACHE_DIR"] = str(cache)
         cmd = self.command(arm, config)
         log = self.out / f"server-{self._attempt}-{run.n:02d}-{arm}-{config}.log"
         emit(
@@ -1359,7 +1363,7 @@ class Check:
                 "log": log.name,
                 "scenarios": list(scenarios),
                 "requested_drafter": self._requested,
-                "seed_before": seed_before,
+                **({"seed_before": _files_digest(_files(cache))} if cache is not None else {}),
                 **self._configured.get(tree, {}),
                 "host": self.host,
             },
@@ -1483,7 +1487,7 @@ class Check:
                 "load_s": run.load_s or None,
                 "mem_low_gib": run.mem_low_gib,
                 "swapped_pages": run.swapped_pages,
-                "seed_after": _files_digest(_files(cache)),
+                **({"seed_after": _files_digest(_files(cache))} if cache is not None else {}),
                 "failures": run.failures,
             },
         )

@@ -192,6 +192,27 @@ def parse_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *args: str) -> 
     return run_check.call_args.args[0]  # type: ignore[reportAny]
 
 
+@pytest.mark.parametrize("cache", [None, "ENGINE_MTP_CACHE_DIR", "ENGINE_CACHE_DIR"])
+def test_served_preserves_check_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cache: str | None):
+    monkeypatch.delenv("ENGINE_CACHE_DIR", raising=False)
+    monkeypatch.delenv("ENGINE_MTP_CACHE_DIR", raising=False)
+    if cache:
+        monkeypatch.setenv(cache, str(tmp_path / "shared"))
+    runner = parse_check(monkeypatch, tmp_path)
+    expected = os.environ | {
+        "ENGINE_EXPECT_GPUS": str(runner.devices),
+        "ENGINE_LIBRARY": str(runner.b / "build/core/libengine.so"),
+        "C0VEN_TOKEN_TIMING": "1",
+    }
+    with (
+        patch.object(check.subprocess, "Popen", side_effect=FileNotFoundError("no server")) as launch,
+        pytest.raises(FileNotFoundError, match="no server"),
+    ):
+        runner.served("B", "deployed", ())
+    assert launch.call_args.kwargs["env"] == expected
+    assert not list(runner.out.glob("cache-*"))
+
+
 @pytest.mark.parametrize("existing", [False, True])
 def test_private_outputs_before_first_write(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, existing: bool):
     with patch.object(check.time, "time_ns", return_value=42):
