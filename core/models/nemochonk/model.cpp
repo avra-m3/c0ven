@@ -119,7 +119,7 @@ class Nano final : public Model, public NativeDraft {
   std::vector<char> staging;
   bool bench = false;
   uint32_t trace_pos = UINT32_MAX;
-  static constexpr size_t max_launches = 4096;
+  static constexpr size_t max_launches = 16384;
   uint64_t *trace_ticks = nullptr;
   uint64_t *pair_ticks = nullptr;
 
@@ -248,7 +248,7 @@ class Nano final : public Model, public NativeDraft {
     using Clock = std::chrono::steady_clock;
     using Ms = std::chrono::duration<double, std::milli>;
     std::optional<ze::ListProfile> profile;
-    const bool detail = bench && !prompt && slot == 0 && pos == trace_pos;
+    const bool detail = bench && slot == 0 && pos == trace_pos;
     if (bench) profile.emplace(detail ? trace_ticks : nullptr, max_launches);
     std::optional<PairProfile> split;
     if (pair_ticks && !prompt) {
