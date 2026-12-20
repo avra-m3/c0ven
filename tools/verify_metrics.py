@@ -158,6 +158,49 @@ def scenario_work(before: Snapshot, after: Snapshot) -> Work:
 
 
 @dataclass(frozen=True)
+class WorkFinding:
+    """Two different explanations kept apart: fewer accepted drafts versus a same-answer swap stall."""
+
+    cheaper_windows_fewer_accepted: bool
+    same_answer_swap_stall: bool
+    notes: tuple[str, ...]
+
+
+def diagnose_work(
+    before: Work,
+    after: Work,
+    *,
+    same_output: bool | None,
+    elapsed_before_s: float | None = None,
+    elapsed_after_s: float | None = None,
+) -> WorkFinding:
+    """Separate cheaper verification windows with fewer accepted tokens from a same-answer swap stall.
+
+    Only observed counters and elapsed times are used. Unknown inputs leave the corresponding finding false.
+    """
+    notes: list[str] = []
+    cheaper = False
+    if (
+        before.accepted_per_window is not None
+        and after.accepted_per_window is not None
+        and before.wall_ms_per_window is not None
+        and after.wall_ms_per_window is not None
+        and after.accepted_per_window < before.accepted_per_window
+        and after.wall_ms_per_window < before.wall_ms_per_window
+    ):
+        cheaper = True
+        notes.append("verification windows are cheaper but accept fewer drafts")
+    swap_before = before.deltas.get("swap_ns")
+    swap_after = after.deltas.get("swap_ns")
+    elapsed_up = elapsed_before_s is not None and elapsed_after_s is not None and elapsed_after_s > elapsed_before_s
+    swap_up = swap_before is not None and swap_after is not None and swap_after > swap_before
+    stall = bool(same_output is True and elapsed_up and swap_up)
+    if stall:
+        notes.append("same output took longer while expert swap time rose")
+    return WorkFinding(cheaper, stall, tuple(notes))
+
+
+@dataclass(frozen=True)
 class Chunk:
     """Client arrival in monotonic ns and number of output tokens (zero for metadata)."""
 

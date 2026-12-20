@@ -13,6 +13,7 @@ from tools.verify_metrics import (
     Gaps,
     Snapshot,
     Stream,
+    diagnose_work,
     group_timing,
     scenario_work,
     stream_timing,
@@ -113,6 +114,142 @@ def test_no_drafts():
     work = scenario_work(BEFORE, BEFORE)
     assert work.layer == work.lookup == Acceptance(0, 0, None)
     assert work.wall_ms_per_window is work.accepted_per_window is None
+
+
+def test_cheaper_windows_with_fewer_accepted_tokens_is_not_a_swap_stall():
+    before = scenario_work(
+        Snapshot(
+            "one",
+            {
+                "layer_drafts": 0,
+                "layer_accepted": 0,
+                "lookup_drafts": 0,
+                "lookup_accepted": 0,
+                "rounds": 0,
+                "round_ns": 0,
+                "swap_ns": 100,
+                "swaps": 1,
+            },
+        ),
+        Snapshot(
+            "one",
+            {
+                "layer_drafts": 140,
+                "layer_accepted": 140,
+                "lookup_drafts": 0,
+                "lookup_accepted": 0,
+                "rounds": 70,
+                "round_ns": 1_400_000_000,
+                "swap_ns": 100,
+                "swaps": 1,
+            },
+        ),
+    )
+    after = scenario_work(
+        Snapshot(
+            "one",
+            {
+                "layer_drafts": 0,
+                "layer_accepted": 0,
+                "lookup_drafts": 0,
+                "lookup_accepted": 0,
+                "rounds": 0,
+                "round_ns": 0,
+                "swap_ns": 100,
+                "swaps": 1,
+            },
+        ),
+        Snapshot(
+            "one",
+            {
+                "layer_drafts": 150,
+                "layer_accepted": 150,
+                "lookup_drafts": 0,
+                "lookup_accepted": 0,
+                "rounds": 88,
+                "round_ns": 1_500_000_000,
+                "swap_ns": 100,
+                "swaps": 1,
+            },
+        ),
+    )
+    assert before.accepted_per_window == 2
+    assert after.accepted_per_window is not None
+    assert before.wall_ms_per_window is not None
+    assert after.wall_ms_per_window is not None
+    assert after.accepted_per_window < 2
+    assert after.wall_ms_per_window < before.wall_ms_per_window
+    finding = diagnose_work(before, after, same_output=False, elapsed_before_s=10, elapsed_after_s=10)
+    assert finding.cheaper_windows_fewer_accepted
+    assert not finding.same_answer_swap_stall
+
+
+def test_same_answer_swap_stall_is_separate_from_window_cost():
+    before = scenario_work(
+        Snapshot(
+            "one",
+            {
+                "layer_drafts": 0,
+                "layer_accepted": 0,
+                "lookup_drafts": 0,
+                "lookup_accepted": 0,
+                "rounds": 0,
+                "round_ns": 0,
+                "swap_ns": 100,
+                "swaps": 1,
+            },
+        ),
+        Snapshot(
+            "one",
+            {
+                "layer_drafts": 70,
+                "layer_accepted": 60,
+                "lookup_drafts": 0,
+                "lookup_accepted": 0,
+                "rounds": 35,
+                "round_ns": 700_000_000,
+                "swap_ns": 100,
+                "swaps": 1,
+            },
+        ),
+    )
+    after = scenario_work(
+        Snapshot(
+            "one",
+            {
+                "layer_drafts": 0,
+                "layer_accepted": 0,
+                "lookup_drafts": 0,
+                "lookup_accepted": 0,
+                "rounds": 0,
+                "round_ns": 0,
+                "swap_ns": 100,
+                "swaps": 1,
+            },
+        ),
+        Snapshot(
+            "one",
+            {
+                "layer_drafts": 70,
+                "layer_accepted": 60,
+                "lookup_drafts": 0,
+                "lookup_accepted": 0,
+                "rounds": 35,
+                "round_ns": 700_000_000,
+                "swap_ns": 500_000_000,
+                "swaps": 2,
+            },
+        ),
+    )
+    finding = diagnose_work(before, after, same_output=True, elapsed_before_s=10, elapsed_after_s=12)
+    assert not finding.cheaper_windows_fewer_accepted
+    assert finding.same_answer_swap_stall
+    assert not diagnose_work(
+        before, after, same_output=False, elapsed_before_s=10, elapsed_after_s=12
+    ).same_answer_swap_stall
+    assert not diagnose_work(
+        before, after, same_output=True, elapsed_before_s=12, elapsed_after_s=10
+    ).same_answer_swap_stall
 
 
 S = 1_000_000_000
