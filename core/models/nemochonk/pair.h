@@ -126,6 +126,7 @@ class Pair {
   void reduce_y2(uint32_t c, uint32_t round, const float *local, const float *remote, uint16_t *out,
                  uint32_t elements) {
     ze::Exchange transfer{list(c), &events_, round * 2};
+    list(c).barrier();
     list(c).signal(transfer.signal());
     transfer.wait_peer();
     if ((elements & 255u) == 0)
