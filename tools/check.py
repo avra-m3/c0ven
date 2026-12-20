@@ -263,6 +263,42 @@ def quick_requests(name: str, messages: dict[str, Rec]) -> tuple[str, list[tuple
     return mode, [(pid, reference_body(messages, pid, name, 512)) for pid in ids]
 
 
+def scenario_requests(name: str, messages: dict[str, Rec], ref_dir: Path) -> tuple[tuple[str, str, Body], ...]:
+    """Return `(mode, id, body)` for every request run_scenario sends for `name`, in send order.
+    A concurrent group shares one mode. The long scenarios read `ref_dir`; missing files raise OSError.
+    """
+
+    def ref(pid: str, tag: str = name, max_tokens: int = 512) -> tuple[str, Body]:
+        return pid, reference_body(messages, pid, tag, max_tokens)
+
+    if name in QUICK:
+        mode, requests = quick_requests(name, messages)
+        return tuple((mode, pid, body) for pid, body in requests)
+    if name == "long":
+        row: Rec = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
+        return (("alone", str(row["id"]), file_body(row, 256)),)
+    if name == "long-two":
+        rows: list[Rec] = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
+        return tuple(("at once", str(row["id"]), file_body(row, 512)) for row in rows)
+    if name == "one-card":
+        return (
+            ("alone", *ref("gpqa-1", f"{name}-a")),
+            ("at once", *ref("gpqa-1", f"{name}-b")),
+            ("at once", *ref("edit-py")),
+        )
+    if name == "same-tokens":
+        g, e = ref("gpqa-1"), ref("edit-py")
+        return (
+            ("alone", *g),
+            ("alone", *e),
+            ("together", *g),
+            ("together", *e),
+            ("at once", *g),
+            ("at once", *e),
+        )
+    raise ValueError(f"unknown scenario {name}")
+
+
 def warmup_body() -> Body:
     """Fresh chat body sent once before the measured requests in each leg."""
     return {

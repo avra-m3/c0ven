@@ -1,12 +1,12 @@
 """Synthetic reservations and model sizes. No native backend or device enumeration."""
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from engine.memory_plan import GIB, MIB, PlanError, PlanOptions, plan
+from engine.memory_plan import GIB, MIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.qwen4exp import setup
 from engine.models.qwen4exp.draft import COMMITTED
 from engine.models.qwen4exp.memory import model_memory
@@ -297,3 +297,94 @@ def test_recheck_identity_before_planning():
     ):
         with pytest.raises(ValueError, match=r"changed|wrong plan"):
             quick.admit(HOST, a, other)
+
+
+def test_extended_admission_checks_every_configuration_and_policy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"synthetic")
+    root = tmp_path / "run"
+    with patch("tools.verify._commit", return_value="a" * 40):
+        verify.main(
+            ["plan", "--a", ".", "--runner", ".", "--model", str(model), "--out", str(root), "--suite", "extended"]
+        )
+        quick = verify.load(root / "offline.json", digest((root / "offline.json").read_bytes()))
+    arm = replace(_arm(quick), commit="a" * 40, shards=(digest(b"synthetic"),))
+    with patch.object(setup, "table_of", return_value=TABLE), patch.object(setup, "draft_dir", return_value=None):
+        result = quick.admit(HOST, arm, arm)
+    fits = {config: (left, right) for config, left, right in result.fits}
+    assert set(fits) == {"deployed", "same-tokens", "one-slot", "one-card"}
+    deployed, same, long, card = (fits[name][0] for name in ("deployed", "same-tokens", "one-slot", "one-card"))
+
+    def shape(plan: MemoryPlan) -> tuple[int, int, int, int]:
+        return (plan.cards, plan.options.slots, plan.options.kv_tokens, plan.options.checkpoints)
+
+    assert shape(deployed) == (2, 4, 524288, 8)
+    assert shape(same) == (2, 4, 524288, 0)
+    assert shape(long) == (2, 1, 262144, 8)
+    assert shape(card) == (1, 1, 262144, 8)
+    assert card.options.card_vram == (FIRST.memory,)
+    assert result.a == deployed
+    assert result.b == deployed
+    comparison, _ = quick.comparison(
+        result,
+        run_id="first",
+        build_a="1" * 64,
+        build_b="2" * 64,
+        toolchain="3" * 64,
+        image="4" * 64,
+        transport="peer",
+        build="release",
+        limits="5" * 64,
+        floor_gib=1,
+        swap_limit=10,
+    )
+    assert [profile.devices for profile in comparison.profiles] == [
+        ("left", "right"),
+        ("left", "right"),
+        ("left", "right"),
+        ("left", "right"),
+        ("left",),
+    ]
+    assert comparison.profiles[-1].affinity == "2"
+    assert comparison.block_profile(5).devices == ("left",)
+    policy = quick.make_policy(result, transport="peer", build="release")
+    row = parse(policy)
+    assert row["profile"] == digest(encode(asdict(comparison.profile)))
+    assert row["ordinals"] == [0, 1]
+    assert row["claim"] is None
+    assert row["objective"] == "no gain claimed"
+    assert row["suites"]["cases"] == ["short", "four", "mixed", "same-tokens", "long", "long-two", "one-card"]
+    assert "paired-kl" not in row["gates"]
+
+
+def test_rounding_plan_requires_paired_kl_and_claim_is_policy_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"synthetic")
+    root = tmp_path / "run"
+    with patch("tools.verify._commit", return_value="a" * 40):
+        verify.main(
+            [
+                "plan",
+                "--a",
+                ".",
+                "--runner",
+                ".",
+                "--model",
+                str(model),
+                "--out",
+                str(root),
+                "--claim",
+                "decode",
+                "--rounding",
+            ]
+        )
+        quick = verify.load(root / "offline.json", digest((root / "offline.json").read_bytes()))
+    arm = replace(_arm(quick), commit="a" * 40, shards=(digest(b"synthetic"),))
+    with patch.object(setup, "table_of", return_value=TABLE), patch.object(setup, "draft_dir", return_value=None):
+        result = quick.admit(HOST, arm, arm)
+    row = parse(quick.make_policy(result, transport="peer", build="release"))
+    assert row["claim"] == "decode"
+    assert row["objective"] == "claim decode"
+    assert "paired-kl" in row["gates"]

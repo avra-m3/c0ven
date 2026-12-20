@@ -151,7 +151,8 @@ class Arm:
 
 @dataclass(frozen=True)
 class Eligibility:
-    """Private planning result for one workload and physical target. A and B are estimates, not executed paths.
+    """Private planning result for the planned workloads and physical target. A and B are estimates,
+    not executed paths. `a` and `b` describe the first block's configuration; `fits` names each one.
     Keep the resource sample separate from the target when rechecking the reservation.
     """
 
@@ -161,26 +162,30 @@ class Eligibility:
     resources: Resources
     a: MemoryPlan
     b: MemoryPlan
+    fits: tuple[tuple[str, MemoryPlan, MemoryPlan], ...] = ()
 
 
 class CapacityRegression(ValueError):
     """A fits and B's planner reports a capacity shortfall under the same conditions."""
 
 
-def _capacity(arm: Arm, model: Path) -> MemoryPlan:
+def _capacity(arm: Arm, model: Path, config: str) -> MemoryPlan:
     require(arm.setup.draft_dir(model) == arm.draft, "automatic drafter changed")
     cards, ram = arm.effective.visible, arm.resources
     sizes = tuple(c.memory for c in cards)
+    if config == "one-card":
+        require(len(cards) == 1, "one-card needs one selected device")
+    slots, kv_tokens = (4, 524288) if config in ("deployed", "same-tokens") else (1, 262144)
     # The deployed command has no card limit or working-set cache. Keep the engine's reported
     # capacities for layout; a busy GPU must not induce a different split.
     options = PlanOptions(
         cards=len(cards),
         card_vram=sizes,
         usable_vram=min(sizes),
-        slots=4,
+        slots=slots,
         context=262144,
-        kv_tokens=524288,
-        checkpoints=8,
+        kv_tokens=kv_tokens,
+        checkpoints=0 if config == "same-tokens" else 8,
         draft=arm.draft is not None,
         host_memory=ram.limit,
         hugetlb_pool=ram.huge,
@@ -213,27 +218,24 @@ def admit(plan: Plan, inventory: Inventory, a: Arm, b: Arm) -> Eligibility:
     target = resolve(plan, inventory)
     inputs = plan.inputs
     expected = replace(inventory, mask=target.mask, visible=target.cards)
-    require(
-        check.DEPLOYED
-        == (
-            "--slots",
-            "4",
-            "--context",
-            "262144",
-            "--kv-tokens",
-            "524288",
-            "--default-max-tokens",
-            "32768",
-            "--engine-arg=--hugepages",
-        ),
-        "unknown deployed options",
-    )
     model = Path(inputs["model"])
-    for arm, key, tree, command in ((a, "base", "a", plan.served.command_a), (b, "head", "b", plan.served.command_b)):
+    engine_args = [f"--engine-arg={flag}" for flag in inputs.get("engine_arg", [])]
+    contracts = plan.all_served
+    require(len(contracts) == len(plan.budget.blocks), "missing served contract")
+    configs = tuple(dict.fromkeys(block.cases[0].setup.config for block in plan.budget.blocks))
+    for config in configs:
+        require(config in check.CONFIGS, "unknown configuration")
+    for block, contract in zip(plan.budget.blocks, contracts, strict=True):
+        config = block.cases[0].setup.config
+        for tree, command in ((inputs["a"], contract.command_a), (inputs["b"], contract.command_b)):
+            expected_command = tuple(check.server_command(Path(tree), model, 8455, config, engine_args))
+            require(
+                command == expected_command and command[9:] == (*check.CONFIGS[config][0], *engine_args),
+                "workload changed",
+            )
+    for arm, key in ((a, "base"), (b, "head")):
         require(arm.plan_id == plan.plan_id and arm.commit == inputs[key], "wrong plan or checkout")
         require(arm.profile == inputs["profile"] and arm.shards == tuple(inputs["shards"]), "model changed")
-        deployed = tuple(check.server_command(Path(inputs[tree]), model, 8455, "deployed", ()))
-        require(command == deployed and command[9:] == check.DEPLOYED, "quick workload changed")
         require(
             tuple(c.physical for c in arm.effective.visible) == tuple(c.physical for c in target.cards),
             "observed GPU order changed or does not match the request",
@@ -261,11 +263,20 @@ def admit(plan: Plan, inventory: Inventory, a: Arm, b: Arm) -> Eligibility:
     )
     for card, free in zip(target.cards, ram.free, strict=True):
         require(0 < free <= card.memory and card.memory - free <= CORE_RESERVE, "insufficient free GPU memory")
-    left = _capacity(a, model)
-    try:
-        right = _capacity(b, model)
-    except PlanError as exc:
-        if str(exc).startswith(("the cards are ", "the engine needs ", "ordinary RAM budget exceeded:")):
-            raise CapacityRegression(f"candidate capacity regression: {exc}") from exc
-        raise
-    return Eligibility(plan.plan_id, target, a.draft_digest, ram, left, right)
+    fits: list[tuple[str, MemoryPlan, MemoryPlan]] = []
+    for config in configs:
+        if config == "one-card":
+            first = target.cards[0]
+            left_arm = replace(a, effective=replace(a.effective, visible=(first,)))
+            right_arm = replace(b, effective=replace(b.effective, visible=(first,)))
+        else:
+            left_arm, right_arm = a, b
+        left = _capacity(left_arm, model, config)
+        try:
+            right = _capacity(right_arm, model, config)
+        except PlanError as exc:
+            if str(exc).startswith(("the cards are ", "the engine needs ", "ordinary RAM budget exceeded:")):
+                raise CapacityRegression(f"candidate capacity regression: {exc}") from exc
+            raise
+        fits.append((config, left, right))
+    return Eligibility(plan.plan_id, target, a.draft_digest, ram, fits[0][1], fits[0][2], tuple(fits))

@@ -14,6 +14,7 @@ import sys
 from dataclasses import asdict, dataclass
 from importlib.machinery import PathFinder
 from pathlib import Path
+from typing import Any, cast
 
 _ROOT = Path(__file__).absolute().parents[1].resolve()
 _SOURCES = {
@@ -26,7 +27,9 @@ _SOURCES = {
     "engine.memory_plan": "engine/memory_plan.py",
     "tools.verify": "tools/verify.py",
     "tools.check": "tools/check.py",
+    "tools.check_cases": "tools/check_cases.py",
     "tools.check_ctest": "tools/check_ctest.py",
+    "tools.check_long": "tools/check_long.py",
     "tools.check_devices": "tools/check_devices.py",
     "tools.check_evidence": "tools/check_evidence.py",
     "tools.fixtures": "tools/fixtures.py",
@@ -42,6 +45,8 @@ _TRACKED = (
     "tools/verify_worker.py",
     "reference/messages.jsonl",
     "reference/manifest.json",
+    "reference/check/long-255k.json",
+    "reference/check/prompts-2x240k.json",
     "uv.lock",
 )
 
@@ -92,8 +97,97 @@ from tools.verify_budget import Budget, Case, Setup
 from tools.verify_files import digest, encode, parse, publish, raw, require
 from tools.verify_resume import Comparison, Served, Stream
 
-_SETUP = Setup("deployed", "empty private scheduler cache per leg", "one warm-up; settle 10 s after each leg")
-_CASES = tuple(Case(name, _SETUP, True, "quick served regression check", True) for name in check.QUICK)
+_SEED = "empty private scheduler cache per leg"
+_WARMUP = "one warm-up; settle 10 s after each leg"
+_SETUP = Setup("deployed", _SEED, _WARMUP)
+_SAME_SETUP = Setup("same-tokens", _SEED, _WARMUP)
+_ONE_SLOT_SETUP = Setup("one-slot", _SEED, _WARMUP)
+_ONE_CARD_SETUP = Setup("one-card", _SEED, _WARMUP)
+_SCENARIOS = (*check.QUICK, "same-tokens", "long", "long-two", "one-card")
+_CASE_REASONS = {
+    "short": "quick served regression check",
+    "four": "quick served regression check",
+    "mixed": "quick served regression check",
+    "same-tokens": "deterministic configuration; known output divergence is noted",
+    "long": "255017-token boundary and long decode",
+    "long-two": "near-full capacity with two concurrent requests",
+    "one-card": "single-device profile on the selected device",
+}
+_LONG_FILES = ("check/long-255k.json", "check/prompts-2x240k.json")
+
+
+def _setup(name: str) -> Setup:
+    if name in (*check.QUICK, "long-two"):
+        return _SETUP
+    if name == "same-tokens":
+        return _SAME_SETUP
+    if name == "long":
+        return _ONE_SLOT_SETUP
+    if name == "one-card":
+        return _ONE_CARD_SETUP
+    raise ValueError(f"unknown scenario {name}")
+
+
+def _case(name: str, mandatory: bool = True) -> Case:
+    """Build one scenario case with its fixed configuration, grouping and reason."""
+    return Case(name, _setup(name), mandatory, _CASE_REASONS[name], name in check.QUICK)
+
+
+def _cases(names: tuple[str, ...], mandatory: frozenset[str]) -> tuple[Case, ...]:
+    return tuple(_case(name, name in mandatory) for name in names)
+
+
+def _select_cases(
+    suite: str, claim: str | None, cases: list[str] | None, skips: list[str]
+) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, str]]:
+    """Return selected scenario names in canonical order, mandatory names and validated skip reasons."""
+    wanted: set[str]
+    mandatory: set[str]
+    if suite == "screen":
+        wanted = {"short"}
+    elif suite == "standard":
+        wanted = set(cast(tuple[str, ...], check.QUICK))
+    elif suite == "extended":
+        wanted = set(_SCENARIOS)
+    elif suite == "investigation":
+        if not cases:
+            raise ValueError("investigation needs --cases with one or more scenario names")
+        wanted = {name.strip() for name in cases if name.strip()}
+        if not wanted:
+            raise ValueError("investigation needs --cases with one or more scenario names")
+    else:
+        raise ValueError(f"unknown suite {suite}")
+    unknown = sorted(wanted - set(_SCENARIOS))
+    if unknown:
+        raise ValueError(f"unknown scenario: {', '.join(unknown)}")
+    mandatory = set(cast(tuple[str, ...], check.QUICK)) & wanted
+    if claim == "prompt":
+        wanted.add("long")
+        mandatory.add("long")
+    elif claim == "near-full":
+        wanted.add("long-two")
+        mandatory.add("long-two")
+    elif claim == "decode" and not set(check.QUICK) <= wanted:
+        raise ValueError("claim decode needs short, four and mixed")
+    if suite == "extended":
+        mandatory |= wanted
+    if suite == "investigation":
+        mandatory |= wanted
+    skipped: dict[str, str] = {}
+    for row in skips:
+        name, sep, reason = row.partition("=")
+        if not sep or name not in _SCENARIOS or not reason.strip():
+            raise ValueError("--skip needs SCENARIO=REASON")
+        if name in skipped:
+            raise ValueError(f"duplicate skip: {name}")
+        skipped[name] = reason.strip()
+    wanted -= set(skipped)
+    ordered = tuple(name for name in _SCENARIOS if name in wanted)
+    if not ordered:
+        raise ValueError("no cases selected")
+    return ordered, tuple(name for name in ordered if name in mandatory), skipped
+
+
 _RECHECK = (
     "clean checkouts, runner, model, fixtures, dependencies, toolchain, image and both builds",
     "model profile, draft assets and effective commands; isolated initial cache per leg",
@@ -162,14 +256,25 @@ def _stream(name: str, mode: str, body: check.Body) -> Stream:
     return Stream(name, mode, digest(check.request_bytes(body)))
 
 
-def _quick(name: str, messages: dict[str, check.Rec]) -> tuple[Stream, ...]:
-    mode, requests = check.quick_requests(name, messages)
-    return tuple(_stream(pid, mode, body) for pid, body in requests)
+def _streams(name: str, messages: dict[str, check.Rec], ref_dir: Path) -> tuple[Stream, ...]:
+    return tuple(_stream(pid, mode, body) for mode, pid, body in check.scenario_requests(name, messages, ref_dir))
+
+
+def _seed_files(path: Path) -> dict[str, str]:
+    require(path.is_dir() and not path.is_symlink(), "seed must be a real directory")
+    files: dict[str, str] = {}
+    for child in sorted(path.rglob("*")):
+        require(not child.is_symlink(), "linked seed file")
+        if child.is_dir():
+            continue
+        require(child.is_file(), "invalid seed file")
+        files[str(child.relative_to(path))] = check.sha256(child)
+    return files
 
 
 @dataclass(frozen=True)
 class Plan:
-    """Offline inputs, ordered device request, served contract and uncalibrated budget in seconds.
+    """Offline inputs, ordered device request, served contracts and uncalibrated budget in seconds.
     The cases are the budget blocks' cases in order. Keep all fields private.
     """
 
@@ -177,27 +282,38 @@ class Plan:
     selection: Selection
     served: Served
     budget: Budget
+    contracts: tuple[Served, ...] = ()
 
     @property
     def inputs(self) -> check.Rec:
         """Fresh copy of the original private settings and identities."""
         return parse(self.input_bytes)
 
+    @property
+    def all_served(self) -> tuple[Served, ...]:
+        """One served contract per budget block, in block order."""
+        return self.contracts or (self.served,)
+
+    @property
+    def objective(self) -> str:
+        return str(self.inputs.get("objective", "no gain claimed"))
+
     def serialize(self) -> bytes:
         """Canonical private plan bytes for write-once publication."""
-        return encode(
-            dict(
-                version=2,
-                kind="offline-quick",
-                eligibility="pending",
-                recheck=_RECHECK,
-                unresolved=("build_a", "build_b", "toolchain", "image", "physical_profile", "floor_gib", "swap_limit"),
-                inputs=self.inputs,
-                selection=asdict(self.selection),
-                served=asdict(self.served),
-                budget=asdict(self.budget),
-            )
+        row: dict[str, Any] = dict(
+            version=2,
+            kind="offline-quick",
+            eligibility="pending",
+            recheck=_RECHECK,
+            unresolved=("build_a", "build_b", "toolchain", "image", "physical_profile", "floor_gib", "swap_limit"),
+            inputs=self.inputs,
+            selection=asdict(self.selection),
+            served=asdict(self.served),
+            budget=asdict(self.budget),
         )
+        if len(self.all_served) > 1:
+            row["contracts"] = [asdict(contract) for contract in self.all_served]
+        return encode(row)
 
     @property
     def plan_id(self) -> str:
@@ -215,6 +331,32 @@ class Plan:
         require(_assemble(self.inputs) == self, "offline plan changed")
         return verify_probe.observe(self, guard, _commit)
 
+    def profile(
+        self,
+        block: int,
+        target: verify_hardware.Target,
+        inventory: verify_hardware.Inventory,
+        transport: str,
+        build: str,
+    ) -> verify_budget.Profile:
+        """Timing identity for one block's configuration and selected devices."""
+        config = self.budget.blocks[block].cases[0].setup.config
+        if config == "one-card":
+            card = target.cards[0]
+            mask = target.mask.split(",")[0] if target.mask else "0"
+            return verify_budget.Profile(
+                inventory.host, (card.physical,), inventory.driver, inventory.runtime, mask, transport, build
+            )
+        return verify_budget.Profile(
+            inventory.host,
+            tuple(card.physical for card in target.cards),
+            inventory.driver,
+            inventory.runtime,
+            target.mask or "unset",
+            transport,
+            build,
+        )
+
     def comparison(
         self,
         eligibility: verify_hardware.Eligibility,
@@ -230,7 +372,7 @@ class Plan:
         floor_gib: float,
         swap_limit: int,
     ) -> tuple[Comparison, bytes]:
-        """Return the quick comparison and its private admission manifest for verify_resume.freeze.
+        """Return the planned comparison and its private admission manifest for verify_resume.freeze.
 
         Supply this plan's fresh eligibility, unique run ID, verified build tree, toolchain and image
         digests, transport and build recipe, policy.json digest, GiB floor and cumulative swap page limit.
@@ -246,18 +388,14 @@ class Plan:
         target = eligibility.target
         inventory = target.inventory
         require(verify_hardware.resolve(self, inventory) == target, "different admission target")
-        profile = verify_budget.Profile(
-            inventory.host,
-            tuple(card.physical for card in target.cards),
-            inventory.driver,
-            inventory.runtime,
-            target.mask or "unset",
-            transport,
-            build,
+        profiles = tuple(
+            self.profile(index, target, inventory, transport, build) for index in range(len(self.budget.blocks))
         )
         # Free memory varies between reservations. Only the stable target and fixture identities belong here.
         manifest = encode(dict(version=1, offline_sha256=self.plan_id, target=asdict(target), draft_sha256=draft))
         inputs = self.inputs
+        served = self.all_served
+        require(len(served) == len(profiles), "missing served contract")
         comparison = Comparison(
             run_id=run_id,
             base=inputs["base"],
@@ -269,18 +407,48 @@ class Plan:
             dependencies=inputs["dependencies"],
             image=image,
             fixtures=digest(manifest),
-            profile=profile,
+            profile=profiles[0],
             cases=tuple(case for block in self.budget.blocks for case in block.cases),
-            served=(self.served,),
+            served=served,
             argv=tuple(inputs["argv"]),
-            objective="no gain claimed",
+            objective=self.objective,
             limits=limits,
             target=inputs["target"],
             cap=inputs["cap"],
             floor_gib=floor_gib,
             swap_limit=swap_limit,
+            profiles=profiles,
         )
         return comparison, manifest
+
+    def make_policy(
+        self,
+        eligibility: verify_hardware.Eligibility,
+        *,
+        transport: str,
+        build: str,
+        simulated: bool = False,
+    ) -> bytes:
+        """Compile the canonical policy.json bytes this plan's comparison expects."""
+        target = eligibility.target
+        inputs = self.inputs
+        profile = self.profile(0, target, target.inventory, transport, build)
+        claim = inputs.get("claim")
+        suites = [case.workload for block in self.budget.blocks for case in block.cases]
+        row = dict(
+            version=1,
+            profile=digest(encode(asdict(profile))),
+            model=Path(inputs["model"]).name,
+            ordinals=list(target.ordinals),
+            claim=claim,
+            objective=inputs["objective"],
+            simulated=simulated,
+            suites={"cases": suites, "skipped": inputs.get("skips", {})},
+            gates=["required-gpu-tests", "fresh-abba", *(["paired-kl"] if inputs.get("rounding") else [])],
+            limits={"target": inputs["target"], "cap": inputs["cap"]},
+            samples={"blocks": len(self.budget.blocks), "legs": 4 * len(self.budget.blocks)},
+        )
+        return encode(row)
 
 
 def _runner(tree: Path) -> str:
@@ -292,13 +460,22 @@ def _runner(tree: Path) -> str:
     return _commit(tree, *_TRACKED)
 
 
+_OBJECTIVES = {
+    "no gain claimed",
+    "claim decode",
+    "claim prompt",
+    "claim near-full",
+    "developer screen: feedback only",
+}
+
+
 def _assemble(inputs: check.Rec) -> Plan:
     for key in ("base", "head", "runner"):
         require(bool(re.fullmatch("[0-9a-f]{40}", inputs[key])), "invalid commit identity")
     require(inputs["runner"] == _runner(Path(inputs["runner_root"])), "runner commit changed")
     require(inputs["dependencies"] == check.sha256(_ROOT / "uv.lock"), "runner dependencies changed")
     require(inputs["profile"] in ("flash-next", "qwen4"), "invalid model profile")
-    require(inputs["objective"] == "quick served regression check", "invalid objective")
+    require(inputs.get("objective") in _OBJECTIVES, "invalid objective")
     require(all(Path(inputs[key]).is_absolute() for key in ("a", "b", "model")), "expected absolute paths")
     require(type(inputs["argv"]) is list and inputs["argv"][:1] == ["plan"], "invalid arguments")
     require(all(type(s) is str for s in inputs["argv"]), "invalid arguments")
@@ -307,24 +484,55 @@ def _assemble(inputs: check.Rec) -> Plan:
     require(type(inputs["shards"]) is list and len(shards) == len(inputs["shards"]), "missing shard identities")
     for sha in (inputs["dependencies"], *inputs["shards"]):
         require(isinstance(sha, str) and bool(re.fullmatch("[0-9a-f]{64}", sha)), "invalid asset digest")
+    names = inputs.get("cases", list(check.QUICK))
+    require(
+        type(names) is list and bool(names) and all(type(name) is str and name in _SCENARIOS for name in names),
+        "invalid cases",
+    )
+    require(
+        len(set(names)) == len(names) and names == [name for name in _SCENARIOS if name in set(names)],
+        "invalid case order",
+    )
+    mandatory = inputs.get("mandatory", list(check.QUICK))
+    require(type(mandatory) is list and set(mandatory) <= set(names), "invalid mandatory cases")
+    cases = _cases(tuple(names), frozenset(mandatory))
+    engine_arg = inputs.get("engine_arg", [])
+    require(
+        type(engine_arg) is list and all(type(flag) is str and flag.strip() for flag in engine_arg),
+        "invalid engine arguments",
+    )
+    long_digests = {name: check.sha256(_ROOT / "reference" / name) for name in _LONG_FILES}
+    require(inputs.get("long") == long_digests, "long references changed")
+    seed = inputs.get("seed")
+    if seed is None:
+        require(inputs.get("seed_files") in (None, {}), "unexpected seed files")
+    else:
+        require(type(seed) is str and Path(seed).is_absolute(), "invalid seed path")
+        require(_seed_files(Path(seed)) == inputs.get("seed_files"), "seed changed")
     selection = select(inputs["devices"], inputs["mask"], inputs["description"])
     target, cap = inputs["target"], inputs["cap"]
     require(type(target) is float and (cap is None or type(cap) is float), "invalid budget")
-    budget = verify_budget.plan(_CASES, None, None, target=target, cap=cap)
+    budget = verify_budget.plan(cases, None, None, target=target, cap=cap)
     reference = (_ROOT / "reference/messages.jsonl").read_bytes()
     require(digest(reference) == inputs["messages"], "reference messages changed")
     messages: dict[str, check.Rec] = {(row := json.loads(line))["id"]: row for line in reference.splitlines() if line}
+    ref_dir = _ROOT / "reference"
+    wrapped = [f"--engine-arg={flag}" for flag in engine_arg]
 
-    def command(tree: str) -> tuple[str, ...]:
-        return tuple(check.server_command(Path(tree), Path(inputs["model"]), 8455, _SETUP.config, ()))
+    def command(tree: str, config: str) -> tuple[str, ...]:
+        return tuple(check.server_command(Path(tree), Path(inputs["model"]), 8455, config, wrapped))
 
-    served = Served(
-        command(inputs["a"]),
-        command(inputs["b"]),
-        _stream("warm-up", "alone", check.warmup_body()),
-        tuple(_quick(name, messages) for name in check.QUICK),
+    warm = _stream("warm-up", "alone", check.warmup_body())
+    contracts = tuple(
+        Served(
+            command(inputs["a"], block.cases[0].setup.config),
+            command(inputs["b"], block.cases[0].setup.config),
+            warm,
+            tuple(_streams(case.workload, messages, ref_dir) for case in block.cases),
+        )
+        for block in budget.blocks
     )
-    return Plan(encode(inputs), selection, served, budget)
+    return Plan(encode(inputs), selection, contracts[0], budget, contracts)
 
 
 def load(path: Path, expected_id: str) -> Plan:
@@ -353,6 +561,22 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
     mask = os.environ.get("ZE_AFFINITY_MASK")
     # Reject an impossible selection before reading all model shards.
     select(args.devices, mask, description)
+    cases_arg = [name for name in args.cases.split(",") if name] if args.cases else None
+    names, mandatory, skipped = _select_cases(args.suite, args.claim, cases_arg, args.skip)
+    target = args.target
+    if target is None:
+        target = {"screen": 240.0, "standard": 900.0, "extended": 1800.0}.get(args.suite)
+        if target is None:
+            raise ValueError("investigation needs --target")
+    objective = (
+        "developer screen: feedback only"
+        if args.suite == "screen"
+        else f"claim {args.claim}"
+        if args.claim
+        else "no gain claimed"
+    )
+    seed = args.seed.resolve() if args.seed else None
+    seed_files = _seed_files(seed) if seed else None
     require(all(path.is_file() and path.stat().st_size > 0 for path in shards), "missing or empty model shard")
     return _assemble(
         dict(
@@ -363,17 +587,27 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
             head=head,
             runner_root=str(runner),
             runner=revision,
-            objective="quick served regression check",
+            objective=objective,
             profile=args.test_profile,
             model=str(model),
             shards=[check.sha256(path) for path in shards],
             messages=check.sha256(_ROOT / "reference/messages.jsonl"),
+            long={name: check.sha256(_ROOT / "reference" / name) for name in _LONG_FILES},
             dependencies=check.sha256(_ROOT / "uv.lock"),
             devices=args.devices,
             mask=mask,
             description=description,
-            target=args.target,
+            target=target,
             cap=args.cap,
+            suite=args.suite,
+            claim=args.claim,
+            rounding=bool(args.rounding),
+            skips=skipped,
+            cases=list(names),
+            mandatory=list(mandatory),
+            engine_arg=list(args.engine_arg),
+            seed=str(seed) if seed else None,
+            seed_files=seed_files,
         )
     )
 
@@ -381,7 +615,8 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
 def main(argv: list[str] | None = None) -> None:
     """Parse plan arguments (default sys.argv[1:]). Publish once or exit with a usage error."""
     parser = argparse.ArgumentParser(description=__doc__)
-    p = parser.add_subparsers(required=True).add_parser("plan", help="freeze a quick served comparison offline")
+    sub = parser.add_subparsers(required=True, dest="command")
+    p = sub.add_parser("plan", help="freeze a served comparison offline")
     p.add_argument("--a", type=Path, required=True, help="clean baseline checkout")
     p.add_argument("--b", type=Path, default=Path.cwd(), help="clean candidate checkout (default: current directory)")
     p.add_argument(
@@ -391,7 +626,16 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--test-profile", choices=("flash-next", "qwen4"), default="flash-next")
     p.add_argument("--devices", default="auto", help="auto or visible ordinals in order, e.g. 1,0")
     p.add_argument("--description", type=Path, help="saved JSON with devices in visible order and affinity_mask")
-    p.add_argument("--target", type=float, default=900.0, help="soft target in seconds (default 900)")
+    p.add_argument("--suite", choices=("screen", "standard", "extended", "investigation"), default="standard")
+    p.add_argument("--cases", help="comma-separated scenarios for investigation or an explicit subset")
+    p.add_argument("--claim", choices=("decode", "prompt", "near-full"), help="the speed-up the change claims")
+    p.add_argument("--rounding", action="store_true", help="the change moves rounding: paired KL is required")
+    p.add_argument("--skip", action="append", default=[], metavar="SCENARIO=REASON", help="leave out a scenario")
+    p.add_argument("--engine-arg", action="append", default=[], help="engine flag for both arms; use --engine-arg=FLAG")
+    p.add_argument("--seed", type=Path, help="initial scheduler cache directory copied per leg")
+    p.add_argument(
+        "--target", type=float, default=None, help="soft target in seconds (screen 240, standard 900, extended 1800)"
+    )
     p.add_argument("--cap", type=float, help="hard limit in seconds, including builds")
     p.add_argument("--out", type=Path, required=True, help="new private run directory")
     args = sys.argv[1:] if argv is None else argv
@@ -406,17 +650,37 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("invalid nested JSON input")
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
+    inputs = plan.inputs
     print(f"{options.out / 'offline.json'} SHA-256 {plan.plan_id}")
-    print(f"Runner: {plan.inputs['runner']} at {_ROOT}")
+    print(f"Runner: {inputs['runner']} at {_ROOT}")
     print(
         f"Visible ordinals within ZE_AFFINITY_MASK={plan.selection.mask or '<unset>'}: "
         f"{plan.selection.ordinals or 'auto (pending)'}; eligibility pending on both arms"
     )
-    print(f"Target {options.target:g} s; cap {options.cap if options.cap is not None else 'none'} (seconds)")
-    for block in plan.budget.blocks:
-        print("ABBA: estimate unknown, cumulative unknown (no verified timing profile);", block.deferred or "planned")
+    print(f"Suite {inputs['suite']}; claim {inputs.get('claim') or 'none'}; rounding {bool(inputs.get('rounding'))}")
+    print(f"Target {inputs['target']:g} s; cap {inputs['cap'] if inputs['cap'] is not None else 'none'} (seconds)")
+    print("Assumptions: no verified timing profile; unknown costs stay visible until measured on this profile.")
+    if inputs.get("skips"):
+        for name, reason in sorted(inputs["skips"].items()):
+            print(f"Skipped {name}: {reason}")
+    for index, block in enumerate(plan.budget.blocks, 1):
+        estimate = "unknown" if block.seconds is None else f"{block.seconds:g} s"
+        cumulative = "unknown" if block.cumulative is None else f"{block.cumulative:g} s"
+        builds = (
+            ", ".join(f"{arm} {'unknown' if cost is None else f'{cost:g} s'}" for arm, cost in block.builds) or "none"
+        )
+        print(
+            f"ABBA block {index} ({block.cases[0].setup.config}): estimate {estimate}; cumulative {cumulative}; "
+            f"builds {builds}; {block.deferred or 'planned'}"
+        )
         for case in block.cases:
-            print(f"  {case.workload}: mandatory, {case.reason}")
+            kind = "mandatory" if case.mandatory else "optional"
+            print(f"  {case.workload}: {kind}, {case.reason}")
+    overrun = "unknown" if plan.budget.overrun is None else f"{plan.budget.overrun:g} s"
+    remaining = "unknown" if plan.budget.remaining is None else f"{plan.budget.remaining:g} s"
+    print(f"Mandatory overrun: {overrun}; uncovered work: {remaining}")
+    if plan.budget.uncovered:
+        print("Uncovered: " + ", ".join(case.workload for case in plan.budget.uncovered))
 
 
 if __name__ == "__main__":

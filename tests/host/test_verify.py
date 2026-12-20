@@ -5,13 +5,18 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
+from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import patch
 
 import pytest
 
 from tools import check, verify
 from tools.verify_files import digest, encode
+from tools.verify_metrics import Snapshot
 
 
 def test_visible_order_and_mask(monkeypatch: pytest.MonkeyPatch):
@@ -132,6 +137,7 @@ def _runner_files(runner: Path, links: dict[Path, Path]) -> None:
         "engine/api/interface.py",
         "reference/messages.jsonl",
         "reference/manifest.json",
+        "reference/check/*.json",
         "uv.lock",
         ".gitignore",
     ):
@@ -253,3 +259,198 @@ def test_independent_runner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     drift = subprocess.run(loader, cwd=b, capture_output=True, text=True, check=False)
     assert drift.returncode != 0
     assert "runner commit changed" in drift.stderr
+
+
+def _plan_args(tmp_path: Path, *extra: str) -> tuple[Path, Path, list[str]]:
+    model = tmp_path / "m-00001-of-00001.gguf"
+    model.write_bytes(b"model")
+    out = tmp_path / "run"
+    args = ["plan", "--a", str(tmp_path), "--runner", ".", "--model", str(model), "--out", str(out)]
+    args.extend(extra)
+    return model, out, args
+
+
+def test_suite_selection_cases_and_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
+    _, out, args = _plan_args(tmp_path, "--suite", "extended")
+    with patch("tools.verify._commit", return_value="b" * 40), patch("subprocess.Popen") as launch:
+        verify.main(args)
+        launch.assert_not_called()
+    data = (out / "offline.json").read_bytes()
+    with patch("tools.verify._commit", return_value="b" * 40):
+        plan = verify.load(out / "offline.json", digest(data))
+    output = capsys.readouterr().out
+    assert plan.inputs["suite"] == "extended"
+    assert plan.inputs["cases"] == ["short", "four", "mixed", "same-tokens", "long", "long-two", "one-card"]
+    assert plan.inputs["mandatory"] == plan.inputs["cases"]
+    assert plan.inputs["target"] == 1800.0
+    assert "ABBA block 1 (deployed)" in output
+    assert "one-card: mandatory" in output
+    assert "Mandatory overrun" in output
+    configs = [block.cases[0].setup.config for block in plan.budget.blocks]
+    assert configs == ["deployed", "same-tokens", "one-slot", "deployed", "one-card"]
+    assert [case.workload for case in plan.budget.blocks[0].cases] == ["short", "four", "mixed"]
+    assert [len(contract.requests) for contract in plan.all_served] == [3, 1, 1, 1, 1]
+    assert [tuple(len(requests) for requests in contract.requests) for contract in plan.all_served] == [
+        (1, 4, 4),
+        (6,),
+        (1,),
+        (2,),
+        (3,),
+    ]
+    assert len({contract.warmup for contract in plan.all_served}) == 1
+    # One-card uses the one-slot flags and resolves the mask at execution, never a literal zero in the plan.
+    assert plan.all_served[-1].command_a[9:] == check.CONFIGS["one-card"][0]
+
+
+@pytest.mark.parametrize(
+    ("extra", "cases", "mandatory", "target"),
+    [
+        (["--suite", "screen"], ["short"], ["short"], 240.0),
+        (["--suite", "standard"], ["short", "four", "mixed"], ["short", "four", "mixed"], 900.0),
+        (
+            ["--suite", "standard", "--claim", "prompt"],
+            ["short", "four", "mixed", "long"],
+            ["short", "four", "mixed", "long"],
+            900.0,
+        ),
+        (
+            ["--suite", "standard", "--claim", "near-full"],
+            ["short", "four", "mixed", "long-two"],
+            ["short", "four", "mixed", "long-two"],
+            900.0,
+        ),
+        (["--suite", "standard", "--claim", "decode"], ["short", "four", "mixed"], ["short", "four", "mixed"], 900.0),
+        (
+            ["--suite", "investigation", "--cases", "one-card,long", "--target", "300"],
+            ["long", "one-card"],
+            ["long", "one-card"],
+            300.0,
+        ),
+    ],
+)
+def test_plan_suites(  # noqa: PLR0917
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    extra: list[str],
+    cases: list[str],
+    mandatory: list[str],
+    target: float,
+):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
+    _, out, args = _plan_args(tmp_path, *extra)
+    with patch("tools.verify._commit", return_value="b" * 40):
+        verify.main(args)
+    with patch("tools.verify._commit", return_value="b" * 40):
+        plan = verify.load(out / "offline.json", digest((out / "offline.json").read_bytes()))
+    assert plan.inputs["cases"] == cases
+    assert plan.inputs["mandatory"] == mandatory
+    assert plan.inputs["target"] == target
+    expected = {"screen": "developer screen: feedback only"}.get(extra[1] if extra[0] == "--suite" else "", "")
+    if expected:
+        assert plan.inputs["objective"] == expected
+    if "--claim" in extra:
+        assert plan.inputs["objective"] == f"claim {extra[extra.index('--claim') + 1]}"
+
+
+def test_investigation_needs_cases_and_target_and_skip_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
+    _, _, args = _plan_args(tmp_path, "--suite", "investigation", "--cases", "long")
+    with patch("tools.verify._commit", return_value="b" * 40), pytest.raises(SystemExit):
+        verify.main(args)
+    assert "investigation needs --target" in capsys.readouterr().err
+    _, _, args = _plan_args(tmp_path, "--suite", "investigation", "--target", "100")
+    with patch("tools.verify._commit", return_value="b" * 40), pytest.raises(SystemExit):
+        verify.main(args)
+    _, out, args = _plan_args(tmp_path, "--skip", "mixed=not affected")
+    with patch("tools.verify._commit", return_value="b" * 40):
+        verify.main(args)
+    with patch("tools.verify._commit", return_value="b" * 40):
+        plan = verify.load(out / "offline.json", digest((out / "offline.json").read_bytes()))
+    assert plan.inputs["cases"] == ["short", "four"]
+    assert plan.inputs["skips"] == {"mixed": "not affected"}
+    assert [case.workload for block in plan.budget.blocks for case in block.cases] == ["short", "four"]
+    (tmp_path / "bad").mkdir()
+    _, _, bad = _plan_args(
+        tmp_path / "bad", "--claim", "decode", "--suite", "investigation", "--cases", "long", "--target", "60"
+    )
+    with patch("tools.verify._commit", return_value="b" * 40), pytest.raises(SystemExit):
+        verify.main(bad)
+    assert "claim decode" in capsys.readouterr().err
+
+
+def test_seed_manifest_is_frozen_and_rechecked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
+    seed = tmp_path / "seed"
+    (seed / "nested").mkdir(parents=True)
+    (seed / "cost.json").write_text("{}\n")
+    (seed / "nested" / "other.json").write_text('{"a":1}\n')
+    _, out, args = _plan_args(tmp_path, "--seed", str(seed))
+    with patch("tools.verify._commit", return_value="b" * 40):
+        verify.main(args)
+    data = (out / "offline.json").read_bytes()
+    with patch("tools.verify._commit", return_value="b" * 40):
+        plan = verify.load(out / "offline.json", digest(data))
+    assert plan.inputs["seed"] == str(seed.resolve())
+    assert plan.inputs["seed_files"] == {
+        "cost.json": digest(b"{}\n"),
+        "nested/other.json": digest(b'{"a":1}\n'),
+    }
+    (seed / "cost.json").write_text('{"changed":true}\n')
+    with patch("tools.verify._commit", return_value="b" * 40), pytest.raises(ValueError, match="seed changed"):
+        verify.load(out / "offline.json", digest(data))
+
+
+def test_scenario_requests_match_checked_runner(tmp_path: Path):
+    messages = {row["id"]: row for row in map(json.loads, Path("reference/messages.jsonl").read_text().splitlines())}
+    ref_dir = Path("reference")
+
+    class FakeClient:
+        save_metrics = None
+        emit = None
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, str, bytes]] = []
+            self.run = SimpleNamespace(n=1, arm="A", config="deployed")
+
+        def snapshot(self) -> tuple[check.Rec, Snapshot]:
+            return {}, Snapshot("", {})
+
+        def send(self, scenario: str, mode: str, pid: str, body: check.Body, first: Any = None) -> check.Rec:
+            self.calls.append((scenario, mode, pid, check.request_bytes(body)))
+            return {"id": pid, "mode": mode, "sha": "x"}
+
+        def together(self, scenario: str, mode: str, requests: list[tuple[str, check.Body]]) -> list[check.Rec]:
+            for pid, body in requests:
+                self.calls.append((scenario, mode, pid, check.request_bytes(body)))
+            return [{"id": pid, "mode": mode, "sha": "x"} for pid, _ in requests]
+
+        def after_first(
+            self,
+            scenario: str,
+            mode: str,
+            writers: list[tuple[str, check.Body]],
+            late: tuple[str, check.Body],
+        ) -> list[check.Rec]:
+            return self.together(scenario, mode, [*writers, late])
+
+        def flush(self, recent: Sequence[check.Rec] = ()) -> Any:
+            return SimpleNamespace(makespan_ns=0, tokens_per_s=0)
+
+        def write(self, row: check.Rec) -> None:
+            pass
+
+    for name in (*check.QUICK, "same-tokens", "long", "long-two", "one-card"):
+        client = FakeClient()
+        with patch("tools.check.say"):
+            check.run_scenario(name, cast(check.Client, client), messages, ref_dir)
+        actual = Counter((mode, pid, hashlib.sha256(body).hexdigest()) for _, mode, pid, body in client.calls)
+        expected = Counter(
+            (mode, pid, hashlib.sha256(check.request_bytes(body)).hexdigest())
+            for mode, pid, body in check.scenario_requests(name, messages, ref_dir)
+        )
+        assert actual == expected, name
