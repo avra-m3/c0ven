@@ -8,6 +8,7 @@ The plan records intent. Only a separate, guarded admission can freeze a resume 
 import argparse
 import fcntl
 import json
+import math
 import os
 import platform
 import re
@@ -725,6 +726,7 @@ class Reservation:
     history: verify_budget.History | None = None
     reconcile: Callable[[Attempt], tuple[Literal["interrupted", "baseline", "candidate", "guard"], str]] | None = None
     finish: Callable[[Plan], None] | None = None
+    resume_cap: float | None = None
 
 
 def _admitted(root: Path, offline: Plan, run_id: str, held: Reservation) -> tuple[Comparison, Boundary]:
@@ -766,15 +768,43 @@ def _admitted(root: Path, offline: Plan, run_id: str, held: Reservation) -> tupl
         "wrong policy",
     )
     initial = held.boundary()
-    initial.check(plan)
     path = root / "policy.json"
     frozen = (root / "plan.json").exists(follow_symlinks=False)
     if frozen:
         require(raw(path) == data, "policy changed")
+        require(digest(raw(root / "plan.json")) == plan.plan_id, "comparison changed")
+        plan = plan.with_budget(root)
+        if held.resume_cap is not None:
+            _extend_cap(root, plan, initial, held.resume_cap)
+            plan = plan.with_budget(root)
+        initial.check(plan)
     else:
+        require(held.resume_cap is None, "a cap increase requires deferred work")
+        initial.check(plan)
         require(not any(root.glob("block-*")), "attempt without frozen comparison")
         verify_resume.freeze(root, plan, manifest, policy=data)
     return plan, initial
+
+
+def _extend_cap(root: Path, plan: Comparison, current: Boundary, requested: float) -> None:
+    rows = verify_budget.decisions(root)
+    _check_increase(rows, requested)
+    state = verify_resume.progress(root, plan)
+    require(state.pending is None and state.count == rows[-1].attempts, "attempt after deferral")
+    current.check_totals(plan.swap_limit, requested)
+    require(
+        current.eligible and current.elapsed >= rows[-1].used_s and current.pages >= state.last.pages,
+        "invalid boundary",
+    )
+    verify_budget.record(
+        root, verify_budget.Decision(state.count, requested, current.elapsed, requested - current.elapsed, ())
+    )
+
+
+def _check_increase(rows: list[verify_budget.Decision], requested: float) -> None:
+    require(bool(rows and rows[-1].deferred), "a cap increase requires deferred work")
+    limit = rows[-1].cap
+    require(limit is not None and math.isfinite(requested) and requested > limit, "resume needs a larger time cap")
 
 
 def execute_plan(
@@ -822,19 +852,18 @@ def execute_plan(
                 continue
             try:
                 state = verify_resume.run_block(root, plan, block, held.runner, sample, history=held.history)
-            except verify_resume.Deferred:
-                current = sample()
-                budget = verify_budget.plan(
-                    plan.cases,
-                    plan.profile,
-                    held.history,
-                    target=plan.target,
-                    cap=plan.cap,
-                    elapsed=current.elapsed,
-                    built=frozenset(("A", "B")),
-                    completed=state.completed,
+            except verify_resume.Deferred as stop:
+                used = stop.current.elapsed
+                cap = plan.time_limit
+                deferred = tuple(
+                    verify_budget.Deferral(ordered.index(item.cases) + 1, item.deferred, item.seconds)
+                    for item in stop.budget.blocks
+                    if item.deferred
                 )
-                return Progress(state.completed, state.count, state.last, None, budget.uncovered)
+                verify_budget.record(
+                    root, verify_budget.Decision(state.count, cap, used, None if cap is None else cap - used, deferred)
+                )
+                return Progress(state.completed, state.count, stop.current, None, stop.budget.uncovered)
         if held.finish is not None:
             held.finish(offline)
         return state
@@ -929,11 +958,23 @@ def _recover_reservation(directory: Path, tracker: HostGuard, cap: float | None)
 
 @contextmanager
 def _standalone_guard(
-    root: Path, floor_gib: float, swap_limit: int, cap: float | None, reconcile_reason: str | None, *, lock_fd: int
+    root: Path,
+    floor_gib: float,
+    swap_limit: int,
+    cap: float | None,
+    reconcile_reason: str | None,
+    *,
+    lock_fd: int,
+    resume_cap: float | None,
 ) -> Generator[tuple[HostGuard, Callable[[], Boundary]]]:
     # Include the cost of cleanup and interruptions outside the leg boundaries.
     boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     tracker = HostGuard.start(floor_gib, swap_limit)
+    rows = verify_budget.decisions(root)
+    if resume_cap is not None:
+        _check_increase(rows, resume_cap)
+    if rows:
+        cap = rows[-1].cap
     if reconcile_reason is not None:
         require(bool(reconcile_reason.strip()), "empty reconciliation reason")
     count = len(list(root.glob("reservation-*")))
@@ -1104,11 +1145,12 @@ def _standalone_reservation(
     floor_gib: float,
     swap_limit: int,
     reconcile_reason: str | None,
+    resume_cap: float | None,
 ) -> Generator[Reservation]:
     with (
         _locked(root / ".lock") as lock_fd,
         _standalone_guard(
-            root, floor_gib, swap_limit, offline.inputs["cap"], reconcile_reason, lock_fd=lock_fd
+            root, floor_gib, swap_limit, offline.inputs["cap"], reconcile_reason, lock_fd=lock_fd, resume_cap=resume_cap
         ) as held,
     ):
         tracker, sample = held
@@ -1178,6 +1220,7 @@ def _standalone_reservation(
                 history=calibration.history if calibration else None,
                 reconcile=reconcile,
                 finish=lambda plan: run_required_edges(root, runner, plan),
+                resume_cap=resume_cap,
             )
         finally:
             if previous_mask is None:
@@ -1202,8 +1245,11 @@ def run_standalone(
     floor_gib: float = 22.0,
     swap_limit: int = 1 << 18,
     reconcile_reason: str | None = None,
+    resume_cap: float | None = None,
 ) -> Progress:
-    """Run or resume a planned comparison in a private run directory without a wrapper."""
+    """Run or resume a planned comparison in a private run directory without a wrapper.
+    After a deferral, resume_cap may raise the cumulative time limit in seconds. Invalid increases raise ValueError.
+    """
     root, offline_path = _run_root(path)
     expected_id = plan_id or digest(raw(offline_path))
     offline = load(offline_path, expected_id)
@@ -1213,7 +1259,12 @@ def run_standalone(
             expected_id,
             run_id or offline.plan_id,
             lambda plan: _standalone_reservation(
-                root, plan, floor_gib=floor_gib, swap_limit=swap_limit, reconcile_reason=reconcile_reason
+                root,
+                plan,
+                floor_gib=floor_gib,
+                swap_limit=swap_limit,
+                reconcile_reason=reconcile_reason,
+                resume_cap=resume_cap,
             ),
         )
     finally:
@@ -1257,6 +1308,7 @@ def main(argv: list[str] | None = None) -> None:
             q.add_argument("--plan", type=Path, required=True, help="run directory, offline.json or plan.json")
         else:
             q.add_argument("run_dir", type=Path, help="run directory")
+            q.add_argument("--cap", type=float, help="raise the total time limit in seconds after a deferral")
         q.add_argument("--plan-id", help="retained SHA-256 of offline.json")
         q.add_argument("--run-id", help="stable run identity (default: the offline plan digest)")
         q.add_argument("--mem-floor", type=float, default=22.0, help="GiB MemAvailable floor (default 22)")
@@ -1269,14 +1321,18 @@ def main(argv: list[str] | None = None) -> None:
     if options.command in ("run", "resume"):
         path = options.plan if options.command == "run" else options.run_dir
         try:
-            run_standalone(
+            state = run_standalone(
                 path,
                 plan_id=options.plan_id,
                 run_id=options.run_id,
                 floor_gib=options.mem_floor,
                 swap_limit=options.swap_limit,
                 reconcile_reason=options.reconcile,
+                resume_cap=getattr(options, "cap", None),
             )
+            required = [case.workload for case in state.deferred if case.mandatory]
+            if required:
+                parser.exit(3, f"Required work deferred by the time cap: {', '.join(required)}. See summary.md.\n")
         except RecursionError:
             parser.error("invalid nested JSON input")
         except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:

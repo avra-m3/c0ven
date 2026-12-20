@@ -1,9 +1,12 @@
 """Estimate one verification run from local history. All durations are seconds; None means unknown."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from itertools import groupby
 from math import isfinite
+from pathlib import Path
 from typing import Literal
+
+from tools.verify_files import digest, encode, parse, publish, raw, require
 
 type Arm = Literal["A", "B"]
 type Seconds = float | None
@@ -127,6 +130,57 @@ class Budget:
     def uncovered(self) -> tuple[Case, ...]:
         """Every deferred case, including optional work, in plan order."""
         return tuple(case for block in self.blocks if block.deferred for case in block.cases)
+
+
+@dataclass(frozen=True)
+class Deferral:
+    """One uncovered block, its budget reason and estimated duration in seconds."""
+
+    block: int
+    reason: str
+    estimate_s: Seconds
+
+
+@dataclass(frozen=True)
+class Decision:
+    """Time budget at a decision, in seconds. An empty deferred list records an explicit cap increase."""
+
+    attempts: int
+    cap: Seconds
+    used_s: float
+    remaining_s: Seconds
+    deferred: tuple[Deferral, ...]
+
+
+def decisions(root: Path) -> list[Decision]:
+    """Read ordered, write-once decisions belonging to the frozen comparison. Reject gaps and changed records."""
+    rows: list[Decision] = []
+    count = len(list(root.glob("budget-*.json")))
+    if not count:
+        return rows
+    previous = digest(raw(root / "plan.json"))
+    for index in range(1, count + 1):
+        data = raw(root / f"budget-{index}.json")
+        row = parse(data)
+        require(
+            row.pop("sha256", None) == digest(encode(row)) and row.pop("previous", None) == previous,
+            "changed budget decision",
+        )
+        previous = digest(data)
+        try:
+            row["deferred"] = tuple(Deferral(**item) for item in row["deferred"])
+            rows.append(Decision(**row))
+        except (KeyError, TypeError) as exc:
+            raise ValueError("invalid budget decision") from exc
+    return rows
+
+
+def record(root: Path, decision: Decision) -> None:
+    """Append a deferral or cap increase under the run lock. Existing evidence is never overwritten."""
+    count = len(decisions(root))
+    previous = root / (f"budget-{count}.json" if count else "plan.json")
+    row = dict(asdict(decision), previous=digest(raw(previous)))
+    publish(root / f"budget-{count + 1}.json", encode(dict(row, sha256=digest(encode(row)))))
 
 
 def _sum(*values: Seconds) -> Seconds:

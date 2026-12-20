@@ -5,7 +5,7 @@ import os
 import re
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
@@ -82,6 +82,21 @@ class Comparison:
     profiles: tuple[Profile, ...] = ()
     seed: str | None = None
     seed_files: tuple[tuple[str, str], ...] = ()
+    extended_cap: float | None = None
+
+    @property
+    def time_limit(self) -> float | None:
+        """Cumulative seconds permitted by the original plan and any recorded increase."""
+        return self.cap if self.extended_cap is None else self.extended_cap
+
+    def with_budget(self, root: Path) -> Comparison:
+        """Apply the latest recorded time limit without changing the identity of already sealed evidence."""
+        rows = verify_budget.decisions(root)
+        if not rows or rows[-1].cap == self.cap:
+            return self
+        cap = rows[-1].cap
+        _require(self.cap is not None and cap is not None and _number(cap) and cap > self.cap, "invalid cap increase")
+        return replace(self, extended_cap=cap)
 
     def __post_init__(self) -> None:
         for sha in (self.base, self.head, self.runner):
@@ -133,7 +148,10 @@ class Comparison:
 
 
 def _plan(plan: Comparison) -> bytes:
-    return _encode({"version": 1, **asdict(plan)})
+    fields = asdict(plan)
+    # The original cap remains in the plan. Later grants have their own record chained to its digest.
+    del fields["extended_cap"]
+    return _encode({"version": 1, **fields})
 
 
 def _check_admission(root: Path, plan: Comparison, manifest: bytes | None = None) -> None:
@@ -164,6 +182,8 @@ def _check_admission(root: Path, plan: Comparison, manifest: bytes | None = None
 
 def _check_plan(root: Path, plan: Comparison) -> None:
     _require(_raw(root / "plan.json") == _plan(plan), "comparison changed")
+    if plan.extended_cap is not None:
+        _require(replace(plan, extended_cap=None).with_budget(root) == plan, "unrecorded cap increase")
     _check_admission(root, plan)
 
 
@@ -213,7 +233,7 @@ class Boundary:
 
     def check(self, plan: Comparison) -> None:
         """Raise ValueError for ineligible state, invalid totals or a breached run limit."""
-        self.check_totals(plan.swap_limit, plan.cap)
+        self.check_totals(plan.swap_limit, plan.time_limit)
         if not self.eligible:
             raise GuardStop("ineligible host boundary")
 
@@ -267,6 +287,11 @@ class CandidateFailure(RuntimeError):
 
 class Deferred(ValueError):
     """A block cannot start within the remaining budget; report it as uncovered work."""
+
+    def __init__(self, budget: verify_budget.Budget, current: Boundary) -> None:
+        super().__init__("deferred block")
+        self.budget = budget
+        self.current = current
 
 
 def _evidence(
@@ -504,7 +529,7 @@ class Progress:
 
 def _advance(previous: Boundary, current: Boundary, plan: Comparison, *, diagnostic: bool = False) -> None:
     if diagnostic:
-        current.check_totals(plan.swap_limit, plan.cap)
+        current.check_totals(plan.swap_limit, plan.time_limit)
     else:
         current.check(plan)
     _require(current.elapsed >= previous.elapsed and current.pages >= previous.pages, "guard totals reset")
@@ -641,13 +666,13 @@ def begin(
         plan.profile,
         history,
         target=plan.target,
-        cap=plan.cap,
+        cap=plan.time_limit,
         elapsed=current.elapsed,
         built=built,
         completed=state.completed,
     )
     if cases[0] in budget.uncovered:
-        raise Deferred("deferred block")
+        raise Deferred(budget, current)
     attempt = Attempt(block, number, path, current)
     path.mkdir()
     _sync_directory(root)

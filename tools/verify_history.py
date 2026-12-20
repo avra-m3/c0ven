@@ -34,7 +34,7 @@ def _comparison(root: Path) -> resume.Comparison:
     row["served"] = tuple(_served(s) if s else None for s in row["served"])
     row["argv"] = tuple(row["argv"])
     row["seed_files"] = tuple(tuple(entry) for entry in row["seed_files"])
-    return resume.Comparison(**row)
+    return resume.Comparison(**row).with_budget(root)
 
 
 @dataclass(frozen=True)

@@ -386,10 +386,19 @@ directory, reads the portable host guard (22 GiB `MemAvailable` floor and a cumu
 with `--mem-floor` and `--swap-limit`), admits the selected devices and both checkouts' memory plans, runs the
 required GPU tests, and compiles `policy.json` from the plan. It records build-tree, toolchain and image digests,
 then executes the scheduled ABBA blocks in order.
-`resume` takes the run directory and has the same options. It keeps completed blocks and restarts an interrupted
+`resume` takes the run directory. It keeps completed blocks and restarts an interrupted
 block or one stopped by the memory guard from its first A leg, in a new attempt directory. All attempts count
 towards the same swap and time limits. A breached limit, changed identity or policy, broken baseline or failed
 candidate stops recovery.
+
+When a required block no longer fits, `run` and `resume` print a notice to standard error and exit with
+code **3**. `report.json` and `summary.md` list the uncovered cases, the estimated block time, the time
+already used and the time left at the decision. An unknown estimate stays unknown.
+
+After a deferral, `resume ./verify-run --cap 1500` raises the total allowance to 1500 seconds if the old
+cap was lower. Time already spent still counts. The runner records deferrals and increases in numbered
+`budget-N.json` files. Keep these with the original plan, policy and receipts. Later resumes use the
+new cap. An increase cannot clear a breached safety limit or supply a missing estimate.
 
 If a process was killed before it saved the outcome or reservation totals, use `resume ./verify-run
 --reconcile "confirmed process kill"` after confirming the interruption. The runner keeps the partial attempt
