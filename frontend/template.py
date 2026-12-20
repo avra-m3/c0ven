@@ -133,6 +133,25 @@ class TekkenTemplate:
             raise TemplateFailed("Nano reasoning_effort must be low, high or max")
         ids = [self._id("<s>")]
 
+        def text_of(content: object) -> str:
+            if content is None:
+                return ""
+            if isinstance(content, str):
+                return content
+            if isinstance(content, TextParts):
+                content = list(content.parts)
+            if isinstance(content, list):
+                parts: list[str] = []
+                for part in content:
+                    if isinstance(part, str):
+                        parts.append(part)
+                    elif isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                        parts.append(part["text"])
+                    else:
+                        raise TemplateFailed("Nano supports text content only")
+                return "".join(parts)
+            raise TemplateFailed("Nano supports text content only")
+
         def block(tag: str, text: str) -> None:
             ids.append(self._id(f"[{tag}]"))
             ids.extend(encode(self.tokenizer, text))
@@ -140,16 +159,16 @@ class TekkenTemplate:
 
         messages = c.messages
         if messages and messages[0]["role"] == "system":
-            block("SYSTEM_PROMPT", messages[0]["content"])
+            block("SYSTEM_PROMPT", text_of(messages[0].get("content")))
             messages = messages[1:]
         block("MODEL_SETTINGS", json.dumps({"reasoning_effort": effort}))
         for m in messages:
             if m["role"] == "user":
-                block("INST", m["content"])
+                block("INST", text_of(m.get("content")))
             elif m["role"] == "assistant":
                 if c.preserve_thinking and m.get("reasoning_content"):
-                    block("THINK", m["reasoning_content"])
-                ids.extend(encode(self.tokenizer, m["content"]))
+                    block("THINK", text_of(m["reasoning_content"]))
+                ids.extend(encode(self.tokenizer, text_of(m.get("content"))))
                 ids.append(self.eos)
             else:
                 raise TemplateFailed("Nano accepts a system message only at the start")

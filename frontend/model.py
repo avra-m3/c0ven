@@ -63,6 +63,18 @@ def _stop_ids(tokenizer: Tokenizer, *ids: object) -> frozenset[int]:
     return frozenset(out)
 
 
+def _is_tekken(path: Path) -> bool:
+    return path.name == "tekken.json"
+
+
+def _tekken_dir(path: Path) -> Path | None:
+    if path.is_dir():
+        return path if (path / "tekken.json").is_file() else None
+    if path.name.endswith((".safetensors", ".safetensors.index.json")):
+        return path.parent if (path.parent / "tekken.json").is_file() else None
+    return None
+
+
 def load(
     gguf_path: Path | None,
     tokenizer_json: Path | None = None,
@@ -70,15 +82,40 @@ def load(
     name: str | None = None,
 ) -> Model:
     if gguf_path is None:
-        if tokenizer_json is None or chat_template is None:
+        if tokenizer_json is None:
             raise ValueError("without a GGUF file, give both tokenizer.json and the chat template")
         tokenizer = from_json(tokenizer_json)
+        if chat_template is None:
+            if not _is_tekken(tokenizer_json):
+                raise ValueError("without a GGUF file, give both tokenizer.json and the chat template")
+            template: ChatTemplate | TekkenTemplate = TekkenTemplate(tokenizer)
+            return Model(
+                name or tokenizer_json.parent.name,
+                tokenizer,
+                template,
+                frozenset({template.eos}),
+                protocol.Settings(),
+            )
         return Model(
             name or tokenizer_json.parent.name,
             tokenizer,
             ChatTemplate(chat_template.read_text()),
             _stop_ids(tokenizer),
             protocol.Settings(),
+        )
+    if (tekken_root := _tekken_dir(gguf_path)) is not None:
+        tk_path = tokenizer_json or (tekken_root / "tekken.json")
+        tokenizer = from_json(tk_path)
+        template = ChatTemplate(chat_template.read_text()) if chat_template else TekkenTemplate(tokenizer)
+        stop_ids = frozenset({template.eos}) if isinstance(template, TekkenTemplate) else _stop_ids(tokenizer)
+        return Model(
+            name or tekken_root.name,
+            tokenizer,
+            template,
+            stop_ids,
+            protocol.Settings(),
+            str(gguf_path),
+            "nemochonk",
         )
     reader = gguf.GGUFReader(first_shard(gguf_path))
     if tokenizer_json is not None:
