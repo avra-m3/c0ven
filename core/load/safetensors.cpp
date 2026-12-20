@@ -2,71 +2,61 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <fstream>
 #include <set>
 #include <stdexcept>
-#include <unordered_set>
 #include <utility>
 
 namespace engine {
 namespace {
 
-using nlohmann::json;
 namespace fs = std::filesystem;
 constexpr auto kIndex = "consolidated.safetensors.index.json";
 constexpr uint64_t kMaxHeader = 100'000'000;
 
-json parse(std::ifstream &file, uint64_t bytes, const fs::path &path, bool shard = false) {
+Json parse(std::ifstream &file, uint64_t bytes, const fs::path &path, bool shard = false) {
   if (!bytes || bytes > kMaxHeader) throw std::runtime_error(path.string() + ": invalid JSON length");
   std::string data(bytes, '\0');
   if (!file.read(data.data(), bytes)) throw std::runtime_error(path.string() + ": short read");
-  // The default DOM parser silently replaces duplicate tensor names.
-  std::vector<std::unordered_set<std::string>> keys;
-  json header = json::object();
-  std::string name;
-  auto root = json::parse(data, [&](int depth, json::parse_event_t event, json &value) {
-    if (event == json::parse_event_t::object_start) keys.emplace_back();
-    if (event == json::parse_event_t::key && !keys.back().insert(value.get<std::string>()).second)
-      throw std::runtime_error(path.string() + ": duplicate JSON key " + value.dump());
-    if (event == json::parse_event_t::object_end) keys.pop_back();
-    // The callback parser scans the parent for discarded entries at every object end.
-    // Move each shard entry out immediately so that scan stays constant time.
-    if (shard && depth == 1) {
-      if (event == json::parse_event_t::key) name = value.get<std::string>();
-      if (event == json::parse_event_t::object_end) {
-        header.emplace(name, std::move(value));
-        return false;
-      }
-      if (event == json::parse_event_t::value || event == json::parse_event_t::array_start)
-        throw std::runtime_error(path.string() + ": invalid tensor entry");
+  Json root = parse_json(data, /*reject_duplicates=*/true);
+  if (root.kind != Json::Kind::Object) throw std::runtime_error(path.string() + ": expected JSON object");
+  if (shard) {
+    for (const auto &[name, entry] : root.object) {
+      if (entry.kind != Json::Kind::Object) throw std::runtime_error(path.string() + ": invalid tensor entry");
     }
-    return true;
-  });
-  if (!root.is_object()) throw std::runtime_error(path.string() + ": expected JSON object");
-  return shard ? std::move(header) : std::move(root);
+  }
+  return root;
 }
 
-json document(const fs::path &path) {
+Json document(const fs::path &path) {
   std::ifstream file(path, std::ios::binary);
   return parse(file, fs::file_size(path), path);
 }
 
-uint64_t number(const json &value) {
-  if (!value.is_number_unsigned()) throw std::runtime_error("safetensors: expected unsigned integer");
-  return value.get<uint64_t>();
+uint64_t number(const Json &value) {
+  if (value.kind != Json::Kind::Number || !std::isfinite(value.number) || value.number < 0 ||
+      value.number > 9007199254740992.0 || std::floor(value.number) != value.number)
+    throw std::runtime_error("safetensors: expected unsigned integer");
+  return static_cast<uint64_t>(value.number);
 }
 
-TensorHeader tensor(const std::string &name, const json &entry, uint32_t shard, uint64_t base, uint64_t size) {
+const std::string &text(const Json &value, const char *what) {
+  if (value.kind != Json::Kind::String) throw std::runtime_error(std::string("safetensors: expected string for ") + what);
+  return value.string;
+}
+
+TensorHeader tensor(const std::string &name, const Json &entry, uint32_t shard, uint64_t base, uint64_t size) {
   const auto &offsets = entry.at("data_offsets");
   const auto &shape = entry.at("shape");
-  if (!offsets.is_array() || offsets.size() != 2 || !shape.is_array())
+  if (offsets.kind != Json::Kind::Array || offsets.array.size() != 2 || shape.kind != Json::Kind::Array)
     throw std::runtime_error(name + ": invalid shape or offsets");
-  const auto start = number(offsets[0]), end = number(offsets[1]);
+  const auto start = number(offsets.array[0]), end = number(offsets.array[1]);
   if (end <= start || end > size - base) throw std::runtime_error(name + ": invalid extent");
-  TensorHeader t{entry.at("dtype").get<std::string>(), {}, {shard, base + start, end - start}};
+  TensorHeader t{text(entry.at("dtype"), "dtype"), {}, {shard, base + start, end - start}};
   uint64_t bytes = t.dtype == "U8" ? 1 : t.dtype == "BF16" ? 2 : t.dtype == "F32" ? 4 : 0;
   if (!bytes) throw std::runtime_error(name + ": unsupported dtype " + t.dtype);
-  for (const auto &dim : shape) {
+  for (const auto &dim : shape.array) {
     const auto n = number(dim);
     if (!n || n > t.span.bytes / bytes) throw std::runtime_error(name + ": invalid dimension");
     bytes *= n;
@@ -90,10 +80,11 @@ SafetensorsSource::SafetensorsSource(const fs::path &path) {
 Safetensors SafetensorsSource::read() const {
   const auto index = document(directory / kIndex);
   const auto &mapping = index.at("weight_map");
-  if (!mapping.is_object() || mapping.empty()) throw std::runtime_error("invalid safetensors weight_map");
+  if (mapping.kind != Json::Kind::Object || mapping.object.empty())
+    throw std::runtime_error("invalid safetensors weight_map");
   std::set<std::string> shards;
-  for (const auto &value : mapping) {
-    const auto &name = value.get_ref<const std::string &>();
+  for (const auto &[_, value] : mapping.object) {
+    const auto &name = text(value, "weight_map");
     if (name.find('\0') != std::string::npos || fs::path(name).filename() != name || !name.ends_with(".safetensors"))
       throw std::runtime_error("invalid shard name: " + name);
     shards.insert(name);
@@ -113,13 +104,15 @@ Safetensors SafetensorsSource::read() const {
       throw std::runtime_error(name + ": invalid safetensors header");
     const auto header = parse(file, length, path, true);
     const uint64_t base = length + 8;
-    if (!header.is_object() || size - base > remaining) throw std::runtime_error(name + ": invalid payload");
+    if (size - base > remaining) throw std::runtime_error(name + ": invalid payload");
     remaining -= size - base;
     std::vector<std::pair<uint64_t, uint64_t>> spans;
-    for (const auto &[key, entry] : header.items()) {
+    for (const auto &[key, entry] : header.object) {
       if (key == "__metadata__") continue;
-      if (!mapping.contains(key) || mapping.at(key) != name) throw std::runtime_error(key + ": misindexed tensor");
-      auto t = tensor(key, entry, result.paths.size(), base, size);
+      const auto *mapped = mapping.find(key);
+      if (!mapped || mapped->kind != Json::Kind::String || mapped->string != name)
+        throw std::runtime_error(key + ": misindexed tensor");
+      auto t = tensor(key, entry, uint32_t(result.paths.size()), base, size);
       spans.emplace_back(t.span.offset, t.span.bytes);
       result.tensors.emplace(key, std::move(t));
     }
@@ -132,7 +125,8 @@ Safetensors SafetensorsSource::read() const {
     if (cursor != size) throw std::runtime_error(name + ": trailing bytes");
     result.paths.push_back(path.string());
   }
-  if (remaining || result.tensors.size() != mapping.size()) throw std::runtime_error("incomplete safetensors index");
+  if (remaining || result.tensors.size() != mapping.object.size())
+    throw std::runtime_error("incomplete safetensors index");
   return result;
 }
 

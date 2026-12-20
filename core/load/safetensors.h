@@ -6,9 +6,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include <nlohmann/json.hpp>
-
 #include "load/backing.h"
+#include "util/json.h"
 
 namespace engine {
 
@@ -26,7 +25,7 @@ struct Safetensors {
 struct SafetensorsSource {
   explicit SafetensorsSource(const std::filesystem::path &path);
   std::filesystem::path directory, member;
-  nlohmann::json params;
+  Json params;
 
   // Rejects a nonmember shard, inconsistent index, gaps, overlaps and wrong tensor lengths.
   Safetensors read() const;
