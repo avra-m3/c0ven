@@ -11,12 +11,13 @@ namespace engine::nemochonk {
 // For decode (rows <= 8) or without ntok, falls back to 8-row common_r8::mv_xmx_bf16.
 inline void project_bf16(ze::List &list, ze::Library &lib, uint32_t card, const void *w, uint32_t n, uint32_t k,
                          uint32_t rows, const uint32_t *counts, const uint32_t *ntok, const uint16_t *x,
-                         float *y_f32, uint32_t ldy, uint16_t *y_bf16, float *mv_scratch = nullptr) {
+                         float *y_f32, uint32_t ldy, uint16_t *y_bf16, float *mv_scratch = nullptr,
+                         uint32_t mode = 0u) {
   if (rows <= 8 || !ntok) {
     auto mv = lib.get(card, "common_r8", "mv_xmx_bf16");
     for (uint32_t r = 0; r < rows; r += 8) {
       list.launch(mv, {w, n, k, k, x + size_t(r) * k, counts + r / 8,
-                       y_f32 ? y_f32 + size_t(r) * ldy : mv_scratch, ldy, 0u, 1.f, n, 4u,
+                       y_f32 ? y_f32 + size_t(r) * ldy : mv_scratch, ldy, mode, 1.f, n, 4u,
                        y_bf16 ? y_bf16 + size_t(r) * ldy : nullptr},
                   (n + 15) / 16, 1, 1, 64);
     }
@@ -32,7 +33,7 @@ inline void project_bf16(ze::List &list, ze::Library &lib, uint32_t card, const 
   const uint32_t tile_t = (small_n || small_t) ? 32u : 64u;
   const uint32_t band = (!small_n && !small_t && n >= 512 && rows >= 128) ? 4u : 0u;
   list.launch(lib.get(card, mod, "gemm"),
-              {w, n, k, k, x, k, ntok, y, ldy, yhalf, 0u, 1.f, none, band, 0u, 0u},
+              {w, n, k, k, x, k, ntok, y, ldy, yhalf, mode, 1.f, none, band, 0u, 0u},
               (n + tile_n - 1) / tile_n, (rows + tile_t - 1) / tile_t, 1, 64);
 }
 

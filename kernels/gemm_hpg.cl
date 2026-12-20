@@ -23,6 +23,11 @@
 static inline float post(float x, uint mode) {
   if (mode == 1) return x / (1.0f + exp(-x));
   if (mode == 2) return 1.0f / (1.0f + exp(-x));
+  if (mode == 3) {
+    if (x <= 0.0f) return 0.0f;
+    float z = 16.0f * tanh(x * 0.0625f);
+    return z * z;
+  }
   return x;
 }
 

@@ -135,10 +135,12 @@ struct Lane {
     router.hc.card = card;
   }
 
-  StageBuffers &staging() {
-    if (!stage)
-      stage.emplace(b.rt, b.card, b.alloc<uint8_t>(StageBuffers::bytes / (remote ? 2 : 1)),
+  StageBuffers &staging(uint32_t slots = 2 * StageBuffers::half) {
+    if (!stage) {
+      const size_t cap_slots = std::max<size_t>(2 * StageBuffers::half, slots);
+      stage.emplace(b.rt, b.card, b.alloc<uint8_t>(cap_slots * (Experts::slot_bytes / (remote ? 2 : 1))),
                     b.alloc<uint64_t>(3 * StageBuffers::batches, true));
+    }
     return *stage;
   }
 };
@@ -181,6 +183,15 @@ struct Moe::Impl {
   uint16_t *input = b.alloc<uint16_t>(D, true);
   float *host = b.alloc<float>(K * D, true);
   std::unique_ptr<RouteCounts> routes;
+  uint32_t full_stage_slots = 0;
+  struct Prefetch {
+    uint32_t layer = UINT32_MAX, n = 0;
+    uint32_t gpu_asg = 0, host_asg = 0, staged_host = 0;
+    std::vector<Experts::Job> hits, staged;
+    Clock::time_point copy_start{};
+    bool active = false;
+  };
+  Prefetch prefetched;
 
   Impl(ze::Runtime &rt, Router r, Residency &w, uint32_t rows, unsigned threads)
       : weights(w), first(rt, r, rows, r.hc.card, !w.trunk1.empty()), pool(threads - 1) {
@@ -191,17 +202,24 @@ struct Moe::Impl {
       pair.emplace(rt, r.hc.lib, 1);
       if (w.experts.size() == layers * N) {
         packets = b.alloc<Packet>(layers, true);
+        uint32_t max_host = 0, max_disk = 0;
         for (uint32_t i = 0; i < layers; ++i) {
           auto &p = plan[i];
           p.entries = std::span(w.experts).subspan(i * N, N);
+          uint32_t hcount = 0, dcount = 0;
           for (const auto &e : p.entries) {
             packets[i].slots[e.id] = e.slot;
+            if (e.tier == Tier::host) ++hcount;
+            else if (e.tier == Tier::disk) ++dcount;
             if (e.slot == 0) {
               p.cache[0] = e.data;
               p.cache[1] = e.data1;
             }
           }
+          max_host = std::max(max_host, hcount);
+          max_disk = std::max(max_disk, dcount);
         }
+        if (max_disk == 0 && max_host <= 160) full_stage_slots = max_host;
       }
     } else {
       immediate.emplace(rt, b.card, ze::List::immediate);
@@ -221,7 +239,143 @@ struct Moe::Impl {
     list.launch(hc.lib.get(hc.card, "router_bf16", "route_add"), {l.shared, l.up, io.output},
                 n * E / 128, 1, 1, 128);
   }
+  void prefetch_gate(ze::List &list, uint32_t c, uint32_t layer, uint32_t n, const uint16_t *pre) {
+    if (!pair || !n || n > cap || !full_stage_slots) return;
+    if (c == 0) {
+      for (uint32_t row = 0; row < n; row += 8) counts[row / 8] = std::min(8u, n - row);
+      *ntok = n;
+      for (uint32_t row = 0; row < n; row += ffn_tile) ffn_counts[row / ffn_tile] = std::min(ffn_tile, n - row);
+    }
+    auto &l = c ? *second : first;
+    const auto prefix = layer_prefix(layer);
+    const Router::Batch bch{n, counts, l.scratch.down, ntok};
+    l.router.hc.read(list, n, pre, prefix + "shortcut_moe_reader", prefix + "shortcut_moe_pre_norm", l.read, l.norm);
+    l.router.gate(list, layer, bch, l.norm, l.gate);
+    if (!c) list.copy(ids, l.gate.ids, n * K * sizeof(int32_t));
+    l.router.project_input(list, layer, bch, l.norm, l.down);
+  }
+
+  void prefetch_stage(uint32_t layer, uint32_t n) {
+    prefetched.active = false;
+    if (!pair || !n || n > cap || !full_stage_slots) return;
+    auto entries = std::span(weights.experts);
+    while (entries.size() >= N && entries.front().layer != layer) entries = entries.subspan(N);
+    if (entries.size() < N) return;
+    entries = entries.first(N);
+    prefetched.hits.clear();
+    prefetched.staged.clear();
+    prefetched.gpu_asg = prefetched.host_asg = prefetched.staged_host = 0;
+    std::array<uint32_t, N> host_pos;
+    host_pos.fill(UINT32_MAX);
+    std::vector<const ResidentExpert *> to_copy;
+    for (uint32_t j = 0; j < n * K; ++j) {
+      const auto id = uint32_t(ids[j]);
+      if (id >= N) throw std::runtime_error("router ID out of range");
+      const auto &e = entries[id];
+      if (e.tier == Tier::disk) return;
+      if (e.tier == Tier::gpu) {
+        prefetched.hits.push_back({j / K, id, e.slot, j % K});
+        ++prefetched.gpu_asg;
+      } else {
+        auto &pos = host_pos[id];
+        if (pos == UINT32_MAX) {
+          if (to_copy.size() >= full_stage_slots) return;
+          pos = uint32_t(to_copy.size());
+          to_copy.push_back(&e);
+        }
+        prefetched.staged.push_back({j / K, id, pos, j % K});
+        ++prefetched.host_asg;
+      }
+    }
+    prefetched.layer = layer;
+    prefetched.n = n;
+    prefetched.staged_host = uint32_t(to_copy.size());
+    prefetched.copy_start = Clock::now();
+    if (!to_copy.empty()) {
+      auto &s0 = first.staging(full_stage_slots);
+      auto &s1 = second->staging(full_stage_slots);
+      const auto bytes = Experts::slot_bytes / 2;
+      for (size_t pos = 0; pos < to_copy.size(); ++pos) {
+        const auto *e = to_copy[pos];
+        s0.copy.copy(s0.weights + pos * bytes, e->data, bytes);
+        s1.copy.copy(s1.weights + pos * bytes, e->data + bytes, bytes);
+      }
+    }
+    prefetched.active = true;
+  }
+
+  MoeTimes run_prefetched(uint32_t layer, uint32_t n, std::span<const IO> io) {
+    const auto start = Clock::now();
+    prefetched.active = false;
+    auto lane = [&](uint32_t c) -> Lane & { return c ? *second : first; };
+    const auto prefix = layer_prefix(layer);
+    auto entries = std::span(weights.experts);
+    while (entries.size() >= N && entries.front().layer != layer) entries = entries.subspan(N);
+    entries = entries.first(N);
+    std::array<const uint8_t *, 2> cache{};
+    for (const auto &e : entries)
+      if (e.slot == 0) cache = {e.data, e.data1};
+    MoeTimes t;
+    t.gpu = prefetched.gpu_asg;
+    t.host = prefetched.host_asg;
+    t.staged_host = prefetched.staged_host;
+    t.copy_bytes = t.staged_host * Experts::slot_bytes;
+    if (prefetched.staged_host) {
+      auto &s0 = first.staging(full_stage_slots);
+      auto &s1 = second->staging(full_stage_slots);
+      auto transfer = [&](uint32_t c) -> ze::List & { return c ? s1.copy : s0.copy; };
+      ze::wait_step(2, transfer);
+      t.copy_ms = ms(Clock::now() - prefetched.copy_start);
+      t.overlap_ms = t.copy_ms;
+    }
+    pair->begin();
+    for (uint32_t c = 0; c < 2; ++c) {
+      auto &l = lane(c);
+      auto &list = pair->list(c);
+      auto &hc = l.router.hc;
+      list.timestamp(l.ts);
+      list.barrier();
+      l.gpu.record(list, cache[c], n, prefetched.hits, l.down, l.products, false, 0);
+      if (!prefetched.staged.empty())
+        l.gpu.record(list, l.staging(full_stage_slots).weights, n, prefetched.staged, l.down, l.products, false,
+                     prefetched.hits.size());
+      list.barrier();
+      list.timestamp(l.ts + 1);
+      hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", l.read, l.norm);
+      auto *out_pkt = l.remote + size_t(n) * (D + E);
+      l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D);
+      list.launch(hc.lib.get(c, "router_bf16", "route_sum_local"),
+                  {l.products, l.gate.weights, out_pkt}, n * D / 128, 1, 1, 128);
+      pair->exchange(c, 0, lane(1 - c).remote, out_pkt, size_t(n) * (D + E) * sizeof(float));
+      auto *p0 = c ? l.remote : out_pkt, *p1 = c ? out_pkt : l.remote;
+      list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"), {p0, p1, io[c].sum}, n * D / 64, 1, 1, 64);
+      list.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"),
+                  {p0 + size_t(n) * D, p1 + size_t(n) * D, l.shared}, n * E / 64, 1, 1, 64);
+      l.router.finish(list, layer, {n, counts, l.scratch.down, ntok}, io[c].sum, l.latent, l.up);
+      list.launch(hc.lib.get(c, "router_bf16", "route_add"), {l.shared, l.up, io[c].output},
+                  n * E / 128, 1, 1, 128);
+    }
+    pair->run();
+    t.wall_ms = ms(Clock::now() - start);
+    t.gpu_bytes = t.gpu * Experts::slot_bytes;
+    t.host_bytes = t.host * Experts::slot_bytes;
+    for (uint32_t c = 0; (t.gpu || t.host) && c < 2; ++c) {
+      const auto &dev = b.rt.cards()[lane(c).b.card];
+      const auto *ts = lane(c).ts;
+      const double elapsed = 1000. * ((ts[1] - ts[0]) & dev.timestamp_mask) / dev.timer_hz;
+      t.gpu_ms = std::max(t.gpu_ms, elapsed);
+    }
+    if (routes) {
+      auto &rows = routes->layers[layer];
+      for (uint32_t j = 0; j < n * K; ++j) ++rows.prompt[ids[j]];
+    }
+    return t;
+  }
+
   MoeTimes run(uint32_t layer, uint32_t n, std::span<const IO> io, const Routes *forced, bool prompt) {
+    if (prefetched.active && !forced && prompt && pair && prefetched.layer == layer && prefetched.n == n)
+      return run_prefetched(layer, n, io);
+    prefetched.active = false;
     const auto start = Clock::now();
     if (io.size() != (pair ? 2u : 1u)) throw std::invalid_argument("Nano MoE card count mismatch");
     auto lane = [&](uint32_t c) -> Lane & { return c ? *second : first; };
@@ -564,6 +718,16 @@ MoeTimes Moe::run_pair(uint32_t layer, uint32_t n, const uint16_t *pre0, const u
                        uint16_t *output0, uint16_t *output1, const Routes *forced, bool prompt) {
   const IO io[] = {{pre0, post0, sum0, output0}, {pre1, post1, sum1, output1}};
   return impl_->run(layer, n, io, forced, prompt || n > 1);
+}
+
+bool Moe::can_prefetch() const { return impl_->full_stage_slots > 0; }
+
+void Moe::prefetch_gate(ze::List &list, uint32_t card, uint32_t layer, uint32_t rows, const uint16_t *pre) {
+  impl_->prefetch_gate(list, card, layer, rows, pre);
+}
+
+void Moe::prefetch_stage(uint32_t layer, uint32_t rows) {
+  impl_->prefetch_stage(layer, rows);
 }
 
 }  // namespace engine::nemochonk

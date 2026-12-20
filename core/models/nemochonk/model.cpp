@@ -311,8 +311,14 @@ class Nano final : public Model, public NativeDraft {
         account(i, t);
       } else {
         const auto before_nm = bench ? Clock::now() : Clock::time_point{};
+        const bool prefetch_moe =
+            prompt && pair && !chain && !parity && moe.can_prefetch() && i + 1 < pattern.size() && pattern[i + 1] == 'E';
         record([&](ze::List &q, Lane &d, const Connections &h) {
-          if (pattern[i + 1] == 'E') q.copy(d.shortcut, d.residual, bytes);
+          if (prefetch_moe) {
+            moe.prefetch_gate(q, h.card, i, n, d.residual);
+          } else if (i + 1 < pattern.size() && pattern[i + 1] == 'E') {
+            q.copy(d.shortcut, d.residual, bytes);
+          }
           h.read(q, n, d.residual, base + "_connection.reader", base + "_norm", d.collapsed, d.norm);
           if (tag != '-') return;
           FFN dense{lib, weights, h.card};
@@ -323,6 +329,7 @@ class Nano final : public Model, public NativeDraft {
         if (chain && tag == '-') ++round;
         if (tag != '-') {
           if (!chain) flush();
+          if (prefetch_moe) moe.prefetch_stage(i, n);
           const auto before_mix = bench ? Clock::now() : Clock::time_point{};
           if (parity && tag == '*') parity->capture(mixers, pos, n, batch);
           if (pair)

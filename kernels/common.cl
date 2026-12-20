@@ -35,23 +35,46 @@ REQD_SG __kernel void hc_read_norm_bf16(__global const ushort *R, uint width, ui
   for (uint s = 0; s < streams; s++) g[s] = hc_round(hc_gate(bf16_to_f32(reader[s])));
   ulong base = (ulong)get_group_id(0) * width;
   __global const ushort *rowR = R + base * streams;
-  float vals[16];
+  if ((width & 3u) == 0 && (width / 4) <= get_local_size(0) * 4) {
+    float4 vals[4];
+    float ss = 0;
+    uint k = 0;
+    const uint n4 = width >> 2;
+    for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+      float4 sum = (float4)(0.0f);
+      for (uint s = 0; s < streams; s++) {
+        ushort4 rv = vload4(i4, rowR + (ulong)s * width);
+        float4 xf = (float4)(bf16_to_f32(rv.s0), bf16_to_f32(rv.s1), bf16_to_f32(rv.s2), bf16_to_f32(rv.s3));
+        sum += xf * g[s];
+      }
+      ushort4 xb = (ushort4)(f32_to_bf16(sum.s0), f32_to_bf16(sum.s1), f32_to_bf16(sum.s2), f32_to_bf16(sum.s3));
+      float4 xr = (float4)(bf16_to_f32(xb.s0), bf16_to_f32(xb.s1), bf16_to_f32(xb.s2), bf16_to_f32(xb.s3));
+      vals[k] = xr;
+      vstore4(xb, i4, read + base);
+      ss += xr.s0 * xr.s0 + xr.s1 * xr.s1 + xr.s2 * xr.s2 + xr.s3 * xr.s3;
+    }
+    float rs = hc_rms(ss, width, eps, red);
+    k = 0;
+    for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+      ushort4 gv = vload4(i4, gamma);
+      float4 gf = (float4)(bf16_to_f32(gv.s0), bf16_to_f32(gv.s1), bf16_to_f32(gv.s2), bf16_to_f32(gv.s3));
+      float4 o = vals[k] * rs * gf;
+      vstore4((ushort4)(f32_to_bf16(o.s0), f32_to_bf16(o.s1), f32_to_bf16(o.s2), f32_to_bf16(o.s3)),
+              i4, norm + base);
+    }
+    return;
+  }
   float ss = 0;
-  uint k = 0;
-  for (uint i = get_local_id(0); i < width; i += get_local_size(0), ++k) {
+  for (uint i = get_local_id(0); i < width; i += get_local_size(0)) {
     float sum = 0.0f;
     for (uint s = 0; s < streams; s++) sum += bf16_to_f32(rowR[s * width + i]) * g[s];
     float x = hc_round(sum);
-    if (k < 16) vals[k] = x;
     read[base + i] = f32_to_bf16(x);
     ss += x * x;
   }
   float rs = hc_rms(ss, width, eps, red);
-  k = 0;
-  for (uint i = get_local_id(0); i < width; i += get_local_size(0), ++k) {
-    float x = k < 16 ? vals[k] : bf16_to_f32(read[base + i]);
-    norm[base + i] = f32_to_bf16(x * rs * bf16_to_f32(gamma[i]));
-  }
+  for (uint i = get_local_id(0); i < width; i += get_local_size(0))
+    norm[base + i] = f32_to_bf16(bf16_to_f32(read[base + i]) * rs * bf16_to_f32(gamma[i]));
 }
 
 __kernel void hc_write_bf16(__global ushort *R, uint width, uint streams, __global const ushort *writer,
