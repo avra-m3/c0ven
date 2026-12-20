@@ -468,7 +468,15 @@ reuse stays diagnostic only and is disabled for acceptance: restore resets draft
 and staged backing, distinguishing cold encode, repeated encode and cache hit, with encoder and load time separate.
 Observed backing, phase, cache use and matching sample counts are validated before a pair is compared. It also
 compares instrumentation enabled and disabled only on identical binaries; missing metrics stay unknown.
+[`tools.verify_picks`](../tools/verify_picks.py) parses the core's `ENGINE_AUDIT_PICKS=1` PICK lines into typed
+`Pick` events carrying the caller's request identity. The flag is off by default and diagnostics only; when off,
+the core checks one cached boolean per sample and formats nothing. The core logs the candidate token:logit scores
+at each sampling point in `produce()`, before the sampled token advances. It does not log scores for forced prompt
+rows or for draft-round tokens emitted outside `produce()`, and the Engine interface cannot force a token other
+than the model's sample.
+
 [`tools.verify_live`](../tools/verify_live.py) holds the adapters that turn a live `Engine` tape, measured request
 results and binary hashes into `RunEvidence`, `ImageSample` and `OverheadSample` records without filling missing
-observations. The controlled-tape equivalence check still requires unforced scores, which the engine interface
-does not expose yet, so live tape evidence reports them as unavailable instead of passing.
+observations. `EngineTape` enables `ENGINE_AUDIT_PICKS` for its engine, captures each run's PICK lines separately
+and attaches their scores to the matching sampled token steps under that run's request identity. A step without a
+matching PICK line keeps `scores=None` and comparisons reject it; draft proposals remain unavailable.

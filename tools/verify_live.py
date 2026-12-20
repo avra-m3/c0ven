@@ -6,8 +6,12 @@ result into an ImageSample or OverheadSample without inventing missing fields.
 
 from __future__ import annotations
 
+import os
+import sys
+import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from typing import Any, cast
 
@@ -25,15 +29,36 @@ from engine.api.interface import (
     StepPlan,
 )
 from tools.verify_costs import ImageCase, ImageSample, OverheadSample
+from tools.verify_picks import Pick, parse_pick_lines
 from tools.verify_tape import CheckpointBinding, Identity, RunEvidence, Step
+
+
+@contextmanager
+def _capture_stderr() -> Generator[list[str]]:
+    """Capture fd 2 during a run so the core's PICK lines stay tied to that request."""
+    lines: list[str] = []
+    with tempfile.TemporaryFile() as capture:
+        saved = os.dup(2)
+        try:
+            os.dup2(capture.fileno(), 2)
+            yield lines
+        finally:
+            sys.stderr.flush()
+            os.dup2(saved, 2)
+            os.close(saved)
+            capture.seek(0)
+            lines.extend(capture.read().decode(errors="replace").splitlines())
 
 
 @dataclass
 class EngineTape:
     """Runs one fixed prefix and continuation on one Engine and records the observed RunEvidence.
 
-    The engine interface does not expose unforced target scores or draft proposals, so live steps carry None scores
-    and no drafts; comparisons keep reporting them as unavailable instead of accepting the run.
+    With ENGINE_AUDIT_PICKS=1 at engine open (set here when audit_picks is true) the core logs PICK candidate scores
+    at each sampling point in produce(), before the sampled token advances. The interface cannot force a token other
+    than the model's sample, and PICK lines do not cover forced prompt rows or draft-round tokens emitted outside
+    produce(); a step without a matching PICK keeps scores None and comparisons reject it. Draft proposals remain
+    unavailable.
     """
 
     engine: Engine
@@ -41,14 +66,27 @@ class EngineTape:
     settings: SlotSettings
     identity: Identity
     timeout_s: float = 120.0
+    audit_picks: bool = True
 
     def __post_init__(self) -> None:
-        start = time.monotonic()
-        self.facts = self.engine.open(self.config)
-        self.load_s = time.monotonic() - start
+        previous = os.environ.get("ENGINE_AUDIT_PICKS")
+        if self.audit_picks:
+            os.environ["ENGINE_AUDIT_PICKS"] = "1"
+        try:
+            start = time.monotonic()
+            self.facts = self.engine.open(self.config)
+            self.load_s = time.monotonic() - start
+        finally:
+            if self.audit_picks:
+                if previous is None:
+                    os.environ.pop("ENGINE_AUDIT_PICKS", None)
+                else:
+                    os.environ["ENGINE_AUDIT_PICKS"] = previous
         self._serial = 0
+        self._runs = 0
         self._checkpoint_len: dict[int, int] = {}
         self.checkpoints: dict[int, CheckpointBinding] = {}
+        self.picks: list[Pick] = []
 
     def close(self) -> None:
         self.engine.close()
@@ -85,14 +123,21 @@ class EngineTape:
         *,
         restore_from: int | CheckpointBinding | None = None,
         save_to: int | None = None,
+        request_id: str | None = None,
     ) -> RunEvidence:
         """Run one continuation, optionally restoring from or saving to a checkpoint on slot 0.
 
         A saved checkpoint is bound to this tape's identity. Restoring a checkpoint saved by another identity is
-        recorded as such and rejected by the comparisons, not silently relabelled.
+        recorded as such and rejected by the comparisons, not silently relabelled. request_id names the run's typed
+        pick events and defaults to a unique arm/index label.
         """
         if not prefix or not tail:
             raise ValueError("prefix and tail must be non-empty")
+        if request_id is None:
+            self._runs += 1
+            request_id = f"{self.identity.arm}:{self._runs}"
+        if not request_id.strip():
+            raise ValueError("request_id must be nonempty")
         binding: CheckpointBinding | None = None
         if isinstance(restore_from, CheckpointBinding):
             binding = restore_from
@@ -110,65 +155,81 @@ class EngineTape:
         prompt = tuple(prefix) + tuple(tail)
         before = asdict(engine.stats())
         started = time.monotonic()
-        admit_start = time.monotonic()
-        engine.admit(0, self.settings, prompt)
-        reset_s = time.monotonic() - admit_start
-        restore_s = 0.0
-        if restore_id is not None:
-            restore_start = time.monotonic()
-            engine.restore(0, restore_id)
-            engine.poll()
-            restore_s = time.monotonic() - restore_start
-        pages_start = time.monotonic()
-        pages = (len(prompt) + self.settings.max_new + PAGE_CELLS - 1) // PAGE_CELLS
-        for first in range(0, pages, MAX_PAGE_CHANGES):
-            changes = [
-                PageChange(PageOp.ASSIGN, 0, logical, logical)
-                for logical in range(first, min(first + MAX_PAGE_CHANGES, pages))
-            ]
-            self._plan(engine, [], changes, EventKind.STEP_DONE)
-        reset_s += time.monotonic() - pages_start
-        prefill_s = 0.0
-        save_s = 0.0
-        prefill_rows = 0
-        processed_rows = 0
-        tail_pieces: list[int] = []
-        if restore_id is not None:
+        captured: list[str] = []
+        with _capture_stderr() if self.audit_picks else nullcontext(captured) as captured:
+            admit_start = time.monotonic()
+            engine.admit(0, self.settings, prompt)
+            reset_s = time.monotonic() - admit_start
+            restore_s = 0.0
+            if restore_id is not None:
+                restore_start = time.monotonic()
+                engine.restore(0, restore_id)
+                engine.poll()
+                restore_s = time.monotonic() - restore_start
+            pages_start = time.monotonic()
+            pages = (len(prompt) + self.settings.max_new + PAGE_CELLS - 1) // PAGE_CELLS
+            for first in range(0, pages, MAX_PAGE_CHANGES):
+                changes = [
+                    PageChange(PageOp.ASSIGN, 0, logical, logical)
+                    for logical in range(first, min(first + MAX_PAGE_CHANGES, pages))
+                ]
+                self._plan(engine, [], changes, EventKind.STEP_DONE)
+            reset_s += time.monotonic() - pages_start
+            prefill_s = 0.0
+            save_s = 0.0
             prefill_rows = 0
-        else:
-            prefill_start = time.monotonic()
-            events = self._plan(engine, [PromptSpan(0, 0, len(prefix), False)], [], EventKind.PROMPT_DONE)
-            prefill_s = time.monotonic() - prefill_start
-            for event in events:
+            processed_rows = 0
+            tail_pieces: list[int] = []
+            if restore_id is not None:
+                prefill_rows = 0
+            else:
+                prefill_start = time.monotonic()
+                events = self._plan(engine, [PromptSpan(0, 0, len(prefix), False)], [], EventKind.PROMPT_DONE)
+                prefill_s = time.monotonic() - prefill_start
+                for event in events:
+                    if event.kind == EventKind.PROMPT_DONE:
+                        prefill_rows += event.b
+                        processed_rows += event.b
+            if save_to is not None:
+                save_start = time.monotonic()
+                engine.checkpoint(0, save_to)
+                self._wait(engine, EventKind.CHECKPOINT_DONE)
+                self._checkpoint_len[save_to] = len(prefix)
+                self.checkpoints[save_to] = CheckpointBinding(save_to, self.identity)
+                save_s = time.monotonic() - save_start
+            decode_start = time.monotonic()
+            collected = self._plan(engine, [PromptSpan(0, len(prefix), len(tail), True)], [], EventKind.FINISHED)
+            collected.extend(engine.poll())
+            decode_s = time.monotonic() - decode_start
+            for event in collected:
                 if event.kind == EventKind.PROMPT_DONE:
-                    prefill_rows += event.b
+                    tail_pieces.append(event.b)
                     processed_rows += event.b
-        if save_to is not None:
-            save_start = time.monotonic()
-            engine.checkpoint(0, save_to)
-            self._wait(engine, EventKind.CHECKPOINT_DONE)
-            self._checkpoint_len[save_to] = len(prefix)
-            self.checkpoints[save_to] = CheckpointBinding(save_to, self.identity)
-            save_s = time.monotonic() - save_start
-        decode_start = time.monotonic()
-        collected = self._plan(engine, [PromptSpan(0, len(prefix), len(tail), True)], [], EventKind.FINISHED)
-        collected.extend(engine.poll())
-        decode_s = time.monotonic() - decode_start
+            if restore_id is not None:
+                prefill_rows = processed_rows
+            engine.release(0)
+            after = asdict(engine.stats())
+            delta = {key: after.get(key, 0) - before.get(key, 0) for key in after}
+        picks = parse_pick_lines("\n".join(captured), request_id=request_id) if self.audit_picks else ()
+        self.picks.extend(picks)
+        by_key: dict[tuple[int, int], Pick | None] = {}
+        for pick in picks:
+            key = (pick.slot, pick.generated)
+            by_key[key] = None if key in by_key else pick
+        steps: list[Step] = []
+        seen_tokens: dict[int, int] = {}
         for event in collected:
-            if event.kind == EventKind.PROMPT_DONE:
-                tail_pieces.append(event.b)
-                processed_rows += event.b
-        if restore_id is not None:
-            prefill_rows = processed_rows
-        engine.release(0)
-        after = asdict(engine.stats())
-        delta = {key: after.get(key, 0) - before.get(key, 0) for key in after}
-        steps = tuple(
-            Step(int(event.b), int(event.a), None, ()) for event in collected if event.kind == EventKind.TOKEN
-        )
+            if event.kind != EventKind.TOKEN:
+                continue
+            slot = int(event.slot)
+            generated = seen_tokens.get(slot, 0)
+            seen_tokens[slot] = generated + 1
+            pick = by_key.get((slot, generated))
+            scores = pick.scores if pick is not None and pick.token == event.a else None
+            steps.append(Step(int(event.b), int(event.a), scores, ()))
         return self._evidence(
             identity=self.identity,
-            steps=steps,
+            steps=tuple(steps),
             prefix_len=len(prefix),
             tail_len=len(tail),
             restored_from=restore_id,
