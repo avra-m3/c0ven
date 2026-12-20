@@ -7,6 +7,7 @@ Stop strings are matched in the content as it streams; the first one ends the ou
 
 from __future__ import annotations
 
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -95,6 +96,10 @@ class End:
     accepted: int = 0
     lookup_drafts: int = 0
     lookup_accepted: int = 0
+    emissions_ns: tuple[int, ...] = ()
+    """Source monotonic timestamps, one per generated token, in the order the front end received them."""
+    prompt_pieces: tuple[int, ...] = ()
+    """Prompt piece row counts reported by the engine for this request, in order."""
 
     def speeds(self) -> dict[str, float]:
         """Prompt and decode speeds in tokens a second, and the time in seconds, under TabbyAPI's `usage` names,
@@ -237,17 +242,21 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
     stops = _StopStrings(request.stop)
     generated = 0
     cached = 0
+    emissions: list[int] = []
 
     def pieces(text: str) -> list[Piece]:
         return list(parser.feed(text))
 
+    done_pieces: tuple[int, ...] = ()
     async with aclosing(engine.generate(prompt.ids, max_new, request.settings, prompt.images)) as events:
         async for event in events:
             match event:
                 case protocol.Resume(reused=reused):
                     cached = reused
                 case protocol.Tokens(ids=ids):
+                    arrived = time.monotonic_ns()
                     generated += len(ids)
+                    emissions.extend([arrived] * len(ids))
                     kept = [i for i in ids if i not in model.stop_ids]
                     if reasoning_end is not None and reasoning_end in kept:
                         at = kept.index(reasoning_end)
@@ -263,16 +272,33 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                             if out:
                                 yield Content(out)
                             if hit is not None:
-                                yield End(Finish.STOP_STRING, len(prompt.ids), generated, cached, stop_string=hit)
+                                yield End(
+                                    Finish.STOP_STRING,
+                                    len(prompt.ids),
+                                    generated,
+                                    cached,
+                                    stop_string=hit,
+                                    emissions_ns=tuple(emissions),
+                                    prompt_pieces=done_pieces,
+                                )
                                 return
                         else:
                             yield piece
                 case protocol.Done(finish=finish, reused=reused, prompt_ms=prompt_ms, decode_ms=decode_ms) as done:
+                    done_pieces = done.pieces
                     cached = reused or cached
                     try:
                         tail = pieces(detok.flush()) + list(parser.finish(cut=finish is not protocol.Finish.STOP))
                     except ToolCallError as exc:
-                        yield End(Finish.ERROR, len(prompt.ids), generated, cached, error=str(exc))
+                        yield End(
+                            Finish.ERROR,
+                            len(prompt.ids),
+                            generated,
+                            cached,
+                            error=str(exc),
+                            emissions_ns=tuple(emissions),
+                            prompt_pieces=done_pieces,
+                        )
                         return
                     for piece in tail:
                         if isinstance(piece, Content):
@@ -280,7 +306,15 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                             if out:
                                 yield Content(out)
                             if hit is not None:
-                                yield End(Finish.STOP_STRING, len(prompt.ids), generated, cached, stop_string=hit)
+                                yield End(
+                                    Finish.STOP_STRING,
+                                    len(prompt.ids),
+                                    generated,
+                                    cached,
+                                    stop_string=hit,
+                                    emissions_ns=tuple(emissions),
+                                    prompt_pieces=done_pieces,
+                                )
                                 return
                         else:
                             yield piece
@@ -306,10 +340,19 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                         accepted=done.accepted,
                         lookup_drafts=done.lookup_drafts,
                         lookup_accepted=done.lookup_accepted,
+                        emissions_ns=tuple(emissions),
+                        prompt_pieces=done.pieces,
                     )
                     return
                 case protocol.Error(message=message):
-                    yield End(Finish.ERROR, len(prompt.ids), generated, cached, error=message)
+                    yield End(
+                        Finish.ERROR,
+                        len(prompt.ids),
+                        generated,
+                        cached,
+                        error=message,
+                        emissions_ns=tuple(emissions),
+                    )
                     return
                 case _:
                     pass

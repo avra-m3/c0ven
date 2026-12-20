@@ -372,6 +372,8 @@ class Done:
     accepted: int = 0
     lookup_drafts: int = 0
     lookup_accepted: int = 0
+    pieces: tuple[int, ...] = ()
+    """Prompt piece row counts this request read, in order; empty when the engine did not report them."""
 
     COUNTERS: ClassVar[tuple[str, ...]] = (
         "queue_ms",
@@ -385,6 +387,8 @@ class Done:
 
     def encode(self) -> str:
         pairs = " ".join(f"{k}={_number(round(getattr(self, k), 3))}" for k in self.COUNTERS)
+        if self.pieces:
+            pairs += " pieces=" + ",".join(map(str, self.pieces))
         return (
             f"DONE {self.rid} {self.generated} {self.prompt} {self.prompt_ms:.3f} {self.decode_ms:.3f} "
             f"{self.finish} {self.reused} {pairs}"
@@ -455,6 +459,9 @@ def parse_event(line: str) -> Event:
             except ValueError:
                 raise ProtocolError(f"bad finish: {finish!r}") from None
             reused = _int(rest[0], "reused") if rest and "=" not in rest[0] else 0
+            pairs = rest[1:] if rest and "=" not in rest[0] else rest
+            counters = Done.counters(pairs)
+            pieces = _pieces(pairs)
             return Done(
                 _int(rid, "rid"),
                 _int(generated, "generated"),
@@ -463,12 +470,29 @@ def parse_event(line: str) -> Event:
                 _float(decode_ms, "decode_ms"),
                 why,
                 reused,
-                **Done.counters(rest[1:] if rest and "=" not in rest[0] else rest),  # pyright: ignore[reportArgumentType]
+                **counters,  # pyright: ignore[reportArgumentType]
+                pieces=pieces,
             )
         case ["ERR", rid, *words]:
             return Error(None if rid == "-" else _int(rid, "rid"), " ".join(words))
         case _:
             raise ProtocolError(f"unknown event: {line[:60]!r}")
+
+
+def _pieces(pairs: list[str]) -> tuple[int, ...]:
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if sep and key == "pieces":
+            if not value:
+                return ()
+            out: list[int] = []
+            for part in value.split(","):
+                n = _int(part, "piece rows")
+                if n < 1:
+                    raise ProtocolError(f"invalid prompt piece rows: {part!r}")
+                out.append(n)
+            return tuple(out)
+    return ()
 
 
 def _pairs(pairs: list[str], line: str) -> dict[str, str]:

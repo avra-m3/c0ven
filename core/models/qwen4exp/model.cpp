@@ -323,6 +323,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   else if (mtp_shape_)
     drafter_ = std::make_unique<qwen_family::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots,
                                                         opt_.max_ctx, shape_.vocab);
+  if (drafter_) std::fprintf(stderr, "engine: drafter: %s\n", df_on_ ? "dflash" : "mtp");
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 

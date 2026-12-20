@@ -97,7 +97,7 @@ class Counters:
     queue_seconds: float = 0.0
     recent: list[JSONObject] = field(default_factory=lambda: [])
 
-    def record(self, end: generate.End, api: str, seconds: float) -> JSONObject:
+    def record(self, end: generate.End, api: str, seconds: float, request_id: str | None = None) -> JSONObject:
         """Adds end to the totals and keeps its record among the recent ones; returns the record."""
         self.requests += 1
         self.prompt_tokens += end.prompt_tokens
@@ -124,6 +124,9 @@ class Counters:
             "accepted": end.accepted,
             "lookup_drafts": end.lookup_drafts,
             "lookup_accepted": end.lookup_accepted,
+            "request_id": request_id,
+            "emissions_ns": list(end.emissions_ns) if end.emissions_ns else None,
+            "prompt_pieces": list(end.prompt_pieces) if end.prompt_pieces else None,
         }
         self.recent.append(entry)
         del self.recent[:-12]
@@ -258,11 +261,13 @@ def create_app(
 
         return wrapped
 
-    async def recorded(pieces: AsyncIterator[Piece | generate.End], api: str) -> AsyncIterator[Piece | generate.End]:
+    async def recorded(
+        pieces: AsyncIterator[Piece | generate.End], api: str, request_id: str | None = None
+    ) -> AsyncIterator[Piece | generate.End]:
         t0 = time.monotonic()
         async for piece in pieces:
             if isinstance(piece, generate.End):
-                entry = counters.record(piece, api, time.monotonic() - t0)
+                entry = counters.record(piece, api, time.monotonic() - t0, request_id)
                 if metrics_log_s > 0:
                     _log_metrics("request", entry)
             yield piece
@@ -287,7 +292,8 @@ def create_app(
     ) -> Response:
         prompt = await render(req)
         req = replace(req, max_tokens=generate.budget(engine, prompt, req.max_tokens, default_max_tokens))
-        pieces = recorded(generate.stream(model, engine, req, prompt), api)
+        request_id = request.headers.get("x-c0ven-request-id")
+        pieces = recorded(generate.stream(model, engine, req, prompt), api, request_id)
         if not streaming:
             result = await _unless_gone(request, generate.collect(pieces))
             if result is None:
