@@ -26,6 +26,7 @@ class Fixture:
     prompt: str
     tools: tuple[Row, ...]
     saved_results: dict[str, str]
+    required_calls: tuple[Call, ...]
     expected_final: str
 
 
@@ -82,7 +83,16 @@ def load_fixture(path: Path) -> Fixture:
         if key in results:
             raise ValueError(f"{path}: duplicate saved call {key}")
         results[key] = result
-    return Fixture(prompt, tool_rows, results, expected_final)
+    raw_required = raw.get("required_calls")
+    if not isinstance(raw_required, list):
+        raise ValueError(f"{path}: required_calls must be an array")
+    required = tuple(parse_call(entry) for entry in cast(list[object], raw_required))
+    if len({_key(call) for call in required}) != len(required):
+        raise ValueError(f"{path}: duplicate required call")
+    for call in required:
+        if _key(call) not in results:
+            raise ValueError(f"{path}: required call has no saved result: {call.name}")
+    return Fixture(prompt, tool_rows, results, required, expected_final)
 
 
 def parse_call(raw: object) -> Call:
@@ -160,13 +170,20 @@ def _schema(fixture: Fixture, name: str) -> dict[str, Any] | None:
     return None
 
 
+def _required_done(required: tuple[Call, ...], executed: list[str]) -> bool:
+    """Whether the required calls happened in order before the final answer."""
+    pending = iter(executed)
+    return all(any(key == _key(call) for key in pending) for call in required)
+
+
 def replay(fixture: Fixture, turns: list[Row]) -> Outcome:
-    """Run model turns against saved results only and check the independent final answer.
+    """Run model turns against saved results only and check the required calls and independent final answer.
 
     Each turn is an assistant message with either `tool_calls` or final `content`. The first wrong call or
-    unsupported branch stops the replay; a missing final answer is truncated.
+    unsupported branch stops the replay; a missing required call or final answer fails the task.
     """
     messages: list[Row] = [{"role": "user", "content": fixture.prompt}]
+    executed: list[str] = []
     for turn in turns:
         calls = turn.get("tool_calls")
         if calls:
@@ -197,11 +214,13 @@ def replay(fixture: Fixture, turns: list[Row]) -> Outcome:
             ]
             messages.append({"role": "assistant", "content": turn.get("content") or "", "tool_calls": assistant_calls})
             for i, call in enumerate(parsed):
+                key = _key(call)
+                executed.append(key)
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": f"call-{base}-{i}",
-                        "content": fixture.saved_results[_key(call)],
+                        "content": fixture.saved_results[key],
                     }
                 )
             continue
@@ -209,6 +228,8 @@ def replay(fixture: Fixture, turns: list[Row]) -> Outcome:
         if not isinstance(content, str):
             return Outcome("incorrect", tuple(messages), "assistant turn has no text or tool calls")
         if content.strip() == fixture.expected_final.strip():
+            if not _required_done(fixture.required_calls, executed):
+                return Outcome("incorrect", tuple(messages), "final answer before the required tool calls")
             messages.append({"role": "assistant", "content": content})
             return Outcome("passed", tuple(messages))
         return Outcome("incorrect", tuple(messages), "final answer does not match the fixture")

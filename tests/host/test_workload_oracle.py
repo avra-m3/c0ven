@@ -27,6 +27,30 @@ def test_fixture_replays_only_matching_calls() -> None:
     assert result.messages[4]["content"] == "wrote 1 line"
 
 
+def test_final_answer_without_required_calls_fails() -> None:
+    fixture = load_fixture(FIXTURE)
+    guessed = replay(fixture, [{"content": "42"}])
+    assert guessed.status == "incorrect"
+    assert "required tool calls" in (guessed.reason or "")
+    read_only = replay(
+        fixture,
+        [
+            {"tool_calls": [{"name": "read_file", "arguments": {"path": "src/value.txt"}}]},
+            {"content": "42"},
+        ],
+    )
+    assert read_only.status == "incorrect"
+    reversed_calls = replay(
+        fixture,
+        [
+            {"tool_calls": [{"name": "write_file", "arguments": {"path": "out/result.txt", "content": "42"}}]},
+            {"tool_calls": [{"name": "read_file", "arguments": {"path": "src/value.txt"}}]},
+            {"content": "42"},
+        ],
+    )
+    assert reversed_calls.status == "incorrect"
+
+
 def test_wrong_call_unsupported_branch_and_truncation() -> None:
     fixture = load_fixture(FIXTURE)
     wrong = replay(fixture, [{"tool_calls": [{"name": "read_file", "arguments": {"path": "src/other.txt"}}]}])
@@ -40,6 +64,7 @@ def test_wrong_call_unsupported_branch_and_truncation() -> None:
         fixture,
         [
             {"tool_calls": [{"name": "read_file", "arguments": {"path": "src/value.txt"}}]},
+            {"tool_calls": [{"name": "write_file", "arguments": {"path": "out/result.txt", "content": "42"}}]},
             {"content": "43"},
         ],
     )
