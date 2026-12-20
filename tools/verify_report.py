@@ -166,6 +166,7 @@ def build(root: Path) -> tuple[Rec, str]:
                 "planned": block["deferred"] is None,
                 "planned_reason": block["deferred"] or "",
                 "status": "complete" if done else matching[-1]["status"] if matching else "not run",
+                "reason": matching[-1]["reason"] if matching else "",
                 "attempts": len(matching),
                 "end": done[-1]["end"] if done else None,
             }

@@ -794,6 +794,10 @@ class Blocked(Stop):
     """Required evidence or hardware is missing."""
 
 
+class BaselineStop(Stop):
+    """An A leg failed before the comparison could finish."""
+
+
 class CandidateStop(Stop):
     """A B leg failed or exceeded the comparison limits."""
 
@@ -1555,7 +1559,7 @@ class Check:
                 if len(out) == 2 and after_b1:
                     after_b1(a, run)
             elif run.failures:
-                raise Stop(f"run {run.n} (A, main): {'; '.join(run.failures)}")
+                raise BaselineStop(f"run {run.n} (A, main): {'; '.join(run.failures)}")
         return out
 
     def times(self, runs: Sequence[Run], arm: str, scenario: str, first_token: bool = False) -> list[float]:
