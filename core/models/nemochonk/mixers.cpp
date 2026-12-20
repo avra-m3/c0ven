@@ -34,12 +34,25 @@ static_assert(sizeof(Recurrent<1>) == 2 * sizeof(Recurrent<2>));
 template <unsigned cards>
 struct GdpTile {
   static constexpr auto h = GDP::heads / cards, c = GDP::C / cards, v = GDP::V / cards;
+  static constexpr uint32_t wy_steps = tile * GDP::updates;
+  static constexpr uint32_t wy_chunks = (wy_steps + 63) / 64;
+  static constexpr uint32_t wy_nch = h * (2 * GDP::key + GDP::value);
   float channels[tile * c], z[tile * v], a[tile * h], b[tile * h * GDP::updates];
   float gb[tile * h * (1 + GDP::updates)], raw[tile * v];
   uint16_t projected[tile * c], gated[tile * v];
+  alignas(64) uint16_t wy_u16[wy_steps * wy_nch];
+  alignas(64) uint16_t wy_w16[h * wy_steps * GDP::key];
+  alignas(64) uint16_t wy_u[h * wy_steps * GDP::value];
+  alignas(64) uint16_t wy_raw16[wy_steps * h * GDP::value];
+  alignas(64) uint16_t wy_kt16[h * wy_chunks * GDP::key * 64];
+  alignas(64) float wy_gb[wy_steps * 2 * h];
+  alignas(64) float wy_gam[h * wy_chunks * 128];
 
   static_assert(c >= GDP::E);
-  GDP::Scratch scratch() { return {channels, z, a, b, channels, gb, raw, channels, projected, gated}; }
+  GDP::Scratch scratch() {
+    return {channels, z, a, b, channels, gb, raw, channels, projected, gated,
+            wy_u16, wy_w16, wy_u, wy_raw16, wy_kt16, wy_gb, wy_gam, wy_chunks};
+  }
 };
 
 template <unsigned cards>

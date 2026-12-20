@@ -26,6 +26,10 @@ struct GDP {
   struct Scratch {
     float *m, *z, *a, *b, *u, *gb, *raw, *out;
     uint16_t *projected, *gated;
+    // Optional chunked WY XMX scratch for prompt (capacity >= 3 * rows steps).
+    uint16_t *wy_u16 = nullptr, *wy_w16 = nullptr, *wy_u = nullptr, *wy_raw16 = nullptr, *wy_kt16 = nullptr;
+    float *wy_gb = nullptr, *wy_gam = nullptr;
+    uint32_t wy_max_chunks = 0;
   };
 
   // Input, gated and output have capacity rounded up to eight rows. counts holds the number
