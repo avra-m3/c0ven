@@ -1,7 +1,12 @@
+// Nano's B60 (Xe2) kernels: the Alchemist (HPG) build of this module holds no Nano kernel.
+#ifdef ENGINE_HPG
+__kernel void nano_xe2_only(void) {}
+#else
 // NoPE MQA: projection bytes enter the page pool directly, without Q/K normalization or rotation.
 #include "builtins.h"
 #include "step.h"
-#include "attention_cells.h"
+#include "plan.h"
+#include "nano_attention_cells.h"
 #define ATT_BF16
 #define ATT_HEADS 16
 #define ATT_SLOTS 16
@@ -9,18 +14,18 @@
 #define ATT_D 256
 #define ATT_CELLS 2048
 #define ATT_TWO_PASS
-#include "attention_prompt.h"
+#include "nano/attention_prompt.inc"
 #undef ATT_TWO_PASS
 #define ATT_FP32_PV
-#include "attention_prompt.h"
+#include "nano/attention_prompt.inc"
 #undef ATT_FP32_PV
-#include "attention_decode.h"
+#include "nano/attention_decode.inc"
 // Decode keeps all queries of one KV head in local memory. Size it to the card's shard.
 #undef ATT_HEADS
 #define ATT_HEADS 8
 #define attn_split attn_split8
 #define attn_merge attn_merge8
-#include "attention_decode.h"
+#include "nano/attention_decode.inc"
 
 __kernel void attn_causal(uint pos, __global uint *cells, __global uint *count, __global const StepPlan *step) {
   uint r = get_group_id(0);
@@ -43,3 +48,4 @@ __kernel void attn_transpose(__global const ushort *q, __global ushort *qt) {
   uint heads = get_num_groups(0);
   qt[(r * ATT_D + d) * heads + h] = q[(r * heads + h) * ATT_D + d];
 }
+#endif  // ENGINE_HPG

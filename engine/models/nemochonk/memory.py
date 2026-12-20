@@ -127,6 +127,8 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
             weights += size
     return ModelMemory(
         cards=cards,
+        # The spike's supported context (params.json allows more); --context 0 takes it.
+        trained_context=131_072,
         weights_per_card=weights,
         draft_per_card=draft_bytes,
         working_per_card=CORE_RESERVE + _WORKING + (_STEP_DEVICE if cards == 2 else 0),

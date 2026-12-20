@@ -2,18 +2,7 @@
 // static readers and writers have one logit per stream, shared by all rows.
 #pragma once
 #include "builtins.h"
-
-// Sum over the work-group (at most 1024 work-items, sub-groups of 16). red has 64 floats.
-static inline float wg_sum(float v, __local float *red) {
-  v = sg_sum(v);
-  uint nsg = get_num_sub_groups();
-  if (sg_lane() == 0) red[sg_id()] = v;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float t = 0.0f;
-  for (uint i = 0; i < nsg; i++) t += red[i];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  return t;
-}
+#include "math.h"  // wg_sum: the same in-order work-group sum the spike validated
 
 static inline float hc_rms(float ss, uint width, float eps, __local float *red) {
   return rsqrt(wg_sum(ss, red) / (float)width + eps);

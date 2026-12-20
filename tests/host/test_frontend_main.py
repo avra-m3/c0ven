@@ -25,7 +25,7 @@ def test_version_prints_the_projects_version(capsys: pytest.CaptureFixture[str])
 def test_the_native_engine_gets_the_architecture_and_the_table_cache():
     """So the engine reads the GGUF's tensor table once per front end, and its header never."""
     args = parse_args(["--model", "/models/m-00001-of-00002.gguf", "--slots", "2"])
-    assert (args.context, args.sleep_mode) == (262_144, "keep")
+    assert (args.context, args.sleep_mode) == (0, "keep")
     argv = engine_argv(args, "qwen4exp", Path("/tmp/cache"))
     assert argv[argv.index("--model") + 1] == "/models/m-00001-of-00002.gguf"
     assert argv[argv.index("--arch") + 1] == "qwen4exp"
@@ -40,16 +40,10 @@ def test_nano_cli(tmp_path: Path):
         assert argv[argv.index("--model") + 1] == str(path)
         assert argv[argv.index("--arch") + 1] == "nemochonk"
         assert argv[argv.index("--context") + 1] == "131072"
-        assert "--draft-max" not in argv
     base = ["--model", str(tmp_path)]
-    for depth in ("1", "2", "3"):
-        argv = engine_argv(parse_args([*base, "--draft-max", depth]), "nemochonk")
-        assert argv[argv.index("--draft-max") + 1] == depth
     assert "--no-draft" in engine_argv(parse_args([*base, "--no-draft"]), "nemochonk")
-    with pytest.raises(SystemExit):
-        parse_args([*base, "--no-draft", "--draft-max", "1"])
     assert parse_args([*base, "--context", "4096", "--sleep-mode", "exit"]).context == 4096
-    for option, value in (("--context", "131073"), ("--sleep-mode", "keep"), ("--draft-max", "4")):
+    for option, value in (("--context", "131073"), ("--sleep-mode", "keep")):
         with pytest.raises(SystemExit) as exc:
             parse_args([*base, option, value])
         assert exc.value.code == 2

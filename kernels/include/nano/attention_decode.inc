@@ -1,3 +1,4 @@
+// Kernel source included by a Nano module (kernels/attention_bf16.cl, gdn_bf16.cl); not a header: it defines kernels.
 // Attention over the chosen cells (3.5) and the output gate (3.6), split so every core has work: work-group (KV
 // head, row, s) takes cells [s * ATT_SPLIT, +ATT_SPLIT), found through the page table pt, for the ATT_GQA query heads
 // of that KV head, loading K and V once for all of them, and writes each head's unnormalised output, max and sum into

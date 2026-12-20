@@ -1,4 +1,5 @@
 #include "models/nemochonk/mqa.h"
+#include "models/nemochonk/rows.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -12,7 +13,7 @@ void project(ze::List &list, const MQA &m, const std::string &name, uint32_t row
              uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest, float *scratch) {
   auto *w = (m.card ? m.weights.trunk1 : m.weights.trunk).at(name);
   for (uint32_t r = 0; r < rows; r += 8)
-    list.launch(m.lib.get(m.card, "common", "mv_xmx_bf16"),
+    list.launch(m.lib.get(m.card, "common_r8", "mv_xmx_bf16"),
                 {w, n, k, k, x + r * k, counts + r / 8, dest ? scratch : scratch + r * n, n, 0u, 1.f, n, 4u,
                  dest ? dest + r * n : nullptr},
                 (n + 15) / 16, 1, 1, 64);
@@ -108,7 +109,7 @@ void MQA::store(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *c
 void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
                  const StepPlan *step, const uint16_t *input, Cache cache, Selection selected, Scratch s,
                  uint16_t *output) const {
-  if (!rows || (!!prompt == !!step) || (step && rows > STEP_MAX_ROWS)) throw std::invalid_argument("invalid MQA run");
+  if (!rows || (!!prompt == !!step) || (step && rows > kRows)) throw std::invalid_argument("invalid MQA run");
   const bool dual = !weights.trunk1.empty();
   const uint32_t h = dual ? H / 2 : H, q = h * D;
   if (dual ? !s.out : !output) throw std::invalid_argument("missing MQA output");
@@ -131,11 +132,11 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     auto *wo = (card ? weights.trunk1 : weights.trunk).at(prefix + "wo.weight");
     for (uint32_t r = 0; r < rows; r += 8) {
       uint32_t n = std::min(8u, rows - r);
-      list.launch(lib.get(card, "common", "matvec_bf16"),
+      list.launch(lib.get(card, "common_r8", "matvec_bf16"),
                   {wo, E, q, s.prompt_context + r * q, q, n, dual ? s.out + r * E : s.projection, E, 0u, 1.f, 16u},
                   E / 4, 1, 1, 64);
       if (dual) continue;
-      list.launch(lib.get(card, "common", "to_bf16_rows"),
+      list.launch(lib.get(card, "common_r8", "to_bf16_rows"),
                   {s.projection, E, E, counts + r / 8, output + r * E}, E / 64, n, 1, 64);
     }
   } else {

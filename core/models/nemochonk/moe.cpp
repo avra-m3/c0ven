@@ -1,4 +1,5 @@
 #include "models/nemochonk/moe.h"
+#include "models/nemochonk/rows.h"
 #include "step.h"
 
 #include <algorithm>
@@ -143,11 +144,11 @@ struct Lane {
 struct Moe::Impl {
   struct Packet {
     uint32_t slots[N];
-    int32_t ids[STEP_MAX_ROWS * K], forced_ids[STEP_MAX_ROWS * K];
-    float forced_weights[STEP_MAX_ROWS * K];
-    uint16_t input[STEP_MAX_ROWS * D];
+    int32_t ids[kRows * K], forced_ids[kRows * K];
+    float forced_weights[kRows * K];
+    uint16_t input[kRows * D];
     alignas(64) uint32_t request, answer, stuck[2];
-    float output[STEP_MAX_ROWS * K * D];
+    float output[kRows * K * D];
     uint64_t ticks[2][6];
   };
   static_assert(sizeof(Packet) <= 256 * 1024);  // engine/models/nemochonk/memory.py
@@ -308,7 +309,7 @@ struct Moe::Impl {
       if (pair) {
         pair->exchange(c, 0, lane(1 - c).remote, l.products, size_t(n) * (K * D + E) * sizeof(float));
         const auto offset = n * K * D;
-        list.launch(l.router.hc.lib.get(c, "common", "sum_pair_bf16"),
+        list.launch(l.router.hc.lib.get(c, "common_r8", "sum_pair_bf16"),
                     {(c ? l.remote : l.products) + offset, (c ? l.products : l.remote) + offset, l.shared},
                     n * E / 64, 1, 1, 64);
         if (finish_in_pair) finish(c, l, list);
@@ -379,7 +380,7 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
                  const Routes *forced, bool timed, uint32_t rows) {
   auto &m = *impl_;
   auto &plan = m.plan.at(index);
-  if (!m.packets || plan.entries.front().layer != layer || round >= rounds || !rows || rows > STEP_MAX_ROWS)
+  if (!m.packets || plan.entries.front().layer != layer || round >= rounds || !rows || rows > kRows)
     throw std::invalid_argument("invalid Nano decode placement or exchange");
   auto &p = m.packets[index];
   plan.timed = timed;
@@ -423,7 +424,7 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
     const auto offset = rows * K * D;
     l.ffn.record_partial(q, layer + 1, true, rows, m.counts, l.norm, l.scratch, l.products + offset);
     chain.exchange(c, round, peer.remote, l.products, rows * (K * D + E) * sizeof(float));
-    q.launch(hc.lib.get(c, "common", "sum_pair_bf16"),
+    q.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"),
              {(c ? l.remote : l.products) + offset, (c ? l.products : l.remote) + offset, l.shared},
              rows * E / 64, 1, 1, 64);
     mark(3);
@@ -448,7 +449,7 @@ double Moe::service(Pair &chain) {
       cpu::await_request(p.request, 1, plan.entries.front().layer);
       waiting += ms(Clock::now() - start);
       const uint32_t rows = *m.counts;
-      std::array<MissJob, STEP_MAX_ROWS * K> jobs;
+      std::array<MissJob, kRows * K> jobs;
       uint32_t n = 0;
       for (uint32_t j = 0; j < rows * K; ++j) {
         const auto id = uint32_t(p.ids[j]);
@@ -476,7 +477,7 @@ double Moe::service(Pair &chain) {
     // A read or routing error must not strand either queue waiting for an answer.
     for (; i < layers; ++i) {
       auto &p = m.packets[i];
-      std::fill_n(p.output, STEP_MAX_ROWS * K * D, 0.f);
+      std::fill_n(p.output, kRows * K * D, 0.f);
       cpu::publish_answer(p.answer, 1);
     }
     chain.wait();

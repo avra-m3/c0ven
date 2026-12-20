@@ -46,7 +46,7 @@ struct Experts::Scratch {
     auto *fp = reinterpret_cast<float *>(device.get());
     auto *packed = device.get() + capacity * local_hidden * sizeof(float);
     const uint32_t blocks = k / 32, stride = k + k / 8;
-    list.launch(lib.get(card, "common", "quantize_a8"), {fp, k, k, n, packed}, n * blocks / 4, 1, 1, 64);
+    list.launch(lib.get(card, "common_r8", "quantize_a8"), {fp, k, k, n, packed}, n * blocks / 4, 1, 1, 64);
     // Dynamic dispatch skips missed ranks. The activation and next quantization still span all ranks.
     if (clear) {
       const uint32_t zero = 0;

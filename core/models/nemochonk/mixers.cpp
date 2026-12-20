@@ -1,4 +1,5 @@
 #include "models/nemochonk/mixers.h"
+#include "models/nemochonk/rows.h"
 
 #include <algorithm>
 #include <array>
@@ -44,7 +45,7 @@ struct GdpTile {
 template <unsigned cards>
 struct MqaTile {
   static constexpr auto q = MQA::Q / cards;
-  float projection[8 * std::max(q, MQA::E)], part[(cards == 2 ? STEP_MAX_ROWS : 1) * MQA::parts / cards];
+  float projection[8 * std::max(q, MQA::E)], part[(cards == 2 ? kRows : 1) * MQA::parts / cards];
   float context32[tile * q];
   uint16_t query[tile * q], key[tile * MQA::D], value[tile * MQA::D];
   uint16_t qt[tile * q], context[tile * q];
@@ -110,7 +111,7 @@ struct Card {
       : gdp{lib, weights, id},
         mqa{lib, weights, id},
         recurrent{rt, rt.alloc_device(id, slots * (checkpoint / rt.ncards()))},
-        snapshots{rt, weights.draft_experts.empty() ? nullptr : rt.alloc_device(id, STEP_MAX_ROWS * (checkpoint / 2))},
+        snapshots{rt, weights.draft_experts.empty() ? nullptr : rt.alloc_device(id, kRows * (checkpoint / 2))},
         attention{rt, rt.alloc_device(id, (mqa_layers + !weights.draft_experts.empty()) * layer_words * sizeof(uint16_t))},
         workspace{rt, rt.alloc_device(id, rt.ncards() == 2 ? scratch_bytes<2>(context) : scratch_bytes<1>(context))},
         table{rt, rt.alloc_device(id, sizeof(uint32_t) * npp * slots)},
@@ -441,7 +442,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
   if (count != cards.size() || !n || n > max_rows || schedule_index >= cards.front()->layers.size())
     throw std::invalid_argument("invalid Nano mixer run");
   if (batch) {
-    if (prompt || n > STEP_MAX_ROWS || batch->nrows != n) throw std::invalid_argument("invalid Nano decode batch");
+    if (prompt || n > kRows || batch->nrows != n) throw std::invalid_argument("invalid Nano decode batch");
     if (batch->window && !cards.front()->snapshots.ptr) throw std::invalid_argument("missing Nano window storage");
     for (uint32_t r = 0; r < n; ++r) {
       const auto &row = batch->rows[r];

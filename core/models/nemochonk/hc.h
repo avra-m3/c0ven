@@ -20,20 +20,20 @@ struct Connections {
   }
 
   void embed(ze::List &list, uint32_t rows, const uint32_t *ids, uint16_t *residual) const {
-    list.launch(lib.get(card, "common", "hc_embed_bf16"),
+    list.launch(lib.get(card, "common_r8", "hc_embed_bf16"),
                 {trunk().at("tok_embeddings.weight"), ids, width, streams, residual},
                 width * streams / 64, rows, 1, 64);
   }
 
   void read(ze::List &list, uint32_t rows, const uint16_t *residual, const std::string &reader,
             const std::string &norm, uint16_t *collapsed, uint16_t *normalized) const {
-    list.launch(lib.get(card, "common", "hc_read_norm_bf16"),
+    list.launch(lib.get(card, "common_r8", "hc_read_norm_bf16"),
                 {residual, width, streams, trunk().at(reader + ".read_logit"),
                  trunk().at(norm + ".weight"), eps, collapsed, normalized}, rows, 1, 1, 256);
   }
 
   void write(ze::List &list, uint32_t rows, uint16_t *residual, const std::string &writer, const uint16_t *block) const {
-    list.launch(lib.get(card, "common", "hc_write_bf16"),
+    list.launch(lib.get(card, "common_r8", "hc_write_bf16"),
                 {residual, width, streams, trunk().at(writer + ".write_logit"),
                  trunk().at(writer + ".discount.retention_logit"), max_forget, block}, width / 64, rows, 1, 64);
   }

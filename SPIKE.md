@@ -25,6 +25,38 @@ This spike reads the original preview safetensors at revision
 the checkpoint constraint in [#342](https://github.com/avra-m3/c0ven/issues/342).
 Expert codes and scales stay packed through loading and staging.
 
+## Rebased onto main (2026-12-20)
+
+The branch was rebased from `bd4b081` onto `origin/main` `6c71ca4d`, 792 commits later. The pre-rebase head is kept
+as `spike/mxfp4-weights-342-pre-rebase` (`cc77d1bc`). Every measurement below was taken on the pre-rebase code. None
+has been repeated since: the GPU hold after the 8,192-token compute-engine resets is still in force.
+
+Where main had solved the same thing, main's version was kept and Nano adapted to it:
+
+- **Qwen code is main's.** `core/models/qwen4exp`, `kernels/models/qwen4exp` and `core/models/shared/qwen-family`
+  match main byte for byte. The spike's extractions there (`cpu::Arena` in Qwen, `expert_order`, `merge_candidates`,
+  the hyper-connection and route kernels) were dropped from Qwen; Nano keeps using them. Main's Qwen kernels compile
+  to the same SPIR-V on both builds. Shared quant kernels differ only by the added `QT_MXFP4` cases.
+- **Kernel headers.** Main added `kernels/shared/{hc,gdn,gdn_prompt,indexer,attention_cells,attention_decode}.h`
+  under the names the spike used in `kernels/include`, which comes first on the include path. The spike's copies are
+  renamed `nano_*.h` so Qwen keeps main's. The kernel-defining fragments moved to `kernels/include/nano/*.inc`. The
+  spike's `route.h` was dropped for main's identical generalisation. `wg_sum` comes from main's `math.h` (the same
+  in-order sum).
+- **Rows per step.** Main widened `STEP_MAX_ROWS` to 16. Nano stays at its validated 8 (`core/models/nemochonk/rows.h`,
+  `STEP_NARROW_ROWS`) and uses the `common_r8` kernels. Main's `mv_xmx_bf16` no longer reads past the live rows, which
+  also closes the full-chunk head overread at the kernel level.
+- **Drafting.** Main replaced the speculative scheduler the spike's native MTP was written for (draft sources,
+  `Model::drafter`, terminal forks). Nano's MTP hooks stay in the code behind `nemochonk::NativeDraft` and still serve
+  the offline checks, but the engine does not call them: Nano serves without drafting until they are ported. The
+  `--draft-max` options were removed for now.
+- **Interfaces.** Nano implements main's `Model::step(..., StepInput)`, `note_prompt_routing(bool)` and the KV disk
+  tier hooks (unsupported: `--kv-disk` fails cleanly), `ModelSetup.checkpoint_rule` and `draft_dir(model, cache)`,
+  and `ModelMemory.trained_context` (131,072). Nano's kernels are Xe2-only: their Alchemist builds are empty stubs.
+  The frontend keeps main's id-based reasoning end and segmented prompts; Tekken's control tokens take their own path.
+
+CPU checks after the rebase: a release build with all native targets, `ctest -LE gpu` 45/45 (main 41/41), host
+pytest 1,192 passed (main 1,171), ruff on `engine`, `frontend` and `tests`, and basedpyright with 0 errors.
+
 ## Native draft serving
 
 On two B60s, `python -m frontend --model PATH --draft-max 1` enables

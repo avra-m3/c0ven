@@ -1,9 +1,10 @@
 // NoPE token index. Scores include the full key span; only the causal prefix enters top-k.
 #include "step.h"
-#include "hc.h"
-#include "attention_cells.h"
+#include "plan.h"
+#include "nano_hc.h"
+#include "nano_attention_cells.h"
 #define INDEX_BF16
-#include "indexer.h"
+#include "nano_indexer.h"
 
 // The page allocator preserves parity. Strip the owner bit only for the local index cache.
 static inline ulong index_cell(__global const uint *pt, uint npp, uint slot, uint pos, uint cards) {

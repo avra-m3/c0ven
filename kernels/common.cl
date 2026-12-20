@@ -3,7 +3,7 @@
 #include "builtins.h"
 #include "math.h"
 #include "step.h"
-#include "hc.h"
+#include "nano_hc.h"
 #include "swiglu.h"
 #include "xmx.h"
 

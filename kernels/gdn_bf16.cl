@@ -2,9 +2,9 @@
 #define GDN_K 128
 #define GDN_V 64
 #define GDN_U 3
-#include "gdn.h"
-#include "gdn_prompt.h"
-#include "hc.h"
+#include "nano_gdn.h"
+#include "nano/gdn_prompt.inc"
+#include "nano_hc.h"
 #include "step.h"
 
 __kernel void gdn_project(__global const float *m, __global ushort *x) {

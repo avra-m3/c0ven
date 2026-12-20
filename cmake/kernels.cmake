@@ -78,6 +78,7 @@ endif()
 if(NOT ENGINE_PREBUILT_KERNELS)
   file(GLOB ENGINE_KERNEL_HEADERS CONFIGURE_DEPENDS
        ${CMAKE_SOURCE_DIR}/kernels/include/*.h
+       ${CMAKE_SOURCE_DIR}/kernels/include/nano/*.inc
        ${CMAKE_SOURCE_DIR}/kernels/shared/*.h
        ${CMAKE_SOURCE_DIR}/kernels/quant/*.h
        ${CMAKE_SOURCE_DIR}/shared/*.h)

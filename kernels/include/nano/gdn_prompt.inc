@@ -1,3 +1,4 @@
+// Kernel source included by a Nano module (kernels/attention_bf16.cl, gdn_bf16.cl); not a header: it defines kernels.
 // The Gated DeltaNet recurrence over a prompt chunk (docs/spec/MODEL_LAYER.md, 2.5), token after token. A value
 // head's K x V state S (S[i][c]: column c, row i) is split four ways by row: sub-group r holds rows 32 r .. 32 r
 // + 31 of 16 columns, a column a lane, in registers; the four add their partial dot products in local memory. Four

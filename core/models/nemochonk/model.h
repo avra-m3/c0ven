@@ -5,6 +5,23 @@
 #include "models/nemochonk/weights.h"
 
 namespace engine::nemochonk {
+// Nano's native MTP hooks, written for the spike's drafting scheduler before main's Drafter interface
+// (Model::drafter) replaced it. Until they are ported to that interface the engine does not call them: Nano serves
+// without drafting, and the offline checks reach them through native_draft.
+struct NativeDraft {
+  virtual ~NativeDraft() = default;
+  virtual bool drafting() const = 0;
+  virtual std::vector<std::vector<Candidate>> mtp_catchup(const StepIn *rows, uint32_t n,
+                                                          const std::vector<uint32_t> &keep, const uint32_t *from) = 0;
+  virtual std::vector<Candidate> mtp_draft(uint32_t slot, uint32_t pos, int32_t token, uint32_t src) = 0;
+  virtual std::vector<std::vector<Candidate>> mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *src) = 0;
+  virtual std::vector<std::vector<Candidate>> mtp_catchup_prompt(const StepIn *rows, uint32_t n, uint32_t end,
+                                                                 const std::vector<uint32_t> &keep) = 0;
+  virtual void draft_start(uint32_t slot, uint32_t first) = 0;
+};
+// The model's native MTP hooks; throws std::bad_cast for a model that is not Nano.
+NativeDraft &native_draft(Model &model);
+
 std::unique_ptr<Model> open(const SafetensorsSource &source, const Options &opt);
 
 // Offline target verification on two cards. Requires the draft placement and its

@@ -72,6 +72,7 @@ include = ["protocol.py", "frontend", "engine", "tools", "tests"]
 # Standalone Nano reference runs use separate CPU environments and pinned HF fixtures.
 exclude = [
     "tools/check_nemochonk_dequant.py",
+    "tools/check_nemochonk_mtp.py",
     "tools/check_nemochonk_ffn.py",
     "tools/check_nemochonk_gdp.py",
     "tools/check_nemochonk_hc.py",
@@ -84,12 +85,14 @@ exclude = [
     "tools/check_nemochonk_sparse.py",
     "tools/check_nemochonk_tokenizer.py",
     "tools/nemochonk_attention_double.py",
+    "tools/nemochonk_draft_reference.py",
     "tools/nemochonk_drift.py",
     "tools/nemochonk_fp64.py",
     "tools/nemochonk_gdp_fp64.py",
     "tools/nemochonk_gdp_reference.py",
     "tools/nemochonk_hf_weights.py",
     "tools/nemochonk_mixer.py",
+    "tools/nemochonk_mtp_reference.py",
     "tools/nemochonk_prompt_fp64.py",
     "tools/nemochonk_qscale.py",
     "tools/nemochonk_reference.py",

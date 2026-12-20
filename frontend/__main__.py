@@ -47,9 +47,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--engine-backend", choices=("native", "mock", "reference"), default="native")
     p.add_argument("--arch", default="qwen4exp", help="the architecture, for the mock and the reference")
     p.add_argument("--slots", type=int, default=1)
-    p.add_argument("--draft-max", type=int, choices=range(1, 8), help="native draft depth; opts Nano into MTP (1-3)")
     p.add_argument("--no-draft", action="store_true", help="disable speculative decoding")
-    p.add_argument("--context", type=int, default=0, help="tokens per slot; default: the model file's context length (Nano: 131072, also its limit)")
+    p.add_argument(
+        "--context",
+        type=int,
+        default=0,
+        help="tokens per slot; default: the model file's context length (Nano: 131072, also its limit)",
+    )
     p.add_argument(
         "--kv-tokens",
         type=protocol.tokens,
@@ -94,8 +98,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if not (math.isfinite(args.kv_disk_gib) and args.kv_disk_gib > 0):
         p.error("--kv-disk-gib must be a positive number")
     nano = nano_path(args.model)
-    if args.draft_max and (args.no_draft or (nano and args.draft_max > 3)):
-        p.error("--draft-max conflicts with --no-draft and is limited to 1-3 on Nano")
     if nano and args.context == 0:
         args.context = 131_072
     if args.sleep_mode is None:
@@ -129,8 +131,6 @@ def engine_argv(args: argparse.Namespace, arch: str = "", table_cache: Path | No
         if args.model is None:
             raise SystemExit("the native engine needs --model")
         argv += ["--model", str(args.model)]
-        if args.draft_max:
-            argv += ["--draft-max", str(args.draft_max)]
         if args.no_draft:
             argv.append("--no-draft")
         if arch:

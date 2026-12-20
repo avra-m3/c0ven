@@ -16,7 +16,7 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                 uint16_t *yb = nullptr) {
     for (uint32_t r = 0; r < rows; r += 8) {
       auto *dest = yb ? yb + r * n : nullptr;
-      list.launch(lib.get(card, "common", "mv_xmx_bf16"),
+      list.launch(lib.get(card, "common_r8", "mv_xmx_bf16"),
                   {weight(name), n, k, k, x + r * k, counts + r / 8, y + r * stride, stride, 0u, 1.f, n, 4u, dest},
                   (n + 15) / 16, 1, 1, 64);
     }

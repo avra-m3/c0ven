@@ -6,7 +6,7 @@ namespace {
 void project(ze::List &list, const Connections &hc, Router::Batch batch, const std::string &name, uint32_t n,
              uint32_t k, const uint16_t *x, float *logits, uint16_t *y) {
   auto *w = hc.trunk().at(name);
-  auto mv = hc.lib.get(hc.card, "common", "mv_xmx_bf16");
+  auto mv = hc.lib.get(hc.card, "common_r8", "mv_xmx_bf16");
   for (uint32_t r = 0; r < batch.rows; r += 8)
     list.launch(mv, {w, n, k, k, x + r * k, batch.counts + r / 8, logits ? logits + r * n : batch.projection,
                      n, 0u, 1.f, n, 4u, y ? y + r * n : nullptr}, n / 16, 1, 1, 64);

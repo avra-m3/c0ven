@@ -1,4 +1,5 @@
 #include "models/nemochonk/model.h"
+#include "models/nemochonk/rows.h"
 
 #include <algorithm>
 #include <array>
@@ -33,7 +34,7 @@ constexpr uint32_t E = Router::E, V = 262144;
 
 [[noreturn]] void unsupported() { throw std::runtime_error("unsupported Nano operation"); }
 
-class Nano final : public Model {
+class Nano final : public Model, public NativeDraft {
   ze::Runtime rt;
   ze::Library lib{rt};
   ze::List list{rt, 0, ze::List::immediate};
@@ -164,11 +165,11 @@ class Nano final : public Model {
       const auto *count = chain || rows > 1 ? d.counts : d.one;
       const void *none = nullptr;
       const auto *input = d.input(q, row, rows, normalized);
-      q.launch(lib.get(c, "common", "mv_xmx_bf16"),
+      q.launch(lib.get(c, "common_r8", "mv_xmx_bf16"),
                {h.trunk().at("output.weight"), width, E, E, input,
                 count, d.logits, width, 0u, 1.f, width, 4u, none},
                width / 16, 1, 1, 64);
-      q.launch(lib.get(c, "common", "topk_rows"),
+      q.launch(lib.get(c, "common_r8", "topk_rows"),
                {d.logits, width, width, k, c * width, count, d.indices, d.values, d.got}, rows, 1, 1, 1024);
       if (save)
         q.copy_rows(staging.data() + c * width * sizeof(float), V * sizeof(float), d.logits,
@@ -210,7 +211,7 @@ class Nano final : public Model {
 
   void validate(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool decode = false) const {
     const auto &s = slots.at(slot);
-    if (!tokens || !n || n > (decode ? STEP_MAX_ROWS : capacity) || s.pending || pos != s.position || n > context - pos)
+    if (!tokens || !n || n > (decode ? kRows : capacity) || s.pending || pos != s.position || n > context - pos)
       throw std::invalid_argument("invalid Nano position or length");
     if (!history.empty()) writable(slot, pos ? pos - 1 : 0, pos + n);
     for (uint32_t i = 0; i < n; ++i)
@@ -230,10 +231,10 @@ class Nano final : public Model {
       q.copy(d.ids, tokens, n * 4);
       if (!pair) return h.embed(q, n, d.ids, d.residual);
       const uint32_t c = h.card;
-      q.launch(lib.get(c, "common", "hc_embed_bf16"),
+      q.launch(lib.get(c, "common_r8", "hc_embed_bf16"),
                {h.trunk().at("tok_embeddings.weight"), d.ids, E / 2, 1u, d.collapsed}, E / 128, n, 1, 64);
       pair->exchange(c, 0, lanes[1 - c].block, d.collapsed, size_t(n) * E);
-      q.launch(lib.get(c, "common", "hc_embed_pair"),
+      q.launch(lib.get(c, "common_r8", "hc_embed_pair"),
                {c ? d.block : d.collapsed, c ? d.collapsed : d.block, E, streams, d.residual},
                E * streams / 64, n, 1, 64);
     });
@@ -456,7 +457,7 @@ class Nano final : public Model {
         h.rms(q, n, d.residual, "mtp_norm_e", d.block);
       const void *none = nullptr;
       for (uint32_t r = 0; r < n; r += 8)
-        q.launch(lib.get(h.card, "common", "mv_xmx_bf16"),
+        q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16"),
                  {h.trunk().at("mtp_linear.weight"), E, E, E, d.block + r * E, d.counts + r / 8,
                   d.partial + r * E, E, 0u, 1.f, E, 4u, none}, E / 16, 1, 1, 64);
       pair->reduce(h.card, 1, d.partial, d.remote, lanes[1 - h.card].remote, d.shortcut, n * E);
@@ -595,7 +596,7 @@ class Nano final : public Model {
     StepPlan plan{};
     plan.nrows = n;
     plan.step = src ? feedback.step + 1 : 1;
-    std::array<int32_t, STEP_MAX_ROWS> tokens;
+    std::array<int32_t, kRows> tokens;
     for (uint32_t i = 0; i < n; ++i) {
       const auto &r = rows[i];
       writable(r.slot, r.pos, r.pos + 1);
@@ -616,9 +617,9 @@ class Nano final : public Model {
 
   Batch catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep, const uint32_t *from,
                 uint32_t offset) {
-    if (history.empty() || !rows || !n || n > STEP_MAX_ROWS || keep.size() > n)
+    if (history.empty() || !rows || !n || n > kRows || keep.size() > n)
       throw std::invalid_argument("invalid Nano catch-up");
-    std::array<StepIn, STEP_MAX_ROWS> writers;
+    std::array<StepIn, kRows> writers;
     for (uint32_t i = 0; i < n; ++i) {
       const auto &r = rows[i];
       const auto &s = slots.at(r.slot);
@@ -694,9 +695,9 @@ class Nano final : public Model {
            3,
            src.params.at("norm_eps"),
            src.params.at("residual").at("wide_residual").at("retention").at("max_forget")},
-        mixers(rt, lib, weights, o.max_ctx, std::max<uint32_t>(STEP_MAX_ROWS, o.prompt_chunk), o.slots, o.kv_pages),
+        mixers(rt, lib, weights, o.max_ctx, std::max<uint32_t>(kRows, o.prompt_chunk), o.slots, o.kv_pages),
         moe(rt, {hc, src.params.at("moe").at("routed_scale")}, weights,
-            std::max<uint32_t>(STEP_MAX_ROWS, o.prompt_chunk), o.cpu_threads),
+            std::max<uint32_t>(kRows, o.prompt_chunk), o.cpu_threads),
         pattern(src.params.at("hybrid_layer_pattern").get<std::string>()),
         context(o.max_ctx),
         capacity(o.prompt_chunk),
@@ -706,7 +707,7 @@ class Nano final : public Model {
     load.cards = rt.ncards();
     if (load.cards == 2) pair.emplace(rt, lib, Moe::rounds);
     if (!weights.draft_experts.empty()) history.resize(o.slots);
-    serve_draft = !o.mtp_dir.empty();
+    serve_draft = !o.draft_dir.empty();
     uint32_t single = 1;
     record([&](ze::List &q, Lane &d, const Connections &h) {
       auto bf = [&](size_t n) { return static_cast<uint16_t *>(rt.alloc_device(h.card, n * 2)); };
@@ -718,7 +719,7 @@ class Nano final : public Model {
       if (!weights.draft_experts.empty()) {
         d.target = bf(rows * E);
         d.deferred = bf(size_t(o.slots) * E);
-        for (auto &hidden : d.draft_hidden) hidden = bf(STEP_MAX_ROWS * E);
+        for (auto &hidden : d.draft_hidden) hidden = bf(kRows * E);
       }
       d.block = bf(rows * E);
       d.sum = bf(rows * Router::latent);
@@ -726,8 +727,8 @@ class Nano final : public Model {
       d.counts = u32(rows / 8);
       d.one = u32(1);
       q.copy(d.one, &single, 4);
-      const auto writers = !weights.draft_experts.empty() ? STEP_MAX_ROWS :
-                           pair ? std::min<uint32_t>(o.slots, STEP_MAX_ROWS) : 1u;
+      const auto writers = !weights.draft_experts.empty() ? kRows :
+                           pair ? std::min<uint32_t>(o.slots, kRows) : 1u;
       d.logits = fp(writers * V / load.cards);
       d.indices = static_cast<uint32_t *>(rt.alloc_host(writers * k * 4));
       d.values = static_cast<float *>(rt.alloc_host(writers * k * 4));
@@ -813,12 +814,13 @@ class Nano final : public Model {
     }
     return result;
   }
-  Batch step(const StepIn *rows, uint32_t n, bool window, bool prompt) override {
+  Batch step(const StepIn *rows, uint32_t n, bool window, StepInput input) override {
+    const bool prompt = input != StepInput::decode;
     auto lock = audit_lock();
-    if (!rows || !n || n > STEP_MAX_ROWS) throw std::invalid_argument("invalid Nano step");
+    if (!rows || !n || n > kRows) throw std::invalid_argument("invalid Nano step");
     if (verifying) throw std::invalid_argument("uncommitted Nano verification");
     if (window && !prompt && weights.draft_experts.empty()) unsupported();
-    std::array<int32_t, STEP_MAX_ROWS> tokens;
+    std::array<int32_t, kRows> tokens;
     CommitPlan plan{};
     for (uint32_t i = 0; i < n;) {
       const auto &first = rows[i];
@@ -913,7 +915,7 @@ class Nano final : public Model {
   }
   void commit_runs(const CommitRun *runs, uint32_t n) override {
     auto lock = audit_lock();
-    if (!runs || !n || n > STEP_MAX_ROWS || (verifying && n != verifying))
+    if (!runs || !n || n > kRows || (verifying && n != verifying))
       throw std::invalid_argument("invalid Nano commit");
     CommitPlan plan{};
     for (uint32_t i = 0; i < n; ++i) {
@@ -983,7 +985,11 @@ class Nano final : public Model {
   uint32_t experts_cached() const override { return load.experts_per_layer; }
   uint32_t experts_floor() const override { return experts_cached(); }
   NgramStats ngram_stats() const override { return {}; }
-  void note_prompt_routing() override {}
+  void note_prompt_routing(bool) override {}
+  // Main's disk tier for KV pages (engine_save_pages) is not ported to Nano's split pages: --kv-disk fails cleanly.
+  uint64_t kv_page_bytes() const override { unsupported(); }
+  void read_pages(const uint32_t *, uint32_t, uint8_t *) override { unsupported(); }
+  void write_pages(const uint32_t *, uint32_t, const uint8_t *) override { unsupported(); }
   uint32_t swap_round(uint32_t, bool) override { unsupported(); }
   bool swaps_ready() const override { return true; }
   bool swaps_settled() const override { return true; }
@@ -992,10 +998,11 @@ class Nano final : public Model {
   }
   uint32_t image_tokens_max() const override { return 0; }
   ImageShape image_shape() const override { return {}; }
+  // NativeDraft (model.h): not yet ported to main's Drafter interface.
   bool drafting() const override { return serve_draft; }
-  bool dflash() const override { return false; }
-  uint32_t draft_max_default() const override { return draft_max_cap(); }
-  uint32_t draft_max_cap() const override { return serve_draft ? 3 : 0; }
+  bool dflash() const { return false; }
+  uint32_t draft_max_default() const { return draft_max_cap(); }
+  uint32_t draft_max_cap() const { return serve_draft ? 3 : 0; }
   Batch mtp_catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep, const uint32_t *from) override {
     auto lock = audit_lock();
     return catchup(rows, n, keep, from, 0);
@@ -1023,8 +1030,6 @@ class Nano final : public Model {
     if (end < n || end > captured.size()) throw std::invalid_argument("invalid Nano prompt tail");
     return catchup(rows, n, keep, nullptr, end - n);
   }
-  std::vector<Batch> df_pass(const StepIn *, uint32_t, const DraftBlock *, uint32_t) override { unsupported(); }
-  void df_context_prompt(const StepIn *, uint32_t, uint32_t) override { unsupported(); }
   void draft_start(uint32_t slot, uint32_t first) override {
     auto lock = audit_lock();
     // Nano always reads from zero, even when the caller supplies only a tail.
@@ -1118,8 +1123,8 @@ static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &
 }
 
 std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) {
-  const bool draft = !opt.mtp_dir.empty();
-  if (draft && (opt.max_cards != 2 || !std::filesystem::equivalent(src.directory, opt.mtp_dir)))
+  const bool draft = !opt.draft_dir.empty();
+  if (draft && (opt.max_cards != 2 || !std::filesystem::equivalent(src.directory, opt.draft_dir)))
     throw std::invalid_argument("Nano MTP requires two cards and the target checkpoint directory");
   return build(src, opt, draft);
 }
@@ -1128,6 +1133,8 @@ std::unique_ptr<Model> open_verifier(const SafetensorsSource &src, const Options
   if (opt.max_cards != 2) unsupported();
   return build(src, opt, true);
 }
+
+NativeDraft &native_draft(Model &model) { return dynamic_cast<Nano &>(model); }
 
 std::vector<uint8_t> target_cells(Model &model, uint32_t slot) {
   return dynamic_cast<Nano &>(model).target_cells(slot);

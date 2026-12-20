@@ -249,7 +249,7 @@ void invalid(F f) {
 void windows(Model &m, Trace &trace, const char *path, uint32_t slots) {
   using nemochonk::target_cells;
   constexpr uint32_t prefix = nemochonk::MQA::budget - 1;
-  require(!m.drafting() && m.pages_per_slot() * KV_PAGE_CELLS == prefix + 9, "verification configuration");
+  require(!nemochonk::native_draft(m).drafting() && m.pages_per_slot() * KV_PAGE_CELLS == prefix + 9, "verification configuration");
   std::vector<int32_t> tokens(prefix + 1);
   std::ifstream file(path, std::ios::binary);
   require(bool(file.read(reinterpret_cast<char *>(tokens.data()), tokens.size() * sizeof(int32_t))), "prompt tokens");
@@ -431,7 +431,7 @@ struct Replay {
 void histories(Model &m, Trace &trace, const char *path) {
   using nemochonk::draft_cells;
   Checkpoints cp{m};
-  require(cp.bytes == 28409856 + 6144 + 4 && !m.drafting(), "draft checkpoint or serving");
+  require(cp.bytes == 28409856 + 6144 + 4 && !nemochonk::native_draft(m).drafting(), "draft checkpoint or serving");
   std::vector<int32_t> tokens(2056);
   std::ifstream file(path, std::ios::binary);
   require(bool(file.read(reinterpret_cast<char *>(tokens.data()), tokens.size() * 4)), "long tokens");
@@ -464,18 +464,18 @@ void histories(Model &m, Trace &trace, const char *path) {
     }
     StepIn rows[]{{1, pos[1], trace.rows[start + 1][0].token}, {0, pos[0], trace.rows[start][0].token}};
     const uint32_t reverse[]{1, 0}, bad[]{1, 1};
-    invalid([&] { m.mtp_drafts(rows, 2, bad); });
-    const auto second = trace.record(m.mtp_drafts(rows, 2, reverse), 2);
+    invalid([&] { nemochonk::native_draft(m).mtp_drafts(rows, 2, bad); });
+    const auto second = trace.record(nemochonk::native_draft(m).mtp_drafts(rows, 2, reverse), 2);
     for (uint32_t s : {0u, 1u}) {
       runs[s].predictions[1] = second + 1 - s;
       rows[s] = {s, pos[s] + 1, trace.rows[second + 1 - s][0].token};
     }
     if (pos[0] == 2047) {
-      invalid([&] { m.mtp_drafts(rows, 2, reverse); });
+      invalid([&] { nemochonk::native_draft(m).mtp_drafts(rows, 2, reverse); });
       m.set_pages(0, 512, a.data() + 512, pages - 512);
     }
-    const auto third = trace.record(m.mtp_drafts(rows, 2, reverse), 2);
-    invalid([&] { m.mtp_draft(0, pos[0] + 2, 1, 0); });
+    const auto third = trace.record(nemochonk::native_draft(m).mtp_drafts(rows, 2, reverse), 2);
+    invalid([&] { nemochonk::native_draft(m).mtp_draft(0, pos[0] + 2, 1, 0); });
     for (uint32_t s : {0u, 1u}) {
       runs[s].predictions[2] = third + s;
       require(runs[s].cells == draft_cells(m, s), "feedback changed committed cells");
@@ -484,13 +484,13 @@ void histories(Model &m, Trace &trace, const char *path) {
   };
   StepIn tails[]{{1, 26, tokens[27]}, {0, 2046, tokens[2047]}};
   for (uint32_t s : {0u, 1u}) runs[s].tokens.push_back(tokens[pos[s]]);
-  m.draft_start(0, 2039);
-  trace.record(m.mtp_catchup_prompt(tails, 1, 27, {0}));
+  nemochonk::native_draft(m).draft_start(0, 2039);
+  trace.record(nemochonk::native_draft(m).mtp_catchup_prompt(tails, 1, 27, {0}));
   StepIn tail[8];
   for (uint32_t i = 0; i < 8; ++i) tail[i] = {0, 2039 + i, tokens[2040 + i]};
-  const auto solo = trace.record(m.mtp_catchup_prompt(tail, 8, 54, {7}));
+  const auto solo = trace.record(nemochonk::native_draft(m).mtp_catchup_prompt(tail, 8, 54, {7}));
   const uint32_t src[]{26, 53};
-  const auto start = trace.record(m.mtp_catchup(tails, 2, {1, 0}, src), 2);
+  const auto start = trace.record(nemochonk::native_draft(m).mtp_catchup(tails, 2, {1, 0}, src), 2);
   trace.comparisons.emplace_back(solo, start);
   trace.comparisons.emplace_back(solo - 1, start + 1);
   extend(start);
@@ -532,9 +532,9 @@ void histories(Model &m, Trace &trace, const char *path) {
     }
     auto wrong = from;
     wrong.back() = wrong.front();
-    invalid([&] { m.mtp_catchup(shifted.data(), shifted.size(), keep, wrong.data()); });
-    invalid([&] { m.mtp_catchup(shifted.data(), shifted.size(), {keep[0], keep[0]}, from.data()); });
-    extend(trace.record(m.mtp_catchup(shifted.data(), shifted.size(), keep, from.data()), 2));
+    invalid([&] { nemochonk::native_draft(m).mtp_catchup(shifted.data(), shifted.size(), keep, wrong.data()); });
+    invalid([&] { nemochonk::native_draft(m).mtp_catchup(shifted.data(), shifted.size(), {keep[0], keep[0]}, from.data()); });
+    extend(trace.record(nemochonk::native_draft(m).mtp_catchup(shifted.data(), shifted.size(), keep, from.data()), 2));
     std::printf("native proposals forced acceptance=%u,%u reordered catch-up and feedback OK\n", left, right);
   };
   window(0, 3);
@@ -583,8 +583,8 @@ void histories(Model &m, Trace &trace, const char *path) {
   m.commit(0, boundary, 4);
   const StepIn final{0, 2055, trace.rows.back()[0].token};
   const uint32_t index = 3;
-  trace.record(m.mtp_catchup(&final, 1, {0}, &index));
-  invalid([&] { m.mtp_draft(0, 2056, 1, 0); });
+  trace.record(nemochonk::native_draft(m).mtp_catchup(&final, 1, {0}, &index));
+  invalid([&] { nemochonk::native_draft(m).mtp_draft(0, 2056, 1, 0); });
   require(draft_cells(m, 0).size() == 2056 * 2304, "context end");
   std::puts("checkpoint, aligned/partial copy, reset, reuse, isolation, unmapped and context limits OK");
   m.reset_slot(0);

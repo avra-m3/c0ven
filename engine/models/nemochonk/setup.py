@@ -11,9 +11,9 @@ from engine.models.nemochonk.memory import memory_plan, model_memory
 from engine.models.nemochonk.placement import routing_profile
 from engine.models.nemochonk.split import split_of
 from engine.models.nemochonk.tensors import read_table
-from engine.scheduler import every_16k as checkpoint_positions
+from engine.scheduler import CheckpointRule, every_16k
 
-__all__ = ["MAX_SERVE_CARDS", "checkpoint_positions", "draft_dir", "open_config", "vision_file"]
+__all__ = ["MAX_SERVE_CARDS", "checkpoint_rule", "draft_dir", "open_config", "vision_file"]
 
 MAX_SERVE_CARDS = 2
 
@@ -21,9 +21,14 @@ MAX_SERVE_CARDS = 2
 _TYPE = {"BF16": 30, "F32": 0, "U8": 256}
 
 
-def draft_dir(model: Path) -> None:
+def draft_dir(model: Path, table_cache: Path | None = None) -> None:
     """No separate draft model is loaded for this text checkpoint."""
     return None
+
+
+def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> CheckpointRule:
+    """Checkpoint every 16k prompt tokens: the Tekken template has no message-boundary table here."""
+    return every_16k
 
 
 def vision_file(model: Path) -> None:

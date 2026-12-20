@@ -34,8 +34,6 @@
 #define RT_EXPERTS Q_EXPERTS
 #define RT_USED Q_USED
 #define RT_SG SG_SIZE
-#define RT_EXPERTS Q_EXPERTS
-#define RT_USED Q_USED
 #include "route.h"
 
 #define MG_USED Q_USED

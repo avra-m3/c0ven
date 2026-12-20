@@ -32,7 +32,7 @@ void FFN::tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, c
   const auto width = (is_shared ? shared : dense) / (partial ? 2 : 1);
   const auto &trunk = card ? weights.trunk1 : weights.trunk;
   auto *w1 = trunk.at(prefix + "w1.weight"), *w2 = trunk.at(prefix + "w2.weight");
-  auto mv = lib.get(card, "common", "mv_xmx_bf16");
+  auto mv = lib.get(card, "common_r8", "mv_xmx_bf16");
   auto activate = lib.get(card, "ffn_bf16", "ffn_activate");
   const void *none = nullptr;
   for (uint32_t r = 0; r < rows; r += 8) {
@@ -52,15 +52,15 @@ void FFN::tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, c
 void FFN::record_w2(ze::List &list, const uint8_t *w2, uint32_t width, uint32_t n, const uint32_t *count,
                     Scratch s, uint16_t *output) const {
   if (bf16_hidden) {
-    list.launch(lib.get(card, "common", "mv_xmx_bf16"),
+    list.launch(lib.get(card, "common_r8", "mv_xmx_bf16"),
                 {w2, E, width, width, s.hidden_bf16, count, s.down, E, 0u, 1.f, E, 4u, output}, E / 16, 1, 1, 64);
     return;
   }
   // Rounding the squared activation to BF16 before W2 amplifies errors in outlier channels.
-  list.launch(lib.get(card, "common", "matvec_bf16"),
+  list.launch(lib.get(card, "common_r8", "matvec_bf16"),
               {w2, E, width, s.hidden, width, n, s.down, E, 0u, 1.f, 16u}, E / 4, 1, 1, 64);
   if (output)
-    list.launch(lib.get(card, "common", "to_bf16_rows"), {s.down, E, E, count, output}, E / 64, n, 1, 64);
+    list.launch(lib.get(card, "common_r8", "to_bf16_rows"), {s.down, E, E, count, output}, E / 64, n, 1, 64);
 }
 
 }  // namespace engine::nemochonk

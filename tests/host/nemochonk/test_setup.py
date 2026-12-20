@@ -275,6 +275,7 @@ def test_split_decode_budget(nano: Path):
     assert old.free_per_card - current.free_per_card >= 7 * (131072 + 8 * 32 * 258) * 4
     assert old.arena_bytes - current.arena_bytes >= 28 * 8 * 10 * 768 * 4 - split.expert_bytes
     assert current.experts_cached < old.experts_cached
+    assert options.host_memory is not None
     assert current.host_bytes <= options.host_memory - 5 * GIB
 
 

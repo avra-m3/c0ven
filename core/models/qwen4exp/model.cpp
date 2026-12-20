@@ -19,9 +19,7 @@
 #include <sys/stat.h>
 #include <thread>
 
-#include "api/candidates.h"
 #include "ggml.h"
-#include "load/routing.h"
 #include "load/runs.h"
 #include "models/qwen4exp/layout.h"
 #include "models/shared/qwen-family/token_embedding.h"
@@ -1340,8 +1338,15 @@ std::unique_ptr<Model::HostLayer> Model::host_layer(uint32_t l, uint64_t n, cons
   hl->shape = {g.type, d.type, shape_.embd, shape_.ff};
   hl->slot_of.assign(shape_.experts, -1);
   hl->stage_of.assign(shape_.experts, -1);
+  // The n experts the profile routes to most (ties to the lower id), or the first n without one.
   {
-    const auto order = expert_order(shape_.experts, n, l, std::span(profile));
+    std::vector<uint32_t> order(shape_.experts);
+    for (uint32_t e = 0; e < shape_.experts; e++) order[e] = e;
+    if (!profile.empty())
+      std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+        return profile[l * shape_.experts + a] > profile[l * shape_.experts + b];
+      });
+    std::sort(order.begin(), order.begin() + n);  // slots in id order
     for (uint32_t i = 0; i < n; i++) hl->slot_of[order[i]] = (int32_t)i;
   }
   const uint64_t eg = g.bytes / shape_.experts, ed = d.bytes / shape_.experts;  // one expert's matrix
@@ -2059,7 +2064,10 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
       for (uint32_t i = 0; i < top_n_[c * STEP_MAX_ROWS + r - h0]; i++)
         o.push_back({(int32_t)top_idx_[base + i], top_val_[base + i]});
     }
-    merge_candidates(o, opt_.candidates);
+    std::sort(o.begin(), o.end(), [](const Candidate &a, const Candidate &b) {
+      return a.logit != b.logit ? a.logit > b.logit : a.token < b.token;
+    });
+    if (o.size() > opt_.candidates) o.resize(opt_.candidates);
   }
   return out;
 }

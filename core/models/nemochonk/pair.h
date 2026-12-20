@@ -116,7 +116,7 @@ class Pair {
   void reduce(uint32_t c, uint32_t round, float *local, float *remote, float *peer_remote, uint16_t *out,
               uint32_t elements) {
     exchange(c, round, peer_remote, local, elements * sizeof(float));
-    list(c).launch(lib_.get(c, "common", "sum_pair_bf16"), {c ? remote : local, c ? local : remote, out},
+    list(c).launch(lib_.get(c, "common_r8", "sum_pair_bf16"), {c ? remote : local, c ? local : remote, out},
                    elements / 64, 1, 1, 64);
   }
 };

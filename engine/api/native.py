@@ -29,6 +29,7 @@ import hashlib
 import logging
 import math
 import os
+import tempfile
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -457,12 +458,20 @@ class NativeEngine:
             c.vision_path = self._vision_path
         if config.routing_profile:
             log.info("Routing plan SHA256 %s", hashlib.sha256(config.routing_profile).hexdigest())
-            # The ABI takes a filename. Keep the plan private to this load, including on read-only roots.
-            with os.fdopen(os.memfd_create("routing-profile"), "wb") as profile:
-                profile.write(config.routing_profile)
-                profile.flush()
-                c.routing_profile = f"/proc/self/fd/{profile.fileno()}".encode()
-                info = self._core.open(c)
+            # The ABI takes a filename. Keep the plan private to this load, including on read-only roots: an anonymous
+            # memory file, or an unlinked-on-close temporary file where Python lacks memfd_create.
+            if hasattr(os, "memfd_create"):
+                with os.fdopen(os.memfd_create("routing-profile"), "wb") as profile:
+                    profile.write(config.routing_profile)
+                    profile.flush()
+                    c.routing_profile = f"/proc/self/fd/{profile.fileno()}".encode()
+                    info = self._core.open(c)
+            else:
+                with tempfile.NamedTemporaryFile(prefix="routing-profile-") as profile:
+                    profile.write(config.routing_profile)
+                    profile.flush()
+                    c.routing_profile = profile.name.encode()
+                    info = self._core.open(c)
         else:
             info = self._core.open(c)
         if info.api_version != abi.ABI_VERSION:

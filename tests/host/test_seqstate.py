@@ -174,7 +174,8 @@ def test_shifted_fork_and_cancel(position: int):
     assert ck
     ck.ready = True
     fork = (*prompt[:position], 99)
-    b = s.plan_admission(fork, 15 - position)
+    # Reserve the whole output up front (ahead), as the request's pages are counted below.
+    b = s.plan_admission(fork, 15 - position, ahead=15 - position)
     assert b
     assert b.checkpoint is ck
     tail = (position - 1) // 4

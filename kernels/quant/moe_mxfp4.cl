@@ -1,3 +1,7 @@
+// Nano's B60 (Xe2) kernels: the Alchemist (HPG) build of this module holds no Nano kernel.
+#ifdef ENGINE_HPG
+__kernel void nano_xe2_only(void) {}
+#else
 // MXFP4 expert products. Each slot holds matrices of N x K codes followed by one E8M0 byte per 32 values.
 // Assignment a reads x[a * K ..] and writes y[a * N ..]. N is a multiple of 64 and K a multiple of 32.
 #include "builtins.h"
@@ -137,3 +141,4 @@ kernel void moe_mxfp4_t(global const uchar *cache, ulong slot_bytes, ulong matri
   else
     product_tile(codes, t, N, K, x, y, pairs, 2);
 }
+#endif  // ENGINE_HPG

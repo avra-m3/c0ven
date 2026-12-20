@@ -1,6 +1,6 @@
 // One subgroup per token. Bias affects membership only; the selected sigmoid values
 // are normalized without bias and scaled together.
-#include "hc.h"
+#include "nano_hc.h"
 #include "topk.h"
 #define RT_SG SG_SIZE
 #define RT_EXPERTS 512
