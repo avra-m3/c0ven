@@ -1,4 +1,4 @@
-// The weight formats the engine reads, as ggml numbers them, and the "runs" layout the cards hold them in.
+// The engine's weight formats and the "runs" layout the cards hold them in.
 // Formats: docs/spec/QUANT_FORMATS.md. The runs layout is its "Wide loads" section: a slice of n blocks is stored as
 // one run per field, field f of block k at run_offset(f, n) + k * field_size(f), the largest fields first.
 #ifndef SHARED_QUANT_H
@@ -32,10 +32,13 @@
 #define QT_BF16 30
 #define QT_Q2_0 42
 
+// Engine only. Each byte holds consecutive E2M1 codes, low nibble first. ggml's MXFP4 pairs the two block halves.
+#define QT_MXFP4 256
+
 // Values per block.
 SHARED_FN u32 quant_block_values(u32 t) {
   switch (t) {
-    case QT_Q4_0: case QT_Q5_0: case QT_Q5_1: case QT_Q8_0: case QT_Q8_1: case QT_IQ4_NL: return 32;
+    case QT_Q4_0: case QT_Q5_0: case QT_Q5_1: case QT_Q8_0: case QT_Q8_1: case QT_IQ4_NL: case QT_MXFP4: return 32;
     case QT_Q2_0: return 64;
     case QT_Q2_K: case QT_Q3_K: case QT_Q4_K: case QT_Q5_K: case QT_Q6_K: case QT_Q8_K:
     case QT_IQ1_S: case QT_IQ1_M: case QT_IQ2_XXS: case QT_IQ2_XS:
@@ -49,6 +52,7 @@ SHARED_FN u32 quant_block_bytes(u32 t) {
   switch (t) {
     case QT_F32: return 4;
     case QT_F16: case QT_BF16: return 2;
+    case QT_MXFP4: return 17;
     case QT_Q4_0: return 18;
     case QT_Q5_0: return 22;
     case QT_Q5_1: return 24;
@@ -74,14 +78,14 @@ SHARED_FN u32 quant_block_bytes(u32 t) {
   }
 }
 
-// Fields of a block in run order: (offset in the file's block, size). Quants first, f16 scales last.
+// Fields in run order: (offset in the logical block, size). Quants first, scales last.
 SHARED_FN u32 quant_nfields(u32 t) {
   switch (t) {
     case QT_IQ2_S: case QT_IQ3_S: return 5;
     case QT_IQ4_XS: case QT_Q3_K: case QT_Q5_K: case QT_Q6_K: return 4;
     case QT_IQ1_S: case QT_IQ1_M: case QT_IQ2_XS: case QT_IQ3_XXS:
     case QT_Q2_K: case QT_Q4_K: case QT_Q5_0: case QT_Q5_1: return 3;
-    case QT_IQ2_XXS: case QT_IQ4_NL: case QT_Q2_0: case QT_Q4_0: case QT_Q8_0: return 2;
+    case QT_IQ2_XXS: case QT_IQ4_NL: case QT_Q2_0: case QT_Q4_0: case QT_Q8_0: case QT_MXFP4: return 2;
     default: return 1;
   }
 }
@@ -89,6 +93,11 @@ SHARED_FN u32 quant_nfields(u32 t) {
 // Encoded as (offset << 8) | size.
 SHARED_FN u32 quant_field_(u32 t, u32 f) {
   switch (t) {
+    case QT_MXFP4: {
+      // Safetensors stores packed codes and E8M0 scales in separate tensors, one plane per run.
+      const u32 v[2] = {(0u << 8) | 16, (16u << 8) | 1};
+      return v[f];
+    }
     case QT_IQ2_S: {  // qs (grid index low bits), signs, qh, scales, d
       const u32 v[5] = {(2u << 8) | 32, (34u << 8) | 32, (66u << 8) | 8, (74u << 8) | 8, (0u << 8) | 2};
       return v[f];
