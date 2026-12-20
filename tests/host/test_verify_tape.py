@@ -42,7 +42,9 @@ def _run(
 ) -> RunEvidence:
     steps = tuple(_step(PREFIX + i, token + i, logit + i) for i in range(TAIL))
     load, prefill, decode, reset, save, restore = 0.2, 0.5, 0.4, 0.05, 0.1, 0.2
-    elapsed = load + prefill + decode + reset + (save + restore if restored else 0.0)
+    elapsed = decode + reset + (restore if restored else prefill)
+    if restored:
+        prefill = 0.0
     return RunEvidence(
         identity=identity,
         steps=steps,
@@ -105,6 +107,7 @@ def test_matching_restore_accepts_but_stays_diagnostic():
         checkpoint_id=0,
     )
     assert report == ReuseReport(True, (), 2, True, False, report.limitations)
+    assert report.outcome == "equivalent"
     assert not report.acceptance_allowed
     assert report.diagnostic_only
     assert not REUSE_FOR_ACCEPTANCE
@@ -268,10 +271,69 @@ def test_break_even_includes_save_restore_reset_and_loads():
 
 def test_measured_timings_drive_break_even_and_state_mismatch_has_none():
     fresh, restored = _run(), _run(restored=True)
-    assert restored.elapsed_s is not None
-    fast = replace(restored, save_s=0.0, restore_s=0.0, elapsed_s=restored.elapsed_s - 0.3)
+    assert restored.decode_s is not None
+    assert restored.reset_s is not None
+    fast = replace(restored, save_s=0.0, restore_s=0.0, elapsed_s=restored.decode_s + restored.reset_s)
     assert CostProfile.from_runs(fresh, fast).break_even() == 1
     assert CostProfile.from_runs(fresh, restored).break_even() == 2
     mismatch = evaluate_experiment(fresh, fresh, fresh, restored, restored, prefix_len=PREFIX, tail_len=TAIL)
     assert not mismatch.equivalent
+    assert mismatch.outcome == "different"
     assert mismatch.break_even_n is None
+
+
+def test_cost_profile_loads_once_saves_once_and_charges_continuations():
+    fresh, restored = _run(), _run(restored=True)
+    assert fresh.elapsed_s is not None
+    saved = replace(fresh, save_s=0.25, elapsed_s=fresh.elapsed_s + 0.25)
+    profile = CostProfile.from_runs(fresh, restored, saving=saved)
+    assert profile.save_s == 0.25
+    assert profile.fresh_intercept() == 0.2
+    assert profile.reuse_intercept() == 0.2 + 0.5 + 0.25
+    assert profile.fresh_s(2) - profile.fresh_s(1) == pytest.approx(profile.fresh_slope())
+    assert profile.reuse_s(2) - profile.reuse_s(1) == pytest.approx(profile.reuse_slope())
+    from_saving = CostProfile.from_runs(saved, restored, saving=saved)
+    assert from_saving.fresh_extra_s == 0.0
+    assert from_saving.save_s == 0.25
+    assert from_saving.load_s is not None
+    assert from_saving.fresh_s(2) == pytest.approx(from_saving.load_s + 2 * from_saving.fresh_slope())
+
+
+def test_missing_scores_drafts_or_state_give_unknown_not_different():
+    fresh, restored = _run(), _run(restored=True)
+    unknown_scores = replace(
+        fresh,
+        steps=tuple(replace(step, scores=None) for step in fresh.steps),
+    )
+    report = evaluate_experiment(
+        unknown_scores,
+        restored,
+        fresh,
+        restored,
+        restored,
+        prefix_len=PREFIX,
+        tail_len=TAIL,
+    )
+    assert report.equivalent is None
+    assert report.outcome == "unknown"
+    assert report.break_even_n is None
+    assert any("scores unavailable" in reason for reason in report.reasons)
+    unknown_drafts = replace(fresh, draft_state=None, steps=tuple(replace(step, drafts=None) for step in fresh.steps))
+    report = evaluate_experiment(
+        unknown_drafts,
+        restored,
+        fresh,
+        restored,
+        restored,
+        prefix_len=PREFIX,
+        tail_len=TAIL,
+    )
+    assert report.equivalent is None
+    assert report.outcome == "unknown"
+    assert any("draft proposals unavailable" in reason for reason in report.reasons)
+    assert any("draft_state unavailable" in reason for reason in report.reasons)
+    changed = replace(fresh, draft_state=(9, 10))
+    report = evaluate_experiment(changed, restored, fresh, restored, restored, prefix_len=PREFIX, tail_len=TAIL)
+    assert report.equivalent is False
+    assert report.outcome == "different"
+    assert any("draft_state differs" in reason for reason in report.reasons)

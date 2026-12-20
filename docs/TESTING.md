@@ -400,9 +400,10 @@ provider unknown. The engine's fit rows give placement and memory use where avai
 Request events include the SHA-256 of the posted bytes, the output deltas (including tool calls), their SHA-256
 as compact JSON with sorted keys, and the server's usage object. Missing usage leaves the token count and rates
 unknown. The client times output chunks, which can contain several tokens. Gap percentiles use nearest rank
-(round the percentile times the sample count up). When `C0VEN_TOKEN_TIMING=1` (the check sets it; the front end leaves it off by default), the front end records
-nearest-rank percentiles of the gaps between token chunks it receives, labelled as front-end receive gaps rather
-than emission times, and the prompt piece sizes reported by the engine. The check sends a bounded request id
+(round the percentile times the sample count up). When `C0VEN_TOKEN_TIMING=1` (the check sets it; the front end
+leaves it off by default), the front end records nearest-rank percentiles of the gaps between token chunks it
+receives, labelled as front-end receive gaps rather than emission times, and the prompt piece sizes reported by
+the engine. The check sends a bounded request id
 header, reads them back from `/metrics`'s recent entries and writes them on the request event. Missing or
 malformed values stay null, and a concurrent scenario leaves its aggregate prompt piece order unknown.
 
@@ -457,12 +458,15 @@ saved result. Wrong calls, unsupported branches and truncation stop credit separ
 from the supplied body unchanged. The host tests drive both modes with fake streams.
 
 [`tools.verify_tape`](../tools/verify_tape.py) checks a controlled tape and checkpoint-restore experiment. Each step
-records the unforced target scores and draft proposals before a forced token advances. Comparisons reject different
-positions, tokens, scores, draft state, work, placement, prompt pieces and backing; restored runs must show their own
-reset and restore and no silent full prefill. A second continuation from the same clean boundary must match the first.
-Identities bind the arm, binary, model, tokenizer, prefix, settings and device layout, so cross-arm reuse is rejected.
-The cost profile includes loads, save, restore and resets and reports the break-even continuation count. Checkpoint
-reuse stays diagnostic only and is disabled for acceptance: restore resets drafting and omits the last row's logits.
+records the unforced target scores and draft proposals before a forced token advances. Comparisons reject observed
+differences in positions, tokens, scores, draft state, work, placement, prompt pieces and backing; restored runs must
+show their own observed reset and restore and no silent full prefill. A second continuation from the same clean
+boundary must match the first. Missing scores, draft proposals or draft state produce an explicit `unknown` outcome
+distinct from `different`, with no break-even number. Identities bind the arm, binary, model, tokenizer, prefix,
+settings and device layout, so cross-arm reuse is rejected. The cost profile pays the model load once per arm, the
+checkpoint save once on the reuse arm (from the saving run) and the remaining costs per continuation, then reports
+the break-even continuation count. Checkpoint reuse stays diagnostic only and is disabled for acceptance: restore
+resets drafting and omits the last row's logits.
 
 [`tools.verify_costs`](../tools/verify_costs.py) defines paired text-only and multimodal image cases under default
 and staged backing, distinguishing cold encode, repeated encode and cache hit, with encoder and load time separate.
@@ -477,6 +481,11 @@ than the model's sample.
 
 [`tools.verify_live`](../tools/verify_live.py) holds the adapters that turn a live `Engine` tape, measured request
 results and binary hashes into `RunEvidence`, `ImageSample` and `OverheadSample` records without filling missing
-observations. `EngineTape` enables `ENGINE_AUDIT_PICKS` for its engine, captures each run's PICK lines separately
-and attaches their scores to the matching sampled token steps under that run's request identity. A step without a
-matching PICK line keeps `scores=None` and comparisons reject it; draft proposals remain unavailable.
+observations. `EngineTape` requires drafting off (an empty `draft_dir`): with drafting on, PICK covers only
+`produce()` steps and restore changes the work counters. When `audit_picks` is true it enables
+`ENGINE_AUDIT_PICKS`, captures each run's PICK lines separately, forwards non-PICK stderr and attaches matching
+scores to sampled token steps under that run's request identity. A step without a matching PICK line keeps
+`scores=None` and comparisons give an unknown outcome. Draft state and step proposals are unobserved (`None`).
+Because PICK formatting runs under the engine lock, timed runs use `audit_picks=False`; a separate scored run
+with `audit_picks=True` supplies steps and scores, merged by `merge_scored` after checking the same state and
+tokens.

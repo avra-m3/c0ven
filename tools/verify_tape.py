@@ -1,8 +1,9 @@
 """Controlled replay tape and checkpoint-restore experiment checks.
 
-A run records unforced target scores and draft proposals before each forced token. Comparisons reject any state,
-score, work, placement or backing difference and any silent full prefill. Checkpoint reuse is diagnostic only:
-restore resets drafting and omits the last row's logits, so acceptance never enables it.
+A run records unforced target scores and draft proposals before each forced token. Comparisons reject any observed
+state, score, work, placement or backing difference and any silent full prefill; unobserved evidence gives an
+unknown outcome instead of looking like a difference. Checkpoint reuse is diagnostic only: restore resets drafting
+and omits the last row's logits, so acceptance never enables it.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, fields
+from typing import Literal
 
 REUSE_FOR_ACCEPTANCE = False
 REUSE_LIMITATIONS = ("restore resets drafting state", "restore omits the last row's logits")
@@ -30,10 +32,11 @@ class Identity:
 
 @dataclass(frozen=True)
 class CheckpointBinding:
-    """A saved checkpoint and the identity that created it; a restore carries this binding, not only its id."""
+    """A saved checkpoint, the identity that created it and the measured cost of saving it once."""
 
     checkpoint_id: int
     identity: Identity
+    save_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -51,7 +54,7 @@ class Step:
     position: int
     token: int
     scores: tuple[Score, ...] | None
-    drafts: tuple[int, ...] = ()
+    drafts: tuple[int, ...] | None = None
 
 
 def record_tape(
@@ -83,7 +86,7 @@ class RunEvidence:
 
     identity: Identity
     steps: tuple[Step, ...]
-    draft_state: tuple[int, ...]
+    draft_state: tuple[int, ...] | None
     placement: tuple[str, ...]
     prompt_pieces: tuple[int, ...]
     backing: tuple[str, ...]
@@ -120,6 +123,7 @@ class CostProfile:
     fresh_extra_s: float | None = None
     reuse_extra_s: float | None = None
     reuse_decode_s: float | None = None
+    reuse_prefill_s: float | None = None
 
     def __post_init__(self) -> None:
         for field in fields(self):
@@ -127,41 +131,56 @@ class CostProfile:
             if field.name == "reuse_decode_s" and value is None:
                 value = self.decode_s
                 object.__setattr__(self, "reuse_decode_s", value)
+            if field.name == "reuse_prefill_s" and value is None:
+                value = 0.0
+                object.__setattr__(self, "reuse_prefill_s", value)
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 raise ValueError(f"{field.name} must be a finite nonnegative measured duration")
             if not math.isfinite(value) or value < 0:
                 raise ValueError(f"{field.name} must be a finite nonnegative measured duration")
-        if self.fresh_slope() == 0 and self.reuse_slope() == 0 and self.reuse_intercept() == 0:
+        if (
+            self.fresh_slope() == 0
+            and self.reuse_slope() == 0
+            and self.fresh_intercept() == 0
+            and self.reuse_intercept() == 0
+        ):
             raise ValueError("costs are all zero")
 
     def fresh_slope(self) -> float:
+        """Per-continuation fresh cost: reset, prefix prefill, decode and overhead. Load is paid once."""
         return (
-            cast_float(self.load_s)
-            + cast_float(self.fresh_reset_s)
+            cast_float(self.fresh_reset_s)
             + cast_float(self.prefill_s)
             + cast_float(self.decode_s)
             + cast_float(self.fresh_extra_s)
         )
 
+    def fresh_intercept(self) -> float:
+        """Cost paid once by the fresh arm: the model load."""
+        return cast_float(self.load_s)
+
     def reuse_slope(self) -> float:
+        """Per-continuation reuse cost: reset, restore, prompt work, decode and overhead."""
         return (
             cast_float(self.reuse_reset_s)
             + cast_float(self.restore_s)
+            + cast_float(self.reuse_prefill_s)
             + cast_float(self.reuse_decode_s)
             + cast_float(self.reuse_extra_s)
         )
 
     def reuse_intercept(self) -> float:
+        """Cost paid once by the reuse arm: the model load, the prefix and one checkpoint save."""
         return cast_float(self.load_s) + cast_float(self.prefill_s) + cast_float(self.save_s)
 
     def fresh_s(self, n: int) -> float:
-        """N uninterrupted continuations, each paying its own load, reset, prefill, decode and overhead."""
+        """One load and N uninterrupted continuations, each paying reset, prefill, decode and overhead."""
         if n < 1:
             raise ValueError("n must be at least 1")
-        return n * self.fresh_slope()
+        return self.fresh_intercept() + n * self.fresh_slope()
 
     def reuse_s(self, n: int) -> float:
-        """One prefix, save and N restores, each paying reset, restore, decode and overhead."""
+        """One load, one prefix, one save and N restores; each pays reset, restore, prompt work, decode and overhead."""
         if n < 1:
             raise ValueError("n must be at least 1")
         return self.reuse_intercept() + n * self.reuse_slope()
@@ -172,17 +191,27 @@ class CostProfile:
 
     def break_even(self) -> int | None:
         """The smallest N with nonnegative savings, or None when reuse never catches up."""
-        fresh, reuse, intercept = self.fresh_slope(), self.reuse_slope(), self.reuse_intercept()
-        if fresh <= reuse:
-            return 1 if intercept == 0 and fresh == reuse else None
-        n = max(1, math.ceil(intercept / (fresh - reuse) - 1e-12))
+        delta_intercept = self.fresh_intercept() - self.reuse_intercept()
+        delta_slope = self.fresh_slope() - self.reuse_slope()
+        if self.savings_s(1) >= -1e-12:
+            return 1
+        if delta_slope <= 0:
+            return None
+        n = max(2, math.ceil(-delta_intercept / delta_slope - 1e-12))
         while self.savings_s(n) < -1e-12:
             n += 1
         return n
 
     @classmethod
-    def from_runs(cls, uninterrupted: RunEvidence, restored: RunEvidence) -> CostProfile:
-        """Derive a profile from measured run timings, rejecting missing, negative or nonfinite durations."""
+    def from_runs(
+        cls, uninterrupted: RunEvidence, restored: RunEvidence, *, saving: RunEvidence | None = None
+    ) -> CostProfile:
+        """Derive a profile from measured run timings, rejecting missing, negative or nonfinite durations.
+
+        Elapsed run durations exclude the model load, which is paid once per arm. The checkpoint save is paid once
+        by the reuse arm: its cost comes from the saving run when supplied, otherwise from the restored evidence's
+        measured save cost. A save measured in the uninterrupted run is removed from its per-continuation extra.
+        """
 
         def value(run: RunEvidence, name: str) -> float:
             raw = getattr(run, name)
@@ -193,34 +222,36 @@ class CostProfile:
             return float(raw)
 
         load = value(uninterrupted, "load_s")
+        _ = value(restored, "load_s")
         prefill = value(uninterrupted, "prefill_s")
         fresh_decode = value(uninterrupted, "decode_s")
         fresh_reset = value(uninterrupted, "reset_s")
+        fresh_save = value(uninterrupted, "save_s")
         fresh_elapsed = value(uninterrupted, "elapsed_s")
-        fresh_parts = load + prefill + fresh_decode + fresh_reset
-        if fresh_elapsed < fresh_parts:
+        fresh_parts = prefill + fresh_decode + fresh_reset + fresh_save
+        if fresh_parts - fresh_elapsed > 1e-12:
             raise ValueError("uninterrupted elapsed_s is less than its measured parts")
-        reuse_load = value(restored, "load_s")
         reuse_prefill = value(restored, "prefill_s")
-        reuse_save = value(restored, "save_s")
-        reuse_restore = value(restored, "restore_s")
+        save = value(saving, "save_s") if saving is not None else value(restored, "save_s")
+        restore = value(restored, "restore_s")
         reuse_reset = value(restored, "reset_s")
         reuse_decode = value(restored, "decode_s")
         reuse_elapsed = value(restored, "elapsed_s")
-        reuse_parts = reuse_load + reuse_prefill + reuse_save + reuse_restore + reuse_reset + reuse_decode
-        if reuse_elapsed < reuse_parts:
+        reuse_parts = reuse_prefill + restore + reuse_reset + reuse_decode
+        if reuse_parts - reuse_elapsed > 1e-12:
             raise ValueError("restored elapsed_s is less than its measured parts")
         return cls(
             prefill_s=prefill,
             decode_s=fresh_decode,
             reuse_decode_s=reuse_decode,
-            save_s=reuse_save,
-            restore_s=reuse_restore,
+            save_s=save,
+            restore_s=restore,
             load_s=load,
             fresh_reset_s=fresh_reset,
             reuse_reset_s=reuse_reset,
-            fresh_extra_s=fresh_elapsed - fresh_parts,
-            reuse_extra_s=reuse_elapsed - reuse_parts,
+            fresh_extra_s=max(0.0, fresh_elapsed - fresh_parts),
+            reuse_extra_s=max(0.0, reuse_elapsed - reuse_parts),
+            reuse_prefill_s=reuse_prefill,
         )
 
 
@@ -230,16 +261,30 @@ def cast_float(value: object) -> float:
     return float(value)
 
 
+type ReuseOutcome = Literal["equivalent", "different", "unknown"]
+
+
 @dataclass(frozen=True)
 class ReuseReport:
-    """Diagnostic result of the checkpoint experiment. Acceptance never enables checkpoint reuse."""
+    """Diagnostic result of the checkpoint experiment. Acceptance never enables checkpoint reuse.
 
-    equivalent: bool
+    equivalent is True for equivalent, False for a real difference and None when evidence is unavailable; outcome
+    names the same three states explicitly.
+    """
+
+    equivalent: bool | None
     reasons: tuple[str, ...]
     break_even_n: int | None
     diagnostic_only: bool = True
     acceptance_allowed: bool = False
     limitations: tuple[str, ...] = REUSE_LIMITATIONS
+
+    @property
+    def outcome(self) -> ReuseOutcome:
+        """Explicit three-way outcome: equivalent, different or unknown."""
+        if self.equivalent is None:
+            return "unknown"
+        return "equivalent" if self.equivalent else "different"
 
 
 def identity_differences(a: Identity, b: Identity) -> list[str]:
@@ -254,7 +299,11 @@ def identity_differences(a: Identity, b: Identity) -> list[str]:
 
 
 def compare_runs(expected: RunEvidence, actual: RunEvidence) -> list[str]:
-    """Differences in state, unforced scores, tokens, drafts, work, placement, prompt pieces and backing."""
+    """Differences in observed state, unforced scores, tokens, drafts, work, placement, prompt pieces and backing.
+
+    Unobserved scores, draft proposals or draft state produce explicit unavailable reasons, which give an unknown
+    outcome rather than a false difference.
+    """
     reasons = identity_differences(expected.identity, actual.identity)
     if len(expected.steps) != len(actual.steps):
         reasons.append(f"step count {len(actual.steps)} != {len(expected.steps)}")
@@ -267,18 +316,15 @@ def compare_runs(expected: RunEvidence, actual: RunEvidence) -> list[str]:
             reasons.append(f"step {i}: unforced scores unavailable")
         elif got.scores != want.scores:
             reasons.append(f"step {i}: unforced scores differ")
-        if got.drafts != want.drafts:
+        if got.drafts is None or want.drafts is None:
+            reasons.append(f"step {i}: draft proposals unavailable")
+        elif got.drafts != want.drafts:
             reasons.append(f"step {i}: draft proposals differ")
-    for name in (
-        "draft_state",
-        "placement",
-        "prompt_pieces",
-        "backing",
-        "verified",
-        "accepted",
-        "windows",
-        "ordinary_steps",
-    ):
+    if expected.draft_state is None or actual.draft_state is None:
+        reasons.append("draft_state unavailable")
+    elif expected.draft_state != actual.draft_state:
+        reasons.append("draft_state differs")
+    for name in ("placement", "prompt_pieces", "backing", "verified", "accepted", "windows", "ordinary_steps"):
         if getattr(expected, name) != getattr(actual, name):
             reasons.append(f"{name} differs")
     return reasons
@@ -333,6 +379,13 @@ def check_leakage(first_x: RunEvidence, second_x: RunEvidence, other_y: RunEvide
     return reasons
 
 
+_UNAVAILABLE = ("scores unavailable", "draft proposals unavailable", "draft_state unavailable")
+
+
+def _unavailable(reason: str) -> bool:
+    return any(marker in reason for marker in _UNAVAILABLE)
+
+
 def evaluate_experiment(
     uninterrupted_x: RunEvidence,
     restored_x: RunEvidence,
@@ -344,7 +397,11 @@ def evaluate_experiment(
     tail_len: int,
     checkpoint_id: int | None = None,
 ) -> ReuseReport:
-    """Run the full diagnostic check. Even an equivalent result stays diagnostic only and never authorizes reuse."""
+    """Run the full diagnostic check. Even an equivalent result stays diagnostic only and never authorizes reuse.
+
+    A real difference gives equivalent=False; missing scores, drafts or draft state gives equivalent=None and
+    outcome="unknown" with no break-even number.
+    """
     reasons: list[str] = []
     for label, uninterrupted, restored in (("X", uninterrupted_x, restored_x), ("Y", uninterrupted_y, restored_y)):
         reasons.extend(
@@ -355,13 +412,15 @@ def evaluate_experiment(
         )
     reasons.extend(check_leakage(restored_x, second_x, restored_y))
     reasons.extend(f"second X vs uninterrupted: {reason}" for reason in compare_runs(uninterrupted_x, second_x))
-    break_even = None
-    if not reasons:
-        try:
-            break_even = CostProfile.from_runs(uninterrupted_x, restored_x).break_even()
-        except ValueError as exc:
-            reasons.append(f"cost: {exc}")
-    return ReuseReport(not reasons, tuple(reasons), break_even, True, REUSE_FOR_ACCEPTANCE, REUSE_LIMITATIONS)
+    if any(not _unavailable(reason) for reason in reasons):
+        return ReuseReport(False, tuple(reasons), None, True, REUSE_FOR_ACCEPTANCE, REUSE_LIMITATIONS)
+    if reasons:
+        return ReuseReport(None, tuple(reasons), None, True, REUSE_FOR_ACCEPTANCE, REUSE_LIMITATIONS)
+    try:
+        break_even = CostProfile.from_runs(uninterrupted_x, restored_x).break_even()
+    except ValueError as exc:
+        return ReuseReport(None, (f"cost: {exc}",), None, True, REUSE_FOR_ACCEPTANCE, REUSE_LIMITATIONS)
+    return ReuseReport(True, (), break_even, True, REUSE_FOR_ACCEPTANCE, REUSE_LIMITATIONS)
 
 
 def measured_break_even(profile: CostProfile, counts: Sequence[int] = (1, 2, 3, 4)) -> tuple[int | None, list[float]]:

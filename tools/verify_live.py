@@ -12,7 +12,7 @@ import tempfile
 import time
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any, cast
 
 from engine.api.interface import (
@@ -29,7 +29,7 @@ from engine.api.interface import (
     StepPlan,
 )
 from tools.verify_costs import ImageCase, ImageSample, OverheadSample
-from tools.verify_picks import Pick, parse_pick_lines
+from tools.verify_picks import Pick, parse_pick_line
 from tools.verify_tape import CheckpointBinding, Identity, RunEvidence, Step
 
 
@@ -54,11 +54,13 @@ def _capture_stderr() -> Generator[list[str]]:
 class EngineTape:
     """Runs one fixed prefix and continuation on one Engine and records the observed RunEvidence.
 
-    With ENGINE_AUDIT_PICKS=1 at engine open (set here when audit_picks is true) the core logs PICK candidate scores
-    at each sampling point in produce(), before the sampled token advances. The interface cannot force a token other
-    than the model's sample, and PICK lines do not cover forced prompt rows or draft-round tokens emitted outside
-    produce(); a step without a matching PICK keeps scores None and comparisons reject it. Draft proposals remain
-    unavailable.
+    Drafting must be off (empty config.draft_dir): PICK scores cover only produce(), and drafting changes restore
+    work counters. With audit_picks true, ENGINE_AUDIT_PICKS=1 is set only around engine open; the core logs PICK
+    candidate scores at each sampling point in produce(), before the sampled token advances. The interface cannot
+    force a token other than the model's sample, and PICK lines do not cover forced prompt rows or draft-round
+    tokens emitted outside produce(); a step without a matching PICK keeps scores None and comparisons give an
+    unknown outcome. Draft proposals and draft state remain unobserved. Because PICK formatting runs under the
+    engine lock, use audit_picks false for timed runs and merge scored steps from a separate scored run.
     """
 
     engine: Engine
@@ -66,9 +68,14 @@ class EngineTape:
     settings: SlotSettings
     identity: Identity
     timeout_s: float = 120.0
-    audit_picks: bool = True
+    audit_picks: bool = False
 
     def __post_init__(self) -> None:
+        if self.config.draft_dir:
+            raise ValueError(
+                "EngineTape requires drafting off: open the engine with an empty draft_dir so PICK covers every "
+                "sampled step and restore work counters are comparable"
+            )
         previous = os.environ.get("ENGINE_AUDIT_PICKS")
         if self.audit_picks:
             os.environ["ENGINE_AUDIT_PICKS"] = "1"
@@ -195,8 +202,8 @@ class EngineTape:
                 engine.checkpoint(0, save_to)
                 self._wait(engine, EventKind.CHECKPOINT_DONE)
                 self._checkpoint_len[save_to] = len(prefix)
-                self.checkpoints[save_to] = CheckpointBinding(save_to, self.identity)
                 save_s = time.monotonic() - save_start
+                self.checkpoints[save_to] = CheckpointBinding(save_to, self.identity, save_s)
             decode_start = time.monotonic()
             collected = self._plan(engine, [PromptSpan(0, len(prefix), len(tail), True)], [], EventKind.FINISHED)
             collected.extend(engine.poll())
@@ -210,7 +217,15 @@ class EngineTape:
             engine.release(0)
             after = asdict(engine.stats())
             delta = {key: after.get(key, 0) - before.get(key, 0) for key in after}
-        picks = parse_pick_lines("\n".join(captured), request_id=request_id) if self.audit_picks else ()
+        picks: list[Pick] = []
+        if self.audit_picks:
+            for line in captured:
+                pick = parse_pick_line(line, request_id=request_id)
+                if pick is not None:
+                    picks.append(pick)
+                elif line.strip():
+                    sys.stderr.write(line + "\n")
+            sys.stderr.flush()
         self.picks.extend(picks)
         by_key: dict[tuple[int, int], Pick | None] = {}
         for pick in picks:
@@ -226,7 +241,11 @@ class EngineTape:
             seen_tokens[slot] = generated + 1
             pick = by_key.get((slot, generated))
             scores = pick.scores if pick is not None and pick.token == event.a else None
-            steps.append(Step(int(event.b), int(event.a), scores, ()))
+            steps.append(Step(int(event.b), int(event.a), scores, None))
+        evidence_save_s = save_s if save_to is not None else (binding.save_s if binding is not None else 0.0)
+        # Observed only: the engine's restores counter is the only restore/reset movement it reports. A no-op
+        # restore leaves it at zero, so both counts stay zero and validate_restore rejects the run.
+        restores = int(delta.get("restores", 0))
         return self._evidence(
             identity=self.identity,
             steps=tuple(steps),
@@ -238,11 +257,13 @@ class EngineTape:
             prefill_rows=prefill_rows,
             processed_rows=processed_rows,
             prefill_s=prefill_s,
-            save_s=save_s,
+            save_s=evidence_save_s,
             restore_s=restore_s,
             reset_s=reset_s,
             decode_s=decode_s,
-            elapsed_s=self.load_s + time.monotonic() - started,
+            elapsed_s=time.monotonic() - started,
+            restores=restores,
+            resets=restores,
             delta=delta,
         )
 
@@ -259,11 +280,13 @@ class EngineTape:
         prefill_rows: int,
         processed_rows: int,
         prefill_s: float,
-        save_s: float,
+        save_s: float | None,
         restore_s: float,
         reset_s: float,
         decode_s: float,
         elapsed_s: float,
+        restores: int,
+        resets: int,
         delta: Mapping[str, int],
     ) -> RunEvidence:
         facts = self.facts
@@ -274,7 +297,7 @@ class EngineTape:
         return RunEvidence(
             identity=identity,
             steps=steps,
-            draft_state=(),
+            draft_state=None,
             placement=placement,
             prompt_pieces=pieces,
             backing=backing,
@@ -284,8 +307,8 @@ class EngineTape:
             ordinary_steps=int(delta.get("steps", 0)),
             processed_rows=processed_rows,
             prefill_rows=prefill_rows,
-            restores=int(delta.get("restores", 0)) or (1 if restored_from is not None else 0),
-            resets=1,
+            restores=restores,
+            resets=resets,
             restored_from=restored_from,
             checkpoint_identity=checkpoint_identity,
             elapsed_s=elapsed_s,
@@ -296,6 +319,37 @@ class EngineTape:
             reset_s=reset_s,
             load_s=self.load_s,
         )
+
+
+def merge_scored(timed: RunEvidence, scored: RunEvidence) -> RunEvidence:
+    """Return timed evidence with scored steps, after checking both runs observed the same state and tokens.
+
+    Timed runs use PICK off so formatting under the engine lock does not inflate timings; scored runs use PICK on.
+    Missing scores in the scored run stay None and keep the comparison outcome unknown.
+    """
+    if timed.identity != scored.identity:
+        raise ValueError("timed and scored runs have different identities")
+    for name in (
+        "draft_state",
+        "placement",
+        "prompt_pieces",
+        "backing",
+        "verified",
+        "accepted",
+        "windows",
+        "ordinary_steps",
+        "processed_rows",
+        "prefill_rows",
+        "restores",
+        "resets",
+        "restored_from",
+        "checkpoint_identity",
+    ):
+        if getattr(timed, name) != getattr(scored, name):
+            raise ValueError(f"timed and scored runs differ in {name}")
+    if [(step.position, step.token) for step in timed.steps] != [(step.position, step.token) for step in scored.steps]:
+        raise ValueError("timed and scored runs produced different tokens or positions")
+    return replace(timed, steps=scored.steps)
 
 
 def image_sample_from_result(
