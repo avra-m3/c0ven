@@ -61,15 +61,15 @@ static inline void init_pairs(local half2 *pairs) {
   barrier(CLK_LOCAL_MEM_FENCE);
 }
 
-// Scale before rounding to half. Scale byte 0 (2^-127) rounds every code to signed zero; 255 denotes NaN.
+// Scale byte 0 is 2^-127; 255 denotes NaN.
 static inline float scale_f32(uint e) { return as_float(e == 255 ? 0x7fc00000u : e << 23); }
 
-static inline half8 unpack8(uint q, float scale, local const half2 *pairs) {
-  half8 w = (half8)(pairs[q & 255], pairs[(q >> 8) & 255], pairs[(q >> 16) & 255], pairs[q >> 24]);
-  return convert_half8_rte(convert_float8(w) * scale);
+static inline half8 unpack8_raw(uint q, local const half2 *pairs) {
+  return (half8)(pairs[q & 255], pairs[(q >> 8) & 255], pairs[(q >> 16) & 255], pairs[q >> 24]);
 }
 
 // Four adjacent lanes share a scale and read one 32-value block. Reuse each lane's weights for up to four rows.
+// Multiply by scale_f32 in FP32 so small/large E8M0 scales never underflow or overflow FP16.
 REQD_SG __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void moe_mxfp4_g(global const uchar *cache, ulong slot_bytes, ulong matrix_offset, global const MoeGroup *groups,
                         global const uint *ngroups, uint N, uint K, global const half *x, global float *y) {
@@ -87,11 +87,12 @@ kernel void moe_mxfp4_g(global const uchar *cache, ulong slot_bytes, ulong matri
   for (uint u = 0; u < K / 32; u++) {
     uint b = r * (K / 32) + u;
     uint q = ld_u32(codes + 16 * b + 4 * lane);
-    half8 w = unpack8(q, scale_f32(scales[b]), pairs);
+    half8 w = unpack8_raw(q, pairs);
+    float s = scale_f32(scales[b]);
     for (uint i = 0; i < 4; i++) {
       if (i < n) {
         half8 a = vload8(4 * u + lane, x + (ulong)asg[i] * K);
-        acc[i] += dot(convert_float4(a.lo), convert_float4(w.lo)) + dot(convert_float4(a.hi), convert_float4(w.hi));
+        acc[i] += (dot(convert_float4(a.lo), convert_float4(w.lo)) + dot(convert_float4(a.hi), convert_float4(w.hi))) * s;
       }
     }
   }
@@ -105,6 +106,7 @@ kernel void moe_mxfp4_g(global const uchar *cache, ulong slot_bytes, ulong matri
 }
 
 // Each lane supplies one output column to DPAS. The 2D reads zero-fill past the tile's last assignment.
+// Normal scales (e in [113, 140]) apply an exact FP16 power-of-2 exponent shift; extreme scales apply scale_f32 in FP32.
 static inline void product_tile(global const uchar *codes, MoeTile t, uint N, uint K, global const half *x,
                                 global float *y, local const half2 *pairs, const uint chunks) {
   const uint r = get_group_id(0) * 64 + sg_id() * SG_SIZE + sg_lane();
@@ -114,14 +116,22 @@ static inline void product_tile(global const uchar *codes, MoeTile t, uint N, ui
   for (uint u = 0; u < K / 32; u++) {
     uint b = r * (K / 32) + u;
     uint4 q = vload4(b, (global const uint *)codes);
-    float scale = scale_f32(scales[b]);
+    const uint e = scales[b];
+    const bool fast_e = (e >= 113u && e <= 140u);
+    const half hs = fast_e ? as_half((ushort)((e - 112u) << 10)) : (half)1.0h;
+    const float fs = fast_e ? 1.0f : scale_f32(e);
     for (uint h = 0; h < 2; h++) {
-      int8 w = as_int8((half16)(unpack8(q[2 * h], scale, pairs), unpack8(q[2 * h + 1], scale, pairs)));
+      half16 wh = (half16)(unpack8_raw(q[2 * h], pairs), unpack8_raw(q[2 * h + 1], pairs));
+      if (fast_e) wh *= hs;
+      int8 w = as_int8(wh);
       for (uint c = 0; c < chunks; c++) {
         ushort a[32];
         sg_load_rows32((global const ushort *)x, K * 2, t.start + t.count, K * 2, 32 * u + 16 * h, t.start + 32 * c, a);
-        for (uint i = 0; i < 4; i++)
-          acc[4 * c + i] = dpas_f16(as_short8(vload8(i, a)), w, acc[4 * c + i]);
+        for (uint i = 0; i < 4; i++) {
+          short8 av = as_short8(vload8(i, a));
+          if (fast_e) acc[4 * c + i] = dpas_f16(av, w, acc[4 * c + i]);
+          else acc[4 * c + i] += dpas_f16(av, w, (float8)0) * fs;
+        }
       }
     }
   }
@@ -130,14 +140,9 @@ static inline void product_tile(global const uchar *codes, MoeTile t, uint N, ui
       if (8 * i + j < t.count) y[(ulong)(t.start + 8 * i + j) * N + r] = acc[i][j];
 }
 
-static inline half8 unpack8_fast(uint q, bool fast_e, half hs, float fs, local const half2 *pairs) {
-  half8 w = (half8)(pairs[q & 255], pairs[(q >> 8) & 255], pairs[(q >> 16) & 255], pairs[q >> 24]);
-  if (fast_e) return w * hs;
-  return convert_half8_rte(convert_float8(w) * fs);
-}
-
 // TN=1, 8 subgroups/WG (128 output cols/WG, 128 GRF): 2D block-read transpose of MXFP4 codes (2 blocks = 64 weights/row
-// per load), shared SLM pairs[256] LUT across 8 subgroups, and fast FP16 power-of-2 scale.
+// per load), shared SLM pairs[256] LUT across 8 subgroups. Exact FP16 exponent scale for e in [113, 140], and exact
+// post-DPAS FP32 scaling for small/large scales so no block loses precision to FP16 underflow/overflow.
 // Fused W1 + softcapped_relu2 -> FP16 output (mode=1), or W2 + indirect scatter -> FP32 output (mode=2).
 // Requires N % 128 == 0 and K % 128 == 0 (codes pitch = K / 2 is a multiple of 64 bytes).
 static inline void product_tile_fused(global const uchar *codes, MoeTile t, uint N, uint K, global const half *x,
@@ -158,22 +163,30 @@ static inline void product_tile_fused(global const uchar *codes, MoeTile t, uint
     __attribute__((opencl_unroll_hint)) for (uint bu = 0; bu < 2; bu++) {
       const uint e = bu == 0 ? (e2 & 255u) : (e2 >> 8);
       const bool fast_e = (e >= 113u && e <= 140u);
-      const half hs = fast_e ? as_half((ushort)((e - 112u) << 10)) : (half)0;
-      const float fs = fast_e ? 0.0f : scale_f32(e);
+      const half hs = fast_e ? as_half((ushort)((e - 112u) << 10)) : (half)1.0h;
+      const float fs = fast_e ? 1.0f : scale_f32(e);
       __attribute__((opencl_unroll_hint)) for (uint h = 0; h < 2; h++) {
         const uint qlo = q8[4 * bu + 2 * h];
         const uint qhi = q8[4 * bu + 2 * h + 1];
-        const int8 w = as_int8((half16)(unpack8_fast(qlo, fast_e, hs, fs, pairs),
-                                        unpack8_fast(qhi, fast_e, hs, fs, pairs)));
+        half16 wh = (half16)(unpack8_raw(qlo, pairs), unpack8_raw(qhi, pairs));
+        if (fast_e) wh *= hs;
+        const int8 w = as_int8(wh);
         for (uint c = 0; c < chunks; c++) {
           ushort a[32];
           sg_load_rows32((global const ushort *)x, K * 2, t.start + t.count, K * 2, 32 * (u + bu) + 16 * h,
                          t.start + 32 * c, a);
           const uint rem = t.count - 32 * c;
-          acc[4 * c + 0] = dpas_f16(as_short8(vload8(0, a)), w, acc[4 * c + 0]);
-          if (rem > 8)  acc[4 * c + 1] = dpas_f16(as_short8(vload8(1, a)), w, acc[4 * c + 1]);
-          if (rem > 16) acc[4 * c + 2] = dpas_f16(as_short8(vload8(2, a)), w, acc[4 * c + 2]);
-          if (rem > 24) acc[4 * c + 3] = dpas_f16(as_short8(vload8(3, a)), w, acc[4 * c + 3]);
+          if (fast_e) {
+            acc[4 * c + 0] = dpas_f16(as_short8(vload8(0, a)), w, acc[4 * c + 0]);
+            if (rem > 8)  acc[4 * c + 1] = dpas_f16(as_short8(vload8(1, a)), w, acc[4 * c + 1]);
+            if (rem > 16) acc[4 * c + 2] = dpas_f16(as_short8(vload8(2, a)), w, acc[4 * c + 2]);
+            if (rem > 24) acc[4 * c + 3] = dpas_f16(as_short8(vload8(3, a)), w, acc[4 * c + 3]);
+          } else {
+            acc[4 * c + 0] += dpas_f16(as_short8(vload8(0, a)), w, (float8)0) * fs;
+            if (rem > 8)  acc[4 * c + 1] += dpas_f16(as_short8(vload8(1, a)), w, (float8)0) * fs;
+            if (rem > 16) acc[4 * c + 2] += dpas_f16(as_short8(vload8(2, a)), w, (float8)0) * fs;
+            if (rem > 24) acc[4 * c + 3] += dpas_f16(as_short8(vload8(3, a)), w, (float8)0) * fs;
+          }
         }
       }
     }
