@@ -419,8 +419,9 @@ __kernel void mv_xmx_bf16_k1(__global const ushort *W, uint N, uint K, uint ldw,
   }
 }
 
-// Small-SLM (4 KB vs 32 KB) split-K Xe2 decode BF16 XMX matvec (rows <= 8) for small N (N < 1536).
+// Small-SLM (4 KB vs 32 KB) split-K Xe2 decode BF16 XMX matvec (rows <= 8).
 // ksplit <= 8 (K / ksplit a multiple of 16), groups ceil(N / 16), local 16 * ksplit.
+// 2x K-unrolled to keep two 2D block loads in flight per sub-group.
 REQD_XMX_SG __kernel void mv_xmx_bf16_ks(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
                                          __global const uint *ntok_p, __global float *y, uint y_stride, uint mode,
                                          float scale, uint ksplit, __global ushort *yb, uint yb_stride,
@@ -429,9 +430,18 @@ REQD_XMX_SG __kernel void mv_xmx_bf16_ks(__global const ushort *W, uint N, uint 
   const uint lane = sg_lane(), kq = sg_id();
   const uint n0 = get_group_id(0) * 16u;
   const uint ntok = *ntok_p;
-  const uint kc = K / ksplit, k0 = kq * kc;
+  const uint kc = K / ksplit, k0 = kq * kc, kend = k0 + kc;
   float8 acc = (float8)0.0f;
-  for (uint k = k0; k < k0 + kc; k += 16u) {
+  uint k = k0;
+  for (; k + 32u <= kend; k += 32u) {
+    const int8 b0 = xmx_load_b(W, K, N, ldw, k, n0);
+    const xmx_a_t a0 = xmx_load_a8(xb, K, ntok, k, 0u);
+    const int8 b1 = xmx_load_b(W, K, N, ldw, k + 16u, n0);
+    const xmx_a_t a1 = xmx_load_a8(xb, K, ntok, k + 16u, 0u);
+    acc = xmx_dpas_bf16(a0, b0, acc);
+    acc = xmx_dpas_bf16(a1, b1, acc);
+  }
+  if (k < kend) {
     const int8 b = xmx_load_b(W, K, N, ldw, k, n0);
     const xmx_a_t a = xmx_load_a8(xb, K, ntok, k, 0u);
     acc = xmx_dpas_bf16(a, b, acc);
@@ -451,82 +461,6 @@ REQD_XMX_SG __kernel void mv_xmx_bf16_ks(__global const ushort *W, uint N, uint 
       if (y2) y2[(ulong)m * y_stride + n] = v;
       if (yb) yb[(ulong)m * yb_stride + n] = f32_to_bf16(v);
     }
-  }
-}
-
-// 1D contiguous cacheline-aligned BF16 matvec for T=1 (and T=2): 16 lanes (1 sub-group) per output row,
-// 4 sub-groups/WG = 4 rows/WG. Each lane loads ushort8 (16B) -> 256B contiguous (4 full 64B cache lines) per load.
-// Zero SLM, zero barriers, 100% Xe-core occupancy, exact FP32 accumulation. Requires K % 256 == 0.
-REQD_SG __attribute__((reqd_work_group_size(64, 1, 1)))
-__kernel void mv_bf16_1d_t1(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
-                            __global float *y, uint y_stride, uint mode, float scale,
-                            __global ushort *yb, uint yb_stride, __global float *y2) {
-  const uint lane = sg_lane();
-  const uint r = get_group_id(0) * 4u + sg_id();
-  if (r >= N) return;
-  __global const ushort *w = W + (ulong)r * ldw;
-  float acc0 = 0.0f, acc1 = 0.0f;
-  for (uint k = lane * 8u; k < K; k += 256u) {
-    const ushort8 w0 = vload8(0, w + k);
-    const ushort8 x0 = vload8(0, xb + k);
-    const ushort8 w1 = vload8(0, w + k + 128u);
-    const ushort8 x1 = vload8(0, xb + k + 128u);
-    acc0 = fma(bf16_to_f32(w0.s0), bf16_to_f32(x0.s0), acc0);
-    acc0 = fma(bf16_to_f32(w0.s1), bf16_to_f32(x0.s1), acc0);
-    acc0 = fma(bf16_to_f32(w0.s2), bf16_to_f32(x0.s2), acc0);
-    acc0 = fma(bf16_to_f32(w0.s3), bf16_to_f32(x0.s3), acc0);
-    acc0 = fma(bf16_to_f32(w0.s4), bf16_to_f32(x0.s4), acc0);
-    acc0 = fma(bf16_to_f32(w0.s5), bf16_to_f32(x0.s5), acc0);
-    acc0 = fma(bf16_to_f32(w0.s6), bf16_to_f32(x0.s6), acc0);
-    acc0 = fma(bf16_to_f32(w0.s7), bf16_to_f32(x0.s7), acc0);
-    acc1 = fma(bf16_to_f32(w1.s0), bf16_to_f32(x1.s0), acc1);
-    acc1 = fma(bf16_to_f32(w1.s1), bf16_to_f32(x1.s1), acc1);
-    acc1 = fma(bf16_to_f32(w1.s2), bf16_to_f32(x1.s2), acc1);
-    acc1 = fma(bf16_to_f32(w1.s3), bf16_to_f32(x1.s3), acc1);
-    acc1 = fma(bf16_to_f32(w1.s4), bf16_to_f32(x1.s4), acc1);
-    acc1 = fma(bf16_to_f32(w1.s5), bf16_to_f32(x1.s5), acc1);
-    acc1 = fma(bf16_to_f32(w1.s6), bf16_to_f32(x1.s6), acc1);
-    acc1 = fma(bf16_to_f32(w1.s7), bf16_to_f32(x1.s7), acc1);
-  }
-  const float v = mv_dec_post(sg_sum(acc0 + acc1), mode, scale);
-  if (lane == 0u) {
-    if (y) y[r] = v;
-    if (y2) y2[r] = v;
-    if (yb) yb[r] = f32_to_bf16(v);
-  }
-}
-
-REQD_SG __attribute__((reqd_work_group_size(64, 1, 1)))
-__kernel void mv_bf16_1d_t2(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
-                            __global float *y, uint y_stride, uint mode, float scale,
-                            __global ushort *yb, uint yb_stride, __global float *y2) {
-  const uint lane = sg_lane();
-  const uint r = get_group_id(0) * 4u + sg_id();
-  if (r >= N) return;
-  __global const ushort *w = W + (ulong)r * ldw;
-  __global const ushort *xb1 = xb + K;
-  float a0 = 0.0f, a1 = 0.0f;
-  for (uint k = lane * 8u; k < K; k += 128u) {
-    const ushort8 wv = vload8(0, w + k);
-    const ushort8 x0 = vload8(0, xb + k);
-    const ushort8 x1 = vload8(0, xb1 + k);
-    const float f0 = bf16_to_f32(wv.s0), f1 = bf16_to_f32(wv.s1), f2 = bf16_to_f32(wv.s2), f3 = bf16_to_f32(wv.s3);
-    const float f4 = bf16_to_f32(wv.s4), f5 = bf16_to_f32(wv.s5), f6 = bf16_to_f32(wv.s6), f7 = bf16_to_f32(wv.s7);
-    a0 = fma(f0, bf16_to_f32(x0.s0), a0); a1 = fma(f0, bf16_to_f32(x1.s0), a1);
-    a0 = fma(f1, bf16_to_f32(x0.s1), a0); a1 = fma(f1, bf16_to_f32(x1.s1), a1);
-    a0 = fma(f2, bf16_to_f32(x0.s2), a0); a1 = fma(f2, bf16_to_f32(x1.s2), a1);
-    a0 = fma(f3, bf16_to_f32(x0.s3), a0); a1 = fma(f3, bf16_to_f32(x1.s3), a1);
-    a0 = fma(f4, bf16_to_f32(x0.s4), a0); a1 = fma(f4, bf16_to_f32(x1.s4), a1);
-    a0 = fma(f5, bf16_to_f32(x0.s5), a0); a1 = fma(f5, bf16_to_f32(x1.s5), a1);
-    a0 = fma(f6, bf16_to_f32(x0.s6), a0); a1 = fma(f6, bf16_to_f32(x1.s6), a1);
-    a0 = fma(f7, bf16_to_f32(x0.s7), a0); a1 = fma(f7, bf16_to_f32(x1.s7), a1);
-  }
-  const float v0 = mv_dec_post(sg_sum(a0), mode, scale);
-  const float v1 = mv_dec_post(sg_sum(a1), mode, scale);
-  if (lane == 0u) {
-    if (y) { y[r] = v0; y[y_stride + r] = v1; }
-    if (y2) { y2[r] = v0; y2[y_stride + r] = v1; }
-    if (yb) { yb[r] = f32_to_bf16(v0); yb[yb_stride + r] = f32_to_bf16(v1); }
   }
 }
 #endif

@@ -14,26 +14,14 @@ inline void project_bf16(ze::List &list, ze::Library &lib, uint32_t card, const 
                          float *y_f32, uint32_t ldy, uint16_t *y_bf16, float * /*mv_scratch*/ = nullptr,
                          uint32_t mode = 0u, void *y2_peer = nullptr) {
   if (rows <= 8 || !ntok) {
-    if ((rows == 1u || rows == 2u) && n >= 768u && (k % 256u == 0u)) {
-      auto mv = lib.get(card, "common_r8", rows == 1u ? "mv_bf16_1d_t1" : "mv_bf16_1d_t2");
-      list.launch(mv, {w, n, k, k, x, y_f32, ldy, mode, 1.f, y_bf16, ldy, static_cast<float *>(y2_peer)},
-                  (n + 3u) / 4u, 1, 1, 64);
-      return;
-    }
-    const bool use_k1 = (n >= 16384u);
     const uint32_t ksplit = (k % 128u == 0u) ? 8u : 4u;
-    auto mv = lib.get(card, "common_r8", use_k1 ? "mv_xmx_bf16_k1" : "mv_xmx_bf16_ks");
+    auto mv = lib.get(card, "common_r8", "mv_xmx_bf16_ks");
     for (uint32_t r = 0; r < rows; r += 8) {
       float *yf = y_f32 ? y_f32 + size_t(r) * ldy : nullptr;
       uint16_t *yb = y_bf16 ? y_bf16 + size_t(r) * ldy : nullptr;
       float *y2 = y2_peer ? static_cast<float *>(y2_peer) + size_t(r) * ldy : nullptr;
-      if (use_k1) {
-        list.launch(mv, {w, n, k, k, x + size_t(r) * k, counts + r / 8, yf, ldy, mode, 1.f, yb, ldy, y2},
-                    (n + 63u) / 64u, 1, 1, 64);
-      } else {
-        list.launch(mv, {w, n, k, k, x + size_t(r) * k, counts + r / 8, yf, ldy, mode, 1.f, ksplit, yb, ldy, y2},
-                    (n + 15u) / 16u, 1, 1, 16u * ksplit);
-      }
+      list.launch(mv, {w, n, k, k, x + size_t(r) * k, counts + r / 8, yf, ldy, mode, 1.f, ksplit, yb, ldy, y2},
+                  (n + 15u) / 16u, 1, 1, 16u * ksplit);
     }
     return;
   }

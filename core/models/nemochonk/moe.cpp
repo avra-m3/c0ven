@@ -594,7 +594,8 @@ Moe::Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, 
 Moe::~Moe() = default;
 
 void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO first, IO second,
-                 const Routes *forced, bool timed, uint32_t rows) {
+                 const Routes *forced, bool timed, uint32_t rows,
+                 bool shortcut_norm_ready, bool ffn_norm_ready) {
   auto &m = *impl_;
   auto &plan = m.plan.at(index);
   if (!m.packets || plan.entries.front().layer != layer || round >= rounds || !rows || rows > kRows)
@@ -621,15 +622,17 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
       q.barrier();
     };
     mark(0);
-    hc.read(q, rows, io.pre, prefix + "shortcut_moe_reader", prefix + "shortcut_moe_pre_norm", l.read, l.norm);
+    auto *gate_in = shortcut_norm_ready ? l.read : l.norm;
+    if (!shortcut_norm_ready)
+      hc.read(q, rows, io.pre, prefix + "shortcut_moe_reader", prefix + "shortcut_moe_pre_norm", nullptr, gate_in);
     if (forced) {
       q.copy(l.gate.ids, p.forced_ids, rows * K * sizeof(int32_t));
       q.copy(l.gate.weights, p.forced_weights, rows * K * sizeof(float));
     } else {
-      l.router.gate(q, layer, batch, l.norm, l.gate);
+      l.router.gate(q, layer, batch, gate_in, l.gate);
     }
     if (!c) q.copy(p.ids, l.gate.ids, rows * K * sizeof(int32_t));
-    l.router.project_input(q, layer, batch, l.norm, l.down);
+    l.router.project_input(q, layer, batch, gate_in, l.down);
     if (!c) q.copy(p.input, l.down, rows * D * sizeof(uint16_t));
     // Gate logits die after top-k. Keep the per-rank mask there until route_sum.
     auto *mask = reinterpret_cast<uint8_t *>(l.gate.logits);
@@ -637,7 +640,8 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
     l.gpu.record_decode(q, plan.cache[c], rows, p.slots, l.gate.ids, l.down, l.products, mask,
                         c ? nullptr : &p.request);
     mark(2);
-    hc.read(q, rows, io.post, prefix + "ffn_connection.reader", prefix + "ffn_norm", l.read, l.norm);
+    if (!ffn_norm_ready)
+      hc.read(q, rows, io.post, prefix + "ffn_connection.reader", prefix + "ffn_norm", nullptr, l.norm);
     const auto offset = rows * K * D;
     l.ffn.record_partial(q, layer + 1, true, rows, m.counts, l.norm, l.scratch, l.products + offset);
     chain.exchange(c, round, peer.remote, l.products, rows * (K * D + E) * sizeof(float));
@@ -647,7 +651,7 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
     mark(3);
     q.launch(hc.lib.get(c, "moe_mxfp4", "moe_decode_join"), {mask, rows * K, &p.answer, &p.stuck[c]}, 1, 1, 1, 1);
     mark(4);
-    m.finish(layer, rows, c, l, q, io, p.output, mask, true);
+    m.finish(layer, rows, c, l, q, io, p.output, mask, false);
     mark(5);
   }
 }
@@ -766,6 +770,10 @@ bool Moe::can_prefetch() const { return impl_->full_stage_slots > 0; }
 
 uint16_t *Moe::norm_buf(uint32_t card) const {
   return (card && impl_->second) ? impl_->second->norm : impl_->first.norm;
+}
+
+uint16_t *Moe::shortcut_norm_buf(uint32_t card) const {
+  return (card && impl_->second) ? impl_->second->read : impl_->first.read;
 }
 
 void Moe::prefetch_gate(ze::List &list, uint32_t card, uint32_t layer, uint32_t rows, const uint16_t *pre,
