@@ -57,7 +57,8 @@ class Comparison:
     verified build tree hashes and hashes of the toolchain, dependencies, image and fixture manifest.
     Cases include the initial seed and warm-up policy. Supply one served contract per budget group
     (None for non-ABBA), the runner arguments, objective, limit policy and budgets in seconds.
-    Memory floor is in GiB; swap limit counts pages across all attempts. Invalid inputs raise ValueError.
+    Memory floor is in GiB; swap limit counts pages across all attempts. Final names the tests required
+    after the blocks, in order. Invalid inputs raise ValueError.
     """
 
     run_id: str
@@ -83,6 +84,7 @@ class Comparison:
     profiles: tuple[Profile, ...] = ()
     seed: str | None = None
     seed_files: tuple[tuple[str, str], ...] = ()
+    final: tuple[str, ...] = ()
     extended_cap: float | None = None
 
     @property
@@ -519,13 +521,14 @@ class Attempt:
 
 @dataclass(frozen=True)
 class Progress:
-    """Verified groups, attempt count, last cumulative boundary, pending attempt and deferred work."""
+    """Verified groups, attempt count, last cumulative boundary, pending attempt, deferred work and final tests."""
 
     completed: frozenset[tuple[Case, ...]]
     count: int
     last: Boundary
     pending: Attempt | None
     deferred: tuple[Case, ...] = ()
+    final: Literal["passed", "deferred", "not run"] = "not run"
 
 
 def _advance(previous: Boundary, current: Boundary, plan: Comparison, *, diagnostic: bool = False) -> None:
@@ -671,6 +674,7 @@ def begin(
         elapsed=current.elapsed,
         built=built,
         completed=state.completed,
+        final=bool(plan.final),
     )
     if cases[0] in budget.uncovered:
         raise Deferred(budget, current)

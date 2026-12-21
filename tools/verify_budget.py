@@ -93,12 +93,14 @@ class Leg:
 @dataclass(frozen=True)
 class History:
     """Local estimates for one profile. Builds cost once per arm. Leg keys include exact workload order;
-    standalone timings cannot predict the effects of running two excerpts together.
+    standalone timings cannot predict the effects of running two excerpts together. Final is the cost of
+    the tests required after all blocks.
     """
 
     profile: Profile
     builds: dict[Arm, Seconds]
     legs: dict[tuple[Setup, tuple[str, ...], Arm], Leg]
+    final: Seconds = None
 
 
 @dataclass(frozen=True)
@@ -117,14 +119,25 @@ class Block:
 
 
 @dataclass(frozen=True)
+class Final:
+    """Required tests after all blocks: estimate, cumulative selected time and the reason if they do not fit."""
+
+    seconds: Seconds
+    cumulative: Seconds
+    deferred: str | None
+
+
+@dataclass(frozen=True)
 class Budget:
     """All blocks, mandatory target excess (zero if within target), and additional seconds needed
-    to cover all deferred work, counting missing builds once. Unknown totals are None.
+    to cover all deferred work, counting missing builds once. Unknown totals are None. Final is None
+    when no final tests are outstanding.
     """
 
     blocks: tuple[Block, ...]
     overrun: Seconds
     remaining: Seconds
+    final: Final | None = None
 
     @property
     def uncovered(self) -> tuple[Case, ...]:
@@ -134,9 +147,9 @@ class Budget:
 
 @dataclass(frozen=True)
 class Deferral:
-    """One uncovered block, its budget reason and estimated duration in seconds."""
+    """One uncovered block (None for the final tests), its budget reason and estimated duration in seconds."""
 
-    block: int
+    block: int | None
     reason: str
     estimate_s: Seconds
 
@@ -221,12 +234,14 @@ def plan(
     elapsed: float = 0,
     built: frozenset[Arm] = frozenset(),
     completed: frozenset[tuple[Case, ...]] = frozenset(),
+    final: bool = False,
 ) -> Budget:
     """Plan outstanding cases against a soft target and optional hard cap, both in total seconds.
     On resume pass the original cases, actual elapsed lock time, verified builds and whole recovered
     groups. Removing cases before grouping could join two formerly separate blocks. Missing or mismatched
     history gives unknown costs. Keep mandatory blocks past the target; stop at the first mandatory
     block that cannot fit the cap. Optional work must fit alongside all mandatory work.
+    Set final while the tests after the blocks are outstanding. They are the last mandatory work.
     Raises ValueError for invalid cases or negative or nonfinite durations.
     """
     _sum(target, elapsed)
@@ -248,6 +263,9 @@ def plan(
         if estimate.cases[0].mandatory:
             required.update(estimate.arms)
             reserved = _sum(reserved, estimate.seconds)
+    last = matched.final if matched else None
+    if final:
+        reserved = _sum(reserved, last)
 
     mandatory = _sum(reserved, setup_cost(required))
     overrun = None if mandatory is None else max(0.0, mandatory - target)
@@ -285,4 +303,15 @@ def plan(
             selected.update(needed)
             cumulative = finish
         blocks.append(Block(estimate.cases, estimate.legs, charges, seconds, cumulative, reason))
-    return Budget(tuple(blocks), overrun, _sum(remaining, setup_cost(pending - selected)))
+    tests = None
+    if final:
+        finish = _sum(cumulative, last)
+        reason = None
+        if stopped:
+            reason = "not reached after mandatory block"
+        elif cap is not None and (finish is None or finish > cap):
+            reason = "unknown cost under hard cap" if finish is None else "hard cap"
+        if reason:
+            remaining = _sum(remaining, last)
+        tests = Final(last, cumulative if reason else finish, reason)
+    return Budget(tuple(blocks), overrun, _sum(remaining, setup_cost(pending - selected)), tests)

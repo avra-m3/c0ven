@@ -6,6 +6,7 @@ The plan records intent. Only a separate, guarded admission can freeze a resume 
 """
 
 import argparse
+import copy
 import fcntl
 import json
 import math
@@ -17,7 +18,7 @@ import sys
 import time
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from importlib.machinery import PathFinder
 from pathlib import Path
 from subprocess import PIPE, Popen
@@ -42,6 +43,7 @@ _SOURCES = {
     "tools.fixtures": "tools/fixtures.py",
     "tools.verify_budget": "tools/verify_budget.py",
     "tools.verify_files": "tools/verify_files.py",
+    "tools.verify_final": "tools/verify_final.py",
     "tools.verify_hardware": "tools/verify_hardware.py",
     "tools.verify_history": "tools/verify_history.py",
     "tools.verify_probe": "tools/verify_probe.py",
@@ -100,7 +102,16 @@ if not __package__:
 # Local imports must follow the standalone runner checks.
 # ruff: noqa: E402
 from engine.gguf_files import shard_paths
-from tools import check, verify_budget, verify_hardware, verify_history, verify_probe, verify_report, verify_resume
+from tools import (
+    check,
+    verify_budget,
+    verify_final,
+    verify_hardware,
+    verify_history,
+    verify_probe,
+    verify_report,
+    verify_resume,
+)
 from tools.check_devices import Device, device_evidence
 from tools.verify_budget import Budget, Case, Setup
 from tools.verify_files import create, digest, encode, files, files_digest, parse, publish, raw, require
@@ -440,6 +451,7 @@ class Plan:
             profiles=profiles,
             seed=seed,
             seed_files=tuple(sorted(seed_files.items())),
+            final=_final_steps(inputs),
         )
         return comparison, manifest
 
@@ -491,6 +503,13 @@ _OBJECTIVES = {
 }
 
 
+def _final_steps(inputs: check.Rec) -> tuple[str, ...]:
+    """Tests to run after the blocks, in order: paired KL if rounding moves, then the CTest edges."""
+    if not inputs.get("rounding"):
+        return ("edges",)
+    return ("kl", "kl-prompt-512", "edges") if inputs.get("claim") == "prompt" else ("kl", "edges")
+
+
 def _calibration(
     inputs: check.Rec, selection: Selection, cases: tuple[Case, ...], contracts: tuple[Served, ...]
 ) -> verify_history.Calibration | None:
@@ -517,6 +536,8 @@ def _calibration(
         or dict(old.seed_files) != _cache(inputs)[1]
     ):
         return None
+    if old.final != _final_steps(inputs):
+        source = replace(source, history=replace(source.history, final=None))
     return source.matching(cases, contracts)
 
 
@@ -602,6 +623,7 @@ def _assemble(inputs: check.Rec) -> Plan:
         cap=cap,
         elapsed=calibration.setup if calibration else 0,
         built=built,
+        final=True,
     )
     if cap is not None and budget.blocks[0].deferred:
         if budget.blocks[0].seconds is None:
@@ -708,6 +730,8 @@ class Reservation:
     transport and build recipe. Supply the compiled policy, preflighted runner and required GPU test result.
     Sample cumulative reservation seconds and swap pages, including prior end checks, against the GiB floor
     and page limit. History is local. Reconcile only a known pending attempt from trusted guard records.
+    Finish runs the final tests with logs in the given new directory. A failure raises ValueError or check.Stop.
+    Without it they stay "not run".
     """
 
     eligibility: verify_hardware.Eligibility | None
@@ -725,7 +749,7 @@ class Reservation:
     boundary: Callable[[], Boundary]
     history: verify_budget.History | None = None
     reconcile: Callable[[Attempt], tuple[Literal["interrupted", "baseline", "candidate", "guard"], str]] | None = None
-    finish: Callable[[Plan], None] | None = None
+    finish: Callable[[Plan, Path], None] | None = None
 
 
 def _admitted(root: Path, offline: Plan, run_id: str, held: Reservation) -> tuple[Comparison, Boundary]:
@@ -803,13 +827,83 @@ def _check_increase(rows: list[verify_budget.Decision], requested: float) -> Non
     require(limit is not None and math.isfinite(requested) and requested > limit, "resume needs a larger time cap")
 
 
+def _defer(root: Path, plan: Comparison, state: Progress, current: Boundary, budget: verify_budget.Budget) -> Progress:
+    """Record the work that does not fit now and return it with the progress so far."""
+    ordered = verify_budget.groups(plan.cases)
+    deferred = [
+        verify_budget.Deferral(ordered.index(item.cases) + 1, item.deferred, item.seconds)
+        for item in budget.blocks
+        if item.deferred
+    ]
+    final = budget.final
+    if final and final.deferred:
+        deferred.append(verify_budget.Deferral(None, final.deferred, final.seconds))
+    cap, used = plan.time_limit, current.elapsed
+    verify_budget.record(
+        root,
+        verify_budget.Decision(state.count, cap, used, None if cap is None else max(0.0, cap - used), tuple(deferred)),
+    )
+    return Progress(
+        state.completed,
+        state.count,
+        current,
+        None,
+        budget.uncovered,
+        "deferred" if final and final.deferred else "not run",
+    )
+
+
+def _final_tests(
+    root: Path, offline: Plan, plan: Comparison, held: Reservation, state: Progress, *, sample: Callable[[], Boundary]
+) -> Progress:
+    """Run the outstanding final tests if they fit the cap. Record every attempt and outcome."""
+    attempts = verify_final.read(root, plan.plan_id)
+    if attempts and attempts[-1].status == "passed":
+        return replace(state, final="passed")
+    if held.finish is None:
+        return state
+    start = sample()
+    start.check(plan)
+    budget = verify_budget.plan(
+        plan.cases,
+        plan.profile,
+        held.history,
+        target=plan.target,
+        cap=plan.time_limit,
+        elapsed=start.elapsed,
+        built=frozenset(("A", "B")),
+        completed=state.completed,
+        final=True,
+    )
+    if budget.final and budget.final.deferred:
+        return _defer(root, plan, state, start, budget)
+    directory = verify_final.begin(root, plan.plan_id, start.elapsed)
+    try:
+        held.finish(offline, directory)
+    except (ValueError, check.Stop) as exc:
+        verify_final.finish(directory, plan.plan_id, "failed", str(exc), None)
+        raise
+    end = sample()
+    try:
+        end.check(plan)
+    except verify_resume.GuardStop as exc:
+        verify_final.finish(directory, plan.plan_id, "stopped", str(exc), end.elapsed)
+        if not end.eligible or end.pages > plan.swap_limit:
+            raise
+        # Only time ran out. The tests did not fit after all, so a larger explicit cap may repeat them.
+        late = verify_budget.Final(end.elapsed - start.elapsed, start.elapsed, "hard cap")
+        return _defer(root, plan, state, end, replace(budget, final=late))
+    verify_final.finish(directory, plan.plan_id, "passed", "", end.elapsed)
+    return replace(state, last=end, final="passed")
+
+
 def execute_plan(
     root: Path,
     expected_id: str,
     run_id: str,
     reserve: Callable[[Plan], AbstractContextManager[Reservation]],
 ) -> Progress:
-    """Load private offline.json by independent digest and run or recover every planned ABBA block.
+    """Load private offline.json by independent digest. Run or recover every planned ABBA block, then the final tests.
 
     Reuse the unique run ID on restart. Each reserve call must acquire exclusive access, recheck inputs
     and builds, admit the plan, isolate leg seeds and enforce continuous guards through cleanup.
@@ -832,37 +926,26 @@ def execute_plan(
             )
             verify_resume.finish(root, plan, pending, initial, kind, reason=reason)
             state = verify_resume.progress(root, plan)
-        if state.completed and len(state.completed) == len(verify_budget.groups(plan.cases)):
-            if held.finish is not None:
-                held.finish(offline)
-            return state
 
         def sample() -> Boundary:
             current = held.boundary()
             require(current.elapsed >= initial.elapsed and current.pages >= initial.pages, "guard totals reset")
             return current
 
-        ordered = verify_budget.groups(plan.cases)
-        for block, cases in enumerate(ordered, 1):
+        optional: tuple[Case, ...] = ()
+        for block, cases in enumerate(verify_budget.groups(plan.cases), 1):
             if cases in state.completed:
                 continue
             try:
                 state = verify_resume.run_block(root, plan, block, held.runner, sample, history=held.history)
             except verify_resume.Deferred as stop:
-                used = stop.current.elapsed
-                cap = plan.time_limit
-                deferred = tuple(
-                    verify_budget.Deferral(ordered.index(item.cases) + 1, item.deferred, item.seconds)
-                    for item in stop.budget.blocks
-                    if item.deferred
-                )
-                verify_budget.record(
-                    root, verify_budget.Decision(state.count, cap, used, None if cap is None else cap - used, deferred)
-                )
-                return Progress(state.completed, state.count, stop.current, None, stop.budget.uncovered)
-        if held.finish is not None:
-            held.finish(offline)
-        return state
+                state = _defer(root, plan, state, stop.current, stop.budget)
+                if any(case.mandatory for case in state.deferred) or state.final == "deferred":
+                    return state
+                # Leaving out optional work does not excuse the rest.
+                optional = state.deferred
+        state = _final_tests(root, offline, plan, held, state, sample=sample)
+        return replace(state, deferred=state.deferred or optional)
     raise ValueError("reservation suppressed execution failure")
 
 
@@ -1116,23 +1199,18 @@ def _locked(path: Path) -> Generator[int]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def run_required_edges(root: Path, runner: check.Check, plan: Plan) -> None:
-    """Run the paired numerical and CTest edges required by the plan once, after all blocks complete."""
-    marker = root / "edges.json"
-    if marker.exists(follow_symlinks=False):
-        require(parse(raw(marker)).get("plan_id") == plan.plan_id, "edges belong to another plan")
-        return
-    inputs = plan.inputs
+def run_final_tests(out: Path, runner: check.Check, plan: Plan) -> None:
+    """Run the paired numerical and CTest edges required by the plan with logs in `out`. Failure raises ValueError."""
+    runner = copy.copy(runner)
+    runner.out = out
     try:
-        if inputs.get("rounding"):
-            runner.kl_ab()
-            if inputs.get("claim") == "prompt":
-                runner.kl_ab(prompt=512)
-        tests = check.QWEN4_EDGE_TESTS if runner.qwen4 else check.EDGE_TESTS
-        runner.ctest("edges", ["-R", tests])
+        for step in _final_steps(plan.inputs):
+            if step == "edges":
+                runner.ctest(step, ["-R", check.QWEN4_EDGE_TESTS if runner.qwen4 else check.EDGE_TESTS])
+            else:
+                runner.kl_ab(prompt=512 if step == "kl-prompt-512" else 0)
     except check.Stop as exc:
-        raise ValueError(f"required edges failed: {exc}") from exc
-    publish(marker, encode({"plan_id": plan.plan_id, "rounding": bool(inputs.get("rounding"))}))
+        raise ValueError(f"required final tests failed: {exc}") from exc
 
 
 @contextmanager
@@ -1218,7 +1296,7 @@ def _standalone_reservation(
                 boundary=sample,
                 history=calibration.history if calibration else None,
                 reconcile=reconcile,
-                finish=lambda plan: run_required_edges(root, runner, plan),
+                finish=lambda plan, out: run_final_tests(out, runner, plan),
             )
         finally:
             if previous_mask is None:
@@ -1329,6 +1407,8 @@ def main(argv: list[str] | None = None) -> None:
                 resume_cap=getattr(options, "cap", None),
             )
             required = [case.workload for case in state.deferred if case.mandatory]
+            if state.final == "deferred":
+                required.append("final tests")
             if required:
                 parser.exit(3, f"Required work deferred by the time cap: {', '.join(required)}. See summary.md.\n")
         except RecursionError:
@@ -1385,11 +1465,22 @@ def main(argv: list[str] | None = None) -> None:
         for case in block.cases:
             kind = "mandatory" if case.mandatory else "optional"
             print(f"  {case.workload}: {kind}, {case.reason}")
+    final = plan.budget.final
+    if final:
+        estimate = "unknown" if final.seconds is None else f"{final.seconds:g} s"
+        cumulative = "unknown" if final.cumulative is None else f"{final.cumulative:g} s"
+        print(
+            f"Final tests ({', '.join(_final_steps(inputs))}): estimate {estimate}; cumulative {cumulative}; "
+            f"{final.deferred or 'planned'}"
+        )
     overrun = "unknown" if plan.budget.overrun is None else f"{plan.budget.overrun:g} s"
     remaining = "unknown" if plan.budget.remaining is None else f"{plan.budget.remaining:g} s"
     print(f"Mandatory overrun: {overrun}; uncovered work: {remaining}")
-    if plan.budget.uncovered:
-        print("Uncovered: " + ", ".join(case.workload for case in plan.budget.uncovered))
+    uncovered = [case.workload for case in plan.budget.uncovered]
+    if final and final.deferred:
+        uncovered.append("final tests")
+    if uncovered:
+        print("Uncovered: " + ", ".join(uncovered))
 
 
 if __name__ == "__main__":

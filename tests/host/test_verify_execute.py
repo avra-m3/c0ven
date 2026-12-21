@@ -743,7 +743,7 @@ def _kill_runner(root: Path, offline_id: str, duration: int, *, resume_until: st
     origin = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - duration * 10**9
 
     def kill(leg: int, _request: int) -> float:
-        if leg == 2:
+        if leg == 2 and not resume_until:
             os.killpg(os.getpid(), signal.SIGKILL)
         return 0
 
@@ -753,6 +753,10 @@ def _kill_runner(root: Path, offline_id: str, duration: int, *, resume_until: st
     def gpu():
         if resume_until == "GPU tests":
             check.time.sleep(duration)
+            os.killpg(os.getpid(), signal.SIGKILL)
+
+    def final(*_: object):
+        if resume_until == "final tests":
             os.killpg(os.getpid(), signal.SIGKILL)
 
     with (
@@ -765,7 +769,7 @@ def _kill_runner(root: Path, offline_id: str, duration: int, *, resume_until: st
         patch.object(os, "link", side_effect=publish),
         patch.object(check.Check, "preflight"),
         patch.object(check.Check, "step2", side_effect=gpu),
-        patch.object(check.Check, "ctest"),
+        patch.object(check.Check, "ctest", side_effect=final),
         patch.object(setup, "table_of", return_value=TABLE),
         patch.object(setup, "draft_dir", return_value=None),
     ):
@@ -881,12 +885,12 @@ def test_runtime_deferral_and_larger_resume_cap(
     assert block["estimate_s"] == plan.budget.blocks[1].seconds
     assert 70 < block["used_s"] < 71
     assert block["remaining_s"] == 100 - block["used_s"]
-    assert report["coverage"]["uncovered"] == ["long"]
+    assert report["coverage"]["uncovered"] == ["long", "final tests"]
     assert "deferred by the time cap" in summary
     assert "40.00 s estimated" in summary
     assert "70.00 s used" in summary
     assert "30.00 s remaining" in summary
-    assert "Uncovered (1): long" in summary
+    assert "Uncovered (2): long, final tests" in summary
     frozen = {
         name: raw(root / name) for name in ("offline.json", "plan.json", "policy.json", "block-1-attempt-1/sealed")
     }
@@ -980,7 +984,7 @@ def test_raise_after_costly_resume(
     assert parse(raw(root / "report.json"))["plan"]["cap"] == 250
 
 
-@pytest.mark.parametrize("record", ["reservation-2", "block-2-attempt-2"])
+@pytest.mark.parametrize("record", ["reservation-2", "block-2-attempt-2", "final-1", "final tests"])
 def test_kill_before_start_record_is_recoverable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, record: str
 ):
@@ -999,7 +1003,7 @@ def test_kill_before_start_record_is_recoverable(
     assert deferred.value.code == 3
     spent = parse(raw(root / "reservation-1/end.json"))["elapsed"]
     child = multiprocessing.get_context("spawn").Process(
-        target=_kill_runner, args=(root, offline_id, 0), kwargs={"resume_until": record}
+        target=_kill_runner, args=(root, offline_id, 60), kwargs={"resume_until": record}
     )
     child.start()
     child.join(timeout=30)
@@ -1008,14 +1012,23 @@ def test_kill_before_start_record_is_recoverable(
         child.join()
         pytest.fail(f"resume did not reach {record}")
     assert child.exitcode == -signal.SIGKILL
-    assert list(root.glob(f".{record}-*"))
-    assert not (root / record).exists()
-    monkeypatch.setattr(verify, "_swap_pages", lambda: 100)
+    if record == "final tests":
+        assert (root / "final-1/start.json").exists()
+        assert "attempt 1" not in verify_report.build(root)[1]
+        assert "Final tests: not run (stopped before saving an outcome)" in verify_report.build(root)[1]
+    else:
+        assert list(root.glob(f".{record}-*"))
+        assert not (root / record).exists()
+    monkeypatch.setattr(verify, "_swap_pages", lambda: 112)
     gpu.side_effect = None
     state = cli("resume", str(root), "--reconcile", "confirmed kill")
     assert len(state.completed) == 2
     assert state.last.elapsed > spent + 40
-    assert verify_report.build(root)[0]["plan"]["cap"] == 200
+    report = verify_report.build(root)[0]
+    assert report["plan"]["cap"] == 200
+    assert report["coverage"]["uncovered"] == []
+    attempts = [row["status"] for row in report["coverage"]["final_tests"]["attempts"]]
+    assert attempts == (["interrupted", "passed"] if record == "final tests" else ["passed"])
 
 
 def test_resume_repeats_gpu_tests_with_their_own_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
@@ -1169,36 +1182,204 @@ def test_standalone_run_resolves_paths_and_reports(tmp_path: Path, monkeypatch: 
     assert calls[-1] == (root, "third")
 
 
-def test_required_edges_run_once_and_include_paired_kl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    plan, root, _ = _plan(tmp_path, monkeypatch, "--claim", "prompt", "--rounding")
-    runner = MagicMock()
-    runner.qwen4 = False
-    verify.run_required_edges(root, runner, plan)
-    assert runner.kl_ab.call_count == 2
-    assert runner.kl_ab.call_args_list[0].args == ()
-    assert runner.kl_ab.call_args_list[1].kwargs == {"prompt": 512}
-    runner.ctest.assert_called_once_with("edges", ["-R", check.EDGE_TESTS])
-    assert parse((root / "edges.json").read_bytes())["plan_id"] == plan.plan_id
-    runner.kl_ab.reset_mock()
-    runner.ctest.reset_mock()
-    verify.run_required_edges(root, runner, plan)
-    runner.kl_ab.assert_not_called()
-    runner.ctest.assert_not_called()
-    marker = parse((root / "edges.json").read_bytes())
-    marker["plan_id"] = "0" * 64
-    (root / "edges.json").write_bytes(encode(marker))
-    with pytest.raises(ValueError, match="another plan"):
-        verify.run_required_edges(root, runner, plan)
+@pytest.mark.parametrize(
+    ("extra", "steps"),
+    [
+        ((), ["edges"]),
+        (("--rounding",), ["kl", "edges"]),
+        (("--rounding", "--claim", "prompt"), ["kl", "kl-prompt-512", "edges"]),
+    ],
+)
+def test_final_tests_include_paired_kl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, extra: tuple[str, ...], steps: list[str]
+):
+    args, probe, _, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args[:2], *extra)
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    ran: list[str] = []
+
+    def kl(runner: check.Check, prompt: int = 0):
+        assert runner.out == root / "final-1"
+        ran.append(f"kl-prompt-{prompt}" if prompt else "kl")
+
+    monkeypatch.setattr(check.Check, "kl_ab", kl)
+    _ctest(monkeypatch, lambda suite: suite != "edges" or not ran.append(suite))
+    assert _execute(root, offline_id, plan, history=None, standalone=True).final == "passed"
+    assert ran == steps
+    assert _execute(root, offline_id, plan, history=None, standalone=True).final == "passed"
+    assert ran == steps
 
 
-def test_required_edges_failure_does_not_publish_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    plan, root, _ = _plan(tmp_path, monkeypatch)
-    runner = MagicMock()
-    runner.qwen4 = False
-    runner.ctest.side_effect = check.Stop("encoder failed")
-    with pytest.raises(ValueError, match="required edges failed: encoder failed"):
-        verify.run_required_edges(root, runner, plan)
-    assert not (root / "edges.json").exists()
+def test_final_test_failure_stays_in_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, capsys: pytest.CaptureFixture[str]
+):
+    args, probe, _, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args)
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    good = False
+    _ctest(monkeypatch, lambda suite: suite != "edges" or good)
+
+    def cli(*args: str):
+        return _execute(root, offline_id, plan, history=None, standalone=True, cli=list(args))
+
+    with pytest.raises(SystemExit) as failed:
+        cli("run", "--plan", str(root))
+    assert failed.value.code == 2
+    assert "required final tests failed" in capsys.readouterr().err
+    report, summary = verify_report.build(root)
+    assert parse(raw(root / "report.json")) == report
+    assert report["coverage"]["blocks"][0]["status"] == "complete"
+    assert report["coverage"]["uncovered"] == ["final tests"]
+    assert report["coverage"]["final_tests"]["status"] == "failed"
+    assert "Uncovered (1): final tests" in summary
+    assert "Final tests: failed (required final tests failed: failed: api_test, vision_test, encoder_test" in summary
+    assert str(root) not in summary + str(report)
+    first = {path.name: path.read_bytes() for path in (root / "final-1").iterdir()}
+    assert {"outcome.json", "ctest-edges.xml", "results.jsonl"} <= first.keys()
+    good = True
+    cli("resume", str(root))
+    report, summary = verify_report.build(root)
+    assert report["coverage"]["uncovered"] == []
+    assert [row["status"] for row in report["coverage"]["final_tests"]["attempts"]] == ["failed", "passed"]
+    assert "Final tests: passed." in summary
+    assert "Earlier final tests, attempt 1: failed (required final tests failed" in summary
+    assert {path.name: path.read_bytes() for path in (root / "final-1").iterdir()} == first
+    outcome = root / "final-1/outcome.json"
+    outcome.write_bytes(encode(parse(raw(outcome)) | {"status": "passed"}))
+    with pytest.raises(ValueError, match="changed final test record"):
+        verify_report.build(root)
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_final_tests_respect_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, capsys: pytest.CaptureFixture[str], *, late: bool
+):
+    args, probe, _, eligible = calibrated
+    monkeypatch.chdir(tmp_path / "candidate")
+    seconds = 10 if late else 30
+
+    def tests(suite: str) -> bool:
+        if suite == "edges":
+            check.time.sleep(seconds)
+        return True
+
+    _ctest(monkeypatch, tests)
+    monkeypatch.chdir(Path(__file__).parents[2])
+    first, history, first_id = _plan(tmp_path, monkeypatch, *args[:2], directory="history")
+    probe.return_value = replace(eligible, plan_id=first.plan_id)
+    monkeypatch.chdir(first.inputs["b"])
+    assert _execute(history, first_id, first, history=None, standalone=True).final == "passed"
+    monkeypatch.chdir(Path(__file__).parents[2])
+    capsys.readouterr()
+    plan, root, offline_id = _plan(
+        tmp_path, monkeypatch, *args[:2], "--history", str(history), "--cap", "60", "--target", "60"
+    )
+    printed = capsys.readouterr().out
+    final = plan.budget.final
+    assert final is not None
+    assert final.seconds == pytest.approx(seconds, abs=0.01)
+    assert plan.budget.overrun == pytest.approx(0 if late else 10, abs=0.01)
+    assert final.deferred == (None if late else "hard cap")
+    assert ("Uncovered: final tests" in printed) == (not late)
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    seconds = 50 if late else 30
+    launches: list[dict[str, Any]] = []
+
+    def cli(*args: str):
+        return _execute(root, offline_id, plan, history=None, standalone=True, launches=launches, cli=list(args))
+
+    with pytest.raises(SystemExit) as deferred:
+        cli("run", "--plan", str(root))
+    assert deferred.value.code == 3
+    assert "deferred by the time cap: final tests" in capsys.readouterr().err
+    assert (root / "final-1").exists() == late
+    report, summary = verify_report.build(root)
+    row = report["coverage"]["final_tests"]
+    assert report["coverage"]["uncovered"] == ["final tests"]
+    assert (row["status"], row["reason"]) == ("not run", "deferred by the time cap")
+    assert row["estimate_s"] == pytest.approx(seconds, abs=0.01)
+    assert f"Final tests: not run (deferred by the time cap: {seconds}.00 s estimated" in summary
+    assert [entry["status"] for entry in row["attempts"]] == (["stopped"] if late else [])
+    with pytest.raises(SystemExit) as again:
+        cli("resume", str(root))
+    assert again.value.code == (2 if late else 3)
+    cli("resume", str(root), "--cap", "200")
+    assert len(launches) == 4
+    report, summary = verify_report.build(root)
+    assert report["coverage"]["uncovered"] == []
+    assert report["coverage"]["final_tests"]["status"] == "passed"
+    assert ("Earlier final tests, attempt 1: stopped (time cap exceeded" in summary) == late
+
+
+@pytest.mark.parametrize("cause", ["history failed", "different tests"])
+def test_unknown_final_test_cost_defers_under_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, capsys: pytest.CaptureFixture[str], cause: str
+):
+    args, probe, _, eligible = calibrated
+    monkeypatch.setattr(check.Check, "kl_ab", MagicMock())
+    options = args
+    if cause == "history failed":
+        _ctest(monkeypatch, lambda suite: suite != "edges")
+        first, history, first_id = _plan(tmp_path, monkeypatch, *args[:2], directory="history")
+        probe.return_value = replace(eligible, plan_id=first.plan_id)
+        with monkeypatch.context() as work:
+            work.chdir(first.inputs["b"])
+            with pytest.raises(ValueError, match="final tests failed"):
+                _execute(history, first_id, first, history=None, standalone=True)
+        options = (*args[:2], "--history", str(history))
+    else:
+        options = (*args, "--rounding")
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *options, "--cap", "500")
+    assert plan.budget.blocks[0].deferred is None
+    assert plan.budget.final == verify_budget.Final(
+        None, plan.budget.blocks[0].cumulative, "unknown cost under hard cap"
+    )
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    with pytest.raises(SystemExit) as deferred:
+        _execute(root, offline_id, plan, history=None, standalone=True, cli=["run", "--plan", str(root)])
+    assert deferred.value.code == 3
+    assert "final tests" in capsys.readouterr().err
+    assert "Final tests: not run (deferred by the time cap: no estimate available" in raw(root / "summary.md").decode()
+    assert not (root / "final-1").exists()
+
+
+def test_swap_limit_during_final_tests_stops_the_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, probe, _, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args)
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    pages = [0]
+    _ctest(monkeypatch, lambda suite: suite != "edges" or not pages.append(11))
+    monkeypatch.setattr(verify, "_swap_pages", lambda: pages[-1])
+    for _ in range(2):
+        with pytest.raises(ValueError, match="cumulative swap limit exceeded"):
+            _execute(root, offline_id, plan, history=None, standalone=True)
+    report = verify_report.build(root)[0]
+    assert report["coverage"]["final_tests"]["status"] == "not run"
+    assert report["coverage"]["final_tests"]["attempts"][0]["status"] == "stopped"
+    assert report["coverage"]["uncovered"] == ["final tests"]
+
+
+def test_deferred_optional_work_does_not_skip_required_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any
+):
+    args, probe, _, eligible = calibrated
+    skipped: dict[str, str] = {}
+    selected = ((*check.QUICK, "long"), ("long",), skipped)
+    with patch.object(verify, "_select_cases", return_value=selected):
+        plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--claim", "prompt", "--target", "60")
+    assert [block.deferred for block in plan.budget.blocks] == ["exceeds budget with mandatory work", None]
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    state = _execute(root, offline_id, plan, history=None, standalone=True)
+    assert len(state.completed) == 1
+    assert state.final == "passed"
+    assert [case.workload for case in state.deferred] == list(check.QUICK)
+    assert verify_report.build(root)[0]["coverage"]["uncovered"] == list(check.QUICK)
 
 
 def test_host_guard_floor_and_swap(monkeypatch: pytest.MonkeyPatch):

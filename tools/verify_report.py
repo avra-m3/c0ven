@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from tools import verify_budget
+from tools import verify_budget, verify_final
 from tools.verify_files import digest, encode, parse, raw, require
 
 Rec = dict[str, Any]
@@ -215,6 +215,36 @@ def _deferred(item: verify_budget.Deferral, decision: verify_budget.Decision) ->
     )
 
 
+def _final_tests(root: Path, latest: verify_budget.Decision | None) -> Rec:
+    """The latest outcome of the required final tests and every attempt, however later ones ended."""
+    path = root / "plan.json"
+    attempts = verify_final.read(root, digest(raw(path))) if path.exists(follow_symlinks=False) else []
+    row: Rec = dict(status="not run", reason="")
+    if attempts:
+        last = attempts[-1]
+        row.update(
+            status=last.status if last.status in ("passed", "failed") else "not run", reason=_reason(last.reason)
+        )
+    item = next((entry for entry in latest.deferred if entry.block is None), None) if latest else None
+    if latest and item and (not attempts or latest.used_s >= attempts[-1].start_s):
+        deferral = _deferred(item, latest)
+        del deferral["status"]
+        if row["status"] == "failed":
+            deferral["reason"] = f"{row['reason']}; retry {deferral['reason']}"
+        row.update(deferral)
+    row["attempts"] = [
+        dict(attempt=entry.number, status=entry.status, reason=_reason(entry.reason), seconds=entry.seconds)
+        for entry in attempts
+    ]
+    return row
+
+
+def _budget(row: Rec) -> str:
+    estimate = "estimate unknown" if row["estimate_s"] is None else f"{row['estimate_s']:.2f} s estimated"
+    text = f"{row['reason']}: {estimate}, {row['used_s']:.2f} s used"
+    return text if row["remaining_s"] is None else f"{text}, {row['remaining_s']:.2f} s remaining"
+
+
 def build(root: Path) -> tuple[Rec, str]:
     """Read a run directory and return its portable report object and Markdown summary."""
     require(root.is_dir() and not root.is_symlink(), "expected a run directory")
@@ -281,6 +311,9 @@ def build(root: Path) -> tuple[Rec, str]:
             for scenario, values in scenarios.items():
                 metrics.setdefault(arm, {}).setdefault(scenario, values)
     uncovered = [case for block in blocks if block["status"] != "complete" for case in block["cases"]]
+    final = _final_tests(root, latest)
+    if final["status"] != "passed":
+        uncovered.append("final tests")
     report: Rec = {
         "version": 1,
         "plan": {
@@ -298,9 +331,10 @@ def build(root: Path) -> tuple[Rec, str]:
             "cases": inputs["cases"],
             "skipped": {case: _reason(reason) for case, reason in inputs.get("skips", {}).items()},
         },
-        "coverage": {"blocks": blocks, "attempts": attempts, "uncovered": uncovered},
+        "coverage": {"blocks": blocks, "attempts": attempts, "final_tests": final, "uncovered": uncovered},
         "metrics": metrics,
     }
+    detail = _budget(final) if "used_s" in final else final["reason"]
     lines = [
         f"# Verification of `{inputs['head'][:12]}` against `{inputs['base'][:12]}`",
         "",
@@ -309,6 +343,11 @@ def build(root: Path) -> tuple[Rec, str]:
         f"Devices requested: {report['plan']['devices']}.",
         f"Target: {inputs['target']:g} s. Cap: {cap if cap is not None else 'none'} s.",
         f"Uncovered ({len(uncovered)}): {', '.join(uncovered) or 'none'}",
+        f"Final tests: {final['status']}{f' ({detail})' if detail else ''}.",
+        *(
+            f"Earlier final tests, attempt {row['attempt']}: {row['status']} ({row['reason']})."
+            for row in final["attempts"][:-1]
+        ),
         "",
     ]
     if control:
@@ -332,10 +371,7 @@ def build(root: Path) -> tuple[Rec, str]:
         failures = "; ".join(detail["candidate_failures"]) if detail and detail["candidate_failures"] else "-"
         status = str(row["status"])
         if status == "deferred":
-            estimate = "estimate unknown" if row["estimate_s"] is None else f"{row['estimate_s']:.2f} s estimated"
-            status = f"{row['reason']}: {estimate}, {row['used_s']:.2f} s used"
-            if row["remaining_s"] is not None:
-                status += f", {row['remaining_s']:.2f} s remaining"
+            status = _budget(row)
         elif detail and detail["status"] != "complete" and detail["reason"]:
             status += f" ({detail['reason']})"
         lines.append(

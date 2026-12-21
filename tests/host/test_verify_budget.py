@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from tools.verify_budget import Case, History, Leg, Profile, Setup, groups, plan
+from tools.verify_budget import Case, Final, History, Leg, Profile, Setup, groups, plan
 
 PROFILE = Profile("host", ("left", "right"), "driver", "runtime", "mask", "peer", "recipe")
 SERVED = Setup("deployed", "empty", "short")
@@ -159,6 +159,28 @@ def test_missing_build_is_unknown_unless_already_verified():
     resumed = plan((KL,), PROFILE, partial, target=50, cap=50, built=frozenset({"A"}))
     assert not resumed.uncovered
     assert resumed.blocks[0].seconds == 41
+
+
+def test_final_tests_are_the_last_required_work():
+    history = replace(HISTORY, final=20)
+    budget = plan((EDIT, TOOL, KL, EDGE), PROFILE, history, target=122, final=True)
+    assert budget.uncovered == (EDGE,)
+    assert budget.final == Final(20, 122, None)
+    assert budget.overrun == 0
+    assert plan((EDIT, TOOL, KL, EDGE), PROFILE, history, target=131, final=True).final == Final(20, 131, None)
+    exact = plan((EDIT, TOOL), PROFILE, history, target=98, cap=98, final=True)
+    assert exact.final == Final(20, 98, None)
+    late = plan((EDIT, TOOL), PROFILE, history, target=98, cap=97, final=True)
+    assert late.final == Final(20, 78, "hard cap")
+    assert late.remaining == 20
+    assert not late.uncovered
+    stopped = plan((EDIT, TOOL), PROFILE, history, target=98, cap=77, final=True)
+    assert stopped.final == Final(20, 0, "not reached after mandatory block")
+    assert stopped.remaining == 98
+    unknown = plan((EDIT, TOOL), PROFILE, HISTORY, target=98, cap=1000, final=True)
+    assert unknown.final == Final(None, 78, "unknown cost under hard cap")
+    assert unknown.remaining is None
+    assert plan((EDIT, TOOL), PROFILE, HISTORY, target=98, final=True).final == Final(None, None, None)
 
 
 @pytest.mark.parametrize("seconds", [-1.0, float("nan"), float("inf")])

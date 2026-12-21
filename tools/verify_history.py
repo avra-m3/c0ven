@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Any
 
 from tools import verify_budget as budget
+from tools import verify_final
 from tools import verify_resume as resume
 from tools.verify_files import digest, encode, parse, raw, require
 
@@ -34,6 +35,7 @@ def comparison(root: Path) -> resume.Comparison:
     row["cases"] = tuple(budget.Case(**(c | {"setup": budget.Setup(**c["setup"])})) for c in row["cases"])
     row["served"] = tuple(_served(s) if s else None for s in row["served"])
     row["argv"] = tuple(row["argv"])
+    row["final"] = tuple(row["final"])
     row["seed_files"] = tuple(tuple(entry) for entry in row["seed_files"])
     return resume.Comparison(**row).with_budget(root)
 
@@ -69,7 +71,9 @@ class Calibration:
                         legs[key] = leg
         if not legs:
             return None
-        return replace(self, history=budget.History(profile or self.history.profile, self.history.builds, legs))
+        return replace(
+            self, history=budget.History(profile or self.history.profile, self.history.builds, legs, self.history.final)
+        )
 
 
 def _timings(directory: Path, elapsed: float) -> tuple[dict[budget.Arm, budget.Seconds], dict[budget.Arm, budget.Leg]]:
@@ -120,7 +124,8 @@ def read(root: Path) -> Calibration | None:
             return None
         manifest = parse(raw(root / "admission.json"))["manifest"]
         ordered = budget.groups(plan.cases)
-        history = budget.History(plan.profile, {}, {})
+        passed = [row.seconds for row in verify_final.read(root, plan.plan_id) if row.status == "passed"]
+        history = budget.History(plan.profile, {}, {}, passed[-1] if passed else None)
         first = next(root.glob("block-*-attempt-1/start.json"))
         setup = float(parse(raw(first))["start"]["elapsed"])
         for seal in sorted(root.glob("block-*-attempt-*/sealed")):
