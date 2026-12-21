@@ -36,12 +36,8 @@ void Router::finish(ze::List &list, uint32_t layer, Batch batch, const uint16_t 
   const auto p = layer_prefix(layer);
   auto *gamma = hc.trunk().at(p + "routed_expert_norm.weight");
   list.launch(hc.lib.get(hc.card, "router_bf16", "latent_norm"),
-              {sum, gamma, latent, hc.eps, norm}, batch.rows, 1, 1, 64);
+              {sum, gamma, latent, hc.eps, norm}, batch.rows, 1, 1, 256);
   project(list, hc, batch, p + "routed_expert_up_proj.weight", E, latent, norm, nullptr, up);
-}
-
-void Router::project_output(ze::List &list, uint32_t layer, Batch batch, const uint16_t *norm, uint16_t *up) const {
-  project(list, hc, batch, layer_prefix(layer) + "routed_expert_up_proj.weight", E, latent, norm, nullptr, up);
 }
 
 }  // namespace engine::nemochonk

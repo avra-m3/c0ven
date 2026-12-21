@@ -32,7 +32,6 @@ struct Router {
 
   // Apply RMSNorm after the weighted expert sum [rows,latent], then project back to [rows,E].
   void finish(ze::List &list, uint32_t layer, Batch batch, const uint16_t *sum, uint16_t *norm, uint16_t *up) const;
-  void project_output(ze::List &list, uint32_t layer, Batch batch, const uint16_t *norm, uint16_t *up) const;
 };
 
 }  // namespace engine::nemochonk

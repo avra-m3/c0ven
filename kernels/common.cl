@@ -120,7 +120,8 @@ static inline float hc_finish_rms(__local const float *red, uint width, float ep
 }
 
 // Specialized 1-reader fused hc_write + hc_read_norm: subgroup-parallel exp() broadcast, single-barrier RMS.
-REQD_SG __kernel void hc_write_read_norm_1(
+REQD_SG __attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void hc_write_read_norm_1(
     __global ushort *R, uint width, uint streams,
     __global const ushort *writer, __global const ushort *retention, float max_forget, __global const ushort *block,
     __global const ushort *reader1, __global const ushort *gamma1, float eps, __global ushort *norm1) {
@@ -184,7 +185,8 @@ REQD_SG __kernel void hc_write_read_norm_1(
 
 // Bit-exact fused hc_write_bf16 + hc_read_norm_bf16 (+ optional second reader/norm for shortcut-MoE).
 // Subgroup-parallel exp() broadcast and single-barrier dual RMS reduction.
-REQD_SG __kernel void hc_write_read_norm_bf16(
+REQD_SG __attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void hc_write_read_norm_bf16(
     __global ushort *R, uint width, uint streams,
     __global const ushort *writer, __global const ushort *retention, float max_forget, __global const ushort *block,
     __global const ushort *reader1, __global const ushort *gamma1, float eps, __global ushort *norm1,

@@ -1,6 +1,8 @@
 // Nano's static connections. All buffers are BF16 except the uint32 token IDs.
 #pragma once
 
+#include <stdexcept>
+
 #include "models/nemochonk/residency.h"
 #include "ze/library.h"
 
@@ -42,6 +44,9 @@ struct Connections {
                   const std::string &reader1, const std::string &norm1_name, uint16_t *norm1,
                   const std::string &reader2 = {}, const std::string &norm2_name = {},
                   uint16_t *norm2 = nullptr) const {
+    // Each of 256 threads keeps at most four vectors of four values per reader.
+    if (width % 4 || width > 4096 || streams > 4)
+      throw std::invalid_argument("unsupported Nano fused connection shape");
     if (reader2.empty()) {
       list.launch(lib.get(card, "common_r8", "hc_write_read_norm_1"),
                   {residual, width, streams, trunk().at(writer + ".write_logit"),
