@@ -31,7 +31,7 @@ struct FFN {
   void record_partial(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
                       const uint16_t *input, Scratch scratch, float *partial) const;
 
-  // Split intermediate width for prompt (rows > 8): write FP32 local partial and direct peer FP32 Y2.
+  // Write each FP32 partial to both cards before the paired reduction.
   void record_partial_y2(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
                          const uint16_t *input, Scratch scratch, float *partial, float *peer_partial) const;
 

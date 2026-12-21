@@ -1,4 +1,4 @@
-// XMX BF16 GEMM dispatch for Nano prompt projections, keeping 8-row mv_xmx_bf16 for decode.
+// Nano BF16 projections use split-K matvec for up to eight rows at a time.
 #pragma once
 
 #include <cstdint>
@@ -7,12 +7,11 @@
 
 namespace engine::nemochonk {
 
-// For rows > 8 with a device/USM ntok pointer, runs kernels/gemm.cl (yhalf=0 for FP32, yhalf=2 for BF16).
-// For decode (rows <= 8) or without ntok, runs zero-SLM mv_xmx_bf16_k1 (large N) or small-SLM mv_xmx_bf16_ks.
+// Larger prompts use GEMM when the device can read their total row count.
 inline void project_bf16(ze::List &list, ze::Library &lib, uint32_t card, const void *w, uint32_t n, uint32_t k,
                          uint32_t rows, const uint32_t *counts, const uint32_t *ntok, const uint16_t *x,
                          float *y_f32, uint32_t ldy, uint16_t *y_bf16, float * /*mv_scratch*/ = nullptr,
-                         uint32_t mode = 0u, void *y2_peer = nullptr, uint16_t *yb2_peer = nullptr) {
+                         uint32_t mode = 0u, void *y2_peer = nullptr) {
   if (rows <= 8 || !ntok) {
     const uint32_t ksplit = (k % 128u == 0u) ? 8u : 4u;
     auto mv = lib.get(card, "common_r8", "mv_xmx_bf16_ks");
@@ -20,8 +19,7 @@ inline void project_bf16(ze::List &list, ze::Library &lib, uint32_t card, const 
       float *yf = y_f32 ? y_f32 + size_t(r) * ldy : nullptr;
       uint16_t *yb = y_bf16 ? y_bf16 + size_t(r) * ldy : nullptr;
       float *y2 = y2_peer ? static_cast<float *>(y2_peer) + size_t(r) * ldy : nullptr;
-      uint16_t *yb2 = yb2_peer ? yb2_peer + size_t(r) * ldy : nullptr;
-      list.launch(mv, {w, n, k, k, x + size_t(r) * k, counts + r / 8, yf, ldy, mode, 1.f, ksplit, yb, ldy, y2, yb2},
+      list.launch(mv, {w, n, k, k, x + size_t(r) * k, counts + r / 8, yf, ldy, mode, 1.f, ksplit, yb, ldy, y2},
                   (n + 15u) / 16u, 1, 1, 16u * ksplit);
     }
     return;

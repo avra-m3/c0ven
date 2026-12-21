@@ -29,7 +29,7 @@ struct MQA {
     uint16_t *query, *key, *value, *qt, *context;
     float *prompt_context = nullptr;  // [rows,local Q width] for fp32_prompt, rounded only after Wo
     float *out = nullptr;  // [rows,E] FP32 Wo partial on two cards
-    float *peer_out = nullptr;  // optional FP32 direct peer-write target (gemm_bf16 Y2)
+    float *peer_out = nullptr;  // optional peer copy of the FP32 output projection
   };
   struct IndexScratch {
     uint16_t *norm, *query, *key, *weights;  // padded rows of 3072, 512, 128 and 4
