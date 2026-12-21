@@ -221,10 +221,11 @@ class _CheckPieces:
         require(name == self.name, "wrong check operation")
         self.first_run = len(runner.runs)
         self.replaying = False
-        if name.startswith("quick-") or name == "long":
-            moved = check.drift(runner.host, runner.fingerprint())
-            if moved:
-                raise check.Blocked("host changed between comparisons: " + "; ".join(moved))
+        if name == "long" and any("long" in run.scenarios for run in runner.base):
+            current = runner.fingerprint()
+            if moved := check.drift(runner.host, current):
+                check.say(f"main's stored runs not used, the host has moved: {'; '.join(moved)}")
+                runner.host, runner.base = current, []
         result = work()
         if isinstance(result, check.Step):
             self.row["step"] = asdict(result)

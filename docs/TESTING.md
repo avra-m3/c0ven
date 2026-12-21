@@ -633,7 +633,9 @@ Release the devices before calling `next` again. It rebuilds `results.jsonl`, `e
 from the saved checks. Each `reservation-N/suite` holds that operation's evidence. On failure call `next`
 for the failure report. After an interruption, start at `next`; a missing seal requires the same `--reconcile`
 reason on both commands. The check keeps each ABBA round, stored two-run screen and long comparison whole.
-The judge reuses the saved baseline selection and rejects host drift before combining rounds or judging long.
+Each round has both arms. If the host moves before `long` can use a stored result, the judge runs A again
+in the same reservation as B. A blocked check can resume on the same boot once the cause clears. A failed
+comparison or test stands.
 
 ### Inputs and verdicts
 

@@ -599,13 +599,20 @@ def test_check_workers(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert "same-tokens pass" in summary
 
 
-def test_failed_check_stops(job: Path):
+def test_failed_check_stops(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    host = tmp_path / "host"
+    host.write_text("10 0")
+    monkeypatch.setenv("C0VEN_TEST_MOCK_HOST", str(host))
     plan(job, "--check")
     pin = check.sha256(job / "prepared")
+    invoke(*piece(job, pin, "gpu"), expected=2)
+    host.write_text("10 256")
+    args = [*CLI, "next", str(job), "--prepared", str(job / "prepared"), "--prepared-id", pin]
+    assert invoke(*args).strip() == "gpu"
     invoke(*piece(job, pin, "gpu"), expected=2, FAIL_GPU="yes")
-    invoke(*CLI, "next", str(job), "--prepared", str(job / "prepared"), "--prepared-id", pin, expected=2)
+    invoke(*args, expected=2)
     assert "ze_smoke_test" in (job / "summary.md").read_text()
-    assert not (job / "reservation-2").exists()
+    assert not (job / "reservation-3").exists()
 
 
 @pytest.mark.parametrize("available", [1, 64 << 20])

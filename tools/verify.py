@@ -1331,7 +1331,13 @@ def _standalone_guard(
             yield tracker, sample, directory
         except BaseException as exc:
             if piece and not (directory / "piece.json").exists(follow_symlinks=False):
-                status = "interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit, check.PortBusy)) else "failed"
+                interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit, check.PortBusy))
+                if piece.get("check"):
+                    # Admission and blocked checks can be retried. A verdict against either arm stands.
+                    interrupted = isinstance(exc, check.Blocked) or not isinstance(
+                        exc, (check.Stop, verify_hardware.CapacityRegression)
+                    )
+                status = "interrupted" if interrupted else "failed"
                 verify_pieces.record(directory, "", status, f"{type(exc).__name__}: {exc}")
             raise
         finally:
@@ -1926,6 +1932,7 @@ def run_piece(
         metadata: check.Rec = dict(index=journal.count + 1, name=name, preparation=prepared.sha256)
         if offline.inputs.get("check"):
             require(resume_cap is None, "check has no cap")
+            metadata["check"] = True
         elif name.startswith("block:"):
             metadata["attempt"] = f"block-{name.split(':')[1]}-attempt-{len(list(root.glob('block-*'))) + 1}"
         elif name in _final_steps(offline.inputs):
