@@ -18,6 +18,8 @@ class Journal:
     last: Boundary
     count: int
     unresolved: str | None
+    attempts: frozenset[str]
+    gpu: check.Rec | None
 
 
 def _evidence(directory: Path) -> check.Rec:
@@ -80,10 +82,21 @@ def read(root: Path, preparation: str, *, reconcile: str | None = None) -> Journ
     """Check the chain and suite evidence for this preparation. Only a confirmed last interruption may lack a seal.
     Failures, missing evidence and drift raise ValueError. I/O errors propagate.
     """
+    return _read(root, preparation, reconcile=reconcile, reporting=False)
+
+
+def for_report(root: Path, preparation: str) -> Journal:
+    """Read sealed evidence without authorizing execution. Allow a failed or unfinished last worker for diagnosis."""
+    return _read(root, preparation, reconcile=None, reporting=True)
+
+
+def _read(root: Path, preparation: str, *, reconcile: str | None, reporting: bool) -> Journal:
     count = len(list(root.glob("reservation-*")))
     comparison = digest(raw(root / "plan.json")) if (root / "plan.json").exists(follow_symlinks=False) else ""
     done: set[str] = set()
     skipped: set[str] = set()
+    attempts: set[str] = set()
+    gpu_result = None
     last = Boundary(True, 0, 0)
     unresolved = None
     for index in range(1, count + 1):
@@ -100,9 +113,12 @@ def read(root: Path, preparation: str, *, reconcile: str | None = None) -> Journ
         sealed = directory / "piece.seal"
         complete = sealed.exists(follow_symlinks=False)
         if not complete:
-            require(index == count and bool(reconcile and reconcile.strip()), "unresolved piece; confirm interruption")
+            require(
+                index == count and (reporting or bool(reconcile and reconcile.strip())),
+                "unresolved piece; confirm interruption",
+            )
             gpu = directory / "gpu-tests.json"
-            if gpu.exists(follow_symlinks=False):
+            if not reporting and gpu.exists(follow_symlinks=False):
                 require(parse(raw(gpu)).get("status") == "passed", "failed GPU tests")
             unresolved = name
         if not result.exists(follow_symlinks=False):
@@ -110,11 +126,13 @@ def read(root: Path, preparation: str, *, reconcile: str | None = None) -> Journ
             continue
         row = parse(raw(result))
         require(row.pop("sha256", None) == digest(encode(row)) and row["start"] == digest(start), "changed piece")
-        require(row["status"] != "failed", f"failed piece {name}: {row['reason']}")
-        require(row["status"] in ("passed", "interrupted", "deferred", "skipped"), "unknown piece outcome")
+        if row["status"] == "failed":
+            require(reporting and index == count, f"failed piece {name}: {row['reason']}")
+        else:
+            require(row["status"] in ("passed", "interrupted", "deferred", "skipped"), "unknown piece outcome")
+        require(row["evidence"] == _evidence(directory), "changed suite evidence")
         if row["status"] in ("passed", "skipped"):
             require(comparison != "" and comparison == row["comparison"], "different piece comparison")
-            require(row["evidence"] == _evidence(directory), "changed suite evidence")
             if row["status"] == "passed" and (attempt := _attempt(directory)):
                 require(row.get("outcome") == digest(raw(root / attempt / "outcome.json")), "changed piece outcome")
         if not complete:
@@ -129,9 +147,23 @@ def read(root: Path, preparation: str, *, reconcile: str | None = None) -> Journ
         last = current
         if interruption is not None or row["status"] == "interrupted":
             continue
+        if reporting and row["evidence"]["gpu"] is not None:
+            data = raw(directory / "gpu-tests.json")
+            require(digest(data) == row["evidence"]["gpu"], "changed GPU test result")
+            status = parse(data)
+            require(name in ("gpu", "matvec") and status.get("status") in ("passed", "failed"), "invalid GPU result")
+            if status["status"] == "failed":
+                require(row["status"] == "failed", "inconsistent GPU failure")
+                gpu_result = status
+            elif row["status"] == "passed":
+                gpu_result = status
+        if row["status"] == "failed":
+            continue
         require(current.eligible, "ineligible piece end")
         if row["status"] in ("passed", "skipped"):
             done.add(name)
+            if row["status"] == "passed" and (attempt := _attempt(directory)):
+                attempts.add(attempt)
             if row["status"] == "skipped":
                 skipped.add(name)
-    return Journal(frozenset(done), frozenset(skipped), last, count, unresolved)
+    return Journal(frozenset(done), frozenset(skipped), last, count, unresolved, frozenset(attempts), gpu_result)

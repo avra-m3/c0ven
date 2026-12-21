@@ -436,6 +436,13 @@ digests. The report reads the run directory offline and writes `report.json` and
 attempts, slower scenarios, candidate failures and per-scenario request medians. Rendering is repeatable and does
 not judge a claim.
 
+Before admission the report can show the plan and an early GPU test failure. Once `admission.json`
+exists, the report checks the saved offline plan against it. It also checks the frozen comparison
+when present. Standalone GPU results bind the plan and reservation start. In piece mode the report
+checks the reservation seals, results and suite logs, including failed tests. An unfinished worker
+cannot earn a pass. If evidence fails validation, `report` exits with code 2 and leaves the previous
+report files in place.
+
 A local wrapper supplies its own lock, paths, admission, history and guards by calling the same library functions:
 `plan.admit_reserved(guard)`, `plan.comparison(...)`, `verify_resume.freeze(...)`,
 `verify_resume.progress(...)` and `verify.execute_plan(root, expected_id, run_id, reserve)`. The reservation

@@ -1029,6 +1029,13 @@ def test_failed_gpu_tests_have_a_report(tmp_path: Path, monkeypatch: pytest.Monk
     summary = raw(root / "summary.md").decode()
     assert "GPU tests: failed (failed: kl_test" in summary
     assert str(root) not in summary
+    status = root / "reservation-1/gpu-tests.json"
+    saved = raw(status)
+    status.write_bytes(encode(parse(saved) | {"status": "passed", "reason": ""}))
+    with pytest.raises(ValueError, match="GPU"):
+        verify_report.write(root)
+    assert raw(root / "summary.md").decode() == summary
+    status.write_bytes(saved)
     gpu.side_effect = None
     assert _cli(root, offline_id, plan, launches, "resume", str(root)) == 0
     assert "GPU tests: passed." in raw(root / "summary.md").decode()
@@ -1148,6 +1155,42 @@ def _prepare_pieces(plan: verify.Plan, root: Path, monkeypatch: pytest.MonkeyPat
     return prepared
 
 
+@pytest.mark.parametrize("failed", [False, True])
+def test_piece_report_gpu_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, failed: bool):
+    args, *_ = calibrated
+    plan, root, _ = _plan(tmp_path, monkeypatch, *args[:2])
+    assert verify_report.write(root)["coverage"]["gpu_tests"]["status"] == "not run"
+    prepared = _prepare_pieces(plan, root, monkeypatch)
+    _piece_run(root, prepared.sha256, "gpu", "fail" if failed else "", expected=2 if failed else 0)
+    verify.main(["report", str(root)])
+    saved = raw(root / "report.json")
+    status = "failed" if failed else "passed"
+    assert parse(saved)["coverage"]["gpu_tests"]["status"] == status
+    directory = root / "reservation-1"
+    path = directory / "gpu-tests.json"
+    original = raw(path)
+    path.write_bytes(encode({"status": "passed" if failed else "failed", "reason": "edited"}))
+    with pytest.raises(SystemExit) as error:
+        verify.main(["report", str(root)])
+    assert error.value.code == 2
+    assert raw(root / "report.json") == saved
+    path.write_bytes(original)
+    for filename in ("suite/ctest-gpu.xml", "piece.json", "end.json", "piece.seal"):
+        path = directory / filename
+        original = raw(path)
+        path.write_bytes(encode({}))
+        with pytest.raises(ValueError, match=r"changed (suite evidence|piece)"):
+            verify_report.build(root)
+        path.write_bytes(original)
+    assert verify_report.write(root)["coverage"]["gpu_tests"]["status"] == status
+    admission = root / "admission.json"
+    envelope = parse(raw(admission))
+    envelope["manifest"]["offline_sha256"] = "0" * 64
+    admission.write_bytes(encode(envelope))
+    with pytest.raises(ValueError, match="offline plan changed"):
+        verify_report.build(root)
+
+
 def test_piece_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
     args, *_ = calibrated
     seed = tmp_path / "seed"
@@ -1222,6 +1265,13 @@ def test_piece_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cali
     assert (old / "end.json").exists() == (mode == "kill-end")
     assert not (old / "piece.seal").exists()
     saved = {p: raw(p) for p in old.glob("*.json")}
+    live = verify_report.write(root)["coverage"]
+    if name == "gpu":
+        assert live["gpu_tests"]["status"] == "not run"
+    elif name == "block:1":
+        assert live["blocks"][0]["status"] != "complete"
+    else:
+        assert live["final_tests"]["attempts"][-1]["status"] == "interrupted"
     if index:
         with pytest.raises(ValueError, match="unresolved piece"):
             verify_history.read(root)
@@ -1778,6 +1828,22 @@ def test_history_matches_host_build_and_config(tmp_path: Path, monkeypatch: pyte
     (tmp_path / "build/core/libengine-v3.so").write_bytes(b"changed")
     rebuilt, _, _ = _plan(tmp_path, monkeypatch, *args, directory="rebuilt")
     assert rebuilt.budget.blocks[0].seconds is None
+
+
+@pytest.mark.parametrize(("field", "value"), [("base", "b" * 40), ("model", "/other.gguf")])
+def test_report_binds_ordinary_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str, value: str):
+    plan, root, offline_id = _plan(tmp_path, monkeypatch)
+    _execute(root, offline_id, plan, history=_history(plan))
+    verify.main(["report", str(root)])
+    saved = raw(root / "report.json")
+    path = root / "offline.json"
+    data = parse(raw(path))
+    data["inputs"][field] = value
+    path.write_bytes(encode(data))
+    with pytest.raises(SystemExit) as error:
+        verify.main(["report", str(root)])
+    assert error.value.code == 2
+    assert raw(root / "report.json") == saved
 
 
 def test_report_is_deterministic_and_detects_tampering(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

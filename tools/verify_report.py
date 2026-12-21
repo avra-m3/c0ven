@@ -4,10 +4,11 @@ import os
 import re
 import statistics
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from tools import verify_budget, verify_final
+from tools import verify_budget, verify_final, verify_pieces
 from tools.verify_files import digest, encode, interrupted_attempts, parse, raw, require
 
 Rec = dict[str, Any]
@@ -27,7 +28,7 @@ def _sealed(path: Path, required: tuple[str, ...]) -> Rec:
     return row
 
 
-def _attempts(root: Path) -> list[Rec]:
+def _attempts(root: Path, plan_id: str | None, journal: verify_pieces.Journal | None) -> list[Rec]:
     rows: list[Rec] = []
     interrupted = interrupted_attempts(root)
     for directory in sorted(root.iterdir(), key=lambda path: path.name):
@@ -35,6 +36,7 @@ def _attempts(root: Path) -> list[Rec]:
             continue
         require(directory.is_dir() and not directory.is_symlink(), "unexpected attempt entry")
         start = _sealed(directory / "start.json", ("version", "plan_id", "block", "attempt", "start", "sha256"))
+        require(plan_id is not None and start["plan_id"] == plan_id, "foreign block attempt")
         row: Rec = {
             "block": start["block"],
             "attempt": start["attempt"],
@@ -52,6 +54,7 @@ def _attempts(root: Path) -> list[Rec]:
                 outcome_path,
                 ("version", "plan_id", "block", "attempt", "start", "kind", "reason", "end", "sha256"),
             )
+            require(outcome["plan_id"] == plan_id, "foreign block outcome")
             row.update(status=outcome["kind"], end=outcome["end"], reason=_reason(outcome["reason"]))
             receipt_path = directory / "receipt.json"
             sealed = directory / "sealed"
@@ -70,6 +73,7 @@ def _attempts(root: Path) -> list[Rec]:
                         "sha256",
                     ),
                 )
+                require(receipt["plan_id"] == plan_id, "foreign block receipt")
                 row.update(
                     slower=receipt["slower"],
                     candidate_failures=[_reason(reason) for reason in receipt["candidate_failures"]],
@@ -84,6 +88,8 @@ def _attempts(root: Path) -> list[Rec]:
                     require(raw(sealed) == raw(outcome_path), "changed completion seal")
                     if directory.name in interrupted:
                         row.update(status="interrupted", reason=_reason(interrupted[directory.name]))
+                    elif journal and directory.name not in journal.attempts:
+                        row.update(status="interrupted", reason="piece not sealed")
         rows.append(row)
     rows.sort(key=lambda row: (row["attempt"], row["block"]))
     return rows
@@ -100,7 +106,7 @@ def _request_rows(events: Path, attempt: Rec, plan_id: str | None) -> list[Rec]:
         if plan_id:
             require(
                 (row["plan_id"], row["block"], row["attempt"]) == (plan_id, attempt["block"], attempt["attempt"]),
-                "foreign grouping control evidence",
+                "foreign request evidence",
             )
         if row.get("kind") != "request":
             continue
@@ -218,10 +224,15 @@ def _deferred(item: verify_budget.Deferral, decision: verify_budget.Decision) ->
     )
 
 
-def _final_tests(root: Path, latest: verify_budget.Decision | None) -> Rec:
+def _final_tests(
+    root: Path, latest: verify_budget.Decision | None, plan_id: str | None, journal: verify_pieces.Journal | None
+) -> Rec:
     """The latest outcome of the required final tests and every attempt, however later ones ended."""
-    path = root / "plan.json"
-    attempts = verify_final.read(root, digest(raw(path))) if path.exists(follow_symlinks=False) else []
+    attempts = verify_final.read(root, plan_id) if plan_id else []
+    for index, entry in enumerate(attempts):
+        require((entry.suite is not None) == (journal is not None), "different final test mode")
+        if journal and entry.status in ("passed", "complete") and f"final-{entry.number}" not in journal.attempts:
+            attempts[index] = replace(entry, status="interrupted", reason="piece not sealed")
     row: Rec = dict(status="not run", reason="")
     if attempts:
         last = attempts[-1]
@@ -249,14 +260,60 @@ def _final_tests(root: Path, latest: verify_budget.Decision | None) -> Rec:
     return row
 
 
-def _gpu_tests(root: Path) -> Rec:
-    """The latest saved outcome of the GPU tests that each reservation repeats."""
-    numbers = [int(path.parent.name.split("-")[1]) for path in root.glob("reservation-*/gpu-tests.json")]
-    if not numbers:
-        return dict(status="not run", reason="")
-    row = parse(raw(root / f"reservation-{max(numbers)}/gpu-tests.json"))
+def _reservations(root: Path, offline_id: str) -> tuple[verify_pieces.Journal | None, Rec]:
+    count = len(list(root.glob("reservation-*")))
+    journal = None
+    row = None
+    for number in range(1, count + 1):
+        directory = root / f"reservation-{number}"
+        require(directory.is_dir() and not directory.is_symlink(), "invalid reservation directory")
+        start = raw(directory / "start.json")
+        header = parse(start)
+        if "piece" in header:
+            require(number == 1, "mixed reservation modes")
+            journal = verify_pieces.for_report(root, header["piece"]["preparation"])
+            row = journal.gpu
+            break
+        require(not any(directory.glob("piece.*")), "missing piece header")
+        path = directory / "gpu-tests.json"
+        if path.exists(follow_symlinks=False):
+            row = parse(raw(path))
+            require(
+                row.pop("sha256", None) == digest(encode(row))
+                and row.get("start") == digest(start)
+                and row.get("offline") == offline_id
+                and row.get("status") in ("passed", "failed"),
+                "changed GPU test result",
+            )
+        elif row and row["status"] == "passed":
+            # Each standalone reservation must earn its own pass.
+            row = None
+    if row is None:
+        return journal, dict(status="not run", reason="")
     require(row.get("status") in ("passed", "failed"), "unknown GPU test outcome")
-    return dict(status=row["status"], reason=_reason(row["reason"]))
+    return journal, dict(status=row["status"], reason=_reason(row["reason"]))
+
+
+def _admission(root: Path, offline_id: str) -> str | None:
+    admission = root / "admission.json"
+    comparison = root / "plan.json"
+    frozen = comparison.exists(follow_symlinks=False)
+    if not frozen:
+        require(not any(root.glob("final-*")), "missing final tests plan")
+        if not admission.exists(follow_symlinks=False):
+            return None
+    envelope = parse(raw(admission))
+    manifest = envelope["manifest"]
+    require(manifest["offline_sha256"] == offline_id, "offline plan changed")
+    if not frozen:
+        return None
+    data = raw(comparison)
+    plan_id = digest(data)
+    require(
+        digest(encode(manifest)) == parse(data)["fixtures"] and envelope["comparison_sha256"] == plan_id,
+        "changed comparison or admission",
+    )
+    return plan_id
 
 
 def _budget(row: Rec) -> str:
@@ -266,27 +323,26 @@ def _budget(row: Rec) -> str:
 
 
 def build(root: Path) -> tuple[Rec, str]:
-    """Read a run directory and return its portable report object and Markdown summary."""
+    """Read a run offline. Return portable data and Markdown. Invalid evidence raises ValueError or OSError."""
+    try:
+        return _build(root)
+    except (KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+        raise ValueError("invalid verification evidence") from exc
+
+
+def _build(root: Path) -> tuple[Rec, str]:
     require(root.is_dir() and not root.is_symlink(), "expected a run directory")
     offline_data = raw(root / "offline.json")
+    offline_id = digest(offline_data)
+    plan_id = _admission(root, offline_id)
+    journal, gpu = _reservations(root, offline_id)
     offline = parse(offline_data)
     inputs = offline["inputs"]
-    attempts = _attempts(root)
+    attempts = _attempts(root, plan_id, journal)
     decisions = verify_budget.decisions(root)
     cap = decisions[-1].cap if decisions else inputs["cap"]
     latest = next((row for row in reversed(decisions) if row.deferred), None)
     control = offline.get("grouping_control")
-    plan_id = None
-    if control and attempts:
-        admission = parse(raw(root / "admission.json"))
-        comparison = raw(root / "plan.json")
-        plan_id = digest(comparison)
-        require(
-            admission["manifest"]["offline_sha256"] == digest(offline_data)
-            and digest(encode(admission["manifest"])) == parse(comparison)["fixtures"]
-            and admission["comparison_sha256"] == plan_id,
-            "changed grouping control plan",
-        )
     blocks: list[Rec] = []
     for index, block in enumerate(offline["budget"]["blocks"], 1):
         cases = [case["workload"] for case in block["cases"]]
@@ -331,10 +387,9 @@ def build(root: Path) -> tuple[Rec, str]:
             for scenario, values in scenarios.items():
                 metrics.setdefault(arm, {}).setdefault(scenario, values)
     uncovered = [case for block in blocks if block["status"] != "complete" for case in block["cases"]]
-    gpu = _gpu_tests(root)
-    if gpu["status"] == "failed":
+    if gpu["status"] != "passed" and (root / "reservation-1").exists():
         uncovered.append("GPU tests")
-    final = _final_tests(root, latest)
+    final = _final_tests(root, latest, plan_id, journal)
     if final["status"] != "passed":
         uncovered.append("final tests")
     report: Rec = {

@@ -1560,6 +1560,12 @@ def prepare(offline: Plan, directory: Path, floor_gib: float) -> Prepared:
     return Prepared(data, digest(data))
 
 
+def _standalone_gpu(directory: Path, offline: Plan, status: str, reason: str = "") -> None:
+    # Standalone runs have no piece seal. The GPU tests can fail before admission is published.
+    row = dict(status=status, reason=reason, start=digest(raw(directory / "start.json")), offline=offline.plan_id)
+    publish(directory / "gpu-tests.json", encode(dict(row, sha256=digest(encode(row)))))
+
+
 @contextmanager
 def _standalone_run(
     root: Path,
@@ -1588,7 +1594,7 @@ def _standalone_run(
         try:
             prepared = prepare(offline, directory, floor_gib)
         except check.Stop as exc:
-            publish(directory / "gpu-tests.json", encode(dict(status="failed", reason=str(exc))))
+            _standalone_gpu(directory, offline, "failed", str(exc))
             raise ValueError(f"required GPU tests failed: {exc}") from exc
         with _standalone_reservation(
             offline, prepared, tracker, sample, directory, reconcile_reason=reconcile_reason
@@ -1632,9 +1638,9 @@ def _standalone_reservation(
             try:
                 runner.step2()
             except check.Stop as exc:
-                publish(directory / "gpu-tests.json", encode(dict(status="failed", reason=str(exc))))
+                _standalone_gpu(directory, offline, "failed", str(exc))
                 raise ValueError(f"required GPU tests failed: {exc}") from exc
-            publish(directory / "gpu-tests.json", encode(dict(status="passed", reason="")))
+            _standalone_gpu(directory, offline, "passed")
         runner.build_seconds = saved["seconds"]
         data = offline.make_policy(eligible, transport=transport, build=build)
         reconcile: Callable[[Attempt], tuple[Literal["interrupted", "candidate", "guard"], str]] | None = None
