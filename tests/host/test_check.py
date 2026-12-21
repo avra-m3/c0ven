@@ -18,7 +18,6 @@ import pytest
 from tools import check
 from tools import verify_metrics as vm
 from tools.check import (
-    QUICK,
     Client,
     Run,
     against_a,
@@ -28,7 +27,6 @@ from tools.check import (
     far_apart,
     gain,
     past_stored,
-    quick_stop,
     reference_body,
     run_scenario,
     slower,
@@ -62,13 +60,26 @@ def test_gain_wants_one_faster_and_none_slower():
     assert not gain({"short": 0, "four": 0, "mixed": 0})
 
 
-def test_quick_stop_flags_a_scenario_slower_than_twice_its_spread():
-    a1 = run("A", {"short": 6.3, "four": 12.8, "mixed": 16.5})
-    assert quick_stop(a1, run("B", {"short": 6.4, "four": 14.0, "mixed": 17.2})) == []  # four's spread is wide
-    slow = quick_stop(a1, run("B", {"short": 6.3, "four": 12.8, "mixed": 18.0}))
-    assert len(slow) == 1
-    assert slow[0].startswith("mixed")
-    assert set(QUICK) == {"short", "four", "mixed"}
+@pytest.mark.parametrize("times, count", [([12.46, 10], 4), ([12.46, 11, 11, 11], 8), ([20.1], 2)])
+def test_quick_round_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, times: list[float], count: int):
+    runner = parse_check(monkeypatch, tmp_path)
+    legs: list[str] = []
+    delays = iter(times)
+
+    def served(arm: str, *_: object, **kwargs: object) -> Run:
+        legs.append(arm)
+        return run(arm, {"short": 6, "four": 10 if arm == "A" else next(delays), "mixed": 13})
+
+    with patch.object(runner, "fingerprint", return_value={}), patch.object(runner, "served", side_effect=served):
+        if count == 4:
+            assert runner.step3()[0].verdict == "pass"
+        elif count == 8:
+            with pytest.raises(check.Stop, match="slower than main after 2 rounds in four"):
+                runner.step3()
+        else:
+            with pytest.raises(check.CandidateStop, match="four: 20.1 s"):
+                runner.step3()
+    assert "".join(legs) == "ABBAABBA"[:count]
 
 
 def test_against_a_fails_twice_the_time_and_a_gib_more_swap():

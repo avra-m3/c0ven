@@ -330,7 +330,9 @@ reason in the plan and report. `--engine-arg=FLAG` passes engine flags to both a
 
 Adjacent cases with the same configuration, requirement and fixed order share one ABBA block, so the quick
 scenarios run in one server per leg with one warm-up. Cold or state-changing cases stand alone. Each block is four
-fresh servers in order A, B, B, A.
+fresh servers in order A, B, B, A. The report compares speeds after all four runs finish.
+A slow first pair alone does not fail the block. The [per-run limits](#checking-a-change)
+and the time cap still apply after each run.
 
 `--isolate four` adds a final ABBA block with just `four`. Choose `short`, `four` or `mixed` from a group of
 at least two selected cases. The control uses the same commands, warm-up, initial cache and request bodies.
@@ -612,7 +614,7 @@ served drafter are independent. DFlash needs
 | Step | What runs | Stops the change when |
 | --- | --- | --- |
 | 2. GPU tests | `ctest -L gpu` without `api_test`, `vision_test` and `encoder_test` | any fails |
-| 3. Quick round | one ABBA round, deployed: short, four, mixed, and a second when every B run of a scenario is slower than every A run. With main's stored runs, two B runs instead | a B run fails; B1 is slower than A1 by more than twice the scenario's spread (short 1.5%, four 10%, mixed 4%); or every B run of a scenario is slower than every A run after two rounds |
+| 3. Quick round | one ABBA round, deployed: short, four, mixed, and a second when every B run of a scenario is slower than every A run. With main's stored runs, two B runs first | a B run fails, or every B run of a scenario is slower than every A run after two rounds |
 | 4. Claim | `--claim decode`: a second round of the quick round's scenarios, and a third if some scenario's arms overlap. `prompt`: one round of long at one slot, judged on the first token. `near-full`: one round of long-two. `--rounding` adds `kl_test --ab` between both arms' dumps | no scenario is faster, or one is slower |
 | 5. Edges | `api_test`, `vision_test`, `encoder_test`; then same-tokens, long, long-two, one-card on B. Long also runs on main, or is compared with main's stored run. Step 4's long runs stand for step 5's | any fails; long's first token is over 1% later than main's |
 
@@ -633,8 +635,10 @@ time: `MemAvailable`, swap in use, the CPU governor, and each card's free memory
 ([ADR-0058](adr/0058-main-runs-are-stored-fresh-abba-decides.md)). A later check against the same commit, model,
 prompts, scenarios and `--baseline-key` uses them in place of main's runs, while the host is within 6 GiB of
 `MemAvailable`, 2 GiB of swap and 1 GiB of each card's free memory, the governor is the same, and under a quarter of
-the CPU is busy while the check runs nothing. Two B runs inside the stored runs' range, or past it by no more than the scenario's spread, pass. Two B
-runs slower than that lead to fresh ABBA rounds, and only those fail a change. A claim is always judged by fresh rounds.
+the CPU is busy while the check runs nothing. Two B runs inside the stored runs' range, or past it by no more
+than the scenario's spread (short 1.5%, four 10%, mixed 4%), pass. Two B runs slower than that lead to fresh
+ABBA rounds. The check judges speed on complete rounds. The per-run failures above still stop the check
+immediately. A claim is always judged by fresh rounds.
 
 A scenario's time is its slowest request's, from the first request sent. After two or three rounds, a scenario is
 faster when every B time beats every A time: with no real difference, the chance of that in a given direction is 1

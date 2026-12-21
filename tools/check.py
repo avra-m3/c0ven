@@ -173,15 +173,6 @@ def against_a(a: Run, b: Run) -> list[str]:
     return out
 
 
-def quick_stop(a1: Run, b1: Run) -> list[str]:
-    """The scenarios where B1 is slower than A1 by more than twice their usual spread."""
-    return [
-        f"{s}: {b1.seconds(s):.2f} s against {a1.seconds(s):.2f} s"
-        for s in QUICK
-        if b1.seconds(s) > a1.seconds(s) * (1 + 2 * SPREAD[s])
-    ]
-
-
 def slower(a: Sequence[Run], b: Sequence[Run], scenarios: Sequence[str]) -> list[str]:
     """The scenarios where every B run is slower than every A run."""
     return [s for s in scenarios if apart([r.seconds(s) for r in a], [r.seconds(s) for r in b]) < 0]
@@ -1567,13 +1558,10 @@ class Check:
         self,
         config: str,
         scenarios: Sequence[str],
-        after_b1: Callable[[Run, Run], None] | None = None,
         *,
         after_leg: Callable[[Run], None] | None = None,
     ) -> list[Run]:
-        """Return fresh ABBA runs for config and ordered scenarios. Check guards after each settled leg
-        and call after_b1 with A1 and B1 after comparison. Stop or callback errors abort the round.
-        """
+        """Run a fresh ABBA round, checking guards and run failures after each settled leg."""
         out: list[Run] = []
         block = next(self._blocks)
         for leg, arm in enumerate("ABBA", 1):
@@ -1586,8 +1574,6 @@ class Check:
                 bad = run.failures + (against_a(a, run) if not a.failures else [])
                 if bad:
                     raise CandidateStop(f"run {run.n} (B): {'; '.join(bad)}")
-                if len(out) == 2 and after_b1:
-                    after_b1(a, run)
             elif run.failures:
                 raise BaselineStop(f"run {run.n} (A, main): {'; '.join(run.failures)}")
         return out
@@ -1630,12 +1616,6 @@ class Check:
     def slow(self, runs: Sequence[Run]) -> list[str]:
         return slower([r for r in runs if r.arm == "A"], [r for r in runs if r.arm == "B"], QUICK)
 
-    @staticmethod
-    def check_quick(a1: Run, b1: Run) -> None:
-        """Raise CandidateStop if any quick scenario exceeds twice its usual spread on B1 against A1."""
-        if slow := quick_stop(a1, b1):
-            raise CandidateStop(f"needs work: B1 slower than A1 by more than twice the spread: {'; '.join(slow)}")
-
     def step3(self) -> tuple[Step, list[Run]]:
         # The host is read here, after the GPU tests and with no server up, so the check's own work does not count.
         self.host = self.fingerprint()
@@ -1649,7 +1629,7 @@ class Check:
                 return Step("3. Quick round", ran, "pass"), []
             say(f"slower than main's stored runs in {', '.join(slow)}: fresh ABBA rounds decide")
             screen = f"B B against main's stored runs, slower in {', '.join(slow)}; then "
-        runs = self.round("deployed", QUICK, self.check_quick)
+        runs = self.round("deployed", QUICK)
         if self.slow(runs):  # after one round, chance alone gives this 1 time in 6
             runs += self.round("deployed", QUICK)
         self.save_base(runs)

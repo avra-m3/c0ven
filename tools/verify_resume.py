@@ -791,8 +791,6 @@ def run_block(
         first = bound.runs[0]
         if run.failures or (run.arm == "B" and check.against_a(first, run)):
             return
-        if early and run.n == 2:
-            early(first, run)
         raise over
 
     bound = runner.for_attempt(
@@ -804,9 +802,8 @@ def run_block(
         seed_files=dict(plan.seed_files),
         one_card_mask=plan.block_profile(block).affinity if config == "one-card" else None,
     )
-    early = bound.check_quick if config == "deployed" and names == check.QUICK else None
     try:
-        bound.round(config, names, early, after_leg=guard)
+        bound.round(config, names, after_leg=guard)
     except check.BaselineStop as exc:
         finish(root, plan, attempt, end, "baseline", reason=str(exc))
         raise

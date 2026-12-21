@@ -459,6 +459,31 @@ def test_legs_inherit_private_scheduler_state(tmp_path: Path, monkeypatch: pytes
         _execute(root, offline_id, plan, history=_history(plan))
 
 
+@pytest.mark.parametrize("delay", [0.1246, 0.21])
+def test_quick_block_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, delay: float):
+    plan, root, offline_id = _plan(tmp_path, monkeypatch)
+    launches: list[dict[str, Any]] = []
+
+    def latency(leg: int, request: int) -> float:
+        # First concurrent request after warm-up and short.
+        if request == 3:
+            return delay if leg == 2 else 0.1
+        return 0.01
+
+    def execute():
+        return _execute(root, offline_id, plan, history=_history(plan), launches=launches, response_delay=latency)
+
+    if delay > 0.2:
+        with pytest.raises(verify_resume.CandidateFailure, match="four: 0.2 s"):
+            execute()
+        assert len(launches) == 2
+    else:
+        assert execute().completed == frozenset({_cases(plan)})
+        assert len(launches) == 4
+        receipt = parse(raw(root / "block-1-attempt-1/receipt.json"))
+        assert not receipt["slower"] and not receipt["candidate_failures"]
+
+
 def test_abba_order_fresh_servers_and_isolated_seeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     seed = tmp_path / "seed"
     seed.mkdir()
@@ -900,6 +925,25 @@ def _cli(root: Path, offline_id: str, plan: verify.Plan, launches: list[dict[str
     except SystemExit as stop:
         return stop.code
     return 0
+
+
+def test_slow_first_pair_at_cap_defers_instead_of_failing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any
+):
+    args, probe, _, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--cap", "50")
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    launches: list[dict[str, Any]] = []
+
+    def delay(leg: int, request: int) -> float:
+        return (18.69 if leg == 2 else 15) if request == 3 else 0
+
+    assert _cli(root, offline_id, plan, launches, "run", "--plan", str(root), response_delay=delay) == 3
+    assert len(launches) == 2
+    assert parse(raw(root / "block-1-attempt-1/outcome.json"))["kind"] == "guard"
+    assert _cli(root, offline_id, plan, launches, "resume", str(root), "--cap", "300") == 0
+    assert len(launches) == 6
 
 
 def test_block_overrun_is_deferred_and_restarts_with_a_larger_cap(
