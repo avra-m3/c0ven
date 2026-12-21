@@ -7,6 +7,7 @@ import struct
 from pathlib import Path
 
 import pytest
+
 from engine.safetensors import read_headers, read_index, read_json
 
 
