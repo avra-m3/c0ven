@@ -17,7 +17,7 @@ import gguf
 import pytest
 
 from engine.memory_plan import GIB, MIB
-from tools import check, verify, verify_probe
+from tools import check, fixtures, verify, verify_probe
 from tools.verify_files import digest, encode, parse
 
 
@@ -155,6 +155,56 @@ def test_free_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, free: int 
         pytest.raises(ValueError, match=reason),
     ):
         plan.admit_reserved(lambda: 0)
+
+
+def test_prepared_admission_reuses_inputs_but_probes_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan = _plan(tmp_path, monkeypatch)
+    for name in ("a", "b"):
+        tree = tmp_path / name
+        _arm(tree, 0)
+        (tree / "build/core/tests").mkdir(parents=True)
+        (tree / "build/core/libengine.so").write_bytes(b"test")
+    (tmp_path / "b/reference").symlink_to(Path.cwd() / "reference")
+    _host(tmp_path)
+    monkeypatch.chdir(tmp_path / "b")
+    original = subprocess.run
+    probes: list[str] = []
+    free = 48 * GIB
+
+    def dispatch(args: list[str], **kwargs: Any):
+        if "probe" not in parse(kwargs["input"]):
+            return original(
+                args, input=kwargs["input"], cwd=kwargs["cwd"], env=kwargs["env"], capture_output=True, timeout=120
+            )
+        mask = kwargs["env"]["ZE_AFFINITY_MASK"]
+        probes.append(mask)
+        return subprocess.CompletedProcess(args, 0, encode(_probe(mask, free)))
+
+    with (
+        patch.object(check, "git", return_value="a" * 40),
+        patch.object(check.Check, "preflight") as preflight,
+        patch.object(verify, "_tool_version", return_value="test"),
+        patch.object(verify_probe, "resources", partial(verify_probe.resources, root=tmp_path)),
+        patch.object(verify, "_commit", return_value="a" * 40),
+    ):
+        with patch("subprocess.run", side_effect=AssertionError("device worker during preparation")):
+            prepared = verify.prepare(plan, tmp_path / "cpu", 18)
+        with (
+            patch("subprocess.run", dispatch),
+            patch.object(fixtures.Digests, "digest", side_effect=AssertionError("rehash during admission")),
+            patch.object(check, "sha256", side_effect=AssertionError("rehash during admission")),
+        ):
+            with pytest.raises(ValueError, match="reservation"):
+                plan.admit_reserved(lambda: -1, prepared=prepared)
+            for free in (48 * GIB, 48 * GIB - MIB):
+                handoff = verify.Prepared(prepared.data, prepared.sha256)
+                result = plan.admit_reserved(lambda: 8 * GIB, prepared=handoff)
+                assert result.resources.free == (free,)
+            (tmp_path / "test.gguf").write_bytes(b"changed")
+            with pytest.raises(ValueError, match="prepared inputs changed"):
+                plan.admit_reserved(lambda: 8 * GIB, prepared=prepared)
+    preflight.assert_called_once()
+    assert probes == ["2,7", "2", "7", "2", "2"] * 2
 
 
 @pytest.mark.parametrize("saved", [True, False])

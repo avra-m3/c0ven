@@ -765,6 +765,90 @@ def test_guard_at_second_leg_restarts_whole_block(tmp_path: Path, monkeypatch: p
     assert [row["status"] for row in verify_report.write(root)["coverage"]["attempts"]] == ["guard", "complete"]
 
 
+def test_cpu_preparation_precedes_live_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, probe, _, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args)
+    monkeypatch.chdir(plan.inputs["b"])
+    order: list[str] = []
+    original = verify.prepare
+
+    def prepare(*args: Any, **kwargs: Any):
+        result = original(*args, **kwargs)
+        order.append("prepared")
+        return result
+
+    def admit(guard: Callable[[], int], *, prepared: verify.Prepared):
+        assert guard() == 22 * GIB
+        handoff = verify.Prepared(prepared.data, prepared.sha256)
+        with patch.object(check, "sha256", side_effect=AssertionError("file hash on worker")):
+            restored = handoff.restore(root / "offline.json")
+        assert restored == plan
+        assert handoff.checked(restored)["model"]["shards"] == plan.inputs["shards"]
+        order.append("live")
+        return replace(eligible, plan_id=plan.plan_id)
+
+    def preflight(runner: check.Check):
+        order.append("preflight")
+        runner.test_env["TEST_INPUT"] = "validated"
+        runner.encoder_cases = ["checked"]
+        check.time.sleep(3)
+
+    def step2(runner: check.Check):
+        assert runner.test_env["TEST_INPUT"] == "validated"
+        assert runner.encoder_cases == ["checked"]
+        order.append("gpu")
+
+    probe.side_effect = admit
+    monkeypatch.setattr(verify, "prepare", prepare)
+    with (
+        patch.object(check.Check, "preflight", preflight),
+        patch.object(check.Check, "step2", step2),
+        patch.object(verify_history, "read", wraps=verify_history.read) as read_history,
+        patch.object(check, "sha256", wraps=check.sha256) as hashes,
+    ):
+        state = _execute(root, offline_id, plan, history=None, standalone=True)
+    assert state.completed
+    assert order == ["preflight", "prepared", "live", "gpu"]
+    assert read_history.call_count == 1
+    assert sum(call.args[0].name == "libengine-v3.so" for call in hashes.call_args_list) == 2
+    assert parse(raw(root / "block-1-attempt-1/start.json"))["start"]["elapsed"] >= 3
+
+
+@pytest.mark.parametrize("change", ["model", "build", "kernel", "seed", "history", "env", "handoff"])
+def test_preparation_rejects_changes_before_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, change: str
+):
+    args, _, _, _ = calibrated
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "cost.json").write_text("1")
+    plan, root, _ = (
+        _plan(tmp_path, monkeypatch, *args)
+        if change == "history"
+        else _plan(tmp_path, monkeypatch, *args[:2], seed=seed)
+    )
+    monkeypatch.chdir(plan.inputs["b"])
+    with patch.object(check, "git", return_value=REVISION):
+        prepared = verify.prepare(plan, root, 18)
+    handoff = verify.Prepared(bytes(prepared.data), prepared.sha256)
+    if change == "model":
+        Path(plan.inputs["model"]).write_bytes(b"synthetix")
+    elif change == "build":
+        (tmp_path / "build/core/libengine-v3.so").write_text("replacement")
+    elif change == "kernel":
+        Path("build/kernels/added.spv").write_bytes(b"new")
+    elif change == "seed":
+        (seed / "cost.json").write_text("2")
+    elif change == "history":
+        (tmp_path / "calibration/block-1-attempt-1/events.jsonl").write_text("changed")
+    elif change == "env":
+        monkeypatch.setenv("C0VEN_VERIFY_IMAGE", "different")
+    else:
+        handoff = replace(handoff, data=handoff.data + b" ")
+    with pytest.raises(ValueError, match="changed"):
+        handoff.checked(plan)
+
+
 def test_exhausted_swap_blocks_new_gpu_tests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
     limit = "cumulative swap limit exceeded"
     args, probe, gpu, eligible = calibrated
