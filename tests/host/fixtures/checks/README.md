@@ -5,8 +5,8 @@ These are inputs to the archive reader, not verification receipts. Times are UTC
 
 - `suites` (06:33:59): the GPU and edge invocations, their CTest result lines and JUnit.
   The API timeout belongs to the edge suite, after a passing GPU suite.
-- `lost` (08:02:54): runs 6 and 7. The external lock ended 25:17 after acquisition.
-  The wrapper reported exit 137 one second later. Neither fact appears in the check
+- `lost` (08:02:54): runs 6 and 7. The stop came after 25:17.
+  The process exited with code 137 one second later. Neither fact appears in the check
   output. The last three log lines show A starting `long` and finishing only warm-up.
 - `pair` (09:11:35): both quick legs before the old speed stop.
 - `rounds` (09:29:21): quick legs 1–8 and the unfinished `long-two` leg 12.
