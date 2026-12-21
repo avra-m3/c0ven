@@ -210,6 +210,11 @@ def model_identity(plan: Plan, draft: Path | None, digests: fixtures.Digests) ->
     model = Path(inputs["model"])
     shards = tuple(digests.digest(path.resolve(), path.stat()) for path in shard_paths(model))
     require(list(shards) == inputs["shards"], "model shards changed")
+    if "check" in inputs and draft and draft.is_dir():
+        # Check preflight pins loose tensors, including links into an external model store.
+        assets = {p.name: digests.digest(p.resolve(), p.stat()) for p in draft.iterdir() if p.is_file()}
+        require(bool(assets), "empty drafter")
+        return dict(shards=shards, draft=str(draft), draft_sha256=digest(encode(assets)))
     return dict(shards=shards, draft=str(draft) if draft else None, draft_sha256=_draft(draft, model, shards, digests))
 
 

@@ -1121,10 +1121,10 @@ class Check:
         self.build_seconds: dict[str, float] = {}
         self.input_digests = fixtures.Digests()
 
-    def preflight(self) -> None:
-        """Check selected inputs before step 2 and freeze CTest paths. Raise Stop on a missing or invalid asset."""
+    def preflight(self, digests: fixtures.Digests | None = None) -> None:
+        """Check selected inputs and freeze CTest paths. Reuse trusted planning digests or raise Stop on bad inputs."""
         try:
-            digests = fixtures.Digests(self.args.identities)
+            digests = digests or fixtures.Digests(self.args.identities)
             self._test_inputs(digests)
             quant = _quantization(self.args.test_profile, self.args.model)
             if blockers := check_blockers(self.args.test_profile, quant, no_served=self.args.no_served):
@@ -1387,14 +1387,14 @@ class Check:
         out: Path,
         plan_id: str,
         attempt: int,
-        block: int,
+        block: int | None,
         *,
         seed: Path | None = None,
         seed_files: dict[str, str] | None = None,
         one_card_mask: str | None = None,
     ) -> Check:
         """Bind one round to an admitted directory, frozen digest and one-based attempt and block.
-        The copy owns its run history and counters. Copy mutable `seed` files and link keyed draft experts
+        Pass None to number standalone blocks within the attempt. Copy mutable `seed` files and link keyed draft experts
         per leg. Without a seed the server runs with caching disabled. One-card rounds receive the root
         mask bound during admission; other checks keep the ordinary first-mask-entry behaviour.
         Keep shared preflight inputs fixed through the round.
@@ -1403,7 +1403,7 @@ class Check:
         runner.out = out
         runner._plan_id = plan_id
         runner._attempt = attempt
-        runner._blocks = iter((block,))
+        runner._blocks = itertools.count(1) if block is None else iter((block,))
         runner._sequence = itertools.count()
         runner.runs = []
         runner._seed = seed
