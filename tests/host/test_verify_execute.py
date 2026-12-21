@@ -6,6 +6,7 @@ import json
 import multiprocessing
 import os
 import signal
+import subprocess
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -19,7 +20,7 @@ import pytest
 from engine.memory_plan import GIB, MIB
 from engine.models.qwen4exp import setup
 from engine.models.qwen4exp.tensors import from_tsv
-from tools import check, verify, verify_budget, verify_history, verify_report, verify_resume
+from tools import check, check_ctest, verify, verify_budget, verify_history, verify_report, verify_resume
 from tools.verify_files import digest, encode, parse, raw
 from tools.verify_hardware import Arm, Card, Inventory, Resources
 
@@ -29,6 +30,8 @@ HOST = Inventory("local", "driver", "runtime", "2,7", (FIRST, SECOND))
 RAM = Resources((FIRST.memory, SECOND.memory), 512 * GIB, 256 * GIB, 240 * GIB, 0, 2 * MIB)
 TABLE = from_tsv()
 REVISION = "a" * 40
+
+CTEST, GPU_TESTS = check.Check.ctest, check.Check.step2
 
 
 def _plan(
@@ -261,6 +264,32 @@ def _execute(
         if standalone:
             return verify.run_standalone(root, plan_id=offline_id, swap_limit=10, reconcile_reason=reconcile)
         return verify.execute_plan(root, offline_id, "first", reserve)
+
+
+def _ctest(monkeypatch: pytest.MonkeyPatch, outcome: Callable[[str], bool]) -> None:
+    """Run the real CTest wrapper against a fake `ctest` command. `outcome` says whether a suite's tests pass."""
+
+    def run(command: list[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+        assert command[0] == "ctest"
+        suite = "edges" if check.EDGE_TESTS in command else "gpu"
+        names = check_ctest.REQUIRED["flash-next"][suite]
+        if "--show-only=json-v1" in command:
+            found = {"kind": "ctestInfo", "version": {"major": 1}, "tests": [{"name": name} for name in names]}
+            return subprocess.CompletedProcess(command, 0, json.dumps(found).encode())
+        output = "PASS: 2 card(s)\nloaded in 1.0 s: 2 card(s), 48 layers\n"
+        failure = "" if outcome(suite) else "<failure/>"
+        cases = "".join(
+            f'<testcase name="{name}" status="run">{failure}<system-out>{output}</system-out></testcase>'
+            for name in names
+        )
+        Path(command[command.index("--output-junit") + 1]).write_text(f"<testsuite>{cases}</testsuite>")
+        return subprocess.CompletedProcess(command, 1 if failure else 0, b"")
+
+    monkeypatch.setattr(check_ctest.subprocess, "run", run)
+    encoder = MagicMock(return_value={"summary": "encoder rows match", "verdict": "pass"})
+    monkeypatch.setattr(check_ctest, "encoder", encoder)
+    monkeypatch.setattr(check.Check, "ctest", CTEST)
+    monkeypatch.setattr(check.Check, "step2", GPU_TESTS)
 
 
 def _build(tree: Path) -> Path:
@@ -987,6 +1016,18 @@ def test_kill_before_start_record_is_recoverable(
     assert len(state.completed) == 2
     assert state.last.elapsed > spent + 40
     assert verify_report.build(root)[0]["plan"]["cap"] == 200
+
+
+def test_resume_repeats_gpu_tests_with_their_own_logs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, probe, _, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args)
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    _ctest(monkeypatch, lambda _suite: True)
+    with pytest.raises(KeyboardInterrupt):
+        _execute(root, offline_id, plan, history=None, standalone=True, fail_leg=1)
+    assert _execute(root, offline_id, plan, history=None, standalone=True).completed
+    assert all((root / f"reservation-{number}/ctest-gpu.xml").exists() for number in (1, 2))
 
 
 def test_failed_start_record_leaves_no_reservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):

@@ -962,7 +962,7 @@ def _standalone_guard(
     *,
     lock_fd: int,
     resume_cap: float | None,
-) -> Generator[tuple[HostGuard, Callable[[], Boundary]]]:
+) -> Generator[tuple[HostGuard, Callable[[], Boundary], Path]]:
     # Include the cost of cleanup and interruptions outside the leg boundaries.
     boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     tracker = HostGuard.start(floor_gib, swap_limit)
@@ -1020,7 +1020,7 @@ def _standalone_guard(
     ):
         try:
             tracker.guard()
-            yield tracker, sample
+            yield tracker, sample, directory
         finally:
             publish(directory / "end.json", encode(asdict(tracker.boundary())))
 
@@ -1077,12 +1077,12 @@ def _image_digest() -> str:
     )
 
 
-def _check_args(offline: Plan, root: Path, target: verify_hardware.Target, floor_gib: float) -> argparse.Namespace:
+def _check_args(offline: Plan, out: Path, target: verify_hardware.Target, floor_gib: float) -> argparse.Namespace:
     inputs = offline.inputs
     skips = [f"{name}={reason}" for name, reason in sorted(inputs.get("skips", {}).items())]
     return argparse.Namespace(
         a=Path(inputs["a"]),
-        out=root,
+        out=out,
         model=Path(inputs["model"]),
         devices=len(target.cards),
         test_profile=inputs["profile"],
@@ -1151,7 +1151,7 @@ def _standalone_reservation(
             root, floor_gib, swap_limit, offline.inputs["cap"], reconcile_reason, lock_fd=lock_fd, resume_cap=resume_cap
         ) as held,
     ):
-        tracker, sample = held
+        tracker, sample, directory = held
         eligible = offline.admit_reserved(tracker.guard)
         target = eligible.target
         transport = "staged" if all(card.host_flag_polling for card in target.cards) else "peer"
@@ -1171,7 +1171,8 @@ def _standalone_reservation(
             inputs = offline.inputs
             b = Path(inputs["b"])
             require(Path.cwd().resolve() == b, "run from the candidate checkout")
-            runner = check.Check(_check_args(offline, root, target, floor_gib))
+            # CTest refuses to reuse a result file, so each reservation keeps its own GPU test logs.
+            runner = check.Check(_check_args(offline, directory, target, floor_gib))
             try:
                 runner.preflight()
                 runner.step2()
