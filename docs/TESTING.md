@@ -342,9 +342,10 @@ must match in bytes.
 certify a change. `standard` runs the three quick scenarios. `extended` adds the same-tokens, long, long-two and
 one-card boundaries. `investigation` takes an explicit `--cases` list and requires `--target`.
 
-`affected` starts with `standard`. For changes confined to scheduling or memory planning it adds
-`long-two`. Changes confined to the front end need only the quick comparison. Other serving changes,
-including unknown inputs, add both `long` and `long-two`. The plan fixes these groups before testing.
+`affected` starts with `standard`. It adds paired `long` and `long-two` for prompt work: paths under
+`frontend/`, `engine/`, `core/` or `kernels/` containing `prompt`, `prefill`, `chunk` or `prefix`,
+and `kernels/gemm*`. For a change outside those paths, a prompt or near-full claim adds only its
+named group. The plan fixes these groups before testing.
 Use `plan --check` for the full check with automatic confirmation. It keeps the required edges, even
 when the change does not need paired timings for them.
 
@@ -463,7 +464,7 @@ If a process was killed before it saved the outcome or reservation totals, use `
 --reconcile "confirmed process kill"` after confirming the interruption. The runner keeps the partial attempt
 for diagnosis. A separate process records when it detects the runner's exit. When `end.json` is missing,
 the time charge runs through that detection, excluding any later wait. Without a detection record the
-runner charges through the next reservation. Host swap counts through the next reservation in either case.
+runner charges time through the next reservation. In this mode it always charges swap through the next reservation.
 Recovery requires the original host and boot, a recorded starting point and continuous counters.
 
 Each `block-<block>-attempt-<attempt>` directory holds `start.json`, append-only `events.jsonl`, server logs,
@@ -473,7 +474,7 @@ digests. The report reads the run directory offline and writes `report.json` and
 attempts, candidate failures and per-scenario request medians. `pr.md` contains only the public verification
 section. `--format pr` prints it alone. Supply `--head` with the full PR commit to mark a stale comparison.
 Rendering succeeds even for a failed check. Read the first line for the result. Fixed suites collect one
-round per group. Their report names any group needing confirmation; a single round cannot prove a gain.
+round per group. A group that needs a repeat remains unfinished in a fixed suite.
 
 Before admission the report can show the plan and an early GPU test failure. Once `admission.json`
 exists, the report checks the saved offline plan against it. It also checks the frozen comparison
@@ -554,8 +555,8 @@ dies. The next worker waits for cleanup. If another server owns the port, free i
 same piece. A port conflict does not count as a failure of either build.
 
 If `end.json` is missing, recovery uses the stop time and swap counter from a separate observer and
-the saved samples. If the observer left no record and swap moved, recovery stops: the next reading
-includes work by other jobs. With no movement it charges only time through reacquisition. A broken seal, changed
+the saved samples. If the observer left no record, charge all swap through reacquisition. This can
+include other jobs. If that exceeds the limit, start a new check. A broken seal, changed
 evidence or a breached swap limit stops recovery. Time already used counts against the cap.
 
 ### Freeze a comparison
@@ -696,8 +697,8 @@ served drafter are independent. DFlash needs
 | Step | What runs | Stops the change when |
 | --- | --- | --- |
 | 2. GPU tests | `ctest -L gpu` without `api_test`, `vision_test` and `encoder_test` | any fails |
-| 3. Quick round | short, four and mixed in one deployed ABBA group; repeat once for a disputed result or a decode claim | a run fails, or a loss persists or remains unresolved |
-| 4. Claim | `--claim decode` uses short's decode tokens/s. `prompt` uses long's time to first token at one slot. `near-full` uses long-two's last completion. `--rounding` adds `kl_test --ab` between both arms' dumps | a loss or no confirmed gain |
+| 3. Quick round | short, four and mixed in one deployed ABBA group; [repeat once if needed](#reading-a-comparison) | a run fails or the group shows a regression |
+| 4. Claim | `--claim decode` uses quick's group decode speed. `prompt` and `near-full` use group time to first token for long and long-two respectively. `--rounding` adds `kl_test --ab` between both arms' dumps | a regression or a failed test |
 | 5. Edges | `api_test`, `vision_test`, `encoder_test`; then same-tokens, long, long-two, one-card on B. Pair affected long groups as for `affected`. Reuse step 4's groups | any fails; long's first token is over 1% later than main's |
 
 With `--rounding`, both arms decode the KL set one token at a time. For `--claim prompt` the check also compares
@@ -725,27 +726,43 @@ against stored main suffice for the quick checks. The grouping control uses the 
 ### Reading a comparison
 
 The direct check and the piece workers use the same rule. The runner compares the two clean Git trees,
-including the dependency lock, and their CMake settings. The servers get the same engine flags. The loaded
+including the dependency lock. Tests, licence, CI, reference files and docs outside `docs/model/` do
+not change serving. Build settings include compiler records, tool versions and the ggml path.
+Byte-identical engine libraries and kernels settle the native comparison even when build settings
+differ. The report says which inputs decided it. The servers get the same engine flags. The loaded
 drafter must match the selected one on both sides. Matching serving inputs get observations without a speed
 verdict or repeat. Unknown inputs count as changed. A missing drafter observation cannot prove a gain.
 
-Compare each request by scenario, ID and mode in the same group. When output lengths differ, show total
-time and gaps for context and judge first token and decode separately. For drafting, compare each source's
-acceptance, drafts kept per window and time per window. No verified drafts means no rate for that source.
+Set `--margin PERCENT` before the run (default 5, one part in twenty of throughput or waiting time).
+The plan fixes the margin. A clean result means no loss of that size or more was shown. This check catches
+large slowdowns across requests. It can miss a slowdown around 5% and often misses smaller ones.
 
-One round gives one effect: the difference in mean log times, B minus A. Reverse the sign for rates.
-Acceptance uses A minus B in percentage points. Positive means worse. The range of A on that scale,
-including matching stored A runs, estimates local variation. It can rest on just two samples.
-The report adds that range to the mean loss to show how much loss could remain unresolved.
-This is a screening rule, not a confidence interval.
+Each group has two measures: decode speed and time to first token. Match requests by scenario, ID, mode
+and input length. For each request average the two paired log ratios in ABBA order, A/B for speed and B/A
+for time. Take the median across requests, then the mean across rounds. Positive means worse. Requests
+share a server and do not count as independent samples.
 
-Repeat only the group with a loss beyond that range, a metric worse on every request, falling acceptance
-or a gain to confirm. Keep both rounds. A loss beyond the range in both rounds with every B worse than
-every fresh A is a regression. A smaller loss on every request in both rounds is a likely regression.
-Investigate either. An isolated warning that persists without clear separation is inconclusive.
-There is no third round. `--min-gain` sets the smallest useful improvement in percent before the check
-(default zero). Both rounds must beat it by more than the local variation. A gain cannot clear a
-regression elsewhere or a missing test.
+Estimate noise from the two A legs and the two B legs of each round, plus pairs of matching stored A runs.
+For each pair take the median log ratio across requests. Divide the root mean square of these values by
+√2. Use at least half the log margin, then divide by the square root of the round count. Allow at least
+half the difference between rounds. The report converts the measured change and the loss plus this
+allowance back to percentages. The possible loss is an estimate, not a confidence limit.
+
+Repeat the group once if either loss reaches half its log margin. A missing repeat leaves the result
+unfinished. A regression needs a loss in both rounds on the same measure, with the average above the
+allowance and at least half the log margin. Otherwise the result is inconclusive if either possible
+loss reaches the margin. The [hard limits](#checking-a-change) still apply.
+
+`--min-gain PERCENT` sets the minimum useful improvement for a named claim (default zero). The group
+gain must beat it after subtracting the same allowance. A claim alone never triggers a repeat.
+Review a measure worse on every request, even by a little. Individual changes, total time, gaps and
+drafting counters provide context. They do not decide the group result or request another round.
+The report names requests whose observed main range spans a 10% drop in speed or rise in waiting time.
+
+A regression stops the check and exits 1. An inconclusive result, an unfinished repeat in a fixed
+suite or an unconfirmed claim lets the remaining work run. The last worker, `run`, `resume` or
+the direct check then exits 4 (**needs a decision**). Clean or unchanged serving inputs exit 0
+if the tests pass and any claim is confirmed. Coverage stays partial when a test is left out.
 
 | Configuration | Flags |
 | --- | --- |
