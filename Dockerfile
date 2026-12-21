@@ -104,7 +104,11 @@ COPY core/models/qwen4exp/kernel_sizes.h core/models/qwen4exp/layout.h \
 COPY core/models/qwen4/kernel_sizes.h core/models/qwen4/layout.h \
      core/models/qwen4/vision_sizes.h \
      core/models/qwen4/
-RUN printf 'cmake_minimum_required(VERSION 3.25)\nproject(kernels NONE)\ninclude(cmake/kernels.cmake)\nadd_subdirectory(kernels)\n' \
+# The standalone exchange benchmark registers its kernel in core/tests, outside kernels/.
+COPY core/tests/nemochonk_exchange.cl core/tests/
+RUN printf '%s\n' 'cmake_minimum_required(VERSION 3.25)' 'project(kernels NONE)' \
+      'include(cmake/kernels.cmake)' 'add_subdirectory(kernels)' \
+      'engine_add_kernel_module(nemochonk_exchange SOURCE core/tests/nemochonk_exchange.cl)' \
       > CMakeLists.txt \
  && cmake -S /opt/c0ven -B /tmp/kbuild -G Ninja \
  && ninja -C /tmp/kbuild \
