@@ -83,8 +83,6 @@ static inline void mx_pairs(__local ushort *pairs) {
 
 #if GRID_BYTES > 0
 #define GRID_PARAM , __local const uchar *grid
-#define GRID_ONLY_PARAM __local const uchar *grid
-#define GRID_ONLY_ARG grid
 #define GRID_ARG , grid
 #if QTYPE == QT_MXFP4
 #define LOAD_GRID(src)                                                                      \
@@ -102,8 +100,6 @@ static inline void mx_pairs(__local ushort *pairs) {
 #endif
 #else
 #define GRID_PARAM
-#define GRID_ONLY_PARAM void
-#define GRID_ONLY_ARG
 #define GRID_ARG
 #define LOAD_GRID(src)
 #endif
@@ -428,9 +424,6 @@ static inline float unit_dot(const uint w[8], const uint q[8], float lo, float h
 // word's bytes b0 b1 b2 b3 become pairs (b0, b2) and (b1, b3): OR-ing bytes into 0x6400 gives halves 1024 + b, two at
 // once. So values come in sigma order per 4, and so must the activations (p_moe_scatter's x, qgemm.cl's h).
 
-// sigma: swaps the middle two of every four. Its own inverse.
-static inline uint sigma4(uint i) { return (i & ~3u) | ((i & 1u) << 1) | ((i >> 1) & 1u); }
-
 // Unsigned bytes (magnitudes) to two half2 words, (b0, b2) and (b1, b3), each times sc, with the sign bits of
 // `signs` (bit j for byte j) applied.
 static inline void mag4_pairs(uint x, uint signs, half sc, uint *p0, uint *p1) {
@@ -442,71 +435,11 @@ static inline void mag4_pairs(uint x, uint signs, half sc, uint *p0, uint *p1) {
   *p1 = as_uint(b * (half2)sc) ^ m1;
 }
 
-// Signed bytes, times sc, minus mn.
-static inline void int4_pairs(uint x, half sc, half mn, uint *p0, uint *p1) {
-  x ^= 0x80808080u;
-  half2 a = as_half2((x & 0x00ff00ffu) | 0x64006400u) - (half2)(1152.0h);
-  half2 b = as_half2(((x >> 8) & 0x00ff00ffu) | 0x64006400u) - (half2)(1152.0h);
-  *p0 = as_uint(a * (half2)sc - (half2)mn);
-  *p1 = as_uint(b * (half2)sc - (half2)mn);
-}
-
-static inline void decode_unit_pairs(__global const uchar *W, ulong n, ulong k, uint s, uint p[16] GRID_PARAM) {
-#if QTYPE == QT_IQ2_S
-  __global const uchar *qs = FIELD(0, k) + 4 * s;
-  uint signs = dec_u32(FIELD(1, k) + 4 * s);
-  uint qh = FIELD(2, k)[s];
-  uint sc = FIELD(3, k)[s];
-  float d = ld_half(FIELD(4, k)) * 0.25f;
-  half dl = convert_half(d * (0.5f + (float)(sc & 15))), dh = convert_half(d * (0.5f + (float)(sc >> 4)));
-  __attribute__((opencl_unroll_hint)) for (uint g = 0; g < 4; g++) {
-    uint idx = qs[g] | (((qh >> (2 * g)) & 3) << 8);
-    uint2 e = *(__local const uint2 *)(grid + 8 * idx);
-    uint sg = signs >> (8 * g);
-    half dg = g < 2 ? dl : dh;
-    mag4_pairs(e.x, sg & 15, dg, &p[4 * g], &p[4 * g + 1]);
-    mag4_pairs(e.y, (sg >> 4) & 15, dg, &p[4 * g + 2], &p[4 * g + 3]);
-  }
-#elif QTYPE == QT_IQ3_XXS
-  __global const uchar *qs = FIELD(0, k) + 8 * s;
-  uint aux = dec_u32(FIELD(1, k) + 4 * s);
-  half dg = convert_half(ld_half(FIELD(2, k)) * (0.5f + (float)(aux >> 28)) * 0.5f);
-  __local const uint *g = (__local const uint *)grid;
-  __attribute__((opencl_unroll_hint)) for (uint l = 0; l < 4; l++) {
-    uint s7 = (aux >> (7 * l)) & 127;
-    uint sg = s7 | ((popcount(s7) & 1) << 7);
-    mag4_pairs(g[qs[2 * l]], sg & 15, dg, &p[4 * l], &p[4 * l + 1]);
-    mag4_pairs(g[qs[2 * l + 1]], sg >> 4, dg, &p[4 * l + 2], &p[4 * l + 3]);
-  }
-#elif QTYPE == QT_IQ3_S
-  __global const uchar *qs = FIELD(0, k) + 8 * s;
-  uint signs = dec_u32(FIELD(1, k) + 4 * s);
-  uint qh = FIELD(2, k)[s];
-  uint sc = (FIELD(3, k)[s / 2] >> (4 * (s & 1))) & 15;
-  half dg = convert_half(ld_half(FIELD(4, k)) * (float)(1 + 2 * sc));
-  __local const uint *g = (__local const uint *)grid;
-  __attribute__((opencl_unroll_hint)) for (uint l = 0; l < 4; l++) {
-    uint sg = signs >> (8 * l);
-    uint i0 = qs[2 * l] | (((qh >> (2 * l)) & 1) << 8);
-    uint i1 = qs[2 * l + 1] | (((qh >> (2 * l + 1)) & 1) << 8);
-    mag4_pairs(g[i0], sg & 15, dg, &p[4 * l], &p[4 * l + 1]);
-    mag4_pairs(g[i1], (sg >> 4) & 15, dg, &p[4 * l + 2], &p[4 * l + 3]);
-  }
-#else
-  uint w[8];
-  float lo, hi, mn, mh;
-  decode_unit(W, n, k, s, w, &lo, &hi, &mn, &mh GRID_ARG);
-  half hl = convert_half(lo), hh = convert_half(hi), hm = convert_half(mn), hmh = convert_half(mh);
-  __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 8; i++)
-    int4_pairs(w[i], i < 4 ? hl : hh, i < 4 ? hm : hmh, &p[2 * i], &p[2 * i + 1]);
-#endif
-}
-
 
 // ---------------------------------------------------------------------------------------------------------------
 // The experts' types split into unit_raw (a unit's raw fields) and raw_pairs (decoding them), so a kernel loads the
-// next unit while it decodes this one. Only quant_pairs_sigma's types (shared/quant.h) decode to pairs: IQ4_NL, IQ4_XS
-// and Q2_0 are faster decoded to bytes (an unrecorded probe), so their raw_pairs branches below are not built.
+// next unit while it decodes this one. Only IQ2_S, IQ3_XXS and IQ3_S decode through raw_pairs; IQ4_NL and Q2_0 use
+// raw_words instead.
 #if QTYPE == QT_IQ2_S || QTYPE == QT_IQ3_XXS || QTYPE == QT_IQ3_S || QTYPE == QT_IQ4_NL || QTYPE == QT_IQ4_XS || \
     QTYPE == QT_Q2_0
 static inline uint8 unit_raw(__global const uchar *W, ulong n, ulong k, uint s) {
@@ -722,8 +655,7 @@ static inline uint8 unit_raw_in(__global const uchar *W, ulong n, ulong k, uint 
 
 static inline half h_of(uint bits) { return as_half((ushort)bits); }
 
-// tbl: lane i holds the codebook's value i as a half (IQ4_NL and IQ4_XS), for shuffles by nibble.
-static inline void raw_pairs(uint8 r, uint p[16], half tbl GRID_PARAM) {
+static inline void raw_pairs(uint8 r, uint p[16] GRID_PARAM) {
 #if QTYPE == QT_IQ2_S
   float d = (float)h_of(r.s3) * 0.25f;
   uint sc = r.s2 >> 8, qh = r.s2 & 255;
@@ -759,41 +691,6 @@ static inline void raw_pairs(uint8 r, uint p[16], half tbl GRID_PARAM) {
     mag4_pairs(g[i0], sg & 15, dg, &p[4 * l], &p[4 * l + 1]);
     mag4_pairs(g[i1], (sg >> 4) & 15, dg, &p[4 * l + 2], &p[4 * l + 3]);
   }
-#elif QTYPE == QT_IQ4_NL || QTYPE == QT_IQ4_XS
-#if QTYPE == QT_IQ4_NL
-  half2 d2 = (half2)h_of(r.s4);
-#else
-  half2 d2 = (half2)convert_half((float)h_of(r.s5) * (float)((int)r.s4 - 32));
-#endif
-  // Byte j holds value j (low nibble) and value j + 16 (high nibble); pairs in sigma order: (v0, v2), (v1, v3), ...
-  __attribute__((opencl_unroll_hint)) for (uint i = 0; i < 4; i++) {
-    uint x = r[i];
-    __attribute__((opencl_unroll_hint)) for (uint hn = 0; hn < 2; hn++) {
-      uint sh = 4 * hn;
-      half a0 = XMX_IQ4_GET(tbl, grid, (x >> sh) & 15), a2 = XMX_IQ4_GET(tbl, grid, (x >> (16 + sh)) & 15);
-      half a1 = XMX_IQ4_GET(tbl, grid, (x >> (8 + sh)) & 15), a3 = XMX_IQ4_GET(tbl, grid, (x >> (24 + sh)) & 15);
-      p[8 * hn + 2 * i] = as_uint((half2)(a0, a2) * d2);
-      p[8 * hn + 2 * i + 1] = as_uint((half2)(a1, a3) * d2);
-    }
-  }
-#elif QTYPE == QT_Q2_0
-  // Value j is bits 2 (j mod 4) of byte j / 4, y = (q - 1) d: from byte b, the pairs (v0, v2) and (v1, v3).
-  half2 d2 = (half2)h_of(r.s2);
-  __attribute__((opencl_unroll_hint)) for (uint b = 0; b < 8; b++) {
-    uint x = ((b < 4 ? r.s0 : r.s1) >> (8 * (b & 3))) & 255;
-    uint e0 = (x & 0x03u) | ((x & 0x30u) << 12), e1 = ((x >> 2) & 0x03u) | (((x >> 2) & 0x30u) << 12);
-    p[2 * b] = as_uint((as_half2(e0 | 0x64006400u) - (half2)(1025.0h)) * d2);
-    p[2 * b + 1] = as_uint((as_half2(e1 | 0x64006400u) - (half2)(1025.0h)) * d2);
-  }
-#endif
-}
-
-// The codebook's values as halves, one per lane (IQ4 types): for raw_pairs' shuffles.
-static inline half raw_table(GRID_ONLY_PARAM) {
-#if QTYPE == QT_IQ4_NL || QTYPE == QT_IQ4_XS
-  return convert_half((float)((__local const char *)grid)[sg_lane()]);
-#else
-  return 0.0h;
 #endif
 }
 #endif

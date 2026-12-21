@@ -58,9 +58,6 @@ static inline void xmx_a8_store(__local const float *row32, __global uchar *a, u
   if (lane == 0) ((__global float *)(a + K))[u] = d;
 }
 
-// Under SIMD8 a 16-entry codebook spans two sub-groups, so read directly from SLM instead of shuffling across 16 lanes.
-#define XMX_IQ4_GET(tbl, grid, idx) ((void)(tbl), convert_half((float)((__local const char *)(grid))[(idx)]))
-
 // Loads 2 indexer rows (4 heads per row, 16 dimensions) from q[row][d][h]; H == 4 puts d = 2*lane and 2*lane+1
 // consecutively in one 16-byte load.
 static inline xmx_a_t xmx_idx_qa(__global const ushort *q, uint row0, uint row1, uint s, uint D, uint H) {
