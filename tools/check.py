@@ -1595,20 +1595,29 @@ class Check:
     def times(self, runs: Sequence[Run], arm: str, scenario: str, first_token: bool = False) -> list[float]:
         return [r.first_token(scenario) if first_token else r.seconds(scenario) for r in runs if r.arm == arm]
 
-    def step2(self) -> Step:
-        if self.qwen4:
-            gpu = self.ctest("gpu", ["-L", "gpu", "-R", QWEN4_GPU_TESTS])
+    def gpu_suite(self, name: str) -> str:
+        """Run one required CTest suite. Return its summary or raise Stop on failure, ValueError for other names."""
+        if name == "gpu":
+            args = ["-R", QWEN4_GPU_TESTS] if self.qwen4 else ["-E", NON_FLASH_GPU_TESTS]
+            return self.ctest("gpu", ["-L", "gpu", *args])
+        if self.qwen4 and name == "matvec":
             # The other shared tests keep their fixtures; matvec can read rows from the Qwen4 shard.
-            matvec = self.ctest(
+            return self.ctest(
                 "matvec", ["-L", "gpu", "-R", "^matvec_test$"], extra_env={"FLASH_MODEL": str(self.args.model)}
             )
+        raise ValueError(f"unknown GPU suite: {name}")
+
+    def step2(self) -> Step:
+        gpu = self.gpu_suite("gpu")
+        if self.qwen4:
+            matvec = self.gpu_suite("matvec")
             return Step(
                 "2. GPU tests", "Qwen4 and shared GPU tests; matvec with Qwen4 rows", f"{gpu}; matvec: {matvec}"
             )
         return Step(
             "2. GPU tests",
             f"`ctest -L gpu -E '{NON_FLASH_GPU_TESTS}'`",
-            self.ctest("gpu", ["-L", "gpu", "-E", NON_FLASH_GPU_TESTS]),
+            gpu,
         )
 
     def b_against(self, run: Run, stored: Sequence[Run]) -> Run:
