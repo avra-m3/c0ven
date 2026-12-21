@@ -21,11 +21,13 @@ MAX_SERVE_CARDS = 2
 _TYPE = {"BF16": 30, "F32": 0, "U8": 256}
 
 
-def draft_dir(model: Path, table_cache: Path | None = None) -> Path | None:
-    """Return the model path when the checkpoint carries an embedded MTP block."""
+def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
+    """Return the model path for embedded MTP on two cards. Read fresh headers regardless of table_cache."""
+    if cards != 2:
+        return None
     try:
         table = read_table(model, draft=False)
-    except (OSError, ValueError, KeyError, TypeError):
+    except OSError, ValueError, KeyError, TypeError:
         return None
     return model if any(t.name.startswith("mtp_") for t in table.tensors) else None
 

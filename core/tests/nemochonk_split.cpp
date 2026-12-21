@@ -150,7 +150,9 @@ void check_draft(ze::Runtime &rt, const Weights &w, const Manifest &m, const cha
   ze::List q0(rt, 0, ze::List::immediate, true), q1(rt, 1, ze::List::immediate, true);
   std::ifstream in(path, std::ios::binary);
   const auto trunk = check_trunk(w, load, {&q0, &q1}, in, true);
-  require(trunk + ids * half == draft, "draft allocation mismatch");
+  // Residency loads the checkpoint. Serving also packs each card's half of the BF16 output matrix.
+  const auto head = w.tensors.at("output.weight").data.bytes / 2 / sizeof(uint16_t) / 32 * 17;
+  require(trunk + ids * half + head == draft, "draft allocation mismatch");
   std::array<std::vector<uint8_t>, 2> actual;
   for (auto &buf : actual) buf.resize(half);
   std::vector<uint8_t> ref(2 * half);
@@ -184,7 +186,7 @@ void check_draft(ze::Runtime &rt, const Weights &w, const Manifest &m, const cha
   }
   require(gpu == m.gpu && host == m.host && disk == m.disk, "target placement mismatch");
   for (uint32_t c : {0u, 1u})
-    require(rt.device_bytes(c) == m.trunk + m.gpu + draft, "planner mismatch on GPU " + std::to_string(c));
+    require(rt.device_bytes(c) + head == m.trunk + m.gpu + draft, "planner mismatch on GPU " + std::to_string(c));
   std::cout << "PASS: draft trunk/card=" << trunk << " packed/card=" << ids * half << " experts=" << ids
             << " device0_B=" << rt.device_bytes(0) << " device1_B=" << rt.device_bytes(1) << std::endl;
 }

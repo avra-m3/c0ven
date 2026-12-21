@@ -41,8 +41,8 @@ class ModelSetup(Protocol):
         PlanError when the options do not fit."""
         ...
 
-    def draft_dir(self, model: Path, table_cache: Path | None = None) -> Path | None:
-        """The drafter for `model`, a directory or the model GGUF itself when it embeds an MTP block; None: none."""
+    def draft_dir(self, model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
+        """The drafter for `model` on this many cards, or None. Embedded drafts use the model's own path."""
         ...
 
     def vision_file(self, model: Path) -> Path | None:
