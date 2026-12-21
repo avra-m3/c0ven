@@ -20,6 +20,7 @@
 #include "load/safetensors.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
+#include "models/nemochonk/gemm.h"
 #include "models/nemochonk/head.h"
 #include "models/nemochonk/mixers.h"
 #include "models/nemochonk/moe.h"
@@ -144,7 +145,7 @@ class Nano final : public Model, public NativeDraft {
   Residency weights;
   Connections hc;
   std::optional<Pair> pair;
-  std::array<std::optional<Pair>, kRows> decode_cache;
+  std::array<std::array<std::optional<Pair>, kRows>, 2> decode_cache;
   Pair *active_pair = nullptr;
   int32_t *host_tokens = nullptr;
   uint32_t *host_live = nullptr;
@@ -391,7 +392,7 @@ class Nano final : public Model, public NativeDraft {
               << t.staged_host << '\t' << t.staged_disk << '\t' << t.copy_bytes << '\t' << t.copy_ms << '\t'
               << t.read_copy_overlap_ms << '\t' << t.stage_wait_ms << '\t' << t.staged_gpu_ms << '\n';
     };
-    const bool can_cache = chain && batch && !batch->window && history.empty() &&
+    const bool can_cache = chain && batch &&
                            !trace.is_open() && !parity && !detail && !times.is_open() && !split;
     bool is_sparse = false;
     if (can_cache) {
@@ -402,8 +403,12 @@ class Nano final : public Model, public NativeDraft {
     if (use_cache) {
       std::copy_n(tokens, n, host_tokens);
       *host_live = n;
-      auto &slot_pair = decode_cache[n - 1];
+      auto &slot_pair = decode_cache[batch->window ? 1 : 0][n - 1];
       if (slot_pair.has_value()) {
+        if (!history.empty()) {
+          for (uint32_t i = 0; i < n; ++i)
+            captured.push_back({batch->rows[i].slot, batch->rows[i].pos, tokens[i]});
+        }
         mixers.prepare_decode(n, *batch);
         moe.prepare_decode(n, bench);
         const auto recorded = Clock::now();
@@ -702,12 +707,19 @@ class Nano final : public Model, public NativeDraft {
         h.rms(q, n, d.norm, "mtp_norm_h", d.block);
       else
         h.rms(q, n, d.residual, "mtp_norm_e", d.block);
-      const void *none = nullptr;
-      for (uint32_t r = 0; r < n; r += 8)
-        q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16"),
-                 {h.trunk().at("mtp_linear.weight"), E, E, E, d.block + r * E, d.counts + r / 8,
-                  d.partial + r * E, E, 0u, 1.f, E, 4u, none}, E / 16, 1, 1, 64);
-      pair->reduce(h.card, 1, d.partial, d.remote, lanes[1 - h.card].remote, d.shortcut, n * E);
+      if (n <= kRows && !replay) {
+        project_bf16(q, lib, h.card, h.trunk().at("mtp_linear.weight"), E, E, n, d.counts, nullptr, d.block,
+                     d.partial, E, nullptr, d.partial, 0u, lanes[1 - h.card].remote);
+        pair->reduce_y2(h.card, 1, d.partial, d.remote, d.shortcut, n * E);
+      } else {
+        const void *none = nullptr;
+        for (uint32_t r = 0; r < n; r += 8)
+          q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16"),
+                   {h.trunk().at("mtp_linear.weight"), E, E, E, d.block + r * E, d.counts + r / 8,
+                    d.partial + r * E, E, 0u, 1.f, E, 4u, none}, E / 16, 1, 1, 64);
+        pair->reduce(h.card, 1, d.partial, d.remote, lanes[1 - h.card].remote, d.shortcut, n * E);
+      }
+      if (!replay) h.rms(q, n, d.shortcut, "mtp_layers.0.attention_norm", d.norm);
     });
     flush();
     if (replay) {
@@ -722,11 +734,11 @@ class Nano final : public Model, public NativeDraft {
       peer.copy(staging.data(), b.block, bytes);
       peer.synchronize();
       trace.write(staging.data(), bytes);
+      record([&](ze::List &q, Lane &d, const Connections &h) {
+        h.rms(q, n, d.shortcut, "mtp_layers.0.attention_norm", d.norm);
+      });
+      flush();
     }
-    record([&](ze::List &q, Lane &d, const Connections &h) {
-      h.rms(q, n, d.shortcut, "mtp_layers.0.attention_norm", d.norm);
-    });
-    flush();
     if (prompt && !replay) {
       mixers.store_history(slot, pos, n, a.norm, b.norm);
       return {};
@@ -755,7 +767,7 @@ class Nano final : public Model, public NativeDraft {
           if (!prompt) q.copy(d.draft_hidden[replay ? depth % 2 : bank], d.norm, bytes);
         }
       });
-      flush();
+      if (replay || !final) flush();
     };
     add(false);
     if (replay) dump(trace, a.residual, bytes);
