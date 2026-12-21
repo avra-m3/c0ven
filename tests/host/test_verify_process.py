@@ -83,6 +83,7 @@ def checkout(tree: Path, *, slow: bool = False) -> None:
             }.get(name, "PASS")
             executable.write_text(f"""#!/bin/sh
 echo {name} >> "$CALLS"
+echo 'C0VEN MOCK TEST'
 if [ "{name}" = ze_smoke_test ]; then
     sleep "${{DELAY:-0}}"
     [ -z "$FAIL_GPU" ] || exit 1
@@ -465,18 +466,32 @@ def test_mock_check_reports(job: Path):
     pin = prepare(job)
     invoke(*piece(job, pin, "gpu"))
     invoke(*piece(job, pin, "block:1"))
-    for original in (job / "reservation-1/suite", job / "block-1-attempt-1"):
+    suite = job / "reservation-1/suite"
+    block = job / "block-1-attempt-1"
+    for original in (
+        suite,
+        block,
+        suite / "ctest-gpu.log",
+        suite / "ctest-gpu.xml",
+        block / "metrics-01-four.json",
+        block / "host-01.json",
+        block / "server-1-01-A-deployed.log",
+    ):
         path = job.parent / original.name
-        shutil.copytree(original, path)
+        if original.is_file():
+            path.mkdir()
+            shutil.copyfile(original, path / original.name)
+        else:
+            shutil.copytree(original, path)
+            rows = (path / "results.jsonl").read_text().splitlines()
+            assert rows
+            assert all(json.loads(row)["simulated"] is True for row in rows)
+            if (path / "summary.md").exists():
+                assert "Mock run" in (path / "summary.md").read_text()
         cmd = [sys.executable, "-m", "tools.check_report", str(path)]
         result = subprocess.run([*cmd, "--format", "pr"], capture_output=True, text=True, check=False)
         assert result.returncode == 2
         assert "mock" in result.stderr.lower()
-        rows = (path / "results.jsonl").read_text().splitlines()
-        assert rows
-        assert all(json.loads(row)["simulated"] is True for row in rows)
-        if (path / "summary.md").exists():
-            assert "Mock run" in (path / "summary.md").read_text()
         out = job.parent / f"report-{path.name}"
         invoke(*cmd, "--out", str(out))
         assert read(out / "report.json")["simulated"]

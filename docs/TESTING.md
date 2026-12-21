@@ -289,7 +289,9 @@ The test substitutes these inputs:
 
 The test port must match in the plan and worker environment. Mock runs have a separate build
 profile and timing history. Their policy, result rows and reports mark them as simulated.
-`tools.check_report` refuses PR output for mock results.
+`tools.verify_report` and `tools.verify_history` reject changes to the saved mock policy or
+offline mode. `tools.check_report` labels unedited mock files, including individual test logs,
+test results and metrics, and refuses PR output for them. It does not verify edited copies.
 
 ## Planning a comparison offline
 

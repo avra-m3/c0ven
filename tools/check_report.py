@@ -270,6 +270,18 @@ def _relative(root: Path, value: object) -> object:
     return value
 
 
+def _mock_file(path: Path) -> bool:
+    if path.match("ctest-*.log") or path.match("ctest-*.xml"):
+        with path.open("rb") as stream:
+            return any(b"C0VEN MOCK TEST" in line for line in stream)
+    if path.match("server-*.log"):
+        with path.open("rb") as stream:
+            return any(b"frontend.engine starting the engine:" in line and b"--backend mock" in line for line in stream)
+    if path.match("metrics-*.json") or path.match("host*.json"):
+        return bool(re.search(rb'"(?:version|backend)"\s*:\s*"mock"', path.read_bytes()))
+    return False
+
+
 def _archive(
     root: Path, label: str, inventory: Inventory, summary: _Summary, head: str | None
 ) -> tuple[Record, PublicCheck]:
@@ -282,8 +294,10 @@ def _archive(
             summary.simulated = True
     for source in evidence.sources:
         saved = source.directory / "summary.md"
-        if any("simulated" in row.data for row in source.rows) or (
-            saved in source.files and saved.read_text(errors="replace").startswith("**Mock run.")
+        if (
+            any("simulated" in row.data for row in source.rows)
+            or (saved in source.files and saved.read_text(errors="replace").startswith("**Mock run."))
+            or any(map(_mock_file, source.files))
         ):
             summary.simulated = True
     if not any(source.files for source in evidence.sources):

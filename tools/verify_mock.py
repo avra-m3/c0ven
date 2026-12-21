@@ -65,7 +65,8 @@ class MockCheck(check.Check):
     def ctest(self, name: str, args: Sequence[str], *, extra_env: dict[str, str] | None = None) -> str:
         # Even an interrupted suite can leave a readable test log.
         self.write({"note": "mock suite", "suite": name})
-        return super().ctest(name, args, extra_env=extra_env)
+        # Keep the fixture's marker in the text log even for passing tests.
+        return super().ctest(name, [*args, "--verbose"], extra_env=extra_env)
 
     def command(self, arm: str, config: str) -> list[str]:
         return command(self.tree(arm), self.args.model, self.args.port)
