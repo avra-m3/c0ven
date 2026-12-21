@@ -21,9 +21,13 @@ MAX_SERVE_CARDS = 2
 _TYPE = {"BF16": 30, "F32": 0, "U8": 256}
 
 
-def draft_dir(model: Path, table_cache: Path | None = None) -> None:
-    """No separate draft model is loaded for this text checkpoint."""
-    return None
+def draft_dir(model: Path, table_cache: Path | None = None) -> Path | None:
+    """Return the model path when the checkpoint carries an embedded MTP block."""
+    try:
+        table = read_table(model, draft=False)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return model if any(t.name.startswith("mtp_") for t in table.tensors) else None
 
 
 def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> CheckpointRule:

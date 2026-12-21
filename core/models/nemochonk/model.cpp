@@ -16,6 +16,7 @@
 #include <optional>
 
 #include "api/candidates.h"
+#include "api/drafter.h"
 #include "load/safetensors.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
@@ -34,6 +35,106 @@ using Batch = std::vector<Candidates>;
 constexpr uint32_t E = Router::E, V = 262144, ffn_tile = 1024;
 
 [[noreturn]] void unsupported() { throw std::runtime_error("unsupported Nano operation"); }
+
+class NanoDrafter final : public Drafter {
+ public:
+  NanoDrafter(NativeDraft &nano, uint32_t slots, uint32_t max_ctx, uint32_t vocab)
+      : Drafter(slots, max_ctx, vocab), nano_(nano) {}
+  DraftInputs inputs() const override { return {true, true, true, {}}; }
+  uint32_t default_tokens() const override { return 3; }
+  uint32_t max_tokens() const override { return 3; }
+
+ private:
+  void reset_state(DraftSequence seq, uint32_t first) override { nano_.draft_start(seq.slot, first); }
+
+  std::vector<Proposal> propose(TargetRows target, std::span<const ConfirmedRun> runs,
+                                std::span<const DraftRequest> requests, ProposalSampler &sampler) override {
+    std::vector<Proposal> out(requests.size());
+    std::array<StepIn, kRows> rows;
+    std::array<uint32_t, kRows> from, last;
+    if (requests.size() > last.size()) throw std::invalid_argument("too many Nano MTP requests");
+    last.fill(UINT32_MAX);
+    uint32_t n = 0;
+    for (const auto &run : runs) {
+      const auto input = target.rows.subspan(run.row0 - target.first, run.n);
+      int32_t successor = run.successor;
+      size_t req_idx = requests.size();
+      for (size_t i = 0; i < requests.size(); i++)
+        if (requests[i].sequence == run.sequence) {
+          successor = requests[i].anchor;
+          req_idx = i;
+        }
+      if (target.source == RowSource::prompt) {
+        // Nano::publish() already filled every nonterminal prompt pair; catchup only needs the terminal row.
+        if (successor != kNoToken) {
+          if (n >= rows.size()) throw std::invalid_argument("too many Nano MTP prompt rows");
+          if (req_idx < requests.size()) last[req_idx] = n;
+          rows[n] = {run.sequence.slot, input.back().pos, successor};
+          from[n++] = run.row0 + run.n - 1;
+        }
+      } else {
+        if (run.n > rows.size() - n) throw std::invalid_argument("too many Nano MTP decode rows");
+        if (req_idx < requests.size()) last[req_idx] = n + run.n - 1;
+        for (uint32_t k = 0; k < run.n; k++) {
+          const int32_t next = k + 1 < run.n ? input[k + 1].token : successor;
+          if (next == kNoToken) break;
+          rows[n] = {run.sequence.slot, input[k].pos, next};
+          from[n++] = run.row0 + k;
+        }
+      }
+    }
+    std::vector<uint32_t> keep, live;
+    for (uint32_t i = 0; i < requests.size(); i++) {
+      if (!requests[i].max_tokens)
+        out[i].stop = ProposalStop::budget;
+      else if (last[i] != UINT32_MAX)
+        keep.push_back(last[i]), live.push_back(i);
+    }
+    Batch candidates;
+    if (n) candidates = nano_.mtp_catchup(rows.data(), n, keep, from.data());
+    for (const auto &run : runs)
+      if (run.successor == kNoToken &&
+          std::none_of(requests.begin(), requests.end(), [&](const auto &r) { return r.sequence == run.sequence; })) {
+        const auto &tail = target.rows[run.row0 - target.first + run.n - 1];
+        nano_.draft_start(run.sequence.slot, tail.pos + 1);
+      }
+    for (;;) {
+      if (candidates.size() != live.size()) throw std::runtime_error("wrong number of Nano MTP candidate rows");
+      if (live.empty()) break;
+      n = 0;
+      for (uint32_t j = 0; j < live.size(); j++) {
+        const uint32_t i = live[j];
+        const auto &r = requests[i];
+        auto &p = out[i];
+        if (candidates[j].empty()) {
+          if (!p.tokens.empty()) p.stop = ProposalStop::probability;
+          continue;
+        }
+        const uint32_t pos = r.anchor_pos + 1 + (uint32_t)p.tokens.size();
+        const int32_t id = sampler.pick(i, pos, candidates[j]);
+        if (id == kNoToken) {
+          p.stop = ProposalStop::probability;
+          continue;
+        }
+        if (id < 0 || (uint32_t)id >= vocab()) throw std::runtime_error("Nano MTP sampler returned invalid token");
+        p.tokens.push_back(id);
+        if (p.tokens.size() == r.max_tokens) {
+          p.stop = ProposalStop::budget;
+        } else if ((uint64_t)pos + 2 < max_ctx_) {
+          rows[n] = {r.sequence.slot, pos - 1, id};
+          from[n] = j;
+          live[n++] = i;
+        }
+      }
+      live.resize(n);
+      if (!n) break;
+      candidates = nano_.mtp_drafts(rows.data(), n, from.data());
+    }
+    return out;
+  }
+
+  NativeDraft &nano_;
+};
 
 class Nano final : public Model, public NativeDraft {
   ze::Runtime rt;
@@ -66,6 +167,7 @@ class Nano final : public Model, public NativeDraft {
   };
   std::vector<History> history;
   bool serve_draft = false;
+  std::unique_ptr<Drafter> drafter_;
   std::vector<StepIn> captured;
   StepPlan feedback{};
   uint32_t bank = 0;
@@ -861,6 +963,7 @@ class Nano final : public Model, public NativeDraft {
       if (pattern[i] == 'E') moe_writers.at(mw++) = i;
     if (!weights.draft_experts.empty()) history.resize(o.slots);
     serve_draft = !o.draft_dir.empty();
+    if (serve_draft) drafter_ = std::make_unique<NanoDrafter>(*this, o.slots, o.max_ctx, V);
     uint32_t single = 1;
     record([&](ze::List &q, Lane &d, const Connections &h) {
       auto bf = [&](size_t n) { return static_cast<uint16_t *>(rt.alloc_device(h.card, n * 2)); };
@@ -1152,7 +1255,9 @@ class Nano final : public Model, public NativeDraft {
   }
   uint32_t image_tokens_max() const override { return 0; }
   ImageShape image_shape() const override { return {}; }
-  // NativeDraft (model.h): not yet ported to main's Drafter interface.
+  bool step_fits(const StepIn *, uint32_t n) const override { return n > 0 && n <= kRows; }
+  Drafter *drafter() override { return drafter_.get(); }
+  // NativeDraft (model.h): also exposed via NanoDrafter above.
   bool drafting() const override { return serve_draft; }
   bool dflash() const { return false; }
   uint32_t draft_max_default() const { return draft_max_cap(); }
