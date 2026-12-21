@@ -191,6 +191,11 @@ def _check_plan(root: Path, plan: Comparison) -> None:
     _check_admission(root, plan)
 
 
+def check_replay(root: Path, plan: Comparison) -> None:
+    """Check the plan and admission before reading sealed pieces without advancing their journal."""
+    _check_plan(root, plan)
+
+
 def freeze(root: Path, plan: Comparison, manifest: bytes | None = None, *, policy: bytes | None = None) -> None:
     """Publish plan.json once in an existing private run directory under exclusive access.
     For an offline plan supply the manifest from Plan.comparison. Supply canonical policy bytes to

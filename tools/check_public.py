@@ -93,7 +93,7 @@ def public_view(
     return result
 
 
-_TESTS = frozenset(
+TESTS = frozenset(
     [
         "ze_smoke_test",
         "matvec_test",
@@ -140,7 +140,8 @@ _QUANTS = frozenset(MODELS) | {"Q4_K_M", "Q5_K_M", "Q6_K", "Q4_0", "Q4_K_S", "Q5
 type SavedFailure = Literal["slowdown", "no gain", "test", "other"]
 
 
-def _model(filename: str) -> str | None:
+def public_model(filename: str) -> str | None:
+    """Return only a known family and quantization from a model filename."""
     stem = re.sub(r"(?:-[0-9]{5}-of-[0-9]{5})?\.gguf$", "", filename)
     for prefix, family in _FAMILIES.items():
         if filename.endswith(".gguf") and stem.startswith(prefix + "-"):
@@ -415,7 +416,7 @@ def public_check(
     for step, suite in coverage.suites.items():
         name = {"gpu": "GPU", "edges": "Edges", "matvec": "Matvec"}.get(step, "Other suite")
         tests: tuple[tuple[str, Status, str], ...] = tuple(
-            (t if t in _TESTS else "other test", o.status, _reason(o.reason)) for t, o in suite.tests.items()
+            (t if t in TESTS else "other test", o.status, _reason(o.reason)) for t, o in suite.tests.items()
         )
         suites.append(PublicSuite(name, suite.status, tests, suite.log_missing))
     omitted = [
@@ -439,7 +440,7 @@ def public_check(
         or any(any(card) for card in h.cards)
         or not any(other.visible == h.visible and other.opened is not None for other in hardware)
     ]
-    models = list(dict.fromkeys(_model(s.model) or "unknown" for s in all_snapshots if s.model is not None))
+    models = list(dict.fromkeys(public_model(s.model) or "unknown" for s in all_snapshots if s.model is not None))
     if len(models) > 1:
         problems["different_models"] = None
     profiles = {tuple((c[0], c[1]) for c in h.cards) for h in hardware if any(c[0] for c in h.cards)}

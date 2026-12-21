@@ -4,11 +4,20 @@ import os
 import re
 import statistics
 import tempfile
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
-from tools import verify_budget, verify_final, verify_pieces
+from tools import (
+    check,
+    check_pr,
+    verify_budget,
+    verify_final,
+    verify_history,
+    verify_judge,
+    verify_pieces,
+    verify_resume,
+)
 from tools.verify_files import check_policy, digest, encode, interrupted_attempts, parse, raw, require
 
 Rec = dict[str, Any]
@@ -95,7 +104,7 @@ def _attempts(root: Path, plan_id: str | None, journal: verify_pieces.Journal | 
     return rows
 
 
-def _request_rows(events: Path, attempt: Rec, plan_id: str | None) -> list[Rec]:
+def _request_rows(events: Path, attempt: Rec, plan_id: str | None, runs: list[check.Run]) -> list[Rec]:
     data = raw(events)
     require(digest(data) == attempt["artifacts"].get("events.jsonl"), "changed event evidence")
     rows: list[Rec] = []
@@ -108,9 +117,24 @@ def _request_rows(events: Path, attempt: Rec, plan_id: str | None) -> list[Rec]:
                 (row["plan_id"], row["block"], row["attempt"]) == (plan_id, attempt["block"], attempt["attempt"]),
                 "foreign request evidence",
             )
-        if row.get("kind") != "request":
-            continue
         payload = row.get("payload", {})
+        if row["kind"] == "start":
+            runs.append(
+                check.Run(
+                    payload["run"],
+                    row["arm"],
+                    row["config"],
+                    tuple(payload["scenarios"]),
+                    configured=payload.get("configured_drafter"),
+                )
+            )
+        elif row["kind"] == "scenario_counters":
+            runs[-1].work[row["scenario"]] = payload.get("work", {})
+        elif row["kind"] == "end":
+            runs[-1].drafter = payload.get("actual_drafter")
+        if row["kind"] != "request":
+            continue
+        runs[-1].requests.append(payload)
         rows.append(
             {
                 "arm": row.get("arm"),
@@ -315,6 +339,7 @@ def _admission(root: Path, offline_id: str, *, mock: bool) -> str | None:
         "changed comparison or admission",
     )
     check_policy(root, plan["limits"], plan["profile"]["build"], mock=mock)
+    verify_resume.check_replay(root, verify_history.comparison(root))
     return plan_id
 
 
@@ -322,6 +347,137 @@ def _budget(row: Rec) -> str:
     estimate = "estimate unknown" if row["estimate_s"] is None else f"{row['estimate_s']:.2f} s estimated"
     text = f"{row['reason']}: {estimate}, {row['used_s']:.2f} s used"
     return text if row["remaining_s"] is None else f"{text}, {row['remaining_s']:.2f} s remaining"
+
+
+def _assessment(
+    inputs: Rec,
+    decisions: list[Rec],
+    runs: list[check.Run],
+    logs: list[Path],
+    *,
+    failed: bool,
+    complete: bool,
+    gaps: list[str],
+    root: Path | None = None,
+) -> Rec:
+    statuses = {d["regression"] for d in decisions}
+    order = ("hard stop", "regression", "likely regression", "inconclusive", "no regression shown", "not compared")
+    regression = next((s for s in order if s in statuses), "not assessed")
+    benefit = next(
+        (d["benefit"] for d in decisions if d["benefit"] != "not claimed"),
+        "inconclusive" if inputs.get("claim") else "not claimed",
+    )
+    repeat = [d["cases"] for d in decisions if d["repeat"]] if not failed else []
+    tests: Rec = {}
+    for log in logs:
+        if not log.is_file():
+            continue
+        for line in log.read_bytes().splitlines():
+            row = parse(line)
+            if row.get("event") == "ctest":
+                tests[row["suite"]] = {k: v["status"] for k, v in row["results"].items()}
+    done = sorted({s for run in runs if not run.failures for s in run.scenarios if run.ran(s)})
+    missing = sorted(set(gaps) | (set(inputs.get("skips", {})) - set(done)))
+    test_failure = any("failed" in suite.values() for suite in tests.values()) or any(r.failures for r in runs)
+    hardware = None
+    if root and (root / "plan.json").is_file():
+        target = parse(raw(root / "admission.json"))["manifest"]["target"]
+        inventory = target["inventory"]
+        hardware = dict(
+            cards=[inventory["visible"][i] for i in target["ordinals"]], runtime=inventory["runtime"].split(":")[0]
+        )
+    observed = [
+        dict(
+            scenario=r["scenario"],
+            arm=run.arm,
+            ttft=r.get("ttft"),
+            decode=r.get("decode_tps"),
+            seconds=r.get("seconds"),
+        )
+        for run in runs
+        for r in run.requests
+        if r["scenario"] in done and not any(d["metrics"] and r["scenario"] in d["cases"] for d in decisions)
+    ]
+    return dict(
+        coverage="complete" if complete and not missing else "partial",
+        failed=failed,
+        correctness="failed" if test_failure else "passed" if complete else "unknown",
+        regression=regression,
+        benefit=benefit,
+        repeat=repeat,
+        observations=observed,
+        decisions=decisions,
+        tested=done,
+        missing=missing,
+        tests=tests,
+        hardware=hardware,
+        drafters=sorted({r.drafter for r in runs if r.drafter}),
+        min_gain=inputs.get("min_gain", 0),
+    )
+
+
+def _adaptive(root: Path, inputs: Rec, journal: verify_pieces.Journal | None) -> tuple[Rec, str]:
+    suites, failure = verify_pieces.check_suites(root, journal) if journal else ([], None)
+    rows = [parse(raw(s / "check.json")) for s in suites if (s / "check.json").is_file()]
+    runs = [check.Run.from_stored(leg) for row in rows for leg in row["runs"]]
+    latest = rows[-1] if rows else {}
+    complete = bool(
+        latest.get("verdict", "").startswith("pass")
+        and journal
+        and len(rows) == len(journal.passed)
+        and not journal.unresolved
+        and not failure
+    )
+    gaps = [name for name in inputs["cases"] if not any(r.ran(name) and not r.failures for r in runs)]
+    done = journal.done if journal else frozenset[str]()
+    required = ["gpu", "edges"]
+    if inputs.get("rounding"):
+        required += ["kl", "kl-prompt-512"] if inputs.get("claim") == "prompt" else ["kl"]
+    gaps.extend(name for name in required if name not in done)
+    plan = {key: inputs.get(key) for key in ("base", "head", "runner", "claim", "profile", "cases")}
+    plan.update(check=True, model=Path(inputs["model"]).name)
+    report: Rec = dict(version=1, plan=plan, simulated=inputs.get("mock_port") is not None)
+    report["verification"] = _assessment(
+        inputs,
+        latest.get("decisions", []),
+        runs,
+        [s / "results.jsonl" for s in suites],
+        failed=bool(failure),
+        complete=complete,
+        gaps=gaps,
+        root=root,
+    )
+    return report, check_pr.verification(report)
+
+
+def write_check(runner: check.Check) -> None:
+    """Publish report.json and pr.md for a direct check, including an early stop."""
+    plan: Rec = dict(
+        base=runner.key["a"],
+        head=runner.candidate,
+        claim=runner.args.claim,
+        model=runner.args.model.name,
+        min_gain=runner.args.min_gain,
+        skips=runner.skip,
+    )
+    complete = runner.verdict.startswith("pass")
+    gaps = [
+        s
+        for s in (*check.QUICK, "long", "long-two", "one-card", "same-tokens")
+        if not any(r.ran(s) and not r.failures for r in runner.runs)
+    ]
+    result = _assessment(
+        plan,
+        [asdict(d) for d in runner.decisions],
+        runner.runs,
+        [runner.out / "results.jsonl"],
+        failed=runner.verdict.startswith("fail:"),
+        complete=complete,
+        gaps=gaps,
+    )
+    report: Rec = dict(version=1, plan=plan, verification=result, simulated=runner.mock_backend)
+    _write(runner.out / "report.json", encode(report))
+    _write(runner.out / "pr.md", check_pr.verification(report).encode())
 
 
 def build(root: Path) -> tuple[Rec, str]:
@@ -340,6 +496,8 @@ def _build(root: Path) -> tuple[Rec, str]:
     inputs = offline["inputs"]
     plan_id = _admission(root, offline_id, mock=inputs.get("mock_port") is not None)
     journal, gpu = _reservations(root, offline_id)
+    if inputs.get("check"):
+        return _adaptive(root, inputs, journal)
     attempts = _attempts(root, plan_id, journal)
     decisions = verify_budget.decisions(root)
     cap = decisions[-1].cap if decisions else inputs["cap"]
@@ -369,6 +527,9 @@ def _build(root: Path) -> tuple[Rec, str]:
                 blocks[-1].update(_deferred(item, latest))
     metrics: dict[str, Any] = {}
     samples: dict[int, list[Rec]] = {}
+    judgments: list[Rec] = []
+    measured: list[check.Run] = []
+    policy = parse(raw(root / "policy.json")) if plan_id else {}
     for row in attempts:
         if row["status"] != "complete":
             continue
@@ -378,12 +539,26 @@ def _build(root: Path) -> tuple[Rec, str]:
         )
         if directory is None:
             continue
-        requests = _request_rows(directory / "events.jsonl", row, plan_id)
+        runs: list[check.Run] = []
+        requests = _request_rows(directory / "events.jsonl", row, plan_id, runs)
         if control and row["block"] in (control["grouped"], control["isolated"]):
             if not row["candidate_failures"]:
                 samples[row["block"]] = requests
             if row["block"] == control["isolated"]:
                 continue
+        if inputs.get("mock_port") is not None:
+            for run in runs:
+                run.configured = run.drafter = "off"
+        measured.extend(runs)
+        claim = inputs.get("claim")
+        primary = {"decode": "short", "prompt": "long", "near-full": "long-two"}.get(claim or "")
+        decision = verify_judge.judge(
+            runs,
+            policy.get("impact", verify_judge.UNKNOWN),
+            claim=claim if runs and primary in runs[0].scenarios else None,
+            gain=inputs.get("min_gain", 0),
+        )
+        judgments.append(parse(encode(asdict(decision))))
         block_metrics = _metrics(requests)
         for arm, scenarios in block_metrics.items():
             for scenario, values in scenarios.items():
@@ -420,6 +595,26 @@ def _build(root: Path) -> tuple[Rec, str]:
         },
         "metrics": metrics,
     }
+    failed = (
+        gpu["status"] == "failed"
+        or final["status"] == "failed"
+        or any(row["candidate_failures"] or row["status"] in ("candidate", "baseline") for row in attempts)
+    )
+    logs = (
+        [d / "results.jsonl" for d in journal.passed]
+        if journal
+        else [p / "results.jsonl" for pattern in ("reservation-*", "final-*") for p in sorted(root.glob(pattern))]
+    )
+    report["verification"] = _assessment(
+        inputs,
+        judgments,
+        measured,
+        logs,
+        failed=failed,
+        complete=not uncovered and not failed and inputs.get("suite") != "screen" and gpu["status"] == "passed",
+        gaps=uncovered,
+        root=root,
+    )
     detail = _budget(final) if "used_s" in final else final["reason"]
     lines = [
         f"# Verification of `{inputs['head'][:12]}` against `{inputs['base'][:12]}`",
@@ -491,15 +686,17 @@ def _build(root: Path) -> tuple[Rec, str]:
                     f"| {arm} | {scenario} | {row['requests']} | {_show(row, 'seconds')} | {_show(row, 'ttft')} | "
                     f"{_show(row, 'decode_tps')} |"
                 )
-        lines += ["", "Values are medians over request rows in complete blocks; this report does not judge a claim."]
+        lines += ["", "Values are medians over request rows in complete blocks."]
     else:
         lines += ["", "No complete block has measured request rows yet."]
-    return report, "\n".join(lines) + "\n"
+    return report, "\n".join(lines) + "\n\n" + check_pr.verification(report)
 
 
 def write(root: Path) -> Rec:
     """Write report.json and summary.md in `root`, replacing earlier renders with identical data."""
     report, summary = build(root)
     _write(root / "report.json", encode(report))
-    _write(root / "summary.md", summary.encode())
+    if not report["plan"].get("check"):
+        _write(root / "summary.md", summary.encode())
+    _write(root / "pr.md", check_pr.verification(report).encode())
     return report

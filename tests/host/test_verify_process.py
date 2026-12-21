@@ -251,6 +251,9 @@ def report(root: Path) -> dict[str, Any]:
 
 def check_round(root: Path, attempt: Path) -> None:
     data = report(root)
+    assert data["verification"]["regression"] == "not compared"
+    assert not data["verification"]["repeat"]
+    assert "Mock run" in (root / "pr.md").read_text()
     assert read(root / "policy.json")["simulated"]
     assert read(root / "plan.json")["profile"]["build"] == "mock"
     assert not data["coverage"]["uncovered"]
@@ -600,6 +603,12 @@ def test_check_workers(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert "pass, with edges not run" in summary
     assert "long (large)" in summary
     assert "same-tokens pass" in summary
+    excerpt = (job / "pr.md").read_text()
+    assert "Partial" in excerpt
+    assert "long-two" in excerpt
+    assert "Mock run" in excerpt
+    assert str(tmp_path) not in excerpt
+    assert invoke(*CLI, "report", str(job), "--format", "pr") == excerpt
 
 
 def test_failed_check_stops(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -615,6 +624,7 @@ def test_failed_check_stops(job: Path, tmp_path: Path, monkeypatch: pytest.Monke
     invoke(*piece(job, pin, "gpu"), expected=2, FAIL_GPU="yes")
     invoke(*args, expected=2)
     assert "ze_smoke_test" in (job / "summary.md").read_text()
+    assert "ze_smoke_test (failed)" in (job / "pr.md").read_text()
     assert not (job / "reservation-3").exists()
 
 

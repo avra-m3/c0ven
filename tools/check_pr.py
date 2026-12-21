@@ -1,10 +1,14 @@
 """Format only the public projection of saved checks as a replaceable Markdown section."""
 
+import re
 from collections import Counter
 from dataclasses import dataclass, field
+from typing import Any
 
+from tools import verify_judge
+from tools.check_devices import Device, Devices
 from tools.check_metrics import Range
-from tools.check_public import Hardware, Measure, PublicCheck, Workload
+from tools.check_public import TESTS, Hardware, Measure, PublicCheck, Workload, public_model, public_view
 
 _LABEL = {
     "decode": "decode speed (tok/s)",
@@ -15,6 +19,10 @@ _LABEL = {
     "windows": "windows",
     "accepted": "drafts kept/window",
     "ms": "ms/window",
+    "last": "last completion (s)",
+    "tokens": "output tokens",
+    "prompt_tokens": "input tokens",
+    "max_gap": "longest gap (s)",
 }
 _TIMING = ("decode", "first_token", "seconds")
 _RATES = ("layer", "lookup")
@@ -69,6 +77,245 @@ def _hardware(h: Hardware) -> str:
     if h.runtime:
         fields.append(f"runtime {h.runtime}")
     return ", ".join(fields)
+
+
+_NAMES = {
+    "short",
+    "four",
+    "mixed",
+    "long",
+    "long-two",
+    "one-card",
+    "same-tokens",
+    "gpu",
+    "matvec",
+    "kl",
+    "kl-prompt-512",
+    "edges",
+    "GPU tests",
+    "final tests",
+}
+_METRICS = {
+    "ttft": "first_token",
+    "decode_tps": "decode",
+    "accepted_per_window": "accepted",
+    "wall_ms_per_window": "ms",
+}
+
+
+def _name(value: str) -> str:
+    return value if value in _NAMES else "other"
+
+
+def _target(data: dict[str, Any] | None) -> str:
+    if not data:
+        return "Hardware not recorded"
+    cards = tuple(
+        Device(
+            family="Xe2" if c["ip"].startswith("20.") else "Xe-HPG" if c["ip"].startswith("12.") else None,
+            capacity_gib=c["memory"] / 2**30,
+        )
+        for c in data["cards"]
+    )
+    view = public_view(Devices(cards, runtime_version=data["runtime"]))
+    return _hardware(
+        Hardware(
+            None,
+            len(cards),
+            None,
+            tuple((c["family"], c["memory_class_gib"], None, None) for c in view["devices"]),
+            view["runtime_version"],
+        )
+    )
+
+
+def verification(report: dict[str, Any], head: str | None = None) -> str:
+    """Render the verification section from report.json. A supplied full PR head must match the tested revision."""
+    plan, result = report["plan"], report["verification"]
+    stale = head is not None and plan["head"] != head
+    claim = plan.get("claim")
+    objective = (
+        f"{claim} gain ≥ {float(result['min_gain']):g}%"
+        if claim in ("prompt", "decode", "near-full")
+        else "No speed claim"
+    )
+    status = "Failed" if result["failed"] else "Partial" if result["coverage"] != "complete" else "Complete"
+    if plan.get("suite") == "screen":
+        status += " developer screen"
+    if stale:
+        status = "Stale: " + status
+    if report.get("simulated"):
+        status = "Mock run. No hardware results. " + status
+    summary: list[str] = []
+    for field_name, allowed in (
+        ("coverage", ("partial", "complete")),
+        ("correctness", ("passed", "failed", "unknown")),
+        (
+            "regression",
+            (
+                "regression",
+                "likely regression",
+                "inconclusive",
+                "not compared",
+                "hard stop",
+                "no regression shown",
+                "not assessed",
+            ),
+        ),
+        ("benefit", ("improved", "not claimed", "no meaningful gain", "inconclusive")),
+    ):
+        value = result[field_name]
+        summary.append(f"{field_name}: {value if value in allowed else 'unknown'}")
+    flags: list[str] = []
+    visible: list[str] = []
+    details: list[str] = []
+    reasons: list[str] = []
+    rounds = 0
+    for decision in result["decisions"]:
+        rounds += int(decision["rounds"])
+        cases = ", ".join(map(_name, decision["cases"]))
+        reason = decision["reason"]
+        if reason not in (
+            verify_judge.SAME,
+            verify_judge.DRAFT,
+            "Different build settings",
+            "Different dependencies",
+            "Different request handling",
+            "Different scheduling or memory use",
+            "Different serving or build inputs",
+        ):
+            reason = verify_judge.UNKNOWN
+        reasons.append(f"{cases}: {reason}; {int(decision['rounds'])} ABBA round(s).")
+        for note in decision["notes"]:
+            if "different lengths" in note:
+                flags.append(f"{cases}: output lengths differ. Total times reflect different work.")
+            elif "finish reasons" in note:
+                flags.append(f"{cases}: requests ended differently.")
+            elif "no opportunities" in note:
+                reasons.append(f"{cases}: no acceptance rate where no drafts were verified.")
+            elif note == "Long first token over 1% later":
+                flags.append("Long first token over 1% later.")
+            else:
+                flags.append(f"{cases}: missing or mismatched evidence. Check inputs and counters.")
+        for data in decision["metrics"]:
+            row = verify_judge.Comparison(**data)
+            key = _METRICS.get(row.metric, row.metric)
+            if key not in _LABEL:
+                continue
+            label = _name(row.scenario)
+            request = row.request.partition(" ")[0]
+            if re.fullmatch(r"gpqa-[1-4]|agent-turn[1-4]|long-256k", request):
+                label += " " + request
+            a, b = float(row.a), float(row.b)
+            change = 100 * (b - a) if key in _RATES else 100 * (b / a - 1) if a else None
+            left, right = [
+                Range(2 * len(row.losses), value, float(lo), float(hi))
+                for (lo, hi), value in zip(row.ranges, (a, b), strict=True)
+            ]
+            sample = Measure(key, left, right, change, key not in (*_RATES, "accepted", "decode"))
+            line = _row(label, sample)
+            disputed = row.status in ("repeat", "regression", "likely regression", "inconclusive")
+            if disputed:
+                unit = " points" if key in _RATES else "%"
+                flags.append(f"{label} {_LABEL[key]}: {row.status}; possible loss {row.possible_loss:.2f}{unit}.")
+            if disputed or (row.scenario, row.metric) in (
+                ("short", "decode_tps"),
+                ("long", "ttft"),
+                ("long", "decode_tps"),
+                ("long-two", "last"),
+            ):
+                visible.append(line)
+            details.append(f"{line} {_span(key, left)} → {_span(key, right)} | {int(row.samples)} |")
+    for row in result["observations"]:
+        side = "candidate" if row["arm"] == "B" else "base"
+        values = ", ".join(
+            f"{_LABEL[k if k != 'ttft' else 'first_token']} {float(row[k]):.3f}"
+            for k in ("ttft", "decode", "seconds")
+            if row[k] is not None
+        )
+        reasons.append(f"{_name(row['scenario'])} {side}: {values}; not compared.")
+    inventory: list[str] = []
+    counts: Counter[str] = Counter()
+    for suite, tests in sorted(result["tests"].items()):
+        for test, state in sorted(tests.items()):
+            name = f"{_name(suite)}: {test if test in TESTS else 'other test'}"
+            state = (
+                state if state in ("passed", "failed", "skipped", "missing", "not_applicable", "not run") else "unknown"
+            )
+            counts[state] += 1
+            if state in ("passed", "not_applicable"):
+                inventory.append(f"{name} ({state})")
+            else:
+                flags.insert(0, f"{name} ({state}).")
+    if result["missing"]:
+        flags.append("Not covered: " + ", ".join(map(_name, result["missing"])) + ".")
+    if result["repeat"]:
+        flags.append(
+            "Needs confirmation: " + "; ".join(", ".join(map(_name, group)) for group in result["repeat"]) + "."
+        )
+    if result["failed"]:
+        flags.insert(0, "The check stopped. Review the failed step before continuing.")
+    if stale:
+        flags.insert(0, "The PR head differs from the tested commit.")
+    if report.get("grouping_control", {}).get("status") in ("different", "unknown"):
+        flags.append("Grouping control unresolved. Check the isolated run before attributing a change.")
+    commits = [v[:12] if re.fullmatch("[0-9a-f]{40}", v) else "unknown" for v in (plan["base"], plan["head"])]
+    model = public_model(plan["model"]) or "model unknown"
+    draft = ", ".join(d for d in result["drafters"] if d in ("dflash", "mtp", "off")) or "unknown"
+    tested = ", ".join(map(_name, result["tested"])) or "no completed workload"
+    totals = ", ".join(f"{v} {k}" for k, v in sorted(counts.items())) or "no recorded test inventory"
+    lines = [
+        "<!-- verification:start -->",
+        "## Verification",
+        "",
+        f"**{status}** — {objective}; {'; '.join(summary)}.",
+        "",
+        f"`{commits[0]}` → `{commits[1]}`.",
+        "",
+        "### Red flags",
+        "",
+    ]
+    if not flags:
+        flags.append(
+            "None detected in the tested scope."
+            if result["coverage"] == "complete" and rounds
+            else "Evidence is partial or unpaired."
+        )
+    lines.extend(f"- {item}" for item in dict.fromkeys(flags))
+    lines.extend(
+        [
+            "",
+            "### Tested on",
+            "",
+            f"{_target(result['hardware'])}. {model}; drafter: {draft}.",
+            "",
+            "### What ran",
+            "",
+            f"{tested}. {rounds} fresh ABBA rounds ({4 * rounds} legs). CTest: {totals}.",
+            "",
+            *dict.fromkeys(reasons),
+            "",
+            "### Performance",
+            "",
+            "Higher decode and acceptance are better. Lower times are better. Changes compare medians.",
+            "",
+        ]
+    )
+    lines.extend([*_TABLE, *visible] if visible else ["No primary or disputed paired result."])
+    lines.extend(
+        [
+            "",
+            "<details><summary>All observations and tests</summary>",
+            "",
+            "Possible loss adds the observed baseline range to the mean cost change. It is not a confidence bound.",
+            "A counts include matching stored runs. Two fresh A observations give limited evidence.",
+            "",
+        ]
+    )
+    if details:
+        lines.extend([_TABLE[0] + " Ranges | A count |", _TABLE[1] + " --- | ---: |", *details, ""])
+    lines.extend([*(f"- {item}" for item in inventory), "", "</details>", "", "<!-- verification:end -->", ""])
+    return "\n".join(lines)
 
 
 @dataclass

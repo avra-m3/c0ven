@@ -257,22 +257,32 @@ def run_check(runner: check.Check, passed: tuple[Path, ...], name: str) -> None:
                 started=runner.started,
                 runs=[dict(r.stored(), failures=r.failures) for r in runner.runs[pieces.first_run :]],
                 steps=[asdict(s) for s in runner.steps],
+                decisions=[asdict(item) for item in runner.decisions],
                 verdict=runner.verdict,
             )
             publish(runner.out / "check.json", encode(row))
     require(not pieces.replaying, "missing check operation")
 
 
-def report_check(runner: check.Check, journal: Journal) -> None:
-    """Rebuild the flat check files outside a reservation, excluding interrupted attempts."""
+def check_suites(root: Path, journal: Journal) -> tuple[list[Path], str | None]:
+    """Return accounted suites and any last failure, including a pinned failure before interruption."""
     suites = list(journal.passed)
+    failure = None
     if journal.count:
-        last = runner.out / f"reservation-{journal.count}"
+        last = root / f"reservation-{journal.count}"
         if (last / "piece.json").exists():
             result = parse(raw(last / "piece.json"))
             if result["status"] == "failed":
-                runner.verdict = "fail: " + result["reason"]
+                failure = "fail: " + result["reason"]
                 suites.append(last / "suite")
+    return suites, failure
+
+
+def report_check(runner: check.Check, journal: Journal) -> None:
+    """Rebuild the flat check files outside a reservation, excluding interrupted attempts."""
+    suites, failure = check_suites(runner.out, journal)
+    if failure:
+        runner.verdict = failure
     for name in ("results.jsonl", "events.jsonl"):
         with NamedTemporaryFile(dir=runner.out, delete=False) as combined:
             for suite in suites:
@@ -283,9 +293,7 @@ def report_check(runner: check.Check, journal: Journal) -> None:
         if (suite / "check.json").exists():
             row = parse(raw(suite / "check.json"))
             for saved in row["runs"]:
-                leg = check.Run.from_stored(saved)
-                leg.failures = saved["failures"]
-                runner.runs.append(leg)
+                runner.runs.append(check.Run.from_stored(saved))
             runner.started = row["started"]
             runner.steps = [check.Step(**s) for s in row["steps"]]
             if row["verdict"].startswith(("blocked:", "fail:")) or not runner.verdict.startswith("fail:"):
