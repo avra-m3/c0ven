@@ -173,6 +173,7 @@ class Run:
     def from_stored(rec: Rec) -> Run:
         run = Run(rec["n"], rec["arm"], rec["config"], tuple(rec["scenarios"]), start=rec["start"])
         run.swapped_pages, run.requests = rec["swapped_pages"], rec["requests"]
+        run.failures = rec.get("failures", [])
         run.configured, run.drafter, run.work = rec.get("configured"), rec.get("drafter"), rec.get("work", {})
         run._legacy_decode = not any("decode_policy" in r for r in run.requests)
         return run
@@ -197,12 +198,6 @@ def against_a(a: Run, b: Run) -> list[str]:
 def slower(a: Sequence[Run], b: Sequence[Run], scenarios: Sequence[str]) -> list[str]:
     """The scenarios where every B run is slower than every A run."""
     return [s for s in scenarios if apart([r.seconds(s) for r in a], [r.seconds(s) for r in b]) < 0]
-
-
-def past_stored(stored: Sequence[Run], b: Sequence[Run]) -> list[str]:
-    """The scenarios where every B run is slower than main's slowest stored run by more than the scenario's spread,
-    which the host drifts by between a stored run and now."""
-    return [s for s in QUICK if min(r.seconds(s) for r in b) > max(r.seconds(s) for r in stored) * (1 + SPREAD[s])]
 
 
 def drift(old: Rec, new: Rec) -> list[str]:
@@ -1112,9 +1107,10 @@ class Check:
         }
         if self.engine_args:
             self.key["engine_args"] = self.engine_args
+        self.candidate = git(self.b, "rev-parse", "HEAD")
         plan = dict(
             self.key,
-            b=git(self.b, "rev-parse", "HEAD"),
+            b=self.candidate,
             profile=a.test_profile,
             claim=a.claim,
             gain=getattr(a, "min_gain", 0),
@@ -1167,6 +1163,8 @@ class Check:
             if not self.args.no_served:
                 self._served_inputs(digests, listed)
                 self.impact, paired = verify_judge.impact(self.a, self.b)
+                if self._configured.get(self.a) != self._configured.get(self.b):
+                    self.impact, paired = verify_judge.DRAFT, ["long", "long-two"]
                 self.paired = tuple(paired)
             self.input_digests = digests
         except ImportError as exc:
@@ -1732,7 +1730,7 @@ class Check:
         if (
             self.impact == verify_judge.SAME
             and not self.args.claim
-            and (stored := [r for r in self.base if set(QUICK) <= set(r.scenarios)])
+            and (stored := [r for r in self.base if r.scenarios == QUICK and r.drafter and r.drafter == r.configured])
         ):
             return [self.b_against(self.served("B", "deployed", QUICK), stored) for _ in range(2)]
         return self.round("deployed", QUICK)
@@ -1757,20 +1755,15 @@ class Check:
         return decision
 
     def step3(self) -> tuple[Step, list[Run]]:
-        screen = ""
         runs = self._piece("quick", self._first_quick)
         if runs[0].arm == "B":
-            stored = [r for r in self.base if set(QUICK) <= set(r.scenarios)]
-            slow = past_stored(stored, runs)
-            if not slow:
-                ran = f"B B, deployed: short, four, mixed, against main's {len(stored)} stored runs"
-                return Step("3. Quick round", ran, "pass"), []
-            say(f"slower than main's stored runs in {', '.join(slow)}: fresh ABBA rounds decide")
-            screen = f"B B against main's stored runs, slower in {', '.join(slow)}; then "
-            runs = self._piece("quick-1", lambda: self.round("deployed", QUICK))
+            if any(not r.drafter or r.drafter != r.configured for r in runs):
+                raise Stop("quick: missing or different drafter")
+            self.decisions.append(verify_judge.Decision(QUICK, self.impact, 0, regression="not compared"))
+            return Step("3. Quick round", "B B, deployed: short, four, mixed; stored main", "pass"), []
         self._decide("quick", runs, "decode" if self.args.claim == "decode" else None)
         rounds = "1 ABBA round" if len(runs) == 4 else f"{len(runs) // 4} ABBA rounds"
-        return Step("3. Quick round", f"{screen}{rounds}, deployed: short, four, mixed", "pass"), runs
+        return Step("3. Quick round", f"{rounds}, deployed: short, four, mixed", "pass"), runs
 
     def step4(self, quick: list[Run]) -> Iterator[Step]:
         claim = self.args.claim
@@ -1918,6 +1911,10 @@ class Check:
             self.verdict = f"fail: {e}"
         say(self.verdict)
         self.summary()
+        if not self.args.preflight_only:
+            from tools import verify_report  # noqa: PLC0415
+
+            verify_report.write_check(self)
         return 0 if self.verdict.startswith("pass") else 1
 
     def summary(self) -> None:

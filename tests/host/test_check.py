@@ -24,7 +24,6 @@ from tools.check import (
     apart,
     draft_acceptance,
     drift,
-    past_stored,
     reference_body,
     run_scenario,
     slower,
@@ -210,21 +209,21 @@ def test_a_stored_run_gives_the_same_verdict_inputs():
     assert back.swapped_pages == 7
 
 
-def test_past_stored_allows_the_scenario_spread_for_drift():
-    stored = [
-        run("A", {"short": 6.19, "four": 12.2, "mixed": 16.4}),
-        run("A", {"short": 6.23, "four": 12.6, "mixed": 16.8}),
-    ]
-    level = [
-        run("B", {"short": 6.28, "four": 12.9, "mixed": 16.8}),
-        run("B", {"short": 6.26, "four": 12.0, "mixed": 16.9}),
-    ]
-    assert past_stored(stored, level) == []
-    slow = [
-        run("B", {"short": 6.40, "four": 12.9, "mixed": 16.8}),
-        run("B", {"short": 6.38, "four": 12.0, "mixed": 16.9}),
-    ]
-    assert past_stored(stored, slow) == ["short"]
+def test_same_code_screen_keeps_hard_limits_without_repeating(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    runner = parse_check(monkeypatch, tmp_path)
+    runner.impact = check.verify_judge.SAME
+    stored = run("A", dict.fromkeys(check.QUICK, 10.0))
+    with (
+        patch.object(runner, "fingerprint", return_value={}),
+        patch.object(runner, "load_base", return_value=[stored]),
+        patch.object(runner, "served", return_value=run("B", dict.fromkeys(check.QUICK, 12.46))) as serve,
+    ):
+        runner.step3()
+        assert serve.call_count == 2
+        assert runner.decisions[-1].regression == "not compared"
+        serve.return_value = run("B", dict.fromkeys(check.QUICK, 21.0))
+        with pytest.raises(check.Stop, match="against A"):
+            runner.step3()
 
 
 def test_draft_acceptance_uses_only_this_scenarios_verified_tokens():

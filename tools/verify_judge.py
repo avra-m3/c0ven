@@ -8,13 +8,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import mean, median
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from tools.check import Run
 
 SAME = "Matching serving sources, build settings, dependencies and options"
 UNKNOWN = "Serving inputs could not be compared"
+DRAFT = "Missing or different drafter"
 _LONG = {"long", "long-two"}
 _UNAVAILABLE = (OSError, ValueError, subprocess.CalledProcessError)
 _RATES = {"decode_tps", "accepted_per_window"}
@@ -175,7 +176,7 @@ def judge(
         return result
     draft = {r.drafter for r in runs}
     if len(draft) != 1 or not draft <= {"off", "dflash", "mtp"} or any(r.drafter != r.configured for r in runs):
-        result.reason = "Missing or different drafter"
+        result.reason = DRAFT
         result.notes.append(result.reason)
     unchanged = result.reason == SAME
     history = [
@@ -194,7 +195,10 @@ def judge(
             return {(r.get("id", ""), r.get("mode", "")): r for r in run.requests if r["scenario"] == name}
 
         legs = [index(r) for r in runs]
-        if not legs[0] or any(x.keys() != legs[0].keys() for x in legs):
+        if not legs[0] or any(
+            x.keys() != legs[0].keys() or len(x) != sum(r["scenario"] == scenario for r in run.requests)
+            for x, run in zip(legs, runs, strict=True)
+        ):
             result.notes.append(f"{scenario}: unmatched requests")
             missing = True
             continue
@@ -214,7 +218,7 @@ def judge(
                 result.notes.append(f"{scenario}: different lengths; compare first token and decode separately")
             if len({r.get("finish") for r in requests}) > 1:
                 result.notes.append(f"{scenario}: different finish reasons")
-            for key in ("ttft", "decode_tps", "seconds", "max_gap", "tokens"):
+            for key in ("ttft", "decode_tps", "seconds", "max_gap", "tokens", "prompt_tokens"):
                 values = [r.get(key) for r in requests]
                 if not all(_valid(key, v) for v in values):
                     if key in ("decode_tps", "ttft", "seconds"):
@@ -229,8 +233,8 @@ def judge(
                     and _valid(key, r.get(key))
                     and (key != "seconds" or r.get("tokens") == tokens[0])
                 ]
-                row = _compare(scenario, label, key, values, past)
-                if key == "tokens" or (not same and key in ("seconds", "max_gap")):
+                row = _compare(scenario, label, key, cast(list[float], values), past)
+                if key in ("tokens", "prompt_tokens") or (not same and key in ("seconds", "max_gap")):
                     row.status = "descriptive"
                 rows.append(row)
         if scenario == "long-two" and equal_work:
@@ -250,7 +254,11 @@ def judge(
                     prior = [r.work.get(scenario, {}).get(key) for r in history]
                     if key in _ACCEPTANCE:
                         prior = [s.get("rate") for s in prior if s]
-                    rows.append(_compare(scenario, "", key, samples, [s for s in prior if _valid(key, s)]))
+                    past = [float(s) for s in prior if s is not None and _valid(key, s)]
+                    row = _compare(scenario, "", key, cast(list[float], samples), past)
+                    if key in _ACCEPTANCE and min(row.losses) > 0 and not row.status:
+                        row.status = "repeat" if result.rounds == 1 else "inconclusive"
+                    rows.append(row)
                 else:
                     result.notes.append(f"{scenario}: unavailable {key}")
                     missing = True
