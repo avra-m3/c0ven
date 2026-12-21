@@ -373,7 +373,7 @@ class Plan:
         config = self.budget.blocks[block].cases[0].setup.config
         if config == "one-card":
             card = target.cards[0]
-            mask = target.mask.split(",")[0] if target.mask else "0"
+            mask = verify_hardware.one_card_mask(target)
             return verify_budget.Profile(
                 inventory.host, (card.physical,), inventory.driver, inventory.runtime, mask, transport, build
             )

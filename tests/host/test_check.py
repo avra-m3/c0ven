@@ -213,6 +213,24 @@ def test_served_preserves_check_environment(monkeypatch: pytest.MonkeyPatch, tmp
     assert not list(runner.out.glob("cache-*"))
 
 
+def test_verification_one_card_mask_is_narrow_and_leaves_ordinary_checks_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
+    runner = parse_check(monkeypatch, tmp_path)
+    assert runner._gpu_env(one_card=True)["ZE_AFFINITY_MASK"] == "2"  # pyright: ignore[reportPrivateUsage]
+    bound = runner.for_attempt(tmp_path / "attempt", "1" * 64, 1, 1, one_card_mask="7")
+    assert bound._gpu_env(one_card=True)["ZE_AFFINITY_MASK"] == "7"  # pyright: ignore[reportPrivateUsage]
+    for invalid in ("", "3", "2,7", "7.0"):
+        with pytest.raises(check.Blocked):
+            runner.for_attempt(tmp_path / "attempt", "1" * 64, 1, 1, one_card_mask=invalid)._gpu_env(one_card=True)  # pyright: ignore[reportPrivateUsage]
+    assert runner._gpu_env(one_card=True)["ZE_AFFINITY_MASK"] == "2"  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.delenv("ZE_AFFINITY_MASK")
+    single = parse_check(monkeypatch, tmp_path, "--devices", "1")
+    bound = single.for_attempt(tmp_path / "single", "1" * 64, 1, 1, one_card_mask="0")
+    assert bound._gpu_env(one_card=True)["ZE_AFFINITY_MASK"] == "0"  # pyright: ignore[reportPrivateUsage]
+
+
 @pytest.mark.parametrize("existing", [False, True])
 def test_private_outputs_before_first_write(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, existing: bool):
     with patch.object(check.time, "time_ns", return_value=42):

@@ -1039,6 +1039,7 @@ class Check:
         self.base: list[Run] = []
         self._seed: Path | None = None
         self._seed_files: dict[str, str] | None = None
+        self._one_card_mask: str | None = None
         self.build_seconds: dict[str, float] = {}
 
     def preflight(self) -> None:
@@ -1245,7 +1246,14 @@ class Check:
         if os.environ.get("ZE_AFFINITY_MASK") != self.mask:
             raise Blocked("ZE_AFFINITY_MASK changed during the check")
         env = os.environ | {"ENGINE_EXPECT_GPUS": str(1 if one_card else self.devices)}
-        if one_card and self.devices > 1:
+        if one_card and self._one_card_mask is not None:
+            root = self._one_card_mask
+            if not re.fullmatch(r"0|[1-9][0-9]*", root):
+                raise Blocked("invalid one-card root")
+            if self.mask is not None and self.mask.split(",").count(root) != 1:
+                raise Blocked("one-card affinity is outside the admitted mask or ambiguous")
+            env["ZE_AFFINITY_MASK"] = root
+        elif one_card and self.devices > 1:
             first = "0" if self.mask is None else self.mask.split(",")[0]
             if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", first):
                 raise Blocked("cannot narrow ZE_AFFINITY_MASK for one-card")
@@ -1287,10 +1295,12 @@ class Check:
         *,
         seed: Path | None = None,
         seed_files: dict[str, str] | None = None,
+        one_card_mask: str | None = None,
     ) -> Check:
         """Bind one round to an admitted directory, frozen digest and one-based attempt and block.
         The copy owns its run history and counters. Copy mutable `seed` files and link keyed draft experts
-        per leg. Without a seed the server runs with caching disabled.
+        per leg. Without a seed the server runs with caching disabled. One-card rounds receive the root
+        mask bound during admission; other checks keep the ordinary first-mask-entry behaviour.
         Keep shared preflight inputs fixed through the round.
         """
         runner = copy.copy(self)
@@ -1302,6 +1312,7 @@ class Check:
         runner.runs = []
         runner._seed = seed
         runner._seed_files = dict(seed_files or {})
+        runner._one_card_mask = one_card_mask
         return runner
 
     def _leg_cache(self, run: Run) -> Path | None:
@@ -1379,6 +1390,7 @@ class Check:
                 "log": log.name,
                 "scenarios": list(scenarios),
                 "requested_drafter": self._requested,
+                "affinity_mask": env.get("ZE_AFFINITY_MASK", "unset"),
                 **seed_before,
                 **({"build_s": self.build_seconds[arm]} if arm in self.build_seconds else {}),
                 **self._configured.get(tree, {}),

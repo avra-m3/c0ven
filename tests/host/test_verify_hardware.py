@@ -13,7 +13,16 @@ from engine.models.qwen4exp.memory import model_memory
 from engine.models.qwen4exp.tensors import from_tsv
 from tools import check, verify, verify_resume
 from tools.verify_files import digest, encode, parse
-from tools.verify_hardware import Arm, CapacityRegression, Card, Eligibility, Inventory, Resources, resolve
+from tools.verify_hardware import (
+    Arm,
+    CapacityRegression,
+    Card,
+    Eligibility,
+    Inventory,
+    Resources,
+    one_card_mask,
+    resolve,
+)
 from tools.verify_resume import Served, Stream
 
 FIRST = Card("left", 7, 0x8086, "20.1.0", 16 * GIB, True, True)
@@ -136,6 +145,15 @@ def test_offline_admission_and_resume(tmp_path: Path, monkeypatch: pytest.Monkey
     admission.write_bytes(encode(record))
     with pytest.raises(ValueError, match="admission changed"):
         verify_resume.progress(root, rebuilt)
+
+
+def test_one_card_mask_uses_the_admitted_root():
+    target = resolve(_quick("auto"), HOST)
+    assert one_card_mask(target) == "7"
+    with pytest.raises(ValueError, match="cannot bind the one-card mask"):
+        one_card_mask(replace(target, mask="07,2,7"))
+    host = replace(HOST, mask=None)
+    assert one_card_mask(resolve(_quick("auto", host), host)) == "7"
 
 
 def test_selection_is_in_probe_order_not_mask_order():
@@ -364,7 +382,7 @@ def test_extended_admission_checks_every_configuration_and_policy(tmp_path: Path
         ("left", "right"),
         ("left",),
     ]
-    assert comparison.profiles[-1].affinity == "2"
+    assert comparison.profiles[-1].affinity == "7"
     assert comparison.block_profile(5).devices == ("left",)
     policy = quick.make_policy(result, transport="peer", build="release")
     row = parse(policy)

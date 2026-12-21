@@ -22,7 +22,7 @@ from engine.models.qwen4exp import setup
 from engine.models.qwen4exp.tensors import from_tsv
 from tools import check, check_ctest, verify, verify_budget, verify_history, verify_report, verify_resume
 from tools.verify_files import digest, encode, parse, raw
-from tools.verify_hardware import Arm, Card, Inventory, Resources
+from tools.verify_hardware import Arm, Card, Inventory, Resources, resolve
 
 FIRST = Card("left", 7, 0x8086, "20.1.0", 48 * GIB, True, True)
 SECOND = Card("right", 2, 0x8086, "20.1.0", 48 * GIB, True, True)
@@ -168,12 +168,18 @@ def _execute(
         nonlocal active, policy_data
         assert not active
         active = True
-        arm = _arm(quick)
+        target = resolve(quick, HOST)
+        effective = replace(HOST, mask=target.mask, visible=target.cards)
+        ram = replace(RAM, free=tuple(RAM.free[i] for i in target.ordinals))
+        arm = replace(_arm(quick), effective=effective, resources=ram)
         with patch.object(setup, "table_of", return_value=TABLE), patch.object(setup, "draft_dir", return_value=None):
             eligible = quick.admit(HOST, arm, arm)
         transport = overrides.get("transport", "peer")
         build = overrides.get("build", "release")
         policy_data = quick.make_policy(eligible, transport=transport, build=build)
+        previous_mask = os.environ.get("ZE_AFFINITY_MASK")
+        if target.mask is not None:
+            os.environ["ZE_AFFINITY_MASK"] = target.mask
         held = verify.Reservation(
             eligibility=eligible,
             build_a="1" * 64,
@@ -194,6 +200,10 @@ def _execute(
         try:
             yield replace(held, **overrides)
         finally:
+            if previous_mask is None:
+                os.environ.pop("ZE_AFFINITY_MASK", None)
+            else:
+                os.environ["ZE_AFFINITY_MASK"] = previous_mask
             active = False
 
     def launch(*args: Any, **kwargs: Any) -> MagicMock:
@@ -214,7 +224,9 @@ def _execute(
         return MagicMock(poll=MagicMock(return_value=None))
 
     def metrics(*args: object):
-        return 200, {"engine": {"pid": str(len(launches)), "cards": "2"}, "core": {"rounds": 2}}
+        mask = launches[-1]["env"]["ZE_AFFINITY_MASK"].split(",")
+        cards = str(sum(str(card.root) in mask for card in HOST.visible))
+        return 200, {"engine": {"pid": str(len(launches)), "cards": cards}, "core": {"rounds": 2}}
 
     def snapshot(raw: check.Rec):
         return check.vm.Snapshot(f"{len(launches)}:1", raw["core"])
@@ -450,6 +462,54 @@ def test_abba_order_fresh_servers_and_isolated_seeds(tmp_path: Path, monkeypatch
     report = verify_report.write(root)
     assert report["coverage"]["blocks"][0]["status"] == "complete"
     assert "short" in report["metrics"]["A"]
+
+
+@pytest.mark.parametrize(("devices", "physical", "mask"), [("auto", "left", "7"), ("1", "right", "2")])
+def test_one_card_uses_first_selected_visible_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, devices: str, physical: str, mask: str
+):
+    plan, root, offline_id = _plan(
+        tmp_path,
+        monkeypatch,
+        "--suite",
+        "investigation",
+        "--cases",
+        "one-card",
+        "--target",
+        "30",
+        "--devices",
+        devices,
+    )
+    launches: list[dict[str, Any]] = []
+    state = _execute(root, offline_id, plan, history=_history(plan), launches=launches)
+    assert state.completed
+    frozen = verify_history.comparison(root)
+    assert frozen.block_profile(1).devices == (physical,)
+    assert frozen.block_profile(1).affinity == mask
+    saved = verify_history.read(root)
+    assert saved is not None
+    assert saved.history.profile == frozen.block_profile(1)
+    assert [row["env"]["ZE_AFFINITY_MASK"] for row in launches] == [mask] * 4
+    rows = [json.loads(line) for line in (root / "block-1-attempt-1/events.jsonl").read_text().splitlines()]
+    assert [row["payload"]["affinity_mask"] for row in rows if row["kind"] == "start"] == [mask] * 4
+
+
+def test_one_card_rejects_unplanned_affinity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan, root, offline_id = _plan(
+        tmp_path, monkeypatch, "--suite", "investigation", "--cases", "one-card", "--target", "30"
+    )
+    original = check.Check.for_attempt
+
+    def wrong_mask(self: check.Check, *args: Any, **kwargs: Any) -> check.Check:
+        kwargs["one_card_mask"] = "2"
+        return original(self, *args, **kwargs)
+
+    with (
+        patch.object(check.Check, "for_attempt", wrong_mask),
+        pytest.raises(ValueError, match="invalid block evidence: different one-card affinity"),
+    ):
+        _execute(root, offline_id, plan, history=_history(plan))
+    assert not (root / "block-1-attempt-1/receipt.json").exists()
 
 
 @pytest.mark.parametrize("fail_leg", [1, 2, 3, 4])

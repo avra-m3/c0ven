@@ -368,6 +368,8 @@ def _evidence(
         run = runs[-1]
         command = contract.command_a if arm == "A" else contract.command_b
         _require(start["command"] == list(command) and start["scenarios"] == list(names), "different workload")
+        if config == "one-card":
+            _require(start.get("affinity_mask") == profile.affinity, "different one-card affinity")
         _require(start.get("seed_before") == expected_seed, "different starting seed")
         log = f"server-{attempt}-{run.n:02d}-{arm}-{config}.log"
         _require(Path(log).name == log and start["log"] == log, "unexpected server log")
@@ -796,6 +798,7 @@ def run_block(
         block,
         seed=Path(plan.seed) if plan.seed else None,
         seed_files=dict(plan.seed_files),
+        one_card_mask=plan.block_profile(block).affinity if config == "one-card" else None,
     )
     early = bound.check_quick if config == "deployed" and names == check.QUICK else None
     try:

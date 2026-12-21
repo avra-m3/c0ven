@@ -65,6 +65,24 @@ class Target:
         return tuple(self.inventory.visible[i] for i in self.ordinals)
 
 
+def one_card_mask(target: Target) -> str:
+    """Narrow an admitted target to its first visible card without using mask text order.
+
+    With no inherited mask, the root index names a subset of the visible inventory. Otherwise require
+    exactly one existing mask entry for that root; aliases are ambiguous. Raise ValueError instead of
+    selecting another card or widening the effective mask.
+    """
+    card = target.cards[0]
+    if target.mask is None:
+        return str(card.root)
+    entries = target.mask.split(",")
+    require(
+        len(entries) == len(target.cards) and set(entries) == {str(c.root) for c in target.cards},
+        "cannot bind the one-card mask to the selected GPU",
+    )
+    return str(card.root)
+
+
 def resolve(plan: Plan, inventory: Inventory) -> Target:
     """Resolve the loaded plan against a trusted inventory. Raise ValueError on ambiguity or drift.
     A mask filters roots; its text order does not establish either visible order or execution order.
