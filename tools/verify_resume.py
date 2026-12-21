@@ -13,6 +13,7 @@ from typing import Literal
 
 from tools import check, verify_budget
 from tools.verify_budget import Case, Profile, groups
+from tools.verify_files import create as _create
 from tools.verify_files import digest as _digest
 from tools.verify_files import encode as _encode
 from tools.verify_files import files as _files
@@ -674,9 +675,7 @@ def begin(
     if cases[0] in budget.uncovered:
         raise Deferred(budget, current)
     attempt = Attempt(block, number, path, current)
-    path.mkdir()
-    _sync_directory(root)
-    _publish(path / "start.json", _record(attempt, plan))
+    _create(path, "start.json", _record(attempt, plan))
     return attempt
 
 

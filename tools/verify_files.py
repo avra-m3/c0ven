@@ -8,7 +8,7 @@ import sys
 import time
 from functools import lru_cache
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
 
 
@@ -37,6 +37,19 @@ def publish(path: Path, data: bytes) -> None:
         os.fsync(tmp.fileno())
         os.link(tmp.name, path)
     sync_directory(path.parent)
+
+
+def create(directory: Path, name: str, data: bytes) -> None:
+    """Create a private directory that already holds its first record. Reject an existing path with ValueError.
+    A kill or failed write leaves at most a hidden temporary directory, never `directory` without the record.
+    """
+    require(not directory.exists(follow_symlinks=False), f"already exists: {directory.name}")
+    with TemporaryDirectory(prefix=f".{directory.name}-", dir=directory.parent, ignore_cleanup_errors=True) as tmp:
+        staged = Path(tmp) / "new"
+        staged.mkdir(mode=0o700)
+        publish(staged / name, data)
+        staged.rename(directory)
+    sync_directory(directory.parent)
 
 
 def sync_directory(directory: Path) -> None:

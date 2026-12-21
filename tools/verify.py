@@ -103,7 +103,7 @@ from engine.gguf_files import shard_paths
 from tools import check, verify_budget, verify_hardware, verify_history, verify_probe, verify_report, verify_resume
 from tools.check_devices import Device, device_evidence
 from tools.verify_budget import Budget, Case, Setup
-from tools.verify_files import digest, encode, files, files_digest, parse, publish, raw, require, sync_directory
+from tools.verify_files import create, digest, encode, files, files_digest, parse, publish, raw, require
 from tools.verify_resume import Attempt, Boundary, Comparison, Progress, Served, Stream
 
 _SEED = "private copy of the initial scheduler state per leg"
@@ -994,15 +994,13 @@ def _standalone_guard(
         # Admission and GPU tests spend time even when they fail or the process is killed.
         _extend_cap(root, tracker, rows[-1], resume_cap)
     directory = root / f"reservation-{count + 1}"
-    directory.mkdir()
-    sync_directory(root)
     start = dict(
         host=verify_probe.host_identity(),
         boot_ns=boot_ns,
         pswpout=tracker.started_pages,
         boundary=asdict(tracker.prior),
     )
-    publish(directory / "start.json", encode(start))
+    create(directory, "start.json", encode(start))
     samples = 0
 
     def sample() -> Boundary:

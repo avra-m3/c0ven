@@ -700,8 +700,16 @@ def test_exhausted_reservation_blocks_new_gpu_tests(
     assert not (root / "block-1-attempt-2").exists()
 
 
-def _kill_runner(root: Path, offline_id: str, duration: int, *, during_resume: bool = False):
+def _kill_runner(root: Path, offline_id: str, duration: int, *, resume_until: str | None = None):
+    """Run until the second server, or resume with a larger cap until the GPU tests or the named record's start."""
     os.setsid()
+    link = os.link
+
+    def publish(source: str, path: Path):
+        if resume_until and path.name == "start.json" and resume_until in str(path.relative_to(root)):
+            os.killpg(os.getpid(), signal.SIGKILL)
+        link(source, path)
+
     launches: list[dict[str, Any]] = []
     origin = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - duration * 10**9
 
@@ -714,7 +722,7 @@ def _kill_runner(root: Path, offline_id: str, duration: int, *, during_resume: b
         return origin + 10 * len(launches) * 10**9
 
     def gpu():
-        if during_resume:
+        if resume_until == "GPU tests":
             check.time.sleep(duration)
             os.killpg(os.getpid(), signal.SIGKILL)
 
@@ -725,6 +733,7 @@ def _kill_runner(root: Path, offline_id: str, duration: int, *, during_resume: b
         patch.object(verify, "_tool_version", return_value="test"),
         patch("tools.verify_probe.host_identity", return_value=HOST.host),
         patch.object(check.time, "clock_gettime_ns", side_effect=boot_time),
+        patch.object(os, "link", side_effect=publish),
         patch.object(check.Check, "preflight"),
         patch.object(check.Check, "step2", side_effect=gpu),
         patch.object(check.Check, "ctest"),
@@ -734,7 +743,7 @@ def _kill_runner(root: Path, offline_id: str, duration: int, *, during_resume: b
         plan = verify.load(root / "offline.json", offline_id)
         arm = _arm(plan)
         with patch.object(verify.Plan, "admit_reserved", return_value=plan.admit(HOST, arm, arm)):
-            cli = ["resume", str(root), "--cap", "200"] if during_resume else None
+            cli = ["resume", str(root), "--cap", "200"] if resume_until else None
             _execute(
                 root, offline_id, plan, history=None, standalone=True, launches=launches, response_delay=kill, cli=cli
             )
@@ -899,7 +908,7 @@ def test_raise_after_costly_resume(
     capsys.readouterr()
     if first == "sigkill":
         child = multiprocessing.get_context("spawn").Process(
-            target=_kill_runner, args=(root, offline_id, 40), kwargs={"during_resume": True}
+            target=_kill_runner, args=(root, offline_id, 40), kwargs={"resume_until": "GPU tests"}
         )
         child.start()
         child.join(timeout=30)
@@ -940,6 +949,56 @@ def test_raise_after_costly_resume(
     assert len(launches) == 8
     assert raw(sealed) == evidence
     assert parse(raw(root / "report.json"))["plan"]["cap"] == 250
+
+
+@pytest.mark.parametrize("record", ["reservation-2", "block-2-attempt-2"])
+def test_kill_before_start_record_is_recoverable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, record: str
+):
+    args, probe, gpu, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--claim", "prompt", "--cap", "100")
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    launches: list[dict[str, Any]] = []
+
+    def cli(*args: str):
+        return _execute(root, offline_id, plan, history=None, standalone=True, launches=launches, cli=list(args))
+
+    gpu.side_effect = lambda: check.time.sleep(30)
+    with pytest.raises(SystemExit) as deferred:
+        cli("run", "--plan", str(root))
+    assert deferred.value.code == 3
+    spent = parse(raw(root / "reservation-1/end.json"))["elapsed"]
+    child = multiprocessing.get_context("spawn").Process(
+        target=_kill_runner, args=(root, offline_id, 0), kwargs={"resume_until": record}
+    )
+    child.start()
+    child.join(timeout=30)
+    if child.is_alive():
+        child.kill()
+        child.join()
+        pytest.fail(f"resume did not reach {record}")
+    assert child.exitcode == -signal.SIGKILL
+    assert list(root.glob(f".{record}-*"))
+    assert not (root / record).exists()
+    monkeypatch.setattr(verify, "_swap_pages", lambda: 100)
+    gpu.side_effect = None
+    state = cli("resume", str(root), "--reconcile", "confirmed kill")
+    assert len(state.completed) == 2
+    assert state.last.elapsed > spent + 40
+    assert verify_report.build(root)[0]["plan"]["cap"] == 200
+
+
+def test_failed_start_record_leaves_no_reservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, probe, gpu, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args)
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    with patch.object(os, "link", side_effect=OSError("disk full")), pytest.raises(OSError, match="disk full"):
+        _execute(root, offline_id, plan, history=None, standalone=True)
+    gpu.assert_not_called()
+    assert not [path for path in root.iterdir() if "reservation" in path.name]
+    assert _execute(root, offline_id, plan, history=None, standalone=True).completed
 
 
 def test_cap_stops_before_a_block_that_cannot_fit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
