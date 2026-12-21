@@ -118,6 +118,7 @@ function(engine_add_kernel_module name)
     set(model ${CMAKE_MATCH_1})
     file(GLOB_RECURSE private_headers CONFIGURE_DEPENDS
          ${CMAKE_SOURCE_DIR}/kernels/models/${model}/*.h
+         ${CMAKE_SOURCE_DIR}/kernels/models/${model}/*.inc
          ${CMAKE_SOURCE_DIR}/core/models/${model}/kernel_sizes.h
          ${CMAKE_SOURCE_DIR}/core/models/${model}/layout.h
          ${CMAKE_SOURCE_DIR}/core/models/${model}/vision_sizes.h)
