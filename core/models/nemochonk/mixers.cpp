@@ -453,6 +453,33 @@ void Mixers::store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16
   m.pair->run();
 }
 
+void Mixers::store_history_batch(const StepPlan &batch, const uint16_t *first, const uint16_t *second) {
+  auto &m = *impl_;
+  if (!m.pair || !m.cards.front()->layers[draft_layer].index || !batch.nrows || batch.nrows > kRows)
+    throw std::invalid_argument("invalid Nano draft batch span");
+  for (uint32_t i = 0; i < batch.nrows; ++i) {
+    const auto &row = batch.rows[i];
+    if (row.pos >= m.context || row.pos + 1 > m.mapped.at(row.slot) * KV_PAGE_CELLS)
+      throw std::invalid_argument("invalid Nano draft batch position");
+  }
+  auto *decode = static_cast<StepPlan *>(m.step.ptr);
+  *decode = batch;
+  auto *plan = static_cast<Plans *>(m.plans.ptr);
+  plan->counts[0] = batch.nrows;
+  m.pair->begin();
+  for (uint32_t c = 0; c < 2; ++c) {
+    auto &card = *m.cards[c];
+    const auto &layer = card.layers[draft_layer];
+    auto *s = static_cast<MqaTile<2> *>(card.workspace.ptr);
+    auto &list = m.pair->list(c);
+    const auto *input = c ? second : first;
+    card.mqa.store_index(list, draft_layer, batch.nrows, plan->counts, 0, 0, input, layer.kv, layer.index,
+                         s->index(), s->projection, decode);
+    card.mqa.store(list, draft_layer, batch.nrows, plan->counts, nullptr, decode, input, layer.kv, s->scratch());
+  }
+  m.pair->run();
+}
+
 void Mixers::run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized0,
                       const uint16_t *normalized1, uint16_t *output0, uint16_t *output1, uint32_t slot,
                       Pair *chain, uint32_t *next_round, const StepPlan *batch) {

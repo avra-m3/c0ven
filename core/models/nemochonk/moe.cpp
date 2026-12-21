@@ -183,6 +183,8 @@ struct Moe::Impl {
   uint16_t *input = b.alloc<uint16_t>(D, true);
   float *host = b.alloc<float>(K * D, true);
   std::unique_ptr<RouteCounts> routes;
+  uint32_t *draft_slots = nullptr;
+  std::array<const uint8_t *, 2> draft_cache{};
   uint32_t full_stage_slots = 0;
   struct Prefetch {
     uint32_t layer = UINT32_MAX, n = 0;
@@ -222,6 +224,16 @@ struct Moe::Impl {
           max_disk = std::max(max_disk, dcount);
         }
         if (max_disk == 0 && max_host <= 224) full_stage_slots = max_host;
+      }
+      if (w.draft_experts.size() == N) {
+        draft_slots = b.alloc<uint32_t>(N, true);
+        for (const auto &e : w.draft_experts) {
+          draft_slots[e.id] = e.slot;
+          if (e.slot == 0) {
+            draft_cache[0] = e.data;
+            draft_cache[1] = e.data1;
+          }
+        }
       }
     } else {
       immediate.emplace(rt, b.card, ze::List::immediate);
@@ -648,6 +660,37 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
     mark(5);
   }
 }
+
+void Moe::record_draft(Pair &chain, uint32_t round, IO first, IO second, uint32_t rows) {
+  auto &m = *impl_;
+  if (!m.draft_slots || !m.draft_cache[0] || !m.draft_cache[1] || round >= rounds || !rows || rows > kRows)
+    throw std::invalid_argument("invalid Nano draft MoE record");
+  *m.counts = rows;
+  const auto prefix = layer_prefix(draft_layer);
+  for (unsigned c = 0; c < 2; ++c) {
+    auto &l = c ? *m.second : m.first;
+    auto &peer = c ? m.first : *m.second;
+    auto &q = chain.list(c);
+    auto io = c ? second : first;
+    auto &hc = l.router.hc;
+    Router::Batch batch{rows, m.counts, l.scratch.down};
+    hc.rms(q, rows, io.pre, prefix + "shortcut_moe_pre_norm", l.read);
+    l.router.gate(q, draft_layer, batch, l.read, l.gate);
+    l.router.project_input(q, draft_layer, batch, l.read, l.down);
+    auto *mask = reinterpret_cast<uint8_t *>(l.gate.logits);
+    l.gpu.record_draft(q, m.draft_cache[c], rows, m.draft_slots, l.gate.ids, l.down, l.products, mask);
+    hc.rms(q, rows, io.post, prefix + "ffn_norm", l.norm);
+    const auto offset = rows * K * D;
+    l.ffn.record_partial(q, draft_layer + 1, true, rows, m.counts, l.norm, l.scratch, l.products + offset);
+    chain.exchange(c, round, peer.remote, l.products, rows * (K * D + E) * sizeof(float));
+    q.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16_v4"),
+             {(c ? l.remote : l.products) + offset, (c ? l.products : l.remote) + offset, l.shared},
+             rows * E / 256, 1, 1, 64);
+    m.finish(draft_layer, rows, c, l, q, io, nullptr, mask);
+  }
+}
+
+void Moe::prepare_draft(uint32_t rows) { *impl_->counts = rows; }
 
 void Moe::prepare_decode(uint32_t rows, bool timed) {
   auto &m = *impl_;

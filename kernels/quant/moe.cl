@@ -572,6 +572,62 @@ REQD_SG __kernel void moe_w1_act_a8(__global const uchar *cache, ulong slot_byte
   for (uint t = sg_id(); t < na; t += nsg)
     a8_store(vload2(sg_lane(), hs[t]), ha + (ulong)asg[t] * (rows + rows / 8u), rows, get_group_id(0));
 }
+
+#if GROUP == 1
+// Dense MXFP4 x A8 LM-head matvec for draft_pass (rows = 131072, K = 3072, ntok <= 8).
+// Grid: (rows / MOE_WG_ROWS, 1, 1), local: 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, 1) = 64.
+REQD_SG __kernel void mv_mxfp4_head(__global const uchar *W, uint rows, uint bpr,
+                                    __global const uchar *act, uint K, uint act_stride,
+                                    uint ntok, __global float *y) {
+  const uint lane = sg_lane() % DL, units = K / 32u;
+  const uint base = (get_group_id(0) * (MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, 1)) + sg_id()) *
+                        MOE_DOWN_ROWS(QT_MXFP4, 1) +
+                    sg_lane() / DL;
+  const uint n = rows * bpr;
+  uint kr[P];
+  for (uint i = 0; i < P; i++) kr[i] = min(base + (SG_SIZE / DL) * i, rows - 1u) * bpr;
+  if (ntok == 1u) {
+    float acc[P];
+    for (uint i = 0; i < P; i++) acc[i] = 0.0f;
+#pragma unroll 2
+    for (uint u = lane; u < units; u += DL) {
+      uint q[8];
+      float da = act_unit(act, K, u, q);
+      for (uint i = 0; i < P; i++) {
+        uint w[8];
+        float4 sc = down_decode(W, n, kr[i], u, w);
+        acc[i] += da * down_dot(w, q, sc, 0, 0);
+      }
+    }
+    for (uint i = 0; i < P; i++) {
+      const uint r = base + (SG_SIZE / DL) * i;
+      float v = lanes4_sum(acc[i]);
+      if (r < rows && sg_lane() % DL == 0u) y[r] = v;
+    }
+    return;
+  }
+  float acc[P * 8];
+  for (uint i = 0; i < P * 8u; i++) acc[i] = 0.0f;
+  for (uint u = lane; u < units; u += DL) {
+    for (uint i = 0; i < P; i++) {
+      uint w[8];
+      float4 sc = down_decode(W, n, kr[i], u, w);
+      for (uint t = 0; t < ntok; t++) {
+        uint q[8];
+        float da = act_unit(act + (ulong)t * act_stride, K, u, q);
+        acc[i * 8u + t] += da * down_dot(w, q, sc, 0, 0);
+      }
+    }
+  }
+  for (uint i = 0; i < P; i++) {
+    const uint r = base + (SG_SIZE / DL) * i;
+    for (uint t = 0; t < ntok; t++) {
+      float v = lanes4_sum(acc[i * 8u + t]);
+      if (r < rows && sg_lane() % DL == 0u) y[(ulong)t * rows + r] = v;
+    }
+  }
+}
+#endif
 #endif
 
 #undef P

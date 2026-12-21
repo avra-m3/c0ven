@@ -38,15 +38,15 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   }
   const bool use_wy = prompt && rows >= 32 && s.wy_u16 && s.wy_max_chunks;
   auto *norm = weight("o_norm.weight") + card * v * sizeof(uint16_t);
-  const bool fused_decode = !prompt && !cache.window_history && !cache.window_state;
+  const bool fused_decode = !prompt;
   if (fused_decode) {
     list.launch(kernel("gdn_conv_save_bf16"),
                 {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
-                 cache.history, s.u, q, cache.step, cache.slot_bytes},
+                 cache.history, s.u, q, cache.step, cache.slot_bytes, cache.window_history},
                 c / key, rows, 1, key);
     list.launch(kernel("gdn_decode_fused"),
                 {s.u, s.a, s.b, weight("decay.A_log"), weight("decay.dt_bias"), cache.state, s.z, norm, s.gated,
-                 cache.step, cache.slot_bytes},
+                 cache.step, cache.slot_bytes, cache.window_state},
                 h, rows, 1, value * 4);
   } else if (use_wy) {
     list.launch(kernel("gdn_gates_bf16"), {s.a, s.b, weight("decay.A_log"), weight("decay.dt_bias"), s.gb, h},

@@ -17,9 +17,11 @@
 #include <optional>
 
 #include "api/candidates.h"
+#include "api/drafter.h"
 #include "load/safetensors.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
+#include "models/nemochonk/gemm.h"
 #include "models/nemochonk/head.h"
 #include "models/nemochonk/mixers.h"
 #include "models/nemochonk/moe.h"
@@ -36,6 +38,112 @@ constexpr uint32_t E = Router::E, V = 262144, ffn_tile = 1024;
 
 [[noreturn]] void unsupported() { throw std::runtime_error("unsupported Nano operation"); }
 
+class NanoDrafter final : public Drafter {
+ public:
+  NanoDrafter(NativeDraft &nano, uint32_t slots, uint32_t max_ctx, uint32_t vocab)
+      : Drafter(slots, max_ctx, vocab), nano_(nano) {}
+  DraftInputs inputs() const override { return {true, true, true, {}}; }
+  uint32_t default_tokens() const override { return 3; }
+  uint32_t max_tokens() const override { return 3; }
+
+ private:
+  void reset_state(DraftSequence seq, uint32_t first) override { nano_.draft_start(seq.slot, first); }
+
+  std::vector<Proposal> propose(TargetRows target, std::span<const ConfirmedRun> runs,
+                                std::span<const DraftRequest> requests, ProposalSampler &sampler) override {
+    std::vector<Proposal> out(requests.size());
+    std::array<StepIn, kRows> rows;
+    std::array<uint32_t, kRows> from, last, end;
+    if (requests.size() > last.size()) throw std::invalid_argument("too many Nano MTP requests");
+    last.fill(UINT32_MAX);
+    uint32_t n = 0;
+    for (const auto &run : runs) {
+      const auto input = target.rows.subspan(run.row0 - target.first, run.n);
+      int32_t successor = run.successor;
+      size_t req_idx = requests.size();
+      for (size_t i = 0; i < requests.size(); i++)
+        if (requests[i].sequence == run.sequence) {
+          successor = requests[i].anchor;
+          req_idx = i;
+        }
+      if (target.source == RowSource::prompt) {
+        // Nano::publish() already filled every nonterminal prompt pair; catchup only needs the terminal row.
+        if (successor != kNoToken) {
+          if (n >= rows.size()) throw std::invalid_argument("too many Nano MTP prompt rows");
+          if (req_idx < requests.size()) last[req_idx] = n;
+          rows[n] = {run.sequence.slot, input.back().pos, successor};
+          from[n++] = run.row0 + run.n - 1;
+        }
+      } else {
+        if (run.n > rows.size() - n) throw std::invalid_argument("too many Nano MTP decode rows");
+        if (req_idx < requests.size()) last[req_idx] = n + run.n - 1;
+        for (uint32_t k = 0; k < run.n; k++) {
+          const int32_t next = k + 1 < run.n ? input[k + 1].token : successor;
+          if (next == kNoToken) break;
+          rows[n] = {run.sequence.slot, input[k].pos, next};
+          from[n++] = run.row0 + k;
+        }
+      }
+    }
+    std::vector<uint32_t> keep, live;
+    for (uint32_t i = 0; i < requests.size(); i++) {
+      if (!requests[i].max_tokens)
+        out[i].stop = ProposalStop::budget;
+      else if (last[i] != UINT32_MAX) {
+        // A request can stall at the end of its mapped pages before the verifier runs.
+        end[i] = nano_.draft_end(requests[i].sequence.slot);
+        if (requests[i].anchor_pos + 1 < end[i]) {
+          keep.push_back(last[i]);
+          live.push_back(i);
+        }
+      }
+    }
+    Batch candidates;
+    if (n) candidates = nano_.mtp_catchup(rows.data(), n, keep, from.data());
+    for (const auto &run : runs)
+      if (run.successor == kNoToken &&
+          std::none_of(requests.begin(), requests.end(), [&](const auto &r) { return r.sequence == run.sequence; })) {
+        const auto &tail = target.rows[run.row0 - target.first + run.n - 1];
+        nano_.draft_start(run.sequence.slot, tail.pos + 1);
+      }
+    for (;;) {
+      if (candidates.size() != live.size()) throw std::runtime_error("wrong number of Nano MTP candidate rows");
+      if (live.empty()) break;
+      n = 0;
+      for (uint32_t j = 0; j < live.size(); j++) {
+        const uint32_t i = live[j];
+        const auto &r = requests[i];
+        auto &p = out[i];
+        if (candidates[j].empty()) {
+          if (!p.tokens.empty()) p.stop = ProposalStop::probability;
+          continue;
+        }
+        const uint32_t pos = r.anchor_pos + 1 + (uint32_t)p.tokens.size();
+        const int32_t id = sampler.pick(i, pos, candidates[j]);
+        if (id == kNoToken) {
+          p.stop = ProposalStop::probability;
+          continue;
+        }
+        if (id < 0 || (uint32_t)id >= vocab()) throw std::runtime_error("Nano MTP sampler returned invalid token");
+        p.tokens.push_back(id);
+        if (p.tokens.size() == r.max_tokens) {
+          p.stop = ProposalStop::budget;
+        } else if (pos + 1 < end[i]) {
+          rows[n] = {r.sequence.slot, pos - 1, id};
+          from[n] = j;
+          live[n++] = i;
+        }
+      }
+      live.resize(n);
+      if (!n) break;
+      candidates = nano_.mtp_drafts(rows.data(), n, from.data());
+    }
+    return out;
+  }
+
+  NativeDraft &nano_;
+};
+
 class Nano final : public Model, public NativeDraft {
   ze::Runtime rt;
   ze::Library lib{rt};
@@ -44,12 +152,15 @@ class Nano final : public Model, public NativeDraft {
   Residency weights;
   Connections hc;
   std::optional<Pair> pair;
-  std::array<std::unique_ptr<Pair>, kRows> decode_cache;
+  using Recordings = std::array<std::unique_ptr<Pair>, kRows>;
+  std::array<Recordings, 2> decode_cache;  // ordinary or windowed
+  std::array<Recordings, 4> draft_cache;   // deferred or feedback input, then output bank
   uint32_t decode_rows = 0;
   bool replayed = false;
   Pair *active_pair = nullptr;
   int32_t *host_tokens = nullptr;
   uint32_t *host_counts, *host_ffn_counts;
+  uint32_t *host_draft_src = nullptr;
   std::array<uint32_t, Moe::layers> moe_writers{};
   std::optional<Parity> parity;
   Mixers mixers;
@@ -65,10 +176,12 @@ class Nano final : public Model, public NativeDraft {
   struct History {
     std::vector<uint32_t> pages;
     uint32_t valid = 0;
+    int32_t valid_token = kNoToken;
     bool captured = false;
   };
   std::vector<History> history;
   bool serve_draft = false;
+  std::unique_ptr<Drafter> drafter_;
   std::vector<StepIn> captured;
   StepPlan feedback{};
   uint32_t bank = 0;
@@ -119,6 +232,7 @@ class Nano final : public Model, public NativeDraft {
   struct Lane : HeadBuffers<E> {
     uint16_t *residual, *shortcut, *block, *sum;
     uint16_t *target, *deferred, *draft_hidden[2];
+    uint8_t *draft_head = nullptr;
     uint32_t *ids, *counts, *ffn_counts, *one, *indices, *got;
     float *logits, *values, *partial, *remote;
     FFN::Scratch scratch;
@@ -164,7 +278,7 @@ class Nano final : public Model, public NativeDraft {
     double record = 0, submit = 0, service = 0, await = 0;
   };
   void head(uint32_t row, uint32_t rows, bool capture, ChainTimes *chain, Batch &out, bool normalized = false,
-            bool keep_closed = false) {
+            bool keep_closed = false, bool use_draft_head = false) {
     const uint32_t width = V / rt.ncards();
     const bool save = capture && full.is_open();
     if (save) staging.resize(size_t(rows) * V * sizeof(float));
@@ -175,10 +289,20 @@ class Nano final : public Model, public NativeDraft {
       const auto *count = chain || rows > 1 ? d.counts : d.one;
       const void *none = nullptr;
       const auto *input = d.input(q, row, rows, normalized);
-      q.launch(lib.get(c, "common_r8", "mv_xmx_bf16_ks"),
-               {h.trunk().at("output.weight"), width, E, E, input,
-                 count, d.logits, width, 0u, 1.f, 4u, none, width, none},
-               (width + 15u) / 16u, 1, 1, 64);
+      if (use_draft_head && d.draft_head) {
+        auto *a8 = reinterpret_cast<uint8_t *>(d.scratch.down);
+        const uint32_t in_blocks = E / 32u, in_stride = E + E / 8u;
+        q.launch(lib.get(c, "moe_mxfp4", "moe_quantize_bf16_a8"),
+                 {input, E, rows, a8}, (rows * in_blocks + 3u) / 4u, 1, 1, 64);
+        q.launch(lib.get(c, "moe_mxfp4_g1", "mv_mxfp4_head"),
+                 {d.draft_head, width, in_blocks, a8, E, in_stride, rows, d.logits},
+                 width / 32u, 1, 1, 64);
+      } else {
+        q.launch(lib.get(c, "common_r8", "mv_xmx_bf16_ks"),
+                 {h.trunk().at("output.weight"), width, E, E, input,
+                  count, d.logits, width, 0u, 1.f, 4u, none, width, none},
+                 (width + 15u) / 16u, 1, 1, 64);
+      }
       q.launch(lib.get(c, "common_r8", "topk_rows"),
                {d.logits, width, width, k, c * width, count, d.indices, d.values, d.got}, rows, 1, 1, 1024);
       if (save)
@@ -199,6 +323,8 @@ class Nano final : public Model, public NativeDraft {
       chain->record = Ms(recorded - chain->start).count();
       chain->submit = Ms(submitted - recorded).count();
       chain->service = Ms(serviced - submitted).count();
+    } else if (keep_closed) {
+      active_pair->run();
     } else {
       flush();
     }
@@ -292,7 +418,7 @@ class Nano final : public Model, public NativeDraft {
               << t.staged_host << '\t' << t.staged_disk << '\t' << t.copy_bytes << '\t' << t.copy_ms << '\t'
               << t.read_copy_overlap_ms << '\t' << t.stage_wait_ms << '\t' << t.staged_gpu_ms << '\n';
     };
-    const bool can_cache = chain && batch && !batch->window && history.empty() &&
+    const bool can_cache = chain && batch &&
                            !trace.is_open() && !parity && !detail && !times.is_open() && !split;
     bool is_sparse = false;
     if (can_cache) {
@@ -304,8 +430,12 @@ class Nano final : public Model, public NativeDraft {
     prepare_counts(n);
     if (use_cache) {
       std::copy_n(tokens, n, host_tokens);
-      auto &slot_pair = decode_cache[n - 1];
+      auto &slot_pair = decode_cache[batch->window ? 1 : 0][n - 1];
       if (slot_pair) {
+        if (!history.empty()) {
+          for (uint32_t i = 0; i < n; ++i)
+            captured.push_back({batch->rows[i].slot, batch->rows[i].pos, tokens[i]});
+        }
         mixers.prepare_decode(n, *batch);
         moe.prepare_decode(n, bench);
         const auto recorded = Clock::now();
@@ -328,6 +458,8 @@ class Nano final : public Model, public NativeDraft {
               res.push_back({int32_t(d.indices[r * k + i]), d.values[r * k + i]});
           }
           merge_candidates(res, k);
+          if (predictions.is_open())
+            predictions.write(reinterpret_cast<const char *>(&res.front().token), sizeof(int32_t));
         }
         for (uint32_t j = 0; j < Moe::layers; ++j) account(moe_writers[j], moe.result(j));
         stats.layers_missed = uint32_t(missed.count());
@@ -515,7 +647,7 @@ class Nano final : public Model, public NativeDraft {
     else
       for (uint32_t r = all ? 0 : n - 1; r < n; ++r) head(r, 1, r + 1 == n, nullptr, result, capture);
     for (uint32_t j = 0; j < routed; ++j) account(writers[j], moe.result(j));
-    if (recording) decode_cache[n - 1] = std::move(recording);
+    if (recording) decode_cache[batch->window ? 1 : 0][n - 1] = std::move(recording);
     if (chain) decode_rows = n;
     if (parity) {
       if (batch) {
@@ -583,13 +715,70 @@ class Nano final : public Model, public NativeDraft {
   // Live calls gather normalized inputs into d.norm. Only the independent
   // residual replay imports three host streams and records intermediate products.
   Batch draft_pass(const int32_t *next, uint32_t pos, uint32_t n, const StepPlan *batch,
-                   uint32_t slot, bool replay = false, const uint16_t *target = nullptr, uint32_t depth = 0) {
-    const bool prompt = !batch && !depth;
+                   uint32_t slot, bool replay = false, const uint16_t *target = nullptr, uint32_t depth = 0,
+                   bool history_only = false, const uint32_t *src = nullptr) {
+    const bool prompt = (!batch && !depth) || history_only;
     auto &a = lanes[0];
     auto &b = lanes[1];
     const size_t bytes = size_t(n) * E * 2;
     prepare_counts(n);
-    embed(next, n, 1);
+    std::unique_ptr<Pair> recording;
+    if (!prompt) {
+      decode_rows = 0;
+      replayed = false;
+    }
+    const uint32_t variant = (src ? 2u : 0u) + bank;
+    const bool can_draft_cache = !prompt && !replay && batch && pair.has_value() && host_draft_src &&
+                                 !trace.is_open() && !parity;
+    bool draft_sparse = false;
+    if (can_draft_cache) {
+      for (uint32_t r = 0; r < n; ++r)
+        if (batch->rows[r].pos + 1 > MQA::budget) draft_sparse = true;
+    }
+    const bool use_draft_cache = can_draft_cache && !draft_sparse;
+    if (use_draft_cache) {
+      std::copy_n(next, n, host_tokens);
+      for (uint32_t i = 0; i < n; ++i) host_draft_src[i] = src ? src[i] : batch->rows[i].slot;
+      auto &slot_pair = draft_cache[variant][n - 1];
+      if (slot_pair) {
+        mixers.prepare_decode(n, *batch);
+        moe.prepare_draft(n);
+        slot_pair->replay_submit();
+        slot_pair->wait();
+        decode_rows = n;
+        replayed = true;
+        Batch out;
+        for (uint32_t r = 0; r < n; ++r) {
+          auto &res = out.emplace_back();
+          for (uint32_t c = 0; c < rt.ncards(); ++c) {
+            auto &d = lanes[c];
+            if (!d.got[r] || d.got[r] > k) throw std::runtime_error("invalid Nano candidate count");
+            for (uint32_t i = 0; i < d.got[r]; ++i)
+              res.push_back({int32_t(d.indices[r * k + i]), d.values[r * k + i]});
+          }
+          merge_candidates(res, k);
+          if (predictions.is_open())
+            predictions.write(reinterpret_cast<const char *>(&res.front().token), sizeof(int32_t));
+        }
+        return out;
+      }
+      recording = std::make_unique<Pair>(rt, lib, 6u);
+      recording->begin();
+      active_pair = recording.get();
+    }
+    struct RestorePair {
+      Pair *&active;
+      Pair *saved;
+      ~RestorePair() { active = saved; }
+    } restore_pair{active_pair, pair ? &*pair : nullptr};
+    if (use_draft_cache) {
+      record([&](ze::List &q, Lane &d, const Connections &h) {
+        auto *table = src ? d.draft_hidden[bank ^ 1] : d.deferred;
+        q.launch(lib.get(h.card, "common_r8", "hc_embed_bf16"),
+                 {table, host_draft_src, E, 1u, d.norm}, E / 64, n, 1, 64);
+      });
+    }
+    embed(use_draft_cache ? host_tokens : next, n, 1);
     record([&](ze::List &q, Lane &d, const Connections &h) {
       if (target) {
         q.copy(d.shortcut, target, 3 * bytes);
@@ -603,14 +792,25 @@ class Nano final : public Model, public NativeDraft {
         h.rms(q, n, d.norm, "mtp_norm_h", d.block);
       else
         h.rms(q, n, d.residual, "mtp_norm_e", d.block);
-      const void *none = nullptr;
-      for (uint32_t r = 0; r < n; r += 8)
-        q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16"),
-                 {h.trunk().at("mtp_linear.weight"), E, E, E, d.block + r * E, d.counts + r / 8,
-                  d.partial + r * E, E, 0u, 1.f, E, 4u, none}, E / 16, 1, 1, 64);
-      pair->reduce(h.card, 1, d.partial, d.remote, lanes[1 - h.card].remote, d.shortcut, n * E);
+      if (n <= kRows && !replay) {
+        // Match the four K partitions used for the same pair in a full prompt.
+        const void *none = nullptr;
+        q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16_ks"),
+                 {h.trunk().at("mtp_linear.weight"), E, E, E, d.block, d.counts, d.partial, E, 0u, 1.f, 4u,
+                  none, E, lanes[1 - h.card].remote}, E / 16, 1, 1, 64);
+        active_pair->reduce_y2(h.card, 1, d.partial, d.remote, d.shortcut, n * E);
+      } else {
+        const void *none = nullptr;
+        for (uint32_t r = 0; r < n; r += 8)
+          q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16"),
+                   {h.trunk().at("mtp_linear.weight"), E, E, E, d.block + r * E, d.counts + r / 8,
+                    d.partial + r * E, E, 0u, 1.f, E, 4u, none}, E / 16, 1, 1, 64);
+        active_pair->reduce(h.card, 1, d.partial, d.remote, lanes[1 - h.card].remote, d.shortcut, n * E);
+      }
+      if (!replay) h.rms(q, n, d.shortcut, "mtp_layers.0.attention_norm", d.norm);
     });
-    flush();
+    const bool chained_draft = !prompt && !replay && batch && pair.has_value();
+    if (!chained_draft) flush();
     if (replay) {
       dump(trace, a.residual, bytes);
       dump(trace, a.norm, bytes);
@@ -623,13 +823,16 @@ class Nano final : public Model, public NativeDraft {
       peer.copy(staging.data(), b.block, bytes);
       peer.synchronize();
       trace.write(staging.data(), bytes);
+      record([&](ze::List &q, Lane &d, const Connections &h) {
+        h.rms(q, n, d.shortcut, "mtp_layers.0.attention_norm", d.norm);
+      });
+      flush();
     }
-    record([&](ze::List &q, Lane &d, const Connections &h) {
-      h.rms(q, n, d.shortcut, "mtp_layers.0.attention_norm", d.norm);
-    });
-    flush();
     if (prompt && !replay) {
-      mixers.store_history(slot, pos, n, a.norm, b.norm);
+      if (history_only && batch)
+        mixers.store_history_batch(*batch, a.norm, b.norm);
+      else
+        mixers.store_history(slot, pos, n, a.norm, b.norm);
       return {};
     }
     std::vector<uint32_t> cells;
@@ -640,7 +843,12 @@ class Nano final : public Model, public NativeDraft {
       if (pos + n > 2048) scores.resize(size_t(n) * (pos + n));
       mixers.capture_cells(cells.data(), scores.empty() ? nullptr : scores.data());
     }
-    mixers.run_pair(draft_layer, pos, n, prompt, a.norm, b.norm, a.block, b.block, slot, nullptr, nullptr, batch);
+    uint32_t round = 2;
+    if (chained_draft) {
+      mixers.run_pair(draft_layer, pos, n, false, a.norm, b.norm, a.block, b.block, slot, active_pair, &round, batch);
+    } else {
+      mixers.run_pair(draft_layer, pos, n, prompt, a.norm, b.norm, a.block, b.block, slot, nullptr, nullptr, batch);
+    }
     if (replay) {
       trace.write(reinterpret_cast<const char *>(cells.data()), cells.size() * 4);
       if (!scores.empty()) trace.write(reinterpret_cast<const char *>(scores.data()), scores.size() * 4);
@@ -656,13 +864,19 @@ class Nano final : public Model, public NativeDraft {
           if (!prompt) q.copy(d.draft_hidden[replay ? depth % 2 : bank], d.norm, bytes);
         }
       });
-      flush();
+      if (!chained_draft && (replay || !final)) flush();
     };
     add(false);
     if (replay) dump(trace, a.residual, bytes);
-    const auto t = moe.run_pair(draft_layer, n, a.shortcut, b.shortcut, a.residual, b.residual,
-                                a.sum, b.sum, a.block, b.block, nullptr, prompt);
-    if (t.gpu != n * Router::used || t.host || t.disk) throw std::runtime_error("draft route coverage");
+    MoeTimes t{};
+    if (chained_draft) {
+      moe.record_draft(*active_pair, round++, {a.shortcut, a.residual, a.sum, a.block},
+                       {b.shortcut, b.residual, b.sum, b.block}, n);
+    } else {
+      t = moe.run_pair(draft_layer, n, a.shortcut, b.shortcut, a.residual, b.residual,
+                       a.sum, b.sum, a.block, b.block, nullptr, prompt);
+      if (t.gpu != n * Router::used || t.host || t.disk) throw std::runtime_error("draft route coverage");
+    }
     if (replay) {
       const auto gate = moe.selected();
       const auto m = moe.products();
@@ -692,7 +906,9 @@ class Nano final : public Model, public NativeDraft {
     }
     if (prompt) return {};
     Batch out;
-    head(0, n, true, nullptr, out, true);
+    head(0, n, true, nullptr, out, true, use_draft_cache, !replay);
+    if (recording) draft_cache[variant][n - 1] = std::move(recording);
+    decode_rows = n;
     return out;
   }
 
@@ -719,7 +935,9 @@ class Nano final : public Model, public NativeDraft {
   // from actual inputs even if a proposal previously populated these cells.
   void publish(const CommitRun &r) {
     if (history.empty()) return;
-    const uint32_t carry = r.pos0 != 0;
+    auto &h = history[r.slot];
+    const uint32_t carry =
+        (r.pos0 != 0) && !(h.valid == r.pos0 && h.valid_token == captured[r.row0].token);
     const auto count = r.n - 1 + carry;
     record([&](ze::List &q, Lane &d, const Connections &) {
       auto *tail = d.deferred + size_t(r.slot) * E;
@@ -735,9 +953,59 @@ class Nano final : public Model, public NativeDraft {
     } else {
       flush();
     }
-    auto &h = history[r.slot];
     h.valid = r.pos0 + r.n - 1;
+    h.valid_token = kNoToken;
     h.captured = true;
+  }
+
+  void publish_runs(const CommitRun *runs, uint32_t n) {
+    if (history.empty()) return;
+    if (n == 1) return publish(runs[0]);
+    StepPlan plan{};
+    std::array<int32_t, kRows> next{};
+    std::array<uint32_t, kRows> carries{};
+    uint32_t total = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto &r = runs[i];
+      const auto &h = history[r.slot];
+      carries[i] = (r.pos0 != 0) && !(h.valid == r.pos0 && h.valid_token == captured[r.row0].token);
+    }
+    record([&](ze::List &q, Lane &d, const Connections &) {
+      uint32_t out_idx = 0;
+      for (uint32_t i = 0; i < n; ++i) {
+        const auto &r = runs[i];
+        const uint32_t carry = carries[i];
+        const uint32_t count = r.n - 1 + carry;
+        auto *tail = d.deferred + size_t(r.slot) * E;
+        auto *src = d.target + size_t(r.row0) * E;
+        if (carry) q.copy(d.norm + size_t(out_idx) * E, tail, hidden_bytes);
+        if (r.n > 1) q.copy(d.norm + size_t(out_idx + carry) * E, src, (r.n - 1) * hidden_bytes);
+        q.copy(tail, src + (r.n - 1) * E, hidden_bytes);
+        out_idx += count;
+      }
+    });
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto &r = runs[i];
+      const uint32_t carry = carries[i];
+      const uint32_t count = r.n - 1 + carry;
+      for (uint32_t k = 0; k < count; ++k) {
+        const int32_t tok = captured[r.row0 + 1 - carry + k].token;
+        next[total] = tok;
+        plan.rows[total++] = {r.slot, r.pos0 - carry + k, uint32_t(tok), 0u};
+      }
+    }
+    plan.nrows = total;
+    if (total) {
+      draft_pass(next.data(), 0, total, &plan, 0, false, nullptr, 0, true);
+    } else {
+      flush();
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+      auto &h = history[runs[i].slot];
+      h.valid = runs[i].pos0 + runs[i].n - 1;
+      h.valid_token = kNoToken;
+      h.captured = true;
+    }
   }
 
   Batch predict(const StepIn *rows, uint32_t n, const uint32_t *src) {
@@ -751,14 +1019,18 @@ class Nano final : public Model, public NativeDraft {
       plan.rows[i] = {r.slot, r.pos, uint32_t(r.token), STEP_ROW_LOGITS};
       tokens[i] = r.token;
     }
-    record([&](ze::List &q, Lane &d, const Connections &) {
-      for (uint32_t i = 0; i < n; ++i) {
-        auto *input = src ? d.draft_hidden[bank] + src[i] * E : d.deferred + size_t(rows[i].slot) * E;
-        q.copy(d.norm + i * E, input, hidden_bytes);
-      }
-    });
+    const bool cached = pair.has_value() && host_draft_src && !trace.is_open() && !parity &&
+                        std::all_of(rows, rows + n, [](const StepIn &r) { return r.pos + 1 <= MQA::budget; });
+    if (!cached) {
+      record([&](ze::List &q, Lane &d, const Connections &) {
+        for (uint32_t i = 0; i < n; ++i) {
+          auto *input = src ? d.draft_hidden[bank] + src[i] * E : d.deferred + size_t(rows[i].slot) * E;
+          q.copy(d.norm + i * E, input, hidden_bytes);
+        }
+      });
+    }
     bank ^= 1;
-    auto out = draft_pass(tokens.data(), rows[0].pos, n, &plan, rows[0].slot);
+    auto out = draft_pass(tokens.data(), rows[0].pos, n, &plan, rows[0].slot, false, nullptr, 0, false, src);
     feedback = plan;
     return out;
   }
@@ -789,17 +1061,28 @@ class Nano final : public Model, public NativeDraft {
       writers[j] = rows[i];
     }
     // publish() already filled every nonterminal pair, including prompt
-    // rows outside the scheduler's eight-row tail.
+    // rows outside the scheduler's eight-row tail. Batch all non-kept terminal rows.
+    StepPlan hist_plan{};
+    std::array<int32_t, kRows> hist_toks{};
     for (uint32_t i = 0; i < n; ++i) {
       const auto &r = rows[i];
       if (r.pos + 1 != slots[r.slot].position) continue;
       if (std::find(keep.begin(), keep.end(), i) == keep.end()) {
-        record([&](ze::List &q, Lane &d, const Connections &) {
-          q.copy(d.norm, d.deferred + size_t(r.slot) * E, hidden_bytes);
-        });
-        draft_pass(&r.token, r.pos, 1, nullptr, r.slot);
+        hist_toks[hist_plan.nrows] = r.token;
+        hist_plan.rows[hist_plan.nrows++] = {r.slot, r.pos, uint32_t(r.token), 0u};
       }
       history[r.slot].valid = r.pos + 1;
+      history[r.slot].valid_token = r.token;
+    }
+    if (hist_plan.nrows) {
+      record([&](ze::List &q, Lane &d, const Connections &) {
+        for (uint32_t j = 0; j < hist_plan.nrows; ++j)
+          q.copy(d.norm + size_t(j) * E, d.deferred + size_t(hist_plan.rows[j].slot) * E, hidden_bytes);
+      });
+      if (hist_plan.nrows == 1)
+        draft_pass(hist_toks.data(), hist_plan.rows[0].pos, 1, nullptr, hist_plan.rows[0].slot);
+      else
+        draft_pass(hist_toks.data(), 0, hist_plan.nrows, &hist_plan, 0, false, nullptr, 0, true);
     }
     feedback = {};
     return keep.empty() ? Batch{} : predict(writers.data(), uint32_t(keep.size()), nullptr);
@@ -860,12 +1143,14 @@ class Nano final : public Model, public NativeDraft {
       pair.emplace(rt, lib, Moe::rounds);
       active_pair = &*pair;
       host_tokens = static_cast<int32_t *>(rt.alloc_host(kRows * sizeof(int32_t)));
+      host_draft_src = static_cast<uint32_t *>(rt.alloc_host(kRows * sizeof(uint32_t)));
     }
     uint32_t mw = 0;
     for (uint32_t i = 0; i < pattern.size(); ++i)
       if (pattern[i] == 'E') moe_writers.at(mw++) = i;
     if (!weights.draft_experts.empty()) history.resize(o.slots);
     serve_draft = !o.draft_dir.empty();
+    if (serve_draft) drafter_ = std::make_unique<NanoDrafter>(*this, o.slots, o.max_ctx, V);
     uint32_t single = 1;
     record([&](ze::List &q, Lane &d, const Connections &h) {
       auto bf = [&](size_t n) { return static_cast<uint16_t *>(rt.alloc_device(h.card, n * 2)); };
@@ -878,6 +1163,13 @@ class Nano final : public Model, public NativeDraft {
         d.target = bf(rows * E);
         d.deferred = bf(size_t(o.slots) * E);
         for (auto &hidden : d.draft_hidden) hidden = bf(kRows * E);
+      }
+      if (serve_draft) {
+        const uint32_t width = V / rt.ncards(), bpr = E / 32u, blocks = width * bpr;
+        d.draft_head = static_cast<uint8_t *>(rt.alloc_device(h.card, size_t(blocks) * 17u));
+        q.launch(lib.get(h.card, "moe_mxfp4", "bf16_to_mxfp4"),
+                 {h.trunk().at("output.weight"), blocks, d.draft_head, d.draft_head + size_t(blocks) * 16u},
+                 (blocks + 3u) / 4u, 1, 1, 64);
       }
       d.block = bf(rows * E);
       d.sum = bf(rows * Router::latent);
@@ -1099,9 +1391,9 @@ class Nano final : public Model, public NativeDraft {
     }
     if (slots[runs[0].slot].verification) mixers.commit_runs(plan);
     verifying = 0;
+    publish_runs(runs, n);
     for (uint32_t i = 0; i < n; ++i) {
       auto &s = slots[runs[i].slot];
-      publish(runs[i]);
       s.position += runs[i].n;
       s.pending = 0;
       s.verification = false;
@@ -1167,11 +1459,14 @@ class Nano final : public Model, public NativeDraft {
   }
   uint32_t image_tokens_max() const override { return 0; }
   ImageShape image_shape() const override { return {}; }
-  // NativeDraft (model.h): not yet ported to main's Drafter interface.
+  bool step_fits(const StepIn *, uint32_t n) const override { return n > 0 && n <= kRows; }
+  Drafter *drafter() override { return drafter_.get(); }
+  // NativeDraft (model.h): also exposed via NanoDrafter above.
   bool drafting() const override { return serve_draft; }
-  bool dflash() const { return false; }
-  uint32_t draft_max_default() const { return draft_max_cap(); }
-  uint32_t draft_max_cap() const { return serve_draft ? 3 : 0; }
+  uint32_t draft_end(uint32_t slot) override {
+    auto lock = audit_lock();
+    return std::min(context, uint32_t(history.at(slot).pages.size()) * KV_PAGE_CELLS);
+  }
   Batch mtp_catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep, const uint32_t *from) override {
     auto lock = audit_lock();
     return catchup(rows, n, keep, from, 0);
@@ -1237,6 +1532,7 @@ class Nano final : public Model, public NativeDraft {
       });
       flush();
       history[s].valid = position ? position - 1 : 0;
+      history[s].valid_token = kNoToken;
       history[s].captured = false;
       for (uint32_t i = 0; i < feedback.nrows; ++i)
         if (feedback.rows[i].slot == s) feedback.rows[i].slot = UINT32_MAX;

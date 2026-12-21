@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "api/drafter.h"
 #include "load/safetensors.h"
 #include "models/nemochonk/gdp.h"
 #include "models/nemochonk/model.h"
@@ -281,13 +282,101 @@ void compare_replay(const ReplayRun &ref, const ReplayRun &live) {
     }), "Nano replay candidates differ");
   }
   require(ref.checkpoints == live.checkpoints && ref.cells == live.cells, "Nano replay slot state differs");
-  std::puts("Nano replay: cold and warm mapping failures, dense/sparse transition, full logits and slot state OK");
+  std::puts("Nano replay: full logits, candidates and slot state OK");
+}
+
+// Read each draft head before the next depth reuses it. The traced run records fresh
+// lists; the serving run must replay both the window and the changing feedback banks.
+struct DraftSampler final : ProposalSampler {
+  Model &model;
+  Trace *trace;
+  ReplayRun result;
+  uint32_t hits = 0;
+
+  DraftSampler(Model &m, Trace *t) : model(m), trace(t) {}
+
+  bool read(uint32_t rows) {
+    const auto head = nemochonk::decode_readback(model);
+    require(head.logits.size() == size_t(rows) * model.info().vocab, "wrong head width");
+    result.logits.insert(result.logits.end(), head.logits.begin(), head.logits.end());
+    return head.replayed;
+  }
+
+  int32_t pick(uint32_t request, uint32_t, const std::vector<Candidate> &row) override {
+    if (!request && read(2)) ++hits;
+    if (trace) trace->record({row});
+    result.candidates.push_back(row);
+    return row.at(0).token;
+  }
+};
+
+ReplayRun serving_drafts(Model &m, Trace *trace) {
+  auto *draft = m.drafter();
+  require(draft && draft->default_tokens() == 3, "missing serving drafter");
+  DraftSampler sampler(m, trace);
+  std::array<DraftSequence, 2> seq{{{0, 1}, {1, 1}}};
+  std::array<int32_t, 2> anchor{};
+  std::array<uint32_t, 2> pos{4, 4};
+  for (uint32_t s : {0u, 1u}) {
+    m.reset_slot(s);
+    std::array<uint32_t, 6> pages;
+    std::iota(pages.begin(), pages.end(), s * 6);
+    m.set_pages(s, 0, pages.data(), 1);
+    draft->reset(seq[s], 0);
+    int32_t tokens[]{1, 100, 200, int32_t(300 + s)};
+    Model::PromptRun prompt{s, 0, tokens, 4, -1, -1, -1};
+    const auto batch = m.prompt_runs(&prompt, 1);
+    if (trace) trace->record(batch);
+    anchor[s] = batch.at(0).at(0).token;
+    StepIn rows[4];
+    for (uint32_t i = 0; i < 4; ++i) rows[i] = {s, i, tokens[i]};
+    ConfirmedRun run{seq[s], 0, 4, anchor[s]};
+    DraftRequest request{seq[s], 4, anchor[s], 3};
+    auto stalled = draft->advance({RowSource::prompt, 0, rows}, {&run, 1}, {&request, 1}, sampler);
+    require(stalled.at(0).tokens.empty() && nemochonk::draft_cells(m, s).size() == 4 * 2304,
+            "unmapped draft or missing confirmed pair");
+    m.set_pages(s, 1, pages.data() + 1, 5);
+  }
+  std::vector<Proposal> proposals;
+  for (uint32_t round = 0; round < 4; ++round) {
+    std::vector<StepIn> rows;
+    std::array<CommitRun, 2> commits;
+    for (uint32_t i : {0u, 1u}) {
+      const uint32_t s = i ^ (round % 2);
+      commits[s] = {round ? 1 + s : 1, pos[s], s, uint32_t(rows.size())};
+      rows.push_back({s, pos[s], anchor[s]});
+      if (round)
+        for (uint32_t j = 0; j < 3; ++j) rows.push_back({s, pos[s] + j + 1, proposals[s].tokens.at(j)});
+    }
+    auto batch = m.step(rows.data(), rows.size(), round != 0);
+    require(sampler.read(rows.size()) == (!trace && round > 1), "unexpected window replay");
+    if (trace) trace->record(batch, rows.size());
+    if (round) m.commit_runs(commits.data(), commits.size());
+    std::array<ConfirmedRun, 2> runs;
+    std::array<DraftRequest, 2> requests;
+    for (const auto &c : commits) {
+      const auto s = c.slot;
+      pos[s] += c.n;
+      anchor[s] = batch.at(c.row0 + c.n - 1).at(0).token;
+      runs[s] = {seq[s], c.row0, c.n, anchor[s]};
+      requests[s] = {seq[s], pos[s], anchor[s], 3};
+    }
+    proposals = draft->advance({RowSource::decode, 0, rows}, runs, requests, sampler);
+    for (const auto &p : proposals) require(p.tokens.size() == 3, "short draft after page growth");
+  }
+  require(trace ? sampler.hits == 0 : sampler.hits > 0, "unexpected draft replay");
+  Checkpoints cp{m};
+  for (uint32_t s : {0u, 1u}) {
+    sampler.result.cells[s] = nemochonk::draft_cells(m, s);
+    sampler.result.checkpoints[s] = cp.save(s, pos[s]);
+  }
+  return std::move(sampler.result);
 }
 
 // Rewind the GDP state after each step. At the same position the next KV write
 // replaces the previous trial's cell before attention can read it.
 void batches(Model &m, Trace &trace, const char *path) {
-  constexpr uint32_t writers = STEP_MAX_ROWS;
+  constexpr uint32_t writers = STEP_NARROW_ROWS;
   std::vector<int32_t> tokens(2339);
   std::ifstream file(path, std::ios::binary);
   require(bool(file.read(reinterpret_cast<char *>(tokens.data()), tokens.size() * sizeof(int32_t))), "long tokens");
@@ -699,14 +788,16 @@ void histories(Model &m, Trace &trace, const char *path) {
 }  // namespace
 
 int main(int argc, char **argv) try {
-  require(argc >= 3 && argc <= 6, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [long-tokens.bin [window-slots]]]");
+  require(argc >= 3 && argc <= 6, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [mtp|long-tokens.bin [window-slots]]]");
   engine::Options opt;
   opt.max_cards = opt.slots = 2;
   if (argc >= 4) {
     require(std::string(argv[3]) == "1" || std::string(argv[3]) == "2", "expected 1 or 2 cards");
     opt.max_cards = uint32_t(argv[3][0] - '0');
   }
-  if (argc == 5) opt.slots = STEP_MAX_ROWS;
+  const bool serving = argc == 5 && std::string(argv[4]) == "mtp";
+  if (serving) opt.draft_dir = argv[1];
+  else if (argc == 5) opt.slots = STEP_NARROW_ROWS;
   opt.max_ctx = 4096;
   opt.prompt_chunk = 256;
   const bool history = argc == 6 && std::string(argv[5]) == "history";
@@ -725,7 +816,13 @@ int main(int argc, char **argv) try {
   require(info.cards == opt.max_cards && info.vocab == 262144 && model->prompt_chunk() == opt.prompt_chunk,
           "unexpected Nano configuration");
   for (uint32_t i = 0; i < info.cards; ++i) require(info.device_bytes[i] != 0, "empty card");
-  if (argc == 6) {
+  if (serving) {
+    const auto ref = serving_drafts(*model, &trace);
+    model.reset();
+    require(!unsetenv("NANO_TRACE_DIR") && !unsetenv("NANO_AUDIT_STATE"), "disable tracing");
+    model = engine::nemochonk::open(source, opt);
+    compare_replay(ref, serving_drafts(*model, nullptr));
+  } else if (argc == 6) {
     std::printf("device_B=%zu,%zu\n", size_t(info.device_bytes[0]), size_t(info.device_bytes[1]));
     if (history)
       histories(*model, trace, argv[4]);
@@ -744,7 +841,9 @@ int main(int argc, char **argv) try {
   }
   model.reset();
   trace.verify(info.vocab, opt.candidates);
-  if (argc == 6)
+  if (serving)
+    std::puts("Nano MTP: page growth, partial commits, verification windows and all three draft heads OK");
+  else if (argc == 6)
     std::printf("Nano windows: %zu full logits comparisons, %zu candidate lists OK\n", trace.comparisons.size(),
                 trace.rows.size());
   else if (argc == 5)

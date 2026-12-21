@@ -47,6 +47,8 @@ class Mixers {
   StateHash state_hash(uint32_t slot, uint32_t tokens, std::vector<uint8_t> *valid = nullptr, bool draft = false);
   // Consecutive shifted pairs already normalized for the draft attention layer.
   void store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16_t *first, const uint16_t *second);
+  // Multi-slot shifted pairs (rows <= kRows) already normalized for the draft attention layer.
+  void store_history_batch(const StepPlan &batch, const uint16_t *first, const uint16_t *second);
 
   // Single-card replay diagnostics. Borrow this layer's device buffers until destruction.
   GDP::Cache gdp_cache(uint32_t schedule_index, uint32_t slot = 0);

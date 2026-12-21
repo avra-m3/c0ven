@@ -35,6 +35,10 @@ class Experts {
   void record_decode(ze::List &list, const uint8_t *cache, uint32_t rows, const uint32_t *slots, const int32_t *ids,
                      const uint16_t *input, float *output, uint8_t *mask, uint32_t *request);
 
+  // All draft ranks are resident. Use the FP16 prompt products with device-selected assignments.
+  void record_draft(ze::List &list, const uint8_t *cache, uint32_t rows, const uint32_t *slots, const int32_t *ids,
+                    const uint16_t *input, float *output, uint8_t *mask);
+
  private:
   struct Scratch;
   std::unique_ptr<Scratch> scratch_;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 
 from engine.api.interface import PAGE_CELLS, OpenConfig, Tensor
@@ -21,9 +22,15 @@ MAX_SERVE_CARDS = 2
 _TYPE = {"BF16": 30, "F32": 0, "U8": 256}
 
 
-def draft_dir(model: Path, table_cache: Path | None = None) -> None:
-    """No separate draft model is loaded for this text checkpoint."""
-    return None
+def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
+    """Return the model path for embedded MTP on two cards. Read fresh headers regardless of table_cache."""
+    if cards != 2:
+        return None
+    try:
+        read_table(model, draft=True)
+    except OSError, ValueError, KeyError, TypeError:
+        return None
+    return model
 
 
 def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> CheckpointRule:
@@ -70,6 +77,8 @@ def open_config(
         )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise PlanError(f"{model}: {exc}") from exc
+    if options.context == 0:
+        options = replace(options, context=memory.trained_context)
     chunk = min(options.context, 2368)
     mp = memory_plan(memory, options, prompt_chunk=chunk)
     config = OpenConfig(

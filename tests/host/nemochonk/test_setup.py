@@ -15,7 +15,7 @@ import pytest
 from engine.api.interface import PAGE_CELLS, OpenConfig, SplitKind
 from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.nemochonk.memory import memory_plan, model_memory
-from engine.models.nemochonk.setup import MAX_SERVE_CARDS, open_config
+from engine.models.nemochonk.setup import MAX_SERVE_CARDS, draft_dir, open_config
 from engine.models.nemochonk.split import card_slice
 from engine.models.nemochonk.tensors import read_table
 from engine.process import architecture, model_module
@@ -108,6 +108,8 @@ def test_architecture(nano: Path, shards: tuple[Path, ...]):
 
 
 def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
+    assert draft_dir(nano, cards=1) is None
+    assert draft_dir(nano, cards=2) == nano
     table = read_table(nano, draft=True)
     draft = [t for t in table.tensors if t.name.startswith("mtp_")]
     assert len(draft) == 2081
@@ -122,7 +124,8 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     with pytest.raises(ValueError, match="two cards"):
         model_memory(table, 1)
     memory = model_memory(table, 2)
-    assert memory.draft_per_card == 944_582_656
+    packed_head = (262_144 // 2) * (3072 // 32) * 17
+    assert memory.draft_per_card == 944_582_656 + packed_head
     assert memory.weights_per_card == 5_203_248_384
     assert memory.prompt_staging_per_card == 10 * 3_342_336 // 2
     assert memory.checkpoint_bytes == 28_409_856 + 6144 + 4
@@ -158,12 +161,17 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     assert planned == memory_plan(memory, opts, prompt_chunk=opts.context)
     assert enabled.private_prefix_tail
     assert Path(enabled.draft_dir) == nano
+    default, plan = open_config(nano, replace(opts, slots=1, context=0, kv_tokens=0), draft=nano)
+    assert default.max_context == plan.options.context == memory.trained_context
+    assert default.prompt_chunk == 2368
     assert b"mtp_linear.weight " in enabled.routing_profile
     assert {t.name for t in enabled.tensors} == {t.name for t in config.tensors} | {
         t.name for t in draft if not t.name.endswith(".qscale_weight")
     }
     with pytest.raises(PlanError, match="same checkpoint"):
         open_config(nano, opts, draft=nano.parent)
+    with pytest.raises(PlanError, match="two cards"):
+        open_config(nano, replace(opts, cards=1), draft=nano)
 
 
 def _check_config(config: OpenConfig, shards: tuple[Path, ...], inventory: dict[str, _Entry]):

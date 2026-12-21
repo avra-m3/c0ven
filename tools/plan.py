@@ -43,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
         kv_tokens=args.kv_tokens,
     )
     try:
-        draft = setup.draft_dir(args.model) if args.model is not None else None
+        draft = setup.draft_dir(args.model, cards=options.cards) if args.model is not None else None
         _, plan = setup.open_config(args.model, options, draft=draft)
     except PlanError as exc:
         print(f"does not fit: {exc}")

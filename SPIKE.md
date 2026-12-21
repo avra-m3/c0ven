@@ -45,10 +45,7 @@ Where main had solved the same thing, main's version was kept and Nano adapted t
 - **Rows per step.** Main widened `STEP_MAX_ROWS` to 16. Nano stays at its validated 8 (`core/models/nemochonk/rows.h`,
   `STEP_NARROW_ROWS`) and uses the `common_r8` kernels. Main's `mv_xmx_bf16` no longer reads past the live rows, which
   also closes the full-chunk head overread at the kernel level.
-- **Drafting.** Main replaced the speculative scheduler the spike's native MTP was written for (draft sources,
-  `Model::drafter`, terminal forks). Nano's MTP hooks stay in the code behind `nemochonk::NativeDraft` and still serve
-  the offline checks, but the engine does not call them: Nano serves without drafting until they are ported. The
-  `--draft-max` options were removed for now.
+- **Drafting.** `Model::drafter` uses the same shifted pairs as the [offline checks](#draft-history-and-catch-up).
 - **Interfaces.** Nano implements main's `Model::step(..., StepInput)`, `note_prompt_routing(bool)` and the KV disk
   tier hooks (unsupported: `--kv-disk` fails cleanly), `ModelSetup.checkpoint_rule` and `draft_dir(model, cache)`,
   and `ModelMemory.trained_context` (131,072). Nano's kernels are Xe2-only: their Alchemist builds are empty stubs.
@@ -59,17 +56,17 @@ pytest 1,192 passed (main 1,171), ruff on `engine`, `frontend` and `tests`, and 
 
 ## Native draft serving
 
-On two B60s, `python -m frontend --model PATH --draft-max 1` enables
-the preview's embedded MTP block. Use `2` or `3` for deeper proposals.
-The default and `--no-draft` open only the text table. The
+On two cards, `python -m frontend --model PATH` uses the checkpoint's
+embedded MTP block when available. One card or `--no-draft` opens
+only the text table. The
 [planner](engine/models/nemochonk/setup.py) includes the [draft weights](#sequential-draft-weights)
 and [history buffers](#draft-history-and-catch-up) before assigning
 target experts. All three depths use the same placement.
 
 The [shared engine](core/api/engine_api.cpp) samples proposals and
 target rows with the request's penalties and position-based random
-numbers. The confidence cutoff remains 0.5. `--draft-max` caps the
-native layer. A lone writer can also use the shared token lookup.
+numbers. The confidence cutoff is 0.5. Nano proposes up to three
+tokens within the slot's mapped pages. A lone writer can also use the shared token lookup.
 `layer_drafts` and `layer_accepted` exclude `lookup_drafts` and
 `lookup_accepted`. `ENGINE_AUDIT_PICKS=1` logs `VERIFY` with the slot,
 pending input position, proposal source and IDs, then `target` and
@@ -529,7 +526,8 @@ The shared FFN reads the normalized sum of that row and NoPE attention.
 The routed and shared outputs add before the final residual addition.
 `mtp_norm` feeds the target vocabulary projection and candidate merge.
 The separate draft KV and index layer shares the target page map and
-mixer scratch. Serving opens only the text weights.
+mixer scratch. Serving uses a separate MXFP4 copy of the output weights
+for proposals. Target verification uses the original BF16 weights.
 
 The [reference](tools/nemochonk_mtp_reference.py) reads original shards.
 HF omits MTP. The eager check uses its router, expert and activation

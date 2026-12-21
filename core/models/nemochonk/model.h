@@ -5,12 +5,11 @@
 #include "models/nemochonk/weights.h"
 
 namespace engine::nemochonk {
-// Nano's native MTP hooks, written for the spike's drafting scheduler before main's Drafter interface
-// (Model::drafter) replaced it. Until they are ported to that interface the engine does not call them: Nano serves
-// without drafting, and the offline checks reach them through native_draft.
+// Shifted-pair operations shared by the serving drafter and the offline checks.
 struct NativeDraft {
   virtual ~NativeDraft() = default;
   virtual bool drafting() const = 0;
+  virtual uint32_t draft_end(uint32_t slot) = 0;  // exclusive mapped context limit
   virtual std::vector<std::vector<Candidate>> mtp_catchup(const StepIn *rows, uint32_t n,
                                                           const std::vector<uint32_t> &keep, const uint32_t *from) = 0;
   virtual std::vector<Candidate> mtp_draft(uint32_t slot, uint32_t pos, int32_t token, uint32_t src) = 0;
@@ -31,7 +30,7 @@ std::unique_ptr<Model> open(const SafetensorsSource &source, const Options &opt)
 std::unique_ptr<Model> open_verifier(const SafetensorsSource &source, const Options &opt);
 // Offline readback of committed K/V replicas and striped index keys, without page slack.
 std::vector<uint8_t> target_cells(Model &model, uint32_t slot);
-// Read the last two-card decode after its fences, without adding commands to the cached lists.
+// Read the last two-card target or draft decode after its fences, before a later pass reuses its logits.
 struct DecodeReadback {
   std::vector<float> logits;
   bool replayed;

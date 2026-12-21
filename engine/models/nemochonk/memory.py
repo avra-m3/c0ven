@@ -125,6 +125,9 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
             draft_bytes += size
         else:
             weights += size
+    if draft:
+        # Draft-only packed MXFP4 copy of output.weight (16B codes + 1B scale per 32-value block).
+        draft_bytes += -(-((p["vocab_size"] // cards) * (p["dim"] // 32) * 17) // 256) * 256
     return ModelMemory(
         cards=cards,
         # The spike's supported context (params.json allows more); --context 0 takes it.
