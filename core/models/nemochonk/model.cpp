@@ -686,8 +686,9 @@ class Nano final : public Model, public NativeDraft {
   // Live calls gather normalized inputs into d.norm. Only the independent
   // residual replay imports three host streams and records intermediate products.
   Batch draft_pass(const int32_t *next, uint32_t pos, uint32_t n, const StepPlan *batch,
-                   uint32_t slot, bool replay = false, const uint16_t *target = nullptr, uint32_t depth = 0) {
-    const bool prompt = !batch && !depth;
+                   uint32_t slot, bool replay = false, const uint16_t *target = nullptr, uint32_t depth = 0,
+                   bool history_only = false) {
+    const bool prompt = (!batch && !depth) || history_only;
     auto &a = lanes[0];
     auto &b = lanes[1];
     const size_t bytes = size_t(n) * E * 2;
@@ -740,7 +741,10 @@ class Nano final : public Model, public NativeDraft {
       flush();
     }
     if (prompt && !replay) {
-      mixers.store_history(slot, pos, n, a.norm, b.norm);
+      if (history_only && batch)
+        mixers.store_history_batch(*batch, a.norm, b.norm);
+      else
+        mixers.store_history(slot, pos, n, a.norm, b.norm);
       return {};
     }
     std::vector<uint32_t> cells;
@@ -849,6 +853,49 @@ class Nano final : public Model, public NativeDraft {
     auto &h = history[r.slot];
     h.valid = r.pos0 + r.n - 1;
     h.captured = true;
+  }
+
+  void publish_runs(const CommitRun *runs, uint32_t n) {
+    if (history.empty()) return;
+    if (n == 1) return publish(runs[0]);
+    StepPlan plan{};
+    std::array<int32_t, kRows> next{};
+    uint32_t total = 0;
+    record([&](ze::List &q, Lane &d, const Connections &) {
+      uint32_t out_idx = 0;
+      for (uint32_t i = 0; i < n; ++i) {
+        const auto &r = runs[i];
+        const uint32_t carry = r.pos0 != 0;
+        const uint32_t count = r.n - 1 + carry;
+        auto *tail = d.deferred + size_t(r.slot) * E;
+        auto *src = d.target + size_t(r.row0) * E;
+        if (carry) q.copy(d.norm + size_t(out_idx) * E, tail, hidden_bytes);
+        if (r.n > 1) q.copy(d.norm + size_t(out_idx + carry) * E, src, (r.n - 1) * hidden_bytes);
+        q.copy(tail, src + (r.n - 1) * E, hidden_bytes);
+        out_idx += count;
+      }
+    });
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto &r = runs[i];
+      const uint32_t carry = r.pos0 != 0;
+      const uint32_t count = r.n - 1 + carry;
+      for (uint32_t k = 0; k < count; ++k) {
+        const int32_t tok = captured[r.row0 + 1 - carry + k].token;
+        next[total] = tok;
+        plan.rows[total++] = {r.slot, r.pos0 - carry + k, uint32_t(tok), 0u};
+      }
+    }
+    plan.nrows = total;
+    if (total) {
+      draft_pass(next.data(), 0, total, &plan, 0, false, nullptr, 0, true);
+    } else {
+      flush();
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+      auto &h = history[runs[i].slot];
+      h.valid = runs[i].pos0 + runs[i].n - 1;
+      h.captured = true;
+    }
   }
 
   Batch predict(const StepIn *rows, uint32_t n, const uint32_t *src) {
@@ -1199,9 +1246,9 @@ class Nano final : public Model, public NativeDraft {
     }
     if (slots[runs[0].slot].verification) mixers.commit_runs(plan);
     verifying = 0;
+    publish_runs(runs, n);
     for (uint32_t i = 0; i < n; ++i) {
       auto &s = slots[runs[i].slot];
-      publish(runs[i]);
       s.position += runs[i].n;
       s.pending = 0;
       s.verification = false;
