@@ -897,6 +897,7 @@ def test_runtime_deferral_and_larger_resume_cap(
     with pytest.raises(SystemExit) as lower:
         cli("resume", str(root), "--cap", "80")
     assert lower.value.code == 2
+    assert "the time cap is already 100 seconds; use resume without --cap" in capsys.readouterr().err
     gpu.assert_called_once()
     state = cli("resume", str(root), "--cap", "150")
     assert len(state.completed) == 2
@@ -910,6 +911,11 @@ def test_runtime_deferral_and_larger_resume_cap(
     assert final["plan"]["cap"] == 150
     assert final["plan"]["original_cap"] == 100
     assert cli("resume", str(root)).completed == state.completed
+    for cap, message in (("150", "already 150 seconds"), ("300", "a block has started since the deferral")):
+        with pytest.raises(SystemExit) as refused:
+            cli("resume", str(root), "--cap", cap)
+        assert refused.value.code == 2
+        assert message in capsys.readouterr().err
     assert len(launches) == 8
     increase = root / "budget-2.json"
     increase.write_bytes(encode(parse(raw(increase)) | {"cap": 200}))

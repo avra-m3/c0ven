@@ -808,8 +808,10 @@ def _admitted(root: Path, offline: Plan, run_id: str, held: Reservation) -> tupl
 def _extend_cap(root: Path, tracker: HostGuard, last: verify_budget.Decision, requested: float) -> None:
     plan = verify_history.comparison(root)
     require(plan.swap_limit == tracker.swap_limit and plan.floor_gib == tracker.floor_gib, "comparison changed")
+    blocked = "a block has started since the deferral, so the time cap cannot be raised; use resume without --cap"
+    require(len(list(root.glob("block-*"))) == last.attempts, blocked)
     state = verify_resume.progress(root, plan, publish=False)
-    require(state.pending is None and state.count == last.attempts, "attempt after deferral")
+    require(state.pending is None and state.count == last.attempts, blocked)
     prior = tracker.prior
     require(
         prior.elapsed >= max(last.used_s, state.last.elapsed) and prior.pages >= state.last.pages,
@@ -824,7 +826,12 @@ def _check_increase(rows: list[verify_budget.Decision], requested: float) -> Non
     # An earlier increase may have been followed by a failed admission, with no new attempt.
     require(any(row.deferred for row in rows), "a cap increase requires deferred work")
     limit = rows[-1].cap
-    require(limit is not None and math.isfinite(requested) and requested > limit, "resume needs a larger time cap")
+    if limit is None:
+        raise ValueError("this run has no time cap to raise")
+    require(
+        math.isfinite(requested) and requested > limit,
+        f"the time cap is already {limit:g} seconds; use resume without --cap, or choose a larger total",
+    )
 
 
 def _defer(root: Path, plan: Comparison, state: Progress, current: Boundary, budget: verify_budget.Budget) -> Progress:
