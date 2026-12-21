@@ -678,7 +678,7 @@ void Moe::record_draft(Pair &chain, uint32_t round, IO first, IO second, uint32_
     l.router.gate(q, draft_layer, batch, l.read, l.gate);
     l.router.project_input(q, draft_layer, batch, l.read, l.down);
     auto *mask = reinterpret_cast<uint8_t *>(l.gate.logits);
-    l.gpu.record_decode(q, m.draft_cache[c], rows, m.draft_slots, l.gate.ids, l.down, l.products, mask, nullptr);
+    l.gpu.record_draft(q, m.draft_cache[c], rows, m.draft_slots, l.gate.ids, l.down, l.products, mask);
     hc.rms(q, rows, io.post, prefix + "ffn_norm", l.norm);
     const auto offset = rows * K * D;
     l.ffn.record_partial(q, draft_layer + 1, true, rows, m.counts, l.norm, l.scratch, l.products + offset);

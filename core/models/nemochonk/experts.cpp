@@ -40,6 +40,18 @@ struct Experts::Scratch {
   uint64_t slot_stride;
   std::unique_ptr<uint8_t, Free> host, device;
 
+  void fused_tiles(ze::List &list, const uint8_t *cache, const void *tiles, const uint32_t *num, uint32_t count,
+                   const uint32_t *asg, const void *packed, float *output) {
+    // W1 stores its activated FP16 rows in the FP32 scratch. W2 scatters directly to the original ranks.
+    auto *hidden_rows = device.get();
+    list.launch(lib.get(card, "moe_mxfp4", "moe_mxfp4_w1_act"),
+                {cache, slot_stride, uint64_t(0), tiles, num, local_hidden, width, packed, hidden_rows},
+                local_hidden / 128, count, 1, 128);
+    list.launch(lib.get(card, "moe_mxfp4", "moe_mxfp4_w2_scatter"),
+                {cache, slot_stride, slot_stride / 2, tiles, num, width, local_hidden, hidden_rows, asg, output},
+                width / 128, count, 1, 128);
+  }
+
   void decode_product(ze::List &list, const uint8_t *cache, const void *groups, const uint32_t *num,
                       uint32_t n, uint32_t count, uint32_t largest, uint32_t out, uint32_t k,
                       uint64_t offset, float *output, bool clear = false) {
@@ -73,6 +85,22 @@ Experts::Experts(ze::Runtime &rt, ze::Library &lib, uint32_t card, uint32_t max_
 }
 
 Experts::~Experts() = default;
+
+void Experts::record_draft(ze::List &list, const uint8_t *cache, uint32_t rows, const uint32_t *slots,
+                           const int32_t *ids, const uint16_t *input, float *output, uint8_t *mask) {
+  auto &s = *scratch_;
+  const uint32_t n = rows * ranks;
+  if (!n || n > s.capacity || list.card() != s.card) throw std::invalid_argument("invalid Nano draft batch");
+  auto *packed = s.device.get() + s.capacity * s.local_hidden * sizeof(float);
+  auto *num = reinterpret_cast<uint32_t *>(packed + s.capacity * s.local_hidden * sizeof(uint16_t));
+  auto *asg = num + 1;
+  auto *tiles = asg + n;
+  list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_draft_tiles"),
+              {ids, slots, n, mask, num, asg, tiles}, (n + 127) / 128, 1, 1, 128);
+  list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_gather_bf16"),
+              {input, asg, ranks, width, 0u, packed}, width / 256, n, 1, 64);
+  s.fused_tiles(list, cache, tiles, num, n, asg, packed, output);
+}
 
 void Experts::record_decode(ze::List &list, const uint8_t *cache, uint32_t rows, const uint32_t *slots, const int32_t *ids,
                             const uint16_t *input, float *output, uint8_t *mask, uint32_t *request) {
@@ -162,14 +190,7 @@ void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::s
                 {input, asg, ranks, width, uint32_t(decode), src}, width / 256, n, 1, 64);
 
     if (!decode && (s.local_hidden % 128 == 0) && (width % 128 == 0)) {
-      // Prompt fused path: W1 + softcapped_relu2 -> FP16 into fp (reused as half buffer),
-      // then W2 + indirect scatter directly into output (drops ffn_activate4 + moe_scatter_f32).
-      list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_mxfp4_w1_act"),
-                  {cache, s.slot_stride, uint64_t(0), batch, num, s.local_hidden, width, packed, fp},
-                  s.local_hidden / 128, count, 1, 128);
-      list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_mxfp4_w2_scatter"),
-                  {cache, s.slot_stride, s.slot_stride / 2, batch, num, width, s.local_hidden, fp, asg, output},
-                  width / 128, count, 1, 128);
+      s.fused_tiles(list, cache, batch, num, count, asg, packed, output);
     } else {
       auto product = [&](uint32_t out, uint32_t k, uint64_t offset) {
         if (!decode) {

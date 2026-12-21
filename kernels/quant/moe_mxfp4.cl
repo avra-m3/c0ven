@@ -29,6 +29,17 @@ kernel void moe_decode_groups(global const uint *ids, global const uint *slots, 
     asg[i] = i;
 }
 
+// The draft bank is fully resident. Keep each rank in place, including when a replay changes its expert.
+kernel void moe_draft_tiles(global const uint *ids, global const uint *slots, uint n, global uchar *mask,
+                            global uint *count, global uint *asg, global MoeTile *tiles) {
+  const uint i = get_global_id(0);
+  if (i >= n) return;
+  if (!i) *count = n;
+  mask[i] = 0;
+  asg[i] = i;
+  tiles[i] = (MoeTile){ids[i], slots[ids[i]], i, 1};
+}
+
 kernel void moe_decode_join(global const uchar *mask, uint ranks, global const uint *answer, global uint *stuck) {
   for (uint i = 0; i < ranks; i++) {
     if (mask[i]) {
