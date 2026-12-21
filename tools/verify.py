@@ -1499,7 +1499,7 @@ def _seed_identity(seed: Path) -> str:
     return digest(encode({str(p): _identity(p) for p in seed.rglob("*") if not p.is_dir()}))
 
 
-def _fingerprint(inputs: check.Rec, extra: list[str], draft: str | None = None) -> str:
+def _fingerprint(inputs: check.Rec, extra: list[str], drafts: dict[str, str | None] | None = None) -> str:
     """Check membership as well as inode metadata: adding a kernel or an encoder answer changes the run."""
     a, b, model = (Path(inputs[key]) for key in ("a", "b", "model"))
     paths = set(shard_paths(model))
@@ -1509,8 +1509,7 @@ def _fingerprint(inputs: check.Rec, extra: list[str], draft: str | None = None) 
         paths.update(_build_files(tree, mock=verify_mock.enabled(inputs)))
         paths.add(tree / ".venv/bin/python")
     directories = {b / "reference", Path(os.environ.get("FLASH_REF_DIR", b / "reference"))}
-    if draft and Path(draft) != model:
-        directories.add(Path(draft))
+    directories.update(Path(d) for d in (drafts or {}).values() if d and Path(d) != model)
     for key in ("history", "seed"):
         if inputs.get(key):
             directories.add(Path(inputs[key]))
@@ -1584,7 +1583,8 @@ class Prepared:
         row = parse(self.data)
         require(row["plan"] == plan.plan_id, "prepared for a different plan")
         require(
-            _fingerprint(plan.inputs, row["extra"], row["model"]["draft"]) == row["identity"], "prepared inputs changed"
+            _fingerprint(plan.inputs, row["extra"], row["model"]["drafts"]) == row["identity"],
+            "prepared inputs changed",
         )
         return row
 
@@ -1613,10 +1613,8 @@ def prepare(offline: Plan, directory: Path, floor_gib: float, *, digests: fixtur
     else:
         runner.preflight(digests)
     state = runner.preflight_state()
-    drafts = {config["configured_draft_path"] for config in state["configured"].values()}
-    require(len(drafts) <= 1, "drafter changed")
-    name = next(iter(drafts), None)
-    model = verify_probe.model_identity(offline, Path(name) if name else None, runner.input_digests)
+    drafts = {tree: config["configured_draft_path"] for tree, config in state["configured"].items()}
+    model = verify_probe.model_identity(offline, drafts, runner.input_digests)
     if offline.calibration:
         require(_matches(offline.calibration.comparison, artifacts), "build or cache differs from timing history")
     extra = sorted(runner.input_digests.entries)
@@ -1626,7 +1624,7 @@ def prepare(offline: Plan, directory: Path, floor_gib: float, *, digests: fixtur
         for key, sha in manifest.items()
         if draft_cache(key)
     }
-    identity = _fingerprint(inputs, extra, name)
+    identity = _fingerprint(inputs, extra, drafts)
     for path, entry in runner.input_digests.entries.items():
         require(
             cast(check.Rec, entry)["identity"] == list(_identity(Path(path))[1:]), "asset changed during preparation"
