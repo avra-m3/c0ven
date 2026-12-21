@@ -166,6 +166,7 @@ class Nano final : public Model, public NativeDraft {
   struct History {
     std::vector<uint32_t> pages;
     uint32_t valid = 0;
+    int32_t valid_token = kNoToken;
     bool captured = false;
   };
   std::vector<History> history;
@@ -903,7 +904,9 @@ class Nano final : public Model, public NativeDraft {
   // from actual inputs even if a proposal previously populated these cells.
   void publish(const CommitRun &r) {
     if (history.empty()) return;
-    const uint32_t carry = r.pos0 != 0;
+    auto &h = history[r.slot];
+    const uint32_t carry =
+        (r.pos0 != 0) && !(h.valid == r.pos0 && h.valid_token == captured[r.row0].token);
     const auto count = r.n - 1 + carry;
     record([&](ze::List &q, Lane &d, const Connections &) {
       auto *tail = d.deferred + size_t(r.slot) * E;
@@ -919,8 +922,8 @@ class Nano final : public Model, public NativeDraft {
     } else {
       flush();
     }
-    auto &h = history[r.slot];
     h.valid = r.pos0 + r.n - 1;
+    h.valid_token = kNoToken;
     h.captured = true;
   }
 
@@ -929,12 +932,18 @@ class Nano final : public Model, public NativeDraft {
     if (n == 1) return publish(runs[0]);
     StepPlan plan{};
     std::array<int32_t, kRows> next{};
+    std::array<uint32_t, kRows> carries{};
     uint32_t total = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto &r = runs[i];
+      const auto &h = history[r.slot];
+      carries[i] = (r.pos0 != 0) && !(h.valid == r.pos0 && h.valid_token == captured[r.row0].token);
+    }
     record([&](ze::List &q, Lane &d, const Connections &) {
       uint32_t out_idx = 0;
       for (uint32_t i = 0; i < n; ++i) {
         const auto &r = runs[i];
-        const uint32_t carry = r.pos0 != 0;
+        const uint32_t carry = carries[i];
         const uint32_t count = r.n - 1 + carry;
         auto *tail = d.deferred + size_t(r.slot) * E;
         auto *src = d.target + size_t(r.row0) * E;
@@ -946,7 +955,7 @@ class Nano final : public Model, public NativeDraft {
     });
     for (uint32_t i = 0; i < n; ++i) {
       const auto &r = runs[i];
-      const uint32_t carry = r.pos0 != 0;
+      const uint32_t carry = carries[i];
       const uint32_t count = r.n - 1 + carry;
       for (uint32_t k = 0; k < count; ++k) {
         const int32_t tok = captured[r.row0 + 1 - carry + k].token;
@@ -963,6 +972,7 @@ class Nano final : public Model, public NativeDraft {
     for (uint32_t i = 0; i < n; ++i) {
       auto &h = history[runs[i].slot];
       h.valid = runs[i].pos0 + runs[i].n - 1;
+      h.valid_token = kNoToken;
       h.captured = true;
     }
   }
@@ -1031,6 +1041,7 @@ class Nano final : public Model, public NativeDraft {
         hist_plan.rows[hist_plan.nrows++] = {r.slot, r.pos, uint32_t(r.token), 0u};
       }
       history[r.slot].valid = r.pos + 1;
+      history[r.slot].valid_token = r.token;
     }
     if (hist_plan.nrows) {
       record([&](ze::List &q, Lane &d, const Connections &) {
@@ -1470,6 +1481,7 @@ class Nano final : public Model, public NativeDraft {
       });
       flush();
       history[s].valid = position ? position - 1 : 0;
+      history[s].valid_token = kNoToken;
       history[s].captured = false;
       for (uint32_t i = 0; i < feedback.nrows; ++i)
         if (feedback.rows[i].slot == s) feedback.rows[i].slot = UINT32_MAX;
