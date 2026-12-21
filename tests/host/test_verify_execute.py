@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -225,8 +226,8 @@ def _execute(
         return MagicMock(poll=MagicMock(return_value=None))
 
     def metrics(*args: object):
-        mask = launches[-1]["env"]["ZE_AFFINITY_MASK"].split(",")
-        cards = str(sum(str(card.root) in mask for card in HOST.visible))
+        mask = launches[-1]["env"].get("ZE_AFFINITY_MASK")
+        cards = str(sum(mask is None or str(card.root) in mask.split(",") for card in HOST.visible))
         return 200, {"engine": {"pid": str(len(launches)), "cards": cards}, "core": {"rounds": 2}}
 
     def snapshot(raw: check.Rec):
@@ -237,8 +238,9 @@ def _execute(
     def response():
         leg = len(launches)
         if response_delay:
-            responses[leg] = responses.get(leg, 0) + 1
-            sleep(response_delay(leg, responses[leg]))
+            with lock:
+                request = responses[leg] = responses.get(leg, 0) + 1
+            sleep(response_delay(leg, request))
         if fail_leg is not None and leg == fail_leg:
             if crash:
                 raise SystemExit
@@ -247,12 +249,32 @@ def _execute(
             return _Reply(503)
         return _Reply()
 
-    clock = itertools.count(1, 1000)
-    slept = 0
+    # Concurrent streams share the run's elapsed time, but another stream's reads and delays
+    # must not inflate a request's measured latency.
+    lock = threading.Lock()
+    stream = threading.local()
+    clock = 0
+    send = check.Client.send
+
+    def timed_send(client: check.Client, *args: Any, **kwargs: Any) -> check.Rec:
+        with lock:
+            stream.now = clock
+        try:
+            return send(client, *args, **kwargs)
+        finally:
+            del stream.now
+
+    def advance(ns: int) -> int:
+        nonlocal clock
+        with lock:
+            clock += ns
+            if hasattr(stream, "now"):
+                stream.now += ns
+                return stream.now
+            return clock
 
     def sleep(seconds: float):
-        nonlocal slept
-        slept += round(seconds * 1e9)
+        advance(round(seconds * 1e9))
 
     with (
         patch.object(verify, "_commit", return_value=REVISION),
@@ -263,7 +285,8 @@ def _execute(
         patch.object(check, "meminfo_gib", return_value=64 if standalone else 20),
         patch.object(check, "swapped_out", return_value=0),
         patch.object(check.time, "sleep", side_effect=sleep if standalone else None),
-        patch.object(check.time, "monotonic_ns", side_effect=lambda: next(clock) + slept),
+        patch.object(check.time, "monotonic_ns", side_effect=lambda: advance(1000)),
+        patch.object(check.Client, "send", timed_send),
         patch.object(check.Client, "get", side_effect=metrics),
         patch.object(check, "_snapshot", side_effect=snapshot),
         patch.object(check.http.client, "HTTPConnection") as http,
