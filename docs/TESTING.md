@@ -30,7 +30,7 @@ reference files still skip a test.
 | 4. Layer | one whole block of the model on fixed inputs. Only the image encoder has one | llama.cpp's rows for the same images ([record](measurements/MEASUREMENTS.md#2026-10-17-encoder-reference)) | the machine | 10 min |
 | 5. End to end | the tokenizer; top-1 agreement, mean and p99 KL and perplexity on the KL set, teacher-forced | the reference prompts and the BF16 base dump ([REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-kl-set)) | the machine | 30 min |
 | 6. Determinism | a request gives the same tokens alone, in a window, batched and packed with other prompts, with [ADR-0016](adr/0016-how-a-change-is-judged.md)'s switches set (no PCIe share of the misses, no adaptive swaps, no prefetching, no prompt cache). Also two runs of one request, and the CPU's misses on 8 and 16 workers | the same request run alone | the machine | 30 min |
-| 7. Performance | accepted tokens and wall time per window ([ADR-0016](adr/0016-how-a-change-is-judged.md)); decode and prompt tokens/s at 4K against [ADR-0019](adr/0019-performance-target.md)'s target | the latest [measurements](measurements/MEASUREMENTS.md), before and after alternating (ABBA) on fresh processes, 1 to 3 rounds as [checking a change](#checking-a-change) says, medians and ranges ([method](measurements/MEASUREMENTS.md#how-the-numbers-were-taken)) | the machine, set up as the method's step 1 says | about 30 min |
+| 7. Performance | accepted tokens and wall time per window ([ADR-0016](adr/0016-how-a-change-is-judged.md)); decode and prompt tokens/s at 4K against [ADR-0019](adr/0019-performance-target.md)'s target | the latest [measurements](measurements/MEASUREMENTS.md), before and after alternating (ABBA) on fresh processes, 1 or 2 rounds as [checking a change](#checking-a-change) says, medians and ranges ([method](measurements/MEASUREMENTS.md#how-the-numbers-were-taken)) | the machine, set up as the method's step 1 says | about 30 min |
 
 Levels 1-3 run on every change. Levels 4-6 run on every change to a kernel, the decode loop, the memory system or the
 scheduler. Level 7 runs on every change that claims to be faster.
@@ -342,6 +342,12 @@ must match in bytes.
 certify a change. `standard` runs the three quick scenarios. `extended` adds the same-tokens, long, long-two and
 one-card boundaries. `investigation` takes an explicit `--cases` list and requires `--target`.
 
+`affected` starts with `standard`. For changes confined to scheduling or memory planning it adds
+`long-two`. Changes confined to the front end need only the quick comparison. Other serving changes,
+including unknown inputs, add both `long` and `long-two`. The plan fixes these groups before testing.
+Use `plan --check` for the full check with automatic confirmation. It keeps the required edges, even
+when the change does not need paired timings for them.
+
 | Scenario | Configuration | Work per leg |
 | --- | --- | --- |
 | `short` | deployed | one warm-up, then gpqa-1 alone with 2048 tokens out |
@@ -414,6 +420,7 @@ candidate checkout (B):
 ```bash
 uv run --locked python -m tools.verify run --plan ./verify-run/plan.json
 uv run --locked python -m tools.verify report ./verify-run
+uv run --locked python -m tools.verify report ./verify-run --format pr
 ```
 
 `run` takes the run directory, its `offline.json` or its `plan.json`. It holds an exclusive lock on the run
@@ -463,8 +470,10 @@ Each `block-<block>-attempt-<attempt>` directory holds `start.json`, append-only
 per-leg cache directories and the attempt's `outcome.json`. Only complete blocks get `receipt.json` and a
 `sealed` link. Receipts pin the event and log digests and record the starting and ending cache
 digests. The report reads the run directory offline and writes `report.json` and `summary.md` with block status,
-attempts, slower scenarios, candidate failures and per-scenario request medians. Rendering is repeatable and does
-not judge a claim.
+attempts, candidate failures and per-scenario request medians. `pr.md` contains only the public verification
+section. `--format pr` prints it alone. Supply `--head` with the full PR commit to mark a stale comparison.
+Rendering succeeds even for a failed check. Read the first line for the result. Fixed suites collect one
+round per group. Their report names any group needing confirmation; a single round cannot prove a gain.
 
 Before admission the report can show the plan and an early GPU test failure. Once `admission.json`
 exists, the report checks the saved offline plan against it. It also checks the frozen comparison
@@ -630,7 +639,8 @@ Stop on any error or `done`. Otherwise set `name` to the printed name and run th
 "$python" -I "$script" piece "$root" "$name" --prepared "$root/prepared" --prepared-id "$pin"
 ```
 
-Release the devices before calling `next` again. It rebuilds `results.jsonl`, `events.jsonl` and `summary.md`
+Release the devices before calling `next` again. It rebuilds `results.jsonl`, `events.jsonl`, `summary.md`,
+`report.json` and `pr.md`
 from the saved checks. Each `reservation-N/suite` holds that operation's evidence. On failure call `next`
 for the failure report. After an interruption, start at `next`; a missing seal requires the same `--reconcile`
 reason on both commands. The check keeps each ABBA round, stored two-run screen and long comparison whole.
@@ -686,9 +696,9 @@ served drafter are independent. DFlash needs
 | Step | What runs | Stops the change when |
 | --- | --- | --- |
 | 2. GPU tests | `ctest -L gpu` without `api_test`, `vision_test` and `encoder_test` | any fails |
-| 3. Quick round | one ABBA round, deployed: short, four, mixed, and a second when every B run of a scenario is slower than every A run. With main's stored runs, two B runs first | a B run fails, or every B run of a scenario is slower than every A run after two rounds |
-| 4. Claim | `--claim decode`: a second round of the quick round's scenarios, and a third if some scenario's arms overlap. `prompt`: one round of long at one slot, judged on the first token. `near-full`: one round of long-two. `--rounding` adds `kl_test --ab` between both arms' dumps | no scenario is faster, or one is slower |
-| 5. Edges | `api_test`, `vision_test`, `encoder_test`; then same-tokens, long, long-two, one-card on B. Long also runs on main, or is compared with main's stored run. Step 4's long runs stand for step 5's | any fails; long's first token is over 1% later than main's |
+| 3. Quick round | short, four and mixed in one deployed ABBA group; repeat once for a disputed result or a decode claim | a run fails, or a loss persists or remains unresolved |
+| 4. Claim | `--claim decode` uses short's decode tokens/s. `prompt` uses long's time to first token at one slot. `near-full` uses long-two's last completion. `--rounding` adds `kl_test --ab` between both arms' dumps | a loss or no confirmed gain |
+| 5. Edges | `api_test`, `vision_test`, `encoder_test`; then same-tokens, long, long-two, one-card on B. Pair affected long groups as for `affected`. Reuse step 4's groups | any fails; long's first token is over 1% later than main's |
 
 With `--rounding`, both arms decode the KL set one token at a time. For `--claim prompt` the check also compares
 a second pair of dumps with `prompt=512`. Each arm reads the first 511 tokens of each segment on the prompt path
@@ -699,23 +709,43 @@ requires matching positions in each segment and reports the paired change on tha
 A run fails when its server exits or logs an error, a request ends with an error or without a finish, no token comes
 for 60 s while a request is open, a scenario takes over twice its A run's time, the host swaps out over 1 GiB more
 than the A run did, or `MemAvailable` falls under `--mem-floor` (22 GiB by default; the server is then stopped).
-`--skip EDGE=REASON` leaves an edge out; the verdict then says "pass, with edges not run". Long-two runs on B alone:
-its decode rate moves too much between runs for one main run to judge it.
+`--skip EDGE=REASON` leaves an edge out; the verdict then says "pass, with edges not run" and `pr.md`
+marks the check partial. When long is unpaired, compare B's first token with stored main and run a
+fresh A if no stored time clears it.
 
 With `--baselines DIR`, main's runs that pass are kept in `DIR/<main commit>.json`, with the host's state at the
 time: `MemAvailable`, swap in use, the CPU governor, and each card's free memory from `--vram-cmd`
 ([ADR-0058](adr/0058-main-runs-are-stored-fresh-abba-decides.md)). A later check against the same commit, model,
-prompts, scenarios and `--baseline-key` uses them in place of main's runs, while the host is within 6 GiB of
+prompts, scenarios and `--baseline-key` can use them while the host is within 6 GiB of
 `MemAvailable`, 2 GiB of swap and 1 GiB of each card's free memory, the governor is the same, and under a quarter of
-the CPU is busy while the check runs nothing. Two B runs inside the stored runs' range, or past it by no more
-than the scenario's spread (short 1.5%, four 10%, mixed 4%), pass. Two B runs slower than that lead to fresh
-ABBA rounds. The check judges speed on complete rounds. The per-run failures above still stop the check
-immediately. A claim is always judged by fresh rounds.
+the CPU is busy while the check runs nothing. With matching serving inputs and no claim, two B runs
+against stored main suffice for the quick checks. The grouping control uses the historical spread
+(short 1.5%, four 10%, mixed 4%) only to flag an order or cache effect.
 
-A scenario's time is its slowest request's, from the first request sent. After two or three rounds, a scenario is
-faster when every B time beats every A time: with no real difference, the chance of that in a given direction is 1
-in 70 after two rounds and 1 in 924 after three. After one round, the arms must differ by more than ten times the
-larger arm's range, which suits only scenarios that repeat closely, such as a 255k prompt's first token.
+### Reading a comparison
+
+The direct check and the piece workers use the same rule. The runner compares the two clean Git trees,
+including the dependency lock, and their CMake settings. The servers get the same engine flags. The loaded
+drafter must match the selected one on both sides. Matching serving inputs get observations without a speed
+verdict or repeat. Unknown inputs count as changed. A missing drafter observation cannot prove a gain.
+
+Compare each request by scenario, ID and mode in the same group. When output lengths differ, show total
+time and gaps for context and judge first token and decode separately. For drafting, compare each source's
+acceptance, drafts kept per window and time per window. No verified drafts means no rate for that source.
+
+One round gives one effect: the difference in mean log times, B minus A. Reverse the sign for rates.
+Acceptance uses A minus B in percentage points. Positive means worse. The range of A on that scale,
+including matching stored A runs, estimates local variation. It can rest on just two samples.
+The report adds that range to the mean loss to show how much loss could remain unresolved.
+This is a screening rule, not a confidence interval.
+
+Repeat only the group with a loss beyond that range, a metric worse on every request, falling acceptance
+or a gain to confirm. Keep both rounds. A loss beyond the range in both rounds with every B worse than
+every fresh A is a regression. A smaller loss on every request in both rounds is a likely regression.
+Investigate either. An isolated warning that persists without clear separation is inconclusive.
+There is no third round. `--min-gain` sets the smallest useful improvement in percent before the check
+(default zero). Both rounds must beat it by more than the local variation. A gain cannot clear a
+regression elsewhere or a missing test.
 
 | Configuration | Flags |
 | --- | --- |
