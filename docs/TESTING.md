@@ -390,16 +390,21 @@ uv run --locked python -m tools.verify report ./verify-run
 directory, reads the portable host guard (22 GiB `MemAvailable` floor and a cumulative swap-page limit; override
 with `--mem-floor` and `--swap-limit`), admits the selected devices and both checkouts' memory plans, runs the
 required GPU tests, and compiles `policy.json` from the plan. It records build-tree, toolchain and image digests,
-then executes the scheduled ABBA blocks in order and the final tests. Each reservation keeps its GPU test logs in
-its own `reservation-N` directory.
+then executes the scheduled ABBA blocks in order and the final tests. Each reservation keeps its GPU test logs and
+their outcome in its own `reservation-N` directory. If they fail, the report says so and the command exits with code 2.
 `resume` takes the run directory. It keeps completed blocks and restarts an interrupted
-block or one stopped by the memory guard from its first A leg, in a new attempt directory. All attempts count
-towards the same swap and time limits. A breached limit, changed identity or policy, broken baseline or failed
-candidate stops recovery.
+block or one stopped by the memory guard or time cap from its first A leg, in a new attempt directory. All attempts
+count towards the same swap and time limits. A breached swap limit, changed identity or policy, broken baseline or
+failed candidate stops recovery.
 
 When a required block or the final tests no longer fit, `run` and `resume` print a notice to standard error and
 exit with code **3**. `report.json` and `summary.md` list the uncovered work, its estimated time, the time
 already used and the time left at the decision. An unknown estimate stays unknown and cannot run under a cap.
+The same happens when admission and the GPU tests use up the cap, or when a block runs longer than its estimate. The
+overrun block's partial attempt stays for diagnosis and its legs do not count. If one of its legs also failed, the
+failure stands and a larger cap cannot retry it. Once the cap is used up, `resume` without `--cap` starts nothing and
+exits with code 3 again. If the cap runs out while the first GPU tests fail or are interrupted, no comparison exists to
+continue. Make a new plan with a larger cap.
 
 Each try of the final tests has its own `final-N` directory with its logs, `start.json` and `outcome.json`. The
 report shows them as `passed`, `failed` or `not run`. Unless they passed they are listed as uncovered, even when
