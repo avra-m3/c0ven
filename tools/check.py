@@ -623,16 +623,21 @@ class Client:
         return group
 
     def together(self, scenario: str, mode: str, reqs: Sequence[tuple[str, Body]]) -> list[Rec]:
-        with ThreadPoolExecutor(max_workers=len(reqs)) as pool:
+        pool = ThreadPoolExecutor(max_workers=len(reqs))
+        try:
             calls = [pool.submit(self.send, scenario, mode, *req) for req in reqs]
             return [call.result() for call in calls]
+        finally:
+            # On interrupt, served() must stop the server before waiting for the streams to close.
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def after_first(
         self, scenario: str, mode: str, writers: Sequence[tuple[str, Body]], late: tuple[str, Body]
     ) -> list[Rec]:
         """The writers at once, and `late` once each writer has its first token."""
         events = [threading.Event() for _ in writers]
-        with ThreadPoolExecutor(max_workers=len(writers)) as pool:
+        pool = ThreadPoolExecutor(max_workers=len(writers))
+        try:
             calls = [
                 pool.submit(self.send, scenario, mode, *req, event) for req, event in zip(writers, events, strict=True)
             ]
@@ -640,6 +645,8 @@ class Client:
                 event.wait()
             last = self.send(scenario, mode, *late)
             return [*(call.result() for call in calls), last]
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 def draft_acceptance(work: vm.Work) -> Rec | None:
@@ -1475,7 +1482,7 @@ class Check:
         low = [self._available_gib()]
         done = threading.Event()
         with _private_output(log, append=False) as f:
-            # The server stays in this process group, so a guard that kills the check kills the server too.
+            # A separate supervisor stops the server tree even if only the worker is killed.
             try:
                 proc = check_child.launch(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, cwd=tree)
             except OSError as exc:

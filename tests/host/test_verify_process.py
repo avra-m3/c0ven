@@ -31,7 +31,7 @@ def read(path: Path) -> dict[str, Any]:
     return json.loads(path.read_bytes())
 
 
-def checkout(tree: Path) -> None:
+def checkout(tree: Path, *, slow: bool = False) -> None:
     for directory in ("engine", "frontend", "tools", "shared"):
         shutil.copytree(ROOT / directory, tree / directory, ignore=shutil.ignore_patterns("__pycache__"))
     for name in (
@@ -49,6 +49,16 @@ def checkout(tree: Path) -> None:
         path = tree / name
         path.parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(ROOT / name, path)
+    if slow:
+        # Only slow concurrent streams. Give the test server a one-second drain.
+        engine = tree / "engine/api/mock.py"
+        source = engine.read_text()
+        assert source.count("time.sleep(t_ms / 1e3)") == 1
+        engine.write_text(source.replace("time.sleep(t_ms / 1e3)", "time.sleep(0.3 if decoded >= 3 else t_ms / 1e3)"))
+        frontend = tree / "frontend/__main__.py"
+        source = frontend.read_text()
+        assert source.count("default=30.0,") == 1
+        frontend.write_text(source.replace("default=30.0,", "default=1.0,"))
     (tree / ".gitignore").write_text("build/\n.venv/\n__pycache__/\n")
     (tree / ".venv").symlink_to(sys.prefix)
     # A WordLevel vocabulary covers every possible mock output ID. The template keeps prompts small.
@@ -375,6 +385,79 @@ def test_foreign_port(job: Path):
     invoke(*piece(job, pin, "block:1"))
     invoke(*piece(job, pin, "edges"))
     assert not report(job)["coverage"]["uncovered"]
+
+
+@pytest.mark.parametrize("route", ["verify", "client"])
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_interrupt_streams(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, sig: signal.Signals):
+    tree = tmp_path / "slow"
+    checkout(tree, slow=True)
+    monkeypatch.chdir(tree)
+    job = tmp_path / job.name
+    if route == "verify":
+        plan(job)
+        pin = prepare(job)
+        invoke(*piece(job, pin, "gpu"))
+        cmd = piece(job, pin, "block:1")
+        log = job / "block-1-attempt-1/server-1-01-A-deployed.log"
+        requests = 6  # warm-up, short, then four
+    else:
+        log = tmp_path / "server.log"
+        requests = 4
+        cmd = [
+            sys.executable,
+            "-c",
+            """
+import os, subprocess, sys, time
+from pathlib import Path
+from tools import check, check_child, verify_mock
+port = int(os.environ["C0VEN_TEST_MOCK_PORT"])
+client = check.Client(port, check.Run(1, "A", "deployed", ("mixed",)), lambda row: None)
+cmd = verify_mock.command(Path.cwd(), Path("model.json"), port)
+with open(sys.argv[1], "wb") as log:
+    proc = check_child.launch(cmd, cwd=Path.cwd(), env=dict(os.environ), stdout=log, stderr=subprocess.STDOUT)
+    try:
+        while check.client_ready(client, proc) is False:
+            time.sleep(.05)
+        requests = [(str(i), check.warmup_body() | {"max_tokens":32}) for i in range(4)]
+        client.after_first("mixed", "writers then one", requests[:3], requests[3])
+    finally:
+        check.stop_tree(proc)
+""",
+            str(log),
+        ]
+    with subprocess.Popen(cmd, start_new_session=True) as worker:
+        try:
+            deadline = time.monotonic() + 30
+            while worker.poll() is None and time.monotonic() < deadline:
+                if log.exists() and log.read_bytes().count(b"POST /v1/chat/completions") >= requests:
+                    break
+                time.sleep(0.02)
+            else:
+                pytest.fail("four streams did not start")
+            children = check.descendants(worker.pid)
+            assert len(children) >= 3
+            start = time.monotonic()
+            worker.send_signal(sig)
+            assert worker.wait(20) in (-sig, 128 + sig)
+            while any(map(check.alive, children)) and time.monotonic() - start < 15:
+                time.sleep(0.02)
+            elapsed = time.monotonic() - start
+            print(route, sig.name, elapsed)
+            assert not any(map(check.alive, children))
+            assert elapsed < 5  # one second to drain, plus engine and interpreter teardown
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+
+
+def test_foreign_listener_after_preflight():
+    with socket.create_server(("127.0.0.1", 0)) as foreign:
+        port = foreign.getsockname()[1]
+        client = check.Client(port, check.Run(1, "A", "deployed", ("short",)), lambda _: None)
+        client.supervisor = os.getpid()
+        with pytest.raises(check.PortBusy, match=f"port {port}"):
+            client.get("/health", 0.2)
 
 
 def test_mock_check_reports(job: Path):
