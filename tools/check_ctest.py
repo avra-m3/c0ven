@@ -9,6 +9,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from tools import check_child
+
 _SHARED = """ze_smoke moe step_rows topk gemm qgemm swiglu_limit dflash_attn attn yarn_kernel kv16"""
 _FLASH = """matvec gdn_chunk qwen4exp_hugetlb_kv_ckpt batch pack mtp_provider_gpu
             dflash_provider_gpu dflash kl"""
@@ -177,7 +179,7 @@ def run(build: Path, out: Path, profile: str, step: str, args: Sequence[str], *,
     cmd = ["ctest", *args]
     try:
         with log.open("wb") as stream:
-            show = subprocess.run(
+            show = check_child.run(
                 [*cmd, "--show-only=json-v1"], cwd=build, env=env, stdout=subprocess.PIPE, stderr=stream, check=True
             )
             selected = _selection(show.stdout)
@@ -191,7 +193,7 @@ def run(build: Path, out: Path, profile: str, step: str, args: Sequence[str], *,
                 raise ValueError(f"missing from discovery: {', '.join(missing)}")
             if xml.exists():
                 raise ValueError(f"refusing stale JUnit file: {xml}")
-            rc = subprocess.run(
+            rc = check_child.run(
                 [
                     *cmd,
                     "--no-tests=error",

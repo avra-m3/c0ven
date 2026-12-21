@@ -241,6 +241,7 @@ def read_evidence(root: Path, map_leg: Callable[[Path], Leg | None] = path_leg) 
         "host-*.json",
         "metrics-*.json",
         "ctest-*.log",
+        "ctest-*.xml",
         "server-*.log",
     )
     for directory, children, names in root.walk(on_error=_raise):

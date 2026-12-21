@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import errno
 import hashlib
 import http.client
 import itertools
@@ -18,7 +19,9 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
+import socket
 import stat
 import statistics
 import subprocess
@@ -26,6 +29,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -34,7 +38,10 @@ from typing import Any, BinaryIO, cast
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools import check_cases, check_ctest, check_long, fixtures
+from tools import check_cases, check_child, check_ctest, check_long, fixtures
+from tools.verify_files import draft_cache
+from tools.verify_files import files as _files
+from tools.verify_files import files_digest as _files_digest
 
 if sys.version_info >= (3, 14):  # The isolated launcher re-execs in the project environment.
     from tools import verify_metrics as vm
@@ -169,15 +176,6 @@ def against_a(a: Run, b: Run) -> list[str]:
     return out
 
 
-def quick_stop(a1: Run, b1: Run) -> list[str]:
-    """The scenarios where B1 is slower than A1 by more than twice their usual spread."""
-    return [
-        f"{s}: {b1.seconds(s):.2f} s against {a1.seconds(s):.2f} s"
-        for s in QUICK
-        if b1.seconds(s) > a1.seconds(s) * (1 + 2 * SPREAD[s])
-    ]
-
-
 def slower(a: Sequence[Run], b: Sequence[Run], scenarios: Sequence[str]) -> list[str]:
     """The scenarios where every B run is slower than every A run."""
     return [s for s in scenarios if apart([r.seconds(s) for r in a], [r.seconds(s) for r in b]) < 0]
@@ -248,6 +246,73 @@ def reference_body(messages: dict[str, Rec], pid: str, tag: str, max_tokens: int
     return body
 
 
+def quick_requests(
+    name: str, messages: dict[str, Rec], *, limit: int | None = None
+) -> tuple[str, list[tuple[str, Body]]]:
+    """Scheduling mode and ordered requests for one QUICK scenario. The late reader comes last.
+    Raise ValueError for other scenarios and KeyError for missing reference data.
+    """
+    if name == "short":
+        return "alone", [("gpqa-1", reference_body(messages, "gpqa-1", name, limit or SHORT_TOKENS))]
+    if name == "four":
+        mode, ids = "at once", [f"agent-turn{i}" for i in range(1, 5)]
+    elif name == "mixed":
+        mode, ids = "writers then one", ["gpqa-2", "gpqa-3", "gpqa-4", "agent-turn2"]
+    else:
+        raise ValueError(f"unknown quick scenario {name}")
+    return mode, [(pid, reference_body(messages, pid, name, limit or 512)) for pid in ids]
+
+
+def scenario_requests(name: str, messages: dict[str, Rec], ref_dir: Path) -> tuple[tuple[str, str, Body], ...]:
+    """Return `(mode, id, body)` for every request run_scenario sends for `name`, in send order.
+    A concurrent group shares one mode. The long scenarios read `ref_dir`; missing files raise OSError.
+    """
+
+    def ref(pid: str, tag: str = name, max_tokens: int = 512) -> tuple[str, Body]:
+        return pid, reference_body(messages, pid, tag, max_tokens)
+
+    if name in QUICK:
+        mode, requests = quick_requests(name, messages)
+        return tuple((mode, pid, body) for pid, body in requests)
+    if name == "long":
+        row: Rec = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
+        return (("alone", str(row["id"]), file_body(row, 256)),)
+    if name == "long-two":
+        rows: list[Rec] = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
+        return tuple(("at once", str(row["id"]), file_body(row, 512)) for row in rows)
+    if name == "one-card":
+        return (
+            ("alone", *ref("gpqa-1", f"{name}-a")),
+            ("at once", *ref("gpqa-1", f"{name}-b")),
+            ("at once", *ref("edit-py")),
+        )
+    if name == "same-tokens":
+        g, e = ref("gpqa-1"), ref("edit-py")
+        return (
+            ("alone", *g),
+            ("alone", *e),
+            ("together", *g),
+            ("together", *e),
+            ("at once", *g),
+            ("at once", *e),
+        )
+    raise ValueError(f"unknown scenario {name}")
+
+
+def warmup_body() -> Body:
+    """Fresh chat body sent once before the measured requests in each leg."""
+    return {
+        "messages": [{"role": "user", "content": "What is the capital of France?"}],
+        "max_tokens": 16,
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+
+
+def request_bytes(body: Body) -> bytes:
+    """Encode a chat body exactly as sent. JSON encoding errors propagate."""
+    return json.dumps(body | {"temperature": 0, "stream": True, "stream_options": {"include_usage": True}}).encode()
+
+
 def file_body(row: Rec, max_tokens: int) -> Body:
     body: Body = {"messages": row["messages"], "max_tokens": max_tokens}
     if row.get("tools"):
@@ -280,6 +345,44 @@ class _Response:
     request_id: str
 
 
+class PortBusy(OSError):
+    """An unrelated listener must not decide an arm's outcome."""
+
+    def __init__(self, port: int) -> None:
+        super().__init__(f"port {port} is in use by another server; free the port and retry")
+
+
+def require_free_port(port: int) -> None:
+    """Check the loopback address before starting a leg. Raise PortBusy on a conflict."""
+    try:
+        with socket.create_server(("127.0.0.1", port)):
+            pass
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            raise PortBusy(port) from exc
+        raise
+
+
+def _listener(supervisor: int, port: int) -> tuple[Path, int]:
+    # Older frontends cannot inherit a socket. Pin the listening inode before connecting
+    # and check it again on each connected socket before sending any HTTP.
+    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        fields = line.split()
+        if fields[1] not in (f"0100007F:{port:04X}", f"00000000:{port:04X}") or fields[3] != "0A":
+            continue
+        inode = int(fields[9])
+        for pid in Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split():
+            for fd in Path(f"/proc/{pid}/fd").iterdir():
+                try:
+                    info = fd.stat()
+                    if info.st_ino == inode and stat.S_ISSOCK(info.st_mode):
+                        return fd, inode
+                except FileNotFoundError:
+                    continue
+        raise PortBusy(port)
+    raise ConnectionRefusedError("server not listening yet")
+
+
 class Client:
     """Streams requests to one server and records each as a line of results.jsonl."""
 
@@ -292,6 +395,8 @@ class Client:
         save_metrics: Callable[[str, Rec, Rec], None] | None = None,
     ) -> None:
         self.port, self.run, self.write = port, run, write
+        self.supervisor: int | None = None
+        self.listener: tuple[Path, int] | None = None
         self.emit = emit
         self.save_metrics = save_metrics
         self.pending: list[_Response] = []
@@ -300,9 +405,24 @@ class Client:
         self.last_raw: Rec | None = None
         self.scenario_pieces: list[int] | None = None
 
+    def _connect(self, connection: http.client.HTTPConnection) -> None:
+        if self.supervisor is None:
+            return
+        if self.listener is None:
+            self.listener = _listener(self.supervisor, self.port)
+        connection.connect()
+        fd, inode = self.listener
+        try:
+            current = fd.stat().st_ino
+        except FileNotFoundError as exc:
+            raise PortBusy(self.port) from exc
+        if current != inode:
+            raise PortBusy(self.port)
+
     def get(self, path: str, timeout: float = 30) -> tuple[int, Any]:
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
+            self._connect(c)
             c.request("GET", path)
             r = c.getresponse()
             data = r.read()
@@ -323,13 +443,14 @@ class Client:
                     self.last_raw = raw
                     return raw, _snapshot(raw)
             return {"status": status, "body": body}, vm.Snapshot("", {})
+        except PortBusy:
+            raise
         except (OSError, http.client.HTTPException) as exc:
             return {"error": str(exc)}, vm.Snapshot("", {})
 
     def send(self, scenario: str, mode: str, pid: str, body: Body, first: threading.Event | None = None) -> Rec:
         """Buffer one greedy stream until flush. Signal first on output or an empty stream's end."""
-        body = body | {"temperature": 0, "stream": True, "stream_options": {"include_usage": True}}
-        request = json.dumps(body).encode()
+        request = request_bytes(body)
         with self.lock:
             request_id = f"{self.run.n}:{scenario}:{pid}:{mode}:{next(self._request_ids)}"
         arrivals: list[int] = []
@@ -340,6 +461,8 @@ class Client:
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=900)
         sent = time.monotonic_ns()
         try:
+            if self.listener is not None:
+                self._connect(c)
             c.request(
                 "POST",
                 CHAT_PATH,
@@ -378,6 +501,8 @@ class Client:
                             if first is not None:
                                 first.set()
                         finish = choice.get("finish_reason") or finish
+        except PortBusy:
+            raise
         except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
             err = f"{type(e).__name__}: {e}"
         finally:
@@ -498,37 +623,30 @@ class Client:
         return group
 
     def together(self, scenario: str, mode: str, reqs: Sequence[tuple[str, Body]]) -> list[Rec]:
-        out: list[Rec] = [{} for _ in reqs]
-
-        def go(i: int) -> None:
-            out[i] = self.send(scenario, mode, *reqs[i])
-
-        threads = [threading.Thread(target=go, args=(i,)) for i in range(len(reqs))]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        return out
+        pool = ThreadPoolExecutor(max_workers=len(reqs))
+        try:
+            calls = [pool.submit(self.send, scenario, mode, *req) for req in reqs]
+            return [call.result() for call in calls]
+        finally:
+            # On interrupt, served() must stop the server before waiting for the streams to close.
+            pool.shutdown(wait=False, cancel_futures=True)
 
     def after_first(
         self, scenario: str, mode: str, writers: Sequence[tuple[str, Body]], late: tuple[str, Body]
     ) -> list[Rec]:
         """The writers at once, and `late` once each writer has its first token."""
         events = [threading.Event() for _ in writers]
-        out: list[Rec] = [{} for _ in writers]
-
-        def go(i: int) -> None:
-            out[i] = self.send(scenario, mode, *writers[i], events[i])
-
-        threads = [threading.Thread(target=go, args=(i,)) for i in range(len(writers))]
-        for t in threads:
-            t.start()
-        for e in events:
-            e.wait()
-        last = self.send(scenario, mode, *late)
-        for t in threads:
-            t.join()
-        return [*out, last]
+        pool = ThreadPoolExecutor(max_workers=len(writers))
+        try:
+            calls = [
+                pool.submit(self.send, scenario, mode, *req, event) for req, event in zip(writers, events, strict=True)
+            ]
+            for event in events:
+                event.wait()
+            last = self.send(scenario, mode, *late)
+            return [*(call.result() for call in calls), last]
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 def draft_acceptance(work: vm.Work) -> Rec | None:
@@ -538,18 +656,22 @@ def draft_acceptance(work: vm.Work) -> Rec | None:
     return {"layer": asdict(work.layer), "lookup": asdict(work.lookup)}
 
 
-def run_scenario(name: str, client: Client, messages: dict[str, Rec], ref_dir: Path) -> None:
+def run_scenario(
+    name: str, client: Client, messages: dict[str, Rec], ref_dir: Path, *, limit: int | None = None
+) -> None:
     def ref(pid: str, tag: str = name, max_tokens: int = 512) -> tuple[str, Body]:
         return pid, reference_body(messages, pid, tag, max_tokens)
 
     raw_before, before = client.snapshot()
     notes: list[Rec] = []
-    if name == "short":
-        client.send(name, "alone", *ref("gpqa-1", max_tokens=SHORT_TOKENS))
-    elif name == "four":
-        client.together(name, "at once", [ref(f"agent-turn{i}") for i in range(1, 5)])
-    elif name == "mixed":
-        client.after_first(name, "writers then one", [ref("gpqa-2"), ref("gpqa-3"), ref("gpqa-4")], ref("agent-turn2"))
+    if name in QUICK:
+        mode, requests = quick_requests(name, messages, limit=limit)
+        if name == "short":
+            client.send(name, mode, *requests[0])
+        elif name == "four":
+            client.together(name, mode, requests)
+        else:
+            client.after_first(name, mode, requests[:-1], requests[-1])
     elif name == "long":
         row: Rec = json.loads((ref_dir / LONG_FILES[name][0]).read_text())
         client.send(name, "alone", str(row["id"]), file_body(row, 256))
@@ -724,6 +846,14 @@ class Blocked(Stop):
     """Required evidence or hardware is missing."""
 
 
+class BaselineStop(Stop):
+    """An A leg failed before the comparison could finish."""
+
+
+class CandidateStop(Stop):
+    """A B leg failed or exceeded the comparison limits."""
+
+
 def _private_output(path: Path, *, append: bool) -> BinaryIO:
     # Never truncate on open: validate the opened inode before changing permissions or contents.
     flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
@@ -884,7 +1014,35 @@ class Step:
     verdict: str
 
 
+def server_command(tree: Path, model: Path, port: int, config: str, engine_args: Sequence[str]) -> list[str]:
+    """Fresh command for a checkout, first shard, HTTP port, CONFIGS key and wrapped engine flags.
+    Unknown configurations raise KeyError.
+    """
+    return [
+        str(tree / ".venv/bin/python"),
+        "-m",
+        "frontend",
+        "--model",
+        str(model),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        *CONFIGS[config][0],
+        *engine_args,
+    ]
+
+
 class Check:
+    quick_limit: int | None = None
+    mock_backend = False
+
+    def _pages_out(self) -> int:
+        return swapped_out()
+
+    def _available_gib(self) -> float:
+        return meminfo_gib()
+
     def __init__(self, a: argparse.Namespace) -> None:
         self.args = a
         self.devices: int = a.devices
@@ -908,7 +1066,7 @@ class Check:
         self.runs: list[Run] = []
         self._attempt = time.time_ns()
         self._sequence = itertools.count()
-        self._blocks = itertools.count(1)
+        self._blocks: Iterator[int] = itertools.count(1)
         self._configured: dict[Path, Rec] = {}
         self._requested: str | None = None
         self.steps: list[Step] = []
@@ -940,6 +1098,11 @@ class Check:
         self._plan_id = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
         self.store: Path | None = a.baselines / f"{self.key['a']}.json" if a.baselines else None
         self.base: list[Run] = []
+        self._seed: Path | None = None
+        self._seed_files: dict[str, str] | None = None
+        self._one_card_mask: str | None = None
+        self.build_seconds: dict[str, float] = {}
+        self.input_digests = fixtures.Digests()
 
     def preflight(self) -> None:
         """Check selected inputs before step 2 and freeze CTest paths. Raise Stop on a missing or invalid asset."""
@@ -976,10 +1139,27 @@ class Check:
                 )
             if not self.args.no_served:
                 self._served_inputs(digests, listed)
+            self.input_digests = digests
         except ImportError as exc:
             raise Stop(f"GGUF preflight needs the project dependencies ({exc}); run uv sync --locked") from exc
         except (ValueError, OSError) as exc:
             raise Stop(str(exc)) from exc
+
+    def preflight_state(self) -> Rec:
+        """Return the validated test paths, encoder cases and served configuration for a private handoff."""
+        return dict(
+            env=self.test_env,
+            encoder=self.encoder_cases,
+            requested=self._requested,
+            configured={str(tree): config for tree, config in self._configured.items()},
+        )
+
+    def use_preflight(self, state: Rec) -> None:
+        """Restore trusted preflight_state after checking the same inputs. Missing fields raise KeyError."""
+        self.test_env = dict(state["env"])
+        self.encoder_cases = list(state["encoder"])
+        self._requested = state["requested"]
+        self._configured = {Path(tree): config for tree, config in state["configured"].items()}
 
     def _test_inputs(self, digests: fixtures.Digests) -> None:
         from engine.models import qwen_family  # noqa: PLC0415
@@ -1145,7 +1325,14 @@ class Check:
         if os.environ.get("ZE_AFFINITY_MASK") != self.mask:
             raise Blocked("ZE_AFFINITY_MASK changed during the check")
         env = os.environ | {"ENGINE_EXPECT_GPUS": str(1 if one_card else self.devices)}
-        if one_card and self.devices > 1:
+        if one_card and self._one_card_mask is not None:
+            root = self._one_card_mask
+            if not re.fullmatch(r"0|[1-9][0-9]*", root):
+                raise Blocked("invalid one-card root")
+            if self.mask is not None and self.mask.split(",").count(root) != 1:
+                raise Blocked("one-card affinity is outside the admitted mask or ambiguous")
+            env["ZE_AFFINITY_MASK"] = root
+        elif one_card and self.devices > 1:
             first = "0" if self.mask is None else self.mask.split(",")[0]
             if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", first):
                 raise Blocked("cannot narrow ZE_AFFINITY_MASK for one-card")
@@ -1174,8 +1361,58 @@ class Check:
             raise Stop(line)
         return line
 
+    def command(self, arm: str, config: str) -> list[str]:
+        """Return fresh server arguments for arm A or B. Unknown configurations raise KeyError."""
+        return server_command(self.tree(arm), self.args.model, self.args.port, config, self.engine_args)
+
+    def for_attempt(
+        self,
+        out: Path,
+        plan_id: str,
+        attempt: int,
+        block: int,
+        *,
+        seed: Path | None = None,
+        seed_files: dict[str, str] | None = None,
+        one_card_mask: str | None = None,
+    ) -> Check:
+        """Bind one round to an admitted directory, frozen digest and one-based attempt and block.
+        The copy owns its run history and counters. Copy mutable `seed` files and link keyed draft experts
+        per leg. Without a seed the server runs with caching disabled. One-card rounds receive the root
+        mask bound during admission; other checks keep the ordinary first-mask-entry behaviour.
+        Keep shared preflight inputs fixed through the round.
+        """
+        runner = copy.copy(self)
+        runner.out = out
+        runner._plan_id = plan_id
+        runner._attempt = attempt
+        runner._blocks = iter((block,))
+        runner._sequence = itertools.count()
+        runner.runs = []
+        runner._seed = seed
+        runner._seed_files = dict(seed_files or {})
+        runner._one_card_mask = one_card_mask
+        return runner
+
+    def _leg_cache(self, run: Run) -> Path | None:
+        # Only a verification attempt owns a cache. Ordinary checks inherit the server's cache settings.
+        if self._seed_files is None or self._seed is None:
+            return None
+        cache = self.out / f"cache-{self._attempt}-{run.n:02d}-{run.arm}-{run.config}"
+        cache.mkdir(mode=0o700)
+        for relative in self._seed_files:
+            source = self._seed / relative
+            destination = cache / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if draft_cache(relative):
+                destination.symlink_to(source)
+            else:
+                shutil.copyfile(source, destination)
+        return cache
+
     def served(self, arm: str, config: str, scenarios: Sequence[str], *, block: int | None = None, leg: int = 1) -> Run:
         """Run a fresh server. A standalone leg gets its own block; round supplies both indices for ABBA."""
+        require_free_port(self.args.port)
         run = Run(len(self.runs) + 1, arm, config, tuple(scenarios), start=utc())
         self.runs.append(run)
         block_id = next(self._blocks) if block is None else block
@@ -1205,25 +1442,25 @@ class Check:
                 events.write((event.to_json() + "\n").encode())
 
         tree = self.tree(arm)
-        flags, extra = CONFIGS[config]
+        cache = self._leg_cache(run)
+        extra = CONFIGS[config][1]
         env = (
             self._gpu_env(one_card=config == "one-card")
             | extra
             | {"ENGINE_LIBRARY": str(tree / "build/core/libengine.so"), "C0VEN_TOKEN_TIMING": "1"}
         )
-        cmd = [
-            str(tree / ".venv/bin/python"),
-            "-m",
-            "frontend",
-            "--model",
-            str(self.args.model),
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(self.args.port),
-            *flags,
-            *self.engine_args,
-        ]
+        seed_before: Rec = {}
+        if self._seed_files is not None:
+            if cache is not None:
+                env["ENGINE_CACHE_DIR"] = str(cache)
+            else:
+                env.pop("ENGINE_CACHE_DIR", None)
+                env.pop("ENGINE_MTP_CACHE_DIR", None)
+            initial = _files(cache, experts_from=self._seed) if cache is not None else {}
+            if initial != self._seed_files:
+                raise Blocked("seed changed")
+            seed_before["seed_before"] = _files_digest(initial)
+        cmd = self.command(arm, config)
         log = self.out / f"server-{self._attempt}-{run.n:02d}-{arm}-{config}.log"
         emit(
             "start",
@@ -1233,18 +1470,21 @@ class Check:
                 "log": log.name,
                 "scenarios": list(scenarios),
                 "requested_drafter": self._requested,
+                "affinity_mask": env.get("ZE_AFFINITY_MASK", "unset"),
+                **seed_before,
+                **({"build_s": self.build_seconds[arm]} if arm in self.build_seconds else {}),
                 **self._configured.get(tree, {}),
                 "host": self.host,
             },
         )
         say(f"run {run.n}: {arm} {config}: {', '.join(scenarios)}")
-        swap0 = swapped_out()
-        low = [meminfo_gib()]
+        swap0 = self._pages_out()
+        low = [self._available_gib()]
         done = threading.Event()
         with _private_output(log, append=False) as f:
-            # The server stays in this process group, so a guard that kills the check kills the server too.
+            # A separate supervisor stops the server tree even if only the worker is killed.
             try:
-                proc = subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, cwd=tree)
+                proc = check_child.launch(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, cwd=tree)
             except OSError as exc:
                 emit("failure", "server", {"error": str(exc)})
                 raise
@@ -1252,7 +1492,7 @@ class Check:
         def watch() -> None:
             # Below the floor the server is stopped and the run fails, so the check reports it and goes on.
             while not done.wait(1):
-                low[0] = min(low[0], meminfo_gib())
+                low[0] = min(low[0], self._available_gib())
                 if low[0] < self.args.mem_floor:
                     run.failures.append(f"MemAvailable {low[0]:.1f} GiB, under {self.args.mem_floor} GiB")
                     proc.terminate()
@@ -1283,9 +1523,11 @@ class Check:
                 try:
                     status, metrics = client.get("/metrics")
                     cards = metrics["engine"]["cards"] if status == 200 else None
+                except PortBusy:
+                    raise
                 except (OSError, http.client.HTTPException, KeyError, TypeError) as exc:
                     raise Blocked(f"cannot verify server card count: {exc}") from exc
-                expected = env["ENGINE_EXPECT_GPUS"]
+                expected = "0" if self.mock_backend else env["ENGINE_EXPECT_GPUS"]
                 self.write(
                     {
                         "note": "cards",
@@ -1301,23 +1543,15 @@ class Check:
                 loaded = {"engine": metrics["engine"]}
                 initial_engine = metrics.get("engine") if isinstance(metrics.get("engine"), dict) else {}
                 active = "warm-up"
-                client.send(
-                    "warm-up",
-                    "alone",
-                    "warm-up",
-                    {
-                        "messages": [{"role": "user", "content": "What is the capital of France?"}],
-                        "max_tokens": 16,
-                        "chat_template_kwargs": {"enable_thinking": False},
-                    },
-                )
+                client.send("warm-up", "alone", "warm-up", warmup_body())
                 client.flush()
                 for s in scenarios:
                     if run.failures:
                         break
                     active = s
-                    run_scenario(s, client, self.messages, self.ref_dir)
+                    run_scenario(s, client, self.messages, self.ref_dir, limit=self.quick_limit)
             elif proc.poll() is not None and not run.failures:
+                require_free_port(self.args.port)
                 run.failures.append(f"server exited with {proc.returncode} while loading")
         except Exception as exc:
             emit("failure", active, {"error": str(exc)})
@@ -1352,10 +1586,14 @@ class Check:
         errors = [x for x in server_log.splitlines() if ERROR.search(x)]
         if errors:
             run.failures.append(f"{len(errors)} error lines in {log.name}, first: {errors[0][:160]}")
-        run.swapped_pages = swapped_out() - swap0
+        run.swapped_pages = self._pages_out() - swap0
         run.mem_low_gib = low[0]
         if run.failures:
             emit("failure", active, {"failures": run.failures})
+        seed_after: Rec = {}
+        if self._seed_files is not None:
+            final = _files(cache, experts_from=self._seed) if cache is not None else {}
+            seed_after["seed_after"] = _files_digest(final)
         emit(
             "end",
             "server",
@@ -1365,6 +1603,7 @@ class Check:
                 "load_s": run.load_s or None,
                 "mem_low_gib": run.mem_low_gib,
                 "swapped_pages": run.swapped_pages,
+                **seed_after,
                 "failures": run.failures,
             },
         )
@@ -1393,42 +1632,52 @@ class Check:
         self,
         config: str,
         scenarios: Sequence[str],
-        after_b1: Callable[[Run, Run], None] | None = None,
+        *,
+        after_leg: Callable[[Run], None] | None = None,
     ) -> list[Run]:
-        """One ABBA round. Each B run fails against the A run before it; `after_b1` may stop the round early."""
+        """Run a fresh ABBA round, checking guards and run failures after each settled leg."""
         out: list[Run] = []
         block = next(self._blocks)
         for leg, arm in enumerate("ABBA", 1):
             run = self.served(arm, config, scenarios, block=block, leg=leg)
             out.append(run)
+            if after_leg:
+                after_leg(run)
             if arm == "B":
                 a = out[0]
                 bad = run.failures + (against_a(a, run) if not a.failures else [])
                 if bad:
-                    raise Stop(f"run {run.n} (B): {'; '.join(bad)}")
-                if len(out) == 2 and after_b1:
-                    after_b1(a, run)
+                    raise CandidateStop(f"run {run.n} (B): {'; '.join(bad)}")
             elif run.failures:
-                raise Stop(f"run {run.n} (A, main): {'; '.join(run.failures)}")
+                raise BaselineStop(f"run {run.n} (A, main): {'; '.join(run.failures)}")
         return out
 
     def times(self, runs: Sequence[Run], arm: str, scenario: str, first_token: bool = False) -> list[float]:
         return [r.first_token(scenario) if first_token else r.seconds(scenario) for r in runs if r.arm == arm]
 
-    def step2(self) -> Step:
-        if self.qwen4:
-            gpu = self.ctest("gpu", ["-L", "gpu", "-R", QWEN4_GPU_TESTS])
+    def gpu_suite(self, name: str) -> str:
+        """Run one required CTest suite. Return its summary or raise Stop on failure, ValueError for other names."""
+        if name == "gpu":
+            args = ["-R", QWEN4_GPU_TESTS] if self.qwen4 else ["-E", NON_FLASH_GPU_TESTS]
+            return self.ctest("gpu", ["-L", "gpu", *args])
+        if self.qwen4 and name == "matvec":
             # The other shared tests keep their fixtures; matvec can read rows from the Qwen4 shard.
-            matvec = self.ctest(
+            return self.ctest(
                 "matvec", ["-L", "gpu", "-R", "^matvec_test$"], extra_env={"FLASH_MODEL": str(self.args.model)}
             )
+        raise ValueError(f"unknown GPU suite: {name}")
+
+    def step2(self) -> Step:
+        gpu = self.gpu_suite("gpu")
+        if self.qwen4:
+            matvec = self.gpu_suite("matvec")
             return Step(
                 "2. GPU tests", "Qwen4 and shared GPU tests; matvec with Qwen4 rows", f"{gpu}; matvec: {matvec}"
             )
         return Step(
             "2. GPU tests",
             f"`ctest -L gpu -E '{NON_FLASH_GPU_TESTS}'`",
-            self.ctest("gpu", ["-L", "gpu", "-E", NON_FLASH_GPU_TESTS]),
+            gpu,
         )
 
     def b_against(self, run: Run, stored: Sequence[Run]) -> Run:
@@ -1442,10 +1691,6 @@ class Check:
         return slower([r for r in runs if r.arm == "A"], [r for r in runs if r.arm == "B"], QUICK)
 
     def step3(self) -> tuple[Step, list[Run]]:
-        def early(a1: Run, b1: Run) -> None:
-            if slow := quick_stop(a1, b1):
-                raise Stop(f"needs work: B1 slower than A1 by more than twice the spread: {'; '.join(slow)}")
-
         # The host is read here, after the GPU tests and with no server up, so the check's own work does not count.
         self.host = self.fingerprint()
         self.base = self.load_base()
@@ -1458,7 +1703,7 @@ class Check:
                 return Step("3. Quick round", ran, "pass"), []
             say(f"slower than main's stored runs in {', '.join(slow)}: fresh ABBA rounds decide")
             screen = f"B B against main's stored runs, slower in {', '.join(slow)}; then "
-        runs = self.round("deployed", QUICK, early)
+        runs = self.round("deployed", QUICK)
         if self.slow(runs):  # after one round, chance alone gives this 1 time in 6
             runs += self.round("deployed", QUICK)
         self.save_base(runs)
@@ -1522,7 +1767,8 @@ class Check:
                     str(prompt),
                     str(dump),
                 ]
-                rc = subprocess.run(
+                run = check_child.run if check_child.worker_lock.get() is not None else subprocess.run
+                rc = run(
                     cmd, check=False, cwd=self.tree(arm) / "build", env=env, stdout=f, stderr=subprocess.STDOUT
                 ).returncode
             if rc == 77:
@@ -1613,7 +1859,7 @@ class Check:
                 self.steps.append(self.step5(ran))
             not_run = any("not run" in s.verdict for s in self.steps)
             self.verdict = "pass, with edges not run" if not_run else "pass"
-        except Blocked as e:
+        except (Blocked, PortBusy) as e:
             self.verdict = f"blocked: {e}"
         except Stop as e:
             self.verdict = f"fail: {e}"
@@ -1656,6 +1902,8 @@ class Check:
                     f"{'; '.join(r.failures)} |"
                 )
         lines += ["", "Time is the scenario's slowest request, first token its latest, decode its requests' mean."]
+        if self.mock_backend:
+            lines.insert(0, "**Mock run. No hardware results.**\n")
         (self.out / "summary.md").write_text("\n".join(lines) + "\n")
 
 
@@ -1663,8 +1911,11 @@ def client_ready(client: Client, proc: subprocess.Popen[bytes]) -> bool | None:
     """True once /health answers 200; None when the server has exited; False while it loads."""
     if proc.poll() is not None or client.run.failures:
         return None
+    client.supervisor = proc.pid
     try:
         return client.get("/health", 5)[0] == 200
+    except PortBusy:
+        raise
     except OSError:
         return False
 

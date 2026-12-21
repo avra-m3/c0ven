@@ -1,0 +1,44 @@
+      Start 35: ze_smoke_test
+ 1/21 Test #35: ze_smoke_test ....................   Passed    0.15 sec
+      Start 36: matvec_test
+ 2/21 Test #36: matvec_test ......................   Passed    1.13 sec
+      Start 37: moe_test
+ 3/21 Test #37: moe_test .........................   Passed    1.14 sec
+      Start 38: step_rows_test
+ 4/21 Test #38: step_rows_test ...................   Passed    0.07 sec
+      Start 39: topk_test
+ 5/21 Test #39: topk_test ........................   Passed    0.15 sec
+      Start 40: gemm_test
+ 6/21 Test #40: gemm_test ........................   Passed    0.85 sec
+      Start 41: qgemm_test
+ 7/21 Test #41: qgemm_test .......................   Passed    6.24 sec
+      Start 42: swiglu_limit_test
+ 8/21 Test #42: swiglu_limit_test ................   Passed    0.08 sec
+      Start 43: gdn_chunk_test
+ 9/21 Test #43: gdn_chunk_test ...................   Passed    0.47 sec
+      Start 44: dflash_attn_test
+10/21 Test #44: dflash_attn_test .................   Passed    0.04 sec
+      Start 45: attn_test
+11/21 Test #45: attn_test ........................   Passed   17.26 sec
+      Start 46: kv16_test
+12/21 Test #46: kv16_test ........................   Passed    0.07 sec
+      Start 47: qwen4exp_hugetlb_kv_ckpt_test
+13/21 Test #47: qwen4exp_hugetlb_kv_ckpt_test ....   Passed   76.89 sec
+      Start 48: yarn_kernel_test
+14/21 Test #48: yarn_kernel_test .................   Passed    0.05 sec
+      Start 49: batch_test
+15/21 Test #49: batch_test .......................   Passed   20.60 sec
+      Start 50: pack_test
+16/21 Test #50: pack_test ........................   Passed   37.29 sec
+      Start 51: mtp_provider_gpu_test
+17/21 Test #51: mtp_provider_gpu_test ............   Passed   16.43 sec
+      Start 53: mxfp4_test
+18/21 Test #53: mxfp4_test .......................   Passed    0.04 sec
+      Start 57: dflash_provider_gpu_test
+19/21 Test #57: dflash_provider_gpu_test .........   Passed   18.75 sec
+      Start 58: dflash_test
+20/21 Test #58: dflash_test ......................   Passed   50.36 sec
+      Start 59: kl_test
+21/21 Test #59: kl_test ..........................   Passed  102.43 sec
+100% tests passed, 0 tests failed out of 21
+Total Test time (real) = 350.51 sec

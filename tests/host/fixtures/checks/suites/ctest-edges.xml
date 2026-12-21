@@ -1,0 +1,42 @@
+<testsuite name="(empty)" tests="3" failures="1" disabled="0" skipped="0" hostname="[removed]" time="151" timestamp="2026-12-21T06:49:45">
+  <testcase name="vision_test" classname="vision_test" time="46.8366" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS
+</system-out>
+  </testcase>
+  <testcase name="encoder_test" classname="encoder_test" time="22.4341" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+SUBCASE img8 run
+SUBCASE img8 passed 0.99999285488585632 0.99998791383562313
+SUBCASE img64 run
+SUBCASE img64 passed 0.99997544858130827 0.99985977284493299
+SUBCASE img192 run
+SUBCASE img192 passed 0.99952773045300436 0.95189054526002925
+SUBCASE img252 run
+SUBCASE img252 passed 0.99996723949028077 0.99885542985619169
+SUBCASE img4096 run
+SUBCASE img4096 passed 0.99996860113640296 0.98594226789595396
+SUBCASE vid64 run
+SUBCASE vid64 passed 0.99997555083776968 0.99983456406314075
+SUBCASE vid252 run
+SUBCASE vid252 passed 0.99996935431145806 0.99942402756681126
+SUBCASES END
+PASS
+</system-out>
+  </testcase>
+  <testcase name="api_test" classname="api_test" time="81.901" status="fail">
+    <failure message="Failed" />
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+FAIL [removed]/api_test.c:296: no event within 60 s
+</system-out>
+  </testcase>
+</testsuite>
