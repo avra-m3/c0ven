@@ -111,6 +111,11 @@ engine_test(qwen4_kl_test GPU SOURCES kl_test.cpp ARGS ${CMAKE_SOURCE_DIR}/refer
 target_compile_definitions(qwen4_kl_test PRIVATE TEST_QWEN4)
 set_tests_properties(kl_test qwen4_kl_test PROPERTIES TIMEOUT 1800)
 
+# Completion accounting needs neither a model nor a card.
+add_executable(api_steps_test api_steps_test.c)
+target_include_directories(api_steps_test PRIVATE ${CMAKE_SOURCE_DIR}/include)
+add_test(NAME api_steps_test COMMAND api_steps_test)
+
 # The C ABI, from C, through the shared library.
 get_property(kernels GLOBAL PROPERTY ENGINE_KERNEL_TARGETS)
 foreach(test api_test qwen4_api_test)
