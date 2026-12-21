@@ -50,6 +50,7 @@ _SOURCES = {
     "tools.verify_pieces": "tools/verify_pieces.py",
     "tools.verify_probe": "tools/verify_probe.py",
     "tools.verify_metrics": "tools/verify_metrics.py",
+    "tools.verify_mock": "tools/verify_mock.py",
     "tools.verify_report": "tools/verify_report.py",
     "tools.verify_resume": "tools/verify_resume.py",
 }
@@ -110,6 +111,7 @@ from tools import (
     verify_final,
     verify_hardware,
     verify_history,
+    verify_mock,
     verify_pieces,
     verify_probe,
     verify_report,
@@ -382,6 +384,9 @@ class Plan:
         """
         if prepared is None:
             require(_assemble(self.inputs) == self, "offline plan changed")
+        if verify_mock.enabled(self.inputs):
+            guard()
+            return verify_mock.observe(self)
         return verify_probe.observe(self, guard, _commit, prepared=prepared)
 
     def profile(
@@ -500,7 +505,7 @@ class Plan:
             ordinals=list(target.ordinals),
             claim=claim,
             objective=inputs["objective"],
-            simulated=simulated,
+            simulated=simulated or verify_mock.enabled(inputs),
             suites={"cases": suites, "skipped": inputs.get("skips", {})},
             gates=["required-gpu-tests", "fresh-abba", *(["paired-kl"] if inputs.get("rounding") else [])],
             limits={"target": inputs["target"], "cap": inputs["cap"]},
@@ -541,7 +546,19 @@ def _calibration(
         return None
     root = Path(inputs["history"])
     saved = parse(raw(root / "offline.json"))
-    keys = ("base", "head", "runner", "dependencies", "profile", "model", "shards", "messages", "long", "engine_arg")
+    keys = (
+        "base",
+        "head",
+        "runner",
+        "dependencies",
+        "profile",
+        "model",
+        "shards",
+        "messages",
+        "long",
+        "engine_arg",
+        "mock_port",
+    )
     if encode(saved["selection"]) != encode(asdict(selection)):
         return None
     if any(saved["inputs"].get(key) != inputs.get(key) for key in keys):
@@ -554,7 +571,7 @@ def _calibration(
     verified.update(_artifacts(inputs), identity=before)
     if (
         old.profile.host != verify_probe.host_identity()
-        or old.profile.build != "release"
+        or old.profile.build != ("mock" if verify_mock.enabled(inputs) else "release")
         or not _matches(old, verified)
     ):
         return None
@@ -619,8 +636,19 @@ def _assemble(inputs: check.Rec) -> Plan:
     messages: dict[str, check.Rec] = {(row := json.loads(line))["id"]: row for line in reference.splitlines() if line}
     ref_dir = _ROOT / "reference"
     wrapped = [f"--engine-arg={flag}" for flag in engine_arg]
+    mock = verify_mock.enabled(inputs)
+    if mock:
+        require(names == list(check.QUICK) and not engine_arg and not inputs["rounding"], "mock needs quick cases")
+
+    def streams(name: str) -> tuple[Stream, ...]:
+        if mock:
+            mode, items = check.quick_requests(name, messages, limit=verify_mock.MockCheck.quick_limit)
+            return tuple(_stream(pid, mode, body) for pid, body in items)
+        return _streams(name, messages, ref_dir)
 
     def command(tree: str, config: str) -> tuple[str, ...]:
+        if mock:
+            return tuple(verify_mock.command(Path(tree), Path(inputs["model"]), int(inputs["mock_port"])))
         return tuple(check.server_command(Path(tree), Path(inputs["model"]), 8455, config, wrapped))
 
     warm = _stream("warm-up", "alone", check.warmup_body())
@@ -629,7 +657,7 @@ def _assemble(inputs: check.Rec) -> Plan:
             command(inputs["a"], group[0].setup.config),
             command(inputs["b"], group[0].setup.config),
             warm,
-            tuple(_streams(case.scenario, messages, ref_dir) for case in group),
+            tuple(streams(case.scenario) for case in group),
         )
         for group in verify_budget.groups(cases)
     )
@@ -714,6 +742,7 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
     return _assemble(
         dict(
             argv=argv,
+            **({"mock_port": args.test_mock_port} if args.test_mock_port else {}),
             a=str(a),
             b=str(b),
             base=base,
@@ -800,7 +829,12 @@ def _freeze_live(root: Path, offline: Plan, run_id: str, held: Reservation) -> t
         raise ValueError("missing guarded admission")
     runner = held.runner
     require(runner.mask == eligible.target.mask == os.environ.get("ZE_AFFINITY_MASK"), "different effective mask")
-    require(runner.args.test_profile == offline.inputs["profile"] and runner.args.pause == 10, "different quick setup")
+    mock = verify_mock.enabled(offline.inputs)
+    require((held.build == "mock") == mock == runner.mock_backend, "different verification backend")
+    require(
+        runner.args.test_profile == offline.inputs["profile"] and runner.args.pause == (0 if mock else 10),
+        "different quick setup",
+    )
     policy = held.policy
     if policy is None:
         raise ValueError("missing frozen policy")
@@ -824,6 +858,7 @@ def _freeze_live(root: Path, offline: Plan, run_id: str, held: Reservation) -> t
     )
     require(
         row.get("version") == 1
+        and row.get("simulated") is mock
         and row.get("profile") == digest(encode(asdict(plan.profile)))
         and row.get("model") == Path(offline.inputs["model"]).name
         and encode(row.get("ordinals")) == encode(eligible.target.ordinals)
@@ -1265,14 +1300,14 @@ def _standalone_guard(
                 verify_pieces.seal(directory)
 
 
-def _build_files(tree: Path) -> tuple[Path, ...]:
+def _build_files(tree: Path, *, mock: bool = False) -> tuple[Path, ...]:
     build = tree / "build"
     require(build.is_dir() and not build.is_symlink(), "missing build directory")
     require((tree / ".venv/bin/python").is_file(), "missing checkout environment")
     # CMake links libengine.so to one CPU variant. Hash the selected bytes and every selectable variant.
     core = build / "core"
     libraries = list(core.glob("libengine*.so"))
-    require(bool(libraries), "missing engine library")
+    require(bool(libraries) or mock, "missing engine library")
     tests = (path for path in (core / "tests").iterdir() if path.is_file() and os.access(path, os.X_OK))
     kernels = (path for path in (build / "kernels").rglob("*") if path.suffix in {".bin", ".spv", ".options"})
     paths = (*libraries, *tests, *kernels)
@@ -1281,9 +1316,9 @@ def _build_files(tree: Path) -> tuple[Path, ...]:
     return paths
 
 
-def _build_digest(tree: Path) -> str:
+def _build_digest(tree: Path, *, mock: bool = False) -> str:
     return files_digest(
-        {path.relative_to(tree / "build").as_posix(): check.sha256(path) for path in _build_files(tree)}
+        {path.relative_to(tree / "build").as_posix(): check.sha256(path) for path in _build_files(tree, mock=mock)}
     )
 
 
@@ -1339,9 +1374,9 @@ def _check_args(
         claim=inputs.get("claim"),
         rounding=bool(inputs.get("rounding")),
         baselines=None,
-        port=8455,
+        port=int(inputs.get("mock_port", 8455)),
         mem_floor=floor_gib,
-        pause=10,
+        pause=0 if verify_mock.enabled(inputs) else 10,
         qwen4_dflash_dir=None,
         qwen4_mtp_dir=None,
         no_served=False,
@@ -1383,9 +1418,10 @@ def run_final_tests(out: Path, runner: check.Check, plan: Plan) -> None:
 
 def _artifacts(inputs: check.Rec) -> check.Rec:
     started = time.monotonic_ns()
-    build_a = _build_digest(Path(inputs["a"]))
+    mock = verify_mock.enabled(inputs)
+    build_a = _build_digest(Path(inputs["a"]), mock=mock)
     middle = time.monotonic_ns()
-    build_b = _build_digest(Path(inputs["b"]))
+    build_b = _build_digest(Path(inputs["b"]), mock=mock)
     finished = time.monotonic_ns()
     return dict(
         build_a=build_a,
@@ -1423,7 +1459,7 @@ def _fingerprint(inputs: check.Rec, extra: list[str], draft: str | None = None) 
     paths.update(Path(name) for name in extra)
     paths.update(_ROOT / name for name in _TRACKED)
     for tree in (a, b):
-        paths.update(_build_files(tree))
+        paths.update(_build_files(tree, mock=verify_mock.enabled(inputs)))
         paths.add(tree / ".venv/bin/python")
     directories = {b / "reference", Path(os.environ.get("FLASH_REF_DIR", b / "reference"))}
     if draft and Path(draft) != model:
@@ -1522,7 +1558,8 @@ def prepare(offline: Plan, directory: Path, floor_gib: float) -> Prepared:
         require(artifacts.pop("identity") == before, "inputs changed after history verification")
     else:
         artifacts = _artifacts(inputs)
-    runner = check.Check(_check_args(offline, directory, None, floor_gib))
+    runner_type = verify_mock.MockCheck if verify_mock.enabled(inputs) else check.Check
+    runner = runner_type(_check_args(offline, directory, None, floor_gib))
     runner.preflight()
     state = runner.preflight_state()
     drafts = {config["configured_draft_path"] for config in state["configured"].values()}
@@ -1617,7 +1654,7 @@ def _standalone_reservation(
     eligible = offline.admit_reserved(tracker.guard, prepared=prepared)
     target = eligible.target
     transport = "staged" if all(card.host_flag_polling for card in target.cards) else "peer"
-    build = "release"
+    build = "mock" if verify_mock.enabled(offline.inputs) else "release"
     calibration = offline.calibration
     if calibration:
         require(
@@ -1632,7 +1669,8 @@ def _standalone_reservation(
     try:
         saved = prepared.checked(offline)
         # CTest refuses to reuse a result file, so each reservation keeps its own GPU test logs.
-        runner = check.Check(_check_args(offline, directory, target, floor_gib))
+        runner_type = verify_mock.MockCheck if verify_mock.enabled(offline.inputs) else check.Check
+        runner = runner_type(_check_args(offline, directory, target, floor_gib))
         runner.use_preflight(saved["preflight"])
         if run_gpu:
             try:
@@ -1921,6 +1959,7 @@ def main(argv: list[str] | None = None) -> None:
         "--runner", type=Path, help="clean checkout executing this planner and supplying inputs (default: A)"
     )
     p.add_argument("--model", type=Path, required=True, help="first GGUF shard")
+    p.add_argument("--test-mock-port", help=argparse.SUPPRESS)
     p.add_argument("--test-profile", choices=("flash-next", "qwen4"), default="flash-next")
     p.add_argument("--devices", default="auto", help="auto or visible ordinals in order, e.g. 1,0")
     p.add_argument("--description", type=Path, help="saved JSON with devices in visible order and affinity_mask")

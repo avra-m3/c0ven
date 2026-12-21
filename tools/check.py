@@ -243,19 +243,21 @@ def reference_body(messages: dict[str, Rec], pid: str, tag: str, max_tokens: int
     return body
 
 
-def quick_requests(name: str, messages: dict[str, Rec]) -> tuple[str, list[tuple[str, Body]]]:
+def quick_requests(
+    name: str, messages: dict[str, Rec], *, limit: int | None = None
+) -> tuple[str, list[tuple[str, Body]]]:
     """Scheduling mode and ordered requests for one QUICK scenario. The late reader comes last.
     Raise ValueError for other scenarios and KeyError for missing reference data.
     """
     if name == "short":
-        return "alone", [("gpqa-1", reference_body(messages, "gpqa-1", name, SHORT_TOKENS))]
+        return "alone", [("gpqa-1", reference_body(messages, "gpqa-1", name, limit or SHORT_TOKENS))]
     if name == "four":
         mode, ids = "at once", [f"agent-turn{i}" for i in range(1, 5)]
     elif name == "mixed":
         mode, ids = "writers then one", ["gpqa-2", "gpqa-3", "gpqa-4", "agent-turn2"]
     else:
         raise ValueError(f"unknown quick scenario {name}")
-    return mode, [(pid, reference_body(messages, pid, name, 512)) for pid in ids]
+    return mode, [(pid, reference_body(messages, pid, name, limit or 512)) for pid in ids]
 
 
 def scenario_requests(name: str, messages: dict[str, Rec], ref_dir: Path) -> tuple[tuple[str, str, Body], ...]:
@@ -597,14 +599,16 @@ def draft_acceptance(work: vm.Work) -> Rec | None:
     return {"layer": asdict(work.layer), "lookup": asdict(work.lookup)}
 
 
-def run_scenario(name: str, client: Client, messages: dict[str, Rec], ref_dir: Path) -> None:
+def run_scenario(
+    name: str, client: Client, messages: dict[str, Rec], ref_dir: Path, *, limit: int | None = None
+) -> None:
     def ref(pid: str, tag: str = name, max_tokens: int = 512) -> tuple[str, Body]:
         return pid, reference_body(messages, pid, tag, max_tokens)
 
     raw_before, before = client.snapshot()
     notes: list[Rec] = []
     if name in QUICK:
-        mode, requests = quick_requests(name, messages)
+        mode, requests = quick_requests(name, messages, limit=limit)
         if name == "short":
             client.send(name, mode, *requests[0])
         elif name == "four":
@@ -973,6 +977,9 @@ def server_command(tree: Path, model: Path, port: int, config: str, engine_args:
 
 
 class Check:
+    quick_limit: int | None = None
+    mock_backend = False
+
     def __init__(self, a: argparse.Namespace) -> None:
         self.args = a
         self.devices: int = a.devices
@@ -1454,7 +1461,7 @@ class Check:
                     cards = metrics["engine"]["cards"] if status == 200 else None
                 except (OSError, http.client.HTTPException, KeyError, TypeError) as exc:
                     raise Blocked(f"cannot verify server card count: {exc}") from exc
-                expected = env["ENGINE_EXPECT_GPUS"]
+                expected = "0" if self.mock_backend else env["ENGINE_EXPECT_GPUS"]
                 self.write(
                     {
                         "note": "cards",
@@ -1476,7 +1483,7 @@ class Check:
                     if run.failures:
                         break
                     active = s
-                    run_scenario(s, client, self.messages, self.ref_dir)
+                    run_scenario(s, client, self.messages, self.ref_dir, limit=self.quick_limit)
             elif proc.poll() is not None and not run.failures:
                 run.failures.append(f"server exited with {proc.returncode} while loading")
         except Exception as exc:

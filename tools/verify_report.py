@@ -442,6 +442,9 @@ def _build(root: Path) -> tuple[Rec, str]:
         ),
         "",
     ]
+    if inputs.get("mock_port") is not None:
+        report["simulated"] = True
+        lines.insert(0, "**Mock run. No hardware results.**\n")
     if control:
         result = _grouping(control, blocks, samples)
         report["grouping_control"] = result

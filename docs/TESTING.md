@@ -265,6 +265,26 @@ A change that adds or changes a kernel:
 3. if it claims to be faster, runs level 7 and links its row in [MEASUREMENTS.md](measurements/MEASUREMENTS.md);
 4. lists in its commit message the commands run, the counts passed and skipped, and the largest error per test.
 
+## Testing the comparison without cards
+
+Run `uv run --locked pytest -m verify_process` on Linux with Git and CTest on `PATH`.
+The host tests run the planner, workers, CTest, HTTP servers and offline reports in a temporary
+checkout. Both arms serve the same code. The tests send signals to real processes. A separate
+test copies a run up to the last file before the reservation seal to exercise that publication boundary.
+
+The test substitutes these inputs:
+
+- The built-in mock engine uses the committed tensor table, a generated vocabulary and a small
+  chat template instead of weights. Quick requests ask for 32 tokens. The mock sleeps for its
+  steps. There is no pause to let cards settle between servers.
+- The device probe supplies the mock planner's two virtual cards. The server reports zero physical
+  cards. The test checks that value in the live response and the saved evidence.
+- Executables under CTest print excerpts from successful runs instead of loading kernels or models.
+  The encoder fixture exercises one image case. A test can delay or fail the smoke executable.
+
+The test port must match in the plan and worker environment. Mock runs have a separate build
+profile and timing history. Their policy and reports mark them as simulated.
+
 ## Planning a comparison offline
 
 Run the reviewed checkout's planner from the candidate checkout (B). The baseline (A) is the default runner.

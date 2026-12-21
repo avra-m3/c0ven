@@ -288,7 +288,7 @@ def _stream(row: check.Rec, payload: check.Rec) -> Stream:
 
 def _topology(cards: object, profile: Profile) -> None:
     # The engine publishes decimal strings. Do not coerce boolean, padded or fractional counts.
-    expected = len(profile.devices)
+    expected = 0 if profile.build == "mock" else len(profile.devices)
     _require((type(cards) is int and cards == expected) or cards == str(expected), "unexpected card count")
 
 
