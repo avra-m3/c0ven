@@ -95,7 +95,7 @@ int main() {
   auto decode = [&](ze::List &L) {
     L.launch(conv, {m.dev + T * C, w.dev, ring.dev, ring_stride, C, 2 * K, plan, u.dev, wm.dev}, C / D, 1, 1, D);
     L.launch(recur, {u.dev, C, ab.dev + T * 2 * V, A.dev, dt.dev, gb.dev, z.dev, state.dev, state_stride,
-                     norm.dev, K, V, plan, out.dev, scratch.dev, oa}, V, 1, 1, 4 * D);
+                      norm.dev, K, V, plan, out.dev, oa}, V, 1, 1, 4 * D);
   };
   for (bool step : {false, true}) {
     const uint32_t rows = step ? 1 : T;
@@ -164,7 +164,7 @@ int main() {
   double warmup = 0;
   {
     ze::List batch(rt, 0, ze::List::regular);
-    // Outside a window, decode leaves scratch and wm alone. Restore the prompt's state before each batch.
+    // Outside a window, decode leaves wm alone. Restore the prompt's state before each batch.
     batch.copy(state.dev, scratch.dev, state.n * sizeof(float));
     batch.copy(ring.dev + plan->rows[0].pos % 3 * C, wm.dev, C * sizeof(float));
     batch.barrier();
