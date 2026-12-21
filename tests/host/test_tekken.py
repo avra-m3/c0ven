@@ -12,18 +12,22 @@ from frontend.model import load
 from frontend.template import Conversation, TekkenTemplate, TemplateFailed, TextParts
 from frontend.tokenizer import decode, from_json
 
+_NAMED_SPECIALS = {
+    0: "<unk>",
+    1: "<s>",
+    2: "</s>",
+    3: "[INST]",
+    4: "[/INST]",
+    17: "[SYSTEM_PROMPT]",
+    18: "[/SYSTEM_PROMPT]",
+    34: "[THINK]",
+    35: "[/THINK]",
+    36: "[MODEL_SETTINGS]",
+    37: "[/MODEL_SETTINGS]",
+}
 _SPECIALS = [
-    {"rank": 0, "token_str": "<unk>", "is_control": True},
-    {"rank": 1, "token_str": "<s>", "is_control": True},
-    {"rank": 2, "token_str": "</s>", "is_control": True},
-    {"rank": 3, "token_str": "[INST]", "is_control": True},
-    {"rank": 4, "token_str": "[/INST]", "is_control": True},
-    {"rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": True},
-    {"rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": True},
-    {"rank": 34, "token_str": "[THINK]", "is_control": True},
-    {"rank": 35, "token_str": "[/THINK]", "is_control": True},
-    {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": True},
-    {"rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": True},
+    {"rank": r, "token_str": _NAMED_SPECIALS.get(r, f"<SPECIAL_{r}>"), "is_control": True}
+    for r in range(38)
 ]
 
 
@@ -35,9 +39,9 @@ def _write_tekken(path: Path) -> Path:
     data = {
         "config": {
             "pattern": r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
-            "num_vocab_tokens": 1000 + len(vocab),
-            "default_vocab_size": 1000 + len(vocab),
-            "default_num_special_tokens": 1000,
+            "num_vocab_tokens": len(_SPECIALS) + len(vocab),
+            "default_vocab_size": len(_SPECIALS) + len(vocab),
+            "default_num_special_tokens": len(_SPECIALS),
             "version": "v15",
         },
         "vocab": vocab,
@@ -53,7 +57,7 @@ def test_tekken_template_handles_null_and_list_content(tmp_path: Path) -> None:
     conv = Conversation(
         messages=[
             {"role": "system", "content": [{"type": "text", "text": "Be brief."}]},
-            {"role": "user", "content": TextParts(({"type": "text", "text": "Hi"},))},
+            {"role": "user", "content": TextParts(("Hi", " there"))},
             {"role": "assistant", "content": None},
             {"role": "user", "content": "Next"},
             {"role": "assistant", "content": [{"type": "text", "text": "A"}, {"type": "text", "text": "B"}]},
@@ -89,3 +93,26 @@ def test_frontend_model_load_creates_tekken_template(tmp_path: Path) -> None:
     assert isinstance(model_from_dir.template, TekkenTemplate)
     assert model_from_dir.arch == "nemochonk"
     assert model_from_dir.stop_ids == frozenset({2})
+
+
+def test_tekken_template_matches_mistral_common_v15_reference(tmp_path: Path) -> None:
+    """Compare TekkenTemplate output against golden token IDs from mistral-common 1.13.1 (v15)."""
+    tk = from_json(_write_tekken(tmp_path / "tekken.json"))
+    tpl = TekkenTemplate(tk)
+    conv = Conversation(
+        messages=[
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello!"},
+            {"role": "user", "content": "Next"},
+        ],
+        reasoning_effort="high",
+    )
+    # Offset between _SPECIALS (38) and mistral-common's 100-special test fixture is 62 for byte tokens (>= 38).
+    expected_100 = [
+        1, 17, 166, 201, 132, 198, 214, 205, 201, 202, 146, 18, 36, 223, 134, 214, 201, 197, 215, 211, 210, 205,
+        210, 203, 195, 201, 202, 202, 211, 214, 216, 134, 158, 132, 134, 204, 205, 203, 204, 134, 225, 37, 3, 172,
+        205, 4, 172, 201, 208, 208, 211, 133, 2, 3, 178, 201, 220, 216, 4,
+    ]
+    expected = [t if t < 100 else t - (100 - len(_SPECIALS)) for t in expected_100]
+    assert tpl.ids(conv) == expected
