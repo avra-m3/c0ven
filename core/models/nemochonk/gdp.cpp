@@ -19,12 +19,23 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     project_bf16(list, lib, card, weight(name), n, k, rows, counts, ntok, x,
                  yb ? nullptr : y, stride, yb, y);
   };
-  mv("wq.weight", q, E, input, s.m, c, s.projected);
-  mv("wk.weight", q * updates, E, input, s.m + q, c, s.projected + q);
-  mv("wv.weight", v * updates, E, input, s.m + q * (1 + updates), c, s.projected + q * (1 + updates));
-  mv("wo_gate.weight", v, E, input, s.z, v);
-  mv("w_decay.weight", h, E, input, s.a, h);
-  mv("w_beta.weight", h * updates, E, input, s.b, h * updates);
+  if (rows <= 8 && !ntok) {
+    const uint32_t nq = q, nk = q * updates, nv = v * updates, nz = v, na = h, nb = h * updates;
+    const uint32_t wgs = (nq + 15u) / 16u + (nk + 15u) / 16u + (nv + 15u) / 16u +
+                         (nz + 15u) / 16u + (na + 15u) / 16u + (nb + 15u) / 16u;
+    list.launch(lib.get(card, "common_r8", "mv_xmx_bf16_ks_gdp6"),
+                {weight("wq.weight"), nq, weight("wk.weight"), nk, weight("wv.weight"), nv,
+                 weight("wo_gate.weight"), nz, weight("w_decay.weight"), na, weight("w_beta.weight"), nb,
+                 E, input, counts, 8u, s.projected, c, s.z, s.a, s.b},
+                wgs, 1, 1, 128);
+  } else {
+    mv("wq.weight", q, E, input, s.m, c, s.projected);
+    mv("wk.weight", q * updates, E, input, s.m + q, c, s.projected + q);
+    mv("wv.weight", v * updates, E, input, s.m + q * (1 + updates), c, s.projected + q * (1 + updates));
+    mv("wo_gate.weight", v, E, input, s.z, v);
+    mv("w_decay.weight", h, E, input, s.a, h);
+    mv("w_beta.weight", h * updates, E, input, s.b, h * updates);
+  }
   const bool use_wy = prompt && rows >= 32 && s.wy_u16 && s.wy_max_chunks;
   auto *norm = weight("o_norm.weight") + card * v * sizeof(uint16_t);
   const bool fused_decode = !prompt && !cache.window_history && !cache.window_state;

@@ -112,6 +112,66 @@ __kernel void hc_write_bf16(__global ushort *R, uint width, uint streams, __glob
   }
 }
 
+// Specialized 1-reader fused hc_write + hc_read_norm: lane-0 exp() broadcast, vals1[3] (no reader2 registers).
+REQD_SG __kernel void hc_write_read_norm_1(
+    __global ushort *R, uint width, uint streams,
+    __global const ushort *writer, __global const ushort *retention, float max_forget, __global const ushort *block,
+    __global const ushort *reader1, __global const ushort *gamma1, float eps, __global ushort *norm1) {
+  __local float red[64];
+  __local float cf[12];
+  const uint lid = get_local_id(0);
+  if (lid == 0u) {
+    for (uint s = 0; s < streams; s++) {
+      float g = hc_gain(bf16_to_f32(writer[s]), 1);
+      float kp = 1.0f;
+      if (retention) {
+        kp = hc_round(1.0f - max_forget * hc_gate(-bf16_to_f32(retention[s])));
+        g = hc_round(g);
+      }
+      cf[s] = g;
+      cf[4u + s] = kp;
+      cf[8u + s] = hc_round(hc_gate(bf16_to_f32(reader1[s])));
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const ulong base = (ulong)get_group_id(0) * width;
+  __global ushort *rowR = R + base * streams;
+  const uint n4 = width >> 2;
+  float4 vals1[4];
+  float ss1 = 0.0f;
+  uint k = 0;
+  for (uint i4 = lid; i4 < n4; i4 += get_local_size(0), ++k) {
+    ushort4 bv = vload4(i4, block + base);
+    float4 y = (float4)(bf16_to_f32(bv.s0), bf16_to_f32(bv.s1), bf16_to_f32(bv.s2), bf16_to_f32(bv.s3));
+    float4 sum1 = (float4)(0.0f);
+    for (uint s = 0; s < streams; s++) {
+      ushort4 rv = vload4(i4, rowR + (ulong)s * width);
+      float4 x = (float4)(bf16_to_f32(rv.s0), bf16_to_f32(rv.s1), bf16_to_f32(rv.s2), bf16_to_f32(rv.s3));
+      if (retention) {
+        const float kp = cf[4u + s];
+        x = (float4)(hc_round(x.s0 * kp), hc_round(x.s1 * kp), hc_round(x.s2 * kp), hc_round(x.s3 * kp));
+      }
+      float4 out = x + cf[s] * y;
+      ushort4 out_b = (ushort4)(f32_to_bf16(out.s0), f32_to_bf16(out.s1), f32_to_bf16(out.s2), f32_to_bf16(out.s3));
+      vstore4(out_b, i4, rowR + (ulong)s * width);
+      float4 out_f = (float4)(bf16_to_f32(out_b.s0), bf16_to_f32(out_b.s1), bf16_to_f32(out_b.s2), bf16_to_f32(out_b.s3));
+      sum1 += out_f * cf[8u + s];
+    }
+    ushort4 xb1 = (ushort4)(f32_to_bf16(sum1.s0), f32_to_bf16(sum1.s1), f32_to_bf16(sum1.s2), f32_to_bf16(sum1.s3));
+    float4 xr1 = (float4)(bf16_to_f32(xb1.s0), bf16_to_f32(xb1.s1), bf16_to_f32(xb1.s2), bf16_to_f32(xb1.s3));
+    vals1[k] = xr1;
+    ss1 += xr1.s0 * xr1.s0 + xr1.s1 * xr1.s1 + xr1.s2 * xr1.s2 + xr1.s3 * xr1.s3;
+  }
+  float rs1 = hc_rms(ss1, width, eps, red);
+  k = 0;
+  for (uint i4 = lid; i4 < n4; i4 += get_local_size(0), ++k) {
+    ushort4 gv = vload4(i4, gamma1);
+    float4 gf = (float4)(bf16_to_f32(gv.s0), bf16_to_f32(gv.s1), bf16_to_f32(gv.s2), bf16_to_f32(gv.s3));
+    float4 o = vals1[k] * rs1 * gf;
+    vstore4((ushort4)(f32_to_bf16(o.s0), f32_to_bf16(o.s1), f32_to_bf16(o.s2), f32_to_bf16(o.s3)), i4, norm1 + base);
+  }
+}
+
 // Bit-exact fused hc_write_bf16 + hc_read_norm_bf16 (+ optional second reader/norm for shortcut-MoE).
 // Eliminates re-reading the 3-stream residual R across consecutive layers.
 REQD_SG __kernel void hc_write_read_norm_bf16(
@@ -422,14 +482,12 @@ __kernel void mv_xmx_bf16_k1(__global const ushort *W, uint N, uint K, uint ldw,
 // Small-SLM (4 KB vs 32 KB) split-K Xe2 decode BF16 XMX matvec (rows <= 8).
 // ksplit <= 8 (K / ksplit a multiple of 16), groups ceil(N / 16), local 16 * ksplit.
 // 2x K-unrolled to keep two 2D block loads in flight per sub-group.
-REQD_XMX_SG __kernel void mv_xmx_bf16_ks(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
-                                         __global const uint *ntok_p, __global float *y, uint y_stride, uint mode,
-                                         float scale, uint ksplit, __global ushort *yb, uint yb_stride,
-                                         __global float *y2) {
-  __local float red[8][8][16];
+static inline void mv_xmx_bf16_ks_body(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
+                                       uint ntok, __global float *y, uint y_stride, uint mode, float scale,
+                                       uint ksplit, __global ushort *yb, uint yb_stride,
+                                       __global float *y2, __global ushort *yb2, uint n0,
+                                       __local float red[8][8][16]) {
   const uint lane = sg_lane(), kq = sg_id();
-  const uint n0 = get_group_id(0) * 16u;
-  const uint ntok = *ntok_p;
   const uint kc = K / ksplit, k0 = kq * kc, kend = k0 + kc;
   float8 acc = (float8)0.0f;
   uint k = k0;
@@ -459,8 +517,68 @@ REQD_XMX_SG __kernel void mv_xmx_bf16_ks(__global const ushort *W, uint N, uint 
       v = mv_dec_post(v, mode, scale);
       if (y) y[(ulong)m * y_stride + n] = v;
       if (y2) y2[(ulong)m * y_stride + n] = v;
-      if (yb) yb[(ulong)m * yb_stride + n] = f32_to_bf16(v);
+      if (yb || yb2) {
+        const ushort bf = f32_to_bf16(v);
+        if (yb) yb[(ulong)m * yb_stride + n] = bf;
+        if (yb2) yb2[(ulong)m * yb_stride + n] = bf;
+      }
     }
+  }
+}
+
+REQD_XMX_SG __kernel void mv_xmx_bf16_ks(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
+                                         __global const uint *ntok_p, __global float *y, uint y_stride, uint mode,
+                                         float scale, uint ksplit, __global ushort *yb, uint yb_stride,
+                                         __global float *y2, __global ushort *yb2) {
+  __local float red[8][8][16];
+  mv_xmx_bf16_ks_body(W, N, K, ldw, xb, *ntok_p, y, y_stride, mode, scale, ksplit, yb, yb_stride, y2, yb2,
+                      get_group_id(0) * 16u, red);
+}
+
+// Fused 6-projection GDP input matvec: wq, wk, wv (BF16 into projected), wo_gate (FP32 z), w_decay (FP32 a),
+// w_beta (FP32 b), all sharing xb [rows, K]. Eliminates 5 launches and tail stalls per GDP layer.
+REQD_XMX_SG __kernel void mv_xmx_bf16_ks_gdp6(
+    __global const ushort *wq, uint nq, __global const ushort *wk, uint nk, __global const ushort *wv, uint nv,
+    __global const ushort *wz, uint nz, __global const ushort *wa, uint na, __global const ushort *wb, uint nb,
+    uint K, __global const ushort *xb, __global const uint *ntok_p, uint ksplit,
+    __global ushort *proj, uint proj_stride, __global float *z_out, __global float *a_out, __global float *b_out) {
+  __local float red[8][8][16];
+  const uint gq = (nq + 15u) / 16u, gk = (nk + 15u) / 16u, gv = (nv + 15u) / 16u;
+  const uint gz = (nz + 15u) / 16u, ga = (na + 15u) / 16u;
+  uint gid = get_group_id(0);
+  const uint ntok = *ntok_p;
+  if (gid < gq) {
+    mv_xmx_bf16_ks_body(wq, nq, K, K, xb, ntok, 0, 0, 0u, 1.f, ksplit, proj, proj_stride, 0, 0, gid * 16u, red);
+  } else if ((gid -= gq) < gk) {
+    mv_xmx_bf16_ks_body(wk, nk, K, K, xb, ntok, 0, 0, 0u, 1.f, ksplit, proj + nq, proj_stride, 0, 0, gid * 16u, red);
+  } else if ((gid -= gk) < gv) {
+    mv_xmx_bf16_ks_body(wv, nv, K, K, xb, ntok, 0, 0, 0u, 1.f, ksplit, proj + nq + nk, proj_stride, 0, 0, gid * 16u, red);
+  } else if ((gid -= gv) < gz) {
+    mv_xmx_bf16_ks_body(wz, nz, K, K, xb, ntok, z_out, nz, 0u, 1.f, ksplit, 0, 0, 0, 0, gid * 16u, red);
+  } else if ((gid -= gz) < ga) {
+    mv_xmx_bf16_ks_body(wa, na, K, K, xb, ntok, a_out, na, 0u, 1.f, ksplit, 0, 0, 0, 0, gid * 16u, red);
+  } else {
+    gid -= ga;
+    mv_xmx_bf16_ks_body(wb, nb, K, K, xb, ntok, b_out, nb, 0u, 1.f, ksplit, 0, 0, 0, 0, gid * 16u, red);
+  }
+}
+
+// Fused 3-projection MQA QKV matvec: wq, wk, wv (all BF16), sharing xb [rows, K].
+REQD_XMX_SG __kernel void mv_xmx_bf16_ks_qkv(
+    __global const ushort *wq, uint nq, __global const ushort *wk, uint nk, __global const ushort *wv, uint nv,
+    uint K, __global const ushort *xb, __global const uint *ntok_p, uint ksplit,
+    __global ushort *q_out, __global ushort *k_out, __global ushort *v_out) {
+  __local float red[8][8][16];
+  const uint gq = (nq + 15u) / 16u, gk = (nk + 15u) / 16u;
+  uint gid = get_group_id(0);
+  const uint ntok = *ntok_p;
+  if (gid < gq) {
+    mv_xmx_bf16_ks_body(wq, nq, K, K, xb, ntok, 0, 0, 0u, 1.f, ksplit, q_out, nq, 0, 0, gid * 16u, red);
+  } else if ((gid -= gq) < gk) {
+    mv_xmx_bf16_ks_body(wk, nk, K, K, xb, ntok, 0, 0, 0u, 1.f, ksplit, k_out, nk, 0, 0, gid * 16u, red);
+  } else {
+    gid -= gk;
+    mv_xmx_bf16_ks_body(wv, nv, K, K, xb, ntok, 0, 0, 0u, 1.f, ksplit, v_out, nv, 0, 0, gid * 16u, red);
   }
 }
 #endif

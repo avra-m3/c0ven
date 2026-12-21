@@ -174,7 +174,7 @@ class Nano final : public Model, public NativeDraft {
       const auto *input = d.input(q, row, rows, normalized);
       q.launch(lib.get(c, "common_r8", "mv_xmx_bf16_ks"),
                {h.trunk().at("output.weight"), width, E, E, input,
-                count, d.logits, width, 0u, 1.f, 4u, none, width, none},
+                count, d.logits, width, 0u, 1.f, 4u, none, width, none, none},
                (width + 15u) / 16u, 1, 1, 64);
       q.launch(lib.get(c, "common_r8", "topk_rows"),
                {d.logits, width, width, k, c * width, count, d.indices, d.values, d.got}, rows, 1, 1, 1024);

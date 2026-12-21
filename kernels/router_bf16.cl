@@ -63,6 +63,37 @@ __kernel void route_sum_local(__global const float *products, __global const flo
   out[i] = v;
 }
 
+// Local weighted reduction of GPU-resident ranks (!on_host[job]) with direct P2P peer write (Y2).
+__kernel void route_sum_local_y2(__global const float *products, __global const uchar *on_host,
+                                 __global const float *weights, __global float *local_out,
+                                 __global float *peer_out) {
+  uint i = get_global_id(0), row = i / 768u, col = i % 768u;
+  float v = 0.0f;
+  for (uint k = 0; k < RT_USED; ++k) {
+    uint job = row * RT_USED + k;
+    if (!on_host[job]) v = fma(products[job * 768u + col], weights[job], v);
+  }
+  local_out[i] = v;
+  peer_out[i] = v;
+}
+
+// Combine ordered card0+card1 pre-weighted GPU sums with any CPU-computed misses into BF16 sum.
+__kernel void route_sum_pair(__global const float *sum0, __global const float *sum1,
+                             __global const float *misses, __global const uchar *on_host,
+                             __global const float *weights, __global ushort *sum) {
+  uint i = get_global_id(0), row = i / 768u, col = i % 768u;
+  float v = sum0[i] + sum1[i];
+  for (uint k = 0; k < RT_USED; ++k) {
+    uint job = row * RT_USED + k;
+    if (on_host[job]) {
+      atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+      float x = ((volatile __global const float *)misses)[job * 768u + col];
+      v = fma(x, weights[job], v);
+    }
+  }
+  sum[i] = f32_to_bf16(v);
+}
+
 __kernel void route_add(__global const ushort *shared_out, __global const ushort *up,
                         __global ushort *output) {
   uint i = get_global_id(0);

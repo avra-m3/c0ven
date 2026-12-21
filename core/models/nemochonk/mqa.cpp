@@ -121,8 +121,19 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   const auto prefix = layer_prefix(layer) + "attention.";
   const uint32_t *ntok = prompt ? &prompt->n : nullptr;
   auto kernel = [&](const char *name) { return lib.get(card, "attention_bf16", name); };
-  project(list, *this, prefix + "wq.weight", rows, counts, ntok, q, E, input, s.query, s.projection);
-  store(list, layer, rows, counts, prompt, step, input, cache, s);
+  if (rows <= 8 && !ntok) {
+    const auto &trunk = card ? weights.trunk1 : weights.trunk;
+    const uint32_t wgs = (q + 15u) / 16u + (D + 15u) / 16u + (D + 15u) / 16u;
+    list.launch(lib.get(card, "common_r8", "mv_xmx_bf16_ks_qkv"),
+                {trunk.at(prefix + "wq.weight"), q, trunk.at(prefix + "wk.weight"), D, trunk.at(prefix + "wv.weight"), D,
+                 E, input, counts, 8u, s.query, s.key, s.value},
+                wgs, 1, 1, 128);
+    list.launch(kernel("attn_store"),
+                {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step}, rows, 1, 1, D);
+  } else {
+    project(list, *this, prefix + "wq.weight", rows, counts, ntok, q, E, input, s.query, s.projection);
+    store(list, layer, rows, counts, prompt, step, input, cache, s);
+  }
   if (prompt) {
     list.launch(kernel("attn_transpose"), {s.query, s.qt}, h, rows, 1, D);
     record_prompt(list, rows, prompt, cache, selected, s);
