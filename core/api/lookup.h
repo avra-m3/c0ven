@@ -78,9 +78,8 @@ class RoundTimes {
   double misses_row() const { return misses_row_ < 0 ? 0 : misses_row_; }
   // A window of rows' time with the misses a row of the rounds lately; 0 while no width has been seen.
   double ms(uint32_t rows) const { return seen_ ? net(rows) + miss_ms_ * misses_row() * rows : 0; }
-  // The widths seen so far, and whether rows is one.
+  // The widths seen so far.
   uint32_t seen() const { return seen_; }
-  bool timed(uint32_t rows) const { return rows > 0 && rows < kWidths && w_[rows].rounds >= 2; }
 
  private:
   static constexpr uint32_t kWidths = STEP_MAX_ROWS + 1;  // 0 to STEP_MAX_ROWS

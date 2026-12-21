@@ -526,7 +526,7 @@ List::List(Runtime &rt, uint32_t card, Kind kind, bool copy_engine, bool in_orde
   }
 }
 
-List::List(Runtime &rt, Queue &queue, bool trace)
+List::List(Runtime &rt, Queue &queue)
     : rt_(rt),
       card_(queue.card()),
       ordinal_(queue.ordinal()),
@@ -534,7 +534,6 @@ List::List(Runtime &rt, Queue &queue, bool trace)
       in_order_(queue.in_order()),
       owns_queue_(false),
       queue_(queue.handle()) {
-  (void)trace;
   const Card &c = rt.cards().at(card_);
   ze_command_list_desc_t ld = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
   ld.commandQueueGroupOrdinal = ordinal_;
@@ -675,10 +674,6 @@ void List::wait(std::initializer_list<ze_event_handle_t> events) {
 void List::signal(ze_event_handle_t e) {
   ONE_USER;
   ZE_CHECK(zeCommandListAppendSignalEvent(list_, e));
-}
-void List::reset(ze_event_handle_t e) {
-  ONE_USER;
-  ZE_CHECK(zeCommandListAppendEventReset(list_, e));
 }
 void List::barrier() {
   ONE_USER;

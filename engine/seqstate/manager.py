@@ -196,9 +196,6 @@ class SeqState:
     def pending_changes(self) -> int:
         return len(self._changes)
 
-    def changes_pending_for(self, slot: int) -> bool:
-        return any(c.slot == slot for c in self._changes)
-
     def submitted(self) -> None:
         """The plan holding the pending changes was submitted: copies from checkpoints are queued in the core."""
         if self._changes:

@@ -214,7 +214,6 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
 
  public:
   struct Card;  // the model's state on one card (model_impl.h)
-  static uint32_t ncards_of(const Card &card);
 
  private:
   struct Mat {
