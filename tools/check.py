@@ -33,7 +33,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, BinaryIO, cast
+from typing import Any, BinaryIO, Protocol, TypeVar, cast
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -1016,6 +1016,17 @@ class Step:
     verdict: str
 
 
+_Result = TypeVar("_Result", str, Step, list[Run])
+
+
+class Pieces(Protocol):
+    """Return a saved result, run one operation, or suspend before starting the next one."""
+
+    replaying: bool
+
+    def perform(self, name: str, work: Callable[[], _Result]) -> _Result: ...
+
+
 def server_command(tree: Path, model: Path, port: int, config: str, engine_args: Sequence[str]) -> list[str]:
     """Fresh command for a checkout, first shard, HTTP port, CONFIGS key and wrapped engine flags.
     Unknown configurations raise KeyError.
@@ -1038,6 +1049,10 @@ def server_command(tree: Path, model: Path, port: int, config: str, engine_args:
 class Check:
     quick_limit: int | None = None
     mock_backend = False
+    pieces: Pieces | None = None
+
+    def _piece(self, name: str, work: Callable[[], _Result]) -> _Result:
+        return self.pieces.perform(name, work) if self.pieces else work()
 
     def _pages_out(self) -> int:
         return swapped_out()
@@ -1306,7 +1321,7 @@ class Check:
 
     def save_base(self, runs: Sequence[Run]) -> None:
         """Adds main's runs that passed to the store. Runs taken on a moved host replace the stored ones."""
-        if not self.store:
+        if not self.store or (self.pieces and self.pieces.replaying):
             return
         new = [r for r in runs if r.arm == "A" and not r.failures]
         self.base += [r for r in new if r not in self.base]
@@ -1400,7 +1415,8 @@ class Check:
         # Only a verification attempt owns a cache. Ordinary checks inherit the server's cache settings.
         if self._seed_files is None or self._seed is None:
             return None
-        cache = self.out / f"cache-{self._attempt}-{run.n:02d}-{run.arm}-{run.config}"
+        root = self.out.parent if self.pieces else self.out
+        cache = root / f"cache-{self._attempt}-{run.n:02d}-{run.arm}-{run.config}"
         cache.mkdir(mode=0o700)
         for relative in self._seed_files:
             source = self._seed / relative
@@ -1627,7 +1643,8 @@ class Check:
             f"  swapped out {run.swapped_pages} pages, MemAvailable low {run.mem_low_gib:.1f} GiB"
             + (f"; FAIL {'; '.join(run.failures)}" if run.failures else "")
         )
-        self.summary()
+        if not self.pieces:
+            self.summary()
         time.sleep(self.args.pause)
         return run
 
@@ -1671,9 +1688,9 @@ class Check:
         raise ValueError(f"unknown GPU suite: {name}")
 
     def step2(self) -> Step:
-        gpu = self.gpu_suite("gpu")
+        gpu = self._piece("gpu", lambda: self.gpu_suite("gpu"))
         if self.qwen4:
-            matvec = self.gpu_suite("matvec")
+            matvec = self._piece("matvec", lambda: self.gpu_suite("matvec"))
             return Step(
                 "2. GPU tests", "Qwen4 and shared GPU tests; matvec with Qwen4 rows", f"{gpu}; matvec: {matvec}"
             )
@@ -1693,22 +1710,31 @@ class Check:
     def slow(self, runs: Sequence[Run]) -> list[str]:
         return slower([r for r in runs if r.arm == "A"], [r for r in runs if r.arm == "B"], QUICK)
 
-    def step3(self) -> tuple[Step, list[Run]]:
+    def _first_quick(self) -> list[Run]:
         # The host is read here, after the GPU tests and with no server up, so the check's own work does not count.
         self.host = self.fingerprint()
         self.base = self.load_base()
-        screen = ""
         if stored := [r for r in self.base if set(QUICK) <= set(r.scenarios)]:
-            b = [self.b_against(self.served("B", "deployed", QUICK), stored) for _ in range(2)]
-            slow = past_stored(stored, b)
+            return [self.b_against(self.served("B", "deployed", QUICK), stored) for _ in range(2)]
+        return self.round("deployed", QUICK)
+
+    def _quick_round(self, number: int) -> list[Run]:
+        return self._piece(f"quick-{number}", lambda: self.round("deployed", QUICK))
+
+    def step3(self) -> tuple[Step, list[Run]]:
+        screen = ""
+        runs = self._piece("quick", self._first_quick)
+        if runs[0].arm == "B":
+            stored = [r for r in self.base if set(QUICK) <= set(r.scenarios)]
+            slow = past_stored(stored, runs)
             if not slow:
                 ran = f"B B, deployed: short, four, mixed, against main's {len(stored)} stored runs"
                 return Step("3. Quick round", ran, "pass"), []
             say(f"slower than main's stored runs in {', '.join(slow)}: fresh ABBA rounds decide")
             screen = f"B B against main's stored runs, slower in {', '.join(slow)}; then "
-        runs = self.round("deployed", QUICK)
+            runs = self._quick_round(1)
         if self.slow(runs):  # after one round, chance alone gives this 1 time in 6
-            runs += self.round("deployed", QUICK)
+            runs += self._quick_round(2)
         self.save_base(runs)
         if (slow := self.slow(runs)) and len(runs) >= 8:
             raise Stop(f"slower than main after 2 rounds in {', '.join(slow)}")
@@ -1720,32 +1746,33 @@ class Check:
         if claim == "decode":
             runs = list(quick)
             while len(runs) < 8:
-                runs += self.round("deployed", QUICK)
+                runs += self._quick_round(len(runs) // 4 + 1)
             signs = {s: apart(self.times(runs, "A", s), self.times(runs, "B", s)) for s in QUICK}
             if not all(signs.values()):
-                runs += self.round("deployed", QUICK)
+                runs += self._quick_round(3)
                 signs = {s: apart(self.times(runs, "A", s), self.times(runs, "B", s)) for s in QUICK}
             rounds = len(runs) // 4
             ran = f"decode, {rounds} rounds deployed: short, four, mixed"
             yield self.claim_step(ran, signs, runs, QUICK)
         elif claim == "prompt":
-            runs = self.round("one-slot", ["long"])
+            runs = self._piece("prompt", lambda: self.round("one-slot", ["long"]))
             self.save_base(runs)
             signs = {"long": far_apart(self.times(runs, "A", "long", True), self.times(runs, "B", "long", True))}
             yield self.claim_step("prompt, one round one slot: long (first token)", signs, runs, ["long"])
         elif claim == "near-full":
-            runs = self.round("deployed", ["long-two"])
+            runs = self._piece("near-full", lambda: self.round("deployed", ["long-two"]))
             signs = {"long-two": far_apart(self.times(runs, "A", "long-two"), self.times(runs, "B", "long-two"))}
             yield self.claim_step("near full, one round deployed: long-two", signs, runs, ["long-two"])
         if self.args.rounding:
-            yield self.kl_ab()
+            yield self._piece("kl", self.kl_ab)
             if claim == "prompt":
-                yield self.kl_ab(prompt=512)
+                yield self._piece("kl-prompt-512", lambda: self.kl_ab(prompt=512))
 
     def claim_step(self, ran: str, signs: dict[str, int], runs: Sequence[Run], scenarios: Sequence[str]) -> Step:
         words = {1: "faster", 0: "level", -1: "slower"}
         verdict = ", ".join(f"{s} {words[signs[s]]}" for s in scenarios)
-        self.write({"step": "claim", "claim": self.args.claim, "signs": signs, "runs": [r.n for r in runs]})
+        if not self.pieces or not self.pieces.replaying:
+            self.write({"step": "claim", "claim": self.args.claim, "signs": signs, "runs": [r.n for r in runs]})
         if not gain(signs):
             raise Stop(f"no gain: {verdict}")
         return Step("4. Claim", ran, verdict)
@@ -1757,10 +1784,11 @@ class Check:
         env = self._gpu_env() | {model_var: str(self.args.model)}
         test = "qwen4_kl_test" if self.qwen4 else "kl_test"
         base = self.b / "reference/qwen4-kl-base-bf16.bin" if self.qwen4 else self.ref_dir / "kl-base-bf16.bin"
-        dumps = {arm: self.out / f"{prefix}-{arm}.bin" for arm in "AB"}
+        root = self.out.parent if self.pieces else self.out
+        dumps = {arm: root / f"{prefix}-{arm}.bin" for arm in "AB"}
         for arm, dump in dumps.items():
             say(f"{test} dump, {mode}, {arm}")
-            log = dump.with_suffix(".log")
+            log = self.out / f"{prefix}-{arm}.log"
             with log.open("wb") as f:
                 cmd = [
                     str(self.tree(arm) / f"build/core/tests/{test}"),
@@ -1795,15 +1823,22 @@ class Check:
             raise Stop(f"{test} --ab {mode}: {last} ({log})")
         return Step("4. Rounding", f"`{test} --ab` against main's dump, {mode}", last)
 
-    def step5(self, ran: set[str]) -> Step:
-        results: list[str] = []
-        not_run: list[str] = []
+    def _edges(self) -> str:
         if self.qwen4:
             say("edges: qwen4_api_test, qwen4_encoder_test")
-            results.append(f"tests {self.ctest('edges', ['-R', QWEN4_EDGE_TESTS])}")
-        else:
-            say("edges: api_test, vision_test, encoder_test")
-            results.append(f"tests {self.ctest('edges', ['-R', EDGE_TESTS])}")
+            return self.ctest("edges", ["-R", QWEN4_EDGE_TESTS])
+        say("edges: api_test, vision_test, encoder_test")
+        return self.ctest("edges", ["-R", EDGE_TESTS])
+
+    def _edge(self, scenario: str, config: str) -> str:
+        run = self.served("B", config, [scenario])
+        if run.failures:
+            raise Stop(f"{scenario}: {'; '.join(run.failures)}")
+        return self.long_against_main(run) if scenario == "long" else f"{scenario} pass"
+
+    def step5(self, ran: set[str]) -> Step:
+        results = ["tests " + self._piece("edges", self._edges)]
+        not_run: list[str] = []
         # One-card last: its load is the one most likely to take the host's memory.
         for scenario, config in (
             ("same-tokens", "same-tokens"),
@@ -1818,10 +1853,7 @@ class Check:
                 not_run.append(f"{scenario} ({why})")
                 say(f"edges: {scenario} not run: {why}")
                 continue
-            run = self.served("B", config, [scenario])
-            if run.failures:
-                raise Stop(f"{scenario}: {'; '.join(run.failures)}")
-            results.append(self.long_against_main(run) if scenario == "long" else f"{scenario} pass")
+            results.append(self._piece(scenario, lambda s=scenario, c=config: self._edge(s, c)))
         verdict = "pass" + (f"; not run: {', '.join(not_run)}" if not_run else "")
         return Step("5. Edges", ", ".join(results), verdict)
 
@@ -1840,6 +1872,20 @@ class Check:
             raise Stop(f"long: first token {late:.1f} s against main's {a.first_token('long'):.1f} s")
         return f"long pass, first token {late:.1f} s against main's {a.first_token('long'):.1f} s"
 
+    def sequence(self) -> None:
+        """Run the preflighted steps in order. A Stop or a suspended piece ends the sequence immediately."""
+        self.steps.append(self.step2())
+        if not self.args.no_served:
+            step, quick = self.step3()
+            self.steps.append(step)
+            ran: set[str] = set()
+            if self.args.claim or self.args.rounding:
+                self.steps.extend(self.step4(quick))
+                ran = {"prompt": {"long"}, "near-full": {"long-two"}}.get(self.args.claim or "", set())
+            self.steps.append(self.step5(ran))
+        not_run = any("not run" in s.verdict for s in self.steps)
+        self.verdict = "pass, with edges not run" if not_run else "pass"
+
     def main(self) -> int:
         say(f"check of {head(self.b)} against {head(self.a)}")
         try:
@@ -1850,18 +1896,7 @@ class Check:
             if self.args.preflight_only:
                 say("preflight passed")
                 return 0
-            self.steps.append(self.step2())
-            quick: list[Run] = []
-            if not self.args.no_served:
-                step, quick = self.step3()
-                self.steps.append(step)
-                ran: set[str] = set()
-                if self.args.claim or self.args.rounding:
-                    self.steps.extend(self.step4(quick))
-                    ran = {"prompt": {"long"}, "near-full": {"long-two"}}.get(self.args.claim or "", set())
-                self.steps.append(self.step5(ran))
-            not_run = any("not run" in s.verdict for s in self.steps)
-            self.verdict = "pass, with edges not run" if not_run else "pass"
+            self.sequence()
         except (Blocked, PortBusy) as e:
             self.verdict = f"blocked: {e}"
         except Stop as e:
