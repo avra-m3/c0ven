@@ -47,6 +47,7 @@ _SOURCES = {
     "tools.verify_final": "tools/verify_final.py",
     "tools.verify_hardware": "tools/verify_hardware.py",
     "tools.verify_history": "tools/verify_history.py",
+    "tools.verify_pieces": "tools/verify_pieces.py",
     "tools.verify_probe": "tools/verify_probe.py",
     "tools.verify_metrics": "tools/verify_metrics.py",
     "tools.verify_report": "tools/verify_report.py",
@@ -109,13 +110,26 @@ from tools import (
     verify_final,
     verify_hardware,
     verify_history,
+    verify_pieces,
     verify_probe,
     verify_report,
     verify_resume,
 )
 from tools.check_devices import Device, device_evidence
 from tools.verify_budget import Budget, Case, Setup
-from tools.verify_files import create, digest, encode, files, files_digest, parse, publish, raw, require
+from tools.verify_files import (
+    create,
+    digest,
+    draft_cache,
+    encode,
+    files,
+    files_digest,
+    parse,
+    publish,
+    raw,
+    require,
+    verified_experts,
+)
 from tools.verify_resume import Attempt, Boundary, Comparison, Progress, Served, Stream
 
 _SEED = "private copy of the initial scheduler state per leg"
@@ -776,10 +790,14 @@ class Reservation:
 
 
 def _admitted(root: Path, offline: Plan, run_id: str, held: Reservation) -> tuple[Comparison, Boundary]:
+    require(held.gpu_passed is True, "required GPU tests did not pass")
+    return _freeze_live(root, offline, run_id, held)
+
+
+def _freeze_live(root: Path, offline: Plan, run_id: str, held: Reservation) -> tuple[Comparison, Boundary]:
     eligible = held.eligibility
     if eligible is None:
         raise ValueError("missing guarded admission")
-    require(held.gpu_passed is True, "required GPU tests did not pass")
     runner = held.runner
     require(runner.mask == eligible.target.mask == os.environ.get("ZE_AFFINITY_MASK"), "different effective mask")
     require(runner.args.test_profile == offline.inputs["profile"] and runner.args.pause == 10, "different quick setup")
@@ -1103,11 +1121,16 @@ def _recover_reservation(directory: Path, tracker: HostGuard) -> Boundary:
         raise ValueError("reservation swap counter reset")
     now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     detection = directory / "detected.json"
+    stop_pages = tracker.started_pages
     if detection.exists(follow_symlinks=False):
-        detected = parse(raw(detection)).get("boot_ns")
+        observed = parse(raw(detection))
+        detected = observed.get("boot_ns")
         if type(detected) is not int or not 0 <= detected <= now:
             raise ValueError("invalid reservation stop time")
         now = detected
+        if "piece" in start:
+            stop_pages = observed.get("pswpout", stop_pages)
+            require(type(stop_pages) is int and pages <= stop_pages <= tracker.started_pages, "invalid stop counter")
     elapsed = 0.0
     total = 0
     checkpoints = [start, *(parse(raw(path)) for path in directory.glob("sample-*.json"))]
@@ -1122,7 +1145,7 @@ def _recover_reservation(directory: Path, tracker: HostGuard) -> Boundary:
         boundary.check_totals(tracker.swap_limit, None)
         elapsed = max(elapsed, boundary.elapsed + (now - then) / 1e9)
         total = max(total, boundary.pages)
-    charged = start["boundary"]["pages"] + tracker.started_pages - pages
+    charged = start["boundary"]["pages"] + stop_pages - pages
     require(charged >= total, "reservation swap counter reset")
     return Boundary(False, elapsed, charged)
 
@@ -1139,11 +1162,13 @@ def _standalone_guard(
     resume_cap: float | None,
     history: verify_budget.History | None,
     build_ns: int,
+    piece: check.Rec | None = None,
+    started: tuple[int, HostGuard] | None = None,
 ) -> Generator[tuple[HostGuard, Callable[[], Boundary], Path]]:
     # Include the cost of cleanup and interruptions outside the leg boundaries.
     # Matching timing history verifies both builds during load, before opening the accounting log.
-    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - build_ns
-    tracker = HostGuard.start(floor_gib, swap_limit)
+    boot_ns, tracker = started or (time.clock_gettime_ns(time.CLOCK_BOOTTIME), HostGuard.start(floor_gib, swap_limit))
+    boot_ns -= build_ns
     tracker.started_ns -= build_ns
     rows = verify_budget.decisions(root)
     if resume_cap is not None:
@@ -1157,6 +1182,7 @@ def _standalone_guard(
     if count:
         previous = root / f"reservation-{count}"
         require(previous.is_dir() and not previous.is_symlink(), "invalid reservation directory")
+        require(("piece" in parse(raw(previous / "start.json"))) == (piece is not None), "different execution mode")
         end = previous / "end.json"
         if end.exists(follow_symlinks=False):
             prior = Boundary(**parse(raw(end)))
@@ -1165,6 +1191,11 @@ def _standalone_guard(
             prior = _recover_reservation(previous, tracker)
             publish(end, encode(asdict(prior)))
         prior.check_totals(swap_limit, resume_cap)
+        if piece and not (previous / "piece.seal").exists(follow_symlinks=False):
+            require(bool(reconcile_reason), "unresolved piece")
+            if not (previous / "piece.json").exists(follow_symlinks=False):
+                verify_pieces.record(previous, "", "interrupted", str(reconcile_reason))
+            verify_pieces.seal(previous)
         tracker.prior = prior
         if cap is not None and prior.elapsed >= cap:
             require(resume_cap is None, "the larger cap does not cover the time already used")
@@ -1181,6 +1212,8 @@ def _standalone_guard(
         pswpout=tracker.started_pages,
         boundary=asdict(tracker.prior),
     )
+    if piece is not None:
+        start["piece"] = piece
     create(directory, "start.json", encode(start))
     samples = 0
 
@@ -1194,7 +1227,7 @@ def _standalone_guard(
 
     # Inheriting the lock prevents a fast resume from racing the observer's final timestamp.
     with Popen(
-        [sys.executable, "-I", "-S", _ROOT / "tools/verify_files.py", directory],
+        [sys.executable, "-I", "-S", _ROOT / "tools/verify_files.py", directory, *(["piece"] if piece else [])],
         stdin=PIPE,
         pass_fds=(lock_fd,),
         start_new_session=True,
@@ -1202,8 +1235,15 @@ def _standalone_guard(
         try:
             tracker.guard()
             yield tracker, sample, directory
+        except BaseException as exc:
+            if piece and not (directory / "piece.json").exists(follow_symlinks=False):
+                status = "interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "failed"
+                verify_pieces.record(directory, "", status, f"{type(exc).__name__}: {exc}")
+            raise
         finally:
             publish(directory / "end.json", encode(asdict(tracker.boundary())))
+            if piece and (directory / "piece.json").exists(follow_symlinks=False):
+                verify_pieces.seal(directory)
 
 
 def _build_files(tree: Path) -> tuple[Path, ...]:
@@ -1304,16 +1344,20 @@ def _locked(path: Path) -> Generator[int]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def _final_suite(runner: check.Check, step: str) -> None:
+    if step == "edges":
+        runner.ctest(step, ["-R", check.QWEN4_EDGE_TESTS if runner.qwen4 else check.EDGE_TESTS])
+    else:
+        runner.kl_ab(prompt=512 if step == "kl-prompt-512" else 0)
+
+
 def run_final_tests(out: Path, runner: check.Check, plan: Plan) -> None:
     """Run the paired numerical and CTest edges required by the plan with logs in `out`. Failure raises ValueError."""
     runner = copy.copy(runner)
     runner.out = out
     try:
         for step in _final_steps(plan.inputs):
-            if step == "edges":
-                runner.ctest(step, ["-R", check.QWEN4_EDGE_TESTS if runner.qwen4 else check.EDGE_TESTS])
-            else:
-                runner.kl_ab(prompt=512 if step == "kl-prompt-512" else 0)
+            _final_suite(runner, step)
     except (check.Stop, OSError) as exc:
         raise ValueError(f"required final tests failed: {exc}") from exc
 
@@ -1418,14 +1462,17 @@ class Prepared:
         require(_runner(Path(inputs["runner_root"])) == inputs["runner"], "runner commit changed")
         selection = select(inputs["devices"], inputs["mask"], inputs["description"])
         contracts = tuple(verify_history.served(s) for s in saved.get("contracts", [saved["served"]]))
-        cases = tuple(
-            Case(**(case | {"setup": Setup(**case["setup"])}))
-            for block in saved["budget"]["blocks"]
-            for case in block["cases"]
-        )
+        budget = saved["budget"]
+        for block in budget["blocks"]:
+            block["cases"] = tuple(Case(**(case | {"setup": Setup(**case["setup"])})) for case in block["cases"])
+            block["legs"] = tuple(verify_budget.Leg(**leg) if leg else None for leg in block["legs"])
+            block["builds"] = tuple(tuple(pair) for pair in block["builds"])
+        budget["blocks"] = tuple(verify_budget.Block(**block) for block in budget["blocks"])
+        if budget["final"]:
+            budget["final"] = verify_budget.Final(**budget["final"])
         history = row["history"]
         calibration = verify_history.Calibration.restore(Path(inputs["history"]), history) if history else None
-        plan = _priced(inputs, selection, cases, contracts, calibration)
+        plan = Plan(encode(inputs), selection, contracts[0], Budget(**budget), contracts, calibration)
         self.checked(plan)
         return plan
 
@@ -1444,6 +1491,7 @@ def prepare(offline: Plan, directory: Path, floor_gib: float) -> Prepared:
     """Preflight a freshly loaded plan from B without device access. Use a private output directory.
     Return reusable input identities, not admission. Invalid inputs raise check.Stop, ValueError or OSError.
     """
+    started = time.monotonic_ns()
     inputs = offline.inputs
     b = Path(inputs["b"])
     require(Path.cwd().resolve() == b, "run from the candidate checkout")
@@ -1465,6 +1513,12 @@ def prepare(offline: Plan, directory: Path, floor_gib: float) -> Prepared:
     if offline.calibration:
         require(_matches(offline.calibration.comparison, artifacts), "build or cache differs from timing history")
     extra = sorted(runner.input_digests.entries)
+    source, manifest = artifacts["cache"]
+    experts = {
+        str(Path(source) / key): (_identity(Path(source) / key)[1:], sha)
+        for key, sha in manifest.items()
+        if draft_cache(key)
+    }
     identity = _fingerprint(inputs, extra, name)
     for path, entry in runner.input_digests.entries.items():
         require(
@@ -1477,8 +1531,10 @@ def prepare(offline: Plan, directory: Path, floor_gib: float) -> Prepared:
             identity=identity,
             extra=extra,
             preflight=state,
+            experts=experts,
             model=model,
             history=offline.calibration.snapshot() if offline.calibration else None,
+            preparation_ns=time.monotonic_ns() - started + (artifacts["build_ns"] if offline.verified_artifacts else 0),
             **artifacts,
         )
     )
@@ -1530,6 +1586,7 @@ def _standalone_reservation(
     directory: Path,
     *,
     reconcile_reason: str | None,
+    run_gpu: bool = True,
 ) -> Generator[Reservation]:
     floor_gib, swap_limit = tracker.floor_gib, tracker.swap_limit
     eligible = offline.admit_reserved(tracker.guard, prepared=prepared)
@@ -1552,12 +1609,13 @@ def _standalone_reservation(
         # CTest refuses to reuse a result file, so each reservation keeps its own GPU test logs.
         runner = check.Check(_check_args(offline, directory, target, floor_gib))
         runner.use_preflight(saved["preflight"])
-        try:
-            runner.step2()
-        except check.Stop as exc:
-            publish(directory / "gpu-tests.json", encode(dict(status="failed", reason=str(exc))))
-            raise ValueError(f"required GPU tests failed: {exc}") from exc
-        publish(directory / "gpu-tests.json", encode(dict(status="passed", reason="")))
+        if run_gpu:
+            try:
+                runner.step2()
+            except check.Stop as exc:
+                publish(directory / "gpu-tests.json", encode(dict(status="failed", reason=str(exc))))
+                raise ValueError(f"required GPU tests failed: {exc}") from exc
+            publish(directory / "gpu-tests.json", encode(dict(status="passed", reason="")))
         runner.build_seconds = saved["seconds"]
         data = offline.make_policy(eligible, transport=transport, build=build)
         reconcile: Callable[[Attempt], tuple[Literal["interrupted", "candidate", "guard"], str]] | None = None
@@ -1579,7 +1637,7 @@ def _standalone_reservation(
             build=build,
             policy=_BytesPolicy(data, offline.objective),
             runner=runner,
-            gpu_passed=True,
+            gpu_passed=run_gpu,
             floor_gib=floor_gib,
             swap_limit=swap_limit,
             boundary=sample,
@@ -1592,6 +1650,185 @@ def _standalone_reservation(
             os.environ.pop("ZE_AFFINITY_MASK", None)
         else:
             os.environ["ZE_AFFINITY_MASK"] = previous_mask
+
+
+def _pieces(plan: Plan) -> tuple[str, ...]:
+    gpu = ("gpu", "matvec") if plan.inputs["profile"] == "qwen4" else ("gpu",)
+    blocks = tuple(f"block:{index}" for index in range(1, len(plan.budget.blocks) + 1))
+    return (*gpu, *blocks, *_final_steps(plan.inputs))
+
+
+def _next_piece(root: Path, offline: Plan, journal: verify_pieces.Journal) -> str | None:
+    done = set(journal.done)
+    if (root / "plan.json").exists(follow_symlinks=False):
+        plan = verify_history.comparison(root)
+        state = verify_resume.progress(root, plan)
+        for index, group in enumerate(verify_budget.groups(plan.cases), 1):
+            name = f"block:{index}"
+            if group in state.completed:
+                done.add(name)
+            elif group[0].mandatory or name not in journal.skipped:
+                require(name not in done, "missing block evidence")
+        attempts = verify_final.read(root, plan.plan_id)
+        if attempts:
+            require(attempts[-1].status != "failed", "failed final tests")
+            if attempts[-1].status == "passed":
+                require(plan.final[-1] in journal.done, "missing final piece evidence")
+        if plan.final[-1] in journal.done:
+            require(bool(attempts) and attempts[-1].status == "passed", "missing final outcome")
+    names = _pieces(offline)
+    require(done == set(names[: len(done)]), "out-of-order piece evidence")
+    return names[len(done)] if len(done) < len(names) else None
+
+
+def next_piece(root: Path, prepared: Prepared, *, reconcile_reason: str | None = None) -> str | None:
+    """Outside a hold, return the next required worker name or None after completion. Use an absolute run directory.
+    Supply a reason only after confirming an interrupted worker. Replay may finish publishing an intact receipt.
+    Failed evidence or drift raises ValueError; I/O errors propagate.
+    """
+    require(root.is_absolute(), "expected an absolute run directory")
+    with _locked(root / ".lock"):
+        offline = prepared.restore(root / "offline.json")
+        journal = verify_pieces.read(root, prepared.sha256, reconcile=reconcile_reason)
+        with verified_experts(prepared.checked(offline)["experts"]):
+            return _next_piece(root, offline, journal)
+
+
+def _piece_suite(root: Path, plan: Comparison, held: Reservation, name: str, start: Boundary) -> None:
+    runner = held.runner
+    directory = runner.out
+    runner.out = directory / "suite"
+    runner.out.mkdir(mode=0o700)
+    attempt = None
+    if name in plan.final:
+        previous = verify_final.read(root, plan.plan_id)
+        if previous and previous[-1].status == "interrupted":
+            attempt = root / f"final-{previous[-1].number}"
+        else:
+            attempt = verify_final.begin(root, plan.plan_id, start.elapsed)
+    try:
+        if attempt is not None:
+            _final_suite(runner, name)
+        else:
+            runner.gpu_suite(name)
+    except (check.Stop, OSError, ValueError) as exc:
+        if attempt is not None:
+            verify_final.finish(attempt, plan.plan_id, "failed", str(exc), None)
+        else:
+            publish(directory / "gpu-tests.json", encode(dict(status="failed", reason=str(exc))))
+        raise ValueError(f"required suite {name} failed: {exc}") from exc
+    end = held.boundary()
+    end.check(plan)
+    if attempt is not None and name == plan.final[-1]:
+        verify_final.finish(attempt, plan.plan_id, "passed", "", end.elapsed)
+    elif attempt is None and (not runner.qwen4 or name == "matvec"):
+        publish(directory / "gpu-tests.json", encode(dict(status="passed", reason="")))
+
+
+def _one_piece(root: Path, plan: Comparison, held: Reservation, name: str, reason: str | None) -> str:
+    state = verify_resume.progress(root, plan)
+    current = held.boundary()
+    require(current.elapsed >= state.last.elapsed and current.pages >= state.last.pages, "guard totals reset")
+    if state.pending:
+        require(bool(reason and reason.strip()), "unresolved attempt")
+        verify_resume.finish(root, plan, state.pending, current, "interrupted", reason=str(reason))
+        state = verify_resume.progress(root, plan)
+    try:
+        current.check(plan)
+        if name.startswith("block:"):
+            block = int(name.split(":")[1])
+            verify_resume.run_block(root, plan, block, held.runner, held.boundary, history=held.history)
+        else:
+            if name == plan.final[0]:
+                budget = verify_budget.plan(
+                    plan.cases,
+                    plan.profile,
+                    held.history,
+                    target=plan.target,
+                    cap=plan.time_limit,
+                    elapsed=current.elapsed,
+                    built=frozenset(("A", "B")),
+                    completed=state.completed,
+                    final=True,
+                )
+                if budget.final and budget.final.deferred:
+                    _defer(root, plan, state, current, budget)
+                    return "deferred"
+            _piece_suite(root, plan, held, name, current)
+    except verify_resume.Deferred as stop:
+        deferred = _defer(root, plan, state, stop.current, stop.budget)
+        return (
+            "deferred"
+            if any(case.mandatory for case in deferred.deferred) or deferred.final == "deferred"
+            else "skipped"
+        )
+    except verify_resume.CapReached:
+        _defer_rest(root, plan, verify_resume.progress(root, plan), held.boundary(), held.history)
+        return "deferred"
+    return "passed"
+
+
+def run_piece(
+    root: Path,
+    prepared: Prepared,
+    name: str,
+    *,
+    run_id: str | None = None,
+    floor_gib: float = 22.0,
+    swap_limit: int = 1 << 18,
+    reconcile_reason: str | None = None,
+    resume_cap: float | None = None,
+) -> str:
+    """Under one external reservation run exactly the next named suite or whole one-based block from B.
+    Pass an absolute run directory, independently pinned preparation, stable run ID (default offline digest),
+    RAM floor in GiB and cumulative swap page limit. Confirm a kill with reconcile_reason. Only a deferred
+    run may raise its total cap in seconds. Return passed, skipped (optional) or deferred. Stop on any exception.
+    Evidence, admission and guard errors raise ValueError; I/O and arm failures propagate.
+    """
+    require(root.is_absolute(), "expected an absolute run directory")
+    with _locked(root / ".lock") as lock_fd:
+        started = time.clock_gettime_ns(time.CLOCK_BOOTTIME), HostGuard.start(floor_gib, swap_limit)
+        offline = prepared.restore(root / "offline.json")
+        require(Path.cwd().resolve() == Path(offline.inputs["b"]), "run from the candidate checkout")
+        journal = verify_pieces.read(root, prepared.sha256, reconcile=reconcile_reason)
+        saved = prepared.checked(offline)
+        with verified_experts(saved["experts"]):
+            require(name == _next_piece(root, offline, journal), "not the next verification piece")
+        metadata = dict(index=journal.count + 1, name=name, preparation=prepared.sha256)
+        preparation_ns = 0 if journal.count else saved["preparation_ns"]
+        try:
+            with (
+                verified_experts(saved["experts"]),
+                _standalone_guard(
+                    root,
+                    floor_gib,
+                    swap_limit,
+                    offline.inputs["cap"],
+                    reconcile_reason,
+                    lock_fd=lock_fd,
+                    resume_cap=resume_cap,
+                    history=offline.calibration.history if offline.calibration else None,
+                    build_ns=preparation_ns,
+                    piece=metadata,
+                    started=started,
+                ) as (tracker, sample, directory),
+                _standalone_reservation(
+                    offline, prepared, tracker, sample, directory, reconcile_reason=reconcile_reason, run_gpu=False
+                ) as held,
+            ):
+                plan, _ = _freeze_live(root, offline, run_id or offline.plan_id, held)
+                status = _one_piece(root, plan, held, name, reconcile_reason)
+                prepared.checked(offline)
+                verify_pieces.record(directory, plan.plan_id, status)
+        except _Exhausted:
+            return "deferred"
+        end = Boundary(**parse(raw(directory / "end.json")))
+        end.check_host(plan)
+        if status != "deferred" and plan.time_limit is not None and end.elapsed > plan.time_limit:
+            state = _defer_rest(root, plan, verify_resume.progress(root, plan), end, held.history)
+            if state.final != "passed":
+                return "deferred"
+        return status
 
 
 def _run_root(path: Path) -> tuple[Path, Path]:
@@ -1669,7 +1906,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--cap", type=float, help="hard limit in seconds, including checks of both builds")
     p.add_argument("--out", type=Path, required=True, help="new private run directory")
-    for name in ("run", "resume"):
+    for name in ("run", "resume", "piece"):
         q = sub.add_parser(
             name, help="run or resume a planned comparison" + ("" if name == "run" else " in a directory")
         )
@@ -1678,6 +1915,10 @@ def main(argv: list[str] | None = None) -> None:
         else:
             q.add_argument("run_dir", type=Path, help="run directory")
             q.add_argument("--cap", type=float, help="raise the total time limit in seconds after a deferral")
+        if name == "piece":
+            q.add_argument("piece", help="gpu, matvec, block:N, kl, kl-prompt-512 or edges")
+            q.add_argument("--prepared", type=Path, required=True, help="private preparation bytes")
+            q.add_argument("--prepared-id", required=True, help="independently retained preparation SHA-256")
         q.add_argument("--plan-id", help="retained SHA-256 of offline.json")
         q.add_argument("--run-id", help="stable run identity (default: the offline plan digest)")
         q.add_argument("--mem-floor", type=float, default=22.0, help="GiB MemAvailable floor (default 22)")
@@ -1687,6 +1928,27 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("run_dir", type=Path, help="run directory")
     args = sys.argv[1:] if argv is None else argv
     options = parser.parse_args(args)
+    if options.command == "piece":
+        try:
+            prepared = Prepared(raw(options.prepared), options.prepared_id)
+            if options.plan_id is not None:
+                require(digest(raw(options.run_dir / "offline.json")) == options.plan_id, "offline plan changed")
+            status = run_piece(
+                options.run_dir.absolute(),
+                prepared,
+                options.piece,
+                run_id=options.run_id,
+                floor_gib=options.mem_floor,
+                swap_limit=options.swap_limit,
+                reconcile_reason=options.reconcile,
+                resume_cap=options.cap,
+            )
+        except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError, check.Stop) as exc:
+            parser.error(str(exc))
+        print(f"{options.piece}: {status}")
+        if status == "deferred":
+            parser.exit(3)
+        return
     if options.command in ("run", "resume"):
         path = options.plan if options.command == "run" else options.run_dir
         try:
