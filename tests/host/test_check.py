@@ -60,7 +60,7 @@ def test_gain_wants_one_faster_and_none_slower():
     assert not gain({"short": 0, "four": 0, "mixed": 0})
 
 
-@pytest.mark.parametrize("times, count", [([12.46, 10], 4), ([12.46, 11, 11, 11], 8), ([20.1], 2)])
+@pytest.mark.parametrize(("times", "count"), [([12.46, 10], 4), ([12.46, 11, 11, 11], 8), ([20.1], 2)])
 def test_quick_round_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, times: list[float], count: int):
     runner = parse_check(monkeypatch, tmp_path)
     legs: list[str] = []
@@ -77,7 +77,7 @@ def test_quick_round_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, time
             with pytest.raises(check.Stop, match="slower than main after 2 rounds in four"):
                 runner.step3()
         else:
-            with pytest.raises(check.CandidateStop, match="four: 20.1 s"):
+            with pytest.raises(check.CandidateStop, match=r"four: 20\.1 s"):
                 runner.step3()
     assert "".join(legs) == "ABBAABBA"[:count]
 

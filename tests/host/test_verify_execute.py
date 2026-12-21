@@ -474,14 +474,15 @@ def test_quick_block_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dela
         return _execute(root, offline_id, plan, history=_history(plan), launches=launches, response_delay=latency)
 
     if delay > 0.2:
-        with pytest.raises(verify_resume.CandidateFailure, match="four: 0.2 s"):
+        with pytest.raises(verify_resume.CandidateFailure, match=r"four: 0\.2 s"):
             execute()
         assert len(launches) == 2
     else:
         assert execute().completed == frozenset({_cases(plan)})
         assert len(launches) == 4
         receipt = parse(raw(root / "block-1-attempt-1/receipt.json"))
-        assert not receipt["slower"] and not receipt["candidate_failures"]
+        assert not receipt["slower"]
+        assert not receipt["candidate_failures"]
 
 
 def test_abba_order_fresh_servers_and_isolated_seeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
