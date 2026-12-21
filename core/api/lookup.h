@@ -181,7 +181,8 @@ std::vector<uint32_t> split_drafts(const std::vector<DraftOdds> &slots, uint32_t
 // means over the turns of split_drafts' close slots.
 // A lone block drafter pays for the requested width, not the drafts made, and always asks for at least one.
 // - even: the k with the most tokens a millisecond of a step of kEvenRows rows, and at least 1 while a slot's first
-//   draft has been checked in fewer than kFirstChecks rounds; kSharedDrafts while fewer than two widths are timed.
+//   draft has been checked in fewer than kFirstChecks rounds. Several slots take kSharedDrafts while fewer than two
+//   widths are timed. A lone writer can compare block costs with one timed target width.
 // - wide: a k whose rows are more than kEvenRows, of a step of max_rows, that gives more tokens a millisecond in all
 //   and its slowest slot at least the tokens a millisecond of the even split's slowest (ahead); the one with the most.
 //   Where none does, the k with the most tokens a millisecond, not ahead: the trial takes it only on its checks, so

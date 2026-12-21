@@ -649,9 +649,13 @@ passes separately: the drafter pays for the whole block it was asked for, while 
 drafts that pass the probability cutoff. Each request keeps its own acceptance by position and its own counts
 of how often the drafter reaches each position.
 
-The core starts choosing once it has observed four passes at seven for this request and timed at least two
-target widths twice each. It asks for seven on every eighth pass. A shorter block can change the earlier predictions because
-the mask rows attend to each other. After four observations of a shorter length, the core falls back to seven if
+The core starts choosing once it has observed four passes at seven for this request and timed a target width
+twice. If only one width is known and the target accepts fewer than seven, it tries a shorter block twice,
+near the mean number accepted. This lets it compare block costs even if the probability cutoff always leaves
+the same number of drafts. It asks for seven on every eighth pass.
+
+A shorter block can change the earlier predictions because the mask rows attend to each other.
+After four observations of a shorter length, the core falls back to seven if
 that length accepts fewer drafts per window on average. Every 32 observations it lets the estimate try that
 length again. An explicit `draft_max` fixes the requested length for a lone writer. The experimental terminal
 fork below also uses the fixed limit.

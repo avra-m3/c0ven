@@ -92,6 +92,7 @@ int main() {
   Passes passes;
   qwen_family::MtpDrafter provider(passes, 2, 32, 64);
   check(!provider.proposes_from_history(), "MTP needs the final input residual for the anchor");
+  check(!provider.adaptive_block_depth(), "MTP runs a pass per token, not a single block");
   auto prepare = [&](const auto &) {
     passes.residual = {2, 110, 220, 330, 5, 6};
     passes.widths.clear();

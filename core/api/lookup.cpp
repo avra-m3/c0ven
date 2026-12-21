@@ -307,11 +307,11 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
     return t / starts;
   };
   // The even split: of the counts the spare rows of kEvenRows allow, the one with the most tokens a millisecond, none
-  // only once every slot's first draft is measured; kSharedDrafts while fewer than two widths are timed.
+  // only once every slot's first draft is measured. A lone writer can compare block costs at one target width.
   const uint32_t even_rows = std::min(kEvenRows, max_rows), spare = even_rows > n ? even_rows - n : 0;
   const uint32_t most = std::min(draft_max, (spare + n - 1) / n);
   double even_tokens = 0, even_low = 0, even_ms = 0;
-  if (window.seen() >= 2) {
+  if (window.seen() >= 2 || (n == 1 && window.seen())) {
     bool may_skip = n > 1;
     for (const DraftOdds &o : slots) may_skip = may_skip && o.first_checks >= kFirstChecks;
     double best = -1;
@@ -360,9 +360,15 @@ void SingleDrafts::add(uint32_t asked, uint32_t made, uint32_t accepted) {
 }
 
 uint32_t SingleDrafts::choose(uint32_t limit, const RoundTimes &window, const WindowTimes &drafter) const {
-  if (limit <= 1 || limit >= STEP_MAX_RUN || window.seen() < 2 || rounds_[limit] < kFirstChecks) return limit;
+  if (limit <= 1 || limit >= STEP_MAX_RUN || !window.seen() || rounds_[limit] < kFirstChecks) return limit;
   const uint32_t checks = odds_.first_checks;
   if ((checks + 1) % kSharedCheck == 0) return limit;
+  // A constant probability cutoff may give only one target width forever. Time a shorter block twice
+  // near the accepted length, even if the target ends up checking just as many rows.
+  if (window.seen() == 1 && checks - rounds_[limit] < 2) {
+    if (accepted_[limit] >= limit) return limit;
+    return std::clamp((uint32_t)std::ceil(accepted_[limit]), 1u, limit - 1);
+  }
   const auto choice = choose_shared_drafts({odds_}, limit, STEP_MAX_RUN, window, drafter);
   const uint32_t k = choice.even.front();
   // Periodically retry a shorter block vetoed on earlier text.

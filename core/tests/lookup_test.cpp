@@ -363,6 +363,47 @@ int main() {
     EXPECT(split_drafts({}, 7, 16, 7, ms).empty(), "no slots");
   }
 
+  // With only the first draft made, the target always checks two rows. Only the block cost varies.
+  {
+    RoundTimes w;
+    w.add(2, 10, 0);
+    w.add(2, 10, 0);
+    WindowTimes dr;
+    dr.add(2, 1);
+    dr.add(8, 7);
+    const auto one = placed(1, {1}, {1, 0});
+    EXPECT(choose_shared_drafts(one, 7, 8, w, dr).even == v({1}), "charged only for drafts made");
+    dr.add(8, 1);
+    EXPECT(choose_shared_drafts(one, 7, 8, w, dr).even == v({7}), "a tie should keep the full block");
+  }
+
+  // The same request on two hosts: on one, blocks past two drafts cost more than any extra tokens are worth.
+  {
+    RoundTimes w;
+    WindowTimes cheap, dear;
+    for (uint32_t r = 1; r <= 8; r++) {
+      w.add(r, 10, 0);
+      w.add(r, 10, 0);
+      cheap.add(r, 1);
+      dear.add(r, r <= 3 ? 1 : 100);
+    }
+    engine::SingleDrafts s;
+    for (int i = 0; i < 4; i++) {
+      EXPECT(s.choose(7, w, dear) == 7, "used another request's acceptance");
+      s.add(7, 7, 2);
+    }
+    EXPECT(s.choose(7, w, cheap) == 7 && s.choose(7, w, dear) == 2, "ignored the host's block costs");
+    for (int i = 0; i < 3; i++) s.add(2, 2, 2);
+    EXPECT(s.choose(7, w, dear) == 7, "missing full block on the eighth pass");
+    s.add(7, 7, 2);
+    EXPECT(s.choose(7, w, dear) == 2, "did not resume the cheaper length");
+    s.add(2, 0, 0);
+    EXPECT(s.choose(7, w, dear) == 7, "ignored the loss from an empty proposal");
+    for (int i = 9; i < 32; i++) s.add(7, 7, 2);
+    EXPECT(s.choose(7, w, dear) == 2, "never retried a shorter block");
+    EXPECT(engine::SingleDrafts{}.choose(7, w, dear) == 7, "new request did not start at seven");
+  }
+
   // The drafts of several slots, with times like the cards' (windows of 2 rows 20 ms, 4 23.4, 6 27.3, 8 32.2, 9 40,
   // 12 44, 16 48.1; the draft layer's pass 4.5 ms up to 8 rows and 6.5 past) and no misses.
   {

@@ -14,7 +14,7 @@ using Row = test::DraftToken;
 using test::run_plan;
 using Run = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // slot, position, original row, count
 
-enum class Graph { mtp, dflash };
+enum class Graph { mtp, dflash, dflash_attention };
 Graph graph;
 bool offer_sibling = false, spare_row = false;
 
@@ -22,13 +22,16 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
   explicit RoundModel(const Options &opt) : FakeModel(opt) {
     if (graph == Graph::mtp)
       provider = std::make_unique<qwen_family::MtpDrafter>(*this, opt.slots, opt.max_ctx, info().vocab);
-    else
+    else {
+      using qwen_family::DfFeature;
+      const auto feature = graph == Graph::dflash ? DfFeature::layer_mean : DfFeature::attention_input;
       provider = std::make_unique<qwen_family::DflashDrafter>(*this, opt.slots, opt.max_ctx, info().vocab,
-                                                          std::span<const uint32_t>{});
+                                                             std::span<const uint32_t>{}, feature);
+    }
   }
   std::unique_ptr<Drafter> provider;
   bool promoted = false;
-  bool terminal_forks() const override { return graph == Graph::dflash; }
+  bool terminal_forks() const override { return graph != Graph::mtp; }
   void promote_terminal() override { promoted = true; }
   bool fixed_drafts = false, lookup_prompt = false;
   Drafter *drafter() override { return provider.get(); }
@@ -127,11 +130,11 @@ struct Writer {
   engine_settings settings{};
 };
 
-engine_ctx *open(uint32_t slots) {
+engine_ctx *open(uint32_t slots, uint32_t draft_max = 3) {
   engine_config c{};
   c.model_path = "fake";
   c.slots = slots;
-  c.draft_max = 3;
+  c.draft_max = draft_max;
   c.max_ctx = 64;
   engine_ctx *e = nullptr;
   EXPECT(open_engine(&c, nullptr, &e, open_round_model) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
@@ -168,6 +171,30 @@ engine_settings seeded() {
   s.penalty_present = 8;
   s.penalty_last_n = 4;
   return s;
+}
+
+// Every block proposes the full length and the target rejects its first draft. The first shorter probe
+// depends only on this history, so the test needs no assumptions about the host's clock.
+void single_depth(uint32_t limit) {
+  engine_ctx *e = open(1, limit);
+  model->fixed_drafts = true;
+  const int32_t prompt = 6;
+  engine_settings settings{};
+  settings.temperature = 1;
+  settings.max_tokens = 32;
+  EXPECT(engine_admit(e, 0, &settings, &prompt, 1) == ENGINE_OK, "admit");
+  run_plan(e, {0}, 4);  // room for a full window even at the last anchor
+  const uint32_t full = limit ? limit : 7;
+  for (uint32_t i = 0; i < 7; i++) {
+    const uint32_t depth = !limit && i >= 5 ? 1 : full;
+    model->target.assign(1 + depth, {{12, 1}});
+    const auto tokens = run_plan(e, {0});
+    EXPECT((tokens == std::vector<Row>{{0, i + 2, 12}}), "wrong token at round %u", i);
+  }
+  const auto st = stats(e);
+  EXPECT(st.layer_stop_choice == (limit ? 0u : 2u) && st.layer_stop_max == (limit ? 7u : 5u),
+         "wrong reasons for stopping at limit %u", limit);
+  engine_close(e);
 }
 
 void unequal_windows(int32_t poison) {
@@ -272,6 +299,12 @@ void lookup_wins() {
 int main() {
   if (auto missing = engine::missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
     return test::skip("CPU lacks " + missing);
+  for (Graph g : {Graph::dflash, Graph::dflash_attention}) {
+    graph = g;
+    single_depth(0);
+    single_depth(7);
+    single_depth(4);
+  }
   for (Graph g : {Graph::mtp, Graph::dflash}) {
     graph = g;
     unequal_windows(0);
