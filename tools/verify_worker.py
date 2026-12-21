@@ -1,4 +1,4 @@
-"""Private child of verify_live. Only the engine comes from the working directory.
+"""Private child of verify_probe. Only the engine comes from the working directory.
 
 Each call starts a new interpreter: Level Zero reads affinity at initialization and
 Python caches modules by name across checkouts. Only JSON crosses back to the runner.
