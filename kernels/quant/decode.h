@@ -47,16 +47,7 @@ static inline uint2 dec_u64(__global const uchar *p) { return (uint2)(ld_u32(p),
 #endif
 
 // Bytes of the codebook a type needs in shared local memory, and where it starts in the packed buffer.
-#if QTYPE == QT_MXFP4
-// Each byte selects two consecutive signed values. Twice E2M1 fits in int8.
-#define GRID_BYTES 512
-static inline void mx_pairs(__local ushort *pairs) {
-  const char16 lut = (char16)(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
-  for (uint i = get_local_id(0); i < 256; i += get_local_size(0))
-    pairs[i] = as_ushort((char2)(lut[i & 15], lut[i >> 4]));
-  barrier(CLK_LOCAL_MEM_FENCE);
-}
-#elif QTYPE == QT_IQ2_S
+#if QTYPE == QT_IQ2_S
 #define GRID_OFF QGRID_IQ2S
 #define GRID_BYTES 8192
 #elif QTYPE == QT_IQ3_XXS
@@ -86,12 +77,6 @@ static inline void mx_pairs(__local ushort *pairs) {
 #define GRID_ONLY_PARAM __local const uchar *grid
 #define GRID_ONLY_ARG grid
 #define GRID_ARG , grid
-#if QTYPE == QT_MXFP4
-#define LOAD_GRID(src)                                                                      \
-  __local ushort pairs_[256];                                                               \
-  mx_pairs(pairs_);                                                                         \
-  __local const uchar *grid = (__local const uchar *)pairs_;
-#else
 // Copies the type's codebook into shared local memory; every work-item of the group takes part.
 #define LOAD_GRID(src)                                                                      \
   __local uint grid_words[GRID_BYTES / 4];                                                  \
@@ -99,7 +84,6 @@ static inline void mx_pairs(__local ushort *pairs) {
     grid_words[i_] = ((__global const uint *)((src) + GRID_OFF))[i_];                       \
   barrier(CLK_LOCAL_MEM_FENCE);                                                             \
   __local const uchar *grid = (__local const uchar *)grid_words;
-#endif
 #else
 #define GRID_PARAM
 #define GRID_ONLY_PARAM void
@@ -157,11 +141,28 @@ static inline void decode_unit(__global const uchar *W, ulong n, ulong k, uint s
   for (uint i = 0; i < 8; i++) w[i] = dec_u32(qs + 4 * i);
   *lo = *hi = ld_half(FIELD(1, k));
 #elif QTYPE == QT_MXFP4
-  __local const ushort *pairs = (__local const ushort *)grid;
-  const ushort8 codes = as_ushort8(vload4(0, (__global const uint *)FIELD(0, k)));
-  for (uint i = 0; i < 8; i++) {
-    uint x = codes[i];
-    w[i] = (uint)pairs[x & 255] | ((uint)pairs[x >> 8] << 16);
+  // Branchless SWAR decode of 32 packed 4-bit E2M1 codes to 2 * E2M1 signed int8 (zero SLM).
+  const uint4 qv = vload4(0, (__global const uint *)FIELD(0, k));
+  const uint raw[4] = {qv.s0, qv.s1, qv.s2, qv.s3};
+  for (uint i = 0; i < 4; i++) {
+    uint x = raw[i];
+    // Low nibbles: bytes [v0, v2, v4, v6]; high nibbles: bytes [v1, v3, v5, v7].
+    uint x0 = x & 0x0f0f0f0fu, m0 = x0 & 0x07070707u;
+    uint b20 = (m0 >> 2) & 0x01010101u, b10 = (m0 >> 1) & 0x01010101u, b00 = m0 & 0x01010101u;
+    uint b210 = b20 & b10;
+    uint mag0 = m0 + (b20 & b00) + (b210 << 1) + ((b210 & b00) << 1);
+    uint s0 = ((x0 >> 3) & 0x01010101u) & ((mag0 + 0x7f7f7f7fu) >> 7);
+    uchar4 lo = as_uchar4((mag0 ^ (s0 * 0xffu)) + s0);
+
+    uint x1 = (x >> 4) & 0x0f0f0f0fu, m1 = x1 & 0x07070707u;
+    uint b21 = (m1 >> 2) & 0x01010101u, b11 = (m1 >> 1) & 0x01010101u, b01 = m1 & 0x01010101u;
+    uint b211 = b21 & b11;
+    uint mag1 = m1 + (b21 & b01) + (b211 << 1) + ((b211 & b01) << 1);
+    uint s1 = ((x1 >> 3) & 0x01010101u) & ((mag1 + 0x7f7f7f7fu) >> 7);
+    uchar4 hi = as_uchar4((mag1 ^ (s1 * 0xffu)) + s1);
+
+    w[2 * i] = as_uint((uchar4)(lo.s0, hi.s0, lo.s1, hi.s1));
+    w[2 * i + 1] = as_uint((uchar4)(lo.s2, hi.s2, lo.s3, hi.s3));
   }
   // Halve E8M0 in the FP32 exponent. Codes 0 and 1 give subnormals; 255 denotes NaN.
   uint e = FIELD(1, k)[0];
