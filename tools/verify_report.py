@@ -239,6 +239,16 @@ def _final_tests(root: Path, latest: verify_budget.Decision | None) -> Rec:
     return row
 
 
+def _gpu_tests(root: Path) -> Rec:
+    """The latest saved outcome of the GPU tests that each reservation repeats."""
+    numbers = [int(path.parent.name.split("-")[1]) for path in root.glob("reservation-*/gpu-tests.json")]
+    if not numbers:
+        return dict(status="not run", reason="")
+    row = parse(raw(root / f"reservation-{max(numbers)}/gpu-tests.json"))
+    require(row.get("status") in ("passed", "failed"), "unknown GPU test outcome")
+    return dict(status=row["status"], reason=_reason(row["reason"]))
+
+
 def _budget(row: Rec) -> str:
     estimate = "estimate unknown" if row["estimate_s"] is None else f"{row['estimate_s']:.2f} s estimated"
     text = f"{row['reason']}: {estimate}, {row['used_s']:.2f} s used"
@@ -311,6 +321,9 @@ def build(root: Path) -> tuple[Rec, str]:
             for scenario, values in scenarios.items():
                 metrics.setdefault(arm, {}).setdefault(scenario, values)
     uncovered = [case for block in blocks if block["status"] != "complete" for case in block["cases"]]
+    gpu = _gpu_tests(root)
+    if gpu["status"] == "failed":
+        uncovered.append("GPU tests")
     final = _final_tests(root, latest)
     if final["status"] != "passed":
         uncovered.append("final tests")
@@ -331,7 +344,13 @@ def build(root: Path) -> tuple[Rec, str]:
             "cases": inputs["cases"],
             "skipped": {case: _reason(reason) for case, reason in inputs.get("skips", {}).items()},
         },
-        "coverage": {"blocks": blocks, "attempts": attempts, "final_tests": final, "uncovered": uncovered},
+        "coverage": {
+            "blocks": blocks,
+            "attempts": attempts,
+            "gpu_tests": gpu,
+            "final_tests": final,
+            "uncovered": uncovered,
+        },
         "metrics": metrics,
     }
     detail = _budget(final) if "used_s" in final else final["reason"]
@@ -343,6 +362,7 @@ def build(root: Path) -> tuple[Rec, str]:
         f"Devices requested: {report['plan']['devices']}.",
         f"Target: {inputs['target']:g} s. Cap: {cap if cap is not None else 'none'} s.",
         f"Uncovered ({len(uncovered)}): {', '.join(uncovered) or 'none'}",
+        f"GPU tests: {gpu['status']}{f' ({gpu["reason"]})' if gpu['reason'] else ''}.",
         f"Final tests: {final['status']}{f' ({detail})' if detail else ''}.",
         *(
             f"Earlier final tests, attempt {row['attempt']}: {row['status']} ({row['reason']})."

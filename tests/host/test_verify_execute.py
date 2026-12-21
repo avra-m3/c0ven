@@ -767,6 +767,36 @@ def test_relative_run_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         verify.execute_plan(Path("verify-run"), offline_id, "first", MagicMock())
 
 
+def test_failed_gpu_tests_have_a_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, probe, gpu, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args)
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    gpu.side_effect = check.Stop(f"failed: kl_test ({root}/ctest-gpu.log)")
+    launches: list[dict[str, Any]] = []
+    assert _cli(root, offline_id, plan, launches, "run", "--plan", str(root)) == 2
+    report = parse(raw(root / "report.json"))
+    assert report["coverage"]["gpu_tests"]["status"] == "failed"
+    assert report["coverage"]["uncovered"] == [*check.QUICK, "GPU tests", "final tests"]
+    summary = raw(root / "summary.md").decode()
+    assert "GPU tests: failed (failed: kl_test" in summary
+    assert str(root) not in summary
+    gpu.side_effect = None
+    assert _cli(root, offline_id, plan, launches, "resume", str(root)) == 0
+    assert "GPU tests: passed." in raw(root / "summary.md").decode()
+
+
+def test_missing_final_test_program_is_a_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, probe, _, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args[:2], "--rounding")
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    monkeypatch.setattr(check.Check, "kl_ab", MagicMock(side_effect=FileNotFoundError("no kl_test")))
+    assert _cli(root, offline_id, plan, [], "run", "--plan", str(root)) == 2
+    final = parse(raw(root / "report.json"))["coverage"]["final_tests"]
+    assert (final["status"], final["reason"]) == ("failed", "required final tests failed: no kl_test")
+
+
 def _kill_runner(root: Path, offline_id: str, duration: int, *, resume_until: str | None = None):
     """Run until the second server, or resume with a larger cap until the GPU tests or the named record's start."""
     os.setsid()

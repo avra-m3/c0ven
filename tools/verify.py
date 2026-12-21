@@ -887,7 +887,7 @@ def _final_tests(
     directory = verify_final.begin(root, plan.plan_id, start.elapsed)
     try:
         held.finish(offline, directory)
-    except (ValueError, check.Stop) as exc:
+    except (ValueError, OSError, check.Stop) as exc:
         verify_final.finish(directory, plan.plan_id, "failed", str(exc), None)
         raise
     end = sample()
@@ -1218,7 +1218,7 @@ def run_final_tests(out: Path, runner: check.Check, plan: Plan) -> None:
                 runner.ctest(step, ["-R", check.QWEN4_EDGE_TESTS if runner.qwen4 else check.EDGE_TESTS])
             else:
                 runner.kl_ab(prompt=512 if step == "kl-prompt-512" else 0)
-    except check.Stop as exc:
+    except (check.Stop, OSError) as exc:
         raise ValueError(f"required final tests failed: {exc}") from exc
 
 
@@ -1264,7 +1264,9 @@ def _standalone_reservation(
                 runner.preflight()
                 runner.step2()
             except check.Stop as exc:
+                publish(directory / "gpu-tests.json", encode(dict(status="failed", reason=str(exc))))
                 raise ValueError(f"required GPU tests failed: {exc}") from exc
+            publish(directory / "gpu-tests.json", encode(dict(status="passed", reason="")))
             started = time.monotonic_ns()
             build_a = _build_digest(Path(inputs["a"]))
             middle = time.monotonic_ns()
@@ -1355,7 +1357,8 @@ def run_standalone(
             ),
         )
     finally:
-        if (root / "plan.json").exists(follow_symlinks=False):
+        # Failed checks before the first block have a report too.
+        if any(root.glob("reservation-*")) or (root / "plan.json").exists(follow_symlinks=False):
             verify_report.write(root)
 
 
