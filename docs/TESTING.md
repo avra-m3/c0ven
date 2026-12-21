@@ -600,6 +600,45 @@ Before queuing work, run the same command with `--preflight-only`. It needs no G
 preflight before step 2. `--no-served` omits the server and edge inputs. A claim still needs its long prompt
 even if `--skip` excludes that edge.
 
+### Checking in separate reservations
+
+From B, use the reviewed runner and two clean, built checkouts as for [a comparison](#planning-a-comparison-offline).
+Prepare once without devices. Keep the last line of output, the preparation digest, separately.
+
+```bash
+root=$HOME/check-run
+runner=../main
+python=$runner/.venv/bin/python
+script=$runner/tools/verify.py
+"$python" -I "$script" plan --check --a "$runner" --model /path/to/first.gguf --out "$root"
+```
+
+Pass the claim, rounding, edge skips, engine arguments, test profile, Qwen4 paths and baseline options at
+preparation. Use `--runner .` and B's interpreter and script to test a reviewed candidate runner.
+The plan lists the configurations for admission. The check decides how often to run each one.
+With `pin` set to the saved digest, ask for the next operation outside each reservation:
+
+```bash
+"$python" -I "$script" next "$root" --prepared "$root/prepared" --prepared-id "$pin"
+```
+
+Stop on any error or `done`. Otherwise set `name` to the printed name and run the
+[piece worker](#one-reservation-per-piece) once under a new reservation:
+
+```bash
+"$python" -I "$script" piece "$root" "$name" --prepared "$root/prepared" --prepared-id "$pin"
+```
+
+Release the devices before calling `next` again. It rebuilds `results.jsonl`, `events.jsonl` and `summary.md`
+from the saved checks. Each `reservation-N/suite` holds that operation's evidence. On failure call `next`
+for the failure report. After an interruption, start at `next`; a missing seal requires the same `--reconcile`
+reason on both commands. The check keeps each ABBA round, stored two-run screen and long comparison whole.
+Each round has both arms. If the host moves before `long` can use a stored result, the judge runs A again
+in the same reservation as B. A blocked check can resume on the same boot once the cause clears. A failed
+comparison or test stands.
+
+### Inputs and verdicts
+
 `--devices` is the required visible GPU count (1 or 2, default 2). Set `ZE_AFFINITY_MASK` to select a subset.
 The one-card edge uses the first entry of that mask, or device 0 without a mask. Use a fresh output directory.
 For each step the runner compares CTest discovery and JUnit results with the required names in `tools/check_ctest.py`.

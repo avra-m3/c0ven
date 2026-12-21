@@ -31,7 +31,7 @@ def read(path: Path) -> dict[str, Any]:
     return json.loads(path.read_bytes())
 
 
-def checkout(tree: Path, *, slow: bool = False) -> None:
+def checkout(tree: Path, *, slow: bool = False, baseline_delay: bool = False) -> None:
     for directory in ("engine", "frontend", "tools", "shared"):
         shutil.copytree(ROOT / directory, tree / directory, ignore=shutil.ignore_patterns("__pycache__"))
     for name in (
@@ -49,12 +49,14 @@ def checkout(tree: Path, *, slow: bool = False) -> None:
         path = tree / name
         path.parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(ROOT / name, path)
-    if slow:
-        # Only slow concurrent streams. Give the test server a one-second drain.
+    if slow or baseline_delay:
         engine = tree / "engine/api/mock.py"
         source = engine.read_text()
         assert source.count("time.sleep(t_ms / 1e3)") == 1
-        engine.write_text(source.replace("time.sleep(t_ms / 1e3)", "time.sleep(0.3 if decoded >= 3 else t_ms / 1e3)"))
+        delay = "0.3 if decoded >= 3 else t_ms / 1e3" if slow else "0.03 + t_ms / 1e3"
+        engine.write_text(source.replace("time.sleep(t_ms / 1e3)", f"time.sleep({delay})"))
+    if slow:
+        # Give the test server a one-second drain.
         frontend = tree / "frontend/__main__.py"
         source = frontend.read_text()
         assert source.count("default=30.0,") == 1
@@ -461,6 +463,46 @@ def test_foreign_listener_after_preflight():
             client.get("/health", 0.2)
 
 
+def test_double_interrupt_while_loading(job: Path):
+    plan(job)
+    pin = prepare(job)
+    invoke(*piece(job, pin, "gpu"))
+    cmd = piece(job, pin, "block:1")
+    # Interrupt at the two boundaries rather than trying to hit a short scan by timing.
+    invoke(
+        sys.executable,
+        "-c",
+        """
+import signal, sys, time
+from tools import check, verify
+def loading(client, proc):
+    global server
+    server = proc
+    while not check.descendants(proc.pid):
+        time.sleep(.01)
+    def interrupted(pid):
+        signal.raise_signal(signal.SIGINT)
+    check.descendants = interrupted
+    signal.raise_signal(signal.SIGINT)
+check.client_ready = loading
+try:
+    verify.main(sys.argv[1:])
+except KeyboardInterrupt:
+    server.wait(5)
+    raise
+""",
+        *cmd[2:],
+        expected=-signal.SIGINT,
+    )
+    isolated = job.parent / "isolated"
+    isolated.mkdir()
+    shutil.copyfile(job / "block-1-attempt-1/host-01.json", isolated / "host-01.json")
+    assert read(isolated / "host-01.json")["before"] == {}
+    out = job.parent / "report"
+    invoke(sys.executable, "-m", "tools.check_report", str(isolated), "--out", str(out))
+    assert read(out / "report.json")["simulated"]
+
+
 def test_mock_check_reports(job: Path):
     plan(job)
     pin = prepare(job)
@@ -514,6 +556,66 @@ def test_unsealed_result(job: Path):
     assert read(old / "piece.seal")["interruption"] == "worker lost before seal"
     assert read(partial / "reservation-2/start.json")["boundary"] == read(old / "end.json")
     assert report(partial)["coverage"]["gpu_tests"]["status"] == "passed"
+
+
+def test_check_workers(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    host = tmp_path / "host"
+    host.write_text("10 256")
+    monkeypatch.setenv("C0VEN_TEST_MOCK_HOST", str(host))
+    # A real timing verdict on identical mock delays can stop before the edges because of scheduling noise.
+    baseline = tmp_path / "baseline"
+    checkout(baseline, baseline_delay=True)
+    skips = ["--skip", "long=large", "--skip", "long-two=large", "--skip", "one-card=capacity"]
+    plan(job, "--a", str(baseline), "--runner", ".", "--check", *skips)
+    pin = check.sha256(job / "prepared")
+    args = ["--prepared", str(job / "prepared"), "--prepared-id", pin]
+
+    def upcoming():
+        return invoke(*CLI, "next", str(job), *args).strip()
+
+    assert upcoming() == "gpu"
+    invoke(*piece(job, pin, "gpu"), AFTER_SMOKE="21 256")
+    gpu = job / "reservation-1"
+    assert read(gpu / "end.json")["pages"] == 11
+    host.write_text("999 256")  # unrelated work outside the reservation
+    assert upcoming() == "quick"
+    during(piece(job, pin, "quick"), job / "reservation-2/suite", "interrupt")
+    assert upcoming() == "quick"
+    assert read(job / "reservation-2/end.json")["pages"] == 11
+    during(piece(job, pin, "quick"), job / "reservation-3/suite", "guard", pressure="999 0")
+    host.write_text("999 256")
+    assert upcoming() == "quick"
+    invoke(*piece(job, pin, "quick"))
+    assert upcoming() == "edges"
+    invoke(*piece(job, pin, "edges"))
+    assert upcoming() == "same-tokens"
+    invoke(*piece(job, pin, "same-tokens"))
+    assert upcoming() == "done"
+    assert (tmp_path / "calls").read_text().splitlines().count("ze_smoke_test") == 1
+    rows = [e for e in events(job) if e["kind"] == "end"]
+    assert "".join(e["arm"] for e in rows) == "ABBAB"
+    assert [e["payload"]["run"] for e in rows] == list(range(1, len(rows) + 1))
+    summary = (job / "summary.md").read_text()
+    assert "Mock run" in summary
+    assert "pass, with edges not run" in summary
+    assert "long (large)" in summary
+    assert "same-tokens pass" in summary
+
+
+def test_failed_check_stops(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    host = tmp_path / "host"
+    host.write_text("10 0")
+    monkeypatch.setenv("C0VEN_TEST_MOCK_HOST", str(host))
+    plan(job, "--check")
+    pin = check.sha256(job / "prepared")
+    invoke(*piece(job, pin, "gpu"), expected=2)
+    host.write_text("10 256")
+    args = [*CLI, "next", str(job), "--prepared", str(job / "prepared"), "--prepared-id", pin]
+    assert invoke(*args).strip() == "gpu"
+    invoke(*piece(job, pin, "gpu"), expected=2, FAIL_GPU="yes")
+    invoke(*args, expected=2)
+    assert "ze_smoke_test" in (job / "summary.md").read_text()
+    assert not (job / "reservation-3").exists()
 
 
 @pytest.mark.parametrize("available", [1, 64 << 20])

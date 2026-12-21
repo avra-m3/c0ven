@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools import check
+from tools import check, verify_pieces
 from tools import verify_metrics as vm
 from tools.check import (
     Client,
@@ -52,6 +52,76 @@ def test_long_first_token_allows_one_percent(monkeypatch: pytest.MonkeyPatch, tm
         with pytest.raises(check.Stop, match="long: first token"):
             runner.long_against_main(run("B", {"long": 1011}))
         fresh.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("claim", "operations", "cached"),
+    [
+        ("decode", "quick-2 kl edges long long-two", False),
+        ("decode", "quick-1 quick-2 kl edges long long-two", True),
+        ("prompt", "prompt kl kl-prompt-512 edges long-two", True),
+        ("near-full", "near-full kl edges long", True),
+    ],
+)
+def test_piece_verdict_matches_uninterrupted_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claim: str, operations: str, cached: bool
+):
+    args = ["--test-profile", "qwen4", "--claim", claim, "--rounding", "--skip", "same-tokens=reason"]
+    calls: list[str] = []
+
+    def serve(runner: check.Check, arm: str, config: str, scenarios: list[str], **_: object):
+        calls.append(arm + ":" + scenarios[0])
+        leg = run(arm, {s: 10 if arm == "A" else 8 for s in scenarios})
+        leg.n = len(runner.runs) + 1
+        leg.config = config
+        runner.runs.append(leg)
+        return leg
+
+    def kl(_: check.Check, prompt: int = 0):
+        calls.append(f"kl:{prompt}")
+        return check.Step("KL", str(prompt), "pass")
+
+    stored = [run("A", dict.fromkeys(check.QUICK, 10))] if cached else []
+    host = {"swap_used_gib": 0}
+    with (
+        patch.object(check.Check, "fingerprint", side_effect=host.copy),
+        patch.object(check.Check, "load_base", side_effect=stored.copy),
+        patch.object(check.Check, "served", serve),
+        patch.object(check.Check, "ctest", return_value="passed"),
+        patch.object(check.Check, "kl_ab", kl),
+    ):
+        whole = parse_check(monkeypatch, tmp_path, *args)
+        whole.sequence()
+        expected = calls.copy()
+        calls.clear()
+        if cached and claim == "decode":
+            # A matching stored long would save a load, but the host moves before we use it.
+            stored.append(run("A", {"long": 10}))
+        store = tmp_path / "baseline.json"
+        passed: tuple[Path, ...] = ()
+        worker = None
+        name = "gpu"
+        for op in f"gpu matvec quick {operations} one-card".split():
+            assert name == op
+            worker = parse_check(monkeypatch, tmp_path / op, *args)
+            if cached:
+                worker.store = store
+            if op == "quick-2":
+                host["swap_used_gib"] += 3
+            if op == "one-card":
+                store.write_text("another check")
+            verify_pieces.run_check(worker, passed, name)
+            if op == "long" and cached and claim == "decode":
+                assert json.loads(store.read_text())["host"] == host
+            passed += (worker.out,)
+            name = json.loads((worker.out / "check.json").read_text())["next"]
+        assert name is None
+        assert calls == expected
+        assert calls[:2] == (["B:short", "B:short"] if cached else ["A:short", "B:short"])
+        assert store.read_text() == "another check"
+        assert worker is not None
+        assert worker.steps == whole.steps
+        assert worker.verdict == whole.verdict == "pass, with edges not run"
 
 
 def test_apart_needs_every_run_of_one_arm_to_beat_every_run_of_the_other():

@@ -1,8 +1,11 @@
 """Write-once evidence for separate verification holds. The caller owns the run directory lock."""
 
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import cast
 
 from tools import check
 from tools.verify_files import digest, encode, files, parse, publish, raw, require
@@ -20,6 +23,7 @@ class Journal:
     unresolved: str | None
     attempts: frozenset[str]
     gpu: check.Rec | None
+    passed: tuple[Path, ...]
 
 
 def _evidence(directory: Path) -> check.Rec:
@@ -94,6 +98,7 @@ def _read(root: Path, preparation: str, *, reconcile: str | None, reporting: boo
     count = len(list(root.glob("reservation-*")))
     comparison = digest(raw(root / "plan.json")) if (root / "plan.json").exists(follow_symlinks=False) else ""
     done: set[str] = set()
+    passed: list[Path] = []
     skipped: set[str] = set()
     attempts: set[str] = set()
     gpu_result = None
@@ -165,8 +170,124 @@ def _read(root: Path, preparation: str, *, reconcile: str | None, reporting: boo
         require(last.eligible, "ineligible piece end")
         if row["status"] in ("passed", "skipped"):
             done.add(name)
+            if row["status"] == "passed":
+                passed.append(directory / "suite")
             if row["status"] == "passed" and (attempt := _attempt(directory)):
                 attempts.add(attempt)
             if row["status"] == "skipped":
                 skipped.add(name)
-    return Journal(frozenset(done), frozenset(skipped), last, count, unresolved, frozenset(attempts), gpu_result)
+    return Journal(
+        frozenset(done), frozenset(skipped), last, count, unresolved, frozenset(attempts), gpu_result, tuple(passed)
+    )
+
+
+def check_next(journal: Journal) -> str | None:
+    """Read the next operation chosen by the check judge. Only sealed passes can advance it."""
+    name = parse(raw(journal.passed[-1] / "check.json"))["next"] if journal.passed else "gpu"
+    require(journal.unresolved in (None, name), "unexpected interrupted check")
+    return name
+
+
+class _Pending(Exception):
+    pass
+
+
+class _CheckPieces:
+    """Replay the judge from sealed operation results. Only the named, not-yet-run operation can use devices."""
+
+    def __init__(self, runner: check.Check, passed: tuple[Path, ...], name: str) -> None:
+        self.runner = runner
+        self.previous = iter(passed)
+        self.name = name
+        self.replaying = True
+        self.row: check.Rec = {"name": name, "next": None}
+
+    def perform[T: (str, check.Step, list[check.Run])](self, name: str, work: Callable[[], T]) -> T:
+        runner = self.runner
+        if previous := next(self.previous, None):
+            row = parse(raw(previous / "check.json"))
+            require(name == row["name"], "check sequence changed")
+            runs = [check.Run.from_stored(r) for r in row["runs"]]
+            runner.runs.extend(runs)
+            runner.host = row["host"]
+            runner.base = [check.Run.from_stored(r) for r in row["base"]]
+            runner.started = row["started"]
+            if "step" in row:
+                return cast(T, check.Step(**row["step"]))
+            return cast(T, row.get("text", runs))
+        if not self.replaying:
+            self.row["next"] = name
+            raise _Pending
+        require(name == self.name, "wrong check operation")
+        self.first_run = len(runner.runs)
+        self.replaying = False
+        if name == "long" and any("long" in run.scenarios for run in runner.base):
+            current = runner.fingerprint()
+            if moved := check.drift(runner.host, current):
+                check.say(f"main's stored runs not used, the host has moved: {'; '.join(moved)}")
+                runner.host, runner.base = current, []
+        result = work()
+        if isinstance(result, check.Step):
+            self.row["step"] = asdict(result)
+        elif isinstance(result, str):
+            self.row["text"] = result
+        return result
+
+
+def run_check(runner: check.Check, passed: tuple[Path, ...], name: str) -> None:
+    """Replay verified suite directories in order, then run only name on runner. Save state and propagate failures."""
+    pieces = _CheckPieces(runner, passed, name)
+    runner.pieces = pieces
+    try:
+        runner.sequence()
+    except _Pending:
+        pass
+    except (check.Blocked, check.PortBusy) as exc:
+        runner.verdict = f"blocked: {exc}"
+        raise
+    except check.Stop as exc:
+        runner.verdict = f"fail: {exc}"
+        raise
+    finally:
+        if not pieces.replaying:
+            row = dict(
+                pieces.row,
+                host=runner.host,
+                base=[r.stored() for r in runner.base],
+                started=runner.started,
+                runs=[dict(r.stored(), failures=r.failures) for r in runner.runs[pieces.first_run :]],
+                steps=[asdict(s) for s in runner.steps],
+                verdict=runner.verdict,
+            )
+            publish(runner.out / "check.json", encode(row))
+    require(not pieces.replaying, "missing check operation")
+
+
+def report_check(runner: check.Check, journal: Journal) -> None:
+    """Rebuild the flat check files outside a reservation, excluding interrupted attempts."""
+    suites = list(journal.passed)
+    if journal.count:
+        last = runner.out / f"reservation-{journal.count}"
+        if (last / "piece.json").exists():
+            result = parse(raw(last / "piece.json"))
+            if result["status"] == "failed":
+                runner.verdict = "fail: " + result["reason"]
+                suites.append(last / "suite")
+    for name in ("results.jsonl", "events.jsonl"):
+        with NamedTemporaryFile(dir=runner.out, delete=False) as combined:
+            for suite in suites:
+                if (suite / name).exists():
+                    combined.write(raw(suite / name))
+        Path(combined.name).replace(runner.out / name)
+    for suite in suites:
+        if (suite / "check.json").exists():
+            row = parse(raw(suite / "check.json"))
+            for saved in row["runs"]:
+                leg = check.Run.from_stored(saved)
+                leg.failures = saved["failures"]
+                runner.runs.append(leg)
+            runner.started = row["started"]
+            runner.steps = [check.Step(**s) for s in row["steps"]]
+            if row["verdict"].startswith(("blocked:", "fail:")) or not runner.verdict.startswith("fail:"):
+                runner.verdict = row["verdict"]
+    runner.summary()

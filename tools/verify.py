@@ -109,6 +109,7 @@ from engine.gguf_files import shard_paths
 from tools import (
     check,
     check_child,
+    fixtures,
     verify_budget,
     verify_final,
     verify_hardware,
@@ -514,6 +515,9 @@ class Plan:
             limits={"target": inputs["target"], "cap": inputs["cap"]},
             samples={"blocks": len(self.budget.blocks), "legs": 4 * len(self.budget.blocks)},
         )
+        if "check" in inputs:
+            row["gates"] = ["check.py"]
+            row["samples"] = {"adaptive": True}
         return encode(row)
 
 
@@ -641,10 +645,13 @@ def _assemble(inputs: check.Rec) -> Plan:
     wrapped = [f"--engine-arg={flag}" for flag in engine_arg]
     mock = verify_mock.enabled(inputs)
     if mock:
-        require(names == list(check.QUICK) and not engine_arg and not inputs["rounding"], "mock needs quick cases")
+        require(
+            bool(inputs.get("check")) or (names == list(check.QUICK) and not engine_arg and not inputs["rounding"]),
+            "mock needs quick cases",
+        )
 
     def streams(name: str) -> tuple[Stream, ...]:
-        if mock:
+        if mock and name in check.QUICK:
             mode, items = check.quick_requests(name, messages, limit=verify_mock.MockCheck.quick_limit)
             return tuple(_stream(pid, mode, body) for pid, body in items)
         return _streams(name, messages, ref_dir)
@@ -713,7 +720,7 @@ def load(path: Path, expected_id: str) -> Plan:
         raise ValueError("invalid offline plan") from exc
 
 
-def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
+def _prepare(args: argparse.Namespace, argv: list[str], digests: fixtures.Digests | None = None) -> Plan:
     a, b = args.a.resolve(), args.b.resolve()
     runner = (args.runner or a).resolve()
     revision = _runner(runner)
@@ -726,7 +733,24 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
     # Reject an impossible selection before reading all model shards.
     select(args.devices, mask, description)
     cases_arg = [name for name in args.cases.split(",") if name] if args.cases else None
+    options: check.Rec = {}
+    if args.check:
+        require(not (args.history or args.cap or args.isolate or args.cases), "check chooses its own rounds")
+        args.suite = "extended"
+        options["check"] = dict(
+            baselines=args.baselines,
+            baseline_key=args.baseline_key,
+            vram_cmd=args.vram_cmd,
+            qwen4_dflash_dir=args.qwen4_dflash_dir,
+            qwen4_mtp_dir=args.qwen4_mtp_dir,
+        )
     names, mandatory, skipped = _select_cases(args.suite, args.claim, cases_arg, args.skip)
+    if args.check:
+        require(not set(skipped).intersection(check.QUICK), "only edges can be skipped")
+        # A skipped edge still runs if it decides a claim.
+        needed = {"prompt": "long", "near-full": "long-two"}.get(args.claim)
+        if needed in skipped:
+            names = mandatory = tuple(name for name in _SCENARIOS if name in names or name == needed)
     target = args.target
     if target is None:
         target = {"screen": 240.0, "standard": 900.0, "extended": 1800.0}.get(args.suite)
@@ -745,6 +769,7 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
     return _assemble(
         dict(
             argv=argv,
+            **options,
             **({"mock_port": args.test_mock_port} if args.test_mock_port else {}),
             a=str(a),
             b=str(b),
@@ -755,7 +780,7 @@ def _prepare(args: argparse.Namespace, argv: list[str]) -> Plan:
             objective=objective,
             profile=args.test_profile,
             model=str(model),
-            shards=[check.sha256(path) for path in shards],
+            shards=[digests.digest(p.resolve(), p.stat()) if digests else check.sha256(p) for p in shards],
             messages=check.sha256(_ROOT / "reference/messages.jsonl"),
             long={name: check.sha256(_ROOT / "reference" / name) for name in _LONG_FILES},
             dependencies=check.sha256(_ROOT / "uv.lock"),
@@ -1061,6 +1086,7 @@ def execute_plan(
     """
     require(root.is_absolute(), "expected an absolute run directory")
     offline = load(root / "offline.json", expected_id)
+    require("check" not in offline.inputs, "use piece for a check")
     with reserve(offline) as held:
         plan, initial = _admitted(root, offline, run_id, held)
         state = verify_resume.progress(root, plan)
@@ -1305,13 +1331,22 @@ def _standalone_guard(
             yield tracker, sample, directory
         except BaseException as exc:
             if piece and not (directory / "piece.json").exists(follow_symlinks=False):
-                status = "interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit, check.PortBusy)) else "failed"
+                interrupted = isinstance(exc, (KeyboardInterrupt, SystemExit, check.PortBusy))
+                if piece.get("check"):
+                    # Admission and blocked checks can be retried. A verdict against either arm stands.
+                    interrupted = isinstance(exc, check.Blocked) or not isinstance(
+                        exc, (check.Stop, verify_hardware.CapacityRegression)
+                    )
+                status = "interrupted" if interrupted else "failed"
                 verify_pieces.record(directory, "", status, f"{type(exc).__name__}: {exc}")
             raise
         finally:
-            publish(directory / "end.json", encode(asdict(tracker.boundary())))
+            end_boundary = tracker.boundary()
+            publish(directory / "end.json", encode(asdict(end_boundary)))
             if piece and (directory / "piece.json").exists(follow_symlinks=False):
-                verify_pieces.seal(directory)
+                # A guard can trip between the last sample and the final accounting write.
+                blocked = piece.get("check") and not end_boundary.eligible
+                verify_pieces.seal(directory, interruption="host guard" if blocked else None)
 
 
 def _build_files(tree: Path, *, mock: bool = False) -> tuple[Path, ...]:
@@ -1376,6 +1411,7 @@ def _check_args(
 ) -> argparse.Namespace:
     inputs = offline.inputs
     skips = [f"{name}={reason}" for name, reason in sorted(inputs.get("skips", {}).items())]
+    options = inputs.get("check", {})
     return argparse.Namespace(
         a=Path(inputs["a"]),
         out=out,
@@ -1384,21 +1420,21 @@ def _check_args(
         test_profile=inputs["profile"],
         skip=skips,
         engine_arg=list(inputs.get("engine_arg", [])),
-        baseline_key="",
+        baseline_key=("mock:" if verify_mock.enabled(inputs) else "") + options.get("baseline_key", ""),
         claim=inputs.get("claim"),
         rounding=bool(inputs.get("rounding")),
-        baselines=None,
+        baselines=Path(options["baselines"]) if options.get("baselines") else None,
         port=int(inputs.get("mock_port", 8455)),
         mem_floor=floor_gib,
         pause=0 if verify_mock.enabled(inputs) else 10,
-        qwen4_dflash_dir=None,
-        qwen4_mtp_dir=None,
+        qwen4_dflash_dir=options.get("qwen4_dflash_dir"),
+        qwen4_mtp_dir=options.get("qwen4_mtp_dir"),
         no_served=False,
         identities=None,
         fixture_manifest=None,
         fixture_root=None,
         fixture_case=None,
-        vram_cmd=None,
+        vram_cmd=options.get("vram_cmd"),
     )
 
 
@@ -1466,7 +1502,7 @@ def _seed_identity(seed: Path) -> str:
     return digest(encode({str(p): _identity(p) for p in seed.rglob("*") if not p.is_dir()}))
 
 
-def _fingerprint(inputs: check.Rec, extra: list[str], draft: str | None = None) -> str:
+def _fingerprint(inputs: check.Rec, extra: list[str], drafts: dict[str, str | None] | None = None) -> str:
     """Check membership as well as inode metadata: adding a kernel or an encoder answer changes the run."""
     a, b, model = (Path(inputs[key]) for key in ("a", "b", "model"))
     paths = set(shard_paths(model))
@@ -1476,8 +1512,7 @@ def _fingerprint(inputs: check.Rec, extra: list[str], draft: str | None = None) 
         paths.update(_build_files(tree, mock=verify_mock.enabled(inputs)))
         paths.add(tree / ".venv/bin/python")
     directories = {b / "reference", Path(os.environ.get("FLASH_REF_DIR", b / "reference"))}
-    if draft and Path(draft) != model:
-        directories.add(Path(draft))
+    directories.update(Path(d) for d in (drafts or {}).values() if d and Path(d) != model)
     for key in ("history", "seed"):
         if inputs.get(key):
             directories.add(Path(inputs[key]))
@@ -1551,14 +1586,16 @@ class Prepared:
         row = parse(self.data)
         require(row["plan"] == plan.plan_id, "prepared for a different plan")
         require(
-            _fingerprint(plan.inputs, row["extra"], row["model"]["draft"]) == row["identity"], "prepared inputs changed"
+            _fingerprint(plan.inputs, row["extra"], row["model"]["drafts"]) == row["identity"],
+            "prepared inputs changed",
         )
         return row
 
 
-def prepare(offline: Plan, directory: Path, floor_gib: float) -> Prepared:
+def prepare(offline: Plan, directory: Path, floor_gib: float, *, digests: fixtures.Digests | None = None) -> Prepared:
     """Preflight a freshly loaded plan from B without device access. Use a private output directory.
-    Return reusable input identities, not admission. Invalid inputs raise check.Stop, ValueError or OSError.
+    Reuse trusted local planning digests when supplied. Return input identities, not admission.
+    Invalid inputs raise check.Stop, ValueError or OSError.
     """
     started = time.monotonic_ns()
     inputs = offline.inputs
@@ -1574,12 +1611,13 @@ def prepare(offline: Plan, directory: Path, floor_gib: float) -> Prepared:
         artifacts = _artifacts(inputs)
     runner_type = verify_mock.MockCheck if verify_mock.enabled(inputs) else check.Check
     runner = runner_type(_check_args(offline, directory, None, floor_gib))
-    runner.preflight()
+    if digests is None:
+        runner.preflight()
+    else:
+        runner.preflight(digests)
     state = runner.preflight_state()
-    drafts = {config["configured_draft_path"] for config in state["configured"].values()}
-    require(len(drafts) <= 1, "drafter changed")
-    name = next(iter(drafts), None)
-    model = verify_probe.model_identity(offline, Path(name) if name else None, runner.input_digests)
+    drafts = {tree: config["configured_draft_path"] for tree, config in state["configured"].items()}
+    model = verify_probe.model_identity(offline, drafts, runner.input_digests)
     if offline.calibration:
         require(_matches(offline.calibration.comparison, artifacts), "build or cache differs from timing history")
     extra = sorted(runner.input_digests.entries)
@@ -1589,7 +1627,7 @@ def prepare(offline: Plan, directory: Path, floor_gib: float) -> Prepared:
         for key, sha in manifest.items()
         if draft_cache(key)
     }
-    identity = _fingerprint(inputs, extra, name)
+    identity = _fingerprint(inputs, extra, drafts)
     for path, entry in runner.input_digests.entries.items():
         require(
             cast(check.Rec, entry)["identity"] == list(_identity(Path(path))[1:]), "asset changed during preparation"
@@ -1740,6 +1778,8 @@ def _pieces(plan: Plan) -> tuple[str, ...]:
 
 
 def _next_piece(root: Path, offline: Plan, journal: verify_pieces.Journal) -> str | None:
+    if offline.inputs.get("check"):
+        return verify_pieces.check_next(journal)
     done = set(journal.done)
     if (root / "plan.json").exists(follow_symlinks=False):
         plan = verify_history.comparison(root)
@@ -1772,6 +1812,10 @@ def next_piece(root: Path, prepared: Prepared, *, reconcile_reason: str | None =
     require(root.is_absolute(), "expected an absolute run directory")
     with _locked(root / ".lock"):
         offline = prepared.restore(root / "offline.json")
+        if offline.inputs.get("check"):
+            runner_type = verify_mock.MockCheck if verify_mock.enabled(offline.inputs) else check.Check
+            runner = runner_type(_check_args(offline, root, None, 0))
+            verify_pieces.report_check(runner, verify_pieces.for_report(root, prepared.sha256))
         journal = verify_pieces.read(root, prepared.sha256, reconcile=reconcile_reason)
         with verified_experts(prepared.checked(offline)["experts"]):
             return _next_piece(root, offline, journal)
@@ -1887,7 +1931,10 @@ def run_piece(
         with verified_experts(saved["experts"]):
             require(name == _next_piece(root, offline, journal), "not the next verification piece")
         metadata: check.Rec = dict(index=journal.count + 1, name=name, preparation=prepared.sha256)
-        if name.startswith("block:"):
+        if offline.inputs.get("check"):
+            require(resume_cap is None, "check has no cap")
+            metadata["check"] = True
+        elif name.startswith("block:"):
             metadata["attempt"] = f"block-{name.split(':')[1]}-attempt-{len(list(root.glob('block-*'))) + 1}"
         elif name in _final_steps(offline.inputs):
             metadata["attempt"] = f"final-{len(list(root.glob('final-*'))) + 1}"
@@ -1913,7 +1960,25 @@ def run_piece(
                 ) as held,
             ):
                 plan, _ = _freeze_live(root, offline, run_id or offline.plan_id, held)
-                status = _one_piece(root, plan, held, name, reconcile_reason)
+                if offline.inputs.get("check"):
+                    if held.eligibility is None:
+                        raise ValueError("missing check admission")
+                    out = directory / "suite"
+                    out.mkdir(mode=0o700)
+                    runner = held.runner.for_attempt(
+                        out,
+                        plan.plan_id,
+                        journal.count + 1,
+                        None,
+                        seed=Path(plan.seed) if plan.seed else None,
+                        seed_files=dict(plan.seed_files),
+                        one_card_mask=verify_hardware.one_card_mask(held.eligibility.target),
+                    )
+                    verify_pieces.run_check(runner, journal.passed, name)
+                    sample().check(plan)
+                    status = "passed"
+                else:
+                    status = _one_piece(root, plan, held, name, reconcile_reason)
                 prepared.checked(offline)
                 verify_pieces.record(directory, plan.plan_id, status)
         except _Exhausted:
@@ -1986,6 +2051,12 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--model", type=Path, required=True, help="first GGUF shard")
     p.add_argument("--test-mock-port", help=argparse.SUPPRESS)
+    p.add_argument("--check", action="store_true", help="prepare the adaptive check.py sequence for piece workers")
+    p.add_argument("--baselines", help="check: directory of stored baseline runs")
+    p.add_argument("--baseline-key", default="", help="check: extra baseline identity")
+    p.add_argument("--vram-cmd", help="check: command to read free device memory")
+    p.add_argument("--qwen4-dflash-dir", help="check: Qwen4 DFlash test data")
+    p.add_argument("--qwen4-mtp-dir", help="check: Qwen4 MTP test data")
     p.add_argument("--test-profile", choices=("flash-next", "qwen4"), default="flash-next")
     p.add_argument("--devices", default="auto", help="auto or visible ordinals in order, e.g. 1,0")
     p.add_argument("--description", type=Path, help="saved JSON with devices in visible order and affinity_mask")
@@ -2003,7 +2074,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.add_argument("--cap", type=float, help="hard limit in seconds, including checks of both builds")
     p.add_argument("--out", type=Path, required=True, help="new private run directory")
-    for name in ("run", "resume", "piece"):
+    for name in ("run", "resume", "piece", "next"):
         q = sub.add_parser(
             name, help="run or resume a planned comparison" + ("" if name == "run" else " in a directory")
         )
@@ -2013,7 +2084,8 @@ def main(argv: list[str] | None = None) -> None:
             q.add_argument("run_dir", type=Path, help="run directory")
             q.add_argument("--cap", type=float, help="raise the total time limit in seconds after a deferral")
         if name == "piece":
-            q.add_argument("piece", help="gpu, matvec, block:N, kl, kl-prompt-512 or edges")
+            q.add_argument("piece", help="the exact operation printed by next")
+        if name in ("piece", "next"):
             q.add_argument("--prepared", type=Path, required=True, help="private preparation bytes")
             q.add_argument("--prepared-id", required=True, help="independently retained preparation SHA-256")
         q.add_argument("--plan-id", help="retained SHA-256 of offline.json")
@@ -2025,11 +2097,14 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("run_dir", type=Path, help="run directory")
     args = sys.argv[1:] if argv is None else argv
     options = parser.parse_args(args)
-    if options.command == "piece":
+    if options.command in ("piece", "next"):
         try:
             prepared = Prepared(raw(options.prepared), options.prepared_id)
             if options.plan_id is not None:
                 require(digest(raw(options.run_dir / "offline.json")) == options.plan_id, "offline plan changed")
+            if options.command == "next":
+                print(next_piece(options.run_dir.absolute(), prepared, reconcile_reason=options.reconcile) or "done")
+                return
             status = run_piece(
                 options.run_dir.absolute(),
                 prepared,
@@ -2079,14 +2154,22 @@ def main(argv: list[str] | None = None) -> None:
         print(summary, end="")
         return
     try:
-        plan = _prepare(options, args)
+        started = time.monotonic_ns()
+        digests = fixtures.Digests() if options.check else None
+        plan = _prepare(options, args, digests)
         options.out.mkdir(mode=0o700, parents=True)
         # A private run inside the checkout must leave its tracked and untracked status clean.
         publish(options.out / ".gitignore", b"*\n")
         publish(options.out / "offline.json", plan.serialize())
+        if options.check:
+            prepared = prepare(plan, options.out / "cpu", 22, digests=digests)
+            data = encode(dict(parse(prepared.data), preparation_ns=time.monotonic_ns() - started))
+            publish(options.out / "prepared", data)
+            print(digest(data))
+            return
     except RecursionError:
         parser.error("invalid nested JSON input")
-    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+    except (ValueError, OSError, subprocess.CalledProcessError, check.Stop) as exc:
         parser.error(str(exc))
     inputs = plan.inputs
     print(f"{options.out / 'offline.json'} SHA-256 {plan.plan_id}")

@@ -159,9 +159,18 @@ def test_free_memory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, free: int 
 
 def test_prepared_admission_reuses_inputs_but_probes_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     plan = _plan(tmp_path, monkeypatch)
+    with patch("tools.verify._commit", return_value="a" * 40):
+        inputs = plan.inputs | {"check": {"baseline_key": ""}, "engine_arg": ["--draft-dir=local"]}
+        plan = verify._assemble(inputs)  # pyright: ignore[reportPrivateUsage]
+    configured = {}
     for name in ("a", "b"):
         tree = tmp_path / name
         _arm(tree, 0)
+        (tree / "local").mkdir()
+        (tree / "local/weights").write_bytes(b"identical")
+        configured[str(tree)] = {"configured_draft_path": str(tree / "local")}
+        with (tree / "engine/models/qwen4exp/setup.py").open("a") as file:
+            file.write("\nread_draft_shapes = lambda *_: ({}, None)\n")
         (tree / "build/core/tests").mkdir(parents=True)
         (tree / "build/core/libengine.so").write_bytes(b"test")
     (tmp_path / "b/reference").symlink_to(Path.cwd() / "reference")
@@ -183,6 +192,7 @@ def test_prepared_admission_reuses_inputs_but_probes_again(tmp_path: Path, monke
     with (
         patch.object(check, "git", return_value="a" * 40),
         patch.object(check.Check, "preflight") as preflight,
+        patch.object(check.Check, "preflight_state", return_value={"configured": configured}),
         patch.object(verify, "_tool_version", return_value="test"),
         patch.object(verify_probe, "resources", partial(verify_probe.resources, root=tmp_path)),
         patch.object(verify, "_commit", return_value="a" * 40),
@@ -200,6 +210,11 @@ def test_prepared_admission_reuses_inputs_but_probes_again(tmp_path: Path, monke
                 handoff = verify.Prepared(prepared.data, prepared.sha256)
                 result = plan.admit_reserved(lambda: 8 * GIB, prepared=handoff)
                 assert result.resources.free == (free,)
+            extra = tmp_path / "a/local/extra"
+            extra.write_bytes(b"changed")
+            with pytest.raises(ValueError, match="prepared inputs changed"):
+                plan.admit_reserved(lambda: 8 * GIB, prepared=prepared)
+            extra.unlink()
             (tmp_path / "test.gguf").write_bytes(b"changed")
             with pytest.raises(ValueError, match="prepared inputs changed"):
                 plan.admit_reserved(lambda: 8 * GIB, prepared=prepared)

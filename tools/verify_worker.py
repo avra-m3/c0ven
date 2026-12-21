@@ -206,7 +206,7 @@ def _setup(model: Path, options: dict[str, Any] | None, deterministic: bool, fla
     setup = model_module(arch)
     draft = None if args.no_draft else args.draft_dir or setup.draft_dir(model)
     if draft is not None:
-        draft = draft.absolute()
+        draft = draft.resolve()
     result: dict[str, Any] = dict(profile=profile, draft=str(draft) if draft is not None else None)
     if options is not None:
         options["card_vram"] = tuple(options["card_vram"])

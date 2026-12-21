@@ -204,13 +204,24 @@ def _draft(path: Path | None, model: Path, shards: tuple[str, ...], digests: fix
     return digest(encode(files))
 
 
-def model_identity(plan: Plan, draft: Path | None, digests: fixtures.Digests) -> check.Rec:
-    """Verify model and draft bytes on CPU, reusing this preflight's digests. Raise ValueError on drift."""
+def model_identity(plan: Plan, drafts: dict[str, str | None], digests: fixtures.Digests) -> check.Rec:
+    """Verify model and per-checkout draft paths on CPU. Relative paths must select matching bytes."""
     inputs = plan.inputs
     model = Path(inputs["model"])
     shards = tuple(digests.digest(path.resolve(), path.stat()) for path in shard_paths(model))
     require(list(shards) == inputs["shards"], "model shards changed")
-    return dict(shards=shards, draft=str(draft) if draft else None, draft_sha256=_draft(draft, model, shards, digests))
+    hashes: set[str | None] = set()
+    for name in set(drafts.values()):
+        draft = Path(name) if name else None
+        if "check" in inputs and draft and draft.is_dir():
+            # Check preflight pins loose tensors, including links into an external model store.
+            assets = {p.name: digests.digest(p.resolve(), p.stat()) for p in draft.iterdir() if p.is_file()}
+            require(bool(assets), "empty drafter")
+            hashes.add(digest(encode(assets)))
+        else:
+            hashes.add(_draft(draft, model, shards, digests))
+    require(len(hashes) <= 1, "drafter changed")
+    return dict(shards=shards, drafts=drafts, draft_sha256=next(iter(hashes), None))
 
 
 def observe(
@@ -237,9 +248,7 @@ def observe(
 
     base, head = commit(a), commit(b)
     require((base, head) == (inputs["base"], inputs["head"]), "checkout changed")
-    identity = (
-        prepared.checked(plan)["model"] if prepared is not None else model_identity(plan, None, fixtures.Digests())
-    )
+    identity = prepared.checked(plan)["model"] if prepared is not None else model_identity(plan, {}, fixtures.Digests())
     shards = tuple(identity["shards"])
     require(list(shards) == inputs["shards"], "model shards changed")
     inventory = _inventory(_Checkout(a, mask, recheck))
@@ -260,7 +269,8 @@ def observe(
             draft_sha = _draft(draft, model, shards, fixtures.Digests())
         else:
             # open_config checks each checkout's actual draft against this path.
-            draft = Path(identity["draft"]) if identity["draft"] else None
+            path = identity["drafts"].get(str(tree))
+            draft = Path(path) if path else None
             draft_sha = identity["draft_sha256"]
         arms.append((revision, setup, draft, draft_sha, replace(effective, visible=cards)))
     # Both planners get one host snapshot and the lower measured availability on each card.
