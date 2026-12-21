@@ -1041,6 +1041,7 @@ class Check:
         self._seed_files: dict[str, str] | None = None
         self._one_card_mask: str | None = None
         self.build_seconds: dict[str, float] = {}
+        self.input_digests = fixtures.Digests()
 
     def preflight(self) -> None:
         """Check selected inputs before step 2 and freeze CTest paths. Raise Stop on a missing or invalid asset."""
@@ -1077,10 +1078,27 @@ class Check:
                 )
             if not self.args.no_served:
                 self._served_inputs(digests, listed)
+            self.input_digests = digests
         except ImportError as exc:
             raise Stop(f"GGUF preflight needs the project dependencies ({exc}); run uv sync --locked") from exc
         except (ValueError, OSError) as exc:
             raise Stop(str(exc)) from exc
+
+    def preflight_state(self) -> Rec:
+        """Return the validated test paths, encoder cases and served configuration for a private handoff."""
+        return dict(
+            env=self.test_env,
+            encoder=self.encoder_cases,
+            requested=self._requested,
+            configured={str(tree): config for tree, config in self._configured.items()},
+        )
+
+    def use_preflight(self, state: Rec) -> None:
+        """Restore trusted preflight_state after checking the same inputs. Missing fields raise KeyError."""
+        self.test_env = dict(state["env"])
+        self.encoder_cases = list(state["encoder"])
+        self._requested = state["requested"]
+        self._configured = {Path(tree): config for tree, config in state["configured"].items()}
 
     def _test_inputs(self, digests: fixtures.Digests) -> None:
         from engine.models import qwen_family  # noqa: PLC0415

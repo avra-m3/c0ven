@@ -1,6 +1,6 @@
 """Read local timing estimates from sealed verification attempts without recovering or changing the old run."""
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +17,8 @@ def _profile(row: Row) -> budget.Profile:
     return budget.Profile(**row)
 
 
-def _served(row: Row) -> resume.Served:
+def served(row: Row) -> resume.Served:
+    """Decode one trusted served contract. Malformed fields raise KeyError or TypeError."""
     return resume.Served(
         tuple(row["command_a"]),
         tuple(row["command_b"]),
@@ -33,7 +34,7 @@ def comparison(root: Path) -> resume.Comparison:
     row["profile"] = _profile(row["profile"])
     row["profiles"] = tuple(_profile(p) for p in row["profiles"])
     row["cases"] = tuple(budget.Case(**(c | {"setup": budget.Setup(**c["setup"])})) for c in row["cases"])
-    row["served"] = tuple(_served(s) if s else None for s in row["served"])
+    row["served"] = tuple(served(s) if s else None for s in row["served"])
     row["argv"] = tuple(row["argv"])
     row["final"] = tuple(row["final"])
     row["seed_files"] = tuple(tuple(entry) for entry in row["seed_files"])
@@ -52,6 +53,33 @@ class Calibration:
     draft: str | None
     setup: float
     history: budget.History
+
+    def snapshot(self) -> Row:
+        """Private timing inputs for a trusted handoff. No live observation is reusable."""
+        costs = self.history
+        return dict(
+            target=parse(self.target),
+            draft=self.draft,
+            setup=self.setup,
+            profile=asdict(costs.profile),
+            builds=costs.builds,
+            final=costs.final,
+            legs=[(asdict(setup), names, arm, asdict(leg)) for (setup, names, arm), leg in costs.legs.items()],
+        )
+
+    @classmethod
+    def restore(cls, root: Path, snapshot: Row) -> Calibration:
+        """Read a verified snapshot after checking the source run's identity. Errors as for comparison()."""
+        costs = budget.History(
+            _profile(snapshot["profile"]),
+            snapshot["builds"],
+            {
+                (budget.Setup(**setup), tuple(names), arm): budget.Leg(**leg)
+                for setup, names, arm, leg in snapshot["legs"]
+            },
+            snapshot["final"],
+        )
+        return cls(comparison(root), encode(snapshot["target"]), snapshot["draft"], snapshot["setup"], costs)
 
     def matching(self, cases: tuple[budget.Case, ...], contracts: tuple[resume.Served, ...]) -> Calibration | None:
         """Keep only groups with identical setup, ordered requests and commands. Bind to the first group's devices."""
