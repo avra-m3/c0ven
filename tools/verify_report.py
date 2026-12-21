@@ -1,0 +1,505 @@
+"""Render a private verification run directory as report.json and summary.md, offline."""
+
+import os
+import re
+import statistics
+import tempfile
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+from tools import verify_budget, verify_final, verify_pieces
+from tools.verify_files import check_policy, digest, encode, interrupted_attempts, parse, raw, require
+
+Rec = dict[str, Any]
+
+
+def _reason(text: str) -> str:
+    # A filename can contain spaces. Keep the diagnosis before the path, not the rest of the line.
+    return re.sub(r"""(?<![\w.])['"]?(?:[A-Za-z]:[\\/]|/)[^\n]*""", "[path]", text)
+
+
+def _sealed(path: Path, required: tuple[str, ...]) -> Rec:
+    data = raw(path)
+    row = parse(data)
+    require(all(key in row for key in required), f"incomplete record: {path.name}")
+    body = {key: value for key, value in row.items() if key != "sha256"}
+    require(row.get("sha256") == digest(encode(body)), f"changed record: {path.name}")
+    return row
+
+
+def _attempts(root: Path, plan_id: str | None, journal: verify_pieces.Journal | None) -> list[Rec]:
+    rows: list[Rec] = []
+    interrupted = interrupted_attempts(root)
+    for directory in sorted(root.iterdir(), key=lambda path: path.name):
+        if not directory.name.startswith("block-"):
+            continue
+        require(directory.is_dir() and not directory.is_symlink(), "unexpected attempt entry")
+        start = _sealed(directory / "start.json", ("version", "plan_id", "block", "attempt", "start", "sha256"))
+        require(plan_id is not None and start["plan_id"] == plan_id, "foreign block attempt")
+        row: Rec = {
+            "block": start["block"],
+            "attempt": start["attempt"],
+            "start": start["start"],
+            "status": "pending",
+            "end": None,
+            "reason": "",
+            "slower": [],
+            "candidate_failures": [],
+            "artifacts": {},
+        }
+        outcome_path = directory / "outcome.json"
+        if outcome_path.exists():
+            outcome = _sealed(
+                outcome_path,
+                ("version", "plan_id", "block", "attempt", "start", "kind", "reason", "end", "sha256"),
+            )
+            require(outcome["plan_id"] == plan_id, "foreign block outcome")
+            row.update(status=outcome["kind"], end=outcome["end"], reason=_reason(outcome["reason"]))
+            receipt_path = directory / "receipt.json"
+            sealed = directory / "sealed"
+            if receipt_path.exists():
+                receipt = _sealed(
+                    receipt_path,
+                    (
+                        "version",
+                        "plan_id",
+                        "block",
+                        "attempt",
+                        "end",
+                        "artifacts",
+                        "slower",
+                        "candidate_failures",
+                        "sha256",
+                    ),
+                )
+                require(receipt["plan_id"] == plan_id, "foreign block receipt")
+                row.update(
+                    slower=receipt["slower"],
+                    candidate_failures=[_reason(reason) for reason in receipt["candidate_failures"]],
+                    artifacts=receipt["artifacts"],
+                )
+                if "receipt_sha256" in outcome:
+                    require(digest(raw(receipt_path)) == outcome["receipt_sha256"], "changed receipt")
+            if outcome["kind"] == "complete":
+                if not receipt_path.exists() or not sealed.exists(follow_symlinks=False):
+                    row.update(status="incomplete", reason="receipt not published")
+                else:
+                    require(raw(sealed) == raw(outcome_path), "changed completion seal")
+                    if directory.name in interrupted:
+                        row.update(status="interrupted", reason=_reason(interrupted[directory.name]))
+                    elif journal and directory.name not in journal.attempts:
+                        row.update(status="interrupted", reason="piece not sealed")
+        rows.append(row)
+    rows.sort(key=lambda row: (row["attempt"], row["block"]))
+    return rows
+
+
+def _request_rows(events: Path, attempt: Rec, plan_id: str | None) -> list[Rec]:
+    data = raw(events)
+    require(digest(data) == attempt["artifacts"].get("events.jsonl"), "changed event evidence")
+    rows: list[Rec] = []
+    for line in data.splitlines():
+        if not line:
+            continue
+        row = parse(line)
+        if plan_id:
+            require(
+                (row["plan_id"], row["block"], row["attempt"]) == (plan_id, attempt["block"], attempt["attempt"]),
+                "foreign request evidence",
+            )
+        if row.get("kind") != "request":
+            continue
+        payload = row.get("payload", {})
+        rows.append(
+            {
+                "arm": row.get("arm"),
+                "leg": row["leg"],
+                "config": row.get("config"),
+                "scenario": row.get("scenario"),
+                "id": payload.get("id"),
+                "mode": payload.get("mode"),
+                "seconds": payload.get("seconds"),
+                "duration_ns": payload["finish_ns"] - payload["send_ns"],
+                "ttft": payload.get("ttft"),
+                "decode_tps": payload.get("decode_tps"),
+                "tokens": payload.get("tokens"),
+                "finish": payload.get("finish"),
+                "bad": payload.get("bad", []),
+            }
+        )
+    return rows
+
+
+def _grouping(control: Rec, blocks: list[Rec], requests: dict[int, list[Rec]]) -> Rec:
+    grouped: int = control["grouped"]
+    isolated: int = control["isolated"]
+    for number in (grouped, isolated):
+        if number not in requests:
+            block = blocks[number - 1]
+            reason = block["reason"] or block["planned_reason"] or block["status"]
+            if block["status"] == "complete":
+                reason = "candidate failure"
+            return dict(control, status="unknown", reason=f"block {number}: {reason}")
+
+    # Run.seconds uses the slowest request in each leg. Pair ABBA positions so opposite effects
+    # on A and B (or on the two repeats) cannot cancel one another.
+    arms: dict[str, Rec] = {}
+    for arm, legs in (("A", (1, 4)), ("B", (2, 3))):
+        samples: list[Rec] = []
+        for leg in legs:
+            times: list[int] = []
+            for number in (grouped, isolated):
+                values = [
+                    r["duration_ns"]
+                    for r in requests[number]
+                    if r["scenario"] == control["case"] and r["arm"] == arm and r["leg"] == leg
+                ]
+                if not values or not all(type(ns) is int and ns > 0 for ns in values):
+                    return dict(control, status="unknown", reason=f"missing time for block {number}, leg {leg}")
+                times.append(max(values))
+            shared, alone = times
+            samples.append(
+                dict(leg=leg, grouped_s=shared / 1e9, isolated_s=alone / 1e9, delta=(shared - alone) / alone)
+            )
+        differs = any(abs(sample["delta"]) > control["tolerance"] for sample in samples)
+        arms[arm] = dict(status="different" if differs else "equal", samples=samples)
+    flagged = any(row["status"] == "different" for row in arms.values())
+    blocks[grouped - 1]["grouping_flagged"] = flagged
+    return dict(control, status="different" if flagged else "equal", arms=arms)
+
+
+def _metrics(rows: list[Rec]) -> dict[str, Any]:
+    grouped: dict[tuple[str, str], list[Rec]] = {}
+    for row in rows:
+        grouped.setdefault((str(row["arm"]), str(row["scenario"])), []).append(row)
+    result: dict[str, Any] = {}
+    for (arm, scenario), items in sorted(grouped.items()):
+        entry: Rec = result.setdefault(arm, {}).setdefault(scenario, {})
+        entry["requests"] = len(items)
+        for key in ("seconds", "ttft", "decode_tps", "tokens"):
+            values: list[float] = []
+            for item in items:
+                value = item.get(key)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    values.append(float(value))
+            entry[key] = {
+                "count": len(values),
+                "median": statistics.median(values) if values else None,
+                "min": min(values) if values else None,
+                "max": max(values) if values else None,
+            }
+        entry["finishes"] = sorted({str(item.get("finish")) for item in items})
+    return result
+
+
+def _write(path: Path, data: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(data)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+        name = tmp.name
+    Path(name).chmod(0o600)
+    Path(name).replace(path)
+
+
+def _show(row: Rec, key: str) -> str:
+    value = row[key]["median"]
+    return "-" if value is None else f"{float(value):.3f}"
+
+
+def _deferred(item: verify_budget.Deferral, decision: verify_budget.Decision) -> Rec:
+    reason = {
+        "hard cap": "deferred by the time cap",
+        "unknown cost under hard cap": "deferred by the time cap: no estimate available",
+        "not reached after mandatory block": "deferred by the time cap after an earlier required block",
+    }.get(item.reason, item.reason)
+    return dict(
+        status="deferred",
+        reason=reason,
+        estimate_s=item.estimate_s,
+        used_s=decision.used_s,
+        remaining_s=decision.remaining_s,
+        cap_s=decision.cap,
+    )
+
+
+def _final_tests(
+    root: Path, latest: verify_budget.Decision | None, plan_id: str | None, journal: verify_pieces.Journal | None
+) -> Rec:
+    """The latest outcome of the required final tests and every attempt, however later ones ended."""
+    attempts = verify_final.read(root, plan_id) if plan_id else []
+    for index, entry in enumerate(attempts):
+        require((entry.suite is not None) == (journal is not None), "different final test mode")
+        if journal and entry.status in ("passed", "complete") and f"final-{entry.number}" not in journal.attempts:
+            attempts[index] = replace(entry, status="interrupted", reason="piece not sealed")
+    row: Rec = dict(status="not run", reason="")
+    if attempts:
+        last = attempts[-1]
+        row.update(
+            status=last.status if last.status in ("passed", "failed") else "not run", reason=_reason(last.reason)
+        )
+    item = next((entry for entry in latest.deferred if entry.block is None), None) if latest else None
+    if row["status"] != "passed" and latest and item and (not attempts or latest.used_s >= attempts[-1].start_s):
+        deferral = _deferred(item, latest)
+        del deferral["status"]
+        if row["status"] == "failed":
+            deferral["reason"] = f"{row['reason']}; retry {deferral['reason']}"
+        row.update(deferral)
+    row["attempts"] = [
+        dict(
+            attempt=entry.number,
+            status=entry.status,
+            reason=_reason(entry.reason),
+            seconds=entry.seconds,
+            suite=entry.suite,
+            logs=entry.logs,
+        )
+        for entry in attempts
+    ]
+    return row
+
+
+def _reservations(root: Path, offline_id: str) -> tuple[verify_pieces.Journal | None, Rec]:
+    count = len(list(root.glob("reservation-*")))
+    journal = None
+    row = None
+    for number in range(1, count + 1):
+        directory = root / f"reservation-{number}"
+        require(directory.is_dir() and not directory.is_symlink(), "invalid reservation directory")
+        start = raw(directory / "start.json")
+        header = parse(start)
+        if "piece" in header:
+            require(number == 1, "mixed reservation modes")
+            journal = verify_pieces.for_report(root, header["piece"]["preparation"])
+            row = journal.gpu
+            break
+        require(not any(directory.glob("piece.*")), "missing piece header")
+        path = directory / "gpu-tests.json"
+        if path.exists(follow_symlinks=False):
+            row = parse(raw(path))
+            require(
+                row.pop("sha256", None) == digest(encode(row))
+                and row.get("start") == digest(start)
+                and row.get("offline") == offline_id
+                and row.get("status") in ("passed", "failed"),
+                "changed GPU test result",
+            )
+        elif row and row["status"] == "passed":
+            # Each standalone reservation must earn its own pass.
+            row = None
+    if row is None:
+        return journal, dict(status="not run", reason="")
+    require(row.get("status") in ("passed", "failed"), "unknown GPU test outcome")
+    return journal, dict(status=row["status"], reason=_reason(row["reason"]))
+
+
+def _admission(root: Path, offline_id: str, *, mock: bool) -> str | None:
+    admission = root / "admission.json"
+    comparison = root / "plan.json"
+    frozen = comparison.exists(follow_symlinks=False)
+    if not frozen:
+        require(not any(root.glob("final-*")), "missing final tests plan")
+        if not admission.exists(follow_symlinks=False):
+            return None
+    envelope = parse(raw(admission))
+    manifest = envelope["manifest"]
+    require(manifest["offline_sha256"] == offline_id, "offline plan changed")
+    if not frozen:
+        return None
+    data = raw(comparison)
+    plan = parse(data)
+    plan_id = digest(data)
+    require(
+        digest(encode(manifest)) == plan["fixtures"] and envelope["comparison_sha256"] == plan_id,
+        "changed comparison or admission",
+    )
+    check_policy(root, plan["limits"], plan["profile"]["build"], mock=mock)
+    return plan_id
+
+
+def _budget(row: Rec) -> str:
+    estimate = "estimate unknown" if row["estimate_s"] is None else f"{row['estimate_s']:.2f} s estimated"
+    text = f"{row['reason']}: {estimate}, {row['used_s']:.2f} s used"
+    return text if row["remaining_s"] is None else f"{text}, {row['remaining_s']:.2f} s remaining"
+
+
+def build(root: Path) -> tuple[Rec, str]:
+    """Read a run offline. Return portable data and Markdown. Invalid evidence raises ValueError or OSError."""
+    try:
+        return _build(root)
+    except (KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
+        raise ValueError("invalid verification evidence") from exc
+
+
+def _build(root: Path) -> tuple[Rec, str]:
+    require(root.is_dir() and not root.is_symlink(), "expected a run directory")
+    offline_data = raw(root / "offline.json")
+    offline_id = digest(offline_data)
+    offline = parse(offline_data)
+    inputs = offline["inputs"]
+    plan_id = _admission(root, offline_id, mock=inputs.get("mock_port") is not None)
+    journal, gpu = _reservations(root, offline_id)
+    attempts = _attempts(root, plan_id, journal)
+    decisions = verify_budget.decisions(root)
+    cap = decisions[-1].cap if decisions else inputs["cap"]
+    latest = next((row for row in reversed(decisions) if row.deferred), None)
+    control = offline.get("grouping_control")
+    blocks: list[Rec] = []
+    for index, block in enumerate(offline["budget"]["blocks"], 1):
+        cases = [case["workload"] for case in block["cases"]]
+        matching = [row for row in attempts if row["block"] == index]
+        done = [row for row in matching if row["status"] == "complete"]
+        blocks.append(
+            {
+                "block": index,
+                "config": block["cases"][0]["setup"]["config"],
+                "cases": cases,
+                "planned": block["deferred"] is None,
+                "planned_reason": block["deferred"] or "",
+                "status": "complete" if done else matching[-1]["status"] if matching else "not run",
+                "reason": matching[-1]["reason"] if matching else "",
+                "attempts": len(matching),
+                "end": done[-1]["end"] if done else None,
+            }
+        )
+        if latest and (not matching or matching[-1]["attempt"] <= latest.attempts) and not done:
+            item = next((entry for entry in latest.deferred if entry.block == index), None)
+            if item:
+                blocks[-1].update(_deferred(item, latest))
+    metrics: dict[str, Any] = {}
+    samples: dict[int, list[Rec]] = {}
+    for row in attempts:
+        if row["status"] != "complete":
+            continue
+        directory = next(
+            (path for path in root.iterdir() if path.name == f"block-{row['block']}-attempt-{row['attempt']}"),
+            None,
+        )
+        if directory is None:
+            continue
+        requests = _request_rows(directory / "events.jsonl", row, plan_id)
+        if control and row["block"] in (control["grouped"], control["isolated"]):
+            if not row["candidate_failures"]:
+                samples[row["block"]] = requests
+            if row["block"] == control["isolated"]:
+                continue
+        block_metrics = _metrics(requests)
+        for arm, scenarios in block_metrics.items():
+            for scenario, values in scenarios.items():
+                metrics.setdefault(arm, {}).setdefault(scenario, values)
+    uncovered = [case for block in blocks if block["status"] != "complete" for case in block["cases"]]
+    if gpu["status"] != "passed" and (root / "reservation-1").exists():
+        uncovered.append("GPU tests")
+    final = _final_tests(root, latest, plan_id, journal)
+    if final["status"] != "passed":
+        uncovered.append("final tests")
+    report: Rec = {
+        "version": 1,
+        "plan": {
+            "base": inputs["base"],
+            "head": inputs["head"],
+            "runner": inputs["runner"],
+            "suite": inputs.get("suite", "standard"),
+            "claim": inputs.get("claim"),
+            "objective": inputs.get("objective", "no gain claimed"),
+            "model": Path(inputs["model"]).name,
+            "devices": len(offline["selection"]["ordinals"] or []) or "pending",
+            "target": inputs["target"],
+            "cap": cap,
+            "original_cap": inputs["cap"],
+            "cases": inputs["cases"],
+            "skipped": {case: _reason(reason) for case, reason in inputs.get("skips", {}).items()},
+        },
+        "coverage": {
+            "blocks": blocks,
+            "attempts": attempts,
+            "gpu_tests": gpu,
+            "final_tests": final,
+            "uncovered": uncovered,
+        },
+        "metrics": metrics,
+    }
+    detail = _budget(final) if "used_s" in final else final["reason"]
+    lines = [
+        f"# Verification of `{inputs['head'][:12]}` against `{inputs['base'][:12]}`",
+        "",
+        f"Suite: {report['plan']['suite']}. Objective: {report['plan']['objective']}.",
+        f"Runner: `{inputs['runner'][:12]}`. Model: {Path(inputs['model']).name}. "
+        f"Devices requested: {report['plan']['devices']}.",
+        f"Target: {inputs['target']:g} s. Cap: {cap if cap is not None else 'none'} s.",
+        f"Uncovered ({len(uncovered)}): {', '.join(uncovered) or 'none'}",
+        f"GPU tests: {gpu['status']}{f' ({gpu["reason"]})' if gpu['reason'] else ''}.",
+        f"Final tests: {final['status']}{f' ({detail})' if detail else ''}.",
+        *(
+            f"Earlier final tests, attempt {row['attempt']}: {row['status']}"
+            + (f" ({row['reason']})" if row["reason"] else "")
+            + "."
+            for row in final["attempts"][:-1]
+        ),
+        *(
+            f"Final suite {row['suite']}, attempt {row['attempt']}: {row['status']}. Logs: `{row['logs']}`."
+            for row in final["attempts"]
+            if row["suite"]
+        ),
+        "",
+    ]
+    if inputs.get("mock_port") is not None:
+        report["simulated"] = True
+        lines.insert(0, "**Mock run. No hardware results.**\n")
+    if control:
+        result = _grouping(control, blocks, samples)
+        report["grouping_control"] = result
+        label = f"Grouping control for {control['case']} (tolerance {control['tolerance']:.1%})"
+        if result["status"] == "unknown":
+            message = f"unknown: {result['reason']}"
+        else:
+            message = "order/cache effect; grouping flagged" if result["status"] == "different" else "within tolerance"
+            for arm, item in result["arms"].items():
+                message += f"; {arm} " + ", ".join(f"{sample['delta']:+.2%}" for sample in item["samples"])
+        lines += [f"{label}: {message}.", ""]
+    lines += [
+        "| Block | Config | Cases | Status | Attempts | Slower | Candidate failures |",
+        "| --- | --- | --- | --- | ---: | --- | --- |",
+    ]
+    for row in blocks:
+        detail = next((item for item in reversed(attempts) if item["block"] == row["block"]), None)
+        slower = ", ".join(detail["slower"]) if detail and detail["slower"] else "-"
+        failures = "; ".join(detail["candidate_failures"]) if detail and detail["candidate_failures"] else "-"
+        status = str(row["status"])
+        if status == "deferred":
+            status = _budget(row)
+        elif detail and detail["status"] != "complete" and detail["reason"]:
+            status += f" ({detail['reason']})"
+        lines.append(
+            f"| {row['block']} | {row['config']} | {', '.join(row['cases'])} | {status} | "
+            f"{row['attempts']} | {slower} | {failures} |"
+        )
+    if inputs.get("skips"):
+        lines += ["", "Skipped cases:", ""]
+        lines += [f"- {name}: {reason}" for name, reason in sorted(report["plan"]["skipped"].items())]
+    if metrics:
+        lines += [
+            "",
+            "| Arm | Scenario | Requests | Time median, s | First token median, s | Decode median, tokens/s |",
+            "| --- | --- | ---: | ---: | ---: | ---: |",
+        ]
+        for arm in sorted(metrics):
+            for scenario in sorted(metrics[arm]):
+                row = metrics[arm][scenario]
+                lines.append(
+                    f"| {arm} | {scenario} | {row['requests']} | {_show(row, 'seconds')} | {_show(row, 'ttft')} | "
+                    f"{_show(row, 'decode_tps')} |"
+                )
+        lines += ["", "Values are medians over request rows in complete blocks; this report does not judge a claim."]
+    else:
+        lines += ["", "No complete block has measured request rows yet."]
+    return report, "\n".join(lines) + "\n"
+
+
+def write(root: Path) -> Rec:
+    """Write report.json and summary.md in `root`, replacing earlier renders with identical data."""
+    report, summary = build(root)
+    _write(root / "report.json", encode(report))
+    _write(root / "summary.md", summary.encode())
+    return report

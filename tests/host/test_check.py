@@ -15,10 +15,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools import check
+from tools import check, verify_pieces
 from tools import verify_metrics as vm
 from tools.check import (
-    QUICK,
     Client,
     Run,
     against_a,
@@ -28,7 +27,6 @@ from tools.check import (
     far_apart,
     gain,
     past_stored,
-    quick_stop,
     reference_body,
     run_scenario,
     slower,
@@ -42,6 +40,88 @@ def run(arm: str, seconds: dict[str, float], swapped: int = 0) -> Run:
     r = Run(1, arm, "deployed", tuple(seconds), swapped_pages=swapped)
     r.requests = [{"scenario": s, "seconds": t, "ttft": t / 10, "decode_tps": 50.0} for s, t in seconds.items()]
     return r
+
+
+def test_long_first_token_allows_one_percent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path)
+    baseline = run("A", {"long": 1000})
+    runner.base = [baseline]
+    with patch.object(runner, "served", return_value=baseline) as fresh, patch.object(runner, "save_base"):
+        assert "long pass" in runner.long_against_main(run("B", {"long": 1010}))
+        fresh.assert_not_called()
+        with pytest.raises(check.Stop, match="long: first token"):
+            runner.long_against_main(run("B", {"long": 1011}))
+        fresh.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("claim", "operations", "cached"),
+    [
+        ("decode", "quick-2 kl edges long long-two", False),
+        ("decode", "quick-1 quick-2 kl edges long long-two", True),
+        ("prompt", "prompt kl kl-prompt-512 edges long-two", True),
+        ("near-full", "near-full kl edges long", True),
+    ],
+)
+def test_piece_verdict_matches_uninterrupted_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claim: str, operations: str, cached: bool
+):
+    args = ["--test-profile", "qwen4", "--claim", claim, "--rounding", "--skip", "same-tokens=reason"]
+    calls: list[str] = []
+
+    def serve(runner: check.Check, arm: str, config: str, scenarios: list[str], **_: object):
+        calls.append(arm + ":" + scenarios[0])
+        leg = run(arm, {s: 10 if arm == "A" else 8 for s in scenarios})
+        leg.n = len(runner.runs) + 1
+        leg.config = config
+        runner.runs.append(leg)
+        return leg
+
+    def kl(_: check.Check, prompt: int = 0):
+        calls.append(f"kl:{prompt}")
+        return check.Step("KL", str(prompt), "pass")
+
+    stored = [run("A", dict.fromkeys(check.QUICK, 10))] if cached else []
+    host = {"swap_used_gib": 0}
+    with (
+        patch.object(check.Check, "fingerprint", side_effect=host.copy),
+        patch.object(check.Check, "load_base", side_effect=stored.copy),
+        patch.object(check.Check, "served", serve),
+        patch.object(check.Check, "ctest", return_value="passed"),
+        patch.object(check.Check, "kl_ab", kl),
+    ):
+        whole = parse_check(monkeypatch, tmp_path, *args)
+        whole.sequence()
+        expected = calls.copy()
+        calls.clear()
+        if cached and claim == "decode":
+            # A matching stored long would save a load, but the host moves before we use it.
+            stored.append(run("A", {"long": 10}))
+        store = tmp_path / "baseline.json"
+        passed: tuple[Path, ...] = ()
+        worker = None
+        name = "gpu"
+        for op in f"gpu matvec quick {operations} one-card".split():
+            assert name == op
+            worker = parse_check(monkeypatch, tmp_path / op, *args)
+            if cached:
+                worker.store = store
+            if op == "quick-2":
+                host["swap_used_gib"] += 3
+            if op == "one-card":
+                store.write_text("another check")
+            verify_pieces.run_check(worker, passed, name)
+            if op == "long" and cached and claim == "decode":
+                assert json.loads(store.read_text())["host"] == host
+            passed += (worker.out,)
+            name = json.loads((worker.out / "check.json").read_text())["next"]
+        assert name is None
+        assert calls == expected
+        assert calls[:2] == (["B:short", "B:short"] if cached else ["A:short", "B:short"])
+        assert store.read_text() == "another check"
+        assert worker is not None
+        assert worker.steps == whole.steps
+        assert worker.verdict == whole.verdict == "pass, with edges not run"
 
 
 def test_apart_needs_every_run_of_one_arm_to_beat_every_run_of_the_other():
@@ -62,13 +142,26 @@ def test_gain_wants_one_faster_and_none_slower():
     assert not gain({"short": 0, "four": 0, "mixed": 0})
 
 
-def test_quick_stop_flags_a_scenario_slower_than_twice_its_spread():
-    a1 = run("A", {"short": 6.3, "four": 12.8, "mixed": 16.5})
-    assert quick_stop(a1, run("B", {"short": 6.4, "four": 14.0, "mixed": 17.2})) == []  # four's spread is wide
-    slow = quick_stop(a1, run("B", {"short": 6.3, "four": 12.8, "mixed": 18.0}))
-    assert len(slow) == 1
-    assert slow[0].startswith("mixed")
-    assert set(QUICK) == {"short", "four", "mixed"}
+@pytest.mark.parametrize(("times", "count"), [([12.46, 10], 4), ([12.46, 11, 11, 11], 8), ([20.1], 2)])
+def test_quick_round_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, times: list[float], count: int):
+    runner = parse_check(monkeypatch, tmp_path)
+    legs: list[str] = []
+    delays = iter(times)
+
+    def served(arm: str, *_: object, **kwargs: object) -> Run:
+        legs.append(arm)
+        return run(arm, {"short": 6, "four": 10 if arm == "A" else next(delays), "mixed": 13})
+
+    with patch.object(runner, "fingerprint", return_value={}), patch.object(runner, "served", side_effect=served):
+        if count == 4:
+            assert runner.step3()[0].verdict == "pass"
+        elif count == 8:
+            with pytest.raises(check.Stop, match="slower than main after 2 rounds in four"):
+                runner.step3()
+        else:
+            with pytest.raises(check.CandidateStop, match=r"four: 20\.1 s"):
+                runner.step3()
+    assert "".join(legs) == "ABBAABBA"[:count]
 
 
 def test_against_a_fails_twice_the_time_and_a_gib_more_swap():
@@ -190,6 +283,45 @@ def parse_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *args: str) -> 
         check.main()
     assert exc.value.code == 0
     return run_check.call_args.args[0]  # type: ignore[reportAny]
+
+
+@pytest.mark.parametrize("cache", [None, "ENGINE_MTP_CACHE_DIR", "ENGINE_CACHE_DIR"])
+def test_served_preserves_check_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cache: str | None):
+    monkeypatch.delenv("ENGINE_CACHE_DIR", raising=False)
+    monkeypatch.delenv("ENGINE_MTP_CACHE_DIR", raising=False)
+    if cache:
+        monkeypatch.setenv(cache, str(tmp_path / "shared"))
+    runner = parse_check(monkeypatch, tmp_path)
+    expected = os.environ | {
+        "ENGINE_EXPECT_GPUS": str(runner.devices),
+        "ENGINE_LIBRARY": str(runner.b / "build/core/libengine.so"),
+        "C0VEN_TOKEN_TIMING": "1",
+    }
+    with (
+        patch.object(check.subprocess, "Popen", side_effect=FileNotFoundError("no server")) as launch,
+        pytest.raises(FileNotFoundError, match="no server"),
+    ):
+        runner.served("B", "deployed", ())
+    assert launch.call_args.kwargs["env"] == expected
+    assert not list(runner.out.glob("cache-*"))
+
+
+def test_verification_one_card_mask_is_narrow_and_leaves_ordinary_checks_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.setenv("ZE_AFFINITY_MASK", "2,7")
+    runner = parse_check(monkeypatch, tmp_path)
+    assert runner._gpu_env(one_card=True)["ZE_AFFINITY_MASK"] == "2"  # pyright: ignore[reportPrivateUsage]
+    bound = runner.for_attempt(tmp_path / "attempt", "1" * 64, 1, 1, one_card_mask="7")
+    assert bound._gpu_env(one_card=True)["ZE_AFFINITY_MASK"] == "7"  # pyright: ignore[reportPrivateUsage]
+    for invalid in ("", "3", "2,7", "7.0"):
+        with pytest.raises(check.Blocked):
+            runner.for_attempt(tmp_path / "attempt", "1" * 64, 1, 1, one_card_mask=invalid)._gpu_env(one_card=True)  # pyright: ignore[reportPrivateUsage]
+    assert runner._gpu_env(one_card=True)["ZE_AFFINITY_MASK"] == "2"  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.delenv("ZE_AFFINITY_MASK")
+    single = parse_check(monkeypatch, tmp_path, "--devices", "1")
+    bound = single.for_attempt(tmp_path / "single", "1" * 64, 1, 1, one_card_mask="0")
+    assert bound._gpu_env(one_card=True)["ZE_AFFINITY_MASK"] == "0"  # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize("existing", [False, True])

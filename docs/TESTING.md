@@ -265,6 +265,325 @@ A change that adds or changes a kernel:
 3. if it claims to be faster, runs level 7 and links its row in [MEASUREMENTS.md](measurements/MEASUREMENTS.md);
 4. lists in its commit message the commands run, the counts passed and skipped, and the largest error per test.
 
+## Testing the comparison without cards
+
+Run `uv run --locked pytest -m verify_process` on Linux with Git and CTest on `PATH`.
+The host tests run the planner, workers, CTest, HTTP servers and offline reports in a temporary
+checkout. Both arms serve the same code. The tests send signals to real processes. A separate
+test copies a run up to the last file before the reservation seal to exercise that publication boundary.
+
+The test substitutes these inputs:
+
+- The built-in mock engine uses the committed tensor table, a generated vocabulary and a small
+  chat template instead of weights. It uses a 4,096-token context and four slots.
+  It skips the model and reference input checks and allows a missing engine library.
+  Quick requests ask for 32 tokens. The mock sleeps for its
+  steps. There is no pause to let cards settle between servers.
+- The device probe supplies the mock planner's two virtual cards. The server reports zero physical
+  cards. The test checks that value in the live response and the saved evidence.
+- Mock workers use zero pages swapped out and 256 GiB available. Guard tests can supply changing
+  samples through `C0VEN_TEST_MOCK_HOST`, a file containing cumulative pages out and available GiB.
+  Reservations, server legs and recovery use the same source. Hardware runs read the host counters.
+- Executables under CTest print excerpts from successful runs instead of loading kernels or models.
+  The encoder fixture exercises one image case. A test can delay or fail the smoke executable.
+
+The test port must match in the plan and worker environment. Mock runs have a separate build
+profile and timing history. Their policy, result rows and reports mark them as simulated.
+`tools.verify_report` and `tools.verify_history` reject changes to the saved mock policy or
+offline mode. `tools.check_report` labels unedited mock files, including individual test logs,
+test results and metrics, and refuses PR output for them. It does not verify edited copies.
+
+## Planning a comparison offline
+
+Run the reviewed checkout's planner from the candidate checkout (B). The baseline (A) is the default runner.
+For a separate reviewed runner, use its interpreter and script and pass the same checkout as `--runner`:
+
+```bash
+runner=../reviewed
+"$runner/.venv/bin/python" -I "$runner/tools/verify.py" plan \
+  --a ../main --runner "$runner" --model /path/to/first.gguf --devices auto --out ./verify-run
+```
+
+`-I` keeps B and `PYTHONPATH` off the import path. Start with a trusted interpreter, environment and reviewed
+script. Before importing local packages, the standalone script checks that its sources, including both package
+initializers, and its reference inputs are regular tracked files in the clean runner checkout. The runner supplies
+the prompts, request definitions, long inputs and dependency lock. All three checkouts must be clean. `--b`
+overrides the current directory.
+
+Use the package form only in an already trusted checkout. Python runs `tools/__init__.py` before `-m tools.verify`
+or `import tools.verify` can check it. Creating and loading a plan both reject linked sources, but those checks
+cannot prevent code from running during an earlier import. To use B itself as the reviewed runner, run this in B:
+
+```bash
+uv run --locked python -m tools.verify plan --a ../main --runner . \
+  --model /path/to/first.gguf --devices auto --out ./verify-run
+```
+
+`--devices 1,0` requests the second visible device, then the first. Ordinals start at zero **after** applying
+`ZE_AFFINITY_MASK`. They are not entries to write into that variable. The planner prints the enclosing mask and
+the requested order. It neither changes the mask nor assumes that its text proves physical device order.
+The engine uses Level Zero enumeration order. Admission can narrow the visible set but blocks requests
+that would require reordering it.
+`--description host.json` takes a saved inventory in visible order, for example:
+
+```json
+{"affinity_mask":"2,4","devices":[{"ordinal":0,"family":"Xe2"},{"ordinal":1,"family":"Xe2"}]}
+```
+
+The saved mask must match an inherited mask. If none is inherited, the saved mask constrains the plan.
+`auto` selects the full inventory of one or two devices. For more, choose a subset. Without an inventory,
+`auto` stays unresolved. Both arms still need a live check of device order, effective affinity and capacity.
+Saved `capacity_gib` may be exact or rounded to two decimal places as in the fit report. Live capacities
+must match in bytes.
+
+### Suites, scenarios and the time budget
+
+`--suite` selects the planned scenarios. `screen` runs the short quick scenario for developer feedback and cannot
+certify a change. `standard` runs the three quick scenarios. `extended` adds the same-tokens, long, long-two and
+one-card boundaries. `investigation` takes an explicit `--cases` list and requires `--target`.
+
+| Scenario | Configuration | Work per leg |
+| --- | --- | --- |
+| `short` | deployed | one warm-up, then gpqa-1 alone with 2048 tokens out |
+| `four` | deployed | one warm-up, then four simultaneous agent turns |
+| `mixed` | deployed | one warm-up, then gpqa-2 to gpqa-4 and agent-turn2 after their first tokens |
+| `same-tokens` | same-tokens | gpqa-1 and edit-py alone, staggered, then concurrent; checkpoints off |
+| `long` | one-slot | one 255017-token prompt, 256 tokens out |
+| `long-two` | deployed | two near-full prompts at once, 512 tokens out each |
+| `one-card` | one-card | gpqa-1 alone, then gpqa-1 and edit-py at once on the first selected device |
+
+`--claim decode`, `prompt` or `near-full` records the objective and makes the scenario that judges it mandatory.
+`--rounding` records that paired KL is required. `--skip SCENARIO=REASON` leaves a scenario out and records the
+reason in the plan and report. `--engine-arg=FLAG` passes engine flags to both arms.
+
+Adjacent cases with the same configuration, requirement and fixed order share one ABBA block, so the quick
+scenarios run in one server per leg with one warm-up. Cold or state-changing cases stand alone. Each block is four
+fresh servers in order A, B, B, A. The report compares speeds after all four runs finish.
+A slow first pair alone does not fail the block. The [per-run limits](#checking-a-change)
+and the time cap still apply after each run.
+
+`--isolate four` adds a final ABBA block with just `four`. Choose `short`, `four` or `mixed` from a group of
+at least two selected cases. The control uses the same commands, warm-up, initial cache and request bodies.
+It has its own cost estimate and follows the same cap as other requested blocks.
+
+The report pairs corresponding legs and compares the slowest request time for that case in each. It shows
+the grouped time's change relative to isolation. A change in either direction beyond the case's
+[quick-round spread](#checking-a-change) on any leg flags a possible order/cache effect.
+A missing or deferred control gives `unknown`. Control samples stay
+out of the main metrics and do not count as additional coverage.
+
+The planner prints each block's estimate, cumulative time, mandatory or optional cases, reasons and the uncovered
+work. Estimates without matching history show as `unknown`. `--target` is a
+soft limit in seconds (screen 240, standard 900, extended 1800 by default). `--cap` is a hard limit in seconds:
+a block that cannot fit is deferred, never started partly, and remains listed as uncovered work. Mandatory work
+past the soft target shows the overrun. If the first block has no estimate or exceeds `--cap`, planning stops
+before the reservation.
+
+The final tests run after all blocks: paired KL with `--rounding`, then the CTest edges (`api_test`, `vision_test`
+and `encoder_test`, or `qwen4_api_test` and `qwen4_encoder_test`). They are always mandatory and count towards the
+target and the cap. The planner prints their estimate last. Optional blocks cannot use the time they need.
+
+Pass `--history /path/to/previous-run` to `plan` to estimate from a completed local run. Keep that directory
+available through resume. The planner checks the sealed receipts and event files. It matches the host boot and
+CPU affinity, device selection, builds, toolchain, image, model, cache contents, commands and ordered requests.
+The reservation checks the actual devices, driver, runtime, transport and draft against that run before GPU tests.
+
+Each arm's estimate averages its two legs. Load runs from server start to the warm-up request. Requests span
+the first send to the last response, so concurrent requests count once. The remaining leg time includes teardown
+and settling. The final tests use the measured time of the previous run's last pass, if it ran the same final
+tests. The cumulative estimate charges admission and GPU tests once, plus one build check per arm.
+Both checkouts are prebuilt, so the build cost is the time to verify their artifacts. Before each block the
+runner replaces estimates for work already done with actual elapsed reservation time.
+
+`--seed DIR` freezes a cache directory at planning time. Otherwise admission freezes the server cache from
+`ENGINE_CACHE_DIR` or, if unset, `ENGINE_MTP_CACHE_DIR`. Each leg starts with private writable copies of the
+scheduler costs, working memory and loader settings. Links to the keyed draft expert files avoid copying the
+weights. Keep the source files in place through resume. An empty source blocks the comparison. With no cache
+configured the server runs without one.
+
+The run directory holds `offline.json` (version 2). Keep its printed SHA-256 separately. In the same clean
+runner, `tools.verify.load(path, expected_id)` reads the plan using a `pathlib.Path` and that digest. It checks the
+runner revision, model shards, long inputs, seed files and scenarios, and reconstructs every ABBA request contract.
+The plan does not validate model compatibility or start a server.
+
+### Run, resume and report
+
+Both checkouts must already be built by the documented build, with their `.venv` environments. Run from the
+candidate checkout (B):
+
+```bash
+uv run --locked python -m tools.verify run --plan ./verify-run/plan.json
+uv run --locked python -m tools.verify report ./verify-run
+```
+
+`run` takes the run directory, its `offline.json` or its `plan.json`. It holds an exclusive lock on the run
+directory, reads the portable host guard (22 GiB `MemAvailable` floor and a cumulative swap-page limit; override
+with `--mem-floor` and `--swap-limit`) and checks the model, test inputs, builds and cache on the CPU.
+It then probes the devices, checks both memory plans, runs the required GPU tests and compiles `policy.json`.
+It records build-tree, toolchain and image digests, then executes the scheduled ABBA blocks in order and the
+final tests. Each reservation keeps its GPU test logs and
+their outcome in its own `reservation-N` directory. If they fail, the report says so and the command exits with code 2.
+`resume` takes the run directory. It keeps completed blocks and restarts an interrupted
+block or one stopped by the memory guard or time cap from its first A leg, in a new attempt directory. All attempts
+count towards the same swap and time limits. A breached swap limit, changed identity or policy, broken baseline or
+failed candidate stops recovery.
+
+When a required block or the final tests no longer fit, `run` and `resume` print a notice to standard error and
+exit with code **3**. `report.json` and `summary.md` list the uncovered work, its estimated time, the time
+already used and the time left at the decision. An unknown estimate stays unknown and cannot run under a cap.
+The same happens when admission and the GPU tests use up the cap, or when a block runs longer than its estimate. The
+overrun block's partial attempt stays for diagnosis and its legs do not count. If one of its legs also failed, the
+failure stands and a larger cap cannot retry it. Once the cap is used up, `resume` without `--cap` starts nothing and
+exits with code 3 again. If the cap runs out while the first GPU tests fail or are interrupted, no comparison exists to
+continue. Make a new plan with a larger cap.
+
+For `run` and `resume`, each try of the final tests has its own `final-N` directory with its logs,
+`start.json` and `outcome.json`. The report shows them as `passed`, `failed` or `not run`.
+Unless they passed they are listed as uncovered, even when
+every block is complete. A failure exits with code 2. `resume` tries again, and the report keeps
+every earlier outcome. If the tests overrun the cap, the attempt does not count and they are deferred.
+
+After a deferral, `resume ./verify-run --cap 1500` raises the total allowance to 1500 seconds if the old
+cap was lower. Time already spent still counts. The runner records deferrals and increases in numbered
+`budget-N.json` files. Keep these with the original plan, policy and receipts. Later resumes use the
+new cap. The runner saves an explicit increase before checking the hardware. If those checks fail or
+use up the available time before the deferred work starts, you can raise the cap again. Once a deferred
+block has started, the cap is fixed until another deferral. Choose a total that covers all earlier attempts,
+the checks and the remaining work. An increase cannot reset swap accounting, change the memory floor or supply
+a missing estimate.
+
+If a process was killed before it saved the outcome or reservation totals, use `resume ./verify-run
+--reconcile "confirmed process kill"` after confirming the interruption. The runner keeps the partial attempt
+for diagnosis. A separate process records when it detects the runner's exit. When `end.json` is missing,
+the time charge runs through that detection, excluding any later wait. Without a detection record the
+runner charges through the next reservation. Host swap counts through the next reservation in either case.
+Recovery requires the original host and boot, a recorded starting point and continuous counters.
+
+Each `block-<block>-attempt-<attempt>` directory holds `start.json`, append-only `events.jsonl`, server logs,
+per-leg cache directories and the attempt's `outcome.json`. Only complete blocks get `receipt.json` and a
+`sealed` link. Receipts pin the event and log digests and record the starting and ending cache
+digests. The report reads the run directory offline and writes `report.json` and `summary.md` with block status,
+attempts, slower scenarios, candidate failures and per-scenario request medians. Rendering is repeatable and does
+not judge a claim.
+
+Before admission the report can show the plan and an early GPU test failure. Once `admission.json`
+exists, the report checks the saved offline plan against it. It also checks the frozen comparison
+when present. Standalone GPU results bind the plan and reservation start. In piece mode the report
+checks the reservation seals, results and suite logs, including failed tests. If the worker saved the
+failure and pinned its logs before it stopped, the report shows the failure and marks the reservation
+incomplete. A GPU result alone cannot establish a failure. An unfinished worker cannot earn a pass.
+If evidence fails validation, `report` exits with code 2 and leaves the previous
+report files in place.
+
+A local wrapper supplies its own lock, paths, admission, history and guards by calling the same library functions:
+`plan.admit_reserved(guard)`, `plan.comparison(...)`, `verify_resume.freeze(...)`,
+`verify_resume.progress(...)` and `verify.execute_plan(root, expected_id, run_id, reserve)`. The reservation
+callback yields a `verify.Reservation` with the compiled policy, preflighted runner, GPU test result, identity
+digests, floor, swap limit, guard sampler, optional local timing history, reconciliation callback and
+final test callback. Without the last one the final tests stay `not run`.
+
+To prepare inputs before reserving devices, call `prepared = verify.prepare(plan, directory, floor_gib)`
+from B with a freshly loaded plan and a private output directory. A worker can reopen the plan with
+`verify.Prepared(data, trusted_sha256).restore(offline_path)`. Pass `prepared.data` privately and retain
+`prepared.sha256` separately. The worker checks file metadata and the environment before reuse. Under each
+reservation call `plan.admit_reserved(guard, prepared=prepared)` and pass the same preparation to
+`Reservation`. Device identity, available memory and both memory plans must pass again every time.
+
+### One reservation per piece
+
+Use a new run directory for this mode. Your script schedules each piece. From B, outside the device
+reservation, read the offline plan by its retained digest and prepare the inputs once:
+
+```python
+from tools import verify
+from tools.verify_files import publish
+
+plan = verify.load(root / "offline.json", offline_sha256)
+prepared = verify.prepare(plan, root / "cpu", 22)
+publish(root / "prepared", prepared.data)
+pin = prepared.sha256
+name = verify.next_piece(root, prepared)
+```
+
+Use absolute paths. Keep `pin` separately from the private file. To restart your script, use
+`verify.Prepared(raw(root / "prepared"), pin)` with `raw` from `tools.verify_files`.
+For each name, reserve the devices, run this worker from B and release them when it exits:
+
+```bash
+python -I tools/verify.py piece "$root" "$name" --prepared "$root/prepared" --prepared-id "$pin"
+```
+
+Exit 0 means the worker passed or skipped optional work under the budget. Call `verify.next_piece(root,
+prepared)` outside the reservation before queuing again. `None` means finished. Exit 3 means required
+work is deferred. A later worker may raise the cumulative cap with `--cap SECONDS`. Stop on every other
+nonzero exit. Render `report` separately. Keep `--run-id`, `--mem-floor` (GiB) and `--swap-limit` (pages)
+the same across workers. Their defaults are the offline digest, 22 and 262144.
+
+Names in order are `gpu`, `matvec` for Qwen4 only, `block:1` through the last planned block, any required
+`kl` and `kl-prompt-512` pairs, then `edges`. Each block runs A, B, B, A in one worker. The worker checks
+the next name, earlier receipts, input identities and live admission. It saves suite logs under
+`reservation-N/suite` and seals each result with its cumulative totals. The first hold charges preparation
+once. Later holds add active time and swap deltas from their own starts.
+
+Each final suite gets a fresh `final-N` record pointing to its reservation's logs. `complete` means that
+suite passed but another is due. Only the last pass closes the sequence. A suite that overruns the cap
+stays `stopped`. Raise the cap explicitly to retry that suite with new logs. Earlier passes still count.
+
+After admission, each final worker checks that the remaining suites fit. A completed piece run prices
+them by adding only their successful durations. Admission time counts against the cap but not towards
+suite estimates. If the source run timed the final tests together, each worker conservatively checks
+the full estimate because the individual costs are unknown.
+
+Only a sealed reservation counts. After confirming a kill, pass `reconcile_reason=reason` to `next_piece`
+and `--reconcile "$reason"` to the worker. If the last `piece.seal` is missing, repeat that piece in a
+new reservation even if `piece.json`, `end.json` or a block receipt already says it finished. An incomplete
+block restarts at A. The old logs and outcomes stay available for diagnosis. The recovery seal records
+the interruption and charges the earlier work without counting it as a pass.
+
+On Linux, a separate process stops the server or test command and its children if the worker
+dies. The next worker waits for cleanup. If another server owns the port, free it and retry the
+same piece. A port conflict does not count as a failure of either build.
+
+If `end.json` is missing, recovery uses the stop time and swap counter from a separate observer and
+the saved samples. It charges through reacquisition for any missing reading. A broken seal, changed
+evidence or a breached swap limit stops recovery. Time already used counts against the cap.
+
+### Freeze a comparison
+
+The reservation owner has exclusive access to the run directory. Load `offline.json` with the retained
+digest and obtain fresh eligibility from `plan.admit_reserved(guard)`. For synthetic observations use
+`plan.admit(inventory, a, b)`. Neither result authorizes execution. Once the builds and policy are verified:
+
+```python
+comparison, manifest = plan.comparison(
+    eligibility, run_id=run_id, build_a=build_a, build_b=build_b, toolchain=toolchain,
+    image=image, transport=transport, build=recipe, limits=digest(raw(root / "policy.json")),
+    floor_gib=floor_gib, swap_limit=swap_limit,
+)
+verify_resume.freeze(root, comparison, manifest, policy=raw(root / "policy.json"))
+```
+
+Use `digest`, `raw` and `publish` from `tools.verify_files`. Supply SHA-256 digests for both build trees,
+the toolchain and the image. The policy records the primary profile digest, model name, selected ordinals,
+claim, objective, cases, gates, limits and sample counts; its claim and objective must match the plan. The
+profile uses the selected physical IDs in order, the effective mask (`unset` for no mask), transport and
+build recipe. One-card blocks use their single selected device and its narrowed mask.
+
+`freeze` publishes `admission.json`, then `policy.json`, then `plan.json` (version 1) in the same directory.
+All are write-once. The admission file has two keys: `comparison_sha256` hashes the exact intended `plan.json`
+bytes, and `manifest` holds the fixture object. If publication stops between files, retry `freeze` with the
+identical comparison and policy. The saved manifest suffices when the caller omits it.
+
+`Comparison.fixtures` hashes only the canonical JSON bytes of `manifest`. Its keys are `version` 1,
+`offline_sha256` equal to the retained digest, `target` from `dataclasses.asdict(eligibility.target)` and
+`draft_sha256` equal to the lowercase SHA-256 of the drafter or null when absent. `Comparison.argv` preserves
+the planning arguments, starting with `plan`, which requires both files on recovery. Receipts use the
+digest of `plan.json`.
+
+On resume, reload the offline plan, repeat admission and rebuild the comparison with the original run ID.
+Pass it to `verify_resume.progress(root, comparison)` under the guard. A changed admission, policy or offline
+file blocks recovery. Free memory is checked afresh and stays outside the comparison identity.
+
 ## Checking a change
 
 [`tools/check.py`](../tools/check.py) runs levels 2 to 7 for one change, from its checkout (B) against main's
@@ -280,6 +599,45 @@ the runner checkout's `.venv` when present (`uv sync --locked`), otherwise the c
 Before queuing work, run the same command with `--preflight-only`. It needs no GPU. A normal check repeats
 preflight before step 2. `--no-served` omits the server and edge inputs. A claim still needs its long prompt
 even if `--skip` excludes that edge.
+
+### Checking in separate reservations
+
+From B, use the reviewed runner and two clean, built checkouts as for [a comparison](#planning-a-comparison-offline).
+Prepare once without devices. Keep the last line of output, the preparation digest, separately.
+
+```bash
+root=$HOME/check-run
+runner=../main
+python=$runner/.venv/bin/python
+script=$runner/tools/verify.py
+"$python" -I "$script" plan --check --a "$runner" --model /path/to/first.gguf --out "$root"
+```
+
+Pass the claim, rounding, edge skips, engine arguments, test profile, Qwen4 paths and baseline options at
+preparation. Use `--runner .` and B's interpreter and script to test a reviewed candidate runner.
+The plan lists the configurations for admission. The check decides how often to run each one.
+With `pin` set to the saved digest, ask for the next operation outside each reservation:
+
+```bash
+"$python" -I "$script" next "$root" --prepared "$root/prepared" --prepared-id "$pin"
+```
+
+Stop on any error or `done`. Otherwise set `name` to the printed name and run the
+[piece worker](#one-reservation-per-piece) once under a new reservation:
+
+```bash
+"$python" -I "$script" piece "$root" "$name" --prepared "$root/prepared" --prepared-id "$pin"
+```
+
+Release the devices before calling `next` again. It rebuilds `results.jsonl`, `events.jsonl` and `summary.md`
+from the saved checks. Each `reservation-N/suite` holds that operation's evidence. On failure call `next`
+for the failure report. After an interruption, start at `next`; a missing seal requires the same `--reconcile`
+reason on both commands. The check keeps each ABBA round, stored two-run screen and long comparison whole.
+Each round has both arms. If the host moves before `long` can use a stored result, the judge runs A again
+in the same reservation as B. A blocked check can resume on the same boot once the cause clears. A failed
+comparison or test stands.
+
+### Inputs and verdicts
 
 `--devices` is the required visible GPU count (1 or 2, default 2). Set `ZE_AFFINITY_MASK` to select a subset.
 The one-card edge uses the first entry of that mask, or device 0 without a mask. Use a fresh output directory.
@@ -327,7 +685,7 @@ served drafter are independent. DFlash needs
 | Step | What runs | Stops the change when |
 | --- | --- | --- |
 | 2. GPU tests | `ctest -L gpu` without `api_test`, `vision_test` and `encoder_test` | any fails |
-| 3. Quick round | one ABBA round, deployed: short, four, mixed, and a second when every B run of a scenario is slower than every A run. With main's stored runs, two B runs instead | a B run fails; B1 is slower than A1 by more than twice the scenario's spread (short 1.5%, four 10%, mixed 4%); or every B run of a scenario is slower than every A run after two rounds |
+| 3. Quick round | one ABBA round, deployed: short, four, mixed, and a second when every B run of a scenario is slower than every A run. With main's stored runs, two B runs first | a B run fails, or every B run of a scenario is slower than every A run after two rounds |
 | 4. Claim | `--claim decode`: a second round of the quick round's scenarios, and a third if some scenario's arms overlap. `prompt`: one round of long at one slot, judged on the first token. `near-full`: one round of long-two. `--rounding` adds `kl_test --ab` between both arms' dumps | no scenario is faster, or one is slower |
 | 5. Edges | `api_test`, `vision_test`, `encoder_test`; then same-tokens, long, long-two, one-card on B. Long also runs on main, or is compared with main's stored run. Step 4's long runs stand for step 5's | any fails; long's first token is over 1% later than main's |
 
@@ -348,8 +706,10 @@ time: `MemAvailable`, swap in use, the CPU governor, and each card's free memory
 ([ADR-0058](adr/0058-main-runs-are-stored-fresh-abba-decides.md)). A later check against the same commit, model,
 prompts, scenarios and `--baseline-key` uses them in place of main's runs, while the host is within 6 GiB of
 `MemAvailable`, 2 GiB of swap and 1 GiB of each card's free memory, the governor is the same, and under a quarter of
-the CPU is busy while the check runs nothing. Two B runs inside the stored runs' range, or past it by no more than the scenario's spread, pass. Two B
-runs slower than that lead to fresh ABBA rounds, and only those fail a change. A claim is always judged by fresh rounds.
+the CPU is busy while the check runs nothing. Two B runs inside the stored runs' range, or past it by no more
+than the scenario's spread (short 1.5%, four 10%, mixed 4%), pass. Two B runs slower than that lead to fresh
+ABBA rounds. The check judges speed on complete rounds. The per-run failures above still stop the check
+immediately. A claim is always judged by fresh rounds.
 
 A scenario's time is its slowest request's, from the first request sent. After two or three rounds, a scenario is
 faster when every B time beats every A time: with no real difference, the chance of that in a given direction is 1
