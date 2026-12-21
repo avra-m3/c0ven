@@ -564,7 +564,7 @@ def _calibration(
     if any(saved["inputs"].get(key) != inputs.get(key) for key in keys):
         return None
     before = _fingerprint(inputs, [])
-    source = verify_history.read(root)
+    source = verify_history.read(root, mock=verify_mock.enabled(inputs))
     if source is None:
         return None
     old = source.comparison

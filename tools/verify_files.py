@@ -123,6 +123,13 @@ def raw(path: Path, *, sync: bool = False) -> bytes:
     return data
 
 
+def check_policy(root: Path, limits: str, build: str, *, mock: bool) -> None:
+    """Check the frozen policy against its digest, build and offline mode before crediting evidence."""
+    policy = raw(root / "policy.json")
+    require(digest(policy) == limits, "policy changed")
+    require(parse(policy).get("simulated") is mock and (build == "mock") == mock, "verification mode changed")
+
+
 def draft_cache(name: str) -> bool:
     """Whether this relative name is a keyed draft expert binary, replaced by rename on a cache miss."""
     return re.fullmatch(r"mtp-experts-[0-9a-f]{16}-card[0-9]+\.bin", name) is not None

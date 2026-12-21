@@ -8,7 +8,7 @@ from typing import Any
 from tools import verify_budget as budget
 from tools import verify_final, verify_pieces
 from tools import verify_resume as resume
-from tools.verify_files import digest, encode, interrupted_attempts, parse, raw, require
+from tools.verify_files import check_policy, digest, encode, interrupted_attempts, parse, raw, require
 
 type Row = dict[str, Any]
 
@@ -144,11 +144,16 @@ def _timings(directory: Path, elapsed: float) -> tuple[dict[budget.Arm, budget.S
     return builds, legs
 
 
-def read(root: Path) -> Calibration | None:
-    """Validate one private run's admission, receipts and events. Raise ValueError or OSError on corruption."""
+def read(root: Path, *, mock: bool = False) -> Calibration | None:
+    """Read verified hardware timing history, or mock history only with explicit opt-in.
+    Return None without completed work. Mixed modes or corrupt evidence raise ValueError or OSError.
+    """
     try:
         plan = comparison(root)
         state = resume.progress(root, plan, publish=False)
+        simulated = parse(raw(root / "offline.json"))["inputs"].get("mock_port") is not None
+        check_policy(root, plan.limits, plan.profile.build, mock=simulated)
+        require(simulated == mock, "cannot mix mock and hardware history")
         if state.pending is not None or not state.completed:
             return None
         first_hold = root / "reservation-1/start.json"

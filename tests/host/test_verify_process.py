@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from tokenizers import Tokenizer, models
 
-from tools import check_ctest
+from tools import check_ctest, verify_history, verify_report
 
 pytestmark = pytest.mark.verify_process
 ROOT = Path(__file__).resolve().parents[2]
@@ -244,7 +244,7 @@ def check_round(root: Path, attempt: Path) -> None:
             assert f"| {arm} | {case} | {count} | {median:.3f} |" in summary
 
 
-def test_round_and_budget(job: Path):
+def test_mock_round_budget_and_hardware_refusal(job: Path):
     plan(job)
     pin = prepare(job)
     invoke(*piece(job, pin, "gpu"))
@@ -276,6 +276,25 @@ def test_round_and_budget(job: Path):
     invoke(*piece(capped, pin, "block:1", "--cap", "180"))
     invoke(*piece(capped, pin, "edges"))
     check_round(capped, capped / "block-1-attempt-1")
+    # Offline consumers cannot rely on the environment of the process that made the evidence.
+    with pytest.raises(ValueError, match="mock"):
+        verify_history.read(job)
+    for field, marker in (("policy.json", "simulated"), ("offline.json", "mock_port")):
+        for edit in (False, True):
+            copy = job.with_name(f"altered-{marker}-{edit}")
+            shutil.copytree(job, copy)
+            path = copy / field
+            data = read(path)
+            record = data["inputs"] if field == "offline.json" else data
+            if edit:
+                record[marker] = False
+            else:
+                del record[marker]
+            path.write_text(json.dumps(data))
+            with pytest.raises(ValueError, match="changed"):
+                verify_report.build(copy)
+            with pytest.raises(ValueError, match="changed"):
+                verify_history.read(copy)
 
 
 def test_unsealed_result(job: Path):

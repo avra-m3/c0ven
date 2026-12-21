@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from tools import verify_budget, verify_final, verify_pieces
-from tools.verify_files import digest, encode, interrupted_attempts, parse, raw, require
+from tools.verify_files import check_policy, digest, encode, interrupted_attempts, parse, raw, require
 
 Rec = dict[str, Any]
 
@@ -294,7 +294,7 @@ def _reservations(root: Path, offline_id: str) -> tuple[verify_pieces.Journal | 
     return journal, dict(status=row["status"], reason=_reason(row["reason"]))
 
 
-def _admission(root: Path, offline_id: str) -> str | None:
+def _admission(root: Path, offline_id: str, *, mock: bool) -> str | None:
     admission = root / "admission.json"
     comparison = root / "plan.json"
     frozen = comparison.exists(follow_symlinks=False)
@@ -308,11 +308,13 @@ def _admission(root: Path, offline_id: str) -> str | None:
     if not frozen:
         return None
     data = raw(comparison)
+    plan = parse(data)
     plan_id = digest(data)
     require(
-        digest(encode(manifest)) == parse(data)["fixtures"] and envelope["comparison_sha256"] == plan_id,
+        digest(encode(manifest)) == plan["fixtures"] and envelope["comparison_sha256"] == plan_id,
         "changed comparison or admission",
     )
+    check_policy(root, plan["limits"], plan["profile"]["build"], mock=mock)
     return plan_id
 
 
@@ -334,10 +336,10 @@ def _build(root: Path) -> tuple[Rec, str]:
     require(root.is_dir() and not root.is_symlink(), "expected a run directory")
     offline_data = raw(root / "offline.json")
     offline_id = digest(offline_data)
-    plan_id = _admission(root, offline_id)
-    journal, gpu = _reservations(root, offline_id)
     offline = parse(offline_data)
     inputs = offline["inputs"]
+    plan_id = _admission(root, offline_id, mock=inputs.get("mock_port") is not None)
+    journal, gpu = _reservations(root, offline_id)
     attempts = _attempts(root, plan_id, journal)
     decisions = verify_budget.decisions(root)
     cap = decisions[-1].cap if decisions else inputs["cap"]
