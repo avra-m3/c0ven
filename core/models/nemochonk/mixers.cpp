@@ -185,6 +185,19 @@ struct Mixers::Impl {
     if (rt.ncards() == 2) pair = std::make_unique<Pair>(rt, lib, 2 * ((rows - 1) / tile + 1));
   }
 
+  uint32_t validate_decode(uint32_t n, const StepPlan &batch) const {
+    if (!n || n > kRows || batch.nrows != n) throw std::invalid_argument("invalid Nano decode batch");
+    if (batch.window && !cards.front()->snapshots.ptr) throw std::invalid_argument("missing Nano window storage");
+    uint32_t last = 0;
+    for (uint32_t r = 0; r < n; ++r) {
+      const auto &row = batch.rows[r];
+      if (row.pos >= context || row.pos >= mapped.at(row.slot) * KV_PAGE_CELLS)
+        throw std::invalid_argument("unmapped Nano decode row");
+      last = std::max(last, row.pos);
+    }
+    return last;
+  }
+
   template <unsigned count>
   void run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *const *normalized,
            uint16_t *const *output, const GdpCapture *diagnostics, uint32_t slot,
@@ -451,6 +464,7 @@ void Mixers::run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool pr
 
 void Mixers::prepare_decode(uint32_t rows, const StepPlan &batch) {
   auto &m = *impl_;
+  m.validate_decode(rows, batch);
   auto *decode = static_cast<StepPlan *>(m.step.ptr);
   *decode = batch;
   auto *plan = static_cast<Plans *>(m.plans.ptr);
@@ -464,14 +478,8 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
   if (count != cards.size() || !n || n > max_rows || schedule_index >= cards.front()->layers.size())
     throw std::invalid_argument("invalid Nano mixer run");
   if (batch) {
-    if (prompt || n > kRows || batch->nrows != n) throw std::invalid_argument("invalid Nano decode batch");
-    if (batch->window && !cards.front()->snapshots.ptr) throw std::invalid_argument("missing Nano window storage");
-    for (uint32_t r = 0; r < n; ++r) {
-      const auto &row = batch->rows[r];
-      if (row.pos >= context || row.pos >= mapped.at(row.slot) * KV_PAGE_CELLS)
-        throw std::invalid_argument("unmapped Nano decode row");
-      pos = std::max(pos, row.pos);
-    }
+    if (prompt) throw std::invalid_argument("invalid Nano decode batch");
+    pos = std::max(pos, validate_decode(n, *batch));
   } else if (n > context || pos > context - n || (!prompt && n != 1) || pos + n > mapped.at(slot) * KV_PAGE_CELLS) {
     throw std::invalid_argument("invalid Nano mixer span");
   }

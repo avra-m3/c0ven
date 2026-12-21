@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -43,7 +44,7 @@ class Nano final : public Model, public NativeDraft {
   Residency weights;
   Connections hc;
   std::optional<Pair> pair;
-  std::array<std::optional<Pair>, kRows> decode_cache;
+  std::array<std::unique_ptr<Pair>, kRows> decode_cache;
   Pair *active_pair = nullptr;
   int32_t *host_tokens = nullptr;
   uint32_t *host_live = nullptr;
@@ -297,11 +298,12 @@ class Nano final : public Model, public NativeDraft {
         if (batch->rows[r].pos + 1 > MQA::budget) is_sparse = true;
     }
     const bool use_cache = can_cache && !is_sparse;
+    std::unique_ptr<Pair> recording;
     if (use_cache) {
       std::copy_n(tokens, n, host_tokens);
       *host_live = n;
       auto &slot_pair = decode_cache[n - 1];
-      if (slot_pair.has_value()) {
+      if (slot_pair) {
         mixers.prepare_decode(n, *batch);
         moe.prepare_decode(n, bench);
         const auto recorded = Clock::now();
@@ -343,9 +345,10 @@ class Nano final : public Model, public NativeDraft {
                      total.read_overlap_ms, total.join_ms, total.wall_ms);
         return;
       }
-      slot_pair.emplace(rt, lib, Moe::rounds);
-      slot_pair->begin();
-      active_pair = &*slot_pair;
+      // Keep an incomplete list private until its first submission has finished successfully.
+      recording = std::make_unique<Pair>(rt, lib, Moe::rounds);
+      recording->begin();
+      active_pair = recording.get();
       chain = active_pair;
     }
     struct RestorePair {
@@ -513,6 +516,7 @@ class Nano final : public Model, public NativeDraft {
     else
       for (uint32_t r = all ? 0 : n - 1; r < n; ++r) head(r, 1, r + 1 == n, nullptr, result, capture);
     for (uint32_t j = 0; j < routed; ++j) account(writers[j], moe.result(j));
+    if (recording) decode_cache[n - 1] = std::move(recording);
     if (parity) {
       if (batch) {
         for (uint32_t r = 0; r < n; ++r) parity->states(mixers, batch->rows[r].slot);
