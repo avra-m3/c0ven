@@ -13,8 +13,12 @@ def _routes(tokens: int, gpu: int, host: int) -> npt.NDArray[np.uint32]:
     rng = np.random.default_rng(342 + tokens)
     if tokens == 512:
         # Include a hot expert to exercise a full tile and a second, partial tile.
-        return np.stack([np.r_[0, rng.choice(511, 9, replace=False) + 1] if i < 73
-                         else rng.choice(512, 10, replace=False) for i in range(tokens)]).astype("<u4")
+        return np.stack(
+            [
+                np.r_[0, rng.choice(511, 9, replace=False) + 1] if i < 73 else rng.choice(512, 10, replace=False)
+                for i in range(tokens)
+            ]
+        ).astype("<u4")
     # Eight disjoint working sets exceed L2. Each token in a group shares the ten experts.
     if min(gpu, host, 512 - gpu - host) < 2:
         raise ValueError("need two experts per tier")
@@ -78,8 +82,9 @@ def _errors(label: str, result: np.ndarray, ref: np.ndarray) -> tuple[float, flo
     return np.sqrt(np.mean(diff * diff)) / rms, np.max(np.abs(diff)) / rms
 
 
-def _check(label: str, result: np.ndarray, ref: np.ndarray, weight: np.ndarray,
-           quantized: np.ndarray | None = None) -> tuple[float, ...]:
+def _check(
+    label: str, result: np.ndarray, ref: np.ndarray, weight: np.ndarray, quantized: np.ndarray | None = None
+) -> tuple[float, ...]:
     rel, peak = _errors(label, result, ref)
     if quantized is None:
         if not (rel <= 0.001 and peak <= 0.005):
@@ -159,15 +164,21 @@ def verify_products(model: Path, output: Path, layer: int, gpu: int, host: int) 
                 readback_act = _activate(y if a8 is None else a8[1])
             if min(counts) < 2:
                 raise ValueError("missing tier coverage")
-            print(f"FP32 tokens={tokens} w{w} values={y.size} gpu/host/disk={counts} "
-                  f"worst_rel_L2={worst[:, 0].max():.7g} worst_peak/RMS={worst[:, 1].max():.7g}")
+            print(
+                f"FP32 tokens={tokens} w{w} values={y.size} gpu/host/disk={counts} "
+                f"worst_rel_L2={worst[:, 0].max():.7g} worst_peak/RMS={worst[:, 1].max():.7g}"
+            )
             if a8 is not None:
-                print(f"A8 tokens={tokens} w{w} values={y.size} gpu/host/disk={counts} "
-                      f"worst_rel_L2={a8_max[0]:.7g} worst_peak/RMS={a8_max[1]:.7g} arithmetic={a8_max[2]:.7g}")
+                print(
+                    f"A8 tokens={tokens} w{w} values={y.size} gpu/host/disk={counts} "
+                    f"worst_rel_L2={a8_max[0]:.7g} worst_peak/RMS={a8_max[1]:.7g} arithmetic={a8_max[2]:.7g}"
+                )
         arithmetic = "" if chain_a8 is None else f" arithmetic={chain_max[2]:.7g}"
         limits = (0.001, 0.005) if chain_a8 is None else (0.02, 0.12)
         if not np.all(end_max <= limits):
             raise ValueError(f"end-to-end tokens={tokens} errors={end_max} limits={limits}")
-        print(f"chain {'FP16' if chain_a8 is None else 'A8'} tokens={tokens} values={chain.size} "
-              f"w2_worst_rel_L2={chain_max[0]:.7g} w2_worst_peak/RMS={chain_max[1]:.7g}{arithmetic} "
-              f"end_to_end_worst_rel_L2={end_max[0]:.7g} end_to_end_worst_peak/RMS={end_max[1]:.7g}")
+        print(
+            f"chain {'FP16' if chain_a8 is None else 'A8'} tokens={tokens} values={chain.size} "
+            f"w2_worst_rel_L2={chain_max[0]:.7g} w2_worst_peak/RMS={chain_max[1]:.7g}{arithmetic} "
+            f"end_to_end_worst_rel_L2={end_max[0]:.7g} end_to_end_worst_peak/RMS={end_max[1]:.7g}"
+        )
