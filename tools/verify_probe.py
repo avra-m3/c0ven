@@ -11,12 +11,12 @@ from typing import TYPE_CHECKING
 from engine import host
 from engine.gguf_files import shard_paths
 from engine.memory_plan import MemoryPlan, PlanError, PlanOptions
-from tools import check
+from tools import check, fixtures
 from tools.verify_files import digest, encode, parse, require
 from tools.verify_hardware import Arm, Card, Eligibility, Inventory, Resources, resolve
 
 if TYPE_CHECKING:
-    from tools.verify import Plan
+    from tools.verify import Plan, Prepared
 
 type Guard = Callable[[], int]
 _MASK = "ZE_AFFINITY_MASK"
@@ -186,7 +186,7 @@ class _Setup:
         return None, MemoryPlan(**row)
 
 
-def _draft(path: Path | None, model: Path, shards: tuple[str, ...]) -> str | None:
+def _draft(path: Path | None, model: Path, shards: tuple[str, ...], digests: fixtures.Digests) -> str | None:
     if path is None:
         return None
     if path == model:
@@ -197,15 +197,27 @@ def _draft(path: Path | None, model: Path, shards: tuple[str, ...]) -> str | Non
         require(not child.is_symlink(), "linked draft asset")
         if not child.is_dir():
             require(child.is_file(), "invalid draft asset")
-            files[str(child.relative_to(path))] = check.sha256(child)
+            files[str(child.relative_to(path))] = digests.digest(child.resolve(), child.stat())
     require(bool(files), "empty drafter")
     return digest(encode(files))
 
 
-def observe(plan: Plan, guard: Guard, commit: Callable[[Path], str]) -> Eligibility:
+def model_identity(plan: Plan, draft: Path | None, digests: fixtures.Digests) -> check.Rec:
+    """Verify model and draft bytes on CPU, reusing this preflight's digests. Raise ValueError on drift."""
+    inputs = plan.inputs
+    model = Path(inputs["model"])
+    shards = tuple(digests.digest(path.resolve(), path.stat()) for path in shard_paths(model))
+    require(list(shards) == inputs["shards"], "model shards changed")
+    return dict(shards=shards, draft=str(draft) if draft else None, draft_sha256=_draft(draft, model, shards, digests))
+
+
+def observe(
+    plan: Plan, guard: Guard, commit: Callable[[Path], str], *, prepared: Prepared | None = None
+) -> Eligibility:
     """Sample private eligibility inside an existing reservation. guard must raise on loss of the reservation
     or a failed safety check and return the ordinary RAM floor in bytes. commit checks a clean tree and returns
-    its SHA. Raise ValueError on drift or unsupported observations; I/O, guard and subprocess errors propagate.
+    its SHA. A trusted preparation replaces file hashing, never probes or memory planning.
+    Raise ValueError on drift or unsupported observations; I/O, guard and subprocess errors propagate.
     """
     inputs = plan.inputs
     a, b, model = (Path(inputs[key]) for key in ("a", "b", "model"))
@@ -223,7 +235,10 @@ def observe(plan: Plan, guard: Guard, commit: Callable[[Path], str]) -> Eligibil
 
     base, head = commit(a), commit(b)
     require((base, head) == (inputs["base"], inputs["head"]), "checkout changed")
-    shards = tuple(check.sha256(path) for path in shard_paths(model))
+    identity = (
+        prepared.checked(plan)["model"] if prepared is not None else model_identity(plan, None, fixtures.Digests())
+    )
+    shards = tuple(identity["shards"])
     require(list(shards) == inputs["shards"], "model shards changed")
     inventory = _inventory(_Checkout(a, mask, recheck))
     target = resolve(plan, inventory)
@@ -238,8 +253,14 @@ def observe(plan: Plan, guard: Guard, commit: Callable[[Path], str]) -> Eligibil
         require(all(type(n) is int and 0 <= n <= c.memory for n, c in zip(free, cards, strict=True)), "unknown VRAM")
         samples.append(free)
         setup = _Setup(checkout, inputs["profile"], inputs.get("engine_arg", []))
-        draft = setup.draft_dir(model)
-        arms.append((revision, setup, draft, _draft(draft, model, shards), replace(effective, visible=cards)))
+        if prepared is None:
+            draft = setup.draft_dir(model)
+            draft_sha = _draft(draft, model, shards, fixtures.Digests())
+        else:
+            # open_config checks each checkout's actual draft against this path.
+            draft = Path(identity["draft"]) if identity["draft"] else None
+            draft_sha = identity["draft_sha256"]
+        arms.append((revision, setup, draft, draft_sha, replace(effective, visible=cards)))
     # Both planners get one host snapshot and the lower measured availability on each card.
     ram = resources(tuple(map(min, *samples, strict=True)), floor)
     left, right = (

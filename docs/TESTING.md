@@ -388,9 +388,10 @@ uv run --locked python -m tools.verify report ./verify-run
 
 `run` takes the run directory, its `offline.json` or its `plan.json`. It holds an exclusive lock on the run
 directory, reads the portable host guard (22 GiB `MemAvailable` floor and a cumulative swap-page limit; override
-with `--mem-floor` and `--swap-limit`), admits the selected devices and both checkouts' memory plans, runs the
-required GPU tests, and compiles `policy.json` from the plan. It records build-tree, toolchain and image digests,
-then executes the scheduled ABBA blocks in order and the final tests. Each reservation keeps its GPU test logs and
+with `--mem-floor` and `--swap-limit`) and checks the model, test inputs, builds and cache on the CPU.
+It then probes the devices, checks both memory plans, runs the required GPU tests and compiles `policy.json`.
+It records build-tree, toolchain and image digests, then executes the scheduled ABBA blocks in order and the
+final tests. Each reservation keeps its GPU test logs and
 their outcome in its own `reservation-N` directory. If they fail, the report says so and the command exits with code 2.
 `resume` takes the run directory. It keeps completed blocks and restarts an interrupted
 block or one stopped by the memory guard or time cap from its first A leg, in a new attempt directory. All attempts
@@ -440,6 +441,13 @@ A local wrapper supplies its own lock, paths, admission, history and guards by c
 callback yields a `verify.Reservation` with the compiled policy, preflighted runner, GPU test result, identity
 digests, floor, swap limit, guard sampler, optional local timing history, reconciliation callback and
 final test callback. Without the last one the final tests stay `not run`.
+
+To prepare inputs before reserving devices, call `prepared = verify.prepare(plan, directory, floor_gib)`
+from B with a freshly loaded plan and a private output directory. A worker can reopen the plan with
+`verify.Prepared(data, trusted_sha256).restore(offline_path)`. Pass `prepared.data` privately and retain
+`prepared.sha256` separately. The worker checks file metadata and the environment before reuse. Under each
+reservation call `plan.admit_reserved(guard, prepared=prepared)` and pass the same preparation to
+`Reservation`. Device identity, available memory and both memory plans must pass again every time.
 
 ### Freeze a comparison
 

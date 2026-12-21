@@ -13,12 +13,13 @@ import math
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from importlib.machinery import PathFinder
 from pathlib import Path
 from subprocess import PIPE, Popen
@@ -303,6 +304,9 @@ class Plan:
     budget: Budget
     contracts: tuple[Served, ...] = ()
     calibration: verify_history.Calibration | None = None
+    # Loading history already verifies the local builds. These results never enter offline.json.
+    verified_artifacts: bytes | None = field(default=None, compare=False, repr=False)
+    seed_identity: str | None = field(default=None, compare=False, repr=False)
 
     @property
     def inputs(self) -> check.Rec:
@@ -356,10 +360,15 @@ class Plan:
         """Check the enclosing inventory and both arms under reservation. See verify_hardware.admit for errors."""
         return verify_hardware.admit(self, inventory, a, b)
 
-    def admit_reserved(self, guard: verify_probe.Guard) -> verify_hardware.Eligibility:
-        """Probe both builds under the caller's reservation. See verify_probe.observe for guard and errors."""
-        require(_assemble(self.inputs) == self, "offline plan changed")
-        return verify_probe.observe(self, guard, _commit)
+    def admit_reserved(
+        self, guard: verify_probe.Guard, *, prepared: Prepared | None = None
+    ) -> verify_hardware.Eligibility:
+        """Probe both builds under reservation. Check a trusted preparation or verify inputs from scratch.
+        See verify_probe.observe for guard and errors.
+        """
+        if prepared is None:
+            require(_assemble(self.inputs) == self, "offline plan changed")
+        return verify_probe.observe(self, guard, _commit, prepared=prepared)
 
     def profile(
         self,
@@ -401,6 +410,7 @@ class Plan:
         limits: str,
         floor_gib: float,
         swap_limit: int,
+        prepared: Prepared | None = None,
     ) -> tuple[Comparison, bytes]:
         """Return the planned comparison and its private admission manifest for verify_resume.freeze.
 
@@ -426,7 +436,7 @@ class Plan:
         inputs = self.inputs
         served = self.all_served
         require(len(served) == len(profiles), "missing served contract")
-        seed, seed_files = _cache(inputs)
+        seed, seed_files = _cache(inputs) if prepared is None else prepared.checked(self)["cache"]
         comparison = Comparison(
             run_id=run_id,
             base=inputs["base"],
@@ -511,7 +521,7 @@ def _final_steps(inputs: check.Rec) -> tuple[str, ...]:
 
 
 def _calibration(
-    inputs: check.Rec, selection: Selection, cases: tuple[Case, ...], contracts: tuple[Served, ...]
+    inputs: check.Rec, selection: Selection, cases: tuple[Case, ...], contracts: tuple[Served, ...], verified: check.Rec
 ) -> verify_history.Calibration | None:
     if not inputs.get("history"):
         return None
@@ -522,18 +532,16 @@ def _calibration(
         return None
     if any(saved["inputs"].get(key) != inputs.get(key) for key in keys):
         return None
+    before = _fingerprint(inputs, [])
     source = verify_history.read(root)
     if source is None:
         return None
     old = source.comparison
+    verified.update(_artifacts(inputs), identity=before)
     if (
         old.profile.host != verify_probe.host_identity()
         or old.profile.build != "release"
-        or old.build_a != _build_digest(Path(inputs["a"]))
-        or old.build_b != _build_digest(Path(inputs["b"]))
-        or old.toolchain != _toolchain_digest()
-        or old.image != _image_digest()
-        or dict(old.seed_files) != _cache(inputs)[1]
+        or not _matches(old, verified)
     ):
         return None
     if old.final != _final_steps(inputs):
@@ -584,14 +592,14 @@ def _assemble(inputs: check.Rec) -> Plan:
     long_digests = {name: check.sha256(_ROOT / "reference" / name) for name in _LONG_FILES}
     require(inputs.get("long") == long_digests, "long references changed")
     seed = inputs.get("seed")
+    seed_identity = None
     if seed is None:
         require(inputs.get("seed_files") in (None, {}), "unexpected seed files")
     else:
         require(type(seed) is str and Path(seed).is_absolute(), "invalid seed path")
+        seed_identity = _seed_identity(Path(seed))
         require(files(Path(seed)) == inputs.get("seed_files"), "seed changed")
     selection = select(inputs["devices"], inputs["mask"], inputs["description"])
-    target, cap = inputs["target"], inputs["cap"]
-    require(type(target) is float and (cap is None or type(cap) is float), "invalid budget")
     reference = (_ROOT / "reference/messages.jsonl").read_bytes()
     require(digest(reference) == inputs["messages"], "reference messages changed")
     messages: dict[str, check.Rec] = {(row := json.loads(line))["id"]: row for line in reference.splitlines() if line}
@@ -611,7 +619,21 @@ def _assemble(inputs: check.Rec) -> Plan:
         )
         for group in verify_budget.groups(cases)
     )
-    calibration = _calibration(inputs, selection, cases, contracts)
+    verified: check.Rec = {}
+    calibration = _calibration(inputs, selection, cases, contracts, verified)
+    plan = _priced(inputs, selection, cases, contracts, calibration)
+    return replace(plan, verified_artifacts=encode(verified) if verified else None, seed_identity=seed_identity)
+
+
+def _priced(
+    inputs: check.Rec,
+    selection: Selection,
+    cases: tuple[Case, ...],
+    contracts: tuple[Served, ...],
+    calibration: verify_history.Calibration | None,
+) -> Plan:
+    target, cap = inputs["target"], inputs["cap"]
+    require(type(target) is float and (cap is None or type(cap) is float), "invalid budget")
     history = calibration.history if calibration else None
     # Older prebuilt runs include both build checks in the admission time without a per-arm split.
     built: frozenset[verify_budget.Arm] = frozenset(("A", "B")) if history and not history.builds else frozenset()
@@ -750,6 +772,7 @@ class Reservation:
     history: verify_budget.History | None = None
     reconcile: Callable[[Attempt], tuple[Literal["interrupted", "baseline", "candidate", "guard"], str]] | None = None
     finish: Callable[[Plan, Path], None] | None = None
+    prepared: Prepared | None = None
 
 
 def _admitted(root: Path, offline: Plan, run_id: str, held: Reservation) -> tuple[Comparison, Boundary]:
@@ -779,6 +802,7 @@ def _admitted(root: Path, offline: Plan, run_id: str, held: Reservation) -> tupl
         limits=limits,
         floor_gib=held.floor_gib,
         swap_limit=held.swap_limit,
+        prepared=held.prepared,
     )
     require(
         row.get("version") == 1
@@ -1114,10 +1138,13 @@ def _standalone_guard(
     lock_fd: int,
     resume_cap: float | None,
     history: verify_budget.History | None,
+    build_ns: int,
 ) -> Generator[tuple[HostGuard, Callable[[], Boundary], Path]]:
     # Include the cost of cleanup and interruptions outside the leg boundaries.
-    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+    # Matching timing history verifies both builds during load, before opening the accounting log.
+    boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - build_ns
     tracker = HostGuard.start(floor_gib, swap_limit)
+    tracker.started_ns -= build_ns
     rows = verify_budget.decisions(root)
     if resume_cap is not None:
         _check_increase(rows, resume_cap)
@@ -1179,7 +1206,7 @@ def _standalone_guard(
             publish(directory / "end.json", encode(asdict(tracker.boundary())))
 
 
-def _build_digest(tree: Path) -> str:
+def _build_files(tree: Path) -> tuple[Path, ...]:
     build = tree / "build"
     require(build.is_dir() and not build.is_symlink(), "missing build directory")
     require((tree / ".venv/bin/python").is_file(), "missing checkout environment")
@@ -1189,11 +1216,16 @@ def _build_digest(tree: Path) -> str:
     require(bool(libraries), "missing engine library")
     tests = (path for path in (core / "tests").iterdir() if path.is_file() and os.access(path, os.X_OK))
     kernels = (path for path in (build / "kernels").rglob("*") if path.suffix in {".bin", ".spv", ".options"})
-    manifest: dict[str, str] = {}
-    for path in (*libraries, *tests, *kernels):
+    paths = (*libraries, *tests, *kernels)
+    for path in paths:
         require(path.is_file() and path.resolve().is_relative_to(build.resolve()), "invalid build artifact")
-        manifest[path.relative_to(build).as_posix()] = check.sha256(path)
-    return files_digest(manifest)
+    return paths
+
+
+def _build_digest(tree: Path) -> str:
+    return files_digest(
+        {path.relative_to(tree / "build").as_posix(): check.sha256(path) for path in _build_files(tree)}
+    )
 
 
 def _tool_version(command: list[str]) -> str:
@@ -1231,14 +1263,16 @@ def _image_digest() -> str:
     )
 
 
-def _check_args(offline: Plan, out: Path, target: verify_hardware.Target, floor_gib: float) -> argparse.Namespace:
+def _check_args(
+    offline: Plan, out: Path, target: verify_hardware.Target | None, floor_gib: float
+) -> argparse.Namespace:
     inputs = offline.inputs
     skips = [f"{name}={reason}" for name, reason in sorted(inputs.get("skips", {}).items())]
     return argparse.Namespace(
         a=Path(inputs["a"]),
         out=out,
         model=Path(inputs["model"]),
-        devices=len(target.cards),
+        devices=len(target.cards) if target else 0,
         test_profile=inputs["profile"],
         skip=skips,
         engine_arg=list(inputs.get("engine_arg", [])),
@@ -1284,8 +1318,175 @@ def run_final_tests(out: Path, runner: check.Check, plan: Plan) -> None:
         raise ValueError(f"required final tests failed: {exc}") from exc
 
 
+def _artifacts(inputs: check.Rec) -> check.Rec:
+    started = time.monotonic_ns()
+    build_a = _build_digest(Path(inputs["a"]))
+    middle = time.monotonic_ns()
+    build_b = _build_digest(Path(inputs["b"]))
+    finished = time.monotonic_ns()
+    return dict(
+        build_a=build_a,
+        build_b=build_b,
+        toolchain=_toolchain_digest(),
+        image=_image_digest(),
+        cache=_cache(inputs),
+        build_ns=finished - started,
+        seconds={"A": (middle - started) / 1e9, "B": (finished - middle) / 1e9},
+    )
+
+
+def _matches(old: Comparison, verified: check.Rec) -> bool:
+    return (old.build_a, old.build_b, old.toolchain, old.image) == (
+        verified["build_a"],
+        verified["build_b"],
+        verified["toolchain"],
+        verified["image"],
+    ) and dict(old.seed_files) == verified["cache"][1]
+
+
+def _identity(path: Path) -> tuple[str, int, int, int, int, int]:
+    info = path.stat()
+    return str(path.resolve()), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _seed_identity(seed: Path) -> str:
+    return digest(encode({str(p): _identity(p) for p in seed.rglob("*") if not p.is_dir()}))
+
+
+def _fingerprint(inputs: check.Rec, extra: list[str], draft: str | None = None) -> str:
+    """Check membership as well as inode metadata: adding a kernel or an encoder answer changes the run."""
+    a, b, model = (Path(inputs[key]) for key in ("a", "b", "model"))
+    paths = set(shard_paths(model))
+    paths.update(Path(name) for name in extra)
+    paths.update(_ROOT / name for name in _TRACKED)
+    for tree in (a, b):
+        paths.update(_build_files(tree))
+        paths.add(tree / ".venv/bin/python")
+    directories = {b / "reference", Path(os.environ.get("FLASH_REF_DIR", b / "reference"))}
+    if draft and Path(draft) != model:
+        directories.add(Path(draft))
+    for key in ("history", "seed"):
+        if inputs.get(key):
+            directories.add(Path(inputs[key]))
+    inherited = os.getenv("ENGINE_CACHE_DIR") or os.getenv("ENGINE_MTP_CACHE_DIR")
+    if inherited and not inputs.get("seed"):
+        directories.add(Path(inherited))
+    for directory in directories:
+        paths.update(path for path in directory.rglob("*") if not path.is_dir())
+    tools = {name: shutil.which(name) for name in ("cmake", "ninja", "c++", "ocloc", "ctest")}
+    paths.update(Path(name) for name in tools.values() if name)
+    env = {key: value for key, value in os.environ.items() if key.startswith(("FLASH_", "QWEN4_"))}
+    for key in (
+        "CHECK_MODEL",
+        "ENGINE_CACHE_DIR",
+        "ENGINE_MTP_CACHE_DIR",
+        "C0VEN_VERIFY_IMAGE",
+        "ENGINE_UNLOCKED_ARENA",
+    ):
+        env[key] = os.environ.get(key, "")
+    return digest(
+        encode(
+            dict(
+                host=verify_probe.host_identity(),
+                python=platform.python_version(),
+                env=env,
+                paths={str(p): _identity(p) for p in paths},
+            )
+        )
+    )
+
+
+@dataclass(frozen=True)
+class Prepared:
+    """Private CPU results for one loaded plan. A separate process must receive the digest independently.
+    No live device observation or authorization is retained. Recheck before each use.
+    """
+
+    data: bytes
+    sha256: str
+
+    def restore(self, offline: Path) -> Plan:
+        """Reopen the bound offline.json in a worker without repeating preflight, hashes or history replay.
+        Supply the original path and a separately trusted preparation digest. Drift raises ValueError or OSError.
+        """
+        require(digest(self.data) == self.sha256, "preparation changed")
+        row = parse(self.data)
+        data = raw(offline)
+        require(digest(data) == row["plan"], "offline plan changed")
+        saved = parse(data)
+        inputs = saved["inputs"]
+        require(_runner(Path(inputs["runner_root"])) == inputs["runner"], "runner commit changed")
+        selection = select(inputs["devices"], inputs["mask"], inputs["description"])
+        contracts = tuple(verify_history.served(s) for s in saved.get("contracts", [saved["served"]]))
+        cases = tuple(
+            Case(**(case | {"setup": Setup(**case["setup"])}))
+            for block in saved["budget"]["blocks"]
+            for case in block["cases"]
+        )
+        history = row["history"]
+        calibration = verify_history.Calibration.restore(Path(inputs["history"]), history) if history else None
+        plan = _priced(inputs, selection, cases, contracts, calibration)
+        self.checked(plan)
+        return plan
+
+    def checked(self, plan: Plan) -> check.Rec:
+        """Return a fresh copy after cheap identity checks. Raise ValueError or OSError on drift."""
+        require(digest(self.data) == self.sha256, "preparation changed")
+        row = parse(self.data)
+        require(row["plan"] == plan.plan_id, "prepared for a different plan")
+        require(
+            _fingerprint(plan.inputs, row["extra"], row["model"]["draft"]) == row["identity"], "prepared inputs changed"
+        )
+        return row
+
+
+def prepare(offline: Plan, directory: Path, floor_gib: float) -> Prepared:
+    """Preflight a freshly loaded plan from B without device access. Use a private output directory.
+    Return reusable input identities, not admission. Invalid inputs raise check.Stop, ValueError or OSError.
+    """
+    inputs = offline.inputs
+    b = Path(inputs["b"])
+    require(Path.cwd().resolve() == b, "run from the candidate checkout")
+    before = _fingerprint(inputs, [])
+    if seed := inputs.get("seed"):
+        require(_seed_identity(Path(seed)) == offline.seed_identity, "seed changed since loading")
+    if offline.verified_artifacts:
+        artifacts = parse(offline.verified_artifacts)
+        require(artifacts.pop("identity") == before, "inputs changed after history verification")
+    else:
+        artifacts = _artifacts(inputs)
+    runner = check.Check(_check_args(offline, directory, None, floor_gib))
+    runner.preflight()
+    state = runner.preflight_state()
+    drafts = {config["configured_draft_path"] for config in state["configured"].values()}
+    require(len(drafts) <= 1, "drafter changed")
+    name = next(iter(drafts), None)
+    model = verify_probe.model_identity(offline, Path(name) if name else None, runner.input_digests)
+    if offline.calibration:
+        require(_matches(offline.calibration.comparison, artifacts), "build or cache differs from timing history")
+    extra = sorted(runner.input_digests.entries)
+    identity = _fingerprint(inputs, extra, name)
+    for path, entry in runner.input_digests.entries.items():
+        require(
+            cast(check.Rec, entry)["identity"] == list(_identity(Path(path))[1:]), "asset changed during preparation"
+        )
+    require(before == _fingerprint(inputs, []), "inputs changed during preparation")
+    data = encode(
+        dict(
+            plan=offline.plan_id,
+            identity=identity,
+            extra=extra,
+            preflight=state,
+            model=model,
+            history=offline.calibration.snapshot() if offline.calibration else None,
+            **artifacts,
+        )
+    )
+    return Prepared(data, digest(data))
+
+
 @contextmanager
-def _standalone_reservation(
+def _standalone_run(
     root: Path,
     offline: Plan,
     *,
@@ -1305,84 +1506,92 @@ def _standalone_reservation(
             lock_fd=lock_fd,
             resume_cap=resume_cap,
             history=offline.calibration.history if offline.calibration else None,
+            build_ns=parse(offline.verified_artifacts)["build_ns"] if offline.verified_artifacts else 0,
         ) as held,
     ):
         tracker, sample, directory = held
-        eligible = offline.admit_reserved(tracker.guard)
-        target = eligible.target
-        transport = "staged" if all(card.host_flag_polling for card in target.cards) else "peer"
-        build = "release"
-        calibration = offline.calibration
-        if calibration:
-            require(
-                calibration.target == encode(asdict(target))
-                and calibration.draft == eligible.draft_digest
-                and calibration.history.profile == offline.profile(0, target, target.inventory, transport, build),
-                "live hardware or draft differs from timing history",
-            )
-        previous_mask = os.environ.get("ZE_AFFINITY_MASK")
-        if target.mask is not None:
-            os.environ["ZE_AFFINITY_MASK"] = target.mask
         try:
-            inputs = offline.inputs
-            b = Path(inputs["b"])
-            require(Path.cwd().resolve() == b, "run from the candidate checkout")
-            # CTest refuses to reuse a result file, so each reservation keeps its own GPU test logs.
-            runner = check.Check(_check_args(offline, directory, target, floor_gib))
-            try:
-                runner.preflight()
-                runner.step2()
-            except check.Stop as exc:
-                publish(directory / "gpu-tests.json", encode(dict(status="failed", reason=str(exc))))
-                raise ValueError(f"required GPU tests failed: {exc}") from exc
-            publish(directory / "gpu-tests.json", encode(dict(status="passed", reason="")))
-            started = time.monotonic_ns()
-            build_a = _build_digest(Path(inputs["a"]))
-            middle = time.monotonic_ns()
-            build_b = _build_digest(b)
-            finished = time.monotonic_ns()
-            runner.build_seconds = {"A": (middle - started) / 1e9, "B": (finished - middle) / 1e9}
-            toolchain = _toolchain_digest()
-            image = _image_digest()
-            if calibration:
-                old = calibration.comparison
-                require(
-                    (build_a, build_b, toolchain, image) == (old.build_a, old.build_b, old.toolchain, old.image)
-                    and _cache(inputs)[1] == dict(old.seed_files),
-                    "build or cache differs from timing history",
-                )
-            data = offline.make_policy(eligible, transport=transport, build=build)
-            reconcile: Callable[[Attempt], tuple[Literal["interrupted", "candidate", "guard"], str]] | None = None
-            if reconcile_reason is not None:
-                reason = reconcile_reason.strip()
+            prepared = prepare(offline, directory, floor_gib)
+        except check.Stop as exc:
+            publish(directory / "gpu-tests.json", encode(dict(status="failed", reason=str(exc))))
+            raise ValueError(f"required GPU tests failed: {exc}") from exc
+        with _standalone_reservation(
+            offline, prepared, tracker, sample, directory, reconcile_reason=reconcile_reason
+        ) as reservation:
+            yield reservation
 
-                def interrupted(_attempt: Attempt) -> tuple[Literal["interrupted", "candidate", "guard"], str]:
-                    return ("interrupted", reason)
 
-                reconcile = interrupted
-            yield Reservation(
-                eligibility=eligible,
-                build_a=build_a,
-                build_b=build_b,
-                toolchain=toolchain,
-                image=image,
-                transport=transport,
-                build=build,
-                policy=_BytesPolicy(data, offline.objective),
-                runner=runner,
-                gpu_passed=True,
-                floor_gib=floor_gib,
-                swap_limit=swap_limit,
-                boundary=sample,
-                history=calibration.history if calibration else None,
-                reconcile=reconcile,
-                finish=lambda plan, out: run_final_tests(out, runner, plan),
-            )
-        finally:
-            if previous_mask is None:
-                os.environ.pop("ZE_AFFINITY_MASK", None)
-            else:
-                os.environ["ZE_AFFINITY_MASK"] = previous_mask
+@contextmanager
+def _standalone_reservation(
+    offline: Plan,
+    prepared: Prepared,
+    tracker: HostGuard,
+    sample: Callable[[], Boundary],
+    directory: Path,
+    *,
+    reconcile_reason: str | None,
+) -> Generator[Reservation]:
+    floor_gib, swap_limit = tracker.floor_gib, tracker.swap_limit
+    eligible = offline.admit_reserved(tracker.guard, prepared=prepared)
+    target = eligible.target
+    transport = "staged" if all(card.host_flag_polling for card in target.cards) else "peer"
+    build = "release"
+    calibration = offline.calibration
+    if calibration:
+        require(
+            calibration.target == encode(asdict(target))
+            and calibration.draft == eligible.draft_digest
+            and calibration.history.profile == offline.profile(0, target, target.inventory, transport, build),
+            "live hardware or draft differs from timing history",
+        )
+    previous_mask = os.environ.get("ZE_AFFINITY_MASK")
+    if target.mask is not None:
+        os.environ["ZE_AFFINITY_MASK"] = target.mask
+    try:
+        saved = prepared.checked(offline)
+        # CTest refuses to reuse a result file, so each reservation keeps its own GPU test logs.
+        runner = check.Check(_check_args(offline, directory, target, floor_gib))
+        runner.use_preflight(saved["preflight"])
+        try:
+            runner.step2()
+        except check.Stop as exc:
+            publish(directory / "gpu-tests.json", encode(dict(status="failed", reason=str(exc))))
+            raise ValueError(f"required GPU tests failed: {exc}") from exc
+        publish(directory / "gpu-tests.json", encode(dict(status="passed", reason="")))
+        runner.build_seconds = saved["seconds"]
+        data = offline.make_policy(eligible, transport=transport, build=build)
+        reconcile: Callable[[Attempt], tuple[Literal["interrupted", "candidate", "guard"], str]] | None = None
+        if reconcile_reason is not None:
+            reason = reconcile_reason.strip()
+
+            def interrupted(_attempt: Attempt) -> tuple[Literal["interrupted", "candidate", "guard"], str]:
+                return ("interrupted", reason)
+
+            reconcile = interrupted
+        yield Reservation(
+            eligibility=eligible,
+            build_a=saved["build_a"],
+            build_b=saved["build_b"],
+            toolchain=saved["toolchain"],
+            image=saved["image"],
+            prepared=prepared,
+            transport=transport,
+            build=build,
+            policy=_BytesPolicy(data, offline.objective),
+            runner=runner,
+            gpu_passed=True,
+            floor_gib=floor_gib,
+            swap_limit=swap_limit,
+            boundary=sample,
+            history=calibration.history if calibration else None,
+            reconcile=reconcile,
+            finish=lambda plan, out: run_final_tests(out, runner, plan),
+        )
+    finally:
+        if previous_mask is None:
+            os.environ.pop("ZE_AFFINITY_MASK", None)
+        else:
+            os.environ["ZE_AFFINITY_MASK"] = previous_mask
 
 
 def _run_root(path: Path) -> tuple[Path, Path]:
@@ -1410,13 +1619,12 @@ def run_standalone(
     """
     root, offline_path = _run_root(path)
     expected_id = plan_id or digest(raw(offline_path))
-    offline = load(offline_path, expected_id)
     try:
         return execute_plan(
             root,
             expected_id,
-            run_id or offline.plan_id,
-            lambda plan: _standalone_reservation(
+            run_id or expected_id,
+            lambda plan: _standalone_run(
                 root,
                 plan,
                 floor_gib=floor_gib,
