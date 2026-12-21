@@ -545,7 +545,8 @@ dies. The next worker waits for cleanup. If another server owns the port, free i
 same piece. A port conflict does not count as a failure of either build.
 
 If `end.json` is missing, recovery uses the stop time and swap counter from a separate observer and
-the saved samples. It charges through reacquisition for any missing reading. A broken seal, changed
+the saved samples. If the observer left no record and swap moved, recovery stops: the next reading
+includes work by other jobs. With no movement it charges only time through reacquisition. A broken seal, changed
 evidence or a breached swap limit stops recovery. Time already used counts against the cap.
 
 ### Freeze a comparison

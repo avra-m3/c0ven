@@ -1203,6 +1203,8 @@ def _recover_reservation(directory: Path, tracker: HostGuard) -> Boundary:
     now = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     detection = directory / "detected.json"
     stop_pages = tracker.started_pages
+    if "piece" in start and not detection.exists(follow_symlinks=False) and pages != stop_pages:
+        raise ValueError("missing stop counter: cannot separate this reservation's swap from later jobs")
     if detection.exists(follow_symlinks=False):
         observed = parse(raw(detection))
         detected = observed.get("boot_ns")
@@ -1210,7 +1212,7 @@ def _recover_reservation(directory: Path, tracker: HostGuard) -> Boundary:
             raise ValueError("invalid reservation stop time")
         now = detected
         if "piece" in start:
-            stop_pages = observed.get("pswpout", stop_pages)
+            stop_pages = observed.get("pswpout")
             require(type(stop_pages) is int and pages <= stop_pages <= tracker.started_pages, "invalid stop counter")
     elapsed = 0.0
     total = 0

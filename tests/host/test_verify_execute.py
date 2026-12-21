@@ -36,6 +36,22 @@ REVISION = "a" * 40
 CTEST, GPU_TESTS = check.Check.ctest, check.Check.step2
 
 
+def test_unknown_worker_stop_does_not_charge_the_next_job(tmp_path: Path):
+    start = dict(
+        host=verify.verify_probe.host_identity(),
+        piece={},
+        boot_ns=0,
+        pswpout=100,
+        boundary=dict(eligible=True, elapsed=0, pages=10),
+    )
+    (tmp_path / "start.json").write_bytes(encode(start))
+    tracker = verify.HostGuard(1, 2000, 0, 900, verify_resume.Boundary(True, 0, 0))
+    with pytest.raises(ValueError, match="missing stop counter"):
+        verify._recover_reservation(tmp_path, tracker)  # pyright: ignore[reportPrivateUsage]
+    (tmp_path / "detected.json").write_bytes(encode(dict(boot_ns=1, pswpout=123)))
+    assert verify._recover_reservation(tmp_path, tracker).pages == 33  # pyright: ignore[reportPrivateUsage]
+
+
 def _plan(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
