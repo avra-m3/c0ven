@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from pathlib import Path
 
 from engine.api.interface import PAGE_CELLS, OpenConfig, Tensor
@@ -26,10 +27,10 @@ def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -
     if cards != 2:
         return None
     try:
-        table = read_table(model, draft=False)
+        read_table(model, draft=True)
     except OSError, ValueError, KeyError, TypeError:
         return None
-    return model if any(t.name.startswith("mtp_") for t in table.tensors) else None
+    return model
 
 
 def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> CheckpointRule:
@@ -76,6 +77,8 @@ def open_config(
         )
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise PlanError(f"{model}: {exc}") from exc
+    if options.context == 0:
+        options = replace(options, context=memory.trained_context)
     chunk = min(options.context, 2368)
     mp = memory_plan(memory, options, prompt_chunk=chunk)
     config = OpenConfig(
