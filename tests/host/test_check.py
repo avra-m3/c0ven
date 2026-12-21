@@ -24,8 +24,6 @@ from tools.check import (
     apart,
     draft_acceptance,
     drift,
-    far_apart,
-    gain,
     past_stored,
     reference_body,
     run_scenario,
@@ -37,8 +35,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def run(arm: str, seconds: dict[str, float], swapped: int = 0) -> Run:
-    r = Run(1, arm, "deployed", tuple(seconds), swapped_pages=swapped)
-    r.requests = [{"scenario": s, "seconds": t, "ttft": t / 10, "decode_tps": 50.0} for s, t in seconds.items()]
+    r = Run(1, arm, "deployed", tuple(seconds), swapped_pages=swapped, configured="off", drafter="off")
+    r.requests = [
+        {"scenario": s, "seconds": t, "ttft": t / 10, "decode_tps": 500 / t, "tokens": 512} for s, t in seconds.items()
+    ]
     return r
 
 
@@ -58,9 +58,9 @@ def test_long_first_token_allows_one_percent(monkeypatch: pytest.MonkeyPatch, tm
     ("claim", "operations", "cached"),
     [
         ("decode", "quick-2 kl edges long long-two", False),
-        ("decode", "quick-1 quick-2 kl edges long long-two", True),
-        ("prompt", "prompt kl kl-prompt-512 edges long-two", True),
-        ("near-full", "near-full kl edges long", True),
+        ("decode", "quick-2 kl edges long long-two", True),
+        ("prompt", "prompt prompt-2 kl kl-prompt-512 edges long-two", True),
+        ("near-full", "near-full near-full-2 kl edges long", True),
     ],
 )
 def test_piece_verdict_matches_uninterrupted_check(
@@ -117,7 +117,7 @@ def test_piece_verdict_matches_uninterrupted_check(
             name = json.loads((worker.out / "check.json").read_text())["next"]
         assert name is None
         assert calls == expected
-        assert calls[:2] == (["B:short", "B:short"] if cached else ["A:short", "B:short"])
+        assert calls[:2] == ["A:short", "B:short"]
         assert store.read_text() == "another check"
         assert worker is not None
         assert worker.steps == whole.steps
@@ -130,19 +130,7 @@ def test_apart_needs_every_run_of_one_arm_to_beat_every_run_of_the_other():
     assert apart([10.0, 10.2, 10.1, 10.3], [9.8, 10.1, 9.7, 9.9]) == 0
 
 
-def test_far_apart_takes_ten_times_the_larger_range():
-    assert far_apart([133.4, 133.5], [129.0, 129.1]) == 1
-    assert far_apart([133.4, 133.5], [133.0, 133.2]) == 0  # 0.35 s apart, under 10 x 0.2 s
-    assert far_apart([129.0, 129.0], [133.4, 133.4]) == -1
-
-
-def test_gain_wants_one_faster_and_none_slower():
-    assert gain({"short": 1, "four": 0, "mixed": 0})
-    assert not gain({"short": 1, "four": -1, "mixed": 0})
-    assert not gain({"short": 0, "four": 0, "mixed": 0})
-
-
-@pytest.mark.parametrize(("times", "count"), [([12.46, 10], 4), ([12.46, 11, 11, 11], 8), ([20.1], 2)])
+@pytest.mark.parametrize(("times", "count"), [([12.46, 10, 10, 10], 8), ([12.46, 11, 11, 11], 8), ([20.1], 2)])
 def test_quick_round_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, times: list[float], count: int):
     runner = parse_check(monkeypatch, tmp_path)
     legs: list[str] = []
@@ -153,10 +141,10 @@ def test_quick_round_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, time
         return run(arm, {"short": 6, "four": 10 if arm == "A" else next(delays), "mixed": 13})
 
     with patch.object(runner, "fingerprint", return_value={}), patch.object(runner, "served", side_effect=served):
-        if count == 4:
+        if times[-1] == 10:
             assert runner.step3()[0].verdict == "pass"
         elif count == 8:
-            with pytest.raises(check.Stop, match="slower than main after 2 rounds in four"):
+            with pytest.raises(check.Stop, match=r"regression.*review four"):
                 runner.step3()
         else:
             with pytest.raises(check.CandidateStop, match=r"four: 20\.1 s"):
@@ -738,7 +726,7 @@ def test_rounding_pairs_matching_kl_dumps(
 ):
     monkeypatch.setenv("FLASH_REF_DIR", str(tmp_path))
     runner = parse_check(monkeypatch, tmp_path, "--test-profile", profile, "--rounding", *claim)
-    runs = [run("A", {"long": 10.0}), run("B", {"long": 8.0})]
+    runs = [run(arm, {"long": 10.0 if arm == "A" else 8.0}) for arm in "ABBA"]
     ok = check.subprocess.CompletedProcess[str]([], 0)
     results = [ok, ok, check.subprocess.CompletedProcess[str]([], 0, stdout="decode result\n", stderr="")]
     if claim:
@@ -780,7 +768,7 @@ def test_rounding_pairs_matching_kl_dumps(
 
 def test_prompt_kl_failure_keeps_decode_result(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     runner = parse_check(monkeypatch, tmp_path, "--claim", "prompt", "--rounding")
-    runs = [run("A", {"long": 10.0}), run("B", {"long": 8.0})]
+    runs = [run(arm, {"long": 10.0 if arm == "A" else 8.0}) for arm in "ABBA"]
     ok = check.subprocess.CompletedProcess[str]([], 0, stdout="decode result\n", stderr="")
     fail = check.subprocess.CompletedProcess[str]([], 1, stdout="", stderr="bad dump")
     with (
