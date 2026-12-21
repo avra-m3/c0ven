@@ -12,6 +12,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -136,7 +137,7 @@ class _Reply:
 def _execute(
     root: Path,
     offline_id: str,
-    plan: verify.Plan,
+    plan: verify.Plan | None,
     *,
     history: verify_budget.History | None,
     fail_leg: int | None = None,
@@ -270,6 +271,8 @@ def _execute(
         http.return_value.getresponse.side_effect = response
         if cli is not None:
             verify.main(cli)
+            if cli[0] == "piece":
+                raise SystemExit(0)
             saved = verify_history.read(root)
             assert saved is not None
             return verify_resume.progress(root, saved.comparison, publish=False)
@@ -1040,6 +1043,169 @@ def test_missing_final_test_program_is_a_failure(tmp_path: Path, monkeypatch: py
     assert _cli(root, offline_id, plan, [], "run", "--plan", str(root)) == 2
     final = parse(raw(root / "report.json"))["coverage"]["final_tests"]
     assert (final["status"], final["reason"]) == ("failed", "required final tests failed: no kl_test")
+
+
+def _piece_worker(root: Path, pin: str, name: str, mode: str, pages: int):
+    """Fresh interpreter and actual piece CLI. Substitute devices, host counters, servers and test executables."""
+    launches: list[dict[str, Any]] = []
+    host = replace(HOST, driver="changed") if mode == "driver" else HOST
+    active = 0
+
+    def log(event: str):
+        with (root / "calls").open("a") as stream:
+            print(event, file=stream)
+
+    def inventory(checkout: Any):
+        assert checkout.guard() == 22 * GIB
+        log("probe")
+        return host
+
+    def suite(label: str):
+        nonlocal active
+        log(label)
+        active += 2
+        check.time.sleep(90 if mode == "slow" else 2)
+        return mode != "fail"
+
+    def response(leg: int, request: int) -> float:
+        if request == 1:
+            log("leg")
+        if mode == "kill" and leg == 2:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return 0
+
+    def kl(prompt: int):
+        return suite(f"kl:{prompt}")
+
+    with (
+        pytest.MonkeyPatch.context() as mp,
+        patch.object(verify, "_commit", return_value=REVISION),
+        patch.object(verify, "_available_gib", return_value=64),
+        patch.object(
+            verify, "_swap_pages", side_effect=lambda: pages + active + len(launches) if mode != "kill" else pages
+        ),
+        patch("tools.verify_probe.host_identity", return_value=HOST.host),
+        patch("tools.verify_probe._inventory", side_effect=inventory),
+        patch("tools.verify_probe._Checkout.probe", return_value=(host, RAM.free)),
+        patch("tools.verify_probe.resources", return_value=RAM),
+        patch(
+            "tools.verify_probe._Setup",
+            return_value=SimpleNamespace(
+                profile="flash-next", draft_dir=MagicMock(return_value=None), open_config=setup.open_config
+            ),
+        ),
+        patch.object(setup, "table_of", return_value=TABLE),
+        patch.object(check.Check, "preflight", side_effect=AssertionError("repeated preflight")),
+        patch.object(verify, "_build_digest", side_effect=AssertionError("repeated build")),
+        patch("tools.verify_files._draft_digest", side_effect=AssertionError("repeated draft hash")),
+        patch.object(verify, "_priced", side_effect=AssertionError("repeated planning")),
+        patch.object(verify_history, "read", side_effect=AssertionError("repeated history")),
+        patch.object(verify_report, "write", side_effect=AssertionError("report in worker")),
+        patch.object(check.Check, "kl_ab", side_effect=kl),
+    ):
+        _ctest(mp, suite)
+        args = ["piece", str(root), name, "--prepared", str(root / "prepared"), "--prepared-id", pin]
+        if mode == "recover":
+            args += ["--reconcile", "confirmed killed worker"]
+        if mode == "extend":
+            args += ["--cap", "300"]
+        _execute(root, "", None, history=None, standalone=True, launches=launches, response_delay=response, cli=args)
+
+
+def _piece_run(root: Path, pin: str, name: str, mode: str = "", *, expected: int = 0):
+    pages = 1000 * (1 + len(list(root.glob("reservation-*"))))
+    if mode in ("kill", "recover"):
+        pages = int(
+            next(
+                line.split()[1] for line in Path("/proc/vmstat").read_text().splitlines() if line.startswith("pswpout ")
+            )
+        )
+    child = multiprocessing.get_context("spawn").Process(target=_piece_worker, args=(root, pin, name, mode, pages))
+    child.start()
+    child.join(30)
+    assert child.exitcode == expected
+
+
+def _prepare_pieces(plan: verify.Plan, root: Path, monkeypatch: pytest.MonkeyPatch) -> verify.Prepared:
+    monkeypatch.chdir(plan.inputs["b"])
+    with patch.object(check, "git", return_value=REVISION):
+        prepared = verify.prepare(plan, root / "cpu", 22)
+    (root / "prepared").write_bytes(prepared.data)
+    return prepared
+
+
+def test_piece_workers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, *_ = calibrated
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "mtp-experts-0123456789abcdef-card0.bin").write_bytes(b"expert")
+    plan, root, _ = _plan(tmp_path, monkeypatch, *args[:2], "--rounding", "--isolate", "short", seed=seed)
+    prepared = _prepare_pieces(plan, root, monkeypatch)
+    pin = prepared.sha256
+    with patch.object(verify, "_commit", return_value=REVISION):
+        for name in ("gpu", "block:1", "block:2", "kl", "edges"):
+            assert verify.next_piece(root, prepared) == name
+            _piece_run(root, pin, name)
+            if name == "gpu":
+                _piece_run(root, pin, "gpu", expected=2)
+        assert verify.next_piece(root, prepared) is None
+    assert (root / "calls").read_text().splitlines() == [
+        "probe",
+        "gpu",
+        "probe",
+        *(["leg"] * 4),
+        "probe",
+        *(["leg"] * 4),
+        "probe",
+        "kl:0",
+        "probe",
+        "edges",
+    ]
+    end = parse(raw(root / "reservation-5/end.json"))
+    assert end["pages"] == 14
+    assert 6 <= end["elapsed"] < 150
+    assert verify_report.write(root)["coverage"]["final_tests"]["status"] == "passed"
+    assert verify_history.read(root) is not None
+
+
+def test_piece_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, *_ = calibrated
+    plan, root, _ = _plan(tmp_path, monkeypatch, *args[:2])
+    pin = _prepare_pieces(plan, root, monkeypatch).sha256
+    _piece_run(root, pin, "gpu")
+    _piece_run(root, pin, "block:1", "kill", expected=-signal.SIGKILL)
+    _piece_run(root, pin, "block:1", expected=2)
+    _piece_run(root, pin, "block:1", "recover")
+    assert parse(raw(root / "block-1-attempt-1/outcome.json"))["kind"] == "interrupted"
+    assert (root / "block-1-attempt-2/sealed").exists()
+    calls = (root / "calls").read_text().splitlines()
+    assert calls.count("gpu") == 1
+    assert calls.count("leg") == 6
+
+
+@pytest.mark.parametrize("change", ["pin", "driver", "model", "evidence", "fail"])
+def test_piece_drift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, change: str):
+    args, *_ = calibrated
+    plan, root, _ = _plan(tmp_path, monkeypatch, *args[:2])
+    pin = _prepare_pieces(plan, root, monkeypatch).sha256
+    _piece_run(root, pin, "gpu", change if change == "fail" else "", expected=2 if change == "fail" else 0)
+    if change == "pin":
+        pin = "0" * 64
+    elif change == "model":
+        Path(plan.inputs["model"]).write_bytes(b"changed")
+    elif change == "evidence":
+        (root / "reservation-1/suite/results.jsonl").write_text("different")
+    _piece_run(root, pin, "block:1", change, expected=2)
+    assert (root / "calls").read_text().splitlines() == ["probe", "gpu"] + (["probe"] if change == "driver" else [])
+
+
+def test_piece_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, *_ = calibrated
+    plan, root, _ = _plan(tmp_path, monkeypatch, *args, "--cap", "70")
+    pin = _prepare_pieces(plan, root, monkeypatch).sha256
+    _piece_run(root, pin, "gpu", "slow", expected=3)
+    _piece_run(root, pin, "gpu", "extend")
+    assert verify_budget.decisions(root)[-1].cap == 300
 
 
 def _kill_runner(root: Path, offline_id: str, duration: int, *, resume_until: str | None = None):
