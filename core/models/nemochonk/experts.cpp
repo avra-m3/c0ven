@@ -77,7 +77,8 @@ Experts::~Experts() = default;
 void Experts::record_decode(ze::List &list, const uint8_t *cache, uint32_t rows, const uint32_t *slots, const int32_t *ids,
                             const uint16_t *input, float *output, uint8_t *mask, uint32_t *request) {
   auto &s = *scratch_;
-  auto *fp = reinterpret_cast<float *>(s.device.get());
+  auto *packed_in = s.device.get();
+  auto *packed_h = s.device.get() + s.capacity * s.local_hidden * sizeof(float);
   auto *num = reinterpret_cast<uint32_t *>(s.device.get() + s.capacity * s.local_hidden *
                                                               (sizeof(float) + sizeof(uint16_t)));
   auto *asg = num + 1;
@@ -86,12 +87,21 @@ void Experts::record_decode(ze::List &list, const uint8_t *cache, uint32_t rows,
   list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_decode_groups"),
               {ids, slots, Router::experts, n, mask, request, num, asg, groups, width_limit}, 1, 1, 1, 128);
   if (!cache) return;
-  list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_gather_bf16"),
-              {input, asg, ranks, width, 1u, fp}, width / 256, n, 1, 64);
-  s.decode_product(list, cache, groups, num, n, n, width_limit, s.local_hidden, width, 0, fp, true);
-  list.launch(s.lib.get(s.card, "ffn_bf16", "ffn_activate"), {fp, fp, 0u},
-              n * s.local_hidden / 128, 1, 1, 128);
-  s.decode_product(list, cache, groups, num, n, n, width_limit, width, s.local_hidden, s.slot_stride / 2, output);
+  const uint32_t in_blocks = width / 32u, in_stride = width + width / 8u;
+  const uint32_t h_blocks = s.local_hidden / 32u, h_stride = s.local_hidden + s.local_hidden / 8u;
+  list.launch(s.lib.get(s.card, "moe_mxfp4", "moe_quantize_bf16_a8"),
+              {input, width, rows, packed_in}, (rows * in_blocks + 3u) / 4u, 1, 1, 64);
+  const void *grids = nullptr;
+  const uint32_t local_wg = 16u * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, width_limit);
+  const auto mod = "moe_mxfp4_g" + std::to_string(width_limit);
+  list.launch(s.lib.get(s.card, mod, "moe_w1_act_a8"),
+              {cache, s.slot_stride, groups, num, s.local_hidden, in_blocks, uint64_t(0),
+               packed_in, width, in_stride, ranks, packed_h, grids},
+              s.local_hidden / MOE_WG_ROWS, n, 1, local_wg);
+  list.launch(s.lib.get(s.card, mod, "moe_down_g"),
+              {cache, s.slot_stride, groups, num, width, h_blocks, s.slot_stride / 2,
+               packed_h, s.local_hidden, h_stride, output, grids},
+              width / MOE_WG_ROWS, n, 1, local_wg);
 }
 
 void Experts::record(ze::List &list, const uint8_t *cache, uint32_t rows, std::span<const Job> jobs,
