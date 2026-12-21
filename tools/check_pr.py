@@ -145,7 +145,15 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
     if stale:
         status = "Stale: " + status
     if report.get("simulated"):
-        status = "Mock run. No hardware results. " + status
+        status += " (Mock run. No hardware results.)"
+    finding = {
+        "hard stop": "the long prompt exceeded its time limit",
+        "regression": "the change made a measured result worse",
+        "likely regression": "a repeated loss needs investigation",
+        "inconclusive": "the measurements could not rule out a slowdown",
+        "not compared": "the serving code matched, so timings are for reference",
+        "no regression shown": "the checks showed no regression",
+    }.get(result["regression"], "there is no speed verdict")
     summary: list[str] = []
     for field_name, allowed in (
         ("coverage", ("partial", "complete")),
@@ -191,6 +199,8 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
                 flags.append(f"{cases}: output lengths differ. Total times reflect different work.")
             elif "finish reasons" in note:
                 flags.append(f"{cases}: requests ended differently.")
+            elif "output text varied" in note:
+                reasons.append(f"{cases}: output text varied. The timings do not isolate kernel cost.")
             elif "no opportunities" in note:
                 reasons.append(f"{cases}: no acceptance rate where no drafts were verified.")
             elif note == "Long first token over 1% later":
@@ -268,7 +278,9 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
         "<!-- verification:start -->",
         "## Verification",
         "",
-        f"**{status}** — {objective}; {'; '.join(summary)}.",
+        f"**{status}** — {finding}.",
+        "",
+        f"{objective}; {'; '.join(summary)}.",
         "",
         f"`{commits[0]}` → `{commits[1]}`.",
         "",
@@ -278,7 +290,9 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
     if not flags:
         flags.append(
             "None detected in the tested scope."
-            if result["coverage"] == "complete" and rounds
+            if result["coverage"] == "complete"
+            and rounds
+            and result["regression"] in ("not compared", "no regression shown")
             else "Evidence is partial or unpaired."
         )
     lines.extend(f"- {item}" for item in dict.fromkeys(flags))

@@ -20,7 +20,7 @@ _LONG = {"long", "long-two"}
 _UNAVAILABLE = (OSError, ValueError, subprocess.CalledProcessError)
 _RATES = {"decode_tps", "accepted_per_window"}
 _ACCEPTANCE = {"layer", "lookup"}
-_PRIMARY = {"prompt": ("long", "ttft"), "decode": ("short", "decode_tps"), "near-full": ("long-two", "last")}
+PRIMARY = {"prompt": ("long", "ttft"), "decode": ("short", "decode_tps"), "near-full": ("long-two", "last")}
 LONG_SLOWER = 0.01
 
 
@@ -137,6 +137,7 @@ def _compare(scenario: str, request: str, key: str, values: list[float], stored:
     b = [v for i, v in enumerate(values) if i % 4 in (1, 2)]
     baseline = [_cost(key, v) for v in a + stored]
     spread = max(baseline) - min(baseline)
+    first = baseline[:2] + baseline[len(a) :]
     costs = [_cost(key, v) for v in values]
     losses = [(b1 - a1 + (b2 - a2)) / 2 for a1, b1, b2, a2 in zip(*[iter(costs)] * 4, strict=True)]
     row = Comparison(
@@ -144,7 +145,7 @@ def _compare(scenario: str, request: str, key: str, values: list[float], stored:
     )
     if min(losses) > spread and min(_cost(key, x) for x in b) > max(baseline[: len(a)]):
         row.status = "regression" if len(losses) == 2 else "repeat"
-    elif max(losses) > spread and min(losses) > 0:
+    elif min(losses) > 0 and (max(losses) > spread or losses[0] > max(first) - min(first)):
         row.status = "inconclusive" if len(losses) == 2 else "repeat"
     return row
 
@@ -186,6 +187,8 @@ def judge(
         and r.config == runs[0].config
         and r.scenarios == cases
         and r.drafter == runs[0].drafter
+        and r.drafter == r.configured
+        and not any(r.start and r.start == x.start and r.n == x.n for x in runs)
         and not r.failures
     ]
     missing = bool(result.notes)
@@ -218,6 +221,8 @@ def judge(
                 result.notes.append(f"{scenario}: different lengths; compare first token and decode separately")
             if len({r.get("finish") for r in requests}) > 1:
                 result.notes.append(f"{scenario}: different finish reasons")
+            if len({r.get("sha") for r in requests}) > 1:
+                result.notes.append(f"{scenario}: output text varied")
             for key in ("ttft", "decode_tps", "seconds", "max_gap", "tokens", "prompt_tokens"):
                 values = [r.get(key) for r in requests]
                 if not all(_valid(key, v) for v in values):
@@ -289,8 +294,9 @@ def judge(
     elif missing or statuses.intersection({"repeat", "inconclusive"}):
         result.regression = "inconclusive"
     if claim:
-        primary = [r for r in result.metrics if (r.scenario, r.metric) == _PRIMARY[claim]]
-        if len(primary) == 1 and not missing and not any("finish reasons" in note for note in result.notes):
+        primary = [r for r in result.metrics if (r.scenario, r.metric) == PRIMARY[claim]]
+        changed_work = any(note.startswith(PRIMARY[claim][0] + ": different") for note in result.notes)
+        if len(primary) == 1 and not missing and not changed_work:
             row = primary[0]
             threshold = math.log1p(gain / 100) if row.metric in _RATES else -math.log1p(-gain / 100)
             if result.rounds == 2 and max(row.losses) + row.spread < -threshold:

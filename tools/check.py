@@ -154,6 +154,7 @@ class Run:
             "prompt_tokens",
             "max_gap",
             "finish",
+            "sha",
         )
         policy = {} if self._legacy_decode else {"decode_policy": "complete"}
         return {
@@ -1730,7 +1731,16 @@ class Check:
         if (
             self.impact == verify_judge.SAME
             and not self.args.claim
-            and (stored := [r for r in self.base if r.scenarios == QUICK and r.drafter and r.drafter == r.configured])
+            and (
+                stored := [
+                    r
+                    for r in self.base
+                    if r.scenarios == QUICK
+                    and r.drafter
+                    and r.drafter == r.configured
+                    and r.drafter == self._configured.get(self.a, {}).get("configured_drafter")
+                ]
+            )
         ):
             return [self.b_against(self.served("B", "deployed", QUICK), stored) for _ in range(2)]
         return self.round("deployed", QUICK)

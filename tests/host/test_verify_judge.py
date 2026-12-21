@@ -47,7 +47,9 @@ def test_saved_controls():
     assert judge(controls[:2], UNKNOWN).regression == "inconclusive"
 
 
-def perturb(target: str, percent: float, change_length: bool) -> list[check.Run]:
+def perturb(
+    target: str, percent: float, change_length: bool, request: tuple[str, str] = ("mixed", "gpqa-3")
+) -> list[check.Run]:
     if target == "long":
         # The only saved long request finished on B. Make a synthetic control from it.
         runs = [deepcopy(saved("lost")[0]) for _ in "ABBAABBA"]
@@ -59,7 +61,7 @@ def perturb(target: str, percent: float, change_length: bool) -> list[check.Run]
     for leg in runs:
         for row in leg.requests:
             row["tokens"] = lengths[row["scenario"], row["id"]]
-            if leg.arm == "B" and (target != "one" or row["id"] == "gpqa-3"):
+            if leg.arm == "B" and (target != "one" or (row["scenario"], row["id"]) == request):
                 if change_length:
                     row["tokens"] = int(row["tokens"] * 0.8)
                 row["decode_tps"] *= 1 - percent / 100
@@ -105,6 +107,29 @@ def test_small_consistent_loss_below_baseline_range():
     assert final.regression == "likely regression"
     assert final.stop
     assert all(r.status == "likely regression" for r in final.metrics if r.metric == "ttft")
+
+
+@pytest.mark.parametrize("percent", [3, 5, 10])
+@pytest.mark.parametrize("shorter", [False, True])
+def test_each_request_in_isolation(percent: int, shorter: bool):
+    # A warning on a different request does not count as detecting the injection.
+    outcomes: dict[str, str] = {}
+    for row in saved("rounds")[0].requests:
+        scenario, name = row["scenario"], row["id"]
+        runs = perturb("one", percent, shorter, (scenario, name))
+        result = judge(runs[:4], UNKNOWN)
+        if result.repeat:
+            result = judge(runs, UNKNOWN)
+        (hit,) = [
+            m
+            for m in result.metrics
+            if m.scenario == scenario and m.request.startswith(name + " ") and m.metric == "decode_tps"
+        ]
+        outcomes[f"{scenario}/{name}"] = hit.status or "miss"
+    print(percent, shorter, outcomes)
+    assert outcomes["short/gpqa-1"] == "regression"
+    assert outcomes["mixed/gpqa-4"] == "regression"
+    assert len(outcomes) == 9
 
 
 def test_only_the_disputed_long_group_repeats():
@@ -194,6 +219,9 @@ def test_affected_plan_and_partial_output(tmp_path: Path, capsys: pytest.Capture
     assert "not assessed" in text
     assert text == (out / "pr.md").read_text()
     assert str(tmp_path) not in text
+    verify.main(["report", str(out), "--format", "pr", "--head", "a" * 40])
+    assert "Stale" in capsys.readouterr().out
+    assert "Stale" in (out / "pr.md").read_text()
 
 
 def test_claim_requires_two_rounds_and_keeps_acceptance_loss():

@@ -524,10 +524,12 @@ class Plan:
             gates=["required-gpu-tests", "fresh-abba", *(["paired-kl"] if inputs.get("rounding") else [])],
             limits={"target": inputs["target"], "cap": inputs["cap"]},
             samples={"blocks": len(self.budget.blocks), "legs": 4 * len(self.budget.blocks)},
+            min_gain=inputs.get("min_gain", 0),
+            primary=verify_judge.PRIMARY.get(claim or ""),
         )
         if "check" in inputs:
             row["gates"] = ["check.py"]
-            row["samples"] = {"adaptive": True}
+            row["samples"] = {"adaptive": True, "max_rounds_per_group": 2}
         return encode(row)
 
 
@@ -907,6 +909,7 @@ def _freeze_live(root: Path, offline: Plan, run_id: str, held: Reservation) -> t
         and encode(row.get("ordinals")) == encode(eligible.target.ordinals)
         and policy.objective == plan.objective
         and row.get("claim") == offline.inputs.get("claim")
+        and row.get("min_gain", 0) == offline.inputs.get("min_gain", 0)
         and all(row.get(key) for key in ("suites", "gates", "limits", "samples")),
         "wrong policy",
     )
@@ -1760,9 +1763,7 @@ def _standalone_reservation(
             _standalone_gpu(directory, offline, "passed")
         runner.build_seconds = saved["seconds"]
         data = offline.make_policy(eligible, transport=transport, build=build)
-        data = encode(
-            dict(parse(data), impact=runner.impact, paired=runner.paired, min_gain=offline.inputs.get("min_gain", 0))
-        )
+        data = encode(dict(parse(data), impact=runner.impact, paired=runner.paired))
         reconcile: Callable[[Attempt], tuple[Literal["interrupted", "candidate", "guard"], str]] | None = None
         if reconcile_reason is not None:
             reason = reconcile_reason.strip()
@@ -2179,7 +2180,7 @@ def main(argv: list[str] | None = None) -> None:
         return
     if options.command == "report":
         try:
-            report = verify_report.write(options.run_dir)
+            report = verify_report.write(options.run_dir, head=options.head)
             if options.format == "pr" or report["plan"].get("check"):
                 summary = check_pr.verification(report, options.head)
             else:

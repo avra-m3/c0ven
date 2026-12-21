@@ -212,6 +212,7 @@ def test_a_stored_run_gives_the_same_verdict_inputs():
 def test_same_code_screen_keeps_hard_limits_without_repeating(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     runner = parse_check(monkeypatch, tmp_path)
     runner.impact = check.verify_judge.SAME
+    runner._configured[runner.a] = {"configured_drafter": "off"}  # pyright: ignore[reportPrivateUsage]
     stored = run("A", dict.fromkeys(check.QUICK, 10.0))
     with (
         patch.object(runner, "fingerprint", return_value={}),

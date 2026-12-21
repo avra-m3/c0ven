@@ -363,6 +363,7 @@ def _assessment(
     statuses = {d["regression"] for d in decisions}
     order = ("hard stop", "regression", "likely regression", "inconclusive", "no regression shown", "not compared")
     regression = next((s for s in order if s in statuses), "not assessed")
+    failed = failed or regression in order[:3]
     benefit = next(
         (d["benefit"] for d in decisions if d["benefit"] != "not claimed"),
         "inconclusive" if inputs.get("claim") else "not claimed",
@@ -551,7 +552,7 @@ def _build(root: Path) -> tuple[Rec, str]:
                 run.configured = run.drafter = "off"
         measured.extend(runs)
         claim = inputs.get("claim")
-        primary = {"decode": "short", "prompt": "long", "near-full": "long-two"}.get(claim or "")
+        primary = verify_judge.PRIMARY.get(claim or "", ("", ""))[0]
         decision = verify_judge.judge(
             runs,
             policy.get("impact", verify_judge.UNKNOWN),
@@ -601,7 +602,7 @@ def _build(root: Path) -> tuple[Rec, str]:
         or any(row["candidate_failures"] or row["status"] in ("candidate", "baseline") for row in attempts)
     )
     logs = (
-        [d / "results.jsonl" for d in journal.passed]
+        [d / "results.jsonl" for d in verify_pieces.check_suites(root, journal)[0]]
         if journal
         else [p / "results.jsonl" for pattern in ("reservation-*", "final-*") for p in sorted(root.glob(pattern))]
     )
@@ -692,11 +693,11 @@ def _build(root: Path) -> tuple[Rec, str]:
     return report, "\n".join(lines) + "\n\n" + check_pr.verification(report)
 
 
-def write(root: Path) -> Rec:
-    """Write report.json and summary.md in `root`, replacing earlier renders with identical data."""
+def write(root: Path, *, head: str | None = None) -> Rec:
+    """Write private reports and pr.md. Mark pr.md stale if the supplied full PR head differs."""
     report, summary = build(root)
     _write(root / "report.json", encode(report))
     if not report["plan"].get("check"):
         _write(root / "summary.md", summary.encode())
-    _write(root / "pr.md", check_pr.verification(report).encode())
+    _write(root / "pr.md", check_pr.verification(report, head).encode())
     return report
