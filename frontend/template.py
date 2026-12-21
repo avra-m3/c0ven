@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 
 from jinja2 import TemplateError, meta, nodes
 from jinja2.ext import Extension
@@ -138,17 +138,19 @@ class TekkenTemplate:
                 return ""
             if isinstance(content, str):
                 return content
-            if isinstance(content, TextParts):
-                content = list(content.parts)
             if isinstance(content, list):
                 parts: list[str] = []
-                for part in content:
+                for part in cast(list[object], content):
                     if isinstance(part, str):
                         parts.append(part)
-                    elif isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
-                        parts.append(part["text"])
-                    else:
-                        raise TemplateFailed("Nano supports text content only")
+                        continue
+                    if isinstance(part, dict):
+                        block = cast(dict[object, object], part)
+                        text = block.get("text")
+                        if block.get("type") == "text" and isinstance(text, str):
+                            parts.append(text)
+                            continue
+                    raise TemplateFailed("Nano supports text content only")
                 return "".join(parts)
             raise TemplateFailed("Nano supports text content only")
 
