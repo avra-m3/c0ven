@@ -211,13 +211,15 @@ struct engine_ctx {
   uint32_t shared_choices = 0;  // shared_drafts' choices, for its kSharedCheck; under mu
   uint32_t shared_turns = 0;    // its choices by choose_shared_drafts, whose close slots take turns; under mu
   engine::WindowTimes window_times;  // decode steps of one slot and rounds of any number, by their rows
-  bool adaptive_single = false;
+  bool adaptive_depth = false;
   engine::RoundTimes single_windows;  // lone verification, by rows actually checked and expert misses
   engine::WindowTimes single_blocks;  // lone proposal passes, by rows requested including the anchor
-  // Steps and rounds of several slots: their windows by their rows and misses, and what follows up to the draft
-  // layer's drafts by the window's rows. What shared_drafts weighs drafts against. Under mu.
-  engine::RoundTimes several_times;
-  engine::WindowTimes drafter_times;
+  // Equal row counts can cost different amounts when split between different numbers of writers.
+  // The providers without adaptive depth share the original timing history at index zero.
+  struct SharedTimes {
+    engine::RoundTimes window;
+    engine::WindowTimes drafter;
+  } shared_times[ENGINE_MAX_STEP_SLOTS + 1];
   // The wide count against the even split, by the number of slots; the trial's choice behind the drafts shared out
   // last; and the trial's choices so far, which number them. Under mu.
   engine::RoundTrial trials[ENGINE_MAX_STEP_SLOTS + 1];
@@ -437,7 +439,7 @@ struct engine_ctx {
 
   // Prompt passes and the last survivor of a batch have different costs. Start both at the usual limit.
   bool single_block(const engine::DraftRequest &r) const {
-    return adaptive_single && writers == 1 && !r.allow_sibling && r.anchor_pos > slots[r.sequence.slot].prompt.size();
+    return adaptive_depth && writers == 1 && !r.allow_sibling && r.anchor_pos > slots[r.sequence.slot].prompt.size();
   }
 
   void request_draft(DraftSequence seq, uint32_t most, std::vector<int32_t> hist) {
@@ -515,8 +517,9 @@ struct engine_ctx {
         for (uint32_t j = 0; j <= d[i]; j++) next.push_back({rows[i].slot, rows[i].pos + 2 * STEP_MAX_RUN - j});
       return model->step_fits(next.data(), (uint32_t)next.size());
     };
-    engine::SharedChoice c = engine::choose_shared_drafts(odds, draft_max, STEP_MAX_ROWS, several_times,
-                                                          drafter_times, shared_turns++, fits);
+    const auto &times = shared_times[adaptive_depth ? n : 0];
+    engine::SharedChoice c = engine::choose_shared_drafts(odds, draft_max, STEP_MAX_ROWS, times.window,
+                                                          times.drafter, shared_turns++, fits, adaptive_depth);
     if (c.wide.empty() || n > ENGINE_MAX_STEP_SLOTS) return c.even;
     const bool wide = trials[n].wide(c);
     trial_pick = {wide ? 1 : 0, n, wide ? c.wide_tokens : c.even_tokens, wide ? c.wide_ms : c.even_ms,
@@ -530,8 +533,9 @@ struct engine_ctx {
   // which the trial behind the round's drafts counts (arm, of arm_n slots; -1 for none). Under mu.
   void time_several(uint32_t rows, uint64_t t0, uint64_t t1, uint32_t misses, int arm = -1, uint32_t arm_n = 0) {
     const double drafter_ms = (now_ns() - t1) * 1e-6;
-    several_times.add(rows, (t1 - t0) * 1e-6, misses);
-    drafter_times.add(rows, drafter_ms);
+    auto &times = shared_times[adaptive_depth ? writers : 0];
+    times.window.add(rows, (t1 - t0) * 1e-6, misses);
+    if (!adaptive_depth || requests.size() == writers) times.drafter.add(rows, drafter_ms);
     if (arm >= 0) trials[arm_n].add_time(arm == 1, drafter_ms);
   }
 
@@ -912,7 +916,7 @@ struct engine_ctx {
       std::lock_guard<std::mutex> lk(mu);
       const uint64_t t1 = now_ns();
       const engine::StepStats &ss = model->last_stats();
-      misses = ss.misses;
+      misses = adaptive_depth ? ss.distinct_misses : ss.misses;
       record({ENGINE_TIMING_DECODE, plan, (uint32_t)rows.size(), ss.misses, t0, t1});
       if (rows.size() == 1) window_times.add(1, (t1 - t0) * 1e-6);
       swap_cadence.step((uint32_t)rows.size(), ss.layers_missed, (t1 - t0) * 1e-6);
@@ -1126,7 +1130,7 @@ struct engine_ctx {
       std::lock_guard<std::mutex> lk(mu);
       t1 = now_ns();
       const engine::StepStats &ss = model->last_stats();
-      misses = ss.misses;
+      misses = adaptive_depth ? ss.distinct_misses : ss.misses;
       record({ENGINE_TIMING_ROUND, plan, n, ss.misses, t0, t1});
       window_times.add(n, (t1 - t0) * 1e-6);
       swap_cadence.step(n, ss.layers_missed, (t1 - t0) * 1e-6);
@@ -1483,7 +1487,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->info.page_classes = e->model->page_classes();
     e->info.checkpoint_layout = e->model->checkpoint_layout();
     if (e->drafter) {
-      e->adaptive_single = !config->draft_max && e->drafter->adaptive_block_depth();
+      e->adaptive_depth = !config->draft_max && e->drafter->adaptive_block_depth();
       e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_RUN - 1,
                                                    e->drafter->max_tokens()})
                                        : e->drafter->default_tokens();

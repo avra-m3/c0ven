@@ -1881,7 +1881,8 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
           if (!jobs.empty()) {
             stats_.misses += (uint32_t)jobs.size();
             stats_.layers_missed++;
-            cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
+            stats_.distinct_misses +=
+                cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
             _mm_sfence();
           }
         },
@@ -1964,7 +1965,8 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
       if (jobs.empty()) continue;
       stats_.misses += (uint32_t)jobs.size();
       stats_.layers_missed++;
-      cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
+      stats_.distinct_misses +=
+          cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
       std::atomic_ref<uint32_t>(ans_seq_[16 * l]).store(step, std::memory_order_release);
     }
     for (auto &card : cards_) card->lists.at(key)->synchronize();

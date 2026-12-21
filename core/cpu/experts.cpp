@@ -124,7 +124,8 @@ void CpuExperts::compute(const ExpertShape &s, const std::vector<ExpertWeights> 
   if (mxfp4(s)) {
     std::vector<Job> jobs;
     for (uint32_t i = 0; i < n; ++i) jobs.push_back({experts[i], 0, w.at(i)});
-    return compute_many(s, jobs, 1, x, E, y, E);
+    compute_many(s, jobs, 1, x, E, y, E);
+    return;
   }
   for (uint32_t i = 0; i < E; i++) y[i] = 0.0f;
   if (n == 0) return;
@@ -166,15 +167,15 @@ void CpuExperts::compute(const ExpertShape &s, const std::vector<ExpertWeights> 
     for (uint32_t i = 0; i < E; i++) y[i] += w[e] * out_[(size_t)e * E + i];
 }
 
-void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs, uint32_t ntok, const float *x,
-                              uint64_t x_stride, float *y, uint64_t y_stride, std::span<const size_t> scatter) {
+uint32_t CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs, uint32_t ntok, const float *x,
+                                  uint64_t x_stride, float *y, uint64_t y_stride, std::span<const size_t> scatter) {
   const uint32_t E = s.n_embd, F = s.n_ff, n = (uint32_t)jobs.size();
   if (!scatter.empty() && (scatter.size() != jobs.size() || !mxfp4(s) || y_stride < E))
     throw std::invalid_argument("invalid MXFP4 output rows");
   if (n == 0) {
     for (uint32_t t = 0; t < ntok; t++)
       for (uint32_t i = 0; i < E; i++) y[t * y_stride + i] = 0.0f;
-    return;
+    return 0;
   }
   const bool mx = mxfp4(s);
   const auto *gt = mx ? nullptr : ggml_get_type_traits_cpu((ggml_type)s.gate_type);
@@ -348,12 +349,13 @@ void CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &jobs
       while (gu_done.load(std::memory_order_acquire) < ngu) _mm_pause();
       down(task - ngu);
     });
-    return;
+    return nd;
   }
   // n_ff no multiple of h's rows: h whole, after every row's gate and up.
   pool_.run(ngu, gate_up);
   pool_.run(n, [&](uint64_t j) { dq->from_float(hf_.data() + j * F, hq_.data() + j * hq_bytes, F); });
   pool_.run(ndown, down);
+  return nd;
 }
 
 }  // namespace engine

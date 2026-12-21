@@ -262,7 +262,7 @@ void check_file_down_types(CpuExperts &cpu) {
     for (uint32_t t = 0; t < ntok; t++)
       for (uint32_t k = 0; k < 2; k++) jobs.push_back({ew[pick[t][k]], t, w[t][k]});
     std::vector<float> got((size_t)ntok * E);
-    cpu.compute_many(s, jobs, ntok, x.data(), E, got.data(), E);
+    EXPECT(cpu.compute_many(s, jobs, ntok, x.data(), E, got.data(), E) == n_exp, "shared expert counted twice");
     for (uint32_t t = 0; t < ntok; t++) {
       std::vector<float> want(E);
       cpu.compute(s, {ew[pick[t][0]], ew[pick[t][1]]}, {w[t][0], w[t][1]}, x.data() + (size_t)t * E, want.data());

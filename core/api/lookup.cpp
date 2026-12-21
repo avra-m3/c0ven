@@ -261,7 +261,7 @@ std::vector<uint32_t> split_drafts(const std::vector<DraftOdds> &slots, uint32_t
 
 SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t draft_max, uint32_t max_rows,
                                   const RoundTimes &window, const WindowTimes &drafter, uint32_t first,
-                                  const std::function<bool(const std::vector<uint32_t> &)> &fits) {
+                                  const std::function<bool(const std::vector<uint32_t> &)> &fits, bool guard_skip) {
   const uint32_t n = (uint32_t)slots.size();
   SharedChoice c;
   if (n == 0) return c;
@@ -313,15 +313,18 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
   const uint32_t most = std::min(draft_max, (spare + n - 1) / n);
   double even_tokens = 0, even_low = 0, even_ms = 0;
   if (window.seen() >= 2 || (n == 1 && window.seen())) {
-    bool may_skip = n > 1;
+    bool may_skip = n > 1 && (!guard_skip || window.timed(n));
     for (const DraftOdds &o : slots) may_skip = may_skip && o.first_checks >= kFirstChecks;
     double best = -1;
     for (uint32_t k = may_skip ? 0 : std::min(1u, most); k <= most; k++) {
       double total = 0, low = 0;
       std::vector<uint32_t> d;
-      const double m = price(k, even_rows, total, low, d);
-      if (total / m > best || (n == 1 && total / m == best))
-        best = total / m, even_tokens = total, even_low = low, even_ms = m, c.even = std::move(d);
+      double m = price(k, even_rows, total, low, d);
+      // Skipping gives no fresh acceptance evidence until the next periodic check.
+      if (guard_skip && k == 0) m = std::max(m, window.observed_ms(n) + drafter.ms(n));
+      const double rate = total / m / (guard_skip && k == 0 ? 1.02 : 1.0);
+      if (rate > best || (n == 1 && rate == best))
+        best = rate, even_tokens = total, even_low = low, even_ms = m, c.even = std::move(d);
     }
   } else {
     c.even = split_drafts(slots, std::min(kSharedDrafts, most), even_rows, draft_max, ms, first);

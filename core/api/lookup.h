@@ -82,6 +82,8 @@ class RoundTimes {
   // The widths seen so far, and whether rows is one.
   uint32_t seen() const { return seen_; }
   bool timed(uint32_t rows) const { return rows > 0 && rows < kWidths && w_[rows].rounds >= 2; }
+  // The observed cost before fitting the price of a miss. Never infer a cheap plain step from wider rounds.
+  double observed_ms(uint32_t rows) const { return timed(rows) ? w_[rows].t / w_[rows].n : 0; }
 
  private:
   static constexpr uint32_t kWidths = STEP_MAX_ROWS + 1;  // 0 to STEP_MAX_ROWS
@@ -181,6 +183,7 @@ std::vector<uint32_t> split_drafts(const std::vector<DraftOdds> &slots, uint32_t
 // from first, and the core moves first on a choice at a time; so a slot's tokens and the round's time are their
 // means over the turns of split_drafts' close slots.
 // A lone block drafter pays for the requested width, not the drafts made, and always asks for at least one.
+// With guard_skip, a plain step must have been timed twice and beat drafting by at least 2%.
 // - even: the k with the most tokens a millisecond of a step of kEvenRows rows, and at least 1 while a slot's first
 //   draft has been checked in fewer than kFirstChecks rounds. Several slots take kSharedDrafts while fewer than two
 //   widths are timed. A lone writer can compare block costs with one timed target width.
@@ -198,7 +201,8 @@ struct SharedChoice {
 };
 SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t draft_max, uint32_t max_rows,
                                   const RoundTimes &window, const WindowTimes &drafter, uint32_t first = 0,
-                                  const std::function<bool(const std::vector<uint32_t> &)> &fits = nullptr);
+                                  const std::function<bool(const std::vector<uint32_t> &)> &fits = nullptr,
+                                  bool guard_skip = false);
 
 // Mask rows attend to one another. Only full blocks teach the shared scheduler which positions to cut.
 // Each requested width keeps its own recent outcomes, including blocks that proposed nothing.

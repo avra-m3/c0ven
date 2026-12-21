@@ -643,6 +643,12 @@ accepted rows are committed, and the draft layer reads them and drafts again. Dr
 probability under the request's sampler is below 0.5. Drafts never change the tokens, because the main model samples
 every one.
 
+With the default DFlash 2 depth, each writer count has its own target and drafter times. A shared
+window counts each CPU expert once per layer when estimating cost, even when several rows use it.
+The public miss counters still count each row's misses. When there is room to draft, skipping drafts
+requires two timings of a plain step at that writer count and a predicted speed gain of at least 2%.
+The estimate for a plain step cannot fall below its observed mean target time.
+
 A lone DFlash 2 writer starts at seven. An explicit `engine_config.draft_max` fixes the requested length,
 as does the experimental terminal fork below. With the default of zero, after four full blocks and two
 timings of a target width, `choose_shared_drafts` uses the full blocks to suggest a shorter length to try.

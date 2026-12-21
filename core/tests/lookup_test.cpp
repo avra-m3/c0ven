@@ -447,6 +447,28 @@ int main() {
     EXPECT(s.choose(7, dear, dr, 8) == 7 && s.choose(7, cheap, dr, 8) == 3, "mispriced undrafted steps");
   }
 
+  // A cheap extrapolation of a plain step must not suppress every writer's proposals. Once measured,
+  // a clear win can still select zero, while a marginal win keeps gathering acceptance evidence.
+  {
+    RoundTimes w;
+    WindowTimes dr;
+    auto choose = [&](double acceptance, bool guarded) {
+      return choose_shared_drafts(placed(4, {acceptance}), 7, 8, w, dr, 0, nullptr, guarded).even;
+    };
+    for (int i = 0; i < 2; i++) {
+      w.add(6, 30, 0);
+      w.add(8, 40, 0);
+    }
+    w.add(4, 20, 0);
+    EXPECT(choose(0.4, false) == v({0, 0, 0, 0}), "unguarded choice");
+    EXPECT(choose(0.4, true) == v({1, 1, 1, 1}), "inferred plain step");
+    w.add(4, 25, 0);
+    EXPECT(choose(0.58, true) == v({1, 1, 1, 1}), "marginal plain step");
+    EXPECT(choose(0.4, true) == v({0, 0, 0, 0}), "measured plain step");
+    EXPECT(choose_shared_drafts(placed(8, {1}), 7, 8, w, dr, 0, nullptr, true).even == v({0, 0, 0, 0, 0, 0, 0, 0}),
+           "no spare rows");
+  }
+
   // The drafts of several slots, with times like the cards' (windows of 2 rows 20 ms, 4 23.4, 6 27.3, 8 32.2, 9 40,
   // 12 44, 16 48.1; the draft layer's pass 4.5 ms up to 8 rows and 6.5 past) and no misses.
   {
