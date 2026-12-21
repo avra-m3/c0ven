@@ -629,6 +629,10 @@ def calibrated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     args = ("--b", str(b))
     plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--claim", "prompt", directory="calibration")
     arm = _arm(plan)
+    # _ctest restores the real methods on this same teardown stack.
+    gpu = MagicMock()
+    monkeypatch.setattr(check.Check, "step2", gpu)
+    monkeypatch.setattr(check.Check, "ctest", MagicMock())
     with patch.object(setup, "table_of", return_value=TABLE), patch.object(setup, "draft_dir", return_value=None):
         eligible = plan.admit(HOST, arm, arm)
     with (
@@ -638,8 +642,6 @@ def calibrated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         patch.object(verify, "_tool_version", return_value="test"),
         patch("tools.verify_probe.host_identity", return_value=HOST.host),
         patch.object(check.Check, "preflight"),
-        patch.object(check.Check, "step2") as gpu,
-        patch.object(check.Check, "ctest"),
     ):
         with monkeypatch.context() as work:
             work.chdir(b)
