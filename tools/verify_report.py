@@ -174,9 +174,10 @@ def fixed_code(root: Path, plan_id: str, journal: verify_pieces.Journal) -> int:
     """Read sealed block timings for the last fixed worker. Leave report publication outside the hold."""
     offline = parse(raw(root / "offline.json"))
     policy = parse(raw(root / "policy.json"))
+    control = offline.get("grouping_control")
     code = 0
     for row in _attempts(root, plan_id, journal):
-        if row["status"] != "complete" or row["block"] == (offline.get("grouping_control") or {}).get("isolated"):
+        if row["status"] != "complete" or (control and row["block"] == control["isolated"]):
             continue
         runs: list[check.Run] = []
         directory = root / f"block-{row['block']}-attempt-{row['attempt']}"
