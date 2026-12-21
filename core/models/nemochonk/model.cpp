@@ -262,6 +262,22 @@ class Nano final : public Model, public NativeDraft {
     out.write(staging.data(), bytes);
   }
 
+  void dump_full_logits(uint32_t rows) {
+    if (!full.is_open()) return;
+    const uint32_t width = V / rt.ncards();
+    staging.resize(size_t(rows) * V * sizeof(float));
+    list.copy_rows(staging.data(), V * sizeof(float), lanes[0].logits,
+                   width * sizeof(float), width * sizeof(float), rows);
+    list.synchronize();
+    if (rt.ncards() == 2) {
+      ze::List peer(rt, 1, ze::List::immediate);
+      peer.copy_rows(staging.data() + width * sizeof(float), V * sizeof(float), lanes[1].logits,
+                     width * sizeof(float), width * sizeof(float), rows);
+      peer.synchronize();
+    }
+    full.write(staging.data(), staging.size());
+  }
+
   struct ChainTimes {
     std::chrono::steady_clock::time_point start;
     double record = 0, submit = 0, service = 0, await = 0;
@@ -270,7 +286,7 @@ class Nano final : public Model, public NativeDraft {
             bool keep_closed = false) {
     const uint32_t width = V / rt.ncards();
     const bool save = capture && full.is_open();
-    if (save) staging.resize(size_t(rows) * V * sizeof(float));
+    if (save && !keep_closed) staging.resize(size_t(rows) * V * sizeof(float));
     record([&](ze::List &q, Lane &d, const Connections &h) {
       const uint32_t c = h.card;
       if (!normalized)
@@ -284,7 +300,7 @@ class Nano final : public Model, public NativeDraft {
                (width + 15u) / 16u, 1, 1, 64);
       q.launch(lib.get(c, "common_r8", "topk_rows"),
                {d.logits, width, width, k, c * width, count, d.indices, d.values, d.got}, rows, 1, 1, 1024);
-      if (save)
+      if (save && !keep_closed)
         q.copy_rows(staging.data() + c * width * sizeof(float), V * sizeof(float), d.logits,
                     width * sizeof(float), width * sizeof(float), rows);
     });
@@ -310,7 +326,12 @@ class Nano final : public Model, public NativeDraft {
         flush();
       }
     }
-    if (save) full.write(staging.data(), staging.size());
+    if (save) {
+      if (keep_closed)
+        dump_full_logits(rows);
+      else
+        full.write(staging.data(), staging.size());
+    }
     auto *profile = PairProfile::active;
     const auto start = profile ? Clock::now() : Clock::time_point{};
     for (uint32_t r = 0; r < rows; ++r) {
@@ -425,6 +446,7 @@ class Nano final : public Model, public NativeDraft {
         timing.await = moe.service(*slot_pair);
         const auto serviced = Clock::now();
         slot_pair->wait();
+        dump_full_logits(n);
         timing.record = Ms(recorded - timing.start).count();
         timing.submit = Ms(submitted - recorded).count();
         timing.service = Ms(serviced - submitted).count();
@@ -437,6 +459,8 @@ class Nano final : public Model, public NativeDraft {
               res.push_back({int32_t(d.indices[r * k + i]), d.values[r * k + i]});
           }
           merge_candidates(res, k);
+          if (predictions.is_open())
+            predictions.write(reinterpret_cast<const char *>(&res.front().token), sizeof(int32_t));
         }
         for (uint32_t j = 0; j < Moe::layers; ++j) account(moe_writers[j], moe.result(j));
         stats.layers_missed = uint32_t(missed.count());
@@ -719,6 +743,7 @@ class Nano final : public Model, public NativeDraft {
         moe.prepare_draft(n);
         slot_pair->replay_submit();
         slot_pair->wait();
+        dump_full_logits(n);
         Batch out;
         for (uint32_t r = 0; r < n; ++r) {
           auto &res = out.emplace_back();
@@ -729,6 +754,8 @@ class Nano final : public Model, public NativeDraft {
               res.push_back({int32_t(d.indices[r * k + i]), d.values[r * k + i]});
           }
           merge_candidates(res, k);
+          if (predictions.is_open())
+            predictions.write(reinterpret_cast<const char *>(&res.front().token), sizeof(int32_t));
         }
         return out;
       }
@@ -1175,7 +1202,10 @@ class Nano final : public Model, public NativeDraft {
       if (auto *mode = std::getenv("NANO_PARITY")) parity.emplace(dir, mode);
       if (pair && parity) peer_trace.emplace(rt, 1, ze::List::immediate);
       for (auto *f : {&trace, &full, &predictions}) f->exceptions(std::ios::badbit | std::ios::failbit);
-      trace.open(std::filesystem::path(dir) / "residuals.bin", std::ios::binary);
+      const auto res_path = std::filesystem::path(dir) / "residuals.bin";
+      std::error_code ec;
+      if (!std::filesystem::equivalent(res_path, "/dev/null", ec))
+        trace.open(res_path, std::ios::binary);
       full.open(std::filesystem::path(dir) / "logits.bin", std::ios::binary);
       predictions.open(std::filesystem::path(dir) / "greedy.bin", std::ios::binary);
     }
