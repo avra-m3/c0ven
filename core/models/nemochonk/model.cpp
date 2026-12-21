@@ -722,7 +722,8 @@ class Nano final : public Model, public NativeDraft {
       }
       if (!replay) h.rms(q, n, d.shortcut, "mtp_layers.0.attention_norm", d.norm);
     });
-    flush();
+    const bool chained_draft = !prompt && !replay && batch && pair.has_value();
+    if (!chained_draft) flush();
     if (replay) {
       dump(trace, a.residual, bytes);
       dump(trace, a.norm, bytes);
@@ -755,7 +756,12 @@ class Nano final : public Model, public NativeDraft {
       if (pos + n > 2048) scores.resize(size_t(n) * (pos + n));
       mixers.capture_cells(cells.data(), scores.empty() ? nullptr : scores.data());
     }
-    mixers.run_pair(draft_layer, pos, n, prompt, a.norm, b.norm, a.block, b.block, slot, nullptr, nullptr, batch);
+    uint32_t round = 2;
+    if (chained_draft) {
+      mixers.run_pair(draft_layer, pos, n, false, a.norm, b.norm, a.block, b.block, slot, active_pair, &round, batch);
+    } else {
+      mixers.run_pair(draft_layer, pos, n, prompt, a.norm, b.norm, a.block, b.block, slot, nullptr, nullptr, batch);
+    }
     if (replay) {
       trace.write(reinterpret_cast<const char *>(cells.data()), cells.size() * 4);
       if (!scores.empty()) trace.write(reinterpret_cast<const char *>(scores.data()), scores.size() * 4);
@@ -771,13 +777,19 @@ class Nano final : public Model, public NativeDraft {
           if (!prompt) q.copy(d.draft_hidden[replay ? depth % 2 : bank], d.norm, bytes);
         }
       });
-      if (replay || !final) flush();
+      if (!chained_draft && (replay || !final)) flush();
     };
     add(false);
     if (replay) dump(trace, a.residual, bytes);
-    const auto t = moe.run_pair(draft_layer, n, a.shortcut, b.shortcut, a.residual, b.residual,
-                                a.sum, b.sum, a.block, b.block, nullptr, prompt);
-    if (t.gpu != n * Router::used || t.host || t.disk) throw std::runtime_error("draft route coverage");
+    MoeTimes t{};
+    if (chained_draft) {
+      moe.record_draft(*active_pair, round++, {a.shortcut, a.residual, a.sum, a.block},
+                       {b.shortcut, b.residual, b.sum, b.block}, n);
+    } else {
+      t = moe.run_pair(draft_layer, n, a.shortcut, b.shortcut, a.residual, b.residual,
+                       a.sum, b.sum, a.block, b.block, nullptr, prompt);
+      if (t.gpu != n * Router::used || t.host || t.disk) throw std::runtime_error("draft route coverage");
+    }
     if (replay) {
       const auto gate = moe.selected();
       const auto m = moe.products();
