@@ -1058,6 +1058,8 @@ def _piece_worker(root: Path, pin: str, name: str, mode: str, pages: int):
     def inventory(checkout: Any):
         assert checkout.guard() == 22 * GIB
         log("probe")
+        if mode == "admit":
+            check.time.sleep(9)
         return host
 
     def suite(label: str):
@@ -1197,6 +1199,62 @@ def test_piece_drift(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated
         (root / "reservation-1/suite/results.jsonl").write_text("different")
     _piece_run(root, pin, "block:1", change, expected=2)
     assert (root / "calls").read_text().splitlines() == ["probe", "gpu"] + (["probe"] if change == "driver" else [])
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_piece_final_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, paired: bool):
+    args, *_ = calibrated
+    flags = (*args[:2], "--suite", "screen", *(("--rounding",) if paired else ()))
+    here = Path.cwd()
+    plan, source, _ = _plan(tmp_path, monkeypatch, *flags, directory="source")
+    pin = _prepare_pieces(plan, source, monkeypatch).sha256
+    for name in ("gpu", "block:1", *(("kl",) if paired else ()), "edges"):
+        _piece_run(source, pin, name, "admit" if name == "edges" else "")
+    spent = parse(raw(source / "reservation-2/end.json"))["elapsed"]
+    monkeypatch.chdir(here)
+    plan, root, _ = _plan(tmp_path, monkeypatch, *flags, "--history", str(source), "--cap", str(spent + 12))
+    assert plan.budget.final is not None
+    assert plan.budget.final.seconds == pytest.approx(4 if paired else 2)
+    prepared = _prepare_pieces(plan, root, monkeypatch)
+    pin = prepared.sha256
+    _piece_run(root, pin, "gpu")
+    _piece_run(root, pin, "block:1")
+    if paired:
+        _piece_run(root, pin, "kl")
+        # Admission leaves one second, less than the two seconds needed for edges.
+        _piece_run(root, pin, "edges", "admit", expected=3)
+        assert "edges" not in (root / "calls").read_text().splitlines()
+        assert verify_budget.decisions(root)[-1].deferred[-1].estimate_s == pytest.approx(2)
+    else:
+        _piece_run(root, pin, "edges", "slow", expected=3)
+        before = verify_report.write(root)["coverage"]["final_tests"]
+        assert before["attempts"][0]["status"] == "stopped"
+        assert before["attempts"][0]["seconds"] == pytest.approx(90)
+        unpriced = verify_history.read(root)
+        assert unpriced is not None
+        assert unpriced.history.final is None
+        _piece_run(root, pin, "edges", expected=3)
+    saved = raw(root / "final-1/outcome.json")
+    _piece_run(root, pin, "edges", "extend")
+    assert raw(root / "final-1/outcome.json") == saved
+    report, summary = verify_report.build(root)
+    final = report["coverage"]["final_tests"]
+    assert final["status"] == "passed"
+    assert not final["reason"]
+    assert "used_s" not in final
+    assert "Final tests: passed." in summary
+    assert [a["status"] for a in final["attempts"]] == ["complete" if paired else "stopped", "passed"]
+    assert (root / "final-2/outcome.json").is_file()
+    for attempt in final["attempts"]:
+        if attempt["suite"] == "edges":
+            assert (root / attempt["logs"] / "ctest-edges.xml").is_file()
+            assert attempt["logs"] in summary
+    assert final["attempts"][-1]["seconds"] == pytest.approx(2)
+    history = verify_history.read(root)
+    assert history is not None
+    assert history.history.final == pytest.approx(4 if paired else 2)
+    with patch.object(verify, "_commit", return_value=REVISION):
+        assert verify.next_piece(root, prepared) is None
 
 
 def test_piece_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):

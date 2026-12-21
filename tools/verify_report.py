@@ -226,14 +226,21 @@ def _final_tests(root: Path, latest: verify_budget.Decision | None) -> Rec:
             status=last.status if last.status in ("passed", "failed") else "not run", reason=_reason(last.reason)
         )
     item = next((entry for entry in latest.deferred if entry.block is None), None) if latest else None
-    if latest and item and (not attempts or latest.used_s >= attempts[-1].start_s):
+    if row["status"] != "passed" and latest and item and (not attempts or latest.used_s >= attempts[-1].start_s):
         deferral = _deferred(item, latest)
         del deferral["status"]
         if row["status"] == "failed":
             deferral["reason"] = f"{row['reason']}; retry {deferral['reason']}"
         row.update(deferral)
     row["attempts"] = [
-        dict(attempt=entry.number, status=entry.status, reason=_reason(entry.reason), seconds=entry.seconds)
+        dict(
+            attempt=entry.number,
+            status=entry.status,
+            reason=_reason(entry.reason),
+            seconds=entry.seconds,
+            suite=entry.suite,
+            logs=entry.logs,
+        )
         for entry in attempts
     ]
     return row
@@ -365,8 +372,15 @@ def build(root: Path) -> tuple[Rec, str]:
         f"GPU tests: {gpu['status']}{f' ({gpu["reason"]})' if gpu['reason'] else ''}.",
         f"Final tests: {final['status']}{f' ({detail})' if detail else ''}.",
         *(
-            f"Earlier final tests, attempt {row['attempt']}: {row['status']} ({row['reason']})."
+            f"Earlier final tests, attempt {row['attempt']}: {row['status']}"
+            + (f" ({row['reason']})" if row["reason"] else "")
+            + "."
             for row in final["attempts"][:-1]
+        ),
+        *(
+            f"Final suite {row['suite']}, attempt {row['attempt']}: {row['status']}. Logs: `{row['logs']}`."
+            for row in final["attempts"]
+            if row["suite"]
         ),
         "",
     ]

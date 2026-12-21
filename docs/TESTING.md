@@ -407,8 +407,9 @@ failure stands and a larger cap cannot retry it. Once the cap is used up, `resum
 exits with code 3 again. If the cap runs out while the first GPU tests fail or are interrupted, no comparison exists to
 continue. Make a new plan with a larger cap.
 
-Each try of the final tests has its own `final-N` directory with its logs, `start.json` and `outcome.json`. The
-report shows them as `passed`, `failed` or `not run`. Unless they passed they are listed as uncovered, even when
+For `run` and `resume`, each try of the final tests has its own `final-N` directory with its logs,
+`start.json` and `outcome.json`. The report shows them as `passed`, `failed` or `not run`.
+Unless they passed they are listed as uncovered, even when
 every block is complete. A failure exits with code 2. `resume` tries again, and the report keeps
 every earlier outcome. If the tests overrun the cap, the attempt does not count and they are deferred.
 
@@ -484,6 +485,15 @@ Names in order are `gpu`, `matvec` for Qwen4 only, `block:1` through the last pl
 the next name, earlier receipts, input identities and live admission. It saves suite logs under
 `reservation-N/suite` and seals each result with its cumulative totals. The first hold charges preparation
 once. Later holds add active time and swap deltas from their own starts.
+
+Each final suite gets a fresh `final-N` record pointing to its reservation's logs. `complete` means that
+suite passed but another is due. Only the last pass closes the sequence. A suite that overruns the cap
+stays `stopped`. Raise the cap explicitly to retry that suite with new logs. Earlier passes still count.
+
+After admission, each final worker checks that the remaining suites fit. A completed piece run prices
+them by adding only their successful durations. Admission time counts against the cap but not towards
+suite estimates. If the source run timed the final tests together, each worker conservatively checks
+the full estimate because the individual costs are unknown.
 
 After confirming a kill, pass `reconcile_reason=reason` to `next_piece` and `--reconcile "$reason"` to
 the worker. An incomplete block restarts at A. A separate observer records the stop time and swap counter.

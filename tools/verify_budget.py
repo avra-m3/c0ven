@@ -94,13 +94,14 @@ class Leg:
 class History:
     """Local estimates for one profile. Builds cost once per arm. Leg keys include exact workload order;
     standalone timings cannot predict the effects of running two excerpts together. Final is the cost of
-    the tests required after all blocks.
+    the tests required after all blocks. Suites holds their individual costs in execution order when known.
     """
 
     profile: Profile
     builds: dict[Arm, Seconds]
     legs: dict[tuple[Setup, tuple[str, ...], Arm], Leg]
     final: Seconds = None
+    suites: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)

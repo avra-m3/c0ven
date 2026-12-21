@@ -1,11 +1,12 @@
 """Read local timing estimates from sealed verification attempts without recovering or changing the old run."""
 
+import math
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from tools import verify_budget as budget
-from tools import verify_final
+from tools import verify_final, verify_pieces
 from tools import verify_resume as resume
 from tools.verify_files import digest, encode, parse, raw, require
 
@@ -64,6 +65,7 @@ class Calibration:
             profile=asdict(costs.profile),
             builds=costs.builds,
             final=costs.final,
+            suites=costs.suites,
             legs=[(asdict(setup), names, arm, asdict(leg)) for (setup, names, arm), leg in costs.legs.items()],
         )
 
@@ -78,6 +80,7 @@ class Calibration:
                 for setup, names, arm, leg in snapshot["legs"]
             },
             snapshot["final"],
+            tuple(snapshot.get("suites", ())),
         )
         return cls(comparison(root), encode(snapshot["target"]), snapshot["draft"], snapshot["setup"], costs)
 
@@ -99,9 +102,7 @@ class Calibration:
                         legs[key] = leg
         if not legs:
             return None
-        return replace(
-            self, history=budget.History(profile or self.history.profile, self.history.builds, legs, self.history.final)
-        )
+        return replace(self, history=replace(self.history, profile=profile or self.history.profile, legs=legs))
 
 
 def _timings(directory: Path, elapsed: float) -> tuple[dict[budget.Arm, budget.Seconds], dict[budget.Arm, budget.Leg]]:
@@ -152,8 +153,25 @@ def read(root: Path) -> Calibration | None:
             return None
         manifest = parse(raw(root / "admission.json"))["manifest"]
         ordered = budget.groups(plan.cases)
-        passed = [row.seconds for row in verify_final.read(root, plan.plan_id) if row.status == "passed"]
-        history = budget.History(plan.profile, {}, {}, passed[-1] if passed else None)
+        attempts = verify_final.read(root, plan.plan_id)
+        history = budget.History(plan.profile, {}, {})
+        if attempts and attempts[-1].status == "passed":
+            last = attempts[-1]
+            if last.suite is None:
+                history = replace(history, final=last.seconds)
+            else:
+                successful = [a for a in attempts if a.status in ("complete", "passed")]
+                require(tuple(a.suite for a in successful) == plan.final, "incomplete final suite history")
+                preparation = parse(raw(root / "reservation-1/start.json"))["piece"]["preparation"]
+                journal = verify_pieces.read(root, preparation)
+                require(journal.done.issuperset(plan.final), "missing successful final pieces")
+                costs: list[float] = []
+                for attempt in successful:
+                    seconds = attempt.seconds
+                    if seconds is None or not math.isfinite(seconds) or seconds < 0:
+                        raise ValueError("invalid suite time")
+                    costs.append(seconds)
+                history = replace(history, final=sum(costs), suites=tuple(costs))
         first = next(root.glob("block-*-attempt-1/start.json"))
         setup = float(parse(raw(first))["start"]["elapsed"])
         for seal in sorted(root.glob("block-*-attempt-*/sealed")):

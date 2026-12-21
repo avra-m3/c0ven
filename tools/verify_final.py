@@ -1,6 +1,6 @@
 """Records of the final tests: required numerical and CTest checks after all served blocks.
 
-Each attempt keeps a directory with its logs. A retry never replaces an earlier outcome.
+Piece workers keep logs in their reservation. A retry never replaces an earlier outcome.
 """
 
 from dataclasses import dataclass
@@ -9,13 +9,14 @@ from typing import Any, Literal
 
 from tools.verify_files import create, digest, encode, parse, publish, raw, require
 
-type Status = Literal["passed", "failed", "stopped", "interrupted"]
+type Status = Literal["passed", "complete", "failed", "stopped", "interrupted"]
 
 
 @dataclass(frozen=True)
 class Attempt:
     """One-based number, outcome, diagnosis and cumulative seconds at the start and, if recorded, the end.
 
+    Complete marks one successful suite with others still due. Passed closes the whole sequence.
     Stopped means the tests passed but the run broke a limit. Interrupted means no outcome was saved.
     """
 
@@ -24,6 +25,8 @@ class Attempt:
     reason: str
     start_s: float
     end_s: float | None
+    suite: str | None
+    logs: str
 
     @property
     def seconds(self) -> float | None:
@@ -47,26 +50,40 @@ def read(root: Path, plan_id: str) -> list[Attempt]:
     attempts: list[Attempt] = []
     for number in range(1, len(list(root.glob("final-*"))) + 1):
         directory = root / f"final-{number}"
-        start = _open(directory / "start.json", plan_id)["start_s"]
+        header = _open(directory / "start.json", plan_id)
+        start = header["start_s"]
+        suite = header.get("suite")
+        logs = header.get("logs", directory.name)
         path = directory / "outcome.json"
         if not path.exists(follow_symlinks=False):
-            attempts.append(Attempt(number, "interrupted", "stopped before saving an outcome", start, None))
+            attempts.append(
+                Attempt(number, "interrupted", "stopped before saving an outcome", start, None, suite, logs)
+            )
             continue
         row = _open(path, plan_id)
-        require(row["status"] in ("passed", "failed", "stopped"), "unknown final test outcome")
-        attempts.append(Attempt(number, row["status"], row["reason"], start, row["end_s"]))
+        require(row["status"] in ("passed", "complete", "failed", "stopped"), "unknown final test outcome")
+        attempts.append(Attempt(number, row["status"], row["reason"], start, row["end_s"], suite, logs))
     return attempts
 
 
-def begin(root: Path, plan_id: str, start_s: float) -> Path:
-    """Record the start at these cumulative seconds under the run lock. Return the attempt's private directory."""
+def begin(root: Path, plan_id: str, start_s: float, *, suite: str | None = None, logs: Path | None = None) -> Path:
+    """Record cumulative seconds under the run lock. For a single suite also name its log directory under root."""
     directory = root / f"final-{len(read(root, plan_id)) + 1}"
-    create(directory, "start.json", _seal(dict(version=1, plan_id=plan_id, start_s=start_s)))
+    row: dict[str, Any] = dict(version=1, plan_id=plan_id, start_s=start_s)
+    if suite is not None:
+        if logs is None:
+            raise ValueError("missing suite log directory")
+        row.update(suite=suite, logs=str(logs.relative_to(root)))
+    create(directory, "start.json", _seal(row))
     return directory
 
 
 def finish(
-    directory: Path, plan_id: str, status: Literal["passed", "failed", "stopped"], reason: str, end_s: float | None
+    directory: Path,
+    plan_id: str,
+    status: Literal["passed", "complete", "failed", "stopped"],
+    reason: str,
+    end_s: float | None,
 ) -> None:
     """Record the outcome once. Supply cumulative seconds, or None if they are unknown."""
     publish(

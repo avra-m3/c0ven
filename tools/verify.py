@@ -559,7 +559,7 @@ def _calibration(
     ):
         return None
     if old.final != _final_steps(inputs):
-        source = replace(source, history=replace(source.history, final=None))
+        source = replace(source, history=replace(source.history, final=None, suites=()))
     return source.matching(cases, contracts)
 
 
@@ -931,6 +931,16 @@ def _defer(root: Path, plan: Comparison, state: Progress, current: Boundary, bud
     )
 
 
+def _remaining_finals(
+    history: verify_budget.History | None, attempts: list[verify_final.Attempt]
+) -> verify_budget.History | None:
+    # A combined run has no split times. Keep its full estimate rather than guessing a discount.
+    if history is None or not history.suites:
+        return history
+    completed = sum(a.status == "complete" for a in attempts)
+    return replace(history, final=sum(history.suites[completed:]))
+
+
 def _defer_rest(
     root: Path, plan: Comparison, state: Progress, current: Boundary, history: verify_budget.History | None
 ) -> Progress:
@@ -942,7 +952,7 @@ def _defer_rest(
     budget = verify_budget.plan(
         plan.cases,
         plan.profile,
-        history,
+        _remaining_finals(history, attempts),
         target=plan.target,
         cap=plan.time_limit,
         elapsed=current.elapsed,
@@ -1701,11 +1711,7 @@ def _piece_suite(root: Path, plan: Comparison, held: Reservation, name: str, sta
     runner.out.mkdir(mode=0o700)
     attempt = None
     if name in plan.final:
-        previous = verify_final.read(root, plan.plan_id)
-        if previous and previous[-1].status == "interrupted":
-            attempt = root / f"final-{previous[-1].number}"
-        else:
-            attempt = verify_final.begin(root, plan.plan_id, start.elapsed)
+        attempt = verify_final.begin(root, plan.plan_id, start.elapsed, suite=name, logs=runner.out)
     try:
         if attempt is not None:
             _final_suite(runner, name)
@@ -1718,10 +1724,15 @@ def _piece_suite(root: Path, plan: Comparison, held: Reservation, name: str, sta
             publish(directory / "gpu-tests.json", encode(dict(status="failed", reason=str(exc))))
         raise ValueError(f"required suite {name} failed: {exc}") from exc
     end = held.boundary()
-    end.check(plan)
-    if attempt is not None and name == plan.final[-1]:
-        verify_final.finish(attempt, plan.plan_id, "passed", "", end.elapsed)
-    elif attempt is None and (not runner.qwen4 or name == "matvec"):
+    try:
+        end.check(plan)
+    except verify_resume.GuardStop as exc:
+        if attempt is not None:
+            verify_final.finish(attempt, plan.plan_id, "stopped", str(exc), end.elapsed)
+        raise
+    if attempt is not None:
+        verify_final.finish(attempt, plan.plan_id, "passed" if name == plan.final[-1] else "complete", "", end.elapsed)
+    elif not runner.qwen4 or name == "matvec":
         publish(directory / "gpu-tests.json", encode(dict(status="passed", reason="")))
 
 
@@ -1739,11 +1750,11 @@ def _one_piece(root: Path, plan: Comparison, held: Reservation, name: str, reaso
             block = int(name.split(":")[1])
             verify_resume.run_block(root, plan, block, held.runner, held.boundary, history=held.history)
         else:
-            if name == plan.final[0]:
+            if name in plan.final:
                 budget = verify_budget.plan(
                     plan.cases,
                     plan.profile,
-                    held.history,
+                    _remaining_finals(held.history, verify_final.read(root, plan.plan_id)),
                     target=plan.target,
                     cap=plan.time_limit,
                     elapsed=current.elapsed,
