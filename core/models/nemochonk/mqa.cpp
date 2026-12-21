@@ -10,11 +10,14 @@
 namespace engine::nemochonk {
 
 namespace {
+// A draft cell written by a short commit can fall inside a full GEMM tile on replay.
+// Accumulate its key, value and index in GEMM order, with no split across K.
 void project(ze::List &list, const MQA &m, const std::string &name, uint32_t rows, const uint32_t *counts,
-             const uint32_t *ntok, uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest, float *scratch) {
+             const uint32_t *ntok, uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest, float *scratch,
+             bool draft_cell = false) {
   auto *w = (m.card ? m.weights.trunk1 : m.weights.trunk).at(name);
   project_bf16(list, m.lib, m.card, w, n, k, rows, counts, ntok, x,
-               dest ? nullptr : scratch, n, dest, scratch);
+               dest ? nullptr : scratch, n, dest, scratch, 0u, nullptr, draft_cell);
 }
 }  // namespace
 
@@ -29,7 +32,7 @@ void MQA::store_index(ze::List &list, uint32_t layer, uint32_t rows, const uint3
   const auto prefix = layer_prefix(layer) + "attention.indexer.";
   const auto &trunk = card ? weights.trunk1 : weights.trunk;
   const uint32_t cards = weights.trunk1.empty() ? 1 : 2;
-  project(list, *this, prefix + "wk.weight", rows, counts, ntok, 128, E, input, s.key, projection);
+  project(list, *this, prefix + "wk.weight", rows, counts, ntok, 128, E, input, s.key, projection, layer == draft_layer);
   list.launch(lib.get(card, "index_bf16", "index_norm"),
               {s.key, trunk.at(prefix + "k_norm.weight"), trunk.at(prefix + "k_norm.bias"),
                128u, index_cache, cache.pages, cache.npp, slot, pos, cards, card, step}, rows, 1, 1, 128);
@@ -105,8 +108,8 @@ void MQA::store(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *c
                 const StepPlan *step, const uint16_t *input, Cache cache, Scratch s) const {
   const auto prefix = layer_prefix(layer) + "attention.";
   const uint32_t *ntok = prompt ? &prompt->n : nullptr;
-  project(list, *this, prefix + "wk.weight", rows, counts, ntok, D, E, input, s.key, s.projection);
-  project(list, *this, prefix + "wv.weight", rows, counts, ntok, D, E, input, s.value, s.projection);
+  project(list, *this, prefix + "wk.weight", rows, counts, ntok, D, E, input, s.key, s.projection, layer == draft_layer);
+  project(list, *this, prefix + "wv.weight", rows, counts, ntok, D, E, input, s.value, s.projection, layer == draft_layer);
   list.launch(lib.get(card, "attention_bf16", "attn_store"),
               {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step}, rows, 1, 1, D);
 }
@@ -124,10 +127,11 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   if (rows <= 8 && !ntok) {
     const auto &trunk = card ? weights.trunk1 : weights.trunk;
     const uint32_t wgs = (q + 15u) / 16u + (D + 15u) / 16u + (D + 15u) / 16u;
+    const uint32_t ksplit = layer == draft_layer ? 1u : 8u;
     list.launch(lib.get(card, "common_r8", "mv_xmx_bf16_ks_qkv"),
                 {trunk.at(prefix + "wq.weight"), q, trunk.at(prefix + "wk.weight"), D, trunk.at(prefix + "wv.weight"), D,
-                 E, input, counts, 8u, s.query, s.key, s.value},
-                wgs, 1, 1, 128);
+                 E, input, counts, ksplit, s.query, s.key, s.value},
+                wgs, 1, 1, 16 * ksplit);
     list.launch(kernel("attn_store"),
                 {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step}, rows, 1, 1, D);
   } else {
