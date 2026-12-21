@@ -2,7 +2,7 @@
 // moe_gate_up_g and moe_down_g, which they must equal bit for bit, on experts in the slot layout; gate and up's a8
 // output against quantize_a8 of the reference. Every type moe.cl takes on random blocks, and every one the file holds
 // on its real experts, for groups of up to 1, 2, 3, 4, 6 and 8 assignments of mixed sizes; down's rows end inside a
-// work-group.
+// work-group. For Q4_K through Q6_K the 16-token module always uses the original grouped reduction.
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -65,15 +65,19 @@ int main() {
   // 320 rows of 2,560 values; down: 2,500 rows of a card's 320 values, or of 512 for random blocks, which every type's
   // blocks divide.
   const uint32_t E = 16, PER = 10, EMBD = 2560, FF = 320, FF_RANDOM = 512, GU_ROWS = 320, DOWN_ROWS = 2500;
-  std::mt19937 rng(4321);
+  std::mt19937 original_rng(4321), kblock_rng(4321);
   std::normal_distribution<float> normal(0.0f, 1.0f);
   int failures = 0;
   for (bool down : {false, true}) {
     std::vector<uint32_t> types = down ? std::vector<uint32_t>{QT_IQ4_NL, QT_Q2_0, QT_Q8_0, QT_Q2_K, QT_Q5_1}
                                        : std::vector<uint32_t>{QT_IQ2_S, QT_IQ3_XXS, QT_IQ3_S, QT_IQ4_XS, QT_IQ2_XXS,
                                                                   QT_IQ2_XS, QT_IQ1_S, QT_IQ1_M, QT_Q2_K};
+    types.insert(types.end(), {QT_Q4_K, QT_Q5_K, QT_Q6_K});
     for (uint32_t type : types) {
+      const bool kblock = type == QT_Q4_K || type == QT_Q5_K || type == QT_Q6_K;
+      auto &rng = kblock ? kblock_rng : original_rng;
       for (bool random : {true, false}) {
+        if (kblock && !random) continue;  // The file's 320-column down slice is not a whole number of K blocks.
         // Random blocks, or the first layer of the file whose experts are of the type.
         const GgufTensor *g = nullptr, *u = nullptr;
         for (uint32_t l = 0; !random && model && !g &&
@@ -124,7 +128,11 @@ int main() {
           for (uint32_t t = 0; t < A; t++) {
             std::vector<uint32_t> pick(E);
             for (uint32_t e = 0; e < E; e++) pick[e] = e;
-            std::shuffle(pick.begin(), pick.end(), rng);
+            // One token gives singletons, two mix shared and single experts, and longer routes share every expert.
+            if (!kblock)
+              std::shuffle(pick.begin(), pick.end(), rng);
+            else if (A == 2 && t == 1)
+              std::rotate(pick.begin(), pick.begin() + 5, pick.end());
             for (uint32_t j = 0; j < PER; j++) {
               uint32_t e = pick[j];
               if (!of.count(e)) {
@@ -168,20 +176,27 @@ int main() {
 
           std::string mv = lower(std::string("matvec_") + ggml_type_label(type) + (down ? "_l4" : "_l16"));
           std::string mm = lower(std::string("moe_") + ggml_type_label(type) + "_g" + std::to_string(A));
-          if (down) {
+          uint64_t off = 0;
+          auto grouped = [&](const std::string &module, float *out) {
+            if (down)
+              up.launch(lib.get(card, module, "moe_down_g"),
+                        {cache, slot_bytes, dG, dN, rows, bpr, off, dA, K, stride, out, grids}, (rows + 15) / 16, nasg,
+                        1, 64);
+            else
+              up.launch(lib.get(card, module, "moe_gate_up_g"),
+                        {cache, slot_bytes, dG, dN, rows, bpr, up_off, dA, K, stride, PER, out, grids}, (rows + 3) / 4,
+                        nasg, 1, 64);
+          };
+          grouped(kblock ? mv + "_t16" : mv, ref);
+          if (kblock) {
+            grouped(mv, got);
+          } else if (down) {
             uint32_t lx = 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(type, A);
-            uint64_t off = 0;
-            up.launch(lib.get(card, mv, "moe_down_g"),
-                      {cache, slot_bytes, dG, dN, rows, bpr, off, dA, K, stride, ref, grids}, (rows + 15) / 16, nasg,
-                      1, 64);
             up.launch(lib.get(card, mm, "moe_down_g"),
                       {cache, slot_bytes, dG, dN, rows, bpr, off, dA, K, stride, got, grids},
                       (rows + MOE_WG_ROWS - 1) / MOE_WG_ROWS, nasg, 1, lx);
           } else {
             uint32_t lx = 16 * MOE_WG_ROWS / MOE_GU_ROWS(A);
-            up.launch(lib.get(card, mv, "moe_gate_up_g"),
-                      {cache, slot_bytes, dG, dN, rows, bpr, up_off, dA, K, stride, PER, ref, grids}, (rows + 3) / 4,
-                      nasg, 1, 64);
             up.launch(lib.get(card, mm, "moe_gate_up_g"),
                       {cache, slot_bytes, dG, dN, rows, bpr, up_off, dA, K, stride, PER, got, grids, got_a8},
                       (rows + MOE_WG_ROWS - 1) / MOE_WG_ROWS, nasg, 1, lx);
@@ -194,7 +209,7 @@ int main() {
             differ += std::memcmp(&ref[i], &got[i], 4) != 0;
             nonfinite += !std::isfinite(ref[i]);
           }
-          if (!down) differ += std::memcmp(ref_a8, got_a8, a8) != 0;
+          if (!down && !kblock) differ += std::memcmp(ref_a8, got_a8, a8) != 0;
           uint32_t largest = 0;
           for (auto &G : groups) largest = std::max(largest, G.n);
           bool ok = differ == 0 && nonfinite == 0;
