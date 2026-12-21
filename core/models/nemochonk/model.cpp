@@ -172,10 +172,17 @@ class Nano final : public Model, public NativeDraft {
       const auto *count = chain || rows > 1 ? d.counts : d.one;
       const void *none = nullptr;
       const auto *input = d.input(q, row, rows, normalized);
-      q.launch(lib.get(c, "common_r8", "mv_xmx_bf16_k1"),
-               {h.trunk().at("output.weight"), width, E, E, input,
-                count, d.logits, width, 0u, 1.f, none, width, none},
-               (width + 63u) / 64u, 1, 1, 64);
+      if (rows == 1u || rows == 2u) {
+        q.launch(lib.get(c, "common_r8", rows == 1u ? "mv_bf16_1d_t1" : "mv_bf16_1d_t2"),
+                 {h.trunk().at("output.weight"), width, E, E, input,
+                  d.logits, width, 0u, 1.f, none, width, none},
+                 (width + 3u) / 4u, 1, 1, 64);
+      } else {
+        q.launch(lib.get(c, "common_r8", "mv_xmx_bf16_k1"),
+                 {h.trunk().at("output.weight"), width, E, E, input,
+                  count, d.logits, width, 0u, 1.f, none, width, none},
+                 (width + 63u) / 64u, 1, 1, 64);
+      }
       q.launch(lib.get(c, "common_r8", "topk_rows"),
                {d.logits, width, width, k, c * width, count, d.indices, d.values, d.got}, rows, 1, 1, 1024);
       if (save)

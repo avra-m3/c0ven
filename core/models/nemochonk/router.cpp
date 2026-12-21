@@ -40,4 +40,8 @@ void Router::finish(ze::List &list, uint32_t layer, Batch batch, const uint16_t 
   project(list, hc, batch, p + "routed_expert_up_proj.weight", E, latent, norm, nullptr, up);
 }
 
+void Router::project_output(ze::List &list, uint32_t layer, Batch batch, const uint16_t *norm, uint16_t *up) const {
+  project(list, hc, batch, layer_prefix(layer) + "routed_expert_up_proj.weight", E, latent, norm, nullptr, up);
+}
+
 }  // namespace engine::nemochonk

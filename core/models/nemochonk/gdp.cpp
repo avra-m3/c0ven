@@ -26,7 +26,18 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   mv("w_decay.weight", h, E, input, s.a, h);
   mv("w_beta.weight", h * updates, E, input, s.b, h * updates);
   const bool use_wy = prompt && rows >= 32 && s.wy_u16 && s.wy_max_chunks;
-  if (use_wy) {
+  auto *norm = weight("o_norm.weight") + card * v * sizeof(uint16_t);
+  const bool fused_decode = !prompt && !cache.window_history && !cache.window_state;
+  if (fused_decode) {
+    list.launch(kernel("gdn_conv_save_bf16"),
+                {s.projected, weight("q_conv1d.weight"), weight("k_conv1d.weight"), weight("v_conv1d.weight"),
+                 cache.history, s.u, q, cache.step, cache.slot_bytes},
+                c / key, rows, 1, key);
+    list.launch(kernel("gdn_decode_fused"),
+                {s.u, s.a, s.b, weight("decay.A_log"), weight("decay.dt_bias"), cache.state, s.z, norm, s.gated,
+                 cache.step, cache.slot_bytes},
+                h, rows, 1, value * 4);
+  } else if (use_wy) {
     list.launch(kernel("gdn_gates_bf16"), {s.a, s.b, weight("decay.A_log"), weight("decay.dt_bias"), s.gb, h},
                 1, rows, 1, 32);
     auto wy = [&](const char *name) { return lib.get(card, "gdp_chunk", name); };
@@ -73,8 +84,8 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                   h, rows, 1, value * 4);
     }
   }
-  auto *norm = weight("o_norm.weight") + card * v * sizeof(uint16_t);
-  list.launch(kernel("gdn_gated_bf16"), {s.raw, s.z, norm, s.gated}, h, rows, 1, value);
+  if (!fused_decode)
+    list.launch(kernel("gdn_gated_bf16"), {s.raw, s.z, norm, s.gated}, h, rows, 1, value);
   if (h != heads && s.peer_out) {
     project_bf16(list, lib, card, weight("wo.weight"), E, v, rows, counts, ntok, s.gated,
                  s.out, E, nullptr, s.out, 0u, s.peer_out);

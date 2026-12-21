@@ -83,3 +83,41 @@ REQD_SG __kernel void latent_norm(__global const ushort *sum, __global const ush
   for (uint i = get_local_id(0); i < width; i += get_local_size(0))
     norm[base + i] = f32_to_bf16(bf16_to_f32(sum[base + i]) * rs * bf16_to_f32(gamma[i]));
 }
+
+// Fused route_sum + latent_norm for decode (width = 768, 1 WG of 256 threads per row).
+// Preserves exact BF16 boundary between weighted reduction and RMSNorm.
+REQD_SG __attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void route_sum_norm(__global const float *products, __global const float *products1,
+                             __global const float *misses, __global const uchar *on_host,
+                             __global const float *weights, __global const ushort *gamma,
+                             float eps, __global ushort *norm) {
+  __local float red[64];
+  const uint row = get_group_id(0), lid = get_local_id(0);
+  float vals[3];
+  float ss = 0.0f;
+  for (uint c = 0; c < 3u; ++c) {
+    const uint col = lid + c * 256u;
+    float v = 0.0f;
+    for (uint k = 0; k < RT_USED; ++k) {
+      const uint job = row * RT_USED + k;
+      const uint j = job * 768u + col;
+      float x;
+      if (on_host[job]) {
+        atomic_work_item_fence(CLK_GLOBAL_MEM_FENCE, memory_order_acquire, memory_scope_all_svm_devices);
+        x = ((volatile __global const float *)misses)[j];
+      } else {
+        x = products1 ? products[j] + products1[j] : products[j];
+      }
+      v = fma(x, weights[job], v);
+    }
+    const float xr = hc_round(v);
+    vals[c] = xr;
+    ss += xr * xr;
+  }
+  const float rs = hc_rms(ss, 768u, eps, red);
+  const uint base = row * 768u;
+  for (uint c = 0; c < 3u; ++c) {
+    const uint col = lid + c * 256u;
+    norm[base + col] = f32_to_bf16(vals[c] * rs * bf16_to_f32(gamma[col]));
+  }
+}
