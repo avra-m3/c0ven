@@ -7,21 +7,60 @@
 #define RT_USED 10
 #include "route.h"
 
+// 4 sub-groups (64 threads) per token: each sub-group handles 128 experts (8 exp()s/lane instead of 32),
+// selects its local top-10, and sub-group 0 merges the 40 candidates with exact lower-ID tie-breaking.
 REQD_SG __kernel void route_sigmoid(__global const float *logits, __global const float *bias, float scale,
                                    __global int *ids, __global float *weights) {
-  __local uint2 cand[RT_SLM];
-  uint key[RT_PER];
-  const uint lane = sg_lane(), row = get_group_id(0);
+  __local uint2 top40[4 * RT_USED];
+  const uint lane = sg_lane(), sg = sg_id(), row = get_group_id(0);
   logits += row * RT_EXPERTS;
-  for (uint j = 0; j < RT_PER; ++j) {
-    uint id = lane + j * RT_SG;
+  uint key[8];
+  const uint base = sg * 128u + lane;
+  for (uint j = 0; j < 8u; ++j) {
+    uint id = base + j * 16u;
     key[j] = topk_key(hc_gate(logits[id]) + bias[id] + 0.0f);
   }
-  uint id = rt_top(key, cand).y;
-  float v = lane < RT_USED ? hc_gate(logits[id]) : 0.f;
+  for (uint k = 0; k < RT_USED; ++k) {
+    uint best_k = 0u, best_j = 0u;
+    for (uint j = 0; j < 8u; ++j) {
+      if (key[j] > best_k) {
+        best_k = key[j];
+        best_j = j;
+      }
+    }
+    uint sg_max = sub_group_reduce_max(best_k);
+    uint cand_id = (best_k == sg_max) ? (base + best_j * 16u) : 0xffffffffu;
+    uint win_id = sub_group_reduce_min(cand_id);
+    if (lane == 0u) top40[sg * RT_USED + k] = (uint2)(sg_max, win_id);
+    if (cand_id == win_id) key[best_j] = 0u;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg != 0u) return;
+  uint2 c[3];
+  for (uint j = 0; j < 3u; ++j) {
+    uint idx = lane + j * 16u;
+    c[j] = idx < 4u * RT_USED ? top40[idx] : (uint2)(0u, 0xffffffffu);
+  }
+  uint win_out = 0u;
+  for (uint k = 0; k < RT_USED; ++k) {
+    uint best_k = 0u, best_id = 0xffffffffu, best_j = 0u;
+    for (uint j = 0; j < 3u; ++j) {
+      if (c[j].x > best_k || (c[j].x == best_k && c[j].y < best_id)) {
+        best_k = c[j].x;
+        best_id = c[j].y;
+        best_j = j;
+      }
+    }
+    uint sg_max = sub_group_reduce_max(best_k);
+    uint cand_id = (best_k == sg_max) ? best_id : 0xffffffffu;
+    uint win_id = sub_group_reduce_min(cand_id);
+    if (lane == k) win_out = win_id;
+    if (cand_id == win_id) c[best_j] = (uint2)(0u, 0xffffffffu);
+  }
+  float v = lane < RT_USED ? hc_gate(logits[win_out]) : 0.f;
   float total = sg_sum(v);
   if (lane < RT_USED) {
-    ids[row * RT_USED + lane] = id;
+    ids[row * RT_USED + lane] = (int)win_out;
     weights[row * RT_USED + lane] = v / (total + 1e-20f) * scale;
   }
 }
@@ -100,18 +139,48 @@ __kernel void route_add(__global const ushort *shared_out, __global const ushort
   output[i] = f32_to_bf16(bf16_to_f32(shared_out[i]) + bf16_to_f32(up[i]));
 }
 
-// One work-group per token after the expert reduction.
+// One work-group per token after the expert reduction: vectorized vload4 + single-barrier RMSNorm.
 REQD_SG __kernel void latent_norm(__global const ushort *sum, __global const ushort *gamma, uint width,
                                  float eps, __global ushort *norm) {
-  __local float red[64];
-  uint base = get_group_id(0) * width;
-  float ss = 0;
-  for (uint i = get_local_id(0); i < width; i += get_local_size(0)) {
+  __local float red[16];
+  const ulong base = (ulong)get_group_id(0) * width;
+  const uint lid = get_local_id(0), lsz = get_local_size(0), n4 = width >> 2;
+  if ((width & 3u) == 0u && n4 <= 4u * lsz) {
+    float4 vals[4];
+    float ss = 0.0f;
+    uint k = 0;
+    for (uint i4 = lid; i4 < n4; i4 += lsz, ++k) {
+      ushort4 sv = vload4(i4, sum + base);
+      float4 x = (float4)(bf16_to_f32(sv.s0), bf16_to_f32(sv.s1), bf16_to_f32(sv.s2), bf16_to_f32(sv.s3));
+      vals[k] = x;
+      ss += x.s0 * x.s0 + x.s1 * x.s1 + x.s2 * x.s2 + x.s3 * x.s3;
+    }
+    ss = sub_group_reduce_add(ss);
+    if (sg_lane() == 0u) red[sg_id()] = ss;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const uint nsg = get_num_sub_groups();
+    float tot = sub_group_reduce_add(sg_lane() < nsg ? red[sg_lane()] : 0.0f);
+    float rs = rsqrt(tot / (float)width + eps);
+    k = 0;
+    for (uint i4 = lid; i4 < n4; i4 += lsz, ++k) {
+      ushort4 gv = vload4(i4, gamma);
+      float4 gf = (float4)(bf16_to_f32(gv.s0), bf16_to_f32(gv.s1), bf16_to_f32(gv.s2), bf16_to_f32(gv.s3));
+      float4 o = vals[k] * rs * gf;
+      vstore4((ushort4)(f32_to_bf16(o.s0), f32_to_bf16(o.s1), f32_to_bf16(o.s2), f32_to_bf16(o.s3)), i4, norm + base);
+    }
+    return;
+  }
+  float ss = 0.0f;
+  for (uint i = lid; i < width; i += lsz) {
     float x = bf16_to_f32(sum[base + i]);
     ss += x * x;
   }
-  float rs = hc_rms(ss, width, eps, red);
-  for (uint i = get_local_id(0); i < width; i += get_local_size(0))
+  ss = sub_group_reduce_add(ss);
+  if (sg_lane() == 0u) red[sg_id()] = ss;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint nsg = get_num_sub_groups();
+  float rs = rsqrt(sub_group_reduce_add(sg_lane() < nsg ? red[sg_lane()] : 0.0f) / (float)width + eps);
+  for (uint i = lid; i < width; i += lsz)
     norm[base + i] = f32_to_bf16(bf16_to_f32(sum[base + i]) * rs * bf16_to_f32(gamma[i]));
 }
 

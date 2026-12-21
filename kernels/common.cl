@@ -112,28 +112,28 @@ __kernel void hc_write_bf16(__global ushort *R, uint width, uint streams, __glob
   }
 }
 
-// Specialized 1-reader fused hc_write + hc_read_norm: lane-0 exp() broadcast, vals1[3] (no reader2 registers).
+// Specialized 1-reader fused hc_write + hc_read_norm: subgroup-parallel exp() broadcast, single-barrier RMS.
 REQD_SG __kernel void hc_write_read_norm_1(
     __global ushort *R, uint width, uint streams,
     __global const ushort *writer, __global const ushort *retention, float max_forget, __global const ushort *block,
     __global const ushort *reader1, __global const ushort *gamma1, float eps, __global ushort *norm1) {
-  __local float red[64];
-  __local float cf[12];
-  const uint lid = get_local_id(0);
-  if (lid == 0u) {
-    for (uint s = 0; s < streams; s++) {
-      float g = hc_gain(bf16_to_f32(writer[s]), 1);
-      float kp = 1.0f;
-      if (retention) {
-        kp = hc_round(1.0f - max_forget * hc_gate(-bf16_to_f32(retention[s])));
-        g = hc_round(g);
-      }
-      cf[s] = g;
-      cf[4u + s] = kp;
-      cf[8u + s] = hc_round(hc_gate(bf16_to_f32(reader1[s])));
+  __local float red[16];
+  const uint lid = get_local_id(0), lane = sg_lane();
+  float g_l = 0.0f, kp_l = 1.0f, r1_l = 0.0f;
+  if (lane < streams) {
+    g_l = hc_gain(bf16_to_f32(writer[lane]), 1);
+    if (retention) {
+      kp_l = hc_round(1.0f - max_forget * hc_gate(-bf16_to_f32(retention[lane])));
+      g_l = hc_round(g_l);
     }
+    r1_l = hc_round(hc_gate(bf16_to_f32(reader1[lane])));
   }
-  barrier(CLK_LOCAL_MEM_FENCE);
+  float gain[4], keep[4], g1[4];
+  for (uint s = 0; s < streams; s++) {
+    gain[s] = sub_group_broadcast(g_l, s);
+    keep[s] = sub_group_broadcast(kp_l, s);
+    g1[s] = sub_group_broadcast(r1_l, s);
+  }
   const ulong base = (ulong)get_group_id(0) * width;
   __global ushort *rowR = R + base * streams;
   const uint n4 = width >> 2;
@@ -148,21 +148,25 @@ REQD_SG __kernel void hc_write_read_norm_1(
       ushort4 rv = vload4(i4, rowR + (ulong)s * width);
       float4 x = (float4)(bf16_to_f32(rv.s0), bf16_to_f32(rv.s1), bf16_to_f32(rv.s2), bf16_to_f32(rv.s3));
       if (retention) {
-        const float kp = cf[4u + s];
+        const float kp = keep[s];
         x = (float4)(hc_round(x.s0 * kp), hc_round(x.s1 * kp), hc_round(x.s2 * kp), hc_round(x.s3 * kp));
       }
-      float4 out = x + cf[s] * y;
+      float4 out = x + gain[s] * y;
       ushort4 out_b = (ushort4)(f32_to_bf16(out.s0), f32_to_bf16(out.s1), f32_to_bf16(out.s2), f32_to_bf16(out.s3));
       vstore4(out_b, i4, rowR + (ulong)s * width);
       float4 out_f = (float4)(bf16_to_f32(out_b.s0), bf16_to_f32(out_b.s1), bf16_to_f32(out_b.s2), bf16_to_f32(out_b.s3));
-      sum1 += out_f * cf[8u + s];
+      sum1 += out_f * g1[s];
     }
     ushort4 xb1 = (ushort4)(f32_to_bf16(sum1.s0), f32_to_bf16(sum1.s1), f32_to_bf16(sum1.s2), f32_to_bf16(sum1.s3));
     float4 xr1 = (float4)(bf16_to_f32(xb1.s0), bf16_to_f32(xb1.s1), bf16_to_f32(xb1.s2), bf16_to_f32(xb1.s3));
     vals1[k] = xr1;
     ss1 += xr1.s0 * xr1.s0 + xr1.s1 * xr1.s1 + xr1.s2 * xr1.s2 + xr1.s3 * xr1.s3;
   }
-  float rs1 = hc_rms(ss1, width, eps, red);
+  ss1 = sub_group_reduce_add(ss1);
+  if (lane == 0u) red[sg_id()] = ss1;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint nsg = get_num_sub_groups();
+  float rs1 = rsqrt(sub_group_reduce_add(lane < nsg ? red[lane] : 0.0f) / (float)width + eps);
   k = 0;
   for (uint i4 = lid; i4 < n4; i4 += get_local_size(0), ++k) {
     ushort4 gv = vload4(i4, gamma1);
@@ -173,25 +177,30 @@ REQD_SG __kernel void hc_write_read_norm_1(
 }
 
 // Bit-exact fused hc_write_bf16 + hc_read_norm_bf16 (+ optional second reader/norm for shortcut-MoE).
-// Eliminates re-reading the 3-stream residual R across consecutive layers.
+// Subgroup-parallel exp() broadcast and single-barrier dual RMS reduction.
 REQD_SG __kernel void hc_write_read_norm_bf16(
     __global ushort *R, uint width, uint streams,
     __global const ushort *writer, __global const ushort *retention, float max_forget, __global const ushort *block,
     __global const ushort *reader1, __global const ushort *gamma1, float eps, __global ushort *norm1,
     __global const ushort *reader2, __global const ushort *gamma2, __global ushort *norm2) {
-  __local float red[64];
+  __local float red[32];
+  const uint lid = get_local_id(0), lane = sg_lane();
+  float g_l = 0.0f, kp_l = 1.0f, r1_l = 0.0f, r2_l = 0.0f;
+  if (lane < streams) {
+    g_l = hc_gain(bf16_to_f32(writer[lane]), 1);
+    if (retention) {
+      kp_l = hc_round(1.0f - max_forget * hc_gate(-bf16_to_f32(retention[lane])));
+      g_l = hc_round(g_l);
+    }
+    r1_l = hc_round(hc_gate(bf16_to_f32(reader1[lane])));
+    if (reader2) r2_l = hc_round(hc_gate(bf16_to_f32(reader2[lane])));
+  }
   float gain[4], keep[4], g1[4], g2[4];
   for (uint s = 0; s < streams; s++) {
-    float g = hc_gain(bf16_to_f32(writer[s]), 1);
-    float kp = 1.0f;
-    if (retention) {
-      kp = hc_round(1.0f - max_forget * hc_gate(-bf16_to_f32(retention[s])));
-      g = hc_round(g);
-    }
-    gain[s] = g;
-    keep[s] = kp;
-    g1[s] = hc_round(hc_gate(bf16_to_f32(reader1[s])));
-    if (reader2) g2[s] = hc_round(hc_gate(bf16_to_f32(reader2[s])));
+    gain[s] = sub_group_broadcast(g_l, s);
+    keep[s] = sub_group_broadcast(kp_l, s);
+    g1[s] = sub_group_broadcast(r1_l, s);
+    if (reader2) g2[s] = sub_group_broadcast(r2_l, s);
   }
   const ulong base = (ulong)get_group_id(0) * width;
   __global ushort *rowR = R + base * streams;
@@ -199,7 +208,7 @@ REQD_SG __kernel void hc_write_read_norm_bf16(
   float4 vals1[4], vals2[4];
   float ss1 = 0.0f, ss2 = 0.0f;
   uint k = 0;
-  for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+  for (uint i4 = lid; i4 < n4; i4 += get_local_size(0), ++k) {
     ushort4 bv = vload4(i4, block + base);
     float4 y = (float4)(bf16_to_f32(bv.s0), bf16_to_f32(bv.s1), bf16_to_f32(bv.s2), bf16_to_f32(bv.s3));
     float4 sum1 = (float4)(0.0f), sum2 = (float4)(0.0f);
@@ -227,19 +236,26 @@ REQD_SG __kernel void hc_write_read_norm_bf16(
       ss2 += xr2.s0 * xr2.s0 + xr2.s1 * xr2.s1 + xr2.s2 * xr2.s2 + xr2.s3 * xr2.s3;
     }
   }
-  float rs1 = hc_rms(ss1, width, eps, red);
+  ss1 = sub_group_reduce_add(ss1);
+  if (lane == 0u) red[sg_id()] = ss1;
+  if (reader2) {
+    ss2 = sub_group_reduce_add(ss2);
+    if (lane == 0u) red[16u + sg_id()] = ss2;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint nsg = get_num_sub_groups();
+  float rs1 = rsqrt(sub_group_reduce_add(lane < nsg ? red[lane] : 0.0f) / (float)width + eps);
   k = 0;
-  for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+  for (uint i4 = lid; i4 < n4; i4 += get_local_size(0), ++k) {
     ushort4 gv = vload4(i4, gamma1);
     float4 gf = (float4)(bf16_to_f32(gv.s0), bf16_to_f32(gv.s1), bf16_to_f32(gv.s2), bf16_to_f32(gv.s3));
     float4 o = vals1[k] * rs1 * gf;
     vstore4((ushort4)(f32_to_bf16(o.s0), f32_to_bf16(o.s1), f32_to_bf16(o.s2), f32_to_bf16(o.s3)), i4, norm1 + base);
   }
   if (reader2) {
-    barrier(CLK_LOCAL_MEM_FENCE);
-    float rs2 = hc_rms(ss2, width, eps, red);
+    float rs2 = rsqrt(sub_group_reduce_add(lane < nsg ? red[16u + lane] : 0.0f) / (float)width + eps);
     k = 0;
-    for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+    for (uint i4 = lid; i4 < n4; i4 += get_local_size(0), ++k) {
       ushort4 gv = vload4(i4, gamma2);
       float4 gf = (float4)(bf16_to_f32(gv.s0), bf16_to_f32(gv.s1), bf16_to_f32(gv.s2), bf16_to_f32(gv.s3));
       float4 o = vals2[k] * rs2 * gf;
