@@ -244,19 +244,12 @@ struct Moe::Impl {
   }
 
   void finish(uint32_t layer, uint32_t n, uint32_t c, Lane &l, ze::List &list, IO io,
-              const float *answers, const uint8_t *mask, bool fused_norm = false) {
+              const float *answers, const uint8_t *mask) {
     auto &hc = l.router.hc;
     auto *p0 = c ? l.remote : l.products, *p1 = c ? l.products : l.remote;
-    if (fused_norm) {
-      auto *gamma = hc.trunk().at(layer_prefix(layer) + "routed_expert_norm.weight");
-      list.launch(hc.lib.get(hc.card, "router_bf16", "route_sum_norm"),
-                  {p0, p1, answers, mask, l.gate.weights, gamma, hc.eps, l.latent}, n, 1, 1, 256);
-      l.router.project_output(list, layer, {n, counts, l.scratch.down, ntok}, l.latent, l.up);
-    } else {
-      list.launch(hc.lib.get(hc.card, "router_bf16", "route_sum"),
-                  {p0, p1, answers, mask, l.gate.weights, io.sum}, n * D / 128, 1, 1, 128);
-      l.router.finish(list, layer, {n, counts, l.scratch.down, ntok}, io.sum, l.latent, l.up);
-    }
+    list.launch(hc.lib.get(hc.card, "router_bf16", "route_sum"),
+                {p0, p1, answers, mask, l.gate.weights, io.sum}, n * D / 128, 1, 1, 128);
+    l.router.finish(list, layer, {n, counts, l.scratch.down, ntok}, io.sum, l.latent, l.up);
     list.launch(hc.lib.get(hc.card, "router_bf16", "route_add"), {l.shared, l.up, io.output},
                 n * E / 128, 1, 1, 128);
   }
@@ -663,7 +656,7 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
     mark(3);
     q.launch(hc.lib.get(c, "moe_mxfp4", "moe_decode_join"), {mask, rows * K, &p.answer, &p.stuck[c]}, 1, 1, 1, 1);
     mark(4);
-    m.finish(layer, rows, c, l, q, io, p.output, mask, false);
+    m.finish(layer, rows, c, l, q, io, p.output, mask);
     mark(5);
   }
 }

@@ -2,7 +2,7 @@
 
 import numpy as np
 
-_MAGNITUDES = np.array([0, .5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
+_MAGNITUDES = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
 _E2M1 = np.concatenate((_MAGNITUDES, -_MAGNITUDES))
 
 

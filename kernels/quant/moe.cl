@@ -457,6 +457,7 @@ REQD_SG __kernel void moe_down_g(__global const uchar *cache, ulong slot_bytes, 
       acc[i] += da * down_dot(w, q, sc, qs0, qs1);
     }
 #else
+#if QTYPE == QT_MXFP4
     if (na == 1) {
       uint q[8];
       int qs0, qs1;
@@ -467,18 +468,19 @@ REQD_SG __kernel void moe_down_g(__global const uchar *cache, ulong slot_bytes, 
         float4 sc = down_decode(W, n, kr[i], u, w GRID_ARG);
         acc[i * A] += da * down_dot(w, q, sc, qs0, qs1);
       }
-    } else {
-      for (uint i = 0; i < P; i++) {
-        uint w[8];
-        float4 sc = down_decode(W, n, kr[i], u, w GRID_ARG);
-        for (uint t = 0; t < A; t++) {
-          if (t < na) {
-            uint q[8];
-            int qs0, qs1;
-            float da = act_unit(act + asg[t] * act_stride, K, u, q);
-            q_sums(q, &qs0, &qs1);
-            acc[i * A + t] += da * down_dot(w, q, sc, qs0, qs1);
-          }
+      continue;
+    }
+#endif
+    for (uint i = 0; i < P; i++) {
+      uint w[8];
+      float4 sc = down_decode(W, n, kr[i], u, w GRID_ARG);
+      for (uint t = 0; t < A; t++) {
+        if (t < na) {
+          uint q[8];
+          int qs0, qs1;
+          float da = act_unit(act + asg[t] * act_stride, K, u, q);
+          q_sums(q, &qs0, &qs1);
+          acc[i * A + t] += da * down_dot(w, q, sc, qs0, qs1);
         }
       }
     }

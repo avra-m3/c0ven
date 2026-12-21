@@ -154,8 +154,9 @@ void check_scales(ze::Runtime &rt, ze::Library &lib) {
   list.copy(act, a.data(), stride);
   list.copy(groups, &group, sizeof(group));
   list.copy(num, &count, sizeof(count));
+  constexpr uint32_t lx = 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, 1);
   list.launch(lib.get(0, "moe_mxfp4_g1", "moe_down_g"),
-              {cache, bytes, groups, num, n, bpr, offset, act, k, stride, out, grids}, n / MOE_WG_ROWS, 1, 1, 128);
+              {cache, bytes, groups, num, n, bpr, offset, act, k, stride, out, grids}, n / MOE_WG_ROWS, 1, 1, lx);
   list.copy(y.data(), out, sizeof(y));
   list.synchronize();
   for (uint32_t i = 0; i < n; ++i)

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -182,6 +183,105 @@ void exercise(Model &m, Trace &trace) {
   require(cp.save(0, da.pos + 1) == final_a && cp.save(1, db.pos + 1) == final_b, "batched decode state");
   m.reset_slot(0);
   require(cp.save(1, db.pos + 1) == final_b, "peer changed during reset");
+}
+
+struct ReplayRun {
+  std::vector<float> logits;
+  Batch candidates;
+  std::array<State, 2> checkpoints, cells;
+};
+
+// Tracing records each step afresh and uses separate connection reads and writes.
+// Read back the serving path after the fences so it can actually reuse its lists.
+ReplayRun replay_case(Model &m, Trace *trace) {
+  ReplayRun out;
+  const auto npp = m.pages_per_slot();
+  std::vector<uint32_t> pages(npp);
+  for (uint32_t s = 0; s < 2; ++s) {
+    m.reset_slot(s);
+    std::iota(pages.begin(), pages.end(), s * npp);
+    m.set_pages(s, 0, pages.data(), npp);
+  }
+  constexpr uint32_t prefix = nemochonk::MQA::budget - 3;
+  std::vector<int32_t> tokens(prefix + 4);
+  std::iota(tokens.begin(), tokens.end(), 100);
+  std::array<uint32_t, 2> pos{};
+  auto reject_unmapped = [&] {
+    const auto row = row_at(1, pos[1], tokens[pos[1]], tokens);
+    try {
+      m.step(&row, 1);
+    } catch (const std::invalid_argument &e) {
+      require(std::string(e.what()) == "unmapped Nano decode row", e.what());
+      return;
+    }
+    throw std::runtime_error("accepted unmapped Nano decode");
+  };
+  auto step = [&](std::initializer_list<uint32_t> order, bool hit) {
+    std::vector<StepIn> rows;
+    for (auto s : order) rows.push_back(row_at(s, pos[s], tokens[pos[s]], tokens));
+    auto batch = m.step(rows.data(), rows.size());
+    auto read = nemochonk::decode_readback(m);
+    require(read.replayed == (!trace && hit), "unexpected Nano replay path");
+    require(batch.size() == rows.size() && read.logits.size() == rows.size() * m.info().vocab, "decode width");
+    if (trace) trace->record(batch, rows.size());
+    out.candidates.insert(out.candidates.end(), batch.begin(), batch.end());
+    out.logits.insert(out.logits.end(), read.logits.begin(), read.logits.end());
+    for (auto s : order) ++pos[s];
+  };
+  if (!trace) {
+    m.unmap_pages(1, 0);
+    reject_unmapped();  // Fail while recording the first list, then retry the same width.
+    m.set_pages(1, 0, pages.data(), npp);
+  }
+  step({1}, false);
+  step({1}, true);
+  // A prompt overwrites the shared plans before the next replay.
+  while (pos[0] < prefix) {
+    const uint32_t p = pos[0], n = std::min(m.prompt_chunk(), prefix - p);
+    const auto r = row_at(0, p, tokens[p], tokens);
+    Model::PromptRun run{0, p, tokens.data() + p, n, r.p1, r.p2, r.p3};
+    auto batch = m.prompt_runs(&run, 1);
+    if (trace) trace->record(batch);
+    pos[0] += n;
+  }
+  step({0, 1}, false);
+  step({1, 0}, true);
+  require(pos[1] == KV_PAGE_CELLS, "expected a new KV page");
+  // Give slot 0 the page still named by slot 1's stale device table. Then recycle
+  // slot 0's dirty page for the valid retry.
+  const uint32_t old_page = 1, donated = npp + 1;
+  m.unmap_pages(1, 1);
+  m.copy_cells(old_page, donated, KV_PAGE_CELLS);
+  m.set_pages(0, 1, &donated, 1);
+  if (!trace) reject_unmapped();
+  m.set_pages(1, 1, &old_page, 1);
+  step({1}, true);
+  step({0, 1}, true);   // Last dense position.
+  step({1, 0}, false);  // One sparse row forces a fresh recording.
+  step({1}, true);
+  Checkpoints cp{m};
+  for (uint32_t s = 0; s < 2; ++s) {
+    out.checkpoints[s] = cp.save(s, pos[s]);
+    out.cells[s] = nemochonk::target_cells(m, s);
+  }
+  return out;
+}
+
+void compare_replay(const ReplayRun &ref, const ReplayRun &live) {
+  require(ref.logits.size() == live.logits.size(), "Nano replay logit count");
+  const auto diff = std::mismatch(ref.logits.begin(), ref.logits.end(), live.logits.begin(),
+                                  [](float a, float b) { return !std::memcmp(&a, &b, sizeof(float)); });
+  require(diff.first == ref.logits.end(),
+          "Nano replay logits differ at offset " + std::to_string(diff.first - ref.logits.begin()));
+  require(ref.candidates.size() == live.candidates.size(), "Nano replay row count");
+  for (size_t r = 0; r < ref.candidates.size(); ++r) {
+    const auto &a = ref.candidates[r], &b = live.candidates[r];
+    require(std::equal(a.begin(), a.end(), b.begin(), b.end(), [](Candidate x, Candidate y) {
+      return x.token == y.token && x.logit == y.logit;
+    }), "Nano replay candidates differ");
+  }
+  require(ref.checkpoints == live.checkpoints && ref.cells == live.cells, "Nano replay slot state differs");
+  std::puts("Nano replay: cold and warm mapping failures, dense/sparse transition, full logits and slot state OK");
 }
 
 // Rewind the GDP state after each step. At the same position the next KV write
@@ -630,6 +730,13 @@ int main(int argc, char **argv) try {
     batches(*model, trace, argv[4]);
   else
     exercise(*model, trace);
+  if (argc <= 4 && info.cards == 2) {
+    const auto ref = replay_case(*model, &trace);
+    model.reset();
+    require(!unsetenv("NANO_TRACE_DIR") && !unsetenv("NANO_AUDIT_STATE"), "disable tracing");
+    model = engine::nemochonk::open(source, opt);
+    compare_replay(ref, replay_case(*model, nullptr));
+  }
   model.reset();
   trace.verify(info.vocab, opt.candidates);
   if (argc == 6)

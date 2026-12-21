@@ -76,8 +76,10 @@ def _check(model: Path, folder: Path, layer: int, ids: list[int], inputs: Array)
         actual = np.fromfile(folder / f"{tokens}.mix", "<f4").reshape(x.shape)
         rel, peak = _error(actual, mix)
         for tier, (l2, maximum, d1, d2) in zip(("arena", "disk"), worst, strict=True):
-            print(f"threads={folder.name} tokens={tokens} {tier} values={2*x.size} rel_L2={l2:.7g} "
-                  f"peak/RMS={maximum:.7g} w1_dot={d1:.7g} w2_dot={d2:.7g}")
+            print(
+                f"threads={folder.name} tokens={tokens} {tier} values={2 * x.size} rel_L2={l2:.7g} "
+                f"peak/RMS={maximum:.7g} w1_dot={d1:.7g} w2_dot={d2:.7g}"
+            )
         print(f"threads={folder.name} tokens={tokens} mixed rel_L2={rel:.7g} peak/RMS={peak:.7g}")
 
 
@@ -95,8 +97,10 @@ def _run(model: Path, out: Path, binary: Path, card: int, floor: int) -> None:
     ids = [first, first + 1, disk, disk + 1]
     threads, reason = read().cpu_workers()
     print(f"card_B={card} MemAvailable_B={available} floor_B={floor} threads={threads} source={reason}")
-    print(f"plan gpu/arena/disk={sum(tiers.vram)}/{sum(tiers.arena)}/{sum(tiers.ssd)} "
-          f"layer={layer} arena_ids={ids[:2]} disk_ids={ids[2:]}")
+    print(
+        f"plan gpu/arena/disk={sum(tiers.vram)}/{sum(tiers.arena)}/{sum(tiers.ssd)} "
+        f"layer={layer} arena_ids={ids[:2]} disk_ids={ids[2:]}"
+    )
     x = np.random.default_rng(342).standard_normal((4, 768), dtype=np.float32)
     x /= np.sqrt(np.mean(x * x, axis=1, keepdims=True))
     out.mkdir()
@@ -137,8 +141,10 @@ def main() -> None:
         stop.set()
         guard.join()
         after = swap_pages()
-        print(f"MemAvailable low_GiB={low:.4f} pswpin/out before={before} after={after} "
-              f"delta={after[0]-before[0]}/{after[1]-before[1]}")
+        print(
+            f"MemAvailable low_GiB={low:.4f} pswpin/out before={before} after={after} "
+            f"delta={after[0] - before[0]}/{after[1] - before[1]}"
+        )
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <optional>
 
@@ -145,12 +146,15 @@ class Nano final : public Model, public NativeDraft {
   Residency weights;
   Connections hc;
   std::optional<Pair> pair;
-  std::array<std::array<std::optional<Pair>, kRows>, 2> decode_cache;
-  // Pre-recorded replayable draft passes: [0..1] from deferred -> bank 0/1, [2..3] from draft_hidden -> bank 0/1.
-  std::array<std::array<std::optional<Pair>, kRows>, 4> draft_cache;
+  using Recordings = std::array<std::unique_ptr<Pair>, kRows>;
+  std::array<Recordings, 2> decode_cache;  // ordinary or windowed
+  std::array<Recordings, 4> draft_cache;   // deferred or feedback input, then output bank
+  uint32_t decode_rows = 0;
+  bool replayed = false;
   Pair *active_pair = nullptr;
   int32_t *host_tokens = nullptr;
-  uint32_t *host_live = nullptr, *host_draft_src = nullptr;
+  uint32_t *host_counts, *host_ffn_counts;
+  uint32_t *host_draft_src = nullptr;
   std::array<uint32_t, Moe::layers> moe_writers{};
   std::optional<Parity> parity;
   Mixers mixers;
@@ -263,22 +267,6 @@ class Nano final : public Model, public NativeDraft {
     out.write(staging.data(), bytes);
   }
 
-  void dump_full_logits(uint32_t rows) {
-    if (!full.is_open()) return;
-    const uint32_t width = V / rt.ncards();
-    staging.resize(size_t(rows) * V * sizeof(float));
-    list.copy_rows(staging.data(), V * sizeof(float), lanes[0].logits,
-                   width * sizeof(float), width * sizeof(float), rows);
-    list.synchronize();
-    if (rt.ncards() == 2) {
-      ze::List peer(rt, 1, ze::List::immediate);
-      peer.copy_rows(staging.data() + width * sizeof(float), V * sizeof(float), lanes[1].logits,
-                     width * sizeof(float), width * sizeof(float), rows);
-      peer.synchronize();
-    }
-    full.write(staging.data(), staging.size());
-  }
-
   struct ChainTimes {
     std::chrono::steady_clock::time_point start;
     double record = 0, submit = 0, service = 0, await = 0;
@@ -287,7 +275,7 @@ class Nano final : public Model, public NativeDraft {
             bool keep_closed = false, bool use_draft_head = false) {
     const uint32_t width = V / rt.ncards();
     const bool save = capture && full.is_open();
-    if (save && !keep_closed) staging.resize(size_t(rows) * V * sizeof(float));
+    if (save) staging.resize(size_t(rows) * V * sizeof(float));
     record([&](ze::List &q, Lane &d, const Connections &h) {
       const uint32_t c = h.card;
       if (!normalized)
@@ -295,7 +283,7 @@ class Nano final : public Model, public NativeDraft {
       const auto *count = chain || rows > 1 ? d.counts : d.one;
       const void *none = nullptr;
       const auto *input = d.input(q, row, rows, normalized);
-      if (use_draft_head && d.draft_head && !save && !trace.is_open()) {
+      if (use_draft_head && d.draft_head) {
         auto *a8 = reinterpret_cast<uint8_t *>(d.scratch.down);
         const uint32_t in_blocks = E / 32u, in_stride = E + E / 8u;
         q.launch(lib.get(c, "moe_mxfp4", "moe_quantize_bf16_a8"),
@@ -306,12 +294,12 @@ class Nano final : public Model, public NativeDraft {
       } else {
         q.launch(lib.get(c, "common_r8", "mv_xmx_bf16_ks"),
                  {h.trunk().at("output.weight"), width, E, E, input,
-                  count, d.logits, width, 0u, 1.f, 4u, none, width, none, none},
+                  count, d.logits, width, 0u, 1.f, 4u, none, width, none},
                  (width + 15u) / 16u, 1, 1, 64);
       }
       q.launch(lib.get(c, "common_r8", "topk_rows"),
                {d.logits, width, width, k, c * width, count, d.indices, d.values, d.got}, rows, 1, 1, 1024);
-      if (save && !keep_closed)
+      if (save)
         q.copy_rows(staging.data() + c * width * sizeof(float), V * sizeof(float), d.logits,
                     width * sizeof(float), width * sizeof(float), rows);
     });
@@ -329,20 +317,12 @@ class Nano final : public Model, public NativeDraft {
       chain->record = Ms(recorded - chain->start).count();
       chain->submit = Ms(submitted - recorded).count();
       chain->service = Ms(serviced - submitted).count();
+    } else if (keep_closed) {
+      active_pair->run();
     } else {
-      if (keep_closed) {
-        active_pair->submit();
-        active_pair->wait();
-      } else {
-        flush();
-      }
+      flush();
     }
-    if (save) {
-      if (keep_closed)
-        dump_full_logits(rows);
-      else
-        full.write(staging.data(), staging.size());
-    }
+    if (save) full.write(staging.data(), staging.size());
     auto *profile = PairProfile::active;
     const auto start = profile ? Clock::now() : Clock::time_point{};
     for (uint32_t r = 0; r < rows; ++r) {
@@ -376,18 +356,16 @@ class Nano final : public Model, public NativeDraft {
     check(slot, prompt ? "prompt" : "decode", pos, n, batch);
   }
 
-  void embed(const int32_t *tokens, uint32_t n, const uint32_t *live, uint32_t streams,
-             const uint32_t *tile_live_ptr = nullptr) {
-    std::vector<uint32_t> tile_live;
-    if (!tile_live_ptr) {
-      tile_live.assign((n + ffn_tile - 1) / ffn_tile, ffn_tile);
-      tile_live.back() = (n - 1) % ffn_tile + 1;
-      tile_live_ptr = tile_live.data();
-    }
-    const size_t tile_n = (n + ffn_tile - 1) / ffn_tile;
+  // Regular lists borrow both sources through submission. Replay reads the same addresses.
+  void prepare_counts(uint32_t n) {
+    for (uint32_t r = 0; r < n; r += 8) host_counts[r / 8] = std::min(8u, n - r);
+    for (uint32_t r = 0; r < n; r += ffn_tile) host_ffn_counts[r / ffn_tile] = std::min(ffn_tile, n - r);
+  }
+
+  void embed(const int32_t *tokens, uint32_t n, uint32_t streams) {
     record([&](ze::List &q, Lane &d, const Connections &h) {
-      q.copy(d.counts, live, (n + 7) / 8 * 4);
-      q.copy(d.ffn_counts, tile_live_ptr, tile_n * 4);
+      q.copy(d.counts, host_counts, (n + 7) / 8 * sizeof(uint32_t));
+      q.copy(d.ffn_counts, host_ffn_counts, (n + ffn_tile - 1) / ffn_tile * sizeof(uint32_t));
       q.copy(d.ids, tokens, n * 4);
       if (!active_pair) return h.embed(q, n, d.ids, d.residual);
       const uint32_t c = h.card;
@@ -402,6 +380,8 @@ class Nano final : public Model, public NativeDraft {
 
   void compute(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result,
                const StepPlan *batch) {
+    decode_rows = 0;
+    replayed = false;
     using Clock = std::chrono::steady_clock;
     using Ms = std::chrono::duration<double, std::milli>;
     std::optional<ze::ListProfile> profile;
@@ -440,11 +420,12 @@ class Nano final : public Model, public NativeDraft {
         if (batch->rows[r].pos + 1 > MQA::budget) is_sparse = true;
     }
     const bool use_cache = can_cache && !is_sparse;
+    std::unique_ptr<Pair> recording;
+    prepare_counts(n);
     if (use_cache) {
       std::copy_n(tokens, n, host_tokens);
-      *host_live = n;
       auto &slot_pair = decode_cache[batch->window ? 1 : 0][n - 1];
-      if (slot_pair.has_value()) {
+      if (slot_pair) {
         if (!history.empty()) {
           for (uint32_t i = 0; i < n; ++i)
             captured.push_back({batch->rows[i].slot, batch->rows[i].pos, tokens[i]});
@@ -457,7 +438,8 @@ class Nano final : public Model, public NativeDraft {
         timing.await = moe.service(*slot_pair);
         const auto serviced = Clock::now();
         slot_pair->wait();
-        dump_full_logits(n);
+        replayed = true;
+        decode_rows = n;
         timing.record = Ms(recorded - timing.start).count();
         timing.submit = Ms(submitted - recorded).count();
         timing.service = Ms(serviced - submitted).count();
@@ -493,9 +475,10 @@ class Nano final : public Model, public NativeDraft {
                      total.read_overlap_ms, total.join_ms, total.wall_ms);
         return;
       }
-      slot_pair.emplace(rt, lib, Moe::rounds);
-      slot_pair->begin();
-      active_pair = &*slot_pair;
+      // Keep an incomplete list private until its first submission has finished successfully.
+      recording = std::make_unique<Pair>(rt, lib, Moe::rounds);
+      recording->begin();
+      active_pair = recording.get();
       chain = active_pair;
     }
     struct RestorePair {
@@ -503,14 +486,9 @@ class Nano final : public Model, public NativeDraft {
       Pair *saved;
       ~RestorePair() { active = saved; }
     } restore_pair{active_pair, pair ? &*pair : nullptr};
-    std::vector<uint32_t> live((n + 7) / 8, 8);
-    live.back() = (n - 1) % 8 + 1;
     auto &a = lanes[0];
     auto &b = lanes[1];
-    if (use_cache)
-      embed(host_tokens, n, host_live, 3, host_live);
-    else
-      embed(tokens, n, live.data(), 3);
+    embed(use_cache ? host_tokens : tokens, n, 3);
     const size_t bytes = size_t(n) * 3 * E * 2;
     bool norm_ready = false, moe_norm_ready = false, moe_ffn_ready = false;
     for (uint32_t i = 0; i < pattern.size(); ++i) {
@@ -663,6 +641,8 @@ class Nano final : public Model, public NativeDraft {
     else
       for (uint32_t r = all ? 0 : n - 1; r < n; ++r) head(r, 1, r + 1 == n, nullptr, result, capture);
     for (uint32_t j = 0; j < routed; ++j) account(writers[j], moe.result(j));
+    if (recording) decode_cache[batch->window ? 1 : 0][n - 1] = std::move(recording);
+    if (chain) decode_rows = n;
     if (parity) {
       if (batch) {
         for (uint32_t r = 0; r < n; ++r) parity->states(mixers, batch->rows[r].slot);
@@ -735,6 +715,9 @@ class Nano final : public Model, public NativeDraft {
     auto &a = lanes[0];
     auto &b = lanes[1];
     const size_t bytes = size_t(n) * E * 2;
+    prepare_counts(n);
+    std::unique_ptr<Pair> recording;
+    const uint32_t variant = (src ? 2u : 0u) + bank;
     const bool can_draft_cache = !prompt && !replay && batch && pair.has_value() && host_draft_src &&
                                  !trace.is_open() && !parity;
     bool draft_sparse = false;
@@ -745,16 +728,13 @@ class Nano final : public Model, public NativeDraft {
     const bool use_draft_cache = can_draft_cache && !draft_sparse;
     if (use_draft_cache) {
       std::copy_n(next, n, host_tokens);
-      *host_live = n;
       for (uint32_t i = 0; i < n; ++i) host_draft_src[i] = src ? src[i] : batch->rows[i].slot;
-      const uint32_t variant = (src ? 2u : 0u) + bank;
       auto &slot_pair = draft_cache[variant][n - 1];
-      if (slot_pair.has_value()) {
+      if (slot_pair) {
         mixers.prepare_decode(n, *batch);
         moe.prepare_draft(n);
         slot_pair->replay_submit();
         slot_pair->wait();
-        dump_full_logits(n);
         Batch out;
         for (uint32_t r = 0; r < n; ++r) {
           auto &res = out.emplace_back();
@@ -770,27 +750,23 @@ class Nano final : public Model, public NativeDraft {
         }
         return out;
       }
-      slot_pair.emplace(rt, lib, 6u);
-      slot_pair->begin();
-      active_pair = &*slot_pair;
+      recording = std::make_unique<Pair>(rt, lib, 6u);
+      recording->begin();
+      active_pair = recording.get();
     }
     struct RestorePair {
       Pair *&active;
       Pair *saved;
       ~RestorePair() { active = saved; }
     } restore_pair{active_pair, pair ? &*pair : nullptr};
-    std::vector<uint32_t> live((n + 7) / 8, 8);
-    live.back() = (n - 1) % 8 + 1;
     if (use_draft_cache) {
       record([&](ze::List &q, Lane &d, const Connections &h) {
         auto *table = src ? d.draft_hidden[bank ^ 1] : d.deferred;
         q.launch(lib.get(h.card, "common_r8", "hc_embed_bf16"),
                  {table, host_draft_src, E, 1u, d.norm}, E / 64, n, 1, 64);
       });
-      embed(host_tokens, n, host_live, 1, host_live);
-    } else {
-      embed(next, n, live.data(), 1);
     }
+    embed(use_draft_cache ? host_tokens : next, n, 1);
     record([&](ze::List &q, Lane &d, const Connections &h) {
       if (target) {
         q.copy(d.shortcut, target, 3 * bytes);
@@ -916,6 +892,7 @@ class Nano final : public Model, public NativeDraft {
     if (prompt) return {};
     Batch out;
     head(0, n, true, nullptr, out, true, use_draft_cache, !replay);
+    if (recording) draft_cache[variant][n - 1] = std::move(recording);
     return out;
   }
 
@@ -1142,12 +1119,14 @@ class Nano final : public Model, public NativeDraft {
         k(o.candidates),
         slots(o.slots) {
     const size_t rows = HeadBuffers<E>::padded_rows(capacity);
+    const size_t tiles = (rows + ffn_tile - 1) / ffn_tile;
+    host_counts = static_cast<uint32_t *>(rt.alloc_host((rows / 8 + tiles) * sizeof(uint32_t)));
+    host_ffn_counts = host_counts + rows / 8;
     load.cards = rt.ncards();
     if (load.cards == 2) {
       pair.emplace(rt, lib, Moe::rounds);
       active_pair = &*pair;
       host_tokens = static_cast<int32_t *>(rt.alloc_host(kRows * sizeof(int32_t)));
-      host_live = static_cast<uint32_t *>(rt.alloc_host(sizeof(uint32_t)));
       host_draft_src = static_cast<uint32_t *>(rt.alloc_host(kRows * sizeof(uint32_t)));
     }
     uint32_t mw = 0;
@@ -1180,7 +1159,7 @@ class Nano final : public Model, public NativeDraft {
       d.sum = bf(rows * Router::latent);
       d.ids = u32(rows);
       d.counts = u32(rows / 8);
-      d.ffn_counts = u32((rows + ffn_tile - 1) / ffn_tile);
+      d.ffn_counts = u32(tiles);
       d.one = u32(1);
       q.copy(d.one, &single, 4);
       const auto writers = !weights.draft_experts.empty() ? kRows :
@@ -1220,10 +1199,7 @@ class Nano final : public Model, public NativeDraft {
       if (auto *mode = std::getenv("NANO_PARITY")) parity.emplace(dir, mode);
       if (pair && parity) peer_trace.emplace(rt, 1, ze::List::immediate);
       for (auto *f : {&trace, &full, &predictions}) f->exceptions(std::ios::badbit | std::ios::failbit);
-      const auto res_path = std::filesystem::path(dir) / "residuals.bin";
-      std::error_code ec;
-      if (!std::filesystem::equivalent(res_path, "/dev/null", ec))
-        trace.open(res_path, std::ios::binary);
+      trace.open(std::filesystem::path(dir) / "residuals.bin", std::ios::binary);
       full.open(std::filesystem::path(dir) / "logits.bin", std::ios::binary);
       predictions.open(std::filesystem::path(dir) / "greedy.bin", std::ios::binary);
     }
@@ -1237,6 +1213,16 @@ class Nano final : public Model, public NativeDraft {
     }
   }
   void elapsed(double seconds) { load.seconds = seconds; }
+  DecodeReadback decode_readback() {
+    if (!decode_rows) throw std::logic_error("missing Nano decode");
+    DecodeReadback out{std::vector<float>(size_t(decode_rows) * V), replayed};
+    constexpr size_t pitch = V * sizeof(float);
+    record([&](ze::List &q, Lane &d, const Connections &h) {
+      q.copy_rows(out.logits.data() + h.card * (V / 2), pitch, d.logits, pitch / 2, pitch / 2, decode_rows);
+    });
+    flush();
+    return out;
+  }
   std::vector<uint8_t> target_cells(uint32_t slot) {
     std::vector<uint8_t> cells;
     mixers.state_hash(slot, slots.at(slot).position, &cells);
@@ -1597,6 +1583,8 @@ std::unique_ptr<Model> open_verifier(const SafetensorsSource &src, const Options
 }
 
 NativeDraft &native_draft(Model &model) { return dynamic_cast<Nano &>(model); }
+
+DecodeReadback decode_readback(Model &model) { return dynamic_cast<Nano &>(model).decode_readback(); }
 
 std::vector<uint8_t> target_cells(Model &model, uint32_t slot) {
   return dynamic_cast<Nano &>(model).target_cells(slot);

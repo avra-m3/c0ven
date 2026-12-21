@@ -31,6 +31,12 @@ std::unique_ptr<Model> open(const SafetensorsSource &source, const Options &opt)
 std::unique_ptr<Model> open_verifier(const SafetensorsSource &source, const Options &opt);
 // Offline readback of committed K/V replicas and striped index keys, without page slack.
 std::vector<uint8_t> target_cells(Model &model, uint32_t slot);
+// Read the last two-card decode after its fences, without adding commands to the cached lists.
+struct DecodeReadback {
+  std::vector<float> logits;
+  bool replayed;
+};
+DecodeReadback decode_readback(Model &model);
 // Valid shifted pairs only, excluding provisional feedback and page slack.
 std::vector<uint8_t> draft_cells(Model &model, uint32_t slot);
 

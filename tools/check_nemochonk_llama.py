@@ -34,7 +34,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-
 from check_nemochonk_mistral import check_hash, read_w1
 from nemochonk_dequant import dequant_mxfp4
 
@@ -60,7 +59,7 @@ def _main() -> None:
         check_hash(name, (src / name).read_bytes(), digest)
     check_hash(str(library), library.read_bytes(), args.so_sha256)
     sys.path[:0] = [str(src), str(src / "gguf-py")]
-    from conversion.nemochonk import NemoChonkModel, gguf
+    from conversion.nemochonk import NemoChonkModel, gguf  # noqa: PLC0415 - import only the checked source
 
     weight, scale = read_w1()
     raw = NemoChonkModel.repack_mxfp4_blocks(torch.from_numpy(weight), torch.from_numpy(scale))
