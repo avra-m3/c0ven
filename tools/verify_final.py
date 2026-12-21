@@ -76,7 +76,8 @@ def begin(root: Path, plan_id: str, start_s: float, *, suite: str | None = None,
     if suite is not None:
         if logs is None:
             raise ValueError("missing suite log directory")
-        row.update(suite=suite, logs=str(logs.relative_to(root)))
+        # Check resolves its output directory, but a caller's absolute root may still contain "..".
+        row.update(suite=suite, logs=str(logs.resolve().relative_to(root.resolve())))
     create(directory, "start.json", _seal(row))
     return directory
 
