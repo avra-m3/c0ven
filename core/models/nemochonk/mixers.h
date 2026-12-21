@@ -68,6 +68,8 @@ class Mixers {
   void run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized0,
                 const uint16_t *normalized1, uint16_t *output0, uint16_t *output1, uint32_t slot = 0,
                 Pair *chain = nullptr, uint32_t *next_round = nullptr, const StepPlan *batch = nullptr);
+  // Update fixed host-USM StepPlan and counts before replaying a pre-recorded decode command list.
+  void prepare_decode(uint32_t rows, const StepPlan &batch);
 
  private:
   struct Impl;

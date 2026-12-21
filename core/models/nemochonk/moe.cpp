@@ -645,6 +645,16 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
   }
 }
 
+void Moe::prepare_decode(uint32_t rows, bool timed) {
+  auto &m = *impl_;
+  *m.counts = rows;
+  for (uint32_t i = 0; i < layers; ++i) {
+    auto &p = m.packets[i];
+    p.request = p.answer = p.stuck[0] = p.stuck[1] = 0;
+    m.plan[i].timed = timed;
+  }
+}
+
 double Moe::service(Pair &chain) {
   auto &m = *impl_;
   double waiting = 0;

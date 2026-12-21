@@ -449,6 +449,14 @@ void Mixers::run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool pr
   impl_->run<2>(schedule_index, pos, n, prompt, inputs, outputs, nullptr, slot, chain, next_round, batch);
 }
 
+void Mixers::prepare_decode(uint32_t rows, const StepPlan &batch) {
+  auto &m = *impl_;
+  auto *decode = static_cast<StepPlan *>(m.step.ptr);
+  *decode = batch;
+  auto *plan = static_cast<Plans *>(m.plans.ptr);
+  plan->counts[0] = rows;
+}
+
 template <unsigned count>
 void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt,
                        const uint16_t *const *normalized, uint16_t *const *output, const GdpCapture *diagnostics,
