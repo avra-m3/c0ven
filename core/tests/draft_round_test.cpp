@@ -1,4 +1,6 @@
 // Level 1 (docs/TESTING.md): the native engine verifies scripted proposals against target logits on the host.
+#include <algorithm>
+
 #include "api/open_engine.h"
 #include "cpu/features.h"
 #include "models/shared/qwen-family/dflash_drafter.h"
@@ -147,8 +149,8 @@ engine_stats stats(engine_ctx *e) {
   return value;
 }
 
-engine_ctx *prime(std::initializer_list<Writer> writers) {
-  engine_ctx *e = open((uint32_t)writers.size());
+engine_ctx *prime(std::initializer_list<Writer> writers, uint32_t limit = 3) {
+  engine_ctx *e = open((uint32_t)writers.size(), limit);
   uint32_t s = 0;
   const int32_t prompt = 6;
   // Prime each writer alone so its guesses do not depend on measured round times.
@@ -195,6 +197,41 @@ void single_depth(uint32_t limit, uint32_t length = 56) {
   const auto st = stats(e);
   EXPECT(st.layer_stop_choice == (probe ? 2u : 0u) && st.layer_stop_max == (probe ? 5u : 7u),
          "wrong reasons for stopping at limit %u", limit);
+  engine_close(e);
+}
+
+// One writer has a short proposal in hand when the other joins. The pair shares the next
+// block, then its survivor must learn from its own lone passes, not either writer's shared ones.
+void join_and_leave(uint32_t limit) {
+  engine_ctx *e = open(2, limit);
+  model->fixed_drafts = true;
+  const int32_t prompt = 6;
+  engine_settings settings{};
+  settings.temperature = 1;
+  settings.max_tokens = 56;
+  for (uint32_t s : {0u, 1u}) {
+    EXPECT(engine_admit(e, s, &settings, &prompt, 1) == ENGINE_OK, "admit %u", s);
+    run_plan(e, {s}, 16);
+    model->target.assign(8, {{12, 1}});
+    for (uint32_t i = 0; i < (s ? 1u : 5u); i++) run_plan(e, {s});
+  }
+
+  // The model fits eight rows: one and five guesses, or three each with the explicit limit.
+  EXPECT((run_plan(e, {0, 1}) == std::vector<Row>{{0, 7, 12}, {1, 3, 12}}), "join changed the tokens");
+  const auto second = std::find_if(model->inputs.begin(), model->inputs.end(),
+                                   [](Row r) { return std::get<0>(r) == 1; });
+  EXPECT(second - model->inputs.begin() == (limit ? 4 : 2), "wrong split on joining");
+  model->target.assign(6, {{12, 1}});
+  EXPECT((run_plan(e, {0, 1}) == std::vector<Row>{{0, 8, 12}, {1, 4, 12}}), "pair changed the tokens");
+  EXPECT(std::get<0>(model->inputs[2]) == 0 && std::get<0>(model->inputs[3]) == 1, "expected two drafts each");
+
+  EXPECT(engine_release(e, 0) == ENGINE_OK, "release first writer");
+  model->target.assign(3, {{12, 1}});
+  run_plan(e, {1});  // still holds the shared proposal
+  for (uint32_t i = 0; i < 5; i++) {
+    model->target.assign(!limit && i == 4 ? 2 : 8, {{12, 1}});
+    EXPECT((run_plan(e, {1}) == std::vector<Row>{{1, 6 + i, 12}}), "wrong survivor token %u", i);
+  }
   engine_close(e);
 }
 
@@ -258,8 +295,8 @@ void partial_window() {
   engine_close(e);
 }
 
-void unequal_budgets() {
-  engine_ctx *e = prime({{{3}}, {{9}}, {{15}}});
+void unequal_budgets(uint32_t limit = 3) {
+  engine_ctx *e = prime({{{3}}, {{9}}, {{15}}}, limit);
   model->fixed_drafts = true;
   model->target.assign(6, {{0, 1}});
   run_plan(e, {0, 1, 2});  // All three reject. Eight rows leave five proposals for the next round.
@@ -306,6 +343,10 @@ int main() {
     single_depth(0, 12);
     single_depth(7);
     single_depth(4);
+    join_and_leave(0);
+    join_and_leave(7);
+    unequal_budgets(0);
+    unequal_budgets(7);
   }
   for (Graph g : {Graph::mtp, Graph::dflash}) {
     graph = g;
