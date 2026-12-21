@@ -275,7 +275,9 @@ test copies a run up to the last file before the reservation seal to exercise th
 The test substitutes these inputs:
 
 - The built-in mock engine uses the committed tensor table, a generated vocabulary and a small
-  chat template instead of weights. Quick requests ask for 32 tokens. The mock sleeps for its
+  chat template instead of weights. It uses a 4,096-token context and four slots.
+  It skips the model and reference input checks and allows a missing engine library.
+  Quick requests ask for 32 tokens. The mock sleeps for its
   steps. There is no pause to let cards settle between servers.
 - The device probe supplies the mock planner's two virtual cards. The server reports zero physical
   cards. The test checks that value in the live response and the saved evidence.
@@ -286,7 +288,8 @@ The test substitutes these inputs:
   The encoder fixture exercises one image case. A test can delay or fail the smoke executable.
 
 The test port must match in the plan and worker environment. Mock runs have a separate build
-profile and timing history. Their policy and reports mark them as simulated.
+profile and timing history. Their policy, result rows and reports mark them as simulated.
+`tools.check_report` refuses PR output for mock results.
 
 ## Planning a comparison offline
 

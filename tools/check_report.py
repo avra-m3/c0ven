@@ -32,6 +32,7 @@ class _Details:
 
 @dataclass
 class _Summary:
+    simulated: bool = False
     inputs: list[str] = field(default_factory=list)
     verdicts: list[str] = field(default_factory=list)
     gaps: list[str] = field(default_factory=list)
@@ -44,6 +45,8 @@ class _Summary:
 
     def markdown(self) -> str:
         lines = ["# Archived offline replay", "", "Private evidence. No new statistical or merge verdict."]
+        if self.simulated:
+            lines.insert(0, "**Mock run. No hardware results.**\n")
         ordered = sorted(self.details, key=lambda item: _ORDER.index(item.population))
         performance = [line for item in ordered for line in item.performance]
         matches = [line for item in ordered for line in item.matches]
@@ -271,6 +274,18 @@ def _archive(
     root: Path, label: str, inventory: Inventory, summary: _Summary, head: str | None
 ) -> tuple[Record, PublicCheck]:
     evidence = read_evidence(root)
+    # Older workers marked only the enclosing run. Check it too when a user selects
+    # a suite or an attempt, and propagate a mock label across combined reports.
+    for directory in (root, *root.parents[:2]):
+        policy = directory / "policy.json"
+        if policy.is_file() and json.loads(policy.read_bytes()).get("simulated") is True:
+            summary.simulated = True
+    for source in evidence.sources:
+        saved = source.directory / "summary.md"
+        if any("simulated" in row.data for row in source.rows) or (
+            saved in source.files and saved.read_text(errors="replace").startswith("**Mock run.")
+        ):
+            summary.simulated = True
     if not any(source.files for source in evidence.sources):
         raise ValueError(f"no recognized check evidence in {root}")
     check = evidence.sources[0]
@@ -393,12 +408,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             archive, check = _archive(root, f"#{index}", inventory, summary, args.head)
             checks.append(check)
             archives.append(_relative(root, archive))
-        markdown = render(checks)
+        if summary.simulated and args.format:
+            parser.error("cannot publish mock results in PR format")
+        markdown = "**Mock run. No hardware results.**\n" if summary.simulated else render(checks)
         if args.format:
             print(markdown, end="")
         if not out:
             return
         report = {
+            **({"simulated": True} if summary.simulated else {}),
             "schema_version": 1,
             "status": "archived offline replay; no new statistical or merge verdict",
             "sources": archives,

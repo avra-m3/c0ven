@@ -377,6 +377,30 @@ def test_foreign_port(job: Path):
     assert not report(job)["coverage"]["uncovered"]
 
 
+def test_mock_check_reports(job: Path):
+    plan(job)
+    pin = prepare(job)
+    invoke(*piece(job, pin, "gpu"))
+    invoke(*piece(job, pin, "block:1"))
+    for original in (job / "reservation-1/suite", job / "block-1-attempt-1"):
+        path = job.parent / original.name
+        shutil.copytree(original, path)
+        cmd = [sys.executable, "-m", "tools.check_report", str(path)]
+        result = subprocess.run([*cmd, "--format", "pr"], capture_output=True, text=True, check=False)
+        assert result.returncode == 2
+        assert "mock" in result.stderr.lower()
+        rows = (path / "results.jsonl").read_text().splitlines()
+        assert rows
+        assert all(json.loads(row)["simulated"] is True for row in rows)
+        if (path / "summary.md").exists():
+            assert "Mock run" in (path / "summary.md").read_text()
+        out = job.parent / f"report-{path.name}"
+        invoke(*cmd, "--out", str(out))
+        assert read(out / "report.json")["simulated"]
+        for name in ("summary.md", "pr.md"):
+            assert "Mock run" in (out / name).read_text()
+
+
 def test_unsealed_result(job: Path):
     plan(job)
     pin = prepare(job)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -57,6 +58,14 @@ class MockCheck(check.Check):
 
     def _available_gib(self) -> float:
         return mock_host()[1]
+
+    def write(self, rec: check.Rec) -> None:
+        super().write({**rec, "simulated": True})
+
+    def ctest(self, name: str, args: Sequence[str], *, extra_env: dict[str, str] | None = None) -> str:
+        # Even an interrupted suite can leave a readable test log.
+        self.write({"note": "mock suite", "suite": name})
+        return super().ctest(name, args, extra_env=extra_env)
 
     def command(self, arm: str, config: str) -> list[str]:
         return command(self.tree(arm), self.args.model, self.args.port)

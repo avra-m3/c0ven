@@ -1895,6 +1895,8 @@ class Check:
                     f"{'; '.join(r.failures)} |"
                 )
         lines += ["", "Time is the scenario's slowest request, first token its latest, decode its requests' mean."]
+        if self.mock_backend:
+            lines.insert(0, "**Mock run. No hardware results.**\n")
         (self.out / "summary.md").write_text("\n".join(lines) + "\n")
 
 
