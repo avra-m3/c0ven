@@ -24,6 +24,7 @@ engine_add_kernel_module(gemm_bf16_t4n2s9 SOURCE kernels/gemm.cl SOURCE_HPG kern
 # Each architecture's own modules (ADR-0061).
 add_subdirectory(models/qwen4exp)
 add_subdirectory(models/qwen4)
+add_subdirectory(models/nemochonk)
 
 engine_add_kernel_module(mxfp4 SOURCE kernels/quant/mxfp4.cl)
 engine_add_kernel_module(moe_mxfp4 SOURCE kernels/quant/moe_mxfp4.cl)
