@@ -556,6 +556,52 @@ def test_unsealed_result(job: Path):
     assert report(partial)["coverage"]["gpu_tests"]["status"] == "passed"
 
 
+def test_check_workers(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    host = tmp_path / "host"
+    host.write_text("10 256")
+    monkeypatch.setenv("C0VEN_TEST_MOCK_HOST", str(host))
+    plan(job, "--check", "--skip", "long=large", "--skip", "long-two=large", "--skip", "one-card=capacity")
+    pin = check.sha256(job / "prepared")
+    args = ["--prepared", str(job / "prepared"), "--prepared-id", pin]
+
+    def upcoming():
+        return invoke(*CLI, "next", str(job), *args).strip()
+
+    assert upcoming() == "gpu"
+    invoke(*piece(job, pin, "gpu"), AFTER_SMOKE="21 256")
+    gpu = job / "reservation-1"
+    assert read(gpu / "end.json")["pages"] == 11
+    host.write_text("999 256")  # unrelated work outside the reservation
+    assert upcoming() == "quick"
+    during(piece(job, pin, "quick"), job / "reservation-2/suite", "interrupt")
+    assert upcoming() == "quick"
+    assert read(job / "reservation-2/end.json")["pages"] == 11
+    invoke(*piece(job, pin, "quick"))
+    if upcoming() == "quick-2":
+        invoke(*piece(job, pin, "quick-2"))
+    assert upcoming() == "edges"
+    invoke(*piece(job, pin, "edges"))
+    assert upcoming() == "same-tokens"
+    invoke(*piece(job, pin, "same-tokens"))
+    assert upcoming() == "done"
+    assert (tmp_path / "calls").read_text().splitlines().count("ze_smoke_test") == 1
+    rows = [e for e in events(job) if e["kind"] == "end"]
+    assert "".join(e["arm"] for e in rows) in ("ABBAB", "ABBAABBAB")
+    assert [e["payload"]["run"] for e in rows] == list(range(1, len(rows) + 1))
+    summary = (job / "summary.md").read_text()
+    assert "Mock run" in summary and "pass, with edges not run" in summary
+    assert "long (large)" in summary and "same-tokens pass" in summary
+
+
+def test_failed_check_stops(job: Path):
+    plan(job, "--check")
+    pin = check.sha256(job / "prepared")
+    invoke(*piece(job, pin, "gpu"), expected=2, FAIL_GPU="yes")
+    invoke(*CLI, "next", str(job), "--prepared", str(job / "prepared"), "--prepared-id", pin, expected=2)
+    assert "ze_smoke_test" in (job / "summary.md").read_text()
+    assert not (job / "reservation-2").exists()
+
+
 @pytest.mark.parametrize("available", [1, 64 << 20])
 def test_busy_host(job: Path, available: int):
     plan(job)
