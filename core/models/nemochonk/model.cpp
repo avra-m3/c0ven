@@ -947,17 +947,27 @@ class Nano final : public Model, public NativeDraft {
       writers[j] = rows[i];
     }
     // publish() already filled every nonterminal pair, including prompt
-    // rows outside the scheduler's eight-row tail.
+    // rows outside the scheduler's eight-row tail. Batch all non-kept terminal rows.
+    StepPlan hist_plan{};
+    std::array<int32_t, kRows> hist_toks{};
     for (uint32_t i = 0; i < n; ++i) {
       const auto &r = rows[i];
       if (r.pos + 1 != slots[r.slot].position) continue;
       if (std::find(keep.begin(), keep.end(), i) == keep.end()) {
-        record([&](ze::List &q, Lane &d, const Connections &) {
-          q.copy(d.norm, d.deferred + size_t(r.slot) * E, hidden_bytes);
-        });
-        draft_pass(&r.token, r.pos, 1, nullptr, r.slot);
+        hist_toks[hist_plan.nrows] = r.token;
+        hist_plan.rows[hist_plan.nrows++] = {r.slot, r.pos, uint32_t(r.token), 0u};
       }
       history[r.slot].valid = r.pos + 1;
+    }
+    if (hist_plan.nrows) {
+      record([&](ze::List &q, Lane &d, const Connections &) {
+        for (uint32_t j = 0; j < hist_plan.nrows; ++j)
+          q.copy(d.norm + size_t(j) * E, d.deferred + size_t(hist_plan.rows[j].slot) * E, hidden_bytes);
+      });
+      if (hist_plan.nrows == 1)
+        draft_pass(hist_toks.data(), hist_plan.rows[0].pos, 1, nullptr, hist_plan.rows[0].slot);
+      else
+        draft_pass(hist_toks.data(), 0, hist_plan.nrows, &hist_plan, 0, false, nullptr, 0, true);
     }
     feedback = {};
     return keep.empty() ? Batch{} : predict(writers.data(), uint32_t(keep.size()), nullptr);
