@@ -76,6 +76,9 @@ echo {name} >> "$CALLS"
 if [ "{name}" = ze_smoke_test ]; then
     sleep "${{DELAY:-0}}"
     [ -z "$FAIL_GPU" ] || exit 1
+    if [ -n "$AFTER_SMOKE" ]; then
+        echo "$AFTER_SMOKE" > "$C0VEN_TEST_MOCK_HOST"
+    fi
 fi
 echo '{output}'
 """)
@@ -102,6 +105,7 @@ def job(tree: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         sock.bind(("127.0.0.1", 0))
         monkeypatch.setenv("C0VEN_TEST_MOCK_PORT", str(sock.getsockname()[1]))
     monkeypatch.setenv("CALLS", str(tmp_path / "calls"))
+    monkeypatch.delenv("C0VEN_TEST_MOCK_HOST", raising=False)
     return Path(os.path.relpath(tmp_path / "run"))
 
 
@@ -171,7 +175,7 @@ def events(attempt: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in (attempt / "events.jsonl").read_bytes().splitlines()]
 
 
-def during(command: list[str], attempt: Path, action: str) -> None:
+def during(command: list[str], attempt: Path, action: str, *, pressure: str = "") -> None:
     with subprocess.Popen(command, start_new_session=True) as worker:
         try:
             deadline = time.monotonic() + 40
@@ -192,9 +196,16 @@ def during(command: list[str], attempt: Path, action: str) -> None:
                 )
                 assert cache.is_absolute()
                 assert (cache / "cost.json").is_file()
+            if pressure:
+                path = Path(os.environ["C0VEN_TEST_MOCK_HOST"])
+                temp = path.with_suffix(".new")
+                temp.write_text(pressure)
+                temp.replace(path)
             if action == "kill":
                 os.killpg(worker.pid, signal.SIGKILL)
                 assert worker.wait(10) == -signal.SIGKILL
+            elif action == "guard":
+                assert worker.wait(30) == 2
             elif action == "interrupt":
                 worker.send_signal(signal.SIGINT)
                 assert worker.wait(10) in (130, -signal.SIGINT)
@@ -312,6 +323,82 @@ def test_unsealed_result(job: Path):
     assert read(old / "piece.seal")["interruption"] == "worker lost before seal"
     assert read(partial / "reservation-2/start.json")["boundary"] == read(old / "end.json")
     assert report(partial)["coverage"]["gpu_tests"]["status"] == "passed"
+
+
+@pytest.mark.parametrize("available", [1, 64 << 20])
+def test_busy_host(job: Path, available: int):
+    plan(job)
+    # Supply a noisy /proc to the worker, including its watchdog thread.
+    invoke(
+        sys.executable,
+        "-c",
+        """
+from pathlib import Path
+from unittest.mock import patch
+from tools import verify
+import itertools, sys
+pages = itertools.count(0, 1 << 20)
+original = Path.read_text
+def busy(path, *args, **kwargs):
+    if str(path) == "/proc/vmstat":
+        return f"pswpout {next(pages)}\\n"
+    if str(path) == "/proc/meminfo":
+        return f"MemAvailable: {sys.argv[-1]} kB\\nSwapTotal: 0 kB\\nSwapFree: 0 kB\\n"
+    return original(path, *args, **kwargs)
+with patch.object(Path, "read_text", busy):
+    verify.main(sys.argv[1:-1])
+""",
+        "run",
+        "--plan",
+        str(job),
+        *GUARD,
+        str(available),
+    )
+    check_round(job, job / "block-1-attempt-1")
+    assert read(job / "reservation-1/end.json")["pages"] == 0
+    ends = [r["payload"] for r in events(job / "block-1-attempt-1") if r["kind"] == "end"]
+    assert all(r["mem_low_gib"] == 256 and r["swapped_pages"] == 0 for r in ends)
+
+
+@pytest.mark.parametrize("level", ["reservation", "leg", "differential", "recovery"])
+def test_mock_swap_stop(job: Path, monkeypatch: pytest.MonkeyPatch, level: str):
+    host = job.parent / "host"
+    host.write_text("100 256")
+    monkeypatch.setenv("C0VEN_TEST_MOCK_HOST", str(host.absolute()))
+    plan(job)
+    pin = prepare(job)
+    pressure = "262245 256"
+    # Leave spare cumulative budget to test the independent B-versus-A stop.
+    limits = ["--swap-limit", "524288"] if level == "differential" else []
+    gpu = piece(job, pin, "gpu", *limits)
+    if level == "reservation":
+        invoke(*gpu, expected=2, AFTER_SMOKE=pressure)
+        assert read(job / "reservation-1/end.json")["pages"] == 262145
+        return
+    invoke(*gpu)
+    attempt = job / "block-1-attempt-1"
+    during(piece(job, pin, "block:1", *limits), attempt, "kill" if level == "recovery" else "guard", pressure=pressure)
+    if level == "recovery":
+        invoke(*piece(job, pin, "block:1", "--reconcile", "confirmed kill"), expected=2)
+        assert read(job / "reservation-2/detected.json")["pswpout"] == 262245
+        assert not (job / "reservation-3").exists()
+    else:
+        outcome = read(attempt / "outcome.json")
+        assert outcome["kind"] == ("candidate" if level == "differential" else "guard")
+        if level == "differential":
+            assert "swapped out 262145 pages against A's 0" in outcome["reason"]
+        assert [r["payload"]["swapped_pages"] for r in events(attempt) if r["kind"] == "end"] == [0, 262145]
+    assert read(job / "reservation-2/end.json")["pages"] == 262145
+    assert not (attempt / "receipt.json").exists()
+
+
+def test_mock_floor_stop(job: Path, monkeypatch: pytest.MonkeyPatch):
+    host = job.parent / "host"
+    host.write_text("0 0")
+    monkeypatch.setenv("C0VEN_TEST_MOCK_HOST", str(host.absolute()))
+    plan(job)
+    invoke(*piece(job, prepare(job), "gpu"), expected=2)
+    assert "host memory floor" in read(job / "reservation-1/piece.json")["reason"]
 
 
 def test_recovery(job: Path):

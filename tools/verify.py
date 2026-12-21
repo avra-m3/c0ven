@@ -126,6 +126,7 @@ from tools.verify_files import (
     encode,
     files,
     files_digest,
+    mock_host,
     parse,
     publish,
     raw,
@@ -1137,24 +1138,31 @@ class HostGuard:
     started_ns: int
     started_pages: int
     prior: Boundary
+    simulated: bool = False
 
     @classmethod
-    def start(cls, floor_gib: float, swap_limit: int) -> HostGuard:
+    def start(cls, floor_gib: float, swap_limit: int, inputs: check.Rec | None = None) -> HostGuard:
+        """Start accounting at the current host counters. Only matching mock inputs select test samples."""
         require(floor_gib > 0 and swap_limit >= 0, "invalid host guard")
-        return cls(floor_gib, swap_limit, time.monotonic_ns(), _swap_pages(), Boundary(True, 0, 0))
+        simulated = verify_mock.enabled(inputs or {})
+        started = time.monotonic_ns()
+        pages = mock_host()[0] if simulated else _swap_pages()
+        return cls(floor_gib, swap_limit, started, pages, Boundary(True, 0, 0), simulated)
 
     def guard(self) -> int:
-        if _available_gib() < self.floor_gib:
+        pages, available = mock_host() if self.simulated else (_swap_pages(), _available_gib())
+        if available < self.floor_gib:
             raise ValueError("host memory floor")
-        if not 0 <= _swap_pages() - self.started_pages <= self.swap_limit - self.prior.pages:
+        if not 0 <= pages - self.started_pages <= self.swap_limit - self.prior.pages:
             raise ValueError("host swap limit")
         return int(self.floor_gib * (1 << 30))
 
     def boundary(self) -> Boundary:
         elapsed = (time.monotonic_ns() - self.started_ns) / 1e9
-        pages = _swap_pages() - self.started_pages
+        current, available = mock_host() if self.simulated else (_swap_pages(), _available_gib())
+        pages = current - self.started_pages
         require(elapsed >= 0 and pages >= 0, "guard totals reset")
-        eligible = _available_gib() >= self.floor_gib and pages <= self.swap_limit - self.prior.pages
+        eligible = available >= self.floor_gib and pages <= self.swap_limit - self.prior.pages
         return Boundary(eligible, self.prior.elapsed + elapsed, self.prior.pages + pages)
 
 
@@ -1208,11 +1216,11 @@ def _standalone_guard(
     history: verify_budget.History | None,
     build_ns: int,
     piece: check.Rec | None = None,
-    started: tuple[int, HostGuard] | None = None,
+    started: tuple[int, HostGuard],
 ) -> Generator[tuple[HostGuard, Callable[[], Boundary], Path]]:
     # Include the cost of cleanup and interruptions outside the leg boundaries.
     # Matching timing history verifies both builds during load, before opening the accounting log.
-    boot_ns, tracker = started or (time.clock_gettime_ns(time.CLOCK_BOOTTIME), HostGuard.start(floor_gib, swap_limit))
+    boot_ns, tracker = started
     boot_ns -= build_ns
     tracker.started_ns -= build_ns
     rows = verify_budget.decisions(root)
@@ -1280,8 +1288,9 @@ def _standalone_guard(
         return boundary
 
     # Inheriting the lock prevents a fast resume from racing the observer's final timestamp.
+    observer = "mock-piece" if tracker.simulated else "piece"
     with Popen(
-        [sys.executable, "-I", "-S", _ROOT / "tools/verify_files.py", directory, *(["piece"] if piece else [])],
+        [sys.executable, "-I", "-S", _ROOT / "tools/verify_files.py", directory, *([observer] if piece else [])],
         stdin=PIPE,
         pass_fds=(lock_fd,),
         start_new_session=True,
@@ -1625,6 +1634,10 @@ def _standalone_run(
             resume_cap=resume_cap,
             history=offline.calibration.history if offline.calibration else None,
             build_ns=parse(offline.verified_artifacts)["build_ns"] if offline.verified_artifacts else 0,
+            started=(
+                time.clock_gettime_ns(time.CLOCK_BOOTTIME),
+                HostGuard.start(floor_gib, swap_limit, offline.inputs),
+            ),
         ) as held,
     ):
         tracker, sample, directory = held
@@ -1853,8 +1866,16 @@ def run_piece(
     """
     require(root.is_absolute(), "expected an absolute run directory")
     with _locked(root / ".lock") as lock_fd:
-        started = time.clock_gettime_ns(time.CLOCK_BOOTTIME), HostGuard.start(floor_gib, swap_limit)
+        # Include preparation checks in hardware accounting. Validate the pinned port before reading test data.
+        boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
+        started_ns = time.monotonic_ns()
+        tracker = None if "C0VEN_TEST_MOCK_PORT" in os.environ else HostGuard.start(floor_gib, swap_limit)
         offline = prepared.restore(root / "offline.json")
+        if verify_mock.enabled(offline.inputs):
+            tracker = HostGuard.start(floor_gib, swap_limit, offline.inputs)
+            tracker.started_ns = started_ns
+        if tracker is None:
+            raise ValueError("missing host guard")
         require(Path.cwd().resolve() == Path(offline.inputs["b"]), "run from the candidate checkout")
         journal = verify_pieces.read(root, prepared.sha256, reconcile=reconcile_reason)
         saved = prepared.checked(offline)
@@ -1880,7 +1901,7 @@ def run_piece(
                     history=offline.calibration.history if offline.calibration else None,
                     build_ns=preparation_ns,
                     piece=metadata,
-                    started=started,
+                    started=(boot_ns, tracker),
                 ) as (tracker, sample, directory),
                 _standalone_reservation(
                     offline, prepared, tracker, sample, directory, reconcile_reason=reconcile_reason, run_gpu=False

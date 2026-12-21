@@ -980,6 +980,12 @@ class Check:
     quick_limit: int | None = None
     mock_backend = False
 
+    def _pages_out(self) -> int:
+        return swapped_out()
+
+    def _available_gib(self) -> float:
+        return meminfo_gib()
+
     def __init__(self, a: argparse.Namespace) -> None:
         self.args = a
         self.devices: int = a.devices
@@ -1414,8 +1420,8 @@ class Check:
             },
         )
         say(f"run {run.n}: {arm} {config}: {', '.join(scenarios)}")
-        swap0 = swapped_out()
-        low = [meminfo_gib()]
+        swap0 = self._pages_out()
+        low = [self._available_gib()]
         done = threading.Event()
         with _private_output(log, append=False) as f:
             # The server stays in this process group, so a guard that kills the check kills the server too.
@@ -1428,7 +1434,7 @@ class Check:
         def watch() -> None:
             # Below the floor the server is stopped and the run fails, so the check reports it and goes on.
             while not done.wait(1):
-                low[0] = min(low[0], meminfo_gib())
+                low[0] = min(low[0], self._available_gib())
                 if low[0] < self.args.mem_floor:
                     run.failures.append(f"MemAvailable {low[0]:.1f} GiB, under {self.args.mem_floor} GiB")
                     proc.terminate()
@@ -1519,7 +1525,7 @@ class Check:
         errors = [x for x in server_log.splitlines() if ERROR.search(x)]
         if errors:
             run.failures.append(f"{len(errors)} error lines in {log.name}, first: {errors[0][:160]}")
-        run.swapped_pages = swapped_out() - swap0
+        run.swapped_pages = self._pages_out() - swap0
         run.mem_low_gib = low[0]
         if run.failures:
             emit("failure", active, {"failures": run.failures})

@@ -279,6 +279,9 @@ The test substitutes these inputs:
   steps. There is no pause to let cards settle between servers.
 - The device probe supplies the mock planner's two virtual cards. The server reports zero physical
   cards. The test checks that value in the live response and the saved evidence.
+- Mock workers use zero pages swapped out and 256 GiB available. Guard tests can supply changing
+  samples through `C0VEN_TEST_MOCK_HOST`, a file containing cumulative pages out and available GiB.
+  Reservations, server legs and recovery use the same source. Hardware runs read the host counters.
 - Executables under CTest print excerpts from successful runs instead of loading kernels or models.
   The encoder fixture exercises one image case. A test can delay or fail the smoke executable.
 

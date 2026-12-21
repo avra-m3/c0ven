@@ -64,6 +64,18 @@ def sync_directory(directory: Path) -> None:
         os.close(fd)
 
 
+def mock_host() -> tuple[int, int]:
+    """Return cumulative pages out and available GiB for a mock worker or its kill observer.
+    Tests may atomically replace a two-integer sample. Missing or malformed samples raise OSError or ValueError.
+    """
+    path = os.getenv("C0VEN_TEST_MOCK_HOST")
+    if path is None:
+        return 0, 256
+    pages, available = map(int, Path(path).read_text().split())
+    require(pages >= 0 and available >= 0, "invalid mock host sample")
+    return pages, available
+
+
 if __name__ == "__main__":
     # The writer belongs only to the runner. EOF also wakes this separate session after a process-group kill.
     directory = Path(sys.argv[1])
@@ -71,7 +83,9 @@ if __name__ == "__main__":
     detected = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     if not (directory / "end.json").exists():
         observation = {"boot_ns": detected}
-        if len(sys.argv) > 2 and sys.argv[2] == "piece":
+        if sys.argv[2:] == ["mock-piece"]:
+            observation["pswpout"] = mock_host()[0]
+        elif sys.argv[2:] == ["piece"]:
             for line in Path("/proc/vmstat").read_text().splitlines():
                 if line.startswith("pswpout "):
                     observation["pswpout"] = int(line.split()[1])

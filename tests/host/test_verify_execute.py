@@ -2199,6 +2199,17 @@ def test_deferred_optional_work_does_not_skip_required_work(
     assert verify_report.build(root)[0]["coverage"]["uncovered"] == list(check.QUICK)
 
 
+def test_hardware_rejects_mock_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("C0VEN_TEST_MOCK_PORT", raising=False)
+    plan, _, _ = _plan(tmp_path, monkeypatch)
+    monkeypatch.setenv("C0VEN_TEST_MOCK_HOST", "fake")
+    with pytest.raises(ValueError, match="mock host"):
+        verify.HostGuard.start(22, 10, plan.inputs)
+    monkeypatch.setenv("C0VEN_TEST_MOCK_PORT", "8455")
+    with pytest.raises(ValueError, match="mock verification mode changed"):
+        verify.HostGuard.start(22, 10, plan.inputs)
+
+
 def test_host_guard_floor_and_swap(monkeypatch: pytest.MonkeyPatch):
     values = {"avail": 30.0, "pages": 100}
     monkeypatch.setattr(verify, "_available_gib", lambda: values["avail"])

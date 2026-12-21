@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from tools import check, verify_probe
 from tools import verify_hardware as hw
-from tools.verify_files import require
+from tools.verify_files import mock_host, require
 
 if TYPE_CHECKING:
     from tools.verify import Plan
@@ -18,6 +18,7 @@ def enabled(inputs: check.Rec) -> bool:
     """Require the same explicit test port in the worker environment and the pinned plan."""
     port = inputs.get("mock_port")
     require(os.getenv("C0VEN_TEST_MOCK_PORT") == port, "mock verification mode changed")
+    require(port is not None or "C0VEN_TEST_MOCK_HOST" not in os.environ, "mock host requires mock verification")
     return port is not None
 
 
@@ -50,6 +51,12 @@ class MockCheck(check.Check):
 
     quick_limit = 32
     mock_backend = True
+
+    def _pages_out(self) -> int:
+        return mock_host()[0]
+
+    def _available_gib(self) -> float:
+        return mock_host()[1]
 
     def command(self, arm: str, config: str) -> list[str]:
         return command(self.tree(arm), self.args.model, self.args.port)
