@@ -53,8 +53,6 @@ static inline float8 xmx_dpas_tf32(float4 a, float8 b, float8 c) {
 }
 #endif
 
-// Sub-group block read: lane i gets p[i]. p must be 4-byte aligned.
-static inline ushort sg_read_us(__global const ushort *p) { return intel_sub_group_block_read_us(p); }
 // 8 values a lane, 256 bytes: lane i gets (or writes) p[16 j + i] as element j. p must be 16-byte aligned.
 // Checked by core/tests/kl_test.cpp given prompt tokens, through the prompt path's p_moe_scatter.
 static inline ushort8 sg_read_us8(__global const ushort *p) { return intel_sub_group_block_read_us8(p); }
@@ -64,15 +62,6 @@ static inline ushort8 sg_shuffle_us8(ushort8 x, uint from) { return intel_sub_gr
 
 // Sub-group block reads and writes of f32: lane i holds p[16 j + i] as element j. Reads need 4-byte alignment,
 // writes 16-byte.
-static inline float sg_read_f32(__global const float *p) {
-  return as_float(intel_sub_group_block_read((__global const uint *)p));
-}
-static inline float2 sg_read_f32_2(__global const float *p) {
-  return as_float2(intel_sub_group_block_read2((__global const uint *)p));
-}
-static inline float4 sg_read_f32_4(__global const float *p) {
-  return as_float4(intel_sub_group_block_read4((__global const uint *)p));
-}
 static inline float8 sg_read_f32_8(__global const float *p) {
   return as_float8(intel_sub_group_block_read8((__global const uint *)p));
 }
@@ -81,12 +70,6 @@ static inline void sg_write_f32(__global float *p, float v) {
 }
 static inline void sg_write_f32_2(__global float *p, float2 v) {
   intel_sub_group_block_write2((__global uint *)p, as_uint2(v));
-}
-static inline void sg_write_f32_4(__global float *p, float4 v) {
-  intel_sub_group_block_write4((__global uint *)p, as_uint4(v));
-}
-static inline void sg_write_f32_8(__global float *p, float8 v) {
-  intel_sub_group_block_write8((__global uint *)p, as_uint8(v));
 }
 
 // Device core-clock counter (cl_khr_kernel_clock), provided by IGC's runtime library.

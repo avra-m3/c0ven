@@ -28,8 +28,6 @@ static inline void xmx_a8_store(__local const float *row32, __global uchar *a, u
   a8_store(vload2(sg_lane(), row32), a, K, u);
 }
 
-#define XMX_IQ4_GET(tbl, grid, idx) ((void)(grid), intel_sub_group_shuffle((tbl), (idx)))
-
 // Loads 2 indexer rows (4 heads per row, 16 dimensions) from q[row][d][h] for one DPAS call.
 static inline xmx_a_t xmx_idx_qa(__global const ushort *q, uint row0, uint row1, uint s, uint D, uint H) {
   const uint lane = sg_lane();
@@ -63,7 +61,7 @@ static inline void xmx_qgemm_load_a(__global const ushort *X, uint K, uint end_r
 }
 
 // Writes one 8x16 DPAS output tile of pre-packed fp16 values to Y[t.start + 8*i ..][r0 .. r0+15], permuting columns
-// by sigma4 across sub-group lanes when hsigma != 0.
+// swapping the middle two of every four columns across sub-group lanes when hsigma != 0.
 static inline void xmx_qgemm_write_halves(ushort h[8], __global half *Y, uint rows, uint end_row, uint row0,
                                           uint row_s, uint t_start, uint i, uint hsigma, bool block2d) {
   const uint lane = sg_lane();
