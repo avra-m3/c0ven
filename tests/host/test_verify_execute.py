@@ -703,25 +703,15 @@ def test_guard_at_second_leg_restarts_whole_block(tmp_path: Path, monkeypatch: p
     assert [row["status"] for row in verify_report.write(root)["coverage"]["attempts"]] == ["guard", "complete"]
 
 
-@pytest.mark.parametrize("limit", ["time cap exceeded", "cumulative swap limit exceeded"])
-def test_exhausted_reservation_blocks_new_gpu_tests(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, limit: str
-):
+def test_exhausted_swap_blocks_new_gpu_tests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    limit = "cumulative swap limit exceeded"
     args, probe, gpu, eligible = calibrated
     plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--cap", "50")
     probe.return_value = replace(eligible, plan_id=plan.plan_id)
     monkeypatch.chdir(plan.inputs["b"])
     launches: list[dict[str, Any]] = []
 
-    def slow_second_leg():
-        if len(launches) == 2 and limit == "time cap exceeded":
-            check.time.sleep(35)
-
-    pages_per_leg = 6 if limit == "cumulative swap limit exceeded" else 0
-    with (
-        patch.object(check.Check, "summary", side_effect=slow_second_leg),
-        patch.object(verify, "_swap_pages", side_effect=lambda: len(launches) * pages_per_leg),
-    ):
+    with patch.object(verify, "_swap_pages", side_effect=lambda: len(launches) * 6):
         for _ in range(2):
             with pytest.raises(ValueError, match=limit):
                 _execute(root, offline_id, plan, history=None, standalone=True, launches=launches)
@@ -738,6 +728,115 @@ def _cli(root: Path, offline_id: str, plan: verify.Plan, launches: list[dict[str
     except SystemExit as stop:
         return stop.code
     return 0
+
+
+def test_block_overrun_is_deferred_and_restarts_with_a_larger_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, capsys: pytest.CaptureFixture[str]
+):
+    args, probe, gpu, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--claim", "prompt", "--cap", "85")
+    assert not plan.budget.uncovered
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    launches: list[dict[str, Any]] = []
+
+    def cli(*args: str, **options: Any):
+        return _cli(root, offline_id, plan, launches, *args, **options)
+
+    def slow(leg: int, request: int) -> float:
+        return 6 if leg > 4 and request == 2 else 0
+
+    assert cli("run", "--plan", str(root), response_delay=slow) == 3
+    assert "deferred by the time cap: long, final tests" in capsys.readouterr().err
+    partial = root / "block-2-attempt-2"
+    events = raw(partial / "events.jsonl")
+    assert parse(raw(partial / "outcome.json"))["kind"] == "guard"
+    assert not (partial / "receipt.json").exists()
+    count = len(launches)
+    assert count < 8
+    # Nothing starts, and the cap stays put, until a larger total is given.
+    assert cli("resume", str(root)) == 3
+    assert cli("resume", str(root), "--cap", "86") == 2
+    assert "time cap exceeded" in capsys.readouterr().err
+    gpu.assert_called_once()
+    report = verify_report.build(root)[0]
+    assert report["plan"]["cap"] == 85
+    assert report["coverage"]["blocks"][1]["status"] == "deferred"
+    assert report["coverage"]["uncovered"] == ["long", "final tests"]
+    assert cli("resume", str(root), "--cap", "300") == 0
+    assert [str(row["tree"]) for row in launches[count:]] == [plan.inputs[arm] for arm in "abba"]
+    assert raw(partial / "events.jsonl") == events
+    assert not (partial / "receipt.json").exists()
+    assert (root / "block-2-attempt-3/sealed").exists()
+    report = verify_report.build(root)[0]
+    assert report["coverage"]["uncovered"] == []
+    assert [row["status"] for row in report["coverage"]["attempts"]] == ["complete", "guard", "complete"]
+
+
+@pytest.mark.parametrize("failure", ["request", "time"])
+def test_overrun_does_not_hide_a_failed_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, failure: str
+):
+    args, probe, _, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--cap", "50")
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    launches: list[dict[str, Any]] = []
+
+    def slow(leg: int, request: int) -> float:
+        return 45 if leg == 2 and request == (1 if failure == "request" else 2) else 0
+
+    options = {"failed_response": 2} if failure == "request" else {}
+    assert _cli(root, offline_id, plan, launches, "run", "--plan", str(root), response_delay=slow, **options) == 2
+    assert parse(raw(root / "block-1-attempt-1/outcome.json"))["kind"] == "candidate"
+    for extra in ((), ("--cap", "500")):
+        assert _cli(root, offline_id, plan, launches, "resume", str(root), *extra) == 2
+    assert len(launches) == 2
+    assert not list(root.glob("budget-*"))
+
+
+@pytest.mark.parametrize("frozen", [False, True])
+def test_admission_over_cap_is_deferred(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, *, frozen: bool
+):
+    args, probe, gpu, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--claim", "prompt", "--cap", "150")
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    launches: list[dict[str, Any]] = []
+    if frozen:
+        gpu.side_effect = lambda: check.time.sleep(30)
+        with pytest.raises(KeyboardInterrupt):
+            _cli(root, offline_id, plan, launches, "run", "--plan", str(root), fail_leg=7)
+    gpu.side_effect = lambda: check.time.sleep(160)
+    started = len(launches)
+    resume = ("resume", str(root))
+    assert _cli(root, offline_id, plan, launches, *(resume if frozen else ("run", "--plan", str(root)))) == 3
+    assert len(launches) == started
+    assert (root / "plan.json").exists()
+    report = verify_report.build(root)[0]
+    assert report["coverage"]["uncovered"] == ([] if frozen else list(check.QUICK)) + ["long", "final tests"]
+    calls = gpu.call_count
+    assert _cli(root, offline_id, plan, launches, *resume) == 3
+    assert gpu.call_count == calls
+    gpu.side_effect = None
+    assert _cli(root, offline_id, plan, launches, *resume, "--cap", "1000") == 0
+    assert verify_report.build(root)[0]["coverage"]["uncovered"] == []
+
+
+def test_finished_run_over_cap_stays_finished(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
+    args, probe, gpu, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--cap", "50")
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    launches: list[dict[str, Any]] = []
+    assert _cli(root, offline_id, plan, launches, "run", "--plan", str(root)) == 0
+    gpu.side_effect = lambda: check.time.sleep(20)
+    for _ in range(2):
+        assert _cli(root, offline_id, plan, launches, "resume", str(root)) == 0
+    assert gpu.call_count == 2
+    assert verify_report.build(root)[0]["coverage"]["uncovered"] == []
+    assert not list(root.glob("budget-*"))
 
 
 @pytest.mark.parametrize("name", ["", "plan.json"])
@@ -897,12 +996,23 @@ def test_reconcile_sigkill_mid_block(tmp_path: Path, monkeypatch: pytest.MonkeyP
                 resume(reason)
         assert not end.exists()
         gpu.assert_not_called()
-        if stop in ("time", "swap"):
+        if stop == "swap":
             for confirmation in (reason, None):
-                with pytest.raises(ValueError, match="time cap exceeded" if stop == "time" else "swap limit exceeded"):
+                with pytest.raises(ValueError, match="swap limit exceeded"):
                     resume(confirmation)
             gpu.assert_not_called()
             assert not launches
+            return
+        if stop == "time":
+            for confirmation in (reason, None):
+                state = resume(confirmation)
+                assert (state.completed, state.final) == (frozenset(), "deferred")
+            outcome = parse(raw(first / "outcome.json"))
+            assert (outcome["kind"], outcome["reason"]) == ("interrupted", reason)
+            gpu.assert_not_called()
+            options = ("--cap", "500", "--swap-limit", "10")
+            assert _cli(root, offline_id, plan, launches, "resume", str(root), *options) == 0
+            assert [str(row["tree"]) for row in launches] == [plan.inputs[arm] for arm in "abba"]
             return
         state = resume(reason)
     assert state.completed
@@ -1038,14 +1148,13 @@ def test_raise_after_costly_resume(
         options = () if first == "plain" else ("--cap", "105" if first == "small" else "200")
         with pytest.raises(SystemExit) as stopped:
             cli(*resume, *options)
-        assert stopped.value.code == 2
-        assert ("probe failure" if first == "failure" else "time cap exceeded") in capsys.readouterr().err
+        assert stopped.value.code == (2 if first == "failure" else 3)
+        assert ("probe failure" if first == "failure" else "deferred by the time cap") in capsys.readouterr().err
         assert 110 < parse(raw(root / "reservation-2/end.json"))["elapsed"] < 111
         if first != "failure":
             with pytest.raises(SystemExit) as refused:
                 cli(*resume)
-            assert refused.value.code == 2
-            assert "time cap exceeded" in capsys.readouterr().err
+            assert refused.value.code == 3
             assert gpu.call_count == 2
     before = verify_report.build(root)[0]["plan"]["cap"]
     gpu.side_effect = lambda: check.time.sleep(40)
@@ -1379,7 +1488,7 @@ def test_final_tests_respect_cap(
     assert [entry["status"] for entry in row["attempts"]] == (["stopped"] if late else [])
     with pytest.raises(SystemExit) as again:
         cli("resume", str(root))
-    assert again.value.code == (2 if late else 3)
+    assert again.value.code == 3
     cli("resume", str(root), "--cap", "200")
     assert len(launches) == 4
     report, summary = verify_report.build(root)

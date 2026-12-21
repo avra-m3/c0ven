@@ -409,12 +409,15 @@ def test_exhausted_guard_survives_restart(tmp_path: Path, end: Boundary, reason:
     attempt = begin(tmp_path, PLAN, 2, ORIGIN, COSTS)
     path, rows = _attempt(tmp_path, attempt.number)
     _write(path, rows[:16])
-    with pytest.raises(ValueError, match=reason):
+    if end.elapsed > 100:
         finish(tmp_path, PLAN, attempt, end, "guard", reason="host unsafe")
+    else:
+        with pytest.raises(ValueError, match=reason):
+            finish(tmp_path, PLAN, attempt, end, "guard", reason="host unsafe")
     assert json.loads((attempt.directory / "outcome.json").read_bytes())["end"]["pages"] == end.pages
     for block in (2, 3):
         with pytest.raises(ValueError, match=reason):
-            begin(tmp_path, PLAN, block, NOW, COSTS)
+            begin(tmp_path, PLAN, block, replace(end, eligible=True), COSTS)
     with pytest.raises(FileExistsError):
         finish(tmp_path, PLAN, attempt, NOW, "interrupted")
 

@@ -797,9 +797,10 @@ def _admitted(root: Path, offline: Plan, run_id: str, held: Reservation) -> tupl
         require(raw(path) == data, "policy changed")
         require(digest(raw(root / "plan.json")) == plan.plan_id, "comparison changed")
         plan = plan.with_budget(root)
-        initial.check(plan)
+        initial.check_host(plan)
     else:
-        initial.check(plan)
+        # Freeze even if the checks used up the cap. Only a frozen comparison can record deferred work.
+        initial.check_host(plan)
         require(not any(root.glob("block-*")), "attempt without frozen comparison")
         verify_resume.freeze(root, plan, manifest, policy=data)
     return plan, initial
@@ -822,9 +823,37 @@ def _extend_cap(root: Path, tracker: HostGuard, last: verify_budget.Decision, re
     )
 
 
+class _Exhausted(Exception):
+    """An earlier reservation used up the time cap. Carries the recorded deferral, or a finished run's progress."""
+
+    def __init__(self, progress: Progress) -> None:
+        super().__init__("time cap exhausted")
+        self.progress = progress
+
+
+def _exhausted(
+    root: Path, tracker: HostGuard, history: verify_budget.History | None, reconcile_reason: str | None
+) -> Progress:
+    """Settle a run without time for another reservation, using only its saved records under the run lock."""
+    if not (root / "plan.json").exists(follow_symlinks=False):
+        raise ValueError("the time cap ran out before the comparison was admitted; make a new plan with a larger --cap")
+    plan = verify_history.comparison(root)
+    require(plan.swap_limit == tracker.swap_limit and plan.floor_gib == tracker.floor_gib, "comparison changed")
+    state = verify_resume.progress(root, plan)
+    if state.pending:
+        if reconcile_reason is None:
+            raise ValueError("unresolved attempt; use --reconcile REASON after a kill")
+        verify_resume.finish(root, plan, state.pending, tracker.prior, "interrupted", reason=reconcile_reason.strip())
+        state = verify_resume.progress(root, plan)
+    return _defer_rest(root, plan, state, tracker.prior, history)
+
+
 def _check_increase(rows: list[verify_budget.Decision], requested: float) -> None:
     # An earlier increase may have been followed by a failed admission, with no new attempt.
-    require(any(row.deferred for row in rows), "a cap increase requires deferred work")
+    require(
+        any(row.deferred for row in rows),
+        "a cap increase requires deferred work; use resume without --cap to record what does not fit",
+    )
     limit = rows[-1].cap
     if limit is None:
         raise ValueError("this run has no time cap to raise")
@@ -858,6 +887,28 @@ def _defer(root: Path, plan: Comparison, state: Progress, current: Boundary, bud
         budget.uncovered,
         "deferred" if final and final.deferred else "not run",
     )
+
+
+def _defer_rest(
+    root: Path, plan: Comparison, state: Progress, current: Boundary, history: verify_budget.History | None
+) -> Progress:
+    """Record all outstanding work after the time cap ran out. A finished run has none."""
+    attempts = verify_final.read(root, plan.plan_id)
+    passed = bool(attempts) and attempts[-1].status == "passed"
+    if passed and len(state.completed) == len(verify_budget.groups(plan.cases)):
+        return replace(state, final="passed")
+    budget = verify_budget.plan(
+        plan.cases,
+        plan.profile,
+        history,
+        target=plan.target,
+        cap=plan.time_limit,
+        elapsed=current.elapsed,
+        built=frozenset(("A", "B")),
+        completed=state.completed,
+        final=not passed,
+    )
+    return _defer(root, plan, state, current, budget)
 
 
 def _final_tests(
@@ -895,7 +946,7 @@ def _final_tests(
         end.check(plan)
     except verify_resume.GuardStop as exc:
         verify_final.finish(directory, plan.plan_id, "stopped", str(exc), end.elapsed)
-        if not end.eligible or end.pages > plan.swap_limit:
+        if not isinstance(exc, verify_resume.CapReached):
             raise
         # Only time ran out. The tests did not fit after all, so a larger explicit cap may repeat them.
         late = verify_budget.Final(end.elapsed - start.elapsed, start.elapsed, "hard cap")
@@ -914,9 +965,8 @@ def execute_plan(
 
     Supply an absolute run directory. Reuse the unique run ID on restart. Each reserve call must acquire
     exclusive access, recheck inputs and builds, admit the plan, isolate leg seeds and enforce continuous
-    guards through cleanup.
-    Return receipt progress only, never a verdict. Unknown interruptions, drift and deferrals raise
-    ValueError or return remaining deferred cases. Candidate failures, reservation, runner and I/O
+    guards through cleanup. Return receipt progress only, never a verdict. Work beyond the time cap returns
+    as deferred. Unknown interruptions and drift raise ValueError. Candidate failures, reservation, runner and I/O
     errors propagate.
     """
     require(root.is_absolute(), "expected an absolute run directory")
@@ -953,7 +1003,16 @@ def execute_plan(
                     return state
                 # Leaving out optional work does not excuse the rest.
                 optional = state.deferred
-        state = _final_tests(root, offline, plan, held, state, sample=sample)
+            except verify_resume.CapReached:
+                # Time ran out before this block or inside it. A partial attempt is saved but does not count.
+                current = sample()
+                current.check_host(plan)
+                state = verify_resume.progress(root, plan)
+                return _defer_rest(root, plan, state, current, held.history)
+        try:
+            state = _final_tests(root, offline, plan, held, state, sample=sample)
+        except verify_resume.CapReached:
+            return _defer_rest(root, plan, state, sample(), held.history)
         return replace(state, deferred=state.deferred or optional)
     raise ValueError("reservation suppressed execution failure")
 
@@ -1012,7 +1071,7 @@ class HostGuard:
         return Boundary(eligible, self.prior.elapsed + elapsed, self.prior.pages + pages)
 
 
-def _recover_reservation(directory: Path, tracker: HostGuard, cap: float | None) -> Boundary:
+def _recover_reservation(directory: Path, tracker: HostGuard) -> Boundary:
     start = parse(raw(directory / "start.json"))
     require(start.get("host") == verify_probe.host_identity(), "cannot recover reservation on a different host or boot")
     pages = start.get("pswpout")
@@ -1036,7 +1095,7 @@ def _recover_reservation(directory: Path, tracker: HostGuard, cap: float | None)
             boundary = Boundary(**row["boundary"])
         except (KeyError, TypeError) as exc:
             raise ValueError("invalid reservation checkpoint") from exc
-        boundary.check_totals(tracker.swap_limit, cap)
+        boundary.check_totals(tracker.swap_limit, None)
         elapsed = max(elapsed, boundary.elapsed + (now - then) / 1e9)
         total = max(total, boundary.pages)
     charged = start["boundary"]["pages"] + tracker.started_pages - pages
@@ -1054,6 +1113,7 @@ def _standalone_guard(
     *,
     lock_fd: int,
     resume_cap: float | None,
+    history: verify_budget.History | None,
 ) -> Generator[tuple[HostGuard, Callable[[], Boundary], Path]]:
     # Include the cost of cleanup and interruptions outside the leg boundaries.
     boot_ns = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
@@ -1075,11 +1135,13 @@ def _standalone_guard(
             prior = Boundary(**parse(raw(end)))
         else:
             require(reconcile_reason is not None, "reservation missing end.json; use --reconcile REASON after a kill")
-            prior = _recover_reservation(previous, tracker, cap)
+            prior = _recover_reservation(previous, tracker)
             publish(end, encode(asdict(prior)))
-        prior.check_totals(swap_limit, cap)
-        require(cap is None or prior.elapsed < cap, "reservation time cap exhausted")
+        prior.check_totals(swap_limit, resume_cap)
         tracker.prior = prior
+        if cap is not None and prior.elapsed >= cap:
+            require(resume_cap is None, "the larger cap does not cover the time already used")
+            raise _Exhausted(_exhausted(root, tracker, history, reconcile_reason))
     else:
         require(not any(root.glob("block-*")), "missing reservation accounting")
     if resume_cap is not None:
@@ -1235,7 +1297,14 @@ def _standalone_reservation(
     with (
         _locked(root / ".lock") as lock_fd,
         _standalone_guard(
-            root, floor_gib, swap_limit, offline.inputs["cap"], reconcile_reason, lock_fd=lock_fd, resume_cap=resume_cap
+            root,
+            floor_gib,
+            swap_limit,
+            offline.inputs["cap"],
+            reconcile_reason,
+            lock_fd=lock_fd,
+            resume_cap=resume_cap,
+            history=offline.calibration.history if offline.calibration else None,
         ) as held,
     ):
         tracker, sample, directory = held
@@ -1356,6 +1425,8 @@ def run_standalone(
                 resume_cap=resume_cap,
             ),
         )
+    except _Exhausted as stop:
+        return stop.progress
     finally:
         # Failed checks before the first block have a report too.
         if any(root.glob("reservation-*")) or (root / "plan.json").exists(follow_symlinks=False):

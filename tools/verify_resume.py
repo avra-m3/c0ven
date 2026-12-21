@@ -212,6 +212,10 @@ class GuardStop(ValueError):
     """Stop this reservation. A fresh reservation must recheck eligibility and all cumulative limits."""
 
 
+class CapReached(GuardStop):
+    """The run used more than its time cap. A larger explicit cap can continue it from fresh blocks."""
+
+
 @dataclass(frozen=True)
 class Boundary:
     """Trusted guard result for this plan. Eligible requires all host and prior end checks to pass.
@@ -232,11 +236,18 @@ class Boundary:
         if self.pages > swap_limit:
             raise GuardStop(f"cumulative swap limit exceeded: {self.pages} > {swap_limit} pages")
         if cap is not None and self.elapsed > cap:
-            raise GuardStop(f"time cap exceeded: {self.elapsed:g} > {cap:g} seconds")
+            raise CapReached(f"time cap exceeded: {self.elapsed:g} > {cap:g} seconds")
 
     def check(self, plan: Comparison) -> None:
-        """Raise ValueError for ineligible state, invalid totals or a breached run limit."""
+        """Raise ValueError for ineligible state, invalid totals or a breached run limit.
+        CapReached means that time is the only breach.
+        """
+        self.check_host(plan)
         self.check_totals(plan.swap_limit, plan.time_limit)
+
+    def check_host(self, plan: Comparison) -> None:
+        """As check, without the time cap."""
+        self.check_totals(plan.swap_limit, None)
         if not self.eligible:
             raise GuardStop("ineligible host boundary")
 
@@ -533,7 +544,8 @@ class Progress:
 
 def _advance(previous: Boundary, current: Boundary, plan: Comparison, *, diagnostic: bool = False) -> None:
     if diagnostic:
-        current.check_totals(plan.swap_limit, plan.time_limit)
+        # A stopped attempt may end past the cap. Every new start is still checked against it.
+        current.check_totals(plan.swap_limit, None)
     else:
         current.check(plan)
     _require(current.elapsed >= previous.elapsed and current.pages >= previous.pages, "guard totals reset")
@@ -759,10 +771,23 @@ def run_block(
     def guard(run: check.Run) -> None:
         nonlocal end
         previous, end = end, boundary()
-        _advance(previous, end, plan)
+        over: CapReached | None = None
+        try:
+            _advance(previous, end, plan)
+        except CapReached as exc:
+            over = exc
         if not run.mem_low_gib >= plan.floor_gib:
             raise GuardStop("memory below floor")
         _require(0 <= run.swapped_pages <= end.pages - previous.pages, "inconsistent leg swap")
+        if over is None:
+            return
+        # A larger cap must not buy a failed arm another try. The round reports that failure next.
+        first = bound.runs[0]
+        if run.failures or (run.arm == "B" and check.against_a(first, run)):
+            return
+        if early and run.n == 2:
+            early(first, run)
+        raise over
 
     bound = runner.for_attempt(
         attempt.directory,
