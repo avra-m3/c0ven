@@ -7,7 +7,6 @@ import struct
 from pathlib import Path
 
 import pytest
-
 from engine.safetensors import read_headers, read_index, read_json
 
 
@@ -32,7 +31,8 @@ def test_read_index_and_headers_valid(tmp_path: Path) -> None:
     idx = read_index(tmp_path)
     tensors = read_headers(idx)
     assert len(tensors) == 1
-    assert tensors[0].name == "w" and tensors[0].nbytes == 8
+    assert tensors[0].name == "w"
+    assert tensors[0].nbytes == 8
 
 
 def test_read_json_rejects_duplicate_keys_and_nan(tmp_path: Path) -> None:
@@ -80,10 +80,10 @@ def test_read_headers_error_paths(tmp_path: Path) -> None:
 
     # Byte-length mismatch vs shape * width
     _write_shard(shard, {"w": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 4]}}, b"\x00" * 8)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="wrong span length"):
         read_headers(read_index(tmp_path))
 
     # Offset past EOF
     _write_shard(shard, {"w": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]}}, b"\x00" * 4)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="payload size mismatch"):
         read_headers(read_index(tmp_path))
