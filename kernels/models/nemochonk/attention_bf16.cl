@@ -4,6 +4,7 @@ __kernel void nano_xe2_only(void) {}
 #else
 // NoPE MQA: projection bytes enter the page pool directly, without Q/K normalization or rotation.
 #include "builtins.h"
+#include "math.h"
 #include "step.h"
 #include "plan.h"
 #include "nano_attention_cells.h"
@@ -20,7 +21,7 @@ __kernel void nano_xe2_only(void) {}
 #include "attention_prompt.inc"
 #undef ATT_FP32_PV
 #include "attention_decode.inc"
-// Decode keeps all queries of one KV head in local memory. Size it to the card's shard.
+// A two-card decode supplies eight query heads per card.
 #undef ATT_HEADS
 #define ATT_HEADS 8
 #define attn_split attn_split8
