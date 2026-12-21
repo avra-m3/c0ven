@@ -37,6 +37,6 @@ SHARED_ASSERT(sizeof(MoeGroup) == 40, "MoeGroup layout");
 // rows of down.
 #define MOE_WG_ROWS 32
 #define MOE_GU_ROWS(a) ((a) <= 2 ? 4 : 2)
-#define MOE_DOWN_ROWS(type, a) ((type) == QT_Q2_0 && (a) <= 2 ? 8 : 4)
+#define MOE_DOWN_ROWS(type, a) (((type) == QT_Q2_0 || (type) == QT_MXFP4) && (a) <= 2 ? 8 : 4)
 
 #endif
