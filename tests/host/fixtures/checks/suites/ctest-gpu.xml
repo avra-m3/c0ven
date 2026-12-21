@@ -1,0 +1,163 @@
+<testsuite name="(empty)" tests="21" failures="0" disabled="0" skipped="0" hostname="[removed]" time="350" timestamp="2026-12-21T06:38:11">
+  <testcase name="ze_smoke_test" classname="ze_smoke_test" time="0.153122" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS: 2 card(s)
+</system-out>
+  </testcase>
+  <testcase name="matvec_test" classname="matvec_test" time="1.1305" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS
+</system-out>
+  </testcase>
+  <testcase name="moe_test" classname="moe_test" time="1.14208" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS
+</system-out>
+  </testcase>
+  <testcase name="step_rows_test" classname="step_rows_test" time="0.0671232" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+</system-out>
+  </testcase>
+  <testcase name="topk_test" classname="topk_test" time="0.153302" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS
+</system-out>
+  </testcase>
+  <testcase name="gemm_test" classname="gemm_test" time="0.851629" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS
+</system-out>
+  </testcase>
+  <testcase name="qgemm_test" classname="qgemm_test" time="6.2407" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS
+</system-out>
+  </testcase>
+  <testcase name="swiglu_limit_test" classname="swiglu_limit_test" time="0.0832662" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS
+</system-out>
+  </testcase>
+  <testcase name="gdn_chunk_test" classname="gdn_chunk_test" time="0.470507" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+</system-out>
+  </testcase>
+  <testcase name="dflash_attn_test" classname="dflash_attn_test" time="0.0445811" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+</system-out>
+  </testcase>
+  <testcase name="attn_test" classname="attn_test" time="17.2641" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS
+</system-out>
+  </testcase>
+  <testcase name="kv16_test" classname="kv16_test" time="0.0685298" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+</system-out>
+  </testcase>
+  <testcase name="qwen4exp_hugetlb_kv_ckpt_test" classname="qwen4exp_hugetlb_kv_ckpt_test" time="76.8885" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+</system-out>
+  </testcase>
+  <testcase name="yarn_kernel_test" classname="yarn_kernel_test" time="0.0465445" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS
+</system-out>
+  </testcase>
+  <testcase name="batch_test" classname="batch_test" time="20.6045" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS
+</system-out>
+  </testcase>
+  <testcase name="pack_test" classname="pack_test" time="37.2907" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS
+</system-out>
+  </testcase>
+  <testcase name="mtp_provider_gpu_test" classname="mtp_provider_gpu_test" time="16.4253" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+</system-out>
+  </testcase>
+  <testcase name="mxfp4_test" classname="mxfp4_test" time="0.0417874" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+PASS
+</system-out>
+  </testcase>
+  <testcase name="dflash_provider_gpu_test" classname="dflash_provider_gpu_test" time="18.7497" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+</system-out>
+  </testcase>
+  <testcase name="dflash_test" classname="dflash_test" time="50.359" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+</system-out>
+  </testcase>
+  <testcase name="kl_test" classname="kl_test" time="102.429" status="run">
+    <properties>
+      <property name="cmake_labels" value="gpu" />
+    </properties>
+    <system-out>[removed]
+loaded in 14.1 s: 2 card(s), 440 experts per layer cached
+PASS
+</system-out>
+  </testcase>
+</testsuite>
