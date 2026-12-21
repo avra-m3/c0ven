@@ -47,7 +47,16 @@ static inline uint2 dec_u64(__global const uchar *p) { return (uint2)(ld_u32(p),
 #endif
 
 // Bytes of the codebook a type needs in shared local memory, and where it starts in the packed buffer.
-#if QTYPE == QT_IQ2_S
+#if QTYPE == QT_MXFP4
+// Each byte selects two consecutive signed values. Twice E2M1 fits in int8.
+#define GRID_BYTES 512
+static inline void mx_pairs(__local ushort *pairs) {
+  const char16 lut = (char16)(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+  for (uint i = get_local_id(0); i < 256; i += get_local_size(0))
+    pairs[i] = as_ushort((char2)(lut[i & 15], lut[i >> 4]));
+  barrier(CLK_LOCAL_MEM_FENCE);
+}
+#elif QTYPE == QT_IQ2_S
 #define GRID_OFF QGRID_IQ2S
 #define GRID_BYTES 8192
 #elif QTYPE == QT_IQ3_XXS
@@ -77,6 +86,12 @@ static inline uint2 dec_u64(__global const uchar *p) { return (uint2)(ld_u32(p),
 #define GRID_ONLY_PARAM __local const uchar *grid
 #define GRID_ONLY_ARG grid
 #define GRID_ARG , grid
+#if QTYPE == QT_MXFP4
+#define LOAD_GRID(src)                                                                      \
+  __local ushort pairs_[256];                                                               \
+  mx_pairs(pairs_);                                                                         \
+  __local const uchar *grid = (__local const uchar *)pairs_;
+#else
 // Copies the type's codebook into shared local memory; every work-item of the group takes part.
 #define LOAD_GRID(src)                                                                      \
   __local uint grid_words[GRID_BYTES / 4];                                                  \
@@ -84,6 +99,7 @@ static inline uint2 dec_u64(__global const uchar *p) { return (uint2)(ld_u32(p),
     grid_words[i_] = ((__global const uint *)((src) + GRID_OFF))[i_];                       \
   barrier(CLK_LOCAL_MEM_FENCE);                                                             \
   __local const uchar *grid = (__local const uchar *)grid_words;
+#endif
 #else
 #define GRID_PARAM
 #define GRID_ONLY_PARAM void
@@ -140,6 +156,16 @@ static inline void decode_unit(__global const uchar *W, ulong n, ulong k, uint s
   __global const uchar *qs = FIELD(0, k);
   for (uint i = 0; i < 8; i++) w[i] = dec_u32(qs + 4 * i);
   *lo = *hi = ld_half(FIELD(1, k));
+#elif QTYPE == QT_MXFP4
+  __local const ushort *pairs = (__local const ushort *)grid;
+  const ushort8 codes = as_ushort8(vload4(0, (__global const uint *)FIELD(0, k)));
+  for (uint i = 0; i < 8; i++) {
+    uint x = codes[i];
+    w[i] = (uint)pairs[x & 255] | ((uint)pairs[x >> 8] << 16);
+  }
+  // Halve E8M0 in the FP32 exponent. Codes 0 and 1 give subnormals; 255 denotes NaN.
+  uint e = FIELD(1, k)[0];
+  *lo = *hi = as_float(e == 255 ? 0x7fc00000u : e < 2 ? (0x00200000u << e) : ((e - 1) << 23));
 #elif QTYPE == QT_Q4_0 || QTYPE == QT_Q5_0
   // Q4_0: y = d * (q - 8), byte j holding value j (low nibble) and value j + 16 (high nibble). Q5_0: bit j of qh is
   // bit 4 of value j; y = d * (q - 16).

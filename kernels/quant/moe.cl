@@ -309,7 +309,8 @@ REQD_SG __kernel void moe_gate_up_g(__global const uchar *cache, ulong slot_byte
 // Down: short rows (the card's ff values). 4 lanes a row, lane l taking units l, l + 4, ...; a sub-group pass covers
 // 4 rows, and a sub-group makes MOE_DOWN_ROWS / 4 passes, rows base, base + 4, ...
 
-#if QTYPE == QT_IQ4_NL || QTYPE == QT_Q2_0 || QTYPE == QT_Q8_0 || QTYPE == QT_Q2_K || QTYPE == QT_Q5_1
+#if QTYPE == QT_IQ4_NL || QTYPE == QT_Q2_0 || QTYPE == QT_Q8_0 || QTYPE == QT_Q2_K || QTYPE == QT_Q5_1 || \
+    QTYPE == QT_MXFP4
 
 #define DL 4
 
@@ -320,7 +321,11 @@ static inline float lanes4_sum(float x) {
 
 // Unit u of a row whose blocks start at block kr, as 8 signed words and decode_unit's lo, hi, mn and mh.
 static inline float4 down_decode(__global const uchar *W, uint n, uint kr, uint u, uint w[8] GRID_PARAM) {
-#if QTYPE == QT_IQ4_NL
+#if QTYPE == QT_MXFP4
+  float lo, hi, mn, mh;
+  decode_unit(W, n, kr + u, 0, w, &lo, &hi, &mn, &mh GRID_ARG);
+  return (float4)(lo, hi, mn, mh);
+#elif QTYPE == QT_IQ4_NL
   const uint k = kr + u;
   uint4 qv = vload4(0, (__global const uint *)(W + RUN(0) + k * 16));
   uint xw[4] = {qv.s0, qv.s1, qv.s2, qv.s3};
