@@ -19,20 +19,12 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     project_bf16(list, lib, card, weight(name), n, k, rows, counts, ntok, x,
                  yb ? nullptr : y, stride, yb, y);
   };
-  if (prompt && rows > 8) {
-    mv("wq.weight", q, E, input, s.m, c, s.projected);
-    mv("wk.weight", q * updates, E, input, s.m + q, c, s.projected + q);
-    mv("wv.weight", v * updates, E, input, s.m + q * (1 + updates), c, s.projected + q * (1 + updates));
-  } else {
-    mv("wq.weight", q, E, input, s.m, c);
-    mv("wk.weight", q * updates, E, input, s.m + q, c);
-    mv("wv.weight", v * updates, E, input, s.m + q * (1 + updates), c);
-  }
+  mv("wq.weight", q, E, input, s.m, c, s.projected);
+  mv("wk.weight", q * updates, E, input, s.m + q, c, s.projected + q);
+  mv("wv.weight", v * updates, E, input, s.m + q * (1 + updates), c, s.projected + q * (1 + updates));
   mv("wo_gate.weight", v, E, input, s.z, v);
   mv("w_decay.weight", h, E, input, s.a, h);
   mv("w_beta.weight", h * updates, E, input, s.b, h * updates);
-  if (!prompt || rows <= 8)
-    list.launch(kernel("gdn_project"), {s.m, s.projected}, c / 128, rows, 1, 128);
   const bool use_wy = prompt && rows >= 32 && s.wy_u16 && s.wy_max_chunks;
   if (use_wy) {
     list.launch(kernel("gdn_gates_bf16"), {s.a, s.b, weight("decay.A_log"), weight("decay.dt_bias"), s.gb, h},
@@ -83,7 +75,7 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   }
   auto *norm = weight("o_norm.weight") + card * v * sizeof(uint16_t);
   list.launch(kernel("gdn_gated_bf16"), {s.raw, s.z, norm, s.gated}, h, rows, 1, value);
-  if (h != heads && prompt && rows > 8 && s.peer_out) {
+  if (h != heads && s.peer_out) {
     project_bf16(list, lib, card, weight("wo.weight"), E, v, rows, counts, ntok, s.gated,
                  s.out, E, nullptr, s.out, 0u, s.peer_out);
   } else {

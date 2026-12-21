@@ -1,5 +1,8 @@
 // Small kernels every model uses.
 #include "a8.h"
+#if STEP_ROWS == 8
+#include "activation.h"
+#endif
 #include "builtins.h"
 #include "math.h"
 #include "step.h"
@@ -367,3 +370,87 @@ __kernel void swiglu(__global const float *g, __global const float *u, __global 
   uint i = get_global_id(0);
   if (i < n) out[i] = SWIGLU(g[i], u[i]);
 }
+
+#if STEP_ROWS == 8 && !defined(ENGINE_HPG)
+static inline float mv_dec_post(float v, uint mode, float scale) {
+  v *= scale;
+  if (mode == 1u) return silu(v);
+  if (mode == 2u) return sigmoid(v);
+  if (mode == 3u) return softcapped_relu2(v);
+  return v;
+}
+
+// Zero-SLM Xe2 decode BF16 XMX matvec (rows <= 8) for large N (N >= 1536).
+// 4 sub-groups/WG = 64 output cols/WG, ksplit=1 (0 bytes SLM, 0 barriers -> 100% Xe-core occupancy).
+// Supports FP32 y, direct peer FP32 y2, BF16 yb (with arbitrary yb_stride), and mode=3 (softcapped_relu2).
+REQD_XMX_SG __attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void mv_xmx_bf16_k1(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
+                             __global const uint *ntok_p, __global float *y, uint y_stride, uint mode, float scale,
+                             __global ushort *yb, uint yb_stride, __global float *y2) {
+  const uint lane = sg_lane();
+  const uint n0 = (get_group_id(0) * 4u + sg_id()) * 16u;
+  if (n0 >= N) return;
+  const uint ntok = *ntok_p;
+  float8 acc = (float8)0.0f;
+  uint k = 0;
+  for (; k + 32u <= K; k += 32u) {
+    const int8 b0 = xmx_load_b(W, K, N, ldw, k, n0);
+    const xmx_a_t a0 = xmx_load_a8(xb, K, ntok, k, 0u);
+    const int8 b1 = xmx_load_b(W, K, N, ldw, k + 16u, n0);
+    const xmx_a_t a1 = xmx_load_a8(xb, K, ntok, k + 16u, 0u);
+    acc = xmx_dpas_bf16(a0, b0, acc);
+    acc = xmx_dpas_bf16(a1, b1, acc);
+  }
+  if (k < K) {
+    const int8 b0 = xmx_load_b(W, K, N, ldw, k, n0);
+    const xmx_a_t a0 = xmx_load_a8(xb, K, ntok, k, 0u);
+    acc = xmx_dpas_bf16(a0, b0, acc);
+  }
+  const uint n = n0 + lane;
+  if (n < N) {
+    float r[8];
+    vstore8(acc, 0, r);
+    for (uint m = 0; m < ntok; m++) {
+      const float v = mv_dec_post(r[m], mode, scale);
+      if (y) y[(ulong)m * y_stride + n] = v;
+      if (y2) y2[(ulong)m * y_stride + n] = v;
+      if (yb) yb[(ulong)m * yb_stride + n] = f32_to_bf16(v);
+    }
+  }
+}
+
+// Small-SLM (4 KB vs 32 KB) split-K Xe2 decode BF16 XMX matvec (rows <= 8) for small N (N < 1536).
+// ksplit <= 8 (K / ksplit a multiple of 16), groups ceil(N / 16), local 16 * ksplit.
+REQD_XMX_SG __kernel void mv_xmx_bf16_ks(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
+                                         __global const uint *ntok_p, __global float *y, uint y_stride, uint mode,
+                                         float scale, uint ksplit, __global ushort *yb, uint yb_stride,
+                                         __global float *y2) {
+  __local float red[8][8][16];
+  const uint lane = sg_lane(), kq = sg_id();
+  const uint n0 = get_group_id(0) * 16u;
+  const uint ntok = *ntok_p;
+  const uint kc = K / ksplit, k0 = kq * kc;
+  float8 acc = (float8)0.0f;
+  for (uint k = k0; k < k0 + kc; k += 16u) {
+    const int8 b = xmx_load_b(W, K, N, ldw, k, n0);
+    const xmx_a_t a = xmx_load_a8(xb, K, ntok, k, 0u);
+    acc = xmx_dpas_bf16(a, b, acc);
+  }
+  float r[8];
+  vstore8(acc, 0, r);
+  for (uint m = 0; m < ntok; m++) red[kq][m][lane] = r[m];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (kq != 0u) return;
+  const uint n = n0 + lane;
+  if (n < N) {
+    for (uint m = 0; m < ntok; m++) {
+      float v = 0.0f;
+      for (uint q = 0; q < ksplit; q++) v += red[q][m][lane];
+      v = mv_dec_post(v, mode, scale);
+      if (y) y[(ulong)m * y_stride + n] = v;
+      if (y2) y2[(ulong)m * y_stride + n] = v;
+      if (yb) yb[(ulong)m * yb_stride + n] = f32_to_bf16(v);
+    }
+  }
+}
+#endif

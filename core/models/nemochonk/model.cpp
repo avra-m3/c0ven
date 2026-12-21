@@ -165,10 +165,10 @@ class Nano final : public Model, public NativeDraft {
       const auto *count = chain || rows > 1 ? d.counts : d.one;
       const void *none = nullptr;
       const auto *input = d.input(q, row, rows, normalized);
-      q.launch(lib.get(c, "common_r8", "mv_xmx_bf16"),
+      q.launch(lib.get(c, "common_r8", "mv_xmx_bf16_k1"),
                {h.trunk().at("output.weight"), width, E, E, input,
-                count, d.logits, width, 0u, 1.f, width, 4u, none},
-               width / 16, 1, 1, 64);
+                count, d.logits, width, 0u, 1.f, none, width, none},
+               (width + 63u) / 64u, 1, 1, 64);
       q.launch(lib.get(c, "common_r8", "topk_rows"),
                {d.logits, width, width, k, c * width, count, d.indices, d.values, d.got}, rows, 1, 1, 1024);
       if (save)
@@ -325,8 +325,9 @@ class Nano final : public Model, public NativeDraft {
           if (tag != '-') return;
           FFN dense{lib, weights, h.card};
           if (!pair) return dense.record(q, i, false, n, d.counts, d.norm, d.scratch, d.block);
-          if (prompt && n > 8 && dense.bf16_hidden && d.scratch.tile > 8 && d.scratch.ntok &&
-              (n % d.scratch.tile == 0 || n % d.scratch.tile > 8)) {
+          if (dense.bf16_hidden &&
+              (n <= 8 || (prompt && d.scratch.tile > 8 && d.scratch.ntok &&
+                          (n % d.scratch.tile == 0 || n % d.scratch.tile > 8)))) {
             dense.record_partial_y2(q, i, false, n, d.counts, d.norm, d.scratch, d.partial,
                                     lanes[1 - h.card].remote);
             pair->reduce_y2(h.card, chain ? round : 0, d.partial, d.remote, d.block, n * E);
@@ -354,7 +355,7 @@ class Nano final : public Model, public NativeDraft {
           dense_ms += Ms(Clock::now() - before_nm).count();
         }
       }
-      const bool fuse_next = !trace.is_open() && !parity && !chain && i + 1 < pattern.size() && pattern[i + 1] != 'E';
+      const bool fuse_next = !trace.is_open() && !parity && i + 1 < pattern.size() && pattern[i + 1] != 'E';
       if (fuse_next) {
         const char next_tag = pattern[i + 1];
         const auto next_base = "layers." + std::to_string(i + 1) + (next_tag == '-' ? ".ffn" : ".attention");

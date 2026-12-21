@@ -26,12 +26,20 @@ void FFN::record_partial(ze::List &list, uint32_t index, bool is_shared, uint32_
 
 void FFN::record_partial_y2(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
                             const uint16_t *input, Scratch s, float *partial, float *peer_partial) const {
-  if (!index || !rows || !partial || !peer_partial || rows <= 8 || !bf16_hidden || s.tile <= 8 || !s.ntok)
+  if (!index || !rows || !partial || !peer_partial || !bf16_hidden)
     throw std::invalid_argument("invalid Nano FFN FP32 Y2 partial run");
   const auto prefix = layer_prefix(index - is_shared) + (is_shared ? "shared_experts." : "ffn.ffn.");
   const auto width = (is_shared ? shared : dense) / 2;
   const auto &trunk = card ? weights.trunk1 : weights.trunk;
   auto *w1 = trunk.at(prefix + "w1.weight"), *w2 = trunk.at(prefix + "w2.weight");
+  if (rows <= 8) {
+    project_bf16(list, lib, card, w1, width, E, rows, counts, nullptr, input,
+                 nullptr, width, s.hidden_bf16, s.hidden, 3u);
+    project_bf16(list, lib, card, w2, E, width, rows, counts, nullptr, s.hidden_bf16,
+                 partial, E, nullptr, s.down, 0u, peer_partial);
+    return;
+  }
+  if (s.tile <= 8 || !s.ntok) throw std::invalid_argument("invalid Nano FFN FP32 Y2 prompt tile");
   for (uint32_t r = 0; r < rows; r += s.tile) {
     const auto n = std::min(s.tile, rows - r);
     const auto *tile_ntok = s.ntok + r / s.tile;
@@ -65,6 +73,18 @@ void FFN::tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, c
     }
     return;
   }
+  if (bf16_hidden) {
+    for (uint32_t r = 0; r < rows; r += 8) {
+      auto *count = counts + r / 8;
+      const auto n = std::min(8u, rows - r);
+      project_bf16(list, lib, card, w1, width, E, n, count, nullptr, input + size_t(r) * E,
+                   nullptr, width, s.hidden_bf16, s.hidden, 3u);
+      project_bf16(list, lib, card, w2, E, width, n, count, nullptr, s.hidden_bf16,
+                   partial ? partial + size_t(r) * E : nullptr, E,
+                   output ? output + size_t(r) * E : nullptr, s.down);
+    }
+    return;
+  }
   auto mv = lib.get(card, "common_r8", "mv_xmx_bf16");
   const void *none = nullptr;
   for (uint32_t r = 0; r < rows; r += 8) {
@@ -72,10 +92,7 @@ void FFN::tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, c
     const auto n = std::min(8u, rows - r);
     list.launch(mv, {w1, width, E, E, input + r * E, count, s.hidden, width, 0u, 1.f, width, 4u, none},
                 width / 16, 1, 1, 64);
-    if (bf16_hidden)
-      list.launch(activate, {s.hidden, s.hidden_bf16, 2u}, n * width / 128, 1, 1, 128);
-    else
-      list.launch(activate, {s.hidden, s.hidden, 0u}, n * width / 128, 1, 1, 128);
+    list.launch(activate, {s.hidden, s.hidden, 0u}, n * width / 128, 1, 1, 128);
     if (partial) s.down = partial + r * E;
     record_w2(list, w2, width, n, count, s, output ? output + r * E : nullptr);
   }

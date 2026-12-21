@@ -634,9 +634,9 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
     const auto offset = rows * K * D;
     l.ffn.record_partial(q, layer + 1, true, rows, m.counts, l.norm, l.scratch, l.products + offset);
     chain.exchange(c, round, peer.remote, l.products, rows * (K * D + E) * sizeof(float));
-    q.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16"),
+    q.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16_v4"),
              {(c ? l.remote : l.products) + offset, (c ? l.products : l.remote) + offset, l.shared},
-             rows * E / 64, 1, 1, 64);
+             rows * E / 256, 1, 1, 64);
     mark(3);
     q.launch(hc.lib.get(c, "moe_mxfp4", "moe_decode_join"), {mask, rows * K, &p.answer, &p.stuck[c]}, 1, 1, 1, 1);
     mark(4);

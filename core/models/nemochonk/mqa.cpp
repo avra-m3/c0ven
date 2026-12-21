@@ -145,7 +145,7 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
       list.launch(lib.get(card, "common_r8", "to_bf16_rows"),
                   {s.projection, E, E, counts + r / 8, output + r * E}, E / 64, n, 1, 64);
     }
-  } else if (dual && prompt && rows > 8 && s.peer_out) {
+  } else if (dual && s.peer_out && (!prompt || !fp32_prompt)) {
     auto *wo = (card ? weights.trunk1 : weights.trunk).at(prefix + "wo.weight");
     project_bf16(list, lib, card, wo, E, q, rows, counts, ntok, s.context,
                  s.out, E, nullptr, s.out, 0u, s.peer_out);

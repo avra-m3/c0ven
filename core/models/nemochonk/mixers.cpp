@@ -523,7 +523,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
           target.window_state = row->state;
         }
         auto sc = s->scratch();
-        if (pair && prompt && rows > 8) {
+        if (pair && (!prompt || rows > 8)) {
           sc.peer_out = peer->remote[sum % 2];
           used_y2 = true;
         }
@@ -542,11 +542,11 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         MQA::Selection selected{s->cells, s->count};
         if (pair) index.candidates = local->local;
         // Populate keys even for dense tiles if a later query can exceed the budget.
-        if (prompt && !sparse && !raw && !multi) {
+        if (!sparse && !raw) {
           if (pair || context > MQA::budget)
             card.mqa.store_index(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
-                                 index, s->projection, nullptr, &plan->prompt.n);
-          card.mqa.causal(list, pos + r, rows, selected);
+                                 index, s->projection, multi, prompt ? &plan->prompt.n : nullptr);
+          card.mqa.causal(list, pos + r, rows, selected, multi);
         } else if (pair || context > MQA::budget) {
           card.mqa.select(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
                           selected, index, s->projection, multi, prompt ? &plan->prompt.n : nullptr);
@@ -577,7 +577,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         // The local candidate buffer dies at merge, before Wo writes its partial.
         if (pair) {
           scratch.out = local->local;
-          if (prompt && rows > 8 && !card.mqa.fp32_prompt) {
+          if ((!prompt || rows > 8) && (!prompt || !card.mqa.fp32_prompt)) {
             scratch.peer_out = peer->remote[sum % 2];
             used_y2 = true;
           }
