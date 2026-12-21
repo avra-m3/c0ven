@@ -53,14 +53,19 @@ class PromptImage:
         return (self.grid_h // 2) * (self.grid_w // 2)
 
 
+def decode_data_url(url: str, media: str, article: str, plural: str) -> bytes:
+    """The bytes of a `data:<media>/...;base64,` URL. Other URLs are refused: this engine does not fetch."""
+    if not url.startswith("data:"):
+        raise ImageError(f"only data: URLs are read; this engine does not fetch {plural}")
+    head, sep, data = url.partition(",")
+    if not sep or not head.endswith(";base64") or not head[5:].startswith(f"{media}/"):
+        raise ImageError(f"{article} {media} URL must be data:{media}/<type>;base64,<data>")
+    return from_base64(data)
+
+
 def from_data_url(url: str) -> bytes:
     """The bytes of a `data:image/...;base64,` URL. Other URLs are refused: fetching is not on (ADR-0031, item 7)."""
-    if not url.startswith("data:"):
-        raise ImageError("only data: URLs are read; this engine does not fetch images")
-    head, sep, data = url.partition(",")
-    if not sep or not head.endswith(";base64") or not head[5:].startswith("image/"):
-        raise ImageError("an image URL must be data:image/<type>;base64,<data>")
-    return from_base64(data)
+    return decode_data_url(url, "image", "an", "images")
 
 
 def from_base64(data: str) -> bytes:
