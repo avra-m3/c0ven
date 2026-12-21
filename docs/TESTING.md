@@ -449,6 +449,46 @@ from B with a freshly loaded plan and a private output directory. A worker can r
 reservation call `plan.admit_reserved(guard, prepared=prepared)` and pass the same preparation to
 `Reservation`. Device identity, available memory and both memory plans must pass again every time.
 
+### One reservation per piece
+
+Use a new run directory for this mode. Your script schedules each piece. From B, outside the device
+reservation, read the offline plan by its retained digest and prepare the inputs once:
+
+```python
+from tools import verify
+from tools.verify_files import publish
+
+plan = verify.load(root / "offline.json", offline_sha256)
+prepared = verify.prepare(plan, root / "cpu", 22)
+publish(root / "prepared", prepared.data)
+pin = prepared.sha256
+name = verify.next_piece(root, prepared)
+```
+
+Use absolute paths. Keep `pin` separately from the private file. To restart your script, use
+`verify.Prepared(raw(root / "prepared"), pin)` with `raw` from `tools.verify_files`.
+For each name, reserve the devices, run this worker from B and release them when it exits:
+
+```bash
+python -I tools/verify.py piece "$root" "$name" --prepared "$root/prepared" --prepared-id "$pin"
+```
+
+Exit 0 means the worker passed or skipped optional work under the budget. Call `verify.next_piece(root,
+prepared)` outside the reservation before queuing again. `None` means finished. Exit 3 means required
+work is deferred. A later worker may raise the cumulative cap with `--cap SECONDS`. Stop on every other
+nonzero exit. Render `report` separately. Keep `--run-id`, `--mem-floor` (GiB) and `--swap-limit` (pages)
+the same across workers. Their defaults are the offline digest, 22 and 262144.
+
+Names in order are `gpu`, `matvec` for Qwen4 only, `block:1` through the last planned block, any required
+`kl` and `kl-prompt-512` pairs, then `edges`. Each block runs A, B, B, A in one worker. The worker checks
+the next name, earlier receipts, input identities and live admission. It saves suite logs under
+`reservation-N/suite` and seals each result with its cumulative totals. The first hold charges preparation
+once. Later holds add active time and swap deltas from their own starts.
+
+After confirming a kill, pass `reconcile_reason=reason` to `next_piece` and `--reconcile "$reason"` to
+the worker. An incomplete block restarts at A. A separate observer records the stop time and swap counter.
+If a reading is missing, recovery charges through reacquisition for that reading.
+
 ### Freeze a comparison
 
 The reservation owner has exclusive access to the run directory. Load `offline.json` with the retained
