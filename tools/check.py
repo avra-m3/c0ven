@@ -1643,6 +1643,8 @@ class Check:
             f"  swapped out {run.swapped_pages} pages, MemAvailable low {run.mem_low_gib:.1f} GiB"
             + (f"; FAIL {'; '.join(run.failures)}" if run.failures else "")
         )
+        if self.pieces and low[0] < self.args.mem_floor:
+            raise Blocked(f"MemAvailable {low[0]:.1f} GiB, under {self.args.mem_floor} GiB")
         if not self.pieces:
             self.summary()
         time.sleep(self.args.pause)

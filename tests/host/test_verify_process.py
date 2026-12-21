@@ -582,6 +582,9 @@ def test_check_workers(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     during(piece(job, pin, "quick"), job / "reservation-2/suite", "interrupt")
     assert upcoming() == "quick"
     assert read(job / "reservation-2/end.json")["pages"] == 11
+    during(piece(job, pin, "quick"), job / "reservation-3/suite", "guard", pressure="999 0")
+    host.write_text("999 256")
+    assert upcoming() == "quick"
     invoke(*piece(job, pin, "quick"))
     assert upcoming() == "edges"
     invoke(*piece(job, pin, "edges"))

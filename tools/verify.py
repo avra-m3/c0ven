@@ -1341,9 +1341,12 @@ def _standalone_guard(
                 verify_pieces.record(directory, "", status, f"{type(exc).__name__}: {exc}")
             raise
         finally:
-            publish(directory / "end.json", encode(asdict(tracker.boundary())))
+            end_boundary = tracker.boundary()
+            publish(directory / "end.json", encode(asdict(end_boundary)))
             if piece and (directory / "piece.json").exists(follow_symlinks=False):
-                verify_pieces.seal(directory)
+                # A guard can trip between the last sample and the final accounting write.
+                blocked = piece.get("check") and not end_boundary.eligible
+                verify_pieces.seal(directory, interruption="host guard" if blocked else None)
 
 
 def _build_files(tree: Path, *, mock: bool = False) -> tuple[Path, ...]:
