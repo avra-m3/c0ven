@@ -11,9 +11,9 @@ namespace engine::nemochonk {
 inline void project_bf16(ze::List &list, ze::Library &lib, uint32_t card, const void *w, uint32_t n, uint32_t k,
                          uint32_t rows, const uint32_t *counts, const uint32_t *ntok, const uint16_t *x,
                          float *y_f32, uint32_t ldy, uint16_t *y_bf16, float * /*mv_scratch*/ = nullptr,
-                         uint32_t mode = 0u, void *y2_peer = nullptr) {
+                         uint32_t mode = 0u, void *y2_peer = nullptr, bool ordered = false) {
   if (rows <= 8 || !ntok) {
-    const uint32_t ksplit = (k % 128u == 0u) ? 8u : 4u;
+    const uint32_t ksplit = ordered ? 1u : (k % 128u == 0u ? 8u : 4u);
     auto mv = lib.get(card, "common_r8", "mv_xmx_bf16_ks");
     for (uint32_t r = 0; r < rows; r += 8) {
       float *yf = y_f32 ? y_f32 + size_t(r) * ldy : nullptr;

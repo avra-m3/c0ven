@@ -522,7 +522,12 @@ struct Replay {
     const auto n = uint32_t(tokens.size() - 1);
     require(residual.size() == n * width && cells.size() == n * (4 * 256 + 128) * 2, "draft replay size");
     const auto start = trace.record(nemochonk::replay_draft(m, residual.data(), tokens.data(), n, fresh), 3);
-    require(cells == fresh, "draft K/V/index differ from full replay at " + std::to_string(n));
+    require(cells.size() == fresh.size(), "draft replay byte count");
+    const auto diff = std::mismatch(cells.begin(), cells.end(), fresh.begin());
+    if (diff.first != cells.end())
+      throw std::runtime_error("draft K/V/index differ from full replay at " + std::to_string(n) +
+                               " rows, byte " + std::to_string(diff.first - cells.begin()) +
+                               ": live " + std::to_string(*diff.first) + ", replay " + std::to_string(*diff.second));
     for (size_t j = 0; j < 3; ++j) trace.comparisons.emplace_back(predictions[j], start + j);
     std::printf("full replay rows=%u live_bytes=%zu both K/V replicas and striped index exact\n", n, cells.size());
   }
