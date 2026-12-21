@@ -700,7 +700,7 @@ def test_exhausted_reservation_blocks_new_gpu_tests(
     assert not (root / "block-1-attempt-2").exists()
 
 
-def _kill_second_server(root: Path, offline_id: str, duration: int):
+def _kill_runner(root: Path, offline_id: str, duration: int, *, during_resume: bool = False):
     os.setsid()
     launches: list[dict[str, Any]] = []
     origin = time.clock_gettime_ns(time.CLOCK_BOOTTIME) - duration * 10**9
@@ -713,6 +713,11 @@ def _kill_second_server(root: Path, offline_id: str, duration: int):
     def boot_time(_clock: int) -> int:
         return origin + 10 * len(launches) * 10**9
 
+    def gpu():
+        if during_resume:
+            check.time.sleep(duration)
+            os.killpg(os.getpid(), signal.SIGKILL)
+
     with (
         patch.object(verify, "_commit", return_value=REVISION),
         patch.object(verify, "_available_gib", return_value=64),
@@ -721,7 +726,7 @@ def _kill_second_server(root: Path, offline_id: str, duration: int):
         patch("tools.verify_probe.host_identity", return_value=HOST.host),
         patch.object(check.time, "clock_gettime_ns", side_effect=boot_time),
         patch.object(check.Check, "preflight"),
-        patch.object(check.Check, "step2"),
+        patch.object(check.Check, "step2", side_effect=gpu),
         patch.object(check.Check, "ctest"),
         patch.object(setup, "table_of", return_value=TABLE),
         patch.object(setup, "draft_dir", return_value=None),
@@ -729,7 +734,10 @@ def _kill_second_server(root: Path, offline_id: str, duration: int):
         plan = verify.load(root / "offline.json", offline_id)
         arm = _arm(plan)
         with patch.object(verify.Plan, "admit_reserved", return_value=plan.admit(HOST, arm, arm)):
-            _execute(root, offline_id, plan, history=None, standalone=True, launches=launches, response_delay=kill)
+            cli = ["resume", str(root), "--cap", "200"] if during_resume else None
+            _execute(
+                root, offline_id, plan, history=None, standalone=True, launches=launches, response_delay=kill, cli=cli
+            )
 
 
 @pytest.mark.parametrize("stop", ["resume", "time", "swap", "wait"])
@@ -740,7 +748,7 @@ def test_reconcile_sigkill_mid_block(tmp_path: Path, monkeypatch: pytest.MonkeyP
     probe.return_value = replace(eligible, plan_id=plan.plan_id)
     monkeypatch.chdir(plan.inputs["b"])
     duration = 71 if stop == "time" else 21
-    child = multiprocessing.get_context("spawn").Process(target=_kill_second_server, args=(root, offline_id, duration))
+    child = multiprocessing.get_context("spawn").Process(target=_kill_runner, args=(root, offline_id, duration))
     child.start()
     child.join(timeout=30)
     if child.is_alive():
@@ -865,6 +873,71 @@ def test_runtime_deferral_and_larger_resume_cap(
     increase.write_bytes(encode(parse(raw(increase)) | {"cap": 200}))
     with pytest.raises(ValueError, match="changed budget decision"):
         verify_report.build(root)
+
+
+@pytest.mark.parametrize("first", ["plain", "small", "failure", "sigkill"])
+def test_raise_after_costly_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, capsys: pytest.CaptureFixture[str], first: str
+):
+    args, probe, gpu, eligible = calibrated
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args, "--claim", "prompt", "--cap", "100")
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    launches: list[dict[str, Any]] = []
+
+    def cli(*args: str):
+        return _execute(root, offline_id, plan, history=None, standalone=True, launches=launches, cli=list(args))
+
+    gpu.side_effect = lambda: check.time.sleep(30)
+    with pytest.raises(SystemExit) as deferred:
+        cli("run", "--plan", str(root))
+    assert deferred.value.code == 3
+    sealed = root / "block-1-attempt-1/sealed"
+    evidence = raw(sealed)
+    assert 70 < parse(raw(root / "reservation-1/end.json"))["elapsed"] < 71
+    resume = ("resume", str(root))
+    capsys.readouterr()
+    if first == "sigkill":
+        child = multiprocessing.get_context("spawn").Process(
+            target=_kill_runner, args=(root, offline_id, 40), kwargs={"during_resume": True}
+        )
+        child.start()
+        child.join(timeout=30)
+        if child.is_alive():
+            child.kill()
+            child.join()
+            pytest.fail("resume did not reach GPU tests")
+        assert child.exitcode == -signal.SIGKILL
+        assert not (root / "reservation-2/end.json").exists()
+        resume += ("--reconcile", "confirmed GPU test interruption")
+        monkeypatch.setattr(verify, "_swap_pages", lambda: 100)
+    else:
+
+        def costly():
+            check.time.sleep(40)
+            if first == "failure":
+                raise check.Stop("probe failure")
+
+        gpu.side_effect = costly
+        options = () if first == "plain" else ("--cap", "105" if first == "small" else "200")
+        with pytest.raises(SystemExit) as stopped:
+            cli(*resume, *options)
+        assert stopped.value.code == 2
+        assert ("probe failure" if first == "failure" else "time cap exceeded") in capsys.readouterr().err
+        assert 110 < parse(raw(root / "reservation-2/end.json"))["elapsed"] < 111
+        if first != "failure":
+            with pytest.raises(SystemExit) as refused:
+                cli(*resume)
+            assert refused.value.code == 2
+            assert "time cap exceeded" in capsys.readouterr().err
+            assert gpu.call_count == 2
+    before = verify_report.build(root)[0]["plan"]["cap"]
+    gpu.side_effect = lambda: check.time.sleep(40)
+    state = cli(*resume, "--cap", "250")
+    assert before == {"plain": 100, "small": 105, "failure": 200, "sigkill": 200}[first]
+    assert len(state.completed) == 2 and 190 < state.last.elapsed < 250
+    assert len(launches) == 8 and raw(sealed) == evidence
+    assert parse(raw(root / "report.json"))["plan"]["cap"] == 250
 
 
 def test_cap_stops_before_a_block_that_cannot_fit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any):
