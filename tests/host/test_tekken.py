@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from frontend.model import load
 from frontend.template import Conversation, TekkenTemplate, TemplateFailed, TextParts
 from frontend.tokenizer import decode, from_json
@@ -25,20 +24,23 @@ _NAMED_SPECIALS = {
     36: "[MODEL_SETTINGS]",
     37: "[/MODEL_SETTINGS]",
 }
-_SPECIALS = [
-    {"rank": r, "token_str": _NAMED_SPECIALS.get(r, f"<SPECIAL_{r}>"), "is_control": True}
-    for r in range(38)
-]
+_SPECIALS = [{"rank": r, "token_str": _NAMED_SPECIALS.get(r, f"<SPECIAL_{r}>"), "is_control": True} for r in range(38)]
+
+
+_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
 
 
 def _write_tekken(path: Path) -> Path:
     vocab = [
-        {"rank": i, "token_bytes": base64.b64encode(bytes([i])).decode("ascii"), "token_str": None}
-        for i in range(256)
+        {"rank": i, "token_bytes": base64.b64encode(bytes([i])).decode("ascii"), "token_str": None} for i in range(256)
     ]
     data = {
         "config": {
-            "pattern": r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+            "pattern": _PATTERN,
             "num_vocab_tokens": len(_SPECIALS) + len(vocab),
             "default_vocab_size": len(_SPECIALS) + len(vocab),
             "default_num_special_tokens": len(_SPECIALS),
@@ -89,11 +91,6 @@ def test_frontend_model_load_creates_tekken_template(tmp_path: Path) -> None:
     assert isinstance(model_from_tk.template, TekkenTemplate)
     assert model_from_tk.stop_ids == frozenset({2})
 
-    model_from_dir = load(tmp_path, name="nano-dir")
-    assert isinstance(model_from_dir.template, TekkenTemplate)
-    assert model_from_dir.arch == "nemochonk"
-    assert model_from_dir.stop_ids == frozenset({2})
-
 
 def test_tekken_template_matches_mistral_common_v15_reference(tmp_path: Path) -> None:
     """Compare TekkenTemplate output against golden token IDs from mistral-common 1.13.1 (v15)."""
@@ -110,9 +107,65 @@ def test_tekken_template_matches_mistral_common_v15_reference(tmp_path: Path) ->
     )
     # Offset between _SPECIALS (38) and mistral-common's 100-special test fixture is 62 for byte tokens (>= 38).
     expected_100 = [
-        1, 17, 166, 201, 132, 198, 214, 205, 201, 202, 146, 18, 36, 223, 134, 214, 201, 197, 215, 211, 210, 205,
-        210, 203, 195, 201, 202, 202, 211, 214, 216, 134, 158, 132, 134, 204, 205, 203, 204, 134, 225, 37, 3, 172,
-        205, 4, 172, 201, 208, 208, 211, 133, 2, 3, 178, 201, 220, 216, 4,
+        1,
+        17,
+        166,
+        201,
+        132,
+        198,
+        214,
+        205,
+        201,
+        202,
+        146,
+        18,
+        36,
+        223,
+        134,
+        214,
+        201,
+        197,
+        215,
+        211,
+        210,
+        205,
+        210,
+        203,
+        195,
+        201,
+        202,
+        202,
+        211,
+        214,
+        216,
+        134,
+        158,
+        132,
+        134,
+        204,
+        205,
+        203,
+        204,
+        134,
+        225,
+        37,
+        3,
+        172,
+        205,
+        4,
+        172,
+        201,
+        208,
+        208,
+        211,
+        133,
+        2,
+        3,
+        178,
+        201,
+        220,
+        216,
+        4,
     ]
     expected = [t if t < 100 else t - (100 - len(_SPECIALS)) for t in expected_100]
     assert tpl.ids(conv) == expected

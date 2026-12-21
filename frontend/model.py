@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import cast
 
 import gguf
+import protocol
 from tokenizers import Tokenizer
 
-import protocol
 from frontend.template import ChatTemplate, TekkenTemplate
 from frontend.tokenizer import from_json, from_vocabulary
 
@@ -67,14 +67,6 @@ def _is_tekken(path: Path) -> bool:
     return path.name == "tekken.json"
 
 
-def _tekken_dir(path: Path) -> Path | None:
-    if path.is_dir():
-        return path if (path / "tekken.json").is_file() else None
-    if path.name.endswith((".safetensors", ".safetensors.index.json")):
-        return path.parent if (path.parent / "tekken.json").is_file() else None
-    return None
-
-
 def load(
     gguf_path: Path | None,
     tokenizer_json: Path | None = None,
@@ -102,20 +94,6 @@ def load(
             ChatTemplate(chat_template.read_text()),
             _stop_ids(tokenizer),
             protocol.Settings(),
-        )
-    if (tekken_root := _tekken_dir(gguf_path)) is not None:
-        tk_path = tokenizer_json or (tekken_root / "tekken.json")
-        tokenizer = from_json(tk_path)
-        template = ChatTemplate(chat_template.read_text()) if chat_template else TekkenTemplate(tokenizer)
-        stop_ids = frozenset({template.eos}) if isinstance(template, TekkenTemplate) else _stop_ids(tokenizer)
-        return Model(
-            name or tekken_root.name,
-            tokenizer,
-            template,
-            stop_ids,
-            protocol.Settings(),
-            str(gguf_path),
-            "nemochonk",
         )
     reader = gguf.GGUFReader(first_shard(gguf_path))
     if tokenizer_json is not None:
