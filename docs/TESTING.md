@@ -256,6 +256,50 @@ CI runs on GitHub's hosted runners on every push ([ADR-0028](adr/0028-ci-without
 the engine and every kernel, runs the Python checks and level 1, and checks that each GPU test of the core skips
 without a card, and fails when `ENGINE_EXPECT_GPUS` is set. No runner has the cards, so levels 2-6 run by hand.
 
+## Comparing DFlash 2 draft limits on another machine
+
+The [seven-draft figures](measurements/MEASUREMENTS.md#2026-12-21-dflash-depth) describe one setup. Compare
+limits **on the same machine**, then compare the changes across machines. Keep results separate by model,
+quant, drafter, card layout and workload. A faster machine need not benefit from the same limit.
+
+Use a [Release build](DEVELOPING.md#build) and the model's own [DFlash 2 files](MODEL_FILES.md).
+In the [C API](../include/engine_api.h), set `model_path` to the first shard, `mtp_dir` to the DFlash directory
+and `draft_max` explicitly for both arms. Leave `draft_min_p` at its default. Use 1,024-token prompt chunks,
+resident KV, fixed expert placement, no adaptive swaps, no KV sharing and no checkpoints. Check `engine_info`
+after each open: drafting must be on and the card count, experts per layer and memory backing must agree.
+Run the drafter at each width. Its masked positions attend to one another, so cutting off the last two predictions
+from a pass at seven does not give the predictions at five.
+
+| Profile | Slots and context per slot | Requests in order, from [prompts.jsonl](../reference/prompts.jsonl) |
+| --- | --- | --- |
+| Short | One, 1,024 positions | `chat-hashmap`, `edit-py`, `gpqa-2`, `long-gen` |
+| Full | Two, 32,768 positions | The short list, then `doc-32k`, `code-cbug`, then two copies of `chat-hashmap` together |
+
+Warm each process with 32 greedy output tokens on `chat-hashmap`. Release the slot after each request and
+admit it afresh. Feed prompt pieces, then advance all unfinished slots together. Generate 128 tokens without
+stop strings or stop tokens. Use temperature 1, top-k 20, top-p 0.95 and seed 1 for `long-gen` and `code-cbug`;
+use greedy sampling for the rest. Compare every output ID with the first run of that prompt on this setup,
+including both copies in the pair. A mismatch or an incomplete run invalidates the comparison.
+
+For a first look, run limits 7, 3, 5, 1, 6, 2 and 4 in that order, one fresh process each, five passes through
+the profile per process. A limit and its process vary together here. Confirm a candidate separately with
+three rounds of 7, candidate, candidate, 7, one fresh process and one pass per arm.
+
+Time from the first token event to the last with a monotonic clock. Divide 127 by the seconds elapsed.
+For the pair use 254 over the time from earliest first to latest last, and give the slower slot's own rate too.
+Pool single requests by summing tokens and elapsed times separately. Take the difference in `engine_stats`
+from the end of the prompt plan to the end of decode:
+
+- Count `steps + rounds` windows. Divide elapsed time, `draft_ns` and `step_ns + round_ns` separately by that count.
+- Give both `layer_accepted + lookup_accepted` and tokens delivered after the first per window. An accepted
+  suffix can fall past the output limit. Report `lookup_runs` and the `layer_accepted_N` and `layer_drafts_N`
+  counts by position. The limit applies to DFlash; earlier text can supply longer drafts.
+
+Report each prompt's median and range per arm. If the speed ranges overlap, the comparison does not establish
+a win. Reject a drop in acceptance [even when faster](adr/0016-how-a-change-is-judged.md). Check delivery and
+the slower slot as well. Include the commit, driver, CPU and worker count, card types, memory and PCIe links,
+model and drafter revisions or file hashes, vocabulary map if present, expert count, profile and load order.
+
 ## The rule for every kernel change
 
 A change that adds or changes a kernel:
