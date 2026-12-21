@@ -195,9 +195,9 @@ class _Pending(Exception):
 class _CheckPieces:
     """Replay the judge from sealed operation results. Only the named, not-yet-run operation can use devices."""
 
-    def __init__(self, runner: check.Check, journal: Journal, name: str) -> None:
+    def __init__(self, runner: check.Check, passed: tuple[Path, ...], name: str) -> None:
         self.runner = runner
-        self.previous = iter(journal.passed)
+        self.previous = iter(passed)
         self.name = name
         self.replaying = True
         self.row: check.Rec = {"name": name, "next": None}
@@ -233,9 +233,9 @@ class _CheckPieces:
         return result
 
 
-def run_check(runner: check.Check, journal: Journal, name: str) -> None:
-    """Advance the ordinary check by one operation, saving the judge's state with its logs. Failures propagate."""
-    pieces = _CheckPieces(runner, journal, name)
+def run_check(runner: check.Check, passed: tuple[Path, ...], name: str) -> None:
+    """Replay verified suite directories in order, then run only name on runner. Save state and propagate failures."""
+    pieces = _CheckPieces(runner, passed, name)
     runner.pieces = pieces
     try:
         runner.sequence()
@@ -254,7 +254,7 @@ def run_check(runner: check.Check, journal: Journal, name: str) -> None:
                 host=runner.host,
                 base=[r.stored() for r in runner.base],
                 started=runner.started,
-                runs=[r.stored() for r in runner.runs[pieces.first_run :]],
+                runs=[dict(r.stored(), failures=r.failures) for r in runner.runs[pieces.first_run :]],
                 steps=[asdict(s) for s in runner.steps],
                 verdict=runner.verdict,
             )
@@ -281,9 +281,12 @@ def report_check(runner: check.Check, journal: Journal) -> None:
     for suite in suites:
         if (suite / "check.json").exists():
             row = parse(raw(suite / "check.json"))
-            runner.runs.extend(check.Run.from_stored(r) for r in row["runs"])
+            for saved in row["runs"]:
+                leg = check.Run.from_stored(saved)
+                leg.failures = saved["failures"]
+                runner.runs.append(leg)
             runner.started = row["started"]
             runner.steps = [check.Step(**s) for s in row["steps"]]
-            if not runner.verdict.startswith("fail:"):
+            if row["verdict"].startswith(("blocked:", "fail:")) or not runner.verdict.startswith("fail:"):
                 runner.verdict = row["verdict"]
     runner.summary()

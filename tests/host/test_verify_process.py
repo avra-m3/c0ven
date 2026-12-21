@@ -31,7 +31,7 @@ def read(path: Path) -> dict[str, Any]:
     return json.loads(path.read_bytes())
 
 
-def checkout(tree: Path, *, slow: bool = False) -> None:
+def checkout(tree: Path, *, slow: bool = False, baseline_delay: bool = False) -> None:
     for directory in ("engine", "frontend", "tools", "shared"):
         shutil.copytree(ROOT / directory, tree / directory, ignore=shutil.ignore_patterns("__pycache__"))
     for name in (
@@ -49,12 +49,14 @@ def checkout(tree: Path, *, slow: bool = False) -> None:
         path = tree / name
         path.parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(ROOT / name, path)
-    if slow:
-        # Only slow concurrent streams. Give the test server a one-second drain.
+    if slow or baseline_delay:
         engine = tree / "engine/api/mock.py"
         source = engine.read_text()
         assert source.count("time.sleep(t_ms / 1e3)") == 1
-        engine.write_text(source.replace("time.sleep(t_ms / 1e3)", "time.sleep(0.3 if decoded >= 3 else t_ms / 1e3)"))
+        delay = "0.3 if decoded >= 3 else t_ms / 1e3" if slow else "0.03 + t_ms / 1e3"
+        engine.write_text(source.replace("time.sleep(t_ms / 1e3)", f"time.sleep({delay})"))
+    if slow:
+        # Give the test server a one-second drain.
         frontend = tree / "frontend/__main__.py"
         source = frontend.read_text()
         assert source.count("default=30.0,") == 1
@@ -560,7 +562,11 @@ def test_check_workers(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     host = tmp_path / "host"
     host.write_text("10 256")
     monkeypatch.setenv("C0VEN_TEST_MOCK_HOST", str(host))
-    plan(job, "--check", "--skip", "long=large", "--skip", "long-two=large", "--skip", "one-card=capacity")
+    # A real timing verdict on identical mock delays can stop before the edges because of scheduling noise.
+    baseline = tmp_path / "baseline"
+    checkout(baseline, baseline_delay=True)
+    skips = ["--skip", "long=large", "--skip", "long-two=large", "--skip", "one-card=capacity"]
+    plan(job, "--a", str(baseline), "--runner", ".", "--check", *skips)
     pin = check.sha256(job / "prepared")
     args = ["--prepared", str(job / "prepared"), "--prepared-id", pin]
 
@@ -577,8 +583,6 @@ def test_check_workers(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert upcoming() == "quick"
     assert read(job / "reservation-2/end.json")["pages"] == 11
     invoke(*piece(job, pin, "quick"))
-    if upcoming() == "quick-2":
-        invoke(*piece(job, pin, "quick-2"))
     assert upcoming() == "edges"
     invoke(*piece(job, pin, "edges"))
     assert upcoming() == "same-tokens"
@@ -586,11 +590,13 @@ def test_check_workers(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert upcoming() == "done"
     assert (tmp_path / "calls").read_text().splitlines().count("ze_smoke_test") == 1
     rows = [e for e in events(job) if e["kind"] == "end"]
-    assert "".join(e["arm"] for e in rows) in ("ABBAB", "ABBAABBAB")
+    assert "".join(e["arm"] for e in rows) == "ABBAB"
     assert [e["payload"]["run"] for e in rows] == list(range(1, len(rows) + 1))
     summary = (job / "summary.md").read_text()
-    assert "Mock run" in summary and "pass, with edges not run" in summary
-    assert "long (large)" in summary and "same-tokens pass" in summary
+    assert "Mock run" in summary
+    assert "pass, with edges not run" in summary
+    assert "long (large)" in summary
+    assert "same-tokens pass" in summary
 
 
 def test_failed_check_stops(job: Path):

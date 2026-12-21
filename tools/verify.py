@@ -1583,9 +1583,7 @@ class Prepared:
         return row
 
 
-def prepare(
-    offline: Plan, directory: Path, floor_gib: float, *, digests: fixtures.Digests | None = None
-) -> Prepared:
+def prepare(offline: Plan, directory: Path, floor_gib: float, *, digests: fixtures.Digests | None = None) -> Prepared:
     """Preflight a freshly loaded plan from B without device access. Use a private output directory.
     Reuse trusted local planning digests when supplied. Return input identities, not admission.
     Invalid inputs raise check.Stop, ValueError or OSError.
@@ -1960,11 +1958,15 @@ def run_piece(
                     out = directory / "suite"
                     out.mkdir(mode=0o700)
                     runner = held.runner.for_attempt(
-                        out, plan.plan_id, journal.count + 1, None,
-                        seed=Path(plan.seed) if plan.seed else None, seed_files=dict(plan.seed_files),
+                        out,
+                        plan.plan_id,
+                        journal.count + 1,
+                        None,
+                        seed=Path(plan.seed) if plan.seed else None,
+                        seed_files=dict(plan.seed_files),
                         one_card_mask=verify_hardware.one_card_mask(held.eligibility.target),
                     )
-                    verify_pieces.run_check(runner, journal, name)
+                    verify_pieces.run_check(runner, journal.passed, name)
                     sample().check(plan)
                     status = "passed"
                 else:
