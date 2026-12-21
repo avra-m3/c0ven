@@ -3,7 +3,7 @@
 #define GDN_V 64
 #define GDN_U 3
 #include "nano_gdn.h"
-#include "nano/gdn_prompt.inc"
+#include "gdn_prompt.inc"
 #include "nano_hc.h"
 #include "step.h"
 

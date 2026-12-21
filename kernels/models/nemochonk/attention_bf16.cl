@@ -14,18 +14,18 @@ __kernel void nano_xe2_only(void) {}
 #define ATT_D 256
 #define ATT_CELLS 2048
 #define ATT_TWO_PASS
-#include "nano/attention_prompt.inc"
+#include "attention_prompt.inc"
 #undef ATT_TWO_PASS
 #define ATT_FP32_PV
-#include "nano/attention_prompt.inc"
+#include "attention_prompt.inc"
 #undef ATT_FP32_PV
-#include "nano/attention_decode.inc"
+#include "attention_decode.inc"
 // Decode keeps all queries of one KV head in local memory. Size it to the card's shard.
 #undef ATT_HEADS
 #define ATT_HEADS 8
 #define attn_split attn_split8
 #define attn_merge attn_merge8
-#include "nano/attention_decode.inc"
+#include "attention_decode.inc"
 
 __kernel void attn_causal(uint pos, __global uint *cells, __global uint *count, __global const StepPlan *step) {
   uint r = get_group_id(0);

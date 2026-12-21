@@ -3,12 +3,6 @@
 engine_add_kernel_module(smoke SOURCE kernels/smoke.cl)
 engine_add_kernel_module(xmx_tiles_test SOURCE kernels/xmx_tiles_test.cl)
 engine_add_kernel_module(common SOURCE kernels/common.cl)
-engine_add_kernel_module(ffn_bf16 SOURCE kernels/ffn_bf16.cl)
-engine_add_kernel_module(router_bf16 SOURCE kernels/router_bf16.cl)
-engine_add_kernel_module(index_bf16 SOURCE kernels/index_bf16.cl)
-engine_add_kernel_module(attention_bf16 SOURCE kernels/attention_bf16.cl OPTIONS -cl-intel-256-GRF-per-thread)
-engine_add_kernel_module(gdn_bf16 SOURCE kernels/gdn_bf16.cl OPTIONS -cl-intel-256-GRF-per-thread)
-engine_add_kernel_module(gdp_chunk SOURCE kernels/gdp_chunk.cl OPTIONS -cl-intel-256-GRF-per-thread)
 # The same for the decode steps of up to 8 rows (STEP_NARROW_ROWS, shared/step.h).
 engine_add_kernel_module(common_r8 SOURCE kernels/common.cl OPTIONS -DSTEP_ROWS=8)
 engine_add_kernel_module(gemm_f16 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
@@ -30,6 +24,7 @@ engine_add_kernel_module(gemm_bf16_t4n2s9 SOURCE kernels/gemm.cl SOURCE_HPG kern
 # Each architecture's own modules (ADR-0061).
 add_subdirectory(models/qwen4exp)
 add_subdirectory(models/qwen4)
+add_subdirectory(models/nemochonk)
 
 engine_add_kernel_module(mxfp4 SOURCE kernels/quant/mxfp4.cl)
 engine_add_kernel_module(moe_mxfp4 SOURCE kernels/quant/moe_mxfp4.cl)
