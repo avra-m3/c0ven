@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from tokenizers import Tokenizer, models
 
-from tools import check_ctest, verify_history, verify_report
+from tools import check, check_ctest, verify_history, verify_report
 
 pytestmark = pytest.mark.verify_process
 ROOT = Path(__file__).resolve().parents[2]
@@ -187,8 +187,12 @@ def during(command: list[str], attempt: Path, action: str, *, pressure: str = ""
                 time.sleep(0.01)
             else:
                 pytest.fail("no warm B server")
-            children = Path(f"/proc/{worker.pid}/task/{worker.pid}/children").read_text().split()
-            server = next(int(pid) for pid in children if b"\0frontend\0" in Path(f"/proc/{pid}/cmdline").read_bytes())
+            server = next(
+                pid
+                for pid in check.descendants(worker.pid)
+                if b"\0-m\0frontend\0" in Path(f"/proc/{pid}/cmdline").read_bytes()
+                and b"check_child.py" not in Path(f"/proc/{pid}/cmdline").read_bytes()
+            )
             if "run" in command:
                 environment = Path(f"/proc/{server}/environ").read_bytes().split(b"\0")
                 cache = Path(
@@ -306,6 +310,71 @@ def test_mock_round_budget_and_hardware_refusal(job: Path):
                 verify_report.build(copy)
             with pytest.raises(ValueError, match="changed"):
                 verify_history.read(copy)
+
+
+@pytest.mark.parametrize("piece_name", ["gpu", "block:1"])
+@pytest.mark.parametrize("sig", [signal.SIGKILL, signal.SIGTERM])
+def test_worker_pid_only(job: Path, piece_name: str, sig: signal.Signals):
+    plan(job)
+    pin = prepare(job)
+    calls = job.parent / "calls"
+    if piece_name != "gpu":
+        invoke(*piece(job, pin, "gpu"))
+    attempt = job / "block-1-attempt-1"
+    command = piece(job, pin, piece_name)
+    with subprocess.Popen(command, start_new_session=True, env=os.environ | {"DELAY": "30"}) as worker:
+        children: list[int] = []
+        try:
+            deadline = time.monotonic() + 40
+            while worker.poll() is None and time.monotonic() < deadline:
+                if piece_name == "gpu":
+                    if calls.exists() and "ze_smoke_test" in calls.read_text():
+                        break
+                elif (attempt / "events.jsonl").exists() and any(
+                    e["leg"] == 2 and e["kind"] == "warm-up" for e in events(attempt)
+                ):
+                    break
+                time.sleep(0.02)
+            else:
+                pytest.fail("worker did not reach requested interruption")
+            children = check.descendants(worker.pid)
+            assert len(children) >= 3
+            worker.send_signal(sig)
+            assert worker.wait(10) == -sig
+            deadline = time.monotonic() + 8
+            while any(map(check.alive, children)) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert not [p for p in children if check.alive(p)]
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+            for pid in children:
+                if check.alive(pid):
+                    os.kill(pid, signal.SIGKILL)
+    invoke(*piece(job, pin, piece_name, "--reconcile", "confirmed worker exit"))
+    if piece_name == "gpu":
+        invoke(*piece(job, pin, "block:1"))
+    invoke(*piece(job, pin, "edges"))
+    assert calls.read_text().splitlines().count("ze_smoke_test") == (2 if piece_name == "gpu" else 1)
+    assert not report(job)["coverage"]["uncovered"]
+
+
+def test_foreign_port(job: Path):
+    plan(job)
+    pin = prepare(job)
+    invoke(*piece(job, pin, "gpu"))
+    port = os.environ["C0VEN_TEST_MOCK_PORT"]
+    with socket.create_server(("127.0.0.1", int(port))) as foreign:
+        result = subprocess.run(piece(job, pin, "block:1"), timeout=16, capture_output=True, text=True, check=False)
+        assert result.returncode == 2
+        assert f"port {port}" in result.stderr
+        foreign.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            foreign.accept()
+    assert not list(job.glob("block-*"))
+    invoke(*piece(job, pin, "block:1"))
+    invoke(*piece(job, pin, "edges"))
+    assert not report(job)["coverage"]["uncovered"]
 
 
 def test_unsealed_result(job: Path):

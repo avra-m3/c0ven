@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import errno
 import hashlib
 import http.client
 import itertools
@@ -20,6 +21,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import statistics
 import subprocess
@@ -27,6 +29,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -35,7 +38,7 @@ from typing import Any, BinaryIO, cast
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools import check_cases, check_ctest, check_long, fixtures
+from tools import check_cases, check_child, check_ctest, check_long, fixtures
 from tools.verify_files import draft_cache
 from tools.verify_files import files as _files
 from tools.verify_files import files_digest as _files_digest
@@ -342,6 +345,44 @@ class _Response:
     request_id: str
 
 
+class PortBusy(OSError):
+    """An unrelated listener must not decide an arm's outcome."""
+
+    def __init__(self, port: int) -> None:
+        super().__init__(f"port {port} is in use by another server; free the port and retry")
+
+
+def require_free_port(port: int) -> None:
+    """Check the loopback address before starting a leg. Raise PortBusy on a conflict."""
+    try:
+        with socket.create_server(("127.0.0.1", port)):
+            pass
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            raise PortBusy(port) from exc
+        raise
+
+
+def _listener(supervisor: int, port: int) -> tuple[Path, int]:
+    # Older frontends cannot inherit a socket. Pin the listening inode before connecting
+    # and check it again on each connected socket before sending any HTTP.
+    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+        fields = line.split()
+        if fields[1] not in (f"0100007F:{port:04X}", f"00000000:{port:04X}") or fields[3] != "0A":
+            continue
+        inode = int(fields[9])
+        for pid in Path(f"/proc/{supervisor}/task/{supervisor}/children").read_text().split():
+            for fd in Path(f"/proc/{pid}/fd").iterdir():
+                try:
+                    info = fd.stat()
+                    if info.st_ino == inode and stat.S_ISSOCK(info.st_mode):
+                        return fd, inode
+                except FileNotFoundError:
+                    continue
+        raise PortBusy(port)
+    raise ConnectionRefusedError("server not listening yet")
+
+
 class Client:
     """Streams requests to one server and records each as a line of results.jsonl."""
 
@@ -354,6 +395,8 @@ class Client:
         save_metrics: Callable[[str, Rec, Rec], None] | None = None,
     ) -> None:
         self.port, self.run, self.write = port, run, write
+        self.supervisor: int | None = None
+        self.listener: tuple[Path, int] | None = None
         self.emit = emit
         self.save_metrics = save_metrics
         self.pending: list[_Response] = []
@@ -362,9 +405,24 @@ class Client:
         self.last_raw: Rec | None = None
         self.scenario_pieces: list[int] | None = None
 
+    def _connect(self, connection: http.client.HTTPConnection) -> None:
+        if self.supervisor is None:
+            return
+        if self.listener is None:
+            self.listener = _listener(self.supervisor, self.port)
+        connection.connect()
+        fd, inode = self.listener
+        try:
+            current = fd.stat().st_ino
+        except FileNotFoundError as exc:
+            raise PortBusy(self.port) from exc
+        if current != inode:
+            raise PortBusy(self.port)
+
     def get(self, path: str, timeout: float = 30) -> tuple[int, Any]:
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)
         try:
+            self._connect(c)
             c.request("GET", path)
             r = c.getresponse()
             data = r.read()
@@ -385,6 +443,8 @@ class Client:
                     self.last_raw = raw
                     return raw, _snapshot(raw)
             return {"status": status, "body": body}, vm.Snapshot("", {})
+        except PortBusy:
+            raise
         except (OSError, http.client.HTTPException) as exc:
             return {"error": str(exc)}, vm.Snapshot("", {})
 
@@ -401,6 +461,8 @@ class Client:
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=900)
         sent = time.monotonic_ns()
         try:
+            if self.listener is not None:
+                self._connect(c)
             c.request(
                 "POST",
                 CHAT_PATH,
@@ -439,6 +501,8 @@ class Client:
                             if first is not None:
                                 first.set()
                         finish = choice.get("finish_reason") or finish
+        except PortBusy:
+            raise
         except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError) as e:
             err = f"{type(e).__name__}: {e}"
         finally:
@@ -559,37 +623,23 @@ class Client:
         return group
 
     def together(self, scenario: str, mode: str, reqs: Sequence[tuple[str, Body]]) -> list[Rec]:
-        out: list[Rec] = [{} for _ in reqs]
-
-        def go(i: int) -> None:
-            out[i] = self.send(scenario, mode, *reqs[i])
-
-        threads = [threading.Thread(target=go, args=(i,)) for i in range(len(reqs))]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        return out
+        with ThreadPoolExecutor(max_workers=len(reqs)) as pool:
+            calls = [pool.submit(self.send, scenario, mode, *req) for req in reqs]
+            return [call.result() for call in calls]
 
     def after_first(
         self, scenario: str, mode: str, writers: Sequence[tuple[str, Body]], late: tuple[str, Body]
     ) -> list[Rec]:
         """The writers at once, and `late` once each writer has its first token."""
         events = [threading.Event() for _ in writers]
-        out: list[Rec] = [{} for _ in writers]
-
-        def go(i: int) -> None:
-            out[i] = self.send(scenario, mode, *writers[i], events[i])
-
-        threads = [threading.Thread(target=go, args=(i,)) for i in range(len(writers))]
-        for t in threads:
-            t.start()
-        for e in events:
-            e.wait()
-        last = self.send(scenario, mode, *late)
-        for t in threads:
-            t.join()
-        return [*out, last]
+        with ThreadPoolExecutor(max_workers=len(writers)) as pool:
+            calls = [
+                pool.submit(self.send, scenario, mode, *req, event) for req, event in zip(writers, events, strict=True)
+            ]
+            for event in events:
+                event.wait()
+            last = self.send(scenario, mode, *late)
+            return [*(call.result() for call in calls), last]
 
 
 def draft_acceptance(work: vm.Work) -> Rec | None:
@@ -1355,6 +1405,7 @@ class Check:
 
     def served(self, arm: str, config: str, scenarios: Sequence[str], *, block: int | None = None, leg: int = 1) -> Run:
         """Run a fresh server. A standalone leg gets its own block; round supplies both indices for ABBA."""
+        require_free_port(self.args.port)
         run = Run(len(self.runs) + 1, arm, config, tuple(scenarios), start=utc())
         self.runs.append(run)
         block_id = next(self._blocks) if block is None else block
@@ -1426,7 +1477,7 @@ class Check:
         with _private_output(log, append=False) as f:
             # The server stays in this process group, so a guard that kills the check kills the server too.
             try:
-                proc = subprocess.Popen(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, cwd=tree)
+                proc = check_child.launch(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, cwd=tree)
             except OSError as exc:
                 emit("failure", "server", {"error": str(exc)})
                 raise
@@ -1465,6 +1516,8 @@ class Check:
                 try:
                     status, metrics = client.get("/metrics")
                     cards = metrics["engine"]["cards"] if status == 200 else None
+                except PortBusy:
+                    raise
                 except (OSError, http.client.HTTPException, KeyError, TypeError) as exc:
                     raise Blocked(f"cannot verify server card count: {exc}") from exc
                 expected = "0" if self.mock_backend else env["ENGINE_EXPECT_GPUS"]
@@ -1491,6 +1544,7 @@ class Check:
                     active = s
                     run_scenario(s, client, self.messages, self.ref_dir, limit=self.quick_limit)
             elif proc.poll() is not None and not run.failures:
+                require_free_port(self.args.port)
                 run.failures.append(f"server exited with {proc.returncode} while loading")
         except Exception as exc:
             emit("failure", active, {"error": str(exc)})
@@ -1706,7 +1760,8 @@ class Check:
                     str(prompt),
                     str(dump),
                 ]
-                rc = subprocess.run(
+                run = check_child.run if check_child.worker_lock.get() is not None else subprocess.run
+                rc = run(
                     cmd, check=False, cwd=self.tree(arm) / "build", env=env, stdout=f, stderr=subprocess.STDOUT
                 ).returncode
             if rc == 77:
@@ -1797,7 +1852,7 @@ class Check:
                 self.steps.append(self.step5(ran))
             not_run = any("not run" in s.verdict for s in self.steps)
             self.verdict = "pass, with edges not run" if not_run else "pass"
-        except Blocked as e:
+        except (Blocked, PortBusy) as e:
             self.verdict = f"blocked: {e}"
         except Stop as e:
             self.verdict = f"fail: {e}"
@@ -1847,8 +1902,11 @@ def client_ready(client: Client, proc: subprocess.Popen[bytes]) -> bool | None:
     """True once /health answers 200; None when the server has exited; False while it loads."""
     if proc.poll() is not None or client.run.failures:
         return None
+    client.supervisor = proc.pid
     try:
         return client.get("/health", 5)[0] == 200
+    except PortBusy:
+        raise
     except OSError:
         return False
 

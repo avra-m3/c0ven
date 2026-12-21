@@ -36,6 +36,7 @@ _SOURCES = {
     "engine.memory_plan": "engine/memory_plan.py",
     "tools.verify": "tools/verify.py",
     "tools.check": "tools/check.py",
+    "tools.check_child": "tools/check_child.py",
     "tools.check_cases": "tools/check_cases.py",
     "tools.check_ctest": "tools/check_ctest.py",
     "tools.check_long": "tools/check_long.py",
@@ -107,6 +108,7 @@ if not __package__:
 from engine.gguf_files import shard_paths
 from tools import (
     check,
+    check_child,
     verify_budget,
     verify_final,
     verify_hardware,
@@ -1289,18 +1291,21 @@ def _standalone_guard(
 
     # Inheriting the lock prevents a fast resume from racing the observer's final timestamp.
     observer = "mock-piece" if tracker.simulated else "piece"
-    with Popen(
-        [sys.executable, "-I", "-S", _ROOT / "tools/verify_files.py", directory, *([observer] if piece else [])],
-        stdin=PIPE,
-        pass_fds=(lock_fd,),
-        start_new_session=True,
+    with (
+        check_child.worker_lock.set(lock_fd),
+        Popen(
+            [sys.executable, "-I", "-S", _ROOT / "tools/verify_files.py", directory, *([observer] if piece else [])],
+            stdin=PIPE,
+            pass_fds=(lock_fd,),
+            start_new_session=True,
+        ),
     ):
         try:
             tracker.guard()
             yield tracker, sample, directory
         except BaseException as exc:
             if piece and not (directory / "piece.json").exists(follow_symlinks=False):
-                status = "interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "failed"
+                status = "interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit, check.PortBusy)) else "failed"
                 verify_pieces.record(directory, "", status, f"{type(exc).__name__}: {exc}")
             raise
         finally:

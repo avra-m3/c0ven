@@ -325,7 +325,7 @@ def _ctest(monkeypatch: pytest.MonkeyPatch, outcome: Callable[[str], bool]) -> N
             result.write_text(f"<testsuite>{cases}</testsuite>")
         return subprocess.CompletedProcess(command, 1 if failure else 0, b"")
 
-    monkeypatch.setattr(check_ctest.subprocess, "run", run)
+    monkeypatch.setattr(check_ctest.check_child, "run", run)
     encoder = MagicMock(return_value={"summary": "encoder rows match", "verdict": "pass"})
     monkeypatch.setattr(check_ctest, "encoder", encoder)
     monkeypatch.setattr(check.Check, "ctest", CTEST)

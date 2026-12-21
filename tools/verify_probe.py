@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from engine import host
 from engine.gguf_files import shard_paths
 from engine.memory_plan import MemoryPlan, PlanError, PlanOptions
-from tools import check, fixtures
+from tools import check, check_child, fixtures
 from tools.verify_files import digest, encode, parse, require
 from tools.verify_hardware import Arm, Card, Eligibility, Inventory, Resources, resolve
 
@@ -44,12 +44,14 @@ class _Checkout:
         if "probe" in request:
             # The worker calls zesInit separately. Do not ask zeInit for legacy Sysman handles.
             env.pop("ZES_ENABLE_SYSMAN", None)
-        result = subprocess.run(
+        run = subprocess.run if check_child.worker_lock.get() is None else check_child.run
+        result = run(
             [self.tree / ".venv/bin/python", "-I", "-B", _WORKER],
             input=encode(request),
             cwd=self.tree,
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             timeout=120,
             check=False,
         )

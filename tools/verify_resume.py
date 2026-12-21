@@ -771,6 +771,7 @@ def run_block(
         (1 if config == "one-card" else runner.devices) == len(plan.block_profile(block).devices),
         "different device count",
     )
+    check.require_free_port(runner.args.port)
     attempt = begin(root, plan, block, boundary(), history, built=frozenset(("A", "B")))
     end = attempt.start
 

@@ -535,6 +535,10 @@ new reservation even if `piece.json`, `end.json` or a block receipt already says
 block restarts at A. The old logs and outcomes stay available for diagnosis. The recovery seal records
 the interruption and charges the earlier work without counting it as a pass.
 
+On Linux, a separate process stops the server or test command and its children if the worker
+dies. The next worker waits for cleanup. If another server owns the port, free it and retry the
+same piece. A port conflict does not count as a failure of either build.
+
 If `end.json` is missing, recovery uses the stop time and swap counter from a separate observer and
 the saved samples. It charges through reacquisition for any missing reading. A broken seal, changed
 evidence or a breached swap limit stops recovery. Time already used counts against the cap.
