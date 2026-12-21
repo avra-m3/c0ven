@@ -1,8 +1,10 @@
 """Format only the public projection of saved checks as a replaceable Markdown section."""
 
+import math
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from statistics import mean
 from typing import Any
 
 from tools import verify_judge
@@ -129,17 +131,27 @@ def _target(data: dict[str, Any] | None) -> str:
     )
 
 
+def status_line(report: dict[str, Any]) -> str:
+    """Name the verification outcome and mark gaps in coverage."""
+    result = report["verification"]
+    status = "Failed" if result["failed"] else "Needs a decision" if result["exit_code"] else "Complete"
+    if result["coverage"] != "complete":
+        return "Partial" if status == "Complete" else f"{status} (Partial)"
+    return status
+
+
 def verification(report: dict[str, Any], head: str | None = None) -> str:
     """Render the verification section from report.json. A supplied full PR head must match the tested revision."""
     plan, result = report["plan"], report["verification"]
     stale = head is not None and plan["head"] != head
     claim = plan.get("claim")
+    margin = float(result["margin"])
     objective = (
         f"{claim} gain ≥ {float(result['min_gain']):g}%"
         if claim in ("prompt", "decode", "near-full")
         else "No speed claim"
     )
-    status = "Failed" if result["failed"] else "Partial" if result["coverage"] != "complete" else "Complete"
+    status = status_line(report)
     if plan.get("suite") == "screen":
         status += " developer screen"
     if stale:
@@ -148,12 +160,14 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
         status += " (Mock run. No hardware results.)"
     finding = {
         "hard stop": "the long prompt exceeded its time limit",
-        "regression": "the change made a measured result worse",
-        "likely regression": "a repeated loss needs investigation",
+        "regression": "both rounds show a group loss",
+        "unfinished": "the requested repeat is missing",
         "inconclusive": "the measurements could not rule out a slowdown",
         "not compared": "the serving code matched, so timings are for reference",
-        "no regression shown": "the checks showed no regression",
+        "no regression shown": f"no loss of {margin:g}% or more shown",
     }.get(result["regression"], "there is no speed verdict")
+    if claim and result["benefit"] != "improved":
+        finding += "; speed claim not confirmed"
     summary: list[str] = []
     for field_name, allowed in (
         ("coverage", ("partial", "complete")),
@@ -162,7 +176,7 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
             "regression",
             (
                 "regression",
-                "likely regression",
+                "unfinished",
                 "inconclusive",
                 "not compared",
                 "hard stop",
@@ -178,15 +192,17 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
     visible: list[str] = []
     details: list[str] = []
     reasons: list[str] = []
+    changes: list[str] = []
     rounds = 0
     for decision in result["decisions"]:
         rounds += int(decision["rounds"])
         cases = ", ".join(map(_name, decision["cases"]))
         reason = decision["reason"]
         if reason not in (
-            verify_judge.SAME,
+            *verify_judge.UNCHANGED,
             verify_judge.DRAFT,
             "Different build settings",
+            "Different serving binaries",
             "Different dependencies",
             "Different request handling",
             "Different scheduling or memory use",
@@ -194,7 +210,16 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
         ):
             reason = verify_judge.UNKNOWN
         reasons.append(f"{cases}: {reason}; {int(decision['rounds'])} ABBA round(s).")
+        for metric, label in (("decode_tps", "decode"), ("ttft", "first-token time")):
+            if metric in decision.get("overall", {}):
+                loss, upper = decision["overall"][metric]
+                change = -float(loss) if metric == "decode_tps" else float(loss)
+                changes.append(f"| {cases} | {label} | {change:+.2f}% | {max(0.0, float(upper)):.2f}% |")
+            if f"Review {metric}: worse on every request" in decision["notes"]:
+                reasons.append(f"{cases}: review {label}, worse on every request.")
         for note in decision["notes"]:
+            if note.startswith("Review "):
+                continue
             if "different lengths" in note:
                 flags.append(f"{cases}: output lengths differ. Total times reflect different work.")
             elif "finish reasons" in note:
@@ -224,18 +249,17 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
             ]
             sample = Measure(key, left, right, change, key not in (*_RATES, "accepted", "decode"))
             line = _row(label, sample)
-            disputed = row.status in ("repeat", "regression", "likely regression", "inconclusive")
-            if disputed:
-                unit = " points" if key in _RATES else "%"
-                flags.append(f"{label} {_LABEL[key]}: {row.status}; possible loss {row.possible_loss:.2f}{unit}.")
-            if disputed or (row.scenario, row.metric) in (
-                ("short", "decode_tps"),
-                ("long", "ttft"),
-                ("long", "decode_tps"),
-                ("long-two", "last"),
-            ):
+            if key in ("decode", "first_token"):
+                sign = -1 if key == "decode" else 1
+                loss = 100 * sign * math.expm1(sign * mean(row.losses))
+                if reason not in verify_judge.UNCHANGED and loss >= margin:
+                    reasons.append(f"Review {label} {_LABEL[key]}: paired loss {loss:.2f}%.")
+                lo, hi = row.ranges[0]
+                if hi > 0 and (hi - lo) >= 0.10 * (hi if key == "decode" else lo):
+                    reasons.append(f"{label} {_LABEL[key]}: baseline variation can hide a 10% loss.")
+            if key == "decode" or (row.scenario, row.metric) in (("long", "ttft"), ("long-two", "last")):
                 visible.append(line)
-            details.append(f"{line} {_span(key, left)} → {_span(key, right)} | {int(row.samples)} |")
+            details.append(f"{line} {_span(key, left)} → {_span(key, right)} | {2 * len(row.losses)} |")
     for row in result["observations"]:
         side = "candidate" if row["arm"] == "B" else "base"
         values = ", ".join(
@@ -311,18 +335,24 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
             "",
             "### Performance",
             "",
-            "Higher decode and acceptance are better. Lower times are better. Changes compare medians.",
+            f"Group margin: {margin:g}%. This check catches large slowdowns across requests. "
+            "It can miss one around 5% and often misses smaller ones.",
+            "Higher decode speed and lower first-token time are better. Possible loss is an estimate.",
             "",
         ]
     )
-    lines.extend([*_TABLE, *visible] if visible else ["No primary or disputed paired result."])
+    if changes:
+        lines.extend(
+            ["| Group | Measure | Change | Loss still possible |", "| --- | --- | ---: | ---: |", *changes, ""]
+        )
+    if visible:
+        lines.extend(["Individual medians for context:", "", *_TABLE, *visible])
     lines.extend(
         [
             "",
             "<details><summary>All observations and tests</summary>",
             "",
-            "Possible loss adds the observed baseline range to the mean cost change. It is not a confidence bound.",
-            "A counts include matching stored runs. Two fresh A observations give limited evidence.",
+            "Upper estimates use pooled same-arm differences and a half-margin floor, not confidence limits.",
             "",
         ]
     )

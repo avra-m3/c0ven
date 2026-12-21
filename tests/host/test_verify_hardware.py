@@ -413,6 +413,8 @@ def test_rounding_plan_requires_paired_kl_and_claim_is_policy_bound(tmp_path: Pa
                 str(root),
                 "--claim",
                 "decode",
+                "--margin",
+                "6",
                 "--rounding",
             ]
         )
@@ -422,5 +424,6 @@ def test_rounding_plan_requires_paired_kl_and_claim_is_policy_bound(tmp_path: Pa
         result = quick.admit(HOST, arm, arm)
     row = parse(quick.make_policy(result, transport="peer", build="release"))
     assert row["claim"] == "decode"
+    assert row["margin"] == 6
     assert row["objective"] == "claim decode"
     assert "paired-kl" in row["gates"]

@@ -275,6 +275,35 @@ def check_round(root: Path, attempt: Path) -> None:
             assert f"| {arm} | {case} | {count} | {median:.3f} |" in summary
 
 
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_unconfirmed_claim_finishes_edges_and_needs_decision(job: Path, adaptive: bool):
+    claim = ["--claim", "decode", "--min-gain", "99"]
+    if adaptive:
+        plan(
+            job,
+            "--check",
+            *claim,
+            *[f"--skip={case}=scope" for case in ("same-tokens", "long", "long-two", "one-card")],
+        )
+        pin = check.sha256(job / "prepared")
+        for name in ("gpu", "quick"):
+            invoke(*piece(job, pin, name))
+        invoke(*piece(job, pin, "edges"), expected=4)
+        assert (
+            invoke(*CLI, "next", str(job), "--prepared", str(job / "prepared"), "--prepared-id", pin).strip() == "done"
+        )
+    else:
+        plan(job, *claim)
+        invoke(*CLI, "run", "--plan", str(job), *GUARD, expected=4)
+    result = read(job / "report.json")["verification"]
+    assert result["exit_code"] == 4
+    assert "edges" in result["tests"]
+    line = next(line for line in (job / "pr.md").read_text().splitlines() if line.startswith("**"))
+    assert "Needs a decision" in line
+    assert "speed claim not confirmed" in line
+    assert "Complete" not in line
+
+
 def test_mock_round_budget_and_hardware_refusal(job: Path):
     plan(job)
     pin = prepare(job)

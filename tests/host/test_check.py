@@ -56,10 +56,10 @@ def test_long_first_token_allows_one_percent(monkeypatch: pytest.MonkeyPatch, tm
 @pytest.mark.parametrize(
     ("claim", "operations", "cached"),
     [
-        ("decode", "quick-2 kl edges long long-two", False),
-        ("decode", "quick-2 kl edges long long-two", True),
-        ("prompt", "prompt prompt-2 kl kl-prompt-512 edges long-two", True),
-        ("near-full", "near-full near-full-2 kl edges long", True),
+        ("decode", "kl edges long long-two", False),
+        ("decode", "kl edges long long-two", True),
+        ("prompt", "prompt kl kl-prompt-512 edges long-two", True),
+        ("near-full", "near-full kl edges long", True),
     ],
 )
 def test_piece_verdict_matches_uninterrupted_check(
@@ -105,7 +105,7 @@ def test_piece_verdict_matches_uninterrupted_check(
             worker = parse_check(monkeypatch, tmp_path / op, *args)
             if cached:
                 worker.store = store
-            if op == "quick-2":
+            if op == "kl":
                 host["swap_used_gib"] += 3
             if op == "one-card":
                 store.write_text("another check")
@@ -123,13 +123,36 @@ def test_piece_verdict_matches_uninterrupted_check(
         assert worker.verdict == whole.verdict == "pass, with edges not run"
 
 
+@pytest.mark.parametrize("claim", [False, True])
+def test_decision_runs_edges_before_exit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claim: bool):
+    runner = parse_check(monkeypatch, tmp_path, *(["--claim", "decode"] if claim else []))
+    legs = [run(arm, dict.fromkeys(check.QUICK, 10)) for arm in "ABBA"]
+    if not claim:
+        for row in legs[0].requests:
+            row["decode_tps"] *= 1.3
+        for row in legs[-1].requests:
+            row["decode_tps"] /= 1.3
+    with (
+        patch.object(runner, "preflight"),
+        patch.object(runner, "step2", return_value=check.Step("GPU", "mock", "pass")),
+        patch.object(runner, "_first_quick", return_value=legs),
+        patch.object(runner, "step5", return_value=check.Step("edges", "mock", "pass")) as edges,
+        patch.object(runner, "summary"),
+        patch("tools.check.head", return_value="revision"),
+        patch("tools.verify_report.write_check"),
+    ):
+        assert runner.main() == 4
+    edges.assert_called_once()
+    assert runner.verdict == "needs a decision"
+
+
 def test_apart_needs_every_run_of_one_arm_to_beat_every_run_of_the_other():
     assert apart([10.0, 10.2, 10.1, 10.3], [9.8, 9.9, 9.7, 9.9]) == 1
     assert apart([9.8, 9.9], [10.0, 10.1]) == -1
     assert apart([10.0, 10.2, 10.1, 10.3], [9.8, 10.1, 9.7, 9.9]) == 0
 
 
-@pytest.mark.parametrize(("times", "count"), [([12.46, 10, 10, 10], 8), ([12.46, 11, 11, 11], 8), ([20.1], 2)])
+@pytest.mark.parametrize(("times", "count"), [([12.46, 10], 4), ([11, 11, 11, 11], 8), ([20.1], 2)])
 def test_quick_round_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, times: list[float], count: int):
     runner = parse_check(monkeypatch, tmp_path)
     legs: list[str] = []
@@ -137,13 +160,14 @@ def test_quick_round_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, time
 
     def served(arm: str, *_: object, **kwargs: object) -> Run:
         legs.append(arm)
-        return run(arm, {"short": 6, "four": 10 if arm == "A" else next(delays), "mixed": 13})
+        duration = 10 if arm == "A" else next(delays)
+        return run(arm, {"short": 6, "four": duration, "mixed": duration if count == 8 else 13})
 
     with patch.object(runner, "fingerprint", return_value={}), patch.object(runner, "served", side_effect=served):
         if times[-1] == 10:
             assert runner.step3()[0].verdict == "pass"
         elif count == 8:
-            with pytest.raises(check.Stop, match=r"regression.*review four"):
+            with pytest.raises(check.Stop, match=r"quick: regression"):
                 runner.step3()
         else:
             with pytest.raises(check.CandidateStop, match=r"four: 20\.1 s"):

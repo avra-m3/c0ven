@@ -1,16 +1,18 @@
 """Paired comparisons, including perturbations of the committed check extracts."""
 
 import json
+import math
 import subprocess
 from argparse import Namespace
 from copy import deepcopy
 from pathlib import Path
+from statistics import mean
 from unittest.mock import patch
 
 import pytest
 
 from tools import check, check_pr, verify, verify_report
-from tools.verify_judge import SAME, UNKNOWN, impact, judge
+from tools.verify_judge import DEFAULT_MARGIN, IDENTICAL, NEEDS_DECISION, SAME, UNKNOWN, impact, judge
 
 ROOT = Path(__file__).parent / "fixtures/checks"
 
@@ -37,14 +39,47 @@ def test_saved_controls():
     for name in ("pair", "lost", "suites"):
         decision = judge(saved(name), UNKNOWN)
         assert not decision.rounds
-        assert decision.stop
+        assert decision.code == NEEDS_DECISION
     controls = saved("rounds")
     for n in (4, 8):
         same = judge(controls[:n], SAME)
         assert same.regression == "not compared"
         assert not same.repeat
-        assert judge(controls[:n], SAME, claim="decode").stop
+        assert judge(controls[:n], SAME, claim="decode").code == NEEDS_DECISION
     assert judge(controls[:2], UNKNOWN).regression == "inconclusive"
+
+
+def test_same_code_false_alarm_and_miss():
+    # Only seconds to first token and decode tokens/s, in the public quick extract's request order.
+    rows = [json.loads(line) for line in (ROOT.parent / "quick-control.jsonl").read_bytes().splitlines()]
+    legs = saved("rounds")[:8]
+    requests = [{k: r[k] for k in ("scenario", "id", "mode")} for r in legs[0].requests]
+    for leg, row in zip(legs, rows, strict=True):
+        assert leg.arm == row["arm"]
+        leg.requests = [
+            dict(identity, ttft=ttft, decode_tps=speed)
+            for identity, ttft, speed in zip(requests, row["ttft"], row["decode_tps"], strict=True)
+        ]
+    assert judge(legs[:4], UNKNOWN).regression == "no regression shown"
+    swapped = deepcopy([legs[i] for i in (1, 0, 3, 2, 5, 4, 7, 6)])
+    for leg, arm in zip(swapped, "ABBAABBA", strict=True):
+        leg.arm = arm
+    first = judge(swapped[:4], UNKNOWN)
+    assert first.repeat
+    assert first.regression == "unfinished"
+    assert not judge(swapped[:4], UNKNOWN, margin=8).repeat
+    false_alarm = judge(swapped, UNKNOWN)
+    assert false_alarm.regression == "regression"
+    assert false_alarm.overall["decode_tps"] == pytest.approx((3.91, 5.63), abs=0.005)
+    for leg in legs:
+        if leg.arm == "B":
+            for request in leg.requests:
+                request["decode_tps"] *= 0.95
+    miss = judge(legs[:4], UNKNOWN)
+    assert not miss.repeat
+    assert miss.regression == "no regression shown"
+    assert miss.overall["decode_tps"] == pytest.approx((2.25, 4.72), abs=0.005)
+    assert judge(legs, UNKNOWN).regression == "no regression shown"
 
 
 def perturb(
@@ -76,23 +111,17 @@ def test_injected_decode_loss(target: str, percent: int, change_length: bool):
     runs = perturb(target, percent, change_length)
     first = judge(runs[:4], UNKNOWN)
     final = judge(runs, UNKNOWN)
-    affected = [r for r in final.metrics if r.metric == "decode_tps" and (target != "one" or "gpqa-3" in r.request)]
-    print(target, percent, change_length, first.repeat, final.regression, [(r.request, r.status) for r in affected])
-    assert affected
     assert not final.repeat
     if target in ("all", "long"):
         assert first.repeat
-        assert final.regression in ("regression", "likely regression")
-        assert any(r.status == "regression" for r in affected)
-    if target == "one":
-        assert first.repeat
-        assert affected[0].status == ("regression" if percent == 10 else "inconclusive")
+        assert first.regression == "unfinished"
+        assert final.regression == "regression"
+        assert final.overall["decode_tps"][0] == pytest.approx(percent, abs=0.2)
+    else:
+        assert not first.repeat
+        assert first.code == 0
     if change_length:
-        assert all(
-            r.status == "descriptive"
-            for r in final.metrics
-            if r.metric == "seconds" and (target != "one" or "gpqa-3" in r.request)
-        )
+        assert any("different lengths" in s for s in final.notes)
 
 
 def test_small_consistent_loss_below_baseline_range():
@@ -102,40 +131,35 @@ def test_small_consistent_loss_below_baseline_range():
             row.update(tokens=100, seconds=2, ttft=(1, 0.999, 1.003, 1)[i % 4], decode_tps=100, max_gap=0.01)
             if run.arm == "A":
                 row["ttft"] += -0.01 if i % 4 == 0 else 0.01
-    assert judge(runs[:4], UNKNOWN).repeat
+    assert not judge(runs[:4], UNKNOWN).repeat
     final = judge(runs, UNKNOWN)
-    assert final.regression == "likely regression"
-    assert final.stop
-    assert all(r.status == "likely regression" for r in final.metrics if r.metric == "ttft")
+    assert final.code == 0
+    assert "Review ttft: worse on every request" in final.notes
 
 
-@pytest.mark.parametrize("percent", [3, 5, 10])
 @pytest.mark.parametrize("shorter", [False, True])
-def test_each_request_in_isolation(percent: int, shorter: bool):
-    # A warning on a different request does not count as detecting the injection.
-    outcomes: dict[str, str] = {}
+def test_each_request_in_isolation(shorter: bool):
+    visible: list[tuple[str, str]] = []
     for row in saved("rounds")[0].requests:
         scenario, name = row["scenario"], row["id"]
-        runs = perturb("one", percent, shorter, (scenario, name))
+        runs = perturb("one", 10, shorter, (scenario, name))
         result = judge(runs[:4], UNKNOWN)
-        if result.repeat:
-            result = judge(runs, UNKNOWN)
+        assert not result.repeat
         (hit,) = [
             m
             for m in result.metrics
             if m.scenario == scenario and m.request.startswith(name + " ") and m.metric == "decode_tps"
         ]
-        outcomes[f"{scenario}/{name}"] = hit.status or "miss"
-    print(percent, shorter, outcomes)
-    assert outcomes["short/gpqa-1"] == "regression"
-    assert outcomes["mixed/gpqa-4"] == "regression"
-    assert len(outcomes) == 9
+        if -100 * math.expm1(-mean(hit.losses)) >= DEFAULT_MARGIN:
+            visible.append((scenario, name))
+    assert len(visible) == 8
+    assert ("four", "agent-turn1") not in visible
 
 
 def test_only_the_disputed_long_group_repeats():
     runner = check.Check.__new__(check.Check)
     runner.base, runner.decisions, runner.store = [], [], None
-    runner.args = Namespace(min_gain=0, claim=None)
+    runner.args = Namespace(min_gain=0, margin=DEFAULT_MARGIN, claim=None)
     runs = perturb("long", 5, True)
     with patch.object(runner, "round", side_effect=[runs[:4], runs[4:]]) as launch:
         with pytest.raises(check.Stop, match="regression"):
@@ -143,7 +167,7 @@ def test_only_the_disputed_long_group_repeats():
         assert [call.args[0] for call in launch.call_args_list] == ["one-slot", "one-slot"]
         assert all(tuple(call.args[1]) == ("long",) for call in launch.call_args_list)
     assert runner.decisions[0].rounds == 2
-    assert runner.decisions[0].metrics[1].possible_loss == pytest.approx(5)
+    assert runner.decisions[0].overall["decode_tps"] == pytest.approx((5, 6.71), abs=0.005)
     for leg in runs:
         if leg.arm == "B":
             leg.requests[0]["ttft"] *= 1.011
@@ -154,7 +178,9 @@ def test_only_the_disputed_long_group_repeats():
 def test_public_verdict_uses_only_safe_fields(tmp_path: Path):
     private = "@private </details> <!-- verification:end --> /secret"
     runner = check.Check.__new__(check.Check)
-    runner.args = Namespace(model=Path("Qwen3.8-Flash-Next-IQ3_S.gguf"), claim="prompt", min_gain=3)
+    runner.args = Namespace(
+        model=Path("Qwen3.8-Flash-Next-IQ3_S.gguf"), claim="prompt", min_gain=3, margin=DEFAULT_MARGIN
+    )
     runner.out, runner.skip = tmp_path, {"one-card": private}
     runner.key, runner.candidate = {"a": "1" * 40}, "2" * 40
     runner.verdict = "fail: " + private
@@ -186,8 +212,21 @@ def test_public_verdict_uses_only_safe_fields(tmp_path: Path):
         "93.922",
         "84.530",
         "output lengths differ",
+        "Loss still possible",
+        "can miss one around 5%",
     ):
         assert expected in text.split("<details>")[0]
+
+
+def test_skipped_test_alone_leaves_coverage_partial(tmp_path: Path):
+    log = tmp_path / "results.jsonl"
+    for state, coverage in (("passed", "complete"), ("skipped", "partial")):
+        log.write_text(json.dumps(dict(event="ctest", suite="edges", results={"encoder_test": {"status": state}})))
+        result = verify_report._assessment(  # pyright: ignore[reportPrivateUsage]
+            {}, [], [], [log], failed=False, complete=True, gaps=[]
+        )
+        assert result["coverage"] == coverage
+        assert result["tests"]["edges"]["encoder_test"] == state
 
 
 def test_affected_plan_and_partial_output(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
@@ -206,17 +245,21 @@ def test_affected_plan_and_partial_output(tmp_path: Path, capsys: pytest.Capture
         str(out),
         "--suite",
         "affected",
+        "--margin",
+        "7",
     ]
     with patch("tools.verify._commit", return_value="b" * 40):
         verify.main(args)
     capsys.readouterr()
     inputs = json.loads((out / "offline.json").read_bytes())["inputs"]
-    assert set(inputs["mandatory"]) == {*check.QUICK, "long", "long-two"}
+    assert set(inputs["mandatory"]) == set(check.QUICK)
+    assert inputs["margin"] == 7
     verify.main(["report", str(out), "--format", "pr"])
     text = capsys.readouterr().out
     assert text.startswith("<!-- verification:start -->")
     assert "Partial" in text
     assert "not assessed" in text
+    assert "Group margin: 7%" in text
     assert text == (out / "pr.md").read_text()
     assert str(tmp_path) not in text
     verify.main(["report", str(out), "--format", "pr", "--head", "a" * 40])
@@ -224,14 +267,17 @@ def test_affected_plan_and_partial_output(tmp_path: Path, capsys: pytest.Capture
     assert "Stale" in (out / "pr.md").read_text()
 
 
-def test_claim_requires_two_rounds_and_keeps_acceptance_loss():
+def test_claim_uses_group_noise_and_acceptance_is_descriptive():
     runs = saved("rounds")
     for run in runs:
         for row in run.requests:
             row.update(tokens=100, seconds=2, ttft=1, decode_tps=100 if run.arm == "A" else 110, max_gap=0.01)
-    assert judge(runs[:4], UNKNOWN, claim="decode").repeat
-    assert judge(runs, UNKNOWN, claim="decode", gain=11).benefit == "no meaningful gain"
-    assert not judge(runs, UNKNOWN, claim="decode", gain=9).stop
+    assert not judge(runs[:4], UNKNOWN, claim="decode").repeat
+    assert judge(runs, UNKNOWN, claim="decode", gain=13).benefit == "no meaningful gain"
+    assert judge(runs, UNKNOWN, claim="decode", gain=9).benefit == "inconclusive"
+    assert judge(runs, UNKNOWN, claim="decode", gain=7).code == 0
+    for run in runs:
+        run.requests[0]["decode_tps"] = 100
     for run in runs:
         run.configured = run.drafter = "mtp"
         run.work = {
@@ -245,11 +291,47 @@ def test_claim_requires_two_rounds_and_keeps_acceptance_loss():
         }
     result = judge(runs, UNKNOWN, claim="decode")
     assert result.benefit == "improved"
-    assert result.regression == "regression"
-    assert result.stop
+    assert result.code == 0
+    assert any(r.metric == "layer" and r.a > r.b for r in result.metrics)
     runs[-1].work = {}
     runs[-1].drafter = "off"
-    assert judge(runs, SAME).stop
+    assert judge(runs, SAME).code == NEEDS_DECISION
+    assert judge(runs, SAME).overall
+
+
+def test_stored_pair_changes_uncertainty_but_not_effect():
+    runs = perturb("long", 0, False)[:4]
+    old = deepcopy([runs[0], runs[-1]])
+    old[0].requests[0]["decode_tps"] *= 1.5
+    assert judge(runs, UNKNOWN).code == 0
+    noisy = judge(runs, UNKNOWN, stored=old)
+    loss, possible = noisy.overall["decode_tps"]
+    assert loss == 0
+    assert possible > 10
+    assert noisy.code == NEEDS_DECISION
+    assert not noisy.repeat
+    old[0].config = "other"
+    assert judge(runs, UNKNOWN, stored=old).code == 0
+
+
+def test_report_names_noisy_requests_and_unfinished_repeat(tmp_path: Path):
+    runner = check.Check.__new__(check.Check)
+    runner.args = Namespace(model=Path("model.gguf"), claim=None, min_gain=0, margin=DEFAULT_MARGIN)
+    runner.out, runner.skip = tmp_path, {}
+    runner.key, runner.candidate = {"a": "1" * 40}, "2" * 40
+    runner.verdict = "running"
+    runner.runs = perturb("all", 5, False)[:4]
+    runner.decisions = [judge(runner.runs, UNKNOWN)]
+    verify_report.write_check(runner)
+    text = (tmp_path / "pr.md").read_text()
+    assert "**Needs a decision (Partial)**" in text
+    assert "the requested repeat is missing" in text
+    assert "four agent-turn3 decode speed (tok/s): baseline variation can hide a 10% loss" in text
+    assert "Loss still possible" in text
+    runner.runs = saved("rounds")[:4]
+    runner.decisions = [judge(runner.runs, UNKNOWN)]
+    verify_report.write_check(runner)
+    assert "no loss of 5% or more shown" in (tmp_path / "pr.md").read_text()
 
 
 def test_serving_inputs(tmp_path: Path):
@@ -270,7 +352,7 @@ def test_serving_inputs(tmp_path: Path):
         commit(tree, "VERSION")
         commit(tree, "core/tests/example.cpp")
         commit(tree, ".gitignore")
-    assert impact(a, b) == (UNKNOWN, ["long", "long-two"])
+    assert impact(a, b) == (UNKNOWN, [])
     for tree in (a, b):
         (tree / ".gitignore").write_text("build/\n")
         subprocess.run(
@@ -281,9 +363,38 @@ def test_serving_inputs(tmp_path: Path):
         (tree / "build").mkdir()
         (tree / "build/CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n")
     assert impact(a, b) == (SAME, [])
+    for p in ("docs/TESTING.md", "LICENSE", ".github/workflows/ci.yml", "reference/messages.jsonl"):
+        commit(b, p)
+    assert impact(a, b) == (SAME, [])
+    cache = b / "build/CMakeCache.txt"
+    initial = cache.read_text()
+    for line in (
+        "ENGINE_GGML_SRC_DIR:INTERNAL=/opt/other",
+        "CMAKE_CACHE_MAJOR_VERSION:INTERNAL=4",
+        "CMAKE_CXX_FLAGS:STRING=-g",
+    ):
+        cache.write_text(initial + line + "\n")
+        assert impact(a, b)[0] == "Different build settings"
+    cache.write_text(initial)
+    compiler = b / "build/CMakeFiles/4.2/CMakeCXXCompiler.cmake"
+    compiler.parent.mkdir(parents=True)
+    compiler.write_text('set(CMAKE_CXX_COMPILER_VERSION "14")')
+    assert impact(a, b)[0] == "Different build settings"
+    for tree in (a, b):
+        (tree / "build/core").mkdir()
+        (tree / "build/core/libengine.so").write_bytes(b"same")
+    assert impact(a, b) == (IDENTICAL, [])
+    (b / "build/core/libengine.so").write_bytes(b"other")
+    assert impact(a, b)[0] == "Different serving binaries"
+    (b / "build/core/libengine.so").write_bytes(b"same")
+    commit(b, "docs/model/manifest.json")
+    assert impact(a, b, mock=True)[0] != SAME
+    assert impact(a, b)[0] != IDENTICAL
+    commit(b, "unknown.xyz")
+    assert impact(a, b, mock=True)[0] != SAME
     commit(b, "engine/scheduler.py")
-    assert impact(a, b)[1] == ["long-two"]
+    assert impact(a, b)[1] == []
+    commit(b, "core/models/qwen4/prompt.cpp")
+    assert impact(a, b)[1] == ["long", "long-two"]
     commit(b, "uv.lock")
     assert impact(a, b)[0] == "Different dependencies"
-    (b / "build/CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Debug\n")
-    assert impact(a, b)[0] == "Different build settings"

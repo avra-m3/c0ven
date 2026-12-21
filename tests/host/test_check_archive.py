@@ -31,7 +31,7 @@ class Replay(check.Check):
     """Supply recorded legs instead of launching servers. Exhaustion means there is no next leg."""
 
     def __init__(self, name: str):
-        self.args = Namespace(claim=None, min_gain=0)
+        self.args = Namespace(claim=None, min_gain=0, margin=check.verify_judge.DEFAULT_MARGIN)
         self.decisions = []
         self.store = None
         self._blocks = itertools.count(1)
@@ -79,9 +79,9 @@ def test_saved_first_pair(tmp_path: Path):
 
 def test_saved_quick_rounds(tmp_path: Path):
     replay = Replay("rounds")
-    # Force the changed-code path to exercise confirmation, independently of the recorded control.
-    with pytest.raises(check.Stop, match="review"):
-        replay.step3()
+    assert replay.step3()[0].verdict == "pass"
+    assert len(replay.runs) == 4
+    replay.round("deployed", check.QUICK)
     runs = replay.runs
     assert "".join(r.arm for r in runs) == "ABBAABBA"
     data, text = archive("rounds", tmp_path / "report")

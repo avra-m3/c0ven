@@ -36,7 +36,7 @@ REVISION = "a" * 40
 CTEST, GPU_TESTS = check.Check.ctest, check.Check.step2
 
 
-def test_unknown_worker_stop_does_not_charge_the_next_job(tmp_path: Path):
+def test_missing_stop_charges_all_swap_until_recovery(tmp_path: Path):
     start = dict(
         host=verify.verify_probe.host_identity(),
         piece={},
@@ -46,8 +46,10 @@ def test_unknown_worker_stop_does_not_charge_the_next_job(tmp_path: Path):
     )
     (tmp_path / "start.json").write_bytes(encode(start))
     tracker = verify.HostGuard(1, 2000, 0, 900, verify_resume.Boundary(True, 0, 0))
-    with pytest.raises(ValueError, match="missing stop counter"):
-        verify._recover_reservation(tmp_path, tracker)  # pyright: ignore[reportPrivateUsage]
+    recover = verify._recover_reservation  # pyright: ignore[reportPrivateUsage]
+    assert recover(tmp_path, replace(tracker, swap_limit=810)).pages == 810
+    with pytest.raises(ValueError, match="start a new check"):
+        recover(tmp_path, replace(tracker, swap_limit=809))
     (tmp_path / "detected.json").write_bytes(encode(dict(boot_ns=1, pswpout=123)))
     assert verify._recover_reservation(tmp_path, tracker).pages == 33  # pyright: ignore[reportPrivateUsage]
 
@@ -936,12 +938,19 @@ def test_exhausted_swap_blocks_new_gpu_tests(tmp_path: Path, monkeypatch: pytest
 
 
 def _cli(root: Path, offline_id: str, plan: verify.Plan, launches: list[dict[str, Any]], *args: str, **options: Any):
-    """Exit code of one command. A finished command returns 0."""
+    """The one-token reply has no decode speed. A finished comparison needs a decision."""
     try:
         _execute(root, offline_id, plan, history=None, standalone=True, launches=launches, cli=list(args), **options)
     except SystemExit as stop:
         return stop.code
     return 0
+
+
+def _finished(root: Path, cli: Callable[..., Any], *args: str) -> verify_resume.Progress:
+    with pytest.raises(SystemExit) as stopped:
+        cli(*args)
+    assert stopped.value.code == 4
+    return verify_resume.progress(root, verify_history.comparison(root), publish=False)
 
 
 def test_slow_first_pair_at_cap_defers_instead_of_failing(
@@ -959,7 +968,7 @@ def test_slow_first_pair_at_cap_defers_instead_of_failing(
     assert _cli(root, offline_id, plan, launches, "run", "--plan", str(root), response_delay=delay) == 3
     assert len(launches) == 2
     assert parse(raw(root / "block-1-attempt-1/outcome.json"))["kind"] == "guard"
-    assert _cli(root, offline_id, plan, launches, "resume", str(root), "--cap", "300") == 0
+    assert _cli(root, offline_id, plan, launches, "resume", str(root), "--cap", "300") == 4
     assert len(launches) == 6
 
 
@@ -996,7 +1005,7 @@ def test_block_overrun_is_deferred_and_restarts_with_a_larger_cap(
     assert report["plan"]["cap"] == 85
     assert report["coverage"]["blocks"][1]["status"] == "deferred"
     assert report["coverage"]["uncovered"] == ["long", "final tests"]
-    assert cli("resume", str(root), "--cap", "300") == 0
+    assert cli("resume", str(root), "--cap", "300") == 4
     assert [str(row["tree"]) for row in launches[count:]] == [plan.inputs[arm] for arm in "abba"]
     assert raw(partial / "events.jsonl") == events
     assert not (partial / "receipt.json").exists()
@@ -1053,7 +1062,7 @@ def test_admission_over_cap_is_deferred(
     assert _cli(root, offline_id, plan, launches, *resume) == 3
     assert gpu.call_count == calls
     gpu.side_effect = None
-    assert _cli(root, offline_id, plan, launches, *resume, "--cap", "1000") == 0
+    assert _cli(root, offline_id, plan, launches, *resume, "--cap", "1000") == 4
     assert verify_report.build(root)[0]["coverage"]["uncovered"] == []
 
 
@@ -1063,10 +1072,10 @@ def test_finished_run_over_cap_stays_finished(tmp_path: Path, monkeypatch: pytes
     probe.return_value = replace(eligible, plan_id=plan.plan_id)
     monkeypatch.chdir(plan.inputs["b"])
     launches: list[dict[str, Any]] = []
-    assert _cli(root, offline_id, plan, launches, "run", "--plan", str(root)) == 0
+    assert _cli(root, offline_id, plan, launches, "run", "--plan", str(root)) == 4
     gpu.side_effect = lambda: check.time.sleep(20)
     for _ in range(2):
-        assert _cli(root, offline_id, plan, launches, "resume", str(root)) == 0
+        assert _cli(root, offline_id, plan, launches, "resume", str(root)) == 4
     assert gpu.call_count == 2
     assert verify_report.build(root)[0]["coverage"]["uncovered"] == []
     assert not list(root.glob("budget-*"))
@@ -1085,7 +1094,7 @@ def test_relative_run_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     launches: list[dict[str, Any]] = []
     with pytest.raises(KeyboardInterrupt):
         _cli(root, offline_id, plan, launches, "run", "--plan", f"./verify-run/{name}", fail_leg=2)
-    assert _cli(root, offline_id, plan, launches, "resume", "./verify-run") == 0
+    assert _cli(root, offline_id, plan, launches, "resume", "./verify-run") == 4
     for row in launches:
         # The server resolves its cache in its own checkout.
         cache = Path(row["tree"]) / row["env"]["ENGINE_CACHE_DIR"]
@@ -1121,7 +1130,7 @@ def test_failed_gpu_tests_have_a_report(tmp_path: Path, monkeypatch: pytest.Monk
     assert raw(root / "summary.md").decode() == summary
     status.write_bytes(saved)
     gpu.side_effect = None
-    assert _cli(root, offline_id, plan, launches, "resume", str(root)) == 0
+    assert _cli(root, offline_id, plan, launches, "resume", str(root)) == 4
     assert "GPU tests: passed." in raw(root / "summary.md").decode()
 
 
@@ -1217,7 +1226,9 @@ def _piece_worker(root: Path, pin: str, name: str, mode: str, pages: int):
         _execute(root, "", None, history=None, standalone=True, launches=launches, response_delay=response, cli=args)
 
 
-def _piece_run(root: Path, pin: str, name: str, mode: str = "", *, expected: int = 0):
+def _piece_run(root: Path, pin: str, name: str, mode: str = "", *, expected: int | None = None):
+    if expected is None:
+        expected = 4 if name == "edges" else 0
     pages = 1000 * (1 + len(list(root.glob("reservation-*"))))
     if mode.startswith("kill") or mode == "recover":
         pages = int(
@@ -1645,7 +1656,7 @@ def test_reconcile_sigkill_mid_block(tmp_path: Path, monkeypatch: pytest.MonkeyP
             assert (outcome["kind"], outcome["reason"]) == ("interrupted", reason)
             gpu.assert_not_called()
             options = ("--cap", "500", "--swap-limit", "10")
-            assert _cli(root, offline_id, plan, launches, "resume", str(root), *options) == 0
+            assert _cli(root, offline_id, plan, launches, "resume", str(root), *options) == 4
             assert [str(row["tree"]) for row in launches] == [plan.inputs[arm] for arm in "abba"]
             return
         state = resume(reason)
@@ -1711,7 +1722,7 @@ def test_runtime_deferral_and_larger_resume_cap(
     assert lower.value.code == 2
     assert "the time cap is already 100 seconds; use resume without --cap" in capsys.readouterr().err
     gpu.assert_called_once()
-    state = cli("resume", str(root), "--cap", "150")
+    state = _finished(root, cli, "resume", str(root), "--cap", "150")
     assert len(state.completed) == 2
     assert state.last.elapsed > 110
     assert len(launches) == 8
@@ -1722,7 +1733,7 @@ def test_runtime_deferral_and_larger_resume_cap(
     assert final["coverage"]["blocks"][1]["status"] == "complete"
     assert final["plan"]["cap"] == 150
     assert final["plan"]["original_cap"] == 100
-    assert cli("resume", str(root)).completed == state.completed
+    assert _finished(root, cli, "resume", str(root)).completed == state.completed
     for cap, message in (("150", "already 150 seconds"), ("300", "a block has started since the deferral")):
         with pytest.raises(SystemExit) as refused:
             cli("resume", str(root), "--cap", cap)
@@ -1792,7 +1803,7 @@ def test_raise_after_costly_resume(
             assert gpu.call_count == 2
     before = verify_report.build(root)[0]["plan"]["cap"]
     gpu.side_effect = lambda: check.time.sleep(40)
-    state = cli(*resume, "--cap", "250")
+    state = _finished(root, cli, *resume, "--cap", "250")
     assert before == {"plain": 100, "small": 105, "failure": 200, "sigkill": 200}[first]
     assert len(state.completed) == 2
     assert 190 < state.last.elapsed < 250
@@ -1838,7 +1849,7 @@ def test_kill_before_start_record_is_recoverable(
         assert not (root / record).exists()
     monkeypatch.setattr(verify, "_swap_pages", lambda: 112)
     gpu.side_effect = None
-    state = cli("resume", str(root), "--reconcile", "confirmed kill")
+    state = _finished(root, cli, "resume", str(root), "--reconcile", "confirmed kill")
     assert len(state.completed) == 2
     assert state.last.elapsed > spent + 40
     report = verify_report.build(root)[0]
@@ -2011,6 +2022,7 @@ def test_standalone_run_resolves_paths_and_reports(tmp_path: Path, monkeypatch: 
         patch.object(verify, "execute_plan", side_effect=fake_execute),
         patch.object(verify_report, "write", return_value={"ok": True}),
     ):
+        (root / "report.json").write_bytes(encode({"verification": {"exit_code": 0}}))
         verify.main(["resume", str(root), "--run-id", "third"])
     assert calls[-1] == (root, "third")
 
@@ -2072,7 +2084,7 @@ def test_final_test_failure_stays_in_report(
     first = {path.name: path.read_bytes() for path in (root / "final-1").iterdir()}
     assert {"outcome.json", "ctest-edges.xml", "results.jsonl"} <= first.keys()
     good = True
-    cli("resume", str(root))
+    _finished(root, cli, "resume", str(root))
     report, summary = verify_report.build(root)
     assert report["coverage"]["uncovered"] == []
     assert [row["status"] for row in report["coverage"]["final_tests"]["attempts"]] == ["failed", "passed"]
@@ -2139,7 +2151,7 @@ def test_final_tests_respect_cap(
     with pytest.raises(SystemExit) as again:
         cli("resume", str(root))
     assert again.value.code == 3
-    cli("resume", str(root), "--cap", "200")
+    _finished(root, cli, "resume", str(root), "--cap", "200")
     assert len(launches) == 4
     report, summary = verify_report.build(root)
     assert report["coverage"]["uncovered"] == []

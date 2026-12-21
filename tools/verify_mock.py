@@ -75,7 +75,8 @@ class MockCheck(check.Check):
         return {"mem_avail_gib": self._available_gib(), "swap_used_gib": 0, "cpu_busy": 0}
 
     def preflight(self, digests: fixtures.Digests | None = None) -> None:
-        self.impact, _ = verify_judge.impact(self.a, self.b, mock=True)
+        self.impact, paired = verify_judge.impact(self.a, self.b, mock=True)
+        self.paired = tuple(paired)
         self.encoder_cases = ["img8"]
         self.input_digests = digests or fixtures.Digests()
 

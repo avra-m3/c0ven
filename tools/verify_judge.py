@@ -2,26 +2,39 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import mean, median
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from tools.check import Run
 
 SAME = "Matching serving sources, build settings, dependencies and options"
+IDENTICAL = "Byte-identical serving libraries and kernels with matching runtime inputs"
+UNCHANGED = (SAME, IDENTICAL)
 UNKNOWN = "Serving inputs could not be compared"
 DRAFT = "Missing or different drafter"
-_LONG = {"long", "long-two"}
 _UNAVAILABLE = (OSError, ValueError, subprocess.CalledProcessError)
 _RATES = {"decode_tps", "accepted_per_window"}
 _ACCEPTANCE = {"layer", "lookup"}
-PRIMARY = {"prompt": ("long", "ttft"), "decode": ("short", "decode_tps"), "near-full": ("long-two", "last")}
+PRIMARY = {"prompt": ("long", "ttft"), "decode": ("short", "decode_tps"), "near-full": ("long-two", "ttft")}
 LONG_SLOWER = 0.01
+DEFAULT_MARGIN = 5.0  # percent
+NEEDS_DECISION = 4
+
+
+def exit_code(regression: str, benefit: str) -> int:
+    """Return 1 for a stop, 4 for unresolved timing or benefit, otherwise 0."""
+    if regression in ("regression", "hard stop"):
+        return 1
+    if regression in ("inconclusive", "unfinished") or benefit not in ("improved", "not claimed"):
+        return NEEDS_DECISION
+    return 0
 
 
 def _sources(tree: Path) -> dict[str, str]:
@@ -38,51 +51,89 @@ def _sources(tree: Path) -> dict[str, str]:
         if not entry:
             continue
         obj, name = entry.split("\t", 1)
-        if name in {"VERSION", "README.md", "AGENTS.md", "CLAUDE.md"} or name.startswith(("tests/", "core/tests/")):
+        if name in {"VERSION", "README.md", "AGENTS.md", "CLAUDE.md", "LICENSE"} or name.startswith(
+            ("tests/", "core/tests/", ".github/", "reference/")
+        ):
             continue
         if name.startswith("docs/") and not name.startswith("docs/model/"):
             continue
-        if name.startswith(("tools/check", "tools/verify")) and name.endswith(".py"):
+        if name in {"tools/check.py", "tools/verify.py"} or (
+            name.startswith(("tools/check_", "tools/verify_")) and name.endswith(".py")
+        ):
             continue
         files[name] = obj
     return files
 
 
 def _settings(tree: Path) -> set[str]:
-    lines = (tree / "build/CMakeCache.txt").read_text().splitlines()
+    build = tree / "build"
+    lines = (build / "CMakeCache.txt").read_text().splitlines()
     flags = {
-        line.replace(str(tree), "<root>") for line in lines if line and line[0] not in "#/" and ":INTERNAL=" not in line
+        line.replace(str(tree), "<root>")
+        for line in lines
+        if line and line[0] not in "#/" and not line.startswith(("CMAKE_PROJECT_VERSION", "c0ven_VERSION"))
     }
+    for path in build.glob("CMakeFiles/*/CMake*Compiler.cmake"):
+        flags.add(str(path.relative_to(build)) + path.read_text().replace(str(tree), "<root>"))
     if not any(line.startswith("CMAKE_BUILD_TYPE:") for line in flags):
         raise ValueError("missing build configuration")
     return flags
 
 
+def _binaries(tree: Path) -> dict[Path, bytes]:
+    build = tree / "build"
+    libraries = list((build / "core").glob("libengine*.so"))
+    kernels = [p for p in (build / "kernels").rglob("*") if p.suffix in {".bin", ".spv", ".options"}]
+    result: dict[Path, bytes] = {}
+    for path in libraries + kernels:
+        with path.open("rb") as stream:
+            result[path.relative_to(build)] = hashlib.file_digest(stream, "sha256").digest()
+    return result
+
+
 def impact(a: Path, b: Path, *, mock: bool = False) -> tuple[str, list[str]]:
     """Return a public reason and additional paired boundaries for two clean trees using common options.
-    Unknown changes need both boundaries. Mock servers have no native build.
+    Unknown inputs count as changed. Only prompt work adds long pairs. Mock servers have no native build.
     """
+    paired: list[str] = []
     try:
         left, right = _sources(a), _sources(b)
         changed = {p for p in left.keys() | right.keys() if left.get(p) != right.get(p)}
-        if not mock and _settings(a) != _settings(b):
-            return "Different build settings", sorted(_LONG)
+        if any(
+            p.startswith(("frontend/", "engine/", "core/", "kernels/"))
+            and any(word in p for word in ("prompt", "prefill", "chunk", "prefix", "kernels/gemm"))
+            for p in changed
+        ):
+            paired = ["long", "long-two"]
+        if changed.intersection({"uv.lock", "pyproject.toml"}):
+            return "Different dependencies", paired
+        if not mock:
+            old, new = _binaries(a), _binaries(b)
+            if old != new:
+                return "Different serving binaries", paired
+            if Path("core/libengine.so") in old and all(
+                p == "CMakeLists.txt"
+                or (
+                    p.startswith(("core/", "kernels/", "include/", "cmake/"))
+                    and p.endswith((".cpp", ".c", ".h", ".hpp", ".cl", ".inc", ".cmake", "/CMakeLists.txt"))
+                )
+                for p in changed
+            ):
+                return IDENTICAL, []
+            if _settings(a) != _settings(b):
+                return "Different build settings", paired
         if not changed:
             return SAME, []
-        if changed.intersection({"uv.lock", "pyproject.toml"}):
-            return "Different dependencies", sorted(_LONG)
         if all(p.startswith("frontend/") for p in changed):
-            return "Different request handling", []
-        if all(p.startswith(("engine/scheduler", "engine/seqstate/", "engine/memory_plan")) for p in changed):
-            return "Different scheduling or memory use", ["long-two"]
-        return "Different serving or build inputs", sorted(_LONG)
+            return "Different request handling", paired
+        return "Different serving or build inputs", paired
     except _UNAVAILABLE:
-        return UNKNOWN, sorted(_LONG)
+        return UNKNOWN, paired
 
 
 @dataclass
 class Comparison:
-    """Native medians and ranges, per-round effects and baseline spread in log costs or percentage points."""
+    """Descriptive medians, ranges and paired log changes or acceptance point losses."""
 
     scenario: str
     request: str
@@ -91,17 +142,6 @@ class Comparison:
     b: float
     ranges: list[tuple[float, float]]
     losses: list[float]
-    spread: float
-    samples: int
-    status: str = ""
-
-    @property
-    def possible_loss(self) -> float:
-        """Observed loss plus baseline spread, in percent or acceptance points. Not a confidence bound."""
-        value = max(0.0, mean(self.losses) + self.spread)
-        if self.metric in _ACCEPTANCE:
-            return value
-        return -100 * math.expm1(-value) if self.metric in _RATES else 100 * math.expm1(value)
 
 
 @dataclass
@@ -116,14 +156,12 @@ class Decision:
     repeat: bool = False
     notes: list[str] = field(default_factory=list[str])
     metrics: list[Comparison] = field(default_factory=list[Comparison])
+    overall: dict[str, tuple[float, float]] = field(default_factory=dict)  # signed loss and possible loss, %
 
     @property
-    def stop(self) -> bool:
-        """A disputed first round may continue. An unresolved final decision cannot certify a change."""
-        return not self.repeat and (
-            self.regression not in ("no regression shown", "not compared")
-            or self.benefit not in ("improved", "not claimed")
-        )
+    def code(self) -> int:
+        """Exit status if no more evidence arrives for this group."""
+        return exit_code(self.regression, self.benefit)
 
 
 def _cost(key: str, value: float) -> float:
@@ -132,22 +170,12 @@ def _cost(key: str, value: float) -> float:
     return -math.log(value) if key in _RATES else math.log(value)
 
 
-def _compare(scenario: str, request: str, key: str, values: list[float], stored: list[float]) -> Comparison:
+def _compare(scenario: str, request: str, key: str, values: list[float]) -> Comparison:
     a = [v for i, v in enumerate(values) if i % 4 in (0, 3)]
     b = [v for i, v in enumerate(values) if i % 4 in (1, 2)]
-    baseline = [_cost(key, v) for v in a + stored]
-    spread = max(baseline) - min(baseline)
-    first = baseline[:2] + baseline[len(a) :]
     costs = [_cost(key, v) for v in values]
     losses = [(b1 - a1 + (b2 - a2)) / 2 for a1, b1, b2, a2 in zip(*[iter(costs)] * 4, strict=True)]
-    row = Comparison(
-        scenario, request, key, median(a), median(b), [(min(x), max(x)) for x in (a, b)], losses, spread, len(baseline)
-    )
-    if min(losses) > spread and min(_cost(key, x) for x in b) > max(baseline[: len(a)]):
-        row.status = "regression" if len(losses) == 2 else "repeat"
-    elif min(losses) > 0 and (max(losses) > spread or losses[0] > max(first) - min(first)):
-        row.status = "inconclusive" if len(losses) == 2 else "repeat"
-    return row
+    return Comparison(scenario, request, key, median(a), median(b), [(min(x), max(x)) for x in (a, b)], losses)
 
 
 def _valid(key: str, x: object) -> bool:
@@ -160,11 +188,20 @@ def _valid(key: str, x: object) -> bool:
 
 
 def judge(
-    runs: Sequence[Run], reason: str, *, claim: str | None = None, gain: float = 0, stored: Sequence[Run] = ()
+    runs: Sequence[Run],
+    reason: str,
+    *,
+    claim: str | None = None,
+    gain: float = 0,
+    margin: float = DEFAULT_MARGIN,
+    stored: Sequence[Run] = (),
 ) -> Decision:
-    """Compare one or two fresh ABBA rounds with the same setup. `gain` is the requested improvement in percent.
-    Supply only matching earlier main runs for noise. An incomplete or mismatched sample cannot earn a verdict.
+    """Compare one or two fresh ABBA rounds for the serving impact `reason`. `claim` selects a group measure.
+    `gain` and `margin` are the planned minimum gain and material loss in percent. `stored` supplies matching
+    earlier main runs for noise. Incomplete or mismatched rounds cannot earn a verdict.
     """
+    if not 0 < margin < 100:
+        raise ValueError("margin must be between 0 and 100 percent")
     cases = runs[0].scenarios if runs else ()
     result = Decision(cases, reason, len(runs) // 4, benefit="inconclusive" if claim else "not claimed")
     if (
@@ -179,7 +216,6 @@ def judge(
     if len(draft) != 1 or not draft <= {"off", "dflash", "mtp"} or any(r.drafter != r.configured for r in runs):
         result.reason = DRAFT
         result.notes.append(result.reason)
-    unchanged = result.reason == SAME
     history = [
         r
         for r in stored
@@ -191,59 +227,36 @@ def judge(
         and not any(r.start and r.start == x.start and r.n == x.n for x in runs)
         and not r.failures
     ]
-    missing = bool(result.notes)
-    for scenario in cases:
-
-        def index(run: Run, name: str = scenario) -> dict[tuple[str, str], dict[str, Any]]:
-            return {(r.get("id", ""), r.get("mode", "")): r for r in run.requests if r["scenario"] == name}
-
-        legs = [index(r) for r in runs]
-        if not legs[0] or any(
-            x.keys() != legs[0].keys() or len(x) != sum(r["scenario"] == scenario for r in run.requests)
-            for x, run in zip(legs, runs, strict=True)
+    legs = [
+        {(x["scenario"], x.get("id"), x.get("mode"), x.get("prompt_tokens")): x for x in r.requests}
+        for r in [*runs, *history]
+    ]
+    ids = legs[0].keys()
+    if {i[0] for i in ids} != set(cases) or any(
+        leg.keys() != ids or len(leg) != len(r.requests) for leg, r in zip(legs, runs, strict=False)
+    ):
+        result.regression = "inconclusive"
+        result.notes.append("Unmatched requests or inputs")
+        return result
+    for identity in ids:
+        scenario, name, mode, _ = identity
+        requests = [leg[identity] for leg in legs[: len(runs)]]
+        for key, note in (
+            ("tokens", "different lengths"),
+            ("finish", "different finish reasons"),
+            ("sha", "output text varied"),
         ):
-            result.notes.append(f"{scenario}: unmatched requests")
-            missing = True
-            continue
-        rows: list[Comparison] = []
-        equal_work = True
-        for identity in sorted(legs[0]):
-            requests = [x[identity] for x in legs]
-            label = " ".join(identity).strip()
-            if len({r.get("prompt_tokens") for r in requests}) > 1:
-                missing = True
-                result.notes.append(f"{scenario}: different inputs")
-                continue
-            tokens = [r.get("tokens") for r in requests]
-            same = len(set(tokens)) == 1 and _valid("tokens", tokens[0])
-            if not same:
-                equal_work = False
-                result.notes.append(f"{scenario}: different lengths; compare first token and decode separately")
-            if len({r.get("finish") for r in requests}) > 1:
-                result.notes.append(f"{scenario}: different finish reasons")
-            if len({r.get("sha") for r in requests}) > 1:
-                result.notes.append(f"{scenario}: output text varied")
-            for key in ("ttft", "decode_tps", "seconds", "max_gap", "tokens", "prompt_tokens"):
-                values = [r.get(key) for r in requests]
-                if not all(_valid(key, v) for v in values):
-                    if key in ("decode_tps", "ttft", "seconds"):
-                        missing = True
-                        result.notes.append(f"{scenario}: missing {key}")
-                    continue
-                old = [index(r).get(identity, {}) for r in history]
-                past = [
-                    r[key]
-                    for r in old
-                    if r.get("prompt_tokens") == requests[0].get("prompt_tokens")
-                    and _valid(key, r.get(key))
-                    and (key != "seconds" or r.get("tokens") == tokens[0])
-                ]
-                row = _compare(scenario, label, key, cast(list[float], values), past)
-                if key in ("tokens", "prompt_tokens") or (not same and key in ("seconds", "max_gap")):
-                    row.status = "descriptive"
-                rows.append(row)
-        if scenario == "long-two" and equal_work:
-            rows.append(_compare(scenario, "", "last", [r.seconds(scenario) for r in runs], []))
+            if len({r.get(key) for r in requests}) > 1:
+                result.notes.append(f"{scenario}: {note}")
+        for key in ("ttft", "decode_tps", "seconds", "max_gap", "tokens", "prompt_tokens"):
+            values = [r.get(key) for r in requests]
+            if all(_valid(key, v) for v in values):
+                result.metrics.append(
+                    _compare(scenario, f"{name or ''} {mode or ''}".strip(), key, cast(list[float], values))
+                )
+    for scenario in cases:
+        if scenario == "long-two" and all(_valid("seconds", x.get("seconds")) for r in runs for x in r.requests):
+            result.metrics.append(_compare(scenario, "", "last", [r.seconds(scenario) for r in runs]))
         if draft != {"off"}:
             work = [r.work.get(scenario, {}) for r in runs]
             for key in ("layer", "lookup", "accepted_per_window", "wall_ms_per_window"):
@@ -256,52 +269,63 @@ def judge(
                         continue
                     samples = [s.get("rate") if s else None for s in samples]
                 if all(_valid(key, v) for v in samples):
-                    prior = [r.work.get(scenario, {}).get(key) for r in history]
-                    if key in _ACCEPTANCE:
-                        prior = [s.get("rate") for s in prior if s]
-                    past = [float(s) for s in prior if s is not None and _valid(key, s)]
-                    row = _compare(scenario, "", key, cast(list[float], samples), past)
-                    if key in _ACCEPTANCE and min(row.losses) > 0 and not row.status:
-                        row.status = "repeat" if result.rounds == 1 else "inconclusive"
-                    rows.append(row)
+                    result.metrics.append(_compare(scenario, "", key, cast(list[float], samples)))
                 else:
                     result.notes.append(f"{scenario}: unavailable {key}")
-                    missing = True
-        for key in ("ttft", "decode_tps", "seconds", "max_gap"):
-            costs = [r for r in rows if r.metric == key and r.status != "descriptive"]
-            if len(costs) == len(legs[0]) and all(min(r.losses) > 0 for r in costs):
-                for row in costs:
-                    if row.status != "regression":
-                        row.status = "repeat" if result.rounds == 1 else "likely regression"
-        result.metrics.extend(rows)
     result.notes = list(dict.fromkeys(result.notes))
-    if "long" in cases and any(
+    hard = "long" in cases and any(
         row.scenario == "long" and row.metric == "ttft" and row.b > row.a * (1 + LONG_SLOWER) for row in result.metrics
-    ):
+    )
+    if hard:
         result.regression = "hard stop"
         result.notes.append("Long first token over 1% later")
-        return result
-    if unchanged:
+    elif result.reason in UNCHANGED:
         result.regression = "not compared"
-        for row in result.metrics:
-            row.status = "descriptive"
-        return result
-    statuses = {r.status for r in result.metrics}
-    if "regression" in statuses:
-        result.regression = "regression"
-    elif "likely regression" in statuses:
-        result.regression = "likely regression"
-    elif missing or statuses.intersection({"repeat", "inconclusive"}):
+    elif result.reason == DRAFT:
         result.regression = "inconclusive"
-    if claim:
-        primary = [r for r in result.metrics if (r.scenario, r.metric) == PRIMARY[claim]]
-        changed_work = any(note.startswith(PRIMARY[claim][0] + ": different") for note in result.notes)
-        if len(primary) == 1 and not missing and not changed_work:
-            row = primary[0]
-            threshold = math.log1p(gain / 100) if row.metric in _RATES else -math.log1p(-gain / 100)
-            if result.rounds == 2 and max(row.losses) + row.spread < -threshold:
+    for key, sign in (("decode_tps", -1), ("ttft", 1)):
+        rows = [row for row in result.metrics if row.metric == key]
+        if len(rows) != len(ids):
+            result.notes.append(f"Missing {key}")
+            if not hard:
+                result.regression = "inconclusive"
+            result.benefit = "inconclusive" if claim else "not claimed"
+            result.repeat = False
+            return result
+        effects = [median(values) for values in zip(*(row.losses for row in rows), strict=True)]
+        loss = mean(effects)
+        limit = sign * math.log1p(sign * margin / 100)
+        # Two independent legs contribute twice the variance of one. Requests share the same server.
+        past = [
+            leg for leg in legs[len(runs) :] if leg.keys() == ids and all(_valid(key, x.get(key)) for x in leg.values())
+        ]
+        pairs = [(legs[i], legs[i + 3]) for i in range(0, len(runs), 4)] + [
+            (legs[i + 1], legs[i + 2]) for i in range(0, len(runs), 4)
+        ]
+        pairs.extend(zip(past[::2], past[1::2], strict=False))
+        noise = math.sqrt(mean(median(math.log(a[i][key] / b[i][key]) for i in ids) ** 2 for a, b in pairs) / 2)
+        width = max(max(noise, limit / 2) / math.sqrt(result.rounds), (max(effects) - min(effects)) / 2)
+        result.overall[key] = (
+            100 * sign * math.expm1(sign * loss),
+            100 * sign * math.expm1(sign * max(0, loss + width)),
+        )
+        if hard or result.reason in (*UNCHANGED, DRAFT):
+            continue
+        if all(min(row.losses) > 0 for row in rows):
+            result.notes.append(f"Review {key}: worse on every request")
+        if result.rounds == 1 and loss >= limit / 2:
+            result.repeat = True
+            result.regression = "unfinished"
+        elif result.rounds == 2 and min(effects) > 0 and loss > width and loss >= limit / 2:
+            result.regression = "regression"
+        elif loss + width >= limit and result.regression == "no regression shown":
+            result.regression = "inconclusive"
+        if claim and PRIMARY[claim][0] in cases and PRIMARY[claim][1] == key:
+            threshold = -sign * math.log1p(-sign * gain / 100)
+            if loss + width < -threshold:
                 result.benefit = "improved"
-            elif min(row.losses) - row.spread >= -threshold:
+            elif loss - width >= -threshold:
                 result.benefit = "no meaningful gain"
-    result.repeat = result.rounds == 1 and ("repeat" in statuses or bool(claim))
+    if result.repeat and claim:
+        result.benefit = "inconclusive"
     return result

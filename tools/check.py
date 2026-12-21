@@ -846,6 +846,10 @@ class Stop(Exception):
     """The change fails a step; the message says why."""
 
 
+class Regression(Stop):
+    """The paired group failed a speed limit."""
+
+
 class Blocked(Stop):
     """Required evidence or hardware is missing."""
 
@@ -1115,6 +1119,7 @@ class Check:
             profile=a.test_profile,
             claim=a.claim,
             gain=getattr(a, "min_gain", 0),
+            margin=getattr(a, "margin", verify_judge.DEFAULT_MARGIN),
             rounding=a.rounding,
             skip=self.skip,
             fresh=a.baselines is None,
@@ -1165,7 +1170,7 @@ class Check:
                 self._served_inputs(digests, listed)
                 self.impact, paired = verify_judge.impact(self.a, self.b)
                 if self._configured.get(self.a) != self._configured.get(self.b):
-                    self.impact, paired = verify_judge.DRAFT, ["long", "long-two"]
+                    self.impact = verify_judge.DRAFT
                 self.paired = tuple(paired)
             self.input_digests = digests
         except ImportError as exc:
@@ -1729,7 +1734,7 @@ class Check:
         self.host = self.fingerprint()
         self.base = self.load_base()
         if (
-            self.impact == verify_judge.SAME
+            self.impact in verify_judge.UNCHANGED
             and not self.args.claim
             and (
                 stored := [
@@ -1749,7 +1754,9 @@ class Check:
         history = self.base.copy()
 
         def review() -> verify_judge.Decision:
-            return verify_judge.judge(runs, self.impact, claim=claim, gain=self.args.min_gain, stored=history)
+            return verify_judge.judge(
+                runs, self.impact, claim=claim, gain=self.args.min_gain, margin=self.args.margin, stored=history
+            )
 
         decision = review()
         if decision.repeat:
@@ -1759,9 +1766,8 @@ class Check:
             decision = review()
         self.decisions.append(decision)
         self.save_base(runs)
-        if decision.stop:
-            bad = sorted({r.scenario for r in decision.metrics if r.status and r.status != "descriptive"})
-            raise Stop(f"{name}: {decision.regression}, benefit {decision.benefit}; review {', '.join(bad) or name}")
+        if decision.code == 1:
+            raise Regression(f"{name}: {decision.regression}, benefit {decision.benefit}; review the group in pr.md")
         return decision
 
     def step3(self) -> tuple[Step, list[Run]]:
@@ -1771,9 +1777,13 @@ class Check:
                 raise Stop("quick: missing or different drafter")
             self.decisions.append(verify_judge.Decision(QUICK, self.impact, 0, regression="not compared"))
             return Step("3. Quick round", "B B, deployed: short, four, mixed; stored main", "pass"), []
-        self._decide("quick", runs, "decode" if self.args.claim == "decode" else None)
+        decision = self._decide("quick", runs, "decode" if self.args.claim == "decode" else None)
         rounds = "1 ABBA round" if len(runs) == 4 else f"{len(runs) // 4} ABBA rounds"
-        return Step("3. Quick round", f"{rounds}, deployed: short, four, mixed", "pass"), runs
+        return Step(
+            "3. Quick round",
+            f"{rounds}, deployed: short, four, mixed",
+            decision.regression if decision.code else "pass",
+        ), runs
 
     def step4(self, quick: list[Run]) -> Iterator[Step]:
         claim = self.args.claim
@@ -1902,7 +1912,10 @@ class Check:
                 ran = {"prompt": {"long"}, "near-full": {"long-two"}}.get(self.args.claim or "", set())
             self.steps.append(self.step5(ran))
         not_run = any("not run" in s.verdict for s in self.steps)
-        self.verdict = "pass, with edges not run" if not_run else "pass"
+        unresolved = any(d.code for d in self.decisions) or (self.args.claim and self.args.no_served)
+        self.verdict = "needs a decision" if unresolved else "pass"
+        if not_run or self.args.no_served:
+            self.verdict += ", with edges not run"
 
     def main(self) -> int:
         say(f"check of {head(self.b)} against {head(self.a)}")
@@ -1925,12 +1938,14 @@ class Check:
             from tools import verify_report  # noqa: PLC0415
 
             verify_report.write_check(self)
+        if self.verdict.startswith("needs a decision"):
+            return verify_judge.NEEDS_DECISION
         return 0 if self.verdict.startswith("pass") else 1
 
     def summary(self) -> None:
         """summary.md: the tables a record and a pull request take, rewritten after every run."""
         lines = [
-            f"# Check of `{head(self.b)}` against `{head(self.a)}`",
+            f"# Check of `{head(self.b)}` against `{head(self.a)}`: {self.verdict.split(':')[0]}",
             "",
             f"{self.started} to {utc()}. Verdict: **{self.verdict}**.",
             "",
@@ -2005,6 +2020,7 @@ def main() -> None:
     p.add_argument("--engine-arg", action="append", default=[], help="engine flag for both arms; use --engine-arg=FLAG")
     p.add_argument("--claim", choices=("decode", "prompt", "near-full"), help="the speed-up the change claims")
     p.add_argument("--min-gain", type=float, default=0, help="minimum useful improvement, percent")
+    p.add_argument("--margin", type=float, default=verify_judge.DEFAULT_MARGIN, help="material group loss, percent")
     p.add_argument("--rounding", action="store_true", help="the change moves rounding: add kl_test --ab")
     p.add_argument(
         "--skip",
@@ -2023,6 +2039,8 @@ def main() -> None:
     a = p.parse_args()
     if not 0 <= a.min_gain < 100 or (a.min_gain and not a.claim):
         p.error("--min-gain needs a claim and a percentage from 0 to below 100")
+    if not 0 < a.margin < 100:
+        p.error("--margin must be between 0 and 100 percent")
     if (a.fixture_root or a.fixture_case) and not a.fixture_manifest:
         p.error("--fixture-manifest is needed for bundle options")
     if a.model is None:
