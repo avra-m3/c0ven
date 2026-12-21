@@ -8,7 +8,7 @@ from typing import Any
 from tools import verify_budget as budget
 from tools import verify_final, verify_pieces
 from tools import verify_resume as resume
-from tools.verify_files import digest, encode, parse, raw, require
+from tools.verify_files import digest, encode, interrupted_attempts, parse, raw, require
 
 type Row = dict[str, Any]
 
@@ -151,6 +151,10 @@ def read(root: Path) -> Calibration | None:
         state = resume.progress(root, plan, publish=False)
         if state.pending is not None or not state.completed:
             return None
+        first_hold = root / "reservation-1/start.json"
+        journal = None
+        if first_hold.exists(follow_symlinks=False) and (piece := parse(raw(first_hold)).get("piece")):
+            journal = verify_pieces.read(root, piece["preparation"])
         manifest = parse(raw(root / "admission.json"))["manifest"]
         ordered = budget.groups(plan.cases)
         attempts = verify_final.read(root, plan.plan_id)
@@ -162,9 +166,7 @@ def read(root: Path) -> Calibration | None:
             else:
                 successful = [a for a in attempts if a.status in ("complete", "passed")]
                 require(tuple(a.suite for a in successful) == plan.final, "incomplete final suite history")
-                preparation = parse(raw(root / "reservation-1/start.json"))["piece"]["preparation"]
-                journal = verify_pieces.read(root, preparation)
-                require(journal.done.issuperset(plan.final), "missing successful final pieces")
+                require(journal is not None and journal.done.issuperset(plan.final), "missing successful final pieces")
                 costs: list[float] = []
                 for attempt in successful:
                     seconds = attempt.seconds
@@ -174,11 +176,14 @@ def read(root: Path) -> Calibration | None:
                 history = replace(history, final=sum(costs), suites=tuple(costs))
         first = next(root.glob("block-*-attempt-1/start.json"))
         setup = float(parse(raw(first))["start"]["elapsed"])
+        interrupted = interrupted_attempts(root)
         for seal in sorted(root.glob("block-*-attempt-*/sealed")):
+            if seal.parent.name in interrupted:
+                continue
             outcome = parse(raw(seal))
             elapsed = outcome["end"]["elapsed"] - outcome["start"]["elapsed"]
             builds, legs = _timings(seal.parent, elapsed)
-            if outcome["attempt"] == 1:
+            if not history.legs:
                 history.builds.update(builds)
                 setup -= sum(s for s in builds.values() if s is not None)
             block: int = outcome["block"]

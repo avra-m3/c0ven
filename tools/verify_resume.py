@@ -18,6 +18,7 @@ from tools.verify_files import digest as _digest
 from tools.verify_files import encode as _encode
 from tools.verify_files import files as _files
 from tools.verify_files import files_digest as _files_digest
+from tools.verify_files import interrupted_attempts
 from tools.verify_files import parse as _object
 from tools.verify_files import publish as _publish
 from tools.verify_files import raw as _raw
@@ -608,6 +609,7 @@ def progress(root: Path, plan: Comparison, *, publish: bool = True) -> Progress:
                 raise ValueError("unexpected attempt directory")
             directories.append((int(match[2]), int(match[1]), path))
     completed: set[tuple[Case, ...]] = set()
+    interrupted = interrupted_attempts(root)
     ordered = groups(plan.cases)
     last = _ORIGIN
     for index, (number, block, path) in enumerate(sorted(directories), 1):
@@ -647,13 +649,15 @@ def progress(root: Path, plan: Comparison, *, publish: bool = True) -> Progress:
                 data, failures = _receipt(path, plan, block, number, last, start=start, sync=True)
                 _require(_digest(data) == pin["receipt_sha256"], "changed completion evidence")
                 _seal(path, data, failures)
-                completed.add(ordered[block - 1])
+                if path.name not in interrupted:
+                    completed.add(ordered[block - 1])
                 continue
             if pin:
                 _require(_digest(_raw(path / "receipt.json")) == pin["receipt_sha256"], "changed receipt")
             cases = recover(root, plan, block, number, last, start=start, exact=True)
             _require(bool(cases), "missing completion receipt")
-            completed.add(cases)
+            if path.name not in interrupted:
+                completed.add(cases)
         else:
             _require(not published and not (path / "receipt.json").exists(follow_symlinks=False), "unexpected receipt")
     return Progress(frozenset(completed), len(directories), last, None)

@@ -21,7 +21,7 @@ import pytest
 from engine.memory_plan import GIB, MIB
 from engine.models.qwen4exp import setup
 from engine.models.qwen4exp.tensors import from_tsv
-from tools import check, check_ctest, verify, verify_budget, verify_history, verify_report, verify_resume
+from tools import check, check_ctest, verify, verify_budget, verify_history, verify_pieces, verify_report, verify_resume
 from tools.verify_files import digest, encode, parse, raw
 from tools.verify_hardware import Arm, Card, Inventory, Resources, resolve
 
@@ -1066,7 +1066,7 @@ def _piece_worker(root: Path, pin: str, name: str, mode: str, pages: int):
         nonlocal active
         log(label)
         active += 2
-        check.time.sleep(90 if mode == "slow" else 2)
+        check.time.sleep(90 if mode in ("slow", "kill-cap") else 2)
         return mode != "fail"
 
     def response(leg: int, request: int) -> float:
@@ -1079,13 +1079,16 @@ def _piece_worker(root: Path, pin: str, name: str, mode: str, pages: int):
     def kl(prompt: int):
         return suite(f"kl:{prompt}")
 
+    def swapped():
+        if mode == "kill-swap" and (root / "reservation-1/piece.json").exists():
+            return pages + (1 << 18) + 1
+        return pages if mode.startswith("kill") else pages + active + len(launches)
+
     with (
         pytest.MonkeyPatch.context() as mp,
         patch.object(verify, "_commit", return_value=REVISION),
         patch.object(verify, "_available_gib", return_value=64),
-        patch.object(
-            verify, "_swap_pages", side_effect=lambda: pages + active + len(launches) if mode != "kill" else pages
-        ),
+        patch.object(verify, "_swap_pages", side_effect=swapped),
         patch("tools.verify_probe.host_identity", return_value=HOST.host),
         patch("tools.verify_probe._inventory", side_effect=inventory),
         patch("tools.verify_probe._Checkout.probe", return_value=(host, RAM.free)),
@@ -1106,6 +1109,15 @@ def _piece_worker(root: Path, pin: str, name: str, mode: str, pages: int):
         patch.object(check.Check, "kl_ab", side_effect=kl),
     ):
         _ctest(mp, suite)
+        if mode.startswith("kill-"):
+
+            def stop(*args: Any, **kwargs: Any):
+                if mode == "kill-result":
+                    original(*args, **kwargs)
+                os.kill(os.getpid(), signal.SIGKILL)
+
+            original = verify_pieces.record
+            mp.setattr(verify_pieces, "record" if mode in ("kill-result", "kill-before") else "seal", stop)
         args = ["piece", str(root), name, "--prepared", str(root / "prepared"), "--prepared-id", pin]
         if mode == "recover":
             args += ["--reconcile", "confirmed killed worker"]
@@ -1116,7 +1128,7 @@ def _piece_worker(root: Path, pin: str, name: str, mode: str, pages: int):
 
 def _piece_run(root: Path, pin: str, name: str, mode: str = "", *, expected: int = 0):
     pages = 1000 * (1 + len(list(root.glob("reservation-*"))))
-    if mode in ("kill", "recover"):
+    if mode.startswith("kill") or mode == "recover":
         pages = int(
             next(
                 line.split()[1] for line in Path("/proc/vmstat").read_text().splitlines() if line.startswith("pswpout ")
@@ -1183,6 +1195,86 @@ def test_piece_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibra
     calls = (root / "calls").read_text().splitlines()
     assert calls.count("gpu") == 1
     assert calls.count("leg") == 6
+
+
+@pytest.mark.parametrize(
+    ("name", "mode"),
+    [
+        ("gpu", "kill-result"),
+        ("gpu", "kill-end"),
+        ("block:1", "kill-result"),
+        ("block:1", "kill-before"),
+        ("kl", "kill-end"),
+        ("edges", "kill-result"),
+    ],
+)
+def test_piece_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, name: str, mode: str):
+    args, *_ = calibrated
+    plan, root, _ = _plan(tmp_path, monkeypatch, *args[:2], "--suite", "screen", "--rounding")
+    prepared = _prepare_pieces(plan, root, monkeypatch)
+    pin = prepared.sha256
+    order = ["gpu", "block:1", "kl", "edges"]
+    index = order.index(name)
+    for step in order[:index]:
+        _piece_run(root, pin, step)
+    _piece_run(root, pin, name, mode, expected=-signal.SIGKILL)
+    old = root / f"reservation-{index + 1}"
+    assert (old / "end.json").exists() == (mode == "kill-end")
+    assert not (old / "piece.seal").exists()
+    saved = {p: raw(p) for p in old.glob("*.json")}
+    if index:
+        with pytest.raises(ValueError, match="unresolved piece"):
+            verify_history.read(root)
+    with patch.object(verify, "_commit", return_value=REVISION):
+        with pytest.raises(ValueError, match="unresolved piece"):
+            verify.next_piece(root, prepared)
+        assert verify.next_piece(root, prepared, reconcile_reason="confirmed kill") == name
+        _piece_run(root, pin, name, "recover")
+        assert all(raw(p) == data for p, data in saved.items())
+        end = parse(raw(old / "end.json"))
+        assert end == parse(raw(root / f"reservation-{index + 2}/start.json"))["boundary"]
+        assert end["elapsed"] >= max(parse(raw(p))["boundary"]["elapsed"] for p in old.glob("sample-*.json"))
+        assert parse(raw(old / "piece.seal"))["interruption"] == "confirmed killed worker"
+        for step in order[index + 1 :]:
+            assert verify.next_piece(root, prepared) == step
+            _piece_run(root, pin, step)
+        assert verify.next_piece(root, prepared) is None
+    calls = (root / "calls").read_text().splitlines()
+    for step, event in zip(order, ["gpu", "leg", "kl:0", "edges"], strict=True):
+        assert calls.count(event) == (4 if event == "leg" else 1) * (2 if step == name else 1)
+    history = verify_history.read(root)
+    assert history is not None
+    assert set(history.history.builds) == {"A", "B"}
+    assert history.history.final == pytest.approx(4)
+    coverage = verify_report.write(root)["coverage"]
+    assert coverage["uncovered"] == []
+    if name == "block:1":
+        assert [row["status"] for row in coverage["attempts"]] == ["interrupted", "complete"]
+    if name in ("kl", "edges"):
+        assert sum(row["status"] == "interrupted" for row in coverage["final_tests"]["attempts"]) == 1
+
+
+@pytest.mark.parametrize("damage", ["evidence", "result", "end", "seal", "swap", "cap"])
+def test_piece_recovery_limits(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, damage: str):
+    args, *_ = calibrated
+    plan, root, _ = _plan(tmp_path, monkeypatch, *args, "--cap", "70")
+    pin = _prepare_pieces(plan, root, monkeypatch).sha256
+    old = root / "reservation-1"
+    if damage == "seal":
+        _piece_run(root, pin, "gpu")
+        (old / "piece.seal").write_bytes(encode({}))
+    else:
+        mode = f"kill-{damage}" if damage in ("swap", "cap") else "kill-end"
+        _piece_run(root, pin, "gpu", mode, expected=-signal.SIGKILL)
+        if damage == "evidence":
+            (old / "suite/ctest-gpu.xml").write_text("changed")
+        elif damage == "result":
+            (old / "piece.json").write_bytes(encode({"status": "passed"}))
+        elif damage == "end":
+            (old / "end.json").write_bytes(encode({"eligible": True, "elapsed": 0, "pages": 0}))
+    _piece_run(root, pin, "gpu", "recover", expected=3 if damage == "cap" else 2)
+    assert not (root / "reservation-2").exists()
+    assert (root / "calls").read_text().splitlines() == ["probe", "gpu"]
 
 
 @pytest.mark.parametrize("change", ["pin", "driver", "model", "evidence", "fail"])

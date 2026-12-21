@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from tools import verify_budget, verify_final
-from tools.verify_files import digest, encode, parse, raw, require
+from tools.verify_files import digest, encode, interrupted_attempts, parse, raw, require
 
 Rec = dict[str, Any]
 
@@ -29,6 +29,7 @@ def _sealed(path: Path, required: tuple[str, ...]) -> Rec:
 
 def _attempts(root: Path) -> list[Rec]:
     rows: list[Rec] = []
+    interrupted = interrupted_attempts(root)
     for directory in sorted(root.iterdir(), key=lambda path: path.name):
         if not directory.name.startswith("block-"):
             continue
@@ -81,6 +82,8 @@ def _attempts(root: Path) -> list[Rec]:
                     row.update(status="incomplete", reason="receipt not published")
                 else:
                     require(raw(sealed) == raw(outcome_path), "changed completion seal")
+                    if directory.name in interrupted:
+                        row.update(status="interrupted", reason=_reason(interrupted[directory.name]))
         rows.append(row)
     rows.sort(key=lambda row: (row["attempt"], row["block"]))
     return rows

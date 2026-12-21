@@ -1,5 +1,6 @@
 """Write-once evidence for separate verification holds. The caller owns the run directory lock."""
 
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -10,12 +11,13 @@ from tools.verify_resume import Boundary
 
 @dataclass(frozen=True)
 class Journal:
-    """Completed and skipped names, last charged boundary and reservation number (zero before the first)."""
+    """Sealed work, last sealed totals, reservation count and the name awaiting explicit recovery, if any."""
 
     done: frozenset[str]
     skipped: frozenset[str]
     last: Boundary
     count: int
+    unresolved: str | None
 
 
 def _evidence(directory: Path) -> check.Rec:
@@ -27,24 +29,51 @@ def _evidence(directory: Path) -> check.Rec:
     )
 
 
+def _attempt(directory: Path) -> str | None:
+    piece = parse(raw(directory / "start.json"))["piece"]
+    attempt = piece.get("attempt")
+    if attempt is None:
+        return None
+    name = piece["name"]
+    prefix = f"block-{name.removeprefix('block:')}-attempt" if name.startswith("block:") else "final"
+    if not isinstance(attempt, str) or not re.fullmatch(r"(?:block-[1-9]\d*-attempt|final)-[1-9]\d*", attempt):
+        raise ValueError("invalid piece attempt")
+    require(attempt.startswith(prefix + "-"), "wrong piece attempt")
+    return attempt
+
+
 def record(directory: Path, comparison: str, status: str, reason: str = "") -> None:
     """Bind a piece outcome to its start, comparison digest and suite logs. I/O and validation errors propagate."""
-    row = dict(
+    row: check.Rec = dict(
         start=digest(raw(directory / "start.json")),
         comparison=comparison,
         status=status,
         reason=reason,
         evidence=_evidence(directory),
     )
+    if status == "passed" and (attempt := _attempt(directory)):
+        row["outcome"] = digest(raw(directory.parent / attempt / "outcome.json"))
     publish(directory / "piece.json", encode(dict(row, sha256=digest(encode(row)))))
 
 
-def seal(directory: Path) -> None:
-    """Pin a reservation's outcome and final totals together. Missing files raise ValueError."""
-    publish(
-        directory / "piece.seal",
-        encode(dict(result=digest(raw(directory / "piece.json")), end=digest(raw(directory / "end.json")))),
-    )
+def _seal(directory: Path, interruption: str | None, attempt: str | None) -> bytes:
+    row: check.Rec = dict(result=digest(raw(directory / "piece.json")), end=digest(raw(directory / "end.json")))
+    if interruption is not None:
+        require(bool(interruption.strip()), "empty interruption")
+        row["interruption"] = interruption
+        if attempt:
+            require(attempt == _attempt(directory), "changed attempt")
+            row.update(attempt=attempt, outcome=digest(raw(directory.parent / attempt / "outcome.json")))
+        row["sha256"] = digest(encode(row))
+    return encode(row)
+
+
+def seal(directory: Path, *, interruption: str | None = None) -> None:
+    """Pin the result and totals once. A confirmed interruption seals diagnostics only, never a pass."""
+    attempt = _attempt(directory) if interruption else None
+    if not attempt or not (directory.parent / attempt / "outcome.json").exists(follow_symlinks=False):
+        attempt = None
+    publish(directory / "piece.seal", _seal(directory, interruption, attempt))
 
 
 def read(root: Path, preparation: str, *, reconcile: str | None = None) -> Journal:
@@ -56,6 +85,7 @@ def read(root: Path, preparation: str, *, reconcile: str | None = None) -> Journ
     done: set[str] = set()
     skipped: set[str] = set()
     last = Boundary(True, 0, 0)
+    unresolved = None
     for index in range(1, count + 1):
         directory = root / f"reservation-{index}"
         require(directory.is_dir() and not directory.is_symlink(), "invalid reservation directory")
@@ -65,31 +95,43 @@ def read(root: Path, preparation: str, *, reconcile: str | None = None) -> Journ
         require(piece.get("preparation") == preparation, "different preparation or mode")
         require(piece["index"] == index and header["boundary"] == asdict(last), "broken piece accounting")
         name = piece["name"]
+        require(isinstance(name, str) and name not in done, "invalid or repeated piece")
         result = directory / "piece.json"
         sealed = directory / "piece.seal"
-        if not sealed.exists(follow_symlinks=False):
+        complete = sealed.exists(follow_symlinks=False)
+        if not complete:
             require(index == count and bool(reconcile and reconcile.strip()), "unresolved piece; confirm interruption")
+            gpu = directory / "gpu-tests.json"
+            if gpu.exists(follow_symlinks=False):
+                require(parse(raw(gpu)).get("status") == "passed", "failed GPU tests")
+            unresolved = name
         if not result.exists(follow_symlinks=False):
-            require(not sealed.exists(follow_symlinks=False), "missing piece result")
+            require(not complete and not (directory / "end.json").exists(follow_symlinks=False), "missing piece result")
             continue
-        else:
-            row = parse(raw(result))
-            require(row.pop("sha256", None) == digest(encode(row)) and row["start"] == digest(start), "changed piece")
-            require(row["status"] != "failed", f"failed piece {name}: {row['reason']}")
-            require(row["status"] in ("passed", "interrupted", "deferred", "skipped"), "unknown piece outcome")
-            if row["status"] in ("passed", "skipped"):
-                require(comparison != "" and comparison == row["comparison"], "different piece comparison")
-                require(row["evidence"] == _evidence(directory), "changed suite evidence")
-                require(name not in done, "repeated piece")
-                done.add(name)
-                if row["status"] == "skipped":
-                    skipped.add(name)
-        if sealed.exists(follow_symlinks=False):
-            end = raw(directory / "end.json")
-            require(raw(sealed) == encode(dict(result=digest(raw(result)), end=digest(end))), "changed piece totals")
-            current = Boundary(**parse(end))
-            require(current.elapsed >= last.elapsed and current.pages >= last.pages, "piece totals reset")
-            if row["status"] != "interrupted":
-                require(current.eligible, "ineligible piece end")
-            last = current
-    return Journal(frozenset(done), frozenset(skipped), last, count)
+        row = parse(raw(result))
+        require(row.pop("sha256", None) == digest(encode(row)) and row["start"] == digest(start), "changed piece")
+        require(row["status"] != "failed", f"failed piece {name}: {row['reason']}")
+        require(row["status"] in ("passed", "interrupted", "deferred", "skipped"), "unknown piece outcome")
+        if row["status"] in ("passed", "skipped"):
+            require(comparison != "" and comparison == row["comparison"], "different piece comparison")
+            require(row["evidence"] == _evidence(directory), "changed suite evidence")
+            if row["status"] == "passed" and (attempt := _attempt(directory)):
+                require(row.get("outcome") == digest(raw(root / attempt / "outcome.json")), "changed piece outcome")
+        if not complete:
+            continue
+        data = raw(sealed)
+        fields = parse(data)
+        interruption = fields.get("interruption")
+        require(interruption is None or isinstance(interruption, str), "invalid interruption")
+        require(data == _seal(directory, interruption, fields.get("attempt")), "changed piece totals")
+        current = Boundary(**parse(raw(directory / "end.json")))
+        require(current.elapsed >= last.elapsed and current.pages >= last.pages, "piece totals reset")
+        last = current
+        if interruption is not None or row["status"] == "interrupted":
+            continue
+        require(current.eligible, "ineligible piece end")
+        if row["status"] in ("passed", "skipped"):
+            done.add(name)
+            if row["status"] == "skipped":
+                skipped.add(name)
+    return Journal(frozenset(done), frozenset(skipped), last, count, unresolved)

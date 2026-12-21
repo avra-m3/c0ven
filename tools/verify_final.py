@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
-from tools.verify_files import create, digest, encode, parse, publish, raw, require
+from tools.verify_files import create, digest, encode, interrupted_attempts, parse, publish, raw, require
 
 type Status = Literal["passed", "complete", "failed", "stopped", "interrupted"]
 
@@ -48,6 +48,7 @@ def _open(path: Path, plan_id: str) -> dict[str, Any]:
 def read(root: Path, plan_id: str) -> list[Attempt]:
     """Read every attempt in order for the plan.json digest. Gaps and changed records raise ValueError."""
     attempts: list[Attempt] = []
+    interrupted = interrupted_attempts(root)
     for number in range(1, len(list(root.glob("final-*"))) + 1):
         directory = root / f"final-{number}"
         header = _open(directory / "start.json", plan_id)
@@ -62,6 +63,8 @@ def read(root: Path, plan_id: str) -> list[Attempt]:
             continue
         row = _open(path, plan_id)
         require(row["status"] in ("passed", "complete", "failed", "stopped"), "unknown final test outcome")
+        if directory.name in interrupted and row["status"] in ("complete", "passed"):
+            row.update(status="interrupted", reason=interrupted[directory.name])
         attempts.append(Attempt(number, row["status"], row["reason"], start, row["end_s"], suite, logs))
     return attempts
 

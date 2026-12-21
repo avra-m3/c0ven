@@ -93,6 +93,25 @@ def parse(data: bytes) -> dict[str, Any]:
     return row
 
 
+def interrupted_attempts(root: Path) -> dict[str, str]:
+    """Map attempt directory names to confirmed piece interruptions. Reject changed recovery records.
+
+    An inner outcome can be complete before the worker seals its accounting. Keep that outcome for
+    diagnosis but exclude it from replay and pricing after recovery.
+    """
+    result: dict[str, str] = {}
+    for path in root.glob("reservation-*/piece.seal"):
+        seal = parse(raw(path))
+        if "interruption" not in seal:
+            continue
+        require(seal.pop("sha256", None) == digest(encode(seal)), "changed interruption seal")
+        attempt = seal.get("attempt")
+        if attempt is not None:
+            require(attempt not in result, "duplicate interrupted attempt")
+            result[attempt] = seal["interruption"]
+    return result
+
+
 def raw(path: Path, *, sync: bool = False) -> bytes:
     """Read a regular file and optionally flush it. Empty files and links raise ValueError. I/O errors propagate."""
     require(path.is_file() and not path.is_symlink(), f"missing regular file: {path.name}")

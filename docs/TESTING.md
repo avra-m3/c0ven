@@ -495,9 +495,15 @@ them by adding only their successful durations. Admission time counts against th
 suite estimates. If the source run timed the final tests together, each worker conservatively checks
 the full estimate because the individual costs are unknown.
 
-After confirming a kill, pass `reconcile_reason=reason` to `next_piece` and `--reconcile "$reason"` to
-the worker. An incomplete block restarts at A. A separate observer records the stop time and swap counter.
-If a reading is missing, recovery charges through reacquisition for that reading.
+Only a sealed reservation counts. After confirming a kill, pass `reconcile_reason=reason` to `next_piece`
+and `--reconcile "$reason"` to the worker. If the last `piece.seal` is missing, repeat that piece in a
+new reservation even if `piece.json`, `end.json` or a block receipt already says it finished. An incomplete
+block restarts at A. The old logs and outcomes stay available for diagnosis. The recovery seal records
+the interruption and charges the earlier work without counting it as a pass.
+
+If `end.json` is missing, recovery uses the stop time and swap counter from a separate observer and
+the saved samples. It charges through reacquisition for any missing reading. A broken seal, changed
+evidence or a breached swap limit stops recovery. Time already used counts against the cap.
 
 ### Freeze a comparison
 

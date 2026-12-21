@@ -1194,18 +1194,27 @@ def _standalone_guard(
         require(previous.is_dir() and not previous.is_symlink(), "invalid reservation directory")
         require(("piece" in parse(raw(previous / "start.json"))) == (piece is not None), "different execution mode")
         end = previous / "end.json"
+        recovering = piece is not None and not (previous / "piece.seal").exists(follow_symlinks=False)
+        if recovering:
+            require(bool(reconcile_reason), "unresolved piece")
+            if not (previous / "piece.json").exists(follow_symlinks=False):
+                verify_pieces.record(previous, "", "interrupted", str(reconcile_reason))
         if end.exists(follow_symlinks=False):
             prior = Boundary(**parse(raw(end)))
+            if recovering:
+                for path in (previous / "start.json", *previous.glob("sample-*.json")):
+                    sample_row = Boundary(**parse(raw(path))["boundary"])
+                    sample_row.check_totals(swap_limit, None)
+                    require(
+                        prior.elapsed >= sample_row.elapsed and prior.pages >= sample_row.pages, "piece totals reset"
+                    )
         else:
             require(reconcile_reason is not None, "reservation missing end.json; use --reconcile REASON after a kill")
             prior = _recover_reservation(previous, tracker)
             publish(end, encode(asdict(prior)))
         prior.check_totals(swap_limit, resume_cap)
-        if piece and not (previous / "piece.seal").exists(follow_symlinks=False):
-            require(bool(reconcile_reason), "unresolved piece")
-            if not (previous / "piece.json").exists(follow_symlinks=False):
-                verify_pieces.record(previous, "", "interrupted", str(reconcile_reason))
-            verify_pieces.seal(previous)
+        if recovering:
+            verify_pieces.seal(previous, interruption=reconcile_reason)
         tracker.prior = prior
         if cap is not None and prior.elapsed >= cap:
             require(resume_cap is None, "the larger cap does not cover the time already used")
@@ -1676,19 +1685,21 @@ def _next_piece(root: Path, offline: Plan, journal: verify_pieces.Journal) -> st
         for index, group in enumerate(verify_budget.groups(plan.cases), 1):
             name = f"block:{index}"
             if group in state.completed:
-                done.add(name)
+                require(name in done or name == journal.unresolved, "missing block piece")
             elif group[0].mandatory or name not in journal.skipped:
                 require(name not in done, "missing block evidence")
         attempts = verify_final.read(root, plan.plan_id)
         if attempts:
             require(attempts[-1].status != "failed", "failed final tests")
             if attempts[-1].status == "passed":
-                require(plan.final[-1] in journal.done, "missing final piece evidence")
+                require(plan.final[-1] in done or plan.final[-1] == journal.unresolved, "missing final piece evidence")
         if plan.final[-1] in journal.done:
             require(bool(attempts) and attempts[-1].status == "passed", "missing final outcome")
     names = _pieces(offline)
     require(done == set(names[: len(done)]), "out-of-order piece evidence")
-    return names[len(done)] if len(done) < len(names) else None
+    upcoming = names[len(done)] if len(done) < len(names) else None
+    require(journal.unresolved in (None, upcoming), "unexpected interrupted piece")
+    return upcoming
 
 
 def next_piece(root: Path, prepared: Prepared, *, reconcile_reason: str | None = None) -> str | None:
@@ -1805,7 +1816,11 @@ def run_piece(
         saved = prepared.checked(offline)
         with verified_experts(saved["experts"]):
             require(name == _next_piece(root, offline, journal), "not the next verification piece")
-        metadata = dict(index=journal.count + 1, name=name, preparation=prepared.sha256)
+        metadata: check.Rec = dict(index=journal.count + 1, name=name, preparation=prepared.sha256)
+        if name.startswith("block:"):
+            metadata["attempt"] = f"block-{name.split(':')[1]}-attempt-{len(list(root.glob('block-*'))) + 1}"
+        elif name in _final_steps(offline.inputs):
+            metadata["attempt"] = f"final-{len(list(root.glob('final-*'))) + 1}"
         preparation_ns = 0 if journal.count else saved["preparation_ns"]
         try:
             with (
