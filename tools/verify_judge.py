@@ -26,6 +26,47 @@ PRIMARY = {"prompt": ("long", "ttft"), "decode": ("short", "decode_tps"), "near-
 LONG_SLOWER = 0.01
 DEFAULT_MARGIN = 5.0  # percent
 NEEDS_DECISION = 4
+_LARGE_LOSS = 25.0  # percent; never clear a scenario whose upper estimate reaches this
+# Unknown tools may feed the build or server. Exempt only the named offline modules.
+_OFFLINE_TOOLS = {
+    "tools/check.py",
+    "tools/check_cases.py",
+    "tools/check_child.py",
+    "tools/check_coverage.py",
+    "tools/check_ctest.py",
+    "tools/check_devices.py",
+    "tools/check_evidence.py",
+    "tools/check_fetch.py",
+    "tools/check_long.py",
+    "tools/check_metrics.py",
+    "tools/check_pr.py",
+    "tools/check_public.py",
+    "tools/check_report.py",
+    "tools/docs_links.py",
+    "tools/fixtures.py",
+    "tools/kl_set.py",
+    "tools/reference_prompts.py",
+    "tools/verify.py",
+    "tools/verify_budget.py",
+    "tools/verify_costs.py",
+    "tools/verify_execution.py",
+    "tools/verify_files.py",
+    "tools/verify_final.py",
+    "tools/verify_hardware.py",
+    "tools/verify_history.py",
+    "tools/verify_judge.py",
+    "tools/verify_live.py",
+    "tools/verify_metrics.py",
+    "tools/verify_mock.py",
+    "tools/verify_picks.py",
+    "tools/verify_pieces.py",
+    "tools/verify_probe.py",
+    "tools/verify_replay.py",
+    "tools/verify_report.py",
+    "tools/verify_resume.py",
+    "tools/verify_tape.py",
+    "tools/verify_worker.py",
+}
 
 
 def exit_code(regression: str, benefit: str) -> int:
@@ -57,9 +98,7 @@ def _sources(tree: Path) -> dict[str, str]:
             continue
         if name.startswith("docs/") and not name.startswith("docs/model/"):
             continue
-        if name in {"tools/check.py", "tools/verify.py"} or (
-            name.startswith(("tools/check_", "tools/verify_")) and name.endswith(".py")
-        ):
+        if name in _OFFLINE_TOOLS:
             continue
         files[name] = obj
     return files
@@ -93,18 +132,12 @@ def _binaries(tree: Path) -> dict[Path, bytes]:
 
 def impact(a: Path, b: Path, *, mock: bool = False) -> tuple[str, list[str]]:
     """Return a public reason and additional paired boundaries for two clean trees using common options.
-    Unknown inputs count as changed. Only prompt work adds long pairs. Mock servers have no native build.
+    Pair both long scenarios unless the changed inputs are known not to serve. Mock servers have no native build.
     """
-    paired: list[str] = []
+    paired = ["long", "long-two"]
     try:
         left, right = _sources(a), _sources(b)
         changed = {p for p in left.keys() | right.keys() if left.get(p) != right.get(p)}
-        if any(
-            p.startswith(("frontend/", "engine/", "core/", "kernels/"))
-            and any(word in p for word in ("prompt", "prefill", "chunk", "prefix", "kernels/gemm"))
-            for p in changed
-        ):
-            paired = ["long", "long-two"]
         if changed.intersection({"uv.lock", "pyproject.toml"}):
             return "Different dependencies", paired
         if not mock:
@@ -119,7 +152,11 @@ def impact(a: Path, b: Path, *, mock: bool = False) -> tuple[str, list[str]]:
                 )
                 for p in changed
             ):
-                return IDENTICAL, []
+                try:
+                    same_build = not changed and _settings(a) == _settings(b)
+                except _UNAVAILABLE:
+                    same_build = False
+                return IDENTICAL, [] if same_build else paired
             if _settings(a) != _settings(b):
                 return "Different build settings", paired
         if not changed:
@@ -157,6 +194,7 @@ class Decision:
     notes: list[str] = field(default_factory=list[str])
     metrics: list[Comparison] = field(default_factory=list[Comparison])
     overall: dict[str, tuple[float, float]] = field(default_factory=dict)  # signed loss and possible loss, %
+    scenarios: dict[str, dict[str, tuple[float, float, str]]] = field(default_factory=dict)
 
     @property
     def code(self) -> int:
@@ -185,6 +223,17 @@ def _valid(key: str, x: object) -> bool:
         and math.isfinite(x)
         and (0 <= x <= 1 if key in _ACCEPTANCE else x > 0)
     )
+
+
+def _guard(effects: list[float], limit: float, width: float, measured: float, possible: float) -> str:
+    loss = mean(effects)
+    strong = loss >= max(limit, width)
+    large = loss >= 2 * limit or measured >= _LARGE_LOSS
+    if len(effects) == 1 and (strong or large):
+        return "unfinished"
+    if len(effects) == 2 and min(effects) > 0 and strong:
+        return "regression"
+    return "inconclusive" if large or possible >= _LARGE_LOSS else ""
 
 
 def judge(
@@ -292,8 +341,6 @@ def judge(
             result.benefit = "inconclusive" if claim else "not claimed"
             result.repeat = False
             return result
-        effects = [median(values) for values in zip(*(row.losses for row in rows), strict=True)]
-        loss = mean(effects)
         limit = sign * math.log1p(sign * margin / 100)
         # Two independent legs contribute twice the variance of one. Requests share the same server.
         past = [
@@ -303,29 +350,49 @@ def judge(
             (legs[i + 1], legs[i + 2]) for i in range(0, len(runs), 4)
         ]
         pairs.extend(zip(past[::2], past[1::2], strict=False))
-        noise = math.sqrt(mean(median(math.log(a[i][key] / b[i][key]) for i in ids) ** 2 for a, b in pairs) / 2)
-        width = max(max(noise, limit / 2) / math.sqrt(result.rounds), (max(effects) - min(effects)) / 2)
-        result.overall[key] = (
-            100 * sign * math.expm1(sign * loss),
-            100 * sign * math.expm1(sign * max(0, loss + width)),
-        )
-        if hard or result.reason in (*UNCHANGED, DRAFT):
-            continue
-        if all(min(row.losses) > 0 for row in rows):
-            result.notes.append(f"Review {key}: worse on every request")
-        if result.rounds == 1 and loss >= limit / 2:
-            result.repeat = True
-            result.regression = "unfinished"
-        elif result.rounds == 2 and min(effects) > 0 and loss > width and loss >= limit / 2:
-            result.regression = "regression"
-        elif loss + width >= limit and result.regression == "no regression shown":
-            result.regression = "inconclusive"
-        if claim and PRIMARY[claim][0] in cases and PRIMARY[claim][1] == key:
-            threshold = -sign * math.log1p(-sign * gain / 100)
-            if loss + width < -threshold:
-                result.benefit = "improved"
-            elif loss - width >= -threshold:
-                result.benefit = "no meaningful gain"
+        compare = not hard and result.reason not in (*UNCHANGED, DRAFT)
+        for scope in (None, *cases):
+            selected = [row for row in rows if scope is None or row.scenario == scope]
+            requests = [i for i in ids if scope is None or i[0] == scope]
+            effects = [median(values) for values in zip(*(row.losses for row in selected), strict=True)]
+            loss = mean(effects)
+            noise = math.sqrt(
+                mean(median(math.log(a[i][key] / b[i][key]) for i in requests) ** 2 for a, b in pairs) / 2
+            )
+            pooled = max(noise, limit / 2) / math.sqrt(result.rounds)
+            width = max(pooled, (max(effects) - min(effects)) / 2)
+            if scope is not None:
+                # Several scenarios can raise an alarm. Use the same wider allowance on both sides.
+                width *= 2
+            measured = 100 * sign * math.expm1(sign * loss)
+            possible = 100 * sign * math.expm1(sign * max(0, loss + width))
+            status = ""
+            if scope is not None:
+                if compare:
+                    status = _guard(effects, limit, width, measured, possible)
+                result.scenarios.setdefault(scope, {})[key] = measured, possible, status
+            else:
+                result.overall[key] = measured, possible
+                if not compare:
+                    continue
+                if all(min(row.losses) > 0 for row in rows):
+                    result.notes.append(f"Review {key}: worse on every request")
+                if result.rounds == 1 and loss >= limit / 2:
+                    status = "unfinished"
+                # With both losses positive, their mean already exceeds half their difference.
+                elif result.rounds == 2 and min(effects) > 0 and loss > pooled and loss >= limit / 2:
+                    status = "regression"
+                elif loss + width >= limit:
+                    status = "inconclusive"
+                if claim and PRIMARY[claim][0] in cases and PRIMARY[claim][1] == key:
+                    threshold = -sign * math.log1p(-sign * gain / 100)
+                    if loss + width < -threshold:
+                        result.benefit = "improved"
+                    elif loss - width >= -threshold:
+                        result.benefit = "no meaningful gain"
+            if status in ("regression", "unfinished") or (status and result.regression == "no regression shown"):
+                result.regression = status
+    result.repeat = result.regression == "unfinished"
     if result.repeat and claim:
         result.benefit = "inconclusive"
     return result

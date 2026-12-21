@@ -1251,7 +1251,7 @@ def _recover_reservation(directory: Path, tracker: HostGuard) -> Boundary:
     charged = start["boundary"]["pages"] + stop_pages - pages
     require(charged >= total, "reservation swap counter reset")
     if not detection.exists(follow_symlinks=False) and charged > tracker.swap_limit:
-        raise ValueError("swap since the last record exceeds the limit; start a new check")
+        raise ValueError("total swap exceeds the limit; start a new check")
     return Boundary(False, elapsed, charged)
 
 

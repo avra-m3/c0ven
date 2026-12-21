@@ -52,6 +52,10 @@ def test_missing_stop_charges_all_swap_until_recovery(tmp_path: Path):
         recover(tmp_path, replace(tracker, swap_limit=809))
     (tmp_path / "detected.json").write_bytes(encode(dict(boot_ns=1, pswpout=123)))
     assert verify._recover_reservation(tmp_path, tracker).pages == 33  # pyright: ignore[reportPrivateUsage]
+    for record in (dict(boot_ns=1), dict(boot_ns=1, pswpout=99), dict(boot_ns=1, pswpout=901)):
+        (tmp_path / "detected.json").write_bytes(encode(record))
+        with pytest.raises(ValueError, match="invalid stop counter"):
+            recover(tmp_path, tracker)
 
 
 def _plan(

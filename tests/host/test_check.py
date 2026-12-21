@@ -152,7 +152,9 @@ def test_apart_needs_every_run_of_one_arm_to_beat_every_run_of_the_other():
     assert apart([10.0, 10.2, 10.1, 10.3], [9.8, 10.1, 9.7, 9.9]) == 0
 
 
-@pytest.mark.parametrize(("times", "count"), [([12.46, 10], 4), ([11, 11, 11, 11], 8), ([20.1], 2)])
+@pytest.mark.parametrize(
+    ("times", "count"), [([10.5, 10], 4), ([12.46, 10, 10, 10], 8), ([11, 11, 11, 11], 8), ([20.1], 2)]
+)
 def test_quick_round_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, times: list[float], count: int):
     runner = parse_check(monkeypatch, tmp_path)
     legs: list[str] = []
@@ -161,7 +163,7 @@ def test_quick_round_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, time
     def served(arm: str, *_: object, **kwargs: object) -> Run:
         legs.append(arm)
         duration = 10 if arm == "A" else next(delays)
-        return run(arm, {"short": 6, "four": duration, "mixed": duration if count == 8 else 13})
+        return run(arm, {"short": 6, "four": duration, "mixed": duration if times[-1] == 11 else 13})
 
     with patch.object(runner, "fingerprint", return_value={}), patch.object(runner, "served", side_effect=served):
         if times[-1] == 10:
@@ -249,6 +251,10 @@ def test_same_code_screen_keeps_hard_limits_without_repeating(tmp_path: Path, mo
         serve.return_value = run("B", dict.fromkeys(check.QUICK, 21.0))
         with pytest.raises(check.Stop, match="against A"):
             runner.step3()
+        runner.impact = check.verify_judge.UNKNOWN
+        with patch.object(runner, "round", return_value=[stored] * 4) as fresh:
+            runner._first_quick()  # pyright: ignore[reportPrivateUsage]
+            fresh.assert_called_once_with("deployed", check.QUICK)
 
 
 def test_draft_acceptance_uses_only_this_scenarios_verified_tokens():

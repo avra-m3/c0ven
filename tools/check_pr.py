@@ -160,11 +160,11 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
         status += " (Mock run. No hardware results.)"
     finding = {
         "hard stop": "the long prompt exceeded its time limit",
-        "regression": "both rounds show a group loss",
+        "regression": "both rounds show a loss",
         "unfinished": "the requested repeat is missing",
         "inconclusive": "the measurements could not rule out a slowdown",
         "not compared": "the serving code matched, so timings are for reference",
-        "no regression shown": f"no loss of {margin:g}% or more shown",
+        "no regression shown": f"no group loss of {margin:g}% or more shown; no scenario crossed its guard",
     }.get(result["regression"], "there is no speed verdict")
     if claim and result["benefit"] != "improved":
         finding += "; speed claim not confirmed"
@@ -215,6 +215,17 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
                 loss, upper = decision["overall"][metric]
                 change = -float(loss) if metric == "decode_tps" else float(loss)
                 changes.append(f"| {cases} | {label} | {change:+.2f}% | {max(0.0, float(upper)):.2f}% |")
+            for scenario, measures in decision.get("scenarios", {}).items():
+                if metric not in measures:
+                    continue
+                loss, upper, guard = measures[metric]
+                name = _name(scenario)
+                change = -float(loss) if metric == "decode_tps" else float(loss)
+                changes.append(f"| {name} guard | {label} | {change:+.2f}% | {max(0.0, float(upper)):.2f}% |")
+                if guard in ("regression", "unfinished", "inconclusive"):
+                    flags.append(f"{name} {label}: {guard} ({float(loss):+.2f}% loss).")
+                elif float(loss) >= margin and reason not in verify_judge.UNCHANGED:
+                    flags.append(f"{name} {label}: {float(loss):.2f}% loss, not confirmed by the scenario guard.")
             if f"Review {metric}: worse on every request" in decision["notes"]:
                 reasons.append(f"{cases}: review {label}, worse on every request.")
         for note in decision["notes"]:
@@ -335,8 +346,8 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
             "",
             "### Performance",
             "",
-            f"Group margin: {margin:g}%. This check catches large slowdowns across requests. "
-            "It can miss one around 5% and often misses smaller ones.",
+            f"Group margin: {margin:g}%. Noise can cause a false alarm or hide a slowdown, even one of 10%. "
+            "A scenario median can hide a large loss on one request. Check the individual rows.",
             "Higher decode speed and lower first-token time are better. Possible loss is an estimate.",
             "",
         ]
@@ -352,7 +363,8 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
             "",
             "<details><summary>All observations and tests</summary>",
             "",
-            "Upper estimates use pooled same-arm differences and a half-margin floor, not confidence limits.",
+            "Upper estimates use pooled same-arm differences and a half-margin floor. "
+            "Scenario guards use twice the allowance. These are not confidence limits.",
             "",
         ]
     )

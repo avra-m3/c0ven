@@ -1171,6 +1171,7 @@ class Check:
                 self.impact, paired = verify_judge.impact(self.a, self.b)
                 if self._configured.get(self.a) != self._configured.get(self.b):
                     self.impact = verify_judge.DRAFT
+                    paired = ["long", "long-two"]
                 self.paired = tuple(paired)
             self.input_digests = digests
         except ImportError as exc:
@@ -1195,7 +1196,8 @@ class Check:
         self.encoder_cases = list(state["encoder"])
         self._requested = state["requested"]
         self._configured = {Path(tree): config for tree, config in state["configured"].items()}
-        self.impact, self.paired = state.get("impact", verify_judge.UNKNOWN), tuple(state.get("paired", ()))
+        self.impact = state.get("impact", verify_judge.UNKNOWN)
+        self.paired = tuple(state.get("paired", ("long", "long-two")))
 
     def _test_inputs(self, digests: fixtures.Digests) -> None:
         from engine.models import qwen_family  # noqa: PLC0415

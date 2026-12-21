@@ -5,6 +5,7 @@ import math
 import subprocess
 from argparse import Namespace
 from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 from statistics import mean
 from unittest.mock import patch
@@ -76,8 +77,8 @@ def test_same_code_false_alarm_and_miss():
             for request in leg.requests:
                 request["decode_tps"] *= 0.95
     miss = judge(legs[:4], UNKNOWN)
-    assert not miss.repeat
-    assert miss.regression == "no regression shown"
+    assert miss.repeat
+    assert miss.regression == "unfinished"
     assert miss.overall["decode_tps"] == pytest.approx((2.25, 4.72), abs=0.005)
     assert judge(legs, UNKNOWN).regression == "no regression shown"
 
@@ -144,7 +145,7 @@ def test_each_request_in_isolation(shorter: bool):
         scenario, name = row["scenario"], row["id"]
         runs = perturb("one", 10, shorter, (scenario, name))
         result = judge(runs[:4], UNKNOWN)
-        assert not result.repeat
+        assert result.repeat == (scenario == "short")
         (hit,) = [
             m
             for m in result.metrics
@@ -154,6 +155,60 @@ def test_each_request_in_isolation(shorter: bool):
             visible.append((scenario, name))
     assert len(visible) == 8
     assert ("four", "agent-turn1") not in visible
+
+
+@pytest.mark.parametrize("scenario", [*check.QUICK, "long"])
+@pytest.mark.parametrize("metric", ["decode_tps", "ttft"])
+@pytest.mark.parametrize("percent", [10, 25, 50])
+def test_whole_scenario_loss(scenario: str, metric: str, percent: int):
+    runs = perturb("long" if scenario == "long" else "all", 0, False)
+    for leg in runs:
+        for row in leg.requests:
+            row.update(ttft=1.0, decode_tps=100.0)
+            if leg.arm == "B" and row["scenario"] == scenario:
+                row[metric] *= 1 + (percent if metric == "ttft" else -percent) / 100
+    first, final = judge(runs[:4], UNKNOWN), judge(runs, UNKNOWN)
+    if scenario == "long" and metric == "ttft":
+        assert first.regression == final.regression == "hard stop"
+        return
+    if scenario != "long":
+        assert final.overall[metric][0] == 0
+    assert first.repeat
+    assert first.code == NEEDS_DECISION
+    assert not final.repeat
+    assert final.code == 1
+    loss, upper, status = final.scenarios[scenario][metric]
+    assert loss == pytest.approx(percent)
+    assert upper > loss
+    assert status == "regression"
+
+
+def test_repeat_must_confirm_the_same_loss():
+    runs = perturb("all", 0, False)
+    for i, leg in enumerate(runs):
+        for row in leg.requests:
+            row.update(ttft=1, decode_tps=100 if leg.arm == "A" else 70 if i < 4 else 105)
+    assert judge(runs[:4], UNKNOWN).repeat
+    final = judge(runs, UNKNOWN)
+    assert final.overall["decode_tps"][0] > 10
+    assert final.regression == "inconclusive"
+    assert final.code == NEEDS_DECISION
+
+
+def test_noisy_scenario_alone_can_prevent_a_clean_verdict():
+    runs = perturb("all", 0, False)[:4]
+    for leg in runs:
+        for row in leg.requests:
+            row.update(ttft=1, decode_tps=100)
+    runs[0].requests[0]["ttft"] = 0.85
+    runs[3].requests[0]["ttft"] = 1 / 0.85
+    decision = judge(runs, UNKNOWN)
+    loss, upper, status = decision.scenarios["short"]["ttft"]
+    assert loss == pytest.approx(0)
+    assert upper > 25
+    assert status == "inconclusive"
+    assert not decision.repeat
+    assert decision.code == NEEDS_DECISION
 
 
 def test_only_the_disputed_long_group_repeats():
@@ -213,7 +268,7 @@ def test_public_verdict_uses_only_safe_fields(tmp_path: Path):
         "84.530",
         "output lengths differ",
         "Loss still possible",
-        "can miss one around 5%",
+        "can hide a large loss on one request",
     ):
         assert expected in text.split("<details>")[0]
 
@@ -252,7 +307,7 @@ def test_affected_plan_and_partial_output(tmp_path: Path, capsys: pytest.Capture
         verify.main(args)
     capsys.readouterr()
     inputs = json.loads((out / "offline.json").read_bytes())["inputs"]
-    assert set(inputs["mandatory"]) == set(check.QUICK)
+    assert set(inputs["mandatory"]) == {*check.QUICK, "long", "long-two"}
     assert inputs["margin"] == 7
     verify.main(["report", str(out), "--format", "pr"])
     text = capsys.readouterr().out
@@ -322,6 +377,11 @@ def test_report_names_noisy_requests_and_unfinished_repeat(tmp_path: Path):
     runner.verdict = "running"
     runner.runs = perturb("all", 5, False)[:4]
     runner.decisions = [judge(runner.runs, UNKNOWN)]
+    complete = verify_report._assessment(  # pyright: ignore[reportPrivateUsage]
+        {}, [asdict(runner.decisions[0])], runner.runs, [], failed=False, complete=True, gaps=[]
+    )
+    assert complete["coverage"] == "partial"
+    assert complete["exit_code"] == NEEDS_DECISION
     verify_report.write_check(runner)
     text = (tmp_path / "pr.md").read_text()
     assert "**Needs a decision (Partial)**" in text
@@ -331,7 +391,38 @@ def test_report_names_noisy_requests_and_unfinished_repeat(tmp_path: Path):
     runner.runs = saved("rounds")[:4]
     runner.decisions = [judge(runner.runs, UNKNOWN)]
     verify_report.write_check(runner)
-    assert "no loss of 5% or more shown" in (tmp_path / "pr.md").read_text()
+    assert "no group loss of 5% or more shown" in (tmp_path / "pr.md").read_text()
+    runner.runs = saved("rounds")
+    for leg in runner.runs:
+        if leg.arm == "B":
+            for row in leg.requests:
+                if row["scenario"] == "four":
+                    row["decode_tps"] /= 2
+    runner.decisions = [judge(runner.runs, UNKNOWN)]
+    verify_report.write_check(runner)
+    text = (tmp_path / "pr.md").read_text()
+    assert "four decode: regression" in text.split("### Tested on")[0]
+    assert "| four guard | decode |" in text
+    assert "no group loss" not in text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "engine/scheduler.py",
+        "core/models/qwen4/attention.cpp",
+        "kernels/quant/moe.cl",
+        "CMakeLists.txt",
+        "tools/check_new.py",
+        "docs/model/manifest.json",
+        "unknown.xyz",
+    ],
+)
+def test_affected_pairs_both_long_groups_for_each_change(tmp_path: Path, path: str):
+    with patch("tools.verify_judge._sources", side_effect=[{}, {path: "new"}]):
+        reason, paired = impact(tmp_path, tmp_path, mock=True)
+    assert reason != SAME
+    assert paired == ["long", "long-two"]
 
 
 def test_serving_inputs(tmp_path: Path):
@@ -352,7 +443,8 @@ def test_serving_inputs(tmp_path: Path):
         commit(tree, "VERSION")
         commit(tree, "core/tests/example.cpp")
         commit(tree, ".gitignore")
-    assert impact(a, b) == (UNKNOWN, [])
+    paired = ["long", "long-two"]
+    assert impact(a, b) == (UNKNOWN, paired)
     for tree in (a, b):
         (tree / ".gitignore").write_text("build/\n")
         subprocess.run(
@@ -363,7 +455,7 @@ def test_serving_inputs(tmp_path: Path):
         (tree / "build").mkdir()
         (tree / "build/CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n")
     assert impact(a, b) == (SAME, [])
-    for p in ("docs/TESTING.md", "LICENSE", ".github/workflows/ci.yml", "reference/messages.jsonl"):
+    for p in ("docs/TESTING.md", "LICENSE", ".github/workflows/ci.yml", "reference/messages.jsonl", "tools/check.py"):
         commit(b, p)
     assert impact(a, b) == (SAME, [])
     cache = b / "build/CMakeCache.txt"
@@ -374,7 +466,7 @@ def test_serving_inputs(tmp_path: Path):
         "CMAKE_CXX_FLAGS:STRING=-g",
     ):
         cache.write_text(initial + line + "\n")
-        assert impact(a, b)[0] == "Different build settings"
+        assert impact(a, b) == ("Different build settings", paired)
     cache.write_text(initial)
     compiler = b / "build/CMakeFiles/4.2/CMakeCXXCompiler.cmake"
     compiler.parent.mkdir(parents=True)
@@ -383,7 +475,7 @@ def test_serving_inputs(tmp_path: Path):
     for tree in (a, b):
         (tree / "build/core").mkdir()
         (tree / "build/core/libengine.so").write_bytes(b"same")
-    assert impact(a, b) == (IDENTICAL, [])
+    assert impact(a, b) == (IDENTICAL, paired)
     (b / "build/core/libengine.so").write_bytes(b"other")
     assert impact(a, b)[0] == "Different serving binaries"
     (b / "build/core/libengine.so").write_bytes(b"same")
@@ -393,7 +485,7 @@ def test_serving_inputs(tmp_path: Path):
     commit(b, "unknown.xyz")
     assert impact(a, b, mock=True)[0] != SAME
     commit(b, "engine/scheduler.py")
-    assert impact(a, b)[1] == []
+    assert impact(a, b)[1] == paired
     commit(b, "core/models/qwen4/prompt.cpp")
     assert impact(a, b)[1] == ["long", "long-two"]
     commit(b, "uv.lock")

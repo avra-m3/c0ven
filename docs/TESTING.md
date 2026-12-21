@@ -342,10 +342,15 @@ must match in bytes.
 certify a change. `standard` runs the three quick scenarios. `extended` adds the same-tokens, long, long-two and
 one-card boundaries. `investigation` takes an explicit `--cases` list and requires `--target`.
 
-`affected` starts with `standard`. It adds paired `long` and `long-two` for prompt work: paths under
-`frontend/`, `engine/`, `core/` or `kernels/` containing `prompt`, `prefill`, `chunk` or `prefix`,
-and `kernels/gemm*`. For a change outside those paths, a prompt or near-full claim adds only its
-named group. The plan fixes these groups before testing.
+`affected` starts with `standard` and adds paired `long` and `long-two`. Unknown inputs need both.
+This includes changes to the scheduler, model code, kernels, build flags and dependencies.
+Omit the pairs only when the builds match and all changed files are on this list:
+
+- `VERSION`, `README.md`, `AGENTS.md`, `CLAUDE.md` and `LICENSE`.
+- `tests/`, `core/tests/`, `.github/`, `reference/` and `docs/` except `docs/model/`.
+- The offline tools named in [`_OFFLINE_TOOLS`](../tools/verify_judge.py). A new tool needs both pairs.
+
+A prompt or near-full claim always adds its named group. The plan fixes the selection before testing.
 Use `plan --check` for the full check with automatic confirmation. It keeps the required edges, even
 when the change does not need paired timings for them.
 
@@ -728,14 +733,17 @@ against stored main suffice for the quick checks. The grouping control uses the 
 The direct check and the piece workers use the same rule. The runner compares the two clean Git trees,
 including the dependency lock. Tests, licence, CI, reference files and docs outside `docs/model/` do
 not change serving. Build settings include compiler records, tool versions and the ggml path.
-Byte-identical engine libraries and kernels settle the native comparison even when build settings
-differ. The report says which inputs decided it. The servers get the same engine flags. The loaded
+Byte-identical engine libraries and kernels can settle the native comparison even when build settings
+differ. Embedded checkout paths can make binaries differ even with matching sources. The
+[case selection](#suites-scenarios-and-the-time-budget) still accounts for changed files and build settings.
+The servers get the same engine flags. The loaded
 drafter must match the selected one on both sides. Matching serving inputs get observations without a speed
 verdict or repeat. Unknown inputs count as changed. A missing drafter observation cannot prove a gain.
 
 Set `--margin PERCENT` before the run (default 5, one part in twenty of throughput or waiting time).
-The plan fixes the margin. A clean result means no loss of that size or more was shown. This check catches
-large slowdowns across requests. It can miss a slowdown around 5% and often misses smaller ones.
+The plan fixes the margin. A clean result means the group showed no loss of that size and no scenario
+crossed its guard. Noise can hide a slowdown of 5% or even 10%. A median can hide a much larger loss
+on a single request. Conversely, two noisy rounds can report a regression on identical code.
 
 Each group has two measures: decode speed and time to first token. Match requests by scenario, ID, mode
 and input length. For each request average the two paired log ratios in ABBA order, A/B for speed and B/A
@@ -751,18 +759,30 @@ allowance back to percentages. The possible loss is an estimate, not a confidenc
 Repeat the group once if either loss reaches half its log margin. A missing repeat leaves the result
 unfinished. A regression needs a loss in both rounds on the same measure, with the average above the
 allowance and at least half the log margin. Otherwise the result is inconclusive if either possible
-loss reaches the margin. The [hard limits](#checking-a-change) still apply.
+loss reaches the margin.
+
+Each scenario also has a guard on both measures. Use the same calculation on just its requests, with
+twice the allowance because several scenarios can raise an alarm. A loss reaching both the margin
+and this wider allowance asks for the group's one repeat. It is a scenario regression if both rounds
+are worse on that measure and their average still reaches both thresholds. The group result can
+stop the check even when no scenario does.
+
+Even with noisy timings, repeat on a measured scenario loss of twice the log margin or 25%, whichever
+comes first. If that loss remains unconfirmed after the repeat, the result is inconclusive. A possible
+scenario loss of 25% or more also prevents a clean result. These rules apply to the measured rows:
+variation may mask the underlying change, and no verdict covers skipped workloads.
+The [hard limits](#checking-a-change) still apply.
 
 `--min-gain PERCENT` sets the minimum useful improvement for a named claim (default zero). The group
 gain must beat it after subtracting the same allowance. A claim alone never triggers a repeat.
 Review a measure worse on every request, even by a little. Individual changes, total time, gaps and
-drafting counters provide context. They do not decide the group result or request another round.
+drafting counters provide context. The single request in `short` is also its scenario median.
 The report names requests whose observed main range spans a 10% drop in speed or rise in waiting time.
 
 A regression stops the check and exits 1. An inconclusive result, an unfinished repeat in a fixed
 suite or an unconfirmed claim lets the remaining work run. The last worker, `run`, `resume` or
 the direct check then exits 4 (**needs a decision**). Clean or unchanged serving inputs exit 0
-if the tests pass and any claim is confirmed. Coverage stays partial when a test is left out.
+if the tests pass and any claim is confirmed. A skipped test or missing repeat leaves coverage partial.
 
 | Configuration | Flags |
 | --- | --- |
