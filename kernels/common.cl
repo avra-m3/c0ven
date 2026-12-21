@@ -112,6 +112,13 @@ __kernel void hc_write_bf16(__global ushort *R, uint width, uint streams, __glob
   }
 }
 
+// Match wg_sum's order across subgroups. The fused readers never overwrite these partials.
+static inline float hc_finish_rms(__local const float *red, uint width, float eps) {
+  float ss = 0.0f;
+  for (uint i = 0; i < get_num_sub_groups(); ++i) ss += red[i];
+  return rsqrt(ss / (float)width + eps);
+}
+
 // Specialized 1-reader fused hc_write + hc_read_norm: subgroup-parallel exp() broadcast, single-barrier RMS.
 REQD_SG __kernel void hc_write_read_norm_1(
     __global ushort *R, uint width, uint streams,
@@ -165,8 +172,7 @@ REQD_SG __kernel void hc_write_read_norm_1(
   ss1 = sub_group_reduce_add(ss1);
   if (lane == 0u) red[sg_id()] = ss1;
   barrier(CLK_LOCAL_MEM_FENCE);
-  const uint nsg = get_num_sub_groups();
-  float rs1 = rsqrt(sub_group_reduce_add(lane < nsg ? red[lane] : 0.0f) / (float)width + eps);
+  const float rs1 = hc_finish_rms(red, width, eps);
   k = 0;
   for (uint i4 = lid; i4 < n4; i4 += get_local_size(0), ++k) {
     ushort4 gv = vload4(i4, gamma1);
@@ -243,8 +249,7 @@ REQD_SG __kernel void hc_write_read_norm_bf16(
     if (lane == 0u) red[16u + sg_id()] = ss2;
   }
   barrier(CLK_LOCAL_MEM_FENCE);
-  const uint nsg = get_num_sub_groups();
-  float rs1 = rsqrt(sub_group_reduce_add(lane < nsg ? red[lane] : 0.0f) / (float)width + eps);
+  const float rs1 = hc_finish_rms(red, width, eps);
   k = 0;
   for (uint i4 = lid; i4 < n4; i4 += get_local_size(0), ++k) {
     ushort4 gv = vload4(i4, gamma1);
@@ -253,7 +258,7 @@ REQD_SG __kernel void hc_write_read_norm_bf16(
     vstore4((ushort4)(f32_to_bf16(o.s0), f32_to_bf16(o.s1), f32_to_bf16(o.s2), f32_to_bf16(o.s3)), i4, norm1 + base);
   }
   if (reader2) {
-    float rs2 = rsqrt(sub_group_reduce_add(lane < nsg ? red[16u + lane] : 0.0f) / (float)width + eps);
+    const float rs2 = hc_finish_rms(red + 16, width, eps);
     k = 0;
     for (uint i4 = lid; i4 < n4; i4 += get_local_size(0), ++k) {
       ushort4 gv = vload4(i4, gamma2);
