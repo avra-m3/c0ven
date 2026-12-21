@@ -15,7 +15,7 @@ import gguf
 from tokenizers import Tokenizer
 
 import protocol
-from frontend.template import ChatTemplate
+from frontend.template import ChatTemplate, TekkenTemplate
 from frontend.tokenizer import from_json, from_vocabulary
 
 
@@ -23,7 +23,7 @@ from frontend.tokenizer import from_json, from_vocabulary
 class Model:
     name: str
     tokenizer: Tokenizer
-    template: ChatTemplate
+    template: ChatTemplate | TekkenTemplate
     stop_ids: frozenset[int]
     """Tokens that end the output and are not shown: the end of a turn and the end of text."""
     defaults: protocol.Settings
@@ -63,6 +63,10 @@ def _stop_ids(tokenizer: Tokenizer, *ids: object) -> frozenset[int]:
     return frozenset(out)
 
 
+def _is_tekken(path: Path) -> bool:
+    return path.name == "tekken.json"
+
+
 def load(
     gguf_path: Path | None,
     tokenizer_json: Path | None = None,
@@ -70,9 +74,20 @@ def load(
     name: str | None = None,
 ) -> Model:
     if gguf_path is None:
-        if tokenizer_json is None or chat_template is None:
+        if tokenizer_json is None:
             raise ValueError("without a GGUF file, give both tokenizer.json and the chat template")
         tokenizer = from_json(tokenizer_json)
+        if chat_template is None:
+            if not _is_tekken(tokenizer_json):
+                raise ValueError("without a GGUF file, give both tokenizer.json and the chat template")
+            template: ChatTemplate | TekkenTemplate = TekkenTemplate(tokenizer)
+            return Model(
+                name or tokenizer_json.parent.name,
+                tokenizer,
+                template,
+                frozenset({template.eos}),
+                protocol.Settings(),
+            )
         return Model(
             name or tokenizer_json.parent.name,
             tokenizer,

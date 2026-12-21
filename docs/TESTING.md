@@ -388,6 +388,36 @@ prompt stops preflight.
 After warm-up, `results.jsonl` records the draft layer's and lookup's accepted and verified token counts for each
 scenario, from `/metrics` before and after its requests; the rate is null if no drafts were verified.
 
+The check opens `events.jsonl` and server logs for the owner only (0600). Existing files must be regular files
+owned by the caller, with one link. The check refuses symbolic links. It appends version 1 events under a plan
+hash and a new attempt number per invocation. Each fresh server is one leg. A standalone leg has its own block.
+The start event records the requested drafter and the kind and path verified for that arm, separate from the CTest inputs.
+The end event reads the drafting flag from the native core's load log and the drafter provider from the core's
+`engine: drafter:` line. A single load with drafting disabled establishes `actual_drafter: "off"`; a single load
+whose log names DFlash or MTP establishes that provider. Missing or ambiguous observations leave the flag and
+provider unknown. The engine's fit rows give placement and memory use where available.
+
+Request events include the SHA-256 of the posted bytes, the output deltas (including tool calls), their SHA-256
+as compact JSON with sorted keys, and the server's usage object. Missing usage leaves the token count and rates
+unknown. The client times output chunks, which can contain several tokens. Gap percentiles use nearest rank
+(round the percentile times the sample count up). When `C0VEN_TOKEN_TIMING=1` (the check sets it; the front end
+leaves it off by default), the front end records nearest-rank percentiles of the gaps between token chunks it
+receives, labelled as front-end receive gaps rather than emission times. The prompt piece sizes the engine
+reports are recorded whether or not the variable is set. The check sends a bounded request id
+header, reads them back from `/metrics`'s recent entries and writes them on the request event. Missing or
+malformed values stay null, and a concurrent scenario leaves its aggregate prompt piece order unknown.
+
+The check writes the buffered requests after the second `/metrics` read. One `scenario_counters` event holds
+both snapshots, including page faults, and the shared work. Counter differences require the same engine PID
+and process start time. Expert swap time is separate from host swap-out. The group rate divides all completion
+tokens by the time from earliest send to latest finish. The summary keeps the slowest request time.
+
+The check also writes `host-<run>.json` for each leg with the requested device count, affinity mask and observed
+engine card rows, and `metrics-<run>-<scenario>.json` with the raw before and after snapshots, so later legs do
+not overwrite earlier ones. The offline readers still accept the older `host.json` and `metrics-<scenario>.json`
+names. Server logs keep the startup fit rows, placement, backing, peer or host-staged exchange, SPIR-V fallback
+and drafter lines. `tools.verify_execution` reads these files and the events; unknown fields stay unknown.
+
 The check writes each request and each run's swap and lowest `MemAvailable` to `results.jsonl`, and `summary.md`:
 the steps with their verdicts and a table of every run (arm, configuration, start time, each scenario's time, first
 token and decode rate), for the change's record. The host tests check the verdicts
@@ -397,6 +427,10 @@ token and decode rate), for the change's record. The host tests check the verdic
 
 [`python -m tools.check_report`](../tools/check_report.py) reads saved check directories and reports slowdowns,
 failures and missing tests. It never starts a server, runs tests or decides whether to merge a change.
+
+Request rows and stored baselines marked `decode_policy: "complete"` require a rate for every request in
+the scenario. If a leg lacks a rate, the report keeps the measured values but leaves the arm's decode median
+and the comparison blank. Unmarked archives reproduce the mean of the available nonzero rates.
 
 ```bash
 python -m tools.check_report check-one --also check-two --inventory tests.json --out report
@@ -413,3 +447,62 @@ commit ID to `--head` to flag a report that tested a different commit.
 
 Exit code 0 means the report was produced, even if the saved check failed or stopped early. Invalid arguments,
 an invalid inventory, a directory with no recognized evidence or a file read or write error give exit code 2.
+
+### Replay, controlled tape and paired costs
+
+[`tools.verify_replay`](../tools/verify_replay.py) is the replay state machine. Fixed-history mode sends each
+recorded request body unchanged, keeps the injected delay separate from engine response time and records a break
+when the generated answer differs from the next recorded history. Closed-loop mode follows the model's own tool
+calls against a deterministic saved fixture, validates each call, returns only its matching saved result and
+stops on wrong or unsupported calls. Wrong calls, unsupported branches and truncation stop credit separately.
+Sampling flags are copied from the supplied body unchanged. The host tests drive both modes with fake streams.
+
+[`tools.verify_tape`](../tools/verify_tape.py) checks a controlled continuation and saved-state restore experiment.
+Each step records the scores the model gave candidate next tokens before choosing one (and, when observed, the
+guessed tokens proposed before it). Comparisons are exact. They reject observed differences in positions, tokens,
+scores, guessed-token state and proposals, work, placement, prompt pieces and memory backing. A restored run must
+show the engine's restore counter move and must not recompute the whole prefix. The experiment needs a second
+uninterrupted X and a second uninterrupted Y, the controls, from the same process. If either control differs from
+its first uninterrupted run, exact comparisons cannot tell a bad restore from ordinary run-to-run variation, and the
+outcome is `unknown`. Fresh Y is the first run after the model loads, so its control also catches a first run that
+differs from later ones. The engine is only reproducible with
+[ADR-0016](adr/0016-how-a-change-is-judged.md)'s switches (`--deterministic`), so a run without them will usually
+end there. Fresh Y and its control run on clean pages before X leaves its tail in the pages. Y is then
+restored from X's checkpoint and compared with fresh Y, X is restored after Y and compared with fresh X, and a
+second X restore is checked too. Missing scores or other unobserved evidence also give `unknown`, which is distinct
+from `different`, and neither gives a break-even number. Identities bind the arm, binary, model, tokenizer, prefix,
+settings and device layout, so cross-arm reuse is rejected. The cost profile pays the model load once per arm, the
+checkpoint save once on the reuse arm from the saving run, and the remaining costs per continuation; it reports the
+break-even continuation count when the outcome is equivalent. Saved-state reuse stays diagnostic only and is
+disabled for acceptance: restore resets drafting and omits the last row's scores.
+
+[`tools.verify_costs`](../tools/verify_costs.py) defines paired text-only and image cases under default card-to-card
+transfers and transfers staged through host memory, separating first image encoding, repeated encoding and cached
+prompt reuse. A sample's transfer mode, phase, encoder time and cache use must be observed from the run; case labels
+are never copied into samples. A pair with any missing or mismatched observation is blocked: it gets no comparison,
+so it shows neither labels nor a time difference, and its problems are listed with the matrix's issues. The engine
+reports no encode phase and no encoder time, so a live run can observe only cache hits, from cached tokens; first
+and repeated encoding stay blocked. Timing collection enabled and disabled is compared only on identical builds.
+
+[`tools.verify_picks`](../tools/verify_picks.py) parses the core's diagnostic `ENGINE_AUDIT_PICKS=1` `PICK` lines
+into typed `Pick` events carrying the caller's request identity. The flag is off by default and diagnostics only;
+when off, the core checks one cached boolean per sample and formats nothing. At each token-sampling point in the
+core's sampling routine (`produce()`), the core writes the candidate token scores (logits) before the sampled token
+advances. It does not log scores for forced input rows or for guessed tokens emitted outside `produce()`, and the
+Engine interface cannot force a token other than the model's sample.
+
+[`tools.verify_live`](../tools/verify_live.py) holds the adapters that turn a live `Engine` tape, measured request
+results and binary hashes into `RunEvidence`, `ImageSample` and `OverheadSample` records without filling missing
+observations. `EngineTape` requires drafting off. It refuses a configuration with a drafter, and it also raises if
+the engine's draft counters move during a run, so an engine opened elsewhere with drafting cannot pass. With drafting
+off there is no guessed-token state or proposal, so those fields are recorded as observed empty. Processed and
+prefill rows come from the engine's prompt-row counters, prompt pieces from the row counts of the engine's
+prompt-pass timing records for the continuation (unobserved when it kept none), and placement from end-of-run engine
+counters. The engine has no reset counter, so resets are recorded as unobserved and do not block a result. The
+diagnostic score log is enabled only in scored runs; each run's `PICK` lines are captured separately, other stderr
+is forwarded, and matching scores are attached to sampled token steps under that run's request identity. A step
+without a matching `PICK` line keeps `scores=None` and comparisons give an unknown outcome. Because `PICK` formatting
+runs under the engine lock, timed runs use `audit_picks=False`; a separate scored run with `audit_picks=True`
+supplies steps and scores, merged by `merge_scored`, which raises when the two runs did not observe the same state
+and tokens. The image adapter never reads transfer mode, phase or encoder time from result labels; callers pass them
+only when observed.

@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "load/safetensors.h"
 #include "models/qwen4exp/model.h"
 #include "test_util.h"
 #include "util/json.h"
@@ -54,6 +55,15 @@ int main() {
   EXPECT(throws("[1] 2"), "text after the value");
   EXPECT(throws("{\"a\": \"\\u00e9\"}"), "an escape past ASCII");
   EXPECT(throws("[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[["), "nesting past 64");
+  {
+    bool dup = false;
+    try {
+      parse_json(R"({"a": 1, "a": 2})", true);
+    } catch (const std::runtime_error &) {
+      dup = true;
+    }
+    EXPECT(dup, "duplicate key rejected");
+  }
 
   const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("json_test." + std::to_string(getpid()));
   std::filesystem::create_directories(dir);
@@ -88,6 +98,27 @@ int main() {
       refused = true;
     }
     EXPECT(refused, "the split layout");
+  }
+  {
+    const auto st_dir = dir / "st";
+    std::filesystem::create_directories(st_dir);
+    std::ofstream(st_dir / "params.json") << R"({"vocab_size": 32})";
+    std::ofstream(st_dir / "consolidated.safetensors.index.json")
+        << R"({"metadata": {"total_size": 8}, "weight_map": {"w": "consolidated-00001.safetensors"}})";
+    const std::string hdr = R"({"w": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]}})";
+    const uint64_t hlen = hdr.size();
+    {
+      std::ofstream f(st_dir / "consolidated-00001.safetensors", std::ios::binary);
+      f.write(reinterpret_cast<const char *>(&hlen), 8);
+      f.write(hdr.data(), std::streamsize(hdr.size()));
+      const char payload[8]{};
+      f.write(payload, 8);
+    }
+    const engine::SafetensorsSource src(st_dir);
+    EXPECT(src.params.at("vocab_size").number == 32, "safetensors params.json");
+    const auto st = src.read();
+    EXPECT(st.paths.size() == 1 && st.tensors.size() == 1, "safetensors shard and tensor");
+    EXPECT(st.tensors.at("w").dtype == "BF16" && st.tensors.at("w").span.bytes == 8, "safetensors header");
   }
   std::filesystem::remove_all(dir);
 

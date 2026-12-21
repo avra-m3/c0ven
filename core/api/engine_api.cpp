@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <exception>
@@ -221,6 +222,7 @@ struct engine_ctx {
   bool retire_due = false;  // release invalidates the slot under mu; the engine thread retires its provider state
   bool stop = false;
   bool asleep = false;
+  bool audit_picks = false;  // ENGINE_AUDIT_PICKS=1 at open: log sampled candidate scores (diagnostic only)
   uint64_t checkpoint_bytes = 0;
   uint8_t *bounce = nullptr;  // pinned: a group of pages on their way to or from a file (engine_save_pages)
   uint64_t bounce_bytes = 0;
@@ -367,7 +369,19 @@ struct engine_ctx {
   // samples, emits and ends the request if it must. Under mu.
   void produce(uint32_t s, const std::vector<Candidate> &cand) {
     Slot &sl = slots[s];
-    emit_token(s, sample_p(cand, sl.settings, sl.fed, penalty_window(sl.tokens, sl.settings)).first, sl.fed);
+    const auto token = sample_p(cand, sl.settings, sl.fed, penalty_window(sl.tokens, sl.settings)).first;
+    if (audit_picks) {
+      // Record the sampled ID separately: the frontend consumes control tokens and merges byte fragments.
+      std::string scores;
+      scores.reserve(cand.size() * 24);
+      for (const auto &c : cand) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), " %d:%.9g", c.token, c.logit);
+        scores += buf;
+      }
+      std::fprintf(stderr, "PICK %u %u %d%s\n", s, sl.generated, token, scores.c_str());
+    }
+    emit_token(s, token, sl.fed);
   }
 
   // The tokens before a slot's first draft, for its penalties: what it has fed, then the token sampled last. Under mu.
@@ -1398,6 +1412,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     opt.checkpoint_huge_bytes = config->checkpoint_huge_bytes;
     if (config->flags & ENGINE_CONFIG_LIMIT_HUGE_FALLBACK) opt.huge_fallback_bytes = config->huge_fallback_bytes;
     auto e = std::make_unique<engine_ctx>();
+    if (const char *flag = std::getenv("ENGINE_AUDIT_PICKS"); flag && std::strcmp(flag, "1") == 0) e->audit_picks = true;
     e->model = opener(config->model_path, opt);
     e->image_shape = e->model->image_shape();
     const auto &li = e->model->info();

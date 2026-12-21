@@ -58,6 +58,7 @@ def test_commands_round_trip(command: protocol.Command):
         Done(3, 128, 66, 9.5, 104.25, Finish.LENGTH, 0),
         Done(4, 1, 2, 0.0, 0.0, Finish.CANCEL, 12),
         Done(5, 40, 66, 9.5, 104.25, Finish.STOP, 0, 12.125, 20, 30, 19, 7, 6),
+        Done(6, 2, 10, 1.0, 2.0, Finish.STOP, 0, pieces=(3, 7)),
         StatsReport({"plans": "12", "decode_ms": "11.250"}),
         Error(5, "the prompt is too long"),
         Error(None, "device lost"),
@@ -87,6 +88,15 @@ def test_done_line_matches_the_documented_form():
         "DONE 5 40 66 9.500 104.250 stop 3 "
         "queue_ms=12.125 steps=20 drafts=30 accepted=19 lookup_drafts=7 lookup_accepted=6"
     )
+
+
+def test_done_carries_prompt_piece_rows():
+    line = Done(6, 2, 10, 1.0, 2.0, Finish.STOP, 0, pieces=(3, 7)).encode()
+    assert line.endswith("pieces=3,7")
+    assert parse_event(line) == Done(6, 2, 10, 1.0, 2.0, Finish.STOP, 0, pieces=(3, 7))
+    for bad in ("pieces=0", "pieces=1,,2", "pieces=1,0"):
+        with pytest.raises(ProtocolError, match="piece"):
+            parse_event(f"DONE 6 2 10 1.0 2.0 stop 0 steps=1 {bad}")
 
 
 def test_done_counters_may_be_partial_or_unknown():

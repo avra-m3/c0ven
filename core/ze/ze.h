@@ -190,6 +190,30 @@ class Queue {
   ze_command_queue_handle_t queue_ = nullptr;
 };
 
+// Across lists on this thread, count synchronize() waits and optionally trace in-order launches.
+// Supply two host USM ticks per launch, alive through execution. Record and execute each list
+// once per trace segment; read the pairs in launch order after synchronization.
+struct ListProfile {
+  ListProfile(uint64_t *ticks, size_t capacity);
+  ~ListProfile();
+  ListProfile(const ListProfile &) = delete;
+  ListProfile &operator=(const ListProfile &) = delete;
+  uint64_t *ticks;
+  size_t capacity, waits = 0, dropped = 0;
+  double wait_ms = 0;
+  double card_wait_ms[2]{};
+  size_t card_waits[2]{};
+  int group = -1;
+  struct Launch {
+    int group;
+    std::string name;
+  };
+  std::vector<Launch> launches;
+
+ private:
+  ListProfile *previous;
+};
+
 // A command list on one card, either immediate (runs as appended) or regular (recorded, then executed as many times
 // as wanted on the card's queue). Each command waits for the ones before it, but in a list made with in_order false
 // the launches recorded between together(true) and together(false) may run at the same time, and the next command

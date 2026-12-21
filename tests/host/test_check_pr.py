@@ -321,7 +321,8 @@ def test_injection(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
         assert text.count(f"<!-- verification:{marker} -->") == 1
 
 
-def test_screen_and_fresh_work(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+@pytest.mark.parametrize("names", ["legacy", "per-run"])
+def test_screen_and_fresh_work(tmp_path: Path, capsys: pytest.CaptureFixture[str], names: str):
     root = tmp_path / "run"
     args = _archive(root)
     path = root / "results.jsonl"
@@ -338,7 +339,8 @@ def test_screen_and_fresh_work(tmp_path: Path, capsys: pytest.CaptureFixture[str
         (leaf / "results.jsonl").write_text("".join(json.dumps(row | {"arm": arm}) + "\n" for row in rows))
         before = {"rounds": 5, "round_ns": 1000000, "lookup_accepted": 1, "layer_accepted": 3}
         after = {"rounds": 7 if arm == "A" else 9, "round_ns": 41000000, "lookup_accepted": 2, "layer_accepted": 6}
-        (leaf / "metrics-long.json").write_text(json.dumps({"before": {"core": before}, "after": {"core": after}}))
+        metrics = "metrics-long.json" if names == "legacy" else "metrics-01-long.json"
+        (leaf / metrics).write_text(json.dumps({"before": {"core": before}, "after": {"core": after}}))
     report = _print(args, capsys)
     assert "all 2 candidate runs worse than all 2 base runs" in report
     assert "Long: no shared output" in report
@@ -346,7 +348,8 @@ def test_screen_and_fresh_work(tmp_path: Path, capsys: pytest.CaptureFixture[str
     assert "drafts kept/window | 2.000 | 1.000 | \N{MINUS SIGN}50.00%" in report
     assert "ms/window | 20.000 | 10.000 | \N{MINUS SIGN}50.00%" in report
     assert "11.000; 1.000; 3.000 | not compared" in report
-    (root / "blocks/1/long/1-A/host.json").write_text('{"devices":[{"family":"Xe-HPG","capacity_gib":8}]}')
+    host = "host.json" if names == "legacy" else "host-01.json"
+    (root / "blocks/1/long/1-A" / host).write_text('{"devices":[{"family":"Xe-HPG","capacity_gib":8}]}')
     conflict = _print(args, capsys)
     assert "different hardware" in conflict
     assert "10.000 | 8.000 | not compared" in conflict

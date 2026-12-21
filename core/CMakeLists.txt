@@ -6,13 +6,18 @@ add_library(engine_core STATIC
   api/lookup.cpp
   api/swap_cadence.cpp
   api/sampling.cpp
+  cpu/arena.cpp
   cpu/experts.cpp
   cpu/features.cpp
   cpu/multirow.cpp
+  cpu/mxfp4.cpp
+  load/backing.cpp
   load/codebooks.cpp
   load/direct.cpp
   load/gguf.cpp
+  load/mxfp8.cpp
   load/runs.cpp
+  load/safetensors.cpp
   models/open.cpp
   models/shared/qwen-family/dflash_drafter.cpp
   models/shared/qwen-family/groups.cpp

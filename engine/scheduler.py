@@ -143,6 +143,8 @@ class Request:
     """The admission's serial: the newest slot has the highest."""
     stalled_at: int | None = None
     """The position the slot waits at for a page, from its STALLED event until it has the page."""
+    pieces: list[int] = field(default_factory=lambda: [])
+    """Prompt piece row counts this request read, in order."""
     preempting: bool = False
     """It is stopped to free its pages, and goes back to the queue when it finishes."""
     chain: Chain | None = None
@@ -294,7 +296,11 @@ class Scheduler:
         if r.phase is Phase.WAITING:
             self.waiting.remove(r)
             del self.by_rid[rid]
-            return [protocol.Done(rid, len(r.written), r.given, 0.0, 0.0, protocol.Finish.CANCEL, r.reused)]
+            return [
+                protocol.Done(
+                    rid, len(r.written), r.given, 0.0, 0.0, protocol.Finish.CANCEL, r.reused, pieces=tuple(r.pieces)
+                )
+            ]
         r.cancelled = True
         return []
 
@@ -611,6 +617,7 @@ class Scheduler:
             if last:
                 self._grow_ahead(r, len(r.prompt))  # its first tokens decode without waiting for a plan
             plan.prompt.append(PromptSpan(r.slot, r.next_pos, rows, last))
+            r.pieces.append(rows)
             r.next_pos += rows
             budget -= rows
             chosen.add(r.rid)
@@ -686,6 +693,7 @@ class Scheduler:
                         st.accepted,
                         st.lookup_drafts,
                         st.lookup_accepted,
+                        tuple(r.pieces),
                     )
                 )
                 self._retire(r)

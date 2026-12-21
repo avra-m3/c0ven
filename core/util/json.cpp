@@ -10,6 +10,7 @@ namespace {
 struct Reader {
   std::string_view s;
   size_t i = 0;
+  bool reject_duplicates = false;
 
   [[noreturn]] void fail(const char *what) const {
     throw std::runtime_error(std::string("JSON: ") + what + " at byte " + std::to_string(i));
@@ -80,7 +81,12 @@ struct Reader {
         space();
         std::string key = str();
         expect(':');
-        v.object[key] = value(depth + 1);
+        Json val = value(depth + 1);
+        if (reject_duplicates) {
+          if (!v.object.emplace(std::move(key), std::move(val)).second) fail("duplicate key");
+        } else {
+          v.object[std::move(key)] = std::move(val);
+        }
       } while (take(','));
       expect('}');
     } else if (c == '[') {
@@ -125,8 +131,8 @@ const Json &Json::at(const std::string &key) const {
   return *v;
 }
 
-Json parse_json(std::string_view text) {
-  Reader r{text};
+Json parse_json(std::string_view text, bool reject_duplicates) {
+  Reader r{text, 0, reject_duplicates};
   Json v = r.value(0);
   r.space();
   if (r.i != text.size()) r.fail("text after the value");

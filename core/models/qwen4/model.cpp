@@ -286,6 +286,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   else if (mtp_shape_)
     drafter_ = std::make_unique<qwen_family::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots,
                                                         opt_.max_ctx, shape_.vocab);
+  if (drafter_) std::fprintf(stderr, "engine: drafter: %s\n", df_on_ ? "dflash" : "mtp");
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -1339,8 +1340,8 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
   }
   auto entry = model_ops::mv_entry(m.type, lanes, m.K, m.rows, W);
   auto k = kernel(card.c, mv_module(m.type, lanes, W), entry.name);
-  if (entry.compact) {
-    list.launch(k, {m.p, m.rows, act, ntok, y}, m.rows / 4, 1, 1, 64, 1, 1, signal);
+  if (entry.token_tiles) {
+    list.launch(k, {m.p, m.rows, act, ntok, y}, m.rows / 4, entry.token_tiles, 1, 64, 1, 1, signal);
     return;
   }
   uint32_t rows_per_wg = 4 * (16 / lanes);
