@@ -72,6 +72,7 @@ REQD_SG __kernel void p_gdp_conv_pack_wy(__global const ushort *x, __global cons
       if (lane == 0) red[sg] = s;
       barrier(CLK_LOCAL_MEM_FENCE);
       float inv = rsqrt((red[0] + red[1]) + (red[2] + red[3]) + 1e-6f);
+      barrier(CLK_LOCAL_MEM_FENCE);  // All four subgroups must finish reading before the next token posts.
       u0 *= inv;
       u1 *= inv;
     }
