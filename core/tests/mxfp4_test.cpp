@@ -112,7 +112,7 @@ int main() try {
 
   engine::ze::Runtime rt;
   if (rt.ncards() == 0) return 77;
-  if (rt.cards()[0].ip < 0x05000000u) return 77;  // Xe2-only kernel module
+  if (rt.cards()[0].ip_version < (20u << 22)) return 77;  // Xe2-only kernel module
   engine::ze::Library lib(rt);
   engine::ze::List L(rt, 0, engine::ze::List::immediate);
 
