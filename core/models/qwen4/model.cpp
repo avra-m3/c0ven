@@ -59,8 +59,6 @@ ze_kernel_handle_t Model::kernel(uint32_t card, const std::string &module, const
   return lib_->get(card, module, name);
 }
 
-uint32_t Model::ncards_of(const Card &card) { return card.C; }
-
 uint32_t Model::ev(uint32_t layer, uint32_t which) const { return layer * (2 * ncards_ + 2) + which; }
 uint32_t Model::ngram_ev() const { return shape_.layers * (2 * ncards_ + 2); }
 uint32_t Model::idx_ev(uint32_t attn, uint32_t c) const { return shape_.layers * (2 * ncards_ + 2) + 1 + attn * ncards_ + c; }

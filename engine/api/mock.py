@@ -393,7 +393,7 @@ class MockEngine:
             if s.stalled and change.op != PageOp.UNASSIGN:
                 s.stalled = False
 
-    def _write(self, slot: int, s: _Slot, token: int) -> bool:
+    def _write(self, s: _Slot, token: int) -> bool:
         """Process one token at the slot's next position. False if its page is not assigned."""
         position = len(s.tokens)
         physical = s.table.get(position // PAGE_CELLS)
@@ -474,7 +474,7 @@ class MockEngine:
             if not s.decoding or s.finished or slot in started:
                 continue
             assert s.pending is not None
-            if not self._write(slot, s, s.pending):
+            if not self._write(s, s.pending):
                 if not s.stalled:
                     s.stalled = True
                     self._stats = replace(self._stats, stalls=self._stats.stalls + 1)
@@ -516,7 +516,7 @@ class MockEngine:
         if last != (first + count == len(s.prompt)):
             raise PlanFault(slot, "the last flag does not match the prompt's end")
         for position in range(first, first + count):
-            if not self._write(slot, s, s.prompt[position]):
+            if not self._write(s, s.prompt[position]):
                 raise PlanFault(slot, f"prompt position {position} has no page")
         self._verify(slot, s)
         self._emit(EventKind.PROMPT_DONE, slot, len(s.tokens), count)

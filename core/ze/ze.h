@@ -131,8 +131,6 @@ class Runtime {
   std::map<void *, std::pair<void *, size_t>> cpu_maps_;  // allocation: its CPU mapping, bytes
 };
 
-class Kernel;
-
 // A module built ahead of time by ocloc, loaded on one card: its native binary, or with spirv_options its SPIR-V,
 // which the driver compiles with those build options.
 class Module {
@@ -225,7 +223,7 @@ class List {
  public:
   enum Kind { immediate, regular };
   List(Runtime &rt, uint32_t card, Kind kind, bool copy_engine = false, bool in_order = true);
-  List(Runtime &rt, Queue &queue, bool trace = false);
+  List(Runtime &rt, Queue &queue);
   ~List();
   List(const List &) = delete;
   List &operator=(const List &) = delete;
@@ -241,7 +239,6 @@ class List {
   void fill(void *dst, const void *pattern, size_t pattern_size, size_t bytes);
   void wait(std::initializer_list<ze_event_handle_t> events);
   void signal(ze_event_handle_t e);
-  void reset(ze_event_handle_t e);
   void barrier();
   // Not in order only, and not while tracing: launches from together(true) to together(false) may overlap.
   void together(bool on);
@@ -260,10 +257,8 @@ class List {
   void synchronize();                 // waits for everything submitted so far
   void synchronize_part(uint32_t part);  // waits for one submitted part of a split list
   void reset_list();                  // regular lists: empty it for recording again
-  uint32_t nparts() const { return (uint32_t)parts_.size(); }
 
   uint32_t card() const { return card_; }
-  Kind kind() const { return kind_; }
 
  private:
   friend class Runtime;
