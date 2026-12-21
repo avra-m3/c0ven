@@ -461,6 +461,46 @@ def test_foreign_listener_after_preflight():
             client.get("/health", 0.2)
 
 
+def test_double_interrupt_while_loading(job: Path):
+    plan(job)
+    pin = prepare(job)
+    invoke(*piece(job, pin, "gpu"))
+    cmd = piece(job, pin, "block:1")
+    # Interrupt at the two boundaries rather than trying to hit a short scan by timing.
+    invoke(
+        sys.executable,
+        "-c",
+        """
+import signal, sys, time
+from tools import check, verify
+def loading(client, proc):
+    global server
+    server = proc
+    while not check.descendants(proc.pid):
+        time.sleep(.01)
+    def interrupted(pid):
+        signal.raise_signal(signal.SIGINT)
+    check.descendants = interrupted
+    signal.raise_signal(signal.SIGINT)
+check.client_ready = loading
+try:
+    verify.main(sys.argv[1:])
+except KeyboardInterrupt:
+    server.wait(5)
+    raise
+""",
+        *cmd[2:],
+        expected=-signal.SIGINT,
+    )
+    isolated = job.parent / "isolated"
+    isolated.mkdir()
+    shutil.copyfile(job / "block-1-attempt-1/host-01.json", isolated / "host-01.json")
+    assert read(isolated / "host-01.json")["before"] == {}
+    out = job.parent / "report"
+    invoke(sys.executable, "-m", "tools.check_report", str(isolated), "--out", str(out))
+    assert read(out / "report.json")["simulated"]
+
+
 def test_mock_check_reports(job: Path):
     plan(job)
     pin = prepare(job)

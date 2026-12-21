@@ -796,8 +796,10 @@ def alive(pid: int) -> bool:
 
 
 def stop_tree(proc: subprocess.Popen[bytes]) -> None:
-    tree = descendants(proc.pid)
+    # The supervisor adopts and reaps children. Ask it to stop before a second interrupt
+    # can break the scan for stragglers.
     proc.terminate()
+    tree = descendants(proc.pid)
     try:
         proc.wait(90)
     except subprocess.TimeoutExpired:
@@ -1566,6 +1568,7 @@ class Check:
                     (
                         json.dumps(
                             {
+                                **({"backend": "mock"} if self.mock_backend else {}),
                                 "requested": "auto",
                                 "requested_count": int(env["ENGINE_EXPECT_GPUS"]),
                                 "affinity_mask": self.mask,
