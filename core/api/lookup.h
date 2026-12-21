@@ -50,6 +50,7 @@ class WindowTimes {
   void add(uint32_t rows, double ms);
   // The time of a window of rows; 0 while no width has been seen.
   double ms(uint32_t rows) const;
+  bool timed(uint32_t rows) const { return rows < kWidths && n_[rows] >= 2; }
 
  private:
   static constexpr uint32_t kWidths = STEP_MAX_ROWS + 1;  // 0 to STEP_MAX_ROWS
@@ -199,17 +200,22 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
                                   const RoundTimes &window, const WindowTimes &drafter, uint32_t first = 0,
                                   const std::function<bool(const std::vector<uint32_t> &)> &fits = nullptr);
 
-// One request's own observations. Mask rows attend to one another, so a shorter block can lose acceptance
-// even at positions both widths proposed. Compare their actual accepted lengths as well as the position odds.
+// Mask rows attend to one another. Only full blocks teach the shared scheduler which positions to cut.
+// Each requested width keeps its own recent outcomes, including blocks that proposed nothing.
 class SingleDrafts {
  public:
-  void add(uint32_t asked, uint32_t made, uint32_t accepted);
-  uint32_t choose(uint32_t limit, const RoundTimes &window, const WindowTimes &drafter) const;
+  void add(uint32_t asked, uint32_t made, uint32_t accepted, uint32_t limit);
+  uint32_t choose(uint32_t limit, const RoundTimes &window, const WindowTimes &drafter, uint32_t remaining) const;
 
  private:
+  struct History {
+    uint32_t rounds = 0, last = 0;
+    uint32_t made[kSharedCheck] = {}, accepted[kSharedCheck] = {};
+    uint32_t count() const { return std::min(rounds, kSharedCheck); }
+  };
+  History history_[STEP_MAX_RUN];
   DraftOdds odds_;
-  uint32_t rounds_[STEP_MAX_RUN] = {};
-  double accepted_[STEP_MAX_RUN] = {};
+  uint32_t checks_ = 0, probes_ = 0;
 };
 
 // The drafts each of several slots puts in a window of rows rows, of those it made: all of them where they fit; else

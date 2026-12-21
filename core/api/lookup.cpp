@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace engine {
 
@@ -352,28 +353,66 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
   return c;
 }
 
-void SingleDrafts::add(uint32_t asked, uint32_t made, uint32_t accepted) {
+void SingleDrafts::add(uint32_t asked, uint32_t made, uint32_t accepted, uint32_t limit) {
   if (!asked || asked >= STEP_MAX_RUN) return;
-  odds_.layer_round(accepted, made, asked);
-  const uint32_t n = ++rounds_[asked];
-  accepted_[asked] += (accepted - accepted_[asked]) / std::min(n, kSharedCheck);
+  History &h = history_[asked];
+  if (asked == limit)
+    odds_.layer_round(accepted, made, asked);
+  else {
+    if (checks_ - h.last >= kTrialCheck) h = {};
+    if (h.rounds < 2) probes_++;
+  }
+  const uint32_t i = h.rounds++ % kSharedCheck;
+  h.made[i] = made;
+  h.accepted[i] = accepted;
+  h.last = ++checks_;
 }
 
-uint32_t SingleDrafts::choose(uint32_t limit, const RoundTimes &window, const WindowTimes &drafter) const {
-  if (limit <= 1 || limit >= STEP_MAX_RUN || !window.seen() || rounds_[limit] < kFirstChecks) return limit;
-  const uint32_t checks = odds_.first_checks;
-  if ((checks + 1) % kSharedCheck == 0) return limit;
-  // A constant probability cutoff may give only one target width forever. Time a shorter block twice
-  // near the accepted length, even if the target ends up checking just as many rows.
-  if (window.seen() == 1 && checks - rounds_[limit] < 2) {
-    if (accepted_[limit] >= limit) return limit;
-    return std::clamp((uint32_t)std::ceil(accepted_[limit]), 1u, limit - 1);
-  }
+uint32_t SingleDrafts::choose(uint32_t limit, const RoundTimes &window, const WindowTimes &drafter,
+                              uint32_t remaining) const {
+  if (limit <= 1 || limit >= STEP_MAX_RUN || !window.seen() || (checks_ + 1) % kSharedCheck == 0) return limit;
+  const History &full = history_[limit];
+  if (full.rounds < kFirstChecks) return limit;
+  const uint32_t keep = std::max(1u, *std::max_element(full.accepted, full.accepted + full.count()));
+  if (keep == limit) return limit;
+
+  // Budget two full windows per probe across all widths. Leave room to finish a new pair.
+  const uint32_t budget = remaining / (limit + 1);
   const auto choice = choose_shared_drafts({odds_}, limit, STEP_MAX_RUN, window, drafter);
-  const uint32_t k = choice.even.front();
-  // Periodically retry a shorter block vetoed on earlier text.
-  if (rounds_[k] >= kFirstChecks && accepted_[k] < accepted_[limit] && checks % kTrialCheck != 0) return limit;
-  return k;
+  const bool cold = window.seen() == 1 && !drafter.timed(keep + 1);
+  const uint32_t k = cold ? keep : std::max(keep, choice.even.front());
+
+  // The block costs its requested width. An empty proposal still takes a one-row target step.
+  // Before a trial, clip the full block's proposals to k. After it, use only k's observations.
+  auto price = [&](const History &h, uint32_t width) {
+    double tokens = 0, ms = 0;
+    for (uint32_t i = 0; i < h.count(); i++) {
+      tokens += 1 + h.accepted[i];
+      ms += window.ms(1 + std::min(width, h.made[i]));
+    }
+    return std::pair{tokens / h.count(), ms / h.count() + drafter.ms(1 + width)};
+  };
+  const auto [tokens, ms] = price(full, limit);
+  double best = 1.02 * tokens / ms;
+  uint32_t take = limit;
+  for (uint32_t width = keep; width < limit; width++) {
+    const History &h = history_[width];
+    const uint32_t samples = checks_ - h.last >= kTrialCheck ? 0 : h.rounds;
+    const bool trial = samples < 2;
+    if (trial) {
+      const uint32_t needed = 2 * (probes_ + 1) + (samples ? 0 : 3);
+      if (width != k || budget < needed) continue;
+    }
+    const auto [got, cost] = price(samples ? h : full, width);
+    if (got < tokens) continue;
+    // One timed width gives no slope. Take a pair of measurements before judging the gain.
+    if (cold && trial) return width;
+    if (trial && remaining * (ms - cost) < tokens * window.ms(1)) continue;
+    // A lucky run on easier text must not make a slower block look cheap.
+    const double rate = tokens / cost;
+    if (rate >= best) best = rate, take = width;
+  }
+  return take;
 }
 
 std::vector<uint32_t> window_drafts(const std::vector<uint32_t> &made, uint32_t rows, uint32_t first) {

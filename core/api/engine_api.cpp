@@ -446,8 +446,12 @@ struct engine_ctx {
 #ifdef ENGINE_TERMINAL_FORK
     requests.back().allow_sibling = model->terminal_forks() && sl.settings.temperature <= 0 && !penalised(sl.settings);
 #endif
-    if (single_block(requests.back()))
-      requests.back().max_tokens = sl.single.choose(most, single_windows, single_blocks);
+    if (single_block(requests.back())) {
+      const uint32_t remaining = std::min(sl.settings.max_tokens - sl.generated, info.max_ctx - sl.fed);
+      requests.back().max_tokens = sl.single.choose(most, single_windows, single_blocks, remaining);
+    }
+    if (audit_picks && writers == 1)
+      std::fprintf(stderr, "DEPTH %u %u %u\n", seq.slot, sl.generated, requests.back().max_tokens);
     sampling.push_back({sl.settings, std::move(hist)});
   }
 
@@ -486,7 +490,7 @@ struct engine_ctx {
     Slot &sl = slots[s];
     if (!sl.single_block || sl.fed + sl.asked >= std::min(info.max_ctx, mapped_cells(s))) return;
     single_windows.add(1 + made, ns * 1e-6, misses);
-    sl.single.add(sl.asked, made, accepted);
+    sl.single.add(sl.asked, made, accepted, draft_max);
   }
 
   // The drafts each row's slot of a step or round of several slots may make for the next: kSharedDrafts each of

@@ -643,22 +643,23 @@ accepted rows are committed, and the draft layer reads them and drafts again. Dr
 probability under the request's sampler is below 0.5. Drafts never change the tokens, because the main model samples
 every one.
 
-A lone DFlash 2 writer starts at seven. With `engine_config.draft_max` left at zero, the core uses the same
-`choose_shared_drafts` estimate as for several writers to choose from one to seven. The engine times lone
-passes separately: the drafter pays for the whole block it was asked for, while the target checks only the
-drafts that pass the probability cutoff. Each request keeps its own acceptance by position and its own counts
-of how often the drafter reaches each position.
+A lone DFlash 2 writer starts at seven. An explicit `engine_config.draft_max` fixes the requested length,
+as does the experimental terminal fork below. With the default of zero, after four full blocks and two
+timings of a target width, `choose_shared_drafts` uses the full blocks to suggest a shorter length to try.
+The core keeps at least as many drafts as the target accepted in any of the last eight full blocks.
+It asks for seven on every eighth pass.
 
-The core starts choosing once it has observed four passes at seven for this request and timed a target width
-twice. If only one width is known and the target accepts fewer than seven, it tries a shorter block twice,
-near the mean number accepted. This lets it compare block costs even if the probability cutoff always leaves
-the same number of drafts. It asks for seven on every eighth pass.
+The mask rows attend to each other, so the first predictions can change with block length. Each request
+keeps the last eight results at each length separately. The engine times lone passes separately too.
+It charges the drafter for the length requested and the target for the proposals that passed the probability
+cutoff, including a one-row step when none passed. A shorter length must match the full block's mean
+acceptance and predict at least 2% more tokens per second, crediting at most the full block's acceptance.
 
-A shorter block can change the earlier predictions because the mask rows attend to each other.
-After four observations of a shorter length, the core falls back to seven if
-that length accepts fewer drafts per window on average. Every 32 observations it lets the estimate try that
-length again. An explicit `draft_max` fixes the requested length for a lone writer. The experimental terminal
-fork below also uses the fixed limit.
+The first two observations at a shorter length are probes. A length unused for 32 observations starts
+again. The request's remaining token and context limits bound the probes across all lengths. Before a
+first probe the core estimates its cost by cutting the full block's proposals at that length. The expected
+savings over the remaining tokens must cover a one-row step. When only one target width is known and
+the shorter block has no reliable timing, the core can probe twice to learn the cost.
 
 With the experimental CMake option `ENGINE_TERMINAL_FORK=ON`, a lone greedy Qwen4 writer without penalties
 can replace the last draft with a second candidate at an earlier position

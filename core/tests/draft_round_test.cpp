@@ -175,24 +175,25 @@ engine_settings seeded() {
 
 // Every block proposes the full length and the target rejects its first draft. The first shorter probe
 // depends only on this history, so the test needs no assumptions about the host's clock.
-void single_depth(uint32_t limit) {
+void single_depth(uint32_t limit, uint32_t length = 56) {
   engine_ctx *e = open(1, limit);
   model->fixed_drafts = true;
   const int32_t prompt = 6;
   engine_settings settings{};
   settings.temperature = 1;
-  settings.max_tokens = 32;
+  settings.max_tokens = length;
   EXPECT(engine_admit(e, 0, &settings, &prompt, 1) == ENGINE_OK, "admit");
   run_plan(e, {0}, 4);  // room for a full window even at the last anchor
   const uint32_t full = limit ? limit : 7;
+  const bool probe = !limit && length == 56;
   for (uint32_t i = 0; i < 7; i++) {
-    const uint32_t depth = !limit && i >= 5 ? 1 : full;
+    const uint32_t depth = probe && i >= 5 ? 1 : full;
     model->target.assign(1 + depth, {{12, 1}});
     const auto tokens = run_plan(e, {0});
     EXPECT((tokens == std::vector<Row>{{0, i + 2, 12}}), "wrong token at round %u", i);
   }
   const auto st = stats(e);
-  EXPECT(st.layer_stop_choice == (limit ? 0u : 2u) && st.layer_stop_max == (limit ? 7u : 5u),
+  EXPECT(st.layer_stop_choice == (probe ? 2u : 0u) && st.layer_stop_max == (probe ? 5u : 7u),
          "wrong reasons for stopping at limit %u", limit);
   engine_close(e);
 }
@@ -302,6 +303,7 @@ int main() {
   for (Graph g : {Graph::dflash, Graph::dflash_attention}) {
     graph = g;
     single_depth(0);
+    single_depth(0, 12);
     single_depth(7);
     single_depth(4);
   }

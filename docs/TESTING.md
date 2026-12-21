@@ -489,7 +489,9 @@ into typed `Pick` events carrying the caller's request identity. The flag is off
 when off, the core checks one cached boolean per sample and formats nothing. At each token-sampling point in the
 core's sampling routine (`produce()`), the core writes the candidate token scores (logits) before the sampled token
 advances. It does not log scores for forced input rows or for guessed tokens emitted outside `produce()`, and the
-Engine interface cannot force a token other than the model's sample.
+Engine interface cannot force a token other than the model's sample. For a lone writer the same flag logs
+`DEPTH` followed by the slot, the number of tokens already generated and the draft length requested before
+the probability cutoff.
 
 [`tools.verify_live`](../tools/verify_live.py) holds the adapters that turn a live `Engine` tape, measured request
 results and binary hashes into `RunEvidence`, `ImageSample` and `OverheadSample` records without filling missing

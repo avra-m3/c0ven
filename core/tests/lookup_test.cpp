@@ -389,19 +389,62 @@ int main() {
     }
     engine::SingleDrafts s;
     for (int i = 0; i < 4; i++) {
-      EXPECT(s.choose(7, w, dear) == 7, "used another request's acceptance");
-      s.add(7, 7, 2);
+      EXPECT(s.choose(7, w, dear, 128) == 7, "used another request's acceptance");
+      s.add(7, 7, 2, 7);
     }
-    EXPECT(s.choose(7, w, cheap) == 7 && s.choose(7, w, dear) == 2, "ignored the host's block costs");
-    for (int i = 0; i < 3; i++) s.add(2, 2, 2);
-    EXPECT(s.choose(7, w, dear) == 7, "missing full block on the eighth pass");
-    s.add(7, 7, 2);
-    EXPECT(s.choose(7, w, dear) == 2, "did not resume the cheaper length");
-    s.add(2, 0, 0);
-    EXPECT(s.choose(7, w, dear) == 7, "ignored the loss from an empty proposal");
-    for (int i = 9; i < 32; i++) s.add(7, 7, 2);
-    EXPECT(s.choose(7, w, dear) == 2, "never retried a shorter block");
-    EXPECT(engine::SingleDrafts{}.choose(7, w, dear) == 7, "new request did not start at seven");
+    EXPECT(s.choose(7, w, cheap, 128) == 7 && s.choose(7, w, dear, 128) == 2, "ignored the host's block costs");
+    EXPECT(s.choose(7, w, dear, 12) == 7, "started a trial near the end");
+    for (int i = 0; i < 3; i++) s.add(2, 2, 2, 7);
+    EXPECT(s.choose(7, w, dear, 128) == 7, "missing full block on the eighth pass");
+    s.add(7, 7, 2, 7);
+    EXPECT(s.choose(7, w, dear, 12) == 2, "lost the proven cheaper length near the end");
+    s.add(2, 0, 0, 7);
+    EXPECT(s.choose(7, w, dear, 128) == 7, "ignored the loss from an empty proposal");
+    for (uint32_t i = 0; i < engine::kTrialCheck; i++) s.add(7, 7, 2, 7);
+    EXPECT(s.choose(7, w, dear, 128) == 2, "never retried a shorter block");
+    EXPECT(engine::SingleDrafts{}.choose(7, w, dear, 128) == 7, "new request did not start at seven");
+  }
+  {
+    RoundTimes w;
+    WindowTimes dr;
+    for (uint32_t r = 1; r <= 8; r++) {
+      for (int i = 0; i < 2; i++) {
+        w.add(r, 9 + r, 0);
+        dr.add(r, 1);
+      }
+    }
+    engine::SingleDrafts s;
+    for (int i = 0; i < 8; i++) s.add(7, 7, i == 0 ? 5 : 1, 7);
+    EXPECT(s.choose(7, w, dr, 128) >= 5, "cut off a recently accepted fifth draft");
+    s.add(5, 5, 0, 7);
+    EXPECT(s.choose(7, w, dr, 128) != 5, "continued a losing probe");
+    s.add(6, 6, 2, 7);
+    s.add(6, 6, 2, 7);
+    EXPECT(s.choose(7, w, dr, 128) == 6, "a loss at five poisoned a profitable six");
+    WindowTimes close;
+    for (uint32_t r = 1; r <= 8; r++) close.add(r, r == 7 ? 1.9 : 1);
+    EXPECT(s.choose(7, w, close, 128) == 7, "switched for less than one percent");
+  }
+  {
+    // Both blocks average one accepted token. The shorter one alternates between no draft and
+    // three drafts. It wins only if the one-row step costs little enough.
+    engine::SingleDrafts s;
+    RoundTimes dear, cheap;
+    WindowTimes dr;
+    for (int i = 0; i < 4; i++) {
+      s.add(7, 1, 1, 7);
+      dear.add(1, 10, 0);
+      cheap.add(1, 4, 0);
+      for (RoundTimes *w : {&dear, &cheap}) {
+        w->add(2, 10, 0);
+        w->add(4, 14, 0);
+      }
+      dr.add(4, 1);
+      dr.add(8, 2);
+    }
+    s.add(3, 0, 0, 7);
+    s.add(3, 3, 2, 7);
+    EXPECT(s.choose(7, dear, dr, 8) == 7 && s.choose(7, cheap, dr, 8) == 3, "mispriced undrafted steps");
   }
 
   // The drafts of several slots, with times like the cards' (windows of 2 rows 20 ms, 4 23.4, 6 27.3, 8 32.2, 9 40,
