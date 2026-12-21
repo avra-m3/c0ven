@@ -686,7 +686,7 @@ void Moe::record_draft(Pair &chain, uint32_t round, IO first, IO second, uint32_
     q.launch(hc.lib.get(c, "common_r8", "sum_pair_bf16_v4"),
              {(c ? l.remote : l.products) + offset, (c ? l.products : l.remote) + offset, l.shared},
              rows * E / 256, 1, 1, 64);
-    m.finish(draft_layer, rows, c, l, q, io, nullptr, mask, false);
+    m.finish(draft_layer, rows, c, l, q, io, nullptr, mask);
   }
 }
 

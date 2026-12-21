@@ -53,7 +53,7 @@ class NanoDrafter final : public Drafter {
                                 std::span<const DraftRequest> requests, ProposalSampler &sampler) override {
     std::vector<Proposal> out(requests.size());
     std::array<StepIn, kRows> rows;
-    std::array<uint32_t, kRows> from, last;
+    std::array<uint32_t, kRows> from, last, end;
     if (requests.size() > last.size()) throw std::invalid_argument("too many Nano MTP requests");
     last.fill(UINT32_MAX);
     uint32_t n = 0;
@@ -89,8 +89,14 @@ class NanoDrafter final : public Drafter {
     for (uint32_t i = 0; i < requests.size(); i++) {
       if (!requests[i].max_tokens)
         out[i].stop = ProposalStop::budget;
-      else if (last[i] != UINT32_MAX)
-        keep.push_back(last[i]), live.push_back(i);
+      else if (last[i] != UINT32_MAX) {
+        // A request can stall at the end of its mapped pages before the verifier runs.
+        end[i] = nano_.draft_end(requests[i].sequence.slot);
+        if (requests[i].anchor_pos + 1 < end[i]) {
+          keep.push_back(last[i]);
+          live.push_back(i);
+        }
+      }
     }
     Batch candidates;
     if (n) candidates = nano_.mtp_catchup(rows.data(), n, keep, from.data());
@@ -122,7 +128,7 @@ class NanoDrafter final : public Drafter {
         p.tokens.push_back(id);
         if (p.tokens.size() == r.max_tokens) {
           p.stop = ProposalStop::budget;
-        } else if ((uint64_t)pos + 2 < max_ctx_) {
+        } else if (pos + 1 < end[i]) {
           rows[n] = {r.sequence.slot, pos - 1, id};
           from[n] = j;
           live[n++] = i;
@@ -717,6 +723,10 @@ class Nano final : public Model, public NativeDraft {
     const size_t bytes = size_t(n) * E * 2;
     prepare_counts(n);
     std::unique_ptr<Pair> recording;
+    if (!prompt) {
+      decode_rows = 0;
+      replayed = false;
+    }
     const uint32_t variant = (src ? 2u : 0u) + bank;
     const bool can_draft_cache = !prompt && !replay && batch && pair.has_value() && host_draft_src &&
                                  !trace.is_open() && !parity;
@@ -735,6 +745,8 @@ class Nano final : public Model, public NativeDraft {
         moe.prepare_draft(n);
         slot_pair->replay_submit();
         slot_pair->wait();
+        decode_rows = n;
+        replayed = true;
         Batch out;
         for (uint32_t r = 0; r < n; ++r) {
           auto &res = out.emplace_back();
@@ -781,8 +793,11 @@ class Nano final : public Model, public NativeDraft {
       else
         h.rms(q, n, d.residual, "mtp_norm_e", d.block);
       if (n <= kRows && !replay) {
-        project_bf16(q, lib, h.card, h.trunk().at("mtp_linear.weight"), E, E, n, d.counts, nullptr, d.block,
-                     d.partial, E, nullptr, d.partial, 0u, lanes[1 - h.card].remote);
+        // Match the four K partitions used for the same pair in a full prompt.
+        const void *none = nullptr;
+        q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16_ks"),
+                 {h.trunk().at("mtp_linear.weight"), E, E, E, d.block, d.counts, d.partial, E, 0u, 1.f, 4u,
+                  none, E, lanes[1 - h.card].remote}, E / 16, 1, 1, 64);
         active_pair->reduce_y2(h.card, 1, d.partial, d.remote, d.shortcut, n * E);
       } else {
         const void *none = nullptr;
@@ -893,6 +908,7 @@ class Nano final : public Model, public NativeDraft {
     Batch out;
     head(0, n, true, nullptr, out, true, use_draft_cache, !replay);
     if (recording) draft_cache[variant][n - 1] = std::move(recording);
+    decode_rows = n;
     return out;
   }
 
@@ -1447,9 +1463,10 @@ class Nano final : public Model, public NativeDraft {
   Drafter *drafter() override { return drafter_.get(); }
   // NativeDraft (model.h): also exposed via NanoDrafter above.
   bool drafting() const override { return serve_draft; }
-  bool dflash() const { return false; }
-  uint32_t draft_max_default() const { return draft_max_cap(); }
-  uint32_t draft_max_cap() const { return serve_draft ? 3 : 0; }
+  uint32_t draft_end(uint32_t slot) override {
+    auto lock = audit_lock();
+    return std::min(context, uint32_t(history.at(slot).pages.size()) * KV_PAGE_CELLS);
+  }
   Batch mtp_catchup(const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep, const uint32_t *from) override {
     auto lock = audit_lock();
     return catchup(rows, n, keep, from, 0);
