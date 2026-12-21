@@ -164,7 +164,7 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
         "unfinished": "the requested repeat is missing",
         "inconclusive": "the measurements could not rule out a slowdown",
         "not compared": "the serving code matched, so timings are for reference",
-        "no regression shown": f"no group loss of {margin:g}% or more shown; no scenario crossed its guard",
+        "no regression shown": f"no group loss of {margin:g}% or more shown",
     }.get(result["regression"], "there is no speed verdict")
     if claim and result["benefit"] != "improved":
         finding += "; speed claim not confirmed"
@@ -189,6 +189,7 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
         value = result[field_name]
         summary.append(f"{field_name}: {value if value in allowed else 'unknown'}")
     flags: list[str] = []
+    unrepeated: list[str] = []
     visible: list[str] = []
     details: list[str] = []
     reasons: list[str] = []
@@ -222,9 +223,12 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
                 name = _name(scenario)
                 change = -float(loss) if metric == "decode_tps" else float(loss)
                 changes.append(f"| {name} guard | {label} | {change:+.2f}% | {max(0.0, float(upper)):.2f}% |")
+                first = decision.get("unrepeated", {}).get(scenario, {}).get(metric)
+                if first is not None:
+                    unrepeated.append(f"{name} {label}: {float(first):.2f}% loss in round 1 (seen once, not repeated).")
                 if guard in ("regression", "unfinished", "inconclusive"):
                     flags.append(f"{name} {label}: {guard} ({float(loss):+.2f}% loss).")
-                elif float(loss) >= margin and reason not in verify_judge.UNCHANGED:
+                elif first is None and float(loss) >= margin and reason not in verify_judge.UNCHANGED:
                     flags.append(f"{name} {label}: {float(loss):.2f}% loss, not confirmed by the scenario guard.")
             if f"Review {metric}: worse on every request" in decision["notes"]:
                 reasons.append(f"{cases}: review {label}, worse on every request.")
@@ -279,6 +283,12 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
             if row[k] is not None
         )
         reasons.append(f"{_name(row['scenario'])} {side}: {values}; not compared.")
+    if unrepeated:
+        count = "one unrepeated loss" if len(unrepeated) == 1 else f"{len(unrepeated)} unrepeated losses"
+        finding += f"; {count} listed below"
+        flags.extend(unrepeated)
+    elif result["regression"] == "no regression shown":
+        finding += "; no scenario crossed its guard"
     inventory: list[str] = []
     counts: Counter[str] = Counter()
     for suite, tests in sorted(result["tests"].items()):

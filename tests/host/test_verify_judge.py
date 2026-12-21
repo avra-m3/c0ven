@@ -195,6 +195,39 @@ def test_repeat_must_confirm_the_same_loss():
     assert final.code == NEEDS_DECISION
 
 
+@pytest.mark.parametrize(("metric", "loss"), [("decode_tps", 16), ("ttft", 7)])
+def test_normal_repeat_discloses_the_first_loss_without_failing(metric: str, loss: int):
+    runs = saved("rounds")
+    for i, leg in enumerate(runs):
+        for row in leg.requests:
+            row.update(ttft=1, decode_tps=100)
+            if i < 4 and leg.arm == "B" and row["scenario"] == "four":
+                row[metric] *= 1 + (loss if metric == "ttft" else -loss) / 100
+    first = judge(runs[:4], UNKNOWN)
+    assert first.overall[metric][0] == 0
+    assert first.repeat
+    assert first.scenarios["four"][metric][2] == "unfinished"
+    final = judge(runs, UNKNOWN)
+    measured, possible, status = final.scenarios["four"][metric]
+    assert 0 < measured < 9
+    assert measured < possible < 25
+    assert not status
+    assert final.regression == "no regression shown"
+    assert final.code == 0
+    assert not final.repeat
+    assert final.unrepeated["four"][metric] == pytest.approx(loss)
+
+
+def test_large_scenario_loss_repeats_even_with_a_wide_margin():
+    runs = saved("rounds")[:4]
+    for leg in runs:
+        for row in leg.requests:
+            row.update(ttft=1, decode_tps=100)
+            if leg.arm == "B" and row["scenario"] == "four":
+                row["ttft"] = 1.25
+    assert judge(runs, UNKNOWN, margin=30).repeat
+
+
 def test_noisy_scenario_alone_can_prevent_a_clean_verdict():
     runs = perturb("all", 0, False)[:4]
     for leg in runs:
@@ -404,6 +437,33 @@ def test_report_names_noisy_requests_and_unfinished_repeat(tmp_path: Path):
     assert "four decode: regression" in text.split("### Tested on")[0]
     assert "| four guard | decode |" in text
     assert "no group loss" not in text
+    legs = saved("rounds")
+    runner.runs = [legs[i] for i in (1, 0, 2, 3, 4, 5, 7, 6)]
+    for i, leg in enumerate(runner.runs):
+        leg.arm = "ABBA"[i % 4]
+        for row in leg.requests:
+            if i < 4 and leg.arm == "B" and row["scenario"] == "four":
+                row["decode_tps"] *= 0.75
+    runner.decisions = [judge(runner.runs, UNKNOWN)]
+    verify_report.write_check(runner)
+    text = (tmp_path / "pr.md").read_text().split("### Tested on")[0]
+    assert runner.decisions[0].code == 0
+    assert "no group loss of 5% or more shown; one unrepeated loss listed below" in text
+    assert "four decode: 16.77% loss in round 1 (seen once, not repeated)" in text
+
+
+def commit(tree: Path, name: str, content: str | None = None):
+    path = tree / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(tree.name if content is None else content)
+    if not (tree / ".git").exists():
+        subprocess.run(["git", "init", "-q"], cwd=tree, check=True)
+    subprocess.run(["git", "add", name], cwd=tree, check=True)
+    subprocess.run(
+        ["git", "-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "test"],
+        cwd=tree,
+        check=True,
+    )
 
 
 @pytest.mark.parametrize(
@@ -414,44 +474,36 @@ def test_report_names_noisy_requests_and_unfinished_repeat(tmp_path: Path):
         "kernels/quant/moe.cl",
         "CMakeLists.txt",
         "tools/check_new.py",
+        "tools/verify_new.py",
+        "tools/CMakeLists.txt",
         "docs/model/manifest.json",
         "unknown.xyz",
     ],
 )
 def test_affected_pairs_both_long_groups_for_each_change(tmp_path: Path, path: str):
-    with patch("tools.verify_judge._sources", side_effect=[{}, {path: "new"}]):
-        reason, paired = impact(tmp_path, tmp_path, mock=True)
-    assert reason != SAME
+    a, b = tmp_path / "a", tmp_path / "b"
+    for tree in (a, b):
+        commit(tree, ".gitignore", "build/\n")
+        (tree / "build/core").mkdir(parents=True)
+        (tree / "build/core/libengine.so").write_bytes(b"same")
+        (tree / "build/CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n")
+    assert impact(a, b) == (IDENTICAL, [])
+    commit(b, path)
+    reason, paired = impact(a, b)
+    assert reason not in (SAME, UNKNOWN)
     assert paired == ["long", "long-two"]
 
 
 def test_serving_inputs(tmp_path: Path):
     a, b = tmp_path / "a", tmp_path / "b"
 
-    def commit(tree: Path, name: str):
-        path = tree / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(tree.name)
-        for cmd in (
-            ["init", "-q"],
-            ["add", name],
-            ["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "test"],
-        ):
-            subprocess.run(["git", *cmd], cwd=tree, check=True)
-
     for tree in (a, b):
         commit(tree, "VERSION")
         commit(tree, "core/tests/example.cpp")
-        commit(tree, ".gitignore")
+        commit(tree, ".gitignore", "build/\n")
     paired = ["long", "long-two"]
     assert impact(a, b) == (UNKNOWN, paired)
     for tree in (a, b):
-        (tree / ".gitignore").write_text("build/\n")
-        subprocess.run(
-            ["git", "-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qam", "ignore"],
-            cwd=tree,
-            check=True,
-        )
         (tree / "build").mkdir()
         (tree / "build/CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n")
     assert impact(a, b) == (SAME, [])

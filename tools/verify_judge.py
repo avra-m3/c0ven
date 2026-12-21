@@ -195,6 +195,7 @@ class Decision:
     metrics: list[Comparison] = field(default_factory=list[Comparison])
     overall: dict[str, tuple[float, float]] = field(default_factory=dict)  # signed loss and possible loss, %
     scenarios: dict[str, dict[str, tuple[float, float, str]]] = field(default_factory=dict)
+    unrepeated: dict[str, dict[str, float]] = field(default_factory=dict)  # first-round scenario loss, %
 
     @property
     def code(self) -> int:
@@ -370,6 +371,10 @@ def judge(
             if scope is not None:
                 if compare:
                     status = _guard(effects, limit, width, measured, possible)
+                    if result.rounds == 2 and status != "regression":
+                        first, second = (100 * sign * math.expm1(sign * value) for value in effects)
+                        if first >= min(margin, _LARGE_LOSS) > second:
+                            result.unrepeated.setdefault(scope, {})[key] = first
                 result.scenarios.setdefault(scope, {})[key] = measured, possible, status
             else:
                 result.overall[key] = measured, possible

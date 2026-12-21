@@ -742,8 +742,8 @@ verdict or repeat. Unknown inputs count as changed. A missing drafter observatio
 
 Set `--margin PERCENT` before the run (default 5, one part in twenty of throughput or waiting time).
 The plan fixes the margin. A clean result means the group showed no loss of that size and no scenario
-crossed its guard. Noise can hide a slowdown of 5% or even 10%. A median can hide a much larger loss
-on a single request. Conversely, two noisy rounds can report a regression on identical code.
+crossed its guard in the final comparison. Noise can hide a slowdown of 5% or even 10%. A median can
+hide a much larger loss on a single request. Two noisy rounds can report a regression on identical code.
 
 Each group has two measures: decode speed and time to first token. Match requests by scenario, ID, mode
 and input length. For each request average the two paired log ratios in ABBA order, A/B for speed and B/A
@@ -768,9 +768,14 @@ are worse on that measure and their average still reaches both thresholds. The g
 stop the check even when no scenario does.
 
 Even with noisy timings, repeat on a measured scenario loss of twice the log margin or 25%, whichever
-comes first. If that loss remains unconfirmed after the repeat, the result is inconclusive. A possible
-scenario loss of 25% or more also prevents a clean result. These rules apply to the measured rows:
-variation may mask the underlying change, and no verdict covers skipped workloads.
+comes first. After the repeat, apply these thresholds to the average log loss across both rounds.
+Unless a regression takes precedence, reaching either threshold or a possible scenario loss of 25%
+leaves the result inconclusive. A first-round loss alone need not prevent a clean result.
+
+If a scenario loses at least the margin or 25%, whichever is smaller, in round one but falls below
+that mark on the repeat, the report lists the first loss as “seen once, not repeated” unless the
+two rounds confirm a regression on that measure. The result line points to those losses.
+Variation may mask the underlying change, and no verdict covers skipped workloads.
 The [hard limits](#checking-a-change) still apply.
 
 `--min-gain PERCENT` sets the minimum useful improvement for a named claim (default zero). The group
