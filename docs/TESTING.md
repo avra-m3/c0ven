@@ -349,6 +349,10 @@ a block that cannot fit is deferred, never started partly, and remains listed as
 past the soft target shows the overrun. If the first block has no estimate or exceeds `--cap`, planning stops
 before the reservation.
 
+The final tests run after all blocks: paired KL with `--rounding`, then the CTest edges (`api_test`, `vision_test`
+and `encoder_test`, or `qwen4_api_test` and `qwen4_encoder_test`). They are always mandatory and count towards the
+target and the cap. The planner prints their estimate last. Optional blocks cannot use the time they need.
+
 Pass `--history /path/to/previous-run` to `plan` to estimate from a completed local run. Keep that directory
 available through resume. The planner checks the sealed receipts and event files. It matches the host boot and
 CPU affinity, device selection, builds, toolchain, image, model, cache contents, commands and ordered requests.
@@ -356,7 +360,8 @@ The reservation checks the actual devices, driver, runtime, transport and draft 
 
 Each arm's estimate averages its two legs. Load runs from server start to the warm-up request. Requests span
 the first send to the last response, so concurrent requests count once. The remaining leg time includes teardown
-and settling. The cumulative estimate charges admission and GPU tests once, plus one build check per arm.
+and settling. The final tests use the measured time of the previous run's last pass, if it ran the same final
+tests. The cumulative estimate charges admission and GPU tests once, plus one build check per arm.
 Both checkouts are prebuilt, so the build cost is the time to verify their artifacts. Before each block the
 runner replaces estimates for work already done with actual elapsed reservation time.
 
@@ -385,23 +390,30 @@ uv run --locked python -m tools.verify report ./verify-run
 directory, reads the portable host guard (22 GiB `MemAvailable` floor and a cumulative swap-page limit; override
 with `--mem-floor` and `--swap-limit`), admits the selected devices and both checkouts' memory plans, runs the
 required GPU tests, and compiles `policy.json` from the plan. It records build-tree, toolchain and image digests,
-then executes the scheduled ABBA blocks in order.
+then executes the scheduled ABBA blocks in order and the final tests. Each reservation keeps its GPU test logs in
+its own `reservation-N` directory.
 `resume` takes the run directory. It keeps completed blocks and restarts an interrupted
 block or one stopped by the memory guard from its first A leg, in a new attempt directory. All attempts count
 towards the same swap and time limits. A breached limit, changed identity or policy, broken baseline or failed
 candidate stops recovery.
 
-When a required block no longer fits, `run` and `resume` print a notice to standard error and exit with
-code **3**. `report.json` and `summary.md` list the uncovered cases, the estimated block time, the time
-already used and the time left at the decision. An unknown estimate stays unknown.
+When a required block or the final tests no longer fit, `run` and `resume` print a notice to standard error and
+exit with code **3**. `report.json` and `summary.md` list the uncovered work, its estimated time, the time
+already used and the time left at the decision. An unknown estimate stays unknown and cannot run under a cap.
+
+Each try of the final tests has its own `final-N` directory with its logs, `start.json` and `outcome.json`. The
+report shows them as `passed`, `failed` or `not run`. Unless they passed they are listed as uncovered, even when
+every block is complete. A failure exits with code 2. `resume` tries again, and the report keeps
+every earlier outcome. If the tests overrun the cap, the attempt does not count and they are deferred.
 
 After a deferral, `resume ./verify-run --cap 1500` raises the total allowance to 1500 seconds if the old
 cap was lower. Time already spent still counts. The runner records deferrals and increases in numbered
 `budget-N.json` files. Keep these with the original plan, policy and receipts. Later resumes use the
 new cap. The runner saves an explicit increase before checking the hardware. If those checks fail or
-use up the available time before the deferred block starts, you can raise the cap again. Choose a total
-that covers all earlier attempts, the checks and the remaining work. An increase cannot reset swap
-accounting, change the memory floor or supply a missing estimate.
+use up the available time before the deferred work starts, you can raise the cap again. Once a deferred
+block has started, the cap is fixed until another deferral. Choose a total that covers all earlier attempts,
+the checks and the remaining work. An increase cannot reset swap accounting, change the memory floor or supply
+a missing estimate.
 
 If a process was killed before it saved the outcome or reservation totals, use `resume ./verify-run
 --reconcile "confirmed process kill"` after confirming the interruption. The runner keeps the partial attempt
@@ -421,7 +433,8 @@ A local wrapper supplies its own lock, paths, admission, history and guards by c
 `plan.admit_reserved(guard)`, `plan.comparison(...)`, `verify_resume.freeze(...)`,
 `verify_resume.progress(...)` and `verify.execute_plan(root, expected_id, run_id, reserve)`. The reservation
 callback yields a `verify.Reservation` with the compiled policy, preflighted runner, GPU test result, identity
-digests, floor, swap limit, guard sampler, optional local timing history and reconciliation callback.
+digests, floor, swap limit, guard sampler, optional local timing history, reconciliation callback and
+final test callback. Without the last one the final tests stay `not run`.
 
 ### Freeze a comparison
 
