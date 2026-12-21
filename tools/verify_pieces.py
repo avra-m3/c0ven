@@ -135,18 +135,19 @@ def _read(root: Path, preparation: str, *, reconcile: str | None, reporting: boo
             require(comparison != "" and comparison == row["comparison"], "different piece comparison")
             if row["status"] == "passed" and (attempt := _attempt(directory)):
                 require(row.get("outcome") == digest(raw(root / attempt / "outcome.json")), "changed piece outcome")
-        if not complete:
-            continue
-        data = raw(sealed)
-        fields = parse(data)
-        interruption = fields.get("interruption")
-        require(interruption is None or isinstance(interruption, str), "invalid interruption")
-        require(data == _seal(directory, interruption, fields.get("attempt")), "changed piece totals")
-        current = Boundary(**parse(raw(directory / "end.json")))
-        require(current.elapsed >= last.elapsed and current.pages >= last.pages, "piece totals reset")
-        last = current
-        if interruption is not None or row["status"] == "interrupted":
-            continue
+        interruption = None
+        if complete:
+            data = raw(sealed)
+            fields = parse(data)
+            interruption = fields.get("interruption")
+            require(interruption is None or isinstance(interruption, str), "invalid interruption")
+            require(data == _seal(directory, interruption, fields.get("attempt")), "changed piece totals")
+            current = Boundary(**parse(raw(directory / "end.json")))
+            require(current.elapsed >= last.elapsed and current.pages >= last.pages, "piece totals reset")
+            last = current
+        incomplete = not complete or interruption is not None or row["status"] == "interrupted"
+        # The pinned suite failure stands even if the worker died before sealing its totals.
+        # Only a fully accounted worker can earn a pass.
         if reporting and row["evidence"]["gpu"] is not None:
             data = raw(directory / "gpu-tests.json")
             require(digest(data) == row["evidence"]["gpu"], "changed GPU test result")
@@ -154,12 +155,14 @@ def _read(root: Path, preparation: str, *, reconcile: str | None, reporting: boo
             require(name in ("gpu", "matvec") and status.get("status") in ("passed", "failed"), "invalid GPU result")
             if status["status"] == "failed":
                 require(row["status"] == "failed", "inconsistent GPU failure")
+                if incomplete:
+                    status["reason"] = "incomplete reservation: " + status["reason"]
                 gpu_result = status
-            elif row["status"] == "passed":
+            elif not incomplete and row["status"] == "passed":
                 gpu_result = status
-        if row["status"] == "failed":
+        if incomplete or row["status"] == "failed":
             continue
-        require(current.eligible, "ineligible piece end")
+        require(last.eligible, "ineligible piece end")
         if row["status"] in ("passed", "skipped"):
             done.add(name)
             if row["status"] == "passed" and (attempt := _attempt(directory)):

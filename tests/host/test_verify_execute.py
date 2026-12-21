@@ -1097,7 +1097,7 @@ def _piece_worker(root: Path, pin: str, name: str, mode: str, pages: int):
         log(label)
         active += 2
         check.time.sleep(90 if mode in ("slow", "kill-cap") else 2)
-        return mode != "fail"
+        return not mode.endswith("fail")
 
     def response(leg: int, request: int) -> float:
         if request == 1:
@@ -1142,12 +1142,12 @@ def _piece_worker(root: Path, pin: str, name: str, mode: str, pages: int):
         if mode.startswith("kill-"):
 
             def stop(*args: Any, **kwargs: Any):
-                if mode == "kill-result":
+                if mode.startswith("kill-result"):
                     original(*args, **kwargs)
                 os.kill(os.getpid(), signal.SIGKILL)
 
             original = verify_pieces.record
-            mp.setattr(verify_pieces, "record" if mode in ("kill-result", "kill-before") else "seal", stop)
+            mp.setattr(verify_pieces, "record" if mode.startswith(("kill-result", "kill-before")) else "seal", stop)
         args = ["piece", str(root), name, "--prepared", str(root / "prepared"), "--prepared-id", pin]
         if mode == "recover":
             args += ["--reconcile", "confirmed killed worker"]
@@ -1176,6 +1176,44 @@ def _prepare_pieces(plan: verify.Plan, root: Path, monkeypatch: pytest.MonkeyPat
         prepared = verify.prepare(plan, root / "cpu", 22)
     (root / "prepared").write_bytes(prepared.data)
     return prepared
+
+
+@pytest.mark.parametrize("window", ["before", "result", "end", "recovery", "sealed"])
+def test_gpu_failure_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, window: str):
+    args, *_ = calibrated
+    plan, root, _ = _plan(tmp_path, monkeypatch, *args[:2])
+    prepared = _prepare_pieces(plan, root, monkeypatch)
+    mode = "end" if window == "recovery" else window
+    if mode == "sealed":
+        _piece_run(root, prepared.sha256, "gpu", "fail", expected=2)
+    else:
+        _piece_run(root, prepared.sha256, "gpu", f"kill-{mode}-fail", expected=-signal.SIGKILL)
+    directory = root / "reservation-1"
+    assert (directory / "end.json").exists() == (mode in ("end", "sealed"))
+    assert (directory / "piece.json").exists() == (mode != "before")
+    if window == "recovery":
+        verify_pieces.seal(directory, interruption="confirmed interruption")
+    path = directory / "gpu-tests.json"
+    assert parse(raw(path))["status"] == "failed"
+    verify.main(["report", str(root)])
+    coverage = parse(raw(root / "report.json"))["coverage"]
+    gpu = coverage["gpu_tests"]
+    assert "GPU tests" in coverage["uncovered"]
+    with patch.object(verify, "_commit", return_value=REVISION), pytest.raises(ValueError, match="failed"):
+        verify.next_piece(root, prepared, reconcile_reason="confirmed interruption")
+    if window == "before":
+        assert gpu == {"status": "not run", "reason": ""}
+        return
+    assert gpu["status"] == "failed"
+    assert "ze_smoke_test" in gpu["reason"]
+    summary = raw(root / "summary.md").decode()
+    assert "GPU tests: failed" in summary
+    assert str(root) not in summary + gpu["reason"]
+    assert ("incomplete" in gpu["reason"]) == (window != "sealed")
+    assert ("incomplete" in summary) == (window != "sealed")
+    path.write_bytes(encode({"status": "passed", "reason": ""}))
+    with pytest.raises(ValueError, match="changed suite evidence"):
+        verify_report.build(root)
 
 
 @pytest.mark.parametrize("failed", [False, True])

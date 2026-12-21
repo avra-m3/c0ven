@@ -439,8 +439,10 @@ not judge a claim.
 Before admission the report can show the plan and an early GPU test failure. Once `admission.json`
 exists, the report checks the saved offline plan against it. It also checks the frozen comparison
 when present. Standalone GPU results bind the plan and reservation start. In piece mode the report
-checks the reservation seals, results and suite logs, including failed tests. An unfinished worker
-cannot earn a pass. If evidence fails validation, `report` exits with code 2 and leaves the previous
+checks the reservation seals, results and suite logs, including failed tests. If the worker saved the
+failure and pinned its logs before it stopped, the report shows the failure and marks the reservation
+incomplete. A GPU result alone cannot establish a failure. An unfinished worker cannot earn a pass.
+If evidence fails validation, `report` exits with code 2 and leaves the previous
 report files in place.
 
 A local wrapper supplies its own lock, paths, admission, history and guards by calling the same library functions:
