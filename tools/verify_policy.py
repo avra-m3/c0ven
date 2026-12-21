@@ -13,10 +13,10 @@ from tools.verify_budget import Profile, groups
 from tools.verify_evidence import Measure, Metric, Sample, metric_kind, profile_key
 from tools.verify_files import digest, encode, require
 from tools.verify_judge import Calibration, Claim, Cost
-from tools.verify_resume import Comparison, QuickScope, Served, Stream
+from tools.verify_resume import Comparison, Drafters, QuickScope, Served, Stream, quick_drafting
 
 _CLIENT: tuple[Metric, ...] = ("ttft_s", "total_s", "decode_tps", "p99_gap_s")
-_SHARED: tuple[Metric, ...] = ("layer", "lookup", "accepted_per_window", "ms_per_window")
+_DRAFT: tuple[Metric, ...] = ("layer", "lookup", "accepted_per_window", "ms_per_window")
 _CONCURRENT: tuple[Metric, ...] = ("group_tps", "makespan_s")
 
 
@@ -87,10 +87,12 @@ def _inventory(scope: QuickScope, profile: Profile) -> tuple[dict[str, list[str]
     return suites, gates, {"capacity": scope.capacity_gib, "server_errors": 0, "max_gap_s": check.GAP_S}
 
 
-def quick_targets(served: Served) -> dict[str, tuple[str, Stream | None, Metric]]:
-    """Map stable policy keys to workload, request (None for shared costs) and metric.
-    Reject a different quick request inventory with ValueError. Runner reference read errors propagate.
+def quick_targets(served: Served, drafters: Drafters) -> dict[str, tuple[str, Stream | None, Metric]]:
+    """Map the quick contract and A/B preflight drafters to keyed workload, request
+    (None for shared costs) and metric. Invalid inventory or drafters raise ValueError.
+    Runner reference read errors propagate.
     """
+    draft = _DRAFT if quick_drafting(served, drafters) else ()
     reference = Path(__file__).resolve().parents[1] / "reference/messages.jsonl"
     warmup = Stream("warm-up", "alone", digest(check.request_bytes(check.warmup_body())))
     require(served.warmup == warmup, "different quick warm-up")
@@ -100,7 +102,7 @@ def quick_targets(served: Served) -> dict[str, tuple[str, Stream | None, Metric]
         for stream in streams:
             for metric in _CLIENT:
                 targets[f"{name}:{stream.name}:{metric}"] = name, stream, metric
-        for metric in _SHARED + (_CONCURRENT if len(streams) > 1 else ()):
+        for metric in draft + (_CONCURRENT if len(streams) > 1 else ()):
             targets[f"{name}:{metric}"] = name, None, metric
     return targets
 
@@ -109,14 +111,15 @@ def quick_measures(
     profile: Profile,
     served: Served,
     *,
+    drafters: Drafters,
     blocks: int,
     thresholds: Mapping[str, Threshold],
 ) -> dict[str, Measure]:
     """Build the measure inventory for local history from the timing profile, quick contract,
-    fixed ABBA count and approvals by quick_targets key. Missing margins stay unapproved.
+    A/B preflight drafters, fixed ABBA count and approvals by quick_targets key. Missing margins stay unapproved.
     Invalid inputs raise ValueError. Runner reference read errors propagate.
     """
-    targets = quick_targets(served)
+    targets = quick_targets(served, drafters)
     require(type(blocks) is int and blocks > 0, "invalid block count")
     require(not thresholds.keys() - targets.keys(), "unknown quick threshold")
     identity = profile_key(profile)
@@ -162,7 +165,7 @@ def compile_quick(
         scope.approvals == approval_digest(blocks=blocks, thresholds=thresholds, source=source, claim=claim),
         "changed admission approvals",
     )
-    measures = quick_measures(profile, served, blocks=blocks, thresholds=thresholds)
+    measures = quick_measures(profile, served, drafters=scope.drafters, blocks=blocks, thresholds=thresholds)
     require(_matches(scope, measures, source, claim), "compiled costs contradict admission approvals")
     require(source is None or bool(re.fullmatch("[0-9a-f]{64}", source)), "invalid history digest")
     if source is None:
@@ -222,7 +225,10 @@ def inventory_gaps(plan: Comparison, policy: dict[str, Any], samples: Mapping[st
     if not _matches(scope, measures, policy["samples"][check.QUICK[0]]["source"], claim):
         gaps.append("policy contradicts admission approvals")
     actual = {key: (m.workload, m.stream, m.metric) for key, m in measures.items()}
-    for key, target in quick_targets(served).items():
+    targets = quick_targets(served, scope.drafters)
+    if actual.keys() - targets.keys():
+        gaps.append("unexpected quick metric")
+    for key, target in targets.items():
         if actual.get(key) != target:
             gaps.append(f"{key}: missing protected metric")
     if any(m.cost.kind == "acceptance" and m.cost.margin not in (None, 0) for m in measures.values()):

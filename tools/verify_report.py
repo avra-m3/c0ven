@@ -37,6 +37,7 @@ def _comparison(path: Path) -> Comparison:
     if "quick" in row:
         scope = row["quick"]
         scope["ordinals"] = tuple(scope["ordinals"])
+        scope["drafters"] = tuple(scope["drafters"])
         row["quick"] = QuickScope(**scope)
     for case in row["cases"]:
         require(type(case["mandatory"]) is bool and type(case["share"]) is bool, "invalid case")

@@ -48,12 +48,29 @@ class Served:
     requests: tuple[tuple[Stream, ...], ...]
 
 
+type Drafter = Literal["off", "mtp", "dflash"]
+type Drafters = tuple[Drafter, Drafter]
+
+
+def quick_drafting(served: Served, drafters: Drafters) -> bool:
+    """Return whether the A and B preflight choices enable drafting for the served commands.
+    Unknown, different or contradictory choices raise ValueError.
+    """
+    a, b = drafters
+    _require(a == b and a in ("off", "mtp", "dflash"), "missing or conflicting quick drafters")
+    if a != "off":
+        for command in (served.command_a, served.command_b):
+            _require(not {"--no-draft", "--engine-arg=--no-draft"}.intersection(command), "drafting disabled by command")
+    return a != "off"
+
+
 @dataclass(frozen=True, kw_only=True)
 class QuickScope:
     """Independent admission inputs for a quick review. Use the canonical model filename,
     visible ordinals in execution order and the approved peak memory ceiling in GiB.
     Rounding changes require an A/B KL check. Label synthetic evidence at admission.
     Bind approvals with verify_policy.approval_digest from the original decision inputs.
+    Supply the resolved preflight drafters in A, B order, including an explicit off for each.
     """
 
     model: str
@@ -62,6 +79,7 @@ class QuickScope:
     rounding: bool
     simulated: bool
     approvals: str
+    drafters: Drafters
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -110,6 +128,8 @@ class Comparison:
             _require((contract is not None) == (cases[0].setup.arms == "ABBA"), "wrong served contract")
             if contract is None:
                 continue
+            if self.quick is not None:
+                quick_drafting(contract, self.quick.drafters)
             _require(bool(contract.command_a and contract.command_b), "missing arm command")
             _require(len(contract.requests) == len(cases) and all(contract.requests), "missing scenario requests")
             for streams in ((contract.warmup,), *contract.requests):
@@ -258,7 +278,15 @@ def _evidence(
         log = f"server-{attempt}-{run.n:02d}-{arm}-{config}.log"
         _require(Path(log).name == log and start["log"] == log, "unexpected server log")
         raw = _raw(directory / log, sync=sync)
-        _require(not check.ERROR.search(raw.decode(errors="replace")), "server log error")
+        text = raw.decode(errors="replace")
+        _require(not check.ERROR.search(text), "server log error")
+        if plan.quick is not None:
+            expected_drafter = plan.quick.drafters[0 if arm == "A" else 1]
+            _require(start.get("configured_drafter") == expected_drafter, "different configured drafter")
+            _require(
+                check.runtime_drafting(text)["drafting_enabled"] is (expected_drafter != "off"),
+                "unknown or conflicting runtime drafting",
+            )
         artifacts[log] = _digest(raw)
         _require(take("warm-up", "warm-up")["stream"] == contract.warmup, "wrong warm-up")
         process = None
@@ -287,9 +315,13 @@ def _evidence(
                         type(before[key]) is int and type(after[key]) is int and 0 <= before[key] <= after[key],
                         "invalid counter",
                     )
+                    if plan.quick is not None and plan.quick.drafters[0] == "off" and key != "steps":
+                        _require(after[key] == before[key], "draft work with drafting disabled")
         assert process is not None
         processes.add(process)
         outcome = take("end", "server")
+        if plan.quick is not None:
+            _require(outcome.get("drafting_enabled") is (plan.quick.drafters[0] != "off"), "different drafting state")
         _require(str(outcome["engine"]["pid"]) == process.split(":")[0], "different loaded engine")
         _topology(outcome["engine"]["cards"], plan.profile)
         low = outcome["mem_low_gib"]

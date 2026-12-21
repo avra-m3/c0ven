@@ -802,7 +802,8 @@ def _drafter(label: str, directory: Path, profile: str, digests: fixtures.Digest
     return "mtp"
 
 
-def _runtime_drafting(log: str) -> Rec:
+def runtime_drafting(log: str) -> Rec:
+    """Read the native drafting state from a server log. Missing or repeated opens give unknown."""
     # Native reports the core's enabled bit, not which provider it opened. Multiple loads are ambiguous.
     states = re.findall(
         r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} engine\.native core open: \d+ card\(s\), "
@@ -1270,7 +1271,7 @@ class Check:
             "server",
             {
                 **loaded,
-                **_runtime_drafting(server_log),
+                **runtime_drafting(server_log),
                 "load_s": run.load_s or None,
                 "mem_low_gib": run.mem_low_gib,
                 "swapped_pages": run.swapped_pages,
