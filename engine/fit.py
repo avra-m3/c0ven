@@ -34,26 +34,24 @@ def gib(n: int | None) -> str:
     return UNKNOWN if n is None else f"{n / GIB:.2f}GiB"
 
 
-def rss(status: Path = Path("/proc/self/status")) -> int | None:
-    """The process's resident memory, bytes."""
+def _proc_kib(path: Path, prefix: str) -> int | None:
     try:
-        for line in status.read_text().splitlines():
-            if line.startswith("VmRSS:"):
+        for line in path.read_text().splitlines():
+            if line.startswith(prefix):
                 return int(line.split()[1]) * 1024
     except OSError, ValueError, IndexError:
         return None
     return None
+
+
+def rss(status: Path = Path("/proc/self/status")) -> int | None:
+    """The process's resident memory, bytes."""
+    return _proc_kib(status, "VmRSS:")
 
 
 def anon_huge_pages(rollup: Path = Path("/proc/self/smaps_rollup")) -> int | None:
     """The process's anonymous memory in huge pages, bytes."""
-    try:
-        for line in rollup.read_text().splitlines():
-            if line.startswith("AnonHugePages:"):
-                return int(line.split()[1]) * 1024
-    except OSError, ValueError, IndexError:
-        return None
-    return None
+    return _proc_kib(rollup, "AnonHugePages:")
 
 
 def host_rows(host: Host, plan: MemoryPlan, arena_core: int | None = None, rss_core: int | None = None) -> list[Row]:
