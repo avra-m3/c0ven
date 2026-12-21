@@ -42,6 +42,18 @@ def run(arm: str, seconds: dict[str, float], swapped: int = 0) -> Run:
     return r
 
 
+def test_long_first_token_allows_one_percent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path)
+    baseline = run("A", {"long": 1000})
+    runner.base = [baseline]
+    with patch.object(runner, "served", return_value=baseline) as fresh, patch.object(runner, "save_base"):
+        assert "long pass" in runner.long_against_main(run("B", {"long": 1010}))
+        fresh.assert_not_called()
+        with pytest.raises(check.Stop, match="long: first token"):
+            runner.long_against_main(run("B", {"long": 1011}))
+        fresh.assert_called_once()
+
+
 def test_apart_needs_every_run_of_one_arm_to_beat_every_run_of_the_other():
     assert apart([10.0, 10.2, 10.1, 10.3], [9.8, 9.9, 9.7, 9.9]) == 1
     assert apart([9.8, 9.9], [10.0, 10.1]) == -1
