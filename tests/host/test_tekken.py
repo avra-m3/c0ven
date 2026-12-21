@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
+
 from frontend.model import load
 from frontend.template import Conversation, TekkenTemplate, TemplateFailed, TextParts
 from frontend.tokenizer import decode, from_json

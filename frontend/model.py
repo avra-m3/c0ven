@@ -12,9 +12,9 @@ from pathlib import Path
 from typing import cast
 
 import gguf
-import protocol
 from tokenizers import Tokenizer
 
+import protocol
 from frontend.template import ChatTemplate, TekkenTemplate
 from frontend.tokenizer import from_json, from_vocabulary
 
