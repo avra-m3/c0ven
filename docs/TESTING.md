@@ -398,7 +398,10 @@ already used and the time left at the decision. An unknown estimate stays unknow
 After a deferral, `resume ./verify-run --cap 1500` raises the total allowance to 1500 seconds if the old
 cap was lower. Time already spent still counts. The runner records deferrals and increases in numbered
 `budget-N.json` files. Keep these with the original plan, policy and receipts. Later resumes use the
-new cap. An increase cannot clear a breached safety limit or supply a missing estimate.
+new cap. The runner saves an explicit increase before checking the hardware. If those checks fail or
+use up the available time before the deferred block starts, you can raise the cap again. Choose a total
+that covers all earlier attempts, the checks and the remaining work. An increase cannot reset swap
+accounting, change the memory floor or supply a missing estimate.
 
 If a process was killed before it saved the outcome or reservation totals, use `resume ./verify-run
 --reconcile "confirmed process kill"` after confirming the interruption. The runner keeps the partial attempt

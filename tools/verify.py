@@ -726,7 +726,6 @@ class Reservation:
     history: verify_budget.History | None = None
     reconcile: Callable[[Attempt], tuple[Literal["interrupted", "baseline", "candidate", "guard"], str]] | None = None
     finish: Callable[[Plan], None] | None = None
-    resume_cap: float | None = None
 
 
 def _admitted(root: Path, offline: Plan, run_id: str, held: Reservation) -> tuple[Comparison, Boundary]:
@@ -774,35 +773,32 @@ def _admitted(root: Path, offline: Plan, run_id: str, held: Reservation) -> tupl
         require(raw(path) == data, "policy changed")
         require(digest(raw(root / "plan.json")) == plan.plan_id, "comparison changed")
         plan = plan.with_budget(root)
-        if held.resume_cap is not None:
-            _extend_cap(root, plan, initial, held.resume_cap)
-            plan = plan.with_budget(root)
         initial.check(plan)
     else:
-        require(held.resume_cap is None, "a cap increase requires deferred work")
         initial.check(plan)
         require(not any(root.glob("block-*")), "attempt without frozen comparison")
         verify_resume.freeze(root, plan, manifest, policy=data)
     return plan, initial
 
 
-def _extend_cap(root: Path, plan: Comparison, current: Boundary, requested: float) -> None:
-    rows = verify_budget.decisions(root)
-    _check_increase(rows, requested)
-    state = verify_resume.progress(root, plan)
-    require(state.pending is None and state.count == rows[-1].attempts, "attempt after deferral")
-    current.check_totals(plan.swap_limit, requested)
+def _extend_cap(root: Path, tracker: HostGuard, last: verify_budget.Decision, requested: float) -> None:
+    plan = verify_history.comparison(root)
+    require(plan.swap_limit == tracker.swap_limit and plan.floor_gib == tracker.floor_gib, "comparison changed")
+    state = verify_resume.progress(root, plan, publish=False)
+    require(state.pending is None and state.count == last.attempts, "attempt after deferral")
+    prior = tracker.prior
     require(
-        current.eligible and current.elapsed >= rows[-1].used_s and current.pages >= state.last.pages,
+        prior.elapsed >= max(last.used_s, state.last.elapsed) and prior.pages >= state.last.pages,
         "invalid boundary",
     )
     verify_budget.record(
-        root, verify_budget.Decision(state.count, requested, current.elapsed, requested - current.elapsed, ())
+        root, verify_budget.Decision(state.count, requested, prior.elapsed, requested - prior.elapsed, ())
     )
 
 
 def _check_increase(rows: list[verify_budget.Decision], requested: float) -> None:
-    require(bool(rows and rows[-1].deferred), "a cap increase requires deferred work")
+    # An earlier increase may have been followed by a failed admission, with no new attempt.
+    require(any(row.deferred for row in rows), "a cap increase requires deferred work")
     limit = rows[-1].cap
     require(limit is not None and math.isfinite(requested) and requested > limit, "resume needs a larger time cap")
 
@@ -973,7 +969,8 @@ def _standalone_guard(
     rows = verify_budget.decisions(root)
     if resume_cap is not None:
         _check_increase(rows, resume_cap)
-    if rows:
+        cap = resume_cap
+    elif rows:
         cap = rows[-1].cap
     if reconcile_reason is not None:
         require(bool(reconcile_reason.strip()), "empty reconciliation reason")
@@ -993,6 +990,9 @@ def _standalone_guard(
         tracker.prior = prior
     else:
         require(not any(root.glob("block-*")), "missing reservation accounting")
+    if resume_cap is not None:
+        # Admission and GPU tests spend time even when they fail or the process is killed.
+        _extend_cap(root, tracker, rows[-1], resume_cap)
     directory = root / f"reservation-{count + 1}"
     directory.mkdir()
     sync_directory(root)
@@ -1220,7 +1220,6 @@ def _standalone_reservation(
                 history=calibration.history if calibration else None,
                 reconcile=reconcile,
                 finish=lambda plan: run_required_edges(root, runner, plan),
-                resume_cap=resume_cap,
             )
         finally:
             if previous_mask is None:

@@ -25,7 +25,8 @@ def _served(row: Row) -> resume.Served:
     )
 
 
-def _comparison(root: Path) -> resume.Comparison:
+def comparison(root: Path) -> resume.Comparison:
+    """Decode the saved comparison and current cap. Replay progress before trusting the evidence."""
     row = parse(raw(root / "plan.json"))
     require(row.pop("version") == 1, "unknown history format")
     row["profile"] = _profile(row["profile"])
@@ -113,7 +114,7 @@ def _timings(directory: Path, elapsed: float) -> tuple[dict[budget.Arm, budget.S
 def read(root: Path) -> Calibration | None:
     """Validate one private run's admission, receipts and events. Raise ValueError or OSError on corruption."""
     try:
-        plan = _comparison(root)
+        plan = comparison(root)
         state = resume.progress(root, plan, publish=False)
         if state.pending is not None or not state.completed:
             return None

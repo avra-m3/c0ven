@@ -935,8 +935,10 @@ def test_raise_after_costly_resume(
     gpu.side_effect = lambda: check.time.sleep(40)
     state = cli(*resume, "--cap", "250")
     assert before == {"plain": 100, "small": 105, "failure": 200, "sigkill": 200}[first]
-    assert len(state.completed) == 2 and 190 < state.last.elapsed < 250
-    assert len(launches) == 8 and raw(sealed) == evidence
+    assert len(state.completed) == 2
+    assert 190 < state.last.elapsed < 250
+    assert len(launches) == 8
+    assert raw(sealed) == evidence
     assert parse(raw(root / "report.json"))["plan"]["cap"] == 250
 
 
