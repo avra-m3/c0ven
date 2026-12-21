@@ -912,12 +912,14 @@ def execute_plan(
 ) -> Progress:
     """Load private offline.json by independent digest. Run or recover every planned ABBA block, then the final tests.
 
-    Reuse the unique run ID on restart. Each reserve call must acquire exclusive access, recheck inputs
-    and builds, admit the plan, isolate leg seeds and enforce continuous guards through cleanup.
+    Supply an absolute run directory. Reuse the unique run ID on restart. Each reserve call must acquire
+    exclusive access, recheck inputs and builds, admit the plan, isolate leg seeds and enforce continuous
+    guards through cleanup.
     Return receipt progress only, never a verdict. Unknown interruptions, drift and deferrals raise
     ValueError or return remaining deferred cases. Candidate failures, reservation, runner and I/O
     errors propagate.
     """
+    require(root.is_absolute(), "expected an absolute run directory")
     offline = load(root / "offline.json", expected_id)
     with reserve(offline) as held:
         plan, initial = _admitted(root, offline, run_id, held)
@@ -1313,6 +1315,8 @@ def _standalone_reservation(
 
 
 def _run_root(path: Path) -> tuple[Path, Path]:
+    # Servers and tests start in other directories. Keep links visible to the later checks.
+    path = path.absolute()
     if path.is_dir():
         return path, path / "offline.json"
     if path.name in ("offline.json", "plan.json"):

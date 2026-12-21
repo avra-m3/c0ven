@@ -269,7 +269,7 @@ def _execute(
 def _ctest(monkeypatch: pytest.MonkeyPatch, outcome: Callable[[str], bool]) -> None:
     """Run the real CTest wrapper against a fake `ctest` command. `outcome` says whether a suite's tests pass."""
 
-    def run(command: list[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+    def run(command: list[str], *, cwd: Path, **_: Any) -> subprocess.CompletedProcess[bytes]:
         assert command[0] == "ctest"
         suite = "edges" if check.EDGE_TESTS in command else "gpu"
         names = check_ctest.REQUIRED["flash-next"][suite]
@@ -282,7 +282,9 @@ def _ctest(monkeypatch: pytest.MonkeyPatch, outcome: Callable[[str], bool]) -> N
             f'<testcase name="{name}" status="run">{failure}<system-out>{output}</system-out></testcase>'
             for name in names
         )
-        Path(command[command.index("--output-junit") + 1]).write_text(f"<testsuite>{cases}</testsuite>")
+        result = cwd / command[command.index("--output-junit") + 1]
+        if result.parent.is_dir():
+            result.write_text(f"<testsuite>{cases}</testsuite>")
         return subprocess.CompletedProcess(command, 1 if failure else 0, b"")
 
     monkeypatch.setattr(check_ctest.subprocess, "run", run)
@@ -727,6 +729,42 @@ def test_exhausted_reservation_blocks_new_gpu_tests(
     gpu.assert_called_once()
     assert limit in verify_report.write(root)["coverage"]["blocks"][0]["reason"]
     assert not (root / "block-1-attempt-2").exists()
+
+
+def _cli(root: Path, offline_id: str, plan: verify.Plan, launches: list[dict[str, Any]], *args: str, **options: Any):
+    """Exit code of one command. A finished command returns 0."""
+    try:
+        _execute(root, offline_id, plan, history=None, standalone=True, launches=launches, cli=list(args), **options)
+    except SystemExit as stop:
+        return stop.code
+    return 0
+
+
+@pytest.mark.parametrize("name", ["", "plan.json"])
+def test_relative_run_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, calibrated: Any, name: str):
+    args, probe, _, eligible = calibrated
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "cost.json").write_text('{"row_ms":1}')
+    plan, root, offline_id = _plan(tmp_path, monkeypatch, *args[:2], seed=seed, directory="candidate/verify-run")
+    probe.return_value = replace(eligible, plan_id=plan.plan_id)
+    monkeypatch.chdir(plan.inputs["b"])
+    _ctest(monkeypatch, lambda _suite: True)
+    launches: list[dict[str, Any]] = []
+    with pytest.raises(KeyboardInterrupt):
+        _cli(root, offline_id, plan, launches, "run", "--plan", f"./verify-run/{name}", fail_leg=2)
+    assert _cli(root, offline_id, plan, launches, "resume", "./verify-run") == 0
+    for row in launches:
+        # The server resolves its cache in its own checkout.
+        cache = Path(row["tree"]) / row["env"]["ENGINE_CACHE_DIR"]
+        assert (cache / "cost.json").is_file()
+    verify.main(["report", "./verify-run"])
+    report = verify_report.build(root)[0]
+    assert report["coverage"]["uncovered"] == []
+    assert [row["status"] for row in report["coverage"]["attempts"]] == ["interrupted", "complete"]
+    assert (root / "final-1/ctest-edges.xml").exists()
+    with pytest.raises(ValueError, match="absolute run directory"):
+        verify.execute_plan(Path("verify-run"), offline_id, "first", MagicMock())
 
 
 def _kill_runner(root: Path, offline_id: str, duration: int, *, resume_until: str | None = None):
