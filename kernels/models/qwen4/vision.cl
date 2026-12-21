@@ -2,16 +2,16 @@
 #include "builtins.h"
 #include "vision_sizes.h"
 
-#if V_MERGE != 2
-#error "patch_rc and the merge windows take 2 x 2 patches"
-#endif
-// The image encoder's own kernels (docs/spec/MODEL_VISION.md, sections 2 and 3): the steps between its products,
-// which are gemm_bf16's, in f32 except where a product or attention reads 16-bit values. v_embed embeds the patches;
-// v_norm, v_qkv and v_attn make a layer's attention, v_bias_gelu its MLP's GELU, and v_residual adds to the residual;
-// v_bias gives the merger's output.
-#define V_QKV_W (V_H * V_HDP)
-
+#define VIT_D V_D
+#define VIT_H V_H
+#define VIT_HD V_HD
+#define VIT_HDP V_HDP
 #include "vit.h"
+
+#if V_MERGE != 2
+#error "vit_patch_rc and the merge windows take 2 x 2 patches"
+#endif
+#define V_QKV_W (V_H * V_HDP)
 
 #define V_EMB_PATCHES 8  // patches per work-group, sharing the weights' reads
 #define V_EMB_WI 128     // work-items per work-group; each takes V_D / V_EMB_WI outputs
@@ -70,19 +70,9 @@ __kernel void v_embed(__global const uchar *pix, uint n, uint first, uint gh, ui
 // out[t][i] = bf16(LayerNorm_1e-6(x[t]) * g + b), t < n. One sub-group per row: groups (n), 16 work-items.
 REQD_SG __kernel void v_norm(__global const float *x, uint n, __global const float *g, __global const float *b,
                              __global ushort *out) {
-  const uint t = get_group_id(0), lane = sg_lane();
+  const uint t = get_group_id(0);
   if (t >= n) return;
-  __global const float *xr = x + (ulong)t * V_D;
-  float s = 0.0f;
-  for (uint i = lane; i < V_D; i += 16) s += xr[i];
-  const float mean = sg_sum(s) / V_D;
-  float v = 0.0f;
-  for (uint i = lane; i < V_D; i += 16) {
-    const float d = xr[i] - mean;
-    v += d * d;
-  }
-  const float inv = 1.0f / sqrt(sg_sum(v) / V_D + V_EPS);
-  for (uint i = lane; i < V_D; i += 16) out[(ulong)t * V_D + i] = f32_to_bf16((xr[i] - mean) * inv * g[i] + b[i]);
+  vit_norm_row(x + (ulong)t * V_D, V_D, V_EPS, g, b, out + (ulong)t * V_D, (__global float *)0);
 }
 
 // y: n rows of the QKV product, 3,456 values (Q, K, V, 16 heads of 72 each), before bias. Rows are patches first ..
