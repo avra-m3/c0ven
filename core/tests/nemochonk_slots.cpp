@@ -187,7 +187,7 @@ void exercise(Model &m, Trace &trace) {
 // Rewind the GDP state after each step. At the same position the next KV write
 // replaces the previous trial's cell before attention can read it.
 void batches(Model &m, Trace &trace, const char *path) {
-  constexpr uint32_t writers = STEP_MAX_ROWS;
+  constexpr uint32_t writers = STEP_NARROW_ROWS;
   std::vector<int32_t> tokens(2339);
   std::ifstream file(path, std::ios::binary);
   require(bool(file.read(reinterpret_cast<char *>(tokens.data()), tokens.size() * sizeof(int32_t))), "long tokens");
@@ -601,7 +601,7 @@ int main(int argc, char **argv) try {
     require(std::string(argv[3]) == "1" || std::string(argv[3]) == "2", "expected 1 or 2 cards");
     opt.max_cards = uint32_t(argv[3][0] - '0');
   }
-  if (argc == 5) opt.slots = STEP_MAX_ROWS;
+  if (argc == 5) opt.slots = STEP_NARROW_ROWS;
   opt.max_ctx = 4096;
   opt.prompt_chunk = 256;
   const bool history = argc == 6 && std::string(argv[5]) == "history";
