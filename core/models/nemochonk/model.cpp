@@ -49,7 +49,7 @@ class Nano final : public Model, public NativeDraft {
   bool replayed = false;
   Pair *active_pair = nullptr;
   int32_t *host_tokens = nullptr;
-  uint32_t *host_live = nullptr;
+  uint32_t *host_counts, *host_ffn_counts;
   std::array<uint32_t, Moe::layers> moe_writers{};
   std::optional<Parity> parity;
   Mixers mixers;
@@ -236,18 +236,16 @@ class Nano final : public Model, public NativeDraft {
     check(slot, prompt ? "prompt" : "decode", pos, n, batch);
   }
 
-  void embed(const int32_t *tokens, uint32_t n, const uint32_t *live, uint32_t streams,
-             const uint32_t *tile_live_ptr = nullptr) {
-    std::vector<uint32_t> tile_live;
-    if (!tile_live_ptr) {
-      tile_live.assign((n + ffn_tile - 1) / ffn_tile, ffn_tile);
-      tile_live.back() = (n - 1) % ffn_tile + 1;
-      tile_live_ptr = tile_live.data();
-    }
-    const size_t tile_n = (n + ffn_tile - 1) / ffn_tile;
+  // Regular lists borrow both sources through submission. Replay reads the same addresses.
+  void prepare_counts(uint32_t n) {
+    for (uint32_t r = 0; r < n; r += 8) host_counts[r / 8] = std::min(8u, n - r);
+    for (uint32_t r = 0; r < n; r += ffn_tile) host_ffn_counts[r / ffn_tile] = std::min(ffn_tile, n - r);
+  }
+
+  void embed(const int32_t *tokens, uint32_t n, uint32_t streams) {
     record([&](ze::List &q, Lane &d, const Connections &h) {
-      q.copy(d.counts, live, (n + 7) / 8 * 4);
-      q.copy(d.ffn_counts, tile_live_ptr, tile_n * 4);
+      q.copy(d.counts, host_counts, (n + 7) / 8 * sizeof(uint32_t));
+      q.copy(d.ffn_counts, host_ffn_counts, (n + ffn_tile - 1) / ffn_tile * sizeof(uint32_t));
       q.copy(d.ids, tokens, n * 4);
       if (!active_pair) return h.embed(q, n, d.ids, d.residual);
       const uint32_t c = h.card;
@@ -303,9 +301,9 @@ class Nano final : public Model, public NativeDraft {
     }
     const bool use_cache = can_cache && !is_sparse;
     std::unique_ptr<Pair> recording;
+    prepare_counts(n);
     if (use_cache) {
       std::copy_n(tokens, n, host_tokens);
-      *host_live = n;
       auto &slot_pair = decode_cache[n - 1];
       if (slot_pair) {
         mixers.prepare_decode(n, *batch);
@@ -362,14 +360,9 @@ class Nano final : public Model, public NativeDraft {
       Pair *saved;
       ~RestorePair() { active = saved; }
     } restore_pair{active_pair, pair ? &*pair : nullptr};
-    std::vector<uint32_t> live((n + 7) / 8, 8);
-    live.back() = (n - 1) % 8 + 1;
     auto &a = lanes[0];
     auto &b = lanes[1];
-    if (use_cache)
-      embed(host_tokens, n, host_live, 3, host_live);
-    else
-      embed(tokens, n, live.data(), 3);
+    embed(use_cache ? host_tokens : tokens, n, 3);
     const size_t bytes = size_t(n) * 3 * E * 2;
     bool norm_ready = false, moe_norm_ready = false, moe_ffn_ready = false;
     for (uint32_t i = 0; i < pattern.size(); ++i) {
@@ -595,9 +588,8 @@ class Nano final : public Model, public NativeDraft {
     auto &a = lanes[0];
     auto &b = lanes[1];
     const size_t bytes = size_t(n) * E * 2;
-    std::vector<uint32_t> live((n + 7) / 8, 8);
-    live.back() = (n - 1) % 8 + 1;
-    embed(next, n, live.data(), 1);
+    prepare_counts(n);
+    embed(next, n, 1);
     record([&](ze::List &q, Lane &d, const Connections &h) {
       if (target) {
         q.copy(d.shortcut, target, 3 * bytes);
@@ -860,12 +852,14 @@ class Nano final : public Model, public NativeDraft {
         k(o.candidates),
         slots(o.slots) {
     const size_t rows = HeadBuffers<E>::padded_rows(capacity);
+    const size_t tiles = (rows + ffn_tile - 1) / ffn_tile;
+    host_counts = static_cast<uint32_t *>(rt.alloc_host((rows / 8 + tiles) * sizeof(uint32_t)));
+    host_ffn_counts = host_counts + rows / 8;
     load.cards = rt.ncards();
     if (load.cards == 2) {
       pair.emplace(rt, lib, Moe::rounds);
       active_pair = &*pair;
       host_tokens = static_cast<int32_t *>(rt.alloc_host(kRows * sizeof(int32_t)));
-      host_live = static_cast<uint32_t *>(rt.alloc_host(sizeof(uint32_t)));
     }
     uint32_t mw = 0;
     for (uint32_t i = 0; i < pattern.size(); ++i)
@@ -889,7 +883,7 @@ class Nano final : public Model, public NativeDraft {
       d.sum = bf(rows * Router::latent);
       d.ids = u32(rows);
       d.counts = u32(rows / 8);
-      d.ffn_counts = u32((rows + ffn_tile - 1) / ffn_tile);
+      d.ffn_counts = u32(tiles);
       d.one = u32(1);
       q.copy(d.one, &single, 4);
       const auto writers = !weights.draft_experts.empty() ? kRows :
