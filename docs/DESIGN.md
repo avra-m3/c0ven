@@ -456,8 +456,8 @@ slot's run and `layer_accepted_1` to `_7` those accepted there, so `layer_accept
 runs that verified n drafts whose first n were all accepted. `layer_stop_max`, `layer_stop_share`, `layer_stop_p` and
 `layer_stop_choice` count, of the same runs, those whose drafting reached `draft_max`, those that reached the fewer
 drafts the round's share gave the slot (or whose window held fewer rows than its drafts), those that stopped at a draft
-below `draft_min_p`, and those that reached the fewer drafts the core chose for a round of several writing slots
-(`choose_shared_drafts`), below the slot's share; the rest stopped at the context's end or the slot's pages. A run of drafts from the slot's own tokens
+below `draft_min_p`, and those that reached the shorter length the core chose below the slot's share and `draft_max`.
+The rest stopped at the context's end or the slot's pages. A run of drafts from the slot's own tokens
 counts in none of these. `engine_read_stats` copies them out, awake or asleep; `engine_read_slot_stats` gives one
 admitted slot's: its steps, rounds, drafts and the accepted ones, and the part from its own tokens
 ([ADR-0049](adr/0049-counters-in-the-core-read-by-a-snapshot-call.md)).
@@ -642,6 +642,19 @@ equals what the main model samples at its place, and the main model samples one 
 accepted rows are committed, and the draft layer reads them and drafts again. Drafting stops at a draft whose
 probability under the request's sampler is below 0.5. Drafts never change the tokens, because the main model samples
 every one.
+
+A lone DFlash 2 writer starts at seven. With `engine_config.draft_max` left at zero, the core uses the same
+`choose_shared_drafts` estimate as for several writers to choose from one to seven. The engine times lone
+passes separately: the drafter pays for the whole block it was asked for, while the target checks only the
+drafts that pass the probability cutoff. Each request keeps its own acceptance by position and its own counts
+of how often the drafter reaches each position.
+
+The core starts choosing once it has observed four passes at seven for this request and timed at least two
+target widths twice each. It asks for seven on every eighth pass. A shorter block can change the earlier predictions because
+the mask rows attend to each other. After four observations of a shorter length, the core falls back to seven if
+that length accepts fewer drafts per window on average. Every 32 observations it lets the estimate try that
+length again. An explicit `draft_max` fixes the requested length for a lone writer. The experimental terminal
+fork below also uses the fixed limit.
 
 With the experimental CMake option `ENGINE_TERMINAL_FORK=ON`, a lone greedy Qwen4 writer without penalties
 can replace the last draft with a second candidate at an earlier position

@@ -57,7 +57,7 @@ class WindowTimes {
   uint32_t n_[kWidths] = {};
 };
 
-// How the window of a step or round of several slots grows with its rows, apart from the routed experts the CPU
+// How the window of a step or round grows with its rows, apart from the routed experts the CPU
 // computes in it. A miss costs about the same whatever the window's width, while the misses a row change with the
 // slots' text, so each width keeps its times and misses (decayed by 1/16 a round of the width), one cost a miss is
 // fitted across the widths (each width's times against its misses), and a width's net time is its time less that
@@ -171,7 +171,7 @@ std::vector<uint32_t> split_drafts(const std::vector<DraftOdds> &slots, uint32_t
                                    const std::function<double(const std::vector<uint32_t> &)> &round_ms,
                                    uint32_t first = 0, uint32_t *turns = nullptr);
 
-// The drafts each of several writing slots may make for their next round
+// The drafts each writing slot may make for its next round
 // (docs/adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md): one count k for all of
 // them, shared out as split_drafts shares it, worth the slots' expected tokens (each the row sampled last and its
 // drafts accepted, at each place's acceptance and share made: place_expected) over the round's time, the window's
@@ -179,6 +179,7 @@ std::vector<uint32_t> split_drafts(const std::vector<DraftOdds> &slots, uint32_t
 // expected to make (place_drafts). Where k leaves some slots one draft more than others, split_drafts gives them
 // from first, and the core moves first on a choice at a time; so a slot's tokens and the round's time are their
 // means over the turns of split_drafts' close slots.
+// A lone block drafter pays for the requested width, not the drafts made, and always asks for at least one.
 // - even: the k with the most tokens a millisecond of a step of kEvenRows rows, and at least 1 while a slot's first
 //   draft has been checked in fewer than kFirstChecks rounds; kSharedDrafts while fewer than two widths are timed.
 // - wide: a k whose rows are more than kEvenRows, of a step of max_rows, that gives more tokens a millisecond in all
@@ -196,6 +197,19 @@ struct SharedChoice {
 SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t draft_max, uint32_t max_rows,
                                   const RoundTimes &window, const WindowTimes &drafter, uint32_t first = 0,
                                   const std::function<bool(const std::vector<uint32_t> &)> &fits = nullptr);
+
+// One request's own observations. Mask rows attend to one another, so a shorter block can lose acceptance
+// even at positions both widths proposed. Compare their actual accepted lengths as well as the position odds.
+class SingleDrafts {
+ public:
+  void add(uint32_t asked, uint32_t made, uint32_t accepted);
+  uint32_t choose(uint32_t limit, const RoundTimes &window, const WindowTimes &drafter) const;
+
+ private:
+  DraftOdds odds_;
+  uint32_t rounds_[STEP_MAX_RUN] = {};
+  double accepted_[STEP_MAX_RUN] = {};
+};
 
 // The drafts each of several slots puts in a window of rows rows, of those it made: all of them where they fit; else
 // the spare rows one at a time to each slot with more, from slot first on, round after round, so that no row is left

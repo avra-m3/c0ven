@@ -280,9 +280,10 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
         for (size_t b = 0; b < c.size(); b++) next[a + b] += chance[a] * c[b];
       chance = std::move(next);
     }
-    double t = 0;
+    // One block runs before the probability cutoff. Only its verification gets cheaper on an early stop.
+    double t = n == 1 ? drafter.ms(1 + d[0]) : 0;
     for (uint32_t x = 0; x < chance.size(); x++)
-      if (chance[x] > 0) t += chance[x] * (window.ms(n + x) + drafter.ms(n + x));
+      if (chance[x] > 0) t += chance[x] * (window.ms(n + x) + (n == 1 ? 0 : drafter.ms(n + x)));
     return t;
   };
   // A count k each of rows rows: the slots' tokens in all and the fewest a slot has, and the round's time; and its
@@ -311,14 +312,15 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
   const uint32_t most = std::min(draft_max, (spare + n - 1) / n);
   double even_tokens = 0, even_low = 0, even_ms = 0;
   if (window.seen() >= 2) {
-    bool measured = true;
-    for (const DraftOdds &o : slots) measured = measured && o.first_checks >= kFirstChecks;
+    bool may_skip = n > 1;
+    for (const DraftOdds &o : slots) may_skip = may_skip && o.first_checks >= kFirstChecks;
     double best = -1;
-    for (uint32_t k = measured ? 0 : std::min(1u, most); k <= most; k++) {
+    for (uint32_t k = may_skip ? 0 : std::min(1u, most); k <= most; k++) {
       double total = 0, low = 0;
       std::vector<uint32_t> d;
       const double m = price(k, even_rows, total, low, d);
-      if (total / m > best) best = total / m, even_tokens = total, even_low = low, even_ms = m, c.even = std::move(d);
+      if (total / m > best || (n == 1 && total / m == best))
+        best = total / m, even_tokens = total, even_low = low, even_ms = m, c.even = std::move(d);
     }
   } else {
     c.even = split_drafts(slots, std::min(kSharedDrafts, most), even_rows, draft_max, ms, first);
@@ -348,6 +350,24 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
   }
   if (!c.wide.empty()) c.even_tokens = even_tokens, c.even_ms = even_ms;
   return c;
+}
+
+void SingleDrafts::add(uint32_t asked, uint32_t made, uint32_t accepted) {
+  if (!asked || asked >= STEP_MAX_RUN) return;
+  odds_.layer_round(accepted, made, asked);
+  const uint32_t n = ++rounds_[asked];
+  accepted_[asked] += (accepted - accepted_[asked]) / std::min(n, kSharedCheck);
+}
+
+uint32_t SingleDrafts::choose(uint32_t limit, const RoundTimes &window, const WindowTimes &drafter) const {
+  if (limit <= 1 || limit >= STEP_MAX_RUN || window.seen() < 2 || rounds_[limit] < kFirstChecks) return limit;
+  const uint32_t checks = odds_.first_checks;
+  if ((checks + 1) % kSharedCheck == 0) return limit;
+  const auto choice = choose_shared_drafts({odds_}, limit, STEP_MAX_RUN, window, drafter);
+  const uint32_t k = choice.even.front();
+  // Periodically retry a shorter block vetoed on earlier text.
+  if (rounds_[k] >= kFirstChecks && accepted_[k] < accepted_[limit] && checks % kTrialCheck != 0) return limit;
+  return k;
 }
 
 std::vector<uint32_t> window_drafts(const std::vector<uint32_t> &made, uint32_t rows, uint32_t first) {

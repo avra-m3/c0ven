@@ -75,7 +75,7 @@ enum DraftStop : uint8_t {
   kStopMax,    // reached draft_max
   kStopShare,  // reached the fewer drafts the round's share of the window's rows gave it
   kStopP,      // a draft fell below draft_min_p
-  kStopChoice, // reached the fewer drafts the round's choice (shared_drafts) gave it, below its share of the rows
+  kStopChoice, // reached the shorter length chosen by the scheduler, below its share of the rows
 };
 
 // engine_stats' counters by a draft's position in its slot's run, 1 to kDepths (a run holds STEP_MAX_RUN rows).
@@ -108,6 +108,8 @@ struct Slot {
   uint32_t windows_end = UINT32_MAX;  // end of the last prompt piece that fed continuous draft context
   engine::Lookup lookup;        // the slot's own tokens, for drafts from earlier runs of them
   engine::DraftOdds odds;
+  engine::SingleDrafts single;
+  bool single_block = false;    // the held proposal came from a lone decode pass
   uint32_t asked = 0;           // the drafts asked of the draft layer for drafts, which may hold fewer
   uint64_t choice = 0;          // the trial's choice that shared out drafts (TrialPick); 0 for drafts made otherwise
   bool lookup_round = false;    // drafts holds the lookup's drafts
@@ -122,10 +124,12 @@ struct Slot {
   // drafts goes through these, so choice is always that of the drafts held.
   void set_drafts(std::vector<int32_t> d, uint32_t ask, DraftStop stop, uint64_t from = 0) {
     sibling.reset();
+    single_block = false;
     drafts = std::move(d), asked = ask, draft_stop = stop, choice = from;
   }
   void clear_drafts() {
     sibling.reset();
+    single_block = false;
     drafts.clear(), draft_stop = kStopNone, choice = 0;
   }
 };
@@ -207,6 +211,9 @@ struct engine_ctx {
   uint32_t shared_choices = 0;  // shared_drafts' choices, for its kSharedCheck; under mu
   uint32_t shared_turns = 0;    // its choices by choose_shared_drafts, whose close slots take turns; under mu
   engine::WindowTimes window_times;  // decode steps of one slot and rounds of any number, by their rows
+  bool adaptive_single = false;
+  engine::RoundTimes single_windows;  // lone verification, by rows actually checked and expert misses
+  engine::WindowTimes single_blocks;  // lone proposal passes, by rows requested including the anchor
   // Steps and rounds of several slots: their windows by their rows and misses, and what follows up to the draft
   // layer's drafts by the window's rows. What shared_drafts weighs drafts against. Under mu.
   engine::RoundTimes several_times;
@@ -398,8 +405,8 @@ struct engine_ctx {
     return got >= most ? limit : kStopNone;
   }
 
-  // Why a slot of n in a round of several may make share drafts, for engine_stats.layer_stop_*: kStopChoice when
-  // the round's choice (shared_drafts) gave it fewer than draft_max and fewer than its even part of the step's
+  // Why a slot of n may make share drafts, for engine_stats.layer_stop_*: kStopChoice when
+  // the scheduler gave it fewer than draft_max and fewer than its even part of the step's
   // rows (at most a slot's run), kStopShare otherwise (reached counts draft_max first).
   DraftStop share_limit(uint32_t n, uint32_t share) const {
     if (n >= STEP_MAX_ROWS) return kStopShare;
@@ -428,12 +435,19 @@ struct engine_ctx {
     confirmed.push_back({seq, row0, n, successor});
   }
 
+  // Prompt passes and the last survivor of a batch have different costs. Start both at the usual limit.
+  bool single_block(const engine::DraftRequest &r) const {
+    return adaptive_single && writers == 1 && !r.allow_sibling && r.anchor_pos > slots[r.sequence.slot].prompt.size();
+  }
+
   void request_draft(DraftSequence seq, uint32_t most, std::vector<int32_t> hist) {
     const Slot &sl = slots[seq.slot];
     requests.push_back({seq, sl.fed, sl.next, most});
 #ifdef ENGINE_TERMINAL_FORK
     requests.back().allow_sibling = model->terminal_forks() && sl.settings.temperature <= 0 && !penalised(sl.settings);
 #endif
+    if (single_block(requests.back()))
+      requests.back().max_tokens = sl.single.choose(most, single_windows, single_blocks);
     sampling.push_back({sl.settings, std::move(hist)});
   }
 
@@ -460,7 +474,19 @@ struct engine_ctx {
         stop = reached(p.tokens.size(), r.max_tokens, share_limit((uint32_t)requests.size(), r.max_tokens));
       sl.set_drafts(std::move(p.tokens), r.max_tokens, stop, choice_id);
       sl.sibling = p.sibling;
+      if (single_block(r) && stop != kStopNone) {
+        sl.single_block = true;
+        single_blocks.add(1 + r.max_tokens, (now_ns() - step_end_ns) * 1e-6);
+      }
     }
+  }
+
+  // Only a lone pass followed by its own verification measures a depth. A page boundary is not a rejection.
+  void observe_single(uint32_t s, uint32_t made, uint32_t accepted, uint64_t ns, uint32_t misses) {
+    Slot &sl = slots[s];
+    if (!sl.single_block || sl.fed + sl.asked >= std::min(info.max_ctx, mapped_cells(s))) return;
+    single_windows.add(1 + made, ns * 1e-6, misses);
+    sl.single.add(sl.asked, made, accepted);
   }
 
   // The drafts each row's slot of a step or round of several slots may make for the next: kSharedDrafts each of
@@ -897,6 +923,8 @@ struct engine_ctx {
         uint32_t s = who[i];
         Slot &sl = slots[s];
         if (!current(seq[i])) continue;
+        // A probability stop before the first draft still costs a one-row decode.
+        if (rows.size() == 1 && choice.undrafted) observe_single(s, 0, 0, t1 - t0, ss.misses);
         sl.tokens.push_back(rows[i].token);
         sl.fed = rows[i].pos + 1;
         if (sl.fed < sl.prompt.size()) {
@@ -994,8 +1022,10 @@ struct engine_ctx {
       count_run(sl, sl.lookup_round, k, a, drafts.size(), false, rows.back().fork_back);
       if (sl.lookup_round)
         sl.odds.lookup_round(a, k);
-      else if (k)
-        sl.odds.layer_round(a, primary);
+      else {
+        if (k) sl.odds.layer_round(a, primary);
+        observe_single(s, primary, a, t1 - t0, ss.misses);
+      }
       sl.lookup_round = false;
       for (uint32_t j = 0; j <= a; j++) sl.tokens.push_back(rows[j].token);
       sl.fed = p + a + 1;
@@ -1449,6 +1479,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->info.page_classes = e->model->page_classes();
     e->info.checkpoint_layout = e->model->checkpoint_layout();
     if (e->drafter) {
+      e->adaptive_single = !config->draft_max && e->drafter->adaptive_block_depth();
       e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_RUN - 1,
                                                    e->drafter->max_tokens()})
                                        : e->drafter->default_tokens();
