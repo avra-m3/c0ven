@@ -222,6 +222,7 @@ class Nano final : public Model, public NativeDraft {
   struct Lane : HeadBuffers<E> {
     uint16_t *residual, *shortcut, *block, *sum;
     uint16_t *target, *deferred, *draft_hidden[2];
+    uint8_t *draft_head = nullptr;
     uint32_t *ids, *counts, *ffn_counts, *one, *indices, *got;
     float *logits, *values, *partial, *remote;
     FFN::Scratch scratch;
@@ -283,7 +284,7 @@ class Nano final : public Model, public NativeDraft {
     double record = 0, submit = 0, service = 0, await = 0;
   };
   void head(uint32_t row, uint32_t rows, bool capture, ChainTimes *chain, Batch &out, bool normalized = false,
-            bool keep_closed = false) {
+            bool keep_closed = false, bool use_draft_head = false) {
     const uint32_t width = V / rt.ncards();
     const bool save = capture && full.is_open();
     if (save && !keep_closed) staging.resize(size_t(rows) * V * sizeof(float));
@@ -294,10 +295,20 @@ class Nano final : public Model, public NativeDraft {
       const auto *count = chain || rows > 1 ? d.counts : d.one;
       const void *none = nullptr;
       const auto *input = d.input(q, row, rows, normalized);
-      q.launch(lib.get(c, "common_r8", "mv_xmx_bf16_ks"),
-               {h.trunk().at("output.weight"), width, E, E, input,
-                count, d.logits, width, 0u, 1.f, 4u, none, width, none, none},
-               (width + 15u) / 16u, 1, 1, 64);
+      if (use_draft_head && d.draft_head && !save && !trace.is_open()) {
+        auto *a8 = reinterpret_cast<uint8_t *>(d.scratch.down);
+        const uint32_t in_blocks = E / 32u, in_stride = E + E / 8u;
+        q.launch(lib.get(c, "moe_mxfp4", "moe_quantize_bf16_a8"),
+                 {input, E, rows, a8}, (rows * in_blocks + 3u) / 4u, 1, 1, 64);
+        q.launch(lib.get(c, "moe_mxfp4_g1", "mv_mxfp4_head"),
+                 {d.draft_head, width, in_blocks, a8, E, in_stride, rows, d.logits},
+                 width / 32u, 1, 1, 64);
+      } else {
+        q.launch(lib.get(c, "common_r8", "mv_xmx_bf16_ks"),
+                 {h.trunk().at("output.weight"), width, E, E, input,
+                  count, d.logits, width, 0u, 1.f, 4u, none, width, none, none},
+                 (width + 15u) / 16u, 1, 1, 64);
+      }
       q.launch(lib.get(c, "common_r8", "topk_rows"),
                {d.logits, width, width, k, c * width, count, d.indices, d.values, d.got}, rows, 1, 1, 1024);
       if (save && !keep_closed)
@@ -904,7 +915,7 @@ class Nano final : public Model, public NativeDraft {
     }
     if (prompt) return {};
     Batch out;
-    head(0, n, true, nullptr, out, true, use_draft_cache);
+    head(0, n, true, nullptr, out, true, use_draft_cache, !replay);
     return out;
   }
 
@@ -1157,6 +1168,13 @@ class Nano final : public Model, public NativeDraft {
         d.target = bf(rows * E);
         d.deferred = bf(size_t(o.slots) * E);
         for (auto &hidden : d.draft_hidden) hidden = bf(kRows * E);
+      }
+      if (serve_draft) {
+        const uint32_t width = V / rt.ncards(), bpr = E / 32u, blocks = width * bpr;
+        d.draft_head = static_cast<uint8_t *>(rt.alloc_device(h.card, size_t(blocks) * 17u));
+        q.launch(lib.get(h.card, "moe_mxfp4", "bf16_to_mxfp4"),
+                 {h.trunk().at("output.weight"), blocks, d.draft_head, d.draft_head + size_t(blocks) * 16u},
+                 (blocks + 3u) / 4u, 1, 1, 64);
       }
       d.block = bf(rows * E);
       d.sum = bf(rows * Router::latent);
