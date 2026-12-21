@@ -45,6 +45,8 @@ class Nano final : public Model, public NativeDraft {
   Connections hc;
   std::optional<Pair> pair;
   std::array<std::unique_ptr<Pair>, kRows> decode_cache;
+  uint32_t decode_rows = 0;
+  bool replayed = false;
   Pair *active_pair = nullptr;
   int32_t *host_tokens = nullptr;
   uint32_t *host_live = nullptr;
@@ -260,6 +262,8 @@ class Nano final : public Model, public NativeDraft {
 
   void compute(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result,
                const StepPlan *batch) {
+    decode_rows = 0;
+    replayed = false;
     using Clock = std::chrono::steady_clock;
     using Ms = std::chrono::duration<double, std::milli>;
     std::optional<ze::ListProfile> profile;
@@ -312,6 +316,8 @@ class Nano final : public Model, public NativeDraft {
         timing.await = moe.service(*slot_pair);
         const auto serviced = Clock::now();
         slot_pair->wait();
+        replayed = true;
+        decode_rows = n;
         timing.record = Ms(recorded - timing.start).count();
         timing.submit = Ms(submitted - recorded).count();
         timing.service = Ms(serviced - submitted).count();
@@ -517,6 +523,7 @@ class Nano final : public Model, public NativeDraft {
       for (uint32_t r = all ? 0 : n - 1; r < n; ++r) head(r, 1, r + 1 == n, nullptr, result, capture);
     for (uint32_t j = 0; j < routed; ++j) account(writers[j], moe.result(j));
     if (recording) decode_cache[n - 1] = std::move(recording);
+    if (chain) decode_rows = n;
     if (parity) {
       if (batch) {
         for (uint32_t r = 0; r < n; ++r) parity->states(mixers, batch->rows[r].slot);
@@ -936,6 +943,16 @@ class Nano final : public Model, public NativeDraft {
     }
   }
   void elapsed(double seconds) { load.seconds = seconds; }
+  DecodeReadback decode_readback() {
+    if (!decode_rows) throw std::logic_error("missing Nano decode");
+    DecodeReadback out{std::vector<float>(size_t(decode_rows) * V), replayed};
+    constexpr size_t pitch = V * sizeof(float);
+    record([&](ze::List &q, Lane &d, const Connections &h) {
+      q.copy_rows(out.logits.data() + h.card * (V / 2), pitch, d.logits, pitch / 2, pitch / 2, decode_rows);
+    });
+    flush();
+    return out;
+  }
   std::vector<uint8_t> target_cells(uint32_t slot) {
     std::vector<uint8_t> cells;
     mixers.state_hash(slot, slots.at(slot).position, &cells);
@@ -1293,6 +1310,8 @@ std::unique_ptr<Model> open_verifier(const SafetensorsSource &src, const Options
 }
 
 NativeDraft &native_draft(Model &model) { return dynamic_cast<Nano &>(model); }
+
+DecodeReadback decode_readback(Model &model) { return dynamic_cast<Nano &>(model).decode_readback(); }
 
 std::vector<uint8_t> target_cells(Model &model, uint32_t slot) {
   return dynamic_cast<Nano &>(model).target_cells(slot);
