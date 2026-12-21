@@ -697,6 +697,8 @@ void Moe::record_draft(Pair &chain, uint32_t round, IO first, IO second, uint32_
   }
 }
 
+void Moe::prepare_draft(uint32_t rows) { *impl_->counts = rows; }
+
 void Moe::prepare_decode(uint32_t rows, bool timed) {
   auto &m = *impl_;
   *m.counts = rows;

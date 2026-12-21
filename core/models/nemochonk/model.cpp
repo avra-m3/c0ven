@@ -146,9 +146,11 @@ class Nano final : public Model, public NativeDraft {
   Connections hc;
   std::optional<Pair> pair;
   std::array<std::array<std::optional<Pair>, kRows>, 2> decode_cache;
+  // Pre-recorded replayable draft passes: [0..1] from deferred -> bank 0/1, [2..3] from draft_hidden -> bank 0/1.
+  std::array<std::array<std::optional<Pair>, kRows>, 4> draft_cache;
   Pair *active_pair = nullptr;
   int32_t *host_tokens = nullptr;
-  uint32_t *host_live = nullptr;
+  uint32_t *host_live = nullptr, *host_draft_src = nullptr;
   std::array<uint32_t, Moe::layers> moe_writers{};
   std::optional<Parity> parity;
   Mixers mixers;
@@ -300,7 +302,12 @@ class Nano final : public Model, public NativeDraft {
       chain->submit = Ms(submitted - recorded).count();
       chain->service = Ms(serviced - submitted).count();
     } else {
-      flush();
+      if (keep_closed) {
+        active_pair->submit();
+        active_pair->wait();
+      } else {
+        flush();
+      }
     }
     if (save) full.write(staging.data(), staging.size());
     auto *profile = PairProfile::active;
@@ -687,14 +694,64 @@ class Nano final : public Model, public NativeDraft {
   // residual replay imports three host streams and records intermediate products.
   Batch draft_pass(const int32_t *next, uint32_t pos, uint32_t n, const StepPlan *batch,
                    uint32_t slot, bool replay = false, const uint16_t *target = nullptr, uint32_t depth = 0,
-                   bool history_only = false) {
+                   bool history_only = false, const uint32_t *src = nullptr) {
     const bool prompt = (!batch && !depth) || history_only;
     auto &a = lanes[0];
     auto &b = lanes[1];
     const size_t bytes = size_t(n) * E * 2;
+    const bool can_draft_cache = !prompt && !replay && batch && pair.has_value() && host_draft_src &&
+                                 !trace.is_open() && !parity;
+    bool draft_sparse = false;
+    if (can_draft_cache) {
+      for (uint32_t r = 0; r < n; ++r)
+        if (batch->rows[r].pos + 1 > MQA::budget) draft_sparse = true;
+    }
+    const bool use_draft_cache = can_draft_cache && !draft_sparse;
+    if (use_draft_cache) {
+      std::copy_n(next, n, host_tokens);
+      *host_live = n;
+      for (uint32_t i = 0; i < n; ++i) host_draft_src[i] = src ? src[i] : batch->rows[i].slot;
+      const uint32_t variant = (src ? 2u : 0u) + bank;
+      auto &slot_pair = draft_cache[variant][n - 1];
+      if (slot_pair.has_value()) {
+        mixers.prepare_decode(n, *batch);
+        moe.prepare_draft(n);
+        slot_pair->replay_submit();
+        slot_pair->wait();
+        Batch out;
+        for (uint32_t r = 0; r < n; ++r) {
+          auto &res = out.emplace_back();
+          for (uint32_t c = 0; c < rt.ncards(); ++c) {
+            auto &d = lanes[c];
+            if (!d.got[r] || d.got[r] > k) throw std::runtime_error("invalid Nano candidate count");
+            for (uint32_t i = 0; i < d.got[r]; ++i)
+              res.push_back({int32_t(d.indices[r * k + i]), d.values[r * k + i]});
+          }
+          merge_candidates(res, k);
+        }
+        return out;
+      }
+      slot_pair.emplace(rt, lib, 6u);
+      slot_pair->begin();
+      active_pair = &*slot_pair;
+    }
+    struct RestorePair {
+      Pair *&active;
+      Pair *saved;
+      ~RestorePair() { active = saved; }
+    } restore_pair{active_pair, pair ? &*pair : nullptr};
     std::vector<uint32_t> live((n + 7) / 8, 8);
     live.back() = (n - 1) % 8 + 1;
-    embed(next, n, live.data(), 1);
+    if (use_draft_cache) {
+      record([&](ze::List &q, Lane &d, const Connections &h) {
+        auto *table = src ? d.draft_hidden[bank ^ 1] : d.deferred;
+        q.launch(lib.get(h.card, "common_r8", "hc_embed_bf16"),
+                 {table, host_draft_src, E, 1u, d.norm}, E / 64, n, 1, 64);
+      });
+      embed(host_tokens, n, host_live, 1, host_live);
+    } else {
+      embed(next, n, live.data(), 1);
+    }
     record([&](ze::List &q, Lane &d, const Connections &h) {
       if (target) {
         q.copy(d.shortcut, target, 3 * bytes);
@@ -711,14 +768,14 @@ class Nano final : public Model, public NativeDraft {
       if (n <= kRows && !replay) {
         project_bf16(q, lib, h.card, h.trunk().at("mtp_linear.weight"), E, E, n, d.counts, nullptr, d.block,
                      d.partial, E, nullptr, d.partial, 0u, lanes[1 - h.card].remote);
-        pair->reduce_y2(h.card, 1, d.partial, d.remote, d.shortcut, n * E);
+        active_pair->reduce_y2(h.card, 1, d.partial, d.remote, d.shortcut, n * E);
       } else {
         const void *none = nullptr;
         for (uint32_t r = 0; r < n; r += 8)
           q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16"),
                    {h.trunk().at("mtp_linear.weight"), E, E, E, d.block + r * E, d.counts + r / 8,
                     d.partial + r * E, E, 0u, 1.f, E, 4u, none}, E / 16, 1, 1, 64);
-        pair->reduce(h.card, 1, d.partial, d.remote, lanes[1 - h.card].remote, d.shortcut, n * E);
+        active_pair->reduce(h.card, 1, d.partial, d.remote, lanes[1 - h.card].remote, d.shortcut, n * E);
       }
       if (!replay) h.rms(q, n, d.shortcut, "mtp_layers.0.attention_norm", d.norm);
     });
@@ -819,7 +876,7 @@ class Nano final : public Model, public NativeDraft {
     }
     if (prompt) return {};
     Batch out;
-    head(0, n, true, nullptr, out, true);
+    head(0, n, true, nullptr, out, true, use_draft_cache);
     return out;
   }
 
@@ -921,14 +978,18 @@ class Nano final : public Model, public NativeDraft {
       plan.rows[i] = {r.slot, r.pos, uint32_t(r.token), STEP_ROW_LOGITS};
       tokens[i] = r.token;
     }
-    record([&](ze::List &q, Lane &d, const Connections &) {
-      for (uint32_t i = 0; i < n; ++i) {
-        auto *input = src ? d.draft_hidden[bank] + src[i] * E : d.deferred + size_t(rows[i].slot) * E;
-        q.copy(d.norm + i * E, input, hidden_bytes);
-      }
-    });
+    const bool cached = pair.has_value() && host_draft_src && !trace.is_open() && !parity &&
+                        std::all_of(rows, rows + n, [](const StepIn &r) { return r.pos + 1 <= MQA::budget; });
+    if (!cached) {
+      record([&](ze::List &q, Lane &d, const Connections &) {
+        for (uint32_t i = 0; i < n; ++i) {
+          auto *input = src ? d.draft_hidden[bank] + src[i] * E : d.deferred + size_t(rows[i].slot) * E;
+          q.copy(d.norm + i * E, input, hidden_bytes);
+        }
+      });
+    }
     bank ^= 1;
-    auto out = draft_pass(tokens.data(), rows[0].pos, n, &plan, rows[0].slot);
+    auto out = draft_pass(tokens.data(), rows[0].pos, n, &plan, rows[0].slot, false, nullptr, 0, false, src);
     feedback = plan;
     return out;
   }
@@ -1038,6 +1099,7 @@ class Nano final : public Model, public NativeDraft {
       active_pair = &*pair;
       host_tokens = static_cast<int32_t *>(rt.alloc_host(kRows * sizeof(int32_t)));
       host_live = static_cast<uint32_t *>(rt.alloc_host(sizeof(uint32_t)));
+      host_draft_src = static_cast<uint32_t *>(rt.alloc_host(kRows * sizeof(uint32_t)));
     }
     uint32_t mw = 0;
     for (uint32_t i = 0; i < pattern.size(); ++i)
