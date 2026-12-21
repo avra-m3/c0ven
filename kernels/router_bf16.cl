@@ -1,27 +1,65 @@
-// One subgroup per token. Bias affects membership only; the selected sigmoid values
+// Four subgroups per token. Bias affects membership only; the selected sigmoid values
 // are normalized without bias and scaled together.
 #include "nano_hc.h"
 #include "topk.h"
-#define RT_SG SG_SIZE
 #define RT_EXPERTS 512
 #define RT_USED 10
-#include "route.h"
 
-REQD_SG __kernel void route_sigmoid(__global const float *logits, __global const float *bias, float scale,
-                                   __global int *ids, __global float *weights) {
-  __local uint2 cand[RT_SLM];
-  uint key[RT_PER];
-  const uint lane = sg_lane(), row = get_group_id(0);
+// 4 sub-groups (64 threads) per token: each sub-group handles 128 experts (8 exp()s/lane instead of 32),
+// selects its local top-10, and sub-group 0 merges the 40 candidates with exact lower-ID tie-breaking.
+REQD_SG __attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void route_sigmoid(__global const float *logits, __global const float *bias, float scale,
+                            __global int *ids, __global float *weights) {
+  __local uint2 top40[4 * RT_USED];
+  const uint lane = sg_lane(), sg = sg_id(), row = get_group_id(0);
   logits += row * RT_EXPERTS;
-  for (uint j = 0; j < RT_PER; ++j) {
-    uint id = lane + j * RT_SG;
+  uint key[8];
+  const uint base = sg * 128u + lane;
+  for (uint j = 0; j < 8u; ++j) {
+    uint id = base + j * 16u;
     key[j] = topk_key(hc_gate(logits[id]) + bias[id] + 0.0f);
   }
-  uint id = rt_top(key, cand).y;
-  float v = lane < RT_USED ? hc_gate(logits[id]) : 0.f;
+  for (uint k = 0; k < RT_USED; ++k) {
+    uint best_k = 0u, best_j = 0u;
+    for (uint j = 0; j < 8u; ++j) {
+      if (key[j] > best_k) {
+        best_k = key[j];
+        best_j = j;
+      }
+    }
+    uint sg_max = sub_group_reduce_max(best_k);
+    uint cand_id = (best_k == sg_max) ? (base + best_j * 16u) : 0xffffffffu;
+    uint win_id = sub_group_reduce_min(cand_id);
+    if (lane == 0u) top40[sg * RT_USED + k] = (uint2)(sg_max, win_id);
+    if (cand_id == win_id) key[best_j] = 0u;
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (sg != 0u) return;
+  uint2 c[3];
+  for (uint j = 0; j < 3u; ++j) {
+    uint idx = lane + j * 16u;
+    c[j] = idx < 4u * RT_USED ? top40[idx] : (uint2)(0u, 0xffffffffu);
+  }
+  uint win_out = 0u;
+  for (uint k = 0; k < RT_USED; ++k) {
+    uint best_k = 0u, best_id = 0xffffffffu, best_j = 0u;
+    for (uint j = 0; j < 3u; ++j) {
+      if (c[j].x > best_k || (c[j].x == best_k && c[j].y < best_id)) {
+        best_k = c[j].x;
+        best_id = c[j].y;
+        best_j = j;
+      }
+    }
+    uint sg_max = sub_group_reduce_max(best_k);
+    uint cand_id = (best_k == sg_max) ? best_id : 0xffffffffu;
+    uint win_id = sub_group_reduce_min(cand_id);
+    if (lane == k) win_out = win_id;
+    if (cand_id == win_id) c[best_j] = (uint2)(0u, 0xffffffffu);
+  }
+  float v = lane < RT_USED ? hc_gate(logits[win_out]) : 0.f;
   float total = sg_sum(v);
   if (lane < RT_USED) {
-    ids[row * RT_USED + lane] = id;
+    ids[row * RT_USED + lane] = (int)win_out;
     weights[row * RT_USED + lane] = v / (total + 1e-20f) * scale;
   }
 }
@@ -70,8 +108,9 @@ __kernel void route_add(__global const ushort *shared_out, __global const ushort
 }
 
 // One work-group per token after the expert reduction.
-REQD_SG __kernel void latent_norm(__global const ushort *sum, __global const ushort *gamma, uint width,
-                                 float eps, __global ushort *norm) {
+REQD_SG __attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void latent_norm(__global const ushort *sum, __global const ushort *gamma, uint width,
+                         float eps, __global ushort *norm) {
   __local float red[64];
   uint base = get_group_id(0) * width;
   float ss = 0;

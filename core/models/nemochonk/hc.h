@@ -1,6 +1,8 @@
 // Nano's static connections. All buffers are BF16 except the uint32 token IDs.
 #pragma once
 
+#include <stdexcept>
+
 #include "models/nemochonk/residency.h"
 #include "ze/library.h"
 
@@ -42,8 +44,19 @@ struct Connections {
                   const std::string &reader1, const std::string &norm1_name, uint16_t *norm1,
                   const std::string &reader2 = {}, const std::string &norm2_name = {},
                   uint16_t *norm2 = nullptr) const {
-    const void *r2 = reader2.empty() ? nullptr : trunk().at(reader2 + ".read_logit");
-    const void *g2 = norm2_name.empty() ? nullptr : trunk().at(norm2_name + ".weight");
+    // Each of 256 threads keeps at most four vectors of four values per reader.
+    if (width % 4 || width > 4096 || streams > 4)
+      throw std::invalid_argument("unsupported Nano fused connection shape");
+    if (reader2.empty()) {
+      list.launch(lib.get(card, "common_r8", "hc_write_read_norm_1"),
+                  {residual, width, streams, trunk().at(writer + ".write_logit"),
+                   trunk().at(writer + ".discount.retention_logit"), max_forget, block,
+                   trunk().at(reader1 + ".read_logit"), trunk().at(norm1_name + ".weight"), eps, norm1},
+                  rows, 1, 1, 256);
+      return;
+    }
+    const void *r2 = trunk().at(reader2 + ".read_logit");
+    const void *g2 = trunk().at(norm2_name + ".weight");
     list.launch(lib.get(card, "common_r8", "hc_write_read_norm_bf16"),
                 {residual, width, streams, trunk().at(writer + ".write_logit"),
                  trunk().at(writer + ".discount.retention_logit"), max_forget, block,

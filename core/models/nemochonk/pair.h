@@ -77,6 +77,9 @@ class Pair {
     close();
     ze::submit_step(&events_, 2, [&](uint32_t c) -> ze::List & { return list(c); });
   }
+  void replay_submit() {
+    ze::submit_step(&events_, 2, [&](uint32_t c) -> ze::List & { return list(c); });
+  }
   void wait() {
     ze::wait_step(2, [&](uint32_t c) -> ze::List & { return list(c); });
     for (auto &f : deferred_) f();

@@ -16,7 +16,7 @@ void Router::gate(ze::List &list, uint32_t layer, Batch batch, const uint16_t *n
   project(list, hc, batch, layer_prefix(layer) + "gate.weight", experts, E, norm, s.logits, nullptr);
   auto *bias = hc.trunk().at(layer_prefix(layer) + "router_biases");
   list.launch(hc.lib.get(hc.card, "router_bf16", "route_sigmoid"),
-              {s.logits, bias, scale, s.ids, s.weights}, batch.rows, 1, 1, 16);
+              {s.logits, bias, scale, s.ids, s.weights}, batch.rows, 1, 1, 64);
 }
 
 void Router::begin(ze::List &list, uint32_t layer, Batch batch, const uint16_t *pre_mixer, uint16_t *read,

@@ -30,7 +30,7 @@ struct GDP {
     uint16_t *wy_u16 = nullptr, *wy_w16 = nullptr, *wy_u = nullptr, *wy_raw16 = nullptr, *wy_kt16 = nullptr;
     float *wy_gb = nullptr, *wy_gam = nullptr;
     uint32_t wy_max_chunks = 0;
-    // Optional FP32 direct peer-write target for two-card prompt Wo (gemm_bf16 Y2).
+    // Optional peer copy of the FP32 output projection for prompt and decode.
     float *peer_out = nullptr;
   };
 

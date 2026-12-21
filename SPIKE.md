@@ -469,7 +469,7 @@ match eager and BF16-rounded FP64 exactly. The gate weights differ by
 at most 1.20e-7. Replacing them with either reference's weights leaves
 the rounded expert sum unchanged.
 
-`checks-8b2/causal/precision-final.log` isolates A8 on the captured
+The `precision-final.log` check isolates A8 on the captured
 down projection. It uses the original MXFP4 planes, device gate weights
 and FP64 products, activation, reduction, norm and projection. The
 ten individual expert products are reconstructions. The first device
@@ -1752,7 +1752,7 @@ The [native load check](#two-card-load-check) and
 
 | Source | Use in the spike |
 |---|---|
-| [B60 Bible, sections 3–4 and 6–10](https://github.com/avra-m3/flash-next-b60/blob/f496ca8d0ce09eb36ac40ed9771b4f49cf376da5/docs/B60_BIBLE.md) | Hardware guidance for DPAS tiles, grouped expert work, staging, sparse attention and hybrid decode. |
+| B60 hardware notes, sections 3–4 and 6–10 | Hardware guidance for DPAS tiles, grouped expert work, staging, sparse attention and hybrid decode. |
 | [c0ven Qwen base](https://github.com/avra-m3/c0ven/tree/bd4b08181f08d9bd8816df87c32a67ab8382a5d4) | Shared Level Zero execution, loader and tier planner, hyper-connections, DeltaNet recurrence, attention, indexer, routing, CPU miss workers, paged sequence state and serving. Nano has its own model schedule, dimensions, MXFP4 products and activation. |
 | [Mistral vLLM preview](https://github.com/mistral/Mistral5-NemoChonk-Preview/tree/16916ca8d880553d3fa46e40715654c1b6d2f2c3) | MXFP4 unpacking and MXFP8 projection scaling checks in `tools/check_nemochonk_mistral.py` and `tools/nemochonk_qscale.py`. |
 | [llama.cpp](https://github.com/ggml-org/llama.cpp/tree/80ca635e13fe0baadbb82861e5937b0400ce7ba2) | Independent C and Python unpackers and repacker. `tools/check_nemochonk_llama.py` checks the conversion between consecutive low-nibble-first codes and ggml's paired halves. |

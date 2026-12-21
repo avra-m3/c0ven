@@ -4,6 +4,7 @@ __kernel void nano_xe2_only(void) {}
 #else
 // MXFP4 expert products. Each slot holds matrices of N x K codes followed by one E8M0 byte per 32 values.
 // Assignment a reads x[a * K ..] and writes y[a * N ..]. N is a multiple of 64 and K a multiple of 32.
+#include "a8.h"
 #include "activation.h"
 #include "builtins.h"
 #include "doorbell.h"
@@ -35,6 +36,17 @@ kernel void moe_decode_join(global const uchar *mask, uint ranks, global const u
       return;
     }
   }
+}
+
+// Directly quantize BF16 input rows [rows, K] into A8 [rows, K + K/8] without duplicating across ranks.
+// One sub-group per 32 values, 4 sub-groups/WG: groups ceil(K / 32 * rows / 4), local 64.
+REQD_SG __kernel void moe_quantize_bf16_a8(global const ushort *x, uint K, uint rows, global uchar *out) {
+  uint units = K / 32u;
+  uint g = get_group_id(0) * 4u + sg_id();
+  if (g >= units * rows) return;
+  uint t = g / units, u = g % units;
+  ushort2 xv = vload2(sg_lane(), x + (ulong)t * K + 32u * u);
+  a8_store((float2)(bf16_to_f32(xv.s0), bf16_to_f32(xv.s1)), out + (ulong)t * (K + K / 8u), K, u);
 }
 
 // Gather in product order. Assignment numbers keep their original row and rank across tiles.

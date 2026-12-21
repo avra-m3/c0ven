@@ -64,6 +64,7 @@ class Moe {
   // then start async host-to-GPU expert DMA while the mixer runs on the compute engine.
   bool can_prefetch() const;
   uint16_t *norm_buf(uint32_t card) const;
+  uint16_t *shortcut_norm_buf(uint32_t card) const;
   void prefetch_gate(ze::List &list, uint32_t card, uint32_t layer, uint32_t rows, const uint16_t *pre,
                      bool norm_ready = false);
   void prefetch_stage(uint32_t layer, uint32_t rows);
@@ -81,7 +82,10 @@ class Moe {
     uint16_t *sum, *output;
   };
   void record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO first, IO second,
-              const Routes *forced, bool timed, uint32_t rows);
+              const Routes *forced, bool timed, uint32_t rows,
+              bool shortcut_norm_ready = false, bool ffn_norm_ready = false);
+  // Reset doorbell packets and row count before replaying a pre-recorded decode command list.
+  void prepare_decode(uint32_t rows, bool timed);
   // After submit, handle CPU ranks in order while both lists run. Always drain before reuse.
   double service(Pair &chain);
   MoeTimes result(uint32_t index) const;
