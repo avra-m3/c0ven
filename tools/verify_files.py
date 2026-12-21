@@ -6,6 +6,9 @@ import os
 import re
 import sys
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
@@ -67,7 +70,13 @@ if __name__ == "__main__":
     sys.stdin.buffer.read(1)
     detected = time.clock_gettime_ns(time.CLOCK_BOOTTIME)
     if not (directory / "end.json").exists():
-        publish(directory / "detected.json", encode({"boot_ns": detected}))
+        observation = {"boot_ns": detected}
+        if len(sys.argv) > 2 and sys.argv[2] == "piece":
+            for line in Path("/proc/vmstat").read_text().splitlines():
+                if line.startswith("pswpout "):
+                    observation["pswpout"] = int(line.split()[1])
+                    break
+        publish(directory / "detected.json", encode(observation))
 
 
 def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -111,6 +120,21 @@ def _draft_digest(path: Path, _identity: tuple[int, ...]) -> str:
     return _file_digest(path)
 
 
+_EXPERTS: ContextVar[dict[Path, tuple[tuple[int, ...], str]]] = ContextVar("verified_experts")
+
+
+@contextmanager
+def verified_experts(entries: dict[str, tuple[list[int], str]]) -> Generator[None]:
+    """Reuse a trusted, just-checked preparation's expert hashes for this worker only.
+    A changed source during replay raises ValueError. Other files keep their normal verification.
+    """
+    token = _EXPERTS.set({Path(path): (tuple(identity), sha) for path, (identity, sha) in entries.items()})
+    try:
+        yield
+    finally:
+        _EXPERTS.reset(token)
+
+
 def files(path: Path, *, inherited: bool = False, experts_from: Path | None = None) -> dict[str, str]:
     """SHA-256 by relative name. For an inherited cache, select only the engine's top-level cache entries.
 
@@ -134,7 +158,13 @@ def files(path: Path, *, inherited: bool = False, experts_from: Path | None = No
         require(child.is_file(), "unexpected non-file")
         if draft:
             st = child.stat()
-            result[name] = _draft_digest(child, (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+            identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            cached = _EXPERTS.get({}).get(child)
+            if cached:
+                require(identity == cached[0], "draft seed changed")
+                result[name] = cached[1]
+            else:
+                result[name] = _draft_digest(child, identity)
         else:
             result[name] = _file_digest(child)
     return result
