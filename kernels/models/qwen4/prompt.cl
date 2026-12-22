@@ -687,36 +687,8 @@ __kernel void p_moe_scan(__global uint *cnt, __global const int *slot_map, __glo
                          __global uint *ntiles_c, __global MoeTile *tiles_s, __global uint *ntiles_s,
                          __global uint *prof, uint cpu_rows) {
   __local uint sc[Q_EXPERTS], tc[Q_EXPERTS], ts[Q_EXPERTS];
-  uint e = get_local_id(0);
-  uint n = cnt[e];
-  bool cached = slot_map[e] >= 0;
-  uint nt = !cached && n <= cpu_rows ? 0 : (n + MOE_TILE - 1) / MOE_TILE;
-  sc[e] = n;
-  tc[e] = cached ? nt : 0;
-  ts[e] = cached ? 0 : nt;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint off = 1; off < Q_EXPERTS; off <<= 1) {
-    uint a = e >= off ? sc[e - off] : 0, b = e >= off ? tc[e - off] : 0, c = e >= off ? ts[e - off] : 0;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    sc[e] += a;
-    tc[e] += b;
-    ts[e] += c;
-    barrier(CLK_LOCAL_MEM_FENCE);
-  }
-  uint first = sc[e] - n;
-  if (prof) prof[e] += n;
-  base[e] = first;
-  cursor[e] = 0;
-  cnt[e] = 0;
-  uint tile0 = cached ? tc[e] - nt : ts[e] - nt;
-  __global MoeTile *list = cached ? tiles_c : tiles_s;
-  uint slot = (uint)(cached ? slot_map[e] : stage_map[e]);
-  for (uint i = 0; i < nt; i++)
-    list[tile0 + i] = (MoeTile){(uint)e, slot, first + i * MOE_TILE, min((uint)MOE_TILE, n - i * MOE_TILE)};
-  if (e == Q_EXPERTS - 1) {
-    *ntiles_c = tc[e];
-    *ntiles_s = ts[e];
-  }
+  moe_prompt_scan(cnt, slot_map, stage_map, base, cursor, tiles_c, ntiles_c, tiles_s, ntiles_s, prof, cpu_rows,
+                  Q_EXPERTS, sc, tc, ts);
 }
 
 // Each assignment a = t * Q_USED + k takes a row of its expert's run: inv[a] = row. The order within an expert's run
