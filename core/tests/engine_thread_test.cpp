@@ -55,8 +55,9 @@ std::unique_ptr<Model> open_fake(const std::string &, const Options &opt) {
 // Plans that ended before the wait that counts them asked for them: a poll may return more events than the wait wants.
 uint32_t carried_ended = 0, carried_errors = 0;
 
-engine_ctx *open_test_engine(uint32_t slots, uint32_t max_ctx, uint32_t checkpoints) {
+engine_ctx *open_test_engine(uint32_t slots, uint32_t max_ctx, uint32_t checkpoints, uint32_t flags = 0) {
   engine_config c{};
+  c.flags = flags;
   c.model_path = "fake";
   c.slots = slots;
   c.max_ctx = max_ctx;
@@ -121,6 +122,25 @@ int find_call(const std::vector<Call> &calls, const char *what, uint32_t slot, s
   for (size_t i = from; i < calls.size(); i++)
     if (calls[i].what == what && calls[i].slot == slot) return (int)i;
   return -1;
+}
+
+void test_fixed_work_trace() {
+  auto trace = [](uint32_t flags) {
+    engine_ctx *e = open_test_engine(2, 64, 0, flags);
+    admit(e, 0, {1, 2, 3}, 2);
+    engine_stats stats{};
+    EXPECT(engine_read_stats(e, &stats) == ENGINE_OK, "stats");
+    for (uint32_t i = 0; i < 2; ++i) {
+      const uint64_t before = stats.plan_hash;
+      submit(e, 0, i == 0 ? 2 : 0);
+      EXPECT(wait_plans(e, 1) == 0 && engine_read_stats(e, &stats) == ENGINE_OK, "decode");
+      EXPECT(flags ? stats.plan_hash != before : stats.plan_hash == 0, "unexpected trace");
+    }
+    engine_close(e);
+    return stats.plan_hash;
+  };
+  trace(0);
+  EXPECT(trace(ENGINE_CONFIG_FIXED_WORK) == trace(ENGINE_CONFIG_FIXED_WORK), "plan hash depends on timing");
 }
 
 // Admit hands the reset to the engine thread, which does it, then the images, before the slot's first step.
@@ -372,6 +392,7 @@ int main() {
     return 77;
   }
   test_reset_before_first_plan();
+  test_fixed_work_trace();
   test_reset_error_is_an_event();
   test_admits_beside_plans();
   test_restore_sets_up_first();

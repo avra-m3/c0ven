@@ -465,15 +465,18 @@ def test_fixed_work_ignores_measurements_and_the_cost_file(tmp_path: Path):
     file.write_text(original)
     lines = [protocol.Gen(1, 4, tuple(range(3, 300))).encode(), protocol.Stats().encode()]
     out = io.StringIO()
-    assert serve(
-        MockEngine(decode_step_ms=90),
-        replace(open_config(), fixed_work=True),
-        rule=every_16k,
-        options=SchedulerOptions(),
-        stdin=cast("TextIO", lines_apart(lines, apart_s=0.1, quit_after_s=0.3)),
-        stdout=out,
-        cost_file=file,
-    ) == 0
+    assert (
+        serve(
+            MockEngine(decode_step_ms=90),
+            replace(open_config(), fixed_work=True),
+            rule=every_16k,
+            options=SchedulerOptions(),
+            stdin=cast("TextIO", lines_apart(lines, apart_s=0.1, quit_after_s=0.3)),
+            stdout=out,
+            cost_file=file,
+        )
+        == 0
+    )
     stats = next(line for line in out.getvalue().splitlines() if line.startswith("STATS")).split()
     assert "decode_ms=11.000" in stats
     assert "steps=3" in stats
