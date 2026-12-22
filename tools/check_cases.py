@@ -259,6 +259,7 @@ def inventory(profile: str, quantization: str, *, served: Served | None = None) 
         deployed,
         replace(deployed, name="four"),
         replace(deployed, name="mixed"),
+        replace(deployed, name="fixed"),
         replace(deployed, name="same-tokens", features=served.features(same_tokens=True) if served else ()),
         replace(one, name="long", fixtures=("suite", "long")),
         replace(deployed, name="long-two", fixtures=("suite", "long-two")),

@@ -140,6 +140,7 @@ def plan(root: Path, *args: str) -> None:
         str(root),
         "--test-mock-port",
         os.environ["C0VEN_TEST_MOCK_PORT"],
+        *([] if "--check" in args or "--suite" in args else ["--skip=fixed=single block fixture"]),
         *args,
     )
 
@@ -286,7 +287,7 @@ def test_unconfirmed_claim_finishes_edges_and_needs_decision(job: Path, adaptive
             *[f"--skip={case}=scope" for case in ("same-tokens", "long", "long-two", "one-card")],
         )
         pin = check.sha256(job / "prepared")
-        for name in ("gpu", "quick"):
+        for name in ("gpu", "quick", "quick-fixed"):
             invoke(*piece(job, pin, name))
         invoke(*piece(job, pin, "edges"), expected=4)
         assert (
@@ -618,6 +619,8 @@ def test_check_workers(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     host.write_text("999 256")
     assert upcoming() == "quick"
     invoke(*piece(job, pin, "quick"))
+    assert upcoming() == "quick-fixed"
+    invoke(*piece(job, pin, "quick-fixed"))
     assert upcoming() == "edges"
     invoke(*piece(job, pin, "edges"))
     assert upcoming() == "same-tokens"
@@ -625,7 +628,14 @@ def test_check_workers(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert upcoming() == "done"
     assert (tmp_path / "calls").read_text().splitlines().count("ze_smoke_test") == 1
     rows = [e for e in events(job) if e["kind"] == "end"]
-    assert "".join(e["arm"] for e in rows) == "ABBAB"
+    assert "".join(e["arm"] for e in rows) == "ABBAABBAB"
+    fixed = [e["payload"]["work"] for e in events(job) if e["kind"] == "scenario_counters" and e["scenario"] == "fixed"]
+    assert len(fixed) == 4
+    assert len({w["plan_hash"] for w in fixed}) == 1
+    assert fixed[0]["plan_hash"]
+    decision = read(job / "report.json")["verification"]["decisions"][1]
+    assert decision["cases"] == ["fixed"]
+    assert decision["overall"]["seconds"][0] < 0
     assert [e["payload"]["run"] for e in rows] == list(range(1, len(rows) + 1))
     summary = (job / "summary.md").read_text()
     assert "Mock run" in summary

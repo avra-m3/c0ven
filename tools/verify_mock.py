@@ -23,7 +23,7 @@ def enabled(inputs: check.Rec) -> bool:
     return port is not None
 
 
-def command(tree: Path, tokenizer: Path, port: int) -> list[str]:
+def command(tree: Path, tokenizer: Path, port: int, config: str = "deployed") -> list[str]:
     """Start the real frontend with the mock backend's step delays and no model file."""
     return [
         str(tree / ".venv/bin/python"),
@@ -36,6 +36,7 @@ def command(tree: Path, tokenizer: Path, port: int) -> list[str]:
         "--engine-backend",
         "mock",
         "--engine-arg=--realtime",
+        *(["--engine-arg=--fixed-work"] if config == "fixed" else []),
         "--slots",
         "4",
         "--context",
@@ -69,7 +70,7 @@ class MockCheck(check.Check):
         return super().ctest(name, [*args, "--verbose"], extra_env=extra_env)
 
     def command(self, arm: str, config: str) -> list[str]:
-        return command(self.tree(arm), self.args.model, self.args.port)
+        return command(self.tree(arm), self.args.model, self.args.port, config)
 
     def fingerprint(self) -> check.Rec:
         return {"mem_avail_gib": self._available_gib(), "swap_used_gib": 0, "cpu_busy": 0}

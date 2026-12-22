@@ -152,11 +152,12 @@ _SETUP = Setup("deployed", _SEED, _WARMUP)
 _SAME_SETUP = Setup("same-tokens", _SEED, _WARMUP)
 _ONE_SLOT_SETUP = Setup("one-slot", _SEED, _WARMUP)
 _ONE_CARD_SETUP = Setup("one-card", _SEED, _WARMUP)
-_SCENARIOS = (*check.QUICK, "same-tokens", "long", "long-two", "one-card")
+_SCENARIOS = (*check.STANDARD, "same-tokens", "long", "long-two", "one-card")
 _CASE_REASONS = {
     "short": "quick served regression check",
     "four": "quick served regression check",
     "mixed": "quick served regression check",
+    "fixed": "compare wall time at 1% only for matching single-request work",
     "same-tokens": "deterministic configuration; known output divergence is noted",
     "long": "255017-token boundary and long decode",
     "long-two": "near-full capacity with two concurrent requests",
@@ -168,6 +169,8 @@ _LONG_FILES = ("check/long-255k.json", "check/prompts-2x240k.json")
 def _setup(name: str) -> Setup:
     if name in (*check.QUICK, "long-two"):
         return _SETUP
+    if name == "fixed":
+        return Setup("fixed", _SEED, _WARMUP)
     if name == "same-tokens":
         return _SAME_SETUP
     if name == "long":
@@ -195,7 +198,7 @@ def _select_cases(
     if suite == "screen":
         wanted = {"short"}
     elif suite in ("standard", "affected"):
-        wanted = set(cast(tuple[str, ...], check.QUICK))
+        wanted = set(cast(tuple[str, ...], check.STANDARD))
         if suite == "affected":
             wanted.update(cases or ())
     elif suite == "extended":
@@ -211,7 +214,7 @@ def _select_cases(
     unknown = sorted(wanted - set(_SCENARIOS))
     if unknown:
         raise ValueError(f"unknown scenario: {', '.join(unknown)}")
-    mandatory = set(cast(tuple[str, ...], check.QUICK)) & wanted
+    mandatory = set(cast(tuple[str, ...], check.STANDARD)) & wanted
     if claim == "prompt":
         wanted.add("long")
         mandatory.add("long")
@@ -659,19 +662,24 @@ def _assemble(inputs: check.Rec) -> Plan:
     mock = verify_mock.enabled(inputs)
     if mock:
         require(
-            bool(inputs.get("check")) or (names == list(check.QUICK) and not engine_arg and not inputs["rounding"]),
+            bool(inputs.get("check"))
+            or (
+                names in (list(check.QUICK), list(check.STANDARD), ["fixed"])
+                and not engine_arg
+                and not inputs["rounding"]
+            ),
             "mock needs quick cases",
         )
 
     def streams(name: str) -> tuple[Stream, ...]:
-        if mock and name in check.QUICK:
+        if mock and name in check.STANDARD:
             mode, items = check.quick_requests(name, messages, limit=verify_mock.MockCheck.quick_limit)
             return tuple(_stream(pid, mode, body) for pid, body in items)
         return _streams(name, messages, ref_dir)
 
     def command(tree: str, config: str) -> tuple[str, ...]:
         if mock:
-            return tuple(verify_mock.command(Path(tree), Path(inputs["model"]), int(inputs["mock_port"])))
+            return tuple(verify_mock.command(Path(tree), Path(inputs["model"]), int(inputs["mock_port"]), config))
         return tuple(check.server_command(Path(tree), Path(inputs["model"]), 8455, config, wrapped))
 
     warm = _stream("warm-up", "alone", check.warmup_body())

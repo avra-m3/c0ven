@@ -69,7 +69,10 @@ def _plan(
     model = tmp_path / "model.gguf"
     model.write_bytes(b"synthetic")
     root = tmp_path / directory
-    args = ["plan", "--a", str(tmp_path), "--runner", ".", "--model", str(model), "--out", str(root), *extra]
+    args = ["plan", "--a", str(tmp_path), "--runner", ".", "--model", str(model), "--out", str(root)]
+    if "--suite" not in extra:
+        args += ["--suite", "investigation", "--cases", "short,four,mixed", "--target", "900"]
+    args.extend(extra)
     if seed is not None:
         args += ["--seed", str(seed)]
     with patch("tools.verify._commit", return_value=REVISION):
@@ -175,6 +178,7 @@ def _execute(
     cli: list[str] | None = None,
     on_launch: Callable[[Path], None] | None = None,
     response_delay: Callable[[int, int], float] | None = None,
+    swap_deltas: tuple[int, ...] = (),
 ) -> verify_resume.Progress:
     launches = [] if launches is None else launches
     overrides = overrides or {}
@@ -252,7 +256,11 @@ def _execute(
         cards = str(sum(mask is None or str(card.root) in mask.split(",") for card in HOST.visible))
         return 200, {"engine": {"pid": str(len(launches)), "cards": cards}, "core": {"rounds": 2}}
 
+    snapshots = iter(s for delta in swap_deltas for s in (0, delta))
+
     def snapshot(raw: check.Rec):
+        if swap_deltas:
+            raw["core"]["swapped_out_pages"] = next(snapshots)
         return check.vm.Snapshot(f"{len(launches)}:1", raw["core"])
 
     responses: dict[int, int] = {}
@@ -505,6 +513,24 @@ def test_quick_block_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dela
         receipt = parse(raw(root / "block-1-attempt-1/receipt.json"))
         assert not receipt["slower"]
         assert not receipt["candidate_failures"]
+
+
+def test_fixed_retries_once_and_keeps_only_the_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan, root, offline_id = _plan(
+        tmp_path, monkeypatch, "--suite", "investigation", "--cases", "fixed", "--target", "900"
+    )
+    launches: list[dict[str, Any]] = []
+    _execute(root, offline_id, plan, history=None, launches=launches, swap_deltas=(5000, 0, 6000, 6000, 0, 0))
+    assert len(launches) == 6
+    directory = root / "block-1-attempt-1"
+    events = [parse(line) for line in raw(directory / "events.jsonl").splitlines()]
+    assert [r["leg"] for r in events if r["kind"] == "start"] == [1, 1, 2, 2, 3, 4]
+    assert [r["payload"]["run"] for r in events if r["kind"] == "end" and r["payload"]["discarded"]] == [1, 3]
+    report, _ = verify_report.build(root)
+    assert report["metrics"]["A"]["fixed"]["requests"] == 2
+    assert report["metrics"]["B"]["fixed"]["requests"] == 2
+    assert report["verification"]["swap_retries"] == 2
+    assert verify_history.read(root) is not None
 
 
 def test_abba_order_fresh_servers_and_isolated_seeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

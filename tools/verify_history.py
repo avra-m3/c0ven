@@ -111,6 +111,9 @@ def _timings(directory: Path, elapsed: float) -> tuple[dict[budget.Arm, budget.S
     events = raw(directory / "events.jsonl")
     require(digest(events) == parse(receipt)["artifacts"]["events.jsonl"], "changed historical events")
     rows = [parse(line) for line in events.splitlines()]
+    discarded = {r["payload"]["run"] for r in rows if r["kind"] == "end" and r["payload"].get("discarded")}
+    if discarded:
+        rows = [r for r in rows if r["payload"]["run"] not in discarded]
     starts = [r for r in rows if r["kind"] == "start"]
     warmups = [r["payload"] for r in rows if r["kind"] == "warm-up"]
     ends = [r for r in rows if r["kind"] == "end"]

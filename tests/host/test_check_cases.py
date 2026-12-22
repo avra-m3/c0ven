@@ -32,6 +32,7 @@ def test_full_pair_keeps_every_trusted_test_and_served_edge(model: tuple[str, st
         "short",
         "four",
         "mixed",
+        "fixed",
         "same-tokens",
         "long",
         "long-two",
