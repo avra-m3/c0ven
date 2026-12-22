@@ -12,13 +12,15 @@
 
 namespace engine::ze {
 
+// Resolve a build-relative path against the loaded library or executable, independent of the working directory.
+std::string build_path(const std::string &path);
+
 // Returns the SPIR-V directory for card, or throws when the build lacks SPIR-V for its chip family.
 std::string select_spirv_dir(const Card &card, const std::string &xe2_dir, const std::string &hpg_dir);
 
 class Library {
  public:
-  Library(Runtime &rt, std::string dir = ENGINE_KERNEL_DIR, std::string spirv_dir = ENGINE_KERNEL_SPIRV_DIR,
-          std::string hpg_spirv_dir = ENGINE_KERNEL_HPG_SPIRV_DIR);
+  explicit Library(Runtime &rt);
   // The kernel `name` from module `module` on `card`.
   ze_kernel_handle_t get(uint32_t card, const std::string &module, const std::string &name);
   // The card's modules come from SPIR-V compiled at load.
