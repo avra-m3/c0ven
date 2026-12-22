@@ -12,7 +12,7 @@ from statistics import mean, median
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from tools.check import Run
+    from tools.check import Rec, Run
 
 SAME = "Matching serving sources, build settings, dependencies and options"
 IDENTICAL = "Byte-identical serving libraries and kernels with matching runtime inputs"
@@ -25,6 +25,38 @@ _ACCEPTANCE = {"layer", "lookup"}
 PRIMARY = {"prompt": ("long", "ttft"), "decode": ("short", "decode_tps"), "near-full": ("long-two", "ttft")}
 LONG_SLOWER = 0.01
 DEFAULT_MARGIN = 5.0  # percent
+FIXED_MARGIN = 1.0
+SWAP_RETRY = 4096  # pages out during the request, excluding load
+WORK_COUNTERS = (
+    "plans",
+    "steps",
+    "step_rows",
+    "step_misses",
+    "step_layers_missed",
+    "undrafted_steps",
+    "rounds",
+    "round_rows",
+    "round_misses",
+    "round_layers_missed",
+    "layer_runs",
+    "layer_drafts",
+    "layer_accepted",
+    "lookup_runs",
+    "lookup_drafts",
+    "lookup_accepted",
+    "swap_rounds",
+    "swaps",
+    "idle_rounds",
+    "draft_passes",
+    "ngram_rows",
+    "prompt_chunks",
+    "prompt_rows",
+    "window_pieces",
+    "window_rows",
+    "checkpoints_taken",
+    "restores",
+)
+WORK_FIELDS = (*WORK_COUNTERS, "plan_hash", "experts_cached", "sha", "tokens", "finish")
 NEEDS_DECISION = 4
 _LARGE_LOSS = 25.0  # percent; never clear a scenario whose upper estimate reaches this
 # Unknown tools may feed the build or server. Exempt only the named offline modules.
@@ -196,6 +228,7 @@ class Decision:
     overall: dict[str, tuple[float, float]] = field(default_factory=dict)  # signed loss and possible loss, %
     scenarios: dict[str, dict[str, tuple[float, float, str]]] = field(default_factory=dict)
     unrepeated: dict[str, dict[str, float]] = field(default_factory=dict)  # first-round scenario loss, %
+    differences: list[str] = field(default_factory=list[str])
 
     @property
     def code(self) -> int:
@@ -237,6 +270,61 @@ def _guard(effects: list[float], limit: float, width: float, measured: float, po
     return "inconclusive" if large or possible >= _LARGE_LOSS else ""
 
 
+def _matching_work(runs: Sequence[Run], result: Decision) -> bool:
+    patterns: list[Rec] = []
+    for run in runs:
+        w = run.work.get("fixed", {})
+        counts = w.get("deltas", {})
+        row = run.requests[0]
+        pattern = {k: counts.get(k) for k in WORK_COUNTERS}
+        pattern.update(
+            plan_hash=w.get("plan_hash"),
+            experts_cached=w.get("experts_cached"),
+            sha=row.get("sha"),
+            tokens=row.get("tokens"),
+            finish=row.get("finish"),
+        )
+        numbers = [pattern[k] for k in WORK_FIELDS if k not in ("sha", "finish")]
+        numbers.append(counts.get("swapped_out_pages"))
+        if (
+            any(type(v) is not int or v < 0 for v in numbers)
+            or not pattern["plan_hash"]
+            or not pattern["sha"]
+            or not pattern["finish"]
+        ):
+            result.regression = "inconclusive"
+            result.notes.append("Missing work evidence")
+            return False
+        patterns.append(pattern)
+    base = patterns[0]
+    result.differences = [k for k in WORK_FIELDS if any(p[k] != base[k] for p in patterns)]
+    if any(p != base for p, r in zip(patterns, runs, strict=True) if r.arm == "A"):
+        result.regression = "not compared"
+        result.notes.append("Baseline work varied")
+        return False
+    if result.differences:
+        result.regression = "not compared"
+        result.notes.append("Work changed")
+        # Compare exact fractions, including a candidate that stopped drafting altogether.
+        kept = base["layer_accepted"] + base["lookup_accepted"]
+        for p in patterns:
+            now = p["layer_accepted"] + p["lookup_accepted"]
+            if kept and (not p["rounds"] or now * base["rounds"] < kept * p["rounds"]):
+                result.regression = "hard stop"
+                result.notes.append("Fewer drafts kept per window")
+                break
+            if now * (base["layer_drafts"] + base["lookup_drafts"]) < kept * (p["layer_drafts"] + p["lookup_drafts"]):
+                result.regression = "hard stop"
+                result.notes.append("Lower draft acceptance")
+                break
+        return False
+    if any(r.work["fixed"]["deltas"]["swapped_out_pages"] >= SWAP_RETRY for r in runs):
+        result.regression = "inconclusive"
+        result.notes.append("Host still swapping")
+        return False
+    return True
+
+
 def judge(
     runs: Sequence[Run],
     reason: str,
@@ -253,6 +341,9 @@ def judge(
     if not 0 < margin < 100:
         raise ValueError("margin must be between 0 and 100 percent")
     cases = runs[0].scenarios if runs else ()
+    fixed = cases == ("fixed",)
+    if fixed:
+        margin, stored = FIXED_MARGIN, ()
     result = Decision(cases, reason, len(runs) // 4, benefit="inconclusive" if claim else "not claimed")
     if (
         not cases
@@ -323,6 +414,12 @@ def judge(
                 else:
                     result.notes.append(f"{scenario}: unavailable {key}")
     result.notes = list(dict.fromkeys(result.notes))
+    if fixed:
+        if result.reason == DRAFT:
+            result.regression = "inconclusive"
+            return result
+        if not _matching_work(runs, result):
+            return result
     hard = "long" in cases and any(
         row.scenario == "long" and row.metric == "ttft" and row.b > row.a * (1 + LONG_SLOWER) for row in result.metrics
     )
@@ -333,7 +430,7 @@ def judge(
         result.regression = "not compared"
     elif result.reason == DRAFT:
         result.regression = "inconclusive"
-    for key, sign in (("decode_tps", -1), ("ttft", 1)):
+    for key, sign in (("seconds", 1),) if fixed else (("decode_tps", -1), ("ttft", 1)):
         rows = [row for row in result.metrics if row.metric == key]
         if len(rows) != len(ids):
             result.notes.append(f"Missing {key}")
@@ -352,7 +449,7 @@ def judge(
         ]
         pairs.extend(zip(past[::2], past[1::2], strict=False))
         compare = not hard and result.reason not in (*UNCHANGED, DRAFT)
-        for scope in (None, *cases):
+        for scope in (None,) if fixed else (None, *cases):
             selected = [row for row in rows if scope is None or row.scenario == scope]
             requests = [i for i in ids if scope is None or i[0] == scope]
             effects = [median(values) for values in zip(*(row.losses for row in selected), strict=True)]
