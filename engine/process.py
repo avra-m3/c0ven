@@ -267,6 +267,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="fail a load or wake that makes the host swap out more than this (ERR -); default: report it only",
     )
     p.add_argument("--deterministic", action="store_true", help="ADR-0016's switches, for level-6 tests")
+    p.add_argument("--fixed-work", action="store_true", help="freeze timing choices for single-request speed checks")
     p.add_argument(
         "--draft-dir",
         type=Path,
@@ -373,6 +374,9 @@ def serve(
     check_loaded: Callable[[EngineFacts], str | None] | None = None,
 ) -> int:
     """`disk` makes the disk tier for the loaded engine; it outlives each sleep's scheduler."""
+    if config.fixed_work:
+        cost_file = None
+        options = dataclasses.replace(options, fixed_work=True)
     swap_watch = swap_watch or SwapWatch()
     events: queue.Queue[protocol.Event | None] = queue.Queue()
     commands: queue.Queue[protocol.Command] = queue.Queue()
@@ -718,6 +722,8 @@ def main(argv: list[str] | None = None) -> int:
             )
         return None
 
+    if args.fixed_work:
+        config = dataclasses.replace(config, fixed_work=True)
     if reserve := card_reserve([c.memory for c in used], args.card_memory):
         config = dataclasses.replace(config, reserve_bytes=reserve)
     if vision is not None:

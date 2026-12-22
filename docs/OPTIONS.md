@@ -44,6 +44,10 @@ default it is in RAM when the host has room for it, `--hugepages`, which uses th
 (see below), and `--card-memory GiB`, which limits the memory the engine takes on
 each card, for a card that also drives a desktop (`python -m engine --help` lists them all).
 
+`--engine-arg=--fixed-work` is for the [single-request speed check](TESTING.md#reading-a-comparison).
+It keeps expert swaps on their fixed schedule and ignores measured window and scheduler costs.
+It does not guarantee identical tokens. Use `--deterministic` for token checks.
+
 ## Reserved huge pages
 
 The cards read the expert arena in place. When the kernel moves one of its small pages, a card stops until it can

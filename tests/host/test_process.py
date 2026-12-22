@@ -459,6 +459,28 @@ def serve_lines(lines: list[str], cost_file: Path) -> int:
     )
 
 
+def test_fixed_work_ignores_measurements_and_the_cost_file(tmp_path: Path):
+    file = tmp_path / "cost.json"
+    original = json.dumps(CostModel.initial(decode_ms=50).to_dict())
+    file.write_text(original)
+    lines = [protocol.Gen(1, 4, tuple(range(3, 300))).encode(), protocol.Stats().encode()]
+    out = io.StringIO()
+    assert serve(
+        MockEngine(decode_step_ms=90),
+        replace(open_config(), fixed_work=True),
+        rule=every_16k,
+        options=SchedulerOptions(),
+        stdin=cast("TextIO", lines_apart(lines, apart_s=0.1, quit_after_s=0.3)),
+        stdout=out,
+        cost_file=file,
+    ) == 0
+    stats = next(line for line in out.getvalue().splitlines() if line.startswith("STATS")).split()
+    assert "decode_ms=11.000" in stats
+    assert "steps=3" in stats
+    assert any(field.startswith("plan_hash=") and field != "plan_hash=0" for field in stats)
+    assert file.read_text() == original
+
+
 def test_the_cost_model_is_kept_at_exit_and_read_at_the_next_start(tmp_path: Path):
     file = tmp_path / "cache" / "cost-x.json"
     assert serve_lines([protocol.Gen(1, 4, tuple(range(3, 300))).encode()], file) == 0

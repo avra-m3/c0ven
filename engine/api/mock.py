@@ -491,8 +491,13 @@ class MockEngine:
             time.sleep(t_ms / 1e3)
         t_ns = int(t_ms * 1e6)
         st = self._stats
+        plan_hash = st.plan_hash
+        if self.config.fixed_work:
+            for word in (self._step, rows, decoded):
+                plan_hash = (plan_hash ^ word) * 1099511628211 & _MASK
         self._stats = replace(
             st,
+            plan_hash=plan_hash,
             plans=st.plans + 1,
             busy_ns=st.busy_ns + t_ns,
             prompt_chunks=st.prompt_chunks + chunks,

@@ -256,6 +256,12 @@ int main() {
     EXPECT(choose_drafts(odds, 0, 3, 7, 8, w) == 3, "no layer drafts");
     // Nothing timed yet: no lookup.
     EXPECT(choose_drafts(sure, 3, 3, 7, 8, WindowTimes{}) == 0, "no times");
+    fast.freeze();
+    w.freeze();
+    fast.add(8, 0.01);
+    w.add(8, 1000);
+    EXPECT(choose_drafts(sure, 3, 3, 7, 8, w) == 7, "fixed costs still allow a longer lookup");
+    EXPECT(fast.ms(8) == w.ms(8) && fast.ms(8) > fast.ms(4), "fixed costs ignore timings before and after");
   }
 
   // The draft layer's acceptance a draft: accepted over checked, to the powers 1 to k. A round of 4 that accepts 1

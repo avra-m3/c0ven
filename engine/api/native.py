@@ -429,6 +429,8 @@ class NativeEngine:
         # Adaptive swaps but with ADR-0016's switches; drafting when the draft layer is given (ADR-0029).
         if not config.deterministic:
             c.flags |= abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
+        if config.fixed_work:
+            c.flags |= abi.ConfigFlag.FIXED_WORK
         if config.ngram_in_ram:
             c.flags |= abi.ConfigFlag.NGRAM_RAM
         if config.hugetlb_arena:
