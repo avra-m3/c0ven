@@ -42,12 +42,18 @@ _SOURCES = {
     "tools.check_long": "tools/check_long.py",
     "tools.check_devices": "tools/check_devices.py",
     "tools.check_evidence": "tools/check_evidence.py",
+    "tools.check_metrics": "tools/check_metrics.py",
+    "tools.check_coverage": "tools/check_coverage.py",
+    "tools.check_pr": "tools/check_pr.py",
+    "tools.check_public": "tools/check_public.py",
+    "tools.model_fetch": "tools/model_fetch.py",
     "tools.fixtures": "tools/fixtures.py",
     "tools.verify_budget": "tools/verify_budget.py",
     "tools.verify_files": "tools/verify_files.py",
     "tools.verify_final": "tools/verify_final.py",
     "tools.verify_hardware": "tools/verify_hardware.py",
     "tools.verify_history": "tools/verify_history.py",
+    "tools.verify_judge": "tools/verify_judge.py",
     "tools.verify_pieces": "tools/verify_pieces.py",
     "tools.verify_probe": "tools/verify_probe.py",
     "tools.verify_metrics": "tools/verify_metrics.py",
@@ -109,11 +115,13 @@ from engine.gguf_files import shard_paths
 from tools import (
     check,
     check_child,
+    check_pr,
     fixtures,
     verify_budget,
     verify_final,
     verify_hardware,
     verify_history,
+    verify_judge,
     verify_mock,
     verify_pieces,
     verify_probe,
@@ -186,8 +194,10 @@ def _select_cases(
     mandatory: set[str]
     if suite == "screen":
         wanted = {"short"}
-    elif suite == "standard":
+    elif suite in ("standard", "affected"):
         wanted = set(cast(tuple[str, ...], check.QUICK))
+        if suite == "affected":
+            wanted.update(cases or ())
     elif suite == "extended":
         wanted = set(_SCENARIOS)
     elif suite == "investigation":
@@ -210,7 +220,7 @@ def _select_cases(
         mandatory.add("long-two")
     elif claim == "decode" and not set(check.QUICK) <= wanted:
         raise ValueError("claim decode needs short, four and mixed")
-    if suite == "extended":
+    if suite in ("extended", "affected"):
         mandatory |= wanted
     if suite == "investigation":
         mandatory |= wanted
@@ -514,10 +524,13 @@ class Plan:
             gates=["required-gpu-tests", "fresh-abba", *(["paired-kl"] if inputs.get("rounding") else [])],
             limits={"target": inputs["target"], "cap": inputs["cap"]},
             samples={"blocks": len(self.budget.blocks), "legs": 4 * len(self.budget.blocks)},
+            min_gain=inputs.get("min_gain", 0),
+            margin=inputs.get("margin", verify_judge.DEFAULT_MARGIN),
+            primary=verify_judge.PRIMARY.get(claim or ""),
         )
         if "check" in inputs:
             row["gates"] = ["check.py"]
-            row["samples"] = {"adaptive": True}
+            row["samples"] = {"adaptive": True, "max_rounds_per_group": 2}
         return encode(row)
 
 
@@ -734,6 +747,11 @@ def _prepare(args: argparse.Namespace, argv: list[str], digests: fixtures.Digest
     select(args.devices, mask, description)
     cases_arg = [name for name in args.cases.split(",") if name] if args.cases else None
     options: check.Rec = {}
+    require(0 <= args.min_gain < 100 and (not args.min_gain or args.claim), "invalid minimum gain or missing claim")
+    require(0 < args.margin < 100, "margin must be between 0 and 100 percent")
+    if args.suite == "affected":
+        require(not args.cases and not args.check, "affected selects its own cases")
+        options["impact"], cases_arg = verify_judge.impact(a, b)
     if args.check:
         require(not (args.history or args.cap or args.isolate or args.cases), "check chooses its own rounds")
         args.suite = "extended"
@@ -753,7 +771,7 @@ def _prepare(args: argparse.Namespace, argv: list[str], digests: fixtures.Digest
             names = mandatory = tuple(name for name in _SCENARIOS if name in names or name == needed)
     target = args.target
     if target is None:
-        target = {"screen": 240.0, "standard": 900.0, "extended": 1800.0}.get(args.suite)
+        target = {"screen": 240.0, "standard": 900.0, "affected": 1800.0, "extended": 1800.0}.get(args.suite)
         if target is None:
             raise ValueError("investigation needs --target")
     objective = (
@@ -791,6 +809,8 @@ def _prepare(args: argparse.Namespace, argv: list[str], digests: fixtures.Digest
             cap=args.cap,
             suite=args.suite,
             claim=args.claim,
+            min_gain=args.min_gain,
+            margin=args.margin,
             rounding=bool(args.rounding),
             skips=skipped,
             cases=list(names),
@@ -892,6 +912,8 @@ def _freeze_live(root: Path, offline: Plan, run_id: str, held: Reservation) -> t
         and encode(row.get("ordinals")) == encode(eligible.target.ordinals)
         and policy.objective == plan.objective
         and row.get("claim") == offline.inputs.get("claim")
+        and row.get("min_gain", 0) == offline.inputs.get("min_gain", 0)
+        and row.get("margin") == offline.inputs.get("margin")
         and all(row.get(key) for key in ("suites", "gates", "limits", "samples")),
         "wrong policy",
     )
@@ -1210,7 +1232,7 @@ def _recover_reservation(directory: Path, tracker: HostGuard) -> Boundary:
             raise ValueError("invalid reservation stop time")
         now = detected
         if "piece" in start:
-            stop_pages = observed.get("pswpout", stop_pages)
+            stop_pages = observed.get("pswpout")
             require(type(stop_pages) is int and pages <= stop_pages <= tracker.started_pages, "invalid stop counter")
     elapsed = 0.0
     total = 0
@@ -1228,6 +1250,8 @@ def _recover_reservation(directory: Path, tracker: HostGuard) -> Boundary:
         total = max(total, boundary.pages)
     charged = start["boundary"]["pages"] + stop_pages - pages
     require(charged >= total, "reservation swap counter reset")
+    if not detection.exists(follow_symlinks=False) and charged > tracker.swap_limit:
+        raise ValueError("total swap exceeds the limit; start a new check")
     return Boundary(False, elapsed, charged)
 
 
@@ -1422,6 +1446,8 @@ def _check_args(
         engine_arg=list(inputs.get("engine_arg", [])),
         baseline_key=("mock:" if verify_mock.enabled(inputs) else "") + options.get("baseline_key", ""),
         claim=inputs.get("claim"),
+        min_gain=inputs.get("min_gain", 0),
+        margin=inputs.get("margin", verify_judge.DEFAULT_MARGIN),
         rounding=bool(inputs.get("rounding")),
         baselines=Path(options["baselines"]) if options.get("baselines") else None,
         port=int(inputs.get("mock_port", 8455)),
@@ -1510,6 +1536,8 @@ def _fingerprint(inputs: check.Rec, extra: list[str], drafts: dict[str, str | No
     paths.update(_ROOT / name for name in _TRACKED)
     for tree in (a, b):
         paths.update(_build_files(tree, mock=verify_mock.enabled(inputs)))
+        if (tree / "build/CMakeCache.txt").exists():
+            paths.add(tree / "build/CMakeCache.txt")
         paths.add(tree / ".venv/bin/python")
     directories = {b / "reference", Path(os.environ.get("FLASH_REF_DIR", b / "reference"))}
     directories.update(Path(d) for d in (drafts or {}).values() if d and Path(d) != model)
@@ -1728,6 +1756,9 @@ def _standalone_reservation(
         runner_type = verify_mock.MockCheck if verify_mock.enabled(offline.inputs) else check.Check
         runner = runner_type(_check_args(offline, directory, target, floor_gib))
         runner.use_preflight(saved["preflight"])
+        runner.key["selection"] = digest(
+            encode([asdict(target), eligible.draft_digest, saved["cache"], saved["build_a"]])
+        )
         if run_gpu:
             try:
                 runner.step2()
@@ -1737,6 +1768,7 @@ def _standalone_reservation(
             _standalone_gpu(directory, offline, "passed")
         runner.build_seconds = saved["seconds"]
         data = offline.make_policy(eligible, transport=transport, build=build)
+        data = encode(dict(parse(data), impact=runner.impact, paired=runner.paired))
         reconcile: Callable[[Attempt], tuple[Literal["interrupted", "candidate", "guard"], str]] | None = None
         if reconcile_reason is not None:
             reason = reconcile_reason.strip()
@@ -1779,6 +1811,8 @@ def _pieces(plan: Plan) -> tuple[str, ...]:
 
 def _next_piece(root: Path, offline: Plan, journal: verify_pieces.Journal) -> str | None:
     if offline.inputs.get("check"):
+        if (root / "plan.json").exists():
+            verify_resume.check_replay(root, verify_history.comparison(root))
         return verify_pieces.check_next(journal)
     done = set(journal.done)
     if (root / "plan.json").exists(follow_symlinks=False):
@@ -1813,6 +1847,7 @@ def next_piece(root: Path, prepared: Prepared, *, reconcile_reason: str | None =
     with _locked(root / ".lock"):
         offline = prepared.restore(root / "offline.json")
         if offline.inputs.get("check"):
+            verify_report.write(root)
             runner_type = verify_mock.MockCheck if verify_mock.enabled(offline.inputs) else check.Check
             runner = runner_type(_check_args(offline, root, None, 0))
             verify_pieces.report_check(runner, verify_pieces.for_report(root, prepared.sha256))
@@ -1910,7 +1945,8 @@ def run_piece(
     """Under one external reservation run exactly the next named suite or whole one-based block from B.
     Pass an absolute run directory, independently pinned preparation, stable run ID (default offline digest),
     RAM floor in GiB and cumulative swap page limit. Confirm a kill with reconcile_reason. Only a deferred
-    run may raise its total cap in seconds. Return passed, skipped (optional) or deferred. Stop on any exception.
+    run may raise its total cap in seconds. Return passed, skipped (optional), deferred or the final speed verdict
+    (failed or needs a decision). Stop on any exception.
     Evidence, admission and guard errors raise ValueError; I/O and arm failures propagate.
     """
     require(root.is_absolute(), "expected an absolute run directory")
@@ -1989,6 +2025,15 @@ def run_piece(
             state = _defer_rest(root, plan, verify_resume.progress(root, plan), end, held.history)
             if state.final != "passed":
                 return "deferred"
+        if offline.inputs.get("check"):
+            if parse(raw(directory / "suite/check.json"))["verdict"].startswith("needs a decision"):
+                return "needs a decision"
+        elif (
+            status == "passed"
+            and name == plan.final[-1]
+            and (code := verify_report.fixed_code(root, plan.plan_id, journal))
+        ):
+            return "failed" if code == 1 else "needs a decision"
         return status
 
 
@@ -2060,9 +2105,13 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--test-profile", choices=("flash-next", "qwen4"), default="flash-next")
     p.add_argument("--devices", default="auto", help="auto or visible ordinals in order, e.g. 1,0")
     p.add_argument("--description", type=Path, help="saved JSON with devices in visible order and affinity_mask")
-    p.add_argument("--suite", choices=("screen", "standard", "extended", "investigation"), default="standard")
+    p.add_argument(
+        "--suite", choices=("screen", "standard", "affected", "extended", "investigation"), default="standard"
+    )
     p.add_argument("--cases", help="comma-separated scenarios for investigation or an explicit subset")
     p.add_argument("--claim", choices=("decode", "prompt", "near-full"), help="the speed-up the change claims")
+    p.add_argument("--min-gain", type=float, default=0, help="minimum useful improvement, percent")
+    p.add_argument("--margin", type=float, default=verify_judge.DEFAULT_MARGIN, help="material group loss, percent")
     p.add_argument("--rounding", action="store_true", help="the change moves rounding: paired KL is required")
     p.add_argument("--skip", action="append", default=[], metavar="SCENARIO=REASON", help="leave out a scenario")
     p.add_argument("--engine-arg", action="append", default=[], help="engine flag for both arms; use --engine-arg=FLAG")
@@ -2095,6 +2144,8 @@ def main(argv: list[str] | None = None) -> None:
         q.add_argument("--reconcile", metavar="REASON", help="confirm an interruption and charge any unrecorded gap")
     r = sub.add_parser("report", help="render report.json and summary.md offline")
     r.add_argument("run_dir", type=Path, help="run directory")
+    r.add_argument("--format", choices=("summary", "pr"), default="summary")
+    r.add_argument("--head", help="full PR commit to check for a stale comparison")
     args = sys.argv[1:] if argv is None else argv
     options = parser.parse_args(args)
     if options.command in ("piece", "next"):
@@ -2115,11 +2166,15 @@ def main(argv: list[str] | None = None) -> None:
                 reconcile_reason=options.reconcile,
                 resume_cap=options.cap,
             )
+        except check.Regression as exc:
+            parser.exit(1, f"Failed: {exc}\n")
         except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError, check.Stop) as exc:
             parser.error(str(exc))
         print(f"{options.piece}: {status}")
         if status == "deferred":
             parser.exit(3)
+        if status in ("failed", "needs a decision"):
+            parser.exit(1 if status == "failed" else verify_judge.NEEDS_DECISION)
         return
     if options.command in ("run", "resume"):
         path = options.plan if options.command == "run" else options.run_dir
@@ -2138,6 +2193,10 @@ def main(argv: list[str] | None = None) -> None:
                 required.append("final tests")
             if required:
                 parser.exit(3, f"Required work deferred by the time cap: {', '.join(required)}. See summary.md.\n")
+            root, _ = _run_root(path)
+            result = parse(raw(root / "report.json"))["verification"]
+            if code := result["exit_code"]:
+                parser.exit(code, "Failed. See pr.md.\n" if code == 1 else "Needs a decision. See pr.md.\n")
         except RecursionError:
             parser.error("invalid nested JSON input")
         except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
@@ -2145,8 +2204,11 @@ def main(argv: list[str] | None = None) -> None:
         return
     if options.command == "report":
         try:
-            _, summary = verify_report.build(options.run_dir)
-            verify_report.write(options.run_dir)
+            report = verify_report.write(options.run_dir, head=options.head)
+            if options.format == "pr" or report["plan"].get("check"):
+                summary = check_pr.verification(report, options.head)
+            else:
+                summary = (options.run_dir / "summary.md").read_text()
         except RecursionError:
             parser.error("invalid nested JSON input")
         except (ValueError, OSError, subprocess.CalledProcessError) as exc:

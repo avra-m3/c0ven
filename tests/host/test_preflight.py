@@ -13,7 +13,7 @@ import gguf
 import numpy as np
 import pytest
 
-from tools import check, fixtures
+from tools import check, fixtures, verify_judge
 
 
 def _model(path: Path, width: int, *, embedded: bool = False, tensor: str = "output.weight") -> None:
@@ -189,6 +189,32 @@ def test_changed_served_drafter(assets: Path, monkeypatch: pytest.MonkeyPatch, c
     (assets / "served/model.safetensors").write_bytes(b"changed")
     assert _run(monkeypatch, *args) == 1
     assert "served/model.safetensors: wrong sha256" in capsys.readouterr().out
+
+
+def test_different_drafters_require_long_pairs_on_matching_builds(assets: Path, monkeypatch: pytest.MonkeyPatch):
+    a, b = assets / "a", assets / "b"
+    for tree, kind in ((a, "mtp"), (b, "dflash")):
+        shutil.copytree(assets / "reference", tree / "reference")
+        shutil.copytree(assets / "models" / kind, tree / "served")
+        (tree / ".gitignore").write_text("build/\nserved/\nout/\n")
+        (tree / "build/core").mkdir(parents=True)
+        (tree / "build/core/libengine.so").write_bytes(b"same")
+        (tree / "build/CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n")
+        for cmd in (
+            ["init", "-q"],
+            ["add", "."],
+            ["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-qm", "test"],
+        ):
+            subprocess.run(["git", *cmd], cwd=tree, check=True)
+    monkeypatch.chdir(b)
+    monkeypatch.setenv("CHECK_MODEL", str(assets / "flash.gguf"))
+    with patch.object(check.Check, "main", autospec=True, return_value=0) as start:
+        assert _run(monkeypatch, "--a", str(a), "--engine-arg=--draft-dir=served") == 0
+    runner: check.Check = start.call_args.args[0]
+    runner.preflight()
+    assert verify_judge.impact(a, b) == (verify_judge.IDENTICAL, [])
+    assert runner.impact == verify_judge.DRAFT
+    assert runner.paired == ("long", "long-two")
 
 
 @pytest.mark.parametrize(

@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from tools import check, fixtures, verify_probe
+from tools import check, fixtures, verify_judge, verify_probe
 from tools import verify_hardware as hw
 from tools.verify_files import mock_host, require
 
@@ -75,6 +75,8 @@ class MockCheck(check.Check):
         return {"mem_avail_gib": self._available_gib(), "swap_used_gib": 0, "cpu_busy": 0}
 
     def preflight(self, digests: fixtures.Digests | None = None) -> None:
+        self.impact, paired = verify_judge.impact(self.a, self.b, mock=True)
+        self.paired = tuple(paired)
         self.encoder_cases = ["img8"]
         self.input_digests = digests or fixtures.Digests()
 

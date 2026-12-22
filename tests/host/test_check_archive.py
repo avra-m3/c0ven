@@ -2,6 +2,7 @@
 
 import itertools
 import json
+from argparse import Namespace
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,8 @@ class Replay(check.Check):
     """Supply recorded legs instead of launching servers. Exhaustion means there is no next leg."""
 
     def __init__(self, name: str):
+        self.args = Namespace(claim=None, min_gain=0, margin=check.verify_judge.DEFAULT_MARGIN)
+        self.decisions = []
         self.store = None
         self._blocks = itertools.count(1)
         self.rows = iter(check_evidence.read_evidence(ROOT / name).sources[0].rows)
@@ -42,6 +45,7 @@ class Replay(check.Check):
         self, arm: str, config: str, scenarios: Sequence[str], *, block: int | None = None, leg: int = 1
     ) -> check.Run:
         run = check.Run(len(self.runs) + 1, arm, config, tuple(scenarios))
+        run.drafter = run.configured = "off"
         while True:
             row = next(self.rows)
             if row.kind == "note":
@@ -74,8 +78,11 @@ def test_saved_first_pair(tmp_path: Path):
 
 
 def test_saved_quick_rounds(tmp_path: Path):
-    step, runs = Replay("rounds").step3()
-    assert step.verdict == "pass"
+    replay = Replay("rounds")
+    assert replay.step3()[0].verdict == "pass"
+    assert len(replay.runs) == 4
+    replay.round("deployed", check.QUICK)
+    runs = replay.runs
     assert "".join(r.arm for r in runs) == "ABBAABBA"
     data, text = archive("rounds", tmp_path / "report")
     quick = {p["scenario"]: p["all_legs"] for p in data["populations"] if p["population"] == "check rounds"}

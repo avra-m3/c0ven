@@ -251,6 +251,9 @@ def report(root: Path) -> dict[str, Any]:
 
 def check_round(root: Path, attempt: Path) -> None:
     data = report(root)
+    assert data["verification"]["regression"] == "not compared"
+    assert not data["verification"]["repeat"]
+    assert "Mock run" in (root / "pr.md").read_text()
     assert read(root / "policy.json")["simulated"]
     assert read(root / "plan.json")["profile"]["build"] == "mock"
     assert not data["coverage"]["uncovered"]
@@ -270,6 +273,35 @@ def check_round(root: Path, attempt: Path) -> None:
             assert metrics["requests"] == count
             assert metrics["seconds"]["median"] == median
             assert f"| {arm} | {case} | {count} | {median:.3f} |" in summary
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_unconfirmed_claim_finishes_edges_and_needs_decision(job: Path, adaptive: bool):
+    claim = ["--claim", "decode", "--min-gain", "99"]
+    if adaptive:
+        plan(
+            job,
+            "--check",
+            *claim,
+            *[f"--skip={case}=scope" for case in ("same-tokens", "long", "long-two", "one-card")],
+        )
+        pin = check.sha256(job / "prepared")
+        for name in ("gpu", "quick"):
+            invoke(*piece(job, pin, name))
+        invoke(*piece(job, pin, "edges"), expected=4)
+        assert (
+            invoke(*CLI, "next", str(job), "--prepared", str(job / "prepared"), "--prepared-id", pin).strip() == "done"
+        )
+    else:
+        plan(job, *claim)
+        invoke(*CLI, "run", "--plan", str(job), *GUARD, expected=4)
+    result = read(job / "report.json")["verification"]
+    assert result["exit_code"] == 4
+    assert "edges" in result["tests"]
+    line = next(line for line in (job / "pr.md").read_text().splitlines() if line.startswith("**"))
+    assert "Needs a decision" in line
+    assert "speed claim not confirmed" in line
+    assert "Complete" not in line
 
 
 def test_mock_round_budget_and_hardware_refusal(job: Path):
@@ -600,6 +632,12 @@ def test_check_workers(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert "pass, with edges not run" in summary
     assert "long (large)" in summary
     assert "same-tokens pass" in summary
+    excerpt = (job / "pr.md").read_text()
+    assert "Partial" in excerpt
+    assert "long-two" in excerpt
+    assert "Mock run" in excerpt
+    assert str(tmp_path) not in excerpt
+    assert invoke(*CLI, "report", str(job), "--format", "pr") == excerpt
 
 
 def test_failed_check_stops(job: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -615,6 +653,7 @@ def test_failed_check_stops(job: Path, tmp_path: Path, monkeypatch: pytest.Monke
     invoke(*piece(job, pin, "gpu"), expected=2, FAIL_GPU="yes")
     invoke(*args, expected=2)
     assert "ze_smoke_test" in (job / "summary.md").read_text()
+    assert "ze_smoke_test (failed)" in (job / "pr.md").read_text()
     assert not (job / "reservation-3").exists()
 
 

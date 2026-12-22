@@ -38,7 +38,7 @@ from typing import Any, BinaryIO, Protocol, TypeVar, cast
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tools import check_cases, check_child, check_ctest, check_long, fixtures
+from tools import check_cases, check_child, check_ctest, check_long, fixtures, verify_judge
 from tools.verify_files import draft_cache
 from tools.verify_files import files as _files
 from tools.verify_files import files_digest as _files_digest
@@ -81,7 +81,7 @@ GAP_S = 60.0  # no token for this long while a request is open fails the run
 # how many tokens its tool calls take, which varies from run to run.
 SPREAD = {"short": 0.015, "four": 0.10, "mixed": 0.04}
 SHORT_TOKENS = 2048  # the first tokens run slower; 512 would be mostly those, and short judges the settled rate
-LONG_SLOWER = 0.01  # long's first token repeats within 0.1 s of about 120 s; later than A's by more fails B
+LONG_SLOWER = verify_judge.LONG_SLOWER
 # Host state that moves a run's time, and how far it may move before main's stored runs no longer stand for main.
 DRIFT = {"mem_avail_gib": 6.0, "swap_used_gib": 2.0, "card0_free_gib": 1.0, "card1_free_gib": 1.0}
 # The share of the CPU busy over 5 s while the check runs nothing: above it, another job is on the CPU, which computes
@@ -120,6 +120,9 @@ class Run:
     swapped_pages: int = 0
     mem_low_gib: float = 0.0
     load_s: float = 0.0
+    configured: str | None = None
+    drafter: str | None = None
+    work: dict[str, Rec] = field(default_factory=dict[str, Rec])
     _legacy_decode: bool = field(default=False, init=False)
 
     def ran(self, scenario: str) -> bool:
@@ -140,7 +143,19 @@ class Run:
 
     def stored(self) -> Rec:
         """What a stored run keeps: enough for the verdicts, not the text."""
-        keep = ("scenario", "seconds", "ttft", "decode_tps")
+        keep = (
+            "scenario",
+            "seconds",
+            "ttft",
+            "decode_tps",
+            "id",
+            "mode",
+            "tokens",
+            "prompt_tokens",
+            "max_gap",
+            "finish",
+            "sha",
+        )
         policy = {} if self._legacy_decode else {"decode_policy": "complete"}
         return {
             "n": self.n,
@@ -149,13 +164,18 @@ class Run:
             "scenarios": list(self.scenarios),
             "start": self.start,
             "swapped_pages": self.swapped_pages,
-            "requests": [{k: r[k] for k in keep} | policy for r in self.requests],
+            "requests": [{k: r[k] for k in keep if k in r} | policy for r in self.requests],
+            "configured": self.configured,
+            "drafter": self.drafter,
+            "work": self.work,
         }
 
     @staticmethod
     def from_stored(rec: Rec) -> Run:
         run = Run(rec["n"], rec["arm"], rec["config"], tuple(rec["scenarios"]), start=rec["start"])
         run.swapped_pages, run.requests = rec["swapped_pages"], rec["requests"]
+        run.failures = rec.get("failures", [])
+        run.configured, run.drafter, run.work = rec.get("configured"), rec.get("drafter"), rec.get("work", {})
         run._legacy_decode = not any("decode_policy" in r for r in run.requests)
         return run
 
@@ -181,12 +201,6 @@ def slower(a: Sequence[Run], b: Sequence[Run], scenarios: Sequence[str]) -> list
     return [s for s in scenarios if apart([r.seconds(s) for r in a], [r.seconds(s) for r in b]) < 0]
 
 
-def past_stored(stored: Sequence[Run], b: Sequence[Run]) -> list[str]:
-    """The scenarios where every B run is slower than main's slowest stored run by more than the scenario's spread,
-    which the host drifts by between a stored run and now."""
-    return [s for s in QUICK if min(r.seconds(s) for r in b) > max(r.seconds(s) for r in stored) * (1 + SPREAD[s])]
-
-
 def drift(old: Rec, new: Rec) -> list[str]:
     """How the host now differs from when main's runs were stored, past what `DRIFT` allows; empty when they stand."""
     out = [
@@ -206,19 +220,6 @@ def apart(a: Sequence[float], b: Sequence[float]) -> int:
     if min(b) > max(a):
         return -1
     return 0
-
-
-def far_apart(a: Sequence[float], b: Sequence[float]) -> int:
-    """As `apart`, for one round: the medians differ by more than ten times the larger arm's range."""
-    gap = statistics.median(a) - statistics.median(b)
-    if abs(gap) <= 10 * max(max(a) - min(a), max(b) - min(b)):
-        return 0
-    return 1 if gap > 0 else -1
-
-
-def gain(signs: dict[str, int]) -> bool:
-    """A claim holds when some scenario is faster and none slower."""
-    return any(s > 0 for s in signs.values()) and all(s >= 0 for s in signs.values())
 
 
 # Requests.
@@ -706,6 +707,7 @@ def run_scenario(
     for note in notes:
         client.write(note)
     work = vm.scenario_work(before, after)
+    client.run.work[name] = asdict(work)
     if client.emit:
         client.emit(
             "scenario_counters",
@@ -842,6 +844,10 @@ def head(checkout: Path) -> str:
 
 class Stop(Exception):
     """The change fails a step; the message says why."""
+
+
+class Regression(Stop):
+    """The paired group failed a speed limit."""
 
 
 class Blocked(Stop):
@@ -1050,6 +1056,8 @@ class Check:
     quick_limit: int | None = None
     mock_backend = False
     pieces: Pieces | None = None
+    impact = verify_judge.UNKNOWN
+    paired: tuple[str, ...] = ()
 
     def _piece(self, name: str, work: Callable[[], _Result]) -> _Result:
         return self.pieces.perform(name, work) if self.pieces else work()
@@ -1081,6 +1089,7 @@ class Check:
         self.ref_dir = Path(os.environ.get("FLASH_REF_DIR", self.b / "reference")).resolve()
         self.skip: dict[str, str] = {k: v for k, _, v in (str(s).partition("=") for s in a.skip)}
         self.runs: list[Run] = []
+        self.decisions: list[verify_judge.Decision] = []
         self._attempt = time.time_ns()
         self._sequence = itertools.count()
         self._blocks: Iterator[int] = itertools.count(1)
@@ -1103,11 +1112,14 @@ class Check:
         }
         if self.engine_args:
             self.key["engine_args"] = self.engine_args
+        self.candidate = git(self.b, "rev-parse", "HEAD")
         plan = dict(
             self.key,
-            b=git(self.b, "rev-parse", "HEAD"),
+            b=self.candidate,
             profile=a.test_profile,
             claim=a.claim,
+            gain=getattr(a, "min_gain", 0),
+            margin=getattr(a, "margin", verify_judge.DEFAULT_MARGIN),
             rounding=a.rounding,
             skip=self.skip,
             fresh=a.baselines is None,
@@ -1156,6 +1168,11 @@ class Check:
                 )
             if not self.args.no_served:
                 self._served_inputs(digests, listed)
+                self.impact, paired = verify_judge.impact(self.a, self.b)
+                if self._configured.get(self.a) != self._configured.get(self.b):
+                    self.impact = verify_judge.DRAFT
+                    paired = ["long", "long-two"]
+                self.paired = tuple(paired)
             self.input_digests = digests
         except ImportError as exc:
             raise Stop(f"GGUF preflight needs the project dependencies ({exc}); run uv sync --locked") from exc
@@ -1169,6 +1186,8 @@ class Check:
             encoder=self.encoder_cases,
             requested=self._requested,
             configured={str(tree): config for tree, config in self._configured.items()},
+            impact=self.impact,
+            paired=self.paired,
         )
 
     def use_preflight(self, state: Rec) -> None:
@@ -1177,6 +1196,8 @@ class Check:
         self.encoder_cases = list(state["encoder"])
         self._requested = state["requested"]
         self._configured = {Path(tree): config for tree, config in state["configured"].items()}
+        self.impact = state.get("impact", verify_judge.UNKNOWN)
+        self.paired = tuple(state.get("paired", ("long", "long-two")))
 
     def _test_inputs(self, digests: fixtures.Digests) -> None:
         from engine.models import qwen_family  # noqa: PLC0415
@@ -1406,6 +1427,7 @@ class Check:
         runner._blocks = itertools.count(1) if block is None else iter((block,))
         runner._sequence = itertools.count()
         runner.runs = []
+        runner.decisions = []
         runner._seed = seed
         runner._seed_files = dict(seed_files or {})
         runner._one_card_mask = one_card_mask
@@ -1613,12 +1635,15 @@ class Check:
         if self._seed_files is not None:
             final = _files(cache, experts_from=self._seed) if cache is not None else {}
             seed_after["seed_after"] = _files_digest(final)
+        drafting = _runtime_drafting(server_log)
+        run.drafter = "off" if self.mock_backend else drafting["actual_drafter"]
+        run.configured = "off" if self.mock_backend else self._configured.get(tree, {}).get("configured_drafter")
         emit(
             "end",
             "server",
             {
                 **loaded,
-                **_runtime_drafting(server_log),
+                **drafting,
                 "load_s": run.load_s or None,
                 "mem_low_gib": run.mem_low_gib,
                 "swapped_pages": run.swapped_pages,
@@ -1674,9 +1699,6 @@ class Check:
                 raise BaselineStop(f"run {run.n} (A, main): {'; '.join(run.failures)}")
         return out
 
-    def times(self, runs: Sequence[Run], arm: str, scenario: str, first_token: bool = False) -> list[float]:
-        return [r.first_token(scenario) if first_token else r.seconds(scenario) for r in runs if r.arm == arm]
-
     def gpu_suite(self, name: str) -> str:
         """Run one required CTest suite. Return its summary or raise Stop on failure, ValueError for other names."""
         if name == "gpu":
@@ -1709,75 +1731,77 @@ class Check:
             raise Stop(f"run {run.n} (B): {'; '.join(bad)}")
         return run
 
-    def slow(self, runs: Sequence[Run]) -> list[str]:
-        return slower([r for r in runs if r.arm == "A"], [r for r in runs if r.arm == "B"], QUICK)
-
     def _first_quick(self) -> list[Run]:
         # The host is read here, after the GPU tests and with no server up, so the check's own work does not count.
         self.host = self.fingerprint()
         self.base = self.load_base()
-        if stored := [r for r in self.base if set(QUICK) <= set(r.scenarios)]:
+        if (
+            self.impact in verify_judge.UNCHANGED
+            and not self.args.claim
+            and (
+                stored := [
+                    r
+                    for r in self.base
+                    if r.scenarios == QUICK
+                    and r.drafter
+                    and r.drafter == r.configured
+                    and r.drafter == self._configured.get(self.a, {}).get("configured_drafter")
+                ]
+            )
+        ):
             return [self.b_against(self.served("B", "deployed", QUICK), stored) for _ in range(2)]
         return self.round("deployed", QUICK)
 
-    def _quick_round(self, number: int) -> list[Run]:
-        return self._piece(f"quick-{number}", lambda: self.round("deployed", QUICK))
+    def _decide(self, name: str, runs: list[Run], claim: str | None) -> verify_judge.Decision:
+        history = self.base.copy()
+
+        def review() -> verify_judge.Decision:
+            return verify_judge.judge(
+                runs, self.impact, claim=claim, gain=self.args.min_gain, margin=self.args.margin, stored=history
+            )
+
+        decision = review()
+        if decision.repeat:
+            self.decisions.append(decision)
+            runs.extend(self._piece(f"{name}-2", lambda: self.round(runs[0].config, runs[0].scenarios)))
+            self.decisions.pop()
+            decision = review()
+        self.decisions.append(decision)
+        self.save_base(runs)
+        if decision.code == 1:
+            raise Regression(f"{name}: {decision.regression}, benefit {decision.benefit}; review the group in pr.md")
+        return decision
 
     def step3(self) -> tuple[Step, list[Run]]:
-        screen = ""
         runs = self._piece("quick", self._first_quick)
         if runs[0].arm == "B":
-            stored = [r for r in self.base if set(QUICK) <= set(r.scenarios)]
-            slow = past_stored(stored, runs)
-            if not slow:
-                ran = f"B B, deployed: short, four, mixed, against main's {len(stored)} stored runs"
-                return Step("3. Quick round", ran, "pass"), []
-            say(f"slower than main's stored runs in {', '.join(slow)}: fresh ABBA rounds decide")
-            screen = f"B B against main's stored runs, slower in {', '.join(slow)}; then "
-            runs = self._quick_round(1)
-        if self.slow(runs):  # after one round, chance alone gives this 1 time in 6
-            runs += self._quick_round(2)
-        self.save_base(runs)
-        if (slow := self.slow(runs)) and len(runs) >= 8:
-            raise Stop(f"slower than main after 2 rounds in {', '.join(slow)}")
+            if any(not r.drafter or r.drafter != r.configured for r in runs):
+                raise Stop("quick: missing or different drafter")
+            self.decisions.append(verify_judge.Decision(QUICK, self.impact, 0, regression="not compared"))
+            return Step("3. Quick round", "B B, deployed: short, four, mixed; stored main", "pass"), []
+        decision = self._decide("quick", runs, "decode" if self.args.claim == "decode" else None)
         rounds = "1 ABBA round" if len(runs) == 4 else f"{len(runs) // 4} ABBA rounds"
-        return Step("3. Quick round", f"{screen}{rounds}, deployed: short, four, mixed", "pass"), runs
+        return Step(
+            "3. Quick round",
+            f"{rounds}, deployed: short, four, mixed",
+            decision.regression if decision.code else "pass",
+        ), runs
 
     def step4(self, quick: list[Run]) -> Iterator[Step]:
         claim = self.args.claim
         if claim == "decode":
-            runs = list(quick)
-            while len(runs) < 8:
-                runs += self._quick_round(len(runs) // 4 + 1)
-            signs = {s: apart(self.times(runs, "A", s), self.times(runs, "B", s)) for s in QUICK}
-            if not all(signs.values()):
-                runs += self._quick_round(3)
-                signs = {s: apart(self.times(runs, "A", s), self.times(runs, "B", s)) for s in QUICK}
-            rounds = len(runs) // 4
-            ran = f"decode, {rounds} rounds deployed: short, four, mixed"
-            yield self.claim_step(ran, signs, runs, QUICK)
-        elif claim == "prompt":
-            runs = self._piece("prompt", lambda: self.round("one-slot", ["long"]))
-            self.save_base(runs)
-            signs = {"long": far_apart(self.times(runs, "A", "long", True), self.times(runs, "B", "long", True))}
-            yield self.claim_step("prompt, one round one slot: long (first token)", signs, runs, ["long"])
-        elif claim == "near-full":
-            runs = self._piece("near-full", lambda: self.round("deployed", ["long-two"]))
-            signs = {"long-two": far_apart(self.times(runs, "A", "long-two"), self.times(runs, "B", "long-two"))}
-            yield self.claim_step("near full, one round deployed: long-two", signs, runs, ["long-two"])
+            yield Step("4. Claim", f"decode, {len(quick) // 4} quick rounds", self.decisions[-1].benefit)
+        elif claim in ("prompt", "near-full"):
+            yield Step("4. Claim", claim, self._boundary(claim).benefit)
         if self.args.rounding:
             yield self._piece("kl", self.kl_ab)
             if claim == "prompt":
                 yield self._piece("kl-prompt-512", lambda: self.kl_ab(prompt=512))
 
-    def claim_step(self, ran: str, signs: dict[str, int], runs: Sequence[Run], scenarios: Sequence[str]) -> Step:
-        words = {1: "faster", 0: "level", -1: "slower"}
-        verdict = ", ".join(f"{s} {words[signs[s]]}" for s in scenarios)
-        if not self.pieces or not self.pieces.replaying:
-            self.write({"step": "claim", "claim": self.args.claim, "signs": signs, "runs": [r.n for r in runs]})
-        if not gain(signs):
-            raise Stop(f"no gain: {verdict}")
-        return Step("4. Claim", ran, verdict)
+    def _boundary(self, name: str) -> verify_judge.Decision:
+        config, case = ("one-slot", "long") if name == "prompt" else ("deployed", "long-two")
+        runs = self._piece(name, lambda: self.round(config, [case]))
+        return self._decide(name, runs, name if self.args.claim == name else None)
 
     def kl_ab(self, prompt: int = 0) -> Step:
         mode = f"prompt={prompt}" if prompt else "decode only"
@@ -1855,7 +1879,11 @@ class Check:
                 not_run.append(f"{scenario} ({why})")
                 say(f"edges: {scenario} not run: {why}")
                 continue
-            results.append(self._piece(scenario, lambda s=scenario, c=config: self._edge(s, c)))
+            if scenario in self.paired:
+                decision = self._boundary("prompt" if scenario == "long" else "near-full")
+                results.append(f"{scenario}: {decision.regression}")
+            else:
+                results.append(self._piece(scenario, lambda s=scenario, c=config: self._edge(s, c)))
         verdict = "pass" + (f"; not run: {', '.join(not_run)}" if not_run else "")
         return Step("5. Edges", ", ".join(results), verdict)
 
@@ -1886,7 +1914,10 @@ class Check:
                 ran = {"prompt": {"long"}, "near-full": {"long-two"}}.get(self.args.claim or "", set())
             self.steps.append(self.step5(ran))
         not_run = any("not run" in s.verdict for s in self.steps)
-        self.verdict = "pass, with edges not run" if not_run else "pass"
+        unresolved = any(d.code for d in self.decisions) or (self.args.claim and self.args.no_served)
+        self.verdict = "needs a decision" if unresolved else "pass"
+        if not_run or self.args.no_served:
+            self.verdict += ", with edges not run"
 
     def main(self) -> int:
         say(f"check of {head(self.b)} against {head(self.a)}")
@@ -1905,12 +1936,18 @@ class Check:
             self.verdict = f"fail: {e}"
         say(self.verdict)
         self.summary()
+        if not self.args.preflight_only:
+            from tools import verify_report  # noqa: PLC0415
+
+            verify_report.write_check(self)
+        if self.verdict.startswith("needs a decision"):
+            return verify_judge.NEEDS_DECISION
         return 0 if self.verdict.startswith("pass") else 1
 
     def summary(self) -> None:
         """summary.md: the tables a record and a pull request take, rewritten after every run."""
         lines = [
-            f"# Check of `{head(self.b)}` against `{head(self.a)}`",
+            f"# Check of `{head(self.b)}` against `{head(self.a)}`: {self.verdict.split(':')[0]}",
             "",
             f"{self.started} to {utc()}. Verdict: **{self.verdict}**.",
             "",
@@ -1984,6 +2021,8 @@ def main() -> None:
     p.add_argument("--qwen4-mtp-dir", type=Path, help="flat MTP directory for Qwen4 CTests (QWEN4_MTP_DIR)")
     p.add_argument("--engine-arg", action="append", default=[], help="engine flag for both arms; use --engine-arg=FLAG")
     p.add_argument("--claim", choices=("decode", "prompt", "near-full"), help="the speed-up the change claims")
+    p.add_argument("--min-gain", type=float, default=0, help="minimum useful improvement, percent")
+    p.add_argument("--margin", type=float, default=verify_judge.DEFAULT_MARGIN, help="material group loss, percent")
     p.add_argument("--rounding", action="store_true", help="the change moves rounding: add kl_test --ab")
     p.add_argument(
         "--skip",
@@ -2000,6 +2039,10 @@ def main() -> None:
     p.add_argument("--pause", type=float, default=10, help="seconds between runs, for the cards to settle")
     p.add_argument("--mem-floor", type=float, default=22, help="GiB of MemAvailable under which a run is stopped")
     a = p.parse_args()
+    if not 0 <= a.min_gain < 100 or (a.min_gain and not a.claim):
+        p.error("--min-gain needs a claim and a percentage from 0 to below 100")
+    if not 0 < a.margin < 100:
+        p.error("--margin must be between 0 and 100 percent")
     if (a.fixture_root or a.fixture_case) and not a.fixture_manifest:
         p.error("--fixture-manifest is needed for bundle options")
     if a.model is None:

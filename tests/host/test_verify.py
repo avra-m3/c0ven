@@ -415,7 +415,7 @@ def test_scenario_requests_match_checked_runner(tmp_path: Path):
 
         def __init__(self) -> None:
             self.calls: list[tuple[str, str, str, bytes]] = []
-            self.run = SimpleNamespace(n=1, arm="A", config="deployed")
+            self.run = SimpleNamespace(n=1, arm="A", config="deployed", work={})
 
         def snapshot(self) -> tuple[check.Rec, Snapshot]:
             return {}, Snapshot("", {})
