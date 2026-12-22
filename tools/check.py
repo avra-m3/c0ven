@@ -201,6 +201,18 @@ def against_a(a: Run, b: Run) -> list[str]:
     return out
 
 
+def retry_fixed(run: Run, baseline: Run | None, *, retry: bool) -> bool:
+    """Replace a heavily swapped fixed leg once, never a failure. B needs the first retained A."""
+    if run.config != "fixed" or retry or run.failures:
+        return False
+    pages = run.work["fixed"]["deltas"].get("swapped_out_pages")
+    return (
+        pages is not None
+        and pages >= verify_judge.SWAP_RETRY
+        and (run.arm == "A" or (baseline is not None and not against_a(baseline, run)))
+    )
+
+
 def slower(a: Sequence[Run], b: Sequence[Run], scenarios: Sequence[str]) -> list[str]:
     """The scenarios where every B run is slower than every A run."""
     return [s for s in scenarios if apart([r.seconds(s) for r in a], [r.seconds(s) for r in b]) < 0]
@@ -1647,13 +1659,7 @@ class Check:
         if errors:
             run.failures.append(f"{len(errors)} error lines in {log.name}, first: {errors[0][:160]}")
         run.swapped_pages = self._pages_out() - swap0
-        if config == "fixed" and not retry and not run.failures:
-            pages = run.work["fixed"]["deltas"].get("swapped_out_pages")
-            run.discarded = (
-                pages is not None
-                and pages >= verify_judge.SWAP_RETRY
-                and (arm == "A" or (baseline is not None and not against_a(baseline, run)))
-            )
+        run.discarded = retry_fixed(run, baseline, retry=retry)
         run.mem_low_gib = low[0]
         if run.failures:
             emit("failure", active, {"failures": run.failures})

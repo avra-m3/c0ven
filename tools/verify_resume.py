@@ -11,7 +11,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
-from tools import check, verify_budget, verify_judge, verify_metrics
+from tools import check, verify_budget, verify_metrics
 from tools.verify_budget import Case, Profile, groups
 from tools.verify_files import create as _create
 from tools.verify_files import digest as _digest
@@ -440,11 +440,9 @@ def _evidence(
         else:
             _require(cache.is_dir() and not cache.is_symlink(), "missing leg cache")
             _require(_files_digest(_files(cache, experts_from=Path(plan.seed))) == after, "seed changed")
-        pages = run.work.get("fixed", {}).get("deltas", {}).get("swapped_out_pages")
-        retry = not retry and config == "fixed" and pages is not None and pages >= verify_judge.SWAP_RETRY
+        retry = check.retry_fixed(run, runs[0] if arm == "B" else None, retry=retry)
         _require(outcome.get("discarded", False) is retry, "invalid swap retry")
         if retry:
-            _require(arm == "A" or not check.against_a(runs[0], run), "cannot discard a failed leg")
             discarded.append(runs.pop())
     _require(next(rows, None) is None, "unexpected trailing events")
     _require((clock - first) / 1e9 <= end.elapsed, "inconsistent elapsed time")

@@ -530,6 +530,12 @@ def test_fixed_keeps_swapped_leg_that_failed_against_base(tmp_path: Path, monkey
         )
     events = [parse(line) for line in raw(root / "block-1-attempt-1/events.jsonl").splitlines()]
     assert [e["payload"]["discarded"] for e in events if e["kind"] == "end"] == [False, False]
+    comparison = verify_history.comparison(root)
+    with pytest.raises(verify_resume.CandidateFailure, match="fixed:"):
+        verify_resume.progress(root, comparison, publish=False)
+    # A live hard stop leaves only AB. The receipt reader must accept B's boundary before asking for leg three.
+    with pytest.raises(ValueError, match="incomplete block"):
+        verify_resume.complete(root, comparison, 1, 1, verify_resume.Boundary(True, 10, 2))
 
 
 def test_fixed_retries_once_and_keeps_only_the_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
