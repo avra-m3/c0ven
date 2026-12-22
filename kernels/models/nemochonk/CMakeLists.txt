@@ -5,6 +5,4 @@ engine_add_kernel_module(router_bf16 SOURCE kernels/models/nemochonk/router_bf16
 engine_add_kernel_module(index_bf16 SOURCE kernels/models/nemochonk/index_bf16.cl OPTIONS ${nano_include})
 engine_add_kernel_module(attention_bf16 SOURCE kernels/models/nemochonk/attention_bf16.cl OPTIONS ${nano_large})
 engine_add_kernel_module(gdn_bf16 SOURCE kernels/models/nemochonk/gdn_bf16.cl OPTIONS ${nano_large})
-# The WY transform uses the Qwen family's triangular inverse.
-set(ENGINE_MODEL_HEADER_FAMILY qwen-family)
 engine_add_kernel_module(gdp_chunk SOURCE kernels/models/nemochonk/gdp_chunk.cl OPTIONS ${nano_large})

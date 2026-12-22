@@ -1,6 +1,6 @@
-// In-place triangular inverse for the Qwen family's 64-token Gated DeltaNet WY transform on Xe2.
-#ifndef KERNELS_QWEN_FAMILY_GDN_WY_H
-#define KERNELS_QWEN_FAMILY_GDN_WY_H
+// 64-token Gated DeltaNet WY-transform inverse and chunked-recurrence helpers on Xe2.
+#ifndef KERNELS_SHARED_GDN_WY_H
+#define KERNELS_SHARED_GDN_WY_H
 
 #include "builtins.h"
 
@@ -140,5 +140,85 @@ static inline void gdn_wy_invert64(__local float lL[64][65], __local float lTmp[
   }
   barrier(CLK_LOCAL_MEM_FENCE);
 }
+
+// Chunked state-recurrence DPAS + SLM reduction helpers shared by p_gdn_state_recur and p_gdp_state_recur.
+#define GDN_MAT_SLM_STEP16(src, src_w, src_p, k16, SBA, SBB, r0, a0, a1, a2, a3, b0, b1, b2, b3) \
+  do {                                                                                           \
+    ushort abuf[32];                                                                             \
+    sg_load_rows32((__global const ushort *)(src), (src_w), n, (src_p), d0 + (k16), (r0), abuf); \
+    const short8 ma0 = as_short8(vload8(0, abuf));                                               \
+    const short8 ma1 = as_short8(vload8(1, abuf));                                               \
+    (a0) = dpas_f16(ma0, (SBA), (a0));                                                           \
+    (a1) = dpas_f16(ma1, (SBA), (a1));                                                           \
+    (b0) = dpas_f16(ma0, (SBB), (b0));                                                           \
+    (b1) = dpas_f16(ma1, (SBB), (b1));                                                           \
+    if ((r0) + 16 < n) {                                                                         \
+      const short8 ma2 = as_short8(vload8(2, abuf));                                             \
+      const short8 ma3 = as_short8(vload8(3, abuf));                                             \
+      (a2) = dpas_f16(ma2, (SBA), (a2));                                                         \
+      (a3) = dpas_f16(ma3, (SBA), (a3));                                                         \
+      (b2) = dpas_f16(ma2, (SBB), (b2));                                                         \
+      (b3) = dpas_f16(ma3, (SBB), (b3));                                                         \
+    }                                                                                            \
+  } while (0)
+
+#define GDN_SLM_REDUCE_ROW(slot, r_i, c_i)                             \
+  ((lRed[(slot)][0][(r_i)][(c_i)] + lRed[(slot)][1][(r_i)][(c_i)]) +   \
+   (lRed[(slot)][2][(r_i)][(c_i)] + lRed[(slot)][3][(r_i)][(c_i)]))
+
+#define GDN_STORE_REDUCED_TILE16(slot, is_w, dst_base, dst_w, dst_p, r0, c_x)                         \
+  do {                                                                                                \
+    const float8 rsum = (float8)(                                                                     \
+        GDN_SLM_REDUCE_ROW((slot), rb + 0, lane), GDN_SLM_REDUCE_ROW((slot), rb + 1, lane),           \
+        GDN_SLM_REDUCE_ROW((slot), rb + 2, lane), GDN_SLM_REDUCE_ROW((slot), rb + 3, lane),           \
+        GDN_SLM_REDUCE_ROW((slot), rb + 4, lane), GDN_SLM_REDUCE_ROW((slot), rb + 5, lane),           \
+        GDN_SLM_REDUCE_ROW((slot), rb + 6, lane), GDN_SLM_REDUCE_ROW((slot), rb + 7, lane));          \
+    const float8 out_v = (is_w)                                                                       \
+        ? (convert_float8(as_half8(sg_load_16b_8x16((dst_base), (dst_w), n, (dst_p), (c_x), (int)((r0) + rb)))) - rsum) \
+        : (vload8(((r0) + rb) >> 3, g_in) * rsum);                                                    \
+    sg_store_f16_8x16((dst_base), (dst_w), n, (dst_p), (c_x), (int)((r0) + rb), out_v);               \
+  } while (0)
+
+#define GDN_REDUCE_CHUNK_HALF16(src, src_w, src_p, r0, is_w, dst_base, dst_w, dst_p, end_bar)         \
+  do {                                                                                                \
+    if ((r0) < n) {                                                                                   \
+      float8 a0 = (float8)(0.0f), a1 = (float8)(0.0f), a2 = (float8)(0.0f), a3 = (float8)(0.0f);      \
+      float8 b0 = (float8)(0.0f), b1 = (float8)(0.0f), b2 = (float8)(0.0f), b3 = (float8)(0.0f);      \
+      GDN_MAT_SLM_STEP16((src), (src_w), (src_p), 0,  sb01a, sb01b, (r0), a0, a1, a2, a3, b0, b1, b2, b3); \
+      GDN_MAT_SLM_STEP16((src), (src_w), (src_p), 16, sb23a, sb23b, (r0), a0, a1, a2, a3, b0, b1, b2, b3); \
+      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 0,  lane, a0);                                              \
+      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 8,  lane, a1);                                              \
+      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 16, lane, a2);                                              \
+      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 24, lane, a3);                                              \
+      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 0,  lane, b0);                                              \
+      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 8,  lane, b1);                                              \
+      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 16, lane, b2);                                              \
+      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 24, lane, b3);                                              \
+    }                                                                                                 \
+    barrier(CLK_LOCAL_MEM_FENCE);                                                                     \
+    if ((r0) + rb < n) {                                                                              \
+      GDN_STORE_REDUCED_TILE16(0, (is_w), (dst_base), (dst_w), (dst_p), (r0), c_xa);                  \
+      GDN_STORE_REDUCED_TILE16(1, (is_w), (dst_base), (dst_w), (dst_p), (r0), c_xb);                  \
+    }                                                                                                 \
+    if (end_bar) barrier(CLK_LOCAL_MEM_FENCE);                                                        \
+  } while (0)
+
+// Intra-chunk causal decay mask for M_qk = Q K^T tiles.
+#define GDN_M_DEC(m) \
+  ((r_sg + (m) < len && j <= r_sg + (m)) ? ((j == r_sg + (m)) ? (p = 1.0f) : (p *= ((m) > 0 ? exp_g[r_sg + (m)] : 1.0f))) : 0.0f)
+
+#define GDN_SCALE_MQ(cp, acc)                                                             \
+  do {                                                                                    \
+    if ((cp) <= c_lim) {                                                                  \
+      const uint j = (cp) * 16 + lane;                                                    \
+      float p = 1.0f;                                                                     \
+      if (j < r_sg) {                                                                     \
+        for (uint k = j + 1; k <= r_sg; k++) p *= exp_g[k];                               \
+      }                                                                                   \
+      const float d0 = GDN_M_DEC(0), d1 = GDN_M_DEC(1), d2 = GDN_M_DEC(2), d3 = GDN_M_DEC(3), \
+                  d4 = GDN_M_DEC(4), d5 = GDN_M_DEC(5), d6 = GDN_M_DEC(6), d7 = GDN_M_DEC(7); \
+      (acc) *= (float8)(d0, d1, d2, d3, d4, d5, d6, d7);                                  \
+    }                                                                                     \
+  } while (0)
 
 #endif

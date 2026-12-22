@@ -14,7 +14,7 @@
 
 #ifndef ENGINE_HPG
 
-#include "qwen-family/gdn_wy.h"
+#include "gdn_wy.h"
 
 static inline float fast_silu(float x) { return x * native_recip(1.0f + exp(-x)); }
 
@@ -265,67 +265,6 @@ REQD_SG __kernel void p_gdn_wy_prep(__global const half *u16, uint nch, __global
   }
 }
 
-#define MAT_SLM_STEP16(src, src_p, k16, SBA, SBB, r0, a0, a1, a2, a3, b0, b1, b2, b3) \
-  do {                                                                                 \
-    ushort abuf[32];                                                                   \
-    sg_load_rows32((__global const ushort *)(src), w_d, n, (src_p), d0 + (k16), (r0), abuf); \
-    const short8 ma0 = as_short8(vload8(0, abuf));                                     \
-    const short8 ma1 = as_short8(vload8(1, abuf));                                     \
-    (a0) = dpas_f16(ma0, (SBA), (a0));                                                 \
-    (a1) = dpas_f16(ma1, (SBA), (a1));                                                 \
-    (b0) = dpas_f16(ma0, (SBB), (b0));                                                 \
-    (b1) = dpas_f16(ma1, (SBB), (b1));                                                 \
-    if ((r0) + 16 < n) {                                                               \
-      const short8 ma2 = as_short8(vload8(2, abuf));                                   \
-      const short8 ma3 = as_short8(vload8(3, abuf));                                   \
-      (a2) = dpas_f16(ma2, (SBA), (a2));                                               \
-      (a3) = dpas_f16(ma3, (SBA), (a3));                                               \
-      (b2) = dpas_f16(ma2, (SBB), (b2));                                               \
-      (b3) = dpas_f16(ma3, (SBB), (b3));                                               \
-    }                                                                                  \
-  } while (0)
-
-#define SLM_REDUCE_ROW(slot, r_i, c_i) \
-  ((lRed[(slot)][0][(r_i)][(c_i)] + lRed[(slot)][1][(r_i)][(c_i)]) + \
-   (lRed[(slot)][2][(r_i)][(c_i)] + lRed[(slot)][3][(r_i)][(c_i)]))
-
-#define STORE_REDUCED_TILE16(slot, is_w, dst_base, dst_p, r0, c_x) \
-  do {                                                             \
-    const float8 rsum = (float8)(                                  \
-        SLM_REDUCE_ROW((slot), rb + 0, lane), SLM_REDUCE_ROW((slot), rb + 1, lane), \
-        SLM_REDUCE_ROW((slot), rb + 2, lane), SLM_REDUCE_ROW((slot), rb + 3, lane), \
-        SLM_REDUCE_ROW((slot), rb + 4, lane), SLM_REDUCE_ROW((slot), rb + 5, lane), \
-        SLM_REDUCE_ROW((slot), rb + 6, lane), SLM_REDUCE_ROW((slot), rb + 7, lane)); \
-    const float8 out_v = (is_w)                                    \
-        ? (convert_float8(as_half8(sg_load_16b_8x16((dst_base), w_d, n, (dst_p), (c_x), (int)((r0) + rb)))) - rsum) \
-        : (vload8(((r0) + rb) >> 3, g_in) * rsum);                 \
-    sg_store_f16_8x16((dst_base), w_d, n, (dst_p), (c_x), (int)((r0) + rb), out_v); \
-  } while (0)
-
-#define REDUCE_CHUNK_HALF16(src, src_p, r0, is_w, dst_base, dst_p, end_bar) \
-  do {                                                                      \
-    if ((r0) < n) {                                                         \
-      float8 a0 = (float8)(0.0f), a1 = (float8)(0.0f), a2 = (float8)(0.0f), a3 = (float8)(0.0f); \
-      float8 b0 = (float8)(0.0f), b1 = (float8)(0.0f), b2 = (float8)(0.0f), b3 = (float8)(0.0f); \
-      MAT_SLM_STEP16((src), (src_p), 0,  sb01a, sb01b, (r0), a0, a1, a2, a3, b0, b1, b2, b3); \
-      MAT_SLM_STEP16((src), (src_p), 16, sb23a, sb23b, (r0), a0, a1, a2, a3, b0, b1, b2, b3); \
-      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 0,  lane, a0);                    \
-      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 8,  lane, a1);                    \
-      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 16, lane, a2);                    \
-      GDN_STORE_F8_SLM_COL(lRed[0][sg_d], 24, lane, a3);                    \
-      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 0,  lane, b0);                    \
-      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 8,  lane, b1);                    \
-      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 16, lane, b2);                    \
-      GDN_STORE_F8_SLM_COL(lRed[1][sg_d], 24, lane, b3);                    \
-    }                                                                       \
-    barrier(CLK_LOCAL_MEM_FENCE);                                           \
-    if ((r0) + rb < n) {                                                    \
-      STORE_REDUCED_TILE16(0, (is_w), (dst_base), (dst_p), (r0), c_xa);     \
-      STORE_REDUCED_TILE16(1, (is_w), (dst_base), (dst_p), (r0), c_xb);     \
-    }                                                                       \
-    if (end_bar) barrier(CLK_LOCAL_MEM_FENCE);                              \
-  } while (0)
-
 // Grid: (nvh, Q_GDN_D / 32, runs), local: 64 (4 sub-groups x 16 lanes).
 // 96 work-groups on 20 Xe-cores (4.8 WGs/core, 16 KiB SLM = 8 WGs/core max) fit in 1 wave with 1.04x load balance.
 REQD_SG __kernel void p_gdn_state_recur(__global const half *u16, uint nch, __global half *wu16, ulong wu_stride,
@@ -366,10 +305,10 @@ REQD_SG __kernel void p_gdn_state_recur(__global const half *u16, uint nch, __gl
     const int8 sb01a = xmx_pack_f16_b(s0a, s1a), sb23a = xmx_pack_f16_b(s2a, s3a);
     const int8 sb01b = xmx_pack_f16_b(s0b, s1b), sb23b = xmx_pack_f16_b(s2b, s3b);
 
-    REDUCE_CHUNK_HALF16(w_base, w_d, 0,  1, u_base, w_d, 1);
-    REDUCE_CHUNK_HALF16(w_base, w_d, 32, 1, u_base, w_d, 1);
-    REDUCE_CHUNK_HALF16(q_base, pitch_u, 0,  0, r_base, pitch_raw, 1);
-    REDUCE_CHUNK_HALF16(q_base, pitch_u, 32, 0, r_base, pitch_raw, 0);
+    GDN_REDUCE_CHUNK_HALF16(w_base, w_d, w_d, 0,  1, u_base, w_d, w_d, 1);
+    GDN_REDUCE_CHUNK_HALF16(w_base, w_d, w_d, 32, 1, u_base, w_d, w_d, 1);
+    GDN_REDUCE_CHUNK_HALF16(q_base, w_d, pitch_u, 0,  0, r_base, w_d, pitch_raw, 1);
+    GDN_REDUCE_CHUNK_HALF16(q_base, w_d, pitch_u, 32, 0, r_base, w_d, pitch_raw, 0);
 
     // Publish Delta and finish reading lRed before the next chunk reuses it.
     barrier(CLK_GLOBAL_MEM_FENCE | CLK_LOCAL_MEM_FENCE);
@@ -470,27 +409,10 @@ REQD_SG __kernel void p_gdn_intra_out(__global const half *u16, uint nch, __glob
     }
 
     // 2. Scale M_qk by intra-chunk decays and zero the upper triangle.
-    #define M_DEC(m) \
-      ((r_sg + (m) < len && j <= r_sg + (m)) ? ((j == r_sg + (m)) ? (p = 1.0f) : (p *= ((m) > 0 ? exp_g[r_sg + (m)] : 1.0f))) : 0.0f)
-    #define SCALE_MQ(cp, acc)                                                             \
-      do {                                                                                \
-        if ((cp) <= c_lim) {                                                              \
-          const uint j = (cp) * 16 + lane;                                                \
-          float p = 1.0f;                                                                 \
-          if (j < r_sg) {                                                                 \
-            for (uint k = j + 1; k <= r_sg; k++) p *= exp_g[k];                           \
-          }                                                                               \
-          const float d0 = M_DEC(0), d1 = M_DEC(1), d2 = M_DEC(2), d3 = M_DEC(3),         \
-                      d4 = M_DEC(4), d5 = M_DEC(5), d6 = M_DEC(6), d7 = M_DEC(7);         \
-          (acc) *= (float8)(d0, d1, d2, d3, d4, d5, d6, d7);                              \
-        }                                                                                 \
-      } while (0)
-    SCALE_MQ(0, mq0);
-    SCALE_MQ(1, mq1);
-    SCALE_MQ(2, mq2);
-    SCALE_MQ(3, mq3);
-    #undef SCALE_MQ
-    #undef M_DEC
+    GDN_SCALE_MQ(0, mq0);
+    GDN_SCALE_MQ(1, mq1);
+    GDN_SCALE_MQ(2, mq2);
+    GDN_SCALE_MQ(3, mq3);
 
     // 3. Accumulate all 128 output columns using direct fp16 DPAS without subgroup shuffles.
     float8 o0 = convert_float8(as_half8(sg_load_16b_8x16(r_base, w_d, len, pitch_raw, 0,   (int)r_sg)));
