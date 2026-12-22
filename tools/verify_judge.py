@@ -285,7 +285,6 @@ def _matching_work(runs: Sequence[Run], result: Decision) -> bool:
             finish=row.get("finish"),
         )
         numbers = [pattern[k] for k in WORK_FIELDS if k not in ("sha", "finish")]
-        numbers.append(counts.get("swapped_out_pages"))
         if (
             any(type(v) is not int or v < 0 for v in numbers)
             or not pattern["plan_hash"]
@@ -305,6 +304,8 @@ def _matching_work(runs: Sequence[Run], result: Decision) -> bool:
     if result.differences:
         result.regression = "not compared"
         result.notes.append("Work changed")
+        if result.reason in UNCHANGED:
+            return False
         # Compare exact fractions, including a candidate that stopped drafting altogether.
         kept = base["layer_accepted"] + base["lookup_accepted"]
         for p in patterns:
@@ -318,7 +319,12 @@ def _matching_work(runs: Sequence[Run], result: Decision) -> bool:
                 result.notes.append("Lower draft acceptance")
                 break
         return False
-    if any(r.work["fixed"]["deltas"]["swapped_out_pages"] >= SWAP_RETRY for r in runs):
+    pages = [r.work["fixed"]["deltas"].get("swapped_out_pages") for r in runs]
+    if any(type(n) is not int or n < 0 for n in pages):
+        result.regression = "inconclusive"
+        result.notes.append("Host swap readings unavailable")
+        return False
+    if any(n >= SWAP_RETRY for n in pages):
         result.regression = "inconclusive"
         result.notes.append("Host still swapping")
         return False

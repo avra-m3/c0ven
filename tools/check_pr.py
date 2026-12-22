@@ -271,6 +271,7 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
                 "Fewer drafts kept per window",
                 "Lower draft acceptance",
                 "Host still swapping",
+                "Host swap readings unavailable",
                 "Missing work evidence",
             ):
                 flags.append(f"fixed: {note}.")

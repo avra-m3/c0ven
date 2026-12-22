@@ -60,6 +60,8 @@ def test_matching_work_uses_only_total_time_at_one_percent():
     assert judge(runs, UNKNOWN).code == 0
     runs[2].work["fixed"]["deltas"]["swapped_out_pages"] = verify_judge.SWAP_RETRY
     assert judge(runs, UNKNOWN).code == NEEDS_DECISION
+    del runs[2].work["fixed"]["deltas"]["swapped_out_pages"]
+    assert "Host swap readings unavailable" in judge(runs, UNKNOWN).notes
 
 
 def test_work_changes_prevent_timing_but_not_an_acceptance_failure():
@@ -74,6 +76,11 @@ def test_work_changes_prevent_timing_but_not_an_acceptance_failure():
     assert "Lower draft acceptance" in judge(runs, UNKNOWN).notes
     runs[1].work["fixed"]["deltas"]["layer_accepted"] -= 1
     assert judge(runs, UNKNOWN).code == 1
+    for reason in (SAME, IDENTICAL):
+        observed = judge(runs, reason)
+        assert observed.code == 0
+        assert observed.regression == "not compared"
+        assert "layer_accepted" in observed.differences
     runs[-1].work["fixed"]["deltas"]["round_misses"] += 1
     varied = judge(runs, UNKNOWN)
     assert varied.code == 0

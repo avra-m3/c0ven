@@ -746,14 +746,16 @@ verdict or repeat. Unknown inputs count as changed. A missing drafter observatio
 The `fixed` group uses a 1% margin on total request time. Each leg starts a new server. Window prices
 are seven units plus the row count. Expert swaps run at prompt end and every four plans when eligible,
 never in idle time. The scheduler keeps its initial costs and ignores saved prices and measured times.
-This check misses self-tuning, parallel requests, long prompts, one-card operation and memory pressure.
+The engine can still evict idle slots from the resident KV cache by age. This check misses self-tuning,
+parallel requests, long prompts, one-card operation and memory pressure.
 For a base without the option, use `--skip fixed=unsupported`. The report marks the check partial.
 
 Compare the output hash, length and finish, the change in work counters, the expert cache size and
 a running hash of plan numbers, kinds, rows and misses since load. If main varies, report observations
 only. If the candidate differs, list the changed fields and withhold the time verdict. A lower share
-of drafts kept or fewer drafts kept per verification window fails against a stable main. Missing evidence
-leaves the result inconclusive. A leg with at least 4096 host pages swapped out during the request gets
+of drafts kept or fewer drafts kept per verification window fails against a stable main only when serving
+inputs differ or are unknown. Missing evidence, including host swap readings, leaves the timing inconclusive.
+A leg with at least 4096 host pages swapped out during the request gets
 one fresh try. Both attempts count towards the limits. A second such reading rules out a timing verdict.
 
 For the other groups set `--margin PERCENT` before the run (default 5, one part in twenty of throughput or waiting time).
