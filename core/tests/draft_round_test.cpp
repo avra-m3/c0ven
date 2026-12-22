@@ -31,6 +31,7 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
   bool terminal_forks() const override { return graph == Graph::dflash; }
   void promote_terminal() override { promoted = true; }
   bool fixed_drafts = false, lookup_prompt = false;
+  bool timed = false, slow_windows = false;
   Drafter *drafter() override { return provider.get(); }
   std::vector<std::vector<int32_t>> guesses;
   std::vector<Logits> target;
@@ -43,6 +44,10 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
   std::vector<Logits> step(const StepIn *rows, uint32_t n, bool window, StepInput) override {
     inputs.clear();
     for (uint32_t i = 0; i < n; i++) inputs.emplace_back(rows[i].slot, rows[i].pos, rows[i].token);
+    if (timed) {
+      if (window == slow_windows) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      return std::vector<Logits>(n, {{12, 1}});
+    }
     if (window) {
       EXPECT(n == target.size(), "window has %u rows, expected %zu", n, target.size());
       return target;
@@ -127,8 +132,9 @@ struct Writer {
   engine_settings settings{};
 };
 
-engine_ctx *open(uint32_t slots) {
+engine_ctx *open(uint32_t slots, uint32_t flags = 0) {
   engine_config c{};
+  c.flags = flags;
   c.model_path = "fake";
   c.slots = slots;
   c.draft_max = 3;
@@ -267,6 +273,30 @@ void lookup_wins() {
   engine_close(e);
 }
 
+void fixed_work(bool slow_windows) {
+  engine_ctx *e = open(1, ENGINE_CONFIG_SWAPS | ENGINE_CONFIG_FIXED_WORK);
+  model->timed = model->fixed_drafts = true;
+  model->slow_windows = slow_windows;
+  // The sampled 12 completes a repeat with seven known successors. With only single rows timed,
+  // adaptive prices favour three drafts instead. The target rejects the first guess each time.
+  const int32_t prompt[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3,
+                            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+  engine_settings settings{};
+  settings.max_tokens = 16;
+  EXPECT(engine_admit(e, 0, &settings, prompt, std::size(prompt)) == ENGINE_OK, "fixed prompt");
+  for (size_t i = 0; i < std::size(prompt); i++) run_plan(e, {0}, i == 0 ? model->pages_per_slot() : 0);
+  for (uint32_t i = 0; i < 9; i++) {
+    run_plan(e, {0});
+    const auto st = stats(e);
+    EXPECT(model->inputs.size() == (i ? 4 : 8), "fixed window %u had %zu rows", i, model->inputs.size());
+    EXPECT(st.swap_rounds == 1 + (i + 1) / 4, "wrong swap schedule at window %u", i);
+  }
+  // Leave the queue empty past the engine's 100 ms idle threshold.
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  EXPECT(stats(e).idle_rounds == 0, "fixed work ran idle swaps");
+  engine_close(e);
+}
+
 }  // namespace
 
 int main() {
@@ -287,6 +317,8 @@ int main() {
 #endif
     unequal_budgets();
     lookup_wins();
+    fixed_work(false);
+    fixed_work(true);
   }
   std::puts("draft_round_test: ok");
 }

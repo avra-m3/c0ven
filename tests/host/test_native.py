@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 import protocol
-from engine import fit, host
+from engine import fit, host, process
 from engine.api import abi, native
 from engine.api.interface import EngineError, ErrorCode, EventKind, Image, OpenConfig, SlotSettings
 from engine.api.native import NativeEngine
@@ -670,6 +670,22 @@ def test_open_asks_for_swaps_and_drafting_but_with_adr_0016s_switches():
     fake = FakeCore()
     NativeEngine(core=fake).open(replace(open_config(), shard_paths=("m.gguf",), deterministic=True))
     assert fake.opened == (0, None)
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_fixed_work_option_reaches_the_core(monkeypatch: pytest.MonkeyPatch, fixed: bool):
+    fake = FakeCore()
+
+    def open_native(_engine: object, config: OpenConfig, **_kwargs: object) -> int:
+        assert config.fixed_work is fixed, "engine option did not reach OpenConfig"
+        NativeEngine(core=fake).open(replace(config, shard_paths=("m.gguf",)))
+        assert bool(fake.opened[0] & abi.ConfigFlag.FIXED_WORK) is fixed, "wrong native fixed-work flag"
+        return 0
+
+    # Plan without a model file or card discovery, then pass the process's config to the native adapter.
+    monkeypatch.setattr(process, "serve", open_native)
+    args = ["--backend", "mock", "--arch", "qwen4exp"]
+    assert process.main([*args, "--fixed-work"] if fixed else args) == 0
 
 
 def test_open_asks_for_the_arena_in_reserved_huge_pages():
