@@ -339,7 +339,8 @@ must match in bytes.
 ### Suites, scenarios and the time budget
 
 `--suite` selects the planned scenarios. `screen` runs the short quick scenario for developer feedback and cannot
-certify a change. `standard` runs the three quick scenarios. `extended` adds the same-tokens, long, long-two and
+certify a change. `standard` runs the three deployed quick scenarios and a separate fixed-work comparison.
+`extended` adds the same-tokens, long, long-two and
 one-card boundaries. `investigation` takes an explicit `--cases` list and requires `--target`.
 
 `affected` starts with `standard` and adds paired `long` and `long-two`. Unknown inputs need both.
@@ -359,6 +360,7 @@ when the change does not need paired timings for them.
 | `short` | deployed | one warm-up, then gpqa-1 alone with 2048 tokens out |
 | `four` | deployed | one warm-up, then four simultaneous agent turns |
 | `mixed` | deployed | one warm-up, then gpqa-2 to gpqa-4 and agent-turn2 after their first tokens |
+| `fixed` | `--engine-arg=--fixed-work` | the same warm-up and request as `short`, on a fresh server |
 | `same-tokens` | same-tokens | gpqa-1 and edit-py alone, staggered, then concurrent; checkpoints off |
 | `long` | one-slot | one 255017-token prompt, 256 tokens out |
 | `long-two` | deployed | two near-full prompts at once, 512 tokens out each |
@@ -703,6 +705,7 @@ served drafter are independent. DFlash needs
 | --- | --- | --- |
 | 2. GPU tests | `ctest -L gpu` without `api_test`, `vision_test` and `encoder_test` | any fails |
 | 3. Quick round | short, four and mixed in one deployed ABBA group; [repeat once if needed](#reading-a-comparison) | a run fails or the group shows a regression |
+| 3. Fixed work | `quick-fixed`, a fresh ABBA group, and `quick-fixed-2` if needed | a run fails, draft acceptance drops or matching work shows a regression |
 | 4. Claim | `--claim decode` uses quick's group decode speed. `prompt` and `near-full` use group time to first token for long and long-two respectively. `--rounding` adds `kl_test --ab` between both arms' dumps | a regression or a failed test |
 | 5. Edges | `api_test`, `vision_test`, `encoder_test`; then same-tokens, long, long-two, one-card on B. Pair affected long groups as for `affected`. Reuse step 4's groups | any fails; long's first token is over 1% later than main's |
 
@@ -734,18 +737,31 @@ The direct check and the piece workers use the same rule. The runner compares th
 including the dependency lock. Tests, licence, CI, reference files and docs outside `docs/model/` do
 not change serving. Build settings include compiler records, tool versions and the ggml path.
 Byte-identical engine libraries and kernels can settle the native comparison even when build settings
-differ. Embedded checkout paths can make binaries differ even with matching sources. The
+differ. The core finds the kernels and the default routing profile relative to the loaded library. The
 [case selection](#suites-scenarios-and-the-time-budget) still accounts for changed files and build settings.
 The servers get the same engine flags. The loaded
 drafter must match the selected one on both sides. Matching serving inputs get observations without a speed
 verdict or repeat. Unknown inputs count as changed. A missing drafter observation cannot prove a gain.
 
-Set `--margin PERCENT` before the run (default 5, one part in twenty of throughput or waiting time).
+The `fixed` group uses a 1% margin on total request time. Each leg starts a new server. Window prices
+are seven units plus the row count. Expert swaps run at prompt end and every four plans when eligible,
+never in idle time. The scheduler keeps its initial costs and ignores saved prices and measured times.
+This check misses self-tuning, parallel requests, long prompts, one-card operation and memory pressure.
+For a base without the option, use `--skip fixed=unsupported`. The report marks the check partial.
+
+Compare the output hash, length and finish, the change in work counters, the expert cache size and
+a running hash of plan numbers, kinds, rows and misses since load. If main varies, report observations
+only. If the candidate differs, list the changed fields and withhold the time verdict. A lower share
+of drafts kept or fewer drafts kept per verification window fails against a stable main. Missing evidence
+leaves the result inconclusive. A leg with at least 4096 host pages swapped out during the request gets
+one fresh try. Both attempts count towards the limits. A second such reading rules out a timing verdict.
+
+For the other groups set `--margin PERCENT` before the run (default 5, one part in twenty of throughput or waiting time).
 The plan fixes the margin. A clean result means the group showed no loss of that size and no scenario
 crossed its guard in the final comparison. Noise can hide a slowdown of 5% or even 10%. A median can
 hide a much larger loss on a single request. Two noisy rounds can report a regression on identical code.
 
-Each group has two measures: decode speed and time to first token. Match requests by scenario, ID, mode
+These groups have two measures: decode speed and time to first token. Match requests by scenario, ID, mode
 and input length. For each request average the two paired log ratios in ABBA order, A/B for speed and B/A
 for time. Take the median across requests, then the mean across rounds. Positive means worse. Requests
 share a server and do not count as independent samples.

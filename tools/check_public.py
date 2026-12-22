@@ -134,7 +134,7 @@ TESTS = frozenset(
         "qwen4_api_test",
     ]
 )
-_SCENARIOS = ("long", "long-two", "short", "four", "mixed", "same-tokens", "one-card")
+_SCENARIOS = ("long", "long-two", "short", "four", "mixed", "fixed", "same-tokens", "one-card")
 _FAMILIES = {"Qwen3.8-Flash-Next": "Flash-Next", "Qwen4-35B-A3B": "Qwen4-35B-A3B"}
 _QUANTS = frozenset(MODELS) | {"Q4_K_M", "Q5_K_M", "Q6_K", "Q4_0", "Q4_K_S", "Q5_K_S"}
 type SavedFailure = Literal["slowdown", "no gain", "test", "other"]

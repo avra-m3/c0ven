@@ -82,6 +82,25 @@ def test_work_changes_prevent_timing_but_not_an_acceptance_failure():
     assert judge(runs, UNKNOWN).code == NEEDS_DECISION
 
 
+def test_fixed_report_lists_only_known_work_fields(tmp_path: Path):
+    runner = check.Check.__new__(check.Check)
+    runner.args = Namespace(model=Path("model.gguf"), claim=None, min_gain=0, margin=DEFAULT_MARGIN)
+    runner.out, runner.skip = tmp_path, {}
+    runner.key, runner.candidate = {"a": "1" * 40}, "2" * 40
+    runner.verdict = "pass"
+    runner.runs = fixed_rounds()[:4]
+    runner.runs[1].work["fixed"]["deltas"]["round_misses"] += 1
+    runner.decisions = [judge(runner.runs, UNKNOWN)]
+    runner.decisions[0].differences.append("private detail")
+    verify_report.write_check(runner)
+    text = (tmp_path / "pr.md").read_text()
+    assert "Work changed (round_misses). No time comparison." in text
+    assert "private detail" not in text
+    assert "+1.00%" not in text
+    assert "1% margin on total time" in text
+    assert "self-tuning" in text
+
+
 def test_saved_controls():
     assert {d.name for d in ROOT.iterdir() if d.is_dir()} == {"pair", "rounds", "lost", "suites"}
     for name in ("pair", "lost", "suites"):
