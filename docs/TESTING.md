@@ -746,8 +746,9 @@ verdict or repeat. Unknown inputs count as changed. A missing drafter observatio
 The `fixed` group uses a 1% margin on total request time. Each leg starts a new server. Window prices
 are seven units plus the row count. Expert swaps run at prompt end and every four plans when eligible,
 never in idle time. The scheduler keeps its initial costs and ignores saved prices and measured times.
-The engine can still evict idle slots from the resident KV cache by age. This check misses self-tuning,
-parallel requests, long prompts, one-card operation and memory pressure.
+The engine can still evict idle slots from the resident KV cache by age.
+The swap ring can return spare memory after it has held more than it needs for 300 seconds.
+This check misses self-tuning, parallel requests, long prompts, one-card operation and memory pressure.
 For a base without the option, use `--skip fixed=unsupported`. The report marks the check partial.
 
 Compare the output hash, length and finish, the change in work counters, the expert cache size and
