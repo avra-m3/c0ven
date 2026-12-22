@@ -51,4 +51,12 @@ static inline float gdn_step(float s[GDN_PER], uint p, __local const float *k, _
   return gdn_sum4(out);
 }
 
+static inline float gdn_conv4(float4 k, float4 x) {
+  float acc = k.x * x.x;
+  acc += k.y * x.y;
+  acc += k.z * x.z;
+  acc += k.w * x.w;
+  return acc;
+}
+
 #endif
