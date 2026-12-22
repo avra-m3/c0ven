@@ -50,6 +50,7 @@ class Replay(check.Check):
         block: int | None = None,
         leg: int = 1,
         retry: bool = False,
+        baseline: check.Run | None = None,
     ) -> check.Run:
         run = check.Run(len(self.runs) + 1, arm, config, tuple(scenarios))
         run.drafter = run.configured = "off"

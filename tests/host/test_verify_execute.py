@@ -515,6 +515,23 @@ def test_quick_block_speed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dela
         assert not receipt["candidate_failures"]
 
 
+def test_fixed_keeps_swapped_leg_that_failed_against_base(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    plan, root, offline_id = _plan(
+        tmp_path, monkeypatch, "--suite", "investigation", "--cases", "fixed", "--target", "900"
+    )
+    with pytest.raises(verify_resume.CandidateFailure, match="fixed:"):
+        _execute(
+            root,
+            offline_id,
+            plan,
+            history=None,
+            swap_deltas=(0, 6000),
+            response_delay=lambda leg, request: 0.3 if leg == request == 2 else 0.1,
+        )
+    events = [parse(line) for line in raw(root / "block-1-attempt-1/events.jsonl").splitlines()]
+    assert [e["payload"]["discarded"] for e in events if e["kind"] == "end"] == [False, False]
+
+
 def test_fixed_retries_once_and_keeps_only_the_replacement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     plan, root, offline_id = _plan(
         tmp_path, monkeypatch, "--suite", "investigation", "--cases", "fixed", "--target", "900"

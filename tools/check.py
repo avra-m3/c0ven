@@ -1468,8 +1468,9 @@ class Check:
         block: int | None = None,
         leg: int = 1,
         retry: bool = False,
+        baseline: Run | None = None,
     ) -> Run:
-        """Run a fresh server. Round supplies both ABBA indices and sets retry on a replacement leg."""
+        """Run a fresh server. Round supplies both ABBA indices, the first A for B and retry on a replacement."""
         require_free_port(self.args.port)
         run = Run(len(self.runs) + 1, arm, config, tuple(scenarios), start=utc())
         self.runs.append(run)
@@ -1648,7 +1649,11 @@ class Check:
         run.swapped_pages = self._pages_out() - swap0
         if config == "fixed" and not retry and not run.failures:
             pages = run.work["fixed"]["deltas"].get("swapped_out_pages")
-            run.discarded = pages is not None and pages >= verify_judge.SWAP_RETRY
+            run.discarded = (
+                pages is not None
+                and pages >= verify_judge.SWAP_RETRY
+                and (arm == "A" or (baseline is not None and not against_a(baseline, run)))
+            )
         run.mem_low_gib = low[0]
         if run.failures:
             emit("failure", active, {"failures": run.failures})
@@ -1711,8 +1716,10 @@ class Check:
         retry = False
         while len(out) < 4:
             leg, arm = len(out) + 1, "ABBA"[len(out)]
-            if retry:
-                run = self.served(arm, config, scenarios, block=block, leg=leg, retry=True)
+            if config == "fixed":
+                run = self.served(
+                    arm, config, scenarios, block=block, leg=leg, retry=retry, baseline=out[0] if arm == "B" else None
+                )
             else:
                 run = self.served(arm, config, scenarios, block=block, leg=leg)
             if after_leg:
@@ -1823,7 +1830,8 @@ class Check:
     def step4(self, quick: list[Run]) -> Iterator[Step]:
         claim = self.args.claim
         if claim == "decode":
-            yield Step("4. Claim", f"decode, {len(quick) // 4} quick rounds", self.decisions[0].benefit)
+            deployed = next(d for d in self.decisions if d.cases == QUICK)
+            yield Step("4. Claim", f"decode, {len(quick) // 4} quick rounds", deployed.benefit)
         elif claim in ("prompt", "near-full"):
             yield Step("4. Claim", claim, self._boundary(claim).benefit)
         if self.args.rounding:
@@ -1946,7 +1954,10 @@ class Check:
             else:
                 fixed = self._piece("quick-fixed", lambda: self.round("fixed", ("fixed",)))
                 verdict = self._decide("quick-fixed", fixed, None)
-                self.steps.append(Step("3. Fixed work", f"{verdict.rounds} ABBA round(s), gpqa-1", verdict.regression))
+                status = verdict.regression if verdict.code else "pass"
+                if verdict.differences:
+                    status = "Baseline work varied" if "Baseline work varied" in verdict.notes else "Work changed"
+                self.steps.append(Step("3. Fixed work", f"{verdict.rounds} ABBA round(s), gpqa-1", status))
             ran: set[str] = set()
             if self.args.claim or self.args.rounding:
                 self.steps.extend(self.step4(quick))

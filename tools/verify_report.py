@@ -134,7 +134,8 @@ def _request_rows(events: Path, attempt: Rec, plan_id: str | None, runs: list[ch
             runs[-1].drafter = payload.get("actual_drafter")
             if payload.get("discarded"):
                 runs[-1].discarded = True
-                del rows[-len(runs[-1].requests) :]
+                if count := len(runs[-1].requests):
+                    del rows[-count:]
         if row["kind"] != "request":
             continue
         runs[-1].requests.append(payload)
