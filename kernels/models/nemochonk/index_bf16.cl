@@ -2,7 +2,7 @@
 #include "step.h"
 #include "plan.h"
 #include "nano_hc.h"
-#include "nano_attention_cells.h"
+#include "attention_cells.h"
 #define INDEX_BF16
 #include "nano_indexer.h"
 
@@ -119,7 +119,7 @@ REQD_SG __kernel void index_join(__global const uint *a, __global const uint *b,
   uint r = get_group_id(0), n = (step ? step->rows[r].pos : pos + r) + 1;
   cells += (ulong)r * budget;
   if (n <= budget) {
-    causal_cells(n, cells, count + r);
+    causal_cells(n, get_local_id(0), get_local_size(0), cells, count + r);
     return;
   }
   uint owned = index_owned(n, card);
@@ -140,7 +140,7 @@ REQD_SG __kernel void index_select(__global const float *scores, uint length, ui
   uint r = get_group_id(0), n = pos + r + 1;
   cells += (ulong)r * budget;
   if (n <= budget) {
-    causal_cells(n, cells, count + r);
+    causal_cells(n, get_local_id(0), get_local_size(0), cells, count + r);
     return;
   }
   index_merge(scores + (ulong)r * length, n, budget, 0, cells, best + (ulong)r * budget, hist, scan);

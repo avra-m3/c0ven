@@ -7,9 +7,10 @@
 #define GDN_V 64
 #define GDN_U 3
 #define GDN_CHUNK 64
+#define GDN_PARTS 4
 
 #include "builtins.h"
-#include "nano_gdn.h"
+#include "gdn.h"
 #include "nano_hc.h"
 #include "step.h"
 

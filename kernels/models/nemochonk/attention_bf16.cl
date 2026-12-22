@@ -7,7 +7,7 @@ __kernel void nano_xe2_only(void) {}
 #include "math.h"
 #include "step.h"
 #include "plan.h"
-#include "nano_attention_cells.h"
+#include "attention_cells.h"
 #define ATT_BF16
 #define ATT_HEADS 16
 #define ATT_SLOTS 16
@@ -30,7 +30,8 @@ __kernel void nano_xe2_only(void) {}
 
 __kernel void attn_causal(uint pos, __global uint *cells, __global uint *count, __global const StepPlan *step) {
   uint r = get_group_id(0);
-  causal_cells((step ? step->rows[r].pos : pos + r) + 1, cells + (ulong)r * ATT_CELLS, count + r);
+  causal_cells((step ? step->rows[r].pos : pos + r) + 1, get_local_id(0), get_local_size(0),
+               cells + (ulong)r * ATT_CELLS, count + r);
 }
 
 __kernel void attn_store(__global const ushort *k, __global const ushort *v,
