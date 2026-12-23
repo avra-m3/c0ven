@@ -922,7 +922,17 @@ into typed `Pick` events carrying the caller's request identity. The flag is off
 when off, the core checks one cached boolean per sample and formats nothing. At each token-sampling point in the
 core's sampling routine (`produce()`), the core writes the candidate token scores (logits) before the sampled token
 advances. It does not log scores for forced input rows or for guessed tokens emitted outside `produce()`, and the
-Engine interface cannot force a token other than the model's sample.
+Engine interface cannot force a token other than the model's sample. For a lone writer the same flag logs
+`DEPTH` followed by the slot, the number of tokens already generated and the draft length requested before
+the probability cutoff. For a lone DFlash decode block, `VERIFY` gives the slot, tokens already
+generated, drafts verified, drafts accepted and the sampled probabilities of all proposed drafts
+before any prefix cut (for diagnostics and acceptance-rate auditing; it does not log raw logit gaps,
+entropies, token IDs or match estimates). `OUTCOME` gives the same slot and generation count, the
+number of tokens emitted in this round and the first omitted draft's outcome (1 for a match, 0 for
+a mismatch, -1 if unknown). An emitted bonus can reveal that outcome even when it ends the request.
+Count at most the emitted positions when interpreting `VERIFY`; the target may score past a stop token.
+Use an explicit depth of seven to collect full proposals and their outcomes. Time runs with
+diagnostics off.
 
 [`tools.verify_live`](../tools/verify_live.py) holds the adapters that turn a live `Engine` tape, measured request
 results and binary hashes into `RunEvidence`, `ImageSample` and `OverheadSample` records without filling missing

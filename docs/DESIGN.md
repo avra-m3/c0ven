@@ -456,8 +456,8 @@ slot's run and `layer_accepted_1` to `_7` those accepted there, so `layer_accept
 runs that verified n drafts whose first n were all accepted. `layer_stop_max`, `layer_stop_share`, `layer_stop_p` and
 `layer_stop_choice` count, of the same runs, those whose drafting reached `draft_max`, those that reached the fewer
 drafts the round's share gave the slot (or whose window held fewer rows than its drafts), those that stopped at a draft
-below `draft_min_p`, and those that reached the fewer drafts the core chose for a round of several writing slots
-(`choose_shared_drafts`), below the slot's share; the rest stopped at the context's end or the slot's pages. A run of drafts from the slot's own tokens
+below `draft_min_p`, and those that reached the shorter length the core chose below the slot's share and `draft_max`.
+The rest stopped at the context's end or the slot's pages. A run of drafts from the slot's own tokens
 counts in none of these. `engine_read_stats` copies them out, awake or asleep; `engine_read_slot_stats` gives one
 admitted slot's: its steps, rounds, drafts and the accepted ones, and the part from its own tokens
 ([ADR-0049](adr/0049-counters-in-the-core-read-by-a-snapshot-call.md)).
@@ -642,6 +642,61 @@ equals what the main model samples at its place, and the main model samples one 
 accepted rows are committed, and the draft layer reads them and drafts again. Drafting stops at a draft whose
 probability under the request's sampler is below 0.5. Drafts never change the tokens, because the main model samples
 every one.
+
+With the default DFlash 2 depth, each writer count has its own target and drafter times. A shared
+window counts each CPU expert once per layer when estimating cost, even when several rows use it.
+The public miss counters still count each row's misses. When there is room to draft, skipping drafts
+requires two timings of a plain step at that writer count and a predicted speed gain of at least 2%.
+The estimate for a plain step cannot fall below its unclamped observed mean target time.
+The scheduler times the even split first. Until it has measured a second width it tries larger and
+smaller splits in pairs, subject to the model's row limit. For example, if two writers each stop
+after two drafts, asking for three each gives no new timing. Asking for one each does.
+Both directions share six attempts, then one retry every 32nd eligible choice.
+
+`RoundTimes` limits the effect of latency spikes on the fit. The estimated cost of misses cannot
+exceed 75% of any timed width's mean duration. The plain-step guard uses the unclamped mean.
+`DraftOdds::layer_round` tracks requested, generated, verified and accepted drafts separately.
+A probability stop before the first draft counts as a failed attempt. A verification cut does not.
+
+A lone DFlash 2 writer requests seven predictions by default. The mask rows attend to each other,
+so removing the last rows before drafting can change even the first prediction. After the probability
+cutoff the core keeps the proposal intact until it knows that the slot still writes alone and will
+use the proposal rather than a lookup. An explicit `engine_config.draft_max` or the experimental
+terminal fork below disables the choice of a shorter prefix.
+
+For a request without penalties, `match_chance` estimates the chance of a match if the target
+reaches that prediction. The inputs are the gap between the two highest logits (at most six,
+six for a single candidate), the entropy in nats of the returned candidates before sampling,
+whether the pick repeats the preceding pick in this block and the request's recent agreement.
+`SingleDrafts` keeps the last eight nonempty solo blocks. Only emitted matches and the first
+emitted mismatch count as checks. Agreement is `(matches + 2) / (checks + 3)`.
+Timing estimates are shared across requests; agreement is not.
+
+The coefficients in `sampling.cpp` are a logistic fit, shared across models. To reproduce it,
+request seven drafts and use one example per checked position, with a match as the positive label.
+Use the unscaled inputs above in that order, an intercept and an L2 penalty of half the squared
+coefficient norm excluding the intercept. Round to three decimal places. The fitting prompts in
+`reference/prompts.jsonl` are `chat-hashmap`, `edit-py`, `gpqa-2`, `long-gen`, `code-cbug`,
+`chat-arith` and `tool-result`. Generate 256 tokens each with seed 1. Use temperature 1, top-k 20
+and top-p 0.95 for `long-gen`, `code-cbug` and `tool-result`, greedy for the others. A different
+model file or expert placement can change the labels.
+
+Multiplying these chances through each position gives the chance of accepting that whole prefix.
+One plus the sum of the prefix chances gives the expected tokens delivered. For a prefix of `k`
+drafts, divide that expectation by the full draft pass time plus the time to verify `k + 1` rows,
+including the anchor. The core chooses the fastest measured prefix only if it beats full verification
+by more than 2%. Both verification widths and the draft pass need at least two timings each.
+
+Every cut retains at least two drafts. The estimated chance of accepting through the first omitted
+draft must be at most 5%. The core checks the first four eligible nonempty proposals and every eighth
+in full. It does not cut unless the requested block fits the mapped context and the output budget
+can hold the generated proposal plus its bonus.
+
+If no shorter prefix of at least two drafts has two timings, the core can probe a shorter width under
+the same confidence and capacity limits. It finishes a partial timing first, otherwise it tries the
+shortest safe prefix. Each attempt counts even if the timing is lost. After a pair of attempts the
+next 30 eligible checks cannot probe. Once a shorter width is measured, only the rate comparison
+can shorten verification.
 
 With the experimental CMake option `ENGINE_TERMINAL_FORK=ON`, a lone greedy Qwen4 writer without penalties
 can replace the last draft with a second candidate at an earlier position

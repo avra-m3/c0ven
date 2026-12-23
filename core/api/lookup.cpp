@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace engine {
 
@@ -83,10 +84,22 @@ double WindowTimes::ms(uint32_t rows) const { return width_ms(ms_, kWidths, rows
 void RoundTimes::add(uint32_t rows, double ms, uint32_t misses) {
   if (rows == 0 || rows >= kWidths) return;
   Sums &s = w_[rows];
-  if (s.rounds++ == 1) s = Sums{0, 0, 0, 0, 0, 0, 2};
+  const double raw_ms = ms;
+  if (s.rounds++ == 1) {
+    // Replace a slow cold first run with a faster second run, but never let a second-run latency
+    // spike discard a normal first run and price the width out.
+    if (ms <= 1.5 * s.t)
+      s = Sums{.rounds = 2};
+    else
+      ms = 1.5 * s.t;
+  } else if (s.n >= 1.0) {
+    // Clamp extreme single-round host latency spikes so they do not blow up miss_ms_ or net times.
+    ms = std::min(ms, 1.85 * (s.t / s.n));
+  }
   const double keep = 1.0 - 1.0 / 16, m = misses;
   s.n = s.n * keep + 1, s.m = s.m * keep + m, s.t = s.t * keep + ms;
   s.mm = s.mm * keep + m * m, s.mt = s.mt * keep + m * ms, s.tt = s.tt * keep + ms * ms;
+  s.raw_n = s.raw_n * keep + 1, s.raw_t = s.raw_t * keep + raw_ms;
   const double r = m / rows;
   misses_row_ = misses_row_ < 0 ? r : misses_row_ + (r - misses_row_) / 8;
   refresh();
@@ -108,6 +121,10 @@ void RoundTimes::refresh() {
   if (den > 0 && dof > 0) {
     const double c = num / den, se = std::sqrt(std::max(0.0, tt - c * num) / dof / den);
     miss_ms_ = std::max(0.0, c - se);
+    // Misses cannot explain more than 75% of any timed width's mean duration; this prevents a single
+    // host latency spike from collapsing net times to zero and pricing windows purely linearly.
+    for (uint32_t w = 1; w < kWidths; w++)
+      if (w_[w].rounds >= 2 && w_[w].m > 0) miss_ms_ = std::min(miss_ms_, 0.75 * w_[w].t / w_[w].m);
   }
   double at[kWidths] = {};
   for (uint32_t w = 1; w < kWidths; w++)
@@ -126,15 +143,18 @@ void DraftOdds::lookup_round(uint32_t accepted, uint32_t drafts) {
   lookup_failed = 0.9 * lookup_failed + (accepted < drafts ? 1 : 0);
 }
 
-void DraftOdds::layer_round(uint32_t accepted, uint32_t drafts, uint32_t asked) {
+void DraftOdds::layer_round(uint32_t accepted, uint32_t drafts, uint32_t asked, uint32_t generated, bool prob_stop) {
   // The drafts checked: those accepted and the first one rejected; the ones after it say nothing of the acceptance.
   // A round asked for drafts of which none were made leaves them be.
+  const uint32_t made = generated == ~0u ? drafts : generated;
   if (drafts > 0 || asked == 0) {
     layer_accepted = 0.9 * layer_accepted + 0.1 * accepted;
     layer_offered = 0.9 * layer_offered + 0.1 * std::min(drafts, accepted + 1);
   }
-  // The places checked: the same. The places tried: those asked for up to the first the draft layer did not make.
-  const uint32_t checked = std::min(drafts, accepted + 1), tried = std::min(asked, drafts + 1);
+  // The places checked: the same. The places tried: those asked for up to the first the draft layer did not make,
+  // counting a failure past made only when drafting stopped on probability rather than verification truncation.
+  const uint32_t checked = std::min(drafts, accepted + 1);
+  const uint32_t tried = std::min(asked, prob_stop ? made + 1 : made);
   first_checks += checked > 0 || tried > 0;
   for (uint32_t i = 0; i < std::min(checked, kOddsPlaces); i++) {
     place_checked[i] = 0.9 * place_checked[i] + 0.1;
@@ -142,7 +162,7 @@ void DraftOdds::layer_round(uint32_t accepted, uint32_t drafts, uint32_t asked) 
   }
   for (uint32_t i = 0; i < std::min(tried, kOddsPlaces); i++) {
     place_tried[i] = 0.9 * place_tried[i] + 0.1;
-    place_made[i] = 0.9 * place_made[i] + (i < drafts ? 0.1 : 0.0);
+    place_made[i] = 0.9 * place_made[i] + (i < made ? 0.1 : 0.0);
   }
 }
 
@@ -260,7 +280,7 @@ std::vector<uint32_t> split_drafts(const std::vector<DraftOdds> &slots, uint32_t
 
 SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t draft_max, uint32_t max_rows,
                                   const RoundTimes &window, const WindowTimes &drafter, uint32_t first,
-                                  const std::function<bool(const std::vector<uint32_t> &)> &fits) {
+                                  const std::function<bool(const std::vector<uint32_t> &)> &fits, bool guard_skip) {
   const uint32_t n = (uint32_t)slots.size();
   SharedChoice c;
   if (n == 0) return c;
@@ -306,31 +326,44 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
     return t / starts;
   };
   // The even split: of the counts the spare rows of kEvenRows allow, the one with the most tokens a millisecond, none
-  // only once every slot's first draft is measured; kSharedDrafts while fewer than two widths are timed.
+  // only once every slot's first draft is measured.
   const uint32_t even_rows = std::min(kEvenRows, max_rows), spare = even_rows > n ? even_rows - n : 0;
   const uint32_t most = std::min(draft_max, (spare + n - 1) / n);
   double even_tokens = 0, even_low = 0, even_ms = 0;
   if (window.seen() >= 2) {
-    bool measured = true;
-    for (const DraftOdds &o : slots) measured = measured && o.first_checks >= kFirstChecks;
+    bool may_skip = !guard_skip || window.timed(n);
+    for (const DraftOdds &o : slots) may_skip = may_skip && o.first_checks >= kFirstChecks;
     double best = -1;
-    for (uint32_t k = measured ? 0 : std::min(1u, most); k <= most; k++) {
+    for (uint32_t k = may_skip ? 0 : std::min(1u, most); k <= most; k++) {
       double total = 0, low = 0;
       std::vector<uint32_t> d;
-      const double m = price(k, even_rows, total, low, d);
-      if (total / m > best) best = total / m, even_tokens = total, even_low = low, even_ms = m, c.even = std::move(d);
+      double m = price(k, even_rows, total, low, d);
+      // Skipping gives no fresh acceptance evidence until the next periodic check.
+      if (guard_skip && k == 0) m = std::max(m, window.observed_ms(n) + drafter.ms(n));
+      const double rate = total / m / (guard_skip && k == 0 ? 1.02 : 1.0);
+      if (rate > best) best = rate, even_tokens = total, even_low = low, even_ms = m, c.even = std::move(d);
     }
   } else {
     c.even = split_drafts(slots, std::min(kSharedDrafts, most), even_rows, draft_max, ms, first);
   }
-  if (max_rows <= kEvenRows) return c;
-  // Until two widths are timed, kSharedDrafts + 1 each of max_rows rows, where that is more than kEvenRows, so that
-  // a wider width is timed.
+  // A probability stop can make the only measured width smaller than the split we requested.
+  // Offer both directions so repeated stops at the same depth cannot trap the trial.
   if (window.seen() < 2) {
-    std::vector<uint32_t> wide = split_drafts(slots, kSharedDrafts + 1, max_rows, draft_max, ms, first);
-    if (width(wide) > kEvenRows && (!fits || fits(wide))) c.wide = std::move(wide);
+    if (guard_skip && !window.seen()) return c;
+    auto candidate = [&](uint32_t k, uint32_t rows) {
+      auto d = split_drafts(slots, k, rows, draft_max, ms, first);
+      if (width(d) == width(c.even) || window.timed(width(d)) || (fits && !fits(d))) d.clear();
+      return d;
+    };
+    c.wide = candidate(kSharedDrafts + 1, max_rows);
+    if (window.seen()) {
+      if (most > 1) c.narrow = candidate(1, even_rows);
+    } else if (width(c.wide) <= kEvenRows) {
+      c.wide.clear();
+    }
     return c;
   }
+  if (max_rows <= kEvenRows) return c;
   // A count of the whole step's rows that gives more tokens a millisecond in total, and its slowest slot no fewer
   // than the even split's slowest (ahead); else, for the trial's checks, the one with the most tokens a millisecond.
   double best_rate = 0;
@@ -350,6 +383,70 @@ SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t 
   return c;
 }
 
+void SingleDrafts::add(uint32_t verified, uint32_t accepted, uint32_t emitted) {
+  // The last emitted pick counts, but the target may have scored more rows after a stop token.
+  const uint32_t checked = std::min({verified, accepted + 1, emitted});
+  if (checked) recent_[checks_++ % kSharedCheck] = {checked, std::min(accepted, checked)};
+}
+
+double SingleDrafts::agreement() const {
+  // Two matches and a miss keep the first few observations from determining the whole estimate.
+  double matched = 2, checked = 3;
+  for (const auto &r : recent_) {
+    matched += r.matched;
+    checked += r.checked;
+  }
+  return matched / checked;
+}
+
+uint32_t SingleDrafts::choose(std::span<const double> proposal, const RoundTimes &window, double block_ms) {
+  const uint32_t n = (uint32_t)proposal.size();
+  if (n <= 2 || n >= STEP_MAX_RUN || checks_ < kFirstChecks || (checks_ + 1) % kSharedCheck == 0 ||
+      !window.timed(n + 1) || block_ms <= 0)
+    return n;
+
+  double tokens[STEP_MAX_RUN] = {1}, prefix[STEP_MAX_RUN] = {1};
+  for (uint32_t i = 0; i < n; i++) {
+    prefix[i + 1] = prefix[i] * proposal[i];
+    tokens[i + 1] = tokens[i] + prefix[i + 1];
+  }
+
+  // Only explore when no shorter legal width has two samples. A risky or slow measured
+  // alternative is not a reason to bypass the rate comparison with an untimed cut.
+  bool cold = true;
+  for (uint32_t k = 2; k < n; k++) cold = cold && !window.timed(k + 1);
+  if (cold) return probe(n, prefix, window);
+
+  uint32_t take = n;
+  double best = 1.02 * tokens[n] / (window.ms(n + 1) + block_ms);
+  for (uint32_t k = n - 1; k >= 2; k--) {
+    if (prefix[k + 1] > kTailRisk) break;
+    if (!window.timed(k + 1)) continue;
+    const double rate = tokens[k] / (window.ms(k + 1) + block_ms);
+    if (rate > best) best = rate, take = k;
+  }
+  return take;
+}
+
+uint32_t SingleDrafts::probe(uint32_t n, const double *prefix, const RoundTimes &window) {
+  if (checks_ < next_probe_) return n;
+  uint32_t take = n;
+  for (uint32_t k = 2; k < n; k++) {
+    if (prefix[k + 1] > kTailRisk) continue;
+    if (take == n) take = k;
+    if (window.unsettled(k + 1)) {
+      take = k;
+      break;
+    }
+  }
+  // Charge the attempt now. Two attempts normally finish a timing; back off if they did not.
+  if (take < n) {
+    probes_++;
+    next_probe_ = checks_ + (probes_ % 2 ? 1 : 4 * kSharedCheck - 1);
+  }
+  return take;
+}
+
 std::vector<uint32_t> window_drafts(const std::vector<uint32_t> &made, uint32_t rows, uint32_t first) {
   const uint32_t n = (uint32_t)made.size();
   std::vector<uint32_t> d(n, 0);
@@ -364,8 +461,18 @@ std::vector<uint32_t> window_drafts(const std::vector<uint32_t> &made, uint32_t 
   return d;
 }
 
+std::vector<uint32_t> RoundTrial::warmup(const SharedChoice &c) {
+  if (c.wide.empty() && c.narrow.empty()) return c.even;
+  const uint32_t pick = ++cold_picks_;
+  if (pick > kColdProbes && pick % kTrialCheck) return c.even;
+  // Give each split two chances to supply the two samples needed for a measured width.
+  const uint32_t attempt = pick <= kColdProbes ? pick - 1 : kColdProbes + pick / kTrialCheck - 1;
+  if (c.wide.empty() || (!c.narrow.empty() && (attempt / 2) % 2)) return c.narrow;
+  return c.wide;
+}
+
 bool RoundTrial::wide(const SharedChoice &c) {
-  if (c.wide_ms <= 0 || c.even_ms <= 0) return rounds_[1] <= rounds_[0];
+  cold_picks_ = 0;
   picks_++;
   const bool faster =
       c.wide_ahead && c.wide_tokens / c.wide_ms * correction(true) > c.even_tokens / c.even_ms * correction(false);

@@ -363,6 +363,195 @@ int main() {
     EXPECT(split_drafts({}, 7, 16, 7, ms).empty(), "no slots");
   }
 
+  // The same costs and history need not give the same choice for different proposals.
+  {
+    RoundTimes w, flat, close, one_width, empty_width;
+    for (int i = 0; i < 2; i++) {
+      w.add(8, 30, 0);
+      w.add(5, 20, 0);
+      flat.add(8, 20, 0);
+      flat.add(5, 20, 0);
+      close.add(8, 20.3, 0);
+      close.add(5, 20, 0);
+      one_width.add(8, 30, 0);
+    }
+    const double weak[] = {.5, .5, .5, .5, .5, .5, .5};
+    const double strong[] = {.99, .99, .99, .99, .99, .99, .99};
+    const double easy_start[] = {.99, .99, .99, .99, .5, .5, .5};
+    engine::SingleDrafts s;
+    for (uint32_t i = 0; i < engine::kFirstChecks; i++) {
+      EXPECT(s.choose(weak, w, 4) == 7, "shortened before calibration");
+      s.add(7, 0);
+    }
+    EXPECT(s.choose(weak, empty_width, 4) == 7, "cut with no timed width");
+    auto cold = s;
+    EXPECT(cold.choose(strong, one_width, 4) == 7, "cold start cut a confident block");
+    EXPECT(cold.choose(weak, one_width, 4) == 4, "cold start did not probe a safe shorter width");
+    EXPECT(cold.choose(weak, one_width, 4) == 7, "repeated an unobserved probe");
+    cold.add(4, 0);
+    RoundTimes unsettled = one_width;
+    unsettled.add(6, 22, 0);
+    EXPECT(cold.choose(weak, unsettled, 4) == 5, "did not finish timing unsettled width");
+    for (int i = 0; i < 30; ++i) {
+      cold.add(7, 0);
+      EXPECT(cold.choose(weak, one_width, 4) == 7, "unproductive probes did not back off");
+    }
+    cold.add(7, 0);
+    EXPECT(cold.choose(weak, one_width, 4) == 4, "never retried a cold probe");
+    EXPECT(s.choose(weak, w, 4) == 4, "missed cheap measured prefix");
+    EXPECT(s.choose(strong, w, 4) == 7, "past misses cut a confident block");
+    EXPECT(s.choose(easy_start, w, 4) == 7, "cut into high-probability prefix");
+    EXPECT(s.choose(weak, flat, 4) == 7 && s.choose(weak, close, 4) == 7, "no material speed gain on flat curve");
+    EXPECT(s.choose(weak, w, 600) == 7, "ignored the next full drafting pass");
+    EXPECT(s.choose({}, w, 4) == 0 && s.choose(std::span(weak).first(1), w, 4) == 1, "extended proposal");
+    for (int i = 0; i < 3; i++) s.add(4, 0);
+    EXPECT(s.choose(weak, w, 4) == 7, "missing full check on the eighth pass");
+    EXPECT(engine::SingleDrafts{}.choose(weak, w, 4) == 7, "learned from another request");
+  }
+  {
+    // Only the three matches and the first mismatch are evidence, regardless of the remaining width.
+    engine::SingleDrafts s;
+    s.add(7, 3);
+    EXPECT(s.agreement() == 5.0 / 7, "counted an unchecked suffix");
+    s.add(3, 3);
+    s.add(0, 0);
+    EXPECT(s.agreement() == 8.0 / 10, "invented a mismatch at a cut or empty block");
+    s.add(7, 0, 1);
+    EXPECT(s.agreement() == 8.0 / 11, "lost a terminal mismatch");
+    s.add(7, 5, 2);
+    EXPECT(s.agreement() == 10.0 / 13, "counted matches past the terminal pick");
+    for (uint32_t i = 0; i < engine::kSharedCheck; i++) s.add(5, 0);
+    EXPECT(s.agreement() == 2.0 / 11, "stale agreement");
+
+    // The third pick is the first omitted at depth two. Time depth one as well to exercise the floor.
+    const double safe[] = {1, 1, .05, .1, .1, .1, .1};
+    const double risky[] = {1, 1, .051, .1, .1, .1, .1};
+    const double weak[] = {.1, .1, .1, .1, .1, .1, .1};
+    RoundTimes steep;
+    for (int i = 0; i < 2; i++) {
+      steep.add(2, 5, 0);
+      steep.add(3, 10, 0);
+      steep.add(4, 25, 0);
+    }
+    steep.add(8, 70, 0);
+    EXPECT(s.choose(weak, steep, 4) == 7, "used a single full timing");
+    steep.add(8, 70, 0);
+    EXPECT(s.choose(weak, steep, 4) == 2, "cut to one draft");
+    EXPECT(s.choose(safe, steep, 4) == 2 && s.choose(risky, steep, 4) == 3, "wrong 5%% boundary");
+    EXPECT(s.choose(std::span(weak).first(2), steep, 4) == 2, "shortened a two-draft proposal");
+
+    // No expected lost tokens: the complete-round ratio alone must exceed 1.02.
+    const double free_tail[] = {1, 1, 0, 0, 0, 0, 0};
+    for (double full : {46.99, 47.0, 47.01}) {
+      RoundTimes price;
+      for (int i = 0; i < 2; i++) price.add(8, full, 0), price.add(4, 46, 0);
+      price.add(3, 1, 0);
+      EXPECT(s.choose(free_tail, price, 4) == (full > 47 ? 3u : 7u), "2%% gate or untimed prefix: %g", full);
+    }
+
+    // RoundTimes spike clamping: neither a 2nd-run spike nor a later 4x spike may poison net times or miss_ms_,
+    // while observed_ms() stays unclamped so plain-step guard_skip does not underprice genuine latency increases.
+    RoundTimes sp2;
+    sp2.add(6, 44.0, 0);
+    sp2.add(6, 95.0, 0);  // 2nd-run jitter spike must not replace 44 ms with 95 ms
+    EXPECT(sp2.seen() == 1 && sp2.ms(6) < 60.0 && sp2.observed_ms(6) > 65.0,
+           "2nd-run spike handling: ms=%g obs=%g", sp2.ms(6), sp2.observed_ms(6));
+    RoundTimes sp;
+    for (int i = 0; i < 4; i++) sp.add(2, 28.0 + 0.01 * (i * 20), 400 + i * 20);
+    for (int i = 0; i < 4; i++) sp.add(6, 46.0 + 0.01 * (i * 40), 1200 + i * 40);
+    sp.add(2, 120.0, 600);  // single 4x spike
+    EXPECT(sp.miss_ms() < 0.1 && sp.net(2) > 10.0 && sp.ms(6) < 80.0, "spike poisoned RoundTimes: %g %g %g",
+           sp.miss_ms(), sp.net(2), sp.ms(6));
+    // Plain-step protection under 20, 80 ms plain observations vs 40, 40 ms 8-row observations.
+    RoundTimes plain_guard;
+    plain_guard.add(4, 20.0, 0), plain_guard.add(4, 80.0, 0);
+    plain_guard.add(8, 40.0, 0), plain_guard.add(8, 40.0, 0);
+    EXPECT(plain_guard.observed_ms(4) > 50.0, "observed_ms clamped plain step: %g", plain_guard.observed_ms(4));
+    EXPECT(choose_shared_drafts(placed(4, {0.4}), 7, 8, plain_guard, WindowTimes{}, 0, nullptr, true).even ==
+               v({1, 1, 1, 1}),
+           "clamping weakened plain-step guard");
+
+    // With guard_skip, cold shared warm-up times the even split first, then wide, reaching seen() == 2 in 4 rounds.
+    RoundTimes cold;
+    WindowTimes dr;
+    const auto three = placed(3, {0.9});
+    const SharedChoice c0 = choose_shared_drafts(three, 7, 16, cold, dr, 0, nullptr, true);
+    EXPECT(c0.even == v({2, 2, 1}) && c0.wide.empty(), "guard_skip should time even split first");
+    cold.add(8, 30, 0);
+    cold.add(8, 30, 0);
+    const SharedChoice c1 = choose_shared_drafts(three, 7, 16, cold, dr, 0, nullptr, true);
+    EXPECT(c1.wide == v({3, 3, 3}), "guard_skip should time wide after even is timed");
+    cold.add(12, 42, 0);
+    cold.add(12, 42, 0);
+    EXPECT(cold.seen() == 2, "warm-up should reach seen()==2 in 4 rounds");
+
+    // Two-writer warm-up progresses past width 6 ({2, 2}) by probing width 8 ({3, 3}) once width 6 is timed.
+    RoundTimes two_w;
+    const auto two = placed(2, {0.9});
+    EXPECT(choose_shared_drafts(two, 7, 16, two_w, dr, 0, nullptr, true).even == v({2, 2}), "two-writer initial even");
+    two_w.add(6, 30, 0), two_w.add(6, 30, 0);
+    engine::RoundTrial pair;
+    EXPECT(pair.warmup(choose_shared_drafts(two, 7, 16, two_w, dr, 0, nullptr, true)) == v({3, 3}),
+           "two-writer warm-up stalled at width 6");
+    // Both writers stop before the third draft. A narrower choice must produce the second timing.
+    for (uint32_t first_cap : {1u, 2u}) {
+      RoundTimes times;
+      engine::RoundTrial trial;
+      for (uint32_t i = 0; i < 6 && times.seen() < 2; i++) {
+        const auto d = trial.warmup(choose_shared_drafts(two, 7, 16, times, dr, i, nullptr, true));
+        times.add(2 + std::min(d[0], first_cap) + std::min(d[1], 2u), 30, 0);
+      }
+      EXPECT(times.seen() == 2 && times.timed(4), "stalled with slot 0 capped at %u", first_cap);
+    }
+
+    // Warm-up must not stall when probability stops make actual verification width narrower than requested even width.
+    RoundTimes short_even;
+    const auto four = placed(4, {0.9});
+    EXPECT(choose_shared_drafts(four, 7, 16, short_even, dr, 0, nullptr, true).wide.empty(), "even first");
+    short_even.add(7, 35, 0);
+    short_even.add(7, 35, 0);  // actual width 7 (< requested 8) still sets seen() == 1
+    EXPECT(choose_shared_drafts(four, 7, 16, short_even, dr, 0, nullptr, true).wide == v({3, 3, 3, 3}),
+           "warm-up stalled waiting for requested even width");
+
+    // Alternating empty and trimmed solo proposals must keep both 1st- and 2nd-draft availability unbiased.
+    DraftOdds alt;
+    for (int i = 0; i < 64; i++) {
+      alt.layer_round(0, 0, 7, 0, true);
+      alt.layer_round(1, 1, 7, 7, false);
+    }
+    EXPECT(alt.place_drafts(1) > 0.45 && alt.place_drafts(1) < 0.55, "biased 1st-draft availability: %g",
+           alt.place_drafts(1));
+    DraftOdds alt2;
+    for (int i = 0; i < 64; i++) {
+      alt2.layer_round(0, 1, 7, 1, true);   // probability stop after 1st draft
+      alt2.layer_round(1, 1, 7, 7, false);  // 7 generated, trimmed to 1 verified
+    }
+    const auto dm2 = alt2.drafts_made(2);
+    EXPECT(dm2[2] > 0.45 && dm2[2] < 0.55, "biased 2nd-draft availability after trim: %g", dm2[2]);
+  }
+
+  // A cheap extrapolation of a plain step must not suppress every writer's proposals. Once measured,
+  // a clear win can still select zero, while a marginal win keeps gathering acceptance evidence.
+  {
+    RoundTimes w;
+    WindowTimes dr;
+    auto choose = [&](double acceptance, bool guarded) {
+      return choose_shared_drafts(placed(4, {acceptance}), 7, 8, w, dr, 0, nullptr, guarded).even;
+    };
+    for (int i = 0; i < 2; i++) {
+      w.add(6, 30, 0);
+      w.add(8, 40, 0);
+    }
+    w.add(4, 20, 0);
+    EXPECT(choose(0.4, false) == v({0, 0, 0, 0}), "unguarded choice");
+    EXPECT(choose(0.4, true) == v({1, 1, 1, 1}), "inferred plain step");
+    w.add(4, 25, 0);
+    EXPECT(choose(0.58, true) == v({1, 1, 1, 1}), "marginal plain step");
+    EXPECT(choose(0.4, true) == v({0, 0, 0, 0}), "measured plain step");
+    EXPECT(choose_shared_drafts(placed(8, {1}), 7, 8, w, dr, 0, nullptr, true).even == v({0, 0, 0, 0, 0, 0, 0, 0}),
+           "no spare rows");
+  }
+
   // The drafts of several slots, with times like the cards' (windows of 2 rows 20 ms, 4 23.4, 6 27.3, 8 32.2, 9 40,
   // 12 44, 16 48.1; the draft layer's pass 4.5 ms up to 8 rows and 6.5 past) and no misses.
   {
@@ -569,13 +758,14 @@ int main() {
     t2.add_round(true, 10, 40, 10, 50), t2.add_time(true, 10);
     EXPECT(std::fabs(t2.correction(true) - 41.875 / 47.5) < 1e-9 && t2.correction(false) == 1, "draft time: %g",
            t2.correction(true));
-    // Without estimates (fewer than two widths timed) a choice is not counted and takes the wide count while the
-    // arms have as many rounds; a round without estimates is not counted.
+    // Without estimates neither kind of probe trains the trial, and both share one attempt budget.
     engine::RoundTrial t4;
-    bool all_wide = true;
-    for (int i = 0; i < 5; i++) all_wide = all_wide && t4.wide(choice(10, 0, 6, 0));
+    SharedChoice cold;
+    cold.even = {2, 2}, cold.wide = {3, 3}, cold.narrow = {1, 1};
+    uint32_t attempts = 0;
+    for (int i = 0; i < 65; i++) attempts += t4.warmup(cold) != cold.even;
     t4.add_round(true, 10, 40, 0, 0);
-    EXPECT(all_wide && t4.rounds(true) == 0, "no estimates");
+    EXPECT(t4.rounds(true) == 0 && attempts == engine::kColdProbes + 2, "cold probe count: %u", attempts);
   }
 
   // A round counts for the trial's choice only where every one of its slots holds drafts that choice shared out

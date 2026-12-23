@@ -75,6 +75,7 @@ class DflashDrafter final : public Drafter {
   uint32_t prompt_window() const override { return prompt_window_; }
   uint32_t default_tokens() const override { return STEP_MAX_RUN - 1; }
   uint32_t max_tokens() const override { return STEP_MAX_RUN - 1; }
+  bool adaptive_block_depth() const override { return true; }
   double default_min_p() const override { return default_min_p_; }
 
  private:
