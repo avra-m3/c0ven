@@ -93,6 +93,8 @@ class SchedulerOptions:
     """Cells assigned at once when a slot's lookahead runs short. Each plan with page changes costs the core a write to
     the cards' page tables (ADR-0033), so they come in batches. Admission reserves lookahead plus batch cells after the
     prompt (ADR-0068)."""
+    fixed_work: bool = False
+    """Use the initial estimates for scheduling and time owed, ignoring observed plan durations."""
 
 
 class Phase(Enum):
@@ -218,6 +220,8 @@ class Scheduler:
         for KV pages and for the checkpoint pool's room, `cold_admits`, and the KV pool's pages in use, held by an
         admitted slot, and held only by checkpoints."""
         out = {k: str(v) for k, v in dataclasses.asdict(self.engine.stats()).items()}
+        if not self.options.fixed_work:
+            out.pop("plan_hash", None)
         phases = [r.phase for r in self.by_slot.values()]
         out["waiting"] = str(len(self.waiting))
         out["reading"] = str(phases.count(Phase.PREFILL))
@@ -633,8 +637,11 @@ class Scheduler:
     def _handle(self, event: Event, out: list[protocol.Event]) -> None:
         match event.kind:
             case EventKind.STEP_DONE:
-                ms = event.t_ns / 1e6
-                self.cost.observe(event.a, event.b, ms, event.c)
+                if self.options.fixed_work:
+                    ms = (self.cost.decode_ms.value if event.a else 0.0) + self.cost.prompt_ms(event.b)
+                else:
+                    ms = event.t_ns / 1e6
+                    self.cost.observe(event.a, event.b, ms, event.c)
                 if event.b:
                     self.prompt_step_open = False
                 writing = any(r.phase is Phase.DECODE for r in self.by_slot.values())

@@ -7,6 +7,8 @@ from datetime import datetime, timedelta
 from itertools import pairwise
 from typing import Literal, get_args
 
+from tools.verify_judge import WORK_COUNTERS
+
 type Kind = Literal["start", "warm-up", "request", "scenario_counters", "end", "failure", "guard"]
 type Json = str | int | float | bool | list[Json] | dict[str, Json] | None
 
@@ -119,11 +121,12 @@ class Work:
     wall_ms_per_window: float | None
 
 
-def scenario_work(before: Snapshot, after: Snapshot) -> Work:
+def scenario_work(before: Snapshot, after: Snapshot, *, fixed: bool = False) -> Work:
     """Subtract cumulative counters around one group, retaining independent valid evidence."""
-    deltas: dict[str, int | None] = dict.fromkeys(COUNTERS)
+    counters = (*COUNTERS, *WORK_COUNTERS, "swapped_out_pages") if fixed else COUNTERS
+    deltas: dict[str, int | None] = dict.fromkeys(counters)
     reasons: dict[str, str] = {}
-    for key in COUNTERS:
+    for key in deltas:
         a, b = before.core.get(key), after.core.get(key)
         if not before.process.strip() or before.process != after.process:
             reasons[key] = "missing or changed process identity"

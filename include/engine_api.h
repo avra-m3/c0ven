@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 27
+#define ENGINE_API_VERSION 28
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -87,6 +87,7 @@ typedef struct {
 /* Allow Qwen4 builds with staged vision weights up to 1 GiB of spare reserved huge pages.
    When unset or the slab cannot be mapped, the packed weights stay in pinned host memory. */
 #define ENGINE_CONFIG_HUGETLB_VISION 128u
+#define ENGINE_CONFIG_FIXED_WORK 256u  /* single-request checks: fixed window costs and swap intervals, no idle swaps */
 
 /* What open reports. */
 typedef struct {
@@ -309,6 +310,7 @@ typedef struct {
                                   end or the slot's pages */
   uint64_t layer_stop_choice;  /* those that reached the fewer drafts the core chose for a round of several writing
                                   slots, below the slot's share of the rows and draft_max */
+  uint64_t plan_hash;          /* FIXED_WORK only: ordered timing records since open, without their times; else 0 */
 } engine_stats;
 
 /* One slot's counters since admit: its own decode, not its prompt. */

@@ -57,6 +57,7 @@ ONE_SLOT = ("--slots", "1", "--context", "262144", *HUGE)
 # name: (flags, extra environment). Same-tokens turns checkpoints off, so a prompt sent again is read again.
 CONFIGS: dict[str, tuple[tuple[str, ...], dict[str, str]]] = {
     "deployed": (DEPLOYED, {}),
+    "fixed": ((*DEPLOYED, "--engine-arg=--fixed-work"), {}),
     "one-slot": (ONE_SLOT, {}),
     "one-card": (ONE_SLOT, {}),
     "same-tokens": ((*DEPLOYED, "--engine-arg=--deterministic", "--engine-arg=--checkpoints=0"), {}),
@@ -71,6 +72,7 @@ LONG_FILES = {
     for key, path in (("long", "check/long-255k.json"), ("long-two", "check/prompts-2x240k.json"))
 }
 QUICK = ("short", "four", "mixed")
+STANDARD = (*QUICK, "fixed")
 EDGE_TESTS = "^(api|vision|encoder)_test$"
 NON_FLASH_GPU_TESTS = "^(api|vision|encoder|qwen4_.*|hugetlb_kv_ckpt)_test$"
 QWEN4_GPU_TESTS = check_ctest.QWEN4_GPU_TESTS
@@ -123,6 +125,7 @@ class Run:
     configured: str | None = None
     drafter: str | None = None
     work: dict[str, Rec] = field(default_factory=dict[str, Rec])
+    discarded: bool = False
     _legacy_decode: bool = field(default=False, init=False)
 
     def ran(self, scenario: str) -> bool:
@@ -168,6 +171,7 @@ class Run:
             "configured": self.configured,
             "drafter": self.drafter,
             "work": self.work,
+            "discarded": self.discarded,
         }
 
     @staticmethod
@@ -175,6 +179,7 @@ class Run:
         run = Run(rec["n"], rec["arm"], rec["config"], tuple(rec["scenarios"]), start=rec["start"])
         run.swapped_pages, run.requests = rec["swapped_pages"], rec["requests"]
         run.failures = rec.get("failures", [])
+        run.discarded = rec.get("discarded", False)
         run.configured, run.drafter, run.work = rec.get("configured"), rec.get("drafter"), rec.get("work", {})
         run._legacy_decode = not any("decode_policy" in r for r in run.requests)
         return run
@@ -194,6 +199,18 @@ def against_a(a: Run, b: Run) -> list[str]:
     if b.swapped_pages - a.swapped_pages > SWAP_PAGES:
         out.append(f"swapped out {b.swapped_pages} pages against A's {a.swapped_pages}")
     return out
+
+
+def retry_fixed(run: Run, baseline: Run | None, *, retry: bool) -> bool:
+    """Replace a heavily swapped fixed leg once, never a failure. B needs the first retained A."""
+    if run.config != "fixed" or retry or run.failures:
+        return False
+    pages = run.work["fixed"]["deltas"].get("swapped_out_pages")
+    return (
+        pages is not None
+        and pages >= verify_judge.SWAP_RETRY
+        and (run.arm == "A" or (baseline is not None and not against_a(baseline, run)))
+    )
 
 
 def slower(a: Sequence[Run], b: Sequence[Run], scenarios: Sequence[str]) -> list[str]:
@@ -250,11 +267,11 @@ def reference_body(messages: dict[str, Rec], pid: str, tag: str, max_tokens: int
 def quick_requests(
     name: str, messages: dict[str, Rec], *, limit: int | None = None
 ) -> tuple[str, list[tuple[str, Body]]]:
-    """Scheduling mode and ordered requests for one QUICK scenario. The late reader comes last.
+    """Scheduling mode and ordered requests for one STANDARD scenario. The late reader comes last.
     Raise ValueError for other scenarios and KeyError for missing reference data.
     """
-    if name == "short":
-        return "alone", [("gpqa-1", reference_body(messages, "gpqa-1", name, limit or SHORT_TOKENS))]
+    if name in ("short", "fixed"):
+        return "alone", [("gpqa-1", reference_body(messages, "gpqa-1", "short", limit or SHORT_TOKENS))]
     if name == "four":
         mode, ids = "at once", [f"agent-turn{i}" for i in range(1, 5)]
     elif name == "mixed":
@@ -272,7 +289,7 @@ def scenario_requests(name: str, messages: dict[str, Rec], ref_dir: Path) -> tup
     def ref(pid: str, tag: str = name, max_tokens: int = 512) -> tuple[str, Body]:
         return pid, reference_body(messages, pid, tag, max_tokens)
 
-    if name in QUICK:
+    if name in STANDARD:
         mode, requests = quick_requests(name, messages)
         return tuple((mode, pid, body) for pid, body in requests)
     if name == "long":
@@ -665,9 +682,9 @@ def run_scenario(
 
     raw_before, before = client.snapshot()
     notes: list[Rec] = []
-    if name in QUICK:
+    if name in STANDARD:
         mode, requests = quick_requests(name, messages, limit=limit)
-        if name == "short":
+        if name in ("short", "fixed"):
             client.send(name, mode, *requests[0])
         elif name == "four":
             client.together(name, mode, requests)
@@ -706,8 +723,12 @@ def run_scenario(
     group = client.flush(recent)
     for note in notes:
         client.write(note)
-    work = vm.scenario_work(before, after)
+    work = vm.scenario_work(before, after, fixed=name == "fixed")
     client.run.work[name] = asdict(work)
+    if name == "fixed":
+        client.run.work[name].update(
+            plan_hash=after.core.get("plan_hash"), experts_cached=after.core.get("experts_cached")
+        )
     if client.emit:
         client.emit(
             "scenario_counters",
@@ -717,7 +738,7 @@ def run_scenario(
                 "after": raw_after,
                 "process_before": before.process or None,
                 "process_after": after.process or None,
-                "work": asdict(work),
+                "work": client.run.work[name],
                 "makespan_ns": group.makespan_ns,
                 "tokens_per_s": group.tokens_per_s,
                 "prompt_pieces": client.scenario_pieces,
@@ -1450,8 +1471,18 @@ class Check:
                 shutil.copyfile(source, destination)
         return cache
 
-    def served(self, arm: str, config: str, scenarios: Sequence[str], *, block: int | None = None, leg: int = 1) -> Run:
-        """Run a fresh server. A standalone leg gets its own block; round supplies both indices for ABBA."""
+    def served(
+        self,
+        arm: str,
+        config: str,
+        scenarios: Sequence[str],
+        *,
+        block: int | None = None,
+        leg: int = 1,
+        retry: bool = False,
+        baseline: Run | None = None,
+    ) -> Run:
+        """Run a fresh server. Round supplies both ABBA indices, the first A for B and retry on a replacement."""
         require_free_port(self.args.port)
         run = Run(len(self.runs) + 1, arm, config, tuple(scenarios), start=utc())
         self.runs.append(run)
@@ -1628,6 +1659,7 @@ class Check:
         if errors:
             run.failures.append(f"{len(errors)} error lines in {log.name}, first: {errors[0][:160]}")
         run.swapped_pages = self._pages_out() - swap0
+        run.discarded = retry_fixed(run, baseline, retry=retry)
         run.mem_low_gib = low[0]
         if run.failures:
             emit("failure", active, {"failures": run.failures})
@@ -1647,6 +1679,7 @@ class Check:
                 "load_s": run.load_s or None,
                 "mem_low_gib": run.mem_low_gib,
                 "swapped_pages": run.swapped_pages,
+                "discarded": run.discarded,
                 **seed_after,
                 "failures": run.failures,
             },
@@ -1657,6 +1690,7 @@ class Check:
                 "arm": arm,
                 "config": config,
                 "scenario": "end",
+                "discarded": run.discarded,
                 "start": run.start,
                 "load_s": run.load_s,
                 "swapped_pages": run.swapped_pages,
@@ -1685,9 +1719,15 @@ class Check:
         """Run a fresh ABBA round, checking guards and run failures after each settled leg."""
         out: list[Run] = []
         block = next(self._blocks)
-        for leg, arm in enumerate("ABBA", 1):
-            run = self.served(arm, config, scenarios, block=block, leg=leg)
-            out.append(run)
+        retry = False
+        while len(out) < 4:
+            leg, arm = len(out) + 1, "ABBA"[len(out)]
+            if config == "fixed":
+                run = self.served(
+                    arm, config, scenarios, block=block, leg=leg, retry=retry, baseline=out[0] if arm == "B" else None
+                )
+            else:
+                run = self.served(arm, config, scenarios, block=block, leg=leg)
             if after_leg:
                 after_leg(run)
             if arm == "B":
@@ -1697,6 +1737,11 @@ class Check:
                     raise CandidateStop(f"run {run.n} (B): {'; '.join(bad)}")
             elif run.failures:
                 raise BaselineStop(f"run {run.n} (A, main): {'; '.join(run.failures)}")
+            retry = run.discarded
+            if retry:
+                say(f"  host swapped during run {run.n}; retry leg {leg} once")
+            else:
+                out.append(run)
         return out
 
     def gpu_suite(self, name: str) -> str:
@@ -1767,7 +1812,8 @@ class Check:
             self.decisions.pop()
             decision = review()
         self.decisions.append(decision)
-        self.save_base(runs)
+        if name != "quick-fixed":
+            self.save_base(runs)
         if decision.code == 1:
             raise Regression(f"{name}: {decision.regression}, benefit {decision.benefit}; review the group in pr.md")
         return decision
@@ -1790,7 +1836,8 @@ class Check:
     def step4(self, quick: list[Run]) -> Iterator[Step]:
         claim = self.args.claim
         if claim == "decode":
-            yield Step("4. Claim", f"decode, {len(quick) // 4} quick rounds", self.decisions[-1].benefit)
+            deployed = next(d for d in self.decisions if d.cases == QUICK)
+            yield Step("4. Claim", f"decode, {len(quick) // 4} quick rounds", deployed.benefit)
         elif claim in ("prompt", "near-full"):
             yield Step("4. Claim", claim, self._boundary(claim).benefit)
         if self.args.rounding:
@@ -1908,6 +1955,15 @@ class Check:
         if not self.args.no_served:
             step, quick = self.step3()
             self.steps.append(step)
+            if why := self.skip.get("fixed"):
+                self.steps.append(Step("3. Fixed work", "gpqa-1", f"not run: {why}"))
+            else:
+                fixed = self._piece("quick-fixed", lambda: self.round("fixed", ("fixed",)))
+                verdict = self._decide("quick-fixed", fixed, None)
+                status = verdict.regression if verdict.code else "pass"
+                if verdict.differences:
+                    status = "Baseline work varied" if "Baseline work varied" in verdict.notes else "Work changed"
+                self.steps.append(Step("3. Fixed work", f"{verdict.rounds} ABBA round(s), gpqa-1", status))
             ran: set[str] = set()
             if self.args.claim or self.args.rounding:
                 self.steps.extend(self.step4(quick))
@@ -2029,7 +2085,7 @@ def main() -> None:
         action="append",
         default=[],
         metavar="EDGE=REASON",
-        help="leave out an edge case and say why; the verdict says it did not run",
+        help="leave out fixed work or an edge case and say why; the verdict says it did not run",
     )
     p.add_argument("--no-served", action="store_true", help="step 2 only")
     p.add_argument("--baselines", type=Path, help="directory of main's stored runs, one file per main commit")

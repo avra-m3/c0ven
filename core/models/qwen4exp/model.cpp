@@ -139,7 +139,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     if (bad.size() > 5) why += "; and " + std::to_string(bad.size() - 5) + " more";
     throw std::runtime_error(path + ": this build cannot run a file of this shape: " + why);
   }
-  if (!opt_.routing_profile) opt_.routing_profile = ENGINE_QWEN4EXP_ROUTING_PROFILE;
+  if (!opt_.routing_profile) opt_.routing_profile = ze::build_path(ENGINE_QWEN4EXP_ROUTING_PROFILE);
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
   const bool dflash = !opt_.draft_dir.empty() && is_dflash_dir(opt_.draft_dir);
   if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = read_mtp_shape(opt_.draft_dir, shape_, gguf_);

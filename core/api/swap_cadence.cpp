@@ -52,7 +52,8 @@ void SwapCadence::round(double ms) {
   plans_ = 0;
 }
 
-bool SwapCadence::due(uint32_t writers) const {
+bool SwapCadence::due(uint32_t writers, bool fixed_work) const {
+  if (fixed_work) return plans_ >= kMinPlans;
   const uint32_t least = writers > 1 ? kMaxPlans : kMinPlans;
   if (round_ms_ <= 0 || !fitted_) return plans_ >= least;
   return plans_ >= kMaxPlans || (plans_ >= least && missed_ms_ >= round_ms_);

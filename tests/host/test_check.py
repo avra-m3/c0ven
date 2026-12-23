@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tools import check, verify_pieces
+from tools import check, verify_judge, verify_pieces
 from tools import verify_metrics as vm
 from tools.check import (
     Client,
@@ -73,6 +73,10 @@ def test_piece_verdict_matches_uninterrupted_check(
         leg = run(arm, {s: 10 if arm == "A" else 8 for s in scenarios})
         leg.n = len(runner.runs) + 1
         leg.config = config
+        if config == "fixed":
+            leg.work["fixed"] = dict(plan_hash=1, experts_cached=1, deltas=dict.fromkeys(verify_judge.WORK_COUNTERS, 1))
+            leg.work["fixed"]["deltas"]["swapped_out_pages"] = 0
+            leg.requests[0].update(sha="same", finish="length")
         runner.runs.append(leg)
         return leg
 
@@ -100,7 +104,7 @@ def test_piece_verdict_matches_uninterrupted_check(
         passed: tuple[Path, ...] = ()
         worker = None
         name = "gpu"
-        for op in f"gpu matvec quick {operations} one-card".split():
+        for op in f"gpu matvec quick quick-fixed {operations} one-card".split():
             assert name == op
             worker = parse_check(monkeypatch, tmp_path / op, *args)
             if cached:
@@ -136,6 +140,7 @@ def test_decision_runs_edges_before_exit(tmp_path: Path, monkeypatch: pytest.Mon
         patch.object(runner, "preflight"),
         patch.object(runner, "step2", return_value=check.Step("GPU", "mock", "pass")),
         patch.object(runner, "_first_quick", return_value=legs),
+        patch.object(runner, "round", return_value=legs.copy()),
         patch.object(runner, "step5", return_value=check.Step("edges", "mock", "pass")) as edges,
         patch.object(runner, "summary"),
         patch("tools.check.head", return_value="revision"),

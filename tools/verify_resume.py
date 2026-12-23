@@ -11,7 +11,7 @@ from itertools import pairwise
 from pathlib import Path
 from typing import Literal
 
-from tools import check, verify_budget
+from tools import check, verify_budget, verify_metrics
 from tools.verify_budget import Case, Profile, groups
 from tools.verify_files import create as _create
 from tools.verify_files import digest as _digest
@@ -332,6 +332,7 @@ def _evidence(
     sequence = clock = first = -1
     processes: set[str] = set()
     runs: list[check.Run] = []
+    discarded: list[check.Run] = []
     identity = (1, plan.plan_id, attempt, block, config)
 
     def take(kind: str, scenario: str) -> check.Rec:
@@ -358,7 +359,7 @@ def _evidence(
         number = payload["run"]
         _require(type(number) is int and number > 0, "invalid run")
         if kind == "start":
-            _require(not runs or number == runs[-1].n + 1, "unexpected run")
+            _require(not last or number == last + 1, "unexpected run")
             runs.append(check.Run(number, arm, config, names))
         _require(number == runs[-1].n, "mixed runs")
         if kind in ("warm-up", "request"):
@@ -368,10 +369,14 @@ def _evidence(
             _require(row.get("request_instance") is None and row.get("mode") is None, "unexpected stream")
         return payload
 
-    for arm in "ABBA":
+    last = 0
+    retry = False
+    while len(runs) < 4:
+        arm = "ABBA"[len(runs)]
         leg = len(runs) + 1
         start = take("start", "server")
         run = runs[-1]
+        last = run.n
         command = contract.command_a if arm == "A" else contract.command_b
         _require(start["command"] == list(command) and start["scenarios"] == list(names), "different workload")
         if config == "one-card":
@@ -389,6 +394,7 @@ def _evidence(
             _require(Counter(r["stream"] for r in requests) == Counter(expected), "different requests")
             run.requests.extend(requests)
             counters = take("scenario_counters", name)
+            run.work[name] = counters.get("work", {})
             pid = counters["process_before"]
             _require(
                 type(pid) is str and bool(re.fullmatch("[0-9]+:[0-9]+", pid)) and pid == counters["process_after"],
@@ -402,6 +408,14 @@ def _evidence(
                 _require(str(snapshot["engine"]["pid"]) == pid.split(":")[0], "foreign snapshot")
                 _topology(snapshot["engine"]["cards"], profile)
             before, after = counters["before"]["core"], counters["after"]["core"]
+            if name == "fixed":
+                work = verify_metrics.scenario_work(
+                    verify_metrics.Snapshot(pid, before), verify_metrics.Snapshot(pid, after), fixed=True
+                )
+                expected_work = dict(
+                    asdict(work), plan_hash=after.get("plan_hash"), experts_cached=after.get("experts_cached")
+                )
+                _require(run.work[name] == expected_work, "fixed work does not match raw counters")
             _require("steps" in before or "rounds" in before, "missing engine counters")
             for key in ("rounds", "steps", "layer_drafts", "layer_accepted", "lookup_drafts", "lookup_accepted"):
                 if key in before or key in after:
@@ -426,9 +440,13 @@ def _evidence(
         else:
             _require(cache.is_dir() and not cache.is_symlink(), "missing leg cache")
             _require(_files_digest(_files(cache, experts_from=Path(plan.seed))) == after, "seed changed")
+        retry = check.retry_fixed(run, runs[0] if arm == "B" else None, retry=retry)
+        _require(outcome.get("discarded", False) is retry, "invalid swap retry")
+        if retry:
+            discarded.append(runs.pop())
     _require(next(rows, None) is None, "unexpected trailing events")
     _require((clock - first) / 1e9 <= end.elapsed, "inconsistent elapsed time")
-    _require(sum(r.swapped_pages for r in runs) <= end.pages, "inconsistent swap total")
+    _require(sum(r.swapped_pages for r in runs + discarded) <= end.pages, "inconsistent swap total")
     return artifacts, runs
 
 
@@ -794,7 +812,7 @@ def run_block(
         if over is None:
             return
         # A larger cap must not buy a failed arm another try. The round reports that failure next.
-        first = bound.runs[0]
+        first = next((r for r in bound.runs if not r.discarded), run)
         if run.failures or (run.arm == "B" and check.against_a(first, run)):
             return
         raise over

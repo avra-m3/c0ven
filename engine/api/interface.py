@@ -144,6 +144,8 @@ class OpenConfig:
     vocab_size: int
     deterministic: bool = False
     """ADR-0016's switches: no PCIe share of the misses, no adaptive swaps, no prefetching."""
+    fixed_work: bool = False
+    """Single-request check: use fixed costs and swap intervals. Report the plan hash."""
     draft_dir: str = ""
     """The drafter, a directory or a file as the model's setup finds it (models/<arch>/setup.py); empty: no
     drafting."""
@@ -462,6 +464,8 @@ class EngineStats:
     layer_stop_share: int = 0
     layer_stop_p: int = 0
     layer_stop_choice: int = 0
+    plan_hash: int = 0
+    """Ordered timing records without times since open, or zero outside the fixed-work check."""
 
 
 @dataclass(frozen=True, slots=True)

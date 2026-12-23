@@ -217,6 +217,7 @@ struct engine_ctx {
   engine::TrialPick trial_pick;
   uint64_t trial_choices = 0;
   engine::SwapCadence swap_cadence;  // when the next swap round is due; under mu
+  bool fixed_work = false;
   engine_stats stats{};  // the counters (include/engine_api.h); the model's are copied in at each plan's end
   uint64_t t_open = 0;
   bool retire_due = false;  // release invalidates the slot under mu; the engine thread retires its provider state
@@ -235,6 +236,10 @@ struct engine_ctx {
     events_cv.notify_all();
   }
   void record(engine_timing t) {
+    if (fixed_work) {
+      for (uint32_t word : {t.plan, t.kind, t.rows, t.misses})
+        stats.plan_hash = (stats.plan_hash ^ word) * 1099511628211ull;
+    }
     if (timing.size() == kTimingRing) timing.pop_front();
     timing.push_back(t);
     if (t.kind == ENGINE_TIMING_DECODE || t.kind == ENGINE_TIMING_ROUND) step_end_ns = t.end_ns;
@@ -1180,7 +1185,7 @@ struct engine_ctx {
             stats.draft_ns += t - step_end_ns;
           }
         }
-        idle_due = swaps;
+        idle_due = swaps && !fixed_work;
         // A swap round after a plan that ended a prompt, and otherwise once the time the CPU's misses have cost since
         // the last round reaches that round's time, within 4 to 16 plans of it (api/swap_cadence.h); 4 and 16 until
         // both are known, and 16 while several slots write. None while a prompt is read and no slot writes
@@ -1190,7 +1195,8 @@ struct engine_ctx {
         {
           std::lock_guard<std::mutex> lk(mu);
           swap_cadence.plan();
-          run_round = engine::swap_round_runs(prompt_ended, swap_cadence.due(writers), reading(), writing_slots());
+          run_round = engine::swap_round_runs(prompt_ended, swap_cadence.due(writers, fixed_work), reading(),
+                                              writing_slots());
         }
         uint64_t swapped = 0, swap_ns = 0;
         if (swaps && run_round) {
@@ -1457,6 +1463,11 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
       e->draft_min_p = config->draft_min_p;
     }
     e->swaps = opt.adapt_swaps;
+    e->fixed_work = (config->flags & ENGINE_CONFIG_FIXED_WORK) != 0;
+    if (e->fixed_work) {
+      e->window_times.freeze();
+      e->stats.plan_hash = 14695981039346656037ull;
+    }
     // The rounds until one chooses nothing, before any request: a load's first round can record the prompt path's copy
     // list again, and a request behind that round would wait for it.
     if (e->swaps) {
@@ -2175,7 +2186,8 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_stats, layer_accepted_1), ROW(engine_stats, layer_accepted_2), ROW(engine_stats, layer_accepted_3),
       ROW(engine_stats, layer_accepted_4), ROW(engine_stats, layer_accepted_5), ROW(engine_stats, layer_accepted_6),
       ROW(engine_stats, layer_accepted_7), ROW(engine_stats, layer_stop_max), ROW(engine_stats, layer_stop_share),
-      ROW(engine_stats, layer_stop_p), ROW(engine_stats, layer_stop_choice), SIZE(engine_stats),
+      ROW(engine_stats, layer_stop_p), ROW(engine_stats, layer_stop_choice), ROW(engine_stats, plan_hash),
+      SIZE(engine_stats),
       ROW(engine_slot_stats, steps), ROW(engine_slot_stats, rounds), ROW(engine_slot_stats, drafts),
       ROW(engine_slot_stats, accepted), ROW(engine_slot_stats, lookup_rounds), ROW(engine_slot_stats, lookup_drafts),
       ROW(engine_slot_stats, lookup_accepted), SIZE(engine_slot_stats),

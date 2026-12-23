@@ -348,7 +348,8 @@ def test_extended_admission_checks_every_configuration_and_policy(tmp_path: Path
         result = quick.admit(HOST, arm, arm)
     assert all(call.kwargs["deterministic"] == (call.args[1].checkpoints == 0) for call in opened.call_args_list)
     fits = {config: (left, right) for config, left, right in result.fits}
-    assert set(fits) == {"deployed", "same-tokens", "one-slot", "one-card"}
+    assert set(fits) == {"deployed", "fixed", "same-tokens", "one-slot", "one-card"}
+    assert fits["fixed"] == fits["deployed"]
     deployed, same, long, card = (fits[name][0] for name in ("deployed", "same-tokens", "one-slot", "one-card"))
 
     def shape(plan: MemoryPlan) -> tuple[int, int, int, int]:
@@ -380,17 +381,18 @@ def test_extended_admission_checks_every_configuration_and_policy(tmp_path: Path
         ("left", "right"),
         ("left", "right"),
         ("left", "right"),
+        ("left", "right"),
         ("left",),
     ]
     assert comparison.profiles[-1].affinity == "7"
-    assert comparison.block_profile(5).devices == ("left",)
+    assert comparison.block_profile(6).devices == ("left",)
     policy = quick.make_policy(result, transport="peer", build="release")
     row = parse(policy)
     assert row["profile"] == digest(encode(asdict(comparison.profile)))
     assert row["ordinals"] == [0, 1]
     assert row["claim"] is None
     assert row["objective"] == "no gain claimed"
-    assert row["suites"]["cases"] == ["short", "four", "mixed", "same-tokens", "long", "long-two", "one-card"]
+    assert row["suites"]["cases"] == ["short", "four", "mixed", "fixed", "same-tokens", "long", "long-two", "one-card"]
     assert "paired-kl" not in row["gates"]
 
 

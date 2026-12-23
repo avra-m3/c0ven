@@ -232,6 +232,8 @@ def _samples(source: Source) -> Iterable[tuple[str | None, str | None, Sample]]:
     for (run, arm, config), rows in processes.items():
         scenarios: dict[str | None, list[Row]] = {}
         ends = [row for row in rows if row.kind == "end"]
+        if config == "fixed" and any(row.data.get("discarded") for row in ends):
+            continue
         for row in rows:
             if row.kind in ("request", "aggregate"):
                 scenarios.setdefault(row.key.scenario, []).append(row)

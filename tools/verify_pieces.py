@@ -214,7 +214,7 @@ class _CheckPieces:
             runner.started = row["started"]
             if "step" in row:
                 return cast(T, check.Step(**row["step"]))
-            return cast(T, row.get("text", runs))
+            return cast(T, row.get("text", [r for r in runs if not r.discarded]))
         if not self.replaying:
             self.row["next"] = name
             raise _Pending

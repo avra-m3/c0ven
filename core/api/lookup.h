@@ -47,6 +47,8 @@ class Lookup {
 // seen yet as above. A width's second time replaces its first, which may hold the first run of the width's lists.
 class WindowTimes {
  public:
+  // Use synthetic costs for the single-request check, ignoring all timing samples.
+  void freeze();
   void add(uint32_t rows, double ms);
   // The time of a window of rows; 0 while no width has been seen.
   double ms(uint32_t rows) const;
@@ -55,6 +57,7 @@ class WindowTimes {
   static constexpr uint32_t kWidths = STEP_MAX_ROWS + 1;  // 0 to STEP_MAX_ROWS
   double ms_[kWidths] = {};
   uint32_t n_[kWidths] = {};
+  bool fixed_ = false;
 };
 
 // How the window of a step or round of several slots grows with its rows, apart from the routed experts the CPU

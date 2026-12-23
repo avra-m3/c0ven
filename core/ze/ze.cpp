@@ -2,6 +2,9 @@
 
 #include "library.h"
 
+#include <dlfcn.h>
+#include <filesystem>
+#include <link.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
@@ -407,11 +410,22 @@ std::string select_spirv_dir(const Card &card, const std::string &xe2_dir, const
   return dir;
 }
 
-Library::Library(Runtime &rt, std::string dir, std::string spirv_dir, std::string hpg_spirv_dir)
-    : rt_(rt),
-      dir_(std::move(dir)),
-      spirv_dir_(std::move(spirv_dir)),
-      hpg_spirv_dir_(std::move(hpg_spirv_dir)) {
+std::string build_path(const std::string &path) {
+  static const int anchor = 0;
+  Dl_info info{};
+  void *map = nullptr;
+  if (!dladdr1(&anchor, &info, &map, RTLD_DL_LINKMAP)) throw std::runtime_error("cannot locate core build");
+  // The main executable has an empty link-map name. Its dli_fname can be just argv[0] after a PATH search.
+  const char *file = *static_cast<link_map *>(map)->l_name ? info.dli_fname : "/proc/self/exe";
+  // Libraries and tools sit in core/ and tools/; statically linked tests sit in core/tests/.
+  auto dir = std::filesystem::canonical(file).parent_path();
+  if (dir.filename() == "tests") dir = dir.parent_path();
+  return (dir.parent_path() / path).lexically_normal().string();
+}
+
+Library::Library(Runtime &rt) : rt_(rt), dir_(build_path(ENGINE_KERNEL_DIR)) {
+  if (*ENGINE_KERNEL_SPIRV_DIR) spirv_dir_ = dir_ + "/" ENGINE_KERNEL_SPIRV_DIR;
+  if (*ENGINE_KERNEL_HPG_SPIRV_DIR) hpg_spirv_dir_ = dir_ + "/" ENGINE_KERNEL_HPG_SPIRV_DIR;
   const char *target = std::getenv("ENGINE_KERNEL_TARGET");
   const bool force = target && std::string(target) == "spirv";
   for (uint32_t c = 0; c < rt_.ncards(); c++) {

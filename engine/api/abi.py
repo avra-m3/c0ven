@@ -25,6 +25,7 @@ Version 26 adds the page class count and disk layout key.
 Version 27 reports host flag polling in `engine_card` and adds `kv_huge_bytes`, `checkpoint_huge_bytes` and
 `huge_fallback_bytes` to `engine_config`, and `arena_huge_bytes`, `kv_huge_bytes`,
 `checkpoint_huge_bytes` and `huge_pages_mapped_bytes` to `engine_info`.
+Version 28 adds `FIXED_WORK` and the timing records' `plan_hash` to `engine_stats`.
 """
 
 from __future__ import annotations
@@ -33,7 +34,7 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 
-ABI_VERSION = 27
+ABI_VERSION = 28
 
 MAX_CARDS = 8
 MAX_STOP = 8
@@ -69,6 +70,7 @@ class ConfigFlag(IntEnum):
     HUGETLB = 32
     LIMIT_HUGE_FALLBACK = 64
     HUGETLB_VISION = 128
+    FIXED_WORK = 256
 
 
 class CEventKind(IntEnum):
@@ -297,6 +299,7 @@ STATS_FIELDS = (
     "layer_stop_share",
     "layer_stop_p",
     "layer_stop_choice",
+    "plan_hash",
 )
 """`engine_stats`'s fields, in the header's order; all 64-bit counts."""
 

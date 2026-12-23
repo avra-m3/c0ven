@@ -283,18 +283,21 @@ def test_suite_selection_cases_and_contracts(
         plan = verify.load(out / "offline.json", digest(data))
     output = capsys.readouterr().out
     assert plan.inputs["suite"] == "extended"
-    assert plan.inputs["cases"] == ["short", "four", "mixed", "same-tokens", "long", "long-two", "one-card"]
+    assert plan.inputs["cases"] == ["short", "four", "mixed", "fixed", "same-tokens", "long", "long-two", "one-card"]
     assert plan.inputs["mandatory"] == plan.inputs["cases"]
     assert plan.inputs["target"] == 1800.0
     assert "ABBA block 1 (deployed)" in output
     assert "one-card: mandatory" in output
     assert "Mandatory overrun" in output
     configs = [block.cases[0].setup.config for block in plan.budget.blocks]
-    assert configs == ["deployed", "same-tokens", "one-slot", "deployed", "one-card"]
+    assert configs == ["deployed", "fixed", "same-tokens", "one-slot", "deployed", "one-card"]
     assert [case.workload for case in plan.budget.blocks[0].cases] == ["short", "four", "mixed"]
-    assert [len(contract.requests) for contract in plan.all_served] == [3, 1, 1, 1, 1]
+    assert [len(contract.requests) for contract in plan.all_served] == [3, 1, 1, 1, 1, 1]
+    assert plan.all_served[1].requests == plan.all_served[0].requests[:1]
+    assert "--engine-arg=--fixed-work" in plan.all_served[1].command_b
     assert [tuple(len(requests) for requests in contract.requests) for contract in plan.all_served] == [
         (1, 4, 4),
+        (1,),
         (6,),
         (1,),
         (2,),
@@ -309,20 +312,20 @@ def test_suite_selection_cases_and_contracts(
     ("extra", "cases", "mandatory", "target"),
     [
         (["--suite", "screen"], ["short"], ["short"], 240.0),
-        (["--suite", "standard"], ["short", "four", "mixed"], ["short", "four", "mixed"], 900.0),
+        (["--suite", "standard"], ["short", "four", "mixed", "fixed"], list(check.STANDARD), 900.0),
         (
             ["--suite", "standard", "--claim", "prompt"],
-            ["short", "four", "mixed", "long"],
-            ["short", "four", "mixed", "long"],
+            [*check.STANDARD, "long"],
+            [*check.STANDARD, "long"],
             900.0,
         ),
         (
             ["--suite", "standard", "--claim", "near-full"],
-            ["short", "four", "mixed", "long-two"],
-            ["short", "four", "mixed", "long-two"],
+            [*check.STANDARD, "long-two"],
+            [*check.STANDARD, "long-two"],
             900.0,
         ),
-        (["--suite", "standard", "--claim", "decode"], ["short", "four", "mixed"], ["short", "four", "mixed"], 900.0),
+        (["--suite", "standard", "--claim", "decode"], list(check.STANDARD), list(check.STANDARD), 900.0),
         (
             ["--suite", "investigation", "--cases", "one-card,long", "--target", "300"],
             ["long", "one-card"],
@@ -371,9 +374,9 @@ def test_investigation_needs_cases_and_target_and_skip_is_recorded(
         verify.main(args)
     with patch("tools.verify._commit", return_value="b" * 40):
         plan = verify.load(out / "offline.json", digest((out / "offline.json").read_bytes()))
-    assert plan.inputs["cases"] == ["short", "four"]
+    assert plan.inputs["cases"] == ["short", "four", "fixed"]
     assert plan.inputs["skips"] == {"mixed": "not affected"}
-    assert [case.workload for block in plan.budget.blocks for case in block.cases] == ["short", "four"]
+    assert [case.workload for block in plan.budget.blocks for case in block.cases] == ["short", "four", "fixed"]
     (tmp_path / "bad").mkdir()
     _, _, bad = _plan_args(
         tmp_path / "bad", "--claim", "decode", "--suite", "investigation", "--cases", "long", "--target", "60"
@@ -444,7 +447,7 @@ def test_scenario_requests_match_checked_runner(tmp_path: Path):
         def write(self, row: check.Rec) -> None:
             pass
 
-    for name in (*check.QUICK, "same-tokens", "long", "long-two", "one-card"):
+    for name in (*check.STANDARD, "same-tokens", "long", "long-two", "one-card"):
         client = FakeClient()
         with patch("tools.check.say"):
             check.run_scenario(name, cast(check.Client, client), messages, ref_dir)

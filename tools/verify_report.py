@@ -132,6 +132,10 @@ def _request_rows(events: Path, attempt: Rec, plan_id: str | None, runs: list[ch
             runs[-1].work[row["scenario"]] = payload.get("work", {})
         elif row["kind"] == "end":
             runs[-1].drafter = payload.get("actual_drafter")
+            if payload.get("discarded"):
+                runs[-1].discarded = True
+                if count := len(runs[-1].requests):
+                    del rows[-count:]
         if row["kind"] != "request":
             continue
         runs[-1].requests.append(payload)
@@ -156,6 +160,7 @@ def _request_rows(events: Path, attempt: Rec, plan_id: str | None, runs: list[ch
 
 
 def _fixed_group(runs: list[check.Run], inputs: Rec, policy: Rec) -> verify_judge.Decision:
+    runs = [r for r in runs if not r.discarded]
     if inputs.get("mock_port") is not None:
         for run in runs:
             run.configured = run.drafter = "off"
@@ -394,6 +399,8 @@ def _assessment(
     gaps: list[str],
     root: Path | None = None,
 ) -> Rec:
+    retries = sum(r.discarded for r in runs)
+    runs = [r for r in runs if not r.discarded]
     statuses = {d["regression"] for d in decisions}
     order = ("hard stop", "regression", "unfinished", "inconclusive", "no regression shown", "not compared")
     regression = next((s for s in order if s in statuses), "not assessed")
@@ -443,6 +450,7 @@ def _assessment(
         benefit=benefit,
         repeat=repeat,
         observations=observed,
+        swap_retries=retries,
         decisions=decisions,
         tested=done,
         missing=missing,
@@ -502,7 +510,7 @@ def write_check(runner: check.Check) -> None:
     complete = runner.verdict.startswith(("pass", "needs a decision"))
     gaps = [
         s
-        for s in (*check.QUICK, "long", "long-two", "one-card", "same-tokens")
+        for s in (*check.STANDARD, "long", "long-two", "one-card", "same-tokens")
         if not any(r.ran(s) and not r.failures for r in runner.runs)
     ]
     result = _assessment(

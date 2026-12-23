@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tools import check, check_pr, verify, verify_report
+from tools import check, check_pr, verify, verify_judge, verify_report
 from tools.verify_judge import DEFAULT_MARGIN, IDENTICAL, NEEDS_DECISION, SAME, UNKNOWN, impact, judge
 
 ROOT = Path(__file__).parent / "fixtures/checks"
@@ -33,6 +33,79 @@ def saved(name: str) -> list[check.Run]:
         elif "id" in row and row["scenario"] != "warm-up":
             rows.append(row)
     return runs
+
+
+def fixed_rounds() -> list[check.Run]:
+    # Replay the saved short request, supplying the counters absent from the public extract.
+    runs = saved("rounds")[:8]
+    for run in runs:
+        run.config, run.scenarios = "fixed", ("fixed",)
+        run.requests = [dict(run.requests[0], scenario="fixed", seconds=10.1 if run.arm == "B" else 10)]
+        counts: dict[str, int] = dict.fromkeys(verify_judge.WORK_COUNTERS, 0)
+        counts.update(rounds=10, layer_drafts=40, layer_accepted=30, swapped_out_pages=0)
+        run.work["fixed"] = dict(plan_hash=12, experts_cached=3, deltas=counts)
+    return runs
+
+
+def test_matching_work_uses_only_total_time_at_one_percent():
+    runs = fixed_rounds()
+    assert judge(runs[:4], UNKNOWN).repeat
+    result = judge(runs, UNKNOWN)
+    assert result.code == 1
+    assert set(result.overall) == {"seconds"}
+    assert result.overall["seconds"][0] == pytest.approx(1)
+    assert judge(runs, SAME).regression == "not compared"
+    for run in runs:
+        run.requests[0]["seconds"] = 10
+    assert judge(runs, UNKNOWN).code == 0
+    runs[2].work["fixed"]["deltas"]["swapped_out_pages"] = verify_judge.SWAP_RETRY
+    assert judge(runs, UNKNOWN).code == NEEDS_DECISION
+    del runs[2].work["fixed"]["deltas"]["swapped_out_pages"]
+    assert "Host swap readings unavailable" in judge(runs, UNKNOWN).notes
+
+
+def test_work_changes_prevent_timing_but_not_an_acceptance_failure():
+    runs = fixed_rounds()
+    runs[2].work["fixed"]["plan_hash"] += 1
+    runs[1].requests[0]["sha"] = "other"
+    result = judge(runs, UNKNOWN)
+    assert result.regression == "not compared"
+    assert result.differences == ["plan_hash", "sha"]
+    assert not result.overall
+    runs[1].work["fixed"]["deltas"]["layer_drafts"] += 1
+    assert "Lower draft acceptance" in judge(runs, UNKNOWN).notes
+    runs[1].work["fixed"]["deltas"]["layer_accepted"] -= 1
+    assert judge(runs, UNKNOWN).code == 1
+    for reason in (SAME, IDENTICAL):
+        observed = judge(runs, reason)
+        assert observed.code == 0
+        assert observed.regression == "not compared"
+        assert "layer_accepted" in observed.differences
+    runs[-1].work["fixed"]["deltas"]["round_misses"] += 1
+    varied = judge(runs, UNKNOWN)
+    assert varied.code == 0
+    assert "Baseline work varied" in varied.notes
+    runs[0].work.clear()
+    assert judge(runs, UNKNOWN).code == NEEDS_DECISION
+
+
+def test_fixed_report_lists_only_known_work_fields(tmp_path: Path):
+    runner = check.Check.__new__(check.Check)
+    runner.args = Namespace(model=Path("model.gguf"), claim=None, min_gain=0, margin=DEFAULT_MARGIN)
+    runner.out, runner.skip = tmp_path, {}
+    runner.key, runner.candidate = {"a": "1" * 40}, "2" * 40
+    runner.verdict = "pass"
+    runner.runs = fixed_rounds()[:4]
+    runner.runs[1].work["fixed"]["deltas"]["round_misses"] += 1
+    runner.decisions = [judge(runner.runs, UNKNOWN)]
+    runner.decisions[0].differences.append("private detail")
+    verify_report.write_check(runner)
+    text = (tmp_path / "pr.md").read_text()
+    assert "Work changed (round_misses). No time comparison." in text
+    assert "private detail" not in text
+    assert "+1.00%" not in text
+    assert "1% margin on total time" in text
+    assert "self-tuning" in text
 
 
 def test_saved_controls():
@@ -340,7 +413,7 @@ def test_affected_plan_and_partial_output(tmp_path: Path, capsys: pytest.Capture
         verify.main(args)
     capsys.readouterr()
     inputs = json.loads((out / "offline.json").read_bytes())["inputs"]
-    assert set(inputs["mandatory"]) == {*check.QUICK, "long", "long-two"}
+    assert set(inputs["mandatory"]) == {*check.STANDARD, "long", "long-two"}
     assert inputs["margin"] == 7
     verify.main(["report", str(out), "--format", "pr"])
     text = capsys.readouterr().out

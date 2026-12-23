@@ -40,9 +40,11 @@ target_include_directories(engine_core PRIVATE ${ENGINE_GGML_SRC_DIR})
 # The core links no ggml: each library below links one level's (cmake/ggml.cmake), and the tests the first level's.
 target_link_libraries(engine_core_build INTERFACE PkgConfig::LEVEL_ZERO Threads::Threads)
 target_link_libraries(engine_core PUBLIC engine_core_build PRIVATE engine_warnings)
-target_compile_definitions(engine_core_build INTERFACE ENGINE_KERNEL_DIR="${ENGINE_KERNEL_DIR}"
-                           ENGINE_KERNEL_SPIRV_DIR="${ENGINE_KERNEL_SPIRV_DIR}"
-                           ENGINE_KERNEL_HPG_SPIRV_DIR="${ENGINE_KERNEL_HPG_SPIRV_DIR}")
+target_compile_options(engine_core_build INTERFACE "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.")
+target_compile_definitions(engine_core_build INTERFACE ENGINE_KERNEL_DIR="kernels"
+                           ENGINE_KERNEL_SPIRV_DIR="${ENGINE_KERNEL_SPIRV_IP}"
+                           ENGINE_KERNEL_HPG_SPIRV_DIR="${ENGINE_KERNEL_HPG_SPIRV_IP}")
+target_link_libraries(engine_core PRIVATE ${CMAKE_DL_LIBS})
 # A command list called from a second thread while one is inside it throws (ze/ze.h, List). On in builds without NDEBUG.
 option(ENGINE_CHECK_LISTS "Check that one thread at a time calls each command list" OFF)
 

@@ -72,8 +72,14 @@ void Lookup::index(const std::vector<int32_t> &t) {
     if (indexed_ >= 2) ends_[key(t[indexed_ - 2], t[indexed_ - 1], t[indexed_])].push_back(indexed_);
 }
 
+void WindowTimes::freeze() {
+  // A fixed cost for the window and one unit for each extra row. Only ratios enter choose_drafts.
+  for (uint32_t i = 1; i < kWidths; i++) ms_[i] = 7 + i;
+  fixed_ = true;
+}
+
 void WindowTimes::add(uint32_t rows, double ms) {
-  if (rows == 0 || rows >= kWidths) return;
+  if (fixed_ || rows == 0 || rows >= kWidths) return;
   double &m = ms_[rows];
   m = n_[rows]++ < 2 ? ms : m + (ms - m) / 16;
 }

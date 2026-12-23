@@ -85,6 +85,7 @@ _NAMES = {
     "short",
     "four",
     "mixed",
+    "fixed",
     "long",
     "long-two",
     "one-card",
@@ -166,6 +167,14 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
         "not compared": "the serving code matched, so timings are for reference",
         "no regression shown": f"no group loss of {margin:g}% or more shown",
     }.get(result["regression"], "there is no speed verdict")
+    if any("Fewer drafts kept per window" in d["notes"] for d in result["decisions"]):
+        finding = "the fixed run kept fewer drafts per window"
+    elif any("Lower draft acceptance" in d["notes"] for d in result["decisions"]):
+        finding = "draft acceptance fell in the fixed run"
+    elif result["regression"] == "not compared" and any(d.get("differences") for d in result["decisions"]):
+        finding = "the work varied, so timings are for reference"
+    elif result["regression"] == "no regression shown" and any("fixed" in d["cases"] for d in result["decisions"]):
+        finding = "no regression shown in the groups compared"
     if claim and result["benefit"] != "improved":
         finding += "; speed claim not confirmed"
     summary: list[str] = []
@@ -193,6 +202,8 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
     visible: list[str] = []
     details: list[str] = []
     reasons: list[str] = []
+    if retries := result.get("swap_retries"):
+        reasons.append(f"Retried {int(retries)} fixed-work leg(s) after host swapping. Only replacements count.")
     changes: list[str] = []
     rounds = 0
     for decision in result["decisions"]:
@@ -211,7 +222,16 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
         ):
             reason = verify_judge.UNKNOWN
         reasons.append(f"{cases}: {reason}; {int(decision['rounds'])} ABBA round(s).")
-        for metric, label in (("decode_tps", "decode"), ("ttft", "first-token time")):
+        if cases == "fixed":
+            reasons.append(
+                "Fixed work: 1% margin on total time. This request misses self-tuning, parallel requests, "
+                "long prompts, one-card loads and memory pressure."
+            )
+            differences = [k for k in verify_judge.WORK_FIELDS if k in decision.get("differences", [])]
+            if differences:
+                label = "Baseline work varied" if "Baseline work varied" in decision["notes"] else "Work changed"
+                flags.append(f"fixed: {label} ({', '.join(differences)}). No time comparison.")
+        for metric, label in (("decode_tps", "decode"), ("ttft", "first-token time"), ("seconds", "total time")):
             if metric in decision.get("overall", {}):
                 loss, upper = decision["overall"][metric]
                 change = -float(loss) if metric == "decode_tps" else float(loss)
@@ -245,6 +265,16 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
                 reasons.append(f"{cases}: no acceptance rate where no drafts were verified.")
             elif note == "Long first token over 1% later":
                 flags.append("Long first token over 1% later.")
+            elif note in ("Work changed", "Baseline work varied"):
+                continue
+            elif note in (
+                "Fewer drafts kept per window",
+                "Lower draft acceptance",
+                "Host still swapping",
+                "Host swap readings unavailable",
+                "Missing work evidence",
+            ):
+                flags.append(f"fixed: {note}.")
             else:
                 flags.append(f"{cases}: missing or mismatched evidence. Check inputs and counters.")
         for data in decision["metrics"]:
@@ -258,13 +288,15 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
                 label += " " + request
             a, b = float(row.a), float(row.b)
             change = 100 * (b - a) if key in _RATES else 100 * (b / a - 1) if a else None
+            if cases == "fixed" and not decision.get("overall") and key in _TIMING:
+                change = None
             left, right = [
                 Range(2 * len(row.losses), value, float(lo), float(hi))
                 for (lo, hi), value in zip(row.ranges, (a, b), strict=True)
             ]
             sample = Measure(key, left, right, change, key not in (*_RATES, "accepted", "decode"))
             line = _row(label, sample)
-            if key in ("decode", "first_token"):
+            if key in ("decode", "first_token") and cases != "fixed":
                 sign = -1 if key == "decode" else 1
                 loss = 100 * sign * math.expm1(sign * mean(row.losses))
                 if reason not in verify_judge.UNCHANGED and loss >= margin:
@@ -272,7 +304,11 @@ def verification(report: dict[str, Any], head: str | None = None) -> str:
                 lo, hi = row.ranges[0]
                 if hi > 0 and (hi - lo) >= 0.10 * (hi if key == "decode" else lo):
                     reasons.append(f"{label} {_LABEL[key]}: baseline variation can hide a 10% loss.")
-            if key == "decode" or (row.scenario, row.metric) in (("long", "ttft"), ("long-two", "last")):
+            if key == "decode" or (row.scenario, row.metric) in (
+                ("long", "ttft"),
+                ("long-two", "last"),
+                ("fixed", "seconds"),
+            ):
                 visible.append(line)
             details.append(f"{line} {_span(key, left)} → {_span(key, right)} | {2 * len(row.losses)} |")
     for row in result["observations"]:

@@ -1,5 +1,6 @@
 // Host-only checks for Level Zero chip-family matching, SPIR-V directory selection, and peer-probe error handling.
 #include <stdexcept>
+#include <filesystem>
 #include <string>
 
 #include "test_util.h"
@@ -24,6 +25,8 @@ ze::Card card_with_ip(const char *name, uint32_t ip) {
 }  // namespace
 
 int main() {
+  EXPECT(std::filesystem::equivalent(ze::build_path("core/tests/ze_helpers_test"), "/proc/self/exe"),
+         "build paths resolve from the executable");
   EXPECT(!card_with_ip("none", 0).is_hpg(), "unreported ip must not match HPG");
   EXPECT(!card_with_ip("TGL", make_ip(12, 0, 0)).is_hpg(), "Tiger Lake (12.0.0) must not match HPG");
   EXPECT(!card_with_ip("DG1", make_ip(12, 10, 0)).is_hpg(), "DG1 (12.10.0) must not match HPG");
