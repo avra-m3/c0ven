@@ -643,18 +643,29 @@ accepted rows are committed, and the draft layer reads them and drafts again. Dr
 probability under the request's sampler is below 0.5. Drafts never change the tokens, because the main model samples
 every one.
 
-With the default DFlash 2 depth, each writer count has its own target and drafter times. A shared
-window counts each CPU expert once per layer when estimating cost, even when several rows use it.
-The public miss counters still count each row's misses. When there is room to draft, skipping drafts
-requires two timings of a plain step at that writer count and a predicted speed gain of at least 2%.
-The estimate for a plain step cannot fall below its unclamped observed mean target time.
-The scheduler times the even split first. Until it has measured a second width it tries larger and
-smaller splits in pairs, subject to the model's row limit. For example, if two writers each stop
-after two drafts, asking for three each gives no new timing. Asking for one each does.
-Both directions share six attempts, then one retry every 32nd eligible choice.
+With the default DFlash 2 depth, each writer count is priced from its own target times and those of the other counts
+([ADR-0103](adr/0103-price-draft-rounds-from-all-writer-counts.md)). `RoundTimes::over` takes the cost of a miss and
+the net time of each width from all shared rounds, and moves the net times by what this count's rounds take past them.
+A count with no rounds of its own can choose a wide split at once. Its own times outweigh the others' within a few
+rounds. The draft passes keep one table for all counts. A shared window counts each CPU expert once per layer when
+estimating cost, even when several rows use it. Those distinct misses are expected to grow as a power of the rows,
+between 0 and 1, fitted to recent rounds. The public miss counters still count each row's misses.
 
-`RoundTimes` limits the effect of latency spikes on the fit. The estimated cost of misses cannot
-exceed 75% of any timed width's mean duration. The plain-step guard uses the unclamped mean.
+When there is room to draft, skipping drafts requires two timings of a plain step at that writer count and a predicted
+speed gain of at least 2%. The estimate for a plain step cannot fall below its unclamped observed mean target time.
+A plain step that is priced that much faster but lacks its two timings is run to time it: at the first two choices
+that find it so, then at every 32nd.
+
+While fewer than two widths are timed for any count, the scheduler times the even split first. Until it has measured a
+second width it tries larger and smaller splits in pairs, subject to the model's row limit. For example, if two
+writers each stop after two drafts, asking for three each gives no new timing. Asking for one each does.
+Both directions share six attempts, then one retry every 32nd eligible choice. After that the trial of
+[ADR-0079](adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md) item 5 compares the even
+split and the wide count, with both starting level.
+
+`RoundTimes` limits the effect of latency spikes on the fit. It expects a round to take its width's mean and the cost
+of its misses past the width's mean misses, and holds back only what the round takes beyond that. The estimated cost
+of misses cannot exceed 75% of any timed width's mean duration. The plain-step guard uses the unclamped mean.
 `DraftOdds::layer_round` tracks requested, generated, verified and accepted drafts separately.
 A probability stop before the first draft counts as a failed attempt. A verification cut does not.
 
@@ -692,11 +703,13 @@ draft must be at most 5%. The core checks the first four eligible nonempty propo
 in full. It does not cut unless the requested block fits the mapped context and the output budget
 can hold the generated proposal plus its bonus.
 
-If no shorter prefix of at least two drafts has two timings, the core can probe a shorter width under
-the same confidence and capacity limits. It finishes a partial timing first, otherwise it tries the
-shortest safe prefix. Each attempt counts even if the timing is lost. After a pair of attempts the
-next 30 eligible checks cannot probe. Once a shorter width is measured, only the rate comparison
-can shorten verification.
+The core also tries shorter widths it does not choose, under the same confidence and capacity limits, so that one slow
+timing or none does not rule a width out for good. While no shorter prefix of at least two drafts has two timings, any
+may be tried. After that a width is due once 32 lone rounds have passed without it, or 128 where it has its two
+timings. The core finishes a partial timing first, then takes the shortest safe prefix without a timing, then the one
+timed longest ago. Each attempt counts even if the timing is lost. A second attempt may follow at once to finish a
+width's two timings, and the next 30 eligible checks of the request make none. A price interpolated between timed
+widths never shortens verification by itself.
 
 With the experimental CMake option `ENGINE_TERMINAL_FORK=ON`, a lone greedy Qwen4 writer without penalties
 can replace the last draft with a second candidate at an earlier position
@@ -709,7 +722,8 @@ A lone writing slot may draft from its own tokens instead: when its last tokens 
 the tokens that followed that run are drafts, up to 7. The round takes them when they give more tokens a millisecond
 than the draft layer's, by how often each source's drafts were accepted for the slot lately and by the times of the
 core's own windows of each width (`core/api/lookup.cpp`,
-[ADR-0041](adr/0041-drafts-from-the-slots-own-tokens.md)).
+[ADR-0041](adr/0041-drafts-from-the-slots-own-tokens.md)). Where the core may verify only a prefix of the DFlash 2
+proposal it holds, the lookup competes with that prefix and the tokens expected of it.
 
 The target binds a drafter from the [selected files](MODEL_FILES.md#pointing-the-engine-at-the-files), or none.
 The scheduler gives it confirmed target rows and a proposal budget through the
