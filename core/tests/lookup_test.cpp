@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <span>
 #include <vector>
 
 #include "api/lookup.h"
@@ -252,6 +253,8 @@ int main() {
     DraftOdds bad;
     for (int i = 0; i < 20; i++) bad.lookup_round(0, 3);
     EXPECT(choose_drafts(bad, 3, 3, 7, 8, w) == 0, "failing lookup");
+    // Drafts held that are scored one by one are worth what they are expected to give, not the slot's 2 a round.
+    EXPECT(choose_drafts(odds, 3, 3, 7, 8, w, 1.5) == 3 && choose_drafts(odds, 3, 3, 7, 8, w, 3.9) == 0, "scored drafts");
     // Without the draft layer's drafts (all below its probability) the choice is against one row alone.
     EXPECT(choose_drafts(odds, 0, 3, 7, 8, w) == 3, "no layer drafts");
     // Nothing timed yet: no lookup.
@@ -485,6 +488,18 @@ int main() {
     cold.add(12, 42, 0);
     EXPECT(cold.seen() == 2, "warm-up should reach seen()==2 in 4 rounds");
 
+    // A stall is held back. A round that misses explain is not, or the cost a miss would come out too low.
+    RoundTimes dear_misses;
+    for (int i = 0; i < 200; i++) {
+      const uint32_t m = i % 8 == 7 ? 500 : 80 + i % 5 * 10;
+      for (uint32_t r : {4u, 8u}) dear_misses.add(r, (r == 4 ? 8 : 10) + 0.1 * m, m);
+    }
+    EXPECT(std::fabs(dear_misses.miss_ms() - 0.1) < 0.01 && std::fabs(dear_misses.net(4) - 8) < 1 &&
+               std::fabs(dear_misses.net(8) - 10) < 1,
+           "rounds with many misses: %g %g %g", dear_misses.miss_ms(), dear_misses.net(4), dear_misses.net(8));
+    dear_misses.add(8, 300, 100);
+    EXPECT(dear_misses.net(8) < 13, "a stall with few misses: %g", dear_misses.net(8));
+
     // Two-writer warm-up progresses past width 6 ({2, 2}) by probing width 8 ({3, 3}) once width 6 is timed.
     RoundTimes two_w;
     const auto two = placed(2, {0.9});
@@ -530,6 +545,100 @@ int main() {
     EXPECT(dm2[2] > 0.45 && dm2[2] < 0.55, "biased 2nd-draft availability after trim: %g", dm2[2]);
   }
 
+  // The widths a lone writer does not verify are tried again now and then, whether slow once or never timed.
+  {
+    const auto play = [](RoundTimes &w, std::span<const double> match, const double (&true_ms)[9], uint32_t rounds) {
+      engine::SingleDrafts s;
+      std::vector<uint32_t> took(8);
+      for (uint32_t i = 0; i < rounds; i++) {
+        const uint32_t k = s.choose(match, w, 4);
+        took[k]++;
+        s.add(k, 0);
+        w.add(k + 1, true_ms[k + 1], 0);
+      }
+      return took;
+    };
+    // Five rows took 45 ms twice while the rest of the host was busy, and take 20.
+    const double weak[] = {.3, .3, .3, .3, .3, .3, .3};
+    const double five[] = {0, 0, 0, 40, 40, 20, 40, 40, 30};
+    RoundTimes slow_start;
+    for (int i = 0; i < 2; i++) slow_start.add(5, 45, 0);
+    for (int i = 0; i < 40; i++) slow_start.add(8, 30, 0);
+    auto took = play(slow_start, weak, five, 2000);
+    EXPECT(took[4] > 1000, "a width slow at first was cut to %u times", took[4]);
+    // Only seven rows are timed, by proposals that stopped there, and three take a third of the time.
+    const double steep[] = {0, 0, 0, 10, 15, 20, 25, 29, 30};
+    RoundTimes near_full;
+    for (int i = 0; i < 40; i++) near_full.add(i % 8 ? 8 : 7, i % 8 ? 30 : 29, 0);
+    took = play(near_full, weak, steep, 2000);
+    EXPECT(took[2] > 1000, "a width never timed was cut to %u times", took[2]);
+    // Only three rows are timed. This proposal's third draft may match, so it can be cut to three or more alone.
+    const double later[] = {.9, .9, .1, .1, .1, .1, .1};
+    RoundTimes shortest;
+    for (int i = 0; i < 40; i++) shortest.add(i % 8 ? 8 : 3, i % 8 ? 30 : 10, 0);
+    EXPECT(engine::SingleDrafts{}.choose(later, shortest, 4) == 7, "cut before calibration");
+    took = play(shortest, later, steep, 2000);
+    EXPECT(took[2] == 0 && took[3] > 1000, "a longer prefix was cut to %u times", took[3]);
+    // A price between timed widths does not cut by itself: the first cuts are the tries that time the width.
+    RoundTimes between;
+    for (int i = 0; i < 40; i++) between.add(i % 8 ? 8 : 3, i % 8 ? 30 : 10, 0);
+    engine::SingleDrafts s;
+    uint32_t cuts = 0;
+    for (int i = 0; i < 64; i++) {
+      const uint32_t k = s.choose(later, between, 4);
+      cuts += k < 7;
+      s.add(k, 0);
+      between.add(8, 30, 0);  // the tries' own times are lost
+    }
+    EXPECT(cuts > 0 && cuts <= 4, "%u cuts to widths without a time", cuts);
+    // Where every shorter width is slower, the tries cost at most one round in 32 once all are timed.
+    const double flat[] = {0, 0, 0, 40, 40, 40, 40, 40, 30};
+    RoundTimes full_best;
+    for (int i = 0; i < 40; i++) full_best.add(8, 30, 0);
+    play(full_best, weak, flat, 400);
+    took = play(full_best, weak, flat, 3200);
+    EXPECT(took[7] >= 3100 && took[7] < 3200, "%u of 3200 rounds in full", took[7]);
+  }
+
+  // Rows share experts, so the distinct misses grow more slowly than the rows: 60 rows^0.6 of 0.1 ms each here,
+  // with seven rounds of 8 rows to one of 5.
+  {
+    const auto misses = [](uint32_t r, double text) { return 60 * std::pow(r, 0.6) * text; };
+    RoundTimes w(true);
+    for (int i = 0; i < 400; i++) {
+      const uint32_t r = i % 8 ? 8 : 5;
+      const double m = misses(r, 0.8 + 0.1 * (i % 5));
+      w.add(r, 10 + r + 0.1 * m, (uint32_t)std::lround(m));
+    }
+    for (uint32_t r : {5u, 8u, 16u}) {
+      const double ms = 10 + r + 0.1 * misses(r, 1);
+      EXPECT(std::fabs(w.ms(r) - ms) < 0.03 * ms, "%u rows: %g, not %g", r, w.ms(r), ms);
+    }
+    // Misses that grow in proportion keep doing so.
+    RoundTimes same(true);
+    for (int i = 0; i < 40; i++) same.add(i % 2 ? 8 : 4, 30, i % 2 ? 800 : 400);
+    EXPECT(std::fabs(same.misses(16) - 1600) < 20, "in proportion: %g", same.misses(16));
+  }
+
+  // A number of slots without rounds of its own is priced by the others', and moves off them as its rounds come.
+  {
+    RoundTimes all(true), four(true);
+    for (int i = 0; i < 40; i++)
+      for (uint32_t r : {2u, 4u, 8u}) all.add(r, 10 + 2 * r, 0);
+    EXPECT(four.over(RoundTimes(true)).seen() == 0, "nothing seen");
+    const RoundTimes fresh = four.over(all);
+    EXPECT(fresh.seen() == 3 && std::fabs(fresh.ms(16) - 42) < 1e-6 && !fresh.timed(8), "others' times: %g",
+           fresh.ms(16));
+    // Its rounds take 10 ms more. One of 8 rows moves every width; many settle on its own times.
+    all.add(8, 36, 0), four.add(8, 36, 0);
+    const double first = four.over(all).ms(4) - all.ms(4);
+    EXPECT(first > 3 && first < 10, "one round: %g", first);
+    for (int i = 0; i < 40; i++)
+      for (uint32_t r : {4u, 8u}) all.add(r, 20 + 2 * r, 0), four.add(r, 20 + 2 * r, 0);
+    EXPECT(std::fabs(four.over(all).ms(4) - 28) < 0.5 && std::fabs(four.over(all).ms(8) - 36) < 0.5, "own times: %g %g",
+           four.over(all).ms(4), four.over(all).ms(8));
+  }
+
   // A cheap extrapolation of a plain step must not suppress every writer's proposals. Once measured,
   // a clear win can still select zero, while a marginal win keeps gathering acceptance evidence.
   {
@@ -545,9 +654,15 @@ int main() {
     w.add(4, 20, 0);
     EXPECT(choose(0.4, false) == v({0, 0, 0, 0}), "unguarded choice");
     EXPECT(choose(0.4, true) == v({1, 1, 1, 1}), "inferred plain step");
+    // It is worth timing: twice at once, then at every kTrialCheck-th choice that finds it so.
+    const auto priced = [&](double p) { return choose_shared_drafts(placed(4, {p}), 7, 8, w, dr, 0, nullptr, true); };
+    engine::RoundTrial trial;
+    uint32_t steps = 0;
+    for (uint32_t i = 0; i < 2 * engine::kTrialCheck; i++) steps += trial.plain(priced(0.1));
+    EXPECT(steps == 4 && !priced(1).plain, "plain steps to time: %u", steps);
     w.add(4, 25, 0);
     EXPECT(choose(0.58, true) == v({1, 1, 1, 1}), "marginal plain step");
-    EXPECT(choose(0.4, true) == v({0, 0, 0, 0}), "measured plain step");
+    EXPECT(choose(0.4, true) == v({0, 0, 0, 0}) && !priced(0.4).plain, "measured plain step");
     EXPECT(choose_shared_drafts(placed(8, {1}), 7, 8, w, dr, 0, nullptr, true).even == v({0, 0, 0, 0, 0, 0, 0, 0}),
            "no spare rows");
   }

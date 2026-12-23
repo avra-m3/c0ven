@@ -217,12 +217,10 @@ struct engine_ctx {
   bool adaptive_depth = false;
   engine::RoundTimes single_windows;  // lone verification, by rows actually checked and expert misses
   engine::WindowTimes single_blocks;  // lone proposal passes, by rows requested including the anchor
-  // Equal row counts can cost different amounts when split between different numbers of writers.
-  // The providers without adaptive depth share the original timing history at index zero.
-  struct SharedTimes {
-    engine::RoundTimes window;
-    engine::WindowTimes drafter;
-  } shared_times[ENGINE_MAX_STEP_SLOTS + 1];
+  // The windows of several slots, by their rows: every one at index zero and, with adaptive depth, each number of
+  // slots' own, which RoundTimes::over prices with the help of the rest. The draft layer's passes after them.
+  engine::RoundTimes shared_windows[ENGINE_MAX_STEP_SLOTS + 1];
+  engine::WindowTimes shared_drafter;
   // The wide count against the even split, by the number of slots; the trial's choice behind the drafts shared out
   // last; and the trial's choices so far, which number them. Under mu.
   engine::RoundTrial trials[ENGINE_MAX_STEP_SLOTS + 1];
@@ -496,6 +494,13 @@ struct engine_ctx {
     return pos + slots[s].asked < std::min(info.max_ctx, mapped_cells(s));
   }
 
+  // Whether a lone slot's round at pos, with room for k drafts, may verify fewer than it holds.
+  bool single_cuts(uint32_t s, uint32_t pos, uint32_t k) const {
+    const Slot &sl = slots[s];
+    return adaptive_depth && sl.single_block && !penalised(sl.settings) && k == sl.drafts.size() &&
+           single_fits(s, pos) && sl.settings.max_tokens - sl.generated > k && single_blocks.timed(1 + sl.asked);
+  }
+
   // Only a lone pass followed by its own verification measures a depth. A page boundary is not a rejection.
   void observe_single(uint32_t s, uint32_t verified, uint32_t accepted, uint64_t ns, uint32_t misses,
                       uint32_t fed_before, uint32_t gen_before, uint32_t emitted, int omitted_match = -1) {
@@ -534,11 +539,13 @@ struct engine_ctx {
         for (uint32_t j = 0; j <= d[i]; j++) next.push_back({rows[i].slot, rows[i].pos + 2 * STEP_MAX_RUN - j});
       return model->step_fits(next.data(), (uint32_t)next.size());
     };
-    const auto &times = shared_times[adaptive_depth && n <= ENGINE_MAX_STEP_SLOTS ? n : 0];
-    engine::SharedChoice c = engine::choose_shared_drafts(odds, draft_max, STEP_MAX_ROWS, times.window,
-                                                          times.drafter, shared_turns++, fits, adaptive_depth);
+    const engine::RoundTimes &all = shared_windows[0];
+    const engine::RoundTimes times = adaptive_depth && n <= ENGINE_MAX_STEP_SLOTS ? shared_windows[n].over(all) : all;
+    engine::SharedChoice c = engine::choose_shared_drafts(odds, draft_max, STEP_MAX_ROWS, times, shared_drafter,
+                                                          shared_turns++, fits, adaptive_depth);
     if (n > ENGINE_MAX_STEP_SLOTS) return c.even;
-    if (times.window.seen() < 2) return trials[n].warmup(c);
+    if (times.seen() < 2) return trials[n].warmup(c);
+    if (trials[n].plain(c)) return std::vector<uint32_t>(n, 0);
     if (c.wide.empty()) return c.even;
     const bool wide = trials[n].wide(c);
     trial_pick = {wide ? 1 : 0, n, wide ? c.wide_tokens : c.even_tokens, wide ? c.wide_ms : c.even_ms,
@@ -552,9 +559,9 @@ struct engine_ctx {
   // which the trial behind the round's drafts counts (arm, of arm_n slots; -1 for none). Under mu.
   void time_several(uint32_t rows, uint64_t t0, uint64_t t1, uint32_t misses, int arm = -1, uint32_t arm_n = 0) {
     const double drafter_ms = (now_ns() - t1) * 1e-6;
-    auto &times = shared_times[adaptive_depth ? writers : 0];
-    times.window.add(rows, (t1 - t0) * 1e-6, misses);
-    if (!adaptive_depth || requests.size() == writers) times.drafter.add(rows, drafter_ms);
+    shared_windows[0].add(rows, (t1 - t0) * 1e-6, misses);
+    if (adaptive_depth) shared_windows[writers].add(rows, (t1 - t0) * 1e-6, misses);
+    if (!adaptive_depth || requests.size() == writers) shared_drafter.add(rows, drafter_ms);
     if (arm >= 0) trials[arm_n].add_time(arm == 1, drafter_ms);
   }
 
@@ -900,8 +907,12 @@ struct engine_ctx {
         // (docs/adr/0041-drafts-from-the-slots-own-tokens.md).
         std::vector<int32_t> look =
             sl.lookup.drafts(sl.tokens, rows[0].token, STEP_MAX_RUN - 1, [this](int32_t t) { return media(t); });
-        const uint32_t take = engine::choose_drafts(sl.odds, (uint32_t)sl.drafts.size(), draft_max,
-                                                    (uint32_t)look.size(), STEP_MAX_RUN, window_times);
+        // Against the drafts the round would verify of those held, at what these are expected to give.
+        engine::SingleDrafts::Prefix held{(uint32_t)sl.drafts.size(), -1};
+        if (single_cuts(who[0], rows[0].pos, held.drafts))
+          held = sl.single.best(std::span(sl.match).first(held.drafts), single_windows, single_blocks.ms(1 + sl.asked));
+        const uint32_t take = engine::choose_drafts(sl.odds, held.drafts, draft_max, (uint32_t)look.size(),
+                                                    STEP_MAX_RUN, window_times, held.tokens);
         sl.lookup_round = take > 0;
         if (take) look.resize(take), sl.set_drafts(std::move(look), take, sl.draft_stop);
       }
@@ -1006,9 +1017,7 @@ struct engine_ctx {
     // Wait until lookup has declined and we know another writer did not join.
     Slot &held = slots[s];
     bool trimmed = false;
-    if (adaptive_depth && held.single_block && !penalised(held.settings) && k == drafts.size() &&
-        single_fits(s, p) && held.settings.max_tokens - held.generated > k &&
-        single_blocks.timed(1 + held.asked)) {
+    if (single_cuts(s, p, k)) {
       k = held.single.choose(std::span(held.match).first(k), single_windows, single_blocks.ms(1 + held.asked));
       trimmed = k < drafts.size();
     }
@@ -1532,6 +1541,10 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->info.checkpoint_layout = e->model->checkpoint_layout();
     if (e->drafter) {
       e->adaptive_depth = !config->draft_max && e->drafter->adaptive_block_depth();
+      if (e->adaptive_depth) {  // these windows are timed with the distinct misses
+        e->single_windows = engine::RoundTimes(true);
+        for (auto &w : e->shared_windows) w = engine::RoundTimes(true);
+      }
       e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_RUN - 1,
                                                    e->drafter->max_tokens()})
                                        : e->drafter->default_tokens();

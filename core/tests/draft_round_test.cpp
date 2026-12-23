@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <random>
 
 #include "api/open_engine.h"
 #include "cpu/features.h"
@@ -42,6 +43,11 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
   void promote_terminal() override { promoted = true; }
   bool fixed_drafts = false, lookup_prompt = false, any_window_target = false;
   uint32_t confidence_depth = 0, stop_after = 0;
+  // Where set, the milliseconds of a step or window by its rows, and the target's token at each position. The model
+  // then takes 16 rows. The drafts are the target's tokens with good_drafts, else as the depth above sets them.
+  uint64_t (*pass_ms)(uint32_t rows) = nullptr;
+  std::vector<int32_t> script;
+  bool good_drafts = false;
   Drafter *drafter() override { return provider.get(); }
   std::vector<std::vector<int32_t>> guesses;
   std::vector<Logits> target;
@@ -49,11 +55,19 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
   std::vector<Run> commits;
   std::vector<uint32_t> sources;
 
-  bool step_fits(const StepIn *, uint32_t n) const override { return n <= STEP_MAX_RUN; }
+  bool step_fits(const StepIn *, uint32_t n) const override {
+    return n <= (script.empty() ? STEP_MAX_RUN : STEP_MAX_ROWS);
+  }
 
   std::vector<Logits> step(const StepIn *rows, uint32_t n, bool window, StepInput) override {
     inputs.clear();
     for (uint32_t i = 0; i < n; i++) inputs.emplace_back(rows[i].slot, rows[i].pos, rows[i].token);
+    if (pass_ms) {
+      advance_clock_ms(pass_ms(n));
+      std::vector<Logits> out;
+      for (uint32_t i = 0; i < n; i++) out.push_back({{script.at(rows[i].pos + 1), 1}});
+      return out;
+    }
     if (window) {
       if (confidence_depth) advance_clock_ms(n == 8 ? 30 : 5 + 2 * n);
       else advance_clock_ms(5 + n);
@@ -121,6 +135,8 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
       EXPECT(it != runs.end(), "decode context and block must share a pass");
       std::vector<Logits> block{first(b.slot, b.pos - 1, it->row0 + it->n - 1)};
       for (uint32_t k = 1; k + 1 < b.n; k++) block.push_back(later(b.slot, b.pos - 1 + k));
+      if (good_drafts)
+        for (uint32_t k = 0; k < block.size(); k++) block[k] = {{script.at(b.pos + 1 + k), 1}};
       if (confidence_depth) {
         EXPECT(block.size() == confidence_depth, "shortened the DFlash mask block");
         if (stop_after) {
@@ -165,12 +181,12 @@ struct Writer {
   engine_settings settings{};
 };
 
-engine_ctx *open(uint32_t slots, uint32_t draft_max = 3) {
+engine_ctx *open(uint32_t slots, uint32_t draft_max = 3, uint32_t max_ctx = 64) {
   engine_config c{};
   c.model_path = "fake";
   c.slots = slots;
   c.draft_max = draft_max;
-  c.max_ctx = 64;
+  c.max_ctx = max_ctx;
   engine_ctx *e = nullptr;
   EXPECT(open_engine(&c, nullptr, &e, open_round_model, read_fake_clock) == ENGINE_OK, "open: %s",
          engine_last_error(nullptr));
@@ -402,6 +418,84 @@ void unequal_budgets(uint32_t limit = 3) {
   engine_close(e);
 }
 
+// n writers that each start from one token, with pages for the whole context. Scripted tokens do not repeat a run.
+void admit(engine_ctx *e, uint32_t from, uint32_t n) {
+  if (model->script.empty()) {
+    std::mt19937 rng(7);
+    for (int i = 0; i < 600; i++) model->script.push_back(rng() % 10);
+  }
+  engine_settings settings{};
+  settings.max_tokens = 500;
+  for (uint32_t s = from; s < from + n; s++) {
+    EXPECT(engine_admit(e, s, &settings, model->script.data(), 1) == ENGINE_OK, "admit %u", s);
+    run_plan(e, {s}, 512 / KV_PAGE_CELLS);
+  }
+}
+
+// Two writers have timed windows of up to 16 rows. Four that join take wide ones without timing their own first.
+void writers_share_times() {
+  engine_ctx *e = open(4, 0, 512);
+  model->fixed_drafts = model->good_drafts = true;
+  model->pass_ms = [](uint32_t rows) -> uint64_t { return 20 + rows; };
+  admit(e, 0, 2);
+  for (int i = 0; i < 20; i++) run_plan(e, {0, 1});
+  admit(e, 2, 2);
+  run_plan(e, {0, 1, 2, 3});  // the drafts each made alone
+  uint32_t wide = 0;
+  for (int i = 0; i < 4; i++) {
+    EXPECT(run_plan(e, {0, 1, 2, 3}).size() == model->inputs.size(), "a draft was rejected");
+    wide += model->inputs.size() > 8;
+  }
+  EXPECT(wide >= 3, "four writers took %u wide windows of 4", wide);
+  engine_close(e);
+}
+
+// No draft is accepted and a row is dear, so four writers do best without drafts, which only a plain step can show.
+void rejected_writers_stop() {
+  engine_ctx *e = open(4, 0, 512);
+  model->fixed_drafts = true;
+  model->pass_ms = [](uint32_t rows) -> uint64_t { return rows < 4 ? 14 + rows : 20 + 6 * (rows - 4); };
+  admit(e, 0, 4);
+  const auto before = stats(e);
+  for (int i = 0; i < 100; i++) EXPECT(run_plan(e, {0, 1, 2, 3}).size() == 4, "a wrong draft was accepted");
+  const auto after = stats(e);
+  EXPECT(after.undrafted_steps - before.undrafted_steps > 60, "drafted %llu rounds of 100 for nothing",
+         (unsigned long long)(after.rounds - before.rounds));
+  engine_close(e);
+}
+
+// Weak drafts are verified in part, in a cheap window. A repeat of the prompt that beats only the window of them all
+// does not displace them.
+void lookup_against_part() {
+  engine_ctx *e = open(1, 0, 256);
+  model->fixed_drafts = model->any_window_target = true;
+  model->confidence_depth = 7;
+  model->pass_ms = [](uint32_t rows) -> uint64_t { return rows == 8 ? 60 : rows < 4 ? 8 : 12; };
+  const std::vector<int32_t> repeat{1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 2, 4, 6, 8};
+  auto &script = model->script;
+  script = repeat;
+  for (int32_t t : {1, 3, 5, 7, 9, 2, 5}) script.push_back(t);
+  const uint32_t prompt = (uint32_t)script.size();
+  std::mt19937 rng(7);
+  // At this length no round with the repeat at hand is one that checks every draft.
+  for (int i = 0; i < 62; i++) script.push_back(rng() % 10);
+  script.insert(script.end(), repeat.begin(), repeat.end());
+  const uint32_t end = (uint32_t)script.size();
+  for (int i = 0; i < 16; i++) script.push_back(rng() % 10);
+  engine_settings settings{};
+  settings.max_tokens = 200;
+  EXPECT(engine_admit(e, 0, &settings, script.data(), prompt) == ENGINE_OK, "admit");
+  for (uint32_t i = 0; i < prompt; i++) run_plan(e, {0}, i ? 0 : 256 / KV_PAGE_CELLS);
+  uint32_t part = 0;
+  for (uint32_t i = prompt + 1; i < end; i++) {
+    EXPECT(run_plan(e, {0}).size() == 1, "the repeat was verified");
+    part += model->inputs.size() < 8;
+  }
+  EXPECT(part > 30 && stats(e).lookup_runs == 0, "%u windows of part, %llu of the repeat", part,
+         (unsigned long long)stats(e).lookup_runs);
+  engine_close(e);
+}
+
 void lookup_wins() {
   engine_ctx *e = open(1);
   model->fixed_drafts = model->lookup_prompt = true;
@@ -435,6 +529,9 @@ int main() {
     cold_start_always_full();
     cold_page_edge(4);
     cold_page_edge(5);
+    writers_share_times();
+    rejected_writers_stop();
+    lookup_against_part();
     join_and_leave(0);
     join_and_leave(7);
     unequal_budgets(0);

@@ -65,29 +65,40 @@ class WindowTimes {
 // fitted across the widths (each width's times against its misses), and a width's net time is its time less that
 // cost of its misses. The cost used is the fit less its standard error, and 0 while the rounds leave no spare to
 // measure that error by: a fit from few rounds with nearly the same misses is mostly noise, and a cost too high
-// leaves every width no net time and prices a window in proportion to its rows. A width's second round replaces its
-// first unless the second is more than 1.5x slower (in which case the second is clamped to 1.5x so a single jitter
-// spike cannot price the width out), and subsequent rounds clamp spikes above 1.85x the width's mean. Only a width
-// timed twice is seen. A width seen is never dearer than a wider one seen, and a width not seen is priced as
-// WindowTimes prices it. observed_ms() keeps the unclamped mean so conservative plain-step guards do not underprice
-// sustained latency increases.
+// leaves every width no net time and prices a window in proportion to its rows. A round is expected to take its
+// width's mean and the cost of its misses past the width's mean misses; what it takes past that is a stall, and
+// counts for at most 0.5x the mean in a width's second round and 0.85x in later ones. A second round within its limit
+// replaces the first. Only a width timed twice is seen. A width seen is never dearer than a wider one seen, and a
+// width not seen is priced as WindowTimes prices it. observed_ms() keeps the whole times, so that a plain step is not
+// priced under what it has taken.
+// Misses grow with the rows in proportion or, where a round counts an expert once however many rows need it
+// (distinct), as a power of the rows from 0 to 1, fitted to the rounds lately.
 class RoundTimes {
  public:
+  explicit RoundTimes(bool distinct = false) : distinct_(distinct) {}
   void add(uint32_t rows, double ms, uint32_t misses);
+  // These rounds' prices, helped by pool, the times of these rounds and others: pool's cost a miss, and pool's net
+  // times moved by what these rounds take past them, less so where they are few. timed, unsettled, observed_ms and
+  // age stay these rounds' own.
+  RoundTimes over(const RoundTimes &pool) const;
   // A window of rows' time without misses; 0 while no width has been seen.
   double net(uint32_t rows) const { return net_[std::min(rows, kWidths - 1)]; }
   // The time a miss adds, in milliseconds; 0 until the widths' misses differ and the rounds are enough to tell.
   double miss_ms() const { return miss_ms_; }
   // The misses a row of the rounds lately, of any width, decayed by 1/8 a round; 0 before the first.
   double misses_row() const { return misses_row_ < 0 ? 0 : misses_row_; }
-  // A window of rows' time with the misses a row of the rounds lately; 0 while no width has been seen.
-  double ms(uint32_t rows) const { return seen_ ? net(rows) + miss_ms_ * misses_row() * rows : 0; }
+  // The misses expected in a window of rows, from the rounds lately.
+  double misses(uint32_t rows) const;
+  // A window of rows' time with the misses expected in it; 0 while no width has been seen.
+  double ms(uint32_t rows) const { return seen_ ? net(rows) + miss_ms_ * misses(rows) : 0; }
   // A width is timed after two observations. A probe can finish a width with just one.
   uint32_t seen() const { return seen_; }
   bool timed(uint32_t rows) const { return rows > 0 && rows < kWidths && w_[rows].rounds >= 2; }
   bool unsettled(uint32_t rows) const { return rows > 0 && rows < kWidths && w_[rows].rounds == 1; }
   // The unclamped observed cost before fitting the price of a miss. Never infer a cheap plain step from wider rounds.
   double observed_ms(uint32_t rows) const { return timed(rows) ? w_[rows].raw_t / w_[rows].raw_n : 0; }
+  // The rounds of any width since the width's last; all of them where it has had none.
+  uint32_t age(uint32_t rows) const { return rounds_ - (rows < kWidths ? last_[rows] : 0); }
 
  private:
   static constexpr uint32_t kWidths = STEP_MAX_ROWS + 1;  // 0 to STEP_MAX_ROWS
@@ -97,10 +108,19 @@ class RoundTimes {
     double raw_n = 0, raw_t = 0;  // unclamped duration for conservative observed_ms()
     uint32_t rounds = 0;
   };
+  // The logs of the rounds' rows (x) and misses (y), decayed by 1/32 a round, for the power of the rows.
+  struct Growth {
+    double n = 0, x = 0, y = 0, xx = 0, xy = 0;
+    double power(double prior) const;
+  };
   void refresh();
+  void price(double (&at)[kWidths]);  // net_ from the widths' net times, 0 where not seen
   Sums w_[kWidths];
+  Growth growth_;
+  bool distinct_;
+  double power_ = 1, row_log_ = 0;  // row_log_: the mean log of the rows of the rounds behind misses_row_
   double net_[kWidths] = {}, miss_ms_ = 0, misses_row_ = -1;
-  uint32_t seen_ = 0;
+  uint32_t seen_ = 0, rounds_ = 0, last_[kWidths] = {};  // last_: rounds_ at the width's last round
 };
 
 // The places in a round of the draft layer's drafts whose acceptance DraftOdds keeps apart: the first kOddsPlaces.
@@ -149,8 +169,10 @@ struct DraftOdds {
 // its expected tokens (the row sampled last and the drafts accepted, the lookup's one after another with its
 // acceptance so far, the draft layer's at its mean) over its window's time. The lookup is offered as many drafts as
 // the draft layer makes and as many as a window holds.
+// layer_tokens is what a round of layer_drafts is expected to give, where the drafts at hand are scored one by one
+// (SingleDrafts::best); below 0, the row sampled last and the drafts accepted lately.
 uint32_t choose_drafts(const DraftOdds &odds, uint32_t layer_drafts, uint32_t draft_max, uint32_t lookup_drafts,
-                       uint32_t max_rows, const WindowTimes &times);
+                       uint32_t max_rows, const WindowTimes &times, double layer_tokens = -1);
 
 // The drafts each of several writing slots makes while no window is timed, and every kSharedCheck-th time.
 constexpr uint32_t kSharedDrafts = 2;
@@ -189,7 +211,8 @@ std::vector<uint32_t> split_drafts(const std::vector<DraftOdds> &slots, uint32_t
 // expected to make (place_drafts). Where k leaves some slots one draft more than others, split_drafts gives them
 // from first, and the core moves first on a choice at a time; so a slot's tokens and the round's time are their
 // means over the turns of split_drafts' close slots.
-// With guard_skip, a plain step must have been timed twice and beat drafting by at least 2%.
+// With guard_skip, a plain step must have been timed twice and beat drafting by at least 2%. One priced that much
+// faster and not timed twice is not taken as the even split; plain says that it is worth timing.
 // - even: the k with the most tokens a millisecond of a step of kEvenRows rows, and at least 1 while a slot's first
 //   draft has been checked in fewer than kFirstChecks rounds. Use kSharedDrafts while fewer than two widths are timed.
 // - wide: a k whose rows are more than kEvenRows, of a step of max_rows, that gives more tokens a millisecond in all
@@ -201,20 +224,35 @@ std::vector<uint32_t> split_drafts(const std::vector<DraftOdds> &slots, uint32_t
 struct SharedChoice {
   std::vector<uint32_t> even, wide, narrow;
   double even_tokens = 0, even_ms = 0, wide_tokens = 0, wide_ms = 0;
-  bool wide_ahead = false;
+  bool wide_ahead = false, plain = false;
 };
 SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t draft_max, uint32_t max_rows,
                                   const RoundTimes &window, const WindowTimes &drafter, uint32_t first = 0,
                                   const std::function<bool(const std::vector<uint32_t> &)> &fits = nullptr,
                                   bool guard_skip = false);
 
+// The choices after which RoundTrial and SingleDrafts time again what they do not take.
+constexpr uint32_t kTrialCheck = 32;
+
 // A lone DFlash writer always makes the full block. Choose how much of its proposal to verify.
 // A score estimates a match conditional on reaching that position, not acceptance of the whole prefix.
+// Only a prefix whose width is timed is taken for its price. The others that lose at most kTailRisk of the tail are
+// tried now and then, so that a slow first timing or none does not rule a width out for good: one attempt every
+// 4 * kSharedCheck checks of a request, a second right after it to finish a width's two timings. While no shorter
+// width is timed any may be tried; after that one not timed in the last kTrialCheck rounds, or in the last
+// 4 * kTrialCheck where it has its two timings.
 class SingleDrafts {
  public:
+  // drafts of a proposal and the tokens a round of them is expected to give, the row sampled last among them.
+  struct Prefix {
+    uint32_t drafts = 0;
+    double tokens = 1;
+  };
   void add(uint32_t verified, uint32_t accepted, uint32_t emitted = ~0u);
   double agreement() const;
-  // Choosing a cold probe spends the attempt even if the round cannot subsequently be timed.
+  // The prefix that choose takes where it tries none. Changes nothing.
+  Prefix best(std::span<const double> proposal, const RoundTimes &window, double block_ms) const;
+  // The drafts to verify. An attempt is spent even if the round cannot subsequently be timed.
   uint32_t choose(std::span<const double> proposal, const RoundTimes &window, double block_ms);
 
  private:
@@ -225,7 +263,7 @@ class SingleDrafts {
   uint32_t checks_ = 0;
   static constexpr double kTailRisk = 0.05;
   uint32_t probes_ = 0, next_probe_ = 0;
-  uint32_t probe(uint32_t n, const double *prefix, const RoundTimes &window);
+  bool may_cut(uint32_t n, const RoundTimes &window, double block_ms) const;
 };
 
 // The drafts each of several slots puts in a window of rows rows, of those it made: all of them where they fit; else
@@ -243,9 +281,10 @@ std::vector<uint32_t> window_drafts(const std::vector<uint32_t> &made, uint32_t 
 // round takes the arm whose estimate times its correction is the higher (the even split where the wide count is not
 // ahead), and every kTrialCheck-th choice the other (every kTrialCheck / 2-th while the other has fewer than
 // kTrialRounds rounds), so that its correction and its widths' times stay current.
-// Unpriced warm-up choices do not train either arm. The core keeps one trial per writer count.
+// A plain step worth timing (SharedChoice::plain) is taken at the first two choices that offer one, then at every
+// kTrialCheck-th.
+// Unpriced warm-up choices and plain steps do not train either arm. The core keeps one trial per writer count.
 constexpr uint32_t kTrialRounds = 8;
-constexpr uint32_t kTrialCheck = 32;
 constexpr uint32_t kColdProbes = 6;
 constexpr double kTrialDecay = 1.0 / 16;
 constexpr double kTrialPrior[2] = {1.0, 0.85};  // the even split's, the wide count's
@@ -255,6 +294,7 @@ class RoundTrial {
   std::vector<uint32_t> warmup(const SharedChoice &c);
   // Requires c.even_ms > 0 and c.wide_ms > 0. Use warmup() for unpriced choices.
   bool wide(const SharedChoice &c);  // true to take the wide split
+  bool plain(const SharedChoice &c);  // whether this choice times a plain step
   // A round's tokens and window, with its arm's estimates.
   void add_round(bool wide, double tokens, double ms, double est_tokens, double est_ms);
   void add_time(bool wide, double ms);  // the draft layer's pass after a round
@@ -263,7 +303,7 @@ class RoundTrial {
 
  private:
   double tokens_[2] = {}, ms_[2] = {}, est_tokens_[2] = {}, est_ms_[2] = {};
-  uint32_t rounds_[2] = {}, picks_ = 0, cold_picks_ = 0;
+  uint32_t rounds_[2] = {}, picks_ = 0, cold_picks_ = 0, plain_picks_ = 0;
 };
 
 // A RoundTrial's choice for the drafts of several slots: its arm (-1: none, 0: the even split, 1: the wide count), its
