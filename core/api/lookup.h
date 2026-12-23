@@ -256,7 +256,8 @@ constexpr uint32_t kTrialPriorRounds = 4;
 class RoundTrial {
  public:
   std::vector<uint32_t> warmup(const SharedChoice &c);
-  bool wide(const SharedChoice &c);  // this choice's: true for the wide count
+  // Requires c.even_ms > 0 and c.wide_ms > 0. Use warmup() for unpriced choices.
+  bool wide(const SharedChoice &c);  // true to take the wide split
   // A round's tokens and window, with its arm's estimates.
   void add_round(bool wide, double tokens, double ms, double est_tokens, double est_ms);
   void add_time(bool wide, double ms);  // the draft layer's pass after a round
