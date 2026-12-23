@@ -68,5 +68,7 @@ then so that a real time decides. An interpolated price alone never keeps the ch
 - Only the number of drafts verified changes. The target samples every token as before.
 - The attempts of items 4 and 5 go on for as long as the engine runs, at the rates given.
 - Four writers that start with no earlier round of several slots still time two splits before they choose by price.
-- `lookup_test` and `draft_round_test` check each item without a card. The change is not accepted until runs in
-  alternating order on the card are recorded.
+- On Qwen4 with four writers, a window accepts more drafts than with a separate table for each number of writers, and
+  fewer than with one table for all ([record](../measurements/MEASUREMENTS.md#2026-12-23-draft-round-prices)). This ADR
+  stays a draft while that holds ([ADR-0016](0016-how-a-change-is-judged.md) item 5).
+- `lookup_test` and `draft_round_test` check each item without a card.
