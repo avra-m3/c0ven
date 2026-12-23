@@ -168,6 +168,7 @@ struct Image {
 struct StepStats {
   uint32_t misses = 0;          // routed experts the CPU computed
   uint32_t layers_missed = 0;   // layers with at least one miss
+  uint32_t distinct_misses = 0;  // each CPU expert once per layer, even when several rows need it
 };
 
 struct NgramStats {

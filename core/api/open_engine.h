@@ -11,9 +11,11 @@
 namespace engine {
 
 using OpenModel = std::unique_ptr<Model> (*)(const std::string &path, const Options &opt);
+using TestClock = uint64_t (*)();
 
 // engine_open, the model from opener(config->model_path, the options from config) in place of open_model's. Errors
-// as engine_open's.
-engine_status open_engine(const engine_config *config, engine_info *info, engine_ctx **out, OpenModel opener);
+// as engine_open's. Optional clock overrides steady_clock for deterministic host tests.
+engine_status open_engine(const engine_config *config, engine_info *info, engine_ctx **out, OpenModel opener,
+                          TestClock clock = nullptr);
 
 }  // namespace engine

@@ -2,6 +2,7 @@
 // so that it is tested without a card.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -28,6 +29,11 @@ std::pair<int32_t, double> sample_p(const std::vector<Candidate> &cand, const en
 struct DraftSampling {
   engine_settings settings;
   std::vector<int32_t> history;  // penalty window through the sampled anchor
+  std::array<double, STEP_MAX_RUN - 1> confidence{};  // sampled probabilities, in proposal order
+  uint32_t count = 0;
+  double agreement = -1;  // negative unless a lone writer may choose a verification prefix
+  std::array<double, STEP_MAX_RUN - 1> match{};  // conditional on all earlier picks matching
+  int32_t previous = kNoToken;
 };
 
 class SampleProposals final : public ProposalSampler {
