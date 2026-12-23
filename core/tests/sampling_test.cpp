@@ -42,6 +42,28 @@ int main() {
     EXPECT(tok == 10 && std::fabs(p - 1.0 / sum) < 1e-12, "greedy: %d %g", tok, p);
   }
 
+  // Keep the probability under the request's sampler, only for picks actually proposed.
+  {
+    auto top = greedy();
+    top.temperature = 1;
+    top.top_k = 1;
+    std::vector<engine::DraftSampling> ds{{greedy(), {}}, {top, {}}};
+    ds[1].agreement = 0.5;
+    engine::SampleProposals proposals(ds, 0.5);
+    const std::vector<Candidate> tied{{10, 1}, {11, 1}};
+    EXPECT(proposals.pick(0, 0, tied) == 10 && proposals.pick(1, 0, tied) == 10, "proposal tokens");
+    EXPECT(proposals.pick(0, 1, {{1, 0}, {2, 0}, {3, 0}}) == engine::kNoToken, "probability stop");
+    EXPECT(ds[0].count == 1 && ds[0].confidence[0] == 0.5,
+           "greedy confidence or rejected token recorded");
+    EXPECT(ds[1].count == 1 && ds[1].confidence[0] == 1, "missing top-k in sampled confidence");
+    const double tied_match = ds[1].match[0];
+    EXPECT(proposals.pick(1, 1, tied) == 10 && ds[1].match[1] < tied_match, "ignored repeated draft");
+    EXPECT(proposals.pick(1, 2, {{11, 9}, {12, 1}}) == 11 && ds[1].match[2] > tied_match,
+           "top-k hid the difference between a tie and a clear leader");
+    EXPECT(proposals.pick(1, 3, {{10, 1}, {11, 1}, {12, 1}}) == 10 && ds[1].match[3] < tied_match,
+           "ignored entropy at equal margin");
+  }
+
   // A repeat penalty divides a positive logit: 5.0 / 1.1 = 4.55 falls below 4.9.
   {
     engine_settings s = greedy();

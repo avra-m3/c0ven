@@ -51,7 +51,11 @@ typedef struct {
   uint32_t checkpoints;        /* slot checkpoints held in host memory, each a slot's fixed state; 0: none */
   const char *routing_profile; /* the profile that chooses the cached experts; null: the engine's own */
   const char *mtp_dir;         /* drafter directory (docs/MODEL_FILES.md); null or empty: no drafting */
-  uint32_t draft_max;          /* drafts per round at most, 1-7; default: 3 for MTP, 7 for DFlash 2 */
+  uint32_t draft_max;          /* drafts per round at most, 1-7; 0: default (3 for MTP, up to 7 for DFlash 2).
+                                  For DFlash 2, a nonzero value disables confidence-based prefix selection for
+                                  a lone writer. Shared rounds then pool timings across writer counts, price CPU
+                                  expert misses per row and can skip drafts without two plain-step timings or
+                                  a predicted 2% speed gain. */
   float draft_min_p;           /* a draft is the request's sampler's pick from the drafter's candidates; drafting
                                   stops at one whose probability under the sampler is below this; default 0.5 */
   const char *vision_path;     /* the image encoder's file (the mmproj GGUF); null: no images. Needs the prompt path */
@@ -308,8 +312,8 @@ typedef struct {
                                   held fewer rows than its drafts */
   uint64_t layer_stop_p;       /* those that stopped at a draft below draft_min_p; the rest stopped at the context's
                                   end or the slot's pages */
-  uint64_t layer_stop_choice;  /* those that reached the fewer drafts the core chose for a round of several writing
-                                  slots, below the slot's share of the rows and draft_max */
+  uint64_t layer_stop_choice;  /* the core chose a shorter verification prefix or a draft count below both
+                                  draft_max and the slot's share of the rows */
   uint64_t plan_hash;          /* FIXED_WORK only: ordered timing records since open, without their times; else 0 */
 } engine_stats;
 

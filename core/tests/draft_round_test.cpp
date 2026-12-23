@@ -1,4 +1,8 @@
 // Level 1 (docs/TESTING.md): the native engine verifies scripted proposals against target logits on the host.
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+
 #include "api/open_engine.h"
 #include "cpu/features.h"
 #include "models/shared/qwen-family/dflash_drafter.h"
@@ -14,23 +18,34 @@ using Row = test::DraftToken;
 using test::run_plan;
 using Run = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // slot, position, original row, count
 
-enum class Graph { mtp, dflash };
+enum class Graph { mtp, dflash, dflash_attention };
 Graph graph;
 bool offer_sibling = false, spare_row = false;
+std::atomic<uint64_t> fake_clock_ns{1'000'000'000ULL};
+uint64_t read_fake_clock() { return fake_clock_ns.load(std::memory_order_relaxed); }
+void advance_clock_ms(uint64_t ms) { fake_clock_ns.fetch_add(ms * 1'000'000ULL, std::memory_order_relaxed); }
 
 struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::DflashPasses {
   explicit RoundModel(const Options &opt) : FakeModel(opt) {
     if (graph == Graph::mtp)
       provider = std::make_unique<qwen_family::MtpDrafter>(*this, opt.slots, opt.max_ctx, info().vocab);
-    else
+    else {
+      using qwen_family::DfFeature;
+      const auto feature = graph == Graph::dflash ? DfFeature::layer_mean : DfFeature::attention_input;
       provider = std::make_unique<qwen_family::DflashDrafter>(*this, opt.slots, opt.max_ctx, info().vocab,
-                                                          std::span<const uint32_t>{});
+                                                             std::span<const uint32_t>{}, feature);
+    }
   }
   std::unique_ptr<Drafter> provider;
   bool promoted = false;
-  bool terminal_forks() const override { return graph == Graph::dflash; }
+  bool terminal_forks() const override { return graph != Graph::mtp; }
   void promote_terminal() override { promoted = true; }
-  bool fixed_drafts = false, lookup_prompt = false;
+  uint32_t swap_round(uint32_t, bool) override {
+    advance_clock_ms(1);  // The engine counts a swap round only when it took time.
+    return 0;
+  }
+  bool fixed_drafts = false, lookup_prompt = false, any_window_target = false;
+  uint32_t confidence_depth = 0, stop_after = 0;
   bool timed = false, slow_windows = false;
   Drafter *drafter() override { return provider.get(); }
   std::vector<std::vector<int32_t>> guesses;
@@ -45,13 +60,17 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
     inputs.clear();
     for (uint32_t i = 0; i < n; i++) inputs.emplace_back(rows[i].slot, rows[i].pos, rows[i].token);
     if (timed) {
-      if (window == slow_windows) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      advance_clock_ms(window == slow_windows ? 10 : 1);
       return std::vector<Logits>(n, {{12, 1}});
     }
     if (window) {
+      if (confidence_depth) advance_clock_ms(n == 8 ? 30 : 5 + 2 * n);
+      else advance_clock_ms(5 + n);
+      if (any_window_target) return std::vector<Logits>(n, {{12, 1}});
       EXPECT(n == target.size(), "window has %u rows, expected %zu", n, target.size());
       return target;
     }
+    advance_clock_ms(5);
     if (lookup_prompt) return {{{12, 1}}};
     EXPECT(n == 1 && rows[0].pos < 2, "expected a priming step");
     return {{{(int32_t)(6 * rows[0].slot + rows[0].pos + 1), 1}}};
@@ -104,12 +123,35 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
         sources.push_back(i);
         successors.emplace_back(r.slot, r.pos, k + 1 < run.n ? view.rows[i + 1].token : run.successor);
       }
+    advance_clock_ms(2);
     qwen_family::DfCandidates out;
     for (const auto &b : blocks) {
       const auto it = std::find_if(runs.begin(), runs.end(), [&](const auto &r) { return r.sequence.slot == b.slot; });
       EXPECT(it != runs.end(), "decode context and block must share a pass");
       std::vector<Logits> block{first(b.slot, b.pos - 1, it->row0 + it->n - 1)};
       for (uint32_t k = 1; k + 1 < b.n; k++) block.push_back(later(b.slot, b.pos - 1 + k));
+      if (confidence_depth) {
+        EXPECT(block.size() == confidence_depth, "shortened the DFlash mask block");
+        if (stop_after) {
+          for (size_t i = 0; i < block.size(); i++) {
+            if (i >= stop_after) block[i] = {{9, 1}, {10, 1}, {11, 1}};
+            else if (b.pos == 1) block[i] = {{10, 1}};
+            else block[i] = {{10, 1}, {11, 1}};
+          }
+        } else if (any_window_target) {
+          for (size_t i = 0; i < block.size(); i++) block[i] = {{10, 1}, {11, 1}};
+        } else if (b.pos <= 6) {
+          for (size_t i = 0; i < block.size(); i++) {
+            if ((b.pos == 2 || b.pos == 3) && i >= 3)
+              block[i] = {{9, 1}, {10, 1}, {11, 1}};  // early stop supplies a four-row timing
+            else
+              block[i] = {{10, 1}, {11, 1}};
+          }
+        } else {
+          // Distinct certain tokens (not consecutive repeats) represent a confident block.
+          for (size_t i = 0; i < block.size(); i++) block[i] = {{1 + (int32_t)i, 1}};
+        }
+      }
       if (offer_sibling && b.pos == 2 && block.size() == 3) {
         block[1] = {{5, 0.1f}, {7, 0}};
         block[2] = spare_row ? Logits{{6, 0.2f}, {8, 0}, {9, 0}} : Logits{{6, 0.2f}, {8, 0}};
@@ -132,15 +174,16 @@ struct Writer {
   engine_settings settings{};
 };
 
-engine_ctx *open(uint32_t slots, uint32_t flags = 0) {
+engine_ctx *open(uint32_t slots, uint32_t draft_max = 3, uint32_t flags = 0) {
   engine_config c{};
   c.flags = flags;
   c.model_path = "fake";
   c.slots = slots;
-  c.draft_max = 3;
+  c.draft_max = draft_max;
   c.max_ctx = 64;
   engine_ctx *e = nullptr;
-  EXPECT(open_engine(&c, nullptr, &e, open_round_model) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
+  EXPECT(open_engine(&c, nullptr, &e, open_round_model, read_fake_clock) == ENGINE_OK, "open: %s",
+         engine_last_error(nullptr));
   return e;
 }
 
@@ -150,8 +193,8 @@ engine_stats stats(engine_ctx *e) {
   return value;
 }
 
-engine_ctx *prime(std::initializer_list<Writer> writers) {
-  engine_ctx *e = open((uint32_t)writers.size());
+engine_ctx *prime(std::initializer_list<Writer> writers, uint32_t limit = 3) {
+  engine_ctx *e = open((uint32_t)writers.size(), limit);
   uint32_t s = 0;
   const int32_t prompt = 6;
   // Prime each writer alone so its guesses do not depend on measured round times.
@@ -174,6 +217,121 @@ engine_settings seeded() {
   s.penalty_present = 8;
   s.penalty_last_n = 4;
   return s;
+}
+
+// Only verification gets shorter. After a run of weak picks the next certain block must still fit in one pass.
+void single_depth(uint32_t limit, uint32_t length = 56, uint32_t flags = 0) {
+  engine_ctx *e = open(1, limit, flags);
+  model->fixed_drafts = true;
+  model->confidence_depth = limit ? limit : 7;
+  const int32_t prompt = 6;
+  engine_settings settings{};
+  settings.temperature = 1;
+  settings.max_tokens = length;
+  EXPECT(engine_admit(e, 0, &settings, &prompt, 1) == ENGINE_OK, "admit");
+  run_plan(e, {0}, 5);  // room for a full window even at the last anchor
+  const uint32_t full = limit ? limit : 7;
+  const bool trim = !limit && length == 56 && !(flags & ENGINE_CONFIG_FIXED_WORK);
+  for (uint32_t i = 0; i < 7; i++) {
+    const uint32_t depth = (i == 1 || i == 2 || (trim && i == 5)) ? 3 : full;
+    model->target.assign(1 + depth, {{12, 1}});
+    if (i == 5) {
+      // Seed zero picks 11, 10, 11 at positions 7-9. The fourth target pick is the bonus
+      // after a cut, or the replacement for the fourth draft at a fixed depth.
+      model->target[0] = model->target[2] = {{11, 1}};
+      model->target[1] = {{10, 1}};
+      EXPECT((run_plan(e, {0}) == std::vector<Row>{{0, 7, 11}, {0, 8, 10}, {0, 9, 11}, {0, 10, 12}}),
+             "lost the accepted prefix or its bonus");
+      continue;
+    }
+    const auto tokens = run_plan(e, {0});
+    EXPECT((tokens == std::vector<Row>{{0, i == 6 ? 11u : i + 2, 12}}), "wrong token at round %u", i);
+  }
+  const auto st = stats(e);
+  EXPECT(st.layer_accepted == 3 && st.layer_stop_choice == (trim ? 1u : 0u) &&
+         st.layer_stop_max == (trim ? 4u : 5u) && st.layer_stop_p == 2,
+         "wrong reasons for stopping at limit %u", limit);
+  engine_close(e);
+}
+
+// Even when proposals never stop early on probability, solo cold-start probes a confidence-safe shorter width
+// and begins adapting once two widths are timed.
+void cold_start_always_full() {
+  engine_ctx *e = open(1, 0);
+  model->fixed_drafts = true;
+  model->confidence_depth = 7;
+  model->any_window_target = true;
+  const int32_t prompt = 6;
+  engine_settings settings{};
+  settings.temperature = 1;
+  settings.max_tokens = 48;
+  EXPECT(engine_admit(e, 0, &settings, &prompt, 1) == ENGINE_OK, "admit");
+  run_plan(e, {0}, 16);
+  for (uint32_t i = 0; i < 12; i++) run_plan(e, {0});
+  const auto st = stats(e);
+  EXPECT(st.layer_stop_p == 0 && st.layer_stop_choice >= 4, "cold start never adapted: choice=%llu p=%llu",
+         (unsigned long long)st.layer_stop_choice, (unsigned long long)st.layer_stop_p);
+  engine_close(e);
+}
+
+// At anchors 9..11 the four generated drafts fit in 16 cells but the seven requested do not.
+// With a fifth page the same proposal can supply a second timing.
+void cold_page_edge(uint32_t pages) {
+  engine_ctx *e = open(1, 0);
+  model->fixed_drafts = true;
+  model->confidence_depth = 7;
+  model->stop_after = 4;
+  const int32_t prompt = 6;
+  engine_settings settings{};
+  settings.temperature = 1;
+  settings.max_tokens = 48;
+  EXPECT(engine_admit(e, 0, &settings, &prompt, 1) == ENGINE_OK, "admit");
+  run_plan(e, {0}, pages);
+  model->target = {{{10, 1}}, {{10, 1}}, {{10, 1}}, {{12, 1}}, {{12, 1}}};
+  EXPECT(run_plan(e, {0}).size() == 4, "expected three matches and the replacement");
+  model->any_window_target = true;
+  for (int i = 0; i < 7; i++) run_plan(e, {0});
+  const auto cuts = stats(e).layer_stop_choice;
+  EXPECT(pages == 4 ? cuts == 0 : cuts >= 2, "page-edge probes: %u pages, %llu cuts", pages, (unsigned long long)cuts);
+  engine_close(e);
+}
+
+// Both writers bring full proposals to the join. Their survivor first uses its shared proposal.
+void join_and_leave(uint32_t limit) {
+  engine_ctx *e = open(2, limit);
+  model->fixed_drafts = true;
+  const int32_t prompt = 6;
+  engine_settings settings{};
+  settings.temperature = 1;
+  settings.max_tokens = 56;
+  for (uint32_t s : {0u, 1u}) {
+    EXPECT(engine_admit(e, s, &settings, &prompt, 1) == ENGINE_OK, "admit %u", s);
+    run_plan(e, {s}, 16);
+    model->any_window_target = !limit;
+    model->target.assign(8, {{12, 1}});
+    for (uint32_t i = 0; i < (s ? 1u : 5u); i++) run_plan(e, {s});
+    model->any_window_target = false;
+  }
+
+  // The model fits eight rows: three guesses each.
+  EXPECT((run_plan(e, {0, 1}) == std::vector<Row>{{0, 7, 12}, {1, 3, 12}}), "join changed the tokens");
+  const auto second = std::find_if(model->inputs.begin(), model->inputs.end(),
+                                   [](Row r) { return std::get<0>(r) == 1; });
+  EXPECT(second - model->inputs.begin() == 4, "wrong split on joining");
+  model->target.assign(6, {{12, 1}});
+  EXPECT((run_plan(e, {0, 1}) == std::vector<Row>{{0, 8, 12}, {1, 4, 12}}), "pair changed the tokens");
+  EXPECT(std::get<0>(model->inputs[2]) == 0 && std::get<0>(model->inputs[3]) == 1, "expected two drafts each");
+
+  EXPECT(engine_release(e, 0) == ENGINE_OK, "release first writer");
+  model->target.assign(3, {{12, 1}});
+  run_plan(e, {1});  // still holds the shared proposal
+  model->any_window_target = !limit;
+  for (uint32_t i = 0; i < 5; i++) {
+    model->target.assign(8, {{12, 1}});
+    EXPECT((run_plan(e, {1}) == std::vector<Row>{{1, 6 + i, 12}}), "wrong survivor token %u", i);
+  }
+  model->any_window_target = false;
+  engine_close(e);
 }
 
 void unequal_windows(int32_t poison) {
@@ -236,8 +394,8 @@ void partial_window() {
   engine_close(e);
 }
 
-void unequal_budgets() {
-  engine_ctx *e = prime({{{3}}, {{9}}, {{15}}});
+void unequal_budgets(uint32_t limit = 3) {
+  engine_ctx *e = prime({{{3}}, {{9}}, {{15}}}, limit);
   model->fixed_drafts = true;
   model->target.assign(6, {{0, 1}});
   run_plan(e, {0, 1, 2});  // All three reject. Eight rows leave five proposals for the next round.
@@ -274,7 +432,7 @@ void lookup_wins() {
 }
 
 void fixed_work(bool slow_windows) {
-  engine_ctx *e = open(1, ENGINE_CONFIG_SWAPS | ENGINE_CONFIG_FIXED_WORK);
+  engine_ctx *e = open(1, 3, ENGINE_CONFIG_SWAPS | ENGINE_CONFIG_FIXED_WORK);
   model->timed = model->fixed_drafts = true;
   model->slow_windows = slow_windows;
   // The sampled 12 completes a repeat with seven known successors. With only single rows timed,
@@ -302,6 +460,21 @@ void fixed_work(bool slow_windows) {
 int main() {
   if (auto missing = engine::missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
     return test::skip("CPU lacks " + missing);
+  for (Graph g : {Graph::dflash, Graph::dflash_attention}) {
+    graph = g;
+    single_depth(0);
+    single_depth(0, 12);
+    single_depth(0, 56, ENGINE_CONFIG_FIXED_WORK);
+    single_depth(7);
+    single_depth(4);
+    cold_start_always_full();
+    cold_page_edge(4);
+    cold_page_edge(5);
+    join_and_leave(0);
+    join_and_leave(7);
+    unequal_budgets(0);
+    unequal_budgets(7);
+  }
   for (Graph g : {Graph::mtp, Graph::dflash}) {
     graph = g;
     unequal_windows(0);

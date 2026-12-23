@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -52,6 +53,7 @@ class WindowTimes {
   void add(uint32_t rows, double ms);
   // The time of a window of rows; 0 while no width has been seen.
   double ms(uint32_t rows) const;
+  bool timed(uint32_t rows) const { return rows < kWidths && n_[rows] >= 2; }
 
  private:
   static constexpr uint32_t kWidths = STEP_MAX_ROWS + 1;  // 0 to STEP_MAX_ROWS
@@ -60,16 +62,18 @@ class WindowTimes {
   bool fixed_ = false;
 };
 
-// How the window of a step or round of several slots grows with its rows, apart from the routed experts the CPU
+// How the window of a step or round grows with its rows, apart from the routed experts the CPU
 // computes in it. A miss costs about the same whatever the window's width, while the misses a row change with the
 // slots' text, so each width keeps its times and misses (decayed by 1/16 a round of the width), one cost a miss is
 // fitted across the widths (each width's times against its misses), and a width's net time is its time less that
 // cost of its misses. The cost used is the fit less its standard error, and 0 while the rounds leave no spare to
 // measure that error by: a fit from few rounds with nearly the same misses is mostly noise, and a cost too high
 // leaves every width no net time and prices a window in proportion to its rows. A width's second round replaces its
-// first, which may hold the first run of the width's lists,
-// and only a width timed twice is seen. A width seen is never dearer than a wider one seen, and a width not seen is
-// priced as WindowTimes prices it.
+// first unless the second is more than 1.5x slower (in which case the second is clamped to 1.5x so a single jitter
+// spike cannot price the width out), and subsequent rounds clamp spikes above 1.85x the width's mean. Only a width
+// timed twice is seen. A width seen is never dearer than a wider one seen, and a width not seen is priced as
+// WindowTimes prices it. observed_ms() keeps the unclamped mean so conservative plain-step guards do not underprice
+// sustained latency increases.
 class RoundTimes {
  public:
   void add(uint32_t rows, double ms, uint32_t misses);
@@ -81,14 +85,19 @@ class RoundTimes {
   double misses_row() const { return misses_row_ < 0 ? 0 : misses_row_; }
   // A window of rows' time with the misses a row of the rounds lately; 0 while no width has been seen.
   double ms(uint32_t rows) const { return seen_ ? net(rows) + miss_ms_ * misses_row() * rows : 0; }
-  // The widths seen so far.
+  // A width is timed after two observations. A probe can finish a width with just one.
   uint32_t seen() const { return seen_; }
+  bool timed(uint32_t rows) const { return rows > 0 && rows < kWidths && w_[rows].rounds >= 2; }
+  bool unsettled(uint32_t rows) const { return rows > 0 && rows < kWidths && w_[rows].rounds == 1; }
+  // The unclamped observed cost before fitting the price of a miss. Never infer a cheap plain step from wider rounds.
+  double observed_ms(uint32_t rows) const { return timed(rows) ? w_[rows].raw_t / w_[rows].raw_n : 0; }
 
  private:
   static constexpr uint32_t kWidths = STEP_MAX_ROWS + 1;  // 0 to STEP_MAX_ROWS
   struct Sums {
     // weight, misses, ms, misses squared, misses times ms, ms squared
     double n = 0, m = 0, t = 0, mm = 0, mt = 0, tt = 0;
+    double raw_n = 0, raw_t = 0;  // unclamped duration for conservative observed_ms()
     uint32_t rounds = 0;
   };
   void refresh();
@@ -118,9 +127,11 @@ struct DraftOdds {
   double place_made[kOddsPlaces] = {}, place_tried[kOddsPlaces] = {};
   uint32_t first_checks = 0;  // the rounds that tried or checked the first place
   void lookup_round(uint32_t accepted, uint32_t drafts);
-  // A round of the draft layer's drafts, of which it checked drafts and accepted accepted. asked is the drafts the
-  // round asked of the draft layer, which may have made fewer; 0 where the round does not say.
-  void layer_round(uint32_t accepted, uint32_t drafts, uint32_t asked = 0);
+  // A round of the draft layer's drafts, of which it verified drafts and accepted accepted. asked is the drafts the
+  // round asked of the draft layer, generated is the drafts the drafter actually produced (~0u defaults to drafts),
+  // and prob_stop records whether drafting stopped early on probability rather than verification truncation.
+  void layer_round(uint32_t accepted, uint32_t drafts, uint32_t asked = 0, uint32_t generated = ~0u,
+                   bool prob_stop = true);
   // The draft layer's drafts accepted in a round of k: its acceptance a draft, accepted over checked, to the powers
   // 1 to k added (a draft counts only when those before it do).
   double layer_expected(uint32_t k) const;
@@ -181,23 +192,44 @@ std::vector<uint32_t> split_drafts(const std::vector<DraftOdds> &slots, uint32_t
 // expected to make (place_drafts). Where k leaves some slots one draft more than others, split_drafts gives them
 // from first, and the core moves first on a choice at a time; so a slot's tokens and the round's time are their
 // means over the turns of split_drafts' close slots.
+// With guard_skip, a plain step must have been timed twice and beat drafting by at least 2%.
 // - even: the k with the most tokens a millisecond of a step of kEvenRows rows, and at least 1 while a slot's first
-//   draft has been checked in fewer than kFirstChecks rounds; kSharedDrafts while fewer than two widths are timed.
+//   draft has been checked in fewer than kFirstChecks rounds. Use kSharedDrafts while fewer than two widths are timed.
 // - wide: a k whose rows are more than kEvenRows, of a step of max_rows, that gives more tokens a millisecond in all
 //   and its slowest slot at least the tokens a millisecond of the even split's slowest (ahead); the one with the most.
 //   Where none does, the k with the most tokens a millisecond, not ahead: the trial takes it only on its checks, so
-//   that a wide width priced too high is timed again. Empty with max_rows at most kEvenRows. While fewer than two
-//   widths are timed: kSharedDrafts + 1 each of max_rows rows, so that a wider width is timed. Where fits is given,
-//   only a split it holds is taken: the core asks whether the cards' memory takes the round (Model::step_fits).
-// With a wide count, both carry their estimates for the trial: the slots' expected tokens and the round's time.
+//   that a wide width priced too high is timed again. Both counts carry their estimated tokens and time.
+// Before two widths are timed, wide and narrow are unpriced alternatives to the default even split.
+// Where fits is given, each alternative must fit the model's row budget.
 struct SharedChoice {
-  std::vector<uint32_t> even, wide;
+  std::vector<uint32_t> even, wide, narrow;
   double even_tokens = 0, even_ms = 0, wide_tokens = 0, wide_ms = 0;
   bool wide_ahead = false;
 };
 SharedChoice choose_shared_drafts(const std::vector<DraftOdds> &slots, uint32_t draft_max, uint32_t max_rows,
                                   const RoundTimes &window, const WindowTimes &drafter, uint32_t first = 0,
-                                  const std::function<bool(const std::vector<uint32_t> &)> &fits = nullptr);
+                                  const std::function<bool(const std::vector<uint32_t> &)> &fits = nullptr,
+                                  bool guard_skip = false);
+
+// A lone DFlash writer always makes the full block. Choose how much of its proposal to verify.
+// A score estimates a match conditional on reaching that position, not acceptance of the whole prefix.
+class SingleDrafts {
+ public:
+  void add(uint32_t verified, uint32_t accepted, uint32_t emitted = ~0u);
+  double agreement() const;
+  // Choosing a cold probe spends the attempt even if the round cannot subsequently be timed.
+  uint32_t choose(std::span<const double> proposal, const RoundTimes &window, double block_ms);
+
+ private:
+  struct Outcome {
+    uint32_t checked = 0, matched = 0;
+  };
+  Outcome recent_[kSharedCheck];
+  uint32_t checks_ = 0;
+  static constexpr double kTailRisk = 0.05;
+  uint32_t probes_ = 0, next_probe_ = 0;
+  uint32_t probe(uint32_t n, const double *prefix, const RoundTimes &window);
+};
 
 // The drafts each of several slots puts in a window of rows rows, of those it made: all of them where they fit; else
 // the spare rows one at a time to each slot with more, from slot first on, round after round, so that no row is left
@@ -213,17 +245,19 @@ std::vector<uint32_t> window_drafts(const std::vector<uint32_t> &made, uint32_t 
 // text and the misses of the moment, so the corrections compare the arms even when one last ran on other text. A
 // round takes the arm whose estimate times its correction is the higher (the even split where the wide count is not
 // ahead), and every kTrialCheck-th choice the other (every kTrialCheck / 2-th while the other has fewer than
-// kTrialRounds rounds), so that its correction and its widths' times stay current. A choice without estimates is not
-// counted and takes the wide count while the arms have as many rounds.
-// The core keeps one for each number of slots.
+// kTrialRounds rounds), so that its correction and its widths' times stay current.
+// Unpriced warm-up choices do not train either arm. The core keeps one trial per writer count.
 constexpr uint32_t kTrialRounds = 8;
 constexpr uint32_t kTrialCheck = 32;
+constexpr uint32_t kColdProbes = 6;
 constexpr double kTrialDecay = 1.0 / 16;
 constexpr double kTrialPrior[2] = {1.0, 0.85};  // the even split's, the wide count's
 constexpr uint32_t kTrialPriorRounds = 4;
 class RoundTrial {
  public:
-  bool wide(const SharedChoice &c);  // this choice's: true for the wide count
+  std::vector<uint32_t> warmup(const SharedChoice &c);
+  // Requires c.even_ms > 0 and c.wide_ms > 0. Use warmup() for unpriced choices.
+  bool wide(const SharedChoice &c);  // true to take the wide split
   // A round's tokens and window, with its arm's estimates.
   void add_round(bool wide, double tokens, double ms, double est_tokens, double est_ms);
   void add_time(bool wide, double ms);  // the draft layer's pass after a round
@@ -232,7 +266,7 @@ class RoundTrial {
 
  private:
   double tokens_[2] = {}, ms_[2] = {}, est_tokens_[2] = {}, est_ms_[2] = {};
-  uint32_t rounds_[2] = {}, picks_ = 0;
+  uint32_t rounds_[2] = {}, picks_ = 0, cold_picks_ = 0;
 };
 
 // A RoundTrial's choice for the drafts of several slots: its arm (-1: none, 0: the even split, 1: the wide count), its
