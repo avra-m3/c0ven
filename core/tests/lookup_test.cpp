@@ -846,6 +846,8 @@ int main() {
     // higher (0.85 of it is 0.2125 against 0.2).
     engine::RoundTrial t1, t5;
     EXPECT(!t1.wide(choice(10, 50, 6, 30)) && t5.wide(choice(12.5, 50, 6, 30)), "prior");
+    engine::RoundTrial level(1.0);
+    EXPECT(level.wide(choice(10.5, 50, 6, 30)) && !level.wide(choice(9.5, 50, 6, 30)), "level start");
     // A wide count that gives 0.25 against the even split's 0.2 takes every round but every 32nd once its correction
     // has passed the even split's, after 4 of its rounds (every 16th choice); one that gives 0.2 against 0.25 runs
     // every 16th round until it has kTrialRounds, then every 32nd.

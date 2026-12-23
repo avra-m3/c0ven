@@ -1544,6 +1544,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
       if (e->adaptive_depth) {  // these windows are timed with the distinct misses
         e->single_windows = engine::RoundTimes(true);
         for (auto &w : e->shared_windows) w = engine::RoundTimes(true);
+        for (auto &t : e->trials) t = engine::RoundTrial(1.0);
       }
       e->draft_max = config->draft_max ? std::min({config->draft_max, (uint32_t)STEP_MAX_RUN - 1,
                                                    e->drafter->max_tokens()})

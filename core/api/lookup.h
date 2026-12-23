@@ -287,10 +287,12 @@ std::vector<uint32_t> window_drafts(const std::vector<uint32_t> &made, uint32_t 
 constexpr uint32_t kTrialRounds = 8;
 constexpr uint32_t kColdProbes = 6;
 constexpr double kTrialDecay = 1.0 / 16;
-constexpr double kTrialPrior[2] = {1.0, 0.85};  // the even split's, the wide count's
+constexpr double kTrialPrior[2] = {1.0, 0.85};  // the even split's, the wide count's unless it is told another
 constexpr uint32_t kTrialPriorRounds = 4;
 class RoundTrial {
  public:
+  // The wide count's correction starts from wide_prior: 1 where RoundTimes::over prices both arms.
+  explicit RoundTrial(double wide_prior = kTrialPrior[1]) : prior_{kTrialPrior[0], wide_prior} {}
   std::vector<uint32_t> warmup(const SharedChoice &c);
   // Requires c.even_ms > 0 and c.wide_ms > 0. Use warmup() for unpriced choices.
   bool wide(const SharedChoice &c);  // true to take the wide split
@@ -302,7 +304,7 @@ class RoundTrial {
   uint32_t rounds(bool wide) const { return rounds_[wide]; }
 
  private:
-  double tokens_[2] = {}, ms_[2] = {}, est_tokens_[2] = {}, est_ms_[2] = {};
+  double prior_[2], tokens_[2] = {}, ms_[2] = {}, est_tokens_[2] = {}, est_ms_[2] = {};
   uint32_t rounds_[2] = {}, picks_ = 0, cold_picks_ = 0, plain_picks_ = 0;
 };
 
