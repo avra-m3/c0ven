@@ -74,6 +74,22 @@ int main() {
     EXPECT(ahead.drafts(t, 119, 7, never) == run(120, 7), "indexed ahead");
   }
 
+  {
+    const auto full = run(81, 19), prefix = run(81, 11);
+    const auto twice = cat(full, full);
+    const auto t = cat(twice, prefix);
+    EXPECT(Lookup{}.drafts(t, 92, 7, never, true) == run(93, 7), "two agreeing matches");
+    EXPECT(Lookup{}.drafts(cat(full, prefix), 92, 7, never, true).empty(), "one match");
+    EXPECT(Lookup{}.drafts(t, 92, 7, is_99, true).empty(), "media cuts the proposal short");
+    EXPECT(Lookup{}.drafts(std::vector<int32_t>(24, 1), 1, 7, never, true).empty(), "short overlapping matches");
+    auto other = full;
+    other.back() = 0;
+    const auto conflict = cat(other, t);
+    Lookup lk;
+    EXPECT(lk.drafts(conflict, 92, 7, never, true).empty(), "third match differs at the last token");
+    EXPECT(lk.drafts(conflict, 92, 7, never) == run(93, 7), "ordinary lookup still breaks ties by recency");
+  }
+
   // A match shorter than kLookupMin proposes nothing; one of kLookupMin does.
   {
     const uint32_t m = engine::kLookupMin;

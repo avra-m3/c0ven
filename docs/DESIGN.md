@@ -658,10 +658,11 @@ exceed 75% of any timed width's mean duration. The plain-step guard uses the unc
 `DraftOdds::layer_round` tracks requested, generated, verified and accepted drafts separately.
 A probability stop before the first draft counts as a failed attempt. A verification cut does not.
 
-A lone DFlash 2 writer requests seven predictions by default. The mask rows attend to each other,
-so removing the last rows before drafting can change even the first prediction. After the probability
-cutoff the core keeps the proposal intact until it knows that the slot still writes alone and will
-use the proposal rather than a lookup. The core does not shorten the prefix with an explicit
+By default a lone writer asks DFlash 2 for seven predictions unless lookup supplies them first.
+The mask rows attend to each other, so removing the last rows before drafting can change even
+the first prediction. After the probability cutoff the core keeps the proposal intact until it
+knows that the slot still writes alone and will use the proposal rather than a lookup.
+The core does not shorten the prefix with an explicit
 `engine_config.draft_max`, in fixed-work checks or with the experimental terminal fork below.
 
 For a request without penalties, `match_chance` estimates the chance of a match if the target
@@ -705,11 +706,17 @@ and use the first spare row for a runner-up ([ADR-0096](adr/0096-spare-terminal-
 require the full DFlash vocabulary and a scratch cell in the candidate's KV page. The target still chooses
 every token. Both alternatives count as drafts at their shared depth.
 
-A lone writing slot may draft from its own tokens instead: when its last tokens match an earlier run of 12 or more,
-the tokens that followed that run are drafts, up to 7. The round takes them when they give more tokens a millisecond
-than the draft layer's, by how often each source's drafts were accepted for the slot lately and by the times of the
-core's own windows of each width (`core/api/lookup.cpp`,
+A lone writer can use up to seven tokens that followed an earlier match of at least 12 tokens.
+Lookup checks the last four earlier occurrences of the final three tokens. Ordinarily the core
+compares the longest match with the draft layer's proposal. It chooses by expected tokens per
+millisecond, using recent acceptance for each source and measured window times (`core/api/lookup.cpp`,
 [ADR-0041](adr/0041-drafts-from-the-slots-own-tokens.md)).
+
+If at least two matches qualify and all give the same seven tokens, the core sends DFlash 2
+the confirmed rows but requests no predictions. The target verifies the seven as usual.
+This shortcut requires default depth, room for the full round and no other active slot.
+Sampling penalties, a terminal fork or a fixed-work check disable it. If a second writer
+joins the round before verification, the core drops the lookup.
 
 The target binds a drafter from the [selected files](MODEL_FILES.md#pointing-the-engine-at-the-files), or none.
 The scheduler gives it confirmed target rows and a proposal budget through the

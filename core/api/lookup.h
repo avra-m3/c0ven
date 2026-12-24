@@ -23,9 +23,10 @@ class Lookup {
   // The tokens that followed the longest earlier match (at least kLookupMin and at most 64 tokens) of tokens with
   // next appended, at most cap of them and none from the first token stop holds for; empty when there is none. The
   // match is looked for at the last 4 places the last three tokens ended, and the newest wins a tie. tokens only
-  // grows between calls, or the index is built again.
+  // grows between calls, or the index is built again. With require_agreement, at least two matches must qualify
+  // and every qualifying match must give the same full cap of drafts.
   std::vector<int32_t> drafts(const std::vector<int32_t> &tokens, int32_t next, uint32_t cap,
-                              const std::function<bool(int32_t)> &stop);
+                              const std::function<bool(int32_t)> &stop, bool require_agreement = false);
   // Brings the index up to tokens, as drafts does first: called as a prompt is read, so that the first round after it
   // does not index the whole prompt.
   void index(const std::vector<int32_t> &tokens);
