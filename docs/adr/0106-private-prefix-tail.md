@@ -1,4 +1,4 @@
-# ADR-0020: copy the last prefix page even when full if the model requires it
+# ADR-0106: copy the last prefix page even when full if the model requires it
 
 **Status:** draft, 2026-12-24. Supersedes [ADR-0033](0033-paged-kv-kept-by-python.md#decision) item 2 in part.
 **Revisit when:** disk blocks can distinguish two continuations of the same prefix.
