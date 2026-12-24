@@ -8,9 +8,12 @@
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -351,6 +354,39 @@ struct DraftSampler final : ProposalSampler {
   }
 };
 
+// Capture just this target step: a fresh recording prints the same fields as a replay.
+Batch logged_step(Model &m, const std::vector<StepIn> &rows, bool window) {
+  auto close_log = [](FILE *file) { std::fclose(file); };
+  std::unique_ptr<FILE, decltype(close_log)> log(std::tmpfile(), close_log);
+  require(bool(log), "open chain log");
+  Batch result;
+  {
+    struct Restore {
+      int fd = dup(STDERR_FILENO);
+      ~Restore() {
+        if (fd < 0) return;
+        std::fflush(stderr);
+        dup2(fd, STDERR_FILENO);
+        close(fd);
+      }
+    } saved;
+    require(saved.fd >= 0 && dup2(fileno(log.get()), STDERR_FILENO) >= 0, "redirect chain log");
+    result = m.step(rows.data(), rows.size(), window);
+  }
+  std::rewind(log.get());
+  unsigned chains = 0;
+  char line[2048];
+  while (std::fgets(line, sizeof(line), log.get())) {
+    std::fputs(line, stderr);
+    const std::string_view record(line);
+    if (!record.starts_with("NANO_CHAIN ")) continue;
+    ++chains;
+    require(record.ends_with(window ? " window=1\n" : " window=0\n"), "wrong cached window flag");
+  }
+  require(chains == 1, "expected one cached chain record");
+  return result;
+}
+
 ReplayRun serving_drafts(Model &m, Trace *trace) {
   auto *draft = m.drafter();
   require(draft && draft->default_tokens() == 3, "missing serving drafter");
@@ -379,20 +415,22 @@ ReplayRun serving_drafts(Model &m, Trace *trace) {
     m.set_pages(s, 1, pages.data() + 1, 5);
   }
   std::vector<Proposal> proposals;
-  for (uint32_t round = 0; round < 4; ++round) {
+  for (uint32_t round = 0; round < 5; ++round) {
+    const bool window = round > 0 && round < 4;
+    const bool cached = !trace && round > 1;
     std::vector<StepIn> rows;
     std::array<CommitRun, 2> commits;
     for (uint32_t i : {0u, 1u}) {
       const uint32_t s = i ^ (round % 2);
-      commits[s] = {round ? 1 + s : 1, pos[s], s, uint32_t(rows.size())};
+      commits[s] = {window ? 1 + s : 1, pos[s], s, uint32_t(rows.size())};
       rows.push_back({s, pos[s], anchor[s]});
-      if (round)
+      if (window)
         for (uint32_t j = 0; j < 3; ++j) rows.push_back({s, pos[s] + j + 1, proposals[s].tokens.at(j)});
     }
-    auto batch = m.step(rows.data(), rows.size(), round != 0);
-    require(sampler.read(rows.size()) == (!trace && round > 1), "unexpected window replay");
+    auto batch = cached ? logged_step(m, rows, window) : m.step(rows.data(), rows.size(), window);
+    require(sampler.read(rows.size()) == cached, "unexpected window replay");
     if (trace) trace->record(batch, rows.size());
-    if (round) m.commit_runs(commits.data(), commits.size());
+    if (window) m.commit_runs(commits.data(), commits.size());
     std::array<ConfirmedRun, 2> runs;
     std::array<DraftRequest, 2> requests;
     for (const auto &c : commits) {
@@ -866,6 +904,7 @@ int main(int argc, char **argv) try {
     const auto ref = serving_drafts(*model, &trace);
     model.reset();
     require(!unsetenv("NANO_TRACE_DIR") && !unsetenv("NANO_AUDIT_STATE"), "disable tracing");
+    require(!setenv("NANO_BENCH", "1", 1), "enable chain log");
     model = engine::nemochonk::open(source, opt);
     compare_replay(ref, serving_drafts(*model, nullptr));
   } else if (argc == 6) {
