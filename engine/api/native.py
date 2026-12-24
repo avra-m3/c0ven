@@ -32,6 +32,7 @@ import os
 import tempfile
 from collections import deque
 from collections.abc import Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
@@ -410,6 +411,10 @@ class NativeEngine:
         return self._info
 
     def open(self, config: OpenConfig) -> EngineFacts:
+        """Load the files and plan in config and return the core's capacities. Call close before opening again.
+
+        EngineError reports invalid limits (INVALID_ARGUMENT), routing profile I/O (IO) or a core failure.
+        """
         if self._info is not None:
             raise EngineError(ErrorCode.WRONG_STATE, "already open")
         if not config.shard_paths:
@@ -418,8 +423,11 @@ class NativeEngine:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, f"{config.slots} slots > {abi.MAX_STEP_SLOTS}")
         if config.max_cards > abi.MAX_CARDS:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, abi.too_many_cards_error(config.max_cards))
+        if not 0 <= config.prompt_chunk < 1 << 32 or config.prompt_chunk % 64:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "prompt_chunk must be a uint32 multiple of 64")
+        if not 0 <= config.draft_max <= 7:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "draft_max must be between 0 and 7")
         self._model_path = config.shard_paths[0].encode()
-        self._private_prefix_tail = config.private_prefix_tail
         c = abi.CConfig()
         c.model_path = self._model_path
         c.slots = config.slots
@@ -431,7 +439,7 @@ class NativeEngine:
         c.checkpoints = config.checkpoints
         c.kv_pages = config.pages
         c.kv_resident_cells = config.kv_resident_cells
-        # Adaptive swaps but with ADR-0016's switches; drafting when the draft layer is given (ADR-0029).
+        # SWAPS also lets the CPU compute a short prompt chunk's rare experts (ADR-0105).
         if not config.deterministic and not config.fixed_placement:
             c.flags |= abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
         if config.fixed_work:
@@ -456,27 +464,13 @@ class NativeEngine:
         self._vision_path = config.vision_path.encode()
         if self._vision_path:
             c.vision_path = self._vision_path
-        if config.routing_profile:
-            log.info("Routing plan SHA256 %s", hashlib.sha256(config.routing_profile).hexdigest())
-            # The ABI takes a filename. Keep the plan private to this load, including on read-only roots: an anonymous
-            # memory file, or an unlinked-on-close temporary file where Python lacks memfd_create.
-            if hasattr(os, "memfd_create"):
-                with os.fdopen(os.memfd_create("routing-profile"), "wb") as profile:
-                    profile.write(config.routing_profile)
-                    profile.flush()
-                    c.routing_profile = f"/proc/self/fd/{profile.fileno()}".encode()
-                    info = self._core.open(c)
-            else:
-                with tempfile.NamedTemporaryFile(prefix="routing-profile-") as profile:
-                    profile.write(config.routing_profile)
-                    profile.flush()
-                    c.routing_profile = profile.name.encode()
-                    info = self._core.open(c)
-        else:
-            info = self._core.open(c)
+        info = self._open_with_profile(c, config.routing_profile) if config.routing_profile else self._core.open(c)
         if info.api_version != abi.ABI_VERSION:
             self._core.close()
             raise EngineError(ErrorCode.ABI_MISMATCH, f"core has ABI {info.api_version}, Python {abi.ABI_VERSION}")
+        if config.private_prefix_tail and not info.private_prefix_tail:
+            self._core.close()
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "the loaded model does not support a private prefix tail")
         if info.prompt_chunk == 0:
             self._core.close()
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "the core's prompt path is off")
@@ -494,6 +488,31 @@ class NativeEngine:
             info.load_seconds,
         )
         return self._facts(info)
+
+    def _open_with_profile(self, c: abi.CConfig, data: bytes) -> abi.CInfo:
+        log.info("Routing plan SHA256 %s", hashlib.sha256(data).hexdigest())
+        info = None
+        try:
+            # The ABI needs a filename only during open. Docker mounts /dev/shm even with a read-only root.
+            with ExitStack() as stack:
+                if hasattr(os, "memfd_create"):
+                    fd = os.memfd_create("routing-profile")
+                    stack.callback(os.close, fd)
+                    profile = stack.enter_context(os.fdopen(fd, "wb", closefd=False))
+                    c.routing_profile = f"/proc/self/fd/{fd}".encode()
+                else:
+                    profile = stack.enter_context(
+                        tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="routing-profile-")
+                    )
+                    c.routing_profile = profile.name.encode()
+                profile.write(data)
+                profile.flush()
+                info = self._core.open(c)
+            return info
+        except OSError as exc:
+            if info is not None:
+                self._core.close()
+            raise EngineError(ErrorCode.IO, f"routing profile: {exc}") from exc
 
     def _facts(self, info: abi.CInfo) -> EngineFacts:
         return EngineFacts(
@@ -527,7 +546,7 @@ class NativeEngine:
             checkpoint_huge_bytes=int(info.checkpoint_huge_bytes),
             huge_pages_mapped_bytes=int(info.huge_pages_mapped_bytes),
             experts_floor=int(self._core.read_stats().experts_floor),
-            private_prefix_tail=self._private_prefix_tail,
+            private_prefix_tail=bool(info.private_prefix_tail),
         )
 
     def sleep(self) -> None:

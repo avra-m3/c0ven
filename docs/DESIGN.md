@@ -627,8 +627,8 @@ the next step starts ([ADR-0027](adr/0027-the-c-abi-as-the-core-was-optimised.md
 When the decoding slots all write, a step is a draft round
 ([ADR-0029](adr/0029-the-engine-process-drafts-and-swaps.md)). For each slot, the token sampled last and its drafts run
 as one window, and the windows of all slots run in one step. The slots share the step's 16 rows, and one slot's window holds at most 8
-([ADR-0078](adr/0078-a-decode-step-holds-16-rows.md)): a lone slot takes up to
-7 drafts with DFlash 2 and 3 with the MTP layer. Several slots make the same number each: the one that gives the
+([ADR-0078](adr/0078-a-decode-step-holds-16-rows.md)). The draft layer's default limit is 7 proposals with
+DFlash 2 and 3 with MTP. Several slots make the same number each: the one that gives the
 most tokens a millisecond in a step of 8 rows, or in one of 16 when that gives more in total and the slowest slot no fewer, from
 each slot's acceptance and share of drafts made at each place of its drafts and the measured times of rounds of several slots
 ([ADR-0079](adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md), `core/api/lookup.h`). Each
@@ -706,7 +706,9 @@ require the full DFlash vocabulary and a scratch cell in the candidate's KV page
 every token. Both alternatives count as drafts at their shared depth.
 
 A lone writing slot may draft from its own tokens instead: when its last tokens match an earlier run of 12 or more,
-the tokens that followed that run are drafts, up to 7. The round takes them when they give more tokens a millisecond
+the tokens that followed that run are drafts, up to 7. With lookup a round can emit 8 tokens even when
+`engine_config.draft_max` limits the draft layer to fewer than 7 proposals.
+The round takes the lookup drafts when they give more tokens a millisecond
 than the draft layer's, by how often each source's drafts were accepted for the slot lately and by the times of the
 core's own windows of each width (`core/api/lookup.cpp`,
 [ADR-0041](adr/0041-drafts-from-the-slots-own-tokens.md)).

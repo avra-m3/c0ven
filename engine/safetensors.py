@@ -13,6 +13,19 @@ _WIDTH = {"U8": 1, "BF16": 2, "F32": 4}
 _INDEX = "consolidated.safetensors.index.json"
 
 
+def is_safetensors(model: Path) -> bool:
+    """Whether to interpret model as a checkpoint directory, index or shard. Does not validate its contents."""
+    return model.is_dir() or model.name.endswith((".safetensors", ".safetensors.index.json"))
+
+
+def checkpoint_files(model: Path) -> tuple[Path, ...]:
+    """Ordered shards followed by the index and parameters for a directory, index or shard.
+    Raise ValueError for an invalid index or shard name, OSError on index I/O failure."""
+    shards = read_index(model).shard_paths
+    root = shards[0].parent
+    return (*shards, root / _INDEX, root / "params.json")
+
+
 @dataclass(frozen=True, slots=True)
 class Tensor:
     """Header name, dtype and shape in file order, zero-based shard, absolute byte offset and stored byte count."""

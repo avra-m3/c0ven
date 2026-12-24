@@ -229,6 +229,47 @@ void test_restore_sets_up_first() {
   engine_close(e);
 }
 
+void test_private_prefix_tail() {
+  engine_page_change pages[] = {{0, 0, 0, 0, 0}, {0, 1, 1, 0, 0}, {0, 0, ENGINE_NO_PAGE, 0, 0},
+                                {0, 0, 2, 0, KV_PAGE_CELLS}};
+  engine_step_plan plan{};
+  plan.pages = pages;
+  plan.npages = 4;
+  engine_ctx *e = open_test_engine(1, 64, 0);
+  EXPECT(engine_submit(e, &plan) == ENGINE_BAD_ARGUMENT, "accepted a full-page copy without a private tail");
+  engine_close(e);
+
+  struct Shifted : FakeModel {
+    using FakeModel::FakeModel;
+    bool private_prefix_tail() const override { return true; }
+    void unmap_pages(uint32_t slot, uint32_t first) override {
+      EXPECT(slot == 0 && first == 0, "wrong unmap");
+      unmapped = true;
+    }
+    void set_pages(uint32_t slot, uint32_t first, const uint32_t *p, uint32_t n) override {
+      EXPECT(unmapped && slot == 0 && first == 0 && n == 1 && p[0] == 2, "wrong remap after unmap");
+      FakeModel::set_pages(slot, first, p, n);
+    }
+    bool unmapped = false;
+  };
+  engine_config c{};
+  c.model_path = "shifted";
+  c.slots = 1;
+  c.max_ctx = 64;
+  engine_info info{};
+  auto opener = [](const std::string &, const Options &opt) -> std::unique_ptr<Model> {
+    auto m = std::make_unique<Shifted>(opt);
+    fake = m.get();
+    return m;
+  };
+  EXPECT(open_engine(&c, &info, &e, opener) == ENGINE_OK && info.private_prefix_tail == 1, "private tail at open");
+  EXPECT(engine_submit(e, &plan) == ENGINE_OK && wait_plans(e, 1) == 0, "full-page copy: %s", engine_last_error(e));
+  const auto calls = fake->calls();
+  const int copy = find_call(calls, "cells", 0);
+  EXPECT(copy >= 0 && find_call(calls, "pages", 0) > copy, "no full-page copy before remap");
+  engine_close(e);
+}
+
 // A page can change its physical number within its class; both file types need the same context and card layout.
 void test_disk_files_check_layout() {
   fake_cards = 3;
@@ -396,6 +437,7 @@ int main() {
   test_reset_error_is_an_event();
   test_admits_beside_plans();
   test_restore_sets_up_first();
+  test_private_prefix_tail();
   test_disk_files_check_layout();
   test_checkpoint_busy_blocks_drop_and_sleep();
   test_multi_card_abi();

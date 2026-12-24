@@ -141,6 +141,9 @@ def _checkpoint(model: Path, *, draft: bool = False) -> tuple[Index, dict[str, A
     _check(params, _NANO)
     if draft:
         _check(params, _DRAFT)
+    context = params.get("max_position_embeddings")
+    if type(context) is not int or context <= 0:
+        raise ValueError("max_position_embeddings must be a positive integer")
     return read_index(model), params
 
 

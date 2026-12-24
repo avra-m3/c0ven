@@ -6,11 +6,15 @@ table, so a wrong table gives wrong tokens; a slot past its pages stalls."""
 
 from __future__ import annotations
 
+import io
 import json
+import os
+import tempfile
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -74,6 +78,7 @@ class FakeCore:
     images: dict[int, list[Image]] = field(default_factory=lambda: {})
     """Each slot's images, as admit_images gave them."""
     cards: int = 2
+    private_prefix_tail: bool = False
     npp: int = 0
     kv_pages: int = 0
     table: dict[int, list[int]] = field(default_factory=lambda: {})
@@ -98,6 +103,7 @@ class FakeCore:
         info = abi.CInfo()
         info.api_version = abi.ABI_VERSION
         info.cards = self.cards
+        info.private_prefix_tail = self.private_prefix_tail
         info.slots = config.slots
         info.max_ctx = config.max_ctx
         info.prompt_chunk = self.prompt_chunk
@@ -385,12 +391,13 @@ def make(
     prompt_chunk: int = 64,
     queue_limit: int = 64,
     options: SchedulerOptions | None = None,
-    disk: DiskTier | None = None,
+    disk_root: Path | None = None,
 ) -> Run:
     fake = FakeCore(prompt_chunk=prompt_chunk, queue_limit=queue_limit)
     engine = NativeEngine(core=fake)
     config = replace(config or open_config(), shard_paths=("model.gguf",))
     facts = engine.open(config)
+    disk = DiskTier(disk_root, "t", 2**30, facts=facts) if disk_root is not None else None
     return Run(fake, engine, Scheduler(engine, facts, options, rule, disk=disk))
 
 
@@ -488,17 +495,17 @@ def test_a_checkpoint_read_back_from_disk_restores_its_length(tmp_path: Path):
 
     prefix = prompt_of(n, 5)
     a, b = [*prefix, *prompt_of(10, 6)], [*prefix, *prompt_of(7, 7)]
-    run = make(open_config(context=2048), rule=at_n, disk=DiskTier(tmp_path, "t", 2**30))
+    run = make(open_config(context=2048), rule=at_n, disk_root=tmp_path)
     run.add(1, a, 6)
     run.until_idle()
     assert run.scheduler.write_all() == 1
-    again = make(open_config(context=2048), rule=at_n, disk=DiskTier(tmp_path, "t", 2**30))
+    again = make(open_config(context=2048), rule=at_n, disk_root=tmp_path)
     again.add(2, b, 6)
     again.until_idle()
     assert again.tokens(2) == expected(b, 6)
     assert again.done(2).reused == n
 
-    wrong_ctx = make(open_config(context=4096), rule=at_n, disk=DiskTier(tmp_path, "t", 2**30))
+    wrong_ctx = make(open_config(context=4096), rule=at_n, disk_root=tmp_path)
     wrong_ctx.add(3, b, 6)
     wrong_ctx.until_idle()
     assert wrong_ctx.tokens(3) == expected(b, 6)
@@ -648,6 +655,52 @@ def test_open_refuses_more_slots_than_a_step_decodes():
         engine.open(replace(open_config(slots=abi.MAX_STEP_SLOTS + 1), shard_paths=("m.gguf",)))
 
 
+def test_private_tail_requirement_comes_from_the_model_on_open_and_wake():
+    engine = NativeEngine(core=FakeCore(private_prefix_tail=True))
+    facts = engine.open(replace(open_config(), shard_paths=("m.gguf",)))
+    assert facts.private_prefix_tail
+    assert Scheduler(engine, facts).state.private_prefix_tail
+    engine.sleep()
+    assert engine.wake().private_prefix_tail
+
+
+def test_private_tail_model_cannot_use_a_disk_tier(tmp_path: Path):
+    engine = NativeEngine(core=FakeCore(private_prefix_tail=True))
+    facts = engine.open(replace(open_config(), shard_paths=("m.gguf",)))
+    disk = DiskTier(tmp_path, "t", 2**30, facts=replace(facts, private_prefix_tail=False))
+    with pytest.raises(EngineError, match=r"--kv-disk.*private prefix tail") as exc:
+        Scheduler(engine, facts, disk=disk)
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+
+
+def test_private_tail_disk_request_fails_before_ready_or_scanning_files(tmp_path: Path):
+    out = io.StringIO()
+    status = process.serve(
+        NativeEngine(core=FakeCore(private_prefix_tail=True)),
+        replace(open_config(), shard_paths=("m.gguf",)),
+        rule=every_16k,
+        options=SchedulerOptions(),
+        stdin=io.StringIO("QUIT\n"),
+        stdout=out,
+        disk=lambda facts: DiskTier(tmp_path, "t", 2**30, facts=facts),
+    )
+    assert status == 1
+    (line,) = out.getvalue().splitlines()
+    assert line.startswith("ERR - ")
+    assert "--kv-disk" in line
+    assert "private prefix tail" in line
+    assert not (tmp_path / "t").exists()
+
+
+def test_private_tail_request_is_rejected_at_open_if_unsupported():
+    engine = NativeEngine(core=FakeCore())
+    config = replace(open_config(), shard_paths=("m.gguf",), private_prefix_tail=True)
+    with pytest.raises(EngineError, match="private prefix") as exc:
+        engine.open(config)
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+    assert not engine.open(replace(config, private_prefix_tail=False)).private_prefix_tail
+
+
 def test_the_facts_fit_the_protocols_info_line():
     engine = NativeEngine(core=FakeCore())
     facts = engine.open(replace(open_config(), shard_paths=("m.gguf",)))
@@ -688,6 +741,23 @@ def test_fixed_work_option_reaches_the_core(monkeypatch: pytest.MonkeyPatch, fix
     assert process.main([*args, "--fixed-work"] if fixed else args) == 0
 
 
+def test_open_config_keeps_the_positional_private_prefix_tail():
+    required = (("m.gguf",), (), 1, 4096, 1024, 4, 0, 0, 0, (EOS,), VOCAB)
+    config = OpenConfig(*required, False, False, "", "", False, 0, False, 0, 0, 0, None, 0, False, True)
+    assert config.private_prefix_tail is True
+    assert config.prompt_chunk == 0
+
+
+@pytest.mark.parametrize(("chunk", "drafts"), [(-64, 0), (1 << 32, 0), (65, 0), (0, -1), (0, 8), (0, (1 << 32) + 1)])
+def test_invalid_open_limits_never_reach_the_core(chunk: int, drafts: int):
+    fake = FakeCore()
+    config = replace(open_config(), shard_paths=("m.gguf",), prompt_chunk=chunk, draft_max=drafts)
+    with pytest.raises(EngineError, match="prompt_chunk" if chunk else "draft_max") as error:
+        NativeEngine(core=fake).open(config)
+    assert error.value.code is ErrorCode.INVALID_ARGUMENT
+    assert fake.config is None
+
+
 def test_open_asks_for_the_arena_in_reserved_huge_pages():
     fake = FakeCore()
     NativeEngine(core=fake).open(
@@ -696,11 +766,54 @@ def test_open_asks_for_the_arena_in_reserved_huge_pages():
     assert fake.opened == (abi.ConfigFlag.HUGETLB, None)
 
 
-def test_fixed_placement_reaches_core_only_during_open():
+def test_serve_reports_routing_profile_creation_failure(monkeypatch: pytest.MonkeyPatch):
+    def unavailable(name: str) -> int:
+        raise OSError("no file descriptors")
+
+    monkeypatch.setattr(os, "memfd_create", unavailable, raising=False)
+    config = replace(open_config(), shard_paths=("m.gguf",), routing_profile=b"placement\n")
+    out = io.StringIO()
+    engine = NativeEngine(core=FakeCore())
+    status = process.serve(engine, config, rule=every_16k, options=SchedulerOptions(), stdin=io.StringIO(), stdout=out)
+    assert status == 1
+    (line,) = out.getvalue().splitlines()
+    assert protocol.parse_event(line) == protocol.Error(None, "open failed: IO: routing profile: no file descriptors")
+
+
+@pytest.mark.parametrize("failure", ["create", "write", "flush", "cleanup"])
+def test_routing_profile_io_failure(monkeypatch: pytest.MonkeyPatch, failure: str):
+    monkeypatch.delattr(os, "memfd_create", raising=False)
+    create = MagicMock()
+    profile = create.return_value
+    profile.__enter__.return_value = profile
+    profile.name = "/dev/shm/profile"
+    operation = {"create": create, "write": profile.write, "flush": profile.flush, "cleanup": profile.__exit__}
+    operation[failure].side_effect = OSError("profile I/O failed")
+    monkeypatch.setattr(tempfile, "NamedTemporaryFile", create)
+    fake = FakeCore()
+    config = replace(open_config(), shard_paths=("m.gguf",), routing_profile=b"placement\n")
+    with patch.object(fake, "close") as close, pytest.raises(EngineError, match="profile I/O failed") as error:
+        NativeEngine(core=fake).open(config)
+    assert error.value.code is ErrorCode.IO
+    if failure == "cleanup":
+        assert fake.config is not None
+        close.assert_called_once_with()
+    else:
+        assert fake.config is None
+        close.assert_not_called()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_fixed_placement_reaches_core_only_during_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fallback: bool):
+    if fallback:
+        monkeypatch.delattr(os, "memfd_create", raising=False)
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "missing"))
+
     class ProfileCore(FakeCore):
         def open(self, config: abi.CConfig) -> abi.CInfo:
             assert config.max_cards == 1
             assert config.prompt_chunk == 128
+            assert config.draft_max == 7
             assert not config.flags & (abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV)
             self.path = Path(config.routing_profile.decode())
             assert self.path.read_bytes() == b"placement\n"
@@ -712,6 +825,7 @@ def test_fixed_placement_reaches_core_only_during_open():
         shard_paths=("model.safetensors",),
         max_cards=1,
         prompt_chunk=128,
+        draft_max=7,
         fixed_placement=True,
         routing_profile=b"placement\n",
     )
