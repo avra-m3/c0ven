@@ -14,6 +14,8 @@ unsigned probes, copies, stores;
 const uint32_t *table;
 uint32_t stride;
 std::string kernel;
+std::vector<std::string> attention;
+const StepPlan *decode;
 struct Region {
   int card;
   size_t bytes;
@@ -99,6 +101,11 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
     table = *static_cast<const uint32_t *const *>(args.begin()[4].value);
     stride = *static_cast<const uint32_t *>(args.begin()[5].value);
   }
+  if (kernel.starts_with("attn_split")) {
+    decode = *static_cast<const StepPlan *const *>(args.begin()[9].value);
+    attention.push_back(kernel);
+  }
+  if (kernel.starts_with("attn_merge") || kernel.starts_with("p_attn_")) attention.push_back(kernel);
   if (kernel != "mv_xmx_bf16_ks" && kernel != "gemm") return;
   const auto &y2 = args.begin()[kernel == "gemm" ? 12 : 13];
   const void *peer;
@@ -192,6 +199,33 @@ void live_cells(uint32_t context, size_t expected) {
   EXPECT(m.state_hash(0, 1).page_bytes == KV_PAGE_CELLS * expected, "wrong whole-page audit size");
 }
 
+void packed_writer(uint32_t cards, bool fp32) {
+  setenv("NANO_ATTN_FP32", fp32 ? "1" : "0", 1);
+  ze::Runtime rt(cards);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, 32, 8, 2);
+  std::vector<uint16_t> a(8 * GDP::E), b(a.size());
+  auto record = [&](uint32_t rows) {
+    attention.clear();
+    decode = nullptr;
+    if (cards == 2)
+      m.run_pair(0, 16, rows, true, a.data(), b.data(), a.data(), b.data(), 1);
+    else
+      m.run(0, 16, rows, true, a.data(), a.data(), nullptr, 1);
+  };
+  record(1);
+  EXPECT(attention.size() == 2 * cards, "packed writer (cards=%u): expected split and merge per card, got %s",
+         cards, attention.empty() ? "nothing" : attention.front().c_str());
+  for (uint32_t c = 0; c < cards; ++c)
+    EXPECT(attention[2 * c] == (cards == 1 ? "attn_split" : "attn_split8") &&
+           attention[2 * c + 1] == (cards == 1 ? "attn_merge" : "attn_merge8"), "wrong decode kernels");
+  EXPECT(decode && decode->nrows == 1 && decode->rows[0].pos == 16 && decode->rows[0].slot == 0 && table[0] == 8,
+         "wrong rebased writer plan");
+  record(2);
+  EXPECT(attention == std::vector<std::string>(cards, fp32 ? "p_attn_fp32" : "p_attn_xmx"), "wrong prompt kernels");
+}
+
 }  // namespace engine::nemochonk
 
 int main() {
@@ -203,4 +237,8 @@ int main() {
   engine::nemochonk::page_classes(2, 514);
   engine::nemochonk::live_cells(2048, 8192);
   engine::nemochonk::live_cells(2052, 10240);
+  for (auto cards : {1u, 2u}) {
+    engine::nemochonk::packed_writer(cards, false);
+    engine::nemochonk::packed_writer(cards, true);
+  }
 }

@@ -533,6 +533,9 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
     if (!normalized[c] || !output[c]) throw std::invalid_argument("missing Nano mixer buffer");
   const auto &first = cards.front()->layers[schedule_index];
   if (first.gdp == gdp_layers && !first.index) throw std::invalid_argument("expected a Nano mixer schedule index");
+  // A writer packed beside a prompt needs decode's attention sum order (ADR-0016).
+  // The caller still stages its expert misses as prompt rows.
+  if (first.index && n == 1) prompt = false;
   if (diagnostics && (first.index || !diagnostics->projected || !diagnostics->gated))
     throw std::invalid_argument("invalid Nano GDP capture");
   auto *cells = first.index ? std::exchange(capture, nullptr) : nullptr;
