@@ -143,12 +143,23 @@ static void near(const char *what, size_t i, double got, double want, double tol
   EXPECT(std::abs(got - want) <= tolerance, "%s[%zu]: %.9g, expected %.9g", what, i, got, want);
 }
 
-// Equal but for the last bit of a BF16 value.
+// docs/TESTING.md: max absolute error / max absolute reference, with exact zeros for a zero tensor.
+static void check_fp32(const char *what, const float *got, const std::vector<double> &want) {
+  double peak = 0;
+  for (double x : want) peak = std::max(peak, std::abs(x));
+  for (size_t i = 0; i < want.size(); ++i) near(what, i, got[i], want[i], 1e-5 * peak);
+}
+
+// BF16 encodings increase with magnitude on each side of zero. Both zeros have rank zero.
+static void check_bf16(const char *what, size_t i, ggml_bf16_t got, ggml_bf16_t want) {
+  auto rank = [](ggml_bf16_t x) { return x.bits & 0x8000 ? -(x.bits & 0x7fff) : int(x.bits); };
+  const float a = ggml_bf16_to_fp32(got), b = ggml_bf16_to_fp32(want);
+  EXPECT(std::isfinite(a) && std::isfinite(b) && std::abs(rank(got) - rank(want)) <= 1,
+         "%s[%zu]: %.9g, expected %.9g within one BF16 ULP", what, i, a, b);
+}
+
 static void near(const char *what, size_t count, const ggml_bf16_t *got, const ggml_bf16_t *want) {
-  for (size_t i = 0; i < count; ++i) {
-    const double w = ggml_bf16_to_fp32(want[i]);
-    near(what, i, ggml_bf16_to_fp32(got[i]), w, std::abs(w) / 64 + 1e-30);
-  }
+  for (size_t i = 0; i < count; ++i) check_bf16(what, i, got[i], want[i]);
 }
 
 // hc_write_read_norm_1 against the two-reader kernel without its second reader.
@@ -170,26 +181,32 @@ static void check_connection(ze::Runtime &rt, ze::Library &lib, ze::List &list) 
   for (void *p : {a, b, writer, retention, reader, block, gamma, na, nb}) rt.free(p);
 }
 
-// The split-K product against a double sum, then the kernels that run several such products at once against it.
-static void check_projections(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+// Each projection is a separate tensor, including the partial tiles of the decay and beta projections.
+static void check_projections(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t decay, uint32_t beta) {
   constexpr uint32_t k = 256, rows = 3, split = 8, parts = 6;
-  constexpr uint32_t n[parts] = {64, 96, 32, 48, 16, 32};
-  constexpr uint32_t stride = n[0] + n[1] + n[2];
+  const uint32_t n[parts] = {64, 96, 32, 48, decay, beta};
+  const uint32_t stride = n[0] + n[1] + n[2];
+  constexpr float sentinel = -1024.f;
   auto *x = noise(rt, 8 * k, 10);
   auto *count = host<uint32_t>(rt, 1);
   *count = rows;
   ggml_bf16_t *w[parts], *half[parts];
   float *full[parts], *wide[parts];
   const void *none = nullptr;
-  uint32_t groups = 0;
+  uint32_t groups = 0, qkv_groups = 0;
   for (uint32_t i = 0; i < parts; ++i) {
     w[i] = noise(rt, n[i] * k, 11 + i);
     half[i] = host<ggml_bf16_t>(rt, 8 * n[i]);
     full[i] = host<float>(rt, 8 * n[i]);
     wide[i] = host<float>(rt, 8 * n[i]);
-    groups += n[i] / 16;
+    std::fill_n(half[i], 8 * n[i], ggml_fp32_to_bf16(sentinel));
+    std::fill_n(full[i], 8 * n[i], sentinel);
+    std::fill_n(wide[i], 8 * n[i], sentinel);
+    const uint32_t tiles = (n[i] + 15) / 16;
+    groups += tiles;
+    if (i < 3) qkv_groups += tiles;
     list.launch(lib.get(0, "common_r8", "mv_xmx_bf16_ks"),
-                {w[i], n[i], k, k, x, count, full[i], n[i], 0u, 1.f, split, half[i], n[i], none}, n[i] / 16, 1, 1,
+                {w[i], n[i], k, k, x, count, full[i], n[i], 0u, 1.f, split, half[i], n[i], none}, tiles, 1, 1,
                 16 * split);
   }
   auto *projected = host<ggml_bf16_t>(rt, 8 * stride);
@@ -200,28 +217,33 @@ static void check_projections(ze::Runtime &rt, ze::Library &lib, ze::List &list)
   ggml_bf16_t *qkv[3];
   for (uint32_t i = 0; i < 3; ++i) qkv[i] = host<ggml_bf16_t>(rt, 8 * n[i]);
   list.launch(lib.get(0, "common_r8", "mv_xmx_bf16_ks_qkv"),
-              {w[0], n[0], w[1], n[1], w[2], n[2], k, x, count, split, qkv[0], qkv[1], qkv[2]}, stride / 16, 1, 1,
+              {w[0], n[0], w[1], n[1], w[2], n[2], k, x, count, split, qkv[0], qkv[1], qkv[2]}, qkv_groups, 1, 1,
               16 * split);
   list.synchronize();
-  for (uint32_t i = 0, first = 0; i < parts; first += n[i++])
+  for (uint32_t i = 0, first = 0; i < parts; first += n[i++]) {
+    std::vector<double> product(rows * n[i]);
     for (uint32_t r = 0; r < rows; ++r)
       for (uint32_t c = 0; c < n[i]; ++c) {
-        double sum = 0, size = 0;
-        for (uint32_t j = 0; j < k; ++j) {
-          const double v = double(ggml_bf16_to_fp32(w[i][c * k + j])) * ggml_bf16_to_fp32(x[r * k + j]);
-          sum += v;
-          size += std::abs(v);
-        }
         const uint32_t at = r * n[i] + c;
-        near("product", at, full[i][at], sum, 1e-5 * size);
-        near("BF16 product", 1, half[i] + at, std::vector{ggml_fp32_to_bf16(full[i][at])}.data());
+        for (uint32_t j = 0; j < k; ++j)
+          product[at] += double(ggml_bf16_to_fp32(w[i][c * k + j])) * ggml_bf16_to_fp32(x[r * k + j]);
+        const auto want = ggml_fp32_to_bf16(product[at]);
+        check_bf16("BF16 product", at, half[i][at], want);
         if (i < 3) {
-          near("six products", 1, projected + r * stride + first + c, half[i] + at);
-          near("three products", 1, qkv[i] + at, half[i] + at);
-        } else {
-          near("six products", at, wide[i][at], full[i][at], 1e-6 * size);
+          check_bf16("six products", at, projected[r * stride + first + c], want);
+          check_bf16("three products", at, qkv[i][at], want);
         }
       }
+    check_fp32("product", full[i], product);
+    if (i >= 3) {
+      check_fp32("six products", wide[i], product);
+      // The fused dispatch uses the same split and reduction order.
+      EXPECT(std::equal(full[i], full[i] + product.size(), wide[i]), "projection %u differs when fused", i);
+    }
+    for (uint32_t j = rows * n[i]; j < 8 * n[i]; ++j)
+      EXPECT(full[i][j] == sentinel && wide[i][j] == sentinel && ggml_bf16_to_fp32(half[i][j]) == sentinel,
+             "projection %u wrote beyond its last row at %u", i, j);
+  }
   for (uint32_t i = 0; i < parts; ++i)
     for (void *p : {(void *)w[i], (void *)half[i], (void *)full[i], (void *)wide[i]}) rt.free(p);
   for (void *p : qkv) rt.free(p);
@@ -394,7 +416,8 @@ int main() {
   for (uint32_t heads : {8u, 16u}) check_attention(rt, lib, list, heads);
   check_pack(rt, lib, list);
   check_connection(rt, lib, list);
-  check_projections(rt, lib, list);
+  check_projections(rt, lib, list, 16, 32);
+  check_projections(rt, lib, list, 24, 72);
   check_gdp(rt, lib, list);
   check_gdp_padding(rt, lib, list);
   check_mxfp4(rt, lib, list);
