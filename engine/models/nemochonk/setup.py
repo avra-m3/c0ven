@@ -81,6 +81,7 @@ def open_config(
         options = replace(options, context=memory.trained_context)
     chunk = min(options.context, 2368)
     mp = memory_plan(memory, options, prompt_chunk=chunk)
+    limit = mp.ordinary_host_limit if options.hugetlb_pool is not None else None
     config = OpenConfig(
         shard_paths=tuple(map(str, table.shard_paths)),
         tensors=tensors,
@@ -94,6 +95,10 @@ def open_config(
         eos_ids=(2,),  # </s> in the checkpoint's Tekken v15 special tokens
         vocab_size=table.params["vocab_size"],
         deterministic=deterministic,
+        hugetlb_arena=options.hugetlb_pool is not None,
+        kv_hugetlb=options.kv_hugetlb,
+        checkpoint_hugetlb=options.checkpoint_hugetlb,
+        huge_fallback_bytes=None if limit is None else limit - mp.host_bytes,
         max_cards=options.cards,
         fixed_placement=True,
         prompt_chunk=chunk,

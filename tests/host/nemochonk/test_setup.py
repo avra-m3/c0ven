@@ -295,6 +295,24 @@ def test_split_decode_budget(nano: Path):
     assert current.host_bytes <= options.host_memory - 5 * GIB
 
 
+def test_huge_page_budget(nano: Path):
+    opts = PlanOptions(cards=1, context=2052, usable_vram=24 * GIB, host_memory=12 * GIB, hugetlb_pool=8 * GIB)
+    config, mp = open_config(nano, opts)
+    assert mp.host_bytes <= 7 * GIB
+    assert mp.host_bytes + mp.arena_reserved_bytes > 12 * GIB
+    assert config.hugetlb_arena
+    assert config.huge_fallback_bytes == 7 * GIB - mp.host_bytes
+
+    # Enough reserved pages for the entire arena and the checkpoints. The RAM cap now binds.
+    roomy = replace(opts, hugetlb_pool=48 * GIB, ram_max=6 * GIB)
+    _, probe = open_config(nano, roomy)
+    budget = probe.host_page_budget()
+    assert budget.checkpoints >= probe.checkpoint_bytes > 0
+    config, mp = open_config(nano, replace(roomy, checkpoint_hugetlb=budget.checkpoints))
+    assert config.checkpoint_hugetlb == budget.checkpoints
+    assert config.huge_fallback_bytes == 6 * GIB - mp.host_bytes
+
+
 def test_host_floor_and_cap(nano: Path):
     memory = model_memory(read_table(nano), 1)
     assert memory.kv_cell_per_card == 8192

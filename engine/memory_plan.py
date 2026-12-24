@@ -335,6 +335,11 @@ class MemoryPlan:
     """Device KV bytes shared by all slots, included in reserve_per_card but not reserve_per_sequence."""
 
     @property
+    def ordinary_host_limit(self) -> int | None:
+        """Ordinary host bytes available after the model's floor and RAM cap, or None if unbounded."""
+        return host_limit(_after_floor(self.ssd_headroom, self.options))
+
+    @property
     def pinned_bytes(self) -> int:
         """Everything `open` pins in host memory, which a wake pins again after a sleep but for the arena."""
         return self.arena_bytes + self.streamed_kv_bytes + self.checkpoint_bytes
@@ -589,7 +594,7 @@ def plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
             f"arena {p.arena_bytes / GIB:.1f}, streamed KV {p.streamed_kv_bytes / GIB:.1f}, checkpoints "
             f"{p.checkpoint_bytes / GIB:.1f}; working set {o.host_working / GIB:.1f}, an estimate"
             f"{f'; Engram cache and staging rings {p.host_caches_bytes / GIB:.1f}' if p.host_caches_bytes else ''}), "
-            f"over the {limit / GIB:.1f} GiB {_limit_name(_after_floor(m, o))}. {_what_fits(m, o, limit)}"
+            f"over the {limit / GIB:.1f} GiB {_limit_name(_after_floor(m.ssd_headroom, o))}. {_what_fits(m, o, limit)}"
         )
     return p
 
@@ -636,14 +641,14 @@ def host_limit(o: PlanOptions) -> int | None:
     return min(known) if known else None
 
 
-def _after_floor(m: ModelMemory, o: PlanOptions) -> PlanOptions:
-    if m.ssd_headroom is None or o.host_memory is None:
+def _after_floor(floor: int | None, o: PlanOptions) -> PlanOptions:
+    if floor is None or o.host_memory is None:
         return o
-    return replace(o, host_memory=max(0, o.host_memory - m.ssd_headroom))
+    return replace(o, host_memory=max(0, o.host_memory - floor))
 
 
 def _plan_limit(m: ModelMemory, o: PlanOptions) -> int | None:
-    return host_limit(_after_floor(m, o))
+    return host_limit(_after_floor(m.ssd_headroom, o))
 
 
 def _limit_name(o: PlanOptions) -> str:

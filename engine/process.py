@@ -40,7 +40,6 @@ from engine.memory_plan import (
     MemoryPlan,
     PlanError,
     PlanOptions,
-    host_limit,
     ngram_auto,
     read_working,
     working_file,
@@ -721,7 +720,7 @@ def main(argv: list[str] | None = None) -> int:
                 plan.checkpoint_reserved_bytes / GIB,
             )
             fell_back += plan.checkpoint_reserved_bytes
-        limit = host_limit(plan.options)
+        limit = plan.ordinary_host_limit
         if fell_back > 0 and limit is not None and plan.host_bytes + fell_back > limit:
             return (
                 f"huge-page fallback pushed ordinary host memory to {(plan.host_bytes + fell_back) / GIB:.1f} GiB, "
