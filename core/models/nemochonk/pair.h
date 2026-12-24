@@ -56,6 +56,7 @@ class Pair {
         mask_{rt.cards()[0].timestamp_mask, rt.cards()[1].timestamp_mask} {}
 
   ze::List &list(uint32_t c) { return c ? second_ : first_; }
+  bool peer_access() const { return lib_.peer_access(); }
   ze::EventPool &events() { return events_; }
   // Diagnostic readbacks borrow their destination until the paired fences complete.
   void after(std::function<void()> f) { deferred_.push_back(std::move(f)); }
@@ -106,6 +107,7 @@ class Pair {
     submit();
     wait();
   }
+  // Without peer access the receiver lends pinned host memory, never its device buffer.
   void exchange(uint32_t c, uint32_t round, void *peer_dst, const void *src, size_t bytes) {
     ze::Exchange transfer{list(c), &events_, round * 2};
     auto *p = PairProfile::active;
@@ -138,6 +140,7 @@ class Pair {
   }
   void reduce_y2(uint32_t c, uint32_t round, const float *local, const float *remote, uint16_t *out,
                  uint32_t elements) {
+    if (!peer_access()) throw std::logic_error("direct Nano reduction needs peer access");
     ze::Exchange transfer{list(c), &events_, round * 2};
     list(c).barrier();
     list(c).signal(transfer.signal());

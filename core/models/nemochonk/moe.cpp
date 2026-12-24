@@ -123,6 +123,7 @@ struct Lane {
   uint16_t *up = b.alloc<uint16_t>(cap * E), *shared = b.alloc<uint16_t>(cap * E);
   // One packet per layer: [rows,K,D] expert products followed by [rows,E] shared W2.
   float *products, *remote;
+  float *outgoing = nullptr;
   FFN::Scratch scratch{b.alloc<float>(ffn_tile * FFN::shared), b.alloc<float>(8 * E),
                        b.alloc<uint16_t>(ffn_tile * FFN::shared), ffn_tile, nullptr};
   Router::Selection gate{b.alloc<float>(cap * N), b.alloc<int32_t>(cap * K), b.alloc<float>(cap * K)};
@@ -136,8 +137,21 @@ struct Lane {
         stage(rt, card, b.alloc<uint8_t>(StageBuffers::bytes / (split ? 2 : 1)),
               b.alloc<uint64_t>(3 * batches, true), batches),
         products(b.alloc<float>(cap * (K * D + (split ? E : 0)))),
-        remote(split ? b.alloc<float>(cap * (K * D + E)) : nullptr) {
+        remote(nullptr) {
     router.hc.card = card;
+    if (!split) return;
+    if (r.hc.lib.peer_access()) {
+      remote = b.alloc<float>(cap * (K * D + E));
+    } else {
+      // Prompt sends reduced rows; decode sends every rank for at most kRows.
+      remote = b.alloc<float>(std::max(cap * (D + E), kRows * (K * D + E)), true);
+      outgoing = b.alloc<float>(cap * (D + E));
+    }
+  }
+
+  float *prompt_packet(uint32_t n) const {
+    // With peer access the unused tail of the receive buffer is device scratch.
+    return outgoing ? outgoing : remote + size_t(n) * (D + E);
   }
 };
 }  // namespace
@@ -354,9 +368,9 @@ struct Moe::Impl {
       list.timestamp(l.ts + 1);
       list.barrier();
       hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", nullptr, l.norm);
-      auto *out_pkt = l.remote + size_t(n) * (D + E);
+      auto *out_pkt = l.prompt_packet(n);
       const bool shared_y2 =
-          n > 8 && l.ffn.bf16_hidden && l.scratch.tile > 8 && l.scratch.ntok &&
+          pair->peer_access() && n > 8 && l.ffn.bf16_hidden && l.scratch.tile > 8 && l.scratch.ntok &&
           (n % l.scratch.tile == 0 || n % l.scratch.tile > 8);
       if (shared_y2) {
         l.ffn.record_partial_y2(list, layer + 1, true, n, counts, l.norm, l.scratch,
@@ -535,7 +549,7 @@ struct Moe::Impl {
       else
         l.router.hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", l.read, l.norm);
       if (compact_prompt) {
-        auto *out_pkt = l.remote + size_t(n) * (D + E);
+        auto *out_pkt = l.prompt_packet(n);
         l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D);
       } else if (pair) {
         l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, l.products + n * K * D);
@@ -545,7 +559,7 @@ struct Moe::Impl {
       if (transfers) transfers->record(list, l.gpu, n, l.down, l.products, hits.size(), c);
       if (compact_prompt) {
         auto &hc = l.router.hc;
-        auto *out_pkt = l.remote + size_t(n) * (D + E);
+        auto *out_pkt = l.prompt_packet(n);
         list.launch(hc.lib.get(c, "router_bf16", "route_sum_local"),
                     {l.products, l.gate.weights, out_pkt}, n * D / 128, 1, 1, 128);
         pair->exchange(c, 0, lane(1 - c).remote, out_pkt, size_t(n) * (D + E) * sizeof(float));
