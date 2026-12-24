@@ -48,6 +48,11 @@ def vision_file(model: Path) -> None:
     return None
 
 
+def _prompt_chunk(context: int) -> int:
+    # The ABI takes a capacity in multiples of 64, even for prompts shorter than a block.
+    return max(64, min(context, 2368) // 64 * 64)
+
+
 def open_config(
     model: Path | None,
     options: PlanOptions,
@@ -85,9 +90,7 @@ def open_config(
         raise PlanError(f"{model}: {exc}") from exc
     if options.context == 0:
         options = replace(options, context=memory.trained_context)
-    # The ABI takes a capacity in multiples of 64, even for prompts shorter than a block.
-    chunk = max(64, min(options.context, 2368) // 64 * 64)
-    mp = memory_plan(memory, options, prompt_chunk=chunk)
+    mp = memory_plan(memory, options, prompt_chunk=_prompt_chunk)
     limit = mp.ordinary_host_limit if options.hugetlb_pool is not None else None
     config = OpenConfig(
         shard_paths=tuple(map(str, table.shard_paths)),
@@ -108,7 +111,7 @@ def open_config(
         huge_fallback_bytes=None if limit is None else limit - mp.host_bytes,
         max_cards=options.cards,
         fixed_placement=True,
-        prompt_chunk=chunk,
+        prompt_chunk=_prompt_chunk(options.context),
         draft_dir=str(Path(table.shard_paths[0]).parent) if draft is not None else "",
         private_prefix_tail=draft is not None,
         routing_profile=routing_profile(mp, table),

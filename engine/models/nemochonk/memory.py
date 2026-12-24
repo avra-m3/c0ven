@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 
 from engine.api.abi import MAX_STEP_SLOTS
@@ -20,10 +21,13 @@ _STEP_DEVICE = (MAX_STEP_SLOTS - 1) * 4 * (131_072 + 8 * 32 * (256 + 2))
 _PACKET = 256 * 1024
 
 
-def memory_plan(memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int = 2368) -> MemoryPlan:
-    """Plan Nano's device KV pool and per-slot GDP. prompt_chunk bounds captured draft input rows.
+def memory_plan(
+    memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int | Callable[[int], int] = 2368
+) -> MemoryPlan:
+    """Plan Nano's device KV pool and per-slot GDP for options under memory's limits.
 
-    Raise PlanError for invalid sizes or a short budget.
+    prompt_chunk bounds captured draft input rows, fixed or computed from each candidate's
+    context in tokens. Raise PlanError for invalid sizes or a short budget.
     """
     if not 0 <= options.checkpoints < 2**32:
         raise PlanError("Nano checkpoints must fit an unsigned 32-bit count")
@@ -37,7 +41,8 @@ def memory_plan(memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int 
             # The working cache key includes the context, slot count, KV size and drafter.
             if candidate != replace(options, checkpoints=candidate.checkpoints):
                 candidate = replace(candidate, working_per_card=None)
-            return _device_pool(sizes, candidate, prompt_chunk)
+            chunk = prompt_chunk(candidate.context) if callable(prompt_chunk) else prompt_chunk
+            return _device_pool(sizes, candidate, chunk)
 
         return replace(sizes, device_pool_of=pool_of)
 
@@ -142,6 +147,7 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
         cards=cards,
         max_slots=MAX_STEP_SLOTS,
         trained_context=context,
+        min_context=PAGE_CELLS,
         context_multiple=PAGE_CELLS,
         weights_per_card=weights,
         draft_per_card=0,

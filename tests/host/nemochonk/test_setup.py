@@ -345,6 +345,14 @@ def test_no_draft_advice_uses_text_reserves(nano: Path):
     assert "--no-draft" not in str(error.value)
 
 
+def test_short_context_advice(nano: Path):
+    opts = PlanOptions(slots=1, context=4096, cards=1, usable_vram=int(11.89 * GIB), host_memory=24 * GIB)
+    _, half = open_config(nano, replace(opts, context=2048))
+    assert half.free_per_card == 13_300_177
+    with pytest.raises(PlanError, match=r"7,671,343 B short.*--context 2048"):
+        open_config(nano, opts)
+
+
 def test_split_decode_budget(nano: Path):
     table = read_table(nano)
     solo = model_memory(table, 1)

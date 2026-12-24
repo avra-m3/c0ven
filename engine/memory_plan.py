@@ -686,18 +686,20 @@ def _limit_name(o: PlanOptions) -> str:
 
 
 def _what_fits(m: ModelMemory, o: PlanOptions, limit: int | None) -> str:
-    """The largest options that fit the cards and the host limit: fewer slots first, then a shorter context, no
+    """Options that fit the cards and the host limit: fewer slots first, then a shorter context, no
     checkpoints, no draft layer; or what to change when none does. The arena holds every expert the cards leave out,
     or with an SSD tier takes only what is spare, so a smaller model file is the remaining way."""
     fits: list[str] = []
     for slots in range(o.slots - 1, 0, -1):
-        if _fits(m, replace(o, slots=slots, kv_tokens=0 if o.kv_tokens < o.context else o.kv_tokens), limit):
+        if _fits(m, replace(o, slots=slots), limit):
             fits.append(f"--slots {slots}")
             break
+    multiple = m.context_multiple
+    minimum = -(-m.min_context // multiple) * multiple
     context = o.context
-    while context > 4096:
-        context = context // (2 * m.context_multiple) * m.context_multiple
-        if _fits(m, replace(o, context=context, kv_tokens=o.kv_tokens if m.device_pool_of else 0), limit):
+    while context > minimum:
+        context = max(minimum, context // (2 * multiple) * multiple)
+        if _fits(m, replace(o, context=context), limit):
             fits.append(f"--context {context} (with --slots {o.slots})")
             break
     if o.checkpoints and _fits(m, replace(o, checkpoints=0), limit):
@@ -711,9 +713,6 @@ def _what_fits(m: ModelMemory, o: PlanOptions, limit: int | None) -> str:
 
 def _fits(m: ModelMemory, o: PlanOptions, limit: int | None) -> bool:
     try:
-        # Shared device pools need a new card budget even without a host limit.
-        if limit is None and m.device_pool_of is None:
-            return True
         candidate = _plan(m, o)
         return limit is None or candidate.host_bytes <= limit
     except PlanError:

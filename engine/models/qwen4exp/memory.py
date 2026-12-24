@@ -1,6 +1,7 @@
 """Flash-Next memory sizing, including its reference drafter for model-free runs."""
 
 from collections.abc import Sequence
+from dataclasses import replace
 
 from engine.memory_plan import ModelMemory
 from engine.models import qwen_family
@@ -30,7 +31,7 @@ def model_memory(
     shapes (draft.read_shapes), empty for no drafter; None: the committed MTP layer's, for the mock and the
     reference."""
     shapes = draft_shapes if draft_shapes is not None else read_shapes(COMMITTED)
-    return qwen_family.model_memory(
+    memory = qwen_family.model_memory(
         table,
         cards,
         shapes,
@@ -40,3 +41,5 @@ def model_memory(
         widths=widths,
         mtp_expert_bytes=mtp_expert_bytes,
     )
+    # The native prompt path needs one 64-token tile. The indexer reads blocks of four tokens.
+    return replace(memory, min_context=64, context_multiple=4)
