@@ -9,7 +9,7 @@
 
 namespace {
 
-bool probe_result, expect_peer;
+bool probe_result, expect_peer, stuck;
 unsigned probes, copies, stores;
 const uint32_t *table;
 uint32_t stride;
@@ -46,6 +46,8 @@ ze_result_t ZE_APICALL zeEventHostReset(ze_event_handle_t) { return ZE_RESULT_SU
 
 namespace engine::ze {
 
+bool queue_stuck() { return stuck; }
+void mark_stuck() { stuck = true; }
 Runtime::Runtime(uint32_t n) : cards_(n) {}
 Runtime::~Runtime() { EXPECT(regions.empty(), "leaked mixer storage"); }
 void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) { return allocate(int(c), bytes); }
@@ -61,6 +63,7 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
   return probe_result;
 }
 Library::Library(Runtime &rt) : rt_(rt) {}
+bool Library::peer_access() { return rt_.ncards() == 2 && expect_peer; }
 Module::~Module() = default;
 ze_kernel_handle_t Library::get(uint32_t, const std::string &, const std::string &name) {
   kernel = name;
@@ -121,7 +124,7 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
 namespace engine::nemochonk {
 
 // Supply only the schedule and weight names looked up while recording.
-Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPlan> &, std::span<const SplitTensor>)
+Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPlan> &, std::span<const SplitTensor>, bool)
     : reader_({}, 1), backing_(reader_, 1, 4096) {
   static uint8_t data[GDP::V * sizeof(uint16_t)];
   for (uint32_t i = 0; i < 40; ++i)
