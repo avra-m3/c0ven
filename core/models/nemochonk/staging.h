@@ -1,0 +1,50 @@
+// Prompt misses share the reader and the resident experts' GPU scratch.
+#pragma once
+
+#include "models/nemochonk/experts.h"
+#include "models/nemochonk/misses.h"
+#include "models/nemochonk/moe.h"
+
+namespace engine::nemochonk {
+
+struct StageBuffers {
+  static constexpr uint32_t half = 16, batches = (Router::experts + half - 1) / half + 64;
+  static constexpr size_t bytes = 2 * half * Experts::slot_bytes;
+  uint8_t *weights;  // bytes per device, or bytes / 2 each for two cards
+  uint64_t *ticks;  // host, three per batch: before wait, after wait, after products
+  ze::EventPool events;
+  ze::List copy;
+
+  StageBuffers(ze::Runtime &rt, uint32_t card, uint8_t *device, uint64_t *host)
+      : weights(device), ticks(host), events(rt, 2 * batches), copy(rt, card, ze::List::immediate, true) {}
+};
+
+class Staging {
+ public:
+  // Start the first disk batch before the input projection. Keep the layer stable until run returns.
+  Staging(StageBuffers &buffers, DiskBacking &backing, std::span<const ResidentExpert> layer,
+          std::span<const MissJob> jobs, MoeTimes &times, StageBuffers *second = nullptr);
+  void record(ze::List &list, Experts &gpu, uint32_t rows, const uint16_t *input, float *output,
+              size_t first_job, uint32_t index = 0);
+  // Execute the closed lists and feed their staged products. Device timings use the first card.
+  void run(ze::List &list, const ze::Card &card, ze::List *second = nullptr, const ze::EventPool *events = nullptr);
+
+ private:
+  struct Batch {
+    std::vector<const ResidentExpert *> experts;
+    std::vector<Experts::Job> jobs;
+  };
+  StageBuffers *buffers[2];
+  uint32_t cards;
+  DiskBacking &backing;
+  MoeTimes &t;
+  std::vector<Batch> batches;
+  std::future<DiskBacking::Batch> reads;
+  void prefetch(size_t index);
+  uint8_t *slot(uint32_t index, size_t i) const {
+    return buffers[index]->weights + (i % 2) * StageBuffers::half * (Experts::slot_bytes / cards);
+  }
+  void upload(size_t batch, size_t pos, const DiskBacking::Lease *lease = nullptr);
+};
+
+}  // namespace engine::nemochonk
