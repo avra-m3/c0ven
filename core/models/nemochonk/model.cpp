@@ -19,6 +19,7 @@
 #include "api/candidates.h"
 #include "api/drafter.h"
 #include "load/safetensors.h"
+#include "models/nemochonk/checkpoints.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
 #include "models/nemochonk/gemm.h"
@@ -29,15 +30,46 @@
 #include "models/nemochonk/pair.h"
 #include "models/nemochonk/parity.h"
 #include "models/nemochonk/placement.h"
+#include "models/nemochonk/receive.h"
 #include "moe_tile.h"
 
 namespace engine::nemochonk {
+uint32_t active_cards(uint32_t limit, uint32_t visible, bool draft) {
+  if (limit > kMaxCards) throw std::runtime_error(too_many_cards_error(limit));
+  if (limit == kMaxCards && visible > kMaxCards) throw std::runtime_error(too_many_cards_error(visible));
+  const uint32_t cards = std::min({limit, visible, 2u});
+  if (!cards) throw std::runtime_error("Nano needs at least one card");
+  if (draft && cards != 2) throw std::invalid_argument("Nano MTP requires two cards");
+  return cards;
+}
+
+uint64_t expert_budget(uint64_t total, uint64_t allocated, uint64_t cached, uint64_t reserve) {
+  if (allocated < cached) throw std::logic_error("Nano cache exceeds device allocations");
+  const uint64_t fixed = allocated - cached;
+  return total > fixed && total - fixed > reserve ? total - fixed - reserve : 0;
+}
+
 namespace {
 using Candidates = std::vector<Candidate>;
 using Batch = std::vector<Candidates>;
 constexpr uint32_t E = Router::E, V = 262144, ffn_tile = 1024;
 
 [[noreturn]] void unsupported() { throw std::runtime_error("unsupported Nano operation"); }
+
+std::vector<SplitTensor> read_split(std::ifstream &file, uint32_t cards, uint32_t pages) {
+  if (pages % cards) throw std::invalid_argument("Nano KV pages must divide evenly across the active cards");
+  std::vector<SplitTensor> split;
+  if (cards == 2) {
+    SplitTensor s;
+    while (file >> s.name) {
+      if (!(file >> s.rows >> s.row_bytes >> s.stride)) throw std::runtime_error("incomplete Nano split");
+      split.push_back(s);
+    }
+    if (split.empty()) throw std::runtime_error("missing Nano split");
+  }
+  if (!(file >> std::ws).eof()) throw std::runtime_error("trailing Nano routing profile entries");
+  return split;
+}
 
 class NanoDrafter final : public Drafter {
  public:
@@ -151,6 +183,7 @@ class Nano final : public Model, public NativeDraft {
   ze::List list{rt, 0, ze::List::immediate};
   std::optional<ze::List> peer_trace;
   Residency weights;
+  Checkpoints checkpoints;
   Connections hc;
   std::optional<Pair> pair;
   using Recordings = std::array<std::unique_ptr<Pair>, kRows>;
@@ -230,12 +263,12 @@ class Nano final : public Model, public NativeDraft {
   LoadInfo load;
   StepStats stats;
   std::bitset<72> missed;
-  struct Lane : HeadBuffers<E> {
+  struct Lane : HeadBuffers<E>, Receives {
     uint16_t *residual, *shortcut, *block, *sum;
     uint16_t *target, *deferred, *draft_hidden[2];
     uint8_t *draft_head = nullptr;
     uint32_t *ids, *counts, *ffn_counts, *one, *indices, *got;
-    float *logits, *values, *partial, *remote;
+    float *logits, *values, *partial;
     FFN::Scratch scratch;
   };
   std::array<Lane, 2> lanes{};
@@ -356,11 +389,11 @@ class Nano final : public Model, public NativeDraft {
       if (uint32_t(tokens[i]) >= V) throw std::invalid_argument("invalid Nano token");
   }
 
-  void forward(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result,
-               const StepPlan *batch = nullptr) {
+  void forward(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, StepInput input, Batch &result,
+               const StepPlan *batch = nullptr, bool compact = false) {
     snapshot(slot, batch);
-    compute(slot, pos, tokens, n, prompt, all, result, batch);
-    check(slot, prompt ? "prompt" : "decode", pos, n, batch);
+    compute(slot, pos, tokens, n, input, result, batch, compact);
+    check(slot, input == StepInput::decode ? "decode" : "prompt", pos, n, batch);
   }
 
   // Regular lists borrow both sources through submission. Replay reads the same addresses.
@@ -378,15 +411,16 @@ class Nano final : public Model, public NativeDraft {
       const uint32_t c = h.card;
       q.launch(lib.get(c, "common_r8", "hc_embed_bf16"),
                {h.trunk().at("tok_embeddings.weight"), d.ids, E / 2, 1u, d.collapsed}, E / 128, n, 1, 64);
-      active_pair->exchange(c, 0, lanes[1 - c].block, d.collapsed, size_t(n) * E);
+      active_pair->exchange(c, 0, lanes[1 - c].embedding, d.collapsed, size_t(n) * E);
       q.launch(lib.get(c, "common_r8", "hc_embed_pair"),
-               {c ? d.block : d.collapsed, c ? d.collapsed : d.block, E, streams, d.residual},
+               {c ? d.embedding : d.collapsed, c ? d.collapsed : d.embedding, E, streams, d.residual},
                E * streams / 64, n, 1, 64);
     });
   }
 
-  void compute(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result,
-               const StepPlan *batch) {
+  void compute(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, StepInput input, Batch &result,
+               const StepPlan *batch, bool compact) {
+    const bool prompt = input != StepInput::decode;
     decode_rows = 0;
     replayed = false;
     using Clock = std::chrono::steady_clock;
@@ -469,7 +503,8 @@ class Nano final : public Model, public NativeDraft {
         moe_ms = total.wall_ms;
         std::fprintf(stderr, "NANO_CHAIN pos=%u slot=%u record_ms=%.6f submit_ms=%.6f service_ms=%.6f "
                              "await_ms=%.6f requests=%u rounds=%u rows=%u window=%u\n",
-                     pos, slot, timing.record, timing.submit, timing.service, timing.await, Moe::layers, 73u, n, 0u);
+                     pos, slot, timing.record, timing.submit, timing.service, timing.await, Moe::layers, 73u, n,
+                     batch->window);
         std::fprintf(stderr,
                      "NANO_BENCH pos=%u slot=%u rows=%u prompt=0 wall_ms=%.6f non_moe_ms=%.6f (gdp=0.0 mqa=0.0 dense=0.0) moe_ms=%.6f "
                      "host_wait_ms=%.6f moe_host_wait_ms=0.000000 waits=%zu traced=0 launches=0 dropped=0 "
@@ -543,7 +578,7 @@ class Nano final : public Model, public NativeDraft {
           if (tag != '-') return;
           FFN dense{lib, weights, h.card};
           if (!pair) return dense.record(q, i, false, n, d.counts, d.norm, d.scratch, d.block);
-          if (dense.bf16_hidden &&
+          if (lib.peer_access() && dense.bf16_hidden &&
               (n <= 8 || (prompt && d.scratch.tile > 8 && d.scratch.ntok &&
                           (n % d.scratch.tile == 0 || n % d.scratch.tile > 8)))) {
             dense.record_partial_y2(q, i, false, n, d.counts, d.norm, d.scratch, d.partial,
@@ -645,8 +680,11 @@ class Nano final : public Model, public NativeDraft {
     }
     if (chain)
       head(0, n, true, &timing, result, capture, use_cache);
+    else if (prompt)
+      prompt_head(input, n, result, [&](uint32_t r) { head(r, 1, true, nullptr, result, capture); },
+                  [&] { flush(); }, compact);
     else
-      for (uint32_t r = all ? 0 : n - 1; r < n; ++r) head(r, 1, r + 1 == n, nullptr, result, capture);
+      head(0, 1, true, nullptr, result, capture);
     for (uint32_t j = 0; j < routed; ++j) account(writers[j], moe.result(j));
     if (recording) decode_cache[batch->window ? 1 : 0][n - 1] = std::move(recording);
     if (chain) decode_rows = n;
@@ -793,21 +831,25 @@ class Nano final : public Model, public NativeDraft {
         h.rms(q, n, d.norm, "mtp_norm_h", d.block);
       else
         h.rms(q, n, d.residual, "mtp_norm_e", d.block);
+      float *direct = nullptr;
       if (n <= kRows && !replay) {
         // Match the four K partitions used for the same pair in a full prompt.
+        if (lib.peer_access()) direct = lanes[1 - h.card].remote;
         const void *none = nullptr;
         q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16_ks"),
                  {h.trunk().at("mtp_linear.weight"), E, E, E, d.block, d.counts, d.partial, E, 0u, 1.f, 4u,
-                  none, E, lanes[1 - h.card].remote}, E / 16, 1, 1, 64);
-        active_pair->reduce_y2(h.card, 1, d.partial, d.remote, d.shortcut, n * E);
+                   none, E, direct}, E / 16, 1, 1, 64);
       } else {
         const void *none = nullptr;
         for (uint32_t r = 0; r < n; r += 8)
           q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16"),
                    {h.trunk().at("mtp_linear.weight"), E, E, E, d.block + r * E, d.counts + r / 8,
                     d.partial + r * E, E, 0u, 1.f, E, 4u, none}, E / 16, 1, 1, 64);
-        active_pair->reduce(h.card, 1, d.partial, d.remote, lanes[1 - h.card].remote, d.shortcut, n * E);
       }
+      if (direct)
+        active_pair->reduce_y2(h.card, 1, d.partial, d.remote, d.shortcut, n * E);
+      else
+        active_pair->reduce(h.card, 1, d.partial, d.remote, lanes[1 - h.card].remote, d.shortcut, n * E);
       if (!replay) h.rms(q, n, d.shortcut, "mtp_layers.0.attention_norm", d.norm);
     });
     const bool chained_draft = !prompt && !replay && batch && pair.has_value();
@@ -1118,8 +1160,10 @@ class Nano final : public Model, public NativeDraft {
   }
 
   Nano(const SafetensorsSource &src, const Options &o, const Weights &w, const std::vector<LayerPlan> &plan,
-       std::span<const SplitTensor> split)
-      : weights(rt, w, plan, split),
+       std::ifstream &profile, bool draft)
+      : rt(1, [&](uint32_t visible) { return active_cards(o.max_cards, visible, draft); }),
+        weights(rt, w, plan, read_split(profile, rt.ncards(), o.kv_pages), o.anon_arena && o.hugetlb_arena),
+        checkpoints{weights.host_pool(), o.checkpoint_huge_bytes, o.huge_fallback_bytes},
         hc{lib,
            weights,
            0,
@@ -1140,6 +1184,7 @@ class Nano final : public Model, public NativeDraft {
     host_counts = static_cast<uint32_t *>(rt.alloc_host((rows / 8 + tiles) * sizeof(uint32_t)));
     host_ffn_counts = host_counts + rows / 8;
     load.cards = rt.ncards();
+    const bool peer = lib.peer_access();
     if (load.cards == 2) {
       pair.emplace(rt, lib, Moe::rounds);
       active_pair = &*pair;
@@ -1188,18 +1233,23 @@ class Nano final : public Model, public NativeDraft {
       d.scratch = {fp(ffn_tile * FFN::dense), fp(8 * E), bf(ffn_tile * FFN::dense), ffn_tile, d.ffn_counts};
       if (pair) {
         d.partial = fp(rows * E);
-        d.remote = fp(rows * E);
+        d.allocate_receives(rt, h.card, peer, d.block, rows * E);
       }
       load.device_bytes[h.card] = rt.device_bytes(h.card);
     });
     flush();
     load.vocab = V;
     load.arena_anon = true;
+    weights.report_huge_pages(load);
+    // The draft bank is fixed. Only target experts can move to the host or disk.
+    uint64_t cached = 0;
     for (const auto &p : plan) {
       load.experts_per_layer += p.gpu;
       load.arena_bytes += p.host * Experts::slot_bytes;
-      for (uint32_t c = 0; c < load.cards; ++c) load.expert_budget[c] += p.gpu * Experts::slot_bytes / load.cards;
+      cached += p.gpu * Experts::slot_bytes / load.cards;
     }
+    for (uint32_t c = 0; c < load.cards; ++c)
+      load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], cached, o.reserve_bytes);
     load.experts_per_layer /= plan.size();
     if (const auto *flag = std::getenv("NANO_AUDIT_STATE"); flag && std::strcmp(flag, "1") == 0)
       audit_before.resize(o.slots);
@@ -1270,7 +1320,7 @@ class Nano final : public Model, public NativeDraft {
       const auto &r = runs[i];
       // Writers packed beside prompts also stage their misses on the GPU, even for one row.
       const auto start = uint32_t(captured.size());
-      forward(r.slot, r.pos0, r.tokens, r.n, true, false, result);
+      forward(r.slot, r.pos0, r.tokens, r.n, StepInput::prompt_last, result, nullptr, /*compact=*/true);
       publish({r.n, r.pos0, r.slot, start});
       slots[r.slot].position += r.n;
     }
@@ -1310,7 +1360,7 @@ class Nano final : public Model, public NativeDraft {
       batch.window = window;
       for (uint32_t r = 0; r < n; ++r)
         batch.rows[r] = {rows[r].slot, rows[r].pos, uint32_t(rows[r].token), STEP_ROW_LOGITS};
-      forward(rows[0].slot, rows[0].pos, tokens.data(), n, false, true, result, &batch);
+      forward(rows[0].slot, rows[0].pos, tokens.data(), n, input, result, &batch);
       if (time_rows) {
         using Ms = std::chrono::duration<double, std::milli>;
         std::fprintf(stderr, "NANO_STEP rows=%u wall_ms=%.6f\n", n, Ms(Clock::now() - start).count());
@@ -1319,10 +1369,11 @@ class Nano final : public Model, public NativeDraft {
       for (uint32_t i = 0; i < plan.nruns; ++i) {
         const auto &r = plan.runs[i];
         if (prompt) {
-          forward(r.slot, r.pos0, tokens.data() + r.row0, r.n, true, true, result);
+          const auto mode = i + 1 == plan.nruns ? input : StepInput::prompt_prefix;
+          forward(r.slot, r.pos0, tokens.data() + r.row0, r.n, mode, result);
         } else {
           for (uint32_t j = 0; j < r.n; ++j)
-            forward(r.slot, r.pos0 + j, tokens.data() + r.row0 + j, 1, false, true, result);
+            forward(r.slot, r.pos0 + j, tokens.data() + r.row0 + j, 1, input, result);
         }
       }
     }
@@ -1403,15 +1454,18 @@ class Nano final : public Model, public NativeDraft {
         throw std::invalid_argument("duplicate Nano page");
       mixers.set_pages(s, first, p, n);
       pages.swap(next);
-      return;
+    } else {
+      mixers.set_pages(s, first, p, n);
     }
-    mixers.set_pages(s, first, p, n);
+    // A plan can reset the new occupant before applying the old one's unmap.
+    if (!first && n) slots[s].admitted = true;
   }
   bool private_prefix_tail() const override { return !history.empty(); }
   void unmap_pages(uint32_t s, uint32_t first) override {
     auto lock = audit_lock();
     if (slots.at(s).pending || verifying) throw std::invalid_argument("uncommitted Nano window");
     mixers.unmap_pages(s, first);
+    if (!first) slots[s].admitted = false;
     if (!history.empty() && history[s].pages.size() > first) history[s].pages.resize(first);
   }
   uint32_t kv_pages() const override { return mixers.kv_pages(); }
@@ -1493,6 +1547,8 @@ class Nano final : public Model, public NativeDraft {
   }
   void save_slot(uint32_t s, uint8_t *dst) override {
     if (!dst || slots.at(s).pending) throw std::invalid_argument("invalid Nano checkpoint");
+    auto *saved = dst;
+    if (checkpoints.bounce && checkpoints.pool.contains(dst)) dst = checkpoints.bounce;
     const auto position = slots[s].position;
     mixers.save(s, dst);
     if (!history.empty()) {
@@ -1505,10 +1561,15 @@ class Nano final : public Model, public NativeDraft {
       }
     }
     std::memcpy(dst + slot_state_bytes() - sizeof(position), &position, sizeof(position));
+    if (saved != dst) std::memcpy(saved, dst, slot_state_bytes());
   }
   void load_slot(uint32_t s, const uint8_t *src) override {
     auto lock = audit_lock();
     if (!src || slots.at(s).pending) throw std::invalid_argument("invalid Nano restore");
+    if (checkpoints.bounce && checkpoints.pool.contains(src)) {
+      std::memcpy(checkpoints.bounce, src, slot_state_bytes());
+      src = checkpoints.bounce;
+    }
     uint32_t position;
     std::memcpy(&position, src + slot_state_bytes() - sizeof(position), sizeof(position));
     if (position > context) throw std::invalid_argument("invalid Nano checkpoint position");
@@ -1528,18 +1589,26 @@ class Nano final : public Model, public NativeDraft {
   }
   void *alloc_pinned(size_t bytes) override { return rt.alloc_host(bytes); }
   void free_pinned(void *p) override { rt.free(p); }
+  void alloc_checkpoints(uint32_t count, uint64_t bytes, std::vector<uint8_t *> &out) override {
+    if (count && bytes != slot_state_bytes()) throw std::invalid_argument("wrong Nano checkpoint size");
+    checkpoints.allocate(rt, load, count, bytes, out);
+  }
+  void free_checkpoints(std::vector<uint8_t *> &ptrs) override { checkpoints.release(rt, load, ptrs); }
   void sleep() override { unsupported(); }
   void wake() override { unsupported(); }
 };
 }  // namespace
+
+bool matches_model(const SafetensorsSource &src) {
+  return matches(src);
+}
 
 static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &opt, bool draft) {
   const auto start = std::chrono::steady_clock::now();
   const auto w = load_weights(src, draft);
   if (!opt.routing_profile) throw std::runtime_error("Nano requires a measured routing profile");
   const uint64_t pool = opt.kv_pages ? uint64_t(opt.kv_pages) * KV_PAGE_CELLS : uint64_t(opt.slots) * opt.max_ctx;
-  if (!opt.slots || (opt.max_cards != 1 && opt.max_cards != 2) || !opt.max_ctx || opt.max_ctx > 131072 ||
-      opt.max_ctx % KV_PAGE_CELLS || opt.kv_pages % opt.max_cards ||
+  if (!opt.slots || !opt.max_ctx || opt.max_ctx > 131072 || opt.max_ctx % KV_PAGE_CELLS ||
       pool < opt.max_ctx || pool > UINT32_MAX || (opt.kv_resident && opt.kv_resident < opt.max_ctx) ||
       !opt.prompt_chunk || opt.prompt_chunk > 131072 || opt.share_kv || opt.adapt_swaps ||
       !opt.vision_path.empty() || !opt.candidates || opt.candidates > 64)
@@ -1558,31 +1627,20 @@ static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &
     for (uint32_t id = 0; id < Router::experts; ++id) file >> counts.emplace_back();
   }
   file.exceptions(std::ios::badbit);
-  std::vector<SplitTensor> split;
-  if (opt.max_cards == 2) {
-    SplitTensor s;
-    while (file >> s.name) {
-      if (!(file >> s.rows >> s.row_bytes >> s.stride)) throw std::runtime_error("incomplete Nano split");
-      split.push_back(s);
-    }
-    if (split.empty()) throw std::runtime_error("missing Nano split");
-  }
-  if (!(file >> std::ws).eof()) throw std::runtime_error("trailing Nano routing profile entries");
   apply_placement(plan, counts);
-  auto model = std::make_unique<Nano>(src, opt, w, plan, split);
+  auto model = std::make_unique<Nano>(src, opt, w, plan, file, draft);
   model->elapsed(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
   return model;
 }
 
 std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) {
   const bool draft = !opt.draft_dir.empty();
-  if (draft && (opt.max_cards != 2 || !std::filesystem::equivalent(src.directory, opt.draft_dir)))
-    throw std::invalid_argument("Nano MTP requires two cards and the target checkpoint directory");
+  if (draft && !std::filesystem::equivalent(src.directory, opt.draft_dir))
+    throw std::invalid_argument("Nano MTP requires the target checkpoint directory");
   return build(src, opt, draft);
 }
 
 std::unique_ptr<Model> open_verifier(const SafetensorsSource &src, const Options &opt) {
-  if (opt.max_cards != 2) unsupported();
   return build(src, opt, true);
 }
 
@@ -1603,7 +1661,8 @@ Batch replay_draft(const SafetensorsSource &src, const Options &opt, const uint1
   constexpr uint32_t depths = 3;
   if (rows < 2 || rows > opt.max_ctx || opt.max_ctx - rows < depths - 1)
     throw std::invalid_argument("draft replay needs history and room for three predictions");
-  if (rows - 1 > opt.prompt_chunk || opt.max_cards != 2 || src.params.at("mtp").at("depth").number != depths) unsupported();
+  const auto &depth = src.params.at("mtp").at("depth");
+  if (rows - 1 > opt.prompt_chunk || depth.kind != Json::Kind::Number || depth.number != depths) unsupported();
   for (uint32_t i = 0; i <= rows; ++i)
     if (uint32_t(tokens[i]) >= V) throw std::invalid_argument("invalid draft input token");
   auto model = build(src, opt, true);

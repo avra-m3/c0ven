@@ -1,4 +1,5 @@
 #include "models/nemochonk/staging.h"
+#include "models/nemochonk/submission.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -9,12 +10,23 @@ using Clock = std::chrono::steady_clock;
 double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
 }  // namespace
 
+void measure_prefetch(MoeTimes &t, std::array<MissStats::Interval, 2> copies, MissStats::Interval compute) {
+  // Count simultaneous DMA once. A single worker may also copy both halves serially.
+  if (copies[1].begin < copies[0].begin) std::swap(copies[0], copies[1]);
+  copies[1].begin = std::max(copies[1].begin, copies[0].end);
+  t.copy_ms = t.overlap_ms = 0;
+  for (auto copy : copies) {
+    t.copy_ms += std::max(0., ms(copy.end - copy.begin));
+    t.overlap_ms += std::max(0., ms(std::min(copy.end, compute.end) - std::max(copy.begin, compute.begin)));
+  }
+}
+
 Staging::Staging(StageBuffers &first, DiskBacking &reader, std::span<const ResidentExpert> layer,
                  std::span<const MissJob> jobs, MoeTimes &times, StageBuffers *second)
     : buffers{&first, second}, cards(second ? 2 : 1), backing(reader), t(times) {
   std::vector<std::vector<MissJob>> groups(layer.size());
   for (auto j : jobs) groups[j.expert].push_back(j);
-  const size_t disk_limit = std::max<size_t>(1, std::min<size_t>(StageBuffers::half, backing.capacity() / 2));
+  const size_t disk_limit = StageBuffers::disk_limit(backing.capacity());
   size_t first_disk_batch = SIZE_MAX;
   // Arena copies can start while the first disk batch is in flight. Keep host and disk
   // batches separate so host batches use full StageBuffers::half while disk respects reader capacity.
@@ -35,7 +47,8 @@ Staging::Staging(StageBuffers &first, DiskBacking &reader, std::span<const Resid
       ++(tier == Tier::host ? t.staged_host : t.staged_disk);
     }
   }
-  if (batches.size() > StageBuffers::batches) throw std::invalid_argument("too many Nano staging batches");
+  for (uint32_t c = 0; c < cards; ++c)
+    if (2 * batches.size() > buffers[c]->events.size()) throw std::invalid_argument("too many Nano staging batches");
   t.stage_batches = uint32_t(batches.size());
   t.copy_bytes = (t.staged_host + t.staged_disk) * Experts::slot_bytes;
   if (t.staged_disk) {
@@ -109,10 +122,9 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
   // As in Qwen fetch_experts, the copy list fills alternating halves. The host
   // signals staged only after the copy engine has released its source planes.
   const auto launch = Clock::now();
-  ze::submit_step(events, cards, compute);
-  uint32_t i = 0;
-  try {
-    for (; i < t.stage_batches; ++i) {
+  uint32_t signalled = 0;
+  auto feed = [&] {
+    for (uint32_t i = 0; i < t.stage_batches; ++i) {
       if (i >= 2)
         for (uint32_t c = 0; c < cards; ++c)
           ZE_CHECK(zeEventHostSynchronize(buffers[c]->events[2 * (i - 2) + 1], 60'000'000'000ull));
@@ -123,10 +135,10 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
         try {
           append();
         } catch (...) {
-          ze::wait_step(cards, transfer);
+          drain_lists(cards, transfer);
           throw;
         }
-        ze::wait_step(cards, transfer);
+        drain_lists(cards, transfer);
         const auto end = Clock::now();
         copies.push_back({start, end});
         t.copy_ms += ms(end - start);
@@ -149,16 +161,20 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
           for (const auto &lease : batch.leases) upload(i, j++, &lease);
         });
       }
-      for (uint32_t c = 0; c < cards; ++c) ZE_CHECK(zeEventHostSignal(buffers[c]->events[2 * i]));
+      for (uint32_t c = 0; c < cards; ++c) {
+        ZE_CHECK(zeEventHostSignal(buffers[c]->events[2 * i]));
+        ++signalled;
+      }
     }
-  } catch (...) {
-    // Unblock the remaining waits before propagating the error. Discard all products.
-    for (; i < t.stage_batches; ++i)
-      for (uint32_t c = 0; c < cards; ++c) zeEventHostSignal(buffers[c]->events[2 * i]);
-    ze::wait_step(cards, compute);
-    throw;
-  }
-  ze::wait_step(cards, compute);
+  };
+  submit_lists(events, cards, compute, feed, [&](uint32_t submitted) {
+    bool ok = true;
+    for (uint32_t j = signalled; j < t.stage_batches * cards; ++j)
+      if (j % cards < submitted && zeEventHostSignal(buffers[j % cards]->events[2 * (j / cards)]) != ZE_RESULT_SUCCESS)
+        ok = false;
+    return ok;
+  });
+  drain_lists(cards, compute);
   const auto join = Clock::now();
   auto elapsed = [&](uint64_t a, uint64_t z) { return 1000. * ((z - a) & card.timestamp_mask) / card.timer_hz; };
   for (uint32_t k = 0; k < t.stage_batches; ++k) {

@@ -3,7 +3,19 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "api/model.h"
+
 namespace engine::nemochonk {
+
+// step returns one entry per row. prompt_runs returns only the scored row of each run.
+inline void prompt_head(StepInput input, uint32_t n, auto &result, auto project, auto flush, bool compact = false) {
+  const bool score = input == StepInput::prompt_last;
+  if (!compact) result.resize(result.size() + n - score);
+  if (score)
+    project(n - 1);
+  else
+    flush();  // The head normally submits the final residual and any MTP capture.
+}
 
 template <size_t E>
 struct HeadBuffers {

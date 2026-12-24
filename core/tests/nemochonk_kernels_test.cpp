@@ -7,7 +7,9 @@
 #include <vector>
 
 #include "moe_tile.h"
+#include "nemochonk_reference.h"
 #include "step.h"
+#include "step/width.h"
 #include "test_util.h"
 #include "ze/library.h"
 
@@ -142,21 +144,36 @@ static void near(const char *what, size_t i, double got, double want, double tol
   EXPECT(std::abs(got - want) <= tolerance, "%s[%zu]: %.9g, expected %.9g", what, i, got, want);
 }
 
-// Equal but for the last bit of a BF16 value.
-static void near(const char *what, size_t count, const ggml_bf16_t *got, const ggml_bf16_t *want) {
-  for (size_t i = 0; i < count; ++i) {
-    const double w = ggml_bf16_to_fp32(want[i]);
-    near(what, i, ggml_bf16_to_fp32(got[i]), w, std::abs(w) / 64 + 1e-30);
-  }
+// docs/TESTING.md: max absolute error / max absolute reference, with exact zeros for a zero tensor.
+static void check_fp32(const char *what, const float *got, const std::vector<double> &want) {
+  double peak = 0;
+  for (double x : want) peak = std::max(peak, std::abs(x));
+  for (size_t i = 0; i < want.size(); ++i) near(what, i, got[i], want[i], 1e-5 * peak);
 }
 
-// hc_write_read_norm_1 against the two-reader kernel without its second reader.
+// BF16 encodings increase with magnitude on each side of zero. Both zeros have rank zero.
+static void check_bf16(const char *what, size_t i, ggml_bf16_t got, ggml_bf16_t want) {
+  auto rank = [](ggml_bf16_t x) { return x.bits & 0x8000 ? -(x.bits & 0x7fff) : int(x.bits); };
+  const float a = ggml_bf16_to_fp32(got), b = ggml_bf16_to_fp32(want);
+  EXPECT(std::isfinite(a) && std::isfinite(b) && std::abs(rank(got) - rank(want)) <= 1,
+         "%s[%zu]: %.9g, expected %.9g within one BF16 ULP", what, i, a, b);
+}
+
+static void near(const char *what, size_t count, const ggml_bf16_t *got, const ggml_bf16_t *want) {
+  for (size_t i = 0; i < count; ++i) check_bf16(what, i, got[i], want[i]);
+}
+
+// Both the single-reader kernel and the two-reader kernel with its second reader disabled.
 static void check_connection(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
   constexpr uint32_t width = 3072, streams = 3, rows = 2;
   auto *a = noise(rt, rows * streams * width, 1), *b = noise(rt, rows * streams * width, 1);
   auto *writer = noise(rt, streams, 2), *retention = noise(rt, streams, 3), *reader = noise(rt, streams, 4);
   auto *block = noise(rt, rows * width, 5), *gamma = noise(rt, width, 6);
   auto *na = host<ggml_bf16_t>(rt, rows * width), *nb = host<ggml_bf16_t>(rt, rows * width);
+  std::vector<ggml_bf16_t> residual(a, a + rows * streams * width), norm(rows * width);
+  for (uint32_t r = 0; r < rows; ++r)
+    nano_ref::connection(width, streams, &residual[r * streams * width], writer, retention, .5, block + r * width,
+                         reader, gamma, 1e-5, &norm[r * width]);
   const void *none = nullptr;
   list.launch(lib.get(0, "common_r8", "hc_write_read_norm_1"),
               {a, width, streams, writer, retention, .5f, block, reader, gamma, 1e-5f, na}, rows, 1, 1, 256);
@@ -164,31 +181,41 @@ static void check_connection(ze::Runtime &rt, ze::Library &lib, ze::List &list) 
               {b, width, streams, writer, retention, .5f, block, reader, gamma, 1e-5f, nb, none, none, none},
               rows, 1, 1, 256);
   list.synchronize();
-  near("residual", rows * streams * width, a, b);
-  near("norm", rows * width, na, nb);
+  near("residual", residual.size(), a, residual.data());
+  near("norm", norm.size(), na, norm.data());
+  near("two-reader residual", residual.size(), b, residual.data());
+  near("two-reader norm", norm.size(), nb, norm.data());
+  near("residual parity", residual.size(), a, b);
+  near("norm parity", norm.size(), na, nb);
   for (void *p : {a, b, writer, retention, reader, block, gamma, na, nb}) rt.free(p);
 }
 
-// The split-K product against a double sum, then the kernels that run several such products at once against it.
-static void check_projections(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+// Each projection is a separate tensor, including the partial tiles of the decay and beta projections.
+static void check_projections(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t decay, uint32_t beta) {
   constexpr uint32_t k = 256, rows = 3, split = 8, parts = 6;
-  constexpr uint32_t n[parts] = {64, 96, 32, 48, 16, 32};
-  constexpr uint32_t stride = n[0] + n[1] + n[2];
+  const uint32_t n[parts] = {64, 96, 32, 48, decay, beta};
+  const uint32_t stride = n[0] + n[1] + n[2];
+  constexpr float sentinel = -1024.f;
   auto *x = noise(rt, 8 * k, 10);
   auto *count = host<uint32_t>(rt, 1);
   *count = rows;
   ggml_bf16_t *w[parts], *half[parts];
   float *full[parts], *wide[parts];
   const void *none = nullptr;
-  uint32_t groups = 0;
+  uint32_t groups = 0, qkv_groups = 0;
   for (uint32_t i = 0; i < parts; ++i) {
     w[i] = noise(rt, n[i] * k, 11 + i);
     half[i] = host<ggml_bf16_t>(rt, 8 * n[i]);
     full[i] = host<float>(rt, 8 * n[i]);
     wide[i] = host<float>(rt, 8 * n[i]);
-    groups += n[i] / 16;
+    std::fill_n(half[i], 8 * n[i], ggml_fp32_to_bf16(sentinel));
+    std::fill_n(full[i], 8 * n[i], sentinel);
+    std::fill_n(wide[i], 8 * n[i], sentinel);
+    const uint32_t tiles = (n[i] + 15) / 16;
+    groups += tiles;
+    if (i < 3) qkv_groups += tiles;
     list.launch(lib.get(0, "common_r8", "mv_xmx_bf16_ks"),
-                {w[i], n[i], k, k, x, count, full[i], n[i], 0u, 1.f, split, half[i], n[i], none}, n[i] / 16, 1, 1,
+                {w[i], n[i], k, k, x, count, full[i], n[i], 0u, 1.f, split, half[i], n[i], none}, tiles, 1, 1,
                 16 * split);
   }
   auto *projected = host<ggml_bf16_t>(rt, 8 * stride);
@@ -199,38 +226,44 @@ static void check_projections(ze::Runtime &rt, ze::Library &lib, ze::List &list)
   ggml_bf16_t *qkv[3];
   for (uint32_t i = 0; i < 3; ++i) qkv[i] = host<ggml_bf16_t>(rt, 8 * n[i]);
   list.launch(lib.get(0, "common_r8", "mv_xmx_bf16_ks_qkv"),
-              {w[0], n[0], w[1], n[1], w[2], n[2], k, x, count, split, qkv[0], qkv[1], qkv[2]}, stride / 16, 1, 1,
+              {w[0], n[0], w[1], n[1], w[2], n[2], k, x, count, split, qkv[0], qkv[1], qkv[2]}, qkv_groups, 1, 1,
               16 * split);
   list.synchronize();
-  for (uint32_t i = 0, first = 0; i < parts; first += n[i++])
+  for (uint32_t i = 0, first = 0; i < parts; first += n[i++]) {
+    std::vector<double> product(rows * n[i]);
     for (uint32_t r = 0; r < rows; ++r)
       for (uint32_t c = 0; c < n[i]; ++c) {
-        double sum = 0, size = 0;
-        for (uint32_t j = 0; j < k; ++j) {
-          const double v = double(ggml_bf16_to_fp32(w[i][c * k + j])) * ggml_bf16_to_fp32(x[r * k + j]);
-          sum += v;
-          size += std::abs(v);
-        }
         const uint32_t at = r * n[i] + c;
-        near("product", at, full[i][at], sum, 1e-5 * size);
-        near("BF16 product", 1, half[i] + at, std::vector{ggml_fp32_to_bf16(full[i][at])}.data());
+        for (uint32_t j = 0; j < k; ++j)
+          product[at] += double(ggml_bf16_to_fp32(w[i][c * k + j])) * ggml_bf16_to_fp32(x[r * k + j]);
+        const auto want = ggml_fp32_to_bf16(product[at]);
+        check_bf16("BF16 product", at, half[i][at], want);
         if (i < 3) {
-          near("six products", 1, projected + r * stride + first + c, half[i] + at);
-          near("three products", 1, qkv[i] + at, half[i] + at);
-        } else {
-          near("six products", at, wide[i][at], full[i][at], 1e-6 * size);
+          check_bf16("six products", at, projected[r * stride + first + c], want);
+          check_bf16("three products", at, qkv[i][at], want);
         }
       }
+    check_fp32("product", full[i], product);
+    if (i >= 3) {
+      check_fp32("six products", wide[i], product);
+      // The fused dispatch uses the same split and reduction order.
+      EXPECT(std::equal(full[i], full[i] + product.size(), wide[i]), "projection %u differs when fused", i);
+    }
+    for (uint32_t j = rows * n[i]; j < 8 * n[i]; ++j)
+      EXPECT(full[i][j] == sentinel && wide[i][j] == sentinel && ggml_bf16_to_fp32(half[i][j]) == sentinel,
+             "projection %u wrote beyond its last row at %u", i, j);
+  }
   for (uint32_t i = 0; i < parts; ++i)
     for (void *p : {(void *)w[i], (void *)half[i], (void *)full[i], (void *)wide[i]}) rt.free(p);
   for (void *p : qkv) rt.free(p);
   for (void *p : {(void *)x, (void *)count, (void *)projected}) rt.free(p);
 }
 
-// The two fused GDP decode kernels against the five they replace, over steps that carry the state.
+// Both decode paths carry independent state across tokens, as does the scalar reference.
 static void check_gdp(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
-  constexpr uint32_t heads = 2, key = 128, value = 64, updates = 3;
-  constexpr uint32_t q = heads * key, v = heads * value, c = q + updates * (q + v);
+  using Gdp = nano_ref::Gdp;
+  constexpr uint32_t heads = Gdp::heads, key = Gdp::key, value = Gdp::value, updates = Gdp::updates;
+  constexpr uint32_t q = Gdp::q, v = Gdp::v, c = Gdp::c;
   auto *qw = noise(rt, 4 * q, 21), *kw = noise(rt, 4 * updates * q, 22), *vw = noise(rt, 4 * updates * v, 23);
   auto *log_a = noise(rt, heads, 24), *dt = noise(rt, heads, 25), *norm = noise(rt, v, 26);
   auto *gb = host<float>(rt, heads * (1 + updates)), *raw = host<float>(rt, v);
@@ -243,6 +276,10 @@ static void check_gdp(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
     u[i] = host<float>(rt, c);
     state[i] = host<float>(rt, v * key);
   }
+  Gdp ref(history[0]);
+  std::vector<ggml_bf16_t> taps(qw, qw + 4 * q);
+  taps.insert(taps.end(), kw, kw + 4 * updates * q);
+  taps.insert(taps.end(), vw, vw + 4 * updates * v);
   const void *none = nullptr;
   const uint64_t stride = 0;
   auto kernel = [&](const char *name) { return lib.get(0, "gdn_bf16", name); };
@@ -255,6 +292,8 @@ static void check_gdp(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
     fill(a, heads);
     fill(b, heads * updates);
     fill(z, v);
+    ref.convolve(x, taps.data());
+    ref.decode(a, b, log_a, dt, z, norm);
     list.launch(kernel("gdn_conv_save_bf16"), {x, qw, kw, vw, history[0], u[0], q, none, stride, none}, c / key, 1, 1,
                 key);
     list.launch(kernel("gdn_decode_fused"),
@@ -265,10 +304,16 @@ static void check_gdp(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
     list.launch(kernel("gdn_decode"), {u[1], gb, state[1], raw, none, stride, none}, heads, 1, 1, value * 4);
     list.launch(kernel("gdn_gated_bf16"), {raw, z, norm, out[1]}, heads, 1, 1, value);
     list.synchronize();
-    near("history", 3 * c, history[0], history[1]);
-    for (uint32_t i = 0; i < c; ++i) near("convolution", i, u[0][i], u[1][i], 1e-5);
-    for (uint32_t i = 0; i < v * key; ++i) near("state", i, state[0][i], state[1][i], 1e-5);
-    near("GDP output", v, out[0], out[1]);
+    for (int i = 0; i < 2; ++i) {
+      EXPECT(!std::memcmp(history[i], ref.history.data(), 3 * c * sizeof(*history[i])),
+             "GDP history mismatch at step %u, path %d", step, i);
+      check_fp32(i ? "convolution" : "fused convolution", u[i], ref.u);
+      check_fp32(i ? "state" : "fused state", state[i], ref.state);
+      near(i ? "GDP output" : "fused GDP output", v, out[i], ref.out);
+    }
+    for (uint32_t i = 0; i < c; ++i) near("convolution parity", i, u[0][i], u[1][i], 1e-5);
+    for (uint32_t i = 0; i < v * key; ++i) near("state parity", i, state[0][i], state[1][i], 1e-5);
+    near("GDP output parity", v, out[0], out[1]);
     rt.free(x);
   }
   for (int i = 0; i < 2; ++i)
@@ -278,19 +323,82 @@ static void check_gdp(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
     rt.free(p);
 }
 
-// A row of n int8 codes, then a float scale for each 32.
-static double a8_value(const uint8_t *row, uint32_t n, uint32_t i) {
-  float scale;
-  std::memcpy(&scale, row + n + i / 32 * 4, 4);
-  return double(int8_t(row[i])) * scale;
+// Five live rows launch six groups. Give the spare group a distinct slot so a stray write is deterministic.
+static void check_gdp_padding(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+  using Gdp = nano_ref::Gdp;
+  constexpr uint32_t rows = 5, heads = Gdp::heads, key = Gdp::key, q = Gdp::q, value = Gdp::v, c = Gdp::c;
+  const uint32_t grid = step_width(rows);
+  auto *plan = host<StepPlan>(rt, 1);
+  plan->nrows = rows;
+  for (uint32_t t = 0; t < grid; ++t) plan->rows[t].slot = t;
+  auto *x = noise(rt, grid * c, 51), *taps = noise(rt, 4 * c, 52);
+  auto *history = host<ggml_bf16_t>(rt, grid * 3 * c), *saved = host<ggml_bf16_t>(rt, grid * 3 * c);
+  auto *u = host<float>(rt, grid * c), *state = host<float>(rt, grid * value * key);
+  auto *snapshot = host<float>(rt, grid * value * key);
+  auto *gates = host<float>(rt, grid * value);
+  auto *norm = noise(rt, value, 53), *out = host<ggml_bf16_t>(rt, grid * value);
+  std::fill_n(gates, grid * value, .5f);
+  for (uint32_t window : {0u, 1u}) {
+    plan->window = window;
+    std::fill_n(u, grid * c, -99.f);
+    std::fill_n(out, grid * value, ggml_fp32_to_bf16(-99.f));
+    list.launch(lib.get(0, "gdn_bf16", "gdn_conv_save_bf16"),
+                {x, taps, taps + 4 * q, taps + 16 * q, history, u, q, plan, 3 * c * sizeof(*history),
+                 window ? saved : nullptr},
+                c / key, grid, 1, key);
+    list.launch(lib.get(0, "gdn_bf16", "gdn_decode_fused"),
+                {u, gates, gates, norm, norm, state, gates, norm, out, plan, value * key * sizeof(*state),
+                 window ? snapshot : nullptr},
+                heads, grid, 1, Gdp::value * 4);
+    list.synchronize();
+    for (uint32_t i = 0; i < grid * c; ++i)
+      EXPECT((u[i] == -99.f) == (i >= rows * c), "window %u: wrong convolution write at %u", window, i);
+    for (uint32_t i = 0; i < grid * value; ++i)
+      EXPECT((ggml_bf16_to_fp32(out[i]) == -99.f) == (i >= rows * value),
+             "window %u: wrong GDP write at %u", window, i);
+    for (uint32_t i = rows * 3 * c; i < grid * 3 * c; ++i)
+      EXPECT(!history[i].bits && !saved[i].bits, "window %u: padding wrote history[%u]", window, i);
+    for (uint32_t i = rows * value * key; i < grid * value * key; ++i)
+      EXPECT(!state[i] && !snapshot[i], "window %u: padding wrote state[%u]", window, i);
+  }
+  for (auto *p : {x, taps, history, saved, norm, out}) rt.free(p);
+  for (auto *p : {u, state, snapshot, gates}) rt.free(p);
+  rt.free(plan);
 }
 
-// The A8 and MXFP4 packers against their inputs, then both products against sums over what the packers wrote.
-static void check_mxfp4(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+static void check_bytes(const char *what, const uint8_t *got, const std::vector<uint8_t> &want) {
+  for (size_t i = 0; i < want.size(); ++i)
+    EXPECT(got[i] == want[i], "%s byte %zu: %02x, expected %02x", what, i, unsigned(got[i]), unsigned(want[i]));
+}
+
+static float a8_scale(const uint8_t *row, uint32_t n, uint32_t i) {
+  float scale;
+  std::memcpy(&scale, row + n + i / 32 * sizeof(scale), sizeof(scale));
+  return scale;
+}
+
+// Four blocks: one BF16 step below, at and above a power-of-two scale boundary, then all zeros.
+static void scale_boundaries(ggml_bf16_t *w, ggml_bf16_t *x) {
+  constexpr float midpoints[] = {.25f, .75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.f};
+  for (int b = 0; b < 4; ++b) {
+    for (int i = 0; i < 32; ++i) {
+      const float sign = i % 2 ? -1.f : 1.f;
+      const float weight = i ? sign * midpoints[i % std::size(midpoints)] : 6.f + (b - 1) / 32.f;
+      const float input = i ? sign * (i + .5f) : 127.f + (b - 1) / 2.f;
+      w[b * 32 + i] = ggml_fp32_to_bf16(b == 3 ? 0 : std::ldexp(weight, b - 3));
+      x[b * 32 + i] = ggml_fp32_to_bf16(b == 3 ? 0 : std::ldexp(input, b - 8));
+    }
+  }
+}
+
+static void check_mxfp4(ze::Runtime &rt, ze::Library &lib, ze::List &list, bool boundaries) {
   constexpr uint32_t n = 64, k = 128, rows = 3, act = k + k / 8, hidden = n + n / 8;
-  constexpr double codes[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
   auto *w = noise(rt, n * k, 41), *x = noise(rt, rows * k, 42);
+  if (boundaries) scale_boundaries(w, x);
+  const auto weights = nano_ref::mxfp4(w, n * k), inputs = nano_ref::a8(x, rows, k);
   auto *packed = host<uint8_t>(rt, n * k / 2 + n * k / 32), *a8 = host<uint8_t>(rt, rows * act);
+  std::fill_n(packed, weights.size(), 0xff);
+  std::fill_n(a8, inputs.size(), 0xff);
   auto *y = host<float>(rt, rows * n);
   auto *h = host<uint8_t>(rt, rows * hidden);
   auto *groups = host<MoeGroup>(rt, rows);
@@ -303,39 +411,43 @@ static void check_mxfp4(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
   list.launch(lib.get(0, "moe_mxfp4", "bf16_to_mxfp4"), {w, n * k / 32, packed, packed + n * k / 2}, n * k / 128, 1,
               1, 64);
   list.launch(lib.get(0, "moe_mxfp4", "moe_quantize_bf16_a8"), {x, k, rows, a8}, (rows * k / 32 + 3) / 4, 1, 1, 64);
+  list.synchronize();
+  check_bytes("MXFP4", packed, weights);
+  check_bytes("A8", a8, inputs);
   list.launch(lib.get(0, "moe_mxfp4_g1", "mv_mxfp4_head"), {packed, n, k / 32, a8, k, act, rows, y}, n / MOE_WG_ROWS,
               1, 1, local);
   list.launch(lib.get(0, "moe_mxfp4_g1", "moe_w1_act_a8"),
               {packed, slot_bytes, groups, count, n, k / 32, offset, a8, k, act, 1u, h, none}, n / MOE_WG_ROWS, rows,
               1, local);
   list.synchronize();
-  std::vector<double> weight(n * k);
+  std::vector<double> weight(n * k), product(rows * n);
   for (uint32_t i = 0; i < n * k; ++i) {
-    const uint32_t code = packed[i / 2] >> (i % 2 * 4) & 15;
-    const double scale = std::ldexp(1., int(packed[n * k / 2 + i / 32]) - 127);
-    weight[i] = (code & 8 ? -1 : 1) * codes[code & 7] * scale;
-    // Neighbouring codes are at most two scales apart.
-    near("MXFP4 weight", i, weight[i], ggml_bf16_to_fp32(w[i]), scale);
+    const uint32_t code = weights[i / 2] >> (i % 2 * 4) & 15;
+    const double scale = std::ldexp(1., int(weights[n * k / 2 + i / 32]) - 127);
+    weight[i] = (code & 8 ? -1 : 1) * nano_ref::e2m1[code & 7] * scale;
   }
   for (uint32_t r = 0; r < rows; ++r) {
-    for (uint32_t i = 0; i < k; ++i) {
-      float scale;
-      std::memcpy(&scale, a8 + r * act + k + i / 32 * 4, 4);
-      near("A8 input", i, a8_value(a8 + r * act, k, i), ggml_bf16_to_fp32(x[r * k + i]), .501 * scale);
-    }
-    for (uint32_t c = 0; c < n; ++c) {
-      double sum = 0, size = 0;
-      for (uint32_t i = 0; i < k; ++i) {
-        const double v = weight[c * k + i] * a8_value(a8 + r * act, k, i);
-        sum += v;
-        size += std::abs(v);
+    const auto *input = &inputs[r * act];
+    for (uint32_t c = 0; c < n; ++c)
+      for (uint32_t i = 0; i < k; ++i)
+        product[r * n + c] += weight[c * k + i] * int8_t(input[i]) * a8_scale(input, k, i);
+  }
+  check_fp32("MXFP4 product", y, product);
+  // The fused product applies squared ReLU with a soft cap of 16, then packs a fresh A8 block.
+  for (uint32_t r = 0; r < rows; ++r) {
+    const auto *row = h + r * hidden;
+    for (uint32_t c = 0; c < n; c += 32) {
+      double activation[32];
+      for (uint32_t j = 0; j < 32; ++j) {
+        const double capped = 16 * std::tanh(std::max(product[r * n + c + j], 0.) / 16);
+        activation[j] = capped * capped;
       }
-      near("MXFP4 product", c, y[r * n + c], sum, 1e-5 * size);
-      // squared ReLU with a soft cap of 16 on its input
-      const double capped = 16 * std::tanh(std::max(sum, 0.) / 16);
-      float scale;
-      std::memcpy(&scale, h + r * hidden + n + c / 32 * 4, 4);
-      near("activation", c, a8_value(h + r * hidden, n, c), capped * capped, .501 * scale + 1e-4 * size);
+      const double scale = *std::max_element(activation, activation + 32) / 127;
+      near("activation scale", (r * n + c) / 32, a8_scale(row, n, c), scale, 1e-5 * scale);
+      for (uint32_t j = 0; j < 32; ++j) {
+        const int code = scale ? int(std::round(activation[j] / scale)) : 0;
+        EXPECT(row[c + j] == code, "activation[%u,%u]: %d, expected %d", r, c + j, int8_t(row[c + j]), code);
+      }
     }
   }
   for (void *p : {(void *)w, (void *)x, (void *)packed, (void *)a8, (void *)y, (void *)h, (void *)groups,
@@ -352,7 +464,10 @@ int main() {
   for (uint32_t heads : {8u, 16u}) check_attention(rt, lib, list, heads);
   check_pack(rt, lib, list);
   check_connection(rt, lib, list);
-  check_projections(rt, lib, list);
+  check_projections(rt, lib, list, 16, 32);
+  check_projections(rt, lib, list, 24, 72);
   check_gdp(rt, lib, list);
-  check_mxfp4(rt, lib, list);
+  check_gdp_padding(rt, lib, list);
+  check_mxfp4(rt, lib, list, false);
+  check_mxfp4(rt, lib, list, true);
 }

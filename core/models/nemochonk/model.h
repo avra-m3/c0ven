@@ -21,6 +21,12 @@ struct NativeDraft {
 // The model's native MTP hooks; throws std::bad_cast for a model that is not Nano.
 NativeDraft &native_draft(Model &model);
 
+// The loader's target architecture and the parameters read by the forward pass.
+bool matches_model(const SafetensorsSource &source);
+// Number of cards from card zero to use, or throw for an unsupported limit or draft placement.
+uint32_t active_cards(uint32_t limit, uint32_t visible, bool draft);
+// Per-card bytes available for target experts. Allocated includes the current cache.
+uint64_t expert_budget(uint64_t total, uint64_t allocated, uint64_t cached, uint64_t reserve);
 std::unique_ptr<Model> open(const SafetensorsSource &source, const Options &opt);
 
 // Offline target verification on two cards. Requires the draft placement and its

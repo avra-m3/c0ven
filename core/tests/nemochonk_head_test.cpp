@@ -1,5 +1,6 @@
 // Exercise the buffers and input addresses passed to mv_xmx_bf16 without a device.
 #include "models/nemochonk/head.h"
+#include "test_util.h"
 
 #include <cstdio>
 #include <cstring>
@@ -7,6 +8,26 @@
 
 namespace {
 constexpr size_t E = 3072;
+
+void check_prompt() {
+  using engine::StepInput;
+  for (auto mode : {StepInput::prompt_prefix, StepInput::prompt_last}) {
+    std::vector<std::vector<int>> rows;
+    unsigned projections = 0, flushes = 0;
+    auto project = [&](uint32_t row) {
+      ++projections;
+      rows.push_back({int(row)});
+    };
+    engine::nemochonk::prompt_head(mode, 8, rows, project, [&] { ++flushes; });
+    const unsigned scores = mode == StepInput::prompt_last;
+    EXPECT(projections == scores && flushes == 1 - scores, "expected %u projections, got %u", scores, projections);
+    EXPECT(rows.size() == 8, "missing prompt rows");
+    for (unsigned i = 0; i < rows.size() - scores; ++i) EXPECT(rows[i].empty(), "scored row %u", i);
+    if (scores) EXPECT(rows.back() == std::vector<int>{7}, "wrong last row");
+    engine::nemochonk::prompt_head(StepInput::prompt_last, 4, rows, project, [&] { ++flushes; }, true);
+    EXPECT(rows.size() == 9 && rows.back() == std::vector<int>{3}, "prompt_runs returns one row per run");
+  }
+}
 
 struct HostList {
   void copy(void *dst, const void *src, size_t bytes) { std::memcpy(dst, src, bytes); }
@@ -56,6 +77,7 @@ bool check(uint32_t capacity) {
 }  // namespace
 
 int main() {
+  check_prompt();
   bool ok = true;
   for (uint32_t capacity : {1u, 8u, 9u, 31u, 2367u, 2368u, 2369u}) ok &= check(capacity);
   return ok ? 0 : 1;

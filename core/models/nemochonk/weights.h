@@ -14,12 +14,15 @@ struct SafetensorsSource;
 
 namespace nemochonk {
 
+enum class SplitAxis { whole, rows, columns };
+
 struct Weight {
   uint32_t type;  // QT_*
   std::vector<uint64_t> shape;  // logical, outermost first
   DiskSpan data;
   std::optional<DiskSpan> scale;  // separate E8M0 bytes for MXFP4
   std::optional<DiskSpan> qscale;  // F32 per 32 BF16 weights, used only at load
+  SplitAxis split = SplitAxis::whole;  // physical planes share the logical weight's axis
 };
 
 struct Weights {

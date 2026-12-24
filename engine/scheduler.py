@@ -177,6 +177,8 @@ class Scheduler:
         cost: CostModel | None = None,
         disk: DiskTier | None = None,
     ) -> None:
+        if disk is not None:
+            DiskTier.check_supported(facts)
         self.engine = engine
         self.facts = facts
         self.options = options or SchedulerOptions()

@@ -10,6 +10,11 @@
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "models/nemochonk/weights.h"
+#include "util/host_pool.h"
+
+namespace engine {
+struct LoadInfo;
+}
 
 namespace engine::ze {
 class Runtime;
@@ -37,6 +42,9 @@ struct SplitTensor {
   uint64_t rows, row_bytes, stride;
 };
 
+// Validate a two-card descriptor against its loaded weight (including its packed scale).
+void check_split(const SplitTensor &descriptor, const Weight &weight);
+
 struct ResidentExpert {
   uint32_t layer, id;
   Tier tier;
@@ -57,16 +65,20 @@ class Residency {
  public:
   // rt must outlive this object. Other inputs are borrowed during loading. For two cards,
   // supply one slice per loaded file tensor, including expert scales but excluding qscale.
+  // hugetlb_arena permits reserved pages up to the plan's whole arena pieces.
   Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
-            std::span<const SplitTensor> split = {});
+            std::span<const SplitTensor> split = {}, bool hugetlb_arena = false);
 
   std::vector<ResidentExpert> experts;  // [plan row][expert ID], independent of cache slot
   std::vector<ResidentExpert> draft_experts;  // optional, GPU slot == expert ID at every depth
   std::map<std::string, uint8_t *> trunk, trunk1;
   bool split_host = false;  // two-card host experts are pre-split [card0 | card1] for contiguous DMA
   DiskBacking &backing() { return backing_; }
+  const DiskBacking &backing() const { return backing_; }
   DirectReader &reader() { return reader_; }
   cpu::Arena &arena() { return arena_; }
+  HostPool &host_pool() { return pool_; }
+  void report_huge_pages(LoadInfo &info) const;
 
  private:
   struct Free {
@@ -75,6 +87,7 @@ class Residency {
   };
   using Allocation = std::unique_ptr<uint8_t, Free>;
   std::vector<Allocation> device_;
+  HostPool pool_;
   cpu::Arena arena_;
   DirectReader reader_;
   DiskBacking backing_;

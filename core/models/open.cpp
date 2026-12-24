@@ -8,7 +8,6 @@
 #include "load/gguf.h"
 #include "load/safetensors.h"
 #include "models/nemochonk/model.h"
-#include "models/nemochonk/weights.h"
 #include "models/open.h"
 #include "models/qwen4/factory.h"
 #include "models/qwen4exp/model.h"
@@ -24,7 +23,7 @@ bool safetensors_path(const std::string &path) {
 
 std::string model_key(const std::string &path) {
   if (safetensors_path(path)) {
-    if (nemochonk::matches(SafetensorsSource(path))) return "nemochonk";
+    if (nemochonk::matches_model(SafetensorsSource(path))) return "nemochonk";
     throw std::runtime_error(path + ": unsupported safetensors architecture in params.json");
   }
   const auto id = gguf_identity(path, "qwen4exp");
@@ -36,7 +35,7 @@ std::string model_key(const std::string &path) {
 std::unique_ptr<Model> open_model(const std::string &path, const Options &opt) {
   if (safetensors_path(path)) {
     const SafetensorsSource source(path);
-    if (nemochonk::matches(source)) return nemochonk::open(source, opt);
+    if (nemochonk::matches_model(source)) return nemochonk::open(source, opt);
     throw std::runtime_error(path + ": unsupported safetensors architecture in params.json");
   }
   if (model_key(path) == "qwen4") return qwen4::open(path, opt);

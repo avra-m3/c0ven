@@ -157,6 +157,7 @@ REQD_SG __kernel void gdn_conv_save_bf16(__global const ushort *x, __global cons
                                          __global ushort *snapshots) {
   __local float red[64];
   const uint c = get_global_id(0), t = get_group_id(1);
+  if (step && t >= step->nrows) return;
   const uint channels = get_global_size(0), end_k = (1 + GDN_U) * q_width;
   const ulong row_stride = stride / sizeof(ushort);
   if (step) history += step->rows[t].slot * row_stride;
@@ -194,6 +195,7 @@ REQD_SG __kernel void gdn_decode_fused(__global const float *u, __global const f
   const uint heads = get_num_groups(0), q_width = heads * GDN_K;
   const uint h = get_group_id(0), lid = get_local_id(0);
   uint t = get_group_id(1);
+  if (step && t >= step->nrows) return;
   if (snapshots && t && step->rows[t - 1].slot == step->rows[t].slot) return;
   const uint j = lid / GDN_PARTS, p = lid % GDN_PARTS;
   stride /= sizeof(float);
