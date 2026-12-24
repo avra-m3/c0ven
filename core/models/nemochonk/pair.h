@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "cpu/doorbell.h"
+#include "models/nemochonk/submission.h"
 #include "ze/library.h"
 
 namespace engine::nemochonk {
@@ -45,6 +47,11 @@ class Pair {
   uint64_t *span_[2]{};
   uint64_t mask_[2];
   std::vector<std::function<void()>> deferred_;
+  std::vector<uint32_t *> answers_;
+  const uint32_t *counts_ = nullptr;
+  uint32_t rows_ = 0;
+  uint32_t splits_ = 0;
+  bool service_pending_ = false;
 
  public:
   Pair(ze::Runtime &rt, ze::Library &lib, uint32_t rounds)
@@ -53,10 +60,32 @@ class Pair {
         mask_{rt.cards()[0].timestamp_mask, rt.cards()[1].timestamp_mask} {}
 
   ze::List &list(uint32_t c) { return c ? second_ : first_; }
+  bool peer_access() const { return lib_.peer_access(); }
   ze::EventPool &events() { return events_; }
   // Diagnostic readbacks borrow their destination until the paired fences complete.
   void after(std::function<void()> f) { deferred_.push_back(std::move(f)); }
+  // Replays use the same host doorbells until the next recording.
+  void await_answer(uint32_t &word) { answers_.push_back(&word); }
+  // Cached lists bake the row count into their launches but borrow a shared live count.
+  void decode_rows(uint32_t *counts, uint32_t rows) {
+    if (counts_ && (counts_ != counts || rows_ != rows)) throw std::invalid_argument("mixed Nano decode rows");
+    counts_ = counts;
+    *counts = rows_ = rows;
+  }
+  void split_layer(uint32_t index) {
+    if (index != splits_) throw std::invalid_argument("out-of-order Nano decode split");
+    ++splits_;
+  }
+  void take_splits(uint32_t layers) {
+    if (!service_pending_ || splits_ != layers) throw std::logic_error("incomplete Nano split decode");
+    service_pending_ = false;
+  }
   void begin() {
+    counts_ = nullptr;
+    splits_ = 0;
+    service_pending_ = false;
+    answers_.clear();
+    deferred_.clear();
     first_.reset_list();
     second_.reset_list();
     if (auto *p = PairProfile::active) {
@@ -75,13 +104,24 @@ class Pair {
   }
   void submit() {
     close();
-    ze::submit_step(&events_, 2, [&](uint32_t c) -> ze::List & { return list(c); });
+    replay_submit();
   }
   void replay_submit() {
-    ze::submit_step(&events_, 2, [&](uint32_t c) -> ze::List & { return list(c); });
+    if (counts_ && *counts_ != rows_) throw std::invalid_argument("Nano replay row count mismatch");
+    if (splits_) {
+      // The shared split runner submits and drains every part inside Moe::service.
+      for (uint32_t i = 0; i < events_.size(); ++i) ZE_CHECK(zeEventHostReset(events_[i]));
+      service_pending_ = true;
+      return;
+    }
+    submit_lists(&events_, 2, [&](uint32_t c) -> ze::List & { return list(c); }, [] {}, [&](uint32_t) {
+      for (auto *word : answers_) cpu::publish_answer(*word, 1);
+      return true;
+    });
   }
   void wait() {
-    ze::wait_step(2, [&](uint32_t c) -> ze::List & { return list(c); });
+    if (service_pending_) throw std::logic_error("Nano split decode needs host service");
+    if (!splits_) drain_lists(2, [&](uint32_t c) -> ze::List & { return list(c); });
     for (auto &f : deferred_) f();
     deferred_.clear();
     if (auto *p = PairProfile::active) {
@@ -96,6 +136,7 @@ class Pair {
     submit();
     wait();
   }
+  // Without peer access the receiver lends pinned host memory, never its device buffer.
   void exchange(uint32_t c, uint32_t round, void *peer_dst, const void *src, size_t bytes) {
     ze::Exchange transfer{list(c), &events_, round * 2};
     auto *p = PairProfile::active;
@@ -128,6 +169,7 @@ class Pair {
   }
   void reduce_y2(uint32_t c, uint32_t round, const float *local, const float *remote, uint16_t *out,
                  uint32_t elements) {
+    if (!peer_access()) throw std::logic_error("direct Nano reduction needs peer access");
     ze::Exchange transfer{list(c), &events_, round * 2};
     list(c).barrier();
     list(c).signal(transfer.signal());

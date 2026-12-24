@@ -1,21 +1,61 @@
 // Prompt misses share the reader and the resident experts' GPU scratch.
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <exception>
+
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/misses.h"
 #include "models/nemochonk/moe.h"
+#include "util/parallel.h"
 
 namespace engine::nemochonk {
 
+void measure_prefetch(MoeTimes &t, std::array<MissStats::Interval, 2> copies, MissStats::Interval compute);
+
+template <class Upload, class Sync>
+void copy_pair(Pool &pool, Upload upload, Sync sync) {
+  // Pool jobs cannot throw. Join both before the caller releases any GPU waits.
+  std::exception_ptr errors[2];
+  pool.run(2, [&](uint64_t c) noexcept {
+    try {
+      upload(c);
+      sync(c);
+    } catch (...) {
+      errors[c] = std::current_exception();
+      if (!ze::queue_stuck()) {
+        try {
+          sync(c);
+        } catch (...) {
+          ze::mark_stuck();
+        }
+      }
+    }
+  });
+  for (const auto &error : errors)
+    if (error) std::rethrow_exception(error);
+}
+
 struct StageBuffers {
-  static constexpr uint32_t half = 16, batches = (Router::experts + half - 1) / half + 64;
-  static constexpr size_t bytes = 2 * half * Experts::slot_bytes;
+  // memory.py reserves one top-k of packed weights per card, shared by both halves.
+  static constexpr uint32_t slots = Router::used, half = slots / 2;
+  static_assert(slots == 2 * half);
+  static constexpr bool fits(uint32_t host, uint32_t disk) { return !disk && host <= slots; }
+  static constexpr size_t disk_limit(size_t slots) { return std::max<size_t>(1, std::min<size_t>(half, slots / 2)); }
+  static constexpr uint32_t batches(size_t slots) {
+    // Disk batches are no larger than host batches. One host expert and the
+    // rest on disk attain the worst case because the tiers round up separately.
+    const auto limit = disk_limit(slots);
+    return 1 + (Router::experts - 1 + limit - 1) / limit;
+  }
+  static constexpr size_t bytes = slots * Experts::slot_bytes;
   uint8_t *weights;  // bytes per device, or bytes / 2 each for two cards
   uint64_t *ticks;  // host, three per batch: before wait, after wait, after products
   ze::EventPool events;
   ze::List copy;
 
-  StageBuffers(ze::Runtime &rt, uint32_t card, uint8_t *device, uint64_t *host)
+  StageBuffers(ze::Runtime &rt, uint32_t card, uint8_t *device, uint64_t *host, uint32_t batches)
       : weights(device), ticks(host), events(rt, 2 * batches), copy(rt, card, ze::List::immediate, true) {}
 };
 

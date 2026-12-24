@@ -32,7 +32,7 @@ struct MoeTimes {
   // copies instead of CPU work). read_overlap_ms uses only the reads.
   double overlap_ms = 0, read_overlap_ms = 0;
   // Join is the CPU future's tail after list synchronization. In a chain,
-  // join and wall are the slower card's device join kernel and MoE span.
+  // join and wall are the slower card's device join (kernel or event wait) and MoE span.
   double join_ms = 0, wall_ms = 0;
   // Prompt transfers count distinct experts, while gpu/host/disk count routed ranks.
   uint32_t staged_host = 0, staged_disk = 0, stage_batches = 0;
@@ -90,7 +90,8 @@ class Moe {
   void prepare_draft(uint32_t rows);
   // Reset doorbell packets and row count before replaying a pre-recorded decode command list.
   void prepare_decode(uint32_t rows, bool timed);
-  // After submit, handle CPU ranks in order while both lists run. Always drain before reuse.
+  // Call between submit and wait. If either card disables polling, service submits
+  // and drains the split lists and releases both cards with one event per layer.
   double service(Pair &chain);
   MoeTimes result(uint32_t index) const;
 

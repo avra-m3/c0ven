@@ -1,0 +1,270 @@
+// Run the mixer host code with a recording Level Zero layer. No kernel executes.
+#include <sys/mman.h>
+
+#include <map>
+#include <string>
+
+#include "models/nemochonk/mixers.h"
+#include "test_util.h"
+
+namespace {
+
+bool probe_result, expect_peer, stuck, fail_wait;
+unsigned probes, copies, stores;
+const uint32_t *table;
+uint32_t stride;
+std::string kernel;
+std::vector<std::string> attention;
+const StepPlan *decode;
+struct Region {
+  int card;
+  size_t bytes;
+};
+std::map<uintptr_t, Region> regions;
+
+void *allocate(int card, size_t bytes) {
+  // Reserve the real scratch sizes but only back pages touched by host commands.
+  void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  EXPECT(p != MAP_FAILED, "mmap %zu", bytes);
+  regions.emplace(uintptr_t(p), Region{card, bytes});
+  return p;
+}
+
+void check_destination(uint32_t sender, const void *dst) {
+  const auto it = regions.upper_bound(uintptr_t(dst));
+  EXPECT(it != regions.begin(), "unknown exchange destination");
+  const auto &[base, region] = *std::prev(it);
+  EXPECT(uintptr_t(dst) - base < region.bytes, "exchange outside allocation");
+  const int expected = expect_peer ? 1 - int(sender) : -1;
+  EXPECT(region.card == expected, "%s from card %u went to card %d, expected %d (-1 is host)",
+         kernel.c_str(), sender, region.card, expected);
+}
+
+}  // namespace
+
+ze_result_t ZE_APICALL zeEventHostReset(ze_event_handle_t) { return ZE_RESULT_SUCCESS; }
+
+namespace engine::ze {
+
+bool queue_stuck() { return stuck; }
+void mark_stuck() { stuck = true; }
+Runtime::Runtime(uint32_t n, std::function<uint32_t(uint32_t)>) : cards_(n) {}
+Runtime::~Runtime() { EXPECT(regions.empty(), "leaked mixer storage"); }
+void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) { return allocate(int(c), bytes); }
+void *Runtime::alloc_host(size_t bytes, size_t) { return allocate(-1, bytes); }
+void Runtime::free(void *p) {
+  EXPECT(!queue_stuck(), "mixer freed memory after the queue got stuck");
+  EXPECT(!munmap(p, regions.at(uintptr_t(p)).bytes), "munmap");
+  regions.erase(uintptr_t(p));
+}
+bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why) {
+  EXPECT(a == 0 && b == 1 && lib && why, "expected a verified two-card probe");
+  ++probes;
+  if (!probe_result) *why = "injected peer store mismatch";
+  return probe_result;
+}
+Library::Library(Runtime &rt) : rt_(rt) {}
+bool Library::peer_access() { return rt_.ncards() == 2 && expect_peer; }
+Module::~Module() = default;
+ze_kernel_handle_t Library::get(uint32_t, const std::string &, const std::string &name) {
+  kernel = name;
+  return nullptr;
+}
+EventPool::EventPool(Runtime &, uint32_t n, bool) : events_(n, reinterpret_cast<ze_event_handle_t>(this)) {}
+EventPool::~EventPool() = default;
+void check(ze_result_t r, const char *what) { EXPECT(r == ZE_RESULT_SUCCESS, "%s", what); }
+List::List(Runtime &rt, uint32_t c, Kind k, bool, bool order)
+    : rt_(rt), card_(c), ordinal_(0), kind_(k), in_order_(order) {}
+List::~List() = default;
+void List::reset_list() {}
+void List::close() {}
+void List::execute() {}
+void List::synchronize() {
+  if (fail_wait && kind_ == regular) throw std::runtime_error("injected fence timeout");
+}
+void List::barrier() {}
+void List::timestamp(uint64_t *) {}
+void List::signal(ze_event_handle_t) {}
+void List::wait(std::initializer_list<ze_event_handle_t>) {}
+void List::fill(void *dst, const void *pattern, size_t, size_t bytes) {
+  EXPECT(*static_cast<const uint32_t *>(pattern) == 0, "unexpected fill");
+  std::memset(dst, 0, bytes);
+}
+void List::copy_rows(void *, size_t, const void *, size_t, size_t, size_t) {
+  EXPECT(false, "unexpected pitched copy");
+}
+void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t event,
+                std::initializer_list<ze_event_handle_t>) {
+  if (event) {
+    check_destination(card_, dst);
+    ++copies;
+  }
+  std::memcpy(dst, src, bytes);
+}
+void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t, uint32_t, uint32_t,
+                  uint32_t, uint32_t, uint32_t, ze_event_handle_t, std::initializer_list<ze_event_handle_t>) {
+  if (kernel == "attn_store") {
+    table = *static_cast<const uint32_t *const *>(args.begin()[4].value);
+    stride = *static_cast<const uint32_t *>(args.begin()[5].value);
+  }
+  if (kernel.starts_with("attn_split")) {
+    decode = *static_cast<const StepPlan *const *>(args.begin()[9].value);
+    attention.push_back(kernel);
+  }
+  if (kernel.starts_with("attn_merge") || kernel.starts_with("p_attn_")) attention.push_back(kernel);
+  if (kernel != "mv_xmx_bf16_ks" && kernel != "gemm") return;
+  const auto &y2 = args.begin()[kernel == "gemm" ? 12 : 13];
+  const void *peer;
+  std::memcpy(&peer, y2.value, sizeof(peer));
+  if (peer) {
+    check_destination(card_, peer);
+    ++stores;
+  }
+}
+
+}  // namespace engine::ze
+
+namespace engine::nemochonk {
+
+// Supply only the schedule and weight names looked up while recording.
+Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPlan> &, std::span<const SplitTensor>, bool)
+    : reader_({}, 1), backing_(reader_, 1, 4096) {
+  static uint8_t data[GDP::V * sizeof(uint16_t)];
+  for (uint32_t i = 0; i < 40; ++i)
+    trunk[layer_prefix(i) + "attention." + (i < 8 ? "indexer.wk.weight" : "w_decay.weight")] = data;
+  for (uint32_t i = 0; i <= 8; ++i)
+    for (auto name : {"wq.weight", "wk.weight", "wv.weight", "wo.weight", "wo_gate.weight", "w_beta.weight",
+                      "o_norm.weight", "q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight", "decay.A_log",
+                      "decay.dt_bias", "indexer.k_norm.weight", "indexer.k_norm.bias", "indexer.q_input_norm.weight",
+                      "indexer.q_input_norm.bias", "indexer.wq_b.weight", "indexer.weights_proj.weight"})
+      trunk[layer_prefix(i) + "attention." + name] = data;
+  if (rt.ncards() == 2) trunk1 = trunk;
+}
+void Residency::Free::operator()(uint8_t *) const noexcept { std::abort(); }
+
+void exchanges(bool disabled, bool available) {
+  setenv("ENGINE_NO_P2P", disabled ? "1" : "0", 1);
+  probe_result = available;
+  expect_peer = available && !disabled;
+  probes = copies = stores = 0;
+  ze::Runtime rt(2);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, 4096, 16);
+  std::vector<uint16_t> a(16 * GDP::E), b(a.size());
+  for (auto layer : {0u, 8u}) {
+    for (auto rows : {1u, 4u, 16u})
+      m.run_pair(layer, 2048, rows, rows != 1, a.data(), b.data(), a.data(), b.data());
+  }
+  EXPECT(probes == 0, "mixer repeated the library's peer probe");
+  EXPECT(stores == (expect_peer ? 8u : 0u) && copies == (expect_peer ? 10u : 18u),
+         "peer access %d: got %u direct stores and %u copies", expect_peer, stores, copies);
+}
+
+void page_classes(uint32_t cards, uint32_t expected) {
+  ze::Runtime rt(cards);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, 2052, 8, 3);
+  EXPECT(m.pages_per_slot() == expected, "%u cards: got %u pages per slot, expected %u",
+         cards, m.pages_per_slot(), expected);
+  EXPECT(m.kv_pages() == 3 * expected, "wrong standalone pool size");
+  std::vector<uint16_t> a(8 * GDP::E), b(a.size());
+  table = nullptr;
+  if (cards == 2)
+    m.run_pair(0, 2051, 1, false, a.data(), b.data(), a.data(), b.data(), 2);
+  else
+    m.run(0, 2051, 1, false, a.data(), b.data(), nullptr, 2);
+  EXPECT(table && stride == expected, "wrong device table stride");
+  for (uint32_t i = 0; i < expected; ++i)
+    EXPECT(table[i] == 2 * expected + i, "wrong standalone mapping at %u", i);
+  const uint32_t id = expected - 1;
+  m.set_pages(2, expected - 1, &id, 1);
+  EXPECT(table[expected - 1] == id, "last logical page did not map");
+  try {
+    m.set_pages(2, expected, &expected, 1);
+    EXPECT(false, "mapped beyond the slot");
+  } catch (const std::invalid_argument &) {}
+  try {
+    Mixers too_small(rt, lib, weights, 2052, 8, 3, expected - 1);
+    EXPECT(false, "accepted a pool smaller than one slot");
+  } catch (const std::invalid_argument &) {}
+}
+
+void live_cells(uint32_t context, size_t expected) {
+  ze::Runtime rt(1);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, context, 8);
+  std::vector<uint16_t> a(8 * GDP::E);
+  for (uint32_t layer = 0; layer < 8; ++layer) m.run(layer, 0, 1, false, a.data(), a.data());
+  std::vector<uint8_t> cells;
+  const auto state = m.state_hash(0, 1, &cells);
+  EXPECT(cells.size() == expected && state.page_bytes == expected,
+         "one live token at context %u: got %zu bytes, expected %zu", context, cells.size(), expected);
+  EXPECT(m.state_hash(0, 1).page_bytes == KV_PAGE_CELLS * expected, "wrong whole-page audit size");
+}
+
+void packed_writer(uint32_t cards, bool fp32) {
+  setenv("NANO_ATTN_FP32", fp32 ? "1" : "0", 1);
+  ze::Runtime rt(cards);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, 32, 8, 2);
+  std::vector<uint16_t> a(8 * GDP::E), b(a.size());
+  auto record = [&](uint32_t rows) {
+    attention.clear();
+    decode = nullptr;
+    if (cards == 2)
+      m.run_pair(0, 16, rows, true, a.data(), b.data(), a.data(), b.data(), 1);
+    else
+      m.run(0, 16, rows, true, a.data(), a.data(), nullptr, 1);
+  };
+  record(1);
+  EXPECT(attention.size() == 2 * cards, "packed writer (cards=%u): expected split and merge per card, got %s",
+         cards, attention.empty() ? "nothing" : attention.front().c_str());
+  for (uint32_t c = 0; c < cards; ++c)
+    EXPECT(attention[2 * c] == (cards == 1 ? "attn_split" : "attn_split8") &&
+           attention[2 * c + 1] == (cards == 1 ? "attn_merge" : "attn_merge8"), "wrong decode kernels");
+  EXPECT(decode && decode->nrows == 1 && decode->rows[0].pos == 16 && decode->rows[0].slot == 0 && table[0] == 8,
+         "wrong rebased writer plan");
+  record(2);
+  EXPECT(attention == std::vector<std::string>(cards, fp32 ? "p_attn_fp32" : "p_attn_xmx"), "wrong prompt kernels");
+}
+
+void stuck_teardown() {
+  ze::Runtime rt(2);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  try {
+    Mixers m(rt, lib, weights, 32, 8);
+    std::vector<uint16_t> a(8 * GDP::E), b(a.size());
+    fail_wait = true;
+    m.run_pair(0, 0, 1, false, a.data(), b.data(), a.data(), b.data());
+    EXPECT(false, "ignored fence timeout");
+  } catch (const std::runtime_error &e) {
+    EXPECT(std::string(e.what()) == "injected fence timeout" && ze::queue_stuck(), "unexpected failure: %s", e.what());
+  }
+  // The driver cannot reclaim these buffers safely. Release only the fixture's mappings.
+  for (const auto &[base, region] : regions)
+    EXPECT(!munmap(reinterpret_cast<void *>(base), region.bytes), "munmap after timeout");
+  regions.clear();
+}
+
+}  // namespace engine::nemochonk
+
+int main() {
+  unsetenv("NANO_ATTN_FP32");
+  engine::nemochonk::exchanges(true, true);
+  engine::nemochonk::exchanges(false, false);
+  engine::nemochonk::exchanges(false, true);
+  engine::nemochonk::page_classes(1, 513);
+  engine::nemochonk::page_classes(2, 514);
+  engine::nemochonk::live_cells(2048, 8192);
+  engine::nemochonk::live_cells(2052, 10240);
+  for (auto cards : {1u, 2u}) {
+    engine::nemochonk::packed_writer(cards, false);
+    engine::nemochonk::packed_writer(cards, true);
+  }
+  engine::nemochonk::stuck_teardown();
+}

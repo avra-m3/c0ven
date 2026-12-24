@@ -27,7 +27,7 @@ class Mixers {
   // Map n logical pages from first to physical IDs in the host array. On two cards parity must match.
   void set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n);
   void unmap_pages(uint32_t slot, uint32_t first);
-  // Copy the first cells of a physical page across K, V and index caches. Both IDs must share a class.
+  // Copy the first cells of a physical page across K, V and any active index. Both IDs must share a class.
   void copy_page(uint32_t dst, uint32_t src, uint32_t cells);
 
   // The host checkpoint holds only GDP in full head order. The caller keeps the pages and position.
@@ -42,6 +42,7 @@ class Mixers {
     size_t page_bytes;
   };
   // Read GDP, the device page IDs and whole K/V/index pages covering tokens.
+  // A single card with context <= 2048 never writes index keys. Both audit modes omit that plane.
   // Serialize with all state changes. Invalid mappings and device errors throw.
   // With valid, collect live target or draft cells in card/layer/plane order.
   StateHash state_hash(uint32_t slot, uint32_t tokens, std::vector<uint8_t> *valid = nullptr, bool draft = false);

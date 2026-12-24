@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 #include <stdexcept>
 #include <initializer_list>
@@ -98,6 +99,17 @@ class Runtime {
   // first copy into the memory fault again after it, for a reason not known, so touch them after that copy.
   void *alloc_device_mapped(uint32_t card, size_t bytes, uint8_t *&cpu, size_t align = 256);
   void free(void *p);
+  // Destructor path. Check each allocation: freeing one may itself report device loss.
+  void release(void *p, const char *owner) noexcept {
+    if (!p || queue_stuck()) return;
+    try {
+      free(p);
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "engine: %s release: %s\n", owner, e.what());
+    } catch (...) {
+      std::fprintf(stderr, "engine: %s release failed\n", owner);
+    }
+  }
   // Frees every device allocation on the card; host memory stays (a sleep: ADR-0032).
   void free_card(uint32_t card);
   uint64_t device_bytes(uint32_t card) const { return device_bytes_.at(card); }

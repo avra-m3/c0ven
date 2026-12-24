@@ -1,4 +1,5 @@
 #include "cpu/arena.h"
+#include "util/host_pool.h"
 
 #include <linux/mman.h>
 #include <sys/mman.h>
@@ -73,14 +74,15 @@ uint8_t *aligned_piece(uint64_t bytes) {
 
 }  // namespace
 
-Arena::Arena(uint64_t piece_bytes, Policy policy, uint64_t explicit_bytes)
-    : bytes_(piece_bytes), policy_(policy), explicit_left_(explicit_bytes) {
+Arena::Arena(uint64_t piece_bytes, Policy policy, uint64_t explicit_bytes, HostPool *pool)
+    : pool_(pool), bytes_(piece_bytes), policy_(policy), explicit_left_(explicit_bytes) {
   if (!bytes_ || bytes_ > SIZE_MAX - huge || bytes_ % sysconf(_SC_PAGESIZE))
     throw std::invalid_argument("anon_arena: invalid piece size");
 }
 
 Arena::~Arena() {
-  for (const Piece &p : pieces_) munmap(p.at, bytes_);
+  for (const Piece &p : pieces_)
+    if (!pool_ || !pool_->contains(p.at)) munmap(p.at, bytes_);
 }
 
 Arena::Piece Arena::new_piece() {
@@ -90,12 +92,16 @@ Arena::Piece Arena::new_piece() {
     explicit_left_ = 0;
   }
   if (explicit_left_ >= bytes_) {
-    for (uint64_t page : {gib, huge}) {
-      void *m = try_pool(bytes_, page);
-      if (m != MAP_FAILED) {
-        explicit_left_ -= bytes_;
-        return {static_cast<uint8_t *>(m), 0, false};  // HugeTLB pages cannot swap
-      }
+    void *m = nullptr;
+    if (pool_) {
+      if (bytes_ % pool_->huge_page_size() == 0) m = pool_->alloc_arena_piece(bytes_, pieces_.size());
+    } else {
+      m = try_pool(bytes_, gib);
+      if (m == MAP_FAILED) m = try_pool(bytes_, huge);
+    }
+    if (m && m != MAP_FAILED) {
+      explicit_left_ -= bytes_;
+      return {static_cast<uint8_t *>(m), 0, false};  // HugeTLB pages cannot swap
     }
     explicit_left_ = 0;
   }

@@ -19,6 +19,7 @@
 #include "models/nemochonk/misses.h"
 #include "models/nemochonk/pair.h"
 #include "models/nemochonk/staging.h"
+#include "models/shared/split_decode.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -27,18 +28,23 @@ constexpr auto E = Router::E, D = Router::latent, K = Router::used, N = Router::
 
 double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
 
-// Union the CPU and read intervals first: a read may complete while an arena expert runs.
-double overlap(MissStats &stats, Clock::time_point begin, Clock::time_point end) {
-  auto &all = stats.cpu;
-  all.insert(all.end(), stats.disk.begin(), stats.disk.end());
-  std::sort(all.begin(), all.end(), [](auto a, auto b) { return a.begin < b.begin; });
-  double total = 0;
-  for (auto i : all) {
+void measure_misses(MoeTimes &t, const MissStats &stats, Clock::time_point begin, Clock::time_point end) {
+  t.disk_bytes = stats.disk_bytes;
+  t.read_ms = 1000 * stats.disk_seconds;
+  t.wait_ms = 1000 * stats.disk_wait_seconds;
+  t.cpu_ms = 1000 * stats.cpu_seconds;
+  // Each pool runs one batch at a time. Merge both ordered streams so a read
+  // concurrent with an arena product contributes only once to the union.
+  auto cpu = stats.cpu.begin(), disk = stats.disk.begin();
+  auto covered = begin;
+  while (cpu != stats.cpu.end() || disk != stats.disk.end()) {
+    const bool read = cpu == stats.cpu.end() || (disk != stats.disk.end() && disk->begin < cpu->begin);
+    const auto i = read ? *disk++ : *cpu++;
     const auto start = std::max(begin, i.begin), stop = std::min(end, i.end);
-    if (start < stop) total += ms(stop - start);
-    begin = std::max(begin, stop);
+    if (read && start < stop) t.read_overlap_ms += ms(stop - start);
+    if (std::max(start, covered) < stop) t.overlap_ms += ms(stop - std::max(start, covered));
+    covered = std::max(covered, stop);
   }
-  return total;
 }
 
 struct RouteCounts {
@@ -76,8 +82,8 @@ struct Buffers {
     ptrs.push_back(p);
     return static_cast<T *>(p);
   }
-  ~Buffers() {
-    for (auto *p : ptrs) rt.free(p);
+  ~Buffers() noexcept {
+    for (auto *p : ptrs) rt.release(p, "Nano MoE buffer");
   }
 };
 }  // namespace
@@ -117,31 +123,41 @@ struct Lane {
   Buffers b;
   Experts gpu;
   FFN ffn{router.hc.lib, router.hc.weights, b.card};
-  std::optional<StageBuffers> stage;
+  StageBuffers stage;
   uint16_t *read = b.alloc<uint16_t>(cap * E), *norm = b.alloc<uint16_t>(cap * E);
   uint16_t *down = b.alloc<uint16_t>(cap * D), *latent = b.alloc<uint16_t>(cap * D);
   uint16_t *up = b.alloc<uint16_t>(cap * E), *shared = b.alloc<uint16_t>(cap * E);
   // One packet per layer: [rows,K,D] expert products followed by [rows,E] shared W2.
   float *products, *remote;
+  float *outgoing = nullptr;
   FFN::Scratch scratch{b.alloc<float>(ffn_tile * FFN::shared), b.alloc<float>(8 * E),
                        b.alloc<uint16_t>(ffn_tile * FFN::shared), ffn_tile, nullptr};
   Router::Selection gate{b.alloc<float>(cap * N), b.alloc<int32_t>(cap * K), b.alloc<float>(cap * K)};
   uint64_t *ts = b.alloc<uint64_t>(2, true);
 
   Lane(ze::Runtime &rt, Router r, uint32_t rows, uint32_t card, bool split)
-      : router(r), cap((rows + 7) / 8 * 8), b{rt, card, {}}, gpu(rt, r.hc.lib, card, rows, split),
+      : Lane(rt, r, rows, card, split, StageBuffers::batches(r.hc.weights.backing().capacity())) {}
+
+  Lane(ze::Runtime &rt, Router r, uint32_t rows, uint32_t card, bool split, uint32_t batches)
+      : router(r), cap((rows + 7) / 8 * 8), b{rt, card, {}}, gpu(rt, r.hc.lib, card, cap, split),
+        stage(rt, card, b.alloc<uint8_t>(StageBuffers::bytes / (split ? 2 : 1)),
+              b.alloc<uint64_t>(3 * batches, true), batches),
         products(b.alloc<float>(cap * (K * D + (split ? E : 0)))),
-        remote(split ? b.alloc<float>(cap * (K * D + E)) : nullptr) {
+        remote(nullptr) {
     router.hc.card = card;
+    if (!split) return;
+    if (r.hc.lib.peer_access()) {
+      remote = b.alloc<float>(cap * (K * D + E));
+    } else {
+      // Prompt sends reduced rows; decode sends every rank for at most kRows.
+      remote = b.alloc<float>(std::max(cap * (D + E), kRows * (K * D + E)), true);
+      outgoing = b.alloc<float>(cap * (D + E));
+    }
   }
 
-  StageBuffers &staging(uint32_t slots = 2 * StageBuffers::half) {
-    if (!stage) {
-      const size_t cap_slots = std::max<size_t>(2 * StageBuffers::half, slots);
-      stage.emplace(b.rt, b.card, b.alloc<uint8_t>(cap_slots * (Experts::slot_bytes / (remote ? 2 : 1))),
-                    b.alloc<uint64_t>(3 * StageBuffers::batches, true));
-    }
-    return *stage;
+  float *prompt_packet(uint32_t n) const {
+    // With peer access the unused tail of the receive buffer is device scratch.
+    return outgoing ? outgoing : remote + size_t(n) * (D + E);
   }
 };
 }  // namespace
@@ -166,6 +182,7 @@ struct Moe::Impl {
   std::array<Layer, layers> plan{};
   Packet *packets = nullptr;
   Residency &weights;
+  std::optional<ze::EventPool> miss_events;
   Lane first;
   std::optional<Lane> second;
   std::optional<Pair> pair;
@@ -191,8 +208,8 @@ struct Moe::Impl {
     uint32_t gpu_asg = 0, host_asg = 0, staged_host = 0;
     std::vector<Experts::Job> hits, staged;
     std::vector<const ResidentExpert *> to_copy;
+    std::array<MissStats::Interval, 2> copies{};
     std::future<void> copy_done;
-    Clock::time_point copy_start{};
     bool active = false;
   };
   Prefetch prefetched;
@@ -205,6 +222,8 @@ struct Moe::Impl {
       second->scratch.ntok = ffn_counts;
       pair.emplace(rt, r.hc.lib, 1);
       if (w.experts.size() == layers * N) {
+        if (!rt.cards()[0].host_flag_polling || !rt.cards()[1].host_flag_polling)
+          miss_events.emplace(rt, layers);
         packets = b.alloc<Packet>(layers, true);
         uint32_t max_host = 0, max_disk = 0;
         for (uint32_t i = 0; i < layers; ++i) {
@@ -223,7 +242,7 @@ struct Moe::Impl {
           max_host = std::max(max_host, hcount);
           max_disk = std::max(max_disk, dcount);
         }
-        if (max_disk == 0 && max_host <= 224) full_stage_slots = max_host;
+        if (StageBuffers::fits(max_host, max_disk)) full_stage_slots = max_host;
       }
       if (w.draft_experts.size() == N) {
         draft_slots = b.alloc<uint32_t>(N, true);
@@ -307,22 +326,23 @@ struct Moe::Impl {
     prefetched.layer = layer;
     prefetched.n = n;
     prefetched.staged_host = uint32_t(prefetched.to_copy.size());
-    prefetched.copy_start = Clock::now();
     if (!prefetched.to_copy.empty()) {
-      auto &s0 = first.staging(full_stage_slots);
-      auto &s1 = second->staging(full_stage_slots);
+      auto &s0 = first.stage;
+      auto &s1 = second->stage;
       ZE_CHECK(zeEventHostReset(s0.events[0]));
       ZE_CHECK(zeEventHostReset(s1.events[0]));
       prefetched.copy_done = std::async(std::launch::async, [this, &s0, &s1] {
         const auto bytes = Experts::slot_bytes / 2;
-        pool.run(2, [&](uint64_t c) {
+        copy_pair(pool, [&](uint64_t c) {
           auto &s = c ? s1 : s0;
+          prefetched.copies[c].begin = Clock::now();
           for (size_t pos = 0; pos < prefetched.to_copy.size(); ++pos) {
             const auto *e = prefetched.to_copy[pos];
             s.copy.copy(s.weights + pos * bytes, e->data + c * bytes, bytes);
           }
-          s.copy.synchronize();
-          ZE_CHECK(zeEventHostSignal(s.events[0]));
+        }, [&](uint64_t c) {
+          (c ? s1 : s0).copy.synchronize();
+          prefetched.copies[c].end = Clock::now();
         });
       });
     }
@@ -353,10 +373,13 @@ struct Moe::Impl {
       list.timestamp(l.ts);
       list.barrier();
       l.gpu.record(list, cache[c], n, prefetched.hits, l.down, l.products, false, 0);
+      list.barrier();
+      list.timestamp(l.ts + 1);
+      list.barrier();
       hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", nullptr, l.norm);
-      auto *out_pkt = l.remote + size_t(n) * (D + E);
+      auto *out_pkt = l.prompt_packet(n);
       const bool shared_y2 =
-          n > 8 && l.ffn.bf16_hidden && l.scratch.tile > 8 && l.scratch.ntok &&
+          pair->peer_access() && n > 8 && l.ffn.bf16_hidden && l.scratch.tile > 8 && l.scratch.ntok &&
           (n % l.scratch.tile == 0 || n % l.scratch.tile > 8);
       if (shared_y2) {
         l.ffn.record_partial_y2(list, layer + 1, true, n, counts, l.norm, l.scratch,
@@ -365,13 +388,16 @@ struct Moe::Impl {
         l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D);
       }
       if (!prefetched.staged.empty()) {
-        auto &st = l.staging(full_stage_slots);
+        auto &st = l.stage;
+        list.timestamp(st.ticks);
         list.wait({st.events[0]});
+        list.timestamp(st.ticks + 1);
         list.barrier();
         l.gpu.record(list, st.weights, n, prefetched.staged, l.down, l.products, false, prefetched.hits.size());
+        list.barrier();
+        list.timestamp(st.ticks + 2);
+        list.barrier();
       }
-      list.barrier();
-      list.timestamp(l.ts + 1);
       list.launch(hc.lib.get(c, "router_bf16", "route_sum_local"),
                   {l.products, l.gate.weights, out_pkt}, n * D / 128, 1, 1, 128);
       pair->exchange(c, 0, lane(1 - c).remote, out_pkt,
@@ -387,20 +413,44 @@ struct Moe::Impl {
       list.launch(hc.lib.get(c, "router_bf16", "route_add"), {l.shared, l.up, io[c].output},
                   n * E / 128, 1, 1, 128);
     }
-    pair->run();
-    if (prefetched.copy_done.valid()) {
+    pair->close();
+    const bool copying = prefetched.copy_done.valid();
+    unsigned signalled = 0;
+    auto ready = [&](unsigned c) { return zeEventHostSignal(lane(c).stage.events[0]); };
+    Clock::time_point launch;
+    auto compute = [&](unsigned c) -> ze::List & {
+      if (!c) launch = Clock::now();
+      return pair->list(c);
+    };
+    submit_lists(&pair->events(), 2, compute, [&] {
+      if (!copying) return;
       prefetched.copy_done.get();
-      t.copy_ms = ms(Clock::now() - prefetched.copy_start);
-      t.overlap_ms = t.copy_ms;
+      for (; signalled < 2; ++signalled) ZE_CHECK(ready(signalled));
+    }, [&](unsigned submitted) {
+      if (!copying) return true;
+      if (prefetched.copy_done.valid()) prefetched.copy_done.wait();
+      bool ok = true;
+      for (; signalled < submitted; ++signalled)
+        if (ready(signalled) != ZE_RESULT_SUCCESS) ok = false;
+      return ok;
+    });
+    pair->wait();
+    const auto join = Clock::now();
+    if (copying) {
+      t.stage_batches = 1;
+      measure_prefetch(t, prefetched.copies, {launch, join});
     }
-    t.wall_ms = ms(Clock::now() - start);
+    t.wall_ms = ms(join - start);
     t.gpu_bytes = t.gpu * Experts::slot_bytes;
     t.host_bytes = t.host * Experts::slot_bytes;
     for (uint32_t c = 0; (t.gpu || t.host) && c < 2; ++c) {
       const auto &dev = b.rt.cards()[lane(c).b.card];
-      const auto *ts = lane(c).ts;
-      const double elapsed = 1000. * ((ts[1] - ts[0]) & dev.timestamp_mask) / dev.timer_hz;
-      t.gpu_ms = std::max(t.gpu_ms, elapsed);
+      auto elapsed = [&](const uint64_t *ts) { return 1000. * ((ts[1] - ts[0]) & dev.timestamp_mask) / dev.timer_hz; };
+      const auto *ticks = lane(c).stage.ticks;
+      const double staged = copying ? elapsed(ticks + 1) : 0;
+      if (copying) t.stage_wait_ms = std::max(t.stage_wait_ms, elapsed(ticks));
+      t.staged_gpu_ms = std::max(t.staged_gpu_ms, staged);
+      t.gpu_ms = std::max(t.gpu_ms, (t.gpu ? elapsed(lane(c).ts) : 0) + staged);
     }
     if (routes) {
       auto &rows = routes->layers[layer];
@@ -410,11 +460,12 @@ struct Moe::Impl {
   }
 
   MoeTimes run(uint32_t layer, uint32_t n, std::span<const IO> io, const Routes *forced, bool prompt) {
+    if (io.size() != (pair ? 2u : 1u)) throw std::invalid_argument("Nano MoE card count mismatch");
     if (prefetched.active && !forced && prompt && pair && prefetched.layer == layer && prefetched.n == n)
       return run_prefetched(layer, n, io);
     prefetched.active = false;
+    if (prefetched.copy_done.valid()) prefetched.copy_done.get();
     const auto start = Clock::now();
-    if (io.size() != (pair ? 2u : 1u)) throw std::invalid_argument("Nano MoE card count mismatch");
     auto lane = [&](uint32_t c) -> Lane & { return c ? *second : first; };
     auto batch = [&](Lane &l) { return Router::Batch{n, counts, l.scratch.down, ntok}; };
     auto record = [&](auto fn) {
@@ -468,20 +519,23 @@ struct Moe::Impl {
       }
     }
     std::optional<Staging> transfers;
+    std::future<MissStats> future;
     if (draft && !jobs.empty()) throw std::runtime_error("nonresident Nano draft expert");
     if (!prompt) {
       misses.submit(entries, jobs, n);
+      try {
+        record([&](uint32_t c, Lane &l, ze::List &list) {
+          l.router.project_input(list, layer, batch(l), draft ? l.read : l.norm, l.down);
+          if (!c && !jobs.empty()) list.copy(input, l.down, D * sizeof(uint16_t));
+        });
+        future = misses.execute(input, host);
+      } catch (...) {
+        misses.cancel();
+        throw;
+      }
     } else if (!jobs.empty()) {
-      transfers.emplace(first.staging(), weights.backing(), entries, jobs, t, second ? &second->staging() : nullptr);
+      transfers.emplace(first.stage, weights.backing(), entries, jobs, t, second ? &second->stage : nullptr);
     }
-    if (!prompt) {
-      record([&](uint32_t c, Lane &l, ze::List &list) {
-        l.router.project_input(list, layer, batch(l), draft ? l.read : l.norm, l.down);
-        if (!c && !jobs.empty()) list.copy(input, l.down, D * sizeof(uint16_t));
-      });
-    }
-    std::future<MissStats> future;
-    if (!prompt) future = misses.execute(input, host);
     auto finish = [&](uint32_t c, Lane &l, ze::List &list) {
       this->finish(layer, n, c, l, list, io[c], host, on_host);
     };
@@ -507,7 +561,7 @@ struct Moe::Impl {
       else
         l.router.hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", l.read, l.norm);
       if (compact_prompt) {
-        auto *out_pkt = l.remote + size_t(n) * (D + E);
+        auto *out_pkt = l.prompt_packet(n);
         l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D);
       } else if (pair) {
         l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, l.products + n * K * D);
@@ -517,7 +571,7 @@ struct Moe::Impl {
       if (transfers) transfers->record(list, l.gpu, n, l.down, l.products, hits.size(), c);
       if (compact_prompt) {
         auto &hc = l.router.hc;
-        auto *out_pkt = l.remote + size_t(n) * (D + E);
+        auto *out_pkt = l.prompt_packet(n);
         list.launch(hc.lib.get(c, "router_bf16", "route_sum_local"),
                     {l.products, l.gate.weights, out_pkt}, n * D / 128, 1, 1, 128);
         pair->exchange(c, 0, lane(1 - c).remote, out_pkt, size_t(n) * (D + E) * sizeof(float));
@@ -574,15 +628,7 @@ struct Moe::Impl {
       if (auto *p = PairProfile::active) p->lanes[c].expert_ms += elapsed;
     }
     t.gpu_ms += t.staged_gpu_ms;
-    if (!prompt) {
-      t.disk_bytes = stats.disk_bytes;
-      t.read_ms = 1000 * stats.disk_seconds;
-      t.wait_ms = 1000 * stats.disk_wait_seconds;
-      t.cpu_ms = 1000 * stats.cpu_seconds;
-      for (const auto &i : stats.disk)
-        t.read_overlap_ms += std::max(0., ms(std::min(i.end, join) - std::max(i.begin, launch)));
-      t.overlap_ms = overlap(stats, launch, join);
-    }
+    if (!prompt) measure_misses(t, stats, launch, join);
     if (routes) {
       auto &rows = routes->layers[layer];
       auto &selected = prompt ? rows.prompt : rows.decode;
@@ -611,9 +657,11 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
     std::copy_n(forced->ids, rows * K, p.forced_ids);
     std::copy_n(forced->weights, rows * K, p.forced_weights);
   }
-  *m.counts = rows;
+  chain.decode_rows(m.counts, rows);
   const auto prefix = "layers." + std::to_string(layer) + ".";
   p.request = p.answer = p.stuck[0] = p.stuck[1] = 0;
+  if (m.miss_events) chain.split_layer(index);
+  else chain.await_answer(p.answer);
   for (unsigned c = 0; c < 2; ++c) {
     auto &l = c ? *m.second : m.first;
     auto &peer = c ? m.first : *m.second;
@@ -627,7 +675,8 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
       q.barrier();
     };
     mark(0);
-    auto *gate_in = shortcut_norm_ready ? l.read : l.norm;
+    // The preceding mixer may already have written the shared FFN input to l.norm.
+    auto *gate_in = l.read;
     if (!shortcut_norm_ready)
       hc.read(q, rows, io.pre, prefix + "shortcut_moe_reader", prefix + "shortcut_moe_pre_norm", nullptr, gate_in);
     if (forced) {
@@ -639,11 +688,13 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
     if (!c) q.copy(p.ids, l.gate.ids, rows * K * sizeof(int32_t));
     l.router.project_input(q, layer, batch, gate_in, l.down);
     if (!c) q.copy(p.input, l.down, rows * D * sizeof(uint16_t));
+    // On the event path the router fence publishes IDs and input to the CPU (ADR-0082).
+    if (m.miss_events) q.split();
     // Gate logits die after top-k. Keep the per-rank mask there until route_sum.
     auto *mask = reinterpret_cast<uint8_t *>(l.gate.logits);
     mark(1);
     l.gpu.record_decode(q, plan.cache[c], rows, p.slots, l.gate.ids, l.down, l.products, mask,
-                        c ? nullptr : &p.request);
+                        c || m.miss_events ? nullptr : &p.request);
     mark(2);
     if (!ffn_norm_ready)
       hc.read(q, rows, io.post, prefix + "ffn_connection.reader", prefix + "ffn_norm", nullptr, l.norm);
@@ -654,7 +705,8 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
              {(c ? l.remote : l.products) + offset, (c ? l.products : l.remote) + offset, l.shared},
              rows * E / 256, 1, 1, 64);
     mark(3);
-    q.launch(hc.lib.get(c, "moe_mxfp4", "moe_decode_join"), {mask, rows * K, &p.answer, &p.stuck[c]}, 1, 1, 1, 1);
+    if (m.miss_events) q.wait({(*m.miss_events)[index]});
+    else q.launch(hc.lib.get(c, "moe_mxfp4", "moe_decode_join"), {mask, rows * K, &p.answer, &p.stuck[c]}, 1, 1, 1, 1);
     mark(4);
     m.finish(layer, rows, c, l, q, io, p.output, mask);
     mark(5);
@@ -665,7 +717,7 @@ void Moe::record_draft(Pair &chain, uint32_t round, IO first, IO second, uint32_
   auto &m = *impl_;
   if (!m.draft_slots || !m.draft_cache[0] || !m.draft_cache[1] || round >= rounds || !rows || rows > kRows)
     throw std::invalid_argument("invalid Nano draft MoE record");
-  *m.counts = rows;
+  chain.decode_rows(m.counts, rows);
   const auto prefix = layer_prefix(draft_layer);
   for (unsigned c = 0; c < 2; ++c) {
     auto &l = c ? *m.second : m.first;
@@ -690,10 +742,14 @@ void Moe::record_draft(Pair &chain, uint32_t round, IO first, IO second, uint32_
   }
 }
 
-void Moe::prepare_draft(uint32_t rows) { *impl_->counts = rows; }
+void Moe::prepare_draft(uint32_t rows) {
+  if (!impl_->draft_slots || !rows || rows > kRows) throw std::invalid_argument("invalid Nano draft replay");
+  *impl_->counts = rows;
+}
 
 void Moe::prepare_decode(uint32_t rows, bool timed) {
   auto &m = *impl_;
+  if (!m.packets || !rows || rows > kRows) throw std::invalid_argument("invalid Nano decode replay");
   *m.counts = rows;
   for (uint32_t i = 0; i < layers; ++i) {
     auto &p = m.packets[i];
@@ -705,40 +761,64 @@ void Moe::prepare_decode(uint32_t rows, bool timed) {
 double Moe::service(Pair &chain) {
   auto &m = *impl_;
   double waiting = 0;
+  auto service_layer = [&](uint32_t i) {
+    auto &p = m.packets[i];
+    auto &plan = m.plan[i];
+    auto &t = plan.times;
+    t = {};
+    const auto start = Clock::now();
+    const uint32_t rows = *m.counts;
+    std::array<MissJob, kRows * K> jobs;
+    uint32_t n = 0;
+    for (uint32_t j = 0; j < rows * K; ++j) {
+      const auto id = uint32_t(p.ids[j]);
+      if (id >= N) throw std::runtime_error("router ID out of range");
+      const auto &e = plan.entries[id];
+      if (e.tier != Tier::gpu) {
+        jobs[n++] = {j / K, id, j % K};
+        ++(e.tier == Tier::host ? t.host : t.disk);
+      } else {
+        ++t.gpu;
+      }
+      if (m.routes) ++m.routes->layers[e.layer].decode[id];
+    }
+    if (n) {
+      m.misses.submit(plan.entries, std::span(jobs).first(n), rows);
+      const auto stats = m.misses.compute(p.input, p.output);
+      if (!m.miss_events) cpu::publish_answer(p.answer, 1);
+      // All work for this request lies inside the submitted chain, including its join wait.
+      measure_misses(t, stats, start, Clock::now());
+    }
+  };
+  if (m.miss_events) {
+    chain.take_splits(layers);
+    auto &events = *m.miss_events;
+    for (uint32_t i = 0; i < layers; ++i) ZE_CHECK(zeEventHostReset(events[i]));
+    model_ops::run_split_decode(
+        2, layers,
+        [&](uint32_t c, uint32_t part) { chain.list(c).execute_part(part); },
+        [&](uint32_t c, uint32_t part) {
+          const auto start = Clock::now();
+          chain.list(c).synchronize_part(part);
+          if (part < layers) waiting += ms(Clock::now() - start);
+        },
+        [] {}, [] { return true; },  // Nano has no n-gram gather.
+        service_layer,
+        [&](uint32_t i) { ZE_CHECK(zeEventHostSignal(events[i])); },
+        [&](uint32_t i) noexcept {
+          std::fill_n(m.packets[i].output, kRows * K * D, 0.f);
+          return zeEventHostSignal(events[i]) == ZE_RESULT_SUCCESS;
+        },
+        ze::queue_stuck, ze::mark_stuck);
+    return waiting;
+  }
   uint32_t i = 0;
   try {
     for (; i < layers; ++i) {
-      auto &p = m.packets[i];
-      auto &plan = m.plan[i];
-      auto &t = plan.times;
-      t = {};
       const auto start = Clock::now();
-      cpu::await_request(p.request, 1, plan.entries.front().layer);
+      cpu::await_request(m.packets[i].request, 1, m.plan[i].entries.front().layer);
       waiting += ms(Clock::now() - start);
-      const uint32_t rows = *m.counts;
-      std::array<MissJob, kRows * K> jobs;
-      uint32_t n = 0;
-      for (uint32_t j = 0; j < rows * K; ++j) {
-        const auto id = uint32_t(p.ids[j]);
-        if (id >= N) throw std::runtime_error("router ID out of range");
-        const auto &e = plan.entries[id];
-        if (e.tier != Tier::gpu) {
-          jobs[n++] = {j / K, id, j % K};
-          ++(e.tier == Tier::host ? t.host : t.disk);
-        } else {
-          ++t.gpu;
-        }
-        if (m.routes) ++m.routes->layers[e.layer].decode[id];
-      }
-      if (n) {
-        m.misses.submit(plan.entries, std::span(jobs).first(n), rows);
-        const auto stats = m.misses.compute(p.input, p.output);
-        cpu::publish_answer(p.answer, 1);
-        t.disk_bytes = stats.disk_bytes;
-        t.read_ms = 1000 * stats.disk_seconds;
-        t.wait_ms = 1000 * stats.disk_wait_seconds;
-        t.cpu_ms = 1000 * stats.cpu_seconds;
-      }
+      service_layer(i);
     }
   } catch (...) {
     // A read or routing error must not strand either queue waiting for an answer.

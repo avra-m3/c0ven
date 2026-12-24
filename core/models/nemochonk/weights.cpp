@@ -80,8 +80,10 @@ Weights load_weights(const SafetensorsSource &source, bool draft) {
     files.tensors.erase(it);
     return part;
   };
-  auto add = [&](const std::string &name, const Shape &shape, uint32_t type = QT_BF16) -> Weight & {
+  auto add = [&](const std::string &name, const Shape &shape, SplitAxis axis = SplitAxis::whole,
+                 uint32_t type = QT_BF16) -> Weight & {
     Weight w{type, shape};
+    w.split = axis;
     if (type == QT_MXFP4) {
       const auto rows = shape[0], cols = shape[1];
       w.data = span(name, "U8", {rows, cols / 2});
@@ -93,8 +95,8 @@ Weights load_weights(const SafetensorsSource &source, bool draft) {
     }
     return result.tensors.emplace(name, std::move(w)).first->second;
   };
-  auto projection = [&](const std::string &base, uint64_t rows, uint64_t cols) {
-    auto &w = add(base + ".weight", {rows, cols});
+  auto projection = [&](const std::string &base, uint64_t rows, uint64_t cols, SplitAxis axis) {
+    auto &w = add(base + ".weight", {rows, cols}, axis);
     w.qscale = span(base + ".qscale_weight", "F32", {rows, cols / 32});
   };
   auto attention = [&](const std::string &a) {
@@ -107,29 +109,29 @@ Weights load_weights(const SafetensorsSource &source, bool draft) {
     add(a + "indexer.wq_b.weight", {512, 3072});
     // The indexer uses the original BF16 values. Validate the unused draft scale too.
     if (a.starts_with("mtp_")) span(a + "indexer.wq_b.qscale_weight", "F32", {512, 96});
-    projection(a + "wk", 256, 3072);
-    projection(a + "wo", 3072, 4096);
-    projection(a + "wq", 4096, 3072);
-    projection(a + "wv", 256, 3072);
+    projection(a + "wk", 256, 3072, SplitAxis::whole);
+    projection(a + "wo", 3072, 4096, SplitAxis::columns);
+    projection(a + "wq", 4096, 3072, SplitAxis::rows);
+    projection(a + "wv", 256, 3072, SplitAxis::whole);
   };
   auto experts = [&](const std::string &layer) {
     add(layer + "gate.weight", {512, 3072});
-    add(layer + "router_biases", {512}, QT_F32);
+    add(layer + "router_biases", {512}, SplitAxis::whole, QT_F32);
     add(layer + "routed_expert_down_proj.weight", {768, 3072});
     add(layer + "routed_expert_norm.weight", {768});
     add(layer + "routed_expert_up_proj.weight", {3072, 768});
-    projection(layer + "shared_experts.w1", 4096, 3072);
-    projection(layer + "shared_experts.w2", 3072, 4096);
+    projection(layer + "shared_experts.w1", 4096, 3072, SplitAxis::rows);
+    projection(layer + "shared_experts.w2", 3072, 4096, SplitAxis::columns);
     add(layer + "shortcut_moe_pre_norm.weight", {3072});
     for (int expert = 0; expert < 512; ++expert) {
       const auto base = layer + "experts." + std::to_string(expert);
-      add(base + ".w1.weight", {4096, 768}, QT_MXFP4);
-      add(base + ".w2.weight", {768, 4096}, QT_MXFP4);
+      add(base + ".w1.weight", {4096, 768}, SplitAxis::rows, QT_MXFP4);
+      add(base + ".w2.weight", {768, 4096}, SplitAxis::columns, QT_MXFP4);
     }
   };
   add("norm.weight", {3072});
-  add("output.weight", {262144, 3072});
-  add("tok_embeddings.weight", {262144, 3072});
+  add("output.weight", {262144, 3072}, SplitAxis::rows);
+  add("tok_embeddings.weight", {262144, 3072}, SplitAxis::columns);
   add("wide_residual_readout.read_logit", {3});
   for (size_t i = 0; i < kPattern.size(); ++i) {
     const char tag = kPattern[i];
@@ -142,24 +144,24 @@ Weights load_weights(const SafetensorsSource &source, bool draft) {
     add(block + "_connection.writer.write_logit", {3});
     const auto a = block + ".";
     if (tag == 'M') {
-      add(a + "decay.A_log", {24});
-      add(a + "decay.dt_bias", {24});
-      add(a + "k_conv1d.weight", {9216, 4});
-      add(a + "q_conv1d.weight", {3072, 4});
-      add(a + "v_conv1d.weight", {4608, 4});
+      add(a + "decay.A_log", {24}, SplitAxis::rows);
+      add(a + "decay.dt_bias", {24}, SplitAxis::rows);
+      add(a + "k_conv1d.weight", {9216, 4}, SplitAxis::rows);
+      add(a + "q_conv1d.weight", {3072, 4}, SplitAxis::rows);
+      add(a + "v_conv1d.weight", {4608, 4}, SplitAxis::rows);
       add(a + "o_norm.weight", {1536});
-      add(a + "w_beta.weight", {72, 3072});
-      add(a + "w_decay.weight", {24, 3072});
-      add(a + "wk.weight", {9216, 3072});
-      add(a + "wo.weight", {3072, 1536});
-      add(a + "wo_gate.weight", {1536, 3072});
-      add(a + "wq.weight", {3072, 3072});
-      add(a + "wv.weight", {4608, 3072});
+      add(a + "w_beta.weight", {72, 3072}, SplitAxis::rows);
+      add(a + "w_decay.weight", {24, 3072}, SplitAxis::rows);
+      add(a + "wk.weight", {9216, 3072}, SplitAxis::rows);
+      add(a + "wo.weight", {3072, 1536}, SplitAxis::columns);
+      add(a + "wo_gate.weight", {1536, 3072}, SplitAxis::rows);
+      add(a + "wq.weight", {3072, 3072}, SplitAxis::rows);
+      add(a + "wv.weight", {4608, 3072}, SplitAxis::rows);
     } else if (tag == '*') {
       attention(a);
     } else if (tag == '-') {
-      projection(layer + "ffn.ffn.w1", 12288, 3072);
-      projection(layer + "ffn.ffn.w2", 3072, 12288);
+      projection(layer + "ffn.ffn.w1", 12288, 3072, SplitAxis::rows);
+      projection(layer + "ffn.ffn.w2", 3072, 12288, SplitAxis::columns);
     } else {
       experts(layer);
       add(layer + "shortcut_moe_reader.read_logit", {3});
@@ -168,7 +170,7 @@ Weights load_weights(const SafetensorsSource &source, bool draft) {
   if (draft) {
     if (!includes(source.params, parse_json(kDraftParams)))
       throw std::runtime_error("params.json: expected Nano sequential MTP");
-    projection("mtp_linear", 3072, 6144);
+    projection("mtp_linear", 3072, 6144, SplitAxis::columns);
     for (const auto *norm : {"mtp_norm_e", "mtp_norm_h", "mtp_norm", "mtp_layers.0.attention_norm",
                              "mtp_layers.0.ffn_norm"})
       add(std::string(norm) + ".weight", {3072});
