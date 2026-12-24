@@ -65,6 +65,7 @@ class Residency {
   std::map<std::string, uint8_t *> trunk, trunk1;
   bool split_host = false;  // two-card host experts are pre-split [card0 | card1] for contiguous DMA
   DiskBacking &backing() { return backing_; }
+  const DiskBacking &backing() const { return backing_; }
   DirectReader &reader() { return reader_; }
   cpu::Arena &arena() { return arena_; }
 

@@ -138,8 +138,9 @@ struct Lane {
   StageBuffers &staging(uint32_t slots = 2 * StageBuffers::half) {
     if (!stage) {
       const size_t cap_slots = std::max<size_t>(2 * StageBuffers::half, slots);
+      const auto batches = StageBuffers::batches(router.hc.weights.backing().capacity());
       stage.emplace(b.rt, b.card, b.alloc<uint8_t>(cap_slots * (Experts::slot_bytes / (remote ? 2 : 1))),
-                    b.alloc<uint64_t>(3 * StageBuffers::batches, true));
+                    b.alloc<uint64_t>(3 * batches, true), batches);
     }
     return *stage;
   }

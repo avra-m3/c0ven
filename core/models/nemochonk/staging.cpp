@@ -14,7 +14,7 @@ Staging::Staging(StageBuffers &first, DiskBacking &reader, std::span<const Resid
     : buffers{&first, second}, cards(second ? 2 : 1), backing(reader), t(times) {
   std::vector<std::vector<MissJob>> groups(layer.size());
   for (auto j : jobs) groups[j.expert].push_back(j);
-  const size_t disk_limit = std::max<size_t>(1, std::min<size_t>(StageBuffers::half, backing.capacity() / 2));
+  const size_t disk_limit = StageBuffers::disk_limit(backing.capacity());
   size_t first_disk_batch = SIZE_MAX;
   // Arena copies can start while the first disk batch is in flight. Keep host and disk
   // batches separate so host batches use full StageBuffers::half while disk respects reader capacity.
@@ -35,7 +35,8 @@ Staging::Staging(StageBuffers &first, DiskBacking &reader, std::span<const Resid
       ++(tier == Tier::host ? t.staged_host : t.staged_disk);
     }
   }
-  if (batches.size() > StageBuffers::batches) throw std::invalid_argument("too many Nano staging batches");
+  for (uint32_t c = 0; c < cards; ++c)
+    if (2 * batches.size() > buffers[c]->events.size()) throw std::invalid_argument("too many Nano staging batches");
   t.stage_batches = uint32_t(batches.size());
   t.copy_bytes = (t.staged_host + t.staged_disk) * Experts::slot_bytes;
   if (t.staged_disk) {

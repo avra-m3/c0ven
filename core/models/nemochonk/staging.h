@@ -1,6 +1,8 @@
 // Prompt misses share the reader and the resident experts' GPU scratch.
 #pragma once
 
+#include <algorithm>
+
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/misses.h"
 #include "models/nemochonk/moe.h"
@@ -8,14 +10,21 @@
 namespace engine::nemochonk {
 
 struct StageBuffers {
-  static constexpr uint32_t half = 16, batches = (Router::experts + half - 1) / half + 64;
+  static constexpr uint32_t half = 16;
+  static constexpr size_t disk_limit(size_t slots) { return std::max<size_t>(1, std::min<size_t>(half, slots / 2)); }
+  static constexpr uint32_t batches(size_t slots) {
+    // Disk batches are no larger than host batches. One host expert and the
+    // rest on disk attain the worst case because the tiers round up separately.
+    const auto limit = disk_limit(slots);
+    return 1 + (Router::experts - 1 + limit - 1) / limit;
+  }
   static constexpr size_t bytes = 2 * half * Experts::slot_bytes;
   uint8_t *weights;  // bytes per device, or bytes / 2 each for two cards
   uint64_t *ticks;  // host, three per batch: before wait, after wait, after products
   ze::EventPool events;
   ze::List copy;
 
-  StageBuffers(ze::Runtime &rt, uint32_t card, uint8_t *device, uint64_t *host)
+  StageBuffers(ze::Runtime &rt, uint32_t card, uint8_t *device, uint64_t *host, uint32_t batches)
       : weights(device), ticks(host), events(rt, 2 * batches), copy(rt, card, ze::List::immediate, true) {}
 };
 
