@@ -106,7 +106,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("Nano supports --context up to 131072")
     if nano and args.sleep_mode != SleepMode.EXIT.value:
         p.error("Nano requires --sleep-mode exit")
-    if nano and args.kv_disk is not None:
+    if nano and (args.kv_disk is not None or any(arg.partition("=")[0] == "--kv-disk" for arg in args.engine_arg)):
         p.error("Nano does not support --kv-disk")
     return args
 

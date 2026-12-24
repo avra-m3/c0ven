@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from engine import process
 from frontend.__main__ import engine_argv, parse_args, table_cache, version
 from frontend.model import first_shard, load
 from tests.helpers import write_gguf
@@ -47,6 +48,19 @@ def test_nano_cli(tmp_path: Path):
         with pytest.raises(SystemExit) as exc:
             parse_args([*base, option, value])
         assert exc.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "forwarded", [["--engine-arg=--kv-disk=/tmp/kv"], ["--engine-arg=--kv-disk", "--engine-arg=/tmp/kv"]]
+)
+def test_nano_rejects_forwarded_disk_kv(tmp_path: Path, forwarded: list[str], capsys: pytest.CaptureFixture[str]):
+    args = parse_args(["--engine-backend", "mock", "--arch", "nemochonk", *forwarded])
+    assert process.main(engine_argv(args)[3:]) == 1
+    assert capsys.readouterr().out == "ERR - nemochonk does not support --kv-disk\n"
+    with pytest.raises(SystemExit) as exc:
+        parse_args(["--model", str(tmp_path), "--start", "asleep", *forwarded])
+    assert exc.value.code == 2
+    assert "Nano does not support --kv-disk" in capsys.readouterr().err
 
 
 def test_the_mock_engine_has_no_model_file():

@@ -597,6 +597,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     arch = args.arch if args.model is None else architecture(args.model, args.arch, args.table_cache)
     model = model_module(arch)
+    if args.kv_disk is not None and not model.SUPPORTS_KV_DISK:
+        print(protocol.Error(None, f"{arch} does not support --kv-disk").encode(), flush=True)
+        return 1
     used = cards[: getattr(model, "MAX_SERVE_CARDS", len(cards))]
     card_size = card_memory([c.memory for c in used], args.card_memory)
     if card_size is None and not native:
