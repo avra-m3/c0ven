@@ -9,15 +9,19 @@ import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, NamedTuple
+from unittest.mock import patch
 
 import pytest
 
+from engine import process
 from engine.api.interface import PAGE_CELLS, OpenConfig, SplitKind
+from engine.api.mock import MockEngine
+from engine.host import Card, Host
 from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.nemochonk.memory import memory_plan, model_memory
 from engine.models.nemochonk.setup import MAX_SERVE_CARDS, draft_dir, open_config
 from engine.models.nemochonk.split import card_slice
-from engine.models.nemochonk.tensors import read_table
+from engine.models.nemochonk.tensors import read_table, recognize
 from engine.process import architecture, model_module
 from tools import plan as tools_plan
 
@@ -106,11 +110,50 @@ def test_file_table(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _
 def test_architecture(nano: Path, shards: tuple[Path, ...]):
     for path in (nano, nano / _INDEX, *shards):
         assert architecture(path) == "nemochonk", path
+        assert architecture(path, "nemochonk") == "nemochonk"
+        with pytest.raises(SystemExit, match="--arch 'qwen4' disagrees"):
+            architecture(path, "qwen4")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("nope", "rope"),
+        ("dsa.norm_eps", 2e-6),
+        ("dsa.topk", 4096),
+        ("dsa.sharing", None),
+        ("residual.wide_residual.retention.max_forget", 0.2),
+        ("moe.num_expert_groups", 2),
+        ("mtp.dsa.norm_eps", 2e-6),
+        ("mtp.dsa.topk", 4096),
+        ("mtp.nope", "rope"),
+        ("mtp.dsa.rope_head_dim", 64),
+    ],
+)
+def test_unsupported_parameter(nano: Path, shards: tuple[Path, ...], tmp_path: Path, key: str, value: object):
+    for path in (nano / _INDEX, *shards):
+        (tmp_path / path.name).symlink_to(path)
+    params = json.loads((nano / "params.json").read_bytes())
+    section = params
+    *parents, field = key.split(".")
+    for parent in parents:
+        section = section[parent]
+    section[field] = value
+    (tmp_path / "params.json").write_text(json.dumps(params))
+
+    draft = key.startswith("mtp.")
+    with pytest.raises(ValueError, match="unsupported Nano parameter") as exc:
+        read_table(tmp_path, draft=draft)
+    assert str(exc.value) == f"unsupported Nano parameter: {key}"
+    assert draft_dir(tmp_path, cards=2) is None
+    assert recognize(tmp_path) == draft  # An incompatible draft still allows text-only inference.
 
 
 def test_plan_tool(nano: Path, capsys: pytest.CaptureFixture[str]):
     assert tools_plan.main(["--model", str(nano)]) == 0
-    assert capsys.readouterr().out
+    output = " ".join(capsys.readouterr().out.split())
+    assert "host headroom 5,368,709,120 B (5.00 GiB)" in output
+    assert "shared KV pool per card 1,358,954,496 B (1.27 GiB)" in output
 
 
 def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
@@ -135,6 +178,13 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     assert memory.weights_per_card == 5_203_248_384
     assert memory.prompt_staging_per_card == 10 * 3_342_336 // 2
     assert memory.checkpoint_bytes == 28_409_856 + 6144 + 4
+    full = PlanOptions(cards=2, usable_vram=24 * GIB)
+    implicit = memory_plan(memory, full)
+    explicit = memory_plan(memory, replace(full, context=131_072))
+    assert implicit.experts_cached == explicit.experts_cached
+    assert implicit == explicit
+    with pytest.raises(PlanError, match="smaller than one context"):
+        memory_plan(memory, replace(full, kv_tokens=4096))
     for slots, tokens, pages in ((1, 0, 514), (3, 2053, 514), (3, 0, 1542)):
         opts = PlanOptions(slots=slots, kv_tokens=tokens, cards=2, context=2052, usable_vram=24 * GIB)
         mp = memory_plan(memory, opts)
@@ -164,7 +214,8 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     assert text.experts_cached > mp.experts_cached
     assert b"mtp_" not in config.routing_profile
     enabled, planned = open_config(nano, opts, draft=nano)
-    assert planned == memory_plan(memory, opts, prompt_chunk=opts.context)
+    assert enabled.prompt_chunk == 2048
+    assert planned == memory_plan(memory, opts, prompt_chunk=2048)
     assert enabled.private_prefix_tail
     assert Path(enabled.draft_dir) == nano
     default, plan = open_config(nano, replace(opts, slots=1, context=0, kv_tokens=0), draft=nano)
@@ -260,6 +311,28 @@ def test_text_plan(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _E
     assert disk[0] > disk[1] >= 0
 
 
+@pytest.mark.parametrize(("slots", "checkpoints"), [(9, 8), (1, -1), (1, 2**32)])
+def test_native_limits(nano: Path, slots: int, checkpoints: int):
+    options = PlanOptions(slots=slots, checkpoints=checkpoints, context=2052, usable_vram=24 * GIB)
+    with pytest.raises(PlanError, match=r"slots|checkpoints"):
+        open_config(nano, options)
+
+
+@pytest.mark.parametrize("override", ["-1", "invalid", "4294967296", None])
+def test_worker_count(nano: Path, monkeypatch: pytest.MonkeyPatch, override: str | None):
+    if override is None:
+        monkeypatch.delenv("ENGINE_CPU_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("ENGINE_CPU_WORKERS", override)
+    with pytest.raises(PlanError, match="CPU workers"):
+        open_config(nano, PlanOptions(usable_vram=24 * GIB), cpu_workers=-1 if override is None else 16)
+
+
+def test_aligned_prompt_chunk(nano: Path):
+    config, _ = open_config(nano, PlanOptions(context=2052, usable_vram=24 * GIB))
+    assert config.prompt_chunk == 2048
+
+
 def test_shared_pool(nano: Path):
     options = PlanOptions(cards=1, slots=3, context=2048, kv_tokens=2049, usable_vram=24 * GIB)
     config, mp = open_config(nano, options)
@@ -278,6 +351,42 @@ def test_split_page_classes(nano: Path, kv_tokens: int, pages: int):
     assert mp.reserve_per_card == 3 * 28_409_856 + pages * PAGE_CELLS * 10_240
 
 
+def test_draft_fit_suggestions(nano: Path):
+    memory = model_memory(read_table(nano, draft=True), 2)
+    opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=16 * GIB, host_memory=24 * GIB)
+    with pytest.raises(PlanError) as error:
+        memory_plan(memory, opts)
+    assert "--slots 5" in str(error.value)
+    assert "--context 65536 (with --slots 8)" in str(error.value)
+    with pytest.raises(PlanError, match="--slots 5"):
+        memory_plan(memory, replace(opts, host_memory=None))
+    memory_plan(memory, replace(opts, slots=5))
+    half = memory_plan(memory, replace(opts, context=65_536))
+
+    # The smaller draft score scratch must count too: the suggested context fits with no bytes to spare.
+    tight = replace(opts, usable_vram=16 * GIB - half.free_per_card)
+    assert memory_plan(memory, replace(tight, context=65_536)).free_per_card == 0
+    with pytest.raises(PlanError, match="--context 65536"):
+        memory_plan(memory, tight)
+
+
+def test_no_draft_advice_uses_text_reserves(nano: Path):
+    opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=17 * GIB, host_memory=24 * GIB)
+    with pytest.raises(PlanError, match="610,894,526 B short"):
+        open_config(nano, replace(opts, draft=False))
+    with pytest.raises(PlanError, match="Options that fit") as error:
+        open_config(nano, opts, draft=nano)
+    assert "--no-draft" not in str(error.value)
+
+
+def test_short_context_advice(nano: Path):
+    opts = PlanOptions(slots=1, context=4096, cards=1, usable_vram=int(11.89 * GIB), host_memory=24 * GIB)
+    _, half = open_config(nano, replace(opts, context=2048))
+    assert half.free_per_card == 13_300_177
+    with pytest.raises(PlanError, match=r"7,671,343 B short.*--context 2048"):
+        open_config(nano, opts)
+
+
 def test_split_decode_budget(nano: Path):
     table = read_table(nano)
     solo = model_memory(table, 1)
@@ -293,6 +402,46 @@ def test_split_decode_budget(nano: Path):
     assert current.host_bytes <= options.host_memory - 5 * GIB
 
 
+def test_arena_fallback(nano: Path):
+    card = Card("B60", "0000:01:00.0", 24 * GIB, 0xE211, 0, 20, 4, 8, 16 * 10**9)
+    machine = Host(32 * GIB, 12 * GIB, None, None, None, None, 8, None, 8, frozenset(), "", 8 * GIB, GIB)
+    mock = MockEngine()
+    with (
+        patch("engine.host.read", return_value=machine),
+        patch("engine.api.native.cards", return_value=[card]),
+        patch("engine.host.slot_link", return_value=card),
+        patch("engine.process.make_engine", return_value=mock),
+        patch("engine.process.cache_dir", return_value=None),
+        patch("engine.process.serve", return_value=0) as serve,
+    ):
+        assert process.main(["--model", str(nano), "--context", "2052", "--hugepages"]) == 0
+    check = serve.call_args.kwargs["check_loaded"]
+    facts = mock.open(serve.call_args.args[1])
+    assert check(facts) is not None
+    assert check(replace(facts, arena_huge_bytes=7 * GIB)) is not None
+    assert check(replace(facts, arena_huge_bytes=8 * GIB)) is None
+
+
+def test_huge_page_budget(nano: Path):
+    opts = PlanOptions(cards=1, context=2052, usable_vram=24 * GIB, host_memory=12 * GIB, hugetlb_pool=8 * GIB)
+    config, mp = open_config(nano, opts)
+    assert mp.host_bytes <= 7 * GIB
+    assert mp.host_bytes + mp.arena_reserved_bytes > 12 * GIB
+    # A 1 GiB piece holds 321 whole experts. Its 832 KiB tail cannot cover another expert.
+    assert mp.arena_reserved_bytes == 8 * 321 * 3_342_336
+    assert config.hugetlb_arena
+    assert config.huge_fallback_bytes == 7 * GIB - mp.host_bytes
+
+    # Enough reserved pages for the entire arena and the checkpoints. The RAM cap now binds.
+    roomy = replace(opts, hugetlb_pool=48 * GIB, ram_max=6 * GIB)
+    _, probe = open_config(nano, roomy)
+    budget = probe.host_page_budget()
+    assert budget.checkpoints >= probe.checkpoint_bytes > 0
+    config, mp = open_config(nano, replace(roomy, checkpoint_hugetlb=budget.checkpoints))
+    assert config.checkpoint_hugetlb == budget.checkpoints
+    assert config.huge_fallback_bytes == 6 * GIB - mp.host_bytes
+
+
 def test_host_floor_and_cap(nano: Path):
     memory = model_memory(read_table(nano), 1)
     assert memory.kv_cell_per_card == 8192
@@ -302,6 +451,34 @@ def test_host_floor_and_cap(nano: Path):
         plan(memory, PlanOptions(usable_vram=24 * GIB, context=4096, host_memory=7 * GIB))
     limited = plan(memory, PlanOptions(usable_vram=24 * GIB, context=4096, host_memory=20 * GIB, ram_max=8 * GIB))
     assert 8 * GIB - memory.expert_bytes < limited.host_bytes <= 8 * GIB
+
+
+@pytest.mark.parametrize("context", [2049, 131_076, 1_048_576])
+def test_direct_context_limit(nano: Path, context: int):
+    memory = model_memory(read_table(nano), 1)
+    with pytest.raises(PlanError, match="context"):
+        memory_plan(memory, PlanOptions(cards=1, context=context, usable_vram=24 * GIB))
+
+
+def test_short_checkpoint_default(nano: Path):
+    table = read_table(nano)
+    limited = replace(table, params={**table.params, "max_position_embeddings": 4097})
+    memory = model_memory(limited, 1)
+    mp = memory_plan(memory, PlanOptions(cards=1, usable_vram=24 * GIB))
+    assert mp.options.context == 4096
+
+
+def test_context_limit(nano: Path, shards: tuple[Path, ...], tmp_path: Path):
+    for path in (nano / _INDEX, *shards):
+        (tmp_path / path.name).symlink_to(path)
+    params = json.loads((nano / "params.json").read_bytes())
+    for invalid in ("1048576", True, 1.0, 0, -1, None):
+        params["max_position_embeddings"] = invalid
+        (tmp_path / "params.json").write_text(json.dumps(params))
+        with pytest.raises(PlanError, match="max_position_embeddings"):
+            open_config(tmp_path, PlanOptions(usable_vram=24 * GIB))
+        with pytest.raises(SystemExit, match="unsupported safetensors"):
+            architecture(tmp_path)
 
 
 def test_physical_splits(nano: Path):

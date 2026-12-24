@@ -7,7 +7,6 @@
 #include <charconv>
 #include <chrono>
 #include <cinttypes>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1601,15 +1600,11 @@ class Nano final : public Model, public NativeDraft {
 }  // namespace
 
 bool matches_model(const SafetensorsSource &src) {
-  if (!matches(src)) return false;
-  const auto *retention = src.params.at("residual").at("wide_residual").find("retention");
-  const auto *forget = retention ? retention->find("max_forget") : nullptr;
-  return forget && forget->kind == Json::Kind::Number && std::isfinite(float(forget->number));
+  return matches(src);
 }
 
 static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &opt, bool draft) {
   const auto start = std::chrono::steady_clock::now();
-  if (!matches_model(src)) throw std::runtime_error("params.json: expected Nano parameters with numeric max_forget");
   const auto w = load_weights(src, draft);
   if (!opt.routing_profile) throw std::runtime_error("Nano requires a measured routing profile");
   const uint64_t pool = opt.kv_pages ? uint64_t(opt.kv_pages) * KV_PAGE_CELLS : uint64_t(opt.slots) * opt.max_ctx;
