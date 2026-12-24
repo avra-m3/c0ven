@@ -34,6 +34,7 @@ _SOURCES = {
     "engine.gguf_files": "engine/gguf_files.py",
     "engine.host": "engine/host.py",
     "engine.memory_plan": "engine/memory_plan.py",
+    "engine.safetensors": "engine/safetensors.py",
     "tools.verify": "tools/verify.py",
     "tools.check": "tools/check.py",
     "tools.check_child": "tools/check_child.py",

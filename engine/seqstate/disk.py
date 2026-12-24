@@ -29,7 +29,7 @@ from typing import Any, cast
 
 import numpy as np
 
-from engine.api.interface import PAGE_CELLS, Engine, EngineError
+from engine.api.interface import PAGE_CELLS, Engine, EngineError, EngineFacts, ErrorCode
 
 log = logging.getLogger("engine.seqstate")
 
@@ -126,7 +126,20 @@ class DiskStats:
 
 
 class DiskTier:
-    def __init__(self, root: Path, identity: str, cap_bytes: int) -> None:
+    @staticmethod
+    def check_supported(facts: EngineFacts) -> None:
+        """Raise EngineError(INVALID_ARGUMENT) if the opened engine cannot share blocks by their prefix alone."""
+        if facts.private_prefix_tail:
+            raise EngineError(
+                ErrorCode.INVALID_ARGUMENT,
+                "--kv-disk cannot serve a model with a private prefix tail: a block's key omits the next token",
+            )
+
+    def __init__(self, root: Path, identity: str, cap_bytes: int, *, facts: EngineFacts) -> None:
+        """Open root/identity for the engine whose `facts` came from open. Only that engine may save or load.
+        Raise EngineError(INVALID_ARGUMENT) for a private prefix tail before touching files. Otherwise create
+        the folder if needed, scan it and trim it to `cap_bytes` bytes. File system errors can raise OSError."""
+        self.check_supported(facts)
         self.dir = root / identity
         self.dir.mkdir(parents=True, exist_ok=True)
         self.cap = cap_bytes

@@ -8,12 +8,13 @@ __kernel void nano_xe2_only(void) {}
 #include "step.h"
 #include "plan.h"
 #include "attention_cells.h"
+#include "kernel_sizes.h"
 #define ATT_BF16
 #define ATT_HEADS 16
 #define ATT_SLOTS 16
 #define ATT_KV 1
 #define ATT_D 256
-#define ATT_CELLS 2048
+#define ATT_CELLS NANO_IDX_TOPK
 #define ATT_TWO_PASS
 #include "attention_prompt.inc"
 #undef ATT_TWO_PASS

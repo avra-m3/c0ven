@@ -214,6 +214,73 @@ def test_shifted_tail_cannot_deadlock_one_context_pool():
     assert s.drops == [ck.id]
 
 
+def test_private_tail_waits_for_the_producer_to_release_its_pages():
+    s = SeqState(2, 4, 1, classes=2, private_prefix_tail=True)
+    prompt = tuple(range(12))
+    producer = _turn(s, prompt, 8)
+    (ck,) = s.checkpoints
+    fork = (*prompt[:8], 99)
+    assert s.pool.spare() == (0, 1)
+    assert s.plan_admission(fork, 1, ahead=1) is None
+    assert s.drops == []
+    assert s.pool.spare() == (0, 1)
+    s.release(producer)
+    retry = s.plan_admission(fork, 1, ahead=1)
+    assert retry is not None
+    assert retry.checkpoint is ck
+    assert s.admit(retry, fork, 1).start == 8
+
+
+def test_private_tail_keeps_a_checkpoint_that_only_frees_the_wrong_class():
+    s = SeqState(3, 6, 1, classes=2, private_prefix_tail=True)
+    prompt = tuple(range(12))
+    s.release(_turn(s, prompt, 8))
+    (ck,) = s.checkpoints
+    first = admit(s, prompt, 0)
+    assert s.grow(first.slot, 12)
+    s.take_changes(100)
+    s.submitted()
+    admit(s, (99,), 0)
+    assert s.pool.spare() == (0, 1)
+    assert [s.pool.refs(p) for p in ck.pages] == [2, 1]
+    assert s.plan_admission((*prompt[:8], 42), 1, ahead=1) is None
+    assert s.drops == []
+
+
+def test_private_tail_can_evict_two_checkpoints_that_free_a_page_together():
+    s = SeqState(1, 4, 2, classes=2, private_prefix_tail=True)
+    prompt = tuple(range(16))
+    slot = _turn(s, prompt, 7)
+    (short,) = s.checkpoints
+    longest = s.checkpoint(slot, 8, False)
+    assert longest is not None
+    longest.ready = True
+    s.release(slot)
+    cold = s.plan_admission(prompt, 0)
+    assert cold is not None
+    assert cold.checkpoint is None
+    assert s.drops == [short.id, longest.id]
+
+
+def test_private_tail_disk_preflight_counts_the_copy_in_its_class():
+    prompt = tuple(range(1024))
+    tight = SeqState(1, 258, 1, classes=2, private_prefix_tail=True)
+    assert tight.take_pages_for(prompt, total_cells=1032) is None
+    assert tight.pool.spare() == (129, 129)
+    assert len(tight.checkpoints) == 0
+    assert tight.drops == []
+
+    s = SeqState(1, 260, 1, classes=2, private_prefix_tail=True)
+    ck = s.take_pages_for(prompt, total_cells=1032)
+    assert ck is not None
+    ck.ready = True
+    admission = s.plan_admission((*prompt, 42), 7, ahead=7)
+    assert admission is not None
+    assert admission.checkpoint is ck
+    assert admission.need == (1, 2)
+    assert s.drops == []
+
+
 def test_checkpoints_are_evicted_least_recently_used_kept_last():
     pool = PagePool(8)
     cps = CheckpointPool(2, pool, max_kept=1)
