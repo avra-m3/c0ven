@@ -1,0 +1,81 @@
+// Nano trunk mixers. Standalone calls complete on all cards before returning.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "models/nemochonk/gdp.h"
+
+namespace engine::nemochonk {
+
+class Pair;
+
+class Mixers {
+ public:
+  // Context counts tokens per slot. Zero pages gives every slot a disjoint full context.
+  // Borrow runtime, library and weights for this object's lifetime.
+  Mixers(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t context, uint32_t max_rows,
+         uint32_t slots = 1, uint32_t pages = 0);
+  ~Mixers();
+
+  // Clear GDP history and state. Page contents and mappings survive for prefix reuse.
+  void reset(uint32_t slot = 0);
+  uint32_t kv_pages() const;
+  uint32_t pages_per_slot() const;
+  // Map n logical pages from first to physical IDs in the host array. On two cards parity must match.
+  void set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n);
+  void unmap_pages(uint32_t slot, uint32_t first);
+  // Copy the first cells of a physical page across K, V and index caches. Both IDs must share a class.
+  void copy_page(uint32_t dst, uint32_t src, uint32_t cells);
+
+  // The host checkpoint holds only GDP in full head order. The caller keeps the pages and position.
+  size_t checkpoint_bytes() const;
+  void save(uint32_t slot, void *dst);
+  void load(uint32_t slot, const void *src);
+  // Publish the last retained GDP snapshot of each validated run on both cards.
+  void commit_runs(const CommitPlan &plan);
+
+  struct StateHash {
+    uint64_t gdp, pages;
+    size_t page_bytes;
+  };
+  // Read GDP, the device page IDs and whole K/V/index pages covering tokens.
+  // Serialize with all state changes. Invalid mappings and device errors throw.
+  // With valid, collect live target or draft cells in card/layer/plane order.
+  StateHash state_hash(uint32_t slot, uint32_t tokens, std::vector<uint8_t> *valid = nullptr, bool draft = false);
+  // Consecutive shifted pairs already normalized for the draft attention layer.
+  void store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16_t *first, const uint16_t *second);
+  // Multi-slot shifted pairs (rows <= kRows) already normalized for the draft attention layer.
+  void store_history_batch(const StepPlan &batch, const uint16_t *first, const uint16_t *second);
+
+  // Single-card replay diagnostics. Borrow this layer's device buffers until destruction.
+  GDP::Cache gdp_cache(uint32_t schedule_index, uint32_t slot = 0);
+  struct GdpCapture {
+    uint16_t *projected, *gated;  // Caller-owned device BF16 [n,GDP::C] and [n,GDP::V].
+  };
+
+  // Next attention run: write logical positions to host [n,2048], min(pos+r+1,2048)
+  // valid entries per row. Throw if the two cards disagree. If pos+n > 2048,
+  // optional host_scores [n,pos+n] receives raw scores, zero after pos+r.
+  void capture_cells(uint32_t *host_cells, float *host_scores = nullptr);
+
+  // Append n consecutive tokens at pos to the M or * at schedule_index. Decode takes one row.
+  // Both device BF16 buffers have 3072 columns and capacity rounded up to eight rows.
+  void run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized,
+           uint16_t *output, const GdpCapture *capture = nullptr, uint32_t slot = 0);
+  // Split decode takes distinct slots or, for a window, one consecutive run per slot. Capture stride is the
+  // longest prefix. All mixers on chain share that plan and borrow buffers until wait().
+  void run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized0,
+                const uint16_t *normalized1, uint16_t *output0, uint16_t *output1, uint32_t slot = 0,
+                Pair *chain = nullptr, uint32_t *next_round = nullptr, const StepPlan *batch = nullptr);
+  // Update fixed host-USM StepPlan and counts before replaying a pre-recorded decode command list.
+  void prepare_decode(uint32_t rows, const StepPlan &batch);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace engine::nemochonk

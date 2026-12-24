@@ -1,0 +1,680 @@
+#include "models/nemochonk/mixers.h"
+#include "models/nemochonk/rows.h"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstring>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "models/nemochonk/mqa.h"
+#include "models/nemochonk/pair.h"
+
+namespace engine::nemochonk {
+namespace {
+
+constexpr uint32_t tile = 512, gdp_tile = 1280, index_dim = 128;
+constexpr size_t gdp_layers = 32, mqa_layers = 8;
+static_assert(GDP::E == MQA::E && tile % 8 == 0 && gdp_tile % 8 == 0);
+
+template <unsigned cards>
+struct Recurrent {
+  uint16_t history[3 * GDP::C / cards];
+  float state[GDP::state_size / cards];
+};
+constexpr size_t checkpoint = gdp_layers * sizeof(Recurrent<1>);
+static_assert(sizeof(Recurrent<1>) == 2 * sizeof(Recurrent<2>));
+
+// Ordered commands reuse one allocation across mixers and tiles. GDP's projection
+// dies at the BF16 cast, before convolution writes u. Wo runs after recurrence.
+template <unsigned cards>
+struct GdpTile {
+  static constexpr auto h = GDP::heads / cards, c = GDP::C / cards, v = GDP::V / cards;
+  static constexpr uint32_t wy_steps = gdp_tile * GDP::updates;
+  static constexpr uint32_t wy_chunks = (wy_steps + 63) / 64;
+  static constexpr uint32_t wy_nch = h * (2 * GDP::key + GDP::value);
+  float channels[gdp_tile * c], z[gdp_tile * v], a[gdp_tile * h], b[gdp_tile * h * GDP::updates];
+  float gb[gdp_tile * h * (1 + GDP::updates)], raw[gdp_tile * v];
+  alignas(64) uint16_t projected[gdp_tile * c], gated[gdp_tile * v];
+  alignas(64) uint16_t wy_u16[wy_steps * wy_nch];
+  alignas(64) uint16_t wy_w16[h * wy_steps * GDP::key];
+  alignas(64) uint16_t wy_u[h * wy_steps * GDP::value];
+  alignas(64) uint16_t wy_raw16[wy_steps * h * GDP::value];
+  alignas(64) uint16_t wy_kt16[h * wy_chunks * GDP::key * 64];
+  alignas(64) float wy_gb[wy_steps * 2 * h];
+  alignas(64) float wy_gam[h * wy_chunks * 128];
+
+  static_assert(c >= GDP::E);
+  GDP::Scratch scratch() {
+    return {channels, z, a, b, channels, gb, raw, channels, projected, gated,
+            wy_u16, wy_w16, wy_u, wy_raw16, wy_kt16, wy_gb, wy_gam, wy_chunks};
+  }
+};
+
+template <unsigned cards>
+struct MqaTile {
+  static constexpr auto q = MQA::Q / cards;
+  float projection[8 * std::max(q, MQA::E)], part[(cards == 2 ? kRows : 1) * MQA::parts / cards];
+  float context32[tile * q];
+  uint16_t query[tile * q], key[tile * MQA::D], value[tile * MQA::D];
+  uint16_t qt[tile * q], context[tile * q];
+  uint32_t cells[tile * MQA::budget], count[tile];
+  alignas(64) uint16_t norm[tile * MQA::E];
+  alignas(64) uint16_t iq[tile * 4 * index_dim], ik[tile * index_dim], weights[tile * 4];
+  float best[tile * MQA::budget];
+  // The score matrix follows this struct. Its stride is the current prefix length.
+  MQA::IndexScratch index() { return {norm, iq, ik, weights, reinterpret_cast<float *>(this + 1), best}; }
+  MQA::Scratch scratch() { return {projection, part, query, key, value, qt, context, context32}; }
+};
+
+struct ExchangeTile {
+  // Round k+1's peer signal follows consumption of round k, so k+2 may reuse its destination.
+  static constexpr size_t words = std::max<size_t>(tile * MQA::budget * 2, gdp_tile * GDP::E);
+  float remote[2][words], local[words];
+};
+
+struct Plans {
+  PromptPlan prompt;
+  uint32_t counts[gdp_tile / 8];
+};
+
+struct Allocation {
+  ze::Runtime &rt;
+  void *ptr;
+  ~Allocation() {
+    if (!ptr) return;
+    try {
+      rt.free(ptr);
+    } catch (...) {
+      // A failed release must not mask the original device error during unwinding.
+    }
+  }
+};
+
+struct Card {
+  GDP gdp;
+  MQA mqa;
+  Allocation recurrent, snapshots, attention, workspace, table, exchange;
+  // Admission can reset a free slot while the engine thread computes another.
+  ze::List list, admission;
+  struct Layer {
+    size_t gdp = gdp_layers;
+    MQA::Cache kv{};
+    uint16_t *index = nullptr;
+  };
+  std::array<Layer, draft_layer + 1> layers{};
+
+  template <unsigned cards>
+  Recurrent<cards> *state(uint32_t slot) {
+    return static_cast<Recurrent<cards> *>(recurrent.ptr) + slot * gdp_layers;
+  }
+
+  ExchangeTile *buffers() { return static_cast<ExchangeTile *>(exchange.ptr); }
+
+  template <unsigned cards>
+  static size_t scratch_bytes(uint32_t context) {
+    return std::max(sizeof(GdpTile<cards>), sizeof(MqaTile<cards>) + sizeof(float) * tile * context);
+  }
+
+  Card(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t id, uint32_t context,
+       uint32_t slots, uint32_t npp, uint32_t pool, size_t layer_words)
+      : gdp{lib, weights, id},
+        mqa{lib, weights, id},
+        recurrent{rt, rt.alloc_device(id, slots * (checkpoint / rt.ncards()))},
+        snapshots{rt, weights.draft_experts.empty() ? nullptr : rt.alloc_device(id, kRows * (checkpoint / 2))},
+        attention{rt, rt.alloc_device(id, (mqa_layers + !weights.draft_experts.empty()) * layer_words * sizeof(uint16_t))},
+        workspace{rt, rt.alloc_device(id, rt.ncards() == 2 ? scratch_bytes<2>(context) : scratch_bytes<1>(context))},
+        table{rt, rt.alloc_device(id, sizeof(uint32_t) * npp * slots)},
+        exchange{rt, rt.ncards() == 2 ? rt.alloc_device(id, sizeof(ExchangeTile)) : nullptr},
+        list(rt, id, ze::List::immediate),
+        admission(rt, id, ze::List::immediate) {
+    auto *pages = static_cast<uint32_t *>(table.ptr);
+    size_t ng = 0, na = 0;
+    for (size_t i = 0; i < layers.size(); ++i) {
+      const auto prefix = layer_prefix(i) + "attention.";
+      if (weights.trunk.contains(prefix + "w_decay.weight")) {
+        if (ng == gdp_layers) throw std::invalid_argument("too many Nano GDP layers");
+        layers[i].gdp = ng++;
+      } else if (weights.trunk.contains(prefix + "indexer.wk.weight")) {
+        if ((i == draft_layer) != (na == mqa_layers) || (i == draft_layer && weights.draft_experts.empty()))
+          throw std::invalid_argument("invalid Nano MQA schedule");
+        auto *key = static_cast<uint16_t *>(attention.ptr) + na++ * layer_words;
+        auto *value = key + size_t(pool) * MQA::D;
+        layers[i].kv = {key, value, pages, npp, pool};
+        layers[i].index = value + size_t(pool) * MQA::D;
+      }
+    }
+    if (ng != gdp_layers || na != mqa_layers + !weights.draft_experts.empty())
+      throw std::invalid_argument("incomplete Nano mixer schedule");
+    const uint32_t zero = 0;
+    list.fill(recurrent.ptr, &zero, sizeof(zero), slots * (checkpoint / rt.ncards()));
+    list.synchronize();
+  }
+};
+
+}  // namespace
+
+struct Mixers::Impl {
+  uint32_t context, max_rows, npp, pool;
+  std::vector<uint32_t> mapped;
+  std::vector<std::unique_ptr<Card>> cards;
+  Allocation plans, step;
+  std::unique_ptr<Pair> pair;
+  std::unique_ptr<Allocation> audit;
+  uint32_t *capture = nullptr;
+  float *scores = nullptr;
+
+  Impl(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t capacity, uint32_t rows,
+       uint32_t slots, uint32_t physical)
+      : context(capacity),
+        max_rows(rows),
+        npp((context - 1) / KV_PAGE_CELLS + 1),
+        pool(physical * KV_PAGE_CELLS),
+        mapped(slots),
+        plans{rt, rt.alloc_host(sizeof(Plans) * ((max_rows - 1) / tile + 1))},
+        step{rt, rt.alloc_host(sizeof(StepPlan))} {
+    for (uint32_t c = 0; c < rt.ncards(); ++c) {
+      const size_t owned = (physical + rt.ncards() - 1 - c) / rt.ncards();
+      const size_t words = size_t(pool) * 2 * MQA::D + owned * KV_PAGE_CELLS * index_dim;
+      cards.push_back(std::make_unique<Card>(rt, lib, weights, c, context, slots, npp, pool, words));
+    }
+    if (rt.ncards() == 2) pair = std::make_unique<Pair>(rt, lib, 2 * ((rows - 1) / tile + 1));
+  }
+
+  uint32_t validate_decode(uint32_t n, const StepPlan &batch) const {
+    if (!n || n > kRows || batch.nrows != n) throw std::invalid_argument("invalid Nano decode batch");
+    if (batch.window && !cards.front()->snapshots.ptr) throw std::invalid_argument("missing Nano window storage");
+    uint32_t last = 0;
+    for (uint32_t r = 0; r < n; ++r) {
+      const auto &row = batch.rows[r];
+      if (row.pos >= context || row.pos >= mapped.at(row.slot) * KV_PAGE_CELLS)
+        throw std::invalid_argument("unmapped Nano decode row");
+      last = std::max(last, row.pos);
+    }
+    return last;
+  }
+
+  template <unsigned count>
+  void run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *const *normalized,
+           uint16_t *const *output, const GdpCapture *diagnostics, uint32_t slot,
+           Pair *chain = nullptr, uint32_t *next_round = nullptr, const StepPlan *batch = nullptr);
+  void transfer(uint32_t slot, void *dst, const void *src);
+};
+
+Mixers::Mixers(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t context, uint32_t max_rows,
+               uint32_t slots, uint32_t pages) {
+  const uint64_t npp = (uint64_t(context) + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
+  const uint64_t stride = npp + (rt.ncards() == 2 && npp % 2);
+  const uint64_t physical = pages ? pages : stride * slots;
+  if (!context || !max_rows || !slots || physical < npp || physical > UINT32_MAX / KV_PAGE_CELLS)
+    throw std::invalid_argument("invalid Nano mixer capacity");
+  impl_ = std::make_unique<Impl>(rt, lib, weights, context, max_rows, slots, uint32_t(physical));
+  // Standalone slots start on class zero. Smaller pools require explicit scheduler mappings.
+  if (physical >= stride * (slots - 1) + npp) {
+    std::vector<uint32_t> ids(npp);
+    for (uint32_t s = 0; s < slots; ++s) {
+      std::iota(ids.begin(), ids.end(), uint32_t(stride * s));
+      set_pages(s, 0, ids.data(), uint32_t(npp));
+    }
+  }
+}
+
+Mixers::~Mixers() = default;
+
+size_t Mixers::checkpoint_bytes() const { return checkpoint; }
+
+Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens, std::vector<uint8_t> *valid, bool draft) {
+  auto &m = *impl_;
+  const uint32_t count = (tokens + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
+  if (tokens > m.context || count > m.mapped.at(slot)) throw std::runtime_error("unmapped Nano audit prefix");
+  auto &rt = m.plans.rt;
+  if (!m.audit) m.audit = std::make_unique<Allocation>(rt, rt.alloc_host(checkpoint));
+  auto *buffer = static_cast<char *>(m.audit->ptr);
+  // GDP and each page plane are whole 64-bit words. Rotate so repeated
+  // changes to sign bits in different words do not simply cancel.
+  static_assert(checkpoint % 8 == 0 && (MQA::D * 2) % 8 == 0 && (index_dim * 2) % 8 == 0);
+  auto mix = [](uint64_t &hash, uint64_t word) { hash = std::rotl((hash ^ word) * 1099511628211ull, 23); };
+  auto fold = [&](uint64_t &hash, size_t bytes) {
+    for (size_t i = 0; i < bytes; i += 8) {
+      uint64_t word;
+      std::memcpy(&word, buffer + i, sizeof(word));
+      mix(hash, word);
+    }
+  };
+  constexpr uint64_t seed = 14695981039346656037ull;
+  StateHash result{seed, seed, 0};
+  if (valid) valid->clear();
+  save(slot, buffer);
+  fold(result.gdp, checkpoint_bytes());
+  if (!count) return result;
+  for (auto &card : m.cards) {
+    auto &list = card->list;
+    std::vector<uint32_t> pages(count), owned;
+    list.copy(pages.data(), static_cast<uint32_t *>(card->table.ptr) + size_t(slot) * m.npp, count * sizeof(uint32_t));
+    list.synchronize();
+    for (uint32_t i = 0; i < count; ++i) {
+      const auto page = pages[i];
+      if (page >= kv_pages() || page % rt.ncards() != i % rt.ncards())
+        throw std::runtime_error("invalid Nano audit page ID");
+      mix(result.pages, page);
+      if (page % rt.ncards() == list.card()) owned.push_back(page / rt.ncards());
+    }
+
+    // Reuse the GDP buffer even for long contexts. Copy contiguous physical pages together.
+    size_t used = 0;
+    auto flush = [&] {
+      if (!used) return;
+      list.synchronize();
+      if (valid) valid->insert(valid->end(), buffer, buffer + used);
+      fold(result.pages, used);
+      result.page_bytes += used;
+      used = 0;
+    };
+    auto plane = [&](const uint16_t *base, size_t width, const std::vector<uint32_t> &ids, bool tail) {
+      const size_t stride = KV_PAGE_CELLS * width * sizeof(uint16_t);
+      for (size_t i = 0; i < ids.size();) {
+        size_t end = i + 1;
+        while (end < ids.size() && ids[end] == ids[end - 1] + 1 && (end - i + 1) * stride <= checkpoint) ++end;
+        size_t bytes = (end - i) * stride;
+        if (valid && tail && end == ids.size()) bytes -= (count * KV_PAGE_CELLS - tokens) * width * sizeof(uint16_t);
+        if (used + bytes > checkpoint) flush();
+        list.copy(buffer + used, reinterpret_cast<const char *>(base) + ids[i] * stride, bytes);
+        used += bytes;
+        i = end;
+      }
+    };
+    for (const auto &layer : card->layers) {
+      if (!layer.index) continue;
+      if (valid && (&layer == &card->layers[draft_layer]) != draft) continue;
+      plane(layer.kv.key, MQA::D, pages, true);
+      plane(layer.kv.value, MQA::D, pages, true);
+      plane(layer.index, index_dim, owned, pages.back() % rt.ncards() == list.card());
+    }
+    flush();
+  }
+  return result;
+}
+
+uint32_t Mixers::kv_pages() const { return impl_->pool / KV_PAGE_CELLS; }
+uint32_t Mixers::pages_per_slot() const { return impl_->npp; }
+
+void Mixers::reset(uint32_t slot) {
+  if (slot >= impl_->mapped.size()) throw std::invalid_argument("invalid Nano slot");
+  const uint32_t zero = 0;
+  const size_t bytes = checkpoint / impl_->cards.size();
+  for (auto &c : impl_->cards)
+    c->admission.fill(static_cast<char *>(c->recurrent.ptr) + slot * bytes, &zero, sizeof(zero), bytes);
+  for (auto &c : impl_->cards) c->admission.synchronize();
+}
+
+void Mixers::Impl::transfer(uint32_t slot, void *dst, const void *src) {
+  if (slot >= mapped.size()) throw std::invalid_argument("invalid Nano slot");
+  if (!pair) {
+    auto &card = *cards.front();
+    if (dst)
+      card.list.copy(dst, card.state<1>(slot), checkpoint);
+    else
+      card.list.copy(card.state<1>(slot), src, checkpoint);
+    card.list.synchronize();
+    return;
+  }
+  // Each history row splits Q, K and V independently. Copy one field across all layers at once.
+  for (auto &card : cards) {
+    auto *device = reinterpret_cast<char *>(card->state<2>(slot));
+    constexpr size_t full = sizeof(Recurrent<1>), local = sizeof(Recurrent<2>);
+    size_t offset = 0;
+    auto field = [&](size_t width) {
+      const size_t host = 2 * offset + card->list.card() * width;
+      if (dst)
+        card->list.copy_rows(static_cast<char *>(dst) + host, full, device + offset, local, width, gdp_layers);
+      else
+        card->list.copy_rows(device + offset, local, static_cast<const char *>(src) + host, full, width, gdp_layers);
+      offset += width;
+    };
+    for (int row = 0; row < 3; ++row) {
+      field(GDP::Q / 2 * sizeof(uint16_t));
+      field(GDP::updates * GDP::Q / 2 * sizeof(uint16_t));
+      field(GDP::updates * GDP::V / 2 * sizeof(uint16_t));
+    }
+    field(GDP::state_size / 2 * sizeof(float));
+  }
+  for (auto &card : cards) card->list.synchronize();
+}
+
+void Mixers::save(uint32_t slot, void *dst) {
+  if (!dst) throw std::invalid_argument("missing Nano checkpoint destination");
+  impl_->transfer(slot, dst, nullptr);
+}
+
+void Mixers::load(uint32_t slot, const void *src) {
+  if (!src) throw std::invalid_argument("missing Nano checkpoint source");
+  impl_->transfer(slot, nullptr, src);
+}
+
+void Mixers::commit_runs(const CommitPlan &plan) {
+  // Row-major checkpoints keep all layers of the chosen prefix in one device copy.
+  for (auto &card : impl_->cards) {
+    auto *rows = static_cast<Recurrent<2> *>(card->snapshots.ptr);
+    for (uint32_t i = 0; i < plan.nruns; ++i) {
+      const auto &r = plan.runs[i];
+      card->list.copy(card->state<2>(r.slot), rows + (r.row0 + r.n - 1) * gdp_layers, checkpoint / 2);
+    }
+  }
+  for (auto &card : impl_->cards) card->list.synchronize();
+}
+
+void Mixers::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) {
+  auto &m = *impl_;
+  auto &mapped = m.mapped.at(slot);
+  if (first > mapped || n > m.npp - first || (n && !pages)) throw std::invalid_argument("invalid Nano page range");
+  if (!n) return;
+  for (uint32_t i = 0; i < n; ++i)
+    if (pages[i] >= kv_pages() || (m.pair && pages[i] % 2 != (first + i) % 2))
+      throw std::invalid_argument("invalid Nano page ID");
+  for (auto &c : m.cards)
+    c->list.copy(static_cast<uint32_t *>(c->table.ptr) + size_t(slot) * m.npp + first, pages, n * sizeof(uint32_t));
+  for (auto &c : m.cards) c->list.synchronize();
+  mapped = std::max(mapped, first + n);
+}
+
+void Mixers::unmap_pages(uint32_t slot, uint32_t first) {
+  auto &mapped = impl_->mapped.at(slot);
+  mapped = std::min(mapped, first);
+}
+
+void Mixers::copy_page(uint32_t dst, uint32_t src, uint32_t cells) {
+  auto &m = *impl_;
+  if (dst >= kv_pages() || src >= kv_pages() || cells > KV_PAGE_CELLS || (m.pair && dst % 2 != src % 2))
+    throw std::invalid_argument("invalid Nano page copy");
+  if (!cells || dst == src) return;
+  const auto count = m.cards.size();
+  for (auto &c : m.cards) {
+    auto copy = [&](uint16_t *p, size_t width, size_t div) {
+      const auto stride = width * KV_PAGE_CELLS;
+      c->list.copy(p + dst / div * stride, p + src / div * stride, cells * width * sizeof(uint16_t));
+    };
+    for (const auto &layer : c->layers) {
+      if (!layer.index) continue;
+      copy(layer.kv.key, MQA::D, 1);
+      copy(layer.kv.value, MQA::D, 1);
+      if (src % count == c->list.card()) copy(layer.index, index_dim, count);
+    }
+  }
+  for (auto &c : m.cards) c->list.synchronize();
+}
+
+GDP::Cache Mixers::gdp_cache(uint32_t schedule_index, uint32_t slot) {
+  auto &card = *impl_->cards.front();
+  const auto index = card.layers.at(schedule_index).gdp;
+  if (impl_->pair || index == gdp_layers) throw std::invalid_argument("expected a single-card Nano GDP layer");
+  if (slot >= impl_->mapped.size()) throw std::invalid_argument("invalid Nano slot");
+  auto *cache = card.state<1>(slot) + index;
+  return {cache->history, cache->state};
+}
+
+void Mixers::capture_cells(uint32_t *host_cells, float *host_scores) {
+  impl_->capture = host_cells;
+  impl_->scores = host_scores;
+}
+
+void Mixers::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized,
+                 uint16_t *output, const GdpCapture *capture, uint32_t slot) {
+  impl_->run<1>(schedule_index, pos, n, prompt, &normalized, &output, capture, slot);
+}
+
+void Mixers::store_history(uint32_t slot, uint32_t pos, uint32_t n, const uint16_t *first, const uint16_t *second) {
+  auto &m = *impl_;
+  if (!m.pair || !m.cards.front()->layers[draft_layer].index || !n || n > m.max_rows ||
+      pos > m.context || n > m.context - pos || pos + n > m.mapped.at(slot) * KV_PAGE_CELLS)
+    throw std::invalid_argument("invalid Nano draft span");
+  auto *plan = static_cast<Plans *>(m.plans.ptr);
+  m.pair->begin();
+  for (uint32_t r = 0; r < n; r += tile, ++plan) {
+    const auto rows = std::min(tile, n - r);
+    plan->prompt = {rows, pos + r, 0, 0};
+    for (uint32_t j = 0; j < rows; j += 8) plan->counts[j / 8] = std::min(8u, rows - j);
+    for (uint32_t c = 0; c < 2; ++c) {
+      auto &card = *m.cards[c];
+      const auto &layer = card.layers[draft_layer];
+      auto kv = layer.kv;
+      kv.pages += size_t(slot) * m.npp;
+      auto *s = static_cast<MqaTile<2> *>(card.workspace.ptr);
+      auto &list = m.pair->list(c);
+      const auto *input = (c ? second : first) + size_t(r) * MQA::E;
+      card.mqa.store_index(list, draft_layer, rows, plan->counts, pos + r, 0, input, kv, layer.index,
+                           s->index(), s->projection, nullptr, &plan->prompt.n);
+      card.mqa.store(list, draft_layer, rows, plan->counts, &plan->prompt, nullptr, input, kv, s->scratch());
+    }
+  }
+  m.pair->run();
+}
+
+void Mixers::store_history_batch(const StepPlan &batch, const uint16_t *first, const uint16_t *second) {
+  auto &m = *impl_;
+  if (!m.pair || !m.cards.front()->layers[draft_layer].index || !batch.nrows || batch.nrows > kRows)
+    throw std::invalid_argument("invalid Nano draft batch span");
+  for (uint32_t i = 0; i < batch.nrows; ++i) {
+    const auto &row = batch.rows[i];
+    if (row.pos >= m.context || row.pos + 1 > m.mapped.at(row.slot) * KV_PAGE_CELLS)
+      throw std::invalid_argument("invalid Nano draft batch position");
+  }
+  auto *decode = static_cast<StepPlan *>(m.step.ptr);
+  *decode = batch;
+  auto *plan = static_cast<Plans *>(m.plans.ptr);
+  plan->counts[0] = batch.nrows;
+  m.pair->begin();
+  for (uint32_t c = 0; c < 2; ++c) {
+    auto &card = *m.cards[c];
+    const auto &layer = card.layers[draft_layer];
+    auto *s = static_cast<MqaTile<2> *>(card.workspace.ptr);
+    auto &list = m.pair->list(c);
+    const auto *input = c ? second : first;
+    card.mqa.store_index(list, draft_layer, batch.nrows, plan->counts, 0, 0, input, layer.kv, layer.index,
+                         s->index(), s->projection, decode);
+    card.mqa.store(list, draft_layer, batch.nrows, plan->counts, nullptr, decode, input, layer.kv, s->scratch());
+  }
+  m.pair->run();
+}
+
+void Mixers::run_pair(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt, const uint16_t *normalized0,
+                      const uint16_t *normalized1, uint16_t *output0, uint16_t *output1, uint32_t slot,
+                      Pair *chain, uint32_t *next_round, const StepPlan *batch) {
+  if (chain && (prompt || !next_round)) throw std::invalid_argument("invalid Nano mixer chain");
+  const uint16_t *inputs[]{normalized0, normalized1};
+  uint16_t *outputs[]{output0, output1};
+  impl_->run<2>(schedule_index, pos, n, prompt, inputs, outputs, nullptr, slot, chain, next_round, batch);
+}
+
+void Mixers::prepare_decode(uint32_t rows, const StepPlan &batch) {
+  auto &m = *impl_;
+  m.validate_decode(rows, batch);
+  auto *decode = static_cast<StepPlan *>(m.step.ptr);
+  *decode = batch;
+  auto *plan = static_cast<Plans *>(m.plans.ptr);
+  plan->counts[0] = rows;
+}
+
+template <unsigned count>
+void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool prompt,
+                       const uint16_t *const *normalized, uint16_t *const *output, const GdpCapture *diagnostics,
+                       uint32_t slot, Pair *chain, uint32_t *next_round, const StepPlan *batch) {
+  if (count != cards.size() || !n || n > max_rows || schedule_index >= cards.front()->layers.size())
+    throw std::invalid_argument("invalid Nano mixer run");
+  if (batch) {
+    if (prompt) throw std::invalid_argument("invalid Nano decode batch");
+    pos = std::max(pos, validate_decode(n, *batch));
+  } else if (n > context || pos > context - n || (!prompt && n != 1) || pos + n > mapped.at(slot) * KV_PAGE_CELLS) {
+    throw std::invalid_argument("invalid Nano mixer span");
+  }
+  for (uint32_t c = 0; c < count; ++c)
+    if (!normalized[c] || !output[c]) throw std::invalid_argument("missing Nano mixer buffer");
+  const auto &first = cards.front()->layers[schedule_index];
+  if (first.gdp == gdp_layers && !first.index) throw std::invalid_argument("expected a Nano mixer schedule index");
+  if (diagnostics && (first.index || !diagnostics->projected || !diagnostics->gated))
+    throw std::invalid_argument("invalid Nano GDP capture");
+  auto *cells = first.index ? std::exchange(capture, nullptr) : nullptr;
+  auto *raw = first.index ? std::exchange(scores, nullptr) : nullptr;
+  const size_t stride = pos + (batch ? 1 : n);
+  if (stride <= MQA::budget) raw = nullptr;
+  std::vector<uint32_t> peer_cells(cells && pair ? size_t(n) * MQA::budget : 0);
+  std::vector<uint32_t> counts_seen(cells ? size_t(n) * count : 0);
+  // Odd pages never hold more than half of a prefix.
+  std::vector<float> compact(raw && pair ? (stride / 2) * n : 0);
+  // A batch addresses the whole pool; contiguous runs rebase their slot to zero.
+  auto *decode = static_cast<StepPlan *>(step.ptr);
+  *decode = {};
+  decode->nrows = 1;
+  decode->rows[0].pos = pos;
+  if (batch) *decode = *batch;
+  const auto *multi = batch ? decode : nullptr;
+  // Plans live until the final fence. Only the device scratch can be overwritten between tiles.
+  auto *plan = static_cast<Plans *>(plans.ptr);
+  auto *commands = chain ? chain : pair.get();
+  if (pair && !chain) pair->begin();
+  uint32_t round = chain ? *next_round : 0;
+  const uint32_t step_tile = first.index ? tile : gdp_tile;
+  for (uint32_t r = 0; r < n; ++plan) {
+    const auto rows = std::min(step_tile, n - r);
+    const auto length = pos + r + (batch ? 1 : rows);
+    const bool sparse = first.index && length > MQA::budget;
+    plan->prompt = {rows, pos + r, 0, 0};
+    for (uint32_t j = 0; j < rows; j += 8) plan->counts[j / 8] = std::min(8u, rows - j);
+    const auto *pp = prompt ? &plan->prompt : nullptr;
+    const auto offset = size_t(r) * GDP::E;
+    for (uint32_t c = 0; c < count; ++c) {
+      auto &card = *cards[c];
+      const auto &layer = card.layers[schedule_index];
+      auto &list = commands ? commands->list(c) : card.list;
+      const auto *input = normalized[c] + offset;
+      auto *dest = pair ? nullptr : output[c] + offset;
+      auto *local = card.buffers();
+      auto *peer = pair ? cards[1 - c]->buffers() : nullptr;
+      float *partial;
+      const auto sum = round + sparse;
+      bool used_y2 = false;
+      if (!layer.index) {
+        auto *s = static_cast<GdpTile<count> *>(card.workspace.ptr);
+        auto *cache = card.state<count>(batch ? 0 : slot) + layer.gdp;
+        GDP::Cache target{cache->history, cache->state, multi, checkpoint / count};
+        if (batch && batch->window) {
+          auto *row = static_cast<Recurrent<count> *>(card.snapshots.ptr) + layer.gdp;
+          target.window_history = row->history;
+          target.window_state = row->state;
+        }
+        auto sc = s->scratch();
+        if (pair && (!prompt || rows > 8)) {
+          sc.peer_out = peer->remote[sum % 2];
+          used_y2 = true;
+        }
+        card.gdp.record(list, schedule_index, rows, plan->counts, pp, input,
+                        target, sc, dest);
+        partial = s->channels;
+        if (diagnostics) {
+          list.copy(diagnostics->projected + size_t(r) * GDP::C, s->projected, rows * GDP::C * sizeof(uint16_t));
+          list.copy(diagnostics->gated + size_t(r) * GDP::V, s->gated, rows * GDP::V * sizeof(uint16_t));
+        }
+      } else {
+        auto kv = layer.kv;
+        if (!batch) kv.pages += size_t(slot) * npp;
+        auto *s = static_cast<MqaTile<count> *>(card.workspace.ptr);
+        auto index = s->index();
+        MQA::Selection selected{s->cells, s->count};
+        if (pair) index.candidates = local->local;
+        // Populate keys even for dense tiles if a later query can exceed the budget.
+        if (!sparse && !raw) {
+          if (pair || context > MQA::budget)
+            card.mqa.store_index(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
+                                 index, s->projection, multi, prompt ? &plan->prompt.n : nullptr);
+          card.mqa.causal(list, pos + r, rows, selected, multi);
+        } else if (pair || context > MQA::budget) {
+          card.mqa.select(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
+                          selected, index, s->projection, multi, prompt ? &plan->prompt.n : nullptr);
+        } else {
+          card.mqa.causal(list, pos + r, rows, selected);
+        }
+        if (raw) {
+          // Merge reuses the score matrix. Read the compact columns with this tile's pitch first.
+          const auto pairs = length / (2 * KV_PAGE_CELLS);
+          const auto even = pairs * KV_PAGE_CELLS + std::min(length % (2 * KV_PAGE_CELLS), uint32_t(KV_PAGE_CELLS));
+          const size_t width = !pair ? length : c ? length - even : even;
+          const auto pitch = c ? stride / 2 : stride;
+          auto *target = (c ? compact.data() : raw) + r * pitch;
+          if (width)
+            list.copy_rows(target, pitch * sizeof(float), index.scores, length * sizeof(float),
+                           width * sizeof(float), rows);
+        }
+        if (pair && sparse) {
+          commands->exchange(c, round, peer->remote[round % 2], index.candidates, rows * MQA::budget * 2 * sizeof(float));
+          card.mqa.merge(list, rows, pos + r, selected, index.candidates, local->remote[round % 2], index.scores, multi);
+        }
+        if (cells) {
+          list.copy(counts_seen.data() + size_t(c) * n + r, s->count, rows * sizeof(uint32_t));
+          list.copy((c ? peer_cells.data() : cells) + size_t(r) * MQA::budget, s->cells,
+                    rows * MQA::budget * sizeof(uint32_t));
+        }
+        auto scratch = s->scratch();
+        // The local candidate buffer dies at merge, before Wo writes its partial.
+        if (pair) {
+          scratch.out = local->local;
+          if ((!prompt || rows > 8) && (!prompt || !card.mqa.fp32_prompt)) {
+            scratch.peer_out = peer->remote[sum % 2];
+            used_y2 = true;
+          }
+        }
+        card.mqa.record(list, schedule_index, rows, plan->counts, pp, prompt ? nullptr : decode, input,
+                        kv, selected, scratch, dest);
+        partial = scratch.out;
+      }
+      if (pair) {
+        if (used_y2) {
+          commands->reduce_y2(c, sum, partial, local->remote[sum % 2], output[c] + offset, rows * GDP::E);
+        } else {
+          commands->reduce(c, sum, partial, local->remote[sum % 2], peer->remote[sum % 2], output[c] + offset, rows * GDP::E);
+        }
+      }
+    }
+    round += 1 + sparse;
+    r += rows;
+  }
+  if (chain)
+    *next_round = round;
+  else if (pair)
+    pair->run();
+  else
+    cards.front()->list.synchronize();
+  if (!cells && !raw) return;
+  auto check = [=, this, counts_seen = std::move(counts_seen), peer_cells = std::move(peer_cells),
+                compact = std::move(compact)] {
+    for (uint32_t r = 0; r < n; ++r) {
+      const auto active = (multi ? multi->rows[r].pos : pos + r) + 1;
+      if (cells)
+        for (uint32_t c = 0; c < count; ++c)
+          if (counts_seen[size_t(c) * n + r] != std::min(active, MQA::budget))
+            throw std::runtime_error("Nano attention selected the wrong number of cells");
+      if (cells && pair) {
+        const auto start = size_t(r) * MQA::budget;
+        if (!std::equal(cells + start, cells + start + std::min(active, MQA::budget), peer_cells.data() + start))
+          throw std::runtime_error("Nano attention cards selected different cells");
+      }
+      if (!raw) continue;
+      auto *row = raw + r * stride;
+      // Expand card zero in place, backwards so compact columns survive until their last read.
+      if (pair) {
+        const auto *other = compact.data() + r * (stride / 2);
+        for (auto t = active; t-- > 0;) {
+          const auto page = t / KV_PAGE_CELLS;
+          row[t] = (page % 2 ? other : row)[page / 2 * KV_PAGE_CELLS + t % KV_PAGE_CELLS];
+        }
+      }
+      std::fill(row + active, row + stride, 0.f);
+    }
+  };
+  if (chain) chain->after(std::move(check));
+  else check();
+}
+
+}  // namespace engine::nemochonk
