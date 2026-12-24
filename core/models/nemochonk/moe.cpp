@@ -117,7 +117,7 @@ struct Lane {
   Buffers b;
   Experts gpu;
   FFN ffn{router.hc.lib, router.hc.weights, b.card};
-  std::optional<StageBuffers> stage;
+  StageBuffers stage;
   uint16_t *read = b.alloc<uint16_t>(cap * E), *norm = b.alloc<uint16_t>(cap * E);
   uint16_t *down = b.alloc<uint16_t>(cap * D), *latent = b.alloc<uint16_t>(cap * D);
   uint16_t *up = b.alloc<uint16_t>(cap * E), *shared = b.alloc<uint16_t>(cap * E);
@@ -129,20 +129,15 @@ struct Lane {
   uint64_t *ts = b.alloc<uint64_t>(2, true);
 
   Lane(ze::Runtime &rt, Router r, uint32_t rows, uint32_t card, bool split)
+      : Lane(rt, r, rows, card, split, StageBuffers::batches(r.hc.weights.backing().capacity())) {}
+
+  Lane(ze::Runtime &rt, Router r, uint32_t rows, uint32_t card, bool split, uint32_t batches)
       : router(r), cap((rows + 7) / 8 * 8), b{rt, card, {}}, gpu(rt, r.hc.lib, card, rows, split),
+        stage(rt, card, b.alloc<uint8_t>(StageBuffers::bytes / (split ? 2 : 1)),
+              b.alloc<uint64_t>(3 * batches, true), batches),
         products(b.alloc<float>(cap * (K * D + (split ? E : 0)))),
         remote(split ? b.alloc<float>(cap * (K * D + E)) : nullptr) {
     router.hc.card = card;
-  }
-
-  StageBuffers &staging(uint32_t slots = 2 * StageBuffers::half) {
-    if (!stage) {
-      const size_t cap_slots = std::max<size_t>(2 * StageBuffers::half, slots);
-      const auto batches = StageBuffers::batches(router.hc.weights.backing().capacity());
-      stage.emplace(b.rt, b.card, b.alloc<uint8_t>(cap_slots * (Experts::slot_bytes / (remote ? 2 : 1))),
-                    b.alloc<uint64_t>(3 * batches, true), batches);
-    }
-    return *stage;
   }
 };
 }  // namespace
@@ -224,7 +219,7 @@ struct Moe::Impl {
           max_host = std::max(max_host, hcount);
           max_disk = std::max(max_disk, dcount);
         }
-        if (max_disk == 0 && max_host <= 224) full_stage_slots = max_host;
+        if (StageBuffers::fits(max_host, max_disk)) full_stage_slots = max_host;
       }
       if (w.draft_experts.size() == N) {
         draft_slots = b.alloc<uint32_t>(N, true);
@@ -310,8 +305,8 @@ struct Moe::Impl {
     prefetched.staged_host = uint32_t(prefetched.to_copy.size());
     prefetched.copy_start = Clock::now();
     if (!prefetched.to_copy.empty()) {
-      auto &s0 = first.staging(full_stage_slots);
-      auto &s1 = second->staging(full_stage_slots);
+      auto &s0 = first.stage;
+      auto &s1 = second->stage;
       ZE_CHECK(zeEventHostReset(s0.events[0]));
       ZE_CHECK(zeEventHostReset(s1.events[0]));
       prefetched.copy_done = std::async(std::launch::async, [this, &s0, &s1] {
@@ -366,7 +361,7 @@ struct Moe::Impl {
         l.ffn.record_partial(list, layer + 1, true, n, counts, l.norm, l.scratch, out_pkt + size_t(n) * D);
       }
       if (!prefetched.staged.empty()) {
-        auto &st = l.staging(full_stage_slots);
+        auto &st = l.stage;
         list.wait({st.events[0]});
         list.barrier();
         l.gpu.record(list, st.weights, n, prefetched.staged, l.down, l.products, false, prefetched.hits.size());
@@ -473,7 +468,7 @@ struct Moe::Impl {
     if (!prompt) {
       misses.submit(entries, jobs, n);
     } else if (!jobs.empty()) {
-      transfers.emplace(first.staging(), weights.backing(), entries, jobs, t, second ? &second->staging() : nullptr);
+      transfers.emplace(first.stage, weights.backing(), entries, jobs, t, second ? &second->stage : nullptr);
     }
     if (!prompt) {
       record([&](uint32_t c, Lane &l, ze::List &list) {

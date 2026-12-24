@@ -10,7 +10,10 @@
 namespace engine::nemochonk {
 
 struct StageBuffers {
-  static constexpr uint32_t half = 16;
+  // memory.py reserves one top-k of packed weights per card, shared by both halves.
+  static constexpr uint32_t slots = Router::used, half = slots / 2;
+  static_assert(slots == 2 * half);
+  static constexpr bool fits(uint32_t host, uint32_t disk) { return !disk && host <= slots; }
   static constexpr size_t disk_limit(size_t slots) { return std::max<size_t>(1, std::min<size_t>(half, slots / 2)); }
   static constexpr uint32_t batches(size_t slots) {
     // Disk batches are no larger than host batches. One host expert and the
@@ -18,7 +21,7 @@ struct StageBuffers {
     const auto limit = disk_limit(slots);
     return 1 + (Router::experts - 1 + limit - 1) / limit;
   }
-  static constexpr size_t bytes = 2 * half * Experts::slot_bytes;
+  static constexpr size_t bytes = slots * Experts::slot_bytes;
   uint8_t *weights;  // bytes per device, or bytes / 2 each for two cards
   uint64_t *ticks;  // host, three per batch: before wait, after wait, after products
   ze::EventPool events;
