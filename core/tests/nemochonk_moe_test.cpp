@@ -20,6 +20,10 @@ bool stuck, probe_timeout, fail_free;
 bool reject_recording;
 unsigned gates;
 std::map<const ze::List *, std::vector<uint32_t *>> requests;
+unsigned poll_mask = 3, joins, signals;
+std::map<ze_event_handle_t, bool> answers;
+std::vector<ze_event_handle_t> waits[2];
+unsigned executed[2], drained[2];
 
 template <class F>
 void invalid(F f, const char *what) {
@@ -151,10 +155,27 @@ void chain_service(ze::Runtime &rt, Router router, Residency &w) {
   Moe moe(rt, router, w, 1, 1);
   Pair pair(rt, router.hc.lib, Moe::rounds);
   pair.begin();
+  joins = signals = 0;
+  for (auto &lane : waits) lane.clear();
   for (unsigned i = 0; i < Moe::layers; ++i) moe.record(pair, i, i, i, {}, {}, &routes, false, 1);
-  pair.submit();
-  moe.service(pair);
-  pair.wait();
+  const bool polling = poll_mask == 3;
+  EXPECT(joins == (polling ? 2 * Moe::layers : 0), "poll mask %u launched %u host polling kernels", poll_mask, joins);
+  if (!polling)
+    EXPECT(waits[0].size() == Moe::layers && waits[0] == waits[1], "missing paired answer waits");
+  for (unsigned pass : {1, 2}) {
+    if (pass == 1) pair.submit();
+    else {
+      moe.prepare_decode(1, false);
+      pair.replay_submit();
+    }
+    moe.service(pair);
+    pair.wait();
+    if (!polling) {
+      EXPECT(signals == pass * Moe::layers, "missed an answer, including on a resident layer");
+      for (unsigned c : {0, 1})
+        EXPECT(drained[c] == Moe::layers && executed[c] == Moe::layers + 1, "unfinished split on card %u", c);
+    }
+  }
   const auto t = moe.result(0);
   EXPECT(t.disk == 1 && t.cpu_ms > 0 && t.read_ms > 0, "missing disk service");
   EXPECT(std::abs(t.read_overlap_ms - t.read_ms) < 1e-9 &&
@@ -162,6 +183,21 @@ void chain_service(ze::Runtime &rt, Router router, Residency &w) {
          "chain read %.6f CPU %.6f, read overlap %.6f union %.6f ms",
          t.read_ms, t.cpu_ms, t.read_overlap_ms, t.overlap_ms);
   EXPECT(moe.result(1).overlap_ms == 0, "resident layer counted host work");
+  if (!polling) {
+    ids[0] = -1;
+    pair.begin();
+    for (auto &lane : waits) lane.clear();
+    for (unsigned i = 0; i < Moe::layers; ++i) moe.record(pair, i, i, i, {}, {}, &routes, false, 1);
+    pair.submit();
+    try {
+      moe.service(pair);
+      EXPECT(false, "accepted bad route");
+    } catch (const std::runtime_error &e) {
+      EXPECT(std::string(e.what()) == "router ID out of range", "lost route error");
+    }
+    for (unsigned c : {0, 1})
+      EXPECT(!stuck && drained[c] + 1 == executed[c], "failed to release split waits on card %u", c);
+  }
 }
 
 void teardown(ze::Runtime &rt, Router router, Residency &w) {
@@ -175,11 +211,21 @@ void teardown(ze::Runtime &rt, Router router, Residency &w) {
 }
 }  // namespace
 
-ze_result_t ZE_APICALL zeEventHostReset(ze_event_handle_t) { return ZE_RESULT_SUCCESS; }
-ze_result_t ZE_APICALL zeEventHostSignal(ze_event_handle_t) { return ZE_RESULT_SUCCESS; }
+ze_result_t ZE_APICALL zeEventHostReset(ze_event_handle_t e) {
+  if (answers.contains(e)) answers[e] = false;
+  return ZE_RESULT_SUCCESS;
+}
+ze_result_t ZE_APICALL zeEventHostSignal(ze_event_handle_t e) {
+  EXPECT(answers.contains(e) && !answers[e], "unexpected or unreset answer");
+  answers[e] = true;
+  ++signals;
+  return ZE_RESULT_SUCCESS;
+}
 
 namespace engine::ze {
-Runtime::Runtime(uint32_t n) : cards_(n), device_bytes_(n) {}
+Runtime::Runtime(uint32_t n) : cards_(n), device_bytes_(n) {
+  for (unsigned c = 0; c < n; ++c) cards_[c].host_flag_polling = poll_mask & (1u << c);
+}
 Runtime::~Runtime() {
   // A lost context leaves its mappings to the OS.
   EXPECT(stuck || regions.empty(), "leaked allocations");
@@ -219,8 +265,15 @@ ze_kernel_handle_t Library::get(uint32_t, const std::string &, const std::string
   kernel = name;
   return nullptr;
 }
-EventPool::EventPool(Runtime &, uint32_t n, bool) : events_(n, reinterpret_cast<ze_event_handle_t>(this)) {}
-EventPool::~EventPool() = default;
+EventPool::EventPool(Runtime &, uint32_t n, bool) : events_(n) {
+  for (auto &e : events_) {
+    e = reinterpret_cast<ze_event_handle_t>(&e);
+    if (n == Moe::layers) answers[e] = true;
+  }
+}
+EventPool::~EventPool() {
+  for (auto e : events_) answers.erase(e);
+}
 void check(ze_result_t r, const char *what) { EXPECT(r == ZE_RESULT_SUCCESS, "%s", what); }
 bool queue_stuck() { return stuck; }
 void mark_stuck() { stuck = true; }
@@ -230,16 +283,30 @@ List::~List() { requests.erase(this); }
 void List::reset_list() {
   EXPECT(!reject_recording, "started a paired list with one IO after prefetch");
   requests.erase(this);
+  parts_.clear();
 }
 void List::close() {}
 void List::execute() {
   for (auto *word : requests[this]) *word = 1;
 }
 void List::synchronize() {}
+void List::split() { parts_.push_back({}); }
+void List::execute_part(uint32_t part) {
+  if (!part) executed[card_] = drained[card_] = 0;
+  EXPECT(part == executed[card_]++ && part <= parts_.size(), "invalid part submission");
+}
+void List::synchronize_part(uint32_t part) {
+  EXPECT(part < executed[card_], "unsubmitted part");
+  for (unsigned i = 0; i < part; ++i) EXPECT(answers.at(waits[card_].at(i)), "unreleased answer at drain");
+  drained[card_] = part;
+}
 void List::barrier() {}
 void List::timestamp(uint64_t *) {}
 void List::signal(ze_event_handle_t) {}
-void List::wait(std::initializer_list<ze_event_handle_t>) {}
+void List::wait(std::initializer_list<ze_event_handle_t> events) {
+  for (auto e : events)
+    if (answers.contains(e)) waits[card_].push_back(e);
+}
 void List::fill(void *, const void *, size_t, size_t) {}
 void List::copy_rows(void *, size_t, const void *, size_t, size_t, size_t) {
   EXPECT(false, "unexpected pitched copy");
@@ -250,6 +317,7 @@ void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t, std
 void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t, uint32_t, uint32_t,
                   uint32_t, uint32_t, uint32_t, ze_event_handle_t, std::initializer_list<ze_event_handle_t>) {
   if (kernel == "route_sigmoid") ++gates;
+  if (kernel == "moe_decode_join") ++joins;
   if (kernel != "moe_decode_groups") return;
   ++groups;
   if (auto *request = *static_cast<uint32_t *const *>(args.begin()[5].value)) requests[this].push_back(request);
@@ -262,7 +330,7 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
 }
 }  // namespace engine::ze
 
-int main() {
+void exercise() {
   ze::Runtime rt(2);
   ze::Library lib(rt);
   auto w = weights(rt);
@@ -275,13 +343,23 @@ int main() {
   w.trunk1 = w.trunk;
   w.draft_experts.assign(w.experts.begin(), w.experts.begin() + Router::experts);
   Router router{{lib, w, 0, Router::E, 3, 1e-5f, 1.f}, 1.f};
-  capacity(rt, router, w);
-  projection_failure(rt, router, w);
-  prefetch_cards(rt, router, w);
+  if (poll_mask == 3) {
+    capacity(rt, router, w);
+    projection_failure(rt, router, w);
+    prefetch_cards(rt, router, w);
+  }
   chain_service(rt, router, w);
+  if (poll_mask) return;
   const auto live = regions.size();
   fail_free = true;
   { Moe moe(rt, router, w, 1, 1); }
   EXPECT(!fail_free && regions.size() == live, "buffer release error skipped other allocations");
   teardown(rt, router, w);
+}
+
+int main() {
+  for (unsigned mask : {3, 1, 2, 0}) {
+    poll_mask = mask;
+    exercise();
+  }
 }

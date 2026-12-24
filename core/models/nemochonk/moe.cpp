@@ -19,6 +19,7 @@
 #include "models/nemochonk/misses.h"
 #include "models/nemochonk/pair.h"
 #include "models/nemochonk/staging.h"
+#include "models/shared/split_decode.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -181,6 +182,7 @@ struct Moe::Impl {
   std::array<Layer, layers> plan{};
   Packet *packets = nullptr;
   Residency &weights;
+  std::optional<ze::EventPool> miss_events;
   Lane first;
   std::optional<Lane> second;
   std::optional<Pair> pair;
@@ -220,6 +222,8 @@ struct Moe::Impl {
       second->scratch.ntok = ffn_counts;
       pair.emplace(rt, r.hc.lib, 1);
       if (w.experts.size() == layers * N) {
+        if (!rt.cards()[0].host_flag_polling || !rt.cards()[1].host_flag_polling)
+          miss_events.emplace(rt, layers);
         packets = b.alloc<Packet>(layers, true);
         uint32_t max_host = 0, max_disk = 0;
         for (uint32_t i = 0; i < layers; ++i) {
@@ -656,7 +660,8 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
   chain.decode_rows(m.counts, rows);
   const auto prefix = "layers." + std::to_string(layer) + ".";
   p.request = p.answer = p.stuck[0] = p.stuck[1] = 0;
-  chain.await_answer(p.answer);
+  if (m.miss_events) chain.split_layer(index);
+  else chain.await_answer(p.answer);
   for (unsigned c = 0; c < 2; ++c) {
     auto &l = c ? *m.second : m.first;
     auto &peer = c ? m.first : *m.second;
@@ -682,11 +687,13 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
     if (!c) q.copy(p.ids, l.gate.ids, rows * K * sizeof(int32_t));
     l.router.project_input(q, layer, batch, gate_in, l.down);
     if (!c) q.copy(p.input, l.down, rows * D * sizeof(uint16_t));
+    // On the event path the router fence publishes IDs and input to the CPU (ADR-0082).
+    if (m.miss_events) q.split();
     // Gate logits die after top-k. Keep the per-rank mask there until route_sum.
     auto *mask = reinterpret_cast<uint8_t *>(l.gate.logits);
     mark(1);
     l.gpu.record_decode(q, plan.cache[c], rows, p.slots, l.gate.ids, l.down, l.products, mask,
-                        c ? nullptr : &p.request);
+                        c || m.miss_events ? nullptr : &p.request);
     mark(2);
     if (!ffn_norm_ready)
       hc.read(q, rows, io.post, prefix + "ffn_connection.reader", prefix + "ffn_norm", nullptr, l.norm);
@@ -697,7 +704,8 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
              {(c ? l.remote : l.products) + offset, (c ? l.products : l.remote) + offset, l.shared},
              rows * E / 256, 1, 1, 64);
     mark(3);
-    q.launch(hc.lib.get(c, "moe_mxfp4", "moe_decode_join"), {mask, rows * K, &p.answer, &p.stuck[c]}, 1, 1, 1, 1);
+    if (m.miss_events) q.wait({(*m.miss_events)[index]});
+    else q.launch(hc.lib.get(c, "moe_mxfp4", "moe_decode_join"), {mask, rows * K, &p.answer, &p.stuck[c]}, 1, 1, 1, 1);
     mark(4);
     m.finish(layer, rows, c, l, q, io, p.output, mask);
     mark(5);
@@ -752,38 +760,64 @@ void Moe::prepare_decode(uint32_t rows, bool timed) {
 double Moe::service(Pair &chain) {
   auto &m = *impl_;
   double waiting = 0;
+  auto service_layer = [&](uint32_t i) {
+    auto &p = m.packets[i];
+    auto &plan = m.plan[i];
+    auto &t = plan.times;
+    t = {};
+    const auto start = Clock::now();
+    const uint32_t rows = *m.counts;
+    std::array<MissJob, kRows * K> jobs;
+    uint32_t n = 0;
+    for (uint32_t j = 0; j < rows * K; ++j) {
+      const auto id = uint32_t(p.ids[j]);
+      if (id >= N) throw std::runtime_error("router ID out of range");
+      const auto &e = plan.entries[id];
+      if (e.tier != Tier::gpu) {
+        jobs[n++] = {j / K, id, j % K};
+        ++(e.tier == Tier::host ? t.host : t.disk);
+      } else {
+        ++t.gpu;
+      }
+      if (m.routes) ++m.routes->layers[e.layer].decode[id];
+    }
+    if (n) {
+      m.misses.submit(plan.entries, std::span(jobs).first(n), rows);
+      const auto stats = m.misses.compute(p.input, p.output);
+      if (!m.miss_events) cpu::publish_answer(p.answer, 1);
+      // All work for this request lies inside the submitted chain, including its join wait.
+      measure_misses(t, stats, start, Clock::now());
+    }
+  };
+  if (m.miss_events) {
+    chain.take_splits(layers);
+    auto &events = *m.miss_events;
+    for (uint32_t i = 0; i < layers; ++i) ZE_CHECK(zeEventHostReset(events[i]));
+    model_ops::run_split_decode(
+        2, layers,
+        [&](uint32_t c, uint32_t part) { chain.list(c).execute_part(part); },
+        [&](uint32_t c, uint32_t part) {
+          const auto start = Clock::now();
+          chain.list(c).synchronize_part(part);
+          if (part < layers) waiting += ms(Clock::now() - start);
+        },
+        [] {}, [] { return true; },  // Nano has no n-gram gather.
+        service_layer,
+        [&](uint32_t i) { ZE_CHECK(zeEventHostSignal(events[i])); },
+        [&](uint32_t i) noexcept {
+          std::fill_n(m.packets[i].output, kRows * K * D, 0.f);
+          return zeEventHostSignal(events[i]) == ZE_RESULT_SUCCESS;
+        },
+        ze::queue_stuck, ze::mark_stuck);
+    return waiting;
+  }
   uint32_t i = 0;
   try {
     for (; i < layers; ++i) {
-      auto &p = m.packets[i];
-      auto &plan = m.plan[i];
-      auto &t = plan.times;
-      t = {};
       const auto start = Clock::now();
-      cpu::await_request(p.request, 1, plan.entries.front().layer);
+      cpu::await_request(m.packets[i].request, 1, m.plan[i].entries.front().layer);
       waiting += ms(Clock::now() - start);
-      const uint32_t rows = *m.counts;
-      std::array<MissJob, kRows * K> jobs;
-      uint32_t n = 0;
-      for (uint32_t j = 0; j < rows * K; ++j) {
-        const auto id = uint32_t(p.ids[j]);
-        if (id >= N) throw std::runtime_error("router ID out of range");
-        const auto &e = plan.entries[id];
-        if (e.tier != Tier::gpu) {
-          jobs[n++] = {j / K, id, j % K};
-          ++(e.tier == Tier::host ? t.host : t.disk);
-        } else {
-          ++t.gpu;
-        }
-        if (m.routes) ++m.routes->layers[e.layer].decode[id];
-      }
-      if (n) {
-        m.misses.submit(plan.entries, std::span(jobs).first(n), rows);
-        const auto stats = m.misses.compute(p.input, p.output);
-        cpu::publish_answer(p.answer, 1);
-        // All work for this request lies inside the submitted chain, including its join wait.
-        measure_misses(t, stats, start, Clock::now());
-      }
+      service_layer(i);
     }
   } catch (...) {
     // A read or routing error must not strand either queue waiting for an answer.
