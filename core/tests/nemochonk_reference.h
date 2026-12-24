@@ -1,9 +1,10 @@
-// Scalar Nano decode references. Arithmetic is double between BF16 tensor boundaries.
+// Scalar Nano decode references. The connection and GDP use double between BF16 tensor boundaries.
 #pragma once
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <numeric>
 #include <vector>
 
@@ -98,5 +99,50 @@ struct Gdp {
     }
   }
 };
+
+inline constexpr double e2m1[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
+
+// The least power of two that covers the block with magnitude 6. Midpoints round
+// away from zero, and zero has no sign. An all-zero block uses scale byte zero.
+inline std::vector<uint8_t> mxfp4(const ggml_bf16_t *w, uint32_t count) {
+  std::vector<uint8_t> packed(count / 2 + count / 32);
+  for (uint32_t start = 0; start < count; start += 32) {
+    double peak = 0;
+    for (uint32_t j = 0; j < 32; ++j) peak = std::max(peak, std::abs(double(ggml_bf16_to_fp32(w[start + j]))));
+    if (peak == 0) continue;
+    const int exponent = std::clamp(int(std::ceil(std::log2(peak / 6))), -126, 127);
+    packed[count / 2 + start / 32] = exponent + 127;
+    for (uint32_t i = start; i < start + 32; ++i) {
+      const double x = ggml_bf16_to_fp32(w[i]);
+      const double magnitude = std::ldexp(std::abs(x), -exponent);
+      uint8_t code = 0;
+      for (uint8_t j = 1; j < 8; ++j)
+        if (std::abs(magnitude - e2m1[j]) <= std::abs(magnitude - e2m1[code])) code = j;
+      if (x < 0 && code) code |= 8;
+      packed[i / 2] |= code << (4 * (i % 2));
+    }
+  }
+  return packed;
+}
+
+// QUANT_FORMATS.md q8_1 CPU rounding: roundf(x * (1/d)), halfway away from zero.
+// A8 keeps d in FP32 after each row's run of signed codes.
+inline std::vector<uint8_t> a8(const ggml_bf16_t *x, uint32_t rows, uint32_t width) {
+  const uint32_t stride = width + width / 8;
+  std::vector<uint8_t> packed(rows * stride);
+  for (uint32_t r = 0; r < rows; ++r) {
+    auto *row = &packed[r * stride];
+    for (uint32_t start = 0; start < width; start += 32) {
+      const auto *block = x + r * width + start;
+      float peak = 0;
+      for (uint32_t j = 0; j < 32; ++j) peak = std::max(peak, std::abs(ggml_bf16_to_fp32(block[j])));
+      const float d = peak / 127.f;
+      std::memcpy(row + width + start / 32 * sizeof(d), &d, sizeof(d));
+      const float inverse = d ? 1.f / d : 0;
+      for (uint32_t j = 0; j < 32; ++j) row[start + j] = int8_t(std::round(ggml_bf16_to_fp32(block[j]) * inverse));
+    }
+  }
+  return packed;
+}
 
 }  // namespace nano_ref

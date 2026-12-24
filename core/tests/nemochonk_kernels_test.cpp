@@ -354,7 +354,8 @@ static void check_gdp_padding(ze::Runtime &rt, ze::Library &lib, ze::List &list)
     for (uint32_t i = 0; i < grid * c; ++i)
       EXPECT((u[i] == -99.f) == (i >= rows * c), "window %u: wrong convolution write at %u", window, i);
     for (uint32_t i = 0; i < grid * value; ++i)
-      EXPECT((ggml_bf16_to_fp32(out[i]) == -99.f) == (i >= rows * value), "window %u: wrong GDP write at %u", window, i);
+      EXPECT((ggml_bf16_to_fp32(out[i]) == -99.f) == (i >= rows * value),
+             "window %u: wrong GDP write at %u", window, i);
     for (uint32_t i = rows * 3 * c; i < grid * 3 * c; ++i)
       EXPECT(!history[i].bits && !saved[i].bits, "window %u: padding wrote history[%u]", window, i);
     for (uint32_t i = rows * value * key; i < grid * value * key; ++i)
@@ -365,19 +366,39 @@ static void check_gdp_padding(ze::Runtime &rt, ze::Library &lib, ze::List &list)
   rt.free(plan);
 }
 
-// A row of n int8 codes, then a float scale for each 32.
-static double a8_value(const uint8_t *row, uint32_t n, uint32_t i) {
-  float scale;
-  std::memcpy(&scale, row + n + i / 32 * 4, 4);
-  return double(int8_t(row[i])) * scale;
+static void check_bytes(const char *what, const uint8_t *got, const std::vector<uint8_t> &want) {
+  for (size_t i = 0; i < want.size(); ++i)
+    EXPECT(got[i] == want[i], "%s byte %zu: %02x, expected %02x", what, i, unsigned(got[i]), unsigned(want[i]));
 }
 
-// The A8 and MXFP4 packers against their inputs, then both products against sums over what the packers wrote.
-static void check_mxfp4(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+static float a8_scale(const uint8_t *row, uint32_t n, uint32_t i) {
+  float scale;
+  std::memcpy(&scale, row + n + i / 32 * sizeof(scale), sizeof(scale));
+  return scale;
+}
+
+// Four blocks: one BF16 step below, at and above a power-of-two scale boundary, then all zeros.
+static void scale_boundaries(ggml_bf16_t *w, ggml_bf16_t *x) {
+  constexpr float midpoints[] = {.25f, .75f, 1.25f, 1.75f, 2.5f, 3.5f, 5.f};
+  for (int b = 0; b < 4; ++b) {
+    for (int i = 0; i < 32; ++i) {
+      const float sign = i % 2 ? -1.f : 1.f;
+      const float weight = i ? sign * midpoints[i % std::size(midpoints)] : 6.f + (b - 1) / 32.f;
+      const float input = i ? sign * (i + .5f) : 127.f + (b - 1) / 2.f;
+      w[b * 32 + i] = ggml_fp32_to_bf16(b == 3 ? 0 : std::ldexp(weight, b - 3));
+      x[b * 32 + i] = ggml_fp32_to_bf16(b == 3 ? 0 : std::ldexp(input, b - 8));
+    }
+  }
+}
+
+static void check_mxfp4(ze::Runtime &rt, ze::Library &lib, ze::List &list, bool boundaries) {
   constexpr uint32_t n = 64, k = 128, rows = 3, act = k + k / 8, hidden = n + n / 8;
-  constexpr double codes[] = {0, .5, 1, 1.5, 2, 3, 4, 6};
   auto *w = noise(rt, n * k, 41), *x = noise(rt, rows * k, 42);
+  if (boundaries) scale_boundaries(w, x);
+  const auto weights = nano_ref::mxfp4(w, n * k), inputs = nano_ref::a8(x, rows, k);
   auto *packed = host<uint8_t>(rt, n * k / 2 + n * k / 32), *a8 = host<uint8_t>(rt, rows * act);
+  std::fill_n(packed, weights.size(), 0xff);
+  std::fill_n(a8, inputs.size(), 0xff);
   auto *y = host<float>(rt, rows * n);
   auto *h = host<uint8_t>(rt, rows * hidden);
   auto *groups = host<MoeGroup>(rt, rows);
@@ -390,39 +411,43 @@ static void check_mxfp4(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
   list.launch(lib.get(0, "moe_mxfp4", "bf16_to_mxfp4"), {w, n * k / 32, packed, packed + n * k / 2}, n * k / 128, 1,
               1, 64);
   list.launch(lib.get(0, "moe_mxfp4", "moe_quantize_bf16_a8"), {x, k, rows, a8}, (rows * k / 32 + 3) / 4, 1, 1, 64);
+  list.synchronize();
+  check_bytes("MXFP4", packed, weights);
+  check_bytes("A8", a8, inputs);
   list.launch(lib.get(0, "moe_mxfp4_g1", "mv_mxfp4_head"), {packed, n, k / 32, a8, k, act, rows, y}, n / MOE_WG_ROWS,
               1, 1, local);
   list.launch(lib.get(0, "moe_mxfp4_g1", "moe_w1_act_a8"),
               {packed, slot_bytes, groups, count, n, k / 32, offset, a8, k, act, 1u, h, none}, n / MOE_WG_ROWS, rows,
               1, local);
   list.synchronize();
-  std::vector<double> weight(n * k);
+  std::vector<double> weight(n * k), product(rows * n);
   for (uint32_t i = 0; i < n * k; ++i) {
-    const uint32_t code = packed[i / 2] >> (i % 2 * 4) & 15;
-    const double scale = std::ldexp(1., int(packed[n * k / 2 + i / 32]) - 127);
-    weight[i] = (code & 8 ? -1 : 1) * codes[code & 7] * scale;
-    // Neighbouring codes are at most two scales apart.
-    near("MXFP4 weight", i, weight[i], ggml_bf16_to_fp32(w[i]), scale);
+    const uint32_t code = weights[i / 2] >> (i % 2 * 4) & 15;
+    const double scale = std::ldexp(1., int(weights[n * k / 2 + i / 32]) - 127);
+    weight[i] = (code & 8 ? -1 : 1) * nano_ref::e2m1[code & 7] * scale;
   }
   for (uint32_t r = 0; r < rows; ++r) {
-    for (uint32_t i = 0; i < k; ++i) {
-      float scale;
-      std::memcpy(&scale, a8 + r * act + k + i / 32 * 4, 4);
-      near("A8 input", i, a8_value(a8 + r * act, k, i), ggml_bf16_to_fp32(x[r * k + i]), .501 * scale);
-    }
-    for (uint32_t c = 0; c < n; ++c) {
-      double sum = 0, size = 0;
-      for (uint32_t i = 0; i < k; ++i) {
-        const double v = weight[c * k + i] * a8_value(a8 + r * act, k, i);
-        sum += v;
-        size += std::abs(v);
+    const auto *input = &inputs[r * act];
+    for (uint32_t c = 0; c < n; ++c)
+      for (uint32_t i = 0; i < k; ++i)
+        product[r * n + c] += weight[c * k + i] * int8_t(input[i]) * a8_scale(input, k, i);
+  }
+  check_fp32("MXFP4 product", y, product);
+  // The fused product applies squared ReLU with a soft cap of 16, then packs a fresh A8 block.
+  for (uint32_t r = 0; r < rows; ++r) {
+    const auto *row = h + r * hidden;
+    for (uint32_t c = 0; c < n; c += 32) {
+      double activation[32];
+      for (uint32_t j = 0; j < 32; ++j) {
+        const double capped = 16 * std::tanh(std::max(product[r * n + c + j], 0.) / 16);
+        activation[j] = capped * capped;
       }
-      near("MXFP4 product", c, y[r * n + c], sum, 1e-5 * size);
-      // squared ReLU with a soft cap of 16 on its input
-      const double capped = 16 * std::tanh(std::max(sum, 0.) / 16);
-      float scale;
-      std::memcpy(&scale, h + r * hidden + n + c / 32 * 4, 4);
-      near("activation", c, a8_value(h + r * hidden, n, c), capped * capped, .501 * scale + 1e-4 * size);
+      const double scale = *std::max_element(activation, activation + 32) / 127;
+      near("activation scale", (r * n + c) / 32, a8_scale(row, n, c), scale, 1e-5 * scale);
+      for (uint32_t j = 0; j < 32; ++j) {
+        const int code = scale ? int(std::round(activation[j] / scale)) : 0;
+        EXPECT(row[c + j] == code, "activation[%u,%u]: %d, expected %d", r, c + j, int8_t(row[c + j]), code);
+      }
     }
   }
   for (void *p : {(void *)w, (void *)x, (void *)packed, (void *)a8, (void *)y, (void *)h, (void *)groups,
@@ -443,5 +468,6 @@ int main() {
   check_projections(rt, lib, list, 24, 72);
   check_gdp(rt, lib, list);
   check_gdp_padding(rt, lib, list);
-  check_mxfp4(rt, lib, list);
+  check_mxfp4(rt, lib, list, false);
+  check_mxfp4(rt, lib, list, true);
 }
