@@ -8,6 +8,7 @@
 
 #include "moe_tile.h"
 #include "step.h"
+#include "step/width.h"
 #include "test_util.h"
 #include "ze/library.h"
 
@@ -278,6 +279,47 @@ static void check_gdp(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
     rt.free(p);
 }
 
+// Five live rows launch six groups. Give the spare group a distinct slot so a stray write is deterministic.
+static void check_gdp_padding(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+  constexpr uint32_t rows = 5, heads = 2, key = 128, q = heads * key, value = heads * 64, c = 4 * q + 3 * value;
+  const uint32_t grid = step_width(rows);
+  auto *plan = host<StepPlan>(rt, 1);
+  plan->nrows = rows;
+  for (uint32_t t = 0; t < grid; ++t) plan->rows[t].slot = t;
+  auto *x = noise(rt, grid * c, 51), *taps = noise(rt, 4 * c, 52);
+  auto *history = host<ggml_bf16_t>(rt, grid * 3 * c), *saved = host<ggml_bf16_t>(rt, grid * 3 * c);
+  auto *u = host<float>(rt, grid * c), *state = host<float>(rt, grid * value * key);
+  auto *snapshot = host<float>(rt, grid * value * key);
+  auto *gates = host<float>(rt, grid * value);
+  auto *norm = noise(rt, value, 53), *out = host<ggml_bf16_t>(rt, grid * value);
+  std::fill_n(gates, grid * value, .5f);
+  for (uint32_t window : {0u, 1u}) {
+    plan->window = window;
+    std::fill_n(u, grid * c, -99.f);
+    std::fill_n(out, grid * value, ggml_fp32_to_bf16(-99.f));
+    list.launch(lib.get(0, "gdn_bf16", "gdn_conv_save_bf16"),
+                {x, taps, taps + 4 * q, taps + 16 * q, history, u, q, plan, 3 * c * sizeof(*history),
+                 window ? saved : nullptr},
+                c / key, grid, 1, key);
+    list.launch(lib.get(0, "gdn_bf16", "gdn_decode_fused"),
+                {u, gates, gates, norm, norm, state, gates, norm, out, plan, value * key * sizeof(*state),
+                 window ? snapshot : nullptr},
+                heads, grid, 1, 64 * 4);
+    list.synchronize();
+    for (uint32_t i = 0; i < grid * c; ++i)
+      EXPECT((u[i] == -99.f) == (i >= rows * c), "window %u: wrong convolution write at %u", window, i);
+    for (uint32_t i = 0; i < grid * value; ++i)
+      EXPECT((ggml_bf16_to_fp32(out[i]) == -99.f) == (i >= rows * value), "window %u: wrong GDP write at %u", window, i);
+    for (uint32_t i = rows * 3 * c; i < grid * 3 * c; ++i)
+      EXPECT(!history[i].bits && !saved[i].bits, "window %u: padding wrote history[%u]", window, i);
+    for (uint32_t i = rows * value * key; i < grid * value * key; ++i)
+      EXPECT(!state[i] && !snapshot[i], "window %u: padding wrote state[%u]", window, i);
+  }
+  for (auto *p : {x, taps, history, saved, norm, out}) rt.free(p);
+  for (auto *p : {u, state, snapshot, gates}) rt.free(p);
+  rt.free(plan);
+}
+
 // A row of n int8 codes, then a float scale for each 32.
 static double a8_value(const uint8_t *row, uint32_t n, uint32_t i) {
   float scale;
@@ -354,5 +396,6 @@ int main() {
   check_connection(rt, lib, list);
   check_projections(rt, lib, list);
   check_gdp(rt, lib, list);
+  check_gdp_padding(rt, lib, list);
   check_mxfp4(rt, lib, list);
 }
