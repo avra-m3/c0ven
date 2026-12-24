@@ -304,14 +304,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _reader(stream: TextIO, commands: queue.Queue[protocol.Command]) -> None:
     """A line that does not parse is the front end's bug, not a request's: it is logged and skipped."""
+    exiting = False
     for line in stream:
         if not line.strip():
             continue
         try:
-            commands.put(protocol.parse_command(line))
+            command = protocol.parse_command(line)
+            commands.put(command)
+            if isinstance(command, protocol.Sleep) and command.exit_after:
+                exiting = True  # Still accept STOP, but EOF must not cut the drain short.
         except protocol.ProtocolError as exc:
             log.error("bad command: %s", exc)
-    commands.put(protocol.Quit())
+    if not exiting:
+        commands.put(protocol.Quit())
 
 
 def read_image(img: protocol.Img) -> Image:
@@ -446,6 +451,7 @@ def serve(
     deadline = 0.0
     cancelled = False
     wake_after = False
+    exit_after = False
     status = 0
     swap_watch.start()
     try:
@@ -489,11 +495,17 @@ def serve(
                         events.put(protocol.StatsReport(report))
                     case protocol.Sleep(drain_ms=drain_ms) if state is State.AWAKE:
                         state, sleep_t0, cancelled, wake_after = State.DRAINING, time.monotonic(), False, False
+                        exit_after = command.exit_after
                         deadline = sleep_t0 + drain_ms / 1e3
                         for e in scheduler.refuse_waiting("the engine is going to sleep"):
                             events.put(e)
                     case protocol.Sleep():
-                        if state is State.ASLEEP:
+                        if command.exit_after:
+                            exit_after = True
+                            if state is State.ASLEEP:
+                                sleep_t0 = time.monotonic()
+                                quit_now = True
+                        elif state is State.ASLEEP:
                             events.put(protocol.Asleep(0.0))
                     case protocol.Wake():
                         match state:
@@ -505,6 +517,7 @@ def serve(
                                 events.put(protocol.Ready(facts.max_context, facts.slots))
                     case protocol.Quit():
                         quit_now = True
+                        exit_after = False
                 wait = gather and isinstance(command, protocol.Gen)
                 try:
                     command = commands.get(timeout=GATHER_S) if wait else commands.get_nowait()
@@ -522,6 +535,8 @@ def serve(
                             events.put(e)
                 if scheduler.idle:
                     write_all(scheduler)
+                    if exit_after:
+                        break
                     engine.sleep()
                     write_cost(cost_file, scheduler.cost)
                     state = State.ASLEEP
@@ -549,11 +564,20 @@ def serve(
             write_cost(cost_file, scheduler.cost)
         # A stuck queue never finishes, and closing would wait on it. The process is ending, so the kernel frees the
         # cards.
-        if not engine.queue_stuck():
+        if engine.queue_stuck():
+            if not status:
+                events.put(protocol.Error(None, "cannot close: a queue is stuck"))
+                status = 1
+        else:
             try:
                 engine.close()
-            except EngineError:
+            except EngineError as exc:
                 log.exception("close failed")
+                if not status:
+                    events.put(protocol.Error(None, f"close failed: {exc}"))
+                    status = 1
+        if exit_after and not status:
+            events.put(protocol.Asleep((time.monotonic() - sleep_t0) * 1e3))
         events.put(None)
         writer.join(FAILED_WRITE_S if status else None)
     return status

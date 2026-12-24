@@ -18,7 +18,7 @@ import pytest
 
 import protocol
 from engine import fit
-from engine.api.interface import StepPlan
+from engine.api.interface import EngineError, ErrorCode, StepPlan
 from engine.api.mock import MockEngine
 from engine.api.reference import ReferenceEngine
 from engine.process import SwapWatch, architecture, cache_dir, make_engine, model_module, read_cost, serve
@@ -211,14 +211,15 @@ def test_images_sent_while_asleep_go_with_their_refused_request():
     assert e.quit() == 0
 
 
-def test_sleep_cancels_the_running_request_and_refuses_the_queued_one():
+@pytest.mark.parametrize("exit_after", [False, True])
+def test_sleep_cancels_the_running_request_and_refuses_the_queued_one(exit_after: bool):
     """One slot: request 1 runs (the mock taking 11 ms a step), request 2 waits for the slot."""
     e = Pipe("--context", "8192", "--realtime")
     e.until(protocol.Ready)
     e.send(protocol.Gen(1, 4000, (1, 2, 3)))
     e.send(protocol.Gen(2, 4, (4, 5)))
     e.until(protocol.Tokens)
-    e.send(protocol.Sleep(drain_ms=50))
+    e.send(protocol.Sleep(drain_ms=50, exit_after=exit_after))
     events = e.until(protocol.Asleep)
     assert protocol.Error(2, "the engine is going to sleep") in events
     (done,) = [x for x in events if isinstance(x, protocol.Done)]
@@ -228,7 +229,30 @@ def test_sleep_cancels_the_running_request_and_refuses_the_queued_one():
     asleep = events[-1]
     assert isinstance(asleep, protocol.Asleep)
     assert asleep.ms >= 50
-    assert e.quit() == 0
+    assert (e.p.wait(timeout=30) if exit_after else e.quit()) == 0
+
+
+def test_exit_does_not_acknowledge_a_failed_close():
+    class FailsAtClose(MockEngine):
+        def close(self) -> None:
+            raise EngineError(ErrorCode.INTERNAL, "close failed")
+
+    out = io.StringIO()
+    status = serve(
+        FailsAtClose(),
+        open_config(),
+        rule=every_16k,
+        options=SchedulerOptions(),
+        stdin=io.StringIO("SLEEP 0 EXIT\n"),
+        stdout=out,
+    )
+    assert status == 1
+    events = [protocol.parse_event(line) for line in out.getvalue().splitlines()]
+    assert not any(isinstance(e, protocol.Asleep) for e in events)
+    failure = events[-1]
+    assert isinstance(failure, protocol.Error)
+    assert failure.rid is None
+    assert "close failed" in failure.message
 
 
 def test_stats_are_answered_awake_and_asleep():
