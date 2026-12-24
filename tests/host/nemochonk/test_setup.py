@@ -392,6 +392,21 @@ def test_host_floor_and_cap(nano: Path):
     assert 8 * GIB - memory.expert_bytes < limited.host_bytes <= 8 * GIB
 
 
+@pytest.mark.parametrize("context", [2049, 131_076, 1_048_576])
+def test_direct_context_limit(nano: Path, context: int):
+    memory = model_memory(read_table(nano), 1)
+    with pytest.raises(PlanError, match="context"):
+        memory_plan(memory, PlanOptions(cards=1, context=context, usable_vram=24 * GIB))
+
+
+def test_short_checkpoint_default(nano: Path):
+    table = read_table(nano)
+    limited = replace(table, params={**table.params, "max_position_embeddings": 4097})
+    memory = model_memory(limited, 1)
+    mp = memory_plan(memory, PlanOptions(cards=1, usable_vram=24 * GIB))
+    assert mp.options.context == 4096
+
+
 def test_context_limit(nano: Path, shards: tuple[Path, ...], tmp_path: Path):
     for path in (nano / _INDEX, *shards):
         (tmp_path / path.name).symlink_to(path)

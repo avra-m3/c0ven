@@ -8,7 +8,7 @@ from pathlib import Path
 
 from engine.api.interface import PAGE_CELLS, OpenConfig, Tensor
 from engine.memory_plan import MemoryPlan, PlanError, PlanOptions
-from engine.models.nemochonk.memory import memory_plan, model_memory
+from engine.models.nemochonk.memory import MAX_CONTEXT, memory_plan, model_memory
 from engine.models.nemochonk.placement import routing_profile
 from engine.models.nemochonk.split import split_of
 from engine.models.nemochonk.tensors import read_table
@@ -65,8 +65,8 @@ def open_config(
         raise PlanError("Nano requires the same checkpoint for target and draft")
     if options.cards not in (1, 2):
         raise PlanError("NemoChonk needs one or two cards")
-    if options.context % PAGE_CELLS or options.context > 131_072:
-        raise PlanError(f"Nano context must be a multiple of {PAGE_CELLS} up to 131072")
+    if options.context % PAGE_CELLS or options.context > MAX_CONTEXT:
+        raise PlanError(f"Nano context must be a multiple of {PAGE_CELLS} up to {MAX_CONTEXT}")
     try:
         table = read_table(model, draft=draft is not None)
         memory = model_memory(table, options.cards)

@@ -10,6 +10,8 @@ from engine.memory_plan import ARENA_PIECE, GIB, DevicePool, MemoryPlan, ModelMe
 from engine.models.nemochonk.split import bytes_per_card
 from engine.models.nemochonk.tensors import TensorTable
 
+MAX_CONTEXT = 131_072
+"""Longest context supported by the text engine, in tokens."""
 _ALIGN = 4096  # DirectReader::kAlign
 _WORKING = 1_600_663_296  # Estimate: use the existing engine's working set as a proxy.
 # Split decode, up to eight writers: seven extra FP32 logit and attention partial rows per card.
@@ -55,7 +57,7 @@ def _device_pool(memory: ModelMemory, options: PlanOptions, prompt_chunk: int) -
     pool = pages * PAGE_CELLS * (memory.kv_cell_per_card + memory.indexer_cell_per_card)
     working = memory.working_per_card if options.working_per_card is None else options.working_per_card
     if options.draft:
-        if not 0 < prompt_chunk <= 131072:
+        if not 0 < prompt_chunk <= MAX_CONTEXT:
             raise PlanError("invalid Nano draft prompt capacity")
         # One sequential MQA pool, replicated KV and page-striped index.
         pool += pages * PAGE_CELLS * (2 * 256 * 2 + 128 * 2 // memory.cards)
@@ -105,7 +107,9 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
     layers = {i - 1 for i, kind in enumerate(pattern) if kind == "E"}
     expert_bytes, aligned = _expert_sizes(table, layers)
     routes = p["moe"]["num_experts_per_tok"]
-    context = p["max_position_embeddings"]
+    context = min(MAX_CONTEXT, p["max_position_embeddings"]) // PAGE_CELLS * PAGE_CELLS
+    if not context:
+        raise ValueError("max_position_embeddings cannot hold a full KV page")
 
     # One BF16 key and value per position, plus a separate BF16 index key.
     kv = pattern.count("*") * 2 * p["head_dim"] * 2
@@ -135,8 +139,8 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
     return ModelMemory(
         cards=cards,
         max_slots=MAX_STEP_SLOTS,
-        # The longest context the engine runs (params.json allows more); --context 0 takes it.
-        trained_context=131_072,
+        trained_context=context,
+        context_multiple=PAGE_CELLS,
         weights_per_card=weights,
         draft_per_card=draft_bytes,
         working_per_card=CORE_RESERVE + _WORKING + (_STEP_DEVICE if cards == 2 else 0),
