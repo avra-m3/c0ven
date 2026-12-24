@@ -411,13 +411,15 @@ def model_memory(
     replicate_ple_history: bool = False,
     dflash_value_bytes: int = F32,
     mtp_expert_bytes: tuple[int, int] | None = None,
+    resident_block_bytes: int = 0,
 ) -> ModelMemory:
     """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and
     checkpoints a full PLE history. `dflash_value_bytes` is the size of each DFlash ring element.
-    Raise ValueError for an unsupported card count."""
+    A positive `resident_block_bytes` enables full KV residency for a single group and gives the VM block size
+    for its expert cache. Raise ValueError for an unsupported card count."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
     expert_total = table.bytes_of(Category.EXPERTS)
@@ -448,6 +450,14 @@ def model_memory(
 
     if len(groups) == 1:
         draft_kv_planned = draft_kv // cards
+        slot_bytes = [_stage_bytes(table, layer, cards) for layer in range(table.layers)]
+        # share_cards backs each layer separately. Its expert slots use the same aligned matrices as staging.
+        block = resident_block_bytes
+        full_cache = 0
+        if block > 0:
+            for size in slot_bytes:
+                layer_bytes = size * table.experts_per_layer
+                full_cache += -(-layer_bytes // block) * block
 
         def working_of(o: PlanOptions, pool: int) -> int:
             """What the core holds beside the plan's rows, and the difference between its K and V and indexer keys and
@@ -466,8 +476,8 @@ def model_memory(
 
         return ModelMemory(
             cards=cards,
-            staging_per_uncached=STAGED_LAYERS
-            * max(_stage_bytes(table, layer, cards) for layer in range(table.layers)),
+            staging_per_uncached=STAGED_LAYERS * max(slot_bytes),
+            resident_expert_bytes=full_cache,
             weights_per_card=sum(bytes_per_card(t, cards, split_of) for t in table.tensors),
             draft_per_card=draft_per_card(shapes, cards, mtp_expert_bytes=mtp_expert_bytes),
             working_per_card=CORE_RESERVE + working[cards],
