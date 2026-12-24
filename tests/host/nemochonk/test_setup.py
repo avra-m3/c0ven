@@ -137,6 +137,13 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     assert memory.weights_per_card == 5_203_248_384
     assert memory.prompt_staging_per_card == 10 * 3_342_336 // 2
     assert memory.checkpoint_bytes == 28_409_856 + 6144 + 4
+    full = PlanOptions(cards=2, usable_vram=24 * GIB)
+    implicit = memory_plan(memory, full)
+    explicit = memory_plan(memory, replace(full, context=131_072))
+    assert implicit.experts_cached == explicit.experts_cached
+    assert implicit == explicit
+    with pytest.raises(PlanError, match="smaller than one context"):
+        memory_plan(memory, replace(full, kv_tokens=4096))
     for slots, tokens, pages in ((1, 0, 514), (3, 2053, 514), (3, 0, 1542)):
         opts = PlanOptions(slots=slots, kv_tokens=tokens, cards=2, context=2052, usable_vram=24 * GIB)
         mp = memory_plan(memory, opts)

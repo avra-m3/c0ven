@@ -26,7 +26,7 @@ def memory_plan(memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int 
     draft = bool(memory.draft_per_card)
     if draft and not options.draft:
         raise PlanError("use a text-only Nano table without drafting")
-    options = replace(options, draft=draft)
+    options = replace(options, draft=draft, context=options.context or memory.trained_context)
     group = PAGE_CELLS * memory.cards
     if not draft and not options.kv_tokens and not options.cached_prefix_pages and options.context % group == 0:
         return plan(memory, options)
