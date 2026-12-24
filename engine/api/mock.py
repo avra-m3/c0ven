@@ -151,6 +151,8 @@ class MockEngine:
     def open(self, config: OpenConfig) -> EngineFacts:
         if self._config is not None:
             raise EngineError(ErrorCode.WRONG_STATE, "already open")
+        if config.private_prefix_tail:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "the loaded model does not support a private prefix tail")
         self._config = config
         return self._facts(config)
 

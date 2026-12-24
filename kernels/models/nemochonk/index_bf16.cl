@@ -3,6 +3,7 @@
 #include "plan.h"
 #include "nano_hc.h"
 #include "attention_cells.h"
+#include "kernel_sizes.h"
 #define INDEX_BF16
 #include "nano_indexer.h"
 
@@ -37,7 +38,7 @@ REQD_SG __kernel void index_norm(__global const ushort *x, __global const ushort
     float t = bf16_to_f32(x[i]) - mean;
     ss += t * t;
   }
-  float inv = rsqrt(wg_sum(ss, red) / width + 1.e-6f);
+  float inv = rsqrt(wg_sum(ss, red) / width + (float)NANO_IDX_EPS);
   ulong row = npp ? index_cell(pt, npp, slot, pos, cards) : r;
   for (uint i = d; i < width; i += 128)
     out[row * width + i] = f32_to_bf16((bf16_to_f32(x[i]) - mean) * inv * bf16_to_f32(w[i]) + bf16_to_f32(b[i]));
@@ -115,7 +116,7 @@ REQD_SG __kernel void index_candidates(__global const float *scores, uint length
 REQD_SG __kernel void index_join(__global const uint *a, __global const uint *b, uint card, uint length,
                                  uint pos, uint budget, __global float *scores, __global uint *cells,
                                  __global uint *count, __global const StepPlan *step) {
-  __local uint hist[TOPK_HIST], scan[TOPK_WG], ids[2 * 2048];
+  __local uint hist[TOPK_HIST], scan[TOPK_WG], ids[2 * NANO_IDX_TOPK];
   uint r = get_group_id(0), n = (step ? step->rows[r].pos : pos + r) + 1;
   cells += (ulong)r * budget;
   if (n <= budget) {

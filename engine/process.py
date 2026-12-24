@@ -34,13 +34,12 @@ import protocol
 from engine import fit, host
 from engine.api import abi
 from engine.api.interface import CORE_RESERVE, IMAGE_PATCH_BYTES, Engine, EngineError, EngineFacts, Image, OpenConfig
-from engine.gguf_files import shard_paths
 from engine.memory_plan import (
     GIB,
     MemoryPlan,
     PlanError,
     PlanOptions,
-    host_limit,
+    model_files,
     ngram_auto,
     read_working,
     working_file,
@@ -48,6 +47,7 @@ from engine.memory_plan import (
 )
 from engine.models import ModelSetup, safetensors_architecture
 from engine.models.select import file_family
+from engine.safetensors import is_safetensors
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
 from engine.seqstate.disk import DiskTier
 from engine.timing import CostModel
@@ -143,13 +143,16 @@ class State(Enum):
 
 
 def architecture(model: Path, hint: str | None = None, cache: Path | None = None) -> str:
-    """The model implementation selected by the first shard's architecture and embedding width, or a safetensors
-    directory, index or shard's identified architecture. `model` is any shard."""
-    if model.is_dir() or model.name.endswith((".safetensors", ".safetensors.index.json")):
+    """Identify a GGUF shard or safetensors directory, index or shard. Exit on a conflicting architecture hint.
+    The optional cache holds the GGUF tensor table."""
+    if is_safetensors(model):
         try:
-            return safetensors_architecture(model)
+            result = safetensors_architecture(model)
         except (ValueError, OSError) as exc:
             raise SystemExit(str(exc)) from exc
+        if hint is not None and hint != result:
+            raise SystemExit(f"{model}: --arch {hint!r} disagrees with the file (expected {result})")
+        return result
     return file_family(model, hint, cache)
 
 
@@ -398,6 +401,11 @@ def serve(
             return f"the host swapped out {pages * 4096 / 2**20:.0f} MiB while loading, over {swapout_limit_mib:g}"
         if check_loaded is not None and (reason := check_loaded(facts)) is not None:
             return reason
+        if disk is not None:
+            try:
+                DiskTier.check_supported(facts)
+            except EngineError as exc:
+                return str(exc)
         rows, notes = fit_report(facts) if fit_report is not None else ([], [])
         if rows:
             fit.write(rows, notes)
@@ -597,7 +605,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     arch = args.arch if args.model is None else architecture(args.model, args.arch, args.table_cache)
     model = model_module(arch)
-    used = cards[: getattr(model, "MAX_SERVE_CARDS", len(cards))]
+    used = cards[: model.planning_cards(len(cards))]
     card_size = card_memory([c.memory for c in used], args.card_memory)
     if card_size is None and not native:
         from engine.api.mock import CARD_MEMORY  # noqa: PLC0415
@@ -709,6 +717,11 @@ def main(argv: list[str] | None = None) -> int:
 
     def check_hugetlb_fallback(facts: EngineFacts) -> str | None:
         fell_back = 0
+        if config.fixed_placement and plan.tiers is not None:
+            short = plan.arena_reserved_bytes - plan.arena_payload(facts.arena_huge_bytes)
+            if short > 0:
+                log.warning("--hugepages: %.2f GiB of arena payload fell back to ordinary memory", short / GIB)
+                fell_back += short
         if config.kv_hugetlb > 0 and facts.kv_huge_bytes == 0:
             log.warning(
                 "--hugepages: streamed KV fell back from reserved huge pages to ordinary pinned host memory (%.2f GiB)",
@@ -721,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
                 plan.checkpoint_reserved_bytes / GIB,
             )
             fell_back += plan.checkpoint_reserved_bytes
-        limit = host_limit(plan.options)
+        limit = plan.ordinary_host_limit
         if fell_back > 0 and limit is not None and plan.host_bytes + fell_back > limit:
             return (
                 f"huge-page fallback pushed ordinary host memory to {(plan.host_bytes + fell_back) / GIB:.1f} GiB, "
@@ -769,6 +782,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.kv_disk,
                     disk_identity(args.model if native else None, facts),
                     round(args.kv_disk_gib * GIB),
+                    facts=facts,
                 )
             )
             if args.kv_disk is not None
@@ -794,12 +808,13 @@ def write_all(scheduler: Scheduler) -> None:
 
 
 def disk_identity(model: Path | None, facts: EngineFacts) -> str:
-    """The disk tier's subfolder for any shard of a model, engine version, card layout and context length.
-    With no model file, only those engine facts name it. Raise OSError if a model shard cannot be read."""
+    """The disk tier's subfolder for a model, engine version, card layout and context length.
+    With no model file, only those engine facts name it. Raise ValueError for an invalid index or shard name,
+    OSError if a model file cannot be read."""
     layout = f"{facts.version}-{facts.cards}-{facts.max_context}-{facts.checkpoint_layout:x}"
     if model is None:
         return layout
-    first, *rest = shard_paths(model)
+    first, *rest = model_files(model)
     stamps: list[str] = []
     for p in (first, *rest):
         st = p.stat()

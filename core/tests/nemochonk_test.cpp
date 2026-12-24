@@ -6,11 +6,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "load/direct.h"
+#include "load/safetensors.h"
 #include "models/nemochonk/residency.h"
 #include "models/nemochonk/weights.h"
 #include "quant.h"
@@ -49,6 +51,72 @@ void splits(const engine::nemochonk::Weights &weights) {
     check({base + "w2.weight", 1, 786432, 786432}, false);
     check({base + "w2.weight_scale", 1, 49152, 49152}, false);
   }
+}
+
+bool rejected(const engine::SafetensorsSource &source, bool draft, const std::string &key) {
+  try {
+    engine::nemochonk::load_weights(source, draft);
+  } catch (const std::runtime_error &e) {
+    if (std::string(e.what()).find(key) != std::string::npos) {
+      std::printf("Nano rejected %s\n", e.what());
+      return true;
+    }
+    std::fprintf(stderr, "expected error naming %s, got: %s\n", key.c_str(), e.what());
+    return false;
+  }
+  std::fprintf(stderr, "accepted invalid %s\n", key.c_str());
+  return false;
+}
+
+bool check_params(const std::filesystem::path &dir) {
+  const engine::SafetensorsSource original(dir);
+  bool ok = true;
+  for (bool draft : {false, true}) {
+    for (const std::string key : {"dsa.topk", "dsa.norm_eps", "nope"}) {
+      auto source = original;
+      auto &params = draft ? source.params.object.at("mtp") : source.params;
+      if (key == "nope")
+        params.object.at(key).string = "rope";
+      else
+        params.object.at("dsa").object.at(key.substr(4)).number *= 2;
+      const auto path = (draft ? "mtp." : "") + key;
+      ok &= rejected(source, draft, path);
+      // Target recognition must ignore changes confined to the optional draft.
+      if (engine::nemochonk::matches(source) != draft) {
+        std::fprintf(stderr, "wrong target recognition for changed %s\n", path.c_str());
+        ok = false;
+      }
+    }
+  }
+  return ok;
+}
+
+bool check_indexer_scale(const std::filesystem::path &dir, const std::vector<std::string> &paths) {
+  namespace fs = std::filesystem;
+  const std::string name = "layers.5.attention.indexer.wq_b.qscale_weight";
+  // Transpose just the shape in a sparse copy of the pinned shard. Its byte ranges still agree with the index.
+  std::ifstream shard(paths.front(), std::ios::binary);
+  uint64_t length;
+  EXPECT(shard.read(reinterpret_cast<char *>(&length), sizeof(length)), "cannot read header size");
+  std::string header(length, '\0');
+  EXPECT(shard.read(header.data(), length), "cannot read header");
+  const auto pos = header.find(name);
+  const auto shape = header.find("[512,96]", pos);
+  EXPECT(shape != std::string::npos && shape < header.find('}', pos), "expected [512,96] for %s", name.c_str());
+  header.replace(shape, 8, "[96,512]");
+
+  char tmp[] = "/tmp/nano-scale-XXXXXX";
+  EXPECT(::mkdtemp(tmp), "mkdtemp");
+  const fs::path copy(tmp), file = copy / fs::path(paths.front()).filename();
+  const auto index = "consolidated.safetensors.index.json";
+  fs::create_symlink(fs::absolute(dir / index), copy / index);
+  fs::create_symlink(fs::absolute(dir / "params.json"), copy / "params.json");
+  for (size_t i = 1; i < paths.size(); ++i) fs::create_symlink(paths[i], copy / fs::path(paths[i]).filename());
+  std::ofstream(file, std::ios::binary).write(reinterpret_cast<const char *>(&length), sizeof(length)) << header;
+  fs::resize_file(file, fs::file_size(paths.front()));
+  const bool ok = rejected(engine::SafetensorsSource(copy), false, name);
+  fs::remove_all(copy);
+  return ok;
 }
 
 void check_expert(const engine::nemochonk::Weights &weights, const std::filesystem::path &dir) {
@@ -90,6 +158,8 @@ int main() {
   for (const auto &[name, w] : weights.tensors) {
     EXPECT(w.type == QT_MXFP4 || w.type == QT_BF16 || w.type == QT_F32, "%s: unexpected type", name.c_str());
     EXPECT(w.scale.has_value() == (w.type == QT_MXFP4), "%s: wrong scale pairing", name.c_str());
+    if (name.ends_with(".attention.indexer.wq_b.weight"))
+      EXPECT(!w.qscale, "%s: indexer must retain original BF16 values", name.c_str());
     ++counts[w.type];
     bytes[w.type] += w.data.bytes + (w.scale ? w.scale->bytes : 0);
   }
@@ -114,4 +184,8 @@ int main() {
   EXPECT(physical + 1 == 2081 && payload + 512 * 96 * 4 == 1878470656, "wrong draft inventory");
   EXPECT(draft.tensors.size() == weights.tensors.size() + 1049, "unexpected draft weight count");
   std::puts("Nano: text inventory, and packed expert pread passed");
+  bool ok = check_params(dir);
+  ok &= check_indexer_scale(dir, weights.paths);
+  EXPECT(ok, "invalid Nano checkpoint checks failed");
+  std::puts("Nano: target and draft attention parameters and target indexer scale checked");
 }

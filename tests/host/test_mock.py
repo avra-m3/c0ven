@@ -4,7 +4,18 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from engine.api.interface import EventKind, PageChange, PageOp, PromptSpan, SlotSettings, StepPlan
+import pytest
+
+from engine.api.interface import (
+    EngineError,
+    ErrorCode,
+    EventKind,
+    PageChange,
+    PageOp,
+    PromptSpan,
+    SlotSettings,
+    StepPlan,
+)
 from engine.api.mock import MockEngine
 from engine.api.reference import ReferenceEngine, load_reference
 from tests.helpers import open_config
@@ -17,6 +28,15 @@ def run(engine: MockEngine) -> list[EventKind]:
     for _ in range(20):
         kinds += [e.kind for e in engine.poll()]
     return kinds
+
+
+@pytest.mark.parametrize("backend", [MockEngine, ReferenceEngine])
+def test_private_tail_request_is_rejected_before_open(backend: type[MockEngine]):
+    engine = backend()
+    with pytest.raises(EngineError, match="private prefix tail") as exc:
+        engine.open(replace(open_config(), private_prefix_tail=True))
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+    assert not engine.open(open_config()).private_prefix_tail
 
 
 def test_a_prompt_row_without_a_page_is_an_error():

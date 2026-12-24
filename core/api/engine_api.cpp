@@ -1540,6 +1540,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->info.kv_pages = e->model->kv_pages();
     e->info.pages_per_slot = e->model->pages_per_slot();
     e->info.page_classes = e->model->page_classes();
+    e->info.private_prefix_tail = e->model->private_prefix_tail();
     e->info.checkpoint_layout = e->model->checkpoint_layout();
     e->fixed_work = (config->flags & ENGINE_CONFIG_FIXED_WORK) != 0;
     if (e->drafter) {
@@ -1696,7 +1697,7 @@ engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan) {
     else if (c.page != ENGINE_NO_PAGE && (c.page >= kvp || c.page % C != c.logical % C))
       bad = "page out of the pool, or on the wrong card for its logical page";
     else if (c.page != ENGINE_NO_PAGE && c.cells &&
-             (c.cells > KV_PAGE_CELLS || (c.cells == KV_PAGE_CELLS && !e->model->private_prefix_tail()) ||
+             (c.cells > KV_PAGE_CELLS || (c.cells == KV_PAGE_CELLS && !e->info.private_prefix_tail) ||
               c.source >= kvp || c.source % C != c.page % C))
       bad = "copy from a page out of the pool or on the wrong card, or of too many cells";
     if (!bad.empty()) {
@@ -2235,6 +2236,7 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_info, loader_bytes_per_s), ROW(engine_info, ngram_read_us), ROW(engine_info, copy_bytes_per_s),
       ROW(engine_info, expert_budget), ROW(engine_info, fetch_rows), ROW(engine_info, decode_weight),
       ROW(engine_info, ngram_cache_rows), ROW(engine_info, ngram_huge_bytes), ROW(engine_info, page_classes),
+      ROW(engine_info, private_prefix_tail),
       ROW(engine_info, checkpoint_layout), ROW(engine_info, arena_huge_bytes), ROW(engine_info, kv_huge_bytes),
       ROW(engine_info, checkpoint_huge_bytes), ROW(engine_info, huge_pages_mapped_bytes),
       SIZE(engine_info),

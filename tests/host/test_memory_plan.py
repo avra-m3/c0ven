@@ -285,10 +285,11 @@ def test_a_plan_with_no_card_size_is_refused():
         plan(MODEL, PlanOptions(slots=1))
 
 
-def test_a_card_too_small_is_refused_with_what_fits():
+@pytest.mark.parametrize(("gib", "advice"), [(6, "No slot count or context fits"), (8, "Options that fit")])
+def test_a_card_too_small_is_refused_with_what_fits(gib: int, advice: str):
     with pytest.raises(PlanError, match="short before any expert") as exc:
-        plan(MODEL, plan_options(slots=4, context=262_144, usable_vram=6 * 2**30))
-    assert "Options that fit" in str(exc.value)
+        plan(MODEL, plan_options(slots=4, context=262_144, usable_vram=gib * 2**30))
+    assert advice in str(exc.value)
 
 
 def test_without_the_draft_layer_the_cards_cache_more():
