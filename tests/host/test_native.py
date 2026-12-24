@@ -74,6 +74,7 @@ class FakeCore:
     images: dict[int, list[Image]] = field(default_factory=lambda: {})
     """Each slot's images, as admit_images gave them."""
     cards: int = 2
+    private_prefix_tail: bool = False
     npp: int = 0
     kv_pages: int = 0
     table: dict[int, list[int]] = field(default_factory=lambda: {})
@@ -98,6 +99,7 @@ class FakeCore:
         info = abi.CInfo()
         info.api_version = abi.ABI_VERSION
         info.cards = self.cards
+        info.private_prefix_tail = self.private_prefix_tail
         info.slots = config.slots
         info.max_ctx = config.max_ctx
         info.prompt_chunk = self.prompt_chunk
@@ -646,6 +648,24 @@ def test_open_refuses_more_slots_than_a_step_decodes():
     engine = NativeEngine(core=FakeCore())
     with pytest.raises(Exception, match="slots"):
         engine.open(replace(open_config(slots=abi.MAX_STEP_SLOTS + 1), shard_paths=("m.gguf",)))
+
+
+def test_private_tail_requirement_comes_from_the_model_on_open_and_wake():
+    engine = NativeEngine(core=FakeCore(private_prefix_tail=True))
+    facts = engine.open(replace(open_config(), shard_paths=("m.gguf",)))
+    assert facts.private_prefix_tail
+    assert Scheduler(engine, facts).state.private_prefix_tail
+    engine.sleep()
+    assert engine.wake().private_prefix_tail
+
+
+def test_private_tail_request_is_rejected_at_open_if_unsupported():
+    engine = NativeEngine(core=FakeCore())
+    config = replace(open_config(), shard_paths=("m.gguf",), private_prefix_tail=True)
+    with pytest.raises(EngineError, match="private prefix") as exc:
+        engine.open(config)
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+    assert not engine.open(replace(config, private_prefix_tail=False)).private_prefix_tail
 
 
 def test_the_facts_fit_the_protocols_info_line():

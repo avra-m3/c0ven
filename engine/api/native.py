@@ -417,7 +417,6 @@ class NativeEngine:
         if config.max_cards > abi.MAX_CARDS:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, abi.too_many_cards_error(config.max_cards))
         self._model_path = config.shard_paths[0].encode()
-        self._private_prefix_tail = config.private_prefix_tail
         c = abi.CConfig()
         c.model_path = self._model_path
         c.slots = config.slots
@@ -456,6 +455,9 @@ class NativeEngine:
         if info.api_version != abi.ABI_VERSION:
             self._core.close()
             raise EngineError(ErrorCode.ABI_MISMATCH, f"core has ABI {info.api_version}, Python {abi.ABI_VERSION}")
+        if config.private_prefix_tail and not info.private_prefix_tail:
+            self._core.close()
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "the loaded model does not support a private prefix tail")
         if info.prompt_chunk == 0:
             self._core.close()
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "the core's prompt path is off")
@@ -506,7 +508,7 @@ class NativeEngine:
             checkpoint_huge_bytes=int(info.checkpoint_huge_bytes),
             huge_pages_mapped_bytes=int(info.huge_pages_mapped_bytes),
             experts_floor=int(self._core.read_stats().experts_floor),
-            private_prefix_tail=self._private_prefix_tail,
+            private_prefix_tail=bool(info.private_prefix_tail),
         )
 
     def sleep(self) -> None:
