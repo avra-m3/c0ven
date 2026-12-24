@@ -31,6 +31,7 @@
 #include "models/nemochonk/pair.h"
 #include "models/nemochonk/parity.h"
 #include "models/nemochonk/placement.h"
+#include "models/nemochonk/receive.h"
 #include "moe_tile.h"
 
 namespace engine::nemochonk {
@@ -258,12 +259,12 @@ class Nano final : public Model, public NativeDraft {
   LoadInfo load;
   StepStats stats;
   std::bitset<72> missed;
-  struct Lane : HeadBuffers<E> {
+  struct Lane : HeadBuffers<E>, Receives {
     uint16_t *residual, *shortcut, *block, *sum;
     uint16_t *target, *deferred, *draft_hidden[2];
     uint8_t *draft_head = nullptr;
     uint32_t *ids, *counts, *ffn_counts, *one, *indices, *got;
-    float *logits, *values, *partial, *remote;
+    float *logits, *values, *partial;
     FFN::Scratch scratch;
   };
   std::array<Lane, 2> lanes{};
@@ -406,9 +407,9 @@ class Nano final : public Model, public NativeDraft {
       const uint32_t c = h.card;
       q.launch(lib.get(c, "common_r8", "hc_embed_bf16"),
                {h.trunk().at("tok_embeddings.weight"), d.ids, E / 2, 1u, d.collapsed}, E / 128, n, 1, 64);
-      active_pair->exchange(c, 0, lanes[1 - c].block, d.collapsed, size_t(n) * E);
+      active_pair->exchange(c, 0, lanes[1 - c].embedding, d.collapsed, size_t(n) * E);
       q.launch(lib.get(c, "common_r8", "hc_embed_pair"),
-               {c ? d.block : d.collapsed, c ? d.collapsed : d.block, E, streams, d.residual},
+               {c ? d.embedding : d.collapsed, c ? d.collapsed : d.embedding, E, streams, d.residual},
                E * streams / 64, n, 1, 64);
     });
   }
@@ -1175,6 +1176,7 @@ class Nano final : public Model, public NativeDraft {
     host_counts = static_cast<uint32_t *>(rt.alloc_host((rows / 8 + tiles) * sizeof(uint32_t)));
     host_ffn_counts = host_counts + rows / 8;
     load.cards = rt.ncards();
+    const bool peer = load.cards == 2 && use_peer(rt, lib);
     if (load.cards == 2) {
       pair.emplace(rt, lib, Moe::rounds);
       active_pair = &*pair;
@@ -1223,7 +1225,7 @@ class Nano final : public Model, public NativeDraft {
       d.scratch = {fp(ffn_tile * FFN::dense), fp(8 * E), bf(ffn_tile * FFN::dense), ffn_tile, d.ffn_counts};
       if (pair) {
         d.partial = fp(rows * E);
-        d.remote = fp(rows * E);
+        d.allocate_receives(rt, h.card, peer, d.block, rows * E);
       }
       load.device_bytes[h.card] = rt.device_bytes(h.card);
     });
