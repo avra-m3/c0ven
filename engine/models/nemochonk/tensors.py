@@ -95,6 +95,9 @@ def _checkpoint(model: Path) -> tuple[Index, dict[str, Any]]:
     root = model if model.is_dir() else model.parent
     params = read_json(root / "params.json")
     _check(params, _NANO)
+    context = params.get("max_position_embeddings")
+    if type(context) is not int or context <= 0:
+        raise ValueError("max_position_embeddings must be a positive integer")
     return read_index(model), params
 
 

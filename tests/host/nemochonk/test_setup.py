@@ -347,6 +347,19 @@ def test_host_floor_and_cap(nano: Path):
     assert 8 * GIB - memory.expert_bytes < limited.host_bytes <= 8 * GIB
 
 
+def test_context_limit(nano: Path, shards: tuple[Path, ...], tmp_path: Path):
+    for path in (nano / _INDEX, *shards):
+        (tmp_path / path.name).symlink_to(path)
+    params = json.loads((nano / "params.json").read_bytes())
+    for invalid in ("1048576", True, 1.0, 0, -1, None):
+        params["max_position_embeddings"] = invalid
+        (tmp_path / "params.json").write_text(json.dumps(params))
+        with pytest.raises(PlanError, match="max_position_embeddings"):
+            open_config(tmp_path, PlanOptions(usable_vram=24 * GIB))
+        with pytest.raises(SystemExit, match="unsupported safetensors"):
+            architecture(tmp_path)
+
+
 def test_physical_splits(nano: Path):
     table = read_table(nano)
     for t in table.tensors:
