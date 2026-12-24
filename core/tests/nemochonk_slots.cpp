@@ -20,8 +20,10 @@
 #include "api/drafter.h"
 #include "load/safetensors.h"
 #include "models/nemochonk/gdp.h"
+#include "models/nemochonk/mixers.h"
 #include "models/nemochonk/model.h"
 #include "models/nemochonk/mqa.h"
+#include "quant.h"
 #include "step.h"
 
 namespace {
@@ -33,6 +35,11 @@ namespace fs = std::filesystem;
 void require(bool ok, const std::string &what) {
   if (!ok) throw std::runtime_error(what);
 }
+
+struct WriterCheck {
+  size_t solo, packed;
+  bool cells, gdp, logits = false;
+};
 
 struct Trace {
   fs::path dir;
@@ -60,7 +67,7 @@ struct Trace {
     return first;
   }
 
-  void verify(uint32_t vocab, uint32_t k) const {
+  void verify(uint32_t vocab, uint32_t k, WriterCheck *writer = nullptr) const {
     std::ifstream file(dir / "logits.bin", std::ios::binary);
     std::vector<std::vector<float>> logits(rows.size(), std::vector<float>(vocab));
     std::vector<int32_t> ids(vocab);
@@ -78,9 +85,12 @@ struct Trace {
         require(rows[r][i].token == ids[i] && rows[r][i].logit == v[ids[i]], "candidate mismatch" + label);
     }
     require(file.peek() == EOF, "extra logit rows");
+    auto equal = [&](size_t a, size_t b) {
+      return !std::memcmp(logits.at(a).data(), logits.at(b).data(), vocab * sizeof(float));
+    };
     for (const auto &[a, b] : comparisons)
-      require(!std::memcmp(logits[a].data(), logits[b].data(), vocab * sizeof(float)),
-              "logits differ at rows " + std::to_string(a) + " and " + std::to_string(b));
+      require(equal(a, b), "logits differ at rows " + std::to_string(a) + " and " + std::to_string(b));
+    if (writer) writer->logits = equal(writer->solo, writer->packed);
   }
 };
 
@@ -234,9 +244,102 @@ void exercise(Model &m, Trace &trace) {
   require(cp.save(1, db.pos + 1) == final_b, "peer changed during reset");
 }
 
+WriterCheck packed_writer(Model &m, Trace &trace) {
+  constexpr uint32_t prefix = 16;
+  std::vector<int32_t> tokens(prefix + 1);
+  std::iota(tokens.begin(), tokens.end(), 100);
+  for (uint32_t s : {0u, 1u}) {
+    m.reset_slot(s);
+    std::array<uint32_t, 6> pages;
+    std::iota(pages.begin(), pages.end(), s * m.pages_per_slot());
+    m.set_pages(s, 0, pages.data(), pages.size());
+  }
+  Checkpoints cp{m};
+  Model::PromptRun run{1, 0, tokens.data(), prefix, -1, -1, -1};
+  trace.record(m.prompt_runs(&run, 1));
+  const auto before = cp.save(1, prefix);
+  const auto row = row_at(1, prefix, tokens.back(), tokens);
+  const auto solo = trace.record(m.step(&row, 1));
+  const auto after = cp.save(1, prefix + 1);
+  const auto cells = nemochonk::target_cells(m, 1);
+  if (m.info().cards == 1) {
+    require(m.pages_per_slot() * KV_PAGE_CELLS == 2048 && cells.size() == (prefix + 1) * 8 * 2 * 256 * 2,
+            "inactive index included in dense KV");
+    cp.restore(1, prefix, before);
+    trace.comparisons.emplace_back(solo, trace.record(m.step(&row, 1)));
+    require(nemochonk::target_cells(m, 1) == cells, "dense replay KV changed");
+    require(cp.save(1, prefix + 1) == after, "dense replay GDP changed");
+  }
+  cp.restore(1, prefix, before);
+  const Model::PromptRun packed[]{{0, 0, tokens.data() + 1, prefix, -1, -1, -1},
+                                  {1, prefix, &row.token, 1, row.p1, row.p2, row.p3}};
+  const auto batch = trace.record(m.prompt_runs(packed, 2), 2);
+  return {solo, batch + 1, nemochonk::target_cells(m, 1) == cells, cp.save(1, prefix + 1) == after};
+}
+
+// Isolate the attention sum from the rest of the model. Keep the schedule and
+// one MQA block in a separate residency; its test projections never reach serving.
+void cancellation(const SafetensorsSource &source) {
+  using namespace nemochonk;
+  auto w = load_weights(source);
+  const auto &pattern = source.params.at("hybrid_layer_pattern").string;
+  const uint32_t layer = pattern.find('*');
+  const auto prefix = layer_prefix(layer) + "attention.";
+  std::vector<LayerPlan> plan;
+  for (uint32_t i = 1; i < pattern.size(); ++i)
+    if (pattern[i] == 'E') plan.push_back({i - 1, 0, 0, 512});
+  std::erase_if(w.tensors, [&](const auto &item) {
+    const auto &name = item.first;
+    return item.second.type != QT_MXFP4 && !name.ends_with(".attention.w_decay.weight") &&
+           !name.ends_with(".attention.indexer.wk.weight") && !name.starts_with(prefix);
+  });
+  ze::Runtime rt(1, [](uint32_t) { return 1u; });
+  ze::Library lib(rt);
+  Residency weights(rt, w, plan);
+  ze::List list(rt, 0, ze::List::immediate);
+  const uint16_t zero = 0, one = 0x3f80;
+  // Zero queries and keys give 17 equal scores. Pass two V components through Wo:
+  // one cancels in decode stripe order, the other verifies a live, nonzero output.
+  for (auto name : {"wq.weight", "wk.weight", "wv.weight", "wo.weight"}) {
+    const auto key = prefix + name;
+    auto *matrix = reinterpret_cast<uint16_t *>(weights.trunk.at(key));
+    const auto &t = w.tensors.at(key);
+    list.fill(matrix, &zero, sizeof(zero), t.data.bytes);
+    if (name[1] == 'v' || name[1] == 'o') {
+      list.copy(matrix, &one, sizeof(one));
+      list.copy(matrix + t.shape[1] + 1, &one, sizeof(one));
+    }
+  }
+  constexpr size_t width = MQA::E;
+  std::vector<uint16_t> input(24 * width);
+  input[0] = one;
+  input[width] = 0xbf80;       // -1
+  input[16 * width] = 0x3280;  // 2^-26
+  for (size_t i = 0; i < 17; ++i) input[i * width + 1] = one;
+  auto buffer = [&] { return static_cast<uint16_t *>(rt.alloc_device(0, input.size() * sizeof(uint16_t))); };
+  auto *x = buffer(), *y = buffer();
+  list.copy(x, input.data(), input.size() * sizeof(uint16_t));
+  list.synchronize();
+  Mixers mixers(rt, lib, weights, 32, 16, 2);
+  mixers.run(layer, 0, 16, true, x, y, nullptr, 1);
+  auto writer = [&](bool prompt) {
+    mixers.run(layer, 16, 1, prompt, x + 16 * width, y, nullptr, 1);
+    std::vector<uint16_t> result(width);
+    list.copy(result.data(), y, width * sizeof(uint16_t));
+    list.synchronize();
+    return result;
+  };
+  const auto solo = writer(false);
+  require(!solo[0] && solo[1] == one, "wrong 17-cell decode sum");
+  mixers.run(layer, 0, 16, true, x + width, y, nullptr, 0);
+  require(writer(true) == solo, "packed 17-cell attention differs from decode");
+  std::puts("Nano attention: 17 equal scores, packed writer and decode exact");
+}
+
 struct ReplayRun {
   std::vector<float> logits;
   Batch candidates;
+  std::vector<uint32_t> misses;
   std::array<State, 2> checkpoints, cells;
 };
 
@@ -245,11 +348,13 @@ struct ReplayRun {
 ReplayRun replay_case(Model &m, Trace *trace) {
   ReplayRun out;
   const auto npp = m.pages_per_slot();
+  if (!trace) require(npp == 514 && m.kv_pages() == 2 * npp, "wrong two-card page stride at context 2052");
   std::vector<uint32_t> pages(npp);
   for (uint32_t s = 0; s < 2; ++s) {
     m.reset_slot(s);
     std::iota(pages.begin(), pages.end(), s * npp);
-    m.set_pages(s, 0, pages.data(), npp);
+    m.set_pages(s, 0, pages.data(), npp - 1);
+    m.set_pages(s, npp - 1, &pages.back(), 1);
   }
   constexpr uint32_t prefix = nemochonk::MQA::budget - 3;
   std::vector<int32_t> tokens(prefix + 4);
@@ -265,12 +370,15 @@ ReplayRun replay_case(Model &m, Trace *trace) {
     }
     throw std::runtime_error("accepted unmapped Nano decode");
   };
+  uint32_t fresh_misses = 0, cached_misses = 0;
   auto step = [&](std::initializer_list<uint32_t> order, bool hit) {
     std::vector<StepIn> rows;
     for (auto s : order) rows.push_back(row_at(s, pos[s], tokens[pos[s]], tokens));
     auto batch = m.step(rows.data(), rows.size());
     auto read = nemochonk::decode_readback(m);
     require(read.replayed == (!trace && hit), "unexpected Nano replay path");
+    out.misses.push_back(m.last_stats().misses);
+    (read.replayed ? cached_misses : fresh_misses) += out.misses.back();
     require(batch.size() == rows.size() && read.logits.size() == rows.size() * m.info().vocab, "decode width");
     if (trace) trace->record(batch, rows.size());
     out.candidates.insert(out.candidates.end(), batch.begin(), batch.end());
@@ -308,6 +416,10 @@ ReplayRun replay_case(Model &m, Trace *trace) {
   step({0, 1}, true);   // Last dense position.
   step({1, 0}, false);  // One sparse row forces a fresh recording.
   step({1}, true);
+  if (!trace) {
+    require(fresh_misses && cached_misses, "need real expert misses on both fresh and cached decode");
+    std::printf("Nano decode misses: fresh=%u cached=%u\n", fresh_misses, cached_misses);
+  }
   Checkpoints cp{m};
   for (uint32_t s = 0; s < 2; ++s) {
     out.checkpoints[s] = cp.save(s, pos[s]);
@@ -317,6 +429,7 @@ ReplayRun replay_case(Model &m, Trace *trace) {
 }
 
 void compare_replay(const ReplayRun &ref, const ReplayRun &live) {
+  require(ref.misses == live.misses, "Nano replay misses differ");
   require(ref.logits.size() == live.logits.size(), "Nano replay logit count");
   const auto diff = std::mismatch(ref.logits.begin(), ref.logits.end(), live.logits.begin(),
                                   [](float a, float b) { return !std::memcmp(&a, &b, sizeof(float)); });
@@ -331,6 +444,71 @@ void compare_replay(const ReplayRun &ref, const ReplayRun &live) {
   }
   require(ref.checkpoints == live.checkpoints && ref.cells == live.cells, "Nano replay slot state differs");
   std::puts("Nano replay: full logits, candidates and slot state OK");
+}
+
+LoadInfo check_model(Model &model, const Options &opt) {
+  const auto info = model.info();
+  require(info.cards == opt.max_cards && info.vocab == 262144 && model.prompt_chunk() == opt.prompt_chunk,
+          "unexpected Nano configuration");
+  for (uint32_t i = 0; i < info.cards; ++i) require(info.device_bytes[i] != 0, "empty card");
+  return info;
+}
+
+void slots(const SafetensorsSource &source, Options opt) {
+  const bool dual = opt.max_cards == 2;
+  // Collect writer differences across placements so expert arithmetic cannot mask
+  // a failure in the independent attention or event-based replay checks.
+  std::vector<WriterCheck> writers;
+  for (bool fallback : {false, true}) {
+    if (fallback && !dual) break;
+    if (dual) {
+      require(!(fallback ? setenv("ENGINE_NO_P2P", "1", 1) : unsetenv("ENGINE_NO_P2P")), "set peer mode");
+      require(!unsetenv("ENGINE_NO_HOST_POLL"), "enable default host polling");
+      std::puts(fallback ? "Nano slots: forced host copies" : "Nano slots: automatic peer detection");
+    }
+    Trace trace;
+    trace.start();
+    auto model = nemochonk::open(source, opt);
+    const auto info = check_model(*model, opt);
+    prompt_windows(*model, trace);
+    exercise(*model, trace);
+    if (dual) {
+      writers.push_back(packed_writer(*model, trace));
+      const auto ref = replay_case(*model, &trace);
+      model.reset();
+      require(!unsetenv("NANO_TRACE_DIR") && !unsetenv("NANO_AUDIT_STATE"), "disable tracing");
+      if (fallback) {
+        require(!setenv("ENGINE_NO_HOST_POLL", "1", 1), "force split decode");
+        std::puts("Nano slots: event-based expert misses and cached replay");
+      }
+      auto live = opt;
+      live.max_ctx = 2052;
+      model = nemochonk::open(source, live);
+      check_model(*model, live);
+      compare_replay(ref, replay_case(*model, nullptr));
+    }
+    model.reset();
+    trace.verify(info.vocab, opt.candidates, dual ? &writers.back() : nullptr);
+  }
+  if (!dual) {
+    Trace trace;
+    trace.start();
+    opt.max_ctx = 2048;
+    auto model = nemochonk::open(source, opt);
+    const auto info = check_model(*model, opt);
+    writers.push_back(packed_writer(*model, trace));
+    model.reset();
+    trace.verify(info.vocab, opt.candidates, &writers.back());
+    cancellation(source);
+  }
+  for (size_t i = 0; i < writers.size(); ++i) {
+    const auto &w = writers[i];
+    std::printf("Nano packed writer: cards=%u forced_host=%zu KV_equal=%d GDP_equal=%d logits_equal=%d\n",
+                opt.max_cards, i, w.cells, w.gdp, w.logits);
+  }
+  for (const auto &w : writers)
+    require(w.cells && w.gdp && w.logits, "packed writer differs from standalone decode");
+  std::printf("Nano slots: %u cards, checkpoint, page reuse, isolation, packed writer and logits OK\n", opt.max_cards);
 }
 
 // Read each draft head before the next depth reuses it. The traced run records fresh
@@ -895,16 +1073,17 @@ int main(int argc, char **argv) try {
     opt.prompt_chunk = history ? 2056 : 2048;
   }
   opt.routing_profile = argv[2];
+  if (argc <= 4) {
+    slots(engine::SafetensorsSource(argv[1]), opt);
+    return 0;
+  }
   Trace trace;
   trace.start(history);
   const engine::SafetensorsSource source(argv[1]);
   auto model = argc == 6 ? engine::nemochonk::open_verifier(source, opt) : engine::nemochonk::open(source, opt);
-  const auto info = model->info();
-  require(info.cards == opt.max_cards && info.vocab == 262144 && model->prompt_chunk() == opt.prompt_chunk,
-          "unexpected Nano configuration");
-  for (uint32_t i = 0; i < info.cards; ++i) require(info.device_bytes[i] != 0, "empty card");
-  if (serving || argc <= 4) prompt_windows(*model, trace);
+  const auto info = check_model(*model, opt);
   if (serving) {
+    prompt_windows(*model, trace);
     const auto ref = serving_drafts(*model, &trace);
     model.reset();
     require(!unsetenv("NANO_TRACE_DIR") && !unsetenv("NANO_AUDIT_STATE"), "disable tracing");
@@ -917,17 +1096,8 @@ int main(int argc, char **argv) try {
       histories(*model, trace, argv[4]);
     else
       windows(*model, trace, argv[4], opt.slots);
-  } else if (argc == 5)
+  } else
     batches(*model, trace, argv[4]);
-  else
-    exercise(*model, trace);
-  if (argc <= 4 && info.cards == 2) {
-    const auto ref = replay_case(*model, &trace);
-    model.reset();
-    require(!unsetenv("NANO_TRACE_DIR") && !unsetenv("NANO_AUDIT_STATE"), "disable tracing");
-    model = engine::nemochonk::open(source, opt);
-    compare_replay(ref, replay_case(*model, nullptr));
-  }
   model.reset();
   trace.verify(info.vocab, opt.candidates);
   if (serving)
@@ -935,10 +1105,8 @@ int main(int argc, char **argv) try {
   else if (argc == 6)
     std::printf("Nano windows: %zu full logits comparisons, %zu candidate lists OK\n", trace.comparisons.size(),
                 trace.rows.size());
-  else if (argc == 5)
-    std::printf("Nano batches: %u cards, permuted slots, mixed prefixes, misses and full logits OK\n", info.cards);
   else
-    std::printf("Nano slots: %u cards, checkpoint, page reuse, isolation and logits OK\n", info.cards);
+    std::printf("Nano batches: %u cards, permuted slots, mixed prefixes, misses and full logits OK\n", info.cards);
   return 0;
 } catch (const std::exception &e) {
   std::fprintf(stderr, "nemochonk_slots: %s\n", e.what());
