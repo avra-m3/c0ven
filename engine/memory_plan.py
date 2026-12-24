@@ -141,6 +141,8 @@ class ModelMemory:
     """Expert bytes usable in one arena piece, excluding any tail a whole expert cannot fit."""
     device_pool_of: Callable[[PlanOptions], DevicePool] | None = None
     """Size shared device KV and scratch for each candidate instead of reserving KV per sequence."""
+    without_draft: ModelMemory | None = None
+    """Sizes for --no-draft when removing the drafter also changes the target's allocations."""
 
     def __post_init__(self) -> None:
         if not 0 < self.arena_piece_payload <= ARENA_PIECE:
@@ -700,7 +702,7 @@ def _what_fits(m: ModelMemory, o: PlanOptions, limit: int | None) -> str:
             break
     if o.checkpoints and _fits(m, replace(o, checkpoints=0), limit):
         fits.append("--checkpoints 0")
-    if o.draft and _fits(m, replace(o, draft=False), limit):
+    if o.draft and _fits(m.without_draft or m, replace(o, draft=False), limit):
         fits.append("--no-draft")
     if not fits:
         return "No slot count or context fits: free host memory, or use a smaller model file."

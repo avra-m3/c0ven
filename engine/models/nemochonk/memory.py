@@ -32,13 +32,18 @@ def memory_plan(memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int 
         raise PlanError("use a text-only Nano table without drafting")
     options = replace(options, draft=draft, context=options.context or memory.trained_context)
 
-    def pool_of(candidate: PlanOptions) -> DevicePool:
-        # The working cache key includes the context, slot count, KV size and drafter.
-        if candidate != replace(options, checkpoints=candidate.checkpoints):
-            candidate = replace(candidate, working_per_card=None)
-        return _device_pool(memory, candidate, prompt_chunk)
+    def with_pool(sizes: ModelMemory) -> ModelMemory:
+        def pool_of(candidate: PlanOptions) -> DevicePool:
+            # The working cache key includes the context, slot count, KV size and drafter.
+            if candidate != replace(options, checkpoints=candidate.checkpoints):
+                candidate = replace(candidate, working_per_card=None)
+            return _device_pool(sizes, candidate, prompt_chunk)
 
-    return plan(replace(memory, device_pool_of=pool_of), options)
+        return replace(sizes, device_pool_of=pool_of)
+
+    if memory.without_draft is not None:
+        memory = replace(memory, without_draft=with_pool(memory.without_draft))
+    return plan(with_pool(memory), options)
 
 
 def _device_pool(memory: ModelMemory, options: PlanOptions, prompt_chunk: int) -> DevicePool:
@@ -124,37 +129,34 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
     if draft and cards != 2:
         raise ValueError("Nano MTP needs two cards")
     # Preserve text-only capacity, including its conservative full GDP and index reserves.
-    weights = draft_bytes = 0
+    weights = padded_weights = draft_bytes = 0
     for t in table.tensors:
         size = bytes_per_card(t, cards)
-        if draft:
-            size = -(-size // 256) * 256  # Residency::padded
+        padded = -(-size // 256) * 256  # Residency::padded
         if t.name.startswith("mtp_"):
-            draft_bytes += size
+            draft_bytes += padded
         else:
             weights += size
-    if draft:
-        # Draft-only packed MXFP4 copy of output.weight (16B codes + 1B scale per 32-value block).
-        draft_bytes += -(-((p["vocab_size"] // cards) * (p["dim"] // 32) * 17) // 256) * 256
-    return ModelMemory(
+            padded_weights += padded
+    text = ModelMemory(
         cards=cards,
         max_slots=MAX_STEP_SLOTS,
         trained_context=context,
         context_multiple=PAGE_CELLS,
         weights_per_card=weights,
-        draft_per_card=draft_bytes,
+        draft_per_card=0,
         working_per_card=CORE_RESERVE + _WORKING + (_STEP_DEVICE if cards == 2 else 0),
         layers=len(layers),
         experts=len(layers) * p["moe"]["num_experts"],
         expert_bytes=expert_bytes,
         kv_cell_per_card=kv,
-        indexer_cell_per_card=indexer // cards if draft else indexer,
-        state_per_card=state // cards if draft else state,
+        indexer_cell_per_card=indexer,
+        state_per_card=state,
         draft_kv_per_card=0,
         resident_cells=context,
         kv_cell_host=0,
         draft_kv_host=0,
-        checkpoint_bytes=state + (3072 * 2 if draft else 0) + 4,  # Deferred BF16 row, then uint32 position.
+        checkpoint_bytes=state + 4,  # GDP and uint32 position.
         max_context=context,
         ngram_bytes=0,
         ssd_tier=True,
@@ -164,4 +166,17 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
         prompt_host_ring=routes * aligned,
         prompt_staging_per_card=routes * (expert_bytes // cards),
         routes_per_row=routes,
+    )
+    if not draft:
+        return text
+    # Draft-only packed MXFP4 copy of output.weight (16B codes + 1B scale per 32-value block).
+    draft_bytes += -(-((p["vocab_size"] // cards) * (p["dim"] // 32) * 17) // 256) * 256
+    return replace(
+        text,
+        weights_per_card=padded_weights,
+        draft_per_card=draft_bytes,
+        indexer_cell_per_card=indexer // cards,
+        state_per_card=state // cards,
+        checkpoint_bytes=text.checkpoint_bytes + 3072 * 2,  # Deferred BF16 row.
+        without_draft=text,
     )

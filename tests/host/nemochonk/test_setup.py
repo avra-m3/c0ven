@@ -336,6 +336,15 @@ def test_draft_fit_suggestions(nano: Path):
         memory_plan(memory, tight)
 
 
+def test_no_draft_advice_uses_text_reserves(nano: Path):
+    opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=17 * GIB, host_memory=24 * GIB)
+    with pytest.raises(PlanError, match="610,894,526 B short"):
+        open_config(nano, replace(opts, draft=False))
+    with pytest.raises(PlanError, match="Options that fit") as error:
+        open_config(nano, opts, draft=nano)
+    assert "--no-draft" not in str(error.value)
+
+
 def test_split_decode_budget(nano: Path):
     table = read_table(nano)
     solo = model_memory(table, 1)
