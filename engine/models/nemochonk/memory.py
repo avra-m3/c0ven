@@ -23,6 +23,8 @@ def memory_plan(memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int 
 
     Raise PlanError for invalid sizes or a short budget.
     """
+    if not 0 <= options.checkpoints < 2**32:
+        raise PlanError("Nano checkpoints must fit an unsigned 32-bit count")
     draft = bool(memory.draft_per_card)
     if draft and not options.draft:
         raise PlanError("use a text-only Nano table without drafting")
@@ -136,6 +138,7 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
         draft_bytes += -(-((p["vocab_size"] // cards) * (p["dim"] // 32) * 17) // 256) * 256
     return ModelMemory(
         cards=cards,
+        max_slots=MAX_STEP_SLOTS,
         # The longest context the engine runs (params.json allows more); --context 0 takes it.
         trained_context=131_072,
         weights_per_card=weights,

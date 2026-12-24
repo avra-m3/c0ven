@@ -79,7 +79,8 @@ def open_config(
         raise PlanError(f"{model}: {exc}") from exc
     if options.context == 0:
         options = replace(options, context=memory.trained_context)
-    chunk = min(options.context, 2368)
+    # The ABI takes a capacity in multiples of 64, even for prompts shorter than a block.
+    chunk = max(64, min(options.context, 2368) // 64 * 64)
     mp = memory_plan(memory, options, prompt_chunk=chunk)
     limit = mp.ordinary_host_limit if options.hugetlb_pool is not None else None
     config = OpenConfig(

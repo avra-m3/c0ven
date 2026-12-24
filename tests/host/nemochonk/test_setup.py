@@ -173,7 +173,8 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     assert text.experts_cached > mp.experts_cached
     assert b"mtp_" not in config.routing_profile
     enabled, planned = open_config(nano, opts, draft=nano)
-    assert planned == memory_plan(memory, opts, prompt_chunk=opts.context)
+    assert enabled.prompt_chunk == 2048
+    assert planned == memory_plan(memory, opts, prompt_chunk=2048)
     assert enabled.private_prefix_tail
     assert Path(enabled.draft_dir) == nano
     default, plan = open_config(nano, replace(opts, slots=1, context=0, kv_tokens=0), draft=nano)
@@ -267,6 +268,18 @@ def test_text_plan(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _E
         )
         assert tiers.bytes_of(tiers.vram) + plan.arena_bytes + disk[-1] == expert_bytes
     assert disk[0] > disk[1] >= 0
+
+
+@pytest.mark.parametrize(("slots", "checkpoints"), [(9, 8), (1, -1), (1, 2**32)])
+def test_native_limits(nano: Path, slots: int, checkpoints: int):
+    options = PlanOptions(slots=slots, checkpoints=checkpoints, context=2052, usable_vram=24 * GIB)
+    with pytest.raises(PlanError, match=r"slots|checkpoints"):
+        open_config(nano, options)
+
+
+def test_aligned_prompt_chunk(nano: Path):
+    config, _ = open_config(nano, PlanOptions(context=2052, usable_vram=24 * GIB))
+    assert config.prompt_chunk == 2048
 
 
 def test_shared_pool(nano: Path):
