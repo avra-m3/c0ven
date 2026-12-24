@@ -4,6 +4,7 @@ __kernel void nano_xe2_only(void) {}
 #else
 // MXFP4 expert products. Each slot holds matrices of N x K codes followed by one E8M0 byte per 32 values.
 // Assignment a reads x[a * K ..] and writes y[a * N ..]. N is a multiple of 64 and K a multiple of 32.
+#include "a8.h"
 #include "builtins.h"
 #include "doorbell.h"
 #include "moe_tile.h"
@@ -27,6 +28,17 @@ kernel void moe_decode_groups(global const uint *ids, global const uint *slots, 
     asg[i] = i;
 }
 
+// The draft bank is fully resident. Keep each rank in place, including when a replay changes its expert.
+kernel void moe_draft_tiles(global const uint *ids, global const uint *slots, uint n, global uchar *mask,
+                            global uint *count, global uint *asg, global MoeTile *tiles) {
+  const uint i = get_global_id(0);
+  if (i >= n) return;
+  if (!i) *count = n;
+  mask[i] = 0;
+  asg[i] = i;
+  tiles[i] = (MoeTile){ids[i], slots[ids[i]], i, 1};
+}
+
 kernel void moe_decode_join(global const uchar *mask, uint ranks, global const uint *answer, global uint *stuck) {
   for (uint i = 0; i < ranks; i++) {
     if (mask[i]) {
@@ -34,6 +46,50 @@ kernel void moe_decode_join(global const uchar *mask, uint ranks, global const u
       return;
     }
   }
+}
+
+// Quantize [rows, K] BF16 matrix into packed MXFP4 (codes run then E8M0 scales run).
+// One sub-group (16 lanes) per 32-value block, 4 sub-groups/WG: groups ceil(total_blocks / 4), local 64.
+static inline uchar f32_to_e2m1(float x) {
+  uchar sign = x < 0.0f ? 8u : 0u;
+  float a = fabs(x);
+  uchar code = a < 0.25f ? 0u : a < 0.75f ? 1u : a < 1.25f ? 2u : a < 1.75f ? 3u
+             : a < 2.5f  ? 4u : a < 3.5f  ? 5u : a < 5.0f  ? 6u : 7u;
+  return code ? (sign | code) : 0u;
+}
+
+REQD_SG __kernel void bf16_to_mxfp4(__global const ushort *src, uint total_blocks,
+                                    __global uchar *dst_codes, __global uchar *dst_scales) {
+  const uint b = get_group_id(0) * 4u + sg_id();
+  if (b >= total_blocks) return;
+  const uint lane = sg_lane();
+  const ushort2 xv = vload2(lane, src + (ulong)b * 32u);
+  const float x0 = bf16_to_f32(xv.s0), x1 = bf16_to_f32(xv.s1);
+  const float amax = sub_group_reduce_max(max(fabs(x0), fabs(x1)));
+  uint exp_u = 0u;
+  float inv_scale = 0.0f;
+  if (amax > 0.0f) {
+    const float target = amax * (1.0f / 6.0f);
+    const uint bits = as_uint(target);
+    exp_u = ((bits + 0x007fffffu) >> 23) & 0xffu;
+    exp_u = clamp(exp_u, 1u, 254u);
+    inv_scale = as_float((254u - exp_u) << 23);
+  }
+  const uchar c0 = f32_to_e2m1(x0 * inv_scale);
+  const uchar c1 = f32_to_e2m1(x1 * inv_scale);
+  dst_codes[(ulong)b * 16u + lane] = c0 | (uchar)(c1 << 4);
+  if (lane == 0u) dst_scales[b] = (uchar)exp_u;
+}
+
+// Directly quantize BF16 input rows [rows, K] into A8 [rows, K + K/8] without duplicating across ranks.
+// One sub-group per 32 values, 4 sub-groups/WG: groups ceil(K / 32 * rows / 4), local 64.
+REQD_SG __kernel void moe_quantize_bf16_a8(global const ushort *x, uint K, uint rows, global uchar *out) {
+  uint units = K / 32u;
+  uint g = get_group_id(0) * 4u + sg_id();
+  if (g >= units * rows) return;
+  uint t = g / units, u = g % units;
+  ushort2 xv = vload2(sg_lane(), x + (ulong)t * K + 32u * u);
+  a8_store((float2)(bf16_to_f32(xv.s0), bf16_to_f32(xv.s1)), out + (ulong)t * (K + K / 8u), K, u);
 }
 
 // Gather in product order. Assignment numbers keep their original row and rank across tiles.
