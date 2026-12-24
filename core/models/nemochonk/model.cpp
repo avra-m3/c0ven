@@ -33,12 +33,36 @@
 #include "moe_tile.h"
 
 namespace engine::nemochonk {
+uint32_t active_cards(uint32_t limit, uint32_t visible, bool draft) {
+  if (limit > kMaxCards) throw std::runtime_error(too_many_cards_error(limit));
+  if (limit == kMaxCards && visible > kMaxCards) throw std::runtime_error(too_many_cards_error(visible));
+  const uint32_t cards = std::min({limit, visible, 2u});
+  if (!cards) throw std::runtime_error("Nano needs at least one card");
+  if (draft && cards != 2) throw std::invalid_argument("Nano MTP requires two cards");
+  return cards;
+}
+
 namespace {
 using Candidates = std::vector<Candidate>;
 using Batch = std::vector<Candidates>;
 constexpr uint32_t E = Router::E, V = 262144, ffn_tile = 1024;
 
 [[noreturn]] void unsupported() { throw std::runtime_error("unsupported Nano operation"); }
+
+std::vector<SplitTensor> read_split(std::ifstream &file, uint32_t cards, uint32_t pages) {
+  if (pages % cards) throw std::invalid_argument("Nano KV pages must divide evenly across the active cards");
+  std::vector<SplitTensor> split;
+  if (cards == 2) {
+    SplitTensor s;
+    while (file >> s.name) {
+      if (!(file >> s.rows >> s.row_bytes >> s.stride)) throw std::runtime_error("incomplete Nano split");
+      split.push_back(s);
+    }
+    if (split.empty()) throw std::runtime_error("missing Nano split");
+  }
+  if (!(file >> std::ws).eof()) throw std::runtime_error("trailing Nano routing profile entries");
+  return split;
+}
 
 class NanoDrafter final : public Drafter {
  public:
@@ -1119,8 +1143,9 @@ class Nano final : public Model, public NativeDraft {
   }
 
   Nano(const SafetensorsSource &src, const Options &o, const Weights &w, const std::vector<LayerPlan> &plan,
-       std::span<const SplitTensor> split)
-      : weights(rt, w, plan, split),
+       std::ifstream &profile, bool draft)
+      : rt(1, [&](uint32_t visible) { return active_cards(o.max_cards, visible, draft); }),
+        weights(rt, w, plan, read_split(profile, rt.ncards(), o.kv_pages)),
         hc{lib,
            weights,
            0,
@@ -1547,8 +1572,7 @@ static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &
   const auto w = load_weights(src, draft);
   if (!opt.routing_profile) throw std::runtime_error("Nano requires a measured routing profile");
   const uint64_t pool = opt.kv_pages ? uint64_t(opt.kv_pages) * KV_PAGE_CELLS : uint64_t(opt.slots) * opt.max_ctx;
-  if (!opt.slots || (opt.max_cards != 1 && opt.max_cards != 2) || !opt.max_ctx || opt.max_ctx > 131072 ||
-      opt.max_ctx % KV_PAGE_CELLS || opt.kv_pages % opt.max_cards ||
+  if (!opt.slots || !opt.max_ctx || opt.max_ctx > 131072 || opt.max_ctx % KV_PAGE_CELLS ||
       pool < opt.max_ctx || pool > UINT32_MAX || (opt.kv_resident && opt.kv_resident < opt.max_ctx) ||
       !opt.prompt_chunk || opt.prompt_chunk > 131072 || opt.share_kv || opt.adapt_swaps ||
       !opt.vision_path.empty() || !opt.candidates || opt.candidates > 64)
@@ -1567,31 +1591,20 @@ static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &
     for (uint32_t id = 0; id < Router::experts; ++id) file >> counts.emplace_back();
   }
   file.exceptions(std::ios::badbit);
-  std::vector<SplitTensor> split;
-  if (opt.max_cards == 2) {
-    SplitTensor s;
-    while (file >> s.name) {
-      if (!(file >> s.rows >> s.row_bytes >> s.stride)) throw std::runtime_error("incomplete Nano split");
-      split.push_back(s);
-    }
-    if (split.empty()) throw std::runtime_error("missing Nano split");
-  }
-  if (!(file >> std::ws).eof()) throw std::runtime_error("trailing Nano routing profile entries");
   apply_placement(plan, counts);
-  auto model = std::make_unique<Nano>(src, opt, w, plan, split);
+  auto model = std::make_unique<Nano>(src, opt, w, plan, file, draft);
   model->elapsed(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
   return model;
 }
 
 std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) {
   const bool draft = !opt.draft_dir.empty();
-  if (draft && (opt.max_cards != 2 || !std::filesystem::equivalent(src.directory, opt.draft_dir)))
-    throw std::invalid_argument("Nano MTP requires two cards and the target checkpoint directory");
+  if (draft && !std::filesystem::equivalent(src.directory, opt.draft_dir))
+    throw std::invalid_argument("Nano MTP requires the target checkpoint directory");
   return build(src, opt, draft);
 }
 
 std::unique_ptr<Model> open_verifier(const SafetensorsSource &src, const Options &opt) {
-  if (opt.max_cards != 2) unsupported();
   return build(src, opt, true);
 }
 
@@ -1613,8 +1626,7 @@ Batch replay_draft(const SafetensorsSource &src, const Options &opt, const uint1
   if (rows < 2 || rows > opt.max_ctx || opt.max_ctx - rows < depths - 1)
     throw std::invalid_argument("draft replay needs history and room for three predictions");
   const auto &depth = src.params.at("mtp").at("depth");
-  if (rows - 1 > opt.prompt_chunk || opt.max_cards != 2 || depth.kind != Json::Kind::Number || depth.number != depths)
-    unsupported();
+  if (rows - 1 > opt.prompt_chunk || depth.kind != Json::Kind::Number || depth.number != depths) unsupported();
   for (uint32_t i = 0; i <= rows; ++i)
     if (uint32_t(tokens[i]) >= V) throw std::invalid_argument("invalid draft input token");
   auto model = build(src, opt, true);

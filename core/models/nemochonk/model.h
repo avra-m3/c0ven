@@ -23,6 +23,8 @@ NativeDraft &native_draft(Model &model);
 
 // The loader's target architecture and the parameters read by the forward pass.
 bool matches_model(const SafetensorsSource &source);
+// Number of cards from card zero to use, or throw for an unsupported limit or draft placement.
+uint32_t active_cards(uint32_t limit, uint32_t visible, bool draft);
 std::unique_ptr<Model> open(const SafetensorsSource &source, const Options &opt);
 
 // Offline target verification on two cards. Requires the draft placement and its
