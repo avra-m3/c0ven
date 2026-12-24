@@ -381,11 +381,11 @@ class Nano final : public Model, public NativeDraft {
       if (uint32_t(tokens[i]) >= V) throw std::invalid_argument("invalid Nano token");
   }
 
-  void forward(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result,
-               const StepPlan *batch = nullptr) {
+  void forward(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, StepInput input, Batch &result,
+               const StepPlan *batch = nullptr, bool compact = false) {
     snapshot(slot, batch);
-    compute(slot, pos, tokens, n, prompt, all, result, batch);
-    check(slot, prompt ? "prompt" : "decode", pos, n, batch);
+    compute(slot, pos, tokens, n, input, result, batch, compact);
+    check(slot, input == StepInput::decode ? "decode" : "prompt", pos, n, batch);
   }
 
   // Regular lists borrow both sources through submission. Replay reads the same addresses.
@@ -410,8 +410,9 @@ class Nano final : public Model, public NativeDraft {
     });
   }
 
-  void compute(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, bool prompt, bool all, Batch &result,
-               const StepPlan *batch) {
+  void compute(uint32_t slot, uint32_t pos, const int32_t *tokens, uint32_t n, StepInput input, Batch &result,
+               const StepPlan *batch, bool compact) {
+    const bool prompt = input != StepInput::decode;
     decode_rows = 0;
     replayed = false;
     using Clock = std::chrono::steady_clock;
@@ -670,8 +671,11 @@ class Nano final : public Model, public NativeDraft {
     }
     if (chain)
       head(0, n, true, &timing, result, capture, use_cache);
+    else if (prompt)
+      prompt_head(input, n, result, [&](uint32_t r) { head(r, 1, true, nullptr, result, capture); },
+                  [&] { flush(); }, compact);
     else
-      for (uint32_t r = all ? 0 : n - 1; r < n; ++r) head(r, 1, r + 1 == n, nullptr, result, capture);
+      head(0, 1, true, nullptr, result, capture);
     for (uint32_t j = 0; j < routed; ++j) account(writers[j], moe.result(j));
     if (recording) decode_cache[batch->window ? 1 : 0][n - 1] = std::move(recording);
     if (chain) decode_rows = n;
@@ -1296,7 +1300,7 @@ class Nano final : public Model, public NativeDraft {
       const auto &r = runs[i];
       // Writers packed beside prompts also stage their misses on the GPU, even for one row.
       const auto start = uint32_t(captured.size());
-      forward(r.slot, r.pos0, r.tokens, r.n, true, false, result);
+      forward(r.slot, r.pos0, r.tokens, r.n, StepInput::prompt_last, result, nullptr, /*compact=*/true);
       publish({r.n, r.pos0, r.slot, start});
       slots[r.slot].position += r.n;
     }
@@ -1336,7 +1340,7 @@ class Nano final : public Model, public NativeDraft {
       batch.window = window;
       for (uint32_t r = 0; r < n; ++r)
         batch.rows[r] = {rows[r].slot, rows[r].pos, uint32_t(rows[r].token), STEP_ROW_LOGITS};
-      forward(rows[0].slot, rows[0].pos, tokens.data(), n, false, true, result, &batch);
+      forward(rows[0].slot, rows[0].pos, tokens.data(), n, input, result, &batch);
       if (time_rows) {
         using Ms = std::chrono::duration<double, std::milli>;
         std::fprintf(stderr, "NANO_STEP rows=%u wall_ms=%.6f\n", n, Ms(Clock::now() - start).count());
@@ -1345,10 +1349,11 @@ class Nano final : public Model, public NativeDraft {
       for (uint32_t i = 0; i < plan.nruns; ++i) {
         const auto &r = plan.runs[i];
         if (prompt) {
-          forward(r.slot, r.pos0, tokens.data() + r.row0, r.n, true, true, result);
+          const auto mode = i + 1 == plan.nruns ? input : StepInput::prompt_prefix;
+          forward(r.slot, r.pos0, tokens.data() + r.row0, r.n, mode, result);
         } else {
           for (uint32_t j = 0; j < r.n; ++j)
-            forward(r.slot, r.pos0 + j, tokens.data() + r.row0 + j, 1, false, true, result);
+            forward(r.slot, r.pos0 + j, tokens.data() + r.row0 + j, 1, input, result);
         }
       }
     }

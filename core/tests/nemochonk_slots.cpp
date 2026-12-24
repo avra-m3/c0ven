@@ -105,6 +105,26 @@ struct Checkpoints {
   }
 };
 
+void prompt_windows(Model &m, Trace &trace) {
+  m.reset_slot(0);
+  const uint32_t pages[]{0, 1, 2};
+  m.set_pages(0, 0, pages, 3);
+  uint32_t pos = 0;
+  for (auto mode : {StepInput::prompt_prefix, StepInput::prompt_last}) {
+    const bool last = mode == StepInput::prompt_last;
+    const uint32_t n = last ? 3 : STEP_MAX_RUN;
+    StepIn rows[STEP_MAX_RUN];
+    for (uint32_t i = 0; i < n; ++i) rows[i] = {0, pos + i, int32_t(100 + pos + i)};
+    auto batch = m.step(rows, n, true, mode);
+    require(batch.size() == n, "short prompt result size");
+    for (uint32_t i = 0; i < n - last; ++i) require(batch[i].empty(), "unexpected prompt projection");
+    if (last) trace.record({batch.back()});
+    m.commit(0, pos, n);
+    pos += n;
+    if (m.drafter()) require(nemochonk::draft_cells(m, 0).size() == (pos - 1) * 2304, "missing prompt pairs");
+  }
+}
+
 void exercise(Model &m, Trace &trace) {
   using nemochonk::GDP;
   constexpr uint32_t prefix = nemochonk::MQA::budget + 3, page = prefix / KV_PAGE_CELLS;
@@ -816,6 +836,7 @@ int main(int argc, char **argv) try {
   require(info.cards == opt.max_cards && info.vocab == 262144 && model->prompt_chunk() == opt.prompt_chunk,
           "unexpected Nano configuration");
   for (uint32_t i = 0; i < info.cards; ++i) require(info.device_bytes[i] != 0, "empty card");
+  if (serving || argc <= 4) prompt_windows(*model, trace);
   if (serving) {
     const auto ref = serving_drafts(*model, &trace);
     model.reset();
