@@ -19,6 +19,7 @@ unsigned groups;
 bool stuck, probe_timeout, fail_free;
 bool reject_recording;
 unsigned gates;
+std::map<const ze::List *, std::vector<uint32_t *>> requests;
 
 template <class F>
 void invalid(F f, const char *what) {
@@ -135,6 +136,34 @@ void prefetch_cards(ze::Runtime &rt, Router router, Residency &w) {
   }
 }
 
+void chain_service(ze::Runtime &rt, Router router, Residency &w) {
+  // Only the first layer needs a read. Its single CPU batch starts after that read finishes.
+  for (auto &e : w.experts) {
+    if (!e.layer && !e.id) continue;
+    e.tier = Tier::gpu;
+    e.slot = e.id;
+    e.data = e.data1 = w.trunk.at("norm");
+  }
+  int32_t ids[Router::used];
+  float scores[Router::used]{};
+  for (unsigned i = 0; i < Router::used; ++i) ids[i] = i;
+  const Routes routes{ids, scores};
+  Moe moe(rt, router, w, 1, 1);
+  Pair pair(rt, router.hc.lib, Moe::rounds);
+  pair.begin();
+  for (unsigned i = 0; i < Moe::layers; ++i) moe.record(pair, i, i, i, {}, {}, &routes, false, 1);
+  pair.submit();
+  moe.service(pair);
+  pair.wait();
+  const auto t = moe.result(0);
+  EXPECT(t.disk == 1 && t.cpu_ms > 0 && t.read_ms > 0, "missing disk service");
+  EXPECT(std::abs(t.read_overlap_ms - t.read_ms) < 1e-9 &&
+         std::abs(t.overlap_ms - (t.read_ms + t.cpu_ms)) < 1e-9,
+         "chain read %.6f CPU %.6f, read overlap %.6f union %.6f ms",
+         t.read_ms, t.cpu_ms, t.read_overlap_ms, t.overlap_ms);
+  EXPECT(moe.result(1).overlap_ms == 0, "resident layer counted host work");
+}
+
 void teardown(ze::Runtime &rt, Router router, Residency &w) {
   probe_timeout = true;
   try {
@@ -197,10 +226,15 @@ bool queue_stuck() { return stuck; }
 void mark_stuck() { stuck = true; }
 List::List(Runtime &rt, uint32_t c, Kind k, bool, bool order)
     : rt_(rt), card_(c), ordinal_(0), kind_(k), in_order_(order) {}
-List::~List() = default;
-void List::reset_list() { EXPECT(!reject_recording, "started a paired list with one IO after prefetch"); }
+List::~List() { requests.erase(this); }
+void List::reset_list() {
+  EXPECT(!reject_recording, "started a paired list with one IO after prefetch");
+  requests.erase(this);
+}
 void List::close() {}
-void List::execute() {}
+void List::execute() {
+  for (auto *word : requests[this]) *word = 1;
+}
 void List::synchronize() {}
 void List::barrier() {}
 void List::timestamp(uint64_t *) {}
@@ -218,6 +252,7 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
   if (kernel == "route_sigmoid") ++gates;
   if (kernel != "moe_decode_groups") return;
   ++groups;
+  if (auto *request = *static_cast<uint32_t *const *>(args.begin()[5].value)) requests[this].push_back(request);
   const auto n = *static_cast<const uint32_t *>(args.begin()[3].value);
   const auto count = uintptr_t(*static_cast<uint32_t *const *>(args.begin()[6].value));
   const auto out = uintptr_t(*static_cast<uint32_t *const *>(args.begin()[8].value));
@@ -243,6 +278,7 @@ int main() {
   capacity(rt, router, w);
   projection_failure(rt, router, w);
   prefetch_cards(rt, router, w);
+  chain_service(rt, router, w);
   const auto live = regions.size();
   fail_free = true;
   { Moe moe(rt, router, w, 1, 1); }

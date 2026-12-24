@@ -27,18 +27,23 @@ constexpr auto E = Router::E, D = Router::latent, K = Router::used, N = Router::
 
 double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
 
-// Union the CPU and read intervals first: a read may complete while an arena expert runs.
-double overlap(MissStats &stats, Clock::time_point begin, Clock::time_point end) {
-  auto &all = stats.cpu;
-  all.insert(all.end(), stats.disk.begin(), stats.disk.end());
-  std::sort(all.begin(), all.end(), [](auto a, auto b) { return a.begin < b.begin; });
-  double total = 0;
-  for (auto i : all) {
+void measure_misses(MoeTimes &t, const MissStats &stats, Clock::time_point begin, Clock::time_point end) {
+  t.disk_bytes = stats.disk_bytes;
+  t.read_ms = 1000 * stats.disk_seconds;
+  t.wait_ms = 1000 * stats.disk_wait_seconds;
+  t.cpu_ms = 1000 * stats.cpu_seconds;
+  // Each pool runs one batch at a time. Merge both ordered streams so a read
+  // concurrent with an arena product contributes only once to the union.
+  auto cpu = stats.cpu.begin(), disk = stats.disk.begin();
+  auto covered = begin;
+  while (cpu != stats.cpu.end() || disk != stats.disk.end()) {
+    const bool read = cpu == stats.cpu.end() || (disk != stats.disk.end() && disk->begin < cpu->begin);
+    const auto i = read ? *disk++ : *cpu++;
     const auto start = std::max(begin, i.begin), stop = std::min(end, i.end);
-    if (start < stop) total += ms(stop - start);
-    begin = std::max(begin, stop);
+    if (read && start < stop) t.read_overlap_ms += ms(stop - start);
+    if (std::max(start, covered) < stop) t.overlap_ms += ms(stop - std::max(start, covered));
+    covered = std::max(covered, stop);
   }
-  return total;
 }
 
 struct RouteCounts {
@@ -619,15 +624,7 @@ struct Moe::Impl {
       if (auto *p = PairProfile::active) p->lanes[c].expert_ms += elapsed;
     }
     t.gpu_ms += t.staged_gpu_ms;
-    if (!prompt) {
-      t.disk_bytes = stats.disk_bytes;
-      t.read_ms = 1000 * stats.disk_seconds;
-      t.wait_ms = 1000 * stats.disk_wait_seconds;
-      t.cpu_ms = 1000 * stats.cpu_seconds;
-      for (const auto &i : stats.disk)
-        t.read_overlap_ms += std::max(0., ms(std::min(i.end, join) - std::max(i.begin, launch)));
-      t.overlap_ms = overlap(stats, launch, join);
-    }
+    if (!prompt) measure_misses(t, stats, launch, join);
     if (routes) {
       auto &rows = routes->layers[layer];
       auto &selected = prompt ? rows.prompt : rows.decode;
@@ -784,10 +781,8 @@ double Moe::service(Pair &chain) {
         m.misses.submit(plan.entries, std::span(jobs).first(n), rows);
         const auto stats = m.misses.compute(p.input, p.output);
         cpu::publish_answer(p.answer, 1);
-        t.disk_bytes = stats.disk_bytes;
-        t.read_ms = 1000 * stats.disk_seconds;
-        t.wait_ms = 1000 * stats.disk_wait_seconds;
-        t.cpu_ms = 1000 * stats.cpu_seconds;
+        // All work for this request lies inside the submitted chain, including its join wait.
+        measure_misses(t, stats, start, Clock::now());
       }
     }
   } catch (...) {
