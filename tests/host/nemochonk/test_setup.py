@@ -110,7 +110,9 @@ def test_architecture(nano: Path, shards: tuple[Path, ...]):
 
 def test_plan_tool(nano: Path, capsys: pytest.CaptureFixture[str]):
     assert tools_plan.main(["--model", str(nano)]) == 0
-    assert capsys.readouterr().out
+    output = " ".join(capsys.readouterr().out.split())
+    assert "host headroom 5,368,709,120 B (5.00 GiB)" in output
+    assert "shared KV pool per card 1,358,954,496 B (1.27 GiB)" in output
 
 
 def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):

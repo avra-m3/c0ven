@@ -64,7 +64,13 @@ def memory_plan(memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int 
         replace(memory, kv_cell_per_card=0, indexer_cell_per_card=0),
         replace(options, working_per_card=working + pool, kv_tokens=pages * PAGE_CELLS, cached_prefix_pages=0),
     )
-    return replace(mp, options=options, working_per_card=working, reserve_per_card=mp.reserve_per_card + pool)
+    return replace(
+        mp,
+        options=options,
+        working_per_card=working,
+        reserve_per_card=mp.reserve_per_card + pool,
+        shared_kv_per_card=pool,
+    )
 
 
 def _expert_sizes(table: TensorTable, layers: set[int]) -> tuple[int, int]:

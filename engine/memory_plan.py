@@ -329,6 +329,10 @@ class MemoryPlan:
     """As ModelMemory.expert_bytes."""
     ngram_row_bytes: int = 0
     """As ModelMemory.ngram_row_bytes."""
+    ssd_headroom: int | None = None
+    """Host floor in bytes, or None for the default SSD arena margin."""
+    shared_kv_per_card: int = 0
+    """Device KV bytes shared by all slots, included in reserve_per_card but not reserve_per_sequence."""
 
     @property
     def pinned_bytes(self) -> int:
@@ -474,6 +478,7 @@ class MemoryPlan:
             ("draft layer per card", gib(self.draft_per_card)),
             ("working memory per card (estimate)", gib(self.working_per_card)),
             ("reserve per sequence per card", gib(self.reserve_per_sequence)),
+            *([("shared KV pool per card", gib(self.shared_kv_per_card))] if self.shared_kv_per_card else []),
             ("free for experts per card", gib(self.free_per_card)),
             ("experts cached", f"{self.experts_cached:,} of {self.experts_total:,}"),
             ("host arena", gib(self.arena_bytes)),
@@ -517,7 +522,7 @@ class MemoryPlan:
                 ("SSD staging ring", gib(self.ssd_staging_bytes)),
                 ("prompt staging per card", gib(self.prompt_staging_per_card)),
                 ("prompt host ring", gib(self.prompt_host_ring_bytes)),
-                ("host headroom", gib(SSD_TIER_HEADROOM)),
+                ("host headroom", gib(SSD_TIER_HEADROOM if self.ssd_headroom is None else self.ssd_headroom)),
             ]
         return rows
 
@@ -855,6 +860,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         prompt_staging_per_card=m.prompt_staging_per_card + staging_per_card,
         expert_bytes=m.expert_bytes,
         ngram_row_bytes=m.ngram_row_bytes,
+        ssd_headroom=m.ssd_headroom,
     )
     if o.kv_hugetlb or o.checkpoint_hugetlb:
         # A caller can reuse the probe's budgets after changing the context, slots or checkpoint count.
