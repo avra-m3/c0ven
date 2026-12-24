@@ -451,12 +451,12 @@ struct Moe::Impl {
   }
 
   MoeTimes run(uint32_t layer, uint32_t n, std::span<const IO> io, const Routes *forced, bool prompt) {
+    if (io.size() != (pair ? 2u : 1u)) throw std::invalid_argument("Nano MoE card count mismatch");
     if (prefetched.active && !forced && prompt && pair && prefetched.layer == layer && prefetched.n == n)
       return run_prefetched(layer, n, io);
     prefetched.active = false;
     if (prefetched.copy_done.valid()) prefetched.copy_done.get();
     const auto start = Clock::now();
-    if (io.size() != (pair ? 2u : 1u)) throw std::invalid_argument("Nano MoE card count mismatch");
     auto lane = [&](uint32_t c) -> Lane & { return c ? *second : first; };
     auto batch = [&](Lane &l) { return Router::Batch{n, counts, l.scratch.down, ntok}; };
     auto record = [&](auto fn) {

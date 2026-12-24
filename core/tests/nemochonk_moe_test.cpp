@@ -17,6 +17,8 @@ std::map<uintptr_t, size_t> regions;
 std::string kernel;
 unsigned groups;
 bool stuck, probe_timeout, fail_free;
+bool reject_recording;
+unsigned gates;
 
 template <class F>
 void invalid(F f, const char *what) {
@@ -107,6 +109,32 @@ void projection_failure(ze::Runtime &rt, Router router, Residency &w) {
   EXPECT(read == Router::used * Experts::slot_bytes, "outstanding reads at projection failure");
 }
 
+void prefetch_cards(ze::Runtime &rt, Router router, Residency &w) {
+  for (auto &e : w.experts) {
+    e.tier = e.id == Router::experts - 1 ? Tier::host : Tier::gpu;
+    e.slot = e.tier == Tier::gpu ? e.id : UINT32_MAX;
+    e.data = e.data1 = w.trunk.at("norm");
+  }
+  Moe moe(rt, router, w, 1, 1);
+  EXPECT(moe.can_prefetch(), "expected whole-layer prefetch");
+  Pair pair(rt, router.hc.lib, 1);
+  pair.begin();
+  for (unsigned c : {0, 1}) moe.prefetch_gate(pair.list(c), c, 0, 1, nullptr);
+  pair.run();
+  moe.prefetch_stage(0, 1);
+  const auto recorded = gates;
+  reject_recording = true;
+  invalid([&] { moe.run(0, 1, nullptr, nullptr, nullptr, nullptr, nullptr, true); }, "single-card prefetched run");
+  reject_recording = false;
+  moe.run_pair(0, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, true);
+  EXPECT(gates == recorded, "invalid call consumed the prefetched gate");
+  for (auto &e : w.experts) {
+    e.tier = Tier::disk;
+    e.slot = UINT32_MAX;
+    e.data = e.data1 = nullptr;
+  }
+}
+
 void teardown(ze::Runtime &rt, Router router, Residency &w) {
   probe_timeout = true;
   try {
@@ -170,7 +198,7 @@ void mark_stuck() { stuck = true; }
 List::List(Runtime &rt, uint32_t c, Kind k, bool, bool order)
     : rt_(rt), card_(c), ordinal_(0), kind_(k), in_order_(order) {}
 List::~List() = default;
-void List::reset_list() {}
+void List::reset_list() { EXPECT(!reject_recording, "started a paired list with one IO after prefetch"); }
 void List::close() {}
 void List::execute() {}
 void List::synchronize() {}
@@ -187,6 +215,7 @@ void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t, std
 }
 void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t, uint32_t, uint32_t,
                   uint32_t, uint32_t, uint32_t, ze_event_handle_t, std::initializer_list<ze_event_handle_t>) {
+  if (kernel == "route_sigmoid") ++gates;
   if (kernel != "moe_decode_groups") return;
   ++groups;
   const auto n = *static_cast<const uint32_t *>(args.begin()[3].value);
@@ -213,6 +242,7 @@ int main() {
   Router router{{lib, w, 0, Router::E, 3, 1e-5f, 1.f}, 1.f};
   capacity(rt, router, w);
   projection_failure(rt, router, w);
+  prefetch_cards(rt, router, w);
   const auto live = regions.size();
   fail_free = true;
   { Moe moe(rt, router, w, 1, 1); }
