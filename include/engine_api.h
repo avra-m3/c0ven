@@ -181,13 +181,16 @@ typedef struct {
 /* One plan: page changes, applied in order before anything else; some slots' prompt pieces, each of up to window_rows
  * tokens with no image as decode windows, a longer one through the prompt path; then one decode step for the decode slots,
  * batched (up to ENGINE_MAX_STEP_SLOTS). A slot still reading its prompt may be in decode: it then reads its next
- * prompt token in the step. The scheduler decides the mix and the pieces' sizes (ADR-0017). With drafting, a plan
- * whose decode slots are all writing runs a round: each slot's drafts verified in one window, and up to draft_max + 1
- * tokens out for a lone slot, and for each of several about the same number (some one more where the rows do not
- * share out evenly), as many as give the most tokens a millisecond while no slot writes slower than in a window of 8
- * rows (2 until the core has timed windows). The slots share the window's max_step_rows rows, or 8 where the cards'
- * memory cannot take more at the moment, so each drafts fewer as there are more of them. Several slots run a round
- * only while no slot has prompt left to read, and not for one's second token. */
+ * prompt token in the step. The scheduler decides the mix and the pieces' sizes (ADR-0017). */
+
+/* A draft round verifies each writing slot's drafts in one window. Each slot emits at most one token per accepted
+ * draft plus one more. With draft layer proposals the bound is the layer's effective limit plus one (see draft_max).
+ * A lone writer can instead use lookup drafts and emit up to 8 tokens even with a lower draft_max (ADR-0041). */
+
+/* Several decode slots run a round only when all are writing and none is about to sample its second token. They
+ * share max_step_rows rows (8 if memory is short) as evenly as possible. Starting from 2 drafts per slot, the core
+ * uses window timings to choose the count that gives the most tokens a millisecond without slowing any slot
+ * compared with an 8-row window. */
 #define ENGINE_MAX_STEP_SLOTS 8
 #define ENGINE_MAX_PROMPT_PIECES 4
 typedef struct {
