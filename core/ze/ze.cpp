@@ -22,6 +22,7 @@
 #include <iterator>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 namespace engine::ze {
 
@@ -818,10 +819,8 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
   struct Guard {
     Runtime *rt;
     void *p[4] = {};
-    ~Guard() {
-      if (stuck) return;
-      for (void *x : p)
-        if (x) rt->free(x);
+    ~Guard() noexcept {
+      for (void *x : p) rt->release(x, "peer probe");
     }
   } guard{this};
   auto *hsrc = static_cast<uint8_t *>(guard.p[0] = alloc_host(kBytes));
@@ -841,7 +840,7 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
     if (!check_peer_probe(r, tag + "zeFenceHostSynchronize", why, true)) return false;
     return true;
   };
-  for (int dir = 0; dir < 2; dir++) {
+  auto kernel_write = [&](int dir) {
     const uint32_t s = dir ? b : a, d = dir ? a : b;
     void *pd = dir ? pa : pb;
     const std::string tag = "peer kernel write card " + std::to_string(s) + " -> " + std::to_string(d) + ": ";
@@ -867,8 +866,9 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
     const auto *got = reinterpret_cast<const uint32_t *>(hdst);
     for (uint32_t i = 0; i < kWords; i++)
       if (got[i] != i + bias) return fail(tag + "read back wrong values");
-  }
-  for (int dir = 0; dir < 2; dir++) {
+    return true;
+  };
+  auto peer_copy = [&](int dir) {
     const uint32_t s = dir ? b : a, d = dir ? a : b;
     void *ps = dir ? pb : pa, *pd = dir ? pa : pb;
     const std::string tag = "peer copy card " + std::to_string(s) + " -> " + std::to_string(d) + ": ";
@@ -885,8 +885,12 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
     up_d.copy(hdst, pd, kBytes);
     up_d.synchronize();
     if (std::memcmp(hsrc, hdst, kBytes) != 0) return fail(tag + "read back wrong bytes");
-  }
-  return true;
+    return true;
+  };
+  const bool ok = kernel_write(0) && kernel_write(1) && peer_copy(0) && peer_copy(1);
+  // Both verdicts let load continue. Propagate device loss before either can be cached.
+  for (void *&p : guard.p) free(std::exchange(p, nullptr));
+  return ok;
 }
 
 // ListProfile's synchronize() waits, when one is active on this thread.

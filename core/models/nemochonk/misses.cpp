@@ -166,6 +166,12 @@ void Misses::submit(std::span<const ResidentExpert> layer, std::span<const MissJ
   pending_ = std::move(p);
 }
 
+void Misses::cancel() noexcept {
+  // Pending owns the only future from DiskBacking's std::launch::async.
+  // Its destruction joins the reader even when the projection failed first.
+  pending_.reset();
+}
+
 MissStats Misses::compute(const uint16_t *input, float *output) {
   if (!pending_ || !input || !output) throw std::logic_error("invalid Nano miss service");
   auto work = std::move(pending_);
