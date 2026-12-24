@@ -24,11 +24,13 @@ matter. So the reference is pinned to `-ub 512`, and the engine's prompt chunkin
 | [`reference/kl-set.jsonl`](../../reference/kl-set.jsonl) | the KL set: five segments of 1,000 tokens, each with its source, token ids and text; `tools/kl_set.py` makes it from `reference/kl-text/` and the files it names | 49 KB |
 | [`reference/kl-base-bf16.bin`](../../reference/kl-base-bf16.bin) | the BF16 checkpoint's log-probabilities on the KL set, in `kl_test`'s dump format | 41 MB |
 | [`reference/qwen4-kl-base-bf16.bin`](../../reference/qwen4-kl-base-bf16.bin) | the same for the Qwen4 BF16 checkpoint, read by `qwen4_kl_test` ([The Qwen4 base](#the-qwen4-base)) | 41 MB |
+| [`reference/nemochonk-kl-set.jsonl`](../../reference/nemochonk-kl-set.jsonl) | NemoChonk Nano's KL set, in its own tokens; `tools/kl_refs/nemochonk_set.py` makes it ([The Nemochonk base](#the-nemochonk-base)) | 47 KB |
+| [`reference/nemochonk-kl-base.bin`](../../reference/nemochonk-kl-base.bin) | the NemoChonk Nano checkpoint's log-probabilities on that set. No test reads it yet | 41 MB |
 | [`reference/long/long-set.jsonl`](../../reference/long/long-set.jsonl) | the long-position set: ten rows of up to 256,504 token ids with their scored windows ([The long-position references](#the-long-position-references)) | 7.1 MB |
 | [`reference/long/flash-next-long-bf16.bin`](../../reference/long/flash-next-long-bf16.bin) | the Flash-Next BF16 checkpoint's log-probabilities at those windows, read by `tools/check_long.py` | 50 MB |
 | [`reference/long/qwen4-long-bf16.bin`](../../reference/long/qwen4-long-bf16.bin) | the same for the Qwen4 BF16 checkpoint | 50 MB |
 
-The four BF16 dumps contain log-probabilities. The [encoder fixtures](../TESTING.md#test-data) also include
+The five checkpoint dumps contain log-probabilities. The [encoder fixtures](../TESTING.md#test-data) also include
 binary files: image and video patches (`.u8`) and reference embeddings (`.emb`).
 
 ## The reference
@@ -282,7 +284,7 @@ position's 1,024 tokens sorted by log-probability, ties to the lower id.
 
 `qwen4_kl_test` uses the same token IDs, without a tokenizer or a chat template. Its base is the
 [Qwen4 BF16 checkpoint](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378c8db0d4537b7c6731738147378729d8920).
-Flash-Next's dump and its IQ3_S gate do not apply. The Qwen4 test reports the figures without a quality threshold.
+Flash-Next's dump and its IQ3_S gate do not apply. Qwen4 has [its own gate](../TESTING.md#tolerances).
 
 | Item | Value |
 | --- | --- |
@@ -305,6 +307,57 @@ comparable with the other segments or with Flash-Next's.
 `qwen4_kl_test` reads the dump from `reference/`. Set `QWEN4_35B_GGUF` to the first decoder shard.
 `ctest --test-dir build -V -R '^qwen4_kl_test$'` prints the results per segment and overall. A skipped test
 is not a quality result.
+
+### llama.cpp on the Qwen4 files
+
+llama.cpp `b13597` on an H100 reads the KL set from the two supported files, against the Qwen4 base
+([record](MEASUREMENTS.md#2026-12-24-kl-qwen4-llamacpp)). `tools/kl_refs/llama_dump.cpp` writes the dumps and
+`tools/kl_refs/modal_app.py` runs it.
+
+| Arm | Top-1 | Mean KL | p99 KL | Perplexity |
+| --- | ---: | ---: | ---: | ---: |
+| the engine, UD-Q4_K_XL, one token a step | 89.73% | 0.106 | 1.75 | 10.230 |
+| llama.cpp, UD-Q4_K_XL, one token a step | 89.17% | 0.108 | 1.87 | 10.299 |
+| llama.cpp, UD-Q4_K_XL, each segment in one batch, `-ub 512` | 88.83% | 0.112 | 1.94 | 10.096 |
+| llama.cpp, UD-Q6_K_XL, one token a step | 90.41% | 0.094 | 1.53 | 10.070 |
+| llama.cpp, UD-Q6_K_XL, each segment in one batch, `-ub 512` | 90.85% | 0.087 | 1.61 | 10.032 |
+
+The `agent` segment gives most of the KL: 0.339 on UD-Q4_K_XL one token a step, against 0.040 to 0.068 for the others.
+
+### The Nemochonk base
+
+NemoChonk Nano has its own tokenizer, so it has its own set, `reference/nemochonk-kl-set.jsonl` (sha256
+`ff7918f5c01baf49d57933652e9c11755ccac058dfc577498e3d7aacf3726735`). It has the five segments of the KL set
+from the same sources. Each is `<s>` and 999 tokens, as the model expects `<s>` first. The `agent` segment is
+`agent-turn4` from its first `[INST]`, rendered by `mistral-common` 2.0.0rc1 with its tool calls.
+
+| Item | Value |
+| --- | --- |
+| Checkpoint | `mistralai/NemoChonk-Nano-95B-A7B-Preview` at `734979ee6f2e51b194a223139ce58b00f7a6dde2`, four safetensors shards, 63,290,582,542 bytes. Mistral publishes the routed experts in MXFP4 and no BF16 version of them |
+| Program | [Mistral's vLLM fork](https://github.com/mistral/Mistral5-NemoChonk-Preview) at `16916ca8d880553d3fa46e40715654c1b6d2f2c3` with the precompiled binaries of vLLM `5443de9e975463966b139b7d0432f074b3f0cfc2`, on `nvidia/cuda:13.0.3-devel-ubuntu24.04` with Python 3.12 and PyTorch 2.14.0. `LLM` settings as for Qwen4, with `enforce_eager=True`, `gpu_memory_utilization=0.85` and Mistral's config, tokenizer and weight formats |
+| Precision | MXFP4 experts, MXFP8 projections and an FP8 KV cache, as the checkpoint's `params.json` sets them; the rest BF16 |
+| Hardware | one H200 on Modal |
+| Request | as for Flash-Next |
+| Perplexity | `code` 7.09, `docs` 5.26, `english` 4.43, `languages` 4.98, `agent` 177.42 |
+| File | `nemochonk-kl-base.bin`, dump version 2, 40,959,100 bytes, sha256 `57cd18673d36ae48835efe583362d6af1e8cced09ba80da1515d4f3d4549438a` |
+| Made | 2026-12-24 |
+
+`tools/kl_refs/generate.py` makes the base and `tools/kl_refs/modal_app.py` runs it on Modal.
+
+Two passes in one process do not give the same bytes. Against the committed first pass
+([record](MEASUREMENTS.md#2026-12-24-kl-nemochonk)):
+
+| Arm | Top-1, four text segments | Mean KL, four text segments | Mean KL, `agent` | Mean KL, all |
+| --- | ---: | ---: | ---: | ---: |
+| vLLM's second pass | 97.82% | 0.0029 | 0.175 | 0.037 |
+| llama.cpp `b13597`, UD-Q8_K_XL, one token a step | 96.67% | 0.0070 | 0.244 | 0.054 |
+| llama.cpp `b13597`, UD-Q4_K_XL, one token a step | 96.02% | 0.0079 | 0.245 | 0.055 |
+
+Both GGUF files keep the MXFP4 experts. UD-Q8_K_XL holds the other quantized tensors in BF16, UD-Q4_K_XL in Q8_0.
+Most of the `agent` segment is tool output, which a chat model is not trained to predict: its perplexity there is
+high and small rounding changes move its distribution. Judge Nano by the four text segments.
+
+No gate is set. The engine's Nano model is not on `main`, so no test reads this base.
 
 ### The dump format
 

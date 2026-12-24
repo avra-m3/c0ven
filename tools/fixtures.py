@@ -282,7 +282,7 @@ def reference_pins() -> dict[str, tuple[int, str]]:
     Raise ValueError if the checkout's reference manifest differs from the pinned bytes."""
     path = REFERENCE / "manifest.json"
     data = path.read_bytes()
-    if hashlib.sha256(data).hexdigest() != "7e3859447d69ce6cd86dbafe344ee0baa03374013a659d4213d3db1e0c598484":
+    if hashlib.sha256(data).hexdigest() != "61f8d6cf4979d29422b0b419660534a6f9275ea12c73a411815e2c0af5033e12":
         raise ValueError(f"{path}: wrong reference manifest sha256")
     cases = _select(json.loads(data, object_pairs_hook=_unique), [])
     return {f.path: (f.size, f.digest) for files in cases.values() for f in files}
