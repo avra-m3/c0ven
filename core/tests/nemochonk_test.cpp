@@ -12,11 +12,35 @@
 
 #include "api/model.h"
 #include "load/direct.h"
+#include "load/safetensors.h"
+#include "models/nemochonk/model.h"
 #include "models/nemochonk/weights.h"
 #include "quant.h"
 #include "test_util.h"
 
 namespace {
+
+void check_params(const std::filesystem::path &dir) {
+  engine::SafetensorsSource source(dir);
+  EXPECT(engine::nemochonk::matches_model(source), "factory refused snapshot");
+  auto &retention = source.params.object.at("residual").object.at("wide_residual").object.at("retention").object;
+  auto reject = [&] {
+    EXPECT(!engine::nemochonk::matches_model(source), "factory accepted invalid max_forget");
+    try {
+      engine::nemochonk::open(source, {});
+      EXPECT(false, "opened Nano with invalid max_forget");
+    } catch (const std::runtime_error &e) {
+      EXPECT(std::string(e.what()).find("params.json") != std::string::npos,
+             "invalid max_forget passed parameter checks: %s", e.what());
+    }
+  };
+  for (const char *bad : {"null", "false", "\"0.1\"", "1e100"}) {
+    retention.at("max_forget") = engine::parse_json(bad);
+    reject();
+  }
+  retention.erase("max_forget");
+  reject();
+}
 
 void check_expert(const engine::nemochonk::Weights &weights, const std::filesystem::path &dir) {
   const auto &w1 = weights.tensors.at("layers.5.experts.0.w1.weight");
@@ -51,6 +75,7 @@ int main() {
   const char *path = std::getenv("FLASH_NANO_DIR");
   if (!path || !*path) return test::skip("set FLASH_NANO_DIR to the Nano snapshot");
   const std::filesystem::path dir(path);
+  check_params(dir);
   const auto weights = engine::nemochonk::load_weights(path);
   EXPECT(weights.paths.size() == 4, "wrong shard count");
   std::array<uint64_t, 257> counts{}, bytes{};

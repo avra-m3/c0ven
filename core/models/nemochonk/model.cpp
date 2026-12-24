@@ -7,6 +7,7 @@
 #include <charconv>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1533,8 +1534,16 @@ class Nano final : public Model, public NativeDraft {
 };
 }  // namespace
 
+bool matches_model(const SafetensorsSource &src) {
+  if (!matches(src)) return false;
+  const auto *retention = src.params.at("residual").at("wide_residual").find("retention");
+  const auto *forget = retention ? retention->find("max_forget") : nullptr;
+  return forget && forget->kind == Json::Kind::Number && std::isfinite(float(forget->number));
+}
+
 static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &opt, bool draft) {
   const auto start = std::chrono::steady_clock::now();
+  if (!matches_model(src)) throw std::runtime_error("params.json: expected Nano parameters with numeric max_forget");
   const auto w = load_weights(src, draft);
   if (!opt.routing_profile) throw std::runtime_error("Nano requires a measured routing profile");
   const uint64_t pool = opt.kv_pages ? uint64_t(opt.kv_pages) * KV_PAGE_CELLS : uint64_t(opt.slots) * opt.max_ctx;
@@ -1603,7 +1612,9 @@ Batch replay_draft(const SafetensorsSource &src, const Options &opt, const uint1
   constexpr uint32_t depths = 3;
   if (rows < 2 || rows > opt.max_ctx || opt.max_ctx - rows < depths - 1)
     throw std::invalid_argument("draft replay needs history and room for three predictions");
-  if (rows - 1 > opt.prompt_chunk || opt.max_cards != 2 || src.params.at("mtp").at("depth").number != depths) unsupported();
+  const auto &depth = src.params.at("mtp").at("depth");
+  if (rows - 1 > opt.prompt_chunk || opt.max_cards != 2 || depth.kind != Json::Kind::Number || depth.number != depths)
+    unsupported();
   for (uint32_t i = 0; i <= rows; ++i)
     if (uint32_t(tokens[i]) >= V) throw std::invalid_argument("invalid draft input token");
   auto model = build(src, opt, true);

@@ -21,6 +21,8 @@ struct NativeDraft {
 // The model's native MTP hooks; throws std::bad_cast for a model that is not Nano.
 NativeDraft &native_draft(Model &model);
 
+// The loader's target architecture and the parameters read by the forward pass.
+bool matches_model(const SafetensorsSource &source);
 std::unique_ptr<Model> open(const SafetensorsSource &source, const Options &opt);
 
 // Offline target verification on two cards. Requires the draft placement and its
