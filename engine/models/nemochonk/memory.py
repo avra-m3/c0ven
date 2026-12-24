@@ -6,7 +6,7 @@ from dataclasses import replace
 
 from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS
-from engine.memory_plan import GIB, MemoryPlan, ModelMemory, PlanError, PlanOptions, plan
+from engine.memory_plan import ARENA_PIECE, GIB, MemoryPlan, ModelMemory, PlanError, PlanOptions, plan
 from engine.models.nemochonk.split import bytes_per_card
 from engine.models.nemochonk.tensors import TensorTable
 
@@ -159,6 +159,7 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
         ngram_bytes=0,
         ssd_tier=True,
         ssd_headroom=5 * GIB,
+        arena_piece_payload=ARENA_PIECE // expert_bytes * expert_bytes,
         ssd_staging_ring=routes * aligned + (len(layers) * _PACKET if cards == 2 else 0),
         prompt_host_ring=routes * aligned,
         prompt_staging_per_card=routes * (expert_bytes // cards),

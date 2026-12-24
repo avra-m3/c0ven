@@ -9,10 +9,14 @@ import os
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, NamedTuple
+from unittest.mock import patch
 
 import pytest
 
+from engine import process
 from engine.api.interface import PAGE_CELLS, OpenConfig, SplitKind
+from engine.api.mock import MockEngine
+from engine.host import Card, Host
 from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.nemochonk.memory import memory_plan, model_memory
 from engine.models.nemochonk.setup import MAX_SERVE_CARDS, draft_dir, open_config
@@ -318,11 +322,33 @@ def test_split_decode_budget(nano: Path):
     assert current.host_bytes <= options.host_memory - 5 * GIB
 
 
+def test_arena_fallback(nano: Path):
+    card = Card("B60", "0000:01:00.0", 24 * GIB, 0xE211, 0, 20, 4, 8, 16 * 10**9)
+    machine = Host(32 * GIB, 12 * GIB, None, None, None, None, 8, None, 8, frozenset(), "", 8 * GIB, GIB)
+    mock = MockEngine()
+    with (
+        patch("engine.host.read", return_value=machine),
+        patch("engine.api.native.cards", return_value=[card]),
+        patch("engine.host.slot_link", return_value=card),
+        patch("engine.process.make_engine", return_value=mock),
+        patch("engine.process.cache_dir", return_value=None),
+        patch("engine.process.serve", return_value=0) as serve,
+    ):
+        assert process.main(["--model", str(nano), "--context", "2052", "--hugepages"]) == 0
+    check = serve.call_args.kwargs["check_loaded"]
+    facts = mock.open(serve.call_args.args[1])
+    assert check(facts) is not None
+    assert check(replace(facts, arena_huge_bytes=7 * GIB)) is not None
+    assert check(replace(facts, arena_huge_bytes=8 * GIB)) is None
+
+
 def test_huge_page_budget(nano: Path):
     opts = PlanOptions(cards=1, context=2052, usable_vram=24 * GIB, host_memory=12 * GIB, hugetlb_pool=8 * GIB)
     config, mp = open_config(nano, opts)
     assert mp.host_bytes <= 7 * GIB
     assert mp.host_bytes + mp.arena_reserved_bytes > 12 * GIB
+    # A 1 GiB piece holds 321 whole experts. Its 832 KiB tail cannot cover another expert.
+    assert mp.arena_reserved_bytes == 8 * 321 * 3_342_336
     assert config.hugetlb_arena
     assert config.huge_fallback_bytes == 7 * GIB - mp.host_bytes
 

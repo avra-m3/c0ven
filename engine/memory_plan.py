@@ -128,8 +128,12 @@ class ModelMemory:
     """Charge main KV host backing only when the pool exceeds the native resident allocation."""
     ssd_headroom: int | None = None
     """Required free host bytes after planning, separate from --ram-max. None keeps the default SSD arena margin."""
+    arena_piece_payload: int = ARENA_PIECE
+    """Expert bytes usable in one arena piece, excluding any tail a whole expert cannot fit."""
 
     def __post_init__(self) -> None:
+        if not 0 < self.arena_piece_payload <= ARENA_PIECE:
+            raise ValueError("invalid arena piece payload")
         if self.ssd_headroom is not None and (not self.ssd_tier or self.ssd_headroom < 0):
             raise ValueError("an explicit host floor needs an SSD tier and a nonnegative byte count")
         if self.card_weights and len(self.card_weights) != self.cards:
@@ -334,6 +338,8 @@ class MemoryPlan:
     """Host floor in bytes, or None for the default SSD arena margin."""
     shared_kv_per_card: int = 0
     """Device KV bytes shared by all slots, included in reserve_per_card but not reserve_per_sequence."""
+    arena_piece_payload: int = ARENA_PIECE
+    """As ModelMemory.arena_piece_payload."""
 
     @property
     def ordinary_host_limit(self) -> int | None:
@@ -354,9 +360,11 @@ class MemoryPlan:
     def arena_reserved_bytes(self) -> int:
         """The part of the arena in reserved huge pages (PlanOptions.hugetlb_pool): the core's whole pieces that fit
         in them."""
-        if self.options.hugetlb_pool is None:
-            return 0
-        return min(self.arena_bytes, self.options.hugetlb_pool // ARENA_PIECE * ARENA_PIECE)
+        return self.arena_payload(self.options.hugetlb_pool or 0)
+
+    def arena_payload(self, mapped_bytes: int) -> int:
+        """Planned expert bytes backed by the first mapped_bytes of whole arena pieces."""
+        return min(self.arena_bytes, mapped_bytes // ARENA_PIECE * self.arena_piece_payload)
 
     @property
     def arena_bound_bytes(self) -> int:
@@ -378,7 +386,7 @@ class MemoryPlan:
         if pool is None:
             return 0
         bound = self.arena_bound_bytes
-        pieces = -(-bound // ARENA_PIECE) + 1 if bound else 0
+        pieces = -(-bound // self.arena_piece_payload) + 1 if bound else 0
         return min(pool // ARENA_PIECE * ARENA_PIECE, pieces * ARENA_PIECE)
 
     @property
@@ -710,7 +718,7 @@ def _fill(budget: int, sizes: Sequence[int], caps: Sequence[int]) -> tuple[int, 
 def _arena_budget(m: ModelMemory, o: PlanOptions, pinned_outside_arena: int) -> int:
     """What a model with an SSD tier may give its arena: the reserved huge pages' whole pieces, and what the host can
     spare; the host's part is 0 when it has none to spare, or is not known."""
-    reserved = (o.hugetlb_pool or 0) // ARENA_PIECE * ARENA_PIECE
+    reserved = (o.hugetlb_pool or 0) // ARENA_PIECE * m.arena_piece_payload
     limit = _plan_limit(m, o)
     if limit is None:
         return reserved
@@ -873,6 +881,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         expert_bytes=m.expert_bytes,
         ngram_row_bytes=m.ngram_row_bytes,
         ssd_headroom=m.ssd_headroom,
+        arena_piece_payload=m.arena_piece_payload,
     )
     if o.kv_hugetlb or o.checkpoint_hugetlb:
         # A caller can reuse the probe's budgets after changing the context, slots or checkpoint count.

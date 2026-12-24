@@ -712,6 +712,11 @@ def main(argv: list[str] | None = None) -> int:
 
     def check_hugetlb_fallback(facts: EngineFacts) -> str | None:
         fell_back = 0
+        if config.fixed_placement and plan.tiers is not None:
+            short = plan.arena_reserved_bytes - plan.arena_payload(facts.arena_huge_bytes)
+            if short > 0:
+                log.warning("--hugepages: %.2f GiB of arena payload fell back to ordinary memory", short / GIB)
+                fell_back += short
         if config.kv_hugetlb > 0 and facts.kv_huge_bytes == 0:
             log.warning(
                 "--hugepages: streamed KV fell back from reserved huge pages to ordinary pinned host memory (%.2f GiB)",
