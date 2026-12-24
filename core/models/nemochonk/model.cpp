@@ -1451,15 +1451,18 @@ class Nano final : public Model, public NativeDraft {
         throw std::invalid_argument("duplicate Nano page");
       mixers.set_pages(s, first, p, n);
       pages.swap(next);
-      return;
+    } else {
+      mixers.set_pages(s, first, p, n);
     }
-    mixers.set_pages(s, first, p, n);
+    // A plan can reset the new occupant before applying the old one's unmap.
+    if (!first && n) slots[s].admitted = true;
   }
   bool private_prefix_tail() const override { return !history.empty(); }
   void unmap_pages(uint32_t s, uint32_t first) override {
     auto lock = audit_lock();
     if (slots.at(s).pending || verifying) throw std::invalid_argument("uncommitted Nano window");
     mixers.unmap_pages(s, first);
+    if (!first) slots[s].admitted = false;
     if (!history.empty() && history[s].pages.size() > first) history[s].pages.resize(first);
   }
   uint32_t kv_pages() const override { return mixers.kv_pages(); }

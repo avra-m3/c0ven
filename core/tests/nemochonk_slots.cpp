@@ -136,6 +136,14 @@ void prompt_windows(Model &m, Trace &trace) {
   require(cp.save(0, pos) == expected, "checkpoint buffer restore");
   m.free_checkpoints(buffers);
   require(!m.info().checkpoint_huge_bytes && buffers.empty(), "checkpoint buffer release");
+
+  // With peer auditing on, the next forward must not hash the released prefix.
+  m.reset_slot(1);
+  m.unmap_pages(0, 0);
+  m.set_pages(1, 0, pages, 1);
+  const StepIn next{1, 0, 100};
+  trace.record(m.step(&next, 1));
+  m.unmap_pages(1, 0);
 }
 
 void exercise(Model &m, Trace &trace) {
