@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "models/nemochonk/router.h"
+#include "models/nemochonk/rows.h"
 #include "moe_tile.h"
 #include "quant.h"
 #include "step/width.h"
@@ -89,8 +90,9 @@ Experts::~Experts() = default;
 void Experts::record_draft(ze::List &list, const uint8_t *cache, uint32_t rows, const uint32_t *slots,
                            const int32_t *ids, const uint16_t *input, float *output, uint8_t *mask) {
   auto &s = *scratch_;
+  if (!rows || rows > s.capacity / ranks || list.card() != s.card)
+    throw std::invalid_argument("invalid Nano draft batch");
   const uint32_t n = rows * ranks;
-  if (!n || n > s.capacity || list.card() != s.card) throw std::invalid_argument("invalid Nano draft batch");
   auto *packed = s.device.get() + s.capacity * s.local_hidden * sizeof(float);
   auto *num = reinterpret_cast<uint32_t *>(packed + s.capacity * s.local_hidden * sizeof(uint16_t));
   auto *asg = num + 1;
@@ -105,6 +107,8 @@ void Experts::record_draft(ze::List &list, const uint8_t *cache, uint32_t rows, 
 void Experts::record_decode(ze::List &list, const uint8_t *cache, uint32_t rows, const uint32_t *slots, const int32_t *ids,
                             const uint16_t *input, float *output, uint8_t *mask, uint32_t *request) {
   auto &s = *scratch_;
+  if (!rows || rows > kRows || rows > s.capacity / ranks || list.card() != s.card)
+    throw std::invalid_argument("invalid Nano decode batch");
   auto *packed_in = s.device.get();
   auto *packed_h = s.device.get() + s.capacity * s.local_hidden * sizeof(float);
   auto *num = reinterpret_cast<uint32_t *>(s.device.get() + s.capacity * s.local_hidden *

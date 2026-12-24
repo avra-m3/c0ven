@@ -133,7 +133,7 @@ struct Lane {
       : Lane(rt, r, rows, card, split, StageBuffers::batches(r.hc.weights.backing().capacity())) {}
 
   Lane(ze::Runtime &rt, Router r, uint32_t rows, uint32_t card, bool split, uint32_t batches)
-      : router(r), cap((rows + 7) / 8 * 8), b{rt, card, {}}, gpu(rt, r.hc.lib, card, rows, split),
+      : router(r), cap((rows + 7) / 8 * 8), b{rt, card, {}}, gpu(rt, r.hc.lib, card, cap, split),
         stage(rt, card, b.alloc<uint8_t>(StageBuffers::bytes / (split ? 2 : 1)),
               b.alloc<uint64_t>(3 * batches, true), batches),
         products(b.alloc<float>(cap * (K * D + (split ? E : 0)))),
@@ -653,7 +653,7 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
     std::copy_n(forced->ids, rows * K, p.forced_ids);
     std::copy_n(forced->weights, rows * K, p.forced_weights);
   }
-  *m.counts = rows;
+  chain.decode_rows(m.counts, rows);
   const auto prefix = "layers." + std::to_string(layer) + ".";
   p.request = p.answer = p.stuck[0] = p.stuck[1] = 0;
   chain.await_answer(p.answer);
@@ -708,7 +708,7 @@ void Moe::record_draft(Pair &chain, uint32_t round, IO first, IO second, uint32_
   auto &m = *impl_;
   if (!m.draft_slots || !m.draft_cache[0] || !m.draft_cache[1] || round >= rounds || !rows || rows > kRows)
     throw std::invalid_argument("invalid Nano draft MoE record");
-  *m.counts = rows;
+  chain.decode_rows(m.counts, rows);
   const auto prefix = layer_prefix(draft_layer);
   for (unsigned c = 0; c < 2; ++c) {
     auto &l = c ? *m.second : m.first;
@@ -733,10 +733,14 @@ void Moe::record_draft(Pair &chain, uint32_t round, IO first, IO second, uint32_
   }
 }
 
-void Moe::prepare_draft(uint32_t rows) { *impl_->counts = rows; }
+void Moe::prepare_draft(uint32_t rows) {
+  if (!impl_->draft_slots || !rows || rows > kRows) throw std::invalid_argument("invalid Nano draft replay");
+  *impl_->counts = rows;
+}
 
 void Moe::prepare_decode(uint32_t rows, bool timed) {
   auto &m = *impl_;
+  if (!m.packets || !rows || rows > kRows) throw std::invalid_argument("invalid Nano decode replay");
   *m.counts = rows;
   for (uint32_t i = 0; i < layers; ++i) {
     auto &p = m.packets[i];

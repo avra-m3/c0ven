@@ -48,6 +48,8 @@ class Pair {
   uint64_t mask_[2];
   std::vector<std::function<void()>> deferred_;
   std::vector<uint32_t *> answers_;
+  const uint32_t *counts_ = nullptr;
+  uint32_t rows_ = 0;
 
  public:
   Pair(ze::Runtime &rt, ze::Library &lib, uint32_t rounds)
@@ -62,7 +64,14 @@ class Pair {
   void after(std::function<void()> f) { deferred_.push_back(std::move(f)); }
   // Replays use the same host doorbells until the next recording.
   void await_answer(uint32_t &word) { answers_.push_back(&word); }
+  // Cached lists bake the row count into their launches but borrow a shared live count.
+  void decode_rows(uint32_t *counts, uint32_t rows) {
+    if (counts_ && (counts_ != counts || rows_ != rows)) throw std::invalid_argument("mixed Nano decode rows");
+    counts_ = counts;
+    *counts = rows_ = rows;
+  }
   void begin() {
+    counts_ = nullptr;
     answers_.clear();
     deferred_.clear();
     first_.reset_list();
@@ -86,6 +95,7 @@ class Pair {
     replay_submit();
   }
   void replay_submit() {
+    if (counts_ && *counts_ != rows_) throw std::invalid_argument("Nano replay row count mismatch");
     submit_lists(&events_, 2, [&](uint32_t c) -> ze::List & { return list(c); }, [] {}, [&](uint32_t) {
       for (auto *word : answers_) cpu::publish_answer(*word, 1);
       return true;

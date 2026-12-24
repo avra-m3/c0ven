@@ -1,0 +1,160 @@
+// Record Nano MoE lists against a CPU allocation tracker. No kernel executes.
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include "models/nemochonk/experts.h"
+#include "models/nemochonk/moe.h"
+#include "models/nemochonk/pair.h"
+#include "moe_tile.h"
+#include "test_util.h"
+
+namespace {
+using namespace engine;
+using namespace engine::nemochonk;
+
+std::map<uintptr_t, size_t> regions;
+std::string kernel;
+unsigned groups;
+
+template <class F>
+void invalid(F f, const char *what) {
+  try {
+    f();
+    EXPECT(false, "accepted %s", what);
+  } catch (const std::invalid_argument &) {
+  }
+}
+
+// Alias all expert planes in a sparse shard. Only the trunk is loaded at open.
+Residency weights(ze::Runtime &rt) {
+  char path[] = "moe-test.XXXXXX";
+  const int fd = mkstemp(path);
+  EXPECT(fd >= 0 && !ftruncate(fd, Experts::slot_bytes), "create shard");
+  close(fd);
+  struct File {
+    const char *path;
+    ~File() { unlink(path); }
+  } file{path};
+  Weights w{{path}, {}};
+  std::vector<LayerPlan> plan;
+  std::vector<SplitTensor> split;
+  w.tensors["norm"] = {QT_BF16, {1}, {0, 0, 2}, {}, {}};
+  split.push_back({"norm", 1, 2, 2});
+  for (unsigned l = 0; l < Moe::layers; ++l) {
+    plan.push_back({l, 0, 0, Router::experts});
+    for (unsigned id = 0; id < Router::experts; ++id) {
+      const auto base = layer_prefix(l) + "experts." + std::to_string(id);
+      const auto a = base + ".w1.weight", b = base + ".w2.weight";
+      const DiskSpan codes{0, 0, 1572864}, scales{0, 1572864, 98304};
+      w.tensors[a] = {QT_MXFP4, {4096, 768}, codes, scales, {}, SplitAxis::rows};
+      w.tensors[b] = {QT_MXFP4, {768, 4096}, codes, scales, {}, SplitAxis::columns};
+      split.push_back({a, 1, 786432, 786432});
+      split.push_back({a + "_scale", 1, 49152, 49152});
+      split.push_back({b, 768, 1024, 2048});
+      split.push_back({b + "_scale", 768, 64, 128});
+    }
+  }
+  return Residency(rt, w, plan, split);
+}
+
+void capacity(ze::Runtime &rt, Router router, Residency &w) {
+  auto &lib = router.hc.lib;
+  Pair pair(rt, lib, Moe::rounds);
+  Moe moe(rt, router, w, 1, 1);
+  pair.begin();
+  moe.record(pair, 0, 0, 0, {}, {}, nullptr, false, 8);
+  EXPECT(groups == 2, "missing decode on one or both cards");
+  pair.close();
+  moe.prepare_decode(1, false);
+  invalid([&] { pair.replay_submit(); }, "replay with another list's row count");
+  for (auto n : {0u, 9u, UINT32_MAX}) {
+    invalid([&] { moe.prepare_decode(n, false); }, "decode replay rows");
+    invalid([&] { moe.prepare_draft(n); }, "draft replay rows");
+  }
+  Experts one(rt, lib, 0, 1);
+  for (auto n : {0u, 2u, 0x80000001u})
+    invalid([&] { one.record_decode(pair.list(0), nullptr, n, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr); },
+            "oversized decode");
+  invalid([&] { one.record_decode(pair.list(1), nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr); },
+          "wrong decode card");
+}
+}  // namespace
+
+ze_result_t ZE_APICALL zeEventHostReset(ze_event_handle_t) { return ZE_RESULT_SUCCESS; }
+ze_result_t ZE_APICALL zeEventHostSignal(ze_event_handle_t) { return ZE_RESULT_SUCCESS; }
+
+namespace engine::ze {
+Runtime::Runtime(uint32_t n) : cards_(n), device_bytes_(n) {}
+Runtime::~Runtime() { EXPECT(regions.empty(), "leaked allocations"); }
+void *Runtime::alloc_host(size_t bytes, size_t) {
+  void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  EXPECT(p != MAP_FAILED, "mmap %zu", bytes);
+  regions.emplace(uintptr_t(p), bytes);
+  return p;
+}
+void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) {
+  device_bytes_[c] += bytes;
+  return alloc_host(bytes);
+}
+void Runtime::free(void *p) {
+  EXPECT(!munmap(p, regions.at(uintptr_t(p))), "munmap");
+  regions.erase(uintptr_t(p));
+}
+Library::Library(Runtime &rt) : rt_(rt) {}
+bool Library::peer_access() { return true; }
+Module::~Module() = default;
+ze_kernel_handle_t Library::get(uint32_t, const std::string &, const std::string &name) {
+  kernel = name;
+  return nullptr;
+}
+EventPool::EventPool(Runtime &, uint32_t n, bool) : events_(n, reinterpret_cast<ze_event_handle_t>(this)) {}
+EventPool::~EventPool() = default;
+void check(ze_result_t r, const char *what) { EXPECT(r == ZE_RESULT_SUCCESS, "%s", what); }
+bool queue_stuck() { return false; }
+void mark_stuck() { EXPECT(false, "unexpected stuck queue"); }
+List::List(Runtime &rt, uint32_t c, Kind k, bool, bool order)
+    : rt_(rt), card_(c), ordinal_(0), kind_(k), in_order_(order) {}
+List::~List() = default;
+void List::reset_list() {}
+void List::close() {}
+void List::execute() {}
+void List::synchronize() {}
+void List::barrier() {}
+void List::timestamp(uint64_t *) {}
+void List::signal(ze_event_handle_t) {}
+void List::wait(std::initializer_list<ze_event_handle_t>) {}
+void List::fill(void *, const void *, size_t, size_t) {}
+void List::copy_rows(void *, size_t, const void *, size_t, size_t, size_t) {
+  EXPECT(false, "unexpected pitched copy");
+}
+void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t, std::initializer_list<ze_event_handle_t>) {
+  std::memcpy(dst, src, bytes);
+}
+void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t, uint32_t, uint32_t,
+                  uint32_t, uint32_t, uint32_t, ze_event_handle_t, std::initializer_list<ze_event_handle_t>) {
+  if (kernel != "moe_decode_groups") return;
+  ++groups;
+  const auto n = *static_cast<const uint32_t *>(args.begin()[3].value);
+  const auto count = uintptr_t(*static_cast<uint32_t *const *>(args.begin()[6].value));
+  const auto out = uintptr_t(*static_cast<uint32_t *const *>(args.begin()[8].value));
+  const auto &[base, bytes] = *std::prev(regions.upper_bound(count));
+  EXPECT(out + n * sizeof(MoeGroup) <= base + bytes, "%u decode assignments need %zu metadata bytes, have %zu",
+         n, out + n * sizeof(MoeGroup) - count, base + bytes - count);
+}
+}  // namespace engine::ze
+
+int main() {
+  ze::Runtime rt(2);
+  ze::Library lib(rt);
+  auto w = weights(rt);
+  for (unsigned l = 0; l < Moe::layers; ++l)
+    for (auto suffix : {"shortcut_moe_reader.read_logit", "shortcut_moe_pre_norm.weight", "gate.weight",
+                        "router_biases", "routed_expert_down_proj.weight", "routed_expert_up_proj.weight",
+                        "routed_expert_norm.weight", "ffn_connection.reader.read_logit", "ffn_norm.weight",
+                        "shared_experts.w1.weight", "shared_experts.w2.weight"})
+      w.trunk[layer_prefix(l) + suffix] = w.trunk.at("norm");
+  w.trunk1 = w.trunk;
+  w.draft_experts.assign(w.experts.begin(), w.experts.begin() + Router::experts);
+  Router router{{lib, w, 0, Router::E, 3, 1e-5f, 1.f}, 1.f};
+  capacity(rt, router, w);
+}
