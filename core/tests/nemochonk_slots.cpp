@@ -129,8 +129,11 @@ void prompt_windows(Model &m, Trace &trace) {
   Checkpoints cp{m};
   const auto expected = cp.save(0, pos);
   std::vector<uint8_t *> buffers;
+  const auto mapped = m.info().huge_pages_mapped_bytes;
+  require(mapped == m.info().arena_huge_bytes && !m.info().kv_huge_bytes, "unexpected Nano host mappings");
   m.alloc_checkpoints(1, cp.bytes, buffers);
   if (std::getenv("NANO_TEST_CHECKPOINT_HUGE")) require(m.info().checkpoint_huge_bytes >= cp.bytes, "missing slab");
+  require(m.info().huge_pages_mapped_bytes >= mapped + m.info().checkpoint_huge_bytes, "missing checkpoint mapping");
   m.save_slot(0, buffers.at(0));
   require(!std::memcmp(expected.data(), buffers[0], cp.bytes), "checkpoint buffer differs from pinned save");
   m.reset_slot(0);
@@ -138,7 +141,8 @@ void prompt_windows(Model &m, Trace &trace) {
   m.load_slot(0, buffers[0]);
   require(cp.save(0, pos) == expected, "checkpoint buffer restore");
   m.free_checkpoints(buffers);
-  require(!m.info().checkpoint_huge_bytes && buffers.empty(), "checkpoint buffer release");
+  require(!m.info().checkpoint_huge_bytes && m.info().huge_pages_mapped_bytes == mapped && buffers.empty(),
+          "checkpoint buffer release");
 
   // With peer auditing on, the next forward must not hash the released prefix.
   m.reset_slot(1);

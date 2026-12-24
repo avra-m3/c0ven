@@ -180,12 +180,11 @@ class NanoDrafter final : public Drafter {
 
 class Nano final : public Model, public NativeDraft {
   ze::Runtime rt;
-  HostPool host_pool;
-  Checkpoints checkpoints;
   ze::Library lib{rt};
   ze::List list{rt, 0, ze::List::immediate};
   std::optional<ze::List> peer_trace;
   Residency weights;
+  Checkpoints checkpoints;
   Connections hc;
   std::optional<Pair> pair;
   using Recordings = std::array<std::unique_ptr<Pair>, kRows>;
@@ -1164,8 +1163,8 @@ class Nano final : public Model, public NativeDraft {
   Nano(const SafetensorsSource &src, const Options &o, const Weights &w, const std::vector<LayerPlan> &plan,
        std::ifstream &profile, bool draft)
       : rt(1, [&](uint32_t visible) { return active_cards(o.max_cards, visible, draft); }),
-        checkpoints{host_pool, o.checkpoint_huge_bytes, o.huge_fallback_bytes},
-        weights(rt, w, plan, read_split(profile, rt.ncards(), o.kv_pages)),
+        weights(rt, w, plan, read_split(profile, rt.ncards(), o.kv_pages), o.anon_arena && o.hugetlb_arena),
+        checkpoints{weights.host_pool(), o.checkpoint_huge_bytes, o.huge_fallback_bytes},
         hc{lib,
            weights,
            0,
@@ -1242,6 +1241,7 @@ class Nano final : public Model, public NativeDraft {
     flush();
     load.vocab = V;
     load.arena_anon = true;
+    weights.report_huge_pages(load);
     // The draft bank is fixed. Only target experts can move to the host or disk.
     uint64_t cached = 0;
     for (const auto &p : plan) {
@@ -1549,7 +1549,7 @@ class Nano final : public Model, public NativeDraft {
   void save_slot(uint32_t s, uint8_t *dst) override {
     if (!dst || slots.at(s).pending) throw std::invalid_argument("invalid Nano checkpoint");
     auto *saved = dst;
-    if (checkpoints.bounce && host_pool.contains(dst)) dst = checkpoints.bounce;
+    if (checkpoints.bounce && checkpoints.pool.contains(dst)) dst = checkpoints.bounce;
     const auto position = slots[s].position;
     mixers.save(s, dst);
     if (!history.empty()) {
@@ -1567,7 +1567,7 @@ class Nano final : public Model, public NativeDraft {
   void load_slot(uint32_t s, const uint8_t *src) override {
     auto lock = audit_lock();
     if (!src || slots.at(s).pending) throw std::invalid_argument("invalid Nano restore");
-    if (checkpoints.bounce && host_pool.contains(src)) {
+    if (checkpoints.bounce && checkpoints.pool.contains(src)) {
       std::memcpy(checkpoints.bounce, src, slot_state_bytes());
       src = checkpoints.bounce;
     }

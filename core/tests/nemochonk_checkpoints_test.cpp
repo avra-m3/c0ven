@@ -22,7 +22,7 @@ struct Pinned {
 int main() {
   using namespace engine;
   constexpr size_t page = 4096, bytes = 257;
-  bool fail = true;
+  bool fail = false;
   HostPool::Hooks hooks{
       .huge_page_size = page,
       .map = [&](void *, size_t n, int prot, int) {
@@ -30,12 +30,14 @@ int main() {
       },
       .unmap = [](void *p, size_t n) { return munmap(p, n); }};
   HostPool pool(hooks);
+  EXPECT(pool.alloc_arena_piece(page, 0), "missing arena piece");
+  fail = true;
   nemochonk::Checkpoints cp{pool, page, 0};
   LoadInfo info;
   std::vector<uint8_t *> ptrs;
   Pinned rt;
   cp.allocate(rt, info, 0, bytes, ptrs);
-  EXPECT(ptrs.empty() && !rt.allocations, "empty checkpoint pool");
+  EXPECT(ptrs.empty() && !rt.allocations && info.huge_pages_mapped_bytes == page, "empty checkpoint pool");
   try {
     cp.allocate(rt, info, 2, bytes, ptrs);
     EXPECT(false, "zero fallback allowed %u pinned allocations", rt.allocations);
@@ -51,7 +53,8 @@ int main() {
   }
   cp.fallback = 1024;
   cp.allocate(rt, info, 2, bytes, ptrs);
-  EXPECT(rt.allocations == 2 && !info.checkpoint_huge_bytes, "ordinary fallback");
+  EXPECT(rt.allocations == 2 && !info.checkpoint_huge_bytes && info.huge_pages_mapped_bytes == page,
+         "ordinary fallback");
   cp.release(rt, info, ptrs);
   EXPECT(rt.released == 2 && ptrs.empty(), "release fallback");
   fail = false;
@@ -59,9 +62,11 @@ int main() {
   cp.allocate(rt, info, 2, bytes, ptrs);
   EXPECT(ptrs.size() == 2 && ptrs[1] - ptrs[0] == 512 && cp.pool.contains(ptrs[1]), "slot alignment");
   EXPECT(cp.bounce && rt.allocations == 3, "expected one pinned staging buffer");
-  EXPECT(info.checkpoint_huge_bytes == 1024 && pool.total_mapped_bytes() == page, "checkpoint accounting");
+  EXPECT(info.checkpoint_huge_bytes == 1024 && info.huge_pages_mapped_bytes == 2 * page &&
+             pool.total_mapped_bytes() == 2 * page, "checkpoint accounting");
   cp.release(rt, info, ptrs);
-  EXPECT(!cp.bounce && rt.released == 3 && !info.checkpoint_huge_bytes && !pool.total_mapped_bytes(),
+  EXPECT(!cp.bounce && rt.released == 3 && !info.checkpoint_huge_bytes && info.huge_pages_mapped_bytes == page &&
+             pool.total_mapped_bytes() == page,
          "release checkpoint slab");
   cp.budget = 0;
   cp.allocate(rt, info, 1, bytes, ptrs);
@@ -74,7 +79,8 @@ int main() {
       cp.allocate(rt, info, 2, bytes, ptrs);
       EXPECT(false, "expected pinning failure");
     } catch (const std::bad_alloc &) {
-      EXPECT(rt.released == rt.allocations && ptrs.empty() && !pool.total_mapped_bytes(), "failed allocation leaked");
+      EXPECT(rt.released == rt.allocations && ptrs.empty() && !info.checkpoint_huge_bytes &&
+                 info.huge_pages_mapped_bytes == page && pool.total_mapped_bytes() == page, "failed allocation leaked");
     }
   }
 }
