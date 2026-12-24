@@ -418,6 +418,10 @@ class NativeEngine:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, f"{config.slots} slots > {abi.MAX_STEP_SLOTS}")
         if config.max_cards > abi.MAX_CARDS:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, abi.too_many_cards_error(config.max_cards))
+        if not 0 <= config.prompt_chunk < 1 << 32 or config.prompt_chunk % 64:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "prompt_chunk must be a uint32 multiple of 64")
+        if not 0 <= config.draft_max <= 7:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "draft_max must be between 0 and 7")
         self._model_path = config.shard_paths[0].encode()
         self._private_prefix_tail = config.private_prefix_tail
         c = abi.CConfig()

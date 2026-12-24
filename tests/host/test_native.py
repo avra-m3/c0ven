@@ -688,6 +688,23 @@ def test_fixed_work_option_reaches_the_core(monkeypatch: pytest.MonkeyPatch, fix
     assert process.main([*args, "--fixed-work"] if fixed else args) == 0
 
 
+def test_open_config_keeps_the_positional_private_prefix_tail():
+    required = (("m.gguf",), (), 1, 4096, 1024, 4, 0, 0, 0, (EOS,), VOCAB)
+    config = OpenConfig(*required, False, False, "", "", False, 0, False, 0, 0, 0, None, 0, False, True)
+    assert config.private_prefix_tail is True
+    assert config.prompt_chunk == 0
+
+
+@pytest.mark.parametrize(("chunk", "drafts"), [(-64, 0), (1 << 32, 0), (65, 0), (0, -1), (0, 8), (0, (1 << 32) + 1)])
+def test_invalid_open_limits_never_reach_the_core(chunk: int, drafts: int):
+    fake = FakeCore()
+    config = replace(open_config(), shard_paths=("m.gguf",), prompt_chunk=chunk, draft_max=drafts)
+    with pytest.raises(EngineError, match="prompt_chunk" if chunk else "draft_max") as error:
+        NativeEngine(core=fake).open(config)
+    assert error.value.code is ErrorCode.INVALID_ARGUMENT
+    assert fake.config is None
+
+
 def test_open_asks_for_the_arena_in_reserved_huge_pages():
     fake = FakeCore()
     NativeEngine(core=fake).open(
