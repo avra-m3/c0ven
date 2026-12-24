@@ -11,6 +11,8 @@ namespace {
 
 bool probe_result, expect_peer;
 unsigned probes, copies, stores;
+const uint32_t *table;
+uint32_t stride;
 std::string kernel;
 struct Region {
   int card;
@@ -93,6 +95,10 @@ void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t even
 }
 void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t, uint32_t, uint32_t,
                   uint32_t, uint32_t, uint32_t, ze_event_handle_t, std::initializer_list<ze_event_handle_t>) {
+  if (kernel == "attn_store") {
+    table = *static_cast<const uint32_t *const *>(args.begin()[4].value);
+    stride = *static_cast<const uint32_t *>(args.begin()[5].value);
+  }
   if (kernel != "mv_xmx_bf16_ks" && kernel != "gemm") return;
   const auto &y2 = args.begin()[kernel == "gemm" ? 12 : 13];
   const void *peer;
@@ -142,6 +148,36 @@ void exchanges(bool disabled, bool available) {
          stores, copies);
 }
 
+void page_classes(uint32_t cards, uint32_t expected) {
+  ze::Runtime rt(cards);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, 2052, 8, 3);
+  EXPECT(m.pages_per_slot() == expected, "%u cards: got %u pages per slot, expected %u",
+         cards, m.pages_per_slot(), expected);
+  EXPECT(m.kv_pages() == 3 * expected, "wrong standalone pool size");
+  std::vector<uint16_t> a(8 * GDP::E), b(a.size());
+  table = nullptr;
+  if (cards == 2)
+    m.run_pair(0, 2051, 1, false, a.data(), b.data(), a.data(), b.data(), 2);
+  else
+    m.run(0, 2051, 1, false, a.data(), b.data(), nullptr, 2);
+  EXPECT(table && stride == expected, "wrong device table stride");
+  for (uint32_t i = 0; i < expected; ++i)
+    EXPECT(table[i] == 2 * expected + i, "wrong standalone mapping at %u", i);
+  const uint32_t id = expected - 1;
+  m.set_pages(2, expected - 1, &id, 1);
+  EXPECT(table[expected - 1] == id, "last logical page did not map");
+  try {
+    m.set_pages(2, expected, &expected, 1);
+    EXPECT(false, "mapped beyond the slot");
+  } catch (const std::invalid_argument &) {}
+  try {
+    Mixers too_small(rt, lib, weights, 2052, 8, 3, expected - 1);
+    EXPECT(false, "accepted a pool smaller than one slot");
+  } catch (const std::invalid_argument &) {}
+}
+
 }  // namespace engine::nemochonk
 
 int main() {
@@ -149,4 +185,6 @@ int main() {
   engine::nemochonk::exchanges(true, true);
   engine::nemochonk::exchanges(false, false);
   engine::nemochonk::exchanges(false, true);
+  engine::nemochonk::page_classes(1, 513);
+  engine::nemochonk::page_classes(2, 514);
 }

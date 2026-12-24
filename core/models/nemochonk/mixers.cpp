@@ -173,10 +173,10 @@ struct Mixers::Impl {
   float *scores = nullptr;
 
   Impl(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t capacity, uint32_t rows,
-       uint32_t slots, uint32_t physical)
+       uint32_t slots, uint32_t pages_per_slot, uint32_t physical)
       : context(capacity),
         max_rows(rows),
-        npp((context - 1) / KV_PAGE_CELLS + 1),
+        npp(pages_per_slot),
         pool(physical * KV_PAGE_CELLS),
         mapped(slots),
         plans{rt, rt.alloc_host(sizeof(Plans) * ((max_rows - 1) / tile + 1))},
@@ -224,17 +224,17 @@ struct Mixers::Impl {
 
 Mixers::Mixers(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t context, uint32_t max_rows,
                uint32_t slots, uint32_t pages) {
-  const uint64_t npp = (uint64_t(context) + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
-  const uint64_t stride = npp + (rt.ncards() == 2 && npp % 2);
-  const uint64_t physical = pages ? pages : stride * slots;
+  const uint64_t needed = (uint64_t(context) + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
+  const uint64_t npp = needed + (rt.ncards() == 2 && needed % 2);
+  const uint64_t physical = pages ? pages : npp * slots;
   if (!context || !max_rows || !slots || physical < npp || physical > UINT32_MAX / KV_PAGE_CELLS)
     throw std::invalid_argument("invalid Nano mixer capacity");
-  impl_ = std::make_unique<Impl>(rt, lib, weights, context, max_rows, slots, uint32_t(physical));
+  impl_ = std::make_unique<Impl>(rt, lib, weights, context, max_rows, slots, uint32_t(npp), uint32_t(physical));
   // Standalone slots start on class zero. Smaller pools require explicit scheduler mappings.
-  if (physical >= stride * (slots - 1) + npp) {
+  if (physical >= npp * slots) {
     std::vector<uint32_t> ids(npp);
     for (uint32_t s = 0; s < slots; ++s) {
-      std::iota(ids.begin(), ids.end(), uint32_t(stride * s));
+      std::iota(ids.begin(), ids.end(), uint32_t(npp * s));
       set_pages(s, 0, ids.data(), uint32_t(npp));
     }
   }
