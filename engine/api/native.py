@@ -25,9 +25,11 @@ ctypes releases the GIL for every call through a CDLL, so `engine_wait` never ho
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import logging
 import math
 import os
+import tempfile
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -423,12 +425,14 @@ class NativeEngine:
         c.slots = config.slots
         c.max_ctx = config.max_context
         c.max_cards = config.max_cards
+        c.prompt_chunk = config.prompt_chunk
+        c.draft_max = config.draft_max
         c.cpu_threads = config.cpu_workers
         c.checkpoints = config.checkpoints
         c.kv_pages = config.pages
         c.kv_resident_cells = config.kv_resident_cells
         # Adaptive swaps but with ADR-0016's switches; drafting when the draft layer is given (ADR-0029).
-        if not config.deterministic:
+        if not config.deterministic and not config.fixed_placement:
             c.flags |= abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
         if config.fixed_work:
             c.flags |= abi.ConfigFlag.FIXED_WORK
@@ -452,7 +456,24 @@ class NativeEngine:
         self._vision_path = config.vision_path.encode()
         if self._vision_path:
             c.vision_path = self._vision_path
-        info = self._core.open(c)
+        if config.routing_profile:
+            log.info("Routing plan SHA256 %s", hashlib.sha256(config.routing_profile).hexdigest())
+            # The ABI takes a filename. Keep the plan private to this load, including on read-only roots: an anonymous
+            # memory file, or an unlinked-on-close temporary file where Python lacks memfd_create.
+            if hasattr(os, "memfd_create"):
+                with os.fdopen(os.memfd_create("routing-profile"), "wb") as profile:
+                    profile.write(config.routing_profile)
+                    profile.flush()
+                    c.routing_profile = f"/proc/self/fd/{profile.fileno()}".encode()
+                    info = self._core.open(c)
+            else:
+                with tempfile.NamedTemporaryFile(prefix="routing-profile-") as profile:
+                    profile.write(config.routing_profile)
+                    profile.flush()
+                    c.routing_profile = profile.name.encode()
+                    info = self._core.open(c)
+        else:
+            info = self._core.open(c)
         if info.api_version != abi.ABI_VERSION:
             self._core.close()
             raise EngineError(ErrorCode.ABI_MISMATCH, f"core has ABI {info.api_version}, Python {abi.ABI_VERSION}")
@@ -469,7 +490,7 @@ class NativeEngine:
             info.prompt_chunk,
             info.drafting,
             info.image_tokens_max,
-            not config.deterministic,
+            bool(c.flags & abi.ConfigFlag.SWAPS),
             info.load_seconds,
         )
         return self._facts(info)

@@ -172,8 +172,16 @@ class OpenConfig:
     """Cards to use (1 to ENGINE_MAX_CARDS); 0 lets the core use up to ENGINE_MAX_CARDS."""
     hugetlb_vision: bool = False
     """Allow up to 1 GiB of spare reserved pages for packed Qwen4 image weights on supporting builds."""
+    prompt_chunk: int = 0
+    """Maximum rows in a native prompt pass; zero uses the core default."""
+    fixed_placement: bool = False
+    """Keep expert and KV budgets fixed, without adaptive swaps or lending KV memory."""
+    routing_profile: bytes = b""
+    """Model-specific placement data consumed at native open. Empty lets the core choose its profile."""
     private_prefix_tail: bool = False
     """Copy even an aligned final prefix page when its last cell depends on the next token."""
+    draft_max: int = 0
+    """Maximum native proposals per round. Zero selects the model default."""
 
 
 @dataclass(frozen=True, slots=True)
