@@ -245,11 +245,7 @@ void load_batch(DirectReader &reader, DiskBacking &backing, const Copies &copy, 
 }  // namespace
 
 void Residency::Free::operator()(uint8_t *p) const noexcept {
-  try {
-    rt.free(p);
-  } catch (const std::exception &e) {
-    std::fprintf(stderr, "engine: Nano allocation release: %s\n", e.what());
-  }
+  rt.release(p, "Nano allocation");
 }
 
 void Residency::report_huge_pages(LoadInfo &info) const {

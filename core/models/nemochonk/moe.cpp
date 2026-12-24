@@ -76,8 +76,8 @@ struct Buffers {
     ptrs.push_back(p);
     return static_cast<T *>(p);
   }
-  ~Buffers() {
-    for (auto *p : ptrs) rt.free(p);
+  ~Buffers() noexcept {
+    for (auto *p : ptrs) rt.release(p, "Nano MoE buffer");
   }
 };
 }  // namespace

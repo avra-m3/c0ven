@@ -1,7 +1,6 @@
 #include "models/nemochonk/experts.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -27,13 +26,7 @@ constexpr size_t metadata(size_t jobs) {
 struct Experts::Scratch {
   struct Free {
     ze::Runtime &rt;
-    void operator()(uint8_t *p) const noexcept {
-      try {
-        rt.free(p);
-      } catch (const std::exception &e) {
-        std::fprintf(stderr, "engine: Nano expert scratch release: %s\n", e.what());
-      }
-    }
+    void operator()(uint8_t *p) const noexcept { rt.release(p, "Nano expert scratch"); }
   };
 
   ze::Library &lib;

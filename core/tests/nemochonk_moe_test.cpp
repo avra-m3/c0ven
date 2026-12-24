@@ -5,6 +5,7 @@
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/moe.h"
 #include "models/nemochonk/pair.h"
+#include "models/nemochonk/staging.h"
 #include "moe_tile.h"
 #include "test_util.h"
 
@@ -15,6 +16,7 @@ using namespace engine::nemochonk;
 std::map<uintptr_t, size_t> regions;
 std::string kernel;
 unsigned groups;
+bool stuck, probe_timeout, fail_free;
 
 template <class F>
 void invalid(F f, const char *what) {
@@ -78,6 +80,16 @@ void capacity(ze::Runtime &rt, Router router, Residency &w) {
   invalid([&] { one.record_decode(pair.list(1), nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr); },
           "wrong decode card");
 }
+
+void teardown(ze::Runtime &rt, Router router, Residency &w) {
+  probe_timeout = true;
+  try {
+    Moe moe(rt, router, w, 1, 1);
+    EXPECT(false, "missed probe timeout");
+  } catch (const std::runtime_error &e) {
+    EXPECT(std::string(e.what()) == "probe timeout", "lost probe error");
+  }
+}
 }  // namespace
 
 ze_result_t ZE_APICALL zeEventHostReset(ze_event_handle_t) { return ZE_RESULT_SUCCESS; }
@@ -85,7 +97,12 @@ ze_result_t ZE_APICALL zeEventHostSignal(ze_event_handle_t) { return ZE_RESULT_S
 
 namespace engine::ze {
 Runtime::Runtime(uint32_t n) : cards_(n), device_bytes_(n) {}
-Runtime::~Runtime() { EXPECT(regions.empty(), "leaked allocations"); }
+Runtime::~Runtime() {
+  // A lost context leaves its mappings to the OS.
+  EXPECT(stuck || regions.empty(), "leaked allocations");
+  for (auto [addr, bytes] : regions) munmap(reinterpret_cast<void *>(addr), bytes);
+  regions.clear();
+}
 void *Runtime::alloc_host(size_t bytes, size_t) {
   void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   EXPECT(p != MAP_FAILED, "mmap %zu", bytes);
@@ -97,11 +114,23 @@ void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) {
   return alloc_host(bytes);
 }
 void Runtime::free(void *p) {
-  EXPECT(!munmap(p, regions.at(uintptr_t(p))), "munmap");
+  EXPECT(!stuck, "called Runtime::free after peer probe marked queue stuck");
+  const size_t bytes = regions.at(uintptr_t(p));
+  EXPECT(!munmap(p, bytes), "munmap");
   regions.erase(uintptr_t(p));
+  if (fail_free && bytes == StageBuffers::bytes / 2) {
+    fail_free = false;
+    throw std::runtime_error("injected buffer release error");
+  }
 }
 Library::Library(Runtime &rt) : rt_(rt) {}
-bool Library::peer_access() { return true; }
+bool Library::peer_access() {
+  if (probe_timeout) {
+    mark_stuck();
+    throw std::runtime_error("probe timeout");
+  }
+  return true;
+}
 Module::~Module() = default;
 ze_kernel_handle_t Library::get(uint32_t, const std::string &, const std::string &name) {
   kernel = name;
@@ -110,8 +139,8 @@ ze_kernel_handle_t Library::get(uint32_t, const std::string &, const std::string
 EventPool::EventPool(Runtime &, uint32_t n, bool) : events_(n, reinterpret_cast<ze_event_handle_t>(this)) {}
 EventPool::~EventPool() = default;
 void check(ze_result_t r, const char *what) { EXPECT(r == ZE_RESULT_SUCCESS, "%s", what); }
-bool queue_stuck() { return false; }
-void mark_stuck() { EXPECT(false, "unexpected stuck queue"); }
+bool queue_stuck() { return stuck; }
+void mark_stuck() { stuck = true; }
 List::List(Runtime &rt, uint32_t c, Kind k, bool, bool order)
     : rt_(rt), card_(c), ordinal_(0), kind_(k), in_order_(order) {}
 List::~List() = default;
@@ -157,4 +186,9 @@ int main() {
   w.draft_experts.assign(w.experts.begin(), w.experts.begin() + Router::experts);
   Router router{{lib, w, 0, Router::E, 3, 1e-5f, 1.f}, 1.f};
   capacity(rt, router, w);
+  const auto live = regions.size();
+  fail_free = true;
+  { Moe moe(rt, router, w, 1, 1); }
+  EXPECT(!fail_free && regions.size() == live, "buffer release error skipped other allocations");
+  teardown(rt, router, w);
 }

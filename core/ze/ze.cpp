@@ -818,10 +818,8 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
   struct Guard {
     Runtime *rt;
     void *p[4] = {};
-    ~Guard() {
-      if (stuck) return;
-      for (void *x : p)
-        if (x) rt->free(x);
+    ~Guard() noexcept {
+      for (void *x : p) rt->release(x, "peer probe");
     }
   } guard{this};
   auto *hsrc = static_cast<uint8_t *>(guard.p[0] = alloc_host(kBytes));
