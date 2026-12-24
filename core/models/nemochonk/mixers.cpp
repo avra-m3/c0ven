@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
@@ -74,7 +76,7 @@ struct MqaTile {
 struct ExchangeTile {
   // Round k+1's peer signal follows consumption of round k, so k+2 may reuse its destination.
   static constexpr size_t words = std::max<size_t>(tile * MQA::budget * 2, gdp_tile * GDP::E);
-  float remote[2][words], local[words];
+  float remote[2][words];
 };
 
 struct Plans {
@@ -98,7 +100,7 @@ struct Allocation {
 struct Card {
   GDP gdp;
   MQA mqa;
-  Allocation recurrent, snapshots, attention, workspace, table, exchange;
+  Allocation recurrent, snapshots, attention, workspace, table, local, exchange;
   // Admission can reset a free slot while the engine thread computes another.
   ze::List list, admission;
   struct Layer {
@@ -121,7 +123,7 @@ struct Card {
   }
 
   Card(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t id, uint32_t context,
-       uint32_t slots, uint32_t npp, uint32_t pool, size_t layer_words)
+       uint32_t slots, uint32_t npp, uint32_t pool, size_t layer_words, bool p2p)
       : gdp{lib, weights, id},
         mqa{lib, weights, id},
         recurrent{rt, rt.alloc_device(id, slots * (checkpoint / rt.ncards()))},
@@ -129,7 +131,9 @@ struct Card {
         attention{rt, rt.alloc_device(id, (mqa_layers + !weights.draft_experts.empty()) * layer_words * sizeof(uint16_t))},
         workspace{rt, rt.alloc_device(id, rt.ncards() == 2 ? scratch_bytes<2>(context) : scratch_bytes<1>(context))},
         table{rt, rt.alloc_device(id, sizeof(uint32_t) * npp * slots)},
-        exchange{rt, rt.ncards() == 2 ? rt.alloc_device(id, sizeof(ExchangeTile)) : nullptr},
+        local{rt, rt.ncards() == 2 ? rt.alloc_device(id, ExchangeTile::words * sizeof(float)) : nullptr},
+        exchange{rt, rt.ncards() == 1 ? nullptr : p2p ? rt.alloc_device(id, sizeof(ExchangeTile))
+                                                       : rt.alloc_host(sizeof(ExchangeTile))},
         list(rt, id, ze::List::immediate),
         admission(rt, id, ze::List::immediate) {
     auto *pages = static_cast<uint32_t *>(table.ptr);
@@ -177,10 +181,23 @@ struct Mixers::Impl {
         mapped(slots),
         plans{rt, rt.alloc_host(sizeof(Plans) * ((max_rows - 1) / tile + 1))},
         step{rt, rt.alloc_host(sizeof(StepPlan))} {
+    bool p2p = false;
+    if (rt.ncards() == 2) {
+      const char *no_p2p = std::getenv("ENGINE_NO_P2P");
+      if (no_p2p && *no_p2p && std::strcmp(no_p2p, "0") != 0) {
+        std::fprintf(stderr, "engine: peer access disabled by ENGINE_NO_P2P; exchanges go through host memory\n");
+      } else {
+        std::string why;
+        p2p = rt.peer_access(0, 1, &lib, &why);
+        if (!p2p)
+          std::fprintf(stderr, "engine: no peer access between cards 0 and 1 (%s); exchanges go through host memory\n",
+                       why.c_str());
+      }
+    }
     for (uint32_t c = 0; c < rt.ncards(); ++c) {
       const size_t owned = (physical + rt.ncards() - 1 - c) / rt.ncards();
       const size_t words = size_t(pool) * 2 * MQA::D + owned * KV_PAGE_CELLS * index_dim;
-      cards.push_back(std::make_unique<Card>(rt, lib, weights, c, context, slots, npp, pool, words));
+      cards.push_back(std::make_unique<Card>(rt, lib, weights, c, context, slots, npp, pool, words, p2p));
     }
     if (rt.ncards() == 2) pair = std::make_unique<Pair>(rt, lib, 2 * ((rows - 1) / tile + 1));
   }
@@ -583,7 +600,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         auto *s = static_cast<MqaTile<count> *>(card.workspace.ptr);
         auto index = s->index();
         MQA::Selection selected{s->cells, s->count};
-        if (pair) index.candidates = local->local;
+        if (pair) index.candidates = card.local.ptr;
         // Populate keys even for dense tiles if a later query can exceed the budget.
         if (!sparse && !raw) {
           if (pair || context > MQA::budget)
@@ -619,7 +636,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         auto scratch = s->scratch();
         // The local candidate buffer dies at merge, before Wo writes its partial.
         if (pair) {
-          scratch.out = local->local;
+          scratch.out = static_cast<float *>(card.local.ptr);
           if ((!prompt || rows > 8) && (!prompt || !card.mqa.fp32_prompt)) {
             scratch.peer_out = peer->remote[sum % 2];
             used_y2 = true;
