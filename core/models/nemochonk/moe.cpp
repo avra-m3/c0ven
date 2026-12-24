@@ -675,7 +675,8 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
       q.barrier();
     };
     mark(0);
-    auto *gate_in = shortcut_norm_ready ? l.read : l.norm;
+    // The preceding mixer may already have written the shared FFN input to l.norm.
+    auto *gate_in = l.read;
     if (!shortcut_norm_ready)
       hc.read(q, rows, io.pre, prefix + "shortcut_moe_reader", prefix + "shortcut_moe_pre_norm", nullptr, gate_in);
     if (forced) {

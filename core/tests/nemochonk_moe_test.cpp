@@ -25,6 +25,7 @@ unsigned poll_mask = 3, joins, signals;
 std::map<ze_event_handle_t, bool> answers;
 std::vector<ze_event_handle_t> waits[2];
 unsigned executed[2], drained[2];
+std::vector<const uint16_t *> norm_writes[2], projection_inputs[2];
 
 template <class F>
 void invalid(F f, const char *what) {
@@ -87,6 +88,34 @@ void capacity(ze::Runtime &rt, Router router, Residency &w) {
             "oversized decode");
   invalid([&] { one.record_decode(pair.list(1), nullptr, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr); },
           "wrong decode card");
+}
+
+void decode_norms(ze::Runtime &rt, Router router, Residency &w) {
+  Pair pair(rt, router.hc.lib, Moe::rounds);
+  Moe moe(rt, router, w, 1, 1);
+  for (bool shortcut_ready : {false, true}) {
+    for (bool ffn_ready : {true, false}) {
+      pair.begin();
+      for (unsigned c : {0, 1}) {
+        norm_writes[c].clear();
+        projection_inputs[c].clear();
+      }
+      moe.record(pair, 0, 0, 0, {}, {}, nullptr, false, 1, shortcut_ready, ffn_ready);
+      pair.close();
+      for (unsigned c : {0, 1}) {
+        const auto *shortcut = moe.shortcut_norm_buf(c), *ffn = moe.norm_buf(c);
+        std::vector<const uint16_t *> expected;
+        if (!shortcut_ready) expected.push_back(shortcut);
+        if (!ffn_ready) expected.push_back(ffn);
+        EXPECT(shortcut != ffn && norm_writes[c] == expected,
+               "card %u: wrong norm destination (shortcut ready %d, FFN ready %d)", c, shortcut_ready, ffn_ready);
+        // Gate and down projection take the shortcut; shared W1 takes the post-mixer input.
+        const auto &in = projection_inputs[c];
+        EXPECT(in.size() >= 3 && in[0] == shortcut && in[1] == shortcut && in[2] == ffn,
+               "card %u: wrong decode projection input", c);
+      }
+    }
+  }
 }
 
 void projection_failure(ze::Runtime &rt, Router router, Residency &w) {
@@ -324,6 +353,10 @@ void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t, std
 }
 void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t, uint32_t, uint32_t,
                   uint32_t, uint32_t, uint32_t, ze_event_handle_t, std::initializer_list<ze_event_handle_t>) {
+  if (kernel == "hc_read_norm_bf16")
+    norm_writes[card_].push_back(*static_cast<uint16_t *const *>(args.begin()[7].value));
+  if (kernel == "mv_xmx_bf16_ks" || kernel == "mv_xmx_bf16")
+    projection_inputs[card_].push_back(*static_cast<const uint16_t *const *>(args.begin()[4].value));
   if (kernel == "route_sigmoid") ++gates;
   if (kernel == "moe_decode_join") ++joins;
   if (kernel != "moe_decode_groups") return;
@@ -353,6 +386,7 @@ void exercise() {
   Router router{{lib, w, 0, Router::E, 3, 1e-5f, 1.f}, 1.f};
   if (poll_mask == 3) {
     capacity(rt, router, w);
+    decode_norms(rt, router, w);
     projection_failure(rt, router, w);
     prefetch_cards(rt, router, w);
   }
