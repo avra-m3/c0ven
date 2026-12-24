@@ -119,7 +119,7 @@ Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPl
   static uint8_t data[GDP::V * sizeof(uint16_t)];
   for (uint32_t i = 0; i < 40; ++i)
     trunk[layer_prefix(i) + "attention." + (i < 8 ? "indexer.wk.weight" : "w_decay.weight")] = data;
-  for (auto i : {0u, 8u})
+  for (uint32_t i = 0; i <= 8; ++i)
     for (auto name : {"wq.weight", "wk.weight", "wv.weight", "wo.weight", "wo_gate.weight", "w_beta.weight",
                       "o_norm.weight", "q_conv1d.weight", "k_conv1d.weight", "v_conv1d.weight", "decay.A_log",
                       "decay.dt_bias", "indexer.k_norm.weight", "indexer.k_norm.bias", "indexer.q_input_norm.weight",
@@ -178,6 +178,20 @@ void page_classes(uint32_t cards, uint32_t expected) {
   } catch (const std::invalid_argument &) {}
 }
 
+void live_cells(uint32_t context, size_t expected) {
+  ze::Runtime rt(1);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, context, 8);
+  std::vector<uint16_t> a(8 * GDP::E);
+  for (uint32_t layer = 0; layer < 8; ++layer) m.run(layer, 0, 1, false, a.data(), a.data());
+  std::vector<uint8_t> cells;
+  const auto state = m.state_hash(0, 1, &cells);
+  EXPECT(cells.size() == expected && state.page_bytes == expected,
+         "one live token at context %u: got %zu bytes, expected %zu", context, cells.size(), expected);
+  EXPECT(m.state_hash(0, 1).page_bytes == KV_PAGE_CELLS * expected, "wrong whole-page audit size");
+}
+
 }  // namespace engine::nemochonk
 
 int main() {
@@ -187,4 +201,6 @@ int main() {
   engine::nemochonk::exchanges(false, true);
   engine::nemochonk::page_classes(1, 513);
   engine::nemochonk::page_classes(2, 514);
+  engine::nemochonk::live_cells(2048, 8192);
+  engine::nemochonk::live_cells(2052, 10240);
 }

@@ -202,6 +202,8 @@ struct Mixers::Impl {
     if (rt.ncards() == 2) pair = std::make_unique<Pair>(rt, lib, 2 * ((rows - 1) / tile + 1));
   }
 
+  bool uses_index() const { return pair || context > MQA::budget; }
+
   uint32_t validate_decode(uint32_t n, const StepPlan &batch) const {
     if (!n || n > kRows || batch.nrows != n) throw std::invalid_argument("invalid Nano decode batch");
     if (batch.window && !cards.front()->snapshots.ptr) throw std::invalid_argument("missing Nano window storage");
@@ -309,7 +311,7 @@ Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens, std::vector
       if (valid && (&layer == &card->layers[draft_layer]) != draft) continue;
       plane(layer.kv.key, MQA::D, pages, true);
       plane(layer.kv.value, MQA::D, pages, true);
-      plane(layer.index, index_dim, owned, pages.back() % rt.ncards() == list.card());
+      if (m.uses_index()) plane(layer.index, index_dim, owned, pages.back() % rt.ncards() == list.card());
     }
     flush();
   }
@@ -418,7 +420,7 @@ void Mixers::copy_page(uint32_t dst, uint32_t src, uint32_t cells) {
       if (!layer.index) continue;
       copy(layer.kv.key, MQA::D, 1);
       copy(layer.kv.value, MQA::D, 1);
-      if (src % count == c->list.card()) copy(layer.index, index_dim, count);
+      if (m.uses_index() && src % count == c->list.card()) copy(layer.index, index_dim, count);
     }
   }
   for (auto &c : m.cards) c->list.synchronize();
@@ -603,11 +605,11 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         if (pair) index.candidates = card.local.ptr;
         // Populate keys even for dense tiles if a later query can exceed the budget.
         if (!sparse && !raw) {
-          if (pair || context > MQA::budget)
+          if (uses_index())
             card.mqa.store_index(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
                                  index, s->projection, multi, prompt ? &plan->prompt.n : nullptr);
           card.mqa.causal(list, pos + r, rows, selected, multi);
-        } else if (pair || context > MQA::budget) {
+        } else if (uses_index()) {
           card.mqa.select(list, schedule_index, rows, plan->counts, pos + r, 0, input, kv, layer.index,
                           selected, index, s->projection, multi, prompt ? &plan->prompt.n : nullptr);
         } else {
