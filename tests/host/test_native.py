@@ -6,6 +6,7 @@ table, so a wrong table gives wrong tokens; a slot past its pages stalls."""
 
 from __future__ import annotations
 
+import io
 import json
 from collections import deque
 from collections.abc import Sequence
@@ -657,6 +658,33 @@ def test_private_tail_requirement_comes_from_the_model_on_open_and_wake():
     assert Scheduler(engine, facts).state.private_prefix_tail
     engine.sleep()
     assert engine.wake().private_prefix_tail
+
+
+def test_private_tail_model_cannot_use_a_disk_tier(tmp_path: Path):
+    engine = NativeEngine(core=FakeCore(private_prefix_tail=True))
+    facts = engine.open(replace(open_config(), shard_paths=("m.gguf",)))
+    with pytest.raises(EngineError, match=r"--kv-disk.*private prefix tail") as exc:
+        Scheduler(engine, facts, disk=DiskTier(tmp_path, "t", 2**30))
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+
+
+def test_private_tail_disk_request_fails_before_ready_or_scanning_files(tmp_path: Path):
+    out = io.StringIO()
+    status = process.serve(
+        NativeEngine(core=FakeCore(private_prefix_tail=True)),
+        replace(open_config(), shard_paths=("m.gguf",)),
+        rule=every_16k,
+        options=SchedulerOptions(),
+        stdin=io.StringIO("QUIT\n"),
+        stdout=out,
+        disk=lambda _: DiskTier(tmp_path, "t", 2**30),
+    )
+    assert status == 1
+    (line,) = out.getvalue().splitlines()
+    assert line.startswith("ERR - ")
+    assert "--kv-disk" in line
+    assert "private prefix tail" in line
+    assert not (tmp_path / "t").exists()
 
 
 def test_private_tail_request_is_rejected_at_open_if_unsupported():

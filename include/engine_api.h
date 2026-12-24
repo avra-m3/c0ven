@@ -379,8 +379,8 @@ ENGINE_API engine_status engine_checkpoint(engine_ctx *e, uint32_t slot, uint32_
 
 /* Copies checkpoint id into slot, which must be admitted: the slot then holds the checkpoint's positions, and its own
  * prompt continues after them (the checkpoint's tokens must be a prefix of the slot's prompt, and the images whose
- * blocks start inside it the same images, pixel for pixel). The caller maps the checkpoint's pages into the slot, the
- * last one copied when the checkpoint ends inside it, in a plan before the slot's next. */
+ * blocks start inside it the same images, pixel for pixel). Before the slot's next step the caller maps the pages
+ * in a plan, copying the last page if partial or if engine_info.private_prefix_tail is 1 (see engine_page_change). */
 ENGINE_API engine_status engine_restore(engine_ctx *e, uint32_t slot, uint32_t id);
 
 /* Empties checkpoint id. */
