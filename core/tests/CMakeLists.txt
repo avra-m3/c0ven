@@ -50,6 +50,9 @@ engine_test(model_values_test SOURCES model_values_test.cpp)
 engine_test(step_in_test SOURCES step_in_test.cpp)
 engine_test(step_fits_test SOURCES step_fits_test.cpp)
 engine_test(ze_helpers_test SOURCES ze_helpers_test.cpp)
+engine_test(ze_peer_test SOURCES ze_peer_test.cpp)
+add_dependencies(ze_peer_test kernel_smoke)
+add_test(NAME ze_peer_fallback_test COMMAND ze_peer_test fallback)
 add_test(NAME ze_helpers_path_test
          COMMAND /usr/bin/env "PATH=$<TARGET_FILE_DIR:ze_helpers_test>:$ENV{PATH}" ze_helpers_test
          WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

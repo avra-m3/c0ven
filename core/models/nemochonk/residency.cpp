@@ -395,7 +395,8 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
     load_layer(std::span(experts).subspan(first, per_layer), p);
     first += per_layer;
   }
-  stage.reset();
+  // Loading continues on this context, so a failed free must abort it.
+  rt.free(stage.release());
   uint64_t used = 0;
   for (const auto &piece : arena_.pieces()) used += piece.used;
   if (used != host || gpu * cards + host + disk != count * packed)

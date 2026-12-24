@@ -16,7 +16,8 @@ using namespace engine::nemochonk;
 std::map<uintptr_t, size_t> regions;
 std::string kernel;
 unsigned groups;
-bool stuck, probe_timeout, fail_free;
+bool stuck, probe_timeout, fail_free, lose_stage;
+void *stage;
 bool reject_recording;
 unsigned gates;
 std::map<const ze::List *, std::vector<uint32_t *>> requests;
@@ -236,6 +237,7 @@ void *Runtime::alloc_host(size_t bytes, size_t) {
   void *p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   EXPECT(p != MAP_FAILED, "mmap %zu", bytes);
   regions.emplace(uintptr_t(p), bytes);
+  if (lose_stage && !stage) stage = p;
   return p;
 }
 void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) {
@@ -243,7 +245,13 @@ void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) {
   return alloc_host(bytes);
 }
 void Runtime::free(void *p) {
-  EXPECT(!stuck, "called Runtime::free after peer probe marked queue stuck");
+  EXPECT(!stuck, "called Runtime::free on a stuck queue");
+  if (lose_stage) {
+    EXPECT(p == stage && device_bytes_[0] && device_bytes_[1], "expected stage release after trunk upload");
+    lose_stage = false;
+    mark_stuck();
+    throw std::runtime_error("device lost freeing Nano stage");
+  }
   const size_t bytes = regions.at(uintptr_t(p));
   EXPECT(!munmap(p, bytes), "munmap");
   regions.erase(uintptr_t(p));
@@ -358,6 +366,17 @@ void exercise() {
 }
 
 int main() {
+  {
+    ze::Runtime rt(2);
+    lose_stage = true;
+    try {
+      auto w = weights(rt);
+      EXPECT(false, "Nano load succeeded after device loss freeing the stage");
+    } catch (const std::runtime_error &e) {
+      EXPECT(!lose_stage && stuck && std::string(e.what()) == "device lost freeing Nano stage", "%s", e.what());
+    }
+  }
+  stuck = false;
   for (unsigned mask : {3, 1, 2, 0}) {
     poll_mask = mask;
     exercise();
