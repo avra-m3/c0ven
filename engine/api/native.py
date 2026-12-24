@@ -440,7 +440,7 @@ class NativeEngine:
         c.checkpoints = config.checkpoints
         c.kv_pages = config.pages
         c.kv_resident_cells = config.kv_resident_cells
-        # Adaptive swaps but with ADR-0016's switches; drafting when the draft layer is given (ADR-0029).
+        # SWAPS also lets the CPU compute a short prompt chunk's rare experts (ADR-0105).
         if not config.deterministic and not config.fixed_placement:
             c.flags |= abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
         if config.fixed_work:
