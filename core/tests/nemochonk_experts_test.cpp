@@ -1,4 +1,6 @@
 // Nano prompt staging and split execution without a card.
+#include <barrier>
+
 #include "models/nemochonk/staging.h"
 #include "models/nemochonk/submission.h"
 #include "test_util.h"
@@ -24,6 +26,32 @@ void capacity() {
   for (unsigned slots : {2, 7, 10, 64})
     for (unsigned host = 0; host <= 512; ++host) check(host, 512 - host, slots);
 }
+void prefetch_failure(unsigned workers) {
+  engine::Pool pool(workers);
+  const auto caller = std::this_thread::get_id();
+  std::barrier ready(1 + workers);
+  unsigned synced[2]{};
+  try {
+    copy_pair(pool, [&](unsigned c) {
+      ready.arrive_and_wait();
+      if (workers ? std::this_thread::get_id() != caller : !c) throw std::runtime_error("copy");
+    }, [&](unsigned c) { ++synced[c]; });
+    EXPECT(false, "lost copy error");
+  } catch (const std::runtime_error &e) {
+    EXPECT(std::string(e.what()) == "copy", "wrong copy error");
+  }
+  EXPECT(synced[0] == 1 && synced[1] == 1, "copy failure: drained %u, %u", synced[0], synced[1]);
+  try {
+    copy_pair(pool, [](unsigned) {}, [&](unsigned c) {
+      if (++synced[c] == 2 && c) throw std::runtime_error("sync");
+    });
+    EXPECT(false, "lost sync error");
+  } catch (const std::runtime_error &e) {
+    EXPECT(std::string(e.what()) == "sync", "wrong sync error");
+  }
+  EXPECT(synced[0] == 2 && synced[1] == 3, "failed synchronization was not retried");
+}
+
 void submission() {
   struct List {
     bool fail = false, pending = false, drained = false;
@@ -62,5 +90,7 @@ void submission() {
 
 int main() {
   capacity();
+  prefetch_failure(0);
+  prefetch_failure(1);
   submission();
 }

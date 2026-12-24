@@ -2,12 +2,37 @@
 #pragma once
 
 #include <algorithm>
+#include <exception>
 
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/misses.h"
 #include "models/nemochonk/moe.h"
+#include "util/parallel.h"
 
 namespace engine::nemochonk {
+
+template <class Upload, class Sync>
+void copy_pair(Pool &pool, Upload upload, Sync sync) {
+  // Pool jobs cannot throw. Join both before the caller releases any GPU waits.
+  std::exception_ptr errors[2];
+  pool.run(2, [&](uint64_t c) noexcept {
+    try {
+      upload(c);
+      sync(c);
+    } catch (...) {
+      errors[c] = std::current_exception();
+      if (!ze::queue_stuck()) {
+        try {
+          sync(c);
+        } catch (...) {
+          ze::mark_stuck();
+        }
+      }
+    }
+  });
+  for (const auto &error : errors)
+    if (error) std::rethrow_exception(error);
+}
 
 struct StageBuffers {
   // memory.py reserves one top-k of packed weights per card, shared by both halves.

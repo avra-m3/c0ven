@@ -311,15 +311,13 @@ struct Moe::Impl {
       ZE_CHECK(zeEventHostReset(s1.events[0]));
       prefetched.copy_done = std::async(std::launch::async, [this, &s0, &s1] {
         const auto bytes = Experts::slot_bytes / 2;
-        pool.run(2, [&](uint64_t c) {
+        copy_pair(pool, [&](uint64_t c) {
           auto &s = c ? s1 : s0;
           for (size_t pos = 0; pos < prefetched.to_copy.size(); ++pos) {
             const auto *e = prefetched.to_copy[pos];
             s.copy.copy(s.weights + pos * bytes, e->data + c * bytes, bytes);
           }
-          s.copy.synchronize();
-          ZE_CHECK(zeEventHostSignal(s.events[0]));
-        });
+        }, [&](uint64_t c) { (c ? s1 : s0).copy.synchronize(); });
       });
     }
     prefetched.active = true;
@@ -383,9 +381,24 @@ struct Moe::Impl {
       list.launch(hc.lib.get(c, "router_bf16", "route_add"), {l.shared, l.up, io[c].output},
                   n * E / 128, 1, 1, 128);
     }
-    pair->run();
-    if (prefetched.copy_done.valid()) {
+    pair->close();
+    const bool copying = prefetched.copy_done.valid();
+    unsigned signalled = 0;
+    auto ready = [&](unsigned c) { return zeEventHostSignal(lane(c).stage.events[0]); };
+    submit_lists(&pair->events(), 2, [&](unsigned c) -> ze::List & { return pair->list(c); }, [&] {
+      if (!copying) return;
       prefetched.copy_done.get();
+      for (; signalled < 2; ++signalled) ZE_CHECK(ready(signalled));
+    }, [&](unsigned submitted) {
+      if (!copying) return true;
+      if (prefetched.copy_done.valid()) prefetched.copy_done.wait();
+      bool ok = true;
+      for (; signalled < submitted; ++signalled)
+        if (ready(signalled) != ZE_RESULT_SUCCESS) ok = false;
+      return ok;
+    });
+    pair->wait();
+    if (copying) {
       t.copy_ms = ms(Clock::now() - prefetched.copy_start);
       t.overlap_ms = t.copy_ms;
     }
@@ -409,6 +422,7 @@ struct Moe::Impl {
     if (prefetched.active && !forced && prompt && pair && prefetched.layer == layer && prefetched.n == n)
       return run_prefetched(layer, n, io);
     prefetched.active = false;
+    if (prefetched.copy_done.valid()) prefetched.copy_done.get();
     const auto start = Clock::now();
     if (io.size() != (pair ? 2u : 1u)) throw std::invalid_argument("Nano MoE card count mismatch");
     auto lane = [&](uint32_t c) -> Lane & { return c ? *second : first; };
