@@ -123,6 +123,19 @@ void prompt_windows(Model &m, Trace &trace) {
     pos += n;
     if (m.drafter()) require(nemochonk::draft_cells(m, 0).size() == (pos - 1) * 2304, "missing prompt pairs");
   }
+  Checkpoints cp{m};
+  const auto expected = cp.save(0, pos);
+  std::vector<uint8_t *> buffers;
+  m.alloc_checkpoints(1, cp.bytes, buffers);
+  if (std::getenv("NANO_TEST_CHECKPOINT_HUGE")) require(m.info().checkpoint_huge_bytes >= cp.bytes, "missing slab");
+  m.save_slot(0, buffers.at(0));
+  require(!std::memcmp(expected.data(), buffers[0], cp.bytes), "checkpoint buffer differs from pinned save");
+  m.reset_slot(0);
+  m.set_pages(0, 0, pages, 3);
+  m.load_slot(0, buffers[0]);
+  require(cp.save(0, pos) == expected, "checkpoint buffer restore");
+  m.free_checkpoints(buffers);
+  require(!m.info().checkpoint_huge_bytes && buffers.empty(), "checkpoint buffer release");
 }
 
 void exercise(Model &m, Trace &trace) {
@@ -810,6 +823,10 @@ void histories(Model &m, Trace &trace, const char *path) {
 int main(int argc, char **argv) try {
   require(argc >= 3 && argc <= 6, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [mtp|long-tokens.bin [window-slots]]]");
   engine::Options opt;
+  if (std::getenv("NANO_TEST_CHECKPOINT_HUGE")) {
+    opt.checkpoint_huge_bytes = 1ull << 30;
+    opt.huge_fallback_bytes = 0;
+  }
   opt.max_cards = opt.slots = 2;
   if (argc >= 4) {
     require(std::string(argv[3]) == "1" || std::string(argv[3]) == "2", "expected 1 or 2 cards");

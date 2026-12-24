@@ -20,6 +20,7 @@
 #include "api/candidates.h"
 #include "api/drafter.h"
 #include "load/safetensors.h"
+#include "models/nemochonk/checkpoints.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
 #include "models/nemochonk/gemm.h"
@@ -172,6 +173,8 @@ class NanoDrafter final : public Drafter {
 
 class Nano final : public Model, public NativeDraft {
   ze::Runtime rt;
+  HostPool host_pool;
+  Checkpoints checkpoints;
   ze::Library lib{rt};
   ze::List list{rt, 0, ze::List::immediate};
   std::optional<ze::List> peer_trace;
@@ -1150,6 +1153,7 @@ class Nano final : public Model, public NativeDraft {
   Nano(const SafetensorsSource &src, const Options &o, const Weights &w, const std::vector<LayerPlan> &plan,
        std::ifstream &profile, bool draft)
       : rt(1, [&](uint32_t visible) { return active_cards(o.max_cards, visible, draft); }),
+        checkpoints{host_pool, o.checkpoint_huge_bytes, o.huge_fallback_bytes},
         weights(rt, w, plan, read_split(profile, rt.ncards(), o.kv_pages)),
         hc{lib,
            weights,
@@ -1525,6 +1529,8 @@ class Nano final : public Model, public NativeDraft {
   }
   void save_slot(uint32_t s, uint8_t *dst) override {
     if (!dst || slots.at(s).pending) throw std::invalid_argument("invalid Nano checkpoint");
+    auto *saved = dst;
+    if (checkpoints.bounce && host_pool.contains(dst)) dst = checkpoints.bounce;
     const auto position = slots[s].position;
     mixers.save(s, dst);
     if (!history.empty()) {
@@ -1537,10 +1543,15 @@ class Nano final : public Model, public NativeDraft {
       }
     }
     std::memcpy(dst + slot_state_bytes() - sizeof(position), &position, sizeof(position));
+    if (saved != dst) std::memcpy(saved, dst, slot_state_bytes());
   }
   void load_slot(uint32_t s, const uint8_t *src) override {
     auto lock = audit_lock();
     if (!src || slots.at(s).pending) throw std::invalid_argument("invalid Nano restore");
+    if (checkpoints.bounce && host_pool.contains(src)) {
+      std::memcpy(checkpoints.bounce, src, slot_state_bytes());
+      src = checkpoints.bounce;
+    }
     uint32_t position;
     std::memcpy(&position, src + slot_state_bytes() - sizeof(position), sizeof(position));
     if (position > context) throw std::invalid_argument("invalid Nano checkpoint position");
@@ -1560,6 +1571,11 @@ class Nano final : public Model, public NativeDraft {
   }
   void *alloc_pinned(size_t bytes) override { return rt.alloc_host(bytes); }
   void free_pinned(void *p) override { rt.free(p); }
+  void alloc_checkpoints(uint32_t count, uint64_t bytes, std::vector<uint8_t *> &out) override {
+    if (count && bytes != slot_state_bytes()) throw std::invalid_argument("wrong Nano checkpoint size");
+    checkpoints.allocate(rt, load, count, bytes, out);
+  }
+  void free_checkpoints(std::vector<uint8_t *> &ptrs) override { checkpoints.release(rt, load, ptrs); }
   void sleep() override { unsupported(); }
   void wake() override { unsupported(); }
 };
