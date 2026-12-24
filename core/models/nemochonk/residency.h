@@ -37,6 +37,9 @@ struct SplitTensor {
   uint64_t rows, row_bytes, stride;
 };
 
+// Validate a two-card descriptor against its loaded weight (including its packed scale).
+void check_split(const SplitTensor &descriptor, const Weight &weight);
+
 struct ResidentExpert {
   uint32_t layer, id;
   Tier tier;
