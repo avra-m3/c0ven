@@ -140,8 +140,8 @@ def decoder_table(table: TensorTable) -> TensorTable:
     return replace(table, tensors=tuple(t for t in table.tensors if t.layer < layers))
 
 
-def draft_dir(model: Path, table_cache: Path | None = None) -> Path | None:
-    """The drafter for `model`: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
+def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
+    """The drafter for `model` on any card count: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
     (MODEL_FILES.md, "The DFlash 2 drafter"), else `model` when the GGUF embeds an MTP block, else `mtp/` with its
     manifest (MODEL_FILES.md, "The MTP layer"), else None. A `dflash/` that holds only the split layout
     (`dflash-manifest.json`) raises FileNotFoundError."""

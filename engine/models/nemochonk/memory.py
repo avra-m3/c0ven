@@ -1,0 +1,157 @@
+"""NemoChonk text memory estimates for the shared planner."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+
+from engine.api.abi import MAX_STEP_SLOTS
+from engine.api.interface import CORE_RESERVE, PAGE_CELLS
+from engine.memory_plan import GIB, MemoryPlan, ModelMemory, PlanError, PlanOptions, plan
+from engine.models.nemochonk.split import bytes_per_card
+from engine.models.nemochonk.tensors import TensorTable
+
+_ALIGN = 4096  # DirectReader::kAlign
+_WORKING = 1_600_663_296  # Estimate: use the existing engine's working set as a proxy.
+# Split decode, up to eight writers: seven extra FP32 logit and attention partial rows per card.
+_STEP_DEVICE = (MAX_STEP_SLOTS - 1) * 4 * (131_072 + 8 * 32 * (256 + 2))
+# One 256 KiB host packet per MoE covers eight inputs, rank outputs, routes and doorbells.
+_PACKET = 256 * 1024
+
+
+def memory_plan(memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int = 2368) -> MemoryPlan:
+    """Plan Nano's device KV pool and per-slot GDP. prompt_chunk bounds captured draft input rows.
+
+    Raise PlanError for invalid sizes or a short budget.
+    """
+    draft = bool(memory.draft_per_card)
+    if draft and not options.draft:
+        raise PlanError("use a text-only Nano table without drafting")
+    options = replace(options, draft=draft)
+    group = PAGE_CELLS * memory.cards
+    if not draft and not options.kv_tokens and not options.cached_prefix_pages and options.context % group == 0:
+        return plan(memory, options)
+
+    # The shared planner multiplies KV by slots. Charge the physical pool once with the
+    # fixed buffers during placement, then report it alongside the slots' GDP reserve.
+    if options.kv_tokens < 0 or options.cached_prefix_pages < 0:
+        raise PlanError("negative Nano KV pool size")
+    # Every slot starts on class zero. PagePool requires equal capacity in each class.
+    if options.kv_tokens:
+        if options.kv_tokens < options.context:
+            raise PlanError("Nano KV pool is smaller than one context")
+        pages = -(-options.kv_tokens // group) * memory.cards
+    else:
+        per_slot = -(-options.context // group)
+        prefix = -(-options.cached_prefix_pages // memory.cards)
+        pages = (options.slots * per_slot + prefix) * memory.cards
+    pool = pages * PAGE_CELLS * (memory.kv_cell_per_card + memory.indexer_cell_per_card)
+    working = memory.working_per_card if options.working_per_card is None else options.working_per_card
+    if draft:
+        if not 0 < prompt_chunk <= 131072:
+            raise PlanError("invalid Nano draft prompt capacity")
+        # One sequential MQA pool, replicated KV and page-striped index.
+        pool += pages * PAGE_CELLS * (2 * 256 * 2 + 128 * 2 // memory.cards)
+        # Budget a GDP commit choice for every verification row, even for a single writer.
+        # The target working estimate already includes eight logit and softmax rows.
+        rows = MAX_STEP_SLOTS
+        # Deferred target per slot, two feedback banks and the entire padded target capture.
+        hidden = (options.slots + 2 * rows + -(-prompt_chunk // rows) * rows) * 3072 * 2
+        # Estimate extra input/peer partials and index scores. Reuse target mixer and MoE scratch.
+        scratch = rows * (2 * 3072 + options.context) * 4
+        # A cached working set already includes the draft buffers (the cache key includes the drafter).
+        working = max(working, memory.working_per_card + rows * memory.state_per_card + hidden + scratch)
+    mp = plan(
+        replace(memory, kv_cell_per_card=0, indexer_cell_per_card=0),
+        replace(options, working_per_card=working + pool, kv_tokens=pages * PAGE_CELLS, cached_prefix_pages=0),
+    )
+    return replace(mp, options=options, working_per_card=working, reserve_per_card=mp.reserve_per_card + pool)
+
+
+def _expert_sizes(table: TensorTable, layers: set[int]) -> tuple[int, int]:
+    """Whole expert bytes and the largest sum of its four independently aligned reads."""
+    # read_table checks the four physical shapes and both scale pairs for every expert.
+    sizes: dict[str, tuple[int, int]] = {}
+    for t in table.tensors:
+        if t.role.startswith("text.mxfp4."):
+            expert = t.name.rsplit(".", 2)[0]
+            payload, padded = sizes.get(expert, (0, 0))
+            span = -(-(t.offset % _ALIGN + t.nbytes) // _ALIGN) * _ALIGN
+            sizes[expert] = payload + t.nbytes, padded + span
+    payloads = {size for size, _ in sizes.values()}
+    if len(payloads) != 1 or len(sizes) != len(layers) * table.params["moe"]["num_experts"]:
+        raise ValueError("inconsistent routed expert bank")
+    return payloads.pop(), max(padded for _, padded in sizes.values())
+
+
+def model_memory(table: TensorTable, cards: int) -> ModelMemory:
+    """Estimate bytes for a checked text table on one or two cards. Raises ValueError for invalid
+    card counts or inconsistent expert layouts. The planner counts only layers with routed experts.
+
+    Each card holds the shared pool of KV and index keys. There is no host copy. Each slot has its
+    own GDP state. A checkpoint saves this state and the position. An explicit draft table requires
+    two cards and charges aligned weights including the full draft bank. Budget one layer's top-k
+    misses per staging batch. Decode and prompt have separate aligned host buffers; prompt also holds
+    each card's packed share. The host arena and cache count payload bytes without read padding.
+    """
+    if cards not in (1, 2):
+        raise ValueError(f"expected one or two cards, got {cards}")
+    p = table.params
+    pattern = p["hybrid_layer_pattern"]
+    # In file names the FFN uses the preceding attention layer's index.
+    layers = {i - 1 for i, kind in enumerate(pattern) if kind == "E"}
+    expert_bytes, aligned = _expert_sizes(table, layers)
+    routes = p["moe"]["num_experts_per_tok"]
+    context = p["max_position_embeddings"]
+
+    # One BF16 key and value per position, plus a separate BF16 index key.
+    kv = pattern.count("*") * 2 * p["head_dim"] * 2
+    indexer = pattern.count("*") * p["dsa"]["head_dim"] * 2
+    g = p["gdp"]
+    # FP32 recurrent matrices and BF16 convolution history for Q and each Householder K/V pair.
+    q = g["n_qk_heads"] * g["qk_head_dim"]
+    v = g["n_v_heads"] * g["v_head_dim"]
+    channels = q + g["num_householder"] * (q + v)
+    state = pattern.count("M") * (4 * v * g["qk_head_dim"] + 2 * channels * (g["conv_kernel_size"] - 1))
+    draft = any(t.loaded and t.name.startswith("mtp_") for t in table.tensors)
+    if draft and cards != 2:
+        raise ValueError("Nano MTP needs two cards")
+    # Preserve text-only capacity, including its conservative full GDP and index reserves.
+    weights = draft_bytes = 0
+    for t in table.tensors:
+        size = bytes_per_card(t, cards)
+        if draft:
+            size = -(-size // 256) * 256  # Residency::padded
+        if t.name.startswith("mtp_"):
+            draft_bytes += size
+        else:
+            weights += size
+    if draft:
+        # Draft-only packed MXFP4 copy of output.weight (16B codes + 1B scale per 32-value block).
+        draft_bytes += -(-((p["vocab_size"] // cards) * (p["dim"] // 32) * 17) // 256) * 256
+    return ModelMemory(
+        cards=cards,
+        # The longest context the engine runs (params.json allows more); --context 0 takes it.
+        trained_context=131_072,
+        weights_per_card=weights,
+        draft_per_card=draft_bytes,
+        working_per_card=CORE_RESERVE + _WORKING + (_STEP_DEVICE if cards == 2 else 0),
+        layers=len(layers),
+        experts=len(layers) * p["moe"]["num_experts"],
+        expert_bytes=expert_bytes,
+        kv_cell_per_card=kv,
+        indexer_cell_per_card=indexer // cards if draft else indexer,
+        state_per_card=state // cards if draft else state,
+        draft_kv_per_card=0,
+        resident_cells=context,
+        kv_cell_host=0,
+        draft_kv_host=0,
+        checkpoint_bytes=state + (3072 * 2 if draft else 0) + 4,  # Deferred BF16 row, then uint32 position.
+        max_context=context,
+        ngram_bytes=0,
+        ssd_tier=True,
+        ssd_headroom=5 * GIB,
+        ssd_staging_ring=routes * aligned + (len(layers) * _PACKET if cards == 2 else 0),
+        prompt_host_ring=routes * aligned,
+        prompt_staging_per_card=routes * (expert_bytes // cards),
+        routes_per_row=routes,
+    )

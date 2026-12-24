@@ -1,0 +1,330 @@
+"""Check Nano's text plan against the pinned inventory and the checkpoint's physical spans."""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+import os
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, NamedTuple
+
+import pytest
+
+from engine.api.interface import PAGE_CELLS, OpenConfig, SplitKind
+from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
+from engine.models.nemochonk.memory import memory_plan, model_memory
+from engine.models.nemochonk.setup import MAX_SERVE_CARDS, draft_dir, open_config
+from engine.models.nemochonk.split import card_slice
+from engine.models.nemochonk.tensors import read_table
+from engine.process import architecture, model_module
+from tools import plan as tools_plan
+
+pytestmark = pytest.mark.model
+
+_INVENTORY = Path(__file__).resolve().parents[3] / "docs/model/nemochonk_inventory.tsv"
+_INDEX = "consolidated.safetensors.index.json"
+
+
+class _Entry(NamedTuple):
+    dtype: str
+    shape: tuple[int, ...]
+    shard: int
+    offset: int
+    nbytes: int
+    role: str
+    layer: int
+    loaded: bool
+
+
+@pytest.fixture(scope="module")
+def nano() -> Path:
+    root = os.environ.get("FLASH_NANO_DIR")
+    if not root:
+        pytest.skip("set FLASH_NANO_DIR to the Nano checkpoint directory")
+    return Path(root).resolve()
+
+
+@pytest.fixture(scope="module")
+def shards(nano: Path) -> tuple[Path, ...]:
+    with _INVENTORY.open() as f:
+        names = {row["shard"] for row in csv.DictReader(f, delimiter="\t")}
+    return tuple(nano / name for name in sorted(names))
+
+
+@pytest.fixture(scope="module")
+def inventory(shards: tuple[Path, ...]) -> dict[str, _Entry]:
+    headers: dict[str, tuple[int, int, dict[str, Any]]] = {}
+    for shard, path in enumerate(shards):
+        with path.open("rb") as f:
+            length = int.from_bytes(f.read(8), "little")
+            headers[path.name] = shard, 8 + length, json.loads(f.read(length))
+
+    expected: dict[str, _Entry] = {}
+    with _INVENTORY.open() as f:
+        for row in csv.DictReader(f, delimiter="\t"):
+            name, dtype, role = row["name"], row["dtype"], row["role"]
+            shape = tuple(json.loads(row["shape"]))
+            shard, base, header = headers[row["shard"]]
+            record = header.pop(name)
+            assert (record["dtype"], tuple(record["shape"])) == (dtype, shape), name
+            start, end = record["data_offsets"]
+            size = math.prod(shape) * {"U8": 1, "BF16": 2, "F32": 4}[dtype]
+            assert end - start == size, name
+            layer = int(name.split(".")[1]) if name.startswith("layers.") else -1
+            loaded = role.startswith("text.") and role != "text.fp8.qscale_weight"
+            assert name not in expected
+            expected[name] = _Entry(dtype, shape, shard, base + start, size, role, layer, loaded)
+    for _, _, header in headers.values():
+        assert header.keys() <= {"__metadata__"}
+    return expected
+
+
+def test_file_table(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _Entry]):
+    table = read_table(nano)
+    assert table.shard_paths == shards
+    assert table.params == json.loads((nano / "params.json").read_bytes())
+    assert type(table.tensors) is tuple
+    actual = {t.name: t for t in table.tensors}
+    assert len(actual) == len(table.tensors) == len(inventory) == 60_861
+    print("inventory", len(actual), "loaded", sum(t.loaded for t in table.tensors))
+    for name, entry in inventory.items():
+        t = actual[name]
+        assert (t.dtype, t.shape, t.shard, t.offset, t.nbytes, t.role, t.layer, t.loaded) == entry, name
+        if entry.role.endswith(".mxfp4.weight"):
+            scale = actual[name + "_scale"]
+            rows, packed = t.shape
+            assert packed % 16 == 0
+            assert scale.shape == (rows, packed // 16), name
+        elif entry.role.endswith(".fp8.qscale_weight"):
+            weight = actual[name.removesuffix("qscale_weight") + "weight"]
+            rows, columns = weight.shape
+            assert t.shape == (rows, columns // 32), name
+
+
+def test_architecture(nano: Path, shards: tuple[Path, ...]):
+    for path in (nano, nano / _INDEX, *shards):
+        assert architecture(path) == "nemochonk", path
+
+
+def test_plan_tool(nano: Path, capsys: pytest.CaptureFixture[str]):
+    assert tools_plan.main(["--model", str(nano)]) == 0
+    assert capsys.readouterr().out
+
+
+def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
+    assert draft_dir(nano, cards=1) is None
+    assert draft_dir(nano, cards=2) == nano
+    table = read_table(nano, draft=True)
+    draft = [t for t in table.tensors if t.name.startswith("mtp_")]
+    assert len(draft) == 2081
+    assert sum(t.nbytes for t in draft) == 1_878_470_656
+    for t in draft:
+        e = inventory[t.name]
+        assert (t.dtype, t.shape, t.shard, t.offset, t.nbytes, t.role) == e[:6]
+        assert t.loaded == (not t.name.endswith(".qscale_weight"))
+        if t.name == "mtp_linear.weight":
+            a, b = (card_slice(t, i, 2) for i in range(2))
+            assert (a.rows, a.row_bytes, a.stride, b.offset - a.offset) == (3072, 6144, 12288, 6144)
+    with pytest.raises(ValueError, match="two cards"):
+        model_memory(table, 1)
+    memory = model_memory(table, 2)
+    packed_head = (262_144 // 2) * (3072 // 32) * 17
+    assert memory.draft_per_card == 944_582_656 + packed_head
+    assert memory.weights_per_card == 5_203_248_384
+    assert memory.prompt_staging_per_card == 10 * 3_342_336 // 2
+    assert memory.checkpoint_bytes == 28_409_856 + 6144 + 4
+    for slots, tokens, pages in ((1, 0, 514), (3, 2053, 514), (3, 0, 1542)):
+        opts = PlanOptions(slots=slots, kv_tokens=tokens, cards=2, context=2052, usable_vram=24 * GIB)
+        mp = memory_plan(memory, opts)
+        assert mp.pages == pages
+        assert mp.reserve_per_card == slots * 14_204_928 + pages * PAGE_CELLS * 9 * (1024 + 128)
+        assert mp.working_per_card >= memory.working_per_card + 8 * 14_204_928
+        warmed = memory_plan(memory, replace(opts, working_per_card=mp.working_per_card))
+        assert warmed.tiers == mp.tiers
+        assert warmed.working_per_card == mp.working_per_card
+        assert memory_plan(memory, opts, prompt_chunk=2369).working_per_card == mp.working_per_card + 8 * 6144
+        assert mp.experts_total == 28 * 512
+        assert mp.experts_cached == mp.free_per_card // (memory.expert_bytes // 2)
+        assert mp.free_per_card == (
+            24 * GIB
+            - memory.weights_per_card
+            - memory.draft_per_card
+            - mp.reserve_per_card
+            - mp.working_per_card
+            - memory.prompt_staging_per_card
+        )
+    with pytest.raises(PlanError, match="text-only"):
+        memory_plan(memory, replace(opts, draft=False))
+    config, text = open_config(nano, opts)
+    assert not text.options.draft
+    assert not text.draft_per_card
+    assert not config.draft_dir
+    assert text.experts_cached > mp.experts_cached
+    assert b"mtp_" not in config.routing_profile
+    enabled, planned = open_config(nano, opts, draft=nano)
+    assert planned == memory_plan(memory, opts, prompt_chunk=opts.context)
+    assert enabled.private_prefix_tail
+    assert Path(enabled.draft_dir) == nano
+    default, plan = open_config(nano, replace(opts, slots=1, context=0, kv_tokens=0), draft=nano)
+    assert default.max_context == plan.options.context == memory.trained_context
+    assert default.prompt_chunk == 2368
+    assert b"mtp_linear.weight " in enabled.routing_profile
+    assert {t.name for t in enabled.tensors} == {t.name for t in config.tensors} | {
+        t.name for t in draft if not t.name.endswith(".qscale_weight")
+    }
+    with pytest.raises(PlanError, match="same checkpoint"):
+        open_config(nano, opts, draft=nano.parent)
+    with pytest.raises(PlanError, match="two cards"):
+        open_config(nano, replace(opts, cards=1), draft=nano)
+
+
+def _check_config(config: OpenConfig, shards: tuple[Path, ...], inventory: dict[str, _Entry]):
+    assert config.shard_paths == tuple(map(str, shards))
+    tensors = {t.name: t for t in config.tensors}
+    assert len(tensors) == len(config.tensors)
+    assert tensors.keys() == {name for name, entry in inventory.items() if entry.loaded}
+    for name, t in tensors.items():
+        e = inventory[name]
+        assert (t.shape, t.shard, t.offset, t.nbytes, t.layer) == (e.shape, e.shard, e.offset, e.nbytes, e.layer), name
+        assert t.ggml_type == {"BF16": 30, "F32": 0, "U8": 256}[e.dtype], name
+        if e.role.startswith("text.mxfp4."):
+            assert t.split == (SplitKind.EXPERT_ROWS if ".w1." in name else SplitKind.EXPERT_COLUMNS), name
+    assert tensors["layers.12.gate.weight"].split == SplitKind.WHOLE
+    assert tensors["layers.12.shared_experts.w1.weight"].split == SplitKind.ROWS
+    assert tensors["layers.12.shared_experts.w2.weight"].split == SplitKind.COLUMNS
+    assert tensors["layers.0.attention.wk.weight"].split == SplitKind.ROWS
+    assert tensors["layers.12.attention.wk.weight"].split == SplitKind.WHOLE
+    assert tensors["layers.12.attention.wv.weight"].split == SplitKind.WHOLE
+    assert tensors["layers.12.attention.wq.weight"].split == SplitKind.ROWS
+    assert tensors["layers.12.attention.wo.weight"].split == SplitKind.COLUMNS
+    assert tensors["layers.1.ffn.ffn.w1.weight"].split == SplitKind.ROWS
+    assert tensors["layers.1.ffn.ffn.w2.weight"].split == SplitKind.COLUMNS
+    assert tensors["norm.weight"].split == SplitKind.WHOLE
+    assert tensors["tok_embeddings.weight"].split == SplitKind.COLUMNS
+    assert tensors["output.weight"].split == SplitKind.ROWS
+
+
+@pytest.mark.parametrize("cards", [1, 2])
+def test_text_plan(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _Entry], cards: int):
+    disk: list[int] = []
+    expert_bytes = sum(e.nbytes for e in inventory.values() if e.role.startswith("text.mxfp4."))
+    for path, host in ((nano / _INDEX, 12 * GIB), (shards[-1], 36 * GIB)):
+        options = PlanOptions(cards=cards, context=4096, usable_vram=16 * GIB, host_memory=host, draft=False)
+        config, plan = model_module(architecture(path)).open_config(path, options)
+        assert type(config) is OpenConfig
+        assert type(plan) is MemoryPlan
+        _check_config(config, shards, inventory)
+        assert plan.cards == cards
+        assert plan.weights_per_card == sum(
+            t.nbytes if t.split == SplitKind.WHOLE else t.nbytes // cards
+            for t in config.tensors
+            if not inventory[t.name].role.startswith("text.mxfp4.")
+        )
+        assert plan.host_bytes <= host - 5 * GIB
+        assert plan.experts_total == 28 * 512
+        tiers = plan.tiers
+        assert tiers is not None
+        assert len(tiers.vram) == 28
+        assert tiers.layer_expert_bytes == (expert_bytes // plan.experts_total,) * 28
+        for vram, arena, ssd in zip(tiers.vram, tiers.arena, tiers.ssd, strict=True):
+            assert min(vram, arena, ssd) >= 0
+            assert vram + arena + ssd == 512
+        assert config.experts_cached == plan.experts_cached == sum(tiers.vram)
+        assert config.max_cards == cards <= MAX_SERVE_CARDS
+        assert config.fixed_placement
+        assert config.prompt_chunk == 2368
+        assert config.reserve_bytes == 0
+        layers = sorted(e.layer for e in inventory.values() if e.role == "text.gate")
+        rows = config.routing_profile.splitlines()
+        for row, layer, gpu, arena, ssd in zip(rows[:28], layers, tiers.vram, tiers.arena, tiers.ssd, strict=True):
+            values = list(map(int, row.split()))
+            assert len(values) == 516
+            assert values[:4] == [layer, gpu, arena, ssd]
+        if cards == 1:
+            assert len(rows) == 28
+        else:
+            for row, tensor in zip(rows[28:], config.tensors, strict=True):
+                name, count, width, stride = row.decode().split()
+                assert name == tensor.name
+                assert int(width) <= int(stride)
+                assert int(count) * int(width) == tensor.nbytes // (1 if tensor.split == SplitKind.WHOLE else 2)
+        assert tiers.bytes_of(tiers.arena) == plan.arena_bytes
+        disk.append(tiers.bytes_of(tiers.ssd))
+        print(
+            f"{cards=} host_GiB={host // GIB} trunk/card={plan.weights_per_card} "
+            f"GPU={sum(tiers.vram)} arena={sum(tiers.arena)} disk={sum(tiers.ssd)} disk_bytes={disk[-1]}"
+        )
+        assert tiers.bytes_of(tiers.vram) + plan.arena_bytes + disk[-1] == expert_bytes
+    assert disk[0] > disk[1] >= 0
+
+
+def test_shared_pool(nano: Path):
+    options = PlanOptions(cards=1, slots=3, context=2048, kv_tokens=2049, usable_vram=24 * GIB)
+    config, mp = open_config(nano, options)
+    assert config.prompt_chunk == 2048
+    assert config.pages == math.ceil(2049 / PAGE_CELLS)
+    assert mp.reserve_per_card == 3 * 28_409_856 + config.pages * PAGE_CELLS * 10_240
+    assert mp.streamed_kv_bytes == 0
+    assert mp.checkpoint_bytes == options.checkpoints * (28_409_856 + 4)
+
+
+@pytest.mark.parametrize(("kv_tokens", "pages"), [(0, 3 * 514), (2052, 514)])
+def test_split_page_classes(nano: Path, kv_tokens: int, pages: int):
+    options = PlanOptions(cards=2, slots=3, context=2052, kv_tokens=kv_tokens, usable_vram=24 * GIB)
+    config, mp = open_config(nano, options)
+    assert config.pages == mp.pages == pages
+    assert mp.reserve_per_card == 3 * 28_409_856 + pages * PAGE_CELLS * 10_240
+
+
+def test_split_decode_budget(nano: Path):
+    table = read_table(nano)
+    solo = model_memory(table, 1)
+    split = model_memory(table, 2)
+    options = PlanOptions(cards=2, slots=8, context=8704, usable_vram=24 * GIB, host_memory=18 * GIB, draft=False)
+    current = plan(split, options)
+    old = plan(replace(split, working_per_card=solo.working_per_card, ssd_staging_ring=solo.ssd_staging_ring), options)
+    # Seven extra rows of logits and split softmax partials. CPU replies must survive all 28 layers.
+    assert old.free_per_card - current.free_per_card >= 7 * (131072 + 8 * 32 * 258) * 4
+    assert old.arena_bytes - current.arena_bytes >= 28 * 8 * 10 * 768 * 4 - split.expert_bytes
+    assert current.experts_cached < old.experts_cached
+    assert options.host_memory is not None
+    assert current.host_bytes <= options.host_memory - 5 * GIB
+
+
+def test_host_floor_and_cap(nano: Path):
+    memory = model_memory(read_table(nano), 1)
+    assert memory.kv_cell_per_card == 8192
+    assert memory.indexer_cell_per_card == 2048
+    assert memory.state_per_card == 28_409_856
+    with pytest.raises(PlanError, match="host memory"):
+        plan(memory, PlanOptions(usable_vram=24 * GIB, context=4096, host_memory=7 * GIB))
+    limited = plan(memory, PlanOptions(usable_vram=24 * GIB, context=4096, host_memory=20 * GIB, ram_max=8 * GIB))
+    assert 8 * GIB - memory.expert_bytes < limited.host_bytes <= 8 * GIB
+
+
+def test_physical_splits(nano: Path):
+    table = read_table(nano)
+    for t in table.tensors:
+        if not t.loaded:
+            continue
+        one = card_slice(t, 0, 1)
+        assert (one.offset, one.nbytes) == (t.offset, t.nbytes)
+        left, right = (card_slice(t, i, 2) for i in range(2))
+        if left == right:
+            assert left == one
+            continue
+        assert left.offset == t.offset
+        assert left.nbytes == right.nbytes == t.nbytes // 2
+        assert right.offset == left.offset + left.row_bytes
+        assert right.offset + (right.rows - 1) * right.stride + right.row_bytes == t.offset + t.nbytes
+        if t.role.startswith("text.mxfp4."):
+            rows, width = t.shape
+            if ".w2." in t.name:
+                assert (left.rows, left.row_bytes, left.stride) == (rows, width // 2, width)
+            else:
+                assert left.rows == 1
+                assert left.row_bytes == (rows // 2) * width
+            if t.name.endswith(".weight"):
+                assert left.row_bytes % 16 == 0

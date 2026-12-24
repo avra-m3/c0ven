@@ -1,5 +1,5 @@
-"""The model architectures. Each `models/<arch>/setup.py` is a `ModelSetup`; the engine process finds it by the GGUF's
-`general.architecture` (ADR-0024, item 3; ADR-0060)."""
+"""Each `models/<arch>/setup.py` is a `ModelSetup`, selected by GGUF `general.architecture`
+or the safetensors checkpoint parameters (ADR-0024, item 3; ADR-0060)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,15 @@ if TYPE_CHECKING:
     from engine.api.interface import OpenConfig
     from engine.memory_plan import MemoryPlan, PlanOptions
     from engine.scheduler import CheckpointRule
+
+
+def safetensors_architecture(model: Path) -> str:
+    """Identify an indexed checkpoint by its parameters. Reject unknown directories, indexes and shards."""
+    from engine.models.nemochonk.tensors import recognize  # noqa: PLC0415
+
+    if recognize(model):
+        return "nemochonk"
+    raise ValueError(f"unsupported safetensors checkpoint: {model}")
 
 
 class ModelSetup(Protocol):
@@ -26,14 +35,14 @@ class ModelSetup(Protocol):
         *,
         cpu_workers: int = ...,
     ) -> tuple[OpenConfig, MemoryPlan]:
-        """The config for `open` and the memory plan it holds. model: any shard of the GGUF, or None for the mock and
-        the reference, which need no tensors. draft: the drafter's path, or None for no drafting. table_cache: a
+        """The config for `open` and the memory plan it holds. model: a shard, safetensors directory or index, or
+        None for the mock and reference. draft: the drafter's path, or None for no drafting. table_cache: a
         directory keeping the tensor table between starts, or None. cpu_workers: the CPU's expert workers. Raises
         PlanError when the options do not fit."""
         ...
 
-    def draft_dir(self, model: Path, table_cache: Path | None = None) -> Path | None:
-        """The drafter for `model`, a directory or the model GGUF itself when it embeds an MTP block; None: none."""
+    def draft_dir(self, model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
+        """The drafter for `model` on this many cards, or None. Embedded drafts use the model's own path."""
         ...
 
     def vision_file(self, model: Path) -> Path | None:
