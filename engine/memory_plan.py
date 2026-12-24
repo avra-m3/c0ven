@@ -17,6 +17,7 @@ from pathlib import Path
 
 from engine.api.interface import PAGE_CELLS
 from engine.gguf_files import shard_identity, shard_paths
+from engine.safetensors import checkpoint_files, is_safetensors
 
 GIB = 2**30
 MIB = 2**20
@@ -532,15 +533,21 @@ class MemoryPlan:
         return rows
 
 
+def model_files(model: Path) -> tuple[Path, ...]:
+    """Files identifying a model for cache keys, starting with its first shard. Accept any GGUF shard or indexed
+    safetensors input. Raise ValueError for an invalid index or shard name, OSError on index I/O failure."""
+    return checkpoint_files(model) if is_safetensors(model) else shard_paths(model)
+
+
 def working_file(cache: Path, model: Path, o: PlanOptions, more: str) -> Path:
     """Where the core's working memory per card is kept between starts, in `ENGINE_CACHE_DIR`: a file for
     each model's shard identities, engine version, and set of options that changes what the core allocates before its
     experts. `more` names the rest of those options (the draft layer, the vision encoder, ...).
-    Raise OSError if a shard or VERSION is missing or inaccessible."""
+    Raise ValueError for an invalid index or shard name, OSError if a model file or VERSION is inaccessible."""
     version = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
     key = "\n".join(
         (
-            shard_identity(shard_paths(model)),
+            shard_identity(model_files(model)),
             version,
             f"cards={o.cards} vram={o.usable_vram} card_vram={o.card_vram} groups={os.environ.get('ENGINE_GROUPS', '')}"
             f" slots={o.slots} context={o.context} kv_tokens={o.kv_tokens} prefix_pages={o.cached_prefix_pages}",

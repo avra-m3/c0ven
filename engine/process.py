@@ -34,12 +34,12 @@ import protocol
 from engine import fit, host
 from engine.api import abi
 from engine.api.interface import CORE_RESERVE, IMAGE_PATCH_BYTES, Engine, EngineError, EngineFacts, Image, OpenConfig
-from engine.gguf_files import shard_paths
 from engine.memory_plan import (
     GIB,
     MemoryPlan,
     PlanError,
     PlanOptions,
+    model_files,
     ngram_auto,
     read_working,
     working_file,
@@ -47,6 +47,7 @@ from engine.memory_plan import (
 )
 from engine.models import ModelSetup, safetensors_architecture
 from engine.models.select import file_family
+from engine.safetensors import is_safetensors
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
 from engine.seqstate.disk import DiskTier
 from engine.timing import CostModel
@@ -144,7 +145,7 @@ class State(Enum):
 def architecture(model: Path, hint: str | None = None, cache: Path | None = None) -> str:
     """Identify a GGUF shard or safetensors directory, index or shard. Exit on a conflicting architecture hint.
     The optional cache holds the GGUF tensor table."""
-    if model.is_dir() or model.name.endswith((".safetensors", ".safetensors.index.json")):
+    if is_safetensors(model):
         try:
             result = safetensors_architecture(model)
         except (ValueError, OSError) as exc:
@@ -796,12 +797,13 @@ def write_all(scheduler: Scheduler) -> None:
 
 
 def disk_identity(model: Path | None, facts: EngineFacts) -> str:
-    """The disk tier's subfolder for any shard of a model, engine version, card layout and context length.
-    With no model file, only those engine facts name it. Raise OSError if a model shard cannot be read."""
+    """The disk tier's subfolder for a model, engine version, card layout and context length.
+    With no model file, only those engine facts name it. Raise ValueError for an invalid index or shard name,
+    OSError if a model file cannot be read."""
     layout = f"{facts.version}-{facts.cards}-{facts.max_context}-{facts.checkpoint_layout:x}"
     if model is None:
         return layout
-    first, *rest = shard_paths(model)
+    first, *rest = model_files(model)
     stamps: list[str] = []
     for p in (first, *rest):
         st = p.stat()

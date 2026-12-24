@@ -667,6 +667,32 @@ def test_hugepages_gives_the_hosts_free_reserved_pages_or_none():
     assert hugetlb_pool(True, None) == 0
 
 
+def test_indexed_checkpoint_identities(tmp_path: Path):
+    from engine.memory_plan import working_file  # noqa: PLC0415
+    from engine.process import disk_identity  # noqa: PLC0415
+
+    facts = MockEngine().open(open_config(context=8192))
+    first, last = (tmp_path / f"{name}.safetensors" for name in ("a", "z"))
+    first.write_bytes(b"first")
+    last.write_bytes(b"last")
+    index = tmp_path / "consolidated.safetensors.index.json"
+    index.write_text(json.dumps({"metadata": {"total_size": 9}, "weight_map": {"x": last.name, "y": first.name}}))
+    params = tmp_path / "params.json"
+    params.write_text("{}")
+
+    def keys(model: Path) -> tuple[Path, str]:
+        return working_file(tmp_path, model, plan_options(), "draft=None"), disk_identity(model, facts)
+
+    previous = keys(first)
+    for path in (last, index, params, first):
+        path.write_bytes(path.read_bytes() + b" ")
+        current = keys(first)
+        assert current[0] != previous[0], path
+        assert current[1] != previous[1], path
+        assert current == keys(tmp_path) == keys(index) == keys(last)
+        previous = current
+
+
 def test_disk_identity_depends_on_context_and_all_shards(tmp_path: Path):
     from engine.process import disk_identity, parse_args  # noqa: PLC0415
 
