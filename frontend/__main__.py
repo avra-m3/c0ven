@@ -25,7 +25,7 @@ import protocol
 from frontend.admin import Admin
 from frontend.app import create_app
 from frontend.engine_client import EngineClient, SleepMode
-from frontend.model import load
+from frontend.model import load, nano_path
 
 log = logging.getLogger("frontend")
 
@@ -40,14 +40,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--version", action="version", version=f"c0ven {version()}")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--model", type=Path, help="the GGUF file (any shard)")
-    p.add_argument("--tokenizer", type=Path, help="the model's tokenizer.json, instead of the GGUF's vocabulary")
+    p.add_argument("--model", type=Path, help="a GGUF shard or Nano checkpoint directory, index or shard")
+    p.add_argument("--tokenizer", type=Path, help="override the model's vocabulary with tokenizer.json or tekken.json")
     p.add_argument("--chat-template", type=Path, help="the model's chat_template.jinja, instead of the GGUF's")
     p.add_argument("--name", help="the model's name in the APIs")
     p.add_argument("--engine-backend", choices=("native", "mock", "reference"), default="native")
     p.add_argument("--arch", default="qwen4exp", help="the architecture, for the mock and the reference")
     p.add_argument("--slots", type=int, default=1)
-    p.add_argument("--context", type=int, default=0, help="tokens per slot; default: the model file's context length")
+    p.add_argument("--no-draft", action="store_true", help="disable speculative decoding")
+    p.add_argument(
+        "--context",
+        type=int,
+        default=0,
+        help="tokens per slot; default: the model file's context length (Nano: 131072, also its limit)",
+    )
     p.add_argument(
         "--kv-tokens",
         type=protocol.tokens,
@@ -71,8 +77,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--sleep-mode",
         choices=[m.value for m in SleepMode],
-        default=SleepMode.KEEP.value,
-        help="keep: the engine frees the cards and keeps the arena in host memory; exit: it exits",
+        help="keep: retain the arena in host memory (default); exit: stop the engine (required for Nano)",
     )
     p.add_argument("--admin-host", default="127.0.0.1")
     p.add_argument("--admin-port", type=int, help="serve /admin/wake, /admin/sleep and /admin/lease on this port")
@@ -92,6 +97,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = p.parse_args(argv)
     if not (math.isfinite(args.kv_disk_gib) and args.kv_disk_gib > 0):
         p.error("--kv-disk-gib must be a positive number")
+    nano = nano_path(args.model)
+    if nano and args.context == 0:
+        args.context = 131_072
+    if args.sleep_mode is None:
+        args.sleep_mode = SleepMode.EXIT.value if nano else SleepMode.KEEP.value
+    if nano and args.context > 131_072:
+        p.error("Nano supports --context up to 131072")
+    if nano and args.sleep_mode != SleepMode.EXIT.value:
+        p.error("Nano requires --sleep-mode exit")
+    if nano and args.kv_disk is not None:
+        p.error("Nano does not support --kv-disk")
     return args
 
 
@@ -117,6 +133,8 @@ def engine_argv(args: argparse.Namespace, arch: str = "", table_cache: Path | No
         if args.model is None:
             raise SystemExit("the native engine needs --model")
         argv += ["--model", str(args.model)]
+        if args.no_draft:
+            argv.append("--no-draft")
         if arch:
             argv += ["--arch", arch]
         if table_cache is not None:

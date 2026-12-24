@@ -357,7 +357,7 @@ Both GGUF files keep the MXFP4 experts. UD-Q8_K_XL holds the other quantized ten
 Most of the `agent` segment is tool output, which a chat model is not trained to predict: its perplexity there is
 high and small rounding changes move its distribution. Judge Nano by the four text segments.
 
-No gate is set. The engine's Nano model is not on `main`, so no test reads this base.
+No gate is set, and no test reads this base yet.
 
 ### The dump format
 

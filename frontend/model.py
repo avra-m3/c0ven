@@ -67,12 +67,35 @@ def _is_tekken(path: Path) -> bool:
     return path.name == "tekken.json"
 
 
+def nano_path(path: Path | None) -> bool:
+    """Recognize Nano input paths; the engine checks the checkpoint and shard membership."""
+    return path is not None and (
+        path.is_dir() or path.name == "consolidated.safetensors.index.json" or path.suffix == ".safetensors"
+    )
+
+
 def load(
     gguf_path: Path | None,
     tokenizer_json: Path | None = None,
     chat_template: Path | None = None,
     name: str | None = None,
 ) -> Model:
+    if gguf_path is not None and nano_path(gguf_path):
+        root = gguf_path if gguf_path.is_dir() else gguf_path.parent
+        path = tokenizer_json or root / "tekken.json"
+        if not _is_tekken(path) or chat_template is not None:
+            raise ValueError("Nano requires tekken.json and its built-in chat template")
+        tokenizer = from_json(path)
+        nano = TekkenTemplate(tokenizer)
+        return Model(
+            name or "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            tokenizer,
+            nano,
+            frozenset({nano.eos}),
+            protocol.Settings(top_p=1.0, min_p=0.005, top_k=protocol.TOP_K_MAX),
+            str(gguf_path),
+            "nemochonk",
+        )
     if gguf_path is None:
         if tokenizer_json is None:
             raise ValueError("without a GGUF file, give both tokenizer.json and the chat template")
