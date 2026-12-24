@@ -44,6 +44,12 @@ uint32_t active_cards(uint32_t limit, uint32_t visible, bool draft) {
   return cards;
 }
 
+uint64_t expert_budget(uint64_t total, uint64_t allocated, uint64_t cached, uint64_t reserve) {
+  if (allocated < cached) throw std::logic_error("Nano cache exceeds device allocations");
+  const uint64_t fixed = allocated - cached;
+  return total > fixed && total - fixed > reserve ? total - fixed - reserve : 0;
+}
+
 namespace {
 using Candidates = std::vector<Candidate>;
 using Batch = std::vector<Candidates>;
@@ -1232,11 +1238,15 @@ class Nano final : public Model, public NativeDraft {
     flush();
     load.vocab = V;
     load.arena_anon = true;
+    // The draft bank is fixed. Only target experts can move to the host or disk.
+    uint64_t cached = 0;
     for (const auto &p : plan) {
       load.experts_per_layer += p.gpu;
       load.arena_bytes += p.host * Experts::slot_bytes;
-      for (uint32_t c = 0; c < load.cards; ++c) load.expert_budget[c] += p.gpu * Experts::slot_bytes / load.cards;
+      cached += p.gpu * Experts::slot_bytes / load.cards;
     }
+    for (uint32_t c = 0; c < load.cards; ++c)
+      load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], cached, o.reserve_bytes);
     load.experts_per_layer /= plan.size();
     if (const auto *flag = std::getenv("NANO_AUDIT_STATE"); flag && std::strcmp(flag, "1") == 0)
       audit_before.resize(o.slots);

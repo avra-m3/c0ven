@@ -23,4 +23,12 @@ int main() {
   reject(0, 2, false);
   reject(limit + 1, 2, false);
   reject(limit, limit + 1, false);
+
+  using engine::nemochonk::expert_budget;
+  constexpr uint64_t gb = 1ull << 30;
+  EXPECT(expert_budget(24 * gb, 14 * gb, 4 * gb, gb) == 13 * gb, "underfilled cache hid free memory");
+  EXPECT(expert_budget(24 * gb, 10 * gb, 0, gb) == 13 * gb, "empty placement changed the budget");
+  EXPECT(expert_budget(16 * gb, 15 * gb, 4 * gb, gb) == 4 * gb, "full card budget");
+  EXPECT(!expert_budget(16 * gb, 15 * gb, 0, 2 * gb), "reserve exceeds free memory");
+  EXPECT(!expert_budget(16 * gb, 15 * gb, gb, UINT64_MAX), "reserve wrapped");
 }
