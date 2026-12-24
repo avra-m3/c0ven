@@ -102,3 +102,4 @@ make it worth deciding again.
 | [0098](0098-stream-vision-weights.md) | Stream Qwen4 image weights through two pinned host slots on request at build time | draft | the projector can share a reserved slab without reducing the KV budget |
 | [0099](0099-vision-in-spare-pages.md) | Pack Qwen4 image weights once in spare reserved pages; supersedes ADR-0098 | draft | the driver can safely read the slab on both cards |
 | [0102](0102-qwen4-dflash-prompt-window.md) | Fill Qwen4 DFlash context from the prompt window | draft | checkpoints include draft KV or a layer needs longer history |
+| [0104](0104-nemochonk-loads-from-safetensors.md) | NemoChonk Nano loads from Mistral's safetensors checkpoint, selected by `params.json`; extends ADR-0061 item 2 | draft | a second safetensors model is added or a GGUF holds Nano in a form the engine reads |

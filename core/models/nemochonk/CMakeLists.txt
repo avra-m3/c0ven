@@ -1,2 +1,2 @@
-target_sources(engine_core PRIVATE weights.cpp residency.cpp router.cpp placement.cpp ffn.cpp experts.cpp misses.cpp
-                                   staging.cpp moe.cpp gdp.cpp mqa.cpp mixers.cpp)
+target_sources(engine_core PRIVATE weights.cpp residency.cpp gdp.cpp mqa.cpp ffn.cpp router.cpp
+                                   placement.cpp experts.cpp misses.cpp moe.cpp staging.cpp mixers.cpp model.cpp)

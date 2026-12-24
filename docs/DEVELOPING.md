@@ -150,7 +150,8 @@ copies ([ADR-0082](adr/0082-intel-arc-alchemist-support.md)).
 - [`core/api/engine_api.cpp`](../core/api/engine_api.cpp), the C ABI, drives the model through `engine::Model`
   ([`core/api/model.h`](../core/api/model.h)). `engine::open_model` builds the class the file's
   `general.architecture` names, `qwen4exp::Model` for Flash-Next
-  ([ADR-0061](adr/0061-the-core-picks-its-model-by-the-files-architecture.md)).
+  ([ADR-0061](adr/0061-the-core-picks-its-model-by-the-files-architecture.md)), or `nemochonk`'s for a safetensors
+  checkpoint whose `params.json` matches it ([ADR-0104](adr/0104-nemochonk-loads-from-safetensors.md)).
 - `core/models/qwen4exp/model.cpp` loads each card's half of every layer and records the decode step as one regular
   command list per card for each width (1, 2, 3, 4, 6, 8, 12 and 16 rows), once. The step's first command copies the step plan
   ([`shared/step.h`](../shared/step.h)) from host memory to the card, and the kernels read that copy, so the same list

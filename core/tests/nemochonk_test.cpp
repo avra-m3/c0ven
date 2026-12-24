@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "api/model.h"
 #include "load/direct.h"
 #include "models/nemochonk/weights.h"
 #include "quant.h"
@@ -78,5 +79,13 @@ int main() {
   // The indexer scale is checked on input and discarded.
   EXPECT(physical + 1 == 2081 && payload + 512 * 96 * 4 == 1878470656, "wrong draft inventory");
   EXPECT(draft.tensors.size() == weights.tensors.size() + 1049, "unexpected draft weight count");
-  std::puts("Nano: text inventory, and packed expert pread passed");
+  for (const auto &input : {(dir / "consolidated.safetensors.index.json").string(), weights.paths.back()}) {
+    try {
+      engine::open_model(input, {});
+      EXPECT(false, "unexpected engine for %s", input.c_str());
+    } catch (const std::runtime_error &e) {
+      EXPECT(std::string(e.what()) == "Nano requires a measured routing profile", "%s", e.what());
+    }
+  }
+  std::puts("Nano: text inventory, packed expert pread and factory profile requirement passed");
 }
