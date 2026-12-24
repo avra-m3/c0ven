@@ -7,7 +7,7 @@ The arguments after the image name in `docker run` are the server's options. The
 | --- | --- | --- |
 | `--model` | | The GGUF file (any shard), or [NemoChonk Nano's](MODEL_FILES.md#nemochonk-nano) checkpoint directory. |
 | `--slots` | `1` | How many requests can run at once. |
-| `--context` | the model file's | Context length in tokens, up to 4 times the file's `context_length` and a multiple of 4. Above the file's `context_length` every request on the server is scaled by YaRN, short ones too. NemoChonk Nano: 131,072, which is also its limit. |
+| `--context` | the GGUF's `context_length`; see [Nano's default and limit](MODEL_FILES.md#nemochonk-nano) | Context length in tokens. For GGUF files, a multiple of 4 up to 4 times the file's `context_length`. Above `context_length`, YaRN scales every request, short ones too. |
 | `--default-max-tokens` | the rest of the context | What a request without `max_tokens` may write, in tokens (`32k` is 32,768). |
 | `--kv-tokens` | slots x context | The KV cache the slots share, in tokens (`512k` is 524,288), at least `--context`. See below for how each model uses memory. |
 | `--kv-disk` | | Flash-Next and Qwen4: a folder on a fast drive for checkpoints the server would otherwise drop. In a container, a mounted volume. See [the disk tier](CACHING.md#the-disk-tier) and [Nano's restrictions](MODEL_FILES.md#nemochonk-nano). |
@@ -17,7 +17,7 @@ The arguments after the image name in `docker run` are the server's options. The
 | `--name` | | The model's name in the APIs. |
 | `--engine-arg` | | Passed to the engine as is. Repeatable. |
 | `--start` | `awake` | `asleep` waits for the first wake to load the model. |
-| `--sleep-mode` | `keep` | `exit` has the engine exit on sleep: the RAM comes back too, and each wake is a full load. NemoChonk Nano: always `exit`. |
+| `--sleep-mode` | `keep` for GGUF files; see [Nano's restrictions](MODEL_FILES.md#nemochonk-nano) | `exit` has the engine exit on sleep: the RAM comes back too, and each wake is a full load. |
 | `--admin-host` | `127.0.0.1` | Address for the admin routes. |
 | `--admin-port` | | Serve `/admin/wake`, `/admin/sleep` and `/admin/lease` on this port. Without it there are none. |
 | `--drain-timeout` | `30` | Seconds a sleep lets running requests go on before it cancels them. |

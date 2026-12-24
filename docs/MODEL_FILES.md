@@ -43,7 +43,7 @@ it can be mounted read-only.
 
 ## Pointing the engine at the files
 
-`--model` takes the path of any shard. From that path the engine finds the rest:
+For GGUF files, `--model` takes the path of any shard. From that path the engine finds the rest:
 
 | Part | Where the engine looks | To change it |
 | --- | --- | --- |
@@ -244,6 +244,9 @@ The [inventory](model/nemochonk_inventory.md) lists the tensors.
   cache. `--kv-disk` is refused.
 - `--sleep-mode` is `exit`, and `keep` is refused.
 - It reads text only. The engine does not load the checkpoint's image weights.
+- Nano rejects tool definitions, tool calls and tool results.
+- The chat template accepts `low`, `high` and `max` reasoning effort. `off` and `none` select `low` and do
+  not disable thinking.
 - `--chat-template` is refused. `--tokenizer` takes a `tekken.json` with Nano's vocabulary size and control IDs.
 
 ### The image encoder

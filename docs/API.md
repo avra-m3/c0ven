@@ -35,9 +35,11 @@ The server stores no responses. `store` must be false or absent; `previous_respo
 `background_options`, `prompt` and `context_management` return 400. `truncation: "auto"` also returns 400: a prompt
 that fills the context is refused, never truncated.
 
-Only `function` tools are supported; other tool types return 400. `tool_choice` accepts `auto` and `none`.
-`reasoning.effort` accepts the OpenAI levels (`none` and `off` turn thinking off) and maps to the nearest level the
-template accepts. `include` accepts `reasoning.encrypted_content`; the server returns reasoning as text instead.
+Flash-Next and Qwen4 support only `function` tools; other tool types return 400. `tool_choice` accepts `auto` and
+`none`. `reasoning.effort` accepts the OpenAI levels and maps to the nearest level the template accepts. On these
+models, `none` and `off` turn thinking off. See [Nano's rules for tools and reasoning](MODEL_FILES.md#nemochonk-nano).
+
+`include` accepts `reasoning.encrypted_content`; the server returns reasoning as text instead.
 With `reasoning.summary` set, each reasoning item also returns its full text as its summary, and streaming adds the
 reasoning summary events.
 `text.format` accepts `text`, `json_object` and `json_schema`; JSON output is prompted and checked.
@@ -68,7 +70,8 @@ wire_api = "responses"
 
 ## Reasoning effort
 
-On both APIs, a top-level `reasoning_effort` of `off` or `none` disables thinking.
+On both APIs, a top-level `reasoning_effort` of `off` or `none` disables thinking on Flash-Next and Qwen4.
+See [Nano's reasoning levels](MODEL_FILES.md#nemochonk-nano).
 
 On both Messages endpoints, `output_config.effort` accepts `low`, `medium`, `high`, `xhigh` and `max`. The
 server uses the nearest level the loaded model's chat template accepts. It picks the higher level on a tie.
