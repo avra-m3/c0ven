@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "moe_tile.h"
+#include "nemochonk_reference.h"
 #include "step.h"
 #include "step/width.h"
 #include "test_util.h"
@@ -162,13 +163,17 @@ static void near(const char *what, size_t count, const ggml_bf16_t *got, const g
   for (size_t i = 0; i < count; ++i) check_bf16(what, i, got[i], want[i]);
 }
 
-// hc_write_read_norm_1 against the two-reader kernel without its second reader.
+// Both the single-reader kernel and the two-reader kernel with its second reader disabled.
 static void check_connection(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
   constexpr uint32_t width = 3072, streams = 3, rows = 2;
   auto *a = noise(rt, rows * streams * width, 1), *b = noise(rt, rows * streams * width, 1);
   auto *writer = noise(rt, streams, 2), *retention = noise(rt, streams, 3), *reader = noise(rt, streams, 4);
   auto *block = noise(rt, rows * width, 5), *gamma = noise(rt, width, 6);
   auto *na = host<ggml_bf16_t>(rt, rows * width), *nb = host<ggml_bf16_t>(rt, rows * width);
+  std::vector<ggml_bf16_t> residual(a, a + rows * streams * width), norm(rows * width);
+  for (uint32_t r = 0; r < rows; ++r)
+    nano_ref::connection(width, streams, &residual[r * streams * width], writer, retention, .5, block + r * width,
+                         reader, gamma, 1e-5, &norm[r * width]);
   const void *none = nullptr;
   list.launch(lib.get(0, "common_r8", "hc_write_read_norm_1"),
               {a, width, streams, writer, retention, .5f, block, reader, gamma, 1e-5f, na}, rows, 1, 1, 256);
@@ -176,8 +181,12 @@ static void check_connection(ze::Runtime &rt, ze::Library &lib, ze::List &list) 
               {b, width, streams, writer, retention, .5f, block, reader, gamma, 1e-5f, nb, none, none, none},
               rows, 1, 1, 256);
   list.synchronize();
-  near("residual", rows * streams * width, a, b);
-  near("norm", rows * width, na, nb);
+  near("residual", residual.size(), a, residual.data());
+  near("norm", norm.size(), na, norm.data());
+  near("two-reader residual", residual.size(), b, residual.data());
+  near("two-reader norm", norm.size(), nb, norm.data());
+  near("residual parity", residual.size(), a, b);
+  near("norm parity", norm.size(), na, nb);
   for (void *p : {a, b, writer, retention, reader, block, gamma, na, nb}) rt.free(p);
 }
 
@@ -250,10 +259,11 @@ static void check_projections(ze::Runtime &rt, ze::Library &lib, ze::List &list,
   for (void *p : {(void *)x, (void *)count, (void *)projected}) rt.free(p);
 }
 
-// The two fused GDP decode kernels against the five they replace, over steps that carry the state.
+// Both decode paths carry independent state across tokens, as does the scalar reference.
 static void check_gdp(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
-  constexpr uint32_t heads = 2, key = 128, value = 64, updates = 3;
-  constexpr uint32_t q = heads * key, v = heads * value, c = q + updates * (q + v);
+  using Gdp = nano_ref::Gdp;
+  constexpr uint32_t heads = Gdp::heads, key = Gdp::key, value = Gdp::value, updates = Gdp::updates;
+  constexpr uint32_t q = Gdp::q, v = Gdp::v, c = Gdp::c;
   auto *qw = noise(rt, 4 * q, 21), *kw = noise(rt, 4 * updates * q, 22), *vw = noise(rt, 4 * updates * v, 23);
   auto *log_a = noise(rt, heads, 24), *dt = noise(rt, heads, 25), *norm = noise(rt, v, 26);
   auto *gb = host<float>(rt, heads * (1 + updates)), *raw = host<float>(rt, v);
@@ -266,6 +276,10 @@ static void check_gdp(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
     u[i] = host<float>(rt, c);
     state[i] = host<float>(rt, v * key);
   }
+  Gdp ref(history[0]);
+  std::vector<ggml_bf16_t> taps(qw, qw + 4 * q);
+  taps.insert(taps.end(), kw, kw + 4 * updates * q);
+  taps.insert(taps.end(), vw, vw + 4 * updates * v);
   const void *none = nullptr;
   const uint64_t stride = 0;
   auto kernel = [&](const char *name) { return lib.get(0, "gdn_bf16", name); };
@@ -278,6 +292,8 @@ static void check_gdp(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
     fill(a, heads);
     fill(b, heads * updates);
     fill(z, v);
+    ref.convolve(x, taps.data());
+    ref.decode(a, b, log_a, dt, z, norm);
     list.launch(kernel("gdn_conv_save_bf16"), {x, qw, kw, vw, history[0], u[0], q, none, stride, none}, c / key, 1, 1,
                 key);
     list.launch(kernel("gdn_decode_fused"),
@@ -288,10 +304,16 @@ static void check_gdp(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
     list.launch(kernel("gdn_decode"), {u[1], gb, state[1], raw, none, stride, none}, heads, 1, 1, value * 4);
     list.launch(kernel("gdn_gated_bf16"), {raw, z, norm, out[1]}, heads, 1, 1, value);
     list.synchronize();
-    near("history", 3 * c, history[0], history[1]);
-    for (uint32_t i = 0; i < c; ++i) near("convolution", i, u[0][i], u[1][i], 1e-5);
-    for (uint32_t i = 0; i < v * key; ++i) near("state", i, state[0][i], state[1][i], 1e-5);
-    near("GDP output", v, out[0], out[1]);
+    for (int i = 0; i < 2; ++i) {
+      EXPECT(!std::memcmp(history[i], ref.history.data(), 3 * c * sizeof(*history[i])),
+             "GDP history mismatch at step %u, path %d", step, i);
+      check_fp32(i ? "convolution" : "fused convolution", u[i], ref.u);
+      check_fp32(i ? "state" : "fused state", state[i], ref.state);
+      near(i ? "GDP output" : "fused GDP output", v, out[i], ref.out);
+    }
+    for (uint32_t i = 0; i < c; ++i) near("convolution parity", i, u[0][i], u[1][i], 1e-5);
+    for (uint32_t i = 0; i < v * key; ++i) near("state parity", i, state[0][i], state[1][i], 1e-5);
+    near("GDP output parity", v, out[0], out[1]);
     rt.free(x);
   }
   for (int i = 0; i < 2; ++i)
@@ -303,7 +325,8 @@ static void check_gdp(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
 
 // Five live rows launch six groups. Give the spare group a distinct slot so a stray write is deterministic.
 static void check_gdp_padding(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
-  constexpr uint32_t rows = 5, heads = 2, key = 128, q = heads * key, value = heads * 64, c = 4 * q + 3 * value;
+  using Gdp = nano_ref::Gdp;
+  constexpr uint32_t rows = 5, heads = Gdp::heads, key = Gdp::key, q = Gdp::q, value = Gdp::v, c = Gdp::c;
   const uint32_t grid = step_width(rows);
   auto *plan = host<StepPlan>(rt, 1);
   plan->nrows = rows;
@@ -326,7 +349,7 @@ static void check_gdp_padding(ze::Runtime &rt, ze::Library &lib, ze::List &list)
     list.launch(lib.get(0, "gdn_bf16", "gdn_decode_fused"),
                 {u, gates, gates, norm, norm, state, gates, norm, out, plan, value * key * sizeof(*state),
                  window ? snapshot : nullptr},
-                heads, grid, 1, 64 * 4);
+                heads, grid, 1, Gdp::value * 4);
     list.synchronize();
     for (uint32_t i = 0; i < grid * c; ++i)
       EXPECT((u[i] == -99.f) == (i >= rows * c), "window %u: wrong convolution write at %u", window, i);
