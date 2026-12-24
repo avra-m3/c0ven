@@ -2,7 +2,7 @@
 
 Start with NANO_ROUTE_COUNTS=/path/routes.tsv. Run `python -m tools.route_profile_nemochonk collect DIR`
 against port 8080, stop the server normally, then run `python -m tools.route_profile_nemochonk convert DIR`
-with routes.tsv in DIR.
+with routes.tsv in DIR. See engine/models/nemochonk/routing_profile.md for the producer and settings.
 """
 
 import argparse
@@ -13,50 +13,11 @@ from pathlib import Path
 from engine.models.nemochonk.tensors import LAYER_PATTERN
 from tools.check import Body, Client, Run
 
-_EXCERPT = """It is a truth universally acknowledged, that a single man in possession of a good fortune,
-must be in want of a wife.
-
-However little known the feelings or views of such a man may be on his first entering a neighbourhood,
-this truth is so well fixed in the minds of the surrounding families, that he is considered the rightful
-property of some one or other of their daughters.
-
-“My dear Mr. Bennet,” said his lady to him one day, “have you heard that Netherfield Park is let at last?”
-
-Mr. Bennet replied that he had not.
-
-“But it is,” returned she; “for Mrs. Long has just been here, and she told me all about it.”
-
-Mr. Bennet made no answer."""
+_INPUTS = Path(__file__).resolve().parents[1] / "engine/models/nemochonk/routing_inputs.json"
 
 
 def _cases() -> dict[str, Body]:
-    docs = {
-        "docs/CACHING.md": "Explain how prefix reuse works, with an example conversation and its edge cases.",
-        "docs/TESTING.md": "Create a QA checklist with reasons for each check and examples of misleading results.",
-        "docs/OPTIONS.md": "Write a troubleshooting guide for a new user, grouped by symptom.",
-        "engine/timing.py": "Review this Python code. Explain the formulas and propose tests for numerical edge cases.",
-        "core/api/sampling.cpp": "Explain the C++ algorithm and translate its central loop to readable Python.",
-    }
-    texts = {path: question + "\n\n" + Path(path).read_text() for path, question in docs.items()}
-    texts["austen"] = "Analyse irony and dialogue in this opening of Pride and Prejudice.\n\n" + _EXCERPT
-    turns = {
-        "garden": ("How can I grow herbs indoors?", "Start with basil by a bright window.", "Give me a month plan."),
-        "rail": ("Plan a rail trip in Italy.", "Try Bologna and Florence.", "Give a three-day itinerary in Italian."),
-        "math": ("What is a median?", "The middle value in sorted order.", "Compare it with the mean using examples."),
-        "story": ("Invent a character.", "A lighthouse keeper who fears fog.", "Write her first diary page in French."),
-    }
-    cases: dict[str, Body] = {}
-    for name, text in texts.items():
-        cases[name] = {"messages": [{"role": "user", "content": text}]}
-    for name, (first, reply, last) in turns.items():
-        cases[name] = {
-            "messages": [
-                {"role": "user", "content": first},
-                {"role": "assistant", "content": reply},
-                {"role": "user", "content": last},
-            ]
-        }
-    return cases
+    return json.loads(_INPUTS.read_bytes())
 
 
 def collect(directory: Path) -> None:
@@ -67,7 +28,6 @@ def collect(directory: Path) -> None:
     with (directory / "calibration.jsonl").open("x") as log:
         client = Client(8080, run, lambda rec: print(json.dumps(rec), file=log, flush=True))
         for name, body in cases.items():
-            body.update(model="nano", max_tokens=257, reasoning_effort="low")
             rec = client.send("routes", "text", name, body)
             if rec["bad"] or rec["tokens"] < 2 or rec["usage"]["prompt_tokens_details"]["cached_tokens"]:
                 raise RuntimeError(f"invalid calibration request: {name}")
@@ -78,8 +38,11 @@ def collect(directory: Path) -> None:
 def convert(directory: Path) -> None:
     """Validate all layer totals against served usage and write a weighted profile. Raise on incomplete counts."""
     records = [json.loads(line) for line in (directory / "calibration.jsonl").read_text().splitlines()]
-    if [r["id"] for r in records] != list(_cases()):
+    cases = _cases()
+    if [r["id"] for r in records] != list(cases):
         raise ValueError("incomplete calibration set")
+    if json.loads((directory / "inputs.json").read_bytes()) != cases:
+        raise ValueError("calibration inputs differ from the pinned requests")
     prompt = sum(r["prompt_tokens"] for r in records)
     decode = sum(r["tokens"] - 1 for r in records)
     layers = [i - 1 for i, tag in enumerate(LAYER_PATTERN) if tag == "E"]
