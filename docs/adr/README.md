@@ -8,7 +8,6 @@ make it worth deciding again.
 - Statuses: *draft* (written, not yet accepted); *open* (the questions are written down, no option is
   chosen, and later ADRs decide them); *accepted*; *superseded by ADR-NNNN*, in whole or by item.
 - A new ADR starts from [TEMPLATE.md](TEMPLATE.md).
-- Use the next number after the highest on `main` and the branches in the stack. Never reuse a removed ADR's number.
 
 | ADR | Decision | Status | Revisit when |
 | --- | --- | --- | --- |
