@@ -71,6 +71,7 @@ def collect(directory: Path) -> None:
             rec = client.send("routes", "text", name, body)
             if rec["bad"] or rec["tokens"] < 2 or rec["usage"]["prompt_tokens_details"]["cached_tokens"]:
                 raise RuntimeError(f"invalid calibration request: {name}")
+            client.flush()
     (directory / "inputs.json").write_text(json.dumps(cases, indent=2))
 
 
