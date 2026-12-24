@@ -4,6 +4,10 @@
 #include <cstdint>
 #include <vector>
 
+namespace engine {
+class HostPool;
+}
+
 namespace engine::cpu {
 
 class Arena {
@@ -26,7 +30,9 @@ class Arena {
   Arena() = default;
   // A positive multiple of the system page size. Try whole pieces from free HugeTLB
   // pools up to explicit_bytes, then use policy for the remaining pieces.
-  explicit Arena(uint64_t piece_bytes, Policy policy = Policy::thp, uint64_t explicit_bytes = 0);
+  // When supplied, pool owns the reserved mappings and must outlive this arena.
+  explicit Arena(uint64_t piece_bytes, Policy policy = Policy::thp, uint64_t explicit_bytes = 0,
+                 HostPool *pool = nullptr);
   ~Arena();
   Arena(const Arena &) = delete;
   Arena &operator=(const Arena &) = delete;
@@ -46,6 +52,7 @@ class Arena {
  private:
   Piece new_piece();
   std::vector<Piece> pieces_;
+  HostPool *pool_ = nullptr;
   uint64_t bytes_ = 1ull << 30;
   Policy policy_ = Policy::thp;
   uint64_t explicit_left_ = 0, thp_left_ = 0;

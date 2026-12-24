@@ -446,6 +446,26 @@ Library::Library(Runtime &rt) : rt_(rt), dir_(build_path(ENGINE_KERNEL_DIR)) {
   }
 }
 
+bool PeerAccess::enabled(const std::function<bool(std::string *)> &probe) {
+  if (!result_) {
+    if (env_override("ENGINE_NO_P2P", false)) {
+      std::fprintf(stderr, "engine: peer access disabled by ENGINE_NO_P2P; exchanges go through host memory\n");
+      result_ = false;
+    } else {
+      std::string why;
+      result_ = probe(&why);
+      if (!*result_)
+        std::fprintf(stderr, "engine: no peer access between cards 0 and 1 (%s); exchanges go through host memory\n",
+                     why.c_str());
+    }
+  }
+  return *result_;
+}
+
+bool Library::peer_access() {
+  return rt_.ncards() == 2 && peer_.enabled([&](std::string *why) { return rt_.peer_access(0, 1, this, why); });
+}
+
 ze_kernel_handle_t Library::get(uint32_t card, const std::string &module, const std::string &name) {
   auto &m = modules_[{card, module}];
   if (!m) {

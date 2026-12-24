@@ -11,6 +11,7 @@
 #include <string_view>
 #include <unordered_map>
 
+#include "api/model.h"
 #include "load/mxfp8.h"
 #include "load/split.h"
 #include "quant.h"
@@ -32,7 +33,7 @@ static_assert((packed / 2) % alignment == 0);
 static_assert(gib + layers * per_layer / (gib / packed) * (gib % packed) +
               slots * slot_bytes + scratch_bytes < 3 * gib);
 
-uint64_t host_budget(const ze::Runtime &rt, const std::vector<LayerPlan> &plan, bool dual) {
+uint64_t host_budget(const ze::Runtime &rt, const std::vector<LayerPlan> &plan, bool dual, bool hugetlb) {
   if (rt.ncards() != (dual ? 2u : 1u))
     throw std::invalid_argument("Nano residency needs a split for exactly two visible cards or one card without it");
   if (plan.size() != layers) throw std::invalid_argument("expected 28 Nano MoE layers");
@@ -49,7 +50,7 @@ uint64_t host_budget(const ze::Runtime &rt, const std::vector<LayerPlan> &plan, 
     }
     count += p.host;
   }
-  return cpu::Arena::piece_budget(gib, packed, count);
+  return hugetlb ? cpu::Arena::piece_budget(gib, packed, count) : 0;
 }
 
 void check_span(const Weights &w, const DiskSpan &s, uint64_t bytes, const std::string &name) {
@@ -113,6 +114,24 @@ std::array<DiskSpan, 4> expert_spans(const Weights &w, uint32_t layer, uint32_t 
   return expert_spans(w, expert_name(layer, id));
 }
 
+void check_split(const SplitTensor &d, const Weight &w) {
+  const bool scale = d.name.ends_with(".weight_scale");
+  if (w.shape.empty() || !w.shape[0] || (scale && !w.scale))
+    throw std::invalid_argument(d.name + ": missing Nano shape or scale");
+  const auto rows = w.shape.front();
+  const auto bytes = scale ? w.scale.value().bytes : w.data.bytes;
+  const auto unit = scale ? 1 : w.type == QT_MXFP4 ? 16 : w.type == QT_BF16 ? 2 : 4;
+  if (w.split != SplitAxis::columns && d.rows == 1 && d.stride == d.row_bytes) {
+    if (w.split == SplitAxis::whole && d.row_bytes == bytes) return;
+    if (w.split == SplitAxis::rows && rows % 2 == 0 && d.row_bytes == bytes / 2) return;
+  } else if (w.split == SplitAxis::columns && w.shape.size() == 2 && bytes % rows == 0 &&
+             d.rows == rows && d.stride == bytes / rows && d.stride <= slice && d.stride % 2 == 0 &&
+             d.row_bytes == d.stride / 2 && d.row_bytes % unit == 0) {
+    return;
+  }
+  throw std::invalid_argument(d.name + ": invalid Nano split");
+}
+
 namespace {
 uint64_t padded(uint64_t bytes) {
   return (bytes + alignment - 1) / alignment * alignment;
@@ -124,19 +143,13 @@ struct Layout {
 
 using Descriptors = std::unordered_map<std::string_view, const SplitTensor *>;
 
-Layout layout(const Descriptors &descriptors, const std::string &name, uint64_t bytes, uint64_t rows,
-              uint64_t unit) {
-  if (descriptors.empty()) return {bytes, 0};
+Layout layout(const Descriptors &descriptors, const std::string &name, const Weight &weight) {
+  if (descriptors.empty()) return {weight.data.bytes, 0};
   const auto it = descriptors.find(name);
   if (it == descriptors.end()) throw std::invalid_argument(name + ": missing Nano split");
   const auto &d = *it->second;
-  if (d.rows == 1 && d.stride == d.row_bytes) {
-    if (d.row_bytes == bytes || (rows % 2 == 0 && d.row_bytes == bytes / 2)) return {d.row_bytes, 0};
-  } else if (d.rows == rows && d.stride == bytes / rows && d.stride <= slice && d.stride % 2 == 0 &&
-             d.row_bytes == d.stride / 2 && d.row_bytes % unit == 0) {
-    return {bytes / 2, d.stride};
-  }
-  throw std::invalid_argument(name + ": invalid Nano split");
+  check_split(d, weight);
+  return {d.rows * d.row_bytes, d.stride == d.row_bytes ? 0 : d.stride};
 }
 
 using ExpertLayout = std::array<uint64_t, 4>;
@@ -145,10 +158,11 @@ ExpertLayout expert_layout(const Descriptors &descriptors, const Weights &w, con
   ExpertLayout strides{};
   for (size_t i : {0, 2}) {
     const auto name = base + (i ? ".w2.weight" : ".w1.weight");
-    const auto rows = w.tensors.at(name).shape.front();
-    const auto data = layout(descriptors, name, codes, rows, 16);
-    const auto scale = layout(descriptors, name + "_scale", scales, rows, 1);
-    if (data.bytes != codes / 2 || scale.bytes != scales / 2 || data.stride != scale.stride * 16)
+    const auto &weight = w.tensors.at(name);
+    const auto data = layout(descriptors, name, weight);
+    const auto scale = layout(descriptors, name + "_scale", weight);
+    if (bool(data.stride) != (i == 2) || data.bytes != codes / 2 || scale.bytes != scales / 2 ||
+        data.stride != scale.stride * 16)
       throw std::invalid_argument(name + ": inconsistent Nano expert split");
     strides[i] = data.stride;
     strides[i + 1] = scale.stride;
@@ -238,10 +252,15 @@ void Residency::Free::operator()(uint8_t *p) const noexcept {
   }
 }
 
+void Residency::report_huge_pages(LoadInfo &info) const {
+  info.arena_huge_bytes = pool_.mapped_bytes(HostPoolTag::arena);
+  info.huge_pages_mapped_bytes = pool_.total_mapped_bytes();
+}
+
 Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
-                     std::span<const SplitTensor> split)
+                     std::span<const SplitTensor> split, bool hugetlb_arena)
     : split_host(rt.ncards() == 2),
-      arena_(gib, cpu::Arena::Policy::thp, host_budget(rt, plan, !split.empty())),
+      arena_(gib, cpu::Arena::Policy::thp, host_budget(rt, plan, !split.empty(), hugetlb_arena), &pool_),
       reader_(w.paths), backing_(reader_, slots, slot_bytes) {
   const auto cards = rt.ncards();
   Descriptors descriptors;
@@ -292,7 +311,7 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
         throw std::runtime_error(name + ": invalid MXFP8 projection");
       check_span(w, *t.qscale, bytes / 16, name);
     }
-    const auto part = layout(descriptors, name, bytes, t.shape.front(), t.type == QT_BF16 ? 2 : 4);
+    const auto part = layout(descriptors, name, t);
     payload += part.bytes;
     parts.emplace(name, part);
   }
