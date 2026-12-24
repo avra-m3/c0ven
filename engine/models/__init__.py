@@ -3,7 +3,10 @@ or the safetensors checkpoint parameters (ADR-0024, item 3; ADR-0060)."""
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Protocol
+
+from engine.memory_plan import PlanError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -11,6 +14,19 @@ if TYPE_CHECKING:
     from engine.api.interface import OpenConfig
     from engine.memory_plan import MemoryPlan, PlanOptions
     from engine.scheduler import CheckpointRule
+
+
+def effective_cpu_workers(default: int) -> int:
+    """Read ENGINE_CPU_WORKERS or use default. Zero selects the core's default.
+    Raise PlanError unless the effective count fits the ABI's unsigned 32-bit field."""
+    override = os.environ.get("ENGINE_CPU_WORKERS")
+    try:
+        workers = default if override is None else int(override)
+    except ValueError as exc:
+        raise PlanError("CPU workers: ENGINE_CPU_WORKERS must be an integer") from exc
+    if not 0 <= workers < 2**32:
+        raise PlanError("CPU workers must fit an unsigned 32-bit count")
+    return workers
 
 
 def safetensors_architecture(model: Path) -> str:

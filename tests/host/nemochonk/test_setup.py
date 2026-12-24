@@ -284,6 +284,16 @@ def test_native_limits(nano: Path, slots: int, checkpoints: int):
         open_config(nano, options)
 
 
+@pytest.mark.parametrize("override", ["-1", "invalid", "4294967296", None])
+def test_worker_count(nano: Path, monkeypatch: pytest.MonkeyPatch, override: str | None):
+    if override is None:
+        monkeypatch.delenv("ENGINE_CPU_WORKERS", raising=False)
+    else:
+        monkeypatch.setenv("ENGINE_CPU_WORKERS", override)
+    with pytest.raises(PlanError, match="CPU workers"):
+        open_config(nano, PlanOptions(usable_vram=24 * GIB), cpu_workers=-1 if override is None else 16)
+
+
 def test_aligned_prompt_chunk(nano: Path):
     config, _ = open_config(nano, PlanOptions(context=2052, usable_vram=24 * GIB))
     assert config.prompt_chunk == 2048

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import replace
 from pathlib import Path
 
 from engine.api.interface import PAGE_CELLS, OpenConfig, Tensor
 from engine.memory_plan import MemoryPlan, PlanError, PlanOptions
+from engine.models import effective_cpu_workers
 from engine.models.nemochonk.memory import MAX_CONTEXT, memory_plan, model_memory
 from engine.models.nemochonk.placement import routing_profile
 from engine.models.nemochonk.split import split_of
@@ -67,6 +67,7 @@ def open_config(
         raise PlanError("NemoChonk needs one or two cards")
     if options.context % PAGE_CELLS or options.context > MAX_CONTEXT:
         raise PlanError(f"Nano context must be a multiple of {PAGE_CELLS} up to {MAX_CONTEXT}")
+    workers = effective_cpu_workers(cpu_workers)
     try:
         table = read_table(model, draft=draft is not None)
         memory = model_memory(table, options.cards)
@@ -92,7 +93,7 @@ def open_config(
         checkpoints=options.checkpoints,
         kv_resident_cells=mp.kv_resident_cells,
         experts_cached=mp.experts_cached,
-        cpu_workers=int(os.environ.get("ENGINE_CPU_WORKERS", cpu_workers)),
+        cpu_workers=workers,
         eos_ids=(2,),  # </s> in the checkpoint's Tekken v15 special tokens
         vocab_size=table.params["vocab_size"],
         deterministic=deterministic,

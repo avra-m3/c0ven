@@ -751,6 +751,15 @@ def test_more_than_max_cards_is_refused_with_a_helpful_nudge(
     assert "ZE_AFFINITY_MASK" in out
 
 
+@pytest.mark.parametrize("arch", ["qwen4", "qwen4exp"])
+def test_worker_override(arch: str, monkeypatch: pytest.MonkeyPatch):
+    setup = model_module(arch)
+    for value in ("0", "  +6 "):
+        monkeypatch.setenv("ENGINE_CPU_WORKERS", value)
+        config, _ = setup.open_config(None, plan_options(context=4096), cpu_workers=3)
+        assert config.cpu_workers == int(value)
+
+
 def test_qwen4exp_setup_plans_for_up_to_eight_cards() -> None:
     from engine.models.qwen4exp import setup  # noqa: PLC0415
 
