@@ -14,12 +14,17 @@ from engine.models.nemochonk.split import split_of
 from engine.models.nemochonk.tensors import read_table
 from engine.scheduler import CheckpointRule, every_16k
 
-__all__ = ["MAX_SERVE_CARDS", "checkpoint_rule", "draft_dir", "open_config", "vision_file"]
+__all__ = ["MAX_SERVE_CARDS", "checkpoint_rule", "draft_dir", "open_config", "planning_cards", "vision_file"]
 
 MAX_SERVE_CARDS = 2
 
 # shared/quant.h: both physical planes belong to a single packed format.
 _TYPE = {"BF16": 30, "F32": 0, "U8": 256}
+
+
+def planning_cards(available: int) -> int:
+    """Plan on the first two available cards at most. Zero means no cards were read."""
+    return min(available, MAX_SERVE_CARDS)
 
 
 def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:

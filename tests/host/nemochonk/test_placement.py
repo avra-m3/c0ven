@@ -4,7 +4,15 @@ from pathlib import Path
 
 import pytest
 
-from engine.models.nemochonk import placement
+from engine.models import ModelSetup
+from engine.models.nemochonk import placement, setup
+from engine.process import model_module
+
+
+def test_planning_cards():
+    found: ModelSetup = setup
+    assert model_module("nemochonk") is found
+    assert [found.planning_cards(n) for n in (0, 1, 2, 8)] == [0, 1, 2, 2]
 
 
 def test_profile_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

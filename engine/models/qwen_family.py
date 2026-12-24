@@ -141,6 +141,11 @@ def decoder_table(table: TensorTable) -> TensorTable:
     return replace(table, tensors=tuple(t for t in table.tensors if t.layer < layers))
 
 
+def planning_cards(available: int) -> int:
+    """Pass all available cards to the setup that chooses the tensor split. Zero means no cards were read."""
+    return available
+
+
 def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
     """The drafter for `model` on any card count: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
     (MODEL_FILES.md, "The DFlash 2 drafter"), else `model` when the GGUF embeds an MTP block, else `mtp/` with its

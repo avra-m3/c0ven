@@ -600,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     arch = args.arch if args.model is None else architecture(args.model, args.arch, args.table_cache)
     model = model_module(arch)
-    used = cards[: getattr(model, "MAX_SERVE_CARDS", len(cards))]
+    used = cards[: model.planning_cards(len(cards))]
     card_size = card_memory([c.memory for c in used], args.card_memory)
     if card_size is None and not native:
         from engine.api.mock import CARD_MEMORY  # noqa: PLC0415
