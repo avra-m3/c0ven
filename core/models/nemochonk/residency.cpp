@@ -11,6 +11,7 @@
 #include <string_view>
 #include <unordered_map>
 
+#include "api/model.h"
 #include "load/mxfp8.h"
 #include "load/split.h"
 #include "quant.h"
@@ -32,7 +33,7 @@ static_assert((packed / 2) % alignment == 0);
 static_assert(gib + layers * per_layer / (gib / packed) * (gib % packed) +
               slots * slot_bytes + scratch_bytes < 3 * gib);
 
-uint64_t host_budget(const ze::Runtime &rt, const std::vector<LayerPlan> &plan, bool dual) {
+uint64_t host_budget(const ze::Runtime &rt, const std::vector<LayerPlan> &plan, bool dual, bool hugetlb) {
   if (rt.ncards() != (dual ? 2u : 1u))
     throw std::invalid_argument("Nano residency needs a split for exactly two visible cards or one card without it");
   if (plan.size() != layers) throw std::invalid_argument("expected 28 Nano MoE layers");
@@ -49,7 +50,7 @@ uint64_t host_budget(const ze::Runtime &rt, const std::vector<LayerPlan> &plan, 
     }
     count += p.host;
   }
-  return cpu::Arena::piece_budget(gib, packed, count);
+  return hugetlb ? cpu::Arena::piece_budget(gib, packed, count) : 0;
 }
 
 void check_span(const Weights &w, const DiskSpan &s, uint64_t bytes, const std::string &name) {
@@ -251,10 +252,15 @@ void Residency::Free::operator()(uint8_t *p) const noexcept {
   }
 }
 
+void Residency::report_huge_pages(LoadInfo &info) const {
+  info.arena_huge_bytes = pool_.mapped_bytes(HostPoolTag::arena);
+  info.huge_pages_mapped_bytes = pool_.total_mapped_bytes();
+}
+
 Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
-                     std::span<const SplitTensor> split)
+                     std::span<const SplitTensor> split, bool hugetlb_arena)
     : split_host(rt.ncards() == 2),
-      arena_(gib, cpu::Arena::Policy::thp, host_budget(rt, plan, !split.empty())),
+      arena_(gib, cpu::Arena::Policy::thp, host_budget(rt, plan, !split.empty(), hugetlb_arena), &pool_),
       reader_(w.paths), backing_(reader_, slots, slot_bytes) {
   const auto cards = rt.ncards();
   Descriptors descriptors;

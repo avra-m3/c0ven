@@ -1,5 +1,6 @@
 // CPU unit tests for engine::HostPool and engine::HostSlab (core/util/host_pool.{h,cpp}).
 #include "util/host_pool.h"
+#include "cpu/arena.h"
 
 #include <sys/mman.h>
 
@@ -174,6 +175,29 @@ void test_lookup_during_arena_growth() {
   for (int i = 0; i < 4096; i++) EXPECT(pool.contains(checkpoint->base()), "lost checkpoint during arena growth");
 }
 
+void test_budgeted_arena() {
+  constexpr size_t page = 2 << 20;
+  for (unsigned budget : {0, 1, 2}) {
+    FakeAllocator fake;
+    {
+      HostPool pool(fake.hooks(page));
+      {
+        cpu::Arena arena(page, cpu::Arena::Policy::ordinary, budget * page, &pool);
+        auto *first = arena.allocate(page);
+        EXPECT(pool.contains(first) == bool(budget), "wrong arena backing with budget %u", budget);
+        fake.fail_hugetlb = true;
+        EXPECT(!pool.contains(arena.allocate(page)), "fallback billed to the pool");
+        EXPECT(fake.map_calls == budget, "arena exceeded budget or skipped a mapping");
+        const auto expected = budget ? page : 0;
+        EXPECT(pool.mapped_bytes(HostPoolTag::arena) == expected && pool.total_mapped_bytes() == expected,
+               "wrong arena accounting");
+      }
+      EXPECT(!fake.unmap_calls, "only the pool releases the mapping");
+    }
+    EXPECT(fake.unmap_calls == unsigned(budget != 0), "missing or duplicate unmap");
+  }
+}
+
 void test_multi_tag_accounting() {
   FakeAllocator fake;
   constexpr size_t k1G = 1ull << 30;
@@ -214,6 +238,7 @@ int main() {
   test_budget_and_fallback();
   test_fallback_limit();
   test_lookup_during_arena_growth();
+  test_budgeted_arena();
   test_multi_tag_accounting();
   std::printf("PASS: host_pool_test\n");
   return 0;
