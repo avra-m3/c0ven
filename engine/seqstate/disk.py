@@ -135,7 +135,11 @@ class DiskTier:
                 "--kv-disk cannot serve a model with a private prefix tail: a block's key omits the next token",
             )
 
-    def __init__(self, root: Path, identity: str, cap_bytes: int) -> None:
+    def __init__(self, root: Path, identity: str, cap_bytes: int, *, facts: EngineFacts) -> None:
+        """Open root/identity for the engine whose `facts` came from open. Only that engine may save or load.
+        Raise EngineError(INVALID_ARGUMENT) for a private prefix tail before touching files. Otherwise create
+        the folder if needed, scan it and trim it to `cap_bytes` bytes. File system errors can raise OSError."""
+        self.check_supported(facts)
         self.dir = root / identity
         self.dir.mkdir(parents=True, exist_ok=True)
         self.cap = cap_bytes

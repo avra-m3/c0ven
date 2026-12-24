@@ -388,12 +388,13 @@ def make(
     prompt_chunk: int = 64,
     queue_limit: int = 64,
     options: SchedulerOptions | None = None,
-    disk: DiskTier | None = None,
+    disk_root: Path | None = None,
 ) -> Run:
     fake = FakeCore(prompt_chunk=prompt_chunk, queue_limit=queue_limit)
     engine = NativeEngine(core=fake)
     config = replace(config or open_config(), shard_paths=("model.gguf",))
     facts = engine.open(config)
+    disk = DiskTier(disk_root, "t", 2**30, facts=facts) if disk_root is not None else None
     return Run(fake, engine, Scheduler(engine, facts, options, rule, disk=disk))
 
 
@@ -491,17 +492,17 @@ def test_a_checkpoint_read_back_from_disk_restores_its_length(tmp_path: Path):
 
     prefix = prompt_of(n, 5)
     a, b = [*prefix, *prompt_of(10, 6)], [*prefix, *prompt_of(7, 7)]
-    run = make(open_config(context=2048), rule=at_n, disk=DiskTier(tmp_path, "t", 2**30))
+    run = make(open_config(context=2048), rule=at_n, disk_root=tmp_path)
     run.add(1, a, 6)
     run.until_idle()
     assert run.scheduler.write_all() == 1
-    again = make(open_config(context=2048), rule=at_n, disk=DiskTier(tmp_path, "t", 2**30))
+    again = make(open_config(context=2048), rule=at_n, disk_root=tmp_path)
     again.add(2, b, 6)
     again.until_idle()
     assert again.tokens(2) == expected(b, 6)
     assert again.done(2).reused == n
 
-    wrong_ctx = make(open_config(context=4096), rule=at_n, disk=DiskTier(tmp_path, "t", 2**30))
+    wrong_ctx = make(open_config(context=4096), rule=at_n, disk_root=tmp_path)
     wrong_ctx.add(3, b, 6)
     wrong_ctx.until_idle()
     assert wrong_ctx.tokens(3) == expected(b, 6)
@@ -663,8 +664,9 @@ def test_private_tail_requirement_comes_from_the_model_on_open_and_wake():
 def test_private_tail_model_cannot_use_a_disk_tier(tmp_path: Path):
     engine = NativeEngine(core=FakeCore(private_prefix_tail=True))
     facts = engine.open(replace(open_config(), shard_paths=("m.gguf",)))
+    disk = DiskTier(tmp_path, "t", 2**30, facts=replace(facts, private_prefix_tail=False))
     with pytest.raises(EngineError, match=r"--kv-disk.*private prefix tail") as exc:
-        Scheduler(engine, facts, disk=DiskTier(tmp_path, "t", 2**30))
+        Scheduler(engine, facts, disk=disk)
     assert exc.value.code is ErrorCode.INVALID_ARGUMENT
 
 
@@ -677,7 +679,7 @@ def test_private_tail_disk_request_fails_before_ready_or_scanning_files(tmp_path
         options=SchedulerOptions(),
         stdin=io.StringIO("QUIT\n"),
         stdout=out,
-        disk=lambda _: DiskTier(tmp_path, "t", 2**30),
+        disk=lambda facts: DiskTier(tmp_path, "t", 2**30, facts=facts),
     )
     assert status == 1
     (line,) = out.getvalue().splitlines()

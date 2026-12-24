@@ -757,6 +757,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.kv_disk,
                     disk_identity(args.model if native else None, facts),
                     round(args.kv_disk_gib * GIB),
+                    facts=facts,
                 )
             )
             if args.kv_disk is not None
