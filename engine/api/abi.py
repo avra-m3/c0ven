@@ -1,4 +1,4 @@
-"""A hand-written mirror of `include/engine_api.h`, the C ABI, version 9 (ADR-0024, item 6).
+"""A hand-written mirror of `include/engine_api.h`, the C ABI (ADR-0024, item 6).
 
 This file and the header must agree byte for byte. `layout()` lists every struct's size and every field's offset in
 the form the core's `engine_abi_layout` returns them, and tests/host/test_abi.py compares the two.
@@ -26,6 +26,7 @@ Version 27 reports host flag polling in `engine_card` and adds `kv_huge_bytes`, 
 `huge_fallback_bytes` to `engine_config`, and `arena_huge_bytes`, `kv_huge_bytes`,
 `checkpoint_huge_bytes` and `huge_pages_mapped_bytes` to `engine_info`.
 Version 28 adds `FIXED_WORK` and the timing records' `plan_hash` to `engine_stats`.
+Version 29 reports the model's `private_prefix_tail` in `engine_info`.
 """
 
 from __future__ import annotations
@@ -34,7 +35,7 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 
-ABI_VERSION = 28
+ABI_VERSION = 29
 
 MAX_CARDS = 8
 MAX_STOP = 8
@@ -159,6 +160,7 @@ class CInfo(ctypes.Structure):
         ("ngram_cache_rows", ctypes.c_uint64),
         ("ngram_huge_bytes", ctypes.c_uint64),
         ("page_classes", ctypes.c_uint32),
+        ("private_prefix_tail", ctypes.c_uint32),
         ("checkpoint_layout", ctypes.c_uint64),
         ("arena_huge_bytes", ctypes.c_uint64),
         ("kv_huge_bytes", ctypes.c_uint64),

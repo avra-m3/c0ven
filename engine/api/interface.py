@@ -173,7 +173,7 @@ class OpenConfig:
     hugetlb_vision: bool = False
     """Allow up to 1 GiB of spare reserved pages for packed Qwen4 image weights on supporting builds."""
     private_prefix_tail: bool = False
-    """Copy even an aligned final prefix page when its last cell depends on the next token."""
+    """Require a model with a writable last prefix page or fail at open. False leaves the choice to the model."""
     prompt_chunk: int = 0
     """Rows per native prompt pass at most, a multiple of 64 that fits in uint32. Zero uses the core default."""
     fixed_placement: bool = False

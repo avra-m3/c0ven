@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 28
+#define ENGINE_API_VERSION 29
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -132,6 +132,8 @@ typedef struct {
   uint64_t ngram_cache_rows;   /* rows the n-gram table's cache holds */
   uint64_t ngram_huge_bytes;   /* the n-gram table's or its cache's bytes in reserved huge pages */
   uint32_t page_classes;       /* KV page pool classes: logical page i maps to p with p % page_classes == i % page_classes */
+  uint32_t private_prefix_tail; /* 1: the model rewrites the last cell of a reused prefix. Give each slot its own
+                                   copy of the last page even when full. 0: share full pages. */
   uint64_t checkpoint_layout;  /* opaque identifier of the card layout of saved KV pages and checkpoint state */
   uint64_t arena_huge_bytes;        /* reserved huge page bytes mapped for the expert arena */
   uint64_t kv_huge_bytes;           /* payload bytes of streamed target KV backed by reserved huge pages */
@@ -166,14 +168,14 @@ typedef struct {
  * mapped pages: reaching a position past them stalls (ENGINE_EVENT_STALLED) until a plan maps more. Drafts stop
  * short of them. A page may be mapped in several slots, for a shared prefix: a slot
  * writes the cells of the positions it computes, so a page is shared only once its 4 cells are computed.
- * With Nano's draft layer the last cell of a prefix depends on the next token: copy that page even when full. */
+ * When engine_info.private_prefix_tail is 1, the last cell depends on the next token: copy that page even when full. */
 #define ENGINE_NO_PAGE 0xffffffffu
 typedef struct {
   uint32_t slot;
   uint32_t logical;            /* at most the slot's mapped pages: the next one, or one mapped already */
   uint32_t page;               /* the page it maps to; ENGINE_NO_PAGE: unmap logical and every page after it */
   uint32_t source;             /* with cells: the page to copy from first */
-  uint32_t cells;              /* 0-3, or 4 with Nano's draft layer: copy the first cells cells of source into page,
+  uint32_t cells;              /* 0-3, or 4 if private_prefix_tail is 1: copy the first cells cells of source into page,
                                   then map it (the last page of a shared prefix); source and page alike modulo
                                   page_classes */
 } engine_page_change;
@@ -380,8 +382,8 @@ ENGINE_API engine_status engine_checkpoint(engine_ctx *e, uint32_t slot, uint32_
 
 /* Copies checkpoint id into slot, which must be admitted: the slot then holds the checkpoint's positions, and its own
  * prompt continues after them (the checkpoint's tokens must be a prefix of the slot's prompt, and the images whose
- * blocks start inside it the same images, pixel for pixel). The caller maps the checkpoint's pages into the slot, the
- * last one copied when the checkpoint ends inside it, in a plan before the slot's next. */
+ * blocks start inside it the same images, pixel for pixel). Before the slot's next step the caller maps the pages
+ * in a plan, copying the last page if partial or if engine_info.private_prefix_tail is 1 (see engine_page_change). */
 ENGINE_API engine_status engine_restore(engine_ctx *e, uint32_t slot, uint32_t id);
 
 /* Empties checkpoint id. */
