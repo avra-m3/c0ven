@@ -286,6 +286,7 @@ struct engine_ctx {
   // engine thread; submit checked them.
   void apply_pages(const std::vector<engine_page_change> &changes) {
     std::vector<std::pair<uint32_t, uint32_t>> dirty(slots.size(), {UINT32_MAX, 0});  // logical pages [lo, hi)
+    std::vector<uint32_t> cut(slots.size(), UINT32_MAX);  // the first logical page unmapped
     for (const engine_page_change &c : changes) {
       if (c.page != ENGINE_NO_PAGE) {
         if (c.cells) model->copy_cells(c.source, c.page, c.cells);
@@ -295,15 +296,19 @@ struct engine_ctx {
       }
       std::lock_guard<std::mutex> lk(mu);
       if (c.page == ENGINE_NO_PAGE) {
+        cut[c.slot] = std::min(cut[c.slot], c.logical);
+        dirty[c.slot].second = std::min(dirty[c.slot].second, c.logical);
         mapped[c.slot] = std::min(mapped[c.slot], c.logical);
       } else {
         if (c.logical == mapped[c.slot]) mapped[c.slot]++;
         slots[c.slot].stalled = false;
       }
     }
-    for (uint32_t s = 0; s < dirty.size(); s++)
+    for (uint32_t s = 0; s < dirty.size(); s++) {
+      if (cut[s] != UINT32_MAX) model->unmap_pages(s, cut[s]);
       if (dirty[s].first < dirty[s].second)
         model->set_pages(s, dirty[s].first, table[s].data() + dirty[s].first, dirty[s].second - dirty[s].first);
+    }
     std::vector<bool> changed(slots.size(), false);
     for (const engine_page_change &c : changes) changed[c.slot] = true;
     std::lock_guard<std::mutex> lk(mu);
@@ -1691,8 +1696,9 @@ engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan) {
     else if (c.page != ENGINE_NO_PAGE && (c.page >= kvp || c.page % C != c.logical % C))
       bad = "page out of the pool, or on the wrong card for its logical page";
     else if (c.page != ENGINE_NO_PAGE && c.cells &&
-             (c.cells >= KV_PAGE_CELLS || c.source >= kvp || c.source % C != c.page % C))
-      bad = "copy from a page out of the pool or on the wrong card, or of a whole page";
+             (c.cells > KV_PAGE_CELLS || (c.cells == KV_PAGE_CELLS && !e->model->private_prefix_tail()) ||
+              c.source >= kvp || c.source % C != c.page % C))
+      bad = "copy from a page out of the pool or on the wrong card, or of too many cells";
     if (!bad.empty()) {
       e->error = "page change " + std::to_string(i) + " (slot " + std::to_string(c.slot) + ", logical " +
                  std::to_string(c.logical) + "): " + bad;

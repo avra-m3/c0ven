@@ -109,7 +109,7 @@ class PageOp(IntEnum):
     """Logical page `logical` of `slot` is physical page `physical`."""
     COPY = 1
     """Copy the first `cells` cells of physical page `source` into `physical`, then assign it as ASSIGN does.
-    For the partial last page of a reused prefix."""
+    For the writable last page of a reused prefix."""
     UNASSIGN = 2
     """Logical page `logical` of `slot` and every page after it are no longer mapped."""
 
@@ -172,6 +172,8 @@ class OpenConfig:
     """Cards to use (1 to ENGINE_MAX_CARDS); 0 lets the core use up to ENGINE_MAX_CARDS."""
     hugetlb_vision: bool = False
     """Allow up to 1 GiB of spare reserved pages for packed Qwen4 image weights on supporting builds."""
+    private_prefix_tail: bool = False
+    """Copy even an aligned final prefix page when its last cell depends on the next token."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +229,8 @@ class EngineFacts:
     """Total reserved huge-page bytes mapped across arena, n-gram, KV and checkpoints, including page padding."""
     experts_floor: int | None = None
     """Experts per layer the core keeps room for with the whole KV pool backed; None: not reported."""
+    private_prefix_tail: bool = False
+    """The last prefix page must be writable even when full."""
 
 
 IMAGE_PATCH_BYTES = 768

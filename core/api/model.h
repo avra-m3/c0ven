@@ -270,7 +270,11 @@ class Model {
 
   // The KV cache's pages (include/engine_api.h): the pool holds kv_pages() pages of KV_PAGE_CELLS cells, and a
   // slot's row of the page table has pages_per_slot() entries. set_pages maps n logical pages of a slot from first;
-  // copy_cells copies the first cells cells (fewer than a page) of page from into page to. Between steps.
+  // copy_cells copies the first cells cells of page from into page to. Between steps.
+  // private_prefix_tail: a slot rewrites the last cell of a reused prefix, so it needs its own copy of that page even
+  // when the page is full. unmap_pages tells the model that a slot's logical pages from first on are no longer mapped.
+  virtual bool private_prefix_tail() const { return false; }
+  virtual void unmap_pages(uint32_t, uint32_t) {}
   virtual uint32_t kv_pages() const = 0;
   virtual uint32_t pages_per_slot() const = 0;
   // Stable identifier of the card layout of saved pages and slot state. Zero for a fixed layout.
