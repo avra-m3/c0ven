@@ -153,9 +153,9 @@ void exchanges(bool disabled, bool available) {
     for (auto rows : {1u, 4u, 16u})
       m.run_pair(layer, 2048, rows, rows != 1, a.data(), b.data(), a.data(), b.data());
   }
-  EXPECT(probes == unsigned(!disabled), "unexpected peer probe count %u", probes);
-  EXPECT(stores == 8 && copies == 10, "expected both projections, short prompts and sparse candidates: %u stores, %u copies",
-         stores, copies);
+  EXPECT(probes == 0, "mixer repeated the library's peer probe");
+  EXPECT(stores == (expect_peer ? 8u : 0u) && copies == (expect_peer ? 10u : 18u),
+         "peer access %d: got %u direct stores and %u copies", expect_peer, stores, copies);
 }
 
 void page_classes(uint32_t cards, uint32_t expected) {

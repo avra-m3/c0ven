@@ -4,8 +4,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
@@ -164,6 +162,7 @@ struct Card {
 
 struct Mixers::Impl {
   uint32_t context, max_rows, npp, pool;
+  const bool p2p;
   std::vector<uint32_t> mapped;
   std::vector<std::unique_ptr<Card>> cards;
   Allocation plans, step;
@@ -178,22 +177,10 @@ struct Mixers::Impl {
         max_rows(rows),
         npp(pages_per_slot),
         pool(physical * KV_PAGE_CELLS),
+        p2p(rt.ncards() == 2 && lib.peer_access()),
         mapped(slots),
         plans{rt, rt.alloc_host(sizeof(Plans) * ((max_rows - 1) / tile + 1))},
         step{rt, rt.alloc_host(sizeof(StepPlan))} {
-    bool p2p = false;
-    if (rt.ncards() == 2) {
-      const char *no_p2p = std::getenv("ENGINE_NO_P2P");
-      if (no_p2p && *no_p2p && std::strcmp(no_p2p, "0") != 0) {
-        std::fprintf(stderr, "engine: peer access disabled by ENGINE_NO_P2P; exchanges go through host memory\n");
-      } else {
-        std::string why;
-        p2p = rt.peer_access(0, 1, &lib, &why);
-        if (!p2p)
-          std::fprintf(stderr, "engine: no peer access between cards 0 and 1 (%s); exchanges go through host memory\n",
-                       why.c_str());
-      }
-    }
     for (uint32_t c = 0; c < rt.ncards(); ++c) {
       const size_t owned = (physical + rt.ncards() - 1 - c) / rt.ncards();
       const size_t words = size_t(pool) * 2 * MQA::D + owned * KV_PAGE_CELLS * index_dim;
@@ -588,7 +575,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
           target.window_state = row->state;
         }
         auto sc = s->scratch();
-        if (pair && (!prompt || rows > 8)) {
+        if (p2p && (!prompt || rows > 8)) {
           sc.peer_out = peer->remote[sum % 2];
           used_y2 = true;
         }
@@ -642,7 +629,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
         // The local candidate buffer dies at merge, before Wo writes its partial.
         if (pair) {
           scratch.out = static_cast<float *>(card.local.ptr);
-          if ((!prompt || rows > 8) && (!prompt || !card.mqa.fp32_prompt)) {
+          if (p2p && (!prompt || rows > 8) && (!prompt || !card.mqa.fp32_prompt)) {
             scratch.peer_out = peer->remote[sum % 2];
             used_y2 = true;
           }
