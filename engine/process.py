@@ -142,13 +142,16 @@ class State(Enum):
 
 
 def architecture(model: Path, hint: str | None = None, cache: Path | None = None) -> str:
-    """The model implementation selected by the first shard's architecture and embedding width, or a safetensors
-    directory, index or shard's identified architecture. `model` is any shard."""
+    """Identify a GGUF shard or safetensors directory, index or shard. Exit on a conflicting architecture hint.
+    The optional cache holds the GGUF tensor table."""
     if model.is_dir() or model.name.endswith((".safetensors", ".safetensors.index.json")):
         try:
-            return safetensors_architecture(model)
+            result = safetensors_architecture(model)
         except (ValueError, OSError) as exc:
             raise SystemExit(str(exc)) from exc
+        if hint is not None and hint != result:
+            raise SystemExit(f"{model}: --arch {hint!r} disagrees with the file (expected {result})")
+        return result
     return file_family(model, hint, cache)
 
 

@@ -106,6 +106,9 @@ def test_file_table(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _
 def test_architecture(nano: Path, shards: tuple[Path, ...]):
     for path in (nano, nano / _INDEX, *shards):
         assert architecture(path) == "nemochonk", path
+        assert architecture(path, "nemochonk") == "nemochonk"
+        with pytest.raises(SystemExit, match="--arch 'qwen4' disagrees"):
+            architecture(path, "qwen4")
 
 
 def test_plan_tool(nano: Path, capsys: pytest.CaptureFixture[str]):
