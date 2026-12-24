@@ -86,7 +86,7 @@ struct Allocation {
   ze::Runtime &rt;
   void *ptr;
   ~Allocation() {
-    if (!ptr) return;
+    if (!ptr || ze::queue_stuck()) return;
     try {
       rt.free(ptr);
     } catch (...) {

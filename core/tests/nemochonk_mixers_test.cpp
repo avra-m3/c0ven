@@ -9,7 +9,7 @@
 
 namespace {
 
-bool probe_result, expect_peer, stuck;
+bool probe_result, expect_peer, stuck, fail_wait;
 unsigned probes, copies, stores;
 const uint32_t *table;
 uint32_t stride;
@@ -53,6 +53,7 @@ Runtime::~Runtime() { EXPECT(regions.empty(), "leaked mixer storage"); }
 void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) { return allocate(int(c), bytes); }
 void *Runtime::alloc_host(size_t bytes, size_t) { return allocate(-1, bytes); }
 void Runtime::free(void *p) {
+  EXPECT(!queue_stuck(), "mixer freed memory after the queue got stuck");
   EXPECT(!munmap(p, regions.at(uintptr_t(p)).bytes), "munmap");
   regions.erase(uintptr_t(p));
 }
@@ -78,7 +79,9 @@ List::~List() = default;
 void List::reset_list() {}
 void List::close() {}
 void List::execute() {}
-void List::synchronize() {}
+void List::synchronize() {
+  if (fail_wait && kind_ == regular) throw std::runtime_error("injected fence timeout");
+}
 void List::barrier() {}
 void List::timestamp(uint64_t *) {}
 void List::signal(ze_event_handle_t) {}
@@ -229,6 +232,25 @@ void packed_writer(uint32_t cards, bool fp32) {
   EXPECT(attention == std::vector<std::string>(cards, fp32 ? "p_attn_fp32" : "p_attn_xmx"), "wrong prompt kernels");
 }
 
+void stuck_teardown() {
+  ze::Runtime rt(2);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  try {
+    Mixers m(rt, lib, weights, 32, 8);
+    std::vector<uint16_t> a(8 * GDP::E), b(a.size());
+    fail_wait = true;
+    m.run_pair(0, 0, 1, false, a.data(), b.data(), a.data(), b.data());
+    EXPECT(false, "ignored fence timeout");
+  } catch (const std::runtime_error &e) {
+    EXPECT(std::string(e.what()) == "injected fence timeout" && ze::queue_stuck(), "unexpected failure: %s", e.what());
+  }
+  // The driver cannot reclaim these buffers safely. Release only the fixture's mappings.
+  for (const auto &[base, region] : regions)
+    EXPECT(!munmap(reinterpret_cast<void *>(base), region.bytes), "munmap after timeout");
+  regions.clear();
+}
+
 }  // namespace engine::nemochonk
 
 int main() {
@@ -244,4 +266,5 @@ int main() {
     engine::nemochonk::packed_writer(cards, false);
     engine::nemochonk::packed_writer(cards, true);
   }
+  engine::nemochonk::stuck_teardown();
 }
