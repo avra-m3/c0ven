@@ -2,25 +2,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <string>
 
 namespace engine::nemochonk {
-
-inline bool use_peer(auto &rt, auto &lib) {
-  const char *no_p2p = std::getenv("ENGINE_NO_P2P");
-  if (no_p2p && *no_p2p && std::strcmp(no_p2p, "0") != 0) {
-    std::fprintf(stderr, "engine: peer access disabled by ENGINE_NO_P2P; exchanges go through host memory\n");
-    return false;
-  }
-  std::string why;
-  if (rt.peer_access(0, 1, &lib, &why)) return true;
-  std::fprintf(stderr, "engine: no peer access between cards 0 and 1 (%s); exchanges go through host memory\n",
-               why.c_str());
-  return false;
-}
 
 struct Receives {
   uint16_t *embedding;

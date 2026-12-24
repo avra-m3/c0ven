@@ -580,7 +580,7 @@ class Nano final : public Model, public NativeDraft {
           if (tag != '-') return;
           FFN dense{lib, weights, h.card};
           if (!pair) return dense.record(q, i, false, n, d.counts, d.norm, d.scratch, d.block);
-          if (dense.bf16_hidden &&
+          if (lib.peer_access() && dense.bf16_hidden &&
               (n <= 8 || (prompt && d.scratch.tile > 8 && d.scratch.ntok &&
                           (n % d.scratch.tile == 0 || n % d.scratch.tile > 8)))) {
             dense.record_partial_y2(q, i, false, n, d.counts, d.norm, d.scratch, d.partial,
@@ -833,21 +833,25 @@ class Nano final : public Model, public NativeDraft {
         h.rms(q, n, d.norm, "mtp_norm_h", d.block);
       else
         h.rms(q, n, d.residual, "mtp_norm_e", d.block);
+      float *direct = nullptr;
       if (n <= kRows && !replay) {
         // Match the four K partitions used for the same pair in a full prompt.
+        if (lib.peer_access()) direct = lanes[1 - h.card].remote;
         const void *none = nullptr;
         q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16_ks"),
                  {h.trunk().at("mtp_linear.weight"), E, E, E, d.block, d.counts, d.partial, E, 0u, 1.f, 4u,
-                  none, E, lanes[1 - h.card].remote}, E / 16, 1, 1, 64);
-        active_pair->reduce_y2(h.card, 1, d.partial, d.remote, d.shortcut, n * E);
+                   none, E, direct}, E / 16, 1, 1, 64);
       } else {
         const void *none = nullptr;
         for (uint32_t r = 0; r < n; r += 8)
           q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16"),
                    {h.trunk().at("mtp_linear.weight"), E, E, E, d.block + r * E, d.counts + r / 8,
                     d.partial + r * E, E, 0u, 1.f, E, 4u, none}, E / 16, 1, 1, 64);
-        active_pair->reduce(h.card, 1, d.partial, d.remote, lanes[1 - h.card].remote, d.shortcut, n * E);
       }
+      if (direct)
+        active_pair->reduce_y2(h.card, 1, d.partial, d.remote, d.shortcut, n * E);
+      else
+        active_pair->reduce(h.card, 1, d.partial, d.remote, lanes[1 - h.card].remote, d.shortcut, n * E);
       if (!replay) h.rms(q, n, d.shortcut, "mtp_layers.0.attention_norm", d.norm);
     });
     const bool chained_draft = !prompt && !replay && batch && pair.has_value();
@@ -1182,7 +1186,7 @@ class Nano final : public Model, public NativeDraft {
     host_counts = static_cast<uint32_t *>(rt.alloc_host((rows / 8 + tiles) * sizeof(uint32_t)));
     host_ffn_counts = host_counts + rows / 8;
     load.cards = rt.ncards();
-    const bool peer = load.cards == 2 && use_peer(rt, lib);
+    const bool peer = lib.peer_access();
     if (load.cards == 2) {
       pair.emplace(rt, lib, Moe::rounds);
       active_pair = &*pair;
