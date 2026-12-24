@@ -240,9 +240,11 @@ The [inventory](model/nemochonk_inventory.md) lists the tensors.
 
 - It runs on one or two cards. The draft layer is used on two cards only; one card decodes one token a step.
 - `--context` is a multiple of 4 up to 131,072, which is also the default.
-- `--sleep-mode` is `exit`, and `keep` is refused. `--kv-disk` is refused too.
+- KV stays on the cards without a host copy. Expert placement is fixed, so unused KV memory stays with the
+  cache. `--kv-disk` is refused.
+- `--sleep-mode` is `exit`, and `keep` is refused.
 - It reads text only. The engine does not load the checkpoint's image weights.
-- `--chat-template` is refused, and `--tokenizer` takes only a `tekken.json`.
+- `--chat-template` is refused. `--tokenizer` takes a `tekken.json` with Nano's vocabulary size and control IDs.
 
 ### The image encoder
 
