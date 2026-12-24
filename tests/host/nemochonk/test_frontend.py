@@ -17,21 +17,53 @@ from tests.helpers import FakeEngine
 MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 
 
-@pytest.fixture
-def checkpoint(tmp_path: Path) -> Path:
-    controls = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"]
-    controls.extend(("[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"))
+def _checkpoint(root: Path, size: int) -> Path:
+    controls = [f"<SPECIAL_{i}>" for i in range(1000)]
+    controls[:5] = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]"]
+    controls[17:19] = ["[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"]
+    controls[34:38] = ["[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]
+
+    # Fill the remaining ranks with distinct byte pairs and triples, in merge order.
+    def word(i: int) -> bytes:
+        if i < 256:
+            return bytes([i])
+        if i < 256 + 65536:
+            return (i - 256).to_bytes(2)
+        return (i - 256 - 65536).to_bytes(3)
+
     data = {
         "config": {
             "default_num_special_tokens": len(controls),
-            "default_vocab_size": len(controls) + 256,
+            "default_vocab_size": size,
             "pattern": ".",
         },
         "special_tokens": [{"rank": i, "token_str": s} for i, s in enumerate(controls)],
-        "vocab": [{"rank": i, "token_bytes": b64encode(bytes([i])).decode()} for i in range(256)],
+        "vocab": [{"rank": i, "token_bytes": b64encode(word(i)).decode()} for i in range(size - len(controls))],
     }
-    (tmp_path / "tekken.json").write_text(json.dumps(data))
-    return tmp_path
+    (root / "tekken.json").write_text(json.dumps(data))
+    return root
+
+
+@pytest.fixture(scope="module")
+def checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return _checkpoint(tmp_path_factory.mktemp("nano"), 262_144)
+
+
+def test_nano_rejects_a_short_vocabulary(tmp_path: Path):
+    root = _checkpoint(tmp_path, 1000 + 256)
+    with pytest.raises(ValueError, match="262144"):
+        load(root)
+
+
+@pytest.mark.parametrize(("control", "rank"), [("</s>", 2), ("[SYSTEM_PROMPT]", 17), ("[MODEL_SETTINGS]", 36)])
+def test_nano_rejects_misplaced_controls(checkpoint: Path, tmp_path: Path, control: str, rank: int):
+    override = tmp_path / "tekken.json"
+    source = (checkpoint / "tekken.json").read_text()
+    override.write_text(
+        source.replace(control, "<swap>").replace("<SPECIAL_5>", control).replace("<swap>", "<SPECIAL_5>")
+    )
+    with pytest.raises(ValueError, match=f"id {rank}"):
+        load(checkpoint, tokenizer_json=override)
 
 
 def test_nano_chat(checkpoint: Path):
@@ -57,7 +89,7 @@ def test_nano_chat(checkpoint: Path):
         assert "".join(c["delta"].get("reasoning_content", "") for c in choices) == "think 🙂"
         assert "".join(c["delta"].get("content", "") for c in choices) == "Paris"
         settings = encode(model.tokenizer, '{"reasoning_effort": "high"}')
-        assert engine.prompts[0] == [1, 9, *settings, 10, 3, *encode(model.tokenizer, text), 4]
+        assert engine.prompts[0] == [1, 36, *settings, 37, 3, *encode(model.tokenizer, text), 4]
         assert engine.prompts[0].count(4) == 1
         assert 2 not in engine.prompts[0]
 
