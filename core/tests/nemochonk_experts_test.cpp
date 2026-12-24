@@ -26,6 +26,19 @@ void capacity() {
   for (unsigned slots : {2, 7, 10, 64})
     for (unsigned host = 0; host <= 512; ++host) check(host, 512 - host, slots);
 }
+void timing() {
+  using namespace std::chrono_literals;
+  using Interval = MissStats::Interval;
+  const std::chrono::steady_clock::time_point zero{};
+  MoeTimes t;
+  measure_prefetch(t, {Interval{zero, zero + 2ms}, Interval{zero + 1ms, zero + 4ms}},
+                   {zero + 5ms, zero + 20ms});
+  EXPECT(t.copy_ms == 4 && t.overlap_ms == 0, "early copy %.2f ms, overlap %.2f ms", t.copy_ms, t.overlap_ms);
+  measure_prefetch(t, {Interval{zero + 4ms, zero + 8ms}, Interval{zero, zero + 2ms}},
+                   {zero + 1ms, zero + 7ms});
+  EXPECT(t.copy_ms == 6 && t.overlap_ms == 4, "disjoint copies or clipped overlap");
+}
+
 void prefetch_failure(unsigned workers) {
   engine::Pool pool(workers);
   const auto caller = std::this_thread::get_id();
@@ -90,6 +103,7 @@ void submission() {
 
 int main() {
   capacity();
+  timing();
   prefetch_failure(0);
   prefetch_failure(1);
   submission();

@@ -10,6 +10,17 @@ using Clock = std::chrono::steady_clock;
 double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
 }  // namespace
 
+void measure_prefetch(MoeTimes &t, std::array<MissStats::Interval, 2> copies, MissStats::Interval compute) {
+  // Count simultaneous DMA once. A single worker may also copy both halves serially.
+  if (copies[1].begin < copies[0].begin) std::swap(copies[0], copies[1]);
+  copies[1].begin = std::max(copies[1].begin, copies[0].end);
+  t.copy_ms = t.overlap_ms = 0;
+  for (auto copy : copies) {
+    t.copy_ms += std::max(0., ms(copy.end - copy.begin));
+    t.overlap_ms += std::max(0., ms(std::min(copy.end, compute.end) - std::max(copy.begin, compute.begin)));
+  }
+}
+
 Staging::Staging(StageBuffers &first, DiskBacking &reader, std::span<const ResidentExpert> layer,
                  std::span<const MissJob> jobs, MoeTimes &times, StageBuffers *second)
     : buffers{&first, second}, cards(second ? 2 : 1), backing(reader), t(times) {

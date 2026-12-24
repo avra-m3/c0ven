@@ -187,8 +187,8 @@ struct Moe::Impl {
     uint32_t gpu_asg = 0, host_asg = 0, staged_host = 0;
     std::vector<Experts::Job> hits, staged;
     std::vector<const ResidentExpert *> to_copy;
+    std::array<MissStats::Interval, 2> copies{};
     std::future<void> copy_done;
-    Clock::time_point copy_start{};
     bool active = false;
   };
   Prefetch prefetched;
@@ -303,7 +303,6 @@ struct Moe::Impl {
     prefetched.layer = layer;
     prefetched.n = n;
     prefetched.staged_host = uint32_t(prefetched.to_copy.size());
-    prefetched.copy_start = Clock::now();
     if (!prefetched.to_copy.empty()) {
       auto &s0 = first.stage;
       auto &s1 = second->stage;
@@ -313,11 +312,15 @@ struct Moe::Impl {
         const auto bytes = Experts::slot_bytes / 2;
         copy_pair(pool, [&](uint64_t c) {
           auto &s = c ? s1 : s0;
+          prefetched.copies[c].begin = Clock::now();
           for (size_t pos = 0; pos < prefetched.to_copy.size(); ++pos) {
             const auto *e = prefetched.to_copy[pos];
             s.copy.copy(s.weights + pos * bytes, e->data + c * bytes, bytes);
           }
-        }, [&](uint64_t c) { (c ? s1 : s0).copy.synchronize(); });
+        }, [&](uint64_t c) {
+          (c ? s1 : s0).copy.synchronize();
+          prefetched.copies[c].end = Clock::now();
+        });
       });
     }
     prefetched.active = true;
@@ -347,6 +350,9 @@ struct Moe::Impl {
       list.timestamp(l.ts);
       list.barrier();
       l.gpu.record(list, cache[c], n, prefetched.hits, l.down, l.products, false, 0);
+      list.barrier();
+      list.timestamp(l.ts + 1);
+      list.barrier();
       hc.read(list, n, io[c].post, prefix + "ffn_connection.reader", prefix + "ffn_norm", nullptr, l.norm);
       auto *out_pkt = l.remote + size_t(n) * (D + E);
       const bool shared_y2 =
@@ -360,12 +366,15 @@ struct Moe::Impl {
       }
       if (!prefetched.staged.empty()) {
         auto &st = l.stage;
+        list.timestamp(st.ticks);
         list.wait({st.events[0]});
+        list.timestamp(st.ticks + 1);
         list.barrier();
         l.gpu.record(list, st.weights, n, prefetched.staged, l.down, l.products, false, prefetched.hits.size());
+        list.barrier();
+        list.timestamp(st.ticks + 2);
+        list.barrier();
       }
-      list.barrier();
-      list.timestamp(l.ts + 1);
       list.launch(hc.lib.get(c, "router_bf16", "route_sum_local"),
                   {l.products, l.gate.weights, out_pkt}, n * D / 128, 1, 1, 128);
       pair->exchange(c, 0, lane(1 - c).remote, out_pkt,
@@ -385,7 +394,12 @@ struct Moe::Impl {
     const bool copying = prefetched.copy_done.valid();
     unsigned signalled = 0;
     auto ready = [&](unsigned c) { return zeEventHostSignal(lane(c).stage.events[0]); };
-    submit_lists(&pair->events(), 2, [&](unsigned c) -> ze::List & { return pair->list(c); }, [&] {
+    Clock::time_point launch;
+    auto compute = [&](unsigned c) -> ze::List & {
+      if (!c) launch = Clock::now();
+      return pair->list(c);
+    };
+    submit_lists(&pair->events(), 2, compute, [&] {
       if (!copying) return;
       prefetched.copy_done.get();
       for (; signalled < 2; ++signalled) ZE_CHECK(ready(signalled));
@@ -398,18 +412,22 @@ struct Moe::Impl {
       return ok;
     });
     pair->wait();
+    const auto join = Clock::now();
     if (copying) {
-      t.copy_ms = ms(Clock::now() - prefetched.copy_start);
-      t.overlap_ms = t.copy_ms;
+      t.stage_batches = 1;
+      measure_prefetch(t, prefetched.copies, {launch, join});
     }
-    t.wall_ms = ms(Clock::now() - start);
+    t.wall_ms = ms(join - start);
     t.gpu_bytes = t.gpu * Experts::slot_bytes;
     t.host_bytes = t.host * Experts::slot_bytes;
     for (uint32_t c = 0; (t.gpu || t.host) && c < 2; ++c) {
       const auto &dev = b.rt.cards()[lane(c).b.card];
-      const auto *ts = lane(c).ts;
-      const double elapsed = 1000. * ((ts[1] - ts[0]) & dev.timestamp_mask) / dev.timer_hz;
-      t.gpu_ms = std::max(t.gpu_ms, elapsed);
+      auto elapsed = [&](const uint64_t *ts) { return 1000. * ((ts[1] - ts[0]) & dev.timestamp_mask) / dev.timer_hz; };
+      const auto *ticks = lane(c).stage.ticks;
+      const double staged = copying ? elapsed(ticks + 1) : 0;
+      if (copying) t.stage_wait_ms = std::max(t.stage_wait_ms, elapsed(ticks));
+      t.staged_gpu_ms = std::max(t.staged_gpu_ms, staged);
+      t.gpu_ms = std::max(t.gpu_ms, (t.gpu ? elapsed(lane(c).ts) : 0) + staged);
     }
     if (routes) {
       auto &rows = routes->layers[layer];

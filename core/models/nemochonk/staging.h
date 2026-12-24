@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <exception>
 
 #include "models/nemochonk/experts.h"
@@ -10,6 +11,8 @@
 #include "util/parallel.h"
 
 namespace engine::nemochonk {
+
+void measure_prefetch(MoeTimes &t, std::array<MissStats::Interval, 2> copies, MissStats::Interval compute);
 
 template <class Upload, class Sync>
 void copy_pair(Pool &pool, Upload upload, Sync sync) {
