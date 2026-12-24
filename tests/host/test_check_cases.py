@@ -76,16 +76,18 @@ def test_full_pair_keeps_every_trusted_test_and_served_edge(model: tuple[str, st
 def test_kl_manifest_cases_identify_source_checkpoints():
     manifest = Path(__file__).parents[2] / "reference/manifest.json"
     cases = {row["id"]: row for row in json.loads(manifest.read_text())["cases"]}
-    for name, family, repository, shards in (
-        ("flash-next-kl", "flash-next", "Qwen/Qwen3.8-Flash-Next", 131),
-        ("qwen4-kl", "qwen4", "Qwen/Qwen4-35B-A3B", 33),
+    for name, family, quantization, repository, shards in (
+        ("flash-next-kl", "flash-next", "BF16", "Qwen/Qwen3.8-Flash-Next", 131),
+        ("qwen4-kl", "qwen4", "BF16", "Qwen/Qwen4-35B-A3B", 33),
+        ("nemochonk-kl", "nemochonk", "MXFP4", "mistralai/NemoChonk-Nano-95B-A7B-Preview", 4),
     ):
         case = cases[name]
-        assert (case["model_family"], case["quantization"]) == (family, "BF16")
+        assert (case["model_family"], case["quantization"]) == (family, quantization)
         assert case["source_model"]["repository"] == repository
         assert len(case["source_model"]["model_shards"]) == shards
         assert case["source_model"]["tokenizer"]
-        assert case["source_model"]["template"]
+        # Nano's template is code (frontend/template.py), not a file of the checkpoint.
+        assert case["source_model"]["template"] or name == "nemochonk-kl"
 
 
 def test_only_declared_single_excludes_peer_probe():

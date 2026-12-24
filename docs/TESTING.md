@@ -63,7 +63,8 @@ says otherwise.
 | ggml's CPU dot product against the sum over its own dequantisation (`quant_test`), as a share of the sum of \|w x\| | 1e-4 | the sum is in single precision, and q8_1 keeps its own sum of the activations in f16, which rounds Q5_1's minimum term |
 | BF16 outputs (the image encoder's kernels that write a product's next input, [MODEL_VISION.md](spec/MODEL_VISION.md)) | 1e-2 | bf16 has 8 bits, a rounding of 3.9e-3 per value, plus the fp16 error where inputs are fp16 |
 | The DeltaNet recurrence over 2,048 tokens, FP32 state | 1e-5 | checked against double precision in the same record; the state does not grow, as its gate is below 1 |
-| End to end, the KL set against the BF16 checkpoint | mean KL at most 0.170, top-1 agreement at least 83.5% | the IQ3_S file read by the engine gives 0.158 and 84.7% ([record](measurements/MEASUREMENTS.md#2026-10-29-kl-bf16)); the gate catches breakage. A change that moves the distribution is judged by `kl_test --ab`, the change in mean KL with its 95% interval ([ADR-0054](adr/0054-the-bf16-checkpoint-is-the-end-to-end-reference.md)) |
+| End to end, the KL set against the BF16 checkpoint, Flash-Next | mean KL at most 0.170, top-1 agreement at least 83.5% | the IQ3_S file read by the engine gives 0.158 and 84.7% ([record](measurements/MEASUREMENTS.md#2026-10-29-kl-bf16)); the gate catches breakage. A change that moves the distribution is judged by `kl_test --ab`, the change in mean KL with its 95% interval ([ADR-0054](adr/0054-the-bf16-checkpoint-is-the-end-to-end-reference.md)) |
+| The same for Qwen4 (`qwen4_kl_test`) | mean KL at most 0.120, top-1 agreement at least 88.5% | set for UD-Q4_K_XL, which gives 0.106 and 89.7% in the engine and 0.108 and 89.2% in llama.cpp ([record](measurements/MEASUREMENTS.md#2026-12-24-kl-qwen4-llamacpp)). UD-Q6_K_XL is held to the same gate |
 
 ## Test data
 
@@ -712,7 +713,7 @@ served drafter are independent. DFlash needs
 With `--rounding`, both arms decode the KL set one token at a time. For `--claim prompt` the check also compares
 a second pair of dumps with `prompt=512`. Each arm reads the first 511 tokens of each segment on the prompt path
 and scores the rest from position 511 (zero-based). The two comparisons have separate rows in `summary.md`.
-The IQ3_S threshold applies to the full set. A prompt suffix dump must have finite scores. `kl_test --ab`
+Each model's KL gate ([Tolerances](#tolerances)) applies to the full set. A prompt suffix dump must have finite scores. `kl_test --ab`
 requires matching positions in each segment and reports the paired change on that suffix.
 
 A run fails when its server exits or logs an error, a request ends with an error or without a finish, no token comes

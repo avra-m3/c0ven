@@ -1,4 +1,4 @@
-// Teacher-forced KL and top-1 agreement against the target's BF16 checkpoint. Only Flash-Next has a quality gate.
+// Teacher-forced KL and top-1 agreement against the target's BF16 checkpoint, with a quality gate for each target.
 // Command lines, dump format and reference: docs/measurements/REFERENCE_OUTPUTS.md, "The KL set".
 #include <algorithm>
 #include <cmath>
@@ -26,9 +26,12 @@ namespace {
 #ifdef TEST_QWEN4
 constexpr uint32_t kVersion = 2;
 constexpr char kRevision[] = "849378c8db0d4537b7c6731738147378729d8920";
+// Set for UD-Q4_K_XL, the lowest quant supported (docs/TESTING.md, "Tolerances").
+constexpr double kMaxKL = 0.120, kMinTop1 = 0.885;
 #else
 constexpr uint32_t kVersion = 1;
 constexpr char kRevision[] = "";
+constexpr double kMaxKL = 0.170, kMinTop1 = 0.835;  // set for IQ3_S (ADR-0054)
 #endif
 constexpr uint32_t kTop = 1024;
 
@@ -182,22 +185,17 @@ Stats compare(const Dump &base, const Dump &test, const std::vector<SetRow> &set
   return all;
 }
 
-int finish(const Stats &all, [[maybe_unused]] bool suffix_dump) {
+int finish(const Stats &all, bool suffix_dump) {
   EXPECT(all.n && std::isfinite(all.mean_kl()) && std::isfinite(all.nll_b) && std::isfinite(all.nll_t),
          "no finite quality result");
-#ifdef TEST_QWEN4
-  std::puts("Qwen4: report only; no calibrated quality gate");
-#else
-  // ADR-0054 calibrates the IQ3_S gate on the full set. A prompt dump covers only the suffix scored by --ab.
+  // The gates are calibrated on the full set. A prompt dump covers only the suffix scored by --ab.
   if (suffix_dump) {
     std::puts("Prompt suffix dump: compare matching positions with --ab");
     return 0;
   }
-  constexpr double kMaxKL = 0.170, kMinTop1 = 0.835;
   EXPECT(all.mean_kl() <= kMaxKL && (double)all.top1 / all.n >= kMinTop1,
          "outside the gate (mean KL at most %.3f, top-1 at least %.1f%%)", kMaxKL, 100 * kMinTop1);
   std::printf("PASS\n");
-#endif
   return 0;
 }
 
