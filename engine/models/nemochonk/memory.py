@@ -6,7 +6,7 @@ from dataclasses import replace
 
 from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS
-from engine.memory_plan import ARENA_PIECE, GIB, MemoryPlan, ModelMemory, PlanError, PlanOptions, plan
+from engine.memory_plan import ARENA_PIECE, GIB, DevicePool, MemoryPlan, ModelMemory, PlanError, PlanOptions, plan
 from engine.models.nemochonk.split import bytes_per_card
 from engine.models.nemochonk.tensors import TensorTable
 
@@ -29,12 +29,18 @@ def memory_plan(memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int 
     if draft and not options.draft:
         raise PlanError("use a text-only Nano table without drafting")
     options = replace(options, draft=draft, context=options.context or memory.trained_context)
-    group = PAGE_CELLS * memory.cards
-    if not draft and not options.kv_tokens and not options.cached_prefix_pages and options.context % group == 0:
-        return plan(memory, options)
 
-    # The shared planner multiplies KV by slots. Charge the physical pool once with the
-    # fixed buffers during placement, then report it alongside the slots' GDP reserve.
+    def pool_of(candidate: PlanOptions) -> DevicePool:
+        # The working cache key includes the context, slot count, KV size and drafter.
+        if candidate != replace(options, checkpoints=candidate.checkpoints):
+            candidate = replace(candidate, working_per_card=None)
+        return _device_pool(memory, candidate, prompt_chunk)
+
+    return plan(replace(memory, device_pool_of=pool_of), options)
+
+
+def _device_pool(memory: ModelMemory, options: PlanOptions, prompt_chunk: int) -> DevicePool:
+    group = PAGE_CELLS * memory.cards
     if options.kv_tokens < 0 or options.cached_prefix_pages < 0:
         raise PlanError("negative Nano KV pool size")
     # Every slot starts on class zero. PagePool requires equal capacity in each class.
@@ -48,7 +54,7 @@ def memory_plan(memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int 
         pages = (options.slots * per_slot + prefix) * memory.cards
     pool = pages * PAGE_CELLS * (memory.kv_cell_per_card + memory.indexer_cell_per_card)
     working = memory.working_per_card if options.working_per_card is None else options.working_per_card
-    if draft:
+    if options.draft:
         if not 0 < prompt_chunk <= 131072:
             raise PlanError("invalid Nano draft prompt capacity")
         # One sequential MQA pool, replicated KV and page-striped index.
@@ -62,17 +68,7 @@ def memory_plan(memory: ModelMemory, options: PlanOptions, *, prompt_chunk: int 
         scratch = rows * (2 * 3072 + options.context) * 4
         # A cached working set already includes the draft buffers (the cache key includes the drafter).
         working = max(working, memory.working_per_card + rows * memory.state_per_card + hidden + scratch)
-    mp = plan(
-        replace(memory, kv_cell_per_card=0, indexer_cell_per_card=0),
-        replace(options, working_per_card=working + pool, kv_tokens=pages * PAGE_CELLS, cached_prefix_pages=0),
-    )
-    return replace(
-        mp,
-        options=options,
-        working_per_card=working,
-        reserve_per_card=mp.reserve_per_card + pool,
-        shared_kv_per_card=pool,
-    )
+    return DevicePool(pages, pool, working)
 
 
 def _expert_sizes(table: TensorTable, layers: set[int]) -> tuple[int, int]:

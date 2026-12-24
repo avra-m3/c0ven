@@ -42,6 +42,15 @@ class PlanError(ValueError):
 
 
 @dataclass(frozen=True, slots=True)
+class DevicePool:
+    """Physical KV pages shared across slots, their bytes per card and each card's working bytes outside the pool."""
+
+    pages: int
+    kv_per_card: int
+    working_per_card: int
+
+
+@dataclass(frozen=True, slots=True)
 class ModelMemory:
     """A model's sizes on each of `cards` cards. Every "per card" figure is one card's share."""
 
@@ -130,6 +139,8 @@ class ModelMemory:
     """Required free host bytes after planning, separate from --ram-max. None keeps the default SSD arena margin."""
     arena_piece_payload: int = ARENA_PIECE
     """Expert bytes usable in one arena piece, excluding any tail a whole expert cannot fit."""
+    device_pool_of: Callable[[PlanOptions], DevicePool] | None = None
+    """Size shared device KV and scratch for each candidate instead of reserving KV per sequence."""
 
     def __post_init__(self) -> None:
         if not 0 < self.arena_piece_payload <= ARENA_PIECE:
@@ -684,7 +695,7 @@ def _what_fits(m: ModelMemory, o: PlanOptions, limit: int | None) -> str:
     context = o.context
     while context > 4096:
         context = context // (2 * m.context_multiple) * m.context_multiple
-        if _fits(m, replace(o, context=context, kv_tokens=0), limit):
+        if _fits(m, replace(o, context=context, kv_tokens=o.kv_tokens if m.device_pool_of else 0), limit):
             fits.append(f"--context {context} (with --slots {o.slots})")
             break
     if o.checkpoints and _fits(m, replace(o, checkpoints=0), limit):
@@ -698,7 +709,11 @@ def _what_fits(m: ModelMemory, o: PlanOptions, limit: int | None) -> str:
 
 def _fits(m: ModelMemory, o: PlanOptions, limit: int | None) -> bool:
     try:
-        return limit is None or _plan(m, o).host_bytes <= limit
+        # Shared device pools need a new card budget even without a host limit.
+        if limit is None and m.device_pool_of is None:
+            return True
+        candidate = _plan(m, o)
+        return limit is None or candidate.host_bytes <= limit
     except PlanError:
         return False
 
@@ -765,7 +780,11 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     draft = max(drafts)
     pages_per_slot = -(-o.context // PAGE_CELLS)
     pages = -(-o.kv_tokens // PAGE_CELLS) if o.kv_tokens else o.slots * pages_per_slot + o.cached_prefix_pages
-    if o.working_per_card is not None:
+    pool = m.device_pool_of(o) if m.device_pool_of else None
+    if pool is not None:
+        pages = pool.pages
+        workings = (pool.working_per_card,) * m.cards
+    elif o.working_per_card is not None:
         workings = (o.working_per_card,) * m.cards
     elif m.card_working_of is not None:
         base_working = m.card_working or (m.working_per_card,) * m.cards
@@ -775,7 +794,10 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         workings = (w_one,) * m.cards
     working = max(workings)
     weights = m.weights
-    if m.card_reserve_of is not None:
+    if pool is not None:
+        per_sequence = m.state_per_card
+        reserves = (o.slots * per_sequence + pool.kv_per_card,) * m.cards
+    elif m.card_reserve_of is not None:
         per_seqs = m.card_reserve_of(o)
         per_sequence = max(per_seqs)
         reserves = tuple(o.slots * r for r in per_seqs)
@@ -860,6 +882,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         working_per_card=working,
         reserve_per_sequence=per_sequence,
         reserve_per_card=reserve,
+        shared_kv_per_card=pool.kv_per_card if pool is not None else 0,
         free_per_card=free,
         experts_cached=cached,
         experts_total=m.experts,

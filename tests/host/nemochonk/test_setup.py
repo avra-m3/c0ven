@@ -307,6 +307,25 @@ def test_split_page_classes(nano: Path, kv_tokens: int, pages: int):
     assert mp.reserve_per_card == 3 * 28_409_856 + pages * PAGE_CELLS * 10_240
 
 
+def test_draft_fit_suggestions(nano: Path):
+    memory = model_memory(read_table(nano, draft=True), 2)
+    opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=16 * GIB, host_memory=24 * GIB)
+    with pytest.raises(PlanError) as error:
+        memory_plan(memory, opts)
+    assert "--slots 5" in str(error.value)
+    assert "--context 65536 (with --slots 8)" in str(error.value)
+    with pytest.raises(PlanError, match="--slots 5"):
+        memory_plan(memory, replace(opts, host_memory=None))
+    memory_plan(memory, replace(opts, slots=5))
+    half = memory_plan(memory, replace(opts, context=65_536))
+
+    # The smaller draft score scratch must count too: the suggested context fits with no bytes to spare.
+    tight = replace(opts, usable_vram=16 * GIB - half.free_per_card)
+    assert memory_plan(memory, replace(tight, context=65_536)).free_per_card == 0
+    with pytest.raises(PlanError, match="--context 65536"):
+        memory_plan(memory, tight)
+
+
 def test_split_decode_budget(nano: Path):
     table = read_table(nano)
     solo = model_memory(table, 1)
