@@ -17,6 +17,7 @@ Every evicted checkpoint goes to `spill` first, while it still holds its pages, 
 from __future__ import annotations
 
 import logging
+from collections import abc
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -97,15 +98,15 @@ class SeqState:
             return None
         ck = self.checkpoints.longest_prefix(prompt)
         shared = self._shared(len(ck.tokens)) if ck is not None else 0
-        need = self.pool.split(shared, pages_for(len(prompt) + min(ahead, max_new)))
-        if not self._make_room(list(need), keep=ck):
-            # A private tail may need the last page held by this checkpoint.
-            if not (self.private_prefix_tail and ck is not None and not ck.users and ck.ready):
+        end = pages_for(len(prompt) + min(ahead, max_new))
+        need = self.pool.split(shared, end)
+        if not self._make_room(need, keep=ck):
+            # Only give up reuse if the checkpoint can free a missing page, alone or with other checkpoints.
+            if not self.private_prefix_tail or ck is None or ck not in self._victims(self._lacking(need), None):
                 return None
-            self._evict_for_pages(ck)
             ck = None
-            need = self.pool.split(0, pages_for(len(prompt) + min(ahead, max_new)))
-            if not self._make_room(list(need)):
+            need = self.pool.split(0, end)
+            if not self._make_room(need):
                 return None
         return Admission(self._free_slots[-1], ck, sum(need), need)
 
@@ -163,13 +164,15 @@ class SeqState:
             seq.pages.append(physical)
         return True
 
-    def _make_room(self, counts: list[int], keep: Checkpoint | None = None) -> bool:
+    def _lacking(self, counts: abc.Sequence[int]) -> set[int]:
+        return {c for c, (n, spare) in enumerate(zip(counts, self.pool.spare(), strict=True)) if n > spare}
+
+    def _make_room(self, counts: abc.Sequence[int], keep: Checkpoint | None = None) -> bool:
         """Evict checkpoints until `counts` pages per class can be reserved. Only a checkpoint whose eviction frees a
         page of a class still short goes (`_victims`), least recently used first and kept ones last, never `keep` or
         one a slot is restoring from. False if that is not enough."""
         while not self.pool.can_reserve(counts):
-            lacking = {c for c, (n, spare) in enumerate(zip(counts, self.pool.spare(), strict=True)) if n > spare}
-            candidates = self._victims(lacking, keep)
+            candidates = self._victims(self._lacking(counts), keep)
             if not candidates:
                 return False
             victim = min(candidates, key=lambda c: (c.kept, c.used))
@@ -256,7 +259,7 @@ class SeqState:
         of `keep` when given. None if it does not fit. The caller marks it ready once it is read, or `discard`s it."""
         n = pages_for(len(tokens))
         shared = min(shared_pages, len(keep.pages) if keep is not None else 0, n)
-        full = len(tokens) // PAGE_CELLS
+        full = self._shared(len(tokens))
         end = pages_for(max(len(tokens), total_cells))
         ck_need = self.pool.split(shared, n)
         seq_need = self.pool.split(full, end)

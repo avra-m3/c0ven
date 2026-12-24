@@ -4,10 +4,13 @@ a checkpoint read back from disk gives the same tokens as one computed from the 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+import pytest
+
 import protocol
+from engine.api.interface import EngineError, EngineFacts, ErrorCode
 from engine.api.mock import MockEngine
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
 from engine.seqstate.disk import BLOCK, MIN_TOKENS, DiskTier, chain_of, entry_name, storable
@@ -67,7 +70,7 @@ def make(
 ) -> Run:
     engine = MockEngine(history)
     facts = engine.open(open_config(slots=slots, context=context, pages=pages, checkpoints=checkpoints))
-    disk = DiskTier(tmp, "t", cap) if tmp is not None else None
+    disk = DiskTier(tmp, "t", cap, facts=facts) if tmp is not None else None
     return Run(engine, Scheduler(engine, facts, options=options, checkpoint_rule=rule, disk=disk))
 
 
@@ -196,7 +199,7 @@ def test_a_missing_block_file_removes_its_entries_at_open(tmp_path: Path):
     run.scheduler.write_all()
     for f in (tmp_path / "t").glob("b-*.kv"):
         f.unlink()
-    tier = DiskTier(tmp_path, "t", 2**30)
+    tier = DiskTier(tmp_path, "t", 2**30, facts=run.scheduler.facts)
     assert len(tier) == 0
     assert list((tmp_path / "t").iterdir()) == []
 
@@ -330,19 +333,38 @@ def test_a_chain_stops_before_the_block_of_the_first_image():
     assert chain_of((-(2**61), *text[1:])) == []
 
 
-def two_entries(tmp_path: Path) -> tuple[tuple[int, ...], tuple[int, ...]]:
+def two_entries(tmp_path: Path) -> tuple[tuple[int, ...], tuple[int, ...], EngineFacts]:
     """Two entries of one conversation on disk, sharing block 0: its tokens at 1,100 and at 2,100."""
     run = make(tmp_path, rule=marks_at(1100, 2100))
     p = prompt(2200)
     run.add(1, p, 1)
     run.until_idle()
     assert run.scheduler.write_all() == 2
-    return p[:1100], p[:2100]
+    return p[:1100], p[:2100], run.scheduler.facts
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_disk_tier_rejects_private_tails_before_touching_files(tmp_path: Path, existing: bool):
+    folder = tmp_path / "t"
+    if existing:
+        _, _, facts = two_entries(tmp_path)
+        (folder / "stray").write_text("a scan would remove this file")
+        files = set(folder.iterdir())
+    else:
+        facts = MockEngine().open(open_config())
+        files = None
+    with pytest.raises(EngineError, match=r"--kv-disk.*private prefix tail") as exc:
+        DiskTier(tmp_path, "t", 1, facts=replace(facts, private_prefix_tail=True))
+    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
+    if files is not None:
+        assert set(folder.iterdir()) == files
+    else:
+        assert not folder.exists()
 
 
 def test_removing_an_entry_twice_leaves_the_blocks_it_shares(tmp_path: Path):
-    short, long = two_entries(tmp_path)
-    tier = DiskTier(tmp_path, "t", 2**30)
+    short, long, facts = two_entries(tmp_path)
+    tier = DiskTier(tmp_path, "t", 2**30, facts=facts)
     entry = tier.find(short)
     assert entry is not None
     tier.remove(entry)
@@ -351,14 +373,14 @@ def test_removing_an_entry_twice_leaves_the_blocks_it_shares(tmp_path: Path):
     assert block0.exists()
     assert tier.find(long) is not None
     assert not tier.load(MockEngine(history), entry, 0, list(range(300))), "an entry already gone is not read"
-    again = DiskTier(tmp_path, "t", 2**30)
+    again = DiskTier(tmp_path, "t", 2**30, facts=facts)
     assert again.find(long) is not None
     assert again.find(short) is None
 
 
 def test_the_cap_leaves_the_entry_being_read_back(tmp_path: Path):
-    short, long = two_entries(tmp_path)
-    tier = DiskTier(tmp_path, "t", 2**30)
+    short, long, facts = two_entries(tmp_path)
+    tier = DiskTier(tmp_path, "t", 2**30, facts=facts)
     held, other = tier.find(short), tier.find(long)
     assert held is not None
     assert other is not None
@@ -373,9 +395,9 @@ def test_the_cap_leaves_the_entry_being_read_back(tmp_path: Path):
 
 
 def test_a_lower_cap_applies_when_the_folder_is_opened(tmp_path: Path):
-    two_entries(tmp_path)
-    total = DiskTier(tmp_path, "t", 2**30).total
-    tier = DiskTier(tmp_path, "t", total - 1)
+    _, _, facts = two_entries(tmp_path)
+    total = DiskTier(tmp_path, "t", 2**30, facts=facts).total
+    tier = DiskTier(tmp_path, "t", total - 1, facts=facts)
     assert len(tier) == 1
     assert tier.total <= total - 1
 
@@ -390,7 +412,7 @@ def test_opening_leaves_folders_and_removes_files_no_entry_names(tmp_path: Path)
     (d / "sub").mkdir()
     stray = d / f"c-{entry_name(p[:2048])}.tail"  # the entry ends on a block: it has no tail file
     stray.write_text("x")
-    tier = DiskTier(tmp_path, "t", 2**30)
+    tier = DiskTier(tmp_path, "t", 2**30, facts=run.scheduler.facts)
     assert len(tier) == 1
     assert (d / "sub").is_dir()
     assert not stray.exists()
