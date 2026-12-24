@@ -67,6 +67,7 @@ if(ENGINE_CHECK_LISTS)
 endif()
 
 # Each model adds its own sources; models/open.cpp selects by the GGUF header.
+add_subdirectory(models/nemochonk)
 add_subdirectory(models/qwen4exp)
 add_subdirectory(models/qwen4)
 

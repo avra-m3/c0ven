@@ -1,4 +1,4 @@
-// The weight type table of shared/quant.h against the pinned ggml, for every type the engine reads: block sizes,
+// The engine's MXFP4 layout and the shared/quant.h table against the pinned ggml for ggml types: block sizes,
 // fields that cover each byte of a block once, the runs layout as a permutation of random blocks, and ggml's CPU dot
 // product, which computes the experts the cards miss (core/cpu/experts.cpp), against its dequantisation in double
 // precision: 1e-4 of the sum of |w x|. No card; the dot products need the CPU features the ggml build uses.
@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <strings.h>
 #include <vector>
 
@@ -20,6 +21,37 @@
 using namespace engine;
 
 namespace {
+
+void check_mxfp4_runs() {
+  constexpr uint32_t t = QT_MXFP4;
+  static_assert(t == 256 && t >= GGML_TYPE_COUNT);
+  bool rejected = false;
+  try {
+    ggml_type_bytes(t, 32);
+  } catch (const std::runtime_error &) {
+    rejected = true;
+  }
+  EXPECT(rejected, "engine-only MXFP4 accepted as a GGUF type");
+  EXPECT(quant_block_values(t) == 32 && quant_block_bytes(t) == 17, "MXFP4: expected 32 values in 17 bytes");
+  EXPECT(quant_nfields(t) == 2, "MXFP4: expected codes and scale");
+  EXPECT(quant_field_offset(t, 0) == 0 && quant_field_size(t, 0) == 16, "MXFP4: packed code field");
+  EXPECT(quant_field_offset(t, 1) == 16 && quant_field_size(t, 1) == 1, "MXFP4: E8M0 field");
+  EXPECT(quant_run_offset(t, 0, 2) == 0 && quant_run_offset(t, 1, 2) == 32 && runs_bytes(t, 2) == 34,
+         "MXFP4: two packed blocks");
+
+  // Consecutive codes 0..15 twice, then 15..0 twice, with distinct scale bytes.
+  const std::vector<uint8_t> blocks = {
+      0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe, 0x7e,
+      0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01, 0x81};
+  std::vector<uint8_t> runs(34), back(34);
+  to_runs(t, {{blocks.data(), 34, 0, 1, 0, 2}}, runs.data());
+  EXPECT(std::memcmp(runs.data(), blocks.data(), 16) == 0 &&
+             std::memcmp(runs.data() + 16, blocks.data() + 17, 16) == 0,
+         "MXFP4: packed codes changed");
+  EXPECT(runs[32] == 0x7e && runs[33] == 0x81, "MXFP4: scale run");
+  from_runs(t, runs.data(), 2, back.data());
+  EXPECT(back == blocks, "MXFP4: packed blocks did not round-trip");
+}
 
 // Values of a row of the dot product's activation type: ggml's dequantisation, or for q8_K and q8_1, which have none,
 // the block's scale and int8 values: a float and 256 values, or an f16, an f16 sum and 32 values.
@@ -52,6 +84,7 @@ std::vector<double> act_values(ggml_type t, const uint8_t *row, int64_t K) {
 }  // namespace
 
 int main() {
+  check_mxfp4_runs();
   const std::string missing = missing_cpu_features(ENGINE_CPU_FEATURES);
   if (missing.empty()) ggml_cpu_init();
   std::mt19937 rng(5);
