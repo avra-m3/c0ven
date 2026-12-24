@@ -173,6 +173,23 @@ int main() {
            flat_widest.ms(16));
   }
 
+  {
+    WindowTimes times;
+    DraftOdds odds;
+    EXPECT(!engine::full_lookup_always_wins(odds, times), "no window times");
+    times.add(1, 16);
+    times.add(3, 24);
+    times.add(8, 32);
+    EXPECT(engine::full_lookup_always_wins(odds, times), "lookup beats every proposal length");
+    auto slow = times;
+    slow.add(8, 64);
+    EXPECT(choose_drafts(odds, 7, 7, 7, 8, slow) == 7 && choose_drafts(odds, 2, 7, 7, 8, slow) == 0,
+           "a short DFlash proposal should beat the expensive lookup");
+    EXPECT(!engine::full_lookup_always_wins(odds, slow), "ignored the shorter window");
+    for (int i = 0; i < 4; i++) odds.lookup_round(0, 7);
+    EXPECT(!engine::full_lookup_always_wins(odds, times), "ignored lookup failures");
+  }
+
   // A round of several slots' time: each width's time less its misses at one cost a miss.
   {
     RoundTimes r;

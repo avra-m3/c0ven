@@ -433,42 +433,45 @@ void lookup_wins() {
   engine_close(e);
 }
 
-void lookup_first(uint32_t limit, uint32_t budget, bool join = false) {
-  engine_ctx *e = open(2, limit);
+enum class LookupCase { normal, fixed_depth, short_budget, slow_window, join };
+
+void lookup_first(LookupCase test) {
+  engine_ctx *e = open(2, test == LookupCase::fixed_depth ? 7 : 0);
   model->fixed_drafts = model->lookup_prompt = true;
+  model->timed = model->slow_windows = test == LookupCase::slow_window;
   const std::vector<int32_t> phrase{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 12, 13, 14, 15, 0, 1, 2, 3};
   auto prompt = phrase;
   prompt.insert(prompt.end(), phrase.begin(), phrase.end());
-  if (join) prompt.push_back(0);  // Keep the first match below 12 tokens until the second pick.
-  prompt.insert(prompt.end(), phrase.begin(), phrase.begin() + (join ? 10 : 11));
+  prompt.push_back(0);  // Keep the first match below 12 tokens until the second pick.
+  prompt.insert(prompt.end(), phrase.begin(), phrase.begin() + 10);
   engine_settings settings{};
   settings.temperature = 0.8f;
-  settings.max_tokens = budget;
+  settings.max_tokens = test == LookupCase::short_budget ? 9 : 16;
   EXPECT(engine_admit(e, 0, &settings, prompt.data(), (uint32_t)prompt.size()) == ENGINE_OK, "repeated prompt");
   for (size_t i = 0; i < prompt.size(); i++) run_plan(e, {0}, i == 0 ? model->pages_per_slot() : 0);
-  if (join) {
-    // The second sampled 12 completes the match. Both writers must be past their first token to share a round.
+  // The first DFlash round prices the full window. Its target pick completes both matches.
+  model->target.assign(8, {{12, 1}});
+  EXPECT((run_plan(e, {0}) == std::vector<Row>{{0, 50, 12}}), "second pick");
+  EXPECT((model->successors == std::vector<Row>{{0, 49, 12}}), "DFlash missed the confirmed row");
+  if (test != LookupCase::normal && test != LookupCase::join) {
+    EXPECT(model->df_blocks == 2, "unexpected DFlash bypass in case %d", (int)test);
+    engine_close(e);
+    return;
+  }
+  EXPECT(model->df_blocks == 1, "requested a redundant block");
+  if (test == LookupCase::join) {
     model->any_window_target = true;
-    run_plan(e, {0});
-    EXPECT(model->df_blocks == 1, "expected one block before the match");
     EXPECT(engine_admit(e, 1, &settings, phrase.data(), 1) == ENGINE_OK, "join");
     run_plan(e, {1}, model->pages_per_slot());
     run_plan(e, {1});
     run_plan(e, {0, 1});
     EXPECT(model->inputs.size() > 2 && std::get<0>(model->inputs[1]) == 1, "held lookup leaked into a shared round");
-    engine_close(e);
-    return;
-  }
-  EXPECT((model->successors == std::vector<Row>{{0, 48, 12}}), "DFlash missed the confirmed row");
-  if (limit || budget < 9) {
-    EXPECT(model->df_blocks == 1, "fixed depth or short budget bypassed DFlash");
   } else {
-    EXPECT(model->df_blocks == 0, "requested a redundant block");
     model->target.assign(8, {{8, 1}});
-    EXPECT((run_plan(e, {0}) == std::vector<Row>{{0, 50, 8}}), "target failed to reject the lookup");
+    EXPECT((run_plan(e, {0}) == std::vector<Row>{{0, 51, 8}}), "target failed to reject the lookup");
     const auto st = stats(e);
-    EXPECT(st.lookup_drafts == 7 && st.lookup_accepted == 0 && st.layer_runs == 0, "wrong source");
-    EXPECT(model->df_blocks == 1 && (model->successors == std::vector<Row>{{0, 49, 8}}), "DFlash did not resume");
+    EXPECT(st.lookup_drafts == 7 && st.lookup_accepted == 0 && st.layer_runs == 1, "wrong source");
+    EXPECT(model->df_blocks == 2 && (model->successors == std::vector<Row>{{0, 50, 8}}), "DFlash did not resume");
   }
   engine_close(e);
 }
@@ -504,10 +507,9 @@ int main() {
     return test::skip("CPU lacks " + missing);
   for (Graph g : {Graph::dflash, Graph::dflash_attention}) {
     graph = g;
-    lookup_first(0, 16);
-    lookup_first(7, 16);
-    lookup_first(0, 8);
-    lookup_first(0, 16, true);
+    for (auto test : {LookupCase::normal, LookupCase::fixed_depth, LookupCase::short_budget,
+                      LookupCase::slow_window, LookupCase::join})
+      lookup_first(test);
     single_depth(0);
     single_depth(0, 12);
     single_depth(0, 56, ENGINE_CONFIG_FIXED_WORK);

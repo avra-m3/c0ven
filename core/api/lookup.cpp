@@ -239,6 +239,13 @@ uint32_t choose_drafts(const DraftOdds &odds, uint32_t layer_drafts, uint32_t dr
   return take;
 }
 
+bool full_lookup_always_wins(const DraftOdds &odds, const WindowTimes &times) {
+  constexpr uint32_t full = STEP_MAX_RUN - 1;
+  for (uint32_t k = 0; k <= full; k++)
+    if (choose_drafts(odds, k, full, full, STEP_MAX_RUN, times) != full) return false;
+  return true;
+}
+
 std::vector<uint32_t> even_drafts(uint32_t n, uint32_t k, uint32_t rows, uint32_t draft_max, uint32_t first) {
   std::vector<uint32_t> d(n, 0);
   const uint32_t spare = rows > n ? rows - n : 0;

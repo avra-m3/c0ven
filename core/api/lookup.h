@@ -156,6 +156,9 @@ struct DraftOdds {
 uint32_t choose_drafts(const DraftOdds &odds, uint32_t layer_drafts, uint32_t draft_max, uint32_t lookup_drafts,
                        uint32_t max_rows, const WindowTimes &times);
 
+// Before DFlash runs, a full lookup must win for every possible proposal length, including zero.
+bool full_lookup_always_wins(const DraftOdds &odds, const WindowTimes &times);
+
 // The drafts each of several writing slots makes while no window is timed, and every kSharedCheck-th time.
 constexpr uint32_t kSharedDrafts = 2;
 

@@ -712,8 +712,10 @@ compares the longest match with the draft layer's proposal. It chooses by expect
 millisecond, using recent acceptance for each source and measured window times (`core/api/lookup.cpp`,
 [ADR-0041](adr/0041-drafts-from-the-slots-own-tokens.md)).
 
-If at least two matches qualify and all give the same seven tokens, the core sends DFlash 2
-the confirmed rows but requests no predictions. The target verifies the seven as usual.
+The core can skip asking DFlash 2 for predictions if at least two matches qualify and all give
+the same seven tokens. Before drafting, the core does not know where DFlash would stop. Lookup
+must therefore win the same comparison for every possible proposal length, from zero to seven.
+DFlash still receives confirmed rows and the target verifies the seven tokens as usual.
 This shortcut requires default depth, room for the full round and no other active slot.
 Sampling penalties, a terminal fork or a fixed-work check disable it. If a second writer
 joins the round before verification, the core drops the lookup.

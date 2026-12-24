@@ -462,7 +462,7 @@ struct engine_ctx {
         !penalised(sl.settings) && sl.settings.max_tokens - sl.generated > most &&
         sl.fed + most < std::min(info.max_ctx, mapped_cells(seq.slot)) && writing_slots() == 1 && !reading()) {
       auto look = sl.lookup.drafts(sl.tokens, sl.next, most, [this](int32_t t) { return media(t); }, true);
-      if (!look.empty()) {
+      if (!look.empty() && engine::full_lookup_always_wins(sl.odds, window_times)) {
         sl.set_drafts(std::move(look), most, kStopNone);
         sl.lookup_round = true;
         return;  // advance_drafts still sends the confirmed rows, without a proposal request.
