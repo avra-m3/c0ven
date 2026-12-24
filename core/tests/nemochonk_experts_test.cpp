@@ -1,5 +1,6 @@
 // Nano prompt staging and split execution without a card.
 #include "models/nemochonk/staging.h"
+#include "models/nemochonk/submission.h"
 #include "test_util.h"
 
 namespace {
@@ -23,8 +24,43 @@ void capacity() {
   for (unsigned slots : {2, 7, 10, 64})
     for (unsigned host = 0; host <= 512; ++host) check(host, 512 - host, slots);
 }
+void submission() {
+  struct List {
+    bool fail = false, pending = false, drained = false;
+    void execute() {
+      if (fail) throw std::runtime_error("submit");
+      pending = true;
+    }
+    void synchronize() {
+      EXPECT(!pending, "drained before releasing waits");
+      drained = true;
+    }
+  };
+  for (unsigned fail : {0, 1, 2, 3}) {
+    List lists[2];
+    if (fail < 2) lists[fail].fail = true;
+    unsigned released = 0;
+    try {
+      submit_lists(nullptr, 2, [&](unsigned c) -> List & { return lists[c]; },
+                   [&] { throw std::runtime_error("feed"); },
+                   [&](unsigned submitted) {
+                     for (unsigned c = 0; c < submitted; ++c) lists[c].pending = false;
+                     released = submitted;
+                     return fail != 3;
+                   });
+      EXPECT(false, "lost submission error");
+    } catch (const std::runtime_error &e) {
+      EXPECT(std::string(e.what()) == (fail < 2 ? "submit" : "feed"), "lost original error");
+    }
+    EXPECT(released == std::min(fail, 2u), "failed at %u, released %u lists", fail, released);
+    EXPECT(engine::ze::queue_stuck() == (fail == 3), "wrong queue state");
+    for (unsigned c = 0; c < 2; ++c)
+      EXPECT(lists[c].drained == (c < fail && fail != 3), "wrong drain on card %u", c);
+  }
+}
 }  // namespace
 
 int main() {
   capacity();
+  submission();
 }

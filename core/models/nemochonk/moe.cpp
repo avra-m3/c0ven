@@ -610,6 +610,7 @@ void Moe::record(Pair &chain, uint32_t round, uint32_t index, uint32_t layer, IO
   *m.counts = rows;
   const auto prefix = "layers." + std::to_string(layer) + ".";
   p.request = p.answer = p.stuck[0] = p.stuck[1] = 0;
+  chain.await_answer(p.answer);
   for (unsigned c = 0; c < 2; ++c) {
     auto &l = c ? *m.second : m.first;
     auto &peer = c ? m.first : *m.second;

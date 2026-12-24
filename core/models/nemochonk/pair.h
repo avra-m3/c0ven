@@ -5,6 +5,8 @@
 #include <stdexcept>
 #include <vector>
 
+#include "cpu/doorbell.h"
+#include "models/nemochonk/submission.h"
 #include "ze/library.h"
 
 namespace engine::nemochonk {
@@ -45,6 +47,7 @@ class Pair {
   uint64_t *span_[2]{};
   uint64_t mask_[2];
   std::vector<std::function<void()>> deferred_;
+  std::vector<uint32_t *> answers_;
 
  public:
   Pair(ze::Runtime &rt, ze::Library &lib, uint32_t rounds)
@@ -56,7 +59,11 @@ class Pair {
   ze::EventPool &events() { return events_; }
   // Diagnostic readbacks borrow their destination until the paired fences complete.
   void after(std::function<void()> f) { deferred_.push_back(std::move(f)); }
+  // Replays use the same host doorbells until the next recording.
+  void await_answer(uint32_t &word) { answers_.push_back(&word); }
   void begin() {
+    answers_.clear();
+    deferred_.clear();
     first_.reset_list();
     second_.reset_list();
     if (auto *p = PairProfile::active) {
@@ -75,13 +82,16 @@ class Pair {
   }
   void submit() {
     close();
-    ze::submit_step(&events_, 2, [&](uint32_t c) -> ze::List & { return list(c); });
+    replay_submit();
   }
   void replay_submit() {
-    ze::submit_step(&events_, 2, [&](uint32_t c) -> ze::List & { return list(c); });
+    submit_lists(&events_, 2, [&](uint32_t c) -> ze::List & { return list(c); }, [] {}, [&](uint32_t) {
+      for (auto *word : answers_) cpu::publish_answer(*word, 1);
+      return true;
+    });
   }
   void wait() {
-    ze::wait_step(2, [&](uint32_t c) -> ze::List & { return list(c); });
+    drain_lists(2, [&](uint32_t c) -> ze::List & { return list(c); });
     for (auto &f : deferred_) f();
     deferred_.clear();
     if (auto *p = PairProfile::active) {

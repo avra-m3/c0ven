@@ -1,4 +1,5 @@
 #include "models/nemochonk/staging.h"
+#include "models/nemochonk/submission.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -110,10 +111,9 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
   // As in Qwen fetch_experts, the copy list fills alternating halves. The host
   // signals staged only after the copy engine has released its source planes.
   const auto launch = Clock::now();
-  ze::submit_step(events, cards, compute);
-  uint32_t i = 0;
-  try {
-    for (; i < t.stage_batches; ++i) {
+  uint32_t signalled = 0;
+  auto feed = [&] {
+    for (uint32_t i = 0; i < t.stage_batches; ++i) {
       if (i >= 2)
         for (uint32_t c = 0; c < cards; ++c)
           ZE_CHECK(zeEventHostSynchronize(buffers[c]->events[2 * (i - 2) + 1], 60'000'000'000ull));
@@ -124,10 +124,10 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
         try {
           append();
         } catch (...) {
-          ze::wait_step(cards, transfer);
+          drain_lists(cards, transfer);
           throw;
         }
-        ze::wait_step(cards, transfer);
+        drain_lists(cards, transfer);
         const auto end = Clock::now();
         copies.push_back({start, end});
         t.copy_ms += ms(end - start);
@@ -150,16 +150,20 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
           for (const auto &lease : batch.leases) upload(i, j++, &lease);
         });
       }
-      for (uint32_t c = 0; c < cards; ++c) ZE_CHECK(zeEventHostSignal(buffers[c]->events[2 * i]));
+      for (uint32_t c = 0; c < cards; ++c) {
+        ZE_CHECK(zeEventHostSignal(buffers[c]->events[2 * i]));
+        ++signalled;
+      }
     }
-  } catch (...) {
-    // Unblock the remaining waits before propagating the error. Discard all products.
-    for (; i < t.stage_batches; ++i)
-      for (uint32_t c = 0; c < cards; ++c) zeEventHostSignal(buffers[c]->events[2 * i]);
-    ze::wait_step(cards, compute);
-    throw;
-  }
-  ze::wait_step(cards, compute);
+  };
+  submit_lists(events, cards, compute, feed, [&](uint32_t submitted) {
+    bool ok = true;
+    for (uint32_t j = signalled; j < t.stage_batches * cards; ++j)
+      if (j % cards < submitted && zeEventHostSignal(buffers[j % cards]->events[2 * (j / cards)]) != ZE_RESULT_SUCCESS)
+        ok = false;
+    return ok;
+  });
+  drain_lists(cards, compute);
   const auto join = Clock::now();
   auto elapsed = [&](uint64_t a, uint64_t z) { return 1000. * ((z - a) & card.timestamp_mask) / card.timer_hz; };
   for (uint32_t k = 0; k < t.stage_batches; ++k) {
