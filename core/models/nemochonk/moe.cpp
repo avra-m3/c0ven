@@ -510,20 +510,23 @@ struct Moe::Impl {
       }
     }
     std::optional<Staging> transfers;
+    std::future<MissStats> future;
     if (draft && !jobs.empty()) throw std::runtime_error("nonresident Nano draft expert");
     if (!prompt) {
       misses.submit(entries, jobs, n);
+      try {
+        record([&](uint32_t c, Lane &l, ze::List &list) {
+          l.router.project_input(list, layer, batch(l), draft ? l.read : l.norm, l.down);
+          if (!c && !jobs.empty()) list.copy(input, l.down, D * sizeof(uint16_t));
+        });
+        future = misses.execute(input, host);
+      } catch (...) {
+        misses.cancel();
+        throw;
+      }
     } else if (!jobs.empty()) {
       transfers.emplace(first.stage, weights.backing(), entries, jobs, t, second ? &second->stage : nullptr);
     }
-    if (!prompt) {
-      record([&](uint32_t c, Lane &l, ze::List &list) {
-        l.router.project_input(list, layer, batch(l), draft ? l.read : l.norm, l.down);
-        if (!c && !jobs.empty()) list.copy(input, l.down, D * sizeof(uint16_t));
-      });
-    }
-    std::future<MissStats> future;
-    if (!prompt) future = misses.execute(input, host);
     auto finish = [&](uint32_t c, Lane &l, ze::List &list) {
       this->finish(layer, n, c, l, list, io[c], host, on_host);
     };

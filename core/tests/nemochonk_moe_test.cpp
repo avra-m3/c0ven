@@ -81,6 +81,32 @@ void capacity(ze::Runtime &rt, Router router, Residency &w) {
           "wrong decode card");
 }
 
+void projection_failure(ze::Runtime &rt, Router router, Residency &w) {
+  Moe moe(rt, router, w, 1, 1);
+  int32_t ids[Router::used];
+  float scores[Router::used]{};
+  for (unsigned i = 0; i < Router::used; ++i) ids[i] = i;
+  const Routes routes{ids, scores};
+  auto decode = [&] {
+    return moe.run_pair(0, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, &routes);
+  };
+  auto projection = w.trunk1.extract("layers.0.routed_expert_down_proj.weight");
+  const auto before = w.reader().bytes_read();
+  try {
+    decode();
+    EXPECT(false, "recorded missing projection");
+  } catch (const std::out_of_range &) {
+  }
+  w.trunk1.insert(std::move(projection));
+  const auto read = w.reader().bytes_read() - before;
+  try {
+    EXPECT(decode().disk == Router::used, "retry lost disk assignments");
+  } catch (const std::exception &e) {
+    EXPECT(false, "retry after projection error: %s", e.what());
+  }
+  EXPECT(read == Router::used * Experts::slot_bytes, "outstanding reads at projection failure");
+}
+
 void teardown(ze::Runtime &rt, Router router, Residency &w) {
   probe_timeout = true;
   try {
@@ -186,6 +212,7 @@ int main() {
   w.draft_experts.assign(w.experts.begin(), w.experts.begin() + Router::experts);
   Router router{{lib, w, 0, Router::E, 3, 1e-5f, 1.f}, 1.f};
   capacity(rt, router, w);
+  projection_failure(rt, router, w);
   const auto live = regions.size();
   fail_free = true;
   { Moe moe(rt, router, w, 1, 1); }

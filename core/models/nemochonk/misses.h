@@ -34,6 +34,8 @@ class Misses {
   // One layer indexed by expert ID. Starts the first reads before the activations arrive.
   // Copies the jobs. Keep the layer and its weights stable through completion.
   void submit(std::span<const ResidentExpert> layer, std::span<const MissJob> jobs, uint32_t rows);
+  // Abandon a submission before execute or compute. Join any reads and release their leases.
+  void cancel() noexcept;
 
   // Host BF16 [rows,768] to unweighted float [rows,10,768]. Writes only submitted ranks.
   // Keep buffers alive and get the result (or read error) before the next submit.
