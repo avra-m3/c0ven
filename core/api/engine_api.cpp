@@ -131,6 +131,7 @@ struct Slot {
   void clear_drafts() {
     sibling.reset();
     single_block = false;
+    lookup_round = false;
     drafts.clear(), asked = 0, draft_stop = kStopNone, choice = 0;
   }
 };
@@ -452,11 +453,22 @@ struct engine_ctx {
   }
 
   void request_draft(DraftSequence seq, uint32_t most, std::vector<int32_t> hist) {
-    const Slot &sl = slots[seq.slot];
-    requests.push_back({seq, sl.fed, sl.next, most});
+    Slot &sl = slots[seq.slot];
+    engine::DraftRequest request{seq, sl.fed, sl.next, most};
 #ifdef ENGINE_TERMINAL_FORK
-    requests.back().allow_sibling = model->terminal_forks() && sl.settings.temperature <= 0 && !penalised(sl.settings);
+    request.allow_sibling = model->terminal_forks() && sl.settings.temperature <= 0 && !penalised(sl.settings);
 #endif
+    if (adaptive_depth && most == STEP_MAX_RUN - 1 && writers <= 1 && !request.allow_sibling &&
+        !penalised(sl.settings) && sl.settings.max_tokens - sl.generated > most &&
+        sl.fed + most < std::min(info.max_ctx, mapped_cells(seq.slot)) && writing_slots() == 1 && !reading()) {
+      auto look = sl.lookup.drafts(sl.tokens, sl.next, most, [this](int32_t t) { return media(t); }, true);
+      if (!look.empty() && engine::full_lookup_always_wins(sl.odds, window_times)) {
+        sl.set_drafts(std::move(look), most, kStopNone);
+        sl.lookup_round = true;
+        return;  // advance_drafts still sends the confirmed rows, without a proposal request.
+      }
+    }
+    requests.push_back(request);
     if (audit_picks && writers == 1)
       std::fprintf(stderr, "DEPTH %u %u %u\n", seq.slot, sl.generated, requests.back().max_tokens);
     sampling.push_back({sl.settings, std::move(hist)});
@@ -900,7 +912,11 @@ struct engine_ctx {
       writers = (uint32_t)rows.size();
       if (rows.empty()) return;
       Slot &sl = slots[who[0]];
-      if (rows.size() == 1 && drafter && sl.fed >= sl.prompt.size()) {
+      // Another writer can join after a lone writer has already chosen lookup.
+      if (rows.size() > 1)
+        for (uint32_t s : who)
+          if (slots[s].lookup_round) slots[s].clear_drafts();
+      if (rows.size() == 1 && drafter && sl.fed >= sl.prompt.size() && !sl.lookup_round) {
         // A lone writing slot's own tokens may give better drafts than the draft layer
         // (docs/adr/0041-drafts-from-the-slots-own-tokens.md).
         std::vector<int32_t> look =
@@ -1084,7 +1100,6 @@ struct engine_ctx {
         observe_single(s, primary, a, t1 - t0, adaptive_depth ? ss.distinct_misses : ss.misses, fed_before, gen_before,
                        emitted, omitted_match);
       }
-      sl.lookup_round = false;
       sl.clear_drafts();
       if (done) return;
       begin_drafts();

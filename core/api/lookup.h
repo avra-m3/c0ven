@@ -23,9 +23,10 @@ class Lookup {
   // The tokens that followed the longest earlier match (at least kLookupMin and at most 64 tokens) of tokens with
   // next appended, at most cap of them and none from the first token stop holds for; empty when there is none. The
   // match is looked for at the last 4 places the last three tokens ended, and the newest wins a tie. tokens only
-  // grows between calls, or the index is built again.
+  // grows between calls, or the index is built again. With require_agreement, at least two matches must qualify
+  // and every qualifying match must give the same full cap of drafts.
   std::vector<int32_t> drafts(const std::vector<int32_t> &tokens, int32_t next, uint32_t cap,
-                              const std::function<bool(int32_t)> &stop);
+                              const std::function<bool(int32_t)> &stop, bool require_agreement = false);
   // Brings the index up to tokens, as drafts does first: called as a prompt is read, so that the first round after it
   // does not index the whole prompt.
   void index(const std::vector<int32_t> &tokens);
@@ -154,6 +155,9 @@ struct DraftOdds {
 // the draft layer makes and as many as a window holds.
 uint32_t choose_drafts(const DraftOdds &odds, uint32_t layer_drafts, uint32_t draft_max, uint32_t lookup_drafts,
                        uint32_t max_rows, const WindowTimes &times);
+
+// Before DFlash runs, a full lookup must win for every possible proposal length, including zero.
+bool full_lookup_always_wins(const DraftOdds &odds, const WindowTimes &times);
 
 // The drafts each of several writing slots makes while no window is timed, and every kSharedCheck-th time.
 constexpr uint32_t kSharedDrafts = 2;

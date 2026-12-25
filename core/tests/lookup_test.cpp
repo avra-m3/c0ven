@@ -74,6 +74,22 @@ int main() {
     EXPECT(ahead.drafts(t, 119, 7, never) == run(120, 7), "indexed ahead");
   }
 
+  {
+    const auto full = run(81, 19), prefix = run(81, 11);
+    const auto twice = cat(full, full);
+    const auto t = cat(twice, prefix);
+    EXPECT(Lookup{}.drafts(t, 92, 7, never, true) == run(93, 7), "two agreeing matches");
+    EXPECT(Lookup{}.drafts(cat(full, prefix), 92, 7, never, true).empty(), "one match");
+    EXPECT(Lookup{}.drafts(t, 92, 7, is_99, true).empty(), "media cuts the proposal short");
+    EXPECT(Lookup{}.drafts(std::vector<int32_t>(24, 1), 1, 7, never, true).empty(), "short overlapping matches");
+    auto other = full;
+    other.back() = 0;
+    const auto conflict = cat(other, t);
+    Lookup lk;
+    EXPECT(lk.drafts(conflict, 92, 7, never, true).empty(), "third match differs at the last token");
+    EXPECT(lk.drafts(conflict, 92, 7, never) == run(93, 7), "ordinary lookup still breaks ties by recency");
+  }
+
   // A match shorter than kLookupMin proposes nothing; one of kLookupMin does.
   {
     const uint32_t m = engine::kLookupMin;
@@ -155,6 +171,23 @@ int main() {
     flat_widest.add(2, 20.0), flat_widest.add(8, 38.0), flat_widest.add(10, 40.0);
     EXPECT(slow_widest.ms(16) == 62.0 && flat_widest.ms(16) == 46.0, "past, gentler: %g %g", slow_widest.ms(16),
            flat_widest.ms(16));
+  }
+
+  {
+    WindowTimes times;
+    DraftOdds odds;
+    EXPECT(!engine::full_lookup_always_wins(odds, times), "no window times");
+    times.add(1, 16);
+    times.add(3, 24);
+    times.add(8, 32);
+    EXPECT(engine::full_lookup_always_wins(odds, times), "lookup beats every proposal length");
+    auto slow = times;
+    slow.add(8, 64);
+    EXPECT(choose_drafts(odds, 7, 7, 7, 8, slow) == 7 && choose_drafts(odds, 2, 7, 7, 8, slow) == 0,
+           "a short DFlash proposal should beat the expensive lookup");
+    EXPECT(!engine::full_lookup_always_wins(odds, slow), "ignored the shorter window");
+    for (int i = 0; i < 4; i++) odds.lookup_round(0, 7);
+    EXPECT(!engine::full_lookup_always_wins(odds, times), "ignored lookup failures");
   }
 
   // A round of several slots' time: each width's time less its misses at one cost a miss.
