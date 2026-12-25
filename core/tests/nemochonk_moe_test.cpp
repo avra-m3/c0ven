@@ -1,7 +1,9 @@
-// Record Nano MoE lists against a CPU allocation tracker. No kernel executes.
+// Record Nano MoE lists against a CPU allocation tracker. No kernel executes. Skips (77) on a CPU without the
+// features of the tests' ggml build, which computes the misses.
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "cpu/features.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/moe.h"
 #include "models/nemochonk/pair.h"
@@ -400,6 +402,8 @@ void exercise() {
 }
 
 int main() {
+  if (const std::string missing = missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
+    return test::skip("the CPU lacks " + missing + ", which the tests' ggml build uses");
   {
     ze::Runtime rt(2);
     lose_stage = true;
