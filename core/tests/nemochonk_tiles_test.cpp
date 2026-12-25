@@ -4,7 +4,7 @@
 #include <cmath>
 #include <cstdint>
 
-#include "nemochonk_reference.h"
+#include "nemochonk_products.h"
 #include "test_util.h"
 
 namespace {
@@ -78,9 +78,46 @@ void attention(bool rounded) {
       EXPECT(std::abs(got[h][d] - want[h][d]) < 1e-12, "attention head %u dimension %u", h, d);
 }
 
+void products() {
+  using P = nano_ref::Products;
+  const P p;
+  std::vector<double> scatter(P::n * P::rows, NAN);
+  constexpr int doubled[] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+  for (auto t : p.tiles) {
+    const auto *w = p.packed + t.slot * P::bytes;
+    const auto end = t.start + t.count;
+    for (unsigned r = t.start; r < end; r += 8)
+      for (unsigned c = 0; c < P::n; c += 8) {
+        Tile acc{};
+        for (unsigned u = 0; u < P::k / 32; ++u) {
+          Tile block{};
+          for (unsigned h = 0; h < 2; ++h)
+            mad(block, [&](auto m, auto l, auto j) {
+              if (r + m >= end) return 0.f;
+              return ggml_fp16_to_fp32(p.x[(r + m) * P::k + u * 32 + h * 16 + l * 2 + j]);
+            }, [&](auto n, auto j) {
+              const auto byte = w[(c + n) * (P::k / 2) + u * 16 + h * 8 + j / 2];
+              return doubled[(j & 1) ? byte >> 4 : byte & 15];
+            });
+          for (unsigned m = 0; m < 8; ++m)
+            for (unsigned n = 0; n < 8; ++n) {
+              const auto e = w[P::n * P::k / 2 + (c + n) * (P::k / 32) + u];
+              acc[m][n] += std::ldexp(block[m][n], e - 128);
+            }
+        }
+        for (unsigned m = 0; m < 8 && r + m < end; ++m)
+          for (unsigned n = 0; n < 8; ++n) scatter[p.asg[r + m] * P::n + c + n] = acc[m][n];
+      }
+  }
+  for (unsigned r = 0; r < P::rows; ++r)
+    for (unsigned c = 0; c < P::n; ++c)
+      EXPECT(scatter[(P::rows - 1 - r) * P::n + c] == p.y[r * P::n + c], "MXFP4 row %u col %u", r, c);
+}
+
 }  // namespace
 
 int main() {
   attention(true);
   attention(false);
+  products();
 }

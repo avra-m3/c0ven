@@ -27,7 +27,7 @@ add_subdirectory(models/qwen4)
 add_subdirectory(models/nemochonk)
 
 engine_add_kernel_module(mxfp4 SOURCE kernels/quant/mxfp4.cl)
-engine_add_kernel_module(moe_mxfp4 SOURCE kernels/quant/moe_mxfp4.cl)
+engine_add_kernel_module(moe_mxfp4 SOURCE kernels/quant/moe_mxfp4.cl OPTIONS -I${CMAKE_SOURCE_DIR}/kernels/quant)
 
 # Weight types with matrix-vector and prompt products.
 set(ENGINE_QUANT_TYPES Q8_0 Q4_0 Q5_0 Q5_1 Q2_0 IQ4_NL IQ4_XS Q2_K Q3_K Q4_K Q5_K Q6_K IQ1_S IQ1_M IQ2_XXS IQ2_XS

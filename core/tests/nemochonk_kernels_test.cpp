@@ -461,6 +461,8 @@ static void check_mxfp4(ze::Runtime &rt, ze::Library &lib, ze::List &list, bool 
     rt.free(p);
 }
 
+void check_products(ze::Runtime &rt, ze::Library &lib, ze::List &list);
+
 int main() {
   if (!test::gpus()) return test::no_gpu();
   ze::Runtime rt;
@@ -476,4 +478,5 @@ int main() {
   check_gdp_padding(rt, lib, list);
   check_mxfp4(rt, lib, list, false);
   check_mxfp4(rt, lib, list, true);
+  check_products(rt, lib, list);
 }
