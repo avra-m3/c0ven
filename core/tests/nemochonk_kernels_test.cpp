@@ -462,6 +462,7 @@ static void check_mxfp4(ze::Runtime &rt, ze::Library &lib, ze::List &list, bool 
 }
 
 void check_products(ze::Runtime &rt, ze::Library &lib, ze::List &list);
+void check_prompt(ze::Runtime &rt, ze::Library &lib, ze::List &list);
 
 int main() {
   if (!test::gpus()) return test::no_gpu();
@@ -471,6 +472,7 @@ int main() {
   ze::List list(rt, 0, ze::List::immediate);
   for (uint32_t heads : {8u, 16u}) check_attention(rt, lib, list, heads);
   check_pack(rt, lib, list);
+  check_prompt(rt, lib, list);
   check_connection(rt, lib, list);
   check_projections(rt, lib, list, 16, 32);
   check_projections(rt, lib, list, 24, 72);

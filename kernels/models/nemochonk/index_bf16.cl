@@ -4,6 +4,9 @@
 #include "nano_hc.h"
 #include "attention_cells.h"
 #include "kernel_sizes.h"
+#ifdef ENGINE_HPG
+#include "xmx.h"
+#endif
 #define INDEX_BF16
 #include "nano_indexer.h"
 
@@ -54,10 +57,13 @@ __kernel void index_scores(__global const ushort *q, __global const ushort *keys
   scores[(ulong)r * length + i] = index_score(q + r * 512, keys + cell * 128, weights + r * 4);
 }
 
-#ifndef ENGINE_HPG
-// Prompt XMX indexer: 4 subgroups cover 64 local keys (16/subgroup) x 4 query rows (2 dpas_bf16 per key load).
-// Exact BF16xBF16->FP32 dot products; works for any KV_PAGE_CELLS (lane i loads its own paged key row).
-REQD_SG __attribute__((reqd_work_group_size(64, 1, 1)))
+// Each lane loads one paged key. Two DPAS calls cover four query rows of four heads each.
+#ifdef ENGINE_HPG
+REQD_XMX_SG
+#else
+REQD_SG
+#endif
+__attribute__((reqd_work_group_size(64, 1, 1)))
 __kernel void index_scores_xmx(__global const ushort *q, __global const ushort *keys, __global const ushort *weights,
                                __global const uint *pt, uint npp, uint slot, uint rows, uint length,
                                __global float *scores, uint cards, uint card) {
@@ -71,12 +77,21 @@ __kernel void index_scores_xmx(__global const ushort *q, __global const ushort *
   float8 acc0 = (float8)0.f, acc1 = (float8)0.f;
   __attribute__((opencl_unroll_hint)) for (uint d = 0; d < 128; d += 16) {
     int8 b = valid ? as_int8(vload8(d >> 4, krow)) : (int8)0;
+#ifdef ENGINE_HPG
+    xmx_a_t a0 = xmx_load_a8(q, 128, rows * 4, d, r0 * 4);
+    acc0 = xmx_dpas_bf16(a0, b, acc0);
+    if (has_hi) {
+      xmx_a_t a1 = xmx_load_a8(q, 128, rows * 4, d, (r0 + 2) * 4);
+      acc1 = xmx_dpas_bf16(a1, b, acc1);
+    }
+#else
     short8 a0 = sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)(r0 * 4));
     acc0 = dpas_bf16(a0, b, acc0);
     if (has_hi) {
       short8 a1 = sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 2) * 4));
       acc1 = dpas_bf16(a1, b, acc1);
     }
+#endif
   }
   if (!valid) return;
   const float s = 0.08838834764831845f;
@@ -98,7 +113,6 @@ __kernel void index_scores_xmx(__global const ushort *q, __global const ushort *
     scores[(ulong)r * length + i] = sc;
   }
 }
-#endif
 
 // Each card can contribute at most budget tokens. Counts follow from the causal prefix,
 // including the partial final page, so no count travels with the two candidate planes.

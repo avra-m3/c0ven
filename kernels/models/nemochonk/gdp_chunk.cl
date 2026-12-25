@@ -1,4 +1,4 @@
-// Chunked FP16 XMX WY-transform Gated Delta Product (K=128, V=64, U=3) prompt kernels for Xe2.
+// Chunked FP16 XMX WY-transform Gated Delta Product (K=128, V=64, U=3) prompt kernels.
 // Unrolls T tokens with U=3 updates/token into 3*T standard GDN steps:
 //   step 3*t + 0: (q=0,   k=k_{t,0}, v=v_{t,0}, g=g_t, beta=beta_{t,0})
 //   step 3*t + 1: (q=0,   k=k_{t,1}, v=v_{t,1}, g=0,   beta=beta_{t,1})
@@ -30,6 +30,7 @@ static inline float f8_get(float8 v, uint m) {
     default: return v.s7;
   }
 }
+#endif
 
 // Fused 64-token sliding-window conv1d + SiLU + Q/K L2 norm -> direct FP16 WY u16 + gb3.
 // Grid: (src_nch / 128, ceil(rows / 64), 1), local: 64 (4 sub-groups x 16 lanes, 2 channels/lane).
@@ -130,6 +131,9 @@ __kernel void p_gdp_pack_wy(__global const float *u, uint src_nch, __global cons
   }
 }
 
+#ifdef ENGINE_HPG
+#include "gdp_chunk_hpg.inc"
+#else
 // Grid: (nvh, ceil(3*rows / 64), 1), local: 128 (8 sub-groups x 16 lanes).
 REQD_SG __kernel void p_gdp_wy_prep(__global const half *u16, uint nch, __global const float *gb, uint nvh,
                                     uint total_steps, __global half *w16, __global half *u_wy, ulong wu_stride,
@@ -471,10 +475,4 @@ REQD_SG __kernel void p_gdp_intra_raw(__global const half *u16, uint nch, __glob
   }
 }
 
-#else
-__kernel void p_gdp_conv_pack_wy(void) {}
-__kernel void p_gdp_pack_wy(void) {}
-__kernel void p_gdp_wy_prep(void) {}
-__kernel void p_gdp_state_recur(void) {}
-__kernel void p_gdp_intra_raw(void) {}
 #endif

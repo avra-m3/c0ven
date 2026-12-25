@@ -78,6 +78,27 @@ void attention(bool rounded) {
       EXPECT(std::abs(got[h][d] - want[h][d]) < 1e-12, "attention head %u dimension %u", h, d);
 }
 
+void index_scores() {
+  constexpr unsigned rows = 7, keys = 67;
+  auto q = [](unsigned r, unsigned h, unsigned d) { return int((11 * r + 3 * h + d) % 17) - 8; };
+  auto k = [](unsigned c, unsigned d) { return int((7 * c + 11 * d) % 29) - 14; };
+  for (unsigned r = 0; r < rows; r += 2)
+    for (unsigned c = 0; c < keys; c += 8) {
+      Tile dots{};
+      for (unsigned d = 0; d < 128; d += 16)
+        mad(dots, [&](auto m, auto l, auto j) {
+          return r + m / 4 < rows ? q(r + m / 4, m % 4, d + 2 * l + j) : 0;
+        }, [&](auto n, auto j) { return c + n < keys ? k(c + n, d + j) : 0; });
+      for (unsigned m = 0; m < 8; ++m)
+        for (unsigned n = 0; n < 8; ++n) {
+          int want = 0;
+          if (r + m / 4 < rows && c + n < keys)
+            for (unsigned d = 0; d < 128; ++d) want += q(r + m / 4, m % 4, d) * k(c + n, d);
+          EXPECT(dots[m][n] == want, "index row %u head %u key %u", r + m / 4, m % 4, c + n);
+        }
+    }
+}
+
 void products() {
   using P = nano_ref::Products;
   const P p;
@@ -116,8 +137,12 @@ void products() {
 
 }  // namespace
 
+void check_wy();
+
 int main() {
   attention(true);
   attention(false);
   products();
+  index_scores();
+  check_wy();
 }
