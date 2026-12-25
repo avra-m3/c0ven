@@ -45,6 +45,37 @@ int main() {
     EXPECT(!tail.take(free, 4, spare), "overwritten promotion still present");
     EXPECT(tail.take(free, 1, spare) && *spare == 1, "second eviction of a recent promotion");
   }
+  for (bool busy : {true, false}) {
+    uint8_t a = 0, b = 0, s = 0, *p = &s, *free[] = {&a, &b};
+    struct Layer {
+      SwapTail tail;
+      SwapTail::Free pieces;
+      auto free_pieces() { return pieces; }
+    } layer{{}, free};
+    struct Plan {
+      uint32_t l, in;
+      uint8_t *save;
+    };
+    std::vector<Layer *> layers{&layer};
+    std::vector<Plan> plans{{0, 3, nullptr}};
+    auto &tail = layer.tail;
+    *tail.seed(free, 0, 1) = 1;
+    *tail.save(free, 2, 0) = 2;
+    std::vector<std::vector<uint32_t>> cold{{1, 2}};
+    EXPECT(tail.take(free, 1, p) && *p == 1, "missed the outgoing expert");
+    auto reads = engine::qwen_family::prepare_swap_tails(layers, plans, cold, busy);
+    EXPECT(plans[0].save, "promotion 3 not reserved (busy=%d)", busy);
+    *plans[0].save = 3;
+    if (busy) {
+      EXPECT(reads.empty() && !tail.take(free, 2, p), "busy reader started a read or skipped the promotion");
+      plans.clear();
+      cold = {{2}};
+      reads = engine::qwen_family::prepare_swap_tails(layers, plans, cold);
+    }
+    for (auto &r : reads) r.second.run([](uint32_t e, uint8_t *to) { *to = (uint8_t)e; });
+    EXPECT(tail.take(free, 2, p) && *p == 2, "promotion lost cold expert 2 (busy=%d)", busy);
+    EXPECT(tail.take(free, 3, p) && *p == 3, "promotion 3 missing (busy=%d)", busy);
+  }
   {
     SwapTail tail;
     auto free = std::span(pieces).last(4);

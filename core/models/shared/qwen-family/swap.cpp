@@ -108,24 +108,15 @@ void Model::choose_swaps(const std::vector<float> &use, uint32_t max_swaps) {
   }
   std::stable_sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
   if (all.size() > max_swaps) all.resize(max_swaps);
-  std::vector<uint32_t> taken(shape_.layers);
   for (auto &a : all) {
     HostLayer &hl = *host_layers_[a.second.l];
     a.second.piece = spare_piece(align256(2 * hl.gate_bytes + hl.down_bytes));
     a.second.hit = hl.tail.take(hl.free_pieces(), a.second.out, a.second.piece);
-    taken[a.second.l]++;
     swap_next_.push_back(a.second);
   }
 
-  // The margins in a layer never increase, so the choices take a prefix of its cold order. One reader
-  // follows the remaining candidates. Ordinary rounds never join a speculative file read.
-  if (prefilling_) return;
-  std::vector<std::pair<uint32_t, qwen_family::SwapTail::Read>> reads;
-  for (uint32_t l = 0; l < shape_.layers; l++) {
-    HostLayer &hl = *host_layers_[l];
-    auto r = hl.tail.candidate(hl.free_pieces(), std::span(cold[l]).subspan(taken[l]));
-    if (r.to) reads.emplace_back(l, r);
-  }
+  // Ordinary rounds never join a speculative file read.
+  auto reads = qwen_family::prepare_swap_tails(host_layers_, swap_next_, cold, prefilling_);
   if (reads.empty()) return;
   prefilling_ = true;
   prefill_bg_ = std::jthread([this, reads = std::move(reads)](std::stop_token stop) {
@@ -261,12 +252,8 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
                           old = std::move(retired_)]() mutable {
     old.clear();
     if (max_swaps) choose_swaps(use, max_swaps);
+    else if (!swap_next_.empty()) qwen_family::prepare_swap_tails(host_layers_, swap_next_);
     if (!evict_next_.empty()) fill_evict(*swap_pool_);
-    std::vector<uint32_t> promoted(shape_.layers);
-    for (auto &w : swap_next_) {
-      HostLayer &hl = *host_layers_[w.l];
-      w.save = hl.tail.save(hl.free_pieces(), w.in, promoted[w.l]++);
-    }
     const uint64_t nw = swap_next_.size() * (max_w + 1);
     swap_pool_->run(nw, [&](uint64_t i) {
       const size_t idx = i / (max_w + 1);

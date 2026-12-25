@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace engine::qwen_family {
@@ -118,5 +119,25 @@ class SwapTail {
   std::atomic<uint32_t> owner_[kCopies];
   uint32_t next_ = 0;
 };
+
+// The margins in a layer never increase, so the swaps take a prefix of its cold order. Refills have no cold order.
+template <class Layers, class Plans>
+auto prepare_swap_tails(const Layers &layers, Plans &plans, std::span<const std::vector<uint32_t>> cold = {},
+                        bool busy = false) {
+  // After all takes, reserve promotions before candidate() counts a copy they will overwrite.
+  std::vector<uint32_t> promoted(layers.size());
+  for (auto &w : plans) {
+    auto &hl = *layers[w.l];
+    w.save = hl.tail.save(hl.free_pieces(), w.in, promoted[w.l]++);
+  }
+  std::vector<std::pair<uint32_t, SwapTail::Read>> reads;
+  if (busy) return reads;
+  for (uint32_t l = 0; l < cold.size(); l++) {
+    auto &hl = *layers[l];
+    auto r = hl.tail.candidate(hl.free_pieces(), std::span(cold[l]).subspan(promoted[l]));
+    if (r.to) reads.emplace_back(l, r);
+  }
+  return reads;
+}
 
 }  // namespace engine::qwen_family
