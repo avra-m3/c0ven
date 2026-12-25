@@ -37,7 +37,8 @@ void require(bool ok, const std::string &what) {
 }
 
 struct WriterCheck {
-  size_t solo, packed;
+  size_t solo_prompt, packed;
+  int32_t packed_token, decode_token;
   bool cells, gdp, logits = false;
 };
 
@@ -90,7 +91,7 @@ struct Trace {
     };
     for (const auto &[a, b] : comparisons)
       require(equal(a, b), "logits differ at rows " + std::to_string(a) + " and " + std::to_string(b));
-    if (writer) writer->logits = equal(writer->solo, writer->packed);
+    if (writer) writer->logits = equal(writer->solo_prompt, writer->packed);
   }
 };
 
@@ -259,22 +260,29 @@ WriterCheck packed_writer(Model &m, Trace &trace) {
   trace.record(m.prompt_runs(&run, 1));
   const auto before = cp.save(1, prefix);
   const auto row = row_at(1, prefix, tokens.back(), tokens);
-  const auto solo = trace.record(m.step(&row, 1));
-  const auto after = cp.save(1, prefix + 1);
-  const auto cells = nemochonk::target_cells(m, 1);
+  const auto decode = trace.record(m.step(&row, 1));
   if (m.info().cards == 1) {
+    const auto after = cp.save(1, prefix + 1);
+    const auto cells = nemochonk::target_cells(m, 1);
     require(m.pages_per_slot() * KV_PAGE_CELLS == 2048 && cells.size() == (prefix + 1) * 8 * 2 * 256 * 2,
             "inactive index included in dense KV");
     cp.restore(1, prefix, before);
-    trace.comparisons.emplace_back(solo, trace.record(m.step(&row, 1)));
+    trace.comparisons.emplace_back(decode, trace.record(m.step(&row, 1)));
     require(nemochonk::target_cells(m, 1) == cells, "dense replay KV changed");
     require(cp.save(1, prefix + 1) == after, "dense replay GDP changed");
   }
-  cp.restore(1, prefix, before);
+  // A one-row prompt uses decode attention but prompt expert products (ADR-0053).
+  // Only its greedy token must match decode; packing must preserve every bit.
   const Model::PromptRun packed[]{{0, 0, tokens.data() + 1, prefix, -1, -1, -1},
                                   {1, prefix, &row.token, 1, row.p1, row.p2, row.p3}};
-  const auto batch = trace.record(m.prompt_runs(packed, 2), 2);
-  return {solo, batch + 1, nemochonk::target_cells(m, 1) == cells, cp.save(1, prefix + 1) == after};
+  cp.restore(1, prefix, before);
+  const auto solo = trace.record(m.prompt_runs(&packed[1], 1));
+  const auto after = cp.save(1, prefix + 1);
+  const auto cells = nemochonk::target_cells(m, 1);
+  cp.restore(1, prefix, before);
+  const auto writer = trace.record(m.prompt_runs(packed, 2), 2) + 1;
+  return {solo, writer, trace.rows[writer].at(0).token, trace.rows[decode].at(0).token,
+          nemochonk::target_cells(m, 1) == cells, cp.save(1, prefix + 1) == after};
 }
 
 // Isolate the attention sum from the rest of the model. Keep the schedule and
@@ -455,6 +463,11 @@ LoadInfo check_model(Model &model, const Options &opt) {
 }
 
 void slots(const SafetensorsSource &source, Options opt) {
+  // ADR-0016: direct Nano calls bypass the prompt cache. Decode misses stay on
+  // the CPU; prompt staging does not change the routing profile's placement.
+  opt.adapt_swaps = false;
+  opt.share_kv = false;
+  opt.rare_on_cpu = false;
   const bool dual = opt.max_cards == 2;
   // Collect writer differences across placements so expert arithmetic cannot mask
   // a failure in the independent attention or event-based replay checks.
@@ -503,11 +516,14 @@ void slots(const SafetensorsSource &source, Options opt) {
   }
   for (size_t i = 0; i < writers.size(); ++i) {
     const auto &w = writers[i];
-    std::printf("Nano packed writer: cards=%u forced_host=%zu KV_equal=%d GDP_equal=%d logits_equal=%d\n",
-                opt.max_cards, i, w.cells, w.gdp, w.logits);
+    std::printf("Nano packed writer: cards=%u forced_host=%zu reference=solo_prompt "
+                "KV_equal=%d GDP_equal=%d logits_equal=%d packed_token=%d decode_token=%d\n",
+                opt.max_cards, i, w.cells, w.gdp, w.logits, w.packed_token, w.decode_token);
   }
-  for (const auto &w : writers)
-    require(w.cells && w.gdp && w.logits, "packed writer differs from standalone decode");
+  for (const auto &w : writers) {
+    require(w.cells && w.gdp && w.logits, "packed writer differs from one-row prompt alone");
+    require(w.packed_token == w.decode_token, "packed writer greedy token differs from standalone decode");
+  }
   std::printf("Nano slots: %u cards, checkpoint, page reuse, isolation, packed writer and logits OK\n", opt.max_cards);
 }
 
