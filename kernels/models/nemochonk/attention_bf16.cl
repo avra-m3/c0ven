@@ -1,7 +1,3 @@
-// Nano's B60 (Xe2) kernels: the Alchemist (HPG) build of this module holds no Nano kernel.
-#ifdef ENGINE_HPG
-__kernel void nano_xe2_only(void) {}
-#else
 // NoPE MQA: projection bytes enter the page pool directly, without Q/K normalization or rotation.
 #include "builtins.h"
 #include "math.h"
@@ -15,12 +11,16 @@ __kernel void nano_xe2_only(void) {}
 #define ATT_KV 1
 #define ATT_D 256
 #define ATT_CELLS NANO_IDX_TOPK
+#ifdef ENGINE_HPG
+#include "attention_prompt_hpg.inc"
+#else
 #define ATT_TWO_PASS
 #include "attention_prompt.inc"
 #undef ATT_TWO_PASS
 #define ATT_FP32_PV
 #include "attention_prompt.inc"
 #undef ATT_FP32_PV
+#endif
 #include "attention_decode.inc"
 // A two-card decode supplies eight query heads per card.
 #undef ATT_HEADS
@@ -51,4 +51,3 @@ __kernel void attn_transpose(__global const ushort *q, __global ushort *qt) {
   uint heads = get_num_groups(0);
   qt[(r * ATT_D + d) * heads + h] = q[(r * heads + h) * ATT_D + d];
 }
-#endif  // ENGINE_HPG

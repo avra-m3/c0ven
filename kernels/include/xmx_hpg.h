@@ -23,6 +23,20 @@ static inline float8 xmx_dpas_bf16(xmx_a_t a, int8 b, float8 c) {
   return intel_sub_group_bf16_bf16_matrix_mad_k16(a, b, c);
 }
 
+// Eight heads in dimension-major order. Lane i supplies dimensions 2i and 2i+1.
+static inline xmx_a_t xmx_attention_q(__global const ushort *q, uint stride) {
+  q += 2 * sg_lane() * stride;
+  return as_int8(convert_uint8(vload8(0, q)) | (convert_uint8(vload8(0, q + stride)) << 16));
+}
+
+// Scores for cells i and i+8 in lane i become a 16-cell DPAS operand.
+static inline xmx_a_t xmx_attention_p(ushort8 a, ushort8 b) {
+  const uint lane = sg_lane(), i = (2 * lane) & 7;
+  const ushort8 a0 = sg_shuffle_us8(a, i), a1 = sg_shuffle_us8(a, i + 1);
+  const ushort8 b0 = sg_shuffle_us8(b, i), b1 = sg_shuffle_us8(b, i + 1);
+  return as_int8(convert_uint8(lane < 4 ? a0 : b0) | (convert_uint8(lane < 4 ? a1 : b1) << 16));
+}
+
 // Reads an 8-row by 16-column tile of 16-bit values from base[row0..row0+7][k0..k0+15] with 0 padding past height.
 static inline xmx_a_t xmx_load_a8(__global const ushort *base, uint K, uint height, uint k0, uint row0) {
   const uint lane = sg_lane();

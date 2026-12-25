@@ -35,6 +35,7 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
   auto *q = host<ggml_bf16_t>(rt, size), *qt = host<ggml_bf16_t>(rt, size);
   auto *k = host<ggml_bf16_t>(rt, budget * width), *v = host<ggml_bf16_t>(rt, budget * width);
   auto *decode = host<ggml_bf16_t>(rt, size), *prefill = host<ggml_bf16_t>(rt, size);
+  auto *fp32 = host<float>(rt, size);
   auto *part = host<float>(rt, rows * heads * (budget / 64) * (width + 2));
   step->nrows = prompt->n = rows;
   for (uint32_t p = 0; p < pages; ++p) pt[p] = pages - 1 - p;
@@ -55,6 +56,8 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
   list.launch(kernel("attn_transpose"), {q, qt}, heads, rows, 1, width);
   list.launch(kernel("p_attn_xmx"), {qt, pt, k, v, heads, heads, 1u, cells, counts, prompt, prefill, pages, budget},
               1, 1, 1, width);
+  list.launch(kernel("p_attn_fp32"), {qt, pt, k, v, heads, heads, 1u, cells, counts, prompt, fp32, pages},
+              1, 1, 1, width);
   list.launch(kernel(heads == 8 ? "attn_split8" : "attn_split"),
               {q, k, v, pt, pages, heads, 1u, cells, counts, step, part}, 1, rows, budget / 64, width);
   list.launch(kernel(heads == 8 ? "attn_merge8" : "attn_merge"), {heads, counts, step, part, decode},
@@ -72,6 +75,8 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
       for (uint32_t d = 0; d < width; ++d) {
         const float want = bf(d % 3 ? -result : result);
         const uint32_t j = (r * heads + h) * width + d;
+        const double exact = (2. * std::min(64u, lengths[r]) / sum - 1.) * (d % 3 ? -1. : 1.);
+        EXPECT(std::abs(fp32[j] - exact) <= 1e-5, "FP32 attention %u: %g, expected %g", j, fp32[j], exact);
         const float a = ggml_bf16_to_fp32(prefill[j]), b = ggml_bf16_to_fp32(decode[j]);
         EXPECT(a == want && b == want, "n=%u head=%u/%u d=%u prompt=%g decode=%g expected=%g",
                lengths[r], h, heads, d, a, b, want);
@@ -89,6 +94,7 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
   rt.free(part);
   rt.free(decode);
   rt.free(prefill);
+  rt.free(fp32);
 }
 
 static void check_pack(ze::Runtime &rt, ze::Library &lib, ze::List &list) {

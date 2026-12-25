@@ -41,11 +41,7 @@ static inline void p_attn_xmx_hpg_impl(__global const half *qt, __global const f
     __global const uint *cells = cells_all + (ulong)t * Q_IDX_CELLS;
     __global const ushort *q = (__global const ushort *)qt + (ulong)t * Q_ATT_D * hp + h0;
     int8 qa[16];
-    for (uint k = 0; k < 16; k++) {
-      const ushort8 q0 = vload8(0, q + (ulong)(16 * k + 2 * lane) * hp);
-      const ushort8 q1 = vload8(0, q + (ulong)(16 * k + 2 * lane + 1) * hp);
-      qa[k] = as_int8(convert_uint8(q0) | (convert_uint8(q1) << 16));
-    }
+    for (uint k = 0; k < 16; k++) qa[k] = xmx_attention_q(q + 16 * k * hp, hp);
 
     for (uint i0 = 16 * half_id; i0 < n; i0 += 32) {
       uint cell[2];
@@ -77,11 +73,7 @@ static inline void p_attn_xmx_hpg_impl(__global const half *qt, __global const f
       const float8 ea = exp(sc[0] - mrow), eb = exp(sc[1] - mrow);
       lrow += ea + eb;
       const ushort8 ha = as_ushort8(convert_half8(ea)), hb = as_ushort8(convert_half8(eb));
-      const uint l0 = (lane & 3u) * 2u, l1 = l0 + 1u;
-      const ushort8 a0 = intel_sub_group_shuffle(ha, l0), a1 = intel_sub_group_shuffle(ha, l1);
-      const ushort8 b0 = intel_sub_group_shuffle(hb, l0), b1 = intel_sub_group_shuffle(hb, l1);
-      const ushort8 p0 = lane < 4 ? a0 : b0, p1 = lane < 4 ? a1 : b1;
-      const int8 P = as_int8(convert_uint8(p0) | (convert_uint8(p1) << 16));
+      const int8 P = xmx_attention_p(ha, hb);
 
       uint ck[16];
       for (uint k = 0; k < 16; k++) ck[k] = i0 + k < n ? cells[i0 + k] : cells[i0];
