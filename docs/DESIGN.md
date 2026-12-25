@@ -411,8 +411,10 @@ move on a thread beside the next steps, since no list reads them
 A swap copies the expert leaving the cards into the arena place of the one coming in. Every staging slot of the
 prompt path keeps its arena piece, so its copy list, recorded once at load, stays valid
 ([the record](measurements/MEASUREMENTS.md#2026-10-17-swaps-keep-the-copies)). That copy runs on a thread of its own behind the
-next steps, and until it ends the CPU reads the leaving expert from the spare piece the swap thread filled; a prompt
-chunk waits for it. When the pool and the cache share the cards, the staged set grows and shrinks with the cache: the
+next steps, and until it ends the CPU reads the leaving expert from a spare piece; a prompt chunk waits for it.
+The swap thread takes that piece from [the arena's free positions](adr/0107-keep-eviction-candidates-in-the-arena.md)
+if one holds the expert. Otherwise it fills a spare from the GGUF.
+When the pool and the cache share the cards, the staged set grows and shrinks with the cache: the
 round that changes it records the prompt path's next list behind the steps, and frees the one before behind the next
 round. The engine thread chooses those rounds, and a round that refills the cache first ends the moves of the round
 before.

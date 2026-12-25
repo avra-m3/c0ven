@@ -42,10 +42,8 @@ void Model::note_prompt_routing(bool add) {
   for (size_t i = 0; i < v.size(); i++) use_[i] += kPromptRouting * (float)v[i];
 }
 
-// A round applies the previous round's choice: the incoming experts' halves into their cache slots and the maps,
-// waited for once. Behind the next steps, a thread copies the outgoing experts into the arena pieces the incoming ones
-// left (settle_moves), and the swap thread chooses the next round's swaps from the counts as they were at this round,
-// builds the incoming experts' halves from the arena and reads the outgoing ones from the file into spare pieces.
+// Apply the last choice, then prepare the next behind the steps. The swap thread builds the incoming
+// halves from the arena and takes each outgoing expert from the tail or the GGUF.
 // With Options::share_kv the round first moves memory between the KV pool and the cache (kv_share.cpp): while the KV
 // needs memory or the cache can refill, that is the round's choice instead of swaps, made on the engine thread.
 uint32_t Model::swap_round(uint32_t max_swaps, bool decay) {
@@ -96,13 +94,13 @@ uint32_t Model::swap_round(uint32_t max_swaps, bool decay) {
 // swap thread: the engine thread changes the maps and the spares only after joining it.
 void Model::choose_swaps(const std::vector<float> &use, uint32_t max_swaps) {
   std::vector<std::pair<float, SwapPlan>> all;
+  std::vector<std::vector<uint32_t>> cold(shape_.layers);
   for (uint32_t l = 0; l < shape_.layers; l++) {
     HostLayer &hl = *host_layers_[l];
     const float *u = &use[(size_t)l * shape_.experts];
-    std::vector<uint32_t> in, out;
-    for (uint32_t e = 0; e < shape_.experts; e++) (hl.slot_of[e] < 0 ? in : out).push_back(e);
-    std::sort(in.begin(), in.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
-    std::sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] < u[b] : a < b; });
+    std::vector<uint32_t> in;
+    cold[l] = qwen_family::swap_order(hl.slot_of, u, in);
+    const auto &out = cold[l];
     for (uint32_t n = 0; n < in.size() && n < out.size() && n < max_swaps; n++) {
       if (u[in[n]] < 2.0f || u[in[n]] < 1.5f * u[out[n]] + 1.0f) break;
       all.push_back({u[in[n]] - u[out[n]], {l, in[n], out[n], nullptr}});
@@ -110,11 +108,36 @@ void Model::choose_swaps(const std::vector<float> &use, uint32_t max_swaps) {
   }
   std::stable_sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
   if (all.size() > max_swaps) all.resize(max_swaps);
+  std::vector<uint32_t> taken(shape_.layers);
   for (auto &a : all) {
     HostLayer &hl = *host_layers_[a.second.l];
     a.second.piece = spare_piece(align256(2 * hl.gate_bytes + hl.down_bytes));
+    a.second.hit = hl.tail.take(hl.free_pieces(), a.second.out, a.second.piece);
+    taken[a.second.l]++;
     swap_next_.push_back(a.second);
   }
+
+  // The margins in a layer never increase, so the choices take a prefix of its cold order. One reader
+  // follows the remaining candidates. Ordinary rounds never join a speculative file read.
+  if (prefilling_) return;
+  std::vector<std::pair<uint32_t, qwen_family::SwapTail::Read>> reads;
+  for (uint32_t l = 0; l < shape_.layers; l++) {
+    HostLayer &hl = *host_layers_[l];
+    auto r = hl.tail.candidate(hl.free_pieces(), std::span(cold[l]).subspan(taken[l]));
+    if (r.to) reads.emplace_back(l, r);
+  }
+  if (reads.empty()) return;
+  prefilling_ = true;
+  prefill_bg_ = std::jthread([this, reads = std::move(reads)](std::stop_token stop) {
+    for (auto &[l, r] : reads) {
+      if (stop.stop_requested()) break;
+      r.run([&](uint32_t e, uint8_t *to) {
+        fill_piece(l, e, to);
+        release_expert(l, e);
+      });
+    }
+    prefilling_ = false;
+  });
 }
 
 // The last round's choice: its halves are in swap_buf_, its outgoing experts in their pieces, its victims in theirs.
@@ -238,22 +261,24 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
                           old = std::move(retired_)]() mutable {
     old.clear();
     if (max_swaps) choose_swaps(use, max_swaps);
-    std::vector<std::pair<uint32_t, uint32_t>> victims;  // (eviction, victim)
-    for (uint32_t v = 0; v < evict_next_.size(); v++)
-      for (uint32_t k = 0; k < evict_next_[v].victims.size(); k++) victims.push_back({v, k});
+    if (!evict_next_.empty()) fill_evict(*swap_pool_);
+    std::vector<uint32_t> promoted(shape_.layers);
+    for (auto &w : swap_next_) {
+      HostLayer &hl = *host_layers_[w.l];
+      w.save = hl.tail.save(hl.free_pieces(), w.in, promoted[w.l]++);
+    }
     const uint64_t nw = swap_next_.size() * (max_w + 1);
-    swap_pool_->run(nw + victims.size(), [&](uint64_t i) {
-      if (i >= nw) {
-        const Evict &ev = evict_next_[victims[i - nw].first];
-        const uint32_t k = victims[i - nw].second;
-        fill_piece(ev.l, ev.victims[k], host_layers_[ev.l]->pieces[ev.first + k]);
-        return;
-      }
+    swap_pool_->run(nw, [&](uint64_t i) {
       const size_t idx = i / (max_w + 1);
       const SwapPlan &w = swap_next_[idx];
       const uint32_t k = (uint32_t)(i % (max_w + 1));
       if (k == max_w) {
-        if (w.out != kNoExpert) fill_piece(w.l, w.out, w.piece);
+        if (w.out != kNoExpert && !w.hit) fill_piece(w.l, w.out, w.piece);
+        if (w.save) {
+          // During a move, weights still points at the complete spare, not the staging copy in progress.
+          const HostLayer &hl = *host_layers_[w.l];
+          std::memcpy(w.save, hl.weights[w.in].gate, 2 * hl.gate_bytes + hl.down_bytes);
+        }
         return;
       }
       const uint32_t g = layer_group_[w.l];
@@ -278,9 +303,7 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
     // cache that load gave back, and a host that reclaims it moves the engine's buffers
     // (docs/measurements/MEASUREMENTS.md#2026-10-17-decode-stalls-eviction).
     for (const SwapPlan &w : swap_next_)
-      if (w.out != kNoExpert) release_expert(w.l, w.out);
-    for (const Evict &ev : evict_next_)
-      for (uint32_t e : ev.victims) release_expert(ev.l, e);
+      if (w.out != kNoExpert && !w.hit) release_expert(w.l, w.out);
     if (restage) {
       const Staging st = staging_after();
       for (auto &card : cards_)

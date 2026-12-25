@@ -2,7 +2,8 @@
 
 **Status:** accepted, 2026-10-12; item 5 added 2026-10-13. Supersedes
 [ADR-0009](0009-two-cards.md), and item 1 of [ADR-0010](0010-several-requests.md). Item 2's "No peer-to-peer"
-superseded by [ADR-0030](0030-exchanges-into-the-other-card.md). Item 6 superseded in part by
+superseded by [ADR-0030](0030-exchanges-into-the-other-card.md). Item 5 superseded for adaptive swaps by
+[ADR-0107](0107-keep-eviction-candidates-in-the-arena.md) (draft). Item 6 superseded in part by
 [ADR-0035](0035-the-arena-in-the-engines-own-memory.md): the arena is the engine's own memory.
 **Revisit when:** the engine's timing ([DESIGN.md, section 7](../DESIGN.md#7-timing-and-debugging)) shows the CPU's misses, or the
 exchanges, costing more than streaming or a layer split would.

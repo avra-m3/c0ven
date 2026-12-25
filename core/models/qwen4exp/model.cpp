@@ -594,6 +594,7 @@ void Model::sleep() {
   if (swap_bg_.joinable()) swap_bg_.join();
   settle_moves();
   finish_remap();
+  prefill_bg_ = {};
   // A swap round's choice not yet applied: its pieces go back to the spares; its halves were for these cards.
   for (const SwapPlan &w : swap_next_) {
     const HostLayer &hl = *host_layers_[w.l];
@@ -819,6 +820,7 @@ Model::~Model() {
   if (swap_bg_.joinable()) swap_bg_.join();
   if (move_bg_.joinable()) move_bg_.join();
   if (remap_bg_.joinable()) remap_bg_.join();
+  prefill_bg_ = {};
   for (const AnonPiece &a : anon_pieces_)
     if (a.map) munmap(a.map, a.map_bytes);
 }
@@ -1280,16 +1282,22 @@ void Model::load_experts(bool first) {
     const uint32_t gt = hl.shape.gate_type, dt = hl.shape.down_type, dqk = quant_block_values(dt);
     const uint64_t gbpr = shape_.embd / quant_block_values(gt), grb = hl.gate_row_bytes;
     const uint64_t drb = hl.down_bytes / shape_.embd;
+    auto store = [&](uint8_t *p, uint32_t i) {
+      std::memcpy(p, x.at[i].gate, hl.gate_bytes);
+      std::memcpy(p + hl.gate_bytes, x.at[i].up, hl.gate_bytes);
+      write_down(p + 2 * hl.gate_bytes, x.at[i].down, shape_.embd, drb, hl.down_parts);
+    };
     pool_->run((uint64_t)cached * W + (B.count - cached), [&](uint64_t j) {
       if (j >= (uint64_t)cached * W) {
         const uint32_t i = cached + (uint32_t)(j - (uint64_t)cached * W), e = order[B.l][B.first + i];
-        uint8_t *p = hl.arena[e];
-        std::memcpy(p, x.at[i].gate, hl.gate_bytes);
-        std::memcpy(p + hl.gate_bytes, x.at[i].up, hl.gate_bytes);
-        write_down(p + 2 * hl.gate_bytes, x.at[i].down, shape_.embd, drb, hl.down_parts);
+        store(hl.arena[e], i);
         return;
       }
       const uint32_t r = (uint32_t)(j / cached), i = (uint32_t)(j % cached);
+      if (first && share_ && !r && !hl.uncached.empty()) {
+        const uint32_t slot = B.first + i;
+        if (uint8_t *p = hl.tail.seed(hl.free_pieces(), slot, order[B.l][slot])) store(p, i);
+      }
       const Card &card = group_card(g, r);
       const Layer &L = card.layers[B.l];
       const uint32_t f0 = card.c * card.ff;

@@ -8,6 +8,7 @@
 #include "ggml.h"
 #include "models/qwen4/layout.h"
 #include "models/qwen4/model.h"
+#include "models/shared/qwen-family/swap_tail.h"
 #include "models/shared/quant_ops.h"
 #include "moe_tile.h"
 #include "quant.h"
@@ -225,6 +226,8 @@ struct Model::HostLayer {
   std::vector<ExpertWeights> weights;        // expert -> its matrices in the arena (misses only)
   std::vector<uint8_t *> arena;              // one host allocation per expert not cached: gate, up, down
   std::vector<uint8_t *> pieces;             // staging position -> its piece, for every expert the cards may leave out
+  qwen_family::SwapTail tail;
+  auto free_pieces() { return std::span(pieces).subspan(uncached.size()); }
   uint64_t gate_bytes = 0, down_bytes = 0;   // one expert's gate (or up) matrix and its down matrix in the file
   uint64_t gate_row_bytes = 0;
   uint32_t down_parts = 1;                   // down in the arena as one region per card (write_down)
