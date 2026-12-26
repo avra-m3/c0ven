@@ -24,6 +24,7 @@ add_library(engine_core STATIC
   models/shared/qwen-family/mtp_drafter.cpp
   models/shared/qwen-family/mtp_shape.cpp
   models/shared/qwen-family/ngram.cpp
+  models/shared/qwen-family/swap_reads.cpp
   util/host_pool.cpp
   util/json.cpp
   util/parallel.cpp
