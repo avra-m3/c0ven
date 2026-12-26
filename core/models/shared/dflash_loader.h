@@ -26,14 +26,16 @@ struct DflashShape {
   float rope_base;
   uint32_t block_size;
   float rms_norm_eps;
+
+  uint32_t feat_dim() const { return layers * embd; }
+  uint32_t kp_dim() const { return 2 * conv_kernel_size * (embd / conv_group_size); }
+  uint32_t conv_base_elements() const { return 4 * embd; }
+  void validate() const;
+  void validate_cards(uint32_t cards) const;
 };
 
 struct DflashConfig {
-  uint32_t embd = 0;
-  uint32_t heads = 0;
-  uint32_t kv_heads = 0;
-  uint32_t ff = 0;
-  float rope_base = 0.0f;
+  DflashShape shape{};
   int32_t mask_token = 0;
   bool is_causal = false;
   std::vector<uint32_t> target_layer_ids;
@@ -42,8 +44,8 @@ struct DflashConfig {
 // Reads published DFlash 2 model.safetensors tensors by byte range without loading unused candidate-selector weights.
 class DflashFile {
  public:
-  explicit DflashFile(const std::string &dir, const DflashShape *check_projections = nullptr);
-  ~DflashFile();
+  explicit DflashFile(const std::string &dir, const DflashShape &expected);
+  ~DflashFile() = default;
   DflashFile(const DflashFile &) = delete;
   DflashFile &operator=(const DflashFile &) = delete;
 
@@ -51,6 +53,17 @@ class DflashFile {
   std::vector<uint16_t> tensor(const std::string &name, size_t elements) const;
 
  private:
+  struct Fd {
+    int fd = -1;
+    explicit Fd(int f = -1) : fd(f) {}
+    ~Fd();
+    Fd(const Fd &) = delete;
+    Fd &operator=(const Fd &) = delete;
+    Fd(Fd &&o) noexcept : fd(o.fd) { o.fd = -1; }
+    Fd &operator=(Fd &&o) noexcept;
+    int get() const { return fd; }
+    explicit operator bool() const { return fd >= 0; }
+  };
   struct Range {
     uint64_t begin, end;
     std::string dtype;
@@ -58,18 +71,23 @@ class DflashFile {
   [[noreturn]] void fail(const std::string &what) const;
 
   std::string path_;
-  int fd_ = -1;
+  Fd fd_;
   std::map<std::string, Range> ranges_;
 };
 
-// True when `dir` holds published model.safetensors and config.json; throws on legacy split manifests.
+enum class DraftDirKind { dflash, dflash_partial, dflash_legacy, mtp, none };
+
+// Shared classification precedence: complete DFlash, retired split manifest, partial DFlash, MTP, absent.
+DraftDirKind classify_draft_dir(const std::string &dir);
+
+// True when `dir` holds published model.safetensors and config.json; throws on legacy split or partial DFlash dirs.
 bool is_dflash_dir(const std::string &dir);
 
 // Validate config.json against the compiled drafter geometry and return parsed runtime values.
 DflashConfig read_dflash_config(const std::string &dir, const DflashShape &expected);
 
 std::vector<uint16_t> read_dflash_tensor(const std::string &dir, const std::string &name, size_t elements,
-                                         const DflashShape *check_projections = nullptr);
+                                         const DflashShape &expected);
 
 // BF16 conversion and row/column sharding helpers for uploading drafter weights to cards.
 std::vector<float> bf16_to_f32(const std::vector<uint16_t> &h);

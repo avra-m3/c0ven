@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import struct
+from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,6 +14,17 @@ DFLASH_UNUSED = "candidate_selector."
 """The checkpoint's candidate selector, which the core does not load (ADR-0050 item 5)."""
 DFLASH_RING = 2112
 """K and V cells a slot keeps per DFlash 2 layer."""
+_MAX_HEADER_BYTES = 64 * 1024 * 1024
+
+
+class DraftKind(Enum):
+    """Unified drafter directory classification matching core/models/shared/dflash_loader.h."""
+
+    DFLASH = "dflash"
+    DFLASH_PARTIAL = "dflash_partial"
+    DFLASH_LEGACY = "dflash_legacy"
+    MTP = "mtp"
+    NONE = "none"
 
 
 def split_layout_error(directory: Path) -> FileNotFoundError:
@@ -23,13 +35,40 @@ def split_layout_error(directory: Path) -> FileNotFoundError:
     )
 
 
+def classify_draft_dir(directory: Path) -> DraftKind:
+    """Classify a drafter directory with the same precedence as the core loader."""
+    has_weights = (directory / DFLASH_FILES[0]).is_file()
+    has_config = (directory / DFLASH_FILES[1]).is_file()
+    if has_weights and has_config:
+        return DraftKind.DFLASH
+    if (directory / "dflash-manifest.json").is_file():
+        return DraftKind.DFLASH_LEGACY
+    if has_weights or has_config:
+        return DraftKind.DFLASH_PARTIAL
+    if (directory / "mtp-manifest.json").is_file():
+        return DraftKind.MTP
+    return DraftKind.NONE
+
+
+def require_dflash_or_mtp(directory: Path) -> DraftKind:
+    """Classify an explicitly requested drafter directory, raising on legacy, partial or absent layouts."""
+    kind = classify_draft_dir(directory)
+    if kind is DraftKind.DFLASH_LEGACY:
+        raise split_layout_error(directory)
+    if kind is DraftKind.DFLASH_PARTIAL:
+        missing = DFLASH_FILES[1] if (directory / DFLASH_FILES[0]).is_file() else DFLASH_FILES[0]
+        raise FileNotFoundError(f"{directory} is an incomplete DFlash 2 directory: missing {missing}")
+    if kind is DraftKind.NONE:
+        raise FileNotFoundError(f"no drafter in {directory}")
+    return kind
+
+
 def is_dflash_dir(directory: Path) -> bool:
     """True when `directory` holds published model.safetensors and config.json; raises on legacy split manifests."""
-    if all((directory / name).is_file() for name in DFLASH_FILES):
-        return True
-    if (directory / "dflash-manifest.json").is_file():
+    kind = classify_draft_dir(directory)
+    if kind is DraftKind.DFLASH_LEGACY:
         raise split_layout_error(directory)
-    return False
+    return kind is DraftKind.DFLASH
 
 
 def find_dflash_dir(model: Path) -> Path | None:
@@ -38,17 +77,60 @@ def find_dflash_dir(model: Path) -> Path | None:
     return dflash if is_dflash_dir(dflash) else None
 
 
+def _strict_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate JSON key: {key}")
+        out[key] = value
+    return out
+
+
+def _is_nonneg_int(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
 def read_dflash_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
     """Read tensor shapes from DFlash 2's `model.safetensors` header, excluding metadata and candidate selector."""
     weights = directory / DFLASH_FILES[0]
+    file_size = weights.stat().st_size
+    if file_size < 8:
+        raise ValueError(f"{weights}: no safetensors header")
     with weights.open("rb") as f:
         (n,) = struct.unpack("<Q", f.read(8))
-        header = cast("dict[str, dict[str, Any]]", json.loads(f.read(n)))
-    return {
-        name: tuple(t["shape"])
-        for name, t in header.items()
-        if name != "__metadata__" and not name.startswith(DFLASH_UNUSED)
-    }
+        if n == 0 or n > _MAX_HEADER_BYTES or n > file_size - 8:
+            raise ValueError(f"{weights}: invalid safetensors header length {n}")
+        raw = f.read(n)
+    if len(raw) != n:
+        raise ValueError(f"{weights}: short safetensors header")
+    parsed: object = json.loads(raw, object_pairs_hook=_strict_object_pairs)
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{weights}: safetensors header must be an object")
+    payload_size = file_size - (8 + n)
+    shapes: dict[str, tuple[int, ...]] = {}
+    for name, entry in cast("dict[str, object]", parsed).items():
+        if name == "__metadata__":
+            continue
+        if not isinstance(entry, dict):
+            raise ValueError(f"{weights}: {name} entry must be an object")
+        meta = cast("dict[str, object]", entry)
+        shape = meta.get("shape")
+        if not isinstance(shape, list) or not all(_is_nonneg_int(d) for d in cast("list[object]", shape)):
+            raise ValueError(f"{weights}: {name} has invalid shape")
+        offsets = meta.get("data_offsets")
+        if (
+            not isinstance(offsets, list)
+            or len(cast("list[object]", offsets)) != 2
+            or not _is_nonneg_int(cast("list[object]", offsets)[0])
+            or not _is_nonneg_int(cast("list[object]", offsets)[1])
+        ):
+            raise ValueError(f"{weights}: {name} has invalid data_offsets")
+        begin, end = cast("tuple[int, int]", tuple(cast("list[int]", offsets)))
+        if end < begin or end > payload_size:
+            raise ValueError(f"{weights}: {name} data_offsets out of bounds")
+        if not name.startswith(DFLASH_UNUSED):
+            shapes[name] = tuple(cast("list[int]", shape))
+    return shapes
 
 
 def dflash_hidden_size(directory: Path) -> object:

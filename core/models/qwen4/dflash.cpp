@@ -26,17 +26,17 @@ constexpr shared::DflashShape kDfShape{
 }  // namespace
 
 std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &name, size_t elements) {
-  return shared::read_dflash_tensor(dir, name, elements, &kDfShape);
+  return shared::read_dflash_tensor(dir, name, elements, kDfShape);
 }
 
 DfConfig read_df_config(const std::string &dir) {
   const shared::DflashConfig parsed = shared::read_dflash_config(dir, kDfShape);
   DfConfig c{};
-  c.embd = parsed.embd;
-  c.heads = parsed.heads;
-  c.kv_heads = parsed.kv_heads;
-  c.ff = parsed.ff;
-  c.rope_base = parsed.rope_base;
+  c.embd = parsed.shape.embd;
+  c.heads = parsed.shape.heads;
+  c.kv_heads = parsed.shape.kv_heads;
+  c.ff = parsed.shape.ff;
+  c.rope_base = parsed.shape.rope_base;
   c.mask_token = parsed.mask_token;
   c.is_causal = parsed.is_causal;
   for (uint32_t k = 0; k < DF_LAYERS; k++) c.attention_inputs[k] = parsed.target_layer_ids[k] + 1;
@@ -58,10 +58,9 @@ void Model::init_dflash() {
   if (shape_.embd != dfc_.embd)
     throw std::runtime_error("DFlash 2 reads hidden states of " + std::to_string(dfc_.embd) +
                              " values; the model's are " + std::to_string(shape_.embd));
-  if (dfc_.heads % ncards_ || dfc_.kv_heads % ncards_ || dfc_.ff % ncards_)
-    throw std::runtime_error("DFlash 2 does not split over these cards");
+  kDfShape.validate_cards(ncards_);
   dfc_.check_target_layers(shape_.layers);
-  if (dfc_.mask_token < 0 || (uint32_t)dfc_.mask_token >= shape_.vocab)
+  if ((uint32_t)dfc_.mask_token >= shape_.vocab)
     throw std::runtime_error("DFlash 2's mask token is outside the model's vocabulary");
   df_on_ = true;
   dfcplan_ = static_cast<DraftPlan *>(rt_->alloc_host(sizeof(DraftPlan)));
@@ -85,7 +84,7 @@ void Model::load_dflash(Card &card) {
   D.vocab = df_vocab_.slice(card.vocab0, card.vocab_n);
   if (!df_vocab_.ids.empty() && D.vocab.count)
     D.token_ids = upload<uint32_t>(card, df_vocab_.ids.data() + D.vocab.offset, D.vocab.count * sizeof(uint32_t));
-  const shared::DflashFile file(opt_.draft_dir, &kDfShape);
+  const shared::DflashFile file(opt_.draft_dir, kDfShape);
   const size_t part_floats = (size_t)(dfc_.heads / ncards_) * DF_SPLITS * DF_PART;
   shared::df_load_card<uint16_t>(
       D, file, kDfShape, card.c, ncards_, DF_FEAT, DF_KP, DF_RING, opt_.slots, part_floats,

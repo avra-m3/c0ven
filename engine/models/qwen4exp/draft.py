@@ -16,10 +16,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engine.models.shared.dflash import (
-    DFLASH_FILES,
     DFLASH_RING,
+    DraftKind,
     read_dflash_shapes,
-    split_layout_error,
+    require_dflash_or_mtp,
 )
 
 if TYPE_CHECKING:
@@ -51,14 +51,10 @@ IQ4_NL_BLOCK = (32, 18)
 def read_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
     """Each tensor's shape the core loads: from DFlash 2's `model.safetensors` header, leaving out the candidate
     selector's, or from the MTP layer's `mtp-manifest.json`, a map of names."""
-    if (directory / DFLASH_FILES[0]).is_file():
+    kind = require_dflash_or_mtp(directory)
+    if kind is DraftKind.DFLASH:
         return read_dflash_shapes(directory)
-    f = directory / "mtp-manifest.json"
-    if f.is_file():
-        return {n: tuple(t["shape"]) for n, t in json.loads(f.read_text()).items()}
-    if (directory / "dflash-manifest.json").is_file():
-        raise split_layout_error(directory)
-    raise FileNotFoundError(f"no drafter in {directory}")
+    return {n: tuple(t["shape"]) for n, t in json.loads((directory / "mtp-manifest.json").read_text()).items()}
 
 
 def draft_kv_cell(shapes: dict[str, tuple[int, ...]], attention_kv: int) -> int:
