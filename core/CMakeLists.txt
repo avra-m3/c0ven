@@ -21,6 +21,7 @@ add_library(engine_core STATIC
   models/open.cpp
   models/shared/dflash_drafter.cpp
   models/shared/dflash_loader.cpp
+  models/shared/dflash_runtime.cpp
   models/shared/expert_movement.cpp
   models/shared/mtp_drafter.cpp
   models/shared/qwen-family/groups.cpp
