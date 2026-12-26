@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace engine::shared {
@@ -78,5 +79,37 @@ std::vector<RefillChoice> plan_cache_refills(uint32_t layers, uint32_t experts, 
 // unmapping the tail blocks of a layer's cache.
 std::vector<SlotMove> compact_evicted_slots(uint32_t old_slots, uint32_t new_slots, std::span<const int32_t> slot_of,
                                             std::span<const uint32_t> victims);
+
+
+// Unified 2-tier (GPU/host) and 3-tier (GPU/host/disk) expert placement descriptor for swap planning.
+enum class ExpertTier : uint8_t { gpu, host, disk };
+
+struct SwapTables {
+  std::vector<int32_t> slot_of;
+  std::vector<uint8_t> eligible_in;
+  std::vector<std::span<const int32_t>> spans;
+};
+
+// Build dense slot_of spans and eligible_in mask (host-tier experts only) from a model's residency callback
+// `entry(layer, expert) -> std::pair<ExpertTier, int32_t>`.
+template <class EntryFn>
+SwapTables build_swap_tables(uint32_t layers, uint32_t experts, EntryFn &&entry) {
+  SwapTables out;
+  out.slot_of.assign(size_t(layers) * experts, -1);
+  out.eligible_in.assign(size_t(layers) * experts, 0);
+  out.spans.resize(layers);
+  for (uint32_t l = 0; l < layers; ++l) {
+    const size_t base = size_t(l) * experts;
+    for (uint32_t e = 0; e < experts; ++e) {
+      const auto [tier, slot] = entry(l, e);
+      if (tier == ExpertTier::gpu)
+        out.slot_of[base + e] = slot;
+      else if (tier == ExpertTier::host)
+        out.eligible_in[base + e] = 1;
+    }
+    out.spans[l] = std::span<const int32_t>(out.slot_of.data() + base, experts);
+  }
+  return out;
+}
 
 }  // namespace engine::shared
