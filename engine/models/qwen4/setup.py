@@ -18,7 +18,7 @@ from engine.models.qwen_family import (
     read_draft_shapes,
     vision_file,
 )
-from engine.models.shared.dflash import DFLASH_FILES, dflash_hidden_size
+from engine.models.shared.dflash import DraftKind, dflash_hidden_size, require_dflash_or_mtp
 from engine.scheduler import CheckpointRule
 
 __all__ = ["SUPPORTS_KV_DISK", "checkpoint_rule", "draft_dir", "open_config", "planning_cards", "vision_file"]
@@ -50,8 +50,7 @@ def open_config(
     table = table_of(model, table_cache)
     options = replace(options, cards=min(2, options.cards), draft=draft is not None)
     width = table.field(f"{table.architecture}.embedding_length")
-    weights_file, _ = DFLASH_FILES
-    if draft is not None and draft.is_dir() and (draft / weights_file).is_file():
+    if draft is not None and draft.is_dir() and require_dflash_or_mtp(draft) is DraftKind.DFLASH:
         hidden = dflash_hidden_size(draft)
         if hidden != width:
             raise PlanError(f"DFlash hidden_size {hidden!r} does not match Qwen4 embedding width {width}")

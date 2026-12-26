@@ -28,11 +28,13 @@ constexpr shared::DflashShape kDfShape{
 }  // namespace
 
 std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &name, size_t elements) {
-  return shared::read_dflash_tensor(dir, name, elements);
+  return shared::read_dflash_tensor(dir, name, elements, kDfShape);
 }
 
 DfConfig read_df_config(const std::string &dir) {
   const shared::DflashConfig parsed = shared::read_dflash_config(dir, kDfShape);
+  if (parsed.is_causal)
+    throw std::runtime_error("qwen4exp DFlash 2 does not support causal draft blocks (is_causal: true)");
   DfConfig c{};
   c.mask_token = parsed.mask_token;
   for (uint32_t k = 0; k < DF_LAYERS; k++) c.targets[k] = parsed.target_layer_ids[k];
@@ -47,10 +49,10 @@ void Model::init_dflash() {
                              " values; the model's are " + std::to_string(shape_.embd));
   dfc_ = read_df_config(opt_.draft_dir);
   for (uint32_t k = 0; k < DF_LAYERS; k++)
-    if (dfc_.targets[k] >= shape_.layers || (k && dfc_.targets[k] <= dfc_.targets[k - 1]))
+    if (dfc_.targets[k] >= shape_.layers)
       throw std::runtime_error("DFlash 2 reads layer " + std::to_string(dfc_.targets[k]) + "; the model has " +
-                               std::to_string(shape_.layers) + ", and the layers have to rise");
-  if (dfc_.mask_token < 0 || (uint32_t)dfc_.mask_token >= shape_.vocab)
+                               std::to_string(shape_.layers));
+  if ((uint32_t)dfc_.mask_token >= shape_.vocab)
     throw std::runtime_error("DFlash 2's mask token is outside the model's vocabulary");
   df_on_ = true;
   const uint32_t C = last_width();
@@ -78,7 +80,7 @@ void Model::init_dflash() {
 
 void Model::load_dflash(Card &card) {
   card.df = std::make_unique<DfCard>();
-  const shared::DflashFile file(opt_.draft_dir);
+  const shared::DflashFile file(opt_.draft_dir, kDfShape);
   constexpr size_t splits = (DF_WINDOW + STEP_MAX_RUN + 63) / 64;
   const size_t part_floats = (size_t)(DF_H / card.C) * splits * (DF_D + 2);
   shared::df_load_card<float>(
