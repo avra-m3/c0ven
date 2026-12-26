@@ -26,6 +26,7 @@
 #include "models/qwen4exp/mtp_shape.h"
 #include "models/qwen4exp/shape.h"
 #include "models/shared/dflash_drafter.h"
+#include "models/shared/kv_vm.h"
 #include "models/shared/mtp_drafter.h"
 #include "models/shared/qwen-family/mrope.h"
 #include "models/shared/qwen-family/ngram.h"
@@ -305,11 +306,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void choose_swaps(const std::vector<float> &use, uint32_t max_swaps);
   void settle_moves();
   // Sharing the cards' memory between the KV pool and the expert cache (kv_share.cpp).
-  struct Region {  // a reserved range of addresses: its first `fixed` bytes backed for good, then blocks as needed
-    uint8_t *va = nullptr;
-    uint64_t fixed = 0;
-    std::vector<ze_physical_mem_handle_t> blocks;
-  };
+  using Region = shared::VmRegion<ze_physical_mem_handle_t>;
   struct Evict {  // a layer's part in giving cache memory to the KV
     uint32_t l, take;              // the layer, and the blocks of each card it gives up
     uint32_t first;                // the staging position of the first victim
@@ -334,10 +331,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // The blocks' maps and unmaps that map_cache, grow_kv and shrink_kv queued: made now, or on a thread beside the
   // next steps when no list reads the memory they touch. finish_remap waits for that thread; reap_remap only if
   // it is done.
-  struct VmOp {
-    uint8_t *va;
-    ze_physical_mem_handle_t block;  // null: unmap the block at va
-  };
+  using VmOp = shared::VmOp<ze_physical_mem_handle_t>;
   void run_vm(bool beside);
   void finish_remap();
   void reap_remap();
