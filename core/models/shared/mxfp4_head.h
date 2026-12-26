@@ -76,12 +76,21 @@ inline void build_from_bf16(ze::List &q, ze::Library &lib, uint32_t card, const 
            (blocks + 3u) / 4u, 1, 1, 64);
 }
 
+// A multi-slot DFlash pass can have more tokens than the head has accumulators.
+template <class Launch>
+void head_batches(uint32_t ntok, const uint8_t *a8, uint32_t stride, float *logits, uint32_t rows, Launch launch) {
+  for (uint32_t t = 0; t < ntok; t += MXFP4_HEAD_TOKENS)
+    launch(a8 + size_t(t) * stride, std::min<uint32_t>(ntok - t, MXFP4_HEAD_TOKENS), logits + size_t(t) * rows);
+}
+
 inline void launch_a8(ze::List &q, ze::Library &lib, uint32_t card, const uint8_t *packed, uint32_t rows,
                       uint32_t K, const uint8_t *a8, uint32_t ntok, float *logits) {
   const uint32_t in_blocks = K / 32u, in_stride = K + K / 8u;
-  q.launch(lib.get(card, "moe_mxfp4_g1", "mv_mxfp4_head"),
-           {packed, rows, in_blocks, a8, K, in_stride, ntok, logits},
-           rows / MOE_WG_ROWS, 1, 1, 16u * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, 1));
+  auto kernel = lib.get(card, "moe_mxfp4_g1", "mv_mxfp4_head");
+  head_batches(ntok, a8, in_stride, logits, rows, [&](const uint8_t *x, uint32_t n, float *y) {
+    q.launch(kernel, {packed, rows, in_blocks, x, K, in_stride, n, y},
+             rows / MOE_WG_ROWS, 1, 1, 16u * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, 1));
+  });
 }
 
 inline void launch_from_bf16(ze::List &q, ze::Library &lib, uint32_t card, const uint8_t *packed, uint32_t rows,
