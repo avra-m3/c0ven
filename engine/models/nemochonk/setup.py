@@ -7,11 +7,11 @@ from pathlib import Path
 
 from engine.api.interface import PAGE_CELLS, OpenConfig, Tensor
 from engine.memory_plan import MemoryPlan, PlanError, PlanOptions
-from engine.models import effective_cpu_workers
 from engine.models.nemochonk.memory import MAX_CONTEXT, memory_plan, model_memory
 from engine.models.nemochonk.placement import routing_profile
 from engine.models.nemochonk.split import split_of
 from engine.models.nemochonk.tensors import read_table
+from engine.models.shared.setup import build_open_config
 from engine.scheduler import CheckpointRule, every_16k
 
 __all__ = [
@@ -86,7 +86,6 @@ def open_config(
         raise PlanError("NemoChonk needs one or two cards")
     if options.context % PAGE_CELLS or options.context > MAX_CONTEXT:
         raise PlanError(f"Nano context must be a multiple of {PAGE_CELLS} up to {MAX_CONTEXT}")
-    workers = effective_cpu_workers(cpu_workers)
     try:
         table = read_table(model, draft=draft is not None)
         memory = model_memory(table, options.cards)
@@ -101,27 +100,21 @@ def open_config(
         options = replace(options, context=memory.trained_context)
     mp = memory_plan(memory, options, prompt_chunk=_prompt_chunk)
     limit = mp.ordinary_host_limit if options.hugetlb_pool is not None else None
-    config = OpenConfig(
+    config = build_open_config(
         shard_paths=tuple(map(str, table.shard_paths)),
         tensors=tensors,
-        slots=options.slots,
-        max_context=options.context,
-        pages=mp.pages,
-        checkpoints=options.checkpoints,
-        kv_resident_cells=mp.kv_resident_cells,
-        experts_cached=mp.experts_cached,
-        cpu_workers=workers,
+        options=options,
+        mp=mp,
         eos_ids=(2,),  # </s> in the checkpoint's Tekken v15 special tokens
         vocab_size=table.params["vocab_size"],
         deterministic=deterministic,
-        hugetlb_arena=options.hugetlb_pool is not None,
-        kv_hugetlb=options.kv_hugetlb,
-        checkpoint_hugetlb=options.checkpoint_hugetlb,
-        huge_fallback_bytes=None if limit is None else limit - mp.host_bytes,
+        cpu_workers=cpu_workers,
+        max_context=options.context,
         max_cards=options.cards,
+        ordinary_host_limit=limit,
+        draft_dir=str(Path(table.shard_paths[0]).parent) if draft is not None else "",
         fixed_placement=True,
         prompt_chunk=_prompt_chunk(options.context),
-        draft_dir=str(Path(table.shard_paths[0]).parent) if draft is not None else "",
         private_prefix_tail=draft is not None,
         routing_profile=routing_profile(mp, table),
     )

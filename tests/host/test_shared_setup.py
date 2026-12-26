@@ -1,0 +1,46 @@
+"""Tests for shared OpenConfig assembly in engine/models/shared/setup.py."""
+
+from __future__ import annotations
+
+import pytest
+
+from engine.memory_plan import GIB, PlanOptions
+from engine.models.qwen4exp.setup import memory_plan
+from engine.models.qwen4exp.tensors import from_tsv
+from engine.models.shared.setup import build_open_config
+
+
+def test_build_open_config_sets_hugetlb_and_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENGINE_CPU_WORKERS", "12")
+    options = PlanOptions(
+        slots=2,
+        context=4096,
+        usable_vram=22 * GIB,
+        checkpoints=4,
+        hugetlb_pool=8 * GIB,
+        host_memory=96 * GIB,
+    )
+    mp = memory_plan(from_tsv(), options)
+    ordinary_limit = mp.host_bytes + 6 * GIB
+    cfg = build_open_config(
+        shard_paths=("/models/a.safetensors",),
+        tensors=(),
+        options=options,
+        mp=mp,
+        eos_ids=(2,),
+        vocab_size=262144,
+        deterministic=True,
+        cpu_workers=16,
+        max_context=4096,
+        max_cards=2,
+        ordinary_host_limit=ordinary_limit,
+        fixed_placement=True,
+        prompt_chunk=2368,
+        private_prefix_tail=True,
+    )
+    assert cfg.cpu_workers == 12
+    assert cfg.hugetlb_arena is True
+    assert cfg.huge_fallback_bytes == 6 * GIB
+    assert cfg.fixed_placement is True
+    assert cfg.prompt_chunk == 2368
+    assert cfg.private_prefix_tail is True

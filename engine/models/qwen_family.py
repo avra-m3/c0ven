@@ -14,7 +14,6 @@ from typing import cast
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS, OpenConfig, SplitKind, Tensor
 from engine.memory_plan import MIB, MemoryPlan, ModelMemory, PlanOptions, host_limit
-from engine.models import effective_cpu_workers
 from engine.models.qwen4exp import numbers
 from engine.models.qwen4exp.draft import (
     Q8_BLOCK,
@@ -27,6 +26,7 @@ from engine.models.qwen4exp.draft import (
 )
 from engine.models.qwen4exp.tensors import Category, FileTensor, LayerKind, TensorTable, from_gguf_cached
 from engine.models.shared.dflash import find_dflash_dir
+from engine.models.shared.setup import build_open_config
 
 CPU_WORKERS = 16
 """One per core of the test machine's 7945HX (DESIGN.md, section 9): the count when the host is not read (the mock and
@@ -616,26 +616,19 @@ def open_from_plan(
         else ()
     )
     limit = host_limit(mp.options) if options.hugetlb_pool is not None else None
-    config = OpenConfig(
+    config = build_open_config(
         shard_paths=tuple(str(p) for p in table.shard_paths),
         tensors=tensors,
-        slots=options.slots,
-        max_context=mp.options.context,
-        pages=mp.pages,
-        checkpoints=options.checkpoints,
-        kv_resident_cells=mp.kv_resident_cells,
-        experts_cached=mp.experts_cached,
-        cpu_workers=effective_cpu_workers(cpu_workers),
+        options=options,
+        mp=mp,
         eos_ids=table.eos_ids,
         vocab_size=table.vocab,
         deterministic=deterministic,
+        cpu_workers=cpu_workers,
+        max_context=mp.options.context,
+        max_cards=mp.cards,
+        ordinary_host_limit=limit,
         draft_dir=str(draft) if draft is not None else "",
         ngram_in_ram=options.ngram_in_ram,
-        hugetlb_arena=options.hugetlb_pool is not None,
-        huge_fallback_bytes=None if limit is None else limit - mp.host_bytes,
-        ngram_hugetlb=options.ngram_hugetlb,
-        kv_hugetlb=options.kv_hugetlb,
-        checkpoint_hugetlb=options.checkpoint_hugetlb,
-        max_cards=mp.cards,
     )
     return config, mp
