@@ -386,7 +386,7 @@ ReplayRun replay_case(Model &m, Trace *trace) {
     m.set_pages(s, npp - 1, &pages.back(), 1);
   }
   constexpr uint32_t prefix = nemochonk::MQA::budget - 3;
-  std::vector<int32_t> tokens(prefix + 4);
+  std::vector<int32_t> tokens(prefix + 5);
   std::iota(tokens.begin(), tokens.end(), 100);
   std::array<uint32_t, 2> pos{};
   auto reject_unmapped = [&] {
@@ -444,6 +444,7 @@ ReplayRun replay_case(Model &m, Trace *trace) {
   step({1}, true);
   step({0, 1}, true);   // Last dense position.
   step({1, 0}, false);  // One sparse row forces a fresh recording.
+  step({0, 1}, true);   // Reuse the sparse list with the slots reversed.
   step({1}, true);
   if (!trace) {
     require(fresh_misses && cached_misses, "need real expert misses on both fresh and cached decode");

@@ -443,8 +443,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         moe_ms = total.wall_ms;
         std::fprintf(stderr, "NANO_CHAIN pos=%u slot=%u record_ms=%.6f submit_ms=%.6f service_ms=%.6f "
                              "await_ms=%.6f requests=%u rounds=%u rows=%u window=%u\n",
-                     pos, slot, timing.record, timing.submit, timing.service, timing.await, Moe::layers, 73u, n,
-                     batch->window);
+                     pos, slot, timing.record, timing.submit, timing.service, timing.await, Moe::layers,
+                     is_sparse ? Moe::rounds : 73u, n, batch->window);
         std::fprintf(stderr,
                      "NANO_BENCH pos=%u slot=%u rows=%u prompt=0 wall_ms=%.6f non_moe_ms=%.6f (gdp=0.0 mqa=0.0 dense=0.0) moe_ms=%.6f "
                      "host_wait_ms=%.6f moe_host_wait_ms=0.000000 waits=%zu traced=0 launches=0 dropped=0 "
