@@ -138,7 +138,7 @@ std::vector<RefillChoice> plan_cache_refills(uint32_t layers, uint32_t experts, 
       const Side &sd = side[l];
       if (sd.next == sd.hot.size()) continue;
       const uint32_t g = layer_group[l];
-      if (sd.empty.empty() && (spare[g] == 0 || slots_for(l, sd.blocks + 1) == slots_for(l, sd.blocks))) continue;
+      if (sd.empty.empty() && (spare[g] == 0 || slots_for(l, sd.blocks + spare[g]) == slots_for(l, sd.blocks))) continue;
       if (best < 0 || use[(size_t)l * experts + sd.hot[sd.next]] >
                           use[(size_t)best * experts + side[best].hot[side[best].next]])
         best = (int)l;
@@ -146,9 +146,13 @@ std::vector<RefillChoice> plan_cache_refills(uint32_t layers, uint32_t experts, 
     if (best < 0) break;
     Side &sd = side[best];
     if (sd.empty.empty()) {
-      const uint32_t s0 = slots_for(best, sd.blocks), s1 = slots_for(best, sd.blocks + 1);
-      sd.blocks++;
-      spare[layer_group[best]]--;
+      // A slot can span several blocks. Charge only up to the first block that completes one.
+      const uint32_t s0 = slots_for(best, sd.blocks);
+      uint32_t s1;
+      do {
+        --spare[layer_group[best]];
+        s1 = slots_for(best, ++sd.blocks);
+      } while (s1 == s0);
       for (uint32_t s = s1; s-- > s0;) sd.empty.push_back((int32_t)s);
     }
     out.push_back({(uint32_t)best, sd.hot[sd.next++], sd.empty.back()});

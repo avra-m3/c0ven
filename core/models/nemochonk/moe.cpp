@@ -244,6 +244,9 @@ struct Moe::Impl {
               p.cache[1] = e.data1;
             }
           }
+          // A VM layer with no resident expert can gain slot zero after the list is recorded.
+          if (w.vm_backed() && !p.cache[0])
+            for (unsigned c = 0; c < 2; ++c) p.cache[c] = w.vm_cache_regions(c).at(i).va;
           max_host = std::max(max_host, hcount);
           max_disk = std::max(max_disk, dcount);
         }
@@ -354,6 +357,14 @@ struct Moe::Impl {
     prefetched.active = true;
   }
 
+  void note_routes(std::span<const ResidentExpert> entries, uint32_t n, bool prompt) {
+    auto *counts = prompt ? prompt_use_ : use_;
+    if (!counts) return;
+    // Routing scores follow placement order, not the model's layer numbers.
+    const auto i = uint32_t((entries.data() - weights.experts.data()) / N);
+    shared::note_routing_ids(*counts, i, N, ids, n * K, 1.0f);
+  }
+
   MoeTimes run_prefetched(uint32_t layer, uint32_t n, std::span<const IO> io) {
     const auto start = Clock::now();
     prefetched.active = false;
@@ -457,6 +468,7 @@ struct Moe::Impl {
       t.staged_gpu_ms = std::max(t.staged_gpu_ms, staged);
       t.gpu_ms = std::max(t.gpu_ms, (t.gpu ? elapsed(lane(c).ts) : 0) + staged);
     }
+    note_routes(entries, n, true);
     if (routes) {
       auto &rows = routes->layers[layer];
       for (uint32_t j = 0; j < n * K; ++j) ++rows.prompt[ids[j]];
@@ -514,14 +526,6 @@ struct Moe::Impl {
       const auto id = uint32_t(ids[j]);
       if (id >= N) throw std::runtime_error("router ID out of range");
       const auto &e = entries[id];
-      if (!draft && (use_ || prompt_use_)) {
-        const size_t base_idx = size_t(&entries.front() - weights.experts.data());
-        const uint32_t li = uint32_t(base_idx / N);
-        if (prompt && prompt_use_)
-          shared::note_routing_ids(*prompt_use_, li, N, &ids[j], 1, 1.0f);
-        else if (!prompt && use_)
-          shared::note_routing_ids(*use_, li, N, &ids[j], 1, 1.0f);
-      }
       on_host[j] = !prompt && e.tier != Tier::gpu;
       if (e.tier != Tier::gpu) {
         jobs.push_back({j / K, id, j % K});
@@ -642,6 +646,7 @@ struct Moe::Impl {
     }
     t.gpu_ms += t.staged_gpu_ms;
     if (!prompt) measure_misses(t, stats, launch, join);
+    if (!draft) note_routes(entries, n, prompt);
     if (routes) {
       auto &rows = routes->layers[layer];
       auto &selected = prompt ? rows.prompt : rows.decode;
