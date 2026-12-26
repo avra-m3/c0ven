@@ -15,8 +15,7 @@ from pathlib import Path
 import protocol
 from engine.api.mock import CARD_MEMORY
 from engine.memory_plan import PlanError, PlanOptions
-from engine.models.select import file_family
-from engine.process import model_module
+from engine.process import architecture, model_module
 
 ARCH = "qwen4exp"
 """The architecture of the committed tensor table, planned when no --model is given."""
@@ -24,7 +23,7 @@ ARCH = "qwen4exp"
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m tools.plan", description=(__doc__ or "").splitlines()[0])
-    p.add_argument("--model", type=Path, help="the GGUF file (any shard)")
+    p.add_argument("--model", type=Path, help="the GGUF file (any shard), or Nano's checkpoint directory")
     p.add_argument("--arch", help=f"the architecture; default: the --model file's, else {ARCH}")
     p.add_argument("--slots", type=int, default=1)
     p.add_argument("--context", type=int, default=0, help="tokens per slot; default: the model's context length")
@@ -33,7 +32,7 @@ def main(argv: list[str] | None = None) -> int:
         "--kv-tokens", type=protocol.tokens, default=0, help="the KV pool the slots share; default: slots x context"
     )
     args = p.parse_args(argv)
-    arch = file_family(args.model, args.arch) if args.model is not None else (args.arch or ARCH)
+    arch = architecture(args.model, args.arch) if args.model is not None else (args.arch or ARCH)
     setup = model_module(arch)
     options = PlanOptions(
         usable_vram=CARD_MEMORY,
@@ -43,7 +42,7 @@ def main(argv: list[str] | None = None) -> int:
         kv_tokens=args.kv_tokens,
     )
     try:
-        draft = setup.draft_dir(args.model) if args.model is not None else None
+        draft = setup.draft_dir(args.model, cards=options.cards) if args.model is not None else None
         _, plan = setup.open_config(args.model, options, draft=draft)
     except PlanError as exc:
         print(f"does not fit: {exc}")

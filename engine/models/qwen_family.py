@@ -14,6 +14,7 @@ from typing import cast
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS, OpenConfig, SplitKind, Tensor
 from engine.memory_plan import MIB, MemoryPlan, ModelMemory, PlanOptions, host_limit
+from engine.models import effective_cpu_workers
 from engine.models.qwen4exp import numbers
 from engine.models.qwen4exp.draft import (
     DFLASH_FILES,
@@ -140,8 +141,13 @@ def decoder_table(table: TensorTable) -> TensorTable:
     return replace(table, tensors=tuple(t for t in table.tensors if t.layer < layers))
 
 
-def draft_dir(model: Path, table_cache: Path | None = None) -> Path | None:
-    """The drafter for `model`: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
+def planning_cards(available: int) -> int:
+    """Pass all available cards to the setup that chooses the tensor split. Zero means no cards were read."""
+    return available
+
+
+def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
+    """The drafter for `model` on any card count: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
     (MODEL_FILES.md, "The DFlash 2 drafter"), else `model` when the GGUF embeds an MTP block, else `mtp/` with its
     manifest (MODEL_FILES.md, "The MTP layer"), else None. A `dflash/` that holds only the split layout
     (`dflash-manifest.json`) raises FileNotFoundError."""
@@ -622,7 +628,7 @@ def open_from_plan(
         checkpoints=options.checkpoints,
         kv_resident_cells=mp.kv_resident_cells,
         experts_cached=mp.experts_cached,
-        cpu_workers=int(os.environ.get("ENGINE_CPU_WORKERS", cpu_workers)),
+        cpu_workers=effective_cpu_workers(cpu_workers),
         eos_ids=table.eos_ids,
         vocab_size=table.vocab,
         deterministic=deterministic,

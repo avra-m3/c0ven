@@ -1,9 +1,12 @@
-"""The model architectures. Each `models/<arch>/setup.py` is a `ModelSetup`; the engine process finds it by the GGUF's
-`general.architecture` (ADR-0024, item 3; ADR-0060)."""
+"""Each `models/<arch>/setup.py` is a `ModelSetup`, selected by GGUF `general.architecture`
+or the safetensors checkpoint parameters (ADR-0024, item 3; ADR-0060)."""
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Protocol
+
+from engine.memory_plan import PlanError
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -13,8 +16,34 @@ if TYPE_CHECKING:
     from engine.scheduler import CheckpointRule
 
 
+def effective_cpu_workers(default: int) -> int:
+    """Read ENGINE_CPU_WORKERS or use default. Zero selects the core's default.
+    Raise PlanError unless the effective count fits the ABI's unsigned 32-bit field."""
+    override = os.environ.get("ENGINE_CPU_WORKERS")
+    try:
+        workers = default if override is None else int(override)
+    except ValueError as exc:
+        raise PlanError("CPU workers: ENGINE_CPU_WORKERS must be an integer") from exc
+    if not 0 <= workers < 2**32:
+        raise PlanError("CPU workers must fit an unsigned 32-bit count")
+    return workers
+
+
+def safetensors_architecture(model: Path) -> str:
+    """Identify an indexed checkpoint by its parameters. Reject unknown directories, indexes and shards."""
+    from engine.models.nemochonk.tensors import recognize  # noqa: PLC0415
+
+    if recognize(model):
+        return "nemochonk"
+    raise ValueError(f"unsupported safetensors checkpoint: {model}")
+
+
 class ModelSetup(Protocol):
     """What the engine process and `tools/plan.py` take from a model's setup module."""
+
+    def planning_cards(self, available: int) -> int:
+        """How many of the first `available` cards to pass to planning. Zero means no cards were read."""
+        ...
 
     def open_config(
         self,
@@ -26,14 +55,14 @@ class ModelSetup(Protocol):
         *,
         cpu_workers: int = ...,
     ) -> tuple[OpenConfig, MemoryPlan]:
-        """The config for `open` and the memory plan it holds. model: any shard of the GGUF, or None for the mock and
-        the reference, which need no tensors. draft: the drafter's path, or None for no drafting. table_cache: a
+        """The config for `open` and the memory plan it holds. model: a shard, safetensors directory or index, or
+        None for the mock and reference. draft: the drafter's path, or None for no drafting. table_cache: a
         directory keeping the tensor table between starts, or None. cpu_workers: the CPU's expert workers. Raises
         PlanError when the options do not fit."""
         ...
 
-    def draft_dir(self, model: Path, table_cache: Path | None = None) -> Path | None:
-        """The drafter for `model`, a directory or the model GGUF itself when it embeds an MTP block; None: none."""
+    def draft_dir(self, model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
+        """The drafter for `model` on this many cards, or None. Embedded drafts use the model's own path."""
         ...
 
     def vision_file(self, model: Path) -> Path | None:

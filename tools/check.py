@@ -552,6 +552,8 @@ class Client:
             "decode_policy": "complete",
             "sha": hashlib.sha256("".join(text).encode()).hexdigest()[:16],
         }
+        if os.getenv("CHECK_STREAM_TIMING") == "1":
+            rec.update(sent=sent, arrivals=arrivals, usage=usage)
         bad: list[str] = []
         if status != 200 or err:
             bad.append(f"status {status} {err or ''}".strip())

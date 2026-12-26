@@ -232,7 +232,7 @@ class EngineFacts:
     checkpoint_layout: int = 0
     """Opaque card-layout identifier for saved KV pages and slot state; zero for a fixed layout."""
     arena_huge_bytes: int = 0
-    """Arena bytes backed by reserved huge pages."""
+    """Bytes mapped for arena pieces in reserved huge pages, including unused tails."""
     kv_huge_bytes: int = 0
     """Streamed host KV payload bytes backed by reserved huge pages."""
     checkpoint_huge_bytes: int = 0

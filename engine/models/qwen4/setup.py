@@ -16,12 +16,13 @@ from engine.models.qwen_family import (
     draft_dir,
     model_memory,
     open_from_plan,
+    planning_cards,
     read_draft_shapes,
     vision_file,
 )
 from engine.scheduler import CheckpointRule
 
-__all__ = ["checkpoint_rule", "draft_dir", "open_config", "vision_file"]
+__all__ = ["checkpoint_rule", "draft_dir", "open_config", "planning_cards", "vision_file"]
 
 
 # Fixed working bytes past the reserve and native weights.

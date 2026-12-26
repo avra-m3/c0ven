@@ -34,20 +34,20 @@ import protocol
 from engine import fit, host
 from engine.api import abi
 from engine.api.interface import CORE_RESERVE, IMAGE_PATCH_BYTES, Engine, EngineError, EngineFacts, Image, OpenConfig
-from engine.gguf_files import shard_paths
 from engine.memory_plan import (
     GIB,
     MemoryPlan,
     PlanError,
     PlanOptions,
-    host_limit,
+    model_files,
     ngram_auto,
     read_working,
     working_file,
     write_working,
 )
-from engine.models import ModelSetup
+from engine.models import ModelSetup, safetensors_architecture
 from engine.models.select import file_family
+from engine.safetensors import is_safetensors
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
 from engine.seqstate.disk import DiskTier
 from engine.timing import CostModel
@@ -142,9 +142,18 @@ class State(Enum):
     ASLEEP = "asleep"
 
 
-def architecture(model: Path) -> str:
-    """The model implementation selected by the first shard's architecture and embedding width. `model` is any shard."""
-    return file_family(model)
+def architecture(model: Path, hint: str | None = None, cache: Path | None = None) -> str:
+    """Identify a GGUF shard or safetensors directory, index or shard. Exit on a conflicting architecture hint.
+    The optional cache holds the GGUF tensor table."""
+    if is_safetensors(model):
+        try:
+            result = safetensors_architecture(model)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(str(exc)) from exc
+        if hint is not None and hint != result:
+            raise SystemExit(f"{model}: --arch {hint!r} disagrees with the file (expected {result})")
+        return result
+    return file_family(model, hint, cache)
 
 
 def model_module(arch: str) -> ModelSetup:
@@ -198,7 +207,8 @@ def ngram_placement(mode: str, plan: MemoryPlan, mem_total: int | None) -> tuple
         case "on":
             return True, 0
         case "auto":
-            return ngram_auto(plan, mem_total)
+            # A model without an n-gram table (Nano) keeps none in RAM.
+            return ngram_auto(plan, mem_total) if plan.ngram_bytes else (False, 0)
         case _:
             return False, 0
 
@@ -206,7 +216,7 @@ def ngram_placement(mode: str, plan: MemoryPlan, mem_total: int | None) -> tuple
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="python -m engine", description=(__doc__ or "").splitlines()[0])
     p.add_argument("--backend", choices=BACKENDS, default="native")
-    p.add_argument("--model", type=Path, help="the GGUF file (any shard); needed by the native backend")
+    p.add_argument("--model", type=Path, help="GGUF shard or indexed safetensors checkpoint for the native backend")
     p.add_argument("--arch", help="the architecture, when there is no model file (mock, reference)")
     p.add_argument("--slots", type=int, default=1)
     p.add_argument("--context", type=int, default=0, help="tokens per slot; default: the model file's context length")
@@ -593,9 +603,9 @@ def main(argv: list[str] | None = None) -> int:
     if len(cards) > abi.MAX_CARDS:
         print(protocol.Error(None, abi.too_many_cards_error(len(cards))).encode(), flush=True)
         return 1
-    arch = args.arch if args.model is None else file_family(args.model, args.arch, args.table_cache)
+    arch = args.arch if args.model is None else architecture(args.model, args.arch, args.table_cache)
     model = model_module(arch)
-    used = cards
+    used = cards[: model.planning_cards(len(cards))]
     card_size = card_memory([c.memory for c in used], args.card_memory)
     if card_size is None and not native:
         from engine.api.mock import CARD_MEMORY  # noqa: PLC0415
@@ -619,7 +629,7 @@ def main(argv: list[str] | None = None) -> int:
         options = dataclasses.replace(options, huge_page=the_host.huge_page_size)
     draft: Path | None = None
     if native and not args.no_draft and args.model is not None:
-        draft = args.draft_dir or model.draft_dir(args.model, args.table_cache)
+        draft = args.draft_dir or model.draft_dir(args.model, args.table_cache, cards=options.cards)
     workers: dict[str, int] = {}
     if the_host is not None:
         n, source = the_host.cpu_workers()
@@ -707,6 +717,11 @@ def main(argv: list[str] | None = None) -> int:
 
     def check_hugetlb_fallback(facts: EngineFacts) -> str | None:
         fell_back = 0
+        if config.fixed_placement and plan.tiers is not None:
+            short = plan.arena_reserved_bytes - plan.arena_payload(facts.arena_huge_bytes)
+            if short > 0:
+                log.warning("--hugepages: %.2f GiB of arena payload fell back to ordinary memory", short / GIB)
+                fell_back += short
         if config.kv_hugetlb > 0 and facts.kv_huge_bytes == 0:
             log.warning(
                 "--hugepages: streamed KV fell back from reserved huge pages to ordinary pinned host memory (%.2f GiB)",
@@ -719,7 +734,7 @@ def main(argv: list[str] | None = None) -> int:
                 plan.checkpoint_reserved_bytes / GIB,
             )
             fell_back += plan.checkpoint_reserved_bytes
-        limit = host_limit(plan.options)
+        limit = plan.ordinary_host_limit
         if fell_back > 0 and limit is not None and plan.host_bytes + fell_back > limit:
             return (
                 f"huge-page fallback pushed ordinary host memory to {(plan.host_bytes + fell_back) / GIB:.1f} GiB, "
@@ -733,6 +748,16 @@ def main(argv: list[str] | None = None) -> int:
         config = dataclasses.replace(config, reserve_bytes=reserve)
     if vision is not None:
         config = dataclasses.replace(config, vision_path=str(vision))
+    if plan.tiers is not None:
+        log.info(
+            "placement bytes: card=%d host_limit=%s host_plan=%d experts device=%d arena=%d disk=%d",
+            plan.usable_vram,
+            options.host_memory,
+            plan.host_bytes,
+            plan.tiers.bytes_of(plan.tiers.vram),
+            plan.arena_bytes,
+            plan.tiers.bytes_of(plan.tiers.ssd),
+        )
     sched = SchedulerOptions(
         prompt_budget_ms=args.prompt_budget_ms, decode_share=args.decode_share, chunk_rows=args.chunk_rows
     )
@@ -747,7 +772,7 @@ def main(argv: list[str] | None = None) -> int:
         stdout=sys.stdout,
         info=lambda: {"backend": args.backend, "arch": arch, "experts_planned": str(plan.experts_per_layer)},
         swapout_limit_mib=args.swapout_limit_mib,
-        fit_report=(lambda facts: report(the_host, cards, plan, config.cpu_workers, facts, working=working))
+        fit_report=(lambda facts: report(the_host, used, plan, config.cpu_workers, facts, working=working))
         if the_host is not None
         else None,
         cost_file=cost,
@@ -783,12 +808,13 @@ def write_all(scheduler: Scheduler) -> None:
 
 
 def disk_identity(model: Path | None, facts: EngineFacts) -> str:
-    """The disk tier's subfolder for any shard of a model, engine version, card layout and context length.
-    With no model file, only those engine facts name it. Raise OSError if a model shard cannot be read."""
+    """The disk tier's subfolder for a model, engine version, card layout and context length.
+    With no model file, only those engine facts name it. Raise ValueError for an invalid index or shard name,
+    OSError if a model file cannot be read."""
     layout = f"{facts.version}-{facts.cards}-{facts.max_context}-{facts.checkpoint_layout:x}"
     if model is None:
         return layout
-    first, *rest = shard_paths(model)
+    first, *rest = model_files(model)
     stamps: list[str] = []
     for p in (first, *rest):
         st = p.stat()
