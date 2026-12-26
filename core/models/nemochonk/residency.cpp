@@ -254,7 +254,7 @@ void Residency::report_huge_pages(LoadInfo &info) const {
 }
 
 Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
-                     std::span<const SplitTensor> split, bool hugetlb_arena)
+                     std::span<const SplitTensor> split, bool hugetlb_arena, bool share_kv)
     : split_host(rt.ncards() == 2),
       arena_(gib, cpu::Arena::Policy::thp, host_budget(rt, plan, !split.empty(), hugetlb_arena), &pool_),
       reader_(w.paths), backing_(reader_, slots, slot_bytes) {
@@ -317,6 +317,7 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
     throw std::invalid_argument("unexpected Nano split tensor");
 
   cards_ = cards;
+  share_kv_ = share_kv;
   payload_bytes_ = payload;
   expert_strides_ = strides;
   layer_plans_ = plan;
@@ -330,6 +331,7 @@ void Residency::release_device(ze::Runtime &) {
   trunk.clear();
   trunk1.clear();
   device_.clear();
+  for (auto &v : vm_cache_floor_) v.clear();
   for (auto &e : experts)
     if (e.tier == Tier::gpu) {
       e.data = nullptr;
@@ -340,6 +342,10 @@ void Residency::release_device(ze::Runtime &) {
     e.data1 = nullptr;
   }
   asleep_ = true;
+}
+
+std::vector<shared::VmRegion<ze_physical_mem_handle_t>> Residency::vm_cache_regions(uint32_t card) const {
+  return vm_cache_floor_.at(card);
 }
 
 void Residency::reload_device(ze::Runtime &rt) {
@@ -397,11 +403,33 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
     if (rt.device_bytes(card) - before[card] != allocated) throw std::runtime_error("Nano trunk allocation mismatch");
   scratch.reset();
 
-  uint64_t gpu = 0, host = 0, disk = 0;
-  auto load_layer = [&](std::span<ResidentExpert> layer, const LayerPlan &p) {
+  if (share_kv_) {
+    vm_blk_ = rt.vm_block(0);
+    if (!vm_blk_) throw std::runtime_error("Nano share_kv needs nonzero VM block size");
+    for (uint32_t card = 1; card < cards; ++card)
+      if (rt.vm_block(card) != vm_blk_) throw std::runtime_error("Nano cards disagree on VM block size");
+    for (auto &v : vm_cache_floor_) v.clear();
+  }
+  uint64_t gpu = 0, gpu_alloc = 0, host = 0, disk = 0;
+  auto load_layer = [&](std::span<ResidentExpert> layer, const LayerPlan &p, bool is_target) {
     const auto card_bytes = packed / cards;
-    auto *cache = p.gpu ? allocate(0, p.gpu * card_bytes) : nullptr;
-    auto *cache1 = p.gpu && cards == 2 ? allocate(1, p.gpu * card_bytes) : nullptr;
+    uint8_t *cache = nullptr, *cache1 = nullptr;
+    if (share_kv_ && is_target) {
+      const uint64_t whole = shared::vm_cdiv(uint64_t(per_layer) * card_bytes, vm_blk_) * vm_blk_;
+      const uint64_t fixed = p.gpu ? shared::vm_cdiv(uint64_t(p.gpu) * card_bytes, vm_blk_) * vm_blk_ : 0;
+      for (uint32_t card = 0; card < cards; ++card) {
+        auto *va = static_cast<uint8_t *>(rt.vm_reserve(card, whole));
+        if (fixed) rt.vm_map(va, fixed, rt.vm_create(card, fixed));
+        vm_cache_floor_[card].push_back({va, fixed, {}});
+        if (card == 0) cache = va;
+        else cache1 = va;
+      }
+      gpu_alloc += fixed;
+    } else {
+      cache = p.gpu ? allocate(0, p.gpu * card_bytes) : nullptr;
+      cache1 = p.gpu && cards == 2 ? allocate(1, p.gpu * card_bytes) : nullptr;
+      gpu_alloc += p.gpu * card_bytes;
+    }
     if (first) {
       for (auto &e : layer) {
         if (e.tier == Tier::disk) {
@@ -448,10 +476,10 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
       }
     }
   };
-  if (!draft_experts.empty()) load_layer(draft_experts, {0, per_layer, 0, 0});
+  if (!draft_experts.empty()) load_layer(draft_experts, {0, per_layer, 0, 0}, false);
   size_t off = 0;
   for (const auto &p : layer_plans_) {
-    load_layer(std::span(experts).subspan(off, per_layer), p);
+    load_layer(std::span(experts).subspan(off, per_layer), p, true);
     off += per_layer;
   }
   // Loading continues on this context, so a failed free must abort it.
@@ -467,7 +495,7 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
     gpu_bytes_ = gpu;
   }
   for (uint32_t card = 0; card < cards; ++card) {
-    if (rt.device_bytes(card) - before[card] != allocated + gpu)
+    if (rt.device_bytes(card) - before[card] != allocated + gpu_alloc)
       throw std::runtime_error("Nano GPU residency byte mismatch");
     std::fprintf(stderr, "engine: Nano card %u bytes: trunk payload %" PRIu64 ", padding %" PRIu64
                          ", allocated %" PRIu64 "; packed experts GPU %" PRIu64 "\n",
