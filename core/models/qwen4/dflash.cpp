@@ -11,6 +11,7 @@
 #include "ggml-cpu.h"
 #include "models/qwen4/model_impl.h"
 #include "models/shared/dflash_loader.h"
+#include "models/shared/dflash_runtime.h"
 
 namespace engine::qwen4 {
 
@@ -300,70 +301,26 @@ DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> 
 }
 
 DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
-  const uint32_t nctx = dfcplan_->nrows;
-  uint32_t nb = 0;
-  for (uint32_t b = 0; b < nblocks; b++) {
-    if (blocks[b].n == 0 || blocks[b].slot >= opt_.slots) throw std::runtime_error("a block is empty or past the slots");
-    if (blocks[b].n > STEP_MAX_RUN) throw std::runtime_error("a block takes at most STEP_MAX_RUN rows");
-    for (uint32_t q = 0; q < b; q++)
-      if (blocks[q].slot == blocks[b].slot) throw std::runtime_error("a pass takes one block a sequence");
-    nb += blocks[b].n;
-  }
-  if (nb > STEP_MAX_ROWS) throw std::runtime_error("a pass's blocks take at most STEP_MAX_ROWS rows");
-  auto width = [](uint32_t n) {
-    uint32_t W = 1;
-    while (W < n) W *= 2;
-    return W;
-  };
-  if (nb) {
-    const GgufTensor &te = token_embedding_;
-    auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
-    uint32_t r = 0, h = 0;
-    for (uint32_t b = 0; b < nblocks; b++) {
-      const DfBlock &bk = blocks[b];
-      for (uint32_t j = 0; j < bk.n; j++, r++) {
-        const uint32_t pos = bk.pos + j;
-        uint32_t lo = std::max(dffirst_[bk.slot], pos + 1 > DF_WINDOW ? pos + 1 - DF_WINDOW : 0u);
-        lo = std::min(lo, bk.pos);
-        dfbplan_->rows[r] = {bk.slot, pos, r - j, bk.n, lo, j == 0 ? DRAFT_NO_HEAD : h++, {0, 0}};
-        const int32_t tok = j == 0 ? bk.token : dfc_.mask_token;
+  const GgufTensor &te = token_embedding_;
+  auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
+  return shared::df_submit_pass(
+      ncards_, opt_.slots, DF_WINDOW, dfc_.mask_token, dfc_.is_causal, dffirst_, dfcplan_->nrows, *dfbplan_,
+      std::span(blocks, nblocks), opt_.candidates, dtop_idx_, dtop_val_, dtop_n_,
+      [&](uint32_t r, int32_t tok) {
         to_float(te.data + (uint64_t)tok * te.row_bytes(), dfembed_ + (size_t)r * dfc_.embd, dfc_.embd);
-      }
-    }
-    dfbplan_->nrows = nb;
-    dfbplan_->nhead = nb - nblocks;
-    dfbplan_->causal = dfc_.is_causal ? 1u : 0u;
-  }
-  for (uint32_t i = 0; i < devents_->size(); i++) ZE_CHECK(zeEventHostReset((*devents_)[i]));
-  if (!nctx)
-    for (uint32_t c = 0; c < ncards_; c++) ZE_CHECK(zeEventHostSignal((*devents_)[2 * DF_LAYERS * ncards_ + c]));
-  const uint32_t ctx_width = width(nctx);
-  const uint32_t block_key = nb ? df_key(width(nb), width(std::max(nb - nblocks, 1u))) : 0;
-  const auto ctx_list = [&](uint32_t c) -> ze::List & { return *cards_[c]->df->ctx_lists.at(ctx_width); };
-  const auto block_list = [&](uint32_t c) -> ze::List & {
-    DfCard &d = *cards_[c]->df;
-    d.last = block_key;
-    return *d.block_lists.at(d.last);
-  };
-  shared::df_execute(ncards_, nctx, nb, ctx_list, block_list);
-  std::vector<std::vector<std::vector<Candidate>>> out(nblocks);
-  uint32_t r = 0;  // the head's rows
-  for (uint32_t b = 0; b < nblocks; b++) {
-    out[b].resize(blocks[b].n - 1);
-    for (uint32_t j = 1; j < blocks[b].n; j++, r++) {
-      auto &o = out[b][j - 1];
-      for (uint32_t c = 0; c < ncards_; c++) {
-        size_t base = ((size_t)c * STEP_MAX_ROWS + r) * opt_.candidates;
-        for (uint32_t i = 0; i < dtop_n_[c * STEP_MAX_ROWS + r]; i++)
-          o.push_back({(int32_t)df_vocab_.token(dtop_idx_[base + i]), dtop_val_[base + i]});
-      }
-      std::sort(o.begin(), o.end(), [](const Candidate &a, const Candidate &b) {
-        return a.logit != b.logit ? a.logit > b.logit : a.token < b.token;
-      });
-      if (o.size() > opt_.candidates) o.resize(opt_.candidates);
-    }
-  }
-  return out;
+      },
+      [&](bool empty_ctx) {
+        for (uint32_t i = 0; i < devents_->size(); i++) ZE_CHECK(zeEventHostReset((*devents_)[i]));
+        if (empty_ctx)
+          for (uint32_t c = 0; c < ncards_; c++) ZE_CHECK(zeEventHostSignal((*devents_)[2 * DF_LAYERS * ncards_ + c]));
+      },
+      [&](uint32_t c, uint32_t ctx_width) -> ze::List & { return *cards_[c]->df->ctx_lists.at(ctx_width); },
+      [&](uint32_t c, uint32_t block_key) -> ze::List & {
+        DfCard &d = *cards_[c]->df;
+        d.last = block_key;
+        return *d.block_lists.at(d.last);
+      },
+      [&](uint32_t raw) { return (int32_t)df_vocab_.token(raw); });
 }
 
 void Model::df_start(uint32_t slot, uint32_t first) {
