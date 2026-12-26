@@ -154,6 +154,7 @@ def open_config(
         ordinary_host_limit=limit,
         draft_dir=str(Path(table.shard_paths[0]).parent) if draft is not None else "",
         fixed_placement=True,
+        allow_swaps=True,
         prompt_chunk=_prompt_chunk(options.context),
         private_prefix_tail=draft is not None,
         routing_profile=routing_profile(mp, table),

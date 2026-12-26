@@ -178,6 +178,8 @@ class OpenConfig:
     """Rows per native prompt pass at most, a multiple of 64 that fits in uint32. Zero uses the core default."""
     fixed_placement: bool = False
     """Keep the cached experts fixed. No adaptive swaps, KV lending or CPU work on rare prompt experts (ADR-0105)."""
+    allow_swaps: bool = False
+    """Enable adaptive expert swaps even when fixed_placement disables KV lending."""
     routing_profile: bytes = b""
     """Model-specific placement data consumed at native open. Empty lets the core choose its profile."""
     draft_max: int = 0
