@@ -58,7 +58,7 @@ uint32_t Model::swap_round(uint32_t max_swaps, bool decay) {
       }
     if (!any) return 0;
   }
-  if (swap_bg_.joinable()) swap_bg_.join();
+  join_swap();
   const uint32_t applied = apply_round();
   bool chosen = false;
   if (share_) {
@@ -225,7 +225,6 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
     swap_buf_bytes_ = (uint64_t)std::max<size_t>(64, most) * max_w * slot_max;
     swap_buf_ = static_cast<uint8_t *>(rt_->alloc_host(swap_buf_bytes_));
   }
-  if (!swap_pool_) swap_pool_ = std::make_unique<Pool>(3);
   // A round that changes the staging records the prompt path's next copy list too: from the anonymous arena a
   // list costs a bind per copy to record and an unbind to free (docs/measurements/MEASUREMENTS.md#2026-10-17-swaps-keep-the-copies).
   // Swaps leave the staging's pieces where they are.
@@ -233,29 +232,18 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
   for (const auto &card : cards_) has_copy |= (card->pc && card->pc->copy);
   bool restage = !evict_next_.empty() && has_copy;
   for (const SwapPlan &w : swap_next_) restage |= w.out == kNoExpert && has_copy;
-  swap_busy_++;
-  swap_bg_ = std::thread([this, slot_max, max_w, restage, use = std::move(use), max_swaps,
-                          old = std::move(retired_)]() mutable {
+  auto prepare = [this, slot_max, max_w, restage, use = std::move(use), max_swaps,
+                  old = std::move(retired_)]() mutable {
     old.clear();
     if (max_swaps) choose_swaps(use, max_swaps);
-    std::vector<std::pair<uint32_t, uint32_t>> victims;  // (eviction, victim)
-    for (uint32_t v = 0; v < evict_next_.size(); v++)
-      for (uint32_t k = 0; k < evict_next_[v].victims.size(); k++) victims.push_back({v, k});
-    const uint64_t nw = swap_next_.size() * (max_w + 1);
-    swap_pool_->run(nw + victims.size(), [&](uint64_t i) {
-      if (i >= nw) {
-        const Evict &ev = evict_next_[victims[i - nw].first];
-        const uint32_t k = victims[i - nw].second;
-        fill_piece(ev.l, ev.victims[k], host_layers_[ev.l]->pieces[ev.first + k]);
-        return;
-      }
-      const size_t idx = i / (max_w + 1);
+    auto reads = eviction_reads();
+    for (const SwapPlan &w : swap_next_)
+      if (w.out != kNoExpert) reads.push_back(expert_read(w.l, w.out, w.piece));
+    swap_reads_->run(reads, ngram_->priority(), qwen_family::SwapReads::Mode::background,
+                     swap_next_.size() * max_w, [&](uint64_t i) {
+      const size_t idx = i / max_w;
       const SwapPlan &w = swap_next_[idx];
-      const uint32_t k = (uint32_t)(i % (max_w + 1));
-      if (k == max_w) {
-        if (w.out != kNoExpert) fill_piece(w.l, w.out, w.piece);
-        return;
-      }
+      const uint32_t k = (uint32_t)(i % max_w);
       const uint32_t g = layer_group_[w.l];
       if (k >= group_width(g)) return;
       // The incoming expert's share from its matrices in host memory, the arena's layout: gate and up as the file
@@ -274,39 +262,33 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
       to_runs(dt.type, {{x.down + card.c * part, dt.row_bytes() / x.down_parts, 0, shape_.embd, 0, card.ff / dqk}},
               buf + L.down_off);
     });
-    // The file's pages the round read, back to the host: a long session's swaps would otherwise refill the page
-    // cache that load gave back, and a host that reclaims it moves the engine's buffers
-    // (docs/measurements/MEASUREMENTS.md#2026-10-17-decode-stalls-eviction).
-    for (const SwapPlan &w : swap_next_)
-      if (w.out != kNoExpert) release_expert(w.l, w.out);
-    for (const Evict &ev : evict_next_)
-      for (uint32_t e : ev.victims) release_expert(ev.l, e);
     if (restage) {
       const Staging st = staging_after();
       for (auto &card : cards_)
         next_copies_.push_back(card->pc && card->pc->copy ? prompt_copies(*card, st, next_copy_count_) : nullptr);
+    }
+  };
+  swap_busy_++;
+  swap_bg_ = std::thread([this, prepare = std::move(prepare)]() mutable {
+    try {
+      prepare();
+    } catch (...) {
+      swap_error_ = std::current_exception();
     }
     swap_busy_--;
   });
   retired_.clear();
 }
 
-void Model::fill_piece(uint32_t l, uint32_t e, uint8_t *piece) {
-  const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &u = gguf_.tensor(blk(l, "ffn_up_exps.weight")),
-                   &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
-  const uint64_t eg = g.bytes / shape_.experts, ed = d.bytes / shape_.experts;
-  std::memcpy(piece, g.data + e * eg, eg);
-  std::memcpy(piece + eg, u.data + e * eg, eg);
-  write_down(piece + 2 * eg, d.data + e * ed, shape_.embd, d.row_bytes(), host_layers_[l]->down_parts);
+void Model::join_swap() {
+  if (swap_bg_.joinable()) swap_bg_.join();
+  if (swap_error_) std::rethrow_exception(swap_error_);
 }
 
-void Model::release_expert(uint32_t l, uint32_t e) {
-  const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &u = gguf_.tensor(blk(l, "ffn_up_exps.weight")),
-                   &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
-  const uint64_t eg = g.bytes / shape_.experts, ed = d.bytes / shape_.experts;
-  gguf_.release(g, e * eg, eg);
-  gguf_.release(u, e * eg, eg);
-  gguf_.release(d, e * ed, ed);
+qwen_family::ExpertRead Model::expert_read(uint32_t l, uint32_t e, uint8_t *piece) const {
+  return {{&gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &gguf_.tensor(blk(l, "ffn_up_exps.weight")),
+           &gguf_.tensor(blk(l, "ffn_down_exps.weight"))},
+          e, host_layers_[l]->down_parts, piece};
 }
 
 // The last round's moves done: each outgoing expert read from the arena piece its incoming one left, and the pieces

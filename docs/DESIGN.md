@@ -757,9 +757,10 @@ low, and back to the cache, with the most used uncached experts, when many are f
 exactly from run to run only with `--deterministic`, which turns swaps off
 ([ADR-0029](adr/0029-the-engine-process-drafts-and-swaps.md)), and the CPU's part in a short chunk
 ([ADR-0072](adr/0072-on-one-card-the-cpu-computes-a-short-chunks-rarest-experts.md)).
-A round holds the engine thread only to append the halves' copies, switch the maps and wait for the cards' copies,
-about 3 ms; the swap thread chooses the next round's swaps and builds their halves from the arena behind the steps
-([the record](measurements/MEASUREMENTS.md#2026-10-20-swap-round-behind-the-steps)).
+The swap thread chooses the next round's swaps and packs the incoming experts from the arena. It reads the outgoing
+experts directly from the GGUF, up to two matrices at a time. Before each read it yields to any outstanding decode
+n-gram misses ([ADR-0109](adr/0109-direct-expert-reads.md)). The engine thread waits for unfinished work before
+it changes the maps and copies the incoming halves to the cards.
 Once no plan has come for 100 ms, the engine thread keeps running rounds on the counts as they stand, without decaying
 them, one each time the swap thread is done, until a round chooses nothing: the cache catches up with the routing,
 and the KV pool and the cache settle, while nothing waits. A plan that comes waits at most for the round in hand.
