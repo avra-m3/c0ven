@@ -278,12 +278,12 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   use_.assign((size_t)shape_.layers * shape_.experts, 0.0f);
   load_cards(true);
   if (df_on_)
-    drafter_ = std::make_unique<qwen_family::DflashDrafter>(
+    drafter_ = std::make_unique<shared::DflashDrafter>(
         static_cast<DflashPasses &>(*this), opt_.slots, opt_.max_ctx, shape_.vocab, dfc_.attention_inputs,
-        qwen_family::DfFeature::attention_input, 0.5, DF_WINDOW);
+        shared::DfFeature::attention_input, 0.5, DF_WINDOW);
   else if (mtp_shape_)
-    drafter_ = std::make_unique<qwen_family::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots,
-                                                        opt_.max_ctx, shape_.vocab);
+    drafter_ = std::make_unique<shared::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots, opt_.max_ctx,
+                                                    shape_.vocab);
   if (drafter_) std::fprintf(stderr, "engine: drafter: %s\n", df_on_ ? "dflash" : "mtp");
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }

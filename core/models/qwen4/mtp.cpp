@@ -234,7 +234,7 @@ std::vector<std::vector<Candidate>> Model::mtp_target_rows(RowSource source, con
     }
     return mtp_catchup(rows, n, keep, from);
   }
-  qwen_family::check_mtp_prompt_rows(pplan_, rows, n, from);
+  shared::check_mtp_prompt_rows(pplan_, rows, n, from);
   const size_t H = shape_.hc_dim();
   for (uint32_t r = 0; r < n;) {
     uint32_t end = r + 1;

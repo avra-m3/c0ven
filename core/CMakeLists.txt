@@ -19,9 +19,10 @@ add_library(engine_core STATIC
   load/runs.cpp
   load/safetensors.cpp
   models/open.cpp
-  models/shared/qwen-family/dflash_drafter.cpp
+  models/shared/dflash_drafter.cpp
+  models/shared/dflash_loader.cpp
+  models/shared/mtp_drafter.cpp
   models/shared/qwen-family/groups.cpp
-  models/shared/qwen-family/mtp_drafter.cpp
   models/shared/qwen-family/mtp_shape.cpp
   models/shared/qwen-family/ngram.cpp
   util/host_pool.cpp

@@ -1,17 +1,21 @@
-// The bound DFlash 2 block drafter. Its recorded lists consume the target's captured BF16 features in place.
+// Shared DFlash 2 block drafter orchestration (ADR-0050, ADR-0085, ADR-0107).
+// Models provide recorded device passes via DflashPasses and may eject by implementing engine::Drafter directly.
 #pragma once
 
 #include <array>
+#include <cstdint>
+#include <span>
+#include <vector>
 
 #include "api/drafter.h"
 
-namespace engine::qwen_family {
+namespace engine::shared {
 
 // Confirm only rows projected by the latest prompt pass. Both tables start with the total row count.
 void check_df_suffixes(TargetRows view, std::span<const ConfirmedRun> runs, const PromptPlan *prompt,
                        const PromptPlan *packed);
 
-// Host indices into p_df_feat's [run][tail row] buffer and the packed context for this pass, in feature rows.
+// Host indices into the prompt feature buffer and the packed context for this pass, in feature rows.
 struct DfUpload {
   uint32_t src, dst, n;
 };
@@ -37,6 +41,7 @@ void df_execute(uint32_t cards, uint32_t nctx, uint32_t nblockrows, ContextList 
 }
 
 using DfCandidates = std::vector<std::vector<std::vector<Candidate>>>;
+
 // A block starts at the sampled anchor; n includes the anchor and subsequent mask rows.
 struct DfBlock {
   uint32_t slot, pos;
@@ -91,4 +96,4 @@ class DflashDrafter final : public Drafter {
   uint32_t prompt_window_;
 };
 
-}  // namespace engine::qwen_family
+}  // namespace engine::shared

@@ -5,8 +5,8 @@
 
 #include "api/open_engine.h"
 #include "cpu/features.h"
-#include "models/shared/qwen-family/dflash_drafter.h"
-#include "models/shared/qwen-family/mtp_drafter.h"
+#include "models/shared/dflash_drafter.h"
+#include "models/shared/mtp_drafter.h"
 #include "draft_plan.h"
 #include "fake_model.h"
 
@@ -25,15 +25,15 @@ std::atomic<uint64_t> fake_clock_ns{1'000'000'000ULL};
 uint64_t read_fake_clock() { return fake_clock_ns.load(std::memory_order_relaxed); }
 void advance_clock_ms(uint64_t ms) { fake_clock_ns.fetch_add(ms * 1'000'000ULL, std::memory_order_relaxed); }
 
-struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::DflashPasses {
+struct RoundModel : test::FakeModel, shared::MtpPasses, shared::DflashPasses {
   explicit RoundModel(const Options &opt) : FakeModel(opt) {
     if (graph == Graph::mtp)
-      provider = std::make_unique<qwen_family::MtpDrafter>(*this, opt.slots, opt.max_ctx, info().vocab);
+      provider = std::make_unique<shared::MtpDrafter>(*this, opt.slots, opt.max_ctx, info().vocab);
     else {
-      using qwen_family::DfFeature;
+      using shared::DfFeature;
       const auto feature = graph == Graph::dflash ? DfFeature::layer_mean : DfFeature::attention_input;
-      provider = std::make_unique<qwen_family::DflashDrafter>(*this, opt.slots, opt.max_ctx, info().vocab,
-                                                             std::span<const uint32_t>{}, feature);
+      provider = std::make_unique<shared::DflashDrafter>(*this, opt.slots, opt.max_ctx, info().vocab,
+                                                         std::span<const uint32_t>{}, feature);
     }
   }
   std::unique_ptr<Drafter> provider;
@@ -113,8 +113,8 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
   }
 
   void df_start(uint32_t, uint32_t) override {}
-  qwen_family::DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
-                                       std::span<const qwen_family::DfBlock> blocks) override {
+  shared::DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
+                                    std::span<const shared::DfBlock> blocks) override {
     sources.clear();
     successors.clear();
     for (const auto &run : runs)
@@ -125,7 +125,7 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
         successors.emplace_back(r.slot, r.pos, k + 1 < run.n ? view.rows[i + 1].token : run.successor);
       }
     advance_clock_ms(2);
-    qwen_family::DfCandidates out;
+    shared::DfCandidates out;
     df_blocks += blocks.size();
     for (const auto &b : blocks) {
       const auto it = std::find_if(runs.begin(), runs.end(), [&](const auto &r) { return r.sequence.slot == b.slot; });

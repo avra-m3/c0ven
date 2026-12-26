@@ -25,10 +25,10 @@
 #include "models/qwen4/layout.h"
 #include "models/qwen4/mtp_shape.h"
 #include "models/qwen4/shape.h"
-#include "models/shared/qwen-family/dflash_drafter.h"
+#include "models/shared/dflash_drafter.h"
+#include "models/shared/mtp_drafter.h"
 #include "models/shared/qwen-family/groups.h"
 #include "models/shared/qwen-family/mrope.h"
-#include "models/shared/qwen-family/mtp_drafter.h"
 #include "models/shared/qwen-family/ngram.h"
 #include "quant.h"
 #include "step.h"
@@ -39,12 +39,12 @@
 
 namespace engine::qwen4 {
 
-using qwen_family::DfBlock;
-using qwen_family::DfCandidates;
-using qwen_family::DflashPasses;
 using qwen_family::ImageBlock;
-using qwen_family::MtpPasses;
-using qwen_family::MtpScores;
+using shared::DfBlock;
+using shared::DfCandidates;
+using shared::DflashPasses;
+using shared::MtpPasses;
+using shared::MtpScores;
 
 using engine::Candidate;
 using engine::Image;
