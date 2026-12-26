@@ -5,9 +5,12 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "api/drafter.h"
+#include "api/model.h"
 
 namespace engine::shared {
 
@@ -27,16 +30,25 @@ uint32_t df_context_plan(DraftPlan &plan, TargetRows view, std::span<const Confi
 
 // Each card's block list waits on its context list. Submit every card before the first host wait.
 template <class ContextList, class BlockList>
-void df_execute(uint32_t cards, uint32_t nctx, uint32_t nblockrows, ContextList context, BlockList block) {
+void df_execute(uint32_t cards, uint32_t nctx, uint32_t nblockrows, ContextList &&context, BlockList &&block) {
+  if (cards > kMaxCards) throw std::invalid_argument("DFlash card count exceeds kMaxCards");
+  using CtxPtr = std::remove_reference_t<decltype(context(0u))> *;
+  using BlkPtr = std::remove_reference_t<decltype(block(0u))> *;
+  std::array<CtxPtr, kMaxCards> ctx_lists{};
+  std::array<BlkPtr, kMaxCards> blk_lists{};
+  for (uint32_t c = 0; c < cards; c++) {
+    if (nctx) ctx_lists[c] = &context(c);
+    if (nblockrows) blk_lists[c] = &block(c);
+  }
   for (uint32_t c = cards; c-- > 0;) {
-    if (nctx) context(c).execute();
-    if (nblockrows) block(c).execute();
+    if (ctx_lists[c]) ctx_lists[c]->execute();
+    if (blk_lists[c]) blk_lists[c]->execute();
   }
   for (uint32_t c = 0; c < cards; c++) {
-    if (nblockrows)
-      block(c).synchronize();
-    else if (nctx)
-      context(c).synchronize();
+    if (blk_lists[c])
+      blk_lists[c]->synchronize();
+    else if (ctx_lists[c])
+      ctx_lists[c]->synchronize();
   }
 }
 

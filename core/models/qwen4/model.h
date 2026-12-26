@@ -264,8 +264,6 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void init_dflash();  // DFlash 2's host buffers, when Options::draft_dir holds its files
   void load_dflash(Card &card);
   void record_df(Card &card, uint32_t width, bool block, uint32_t head_width = 0);
-  // A block list's key: its width and its head's.
-  static uint32_t df_key(uint32_t width, uint32_t head_width) { return width * 64 + head_width; }
   void load_prompt(Card &card);
   // The image encoder: first, its host side (the weights' stages, pixels, encoding); always, each card's side.
   void load_vision(bool first);

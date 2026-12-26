@@ -81,7 +81,6 @@ template uint16_t *Model::upload<uint16_t>(Card &, const void *, size_t);
 template uint8_t *Model::upload<uint8_t>(Card &, const void *, size_t);
 template float *Model::upload<float>(Card &, const void *, size_t);
 template StepPlan *Model::upload<StepPlan>(Card &, const void *, size_t);
-template DraftPlan *Model::upload<DraftPlan>(Card &, const void *, size_t);
 
 // A card's share of a weight: the given row ranges, and within each row the given ranges of values (all of the row
 // when empty), in that order, in the runs layout (raw rows for BF16, F16 and F32). A range of values starts and ends
