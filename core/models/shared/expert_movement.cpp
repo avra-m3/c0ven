@@ -6,25 +6,44 @@
 
 namespace engine::shared {
 
+namespace {
+
+void validate_state(uint32_t experts, std::span<const float> use, std::span<const LayerSlots> state,
+                    size_t ngroups = 0) {
+  const size_t layers = state.size();
+  if (use.size() != layers * experts) throw std::invalid_argument("expert_movement: routing count size mismatch");
+  for (size_t l = 0; l < layers; l++) {
+    if (state[l].slot_of.size() != experts)
+      throw std::invalid_argument("expert_movement: layer slot_of size mismatch");
+    if (ngroups && state[l].group >= ngroups)
+      throw std::invalid_argument("expert_movement: layer group out of range");
+  }
+}
+
+}  // namespace
+
 void note_routing_ids(std::span<float> use, uint32_t layer, uint32_t experts, const int32_t *ids, uint32_t n,
                       float weight) {
+  if ((size_t)(layer + 1) * experts > use.size())
+    throw std::invalid_argument("note_routing_ids: layer out of range");
   float *u = &use[(size_t)layer * experts];
   for (uint32_t k = 0; k < n; k++)
     if (ids[k] >= 0 && ids[k] < (int32_t)experts) u[ids[k]] += weight;
 }
 
-void decay_routing(std::span<float> use, float decay) {
-  for (float &x : use) x *= decay;
+void decay_routing(std::span<float> use, SwapPolicy policy) {
+  for (float &x : use) x *= policy.decay;
 }
 
 std::vector<SwapChoice> choose_swaps(uint32_t layers, uint32_t experts, std::span<const float> use,
-                                     std::span<const std::span<const int32_t>> slot_of, uint32_t max_swaps,
-                                     SwapPolicy policy) {
+                                     std::span<const LayerSlots> state, uint32_t max_swaps, SwapPolicy policy) {
+  if (state.size() != layers) throw std::invalid_argument("choose_swaps: state size mismatch");
+  validate_state(experts, use, state);
   if (!max_swaps) return {};
   std::vector<std::pair<float, SwapChoice>> all;
   for (uint32_t l = 0; l < layers; l++) {
     const float *u = &use[(size_t)l * experts];
-    const auto slots = slot_of[l];
+    const auto slots = state[l].slot_of;
     std::vector<uint32_t> in, out;
     for (uint32_t e = 0; e < experts; e++) (slots[e] < 0 ? in : out).push_back(e);
     std::sort(in.begin(), in.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
@@ -42,108 +61,137 @@ std::vector<SwapChoice> choose_swaps(uint32_t layers, uint32_t experts, std::spa
   return choices;
 }
 
-std::vector<EvictChoice> plan_cache_eviction(uint32_t layers, uint32_t experts, uint32_t ngroups,
-                                             std::span<const uint32_t> layer_group, std::span<const size_t> want_blocks,
-                                             std::span<const float> use,
-                                             std::span<const std::span<const int32_t>> slot_of,
-                                             std::span<const size_t> current_blocks,
+std::vector<EvictChoice> plan_cache_eviction(uint32_t experts, std::span<const size_t> want_blocks,
+                                             std::span<const float> use, std::span<const LayerSlots> state,
                                              const std::function<uint32_t(uint32_t, size_t)> &slots_for) {
+  const uint32_t layers = static_cast<uint32_t>(state.size());
+  const size_t ngroups = want_blocks.size();
+  validate_state(experts, use, state, ngroups);
   struct Side {
     std::vector<uint32_t> cold;  // cached experts, coldest first
     size_t blocks = 0, take = 0;
+    size_t cur_out = 0, next_out = 0;
   };
   std::vector<Side> side(layers);
+  std::vector<std::vector<uint32_t>> group_layers(ngroups);
+  auto out_count = [&](uint32_t l, size_t t) -> size_t {
+    const size_t c = side[l].cold.size(), s = slots_for(l, side[l].blocks - t);
+    return c > s ? c - s : 0;
+  };
   for (uint32_t l = 0; l < layers; l++) {
-    const auto slots = slot_of[l];
+    const auto slots = state[l].slot_of;
     const float *u = &use[(size_t)l * experts];
     for (uint32_t e = 0; e < experts; e++)
       if (slots[e] >= 0) side[l].cold.push_back(e);
     std::sort(side[l].cold.begin(), side[l].cold.end(),
               [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] < u[b] : a > b; });
-    side[l].blocks = current_blocks[l];
+    side[l].blocks = state[l].blocks;
+    side[l].cur_out = out_count(l, 0);
+    if (side[l].blocks > 0) side[l].next_out = out_count(l, 1);
+    group_layers[state[l].group].push_back(l);
   }
-  auto out_count = [&](uint32_t l, size_t t) -> size_t {
-    const size_t c = side[l].cold.size(), s = slots_for(l, side[l].blocks - t);
-    return c > s ? c - s : 0;
-  };
-  for (uint32_t g = 0; g < ngroups; g++) {
+  for (size_t g = 0; g < ngroups; g++) {
     for (size_t w = want_blocks[g]; w > 0; w--) {
       int best = -1;
       float best_cost = 0;
-      for (uint32_t l = 0; l < layers; l++) {
-        if (layer_group[l] != g) continue;
+      for (uint32_t l : group_layers[g]) {
         Side &sd = side[l];
         if (sd.take == sd.blocks) continue;
         float cost = 0;
-        for (size_t i = out_count(l, sd.take); i < out_count(l, sd.take + 1); i++)
+        for (size_t i = sd.cur_out; i < sd.next_out; i++)
           cost += use[(size_t)l * experts + sd.cold[i]];
         // The cheapest; between equals, the layer with the most experts remaining on the cards.
         if (best < 0 || cost < best_cost ||
-            (cost == best_cost &&
-             sd.cold.size() - out_count(l, sd.take) > side[best].cold.size() - out_count(best, side[best].take)))
+            (cost == best_cost && sd.cold.size() - sd.cur_out > side[best].cold.size() - side[best].cur_out))
           best = (int)l, best_cost = cost;
       }
       if (best < 0) throw std::logic_error("plan_evict: the caches have no blocks left");
-      side[best].take++;
+      Side &sd = side[best];
+      sd.take++;
+      sd.cur_out = sd.next_out;
+      if (sd.take < sd.blocks) sd.next_out = out_count((uint32_t)best, sd.take + 1);
     }
   }
   std::vector<EvictChoice> out;
   for (uint32_t l = 0; l < layers; l++) {
     if (!side[l].take) continue;
-    const size_t k = out_count(l, side[l].take);
+    const size_t k = side[l].cur_out;
     out.push_back(
         {l, (uint32_t)side[l].take, std::vector<uint32_t>(side[l].cold.begin(), side[l].cold.begin() + (ptrdiff_t)k)});
   }
   return out;
 }
 
-std::vector<RefillChoice> plan_cache_refills(uint32_t layers, uint32_t experts, std::span<const uint32_t> layer_group,
-                                             std::span<const size_t> spare_blocks, std::span<const float> use,
-                                             std::span<const std::span<const int32_t>> slot_of,
-                                             std::span<const std::span<const uint32_t>> uncached,
-                                             std::span<const size_t> current_blocks,
+std::vector<RefillChoice> plan_cache_refills(uint32_t experts, std::span<const size_t> spare_blocks,
+                                             std::span<const float> use, std::span<const LayerSlots> state,
                                              const std::function<uint32_t(uint32_t, size_t)> &slots_for,
                                              uint32_t max_refills) {
+  const uint32_t layers = static_cast<uint32_t>(state.size());
+  validate_state(experts, use, state, spare_blocks.size());
   std::vector<size_t> spare(spare_blocks.begin(), spare_blocks.end());
   struct Side {
     std::vector<uint32_t> hot;   // uncached experts, hottest first
     std::vector<int32_t> empty;  // empty slots, the lowest last
     size_t blocks = 0, next = 0;
+    uint32_t capacity = 0;
   };
   std::vector<Side> side(layers);
   for (uint32_t l = 0; l < layers; l++) {
-    const auto slots = slot_of[l];
+    const auto slots = state[l].slot_of;
     const float *u = &use[(size_t)l * experts];
     Side &sd = side[l];
-    sd.hot.assign(uncached[l].begin(), uncached[l].end());
+    sd.hot.assign(state[l].uncached.begin(), state[l].uncached.end());
     std::sort(sd.hot.begin(), sd.hot.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
-    sd.blocks = current_blocks[l];
-    const uint32_t n = slots_for(l, sd.blocks);
-    std::vector<bool> used(n, false);
+    sd.blocks = state[l].blocks;
+    sd.capacity = slots_for(l, sd.blocks);
+    std::vector<bool> used(sd.capacity, false);
     for (uint32_t e = 0; e < experts; e++)
-      if (slots[e] >= 0) used[slots[e]] = true;
-    for (uint32_t s = n; s-- > 0;)
+      if (slots[e] >= 0) {
+        if ((uint32_t)slots[e] >= sd.capacity)
+          throw std::invalid_argument("plan_cache_refills: slot index exceeds layer capacity");
+        used[slots[e]] = true;
+      }
+    for (uint32_t s = sd.capacity; s-- > 0;)
       if (!used[s]) sd.empty.push_back((int32_t)s);
   }
   std::vector<RefillChoice> out;
   for (uint32_t done = 0; done < max_refills; done++) {
     int best = -1;
+    size_t best_need = 0;
+    uint32_t best_next_cap = 0;
     for (uint32_t l = 0; l < layers; l++) {
       const Side &sd = side[l];
       if (sd.next == sd.hot.size()) continue;
-      const uint32_t g = layer_group[l];
-      if (sd.empty.empty() && (spare[g] == 0 || slots_for(l, sd.blocks + 1) == slots_for(l, sd.blocks))) continue;
+      size_t need = 0;
+      uint32_t next_cap = sd.capacity;
+      if (sd.empty.empty()) {
+        if (sd.capacity >= experts) continue;
+        const size_t avail = spare[state[l].group];
+        for (size_t k = 1; k <= avail; k++) {
+          const uint32_t c = slots_for(l, sd.blocks + k);
+          if (c > sd.capacity) {
+            need = k;
+            next_cap = c;
+            break;
+          }
+        }
+        if (!need) continue;
+      }
       if (best < 0 || use[(size_t)l * experts + sd.hot[sd.next]] >
-                          use[(size_t)best * experts + side[best].hot[side[best].next]])
+                          use[(size_t)best * experts + side[best].hot[side[best].next]]) {
         best = (int)l;
+        best_need = need;
+        best_next_cap = next_cap;
+      }
     }
     if (best < 0) break;
     Side &sd = side[best];
     if (sd.empty.empty()) {
-      const uint32_t s0 = slots_for(best, sd.blocks), s1 = slots_for(best, sd.blocks + 1);
-      sd.blocks++;
-      spare[layer_group[best]]--;
-      for (uint32_t s = s1; s-- > s0;) sd.empty.push_back((int32_t)s);
+      const uint32_t s0 = sd.capacity;
+      sd.blocks += best_need;
+      sd.capacity = best_next_cap;
+      spare[state[best].group] -= best_need;
+      for (uint32_t s = best_next_cap; s-- > s0;) sd.empty.push_back((int32_t)s);
     }
     out.push_back({(uint32_t)best, sd.hot[sd.next++], sd.empty.back()});
     sd.empty.pop_back();
@@ -153,17 +201,25 @@ std::vector<RefillChoice> plan_cache_refills(uint32_t layers, uint32_t experts, 
 
 std::vector<SlotMove> compact_evicted_slots(uint32_t old_slots, uint32_t new_slots, std::span<const int32_t> slot_of,
                                             std::span<const uint32_t> victims) {
+  if (new_slots > old_slots) throw std::invalid_argument("compact_evicted_slots: new_slots exceeds old_slots");
   std::vector<int32_t> at(old_slots, -1);
   for (uint32_t e = 0; e < slot_of.size(); e++)
-    if (slot_of[e] >= 0) at[slot_of[e]] = (int32_t)e;
+    if (slot_of[e] >= 0) {
+      if ((uint32_t)slot_of[e] >= old_slots)
+        throw std::invalid_argument("compact_evicted_slots: slot index out of range");
+      at[slot_of[e]] = (int32_t)e;
+    }
   std::vector<bool> victim(slot_of.size(), false);
-  for (uint32_t e : victims) victim[e] = true;
+  for (uint32_t e : victims) {
+    if (e >= slot_of.size()) throw std::invalid_argument("compact_evicted_slots: victim out of range");
+    victim[e] = true;
+  }
   std::vector<uint32_t> holes;
   for (uint32_t s = 0; s < new_slots; s++)
     if (at[s] < 0 || victim[at[s]]) holes.push_back(s);
   std::vector<SlotMove> moves;
   for (uint32_t s = new_slots, h = 0; s < old_slots; s++)
-    if (at[s] >= 0 && !victim[at[s]]) moves.push_back({s, holes.at(h++)});
+    if (at[s] >= 0 && !victim[at[s]]) moves.push_back({(uint32_t)at[s], s, holes.at(h++)});
   return moves;
 }
 

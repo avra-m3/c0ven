@@ -16,7 +16,7 @@ using namespace detail;
 
 namespace {
 
-uint64_t cdiv(uint64_t x, uint64_t a) { return (x + a - 1) / a; }
+using shared::vm_cdiv;
 
 }  // namespace
 
@@ -42,11 +42,11 @@ uint8_t *Model::kv_region(Card &card, uint32_t x, uint64_t unit, uint32_t div, u
   kv_g_[x] = card.g;
   if (card.kv.size() < x) card.kv.resize(x);
   if (card.kv.size() != x) throw std::logic_error("kv_region: regions out of order");
-  const uint64_t whole = cdiv(cdiv(kv_cap_[x], div) * unit, blk_) * blk_;
+  const uint64_t whole = vm_cdiv(vm_cdiv(kv_cap_[x], div) * unit, blk_) * blk_;
   Region r;
   r.va = static_cast<uint8_t *>(rt_->vm_reserve(card.dev, whole));
   const uint64_t units = std::max<uint64_t>(tmax_ / KV_PAGE_CELLS + 1, min_units);
-  r.fixed = std::min(whole, cdiv(cdiv(units, div) * unit, blk_) * blk_);
+  r.fixed = std::min(whole, vm_cdiv(vm_cdiv(units, div) * unit, blk_) * blk_);
   rt_->vm_map(r.va, r.fixed, rt_->vm_create(card.dev, r.fixed));
   card.kv.push_back(std::move(r));
   return card.kv.back().va;
@@ -93,7 +93,7 @@ void Model::share_cards(bool first, const std::vector<uint64_t> &budget, const s
   }
   auto fits = [&](uint32_t g, uint64_t n) {
     uint64_t b = kv_all[g];
-    for (uint32_t l = groups_[g].l0; l < groups_[g].l1; l++) b += cdiv(n * sb[l], blk_);
+    for (uint32_t l = groups_[g].l0; l < groups_[g].l1; l++) b += vm_cdiv(n * sb[l], blk_);
     return b * blk_ + staging(g, n) <= budget[g];
   };
   if (first) group_floor_.assign(ng, 0);
@@ -111,13 +111,13 @@ void Model::share_cards(bool first, const std::vector<uint64_t> &budget, const s
                                      : "the cards no longer have room for the KV pool and the cache they held before the sleep");
     free[g] = (int64_t)((budget[g] - staging(g, n_min)) / blk_);
     for (uint32_t l = groups_[g].l0; l < groups_[g].l1; l++) {
-      fixed[l] = cdiv(n_min * sb[l], blk_) * blk_;
+      fixed[l] = vm_cdiv(n_min * sb[l], blk_) * blk_;
       free[g] -= (int64_t)(fixed[l] / blk_);
     }
   }
   nslots_cached_ = *std::min_element(group_floor_.begin(), group_floor_.end());
   auto blocks_for = [&](uint32_t l, uint64_t n) -> size_t {
-    return n * sb[l] > fixed[l] ? cdiv(n * sb[l] - fixed[l], blk_) : 0;
+    return n * sb[l] > fixed[l] ? vm_cdiv(n * sb[l] - fixed[l], blk_) : 0;
   };
   if (first) {
     kv_own_ = kv_pages_;
@@ -148,12 +148,13 @@ void Model::share_cards(bool first, const std::vector<uint64_t> &budget, const s
     if (spare < 0)
       throw std::runtime_error("the cards no longer have room for the KV pool and the cache they held before the sleep");
   }
+  vm_remap_.reset(0, 0);
   for (auto &card : cards_) {
     for (int64_t i = 0; i < free[card->g]; i++) card->spare.push_back(rt_->vm_create(card->dev, blk_));
     card->cache.resize(shape_.layers);
     for (uint32_t l = card->l0; l < card->l1; l++) {
       Region &r = card->cache[l];
-      r.va = static_cast<uint8_t *>(rt_->vm_reserve(card->dev, cdiv(shape_.experts * sb[l], blk_) * blk_));
+      r.va = static_cast<uint8_t *>(rt_->vm_reserve(card->dev, vm_cdiv(shape_.experts * sb[l], blk_) * blk_));
       r.fixed = fixed[l];
       rt_->vm_map(r.va, r.fixed, rt_->vm_create(card->dev, r.fixed));
       card->layers[l].cache = r.va;
@@ -171,20 +172,30 @@ void Model::share_cards(bool first, const std::vector<uint64_t> &budget, const s
 // Layer l's cache on a card at `blocks` blocks past its fixed part: blocks from the spare ones, or back to them. The
 // maps are queued (run_vm).
 void Model::map_cache(Card &card, uint32_t l, size_t blocks) {
-  shared::vm_resize_region(card.cache[l], card.spare, blk_, blocks, vm_remap_.ops(), "map_cache");
+  shared::vm_resize_region(card.cache[l], card.spare, blk_, blocks, vm_remap_, "map_cache");
 }
 
 // The pool's pages [0, pages) and the ring's [0, ring) backed on every card, from the spare blocks; the maps queued
-// (run_vm).
+// (run_vm). Preflights every card's spare count before mutating any region.
 void Model::grow_kv(uint32_t pages, uint32_t ring) {
   pages = std::min(pages, kv_pages_);
   ring = std::min(ring, kv_res_);
+  for (auto &card : cards_) {
+    size_t need = 0;
+    for (uint32_t x = 0; x < card->kv.size(); x++) {
+      const Region &r = card->kv[x];
+      if (!r.va) continue;
+      const size_t want = kv_blocks_for(x, kv_level(x, pages, ring));
+      if (r.blocks.size() < want) need += want - r.blocks.size();
+    }
+    if (card->spare.size() < need) throw std::logic_error("grow_kv: no spare block");
+  }
   for (auto &card : cards_)
     for (uint32_t x = 0; x < card->kv.size(); x++) {
       Region &r = card->kv[x];
       if (!r.va) continue;
       const size_t want = kv_blocks_for(x, kv_level(x, pages, ring));
-      if (r.blocks.size() < want) shared::vm_resize_region(r, card->spare, blk_, want, vm_remap_.ops(), "grow_kv");
+      if (r.blocks.size() < want) shared::vm_resize_region(r, card->spare, blk_, want, vm_remap_, "grow_kv");
     }
   own_levels();
 }
@@ -222,7 +233,7 @@ void Model::shrink_kv(uint32_t pages, uint32_t ring) {
       if (!r.va) continue;
       const size_t want = kv_blocks_for(x, kv_level(x, pages, ring));
       if (r.blocks.size() > want)
-        gave |= shared::vm_resize_region(r, card->spare, blk_, want, vm_remap_.ops(), "shrink_kv");
+        gave |= shared::vm_resize_region(r, card->spare, blk_, want, vm_remap_, "shrink_kv");
     }
   if (!gave) return;
   own_levels();
@@ -254,15 +265,11 @@ void Model::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
     run_vm(beside);
     return;
   }
-  std::vector<std::span<const int32_t>> slots(shape_.layers);
-  std::vector<size_t> blocks(shape_.layers);
-  for (uint32_t l = 0; l < shape_.layers; l++) {
-    slots[l] = host_layers_[l]->slot_of;
-    blocks[l] = home(l).cache[l].blocks.size();
-  }
+  std::vector<shared::LayerSlots> state(shape_.layers);
+  for (uint32_t l = 0; l < shape_.layers; l++)
+    state[l] = {layer_group_[l], home(l).cache[l].blocks.size(), host_layers_[l]->slot_of};
   auto choices = shared::plan_cache_eviction(
-      shape_.layers, shape_.experts, ng, layer_group_, want, use_, slots, blocks,
-      [&](uint32_t l, size_t b) { return cache_slots(l, b); });
+      shape_.experts, want, use_, state, [&](uint32_t l, size_t b) { return cache_slots(l, b); });
   for (auto &c : choices) {
     const HostLayer &hl = *host_layers_[c.layer];
     if (hl.uncached.size() + c.victims.size() > hl.pieces.size())
@@ -296,9 +303,6 @@ void Model::apply_evict(std::chrono::steady_clock::time_point t0, bool beside) {
     const size_t blocks = home(ev.l).cache[ev.l].blocks.size();
     keep.push_back(blocks - ev.take);
     const uint32_t old = cache_slots(ev.l, blocks), now = cache_slots(ev.l, blocks - ev.take);
-    std::vector<int32_t> at(old, -1);
-    for (uint32_t e = 0; e < shape_.experts; e++)
-      if (hl.slot_of[e] >= 0) at[hl.slot_of[e]] = (int32_t)e;
     const auto moves = shared::compact_evicted_slots(old, now, hl.slot_of, ev.victims);
     // The up list runs in order: each layer's maps are copied after its experts.
     for (uint32_t c = 0; c < W; c++) {
@@ -308,7 +312,7 @@ void Model::apply_evict(std::chrono::steady_clock::time_point t0, bool beside) {
         card.up->copy(L.cache + (uint64_t)mv.to * L.slot_bytes, L.cache + (uint64_t)mv.from * L.slot_bytes,
                       L.slot_bytes);
     }
-    for (const auto &mv : moves) hl.slot_of[at[mv.from]] = (int32_t)mv.to;
+    for (const auto &mv : moves) hl.slot_of[mv.expert] = (int32_t)mv.to;
     for (uint32_t k = 0; k < ev.victims.size(); k++) {
       const uint32_t e = ev.victims[k], pos = ev.first + k;
       if (pos != hl.uncached.size()) throw std::logic_error("apply_evict: staging out of step");
@@ -343,17 +347,11 @@ void Model::apply_evict(std::chrono::steady_clock::time_point t0, bool beside) {
 void Model::plan_refills(uint32_t max) {
   std::vector<size_t> spare(ngroups());
   for (uint32_t g = 0; g < ngroups(); g++) spare[g] = group_card(g, 0).spare.size();
-  std::vector<std::span<const int32_t>> slots(shape_.layers);
-  std::vector<std::span<const uint32_t>> uncached(shape_.layers);
-  std::vector<size_t> blocks(shape_.layers);
-  for (uint32_t l = 0; l < shape_.layers; l++) {
-    slots[l] = host_layers_[l]->slot_of;
-    uncached[l] = host_layers_[l]->uncached;
-    blocks[l] = home(l).cache[l].blocks.size();
-  }
+  std::vector<shared::LayerSlots> state(shape_.layers);
+  for (uint32_t l = 0; l < shape_.layers; l++)
+    state[l] = {layer_group_[l], home(l).cache[l].blocks.size(), host_layers_[l]->slot_of, host_layers_[l]->uncached};
   for (const auto &r : shared::plan_cache_refills(
-           shape_.layers, shape_.experts, layer_group_, spare, use_, slots, uncached, blocks,
-           [&](uint32_t l, size_t b) { return cache_slots(l, b); }, max))
+           shape_.experts, spare, use_, state, [&](uint32_t l, size_t b) { return cache_slots(l, b); }, max))
     swap_next_.push_back({r.layer, r.expert, kNoExpert, nullptr, r.slot});
 }
 

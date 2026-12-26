@@ -817,7 +817,7 @@ Model::~Model() {
   wait_commit();
   if (swap_bg_.joinable()) swap_bg_.join();
   if (move_bg_.joinable()) move_bg_.join();
-  vm_remap_.join();
+  vm_remap_.join_for_teardown();
   for (const AnonPiece &a : anon_pieces_)
     if (a.map) munmap(a.map, a.map_bytes);
 }
