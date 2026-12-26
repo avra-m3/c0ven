@@ -159,6 +159,7 @@ def safetensors(path: Path, shapes: dict[str, list[int]]) -> None:
 def test_a_dflash_safetensors_header(tmp_path: Path):
     """DFlash 2's shapes come from its model.safetensors header, less the candidate selector; its projections split,
     its norms and base kernels widen to F32."""
+    (tmp_path / "config.json").write_text("{}")
     safetensors(
         tmp_path / "model.safetensors",
         {
