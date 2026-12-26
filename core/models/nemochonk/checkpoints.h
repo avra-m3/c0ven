@@ -1,9 +1,7 @@
-// Nano checkpoints use a single pinned transfer buffer for a HugeTLB slab (ADR-0093).
+// Nano checkpoints use the shared HugeTLB + pinned checkpoint slab (ADR-0093, ADR-0107).
 #pragma once
 
-#include "api/model.h"
-#include "models/shared/quant_ops.h"
-#include "util/host_pool.h"
+#include "models/shared/checkpoints.h"
 
 namespace engine::nemochonk {
 
@@ -12,39 +10,27 @@ struct Checkpoints {
   uint64_t budget, fallback;
   uint8_t *bounce = nullptr;
 
-  void report(LoadInfo &info) const {
-    info.checkpoint_huge_bytes = pool.payload_bytes(HostPoolTag::checkpoints);
-    info.huge_pages_mapped_bytes = pool.total_mapped_bytes();
-  }
+  void report(LoadInfo &info) const { slab().report(info); }
 
   void allocate(auto &rt, LoadInfo &info, uint32_t count, uint64_t bytes, std::vector<uint8_t *> &out) {
-    out.assign(count, nullptr);
-    if (!count) return report(info);
-    const auto total = count * model_ops::align256(bytes);
-    auto *slab = pool.alloc_slab(HostPoolTag::checkpoints, total, budget);
-    if (!slab && budget) pool.check_fallback(HostPoolTag::checkpoints, total, fallback);
+    auto s = slab();
     try {
-      if (slab) bounce = static_cast<uint8_t *>(rt.alloc_host(bytes));
-      for (auto &p : out) p = slab ? slab->carve(bytes) : static_cast<uint8_t *>(rt.alloc_host(bytes));
+      s.allocate(rt, info, count, bytes, out);
+      bounce = s.bounce;
     } catch (...) {
-      release(rt, info, out);
+      bounce = s.bounce;
       throw;
     }
-    report(info);
   }
 
   void release(auto &rt, LoadInfo &info, std::vector<uint8_t *> &ptrs) {
-    if (pool.slab(HostPoolTag::checkpoints)) {
-      pool.release_slab(HostPoolTag::checkpoints);
-      if (bounce) rt.free(bounce);
-      bounce = nullptr;
-    } else {
-      for (auto *p : ptrs)
-        if (p) rt.free(p);
-    }
-    ptrs.clear();
-    report(info);
+    auto s = slab();
+    s.release(rt, info, ptrs);
+    bounce = s.bounce;
   }
+
+ private:
+  shared::CheckpointSlab slab() const { return {&pool, budget, fallback, bounce, 0}; }
 };
 
 }  // namespace engine::nemochonk
