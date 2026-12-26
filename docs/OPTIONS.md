@@ -46,6 +46,11 @@ default it is in RAM when the host has room for it, `--hugepages`, which uses th
 (see below), and `--card-memory GiB`, which limits the memory the engine takes on
 each card, for a card that also drives a desktop (`python -m engine --help` lists them all).
 
+`ENGINE_DFLASH_MXFP4_HEAD=1` gives the Flash-Next and Qwen4 DFlash drafters a separate MXFP4 copy of the
+output head. The target still verifies with its original weights. The plan counts 17 bytes per 32 weights on
+the cards that hold the head. A [draft vocabulary map](MODEL_FILES.md#a-smaller-dflash-output-vocabulary)
+takes precedence and skips the extra copy.
+
 `--engine-arg=--fixed-work` is for the [single-request speed check](TESTING.md#reading-a-comparison).
 It keeps expert swaps on their fixed schedule and ignores measured window and scheduler costs.
 It does not guarantee identical tokens. Use `--deterministic` for token checks.

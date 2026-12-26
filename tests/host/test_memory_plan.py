@@ -23,6 +23,8 @@ from engine.memory_plan import (
     working_file,
     write_working,
 )
+from engine.models.qwen4 import setup as qwen4
+from engine.models.qwen4exp import setup as flash_next
 from engine.models.qwen4exp.draft import COMMITTED, draft_per_card, read_shapes
 from engine.models.qwen4exp.memory import (
     deltanet_state_bytes,
@@ -173,6 +175,25 @@ def test_a_dflash_safetensors_header(tmp_path: Path):
     shapes = read_shapes(tmp_path)
     assert "candidate_selector.hidden_projection.weight" not in shapes
     assert draft_per_card(shapes, 2) == 2 * 2560 * 12800 + 4 * 2560 + 4096 * 2560 + 2560 * 7680 + 4 * 4 * 2560
+
+
+@pytest.mark.parametrize(("width", "cards", "last"), [(2048, 2, 2), (2560, 1, 1), (2560, 3, 1)])
+def test_dflash_head_on_the_last_group(
+    width: int, cards: int, last: int, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    setup = qwen4 if width == 2048 else flash_next
+    options = plan_options(cards=cards, slots=1, context=4096)
+    (tmp_path / "config.json").write_text(json.dumps({"hidden_size": width}))
+    safetensors(tmp_path / "model.safetensors", {"fc.weight": [width, 1]})
+    monkeypatch.delenv("ENGINE_GROUPS", raising=False)
+    monkeypatch.delenv("ENGINE_DFLASH_MXFP4_HEAD", raising=False)
+    _, base = setup.open_config(None, options, draft=tmp_path)
+    monkeypatch.setenv("ENGINE_DFLASH_MXFP4_HEAD", "1")
+    _, packed = setup.open_config(None, options, draft=tmp_path)
+    assert packed.draft_per_card - base.draft_per_card == 248_320 // last * (width // 32) * 17
+    (tmp_path / "draft-vocab.u32").write_bytes((42).to_bytes(4, "little"))
+    _, indexed = setup.open_config(None, options, draft=tmp_path)
+    assert indexed.draft_per_card == base.draft_per_card
 
 
 def test_the_split_dflash_layout_is_refused(tmp_path: Path):

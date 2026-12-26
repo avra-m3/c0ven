@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import replace
+from pathlib import Path
 
 from engine.memory_plan import ModelMemory
 from engine.models import qwen_family
@@ -22,6 +23,7 @@ def model_memory(
     cards: int = 2,
     draft_shapes: dict[str, tuple[int, ...]] | None = None,
     *,
+    draft: Path | None = None,
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
     mtp_expert_bytes: tuple[int, int] | None = None,
@@ -29,7 +31,7 @@ def model_memory(
     """The sizes on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more cards (or an
     ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. draft_shapes: the drafter's tensor
     shapes (draft.read_shapes), empty for no drafter; None: the committed MTP layer's, for the mock and the
-    reference."""
+    reference. The optional `draft` path locates the DFlash vocabulary map, which disables the MXFP4 head."""
     shapes = draft_shapes if draft_shapes is not None else read_shapes(COMMITTED)
     memory = qwen_family.model_memory(
         table,
@@ -37,6 +39,7 @@ def model_memory(
         shapes,
         split_of,
         WORKING_BY_CARDS,
+        draft=draft,
         card_vram=card_vram,
         widths=widths,
         mtp_expert_bytes=mtp_expert_bytes,
