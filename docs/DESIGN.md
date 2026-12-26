@@ -444,7 +444,7 @@ and the engine thread's time in them; prompt chunks and windowed pieces with the
 verified no drafts, with their rows, time, the experts the CPU computed and the layers that missed; draft rounds the
 same; the steps whose rows all wrote and had no drafts, and of those and of the rounds, the ones run while another slot
 read its prompt; and each slot's run in a round by the source of its drafts, the draft layer or the slot's own tokens, with the
-drafts verified and accepted and the rounds' time; swap rounds, the experts they swapped and their time; stalls,
+drafts verified and accepted and the rounds' time; swap rounds run and skipped, experts swapped and time in rounds; stalls,
 checkpoints and restores; the n-gram table's rows, cache hits and SSD reads; and the experts cached per layer at the
 last plan's end, beside the fewest the load keeps room for (ADR-0045). Each counter is one addition where the timing record is already written, so the step pays nothing
 that a measurement could see.
@@ -745,22 +745,27 @@ copying it. All its experts sit on the cards, so a draft never waits for the CPU
 
 The core counts which experts the requests route to. Between plans it lets the uncached experts used most replace the
 cached ones used least, up to 64 in a round, shared out among the slots that wrote in the plan before (32 for two, 16
-for four): after a plan that ends a prompt, and otherwise once the time the CPU's misses have cost since the last
-round reaches that round's time, at least 4 plans and at most 16 after it
+for four). A round is due after a plan that ends a prompt, and otherwise once the cost of the CPU's misses since the
+last completed round reaches that round's time, at least 4 plans and at most 16 after it
 (`core/models/shared/qwen-family/swap.cpp`, `core/api/swap_cadence.h`). While a slot reads its prompt and no slot writes, no
 round runs; while any slot writes, rounds keep this cadence beside the prompt, and the prompt's routing stays out of
 the counts ([ADR-0074](adr/0074-swap-rounds-beside-a-prompt.md)). A missed layer's cost is a line through the decode steps'
-times against their missed layers, for each step width. Until a round is timed and a cost is fitted, a round follows
-every 4th plan. While several slots write, a round follows every 16th plan. When the KV pool and the cache share the
+times against their missed layers, for each step width. Until a round is timed and a cost is fitted, a round is due
+every 4th plan. While several slots write, a round is due every 16th plan. When the KV pool and the cache share the
 cards (section 6), a round also moves blocks between them: to the pool when the pages backed above those in use run
 low, and back to the cache, with the most used uncached experts, when many are free. A swap changes which experts the CPU computes, and so their rounding. Tokens repeat
 exactly from run to run only with `--deterministic`, which turns swaps off
 ([ADR-0029](adr/0029-the-engine-process-drafts-and-swaps.md)), and the CPU's part in a short chunk
 ([ADR-0072](adr/0072-on-one-card-the-cpu-computes-a-short-chunks-rarest-experts.md)).
+
 The swap thread chooses the next round's swaps and packs the incoming experts from the arena. It reads the outgoing
 experts directly from the GGUF, up to two matrices at a time. Before each read it yields to any outstanding decode
-n-gram misses ([ADR-0109](adr/0109-direct-expert-reads.md)). The engine thread waits for unfinished work before
-it changes the maps and copies the incoming halves to the cards.
+n-gram misses ([ADR-0109](adr/0109-direct-expert-reads.md)). If a due exchange is still busy, the engine keeps the
+current placement. It retries at the next eligible plan without resetting the cadence or decaying the counts.
+Only a completed exchange can change the maps. The engine waits for refills, evictions, a short KV margin and
+every scheduled round in `--fixed-work` mode ([ADR-0108](adr/0108-skip-busy-exchanges.md)).
+`swap_rounds_skipped` counts deferred attempts, separately from `swap_rounds` and `swap_ns`.
+
 Once no plan has come for 100 ms, the engine thread keeps running rounds on the counts as they stand, without decaying
 them, one each time the swap thread is done, until a round chooses nothing: the cache catches up with the routing,
 and the KV pool and the cache settle, while nothing waits. A plan that comes waits at most for the round in hand.

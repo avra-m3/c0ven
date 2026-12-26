@@ -1492,7 +1492,7 @@ class Nano final : public Model, public NativeDraft {
   uint64_t kv_page_bytes() const override { unsupported(); }
   void read_pages(const uint32_t *, uint32_t, uint8_t *) override { unsupported(); }
   void write_pages(const uint32_t *, uint32_t, const uint8_t *) override { unsupported(); }
-  uint32_t swap_round(uint32_t, bool) override { unsupported(); }
+  std::optional<uint32_t> swap_round(uint32_t, SwapMode) override { unsupported(); }
   bool swaps_ready() const override { return true; }
   bool swaps_settled() const override { return true; }
   void set_images(uint32_t, const Image *, uint32_t n) override {

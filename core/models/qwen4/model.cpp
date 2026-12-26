@@ -556,8 +556,7 @@ void Model::load_cards(bool first) {
 void Model::sleep() {
   if (asleep_) return;
   wait_commit();
-  if (swap_bg_.joinable()) swap_bg_.join();
-  swap_error_ = nullptr;  // sleep discards the pending round
+  swap_work_.discard();
   settle_moves();
   finish_remap();
   // A swap round's choice not yet applied: its pieces go back to the spares; its halves were for these cards.
@@ -786,8 +785,7 @@ double Model::measure_host_read() {
 
 Model::~Model() {
   wait_commit();
-  if (swap_bg_.joinable()) swap_bg_.join();
-  if (move_bg_.joinable()) move_bg_.join();
+  swap_work_.discard();
   if (remap_bg_.joinable()) remap_bg_.join();
 }
 
