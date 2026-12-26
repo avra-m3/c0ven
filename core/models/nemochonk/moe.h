@@ -94,6 +94,10 @@ class Moe {
   // and drains the split lists and releases both cards with one event per layer.
   double service(Pair &chain);
   MoeTimes result(uint32_t index) const;
+  // Adaptive expert swaps: attach caller-owned [layers * experts] routing count vectors (nullable).
+  void enable_routing(std::vector<float> *use, std::vector<float> *prompt_use);
+  // Swap a host-tier expert into a GPU-tier expert's cache slot, preserving pre-split two-card arena layout.
+  void swap_experts(uint32_t layer_idx, uint32_t in_id, uint32_t out_id);
 
  private:
   struct Impl;

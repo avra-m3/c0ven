@@ -81,6 +81,16 @@ int main() {
     check(refills[2].expert == 1 && refills[2].slot == 3, "third hottest into new block slot 3");
   }
 
+  // 4. eligible_in excludes non-RAM (e.g. disk-tier) experts from entering VRAM swaps.
+  {
+    std::vector<int32_t> s0 = {0, -1, -1};
+    std::vector<std::span<const int32_t>> slots = {s0};
+    std::vector<float> use = {0.5f, 100.0f, 10.0f};
+    std::vector<uint8_t> elig = {0, 0, 1};  // expert 1 is disk-tier, expert 2 is host RAM
+    const auto chosen = choose_swaps(1, 3, use, slots, 1, {}, elig);
+    check(chosen.size() == 1 && chosen[0].in == 2 && chosen[0].out == 0, "eligible_in skips disk expert");
+  }
+
   std::printf("expert_movement_test: ok\n");
   return 0;
 }
