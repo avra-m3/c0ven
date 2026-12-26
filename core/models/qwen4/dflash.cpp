@@ -232,7 +232,7 @@ DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> 
 DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   const auto span = std::span(blocks, nblocks);
   const GgufTensor &te = token_embedding_;
-  const auto *to_float = nblocks ? ggml_get_type_traits((ggml_type)te.type)->to_float : nullptr;
+  const auto to_float = nblocks ? ggml_get_type_traits((ggml_type)te.type)->to_float : nullptr;
   const shared::DflashPassConfig cfg{ncards_, opt_.slots, DF_WINDOW, dfc_.mask_token, dfc_.is_causal, dffirst_};
   const shared::DflashCandidateView cand{ncards_, opt_.candidates, dtop_idx_, dtop_val_, dtop_n_};
   if (nblocks) {
