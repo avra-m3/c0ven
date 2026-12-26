@@ -6,7 +6,7 @@ from pathlib import Path
 
 from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import OpenConfig
-from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
+from engine.memory_plan import GIB, MIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.qwen4.tensors import split_of, table_of
 from engine.models.qwen4exp.draft import DFLASH_FILES
 from engine.models.qwen4exp.turns import ChatTokens
@@ -72,6 +72,7 @@ def open_config(
             replicate_ple_history=True,
             dflash_value_bytes=2,
             mtp_expert_bytes=mtp_expert_bytes,
+            resident_block_bytes=2 * MIB,  # ADR-0045: estimated device VM granularity.
         ),
         min_context=64,
         context_multiple=4,
