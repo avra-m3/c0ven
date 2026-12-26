@@ -77,80 +77,13 @@ void Model::init_dflash() {
 }
 
 void Model::load_dflash(Card &card) {
-  const std::string dir = opt_.draft_dir;
   card.df = std::make_unique<DfCard>();
-  DfCard &D = *card.df;
-  const uint32_t c = card.c, C = card.C, E = DF_EMBD;
-  if (DF_H % C || DF_KV % C || DF_FF % C) throw std::runtime_error("DFlash 2 does not split over these cards");
-  D.nq = DF_H / C;
-  D.nkv = DF_KV / C;
-  D.ff = DF_FF / C;
-  auto dev16 = [&](const std::vector<uint16_t> &v) { return upload<uint16_t>(card, v.data(), v.size() * 2); };
-  auto devf = [&](const std::vector<uint16_t> &h) {
-    const std::vector<float> f = shared::bf16_to_f32(h);
-    return upload<float>(card, f.data(), f.size() * 4);
-  };
-  const shared::DflashFile file(dir);
-  auto tensor = [&](const std::string &n, size_t el) { return file.tensor(n, el); };
-  const size_t qd = (size_t)D.nq * DF_D, kd = (size_t)D.nkv * DF_D;
-  D.fc = dev16(tensor("fc.weight", (size_t)E * DF_FEAT));
-  D.hnorm = devf(tensor("hidden_norm.weight", E));
-  D.norm = devf(tensor("norm.weight", E));
-  for (uint32_t l = 0; l < DF_LAYERS; l++) {
-    DfCard::Layer &Ly = D.layers[l];
-    const std::string p = "layers." + std::to_string(l) + ".";
-    Ly.in_norm = devf(tensor(p + "input_layernorm.weight", E));
-    Ly.post_norm = devf(tensor(p + "post_attention_layernorm.weight", E));
-    Ly.qn = devf(tensor(p + "self_attn.q_norm.weight", DF_D));
-    Ly.kn = devf(tensor(p + "self_attn.k_norm.weight", DF_D));
-    // q, k and v as one product's rows, and gate and up: a row's sums do not depend on the rows beside it.
-    Ly.qkv = dev16(shared::concat_bf16(
-        {shared::slice_rows(tensor(p + "self_attn.q_proj.weight", (size_t)DF_H * DF_D * E), E, c * qd, qd),
-         shared::slice_rows(tensor(p + "self_attn.k_proj.weight", (size_t)DF_KV * DF_D * E), E, c * kd, kd),
-         shared::slice_rows(tensor(p + "self_attn.v_proj.weight", (size_t)DF_KV * DF_D * E), E, c * kd, kd)}));
-    Ly.o = dev16(shared::slice_cols(tensor(p + "self_attn.o_proj.weight", (size_t)E * DF_H * DF_D), E, DF_H * DF_D,
-                                    c * qd, qd));
-    Ly.gu = dev16(shared::concat_bf16(
-        {shared::slice_rows(tensor(p + "mlp.gate_proj.weight", (size_t)DF_FF * E), E, (size_t)c * D.ff, D.ff),
-         shared::slice_rows(tensor(p + "mlp.up_proj.weight", (size_t)DF_FF * E), E, (size_t)c * D.ff, D.ff)}));
-    Ly.down = dev16(shared::slice_cols(tensor(p + "mlp.down_proj.weight", (size_t)E * DF_FF), E, DF_FF,
-                                       (size_t)c * D.ff, D.ff));
-    Ly.abase = devf(tensor(p + "attention_conv.base_kernel", 4 * E));
-    Ly.akp = dev16(tensor(p + "attention_conv.kernel_projection.weight", (size_t)DF_KP * E));
-    Ly.mbase = devf(tensor(p + "mlp_conv.base_kernel", 4 * E));
-    Ly.mkp = dev16(tensor(p + "mlp_conv.kernel_projection.weight", (size_t)DF_KP * E));
-    const size_t ring = (size_t)opt_.slots * DF_RING * kd * 4;
-    Ly.rk = upload<float>(card, nullptr, ring);
-    Ly.rv = upload<float>(card, nullptr, ring);
-  }
-  constexpr size_t W = STEP_MAX_ROWS;
-  auto fbuf = [&](size_t n) { return upload<float>(card, nullptr, W * n * 4); };
-  // The bf16 rows mv_xmx_bf16 reads are zeroed once: it reads whole tiles of 8, also past a pass's rows.
-  auto bbuf = [&](size_t n) {
-    std::vector<uint16_t> z(W * n, 0);
-    return upload<uint16_t>(card, z.data(), z.size() * 2);
-  };
-  D.feat = bbuf(DF_FEAT);
-  D.ctx = fbuf(E);
-  D.ctxb = bbuf(E);
-  D.h = fbuf(E);
-  D.x = fbuf(E);
-  D.xb = bbuf(E);
-  D.xc = fbuf(E);
-  D.xcb = bbuf(E);
-  D.dyn = fbuf(DF_KP);
-  D.qkv = fbuf(qd + 2 * kd);
-  D.q = fbuf(qd);
-  // df_attn's splits: [row][query head][DF_SPLITS][DF_D + 2] (kernels/models/qwen4exp/dflash.cl).
+  const shared::DflashFile file(opt_.draft_dir);
   constexpr size_t splits = (DF_WINDOW + STEP_MAX_RUN + 63) / 64;
-  D.part = fbuf(qd / DF_D * splits * (DF_D + 2));
-  D.o = fbuf(qd);
-  D.ob = bbuf(qd);
-  D.gu = fbuf(2 * D.ff);
-  D.gub = bbuf(D.ff);
-  D.hn = fbuf(E);
-  D.cplan = upload<DraftPlan>(card, nullptr, sizeof(DraftPlan));
-  D.bplan = upload<DraftPlan>(card, nullptr, sizeof(DraftPlan));
+  const size_t part_floats = (size_t)(DF_H / card.C) * splits * (DF_D + 2);
+  shared::df_load_card<float>(
+      *card.df, file, kDfShape, card.c, card.C, DF_FEAT, DF_KP, DF_RING, opt_.slots, part_floats,
+      [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); });
 }
 
 // A context pass of W rows (the last decode step's features into each slot's ring) or, with block, a block pass of W
@@ -267,12 +200,7 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
 
 DfCandidates Model::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blocks, uint32_t nblocks) {
   if (!df_on_) throw std::runtime_error("DFlash 2 is not loaded");
-  if (nctx > STEP_MAX_ROWS) throw std::runtime_error("a context pass takes at most STEP_MAX_ROWS rows");
-  dfcplan_->nrows = nctx;
-  for (uint32_t r = 0; r < nctx; r++) {
-    if (ctx[r].slot >= opt_.slots) throw std::runtime_error("slot out of range");
-    dfcplan_->rows[r] = {ctx[r].slot, ctx[r].pos, 0, 0, 0, DRAFT_NO_HEAD, {0, 0}};
-  }
+  shared::df_fill_context_plan(*dfcplan_, ctx, nctx, opt_.slots);
   return df_submit(blocks, nblocks);
 }
 

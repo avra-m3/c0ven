@@ -4,6 +4,15 @@
 
 namespace engine::shared {
 
+void df_fill_context_plan(DraftPlan &cplan, const StepIn *ctx, uint32_t nctx, uint32_t slots) {
+  if (nctx > STEP_MAX_ROWS) throw std::runtime_error("a context pass takes at most STEP_MAX_ROWS rows");
+  cplan.nrows = nctx;
+  for (uint32_t r = 0; r < nctx; r++) {
+    if (ctx[r].slot >= slots) throw std::runtime_error("slot out of range");
+    cplan.rows[r] = {ctx[r].slot, ctx[r].pos, 0, 0, 0, DRAFT_NO_HEAD, {0, 0}};
+  }
+}
+
 uint32_t df_validate_blocks(std::span<const DfBlock> blocks, uint32_t slots) {
   uint32_t nb = 0;
   for (size_t b = 0; b < blocks.size(); b++) {
