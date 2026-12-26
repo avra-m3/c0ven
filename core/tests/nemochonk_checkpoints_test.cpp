@@ -71,6 +71,16 @@ int main() {
   cp.budget = 0;
   cp.allocate(rt, info, 1, bytes, ptrs);
   EXPECT(rt.allocations == 4, "pinned checkpoints without a huge-page request");
+  // Double-allocate must be refused without changing published pointers.
+  bool double_alloc = false;
+  try {
+    cp.allocate(rt, info, 1, bytes, ptrs);
+  } catch (const std::logic_error &) {
+    double_alloc = true;
+  }
+  EXPECT(double_alloc, "double allocate refused");
+  cp.release(rt, info, ptrs);
+  // Repeated release is a safe no-op.
   cp.release(rt, info, ptrs);
   for (auto budget : {size_t(0), page}) {
     cp.budget = budget;
@@ -82,5 +92,47 @@ int main() {
       EXPECT(rt.released == rt.allocations && ptrs.empty() && !info.checkpoint_huge_bytes &&
                  info.huge_pages_mapped_bytes == page && pool.total_mapped_bytes() == page, "failed allocation leaked");
     }
+  }
+  // Direct CheckpointSlab: bounce_need_fn is NOT called for pinned fallback, only for HugeTLB slabs.
+  {
+    shared::CheckpointSlab slab;
+    unsigned bounce_calls = 0;
+    rt.limit = UINT32_MAX;
+    slab.allocate(rt, &pool, 0, 0, info, 1, 256, ptrs, [&] {
+      ++bounce_calls;
+      return uint64_t{64};
+    });
+    EXPECT(bounce_calls == 0 && !slab.bounce() && slab.allocated(), "pinned fallback skips bounce_need_fn");
+    slab.release(rt, &pool, info, ptrs);
+    slab.allocate(rt, &pool, page, 0, info, 1, 256, ptrs, [&] {
+      ++bounce_calls;
+      return uint64_t{64};
+    });
+    EXPECT(bounce_calls == 1 && slab.bounce() && slab.bounce_bytes() == 64, "hugetlb uses smaller bounce buffer");
+    slab.release(rt, &pool, info, ptrs);
+    EXPECT(!slab.allocated() && !slab.bounce(), "released slab clears bounce");
+  }
+  // PageTableLayout validation: bounds, parity, zero-length writes and zero page_classes.
+  {
+    const shared::PageTableLayout layout{2, 8, 16, 2};
+    const uint32_t valid[] = {2, 5, 6};
+    shared::validate_page_table_write(layout, 0, 0, valid);
+    shared::validate_page_table_write(layout, 1, 8, {});
+    auto expect_err = [](auto fn, const char *why) {
+      bool threw = false;
+      try {
+        fn();
+      } catch (const std::exception &) {
+        threw = true;
+      }
+      EXPECT(threw, "%s", why);
+    };
+    const uint32_t bad_parity[] = {3, 4};
+    expect_err([&] { shared::validate_page_table_write(layout, 0, 0, bad_parity); }, "parity mismatch");
+    const uint32_t oob_page[] = {16};
+    expect_err([&] { shared::validate_page_table_write(layout, 0, 0, oob_page); }, "page >= kv_pages");
+    expect_err([&] { shared::validate_page_table_write(layout, 2, 0, {}); }, "slot >= slots");
+    expect_err([&] { shared::validate_page_table_write(layout, 0, 7, valid); }, "write past pages_per_slot");
+    expect_err([&] { shared::validate_page_table_write({2, 8, 16, 0}, 0, 0, {}); }, "page_classes == 0");
   }
 }

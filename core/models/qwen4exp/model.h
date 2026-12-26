@@ -25,6 +25,7 @@
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/mtp_shape.h"
 #include "models/qwen4exp/shape.h"
+#include "models/shared/checkpoints.h"
 #include "models/shared/dflash_drafter.h"
 #include "models/shared/kv_vm.h"
 #include "models/shared/mtp_drafter.h"
@@ -404,8 +405,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   uint16_t *xg_host_ = nullptr;  // the inputs of what the CPU computes in a short chunk; kept across sleeps
   std::vector<uint8_t *> kv_host_;  // the host copies of K and V, [card][attention layer][K, V]; kept across sleeps
   std::vector<uint32_t> ptab_host_; // host mirror of card->ptab, [slot][pages_per_slot()]
-  uint8_t *ckpt_bounce_ = nullptr;   // pinned bounce buffer for staged huge-page checkpoints (state.cpp)
-  uint64_t ckpt_bounce_bytes_ = 0;
+  shared::CheckpointSlab ckpt_slab_;  // persistent checkpoint backing and bounce buffer (state.cpp)
   bool kv_staged_ = false;
   static constexpr uint32_t kKvTileTokens = 16384;
   uint32_t kv_tiles_ = 0;

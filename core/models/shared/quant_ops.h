@@ -7,13 +7,14 @@
 #include <string>
 
 #include "load/gguf.h"
+#include "models/shared/align.h"
 #include "moe_tile.h"
 #include "quant.h"
 
 namespace engine::model_ops {
 
 inline uint64_t a8_bytes(uint64_t K) { return K + K / 8; }
-inline uint64_t align256(uint64_t x) { return (x + 255) & ~255ull; }
+using shared::align256;
 
 inline bool is_raw(uint32_t type) { return type == QT_F32 || type == QT_F16 || type == QT_BF16; }
 

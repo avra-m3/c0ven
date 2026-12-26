@@ -7,30 +7,31 @@ namespace engine::nemochonk {
 
 struct Checkpoints {
   HostPool &pool;
-  uint64_t budget, fallback;
+  uint64_t budget;
+  uint64_t fallback;
   uint8_t *bounce = nullptr;
 
-  void report(LoadInfo &info) const { slab().report(info); }
+  Checkpoints(HostPool &pool, uint64_t budget, uint64_t fallback) : pool(pool), budget(budget), fallback(fallback) {}
 
-  void allocate(auto &rt, LoadInfo &info, uint32_t count, uint64_t bytes, std::vector<uint8_t *> &out) {
-    auto s = slab();
+  template <class Rt>
+  void allocate(Rt &rt, LoadInfo &info, uint32_t count, uint64_t bytes, std::vector<uint8_t *> &out) {
     try {
-      s.allocate(rt, info, count, bytes, out);
-      bounce = s.bounce;
+      slab_.allocate(rt, &pool, budget, fallback, info, count, bytes, out);
+      bounce = slab_.bounce();
     } catch (...) {
-      bounce = s.bounce;
+      bounce = slab_.bounce();
       throw;
     }
   }
 
-  void release(auto &rt, LoadInfo &info, std::vector<uint8_t *> &ptrs) {
-    auto s = slab();
-    s.release(rt, info, ptrs);
-    bounce = s.bounce;
+  template <class Rt>
+  void release(Rt &rt, LoadInfo &info, std::vector<uint8_t *> &ptrs) {
+    slab_.release(rt, &pool, info, ptrs);
+    bounce = slab_.bounce();
   }
 
  private:
-  shared::CheckpointSlab slab() const { return {&pool, budget, fallback, bounce, 0}; }
+  shared::CheckpointSlab slab_;
 };
 
 }  // namespace engine::nemochonk

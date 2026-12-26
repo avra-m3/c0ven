@@ -23,8 +23,8 @@ void Model::save_slot(uint32_t slot, uint8_t *dst) {
   if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
   wait_commit();
   if (host_pool_ && host_pool_->contains(dst)) {
-    if (!ckpt_bounce_) throw std::logic_error("save_slot: missing checkpoint staging buffer");
-    qwen_family::read_fixed_state_staged(cards_, slot, dst, ckpt_bounce_);
+    if (!ckpt_slab_.bounce()) throw std::logic_error("save_slot: missing checkpoint staging buffer");
+    qwen_family::read_fixed_state_staged(cards_, slot, dst, ckpt_slab_.bounce());
   } else {
     qwen_family::read_fixed_state(cards_, slot, dst);
   }
@@ -34,8 +34,8 @@ void Model::load_slot(uint32_t slot, const uint8_t *src) {
   if (slot >= opt_.slots) throw std::runtime_error("slot out of range");
   wait_commit();
   if (host_pool_ && host_pool_->contains(src)) {
-    if (!ckpt_bounce_) throw std::logic_error("load_slot: missing checkpoint staging buffer");
-    qwen_family::write_fixed_state_staged(cards_, slot, src, ckpt_bounce_);
+    if (!ckpt_slab_.bounce()) throw std::logic_error("load_slot: missing checkpoint staging buffer");
+    qwen_family::write_fixed_state_staged(cards_, slot, src, ckpt_slab_.bounce());
   } else {
     qwen_family::write_fixed_state(cards_, slot, src);
   }
@@ -49,31 +49,18 @@ void Model::free_pinned(void *p) {
 }
 
 void Model::alloc_checkpoints(uint32_t count, uint64_t slot_bytes, std::vector<uint8_t *> &out) {
-  shared::CheckpointSlab slab{host_pool_.get(), opt_.checkpoint_huge_bytes, opt_.huge_fallback_bytes, ckpt_bounce_,
-                              ckpt_bounce_bytes_};
-  const uint64_t need = count ? qwen_family::max_fixed_state_region(cards_) : 0;
-  try {
-    slab.allocate(*rt_, info_, count, slot_bytes, out, need);
-  } catch (...) {
-    ckpt_bounce_ = slab.bounce;
-    ckpt_bounce_bytes_ = slab.bounce_bytes;
-    throw;
-  }
-  ckpt_bounce_ = slab.bounce;
-  ckpt_bounce_bytes_ = slab.bounce_bytes;
+  ckpt_slab_.allocate(*rt_, host_pool_.get(), opt_.checkpoint_huge_bytes, opt_.huge_fallback_bytes, info_, count,
+                      slot_bytes, out, [&] { return qwen_family::max_fixed_state_region(cards_); });
 }
 
 void Model::free_checkpoints(std::vector<uint8_t *> &ptrs) {
-  // A failed wake can leave a slab without any published slot pointers.
-  shared::CheckpointSlab slab{host_pool_.get(), opt_.checkpoint_huge_bytes, opt_.huge_fallback_bytes, ckpt_bounce_,
-                              ckpt_bounce_bytes_};
-  slab.release(*rt_, info_, ptrs);
-  ckpt_bounce_ = slab.bounce;
-  ckpt_bounce_bytes_ = slab.bounce_bytes;
+  ckpt_slab_.release(*rt_, host_pool_.get(), info_, ptrs);
 }
 
 void Model::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) {
-  shared::validate_page_table_write(slot, opt_.slots, first, npp_, pages, n, kv_pages_, page_classes_);
+  if (n && !pages) throw std::invalid_argument("pages pointer is null");
+  const shared::PageTableLayout layout{opt_.slots, npp_, kv_pages_, page_classes_};
+  shared::validate_page_table_write(layout, slot, first, std::span(pages, n));
   if (kv_res_) kvs_to_[slot] = 0;  // the slot's new pages have no resident copy
   if (n == 0) return;
   if (!ptab_host_.empty()) std::memcpy(ptab_host_.data() + (size_t)slot * npp_ + first, pages, (size_t)n * 4);
