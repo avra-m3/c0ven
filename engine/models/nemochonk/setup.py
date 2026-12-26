@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -12,7 +13,8 @@ from engine.models.nemochonk.placement import routing_profile
 from engine.models.nemochonk.split import split_of
 from engine.models.nemochonk.tensors import read_table
 from engine.models.shared.setup import build_open_config
-from engine.scheduler import CheckpointRule, every_16k
+from engine.models.shared.turns import LONG_SYSTEM, boundary_checkpoint_rule
+from engine.scheduler import CheckpointRule
 
 __all__ = [
     "MAX_SERVE_CARDS",
@@ -47,9 +49,47 @@ def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -
     return model
 
 
+# Default Tekken v15 special token IDs (frontend/template.py).
+_TEKKEN_V15 = {
+    "<s>": 1,
+    "[/INST]": 4,
+    "[SYSTEM_PROMPT]": 17,
+    "[/SYSTEM_PROMPT]": 18,
+    "[/MODEL_SETTINGS]": 37,
+}
+
+
+def _tekken_ids(model: Path | None) -> dict[str, int]:
+    ids = dict(_TEKKEN_V15)
+    if model is None:
+        return ids
+    base = model if model.is_dir() else model.parent
+    tk = base / "tekken.json"
+    if not tk.is_file():
+        return ids
+    try:
+        data = json.loads(tk.read_text())
+        for row in data.get("special_tokens", ()):
+            name = row.get("token_str")
+            rank = row.get("rank")
+            if isinstance(name, str) and name in ids and isinstance(rank, int):
+                ids[name] = rank
+    except (OSError, ValueError, TypeError):
+        return dict(_TEKKEN_V15)
+    return ids
+
+
 def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> CheckpointRule:
-    """Checkpoint every 16k prompt tokens: the Tekken template has no message-boundary table here."""
-    return every_16k
+    """Checkpoint Tekken v15 prompts after each `[/INST]`, every 16k tokens, and after long system prompts."""
+    ids = _tekken_ids(model)
+    return boundary_checkpoint_rule(
+        turn_markers=((ids["[/INST]"],),),
+        mark_after=True,
+        system_prefixes=((ids["<s>"], ids["[SYSTEM_PROMPT]"]),),
+        system_end=(ids["[/SYSTEM_PROMPT]"],),
+        system_trailing=(ids["[/MODEL_SETTINGS]"],),
+        long_system=LONG_SYSTEM,
+    )
 
 
 def vision_file(model: Path) -> None:
