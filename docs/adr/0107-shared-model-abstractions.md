@@ -86,8 +86,8 @@ Adding a model currently copies or re-implements subsystems that share the same 
   Qwen DFlash).
 - **Expert movement:** `core/models/shared/expert_movement.{h,cpp}` (with `eligible_in` mask keeping disk-tier experts
   out of RAM-to-VRAM swaps) and `core/models/shared/kv_vm.h`. `OpenConfig::allow_swaps` decouples adaptive swaps from
-  `SHARE_KV` so models without Level Zero VM region sharing (such as `nemochonk`) run live adaptive swaps when not
-  deterministic.
+  `SHARE_KV` so models with `fixed_placement` enabled (such as `nemochonk`) run live adaptive swaps and VM-backed KV sharing via
+  `core/models/shared/kv_share_vm.h` (`KvShareVm`) when not deterministic.
 - **Checkpoints and page state:** `CheckpointSlab`, `validate_page_table_write`, and `validate_page_ids` in
   `core/models/shared/checkpoints.h`, used by both `qwen-family/state.cpp` and `nemochonk/mixers.cpp`.
 - **Python setup and prefix caching:** `engine/models/shared/{dflash,setup,turns}.py`, with `nemochonk` using Tekken

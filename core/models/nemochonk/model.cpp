@@ -21,6 +21,7 @@
 #include "load/safetensors.h"
 #include "load/routing.h"
 #include "models/shared/expert_movement.h"
+#include "models/shared/kv_share_vm.h"
 #include "models/shared/mtp_drafter.h"
 #include "models/shared/mxfp4_head.h"
 #include "models/nemochonk/checkpoints.h"
@@ -124,6 +125,9 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   unsigned cpu_threads_;
   bool asleep_ = false;
   bool adapt_swaps_ = false;
+  bool share_ = false;
+  uint32_t kv_want_ = 0, kv_margin_ = 0;
+  std::optional<shared::KvShareVm<ze_physical_mem_handle_t>> vm_share_;
   std::vector<float> use_, prompt_use_;
   uint64_t swaps_ = 0;
   static constexpr size_t hidden_bytes = E * sizeof(uint16_t);
@@ -1113,7 +1117,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   Nano(const SafetensorsSource &src, const Options &o, const Weights &w, const std::vector<LayerPlan> &plan,
        std::ifstream &profile, bool draft)
       : rt(1, [&](uint32_t visible) { return active_cards(o.max_cards, visible, draft); }),
-        weights(rt, w, plan, read_split(profile, rt.ncards(), o.kv_pages), o.anon_arena && o.hugetlb_arena),
+        weights(rt, w, plan, read_split(profile, rt.ncards(), o.kv_pages), o.anon_arena && o.hugetlb_arena, o.share_kv && o.adapt_swaps),
         checkpoints{weights.host_pool(), o.checkpoint_huge_bytes, o.huge_fallback_bytes},
         hc{lib,
            weights,
@@ -1132,6 +1136,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         opt_kv_pages_(o.kv_pages),
         reserve_bytes_(o.reserve_bytes) {
     adapt_swaps_ = o.adapt_swaps;
+    share_ = o.share_kv && o.adapt_swaps;
     if (adapt_swaps_) {
       use_.assign(Moe::layers * Router::experts, 0.0f);
       prompt_use_.assign(Moe::layers * Router::experts, 0.0f);
@@ -1203,6 +1208,47 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
             << std::setprecision(12);
     }
   }
+  void flush_vm() {
+    if (!vm_share_) return;
+    const uint32_t blk = uint32_t(vm_share_->blk);
+    const uint32_t own = vm_share_->own_pages();
+    vm_share_->remapper.run(own, 0, false, [&](const shared::VmOp<ze_physical_mem_handle_t> &op) {
+      if (op.block) rt.vm_map(op.va, blk, op.block);
+      else rt.vm_unmap(op.va, blk);
+    });
+  }
+  uint32_t refill_from_spare(uint32_t max_refills, bool seed_cold = false) {
+    if (!vm_share_ || !vm_share_->spare_blocks() || !max_refills) return 0;
+    const auto tables = shared::build_swap_tables(Moe::layers, Router::experts, [&](uint32_t i, uint32_t e) {
+      const auto &re = weights.experts[size_t(i) * Router::experts + e];
+      const auto tier = re.tier == Tier::gpu ? shared::ExpertTier::gpu
+                      : re.tier == Tier::host ? shared::ExpertTier::host
+                                              : shared::ExpertTier::disk;
+      return std::pair{tier, int32_t(re.slot)};
+    });
+    std::vector<std::vector<uint32_t>> uncached_buf(Moe::layers);
+    std::vector<std::span<const uint32_t>> uncached(Moe::layers);
+    for (uint32_t i = 0; i < Moe::layers; ++i) {
+      for (uint32_t e = 0; e < Router::experts; ++e)
+        if (tables.eligible_in[size_t(i) * Router::experts + e]) uncached_buf[i].push_back(e);
+      uncached[i] = uncached_buf[i];
+    }
+    std::vector<float> scores;
+    std::span<const float> use_view = use_;
+    if (seed_cold) {
+      scores.assign(Moe::layers * Router::experts, 0.0f);
+      for (uint32_t i = 0; i < Moe::layers; ++i)
+        for (uint32_t e = 0; e < Router::experts; ++e)
+          scores[size_t(i) * Router::experts + e] = float(Router::experts - e);
+      use_view = scores;
+    }
+    const auto refills = vm_share_->plan_refills(use_view, tables.spans, uncached, max_refills);
+    if (refills.empty()) return 0;
+    for (const auto &rf : refills) vm_share_->map_cache_for_slot(rf.layer, rf.slot);
+    flush_vm();
+    for (const auto &rf : refills) moe_->refill_expert(rf.layer, rf.expert, uint32_t(rf.slot));
+    return uint32_t(refills.size());
+  }
   void require_awake() const {
     if (asleep_) throw std::runtime_error("Nano is asleep");
   }
@@ -1219,10 +1265,13 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         for (auto &p : row_arr) p.reset();
     pair.reset();
     active_pair = nullptr;
+    vm_share_.reset();
     mixers_.reset();
     moe_.reset();
     for (uint32_t c = 0; c < load.cards; ++c) lanes[c].release_device(rt);
     weights.release_device(rt);
+    if (share_)
+      for (uint32_t c = 0; c < load.cards; ++c) rt.free_card(c);
     for (auto &s : slots) s = {};
     for (auto &h : history) h = {};
     captured.clear();
@@ -1241,11 +1290,35 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       active_pair = &*pair;
     }
     mixers_.emplace(rt, lib, weights, context, std::max<uint32_t>(kRows, capacity), uint32_t(slots.size()),
-                    opt_kv_pages_);
+                    opt_kv_pages_, share_);
     kv_pages_cached_ = mixers_->kv_pages();
     pages_per_slot_cached_ = mixers_->pages_per_slot();
     moe_.emplace(rt, Router{hc, routed_scale_}, weights, std::max<uint32_t>(kRows, capacity), cpu_threads_);
     if (adapt_swaps_) moe_->enable_routing(&use_, &prompt_use_);
+    if (share_) {
+      auto &vm = vm_share_.emplace();
+      vm.blk = weights.vm_block();
+      vm.max_experts = Router::experts;
+      vm.kv_specs = mixers_->vm_kv_specs();
+      vm.slot_bytes.assign(Moe::layers, Experts::slot_bytes / load.cards);
+      vm.cards.resize(load.cards);
+      for (uint32_t c = 0; c < load.cards; ++c) {
+        vm.cards[c].kv = mixers_->vm_kv_regions(c);
+        vm.cards[c].cache = weights.vm_cache_regions(c);
+      }
+      const uint32_t total_kv = mixers_->kv_pages();
+      const size_t spare_n = vm.blocks_needed_for_kv(total_kv);
+      for (uint32_t c = 0; c < load.cards; ++c) {
+        vm.cards[c].spare.reserve(spare_n);
+        for (size_t i = 0; i < spare_n; ++i) vm.cards[c].spare.push_back(rt.vm_create(c, vm.blk));
+      }
+      vm.remapper.set_mapped(vm.own_pages(), 0);
+      kv_want_ = vm_share_->own_pages();
+      kv_margin_ = std::max<uint32_t>(4u, std::min<uint32_t>(64u, total_kv / 8u));
+      // Immediately lend unused KV blocks to cache additional host-tier experts.
+      refill_from_spare(Moe::layers * Router::experts, true);
+      for (uint32_t c = 0; c < load.cards; ++c) load.device_bytes[c] = rt.device_bytes(c);
+    }
     uint32_t single = 1;
     record([&](ze::List &q, Lane &d, const Connections &h) {
       d.lib_peer_flag = peer;
@@ -1517,17 +1590,56 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     mixers_->copy_page(to, from, cells);
   }
   void kv_need(uint32_t used, uint32_t) override {
+    auto lock = audit_lock();
+    require_awake();
     if (used > kv_pages()) unsupported();
+    if (!share_ || !vm_share_) return;
+    kv_want_ = std::max(kv_want_, used);
+    if (vm_share_->own_pages() >= used) return;
+    if (vm_share_->blocks_needed_for_kv(used) > vm_share_->spare_blocks()) {
+      const auto tables = shared::build_swap_tables(Moe::layers, Router::experts, [&](uint32_t i, uint32_t e) {
+        const auto &re = weights.experts[size_t(i) * Router::experts + e];
+        const auto tier = re.tier == Tier::gpu ? shared::ExpertTier::gpu
+                        : re.tier == Tier::host ? shared::ExpertTier::host
+                                                : shared::ExpertTier::disk;
+        return std::pair{tier, int32_t(re.slot)};
+      });
+      const auto evicts = vm_share_->plan_evict_for_kv(used, use_, tables.spans);
+      for (const auto &ev : evicts) {
+        for (uint32_t v : ev.victims) moe_->evict_expert(ev.layer, v);
+        for (const auto &mv : ev.moves) moe_->move_expert_slot(ev.layer, mv.from, mv.to);
+      }
+      vm_share_->commit_evict_unmap(evicts, used);
+    } else {
+      vm_share_->grow_kv(used);
+    }
+    flush_vm();
   }
-  void kv_ahead() override {}
+  void kv_ahead() override {
+    if (!share_ || !vm_share_) return;
+    const uint32_t target = std::min(kv_pages(), kv_want_ + kv_margin_);
+    if (vm_share_->own_pages() < target && vm_share_->blocks_needed_for_kv(target) <= vm_share_->spare_blocks()) {
+      vm_share_->grow_kv(target);
+      flush_vm();
+    }
+  }
+  void kv_back(uint32_t pages) override {
+    if (share_ && pages > kv_want_) kv_need(pages, UINT32_MAX);
+  }
   void kvs_drop(uint32_t, uint32_t) override {}
   uint32_t prompt_chunk() const override { return capacity; }
   uint32_t fetch_rows() const override { return capacity; }
   uint32_t decode_weight() const override { return 1; }
   const LoadInfo &info() const override { return load; }
   const StepStats &last_stats() const override { return stats; }
-  uint32_t experts_cached() const override { return load.experts_per_layer; }
-  uint32_t experts_floor() const override { return experts_cached(); }
+  uint32_t experts_cached() const override {
+    if (!share_ || weights.experts.size() != Moe::layers * Router::experts) return load.experts_per_layer;
+    uint32_t gpu = 0;
+    for (const auto &e : weights.experts)
+      if (e.tier == Tier::gpu) ++gpu;
+    return gpu / Moe::layers;
+  }
+  uint32_t experts_floor() const override { return load.experts_per_layer; }
   NgramStats ngram_stats() const override { return {}; }
   void note_prompt_routing(bool add) override {
     if (!adapt_swaps_) return;
@@ -1550,6 +1662,23 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     auto lock = audit_lock();
     require_awake();
     if (!adapt_swaps_ || !max_swaps || weights.experts.size() != Moe::layers * Router::experts) return 0;
+    if (share_ && vm_share_) {
+      const uint32_t own = vm_share_->own_pages();
+      const uint32_t m = kv_margin_;
+      if (own < std::min(kv_pages(), kv_want_ + m)) {
+        kv_need(std::min(kv_pages(), kv_want_ + 2 * m), UINT32_MAX);
+        return 0;
+      }
+      if (own > kv_want_ + 4 * m) {
+        vm_share_->shrink_kv(kv_want_ + 2 * m);
+        flush_vm();
+      }
+      const uint32_t refilled = refill_from_spare(max_swaps, false);
+      if (refilled) {
+        if (decay) shared::decay_routing(use_);
+        return refilled;
+      }
+    }
     const auto tables = shared::build_swap_tables(Moe::layers, Router::experts, [&](uint32_t i, uint32_t e) {
       const auto &re = weights.experts[size_t(i) * Router::experts + e];
       const auto tier = re.tier == Tier::gpu ? shared::ExpertTier::gpu
@@ -1682,6 +1811,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (verifying) throw std::invalid_argument("uncommitted Nano window");
     for (const auto &s : slots)
       if (s.pending) throw std::invalid_argument("uncommitted Nano window");
+    if (share_ && vm_share_) kv_need(kv_pages(), UINT32_MAX);
     release_device();
   }
   void wake() override {
@@ -1715,7 +1845,7 @@ static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &
   const uint64_t pool = opt.kv_pages ? uint64_t(opt.kv_pages) * KV_PAGE_CELLS : uint64_t(opt.slots) * opt.max_ctx;
   if (!opt.slots || !opt.max_ctx || opt.max_ctx > 131072 || opt.max_ctx % KV_PAGE_CELLS ||
       pool < opt.max_ctx || pool > UINT32_MAX || (opt.kv_resident && opt.kv_resident < opt.max_ctx) ||
-      !opt.prompt_chunk || opt.prompt_chunk > 131072 || opt.share_kv ||
+      !opt.prompt_chunk || opt.prompt_chunk > 131072 ||
       !opt.vision_path.empty() || !opt.candidates || opt.candidates > 64)
     unsupported();
   std::ifstream file(*opt.routing_profile);
