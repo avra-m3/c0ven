@@ -31,8 +31,7 @@ class MissCost {
 // kMaxPlans.
 class SwapCadence {
  public:
-  // A swap round gives the swap thread kMinPlans plans to build the next one, and the cache is not left longer than
-  // kMaxPlans without one.
+  // A round gives the swap thread at least kMinPlans plans. Another is due by kMaxPlans, even if it must wait.
   static constexpr uint32_t kMinPlans = 4;
   static constexpr uint32_t kMaxPlans = 16;
 
