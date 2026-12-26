@@ -1171,14 +1171,13 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     load.arena_anon = true;
     weights.report_huge_pages(load);
     // The draft bank is fixed. Only target experts can move to the host or disk.
-    uint64_t cached = 0;
     for (const auto &p : plan) {
       load.experts_per_layer += p.gpu;
       load.arena_bytes += p.host * Experts::slot_bytes;
-      cached += p.gpu * Experts::slot_bytes / load.cards;
+      floor_bytes_ += p.gpu * Experts::slot_bytes / load.cards;
     }
     for (uint32_t c = 0; c < load.cards; ++c)
-      load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], cached, o.reserve_bytes);
+      load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], floor_bytes_, o.reserve_bytes);
     load.experts_per_layer /= plan.size();
     if (const auto *flag = std::getenv("NANO_AUDIT_STATE"); flag && std::strcmp(flag, "1") == 0)
       audit_before.resize(o.slots);
@@ -1386,7 +1385,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (!ze::queue_stuck() && !asleep_) release_device();
   }
   uint32_t opt_kv_pages_ = 0, kv_pages_cached_ = 0, pages_per_slot_cached_ = 0;
-  uint64_t reserve_bytes_ = 0;
+  uint64_t reserve_bytes_ = 0, floor_bytes_ = 0;
   void elapsed(double seconds) { load.seconds = seconds; }
   DecodeReadback decode_readback() {
     if (!decode_rows) throw std::logic_error("missing Nano decode");
@@ -1822,17 +1821,18 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   void wake() override {
     auto lock = audit_lock();
     if (!asleep_) return;
+    // Refills borrow host slots. A failed wake must retry from the floor placement.
+    std::vector<ResidentExpert> saved;
+    if (share_) saved = weights.experts;
     try {
       weights.reload_device(rt);
       allocate_device(false);
-      uint64_t cached = 0;
-      for (const auto &e : weights.experts)
-        if (e.tier == Tier::gpu) cached += Experts::slot_bytes / load.cards;
       for (uint32_t c = 0; c < load.cards; ++c)
-        load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], cached, reserve_bytes_);
+        load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], floor_bytes_, reserve_bytes_);
       asleep_ = false;
     } catch (...) {
       release_device();
+      if (share_) weights.experts.swap(saved);
       throw;
     }
   }

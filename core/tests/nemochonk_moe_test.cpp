@@ -21,7 +21,7 @@ unsigned groups;
 const uint8_t *decode_cache[2]{};
 bool stuck, probe_timeout, fail_free, lose_stage;
 void *stage;
-bool reject_recording;
+bool reject_recording, fail_upload;
 unsigned gates;
 std::map<const ze::List *, std::vector<uint32_t *>> requests;
 unsigned poll_mask = 3, joins, signals;
@@ -361,6 +361,10 @@ void List::copy_rows(void *, size_t, const void *, size_t, size_t, size_t) {
   EXPECT(false, "unexpected pitched copy");
 }
 void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t, std::initializer_list<ze_event_handle_t>) {
+  if (fail_upload) {
+    fail_upload = false;
+    throw std::runtime_error("injected trunk copy failure");
+  }
   std::memcpy(dst, src, bytes);
 }
 void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t, uint32_t, uint32_t,
@@ -429,6 +433,23 @@ int main() {
     }
   }
   stuck = false;
+  {
+    ze::Runtime rt(2);
+    auto w = weights(rt);
+    w.release_device(rt);
+    const auto live = regions.size();
+    fail_upload = true;
+    try {
+      w.reload_device(rt);
+      EXPECT(false, "missed a failed wake");
+    } catch (const std::runtime_error &e) {
+      EXPECT(std::string(e.what()) == "injected trunk copy failure", "%s", e.what());
+    }
+    EXPECT(w.asleep() && w.trunk.empty() && w.trunk1.empty() && regions.size() == live,
+           "failed wake retained partial device state");
+    w.reload_device(rt);
+    EXPECT(!w.asleep() && w.trunk.contains("norm") && w.trunk1.contains("norm"), "wake retry lost trunk");
+  }
   for (unsigned mask : {3, 1, 2, 0}) {
     poll_mask = mask;
     exercise();

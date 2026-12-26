@@ -1112,8 +1112,10 @@ int main(int argc, char **argv) try {
     require(full <= initial, "KV growth increased the expert cache");
     model->kv_need(0);
     if (full < initial) require(model->swap_round(64, false) > 0, "released KV did not return to experts");
+    const auto budget = model->info().expert_budget[0];
     model->sleep();
     model->wake();
+    require(model->info().expert_budget[0] == budget, "wake counted borrowed KV as expert budget");
     require(model->experts_cached() == initial, "wake changed cache capacity");
     return 0;
   }

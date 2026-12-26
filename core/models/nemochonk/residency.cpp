@@ -350,9 +350,9 @@ const std::vector<shared::VmRegion<ze_physical_mem_handle_t>> &Residency::vm_cac
 
 void Residency::reload_device(ze::Runtime &rt) {
   if (!asleep_) return;
+  asleep_ = false;
   try {
     load_device(rt, false);
-    asleep_ = false;
   } catch (...) {
     release_device(rt);
     throw;
