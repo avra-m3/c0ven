@@ -1090,7 +1090,7 @@ void histories(Model &m, Trace &trace, const char *path) {
 }  // namespace
 
 int main(int argc, char **argv) try {
-  require(argc >= 3 && argc <= 6, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [mtp|long-tokens.bin [window-slots]]]");
+  require(argc >= 3 && argc <= 6, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [mtp|share|long-tokens.bin [window-slots]]]");
   engine::Options opt;
   if (std::getenv("NANO_TEST_CHECKPOINT_HUGE")) {
     opt.checkpoint_huge_bytes = 1ull << 30;
@@ -1100,6 +1100,22 @@ int main(int argc, char **argv) try {
   if (argc >= 4) {
     require(std::string(argv[3]) == "1" || std::string(argv[3]) == "2", "expected 1 or 2 cards");
     opt.max_cards = uint32_t(argv[3][0] - '0');
+  }
+  if (argc == 5 && std::string(argv[4]) == "share") {
+    opt.adapt_swaps = opt.share_kv = true;
+    if (opt.max_cards == 2) opt.draft_dir = argv[1];
+    auto model = nemochonk::open(engine::SafetensorsSource(argv[1]), opt);
+    const auto initial = model->experts_cached();
+    model->swap_round(64, false);
+    model->kv_need(model->kv_pages());
+    const auto full = model->experts_cached();
+    require(full <= initial, "KV growth increased the expert cache");
+    model->kv_need(0);
+    if (full < initial) require(model->swap_round(64, false) > 0, "released KV did not return to experts");
+    model->sleep();
+    model->wake();
+    require(model->experts_cached() == initial, "wake changed cache capacity");
+    return 0;
   }
   const bool serving = argc == 5 && std::string(argv[4]) == "mtp";
   if (serving) opt.draft_dir = argv[1];

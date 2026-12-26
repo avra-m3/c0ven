@@ -1313,7 +1313,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         for (size_t i = 0; i < spare_n; ++i) vm.cards[c].spare.push_back(rt.vm_create(c, vm.blk));
       }
       vm.remapper.set_mapped(vm.own_pages(), 0);
-      kv_want_ = vm_share_->own_pages();
+      kv_want_ = 0;
       kv_margin_ = std::max<uint32_t>(4u, std::min<uint32_t>(64u, total_kv / 8u));
       // Immediately lend unused KV blocks to cache additional host-tier experts.
       refill_from_spare(Moe::layers * Router::experts, true);
@@ -1594,7 +1594,12 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     require_awake();
     if (used > kv_pages()) unsupported();
     if (!share_ || !vm_share_) return;
-    kv_want_ = std::max(kv_want_, used);
+    kv_want_ = used;
+    ensure_kv(used);
+  }
+  // The caller holds the audit lock. Backing a margin or draining the cache for sleep
+  // must not change the number of pages the engine still needs.
+  void ensure_kv(uint32_t used) {
     if (vm_share_->own_pages() >= used) return;
     if (vm_share_->blocks_needed_for_kv(used) > vm_share_->spare_blocks()) {
       const auto tables = shared::build_swap_tables(Moe::layers, Router::experts, [&](uint32_t i, uint32_t e) {
@@ -1666,7 +1671,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       const uint32_t own = vm_share_->own_pages();
       const uint32_t m = kv_margin_;
       if (own < std::min(kv_pages(), kv_want_ + m)) {
-        kv_need(std::min(kv_pages(), kv_want_ + 2 * m), UINT32_MAX);
+        ensure_kv(std::min(kv_pages(), kv_want_ + 2 * m));
         return 0;
       }
       if (own > kv_want_ + 4 * m) {
@@ -1811,7 +1816,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (verifying) throw std::invalid_argument("uncommitted Nano window");
     for (const auto &s : slots)
       if (s.pending) throw std::invalid_argument("uncommitted Nano window");
-    if (share_ && vm_share_) kv_need(kv_pages(), UINT32_MAX);
+    if (vm_share_) ensure_kv(kv_pages());
     release_device();
   }
   void wake() override {
