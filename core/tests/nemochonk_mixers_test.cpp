@@ -5,6 +5,7 @@
 #include <string>
 
 #include "models/nemochonk/mixers.h"
+#include "models/nemochonk/mqa.h"
 #include "test_util.h"
 
 namespace {
@@ -185,6 +186,16 @@ void page_classes(uint32_t cards, uint32_t expected) {
     m.set_pages(2, expected, &expected, 1);
     EXPECT(false, "mapped beyond the slot");
   } catch (const std::invalid_argument &) {}
+  if (cards == 2) {
+    bool parity_threw = false;
+    try {
+      const uint32_t bad_parity = 1;
+      m.set_pages(2, 0, &bad_parity, 1);
+    } catch (const std::runtime_error &) {
+      parity_threw = true;
+    }
+    EXPECT(parity_threw, "set_pages accepted wrong parity page");
+  }
   try {
     Mixers too_small(rt, lib, weights, 2052, 8, 3, expected - 1);
     EXPECT(false, "accepted a pool smaller than one slot");
@@ -236,6 +247,35 @@ void packed_writer(uint32_t cards, bool fp32) {
          "wrong rebased writer plan");
 }
 
+
+void kv_disk_roundtrip(uint32_t cards, uint32_t context) {
+  ze::Runtime rt(cards);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, context, 8, 2);
+  const uint64_t pb = m.kv_page_bytes();
+  const uint64_t expected_kv = 8ull * 2ull * KV_PAGE_CELLS * MQA::D * sizeof(uint16_t);
+  const uint64_t expected_idx = (cards == 2 || context > MQA::budget)
+                                    ? 8ull * KV_PAGE_CELLS * 128ull * sizeof(uint16_t)
+                                    : 0;
+  EXPECT(pb == expected_kv + expected_idx, "unexpected kv_page_bytes: got %llu expected %llu",
+         (unsigned long long)pb, (unsigned long long)(expected_kv + expected_idx));
+  const uint32_t pages[] = {0, cards == 2 ? 3u : 2u};
+  std::vector<uint8_t> src(2 * pb), dst(2 * pb);
+  for (size_t i = 0; i < src.size(); ++i) src[i] = uint8_t((i * 131 + 7) & 0xff);
+  m.write_pages(pages, 2, src.data());
+  m.read_pages(pages, 2, dst.data());
+  EXPECT(dst == src, "kv disk round-trip mismatch (cards=%u ctx=%u)", cards, context);
+  bool threw = false;
+  try {
+    const uint32_t bad = m.kv_pages();
+    m.read_pages(&bad, 1, dst.data());
+  } catch (const std::runtime_error &) {
+    threw = true;
+  }
+  EXPECT(threw, "read_pages accepted out-of-range page");
+}
+
 void stuck_teardown() {
   ze::Runtime rt(2);
   ze::Library lib(rt);
@@ -270,5 +310,8 @@ int main() {
     engine::nemochonk::packed_writer(cards, false);
     engine::nemochonk::packed_writer(cards, true);
   }
+  engine::nemochonk::kv_disk_roundtrip(1, 2048);
+  engine::nemochonk::kv_disk_roundtrip(1, 4096);
+  engine::nemochonk::kv_disk_roundtrip(2, 4096);
   engine::nemochonk::stuck_teardown();
 }

@@ -132,8 +132,7 @@ uint64_t Model::kv_page_bytes() const {
 }
 
 void Model::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
-  for (uint32_t i = 0; i < n; i++)
-    if (pages[i] >= kv_pages_) throw std::runtime_error("page " + std::to_string(pages[i]) + " out of the pool");
+  shared::validate_page_ids(pages, n, kv_pages_);
   if (n == 0) return;
   wait_commit();
   std::vector<bool> queued(cards_.size(), false);
@@ -160,8 +159,7 @@ void Model::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
 }
 
 void Model::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
-  for (uint32_t i = 0; i < n; i++)
-    if (pages[i] >= kv_pages_) throw std::runtime_error("page " + std::to_string(pages[i]) + " out of the pool");
+  shared::validate_page_ids(pages, n, kv_pages_);
   if (n == 0) return;
   wait_commit();
   if (kv_res_) std::fill(kvs_to_.begin(), kvs_to_.end(), 0);  // the pages lose their resident copies

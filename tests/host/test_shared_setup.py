@@ -5,6 +5,9 @@ from __future__ import annotations
 import pytest
 
 from engine.memory_plan import GIB, PlanOptions
+from engine.models.nemochonk import setup as nemo_setup
+from engine.models.qwen4 import setup as qwen4_setup
+from engine.models.qwen4exp import setup as qwen4exp_setup
 from engine.models.qwen4exp.setup import memory_plan
 from engine.models.qwen4exp.tensors import from_tsv
 from engine.models.shared.setup import build_open_config
@@ -44,3 +47,9 @@ def test_build_open_config_sets_hugetlb_and_overrides(monkeypatch: pytest.Monkey
     assert cfg.fixed_placement is True
     assert cfg.prompt_chunk == 2368
     assert cfg.private_prefix_tail is True
+
+
+def test_all_models_support_kv_disk() -> None:
+    assert nemo_setup.SUPPORTS_KV_DISK is True
+    assert qwen4_setup.SUPPORTS_KV_DISK is True
+    assert qwen4exp_setup.SUPPORTS_KV_DISK is True

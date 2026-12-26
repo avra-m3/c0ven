@@ -29,6 +29,11 @@ class Mixers {
   void unmap_pages(uint32_t slot, uint32_t first);
   // Copy the first cells of a physical page across K, V and any active index. Both IDs must share a class.
   void copy_page(uint32_t dst, uint32_t src, uint32_t cells);
+  // Whole pages to and from host memory for the disk tier. K and V are replicated across cards;
+  // each page's active index keys live on card p % cards.
+  uint64_t kv_page_bytes() const;
+  void read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst);
+  void write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src);
 
   // The host checkpoint holds only GDP in full head order. The caller keeps the pages and position.
   size_t checkpoint_bytes() const;

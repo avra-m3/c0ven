@@ -1393,10 +1393,15 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   uint32_t experts_floor() const override { return experts_cached(); }
   NgramStats ngram_stats() const override { return {}; }
   void note_prompt_routing(bool) override {}
-  // No disk tier for KV pages: the front end refuses --kv-disk for Nano.
-  uint64_t kv_page_bytes() const override { unsupported(); }
-  void read_pages(const uint32_t *, uint32_t, uint8_t *) override { unsupported(); }
-  void write_pages(const uint32_t *, uint32_t, const uint8_t *) override { unsupported(); }
+  uint64_t kv_page_bytes() const override { return mixers.kv_page_bytes(); }
+  void read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) override {
+    auto lock = audit_lock();
+    mixers.read_pages(pages, n, dst);
+  }
+  void write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) override {
+    auto lock = audit_lock();
+    mixers.write_pages(pages, n, src);
+  }
   uint32_t swap_round(uint32_t, bool) override { unsupported(); }
   bool swaps_ready() const override { return true; }
   bool swaps_settled() const override { return true; }
