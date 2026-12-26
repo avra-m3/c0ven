@@ -77,4 +77,12 @@ inline void validate_page_table_write(uint32_t slot, uint32_t slots, uint32_t fi
                                std::to_string(first + i));
 }
 
+
+// Check that pages[0..n) are non-null (when n > 0) and within [0, kv_pages).
+inline void validate_page_ids(const uint32_t *pages, uint32_t n, uint32_t kv_pages) {
+  if (n && !pages) throw std::invalid_argument("missing page list");
+  for (uint32_t i = 0; i < n; i++)
+    if (pages[i] >= kv_pages) throw std::runtime_error("page " + std::to_string(pages[i]) + " out of the pool");
+}
+
 }  // namespace engine::shared

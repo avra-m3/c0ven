@@ -13,6 +13,7 @@
 
 #include "models/nemochonk/mqa.h"
 #include "models/nemochonk/pair.h"
+#include "models/shared/checkpoints.h"
 
 namespace engine::nemochonk {
 namespace {
@@ -378,9 +379,8 @@ void Mixers::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uin
   auto &mapped = m.mapped.at(slot);
   if (first > mapped || n > m.npp - first || (n && !pages)) throw std::invalid_argument("invalid Nano page range");
   if (!n) return;
-  for (uint32_t i = 0; i < n; ++i)
-    if (pages[i] >= kv_pages() || (m.pair && pages[i] % 2 != (first + i) % 2))
-      throw std::invalid_argument("invalid Nano page ID");
+  shared::validate_page_table_write(slot, uint32_t(m.mapped.size()), first, m.npp, pages, n, kv_pages(),
+                                    uint32_t(m.cards.size()));
   for (auto &c : m.cards)
     c->list.copy(static_cast<uint32_t *>(c->table.ptr) + size_t(slot) * m.npp + first, pages, n * sizeof(uint32_t));
   for (auto &c : m.cards) c->list.synchronize();
@@ -408,6 +408,80 @@ void Mixers::copy_page(uint32_t dst, uint32_t src, uint32_t cells) {
       copy(layer.kv.key, MQA::D, 1);
       copy(layer.kv.value, MQA::D, 1);
       if (m.uses_index() && src % count == c->list.card()) copy(layer.index, index_dim, count);
+    }
+  }
+  for (auto &c : m.cards) c->list.synchronize();
+}
+
+uint64_t Mixers::kv_page_bytes() const {
+  const auto &m = *impl_;
+  const uint64_t kv = 2ull * KV_PAGE_CELLS * MQA::D * sizeof(uint16_t);
+  const uint64_t idx = m.uses_index() ? uint64_t(KV_PAGE_CELLS) * index_dim * sizeof(uint16_t) : 0;
+  uint64_t layers = 0;
+  for (const auto &layer : m.cards.front()->layers)
+    if (layer.index) ++layers;
+  return layers * (kv + idx);
+}
+
+void Mixers::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
+  auto &m = *impl_;
+  shared::validate_page_ids(pages, n, kv_pages());
+  if (!n) return;
+  if (!dst) throw std::invalid_argument("missing Nano KV read destination");
+  const size_t kv_stride = size_t(KV_PAGE_CELLS) * MQA::D * sizeof(uint16_t);
+  const size_t idx_stride = size_t(KV_PAGE_CELLS) * index_dim * sizeof(uint16_t);
+  const bool use_idx = m.uses_index();
+  const size_t ncards = m.cards.size();
+  uint8_t *out = dst;
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint32_t p = pages[i];
+    const size_t owner = p % ncards;
+    const size_t local = p / ncards;
+    for (size_t li = 0; li < m.cards.front()->layers.size(); ++li) {
+      const auto &l0 = m.cards.front()->layers[li];
+      if (!l0.index) continue;
+      // K and V are replicated across cards; read once from card 0.
+      m.cards.front()->list.copy(out, reinterpret_cast<const char *>(l0.kv.key) + p * kv_stride, kv_stride);
+      out += kv_stride;
+      m.cards.front()->list.copy(out, reinterpret_cast<const char *>(l0.kv.value) + p * kv_stride, kv_stride);
+      out += kv_stride;
+      if (use_idx) {
+        auto &oc = *m.cards[owner];
+        oc.list.copy(out, reinterpret_cast<const char *>(oc.layers[li].index) + local * idx_stride, idx_stride);
+        out += idx_stride;
+      }
+    }
+  }
+  for (auto &c : m.cards) c->list.synchronize();
+}
+
+void Mixers::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) {
+  auto &m = *impl_;
+  shared::validate_page_ids(pages, n, kv_pages());
+  if (!n) return;
+  if (!src) throw std::invalid_argument("missing Nano KV write source");
+  const size_t kv_stride = size_t(KV_PAGE_CELLS) * MQA::D * sizeof(uint16_t);
+  const size_t idx_stride = size_t(KV_PAGE_CELLS) * index_dim * sizeof(uint16_t);
+  const bool use_idx = m.uses_index();
+  const size_t ncards = m.cards.size();
+  const uint8_t *in = src;
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint32_t p = pages[i];
+    const size_t owner = p % ncards;
+    const size_t local = p / ncards;
+    for (size_t li = 0; li < m.cards.front()->layers.size(); ++li) {
+      if (!m.cards.front()->layers[li].index) continue;
+      for (auto &c : m.cards)
+        c->list.copy(reinterpret_cast<char *>(c->layers[li].kv.key) + p * kv_stride, in, kv_stride);
+      in += kv_stride;
+      for (auto &c : m.cards)
+        c->list.copy(reinterpret_cast<char *>(c->layers[li].kv.value) + p * kv_stride, in, kv_stride);
+      in += kv_stride;
+      if (use_idx) {
+        auto &oc = *m.cards[owner];
+        oc.list.copy(reinterpret_cast<char *>(oc.layers[li].index) + local * idx_stride, in, idx_stride);
+        in += idx_stride;
+      }
     }
   }
   for (auto &c : m.cards) c->list.synchronize();
