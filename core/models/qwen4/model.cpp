@@ -1328,15 +1328,16 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
   uint32_t stride = (uint32_t)a8_bytes(m.K);
   if (opt_.trace)
     list.label(std::string("matvec ") + ggml_type_label(m.type) + " " + std::to_string(m.rows) + "x" + std::to_string(m.K));
+  const bool hpg = rt_->cards()[card.c].is_hpg();
   if (m.rows <= kMvKsRows && lanes == 8) {
     // Few rows: K split over 4 sub-groups of 8 lanes per row (matvec_ks), so that the card has enough of them.
     const uint32_t ks = 4;
-    list.launch(kernel(card.c, mv_module(m.type, 8, W), "matvec_ks"),
+    list.launch(kernel(card.c, mv_module(m.type, 8, W), model_ops::mv_ks_entry(m.type, W, hpg)),
                 {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids, ks}, (m.rows + 1) / 2, 1, 1,
                 16 * ks, 1, 1, signal);
     return;
   }
-  auto entry = model_ops::mv_entry(m.type, lanes, m.K, m.rows, W);
+  auto entry = model_ops::mv_entry(m.type, lanes, m.K, m.rows, W, hpg);
   auto k = kernel(card.c, mv_module(m.type, lanes, W), entry.name);
   if (entry.token_tiles) {
     list.launch(k, {m.p, m.rows, act, ntok, y}, m.rows / 4, entry.token_tiles, 1, 64, 1, 1, signal);

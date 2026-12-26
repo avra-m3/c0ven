@@ -116,8 +116,9 @@ static inline void q8_2048(__global const uchar *W, uint rows, __global const uc
 }
 #endif
 
-#if (MAXT == 8 || QTYPE == QT_Q8_0) && MATVEC_STEP_MODULE(QTYPE, LANES)
-#if QTYPE == QT_Q8_0
+#if ((MAXT == 8 || QTYPE == QT_Q8_0) && MATVEC_STEP_MODULE(QTYPE, LANES)) || \
+    (defined(ENGINE_HPG) && MAXT == 8 && MATVEC_HPG_SHORT(QTYPE, LANES))
+#if QTYPE == QT_Q8_0 && LANES == 16
 #if MAXT == 8
 #define MV_STEP(N)                                                                                           \
   REQD_SG __kernel void matvec_step_##N(__global const uchar *W, uint rows, __global const uchar *act,        \
@@ -145,11 +146,13 @@ static inline void q8_2048(__global const uchar *W, uint rows, __global const uc
 #endif
 #if MAXT == 8
 MV_STEP(1)
+#if MATVEC_STEP_MODULE(QTYPE, LANES)
 MV_STEP(2)
 MV_STEP(3)
 MV_STEP(4)
 MV_STEP(6)
 MV_STEP(8)
+#endif
 #else
 MV_STEP(12)
 MV_STEP(16)
@@ -165,31 +168,19 @@ REQD_SG __kernel void matvec_indexed(__global const uchar *W, uint rows, uint bp
   matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, ids, first, count, 0 GRID_ARG);
 }
 
-// matvec with K split over the work-group's ks sub-groups (ks <= 8): a slice of few rows has too few sub-groups
-// otherwise to keep the card busy. A work-group takes RPS rows; its sub-group s takes units lane + LANES (s + ks i) of
-// each. The sub-groups' sums meet in local memory and sub-group 0 adds them in order of s. Groups ceil(rows / RPS),
-// 16 ks.
-REQD_SG __kernel void matvec_ks(__global const uchar *W, uint rows, uint bpr, __global const uchar *act, uint K,
-                                uint act_stride, __global const uint *ntok_p, __global float *y, uint y_stride,
-                                __global const uchar *grids, uint ks) {
-  __local float part[MAXT][8][SG_SIZE];
-  LOAD_GRID(grids)
-  const uint s = sg_id(), ntok = *ntok_p;
-  uint r = get_group_id(0) * RPS + sg_lane() / LANES;
-  bool valid = r < rows;
-  if (!valid) r = rows - 1;
-  float acc[MAXT];
-  row_dot(W, (ulong)rows * bpr, r, bpr, act, K, act_stride, ntok, 0, sg_lane() % LANES + LANES * s, LANES * ks,
-          acc GRID_ARG);
-  for (uint t = 0; t < ntok; t++) part[t][s][sg_lane()] = acc[t];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (s != 0) return;
-  for (uint t = 0; t < ntok; t++) {
-    float v = 0.0f;
-    for (uint j = 0; j < ks; j++) v += part[t][j][sg_lane()];
-    if (valid && sg_lane() % LANES == 0) y[t * y_stride + r] = v;
-  }
-}
+#define KS_ENTRY matvec_ks
+#define KS_WIDTH 0
+#include "matvec_ks.h"
+#undef KS_WIDTH
+#undef KS_ENTRY
+
+#if defined(ENGINE_HPG) && MAXT == 8 && LANES == 8 && MATVEC_STEP_MODULE(QTYPE, LANES)
+#define KS_ENTRY matvec_ks_1
+#define KS_WIDTH 1
+#include "matvec_ks.h"
+#undef KS_WIDTH
+#undef KS_ENTRY
+#endif
 
 static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 
