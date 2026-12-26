@@ -121,7 +121,7 @@ ze_result_t init() {
   return zeInit(0);
 }
 
-Runtime::Runtime(uint32_t min_cards) {
+Runtime::Runtime(uint32_t min_cards, std::function<uint32_t(uint32_t)> select) {
   ZE_CHECK(init());
   uint32_t nd = 0;
   ZE_CHECK(zeDriverGet(&nd, nullptr));
@@ -192,6 +192,11 @@ Runtime::Runtime(uint32_t min_cards) {
       cards_ = std::move(found);
       break;
     }
+  }
+  if (select) {
+    const auto count = select(ncards());
+    if (count > ncards()) throw std::invalid_argument("selected more cards than available");
+    cards_.resize(count);
   }
   if (cards_.size() < min_cards)
     throw std::runtime_error("found " + std::to_string(cards_.size()) + " GPU(s), need " + std::to_string(min_cards));

@@ -36,6 +36,10 @@ engine_test(safetensors_test SOURCES safetensors_test.cpp)
 engine_test(swap_cadence_test SOURCES swap_cadence_test.cpp)
 engine_test(open_model_test SOURCES open_model_test.cpp)
 engine_test(nemochonk_test SOURCES nemochonk_test.cpp)
+engine_test(nemochonk_cards_test SOURCES nemochonk_cards_test.cpp)
+engine_test(nemochonk_checkpoints_test SOURCES nemochonk_checkpoints_test.cpp)
+engine_test(nemochonk_head_test SOURCES nemochonk_head_test.cpp)
+engine_test(nemochonk_receive_test SOURCES nemochonk_receive_test.cpp)
 engine_test(nemochonk_experts_test SOURCES nemochonk_experts_test.cpp)
 engine_test(nemochonk_moe_test SOURCES nemochonk_moe_test.cpp)
 engine_test(nemochonk_mixers_test SOURCES nemochonk_mixers_test.cpp)
@@ -143,3 +147,9 @@ set_tests_properties(api_test qwen4_api_test PROPERTIES LABELS gpu SKIP_RETURN_C
 set_tests_properties(batch_test pack_test mtp_provider_gpu_test qwen4_mtp_provider_gpu_test dflash_provider_gpu_test
   qwen4_dflash_provider_gpu_test qwen4_terminal_fork_test dflash_test qwen4_dflash_test kl_test qwen4_kl_test encoder_test
   qwen4_encoder_test api_test qwen4_api_test PROPERTIES FAIL_REGULAR_EXPRESSION "engine: the arena: no reserved huge pages")
+
+# Full-vocabulary replay, checkpoint and draft checks on the Nano checkpoint. Run by hand with a placement file.
+add_executable(nemochonk_slots nemochonk_slots.cpp)
+target_link_libraries(nemochonk_slots PRIVATE engine_core engine_ggml engine_warnings)
+get_property(kernels GLOBAL PROPERTY ENGINE_KERNEL_TARGETS)
+add_dependencies(nemochonk_slots ${kernels})

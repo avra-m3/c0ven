@@ -66,7 +66,7 @@ if(ENGINE_CHECK_LISTS)
   endforeach()
 endif()
 
-# Each model adds its own sources; models/open.cpp selects by the GGUF header.
+# Each model adds its own sources; models/open.cpp selects by the file's header or params.json.
 add_subdirectory(models/nemochonk)
 add_subdirectory(models/qwen4exp)
 add_subdirectory(models/qwen4)

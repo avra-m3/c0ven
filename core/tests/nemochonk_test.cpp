@@ -11,14 +11,46 @@
 #include <string>
 #include <vector>
 
+#include "api/model.h"
 #include "load/direct.h"
 #include "load/safetensors.h"
+#include "models/nemochonk/model.h"
 #include "models/nemochonk/residency.h"
 #include "models/nemochonk/weights.h"
 #include "quant.h"
 #include "test_util.h"
 
 namespace {
+
+void check_factory_params(const std::filesystem::path &dir) {
+  engine::SafetensorsSource source(dir);
+  EXPECT(engine::nemochonk::matches_model(source), "factory refused snapshot");
+  auto reject = [&](const char *key) {
+    const bool matched = engine::nemochonk::matches_model(source);
+    EXPECT(!matched, "factory accepted invalid %s", key);
+    try {
+      engine::nemochonk::open(source, {});
+      EXPECT(false, "opened Nano with invalid %s", key);
+    } catch (const std::runtime_error &e) {
+      const std::string message = e.what();
+      EXPECT(message.find("params.json") != std::string::npos && message.find(key) != std::string::npos,
+             "invalid %s passed parameter checks: %s", key, e.what());
+    }
+  };
+  auto &topk = source.params.object.at("dsa").object.at("topk").number;
+  const auto original = topk;
+  topk = 1;
+  reject("dsa.topk");
+  std::printf("Nano factory rejected dsa.topk=%g\n", topk);
+  topk = original;
+  auto &retention = source.params.object.at("residual").object.at("wide_residual").object.at("retention").object;
+  for (const char *bad : {"null", "false", "\"0.1\"", "1e100"}) {
+    retention.at("max_forget") = engine::parse_json(bad);
+    reject("max_forget");
+  }
+  retention.erase("max_forget");
+  reject("max_forget");
+}
 
 void splits(const engine::nemochonk::Weights &weights) {
   using namespace engine::nemochonk;
@@ -152,6 +184,7 @@ int main() {
   const char *path = std::getenv("FLASH_NANO_DIR");
   if (!path || !*path) return test::skip("set FLASH_NANO_DIR to the Nano snapshot");
   const std::filesystem::path dir(path);
+  check_factory_params(dir);
   const auto weights = engine::nemochonk::load_weights(path);
   EXPECT(weights.paths.size() == 4, "wrong shard count");
   std::array<uint64_t, 257> counts{}, bytes{};
@@ -183,7 +216,15 @@ int main() {
   // The indexer scale is checked on input and discarded.
   EXPECT(physical + 1 == 2081 && payload + 512 * 96 * 4 == 1878470656, "wrong draft inventory");
   EXPECT(draft.tensors.size() == weights.tensors.size() + 1049, "unexpected draft weight count");
-  std::puts("Nano: text inventory, and packed expert pread passed");
+  for (const auto &input : {(dir / "consolidated.safetensors.index.json").string(), weights.paths.back()}) {
+    try {
+      engine::open_model(input, {});
+      EXPECT(false, "unexpected engine for %s", input.c_str());
+    } catch (const std::runtime_error &e) {
+      EXPECT(std::string(e.what()) == "Nano requires a measured routing profile", "%s", e.what());
+    }
+  }
+  std::puts("Nano: text inventory, packed expert pread and factory profile requirement passed");
   bool ok = check_params(dir);
   ok &= check_indexer_scale(dir, weights.paths);
   EXPECT(ok, "invalid Nano checkpoint checks failed");

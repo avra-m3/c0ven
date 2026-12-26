@@ -255,7 +255,7 @@ ze_result_t ZE_APICALL zeEventHostSignal(ze_event_handle_t e) {
 }
 
 namespace engine::ze {
-Runtime::Runtime(uint32_t n) : cards_(n), device_bytes_(n) {
+Runtime::Runtime(uint32_t n, std::function<uint32_t(uint32_t)>) : cards_(n), device_bytes_(n) {
   for (unsigned c = 0; c < n; ++c) cards_[c].host_flag_polling = poll_mask & (1u << c);
 }
 Runtime::~Runtime() {

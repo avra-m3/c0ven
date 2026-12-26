@@ -1,4 +1,4 @@
-// The Level Zero layer: one driver, one context holding every card, memory, modules, kernels, command lists and
+// The Level Zero layer: one driver, one context holding the active cards, memory, modules, kernels, command lists and
 // events. Nothing above this file includes ze_api.h except through it. The features the design considered are
 // mapped in docs/measurements/LEVEL_ZERO.md.
 #pragma once
@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <stdexcept>
 #include <initializer_list>
 #include <map>
@@ -72,9 +73,9 @@ class Library;
 
 class Runtime {
  public:
-  // Takes the first driver with GPUs, and every GPU it lists (ZE_AFFINITY_MASK narrows them). Throws when fewer
-  // than min_cards are found.
-  explicit Runtime(uint32_t min_cards = 1);
+  // Takes the first driver with GPUs. Before context creation, select may narrow the visible GPU count to
+  // the first N cards. Throws if N exceeds the visible count or falls below min_cards.
+  explicit Runtime(uint32_t min_cards = 1, std::function<uint32_t(uint32_t)> select = {});
   ~Runtime();
   Runtime(const Runtime &) = delete;
   Runtime &operator=(const Runtime &) = delete;

@@ -48,7 +48,7 @@ namespace engine::ze {
 
 bool queue_stuck() { return stuck; }
 void mark_stuck() { stuck = true; }
-Runtime::Runtime(uint32_t n) : cards_(n) {}
+Runtime::Runtime(uint32_t n, std::function<uint32_t(uint32_t)>) : cards_(n) {}
 Runtime::~Runtime() { EXPECT(regions.empty(), "leaked mixer storage"); }
 void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) { return allocate(int(c), bytes); }
 void *Runtime::alloc_host(size_t bytes, size_t) { return allocate(-1, bytes); }
@@ -212,15 +212,21 @@ void packed_writer(uint32_t cards, bool fp32) {
   Residency weights(rt, {}, {});
   Mixers m(rt, lib, weights, 32, 8, 2);
   std::vector<uint16_t> a(8 * GDP::E), b(a.size());
-  auto record = [&](uint32_t rows) {
+  auto record = [&](uint32_t rows, bool prompt, uint32_t slot) {
     attention.clear();
     decode = nullptr;
     if (cards == 2)
-      m.run_pair(0, 16, rows, true, a.data(), b.data(), a.data(), b.data(), 1);
+      m.run_pair(0, 16, rows, prompt, a.data(), b.data(), a.data(), b.data(), slot);
     else
-      m.run(0, 16, rows, true, a.data(), a.data(), nullptr, 1);
+      m.run(0, 16, rows, prompt, a.data(), a.data(), nullptr, slot);
   };
-  record(1);
+  record(1, false, 1);
+  const auto solo = attention;
+  record(2, true, 0);
+  EXPECT(attention == std::vector<std::string>(cards, fp32 ? "p_attn_fp32" : "p_attn_xmx"), "wrong prompt kernels");
+  EXPECT(table[0] == 0, "wrong companion slot");
+  record(1, true, 1);
+  EXPECT(attention == solo, "packed writer and solo decode took different attention paths");
   EXPECT(attention.size() == 2 * cards, "packed writer (cards=%u): expected split and merge per card, got %s",
          cards, attention.empty() ? "nothing" : attention.front().c_str());
   for (uint32_t c = 0; c < cards; ++c)
@@ -228,8 +234,6 @@ void packed_writer(uint32_t cards, bool fp32) {
            attention[2 * c + 1] == (cards == 1 ? "attn_merge" : "attn_merge8"), "wrong decode kernels");
   EXPECT(decode && decode->nrows == 1 && decode->rows[0].pos == 16 && decode->rows[0].slot == 0 && table[0] == 8,
          "wrong rebased writer plan");
-  record(2);
-  EXPECT(attention == std::vector<std::string>(cards, fp32 ? "p_attn_fp32" : "p_attn_xmx"), "wrong prompt kernels");
 }
 
 void stuck_teardown() {
