@@ -12,7 +12,7 @@ from typing import TextIO
 
 from engine.api.interface import EngineFacts
 from engine.host import Card, Host
-from engine.memory_plan import EXPERTS_TOLERANCE, EXPERTS_TOLERANCE_MIN, GIB, MemoryPlan, Tiers
+from engine.memory_plan import EXPERTS_TOLERANCE, EXPERTS_TOLERANCE_MIN, GIB, WORKING_TOLERANCE, MemoryPlan, Tiers
 
 UNKNOWN = "-"
 
@@ -66,10 +66,6 @@ def host_rows(host: Host, plan: MemoryPlan, arena_core: int | None = None, rss_c
         Row("memlock", "RLIMIT_MEMLOCK", gib(host.memlock) if host.memlock is not None else "unlimited"),
     ]
     return rows
-
-
-WORKING_TOLERANCE = 256 * 2**20
-"""A core's working memory further than this from the plan's is noted."""
 
 
 def card_rows(
