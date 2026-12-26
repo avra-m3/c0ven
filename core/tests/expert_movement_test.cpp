@@ -97,16 +97,25 @@ int main() {
       check(r.size() == expected, "multi-block refill count");
     }
 
-    // Two competing layers sharing 3 spares: layer 0 takes 2 spares (hotter), leaving 1 spare (insufficient for layer 1).
+    // Two competing layers sharing spares:
+    // - With 2 spares: layer 0 takes both (25 -> 27, 26 -> 27 slots); layer 1 gets none (0 spares left).
+    // - With 3 spares: layer 0 takes 2 for slot 27, then 1 more for slot 28 (27 -> 28 blocks); layer 1 still gets none.
     std::vector<int32_t> s1 = s0;
     std::vector<uint32_t> u1 = u0;
     std::vector<LayerSlots> both = {{0, 25, s0, u0}, {0, 25, s1, u1}};
     std::vector<float> use2(2 * experts, 0.0f);
     use2[26] = 10.0f;
+    use2[27] = 9.0f;
     use2[experts + 26] = 8.0f;
+    std::vector<size_t> spare2 = {2};
+    const auto r_two = plan_cache_refills(experts, spare2, use2, both, slots_for, 2);
+    check(r_two.size() == 1 && r_two[0].layer == 0 && r_two[0].expert == 26,
+          "spares not double-counted across layers");
     std::vector<size_t> spare3 = {3};
-    const auto r2 = plan_cache_refills(experts, spare3, use2, both, slots_for, 2);
-    check(r2.size() == 1 && r2[0].layer == 0 && r2[0].expert == 26, "spares not double-counted across layers");
+    const auto r_three = plan_cache_refills(experts, spare3, use2, both, slots_for, 2);
+    check(r_three.size() == 2 && r_three[0].layer == 0 && r_three[0].expert == 26 && r_three[1].layer == 0 &&
+              r_three[1].expert == 27,
+          "third spare gives layer 0 slot 28 without double-counting");
   }
 
   // 4. Existing empty slot + single spare block refill.
