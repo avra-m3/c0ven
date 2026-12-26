@@ -12,8 +12,6 @@
 
 #define GDN_CHUNK 64
 
-#ifndef ENGINE_HPG
-
 #include "gdn_wy.h"
 
 static inline float fast_silu(float x) { return x * native_recip(1.0f + exp(-x)); }
@@ -479,26 +477,3 @@ REQD_SG __kernel void p_gdn_intra_out(__global const half *u16, uint nch, __glob
     #undef STORE_OUT16
   }
 }
-
-#else
-
-// Xe-HPG uses qwen4exp_gdn (p_gdn_recur).
-__kernel void p_gdn_conv_norm_f16(__global const float *m, __global const float *w,
-                                  __global const float *state, ulong slot_stride, uint nkh, uint nvh,
-                                  __global const PromptPlan *runs, __global half *u16) {}
-
-__kernel void p_gdn_wy_prep(__global const half *u16, uint nch, __global const float *gb, uint nkh, uint nvh,
-                            __global const PromptPlan *runs, __global half *wu16, ulong wu_stride,
-                            __global half *kt16, __global float *gam, uint max_chunks) {}
-
-__kernel void p_gdn_state_recur(__global const half *u16, uint nch, __global half *wu16, ulong wu_stride,
-                                __global float *S, ulong slot_stride, uint nkh, uint nvh,
-                                __global const PromptPlan *runs, __global half *raw16,
-                                __global const half *kt16, __global const float *gam, uint max_chunks) {}
-
-__kernel void p_gdn_intra_out(__global const half *u16, uint nch, __global const float *gb,
-                              __global const half *wu16, ulong wu_stride, uint nkh, uint nvh,
-                              __global const PromptPlan *runs, __global const half *raw16,
-                              __global const half *z16, __global const float *norm, __global half *o16) {}
-
-#endif

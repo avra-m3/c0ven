@@ -1,7 +1,3 @@
-// Nano's B60 (Xe2) kernels: the Alchemist (HPG) build of this module holds no Nano kernel.
-#ifdef ENGINE_HPG
-__kernel void nano_xe2_only(void) {}
-#else
 // NoPE MQA: projection bytes enter the page pool directly, without Q/K normalization or rotation.
 #include "builtins.h"
 #include "math.h"
@@ -51,4 +47,3 @@ __kernel void attn_transpose(__global const ushort *q, __global ushort *qt) {
   uint heads = get_num_groups(0);
   qt[(r * ATT_D + d) * heads + h] = q[(r * heads + h) * ATT_D + d];
 }
-#endif  // ENGINE_HPG

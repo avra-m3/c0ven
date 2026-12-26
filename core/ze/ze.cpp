@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
 #include <utility>
 
@@ -144,9 +145,10 @@ Runtime::Runtime(uint32_t min_cards, std::function<uint32_t(uint32_t)> select) {
       c.max_alloc = p.maxMemAllocSize;
       c.device_id = p.deviceId;
       c.ip_version = ipv.ipVersion;
-      c.host_flag_polling = !env_override("ENGINE_NO_HOST_POLL", c.is_hpg());
-      c.writeback_mapping = env_override("ENGINE_STAGE_FLUSH", c.is_hpg());
-      c.copy_2d_arena = !env_override("ENGINE_1D_STAGE_COPY", c.is_hpg());
+      c.arch = build_arch_profile(c.ip_version, c.device_id, true);
+      c.host_flag_polling = c.arch.host_flag_polling;
+      c.writeback_mapping = c.arch.writeback_mapping;
+      c.copy_2d_arena = c.arch.copy_2d_arena;
       c.xe_cores = p.numSlices * p.numSubslicesPerSlice;
       c.timer_hz = p.timerResolution;  // cycles per second, with the 1.2 properties
       c.timestamp_mask = p.timestampValidBits >= 64 ? ~0ull : ((1ull << p.timestampValidBits) - 1);
@@ -377,11 +379,7 @@ void Runtime::free_card(uint32_t card) {
   }
 }
 
-std::string Card::ip() const {
-  if (!ip_version) return "";
-  return std::to_string(ip_version >> 22) + "." + std::to_string((ip_version >> 14) & 0xff) + "." +
-         std::to_string(ip_version & 0x3f);
-}
+std::string Card::ip() const { return format_ip_version(ip_version); }
 
 Module::Module(Runtime &rt, uint32_t card, const std::string &path, const std::string *spirv_options) {
   auto bin = read_file(path);
@@ -403,17 +401,33 @@ Module::Module(Runtime &rt, uint32_t card, const std::string &path, const std::s
   if (log) zeModuleBuildLogDestroy(log);
 }
 
-std::string select_spirv_dir(const Card &card, const std::string &xe2_dir, const std::string &hpg_dir) {
-  const bool hpg = card.is_hpg();
-  const std::string &dir = hpg ? hpg_dir : xe2_dir;
-  if (dir.empty()) {
+std::map<std::string, std::string> parse_families_manifest(const std::string &text) {
+  std::map<std::string, std::string> out;
+  std::istringstream in(text);
+  std::string line;
+  while (std::getline(in, line)) {
+    const auto first = line.find_first_not_of(" \t\r");
+    if (first == std::string::npos || line[first] == '#') continue;
+    std::istringstream ls(line.substr(first));
+    std::string family, rel;
+    if (ls >> family >> rel) out[family] = rel;
+  }
+  return out;
+}
+
+std::string select_spirv_dir(const Card &card, const std::map<std::string, std::string> &family_dirs) {
+  const ArchFamily raw = arch_family_from_ip(card.ip_version);
+  const ArchFamily target = raw == ArchFamily::unknown ? ArchFamily::xe2 : raw;
+  const char *name = arch_family_name(target);
+  const auto it = family_dirs.find(name);
+  if (it == family_dirs.end() || it->second.empty()) {
     const std::string ip = card.ip();
     throw std::runtime_error("card (" + card.name + ", IP " + (ip.empty() ? "not reported" : ip) +
-                             ") needs " + (hpg ? "Xe-HPG (Alchemist)" : "Xe2 (Battlemage)") +
-                             " SPIR-V, which this build omitted (add " +
-                             (hpg ? "acm-g10/acm-g11/acm-g12" : "bmg-g21/bmg-g31") + " to ENGINE_AOT_DEVICES)");
+                             ") needs " + arch_family_label(target) +
+                             " SPIR-V, which this build omitted (add " + arch_family_devices_hint(target) +
+                             " to ENGINE_AOT_DEVICES)");
   }
-  return dir;
+  return it->second;
 }
 
 std::string build_path(const std::string &path) {
@@ -430,8 +444,9 @@ std::string build_path(const std::string &path) {
 }
 
 Library::Library(Runtime &rt) : rt_(rt), dir_(build_path(ENGINE_KERNEL_DIR)) {
-  if (*ENGINE_KERNEL_SPIRV_DIR) spirv_dir_ = dir_ + "/" ENGINE_KERNEL_SPIRV_DIR;
-  if (*ENGINE_KERNEL_HPG_SPIRV_DIR) hpg_spirv_dir_ = dir_ + "/" ENGINE_KERNEL_HPG_SPIRV_DIR;
+  const auto manifest = read_file(dir_ + "/families.txt");
+  const auto parsed = parse_families_manifest(std::string(manifest.begin(), manifest.end()));
+  for (const auto &[family, rel] : parsed) family_spirv_dirs_[family] = dir_ + "/" + rel;
   const char *target = std::getenv("ENGINE_KERNEL_TARGET");
   const bool force = target && std::string(target) == "spirv";
   for (uint32_t c = 0; c < rt_.ncards(); c++) {
@@ -448,7 +463,7 @@ Library::Library(Runtime &rt) : rt_(rt), dir_(build_path(ENGINE_KERNEL_DIR)) {
                    "engine: card %u (%s, IP %s): no kernels are built for this chip, which is untested; its kernels "
                    "are compiled from SPIR-V at load\n",
                    c, card.name.c_str(), ip.empty() ? "not reported" : ip.c_str());
-    if (need_spirv) (void)select_spirv_dir(card, spirv_dir_, hpg_spirv_dir_);
+    if (need_spirv) (void)select_spirv_dir(card, family_spirv_dirs_);
   }
 }
 
@@ -472,14 +487,25 @@ bool Library::peer_access() {
   return rt_.ncards() == 2 && peer_.enabled([&](std::string *why) { return rt_.peer_access(0, 1, this, why); });
 }
 
+bool Library::has_module(uint32_t card, const std::string &module) const {
+  const Card &c = rt_.cards().at(card);
+  struct stat st;
+  if (spirv_.at(card)) {
+    const std::string spv_dir = select_spirv_dir(c, family_spirv_dirs_);
+    return ::stat((spv_dir + "/" + module + ".spv").c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
+           ::stat((spv_dir + "/" + module + ".options").c_str(), &st) == 0 && S_ISREG(st.st_mode);
+  }
+  return ::stat((dir_ + "/" + c.ip() + "/" + module + ".bin").c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
 ze_kernel_handle_t Library::get(uint32_t card, const std::string &module, const std::string &name) {
   auto &m = modules_[{card, module}];
   if (!m) {
     const Card &c = rt_.cards().at(card);
     if (spirv_.at(card)) {
-      auto opts = read_file(dir_ + "/" + module + ".options");
+      const std::string spv_dir = select_spirv_dir(c, family_spirv_dirs_);
+      auto opts = read_file(spv_dir + "/" + module + ".options");
       const std::string options(opts.begin(), opts.end());
-      const std::string spv_dir = select_spirv_dir(c, spirv_dir_, hpg_spirv_dir_);
       m = std::make_unique<Module>(rt_, card, spv_dir + "/" + module + ".spv", &options);
     } else {
       m = std::make_unique<Module>(rt_, card, dir_ + "/" + c.ip() + "/" + module + ".bin");

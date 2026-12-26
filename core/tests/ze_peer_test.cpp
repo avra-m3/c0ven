@@ -35,7 +35,9 @@ ze_result_t ZE_APICALL zeDeviceGet(ze_driver_handle_t, uint32_t *n, ze_device_ha
 ze_result_t ZE_APICALL zeDeviceGetProperties(ze_device_handle_t, ze_device_properties_t *p) {
   p->type = ZE_DEVICE_TYPE_GPU;
   // Select a family present even in a single-family build.
-  if (!*ENGINE_KERNEL_SPIRV_DIR)
+  const auto manifest = ze::read_file(ze::build_path(ENGINE_KERNEL_DIR "/families.txt"));
+  const auto families = ze::parse_families_manifest(std::string(manifest.begin(), manifest.end()));
+  if (!families.count("xe2") && families.count("xe_hpg"))
     static_cast<ze_device_ip_version_ext_t *>(p->pNext)->ipVersion = (12u << 22) | (55u << 14);
   return ZE_RESULT_SUCCESS;
 }
