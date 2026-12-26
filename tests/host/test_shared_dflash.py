@@ -7,6 +7,7 @@ import struct
 from typing import TYPE_CHECKING
 
 import pytest
+
 from engine.models.shared.dflash import (
     DFLASH_FILES,
     dflash_hidden_size,
