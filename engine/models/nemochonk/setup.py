@@ -80,11 +80,15 @@ def _tekken_ids(model: Path | None) -> dict[str, int]:
 
 
 def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> CheckpointRule:
-    """Checkpoint Tekken v15 prompts after each `[/INST]`, every 16k tokens, and after long system prompts."""
+    """Return Tekken v15 checkpoint positions for model, ignoring table_cache.
+
+    Mark each `[/INST]` before the delimiter so a generation prompt has a token left to process.
+    Keep long system prompts through their model settings and mark every 16k tokens.
+    """
     ids = _tekken_ids(model)
     return boundary_checkpoint_rule(
         turn_markers=((ids["[/INST]"],),),
-        mark_after=True,
+        mark_after=False,
         system_prefixes=((ids["<s>"], ids["[SYSTEM_PROMPT]"]),),
         system_end=(ids["[/SYSTEM_PROMPT]"],),
         system_trailing=(ids["[/MODEL_SETTINGS]"],),
