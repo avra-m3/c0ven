@@ -316,6 +316,45 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
   if (cards == 2 && descriptors.size() != parts.size() + count * 4)
     throw std::invalid_argument("unexpected Nano split tensor");
 
+  cards_ = cards;
+  payload_bytes_ = payload;
+  expert_strides_ = strides;
+  layer_plans_ = plan;
+  weight_tensors_ = w.tensors;
+  for (const auto &[name, part] : parts) trunk_parts_.emplace(name, TrunkLayout{part.bytes, part.stride});
+  load_device(rt, true);
+}
+
+void Residency::release_device(ze::Runtime &) {
+  if (asleep_) return;
+  trunk.clear();
+  trunk1.clear();
+  device_.clear();
+  for (auto &e : experts)
+    if (e.tier == Tier::gpu) {
+      e.data = nullptr;
+      e.data1 = nullptr;
+    }
+  for (auto &e : draft_experts) {
+    e.data = nullptr;
+    e.data1 = nullptr;
+  }
+  asleep_ = true;
+}
+
+void Residency::reload_device(ze::Runtime &rt) {
+  if (!asleep_) return;
+  try {
+    load_device(rt, false);
+    asleep_ = false;
+  } catch (...) {
+    release_device(rt);
+    throw;
+  }
+}
+
+void Residency::load_device(ze::Runtime &rt, bool first) {
+  const auto cards = cards_;
   auto allocate = [&](uint32_t card, uint64_t bytes) {
     Allocation block(static_cast<uint8_t *>(rt.alloc_device(card, bytes, alignment)), Free{rt});
     if (!block || reinterpret_cast<uintptr_t>(block.get()) % alignment)
@@ -333,10 +372,10 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
     copy.push_back(std::make_unique<ze::List>(rt, card, ze::List::immediate, true));
   }
   uint64_t allocated = 0;
-  for (auto it = parts.begin(); it != parts.end();) {
+  for (auto it = trunk_parts_.begin(); it != trunk_parts_.end();) {
     auto end = it;
     uint64_t size = 0;
-    while (end != parts.end()) {
+    while (end != trunk_parts_.end()) {
       const auto n = padded(end->second.bytes);
       if (size && size + n > gib) break;
       size += n;
@@ -349,7 +388,8 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
       const auto &[name, part] = *it;
       trunk.emplace(name, dst[0]);
       if (cards == 2) trunk1.emplace(name, dst[1]);
-      load_trunk(reader_, copy, scratch.get(), stage.get(), w.tensors.at(name), part, dst);
+      load_trunk(reader_, copy, scratch.get(), stage.get(), weight_tensors_.at(name), Layout{part.bytes, part.stride},
+                 dst);
       for (uint32_t card = 0; card < cards; ++card) dst[card] += padded(part.bytes);
     }
   }
@@ -362,55 +402,80 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
     const auto card_bytes = packed / cards;
     auto *cache = p.gpu ? allocate(0, p.gpu * card_bytes) : nullptr;
     auto *cache1 = p.gpu && cards == 2 ? allocate(1, p.gpu * card_bytes) : nullptr;
-    for (auto &e : layer) {
-      if (e.tier == Tier::disk) {
-        disk += packed;
-        continue;
+    if (first) {
+      for (auto &e : layer) {
+        if (e.tier == Tier::disk) {
+          disk += packed;
+          continue;
+        }
+        if (e.tier == Tier::gpu) {
+          e.data = cache + e.slot * card_bytes;
+          if (cache1) e.data1 = cache1 + e.slot * card_bytes;
+          gpu += card_bytes;
+        } else {
+          e.data = arena_.allocate(packed);
+          host += packed;
+        }
+        if (!e.data || reinterpret_cast<uintptr_t>(e.data) % alignment)
+          throw std::runtime_error("invalid Nano expert address");
       }
-      if (e.tier == Tier::gpu) {
+      for (auto range : {layer.first(p.gpu), layer.subspan(p.gpu, p.host)}) {
+        while (!range.empty()) {
+          const auto n = std::min<size_t>(slots, range.size());
+          load_batch(reader_, backing_, copy, stage.get(), range.first(n), expert_strides_);
+          range = range.subspan(n);
+        }
+      }
+      // Batched copies need contiguous cache slots. Routing indexes the finished layer by ID.
+      if (!p.order.empty())
+        std::sort(layer.begin(), layer.end(), [](const auto &a, const auto &b) { return a.id < b.id; });
+    } else {
+      std::vector<ResidentExpert> gpu_slots;
+      gpu_slots.reserve(p.gpu);
+      for (auto &e : layer) {
+        if (e.tier != Tier::gpu) continue;
         e.data = cache + e.slot * card_bytes;
         if (cache1) e.data1 = cache1 + e.slot * card_bytes;
         gpu += card_bytes;
-      } else {
-        e.data = arena_.allocate(packed);
-        host += packed;
+        gpu_slots.push_back(e);
       }
-      if (!e.data || reinterpret_cast<uintptr_t>(e.data) % alignment)
-        throw std::runtime_error("invalid Nano expert address");
-    }
-    for (auto range : {layer.first(p.gpu), layer.subspan(p.gpu, p.host)}) {
+      std::sort(gpu_slots.begin(), gpu_slots.end(), [](const auto &a, const auto &b) { return a.slot < b.slot; });
+      std::span<const ResidentExpert> range(gpu_slots);
       while (!range.empty()) {
         const auto n = std::min<size_t>(slots, range.size());
-        load_batch(reader_, backing_, copy, stage.get(), range.first(n), strides);
+        load_batch(reader_, backing_, copy, stage.get(), range.first(n), expert_strides_);
         range = range.subspan(n);
       }
     }
-    // Batched copies need contiguous cache slots. Routing indexes the finished layer by ID.
-    if (!p.order.empty())
-      std::sort(layer.begin(), layer.end(), [](const auto &a, const auto &b) { return a.id < b.id; });
   };
   if (!draft_experts.empty()) load_layer(draft_experts, {0, per_layer, 0, 0});
-  size_t first = 0;
-  for (const auto &p : plan) {
-    load_layer(std::span(experts).subspan(first, per_layer), p);
-    first += per_layer;
+  size_t off = 0;
+  for (const auto &p : layer_plans_) {
+    load_layer(std::span(experts).subspan(off, per_layer), p);
+    off += per_layer;
   }
   // Loading continues on this context, so a failed free must abort it.
   rt.free(stage.release());
-  uint64_t used = 0;
-  for (const auto &piece : arena_.pieces()) used += piece.used;
-  if (used != host || gpu * cards + host + disk != count * packed)
-    throw std::runtime_error("Nano expert residency byte mismatch");
-  arena_.settle();
+  const auto count = experts.size() + draft_experts.size();
+  if (first) {
+    uint64_t used = 0;
+    for (const auto &piece : arena_.pieces()) used += piece.used;
+    if (used != host || gpu * cards + host + disk != count * packed)
+      throw std::runtime_error("Nano expert residency byte mismatch");
+    arena_.settle();
+    trunk_allocated_ = allocated;
+    gpu_bytes_ = gpu;
+  }
   for (uint32_t card = 0; card < cards; ++card) {
     if (rt.device_bytes(card) - before[card] != allocated + gpu)
       throw std::runtime_error("Nano GPU residency byte mismatch");
     std::fprintf(stderr, "engine: Nano card %u bytes: trunk payload %" PRIu64 ", padding %" PRIu64
                          ", allocated %" PRIu64 "; packed experts GPU %" PRIu64 "\n",
-                 card, payload, allocated - payload, allocated, gpu);
+                 card, payload_bytes_, allocated - payload_bytes_, allocated, gpu);
   }
-  std::fprintf(stderr, "engine: Nano packed experts host %" PRIu64 ", disk %" PRIu64 "; arena mapped %" PRIu64 "\n",
-               host, disk, arena_.pieces().size() * gib);
+  if (first)
+    std::fprintf(stderr, "engine: Nano packed experts host %" PRIu64 ", disk %" PRIu64 "; arena mapped %" PRIu64 "\n",
+                 host, disk, arena_.pieces().size() * gib);
 }
 
 }  // namespace engine::nemochonk
