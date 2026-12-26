@@ -21,7 +21,7 @@ from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.nemochonk.memory import memory_plan, model_memory
 from engine.models.nemochonk.setup import MAX_SERVE_CARDS, draft_dir, open_config
 from engine.models.nemochonk.split import card_slice
-from engine.models.nemochonk.tensors import read_table
+from engine.models.nemochonk.tensors import read_table, recognize
 from engine.process import architecture, model_module
 from tools import plan as tools_plan
 
@@ -113,6 +113,40 @@ def test_architecture(nano: Path, shards: tuple[Path, ...]):
         assert architecture(path, "nemochonk") == "nemochonk"
         with pytest.raises(SystemExit, match="--arch 'qwen4' disagrees"):
             architecture(path, "qwen4")
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("nope", "rope"),
+        ("dsa.norm_eps", 2e-6),
+        ("dsa.topk", 4096),
+        ("dsa.sharing", None),
+        ("residual.wide_residual.retention.max_forget", 0.2),
+        ("moe.num_expert_groups", 2),
+        ("mtp.dsa.norm_eps", 2e-6),
+        ("mtp.dsa.topk", 4096),
+        ("mtp.nope", "rope"),
+        ("mtp.dsa.rope_head_dim", 64),
+    ],
+)
+def test_unsupported_parameter(nano: Path, shards: tuple[Path, ...], tmp_path: Path, key: str, value: object):
+    for path in (nano / _INDEX, *shards):
+        (tmp_path / path.name).symlink_to(path)
+    params = json.loads((nano / "params.json").read_bytes())
+    section = params
+    *parents, field = key.split(".")
+    for parent in parents:
+        section = section[parent]
+    section[field] = value
+    (tmp_path / "params.json").write_text(json.dumps(params))
+
+    draft = key.startswith("mtp.")
+    with pytest.raises(ValueError, match="unsupported Nano parameter") as exc:
+        read_table(tmp_path, draft=draft)
+    assert str(exc.value) == f"unsupported Nano parameter: {key}"
+    assert draft_dir(tmp_path, cards=2) is None
+    assert recognize(tmp_path) == draft  # An incompatible draft still allows text-only inference.
 
 
 def test_plan_tool(nano: Path, capsys: pytest.CaptureFixture[str]):

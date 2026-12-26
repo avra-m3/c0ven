@@ -9,16 +9,39 @@ from typing import Any, cast
 from engine.safetensors import Index, Tensor, read_headers, read_index, read_json
 
 LAYER_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
+# The target and MTP use the same attention kernels (core/models/nemochonk/weights.cpp).
+_DSA = {
+    "n_heads": 4,
+    "head_dim": 128,
+    "topk": 2048,
+    "norm_eps": 1e-6,
+    "rope_head_dim": 0,
+    "match_nope": True,
+    "ssmax_scaling": False,
+}
 _NANO: dict[str, Any] = {
     "dim": 3072,
     "norm_eps": 1e-5,
     "hidden_dim": 12288,
     "vocab_size": 262144,
     "tied_embeddings": False,
+    "unemb_logits_in_fp32": True,
     "n_layers": 72,
     "n_heads": 16,
     "n_kv_heads": 1,
     "head_dim": 256,
+    "nope": "nope",
+    "ragged_attention": None,
+    "softmax_tanh_gating": None,
+    "llama_4_scaling": None,
+    "ssmax_scaling": False,
+    "lerope": False,
+    "kv_sharing": None,
+    "q_lora_rank": None,
+    "kv_lora_rank": None,
+    "qk_rope_head_dim": None,
+    "qk_nope_head_dim": None,
+    "v_head_dim": None,
     "hybrid_layer_pattern": LAYER_PATTERN,
     "layer_naming_convention": "megatron",
     "ffn_type": "squared_relu",
@@ -26,6 +49,10 @@ _NANO: dict[str, Any] = {
     "moe": {
         "num_experts": 512,
         "num_experts_per_tok": 10,
+        "num_expert_groups": 1,
+        "num_expert_groups_per_tok": 1,
+        "route_every_n": 1,
+        "first_k_dense_replace": 0,
         "num_shared_experts": 1,
         "expert_latent_dim": 768,
         "expert_hidden_dim": 4096,
@@ -47,8 +74,11 @@ _NANO: dict[str, Any] = {
         "output_gate": "mamba2",
         "decay": {"activation": "softplus", "lower_bound": None},
     },
-    "dsa": {"n_heads": 4, "head_dim": 128, "topk": 2048},
-    "residual": {"wide_residual": {"num_residuals": 3, "wide_embedding": False}},
+    "dsa": {**_DSA, "sharing": ",".join("full" if tag == "*" else "off" for tag in LAYER_PATTERN)},
+    "residual": {
+        "residual_discount": None,
+        "wide_residual": {"num_residuals": 3, "wide_embedding": False, "retention": {"max_forget": 0.1}},
+    },
     "converted": {"PackMxfp4RoutedExperts": True},
     "quantization": {
         "qformat_weight": "fp8_e4m3",
@@ -59,6 +89,20 @@ _NANO: dict[str, Any] = {
         "quantize_attn_projections": True,
         "quantize_indexer_q_projection": True,
     },
+}
+_DRAFT: dict[str, Any] = {
+    "mtp": {
+        "n_layers": 1,
+        "depth": 3,
+        "target_activation_layers": "-1",
+        "norm_strategy": "megatron",
+        "is_moe": True,
+        "shortcut_moe": True,
+        "dspark": None,
+        "nope": "nope",
+        "ragged_attention": None,
+        "dsa": {**_DSA, "sharing": None},
+    }
 }
 
 
@@ -91,10 +135,12 @@ def _check(actual: dict[str, Any], expected: dict[str, Any], prefix: str = "") -
             raise ValueError(f"unsupported Nano parameter: {prefix}{key}")
 
 
-def _checkpoint(model: Path) -> tuple[Index, dict[str, Any]]:
+def _checkpoint(model: Path, *, draft: bool = False) -> tuple[Index, dict[str, Any]]:
     root = model if model.is_dir() else model.parent
     params = read_json(root / "params.json")
     _check(params, _NANO)
+    if draft:
+        _check(params, _DRAFT)
     context = params.get("max_position_embeddings")
     if type(context) is not int or context <= 0:
         raise ValueError("max_position_embeddings must be a positive integer")
@@ -215,21 +261,6 @@ def _classify(params: dict[str, Any], headers: tuple[Tensor, ...], draft: bool =
             pair(f"{base}.ffn.ffn.w2", dim, params["hidden_dim"])
 
     if draft:
-        _check(
-            params,
-            {
-                "mtp": {
-                    "n_layers": 1,
-                    "depth": 3,
-                    "target_activation_layers": "-1",
-                    "norm_strategy": "megatron",
-                    "is_moe": True,
-                    "shortcut_moe": True,
-                    "nope": "nope",
-                    "dsa": {"n_heads": 4, "head_dim": 128, "topk": 2048},
-                }
-            },
-        )
         pair("mtp_linear", dim, 2 * dim)
         for norm in ("mtp_norm_e", "mtp_norm_h", "mtp_norm", "mtp_layers.0.attention_norm", "mtp_layers.0.ffn_norm"):
             add(f"{norm}.weight", dim)
@@ -256,5 +287,5 @@ def _classify(params: dict[str, Any], headers: tuple[Tensor, ...], draft: bool =
 def read_table(model: Path, *, draft: bool = False) -> TensorTable:
     """Read a directory, index or shard. With draft, validate and include the shared-depth MTP block.
     Raise ValueError for invalid or incomplete requested weights, OSError on I/O."""
-    index, params = _checkpoint(model)
+    index, params = _checkpoint(model, draft=draft)
     return TensorTable(index.shard_paths, _classify(params, read_headers(index), draft), params)
