@@ -26,6 +26,7 @@
 #include "models/qwen4exp/mtp_shape.h"
 #include "models/qwen4exp/shape.h"
 #include "models/shared/dflash_drafter.h"
+#include "models/shared/draft_vocab.h"
 #include "models/shared/kv_vm.h"
 #include "models/shared/mtp_drafter.h"
 #include "models/shared/qwen-family/mrope.h"
@@ -461,6 +462,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::unique_ptr<ze::EventPool> mevents_;
   // DFlash 2's plans, block embeddings, exchange events and candidates (dflash.cpp).
   bool df_on_ = false;
+  shared::DraftVocab df_vocab_;
   DfConfig dfc_;             // with df_on_
   DraftPlan *dfcplan_ = nullptr, *dfbplan_ = nullptr;
   float *dfembed_ = nullptr;
