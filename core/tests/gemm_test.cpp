@@ -79,7 +79,7 @@ int main() {
   ze::Library lib(rt);
   const uint32_t card = 0;
   ze::List L(rt, card, ze::List::immediate);
-  if (!rt.cards()[card].is_hpg()) check_tiles(rt, lib, L);
+  if (lib.has_module(card, "xmx_tiles_test")) check_tiles(rt, lib, L);
   std::mt19937 rng(7);
   std::normal_distribution<float> normal(0.0f, 1.0f);
   int failures = 0;

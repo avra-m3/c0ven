@@ -101,7 +101,7 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
     uint32_t *nmiss = card.nmiss;  // scratch: the MTP has no misses
     MissJob *nojobs = nullptr;
     L.launch(q4("router"), {card.rl, M.slot_map, card.x, card.ids, card.w, card.slots, nmiss, nojobs, pr}, Wr, 1, 1,
-             kSgSize);
+             lib_->arch(c).vector_sg);
     L.launch(q4("moe_group"), {card.slots, pr, card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
     {
       const uint32_t gqk = quant_block_values(s.gu_type);

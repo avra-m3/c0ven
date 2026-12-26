@@ -1323,28 +1323,24 @@ std::unique_ptr<Model::HostLayer> Model::host_layer(uint32_t l, uint64_t n, cons
 // y[t] = m x[t] for the *ntok tokens of a8 activations (read when the list runs, at most W), rows of m.rows apart.
 void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act, float *y, uint32_t W,
                    const uint32_t *ntok, ze_event_handle_t signal) {
-  uint32_t lanes = lanes_for(m.type, m.K);
-  uint32_t stride = (uint32_t)a8_bytes(m.K);
+  const uint32_t stride = (uint32_t)a8_bytes(m.K);
   if (opt_.trace)
     list.label(std::string("matvec ") + ggml_type_label(m.type) + " " + std::to_string(m.rows) + "x" + std::to_string(m.K));
-  const bool hpg = rt_->cards()[card.c].is_hpg();
-  if (m.rows <= kMvKsRows && lanes == 8) {
-    // Few rows: K split over 4 sub-groups of 8 lanes per row (matvec_ks), so that the card has enough of them.
-    const uint32_t ks = 4;
-    list.launch(kernel(card.c, mv_module(m.type, 8, W), model_ops::mv_ks_entry(m.type, W, hpg)),
-                {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids, ks}, (m.rows + 1) / 2, 1, 1,
-                16 * ks, 1, 1, signal);
+  const auto layout = kernel_layout::select_quant_matvec(lib_->arch(card.c), m.type, m.K, m.rows, W, kMvKsRows);
+  auto k = kernel(card.c, layout.module, layout.entry);
+  if (layout.ksplit) {
+    // Few rows: K split over sub-groups of 8 lanes per row (matvec_ks), so that the card has enough of them.
+    list.launch(k, {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids, layout.ksplit},
+                layout.groups_n(m.rows), 1, 1, layout.local_x, 1, 1, signal);
     return;
   }
-  auto entry = model_ops::mv_entry(m.type, lanes, m.K, m.rows, W, hpg);
-  auto k = kernel(card.c, mv_module(m.type, lanes, W), entry.name);
-  if (entry.token_tiles) {
-    list.launch(k, {m.p, m.rows, act, ntok, y}, m.rows / 4, entry.token_tiles, 1, 64, 1, 1, signal);
+  if (layout.token_tiles) {
+    list.launch(k, {m.p, m.rows, act, ntok, y}, layout.groups_n(m.rows), layout.token_tiles, 1, layout.local_x, 1, 1,
+                signal);
     return;
   }
-  uint32_t rows_per_wg = 4 * (16 / lanes);
-  list.launch(k, {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids},
-              (m.rows + rows_per_wg - 1) / rows_per_wg, 1, 1, 64, 1, 1, signal);
+  list.launch(k, {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids}, layout.groups_n(m.rows), 1, 1,
+              layout.local_x, 1, 1, signal);
 }
 
 // The decode step for up to W rows, recorded once per card and width (kStepWidths): the kernels read the step plan
@@ -1383,10 +1379,10 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
   // in 4, or in 16 for a few rows.
   uint16_t *no_yb = nullptr;
   auto bf16mv = [&](const uint16_t *W_, uint32_t rows, uint32_t K, const uint16_t *xb, float *y) {
-    const uint32_t ks = rows < 128 ? 16 : 4;
+    const auto mv = kernel_layout::select_mv_xmx(lib_->arch(c), rows);
     if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
-    L.launch(common("mv_xmx_bf16"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, ks, no_yb}, (rows + 15) / 16, 1,
-             1, 16 * ks);
+    L.launch(common("mv_xmx_bf16"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, mv.ksplit, no_yb},
+             mv.groups_n(rows), 1, 1, mv.local_x);
   };
   auto quant = [&](const float *x, uint32_t K, uint32_t ntok, uint8_t *out) {
     uint32_t units = K / 32 * ntok;
@@ -1401,8 +1397,9 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     // the down product writes lr as bf16 for the up product. K split in 8, faster than 16 for 1-8 rows
     // (docs/measurements/MEASUREMENTS.md#2026-10-15-hc-down-split).
     if (opt_.trace) L.label("mv_xmx_bf16 down");
+    const auto hc_mv = kernel_layout::select_mv_xmx(lib_->arch(c), lw, 8u);
     L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
-                                     quarter, post, 8u, card.lrb16}, (lw + 15) / 16, 1, 1, 16 * 8);
+                                     quarter, post, hc_mv.ksplit, card.lrb16}, hc_mv.groups_n(lw), 1, 1, hc_mv.local_x);
     L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
              shape_.hc_dim() / 128, 1, 1, 128);
   };
@@ -1562,7 +1559,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     L.together(true);
     if (nslots_cached_ == 0)
       L.launch(q4("router"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan}, W, 1, 1,
-               kSgSize);
+               lib_->arch(c).vector_sg);
     else
       L.launch(q4("router_group"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan,
                                     card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
@@ -1574,33 +1571,31 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
       // moe.cl's kernels where they take the type: the same results, faster
       // (docs/measurements/MEASUREMENTS.md#2026-10-14-decode-expert-kernels).
       const uint32_t A = moe_group_rows(W);
-      std::string gm = moe_module(Ly.gu_type, A, false), dm = moe_module(Ly.down_type, A, true);
-      uint32_t rpw = gm.empty() ? 4 : MOE_WG_ROWS, lx = gm.empty() ? 64 : kSgSize * MOE_WG_ROWS / MOE_GU_ROWS(A);
+      const auto gu = kernel_layout::select_moe_decode(lib_->arch(c), Ly.gu_type, A, false);
+      const auto dn = kernel_layout::select_moe_decode(lib_->arch(c), Ly.down_type, A, true);
       uint32_t gbpr = shape_.embd / quant_block_values(Ly.gu_type);
       uint32_t K = shape_.embd, xs = (uint32_t)a8_bytes(shape_.embd), per = shape_.used;
       L.together(true);
       // moe.cl's also writes h as a8.
-      if (gm.empty())
+      if (gu.module.empty())
         L.launch(kernel(c, mv_module(Ly.gu_type, 16), "moe_gate_up_g"),
                  {Ly.cache, Ly.slot_bytes, card.groups, card.ngroups, card.ff, gbpr, Ly.up_off, card.xa8, K, xs, per,
                   card.h, card.grids},
-                 (card.ff + rpw - 1) / rpw, W * shape_.used, 1, lx);
+                 (card.ff + gu.rows_per_wg - 1) / gu.rows_per_wg, W * shape_.used, 1, gu.local_x);
       else
-        L.launch(kernel(c, gm, "moe_gate_up_g"),
+        L.launch(kernel(c, gu.module, "moe_gate_up_g"),
                  {Ly.cache, Ly.slot_bytes, card.groups, card.ngroups, card.ff, gbpr, Ly.up_off, card.xa8, K, xs, per,
                   card.h, card.grids, card.ha8},
-                 (card.ff + rpw - 1) / rpw, W * shape_.used, 1, lx);
+                 (card.ff + gu.rows_per_wg - 1) / gu.rows_per_wg, W * shape_.used, 1, gu.local_x);
       matvec(L, card, Ly.sh_down, card.sha8, card.s, W, nrows);
       L.together(false);
-      if (gm.empty()) quant(card.h, card.ff, W * shape_.used, card.ha8);
-      uint32_t drpw = dm.empty() ? 16 : MOE_WG_ROWS;
-      uint32_t dlx = dm.empty() ? 64 : kSgSize * MOE_WG_ROWS / MOE_DOWN_ROWS(Ly.down_type, A);
+      if (gu.module.empty()) quant(card.h, card.ff, W * shape_.used, card.ha8);
       uint32_t dbpr = card.ff / quant_block_values(Ly.down_type);
       uint32_t stride = (uint32_t)a8_bytes(card.ff);
-      L.launch(kernel(c, dm.empty() ? mv_module(Ly.down_type, 4) : dm, "moe_down_g"),
+      L.launch(kernel(c, dn.module.empty() ? mv_module(Ly.down_type, 4) : dn.module, "moe_down_g"),
                {Ly.cache, Ly.slot_bytes, card.groups, card.ngroups, shape_.embd, dbpr, Ly.down_off, card.ha8, card.ff,
                 stride, card.y, card.grids},
-               (shape_.embd + drpw - 1) / drpw, W * shape_.used, 1, dlx);
+               (shape_.embd + dn.rows_per_wg - 1) / dn.rows_per_wg, W * shape_.used, 1, dn.local_x);
     } else {
       matvec(L, card, Ly.sh_down, card.sha8, card.s, W, nrows);
     }

@@ -458,8 +458,9 @@ static void check_mxfp4(ze::Runtime &rt, ze::Library &lib, ze::List &list, bool 
 int main() {
   if (!test::gpus()) return test::no_gpu();
   ze::Runtime rt;
-  if (rt.cards()[0].is_hpg()) return test::skip("Nano attention and chunked GDP require Xe2");
   ze::Library lib(rt);
+  if (!lib.has_module(0, "attention_bf16") || !lib.has_module(0, "gdp_chunk"))
+    return test::skip("Nano attention and chunked GDP modules unavailable for this card");
   ze::List list(rt, 0, ze::List::immediate);
   for (uint32_t heads : {8u, 16u}) check_attention(rt, lib, list, heads);
   check_pack(rt, lib, list);

@@ -125,7 +125,7 @@ int main() {
                     ks ? ks : 1, nt, rel, ok ? "ok" : "FAIL");
 
         // Compare each width-one entry with the same lane count and split checked against ggml above.
-        if (nt != 1 || lanes != step_lanes || !rt.cards()[card].is_hpg()) continue;
+        if (nt != 1 || lanes != step_lanes || !lib.arch(card).prefer_hpg_short_matvec) continue;
         std::string name;
         if (ks == 4 && rows <= 512 && MATVEC_STEP_MODULE(type, lanes)) {
           name = model_ops::mv_ks_entry(type, 1, true);

@@ -11,6 +11,7 @@
 
 #include "models/qwen4exp/kernel_sizes.h"
 #include "models/qwen4exp/layout.h"
+#include "models/shared/kernel_layout.h"
 #include "moe_tile.h"
 #include "step.h"
 #include "test_util.h"
@@ -114,7 +115,7 @@ void check_combine(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t card
       for (uint32_t i = rows * Q_HC_DIM; i < N; i++)
         EXPECT(R[i] == initial[i] && out[i] == -100.0f && bf[i] == 0xbeef, "inactive output %u", i);
 
-      if (!rt.cards()[card].is_hpg()) continue;
+      if (kernel_layout::select_hc_combine(lib.arch(card)) != kernel_layout::HcCombineMode::split_pair) continue;
       std::vector<float> ref_R(R, R + N), ref_out(out, out + N);
       std::vector<uint16_t> ref_bf(bf, bf + N);
       reset();
