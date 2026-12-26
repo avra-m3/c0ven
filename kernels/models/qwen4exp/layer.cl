@@ -142,6 +142,11 @@ REQD_XMX_SG __kernel void hc_up_mix_xmx(__global const ushort *W, __global const
     xmx_a8_store(xs[m], xa + (ulong)m * (Q_EMBD + Q_EMBD / 8), Q_EMBD, get_group_id(0));
 }
 
+// Keep the Xe2 expansion identical to the standalone combine.
+#define HC_INJECT(y)                                                                                         \
+  for (uint s = 0; s < Q_HC; s++)                                                                            \
+    R[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] += hc_gain(inject[r * inj_stride + s]) * y
+
 // After an exchange (1.2): y = the cards' partial sums added in card order, R_s += 2 sigma(inject_s / 4) y. P holds
 // ncards blocks of [width][Q_EMBD]; inject rows are inj_stride apart. Groups (Q_EMBD / 64, width), 64.
 __kernel void hc_combine(__global const float *P, uint ncards, uint width, __global const float *inject,
@@ -150,9 +155,21 @@ __kernel void hc_combine(__global const float *P, uint ncards, uint width, __glo
   ROW_OR_RETURN(r)
   float y = 0.0f;
   for (uint c = 0; c < ncards; c++) y += P[((ulong)c * width + r) * Q_EMBD + i];
-  for (uint s = 0; s < Q_HC; s++)
-    R[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] += hc_gain(inject[r * inj_stride + s]) * y;
+  HC_INJECT(y);
 }
+
+#ifdef ENGINE_HPG
+// Before rms_norm, start with rank zero as in hc_combine_norm. Adding a leading +0 would lose -0.
+__kernel void hc_combine_pair(__global const float *P, uint ncards, uint width, __global const float *inject,
+                              uint inj_stride, __global const StepPlan *plan, __global float *R) {
+  uint i = get_global_id(0), r = get_group_id(1);
+  ROW_OR_RETURN(r)
+  float y = P[(ulong)r * Q_EMBD + i];
+  if (ncards > 1) y += P[((ulong)width + r) * Q_EMBD + i];
+  HC_INJECT(y);
+}
+#endif
+#undef HC_INJECT
 
 // hc_combine, then rms_norm of the block that follows (gamma) into out and outb, in one pass: the same sums in the
 // same order as the two kernels. Up to two cards. Groups (Q_HC, width), 256.

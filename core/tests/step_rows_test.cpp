@@ -59,6 +59,75 @@ std::vector<Group> host_groups(const std::vector<int32_t> &slots, uint32_t n) {
   return out;
 }
 
+// Compare each exchange with a scalar reference and the split path with the fused kernel, including inactive rows.
+void check_combine(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t card) {
+  constexpr uint32_t W = STEP_MAX_ROWS, N = W * Q_HC_DIM, stride = Q_HC_LR + Q_HC;
+  auto *plan = static_cast<StepPlan *>(rt.alloc_host(sizeof(StepPlan)));
+  *plan = {};
+  std::mt19937 rng(290);
+  std::uniform_real_distribution<float> sample(-1, 1);
+  auto values = [&](size_t n) {
+    auto *p = static_cast<float *>(rt.alloc_host(n * sizeof(float)));
+    std::generate_n(p, n, [&] { return sample(rng); });
+    return p;
+  };
+  auto *P = values(2 * W * Q_EMBD), *inj = values(W * stride), *gamma = values(Q_HC_DIM);
+  auto *initial = values(N), *R = values(N), *out = values(N);
+  auto *bf = static_cast<uint16_t *>(rt.alloc_host(N * sizeof(uint16_t)));
+  P[0] = P[W * Q_EMBD] = initial[0] = -0.0f;
+  gamma[0] = 1.0f;
+  for (uint32_t cards : {1u, 2u}) {
+    for (uint32_t rows : {1u, 7u, 8u, 13u, 16u}) {
+      plan->nrows = rows;
+      const uint32_t width = rows <= STEP_NARROW_ROWS ? STEP_NARROW_ROWS : W;
+      const char *module = width == W ? "qwen4exp" : "qwen4exp_r8";
+      auto reset = [&] {
+        std::copy_n(initial, N, R);
+        std::fill_n(out, N, -100.0f);
+        std::fill_n(bf, N, 0xbeef);
+      };
+      reset();
+      L.launch(lib.get(card, module, "hc_combine_norm"), {P, cards, W, inj, stride, gamma, plan, R, out, bf},
+               Q_HC, width, 1, 256);
+      L.synchronize();
+      EXPECT(R[0] == 0 && std::signbit(R[0]) && bf[0] == 0x8000, "lost negative zero with %u cards", cards);
+      for (uint32_t r = 0; r < rows; r++) {
+        for (uint32_t s = 0; s < Q_HC; s++) {
+          const double g = 2.0 / (1.0 + std::exp(-0.25 * inj[r * stride + s]));
+          const size_t base = r * Q_HC_DIM + s * Q_EMBD;
+          double ss = 0;
+          for (uint32_t i = 0; i < Q_EMBD; i++) {
+            double y = P[r * Q_EMBD + i];
+            if (cards == 2) y += P[(W + r) * Q_EMBD + i];
+            const double v = initial[base + i] + g * y;
+            EXPECT(std::abs(R[base + i] - v) < 1e-6, "combine at %zu", base + i);
+            ss += v * v;
+          }
+          const double rs = 1.0 / std::sqrt(ss / Q_EMBD + Q_EPS);
+          for (uint32_t i = 0; i < Q_EMBD; i++) {
+            const size_t j = base + i;
+            const double v = R[j] * rs * gamma[s * Q_EMBD + i];
+            EXPECT(std::abs(out[j] - v) < 1e-5 && bf[j] == to_bf16(out[j]), "norm at %zu", j);
+          }
+        }
+      }
+      for (uint32_t i = rows * Q_HC_DIM; i < N; i++)
+        EXPECT(R[i] == initial[i] && out[i] == -100.0f && bf[i] == 0xbeef, "inactive output %u", i);
+
+      if (!rt.cards()[card].is_hpg()) continue;
+      std::vector<float> ref_R(R, R + N), ref_out(out, out + N);
+      std::vector<uint16_t> ref_bf(bf, bf + N);
+      reset();
+      L.launch(lib.get(card, module, "hc_combine_pair"), {P, cards, W, inj, stride, plan, R}, Q_EMBD / 64, width, 1, 64);
+      L.launch(lib.get(card, module, "rms_norm"), {R, gamma, plan, out, bf}, Q_HC, width, 1, 256);
+      L.synchronize();
+      EXPECT(!std::memcmp(R, ref_R.data(), N * sizeof(float)), "split residual: %u cards, %u rows", cards, rows);
+      EXPECT(!std::memcmp(out, ref_out.data(), N * sizeof(float)), "split norm: %u cards, %u rows", cards, rows);
+      EXPECT(!std::memcmp(bf, ref_bf.data(), N * sizeof(uint16_t)), "split BF16: %u cards, %u rows", cards, rows);
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -68,6 +137,7 @@ int main() {
   const uint32_t card = 0;
   ze::List L(rt, card, ze::List::immediate);
   int failures = 0;
+  check_combine(rt, lib, L, card);
 
   // Every hidden row has one nonzero coordinate at its own index. The source map reverses all 16.
   {
