@@ -3,7 +3,7 @@
 #include <stdexcept>
 
 #include "models/qwen4exp/layout.h"
-#include "models/shared/qwen-family/mtp_drafter.h"
+#include "models/shared/mtp_drafter.h"
 #include "mtp_provider_case.h"
 
 using namespace engine;
@@ -24,14 +24,15 @@ void refused(F f) {
   throw std::runtime_error("invalid input was accepted");
 }
 
-struct Passes : qwen_family::MtpPasses {
+struct Passes : shared::MtpPasses {
   std::array<int32_t, 6> residual{};
   std::array<int32_t, STEP_MAX_ROWS> prior{};
   std::vector<uint32_t> original, kept, widths;
   bool empty = false, empty_chain = false, fault = false;
-  uint32_t first = 0;
+  uint32_t first = 0, slot_end = UINT32_MAX;
 
   void mtp_start(uint32_t, uint32_t pos) override { first = pos; }
+  uint32_t mtp_end(uint32_t) override { return slot_end; }
   std::vector<Candidate> scores(int32_t id) {
     if (empty) return {};
     return {{id % 32, 0.3f}, {(id + 1) % 32, 0.1f}};
@@ -47,11 +48,11 @@ struct Passes : qwen_family::MtpPasses {
     }
     return out;
   }
-  qwen_family::MtpScores mtp_target_rows(RowSource, const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
-                       const uint32_t *from) override {
+  shared::MtpScores mtp_target_rows(RowSource, const StepIn *rows, uint32_t n, const std::vector<uint32_t> &keep,
+                                    const uint32_t *from) override {
     return mtp_catchup(rows, n, keep, from);
   }
-  qwen_family::MtpScores mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *from) override {
+  shared::MtpScores mtp_drafts(const StepIn *rows, uint32_t n, const uint32_t *from) override {
     widths.push_back(n);
     auto old = prior;
     std::vector<std::vector<Candidate>> out;
@@ -80,7 +81,7 @@ int main() {
   prompt[2] = {.n = 3, .pos0 = 0, .slot = 1, .row0 = 17};
   auto prompt_row = [&](uint32_t slot, uint32_t pos, uint32_t from) {
     StepIn row{slot, pos, 1};
-    qwen_family::check_mtp_prompt_rows(prompt.data(), &row, 1, &from);
+    shared::check_mtp_prompt_rows(prompt.data(), &row, 1, &from);
   };
   refused([&] { prompt_row(0, 33, 8); });  // the last row not shared with the peer
   prompt_row(0, 34, 9);
@@ -90,7 +91,7 @@ int main() {
   refused([&] { prompt_row(0, 42, 17); });
 
   Passes passes;
-  qwen_family::MtpDrafter provider(passes, 2, 32, 64);
+  shared::MtpDrafter provider(passes, 2, 32, 64);
   check(!provider.proposes_from_history(), "MTP needs the final input residual for the anchor");
   check(!provider.adaptive_block_depth(), "MTP runs a pass per token, not a single block");
   auto prepare = [&](const auto &) {
@@ -131,6 +132,32 @@ int main() {
   refused([&] { provider.release(seq); });
   refused([&] { provider.reset(seq, 2); });
   run[0].sequence = {0, 5};
+  // Terminal-only prompt policy and per-slot context end (as used by Nano).
+  {
+    Passes terminal_passes;
+    terminal_passes.residual = {2, 110, 220, 330, 5, 6};
+    terminal_passes.slot_end = 7;  // allows anchor_pos=5 -> pos 6, then stops because pos+1==7
+    shared::MtpPolicy policy{};
+    policy.default_tokens = 3;
+    policy.max_tokens = 3;
+    policy.max_rows = 8;
+    policy.prompt_terminal_only = true;
+    policy.use_slot_end = true;
+    shared::MtpDrafter nano_like(terminal_passes, 2, 32, 64, policy);
+    check(nano_like.default_tokens() == 3 && nano_like.max_tokens() == 3, "policy token limits");
+    const DraftSequence s{0, 1};
+    nano_like.reset(s, 2);
+    std::array<DraftSampling, 1> cfg{};
+    SampleProposals smp(cfg, 0.0);
+    std::array<StepIn, 3> prows{{{0, 2, 10}, {0, 3, 11}, {0, 4, 12}}};
+    std::array<ConfirmedRun, 1> prun{{{s, 1, 3, 13}}};
+    std::array<DraftRequest, 1> preq{{{s, 5, 13, 3}}};
+    const auto pout = nano_like.advance({RowSource::prompt, 1, prows}, prun, preq, smp);
+    check(terminal_passes.original == std::vector<uint32_t>{3} && terminal_passes.kept == std::vector<uint32_t>{0},
+          "prompt_terminal_only submits only the terminal row");
+    check(pout.at(0).tokens.size() == 1, "use_slot_end stops chaining at mapped limit");
+  }
+
   passes.fault = true;
   try {
     provider.advance(view, run, {}, sampler);

@@ -2,21 +2,15 @@
 // the main model's hidden states at five layers and draft a block of positions in one pass. Split by heads and MLP
 // rows as the draft layer is (docs/DESIGN.md, section 5), with two exchanges a layer; each slot keeps the drafter's K
 // and V of its last DF_RING positions. Its BF16 weights and config are the files as published.
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cstring>
-#include <fstream>
-#include <iterator>
-#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "ggml-cpu.h"
 #include "models/qwen4exp/model_impl.h"
-#include "util/json.h"
+#include "models/shared/dflash_loader.h"
 
 namespace engine::qwen4exp {
 
@@ -24,125 +18,27 @@ using namespace detail;
 
 namespace {
 
-float bf16f(uint16_t h) {
-  uint32_t u = (uint32_t)h << 16;
-  float f;
-  std::memcpy(&f, &u, 4);
-  return f;
-}
-
-// The drafter's model.safetensors: each tensor's absolute byte range, from the file's header (an 8-byte length, then
-// JSON). Every tensor the core loads is BF16; the file's others, the candidate selector's, are not read.
-struct DfFile {
-  struct Fd {
-    int v;
-    ~Fd() {
-      if (v >= 0) ::close(v);
-    }
-  };
-  struct Range {
-    uint64_t begin, end;
-    std::string dtype;
-  };
-  std::string path;
-  Fd fd;
-  std::map<std::string, Range> ranges;
-
-  explicit DfFile(const std::string &dir)
-      : path(dir + "/" + kDfWeights), fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC)} {
-    if (fd.v < 0) throw std::runtime_error("cannot open " + path);
-    uint64_t n = 0;
-    if (::pread(fd.v, &n, 8, 0) != 8 || n > (64u << 20)) fail("no safetensors header");
-    std::string text(n, '\0');
-    if (::pread(fd.v, text.data(), n, 8) != (ssize_t)n) fail("a short safetensors header");
-    const Json header = parse_json(text);
-    for (const auto &[name, t] : header.object) {
-      if (name == "__metadata__") continue;
-      const Json &off = t.at("data_offsets");
-      if (off.array.size() != 2) fail(name + " has no data_offsets pair");
-      ranges[name] = {8 + n + (uint64_t)off.array[0].number, 8 + n + (uint64_t)off.array[1].number,
-                      t.at("dtype").string};
-    }
-  }
-  [[noreturn]] void fail(const std::string &what) const { throw std::runtime_error(path + ": " + what); }
-
-  // The tensor's `elements` BF16 words.
-  std::vector<uint16_t> tensor(const std::string &name, size_t elements) const {
-    auto it = ranges.find(name);
-    if (it == ranges.end()) fail("no tensor " + name);
-    const auto &[begin, end, dtype] = it->second;
-    if (dtype != "BF16") fail(name + " is " + dtype + ", not BF16");
-    if (end - begin != elements * 2) fail("the DFlash 2 tensor " + name + " has the wrong size");
-    std::vector<uint16_t> v(elements);
-    size_t got = 0;
-    while (got < elements * 2) {
-      ssize_t r = ::pread(fd.v, reinterpret_cast<uint8_t *>(v.data()) + got, elements * 2 - got, (off_t)(begin + got));
-      if (r <= 0) fail("a short read of " + name);
-      got += (size_t)r;
-    }
-    ::posix_fadvise(fd.v, (off_t)begin, (off_t)(end - begin), POSIX_FADV_DONTNEED);  // read once a load (ADR-0032)
-    return v;
-  }
+constexpr shared::DflashShape kDfShape{
+    DF_LAYERS, DF_EMBD,   DF_H,   DF_KV,
+    DF_D,      DF_FF,     DF_GROUP, DF_KP / 2 / (DF_EMBD / DF_GROUP),
+    DF_WINDOW, DF_ROPE_BASE, STEP_MAX_RUN, DF_EPS,
 };
 
 }  // namespace
 
 std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &name, size_t elements) {
-  return DfFile(dir).tensor(name, elements);
+  return shared::read_dflash_tensor(dir, name, elements);
 }
 
 DfConfig read_df_config(const std::string &dir) {
-  const std::string path = dir + "/" + kDfConfig;
-  std::ifstream f(path);
-  if (!f) throw std::runtime_error(path + " is missing");
-  const Json config = parse_json(std::string(std::istreambuf_iterator<char>(f), {}));
-  // The values a key holds: config.json's top level, dflash_config's and rope_parameters' together.
-  std::map<std::string, std::vector<double>> kv;
-  auto add = [&](const Json &obj) {
-    for (const auto &[key, v] : obj.object) {
-      if (v.kind == Json::Kind::Number) kv[key] = {v.number};
-      if (v.kind == Json::Kind::Array)
-        for (const Json &x : v.array)
-          if (x.kind == Json::Kind::Number) kv[key].push_back(x.number);
-    }
-  };
-  add(config);
-  add(config.at("dflash_config"));
-  add(config.at("rope_parameters"));
-  auto one = [&](const char *key) {
-    auto it = kv.find(key);
-    if (it == kv.end() || it->second.size() != 1) throw std::runtime_error(path + ": no single value for " + key);
-    return it->second[0];
-  };
-  const struct {
-    const char *key;
-    double built;
-  } sizes[] = {
-      {"hidden_size", DF_EMBD},       {"num_hidden_layers", DF_LAYERS},  {"num_attention_heads", DF_H},
-      {"num_key_value_heads", DF_KV}, {"head_dim", DF_D},                {"intermediate_size", DF_FF},
-      {"conv_group_size", DF_GROUP},  {"sliding_window", DF_WINDOW},     {"rope_theta", DF_ROPE_BASE},
-      {"block_size", STEP_MAX_RUN},   {"conv_kernel_size", DF_KP / 2 / (DF_EMBD / DF_GROUP)},
-  };
-  for (const auto &s : sizes)
-    if (one(s.key) != s.built)
-      throw std::runtime_error("DFlash 2's " + std::string(s.key) + " differs from this build's");
-  if ((float)one("rms_norm_eps") != DF_EPS) throw std::runtime_error("DFlash 2's rms_norm_eps differs from this build's");
-  DfConfig c;
-  c.mask_token = (int32_t)one("mask_token_id");
-  const auto &t = kv["target_layer_ids"];
-  if (t.size() != DF_LAYERS) throw std::runtime_error(path + ": target_layer_ids is not one layer for each of its own");
-  for (uint32_t k = 0; k < DF_LAYERS; k++) c.targets[k] = (uint32_t)t[k];
+  const shared::DflashConfig parsed = shared::read_dflash_config(dir, kDfShape);
+  DfConfig c{};
+  c.mask_token = parsed.mask_token;
+  for (uint32_t k = 0; k < DF_LAYERS; k++) c.targets[k] = parsed.target_layer_ids[k];
   return c;
 }
 
-bool is_dflash_dir(const std::string &dir) {
-  if (::access((dir + "/" + kDfWeights).c_str(), R_OK) == 0 && ::access((dir + "/" + kDfConfig).c_str(), R_OK) == 0)
-    return true;
-  if (::access((dir + "/dflash-manifest.json").c_str(), R_OK) == 0)
-    throw std::runtime_error(dir + " holds DFlash 2 split into one file a tensor, which is no longer read: put the "
-                                   "drafter's model.safetensors and config.json there (docs/MODEL_FILES.md)");
-  return false;
-}
+bool is_dflash_dir(const std::string &dir) { return shared::is_dflash_dir(dir); }
 
 void Model::init_dflash() {
   if (shape_.embd != DF_EMBD)
@@ -190,20 +86,11 @@ void Model::load_dflash(Card &card) {
   D.ff = DF_FF / C;
   auto dev16 = [&](const std::vector<uint16_t> &v) { return upload<uint16_t>(card, v.data(), v.size() * 2); };
   auto devf = [&](const std::vector<uint16_t> &h) {
-    std::vector<float> f(h.size());
-    for (size_t i = 0; i < h.size(); i++) f[i] = bf16f(h[i]);
+    const std::vector<float> f = shared::bf16_to_f32(h);
     return upload<float>(card, f.data(), f.size() * 4);
   };
-  const DfFile file(dir);
+  const shared::DflashFile file(dir);
   auto tensor = [&](const std::string &n, size_t el) { return file.tensor(n, el); };
-  auto rows = [&](const std::vector<uint16_t> &w, size_t K, size_t r0, size_t n) {
-    return std::vector<uint16_t>(w.begin() + r0 * K, w.begin() + (r0 + n) * K);
-  };
-  auto cols = [&](const std::vector<uint16_t> &w, size_t nrows, size_t K, size_t k0, size_t n) {
-    std::vector<uint16_t> v(nrows * n);
-    for (size_t r = 0; r < nrows; r++) std::memcpy(&v[r * n], &w[r * K + k0], n * 2);
-    return v;
-  };
   const size_t qd = (size_t)D.nq * DF_D, kd = (size_t)D.nkv * DF_D;
   D.fc = dev16(tensor("fc.weight", (size_t)E * DF_FEAT));
   D.hnorm = devf(tensor("hidden_norm.weight", E));
@@ -216,18 +103,17 @@ void Model::load_dflash(Card &card) {
     Ly.qn = devf(tensor(p + "self_attn.q_norm.weight", DF_D));
     Ly.kn = devf(tensor(p + "self_attn.k_norm.weight", DF_D));
     // q, k and v as one product's rows, and gate and up: a row's sums do not depend on the rows beside it.
-    auto join = [](std::vector<std::vector<uint16_t>> parts) {
-      std::vector<uint16_t> v;
-      for (auto &p : parts) v.insert(v.end(), p.begin(), p.end());
-      return v;
-    };
-    Ly.qkv = dev16(join({rows(tensor(p + "self_attn.q_proj.weight", (size_t)DF_H * DF_D * E), E, c * qd, qd),
-                         rows(tensor(p + "self_attn.k_proj.weight", (size_t)DF_KV * DF_D * E), E, c * kd, kd),
-                         rows(tensor(p + "self_attn.v_proj.weight", (size_t)DF_KV * DF_D * E), E, c * kd, kd)}));
-    Ly.o = dev16(cols(tensor(p + "self_attn.o_proj.weight", (size_t)E * DF_H * DF_D), E, DF_H * DF_D, c * qd, qd));
-    Ly.gu = dev16(join({rows(tensor(p + "mlp.gate_proj.weight", (size_t)DF_FF * E), E, (size_t)c * D.ff, D.ff),
-                        rows(tensor(p + "mlp.up_proj.weight", (size_t)DF_FF * E), E, (size_t)c * D.ff, D.ff)}));
-    Ly.down = dev16(cols(tensor(p + "mlp.down_proj.weight", (size_t)E * DF_FF), E, DF_FF, (size_t)c * D.ff, D.ff));
+    Ly.qkv = dev16(shared::concat_bf16(
+        {shared::slice_rows(tensor(p + "self_attn.q_proj.weight", (size_t)DF_H * DF_D * E), E, c * qd, qd),
+         shared::slice_rows(tensor(p + "self_attn.k_proj.weight", (size_t)DF_KV * DF_D * E), E, c * kd, kd),
+         shared::slice_rows(tensor(p + "self_attn.v_proj.weight", (size_t)DF_KV * DF_D * E), E, c * kd, kd)}));
+    Ly.o = dev16(shared::slice_cols(tensor(p + "self_attn.o_proj.weight", (size_t)E * DF_H * DF_D), E, DF_H * DF_D,
+                                    c * qd, qd));
+    Ly.gu = dev16(shared::concat_bf16(
+        {shared::slice_rows(tensor(p + "mlp.gate_proj.weight", (size_t)DF_FF * E), E, (size_t)c * D.ff, D.ff),
+         shared::slice_rows(tensor(p + "mlp.up_proj.weight", (size_t)DF_FF * E), E, (size_t)c * D.ff, D.ff)}));
+    Ly.down = dev16(shared::slice_cols(tensor(p + "mlp.down_proj.weight", (size_t)E * DF_FF), E, DF_FF,
+                                       (size_t)c * D.ff, D.ff));
     Ly.abase = devf(tensor(p + "attention_conv.base_kernel", 4 * E));
     Ly.akp = dev16(tensor(p + "attention_conv.kernel_projection.weight", (size_t)DF_KP * E));
     Ly.mbase = devf(tensor(p + "mlp_conv.base_kernel", 4 * E));
@@ -391,8 +277,8 @@ DfCandidates Model::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blo
 
 DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                  std::span<const DfBlock> blocks) {
-  std::array<qwen_family::DfUpload, PROMPT_MAX_RUNS> uploads;
-  const uint32_t n = df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, uploads);
+  std::array<shared::DfUpload, PROMPT_MAX_RUNS> uploads;
+  const uint32_t n = shared::df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, uploads);
   for (uint32_t i = 0; i < n; i++) {
     const auto [src, dst, count] = uploads[i];
     for (auto &card : cards_)
@@ -452,7 +338,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
     d.last = block_key;
     return *d.block_lists.at(d.last);
   };
-  qwen_family::df_execute(C, nctx, nb, ctx_list, block_list);
+  shared::df_execute(C, nctx, nb, ctx_list, block_list);
   std::vector<std::vector<std::vector<Candidate>>> out(nblocks);
   uint32_t r = 0;  // the head's rows
   for (uint32_t b = 0; b < nblocks; b++) {

@@ -1,9 +1,9 @@
-#include "models/shared/qwen-family/dflash_drafter.h"
+#include "models/shared/dflash_drafter.h"
 
 #include <algorithm>
 #include <stdexcept>
 
-namespace engine::qwen_family {
+namespace engine::shared {
 
 void check_df_suffixes(TargetRows view, std::span<const ConfirmedRun> runs, const PromptPlan *prompt,
                        const PromptPlan *packed) {
@@ -114,4 +114,4 @@ std::vector<Proposal> DflashDrafter::propose(TargetRows target, std::span<const 
   return result;
 }
 
-}  // namespace engine::qwen_family
+}  // namespace engine::shared

@@ -2,10 +2,10 @@
 #include <array>
 #include <stdexcept>
 
-#include "models/shared/qwen-family/dflash_drafter.h"
+#include "models/shared/dflash_drafter.h"
 
 using namespace engine;
-using namespace engine::qwen_family;
+using namespace engine::shared;
 
 namespace {
 

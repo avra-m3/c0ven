@@ -1,10 +1,10 @@
-#include "models/shared/qwen-family/mtp_drafter.h"
+#include "models/shared/mtp_drafter.h"
 
 #include <algorithm>
 #include <array>
 #include <stdexcept>
 
-namespace engine::qwen_family {
+namespace engine::shared {
 
 void check_mtp_prompt_rows(const PromptPlan *prompt, const StepIn *rows, uint32_t n, const uint32_t *from) {
   if (!prompt) throw std::invalid_argument("no MTP prompt residuals");
@@ -20,22 +20,34 @@ void check_mtp_prompt_rows(const PromptPlan *prompt, const StepIn *rows, uint32_
 }
 
 std::vector<Proposal> MtpDrafter::propose(TargetRows target, std::span<const ConfirmedRun> runs,
-                                         std::span<const DraftRequest> requests, ProposalSampler &sampler) {
+                                          std::span<const DraftRequest> requests, ProposalSampler &sampler) {
+  const uint32_t row_cap = std::min<uint32_t>(policy_.max_rows, STEP_MAX_ROWS);
   std::vector<Proposal> out(requests.size());
   std::array<StepIn, STEP_MAX_ROWS> rows;
-  std::array<uint32_t, STEP_MAX_ROWS> from, last;
-  if (requests.size() > last.size()) throw std::invalid_argument("too many MTP requests");
+  std::array<uint32_t, STEP_MAX_ROWS> from, last, end;
+  if (requests.size() > row_cap) throw std::invalid_argument("too many MTP requests");
   last.fill(UINT32_MAX);
   uint32_t n = 0;
   for (const auto &run : runs) {
-    if (run.n > STEP_MAX_RUN || run.n > rows.size() - n) throw std::invalid_argument("too many MTP context rows");
     const auto input = target.rows.subspan(run.row0 - target.first, run.n);
     int32_t successor = run.successor;
+    size_t req_idx = requests.size();
     for (size_t i = 0; i < requests.size(); i++)
       if (requests[i].sequence == run.sequence) {
         successor = requests[i].anchor;
-        last[i] = n + run.n - 1;
+        req_idx = i;
       }
+    if (target.source == RowSource::prompt && policy_.prompt_terminal_only) {
+      if (successor != kNoToken) {
+        if (n >= row_cap) throw std::invalid_argument("too many MTP prompt rows");
+        if (req_idx < requests.size()) last[req_idx] = n;
+        rows[n] = {run.sequence.slot, input.back().pos, successor};
+        from[n++] = run.row0 + run.n - 1;
+      }
+      continue;
+    }
+    if (run.n > policy_.max_run || run.n > row_cap - n) throw std::invalid_argument("too many MTP context rows");
+    if (req_idx < requests.size()) last[req_idx] = n + run.n - 1;
     for (uint32_t k = 0; k < run.n; k++) {
       const int32_t next = k + 1 < run.n ? input[k + 1].token : successor;
       if (next == kNoToken) break;  // no embedding for this cell
@@ -47,8 +59,14 @@ std::vector<Proposal> MtpDrafter::propose(TargetRows target, std::span<const Con
   for (uint32_t i = 0; i < requests.size(); i++) {
     if (!requests[i].max_tokens)
       out[i].stop = ProposalStop::budget;
-    else if (last[i] != UINT32_MAX)
-      keep.push_back(last[i]), live.push_back(i);
+    else if (last[i] != UINT32_MAX) {
+      if (policy_.use_slot_end) {
+        end[i] = passes_.mtp_end(requests[i].sequence.slot);
+        if (requests[i].anchor_pos + 1 >= end[i]) continue;
+      }
+      keep.push_back(last[i]);
+      live.push_back(i);
+    }
   }
   MtpScores candidates;
   if (n) candidates = passes_.mtp_target_rows(target.source, rows.data(), n, keep, from.data());
@@ -83,7 +101,7 @@ std::vector<Proposal> MtpDrafter::propose(TargetRows target, std::span<const Con
       p.tokens.push_back(id);
       if (p.tokens.size() == r.max_tokens) {
         p.stop = ProposalStop::budget;
-      } else if ((uint64_t)pos + 2 < max_ctx_) {
+      } else if (policy_.use_slot_end ? (pos + 1 < end[i]) : ((uint64_t)pos + 2 < max_ctx_)) {
         rows[n] = {r.sequence.slot, pos - 1, id};
         from[n] = j;
         live[n++] = i;
@@ -96,4 +114,4 @@ std::vector<Proposal> MtpDrafter::propose(TargetRows target, std::span<const Con
   return out;
 }
 
-}  // namespace engine::qwen_family
+}  // namespace engine::shared
