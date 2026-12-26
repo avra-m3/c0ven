@@ -1,8 +1,8 @@
 # Model files
 
 The default file is ISTA-DASLab's GSQ-RCO IQ3_S GGUF of Qwen3.8-Flash-Next
-([ADR-0018](adr/0018-one-file-iq3s.md)). The engine also accepts [other Flash-Next quants](#the-other-quants)
-and [Qwen4-35B-A3B](#qwen4-35b-a3b). The files for the default model are:
+([ADR-0018](adr/0018-one-file-iq3s.md)). The engine also accepts [other Flash-Next quants](#the-other-quants),
+[Qwen4-35B-A3B](#qwen4-35b-a3b) and [NemoChonk Nano](#nemochonk-nano). The files for the default model are:
 
 | Part | Files | Size | Needed for |
 | --- | --- | ---: | --- |
@@ -43,7 +43,7 @@ it can be mounted read-only.
 
 ## Pointing the engine at the files
 
-`--model` takes the path of any shard. From that path the engine finds the rest:
+For GGUF files, `--model` takes the path of any shard. From that path the engine finds the rest:
 
 | Part | Where the engine looks | To change it |
 | --- | --- | --- |
@@ -221,6 +221,33 @@ When `draft-vocab.u32` is present, the Qwen4 DFlash drafter keeps the default `0
 target's emitted token IDs: count the occurrences found in the map and divide by all completion token occurrences.
 Missing IDs cannot be drafted. Coverage alone does not predict acceptance or speed. Compare both on held-out requests
 with and without the map before placing it beside the DFlash weights.
+
+### NemoChonk Nano
+
+The engine reads Mistral's own checkpoint of
+[NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/734979ee6f2e51b194a223139ce58b00f7a6dde2),
+not a GGUF ([ADR-0104](adr/0104-nemochonk-loads-from-safetensors.md)). Keep these files in one directory and give
+`--model` the directory, the index or any shard:
+
+| File | What it holds |
+| --- | --- |
+| `consolidated-0000<n>-of-00004.safetensors` | the weights, 63.3 GB, with MXFP4 experts and the draft layer |
+| `consolidated.safetensors.index.json` | which shard holds each tensor |
+| `params.json` | the model's sizes, which the engine checks at load |
+| `tekken.json` | the tokenizer; the chat template is built in |
+
+The [inventory](model/nemochonk_inventory.md) lists the tensors.
+
+- It runs on one or two cards. The draft layer is used on two cards only; one card decodes one token a step.
+- `--context` is a multiple of 4 up to 131,072, which is also the default.
+- KV stays on the cards without a host copy. Expert placement is fixed, so unused KV memory stays with the
+  cache. `--kv-disk` is refused.
+- `--sleep-mode` is `exit`, and `keep` is refused.
+- It reads text only. The engine does not load the checkpoint's image weights.
+- Nano rejects tool definitions, tool calls and tool results.
+- The chat template accepts `low`, `high` and `max` reasoning effort. `off` and `none` select `low` and do
+  not disable thinking.
+- `--chat-template` is refused. `--tokenizer` takes a `tekken.json` with Nano's vocabulary size and control IDs.
 
 ### The image encoder
 

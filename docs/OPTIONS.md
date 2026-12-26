@@ -5,19 +5,19 @@ The arguments after the image name in `docker run` are the server's options. The
 
 | Flag | Default | What it does |
 | --- | --- | --- |
-| `--model` | | The GGUF file (any shard). |
+| `--model` | | The GGUF file (any shard), or [NemoChonk Nano's](MODEL_FILES.md#nemochonk-nano) checkpoint directory. |
 | `--slots` | `1` | How many requests can run at once. |
-| `--context` | the model file's | Context length in tokens, up to 4 times the file's `context_length` and a multiple of 4. Above the file's `context_length` every request on the server is scaled by YaRN, short ones too. |
+| `--context` | the GGUF's `context_length`; see [Nano's default and limit](MODEL_FILES.md#nemochonk-nano) | Context length in tokens. For GGUF files, a multiple of 4 up to 4 times the file's `context_length`. Above `context_length`, YaRN scales every request, short ones too. |
 | `--default-max-tokens` | the rest of the context | What a request without `max_tokens` may write, in tokens (`32k` is 32,768). |
-| `--kv-tokens` | slots x context | The KV cache the slots share, in tokens (`512k` is 524,288), at least `--context`. The tokens the requests do not hold lend their VRAM to the expert cache; with `--deterministic`, each token of it takes VRAM that would otherwise cache experts. See below. |
-| `--kv-disk` | | A folder on a fast drive for checkpoints the server would otherwise drop: it writes them there and reads them back when a prompt starts with one. In a container, a mounted volume. Without it, none. See [CACHING.md](CACHING.md#the-disk-tier). |
+| `--kv-tokens` | slots x context | The KV cache the slots share, in tokens (`512k` is 524,288), at least `--context`. See below for how each model uses memory. |
+| `--kv-disk` | | Flash-Next and Qwen4: a folder on a fast drive for checkpoints the server would otherwise drop. In a container, a mounted volume. See [the disk tier](CACHING.md#the-disk-tier) and [Nano's restrictions](MODEL_FILES.md#nemochonk-nano). |
 | `--kv-disk-gib` | `64` | GiB the `--kv-disk` folder holds at most; the checkpoints used longest ago go first. |
 | `--host` | `127.0.0.1` | Address to listen on. |
 | `--port` | `8080` | Port to listen on. |
 | `--name` | | The model's name in the APIs. |
 | `--engine-arg` | | Passed to the engine as is. Repeatable. |
 | `--start` | `awake` | `asleep` waits for the first wake to load the model. |
-| `--sleep-mode` | `keep` | `exit` has the engine exit on sleep: the RAM comes back too, and each wake is a full load. |
+| `--sleep-mode` | `keep` for GGUF files; see [Nano's restrictions](MODEL_FILES.md#nemochonk-nano) | `exit` has the engine exit on sleep: the RAM comes back too, and each wake is a full load. |
 | `--admin-host` | `127.0.0.1` | Address for the admin routes. |
 | `--admin-port` | | Serve `/admin/wake`, `/admin/sleep` and `/admin/lease` on this port. Without it there are none. |
 | `--drain-timeout` | `30` | Seconds a sleep lets running requests go on before it cancels them. |
@@ -33,13 +33,15 @@ pauses and starts again from where it was once there is room, rereading its prom
 ([CACHING.md](CACHING.md#the-shared-room-for-the-token-cache)). One that reaches `max_tokens`, or
 `--default-max-tokens` without it, ends with the finish reason `length`.
 
-The KV cache streams: each request keeps up to 32,768 tokens of K and V in VRAM, the cells its steps read, and the
-whole of it in host memory, and the VRAM the rest would take caches experts. The host copy is
-pinned at load: 13,056 bytes a token of the KV cache, 13.7 GB for four 262,144-token slots.
+Flash-Next and Qwen4 lend unused KV memory to the expert cache unless `--deterministic` is set. When the KV
+cache streams, each request keeps up to 32,768 tokens of K and V in VRAM and a full copy of K and V in
+pinned host memory or [reserved huge pages](#reserved-huge-pages). For Flash-Next the host copy takes
+[13,056 bytes per token](measurements/MEMORY_BUDGET.md#kv-computed), or 13.7 GB for four 262,144-token slots.
+See [Nano's memory placement and restrictions](MODEL_FILES.md#nemochonk-nano).
 
-`ZE_AFFINITY_MASK` limits which cards the engine sees. Useful engine flags through `--engine-arg`: `--no-draft`,
-`--no-vision`, `--deterministic`, `--checkpoints N`, `--ram-max GiB`, which refuses a configuration that would take
-more host memory, `--ngram-ram on|off`, which holds the n-gram table (28.8 GB) in RAM or leaves it in the file; by
+`ZE_AFFINITY_MASK` limits which cards the engine sees. `--no-draft` decodes without a drafter. Other useful engine
+flags go through `--engine-arg`: `--no-vision`, `--deterministic`, `--checkpoints N`, `--ram-max GiB`, which refuses a
+configuration that would take more host memory, `--ngram-ram on|off`, which holds the n-gram table (28.8 GB) in RAM or leaves it in the file; by
 default it is in RAM when the host has room for it, `--hugepages`, which uses the host's reserved huge pages
 (see below), and `--card-memory GiB`, which limits the memory the engine takes on
 each card, for a card that also drives a desktop (`python -m engine --help` lists them all).

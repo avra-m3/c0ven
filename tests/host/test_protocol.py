@@ -37,6 +37,8 @@ from protocol import (
         Stats(),
         Sleep(),
         Sleep(30000),
+        Sleep(0, exit_after=True),
+        Sleep(250, exit_after=True),
         Wake(),
         Quit(),
     ],

@@ -22,8 +22,9 @@ from engine.models.qwen_family import (
 )
 from engine.scheduler import CheckpointRule
 
-__all__ = ["checkpoint_rule", "draft_dir", "open_config", "planning_cards", "vision_file"]
+__all__ = ["SUPPORTS_KV_DISK", "checkpoint_rule", "draft_dir", "open_config", "planning_cards", "vision_file"]
 
+SUPPORTS_KV_DISK: bool = True
 
 # Fixed working bytes past the reserve and native weights.
 # See docs/measurements/MEASUREMENTS.md#2026-12-06-qwen-weight-fit.

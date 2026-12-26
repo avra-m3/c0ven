@@ -33,7 +33,17 @@ from engine.models.qwen_family import (
 if TYPE_CHECKING:
     from engine.scheduler import CheckpointRule
 
-__all__ = ["checkpoint_rule", "draft_dir", "memory_plan", "open_config", "planning_cards", "vision_file"]
+__all__ = [
+    "SUPPORTS_KV_DISK",
+    "checkpoint_rule",
+    "draft_dir",
+    "memory_plan",
+    "open_config",
+    "planning_cards",
+    "vision_file",
+]
+
+SUPPORTS_KV_DISK: bool = True
 
 
 def memory_plan(

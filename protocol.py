@@ -11,7 +11,7 @@ Front end to engine:
     GEN <rid> <max_new> [key=value ...] <id,id,...>
     STOP <rid>
     STATS
-    SLEEP [<drain_ms>]
+    SLEEP [<drain_ms> [EXIT]]
     WAKE
     QUIT
 
@@ -41,8 +41,9 @@ engine's counters since it started, and is answered with a `STATS` line: the cor
 
 `SLEEP` gives the cards back (ADR-0032). The engine refuses its queued requests and every later `GEN` with
 `ERR <rid>`, lets the running ones go on for up to `drain_ms` (default 0), ends the rest with finish `cancel`, frees
-its memory on the cards and answers `ASLEEP` with the time from the command. `WAKE` loads the cards again and answers
-`INFO` and `READY`, as at the start. `QUIT` ends the engine, awake or asleep.
+its memory on the cards and answers `ASLEEP` with the time from the command. With `EXIT` it closes the core after
+the drain, answers `ASLEEP` and exits. Otherwise `WAKE` loads the cards again and answers `INFO` and `READY`, as at
+the start. `QUIT` ends the engine immediately, awake or asleep.
 """
 
 from __future__ import annotations
@@ -236,8 +237,11 @@ class Stats:
 @dataclass(frozen=True, slots=True)
 class Sleep:
     drain_ms: int = 0
+    exit_after: bool = False
 
     def encode(self) -> str:
+        if self.exit_after:
+            return f"SLEEP {self.drain_ms} EXIT"
         return f"SLEEP {self.drain_ms}" if self.drain_ms else "SLEEP"
 
 
@@ -280,6 +284,8 @@ def parse_command(line: str) -> Command:
             return Sleep()
         case ["SLEEP", drain_ms]:
             return Sleep(_int(drain_ms, "drain_ms"))
+        case ["SLEEP", drain_ms, "EXIT"]:
+            return Sleep(_int(drain_ms, "drain_ms"), exit_after=True)
         case ["WAKE"]:
             return Wake()
         case ["QUIT"]:

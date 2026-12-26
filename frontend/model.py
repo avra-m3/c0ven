@@ -67,12 +67,61 @@ def _is_tekken(path: Path) -> bool:
     return path.name == "tekken.json"
 
 
+def nano_path(path: Path | None) -> bool:
+    """Recognize Nano input paths; the engine checks the checkpoint and shard membership."""
+    return path is not None and (
+        path.is_dir() or path.name == "consolidated.safetensors.index.json" or path.suffix == ".safetensors"
+    )
+
+
+def _nano_tokenizer(path: Path) -> Tokenizer:
+    tokenizer = from_json(path)
+    # Nano's embedding rows and native stop ID are fixed, including when --tokenizer supplies the file.
+    if tokenizer.get_vocab_size() != 262_144:
+        raise ValueError("Nano requires a Tekken vocabulary of 262144 tokens")
+    specials = tokenizer.get_added_tokens_decoder()
+    if len(specials) != 1000:
+        raise ValueError("Nano requires 1000 Tekken special tokens before the byte tokens")
+    controls = {
+        1: "<s>",
+        2: "</s>",
+        3: "[INST]",
+        4: "[/INST]",
+        17: "[SYSTEM_PROMPT]",
+        18: "[/SYSTEM_PROMPT]",
+        34: "[THINK]",
+        35: "[/THINK]",
+        36: "[MODEL_SETTINGS]",
+        37: "[/MODEL_SETTINGS]",
+    }
+    for rank, spelling in controls.items():
+        if rank not in specials or specials[rank].content != spelling:
+            raise ValueError(f"Nano requires Tekken control {spelling} at id {rank}")
+    return tokenizer
+
+
 def load(
     gguf_path: Path | None,
     tokenizer_json: Path | None = None,
     chat_template: Path | None = None,
     name: str | None = None,
 ) -> Model:
+    if gguf_path is not None and nano_path(gguf_path):
+        root = gguf_path if gguf_path.is_dir() else gguf_path.parent
+        path = tokenizer_json or root / "tekken.json"
+        if not _is_tekken(path) or chat_template is not None:
+            raise ValueError("Nano requires tekken.json and its built-in chat template")
+        tokenizer = _nano_tokenizer(path)
+        nano = TekkenTemplate(tokenizer)
+        return Model(
+            name or "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+            tokenizer,
+            nano,
+            frozenset({nano.eos}),
+            protocol.Settings(top_p=1.0, min_p=0.005, top_k=protocol.TOP_K_MAX),
+            str(gguf_path),
+            "nemochonk",
+        )
     if gguf_path is None:
         if tokenizer_json is None:
             raise ValueError("without a GGUF file, give both tokenizer.json and the chat template")

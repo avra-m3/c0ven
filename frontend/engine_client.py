@@ -178,38 +178,49 @@ class EngineClient:
 
     async def sleep(self, drain_ms: int) -> float:
         """Stops admitting, lets the running requests go on for up to drain_ms, cancels the rest, and gives the cards
-        back: SLEEP, then in mode exit QUIT. Returns the milliseconds the engine took. A child that does not answer
-        in time is killed, so the cards are free when this returns."""
+        back. In exit mode the child closes the engine and exits. Returns the engine's elapsed milliseconds, or zero
+        with no child. Raises EngineUnavailable on failure, killing a child that does not answer in time."""
         self._asleep = True
         async with self._lock:
             if not self.alive:
                 return 0.0
             self._sleeping = True
             try:
-                ms = await self._sleep_child(drain_ms)
-                if self.mode is SleepMode.EXIT:
-                    await self._quit()
+                return await self._sleep_child(drain_ms)
             finally:
                 self._sleeping = False
-            return ms
 
     async def _sleep_child(self, drain_ms: int) -> float:
         self._drain_control()
+        exit_after = self.mode is SleepMode.EXIT
         try:
-            await self._send(protocol.Sleep(drain_ms).encode())
             async with asyncio.timeout(drain_ms / 1e3 + 60):
+                await self._send(protocol.Sleep(drain_ms, exit_after=exit_after).encode())
                 while True:
                     match await self._control.get():
                         case protocol.Asleep(ms=ms):
+                            if exit_after:
+                                code = await self._wait_exit()
+                                if code:
+                                    raise EngineUnavailable(f"the engine exited ({code}) after sleep")
                             return ms
-                        case protocol.Error():
-                            return 0.0  # the child is gone, and the cards with it
+                        case protocol.Error(message=message):
+                            await self._wait_exit()
+                            raise EngineUnavailable(f"the engine failed to sleep: {message}")
                         case _:
                             pass
-        except TimeoutError, EngineUnavailable, ConnectionError:
-            log.error("the engine did not sleep; killing it")
+        except (TimeoutError, ConnectionError) as exc:
             await self._kill()
-            return 0.0
+            raise EngineUnavailable(f"the engine did not sleep: {str(exc) or type(exc).__name__}") from exc
+
+    async def _wait_exit(self) -> int:
+        process = self._process
+        assert process is not None
+        assert self._reader is not None
+        code = await process.wait()
+        await self._reader
+        self._process = None
+        return code
 
     def _drain_control(self) -> None:
         while not self._control.empty():
@@ -278,7 +289,7 @@ class EngineClient:
                     q.put_nowait(event)
         finally:
             code = await process.wait()
-            log.warning("the engine exited with %s", code)
+            log.log(logging.WARNING if code else logging.INFO, "the engine exited with %s", code)
             self._control.put_nowait(protocol.Error(None, f"the engine exited ({code})"))
             for rid, q in self._queues.items():
                 q.put_nowait(protocol.Error(rid, f"the engine exited ({code})"))

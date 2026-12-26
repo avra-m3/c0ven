@@ -14,9 +14,18 @@ from engine.models.nemochonk.split import split_of
 from engine.models.nemochonk.tensors import read_table
 from engine.scheduler import CheckpointRule, every_16k
 
-__all__ = ["MAX_SERVE_CARDS", "checkpoint_rule", "draft_dir", "open_config", "planning_cards", "vision_file"]
+__all__ = [
+    "MAX_SERVE_CARDS",
+    "SUPPORTS_KV_DISK",
+    "checkpoint_rule",
+    "draft_dir",
+    "open_config",
+    "planning_cards",
+    "vision_file",
+]
 
 MAX_SERVE_CARDS = 2
+SUPPORTS_KV_DISK: bool = False
 
 # shared/quant.h: both physical planes belong to a single packed format.
 _TYPE = {"BF16": 30, "F32": 0, "U8": 256}
