@@ -634,11 +634,14 @@ def test_the_fit_report_compares_the_plan_with_the_native_expert_floor(tmp_path:
 
 def test_the_new_core_counters_reach_the_engines_stats():
     run = make()
-    c = abi.CStats(draft_passes=7, draft_ns=11, layer_drafts_7=3, layer_accepted_1=2, layer_stop_share=5)
+    c = abi.CStats(
+        draft_passes=7, draft_ns=11, layer_drafts_7=3, layer_accepted_1=2, layer_stop_share=5, swap_rounds_skipped=9
+    )
     run.core.read_stats = lambda: c
     stats = run.engine.stats()
     assert (stats.draft_passes, stats.draft_ns, stats.layer_drafts_7) == (7, 11, 3)
     assert (stats.layer_accepted_1, stats.layer_stop_share) == (2, 5)
+    assert stats.swap_rounds_skipped == 9
 
 
 def test_a_full_plan_queue_is_waited_out():

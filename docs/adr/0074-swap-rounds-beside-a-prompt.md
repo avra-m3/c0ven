@@ -1,6 +1,7 @@
 # ADR-0074: swap rounds run beside a prompt while a slot writes
 
-**Status:** draft. 2026-11-08.
+**Status:** draft. 2026-11-08. Items 2 and 3 superseded in part by
+[ADR-0108](0108-skip-busy-exchanges.md) (draft).
 **Revisit when:** an ABBA of writers beside long prompts finds the writers or the prompt slower than with rounds held,
 or a lone prompt read with the cache following its routing is measured faster.
 

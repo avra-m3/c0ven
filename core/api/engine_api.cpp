@@ -1298,10 +1298,12 @@ struct engine_ctx {
           run_round = engine::swap_round_runs(prompt_ended, swap_cadence.due(writers, fixed_work), reading(),
                                               writing_slots());
         }
-        uint64_t swapped = 0, swap_ns = 0;
+        std::optional<uint32_t> swapped;
+        uint64_t swap_ns = 0;
         if (swaps && run_round) {
           const uint64_t t0 = now_ns();
-          swapped = model->swap_round(64 / std::max<uint32_t>(1, writers));
+          const auto mode = fixed_work ? engine::SwapMode::fixed : engine::SwapMode::adaptive;
+          swapped = model->swap_round(64 / std::max<uint32_t>(1, writers), mode);
           swap_ns = now_ns() - t0;
         }
         model->kv_ahead();
@@ -1309,11 +1311,14 @@ struct engine_ctx {
         std::lock_guard<std::mutex> lk(mu);
         stats.plans++;
         stats.busy_ns += now_ns() - t_plan;
-        if (swap_ns) {
+        if (swapped) {
           swap_cadence.round(swap_ns * 1e-6);
           stats.swap_rounds++;
-          stats.swaps += swapped;
+          stats.swaps += *swapped;
           stats.swap_ns += swap_ns;
+        } else if (swaps && run_round) {
+          // Leave the cadence due: retry while the same placement is still in use.
+          stats.swap_rounds_skipped++;
         }
         stats.ngram_rows = ng.rows;
         stats.ngram_hits = ng.hits;
@@ -1381,7 +1386,7 @@ struct engine_ctx {
       uint64_t swapped = 0;
       const uint64_t t0 = now_ns();
       try {
-        swapped = model->swap_round(64, false);
+        swapped = model->swap_round(64, engine::SwapMode::idle).value();
       } catch (const std::exception &ex) {
         lk.lock();
         error = ex.what();
@@ -1576,7 +1581,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     // list again, and a request behind that round would wait for it.
     if (e->swaps) {
       do {
-        e->model->swap_round(64, false);
+        e->model->swap_round(64, engine::SwapMode::idle);
         while (!e->model->swaps_ready()) std::this_thread::sleep_for(kIdleStep);
       } while (!e->model->swaps_settled());
     }
@@ -2281,7 +2286,7 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_stats, layer_runs), ROW(engine_stats, layer_drafts), ROW(engine_stats, layer_accepted),
       ROW(engine_stats, layer_ns), ROW(engine_stats, lookup_runs), ROW(engine_stats, lookup_drafts),
       ROW(engine_stats, lookup_accepted), ROW(engine_stats, lookup_ns), ROW(engine_stats, swap_rounds),
-      ROW(engine_stats, swaps), ROW(engine_stats, swap_ns), ROW(engine_stats, stalls),
+      ROW(engine_stats, swap_rounds_skipped), ROW(engine_stats, swaps), ROW(engine_stats, swap_ns), ROW(engine_stats, stalls),
       ROW(engine_stats, checkpoints_taken), ROW(engine_stats, restores), ROW(engine_stats, ngram_rows),
       ROW(engine_stats, ngram_hits), ROW(engine_stats, ngram_reads), ROW(engine_stats, experts_cached),
       ROW(engine_stats, experts_floor), ROW(engine_stats, idle_rounds), ROW(engine_stats, reading_steps),

@@ -67,6 +67,7 @@ engine_test(qwen4exp_groups_test SOURCES qwen4exp_groups_test.cpp)
 engine_test(host_pool_test SOURCES host_pool_test.cpp)
 # The C ABI's code itself, on a model of the test's own (api/open_engine.h).
 engine_test(engine_thread_test SOURCES engine_thread_test.cpp ${CMAKE_SOURCE_DIR}/core/api/engine_api.cpp)
+engine_test(swap_work_test SOURCES swap_work_test.cpp ${CMAKE_SOURCE_DIR}/core/api/engine_api.cpp)
 engine_test(draft_round_test SOURCES draft_round_test.cpp ${CMAKE_SOURCE_DIR}/core/api/engine_api.cpp)
 engine_test(draft_prompt_test SOURCES draft_prompt_test.cpp ${CMAKE_SOURCE_DIR}/core/api/engine_api.cpp)
 engine_test(drafter_interface_test SOURCES drafter_interface_test.cpp ${CMAKE_SOURCE_DIR}/core/api/engine_api.cpp)

@@ -502,7 +502,7 @@ void Model::kv_need(uint32_t in_use, uint32_t resident) {
   reap_remap();
   if (!backed()) finish_remap();
   if (!backed()) {
-    join_swap();
+    swap_work_.join();
     apply_round();
     finish_remap();
   }
@@ -523,15 +523,17 @@ void Model::kv_need(uint32_t in_use, uint32_t resident) {
   ring_sync();
 }
 
+bool Model::kv_short() const {
+  return kv_own_ < std::min(kv_pages_, kv_want_ + kv_margin_) ||
+         ring_own_ < std::min(kv_res_, ring_want_ + kv_margin_);
+}
+
 void Model::kv_ahead() {
   if (!share_) return;
   reap_remap();
   ring_sync();
-  if (!evict_next_.empty()) return;
-  if (kv_own_ >= std::min(kv_pages_, kv_want_ + kv_margin_) &&
-      (!kv_res_ || ring_own_ >= std::min(kv_res_, ring_want_ + kv_margin_)))
-    return;
-  join_swap();
+  if (!evict_next_.empty() || !kv_short()) return;
+  swap_work_.join();
   if (!swap_next_.empty()) apply_round();
   plan_evict(std::min(kv_pages_, kv_want_ + 2 * kv_margin_), std::min(kv_res_, ring_want_ + 2 * kv_margin_), true);
   if (!evict_next_.empty()) start_round();  // the eviction only: no swaps chosen with it

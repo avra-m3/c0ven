@@ -101,6 +101,8 @@ int main() {
     steps(s, 200);
     s.round(29.0);
     EXPECT(plans_until_due(s, 1, 20) == 15, "29 ms round, 2 ms a plan");
+    s.plan();
+    EXPECT(s.due(1), "a delayed round remains due without another cost sample");
   }
 
   // Cheap misses wait up to the longest gap; a round resets the count.

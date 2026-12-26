@@ -40,8 +40,9 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
   bool promoted = false;
   bool terminal_forks() const override { return graph != Graph::mtp; }
   void promote_terminal() override { promoted = true; }
-  uint32_t swap_round(uint32_t, bool) override {
-    advance_clock_ms(1);  // The engine counts a swap round only when it took time.
+  std::optional<uint32_t> swap_round(uint32_t, SwapMode mode) override {
+    EXPECT(mode != SwapMode::adaptive, "fixed work allowed a skip");
+    advance_clock_ms(1);
     return 0;
   }
   bool fixed_drafts = false, lookup_prompt = false, any_window_target = false;
@@ -492,6 +493,7 @@ void fixed_work(bool slow_windows) {
     run_plan(e, {0});
     const auto st = stats(e);
     EXPECT(model->inputs.size() == (i ? 4 : 8), "fixed window %u had %zu rows", i, model->inputs.size());
+    EXPECT(st.swap_rounds_skipped == 0, "fixed work deferred window %u", i);
     EXPECT(st.swap_rounds == 1 + (i + 1) / 4, "wrong swap schedule at window %u", i);
   }
   // Leave the queue empty past the engine's 100 ms idle threshold.
