@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "models/shared/expert_movement.h"
+#include "models/shared/kv_vm.h"
 
 using namespace engine::shared;
 
@@ -16,7 +17,7 @@ void check(bool ok, const char *why) {
 }  // namespace
 
 int main() {
-  // 1. Routing accumulation, decay, and swap selection with hysteresis.
+  // 1. Routing accumulation, SwapPolicy::decay, and swap selection with hysteresis.
   {
     std::vector<float> use(2 * 4, 0.0f);
     const int32_t ids0[] = {2, 2, 2, 3, -1, 99};  // out-of-range ignored
@@ -24,57 +25,98 @@ int main() {
     check(use[2] == 3.0f && use[3] == 1.0f, "layer 0 routing counts");
     const int32_t ids1[] = {1, 1, 1, 1};
     note_routing_ids(use, 1, 4, ids1, 4, 1.0f);
-    // Layer 0: experts 0,1 cached (use=0,0); 2,3 uncached (use=3,1). Only 2 beats min_use=2.0.
-    // Layer 1: experts 0,2 cached (use=0,0); 1,3 uncached (use=4,0). Expert 1 has higher margin (4 vs 3).
     std::vector<int32_t> s0 = {0, 1, -1, -1};
     std::vector<int32_t> s1 = {0, -1, 1, -1};
-    std::vector<std::span<const int32_t>> slots = {s0, s1};
-    const auto picks = choose_swaps(2, 4, use, slots, 2);
+    std::vector<LayerSlots> state = {{0, 0, s0}, {0, 0, s1}};
+    const auto picks = choose_swaps(2, 4, use, state, 2);
     check(picks.size() == 2, "two swaps chosen");
     check(picks[0].layer == 1 && picks[0].in == 1 && picks[0].out == 0, "highest margin first");
     check(picks[1].layer == 0 && picks[1].in == 2 && picks[1].out == 0, "second margin next");
 
-    // Stricter custom SwapPolicy filters out layer 0's swap.
-    const auto strict = choose_swaps(2, 4, use, slots, 2, SwapPolicy{.min_use = 3.5f});
+    const SwapPolicy custom{.min_use = 3.5f, .decay = 0.25f};
+    const auto strict = choose_swaps(2, 4, use, state, 2, custom);
     check(strict.size() == 1 && strict[0].layer == 1 && strict[0].in == 1, "custom policy min_use");
 
-    decay_routing(use, 0.5f);
-    check(use[2] == 1.5f && use[5] == 2.0f, "routing decay");
+    decay_routing(use, custom);
+    check(use[2] == 0.75f && use[5] == 1.0f, "non-default SwapPolicy::decay");
   }
 
-  // 2. KV-lending cache eviction chooses coldest layer/experts per group.
+  // 2. Multi-group KV-lending eviction, zero-victim eviction, ties, SlotMove::expert and compaction with holes.
   {
-    // Two layers in group 0: 4 experts each, 2 blocks = 4 slots, 1 block = 2 slots.
     std::vector<int32_t> s0 = {0, 1, 2, 3};
     std::vector<int32_t> s1 = {0, 1, 2, 3};
-    std::vector<std::span<const int32_t>> slots = {s0, s1};
-    std::vector<uint32_t> groups = {0, 0};
-    std::vector<size_t> want = {1}, blocks = {2, 2};
+    std::vector<int32_t> s2 = {0, 1, 2, -1};  // group 1, 1 empty slot
+    std::vector<LayerSlots> state = {{0, 2, s0}, {0, 2, s1}, {1, 2, s2}};
+    std::vector<size_t> want = {1, 1};
     std::vector<float> use = {
-        10.0f, 10.0f, 10.0f, 10.0f,  // layer 0: all hot
-        5.0f,  0.5f,  6.0f,  0.2f,   // layer 1: experts 3 and 1 coldest
+        10.0f, 10.0f, 10.0f, 10.0f,  // layer 0 (group 0): hot
+        5.0f,  0.5f,  6.0f,  0.2f,   // layer 1 (group 0): experts 3 and 1 coldest
+        1.0f,  1.0f,  1.0f,  0.0f,   // layer 2 (group 1)
     };
-    auto slots_for = [](uint32_t, size_t b) -> uint32_t { return (uint32_t)(b * 2); };
-    const auto ev = plan_cache_eviction(2, 4, 1, groups, want, use, slots, blocks, slots_for);
-    check(ev.size() == 1 && ev[0].layer == 1 && ev[0].take_blocks == 1, "evict from cheaper layer");
-    check(ev[0].victims == std::vector<uint32_t>({3, 1}), "coldest victims first");
+    auto slots_for = [](uint32_t l, size_t b) -> uint32_t {
+      return l == 2 && b == 1 ? 3u : (uint32_t)(b * 2);
+    };
+    const auto ev = plan_cache_eviction(4, want, use, state, slots_for);
+    check(ev.size() == 2, "one eviction per group");
+    check(ev[0].layer == 1 && ev[0].take_blocks == 1 && ev[0].victims == std::vector<uint32_t>({3, 1}),
+          "coldest victims first in group 0");
+    check(ev[1].layer == 2 && ev[1].take_blocks == 1 && ev[1].victims.empty(), "zero-victim eviction in group 1");
 
-    // Compacting surviving experts (0 at slot 0, 2 at slot 2) into [0, 2) moves slot 2 -> slot 1.
     const auto moves = compact_evicted_slots(4, 2, s1, ev[0].victims);
-    check(moves.size() == 1 && moves[0].from == 2 && moves[0].to == 1, "compact surviving slot");
+    check(moves.size() == 1 && moves[0].expert == 2 && moves[0].from == 2 && moves[0].to == 1,
+          "compact returns moved expert ID");
+
+    // Compaction into a pre-existing hole below new_slots.
+    std::vector<int32_t> holed = {-1, 2, 0, -1};  // slot 1 is a hole, slot 2 holds expert 0
+    const auto hmoves = compact_evicted_slots(4, 2, holed, {});
+    check(hmoves.size() == 1 && hmoves[0].expert == 0 && hmoves[0].from == 2 && hmoves[0].to == 1,
+          "compact fills existing hole");
   }
 
-  // 3. Cache refill chooses hottest uncached experts into empty slots or spare blocks.
+  // 3. Multi-block refill (512 experts, 2,176,000 B slots, 2 MiB blocks) and shared-group spare contention.
   {
-    std::vector<int32_t> s0 = {0, -1, -1, -1};  // 1 cached, 1 empty slot at block=1 (2 slots)
+    constexpr uint32_t experts = 512;
+    constexpr uint64_t blk = 2ull << 20;
+    constexpr uint64_t slot_bytes = 2'176'000;
+    constexpr uint64_t fixed = 2 * blk;
+    std::vector<int32_t> s0(experts, -1);
+    std::vector<uint32_t> u0;
+    for (uint32_t e = 0; e < 26; e++) s0[e] = (int32_t)e;
+    for (uint32_t e = 26; e < experts; e++) u0.push_back(e);
+    std::vector<float> use(experts, 0.0f);
+    use[26] = 10.0f;
+    use[27] = 9.0f;
+    std::vector<LayerSlots> state = {{0, 25, s0, u0}};
+    auto slots_for = [&](uint32_t, size_t b) { return vm_cache_slots(fixed, blk, slot_bytes, experts, b); };
+    check(slots_for(0, 25) == 26 && slots_for(0, 26) == 26 && slots_for(0, 27) == 27 && slots_for(0, 28) == 28,
+          "non-integral slots per block setup");
+    for (const auto [sp, expected] : std::vector<std::pair<size_t, size_t>>{{0, 0}, {1, 0}, {2, 1}, {3, 1}}) {
+      std::vector<size_t> spare = {sp};
+      const auto r = plan_cache_refills(experts, spare, use, state, slots_for, 1);
+      check(r.size() == expected, "multi-block refill count");
+    }
+
+    // Two competing layers sharing 3 spares: layer 0 takes 2 spares (hotter), leaving 1 spare (insufficient for layer 1).
+    std::vector<int32_t> s1 = s0;
+    std::vector<uint32_t> u1 = u0;
+    std::vector<LayerSlots> both = {{0, 25, s0, u0}, {0, 25, s1, u1}};
+    std::vector<float> use2(2 * experts, 0.0f);
+    use2[26] = 10.0f;
+    use2[experts + 26] = 8.0f;
+    std::vector<size_t> spare3 = {3};
+    const auto r2 = plan_cache_refills(experts, spare3, use2, both, slots_for, 2);
+    check(r2.size() == 1 && r2[0].layer == 0 && r2[0].expert == 26, "spares not double-counted across layers");
+  }
+
+  // 4. Existing empty slot + single spare block refill.
+  {
+    std::vector<int32_t> s0 = {0, -1, -1, -1};
     std::vector<uint32_t> u0 = {1, 2, 3};
-    std::vector<std::span<const int32_t>> slots = {s0};
-    std::vector<std::span<const uint32_t>> uncached = {u0};
-    std::vector<uint32_t> groups = {0};
-    std::vector<size_t> spare = {1}, blocks = {1};
+    std::vector<LayerSlots> state = {{0, 1, s0, u0}};
+    std::vector<size_t> spare = {1};
     std::vector<float> use = {1.0f, 2.0f, 9.0f, 5.0f};
     auto slots_for = [](uint32_t, size_t b) -> uint32_t { return (uint32_t)(b * 2); };
-    const auto refills = plan_cache_refills(1, 4, groups, spare, use, slots, uncached, blocks, slots_for, 3);
+    const auto refills = plan_cache_refills(4, spare, use, state, slots_for, 3);
     check(refills.size() == 3, "refilled existing empty slot plus two from spare block");
     check(refills[0].expert == 2 && refills[0].slot == 1, "hottest into existing empty slot");
     check(refills[1].expert == 3 && refills[1].slot == 2, "second hottest into new block slot 2");

@@ -38,8 +38,19 @@ struct RefillChoice {
 };
 
 struct SlotMove {
+  uint32_t expert;
   uint32_t from;
   uint32_t to;
+};
+
+// Per-layer residency view shared across eviction, refill and swap planners.
+// Invariants: `slot_of.size() == experts`; entries are -1 (uncached) or unique slot indices in [0, capacity);
+// `group < ngroups`; `uncached` lists expert IDs with `slot_of[e] < 0` (used by plan_cache_refills).
+struct LayerSlots {
+  uint32_t group = 0;
+  size_t blocks = 0;
+  std::span<const int32_t> slot_of;
+  std::span<const uint32_t> uncached = {};
 };
 
 // Accumulate decode routing weights for one layer into [layer * experts + id].
@@ -47,35 +58,29 @@ void note_routing_ids(std::span<float> use, uint32_t layer, uint32_t experts, co
                       float weight);
 
 // Decay every [layer][expert] routing count by policy.decay.
-void decay_routing(std::span<float> use, float decay = 0.8f);
+void decay_routing(std::span<float> use, SwapPolicy policy = {});
 
 // Pick up to `max_swaps` (in, out) pairs across all layers where the hottest uncached expert beats the coldest
 // cached expert under `policy`, ordered by descending score margin (stable tie-break by layer/id).
 std::vector<SwapChoice> choose_swaps(uint32_t layers, uint32_t experts, std::span<const float> use,
-                                     std::span<const std::span<const int32_t>> slot_of, uint32_t max_swaps,
-                                     SwapPolicy policy = {});
+                                     std::span<const LayerSlots> state, uint32_t max_swaps, SwapPolicy policy = {});
 
 // Choose which layers give up `want_blocks[g]` dynamic VM blocks in each group `g` by evicting the coldest
-// cached experts first. `slots_for(layer, blocks)` returns how many cache slots `layer` holds at `blocks`.
-std::vector<EvictChoice> plan_cache_eviction(uint32_t layers, uint32_t experts, uint32_t ngroups,
-                                             std::span<const uint32_t> layer_group, std::span<const size_t> want_blocks,
-                                             std::span<const float> use,
-                                             std::span<const std::span<const int32_t>> slot_of,
-                                             std::span<const size_t> current_blocks,
+// cached experts first (ties break to the layer keeping more cached experts).
+// `slots_for(layer, blocks)` returns how many cache slots `layer` holds at `blocks`.
+std::vector<EvictChoice> plan_cache_eviction(uint32_t experts, std::span<const size_t> want_blocks,
+                                             std::span<const float> use, std::span<const LayerSlots> state,
                                              const std::function<uint32_t(uint32_t, size_t)> &slots_for);
 
 // Choose up to `max_refills` hottest uncached experts to move back into empty cache slots or newly mapped
-// spare blocks.
-std::vector<RefillChoice> plan_cache_refills(uint32_t layers, uint32_t experts, std::span<const uint32_t> layer_group,
-                                             std::span<const size_t> spare_blocks, std::span<const float> use,
-                                             std::span<const std::span<const int32_t>> slot_of,
-                                             std::span<const std::span<const uint32_t>> uncached,
-                                             std::span<const size_t> current_blocks,
+// spare blocks (finding the minimum multi-block jump in `spare_blocks[g]` when one block yields no new slot).
+std::vector<RefillChoice> plan_cache_refills(uint32_t experts, std::span<const size_t> spare_blocks,
+                                             std::span<const float> use, std::span<const LayerSlots> state,
                                              const std::function<uint32_t(uint32_t, size_t)> &slots_for,
                                              uint32_t max_refills);
 
 // Compute device-to-device cache slot copies that compact surviving cached experts into [0, new_slots) before
-// unmapping the tail blocks of a layer's cache.
+// unmapping the tail blocks of a layer's cache. Returns each moved expert's ID alongside its source and dest slots.
 std::vector<SlotMove> compact_evicted_slots(uint32_t old_slots, uint32_t new_slots, std::span<const int32_t> slot_of,
                                             std::span<const uint32_t> victims);
 

@@ -85,7 +85,8 @@ std::optional<uint32_t> Model::swap_round(uint32_t max_swaps, SwapMode mode) {
   }
   std::vector<float> use;
   if (!chosen) use = use_;
-  if (mode != SwapMode::idle) shared::decay_routing(use_);  // the counts decay each round
+  constexpr shared::SwapPolicy kSwapPolicy{};
+  if (mode != SwapMode::idle) shared::decay_routing(use_, kSwapPolicy);  // the counts decay each round
   start_round(std::move(use), chosen ? 0 : max_swaps);
   return applied;
 }
@@ -94,9 +95,10 @@ std::optional<uint32_t> Model::swap_round(uint32_t max_swaps, SwapMode mode) {
 // clearly higher; then the round's best max_swaps by margin, each with a spare piece for its outgoing expert. On the
 // swap thread: the engine thread changes the maps and the spares only after joining it.
 void Model::choose_swaps(const std::vector<float> &use, uint32_t max_swaps) {
-  std::vector<std::span<const int32_t>> slots(shape_.layers);
-  for (uint32_t l = 0; l < shape_.layers; l++) slots[l] = host_layers_[l]->slot_of;
-  for (const auto &c : shared::choose_swaps(shape_.layers, shape_.experts, use, slots, max_swaps)) {
+  constexpr shared::SwapPolicy kSwapPolicy{};
+  std::vector<shared::LayerSlots> state(shape_.layers);
+  for (uint32_t l = 0; l < shape_.layers; l++) state[l] = {layer_group_[l], 0, host_layers_[l]->slot_of};
+  for (const auto &c : shared::choose_swaps(shape_.layers, shape_.experts, use, state, max_swaps, kSwapPolicy)) {
     HostLayer &hl = *host_layers_[c.layer];
     swap_next_.push_back({c.layer, c.in, c.out, spare_piece(align256(2 * hl.gate_bytes + hl.down_bytes))});
   }
