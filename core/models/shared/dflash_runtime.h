@@ -18,7 +18,7 @@ inline uint32_t df_pow2_width(uint32_t n) {
   return w;
 }
 
-inline uint32_t df_block_key(uint32_t width, uint32_t head_width) { return width * 16 + head_width; }
+inline uint32_t df_block_key(uint32_t width, uint32_t head_width) { return width * 64 + head_width; }
 
 // Validate DFlash blocks (non-empty, unique in-bounds slots, <= STEP_MAX_RUN each, <= STEP_MAX_ROWS total).
 // Returns total block rows `nb`.
