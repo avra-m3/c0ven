@@ -8,6 +8,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -19,6 +20,7 @@
 #include "models/nemochonk/misses.h"
 #include "models/nemochonk/pair.h"
 #include "models/nemochonk/staging.h"
+#include "models/shared/expert_movement.h"
 #include "models/shared/split_decode.h"
 
 namespace engine::nemochonk {
@@ -201,6 +203,8 @@ struct Moe::Impl {
   float *host = b.alloc<float>(K * D, true);
   std::unique_ptr<RouteCounts> routes;
   uint32_t *draft_slots = nullptr;
+  std::vector<float> *use_ = nullptr, *prompt_use_ = nullptr;
+  uint8_t *swap_stage_ = nullptr;
   std::array<const uint8_t *, 2> draft_cache{};
   uint32_t full_stage_slots = 0;
   struct Prefetch {
@@ -509,6 +513,14 @@ struct Moe::Impl {
       const auto id = uint32_t(ids[j]);
       if (id >= N) throw std::runtime_error("router ID out of range");
       const auto &e = entries[id];
+      if (!draft && (use_ || prompt_use_)) {
+        const size_t base_idx = size_t(&entries.front() - weights.experts.data());
+        const uint32_t li = uint32_t(base_idx / N);
+        if (prompt && prompt_use_)
+          shared::note_routing_ids(*prompt_use_, li, N, &ids[j], 1, 1.0f);
+        else if (!prompt && use_)
+          shared::note_routing_ids(*use_, li, N, &ids[j], 1, 1.0f);
+      }
       on_host[j] = !prompt && e.tier != Tier::gpu;
       if (e.tier != Tier::gpu) {
         jobs.push_back({j / K, id, j % K});
@@ -780,6 +792,7 @@ double Moe::service(Pair &chain) {
       } else {
         ++t.gpu;
       }
+      if (m.use_) shared::note_routing_ids(*m.use_, i, N, &p.ids[j], 1, 1.0f);
       if (m.routes) ++m.routes->layers[e.layer].decode[id];
     }
     if (n) {
@@ -899,6 +912,60 @@ void Moe::prefetch_gate(ze::List &list, uint32_t card, uint32_t layer, uint32_t 
 
 void Moe::prefetch_stage(uint32_t layer, uint32_t rows) {
   impl_->prefetch_stage(layer, rows);
+}
+
+
+void Moe::enable_routing(std::vector<float> *use, std::vector<float> *prompt_use) {
+  impl_->use_ = use;
+  impl_->prompt_use_ = prompt_use;
+}
+
+void Moe::swap_experts(uint32_t layer_idx, uint32_t in_id, uint32_t out_id) {
+  auto &m = *impl_;
+  if (layer_idx >= layers || in_id >= N || out_id >= N)
+    throw std::invalid_argument("invalid Nano swap indices");
+  const size_t off = size_t(layer_idx) * N;
+  if (m.weights.experts.size() < off + N)
+    throw std::invalid_argument("missing Nano layer experts");
+  auto &in_e = m.weights.experts[off + in_id];
+  auto &out_e = m.weights.experts[off + out_id];
+  if (in_e.tier != Tier::host || out_e.tier != Tier::gpu || in_e.layer != out_e.layer)
+    throw std::invalid_argument("Nano swap requires host incoming and GPU outgoing experts in the same layer");
+  if (!m.swap_stage_) m.swap_stage_ = m.b.alloc<uint8_t>(Experts::slot_bytes, true);
+  const bool dual = m.second.has_value();
+  const size_t part = dual ? Experts::slot_bytes / 2 : Experts::slot_bytes;
+  uint8_t *gpu0 = out_e.data, *gpu1 = out_e.data1, *host_ptr = in_e.data;
+  const uint32_t slot = out_e.slot;
+  auto &c0 = m.first.stage.copy;
+  if (dual) {
+    auto &c1 = m.second->stage.copy;
+    c0.copy(m.swap_stage_, gpu0, part);
+    c1.copy(m.swap_stage_ + part, gpu1, part);
+    c0.synchronize();
+    c1.synchronize();
+    c0.copy(gpu0, host_ptr, part);
+    c1.copy(gpu1, host_ptr + part, part);
+    c0.synchronize();
+    c1.synchronize();
+  } else {
+    c0.copy(m.swap_stage_, gpu0, part);
+    c0.synchronize();
+    c0.copy(gpu0, host_ptr, part);
+    c0.synchronize();
+  }
+  std::memcpy(host_ptr, m.swap_stage_, Experts::slot_bytes);
+  in_e.tier = Tier::gpu;
+  in_e.slot = slot;
+  in_e.data = gpu0;
+  in_e.data1 = gpu1;
+  out_e.tier = Tier::host;
+  out_e.slot = UINT32_MAX;
+  out_e.data = host_ptr;
+  out_e.data1 = nullptr;
+  if (m.packets) {
+    m.packets[layer_idx].slots[in_id] = slot;
+    m.packets[layer_idx].slots[out_id] = UINT32_MAX;
+  }
 }
 
 }  // namespace engine::nemochonk

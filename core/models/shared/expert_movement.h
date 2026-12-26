@@ -53,7 +53,7 @@ void decay_routing(std::span<float> use, float decay = 0.8f);
 // cached expert under `policy`, ordered by descending score margin (stable tie-break by layer/id).
 std::vector<SwapChoice> choose_swaps(uint32_t layers, uint32_t experts, std::span<const float> use,
                                      std::span<const std::span<const int32_t>> slot_of, uint32_t max_swaps,
-                                     SwapPolicy policy = {});
+                                     SwapPolicy policy = {}, std::span<const uint8_t> eligible_in = {});
 
 // Choose which layers give up `want_blocks[g]` dynamic VM blocks in each group `g` by evicting the coldest
 // cached experts first. `slots_for(layer, blocks)` returns how many cache slots `layer` holds at `blocks`.
