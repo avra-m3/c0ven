@@ -1550,19 +1550,15 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     auto lock = audit_lock();
     require_awake();
     if (!adapt_swaps_ || !max_swaps || weights.experts.size() != Moe::layers * Router::experts) return 0;
-    std::vector<int32_t> slot_buf(Moe::layers * Router::experts, -1);
-    std::vector<uint8_t> eligible_in(Moe::layers * Router::experts, 0);
-    std::array<std::span<const int32_t>, Moe::layers> slot_spans;
-    for (uint32_t i = 0; i < Moe::layers; ++i) {
-      for (uint32_t e = 0; e < Router::experts; ++e) {
-        const auto &re = weights.experts[size_t(i) * Router::experts + e];
-        if (re.tier == Tier::gpu) slot_buf[size_t(i) * Router::experts + e] = int32_t(re.slot);
-        else if (re.tier == Tier::host) eligible_in[size_t(i) * Router::experts + e] = 1;
-      }
-      slot_spans[i] = std::span<const int32_t>(slot_buf.data() + size_t(i) * Router::experts, Router::experts);
-    }
+    const auto tables = shared::build_swap_tables(Moe::layers, Router::experts, [&](uint32_t i, uint32_t e) {
+      const auto &re = weights.experts[size_t(i) * Router::experts + e];
+      const auto tier = re.tier == Tier::gpu ? shared::ExpertTier::gpu
+                      : re.tier == Tier::host ? shared::ExpertTier::host
+                                              : shared::ExpertTier::disk;
+      return std::pair{tier, int32_t(re.slot)};
+    });
     const auto choices =
-        shared::choose_swaps(Moe::layers, Router::experts, use_, slot_spans, max_swaps, {}, eligible_in);
+        shared::choose_swaps(Moe::layers, Router::experts, use_, tables.spans, max_swaps, {}, tables.eligible_in);
     for (const auto &c : choices) {
       moe_->swap_experts(c.layer, c.in, c.out);
       ++swaps_;
