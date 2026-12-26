@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "models/nemochonk/gdp.h"
+#include "models/shared/kv_share_vm.h"
 
 namespace engine::nemochonk {
 
@@ -17,7 +18,7 @@ class Mixers {
   // Context counts tokens per slot. Zero pages gives every slot a disjoint full context.
   // Borrow runtime, library and weights for this object's lifetime.
   Mixers(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t context, uint32_t max_rows,
-         uint32_t slots = 1, uint32_t pages = 0);
+         uint32_t slots = 1, uint32_t pages = 0, bool share_kv = false);
   ~Mixers();
 
   // Clear GDP history and state. Page contents and mappings survive for prefix reuse.
@@ -78,6 +79,9 @@ class Mixers {
                 Pair *chain = nullptr, uint32_t *next_round = nullptr, const StepPlan *batch = nullptr);
   // Update fixed host-USM StepPlan and counts before replaying a pre-recorded decode command list.
   void prepare_decode(uint32_t rows, const StepPlan &batch);
+  // Level Zero VM metadata when constructed with share_kv == true.
+  const std::vector<shared::KvRegionSpec> &vm_kv_specs() const;
+  const std::vector<shared::VmRegion<ze_physical_mem_handle_t>> &vm_kv_regions(uint32_t card) const;
 
  private:
   struct Impl;

@@ -58,6 +58,12 @@ void Runtime::free(void *p) {
   EXPECT(!munmap(p, regions.at(uintptr_t(p)).bytes), "munmap");
   regions.erase(uintptr_t(p));
 }
+uint64_t Runtime::vm_block(uint32_t) { return 2ull << 20; }
+void *Runtime::vm_reserve(uint32_t c, size_t bytes) { return allocate(int(c), bytes); }
+ze_physical_mem_handle_t Runtime::vm_create(uint32_t, size_t) { return reinterpret_cast<ze_physical_mem_handle_t>(1); }
+void Runtime::vm_map(void *, size_t, ze_physical_mem_handle_t) {}
+void Runtime::vm_unmap(void *, size_t) {}
+void Runtime::free_card(uint32_t) {}
 bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why) {
   EXPECT(a == 0 && b == 1 && lib && why, "expected a verified two-card probe");
   ++probes;
@@ -128,7 +134,7 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
 namespace engine::nemochonk {
 
 // Supply only the schedule and weight names looked up while recording.
-Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPlan> &, std::span<const SplitTensor>, bool)
+Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPlan> &, std::span<const SplitTensor>, bool, bool)
     : reader_({}, 1), backing_(reader_, 1, 4096) {
   static uint8_t data[GDP::V * sizeof(uint16_t)];
   for (uint32_t i = 0; i < 40; ++i)
@@ -276,6 +282,22 @@ void kv_disk_roundtrip(uint32_t cards, uint32_t context) {
   EXPECT(threw, "read_pages accepted out-of-range page");
 }
 
+
+void vm_kv_regions_check() {
+  ze::Runtime rt(2);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, 4096, 64, 1, 0, true);
+  EXPECT(m.vm_kv_specs().size() == 24, "expected 8 layers x (K, V, index) VM regions, got %zu",
+         m.vm_kv_specs().size());
+  EXPECT(m.vm_kv_regions(0).size() == 24 && m.vm_kv_regions(1).size() == 24, "card region count mismatch");
+  for (uint32_t c = 0; c < 2; ++c)
+    for (const auto &r : m.vm_kv_regions(c)) {
+      EXPECT(r.va != nullptr && r.fixed > 0, "invalid VM region");
+      rt.free(r.va);
+    }
+}
+
 void stuck_teardown() {
   ze::Runtime rt(2);
   ze::Library lib(rt);
@@ -313,5 +335,6 @@ int main() {
   engine::nemochonk::kv_disk_roundtrip(1, 2048);
   engine::nemochonk::kv_disk_roundtrip(1, 4096);
   engine::nemochonk::kv_disk_roundtrip(2, 4096);
+  engine::nemochonk::vm_kv_regions_check();
   engine::nemochonk::stuck_teardown();
 }
