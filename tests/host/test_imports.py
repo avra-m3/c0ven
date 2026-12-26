@@ -81,7 +81,7 @@ def test_protocol_imports_nothing_of_ours():
 
 
 def test_shared_opencl_headers_do_not_define_kernel_entry_points():
-    headers = [p for name in ("include", "shared") for p in (ROOT / "kernels" / name).rglob("*.h")]
+    headers = [p for name in ("include", "shared", "arch") for p in (ROOT / "kernels" / name).rglob("*.h")]
     assert headers
     for header in headers:
         source = re.sub(r"/\*.*?\*/|//[^\n]*", "", header.read_text(), flags=re.DOTALL)

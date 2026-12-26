@@ -1,25 +1,25 @@
 # Kernel modules, built ahead of time by ocloc (cmake/kernels.cmake).
 
 engine_add_kernel_module(smoke SOURCE kernels/smoke.cl)
-engine_add_kernel_module(xmx_tiles_test SOURCE kernels/xmx_tiles_test.cl)
+engine_add_kernel_module(xmx_tiles_test FAMILIES xe2 SOURCE kernels/xmx_tiles_test.cl)
 engine_add_kernel_module(common SOURCE kernels/common.cl)
 # The same for the decode steps of up to 8 rows (STEP_NARROW_ROWS, shared/step.h).
 engine_add_kernel_module(common_r8 SOURCE kernels/common.cl OPTIONS -DSTEP_ROWS=8)
-engine_add_kernel_module(gemm_f16 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
+engine_add_kernel_module(gemm_f16 SOURCE_XE2 kernels/arch/xe2/gemm.cl SOURCE_XE_HPG kernels/arch/xe_hpg/gemm.cl
                          OPTIONS -cl-intel-256-GRF-per-thread)
-engine_add_kernel_module(gemm_bf16 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
+engine_add_kernel_module(gemm_bf16 SOURCE_XE2 kernels/arch/xe2/gemm.cl SOURCE_XE_HPG kernels/arch/xe_hpg/gemm.cl
                          OPTIONS -DBF16 -cl-intel-256-GRF-per-thread)
-# bf16 with tiles of 4 tokens, for the prompt's products whose K or N is short (kernels/gemm.cl).
-engine_add_kernel_module(gemm_bf16_t4n2 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
+# bf16 with tiles of 4 tokens, for the prompt's products whose K or N is short (kernels/arch/<family>/gemm.cl).
+engine_add_kernel_module(gemm_bf16_t4n2 SOURCE_XE2 kernels/arch/xe2/gemm.cl SOURCE_XE_HPG kernels/arch/xe_hpg/gemm.cl
                          OPTIONS -DBF16 -DTM=4 -DTN=2)
-engine_add_kernel_module(gemm_bf16_t4n1 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
+engine_add_kernel_module(gemm_bf16_t4n1 SOURCE_XE2 kernels/arch/xe2/gemm.cl SOURCE_XE_HPG kernels/arch/xe_hpg/gemm.cl
                          OPTIONS -DBF16 -DTM=4 -DTN=1)
 # bf16, 32 tokens by 32 rows a sub-group, 11 sub-groups a work-group: one work-group covers the hyper-connections' 324
-# columns (kernels/gemm.cl).
-engine_add_kernel_module(gemm_bf16_t4n2s11 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
+# columns (kernels/arch/<family>/gemm.cl).
+engine_add_kernel_module(gemm_bf16_t4n2s11 SOURCE_XE2 kernels/arch/xe2/gemm.cl SOURCE_XE_HPG kernels/arch/xe_hpg/gemm.cl
                          OPTIONS -DBF16 -DTM=4 -DTN=2 -DGEMM_SG=11)
 # Nine sub-groups cover Qwen4's 260 columns.
-engine_add_kernel_module(gemm_bf16_t4n2s9 SOURCE kernels/gemm.cl SOURCE_HPG kernels/gemm_hpg.cl
+engine_add_kernel_module(gemm_bf16_t4n2s9 SOURCE_XE2 kernels/arch/xe2/gemm.cl SOURCE_XE_HPG kernels/arch/xe_hpg/gemm.cl
                          OPTIONS -DBF16 -DTM=4 -DTN=2 -DGEMM_SG=9)
 # Each architecture's own modules (ADR-0061).
 add_subdirectory(models/qwen4exp)
@@ -27,7 +27,7 @@ add_subdirectory(models/qwen4)
 add_subdirectory(models/nemochonk)
 
 engine_add_kernel_module(mxfp4 SOURCE kernels/quant/mxfp4.cl)
-engine_add_kernel_module(moe_mxfp4 SOURCE kernels/quant/moe_mxfp4.cl)
+engine_add_kernel_module(moe_mxfp4 FAMILIES xe2 SOURCE kernels/quant/moe_mxfp4.cl)
 
 # Weight types with matrix-vector and prompt products.
 set(ENGINE_QUANT_TYPES Q8_0 Q4_0 Q5_0 Q5_1 Q2_0 IQ4_NL IQ4_XS Q2_K Q3_K Q4_K Q5_K Q6_K IQ1_S IQ1_M IQ2_XXS IQ2_XS
@@ -57,7 +57,7 @@ endforeach()
 
 foreach(type Q5_K Q6_K)
   string(TOLOWER ${type} lower)
-  engine_add_kernel_module(qgemm_${lower}_banded SOURCE kernels/quant/qgemm.cl
+  engine_add_kernel_module(qgemm_${lower}_banded FAMILIES xe2 SOURCE kernels/quant/qgemm.cl
                            OPTIONS -DQTYPE=QT_${type} -DDOWN_BANDS -cl-intel-256-GRF-per-thread
                                    -I${CMAKE_SOURCE_DIR}/kernels/quant)
 endforeach()
@@ -65,11 +65,11 @@ endforeach()
 # Wide prompt gate/up groups for the types whose codebooks are shared by ten sub-groups on Xe2.
 foreach(type IQ2_S IQ3_XXS IQ3_S)
   string(TOLOWER ${type} lower)
-  engine_add_kernel_module(qgemm_${lower}_wide SOURCE kernels/quant/qgemm.cl
+  engine_add_kernel_module(qgemm_${lower}_wide FAMILIES xe2 SOURCE kernels/quant/qgemm.cl
                            OPTIONS -DQTYPE=QT_${type} -DQG_WIDTH=160 -cl-intel-256-GRF-per-thread
                                    -I${CMAKE_SOURCE_DIR}/kernels/quant)
 endforeach()
-engine_add_kernel_module(qgemm_iq2_s_file_wide SOURCE kernels/quant/qgemm.cl
+engine_add_kernel_module(qgemm_iq2_s_file_wide FAMILIES xe2 SOURCE kernels/quant/qgemm.cl
                          OPTIONS -DQTYPE=QT_IQ2_S -DQG_WIDTH=160 -DLAYOUT_FILE -cl-intel-256-GRF-per-thread
                                  -I${CMAKE_SOURCE_DIR}/kernels/quant)
 

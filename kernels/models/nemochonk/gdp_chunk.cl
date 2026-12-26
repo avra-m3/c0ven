@@ -14,8 +14,6 @@
 #include "nano_hc.h"
 #include "step.h"
 
-#ifndef ENGINE_HPG
-
 #include "gdn_wy.h"
 
 static inline float f8_get(float8 v, uint m) {
@@ -470,11 +468,3 @@ REQD_SG __kernel void p_gdp_intra_raw(__global const half *u16, uint nch, __glob
     }
   }
 }
-
-#else
-__kernel void p_gdp_conv_pack_wy(void) {}
-__kernel void p_gdp_pack_wy(void) {}
-__kernel void p_gdp_wy_prep(void) {}
-__kernel void p_gdp_state_recur(void) {}
-__kernel void p_gdp_intra_raw(void) {}
-#endif

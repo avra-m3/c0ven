@@ -1,13 +1,8 @@
-// Dual-architecture XMX matrix helpers: 16-lane Xe2 (xmx_xe2.h) or 8-lane Xe-HPG (xmx_hpg.h).
+// Architecture-specific XMX matrix helpers selected via -I kernels/arch/<family> (ADR-0108).
 #ifndef KERNELS_XMX_H
 #define KERNELS_XMX_H
 
 #include "builtins.h"
-
-#ifdef ENGINE_HPG
-#include "xmx_hpg.h"
-#else
-#include "xmx_xe2.h"
-#endif
+#include "xmx_arch.h"
 
 #endif

@@ -17,6 +17,8 @@
 #include <thread>
 #include <vector>
 
+#include "ze/arch.h"
+
 namespace engine::ze {
 
 // Throws std::runtime_error naming the call and the result code.
@@ -50,11 +52,11 @@ struct Card {
   uint32_t device_id = 0;
   uint32_t ip_version = 0;        // ze_device_ip_version_ext_t: architecture << 22 | release << 14 | revision
   std::string ip() const;         // "20.1.0", as ocloc names it; "" when not reported
-  bool is_hpg() const {
-    const uint32_t major = ip_version >> 22;
-    const uint32_t rel = (ip_version >> 14) & 0xff;
-    return major == 12 && rel >= 55 && rel <= 57;
-  }  // Alchemist (DG2 / Xe-HPG): 12.55.x, 12.56.x, 12.57.x
+  ArchProfile arch;
+  ArchProfile profile() const {
+    return arch.family != ArchFamily::unknown ? arch : build_arch_profile(ip_version, device_id, false);
+  }
+  bool is_hpg() const { return arch_family_from_ip(ip_version) == ArchFamily::xe_hpg; }
   uint32_t xe_cores = 0;          // slices x subslices per slice
   int32_t pcie_gen = -1, pcie_width = -1;  // the link's most, as the driver reports it; -1: unknown
   int64_t pcie_bytes_per_s = -1;
