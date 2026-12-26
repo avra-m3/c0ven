@@ -391,6 +391,11 @@ def serve(
             return f"the host swapped out {pages * 4096 / 2**20:.0f} MiB while loading, over {swapout_limit_mib:g}"
         if check_loaded is not None and (reason := check_loaded(facts)) is not None:
             return reason
+        if disk is not None:
+            try:
+                DiskTier.check_supported(facts)
+            except EngineError as exc:
+                return str(exc)
         rows, notes = fit_report(facts) if fit_report is not None else ([], [])
         if rows:
             fit.write(rows, notes)
@@ -752,6 +757,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.kv_disk,
                     disk_identity(args.model if native else None, facts),
                     round(args.kv_disk_gib * GIB),
+                    facts=facts,
                 )
             )
             if args.kv_disk is not None

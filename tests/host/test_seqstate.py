@@ -161,6 +161,126 @@ def test_resume_shares_full_pages_and_copies_the_partial_one():
     assert s.pool.free == 32
 
 
+@pytest.mark.parametrize("position", [7, 8, 9])
+def test_shifted_fork_and_cancel(position: int):
+    s = SeqState(2, 16, 1, classes=2, private_prefix_tail=True)
+    prompt = tuple(range(12))
+    a = s.plan_admission(prompt, 4)
+    assert a
+    first = s.admit(a, prompt, 4)
+    s.grow(first.slot, position)
+    s.take_changes(100)
+    ck = s.checkpoint(first.slot, position, False)
+    assert ck
+    ck.ready = True
+    fork = (*prompt[:position], 99)
+    # Reserve the whole output up front (ahead), as the request's pages are counted below.
+    b = s.plan_admission(fork, 15 - position, ahead=15 - position)
+    assert b
+    assert b.checkpoint is ck
+    tail = (position - 1) // 4
+    assert b.need == s.pool.split(tail, 4)
+    second = s.admit(b, fork, 15 - position)
+    assert first.pages[:tail] == second.pages[:tail]
+    assert first.pages[tail] != second.pages[tail]
+    copy = s.take_changes(100)[-1]
+    assert copy.op is PageOp.COPY
+    assert copy.source == first.pages[tail]
+    assert copy.cells == position - 4 * tail
+    s.grow(second.slot, 16)
+    s.release(second.slot)
+    changes = s.take_changes(100)
+    assert len(changes) == 1
+    assert changes[0].op is PageOp.UNASSIGN
+    assert changes[0].logical == 0
+    assert s.pool.refs(second.pages[tail]) == 0
+
+
+def test_shifted_tail_cannot_deadlock_one_context_pool():
+    s = SeqState(1, 4, 1, classes=2, private_prefix_tail=True)
+    prompt = tuple(range(16))
+    a = s.plan_admission(prompt, 0)
+    assert a
+    seq = s.admit(a, prompt, 0)
+    s.grow(seq.slot, 16)
+    ck = s.checkpoint(seq.slot, 8, False)
+    assert ck
+    ck.ready = True
+    s.release(seq.slot)
+    b = s.plan_admission(prompt, 0)
+    assert b
+    assert b.checkpoint is None
+    assert b.need == (2, 2)
+    assert s.drops == [ck.id]
+
+
+def test_private_tail_waits_for_the_producer_to_release_its_pages():
+    s = SeqState(2, 4, 1, classes=2, private_prefix_tail=True)
+    prompt = tuple(range(12))
+    producer = _turn(s, prompt, 8)
+    (ck,) = s.checkpoints
+    fork = (*prompt[:8], 99)
+    assert s.pool.spare() == (0, 1)
+    assert s.plan_admission(fork, 1, ahead=1) is None
+    assert s.drops == []
+    assert s.pool.spare() == (0, 1)
+    s.release(producer)
+    retry = s.plan_admission(fork, 1, ahead=1)
+    assert retry is not None
+    assert retry.checkpoint is ck
+    assert s.admit(retry, fork, 1).start == 8
+
+
+def test_private_tail_keeps_a_checkpoint_that_only_frees_the_wrong_class():
+    s = SeqState(3, 6, 1, classes=2, private_prefix_tail=True)
+    prompt = tuple(range(12))
+    s.release(_turn(s, prompt, 8))
+    (ck,) = s.checkpoints
+    first = admit(s, prompt, 0)
+    assert s.grow(first.slot, 12)
+    s.take_changes(100)
+    s.submitted()
+    admit(s, (99,), 0)
+    assert s.pool.spare() == (0, 1)
+    assert [s.pool.refs(p) for p in ck.pages] == [2, 1]
+    assert s.plan_admission((*prompt[:8], 42), 1, ahead=1) is None
+    assert s.drops == []
+
+
+def test_private_tail_can_evict_two_checkpoints_that_free_a_page_together():
+    s = SeqState(1, 4, 2, classes=2, private_prefix_tail=True)
+    prompt = tuple(range(16))
+    slot = _turn(s, prompt, 7)
+    (short,) = s.checkpoints
+    longest = s.checkpoint(slot, 8, False)
+    assert longest is not None
+    longest.ready = True
+    s.release(slot)
+    cold = s.plan_admission(prompt, 0)
+    assert cold is not None
+    assert cold.checkpoint is None
+    assert s.drops == [short.id, longest.id]
+
+
+def test_private_tail_disk_preflight_counts_the_copy_in_its_class():
+    prompt = tuple(range(1024))
+    tight = SeqState(1, 258, 1, classes=2, private_prefix_tail=True)
+    assert tight.take_pages_for(prompt, total_cells=1032) is None
+    assert tight.pool.spare() == (129, 129)
+    assert len(tight.checkpoints) == 0
+    assert tight.drops == []
+
+    s = SeqState(1, 260, 1, classes=2, private_prefix_tail=True)
+    ck = s.take_pages_for(prompt, total_cells=1032)
+    assert ck is not None
+    ck.ready = True
+    admission = s.plan_admission((*prompt, 42), 7, ahead=7)
+    assert admission is not None
+    assert admission.checkpoint is ck
+    assert admission.need == (1, 2)
+    assert s.drops == []
+
+
 def test_checkpoints_are_evicted_least_recently_used_kept_last():
     pool = PagePool(8)
     cps = CheckpointPool(2, pool, max_kept=1)

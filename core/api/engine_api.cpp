@@ -287,6 +287,7 @@ struct engine_ctx {
   // engine thread; submit checked them.
   void apply_pages(const std::vector<engine_page_change> &changes) {
     std::vector<std::pair<uint32_t, uint32_t>> dirty(slots.size(), {UINT32_MAX, 0});  // logical pages [lo, hi)
+    std::vector<uint32_t> cut(slots.size(), UINT32_MAX);  // the first logical page unmapped
     for (const engine_page_change &c : changes) {
       if (c.page != ENGINE_NO_PAGE) {
         if (c.cells) model->copy_cells(c.source, c.page, c.cells);
@@ -296,15 +297,19 @@ struct engine_ctx {
       }
       std::lock_guard<std::mutex> lk(mu);
       if (c.page == ENGINE_NO_PAGE) {
+        cut[c.slot] = std::min(cut[c.slot], c.logical);
+        dirty[c.slot].second = std::min(dirty[c.slot].second, c.logical);
         mapped[c.slot] = std::min(mapped[c.slot], c.logical);
       } else {
         if (c.logical == mapped[c.slot]) mapped[c.slot]++;
         slots[c.slot].stalled = false;
       }
     }
-    for (uint32_t s = 0; s < dirty.size(); s++)
+    for (uint32_t s = 0; s < dirty.size(); s++) {
+      if (cut[s] != UINT32_MAX) model->unmap_pages(s, cut[s]);
       if (dirty[s].first < dirty[s].second)
         model->set_pages(s, dirty[s].first, table[s].data() + dirty[s].first, dirty[s].second - dirty[s].first);
+    }
     std::vector<bool> changed(slots.size(), false);
     for (const engine_page_change &c : changes) changed[c.slot] = true;
     std::lock_guard<std::mutex> lk(mu);
@@ -1550,6 +1555,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->info.kv_pages = e->model->kv_pages();
     e->info.pages_per_slot = e->model->pages_per_slot();
     e->info.page_classes = e->model->page_classes();
+    e->info.private_prefix_tail = e->model->private_prefix_tail();
     e->info.checkpoint_layout = e->model->checkpoint_layout();
     e->fixed_work = (config->flags & ENGINE_CONFIG_FIXED_WORK) != 0;
     if (e->drafter) {
@@ -1706,8 +1712,9 @@ engine_status engine_submit(engine_ctx *e, const engine_step_plan *plan) {
     else if (c.page != ENGINE_NO_PAGE && (c.page >= kvp || c.page % C != c.logical % C))
       bad = "page out of the pool, or on the wrong card for its logical page";
     else if (c.page != ENGINE_NO_PAGE && c.cells &&
-             (c.cells >= KV_PAGE_CELLS || c.source >= kvp || c.source % C != c.page % C))
-      bad = "copy from a page out of the pool or on the wrong card, or of a whole page";
+             (c.cells > KV_PAGE_CELLS || (c.cells == KV_PAGE_CELLS && !e->info.private_prefix_tail) ||
+              c.source >= kvp || c.source % C != c.page % C))
+      bad = "copy from a page out of the pool or on the wrong card, or of too many cells";
     if (!bad.empty()) {
       e->error = "page change " + std::to_string(i) + " (slot " + std::to_string(c.slot) + ", logical " +
                  std::to_string(c.logical) + "): " + bad;
@@ -2244,6 +2251,7 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_info, loader_bytes_per_s), ROW(engine_info, ngram_read_us), ROW(engine_info, copy_bytes_per_s),
       ROW(engine_info, expert_budget), ROW(engine_info, fetch_rows), ROW(engine_info, decode_weight),
       ROW(engine_info, ngram_cache_rows), ROW(engine_info, ngram_huge_bytes), ROW(engine_info, page_classes),
+      ROW(engine_info, private_prefix_tail),
       ROW(engine_info, checkpoint_layout), ROW(engine_info, arena_huge_bytes), ROW(engine_info, kv_huge_bytes),
       ROW(engine_info, checkpoint_huge_bytes), ROW(engine_info, huge_pages_mapped_bytes),
       SIZE(engine_info),

@@ -177,13 +177,19 @@ class Scheduler:
         cost: CostModel | None = None,
         disk: DiskTier | None = None,
     ) -> None:
+        if disk is not None:
+            DiskTier.check_supported(facts)
         self.engine = engine
         self.facts = facts
         self.options = options or SchedulerOptions()
         self.rule = checkpoint_rule
         self.clock = clock
         self.state = SeqState(
-            facts.slots, facts.pages, facts.checkpoints, classes=facts.page_classes or max(1, facts.cards)
+            facts.slots,
+            facts.pages,
+            facts.checkpoints,
+            classes=facts.page_classes or max(1, facts.cards),
+            private_prefix_tail=facts.private_prefix_tail,
         )
         self.disk = disk if facts.checkpoints else None
         if self.disk is not None:
