@@ -180,6 +180,8 @@ class OpenConfig:
     """Keep the cached experts fixed. No adaptive swaps, KV lending or CPU work on rare prompt experts (ADR-0105)."""
     allow_swaps: bool = False
     """Enable adaptive expert swaps even when fixed_placement disables KV lending."""
+    allow_share_kv: bool = False
+    """Enable KV-expert VM block sharing even when fixed_placement is set."""
     routing_profile: bytes = b""
     """Model-specific placement data consumed at native open. Empty lets the core choose its profile."""
     draft_max: int = 0
