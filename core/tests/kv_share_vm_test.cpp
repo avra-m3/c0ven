@@ -14,9 +14,42 @@ void check(bool ok, const char *msg) {
     std::abort();
   }
 }
+
+void refill_across_blocks() {
+  engine::shared::KvShareVm<uint64_t> vm;
+  vm.blk = 4;
+  vm.max_experts = 2;
+  vm.slot_bytes = {7, 2};
+  vm.cards.resize(1);
+  uint8_t wide[16]{}, narrow[4]{};
+  vm.cards[0].cache = {{wide, 0, {}}, {narrow, 0, {}}};
+  vm.cards[0].spare = {1, 2, 3};
+  std::vector<int32_t> a = {-1, -1}, b = {-1, -1};
+  std::vector<uint32_t> ua = {0, 1}, ub = {0, 1};
+  std::vector<std::span<const int32_t>> slots = {a, b};
+  std::vector<std::span<const uint32_t>> uncached = {ua, ub};
+  const std::vector<float> use = {9, 8, 7, 6};
+
+  const auto first = vm.plan_refills(use, slots, uncached, 2);
+  check(first.size() == 2 && first[0].layer == 0 && first[0].expert == 0 && first[0].slot == 0,
+        "the hottest expert fits across two blocks");
+  check(first[1].layer == 1 && first[1].expert == 0 && first[1].slot == 0,
+        "only the narrower expert fits in the last block");
+  for (const auto &r : first) vm.map_cache_for_slot(r.layer, r.slot);
+  check(vm.spare_blocks() == 0 && vm.cache_slots_now(0) == 1 && vm.cache_slots_now(1) == 2,
+        "planned and mapped block counts agree");
+
+  a[0] = b[0] = 0;
+  for (auto &ids : uncached) ids = ids.subspan(1);
+  const auto next = vm.plan_refills(use, slots, uncached, 2);
+  check(next.size() == 1 && next[0].layer == 1 && next[0].expert == 1 && next[0].slot == 1,
+        "a vacant mapped slot needs no spare blocks");
+  check(!vm.map_cache_for_slot(next[0].layer, next[0].slot), "reusing a mapped slot moves no blocks");
+}
 }  // namespace
 
 int main() {
+  refill_across_blocks();
   using engine::shared::KvShareVm;
   using engine::shared::VmRegion;
   constexpr uint64_t kBlk = 2ull << 20;  // 2 MiB

@@ -106,6 +106,8 @@ struct Card {
     size_t gdp = gdp_layers;
     MQA::Cache kv{};
     uint16_t *index = nullptr;
+    // A dense single-card VM cache has K and V but no index keys.
+    bool is_mqa() const { return kv.key != nullptr; }
   };
   std::array<Layer, draft_layer + 1> layers{};
 
@@ -323,7 +325,7 @@ Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens, std::vector
       }
     };
     for (const auto &layer : card->layers) {
-      if (!layer.index) continue;
+      if (!layer.is_mqa()) continue;
       if (valid && (&layer == &card->layers[draft_layer]) != draft) continue;
       plane(layer.kv.key, MQA::D, pages, true);
       plane(layer.kv.value, MQA::D, pages, true);
@@ -432,7 +434,7 @@ void Mixers::copy_page(uint32_t dst, uint32_t src, uint32_t cells) {
       c->list.copy(p + dst / div * stride, p + src / div * stride, cells * width * sizeof(uint16_t));
     };
     for (const auto &layer : c->layers) {
-      if (!layer.index) continue;
+      if (!layer.is_mqa()) continue;
       copy(layer.kv.key, MQA::D, 1);
       copy(layer.kv.value, MQA::D, 1);
       if (m.uses_index() && src % count == c->list.card()) copy(layer.index, index_dim, count);
@@ -447,7 +449,7 @@ uint64_t Mixers::kv_page_bytes() const {
   const uint64_t idx = m.uses_index() ? uint64_t(KV_PAGE_CELLS) * index_dim * sizeof(uint16_t) : 0;
   uint64_t layers = 0;
   for (const auto &layer : m.cards.front()->layers)
-    if (layer.index) ++layers;
+    if (layer.is_mqa()) ++layers;
   return layers * (kv + idx);
 }
 
@@ -467,7 +469,7 @@ void Mixers::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
     const size_t local = p / ncards;
     for (size_t li = 0; li < m.cards.front()->layers.size(); ++li) {
       const auto &l0 = m.cards.front()->layers[li];
-      if (!l0.index) continue;
+      if (!l0.is_mqa()) continue;
       // K and V are replicated across cards; read once from card 0.
       m.cards.front()->list.copy(out, reinterpret_cast<const char *>(l0.kv.key) + p * kv_stride, kv_stride);
       out += kv_stride;
@@ -498,7 +500,7 @@ void Mixers::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) 
     const size_t owner = p % ncards;
     const size_t local = p / ncards;
     for (size_t li = 0; li < m.cards.front()->layers.size(); ++li) {
-      if (!m.cards.front()->layers[li].index) continue;
+      if (!m.cards.front()->layers[li].is_mqa()) continue;
       for (auto &c : m.cards)
         c->list.copy(reinterpret_cast<char *>(c->layers[li].kv.key) + p * kv_stride, in, kv_stride);
       in += kv_stride;
@@ -626,14 +628,14 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
   for (uint32_t c = 0; c < count; ++c)
     if (!normalized[c] || !output[c]) throw std::invalid_argument("missing Nano mixer buffer");
   const auto &first = cards.front()->layers[schedule_index];
-  if (first.gdp == gdp_layers && !first.index) throw std::invalid_argument("expected a Nano mixer schedule index");
+  if (first.gdp == gdp_layers && !first.is_mqa()) throw std::invalid_argument("expected a Nano mixer schedule index");
   // A writer packed beside a prompt needs decode's attention sum order (ADR-0016).
   // The caller still stages its expert misses as prompt rows.
-  if (first.index && n == 1) prompt = false;
-  if (diagnostics && (first.index || !diagnostics->projected || !diagnostics->gated))
+  if (first.is_mqa() && n == 1) prompt = false;
+  if (diagnostics && (first.is_mqa() || !diagnostics->projected || !diagnostics->gated))
     throw std::invalid_argument("invalid Nano GDP capture");
-  auto *cells = first.index ? std::exchange(capture, nullptr) : nullptr;
-  auto *raw = first.index ? std::exchange(scores, nullptr) : nullptr;
+  auto *cells = first.is_mqa() ? std::exchange(capture, nullptr) : nullptr;
+  auto *raw = first.is_mqa() ? std::exchange(scores, nullptr) : nullptr;
   const size_t stride = pos + (batch ? 1 : n);
   if (stride <= MQA::budget) raw = nullptr;
   std::vector<uint32_t> peer_cells(cells && pair ? size_t(n) * MQA::budget : 0);
@@ -652,11 +654,11 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
   auto *commands = chain ? chain : pair.get();
   if (pair && !chain) pair->begin();
   uint32_t round = chain ? *next_round : 0;
-  const uint32_t step_tile = first.index ? tile : gdp_tile;
+  const uint32_t step_tile = first.is_mqa() ? tile : gdp_tile;
   for (uint32_t r = 0; r < n; ++plan) {
     const auto rows = std::min(step_tile, n - r);
     const auto length = pos + r + (batch ? 1 : rows);
-    const bool sparse = first.index && length > MQA::budget;
+    const bool sparse = first.is_mqa() && length > MQA::budget;
     plan->prompt = {rows, pos + r, 0, 0};
     for (uint32_t j = 0; j < rows; j += 8) plan->counts[j / 8] = std::min(8u, rows - j);
     const auto *pp = prompt ? &plan->prompt : nullptr;
@@ -672,7 +674,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
       float *partial;
       const auto sum = round + sparse;
       bool used_y2 = false;
-      if (!layer.index) {
+      if (!layer.is_mqa()) {
         auto *s = static_cast<GdpTile<count> *>(card.workspace.ptr);
         auto *cache = card.state<count>(batch ? 0 : slot) + layer.gdp;
         GDP::Cache target{cache->history, cache->state, multi, checkpoint / count};

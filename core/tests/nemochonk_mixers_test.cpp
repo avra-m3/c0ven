@@ -282,6 +282,28 @@ void kv_disk_roundtrip(uint32_t cards, uint32_t context) {
   EXPECT(threw, "read_pages accepted out-of-range page");
 }
 
+void dense_vm_pages() {
+  ze::Runtime rt(1);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  Mixers m(rt, lib, weights, MQA::budget, 8, 1, 0, true);
+  EXPECT(m.vm_kv_regions(0).size() == 16, "dense attention needs only K and V");
+  const size_t expected = 8 * 2 * KV_PAGE_CELLS * MQA::D * sizeof(uint16_t);
+  EXPECT(m.kv_page_bytes() == expected, "wrong dense KV page size");
+  std::vector<uint16_t> a(8 * GDP::E);
+  attention.clear();
+  m.run(0, 0, 1, false, a.data(), a.data());
+  EXPECT(attention.size() == 2 && attention.front() == "attn_split", "missing dense attention");
+  const uint32_t src = 0, dst = 1;
+  std::vector<uint8_t> page(expected), copy(expected);
+  for (size_t i = 0; i < expected; ++i) page[i] = uint8_t(i / (MQA::D * sizeof(uint16_t)) + 1);
+  m.write_pages(&src, 1, page.data());
+  m.copy_page(dst, src, KV_PAGE_CELLS);
+  m.read_pages(&dst, 1, copy.data());
+  EXPECT(copy == page, "dense VM page copy mismatch");
+  EXPECT(m.state_hash(0, 1).page_bytes == expected, "missing dense KV audit data");
+  for (const auto &r : m.vm_kv_regions(0)) rt.free(r.va);
+}
 
 void vm_kv_regions_check() {
   ze::Runtime rt(2);
@@ -335,6 +357,7 @@ int main() {
   engine::nemochonk::kv_disk_roundtrip(1, 2048);
   engine::nemochonk::kv_disk_roundtrip(1, 4096);
   engine::nemochonk::kv_disk_roundtrip(2, 4096);
+  engine::nemochonk::dense_vm_pages();
   engine::nemochonk::vm_kv_regions_check();
   engine::nemochonk::stuck_teardown();
 }
