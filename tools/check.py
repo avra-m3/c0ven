@@ -986,7 +986,7 @@ def _drafter(label: str, directory: Path, profile: str, digests: fixtures.Digest
     if kind == "dflash" or (kind is None and weights.is_file()):
         _file(label, weights)
         _file(label, directory / "config.json")
-        if profile == "qwen4" and (directory / "draft-vocab.u32").exists():
+        if (directory / "draft-vocab.u32").exists():
             raise Stop(f"{label}: unpinned drafter vocabulary: {directory}/draft-vocab.u32")
         for name, pin in _draft_pins(profile, "dflash").items():
             _verify_model_file(directory / name, pin, digests)
@@ -1133,6 +1133,9 @@ class Check:
             "scenarios": hashlib.sha256(repr((CONFIGS, LONG_FILES, QUICK)).encode()).hexdigest(),
             "extra": a.baseline_key,
         }
+        self.mxfp4_head = os.getenv("ENGINE_DFLASH_MXFP4_HEAD") == "1"
+        if self.mxfp4_head:
+            self.key["mxfp4_head"] = True
         if self.engine_args:
             self.key["engine_args"] = self.engine_args
         self.candidate = git(self.b, "rev-parse", "HEAD")
@@ -1385,6 +1388,8 @@ class Check:
     def _gpu_env(self, *, one_card: bool = False) -> dict[str, str]:
         if os.environ.get("ZE_AFFINITY_MASK") != self.mask:
             raise Blocked("ZE_AFFINITY_MASK changed during the check")
+        if (os.getenv("ENGINE_DFLASH_MXFP4_HEAD") == "1") != self.mxfp4_head:
+            raise Blocked("ENGINE_DFLASH_MXFP4_HEAD changed during the check")
         env = os.environ | {"ENGINE_EXPECT_GPUS": str(1 if one_card else self.devices)}
         if one_card and self._one_card_mask is not None:
             root = self._one_card_mask

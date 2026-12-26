@@ -329,6 +329,16 @@ def test_served_preserves_check_environment(monkeypatch: pytest.MonkeyPatch, tmp
     assert not list(runner.out.glob("cache-*"))
 
 
+def test_dflash_head_is_part_of_the_baseline_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    monkeypatch.delenv("ENGINE_DFLASH_MXFP4_HEAD", raising=False)
+    default = parse_check(monkeypatch, tmp_path)
+    monkeypatch.setenv("ENGINE_DFLASH_MXFP4_HEAD", "1")
+    packed = parse_check(monkeypatch, tmp_path)
+    assert packed.key != default.key
+    with pytest.raises(check.Blocked, match="ENGINE_DFLASH_MXFP4_HEAD"):
+        default._gpu_env()  # pyright: ignore[reportPrivateUsage]
+
+
 def test_verification_one_card_mask_is_narrow_and_leaves_ordinary_checks_alone(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
@@ -430,6 +440,16 @@ def _response(usage: check.Rec | None = None):
         chunks.append({"choices": [], "usage": usage})
     reply.__iter__.return_value = [b"data: " + json.dumps(chunk).encode() for chunk in chunks] + [b"data: [DONE]"]
     return reply
+
+
+@pytest.mark.parametrize("profile", ["flash-next", "qwen4"])
+def test_dflash_rejects_an_unpinned_vocabulary(profile: str, tmp_path: Path):
+    (tmp_path / "model.safetensors").touch()
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "draft-vocab.u32").write_bytes((42).to_bytes(4, "little"))
+    drafter = check._drafter  # pyright: ignore[reportPrivateUsage]
+    with patch.object(check, "_verify_model_file"), pytest.raises(check.Stop, match="unpinned drafter vocabulary"):
+        drafter("draft", tmp_path, profile, check.fixtures.Digests())
 
 
 def test_runtime_drafting_reads_only_an_explicit_provider():
