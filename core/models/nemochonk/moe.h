@@ -98,6 +98,13 @@ class Moe {
   void enable_routing(std::vector<float> *use, std::vector<float> *prompt_use);
   // Swap a host-tier expert into a GPU-tier expert's cache slot, preserving pre-split two-card arena layout.
   void swap_experts(uint32_t layer_idx, uint32_t in_id, uint32_t out_id);
+  // KV-sharing dynamic slot operations (share_kv): promote a host expert into a dynamic GPU slot
+  // (reserving its pre-split arena buffer for later eviction), evict a GPU expert back to a reserved
+  // arena buffer, and compact a surviving GPU expert from `from_slot` to `to_slot`.
+  void refill_expert(uint32_t layer_idx, uint32_t expert_id, uint32_t slot);
+  void evict_expert(uint32_t layer_idx, uint32_t expert_id);
+  void move_expert_slot(uint32_t layer_idx, uint32_t from_slot, uint32_t to_slot);
+  uint32_t free_host_slots(uint32_t layer_idx) const;
 
  private:
   struct Impl;

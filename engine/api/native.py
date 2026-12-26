@@ -443,8 +443,11 @@ class NativeEngine:
         if not config.deterministic:
             if not config.fixed_placement:
                 c.flags |= abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
-            elif config.allow_swaps:
-                c.flags |= abi.ConfigFlag.SWAPS
+            else:
+                if config.allow_swaps:
+                    c.flags |= abi.ConfigFlag.SWAPS
+                if config.allow_share_kv:
+                    c.flags |= abi.ConfigFlag.SHARE_KV
         if config.fixed_work:
             c.flags |= abi.ConfigFlag.FIXED_WORK
         if config.ngram_in_ram:
