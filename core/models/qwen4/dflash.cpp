@@ -196,7 +196,7 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     matvec(L, card, card.head, card.xa8, card.logits, Wh, nhead);
   } else if (D.vocab.count) {
     const auto &m = card.head;
-    const uint32_t lanes = lanes_for(m.type, m.K), group = 4 * (16 / lanes);
+    const uint32_t lanes = lanes_for(m.type, m.K), group = 4 * (lib_->arch(c).vector_sg / lanes);
     L.launch(kernel(c, mv_module(m.type, lanes, Wh), "matvec_indexed"),
              {m.p, m.rows, m.bpr, card.xa8, m.K, (uint32_t)a8_bytes(m.K), nhead, card.logits, card.vocab_n,
               card.grids, D.token_ids, card.vocab0, D.vocab.count}, (D.vocab.count + group - 1) / group, 1, 1, 64);
