@@ -32,7 +32,7 @@ _QWEN = PlanOptions(cards=2, slots=4, context=262_144, usable_vram=6 * GIB, host
         ("qwen4", _QWEN, "--slots 2"),
         ("qwen4", replace(_QWEN, host_memory=None), "--slots 2"),
         ("qwen4", replace(_QWEN, kv_tokens=1_048_576), "--context"),
-        ("qwen4", replace(_QWEN, usable_vram=24 * GIB, host_memory=14 * GIB), "--checkpoints 0"),
+        ("qwen4", replace(_QWEN, usable_vram=20 * GIB, host_memory=14 * GIB), "--checkpoints 0"),
         ("qwen4", replace(_QWEN, slots=1, context=100, usable_vram=4_447_053_056), "--context 64"),
     ],
 )

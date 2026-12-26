@@ -52,9 +52,9 @@ typedef struct {
   const char *routing_profile; /* the profile that chooses the cached experts; null: the engine's own */
   const char *mtp_dir;         /* drafter directory (docs/MODEL_FILES.md); null or empty: no drafting */
   /* Draft layer's proposal limit per slot per round, 1-7; 0: default (MTP 3, DFlash 2 up to 7). A lone writer's lookup
-     may exceed this limit, up to 7 (ADR-0041). For DFlash 2 a nonzero limit disables confidence-based prefix selection
-     for a lone writer. Shared rounds then pool timings across writer counts, price CPU expert misses per row and
-     can skip drafting without two plain-step timings or a predicted 2% speed gain. */
+     may exceed this limit, up to 7 (ADR-0041). For DFlash 2 a nonzero limit disables early lookup and confidence-based
+     prefix selection for a lone writer. Shared rounds then pool timings across writer counts, price CPU expert misses
+     per row and can skip drafting without two plain-step timings or a predicted 2% speed gain. */
   uint32_t draft_max;
   float draft_min_p;           /* a draft is the request's sampler's pick from the drafter's candidates; drafting
                                   stops at one whose probability under the sampler is below this; default 0.5 */

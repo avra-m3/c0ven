@@ -251,13 +251,13 @@ def test_kv_slab_packs_buffers_without_padding() -> None:
     assert p.host_page_budget().kv == 181 * page
 
 
-def test_host_page_budget_qwen4_deployed_saves_ordinary_ram(tmp_path: Path):
+def test_host_page_budget_qwen4_streamed_pool_saves_ordinary_ram(tmp_path: Path):
     from engine.models.qwen4 import setup as qwen4_setup  # noqa: PLC0415
 
     h = a_host(tmp_path, free_pages=35, available_gib=25)
     opts = PlanOptions(
         cards=2,
-        usable_vram=24 * GIB,
+        usable_vram=16 * GIB,
         slots=4,
         context=262_144,
         kv_tokens=524_288,

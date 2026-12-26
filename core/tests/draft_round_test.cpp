@@ -53,6 +53,7 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
   std::vector<Row> inputs, successors;
   std::vector<Run> commits;
   std::vector<uint32_t> sources;
+  uint32_t df_blocks = 0;
 
   bool step_fits(const StepIn *, uint32_t n) const override { return n <= STEP_MAX_RUN; }
 
@@ -125,6 +126,7 @@ struct RoundModel : test::FakeModel, qwen_family::MtpPasses, qwen_family::Dflash
       }
     advance_clock_ms(2);
     qwen_family::DfCandidates out;
+    df_blocks += blocks.size();
     for (const auto &b : blocks) {
       const auto it = std::find_if(runs.begin(), runs.end(), [&](const auto &r) { return r.sequence.slot == b.slot; });
       EXPECT(it != runs.end(), "decode context and block must share a pass");
@@ -431,6 +433,49 @@ void lookup_wins() {
   engine_close(e);
 }
 
+enum class LookupCase { normal, fixed_depth, short_budget, slow_window, join };
+
+void lookup_first(LookupCase test) {
+  engine_ctx *e = open(2, test == LookupCase::fixed_depth ? 7 : 0);
+  model->fixed_drafts = model->lookup_prompt = true;
+  model->timed = model->slow_windows = test == LookupCase::slow_window;
+  const std::vector<int32_t> phrase{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 12, 13, 14, 15, 0, 1, 2, 3};
+  auto prompt = phrase;
+  prompt.insert(prompt.end(), phrase.begin(), phrase.end());
+  prompt.push_back(0);  // Keep the first match below 12 tokens until the second pick.
+  prompt.insert(prompt.end(), phrase.begin(), phrase.begin() + 10);
+  engine_settings settings{};
+  settings.temperature = 0.8f;
+  settings.max_tokens = test == LookupCase::short_budget ? 9 : 16;
+  EXPECT(engine_admit(e, 0, &settings, prompt.data(), (uint32_t)prompt.size()) == ENGINE_OK, "repeated prompt");
+  for (size_t i = 0; i < prompt.size(); i++) run_plan(e, {0}, i == 0 ? model->pages_per_slot() : 0);
+  // The first DFlash round prices the full window. Its target pick completes both matches.
+  model->target.assign(8, {{12, 1}});
+  EXPECT((run_plan(e, {0}) == std::vector<Row>{{0, 50, 12}}), "second pick");
+  EXPECT((model->successors == std::vector<Row>{{0, 49, 12}}), "DFlash missed the confirmed row");
+  if (test != LookupCase::normal && test != LookupCase::join) {
+    EXPECT(model->df_blocks == 2, "unexpected DFlash bypass in case %d", (int)test);
+    engine_close(e);
+    return;
+  }
+  EXPECT(model->df_blocks == 1, "requested a redundant block");
+  if (test == LookupCase::join) {
+    model->any_window_target = true;
+    EXPECT(engine_admit(e, 1, &settings, phrase.data(), 1) == ENGINE_OK, "join");
+    run_plan(e, {1}, model->pages_per_slot());
+    run_plan(e, {1});
+    run_plan(e, {0, 1});
+    EXPECT(model->inputs.size() > 2 && std::get<0>(model->inputs[1]) == 1, "held lookup leaked into a shared round");
+  } else {
+    model->target.assign(8, {{8, 1}});
+    EXPECT((run_plan(e, {0}) == std::vector<Row>{{0, 51, 8}}), "target failed to reject the lookup");
+    const auto st = stats(e);
+    EXPECT(st.lookup_drafts == 7 && st.lookup_accepted == 0 && st.layer_runs == 1, "wrong source");
+    EXPECT(model->df_blocks == 2 && (model->successors == std::vector<Row>{{0, 50, 8}}), "DFlash did not resume");
+  }
+  engine_close(e);
+}
+
 void fixed_work(bool slow_windows) {
   engine_ctx *e = open(1, 3, ENGINE_CONFIG_SWAPS | ENGINE_CONFIG_FIXED_WORK);
   model->timed = model->fixed_drafts = true;
@@ -462,6 +507,9 @@ int main() {
     return test::skip("CPU lacks " + missing);
   for (Graph g : {Graph::dflash, Graph::dflash_attention}) {
     graph = g;
+    for (auto test : {LookupCase::normal, LookupCase::fixed_depth, LookupCase::short_budget,
+                      LookupCase::slow_window, LookupCase::join})
+      lookup_first(test);
     single_depth(0);
     single_depth(0, 12);
     single_depth(0, 56, ENGINE_CONFIG_FIXED_WORK);
