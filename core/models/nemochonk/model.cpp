@@ -19,6 +19,8 @@
 #include "api/candidates.h"
 #include "api/drafter.h"
 #include "load/safetensors.h"
+#include "load/routing.h"
+#include "models/shared/expert_movement.h"
 #include "models/shared/mtp_drafter.h"
 #include "models/nemochonk/checkpoints.h"
 #include "models/nemochonk/experts.h"
@@ -104,6 +106,9 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   float routed_scale_;
   unsigned cpu_threads_;
   bool asleep_ = false;
+  bool adapt_swaps_ = false;
+  std::vector<float> use_, prompt_use_;
+  uint64_t swaps_ = 0;
   static constexpr size_t hidden_bytes = E * sizeof(uint16_t);
   struct History {
     std::vector<uint32_t> pages;
@@ -1094,6 +1099,11 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         cpu_threads_(o.cpu_threads),
         opt_kv_pages_(o.kv_pages),
         reserve_bytes_(o.reserve_bytes) {
+    adapt_swaps_ = o.adapt_swaps;
+    if (adapt_swaps_) {
+      use_.assign(Moe::layers * Router::experts, 0.0f);
+      prompt_use_.assign(Moe::layers * Router::experts, 0.0f);
+    }
     const size_t rows = HeadBuffers<E>::padded_rows(capacity);
     const size_t tiles = (rows + ffn_tile - 1) / ffn_tile;
     host_counts = static_cast<uint32_t *>(rt.alloc_host((rows / 8 + tiles) * sizeof(uint32_t)));
@@ -1197,6 +1207,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     kv_pages_cached_ = mixers_->kv_pages();
     pages_per_slot_cached_ = mixers_->pages_per_slot();
     moe_.emplace(rt, Router{hc, routed_scale_}, weights, std::max<uint32_t>(kRows, capacity), cpu_threads_);
+    if (adapt_swaps_) moe_->enable_routing(&use_, &prompt_use_);
     uint32_t single = 1;
     record([&](ze::List &q, Lane &d, const Connections &h) {
       d.lib_peer_flag = peer;
@@ -1482,7 +1493,12 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   uint32_t experts_cached() const override { return load.experts_per_layer; }
   uint32_t experts_floor() const override { return experts_cached(); }
   NgramStats ngram_stats() const override { return {}; }
-  void note_prompt_routing(bool) override {}
+  void note_prompt_routing(bool add) override {
+    if (!adapt_swaps_) return;
+    if (add)
+      for (size_t i = 0; i < use_.size(); ++i) use_[i] += kPromptRouting * prompt_use_[i];
+    std::fill(prompt_use_.begin(), prompt_use_.end(), 0.0f);
+  }
   uint64_t kv_page_bytes() const override { require_awake(); return mixers_->kv_page_bytes(); }
   void read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) override {
     auto lock = audit_lock();
@@ -1494,7 +1510,30 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     require_awake();
     mixers_->write_pages(pages, n, src);
   }
-  uint32_t swap_round(uint32_t, bool) override { unsupported(); }
+  uint32_t swap_round(uint32_t max_swaps, bool decay) override {
+    auto lock = audit_lock();
+    require_awake();
+    if (!adapt_swaps_ || !max_swaps || weights.experts.size() != Moe::layers * Router::experts) return 0;
+    std::vector<int32_t> slot_buf(Moe::layers * Router::experts, -1);
+    std::vector<uint8_t> eligible_in(Moe::layers * Router::experts, 0);
+    std::array<std::span<const int32_t>, Moe::layers> slot_spans;
+    for (uint32_t i = 0; i < Moe::layers; ++i) {
+      for (uint32_t e = 0; e < Router::experts; ++e) {
+        const auto &re = weights.experts[size_t(i) * Router::experts + e];
+        if (re.tier == Tier::gpu) slot_buf[size_t(i) * Router::experts + e] = int32_t(re.slot);
+        else if (re.tier == Tier::host) eligible_in[size_t(i) * Router::experts + e] = 1;
+      }
+      slot_spans[i] = std::span<const int32_t>(slot_buf.data() + size_t(i) * Router::experts, Router::experts);
+    }
+    const auto choices =
+        shared::choose_swaps(Moe::layers, Router::experts, use_, slot_spans, max_swaps, {}, eligible_in);
+    for (const auto &c : choices) {
+      moe_->swap_experts(c.layer, c.in, c.out);
+      ++swaps_;
+    }
+    if (decay) shared::decay_routing(use_);
+    return uint32_t(choices.size());
+  }
   bool swaps_ready() const override { return true; }
   bool swaps_settled() const override { return true; }
   void set_images(uint32_t, const Image *, uint32_t n) override {
@@ -1644,7 +1683,7 @@ static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &
   const uint64_t pool = opt.kv_pages ? uint64_t(opt.kv_pages) * KV_PAGE_CELLS : uint64_t(opt.slots) * opt.max_ctx;
   if (!opt.slots || !opt.max_ctx || opt.max_ctx > 131072 || opt.max_ctx % KV_PAGE_CELLS ||
       pool < opt.max_ctx || pool > UINT32_MAX || (opt.kv_resident && opt.kv_resident < opt.max_ctx) ||
-      !opt.prompt_chunk || opt.prompt_chunk > 131072 || opt.share_kv || opt.adapt_swaps ||
+      !opt.prompt_chunk || opt.prompt_chunk > 131072 || opt.share_kv ||
       !opt.vision_path.empty() || !opt.candidates || opt.candidates > 64)
     unsupported();
   std::ifstream file(*opt.routing_profile);
