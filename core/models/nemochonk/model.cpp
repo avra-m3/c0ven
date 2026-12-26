@@ -1218,7 +1218,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     });
   }
   uint32_t refill_from_spare(uint32_t max_refills, bool seed_cold = false) {
-    if (!vm_share_ || !vm_share_->spare_blocks() || !max_refills) return 0;
+    if (!vm_share_ || !max_refills) return 0;
     const auto tables = shared::build_swap_tables(Moe::layers, Router::experts, [&](uint32_t i, uint32_t e) {
       const auto &re = weights.experts[size_t(i) * Router::experts + e];
       const auto tier = re.tier == Tier::gpu ? shared::ExpertTier::gpu
