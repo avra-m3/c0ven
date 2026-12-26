@@ -20,11 +20,14 @@ constexpr uint32_t kNgramHeads = 16;
 
 class Ngram {
  public:
-  // cache_rows: raw rows cached; readers: SSD reader threads. in_ram loads the whole table with
+  static constexpr unsigned kDefaultReaders = 32;
+
+  // cache_rows: raw rows cached; readers: SSD readers including the caller. in_ram loads the whole table with
   // loader_threads threads. huge_bytes lends reserved huge pages to the table or cache (ADR-0070);
   // if those pages cannot be mapped, reads use the normal row cache.
-  explicit Ngram(const GgufModel &model, uint64_t cache_rows = 1u << 20, unsigned readers = 128, bool in_ram = false,
-                 unsigned loader_threads = 8, uint64_t huge_bytes = 0, HostPool *host_pool = nullptr);
+  explicit Ngram(const GgufModel &model, uint64_t cache_rows = 1u << 20, unsigned readers = kDefaultReaders,
+                 bool in_ram = false, unsigned loader_threads = 8, uint64_t huge_bytes = 0,
+                 HostPool *host_pool = nullptr);
   ~Ngram();
 
   // The 16 row ids for token t at a position whose two predecessors are p1 (just before) and p2 (kNoToken when

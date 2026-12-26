@@ -199,8 +199,9 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   cpu_ = std::make_unique<CpuExperts>(*pool_);
   info_.loader_threads = loader_threads();
   host_pool_ = std::make_unique<HostPool>();
-  ngram_ = std::make_unique<qwen_family::Ngram>(gguf_, 1u << 20, 128, opt_.ngram_in_ram, info_.loader_threads,
-                                   opt_.ngram_huge_bytes, host_pool_.get());
+  ngram_ = std::make_unique<qwen_family::Ngram>(
+      gguf_, 1u << 20, qwen_family::Ngram::kDefaultReaders, opt_.ngram_in_ram, info_.loader_threads,
+      opt_.ngram_huge_bytes, host_pool_.get());
   kv_tiles_ = opt_.max_ctx ? (opt_.max_ctx + kKvTileTokens - 1) / kKvTileTokens : 0;
   info_.ngram_in_ram = ngram_->in_ram();
   info_.ngram_cache_rows = ngram_->cache_rows();
