@@ -1,0 +1,200 @@
+// Pure value-struct kernel layout descriptors and selectors driven by ze::ArchProfile (ADR-0125).
+#pragma once
+
+#include <cctype>
+#include <cstdint>
+#include <string>
+
+#include "load/gguf.h"
+#include "models/shared/quant_ops.h"
+#include "moe_tile.h"
+#include "quant.h"
+#include "ze/arch.h"
+
+namespace engine::kernel_layout {
+
+namespace detail {
+
+inline std::string lower_label(uint32_t type) {
+  std::string s = ggml_type_label(type);
+  for (char &ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  return s;
+}
+
+}  // namespace detail
+
+struct GemmLayout {
+  std::string module;
+  const char *kernel = "gemm";
+  uint32_t tile_n = 128;
+  uint32_t tile_t = 64;
+  uint32_t local_x = 64;
+  uint32_t band = 0;
+
+  uint32_t groups_n(uint32_t n) const { return (n + tile_n - 1) / tile_n; }
+  uint32_t groups_t(uint32_t rows) const { return (rows + tile_t - 1) / tile_t; }
+};
+
+inline GemmLayout select_gemm(const ze::ArchProfile &arch, bool bf16, uint32_t n, uint32_t k, uint32_t rows,
+                              uint32_t tm = 8, uint32_t tn = 2, uint32_t sg = 4, bool qwen4_band_rule = false) {
+  GemmLayout g;
+  g.module = bf16 ? "gemm_bf16" : "gemm_f16";
+  if (tm != 8 || tn != 2) g.module += "_t" + std::to_string(tm) + "n" + std::to_string(tn);
+  if (sg != 4) g.module += "s" + std::to_string(sg);
+  g.tile_n = arch.vector_sg * tn * sg;
+  g.tile_t = 8 * tm;
+  g.local_x = arch.vector_sg * sg;
+  const uint64_t bytes = static_cast<uint64_t>(n) * k * 2;
+  g.band = qwen4_band_rule ? (bytes >= (4u << 20) && rows >= 512 ? 4u : 0u) : (bytes > (18u << 20) ? 4u : 0u);
+  return g;
+}
+
+inline GemmLayout select_nano_gemm(const ze::ArchProfile &arch, uint32_t n, uint32_t k, uint32_t rows) {
+  const bool small_n = n <= 128;
+  const bool small_t = rows <= 64;
+  const uint32_t tm = (small_n || small_t) ? 4u : 8u;
+  const uint32_t tn = small_n ? 1u : 2u;
+  GemmLayout g = select_gemm(arch, true, n, k, rows, tm, tn, 4u);
+  g.band = (!small_n && !small_t && n >= 512 && rows >= 128) ? 4u : 0u;
+  return g;
+}
+
+struct MvXmxLayout {
+  uint32_t ksplit = 4;
+  uint32_t local_x = 64;
+
+  uint32_t groups_n(uint32_t n) const { return (n + 15u) / 16u; }
+};
+
+inline MvXmxLayout select_mv_xmx(const ze::ArchProfile &arch, uint32_t rows, uint32_t fixed_ks = 0) {
+  const uint32_t ks = fixed_ks ? fixed_ks : (rows < 128 ? 16u : 4u);
+  return {ks, arch.vector_sg * ks};
+}
+
+inline MvXmxLayout select_nano_mv_xmx(const ze::ArchProfile &arch, uint32_t k, bool ordered) {
+  const uint32_t ks = ordered ? 1u : (k % 128u == 0u ? 8u : 4u);
+  return {ks, arch.vector_sg * ks};
+}
+
+struct QuantMatvecLayout {
+  std::string module;
+  std::string entry;
+  uint32_t lanes = 16;
+  uint32_t ksplit = 0;
+  uint32_t token_tiles = 0;
+  uint32_t local_x = 64;
+  uint32_t rows_per_wg = 4;
+
+  uint32_t groups_n(uint32_t rows) const {
+    return token_tiles ? rows / 4u : (rows + rows_per_wg - 1u) / rows_per_wg;
+  }
+};
+
+inline QuantMatvecLayout select_quant_matvec(const ze::ArchProfile &arch, uint32_t type, uint32_t k, uint32_t rows,
+                                             uint32_t width, uint32_t ks_max_rows = 512) {
+  QuantMatvecLayout out;
+  out.lanes = model_ops::lanes_for(type, k);
+  out.module = model_ops::mv_module(type, out.lanes, width);
+  const bool hpg_short = arch.prefer_hpg_short_matvec;
+  if (rows <= ks_max_rows && out.lanes == 8) {
+    out.ksplit = 4;
+    out.entry = model_ops::mv_ks_entry(type, width, hpg_short);
+    out.local_x = arch.vector_sg * out.ksplit;
+    out.rows_per_wg = 2;
+    return out;
+  }
+  const model_ops::MvEntry mv = model_ops::mv_entry(type, out.lanes, k, rows, width, hpg_short);
+  out.entry = mv.name;
+  out.token_tiles = mv.token_tiles;
+  out.local_x = 64;
+  out.rows_per_wg = mv.token_tiles ? 4u : 4u * (arch.vector_sg / out.lanes);
+  return out;
+}
+
+struct MoeDecodeLayout {
+  std::string module;
+  uint32_t rows_per_wg = 4;
+  uint32_t local_x = 64;
+};
+
+inline MoeDecodeLayout select_moe_decode(const ze::ArchProfile &arch, uint32_t type, uint32_t width, bool down) {
+  MoeDecodeLayout out;
+  out.module = model_ops::moe_module(type, width, down);
+  if (out.module.empty()) {
+    out.rows_per_wg = down ? 16u : 4u;
+    out.local_x = 64;
+    return out;
+  }
+  out.rows_per_wg = MOE_WG_ROWS;
+  const uint32_t per_sg = down ? MOE_DOWN_ROWS(type, width) : MOE_GU_ROWS(width);
+  out.local_x = arch.vector_sg * MOE_WG_ROWS / per_sg;
+  return out;
+}
+
+struct QgemmLayout {
+  std::string module;
+  uint32_t wg = 64;
+  bool wide = false;
+  bool banded = false;
+};
+
+inline QgemmLayout select_qgemm_gate_up(const ze::ArchProfile &arch, uint32_t type, uint32_t ff, uint32_t embd,
+                                        bool file_layout, bool is_spirv, bool has_wide_module = true) {
+  QgemmLayout out;
+  out.module = "qgemm_" + detail::lower_label(type) + (file_layout ? "_file" : "");
+  const bool wide_type =
+      file_layout ? (type == QT_IQ2_S) : (type == QT_IQ2_S || type == QT_IQ3_XXS || type == QT_IQ3_S);
+  if (arch.prefer_qgemm_wide && !is_spirv && ff == 320 && embd == 2560 && has_wide_module && wide_type) {
+    out.module += "_wide";
+    out.wg = 160;
+    out.wide = true;
+  }
+  return out;
+}
+
+inline QgemmLayout select_qgemm_down(const ze::ArchProfile &arch, uint32_t type, bool file_layout, bool allow_bands,
+                                     bool has_banded_module = true) {
+  QgemmLayout out;
+  out.module = "qgemm_" + detail::lower_label(type) + (file_layout ? "_file" : "");
+  const bool band_type = (type == QT_Q5_K || type == QT_Q6_K);
+  if (!file_layout && allow_bands && arch.prefer_qgemm_down_bands && has_banded_module && band_type) {
+    out.module += "_banded";
+    out.banded = true;
+  }
+  return out;
+}
+
+struct PromptAttnLayout {
+  uint32_t sub_groups = 16;
+  uint32_t local_x = 256;
+  uint32_t rows_per_wg = 1;
+};
+
+inline PromptAttnLayout select_prompt_attn(const ze::ArchProfile &arch, uint32_t nq_heads, uint32_t hp,
+                                           uint32_t default_xmx_sg) {
+  const uint32_t sg = (nq_heads == 16u) ? 16u : default_xmx_sg;
+  return {sg, arch.vector_sg * sg, sg / (hp / 8u)};
+}
+
+struct VisionAttnLayout {
+  uint32_t local_x = 16;
+  uint32_t rows_per_wg = 16;
+};
+
+inline VisionAttnLayout select_vision_attn(const ze::ArchProfile &arch) {
+  return {arch.vector_sg, 16u};
+}
+
+enum class GdnPromptMode { recurrent, chunked_wy };
+
+inline GdnPromptMode select_gdn_prompt(const ze::ArchProfile &arch, bool has_chunked_module) {
+  return (arch.supports_chunked_wy && has_chunked_module) ? GdnPromptMode::chunked_wy : GdnPromptMode::recurrent;
+}
+
+enum class HcCombineMode { fused, split_pair };
+
+inline HcCombineMode select_hc_combine(const ze::ArchProfile &arch) {
+  return arch.prefer_split_hc_combine ? HcCombineMode::split_pair : HcCombineMode::fused;
+}
+
+}  // namespace engine::kernel_layout

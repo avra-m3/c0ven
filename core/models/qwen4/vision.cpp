@@ -283,10 +283,10 @@ void Model::encode_image(const Image &im, float *out) {
   auto vk = [&](uint32_t c, const char *name) { return kernel(c, "qwen4_35b_vision", name); };
   auto gemm = [&](uint32_t c, const uint8_t *w, uint32_t n, uint32_t k, uint32_t ldw, const uint16_t *x, uint32_t ldx,
                   const uint32_t *ntok, uint32_t rows, float *y) {
-    const uint32_t band = (uint64_t)n * k * 2 > (18u << 20) ? 4 : 0;
-    cards_[c]->vc->list->launch(kernel(c, "gemm_bf16", "gemm"),
-                                {w, n, k, ldw, x, ldx, ntok, y, n, zero, zero, one, (uint16_t *)nullptr, band, zero, zero},
-                                (n + 127) / 128, (rows + 63) / 64, 1, 64);
+    const auto gl = kernel_layout::select_gemm(lib_->arch(c), true, n, k, rows);
+    cards_[c]->vc->list->launch(kernel(c, gl.module, gl.kernel),
+                                {w, n, k, ldw, x, ldx, ntok, y, n, zero, zero, one, (uint16_t *)nullptr, gl.band, zero, zero},
+                                gl.groups_n(n), gl.groups_t(rows), 1, gl.local_x);
   };
   // Card c takes windows [w0[c], w0[c + 1]): R[c] rows from row r0[c].
   std::vector<uint32_t> w0(C + 1), R(C), r0(C);
@@ -375,8 +375,9 @@ void Model::encode_image(const Image &im, float *out) {
           L.copy(V.v + pkv0, vv_host_ + pkv0, pbytes);
         }
       }
+      const auto va = kernel_layout::select_vision_attn(lib_->arch(c));
       L.launch(kernel(c, "qwen4_35b_vision_attn", "v_attn"), {V.q, R[c], V.k, V.v, N, scale, V.o}, kVHeads,
-               (R[c] + 15) / 16, 1, 16);
+               (R[c] + va.rows_per_wg - 1) / va.rows_per_wg, 1, va.local_x);
       if (C > 1) L.signal(ev(3, l, c));
       gemm(c, st + lo.out, kVD, kVD, kVD, V.o, kVD, nrows, R[c], V.y);
       L.launch(vk(c, "v_residual"), {V.x, V.y, Ly.bout, R[c]}, kVD / 64, R[c], 1, 64);

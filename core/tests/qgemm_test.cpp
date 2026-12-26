@@ -12,6 +12,7 @@
 #include "ggml.h"
 #include "load/gguf.h"
 #include "load/runs.h"
+#include "models/shared/kernel_layout.h"
 #include "moe_tile.h"
 #include "quant.h"
 #include "test_util.h"
@@ -166,11 +167,11 @@ int main() {
     auto *dW = static_cast<uint8_t *>(rt.alloc_device(card, buf.size() + QUANT_FILE_PAD));
     L.copy(dW, buf.data(), buf.size());
     uint64_t slot_bytes = buf.size();
-    std::string mod = "qgemm_" + lower(ggml_type_label(type)) + (file ? "_file" : "");
-    const bool wide = half == 320 && !lib.spirv(card) && rt.cards()[card].ip() == "20.1.0" &&
-                      (type == QT_IQ2_S || (!file && (type == QT_IQ3_S || type == QT_IQ3_XXS)));
-    const uint32_t wg = wide ? 160 : 64;
-    if (wide) mod += "_wide";
+    const std::string base = "qgemm_" + lower(ggml_type_label(type)) + (file ? "_file" : "");
+    const auto gl = kernel_layout::select_qgemm_gate_up(lib.arch(card), type, half, E, file, lib.spirv(card),
+                                                        lib.has_module(card, base + "_wide"));
+    const std::string &mod = gl.module;
+    const uint32_t wg = gl.wg;
     const uint32_t sig = quant_pairs_sigma(type);
     for (uint32_t hsig : {0u, 1u}) {  // h in its own order, or in sigma order for a down type that takes it
       std::fill(dOut, dOut + (size_t)nasg * half, 0x7e00);

@@ -474,14 +474,10 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     uint32_t yh = yhalf ? 1 : 0;
     const uint32_t *n = nt ? nt : &pplan_->n;
     if (!rows) rows = T;
-    std::string mod = bf16 ? "gemm_bf16" : "gemm_f16";
-    if (tm != 8 || tn != 2) mod += "_t" + std::to_string(tm) + "n" + std::to_string(tn);
-    if (sg != 4) mod += "s" + std::to_string(sg);
+    const auto gl = kernel_layout::select_gemm(lib_->arch(c), bf16, N, K, rows, tm, tn, sg, true);
     if (opt_.trace) L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
-    const uint32_t band = (uint64_t)N * K * 2 >= (4u << 20) && rows >= 512 ? 4 : 0;
-    L.launch(kernel(c, mod, "gemm"), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, band, y2_r0, y2_r1},
-             (N + kSgSize * tn * sg - 1) / (kSgSize * tn * sg), (rows + 8 * tm - 1) / (8 * tm), 1, kSgSize * sg, 1,
-             1, sig);
+    L.launch(kernel(c, gl.module, gl.kernel), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, gl.band, y2_r0, y2_r1},
+             gl.groups_n(N), gl.groups_t(rows), 1, gl.local_x, 1, 1, sig);
   };
   auto dense = [&](const Mat &m, const uint16_t *x, uint32_t ldx, void *y, uint32_t ldy, bool yhalf,
                    uint16_t *y2 = nullptr, ze_event_handle_t sig = nullptr, uint32_t y2_r0 = 0,
@@ -503,8 +499,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   // cards when peer access is available: card c keeps R for rows r0 .. r1 - 1 (prows_[c] of them) and sends the other
   // card its rows of the mixed x (event kMix). Without peer access, both cards compute every row (ADR-0080).
   const bool split = C > 1 && p2p_ && T >= kHcSplitRows;
-  const bool band_down = C == 2 && runs == 1 && T >= 1024 && T <= 4352 && !lib_->spirv(c) &&
-                         rt_->cards()[c].device_id == 0xe211;  // Arc Pro B60
+  const bool allow_bands = C == 2 && runs == 1 && T >= 1024 && T <= 4352 && !lib_->spirv(c);
   const bool fetch = T <= fetch_rows() && P.stage_cpu;  // the host fetches the uncached experts (fetch_experts)
   const uint32_t cpu_rows = fetch && T <= kFetchRows && P.xg_host ? kCpuRows : 0;
   const uint32_t half = split ? T / 2 : T;
@@ -679,7 +674,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.launch(kernel(c, attn_module, "p_attn_rows_merge"), {P.Q, card.nq, P.ncells, runs_p, P.apart, P.o16},
                card.nq, runs * PROMPT_SHORT_RUN, 1, shape_.att_key);
       // kh and vh hold one sequence: each long run converts its own, then attends.
-      const uint32_t xmx_rows = kAttXmxSubGroups / (P.hp / 8);
+      const auto pa = kernel_layout::select_prompt_attn(lib_->arch(c), card.nq, P.hp, kAttXmxSubGroups);
       for (uint32_t r = 0; r < runs; r++) {
         if (kv_staged_) {
           L.launch(q4("p_kv16_new"),
@@ -700,7 +695,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
         }
         L.launch(kernel(c, attn_module, "p_attn_xmx"),
                  {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
-                 (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
+                 (T + pa.rows_per_wg - 1) / pa.rows_per_wg, 1, pa.local_x);
       }
       uint16_t *p0_dst = peer_part(0);
       dense(Ly.o, P.o16, nqo, P.part, shape_.embd, true, p0_dst, sent(0), p0_dst ? peer_r0 : zero,
@@ -736,8 +731,9 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.launch(kernel(c, gm, "moe_gate_up_t"), {Ly.cache, Ly.slot_bytes, P.tiles_c, P.ntiles_c, ff, gbpr, Ly.up_off,
                                                 P.xg, E, E, P.hg, hsig, card.grids}, ff / 64, mt, 1, 64);
       uint32_t dbpr = ff / dqk;
-      const bool banded = band_down && (Ly.down_type == QT_Q5_K || Ly.down_type == QT_Q6_K);
-      L.launch(kernel(c, banded ? dm + "_banded" : dm, "moe_down_t"),
+      const auto dn = kernel_layout::select_qgemm_down(lib_->arch(c), Ly.down_type, false, allow_bands,
+                                                       lib_->has_module(c, dm + "_banded"));
+      L.launch(kernel(c, dn.module, "moe_down_t"),
                {Ly.cache, Ly.slot_bytes, Ly.down_off, P.tiles_c, P.ntiles_c, E, dbpr, zero, P.hg, ff, P.yg, card.grids},
                E / 64, mt, 1, 64);
     }

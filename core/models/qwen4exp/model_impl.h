@@ -9,6 +9,7 @@
 #include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/model.h"
 #include "models/shared/dflash_runtime.h"
+#include "models/shared/kernel_layout.h"
 #include "models/shared/quant_ops.h"
 #include "moe_tile.h"
 #include "quant.h"

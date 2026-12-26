@@ -96,11 +96,11 @@ void MQA::record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt,
     if (!s.prompt_context) throw std::invalid_argument("missing FP32 prompt context");
     list.launch(lib.get(card, "attention_bf16", "p_attn_fp32"),
                 {s.qt, cache.pages, cache.key, cache.value, h, h, 1u, selected.cells, selected.count, prompt,
-                 s.prompt_context, cache.npp}, 1, groups, 1, 256);
+                 s.prompt_context, cache.npp}, 1, groups, 1, lib.arch(card).vector_sg * 16u);
   } else {
     list.launch(lib.get(card, "attention_bf16", "p_attn_xmx"),
                 {s.qt, cache.pages, cache.key, cache.value, h, h, 1u, selected.cells, selected.count, prompt,
-                 s.context, cache.npp, cache.pool_cells}, 1, groups, 1, 256);
+                 s.context, cache.npp, cache.pool_cells}, 1, groups, 1, lib.arch(card).vector_sg * 16u);
   }
 }
 
@@ -131,7 +131,7 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     list.launch(lib.get(card, "common_r8", "mv_xmx_bf16_ks_qkv"),
                 {trunk.at(prefix + "wq.weight"), q, trunk.at(prefix + "wk.weight"), D, trunk.at(prefix + "wv.weight"), D,
                  E, input, counts, ksplit, s.query, s.key, s.value},
-                wgs, 1, 1, 16 * ksplit);
+                wgs, 1, 1, lib.arch(card).vector_sg * ksplit);
     list.launch(kernel("attn_store"),
                 {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step}, rows, 1, 1, D);
   } else {

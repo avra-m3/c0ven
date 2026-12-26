@@ -485,15 +485,11 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     uint32_t yh = yhalf ? 1 : 0;
     const uint32_t *n = nt ? nt : &pplan_->n;
     if (!rows) rows = T;
-    std::string mod = bf16 ? "gemm_bf16" : "gemm_f16";
-    if (tm != 8 || tn != 2) mod += "_t" + std::to_string(tm) + "n" + std::to_string(tn);
-    if (sg != 4) mod += "s" + std::to_string(sg);
+    const auto gl = kernel_layout::select_gemm(lib_->arch(dev), bf16, N, K, rows, tm, tn, sg, false);
     if (opt_.trace) L.label(std::string(bf16 ? "gemm_bf16 " : "gemm_f16 ") + std::to_string(N) + "x" + std::to_string(K));
-    const uint32_t band = (uint64_t)N * K * 2 > (18u << 20) ? 4 : 0;
     uint32_t y2_r1 = y2 ? rows : zero;
-    L.launch(kernel(dev, mod, "gemm"), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, band, zero, y2_r1},
-             (N + kSgSize * tn * sg - 1) / (kSgSize * tn * sg), (rows + 8 * tm - 1) / (8 * tm), 1, kSgSize * sg, 1,
-             1, sig);
+    L.launch(kernel(dev, gl.module, gl.kernel), {W, N, K, K, x, ldx, n, y, ldy, yh, mode, scale, y2, gl.band, zero, y2_r1},
+             gl.groups_n(N), gl.groups_t(rows), 1, gl.local_x, 1, 1, sig);
   };
   auto dense = [&](const Mat &m, const uint16_t *x, uint32_t ldx, void *y, uint32_t ldy, bool yhalf,
                    uint16_t *y2 = nullptr, ze_event_handle_t sig = nullptr) {
@@ -633,11 +629,13 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     auto sent = [&](uint32_t which) { return C > 1 ? (*pevents_)[pev(kEx, 2 * l + which, c)] : nullptr; };
     if (!Ly.attn) {
       const uint32_t nch = card.nch, nvo = card.nvh * shape_.gdn_d;
-      const bool hpg = rt_->cards()[dev].is_hpg();
+      const bool chunked_wy =
+          kernel_layout::select_gdn_prompt(lib_->arch(dev), lib_->has_module(dev, "qwen4exp_gdn_chunk")) ==
+          kernel_layout::GdnPromptMode::chunked_wy;
       dense(Ly.qkv, P.x16, shape_.embd, P.m, nch, false);
-      dense(Ly.z, P.x16, shape_.embd, hpg ? (void *)P.z : (void *)P.z16, nvo, !hpg);
+      dense(Ly.z, P.x16, shape_.embd, chunked_wy ? (void *)P.z16 : (void *)P.z, nvo, chunked_wy);
       gemm(true, Ly.ab, 2 * card.nvh, shape_.embd, P.xb, shape_.embd, P.ab, 2 * card.nvh, false, 0, one, nullptr, 4, 1);
-      if (hpg) {
+      if (!chunked_wy) {
         L.launch(q4("p_gdn_conv"), {P.m, Ly.conv, Ly.conv_state, Ly.conv_stride, nch, runs_p, P.u}, (nch + 63) / 64, T,
                  1, 64);
         L.launch(q4("p_gdn_conv_save"), {P.m, Ly.conv_state, Ly.conv_stride, nch, runs_p}, (nch + 63) / 64, 1, runs,
@@ -738,7 +736,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       }
       L.launch(kernel(dev, "qwen4exp_attn", "p_attn_rows_merge"), {P.Q, card.nq, P.ncells, runs_p, P.apart, P.o16},
                card.nq, runs * PROMPT_SHORT_RUN, 1, shape_.att_key);
-      const uint32_t xmx_rows = kAttXmxSubGroups / (P.hp / 8);
+      const auto pa = kernel_layout::select_prompt_attn(lib_->arch(dev), card.nq, P.hp, kAttXmxSubGroups);
       for (uint32_t r = 0; r < runs; r++) {
         if (kv_staged_) {
           L.launch(q4("p_kv16_new"),
@@ -759,7 +757,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
         }
         L.launch(kernel(dev, "qwen4exp_attn", "p_attn_xmx"),
                  {P.qt, P.Q, P.kh, P.vh, card.nq, P.hp, card.nkv, P.cells, P.ncells, run(r), P.o16}, 1,
-                 (T + xmx_rows - 1) / xmx_rows, 1, 16 * kAttXmxSubGroups);
+                 (T + pa.rows_per_wg - 1) / pa.rows_per_wg, 1, pa.local_x);
       }
       dense(Ly.o, P.o16, nqo, P.part, shape_.embd, true, peer_part(0), sent(0));
     }
@@ -787,13 +785,12 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     for (auto &ch : dm) ch = (char)std::tolower(ch);
     const uint32_t E = shape_.embd, ff = card.ff;
     uint8_t *stage = P.stage + ((l - card.l0) % 2) * P.stage_slot;
-    const bool wide = ff == 320 && E == 2560 && !lib_->spirv(dev) && rt_->cards()[dev].ip() == "20.1.0";
     if (Ly.cache) {
-      const bool use_wide = wide && (Ly.gu_type == QT_IQ2_S || Ly.gu_type == QT_IQ3_XXS || Ly.gu_type == QT_IQ3_S);
-      const uint32_t wg = use_wide ? 160 : 64;
-      L.launch(kernel(dev, use_wide ? gm + "_wide" : gm, "moe_gate_up_t"),
+      const auto gu = kernel_layout::select_qgemm_gate_up(lib_->arch(dev), Ly.gu_type, ff, E, false, lib_->spirv(dev),
+                                                          lib_->has_module(dev, gm + "_wide"));
+      L.launch(kernel(dev, gu.module, "moe_gate_up_t"),
                {Ly.cache, Ly.slot_bytes, P.tiles_c, P.ntiles_c, ff, gbpr, Ly.up_off, P.xg, E, E, P.hg, hsig, card.grids},
-               ff / wg, mt, 1, wg);
+               ff / gu.wg, mt, 1, gu.wg);
       uint32_t dbpr = ff / dqk;
       L.launch(kernel(dev, dm, "moe_down_t"), {Ly.cache, Ly.slot_bytes, Ly.down_off, P.tiles_c, P.ntiles_c, E, dbpr,
                                                zero, P.hg, ff, P.yg, card.grids}, E / 64, mt, 1, 64);
@@ -805,11 +802,11 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     if (P.stage_slot) L.wait({(*pevents_)[pev(kStaged, l, c)]});
     if (cpu_rows) L.wait({(*pevents_)[pev(kCpu, l, c)]});
     if (!hl.pieces.empty()) {
-      const bool use_wide = wide && Ly.gu_type == QT_IQ2_S;
-      const uint32_t wg = use_wide ? 160 : 64;
-      L.launch(kernel(dev, gm + (use_wide ? "_file_wide" : "_file"), "moe_gate_up_t"),
+      const auto gu = kernel_layout::select_qgemm_gate_up(lib_->arch(dev), Ly.gu_type, ff, E, true, lib_->spirv(dev),
+                                                          lib_->has_module(dev, gm + "_file_wide"));
+      L.launch(kernel(dev, gu.module, "moe_gate_up_t"),
                {stage, hl.stg_bytes, P.tiles_s, P.ntiles_s, ff, gbpr, hl.stg_up_off, P.xg, E, E, P.hg, hsig, card.grids},
-               ff / wg, mt, 1, wg);
+               ff / gu.wg, mt, 1, gu.wg);
       const bool part = hl.down_parts > 1;
       uint32_t dbpr = (part ? ff : shape_.ff) / dqk, b0 = part ? 0 : c * ff / dqk;
       L.launch(kernel(dev, dm + "_file", "moe_down_t"), {stage, hl.stg_bytes, hl.stg_down_off, P.tiles_s, P.ntiles_s,

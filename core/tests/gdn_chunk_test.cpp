@@ -26,8 +26,9 @@ static double abs_error(double got, double want, const char *tensor, size_t i) {
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
   ze::Runtime rt;
-  if (rt.cards()[0].is_hpg()) return test::skip("chunked FP16 XMX GDN requires Xe2");
   ze::Library lib(rt);
+  if (!lib.has_module(0, "qwen4exp_gdn_chunk"))
+    return test::skip("chunked FP16 XMX GDN module unavailable for this card");
   ze::List list(rt, 0, ze::List::immediate);
 
   ze_kernel_handle_t k_conv = lib.get(0, "qwen4exp_gdn_chunk", "p_gdn_conv_norm_f16");

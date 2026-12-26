@@ -36,7 +36,9 @@ void GDP::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
     mv("w_decay.weight", h, E, input, s.a, h);
     mv("w_beta.weight", h * updates, E, input, s.b, h * updates);
   }
-  const bool use_wy = prompt && rows >= 32 && s.wy_u16 && s.wy_max_chunks;
+  const bool use_wy = prompt && rows >= 32 && s.wy_u16 && s.wy_max_chunks &&
+                      kernel_layout::select_gdn_prompt(lib.arch(card), lib.has_module(card, "gdp_chunk")) ==
+                          kernel_layout::GdnPromptMode::chunked_wy;
   auto *norm = weight("o_norm.weight") + card * v * sizeof(uint16_t);
   const bool fused_decode = !prompt;
   if (fused_decode) {
