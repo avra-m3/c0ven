@@ -495,11 +495,10 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   bool share_ = false;
   uint64_t blk_ = 0;              // a block's bytes
   uint32_t kv_own_ = 0;           // pages [0, kv_own_) backed on every card once the queued maps are made
-  uint32_t kv_mapped_ = 0;        // pages [0, kv_mapped_) backed on every card now
   uint32_t kv_want_ = 0;          // the pages the last plan had in use
   uint32_t kv_margin_ = 0;        // pages backed ahead of use
   // The ring regions (streamed: K and V) are counted in ring pages, as the pool regions in pool pages.
-  uint32_t ring_own_ = 0, ring_mapped_ = 0, ring_want_ = 0;
+  uint32_t ring_own_ = 0, ring_want_ = 0;
   std::chrono::steady_clock::time_point ring_over_{};  // since when the ring holds more than wanted (swap_round)
   static constexpr std::chrono::seconds kRingIdle{300};
   std::vector<uint64_t> kv_unit_; // per KV region: bytes a page, or a local page (kv_div_ = the cards)
@@ -510,12 +509,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::vector<Evict> evict_next_;
   uint32_t evict_to_ = 0;         // the pages evict_next_ backs
   uint32_t ring_to_ = 0;          // and the ring pages
-  std::vector<VmOp> vm_ops_;      // queued, in order
-  std::thread remap_bg_;          // making a batch of them beside the steps
-  std::atomic<bool> remap_end_{false};
-  std::string remap_err_;
-  uint32_t remap_to_ = 0;         // kv_own_ when the batch began: kv_mapped_ once it ends
-  uint32_t ring_remap_to_ = 0;    // and ring_own_
+  shared::VmRemapper<ze_physical_mem_handle_t> vm_remap_;
   uint32_t copy_count_ = 0;  // the copies of the prompt path's staging list
   std::vector<std::unique_ptr<ze::List>> next_copies_;  // a card each: recorded behind a round, for the staging after it
   uint32_t next_copy_count_ = 0;

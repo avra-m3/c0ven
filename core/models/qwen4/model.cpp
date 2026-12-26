@@ -785,7 +785,7 @@ Model::~Model() {
   wait_commit();
   if (swap_bg_.joinable()) swap_bg_.join();
   if (move_bg_.joinable()) move_bg_.join();
-  if (remap_bg_.joinable()) remap_bg_.join();
+  vm_remap_.join();
 }
 
 const GgufTensor &Model::src(const std::string &name) {

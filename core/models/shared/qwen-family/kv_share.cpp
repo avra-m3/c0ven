@@ -171,7 +171,7 @@ void Model::share_cards(bool first, const std::vector<uint64_t> &budget, const s
 // Layer l's cache on a card at `blocks` blocks past its fixed part: blocks from the spare ones, or back to them. The
 // maps are queued (run_vm).
 void Model::map_cache(Card &card, uint32_t l, size_t blocks) {
-  shared::vm_resize_region(card.cache[l], card.spare, blk_, blocks, vm_ops_, "map_cache");
+  shared::vm_resize_region(card.cache[l], card.spare, blk_, blocks, vm_remap_.ops(), "map_cache");
 }
 
 // The pool's pages [0, pages) and the ring's [0, ring) backed on every card, from the spare blocks; the maps queued
@@ -184,7 +184,7 @@ void Model::grow_kv(uint32_t pages, uint32_t ring) {
       Region &r = card->kv[x];
       if (!r.va) continue;
       const size_t want = kv_blocks_for(x, kv_level(x, pages, ring));
-      if (r.blocks.size() < want) shared::vm_resize_region(r, card->spare, blk_, want, vm_ops_, "grow_kv");
+      if (r.blocks.size() < want) shared::vm_resize_region(r, card->spare, blk_, want, vm_remap_.ops(), "grow_kv");
     }
   own_levels();
 }
@@ -222,7 +222,7 @@ void Model::shrink_kv(uint32_t pages, uint32_t ring) {
       if (!r.va) continue;
       const size_t want = kv_blocks_for(x, kv_level(x, pages, ring));
       if (r.blocks.size() > want)
-        gave |= shared::vm_resize_region(r, card->spare, blk_, want, vm_ops_, "shrink_kv");
+        gave |= shared::vm_resize_region(r, card->spare, blk_, want, vm_remap_.ops(), "shrink_kv");
     }
   if (!gave) return;
   own_levels();
@@ -416,7 +416,7 @@ void Model::kv_need(uint32_t in_use, uint32_t resident) {
   if (!share_) return;
   kv_want_ = std::min(in_use, kv_pages_);
   ring_want_ = std::min(resident, kv_res_);
-  auto backed = [&] { return kv_want_ <= kv_mapped_ && ring_want_ <= ring_mapped_; };
+  auto backed = [&] { return kv_want_ <= vm_remap_.kv_mapped() && ring_want_ <= vm_remap_.ring_mapped(); };
   reap_remap();
   if (!backed()) finish_remap();
   if (!backed()) {
@@ -452,7 +452,7 @@ void Model::kv_ahead() {
 
 // The ring's size on the cards follows the pages backed now.
 void Model::ring_sync() {
-  if (kv_res_ && share_) ring_resize(ring_mapped_);
+  if (kv_res_ && share_) ring_resize(vm_remap_.ring_mapped());
 }
 
 uint32_t Model::experts_cached() const {
@@ -464,58 +464,22 @@ uint32_t Model::experts_cached() const {
 // The queued maps in order, after the last batch: now, or beside the steps on their own thread. Pages leaving the
 // pool are not backed from now; pages joining it once the batch ends.
 void Model::run_vm(bool beside) {
-  finish_remap();
-  kv_mapped_ = std::min(kv_mapped_, kv_own_);
-  ring_mapped_ = std::min(ring_mapped_, ring_own_);
-  if (vm_ops_.empty()) {
-    kv_mapped_ = kv_own_;
-    ring_mapped_ = ring_own_;
-    return;
-  }
-  std::vector<VmOp> ops = std::move(vm_ops_);
-  vm_ops_.clear();
-  auto run = [this](const std::vector<VmOp> &v) {
-    for (const VmOp &op : v)
-      if (op.block) rt_->vm_map(op.va, blk_, op.block);
-      else rt_->vm_unmap(op.va, blk_);
-  };
-  if (!beside) {
-    run(ops);
-    kv_mapped_ = kv_own_;
-    ring_mapped_ = ring_own_;
-    return;
-  }
-  remap_to_ = kv_own_;
-  ring_remap_to_ = ring_own_;
-  remap_end_ = false;
-  remap_bg_ = std::thread([this, run, ops = std::move(ops)] {
-    const auto t0 = std::chrono::steady_clock::now();
-    try {
-      run(ops);
-      std::fprintf(stderr, "engine: %zu blocks mapped or unmapped beside the steps in %.1f ms\n", ops.size(),
-                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
-    } catch (const std::exception &ex) {
-      remap_err_ = ex.what();
-    }
-    remap_end_ = true;
-  });
+  vm_remap_.run(
+      kv_own_, ring_own_, beside,
+      [this](const VmOp &op) {
+        if (op.block)
+          rt_->vm_map(op.va, blk_, op.block);
+        else
+          rt_->vm_unmap(op.va, blk_);
+      },
+      [](size_t n, double ms) {
+        std::fprintf(stderr, "engine: %zu blocks mapped or unmapped beside the steps in %.1f ms\n", n, ms);
+      });
 }
 
-void Model::finish_remap() {
-  if (!remap_bg_.joinable()) return;
-  remap_bg_.join();
-  kv_mapped_ = remap_to_;
-  ring_mapped_ = ring_remap_to_;
-  if (!remap_err_.empty()) {
-    std::string err = std::move(remap_err_);
-    remap_err_.clear();
-    throw std::runtime_error("moving the KV split's blocks: " + err);
-  }
-}
+void Model::finish_remap() { vm_remap_.finish(); }
 
-void Model::reap_remap() {
-  if (remap_bg_.joinable() && remap_end_) finish_remap();
-}
+void Model::reap_remap() { vm_remap_.reap(); }
 
 // A change of the split, on stderr: t0, when given, the time it took from.
 void Model::log_share(const char *why, std::chrono::steady_clock::time_point t0) {

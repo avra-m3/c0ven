@@ -124,7 +124,7 @@ uint32_t Model::apply_round() {
       while (cache_slots(l, b) <= (uint32_t)top[l]) b++;
       for (uint32_t c = 0; c < group_width(g); c++) map_cache(group_card(g, c), l, b);
     }
-    if (!vm_ops_.empty()) run_vm(false);
+    if (!vm_remap_.empty()) run_vm(false);
     for (size_t idx = 0; idx < applied; idx++) {
       const SwapPlan &w = swap_next_[idx];
       const uint32_t g = layer_group_[w.l], W = group_width(g);

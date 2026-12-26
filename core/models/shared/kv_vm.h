@@ -143,6 +143,10 @@ class VmRemapper {
     if (bg_.joinable() && done_) finish();
   }
 
+  void join() {
+    if (bg_.joinable()) bg_.join();
+  }
+
  private:
   std::vector<VmOp<BlockHandle>> ops_;
   uint32_t kv_mapped_ = 0, ring_mapped_ = 0;
