@@ -25,7 +25,7 @@ __all__ = [
 ]
 
 MAX_SERVE_CARDS = 2
-SUPPORTS_KV_DISK: bool = False
+SUPPORTS_KV_DISK: bool = True
 
 # shared/quant.h: both physical planes belong to a single packed format.
 _TYPE = {"BF16": 30, "F32": 0, "U8": 256}
