@@ -40,7 +40,7 @@ flowchart TB
         abi[/"engine_api.h · C ABI"\]
         et["C++ · engine thread<br/>runs plans · samples · drafts · swaps"]
         workers{{"15 expert workers"}}
-        readers{{"127 n-gram readers"}}
+        readers{{"31 n-gram workers"}}
         sched --> abi --> et
         et --- workers
         et --- readers
@@ -615,9 +615,9 @@ Per layer, each card:
 7. Exchange 2: the experts' partial sums, then the hyper-connection combine.
 
 Layer 1 waits for the n-gram rows, which the host reads while the cards run layer 0
-([MODEL_IO.md, 1.2](spec/MODEL_IO.md#12-the-n-gram-embedding-ple)). After the last layer each card computes its half
-of the vocabulary's logits and returns its 64 largest. Logits never leave the cards. The host merges both cards'
-candidates and samples.
+([MODEL_IO.md, 1.2](spec/MODEL_IO.md#12-the-n-gram-embedding-ple)). The caller and 31 workers can read up to
+32 rows at once. After the last layer each card computes its half of the vocabulary's logits and returns its
+64 largest. Logits never leave the cards. The host merges both cards' candidates and samples.
 
 The host takes part in every step. It embeds the rows, reads the n-gram rows, serves the misses, and samples before
 the next step starts ([ADR-0027](adr/0027-the-c-abi-as-the-core-was-optimised.md), item 1).

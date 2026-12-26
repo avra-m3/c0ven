@@ -16,7 +16,7 @@ int main() {
   if (path.empty()) return test::skip("the IQ3_S file is not in FLASH_MODEL_DIR");
   GgufModel model(path);
   Ngram file(model);
-  Ngram ram(model, 1u << 20, 128, true);
+  Ngram ram(model, 1u << 20, Ngram::kDefaultReaders, true);
   if (file.in_ram() || !ram.in_ram()) {
     std::fprintf(stderr, "FAIL: in_ram does not say where the table is\n");
     return 1;
