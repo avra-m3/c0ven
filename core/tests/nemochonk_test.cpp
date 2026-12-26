@@ -13,11 +13,45 @@
 
 #include "load/direct.h"
 #include "load/safetensors.h"
+#include "models/nemochonk/residency.h"
 #include "models/nemochonk/weights.h"
 #include "quant.h"
 #include "test_util.h"
 
 namespace {
+
+void splits(const engine::nemochonk::Weights &weights) {
+  using namespace engine::nemochonk;
+  auto check = [&](SplitTensor d, bool valid) {
+    auto name = d.name;
+    if (name.ends_with("_scale")) name.resize(name.size() - 6);
+    try {
+      check_split(d, weights.tensors.at(name));
+      EXPECT(valid, "accepted invalid %s split: %lu %lu %lu", d.name.c_str(), d.rows, d.row_bytes, d.stride);
+    } catch (const std::invalid_argument &) {
+      EXPECT(!valid, "rejected valid %s split", d.name.c_str());
+    }
+  };
+  check({"layers.5.gate.weight", 1, 3145728, 3145728}, true);
+  check({"layers.5.gate.weight", 1, 1572864, 1572864}, false);
+  check({"layers.5.attention.wk.weight", 1, 1572864, 1572864}, true);
+  check({"layers.0.attention.wk.weight", 1, 28311552, 28311552}, true);
+  check({"layers.0.attention.wk.weight", 1, 56623104, 56623104}, false);
+  check({"tok_embeddings.weight", 262144, 3072, 6144}, true);
+  check({"tok_embeddings.weight", 1, 805306368, 805306368}, false);
+  check({"output.weight", 262144, 3072, 6144}, false);
+  for (const std::string prefix : {"layers.5.", "mtp_layers.0."}) {
+    const auto base = prefix + "experts.0.";
+    check({base + "w1.weight", 1, 786432, 786432}, true);
+    check({base + "w1.weight_scale", 1, 49152, 49152}, true);
+    check({base + "w2.weight", 768, 1024, 2048}, true);
+    check({base + "w2.weight_scale", 768, 64, 128}, true);
+    check({base + "w1.weight", 4096, 192, 384}, false);
+    check({base + "w1.weight_scale", 4096, 12, 24}, false);
+    check({base + "w2.weight", 1, 786432, 786432}, false);
+    check({base + "w2.weight_scale", 1, 49152, 49152}, false);
+  }
+}
 
 bool rejected(const engine::SafetensorsSource &source, bool draft, const std::string &key) {
   try {
@@ -134,6 +168,7 @@ int main() {
   EXPECT(counts[QT_F32] == 28 && bytes[QT_F32] == 57344, "wrong router inventory");
   check_expert(weights, dir);
   const auto draft = engine::nemochonk::load_weights(path, true);
+  splits(draft);
   uint64_t physical = 0, payload = 0;
   for (const auto &[name, w] : draft.tensors) {
     if (!name.starts_with("mtp_")) continue;

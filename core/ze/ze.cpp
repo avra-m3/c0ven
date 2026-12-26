@@ -22,6 +22,7 @@
 #include <iterator>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 namespace engine::ze {
 
@@ -446,6 +447,26 @@ Library::Library(Runtime &rt) : rt_(rt), dir_(build_path(ENGINE_KERNEL_DIR)) {
   }
 }
 
+bool PeerAccess::enabled(const std::function<bool(std::string *)> &probe) {
+  if (!result_) {
+    if (env_override("ENGINE_NO_P2P", false)) {
+      std::fprintf(stderr, "engine: peer access disabled by ENGINE_NO_P2P; exchanges go through host memory\n");
+      result_ = false;
+    } else {
+      std::string why;
+      result_ = probe(&why);
+      if (!*result_)
+        std::fprintf(stderr, "engine: no peer access between cards 0 and 1 (%s); exchanges go through host memory\n",
+                     why.c_str());
+    }
+  }
+  return *result_;
+}
+
+bool Library::peer_access() {
+  return rt_.ncards() == 2 && peer_.enabled([&](std::string *why) { return rt_.peer_access(0, 1, this, why); });
+}
+
 ze_kernel_handle_t Library::get(uint32_t card, const std::string &module, const std::string &name) {
   auto &m = modules_[{card, module}];
   if (!m) {
@@ -798,10 +819,8 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
   struct Guard {
     Runtime *rt;
     void *p[4] = {};
-    ~Guard() {
-      if (stuck) return;
-      for (void *x : p)
-        if (x) rt->free(x);
+    ~Guard() noexcept {
+      for (void *x : p) rt->release(x, "peer probe");
     }
   } guard{this};
   auto *hsrc = static_cast<uint8_t *>(guard.p[0] = alloc_host(kBytes));
@@ -821,7 +840,7 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
     if (!check_peer_probe(r, tag + "zeFenceHostSynchronize", why, true)) return false;
     return true;
   };
-  for (int dir = 0; dir < 2; dir++) {
+  auto kernel_write = [&](int dir) {
     const uint32_t s = dir ? b : a, d = dir ? a : b;
     void *pd = dir ? pa : pb;
     const std::string tag = "peer kernel write card " + std::to_string(s) + " -> " + std::to_string(d) + ": ";
@@ -847,8 +866,9 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
     const auto *got = reinterpret_cast<const uint32_t *>(hdst);
     for (uint32_t i = 0; i < kWords; i++)
       if (got[i] != i + bias) return fail(tag + "read back wrong values");
-  }
-  for (int dir = 0; dir < 2; dir++) {
+    return true;
+  };
+  auto peer_copy = [&](int dir) {
     const uint32_t s = dir ? b : a, d = dir ? a : b;
     void *ps = dir ? pb : pa, *pd = dir ? pa : pb;
     const std::string tag = "peer copy card " + std::to_string(s) + " -> " + std::to_string(d) + ": ";
@@ -865,8 +885,12 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
     up_d.copy(hdst, pd, kBytes);
     up_d.synchronize();
     if (std::memcmp(hsrc, hdst, kBytes) != 0) return fail(tag + "read back wrong bytes");
-  }
-  return true;
+    return true;
+  };
+  const bool ok = kernel_write(0) && kernel_write(1) && peer_copy(0) && peer_copy(1);
+  // Both verdicts let load continue. Propagate device loss before either can be cached.
+  for (void *&p : guard.p) free(std::exchange(p, nullptr));
+  return ok;
 }
 
 // ListProfile's synchronize() waits, when one is active on this thread.
