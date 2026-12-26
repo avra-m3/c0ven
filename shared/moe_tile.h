@@ -39,4 +39,6 @@ SHARED_ASSERT(sizeof(MoeGroup) == 40, "MoeGroup layout");
 #define MOE_GU_ROWS(a) ((a) <= 2 ? 4 : 2)
 #define MOE_DOWN_ROWS(type, a) ((type) == QT_Q2_0 && (a) <= 2 ? 8 : 4)
 
+#define MXFP4_HEAD_TOKENS 8  // accumulators per output row in mv_mxfp4_head
+
 #endif
