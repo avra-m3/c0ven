@@ -128,7 +128,7 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     D.ctx_lists[W] = std::move(list);
     return;
   }
-  const uint32_t key = df_key(W, Wh);
+  const uint32_t key = shared::df_block_key(W, Wh);
   if (opt_.trace) {
     D.trace[key] = static_cast<uint64_t *>(rt_->alloc_host(8192 * 8));
     L.trace(D.trace[key], 8192);
