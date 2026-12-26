@@ -143,6 +143,7 @@ struct Model::DfCard {
   uint32_t *token_ids = nullptr;
   uint32_t nq = 0, nkv = 0, ff = 0;
   uint16_t *fc = nullptr;
+  uint8_t *mxfp4_head = nullptr;
   float *hnorm = nullptr, *norm = nullptr;
   struct Layer {
     float *in_norm = nullptr, *post_norm = nullptr, *qn = nullptr, *kn = nullptr;
