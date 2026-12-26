@@ -1,0 +1,93 @@
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <numeric>
+#include <span>
+#include <vector>
+
+#include "models/shared/kv_share_vm.h"
+
+namespace {
+void check(bool ok, const char *msg) {
+  if (!ok) {
+    std::fprintf(stderr, "FAIL: %s\n", msg);
+    std::abort();
+  }
+}
+}  // namespace
+
+int main() {
+  using engine::shared::KvShareVm;
+  using engine::shared::VmRegion;
+  constexpr uint64_t kBlk = 2ull << 20;  // 2 MiB
+  constexpr uint32_t kLayers = 2, kExperts = 8, kCap = 128;
+
+  KvShareVm<uint64_t> vm;
+  vm.blk = kBlk;
+  vm.max_experts = kExperts;
+  vm.slot_bytes = {1ull << 20, 1ull << 20};  // 2 experts per 2 MiB block
+  // 2 KV regions, 1 MiB per page (div 1): fixed backs 2 pages (2 MiB = 1 block), dynamic holds up to 126 more.
+  vm.kv_specs = {{1ull << 20, 1, kCap}, {1ull << 20, 1, kCap}};
+  vm.cards.resize(2);
+  uint64_t next_h = 1;
+  for (size_t c = 0; c < 2; ++c) {
+    auto &cr = vm.cards[c];
+    for (size_t x = 0; x < 2; ++x) {
+      VmRegion<uint64_t> r;
+      r.va = reinterpret_cast<uint8_t *>(0x10000000ull + (c * 0x1000000ull) + (x * 0x100000ull));
+      r.fixed = 2 * kBlk;  // 4 pages fixed
+      cr.kv.push_back(r);
+    }
+    for (uint32_t l = 0; l < kLayers; ++l) {
+      VmRegion<uint64_t> r;
+      r.va = reinterpret_cast<uint8_t *>(0x20000000ull + (c * 0x1000000ull) + (l * 0x100000ull));
+      r.fixed = kBlk;  // 2 floor experts fixed
+      cr.cache.push_back(r);
+    }
+    for (int i = 0; i < 6; ++i) cr.spare.push_back(next_h++);
+  }
+  const size_t total0 = vm.total_blocks(0);
+  check(total0 == 6 && vm.total_blocks(1) == 6, "initial block conservation");
+  check(vm.own_pages() == 4, "fixed KV pages backed");
+
+  // 1. Grow KV to 6 pages (needs 2 blocks per region = 4 blocks total).
+  check(vm.grow_kv(6), "grow_kv moved blocks");
+  check(vm.own_pages() == 6 && vm.spare_blocks() == 4, "KV grew to 6 pages");
+  check(vm.total_blocks(0) == total0 && vm.total_blocks(1) == total0, "block conservation after grow");
+
+  // 2. Shrink KV back to 4 pages -> 4 blocks return to spare (total 6 spare).
+  check(vm.shrink_kv(4), "shrink_kv returned blocks");
+  check(vm.own_pages() == 4 && vm.spare_blocks() == 6, "KV shrunk back to 4");
+
+  // 3. Refill caches using spare blocks.
+  std::vector<int32_t> s0 = {0, 1, -1, -1, -1, -1, -1, -1};
+  std::vector<int32_t> s1 = {0, 1, -1, -1, -1, -1, -1, -1};
+  std::vector<uint32_t> u0 = {2, 3, 4, 5}, u1 = {2, 3, 4, 5};
+  std::vector<std::span<const int32_t>> slots = {s0, s1};
+  std::vector<std::span<const uint32_t>> uncached = {u0, u1};
+  std::vector<float> use = {
+      10, 10, 9, 8, 1, 1, 0, 0,
+      10, 10, 7, 6, 5, 4, 0, 0,
+  };
+  const auto refills = vm.plan_refills(use, slots, uncached, 6);
+  check(!refills.empty(), "refills planned from spare");
+  for (const auto &rf : refills) {
+    vm.map_cache_for_slot(rf.layer, rf.slot);
+    (rf.layer == 0 ? s0 : s1)[rf.expert] = rf.slot;
+  }
+  check(vm.total_blocks(0) == total0 && vm.total_blocks(1) == total0, "block conservation after refill");
+
+  // 4. Reclaim KV for 8 pages (needs 4 blocks across 2 regions > spare after refill).
+  const auto evicts = vm.plan_evict_for_kv(8, use, slots);
+  check(!evicts.empty(), "evictions planned to grow KV");
+  vm.commit_evict_unmap(evicts, 8);
+  check(vm.own_pages() == 8, "KV reclaimed to 8 pages");
+  check(vm.total_blocks(0) == total0 && vm.total_blocks(1) == total0, "block conservation after evict+grow");
+
+  // Apply ops cleanly.
+  vm.remapper.run(8, 0, false, [](const auto &) {});
+  check(vm.remapper.empty() && vm.remapper.kv_mapped() == 8, "remapper flushed");
+
+  std::printf("kv_share_vm_test: ok\n");
+  return 0;
+}
