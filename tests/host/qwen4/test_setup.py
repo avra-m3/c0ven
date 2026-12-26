@@ -160,7 +160,9 @@ def test_qwen4_plan_refuses_the_flash_next_mtp_router():
 
 
 def test_qwen4_plan_refuses_the_flash_next_dflash_width(tmp_path: Path):
-    header = json.dumps({"layers.0.self_attn.k_proj.weight": {"shape": [512, 2560]}}).encode()
+    header = json.dumps(
+        {"layers.0.self_attn.k_proj.weight": {"dtype": "BF16", "shape": [512, 2560], "data_offsets": [0, 0]}}
+    ).encode()
     (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
     (tmp_path / "config.json").write_text(json.dumps({"hidden_size": 2560}))
     with pytest.raises(PlanError, match=r"hidden_size 2560 .* Qwen4.*2048"):
@@ -196,7 +198,10 @@ def test_dflash_layers_add_split_fp16_rings(tmp_path: Path, cards: int):
     options = plan_options(cards=cards, context=4096, slots=2)
 
     def working(layers: int) -> int:
-        shapes = {f"layers.{i}.self_attn.k_proj.weight": {"shape": [256, 2048]} for i in range(layers)}
+        shapes = {
+            f"layers.{i}.self_attn.k_proj.weight": {"dtype": "BF16", "shape": [256, 2048], "data_offsets": [0, 0]}
+            for i in range(layers)
+        }
         header = json.dumps(shapes).encode()
         (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
         _, mp = setup.open_config(None, options, draft=tmp_path)
