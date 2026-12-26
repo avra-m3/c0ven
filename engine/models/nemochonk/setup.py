@@ -74,7 +74,7 @@ def _tekken_ids(model: Path | None) -> dict[str, int]:
             rank = row.get("rank")
             if isinstance(name, str) and name in ids and isinstance(rank, int):
                 ids[name] = rank
-    except (OSError, ValueError, TypeError):
+    except OSError, ValueError, TypeError:
         return dict(_TEKKEN_V15)
     return ids
 
