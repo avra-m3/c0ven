@@ -68,7 +68,7 @@ def test_dflash_discovery_and_header_reading(tmp_path: Path) -> None:
     )
     assert classify_draft_dir(df) is DraftKind.DFLASH_PARTIAL
     assert find_dflash_dir(model) is None
-    with pytest.raises(FileNotFoundError, match="missing config.json"):
+    with pytest.raises(FileNotFoundError, match=r"missing config\.json"):
         read_shapes(df)
 
     # Complete DFlash wins over MTP manifest.
