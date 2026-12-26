@@ -67,9 +67,10 @@ int main() {
           "compact returns moved expert ID");
 
     // Compaction into a pre-existing hole below new_slots.
-    std::vector<int32_t> holed = {-1, 2, 0, -1};  // slot 1 is a hole, slot 2 holds expert 0
+    // slot_of[e] = slot: expert 0 is uncached, expert 1 is at slot 2, expert 2 is at slot 0 -> slot 1 is a hole.
+    std::vector<int32_t> holed = {-1, 2, 0, -1};
     const auto hmoves = compact_evicted_slots(4, 2, holed, {});
-    check(hmoves.size() == 1 && hmoves[0].expert == 0 && hmoves[0].from == 2 && hmoves[0].to == 1,
+    check(hmoves.size() == 1 && hmoves[0].expert == 1 && hmoves[0].from == 2 && hmoves[0].to == 1,
           "compact fills existing hole");
   }
 

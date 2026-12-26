@@ -192,11 +192,12 @@ int main() {
     check(none_out[0].tokens.empty() && smp.seen.empty(), "anchor at max_ctx-1 produces no pick");
 
     // One room: anchor at 6 -> pick at 7 only, never chains to 8 even with default UINT32_MAX mtp_end.
+    const DraftSequence s0_next{0, 2};
     bound_drafter.release(s0);
-    bound_drafter.reset(s0, 5);
+    bound_drafter.reset(s0_next, 5);
     std::array<StepIn, 1> row1{{{0, 5, 10}}};
-    std::array<ConfirmedRun, 1> run1{{{s0, 0, 1, 11}}};
-    std::array<DraftRequest, 1> req1{{{s0, 6, 11, 3}}};
+    std::array<ConfirmedRun, 1> run1{{{s0_next, 0, 1, 11}}};
+    std::array<DraftRequest, 1> req1{{{s0_next, 6, 11, 3}}};
     const auto one_out = bound_drafter.advance({RowSource::decode, 0, row1}, run1, req1, smp);
     check(one_out[0].tokens.size() == 1 && smp.seen.size() == 1 && smp.seen[0].second == 7,
           "default mtp_end clamped by max_ctx");
