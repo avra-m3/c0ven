@@ -344,7 +344,7 @@ void Residency::release_device(ze::Runtime &) {
   asleep_ = true;
 }
 
-std::vector<shared::VmRegion<ze_physical_mem_handle_t>> Residency::vm_cache_regions(uint32_t card) const {
+const std::vector<shared::VmRegion<ze_physical_mem_handle_t>> &Residency::vm_cache_regions(uint32_t card) const {
   return vm_cache_floor_.at(card);
 }
 

@@ -244,6 +244,9 @@ struct Moe::Impl {
               p.cache[1] = e.data1;
             }
           }
+          // A VM layer with no resident expert can gain slot zero after the list is recorded.
+          if (w.vm_backed() && !p.cache[0])
+            for (unsigned c = 0; c < 2; ++c) p.cache[c] = w.vm_cache_regions(c).at(i).va;
           max_host = std::max(max_host, hcount);
           max_disk = std::max(max_disk, dcount);
         }

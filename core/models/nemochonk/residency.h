@@ -90,7 +90,7 @@ class Residency {
   bool vm_backed() const { return share_kv_; }
   uint64_t vm_block() const { return vm_blk_; }
   // Initial floor-only VmRegions (one per MoE layer) when share_kv is enabled.
-  std::vector<shared::VmRegion<ze_physical_mem_handle_t>> vm_cache_regions(uint32_t card) const;
+  const std::vector<shared::VmRegion<ze_physical_mem_handle_t>> &vm_cache_regions(uint32_t card) const;
 
  private:
   struct TrunkLayout {
