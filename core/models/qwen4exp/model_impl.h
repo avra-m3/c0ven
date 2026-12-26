@@ -21,7 +21,6 @@ namespace detail {
 
 using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;  // [start, start + count)
 
-inline constexpr uint32_t kSgSize = 16;  // the kernels' SG_SIZE
 inline constexpr uint32_t kAttXmxSubGroups = Q_ATT_XMX_SG;
 // The fewest rows of a prompt chunk at which the two cards split the hyper-connections
 // (docs/measurements/MEASUREMENTS.md#2026-10-17-hc-split).
@@ -63,9 +62,7 @@ using model_ops::bf16_bits;
 using model_ops::bf16_lanes;
 using model_ops::blk;
 using model_ops::is_raw;
-using model_ops::lanes_for;
 using model_ops::moe_group_rows;
-using model_ops::moe_module;
 using model_ops::mv_module;
 using model_ops::write_down;
 
