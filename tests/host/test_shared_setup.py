@@ -72,13 +72,18 @@ def test_allow_swaps_flag_decoupled_from_share_kv() -> None:
         max_cards=2,
         fixed_placement=True,
         allow_swaps=True,
+        allow_share_kv=True,
     )
     assert cfg.fixed_placement is True
     assert cfg.allow_swaps is True
+    assert cfg.allow_share_kv is True
     flags = 0
     if not cfg.deterministic:
         if not cfg.fixed_placement:
             flags |= abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
-        elif cfg.allow_swaps:
-            flags |= abi.ConfigFlag.SWAPS
-    assert flags == abi.ConfigFlag.SWAPS
+        else:
+            if cfg.allow_swaps:
+                flags |= abi.ConfigFlag.SWAPS
+            if cfg.allow_share_kv:
+                flags |= abi.ConfigFlag.SHARE_KV
+    assert flags == (abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV)
