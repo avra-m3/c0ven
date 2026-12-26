@@ -71,6 +71,7 @@ def open_config(
             _WORKING,
             widths=(options.cards,),
             replicate_ple_history=True,
+            draft=draft,
             dflash_value_bytes=2,
             mtp_expert_bytes=mtp_expert_bytes,
             resident_block_bytes=2 * MIB,  # ADR-0045: estimated device VM granularity.
