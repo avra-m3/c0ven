@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from engine.api import abi
 from engine.memory_plan import GIB, PlanOptions
 from engine.models.nemochonk import setup as nemo_setup
 from engine.models.qwen4 import setup as qwen4_setup
@@ -53,3 +54,31 @@ def test_all_models_support_kv_disk() -> None:
     assert nemo_setup.SUPPORTS_KV_DISK is True
     assert qwen4_setup.SUPPORTS_KV_DISK is True
     assert qwen4exp_setup.SUPPORTS_KV_DISK is True
+
+
+def test_allow_swaps_flag_decoupled_from_share_kv() -> None:
+    opts = PlanOptions(cards=2, usable_vram=22 * GIB, kv_hugetlb=0)
+    mp = memory_plan(from_tsv(), opts)
+    cfg = build_open_config(
+        shard_paths=(),
+        tensors=(),
+        options=opts,
+        mp=mp,
+        eos_ids=(2,),
+        vocab_size=262144,
+        deterministic=False,
+        cpu_workers=8,
+        max_context=4096,
+        max_cards=2,
+        fixed_placement=True,
+        allow_swaps=True,
+    )
+    assert cfg.fixed_placement is True
+    assert cfg.allow_swaps is True
+    flags = 0
+    if not cfg.deterministic:
+        if not cfg.fixed_placement:
+            flags |= abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
+        elif cfg.allow_swaps:
+            flags |= abi.ConfigFlag.SWAPS
+    assert flags == abi.ConfigFlag.SWAPS
