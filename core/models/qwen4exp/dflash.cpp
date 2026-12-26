@@ -12,6 +12,7 @@
 #include "models/qwen4exp/model_impl.h"
 #include "models/shared/dflash_loader.h"
 #include "models/shared/dflash_runtime.h"
+#include "models/shared/mxfp4_head.h"
 
 namespace engine::qwen4exp {
 
@@ -86,6 +87,19 @@ void Model::load_dflash(Card &card) {
   const shared::DflashFile file(opt_.draft_dir);
   constexpr size_t splits = (DF_WINDOW + STEP_MAX_RUN + 63) / 64;
   const size_t part_floats = (size_t)(DF_H / card.C) * splits * (DF_D + 2);
+  if (shared::mxfp4_head::enabled_by_env() && df_vocab_.ids.empty() &&
+      shared::mxfp4_head::compatible(card.vocab_n, card.head.K)) {
+    const auto &ow = src("output.weight");
+    const size_t rows = card.vocab_n, K = card.head.K;
+    std::vector<float> tmp(rows * K);
+    auto to_float = ggml_get_type_traits((ggml_type)ow.type)->to_float;
+    const size_t bpr = ow.row_bytes();
+    for (size_t r = 0; r < rows; ++r)
+      to_float(ow.data + (card.vocab0 + r) * bpr, tmp.data() + r * K, int64_t(K));
+    std::vector<uint8_t> packed(shared::mxfp4_head::packed_bytes(uint32_t(rows), uint32_t(K)));
+    shared::mxfp4_head::quantize_f32(tmp.data(), uint32_t(rows), uint32_t(K), packed.data());
+    D.mxfp4_head = upload<uint8_t>(card, packed.data(), packed.size());
+  }
   shared::df_load_card<float>(
       *card.df, file, kDfShape, card.c, card.C, DF_FEAT, DF_KP, DF_RING, opt_.slots, part_floats,
       [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); });
@@ -193,7 +207,9 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   L.launch(df("df_norm_head"), {D.h, D.norm, pl, D.hn}, W, 1, 1, 256);
   const uint32_t units = E / 32 * Wh, gs = E;
   L.launch(head("quantize_a8"), {D.hn, gs, gs, Wh, card.xa8}, (units + 3) / 4, 1, 1, 64);
-  if (df_vocab_.ids.empty()) {
+  if (df_vocab_.ids.empty() && D.mxfp4_head) {
+    shared::mxfp4_head::launch_a8(L, *lib_, card.dev, D.mxfp4_head, card.vocab_n, E, card.xa8, Wh, card.logits);
+  } else if (df_vocab_.ids.empty()) {
     matvec(L, card, card.head, card.xa8, card.logits, Wh, nhead);
   } else if (D.vocab.count) {
     const auto &m = card.head;

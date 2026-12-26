@@ -22,6 +22,7 @@
 #include "load/routing.h"
 #include "models/shared/expert_movement.h"
 #include "models/shared/mtp_drafter.h"
+#include "models/shared/mxfp4_head.h"
 #include "models/nemochonk/checkpoints.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
@@ -260,12 +261,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       const auto *input = d.input(q, row, rows, normalized);
       if (use_draft_head && d.draft_head) {
         auto *a8 = reinterpret_cast<uint8_t *>(d.scratch.down);
-        const uint32_t in_blocks = E / 32u, in_stride = E + E / 8u;
-        q.launch(lib.get(c, "moe_mxfp4", "moe_quantize_bf16_a8"),
-                 {input, E, rows, a8}, (rows * in_blocks + 3u) / 4u, 1, 1, 64);
-        q.launch(lib.get(c, "moe_mxfp4_g1", "mv_mxfp4_head"),
-                 {d.draft_head, width, in_blocks, a8, E, in_stride, rows, d.logits},
-                 width / MOE_WG_ROWS, 1, 1, 16u * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, 1));
+        shared::mxfp4_head::launch_from_bf16(q, lib, c, d.draft_head, width, E, input, a8, rows, d.logits);
       } else {
         q.launch(lib.get(c, "common_r8", "mv_xmx_bf16_ks"),
                  {h.trunk().at("output.weight"), width, E, E, input,
@@ -1277,12 +1273,10 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         for (auto &hidden : d.draft_hidden) hidden = bf(kRows * E);
       }
       if (serve_draft) {
-        const uint32_t width = V / rt.ncards(), bpr = E / 32u, blocks = width * bpr;
-        d.draft_head = static_cast<uint8_t *>(rt.alloc_device(h.card, size_t(blocks) * 17u));
+        const uint32_t width = V / rt.ncards();
+        d.draft_head = static_cast<uint8_t *>(rt.alloc_device(h.card, shared::mxfp4_head::packed_bytes(width, E)));
         d.device_ptrs.push_back(d.draft_head);
-        q.launch(lib.get(h.card, "moe_mxfp4", "bf16_to_mxfp4"),
-                 {h.trunk().at("output.weight"), blocks, d.draft_head, d.draft_head + size_t(blocks) * 16u},
-                 (blocks + 3u) / 4u, 1, 1, 64);
+        shared::mxfp4_head::build_from_bf16(q, lib, h.card, h.trunk().at("output.weight"), d.draft_head, width, E);
       }
       d.block = bf(rows * E);
       d.sum = bf(rows * Router::latent);
