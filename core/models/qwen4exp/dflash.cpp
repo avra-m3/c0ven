@@ -46,6 +46,7 @@ void Model::init_dflash() {
     throw std::runtime_error("DFlash 2 reads hidden states of " + std::to_string(DF_EMBD) +
                              " values; the model's are " + std::to_string(shape_.embd));
   dfc_ = read_df_config(opt_.draft_dir);
+  df_vocab_ = shared::DraftVocab::read(opt_.draft_dir, shape_.vocab);
   for (uint32_t k = 0; k < DF_LAYERS; k++)
     if (dfc_.targets[k] >= shape_.layers || (k && dfc_.targets[k] <= dfc_.targets[k - 1]))
       throw std::runtime_error("DFlash 2 reads layer " + std::to_string(dfc_.targets[k]) + "; the model has " +
@@ -78,6 +79,10 @@ void Model::init_dflash() {
 
 void Model::load_dflash(Card &card) {
   card.df = std::make_unique<DfCard>();
+  DfCard &D = *card.df;
+  D.vocab = df_vocab_.slice(card.vocab0, card.vocab_n);
+  if (!df_vocab_.ids.empty() && D.vocab.count)
+    D.token_ids = upload<uint32_t>(card, df_vocab_.ids.data() + D.vocab.offset, D.vocab.count * sizeof(uint32_t));
   const shared::DflashFile file(opt_.draft_dir);
   constexpr size_t splits = (DF_WINDOW + STEP_MAX_RUN + 63) / 64;
   const size_t part_floats = (size_t)(DF_H / card.C) * splits * (DF_D + 2);
@@ -188,10 +193,19 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   L.launch(df("df_norm_head"), {D.h, D.norm, pl, D.hn}, W, 1, 1, 256);
   const uint32_t units = E / 32 * Wh, gs = E;
   L.launch(head("quantize_a8"), {D.hn, gs, gs, Wh, card.xa8}, (units + 3) / 4, 1, 1, 64);
-  matvec(L, card, card.head, card.xa8, card.logits, Wh, nhead);
+  if (df_vocab_.ids.empty()) {
+    matvec(L, card, card.head, card.xa8, card.logits, Wh, nhead);
+  } else if (D.vocab.count) {
+    const auto &m = card.head;
+    const uint32_t lanes = lanes_for(m.type, m.K), group = 4 * (16 / lanes);
+    L.launch(kernel(card.dev, mv_module(m.type, lanes, Wh), "matvec_indexed"),
+             {m.p, m.rows, m.bpr, card.xa8, m.K, (uint32_t)a8_bytes(m.K), nhead, card.logits, card.vocab_n,
+              card.grids, D.token_ids, card.vocab0, D.vocab.count},
+             (D.vocab.count + group - 1) / group, 1, 1, 64);
+  }
   uint32_t *ti = dtop_idx_ + (size_t)c * STEP_MAX_ROWS * opt_.candidates;
   float *tv = dtop_val_ + (size_t)c * STEP_MAX_ROWS * opt_.candidates;
-  L.launch(head("topk_rows"), {card.logits, card.vocab_n, card.vocab_n, opt_.candidates, card.vocab0, nhead, ti, tv,
+  L.launch(head("topk_rows"), {card.logits, card.vocab_n, D.vocab.count, opt_.candidates, D.vocab.offset, nhead, ti, tv,
                                dtop_n_ + (size_t)c * STEP_MAX_ROWS},
            Wh, 1, 1, 1024);
   L.close();
@@ -241,7 +255,8 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
         DfCard &d = *group_card(lg, c).df;
         d.last = block_key;
         return *d.block_lists.at(d.last);
-      });
+      },
+      [&](uint32_t raw) { return (int32_t)df_vocab_.token(raw); });
 }
 
 void Model::df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) {
