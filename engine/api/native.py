@@ -440,8 +440,11 @@ class NativeEngine:
         c.kv_pages = config.pages
         c.kv_resident_cells = config.kv_resident_cells
         # SWAPS also lets the CPU compute a short prompt chunk's rare experts (ADR-0105).
-        if not config.deterministic and not config.fixed_placement:
-            c.flags |= abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
+        if not config.deterministic:
+            if not config.fixed_placement:
+                c.flags |= abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
+            elif config.allow_swaps:
+                c.flags |= abi.ConfigFlag.SWAPS
         if config.fixed_work:
             c.flags |= abi.ConfigFlag.FIXED_WORK
         if config.ngram_in_ram:

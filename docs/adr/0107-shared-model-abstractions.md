@@ -77,3 +77,21 @@ Adding a model currently copies or re-implements subsystems that share the same 
 - Subsequent slices lift expert swapping, KV-VM sharing, checkpoint state and Python setup helpers onto the same
   layered pattern, shrinking the code required to bring up a new architecture without locking any model out of a
   faster private path.
+
+## Landed on `v1.0`
+
+- **Drafting:** `MtpDrafter` (shared by `qwen4exp`, `qwen4`, and `nemochonk`), `DflashDrafter`, `DflashFile`,
+  `df_load_card` / `df_submit_pass`, `DraftVocab` (`core/models/shared/draft_vocab.h`, enabled for both Qwen models),
+  and `mxfp4_head` (`core/models/shared/mxfp4_head.h`, used by Nano and opt-in via `ENGINE_DFLASH_MXFP4_HEAD=1` for
+  Qwen DFlash).
+- **Expert movement:** `core/models/shared/expert_movement.{h,cpp}` (with `eligible_in` mask keeping disk-tier experts
+  out of RAM-to-VRAM swaps) and `core/models/shared/kv_vm.h`. `OpenConfig::allow_swaps` decouples adaptive swaps from
+  `SHARE_KV` so models without Level Zero VM region sharing (such as `nemochonk`) run live adaptive swaps when not
+  deterministic.
+- **Checkpoints and page state:** `CheckpointSlab`, `validate_page_table_write`, and `validate_page_ids` in
+  `core/models/shared/checkpoints.h`, used by both `qwen-family/state.cpp` and `nemochonk/mixers.cpp`.
+- **Python setup and prefix caching:** `engine/models/shared/{dflash,setup,turns}.py`, with `nemochonk` using Tekken
+  v15 turn and long-system checkpoint boundaries alongside `qwen4exp`.
+- **Nano parity and efficiency:** KV disk tier (`kv_page_bytes`/`read_pages`/`write_pages`, `SUPPORTS_KV_DISK = True`),
+  `sleep()`/`wake()` preserving host experts and arena, adaptive swaps preserving pre-split two-card arena layout, and
+  power-of-2 bucketed sparse decode/draft command-list replay (`4k..128k`).
