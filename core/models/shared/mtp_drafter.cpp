@@ -57,16 +57,17 @@ std::vector<Proposal> MtpDrafter::propose(TargetRows target, std::span<const Con
   }
   std::vector<uint32_t> keep, live;
   for (uint32_t i = 0; i < requests.size(); i++) {
-    if (!requests[i].max_tokens)
+    if (!requests[i].max_tokens) {
       out[i].stop = ProposalStop::budget;
-    else if (last[i] != UINT32_MAX) {
-      if (policy_.use_slot_end) {
-        end[i] = passes_.mtp_end(requests[i].sequence.slot);
-        if (requests[i].anchor_pos + 1 >= end[i]) continue;
-      }
-      keep.push_back(last[i]);
-      live.push_back(i);
+      continue;
     }
+    if (last[i] == UINT32_MAX) continue;
+    uint32_t limit = max_ctx_;
+    if (policy_.use_slot_end) limit = std::min(limit, passes_.mtp_end(requests[i].sequence.slot));
+    end[i] = limit;
+    if ((uint64_t)requests[i].anchor_pos + 1 >= limit) continue;
+    keep.push_back(last[i]);
+    live.push_back(i);
   }
   MtpScores candidates;
   if (n) candidates = passes_.mtp_target_rows(target.source, rows.data(), n, keep, from.data());
@@ -101,7 +102,7 @@ std::vector<Proposal> MtpDrafter::propose(TargetRows target, std::span<const Con
       p.tokens.push_back(id);
       if (p.tokens.size() == r.max_tokens) {
         p.stop = ProposalStop::budget;
-      } else if (policy_.use_slot_end ? (pos + 1 < end[i]) : ((uint64_t)pos + 2 < max_ctx_)) {
+      } else if ((uint64_t)pos + 1 + policy_.chain_reserve < end[i]) {
         rows[n] = {r.sequence.slot, pos - 1, id};
         from[n] = j;
         live[n++] = i;

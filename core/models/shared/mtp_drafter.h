@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 #include "api/drafter.h"
@@ -21,9 +22,12 @@ struct MtpPolicy {
   uint32_t max_tokens = kDraftMaxCap;
   uint32_t max_rows = STEP_MAX_ROWS;
   uint32_t max_run = STEP_MAX_RUN;
-  // Prompt passes already populated non-terminal pairs; catch-up only sends the terminal row.
+  // Extra positions reserved past a chained draft position (1 preserves Qwen's pos+2 < end rule; 0 for Nano).
+  uint32_t chain_reserve = 1;
+  // Prompt passes already populated non-terminal pairs; catch-up sends only the terminal row per run, so run.n
+  // may exceed max_run while total catch-up rows remain bounded by max_rows.
   bool prompt_terminal_only = false;
-  // Query MtpPasses::mtp_end(slot) instead of max_ctx_ when checking whether another draft fits.
+  // Clamp the global max_ctx_ bound by MtpPasses::mtp_end(slot) (can only reduce, never extend max_ctx_).
   bool use_slot_end = false;
 };
 
@@ -41,7 +45,11 @@ class MtpPasses {
 class MtpDrafter final : public Drafter {
  public:
   MtpDrafter(MtpPasses &passes, uint32_t slots, uint32_t max_ctx, uint32_t vocab, MtpPolicy policy = {})
-      : Drafter(slots, max_ctx, vocab), passes_(passes), policy_(policy) {}
+      : Drafter(slots, max_ctx, vocab), passes_(passes), policy_(policy) {
+    if (policy_.max_tokens > kDraftMaxCap || policy_.default_tokens > policy_.max_tokens || policy_.max_rows == 0 ||
+        policy_.max_rows > STEP_MAX_ROWS || policy_.max_run == 0 || policy_.max_run > STEP_MAX_RUN)
+      throw std::invalid_argument("invalid MTP policy limits");
+  }
   DraftInputs inputs() const override { return {true, true, true, {}}; }
   uint32_t default_tokens() const override { return policy_.default_tokens; }
   uint32_t max_tokens() const override { return policy_.max_tokens; }

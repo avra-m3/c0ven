@@ -1097,6 +1097,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       policy.default_tokens = 3;
       policy.max_tokens = 3;
       policy.max_rows = kRows;
+      policy.chain_reserve = 0;
       policy.prompt_terminal_only = true;
       policy.use_slot_end = true;
       drafter_ = std::make_unique<shared::MtpDrafter>(static_cast<shared::MtpPasses &>(*this), o.slots, o.max_ctx, V,
