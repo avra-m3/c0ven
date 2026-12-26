@@ -627,8 +627,8 @@ the next step starts ([ADR-0027](adr/0027-the-c-abi-as-the-core-was-optimised.md
 When the decoding slots all write, a step is a draft round
 ([ADR-0029](adr/0029-the-engine-process-drafts-and-swaps.md)). For each slot, the token sampled last and its drafts run
 as one window, and the windows of all slots run in one step. The slots share the step's 16 rows, and one slot's window holds at most 8
-([ADR-0078](adr/0078-a-decode-step-holds-16-rows.md)): a lone slot takes up to
-7 drafts with DFlash 2 and 3 with the MTP layer. Several slots make the same number each: the one that gives the
+([ADR-0078](adr/0078-a-decode-step-holds-16-rows.md)). The draft layer's default limit is 7 proposals with
+DFlash 2 and 3 with MTP. Several slots make the same number each: the one that gives the
 most tokens a millisecond in a step of 8 rows, or in one of 16 when that gives more in total and the slowest slot no fewer, from
 each slot's acceptance and share of drafts made at each place of its drafts and the measured times of rounds of several slots
 ([ADR-0079](adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md), `core/api/lookup.h`). Each
@@ -707,7 +707,8 @@ require the full DFlash vocabulary and a scratch cell in the candidate's KV page
 every token. Both alternatives count as drafts at their shared depth.
 
 A lone writer can use up to seven tokens that followed an earlier match of at least 12 tokens.
-Lookup checks the last four earlier occurrences of the final three tokens. Ordinarily the core
+With lookup a round can emit 8 tokens even when `engine_config.draft_max` limits the draft layer to fewer than 7
+proposals. Lookup checks the last four earlier occurrences of the final three tokens. Ordinarily the core
 compares the longest match with the draft layer's proposal. It chooses by expected tokens per
 millisecond, using recent acceptance for each source and measured window times (`core/api/lookup.cpp`,
 [ADR-0041](adr/0041-drafts-from-the-slots-own-tokens.md)).

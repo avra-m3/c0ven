@@ -174,6 +174,18 @@ class OpenConfig:
     """Allow up to 1 GiB of spare reserved pages for packed Qwen4 image weights on supporting builds."""
     private_prefix_tail: bool = False
     """Require a model with a writable last prefix page or fail at open. False leaves the choice to the model."""
+    prompt_chunk: int = 0
+    """Rows per native prompt pass at most, a multiple of 64 that fits in uint32. Zero uses the core default."""
+    fixed_placement: bool = False
+    """Keep the cached experts fixed. No adaptive swaps, KV lending or CPU work on rare prompt experts (ADR-0105)."""
+    routing_profile: bytes = b""
+    """Model-specific placement data consumed at native open. Empty lets the core choose its profile."""
+    draft_max: int = 0
+    """Draft layer's proposal limit per slot per round, 1-7. Zero uses the default (MTP: 3, DFlash 2: up to 7).
+    A lone writer's lookup may propose up to 7 even with a lower limit (ADR-0041). For DFlash 2 a nonzero limit
+    disables confidence-based prefix selection for a lone writer. Shared rounds then pool timings across writer
+    counts, price CPU expert misses per row and can skip drafting without two plain-step timings or a predicted
+    2% speed gain."""
 
 
 @dataclass(frozen=True, slots=True)

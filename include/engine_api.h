@@ -51,11 +51,11 @@ typedef struct {
   uint32_t checkpoints;        /* slot checkpoints held in host memory, each a slot's fixed state; 0: none */
   const char *routing_profile; /* the profile that chooses the cached experts; null: the engine's own */
   const char *mtp_dir;         /* drafter directory (docs/MODEL_FILES.md); null or empty: no drafting */
-  uint32_t draft_max;          /* drafts per round at most, 1-7; 0: default (3 for MTP, up to 7 for DFlash 2).
-                                  For DFlash 2, a nonzero value disables early lookup and confidence-based prefix
-                                  selection for a lone writer. Shared rounds pool timings across writer counts, price CPU
-                                  expert misses per row and can skip drafts without two plain-step timings or
-                                  a predicted 2% speed gain. */
+  /* Draft layer's proposal limit per slot per round, 1-7; 0: default (MTP 3, DFlash 2 up to 7). A lone writer's lookup
+     may exceed this limit, up to 7 (ADR-0041). For DFlash 2 a nonzero limit disables early lookup and confidence-based
+     prefix selection for a lone writer. Shared rounds then pool timings across writer counts, price CPU expert misses
+     per row and can skip drafting without two plain-step timings or a predicted 2% speed gain. */
+  uint32_t draft_max;
   float draft_min_p;           /* a draft is the request's sampler's pick from the drafter's candidates; drafting
                                   stops at one whose probability under the sampler is below this; default 0.5 */
   const char *vision_path;     /* the image encoder's file (the mmproj GGUF); null: no images. Needs the prompt path */
@@ -78,8 +78,8 @@ typedef struct {
 #define ENGINE_CONFIG_PROMPT_SET 2u   /* prompt_chunk is meaningful, 0 included */
 #define ENGINE_CONFIG_SWAPS 4u        /* adaptive swaps: the cached experts follow the routing, a round once the CPU's
                                          misses have cost as much time as the last round took, 4 to 16 plans apart (4
-                                         before both are known; 16 while several slots write); changes which
-                                         experts the CPU computes, so their rounding */
+                                         before both are known; 16 while several slots write). Also allows the CPU to
+                                         compute rare experts in short prompt chunks. Both can change rounding. */
 #define ENGINE_CONFIG_SHARE_KV 8u     /* with SWAPS and the experts not set: the KV pages the plans leave free (kv_free)
                                          lend their memory to the expert cache, so it holds more experts while the
                                          pool holds less */
@@ -183,13 +183,16 @@ typedef struct {
 /* One plan: page changes, applied in order before anything else; some slots' prompt pieces, each of up to window_rows
  * tokens with no image as decode windows, a longer one through the prompt path; then one decode step for the decode slots,
  * batched (up to ENGINE_MAX_STEP_SLOTS). A slot still reading its prompt may be in decode: it then reads its next
- * prompt token in the step. The scheduler decides the mix and the pieces' sizes (ADR-0017). With drafting, a plan
- * whose decode slots are all writing runs a round: each slot's drafts verified in one window, and up to draft_max + 1
- * tokens out for a lone slot, and for each of several about the same number (some one more where the rows do not
- * share out evenly), as many as give the most tokens a millisecond while no slot writes slower than in a window of 8
- * rows (2 until the core has timed windows). The slots share the window's max_step_rows rows, or 8 where the cards'
- * memory cannot take more at the moment, so each drafts fewer as there are more of them. Several slots run a round
- * only while no slot has prompt left to read, and not for one's second token. */
+ * prompt token in the step. The scheduler decides the mix and the pieces' sizes (ADR-0017). */
+
+/* A draft round verifies each writing slot's drafts in one window. Each slot emits at most one token per accepted
+ * draft plus one more. With draft layer proposals the bound is the layer's effective limit plus one (see draft_max).
+ * A lone writer can instead use lookup drafts and emit up to 8 tokens even with a lower draft_max (ADR-0041). */
+
+/* Several decode slots run a round only when all are writing and none is about to sample its second token. They
+ * share max_step_rows rows (8 if memory is short) as evenly as possible. Starting from 2 drafts per slot, the core
+ * uses window timings to choose the count that gives the most tokens a millisecond without slowing any slot
+ * compared with an 8-row window. */
 #define ENGINE_MAX_STEP_SLOTS 8
 #define ENGINE_MAX_PROMPT_PIECES 4
 typedef struct {
