@@ -296,8 +296,10 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void note_routing(uint32_t layer, const int32_t *ids, uint32_t n, float weight);
   struct SwapPlan {
     uint32_t l, in, out;  // out kNoExpert: in fills the empty slot `slot` (a refill, kv_share.cpp)
-    uint8_t *piece;  // a spare piece the swap thread fills with the outgoing expert
+    uint8_t *piece;  // the outgoing expert, from the tail or filled from the file
     int32_t slot = -1;
+    bool hit = false;
+    uint8_t *save = nullptr;  // the incoming expert's copy in the free tail
   };
   static constexpr uint32_t kNoExpert = UINT32_MAX;
   void swap_maps(const SwapPlan &w);
@@ -491,6 +493,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::vector<SwapMove> moves_;  // the last round's, until settle_moves
   std::thread move_bg_;
   std::unique_ptr<Pool> swap_pool_;
+  std::jthread prefill_bg_;
+  std::atomic<bool> prefilling_{false};
   // Sharing (kv_share.cpp). Each card holds the same regions and block counts: Card::kv, 4 a + k for attention
   // layer a's K, V, raw keys and pooled keys, and Card::cache per layer.
   bool share_ = false;

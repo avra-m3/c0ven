@@ -324,15 +324,17 @@ void Model::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
 }
 
 void Model::fill_evict(Pool &pool) {
+  prefill_bg_ = {};  // stop before the live staging grows into the reader's pieces
   std::vector<std::pair<const Evict *, uint32_t>> v;
-  for (const Evict &ev : evict_next_)
-    for (uint32_t k = 0; k < ev.victims.size(); k++) v.push_back({&ev, k});
+  for (const Evict &ev : evict_next_) {
+    HostLayer &hl = *host_layers_[ev.l];
+    for (uint32_t k : hl.tail.evict(hl.free_pieces(), ev.victims)) v.push_back({&ev, k});
+  }
   pool.run(v.size(), [&](uint64_t i) {
     const Evict &ev = *v[i].first;
     fill_piece(ev.l, ev.victims[v[i].second], host_layers_[ev.l]->pieces[ev.first + v[i].second]);
   });
-  for (const Evict &ev : evict_next_)
-    for (uint32_t e : ev.victims) release_expert(ev.l, e);
+  for (auto [ev, k] : v) release_expert(ev->l, ev->victims[k]);
 }
 
 // The planned eviction, its pieces filled: the experts in the slots a layer gives up move into the slots below that
