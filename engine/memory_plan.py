@@ -21,6 +21,8 @@ from engine.safetensors import checkpoint_files, is_safetensors
 
 GIB = 2**30
 MIB = 2**20
+WORKING_TOLERANCE = 256 * MIB
+"""Working-memory uncertainty per card for the fit report and optional KV residency."""
 
 SSD_TIER_HEADROOM = 24 * GIB
 ARENA_PIECE = GIB
@@ -143,6 +145,8 @@ class ModelMemory:
     """Size shared device KV and scratch for each candidate instead of reserving KV per sequence."""
     without_draft: ModelMemory | None = None
     """Sizes for --no-draft when removing the drafter also changes the target's allocations."""
+    resident_expert_bytes: int = 0
+    """Full expert cache per card including allocation padding, for a uniform split. Zero disables KV promotion."""
 
     def __post_init__(self) -> None:
         if not 0 < self.arena_piece_payload <= ARENA_PIECE:
@@ -784,6 +788,11 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     pool = m.device_pool_of(o) if m.device_pool_of else None
     if pool is not None:
         pages = pool.pages
+
+    def uniform_working() -> int:
+        return m.working_per_card + (m.working_of(o, pages * PAGE_CELLS) if m.working_of else 0)
+
+    if pool is not None:
         workings = (pool.working_per_card,) * m.cards
     elif o.working_per_card is not None:
         workings = (o.working_per_card,) * m.cards
@@ -791,8 +800,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         base_working = m.card_working or (m.working_per_card,) * m.cards
         workings = tuple(b + a for b, a in zip(base_working, m.card_working_of(o, pages * PAGE_CELLS), strict=True))
     else:
-        w_one = m.working_per_card + (m.working_of(o, pages * PAGE_CELLS) if m.working_of else 0)
-        workings = (w_one,) * m.cards
+        workings = (uniform_working(),) * m.cards
     working = max(workings)
     weights = m.weights
     if pool is not None:
@@ -828,6 +836,17 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         pool_pages = -(-pages // classes) * classes
         resident_pages = o.slots * -(-resident_cells // PAGE_CELLS)
         host_pages = pool_pages if 0 < resident_pages < pool_pages else 0
+        if host_pages and m.resident_expert_bytes:
+            # The core allocates equal whole pages per slot. Replan once so every reserve and host charge agrees.
+            cells = -(-pool_pages // o.slots) * PAGE_CELLS
+            extra = (cells - resident_cells) * o.slots * m.kv_cell_per_card
+            # A cached working set can come from a streamed load. Never spend a saving over the cold estimate
+            # on residency, and allow for the fit report's uncertainty in either mode.
+            headroom = WORKING_TOLERANCE
+            if o.working_per_card is not None:
+                headroom += max(0, uniform_working() - working)
+            if cells <= o.context and free >= m.resident_expert_bytes + extra + headroom:
+                return _plan(replace(m, resident_cells=cells), o)
     streamed = host_pages * PAGE_CELLS * m.kv_cell_host + o.slots * m.draft_kv_host
     checkpoints = o.checkpoints * m.checkpoint_bytes
     on_cards: tuple[tuple[int, ...], ...] = ()

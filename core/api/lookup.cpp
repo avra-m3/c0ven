@@ -46,7 +46,7 @@ double width_ms(const double *at, uint32_t widths, uint32_t r) {
 }  // namespace
 
 std::vector<int32_t> Lookup::drafts(const std::vector<int32_t> &t, int32_t next, uint32_t cap,
-                                     const std::function<bool(int32_t)> &stop) {
+                                     const std::function<bool(int32_t)> &stop, bool require_agreement) {
   index(t);
   std::vector<int32_t> d;
   const uint32_t p = (uint32_t)t.size();  // next's position
@@ -55,15 +55,24 @@ std::vector<int32_t> Lookup::drafts(const std::vector<int32_t> &t, int32_t next,
   auto it = ends_.find(key(t[p - 2], t[p - 1], next));
   if (it == ends_.end()) return d;
   const std::vector<uint32_t> &ends = it->second;
-  uint32_t best = 0, len = 0;
+  uint32_t best = 0, len = 0, matches = 0;
   for (size_t i = ends.size(), seen = 0; i > 0 && seen < 4; i--, seen++) {
     const uint32_t e = ends[i - 1];
     uint32_t n = 3;
     while (n < 64 && e >= n && tok(e - n) == tok(p - n)) n++;
+    if (n < kLookupMin) continue;
+    if (require_agreement) {
+      if (p - e < cap) return {};
+      if (matches)
+        for (uint32_t j = 1; j <= cap; j++)
+          if (tok(e + j) != tok(best + j)) return {};
+    }
+    matches++;
     if (n > len) best = e, len = n;
   }
-  if (len < kLookupMin) return d;
+  if (matches < (require_agreement ? 2u : 1u)) return d;
   for (uint32_t j = best + 1; j <= p && d.size() < cap && !stop(tok(j)); j++) d.push_back(tok(j));
+  if (require_agreement && d.size() < cap) return {};
   return d;
 }
 
@@ -228,6 +237,13 @@ uint32_t choose_drafts(const DraftOdds &odds, uint32_t layer_drafts, uint32_t dr
     if (l >= 2 && r > best) best = r, take = l;
   }
   return take;
+}
+
+bool full_lookup_always_wins(const DraftOdds &odds, const WindowTimes &times) {
+  constexpr uint32_t full = STEP_MAX_RUN - 1;
+  for (uint32_t k = 0; k <= full; k++)
+    if (choose_drafts(odds, k, full, full, STEP_MAX_RUN, times) != full) return false;
+  return true;
 }
 
 std::vector<uint32_t> even_drafts(uint32_t n, uint32_t k, uint32_t rows, uint32_t draft_max, uint32_t first) {
