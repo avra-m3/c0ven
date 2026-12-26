@@ -8,6 +8,7 @@
 #include <string>
 
 #include "model_impl.h"
+#include "models/shared/expert_movement.h"
 
 namespace engine::QWEN_MODEL {
 
@@ -273,51 +274,20 @@ void Model::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
     run_vm(beside);
     return;
   }
-  struct Side {
-    std::vector<uint32_t> cold;  // cached experts, coldest first
-    size_t blocks = 0, take = 0;
-  };
-  std::vector<Side> side(shape_.layers);
+  std::vector<std::span<const int32_t>> slots(shape_.layers);
+  std::vector<size_t> blocks(shape_.layers);
   for (uint32_t l = 0; l < shape_.layers; l++) {
-    const HostLayer &hl = *host_layers_[l];
-    const float *u = &use_[(size_t)l * shape_.experts];
-    for (uint32_t e = 0; e < shape_.experts; e++)
-      if (hl.slot_of[e] >= 0) side[l].cold.push_back(e);
-    std::sort(side[l].cold.begin(), side[l].cold.end(),
-              [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] < u[b] : a > b; });
-    side[l].blocks = home(l).cache[l].blocks.size();
+    slots[l] = host_layers_[l]->slot_of;
+    blocks[l] = home(l).cache[l].blocks.size();
   }
-  // Experts layer l puts out when it gives up t blocks: those its slots no longer hold.
-  auto out = [&](uint32_t l, size_t t) -> size_t {
-    const size_t c = side[l].cold.size(), s = cache_slots(l, side[l].blocks - t);
-    return c > s ? c - s : 0;
-  };
-  for (uint32_t g = 0; g < ng; g++) {
-    for (size_t w = want[g]; w > 0; w--) {
-      int best = -1;
-      float best_cost = 0;
-      for (uint32_t l = groups_[g].l0; l < groups_[g].l1; l++) {
-        Side &sd = side[l];
-        if (sd.take == sd.blocks) continue;
-        float cost = 0;
-        for (size_t i = out(l, sd.take); i < out(l, sd.take + 1); i++)
-          cost += use_[(size_t)l * shape_.experts + sd.cold[i]];
-        // The cheapest; between equals, the layer with the most experts on the cards.
-        if (best < 0 || cost < best_cost ||
-            (cost == best_cost && sd.cold.size() - out(l, sd.take) > side[best].cold.size() - out(best, side[best].take)))
-          best = (int)l, best_cost = cost;
-      }
-      if (best < 0) throw std::logic_error("plan_evict: the caches have no blocks left");
-      side[best].take++;
-    }
-  }
-  for (uint32_t l = 0; l < shape_.layers; l++) {
-    if (!side[l].take) continue;
-    const size_t k = out(l, side[l].take);
-    const HostLayer &hl = *host_layers_[l];
-    if (hl.uncached.size() + k > hl.pieces.size()) throw std::logic_error("plan_evict: no staging position left");
-    evict_next_.push_back({l, (uint32_t)side[l].take, (uint32_t)hl.uncached.size(),
-                           std::vector<uint32_t>(side[l].cold.begin(), side[l].cold.begin() + (long)k)});
+  auto choices = shared::plan_cache_eviction(
+      shape_.layers, shape_.experts, ng, layer_group_, want, use_, slots, blocks,
+      [&](uint32_t l, size_t b) { return cache_slots(l, b); });
+  for (auto &c : choices) {
+    const HostLayer &hl = *host_layers_[c.layer];
+    if (hl.uncached.size() + c.victims.size() > hl.pieces.size())
+      throw std::logic_error("plan_evict: no staging position left");
+    evict_next_.push_back({c.layer, c.take_blocks, (uint32_t)hl.uncached.size(), std::move(c.victims)});
   }
   evict_to_ = pages;
   ring_to_ = ring;
@@ -349,22 +319,16 @@ void Model::apply_evict(std::chrono::steady_clock::time_point t0, bool beside) {
     std::vector<int32_t> at(old, -1);
     for (uint32_t e = 0; e < shape_.experts; e++)
       if (hl.slot_of[e] >= 0) at[hl.slot_of[e]] = (int32_t)e;
-    std::vector<bool> victim(shape_.experts, false);
-    for (uint32_t e : ev.victims) victim[e] = true;
-    std::vector<uint32_t> holes;
-    for (uint32_t s = 0; s < now; s++)
-      if (at[s] < 0 || victim[at[s]]) holes.push_back(s);
-    std::vector<std::pair<uint32_t, uint32_t>> moves;  // slot from, slot to
-    for (uint32_t s = now, h = 0; s < old; s++)
-      if (at[s] >= 0 && !victim[at[s]]) moves.push_back({s, holes.at(h++)});
+    const auto moves = shared::compact_evicted_slots(old, now, hl.slot_of, ev.victims);
     // The up list runs in order: each layer's maps are copied after its experts.
     for (uint32_t c = 0; c < W; c++) {
       Card &card = group_card(g, c);
       Layer &L = card.layers[ev.l];
-      for (auto [from, to] : moves)
-        card.up->copy(L.cache + (uint64_t)to * L.slot_bytes, L.cache + (uint64_t)from * L.slot_bytes, L.slot_bytes);
+      for (const auto &mv : moves)
+        card.up->copy(L.cache + (uint64_t)mv.to * L.slot_bytes, L.cache + (uint64_t)mv.from * L.slot_bytes,
+                      L.slot_bytes);
     }
-    for (auto [from, to] : moves) hl.slot_of[at[from]] = (int32_t)to;
+    for (const auto &mv : moves) hl.slot_of[at[mv.from]] = (int32_t)mv.to;
     for (uint32_t k = 0; k < ev.victims.size(); k++) {
       const uint32_t e = ev.victims[k], pos = ev.first + k;
       if (pos != hl.uncached.size()) throw std::logic_error("apply_evict: staging out of step");
@@ -399,48 +363,18 @@ void Model::apply_evict(std::chrono::steady_clock::time_point t0, bool beside) {
 void Model::plan_refills(uint32_t max) {
   std::vector<size_t> spare(ngroups());
   for (uint32_t g = 0; g < ngroups(); g++) spare[g] = group_card(g, 0).spare.size();
-  struct Side {
-    std::vector<uint32_t> hot;   // uncached experts, hottest first
-    std::vector<int32_t> empty;  // empty slots, the lowest last
-    size_t blocks = 0, next = 0;
-  };
-  std::vector<Side> side(shape_.layers);
+  std::vector<std::span<const int32_t>> slots(shape_.layers);
+  std::vector<std::span<const uint32_t>> uncached(shape_.layers);
+  std::vector<size_t> blocks(shape_.layers);
   for (uint32_t l = 0; l < shape_.layers; l++) {
-    const HostLayer &hl = *host_layers_[l];
-    const float *u = &use_[(size_t)l * shape_.experts];
-    Side &sd = side[l];
-    sd.hot = hl.uncached;
-    std::sort(sd.hot.begin(), sd.hot.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
-    sd.blocks = home(l).cache[l].blocks.size();
-    const uint32_t n = cache_slots(l, sd.blocks);
-    std::vector<bool> used(n, false);
-    for (uint32_t e = 0; e < shape_.experts; e++)
-      if (hl.slot_of[e] >= 0) used[hl.slot_of[e]] = true;
-    for (uint32_t s = n; s-- > 0;)
-      if (!used[s]) sd.empty.push_back((int32_t)s);
+    slots[l] = host_layers_[l]->slot_of;
+    uncached[l] = host_layers_[l]->uncached;
+    blocks[l] = home(l).cache[l].blocks.size();
   }
-  for (uint32_t done = 0; done < max; done++) {
-    int best = -1;
-    for (uint32_t l = 0; l < shape_.layers; l++) {
-      const Side &sd = side[l];
-      if (sd.next == sd.hot.size()) continue;
-      const uint32_t g = layer_group_[l];
-      if (sd.empty.empty() && (spare[g] == 0 || cache_slots(l, sd.blocks + 1) == cache_slots(l, sd.blocks))) continue;
-      if (best < 0 || use_[(size_t)l * shape_.experts + sd.hot[sd.next]] >
-                          use_[(size_t)best * shape_.experts + side[best].hot[side[best].next]])
-        best = (int)l;
-    }
-    if (best < 0) break;
-    Side &sd = side[best];
-    if (sd.empty.empty()) {
-      const uint32_t s0 = cache_slots(best, sd.blocks), s1 = cache_slots(best, sd.blocks + 1);
-      sd.blocks++;
-      spare[layer_group_[best]]--;
-      for (uint32_t s = s1; s-- > s0;) sd.empty.push_back((int32_t)s);
-    }
-    swap_next_.push_back({(uint32_t)best, sd.hot[sd.next++], kNoExpert, nullptr, sd.empty.back()});
-    sd.empty.pop_back();
-  }
+  for (const auto &r : shared::plan_cache_refills(
+           shape_.layers, shape_.experts, layer_group_, spare, use_, slots, uncached, blocks,
+           [&](uint32_t l, size_t b) { return cache_slots(l, b); }, max))
+    swap_next_.push_back({r.layer, r.expert, kNoExpert, nullptr, r.slot});
 }
 
 // The host's maps after a refill: in takes its slot and leaves the staging; the expert at the last staging position

@@ -10,15 +10,14 @@
 
 #include "load/runs.h"
 #include "model_impl.h"
+#include "models/shared/expert_movement.h"
 
 namespace engine::QWEN_MODEL {
 
 using namespace detail;
 
 void Model::note_routing(uint32_t layer, const int32_t *ids, uint32_t n, float weight) {
-  float *u = &use_[(size_t)layer * shape_.experts];
-  for (uint32_t k = 0; k < n; k++)
-    if (ids[k] >= 0 && ids[k] < (int32_t)shape_.experts) u[ids[k]] += weight;
+  shared::note_routing_ids(use_, layer, shape_.experts, ids, n, weight);
 }
 
 // The prompt path's counts of the last chunk (P.prof, kept when swaps are on) into the decayed counts when add, then
@@ -85,8 +84,7 @@ uint32_t Model::swap_round(uint32_t max_swaps, bool decay) {
   }
   std::vector<float> use;
   if (!chosen) use = use_;
-  if (decay)
-    for (auto &x : use_) x *= 0.8f;  // the counts decay each round
+  if (decay) shared::decay_routing(use_);  // the counts decay each round
   start_round(std::move(use), chosen ? 0 : max_swaps);
   return applied;
 }
@@ -95,25 +93,11 @@ uint32_t Model::swap_round(uint32_t max_swaps, bool decay) {
 // clearly higher; then the round's best max_swaps by margin, each with a spare piece for its outgoing expert. On the
 // swap thread: the engine thread changes the maps and the spares only after joining it.
 void Model::choose_swaps(const std::vector<float> &use, uint32_t max_swaps) {
-  std::vector<std::pair<float, SwapPlan>> all;
-  for (uint32_t l = 0; l < shape_.layers; l++) {
-    HostLayer &hl = *host_layers_[l];
-    const float *u = &use[(size_t)l * shape_.experts];
-    std::vector<uint32_t> in, out;
-    for (uint32_t e = 0; e < shape_.experts; e++) (hl.slot_of[e] < 0 ? in : out).push_back(e);
-    std::sort(in.begin(), in.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
-    std::sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] < u[b] : a < b; });
-    for (uint32_t n = 0; n < in.size() && n < out.size() && n < max_swaps; n++) {
-      if (u[in[n]] < 2.0f || u[in[n]] < 1.5f * u[out[n]] + 1.0f) break;
-      all.push_back({u[in[n]] - u[out[n]], {l, in[n], out[n], nullptr}});
-    }
-  }
-  std::stable_sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
-  if (all.size() > max_swaps) all.resize(max_swaps);
-  for (auto &a : all) {
-    HostLayer &hl = *host_layers_[a.second.l];
-    a.second.piece = spare_piece(align256(2 * hl.gate_bytes + hl.down_bytes));
-    swap_next_.push_back(a.second);
+  std::vector<std::span<const int32_t>> slots(shape_.layers);
+  for (uint32_t l = 0; l < shape_.layers; l++) slots[l] = host_layers_[l]->slot_of;
+  for (const auto &c : shared::choose_swaps(shape_.layers, shape_.experts, use, slots, max_swaps)) {
+    HostLayer &hl = *host_layers_[c.layer];
+    swap_next_.push_back({c.layer, c.in, c.out, spare_piece(align256(2 * hl.gate_bytes + hl.down_bytes))});
   }
 }
 
