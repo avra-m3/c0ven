@@ -39,6 +39,7 @@ engine_test(swap_work_test MOE SOURCES swap_work_test.cpp ${CMAKE_SOURCE_DIR}/co
 engine_test(expert_movement_test SOURCES expert_movement_test.cpp)
 engine_test(kv_vm_test SOURCES kv_vm_test.cpp)
 engine_test(dflash_runtime_test SOURCES dflash_runtime_test.cpp)
+engine_test(draft_vocab_test SOURCES draft_vocab_test.cpp)
 engine_test(open_model_test SOURCES open_model_test.cpp)
 engine_test(nemochonk_test SOURCES nemochonk_test.cpp)
 engine_test(nemochonk_cards_test SOURCES nemochonk_cards_test.cpp)
