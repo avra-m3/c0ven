@@ -785,7 +785,7 @@ double Model::measure_host_read() {
 Model::~Model() {
   wait_commit();
   swap_work_.discard();
-  if (remap_bg_.joinable()) remap_bg_.join();
+  vm_remap_.join();
 }
 
 const GgufTensor &Model::src(const std::string &name) {

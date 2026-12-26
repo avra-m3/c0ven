@@ -818,7 +818,7 @@ double Model::measure_host_read() {
 Model::~Model() {
   wait_commit();
   swap_work_.discard();
-  if (remap_bg_.joinable()) remap_bg_.join();
+  vm_remap_.join();
   for (const AnonPiece &a : anon_pieces_)
     if (a.map) munmap(a.map, a.map_bytes);
 }
