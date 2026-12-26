@@ -101,6 +101,7 @@ make it worth deciding again.
 | [0097](0097-huge-page-padding.md) | Use reserved page padding for the token embedding and n-gram cache | draft | KV and the embedding have different lifetimes |
 | [0098](0098-stream-vision-weights.md) | Stream Qwen4 image weights through two pinned host slots on request at build time | draft | the projector can share a reserved slab without reducing the KV budget |
 | [0099](0099-vision-in-spare-pages.md) | Pack Qwen4 image weights once in spare reserved pages; supersedes ADR-0098 | draft | the driver can safely read the slab on both cards |
+| [0100](0100-qwen4-resident-pool.md) | Keep the Qwen4 target KV pool on the cards when all experts still fit; supersedes ADR-0008 item 3 in part | draft | another working buffer needs the spare space |
 | [0102](0102-qwen4-dflash-prompt-window.md) | Fill Qwen4 DFlash context from the prompt window | draft | checkpoints include draft KV or a layer needs longer history |
 | [0104](0104-nemochonk-loads-from-safetensors.md) | NemoChonk Nano loads from Mistral's safetensors checkpoint, selected by `params.json`; extends ADR-0061 item 2 | draft | a second safetensors model is added or a GGUF holds Nano in a form the engine reads |
 | [0105](0105-fixed-expert-placement.md) | A model's setup can fix expert placement, disabling adaptive swaps, KV lending and CPU work on a prompt chunk's rare experts | draft | a model needs fixed placement and CPU work on rare prompt experts |
