@@ -1,6 +1,5 @@
 """Qwen4-35B-A3B setup for the engine and the memory planner."""
 
-import json
 from dataclasses import replace
 from pathlib import Path
 
@@ -8,7 +7,6 @@ from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import OpenConfig
 from engine.memory_plan import GIB, MIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.qwen4.tensors import split_of, table_of
-from engine.models.qwen4exp.draft import DFLASH_FILES
 from engine.models.qwen4exp.turns import ChatTokens
 from engine.models.qwen4exp.turns import checkpoint_rule as rule_of
 from engine.models.qwen_family import (
@@ -20,6 +18,7 @@ from engine.models.qwen_family import (
     read_draft_shapes,
     vision_file,
 )
+from engine.models.shared.dflash import DFLASH_FILES, dflash_hidden_size
 from engine.scheduler import CheckpointRule
 
 __all__ = ["SUPPORTS_KV_DISK", "checkpoint_rule", "draft_dir", "open_config", "planning_cards", "vision_file"]
@@ -51,9 +50,9 @@ def open_config(
     table = table_of(model, table_cache)
     options = replace(options, cards=min(2, options.cards), draft=draft is not None)
     width = table.field(f"{table.architecture}.embedding_length")
-    weights_file, config_file = DFLASH_FILES
+    weights_file, _ = DFLASH_FILES
     if draft is not None and draft.is_dir() and (draft / weights_file).is_file():
-        hidden: object = json.loads((draft / config_file).read_text()).get("hidden_size")
+        hidden = dflash_hidden_size(draft)
         if hidden != width:
             raise PlanError(f"DFlash hidden_size {hidden!r} does not match Qwen4 embedding width {width}")
     shapes, mtp_expert_bytes = read_draft_shapes(draft, model, table_cache) if draft is not None else ({}, None)

@@ -12,9 +12,16 @@ from __future__ import annotations
 
 import json
 import math
-import struct
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
+
+from engine.models.shared.dflash import (
+    DFLASH_FILES,
+    DFLASH_RING,
+    DFLASH_UNUSED,  # noqa: F401
+    read_dflash_shapes,
+    split_layout_error,
+)
 
 if TYPE_CHECKING:
     from engine.models.qwen4exp.tensors import FileTensor, TensorTable
@@ -36,39 +43,17 @@ _SPLIT = (
 expert's."""
 _UNUSED = ".indexer."
 """The MTP layer's indexer: the draft layer attends to its last cells without it."""
-DFLASH_FILES = ("model.safetensors", "config.json")
-"""DFlash 2's files in its directory, as incoai/Qwen3.8-Flash-Next-DFlash2 publishes them (core/models/qwen4exp/model.h,
-kDfWeights and kDfConfig)."""
-DFLASH_UNUSED = "candidate_selector."
-"""The checkpoint's candidate selector, which the core does not load (ADR-0050 item 5)."""
-DFLASH_RING = 2112
-"""K and V cells a slot keeps per DFlash 2 layer (core/models/qwen4exp/layout.h, DF_RING)."""
 Q8_BLOCK = (32, 34)
 """The 8-bit K and V and indexer keys on the cards, the MTP layer's too: 34 bytes per 32 values (layout.h, Q8_BLOCK)."""
 IQ4_NL_BLOCK = (32, 18)
 """The MTP layer's experts on the cards: 18 bytes per 32 values."""
 
 
-def split_layout_error(directory: Path) -> FileNotFoundError:
-    return FileNotFoundError(
-        f"{directory} holds DFlash 2 split one file a tensor, which is no longer read: put the drafter's "
-        "model.safetensors and config.json there (MODEL_FILES.md)"
-    )
-
-
 def read_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
     """Each tensor's shape the core loads: from DFlash 2's `model.safetensors` header, leaving out the candidate
     selector's, or from the MTP layer's `mtp-manifest.json`, a map of names."""
-    weights = directory / DFLASH_FILES[0]
-    if weights.is_file():
-        with weights.open("rb") as f:
-            (n,) = struct.unpack("<Q", f.read(8))
-            header = cast("dict[str, dict[str, Any]]", json.loads(f.read(n)))
-        return {
-            name: tuple(t["shape"])
-            for name, t in header.items()
-            if name != "__metadata__" and not name.startswith(DFLASH_UNUSED)
-        }
+    if (directory / DFLASH_FILES[0]).is_file():
+        return read_dflash_shapes(directory)
     f = directory / "mtp-manifest.json"
     if f.is_file():
         return {n: tuple(t["shape"]) for n, t in json.loads(f.read_text()).items()}

@@ -17,7 +17,6 @@ from engine.memory_plan import MIB, MemoryPlan, ModelMemory, PlanOptions, host_l
 from engine.models import effective_cpu_workers
 from engine.models.qwen4exp import numbers
 from engine.models.qwen4exp.draft import (
-    DFLASH_FILES,
     Q8_BLOCK,
     draft_kv_cell,
     draft_per_card,
@@ -25,9 +24,9 @@ from engine.models.qwen4exp.draft import (
     kv_per_slot,
     read_gguf_mtp,
     read_shapes,
-    split_layout_error,
 )
 from engine.models.qwen4exp.tensors import Category, FileTensor, LayerKind, TensorTable, from_gguf_cached
+from engine.models.shared.dflash import find_dflash_dir
 
 CPU_WORKERS = 16
 """One per core of the test machine's 7945HX (DESIGN.md, section 9): the count when the host is not read (the mock and
@@ -151,11 +150,9 @@ def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -
     (MODEL_FILES.md, "The DFlash 2 drafter"), else `model` when the GGUF embeds an MTP block, else `mtp/` with its
     manifest (MODEL_FILES.md, "The MTP layer"), else None. A `dflash/` that holds only the split layout
     (`dflash-manifest.json`) raises FileNotFoundError."""
-    dflash = model.parent / "dflash"
-    if all((dflash / name).is_file() for name in DFLASH_FILES):
+    dflash = find_dflash_dir(model)
+    if dflash is not None:
         return dflash
-    if (dflash / "dflash-manifest.json").is_file():
-        raise split_layout_error(dflash)
     if model.is_file() and embedded_mtp_layer(file_table(model, table_cache)) is not None:
         return model
     mtp = model.parent / "mtp"
