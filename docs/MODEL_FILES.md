@@ -193,7 +193,7 @@ read). Without embedded or separate draft weights it uses the decoder alone.
 
 #### A smaller DFlash output vocabulary
 
-With `draft-vocab.u32` in the Qwen4 DFlash directory, the drafter scores only the listed target
+With `draft-vocab.u32` in the Qwen4 or Flash-Next DFlash directory, the drafter scores only the listed target
 token IDs. The target still verifies against its full vocabulary. Without the file the drafter scores
 the full vocabulary too. The file contains 1 to 65,536 strictly increasing unsigned 32-bit IDs in
 little-endian order, with no header. A truncated file, a duplicate or an out-of-range ID fails the load.
@@ -216,7 +216,7 @@ By default it then fills remaining map slots up to `--max-ids` (`65,536`) using 
 frequency across observed corpus tokens; pass `--no-fill` to stop at the coverage target. It writes the union in ID
 order and reports its size and coverage for each corpus. If the coverage target exceeds `--max-ids`, the command fails.
 
-When `draft-vocab.u32` is present, the Qwen4 DFlash drafter keeps the default `0.5` draft probability floor
+When `draft-vocab.u32` is present, the DFlash drafter keeps the default `0.5` draft probability floor
 (overridable via `draft_min_p` if a smaller map needs a tighter floor). Check held-out completion coverage using the
 target's emitted token IDs: count the occurrences found in the map and divide by all completion token occurrences.
 Missing IDs cannot be drafted. Coverage alone does not predict acceptance or speed. Compare both on held-out requests
