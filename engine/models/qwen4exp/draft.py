@@ -18,7 +18,6 @@ from typing import TYPE_CHECKING
 from engine.models.shared.dflash import (
     DFLASH_FILES,
     DFLASH_RING,
-    DFLASH_UNUSED,  # noqa: F401
     read_dflash_shapes,
     split_layout_error,
 )

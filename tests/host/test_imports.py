@@ -29,8 +29,10 @@ def test_the_front_end_never_imports_the_engine():
 
 
 def model_names() -> list[str]:
-    """Each architecture's folder under engine/models/."""
-    return sorted(p.name for p in (ROOT / "engine" / "models").iterdir() if (p / "__init__.py").is_file())
+    """Each architecture's folder under engine/models/ (excluding the shared package, ADR-0107)."""
+    return sorted(
+        p.name for p in (ROOT / "engine" / "models").iterdir() if p.name != "shared" and (p / "__init__.py").is_file()
+    )
 
 
 def test_the_engine_outside_models_names_no_model():
