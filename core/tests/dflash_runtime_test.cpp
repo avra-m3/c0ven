@@ -1,7 +1,14 @@
 // Host tests for cross-family DFlash runtime helpers (core/models/shared/dflash_runtime.h).
+#include <unistd.h>
+
 #include <array>
 #include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "models/shared/dflash_runtime.h"
@@ -16,13 +23,13 @@ void check(bool ok, const char *why) {
 }
 
 template <class F>
-void throws_runtime(F f) {
+void throws_any(F f) {
   try {
     f();
-  } catch (const std::runtime_error &) {
+  } catch (const std::exception &) {
     return;
   }
-  throw std::runtime_error("expected runtime_error");
+  throw std::runtime_error("expected exception");
 }
 
 struct MockList {
@@ -32,25 +39,89 @@ struct MockList {
   void synchronize() { log->push_back(id + 100); }
 };
 
+void write_synthetic_dflash(const std::filesystem::path &dir, const DflashShape &s) {
+  std::filesystem::create_directories(dir);
+  std::vector<std::pair<std::string, std::vector<uint64_t>>> specs;
+  auto add = [&](const std::string &name, std::vector<uint64_t> shape) { specs.emplace_back(name, std::move(shape)); };
+  add("fc.weight", {s.embd, s.feat_dim()});
+  add("hidden_norm.weight", {s.embd});
+  add("norm.weight", {s.embd});
+  for (uint32_t l = 0; l < s.layers; l++) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    add(p + "input_layernorm.weight", {s.embd});
+    add(p + "post_attention_layernorm.weight", {s.embd});
+    add(p + "self_attn.q_norm.weight", {s.head_dim});
+    add(p + "self_attn.k_norm.weight", {s.head_dim});
+    add(p + "self_attn.q_proj.weight", {s.heads * s.head_dim, s.embd});
+    add(p + "self_attn.k_proj.weight", {s.kv_heads * s.head_dim, s.embd});
+    add(p + "self_attn.v_proj.weight", {s.kv_heads * s.head_dim, s.embd});
+    add(p + "self_attn.o_proj.weight", {s.embd, s.heads * s.head_dim});
+    add(p + "mlp.gate_proj.weight", {s.ff, s.embd});
+    add(p + "mlp.up_proj.weight", {s.ff, s.embd});
+    add(p + "mlp.down_proj.weight", {s.embd, s.ff});
+    add(p + "attention_conv.base_kernel", {s.conv_base_elements()});
+    add(p + "attention_conv.kernel_projection.weight", {s.kp_dim(), s.embd});
+    add(p + "mlp_conv.base_kernel", {s.conv_base_elements()});
+    add(p + "mlp_conv.kernel_projection.weight", {s.kp_dim(), s.embd});
+  }
+  std::string hdr = "{";
+  uint64_t off = 0;
+  std::vector<uint16_t> payload;
+  for (size_t i = 0; i < specs.size(); i++) {
+    if (i) hdr += ",";
+    const auto &[name, shape] = specs[i];
+    uint64_t elems = 1;
+    hdr += "\"" + name + "\":{\"dtype\":\"BF16\",\"shape\":[";
+    for (size_t d = 0; d < shape.size(); d++) {
+      if (d) hdr += ",";
+      hdr += std::to_string(shape[d]);
+      elems *= shape[d];
+    }
+    const uint64_t bytes = elems * 2;
+    hdr += "],\"data_offsets\":[" + std::to_string(off) + "," + std::to_string(off + bytes) + "]}";
+    off += bytes;
+    const size_t base = payload.size();
+    payload.resize(base + elems);
+    for (size_t e = 0; e < elems; e++) payload[base + e] = static_cast<uint16_t>(0x3f80u + (i * 13 + e) % 64);
+  }
+  hdr += "}";
+  const uint64_t hlen = hdr.size();
+  std::ofstream out(dir / kDflashWeightsFile, std::ios::binary);
+  out.write(reinterpret_cast<const char *>(&hlen), 8);
+  out.write(hdr.data(), static_cast<std::streamsize>(hdr.size()));
+  out.write(reinterpret_cast<const char *>(payload.data()), static_cast<std::streamsize>(payload.size() * 2));
+}
+
 }  // namespace
 
 int main() {
   // 1. Block validation.
   {
     const DfBlock dup[2] = {{0, 5, 10, 3}, {0, 8, 11, 2}};
-    throws_runtime([&] { df_validate_blocks(dup, 4); });
+    throws_any([&] { df_validate_blocks(dup, 4); });
     const DfBlock oob[1] = {{4, 5, 10, 3}};
-    throws_runtime([&] { df_validate_blocks(oob, 4); });
+    throws_any([&] { df_validate_blocks(oob, 4); });
     const DfBlock empty[1] = {{0, 5, 10, 0}};
-    throws_runtime([&] { df_validate_blocks(empty, 4); });
+    throws_any([&] { df_validate_blocks(empty, 4); });
     const DfBlock ok[2] = {{0, 5, 10, 3}, {1, 20, 11, 2}};
-    check(df_validate_blocks(ok, 4) == 5, "total block rows");
+    const ValidatedDfBlocks v = df_validate_blocks(ok, 4);
+    check(v.total_rows == 5 && v.head_rows == 3, "total and head block rows");
+    // STEP_MAX_ROWS limit: exact fit allowed, one over rejected.
+    const uint32_t per = STEP_MAX_RUN;
+    const uint32_t nblk = STEP_MAX_ROWS / per;
+    std::vector<DfBlock> full(nblk);
+    for (uint32_t i = 0; i < nblk; i++) full[i] = {i, i * 10, 1, per};
+    check(df_validate_blocks(full, nblk + 1).total_rows == nblk * per, "full row limit");
+    if (nblk * per == STEP_MAX_ROWS) {
+      full.push_back({nblk, 99, 1, 1});
+      throws_any([&] { df_validate_blocks(full, nblk + 1); });
+    }
   }
 
-  // 2. End-to-end df_submit_pass with embedding hook, vocab remapping, and multi-card merge.
+  // 2. End-to-end df_submit_pass with literal DflashBlockKey, vocab remapping, ties, and oversized top_n clamping.
   {
     const uint32_t cards = 2, slots = 2, max_cand = 2;
-    const std::array<uint32_t, 2> first = {0, 10};
+    const std::array<uint32_t, 2> first = {4, 10};
     const DfBlock blocks[2] = {{0, 5, 42, 3}, {1, 12, 99, 2}};
     DraftPlan bplan{};
     std::vector<std::pair<uint32_t, int32_t>> embedded;
@@ -58,44 +129,50 @@ int main() {
     MockList ctx[2] = {{1, &exec_log}, {2, &exec_log}};
     MockList blk[2] = {{10, &exec_log}, {20, &exec_log}};
     bool prepared = false, no_ctx_flag = false;
-    uint32_t seen_ctx_w = 0, seen_blk_key = 0;
+    uint32_t seen_ctx_w = 0, ctx_lookups = 0, blk_lookups = 0;
+    DflashBlockKey seen_blk_key{};
 
     std::vector<uint32_t> top_idx(cards * STEP_MAX_ROWS * max_cand, 0);
     std::vector<float> top_val(cards * STEP_MAX_ROWS * max_cand, 0.0f);
     std::vector<uint32_t> top_n(cards * STEP_MAX_ROWS, 0);
-    // 3 head rows total: 2 for block 0, 1 for block 1.
     for (uint32_t r = 0; r < 3; r++) {
-      top_n[0 * STEP_MAX_ROWS + r] = 2;
-      top_idx[(0 * STEP_MAX_ROWS + r) * max_cand + 0] = 10 + r;
-      top_val[(0 * STEP_MAX_ROWS + r) * max_cand + 0] = 1.0f;
-      top_idx[(0 * STEP_MAX_ROWS + r) * max_cand + 1] = 20 + r;
+      top_n[0 * STEP_MAX_ROWS + r] = r == 0 ? 99 : 2;  // oversized top_n must clamp to max_cand
+      top_idx[(0 * STEP_MAX_ROWS + r) * max_cand + 0] = 20 + r;
+      top_val[(0 * STEP_MAX_ROWS + r) * max_cand + 0] = 2.0f;
+      top_idx[(0 * STEP_MAX_ROWS + r) * max_cand + 1] = 10 + r;
       top_val[(0 * STEP_MAX_ROWS + r) * max_cand + 1] = 0.5f;
 
       top_n[1 * STEP_MAX_ROWS + r] = 1;
-      top_idx[(1 * STEP_MAX_ROWS + r) * max_cand + 0] = 30 + r;
+      top_idx[(1 * STEP_MAX_ROWS + r) * max_cand + 0] = 10 + r;  // tie at logit 2.0 -> lower mapped token wins
       top_val[(1 * STEP_MAX_ROWS + r) * max_cand + 0] = 2.0f;
     }
 
+    const DflashPassConfig cfg{cards, slots, 16, 777, true, first};
+    const DflashCandidateView cand{cards, max_cand, top_idx.data(), top_val.data(), top_n.data()};
     const auto out = df_submit_pass(
-        cards, slots, 16, 777, true, first, 0, bplan, blocks, max_cand, top_idx.data(), top_val.data(), top_n.data(),
+        cfg, 0, bplan, blocks, cand,
         [&](uint32_t row, int32_t tok) { embedded.emplace_back(row, tok); },
         [&](bool empty_ctx) {
           prepared = true;
           no_ctx_flag = empty_ctx;
         },
         [&](uint32_t c, uint32_t w) -> MockList & {
+          ctx_lookups++;
           seen_ctx_w = w;
           return ctx[c];
         },
-        [&](uint32_t c, uint32_t key) -> MockList & {
+        [&](uint32_t c, DflashBlockKey key) -> MockList & {
+          blk_lookups++;
           seen_blk_key = key;
           return blk[c];
         },
         [](uint32_t raw) { return (int32_t)(raw * 10); });
 
     check(prepared && no_ctx_flag, "prepare_events called with empty_ctx=true");
-    check(seen_ctx_w == 0 && seen_blk_key == df_block_key(8, 4), "block key for nb=5, nhead=3");
+    check(ctx_lookups == 0 && blk_lookups == cards, "block list resolved once per card");
+    check(seen_ctx_w == 0 && seen_blk_key == (DflashBlockKey{8, 4}), "literal block key {8, 4}");
     check(bplan.nrows == 5 && bplan.nhead == 3 && bplan.causal == 1, "block plan header");
+    check(bplan.rows[0].lo == 4 && bplan.rows[3].lo == 10, "window lower bounds clamped by first[]");
     check(embedded.size() == 5 && embedded[0] == std::pair<uint32_t, int32_t>{0, 42} &&
               embedded[1] == std::pair<uint32_t, int32_t>{1, 777} &&
               embedded[3] == std::pair<uint32_t, int32_t>{3, 99} &&
@@ -103,9 +180,81 @@ int main() {
           "anchor and mask token embeddings");
     check(exec_log == std::vector<uint32_t>({20, 10, 110, 120}), "block-only card submit and sync order");
     check(out.size() == 2 && out[0].size() == 2 && out[1].size() == 1, "candidate shapes");
-    check(out[0][0].size() == 2 && out[0][0][0].token == 300 && out[0][0][1].token == 100,
-          "merged, mapped, sorted top-2 candidates");
-    check(out[1][0][0].token == 320 && out[1][0][1].token == 120, "second block merged candidates");
+    check(out[0][0].size() == 2 && out[0][0][0].token == 100 && out[0][0][1].token == 200,
+          "equal-logit tie break picks lower mapped token");
+    check(out[1][0][0].token == 120 && out[1][0][1].token == 220, "second block merged candidates");
+
+    // Nonzero context + blocks submits context before block on each card.
+    exec_log.clear();
+    ctx_lookups = blk_lookups = 0;
+    const auto out2 = df_submit_pass(
+        cfg, 3, bplan, blocks, cand, [&](uint32_t, int32_t) {}, [&](bool) {},
+        [&](uint32_t c, uint32_t w) -> MockList & {
+          ctx_lookups++;
+          seen_ctx_w = w;
+          return ctx[c];
+        },
+        [&](uint32_t c, DflashBlockKey key) -> MockList & {
+          blk_lookups++;
+          seen_blk_key = key;
+          return blk[c];
+        });
+    check(ctx_lookups == cards && blk_lookups == cards && seen_ctx_w == 4, "context + block widths");
+    check(exec_log == std::vector<uint32_t>({2, 20, 1, 10, 110, 120}), "context+block submit and sync order");
+    check(out2[0][0][0].token == 10 && out2[0][0][1].token == 20, "identity map tie break");
+
+    // Context-only pass clears nhead/causal and skips fill_embed completely.
+    DraftPlan cplan{};
+    cplan.nhead = 7;
+    cplan.causal = 1;
+    const StepIn ctx_rows[2] = {{0, 1, 10}, {1, 2, 11}};
+    df_fill_context_plan(cplan, ctx_rows, 2, slots);
+    check(cplan.nrows == 2 && cplan.nhead == 0 && cplan.causal == 0, "context plan resets nhead and causal");
+    bool embed_called = false;
+    exec_log.clear();
+    const auto out_ctx = df_submit_pass(
+        cfg, 2, bplan, {}, cand, [&](uint32_t, int32_t) { embed_called = true; }, [&](bool empty_ctx) {
+          check(!empty_ctx, "nonempty context");
+        },
+        [&](uint32_t c, uint32_t w) -> MockList & {
+          seen_ctx_w = w;
+          return ctx[c];
+        },
+        [&](uint32_t c, DflashBlockKey) -> MockList & { return blk[c]; });
+    check(!embed_called && out_ctx.empty() && seen_ctx_w == 2, "context-only skips embeddings");
+    check(exec_log == std::vector<uint32_t>({2, 1, 101, 102}), "context-only submit and sync order");
+  }
+
+  // 3. Synthetic df_load_card test (2 layers, 2 cards, uint16_t and float rings) + bad shape guards.
+  {
+    const auto dir = std::filesystem::temp_directory_path() / ("df_load_test." + std::to_string(getpid()));
+    std::filesystem::remove_all(dir);
+    constexpr DflashShape s{2, 8, 4, 2, 2, 6, 4, 2, 16, 10000.0f, 8, 1e-6f};
+    write_synthetic_dflash(dir, s);
+    DflashFile file(dir, s);
+    std::vector<std::unique_ptr<uint8_t[]>> allocs;
+    auto upload = [&](const void *src, size_t bytes) -> void * {
+      auto buf = std::make_unique<uint8_t[]>(bytes);
+      if (src) std::memcpy(buf.get(), src, bytes);
+      void *p = buf.get();
+      allocs.push_back(std::move(buf));
+      return p;
+    };
+    DflashCardBuffers<uint16_t, 2> d16;
+    df_load_card<uint16_t, 2>(d16, file, s, 1, 2, 8, 2, 32, upload);
+    check(d16.nq == 2 && d16.nkv == 1 && d16.ff == 3 && d16.layers[0].rk && d16.layers[1].qkv && d16.bplan,
+          "uint16 ring card load");
+    DflashCardBuffers<float, 2> df32;
+    df_load_card<float, 2>(df32, file, s, 0, 2, 8, 2, 32, upload);
+    check(df32.nq == 2 && df32.nkv == 1 && df32.ff == 3 && df32.layers[0].rv && df32.hnorm && df32.cplan,
+          "float ring card load");
+    // Bad conv_kernel_size and bad card rank rejected.
+    DflashShape bad_conv = s;
+    bad_conv.conv_kernel_size = 3;
+    throws_any([&] { bad_conv.validate(); });
+    throws_any([&] { df_load_card<float, 2>(df32, file, s, 2, 2, 8, 2, 32, upload); });
+    throws_any([&] { df_load_card<float, 2>(df32, file, s, 0, 3, 8, 2, 32, upload); });
+    std::filesystem::remove_all(dir);
   }
 
   std::printf("dflash_runtime_test: ok\n");

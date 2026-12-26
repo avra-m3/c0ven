@@ -86,8 +86,8 @@ void Model::load_dflash(Card &card) {
     D.token_ids = upload<uint32_t>(card, df_vocab_.ids.data() + D.vocab.offset, D.vocab.count * sizeof(uint32_t));
   const shared::DflashFile file(opt_.draft_dir, kDfShape);
   const size_t part_floats = (size_t)(dfc_.heads / ncards_) * DF_SPLITS * DF_PART;
-  shared::df_load_card<uint16_t>(
-      D, file, kDfShape, card.c, ncards_, DF_FEAT, DF_KP, DF_RING, opt_.slots, part_floats,
+  shared::df_load_card<uint16_t, DF_LAYERS>(
+      D, file, kDfShape, card.c, ncards_, DF_RING, opt_.slots, part_floats,
       [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); });
 }
 
@@ -133,7 +133,7 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     D.ctx_lists[W] = std::move(list);
     return;
   }
-  const uint32_t key = shared::df_block_key(W, Wh);
+  const shared::DflashBlockKey key{W, Wh};
   if (opt_.trace) {
     D.trace[key] = static_cast<uint64_t *>(rt_->alloc_host(8192 * 8));
     L.trace(D.trace[key], 8192);
@@ -230,11 +230,18 @@ DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> 
 }
 
 DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
+  const auto span = std::span(blocks, nblocks);
   const GgufTensor &te = token_embedding_;
-  auto to_float = ggml_get_type_traits((ggml_type)te.type)->to_float;
+  const auto *to_float = nblocks ? ggml_get_type_traits((ggml_type)te.type)->to_float : nullptr;
+  const shared::DflashPassConfig cfg{ncards_, opt_.slots, DF_WINDOW, dfc_.mask_token, dfc_.is_causal, dffirst_};
+  const shared::DflashCandidateView cand{ncards_, opt_.candidates, dtop_idx_, dtop_val_, dtop_n_};
+  if (nblocks) {
+    const auto v = shared::df_validate_blocks(span, opt_.slots);
+    const shared::DflashBlockKey key{shared::df_pow2_width(v.total_rows), shared::df_pow2_width(v.head_rows)};
+    for (uint32_t c = 0; c < ncards_; c++) cards_[c]->df->last = key;
+  }
   return shared::df_submit_pass(
-      ncards_, opt_.slots, DF_WINDOW, dfc_.mask_token, dfc_.is_causal, dffirst_, dfcplan_->nrows, *dfbplan_,
-      std::span(blocks, nblocks), opt_.candidates, dtop_idx_, dtop_val_, dtop_n_,
+      cfg, dfcplan_->nrows, *dfbplan_, span, cand,
       [&](uint32_t r, int32_t tok) {
         to_float(te.data + (uint64_t)tok * te.row_bytes(), dfembed_ + (size_t)r * dfc_.embd, dfc_.embd);
       },
@@ -244,11 +251,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
           for (uint32_t c = 0; c < ncards_; c++) ZE_CHECK(zeEventHostSignal((*devents_)[2 * DF_LAYERS * ncards_ + c]));
       },
       [&](uint32_t c, uint32_t ctx_width) -> ze::List & { return *cards_[c]->df->ctx_lists.at(ctx_width); },
-      [&](uint32_t c, uint32_t block_key) -> ze::List & {
-        DfCard &d = *cards_[c]->df;
-        d.last = block_key;
-        return *d.block_lists.at(d.last);
-      },
+      [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & { return *cards_[c]->df->block_lists.at(key); },
       [&](uint32_t raw) { return (int32_t)df_vocab_.token(raw); });
 }
 
@@ -259,7 +262,7 @@ void Model::df_start(uint32_t slot, uint32_t first) {
 
 std::vector<TraceRow> Model::df_trace(uint32_t c) const {
   const DfCard *D = df_on_ ? cards_.at(c)->df.get() : nullptr;
-  if (!D || !D->trace.count(D->last)) return {};
+  if (!D || !D->last.width || !D->trace.count(D->last)) return {};
   return trace_rows(*D->block_lists.at(D->last), D->trace.at(D->last), rt_->cards()[c]);
 }
 
