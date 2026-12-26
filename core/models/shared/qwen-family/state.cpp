@@ -9,6 +9,7 @@
 
 #include "model_impl.h"
 
+#include "models/shared/checkpoints.h"
 #include "models/shared/qwen-family/fixed_state.h"
 #include "models/shared/qwen-family/page_runs.h"
 
@@ -48,64 +49,31 @@ void Model::free_pinned(void *p) {
 }
 
 void Model::alloc_checkpoints(uint32_t count, uint64_t slot_bytes, std::vector<uint8_t *> &out) {
-  out.assign(count, nullptr);
-  info_.checkpoint_huge_bytes = 0;
-  if (count == 0) {
-    info_.huge_pages_mapped_bytes = host_pool_ ? host_pool_->total_mapped_bytes() : 0;
-    return;
-  }
-  const uint64_t stride = align256(slot_bytes);
-  const uint64_t total = (uint64_t)count * stride;
-  if (host_pool_ && opt_.checkpoint_huge_bytes > 0) {
-    if (HostSlab *slab = host_pool_->alloc_slab(HostPoolTag::checkpoints, total, opt_.checkpoint_huge_bytes)) {
-      const uint64_t need = qwen_family::max_fixed_state_region(cards_);
-      if (need > ckpt_bounce_bytes_) {
-        if (ckpt_bounce_) rt_->free(ckpt_bounce_);
-        ckpt_bounce_ = nullptr;
-        ckpt_bounce_bytes_ = 0;
-        ckpt_bounce_ = static_cast<uint8_t *>(rt_->alloc_host(need));
-        ckpt_bounce_bytes_ = need;
-      }
-      for (uint32_t i = 0; i < count; i++) out[i] = slab->carve(slot_bytes, 256);
-      info_.checkpoint_huge_bytes = host_pool_->payload_bytes(HostPoolTag::checkpoints);
-      info_.huge_pages_mapped_bytes = host_pool_->total_mapped_bytes();
-      return;
-    }
-    host_pool_->check_fallback(HostPoolTag::checkpoints, total, opt_.huge_fallback_bytes);
-  }
+  shared::CheckpointSlab slab{host_pool_.get(), opt_.checkpoint_huge_bytes, opt_.huge_fallback_bytes, ckpt_bounce_,
+                              ckpt_bounce_bytes_};
+  const uint64_t need = count ? qwen_family::max_fixed_state_region(cards_) : 0;
   try {
-    for (uint32_t i = 0; i < count; i++) out[i] = static_cast<uint8_t *>(rt_->alloc_host(slot_bytes));
+    slab.allocate(*rt_, info_, count, slot_bytes, out, need);
   } catch (...) {
-    for (uint8_t *p : out)
-      if (p) rt_->free(p);
-    out.clear();
+    ckpt_bounce_ = slab.bounce;
+    ckpt_bounce_bytes_ = slab.bounce_bytes;
     throw;
   }
-  info_.huge_pages_mapped_bytes = host_pool_ ? host_pool_->total_mapped_bytes() : 0;
+  ckpt_bounce_ = slab.bounce;
+  ckpt_bounce_bytes_ = slab.bounce_bytes;
 }
 
 void Model::free_checkpoints(std::vector<uint8_t *> &ptrs) {
   // A failed wake can leave a slab without any published slot pointers.
-  if (host_pool_ && host_pool_->slab(HostPoolTag::checkpoints)) {
-    host_pool_->release_slab(HostPoolTag::checkpoints);
-    if (ckpt_bounce_) rt_->free(ckpt_bounce_);
-    ckpt_bounce_ = nullptr;
-    ckpt_bounce_bytes_ = 0;
-  } else {
-    for (uint8_t *p : ptrs)
-      if (p) rt_->free(p);
-  }
-  ptrs.clear();
-  info_.checkpoint_huge_bytes = 0;
-  info_.huge_pages_mapped_bytes = host_pool_ ? host_pool_->total_mapped_bytes() : 0;
+  shared::CheckpointSlab slab{host_pool_.get(), opt_.checkpoint_huge_bytes, opt_.huge_fallback_bytes, ckpt_bounce_,
+                              ckpt_bounce_bytes_};
+  slab.release(*rt_, info_, ptrs);
+  ckpt_bounce_ = slab.bounce;
+  ckpt_bounce_bytes_ = slab.bounce_bytes;
 }
 
 void Model::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) {
-  if (slot >= opt_.slots || first > npp_ || n > npp_ - first) throw std::runtime_error("pages out of the slot's table");
-  for (uint32_t i = 0; i < n; i++)
-    if (pages[i] >= kv_pages_ || pages[i] % page_classes_ != (first + i) % page_classes_)
-      throw std::runtime_error("page " + std::to_string(pages[i]) + " cannot hold logical page " +
-                               std::to_string(first + i));
+  shared::validate_page_table_write(slot, opt_.slots, first, npp_, pages, n, kv_pages_, page_classes_);
   if (kv_res_) kvs_to_[slot] = 0;  // the slot's new pages have no resident copy
   if (n == 0) return;
   if (!ptab_host_.empty()) std::memcpy(ptab_host_.data() + (size_t)slot * npp_ + first, pages, (size_t)n * 4);
