@@ -54,20 +54,18 @@ uint8_t *Model::kv_region(Card &card, uint32_t x, uint64_t unit, uint32_t div, u
 
 // The pages region x backs with its fixed part and `blocks` blocks.
 uint32_t Model::kv_pages_of(uint32_t x, size_t blocks) const {
-  const uint64_t bytes = kv_home(x).fixed + blocks * blk_;
-  return (uint32_t)std::min<uint64_t>(kv_cap_[x], bytes / kv_unit_[x] * kv_div_[x]);
+  return shared::vm_region_pages(kv_home(x).fixed, blk_, kv_unit_[x], kv_div_[x], kv_cap_[x], blocks);
 }
 
 // The blocks region x needs past its fixed part for the pages [0, pages).
 size_t Model::kv_blocks_for(uint32_t x, uint32_t pages) const {
-  const uint64_t bytes = cdiv(pages, kv_div_[x]) * kv_unit_[x], fixed = kv_home(x).fixed;
-  return bytes > fixed ? cdiv(bytes - fixed, blk_) : 0;
+  return shared::vm_region_blocks(kv_home(x).fixed, blk_, kv_unit_[x], kv_div_[x], pages);
 }
 
 // The slots layer l's cache holds with its fixed part and `blocks` blocks.
 uint32_t Model::cache_slots(uint32_t l, size_t blocks) const {
   const Card &c0 = home(l);
-  return (uint32_t)std::min<uint64_t>(shape_.experts, (c0.cache[l].fixed + blocks * blk_) / c0.layers[l].slot_bytes);
+  return shared::vm_cache_slots(c0.cache[l].fixed, blk_, c0.layers[l].slot_bytes, shape_.experts, blocks);
 }
 
 // The load's split of each card, per group. Fixed parts: the pool's (kv_region) and n_min experts a layer in each
@@ -173,18 +171,7 @@ void Model::share_cards(bool first, const std::vector<uint64_t> &budget, const s
 // Layer l's cache on a card at `blocks` blocks past its fixed part: blocks from the spare ones, or back to them. The
 // maps are queued (run_vm).
 void Model::map_cache(Card &card, uint32_t l, size_t blocks) {
-  Region &r = card.cache[l];
-  while (r.blocks.size() < blocks) {
-    if (card.spare.empty()) throw std::logic_error("map_cache: no spare block");
-    r.blocks.push_back(card.spare.back());
-    card.spare.pop_back();
-    vm_ops_.push_back({r.va + r.fixed + (r.blocks.size() - 1) * blk_, r.blocks.back()});
-  }
-  while (r.blocks.size() > blocks) {
-    vm_ops_.push_back({r.va + r.fixed + (r.blocks.size() - 1) * blk_, nullptr});
-    card.spare.push_back(r.blocks.back());
-    r.blocks.pop_back();
-  }
+  shared::vm_resize_region(card.cache[l], card.spare, blk_, blocks, vm_ops_, "map_cache");
 }
 
 // The pool's pages [0, pages) and the ring's [0, ring) backed on every card, from the spare blocks; the maps queued
@@ -196,12 +183,8 @@ void Model::grow_kv(uint32_t pages, uint32_t ring) {
     for (uint32_t x = 0; x < card->kv.size(); x++) {
       Region &r = card->kv[x];
       if (!r.va) continue;
-      while (r.blocks.size() < kv_blocks_for(x, kv_level(x, pages, ring))) {
-        if (card->spare.empty()) throw std::logic_error("grow_kv: no spare block");
-        r.blocks.push_back(card->spare.back());
-        card->spare.pop_back();
-        vm_ops_.push_back({r.va + r.fixed + (r.blocks.size() - 1) * blk_, r.blocks.back()});
-      }
+      const size_t want = kv_blocks_for(x, kv_level(x, pages, ring));
+      if (r.blocks.size() < want) shared::vm_resize_region(r, card->spare, blk_, want, vm_ops_, "grow_kv");
     }
   own_levels();
 }
@@ -237,12 +220,9 @@ void Model::shrink_kv(uint32_t pages, uint32_t ring) {
     for (uint32_t x = 0; x < card->kv.size(); x++) {
       Region &r = card->kv[x];
       if (!r.va) continue;
-      while (r.blocks.size() > kv_blocks_for(x, kv_level(x, pages, ring))) {
-        vm_ops_.push_back({r.va + r.fixed + (r.blocks.size() - 1) * blk_, nullptr});
-        card->spare.push_back(r.blocks.back());
-        r.blocks.pop_back();
-        gave = true;
-      }
+      const size_t want = kv_blocks_for(x, kv_level(x, pages, ring));
+      if (r.blocks.size() > want)
+        gave |= shared::vm_resize_region(r, card->spare, blk_, want, vm_ops_, "shrink_kv");
     }
   if (!gave) return;
   own_levels();
