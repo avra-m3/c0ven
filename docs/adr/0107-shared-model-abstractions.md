@@ -34,30 +34,29 @@ Adding a model currently copies or re-implements subsystems that share the same 
 2. Each shared subsystem splits into two layers so a model can adopt the default or eject where a faster
    strategy exists:
    - **Policy and orchestration:** pure C++ state machines with no dependency on a model's `Model` or `Card`
-     struct. Examples: `MtpDrafter` (shifted-pair catch-up and chained proposal loop), `DflashDrafter`
-     (block-draft proposal loop and context-plan builder), `SwapPolicy` (decayed routing counts and hysteresis
-     swap selection), and `KvSharePlanner` (2 MiB VM block accounting between KV regions and expert cache slots).
+     struct: `MtpDrafter` (`MtpPolicy`), `DflashDrafter` (block-draft proposal loop and context-plan builder),
+     `SwapPolicy` with `LayerSlots` (`choose_swaps`, `decay_routing`, `plan_cache_eviction`, `plan_cache_refills`,
+     `compact_evicted_slots`), and `VmRegion` / `VmRemapper` (block accounting and background remapping).
    - **Execution and backing:** reusable loaders and device-pass drivers parameterized by narrow value structs
-     or hook interfaces (`MtpPasses`, `DflashPasses`, `DflashLoader`, `ExpertBacking`, `PageStateOps`).
+     or hook interfaces: `MtpPasses`, `DflashPasses`, `DflashFile`, `DflashShape`, `DflashCardBuffers`,
+     `DflashPassConfig`, `DflashCandidateView`, `CheckpointSlab`, and `PageTableLayout`.
 3. Models retain three eject hatches at every subsystem:
-   - **Configure:** supply policy parameters (for example, `MtpPolicy::prompt_terminal_only`, per-slot
-     `draft_end`, `DflashConfig` feature source and prompt window, or fixed expert placement per
-     [ADR-0105](0105-fixed-expert-placement.md)).
+   - **Configure:** supply policy parameters (for example, `MtpPolicy::prompt_terminal_only`, `use_slot_end`,
+     `chain_reserve`, `DflashDrafter`'s feature kind and prompt window, `SwapPolicy`, or fixed expert placement
+     per [ADR-0105](0105-fixed-expert-placement.md)).
    - **Override execution:** keep the shared policy/orchestration class and provide a model-specific pass or
      backing implementation (for example, `nemochonk` keeps its MXFP4/MQA `MtpPasses` while sharing
      `MtpDrafter`, or a model supplies custom fused DFlash kernels behind `DflashPasses`).
    - **Full eject:** bypass the shared subsystem completely and implement `engine::Drafter` or `Model::swap_round`
      directly when the model's strategy does not fit the shared contract.
 4. New shared C++ sources compile once into `engine_core`. No new file may use `QWEN_MODEL` or include
-   `model_impl.h` by bare name; existing `QWEN_MODEL` object-library sources (`kv_share.cpp`, `mtp_weights.cpp`,
-   `state.cpp`, `swap.cpp`) migrate out of the per-model loop as each subsystem is unified.
-5. `engine/models/shared/` holds shared Python helpers for GGUF/safetensors header reading, draft discovery,
-   routing profiles and `OpenConfig` assembly, without importing from a specific model package.
-6. The unification lands in four vertical slices on branch `v1.0`, each independently testable:
-   1. Shared MTP and DFlash drafters and DFlash safetensors loader.
-   2. Shared expert movement: routing stats, swap policy, residency/mover runtime and KV-VM block sharing.
-   3. Shared page-table and checkpoint state runtime, removing the remaining `QWEN_MODEL` double-compiled sources.
-   4. Shared Python `engine/models/shared/` setup and memory-plan helpers.
+   `model_impl.h` by bare name. The existing `QWEN_MODEL` object-library sources (`kv_share.cpp`, `mtp_weights.cpp`,
+   `state.cpp`, `swap.cpp`) remain permitted under [ADR-0086](0086-isolate-the-qwen4-model.md) item 6 until a
+   follow-up migration retires them.
+5. `engine/models/shared/` holds shared Python helpers (`dflash.py`, `open_config.py`) without importing from a
+   specific model package. `open_config.py` avoids the filename `setup.py` so `engine.models.<arch>.setup`
+   discovery never treats `shared` as a model architecture. `engine/models/qwen_family.py` retains Qwen-specific
+   imports from `engine.models.qwen4exp.*` for now.
 
 ## Options not chosen
 
@@ -72,8 +71,10 @@ Adding a model currently copies or re-implements subsystems that share the same 
 ## Consequences
 
 - `MtpDrafter` replaces both `engine::qwen_family::MtpDrafter` and `nemochonk`'s `NanoDrafter`.
-- `DflashDrafter` and `DflashFile` move to `core/models/shared/`, removing duplicate safetensors loading and
-  config validation from `qwen4` and `qwen4exp`.
-- Subsequent slices lift expert swapping, KV-VM sharing, checkpoint state and Python setup helpers onto the same
-  layered pattern, shrinking the code required to bring up a new architecture without locking any model out of a
-  faster private path.
+- `DflashDrafter`, `DflashFile`, `DflashCardBuffers` and `df_submit_pass` live in `core/models/shared/`,
+  removing duplicate safetensors loading, config validation, weight sharding and submission logic from `qwen4`
+  and `qwen4exp`.
+- `expert_movement.{h,cpp}`, `kv_vm.h`, `checkpoints.h`, and `engine/models/shared/{dflash,open_config}.py`
+  provide tested cross-family building blocks without locking any model out of a faster private path.
+- Remaining follow-up work (retiring `QWEN_MODEL` double-compilation, sharing MTP recording/readback, and
+  removing `qwen_family.py`'s `qwen4exp` imports) stays tracked separately per [ADR-0014](0014-no-plans-in-docs.md).

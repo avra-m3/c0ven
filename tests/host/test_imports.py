@@ -46,6 +46,35 @@ def test_the_engine_outside_models_names_no_model():
     assert offenders == {}
 
 
+def test_shared_models_package_imports_no_concrete_model():
+    names = set(model_names())
+    shared_dir = ROOT / "engine" / "models" / "shared"
+    offenders: dict[str, list[str]] = {}
+    for p in sorted(shared_dir.rglob("*.py")):
+        tree = ast.parse(p.read_text(), str(p))
+        hits: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    parts = alias.name.split(".")
+                    if len(parts) >= 3 and parts[:2] == ["engine", "models"] and parts[2] in names:
+                        hits.add(alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.module:
+                    parts = node.module.split(".")
+                    if node.level == 0 and len(parts) >= 3 and parts[:2] == ["engine", "models"] and parts[2] in names:
+                        hits.add(node.module)
+                    if node.level == 0 and node.module == "engine.models":
+                        hits.update(f"engine.models.{a.name}" for a in node.names if a.name in names)
+                    if node.level >= 2 and parts[0] in names:
+                        hits.add("." * node.level + node.module)
+                elif node.level >= 2:
+                    hits.update("." * node.level + a.name for a in node.names if a.name in names)
+        if hits:
+            offenders[str(p.relative_to(ROOT))] = sorted(hits)
+    assert offenders == {}
+
+
 def test_protocol_imports_nothing_of_ours():
     ours = {"engine", "frontend", "tools", "tests"}
     assert {m.split(".")[0] for m in imported_modules(ROOT / "protocol.py")} & ours == set()

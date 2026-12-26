@@ -7,11 +7,12 @@ from pathlib import Path
 
 from engine.api.interface import PAGE_CELLS, OpenConfig, Tensor
 from engine.memory_plan import MemoryPlan, PlanError, PlanOptions
+from engine.models import effective_cpu_workers
 from engine.models.nemochonk.memory import MAX_CONTEXT, memory_plan, model_memory
 from engine.models.nemochonk.placement import routing_profile
 from engine.models.nemochonk.split import split_of
 from engine.models.nemochonk.tensors import read_table
-from engine.models.shared.setup import build_open_config
+from engine.models.shared.open_config import build_open_config
 from engine.scheduler import CheckpointRule, every_16k
 
 __all__ = [
@@ -78,6 +79,7 @@ def open_config(
     resident weights. Pass the same checkpoint as draft to load its embedded MTP on two cards.
     Raise PlanError for invalid files, options or drafts.
     """
+    workers = effective_cpu_workers(cpu_workers)
     if model is None or options.ngram_in_ram:
         raise PlanError("NemoChonk needs a text checkpoint without an n-gram table")
     if draft is not None and draft.resolve() != model.resolve():
@@ -101,20 +103,17 @@ def open_config(
     mp = memory_plan(memory, options, prompt_chunk=_prompt_chunk)
     limit = mp.ordinary_host_limit if options.hugetlb_pool is not None else None
     config = build_open_config(
+        mp,
         shard_paths=tuple(map(str, table.shard_paths)),
         tensors=tensors,
-        options=options,
-        mp=mp,
         eos_ids=(2,),  # </s> in the checkpoint's Tekken v15 special tokens
         vocab_size=table.params["vocab_size"],
         deterministic=deterministic,
-        cpu_workers=cpu_workers,
-        max_context=options.context,
-        max_cards=options.cards,
+        cpu_workers=workers,
         ordinary_host_limit=limit,
         draft_dir=str(Path(table.shard_paths[0]).parent) if draft is not None else "",
         fixed_placement=True,
-        prompt_chunk=_prompt_chunk(options.context),
+        prompt_chunk=_prompt_chunk(mp.options.context),
         private_prefix_tail=draft is not None,
         routing_profile=routing_profile(mp, table),
     )
