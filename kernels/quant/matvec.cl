@@ -90,7 +90,7 @@ REQD_SG __kernel void matvec(__global const uchar *W, uint rows, uint bpr, __glo
   matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, 0, 0, rows, 0 GRID_ARG);
 }
 
-#if QTYPE == QT_Q8_0 && LANES == 16 && MAXT == 8
+#if QTYPE == QT_Q8_0 && LANES == 16
 // Four whole output rows per group, 2,048 columns. Keep row_dot's two half sums and lane order at every width.
 static inline void q8_2048(__global const uchar *W, uint rows, __global const uchar *act, uint ntok,
                            __global float *y, uint width) {
@@ -116,13 +116,24 @@ static inline void q8_2048(__global const uchar *W, uint rows, __global const uc
 }
 #endif
 
-#if MAXT == 8 && MATVEC_STEP_MODULE(QTYPE, LANES)
+#if (MAXT == 8 || QTYPE == QT_Q8_0) && MATVEC_STEP_MODULE(QTYPE, LANES)
 #if QTYPE == QT_Q8_0
+#if MAXT == 8
 #define MV_STEP(N)                                                                                           \
   REQD_SG __kernel void matvec_step_##N(__global const uchar *W, uint rows, __global const uchar *act,        \
                                        __global const uint *ntok, __global float *y) {                        \
     if (*ntok) q8_2048(W, rows, act, *ntok, y, N);                                                            \
   }
+#else
+// The second group in y takes the last four or eight tokens of a wide list.
+#define MV_STEP(N)                                                                                           \
+  REQD_SG __kernel void matvec_step_##N(__global const uchar *W, uint rows, __global const uchar *act,        \
+                                       __global const uint *ntok, __global float *y) {                        \
+    const uint t = 8 * get_group_id(1);                                                                     \
+    const uint width = N == 12 && t ? 4 : 8;                                                                \
+    if (*ntok > t) q8_2048(W, rows, act + t * A8_BYTES(2048), *ntok - t, y + t * rows, width);              \
+  }
+#endif
 #else
 #define MV_STEP(N)                                                                                              \
   REQD_SG __kernel void matvec_step_##N(__global const uchar *W, uint rows, uint bpr, __global const uchar *act, \
@@ -132,12 +143,17 @@ static inline void q8_2048(__global const uchar *W, uint rows, __global const uc
     matvec_rows(W, rows, bpr, act, K, act_stride, ntok_p, y, y_stride, 0, 0, rows, N GRID_ARG);                   \
   }
 #endif
+#if MAXT == 8
 MV_STEP(1)
 MV_STEP(2)
 MV_STEP(3)
 MV_STEP(4)
 MV_STEP(6)
 MV_STEP(8)
+#else
+MV_STEP(12)
+MV_STEP(16)
+#endif
 #undef MV_STEP
 #endif
 
@@ -185,6 +201,16 @@ static inline float silu(float x) { return x / (1.0f + exp(-x)); }
 static inline void row_dot_g(__global const uchar *W, ulong n, uint r, uint bpr, __global const uchar *act, uint K,
                              uint act_stride, uint div, const uint asg[MOE_GROUP_MAX], uint na,
                              float acc[MOE_GROUP_MAX] GRID_PARAM) {
+#if MAXT == 8 && (LANES == 16 || LANES == 4) && (QTYPE == QT_Q4_K || QTYPE == QT_Q5_K || QTYPE == QT_Q6_K)
+  // The whole group shares na. A single assignment needs only one accumulator and one lane reduction.
+  if (na == 1) {
+    float one[MAXT];
+    row_dot(W, n, r, bpr, act + (asg[0] / div) * act_stride, K, act_stride, 1, 1, sg_lane() % LANES, LANES,
+            one GRID_ARG);
+    acc[0] = one[0];
+    return;
+  }
+#endif
   uint lane = sg_lane() % LANES;
   uint units = K / 32;
   for (uint t = 0; t < MOE_GROUP_MAX; t++) acc[t] = 0.0f;

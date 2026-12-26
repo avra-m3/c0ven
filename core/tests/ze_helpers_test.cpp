@@ -1,5 +1,6 @@
 // Host-only checks for Level Zero chip-family matching, SPIR-V directory selection, and peer-probe error handling.
 #include <stdexcept>
+#include <filesystem>
 #include <string>
 
 #include "test_util.h"
@@ -24,6 +25,21 @@ ze::Card card_with_ip(const char *name, uint32_t ip) {
 }  // namespace
 
 int main() {
+  for (const char *override : {"1", "0", ""}) {
+    EXPECT(!setenv("ENGINE_NO_P2P", override, 1), "cannot set peer override");
+    for (bool supported : {true, false}) {
+      unsigned probes = 0;
+      ze::PeerAccess peer;
+      auto probe = [&](std::string *) { ++probes; return supported; };
+      const bool disabled = *override == '1';
+      for (int i = 0; i < 2; ++i)
+        EXPECT(peer.enabled(probe) == (!disabled && supported), "wrong peer mode: ENGINE_NO_P2P=%s, probe=%d",
+               override, supported);
+      EXPECT(probes == unsigned(!disabled), "probing disabled or already checked peers");
+    }
+  }
+  EXPECT(std::filesystem::equivalent(ze::build_path("core/tests/ze_helpers_test"), "/proc/self/exe"),
+         "build paths resolve from the executable");
   EXPECT(!card_with_ip("none", 0).is_hpg(), "unreported ip must not match HPG");
   EXPECT(!card_with_ip("TGL", make_ip(12, 0, 0)).is_hpg(), "Tiger Lake (12.0.0) must not match HPG");
   EXPECT(!card_with_ip("DG1", make_ip(12, 10, 0)).is_hpg(), "DG1 (12.10.0) must not match HPG");

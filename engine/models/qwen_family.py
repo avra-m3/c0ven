@@ -14,6 +14,7 @@ from typing import cast
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS, OpenConfig, SplitKind, Tensor
 from engine.memory_plan import MIB, MemoryPlan, ModelMemory, PlanOptions, host_limit
+from engine.models import effective_cpu_workers
 from engine.models.qwen4exp import numbers
 from engine.models.qwen4exp.draft import (
     DFLASH_FILES,
@@ -140,8 +141,13 @@ def decoder_table(table: TensorTable) -> TensorTable:
     return replace(table, tensors=tuple(t for t in table.tensors if t.layer < layers))
 
 
-def draft_dir(model: Path, table_cache: Path | None = None) -> Path | None:
-    """The drafter for `model`: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
+def planning_cards(available: int) -> int:
+    """Pass all available cards to the setup that chooses the tensor split. Zero means no cards were read."""
+    return available
+
+
+def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
+    """The drafter for `model` on any card count: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
     (MODEL_FILES.md, "The DFlash 2 drafter"), else `model` when the GGUF embeds an MTP block, else `mtp/` with its
     manifest (MODEL_FILES.md, "The MTP layer"), else None. A `dflash/` that holds only the split layout
     (`dflash-manifest.json`) raises FileNotFoundError."""
@@ -411,13 +417,15 @@ def model_memory(
     replicate_ple_history: bool = False,
     dflash_value_bytes: int = F32,
     mtp_expert_bytes: tuple[int, int] | None = None,
+    resident_block_bytes: int = 0,
 ) -> ModelMemory:
     """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and
     checkpoints a full PLE history. `dflash_value_bytes` is the size of each DFlash ring element.
-    Raise ValueError for an unsupported card count."""
+    A positive `resident_block_bytes` enables full KV residency for a single group and gives the VM block size
+    for its expert cache. Raise ValueError for an unsupported card count."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
     expert_total = table.bytes_of(Category.EXPERTS)
@@ -448,6 +456,14 @@ def model_memory(
 
     if len(groups) == 1:
         draft_kv_planned = draft_kv // cards
+        slot_bytes = [_stage_bytes(table, layer, cards) for layer in range(table.layers)]
+        # share_cards backs each layer separately. Its expert slots use the same aligned matrices as staging.
+        block = resident_block_bytes
+        full_cache = 0
+        if block > 0:
+            for size in slot_bytes:
+                layer_bytes = size * table.experts_per_layer
+                full_cache += -(-layer_bytes // block) * block
 
         def working_of(o: PlanOptions, pool: int) -> int:
             """What the core holds beside the plan's rows, and the difference between its K and V and indexer keys and
@@ -466,8 +482,8 @@ def model_memory(
 
         return ModelMemory(
             cards=cards,
-            staging_per_uncached=STAGED_LAYERS
-            * max(_stage_bytes(table, layer, cards) for layer in range(table.layers)),
+            staging_per_uncached=STAGED_LAYERS * max(slot_bytes),
+            resident_expert_bytes=full_cache,
             weights_per_card=sum(bytes_per_card(t, cards, split_of) for t in table.tensors),
             draft_per_card=draft_per_card(shapes, cards, mtp_expert_bytes=mtp_expert_bytes),
             working_per_card=CORE_RESERVE + working[cards],
@@ -612,7 +628,7 @@ def open_from_plan(
         checkpoints=options.checkpoints,
         kv_resident_cells=mp.kv_resident_cells,
         experts_cached=mp.experts_cached,
-        cpu_workers=int(os.environ.get("ENGINE_CPU_WORKERS", cpu_workers)),
+        cpu_workers=effective_cpu_workers(cpu_workers),
         eos_ids=table.eos_ids,
         vocab_size=table.vocab,
         deterministic=deterministic,

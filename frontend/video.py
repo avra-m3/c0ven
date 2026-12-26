@@ -20,7 +20,7 @@ import numpy as np
 from av.error import FFmpegError
 from PIL import Image as PILImage
 
-from frontend.images import FACTOR, MAX_SOURCE_PIXELS, PATCH, ImageError, from_base64
+from frontend.images import FACTOR, MAX_SOURCE_PIXELS, PATCH, ImageError, decode_data_url
 
 FPS = 2.0
 """Frames sampled per second of video (`Qwen3VLVideoProcessor.fps`)."""
@@ -54,12 +54,7 @@ class FramePair:
 
 def from_data_url(url: str) -> bytes:
     """The bytes of a `data:video/...;base64,` URL. Other URLs are refused: this engine does not fetch."""
-    if not url.startswith("data:"):
-        raise ImageError("only data: URLs are read; this engine does not fetch videos")
-    head, sep, data = url.partition(",")
-    if not sep or not head.endswith(";base64") or not head[5:].startswith("video/"):
-        raise ImageError("a video URL must be data:video/<type>;base64,<data>")
-    return from_base64(data)
+    return decode_data_url(url, "video", "a", "videos")
 
 
 def sample(total: int, fps: float) -> list[int]:

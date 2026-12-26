@@ -151,6 +151,8 @@ class MockEngine:
     def open(self, config: OpenConfig) -> EngineFacts:
         if self._config is not None:
             raise EngineError(ErrorCode.WRONG_STATE, "already open")
+        if config.private_prefix_tail:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "the loaded model does not support a private prefix tail")
         self._config = config
         return self._facts(config)
 
@@ -361,6 +363,7 @@ class MockEngine:
                     raise PlanFault(op.slot, f"checkpoint {op.checkpoint} is not a strict prefix of the prompt")
                 s.state = ck.state
                 s.tokens = list(ck.tokens)
+                self._stats = replace(self._stats, restores=self._stats.restores + 1)
             case "drop":
                 self._checkpoints.pop(op.checkpoint, None)
             case _:
@@ -392,7 +395,7 @@ class MockEngine:
             if s.stalled and change.op != PageOp.UNASSIGN:
                 s.stalled = False
 
-    def _write(self, slot: int, s: _Slot, token: int) -> bool:
+    def _write(self, s: _Slot, token: int) -> bool:
         """Process one token at the slot's next position. False if its page is not assigned."""
         position = len(s.tokens)
         physical = s.table.get(position // PAGE_CELLS)
@@ -473,7 +476,7 @@ class MockEngine:
             if not s.decoding or s.finished or slot in started:
                 continue
             assert s.pending is not None
-            if not self._write(slot, s, s.pending):
+            if not self._write(s, s.pending):
                 if not s.stalled:
                     s.stalled = True
                     self._stats = replace(self._stats, stalls=self._stats.stalls + 1)
@@ -490,8 +493,13 @@ class MockEngine:
             time.sleep(t_ms / 1e3)
         t_ns = int(t_ms * 1e6)
         st = self._stats
+        plan_hash = st.plan_hash
+        if self.config.fixed_work:
+            for word in (self._step, rows, decoded):
+                plan_hash = (plan_hash ^ word) * 1099511628211 & _MASK
         self._stats = replace(
             st,
+            plan_hash=plan_hash,
             plans=st.plans + 1,
             busy_ns=st.busy_ns + t_ns,
             prompt_chunks=st.prompt_chunks + chunks,
@@ -515,7 +523,7 @@ class MockEngine:
         if last != (first + count == len(s.prompt)):
             raise PlanFault(slot, "the last flag does not match the prompt's end")
         for position in range(first, first + count):
-            if not self._write(slot, s, s.prompt[position]):
+            if not self._write(s, s.prompt[position]):
                 raise PlanFault(slot, f"prompt position {position} has no page")
         self._verify(slot, s)
         self._emit(EventKind.PROMPT_DONE, slot, len(s.tokens), count)

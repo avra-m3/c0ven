@@ -18,7 +18,7 @@ import pytest
 
 import protocol
 from engine import fit
-from engine.api.interface import StepPlan
+from engine.api.interface import EngineError, ErrorCode, StepPlan
 from engine.api.mock import MockEngine
 from engine.api.reference import ReferenceEngine
 from engine.process import SwapWatch, architecture, cache_dir, make_engine, model_module, read_cost, serve
@@ -211,14 +211,15 @@ def test_images_sent_while_asleep_go_with_their_refused_request():
     assert e.quit() == 0
 
 
-def test_sleep_cancels_the_running_request_and_refuses_the_queued_one():
+@pytest.mark.parametrize("exit_after", [False, True])
+def test_sleep_cancels_the_running_request_and_refuses_the_queued_one(exit_after: bool):
     """One slot: request 1 runs (the mock taking 11 ms a step), request 2 waits for the slot."""
     e = Pipe("--context", "8192", "--realtime")
     e.until(protocol.Ready)
     e.send(protocol.Gen(1, 4000, (1, 2, 3)))
     e.send(protocol.Gen(2, 4, (4, 5)))
     e.until(protocol.Tokens)
-    e.send(protocol.Sleep(drain_ms=50))
+    e.send(protocol.Sleep(drain_ms=50, exit_after=exit_after))
     events = e.until(protocol.Asleep)
     assert protocol.Error(2, "the engine is going to sleep") in events
     (done,) = [x for x in events if isinstance(x, protocol.Done)]
@@ -228,7 +229,30 @@ def test_sleep_cancels_the_running_request_and_refuses_the_queued_one():
     asleep = events[-1]
     assert isinstance(asleep, protocol.Asleep)
     assert asleep.ms >= 50
-    assert e.quit() == 0
+    assert (e.p.wait(timeout=30) if exit_after else e.quit()) == 0
+
+
+def test_exit_does_not_acknowledge_a_failed_close():
+    class FailsAtClose(MockEngine):
+        def close(self) -> None:
+            raise EngineError(ErrorCode.INTERNAL, "close failed")
+
+    out = io.StringIO()
+    status = serve(
+        FailsAtClose(),
+        open_config(),
+        rule=every_16k,
+        options=SchedulerOptions(),
+        stdin=io.StringIO("SLEEP 0 EXIT\n"),
+        stdout=out,
+    )
+    assert status == 1
+    events = [protocol.parse_event(line) for line in out.getvalue().splitlines()]
+    assert not any(isinstance(e, protocol.Asleep) for e in events)
+    failure = events[-1]
+    assert isinstance(failure, protocol.Error)
+    assert failure.rid is None
+    assert "close failed" in failure.message
 
 
 def test_stats_are_answered_awake_and_asleep():
@@ -459,6 +483,31 @@ def serve_lines(lines: list[str], cost_file: Path) -> int:
     )
 
 
+def test_fixed_work_ignores_measurements_and_the_cost_file(tmp_path: Path):
+    file = tmp_path / "cost.json"
+    original = json.dumps(CostModel.initial(decode_ms=50).to_dict())
+    file.write_text(original)
+    lines = [protocol.Gen(1, 4, tuple(range(3, 300))).encode(), protocol.Stats().encode()]
+    out = io.StringIO()
+    assert (
+        serve(
+            MockEngine(decode_step_ms=90),
+            replace(open_config(), fixed_work=True),
+            rule=every_16k,
+            options=SchedulerOptions(),
+            stdin=cast("TextIO", lines_apart(lines, apart_s=0.1, quit_after_s=0.3)),
+            stdout=out,
+            cost_file=file,
+        )
+        == 0
+    )
+    stats = next(line for line in out.getvalue().splitlines() if line.startswith("STATS")).split()
+    assert "decode_ms=11.000" in stats
+    assert "steps=3" in stats
+    assert any(field.startswith("plan_hash=") and field != "plan_hash=0" for field in stats)
+    assert file.read_text() == original
+
+
 def test_the_cost_model_is_kept_at_exit_and_read_at_the_next_start(tmp_path: Path):
     file = tmp_path / "cache" / "cost-x.json"
     assert serve_lines([protocol.Gen(1, 4, tuple(range(3, 300))).encode()], file) == 0
@@ -642,6 +691,32 @@ def test_hugepages_gives_the_hosts_free_reserved_pages_or_none():
     assert hugetlb_pool(True, None) == 0
 
 
+def test_indexed_checkpoint_identities(tmp_path: Path):
+    from engine.memory_plan import working_file  # noqa: PLC0415
+    from engine.process import disk_identity  # noqa: PLC0415
+
+    facts = MockEngine().open(open_config(context=8192))
+    first, last = (tmp_path / f"{name}.safetensors" for name in ("a", "z"))
+    first.write_bytes(b"first")
+    last.write_bytes(b"last")
+    index = tmp_path / "consolidated.safetensors.index.json"
+    index.write_text(json.dumps({"metadata": {"total_size": 9}, "weight_map": {"x": last.name, "y": first.name}}))
+    params = tmp_path / "params.json"
+    params.write_text("{}")
+
+    def keys(model: Path) -> tuple[Path, str]:
+        return working_file(tmp_path, model, plan_options(), "draft=None"), disk_identity(model, facts)
+
+    previous = keys(first)
+    for path in (last, index, params, first):
+        path.write_bytes(path.read_bytes() + b" ")
+        current = keys(first)
+        assert current[0] != previous[0], path
+        assert current[1] != previous[1], path
+        assert current == keys(tmp_path) == keys(index) == keys(last)
+        previous = current
+
+
 def test_disk_identity_depends_on_context_and_all_shards(tmp_path: Path):
     from engine.process import disk_identity, parse_args  # noqa: PLC0415
 
@@ -698,6 +773,24 @@ def test_more_than_max_cards_is_refused_with_a_helpful_nudge(
     assert "vLLM" in out
     assert "SGLang" in out
     assert "ZE_AFFINITY_MASK" in out
+
+
+@pytest.mark.parametrize("arch", ["qwen4", "qwen4exp"])
+def test_worker_override(arch: str, monkeypatch: pytest.MonkeyPatch):
+    setup = model_module(arch)
+    for value in ("0", "  +6 "):
+        monkeypatch.setenv("ENGINE_CPU_WORKERS", value)
+        config, _ = setup.open_config(None, plan_options(context=4096), cpu_workers=3)
+        assert config.cpu_workers == int(value)
+
+
+@pytest.mark.parametrize(("arch", "served"), [("qwen4", 2), ("qwen4exp", 4)])
+def test_planning_cards(arch: str, served: int):
+    setup = model_module(arch)
+    # Both Qwen setups receive all visible cards. Qwen4 limits its own tensor split.
+    assert setup.planning_cards(4) == 4
+    config, mp = setup.open_config(None, plan_options(cards=4, context=4096))
+    assert config.max_cards == mp.cards == served
 
 
 def test_qwen4exp_setup_plans_for_up_to_eight_cards() -> None:

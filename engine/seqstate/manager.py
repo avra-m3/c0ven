@@ -4,7 +4,8 @@ Python's part of the sequence-state manager. It hands out integers and records w
 holds the bytes. Every change to a slot's page table becomes a `PageChange` in the next step plan.
 
 A sequence admitted from a checkpoint at position p shares the checkpoint's full pages and gets its own copy of the
-partial page p // 4 (its first p % 4 cells), since it will write the cells after them.
+partial page p // 4 (its first p % 4 cells), since it will write the cells after them. A shifted draft
+also writes cell p - 1, so its final page is private even at a page boundary.
 
 On two cards logical page i must be a page of class i % 2 (`PagePool`), so reservations are counted per class.
 Admission reserves the prompt and a first block of cells after it; `grow` reserves the rest a block at a time.
@@ -16,6 +17,7 @@ Every evicted checkpoint goes to `spill` first, while it still holds its pages, 
 from __future__ import annotations
 
 import logging
+from collections import abc
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -59,7 +61,17 @@ class Admission:
 
 
 class SeqState:
-    def __init__(self, slots: int, pages: int, checkpoints: int, max_kept: int = 2, classes: int = 1) -> None:
+    def __init__(
+        self,
+        slots: int,
+        pages: int,
+        checkpoints: int,
+        max_kept: int = 2,
+        classes: int = 1,
+        *,
+        private_prefix_tail: bool = False,
+    ) -> None:
+        self.private_prefix_tail = private_prefix_tail
         self.pool = PagePool(pages, classes)
         self.checkpoints = CheckpointPool(checkpoints, self.pool, max_kept)
         self.sequences: dict[int, Sequence] = {}
@@ -85,11 +97,21 @@ class SeqState:
         if not self._free_slots:
             return None
         ck = self.checkpoints.longest_prefix(prompt)
-        shared = len(ck.tokens) // PAGE_CELLS if ck is not None else 0
-        need = self.pool.split(shared, pages_for(len(prompt) + min(ahead, max_new)))
-        if not self._make_room(list(need), keep=ck):
-            return None
+        shared = self._shared(len(ck.tokens)) if ck is not None else 0
+        end = pages_for(len(prompt) + min(ahead, max_new))
+        need = self.pool.split(shared, end)
+        if not self._make_room(need, keep=ck):
+            # Only give up reuse if the checkpoint can free a missing page, alone or with other checkpoints.
+            if not self.private_prefix_tail or ck is None or ck not in self._victims(self._lacking(need), None):
+                return None
+            ck = None
+            need = self.pool.split(0, end)
+            if not self._make_room(need):
+                return None
         return Admission(self._free_slots[-1], ck, sum(need), need)
+
+    def _shared(self, cells: int) -> int:
+        return max(0, cells - int(self.private_prefix_tail)) // PAGE_CELLS
 
     def admit(self, admission: Admission, prompt: tuple[int, ...], max_new: int) -> Sequence:
         slot = self._free_slots.pop()
@@ -102,7 +124,8 @@ class SeqState:
         if ck is not None:
             self.checkpoints.touch(ck)
             ck.users.add(slot)
-            full, partial = divmod(seq.start, PAGE_CELLS)
+            full = self._shared(seq.start)
+            partial = seq.start - full * PAGE_CELLS
             for logical in range(full):
                 physical = ck.pages[logical]
                 self.pool.incref(physical)
@@ -141,13 +164,15 @@ class SeqState:
             seq.pages.append(physical)
         return True
 
-    def _make_room(self, counts: list[int], keep: Checkpoint | None = None) -> bool:
+    def _lacking(self, counts: abc.Sequence[int]) -> set[int]:
+        return {c for c, (n, spare) in enumerate(zip(counts, self.pool.spare(), strict=True)) if n > spare}
+
+    def _make_room(self, counts: abc.Sequence[int], keep: Checkpoint | None = None) -> bool:
         """Evict checkpoints until `counts` pages per class can be reserved. Only a checkpoint whose eviction frees a
         page of a class still short goes (`_victims`), least recently used first and kept ones last, never `keep` or
         one a slot is restoring from. False if that is not enough."""
         while not self.pool.can_reserve(counts):
-            lacking = {c for c, (n, spare) in enumerate(zip(counts, self.pool.spare(), strict=True)) if n > spare}
-            candidates = self._victims(lacking, keep)
+            candidates = self._victims(self._lacking(counts), keep)
             if not candidates:
                 return False
             victim = min(candidates, key=lambda c: (c.kept, c.used))
@@ -196,9 +221,6 @@ class SeqState:
     def pending_changes(self) -> int:
         return len(self._changes)
 
-    def changes_pending_for(self, slot: int) -> bool:
-        return any(c.slot == slot for c in self._changes)
-
     def submitted(self) -> None:
         """The plan holding the pending changes was submitted: copies from checkpoints are queued in the core."""
         if self._changes:
@@ -237,7 +259,7 @@ class SeqState:
         of `keep` when given. None if it does not fit. The caller marks it ready once it is read, or `discard`s it."""
         n = pages_for(len(tokens))
         shared = min(shared_pages, len(keep.pages) if keep is not None else 0, n)
-        full = len(tokens) // PAGE_CELLS
+        full = self._shared(len(tokens))
         end = pages_for(max(len(tokens), total_cells))
         ck_need = self.pool.split(shared, n)
         seq_need = self.pool.split(full, end)
@@ -271,4 +293,6 @@ class SeqState:
         if seq.source is not None:
             seq.source.users.discard(slot)
         self._changes = [c for c in self._changes if c.slot != slot]
+        if self.private_prefix_tail:
+            self._changes.append(PageChange(PageOp.UNASSIGN, slot, 0))
         self._free_slots.append(slot)

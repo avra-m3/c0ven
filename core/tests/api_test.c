@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include "engine_api.h"
+#include "api_steps.h"
 
 uint32_t api_test_expert_count(const char *path);
 
@@ -72,33 +73,36 @@ _Static_assert(last_cells != 0, "the checkpoint must end inside a page");
 static uint32_t npp;      /* pages per slot */
 static uint32_t kv_free;  /* every plan's kv_free: the pool's top pages the test holds nothing in */
 
-/* Submits a plan of page changes only, and waits for it. */
-static void submit_pages(engine_ctx *e, const engine_page_change *changes, uint32_t n) {
+/* Wait for the page changes and return the plan's sequence number. */
+static uint32_t submit_pages(engine_ctx *e, const engine_page_change *changes, uint32_t n) {
   engine_step_plan plan;
   memset(&plan, 0, sizeof plan);
   plan.npages = n;
   plan.pages = changes;
   plan.kv_free = kv_free;
   CHECK(engine_submit(e, &plan) == ENGINE_OK, "submit pages: %s", engine_last_error(e));
-  for (int step_done = 0; !step_done;) {
+  for (;;) {
     CHECK(engine_wait(e, 60000) == ENGINE_OK, "no event within 60 s");
     engine_event ev[16];
     uint32_t got = 0;
     CHECK(engine_poll(e, ev, 16, &got) == ENGINE_OK, "poll");
+    uint32_t step = 0;
     for (uint32_t i = 0; i < got; i++) {
       CHECK(ev[i].kind != ENGINE_EVENT_ERROR, "engine error: %s", engine_last_error(e));
-      if (ev[i].kind == ENGINE_EVENT_STEP) step_done = 1;
+      if (ev[i].kind == ENGINE_EVENT_STEP) step = ev[i].value;
     }
+    if (step) return step;
   }
 }
 
 /* Maps slot's logical pages from first to the end of its row to the slot's own run: page slot npp + i. */
-static void own_pages(engine_ctx *e, uint32_t slot, uint32_t first) {
+static uint32_t own_pages(engine_ctx *e, uint32_t slot, uint32_t first) {
   engine_page_change *c = calloc(npp, sizeof *c);
   CHECK(c != NULL, "calloc");
   for (uint32_t i = first; i < npp; i++) c[i - first] = (engine_page_change){slot, i, slot * npp + i, 0, 0};
-  submit_pages(e, c, npp - first);
+  uint32_t step = submit_pages(e, c, npp - first);
   free(c);
+  return step;
 }
 
 static engine_status admit(engine_ctx *e, uint32_t slot, const engine_settings *s, const int32_t *p, uint32_t n) {
@@ -186,8 +190,9 @@ int main(int argc, char **argv) {
   CHECK(argc <= 2, "usage: qwen4_api_test [first shard]");
   const char *model = argc == 2 ? argv[1] : getenv("QWEN4_35B_GGUF");
 #else
-  CHECK(argc == 2, "usage: api_test <first shard>");
-  const char *model = argv[1];
+  CHECK(argc <= 2, "usage: api_test [first shard]");
+  const char *model = argc == 2 ? argv[1] : getenv("FLASH_MODEL");
+  if (!model) model = "/models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf";
 #endif
   FILE *f = model ? fopen(model, "rb") : NULL;
   if (!f) {
@@ -271,12 +276,13 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 32; i++) CHECK(out[i] == ref[i] && out1[i] == ref[i], "two slots, token %d", i);
   printf("two requests decoding in one step: both give the 32 tokens\n");
 
-  /* Slot 1 admitted and released between slot 0's plans, two of them queued ahead, so each admit lands while the
-   * engine thread runs one: the reset goes to the engine thread (ADR-0077), and slot 0 still gives the 32 tokens. */
+  /* Keep two plans queued for slot 0 while admitting and releasing slot 1 (ADR-0077).
+   * One poll can drain both completions, even after the last token. */
   CHECK(engine_release(e, 0) == ENGINE_OK && engine_release(e, 1) == ENGINE_OK, "release both");
-  CHECK(admit(e, 0, &s, prompt, np) == ENGINE_OK, "admit slot 0");
+  CHECK(engine_admit(e, 0, &s, prompt, np) == ENGINE_OK, "admit slot 0");
   {
-    int done = 0, queued = 0, admitted = 0;
+    uint32_t last = own_pages(e, 0, 0), queued = 0;
+    int done = 0, admitted = 0;
     n = 0;
     while (!done || queued) {
       for (; !done && queued < 2; queued++) {
@@ -291,7 +297,8 @@ int main(int argc, char **argv) {
       else
         CHECK(engine_admit(e, 1, &s, prompt, np) == ENGINE_OK, "admit slot 1 beside a plan: %s", engine_last_error(e));
       admitted = !admitted;
-      for (int step_done = 0; !step_done;) {
+      const uint32_t before = queued;
+      while (queued == before) {
         CHECK(engine_wait(e, 60000) == ENGINE_OK, "no event within 60 s");
         engine_event ev[16];
         uint32_t got = 0;
@@ -300,16 +307,16 @@ int main(int argc, char **argv) {
           CHECK(ev[i].kind != ENGINE_EVENT_ERROR, "engine error: %s", engine_last_error(e));
           if (ev[i].kind == ENGINE_EVENT_TOKEN && ev[i].slot == 0 && n < 64) out[n++] = ev[i].token;
           if (ev[i].kind == ENGINE_EVENT_DONE && ev[i].slot == 0) done = 1;
-          if (ev[i].kind == ENGINE_EVENT_STEP) step_done = 1;
         }
+        uint32_t bad = retire_steps(ev, got, &last, &queued);
+        CHECK(bad == got, "unexpected STEP %u after %u with %u queued", ev[bad].value, last, queued);
       }
-      queued--;
     }
     if (admitted) CHECK(engine_release(e, 1) == ENGINE_OK, "release slot 1");
   }
   CHECK(n == 32, "beside admits: %d tokens", n);
   for (int i = 0; i < 32; i++) CHECK(out[i] == ref[i], "beside admits, token %d: %d, expected %d", i, out[i], ref[i]);
-  printf("slot 1 admitted and released beside each of slot 0's plans: slot 0 gives the 32 tokens\n");
+  printf("slot 1 admitted and released beside slot 0's plans: slot 0 gives the 32 tokens\n");
 
   /* A checkpoint of slot 0 after 22 prompt positions, restored into slot 1 for the same prompt: slot 1 maps slot 0's
    * first 5 pages, the 6th copied (its first 2 cells), then its own. */

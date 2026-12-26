@@ -109,7 +109,7 @@ class PageOp(IntEnum):
     """Logical page `logical` of `slot` is physical page `physical`."""
     COPY = 1
     """Copy the first `cells` cells of physical page `source` into `physical`, then assign it as ASSIGN does.
-    For the partial last page of a reused prefix."""
+    For the writable last page of a reused prefix."""
     UNASSIGN = 2
     """Logical page `logical` of `slot` and every page after it are no longer mapped."""
 
@@ -144,6 +144,8 @@ class OpenConfig:
     vocab_size: int
     deterministic: bool = False
     """ADR-0016's switches: no PCIe share of the misses, no adaptive swaps, no prefetching."""
+    fixed_work: bool = False
+    """Single-request check: use fixed costs and swap intervals. Report the plan hash."""
     draft_dir: str = ""
     """The drafter, a directory or a file as the model's setup finds it (models/<arch>/setup.py); empty: no
     drafting."""
@@ -170,6 +172,20 @@ class OpenConfig:
     """Cards to use (1 to ENGINE_MAX_CARDS); 0 lets the core use up to ENGINE_MAX_CARDS."""
     hugetlb_vision: bool = False
     """Allow up to 1 GiB of spare reserved pages for packed Qwen4 image weights on supporting builds."""
+    private_prefix_tail: bool = False
+    """Require a model with a writable last prefix page or fail at open. False leaves the choice to the model."""
+    prompt_chunk: int = 0
+    """Rows per native prompt pass at most, a multiple of 64 that fits in uint32. Zero uses the core default."""
+    fixed_placement: bool = False
+    """Keep the cached experts fixed. No adaptive swaps, KV lending or CPU work on rare prompt experts (ADR-0105)."""
+    routing_profile: bytes = b""
+    """Model-specific placement data consumed at native open. Empty lets the core choose its profile."""
+    draft_max: int = 0
+    """Draft layer's proposal limit per slot per round, 1-7. Zero uses the default (MTP: 3, DFlash 2: up to 7).
+    A lone writer's lookup may propose up to 7 even with a lower limit (ADR-0041). For DFlash 2 a nonzero limit
+    disables confidence-based prefix selection for a lone writer. Shared rounds then pool timings across writer
+    counts, price CPU expert misses per row and can skip drafting without two plain-step timings or a predicted
+    2% speed gain."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,7 +232,7 @@ class EngineFacts:
     checkpoint_layout: int = 0
     """Opaque card-layout identifier for saved KV pages and slot state; zero for a fixed layout."""
     arena_huge_bytes: int = 0
-    """Arena bytes backed by reserved huge pages."""
+    """Bytes mapped for arena pieces in reserved huge pages, including unused tails."""
     kv_huge_bytes: int = 0
     """Streamed host KV payload bytes backed by reserved huge pages."""
     checkpoint_huge_bytes: int = 0
@@ -225,6 +241,8 @@ class EngineFacts:
     """Total reserved huge-page bytes mapped across arena, n-gram, KV and checkpoints, including page padding."""
     experts_floor: int | None = None
     """Experts per layer the core keeps room for with the whole KV pool backed; None: not reported."""
+    private_prefix_tail: bool = False
+    """The last prefix page must be writable even when full."""
 
 
 IMAGE_PATCH_BYTES = 768
@@ -456,12 +474,14 @@ class EngineStats:
     layer_stop_max: int = 0
     """Of `layer_runs`, those whose drafting reached `draft_max`; `layer_stop_share` those that reached the fewer
     drafts the round's share gave the slot, or whose window held fewer rows than its drafts; `layer_stop_p` those that
-    stopped at a draft below `draft_min_p`; `layer_stop_choice` those that reached the fewer drafts the core chose for
-    a round of several writing slots, below the slot's share of the rows. The rest stopped at the context's end or the
-    slot's pages."""
+    stopped at a draft below `draft_min_p`; `layer_stop_choice` those where the core chose a shorter verification
+    prefix or a draft count below both `draft_max` and the slot's share. The rest stopped at the context's end or
+    the slot's pages."""
     layer_stop_share: int = 0
     layer_stop_p: int = 0
     layer_stop_choice: int = 0
+    plan_hash: int = 0
+    """Ordered timing records without times since open, or zero outside the fixed-work check."""
 
 
 @dataclass(frozen=True, slots=True)

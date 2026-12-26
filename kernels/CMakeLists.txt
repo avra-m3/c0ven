@@ -24,8 +24,12 @@ engine_add_kernel_module(gemm_bf16_t4n2s9 SOURCE kernels/gemm.cl SOURCE_HPG kern
 # Each architecture's own modules (ADR-0061).
 add_subdirectory(models/qwen4exp)
 add_subdirectory(models/qwen4)
+add_subdirectory(models/nemochonk)
 
-# Every quantised weight type the engine reads.
+engine_add_kernel_module(mxfp4 SOURCE kernels/quant/mxfp4.cl)
+engine_add_kernel_module(moe_mxfp4 SOURCE kernels/quant/moe_mxfp4.cl)
+
+# Weight types with matrix-vector and prompt products.
 set(ENGINE_QUANT_TYPES Q8_0 Q4_0 Q5_0 Q5_1 Q2_0 IQ4_NL IQ4_XS Q2_K Q3_K Q4_K Q5_K Q6_K IQ1_S IQ1_M IQ2_XXS IQ2_XS
     IQ2_S IQ3_XXS IQ3_S)
 
@@ -51,6 +55,13 @@ foreach(type ${ENGINE_QUANT_TYPES})
                            OPTIONS -DQTYPE=QT_${type} -DLAYOUT_FILE -cl-intel-256-GRF-per-thread -I${CMAKE_SOURCE_DIR}/kernels/quant)
 endforeach()
 
+foreach(type Q5_K Q6_K)
+  string(TOLOWER ${type} lower)
+  engine_add_kernel_module(qgemm_${lower}_banded SOURCE kernels/quant/qgemm.cl
+                           OPTIONS -DQTYPE=QT_${type} -DDOWN_BANDS -cl-intel-256-GRF-per-thread
+                                   -I${CMAKE_SOURCE_DIR}/kernels/quant)
+endforeach()
+
 # Wide prompt gate/up groups for the types whose codebooks are shared by ten sub-groups on Xe2.
 foreach(type IQ2_S IQ3_XXS IQ3_S)
   string(TOLOWER ${type} lower)
@@ -63,9 +74,12 @@ engine_add_kernel_module(qgemm_iq2_s_file_wide SOURCE kernels/quant/qgemm.cl
                                  -I${CMAKE_SOURCE_DIR}/kernels/quant)
 
 # The decode step's expert products for the experts' types, one module per type and largest group: moe_<type>_g<a>.
-foreach(type IQ2_S IQ3_XXS IQ3_S IQ4_XS IQ4_NL Q2_0 Q8_0 Q5_1 IQ2_XXS IQ2_XS IQ1_S IQ1_M Q2_K)
+foreach(type IQ2_S IQ3_XXS IQ3_S IQ4_XS IQ4_NL Q2_0 Q8_0 Q5_1 IQ2_XXS IQ2_XS IQ1_S IQ1_M Q2_K MXFP4)
   string(TOLOWER ${type} lower)
   foreach(a 1 2 3 4 6 8)
+    if(type STREQUAL "MXFP4" AND a GREATER 4)
+      continue()
+    endif()
     engine_add_kernel_module(moe_${lower}_g${a} SOURCE kernels/quant/moe.cl
                              OPTIONS -DQTYPE=QT_${type} -DGROUP=${a} -I${CMAKE_SOURCE_DIR}/kernels/quant)
   endforeach()

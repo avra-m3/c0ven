@@ -2,6 +2,9 @@
 
 #include "library.h"
 
+#include <dlfcn.h>
+#include <filesystem>
+#include <link.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 
@@ -11,6 +14,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +22,7 @@
 #include <iterator>
 #include <memory>
 #include <stdexcept>
+#include <utility>
 
 namespace engine::ze {
 
@@ -116,7 +121,7 @@ ze_result_t init() {
   return zeInit(0);
 }
 
-Runtime::Runtime(uint32_t min_cards) {
+Runtime::Runtime(uint32_t min_cards, std::function<uint32_t(uint32_t)> select) {
   ZE_CHECK(init());
   uint32_t nd = 0;
   ZE_CHECK(zeDriverGet(&nd, nullptr));
@@ -187,6 +192,11 @@ Runtime::Runtime(uint32_t min_cards) {
       cards_ = std::move(found);
       break;
     }
+  }
+  if (select) {
+    const auto count = select(ncards());
+    if (count > ncards()) throw std::invalid_argument("selected more cards than available");
+    cards_.resize(count);
   }
   if (cards_.size() < min_cards)
     throw std::runtime_error("found " + std::to_string(cards_.size()) + " GPU(s), need " + std::to_string(min_cards));
@@ -406,11 +416,22 @@ std::string select_spirv_dir(const Card &card, const std::string &xe2_dir, const
   return dir;
 }
 
-Library::Library(Runtime &rt, std::string dir, std::string spirv_dir, std::string hpg_spirv_dir)
-    : rt_(rt),
-      dir_(std::move(dir)),
-      spirv_dir_(std::move(spirv_dir)),
-      hpg_spirv_dir_(std::move(hpg_spirv_dir)) {
+std::string build_path(const std::string &path) {
+  static const int anchor = 0;
+  Dl_info info{};
+  void *map = nullptr;
+  if (!dladdr1(&anchor, &info, &map, RTLD_DL_LINKMAP)) throw std::runtime_error("cannot locate core build");
+  // The main executable has an empty link-map name. Its dli_fname can be just argv[0] after a PATH search.
+  const char *file = *static_cast<link_map *>(map)->l_name ? info.dli_fname : "/proc/self/exe";
+  // Libraries and tools sit in core/ and tools/; statically linked tests sit in core/tests/.
+  auto dir = std::filesystem::canonical(file).parent_path();
+  if (dir.filename() == "tests") dir = dir.parent_path();
+  return (dir.parent_path() / path).lexically_normal().string();
+}
+
+Library::Library(Runtime &rt) : rt_(rt), dir_(build_path(ENGINE_KERNEL_DIR)) {
+  if (*ENGINE_KERNEL_SPIRV_DIR) spirv_dir_ = dir_ + "/" ENGINE_KERNEL_SPIRV_DIR;
+  if (*ENGINE_KERNEL_HPG_SPIRV_DIR) hpg_spirv_dir_ = dir_ + "/" ENGINE_KERNEL_HPG_SPIRV_DIR;
   const char *target = std::getenv("ENGINE_KERNEL_TARGET");
   const bool force = target && std::string(target) == "spirv";
   for (uint32_t c = 0; c < rt_.ncards(); c++) {
@@ -429,6 +450,26 @@ Library::Library(Runtime &rt, std::string dir, std::string spirv_dir, std::strin
                    c, card.name.c_str(), ip.empty() ? "not reported" : ip.c_str());
     if (need_spirv) (void)select_spirv_dir(card, spirv_dir_, hpg_spirv_dir_);
   }
+}
+
+bool PeerAccess::enabled(const std::function<bool(std::string *)> &probe) {
+  if (!result_) {
+    if (env_override("ENGINE_NO_P2P", false)) {
+      std::fprintf(stderr, "engine: peer access disabled by ENGINE_NO_P2P; exchanges go through host memory\n");
+      result_ = false;
+    } else {
+      std::string why;
+      result_ = probe(&why);
+      if (!*result_)
+        std::fprintf(stderr, "engine: no peer access between cards 0 and 1 (%s); exchanges go through host memory\n",
+                     why.c_str());
+    }
+  }
+  return *result_;
+}
+
+bool Library::peer_access() {
+  return rt_.ncards() == 2 && peer_.enabled([&](std::string *why) { return rt_.peer_access(0, 1, this, why); });
 }
 
 ze_kernel_handle_t Library::get(uint32_t card, const std::string &module, const std::string &name) {
@@ -525,7 +566,7 @@ List::List(Runtime &rt, uint32_t card, Kind kind, bool copy_engine, bool in_orde
   }
 }
 
-List::List(Runtime &rt, Queue &queue, bool trace)
+List::List(Runtime &rt, Queue &queue)
     : rt_(rt),
       card_(queue.card()),
       ordinal_(queue.ordinal()),
@@ -533,7 +574,6 @@ List::List(Runtime &rt, Queue &queue, bool trace)
       in_order_(queue.in_order()),
       owns_queue_(false),
       queue_(queue.handle()) {
-  (void)trace;
   const Card &c = rt.cards().at(card_);
   ze_command_list_desc_t ld = {ZE_STRUCTURE_TYPE_COMMAND_LIST_DESC};
   ld.commandQueueGroupOrdinal = ordinal_;
@@ -578,6 +618,14 @@ List::~List() {
   if (owns_queue_ && queue_) zeCommandQueueDestroy(queue_);
 }
 
+static thread_local ListProfile *profile = nullptr;
+
+ListProfile::ListProfile(uint64_t *ts, size_t cap) : ticks(ts), capacity(cap), previous(profile) {
+  if (ticks) launches.reserve(cap);
+  profile = this;
+}
+ListProfile::~ListProfile() { profile = previous; }
+
 void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_t gx, uint32_t gy, uint32_t gz,
                   uint32_t lx, uint32_t ly, uint32_t lz, ze_event_handle_t signal,
                   std::initializer_list<ze_event_handle_t> wait) {
@@ -597,16 +645,31 @@ void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_
   ZE_CHECK(zeKernelSetGroupSize(k, lx, ly, lz));
   ze_group_count_t g = {gx, gy, gz};
   std::vector<ze_event_handle_t> w(wait);
+  uint64_t *pair = nullptr;
+  if (profile && profile->ticks) {
+    if (in_order_ && profile->launches.size() < profile->capacity) {
+      pair = profile->ticks + 2 * profile->launches.size();
+      timestamp(pair);
+    } else {
+      ++profile->dropped;
+    }
+  }
   ZE_CHECK(zeCommandListAppendLaunchKernel(list_, k, &g, signal, (uint32_t)w.size(), w.empty() ? nullptr : w.data()));
   if (!in_order_ && (!together_ || trace_)) barrier();
-  if (trace_ && trace_names_.size() + 1 < trace_cap_) {
+  if (pair) timestamp(pair + 1);
+  const bool tracing = trace_ && trace_names_.size() + 1 < trace_cap_;
+  if (tracing || pair) {
     size_t len = 0;
     ZE_CHECK(zeKernelGetName(k, &len, nullptr));
     std::string name(len, '\0');
     ZE_CHECK(zeKernelGetName(k, &len, name.data()));
     if (!name.empty() && name.back() == '\0') name.pop_back();
-    trace_names_.push_back(label_.empty() ? name : label_);
-    timestamp(trace_ + trace_names_.size());
+    const auto &key = label_.empty() ? name : label_;
+    if (pair) profile->launches.push_back({profile->group, key});
+    if (tracing) {
+      trace_names_.push_back(key);
+      timestamp(trace_ + trace_names_.size());
+    }
   }
   label_.clear();
 }
@@ -651,10 +714,6 @@ void List::wait(std::initializer_list<ze_event_handle_t> events) {
 void List::signal(ze_event_handle_t e) {
   ONE_USER;
   ZE_CHECK(zeCommandListAppendSignalEvent(list_, e));
-}
-void List::reset(ze_event_handle_t e) {
-  ONE_USER;
-  ZE_CHECK(zeCommandListAppendEventReset(list_, e));
 }
 void List::barrier() {
   ONE_USER;
@@ -765,10 +824,8 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
   struct Guard {
     Runtime *rt;
     void *p[4] = {};
-    ~Guard() {
-      if (stuck) return;
-      for (void *x : p)
-        if (x) rt->free(x);
+    ~Guard() noexcept {
+      for (void *x : p) rt->release(x, "peer probe");
     }
   } guard{this};
   auto *hsrc = static_cast<uint8_t *>(guard.p[0] = alloc_host(kBytes));
@@ -788,7 +845,7 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
     if (!check_peer_probe(r, tag + "zeFenceHostSynchronize", why, true)) return false;
     return true;
   };
-  for (int dir = 0; dir < 2; dir++) {
+  auto kernel_write = [&](int dir) {
     const uint32_t s = dir ? b : a, d = dir ? a : b;
     void *pd = dir ? pa : pb;
     const std::string tag = "peer kernel write card " + std::to_string(s) + " -> " + std::to_string(d) + ": ";
@@ -814,8 +871,9 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
     const auto *got = reinterpret_cast<const uint32_t *>(hdst);
     for (uint32_t i = 0; i < kWords; i++)
       if (got[i] != i + bias) return fail(tag + "read back wrong values");
-  }
-  for (int dir = 0; dir < 2; dir++) {
+    return true;
+  };
+  auto peer_copy = [&](int dir) {
     const uint32_t s = dir ? b : a, d = dir ? a : b;
     void *ps = dir ? pb : pa, *pd = dir ? pa : pb;
     const std::string tag = "peer copy card " + std::to_string(s) + " -> " + std::to_string(d) + ": ";
@@ -832,14 +890,35 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
     up_d.copy(hdst, pd, kBytes);
     up_d.synchronize();
     if (std::memcmp(hsrc, hdst, kBytes) != 0) return fail(tag + "read back wrong bytes");
+    return true;
+  };
+  const bool ok = kernel_write(0) && kernel_write(1) && peer_copy(0) && peer_copy(1);
+  // Both verdicts let load continue. Propagate device loss before either can be cached.
+  for (void *&p : guard.p) free(std::exchange(p, nullptr));
+  return ok;
+}
+
+// ListProfile's synchronize() waits, when one is active on this thread.
+static std::chrono::steady_clock::time_point profile_start() {
+  return profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+}
+static void profile_wait(std::chrono::steady_clock::time_point start, uint32_t card) {
+  if (!profile) return;
+  const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+  profile->wait_ms += elapsed;
+  if (card < 2) {
+    profile->card_wait_ms[card] += elapsed;
+    ++profile->card_waits[card];
   }
-  return true;
+  ++profile->waits;
 }
 
 void List::synchronize() {
   ONE_USER;
   if (kind_ == immediate) {
+    const auto start = profile_start();
     const ze_result_t r = zeCommandListHostSynchronize(list_, kListWaitNs);
+    profile_wait(start, card_);
     if (r == ZE_RESULT_NOT_READY) {
       stuck = true;
       throw std::runtime_error("card " + std::to_string(card_) + " did not finish a list in " +
@@ -856,7 +935,9 @@ void List::synchronize_part(uint32_t part) {
   ONE_USER;
   Part &p = parts_.at(part);
   if (!p.submitted) return;
+  const auto start = profile_start();
   const ze_result_t r = zeFenceHostSynchronize(p.fence, kListWaitNs);
+  profile_wait(start, card_);
   if (r == ZE_RESULT_NOT_READY) {
     stuck = true;
     throw std::runtime_error("card " + std::to_string(card_) + " did not finish a list in " +

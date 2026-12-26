@@ -88,10 +88,11 @@ class Leases:
 
     async def sleep(self, drain_ms: int) -> float:
         async with self._lock:
-            ms = await self._engine.sleep(drain_ms)
-        for ended in self._held:
-            ended.set()
-        return ms
+            try:
+                return await self._engine.sleep(drain_ms)
+            finally:
+                for ended in self._held:
+                    ended.set()
 
     def take(self) -> asyncio.Event:
         """A new lease, counted before its wake, so a lapse meanwhile does not sleep the engine under it."""
@@ -112,7 +113,10 @@ class Leases:
             if self._held or self._engine.asleep:
                 return
             log.warning("the last lease is gone: the engine sleeps")
-            await self._engine.sleep(self._admin.drain_ms)
+            try:
+                await self._engine.sleep(self._admin.drain_ms)
+            except EngineUnavailable as exc:
+                log.error("sleep after the last lease failed: %s", exc)
 
     async def lines(self, ended: asyncio.Event, info: dict[str, str]) -> AsyncIterator[str]:
         yield json.dumps({"status": "ready", "engine": info}) + "\n"

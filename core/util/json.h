@@ -25,7 +25,7 @@ struct Json {
 };
 
 // The one JSON value in text, with nothing but white space around it. Throws std::runtime_error naming the offset
-// of the first byte that does not fit.
-Json parse_json(std::string_view text);
+// of the first byte that does not fit. When reject_duplicates is true, throws on repeated object keys.
+Json parse_json(std::string_view text, bool reject_duplicates = false);
 
 }  // namespace engine

@@ -12,7 +12,7 @@ from typing import TextIO
 
 from engine.api.interface import EngineFacts
 from engine.host import Card, Host
-from engine.memory_plan import EXPERTS_TOLERANCE, EXPERTS_TOLERANCE_MIN, GIB, MemoryPlan, Tiers
+from engine.memory_plan import EXPERTS_TOLERANCE, EXPERTS_TOLERANCE_MIN, GIB, WORKING_TOLERANCE, MemoryPlan, Tiers
 
 UNKNOWN = "-"
 
@@ -34,26 +34,24 @@ def gib(n: int | None) -> str:
     return UNKNOWN if n is None else f"{n / GIB:.2f}GiB"
 
 
-def rss(status: Path = Path("/proc/self/status")) -> int | None:
-    """The process's resident memory, bytes."""
+def _proc_kib(path: Path, prefix: str) -> int | None:
     try:
-        for line in status.read_text().splitlines():
-            if line.startswith("VmRSS:"):
+        for line in path.read_text().splitlines():
+            if line.startswith(prefix):
                 return int(line.split()[1]) * 1024
     except OSError, ValueError, IndexError:
         return None
     return None
+
+
+def rss(status: Path = Path("/proc/self/status")) -> int | None:
+    """The process's resident memory, bytes."""
+    return _proc_kib(status, "VmRSS:")
 
 
 def anon_huge_pages(rollup: Path = Path("/proc/self/smaps_rollup")) -> int | None:
     """The process's anonymous memory in huge pages, bytes."""
-    try:
-        for line in rollup.read_text().splitlines():
-            if line.startswith("AnonHugePages:"):
-                return int(line.split()[1]) * 1024
-    except OSError, ValueError, IndexError:
-        return None
-    return None
+    return _proc_kib(rollup, "AnonHugePages:")
 
 
 def host_rows(host: Host, plan: MemoryPlan, arena_core: int | None = None, rss_core: int | None = None) -> list[Row]:
@@ -68,10 +66,6 @@ def host_rows(host: Host, plan: MemoryPlan, arena_core: int | None = None, rss_c
         Row("memlock", "RLIMIT_MEMLOCK", gib(host.memlock) if host.memlock is not None else "unlimited"),
     ]
     return rows
-
-
-WORKING_TOLERANCE = 256 * 2**20
-"""A core's working memory further than this from the plan's is noted."""
 
 
 def card_rows(
@@ -201,9 +195,13 @@ def tier_rows(
         mean = t.bytes_of((1,) * len(t.vram)) // len(t.vram)
         in_vram = plan.prompt_staging_per_card // plan.layers // max(1, -(-mean // plan.cards))
         in_arena = plan.prompt_host_ring_bytes // plan.layers // max(1, mean)
-        rows.append(
-            Row("prompt_staging", "experts a layer prompt staging costs", "", f"{in_vram}_VRAM,{in_arena}_arena")
-        )
+        if not in_vram and not in_arena:
+            size = f"{gib(plan.prompt_staging_per_card)}_VRAM,{gib(plan.prompt_host_ring_bytes)}_arena"
+            rows.append(Row("prompt_staging", "shared prompt staging", "", size))
+        else:
+            rows.append(
+                Row("prompt_staging", "experts a layer prompt staging costs", "", f"{in_vram}_VRAM,{in_arena}_arena")
+            )
     return rows
 
 

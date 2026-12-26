@@ -90,8 +90,8 @@ CMD ["bash"]
 LABEL project=c0ven
 
 # The checkout, the build and the venv, owned by root and read-only to the user, so the root filesystem can be
-# mounted read-only. The build's paths are compiled into the core (ENGINE_KERNEL_DIR, ENGINE_QWEN4EXP_ROUTING_PROFILE), so
-# they never move. ocloc compiles the kernels without a card (ADR-0028).
+# mounted read-only. Keep the kernels and routing profile in place relative to the library.
+# ocloc compiles the kernels without a card (ADR-0028).
 FROM engine AS serve
 USER root
 WORKDIR /opt/c0ven
@@ -104,6 +104,7 @@ COPY core/models/qwen4exp/kernel_sizes.h core/models/qwen4exp/layout.h \
 COPY core/models/qwen4/kernel_sizes.h core/models/qwen4/layout.h \
      core/models/qwen4/vision_sizes.h \
      core/models/qwen4/
+COPY core/models/nemochonk/kernel_sizes.h core/models/nemochonk/
 RUN printf 'cmake_minimum_required(VERSION 3.25)\nproject(kernels NONE)\ninclude(cmake/kernels.cmake)\nadd_subdirectory(kernels)\n' \
       > CMakeLists.txt \
  && cmake -S /opt/c0ven -B /tmp/kbuild -G Ninja \

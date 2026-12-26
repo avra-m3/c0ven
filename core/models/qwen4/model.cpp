@@ -59,8 +59,6 @@ ze_kernel_handle_t Model::kernel(uint32_t card, const std::string &module, const
   return lib_->get(card, module, name);
 }
 
-uint32_t Model::ncards_of(const Card &card) { return card.C; }
-
 uint32_t Model::ev(uint32_t layer, uint32_t which) const { return layer * (2 * ncards_ + 2) + which; }
 uint32_t Model::ngram_ev() const { return shape_.layers * (2 * ncards_ + 2); }
 uint32_t Model::idx_ev(uint32_t attn, uint32_t c) const { return shape_.layers * (2 * ncards_ + 2) + 1 + attn * ncards_ + c; }
@@ -286,6 +284,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   else if (mtp_shape_)
     drafter_ = std::make_unique<qwen_family::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots,
                                                         opt_.max_ctx, shape_.vocab);
+  if (drafter_) std::fprintf(stderr, "engine: drafter: %s\n", df_on_ ? "dflash" : "mtp");
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -1339,8 +1338,8 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
   }
   auto entry = model_ops::mv_entry(m.type, lanes, m.K, m.rows, W);
   auto k = kernel(card.c, mv_module(m.type, lanes, W), entry.name);
-  if (entry.compact) {
-    list.launch(k, {m.p, m.rows, act, ntok, y}, m.rows / 4, 1, 1, 64, 1, 1, signal);
+  if (entry.token_tiles) {
+    list.launch(k, {m.p, m.rows, act, ntok, y}, m.rows / 4, entry.token_tiles, 1, 64, 1, 1, signal);
     return;
   }
   uint32_t rows_per_wg = 4 * (16 / lanes);
@@ -1484,7 +1483,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
                  shape_.gdn_d * GDN_PARTS);
       } else {
         L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
-                                   card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1, 4 * shape_.gdn_d);
+                                   card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1, shape_.gdn_d * GDN_PARTS);
       }
       out_product(Ly.out, p1, l);
     } else {
@@ -1880,7 +1879,8 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
           if (!jobs.empty()) {
             stats_.misses += (uint32_t)jobs.size();
             stats_.layers_missed++;
-            cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
+            stats_.distinct_misses +=
+                cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
             _mm_sfence();
           }
         },
@@ -1963,7 +1963,8 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
       if (jobs.empty()) continue;
       stats_.misses += (uint32_t)jobs.size();
       stats_.layers_missed++;
-      cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
+      stats_.distinct_misses +=
+          cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
       std::atomic_ref<uint32_t>(ans_seq_[16 * l]).store(step, std::memory_order_release);
     }
     for (auto &card : cards_) card->lists.at(key)->synchronize();

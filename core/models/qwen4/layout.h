@@ -19,16 +19,22 @@
 #define Q_ATT_SCALE (1.0f / 16.0f)  // attention's 1 / sqrt(Q_ATT_D); shape.cpp asserts it
 
 #define Q_ATT_SLOTS 8  // eight query heads per KV head; one XMX tile
+#define Q_ATT_SPLIT 64  // cells per decode attention split (attn_split's ATT_SPLIT)
 #define Q_ATT_XMX_SG 16  // p_attn_xmx's sub-groups a work-group; its queries' local memory is sized for them
 
 #define Q_IDX_CELLS (Q_IDX_TOPK + Q_IDX_BLOCK - 1)  // row stride: whole blocks and an unfinished tail
 #define Q_IDX_BLOCKS (Q_IDX_TOPK / Q_IDX_BLOCK)
 #define Q_IDX_CAND (2 + 2 * Q_IDX_BLOCKS)  // count, padding, (block, score) pairs
+#define Q_IDX_XMX_ROWS 16  // p_idx_score_xmx's rows per work-group
+#define Q_IDX_XMX_TB 2  // p_idx_score_xmx's blocks per sub-group lane
+#define Q_IDX_XMX_SG 4  // p_idx_score_xmx's sub-groups per work-group
 
 // Q_EXPERTS is a build option of the modules that route experts (kernels/models/qwen4/CMakeLists.txt, ADR-0063).
 
 #define GDN_TILES 4  // work-groups per value head in decode and commit
 #define GDN_PARTS 4  // lanes per value column
+#define Q_GDN_PROMPT_GR 4  // sub-groups per prompt recurrence work-group
+#define Q_GDN_PROMPT_COLS 16  // value columns per prompt recurrence work-group
 #define Q_GDN_HIST (Q_GDN_CONV - 1)               // the conv's rows of history: 3
 #define Q_PLE_HIST (Q_PLE_DIL * Q_GDN_HIST)       // 9 positions of history
 

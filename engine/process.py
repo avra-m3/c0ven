@@ -34,20 +34,20 @@ import protocol
 from engine import fit, host
 from engine.api import abi
 from engine.api.interface import CORE_RESERVE, IMAGE_PATCH_BYTES, Engine, EngineError, EngineFacts, Image, OpenConfig
-from engine.gguf_files import shard_paths
 from engine.memory_plan import (
     GIB,
     MemoryPlan,
     PlanError,
     PlanOptions,
-    host_limit,
+    model_files,
     ngram_auto,
     read_working,
     working_file,
     write_working,
 )
-from engine.models import ModelSetup
+from engine.models import ModelSetup, safetensors_architecture
 from engine.models.select import file_family
+from engine.safetensors import is_safetensors
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
 from engine.seqstate.disk import DiskTier
 from engine.timing import CostModel
@@ -142,9 +142,18 @@ class State(Enum):
     ASLEEP = "asleep"
 
 
-def architecture(model: Path) -> str:
-    """The model implementation selected by the first shard's architecture and embedding width. `model` is any shard."""
-    return file_family(model)
+def architecture(model: Path, hint: str | None = None, cache: Path | None = None) -> str:
+    """Identify a GGUF shard or safetensors directory, index or shard. Exit on a conflicting architecture hint.
+    The optional cache holds the GGUF tensor table."""
+    if is_safetensors(model):
+        try:
+            result = safetensors_architecture(model)
+        except (ValueError, OSError) as exc:
+            raise SystemExit(str(exc)) from exc
+        if hint is not None and hint != result:
+            raise SystemExit(f"{model}: --arch {hint!r} disagrees with the file (expected {result})")
+        return result
+    return file_family(model, hint, cache)
 
 
 def model_module(arch: str) -> ModelSetup:
@@ -198,7 +207,8 @@ def ngram_placement(mode: str, plan: MemoryPlan, mem_total: int | None) -> tuple
         case "on":
             return True, 0
         case "auto":
-            return ngram_auto(plan, mem_total)
+            # A model without an n-gram table (Nano) keeps none in RAM.
+            return ngram_auto(plan, mem_total) if plan.ngram_bytes else (False, 0)
         case _:
             return False, 0
 
@@ -206,7 +216,7 @@ def ngram_placement(mode: str, plan: MemoryPlan, mem_total: int | None) -> tuple
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="python -m engine", description=(__doc__ or "").splitlines()[0])
     p.add_argument("--backend", choices=BACKENDS, default="native")
-    p.add_argument("--model", type=Path, help="the GGUF file (any shard); needed by the native backend")
+    p.add_argument("--model", type=Path, help="GGUF shard or indexed safetensors checkpoint for the native backend")
     p.add_argument("--arch", help="the architecture, when there is no model file (mock, reference)")
     p.add_argument("--slots", type=int, default=1)
     p.add_argument("--context", type=int, default=0, help="tokens per slot; default: the model file's context length")
@@ -267,6 +277,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="fail a load or wake that makes the host swap out more than this (ERR -); default: report it only",
     )
     p.add_argument("--deterministic", action="store_true", help="ADR-0016's switches, for level-6 tests")
+    p.add_argument("--fixed-work", action="store_true", help="freeze timing choices for single-request speed checks")
     p.add_argument(
         "--draft-dir",
         type=Path,
@@ -296,14 +307,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def _reader(stream: TextIO, commands: queue.Queue[protocol.Command]) -> None:
     """A line that does not parse is the front end's bug, not a request's: it is logged and skipped."""
+    exiting = False
     for line in stream:
         if not line.strip():
             continue
         try:
-            commands.put(protocol.parse_command(line))
+            command = protocol.parse_command(line)
+            commands.put(command)
+            if isinstance(command, protocol.Sleep) and command.exit_after:
+                exiting = True  # Still accept STOP, but EOF must not cut the drain short.
         except protocol.ProtocolError as exc:
             log.error("bad command: %s", exc)
-    commands.put(protocol.Quit())
+    if not exiting:
+        commands.put(protocol.Quit())
 
 
 def read_image(img: protocol.Img) -> Image:
@@ -373,6 +389,9 @@ def serve(
     check_loaded: Callable[[EngineFacts], str | None] | None = None,
 ) -> int:
     """`disk` makes the disk tier for the loaded engine; it outlives each sleep's scheduler."""
+    if config.fixed_work:
+        cost_file = None
+        options = dataclasses.replace(options, fixed_work=True)
     swap_watch = swap_watch or SwapWatch()
     events: queue.Queue[protocol.Event | None] = queue.Queue()
     commands: queue.Queue[protocol.Command] = queue.Queue()
@@ -387,6 +406,11 @@ def serve(
             return f"the host swapped out {pages * 4096 / 2**20:.0f} MiB while loading, over {swapout_limit_mib:g}"
         if check_loaded is not None and (reason := check_loaded(facts)) is not None:
             return reason
+        if disk is not None:
+            try:
+                DiskTier.check_supported(facts)
+            except EngineError as exc:
+                return str(exc)
         rows, notes = fit_report(facts) if fit_report is not None else ([], [])
         if rows:
             fit.write(rows, notes)
@@ -435,6 +459,7 @@ def serve(
     deadline = 0.0
     cancelled = False
     wake_after = False
+    exit_after = False
     status = 0
     swap_watch.start()
     try:
@@ -478,11 +503,17 @@ def serve(
                         events.put(protocol.StatsReport(report))
                     case protocol.Sleep(drain_ms=drain_ms) if state is State.AWAKE:
                         state, sleep_t0, cancelled, wake_after = State.DRAINING, time.monotonic(), False, False
+                        exit_after = command.exit_after
                         deadline = sleep_t0 + drain_ms / 1e3
                         for e in scheduler.refuse_waiting("the engine is going to sleep"):
                             events.put(e)
                     case protocol.Sleep():
-                        if state is State.ASLEEP:
+                        if command.exit_after:
+                            exit_after = True
+                            if state is State.ASLEEP:
+                                sleep_t0 = time.monotonic()
+                                quit_now = True
+                        elif state is State.ASLEEP:
                             events.put(protocol.Asleep(0.0))
                     case protocol.Wake():
                         match state:
@@ -494,6 +525,7 @@ def serve(
                                 events.put(protocol.Ready(facts.max_context, facts.slots))
                     case protocol.Quit():
                         quit_now = True
+                        exit_after = False
                 wait = gather and isinstance(command, protocol.Gen)
                 try:
                     command = commands.get(timeout=GATHER_S) if wait else commands.get_nowait()
@@ -511,6 +543,8 @@ def serve(
                             events.put(e)
                 if scheduler.idle:
                     write_all(scheduler)
+                    if exit_after:
+                        break
                     engine.sleep()
                     write_cost(cost_file, scheduler.cost)
                     state = State.ASLEEP
@@ -538,11 +572,20 @@ def serve(
             write_cost(cost_file, scheduler.cost)
         # A stuck queue never finishes, and closing would wait on it. The process is ending, so the kernel frees the
         # cards.
-        if not engine.queue_stuck():
+        if engine.queue_stuck():
+            if not status:
+                events.put(protocol.Error(None, "cannot close: a queue is stuck"))
+                status = 1
+        else:
             try:
                 engine.close()
-            except EngineError:
+            except EngineError as exc:
                 log.exception("close failed")
+                if not status:
+                    events.put(protocol.Error(None, f"close failed: {exc}"))
+                    status = 1
+        if exit_after and not status:
+            events.put(protocol.Asleep((time.monotonic() - sleep_t0) * 1e3))
         events.put(None)
         writer.join(FAILED_WRITE_S if status else None)
     return status
@@ -584,9 +627,12 @@ def main(argv: list[str] | None = None) -> int:
     if len(cards) > abi.MAX_CARDS:
         print(protocol.Error(None, abi.too_many_cards_error(len(cards))).encode(), flush=True)
         return 1
-    arch = args.arch if args.model is None else file_family(args.model, args.arch, args.table_cache)
+    arch = args.arch if args.model is None else architecture(args.model, args.arch, args.table_cache)
     model = model_module(arch)
-    used = cards
+    if args.kv_disk is not None and not model.SUPPORTS_KV_DISK:
+        print(protocol.Error(None, f"{arch} does not support --kv-disk").encode(), flush=True)
+        return 1
+    used = cards[: model.planning_cards(len(cards))]
     card_size = card_memory([c.memory for c in used], args.card_memory)
     if card_size is None and not native:
         from engine.api.mock import CARD_MEMORY  # noqa: PLC0415
@@ -610,7 +656,7 @@ def main(argv: list[str] | None = None) -> int:
         options = dataclasses.replace(options, huge_page=the_host.huge_page_size)
     draft: Path | None = None
     if native and not args.no_draft and args.model is not None:
-        draft = args.draft_dir or model.draft_dir(args.model, args.table_cache)
+        draft = args.draft_dir or model.draft_dir(args.model, args.table_cache, cards=options.cards)
     workers: dict[str, int] = {}
     if the_host is not None:
         n, source = the_host.cpu_workers()
@@ -698,6 +744,11 @@ def main(argv: list[str] | None = None) -> int:
 
     def check_hugetlb_fallback(facts: EngineFacts) -> str | None:
         fell_back = 0
+        if config.fixed_placement and plan.tiers is not None:
+            short = plan.arena_reserved_bytes - plan.arena_payload(facts.arena_huge_bytes)
+            if short > 0:
+                log.warning("--hugepages: %.2f GiB of arena payload fell back to ordinary memory", short / GIB)
+                fell_back += short
         if config.kv_hugetlb > 0 and facts.kv_huge_bytes == 0:
             log.warning(
                 "--hugepages: streamed KV fell back from reserved huge pages to ordinary pinned host memory (%.2f GiB)",
@@ -710,7 +761,7 @@ def main(argv: list[str] | None = None) -> int:
                 plan.checkpoint_reserved_bytes / GIB,
             )
             fell_back += plan.checkpoint_reserved_bytes
-        limit = host_limit(plan.options)
+        limit = plan.ordinary_host_limit
         if fell_back > 0 and limit is not None and plan.host_bytes + fell_back > limit:
             return (
                 f"huge-page fallback pushed ordinary host memory to {(plan.host_bytes + fell_back) / GIB:.1f} GiB, "
@@ -718,10 +769,22 @@ def main(argv: list[str] | None = None) -> int:
             )
         return None
 
+    if args.fixed_work:
+        config = dataclasses.replace(config, fixed_work=True)
     if reserve := card_reserve([c.memory for c in used], args.card_memory):
         config = dataclasses.replace(config, reserve_bytes=reserve)
     if vision is not None:
         config = dataclasses.replace(config, vision_path=str(vision))
+    if plan.tiers is not None:
+        log.info(
+            "placement bytes: card=%d host_limit=%s host_plan=%d experts device=%d arena=%d disk=%d",
+            plan.usable_vram,
+            options.host_memory,
+            plan.host_bytes,
+            plan.tiers.bytes_of(plan.tiers.vram),
+            plan.arena_bytes,
+            plan.tiers.bytes_of(plan.tiers.ssd),
+        )
     sched = SchedulerOptions(
         prompt_budget_ms=args.prompt_budget_ms, decode_share=args.decode_share, chunk_rows=args.chunk_rows
     )
@@ -736,7 +799,7 @@ def main(argv: list[str] | None = None) -> int:
         stdout=sys.stdout,
         info=lambda: {"backend": args.backend, "arch": arch, "experts_planned": str(plan.experts_per_layer)},
         swapout_limit_mib=args.swapout_limit_mib,
-        fit_report=(lambda facts: report(the_host, cards, plan, config.cpu_workers, facts, working=working))
+        fit_report=(lambda facts: report(the_host, used, plan, config.cpu_workers, facts, working=working))
         if the_host is not None
         else None,
         cost_file=cost,
@@ -746,6 +809,7 @@ def main(argv: list[str] | None = None) -> int:
                     args.kv_disk,
                     disk_identity(args.model if native else None, facts),
                     round(args.kv_disk_gib * GIB),
+                    facts=facts,
                 )
             )
             if args.kv_disk is not None
@@ -771,12 +835,13 @@ def write_all(scheduler: Scheduler) -> None:
 
 
 def disk_identity(model: Path | None, facts: EngineFacts) -> str:
-    """The disk tier's subfolder for any shard of a model, engine version, card layout and context length.
-    With no model file, only those engine facts name it. Raise OSError if a model shard cannot be read."""
+    """The disk tier's subfolder for a model, engine version, card layout and context length.
+    With no model file, only those engine facts name it. Raise ValueError for an invalid index or shard name,
+    OSError if a model file cannot be read."""
     layout = f"{facts.version}-{facts.cards}-{facts.max_context}-{facts.checkpoint_layout:x}"
     if model is None:
         return layout
-    first, *rest = shard_paths(model)
+    first, *rest = model_files(model)
     stamps: list[str] = []
     for p in (first, *rest):
         st = p.stat()

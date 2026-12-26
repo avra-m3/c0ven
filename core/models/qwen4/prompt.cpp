@@ -503,6 +503,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   // cards when peer access is available: card c keeps R for rows r0 .. r1 - 1 (prows_[c] of them) and sends the other
   // card its rows of the mixed x (event kMix). Without peer access, both cards compute every row (ADR-0080).
   const bool split = C > 1 && p2p_ && T >= kHcSplitRows;
+  const bool band_down = C == 2 && runs == 1 && T >= 1024 && T <= 4352 && !lib_->spirv(c) &&
+                         rt_->cards()[c].device_id == 0xe211;  // Arc Pro B60
   const bool fetch = T <= fetch_rows() && P.stage_cpu;  // the host fetches the uncached experts (fetch_experts)
   const uint32_t cpu_rows = fetch && T <= kFetchRows && P.xg_host ? kCpuRows : 0;
   const uint32_t half = split ? T / 2 : T;
@@ -601,7 +603,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.launch(q4("p_gdn_l2norm"), {P.u, nch, pp}, 2 * card.nkh, T, 1, shape_.gdn_d);
       L.launch(q4("p_gdn_gates"), {P.ab, Ly.A, Ly.dt, card.nvh, pp, P.gb}, 1, T, 1, 64);
       L.launch(kernel(c, "qwen4_35b_gdn", "p_gdn_recur"),
-               {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw}, card.nvh * 8, 1, runs, 64);
+               {P.u, nch, P.gb, Ly.S, Ly.S_stride, card.nkh, card.nvh, runs_p, P.raw},
+               card.nvh * (shape_.gdn_d / Q_GDN_PROMPT_COLS), 1, runs, Q_GDN_PROMPT_GR * Q_GDN_PROMPT_COLS);
       L.launch(q4("p_gdn_out"), {P.raw, P.z, Ly.ssm_norm, card.nvh, pp, P.o16}, card.nvh, T, 1, shape_.gdn_d);
       uint16_t *p0_dst = peer_part(0);
       dense(Ly.out, P.o16, nvo, P.part, shape_.embd, true, p0_dst, sent(0), p0_dst ? peer_r0 : zero,
@@ -733,8 +736,10 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
       L.launch(kernel(c, gm, "moe_gate_up_t"), {Ly.cache, Ly.slot_bytes, P.tiles_c, P.ntiles_c, ff, gbpr, Ly.up_off,
                                                 P.xg, E, E, P.hg, hsig, card.grids}, ff / 64, mt, 1, 64);
       uint32_t dbpr = ff / dqk;
-      L.launch(kernel(c, dm, "moe_down_t"), {Ly.cache, Ly.slot_bytes, Ly.down_off, P.tiles_c, P.ntiles_c, E, dbpr, zero,
-                                             P.hg, ff, P.yg, card.grids}, E / 64, mt, 1, 64);
+      const bool banded = band_down && (Ly.down_type == QT_Q5_K || Ly.down_type == QT_Q6_K);
+      L.launch(kernel(c, banded ? dm + "_banded" : dm, "moe_down_t"),
+               {Ly.cache, Ly.slot_bytes, Ly.down_off, P.tiles_c, P.ntiles_c, E, dbpr, zero, P.hg, ff, P.yg, card.grids},
+               E / 64, mt, 1, 64);
     }
     dense(Ly.sh_gate, P.x16, shape_.embd, P.shg, ff, false);
     dense(Ly.sh_up, P.x16, shape_.embd, P.shu, ff, false);

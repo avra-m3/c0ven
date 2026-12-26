@@ -2,7 +2,7 @@
 // with -DLAYOUT_FILE, the file's (decode.h). Row r of a slice starts at block r * bpr + b0 and has `units` units of 32
 // values, so a slice can take part of each row (the file's down matrices hold both cards' halves); run offsets need
 // the slice's block count, rows * bpr. dequant_f16 feeds kernels/gemm.cl. The expert kernels decode each lane's row
-// into dpas B operands on the fly (decode_unit_pairs), with the activations grouped by expert (prompt.cl).
+// into dpas B operands on the fly (raw_pairs), with the activations grouped by expert (prompt.cl).
 #include "decode.h"
 
 #include "moe_tile.h"
@@ -103,11 +103,9 @@ static inline void gate_up_tile(MoeTile t, __global const uchar *G, __global con
   kblock_t bg = kblock_load(G, n, (ulong)rr * bpr, 0), bu = kblock_load(U, n, (ulong)rr * bpr, 0);
   uint8 qg = kqs_load(G, n, (ulong)rr * bpr, 0), qu = kqs_load(U, n, (ulong)rr * bpr, 0);
 #elif defined(HAS_BLOCK_RAW)
-  const half tbl = raw_table(GRID_ONLY_ARG);
   uint8 bg = block_raw(G, n, (ulong)rr * bpr), bu = block_raw(U, n, (ulong)rr * bpr);
   uint8 rg = unit_raw_in(G, n, (ulong)rr * bpr, 0, bg), ru = unit_raw_in(U, n, (ulong)rr * bpr, 0, bu);
 #elif defined(HAS_UNIT_RAW)
-  const half tbl = raw_table(GRID_ONLY_ARG);
   uint8 rg = unit_raw(G, n, (ulong)rr * bpr, 0), ru = unit_raw(U, n, (ulong)rr * bpr, 0);
 #endif
 #ifdef HAS_KBLOCK_RAW
@@ -172,12 +170,12 @@ static inline void gate_up_tile(MoeTile t, __global const uchar *G, __global con
 #else
     uint8 rg_next = unit_raw(G, n, kn, sn), ru_next = unit_raw(U, n, kn, sn);
 #endif
-    raw_pairs(rg, pr, tbl GRID_ARG);
+    raw_pairs(rg, pr GRID_ARG);
     b[0] = as_int8(vload8(0, pr));
     b[1] = as_int8(vload8(1, pr));
     for (uint h = 0; h < 2; h++)
       for (uint i = 0; i < nt; i++) ag[i] = xmx_dpas_f16(a[h][i], b[h], ag[i]);
-    raw_pairs(ru, pr, tbl GRID_ARG);
+    raw_pairs(ru, pr GRID_ARG);
     rg = rg_next;
     ru = ru_next;
     b[0] = as_int8(vload8(0, pr));
@@ -223,11 +221,11 @@ REQD_XMX_SG __kernel void moe_gate_up_t(__global const uchar *base, ulong slot_b
 
 // down_tile: moe_down_t for one tile, in nt dpas tiles of 8 assignments. Types with raw_words load the next unit's
 // fields while they decode this one, as raw_pairs' types do. y goes out by 2D block writes when Y allows them.
-static inline void down_tile(MoeTile t, __global const uchar *D, uint rows, uint bpr, uint b0,
+static inline void down_tile(uint group, MoeTile t, __global const uchar *D, uint rows, uint bpr, uint b0,
                              __global const ushort *Hin, uint K, __global half *Y, const uint nt GRID_PARAM
                              XMX_QGEMM_SLM_PARAM) {
   const uint lane = sg_lane();
-  const uint r0 = (get_group_id(0) * QG_SG + sg_id()) * XMX_LANES, r = r0 + lane;
+  const uint r0 = (group * QG_SG + sg_id()) * XMX_LANES, r = r0 + lane;
   const uint rr = min(r, rows - 1);
   const ulong n = (ulong)rows * bpr;
   float8 acc[MT];
@@ -237,11 +235,9 @@ static inline void down_tile(MoeTile t, __global const uchar *D, uint rows, uint
   kblock_t bd = kblock_load(D, n, (ulong)rr * bpr + b0, 0);
   uint8 qd = kqs_load(D, n, (ulong)rr * bpr + b0, 0);
 #elif defined(HAS_BLOCK_RAW)
-  const half tbl = raw_table(GRID_ONLY_ARG);
   uint8 bd = block_raw(D, n, (ulong)rr * bpr + b0);
   uint8 rd = unit_raw_in(D, n, (ulong)rr * bpr + b0, 0, bd);
 #elif defined(HAS_UNIT_RAW)
-  const half tbl = raw_table(GRID_ONLY_ARG);
   uint8 rd = unit_raw(D, n, (ulong)rr * bpr + b0, 0);
 #elif defined(HAS_RAW_WORDS)
   uint8 rd = unit_raw(D, n, (ulong)rr * bpr + b0, 0);
@@ -289,7 +285,7 @@ static inline void down_tile(MoeTile t, __global const uchar *D, uint rows, uint
 #endif
 #ifdef HAS_UNIT_RAW
     uint pr[16];
-    raw_pairs(rd, pr, tbl GRID_ARG);
+    raw_pairs(rd, pr GRID_ARG);
     b[0] = as_int8(vload8(0, pr));
     b[1] = as_int8(vload8(1, pr));
 #else
@@ -321,12 +317,22 @@ REQD_XMX_SG __kernel void moe_down_t(__global const uchar *base, ulong slot_byte
                                      uint b0, __global const ushort *Hin, uint K, __global half *Y,
                                      __global const uchar *grids) {
   XMX_QGEMM_SLM
-  if (get_group_id(1) >= *ntiles) return;  // before the grid's barrier: the whole work-group leaves
+  uint group = get_group_id(0), tile = get_group_id(1);
+#ifdef DOWN_BANDS
+  // Adjacent tiles often share an expert. Visit one weight strip across four tiles before the next strip.
+  // Permute the recorded grid before testing the active tile count; leave an incomplete band in place.
+  if (tile / 4 < get_num_groups(1) / 4) {
+    const uint i = (tile % 4) * get_num_groups(0) + group;
+    group = i / 4;
+    tile = tile / 4 * 4 + i % 4;
+  }
+#endif
+  if (tile >= *ntiles) return;
   LOAD_GRID(grids)
-  MoeTile t = tiles[get_group_id(1)];
+  MoeTile t = tiles[tile];
   __global const uchar *D = tile_base(base, slot_bytes, t) + down_off;
   if (t.count <= MOE_TILE / 2)
-    down_tile(t, D, rows, bpr, b0, Hin, K, Y, MT / 2 GRID_ARG XMX_QGEMM_SLM_ARG);
+    down_tile(group, t, D, rows, bpr, b0, Hin, K, Y, MT / 2 GRID_ARG XMX_QGEMM_SLM_ARG);
   else
-    down_tile(t, D, rows, bpr, b0, Hin, K, Y, MT GRID_ARG XMX_QGEMM_SLM_ARG);
+    down_tile(group, t, D, rows, bpr, b0, Hin, K, Y, MT GRID_ARG XMX_QGEMM_SLM_ARG);
 }

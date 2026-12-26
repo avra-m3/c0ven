@@ -22,6 +22,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "basedpyright==1.40.2",
+    "duckdb==2.0.1",
     "httpx==0.28.1",
     "py-spy==0.4.2",
     "pytest==9.1.1",
@@ -46,6 +47,8 @@ gguf = { git = "https://github.com/ggml-org/llama.cpp", rev = "3cf03257f219afbe7
 [tool.ruff]
 line-length = 120
 target-version = "py314"
+# These two files also parse under the system Python before the check enters the project environment.
+per-file-target-version = { "tools/check.py" = "py311", "tools/fixtures.py" = "py311" }
 extend-exclude = ["docs", "reference"]
 
 [tool.ruff.lint]
@@ -75,6 +78,7 @@ pythonpath = ["."]
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--import-mode=importlib"]
 markers = [
+    "verify_process: verification with real processes and the mock engine",
     "gpu: needs both B60s (TESTING.md, where tests run)",
     "model: needs model files (FLASH_MODEL_DIR, or DEEPSEEK41_MODEL_DIR for tests/end_to_end/deepseek41/)",
 ]

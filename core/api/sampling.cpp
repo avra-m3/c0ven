@@ -75,11 +75,32 @@ std::pair<int32_t, double> sample_p(const std::vector<Candidate> &cand, const en
   return {c[k - 1].token, p[k - 1] / sum};
 }
 
+// The sampler may have stripped out the runner-up. Use the original candidate list for the
+// gap and entropy. The fit and the units of its inputs are in docs/DESIGN.md.
+static double match_chance(const std::vector<Candidate> &c, double agreement, bool repeat) {
+  const double top = c.front().logit;
+  const double gap = c.size() == 1 ? 6 : std::min(6.0, top - c[1].logit);
+  double sum = 0, weighted = 0;
+  for (const auto &candidate : c) {
+    const double x = candidate.logit - top, weight = std::exp(x);
+    sum += weight;
+    weighted += weight * x;
+  }
+  const double entropy = std::log(sum) - weighted / sum;
+  const double score = 0.136 + 0.441 * gap - 1.008 * entropy - 2.464 * repeat + 0.739 * agreement;
+  return 1 / (1 + std::exp(-score));
+}
+
 int32_t SampleProposals::pick(uint32_t request, uint32_t position, const std::vector<Candidate> &candidates) {
   if (request >= requests_.size() || candidates.empty()) throw std::invalid_argument("invalid proposal sampler input");
   DraftSampling &s = requests_[request];
   const auto [token, probability] = sample_p(candidates, s.settings, position, s.history);
   if (!(probability >= min_probability_)) return kNoToken;
+  if (s.count < s.confidence.size()) {
+    if (s.agreement >= 0) s.match[s.count] = match_chance(candidates, s.agreement, token == s.previous);
+    s.previous = token;
+    s.confidence[s.count++] = probability;
+  }
   if (penalised(s.settings)) s.history.push_back(token);
   return token;
 }

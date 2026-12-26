@@ -1,10 +1,314 @@
 // Small kernels every model uses.
 #include "a8.h"
+#if STEP_ROWS == 8
+#include "activation.h"
+#endif
 #include "builtins.h"
 #include "math.h"
 #include "step.h"
+#include "nano_hc.h"
 #include "swiglu.h"
 #include "xmx.h"
+
+__kernel void sum_pair_bf16(__global const float *first, __global const float *second, __global ushort *out) {
+  uint i = get_global_id(0);
+  out[i] = f32_to_bf16(first[i] + second[i]);
+}
+
+__kernel void sum_pair_bf16_v4(__global const float *first, __global const float *second, __global ushort *out) {
+  uint i4 = get_global_id(0);
+  float4 s = vload4(i4, first) + vload4(i4, second);
+  vstore4((ushort4)(f32_to_bf16(s.s0), f32_to_bf16(s.s1), f32_to_bf16(s.s2), f32_to_bf16(s.s3)), i4, out);
+}
+
+// BF16 static hyper-connections. Grids cover [streams * width, tokens] for the gather,
+// one group per token for the read and RMSNorm, and [width, tokens] for the write.
+__kernel void hc_embed_pair(__global const ushort *first, __global const ushort *second, uint width, uint streams,
+                            __global ushort *R) {
+  uint i = get_global_id(0), t = get_group_id(1), col = i % width;
+  uint src = t * (width / 2) + col % (width / 2);
+  R[(ulong)t * streams * width + i] = col < width / 2 ? first[src] : second[src];
+}
+
+__kernel void hc_embed_bf16(__global const ushort *table, __global const uint *ids, uint width, uint streams,
+                            __global ushort *R) {
+  uint i = get_global_id(0), t = get_group_id(1);
+  R[(ulong)t * streams * width + i] = table[hc_source(ids[t], width, i)];
+}
+
+REQD_SG __kernel void hc_read_norm_bf16(__global const ushort *R, uint width, uint streams,
+                                       __global const ushort *reader, __global const ushort *gamma, float eps,
+                                       __global ushort *read, __global ushort *norm) {
+  __local float red[64];
+  ulong base = (ulong)get_group_id(0) * width;
+  __global const ushort *rowR = R + base * streams;
+  if (streams <= 4 && (width & 3u) == 0 && (width / 4) <= get_local_size(0) * 4) {
+    float g[4];
+    for (uint s = 0; s < streams; s++) g[s] = hc_round(hc_gate(bf16_to_f32(reader[s])));
+    float4 vals[4];
+    float ss = 0;
+    uint k = 0;
+    const uint n4 = width >> 2;
+    for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+      float4 sum = (float4)(0.0f);
+      for (uint s = 0; s < streams; s++) {
+        ushort4 rv = vload4(i4, rowR + (ulong)s * width);
+        float4 xf = (float4)(bf16_to_f32(rv.s0), bf16_to_f32(rv.s1), bf16_to_f32(rv.s2), bf16_to_f32(rv.s3));
+        sum += xf * g[s];
+      }
+      ushort4 xb = (ushort4)(f32_to_bf16(sum.s0), f32_to_bf16(sum.s1), f32_to_bf16(sum.s2), f32_to_bf16(sum.s3));
+      float4 xr = (float4)(bf16_to_f32(xb.s0), bf16_to_f32(xb.s1), bf16_to_f32(xb.s2), bf16_to_f32(xb.s3));
+      vals[k] = xr;
+      if (read) vstore4(xb, i4, read + base);
+      ss += xr.s0 * xr.s0 + xr.s1 * xr.s1 + xr.s2 * xr.s2 + xr.s3 * xr.s3;
+    }
+    float rs = hc_rms(ss, width, eps, red);
+    k = 0;
+    for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+      ushort4 gv = vload4(i4, gamma);
+      float4 gf = (float4)(bf16_to_f32(gv.s0), bf16_to_f32(gv.s1), bf16_to_f32(gv.s2), bf16_to_f32(gv.s3));
+      float4 o = vals[k] * rs * gf;
+      vstore4((ushort4)(f32_to_bf16(o.s0), f32_to_bf16(o.s1), f32_to_bf16(o.s2), f32_to_bf16(o.s3)),
+              i4, norm + base);
+    }
+    return;
+  }
+  float ss = 0;
+  for (uint i = get_local_id(0); i < width; i += get_local_size(0)) {
+    float sum = 0.0f;
+    for (uint s = 0; s < streams; s++)
+      sum += bf16_to_f32(rowR[(ulong)s * width + i]) * hc_round(hc_gate(bf16_to_f32(reader[s])));
+    float x = hc_round(sum);
+    if (read) read[base + i] = f32_to_bf16(x);
+    ss += x * x;
+  }
+  float rs = hc_rms(ss, width, eps, red);
+  for (uint i = get_local_id(0); i < width; i += get_local_size(0)) {
+    float x;
+    if (read) {
+      x = bf16_to_f32(read[base + i]);
+    } else {
+      float sum = 0.0f;
+      for (uint s = 0; s < streams; s++)
+        sum += bf16_to_f32(rowR[(ulong)s * width + i]) * hc_round(hc_gate(bf16_to_f32(reader[s])));
+      x = hc_round(sum);
+    }
+    norm[base + i] = f32_to_bf16(x * rs * bf16_to_f32(gamma[i]));
+  }
+}
+
+__kernel void hc_write_bf16(__global ushort *R, uint width, uint streams, __global const ushort *writer,
+                            __global const ushort *retention, float max_forget, __global const ushort *block) {
+  uint i4 = get_global_id(0);
+  uint i = i4 * 4;
+  ulong base = (ulong)get_group_id(1) * width;
+  ushort4 bv = vload4(0, block + base + i);
+  float4 y = (float4)(bf16_to_f32(bv.s0), bf16_to_f32(bv.s1), bf16_to_f32(bv.s2), bf16_to_f32(bv.s3));
+  __global ushort *rowR = R + base * streams;
+  for (uint s = 0; s < streams; s++) {
+    float gain = hc_gain(bf16_to_f32(writer[s]));
+    float keep = 1.0f;
+    if (retention) {
+      keep = hc_round(1.0f - max_forget * hc_gate(-bf16_to_f32(retention[s])));
+      gain = hc_round(gain);
+    }
+    ushort4 rv = vload4(0, rowR + (ulong)s * width + i);
+    float4 x = (float4)(bf16_to_f32(rv.s0), bf16_to_f32(rv.s1), bf16_to_f32(rv.s2), bf16_to_f32(rv.s3));
+    if (retention) {
+      x = (float4)(hc_round(x.s0 * keep), hc_round(x.s1 * keep), hc_round(x.s2 * keep), hc_round(x.s3 * keep));
+    }
+    float4 out = x + gain * y;
+    vstore4((ushort4)(f32_to_bf16(out.s0), f32_to_bf16(out.s1), f32_to_bf16(out.s2), f32_to_bf16(out.s3)),
+            0, rowR + (ulong)s * width + i);
+  }
+}
+
+// Match wg_sum's order across subgroups. The fused readers never overwrite these partials.
+static inline float hc_finish_rms(__local const float *red, uint width, float eps) {
+  float ss = 0.0f;
+  for (uint i = 0; i < get_num_sub_groups(); ++i) ss += red[i];
+  return rsqrt(ss / (float)width + eps);
+}
+
+// Specialized 1-reader fused hc_write + hc_read_norm: subgroup-parallel exp() broadcast, single-barrier RMS.
+REQD_SG __attribute__((reqd_work_group_size(256, 1, 1)))
+__kernel void hc_write_read_norm_1(
+    __global ushort *R, uint width, uint streams,
+    __global const ushort *writer, __global const ushort *retention, float max_forget, __global const ushort *block,
+    __global const ushort *reader1, __global const ushort *gamma1, float eps, __global ushort *norm1) {
+  __local float red[16];
+  const uint lid = get_local_id(0), lane = sg_lane();
+  float g_l = 0.0f, kp_l = 1.0f, r1_l = 0.0f;
+  if (lane < streams) {
+    g_l = hc_gain(bf16_to_f32(writer[lane]));
+    if (retention) {
+      kp_l = hc_round(1.0f - max_forget * hc_gate(-bf16_to_f32(retention[lane])));
+      g_l = hc_round(g_l);
+    }
+    r1_l = hc_round(hc_gate(bf16_to_f32(reader1[lane])));
+  }
+  float gain[4], keep[4], g1[4];
+  for (uint s = 0; s < streams; s++) {
+    gain[s] = sub_group_broadcast(g_l, s);
+    keep[s] = sub_group_broadcast(kp_l, s);
+    g1[s] = sub_group_broadcast(r1_l, s);
+  }
+  const ulong base = (ulong)get_group_id(0) * width;
+  __global ushort *rowR = R + base * streams;
+  const uint n4 = width >> 2;
+  float4 vals1[4];
+  float ss1 = 0.0f;
+  uint k = 0;
+  for (uint i4 = lid; i4 < n4; i4 += get_local_size(0), ++k) {
+    ushort4 bv = vload4(i4, block + base);
+    float4 y = (float4)(bf16_to_f32(bv.s0), bf16_to_f32(bv.s1), bf16_to_f32(bv.s2), bf16_to_f32(bv.s3));
+    float4 sum1 = (float4)(0.0f);
+    for (uint s = 0; s < streams; s++) {
+      ushort4 rv = vload4(i4, rowR + (ulong)s * width);
+      float4 x = (float4)(bf16_to_f32(rv.s0), bf16_to_f32(rv.s1), bf16_to_f32(rv.s2), bf16_to_f32(rv.s3));
+      if (retention) {
+        const float kp = keep[s];
+        x = (float4)(hc_round(x.s0 * kp), hc_round(x.s1 * kp), hc_round(x.s2 * kp), hc_round(x.s3 * kp));
+      }
+      float4 out = x + gain[s] * y;
+      ushort4 out_b = (ushort4)(f32_to_bf16(out.s0), f32_to_bf16(out.s1), f32_to_bf16(out.s2), f32_to_bf16(out.s3));
+      vstore4(out_b, i4, rowR + (ulong)s * width);
+      float4 out_f = (float4)(bf16_to_f32(out_b.s0), bf16_to_f32(out_b.s1), bf16_to_f32(out_b.s2), bf16_to_f32(out_b.s3));
+      sum1 += out_f * g1[s];
+    }
+    ushort4 xb1 = (ushort4)(f32_to_bf16(sum1.s0), f32_to_bf16(sum1.s1), f32_to_bf16(sum1.s2), f32_to_bf16(sum1.s3));
+    float4 xr1 = (float4)(bf16_to_f32(xb1.s0), bf16_to_f32(xb1.s1), bf16_to_f32(xb1.s2), bf16_to_f32(xb1.s3));
+    vals1[k] = xr1;
+    ss1 += xr1.s0 * xr1.s0 + xr1.s1 * xr1.s1 + xr1.s2 * xr1.s2 + xr1.s3 * xr1.s3;
+  }
+  ss1 = sub_group_reduce_add(ss1);
+  if (lane == 0u) red[sg_id()] = ss1;
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const float rs1 = hc_finish_rms(red, width, eps);
+  k = 0;
+  for (uint i4 = lid; i4 < n4; i4 += get_local_size(0), ++k) {
+    ushort4 gv = vload4(i4, gamma1);
+    float4 gf = (float4)(bf16_to_f32(gv.s0), bf16_to_f32(gv.s1), bf16_to_f32(gv.s2), bf16_to_f32(gv.s3));
+    float4 o = vals1[k] * rs1 * gf;
+    vstore4((ushort4)(f32_to_bf16(o.s0), f32_to_bf16(o.s1), f32_to_bf16(o.s2), f32_to_bf16(o.s3)), i4, norm1 + base);
+  }
+}
+
+// Fused hc_write_bf16 + hc_read_norm_bf16 (+ optional second reader/norm). Rounds updated residual streams to BF16
+// before reading them back; eliminates re-reading R across consecutive layers.
+REQD_SG __kernel void hc_write_read_norm_bf16(
+    __global ushort *R, uint width, uint streams,
+    __global const ushort *writer, __global const ushort *retention, float max_forget, __global const ushort *block,
+    __global const ushort *reader1, __global const ushort *gamma1, float eps, __global ushort *norm1,
+    __global const ushort *reader2, __global const ushort *gamma2, __global ushort *norm2) {
+  __local float red[64];
+  const ulong base = (ulong)get_group_id(0) * width;
+  __global ushort *rowR = R + base * streams;
+  if (streams <= 4 && (width & 3u) == 0 && (width / 4) <= get_local_size(0) * 4) {
+    float gain[4], keep[4], g1[4], g2[4];
+    for (uint s = 0; s < streams; s++) {
+      float g = hc_gain(bf16_to_f32(writer[s]));
+      float kp = 1.0f;
+      if (retention) {
+        kp = hc_round(1.0f - max_forget * hc_gate(-bf16_to_f32(retention[s])));
+        g = hc_round(g);
+      }
+      gain[s] = g;
+      keep[s] = kp;
+      g1[s] = hc_round(hc_gate(bf16_to_f32(reader1[s])));
+      if (reader2) g2[s] = hc_round(hc_gate(bf16_to_f32(reader2[s])));
+    }
+    const uint n4 = width >> 2;
+    float4 vals1[4], vals2[4];
+    float ss1 = 0.0f, ss2 = 0.0f;
+    uint k = 0;
+    for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+      ushort4 bv = vload4(i4, block + base);
+      float4 y = (float4)(bf16_to_f32(bv.s0), bf16_to_f32(bv.s1), bf16_to_f32(bv.s2), bf16_to_f32(bv.s3));
+      float4 sum1 = (float4)(0.0f), sum2 = (float4)(0.0f);
+      for (uint s = 0; s < streams; s++) {
+        ushort4 rv = vload4(i4, rowR + (ulong)s * width);
+        float4 x = (float4)(bf16_to_f32(rv.s0), bf16_to_f32(rv.s1), bf16_to_f32(rv.s2), bf16_to_f32(rv.s3));
+        if (retention) {
+          x = (float4)(hc_round(x.s0 * keep[s]), hc_round(x.s1 * keep[s]), hc_round(x.s2 * keep[s]), hc_round(x.s3 * keep[s]));
+        }
+        float4 out = x + gain[s] * y;
+        ushort4 out_b = (ushort4)(f32_to_bf16(out.s0), f32_to_bf16(out.s1), f32_to_bf16(out.s2), f32_to_bf16(out.s3));
+        vstore4(out_b, i4, rowR + (ulong)s * width);
+        float4 out_f = (float4)(bf16_to_f32(out_b.s0), bf16_to_f32(out_b.s1), bf16_to_f32(out_b.s2), bf16_to_f32(out_b.s3));
+        sum1 += out_f * g1[s];
+        if (reader2) sum2 += out_f * g2[s];
+      }
+      ushort4 xb1 = (ushort4)(f32_to_bf16(sum1.s0), f32_to_bf16(sum1.s1), f32_to_bf16(sum1.s2), f32_to_bf16(sum1.s3));
+      float4 xr1 = (float4)(bf16_to_f32(xb1.s0), bf16_to_f32(xb1.s1), bf16_to_f32(xb1.s2), bf16_to_f32(xb1.s3));
+      vals1[k] = xr1;
+      ss1 += xr1.s0 * xr1.s0 + xr1.s1 * xr1.s1 + xr1.s2 * xr1.s2 + xr1.s3 * xr1.s3;
+      if (reader2) {
+        ushort4 xb2 = (ushort4)(f32_to_bf16(sum2.s0), f32_to_bf16(sum2.s1), f32_to_bf16(sum2.s2), f32_to_bf16(sum2.s3));
+        float4 xr2 = (float4)(bf16_to_f32(xb2.s0), bf16_to_f32(xb2.s1), bf16_to_f32(xb2.s2), bf16_to_f32(xb2.s3));
+        vals2[k] = xr2;
+        ss2 += xr2.s0 * xr2.s0 + xr2.s1 * xr2.s1 + xr2.s2 * xr2.s2 + xr2.s3 * xr2.s3;
+      }
+    }
+    float rs1 = hc_rms(ss1, width, eps, red);
+    k = 0;
+    for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+      ushort4 gv = vload4(i4, gamma1);
+      float4 gf = (float4)(bf16_to_f32(gv.s0), bf16_to_f32(gv.s1), bf16_to_f32(gv.s2), bf16_to_f32(gv.s3));
+      float4 o = vals1[k] * rs1 * gf;
+      vstore4((ushort4)(f32_to_bf16(o.s0), f32_to_bf16(o.s1), f32_to_bf16(o.s2), f32_to_bf16(o.s3)), i4, norm1 + base);
+    }
+    if (reader2) {
+      barrier(CLK_LOCAL_MEM_FENCE);
+      float rs2 = hc_rms(ss2, width, eps, red);
+      k = 0;
+      for (uint i4 = get_local_id(0); i4 < n4; i4 += get_local_size(0), ++k) {
+        ushort4 gv = vload4(i4, gamma2);
+        float4 gf = (float4)(bf16_to_f32(gv.s0), bf16_to_f32(gv.s1), bf16_to_f32(gv.s2), bf16_to_f32(gv.s3));
+        float4 o = vals2[k] * rs2 * gf;
+        vstore4((ushort4)(f32_to_bf16(o.s0), f32_to_bf16(o.s1), f32_to_bf16(o.s2), f32_to_bf16(o.s3)), i4, norm2 + base);
+      }
+    }
+    return;
+  }
+  float ss1 = 0.0f, ss2 = 0.0f;
+  for (uint i = get_local_id(0); i < width; i += get_local_size(0)) {
+    float y = bf16_to_f32(block[base + i]);
+    float sum1 = 0.0f, sum2 = 0.0f;
+    for (uint s = 0; s < streams; s++) {
+      float x = bf16_to_f32(rowR[(ulong)s * width + i]);
+      float out = hc_update_bf16(x, y, hc_gain(bf16_to_f32(writer[s])), retention, max_forget, s);
+      ushort out_b = f32_to_bf16(out);
+      rowR[(ulong)s * width + i] = out_b;
+      float out_f = bf16_to_f32(out_b);
+      sum1 += out_f * hc_round(hc_gate(bf16_to_f32(reader1[s])));
+      if (reader2) sum2 += out_f * hc_round(hc_gate(bf16_to_f32(reader2[s])));
+    }
+    float x1 = hc_round(sum1);
+    ss1 += x1 * x1;
+    if (reader2) {
+      float x2 = hc_round(sum2);
+      ss2 += x2 * x2;
+    }
+  }
+  float rs1 = hc_rms(ss1, width, eps, red);
+  for (uint i = get_local_id(0); i < width; i += get_local_size(0)) {
+    float sum1 = 0.0f;
+    for (uint s = 0; s < streams; s++)
+      sum1 += bf16_to_f32(rowR[(ulong)s * width + i]) * hc_round(hc_gate(bf16_to_f32(reader1[s])));
+    norm1[base + i] = f32_to_bf16(hc_round(sum1) * rs1 * bf16_to_f32(gamma1[i]));
+  }
+  if (reader2) {
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float rs2 = hc_rms(ss2, width, eps, red);
+    for (uint i = get_local_id(0); i < width; i += get_local_size(0)) {
+      float sum2 = 0.0f;
+      for (uint s = 0; s < streams; s++)
+        sum2 += bf16_to_f32(rowR[(ulong)s * width + i]) * hc_round(hc_gate(bf16_to_f32(reader2[s])));
+      norm2[base + i] = f32_to_bf16(hc_round(sum2) * rs2 * bf16_to_f32(gamma2[i]));
+    }
+  }
+}
 
 // a8 activations (a8.h): x[t * x_stride + i] for i < K, t < ntok, into rows at out + t * (K + K / 8). One sub-group
 // per 32 values, two per lane: groups ceil(K / 32 ntok / 4), 64.
@@ -188,3 +492,112 @@ __kernel void swiglu(__global const float *g, __global const float *u, __global 
   uint i = get_global_id(0);
   if (i < n) out[i] = SWIGLU(g[i], u[i]);
 }
+
+#if STEP_ROWS == 8 && !defined(ENGINE_HPG)
+static inline float mv_dec_post(float v, uint mode, float scale) {
+  v *= scale;
+  if (mode == 1u) return silu(v);
+  if (mode == 2u) return sigmoid(v);
+  if (mode == 3u) return softcapped_relu2(v);
+  return v;
+}
+
+// Small-SLM (4 KB vs 32 KB) split-K Xe2 decode BF16 XMX matvec (rows <= 8).
+// ksplit <= 8 (K / ksplit a multiple of 16), groups ceil(N / 16), local 16 * ksplit.
+// 2x K-unrolled to keep two 2D block loads in flight per sub-group.
+static inline void mv_xmx_bf16_ks_body(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
+                                       uint ntok, __global float *y, uint y_stride, uint mode, float scale,
+                                       uint ksplit, __global ushort *yb, uint yb_stride,
+                                       __global float *y2, uint n0,
+                                       __local float red[8][8][16]) {
+  const uint lane = sg_lane(), kq = sg_id();
+  const uint kc = K / ksplit, k0 = kq * kc, kend = k0 + kc;
+  float8 acc = (float8)0.0f;
+  uint k = k0;
+  for (; k + 32u <= kend; k += 32u) {
+    const int8 b0 = xmx_load_b(W, K, N, ldw, k, n0);
+    const xmx_a_t a0 = xmx_load_a8(xb, K, ntok, k, 0u);
+    const int8 b1 = xmx_load_b(W, K, N, ldw, k + 16u, n0);
+    const xmx_a_t a1 = xmx_load_a8(xb, K, ntok, k + 16u, 0u);
+    acc = xmx_dpas_bf16(a0, b0, acc);
+    acc = xmx_dpas_bf16(a1, b1, acc);
+  }
+  if (k < kend) {
+    const int8 b = xmx_load_b(W, K, N, ldw, k, n0);
+    const xmx_a_t a = xmx_load_a8(xb, K, ntok, k, 0u);
+    acc = xmx_dpas_bf16(a, b, acc);
+  }
+  float r[8];
+  vstore8(acc, 0, r);
+  for (uint m = 0; m < ntok; m++) red[kq][m][lane] = r[m];
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if (kq != 0u) return;
+  const uint n = n0 + lane;
+  if (n < N) {
+    for (uint m = 0; m < ntok; m++) {
+      float v = 0.0f;
+      for (uint q = 0; q < ksplit; q++) v += red[q][m][lane];
+      v = mv_dec_post(v, mode, scale);
+      if (y) y[(ulong)m * y_stride + n] = v;
+      if (y2) y2[(ulong)m * y_stride + n] = v;
+      if (yb) yb[(ulong)m * yb_stride + n] = f32_to_bf16(v);
+    }
+  }
+}
+
+REQD_XMX_SG __kernel void mv_xmx_bf16_ks(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
+                                         __global const uint *ntok_p, __global float *y, uint y_stride, uint mode,
+                                         float scale, uint ksplit, __global ushort *yb, uint yb_stride,
+                                         __global float *y2) {
+  __local float red[8][8][16];
+  mv_xmx_bf16_ks_body(W, N, K, ldw, xb, *ntok_p, y, y_stride, mode, scale, ksplit, yb, yb_stride, y2,
+                      get_group_id(0) * 16u, red);
+}
+
+// Fused 6-projection GDP input matvec: wq, wk, wv (BF16 into projected), wo_gate (FP32 z), w_decay (FP32 a),
+// w_beta (FP32 b), all sharing xb [rows, K]. Eliminates 5 launches and tail stalls per GDP layer.
+REQD_XMX_SG __kernel void mv_xmx_bf16_ks_gdp6(
+    __global const ushort *wq, uint nq, __global const ushort *wk, uint nk, __global const ushort *wv, uint nv,
+    __global const ushort *wz, uint nz, __global const ushort *wa, uint na, __global const ushort *wb, uint nb,
+    uint K, __global const ushort *xb, __global const uint *ntok_p, uint ksplit,
+    __global ushort *proj, uint proj_stride, __global float *z_out, __global float *a_out, __global float *b_out) {
+  __local float red[8][8][16];
+  const uint gq = (nq + 15u) / 16u, gk = (nk + 15u) / 16u, gv = (nv + 15u) / 16u;
+  const uint gz = (nz + 15u) / 16u, ga = (na + 15u) / 16u;
+  uint gid = get_group_id(0);
+  const uint ntok = *ntok_p;
+  if (gid < gq) {
+    mv_xmx_bf16_ks_body(wq, nq, K, K, xb, ntok, 0, 0, 0u, 1.f, ksplit, proj, proj_stride, 0, gid * 16u, red);
+  } else if ((gid -= gq) < gk) {
+    mv_xmx_bf16_ks_body(wk, nk, K, K, xb, ntok, 0, 0, 0u, 1.f, ksplit, proj + nq, proj_stride, 0, gid * 16u, red);
+  } else if ((gid -= gk) < gv) {
+    mv_xmx_bf16_ks_body(wv, nv, K, K, xb, ntok, 0, 0, 0u, 1.f, ksplit, proj + nq + nk, proj_stride, 0, gid * 16u, red);
+  } else if ((gid -= gv) < gz) {
+    mv_xmx_bf16_ks_body(wz, nz, K, K, xb, ntok, z_out, nz, 0u, 1.f, ksplit, 0, 0, 0, gid * 16u, red);
+  } else if ((gid -= gz) < ga) {
+    mv_xmx_bf16_ks_body(wa, na, K, K, xb, ntok, a_out, na, 0u, 1.f, ksplit, 0, 0, 0, gid * 16u, red);
+  } else {
+    gid -= ga;
+    mv_xmx_bf16_ks_body(wb, nb, K, K, xb, ntok, b_out, nb, 0u, 1.f, ksplit, 0, 0, 0, gid * 16u, red);
+  }
+}
+
+// Fused 3-projection MQA QKV matvec: wq, wk, wv (all BF16), sharing xb [rows, K].
+REQD_XMX_SG __kernel void mv_xmx_bf16_ks_qkv(
+    __global const ushort *wq, uint nq, __global const ushort *wk, uint nk, __global const ushort *wv, uint nv,
+    uint K, __global const ushort *xb, __global const uint *ntok_p, uint ksplit,
+    __global ushort *q_out, __global ushort *k_out, __global ushort *v_out) {
+  __local float red[8][8][16];
+  const uint gq = (nq + 15u) / 16u, gk = (nk + 15u) / 16u;
+  uint gid = get_group_id(0);
+  const uint ntok = *ntok_p;
+  if (gid < gq) {
+    mv_xmx_bf16_ks_body(wq, nq, K, K, xb, ntok, 0, 0, 0u, 1.f, ksplit, q_out, nq, 0, gid * 16u, red);
+  } else if ((gid -= gq) < gk) {
+    mv_xmx_bf16_ks_body(wk, nk, K, K, xb, ntok, 0, 0, 0u, 1.f, ksplit, k_out, nk, 0, gid * 16u, red);
+  } else {
+    gid -= gk;
+    mv_xmx_bf16_ks_body(wv, nv, K, K, xb, ntok, 0, 0, 0u, 1.f, ksplit, v_out, nv, 0, gid * 16u, red);
+  }
+}
+#endif

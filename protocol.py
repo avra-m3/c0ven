@@ -11,7 +11,7 @@ Front end to engine:
     GEN <rid> <max_new> [key=value ...] <id,id,...>
     STOP <rid>
     STATS
-    SLEEP [<drain_ms>]
+    SLEEP [<drain_ms> [EXIT]]
     WAKE
     QUIT
 
@@ -41,8 +41,9 @@ engine's counters since it started, and is answered with a `STATS` line: the cor
 
 `SLEEP` gives the cards back (ADR-0032). The engine refuses its queued requests and every later `GEN` with
 `ERR <rid>`, lets the running ones go on for up to `drain_ms` (default 0), ends the rest with finish `cancel`, frees
-its memory on the cards and answers `ASLEEP` with the time from the command. `WAKE` loads the cards again and answers
-`INFO` and `READY`, as at the start. `QUIT` ends the engine, awake or asleep.
+its memory on the cards and answers `ASLEEP` with the time from the command. With `EXIT` it closes the core after
+the drain, answers `ASLEEP` and exits. Otherwise `WAKE` loads the cards again and answers `INFO` and `READY`, as at
+the start. `QUIT` ends the engine immediately, awake or asleep.
 """
 
 from __future__ import annotations
@@ -236,8 +237,11 @@ class Stats:
 @dataclass(frozen=True, slots=True)
 class Sleep:
     drain_ms: int = 0
+    exit_after: bool = False
 
     def encode(self) -> str:
+        if self.exit_after:
+            return f"SLEEP {self.drain_ms} EXIT"
         return f"SLEEP {self.drain_ms}" if self.drain_ms else "SLEEP"
 
 
@@ -280,6 +284,8 @@ def parse_command(line: str) -> Command:
             return Sleep()
         case ["SLEEP", drain_ms]:
             return Sleep(_int(drain_ms, "drain_ms"))
+        case ["SLEEP", drain_ms, "EXIT"]:
+            return Sleep(_int(drain_ms, "drain_ms"), exit_after=True)
         case ["WAKE"]:
             return Wake()
         case ["QUIT"]:
@@ -372,6 +378,8 @@ class Done:
     accepted: int = 0
     lookup_drafts: int = 0
     lookup_accepted: int = 0
+    pieces: tuple[int, ...] = ()
+    """Prompt piece row counts this request read, in order; empty when the engine did not report them."""
 
     COUNTERS: ClassVar[tuple[str, ...]] = (
         "queue_ms",
@@ -385,6 +393,8 @@ class Done:
 
     def encode(self) -> str:
         pairs = " ".join(f"{k}={_number(round(getattr(self, k), 3))}" for k in self.COUNTERS)
+        if self.pieces:
+            pairs += " pieces=" + ",".join(map(str, self.pieces))
         return (
             f"DONE {self.rid} {self.generated} {self.prompt} {self.prompt_ms:.3f} {self.decode_ms:.3f} "
             f"{self.finish} {self.reused} {pairs}"
@@ -455,6 +465,9 @@ def parse_event(line: str) -> Event:
             except ValueError:
                 raise ProtocolError(f"bad finish: {finish!r}") from None
             reused = _int(rest[0], "reused") if rest and "=" not in rest[0] else 0
+            pairs = rest[1:] if rest and "=" not in rest[0] else rest
+            counters = Done.counters(pairs)
+            pieces = _pieces(pairs)
             return Done(
                 _int(rid, "rid"),
                 _int(generated, "generated"),
@@ -463,12 +476,29 @@ def parse_event(line: str) -> Event:
                 _float(decode_ms, "decode_ms"),
                 why,
                 reused,
-                **Done.counters(rest[1:] if rest and "=" not in rest[0] else rest),  # pyright: ignore[reportArgumentType]
+                **counters,  # pyright: ignore[reportArgumentType]
+                pieces=pieces,
             )
         case ["ERR", rid, *words]:
             return Error(None if rid == "-" else _int(rid, "rid"), " ".join(words))
         case _:
             raise ProtocolError(f"unknown event: {line[:60]!r}")
+
+
+def _pieces(pairs: list[str]) -> tuple[int, ...]:
+    for pair in pairs:
+        key, sep, value = pair.partition("=")
+        if sep and key == "pieces":
+            if not value:
+                return ()
+            out: list[int] = []
+            for part in value.split(","):
+                n = _int(part, "piece rows")
+                if n < 1:
+                    raise ProtocolError(f"invalid prompt piece rows: {part!r}")
+                out.append(n)
+            return tuple(out)
+    return ()
 
 
 def _pairs(pairs: list[str], line: str) -> dict[str, str]:

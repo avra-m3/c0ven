@@ -1,4 +1,4 @@
-// The Level Zero layer: one driver, one context holding every card, memory, modules, kernels, command lists and
+// The Level Zero layer: one driver, one context holding the active cards, memory, modules, kernels, command lists and
 // events. Nothing above this file includes ze_api.h except through it. The features the design considered are
 // mapped in docs/measurements/LEVEL_ZERO.md.
 #pragma once
@@ -8,6 +8,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <stdexcept>
 #include <initializer_list>
 #include <map>
 #include <string>
@@ -70,9 +73,9 @@ class Library;
 
 class Runtime {
  public:
-  // Takes the first driver with GPUs, and every GPU it lists (ZE_AFFINITY_MASK narrows them). Throws when fewer
-  // than min_cards are found.
-  explicit Runtime(uint32_t min_cards = 1);
+  // Takes the first driver with GPUs. Before context creation, select may narrow the visible GPU count to
+  // the first N cards. Throws if N exceeds the visible count or falls below min_cards.
+  explicit Runtime(uint32_t min_cards = 1, std::function<uint32_t(uint32_t)> select = {});
   ~Runtime();
   Runtime(const Runtime &) = delete;
   Runtime &operator=(const Runtime &) = delete;
@@ -96,6 +99,17 @@ class Runtime {
   // first copy into the memory fault again after it, for a reason not known, so touch them after that copy.
   void *alloc_device_mapped(uint32_t card, size_t bytes, uint8_t *&cpu, size_t align = 256);
   void free(void *p);
+  // Destructor path. Check each allocation: freeing one may itself report device loss.
+  void release(void *p, const char *owner) noexcept {
+    if (!p || queue_stuck()) return;
+    try {
+      free(p);
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "engine: %s release: %s\n", owner, e.what());
+    } catch (...) {
+      std::fprintf(stderr, "engine: %s release failed\n", owner);
+    }
+  }
   // Frees every device allocation on the card; host memory stays (a sleep: ADR-0032).
   void free_card(uint32_t card);
   uint64_t device_bytes(uint32_t card) const { return device_bytes_.at(card); }
@@ -129,8 +143,6 @@ class Runtime {
   std::map<void *, size_t> mapped_;  // mapped address, bytes
   std::map<void *, std::pair<void *, size_t>> cpu_maps_;  // allocation: its CPU mapping, bytes
 };
-
-class Kernel;
 
 // A module built ahead of time by ocloc, loaded on one card: its native binary, or with spirv_options its SPIR-V,
 // which the driver compiles with those build options.
@@ -189,6 +201,30 @@ class Queue {
   ze_command_queue_handle_t queue_ = nullptr;
 };
 
+// Across lists on this thread, count synchronize() waits and optionally trace in-order launches.
+// Supply two host USM ticks per launch, alive through execution. Record and execute each list
+// once per trace segment; read the pairs in launch order after synchronization.
+struct ListProfile {
+  ListProfile(uint64_t *ticks, size_t capacity);
+  ~ListProfile();
+  ListProfile(const ListProfile &) = delete;
+  ListProfile &operator=(const ListProfile &) = delete;
+  uint64_t *ticks;
+  size_t capacity, waits = 0, dropped = 0;
+  double wait_ms = 0;
+  double card_wait_ms[2]{};
+  size_t card_waits[2]{};
+  int group = -1;
+  struct Launch {
+    int group;
+    std::string name;
+  };
+  std::vector<Launch> launches;
+
+ private:
+  ListProfile *previous;
+};
+
 // A command list on one card, either immediate (runs as appended) or regular (recorded, then executed as many times
 // as wanted on the card's queue). Each command waits for the ones before it, but in a list made with in_order false
 // the launches recorded between together(true) and together(false) may run at the same time, and the next command
@@ -200,7 +236,7 @@ class List {
  public:
   enum Kind { immediate, regular };
   List(Runtime &rt, uint32_t card, Kind kind, bool copy_engine = false, bool in_order = true);
-  List(Runtime &rt, Queue &queue, bool trace = false);
+  List(Runtime &rt, Queue &queue);
   ~List();
   List(const List &) = delete;
   List &operator=(const List &) = delete;
@@ -216,7 +252,6 @@ class List {
   void fill(void *dst, const void *pattern, size_t pattern_size, size_t bytes);
   void wait(std::initializer_list<ze_event_handle_t> events);
   void signal(ze_event_handle_t e);
-  void reset(ze_event_handle_t e);
   void barrier();
   // Not in order only, and not while tracing: launches from together(true) to together(false) may overlap.
   void together(bool on);
@@ -235,10 +270,8 @@ class List {
   void synchronize();                 // waits for everything submitted so far
   void synchronize_part(uint32_t part);  // waits for one submitted part of a split list
   void reset_list();                  // regular lists: empty it for recording again
-  uint32_t nparts() const { return (uint32_t)parts_.size(); }
 
   uint32_t card() const { return card_; }
-  Kind kind() const { return kind_; }
 
  private:
   friend class Runtime;
@@ -274,6 +307,39 @@ class List {
   std::vector<std::string> trace_names_;
   std::string label_;
 };
+
+// One event per sender in card order. Signal on the producer launch for a direct
+// write or on the copy for a staged write.
+struct Exchange {
+  List &list;
+  const EventPool *events;  // null for a local producer
+  uint32_t base;
+
+  ze_event_handle_t signal() const { return events ? (*events)[base + list.card()] : nullptr; }
+  void send(void *dst, const void *src, size_t bytes) const { list.copy(dst, src, bytes, signal()); }
+  void wait_from(uint32_t peer) const {
+    if (events) list.wait({(*events)[base + peer]});
+  }
+  // Two-card convenience wrapper.
+  void wait_peer() const {
+    if (list.card() >= 2) throw std::invalid_argument("Exchange::wait_peer requires a two-card exchange");
+    wait_from(1 - list.card());
+  }
+};
+
+// The caller supplies lists in submission order. Host work may signal events
+// between submission and the completion waits.
+template <class ListAt>
+void submit_step(const EventPool *events, uint32_t count, ListAt list_at) {
+  if (events)
+    for (uint32_t i = 0; i < events->size(); ++i) ZE_CHECK(zeEventHostReset((*events)[i]));
+  for (uint32_t i = 0; i < count; ++i) list_at(i).execute();
+}
+
+template <class ListAt>
+void wait_step(uint32_t count, ListAt list_at) {
+  for (uint32_t i = 0; i < count; ++i) list_at(i).synchronize();
+}
 
 // Reads a whole file; throws if it cannot.
 std::vector<uint8_t> read_file(const std::string &path);

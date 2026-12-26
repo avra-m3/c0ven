@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 27
+#define ENGINE_API_VERSION 29
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -51,7 +51,11 @@ typedef struct {
   uint32_t checkpoints;        /* slot checkpoints held in host memory, each a slot's fixed state; 0: none */
   const char *routing_profile; /* the profile that chooses the cached experts; null: the engine's own */
   const char *mtp_dir;         /* drafter directory (docs/MODEL_FILES.md); null or empty: no drafting */
-  uint32_t draft_max;          /* drafts per round at most, 1-7; default: 3 for MTP, 7 for DFlash 2 */
+  /* Draft layer's proposal limit per slot per round, 1-7; 0: default (MTP 3, DFlash 2 up to 7). A lone writer's lookup
+     may exceed this limit, up to 7 (ADR-0041). For DFlash 2 a nonzero limit disables early lookup and confidence-based
+     prefix selection for a lone writer. Shared rounds then pool timings across writer counts, price CPU expert misses
+     per row and can skip drafting without two plain-step timings or a predicted 2% speed gain. */
+  uint32_t draft_max;
   float draft_min_p;           /* a draft is the request's sampler's pick from the drafter's candidates; drafting
                                   stops at one whose probability under the sampler is below this; default 0.5 */
   const char *vision_path;     /* the image encoder's file (the mmproj GGUF); null: no images. Needs the prompt path */
@@ -74,8 +78,8 @@ typedef struct {
 #define ENGINE_CONFIG_PROMPT_SET 2u   /* prompt_chunk is meaningful, 0 included */
 #define ENGINE_CONFIG_SWAPS 4u        /* adaptive swaps: the cached experts follow the routing, a round once the CPU's
                                          misses have cost as much time as the last round took, 4 to 16 plans apart (4
-                                         before both are known; 16 while several slots write); changes which
-                                         experts the CPU computes, so their rounding */
+                                         before both are known; 16 while several slots write). Also allows the CPU to
+                                         compute rare experts in short prompt chunks. Both can change rounding. */
 #define ENGINE_CONFIG_SHARE_KV 8u     /* with SWAPS and the experts not set: the KV pages the plans leave free (kv_free)
                                          lend their memory to the expert cache, so it holds more experts while the
                                          pool holds less */
@@ -87,6 +91,7 @@ typedef struct {
 /* Allow Qwen4 builds with staged vision weights up to 1 GiB of spare reserved huge pages.
    When unset or the slab cannot be mapped, the packed weights stay in pinned host memory. */
 #define ENGINE_CONFIG_HUGETLB_VISION 128u
+#define ENGINE_CONFIG_FIXED_WORK 256u  /* single-request checks: fixed window costs and swap intervals, no idle swaps */
 
 /* What open reports. */
 typedef struct {
@@ -127,6 +132,8 @@ typedef struct {
   uint64_t ngram_cache_rows;   /* rows the n-gram table's cache holds */
   uint64_t ngram_huge_bytes;   /* the n-gram table's or its cache's bytes in reserved huge pages */
   uint32_t page_classes;       /* KV page pool classes: logical page i maps to p with p % page_classes == i % page_classes */
+  uint32_t private_prefix_tail; /* 1: the model rewrites the last cell of a reused prefix. Give each slot its own
+                                   copy of the last page even when full. 0: share full pages. */
   uint64_t checkpoint_layout;  /* opaque identifier of the card layout of saved KV pages and checkpoint state */
   uint64_t arena_huge_bytes;        /* reserved huge page bytes mapped for the expert arena */
   uint64_t kv_huge_bytes;           /* payload bytes of streamed target KV backed by reserved huge pages */
@@ -160,27 +167,32 @@ typedef struct {
  * mapped from its logical page 0 up, with no gap; admit unmaps them all. A slot reads and writes only through its
  * mapped pages: reaching a position past them stalls (ENGINE_EVENT_STALLED) until a plan maps more. Drafts stop
  * short of them. A page may be mapped in several slots, for a shared prefix: a slot
- * writes the cells of the positions it computes, so a page is shared only once its 4 cells are computed. */
+ * writes the cells of the positions it computes, so a page is shared only once its 4 cells are computed.
+ * When engine_info.private_prefix_tail is 1, the last cell depends on the next token: copy that page even when full. */
 #define ENGINE_NO_PAGE 0xffffffffu
 typedef struct {
   uint32_t slot;
   uint32_t logical;            /* at most the slot's mapped pages: the next one, or one mapped already */
   uint32_t page;               /* the page it maps to; ENGINE_NO_PAGE: unmap logical and every page after it */
   uint32_t source;             /* with cells: the page to copy from first */
-  uint32_t cells;              /* 0-3: copy the first cells cells of source into page, then map it (the partial last
-                                  page of a shared prefix); source and page alike modulo page_classes */
+  uint32_t cells;              /* 0-3, or 4 if private_prefix_tail is 1: copy the first cells cells of source into page,
+                                  then map it (the last page of a shared prefix); source and page alike modulo
+                                  page_classes */
 } engine_page_change;
 
 /* One plan: page changes, applied in order before anything else; some slots' prompt pieces, each of up to window_rows
  * tokens with no image as decode windows, a longer one through the prompt path; then one decode step for the decode slots,
  * batched (up to ENGINE_MAX_STEP_SLOTS). A slot still reading its prompt may be in decode: it then reads its next
- * prompt token in the step. The scheduler decides the mix and the pieces' sizes (ADR-0017). With drafting, a plan
- * whose decode slots are all writing runs a round: each slot's drafts verified in one window, and up to draft_max + 1
- * tokens out for a lone slot, and for each of several about the same number (some one more where the rows do not
- * share out evenly), as many as give the most tokens a millisecond while no slot writes slower than in a window of 8
- * rows (2 until the core has timed windows). The slots share the window's max_step_rows rows, or 8 where the cards'
- * memory cannot take more at the moment, so each drafts fewer as there are more of them. Several slots run a round
- * only while no slot has prompt left to read, and not for one's second token. */
+ * prompt token in the step. The scheduler decides the mix and the pieces' sizes (ADR-0017). */
+
+/* A draft round verifies each writing slot's drafts in one window. Each slot emits at most one token per accepted
+ * draft plus one more. With draft layer proposals the bound is the layer's effective limit plus one (see draft_max).
+ * A lone writer can instead use lookup drafts and emit up to 8 tokens even with a lower draft_max (ADR-0041). */
+
+/* Several decode slots run a round only when all are writing and none is about to sample its second token. They
+ * share max_step_rows rows (8 if memory is short) as evenly as possible. Starting from 2 drafts per slot, the core
+ * uses window timings to choose the count that gives the most tokens a millisecond without slowing any slot
+ * compared with an 8-row window. */
 #define ENGINE_MAX_STEP_SLOTS 8
 #define ENGINE_MAX_PROMPT_PIECES 4
 typedef struct {
@@ -307,8 +319,9 @@ typedef struct {
                                   held fewer rows than its drafts */
   uint64_t layer_stop_p;       /* those that stopped at a draft below draft_min_p; the rest stopped at the context's
                                   end or the slot's pages */
-  uint64_t layer_stop_choice;  /* those that reached the fewer drafts the core chose for a round of several writing
-                                  slots, below the slot's share of the rows and draft_max */
+  uint64_t layer_stop_choice;  /* the core chose a shorter verification prefix or a draft count below both
+                                  draft_max and the slot's share of the rows */
+  uint64_t plan_hash;          /* FIXED_WORK only: ordered timing records since open, without their times; else 0 */
 } engine_stats;
 
 /* One slot's counters since admit: its own decode, not its prompt. */
@@ -369,8 +382,8 @@ ENGINE_API engine_status engine_checkpoint(engine_ctx *e, uint32_t slot, uint32_
 
 /* Copies checkpoint id into slot, which must be admitted: the slot then holds the checkpoint's positions, and its own
  * prompt continues after them (the checkpoint's tokens must be a prefix of the slot's prompt, and the images whose
- * blocks start inside it the same images, pixel for pixel). The caller maps the checkpoint's pages into the slot, the
- * last one copied when the checkpoint ends inside it, in a plan before the slot's next. */
+ * blocks start inside it the same images, pixel for pixel). Before the slot's next step the caller maps the pages
+ * in a plan, copying the last page if partial or if engine_info.private_prefix_tail is 1 (see engine_page_change). */
 ENGINE_API engine_status engine_restore(engine_ctx *e, uint32_t slot, uint32_t id);
 
 /* Empties checkpoint id. */

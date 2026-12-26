@@ -1,6 +1,6 @@
 // The model as the C ABI's code drives it (api/engine_api.cpp): the values passed both ways, and the calls made. Each
-// architecture's class in models/<arch>/ derives from Model, and open_model picks the class by the file's
-// general.architecture (ADR-0061).
+// architecture's class in models/<arch>/ derives from Model. open_model dispatches by GGUF general.architecture
+// (ADR-0061) or the parameters beside indexed safetensors.
 #pragma once
 
 #include <cstddef>
@@ -168,6 +168,7 @@ struct Image {
 struct StepStats {
   uint32_t misses = 0;          // routed experts the CPU computed
   uint32_t layers_missed = 0;   // layers with at least one miss
+  uint32_t distinct_misses = 0;  // each CPU expert once per layer, even when several rows need it
 };
 
 struct NgramStats {
@@ -269,7 +270,11 @@ class Model {
 
   // The KV cache's pages (include/engine_api.h): the pool holds kv_pages() pages of KV_PAGE_CELLS cells, and a
   // slot's row of the page table has pages_per_slot() entries. set_pages maps n logical pages of a slot from first;
-  // copy_cells copies the first cells cells (fewer than a page) of page from into page to. Between steps.
+  // copy_cells copies the first cells cells of page from into page to. Between steps.
+  // private_prefix_tail: a slot rewrites the last cell of a reused prefix, so it needs its own copy of that page even
+  // when the page is full. unmap_pages tells the model that a slot's logical pages from first on are no longer mapped.
+  virtual bool private_prefix_tail() const { return false; }
+  virtual void unmap_pages(uint32_t, uint32_t) {}
   virtual uint32_t kv_pages() const = 0;
   virtual uint32_t pages_per_slot() const = 0;
   // Stable identifier of the card layout of saved pages and slot state. Zero for a fixed layout.
@@ -312,8 +317,7 @@ class Model {
   virtual NgramStats ngram_stats() const = 0;
 };
 
-// Opens the model file at path (its first shard) as its general.architecture says. Throws for an architecture the
-// engine does not run, naming it.
+// Opens a first GGUF shard or checks a safetensors directory, index or shard. Throws for unsupported execution.
 std::unique_ptr<Model> open_model(const std::string &path, const Options &opt);
 
 }  // namespace engine

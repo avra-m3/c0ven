@@ -234,6 +234,13 @@ int main() {
     L.synchronize();
     std::string what = std::string("moe_down_t ") + ggml_type_label(type) + (file ? " file " : " runs ") + name;
     ck.check(what.c_str(), ref, dOut);
+    if (!file && (type == QT_Q5_K || type == QT_Q6_K)) {
+      std::fill_n(dOut, nasg * E, 0x7e00);
+      L.launch(lib.get(card, mod + "_banded", "moe_down_t"),
+               {dW, slot_bytes, down_off, dTiles, dN, E, bpr, b0, dH, half, dOut, grids}, E / 64, 4, 1, 64);
+      L.synchronize();
+      ck.check((what + " banded").c_str(), ref, dOut);
+    }
     rt.free(dW);
     rt.free(dH);
   };
@@ -258,6 +265,47 @@ int main() {
     std::vector<uint8_t> d(E * F / quant_block_values(type) * block.size());
     for (size_t i = 0; i < d.size(); i += block.size()) std::memcpy(d.data() + i, block.data(), block.size());
     for (bool file : {false, true}) down(type, "scale cancellation", d.data(), F, F / 2, F / 2, file, true);
+  }
+
+  // A band spans two experts. The last tile is partial and the grid extends past the list.
+  for (uint32_t type : {QT_Q5_K, QT_Q6_K}) {
+    constexpr uint32_t rows = 2048, k = 256, n = 4 * MOE_TILE + 11;
+    const uint64_t slot = align256(runs_bytes(type, rows));
+    std::vector<uint8_t> weights(2 * slot + QUANT_FILE_PAD);
+    for (uint32_t e = 0; e < 2; ++e) {
+      auto blocks = test::random_blocks(type, rows, rng);
+      to_runs(type, {{blocks.data(), quant_block_bytes(type), 0, rows, 0, 1}}, weights.data() + e * slot);
+    }
+    std::vector<uint16_t> h(n * k);
+    for (auto &v : h) v = ggml_fp32_to_fp16(normal(rng) * 0.1f);
+    auto *w = rt.alloc_device(card, weights.size());
+    auto *in = rt.alloc_device(card, h.size() * 2);
+    auto *tiles = static_cast<MoeTile *>(rt.alloc_host(5 * sizeof(MoeTile)));
+    for (uint32_t i = 0; i < 5; ++i)
+      tiles[i] = {i / 3, i / 3, i * MOE_TILE, std::min<uint32_t>(MOE_TILE, n - i * MOE_TILE)};
+    *dN = 5;
+    L.copy(w, weights.data(), weights.size());
+    L.copy(in, h.data(), h.size() * 2);
+    auto *out = static_cast<uint16_t *>(rt.alloc_host((n + 1) * rows * 2));
+    const std::string mod = "qgemm_" + lower(ggml_type_label(type));
+    auto product = [&](const std::string &module, uint32_t height) {
+      std::fill_n(out, (n + 1) * rows, 0x7e00);
+      L.launch(lib.get(card, module, "moe_down_t"),
+               {w, slot, uint64_t{0}, tiles, dN, rows, 1u, 0u, in, k, out, grids}, rows / 64, height, 1, 64);
+      L.synchronize();
+    };
+    product(mod, 5);
+    std::vector<uint16_t> expected(out, out + n * rows);
+    for (uint32_t height : {5u, 8u}) {
+      product(mod + "_banded", height);
+      EXPECT(std::equal(expected.begin(), expected.end(), out), "%s: banded down differs", mod.c_str());
+      EXPECT(std::all_of(out + n * rows, out + (n + 1) * rows, [](uint16_t v) { return v == 0x7e00; }),
+             "%s: banded down wrote past the last assignment", mod.c_str());
+    }
+    rt.free(out);
+    rt.free(tiles);
+    rt.free(in);
+    rt.free(w);
   }
 
   std::string path = test::model_path();

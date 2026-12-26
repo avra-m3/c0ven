@@ -153,9 +153,10 @@ def test_asleep_no_request_starts_the_engine_and_a_wake_gives_the_same_tokens():
     asyncio.run(main())
 
 
-def test_a_sleep_lets_a_running_request_finish_within_the_drain():
+@pytest.mark.parametrize("mode", list(SleepMode))
+def test_a_sleep_lets_a_running_request_finish_within_the_drain(mode: SleepMode):
     async def main() -> None:
-        client = EngineClient([*ARGV, "--realtime"])
+        client = EngineClient([*ARGV, "--realtime"], mode=mode)
         await client.start()
         request = asyncio.ensure_future(run(client, (1, 2, 3), 20))
         await asyncio.sleep(0.05)
@@ -194,6 +195,53 @@ def test_mode_exit_quits_the_child_and_a_wake_starts_another():
         assert client.state.starts == 2
         assert tokens(await run(client, (4, 5, 6), 8)) == tokens(before)
         await client.close()
+
+    asyncio.run(main())
+
+
+# Like Nano, this core can close but cannot give back just the cards.
+EXIT_ONLY = """
+import sys
+from engine import process
+from engine.api.mock import MockEngine
+
+class ExitOnly(MockEngine):
+    def sleep(self):
+        raise RuntimeError("native sleep unsupported")
+
+process.make_engine = lambda *args: ExitOnly(realtime=True)
+sys.exit(process.main())
+"""
+
+
+def test_exit_drains_and_cancels_without_native_sleep():
+    async def main() -> None:
+        client = EngineClient([sys.executable, "-c", EXIT_ONLY, *ARGV[3:]], mode=SleepMode.EXIT)
+        await client.start()
+        process = client._process  # pyright: ignore[reportPrivateUsage]
+        assert process is not None
+        events = client.generate((1, 2, 3), 3000, SETTINGS)
+        async for event in events:
+            if isinstance(event, protocol.Tokens):
+                break
+        ms = await client.sleep(50)
+        done = [event async for event in events][-1]
+        assert isinstance(done, protocol.Done)
+        assert done.finish is protocol.Finish.CANCEL
+        assert process.returncode == 0
+        assert ms >= 50
+
+    asyncio.run(main())
+
+
+def test_exit_requires_a_clean_exit_even_after_asleep():
+    async def main() -> None:
+        child = "print('READY 4096 2', flush=True); input(); print('ASLEEP 1'); raise SystemExit(1)"
+        client = EngineClient([sys.executable, "-c", child], mode=SleepMode.EXIT)
+        await client.start()
+        with pytest.raises(EngineUnavailable, match="exited"):
+            await client.sleep(0)
+        assert not client.alive
 
     asyncio.run(main())
 

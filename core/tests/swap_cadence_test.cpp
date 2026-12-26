@@ -31,6 +31,18 @@ uint32_t plans_until_due(SwapCadence &c, uint32_t writers, uint32_t layers_misse
 }  // namespace
 
 int main() {
+  {
+    SwapCadence c;
+    steps(c, 100);
+    for (int i = 0; i < 2; ++i) {
+      c.round(1000);
+      for (int p = 1; p <= 4; ++p) {
+        c.plan();
+        c.step(1, 2, 10);
+        EXPECT(c.due(1, true) == (p == 4) && !c.due(1), "fixed interval, plan %d", p);
+      }
+    }
+  }
   // The line through the samples gives the time a missed layer adds, at the width it was fitted on and, for a width
   // with no line, at the nearest width with one.
   {

@@ -55,8 +55,6 @@ ze_kernel_handle_t Model::kernel(uint32_t card, const std::string &module, const
   return lib_->get(card, module, name);
 }
 
-uint32_t Model::ncards_of(const Card &card) { return card.C; }
-
 uint32_t Model::ev(uint32_t layer, uint32_t which) const { return layer * (2 * page_classes_ + 2) + which; }
 uint32_t Model::ngram_ev() const { return shape_.layers * (2 * page_classes_ + 2); }
 uint32_t Model::idx_ev(uint32_t attn, uint32_t c) const {
@@ -141,7 +139,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     if (bad.size() > 5) why += "; and " + std::to_string(bad.size() - 5) + " more";
     throw std::runtime_error(path + ": this build cannot run a file of this shape: " + why);
   }
-  if (!opt_.routing_profile) opt_.routing_profile = ENGINE_QWEN4EXP_ROUTING_PROFILE;
+  if (!opt_.routing_profile) opt_.routing_profile = ze::build_path(ENGINE_QWEN4EXP_ROUTING_PROFILE);
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
   const bool dflash = !opt_.draft_dir.empty() && is_dflash_dir(opt_.draft_dir);
   if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = read_mtp_shape(opt_.draft_dir, shape_, gguf_);
@@ -323,6 +321,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   else if (mtp_shape_)
     drafter_ = std::make_unique<qwen_family::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots,
                                                         opt_.max_ctx, shape_.vocab);
+  if (drafter_) std::fprintf(stderr, "engine: drafter: %s\n", df_on_ ? "dflash" : "mtp");
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
@@ -1394,8 +1393,8 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
   }
   auto entry = model_ops::mv_entry(m.type, lanes, m.K, m.rows, W);
   auto k = kernel(card.dev, mv_module(m.type, lanes, W), entry.name);
-  if (entry.compact) {
-    list.launch(k, {m.p, m.rows, act, ntok, y}, m.rows / 4, 1, 1, 64, 1, 1, signal);
+  if (entry.token_tiles) {
+    list.launch(k, {m.p, m.rows, act, ntok, y}, m.rows / 4, entry.token_tiles, 1, 64, 1, 1, signal);
     return;
   }
   uint32_t rows_per_wg = 4 * (16 / lanes);
@@ -1562,7 +1561,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
                                 Ly.wm}, card.nch / shape_.gdn_d, 1, 1, shape_.gdn_d);
       L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
                                  card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1,
-               4 * shape_.gdn_d);
+               shape_.gdn_d * GDN_PARTS);
       out_product(Ly.out, p1, l);
     } else {
       L.together(true);
@@ -1742,7 +1741,7 @@ void Model::record_commit(Card &card) {
     L.launch(q4("gdn_conv_commit"), {Ly.wm, Ly.conv_state, Ly.conv_stride, card.nch, cplan_}, (card.nch + 63) / 64, 1, 1,
              64);
     L.launch(q4("gdn_commit"), {Ly.wu, card.nch, Ly.wgb, Ly.S, Ly.S_stride, card.nkh, card.nvh, cplan_}, card.nvh, 1, 1,
-             4 * shape_.gdn_d);
+             shape_.gdn_d * GDN_PARTS);
   }
   if (card.holds(1))
     L.launch(q4("ple_commit"), {card.N, card.ple_hist, card.ple_stride, cplan_}, shape_.hc_dim() / 64, 1, 1, 64);
@@ -1956,7 +1955,8 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
               if (!jobs.empty()) {
                 stats_.misses += (uint32_t)jobs.size();
                 stats_.layers_missed++;
-                cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
+                stats_.distinct_misses +=
+                    cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
                 _mm_sfence();
               }
             },
@@ -2035,7 +2035,8 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
       if (jobs.empty()) continue;
       stats_.misses += (uint32_t)jobs.size();
       stats_.layers_missed++;
-      cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
+      stats_.distinct_misses +=
+          cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
       std::atomic_ref<uint32_t>(ans_seq_[16 * l]).store(step, std::memory_order_release);
     }
     for (auto &card : cards_) card->lists.at(key)->synchronize();

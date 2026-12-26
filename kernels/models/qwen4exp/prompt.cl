@@ -5,8 +5,15 @@
 // that follows a sequence takes one run's plan, its row t being the chunk's row0 + t. The recurrence (prompt_gdn.cl)
 // and attention (prompt_attn.cl) are modules of their own.
 #include "builtins.h"
+#include "attention_cells.h"
 #include "layout.h"
 #include "math.h"
+#define HC_STREAMS Q_HC
+#define HC_MEAN Q_HC_MEAN
+#include "hc.h"
+#define INDEX_HEADS Q_IDX_H
+#define INDEX_DIM Q_IDX_D
+#include "indexer.h"
 #include "moe_prompt.h"
 #include "moe_tile.h"
 #include "plan.h"
@@ -71,7 +78,7 @@ static inline float q8_0_load(__global const uchar *row, uint d) {
 __kernel void p_hc_init(__global const float *e, __global const PromptPlan *pp, __global float *R) {
   uint i = get_global_id(0), t = get_group_id(1);
   ROW_OR_RETURN(t)
-  R[(ulong)t * Q_HC_DIM + i] = e[(ulong)t * Q_EMBD + i % Q_EMBD];
+  R[(ulong)t * Q_HC_DIM + i] = e[hc_source(t, Q_EMBD, i)];
 }
 
 // The four streams' RMS norms of R[t], as bf16 for the bf16 products: outb[t][s] = R[t][s] * rr[t][s] * gamma[s],
@@ -84,8 +91,7 @@ __kernel void p_hc_norm(__global const float *in, __global const float *gamma, _
   ulong base = (ulong)t * Q_HC_DIM + (ulong)s * Q_EMBD;
   float ss = 0.0f;
   for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) ss += in[base + i] * in[base + i];
-  ss = wg_sum(ss, red);
-  float r = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  float r = hc_rms(ss, Q_EMBD, Q_EPS, red);
   if (get_local_id(0) == 0) rr[t * Q_HC + s] = r;
   for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0))
     outb[base + i] = f32_to_bf16(in[base + i] * r * gamma[s * Q_EMBD + i]);
@@ -150,7 +156,7 @@ __kernel void p_hc_combine(__global const half *p0, __global const half *p1, __g
   float y = vload_half(at, p0);
   if (p1) y += vload_half(at, p1);
   for (uint s = 0; s < Q_HC; s++)
-    R[(ulong)t * Q_HC_DIM + s * Q_EMBD + i] += 2.0f * sigmoid(inj[t * Q_HC + s] * Q_HC_MEAN) * y;
+    R[(ulong)t * Q_HC_DIM + s * Q_EMBD + i] += hc_gain(inj[t * Q_HC + s]) * y;
 }
 
 // p_hc_combine, then p_hc_norm of the block that follows (gamma), in one pass over R: one work-group per row and
@@ -161,7 +167,7 @@ __kernel void p_hc_combine_norm(__global const half *p0, __global const half *p1
   __local float red[64];
   uint s = get_group_id(0), t = r0 + get_group_id(1), lid = get_local_id(0);
   OWN_ROW_OR_RETURN(t)
-  const float g = 2.0f * sigmoid(inj[t * Q_HC + s] * Q_HC_MEAN);
+  const float g = hc_gain(inj[t * Q_HC + s]);
   const ulong base = (ulong)t * Q_HC_DIM + (ulong)s * Q_EMBD;
   float v[Q_EMBD / 256];
   float ss = 0.0f;
@@ -170,12 +176,11 @@ __kernel void p_hc_combine_norm(__global const half *p0, __global const half *p1
     ulong at = (ulong)t * Q_EMBD + i;
     float y = vload_half(at, p0);
     if (p1) y += vload_half(at, p1);
-    v[k] = R[base + i] + g * y;
+    v[k] = hc_update(R[base + i], y, g);
     R[base + i] = v[k];
     ss += v[k] * v[k];
   }
-  ss = wg_sum(ss, red);
-  float r = rsqrt(ss / (float)Q_EMBD + Q_EPS);
+  float r = hc_rms(ss, Q_EMBD, Q_EPS, red);
   if (lid == 0) rr[t * Q_HC + s] = r;
   for (uint k = 0; k < Q_EMBD / 256; k++) {
     uint i = lid + 256 * k;
@@ -410,8 +415,6 @@ __kernel void p_idx_pool(__global const uchar *raw, __global const uint *pt, uin
   pooled[(ulong)lpage * Q_IDX_D + d] = rope_at(blk, d, ppos, Q_IDX_BLOCK * get_group_id(0), fs, yl, yh);
 }
 
-static inline uint idx_own(uint nb, uint c, uint C) { return nb > c ? (nb - c + C - 1) / C : 0; }
-
 // The pooled keys of the blocks the runs' rows score, each split in two fp16 terms, x = hi + lo (p_idx_score_xmx):
 // kh, kl at the key's local page, as pooled. Groups (nb_max, 1, runs), Q_IDX_D.
 __kernel void p_idx_ksplit(__global const float *pooled, __global const uint *pt, uint npp, uint nb_max,
@@ -489,8 +492,7 @@ IDX_SG __kernel void p_idx_merge(__global const uint *c0, __global const uint *c
   uint nkv = pp->pos0 + t - pp->row0 + 1;
   __global uint *cells = cells_all + (ulong)t * Q_IDX_CELLS;
   if (nkv <= Q_IDX_CELLS) {
-    for (uint i = lid; i < nkv; i += TOPK_WG) cells[i] = i;
-    if (lid == 0) ncells[t] = nkv;
+    causal_cells(nkv, lid, TOPK_WG, cells, ncells + t);
     return;
   }
   __global const uint *lists[2] = {c0 + (ulong)t * IDX_CAND, c1 ? c1 + (ulong)t * IDX_CAND : 0};

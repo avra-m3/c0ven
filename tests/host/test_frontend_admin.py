@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import sys
 from collections.abc import Awaitable, Callable
 
 import uvicorn
@@ -15,6 +16,7 @@ from tokenizers import Tokenizer
 from frontend import lease
 from frontend.admin import Admin
 from frontend.app import create_app
+from frontend.engine_client import EngineClient, SleepMode
 from frontend.model import Model
 from tests.helpers import FakeEngine
 
@@ -44,6 +46,17 @@ def test_sleep_takes_the_drain_from_the_query_or_the_default(model: Model, token
         assert client.post("/admin/sleep").status_code == 200
         assert client.post("/admin/sleep?drain_ms=soon").status_code == 400
         assert engine.sleeps == [250, 5000]
+
+
+def test_a_failed_sleep_answers_503_without_a_duration(model: Model):
+    child = "print('READY 4096 2', flush=True); input(); print('ERR - close failed'); raise SystemExit(1)"
+    engine = EngineClient([sys.executable, "-c", child], mode=SleepMode.EXIT)
+    with TestClient(create_app(model, engine, Admin())) as client:
+        reply = client.post("/admin/sleep")
+        assert reply.status_code == 503
+        assert "close failed" in reply.json()["error"]
+        assert "ms" not in reply.json()
+        assert not engine.alive
 
 
 def test_a_failed_wake_answers_503_and_stays_asleep(model: Model, tokenizer: Tokenizer):

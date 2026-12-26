@@ -6,7 +6,7 @@ from pathlib import Path
 
 from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import OpenConfig
-from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
+from engine.memory_plan import GIB, MIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.qwen4.tensors import split_of, table_of
 from engine.models.qwen4exp.draft import DFLASH_FILES
 from engine.models.qwen4exp.turns import ChatTokens
@@ -16,13 +16,15 @@ from engine.models.qwen_family import (
     draft_dir,
     model_memory,
     open_from_plan,
+    planning_cards,
     read_draft_shapes,
     vision_file,
 )
 from engine.scheduler import CheckpointRule
 
-__all__ = ["checkpoint_rule", "draft_dir", "open_config", "vision_file"]
+__all__ = ["SUPPORTS_KV_DISK", "checkpoint_rule", "draft_dir", "open_config", "planning_cards", "vision_file"]
 
+SUPPORTS_KV_DISK: bool = True
 
 # Fixed working bytes past the reserve and native weights.
 # See docs/measurements/MEASUREMENTS.md#2026-12-06-qwen-weight-fit.
@@ -72,6 +74,7 @@ def open_config(
             replicate_ple_history=True,
             dflash_value_bytes=2,
             mtp_expert_bytes=mtp_expert_bytes,
+            resident_block_bytes=2 * MIB,  # ADR-0045: estimated device VM granularity.
         ),
         min_context=64,
         context_multiple=4,

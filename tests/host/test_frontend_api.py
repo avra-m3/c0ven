@@ -21,6 +21,7 @@ from engine.api.mock import MockEngine
 from engine.process import SwapWatch, serve
 from engine.scheduler import SchedulerOptions, every_16k
 from frontend import anthropic_api, openai_api, responses_api
+from frontend import generate as generate_module
 from frontend.app import KEEPALIVE, _kept_alive, create_app  # pyright: ignore[reportPrivateUsage]
 from frontend.model import Model
 from frontend.template import ChatTemplate, TextParts
@@ -1049,6 +1050,101 @@ def test_metrics_log_each_request_and_the_counters_until_shutdown(
     events = [e["event"] for e in logged()]
     assert events == ["request", "snapshot", "request", "snapshot"], "shutdown logs the counters a last time"
     assert logged()[-1]["totals"]["requests"] == 2
+
+
+def test_request_emission_times_and_prompt_pieces_are_scoped_to_the_request(
+    model: Model, engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+):
+    async def generate(*_args: object) -> AsyncGenerator[protocol.Event]:
+        yield protocol.Tokens(1, (2,))
+        yield protocol.Tokens(1, (3,))
+        yield protocol.Tokens(1, (4,))
+        yield protocol.Done(1, 3, 1, 1.0, 2.0, protocol.Finish.STOP, 0, pieces=(5, 7))
+
+    monkeypatch.setattr(engine, "generate", generate)
+    monkeypatch.setenv("C0VEN_TOKEN_TIMING", "1")
+    with TestClient(create_app(model, engine)) as c:
+        r = c.post(
+            "/v1/chat/completions",
+            headers={"X-C0ven-Request-Id": "req-1"},
+            json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8},
+        )
+        assert r.status_code == 200, r.text
+        (recent,) = c.get("/metrics").json()["recent"]
+    assert recent["request_id"] == "req-1"
+    assert recent["prompt_pieces"] == [5, 7]
+    gaps = recent["receive_gaps_ns"]
+    assert gaps["count"] == 2
+    assert all(gaps[key] is not None and gaps[key] >= 0 for key in ("p50_ns", "p95_ns", "p99_ns", "max_ns"))
+    assert gaps["p50_ns"] <= gaps["p95_ns"] <= gaps["p99_ns"] <= gaps["max_ns"]
+
+
+def test_receive_gaps_measure_chunks_not_tokens_inside_a_chunk(
+    model: Model, engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+):
+    async def generate(*_args: object) -> AsyncGenerator[protocol.Event]:
+        yield protocol.Tokens(1, (2, 3, 4))
+        yield protocol.Tokens(1, (5,))
+        yield protocol.Done(1, 4, 1, 1.0, 2.0, protocol.Finish.STOP, 0, pieces=(5,))
+
+    monkeypatch.setattr(engine, "generate", generate)
+    monkeypatch.setenv("C0VEN_TOKEN_TIMING", "1")
+    ticks = iter((100, 160))
+    monkeypatch.setattr(generate_module.time, "monotonic_ns", lambda: next(ticks))
+    with TestClient(create_app(model, engine)) as c:
+        r = c.post(
+            "/v1/chat/completions",
+            json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8},
+        )
+        assert r.status_code == 200, r.text
+        (recent,) = c.get("/metrics").json()["recent"]
+    assert recent["receive_gaps_ns"] == {
+        "count": 1,
+        "p50_ns": 60,
+        "p95_ns": 60,
+        "p99_ns": 60,
+        "max_ns": 60,
+    }
+
+
+def test_timing_is_off_by_default_and_request_id_is_bounded(
+    model: Model, engine: FakeEngine, monkeypatch: pytest.MonkeyPatch
+):
+    async def generate(*_args: object) -> AsyncGenerator[protocol.Event]:
+        yield protocol.Tokens(1, (2,))
+        yield protocol.Tokens(1, (3,))
+        yield protocol.Done(1, 2, 1, 1.0, 2.0, protocol.Finish.STOP, 0, pieces=(5,))
+
+    monkeypatch.setattr(engine, "generate", generate)
+    monkeypatch.delenv("C0VEN_TOKEN_TIMING", raising=False)
+    with TestClient(create_app(model, engine)) as c:
+        r = c.post(
+            "/v1/chat/completions",
+            headers={"X-C0ven-Request-Id": "x" * 200},
+            json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8},
+        )
+        assert r.status_code == 200, r.text
+        (recent,) = c.get("/metrics").json()["recent"]
+    assert recent["receive_gaps_ns"] is None
+    assert recent["request_id"] is None
+    assert recent["prompt_pieces"] == [5]
+
+
+def test_request_id_accepts_check_ids_with_spaces(model: Model, engine: FakeEngine, monkeypatch: pytest.MonkeyPatch):
+    async def generate(*_args: object) -> AsyncGenerator[protocol.Event]:
+        yield protocol.Tokens(1, (2,))
+        yield protocol.Done(1, 1, 1, 1.0, 2.0, protocol.Finish.STOP, 0, pieces=(5,))
+
+    monkeypatch.setattr(engine, "generate", generate)
+    with TestClient(create_app(model, engine)) as c:
+        r = c.post(
+            "/v1/chat/completions",
+            headers={"X-C0ven-Request-Id": "1:mixed:gpqa-2:writers then one:3"},
+            json={"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8},
+        )
+        assert r.status_code == 200, r.text
+        (recent,) = c.get("/metrics").json()["recent"]
+    assert recent["request_id"] == "1:mixed:gpqa-2:writers then one:3"
 
 
 def test_no_metrics_are_logged_by_default(client: TestClient, caplog: pytest.LogCaptureFixture):

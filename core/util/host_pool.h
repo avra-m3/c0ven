@@ -26,7 +26,6 @@ class HostSlab {
   size_t mapped_bytes() const { return mapped_bytes_; }
   size_t payload_bytes() const { return payload_bytes_; }
   size_t used_bytes() const { return used_bytes_; }
-  HostPoolTag tag() const { return tag_; }
 
   // Advances used_bytes to an aligned offset and returns a suballocation inside [0, payload_bytes).
   // Throws std::logic_error before mutating state if the slab cannot fit the request.

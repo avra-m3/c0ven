@@ -93,6 +93,8 @@ class SchedulerOptions:
     """Cells assigned at once when a slot's lookahead runs short. Each plan with page changes costs the core a write to
     the cards' page tables (ADR-0033), so they come in batches. Admission reserves lookahead plus batch cells after the
     prompt (ADR-0068)."""
+    fixed_work: bool = False
+    """Use the initial estimates for scheduling and time owed, ignoring observed plan durations."""
 
 
 class Phase(Enum):
@@ -143,6 +145,8 @@ class Request:
     """The admission's serial: the newest slot has the highest."""
     stalled_at: int | None = None
     """The position the slot waits at for a page, from its STALLED event until it has the page."""
+    pieces: list[int] = field(default_factory=lambda: [])
+    """Prompt piece row counts this request read, in order."""
     preempting: bool = False
     """It is stopped to free its pages, and goes back to the queue when it finishes."""
     chain: Chain | None = None
@@ -173,13 +177,19 @@ class Scheduler:
         cost: CostModel | None = None,
         disk: DiskTier | None = None,
     ) -> None:
+        if disk is not None:
+            DiskTier.check_supported(facts)
         self.engine = engine
         self.facts = facts
         self.options = options or SchedulerOptions()
         self.rule = checkpoint_rule
         self.clock = clock
         self.state = SeqState(
-            facts.slots, facts.pages, facts.checkpoints, classes=facts.page_classes or max(1, facts.cards)
+            facts.slots,
+            facts.pages,
+            facts.checkpoints,
+            classes=facts.page_classes or max(1, facts.cards),
+            private_prefix_tail=facts.private_prefix_tail,
         )
         self.disk = disk if facts.checkpoints else None
         if self.disk is not None:
@@ -216,6 +226,8 @@ class Scheduler:
         for KV pages and for the checkpoint pool's room, `cold_admits`, and the KV pool's pages in use, held by an
         admitted slot, and held only by checkpoints."""
         out = {k: str(v) for k, v in dataclasses.asdict(self.engine.stats()).items()}
+        if not self.options.fixed_work:
+            out.pop("plan_hash", None)
         phases = [r.phase for r in self.by_slot.values()]
         out["waiting"] = str(len(self.waiting))
         out["reading"] = str(phases.count(Phase.PREFILL))
@@ -294,7 +306,11 @@ class Scheduler:
         if r.phase is Phase.WAITING:
             self.waiting.remove(r)
             del self.by_rid[rid]
-            return [protocol.Done(rid, len(r.written), r.given, 0.0, 0.0, protocol.Finish.CANCEL, r.reused)]
+            return [
+                protocol.Done(
+                    rid, len(r.written), r.given, 0.0, 0.0, protocol.Finish.CANCEL, r.reused, pieces=tuple(r.pieces)
+                )
+            ]
         r.cancelled = True
         return []
 
@@ -611,6 +627,7 @@ class Scheduler:
             if last:
                 self._grow_ahead(r, len(r.prompt))  # its first tokens decode without waiting for a plan
             plan.prompt.append(PromptSpan(r.slot, r.next_pos, rows, last))
+            r.pieces.append(rows)
             r.next_pos += rows
             budget -= rows
             chosen.add(r.rid)
@@ -626,8 +643,11 @@ class Scheduler:
     def _handle(self, event: Event, out: list[protocol.Event]) -> None:
         match event.kind:
             case EventKind.STEP_DONE:
-                ms = event.t_ns / 1e6
-                self.cost.observe(event.a, event.b, ms, event.c)
+                if self.options.fixed_work:
+                    ms = (self.cost.decode_ms.value if event.a else 0.0) + self.cost.prompt_ms(event.b)
+                else:
+                    ms = event.t_ns / 1e6
+                    self.cost.observe(event.a, event.b, ms, event.c)
                 if event.b:
                     self.prompt_step_open = False
                 writing = any(r.phase is Phase.DECODE for r in self.by_slot.values())
@@ -686,6 +706,7 @@ class Scheduler:
                         st.accepted,
                         st.lookup_drafts,
                         st.lookup_accepted,
+                        tuple(r.pieces),
                     )
                 )
                 self._retire(r)

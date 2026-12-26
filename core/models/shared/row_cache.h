@@ -9,8 +9,6 @@ namespace engine::model_ops {
 
 class RowCache {
  public:
-  static constexpr uint64_t kEmpty = ~0ull;
-
   // The bytes a cache of `slots` rows of `row_bytes` takes, and the slots that `bytes` hold.
   static uint64_t bytes_for(uint64_t slots, uint64_t row_bytes) { return slots * (sizeof(uint64_t) + row_bytes); }
   static uint64_t slots_in(uint64_t bytes, uint64_t row_bytes) { return bytes / (sizeof(uint64_t) + row_bytes); }

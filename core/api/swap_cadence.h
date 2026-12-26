@@ -45,7 +45,7 @@ class SwapCadence {
   // Whether a round is due. With several writers, every kMaxPlans plans
   // (docs/measurements/MEASUREMENTS.md#2026-10-28-swaps-every-4th-plan). With one, every kMinPlans plans while no
   // round has been timed or no cost is fitted.
-  bool due(uint32_t writers) const;
+  bool due(uint32_t writers, bool fixed_work = false) const;
 
  private:
   MissCost cost_;

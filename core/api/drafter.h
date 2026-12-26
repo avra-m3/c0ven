@@ -77,6 +77,8 @@ class Drafter {
   }
   virtual uint32_t default_tokens() const = 0;
   virtual uint32_t max_tokens() const = 0;
+  // A block pass pays for every position requested, even when the sampler stops early.
+  virtual bool adaptive_block_depth() const { return false; }
   virtual double default_min_p() const { return 0.5; }
   void reset(DraftSequence sequence, uint32_t first_valid_position);
   void release(DraftSequence sequence);

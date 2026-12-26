@@ -6,6 +6,9 @@
 // more than 8 rows runs GROUP 8); a work-group takes MOE_WG_ROWS rows of one expert.
 #include "a8.h"
 #include "decode.h"
+#if QTYPE == QT_MXFP4
+#include "activation.h"
+#endif
 #include "moe_tile.h"
 #include "swiglu.h"
 
@@ -309,7 +312,8 @@ REQD_SG __kernel void moe_gate_up_g(__global const uchar *cache, ulong slot_byte
 // Down: short rows (the card's ff values). 4 lanes a row, lane l taking units l, l + 4, ...; a sub-group pass covers
 // 4 rows, and a sub-group makes MOE_DOWN_ROWS / 4 passes, rows base, base + 4, ...
 
-#if QTYPE == QT_IQ4_NL || QTYPE == QT_Q2_0 || QTYPE == QT_Q8_0 || QTYPE == QT_Q2_K || QTYPE == QT_Q5_1
+#if QTYPE == QT_IQ4_NL || QTYPE == QT_Q2_0 || QTYPE == QT_Q8_0 || QTYPE == QT_Q2_K || QTYPE == QT_Q5_1 || \
+    QTYPE == QT_MXFP4
 
 #define DL 4
 
@@ -320,7 +324,11 @@ static inline float lanes4_sum(float x) {
 
 // Unit u of a row whose blocks start at block kr, as 8 signed words and decode_unit's lo, hi, mn and mh.
 static inline float4 down_decode(__global const uchar *W, uint n, uint kr, uint u, uint w[8] GRID_PARAM) {
-#if QTYPE == QT_IQ4_NL
+#if QTYPE == QT_MXFP4
+  float lo, hi, mn, mh;
+  decode_unit(W, n, kr + u, 0, w, &lo, &hi, &mn, &mh GRID_ARG);
+  return (float4)(lo, hi, mn, mh);
+#elif QTYPE == QT_IQ4_NL
   const uint k = kr + u;
   uint4 qv = vload4(0, (__global const uint *)(W + RUN(0) + k * 16));
   uint xw[4] = {qv.s0, qv.s1, qv.s2, qv.s3};
@@ -469,6 +477,142 @@ REQD_SG __kernel void moe_down_g(__global const uchar *cache, ulong slot_bytes, 
     }
   }
 }
+
+#if QTYPE == QT_MXFP4
+// Fused W1 + softcapped_relu2 + A8 quantization for MXFP4 decode.
+// Reads A8 input indexed by asg[t] / per_tok; writes A8 hidden [asg[t], rows + rows/8].
+REQD_SG __kernel void moe_w1_act_a8(__global const uchar *cache, ulong slot_bytes, __global const MoeGroup *groups,
+                                    __global const uint *ngroups, uint rows, uint bpr, ulong w_off,
+                                    __global const uchar *act, uint K, uint act_stride, uint per_tok,
+                                    __global uchar *ha, __global const uchar *grids) {
+  __local float hs[A][MOE_WG_ROWS];
+  if (get_group_id(1) >= *ngroups) return;
+  LOAD_GRID(grids)
+  __global const MoeGroup *gp = groups + get_group_id(1);
+  const uint na = A == 1 ? 1 : gp->n;
+  uint asg[A];
+  for (uint t = 0; t < A; t++) asg[t] = t < na ? gp->asg[t] : gp->asg[0];
+  const uint lane = sg_lane() % DL, units = K / 32;
+  const uint base = (get_group_id(0) * (MOE_WG_ROWS / MOE_DOWN_ROWS(QTYPE, A)) + sg_id()) * MOE_DOWN_ROWS(QTYPE, A) +
+                    sg_lane() / DL;
+  __global const uchar *W = cache + (ulong)gp->slot * slot_bytes + w_off;
+  const uint n = rows * bpr;
+  float acc[P * A];
+  uint kr[P];
+  for (uint i = 0; i < P; i++) {
+    for (uint t = 0; t < A; t++) acc[i * A + t] = 0.0f;
+    kr[i] = min(base + (SG_SIZE / DL) * i, rows - 1) * bpr;
+  }
+#pragma unroll 2
+  for (uint u = lane; u < units; u += DL) {
+#if GROUP == 1
+    uint q[8];
+    int qs0, qs1;
+    float da = act_unit(act + (asg[0] / per_tok) * act_stride, K, u, q);
+    q_sums(q, &qs0, &qs1);
+    for (uint i = 0; i < P; i++) {
+      uint w[8];
+      float4 sc = down_decode(W, n, kr[i], u, w GRID_ARG);
+      acc[i] += da * down_dot(w, q, sc, qs0, qs1);
+    }
+#else
+    if (na == 1) {
+      uint q[8];
+      int qs0, qs1;
+      float da = act_unit(act + (asg[0] / per_tok) * act_stride, K, u, q);
+      q_sums(q, &qs0, &qs1);
+      for (uint i = 0; i < P; i++) {
+        uint w[8];
+        float4 sc = down_decode(W, n, kr[i], u, w GRID_ARG);
+        acc[i * A] += da * down_dot(w, q, sc, qs0, qs1);
+      }
+    } else {
+      for (uint i = 0; i < P; i++) {
+        uint w[8];
+        float4 sc = down_decode(W, n, kr[i], u, w GRID_ARG);
+        for (uint t = 0; t < A; t++) {
+          if (t < na) {
+            uint q[8];
+            int qs0, qs1;
+            float da = act_unit(act + (asg[t] / per_tok) * act_stride, K, u, q);
+            q_sums(q, &qs0, &qs1);
+            acc[i * A + t] += da * down_dot(w, q, sc, qs0, qs1);
+          }
+        }
+      }
+    }
+#endif
+  }
+  for (uint i = 0; i < P; i++) {
+    const uint r = base + (SG_SIZE / DL) * i;
+    for (uint t = 0; t < A; t++) {
+      float v = lanes4_sum(acc[i * A + t]);
+      if (t < na && r < rows && sg_lane() % DL == 0) hs[t][r % MOE_WG_ROWS] = softcapped_relu2(v);
+    }
+  }
+  barrier(CLK_LOCAL_MEM_FENCE);
+  const uint nsg = get_num_sub_groups();
+  for (uint t = sg_id(); t < na; t += nsg)
+    a8_store(vload2(sg_lane(), hs[t]), ha + (ulong)asg[t] * (rows + rows / 8u), rows, get_group_id(0));
+}
+
+#if GROUP == 1
+// Dense MXFP4 x A8 LM-head matvec for draft_pass (rows = 131072, K = 3072, ntok <= 8).
+// Grid: (rows / MOE_WG_ROWS, 1, 1), local: 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, 1).
+REQD_SG __kernel void mv_mxfp4_head(__global const uchar *W, uint rows, uint bpr,
+                                    __global const uchar *act, uint K, uint act_stride,
+                                    uint ntok, __global float *y) {
+  LOAD_GRID(0)
+  const uint lane = sg_lane() % DL, units = K / 32u;
+  const uint base = (get_group_id(0) * (MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, 1)) + sg_id()) *
+                        MOE_DOWN_ROWS(QT_MXFP4, 1) +
+                    sg_lane() / DL;
+  const uint n = rows * bpr;
+  uint kr[P];
+  for (uint i = 0; i < P; i++) kr[i] = min(base + (SG_SIZE / DL) * i, rows - 1u) * bpr;
+  if (ntok == 1u) {
+    float acc[P];
+    for (uint i = 0; i < P; i++) acc[i] = 0.0f;
+#pragma unroll 2
+    for (uint u = lane; u < units; u += DL) {
+      uint q[8];
+      float da = act_unit(act, K, u, q);
+      for (uint i = 0; i < P; i++) {
+        uint w[8];
+        float4 sc = down_decode(W, n, kr[i], u, w GRID_ARG);
+        acc[i] += da * down_dot(w, q, sc, 0, 0);
+      }
+    }
+    for (uint i = 0; i < P; i++) {
+      const uint r = base + (SG_SIZE / DL) * i;
+      float v = lanes4_sum(acc[i]);
+      if (r < rows && sg_lane() % DL == 0u) y[r] = v;
+    }
+    return;
+  }
+  float acc[P * 8];
+  for (uint i = 0; i < P * 8u; i++) acc[i] = 0.0f;
+  for (uint u = lane; u < units; u += DL) {
+    for (uint i = 0; i < P; i++) {
+      uint w[8];
+      float4 sc = down_decode(W, n, kr[i], u, w GRID_ARG);
+      for (uint t = 0; t < ntok; t++) {
+        uint q[8];
+        float da = act_unit(act + (ulong)t * act_stride, K, u, q);
+        acc[i * 8u + t] += da * down_dot(w, q, sc, 0, 0);
+      }
+    }
+  }
+  for (uint i = 0; i < P; i++) {
+    const uint r = base + (SG_SIZE / DL) * i;
+    for (uint t = 0; t < ntok; t++) {
+      float v = lanes4_sum(acc[i * 8u + t]);
+      if (r < rows && sg_lane() % DL == 0u) y[(ulong)t * rows + r] = v;
+    }
+  }
+}
+#endif
+#endif
 
 #undef P
 
