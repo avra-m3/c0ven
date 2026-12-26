@@ -100,27 +100,17 @@ Model::Mat Model::mat(Card &card, const GgufTensor &t, const Ranges &rows, const
   m.rows = (uint32_t)nr;
   m.bpr = (uint32_t)nb;
   m.K = (uint32_t)(nb * qk);
-  std::vector<uint8_t> buf(nr * nb * quant_block_bytes(t.type));
-  if (is_raw(t.type)) {
-    uint8_t *dst = buf.data();
-    uint32_t bb = quant_block_bytes(t.type);
+  m.layout = preferred_weight_layout(lib_->arch(card.c), t.type, WeightRole::dense);
+  std::vector<SliceSpec> specs;
+  if (cols.empty()) {
+    for (auto &rr : rows) specs.push_back({t.data, t.row_bytes(), rr.first, rr.second, 0, bpr_full});
+  } else {
     for (auto &rr : rows)
       for (uint64_t r = rr.first; r < rr.first + rr.second; r++)
-        for (auto &c : bc) {
-          std::memcpy(dst, t.data + r * t.row_bytes() + c.first * bb, c.second * bb);
-          dst += c.second * bb;
-        }
-  } else {
-    std::vector<SliceSpec> specs;
-    if (cols.empty()) {
-      for (auto &rr : rows) specs.push_back({t.data, t.row_bytes(), rr.first, rr.second, 0, bpr_full});
-    } else {
-      for (auto &rr : rows)
-        for (uint64_t r = rr.first; r < rr.first + rr.second; r++)
-          for (auto &c : bc) specs.push_back({t.data, t.row_bytes(), r, 1, c.first, c.second});
-    }
-    to_runs(t.type, specs, buf.data());
+        for (auto &c : bc) specs.push_back({t.data, t.row_bytes(), r, 1, c.first, c.second});
   }
+  std::vector<uint8_t> buf(packed_weight_bytes(m.layout, t.type, nr, m.K));
+  pack_weight(m.layout, t.type, specs, nr, m.K, buf.data());
   m.p = upload<uint8_t>(card, buf.data(), buf.size());
   return m;
 }

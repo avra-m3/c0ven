@@ -65,6 +65,7 @@ bool Runtime::peer_access(uint32_t a, uint32_t b, Library *lib, std::string *why
 }
 Library::Library(Runtime &rt) : rt_(rt) {}
 bool Library::peer_access() { return rt_.ncards() == 2 && expect_peer; }
+bool Library::has_module(uint32_t, const std::string &) const { return true; }
 Module::~Module() = default;
 ze_kernel_handle_t Library::get(uint32_t, const std::string &, const std::string &name) {
   kernel = name;

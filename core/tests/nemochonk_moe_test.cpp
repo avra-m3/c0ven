@@ -299,6 +299,7 @@ bool Library::peer_access() {
   }
   return true;
 }
+bool Library::has_module(uint32_t, const std::string &) const { return true; }
 Module::~Module() = default;
 ze_kernel_handle_t Library::get(uint32_t, const std::string &, const std::string &name) {
   kernel = name;

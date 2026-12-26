@@ -18,6 +18,7 @@ add_library(engine_core STATIC
   load/mxfp8.cpp
   load/runs.cpp
   load/safetensors.cpp
+  load/weight_layout.cpp
   models/open.cpp
   models/shared/dflash_drafter.cpp
   models/shared/dflash_loader.cpp

@@ -21,6 +21,7 @@
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "load/gguf.h"
+#include "load/weight_layout.h"
 #include "models/qwen4/draft_vocab.h"
 #include "models/qwen4/layout.h"
 #include "models/qwen4/mtp_shape.h"
@@ -223,6 +224,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
  private:
   struct Mat {
     uint32_t type = 0, rows = 0, K = 0, bpr = 0;
+    WeightLayout layout = WeightLayout::row_major;
     uint8_t *p = nullptr;
   };
   struct Layer;
