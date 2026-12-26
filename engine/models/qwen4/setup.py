@@ -80,7 +80,8 @@ def open_config(
         draft_kv_host=0,  # MTP and DFlash keep their draft KV on the cards.
     )
     mp = plan(memory, options)
-    config, mp = open_from_plan(
+    spare = mp.hugetlb_left - options.ngram_hugetlb - options.kv_hugetlb - options.checkpoint_hugetlb
+    return open_from_plan(
         table,
         options,
         mp,
@@ -89,6 +90,5 @@ def open_config(
         draft=draft,
         deterministic=deterministic,
         cpu_workers=cpu_workers,
+        hugetlb_vision=spare >= GIB,
     )
-    spare = mp.hugetlb_left - options.ngram_hugetlb - options.kv_hugetlb - options.checkpoint_hugetlb
-    return replace(config, hugetlb_vision=spare >= GIB), mp

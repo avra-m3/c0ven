@@ -26,7 +26,7 @@ from engine.models.qwen4exp.draft import (
 )
 from engine.models.qwen4exp.tensors import Category, FileTensor, LayerKind, TensorTable, from_gguf_cached
 from engine.models.shared.dflash import find_dflash_dir
-from engine.models.shared.setup import build_open_config
+from engine.models.shared.open_config import build_open_config
 
 CPU_WORKERS = 16
 """One per core of the test machine's 7945HX (DESIGN.md, section 9): the count when the host is not read (the mock and
@@ -604,6 +604,7 @@ def open_from_plan(
     draft: Path | None,
     deterministic: bool,
     cpu_workers: int,
+    hugetlb_vision: bool = False,
 ) -> tuple[OpenConfig, MemoryPlan]:
     """Build the ABI config for `mp` and `options`. A served model supplies its tensor offsets and splits;
     the mock has none. `draft` is the optional drafter directory. `ENGINE_CPU_WORKERS` overrides `cpu_workers`."""
@@ -617,18 +618,15 @@ def open_from_plan(
     )
     limit = host_limit(mp.options) if options.hugetlb_pool is not None else None
     config = build_open_config(
+        mp,
         shard_paths=tuple(str(p) for p in table.shard_paths),
         tensors=tensors,
-        options=options,
-        mp=mp,
         eos_ids=table.eos_ids,
         vocab_size=table.vocab,
         deterministic=deterministic,
         cpu_workers=cpu_workers,
-        max_context=mp.options.context,
-        max_cards=mp.cards,
         ordinary_host_limit=limit,
         draft_dir=str(draft) if draft is not None else "",
-        ngram_in_ram=options.ngram_in_ram,
+        hugetlb_vision=hugetlb_vision,
     )
     return config, mp

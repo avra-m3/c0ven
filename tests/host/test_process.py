@@ -670,6 +670,8 @@ def test_the_architecture_is_read_from_the_first_shard(tmp_path: Path):
 def test_an_architecture_without_a_setup_module_is_refused():
     with pytest.raises(SystemExit, match="'testarch' is not supported"):
         model_module("testarch")
+    with pytest.raises(SystemExit, match="'shared' is not supported"):
+        model_module("shared")
 
 
 def test_the_reference_backend_refuses_an_architecture_it_has_no_records_of():

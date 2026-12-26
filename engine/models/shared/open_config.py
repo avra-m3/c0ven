@@ -1,0 +1,75 @@
+"""Shared OpenConfig assembly from a resolved MemoryPlan (ADR-0060, ADR-0107).
+
+Named `open_config.py` (not `setup.py`) so `engine.models.<arch>.setup` discovery never mistakes the shared
+package for a model architecture.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from engine.api.interface import OpenConfig, Tensor
+from engine.models import effective_cpu_workers
+
+if TYPE_CHECKING:
+    from engine.memory_plan import MemoryPlan
+
+
+def build_open_config(
+    mp: MemoryPlan,
+    *,
+    shard_paths: tuple[str, ...],
+    tensors: tuple[Tensor, ...],
+    eos_ids: tuple[int, ...],
+    vocab_size: int,
+    deterministic: bool,
+    cpu_workers: int,
+    ordinary_host_limit: int | None = None,
+    draft_dir: str = "",
+    fixed_placement: bool = False,
+    prompt_chunk: int = 0,
+    private_prefix_tail: bool = False,
+    routing_profile: bytes = b"",
+    hugetlb_vision: bool = False,
+) -> OpenConfig:
+    """Assemble OpenConfig directly from `mp` (`mp.options` and `mp.cards`) and model-specific overrides.
+
+    Planned fields (slots, context, pages, checkpoints, KV residency, cached experts, card count and huge-page
+    budgets) come exclusively from `mp` so the config cannot disagree with the plan. `ngram_in_ram` and
+    `ngram_hugetlb` are forwarded only when `mp.ngram_bytes > 0`.
+
+    `ordinary_host_limit`: total ordinary host bytes allowed when `hugetlb_pool` is set, or None for no fallback
+    limit. `prompt_chunk`: 0 selects the core's default chunk size; positive values override it in tokens.
+    `ENGINE_CPU_WORKERS` overrides `cpu_workers` (0 selects the core's default). Raises PlanError if the
+    effective worker count is invalid.
+    """
+    opts = mp.options
+    has_ngram = mp.ngram_bytes > 0
+    huge_fallback = None if ordinary_host_limit is None else ordinary_host_limit - mp.host_bytes
+    return OpenConfig(
+        shard_paths=shard_paths,
+        tensors=tensors,
+        slots=opts.slots,
+        max_context=opts.context,
+        pages=mp.pages,
+        checkpoints=opts.checkpoints,
+        kv_resident_cells=mp.kv_resident_cells,
+        experts_cached=mp.experts_cached,
+        cpu_workers=effective_cpu_workers(cpu_workers),
+        eos_ids=eos_ids,
+        vocab_size=vocab_size,
+        deterministic=deterministic,
+        draft_dir=draft_dir,
+        ngram_in_ram=opts.ngram_in_ram if has_ngram else False,
+        hugetlb_arena=opts.hugetlb_pool is not None,
+        hugetlb_vision=hugetlb_vision,
+        huge_fallback_bytes=huge_fallback,
+        ngram_hugetlb=opts.ngram_hugetlb if has_ngram else 0,
+        kv_hugetlb=opts.kv_hugetlb,
+        checkpoint_hugetlb=opts.checkpoint_hugetlb,
+        max_cards=mp.cards,
+        fixed_placement=fixed_placement,
+        prompt_chunk=prompt_chunk,
+        private_prefix_tail=private_prefix_tail,
+        routing_profile=routing_profile,
+    )
