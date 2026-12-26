@@ -3,6 +3,7 @@
 
 #include <array>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <span>
 
@@ -79,8 +80,24 @@ class Residency {
   cpu::Arena &arena() { return arena_; }
   HostPool &host_pool() { return pool_; }
   void report_huge_pages(LoadInfo &info) const;
+  // Release GPU allocations while keeping host experts, arena, reader and disk backing alive.
+  void release_device(ze::Runtime &rt);
+  // Reload GPU trunk and GPU-tier experts into their saved cache slots. Keeps asleep on failure.
+  void reload_device(ze::Runtime &rt);
+  bool asleep() const { return asleep_; }
 
  private:
+  struct TrunkLayout {
+    uint64_t bytes = 0, stride = 0;
+  };
+  void load_device(ze::Runtime &rt, bool first);
+  bool asleep_ = false;
+  uint32_t cards_ = 1;
+  uint64_t trunk_allocated_ = 0, gpu_bytes_ = 0, payload_bytes_ = 0;
+  std::unordered_map<std::string, Weight> weight_tensors_;
+  std::map<std::string, TrunkLayout> trunk_parts_;
+  std::array<uint64_t, 4> expert_strides_{};
+  std::vector<LayerPlan> layer_plans_;
   struct Free {
     ze::Runtime &rt;
     void operator()(uint8_t *p) const noexcept;
