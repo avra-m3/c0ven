@@ -2,6 +2,7 @@
 #pragma once
 
 #include <array>
+#include <ze_api.h>
 #include <map>
 #include <unordered_map>
 #include <memory>
@@ -11,6 +12,7 @@
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "models/nemochonk/weights.h"
+#include "models/shared/kv_vm.h"
 #include "util/host_pool.h"
 
 namespace engine {
@@ -68,7 +70,7 @@ class Residency {
   // supply one slice per loaded file tensor, including expert scales but excluding qscale.
   // hugetlb_arena permits reserved pages up to the plan's whole arena pieces.
   Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
-            std::span<const SplitTensor> split = {}, bool hugetlb_arena = false);
+            std::span<const SplitTensor> split = {}, bool hugetlb_arena = false, bool share_kv = false);
 
   std::vector<ResidentExpert> experts;  // [plan row][expert ID], independent of cache slot
   std::vector<ResidentExpert> draft_experts;  // optional, GPU slot == expert ID at every depth
@@ -85,6 +87,10 @@ class Residency {
   // Reload GPU trunk and GPU-tier experts into their saved cache slots. Keeps asleep on failure.
   void reload_device(ze::Runtime &rt);
   bool asleep() const { return asleep_; }
+  bool vm_backed() const { return share_kv_; }
+  uint64_t vm_block() const { return vm_blk_; }
+  // Initial floor-only VmRegions (one per MoE layer) when share_kv is enabled.
+  std::vector<shared::VmRegion<ze_physical_mem_handle_t>> vm_cache_regions(uint32_t card) const;
 
  private:
   struct TrunkLayout {
@@ -92,6 +98,9 @@ class Residency {
   };
   void load_device(ze::Runtime &rt, bool first);
   bool asleep_ = false;
+  bool share_kv_ = false;
+  uint64_t vm_blk_ = 0;
+  std::array<std::vector<shared::VmRegion<ze_physical_mem_handle_t>>, 2> vm_cache_floor_;
   uint32_t cards_ = 1;
   uint64_t trunk_allocated_ = 0, gpu_bytes_ = 0, payload_bytes_ = 0;
   std::unordered_map<std::string, Weight> weight_tensors_;

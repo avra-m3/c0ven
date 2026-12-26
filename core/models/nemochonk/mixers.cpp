@@ -121,13 +121,15 @@ struct Card {
     return std::max(sizeof(GdpTile<cards>), sizeof(MqaTile<cards>) + sizeof(float) * tile * context);
   }
 
+  std::vector<shared::VmRegion<ze_physical_mem_handle_t>> kv_regions;
   Card(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t id, uint32_t context,
-       uint32_t slots, uint32_t npp, uint32_t pool, size_t layer_words, bool p2p)
+       uint32_t slots, uint32_t npp, uint32_t pool, size_t layer_words, bool p2p, bool share_kv,
+       uint32_t physical, uint32_t min_pages, std::vector<shared::KvRegionSpec> *out_specs)
       : gdp{lib, weights, id},
         mqa{lib, weights, id},
         recurrent{rt, rt.alloc_device(id, slots * (checkpoint / rt.ncards()))},
         snapshots{rt, weights.draft_experts.empty() ? nullptr : rt.alloc_device(id, kRows * (checkpoint / 2))},
-        attention{rt, rt.alloc_device(id, (mqa_layers + !weights.draft_experts.empty()) * layer_words * sizeof(uint16_t))},
+        attention{rt, share_kv ? nullptr : rt.alloc_device(id, (mqa_layers + !weights.draft_experts.empty()) * layer_words * sizeof(uint16_t))},
         workspace{rt, rt.alloc_device(id, rt.ncards() == 2 ? scratch_bytes<2>(context) : scratch_bytes<1>(context))},
         table{rt, rt.alloc_device(id, sizeof(uint32_t) * npp * slots)},
         local{rt, rt.ncards() == 2 ? rt.alloc_device(id, ExchangeTile::words * sizeof(float)) : nullptr},
@@ -145,10 +147,33 @@ struct Card {
       } else if (weights.trunk.contains(prefix + "indexer.wk.weight")) {
         if ((i == draft_layer) != (na == mqa_layers) || (i == draft_layer && weights.draft_experts.empty()))
           throw std::invalid_argument("invalid Nano MQA schedule");
-        auto *key = static_cast<uint16_t *>(attention.ptr) + na++ * layer_words;
-        auto *value = key + size_t(pool) * MQA::D;
+        uint16_t *key = nullptr, *value = nullptr, *idx = nullptr;
+        if (share_kv) {
+          const uint64_t blk = rt.vm_block(id);
+          const uint64_t kv_unit = uint64_t(KV_PAGE_CELLS) * MQA::D * sizeof(uint16_t);
+          const uint64_t idx_unit = uint64_t(KV_PAGE_CELLS) * index_dim * sizeof(uint16_t);
+          const uint32_t ncards = rt.ncards();
+          const bool use_idx = ncards == 2 || context > MQA::budget;
+          auto make_region = [&](uint64_t unit, uint32_t div) -> uint16_t * {
+            const uint64_t whole = shared::vm_cdiv(shared::vm_cdiv(physical, div) * unit, blk) * blk;
+            const uint64_t fixed = std::min(whole, shared::vm_cdiv(shared::vm_cdiv(min_pages, div) * unit, blk) * blk);
+            auto *va = static_cast<uint8_t *>(rt.vm_reserve(id, whole));
+            if (fixed) rt.vm_map(va, fixed, rt.vm_create(id, fixed));
+            kv_regions.push_back({va, fixed, {}});
+            if (out_specs) out_specs->push_back({unit, div, physical});
+            return reinterpret_cast<uint16_t *>(va);
+          };
+          key = make_region(kv_unit, 1);
+          value = make_region(kv_unit, 1);
+          if (use_idx) idx = make_region(idx_unit, ncards);
+          ++na;
+        } else {
+          key = static_cast<uint16_t *>(attention.ptr) + na++ * layer_words;
+          value = key + size_t(pool) * MQA::D;
+          idx = value + size_t(pool) * MQA::D;
+        }
         layers[i].kv = {key, value, pages, npp, pool};
-        layers[i].index = value + size_t(pool) * MQA::D;
+        layers[i].index = idx;
       }
     }
     if (ng != gdp_layers || na != mqa_layers + !weights.draft_experts.empty())
@@ -164,6 +189,7 @@ struct Card {
 struct Mixers::Impl {
   uint32_t context, max_rows, npp, pool;
   const bool p2p;
+  std::vector<shared::KvRegionSpec> kv_specs;
   std::vector<uint32_t> mapped;
   std::vector<std::unique_ptr<Card>> cards;
   Allocation plans, step;
@@ -173,7 +199,7 @@ struct Mixers::Impl {
   float *scores = nullptr;
 
   Impl(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t capacity, uint32_t rows,
-       uint32_t slots, uint32_t pages_per_slot, uint32_t physical)
+       uint32_t slots, uint32_t pages_per_slot, uint32_t physical, bool share_kv)
       : context(capacity),
         max_rows(rows),
         npp(pages_per_slot),
@@ -185,7 +211,9 @@ struct Mixers::Impl {
     for (uint32_t c = 0; c < rt.ncards(); ++c) {
       const size_t owned = (physical + rt.ncards() - 1 - c) / rt.ncards();
       const size_t words = size_t(pool) * 2 * MQA::D + owned * KV_PAGE_CELLS * index_dim;
-      cards.push_back(std::make_unique<Card>(rt, lib, weights, c, context, slots, npp, pool, words, p2p));
+      const uint32_t min_pages = std::min(physical, std::max<uint32_t>(4u, (max_rows + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS + 1));
+      cards.push_back(std::make_unique<Card>(rt, lib, weights, c, context, slots, npp, pool, words, p2p, share_kv,
+                                             physical, min_pages, c == 0 ? &kv_specs : nullptr));
     }
     if (rt.ncards() == 2) pair = std::make_unique<Pair>(rt, lib, 2 * ((rows - 1) / tile + 1));
   }
@@ -213,13 +241,13 @@ struct Mixers::Impl {
 };
 
 Mixers::Mixers(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t context, uint32_t max_rows,
-               uint32_t slots, uint32_t pages) {
+               uint32_t slots, uint32_t pages, bool share_kv) {
   const uint64_t needed = (uint64_t(context) + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
   const uint64_t npp = needed + (rt.ncards() == 2 && needed % 2);
   const uint64_t physical = pages ? pages : npp * slots;
   if (!context || !max_rows || !slots || physical < npp || physical > UINT32_MAX / KV_PAGE_CELLS)
     throw std::invalid_argument("invalid Nano mixer capacity");
-  impl_ = std::make_unique<Impl>(rt, lib, weights, context, max_rows, slots, uint32_t(npp), uint32_t(physical));
+  impl_ = std::make_unique<Impl>(rt, lib, weights, context, max_rows, slots, uint32_t(npp), uint32_t(physical), share_kv);
   // Standalone slots start on class zero. Smaller pools require explicit scheduler mappings.
   if (physical >= npp * slots) {
     std::vector<uint32_t> ids(npp);
@@ -576,6 +604,11 @@ void Mixers::prepare_decode(uint32_t rows, const StepPlan &batch) {
   *decode = batch;
   auto *plan = static_cast<Plans *>(m.plans.ptr);
   plan->counts[0] = rows;
+}
+
+const std::vector<shared::KvRegionSpec> &Mixers::vm_kv_specs() const { return impl_->kv_specs; }
+const std::vector<shared::VmRegion<ze_physical_mem_handle_t>> &Mixers::vm_kv_regions(uint32_t card) const {
+  return impl_->cards.at(card)->kv_regions;
 }
 
 template <unsigned count>
