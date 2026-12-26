@@ -18,9 +18,10 @@ using namespace engine::nemochonk;
 std::map<uintptr_t, size_t> regions;
 std::string kernel;
 unsigned groups;
+const uint8_t *decode_cache[2]{};
 bool stuck, probe_timeout, fail_free, lose_stage;
 void *stage;
-bool reject_recording;
+bool reject_recording, fail_upload;
 unsigned gates;
 std::map<const ze::List *, std::vector<uint32_t *>> requests;
 unsigned poll_mask = 3, joins, signals;
@@ -39,7 +40,7 @@ void invalid(F f, const char *what) {
 }
 
 // Alias all expert planes in a sparse shard. Only the trunk is loaded at open.
-Residency weights(ze::Runtime &rt) {
+Residency weights(ze::Runtime &rt, bool share = false) {
   char path[] = "moe-test.XXXXXX";
   const int fd = mkstemp(path);
   EXPECT(fd >= 0 && !ftruncate(fd, Experts::slot_bytes), "create shard");
@@ -67,7 +68,7 @@ Residency weights(ze::Runtime &rt) {
       split.push_back({b + "_scale", 768, 64, 128});
     }
   }
-  return Residency(rt, w, plan, split);
+  return Residency(rt, w, plan, split, false, share);
 }
 
 void capacity(ze::Runtime &rt, Router router, Residency &w) {
@@ -77,6 +78,9 @@ void capacity(ze::Runtime &rt, Router router, Residency &w) {
   pair.begin();
   moe.record(pair, 0, 0, 0, {}, {}, nullptr, false, 8);
   EXPECT(groups == 2, "missing decode on one or both cards");
+  if (w.vm_backed())
+    for (unsigned c : {0, 1})
+      EXPECT(decode_cache[c] == w.vm_cache_regions(c)[0].va, "missing cache for a later refill on card %u", c);
   pair.close();
   moe.prepare_decode(1, false);
   invalid([&] { pair.replay_submit(); }, "replay with another list's row count");
@@ -154,6 +158,8 @@ void prefetch_cards(ze::Runtime &rt, Router router, Residency &w) {
   }
   Moe moe(rt, router, w, 1, 1);
   EXPECT(moe.can_prefetch(), "expected whole-layer prefetch");
+  std::vector<float> counts(Moe::layers * Router::experts);
+  moe.enable_routing(nullptr, &counts);
   Pair pair(rt, router.hc.lib, 1);
   pair.begin();
   for (unsigned c : {0, 1}) moe.prefetch_gate(pair.list(c), c, 0, 1, nullptr);
@@ -165,6 +171,8 @@ void prefetch_cards(ze::Runtime &rt, Router router, Residency &w) {
   reject_recording = false;
   moe.run_pair(0, 1, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, true);
   EXPECT(gates == recorded, "invalid call consumed the prefetched gate");
+  // The recording driver leaves the router output at zero.
+  EXPECT(counts[0] == Router::used, "prefetched prompt did not count each route once");
   for (auto &e : w.experts) {
     e.tier = Tier::disk;
     e.slot = UINT32_MAX;
@@ -272,7 +280,8 @@ void *Runtime::alloc_host(size_t bytes, size_t) {
   return p;
 }
 uint64_t Runtime::vm_block(uint32_t) { return 2ull << 20; }
-void *Runtime::vm_reserve(uint32_t c, size_t bytes) { return alloc_device(c, bytes); }
+// A reservation has no physical backing. This test only records its address.
+void *Runtime::vm_reserve(uint32_t, size_t) { return alloc_host(4096); }
 ze_physical_mem_handle_t Runtime::vm_create(uint32_t, size_t) { return reinterpret_cast<ze_physical_mem_handle_t>(1); }
 void Runtime::vm_map(void *, size_t, ze_physical_mem_handle_t) {}
 void Runtime::vm_unmap(void *, size_t) {}
@@ -356,6 +365,10 @@ void List::copy_rows(void *, size_t, const void *, size_t, size_t, size_t) {
   EXPECT(false, "unexpected pitched copy");
 }
 void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t, std::initializer_list<ze_event_handle_t>) {
+  if (fail_upload) {
+    fail_upload = false;
+    throw std::runtime_error("injected trunk copy failure");
+  }
   std::memcpy(dst, src, bytes);
 }
 void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t, uint32_t, uint32_t,
@@ -365,6 +378,7 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
   if (kernel == "mv_xmx_bf16_ks" || kernel == "mv_xmx_bf16")
     projection_inputs[card_].push_back(*static_cast<const uint16_t *const *>(args.begin()[4].value));
   if (kernel == "route_sigmoid") ++gates;
+  if (kernel == "moe_w1_act_a8") decode_cache[card_] = *static_cast<const uint8_t *const *>(args.begin()[0].value);
   if (kernel == "moe_decode_join") ++joins;
   if (kernel != "moe_decode_groups") return;
   ++groups;
@@ -381,7 +395,7 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
 void exercise() {
   ze::Runtime rt(2);
   ze::Library lib(rt);
-  auto w = weights(rt);
+  auto w = weights(rt, poll_mask == 3);
   for (unsigned l = 0; l < Moe::layers; ++l)
     for (auto suffix : {"shortcut_moe_reader.read_logit", "shortcut_moe_pre_norm.weight", "gate.weight",
                         "router_biases", "routed_expert_down_proj.weight", "routed_expert_up_proj.weight",
@@ -398,6 +412,9 @@ void exercise() {
     prefetch_cards(rt, router, w);
   }
   chain_service(rt, router, w);
+  if (w.vm_backed())
+    for (unsigned c : {0, 1})
+      for (const auto &region : w.vm_cache_regions(c)) rt.free(region.va);
   if (poll_mask) return;
   const auto live = regions.size();
   fail_free = true;
@@ -420,6 +437,23 @@ int main() {
     }
   }
   stuck = false;
+  {
+    ze::Runtime rt(2);
+    auto w = weights(rt);
+    w.release_device(rt);
+    const auto live = regions.size();
+    fail_upload = true;
+    try {
+      w.reload_device(rt);
+      EXPECT(false, "missed a failed wake");
+    } catch (const std::runtime_error &e) {
+      EXPECT(std::string(e.what()) == "injected trunk copy failure", "%s", e.what());
+    }
+    EXPECT(w.asleep() && w.trunk.empty() && w.trunk1.empty() && regions.size() == live,
+           "failed wake retained partial device state");
+    w.reload_device(rt);
+    EXPECT(!w.asleep() && w.trunk.contains("norm") && w.trunk1.contains("norm"), "wake retry lost trunk");
+  }
   for (unsigned mask : {3, 1, 2, 0}) {
     poll_mask = mask;
     exercise();

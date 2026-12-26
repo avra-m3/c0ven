@@ -443,8 +443,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         moe_ms = total.wall_ms;
         std::fprintf(stderr, "NANO_CHAIN pos=%u slot=%u record_ms=%.6f submit_ms=%.6f service_ms=%.6f "
                              "await_ms=%.6f requests=%u rounds=%u rows=%u window=%u\n",
-                     pos, slot, timing.record, timing.submit, timing.service, timing.await, Moe::layers, 73u, n,
-                     batch->window);
+                     pos, slot, timing.record, timing.submit, timing.service, timing.await, Moe::layers,
+                     is_sparse ? Moe::rounds : 73u, n, batch->window);
         std::fprintf(stderr,
                      "NANO_BENCH pos=%u slot=%u rows=%u prompt=0 wall_ms=%.6f non_moe_ms=%.6f (gdp=0.0 mqa=0.0 dense=0.0) moe_ms=%.6f "
                      "host_wait_ms=%.6f moe_host_wait_ms=0.000000 waits=%zu traced=0 launches=0 dropped=0 "
@@ -1171,14 +1171,13 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     load.arena_anon = true;
     weights.report_huge_pages(load);
     // The draft bank is fixed. Only target experts can move to the host or disk.
-    uint64_t cached = 0;
     for (const auto &p : plan) {
       load.experts_per_layer += p.gpu;
       load.arena_bytes += p.host * Experts::slot_bytes;
-      cached += p.gpu * Experts::slot_bytes / load.cards;
+      floor_bytes_ += p.gpu * Experts::slot_bytes / load.cards;
     }
     for (uint32_t c = 0; c < load.cards; ++c)
-      load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], cached, o.reserve_bytes);
+      load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], floor_bytes_, o.reserve_bytes);
     load.experts_per_layer /= plan.size();
     if (const auto *flag = std::getenv("NANO_AUDIT_STATE"); flag && std::strcmp(flag, "1") == 0)
       audit_before.resize(o.slots);
@@ -1218,7 +1217,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     });
   }
   uint32_t refill_from_spare(uint32_t max_refills, bool seed_cold = false) {
-    if (!vm_share_ || !vm_share_->spare_blocks() || !max_refills) return 0;
+    if (!vm_share_ || !max_refills) return 0;
     const auto tables = shared::build_swap_tables(Moe::layers, Router::experts, [&](uint32_t i, uint32_t e) {
       const auto &re = weights.experts[size_t(i) * Router::experts + e];
       const auto tier = re.tier == Tier::gpu ? shared::ExpertTier::gpu
@@ -1313,7 +1312,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         for (size_t i = 0; i < spare_n; ++i) vm.cards[c].spare.push_back(rt.vm_create(c, vm.blk));
       }
       vm.remapper.set_mapped(vm.own_pages(), 0);
-      kv_want_ = vm_share_->own_pages();
+      kv_want_ = 0;
       kv_margin_ = std::max<uint32_t>(4u, std::min<uint32_t>(64u, total_kv / 8u));
       // Immediately lend unused KV blocks to cache additional host-tier experts.
       refill_from_spare(Moe::layers * Router::experts, true);
@@ -1386,7 +1385,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (!ze::queue_stuck() && !asleep_) release_device();
   }
   uint32_t opt_kv_pages_ = 0, kv_pages_cached_ = 0, pages_per_slot_cached_ = 0;
-  uint64_t reserve_bytes_ = 0;
+  uint64_t reserve_bytes_ = 0, floor_bytes_ = 0;
   void elapsed(double seconds) { load.seconds = seconds; }
   DecodeReadback decode_readback() {
     if (!decode_rows) throw std::logic_error("missing Nano decode");
@@ -1594,7 +1593,12 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     require_awake();
     if (used > kv_pages()) unsupported();
     if (!share_ || !vm_share_) return;
-    kv_want_ = std::max(kv_want_, used);
+    kv_want_ = used;
+    ensure_kv(used);
+  }
+  // The caller holds the audit lock. Backing a margin or draining the cache for sleep
+  // must not change the number of pages the engine still needs.
+  void ensure_kv(uint32_t used) {
     if (vm_share_->own_pages() >= used) return;
     if (vm_share_->blocks_needed_for_kv(used) > vm_share_->spare_blocks()) {
       const auto tables = shared::build_swap_tables(Moe::layers, Router::experts, [&](uint32_t i, uint32_t e) {
@@ -1666,7 +1670,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       const uint32_t own = vm_share_->own_pages();
       const uint32_t m = kv_margin_;
       if (own < std::min(kv_pages(), kv_want_ + m)) {
-        kv_need(std::min(kv_pages(), kv_want_ + 2 * m), UINT32_MAX);
+        ensure_kv(std::min(kv_pages(), kv_want_ + 2 * m));
         return 0;
       }
       if (own > kv_want_ + 4 * m) {
@@ -1811,23 +1815,24 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (verifying) throw std::invalid_argument("uncommitted Nano window");
     for (const auto &s : slots)
       if (s.pending) throw std::invalid_argument("uncommitted Nano window");
-    if (share_ && vm_share_) kv_need(kv_pages(), UINT32_MAX);
+    if (vm_share_) ensure_kv(kv_pages());
     release_device();
   }
   void wake() override {
     auto lock = audit_lock();
     if (!asleep_) return;
+    // Refills borrow host slots. A failed wake must retry from the floor placement.
+    std::vector<ResidentExpert> saved;
+    if (share_) saved = weights.experts;
     try {
       weights.reload_device(rt);
       allocate_device(false);
-      uint64_t cached = 0;
-      for (const auto &e : weights.experts)
-        if (e.tier == Tier::gpu) cached += Experts::slot_bytes / load.cards;
       for (uint32_t c = 0; c < load.cards; ++c)
-        load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], cached, reserve_bytes_);
+        load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], floor_bytes_, reserve_bytes_);
       asleep_ = false;
     } catch (...) {
       release_device();
+      if (share_) weights.experts.swap(saved);
       throw;
     }
   }
