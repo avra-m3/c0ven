@@ -227,7 +227,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   const uint32_t lg = ngroups() - 1, C = last_width();
   const auto span = std::span(blocks, nblocks);
   const GgufTensor &te = token_embedding_;
-  const auto *to_float = nblocks ? ggml_get_type_traits((ggml_type)te.type)->to_float : nullptr;
+  const auto to_float = nblocks ? ggml_get_type_traits((ggml_type)te.type)->to_float : nullptr;
   const shared::DflashPassConfig cfg{C, opt_.slots, DF_WINDOW, dfc_.mask_token, false, dffirst_};
   const shared::DflashCandidateView cand{C, opt_.candidates, dtop_idx_, dtop_val_, dtop_n_};
   if (nblocks) {
