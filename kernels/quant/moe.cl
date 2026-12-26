@@ -557,7 +557,7 @@ REQD_SG __kernel void moe_w1_act_a8(__global const uchar *cache, ulong slot_byte
 }
 
 #if GROUP == 1
-// Dense MXFP4 x A8 LM-head matvec for draft_pass (rows = 131072, K = 3072, ntok <= 8).
+// Dense MXFP4 x A8 draft head for up to MXFP4_HEAD_TOKENS tokens.
 // Grid: (rows / MOE_WG_ROWS, 1, 1), local: 16 * MOE_WG_ROWS / MOE_DOWN_ROWS(QT_MXFP4, 1).
 REQD_SG __kernel void mv_mxfp4_head(__global const uchar *W, uint rows, uint bpr,
                                     __global const uchar *act, uint K, uint act_stride,
@@ -590,8 +590,8 @@ REQD_SG __kernel void mv_mxfp4_head(__global const uchar *W, uint rows, uint bpr
     }
     return;
   }
-  float acc[P * 8];
-  for (uint i = 0; i < P * 8u; i++) acc[i] = 0.0f;
+  float acc[P * MXFP4_HEAD_TOKENS];
+  for (uint i = 0; i < P * MXFP4_HEAD_TOKENS; i++) acc[i] = 0.0f;
   for (uint u = lane; u < units; u += DL) {
     for (uint i = 0; i < P; i++) {
       uint w[8];
@@ -599,14 +599,14 @@ REQD_SG __kernel void mv_mxfp4_head(__global const uchar *W, uint rows, uint bpr
       for (uint t = 0; t < ntok; t++) {
         uint q[8];
         float da = act_unit(act + (ulong)t * act_stride, K, u, q);
-        acc[i * 8u + t] += da * down_dot(w, q, sc, 0, 0);
+        acc[i * MXFP4_HEAD_TOKENS + t] += da * down_dot(w, q, sc, 0, 0);
       }
     }
   }
   for (uint i = 0; i < P; i++) {
     const uint r = base + (SG_SIZE / DL) * i;
     for (uint t = 0; t < ntok; t++) {
-      float v = lanes4_sum(acc[i * 8u + t]);
+      float v = lanes4_sum(acc[i * MXFP4_HEAD_TOKENS + t]);
       if (r < rows && sg_lane() % DL == 0u) y[(ulong)t * rows + r] = v;
     }
   }
