@@ -41,7 +41,7 @@ def test_nano_tekken_turn_and_long_system_boundaries(tmp_path: Path) -> None:
     marks = dict(rule(prompt))
     settings_end = 2 + LONG_SYSTEM + 4
     assert marks[settings_end] is True
-    assert marks[len(prompt) - 2] is False
+    assert marks[prompt.index(4)] is False
 
 
 def test_boundary_rule_ignores_short_system_and_edges() -> None:
