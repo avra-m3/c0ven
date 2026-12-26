@@ -148,3 +148,96 @@ REQD_SG __kernel void gdn_gated_bf16(__global const float *raw, __global const f
   float v = hc_round(raw[i]) * (gate / (1.0f + exp(-gate)));
   y[i] = f32_to_bf16(v * hc_rms(v * v, GDN_V, 1e-5f, red) * bf16_to_f32(norm[j]));
 }
+
+// Fused gdn_conv_bf16 + gdn_save_bf16 for decode (both window=0 and window=1 with snapshots).
+REQD_SG __kernel void gdn_conv_save_bf16(__global const ushort *x, __global const ushort *qw,
+                                         __global const ushort *kw, __global const ushort *vw,
+                                         __global ushort *history, __global float *u, uint q_width,
+                                         __global const StepPlan *step, ulong stride,
+                                         __global ushort *snapshots) {
+  __local float red[64];
+  const uint c = get_global_id(0), t = get_group_id(1);
+  if (step && t >= step->nrows) return;
+  const uint channels = get_global_size(0), end_k = (1 + GDN_U) * q_width;
+  const ulong row_stride = stride / sizeof(ushort);
+  if (step) history += step->rows[t].slot * row_stride;
+  const uint first = (step && snapshots) ? gdn_first(step, t) : t;
+  __global const ushort *xr = x + first * channels;
+  __global const ushort *w = c < q_width ? qw + c * 4 :
+                             c < end_k ? kw + (c - q_width) * 4 : vw + (c - end_k) * 4;
+  ushort raw[4];
+  const uint dt = t - first;
+  for (uint i = 0; i < 4; i++) {
+    uint r = dt + i;
+    raw[i] = r < 3u ? history[r * channels + c] : xr[(r - 3u) * channels + c];
+  }
+  const float4 taps = (float4)(bf16_to_f32(w[0]), bf16_to_f32(w[1]), bf16_to_f32(w[2]), bf16_to_f32(w[3]));
+  const float4 values = (float4)(bf16_to_f32(raw[0]), bf16_to_f32(raw[1]), bf16_to_f32(raw[2]), bf16_to_f32(raw[3]));
+  float a = hc_round(gdn_conv4(taps, values));
+  float v = hc_round(a / (1.0f + exp(-a)));
+  if (c < end_k) v *= rsqrt(wg_sum(v * v, red) + 1e-6f);
+  u[t * channels + c] = v;
+  __global ushort *dst = snapshots ? snapshots + t * row_stride : history;
+  dst[c] = raw[1];
+  dst[channels + c] = raw[2];
+  dst[2u * channels + c] = raw[3];
+}
+
+// Fused gdn_gates_bf16 + gdn_decode + gdn_gated_bf16 for decode (both window=0 and window=1 with snapshots).
+// Grid: (heads, rows, 1), local: GDN_V * 4 = 256.
+REQD_SG __kernel void gdn_decode_fused(__global const float *u, __global const float *a_in, __global const float *b_in,
+                                       __global const ushort *log_a, __global const ushort *dt,
+                                       __global float *state, __global const float *z_in, __global const ushort *norm,
+                                       __global ushort *gated_out, __global const StepPlan *step, ulong stride,
+                                       __global float *snapshots) {
+  __local float q[GDN_K], k[GDN_U * GDN_K], raw_slm[GDN_V], red[64];
+  __local float g_exp_loc, beta_loc[GDN_U];
+  const uint heads = get_num_groups(0), q_width = heads * GDN_K;
+  const uint h = get_group_id(0), lid = get_local_id(0);
+  uint t = get_group_id(1);
+  if (step && t >= step->nrows) return;
+  if (snapshots && t && step->rows[t - 1].slot == step->rows[t].slot) return;
+  const uint j = lid / GDN_PARTS, p = lid % GDN_PARTS;
+  stride /= sizeof(float);
+  if (step) state += step->rows[t].slot * stride;
+  const uint col = (h * GDN_V + j) * GDN_K;
+  float s[GDN_PER];
+  gdn_load(state + col, p, s);
+  for (;;) {
+    if (lid == 0u) {
+      float x = hc_round(a_in[t * heads + h]) + bf16_to_f32(dt[h]);
+      float g = -exp(bf16_to_f32(log_a[h])) * (x > 20.0f ? x : log1p(exp(x)));
+      g_exp_loc = exp(g);
+      for (uint i = 0; i < GDN_U; i++)
+        beta_loc[i] = hc_gate(hc_round(b_in[(t * heads + h) * GDN_U + i]));
+    }
+    __global const float *x = u + t * heads * (GDN_K + GDN_U * (GDN_K + GDN_V));
+    if (lid < GDN_K) q[lid] = x[h * GDN_K + lid];
+    for (uint i = lid; i < GDN_U * GDN_K; i += get_local_size(0))
+      k[i] = x[q_width + h * GDN_U * GDN_K + i];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    const float ge = g_exp_loc;
+    float out = 0.0f;
+    for (uint i = 0; i < GDN_U; i++) {
+      float v = x[(1 + GDN_U) * q_width + (h * GDN_U + i) * GDN_V + j];
+      out = gdn_step(s, p, k + i * GDN_K, q, v, i ? 1.0f : ge, beta_loc[i]);
+    }
+    gdn_store((snapshots ? snapshots + t * stride : state) + col, p, s);
+    if (!p) raw_slm[j] = out * rsqrt((float)GDN_K);
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float v_gated = 0.0f;
+    if (lid < GDN_V) {
+      const uint idx = (t * heads + h) * GDN_V + lid;
+      const float gate = hc_round(z_in[idx]);
+      v_gated = hc_round(raw_slm[lid]) * (gate / (1.0f + exp(-gate)));
+    }
+    const float rs = hc_rms(v_gated * v_gated, GDN_V, 1e-5f, red);
+    if (lid < GDN_V) {
+      const uint idx = (t * heads + h) * GDN_V + lid;
+      gated_out[idx] = f32_to_bf16(v_gated * rs * bf16_to_f32(norm[h * GDN_V + lid]));
+    }
+    if (!snapshots || t + 1 == step->nrows || step->rows[t + 1].slot != step->rows[t].slot) break;
+    ++t;
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+}
