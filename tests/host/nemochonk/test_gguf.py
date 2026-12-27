@@ -3,6 +3,7 @@
 import os
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -57,7 +58,8 @@ def test_nano_gguf_plan():
         pytest.skip("set FLASH_NANO_GGUF to the Nano MXFP4 GGUF")
     path = Path(file)
     for cards in (1, 2):
-        draft = draft_dir(path, cards=cards)
+        with patch("engine.models.nemochonk.setup.find_dflash_dir", return_value=None):
+            draft = draft_dir(path, cards=cards)
         assert not draft or cards == 2
         cfg, plan = open_config(path, PlanOptions(cards=cards, usable_vram=24 * GIB), draft=draft)
         assert cfg.max_context == 131072

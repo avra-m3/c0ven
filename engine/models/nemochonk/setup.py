@@ -11,11 +11,13 @@ from engine.api.interface import PAGE_CELLS, OpenConfig, Tensor
 from engine.gguf_files import first_shard
 from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions
 from engine.models import effective_cpu_workers
+from engine.models.nemochonk.draft import dflash_memory
 from engine.models.nemochonk.gguf import gguf_draft
 from engine.models.nemochonk.memory import MAX_CONTEXT, memory_plan, model_memory
 from engine.models.nemochonk.placement import routing_profile
 from engine.models.nemochonk.split import split_of
 from engine.models.nemochonk.tensors import LAYER_PATTERN, read_table
+from engine.models.shared.dflash import DraftKind, classify_draft_dir, find_dflash_dir, require_dflash_or_mtp
 from engine.models.shared.open_config import build_open_config
 from engine.models.shared.turns import LONG_SYSTEM, boundary_checkpoint_rule
 from engine.safetensors import is_safetensors
@@ -44,7 +46,10 @@ def planning_cards(available: int) -> int:
 
 
 def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
-    """Return the two-card MTP checkpoint or None. Ignore table_cache; GGUF headers use shard identity."""
+    """Prefer DFlash 2 beside the checkpoint on either card count, then embedded MTP on two cards.
+    Ignore table_cache. Raise FileNotFoundError for a retired split DFlash layout."""
+    if (dflash := find_dflash_dir(model)) is not None:
+        return dflash
     if cards != 2:
         return None
     try:
@@ -126,7 +131,7 @@ def open_config(
 
     Ignore table_cache. GGUF headers use shard identity. Pass deterministic and the CPU worker count
     (overridden by ENGINE_CPU_WORKERS) to open. Two cards share one placement and split the
-    resident weights. Pass the same checkpoint or a separate GGUF as draft for two-card MTP.
+    resident weights. Pass a DFlash 2 directory as draft, or the checkpoint or companion GGUF for two-card MTP.
     Raise PlanError for invalid files, options or drafts.
     """
     workers = effective_cpu_workers(cpu_workers)
@@ -137,8 +142,15 @@ def open_config(
     if options.context % PAGE_CELLS or options.context > MAX_CONTEXT:
         raise PlanError(f"Nano context must be a multiple of {PAGE_CELLS} up to {MAX_CONTEXT}")
     try:
-        table = read_table(model, draft=draft or False)
-        memory = model_memory(table, options.cards)
+        dflash = None
+        if draft is not None and draft.resolve() != model.resolve() and (is_safetensors(model) or draft.is_dir()):
+            if classify_draft_dir(draft) in (DraftKind.NONE, DraftKind.MTP):
+                raise PlanError("Nano MTP requires the same checkpoint for target and draft")
+            require_dflash_or_mtp(draft)
+            dflash = dflash_memory(draft, options.cards)
+        mtp = draft is not None and dflash is None
+        table = read_table(model, draft=draft if draft and mtp else False)
+        memory = model_memory(table, options.cards, dflash=dflash)
         tensors = tuple(
             Tensor(t.name, _TYPE[t.dtype], t.shard, t.offset, t.nbytes, t.shape, split_of(t.name), t.layer)
             for t in table.tensors
@@ -153,6 +165,9 @@ def open_config(
         options = replace(options, host_working=options.host_working + 4 * GIB)
     mp = memory_plan(memory, options, prompt_chunk=_prompt_chunk)
     limit = mp.ordinary_host_limit if options.hugetlb_pool is not None else None
+    selected = draft
+    if draft and mtp:
+        selected = table.shard_paths[0].parent if is_safetensors(model) else first_shard(draft)
     config = build_open_config(
         mp,
         shard_paths=tuple(map(str, table.shard_paths)),
@@ -162,9 +177,9 @@ def open_config(
         deterministic=deterministic,
         cpu_workers=workers,
         ordinary_host_limit=limit,
-        draft_dir=str(table.shard_paths[0].parent if is_safetensors(model) else first_shard(draft)) if draft else "",
+        draft_dir=str(selected) if selected else "",
         prompt_chunk=_prompt_chunk(mp.options.context),
-        private_prefix_tail=draft is not None,
+        private_prefix_tail=mtp,
         routing_profile=routing_profile(mp, table),
         vision_budget=4 * GIB if options.vision else 0,
     )
