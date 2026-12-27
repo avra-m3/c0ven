@@ -1,36 +1,101 @@
 # Benchmarks
 
-How the chart in the [README](../README.md#benchmarks) was measured. Its numbers, with their ranges and the time to
-the first token at each prompt size, are in
-[MEASUREMENTS.md](measurements/MEASUREMENTS.md#2026-11-01-against-strata-and-llama-cpp).
+The [benchmark client](../tools/benchmark.py) times a single user on an idle C0ven server. It is optional
+before a pull request. The prompts come with the checkout. No second build or model is needed.
 
-Each server took one request at a time through its `/v1/chat/completions`: the reference prompts `doc-4k-qa` (4,159
-tokens) and `doc-32k` (32,010 tokens), and a 255,017-token prompt that, with its answer, nearly fills the
-262,144-token context. Greedy, 512 tokens out. Prompt reading is the prompt's tokens over the time to the first token,
-decode the tokens after the first over the time to the last, both timed at the client. Each number is the median of
-six runs, each a fresh server process, on the same IQ3_S file and the same two B60s (2026-11-01). Answers to `doc-32k`
-end at 110 tokens in some runs and at 512 in others, and the two lengths decode at different rates, so its decode
-numbers compare best through the ranges in MEASUREMENTS.md.
+## Run it
 
-The four-request row sends `agent-turn1` to `agent-turn4` together on two cards, with no prefix shared between them.
-Reading there is all prompt tokens over the time to the last first token. The decode panel shows the aggregate rate:
-all tokens out over the time from the first send to the last token, which counts the wait for the prompts too.
+Start the server from the [built checkout](DEVELOPING.md#build) you want to test. Set `MODEL` to the first
+GGUF shard or the checkpoint directory. Use IQ3_S for the default run.
 
-C0ven 0.12.2 ran with DFlash 2's files beside the model. On one card (`ZE_AFFINITY_MASK=0`) the engine runs the whole
-model on that card, with 129 experts a layer in VRAM against two cards' 355, and the rest in RAM; it needs about 45 GiB
-of free host memory to load. Four requests used `--slots 4 --kv-tokens 524288 --default-max-tokens 32768`.
+```bash
+uv run --locked python -m frontend --model "$MODEL" --slots 1 --engine-arg=--checkpoints=0
+```
 
-Strata 0.2.9 with engine 0.1.55 ran with its SYCL backend, from what its `sycl/setup_intel.py` writes for these cards,
-with four changes. The setup's two-card settings gave text that turned to `!!!!` after a few tokens, so
-`STRATA_VERIFY_NO_HOST=1` is set, which also turns its adaptive swaps off. That setting needs `layer_split` 32 in place of
-the automatic split and `STRATA_MIRROR_MIB=20000`, and `--ple-io mmap` replaces `ram` to stay within the host's memory.
-Its prompt cache is off. Four requests add `--batch 4`. Other settings may do better or worse on these cards. Its long
-prompt counts 255,198 tokens, and each of its prompts with tools 108 fewer than the other two. One start of 19 stalled
-during its warm-up and was run again.
+For Docker, use [your local image](../README.md#building-from-source) in the quick start and append
+`--engine-arg=--checkpoints=0`. This makes the server read each prompt in full. Leave drafting and expert
+placement at their usual settings. Wait for `/health` to return 200.
 
-llama.cpp release b12032 ran with its SYCL backend, `-ub 1024`, its prompt cache off and its own placement, which keeps
-some tensors on the CPU. Four requests used `-np 4 --kv-unified`. Its 255,017-token numbers are approximate: they come from
-two runs each, because a first token takes 21-25 minutes.
+From the checkout on the same machine, with the [Python tools](DEVELOPING.md#tools) installed:
 
-vLLM was not run because the model does not fit. Its smallest checkpoint is 102.2 GB (`nvidia/Qwen3.8-Flash-Next-FP4-Local`),
-and the two B60s hold 48 GB. The others range from 130.8 GB to 360 GB.
+```bash
+uv run --locked python -m tools.benchmark -r 1  # quick check, 20 requests
+uv run --locked python -m tools.benchmark       # five passes, 100 requests
+```
+
+Choose one command. The client prints a Markdown table. Add `--json` for the full report instead, or
+`--port` to change the port from `127.0.0.1:8080`. For a longer run, choose 10 or 20 passes:
+
+```bash
+uv run --locked python -m tools.benchmark -r 10 --json > /tmp/benchmark.json
+```
+
+The deadline for the whole run, including warm-up, is 120 seconds times the pass count. Override it with
+`--timeout` in seconds. A timeout, other requests on the server, a cache hit or an invalid stream gives a
+nonzero exit and no report. The client does not retry.
+
+## Workload
+
+Each pass sends five prompts from each of four open datasets. The [sample and licences](../reference/benchmark/)
+give the source revisions, row IDs and selection rule.
+
+| Task | Source | Request |
+| --- | --- | --- |
+| `writing` | MT-Bench | Answer the first turn of a writing request. |
+| `math` | GSM8K | Explain and solve a word problem. |
+| `code` | HumanEval | Complete a Python function from its docstring and explain the approach. |
+| `summary` | BillSum | Summarize a US bill and say who it affects. |
+
+The client warms up once per task with a separate prompt capped at 16 output tokens. These four requests
+do not count. Each pass then sends the same 20 prompts, one at a time, in five groups. Each group contains
+all four tasks in rotating order. Over five passes each prompt visits each group once.
+
+Requests stream through `/v1/chat/completions` at temperature zero with `enable_thinking` set to false
+([Nano interprets this as low effort](MODEL_FILES.md#nemochonk-nano)). Replies end naturally or at 128 tokens.
+The benchmark times replies. It does not grade answers or execute generated code.
+
+## Read the results
+
+The client uses a monotonic clock and the [streaming latency definitions](https://docs.nvidia.com/nim/benchmarking/llm/metrics).
+Output starts and ends with the first and last nonempty text or reasoning chunks. Empty role chunks, usage
+and the end marker do not count as output.
+
+| Column | What it measures |
+| --- | --- |
+| In, Out | Ranges of prompt and output token counts from the server. |
+| TTFT | Milliseconds from sending the request to the first output, including queueing and prompt processing. |
+| TPOT | Milliseconds from first to last output divided by the output token count minus one. A chunk can carry several tokens. |
+| End to end | Milliseconds from sending the request to the last output. |
+| Engine prompt | Prompt tokens per second from admission to the first token, timed by the engine. |
+| Engine decode | Output tokens after the first per second from the first token to completion, timed by the engine. |
+
+A timed reply needs at least two tokens and a positive interval between the first and last output. A dash means
+the server omitted the rate for at least one request in that row. Pass throughput counts all output tokens
+over the time from the first send to the last output of the pass. It includes prompt processing.
+
+JSON includes the individual samples, client decode rate (`1000 / TPOT`), pass throughputs and whole-run
+throughput (`output_tps`). Check token counts, finish reasons and hashes before comparing results. Each sample
+identifies the source row and pass. It stores the request body's SHA-256 and the first 16 hex digits of the
+reply text's SHA-256 without the text.
+
+## How much to trust a number
+
+Like [llama-bench](https://github.com/ggml-org/llama.cpp/blob/master/tools/llama-bench/README.md#syntax),
+the client warms up and defaults to five repetitions. Its unit of work is a pass over chat requests.
+The synthetic prompt and generation tests in llama-bench exclude tokenization and sampling. Their rates
+are not comparable to served requests.
+
+For each metric the client averages the five requests per task within each pass. It reports the mean of
+those pass averages and an approximate [95% confidence interval](https://www.itl.nist.gov/div898/handbook/eda/section3/eda352.htm).
+Throughput uses one rate per pass. The number after ± is the [Student t critical value](https://www.itl.nist.gov/div898/handbook/eda/section3/eda3672.htm)
+for `n - 1` degrees of freedom times the sample standard deviation divided by `sqrt(n)`, where `n` is the
+number of passes. JSON gives the standard deviation and both interval bounds. One pass gives means only.
+
+The interval describes repeatability on these prompts and this server. It assumes independent, roughly
+normal pass results. Drift or correlation between passes can make it too narrow. Use a pilot run to choose
+the pass count before measuring. If the throughput half-width as a percentage of the mean is as large as
+the change you care about, the estimate is too imprecise to resolve it.
+
+Keep the commit, model file, drafter, hardware and server flags with the report. More passes do not test
+other prompts or concurrent users. A single build cannot establish a speedup. Compare builds with the
+[fresh-process checks in ABBA order](TESTING.md#checking-a-change).
