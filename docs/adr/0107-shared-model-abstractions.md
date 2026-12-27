@@ -78,7 +78,7 @@ Adding a model currently copies or re-implements subsystems that share the same 
 - `expert_movement.{h,cpp}`, `kv_vm.h`, `checkpoints.h`, and `engine/models/shared/{dflash,open_config,turns}.py`
   provide tested cross-family building blocks without locking any model out of a faster private path.
 - Remaining follow-up work (retiring `QWEN_MODEL` double-compilation, sharing MTP recording/readback, and
-  removing `qwen_family.py`'s `qwen4exp` imports) stays tracked separately per [ADR-0014](0014-no-plans-in-docs.md).
+  removing `qwen_family.py`'s `qwen4exp` imports) stays tracked separately per [ADR-0014](0014-how-work-is-done.md).
 
 ## Landed on `v1.0`
 

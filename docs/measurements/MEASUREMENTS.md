@@ -373,49 +373,48 @@ experts were not read.
 | Qwen4-35B-A3B UD-Q6_K_XL with DFlash on two cards, compact launches and partial lists. Three ABBA rounds on `cdd110e1` with `a797938f`, against the same build with the changes through `4effa652`. | `long-gen`, all runs: 137.81 (135.95–138.03) → 142.36 (142.18–142.55) tokens/s, 2.916 (2.910–2.931) → 2.592 (2.589–2.596) ms per draft pass, 12.240 (12.220–12.407) → 12.072 (12.054–12.102) ms per verification window and 1.289 (1.289–1.289) → 1.289 (1.289–1.308) drafts accepted per window. On the 11 matching 3,951-token outputs (6 baseline and 5 candidate), decode was 137.81 (135.95–138.03) → 142.33 (142.18–142.55) tokens/s. Each accepted 1,996 drafts in 1,549 windows. One candidate run stopped at 3,716 tokens. | <a id="2026-12-16-dense-decode-tail-costs-q6"></a>[2026-12-16](#2026-12-16-dense-decode-tail-costs-q6) |
 | Same builds and rounds, concurrent requests. The four requests finish with tool calls. The mixed set gives different generated text across runs. | Four: 1.504 (1.462–1.514) → 1.486 (1.399–1.522) accepted drafts per window, 14.161 (14.106–14.297) → 13.859 (13.719–14.076) ms per window. Mixed: 3.463 (3.285–3.657) → 3.411 (3.322–3.573) accepted drafts per window, 17.142 (16.566–17.563) → 16.500 (16.232–16.963) ms per window. | [2026-12-16](#2026-12-16-dense-decode-tail-costs-q6) |
 
-### One request and four at once: C0ven, Strata and llama.cpp
+### One request and four at once, C0ven 0.12.2
 
-One request at a time through each server's `/v1/chat/completions`, or four sent together, greedy, 512 tokens out at most,
-a 262,144-token context, the same IQ3_S file. C0ven 0.12.2 ran with DFlash 2 drafting and the image encoder; one slot, or
-four with `--slots 4 --kv-tokens 524288 --default-max-tokens 32768`. Strata is 0.2.9 with engine 0.1.55 and llama.cpp
-release b12032 with its SYCL backend; [BENCHMARKS.md](../BENCHMARKS.md) gives their settings. Prompt reading is the prompt's
-tokens over the time to the first token, decode the tokens after the first over the time to the last, both at the client.
-Six fresh server processes each, in six rounds with even rounds reversed, except llama.cpp at 255k: two.
+One request at a time through `/v1/chat/completions`, or four sent together, greedy, up to 512 tokens out.
+IQ3_S, a 262,144-token context, DFlash 2 drafting and the image encoder. One slot, or four with
+`--slots 4 --kv-tokens 524288 --default-max-tokens 32768`. One card uses `ZE_AFFINITY_MASK=0`.
+Prompt reading is the prompt's tokens over the time to the first token. Decode is the tokens after the first
+over the time from first to last. Both use the client's clock. Six fresh server processes per case.
 
-| Two cards | C0ven | Strata | llama.cpp | Measured |
-| --- | --- | --- | --- | --- |
-| Prompt reading, doc-4k-qa (4,159 tokens), tokens/s | 2,379.1 (2,356.6-2,386.8) | 823.3 (802.1-837.3) | 358.4 (305.0-367.2) | <a id="2026-11-01-against-strata-and-llama-cpp"></a>[2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Prompt reading, doc-32k (32,010 tokens), tokens/s | 2,634.5 (2,608.3-2,637.4) | 1,561.1 (1,558.2-1,575.4) | 357.0 (353.3-357.5) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Prompt reading, the 255,017-token prompt, tokens/s | 2,134.7 (2,131.5-2,135.9) | 1,114.5 (1,113.4-1,115.1); it counts 255,198 tokens | about 199.1 (198.8-199.5), two runs | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Decode after doc-4k-qa, tokens/s | 102.31 (83.57-105.55) | 55.73 (54.81-55.86) | 17.17 (17.12-17.23) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Decode after doc-32k, tokens/s | 99.43 (98.29-129.41); 98.3-99.7 in the four runs that end at 110 tokens, 127.5 and 129.4 in the two that reach 512 | 63.62 (61.76-64.09); every run ends at 110 tokens | 14.49 (14.44-14.56) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Decode after the 255,017-token prompt, tokens/s | 75.53 (65.69-81.31) | 41.89 (41.80-41.96) | about 5.91 (5.89-5.92), two runs | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the first token, doc-4k-qa, s | 1.75 (1.74-1.76) | 5.05 (4.97-5.19) | 11.61 (11.33-13.64) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the first token, doc-32k, s | 12.15 (12.14-12.27) | 20.50 (20.32-20.54) | 89.67 (89.55-90.60) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the first token, the 255,017-token prompt, s | 119.47 (119.39-119.64) | 228.99 (228.87-229.21) | about 1,280.6 (1,278.6-1,282.6), two runs | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Two cards | C0ven | Measured |
+| --- | --- | --- |
+| Prompt reading, doc-4k-qa (4,159 tokens), tokens/s | 2,379.1 (2,356.6-2,386.8) | <a id="2026-11-01-against-strata-and-llama-cpp"></a>[2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Prompt reading, doc-32k (32,010 tokens), tokens/s | 2,634.5 (2,608.3-2,637.4) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Prompt reading, the 255,017-token prompt, tokens/s | 2,134.7 (2,131.5-2,135.9) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Decode after doc-4k-qa, tokens/s | 102.31 (83.57-105.55) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Decode after doc-32k, tokens/s | 99.43 (98.29-129.41); 98.3-99.7 in the four runs that end at 110 tokens, 127.5 and 129.4 in the two that reach 512 | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Decode after the 255,017-token prompt, tokens/s | 75.53 (65.69-81.31) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Time to the first token, doc-4k-qa, s | 1.75 (1.74-1.76) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Time to the first token, doc-32k, s | 12.15 (12.14-12.27) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Time to the first token, the 255,017-token prompt, s | 119.47 (119.39-119.64) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
 
-| One card | C0ven | Strata | llama.cpp | Measured |
-| --- | --- | --- | --- | --- |
-| Prompt reading, doc-4k-qa, tokens/s | 1,446.5 (1,375.8-1,471.7) | 1,063.4 (1,044.5-1,077.9) | 255.1 (105.2-289.5); its first token fell run by run, cause not checked | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Prompt reading, doc-32k, tokens/s | 1,495.6 (1,356.7-1,497.2) | 1,261.0 (1,254.4-1,263.9) | 282.3 (278.1-284.8) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Prompt reading, the 255,017-token prompt, tokens/s | 1,102.1 (1,072.1-1,102.9) | 752.1 (751.9-752.5) | about 168.6 (168.0-169.2), two runs | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Decode after doc-4k-qa, tokens/s | 48.68 (48.28-50.45) | 33.97 (32.97-34.01) | 15.20 (15.01-15.45) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Decode after doc-32k, tokens/s | 53.18 (43.06-54.51); the lowest is the one run that ends at 110 tokens | 32.90 (32.68-32.97) | 13.19 (12.99-13.34) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Decode after the 255,017-token prompt, tokens/s | 37.27 (36.49-38.17) | 29.78 (29.74-29.78) | about 5.84 (5.81-5.88), two runs | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the first token, doc-4k-qa, s | 2.88 (2.83-3.02) | 3.91 (3.86-3.98) | 16.33 (14.37-39.53) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the first token, doc-32k, s | 21.40 (21.38-23.59) | 25.39 (25.33-25.52) | 113.41 (112.38-115.11) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the first token, the 255,017-token prompt, s | 231.39 (231.22-237.86) | 339.29 (339.15-339.40) | about 1,512.8 (1,507.4-1,518.2), two runs | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| One card | C0ven | Measured |
+| --- | --- | --- |
+| Prompt reading, doc-4k-qa, tokens/s | 1,446.5 (1,375.8-1,471.7) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Prompt reading, doc-32k, tokens/s | 1,495.6 (1,356.7-1,497.2) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Prompt reading, the 255,017-token prompt, tokens/s | 1,102.1 (1,072.1-1,102.9) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Decode after doc-4k-qa, tokens/s | 48.68 (48.28-50.45) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Decode after doc-32k, tokens/s | 53.18 (43.06-54.51); the lowest is the one run that ends at 110 tokens | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Decode after the 255,017-token prompt, tokens/s | 37.27 (36.49-38.17) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Time to the first token, doc-4k-qa, s | 2.88 (2.83-3.02) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Time to the first token, doc-32k, s | 21.40 (21.38-23.59) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Time to the first token, the 255,017-token prompt, s | 231.39 (231.22-237.86) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
 
-Four requests at once on two cards, `agent-turn1` to `agent-turn4` with no shared prefix (22,324 prompt tokens; Strata counts
-21,892). All four stop at a tool call, so the tokens out vary. The aggregate rate is all tokens out over the time from
-the first send to the last token. Reading is all prompt tokens over the time to the last first token.
+Four requests at once on two cards, `agent-turn1` to `agent-turn4` with no shared prefix (22,324 prompt tokens).
+All four stop at a tool call, so the tokens out vary. The aggregate rate is all tokens out over the time from the first
+send to the last token. Reading is all prompt tokens over the time to the last first token.
 
-| Four requests | C0ven | Strata | llama.cpp | Measured |
-| --- | --- | --- | --- | --- |
-| Aggregate rate, tokens/s | 40.91 (36.00-43.78) | 14.60 (12.49-14.67) | 6.50 (5.82-7.52) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Reading, tokens/s | 1,712.0 (1,697.6-1,757.4) | 771.5 (673.8-777.6) | 299.0 (276.6-303.4) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the last first token, s | 13.04 (12.70-13.15) | 28.37 (28.15-32.49) | 74.66 (73.57-80.71) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the last token, s | 16.72 (15.67-18.06) | 44.62 (41.82-52.19) | 108.80 (97.12-116.51) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Four requests | C0ven | Measured |
+| --- | --- | --- |
+| Aggregate rate, tokens/s | 40.91 (36.00-43.78) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Reading, tokens/s | 1,712.0 (1,697.6-1,757.4) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Time to the last first token, s | 13.04 (12.70-13.15) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| Time to the last token, s | 16.72 (15.67-18.06) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
 
 ### One request, two cards and one, C0ven 0.5.0
 
@@ -439,22 +438,22 @@ first.
 | Experts cached a layer; load, start to serving | 356 against 129; 30.8 (30.0-32.7) against 28.3 (27.9-34.5) s | [2026-10-27](#2026-10-27-readme-benchmarks) |
 | Greedy texts in six processes | two cards 2 for doc-4k-qa, 1 for doc-32k, 5 for the long prompt; one card 1, 1 (ending at 462 tokens) and 3. Swaps change which experts the CPU computes, and so the rounding | [2026-10-27](#2026-10-27-readme-benchmarks) |
 
-### Against llama.cpp
+### One request with the default settings
 
-One request at a time through each server's `/v1/chat/completions`, greedy, 512 tokens out, one slot at a
-262,144-token context, the same IQ3_S file. C0ven runs with its defaults; llama.cpp is release b11719 with its SYCL
-backend, its own placement (`--fit`, which keeps the experts of 18 of the 49 layers in host memory) and ubatch 1,024.
-Prompt reading is the prompt's tokens over the time to the first token, decode the tokens after the first over the
-time to the last, both at the client. Six fresh server processes each; C0ven's value is given first.
+One request at a time through `/v1/chat/completions`, greedy, 512 tokens out, one slot at a 262,144-token
+context, IQ3_S. Six fresh server processes. Prompt reading is the prompt's tokens over the time to the first
+token, decode the tokens after the first over the time from first to last, both at the client.
+The greedy text comparison uses llama.cpp b11719 with SYCL.
+[Archived comparison cited by ADR-0056](https://github.com/avra-m3/c0ven/blob/e2074c773ba2ea74c658b98f2ce5616279c456ba/docs/measurements/MEASUREMENTS.md#against-llamacpp).
 
 | Test | Value | Measured |
 | --- | --- | --- |
-| Prompt reading, doc-4k-qa (4,159 tokens) | 2,018.6 (2,011.5-2,021.9) against 356.9 (278.8-358.2) tokens/s; llama.cpp's lowest is its one run with the model file out of the page cache | <a id="2026-10-18-against-llama-cpp"></a>[2026-10-18](#2026-10-18-against-llama-cpp) |
-| Prompt reading, doc-32k (32,010 tokens) | 2,066.2 (2,061.4-2,067.4) against 353.9 (347.1-354.1) tokens/s | [2026-10-18](#2026-10-18-against-llama-cpp) |
-| Decode after doc-4k-qa | 85.62 (68.15-86.36) against 16.97 (16.92-17.06) tokens/s | [2026-10-18](#2026-10-18-against-llama-cpp) |
-| Decode after doc-32k | 75.03 (74.58-75.37) against 14.35 (14.27-14.43) tokens/s | [2026-10-18](#2026-10-18-against-llama-cpp) |
-| Time to the first token, doc-4k-qa | 2.060 (2.057-2.068) against 11.653 (11.611-14.917) s | [2026-10-18](#2026-10-18-against-llama-cpp) |
-| Time to the first token, doc-32k | 15.492 (15.483-15.528) against 90.454 (90.402-92.231) s | [2026-10-18](#2026-10-18-against-llama-cpp) |
+| Prompt reading, doc-4k-qa (4,159 tokens) | 2,018.6 (2,011.5-2,021.9) tokens/s | <a id="2026-10-18-against-llama-cpp"></a>[2026-10-18](#2026-10-18-against-llama-cpp) |
+| Prompt reading, doc-32k (32,010 tokens) | 2,066.2 (2,061.4-2,067.4) tokens/s | [2026-10-18](#2026-10-18-against-llama-cpp) |
+| Decode after doc-4k-qa | 85.62 (68.15-86.36) tokens/s | [2026-10-18](#2026-10-18-against-llama-cpp) |
+| Decode after doc-32k | 75.03 (74.58-75.37) tokens/s | [2026-10-18](#2026-10-18-against-llama-cpp) |
+| Time to the first token, doc-4k-qa | 2.060 (2.057-2.068) s | [2026-10-18](#2026-10-18-against-llama-cpp) |
+| Time to the first token, doc-32k | 15.492 (15.483-15.528) s | [2026-10-18](#2026-10-18-against-llama-cpp) |
 | Greedy texts in six processes | C0ven one for each prompt; llama.cpp five for doc-4k-qa and two for doc-32k, four of whose six equal C0ven's | [2026-10-18](#2026-10-18-against-llama-cpp) |
 
 ### One card
@@ -529,8 +528,8 @@ prompt of repeated text. The arena was not locked, so the times are indicative
 ### Other quants
 
 ISTA-DASLab's IQ3_XXS, IQ2_XS and Q2_0 files of the same model, each against IQ3_S in its own ABBA series on two
-cards, six fresh server processes each, the tests of [Against llama.cpp](#against-llamacpp) plus `long-256k`: c0ven's
-own docs and source, 246,571 tokens. The quant's value is given first, then its series' IQ3_S.
+cards, six fresh server processes each, the [single-request tests](#one-request-with-the-default-settings)
+plus `long-256k`: C0ven's own docs and source, 246,571 tokens. The quant's value is given first, then its series' IQ3_S.
 
 | Test | Value | Measured |
 | --- | --- | --- |

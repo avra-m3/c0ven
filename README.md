@@ -39,12 +39,17 @@ if you have one, try Strata.
 
 ## Benchmarks
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench-dark.png">
-  <img src="docs/images/bench.png" alt="Tokens per second, median of 6 runs, at 4k, 32k and 255k tokens. Two cards, one request, prompt reading: C0ven 2,379, 2,634 and 2,135; Strata 823, 1,561 and 1,114; llama.cpp 358, 357 and about 199. Decode: C0ven 102, 99 and 76; Strata 56, 64 and 42; llama.cpp 17, 14 and about 5.9. One card, prompt reading: C0ven 1,446, 1,496 and 1,102; Strata 1,063, 1,261 and 752; llama.cpp 255, 282 and about 169. Decode: C0ven 49, 53 and 37; Strata 34, 33 and 30; llama.cpp 15, 13 and about 5.8. Two cards, four requests at once, prompt reading: C0ven 1,712, Strata 772, llama.cpp 299. Aggregate rate: C0ven 41, Strata 15, llama.cpp 6.5. vLLM was not run because it does not fit on two cards. llama.cpp at 255k is from two runs" width="800">
-</picture>
+The [optional benchmark](docs/BENCHMARKS.md) times 20 prompts from MT-Bench, GSM8K, HumanEval and BillSum
+on your own server. It reports how long you wait for the first token and the whole reply, plus prompt and
+decode rates.
 
-These figures are for Flash-Next. [How they were measured](docs/BENCHMARKS.md).
+Start the server with `--engine-arg=--checkpoints=0`. From a checkout on the same machine, run:
+
+```bash
+uv run --locked python -m tools.benchmark -r 1
+```
+
+Omit `-r 1` for five passes with confidence intervals.
 
 ## Features
 
@@ -264,7 +269,7 @@ For users:
 - [MODEL_FILES.md](docs/MODEL_FILES.md): the model files: where to get them and how to lay them out for the engine.
 - [CHOOSING_A_MODEL.md](docs/CHOOSING_A_MODEL.md): the model files you can run and what each needs.
 - [CACHING.md](docs/CACHING.md): how the server reuses the start of a prompt, and what load does to that.
-- [BENCHMARKS.md](docs/BENCHMARKS.md): how the benchmarks above were measured.
+- [BENCHMARKS.md](docs/BENCHMARKS.md): running and reading the single-user benchmark.
 
 For developers:
 
