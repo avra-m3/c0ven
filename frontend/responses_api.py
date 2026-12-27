@@ -14,11 +14,12 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import protocol
+from frontend import tool_calls
 from frontend.body import array, boolean, number, obj
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_data_url
 from frontend.openai_api import EFFORTS as OPENAI_EFFORTS
-from frontend.openai_api import THINKING_OFF, check_json_output, settings_from, tool_arguments, with_json_instruction
+from frontend.openai_api import THINKING_OFF, check_json_output, settings_from, with_json_instruction
 from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallStart
 from frontend.template import Conversation, Efforts, TextParts
 
@@ -135,7 +136,7 @@ def _messages(raw: object, instructions: str | None, images: list[bytes]) -> lis
 
     pending_reasoning: list[str] = []
     pending_calls: list[str] = []
-    pending_outputs: dict[str, JSONObject] = {}
+    pending_outputs: list[tuple[str, JSONObject]] = []
 
     def assistant() -> JSONObject:
         msg = out[-1] if out and out[-1]["role"] == "assistant" else None
@@ -152,10 +153,9 @@ def _messages(raw: object, instructions: str | None, images: list[bytes]) -> lis
             assistant()
         if not pending_calls or (not all_calls and not pending_outputs):
             return
-        for cid in pending_calls:
-            if cid not in pending_outputs:
-                raise BadRequest(f"missing function_call_output for {cid!r}")
-        out.extend(pending_outputs[cid] for cid in pending_calls)
+        for item in tool_calls.ordered_results(pending_calls, pending_outputs, "function_call", "function_call_output"):
+            output = _user_content(item.get("output"), "function_call_output.output", images)
+            out.append({"role": "tool", "content": output, "tool_call_id": item["call_id"]})
         pending_calls.clear()
         pending_outputs.clear()
 
@@ -187,10 +187,7 @@ def _messages(raw: object, instructions: str | None, images: list[bytes]) -> lis
             call_id = _req_str(item, "call_id", what)
             if call_id in pending_calls:
                 raise BadRequest(f"{what}: duplicate call_id {call_id!r}")
-            call: JSONObject = {
-                "id": call_id,
-                "function": {"name": name, "arguments": tool_arguments(item.get("arguments"), what)},
-            }
+            call = tool_calls.call(name, item.get("arguments"), call_id, what)
             assistant().setdefault("tool_calls", []).append(call)
             pending_calls.append(call_id)
         elif kind == "function_call_output":
@@ -199,12 +196,7 @@ def _messages(raw: object, instructions: str | None, images: list[bytes]) -> lis
             call_id = _req_str(item, "call_id", what)
             if call_id not in pending_calls:
                 raise BadRequest(f"{what}: no function_call for call_id {call_id!r}")
-            if call_id in pending_outputs:
-                raise BadRequest(f"{what}: duplicate function_call_output for call_id {call_id!r}")
-            output = item.get("output")
-            if not isinstance(output, str):
-                output = _user_content(output, f"{what}.output", images)
-            pending_outputs[call_id] = {"role": "tool", "content": output, "tool_call_id": call_id}
+            pending_outputs.append((call_id, item))
         else:
             raise BadRequest(f"{what}: item type {kind!r} is not supported")
 
@@ -329,7 +321,7 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
         "user": user,
         "metadata": obj(metadata, "metadata") if metadata is not None else None,
     }
-    schemas = {str(t["name"]): obj(t["parameters"], "parameters") for t in flat} if active_tools else None
+    schemas = tool_calls.schemas(active_tools)
     request = Request(conversation, settings_from(body, defaults), max_out, (), schemas, tuple(images))
     return request, boolean(body.get("stream")) is True, Meta(echo, check_json, summary is not None)
 

@@ -74,8 +74,7 @@ def nano_path(path: Path | None) -> bool:
     )
 
 
-def _nano_tokenizer(path: Path) -> Tokenizer:
-    tokenizer = from_json(path)
+def _nano_model(model_path: Path, tokenizer: Tokenizer, chat_template: Path | None, name: str | None) -> Model:
     # Nano's embedding rows and native stop ID are fixed, including when --tokenizer supplies the file.
     if tokenizer.get_vocab_size() != 262_144:
         raise ValueError("Nano requires a Tekken vocabulary of 262144 tokens")
@@ -87,8 +86,14 @@ def _nano_tokenizer(path: Path) -> Tokenizer:
         2: "</s>",
         3: "[INST]",
         4: "[/INST]",
+        5: "[AVAILABLE_TOOLS]",
+        6: "[/AVAILABLE_TOOLS]",
+        7: "[TOOL_RESULTS]",
+        8: "[/TOOL_RESULTS]",
+        9: "[TOOL_CALLS]",
         17: "[SYSTEM_PROMPT]",
         18: "[/SYSTEM_PROMPT]",
+        32: "[ARGS]",
         34: "[THINK]",
         35: "[/THINK]",
         36: "[MODEL_SETTINGS]",
@@ -97,7 +102,16 @@ def _nano_tokenizer(path: Path) -> Tokenizer:
     for rank, spelling in controls.items():
         if rank not in specials or specials[rank].content != spelling:
             raise ValueError(f"Nano requires Tekken control {spelling} at id {rank}")
-    return tokenizer
+    nano = TekkenTemplate(tokenizer, chat_template.read_text() if chat_template else None)
+    return Model(
+        name or "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        tokenizer,
+        nano,
+        frozenset({nano.eos}),
+        protocol.Settings(top_p=1.0, min_p=0.005, top_k=protocol.TOP_K_MAX),
+        str(model_path),
+        "nemochonk",
+    )
 
 
 def load(
@@ -109,27 +123,15 @@ def load(
     if gguf_path is not None and nano_path(gguf_path):
         root = gguf_path if gguf_path.is_dir() else gguf_path.parent
         path = tokenizer_json or root / "tekken.json"
-        if not _is_tekken(path) or chat_template is not None:
-            raise ValueError("Nano requires tekken.json and its built-in chat template")
-        tokenizer = _nano_tokenizer(path)
-        nano = TekkenTemplate(tokenizer)
-        return Model(
-            name or "mistralai/NemoChonk-Nano-95B-A7B-Preview",
-            tokenizer,
-            nano,
-            frozenset({nano.eos}),
-            protocol.Settings(top_p=1.0, min_p=0.005, top_k=protocol.TOP_K_MAX),
-            str(gguf_path),
-            "nemochonk",
-        )
+        if not _is_tekken(path):
+            raise ValueError("Nano requires tekken.json")
+        return _nano_model(gguf_path, from_json(path), chat_template, name)
     if gguf_path is None:
         if tokenizer_json is None:
             raise ValueError("without a GGUF file, give both tokenizer.json and the chat template")
         tokenizer = from_json(tokenizer_json)
-        if chat_template is None:
-            if not _is_tekken(tokenizer_json):
-                raise ValueError("without a GGUF file, give both tokenizer.json and the chat template")
-            template: ChatTemplate | TekkenTemplate = TekkenTemplate(tokenizer)
+        if _is_tekken(tokenizer_json):
+            template = TekkenTemplate(tokenizer, chat_template.read_text() if chat_template else None)
             return Model(
                 name or tokenizer_json.parent.name,
                 tokenizer,
@@ -137,6 +139,8 @@ def load(
                 frozenset({template.eos}),
                 protocol.Settings(),
             )
+        if chat_template is None:
+            raise ValueError("without a GGUF file, give both tokenizer.json and the chat template")
         return Model(
             name or tokenizer_json.parent.name,
             tokenizer,

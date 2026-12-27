@@ -9,8 +9,10 @@ reasoning efforts it accepts are found by rendering one message with each.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+import re
+import secrets
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, replace
 from typing import Any, NoReturn, cast
 
 from jinja2 import TemplateError, meta, nodes
@@ -19,11 +21,12 @@ from jinja2.parser import Parser
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
-from frontend.output import ToolCallFormat, call_format
+from frontend.output import Control, OutputParser, ToolCallFormat, call_format
 from frontend.prompt_segments import PromptSegments, mark_qwen4_data
-from frontend.tokenizer import decode, encode
+from frontend.tokenizer import decode, encode, think_end_control
 
 type JSON = Any
+type Schemas = Mapping[str, Mapping[str, JSON]] | None
 
 LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
 """The reasoning-effort levels a template is tried with, lowest first."""
@@ -106,17 +109,45 @@ class Efforts:
         return None
 
 
-class TekkenTemplate:
-    """Nano's text chat. Insert controls by id so a message cannot supply a delimiter."""
-
-    source = "Tekken v15"
-    efforts = Efforts(("low", "high", "max"), integers=False, openai_extra=("max",))
+class _ControlLiterals:
+    """Only template literals can emit control IDs. Mark them before rendering client text."""
 
     def __init__(self, tokenizer: Tokenizer) -> None:
+        self._ids = {t.content: i for i, t in tokenizer.get_added_tokens_decoder().items() if t.special}
+        self._prefix = f"\0{secrets.token_hex(16)}:"
+        self._delimiter = re.compile(self._prefix + r"(\d+)\x00")
+        self._tokens = re.compile("|".join(map(re.escape, self._ids)))
+
+    def mark(self, text: str) -> str:
+        return self._tokens.sub(lambda m: f"{self._prefix}{self._ids[m[0]]}\0", text)
+
+    def ids(self, tokenizer: Tokenizer, rendered: str) -> list[int]:
+        ids: list[int] = []
+        for index, part in enumerate(self._delimiter.split(rendered)):
+            if index % 2:
+                ids.append(int(part))
+            elif part:
+                ids.extend(encode(tokenizer, part))
+        return ids
+
+
+class TekkenTemplate:
+    """Render v15 prompts by ID or with an optional Jinja source. The tokenizer must treat control
+    spellings in data as ordinary text. Missing controls raise TemplateFailed."""
+
+    efforts = Efforts(("low", "high", "max"), integers=False, openai_extra=("max",))
+
+    def __init__(self, tokenizer: Tokenizer, source: str | None = None) -> None:
         self.tokenizer = tokenizer
         self.eos = self._id("</s>")
         self.think = self._id("[THINK]")
         self.end_think = self._id("[/THINK]")
+        self.source = source if source is not None else "Tekken v15"
+        self._custom: ChatTemplate | None = None
+        if source is not None:
+            self._literals = _ControlLiterals(tokenizer)
+            self._custom = ChatTemplate(source, qwen4=False, literals=self._literals)
+            self.efforts = replace(self._custom.efforts, openai_extra=("max",))
 
     def _id(self, spelling: str) -> int:
         token = self.tokenizer.token_to_id(spelling)
@@ -124,54 +155,86 @@ class TekkenTemplate:
             raise TemplateFailed(f"missing Tekken control {spelling}")
         return token
 
+    def parser(self, tokenizer: Tokenizer, thinking: bool, schemas: Schemas) -> OutputParser:
+        """Build a parser for a prompt ending inside reasoning if thinking. With schemas, read JSON calls by ID."""
+        controls = {self.think: Control.THINK, self.end_think: Control.END_THINK}
+        if schemas is not None:
+            controls[self._id("[TOOL_CALLS]")] = Control.CALL
+            controls[self._id("[ARGS]")] = Control.ARGUMENTS
+        return OutputParser(thinking, schemas, tools=False, reasoning_by_id=True, controls=controls)
+
     def ids(self, c: Conversation) -> list[int]:
-        """Encode text turns with model settings. Unsupported efforts, tools and roles raise TemplateFailed."""
-        if c.tools or any(m.get("tool_calls") or m["role"] == "tool" for m in c.messages):
-            raise TemplateFailed("Nano supports text chat without tools")
+        """Encode a conversation. Invalid efforts, content, roles or a template refusal raise TemplateFailed."""
+        ids = self._native(c) if self._custom is None else self._literals.ids(self.tokenizer, self._custom.render(c))
+        if c.enable_thinking is False and c.add_generation_prompt:
+            # v15 has no "off" effort. Prefill a closed reasoning block unless the template already does.
+            if ids[-1:] == [self.think]:
+                ids.append(self.end_think)
+            elif ids[-1:] != [self.end_think]:
+                ids.extend((self.think, self.end_think))
+        return ids
+
+    def _native(self, c: Conversation) -> list[int]:
         effort = "low" if c.enable_thinking is False else c.reasoning_effort or "high"
         if effort not in self.efforts.levels:
             raise TemplateFailed("Nano reasoning_effort must be low, high or max")
         ids = [self._id("<s>")]
 
-        def text_of(content: object) -> str:
-            if content is None:
-                return ""
-            if isinstance(content, str):
-                return content
-            if isinstance(content, list):
-                parts: list[str] = []
-                for part in cast(list[object], content):
-                    if isinstance(part, str):
-                        parts.append(part)
+        def content(value: object, media: bool = False) -> None:
+            parts: list[object] = cast(list[object], value) if isinstance(value, list) else [value]
+            for part in parts:
+                if part is None:
+                    continue
+                if isinstance(part, str):
+                    ids.extend(encode(self.tokenizer, part))
+                    continue
+                if isinstance(part, dict):
+                    item = cast(dict[str, object], part)
+                    if item.get("type") == "text" and isinstance(text := item.get("text"), str):
+                        ids.extend(encode(self.tokenizer, text))
                         continue
-                    if isinstance(part, dict):
-                        block = cast(dict[object, object], part)
-                        text = block.get("text")
-                        if block.get("type") == "text" and isinstance(text, str):
-                            parts.append(text)
-                            continue
-                    raise TemplateFailed("Nano supports text content only")
-                return "".join(parts)
-            raise TemplateFailed("Nano supports text content only")
+                    if media and item.get("type") == "image":
+                        ids.append(self._id("[IMG]"))
+                        continue
+                raise TemplateFailed("unsupported message content")
 
-        def block(tag: str, text: str) -> None:
+        def block(tag: str, value: object) -> None:
             ids.append(self._id(f"[{tag}]"))
-            ids.extend(encode(self.tokenizer, text))
+            content(value, tag in ("INST", "TOOL_RESULTS"))
             ids.append(self._id(f"[/{tag}]"))
 
         messages = c.messages
         if messages and messages[0]["role"] == "system":
-            block("SYSTEM_PROMPT", text_of(messages[0].get("content")))
+            block("SYSTEM_PROMPT", messages[0].get("content"))
             messages = messages[1:]
-        block("MODEL_SETTINGS", json.dumps({"reasoning_effort": effort}))
+        if c.tools:
+            definitions: list[dict[str, JSON]] = []
+            for tool in c.tools:
+                fn = tool["function"]
+                spec: dict[str, JSON] = {
+                    "name": fn["name"],
+                    "description": fn.get("description") or "",
+                    "parameters": fn.get("parameters") or {},
+                }
+                definitions.append({"type": "function", "function": spec})
+            block("AVAILABLE_TOOLS", _tojson(definitions))
+        block("MODEL_SETTINGS", _tojson({"reasoning_effort": effort}))
         for m in messages:
             if m["role"] == "user":
-                block("INST", text_of(m.get("content")))
+                block("INST", m.get("content"))
             elif m["role"] == "assistant":
                 if c.preserve_thinking and m.get("reasoning_content"):
-                    block("THINK", text_of(m["reasoning_content"]))
-                ids.extend(encode(self.tokenizer, text_of(m.get("content"))))
+                    block("THINK", m["reasoning_content"])
+                content(m.get("content"))
+                for call in m.get("tool_calls", []):
+                    fn = call["function"]
+                    ids.append(self._id("[TOOL_CALLS]"))
+                    content(fn["name"])
+                    ids.append(self._id("[ARGS]"))
+                    content(_tojson(fn["arguments"]))
                 ids.append(self.eos)
+            elif m["role"] == "tool":
+                block("TOOL_RESULTS", m.get("content"))
             else:
                 raise TemplateFailed("Nano accepts a system message only at the start")
         return ids
@@ -182,7 +245,10 @@ class TekkenTemplate:
 
 
 class ChatTemplate:
-    def __init__(self, source: str, *, qwen4: bool = True) -> None:
+    """Compile a sandboxed Jinja source. With qwen4, recognize its segmented macros. Optional literals mark
+    control tokens in template constants. Jinja parse errors propagate at load."""
+
+    def __init__(self, source: str, *, qwen4: bool = True, literals: _ControlLiterals | None = None) -> None:
         env = ImmutableSandboxedEnvironment(
             trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", _Generation]
         )
@@ -192,11 +258,33 @@ class ChatTemplate:
         self.tool_calls: ToolCallFormat = call_format(source)
         """The format the template teaches the model to write tool calls in."""
         parsed = env.parse(source)
+        if literals is not None:
+            variables = cast(dict[str, JSON], env.globals)
+            variables["bos_token"] = literals.mark("<s>")
+            variables["eos_token"] = literals.mark("</s>")
+            for literal in parsed.find_all(nodes.Const):
+                if isinstance(literal.value, str):
+                    literal.value = literals.mark(literal.value)
+            for data in parsed.find_all(nodes.TemplateData):
+                data.data = literals.mark(data.data)
         self._variables = meta.find_undeclared_variables(parsed)
         self.segmented = qwen4 and mark_qwen4_data(parsed)
         self._template = env.from_string(parsed)
         self.efforts = self._efforts()
         """The reasoning efforts the template accepts."""
+
+    def parser(self, tokenizer: Tokenizer, thinking: bool, schemas: Schemas) -> OutputParser:
+        """Read the template's text call format when schemas are supplied. Use a special close ID for
+        prompts ending in reasoning when the tokenizer has one."""
+        close = think_end_control(tokenizer) if thinking else None
+        return OutputParser(
+            thinking,
+            schemas,
+            tools=schemas is not None,
+            call_format=self.tool_calls,
+            reasoning_by_id=close is not None,
+            controls={close: Control.END_THINK} if close is not None else {},
+        )
 
     def _accepts(self, effort: str | int | None) -> bool:
         try:

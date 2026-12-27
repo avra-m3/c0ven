@@ -14,6 +14,7 @@ from collections.abc import AsyncIterator
 from typing import Any, cast
 
 import protocol
+from frontend import tool_calls
 from frontend.body import array, boolean, obj, settings
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_base64
@@ -71,23 +72,14 @@ def _tool_id(block: JSONObject, key: str, what: str) -> str:
 
 
 def _ordered_user_blocks(blocks: list[JSONObject], calls: dict[str, JSONObject], what: str) -> list[JSONObject]:
-    results: dict[str, JSONObject] = {}
+    results: list[tuple[str, JSONObject]] = []
     for i, block in enumerate(blocks):
         if block.get("type") != "tool_result":
             continue
         if i != len(results):
             raise BadRequest(f"{what}: tool_result blocks must come before other content")
-        call_id = _tool_id(block, "tool_use_id", f"{what}.tool_result")
-        if call_id not in calls:
-            raise BadRequest(f"{what}: no tool_use for tool_result {call_id!r}")
-        if call_id in results:
-            raise BadRequest(f"{what}: duplicate tool_result for {call_id!r}")
-        results[call_id] = block
-    for call_id in calls:
-        if call_id not in results:
-            raise BadRequest(f"{what}: missing tool_result for {call_id!r}")
-    # Some templates omit IDs from the prompt and pair results by position.
-    return [*(results[call_id] for call_id in calls), *blocks[len(results) :]]
+        results.append((_tool_id(block, "tool_use_id", f"{what}.tool_result"), block))
+    return tool_calls.ordered_results(calls, results, "tool_use", "tool_result") + blocks[len(results) :]
 
 
 class _ClientTools:
@@ -208,8 +200,9 @@ def _messages(
                         call_id = _tool_id(b, "id", f"{what}.tool_use")
                         if call_id in pending:
                             raise BadRequest(f"{what}: duplicate tool_use id {call_id!r}")
-                        function = {"name": str(b.get("name")), "arguments": obj(b.get("input", {}), "input")}
-                        pending[call_id] = {"id": call_id, "function": function}
+                        pending[call_id] = tool_calls.call(
+                            b.get("name"), obj(b.get("input", {}), "input"), call_id, what
+                        )
                     case kind:
                         raise BadRequest(f"{what}: unsupported block {kind!r}")
             msg["content"] = TextParts(text)
