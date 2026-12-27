@@ -1,8 +1,10 @@
 // Pixtral projection and the row spans that replace token embeddings at prompt time.
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <span>
+#include <utility>
 
 #include "api/model.h"
 #include "load/direct.h"
@@ -22,9 +24,16 @@ class Vision {
   static constexpr ImageShape shape{10, kNoToken, Pixtral::pixels, 2, 12, 13, 110};
   static constexpr uint32_t limit = Pixtral::limit;
 
-  Vision(ze::Runtime &rt, HostPool &pool, const Options &opt);
-  // Borrow each image's pixels until the next set on this slot.
+  Vision(ze::Runtime &rt, HostPool &pool, const Options &opt, uint64_t slot_bytes);
+  // A pre-bound tower borrows its weights and staging storage for the encoder's lifetime.
+  Vision(Pixtral tower, std::span<uint16_t> stage, uint32_t slots)
+      : tower_(std::move(tower)), workers_(0), stage_(stage), images_(slots) {}
+  // Borrow each image's pixels until the next set on this slot or clear().
   void set(uint32_t slot, std::span<const Image> images);
+
+  void clear() {
+    for (auto &slot : images_) slot.clear();
+  }
 
   // copy receives a BF16 offset, pinned source and byte count. Flush both cards before reusing the same rows.
   using Copy = std::function<void(size_t, const uint16_t *, size_t)>;
@@ -45,7 +54,7 @@ class Vision {
   AlignedBuffer fallback_;
   Pixtral tower_;
   Pool workers_;
-  uint16_t *stage_;
+  std::span<uint16_t> stage_;
   struct Projection {
     Image im;
     std::vector<uint16_t> rows;

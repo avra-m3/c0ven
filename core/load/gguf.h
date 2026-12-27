@@ -38,7 +38,6 @@ class GgufModel {
   enum class Mxfp4 { reject, allow };
   // Opens the file, and its other shards if its name has the "-00001-of-0000N.gguf" form.
   explicit GgufModel(const std::string &path, Mxfp4 mxfp4 = Mxfp4::reject);
-  ~GgufModel();
   GgufModel(const GgufModel &) = delete;
   GgufModel &operator=(const GgufModel &) = delete;
 
@@ -65,6 +64,10 @@ class GgufModel {
   void open_shard(const std::string &path, uint32_t shard, Mxfp4 mxfp4);
 
   struct Map {
+    Map() = default;
+    Map(const Map &) = delete;
+    Map &operator=(const Map &) = delete;
+    ~Map();
     int fd = -1;
     void *base = nullptr;
     uint64_t size = 0;
