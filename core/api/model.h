@@ -70,6 +70,7 @@ struct Options {
   std::string draft_dir;
   // The image encoder's file (docs/spec/MODEL_VISION.md, section 1); empty: no images. Needs prompt_chunk.
   std::string vision_path;
+  uint32_t checkpoints = 0;  // count to reserve before optional host allocations
 };
 
 // One kernel's share of a traced list's last run.
