@@ -1,0 +1,89 @@
+// Recorded DFlash 2 projections and transformer layers. Model-specific launch sequences may bypass this recorder.
+#include "models/shared/dflash_record.h"
+
+namespace engine::shared {
+
+void DflashRecorder::record(ze::List &L, DflashHalfCard &D, uint32_t W, bool block, ze::EventPool &events,
+                            float *staged, float *local, float *remote) const {
+  const uint32_t c = card, C = cards, E = shape.embd;
+  if (shape.layers != std::size(D.layers) || C > 2 || c >= C || !attn_heads || D.nq % attn_heads ||
+      (local || remote ? !local || !remote || C != 2 : C > 1 && !staged))
+    throw std::invalid_argument("incompatible DFlash 2 recorder geometry or exchange buffers");
+  auto df = [&](const char *name) { return lib.get(c, module, name); };
+  auto common = [&](const char *name) { return lib.get(c, W <= STEP_NARROW_ROWS ? "common_r8" : "common", name); };
+  const uint32_t zero = 0, nq = D.nq, nkv = D.nkv, qd = nq * shape.head_dim, kd = nkv * shape.head_dim;
+  const float one = 1.0f;
+  DraftPlan *pl = block ? D.bplan : D.cplan;
+  const uint32_t *nrows = &pl->nrows;
+  uint16_t *no_yb = nullptr;
+  auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, float *y,
+                    ze_event_handle_t signal = nullptr) {
+    if (trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
+    L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, 4u, no_yb},
+             (rows + 15) / 16, 1, 1, 16 * 4, 1, 1, signal);
+  };
+  if (!block) {
+    // The context: fc and its norm, then each layer's keys and values of it (the layers' inputs never see it).
+    bf16mv(D.fc, E, shape.feat_dim(), D.feat, D.ctx);
+    float *no_out = nullptr;
+    L.launch(df("df_norm"), {D.ctx, D.hnorm, nrows, no_out, D.ctxb}, W, 1, 1, 256);
+    const float *no_q = nullptr;
+    float *no_qout = nullptr;
+    const uint32_t kvd = 2 * kd;
+    for (uint32_t l = 0; l < shape.layers; l++) {
+      auto &Ly = D.layers[l];
+      bf16mv(Ly.qkv + (size_t)qd * E, kvd, E, D.ctxb, D.qkv);  // k and v
+      L.launch(df("df_prep"), {no_q, D.qkv, D.qkv + kd, kvd, no_qout, Ly.qn, Ly.kn, zero, nkv, Ly.rk, Ly.rv, pl, nullptr}, nkv,
+               W, 1, shape.head_dim);
+    }
+    return;
+  }
+  // A staged exchange needs distinct storage for every product. Peer copies reuse a buffer after the
+  // following exchange, when both consumers have advanced past its previous contents.
+  uint32_t x = 0;
+  const bool peer = local != nullptr;
+  auto partial = [&](uint32_t ex, uint32_t from) {
+    if (peer) return local + ((size_t)(ex % 2) * C + from) * STEP_MAX_ROWS * E;
+    if (C == 1 && !staged) return D.xc;
+    return staged + ((size_t)ex * C + from) * STEP_MAX_ROWS * E;
+  };
+  auto event = [&]() { return C > 1 && !peer ? events[x * C + c] : nullptr; };
+  auto send = [&]() {
+    if (!peer) return;
+    float *to = remote + ((size_t)(x % 2) * C + c) * STEP_MAX_ROWS * E;
+    L.copy(to, partial(x, c), (size_t)W * E * 4, events[x * C + c]);
+  };
+  auto exchange = [&](const float *base) {
+    send();
+    if (C > 1) L.wait({events[x * C + (1 - c)]});
+    L.launch(df("df_finish"), {partial(x, 0), C, D.dyn, base, pl, D.h}, E / 64, W, 1, 64);
+    x++;
+  };
+  const uint32_t qkvd = qd + 2 * kd;
+  for (uint32_t l = 0; l < shape.layers; l++) {
+    auto &Ly = D.layers[l];
+    // Attention: the norm, the convolution before it, q k v, the queries and keys normed and turned, the block's
+    // keys and values into the ring, attention over the ring, o; then the convolution after it.
+    L.launch(df("df_norm"), {D.h, Ly.in_norm, nrows, D.x, D.xb}, W, 1, 1, 256);
+    bf16mv(Ly.akp, shape.kp_dim(), E, D.xb, D.dyn);
+    L.launch(df("df_conv"), {D.x, D.dyn, Ly.abase, pl, D.xc, D.xcb}, E / 64, W, 1, 64);
+    bf16mv(Ly.qkv, qkvd, E, D.xcb, D.qkv);
+    L.launch(df("df_prep"), {D.qkv, D.qkv + qd, D.qkv + qd + kd, qkvd, D.q, Ly.qn, Ly.kn, nq, nkv, Ly.rk, Ly.rv, pl, nullptr},
+             nq + nkv, W, 1, shape.head_dim);
+    L.launch(df("df_attn"), {D.q, Ly.rk, Ly.rv, nq, nkv, pl, D.part}, nq / attn_heads, W, splits, shape.head_dim);
+    L.launch(df("df_merge"), {nq, pl, D.part, D.o, D.ob}, nq, W, 1, shape.head_dim);
+    bf16mv(Ly.o, E, qd, D.ob, partial(x, c), event());
+    exchange(Ly.abase);
+    // The MLP, between its own convolutions.
+    L.launch(df("df_norm"), {D.h, Ly.post_norm, nrows, D.x, D.xb}, W, 1, 1, 256);
+    bf16mv(Ly.mkp, shape.kp_dim(), E, D.xb, D.dyn);
+    L.launch(df("df_conv"), {D.x, D.dyn, Ly.mbase, pl, D.xc, D.xcb}, E / 64, W, 1, 64);
+    bf16mv(Ly.gu, 2 * D.ff, E, D.xcb, D.gu);
+    L.launch(df("df_swiglu"), {D.gu, D.ff, pl, D.gub}, (D.ff + 63) / 64, W, 1, 64);
+    bf16mv(Ly.down, E, D.ff, D.gub, partial(x, c), event());
+    exchange(Ly.mbase);
+  }
+  L.launch(df("df_norm_head"), {D.h, D.norm, pl, D.hn}, W, 1, 1, 256);
+}
+
+}  // namespace engine::shared

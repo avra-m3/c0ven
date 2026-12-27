@@ -7,3 +7,4 @@ engine_add_kernel_module(attention_bf16 FAMILIES xe2 SOURCE kernels/models/nemoc
                          OPTIONS ${nano_large})
 engine_add_kernel_module(gdn_bf16 SOURCE kernels/models/nemochonk/gdn_bf16.cl OPTIONS ${nano_large})
 engine_add_kernel_module(gdp_chunk FAMILIES xe2 SOURCE kernels/models/nemochonk/gdp_chunk.cl OPTIONS ${nano_large})
+engine_add_kernel_module(nano_dflash SOURCE kernels/models/nemochonk/dflash.cl OPTIONS ${nano_include})

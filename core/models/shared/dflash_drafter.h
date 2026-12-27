@@ -29,8 +29,10 @@ uint32_t df_context_plan(DraftPlan &plan, TargetRows view, std::span<const Confi
                          std::array<DfUpload, PROMPT_MAX_RUNS> &uploads);
 
 // Each card's block list waits on its context list. Submit every card before the first host wait.
-template <class ContextList, class BlockList>
-void df_execute(uint32_t cards, uint32_t nctx, uint32_t nblockrows, ContextList &&context, BlockList &&block) {
+// On failure cancel receives the submitted suffix of each list array, in card order.
+template <class ContextList, class BlockList, class Cancel = std::nullptr_t>
+void df_execute(uint32_t cards, uint32_t nctx, uint32_t nblockrows, ContextList &&context, BlockList &&block,
+                Cancel &&cancel = nullptr) {
   if (cards > kMaxCards) throw std::invalid_argument("DFlash card count exceeds kMaxCards");
   using CtxPtr = std::remove_reference_t<decltype(context(0u))> *;
   using BlkPtr = std::remove_reference_t<decltype(block(0u))> *;
@@ -40,15 +42,29 @@ void df_execute(uint32_t cards, uint32_t nctx, uint32_t nblockrows, ContextList 
     if (nctx) ctx_lists[c] = &context(c);
     if (nblockrows) blk_lists[c] = &block(c);
   }
-  for (uint32_t c = cards; c-- > 0;) {
-    if (ctx_lists[c]) ctx_lists[c]->execute();
-    if (blk_lists[c]) blk_lists[c]->execute();
-  }
-  for (uint32_t c = 0; c < cards; c++) {
-    if (blk_lists[c])
-      blk_lists[c]->synchronize();
-    else if (ctx_lists[c])
-      ctx_lists[c]->synchronize();
+  uint32_t ctx_first = cards, blk_first = cards;
+  try {
+    for (uint32_t c = cards; c-- > 0;) {
+      if (ctx_lists[c]) {
+        ctx_lists[c]->execute();
+        ctx_first = c;
+      }
+      if (blk_lists[c]) {
+        blk_lists[c]->execute();
+        blk_first = c;
+      }
+    }
+    for (uint32_t c = 0; c < cards; c++) {
+      if (blk_lists[c])
+        blk_lists[c]->synchronize();
+      else if (ctx_lists[c])
+        ctx_lists[c]->synchronize();
+    }
+  } catch (...) {
+    if constexpr (!std::is_same_v<Cancel, std::nullptr_t>)
+      cancel(std::span(ctx_lists).subspan(ctx_first, cards - ctx_first),
+             std::span(blk_lists).subspan(blk_first, cards - blk_first));
+    throw;
   }
 }
 
