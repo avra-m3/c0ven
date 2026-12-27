@@ -53,8 +53,9 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
   }
   auto kernel = [&](const char *name) { return lib.get(0, "attention_bf16", name); };
   list.launch(kernel("attn_transpose"), {q, qt}, heads, rows, 1, width);
+  const uint32_t g_rows = 8u / (heads / 8u);
   list.launch(kernel("p_attn_xmx"), {qt, pt, k, v, heads, heads, 1u, cells, counts, prompt, prefill, pages, budget},
-              1, 1, 1, width);
+              1, (rows + g_rows - 1u) / g_rows, 1, width);
   list.launch(kernel(heads == 8 ? "attn_split8" : "attn_split"),
               {q, k, v, pt, pages, heads, 1u, cells, counts, step, part}, 1, rows, budget / 64, width);
   list.launch(kernel(heads == 8 ? "attn_merge8" : "attn_merge"), {heads, counts, step, part, decode},

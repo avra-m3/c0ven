@@ -48,10 +48,15 @@ static inline xmx_a_t xmx_idx_qa(__global const ushort *q, uint row0, uint row1,
 
 static inline void xmx_qgemm_load_a_half(__global const ushort *X, uint K, uint end_row, uint ldx, uint k0, uint row0,
                                          uint nt, xmx_a_t a[8]) {
-  __attribute__((opencl_unroll_hint)) for (uint c = 0; c < nt / 4; c++) {
-    ushort buf[32];
-    sg_load_rows32(X, K * 2, end_row, ldx * 2, k0, row0 + 32 * c, buf);
-    __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 4; k++) a[4 * c + k] = as_short8(vload8(k, buf));
+  if (nt == 2) {
+    a[0] = sg_load_16b_8x16(X, K * 2, end_row, ldx * 2, (int)k0, (int)row0);
+    a[1] = sg_load_16b_8x16(X, K * 2, end_row, ldx * 2, (int)k0, (int)(row0 + 8));
+  } else {
+    __attribute__((opencl_unroll_hint)) for (uint c = 0; c < nt / 4; c++) {
+      ushort buf[32];
+      sg_load_rows32(X, K * 2, end_row, ldx * 2, k0, row0 + 32 * c, buf);
+      __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 4; k++) a[4 * c + k] = as_short8(vload8(k, buf));
+    }
   }
 }
 
