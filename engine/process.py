@@ -802,7 +802,7 @@ def main(argv: list[str] | None = None) -> int:
             (
                 lambda facts: DiskTier(
                     args.kv_disk,
-                    disk_identity(args.model if native else None, facts),
+                    disk_identity(args.model if native else None, facts, shard_paths=config.shard_paths),
                     round(args.kv_disk_gib * GIB),
                     facts=facts,
                 )
@@ -829,24 +829,25 @@ def write_all(scheduler: Scheduler) -> None:
         log.info("disk tier: %d checkpoints written in %.1f s", n, time.monotonic() - t0)
 
 
-def disk_identity(model: Path | None, facts: EngineFacts) -> str:
+def disk_identity(model: Path | None, facts: EngineFacts, *, shard_paths: tuple[str, ...] = ()) -> str:
     """The disk tier's subfolder for a model, engine version, card layout and context length.
-    With no model file, only those engine facts name it. Raise ValueError for an invalid index or shard name,
-    OSError if a model file cannot be read."""
+    Include the opened shard_paths: a separate MTP checkpoint can contribute KV too.
+    With no model, only the engine facts name it. Raise ValueError for an invalid index or shard name,
+    OSError if a file cannot be read."""
     layout = f"{facts.version}-{facts.cards}-{facts.max_context}-{facts.checkpoint_layout:x}"
     if model is None:
         return layout
-    first, *rest = model_files(model)
-    stamps: list[str] = []
-    for p in (first, *rest):
-        st = p.stat()
-        stamp = f"{p.resolve()}|{st.st_size}|{st.st_mtime_ns}"
-        if rest:
-            # A replacement PLE shard can have the old table's size and modification time.
-            stamp += f"|{st.st_ino}|{st.st_ctime_ns}"
-        stamps.append(stamp)
-    key = "|".join([*stamps, layout])
-    return f"{first.stem}-{hashlib.blake2b(key.encode(), digest_size=8).hexdigest()}"
+    files = model_files(model)
+    stamps: dict[Path, str] = {}
+    for path in (*files, *map(Path, shard_paths)):
+        resolved = path.resolve()
+        if resolved in stamps:
+            continue
+        st = resolved.stat()
+        # Replacing a shard can preserve both size and modification time.
+        stamps[resolved] = f"{resolved}|{st.st_size}|{st.st_mtime_ns}|{st.st_ino}|{st.st_ctime_ns}"
+    key = "|".join([*stamps.values(), layout])
+    return f"{files[0].stem}-{hashlib.blake2b(key.encode(), digest_size=8).hexdigest()}"
 
 
 def cache_dir() -> str | None:

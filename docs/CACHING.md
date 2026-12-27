@@ -220,9 +220,10 @@ running state cannot be wound back, so a checkpoint on disk serves only a prompt
 memory. Checkpoints shorter than 1,024 tokens, and those with an image before their end, stay off disk.
 
 The folder keeps its checkpoints across restarts of the server, for the same model files, version, card grouping, layer
-ranges and `--context`. For a split GGUF, replacing any shard, including the PLE table, starts a fresh cache. It holds
-`--kv-disk-gib` GiB at most, 64 by default. At a write and when the server starts, the checkpoints used longest ago go
-first. One server uses a folder at a time. The STATS line counts what it holds and its writes and reads (`kv_disk_*`).
+ranges and `--context`. Replacing any GGUF shard, including the PLE table or a separate Nano MTP file, starts a fresh
+cache. The folder holds `--kv-disk-gib` GiB at most, 64 by default. At a write and when the server starts, the
+checkpoints used longest ago go first. One server uses a folder at a time. The STATS line counts what it holds and
+its writes and reads (`kv_disk_*`).
 
 A write or a read holds the cards while it runs: a drop under load whose checkpoint is not on disk yet waits for its
 write, and the running answers wait with it.
