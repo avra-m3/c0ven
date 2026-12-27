@@ -12,6 +12,7 @@
 #include "models/qwen4exp/model_impl.h"
 #include "models/shared/dflash_loader.h"
 #include "models/shared/dflash_runtime.h"
+#include "models/shared/mxfp4_head.h"
 
 namespace engine::qwen4exp {
 
@@ -48,6 +49,7 @@ void Model::init_dflash() {
     throw std::runtime_error("DFlash 2 reads hidden states of " + std::to_string(DF_EMBD) +
                              " values; the model's are " + std::to_string(shape_.embd));
   dfc_ = read_df_config(opt_.draft_dir);
+  df_vocab_ = shared::DraftVocab::read(opt_.draft_dir, shape_.vocab);
   for (uint32_t k = 0; k < DF_LAYERS; k++)
     if (dfc_.targets[k] >= shape_.layers)
       throw std::runtime_error("DFlash 2 reads layer " + std::to_string(dfc_.targets[k]) + "; the model has " +
@@ -80,11 +82,28 @@ void Model::init_dflash() {
 
 void Model::load_dflash(Card &card) {
   card.df = std::make_unique<DfCard>();
+  DfCard &D = *card.df;
+  D.vocab = df_vocab_.slice(card.vocab0, card.vocab_n);
+  if (!df_vocab_.ids.empty() && D.vocab.count)
+    D.token_ids = upload<uint32_t>(card, df_vocab_.ids.data() + D.vocab.offset, D.vocab.count * sizeof(uint32_t));
   const shared::DflashFile file(opt_.draft_dir, kDfShape);
   constexpr size_t splits = (DF_WINDOW + STEP_MAX_RUN + 63) / 64;
   const size_t part_floats = (size_t)(DF_H / card.C) * splits * (DF_D + 2);
+  if (shared::mxfp4_head::enabled_by_env() && df_vocab_.ids.empty() &&
+      shared::mxfp4_head::compatible(card.vocab_n, card.head.K)) {
+    const auto &ow = src("output.weight");
+    const size_t rows = card.vocab_n, K = card.head.K;
+    std::vector<float> tmp(rows * K);
+    auto to_float = ggml_get_type_traits((ggml_type)ow.type)->to_float;
+    const size_t bpr = ow.row_bytes();
+    for (size_t r = 0; r < rows; ++r)
+      to_float(ow.data + (card.vocab0 + r) * bpr, tmp.data() + r * K, int64_t(K));
+    std::vector<uint8_t> packed(shared::mxfp4_head::packed_bytes(uint32_t(rows), uint32_t(K)));
+    shared::mxfp4_head::quantize_f32(tmp.data(), uint32_t(rows), uint32_t(K), packed.data());
+    D.mxfp4_head = upload<uint8_t>(card, packed.data(), packed.size());
+  }
   shared::df_load_card<float, DF_LAYERS>(
-      *card.df, file, kDfShape, card.c, card.C, DF_RING, opt_.slots, part_floats,
+      D, file, kDfShape, card.c, card.C, DF_RING, opt_.slots, part_floats,
       [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); });
 }
 
@@ -190,10 +209,21 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   L.launch(df("df_norm_head"), {D.h, D.norm, pl, D.hn}, W, 1, 1, 256);
   const uint32_t units = E / 32 * Wh, gs = E;
   L.launch(head("quantize_a8"), {D.hn, gs, gs, Wh, card.xa8}, (units + 3) / 4, 1, 1, 64);
-  matvec(L, card, card.head, card.xa8, card.logits, Wh, nhead);
+  if (df_vocab_.ids.empty() && D.mxfp4_head) {
+    shared::mxfp4_head::launch_a8(L, *lib_, card.dev, D.mxfp4_head, card.vocab_n, E, card.xa8, Wh, card.logits);
+  } else if (df_vocab_.ids.empty()) {
+    matvec(L, card, card.head, card.xa8, card.logits, Wh, nhead);
+  } else if (D.vocab.count) {
+    const auto &m = card.head;
+    const uint32_t lanes = model_ops::lanes_for(m.type, m.K), group = 4 * (lib_->arch(card.dev).vector_sg / lanes);
+    L.launch(kernel(card.dev, mv_module(m.type, lanes, Wh), "matvec_indexed"),
+             {m.p, m.rows, m.bpr, card.xa8, m.K, (uint32_t)a8_bytes(m.K), nhead, card.logits, card.vocab_n,
+              card.grids, D.token_ids, card.vocab0, D.vocab.count},
+             (D.vocab.count + group - 1) / group, 1, 1, 64);
+  }
   uint32_t *ti = dtop_idx_ + (size_t)c * STEP_MAX_ROWS * opt_.candidates;
   float *tv = dtop_val_ + (size_t)c * STEP_MAX_ROWS * opt_.candidates;
-  L.launch(head("topk_rows"), {card.logits, card.vocab_n, card.vocab_n, opt_.candidates, card.vocab0, nhead, ti, tv,
+  L.launch(head("topk_rows"), {card.logits, card.vocab_n, D.vocab.count, opt_.candidates, D.vocab.offset, nhead, ti, tv,
                                dtop_n_ + (size_t)c * STEP_MAX_ROWS},
            Wh, 1, 1, 1024);
   L.close();
@@ -248,7 +278,8 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
       [&](uint32_t c, uint32_t ctx_width) -> ze::List & { return *group_card(lg, c).df->ctx_lists.at(ctx_width); },
       [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & {
         return *group_card(lg, c).df->block_lists.at(key);
-      });
+      },
+      [&](uint32_t raw) { return (int32_t)df_vocab_.token(raw); });
 }
 
 void Model::df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) {

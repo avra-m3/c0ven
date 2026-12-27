@@ -36,16 +36,25 @@ void decay_routing(std::span<float> use, SwapPolicy policy) {
 }
 
 std::vector<SwapChoice> choose_swaps(uint32_t layers, uint32_t experts, std::span<const float> use,
-                                     std::span<const LayerSlots> state, uint32_t max_swaps, SwapPolicy policy) {
+                                     std::span<const LayerSlots> state, uint32_t max_swaps, SwapPolicy policy,
+                                     std::span<const uint8_t> eligible_in) {
   if (state.size() != layers) throw std::invalid_argument("choose_swaps: state size mismatch");
   validate_state(experts, use, state);
+  if (!eligible_in.empty() && eligible_in.size() != (size_t)layers * experts)
+    throw std::invalid_argument("choose_swaps: eligible_in size mismatch");
   if (!max_swaps) return {};
   std::vector<std::pair<float, SwapChoice>> all;
   for (uint32_t l = 0; l < layers; l++) {
     const float *u = &use[(size_t)l * experts];
     const auto slots = state[l].slot_of;
     std::vector<uint32_t> in, out;
-    for (uint32_t e = 0; e < experts; e++) (slots[e] < 0 ? in : out).push_back(e);
+    for (uint32_t e = 0; e < experts; e++) {
+      if (slots[e] < 0) {
+        if (eligible_in.empty() || eligible_in[(size_t)l * experts + e]) in.push_back(e);
+      } else {
+        out.push_back(e);
+      }
+    }
     std::sort(in.begin(), in.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
     std::sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] < u[b] : a < b; });
     for (uint32_t n = 0; n < in.size() && n < out.size() && n < max_swaps; n++) {

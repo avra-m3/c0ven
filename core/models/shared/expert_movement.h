@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace engine::shared {
@@ -63,7 +64,8 @@ void decay_routing(std::span<float> use, SwapPolicy policy = {});
 // Pick up to `max_swaps` (in, out) pairs across all layers where the hottest uncached expert beats the coldest
 // cached expert under `policy`, ordered by descending score margin (stable tie-break by layer/id).
 std::vector<SwapChoice> choose_swaps(uint32_t layers, uint32_t experts, std::span<const float> use,
-                                     std::span<const LayerSlots> state, uint32_t max_swaps, SwapPolicy policy = {});
+                                     std::span<const LayerSlots> state, uint32_t max_swaps, SwapPolicy policy = {},
+                                     std::span<const uint8_t> eligible_in = {});
 
 // Choose which layers give up `want_blocks[g]` dynamic VM blocks in each group `g` by evicting the coldest
 // cached experts first (ties break to the layer keeping more cached experts).
@@ -83,5 +85,40 @@ std::vector<RefillChoice> plan_cache_refills(uint32_t experts, std::span<const s
 // unmapping the tail blocks of a layer's cache. Returns each moved expert's ID alongside its source and dest slots.
 std::vector<SlotMove> compact_evicted_slots(uint32_t old_slots, uint32_t new_slots, std::span<const int32_t> slot_of,
                                             std::span<const uint32_t> victims);
+
+
+// Unified 2-tier (GPU/host) and 3-tier (GPU/host/disk) expert placement descriptor for swap planning.
+enum class ExpertTier : uint8_t { gpu, host, disk };
+
+struct SwapTables {
+  std::vector<int32_t> slot_of;
+  std::vector<uint8_t> eligible_in;
+  std::vector<std::span<const int32_t>> spans;
+  std::vector<LayerSlots> state;
+};
+
+// Build dense slot_of spans, LayerSlots views, and eligible_in mask (host-tier experts only) from a model's residency
+// callback `entry(layer, expert) -> std::pair<ExpertTier, int32_t>`.
+template <class EntryFn>
+SwapTables build_swap_tables(uint32_t layers, uint32_t experts, EntryFn &&entry) {
+  SwapTables out;
+  out.slot_of.assign(size_t(layers) * experts, -1);
+  out.eligible_in.assign(size_t(layers) * experts, 0);
+  out.spans.resize(layers);
+  out.state.resize(layers);
+  for (uint32_t l = 0; l < layers; ++l) {
+    const size_t base = size_t(l) * experts;
+    for (uint32_t e = 0; e < experts; ++e) {
+      const auto [tier, slot] = entry(l, e);
+      if (tier == ExpertTier::gpu)
+        out.slot_of[base + e] = slot;
+      else if (tier == ExpertTier::host)
+        out.eligible_in[base + e] = 1;
+    }
+    out.spans[l] = std::span<const int32_t>(out.slot_of.data() + base, experts);
+    out.state[l] = LayerSlots{0, 0, out.spans[l], {}};
+  }
+  return out;
+}
 
 }  // namespace engine::shared

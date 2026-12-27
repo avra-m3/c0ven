@@ -409,6 +409,7 @@ def model_memory(
     split_of: Callable[[str], SplitKind],
     working: Mapping[int, int],
     *,
+    draft: Path | None = None,
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
     replicate_ple_history: bool = False,
@@ -421,6 +422,7 @@ def model_memory(
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and
     checkpoints a full PLE history. `dflash_value_bytes` is the size of each DFlash ring element.
+    The optional `draft` path locates the DFlash vocabulary map, which disables the MXFP4 head.
     A positive `resident_block_bytes` enables full KV residency for a single group and gives the VM block size
     for its expert cache. Raise ValueError for an unsupported card count."""
     if not 1 <= cards <= MAX_CARDS:
@@ -447,6 +449,18 @@ def model_memory(
         (1536 * MIB if "fc.weight" in shapes else 2048 * MIB) if shapes else 0
     )
     groups = plan_groups(cards, card_vram, table.layers, head_draft, widths_use)
+    last_width = groups[-1].w
+    draft_weights = draft_per_card(shapes, last_width, mtp_expert_bytes=mtp_expert_bytes)
+    if (
+        "fc.weight" in shapes
+        and os.environ.get("ENGINE_DFLASH_MXFP4_HEAD") == "1"
+        and not (draft and (draft / "draft-vocab.u32").exists())
+    ):
+        # The draft head is a second copy of output.weight. Each group of 32 values has one scale byte.
+        width, vocab = table.by_name()["output.weight"].shape
+        rows = vocab // last_width
+        if rows % 32 == 0 and width % 32 == 0:
+            draft_weights += rows * (width // 32) * 17
     # Each rank holding layer 1 keeps the full history, even when the group splits its weights.
     ple_copies = cards if replicate_ple_history else sum(g.w for g in groups if g.l0 <= 1 < g.l1)
     checkpoint_bytes = kinds.count(LayerKind.DELTANET) * gdn_state + ple_copies * ple_state
@@ -482,7 +496,7 @@ def model_memory(
             staging_per_uncached=STAGED_LAYERS * max(slot_bytes),
             resident_expert_bytes=full_cache,
             weights_per_card=sum(bytes_per_card(t, cards, split_of) for t in table.tensors),
-            draft_per_card=draft_per_card(shapes, cards, mtp_expert_bytes=mtp_expert_bytes),
+            draft_per_card=draft_weights,
             working_per_card=CORE_RESERVE + working[cards],
             layers=table.layers,
             experts=experts,
@@ -524,7 +538,7 @@ def model_memory(
             elif (t.category is Category.HEAD and is_last) or (t.category is Category.EMBEDDING and grp.g == 0):
                 w_bytes += bytes_per_card(t, w, split_of)
         card_weights.append(w_bytes)
-        card_draft.append(draft_per_card(shapes, w, mtp_expert_bytes=mtp_expert_bytes) if is_last else 0)
+        card_draft.append(draft_weights if is_last else 0)
         card_working.append(CORE_RESERVE + working[w])
         card_staging.append(STAGED_LAYERS * max(_stage_bytes(table, layer, w) for layer in range(grp.l0, grp.l1)))
         card_attn.append(sum(1 for layer in range(grp.l0, grp.l1) if kinds[layer] is LayerKind.ATTENTION))

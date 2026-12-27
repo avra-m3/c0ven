@@ -8,6 +8,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -19,6 +20,7 @@
 #include "models/nemochonk/misses.h"
 #include "models/nemochonk/pair.h"
 #include "models/nemochonk/staging.h"
+#include "models/shared/expert_movement.h"
 #include "models/shared/split_decode.h"
 
 namespace engine::nemochonk {
@@ -201,6 +203,9 @@ struct Moe::Impl {
   float *host = b.alloc<float>(K * D, true);
   std::unique_ptr<RouteCounts> routes;
   uint32_t *draft_slots = nullptr;
+  std::vector<float> *use_ = nullptr, *prompt_use_ = nullptr;
+  uint8_t *swap_stage_ = nullptr;
+  std::array<std::vector<uint8_t *>, layers> free_host_;
   std::array<const uint8_t *, 2> draft_cache{};
   uint32_t full_stage_slots = 0;
   struct Prefetch {
@@ -239,6 +244,9 @@ struct Moe::Impl {
               p.cache[1] = e.data1;
             }
           }
+          // A VM layer with no resident expert can gain slot zero after the list is recorded.
+          if (w.vm_backed() && !p.cache[0])
+            for (unsigned c = 0; c < 2; ++c) p.cache[c] = w.vm_cache_regions(c).at(i).va;
           max_host = std::max(max_host, hcount);
           max_disk = std::max(max_disk, dcount);
         }
@@ -349,6 +357,14 @@ struct Moe::Impl {
     prefetched.active = true;
   }
 
+  void note_routes(std::span<const ResidentExpert> entries, uint32_t n, bool prompt) {
+    auto *counts = prompt ? prompt_use_ : use_;
+    if (!counts) return;
+    // Routing scores follow placement order, not the model's layer numbers.
+    const auto i = uint32_t((entries.data() - weights.experts.data()) / N);
+    shared::note_routing_ids(*counts, i, N, ids, n * K, 1.0f);
+  }
+
   MoeTimes run_prefetched(uint32_t layer, uint32_t n, std::span<const IO> io) {
     const auto start = Clock::now();
     prefetched.active = false;
@@ -452,6 +468,7 @@ struct Moe::Impl {
       t.staged_gpu_ms = std::max(t.staged_gpu_ms, staged);
       t.gpu_ms = std::max(t.gpu_ms, (t.gpu ? elapsed(lane(c).ts) : 0) + staged);
     }
+    note_routes(entries, n, true);
     if (routes) {
       auto &rows = routes->layers[layer];
       for (uint32_t j = 0; j < n * K; ++j) ++rows.prompt[ids[j]];
@@ -629,6 +646,7 @@ struct Moe::Impl {
     }
     t.gpu_ms += t.staged_gpu_ms;
     if (!prompt) measure_misses(t, stats, launch, join);
+    if (!draft) note_routes(entries, n, prompt);
     if (routes) {
       auto &rows = routes->layers[layer];
       auto &selected = prompt ? rows.prompt : rows.decode;
@@ -780,6 +798,7 @@ double Moe::service(Pair &chain) {
       } else {
         ++t.gpu;
       }
+      if (m.use_) shared::note_routing_ids(*m.use_, i, N, &p.ids[j], 1, 1.0f);
       if (m.routes) ++m.routes->layers[e.layer].decode[id];
     }
     if (n) {
@@ -899,6 +918,169 @@ void Moe::prefetch_gate(ze::List &list, uint32_t card, uint32_t layer, uint32_t 
 
 void Moe::prefetch_stage(uint32_t layer, uint32_t rows) {
   impl_->prefetch_stage(layer, rows);
+}
+
+
+void Moe::enable_routing(std::vector<float> *use, std::vector<float> *prompt_use) {
+  impl_->use_ = use;
+  impl_->prompt_use_ = prompt_use;
+}
+
+void Moe::swap_experts(uint32_t layer_idx, uint32_t in_id, uint32_t out_id) {
+  auto &m = *impl_;
+  if (layer_idx >= layers || in_id >= N || out_id >= N)
+    throw std::invalid_argument("invalid Nano swap indices");
+  const size_t off = size_t(layer_idx) * N;
+  if (m.weights.experts.size() < off + N)
+    throw std::invalid_argument("missing Nano layer experts");
+  auto &in_e = m.weights.experts[off + in_id];
+  auto &out_e = m.weights.experts[off + out_id];
+  if (in_e.tier != Tier::host || out_e.tier != Tier::gpu || in_e.layer != out_e.layer)
+    throw std::invalid_argument("Nano swap requires host incoming and GPU outgoing experts in the same layer");
+  if (!m.swap_stage_) m.swap_stage_ = m.b.alloc<uint8_t>(Experts::slot_bytes, true);
+  const bool dual = m.second.has_value();
+  const size_t part = dual ? Experts::slot_bytes / 2 : Experts::slot_bytes;
+  uint8_t *gpu0 = out_e.data, *gpu1 = out_e.data1, *host_ptr = in_e.data;
+  const uint32_t slot = out_e.slot;
+  auto &c0 = m.first.stage.copy;
+  if (dual) {
+    auto &c1 = m.second->stage.copy;
+    c0.copy(m.swap_stage_, gpu0, part);
+    c1.copy(m.swap_stage_ + part, gpu1, part);
+    c0.synchronize();
+    c1.synchronize();
+    c0.copy(gpu0, host_ptr, part);
+    c1.copy(gpu1, host_ptr + part, part);
+    c0.synchronize();
+    c1.synchronize();
+  } else {
+    c0.copy(m.swap_stage_, gpu0, part);
+    c0.synchronize();
+    c0.copy(gpu0, host_ptr, part);
+    c0.synchronize();
+  }
+  std::memcpy(host_ptr, m.swap_stage_, Experts::slot_bytes);
+  in_e.tier = Tier::gpu;
+  in_e.slot = slot;
+  in_e.data = gpu0;
+  in_e.data1 = gpu1;
+  out_e.tier = Tier::host;
+  out_e.slot = UINT32_MAX;
+  out_e.data = host_ptr;
+  out_e.data1 = nullptr;
+  if (m.packets) {
+    m.packets[layer_idx].slots[in_id] = slot;
+    m.packets[layer_idx].slots[out_id] = UINT32_MAX;
+  }
+}
+
+
+uint32_t Moe::free_host_slots(uint32_t layer_idx) const {
+  return uint32_t(impl_->free_host_.at(layer_idx).size());
+}
+
+void Moe::refill_expert(uint32_t layer_idx, uint32_t expert_id, uint32_t slot) {
+  auto &m = *impl_;
+  if (layer_idx >= layers || expert_id >= N || slot >= N)
+    throw std::invalid_argument("invalid Nano refill indices");
+  const size_t off = size_t(layer_idx) * N;
+  auto &e = m.weights.experts[off + expert_id];
+  if (e.tier != Tier::host || !e.data)
+    throw std::invalid_argument("Nano refill requires a host-tier expert");
+  const bool dual = m.second.has_value();
+  const size_t part = dual ? Experts::slot_bytes / 2 : Experts::slot_bytes;
+  uint8_t *host_ptr = e.data;
+  auto r0 = m.weights.vm_cache_regions(0).at(layer_idx);
+  uint8_t *gpu0 = r0.va + size_t(slot) * part;
+  uint8_t *gpu1 = nullptr;
+  auto &c0 = m.first.stage.copy;
+  if (dual) {
+    auto r1 = m.weights.vm_cache_regions(1).at(layer_idx);
+    gpu1 = r1.va + size_t(slot) * part;
+    auto &c1 = m.second->stage.copy;
+    c0.copy(gpu0, host_ptr, part);
+    c1.copy(gpu1, host_ptr + part, part);
+    c0.synchronize();
+    c1.synchronize();
+  } else {
+    c0.copy(gpu0, host_ptr, part);
+    c0.synchronize();
+  }
+  m.free_host_[layer_idx].push_back(host_ptr);
+  e.tier = Tier::gpu;
+  e.slot = slot;
+  e.data = gpu0;
+  e.data1 = gpu1;
+  if (m.packets) m.packets[layer_idx].slots[expert_id] = slot;
+}
+
+void Moe::evict_expert(uint32_t layer_idx, uint32_t expert_id) {
+  auto &m = *impl_;
+  if (layer_idx >= layers || expert_id >= N)
+    throw std::invalid_argument("invalid Nano evict indices");
+  const size_t off = size_t(layer_idx) * N;
+  auto &e = m.weights.experts[off + expert_id];
+  if (e.tier != Tier::gpu || m.free_host_[layer_idx].empty())
+    throw std::invalid_argument("Nano evict requires a GPU expert and a reserved host arena slot");
+  uint8_t *host_ptr = m.free_host_[layer_idx].back();
+  m.free_host_[layer_idx].pop_back();
+  const bool dual = m.second.has_value();
+  const size_t part = dual ? Experts::slot_bytes / 2 : Experts::slot_bytes;
+  auto &c0 = m.first.stage.copy;
+  if (dual) {
+    auto &c1 = m.second->stage.copy;
+    c0.copy(host_ptr, e.data, part);
+    c1.copy(host_ptr + part, e.data1, part);
+    c0.synchronize();
+    c1.synchronize();
+  } else {
+    c0.copy(host_ptr, e.data, part);
+    c0.synchronize();
+  }
+  e.tier = Tier::host;
+  e.slot = UINT32_MAX;
+  e.data = host_ptr;
+  e.data1 = nullptr;
+  if (m.packets) m.packets[layer_idx].slots[expert_id] = UINT32_MAX;
+}
+
+void Moe::move_expert_slot(uint32_t layer_idx, uint32_t from_slot, uint32_t to_slot) {
+  auto &m = *impl_;
+  if (layer_idx >= layers || from_slot >= N || to_slot >= N)
+    throw std::invalid_argument("invalid Nano slot move indices");
+  if (from_slot == to_slot) return;
+  const size_t off = size_t(layer_idx) * N;
+  ResidentExpert *mover = nullptr;
+  for (uint32_t id = 0; id < N; ++id) {
+    auto &e = m.weights.experts[off + id];
+    if (e.tier == Tier::gpu && e.slot == from_slot) {
+      mover = &e;
+      break;
+    }
+  }
+  if (!mover) throw std::runtime_error("Nano move_expert_slot: source slot empty");
+  const bool dual = m.second.has_value();
+  const size_t part = dual ? Experts::slot_bytes / 2 : Experts::slot_bytes;
+  auto r0 = m.weights.vm_cache_regions(0).at(layer_idx);
+  uint8_t *dst0 = r0.va + size_t(to_slot) * part;
+  uint8_t *dst1 = nullptr;
+  auto &c0 = m.first.stage.copy;
+  if (dual) {
+    auto r1 = m.weights.vm_cache_regions(1).at(layer_idx);
+    dst1 = r1.va + size_t(to_slot) * part;
+    auto &c1 = m.second->stage.copy;
+    c0.copy(dst0, mover->data, part);
+    c1.copy(dst1, mover->data1, part);
+    c0.synchronize();
+    c1.synchronize();
+  } else {
+    c0.copy(dst0, mover->data, part);
+    c0.synchronize();
+  }
+  mover->slot = to_slot;
+  mover->data = dst0;
+  mover->data1 = dst1;
+  if (m.packets) m.packets[layer_idx].slots[mover->id] = to_slot;
 }
 
 }  // namespace engine::nemochonk

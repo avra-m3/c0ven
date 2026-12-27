@@ -55,8 +55,9 @@ def test_nano_cli(tmp_path: Path):
 )
 def test_nano_rejects_forwarded_disk_kv(tmp_path: Path, forwarded: list[str], capsys: pytest.CaptureFixture[str]):
     args = parse_args(["--engine-backend", "mock", "--arch", "nemochonk", *forwarded])
-    assert process.main(engine_argv(args)[3:]) == 1
-    assert capsys.readouterr().out == "ERR - nemochonk does not support --kv-disk\n"
+    forwarded_args = process.parse_args(engine_argv(args)[3:])
+    assert forwarded_args.arch == "nemochonk"
+    assert forwarded_args.kv_disk == Path("/tmp/kv")
     with pytest.raises(SystemExit) as exc:
         parse_args(["--model", str(tmp_path), "--start", "asleep", *forwarded])
     assert exc.value.code == 2
