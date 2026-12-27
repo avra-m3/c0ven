@@ -21,11 +21,13 @@
 #include "api/drafter.h"
 #include "load/safetensors.h"
 #include "load/routing.h"
+#include "models/shared/dflash_loader.h"
 #include "models/shared/expert_movement.h"
 #include "models/shared/kv_share_vm.h"
 #include "models/shared/mtp_drafter.h"
 #include "models/shared/mxfp4_head.h"
 #include "models/nemochonk/checkpoints.h"
+#include "models/nemochonk/dflash.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
 #include "models/nemochonk/gemm.h"
@@ -141,6 +143,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   };
   std::vector<History> history;
   bool serve_draft = false;
+  std::unique_ptr<Dflash> dflash_;
   std::unique_ptr<Drafter> drafter_;
   std::vector<StepIn> captured;
   StepPlan feedback{};
@@ -152,7 +155,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   std::mutex audit_mutex;
   std::vector<Mixers::StateHash> audit_before;
   std::unique_lock<std::mutex> audit_lock() {
-    if (audit_before.empty() && history.empty()) return {};
+    if (audit_before.empty() && history.empty() && !dflash_) return {};
     return std::unique_lock<std::mutex>(audit_mutex);
   }
 
@@ -416,7 +419,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       auto &slot_pair = is_sparse ? sparse_decode_cache[batch->window ? 1 : 0][n - 1][sbucket.index]
                                   : decode_cache[batch->window ? 1 : 0][n - 1];
       if (slot_pair) {
-        if (!history.empty()) {
+        if (!history.empty() || dflash_) {
           for (uint32_t i = 0; i < n; ++i)
             captured.push_back({batch->rows[i].slot, batch->rows[i].pos, tokens[i]});
         }
@@ -525,6 +528,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
           }
           if (!norm_ready)
             h.read(q, n, d.residual, base + "_connection.reader", base + "_norm", nullptr, d.norm);
+          if (dflash_ && tag == '*') dflash_->capture(q, h.card, i, d.norm, n, uint32_t(captured.size()));
           if (tag != '-') return;
           FFN dense{lib, weights, h.card};
           if (!pair) return dense.record(q, i, false, n, d.counts, d.norm, d.scratch, d.block);
@@ -620,14 +624,17 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (chain && (routed != Moe::layers || round > Moe::rounds)) throw std::runtime_error("invalid Nano schedule");
     // The prompt head normally collapses only the last row. Capture every shifted
     // pair's source while the three target streams are still live.
-    const bool capture = !history.empty();
+    const bool capture = !history.empty() || dflash_;
     if (capture) {
       const auto offset = captured.size();
       for (uint32_t i = 0; i < n; ++i)
         captured.push_back({batch ? batch->rows[i].slot : slot, batch ? batch->rows[i].pos : pos + i, tokens[i]});
       record([&](ze::List &q, Lane &d, const Connections &h) {
         h.read(q, n, d.residual, "wide_residual_readout", "norm", d.collapsed, d.norm);
-        q.copy(d.target + offset * E, d.norm, n * hidden_bytes);
+        if (dflash_)
+          dflash_->capture(q, h.card, Dflash::taps.back(), d.norm, n, uint32_t(offset));
+        else
+          q.copy(d.target + offset * E, d.norm, n * hidden_bytes);
       });
     }
     if (chain)
@@ -935,7 +942,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   }
 
   void begin_capture() {
-    if (history.empty()) return;
+    if (history.empty() && !dflash_) return;
     for (auto &h : history) h.captured = false;
     captured.clear();
     feedback = {};
@@ -1167,7 +1174,11 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       if (pattern[i] == 'E') moe_writers.at(mw++) = i;
     if (!weights.draft_experts.empty()) history.resize(o.slots);
     serve_draft = !o.draft_dir.empty();
-    if (serve_draft) {
+    if (serve_draft && !draft) {
+      dflash_ = std::make_unique<Dflash>(rt, lib, weights, o);
+      drafter_ = std::make_unique<shared::DflashDrafter>(*dflash_, o.slots, o.max_ctx, V, Dflash::taps,
+                                                         shared::DfFeature::attention_input, 0.5, Dflash::window);
+    } else if (serve_draft) {
       // Nano::publish() already fills non-terminal prompt pairs, and mapped pages bound each slot.
       shared::MtpPolicy policy{};
       policy.default_tokens = 3;
@@ -1281,6 +1292,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     mixers_.reset();
     moe_.reset();
     for (uint32_t c = 0; c < load.cards; ++c) lanes[c].release_device(rt);
+    if (dflash_) dflash_->release_device();
     weights.release_device(rt);
     if (share_)
       for (uint32_t c = 0; c < load.cards; ++c) rt.free_card(c);
@@ -1294,6 +1306,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     asleep_ = true;
   }
   void allocate_device(bool first) {
+    if (!first && dflash_) dflash_->reload_device();
     const size_t rows = HeadBuffers<E>::padded_rows(capacity);
     const size_t tiles = (rows + ffn_tile - 1) / ffn_tile;
     const bool peer = lib.peer_access();
@@ -1302,7 +1315,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       active_pair = &*pair;
     }
     mixers_.emplace(rt, lib, weights, context, std::max<uint32_t>(kRows, capacity), uint32_t(slots.size()),
-                    opt_kv_pages_, share_);
+                    opt_kv_pages_, share_, dflash_ != nullptr);
     kv_pages_cached_ = mixers_->kv_pages();
     pages_per_slot_cached_ = mixers_->pages_per_slot();
     moe_.emplace(rt, Router{hc, routed_scale_}, weights, std::max<uint32_t>(kRows, capacity), cpu_threads_);
@@ -1357,7 +1370,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         d.deferred = bf(slots.size() * E);
         for (auto &hidden : d.draft_hidden) hidden = bf(kRows * E);
       }
-      if (serve_draft) {
+      if (serve_draft && !dflash_) {
         const uint32_t width = V / rt.ncards();
         d.draft_head = static_cast<uint8_t *>(rt.alloc_device(h.card, shared::mxfp4_head::packed_bytes(width, E)));
         d.device_ptrs.push_back(d.draft_head);
@@ -1370,7 +1383,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       d.ffn_counts = u32(tiles);
       d.one = u32(1);
       q.copy(d.one, &single, 4);
-      const auto writers = !weights.draft_experts.empty() ? kRows :
+      const auto writers = !weights.draft_experts.empty() || (pair && dflash_) ? kRows :
                            pair ? std::min<uint32_t>(uint32_t(slots.size()), kRows) : 1u;
       d.logits = fp(writers * V / load.cards);
       if (first) {
@@ -1453,7 +1466,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     require_awake();
     if (!rows || !n || n > kRows) throw std::invalid_argument("invalid Nano step");
     if (verifying) throw std::invalid_argument("uncommitted Nano verification");
-    if (window && !prompt && weights.draft_experts.empty()) unsupported();
+    if (window && !prompt && !dflash_ && weights.draft_experts.empty()) unsupported();
     std::array<int32_t, kRows> tokens;
     CommitPlan plan{};
     for (uint32_t i = 0; i < n;) {
@@ -1494,12 +1507,14 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
           const auto mode = i + 1 == plan.nruns ? input : StepInput::prompt_prefix;
           forward(r.slot, r.pos0, tokens.data() + r.row0, r.n, mode, result);
         } else {
-          for (uint32_t j = 0; j < r.n; ++j)
+          for (uint32_t j = 0; j < r.n; ++j) {
             forward(r.slot, r.pos0 + j, tokens.data() + r.row0 + j, 1, input, result);
+            if (window) mixers_->save_verification_row(r.slot, r.row0 + j);
+          }
         }
       }
     }
-    if (window && !history.empty()) verifying = plan.nruns;
+    if (window && (!history.empty() || dflash_)) verifying = plan.nruns;
     for (uint32_t i = 0; i < plan.nruns; ++i) {
       const auto &r = plan.runs[i];
       auto &s = slots[r.slot];
@@ -1732,7 +1747,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   }
   uint32_t mtp_end(uint32_t slot) override { return draft_end(slot); }
   // NativeDraft (model.h): also exposed via shared::MtpDrafter above.
-  bool drafting() const override { return serve_draft; }
+  bool drafting() const override { return serve_draft && !dflash_; }
   uint32_t draft_end(uint32_t slot) override {
     auto lock = audit_lock();
     return std::min(context, uint32_t(history.at(slot).pages.size()) * KV_PAGE_CELLS);
@@ -1895,13 +1910,16 @@ static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &
 }
 
 std::unique_ptr<Model> open_gguf(const std::string &path, const Options &opt) {
-  return build(target_params(), opt, !opt.draft_dir.empty(), [&] { return load_gguf(path, opt.draft_dir); });
+  const bool mtp = !opt.draft_dir.empty() && !std::filesystem::is_directory(opt.draft_dir);
+  if (!mtp && !opt.draft_dir.empty() && !shared::is_dflash_dir(opt.draft_dir))
+    throw std::invalid_argument("Nano requires a GGUF MTP file or a DFlash 2 directory");
+  return build(target_params(), opt, mtp, [&] { return load_gguf(path, mtp ? opt.draft_dir : ""); });
 }
 
 std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) {
-  const bool draft = !opt.draft_dir.empty();
-  if (draft && !std::filesystem::equivalent(src.directory, opt.draft_dir))
-    throw std::invalid_argument("Nano MTP requires the target checkpoint directory");
+  const bool draft = !opt.draft_dir.empty() && std::filesystem::equivalent(src.directory, opt.draft_dir);
+  if (!draft && !opt.draft_dir.empty() && !shared::is_dflash_dir(opt.draft_dir))
+    throw std::invalid_argument("Nano requires its target MTP or a DFlash 2 directory");
   return build(src, opt, draft);
 }
 
