@@ -204,18 +204,17 @@ GgufModel::GgufModel(const std::string &path, Mxfp4 mxfp4) {
   } else {
     paths_.push_back(path);
   }
+  maps_ = std::vector<Map>(paths_.size());
   for (uint32_t i = 0; i < paths_.size(); i++) open_shard(paths_[i], i, mxfp4);
 }
 
-GgufModel::~GgufModel() {
-  for (auto &m : maps_) {
-    if (m.base) munmap(m.base, m.size);
-    if (m.fd >= 0) close(m.fd);
-  }
+GgufModel::Map::~Map() {
+  if (base) munmap(base, size);
+  if (fd >= 0) close(fd);
 }
 
 void GgufModel::open_shard(const std::string &path, uint32_t shard, Mxfp4 mxfp4) {
-  Map &map = maps_.emplace_back();
+  Map &map = maps_.at(shard);
   map_file(path, map.fd, map.base, map.size);
   const uint8_t *base = static_cast<const uint8_t *>(map.base);
   uint64_t n_tensors, n_kv;

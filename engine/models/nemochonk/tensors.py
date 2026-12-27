@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from engine.models.nemochonk.gguf import gguf_draft, gguf_planes
-from engine.safetensors import Index, Tensor, is_safetensors, read_headers, read_index, read_json
+from engine.safetensors import Index, Tensor, index_path, is_safetensors, read_headers, read_index, read_json
 
 LAYER_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
 # The target and MTP use the same attention kernels (core/models/nemochonk/weights.cpp).
@@ -291,8 +291,21 @@ def _classify(
     return tuple(classified[t.name] for t in headers)
 
 
+def same_checkpoint(model: Path, draft: Path) -> bool:
+    """Whether draft names the target directory, its index or one of its indexed shards.
+    Raise OSError or ValueError for an unreadable or invalid target index."""
+    root = model if model.is_dir() else model.parent
+    if draft.is_dir():
+        return root.resolve() == draft.resolve()
+    if root.resolve() != draft.parent.resolve():
+        return False
+    if draft.name == index_path(model).name:
+        return True
+    return any(draft.name == path.name for path in read_index(model).shard_paths)
+
+
 def read_table(model: Path, *, draft: bool | Path = False) -> TensorTable:
-    """Read safetensors or GGUF. A true draft selects automatic MTP; a path selects the companion GGUF.
+    """Read safetensors or GGUF. A true draft selects automatic MTP; a path names the checkpoint or companion.
     Raise ValueError for invalid or incomplete requested weights, OSError on I/O."""
     if not is_safetensors(model):
         head = draft if isinstance(draft, Path) else gguf_draft(model, LAYER_PATTERN) if draft else None
@@ -302,7 +315,7 @@ def read_table(model: Path, *, draft: bool | Path = False) -> TensorTable:
         params = {**_NANO, "max_position_embeddings": context}
         return TensorTable(paths, _classify(params, headers, bool(draft), gguf=True), params)
     if isinstance(draft, Path):
-        if draft.resolve() != model.resolve():
+        if not same_checkpoint(model, draft):
             raise ValueError("Nano requires the same checkpoint for target and draft")
         draft = True
     index, params = _checkpoint(model, draft=draft)
