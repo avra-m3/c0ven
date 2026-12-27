@@ -86,7 +86,8 @@ Vision::Vision(ze::Runtime &rt, HostPool &pool, const Options &opt)
     dst += span.bytes;
   }
   const size_t capacity = std::max(kRows, std::min(opt.prompt_chunk, opt.max_ctx));
-  stage_ = static_cast<uint16_t *>(rt.alloc_host(capacity * 3 * e * sizeof(uint16_t)));
+  const size_t words = capacity * 3 * tower_.output;
+  stage_ = {static_cast<uint16_t *>(rt.alloc_host(words * sizeof(uint16_t))), words};
 }
 
 void Vision::set(uint32_t slot, std::span<const Image> images) {
@@ -101,6 +102,7 @@ void Vision::set(uint32_t slot, std::span<const Image> images) {
 
 void Vision::place(uint32_t slot, uint32_t pos, uint32_t n, uint32_t streams, bool last_consumer, const Copy &copy) {
   const size_t width = tower_.output, stride = width * streams;
+  if (!stride || n > stage_.size() / stride) throw std::invalid_argument("invalid Nano projection span");
   for (auto &[im, rows] : images_.at(slot)) {
     const auto end = im.first + image_span(shape, im.frames, im.grid_h, im.grid_w);
     if (pos + n <= im.first || pos >= end) continue;
@@ -108,8 +110,8 @@ void Vision::place(uint32_t slot, uint32_t pos, uint32_t n, uint32_t streams, bo
       if (rows.empty()) rows = tower_.encode(im.pixels, im.grid_h, im.grid_w, workers_);
       const auto offset = start * stride;
       for (uint32_t i = 0; i < count * streams; ++i)
-        std::copy_n(rows.data() + (src + i / streams) * width, width, stage_ + offset + i * width);
-      copy(offset, stage_ + offset, count * stride * sizeof(uint16_t));
+        std::copy_n(rows.data() + (src + i / streams) * width, width, stage_.data() + offset + i * width);
+      copy(offset, stage_.data() + offset, count * stride * sizeof(uint16_t));
     });
     // Keep the projection for a split prompt and its shifted MTP pass. The final token is a delimiter.
     if (last_consumer && pos + n >= end - 1) std::vector<uint16_t>{}.swap(rows);

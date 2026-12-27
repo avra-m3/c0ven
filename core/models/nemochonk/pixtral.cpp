@@ -104,7 +104,7 @@ Rows attention(Pool &pool, const Rows &x, uint32_t d, uint32_t heads, const Rows
 
 std::vector<uint16_t> Pixtral::encode(const uint8_t *rgb, uint32_t gh, uint32_t gw, Pool &pool) const {
   const uint64_t patches = uint64_t(gh) * gw;
-  if (!rgb || !gh || !gw || gh % 2 || gw % 2 || patches > 4 * limit || !heads || width % (4 * heads))
+  if (!rgb || !gh || !gw || gh % 2 || gw % 2 || patches > 4 * limit || !width || !heads || width % (4 * heads))
     throw std::invalid_argument("invalid Pixtral grid or head width");
   constexpr float means[] = {.48145466f, .4578275f, .40821073f};
   constexpr float stds[] = {.26862954f, .26130258f, .27577711f};
