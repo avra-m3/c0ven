@@ -59,7 +59,7 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   if (!step && rows >= 2 && (uintptr_t(s.query) & 63u) == 0) {
     list.launch(kernel("index_scores_xmx"),
                 {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, rows, length, s.scores, cards, card},
-                (span + 63) / 64, (rows + 3) / 4, 1, 64);
+                (span + 63) / 64, (rows + 15) / 16, 1, 64);
   } else {
     list.launch(kernel("index_scores"),
                 {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, length, s.scores, cards, card, step},
