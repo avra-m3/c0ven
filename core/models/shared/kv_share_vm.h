@@ -102,7 +102,7 @@ class KvShareVm {
       for (size_t x = 0; x < kv_specs.size(); ++x) {
         const size_t want = kv_blocks_for(x, target_pages);
         if (card.kv[x].blocks.size() < want)
-          moved |= vm_resize_region(card.kv[x], card.spare, blk, want, remapper.ops(), "KvShareVm::grow_kv");
+          moved |= vm_resize_region(card.kv[x], card.spare, blk, want, remapper, "KvShareVm::grow_kv");
       }
     }
     return moved;
@@ -114,7 +114,7 @@ class KvShareVm {
       for (size_t x = 0; x < kv_specs.size(); ++x) {
         const size_t want = kv_blocks_for(x, target_pages);
         if (card.kv[x].blocks.size() > want)
-          moved |= vm_resize_region(card.kv[x], card.spare, blk, want, remapper.ops(), "KvShareVm::shrink_kv");
+          moved |= vm_resize_region(card.kv[x], card.spare, blk, want, remapper, "KvShareVm::shrink_kv");
       }
     }
     return moved;
@@ -146,7 +146,7 @@ class KvShareVm {
     for (const auto &ev : evicts) {
       for (auto &card : cards) {
         const size_t target = card.cache[ev.layer].blocks.size() - ev.take_blocks;
-        vm_resize_region(card.cache[ev.layer], card.spare, blk, target, remapper.ops(), "KvShareVm::evict");
+        vm_resize_region(card.cache[ev.layer], card.spare, blk, target, remapper, "KvShareVm::evict");
       }
     }
     grow_kv(target_pages);
@@ -172,7 +172,7 @@ class KvShareVm {
     bool moved = false;
     for (auto &card : cards) {
       if (card.cache[l].blocks.size() < target)
-        moved |= vm_resize_region(card.cache[l], card.spare, blk, target, remapper.ops(), "KvShareVm::map_cache");
+        moved |= vm_resize_region(card.cache[l], card.spare, blk, target, remapper, "KvShareVm::map_cache");
     }
     return moved;
   }
