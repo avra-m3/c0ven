@@ -308,6 +308,157 @@ def parse_check(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *args: str) -> 
     return run_check.call_args.args[0]  # type: ignore[reportAny]
 
 
+def test_control_reads_only_the_frozen_coding_history(tmp_path: Path):
+    read = check._control_request  # pyright: ignore[reportPrivateUsage]
+    body = {"messages": [{"role": "user", "content": "Review this change."}], "tools": []}
+    line = json.dumps(body).encode()
+    source = tmp_path / "requests.jsonl"
+    source.write_bytes(b"{}\n" + line + b"\n")
+    selection: check.Rec = {
+        "requests_sha256": check.sha256(source),
+        "cases": [
+            {"class": "short-tools", "turns": [{}]},
+            {"class": "reasoning-edit", "id": "edit", "turns": [{"input_sha256": hashlib.sha256(line).hexdigest()}]},
+        ],
+    }
+    (tmp_path / "workloads").mkdir()
+    (tmp_path / "workloads/selection.json").write_text(json.dumps(selection))
+    pid, request = read(str(source), tmp_path)
+    assert pid == "edit"
+    assert request == body | {"max_tokens": 128}
+    assert json.loads(check.request_bytes(request))["temperature"] == 0
+    source.write_bytes(line)
+    with pytest.raises(ValueError, match="frozen"):
+        read(str(source), tmp_path)
+
+
+def test_control_collects_single_request_work():
+    name = check.CONTROL
+    client = Client(0, run("A", {}), MagicMock())
+    recent = [{"request_id": f"1:{name}:edit:alone:1", "prompt_pieces": [20, 12]}]
+    snapshots: list[tuple[check.Rec, vm.Snapshot]] = [
+        ({}, vm.Snapshot("process", {"steps": 10})),
+        ({"recent": recent}, vm.Snapshot("process", {"steps": 137, "plan_hash": 8, "experts_cached": 5})),
+    ]
+    body: check.Body = {"max_tokens": 128, "messages": []}
+    with (
+        patch.object(client, "snapshot", side_effect=snapshots),
+        patch.object(check.http.client, "HTTPConnection") as connection,
+    ):
+        connection.return_value.getresponse.return_value = _response({"prompt_tokens": 32, "completion_tokens": 128})
+        run_scenario(name, client, {name: {"id": "edit", "body": body}}, ROOT)
+    assert len(client.run.requests) == 1
+    assert client.run.requests[0]["id"] == "edit"
+    work = client.run.work[name]
+    assert work["prompt_pieces"] == [20, 12]
+    assert work["plan_hash"] == 8
+    assert work["experts_cached"] == 5
+    assert work["deltas"]["steps"] == 127
+
+
+def test_control_refuses_overrides(monkeypatch: pytest.MonkeyPatch):
+    args = ["check.py", "--a", ".", "--out", ".", "--controlled-long", "long-255k", "--engine-arg=--draft-max=8"]
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit) as exc:
+        check.main()
+    assert exc.value.code == 2
+
+
+def test_control_uses_one_fresh_round_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    runner = parse_check(monkeypatch, tmp_path, "--controlled-long", "long-255k", "--pause", "0")
+    normal = parse_check(monkeypatch, tmp_path)
+    for arm in "AB":
+        args = runner.command(arm, "one-slot")
+        for flag in ("--no-draft", "--fixed-work", "--deterministic", "--checkpoints=0"):
+            assert f"--engine-arg={flag}" in args
+            assert f"--engine-arg={flag}" not in normal.command(arm, "one-slot")
+    assert check.CONTROL not in check.STANDARD
+    with (
+        patch.object(check, "_model"),
+        patch.object(check, "head", return_value="test"),
+        patch.object(check.Check, "served", autospec=True, side_effect=_control_leg) as serve,
+    ):
+        assert runner.main() == 0
+    assert serve.call_count == 4
+    assert [r.arm for r in runner.runs] == list("ABBA")
+    source = json.loads((ROOT / "reference/check/long-255k.json").read_text())
+    assert runner.messages[check.CONTROL]["body"] == check.file_body(source, 128)
+    summary = (runner.out / "summary.md").read_text()
+    assert "diagnostic only" in summary
+    assert "matching work" in summary
+    assert "First token" in summary
+    assert "Prompt, s" in summary
+    assert "Decode, tokens/s" in summary
+    assert not (runner.out / "pr.md").exists()
+
+
+def _control_leg(runner: check.Check, arm: str, config: str, scenarios: tuple[str, ...], **_: object):
+    assert config == "one-slot"
+    assert scenarios == (check.CONTROL,)
+    leg = run(arm, {check.CONTROL: 10.0})
+    leg.n = len(runner.runs) + 1
+    leg.config = config
+    leg.requests[0].update(id="long", prompt_tokens=32, sha="same", tokens=128, finish="length")
+    deltas: dict[str, int] = {k: 0 for k in verify_judge.WORK_COUNTERS}
+    deltas.update(
+        prompt_ns=900_000_000, prompt_rows=32, prompt_chunks=2, steps=127, draft_passes=127, swapped_out_pages=0
+    )
+    leg.work[check.CONTROL] = dict(plan_hash=1, experts_cached=1, deltas=deltas, prompt_pieces=[20, 12])
+    runner.runs.append(leg)
+    return leg
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("drafter", "dflash"),
+        ("lookup_drafts", 1),
+        ("layer_drafts", 1),
+        ("steps", 126),
+        ("sha", "different"),
+        ("tokens", 127),
+        ("plan_hash", 2),
+        ("prompt_pieces", [16, 16]),
+        ("prompt_ns", None),
+        ("swapped_out_pages", verify_judge.SWAP_RETRY),
+    ],
+)
+def test_control_rejects_changed_work_without_retry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, key: str, value: object
+):
+    runner = parse_check(monkeypatch, tmp_path, "--controlled-long", "long-255k")
+
+    def leg(*args: Any, **kwargs: Any):
+        r = _control_leg(*args, **kwargs)
+        if r.n == 2:
+            work = r.work[check.CONTROL]
+            if key == "drafter":
+                r.drafter = str(value)
+            elif key in r.requests[0]:
+                r.requests[0][key] = value
+            elif key in work:
+                work[key] = value
+            else:
+                work["deltas"][key] = value
+        return r
+
+    with (
+        patch.object(check, "_model"),
+        patch.object(check, "head", return_value="test"),
+        patch.object(check.Check, "served", autospec=True, side_effect=leg),
+    ):
+        code = runner.main()
+    if key == "swapped_out_pages":
+        assert code == 4
+        assert len(runner.runs) == 4
+        assert "inconclusive" in runner.verdict
+    else:
+        assert code == 1
+        assert len(runner.runs) == 2
+        assert "not compared" in runner.verdict
+        assert not runner.steps
+
+
 @pytest.mark.parametrize("cache", [None, "ENGINE_MTP_CACHE_DIR", "ENGINE_CACHE_DIR"])
 def test_served_preserves_check_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cache: str | None):
     monkeypatch.delenv("ENGINE_CACHE_DIR", raising=False)
