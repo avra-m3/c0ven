@@ -606,6 +606,9 @@ file blocks recovery. Free memory is checked afresh and stays outside the compar
 
 ## Checking a change
 
+For a quick look before opening a pull request, run the [optional benchmark](BENCHMARKS.md) on one idle
+server. It has no pass threshold and does not replace any test level.
+
 [`tools/check.py`](../tools/check.py) runs levels 2 to 7 for one change, from its checkout (B) against main's
 checkout (A), and stops at the first failure. Both trees are built first. Each run is a fresh server through
 `/v1/chat/completions`, greedy, and the A arm runs inside the check, so nothing waits on stored results from main.

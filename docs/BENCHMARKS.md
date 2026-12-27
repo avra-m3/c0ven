@@ -1,36 +1,73 @@
 # Benchmarks
 
-How the chart in the [README](../README.md#benchmarks) was measured. Its numbers, with their ranges and the time to
-the first token at each prompt size, are in
-[MEASUREMENTS.md](measurements/MEASUREMENTS.md#2026-11-01-against-strata-and-llama-cpp).
+Use the [benchmark client](../tools/benchmark.py) to time a single user on an idle C0ven server. It is optional
+before a pull request. It needs no second build, reference outputs or data download.
 
-Each server took one request at a time through its `/v1/chat/completions`: the reference prompts `doc-4k-qa` (4,159
-tokens) and `doc-32k` (32,010 tokens), and a 255,017-token prompt that, with its answer, nearly fills the
-262,144-token context. Greedy, 512 tokens out. Prompt reading is the prompt's tokens over the time to the first token,
-decode the tokens after the first over the time to the last, both timed at the client. Each number is the median of
-six runs, each a fresh server process, on the same IQ3_S file and the same two B60s (2026-11-01). Answers to `doc-32k`
-end at 110 tokens in some runs and at 512 in others, and the two lengths decode at different rates, so its decode
-numbers compare best through the ranges in MEASUREMENTS.md.
+## Run it
 
-The four-request row sends `agent-turn1` to `agent-turn4` together on two cards, with no prefix shared between them.
-Reading there is all prompt tokens over the time to the last first token. The decode panel shows the aggregate rate:
-all tokens out over the time from the first send to the last token, which counts the wait for the prompts too.
+Before a pull request, start the server from the [built checkout](DEVELOPING.md#build) you want to test.
+Set `MODEL` to the first GGUF shard or the checkpoint directory. Use IQ3_S for the default run.
 
-C0ven 0.12.2 ran with DFlash 2's files beside the model. On one card (`ZE_AFFINITY_MASK=0`) the engine runs the whole
-model on that card, with 129 experts a layer in VRAM against two cards' 355, and the rest in RAM; it needs about 45 GiB
-of free host memory to load. Four requests used `--slots 4 --kv-tokens 524288 --default-max-tokens 32768`.
+```bash
+uv run --locked python -m frontend --model "$MODEL" --slots 1 --engine-arg=--checkpoints=0
+```
 
-Strata 0.2.9 with engine 0.1.55 ran with its SYCL backend, from what its `sycl/setup_intel.py` writes for these cards,
-with four changes. The setup's two-card settings gave text that turned to `!!!!` after a few tokens, so
-`STRATA_VERIFY_NO_HOST=1` is set, which also turns its adaptive swaps off. That setting needs `layer_split` 32 in place of
-the automatic split and `STRATA_MIRROR_MIB=20000`, and `--ple-io mmap` replaces `ram` to stay within the host's memory.
-Its prompt cache is off. Four requests add `--batch 4`. Other settings may do better or worse on these cards. Its long
-prompt counts 255,198 tokens, and each of its prompts with tools 108 fewer than the other two. One start of 19 stalled
-during its warm-up and was run again.
+For Docker, use [your local image](../README.md#building-from-source) in the quick start and append
+`--engine-arg=--checkpoints=0`. This makes the server read each prompt in full. Leave drafting and expert
+placement at their usual settings. Wait for `/health` to return 200.
 
-llama.cpp release b12032 ran with its SYCL backend, `-ub 1024`, its prompt cache off and its own placement, which keeps
-some tensors on the CPU. Four requests used `-np 4 --kv-unified`. Its 255,017-token numbers are approximate: they come from
-two runs each, because a first token takes 21-25 minutes.
+In a second shell, run the client from the checkout on the same machine with the
+[Python tools](DEVELOPING.md#tools) installed:
 
-vLLM was not run because the model does not fit. Its smallest checkpoint is 102.2 GB (`nvidia/Qwen3.8-Flash-Next-FP4-Local`),
-and the two B60s hold 48 GB. The others range from 130.8 GB to 360 GB.
+```bash
+uv run --locked python -m tools.benchmark
+```
+
+The client connects to `127.0.0.1:8080`. Set `--port` for a different port. The Markdown table fits in a pull
+request. For individual samples, use `--json` instead:
+
+```bash
+uv run --locked python -m tools.benchmark --json > /tmp/benchmark.json
+```
+
+The time limit is 120 seconds for the whole client run, including warm-up. Set `--timeout` in seconds to change
+it. The client checks the server's request count before and after the run. A timeout, extra traffic, a cache hit
+or an invalid stream gives a nonzero exit and no report. The client does not retry or restart the server.
+
+## Workload
+
+One warm-up request, capped at 16 output tokens, does not count. The client then sends these requests one at a
+time for three rounds. It rotates the order so each task runs first once.
+
+| Task | Request |
+| --- | --- |
+| `follow-up` | Turn queueing advice from a previous reply into a sign for a repair café with limited staff. |
+| `code` | Fix a Python function that merges overlapping meetings and write a regression test. |
+| `summary` | Summarize [The Lighthouse Keeper's Ledger](../reference/kl-text/english.txt) for a book club. |
+
+Every request streams through `/v1/chat/completions` at temperature zero with `enable_thinking` set to false
+([Nano interprets this as low effort](MODEL_FILES.md#nemochonk-nano)). Each measured reply can end naturally
+or at 128 tokens. The table shows actual input and output token counts from the server. JSON includes the
+finish reason, the request body's SHA-256 and the first 16 hex digits of the reply text's SHA-256. These let
+you spot different replies of the same length without storing prompt or reply text.
+
+## Read the results
+
+Each row gives the median and range of the three samples for that task. The client uses a monotonic clock and
+the [streaming latency definitions](https://docs.nvidia.com/nim/benchmarking/llm/metrics). An output is a
+nonempty text or reasoning delta. Empty role chunks, usage and the end marker do not count as output.
+
+| Column | What it measures |
+| --- | --- |
+| TTFT | Milliseconds from sending the request to the first output. This includes queuing and prompt processing. |
+| TPOT | Milliseconds from first to last output divided by the output token count minus one. A chunk can carry several tokens. |
+| End to end | Milliseconds from sending the request to the last output. |
+| Decode | Output tokens per second after the first token: `1000 / TPOT` for each sample. |
+
+The rate below the table counts all nine replies' tokens over the time from the first measured send to the
+last output. It includes time spent reading prompts. A reply needs at least two tokens and a positive interval
+between the first and last output to give a decode rate.
+
+Keep the commit, model file, drafter, hardware and server flags with the table. Check lengths before comparing
+rows. Short replies say little about long generations or concurrent load. For a speed claim, use
+[the before-and-after checks](TESTING.md#checking-a-change) on fresh processes.
