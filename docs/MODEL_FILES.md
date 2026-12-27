@@ -37,7 +37,7 @@ Source file changes or a new packing layout create a new cache entry. Remove unu
 engine is stopped.
 
 The checkpoint supplies its own image encoder and MTP layer. A `dflash/` directory inside the checkpoint
-takes precedence over MTP. Use `--engine-arg=--draft-dir=<dir>` for another drafter.
+takes precedence over MTP. Use `--engine-arg=--draft-dir=<path>` for another drafter.
 `--engine-arg=--no-vision` and `--engine-arg=--no-draft` skip the corresponding weights.
 
 ## The model directory
@@ -71,7 +71,7 @@ For GGUF files, `--model` takes the path of any shard. From that path the engine
 | Part | Where the engine looks | To change it |
 | --- | --- | --- |
 | The other shards | beside it, by name | - |
-| The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else the model GGUF's embedded MTP block (`nextn_predict_layers` with `blk.<layers>.nextn.*`), else `mtp/` when it holds `mtp-manifest.json`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<dir-or-model-gguf>`; `--engine-arg=--no-draft` decodes without it |
+| The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else [MTP](#the-mtp-layer) in the model, a companion GGUF or `mtp/`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<path>`; `--engine-arg=--no-draft` decodes without it |
 | The image encoder | Qwen: the only `mmproj-*.gguf` beside the model. [Nano](#nemochonk-nano): the named companion | `--engine-arg=--vision=<file>`; `--engine-arg=--no-vision` reads no images |
 | The tokenizer and chat template | the GGUF's metadata | `--tokenizer <tokenizer.json>`, `--chat-template <chat_template.jinja>` |
 
@@ -88,7 +88,7 @@ holds `dflash-manifest.json` without them (so does the server's choice of `dflas
 Use drafter weights trained for the target and its token IDs. The loaders check the tensor layout and card split;
 they do not identify the target checkpoint or compare tokenizers.
 
-At each load the engine quantises the draft layer's experts from BF16, which takes tens of seconds. Set
+With a raw MTP directory the engine quantises the experts from BF16 at load, which takes tens of seconds. Set
 `ENGINE_CACHE_DIR` to a writable directory to keep the result between loads. The cache is keyed by the bytes of
 `mtp-manifest.json`, the expert type and the card split, and a file that does not match is written again
 ([DEVELOPING.md](DEVELOPING.md)).
@@ -150,7 +150,7 @@ Their speed and agreement with IQ3_S are in [measurements/MEASUREMENTS.md](measu
 closer to the BF16 checkpoint ([CHOOSING_A_MODEL.md](CHOOSING_A_MODEL.md)). The engine's tests, references and the
 README's figures stay on IQ3_S. No other file from that repository has been loaded
 ([below](#unsloths-other-files)). Put the
-image encoder's file, `dflash/` and `mtp/` beside it as for IQ3_S; Unsloth's own MTP files are not read.
+image encoder and drafter beside it as for IQ3_S. [Unsloth MTP heads](#the-mtp-layer) can replace `mtp/`.
 
 ```bash
 base=https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/766911a6b7369840a91dbcd95f9f997acaab6cd6/UD-IQ4_XS
@@ -209,10 +209,8 @@ select the [following layer](https://github.com/sgl-project/sglang/blob/b69214f3
 The Qwen4 DFlash drafter stores its sliding keys and values in FP16 and accumulates attention in FP32.
 Its `sliding_window` is 2,048 positions. The [prompt path](adr/0102-qwen4-dflash-prompt-window.md) fills that
 window from the rows the target reads, including image rows.
-For raw MTP, [fetch the Qwen4 head](#the-mtp-layer) when the GGUF omits the embedded NextN block. Its router has 256
-experts and a 2,048-value embedding; the Flash-Next head cannot be used. When the GGUF embeds a NextN block
-(`blk.40.nextn.*`), the engine loads it directly without a separate `mtp/` directory (standalone MTP GGUFs are not
-read). Without embedded or separate draft weights it uses the decoder alone.
+For [MTP](#the-mtp-layer) use a Qwen4 head. Its router has 256 experts and a 2,048-value embedding.
+The Flash-Next head cannot be used.
 
 #### A smaller DFlash output vocabulary
 
@@ -306,13 +304,26 @@ is in [spec/MODEL_VISION.md](spec/MODEL_VISION.md).
 
 ### The MTP layer
 
-When the model GGUF embeds a NextN prediction block (`nextn_predict_layers` and `blk.<layers>.nextn.*`), the engine
-reads the MTP layer directly from the GGUF and prefers it to a separate `mtp/` directory (while still preferring
-`dflash/` when present). Quantised MTP experts in the GGUF are packed directly without re-quantising; unquantised
-BF16/F16/F32 experts are quantised to IQ4_NL at load.
+For Qwen, the search order after `dflash/` is the target's own MTP layer, a
+[standalone GGUF](adr/0119-standalone-qwen-mtp.md), then `mtp/` with `mtp-manifest.json`. Without any
+of these the target decodes alone.
 
-Fetching the MTP tensors separately is a fallback for released GGUFs that leave the NextN block out: `tools.mtp_fetch`
-takes it from the BF16 checkpoint.
+For a standalone head, pass the GGUF file itself, for example
+`--engine-arg=--draft-dir=/models/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`.
+The engine also looks for `mtp-` followed by the target file name beside the target. Otherwise it checks
+the model directory, then `MTP/` and `mtp/` inside it. In the first directory with `mtp.gguf` or
+`mtp-*.gguf`, it takes a single head. If there are several, it skips them. Shards count as one file.
+
+Unsloth publishes [Flash-Next heads](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/766911a6b7369840a91dbcd95f9f997acaab6cd6/MTP)
+and a [Qwen4 head](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/85a51187d937d87d799be9a10fa30732ee31432c/MTP).
+Both the `shared-` and self-contained files use the target's token embedding and output projection.
+The engine checks the dimensions of any copies in the head but does not load them.
+
+A GGUF head declares `nextn_predict_layers`. Its NextN tensors start at `blk.<decoder layers>.nextn.`.
+A standalone file holds one block and may instead number it `blk.0.` with `block_count` of 1.
+The loader packs quantised experts directly and quantises BF16, F16 and F32 experts to IQ4_NL.
+
+For raw BF16 weights, `tools.mtp_fetch` reads only the MTP tensors from the published checkpoint.
 
 Run the command for your model from the checkout, with the server stopped. Give `--dir` the `mtp/` directory
 beside the GGUF. If `dflash/` is present, [select the MTP directory explicitly](#pointing-the-engine-at-the-files).

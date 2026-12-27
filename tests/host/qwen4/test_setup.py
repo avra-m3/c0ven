@@ -16,7 +16,7 @@ from engine.models.qwen4 import setup
 from engine.models.qwen4.tensors import table_of
 from engine.models.qwen4exp.draft import COMMITTED, draft_per_card, read_gguf_mtp
 from engine.models.qwen4exp.tensors import FileTensor, TensorTable
-from engine.models.qwen_family import file_table
+from engine.models.qwen_family import file_table, read_draft_shapes
 from engine.models.select import file_family
 from engine.process import architecture, model_module
 from tests.helpers import plan_options
@@ -289,7 +289,7 @@ def test_draft_dir_falls_back_to_mtp_when_nextn_tensors_are_absent(tmp_path: Pat
 
 
 @pytest.mark.parametrize("cards", [1, 2])
-def test_read_gguf_mtp_sizes_quantised_embedded_experts(cards: int):
+def test_read_gguf_mtp_sizes_quantised_experts(cards: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     e, hc, lr, heads, kv, d, experts, ff = 2048, 4, 256, 16, 2, 256, 256, 512
     h = hc * e
     gate_bytes = experts * e * ff // 256 * 144  # Q4_K (type 12)
@@ -334,6 +334,30 @@ def test_read_gguf_mtp_sizes_quantised_embedded_experts(cards: int):
         },
     )
     shapes, expert_bytes = read_gguf_mtp(table)
+    model = tmp_path / "model.gguf"
+    model.touch()
+    other = tmp_path / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+    other.touch()
+    decoder = replace(table_of(None, None), shard_paths=(model,))
+    tables = {model: decoder, other: table}
+
+    def read_table(path: Path, cache: Path | None) -> TensorTable:
+        return tables[path]
+
+    monkeypatch.setattr("engine.models.qwen_family.file_table", read_table)
+    assert setup.draft_dir(model) == other
+    assert read_draft_shapes(other, model) == (shapes, expert_bytes)
+    local = replace(
+        table,
+        tensors=tuple(replace(t, name=t.name.replace("blk.40.", "blk.0.")) for t in table.tensors),
+        fields={**table.fields, "qwen4exp.block_count": 1},
+    )
+    assert read_gguf_mtp(local, target=decoder) == (shapes, expert_bytes)
+    bad = replace(local, fields={**local.fields, "qwen4exp.embedding_length": 2560})
+    with pytest.raises(ValueError, match="embedding_length"):
+        read_gguf_mtp(bad, target=decoder)
+    with pytest.raises(ValueError, match="another decoder"):
+        read_gguf_mtp(replace(table, tensors=table.tensors + local.tensors), target=decoder)
     assert shapes["mtp.layers.0.mlp.gate.weight"] == (experts, e)
     assert expert_bytes == (gate_bytes // experts, down_bytes // experts)
     g_card = (gate_bytes // experts // cards + 255) // 256 * 256
@@ -349,3 +373,22 @@ def test_open_config_refuses_other_file_as_draft(tmp_path: Path):
     other.write_bytes(b"")
     with pytest.raises(ValueError, match="not a drafter directory"):
         setup.open_config(None, plan_options(context=4096, slots=1), draft=other)
+
+
+def test_companion_search_and_ambiguous_heads(tmp_path: Path):
+    model = tmp_path / "model.gguf"
+    _write_embedded_mtp_gguf(model, with_tensors=False)
+    folder = tmp_path / "MTP"
+    folder.mkdir()
+    first = folder / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+    first.touch()
+    assert setup.draft_dir(model) == first
+    (folder / "mtp-other.gguf").touch()
+    assert setup.draft_dir(model) is None
+    (tmp_path / "mtp-other.gguf").touch()
+    exact = tmp_path / "mtp-model.gguf"
+    exact.touch()
+    assert setup.draft_dir(model) == exact
+    embedded = tmp_path / "embedded.gguf"
+    _write_embedded_mtp_gguf(embedded)
+    assert setup.draft_dir(embedded) == embedded

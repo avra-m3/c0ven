@@ -118,3 +118,4 @@ make it worth deciding again.
 | [0116](0116-nano-dflash.md) | Nano drafts from normalized mixer inputs and verifies a causal prefix | draft | the verifier accepts the full block or a drafter needs another readout |
 | [0117](0117-nano-gguf-projector.md) | Bind Nano's companion GGUF to the same image encoder as the indexed checkpoint | draft | a projector needs its own input layout or new weight conversions |
 | [0118](0118-qwen-card-groups.md) | Share Qwen layer placement, prompt handoffs and expert packing | draft | a layer needs more than two cards |
+| [0119](0119-standalone-qwen-mtp.md) | Bind standalone Qwen MTP GGUFs to the target | draft | a head needs its own embedding or output projection |

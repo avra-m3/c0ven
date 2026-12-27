@@ -1,4 +1,4 @@
-// Load the MTP layer (from a raw BF16 directory or a NextN block in the model GGUF) and its per-card expert cache.
+// Load the MTP layer (from a raw BF16 directory or a GGUF NextN block) and its per-card expert cache.
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -148,13 +148,17 @@ void Model::load_mtp(Card &card) {
   auto devf = [&](const std::vector<float> &v) { return upload<float>(card, v.data(), v.size() * 4); };
   const bool from_gguf = s.gguf_layer.has_value();
   const uint32_t L = s.gguf_layer.value_or(0);
+  const auto &weights = s.companion_files.empty() ? gguf_.tensors() : s.companion_tensors;
+  auto source = [&](const char *suffix) -> const GgufTensor & {
+    return staged_.read(weights.at(blk(L, suffix)), *reader_);
+  };
   auto tensor = [&](const std::string &raw, const char *gguf_suffix) {
-    return from_gguf ? gguf_bf16(src(blk(L, gguf_suffix))) : mtp_tensor(dir, raw, s.elements.at(raw));
+    return from_gguf ? gguf_bf16(source(gguf_suffix)) : mtp_tensor(dir, raw, s.elements.at(raw));
   };
   // Raw BF16 norms take +1 (llama.cpp's converter already shifts GGUF norms).
   auto norm = [&](const std::string &raw, const char *gguf_suffix) {
     if (from_gguf) {
-      const GgufTensor &t = src(blk(L, gguf_suffix));
+      const GgufTensor &t = source(gguf_suffix);
       if (t.type == QT_F32) return upload<float>(card, t.data, t.bytes);
       std::vector<float> f(t.elements());
       raw_to_float(t.type, t.data, f.data(), f.size());
@@ -187,7 +191,7 @@ void Model::load_mtp(Card &card) {
   M.gh = norm("mtp.pre_fc_norm_hidden.weight", "nextn.hnorm.weight");
   if (from_gguf) {
     // eh_proj holds [fc_embedding | fc_hidden] along columns (ggml shape {2*E, E}).
-    const auto eh = gguf_bf16(src(blk(L, "nextn.eh_proj.weight")));
+    const auto eh = gguf_bf16(source("nextn.eh_proj.weight"));
     M.fc_e = dev16(cols(eh, E, 2 * (size_t)E, 0, E));
     M.fc_h = dev16(cols(eh, E, 2 * (size_t)E, E, E));
   } else {
@@ -204,8 +208,8 @@ void Model::load_mtp(Card &card) {
   for (int i = 0; i < 2; i++) {
     std::string p = hcn[i];
     M.hc_norm[i] = norm(p + "hc_norm.weight", ghn[i][0]);
-    if (from_gguf && gguf_.find(blk(L, ghn[i][1]))) {
-      M.hc_down[i] = dev16(gguf_bf16(src(blk(L, ghn[i][1]))));
+    if (from_gguf && weights.contains(blk(L, ghn[i][1]))) {
+      M.hc_down[i] = dev16(gguf_bf16(source(ghn[i][1])));
     } else {
       auto down = tensor(p + "input_mix_weight_down.weight", ghn[i][2]);
       auto inj = tensor(p + "block_inject_weight.weight", ghn[i][3]);
@@ -246,11 +250,11 @@ void Model::load_mtp(Card &card) {
   }
   if (from_gguf) {
     const uint32_t gqk = quant_block_values(s.gu_type), dqk = quant_block_values(s.down_type);
-    const GgufTensor *gu_fused = gguf_.find(blk(L, "ffn_gate_up_exps.weight")) ? &src(blk(L, "ffn_gate_up_exps.weight"))
-                                                                               : nullptr;
-    const GgufTensor *g_exps = gu_fused ? nullptr : &src(blk(L, "ffn_gate_exps.weight"));
-    const GgufTensor *u_exps = gu_fused ? nullptr : &src(blk(L, "ffn_up_exps.weight"));
-    const GgufTensor &dn_exps = src(blk(L, "ffn_down_exps.weight"));
+    const GgufTensor *gu_fused =
+        weights.contains(blk(L, "ffn_gate_up_exps.weight")) ? &source("ffn_gate_up_exps.weight") : nullptr;
+    const GgufTensor *g_exps = gu_fused ? nullptr : &source("ffn_gate_exps.weight");
+    const GgufTensor *u_exps = gu_fused ? nullptr : &source("ffn_up_exps.weight");
+    const GgufTensor &dn_exps = source("ffn_down_exps.weight");
     const bool gu_raw = is_raw(gu_fused ? gu_fused->type : g_exps->type), dn_raw = is_raw(dn_exps.type);
     const size_t grow = gu_raw ? ggml_row_size((ggml_type)s.gu_type, E) : 0;
     const size_t drow = dn_raw ? ggml_row_size((ggml_type)s.down_type, ff) : 0;
