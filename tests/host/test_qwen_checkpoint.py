@@ -111,6 +111,16 @@ def test_transformers_checkpoint_plan_without_packing(source: str, family: str, 
     monkeypatch.delenv("ENGINE_CACHE_DIR", raising=False)
     model = Path(root)
     ck = checkpoint(model)
+    names = {w.name for w in ck.decoder}
+    if family == "qwen4":
+        assert {"blk.0.attn_qkv_gate.weight", "blk.0.ssm_beta_alpha.weight"} <= names
+    else:
+        assert {
+            "blk.0.attn_qkv.weight",
+            "blk.0.attn_gate.weight",
+            "blk.0.ssm_beta.weight",
+            "blk.0.ssm_alpha.weight",
+        } <= names
     for path in (model, ck.path, ck.index.shard_paths[-1]):
         assert architecture(path) == family
         assert parse_args(["--model", str(path)]).context == 0

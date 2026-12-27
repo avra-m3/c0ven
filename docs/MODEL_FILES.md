@@ -17,6 +17,29 @@ It stops, naming each problem, if a size that is still fixed at build time diffe
 if they do not divide equally between the cards. The kernels are built for 512 and 256 experts a layer, so a file of
 another count stops the same way ([ADR-0063](adr/0063-a-kernel-module-for-each-expert-count.md)).
 
+## Qwen safetensors
+
+Give `--model` the checkpoint directory, its `model.safetensors.index.json` or any shard in that index.
+Keep all the listed shards and `config.json` together. The front end reads `tokenizer.json` and
+`chat_template.jinja` from the root of [Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/812d96e10a0dd82b69d749e68693698cf6c36daa)
+or from [Qwen4's tokenizer-compat/](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat).
+Use `--tokenizer` and `--chat-template` for other paths.
+
+Set `ENGINE_CACHE_DIR` to a writable directory on a drive that supports `O_DIRECT`. On first open the
+engine packs the BF16 checkpoint into `$ENGINE_CACHE_DIR/packed/`. The decoder needs an *estimated*
+189 GB for Flash-Next or 60 GB for Qwen4, from the tensor shapes times their packed block sizes, rounded
+up. The image encoder and MTP layer need extra space for their own weights if selected.
+The planner reads the index, headers, configuration and n-gram hash parameters without packing.
+
+The engine quantises experts, large matrix products, embeddings, the output head and n-grams to Q8_0.
+This can change the output. A GGUF goes straight to the core without this conversion.
+Source file changes or a new packing layout create a new cache entry. Remove unused entries while the
+engine is stopped.
+
+The checkpoint supplies its own image encoder and MTP layer. A `dflash/` directory inside the checkpoint
+takes precedence over MTP. Use `--engine-arg=--draft-dir=<dir>` for another drafter.
+`--engine-arg=--no-vision` and `--engine-arg=--no-draft` skip the corresponding weights.
+
 ## The model directory
 
 Put every file in one directory:
