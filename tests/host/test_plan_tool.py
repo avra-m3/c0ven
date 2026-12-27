@@ -6,9 +6,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 
+from engine.models import ModelSetup
 from tests.helpers import write_gguf
 from tools.plan import main
 
@@ -71,3 +73,29 @@ def test_arch_does_not_override_a_file(tmp_path: Path):
     write_gguf(path, "qwen4exp")
     with pytest.raises(SystemExit, match="expected qwen4exp"):
         main(["--model", str(path), "--arch", "qwen4"])
+
+
+def test_planner_uses_server_component_selection(tmp_path: Path) -> None:
+    model = tmp_path / "text.gguf"
+    setup = Mock(spec=ModelSetup)
+    setup.draft_dir.return_value = tmp_path / "mtp.gguf"
+    setup.vision_file.return_value = tmp_path / "mmproj.gguf"
+    setup.open_config.return_value = None, Mock(rows=lambda: [("total", "1")])
+    with patch("tools.plan.model_module", return_value=setup), patch("tools.plan.architecture", return_value="test"):
+        base = ["--model", str(model)]
+        assert main(base) == 0
+        setup.draft_dir.assert_called_once_with(model, None, cards=2)
+        setup.vision_file.assert_called_once_with(model)
+        assert setup.open_config.call_args.args[1].vision
+        assert setup.open_config.call_args.kwargs["draft"] == tmp_path / "mtp.gguf"
+
+        setup.reset_mock()
+        explicit = [*base, "--vision", "encoder", "--draft-dir", "custom"]
+        assert main(explicit) == 0
+        assert setup.open_config.call_args.args[1].vision
+        assert setup.open_config.call_args.kwargs["draft"] == Path("custom")
+        assert main([*explicit, "--no-vision", "--no-draft"]) == 0
+        assert not setup.open_config.call_args.args[1].vision
+        assert setup.open_config.call_args.kwargs["draft"] is None
+        setup.draft_dir.assert_not_called()
+        setup.vision_file.assert_not_called()

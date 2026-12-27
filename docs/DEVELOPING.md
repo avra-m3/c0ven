@@ -69,7 +69,7 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `qgemm_test` | 3 | the prompt path's quantised products, on random blocks of every type and on the file's weights: dense weights dequantised to fp16, the experts decoded on the fly in both layouts, 2e-3 |
 | `kl_test` | 5 | the engine's distribution against the BF16 checkpoint's on the KL set, teacher-forced one token a step: mean KL at most 0.170, top-1 agreement at least 83.5%. Reads `reference/kl-base-bf16.bin` by default |
 | `qwen4_features_test` | 3 | BF16 features from the Qwen4 attention input, including packed prompt suffixes; no model file |
-| `dflash_attn_test` | 3 | DFlash 2 attention on both model shapes against a direct softmax; no model file |
+| `dflash_attn_test` | 3 | DFlash 2 attention for all models against a direct softmax, plus Nano embedding and feature placement; no model file |
 | `ngram_single_test` | 1 | 128-value BF16 n-gram rows from a single GGUF, including a row across a page boundary; no model download |
 | `attn_test` | 3 | the prompt path's attention kernel, on both Xe2 and Xe-HPG, against double precision: dense and sparse rows, rows past 12,288 positions, keys that grow along the positions, both cards' head layouts, and cells past each row's count that must go unread; 2e-3 |
 | `vision_test` | 3 | the `qwen4exp` and `qwen4` image encoder kernels (Xe2 and Xe-HPG attention) against double precision: 1e-5 for f32 outputs, 2e-3 for fp16, 1e-2 for bf16 |
@@ -143,15 +143,37 @@ runtime flags for host-event decode splits, cache-line staging flushes and CPU-m
 copies ([ADR-0082](adr/0082-intel-arc-alchemist-support.md)).
 
 
+## Model setup
+
+The server and [offline planner](#the-memory-plan) call the same
+[`ModelSetup`](../engine/models/__init__.py). Each `engine/models/<arch>/setup.py` supplies
+`draft_dir` and `vision_file`. [`component_paths`](../engine/process.py) applies disable flags first,
+then explicit paths, then these lookups. `open_config` sizes the selected components, including any
+host encoder scratch. Use [`build_open_config`](../engine/models/shared/open_config.py) for the common
+allocations. The model sets its own image layout and budget for spare huge pages.
+
+A loader can bind a source layout directly or return an [open-time adapter](adr/0115-prepare-model-files-at-open.md).
+The latter must preserve the planned shapes, types and splits. Test the plan with headers alone, then
+check the materialized layout against the core's reader. See [model files](MODEL_FILES.md) for the
+accepted formats and conversions.
+
+The native model chooses how to execute the [shared policies](adr/0107-shared-model-abstractions.md).
+For example, Nano and Qwen4 share the DFlash 2 half-precision ring pass, but the target chooses which
+activations to capture. Flash-Next records its own pass. A drafter whose last prefix cell depends on
+the next token needs [private tails](adr/0112-disk-block-successor.md) in both the planner and the core.
+
+The front end chooses a [renderer and output parser](adr/0114-chat-controls.md) when it loads the
+tokenizer. Test tool calls in both directions: streamed output and a new request with the call and its
+result. The protocol's image layout determines which prompt positions hold image patches or delimiters.
+
 ## How a step runs
 
 [DESIGN.md](DESIGN.md) is the architecture. In the code:
 
 - [`core/api/engine_api.cpp`](../core/api/engine_api.cpp), the C ABI, drives the model through `engine::Model`
-  ([`core/api/model.h`](../core/api/model.h)). `engine::open_model` builds the class the file's
-  `general.architecture` names, `qwen4exp::Model` for Flash-Next
-  ([ADR-0061](adr/0061-the-core-picks-its-model-by-the-files-architecture.md)), or `nemochonk`'s for a safetensors
-  checkpoint whose `params.json` matches it ([ADR-0104](adr/0104-nemochonk-loads-from-safetensors.md)).
+  ([`core/api/model.h`](../core/api/model.h)). [`engine::open_model`](../core/models/open.cpp) dispatches
+  GGUF files by architecture and, for Qwen, embedding width. It recognizes indexed Nano weights by
+  `params.json`. The Qwen safetensors adapter supplies a prepared GGUF.
 - `core/models/qwen4exp/model.cpp` loads each card's half of every layer and records the decode step as one regular
   command list per card for each width (1, 2, 3, 4, 6, 8, 12 and 16 rows), once. The step's first command copies the step plan
   ([`shared/step.h`](../shared/step.h)) from host memory to the card, and the kernels read that copy, so the same list
@@ -313,7 +335,9 @@ uv run python -m engine --backend mock --arch qwen4exp --context 4096
 ### The memory plan
 
 `tools/plan.py` prints the plan for a context and a number of sequences, from the committed tensor table, with no
-model at hand. With `--model`, any shard of a GGUF, it plans that file for the architecture its header names:
+model at hand. With `--model`, it reads the [checkpoint](MODEL_FILES.md) and finds the same optional
+components as the server. Use `--vision` or `--draft-dir` to select paths, `--no-vision` or `--no-draft`
+to leave them out. Planning does not prepare files or open the devices:
 
 ```bash
 uv run python -m tools.plan --context 262144 --slots 1
