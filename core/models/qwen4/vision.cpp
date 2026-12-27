@@ -24,19 +24,19 @@ void Model::load_vision() {
   if (opt_.vision_path.empty()) return;
 
   std::vector<qwen_family::VisionBinding> bindings;
-  for (uint32_t c = 0; c < ncards_; ++c) {
-    Card &card = *cards_[c];
+  for (uint32_t c = 0; c < group_width(0); ++c) {
+    Card &card = group_card(0, c);
     card.vc = std::make_unique<VisionCard>();
-    bindings.push_back({card.c, *card.vc, *card.up, card.pc->reg, card.pc->reg_bytes});
+    bindings.push_back({card.dev, *card.vc, *card.up, card.pc->reg, card.pc->reg_bytes});
   }
-  vision_.load(opt_, tmax_, shape_.embd, p2p_, "qwen4_35b_vision", "qwen4_35b_vision_attn",
+  vision_.load(opt_, tmax_, shape_.embd, groups_.front().p2p, "qwen4_35b_vision", "qwen4_35b_vision_attn",
                *rt_, *host_pool_, bindings);
 }
 
 void Model::vision_slots() {
   if (!vision_.limit()) return;
-  for (uint32_t c = 0; c < ncards_; ++c) {
-    Card &card = *cards_[c];
+  for (uint32_t c = 0; c < group_width(0); ++c) {
+    Card &card = group_card(0, c);
     vision_.bind_slots(*rt_, *card.vc, card.pc->stage, card.pc->stage_slot);
   }
 }

@@ -1,4 +1,4 @@
-// Qwen4 on one or two cards: every layer split between the cards (docs/DESIGN.md, section 5; ADR-0023), the
+// Qwen4 on groups of one or two cards (docs/DESIGN.md, section 5; ADR-0023), the
 // experts the cards do not cache computed by the CPU. Each card records its step once per window width, at load.
 // The cards exchange partial sums twice per layer (ADR-0030); card 0 hands each layer's misses to the CPU through
 // flags in host memory (ADR-0011). The host's work per step is the embedding, the n-gram rows, the misses and the
@@ -32,6 +32,8 @@
 #include "models/shared/mtp_drafter.h"
 #include "models/shared/qwen-family/groups.h"
 #include "models/shared/qwen-family/mrope.h"
+#include "models/shared/qwen-family/expert_load.h"
+#include "models/shared/qwen-family/placement.h"
 #include "models/shared/qwen-family/ngram.h"
 #include "models/shared/qwen-family/vision.h"
 #include "quant.h"
@@ -42,6 +44,8 @@
 #include "ze/ze.h"
 
 namespace engine::qwen4 {
+
+using qwen_family::Group;
 
 using qwen_family::ImageBlock;
 using shared::DfBlock;
@@ -89,7 +93,7 @@ DfConfig read_df_config(const std::string &dir);
 // is not BF16 or does not hold `elements` words. For tests: a load reads the file once (dflash.cpp).
 std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &name, size_t elements);
 
-class Model final : public engine::Model, private MtpPasses, private DflashPasses {
+class Model final : public engine::Model, private MtpPasses, private DflashPasses, private qwen_family::Placement {
  public:
   Model(const std::string &path, const Options &opt);
   ~Model() override;
@@ -160,8 +164,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // With Options::trace: the last prompt chunk's (or decode step's) time on a card per kernel, largest first.
   std::vector<TraceRow> prompt_trace(uint32_t card) const;
   std::vector<TraceRow> step_trace(uint32_t card) const;
+  bool df_on_card(uint32_t card) const;  // the card runs the drafter: only the last group does
   std::vector<TraceRow> df_trace(uint32_t card) const;  // the last DFlash 2 block pass
-  bool df_on_card(uint32_t) const { return df_on_; }
   // With Options::profile_routing: rows routed to each expert, [layer][expert], by the prompts read so far.
   std::vector<uint32_t> routing_counts() const;
 
@@ -229,7 +233,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
     uint8_t *p = nullptr;
   };
   struct Layer;
-  struct HostLayer;
+  using HostLayer = qwen_family::HostLayer;
   struct MtpCard;
   struct DfCard;
   struct PromptCard;
@@ -285,7 +289,6 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // the workers, as the chunk reads back the layer's inputs.
   void rare_experts(uint32_t &layer);
   ze::List &prompt_list(Card &card, uint32_t T, uint32_t runs);
-  uint32_t pev(uint32_t kind, uint32_t layer, uint32_t c) const;
   Mat mat(Card &card, const GgufTensor &t, const std::vector<std::pair<uint64_t, uint64_t>> &rows,
           const std::vector<std::pair<uint64_t, uint64_t>> &cols = {});
   template <class T>
@@ -355,16 +358,14 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   uint8_t *arena_piece(uint64_t need);
   void init_kv_host(bool first);
   void flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t n);
-  uint32_t pev_base() const;
-  uint32_t pev_kv_tile(bool done, uint32_t attn, uint32_t run, uint32_t tile, uint32_t c) const;
   double measure_host_read();
   unsigned loader_threads();
   double measure_copy(uint32_t card);
   void settle_arena();
   uint32_t ngram_ev() const;  // the event the host signals when a decode step's n-gram rows are in
-  uint32_t idx_ev(uint32_t attn, uint32_t c) const;  // card c's indexer candidates of attention layer attn are out
-  uint32_t ngroups() const { return static_cast<uint32_t>(groups_.size()); }
-  uint32_t group_width(uint32_t g) const { return groups_[g].w; }
+  uint32_t idx_ev(uint32_t attn, uint32_t c) const;  // rank c's indexer candidates of attention layer attn are out
+  uint32_t handoff_ev(uint32_t dev) const;           // decode residual handoff event for physical card dev
+  uint32_t df_tap_ev(uint32_t k) const;              // decode DFlash 2 target tap k copied to df_feat_host_
   Card &group_card(uint32_t g, uint32_t c) { return *cards_[groups_[g].devs[c]]; }
   const Card &group_card(uint32_t g, uint32_t c) const { return *cards_[groups_[g].devs[c]]; }
   Card &home(uint32_t l) { return group_card(layer_group_[l], 0); }
@@ -387,11 +388,9 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::unique_ptr<qwen_family::Ngram> ngram_;
   std::vector<std::unique_ptr<Card>> cards_;
   std::vector<std::unique_ptr<HostLayer>> host_layers_;
-  uint32_t ncards_ = 1;
-  uint32_t page_classes_ = 1;
-  std::vector<qwen_family::Group> groups_;
-  std::vector<uint32_t> layer_group_;
-  bool p2p_ = false;       // cards 0 and 1 can copy device memory directly (ze::Runtime::peer_access)
+  float *handoff_host_ = nullptr;   // [ngroups - 1][STEP_MAX_ROWS][hc_dim()] decode handoff fallback
+  float *phandoff_host_ = nullptr;  // [tmax_][hc_dim()] prompt handoff fallback
+  uint16_t *df_feat_host_ = nullptr;  // [STEP_MAX_ROWS][DF_FEAT] decode DFlash 2 target features across groups
   bool host_poll_ = true;     // cards support EU polling of host-written decode completion flags
   bool copy_2d_arena_ = true;  // cards support 2D copy_rows over host arena strides above 256 KiB
   std::vector<uint32_t> miss_layers_;       // layers split on host events when !host_poll_
@@ -406,7 +405,6 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   shared::CheckpointSlab ckpt_slab_;  // persistent checkpoint backing and bounce buffer (state.cpp)
   bool kv_staged_ = false;
   static constexpr uint32_t kKvTileTokens = 16384;
-  uint32_t kv_tiles_ = 0;
   uint32_t kvs_req_stride_ = 0;
   std::vector<std::vector<uint8_t *>> dec_kv_out_k_;
   std::vector<std::vector<uint8_t *>> dec_kv_out_v_;
@@ -462,6 +460,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   uint32_t *dtop_idx_ = nullptr, *dtop_n_ = nullptr;
   float *dtop_val_ = nullptr;
   std::unique_ptr<ze::EventPool> devents_;
+  uint16_t *pdf_feat_host_ = nullptr;  // prompt taps from earlier groups, packed by suffix
   PromptPlan *dfprompt_ = nullptr;  // packed row count, then each run's suffix in the context product
   std::vector<uint32_t> dffirst_;  // [slot] the first position its ring holds
   float *embed_ = nullptr;   // the token's embedding row
