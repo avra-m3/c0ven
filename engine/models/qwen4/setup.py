@@ -5,7 +5,7 @@ from pathlib import Path
 
 from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import OpenConfig
-from engine.memory_plan import GIB, MIB, MemoryPlan, PlanError, PlanOptions, plan
+from engine.memory_plan import MIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.qwen4.tensors import split_of, table_of
 from engine.models.qwen4exp.turns import ChatTokens
 from engine.models.qwen4exp.turns import checkpoint_rule as rule_of
@@ -80,7 +80,6 @@ def open_config(
         draft_kv_host=0,  # MTP and DFlash keep their draft KV on the cards.
     )
     mp = plan(memory, options)
-    spare = mp.hugetlb_left - options.ngram_hugetlb - options.kv_hugetlb - options.checkpoint_hugetlb
     return open_from_plan(
         table,
         options,
@@ -90,5 +89,4 @@ def open_config(
         draft=draft,
         deterministic=deterministic,
         cpu_workers=cpu_workers,
-        hugetlb_vision=spare >= GIB,
     )
