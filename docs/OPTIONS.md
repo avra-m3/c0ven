@@ -10,14 +10,14 @@ The arguments after the image name in `docker run` are the server's options. The
 | `--context` | the GGUF's `context_length`; see [Nano's default and limit](MODEL_FILES.md#nemochonk-nano) | Context length in tokens. For GGUF files, a multiple of 4 up to 4 times the file's `context_length`. Above `context_length`, YaRN scales every request, short ones too. |
 | `--default-max-tokens` | the rest of the context | What a request without `max_tokens` may write, in tokens (`32k` is 32,768). |
 | `--kv-tokens` | slots x context | The KV cache the slots share, in tokens (`512k` is 524,288), at least `--context`. See below for how each model uses memory. |
-| `--kv-disk` | | Flash-Next and Qwen4: a folder on a fast drive for checkpoints the server would otherwise drop. In a container, a mounted volume. See [the disk tier](CACHING.md#the-disk-tier) and [Nano's restrictions](MODEL_FILES.md#nemochonk-nano). |
+| `--kv-disk` | | A folder on a fast drive for checkpoints the server would otherwise drop. In a container, a mounted volume. See [the disk tier](CACHING.md#the-disk-tier). |
 | `--kv-disk-gib` | `64` | GiB the `--kv-disk` folder holds at most; the checkpoints used longest ago go first. |
 | `--host` | `127.0.0.1` | Address to listen on. |
 | `--port` | `8080` | Port to listen on. |
 | `--name` | | The model's name in the APIs. |
 | `--engine-arg` | | Passed to the engine as is. Repeatable. |
 | `--start` | `awake` | `asleep` waits for the first wake to load the model. |
-| `--sleep-mode` | `keep` for GGUF files; see [Nano's restrictions](MODEL_FILES.md#nemochonk-nano) | `exit` has the engine exit on sleep: the RAM comes back too, and each wake is a full load. |
+| `--sleep-mode` | `keep` | `keep` releases the cards and keeps host weights in RAM. `exit` has the engine exit on sleep: the RAM comes back too, and each wake is a full load. |
 | `--admin-host` | `127.0.0.1` | Address for the admin routes. |
 | `--admin-port` | | Serve `/admin/wake`, `/admin/sleep` and `/admin/lease` on this port. Without it there are none. |
 | `--drain-timeout` | `30` | Seconds a sleep lets running requests go on before it cancels them. |
