@@ -1,36 +1,38 @@
 // Xe-HPG vision attention on the 8-lane XMX units shared by the Qwen family (docs/spec/MODEL_VISION.md, section 3.2).
-// Two 8-lane sub-groups per work-group cover 16 query rows of one head: groups (V_H, ceil(nq / 16)), 16.
+// Two 8-lane sub-groups per work-group cover 16 query rows of one head: group z selects its output tiles.
 #ifndef KERNELS_QWEN_FAMILY_VISION_ATTN_HPG_H
 #define KERNELS_QWEN_FAMILY_VISION_ATTN_HPG_H
 
-#include "vision_sizes.h"
+#include "qwen-family/vision_sizes.h"
 #include "xmx.h"
 
-#define V_QKV_W (V_H * V_HDP)
-
 static inline void v_attn_hpg_impl(__global const half *q, uint nq, __global const half *k, __global const half *v,
-                                   uint npos, float scale, __global ushort *o) {
+                                   uint npos, float scale, __global ushort *o, uint hd) {
   const uint h = get_group_id(0), t0 = 16 * get_group_id(1) + 8 * sg_id(), lane = sg_lane();
   if (t0 >= nq) return;
-  const uint x0 = h * V_HDP, t = t0 + lane;
+  const uint heads = get_num_groups(0), tiles = (hd + 15) / 16;
+  const uint first = get_group_id(2) * V_ATTN_TILES, count = min(tiles - first, (uint)V_ATTN_TILES);
+  const uint x0 = h * tiles * 16, t = t0 + lane, stride = heads * tiles * 16;
   const __global ushort *qu = (const __global ushort *)q;
   const __global ushort *ku = (const __global ushort *)k;
   const __global ushort *vu = (const __global ushort *)v;
 
-  int8 qb[V_HDP / 16];
-  for (uint d = 0; d < V_HDP / 16; d++) qb[d] = xmx_load_b(qu, V_QKV_W, nq, V_QKV_W, 16 * d + x0, t0);
+  int8 qb[V_ATTN_TILES];
+  for (uint d = 0; d < min(tiles, (uint)V_ATTN_TILES); d++)
+    qb[d] = xmx_load_b(qu, stride, nq, stride, 16 * d + x0, t0);
 
-  float8 ae[V_HDP / 16], ao[V_HDP / 16];
-  for (uint j = 0; j < V_HDP / 16; j++) ae[j] = ao[j] = (float8)0.0f;
+  float8 ae[V_ATTN_TILES], ao[V_ATTN_TILES];
+  for (uint j = 0; j < count; j++) ae[j] = ao[j] = (float8)0.0f;
   float mrow = -INFINITY, lrow = 0.0f;
 
   for (uint key0 = 0; key0 < npos; key0 += 16) {
     float8 s0 = (float8)0.0f, s1 = (float8)0.0f;
-    __attribute__((opencl_unroll_hint)) for (uint d = 0; d < V_HDP / 16; d++) {
-      const int8 a0 = xmx_load_a8(ku, V_QKV_W, npos, x0 + 16 * d, key0);
-      const int8 a1 = xmx_load_a8(ku, V_QKV_W, npos, x0 + 16 * d, key0 + 8);
-      s0 = xmx_dpas_f16(a0, qb[d], s0);
-      s1 = xmx_dpas_f16(a1, qb[d], s1);
+    for (uint d = 0; d < tiles; d++) {
+      const int8 b = d < V_ATTN_TILES ? qb[d] : xmx_load_b(qu, stride, nq, stride, 16 * d + x0, t0);
+      const int8 a0 = xmx_load_a8(ku, stride, npos, x0 + 16 * d, key0);
+      const int8 a1 = xmx_load_a8(ku, stride, npos, x0 + 16 * d, key0 + 8);
+      s0 = xmx_dpas_f16(a0, b, s0);
+      s1 = xmx_dpas_f16(a1, b, s1);
     }
     s0 *= scale;
     s1 *= scale;
@@ -56,9 +58,9 @@ static inline void v_attn_hpg_impl(__global const half *q, uint nq, __global con
     const half8 h0 = convert_half8(p0), h1 = convert_half8(p1);
     const int8 pb = as_int8((half16)(h0, h1));
     const uint k0 = key0 + 2 * lane, k1 = k0 + 1;
-    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < V_HDP / 16; j++) {
-      const ushort16 v0 = k0 < npos ? vload16(0, vu + (ulong)k0 * V_QKV_W + x0 + 16 * j) : (ushort16)0;
-      const ushort16 v1 = k1 < npos ? vload16(0, vu + (ulong)k1 * V_QKV_W + x0 + 16 * j) : (ushort16)0;
+    for (uint j = 0; j < count; j++) {
+      const ushort16 v0 = k0 < npos ? vload16(0, vu + (ulong)k0 * stride + x0 + 16 * (first + j)) : (ushort16)0;
+      const ushort16 v1 = k1 < npos ? vload16(0, vu + (ulong)k1 * stride + x0 + 16 * (first + j)) : (ushort16)0;
       const int8 va_lo = as_int8(convert_uint8(v0.lo) | (convert_uint8(v1.lo) << 16));
       const int8 va_hi = as_int8(convert_uint8(v0.hi) | (convert_uint8(v1.hi) << 16));
       ae[j] = xmx_dpas_f16(va_lo, pb, ae[j] * alpha);
@@ -68,14 +70,14 @@ static inline void v_attn_hpg_impl(__global const half *q, uint nq, __global con
 
   if (t >= nq) return;
   const float inv = 1.0f / lrow;
-  __global ushort *row = o + (ulong)t * V_D + h * V_HD;
-  for (uint j = 0; j < V_HDP / 16; j++) {
+  __global ushort *row = o + (ulong)t * heads * hd + h * hd + 16 * first;
+  for (uint j = 0; j < count; j++) {
     float e[8], d[8];
     vstore8(ae[j] * inv, 0, e);
     vstore8(ao[j] * inv, 0, d);
     for (uint m = 0; m < 8; m++) {
-      if (16 * j + m < V_HD) row[16 * j + m] = f32_to_bf16(e[m]);
-      if (16 * j + 8 + m < V_HD) row[16 * j + 8 + m] = f32_to_bf16(d[m]);
+      if (16 * (first + j) + m < hd) row[16 * j + m] = f32_to_bf16(e[m]);
+      if (16 * (first + j) + 8 + m < hd) row[16 * j + 8 + m] = f32_to_bf16(d[m]);
     }
   }
 }

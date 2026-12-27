@@ -75,6 +75,8 @@ class FakeCore:
     opened: tuple[int, bytes | None] = (0, None)
     """open's flags and mtp_dir."""
     image_tokens_max: int = 256
+    image_patch_bytes: int = 768
+    image_merge: int = 2
     images: dict[int, list[Image]] = field(default_factory=lambda: {})
     """Each slot's images, as admit_images gave them."""
     cards: int = 2
@@ -110,6 +112,8 @@ class FakeCore:
         info.checkpoints = config.checkpoints
         info.max_step_rows = abi.MAX_STEP_SLOTS
         info.image_tokens_max = self.image_tokens_max
+        info.image_patch_bytes = self.image_patch_bytes
+        info.image_merge = self.image_merge
         self.max_ctx = config.max_ctx
         self.npp = -(-config.max_ctx // 4 // self.cards) * self.cards
         self.kv_pages = -(-config.kv_pages // self.cards) * self.cards if config.kv_pages else config.slots * self.npp
@@ -930,3 +934,23 @@ def test_open_wires_hugetlb_kv_and_checkpoint_budgets_and_reads_facts() -> None:
     assert facts.kv_huge_bytes == 5_700_000_000
     assert facts.checkpoint_huge_bytes == 400_000_000
     assert facts.huge_pages_mapped_bytes == 15 * 2**30
+
+
+def test_native_image_layout_comes_from_the_encoder():
+    core = FakeCore(image_patch_bytes=588, image_merge=3)
+    engine = NativeEngine(core=core)
+    layout = protocol.ImageLayout(side=14, merge=3)
+    assert engine.open(replace(open_config(), shard_paths=("m.gguf",))).image_layout == layout
+    with pytest.raises(EngineError, match="image layout"):
+        engine.admit(0, GREEDY, (9,), (Image(0, 2, 2, bytes(4 * 768)),))
+    image = Image(0, 3, 3, bytes(9 * 588), layout=layout)
+    engine.admit(0, GREEDY, (9,), (image,))
+    assert core.images[0] == [image]
+    engine.close()
+
+
+@pytest.mark.parametrize(("patch", "merge"), [(0, 2), (769, 2), (768, 0)])
+def test_native_refuses_invalid_image_layout(patch: int, merge: int):
+    engine = NativeEngine(core=FakeCore(image_patch_bytes=patch, image_merge=merge))
+    with pytest.raises(EngineError, match="encoder patch layout"):
+        engine.open(replace(open_config(), shard_paths=("m.gguf",)))

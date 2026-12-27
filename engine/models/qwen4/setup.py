@@ -5,7 +5,7 @@ from pathlib import Path
 
 from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import OpenConfig
-from engine.memory_plan import MIB, MemoryPlan, PlanError, PlanOptions, plan
+from engine.memory_plan import MIB, MemoryPlan, PlanError, PlanOptions
 from engine.models.qwen4.tensors import split_of, table_of
 from engine.models.qwen4exp.turns import ChatTokens
 from engine.models.qwen4exp.turns import checkpoint_rule as rule_of
@@ -18,6 +18,7 @@ from engine.models.qwen_family import (
     read_draft_shapes,
     vision_file,
 )
+from engine.models.qwen_vision import plan_with_vision
 from engine.models.shared.dflash import DraftKind, dflash_hidden_size, require_dflash_or_mtp
 from engine.scheduler import CheckpointRule
 
@@ -78,7 +79,7 @@ def open_config(
         max_slots=MAX_STEP_SLOTS,
         draft_kv_host=0,  # MTP and DFlash keep their draft KV on the cards.
     )
-    mp = plan(memory, options)
+    mp = plan_with_vision(memory, options, table)
     return open_from_plan(
         table,
         options,

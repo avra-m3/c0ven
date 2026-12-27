@@ -400,7 +400,9 @@ void test_row_images() {
   auto opener = [](const std::string &, const Options &o) -> std::unique_ptr<Model> {
     return std::make_unique<RowModel>(o);
   };
-  EXPECT(open_engine(&c, nullptr, &e, opener) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
+  engine_info info{};
+  EXPECT(open_engine(&c, &info, &e, opener) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
+  EXPECT(info.image_patch_bytes == 588 && info.image_merge == 2, "encoder patch layout");
   std::vector<uint8_t> pixels(4 * 4 * 588);
   const engine_image im{1, 4, 4, 1, pixels.data()};
   admit(e, 0, {1, 10, 10, 12, 10, 10, 13}, 1);

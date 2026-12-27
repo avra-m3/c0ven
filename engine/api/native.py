@@ -33,7 +33,7 @@ import tempfile
 from collections import deque
 from collections.abc import Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -478,6 +478,12 @@ class NativeEngine:
         if info.api_version != abi.ABI_VERSION:
             self._core.close()
             raise EngineError(ErrorCode.ABI_MISMATCH, f"core has ABI {info.api_version}, Python {abi.ABI_VERSION}")
+        if info.image_tokens_max:
+            side = math.isqrt(info.image_patch_bytes // 3)
+            if not side or 3 * side**2 != info.image_patch_bytes or not info.image_merge:
+                self._core.close()
+                raise EngineError(ErrorCode.INVALID_ARGUMENT, "invalid encoder patch layout")
+            self._image_layout = replace(config.image_layout, side=side, merge=int(info.image_merge))
         if config.private_prefix_tail and not info.private_prefix_tail:
             self._core.close()
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "the loaded model does not support a private prefix tail")
@@ -538,6 +544,7 @@ class NativeEngine:
             timing_fd=-1,
             version=f"core-abi{info.api_version}",
             image_tokens_max=int(info.image_tokens_max),
+            image_layout=self._image_layout,
             host_read_bytes_per_s=float(info.host_read_bytes_per_s),
             loader_threads=int(info.loader_threads),
             loader_bytes_per_s=float(info.loader_bytes_per_s),
