@@ -29,7 +29,7 @@ def build_open_config(
     prompt_chunk: int = 0,
     private_prefix_tail: bool = False,
     routing_profile: bytes = b"",
-    hugetlb_vision: bool = False,
+    vision_budget: int = 0,
 ) -> OpenConfig:
     """Assemble OpenConfig directly from `mp` (`mp.options` and `mp.cards`) and model-specific overrides.
 
@@ -40,11 +40,13 @@ def build_open_config(
     `ordinary_host_limit`: total ordinary host bytes allowed when `hugetlb_pool` is set, or None for no fallback
     limit. `prompt_chunk`: 0 selects the core's default chunk size; positive values override it in tokens.
     `ENGINE_CPU_WORKERS` overrides `cpu_workers` (0 selects the core's default). Raises PlanError if the
-    effective worker count is invalid.
+    effective worker count is invalid. A positive `vision_budget` permits a vision slab of that many bytes
+    only after the arena, n-grams, streamed KV and checkpoints have their full claims.
     """
     opts = mp.options
     has_ngram = mp.ngram_bytes > 0
     huge_fallback = None if ordinary_host_limit is None else ordinary_host_limit - mp.host_bytes
+    spare = mp.hugetlb_left - opts.ngram_hugetlb - opts.kv_hugetlb - opts.checkpoint_hugetlb
     return OpenConfig(
         shard_paths=shard_paths,
         tensors=tensors,
@@ -61,7 +63,7 @@ def build_open_config(
         draft_dir=draft_dir,
         ngram_in_ram=opts.ngram_in_ram if has_ngram else False,
         hugetlb_arena=opts.hugetlb_pool is not None,
-        hugetlb_vision=hugetlb_vision,
+        hugetlb_vision=0 < vision_budget <= spare,
         huge_fallback_bytes=huge_fallback,
         ngram_hugetlb=opts.ngram_hugetlb if has_ngram else 0,
         kv_hugetlb=opts.kv_hugetlb,
