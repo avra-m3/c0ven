@@ -3,7 +3,7 @@ not lost (docs/CACHING.md, "The disk tier"; ADR-0083).
 
 An entry is one checkpoint: a state file (the core's fixed state and the tokens), the KV of its whole blocks of
 BLOCK tokens in block files, and a tail file of the pages after its last whole block. A block file is named by the
-hash of every token up to the block's end, so the checkpoints of one conversation share the block files of the
+hash of every token needed for its cells (including a successor for private tails). Checkpoints share files for the
 prefix they share, and a block is written once. The running state cannot be wound back, so an entry is restored at
 its own length only, never at a prefix of it.
 
@@ -40,7 +40,7 @@ MIN_TOKENS = 1024
 """The shortest checkpoint kept on disk. A shorter prefix reads again in about the time its files take."""
 
 type Chain = list[bytes]
-"""The hashes of a prompt's whole blocks: chain[b] stands for its tokens 0 .. (b + 1) * BLOCK - 1."""
+"""The hashes of the prefix needed to compute each shareable block."""
 
 
 def _sync_written(data_files: Sequence[Path], record_file: Path) -> None:
@@ -72,18 +72,25 @@ def _sync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def chain_of(tokens: Sequence[int], blocks: int | None = None) -> Chain:
-    """The hashes of the first `blocks` whole blocks of `tokens`, all of them by default, and none from the block
-    holding the first image token (negative in a prefix key) on: no entry holds an image."""
-    n = len(tokens) // BLOCK if blocks is None else min(blocks, len(tokens) // BLOCK)
-    wide = np.asarray(tokens[: n * BLOCK], dtype=np.int64)
+def _block_count(length: int, private_tail: bool) -> int:
+    return max(0, length - int(private_tail)) // BLOCK
+
+
+def chain_of(tokens: Sequence[int], blocks: int | None = None, *, private_tail: bool = False) -> Chain:
+    """Hash at most `blocks` complete text blocks (default all) before the first image.
+    With `private_tail`, include the next token in each key and leave a block with no successor in the tail."""
+    n = _block_count(len(tokens), private_tail)
+    if blocks is not None:
+        n = min(n, blocks)
+    extra = int(private_tail)
+    wide = np.asarray(tokens[: n * BLOCK + extra], dtype=np.int64)
     if (images := np.flatnonzero(wide < 0)).size:
-        n = int(images[0]) // BLOCK
-    ids = wide[: n * BLOCK].astype("<i4")
+        n = _block_count(int(images[0]), private_tail)
+    ids = wide[: n * BLOCK + extra].astype("<i4")
     out: Chain = []
     h = b""
     for b in range(n):
-        h = hashlib.blake2b(h + ids[b * BLOCK : (b + 1) * BLOCK].tobytes(), digest_size=16).digest()
+        h = hashlib.blake2b(h + ids[b * BLOCK : (b + 1) * BLOCK + extra].tobytes(), digest_size=16).digest()
         out.append(h)
     return out
 
@@ -126,21 +133,24 @@ class DiskStats:
 
 
 class DiskTier:
-    @staticmethod
-    def check_supported(facts: EngineFacts) -> None:
-        """Raise EngineError(INVALID_ARGUMENT) if the opened engine cannot share blocks by their prefix alone."""
-        if facts.private_prefix_tail:
-            raise EngineError(
-                ErrorCode.INVALID_ARGUMENT,
-                "--kv-disk cannot serve a model with a private prefix tail: a block's key omits the next token",
-            )
+    def check_supported(self, facts: EngineFacts) -> None:
+        """Raise EngineError if another engine's block keys would be unsafe after wake."""
+        if self._private_tail != facts.private_prefix_tail:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "--kv-disk private prefix tail policy mismatch")
+
+    def shared_blocks(self, length: int) -> int:
+        """Return the number of blocks reusable from a matching prefix of `length` tokens."""
+        return _block_count(length, self._private_tail)
+
+    def chain(self, tokens: Sequence[int]) -> Chain:
+        """Return the block keys for `tokens` up to the first image, using this engine's tail policy."""
+        return chain_of(tokens, private_tail=self._private_tail)
 
     def __init__(self, root: Path, identity: str, cap_bytes: int, *, facts: EngineFacts) -> None:
-        """Open root/identity for the engine whose `facts` came from open. Only that engine may save or load.
-        Raise EngineError(INVALID_ARGUMENT) for a private prefix tail before touching files. Otherwise create
-        the folder if needed, scan it and trim it to `cap_bytes` bytes. File system errors can raise OSError."""
-        self.check_supported(facts)
-        self.dir = root / identity
+        """Scan the folder for `identity` under `root` and trim to `cap_bytes`. May raise OSError.
+        Only the engine with these `facts` may save or load. Separate layouts never scan each other's files."""
+        self._private_tail = facts.private_prefix_tail
+        self.dir = root / (identity + "-next" if self._private_tail else identity)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.cap = cap_bytes
         self._entries: dict[str, Entry] = {}
@@ -201,7 +211,7 @@ class DiskTier:
                 blocks = tuple(bytes.fromhex(h) for h in cast("list[str]", block_strs))
                 tail = tuple(cast("list[int]", tail_ints))
                 tail_pages = raw_tail_pages
-                nb = length // BLOCK
+                nb = self.shared_blocks(length)
                 if (
                     length < MIN_TOKENS
                     or len(blocks) != nb
@@ -258,7 +268,7 @@ class DiskTier:
         return self._entries.get(entry_name(tokens)) if storable(tokens) else None
 
     def longest_prefix(self, key: tuple[int, ...], chain: Chain) -> Entry | None:
-        """The longest entry whose tokens are a strict prefix of `key`; `chain` is chain_of(key)."""
+        """The longest entry whose tokens are a strict prefix of `key`; `chain` is self.chain(key)."""
         best: Entry | None = None
         for e in self._entries.values():
             nb = len(e.blocks)
@@ -287,7 +297,7 @@ class DiskTier:
         if not self._entries:
             return 0
         block = max(self._blocks.values(), default=0)
-        new = sum(h not in self._blocks for h in chain_of(tokens))
+        new = sum(h not in self._blocks for h in self.chain(tokens))
         return new * block + min(e.bytes for e in self._entries.values())
 
     # Writes and reads.
@@ -317,7 +327,7 @@ class DiskTier:
         if ahead and self.total + self._estimate(tokens) > self.cap:
             return False
         t0 = time.monotonic()
-        chain = chain_of(tokens)
+        chain = self.chain(tokens)
         nb = len(chain)
         tail_pages = len(pages) - nb * BLOCK_PAGES
         pending: list[tuple[Path, Path, bytes | None]] = []

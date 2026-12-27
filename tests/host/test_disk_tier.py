@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 import protocol
-from engine.api.interface import EngineError, EngineFacts, ErrorCode
+from engine.api.interface import EngineFacts
 from engine.api.mock import MockEngine
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
 from engine.seqstate.disk import BLOCK, MIN_TOKENS, DiskTier, chain_of, entry_name, storable
@@ -66,10 +66,12 @@ def make(
     pages: int | None = None,
     checkpoints: int = 4,
     cap: int = 2**30,
+    private_tail: bool = False,
     options: SchedulerOptions | None = None,
 ) -> Run:
     engine = MockEngine(history)
     facts = engine.open(open_config(slots=slots, context=context, pages=pages, checkpoints=checkpoints))
+    facts = replace(facts, private_prefix_tail=private_tail)
     disk = DiskTier(tmp, "t", cap, facts=facts) if tmp is not None else None
     return Run(engine, Scheduler(engine, facts, options=options, checkpoint_rule=rule, disk=disk))
 
@@ -343,23 +345,43 @@ def two_entries(tmp_path: Path) -> tuple[tuple[int, ...], tuple[int, ...], Engin
     return p[:1100], p[:2100], run.scheduler.facts
 
 
-@pytest.mark.parametrize("existing", [False, True])
-def test_disk_tier_rejects_private_tails_before_touching_files(tmp_path: Path, existing: bool):
-    folder = tmp_path / "t"
-    if existing:
-        _, _, facts = two_entries(tmp_path)
-        (folder / "stray").write_text("a scan would remove this file")
-        files = set(folder.iterdir())
-    else:
-        facts = MockEngine().open(open_config())
-        files = None
-    with pytest.raises(EngineError, match=r"--kv-disk.*private prefix tail") as exc:
-        DiskTier(tmp_path, "t", 1, facts=replace(facts, private_prefix_tail=True))
-    assert exc.value.code is ErrorCode.INVALID_ARGUMENT
-    if files is not None:
-        assert set(folder.iterdir()) == files
-    else:
-        assert not folder.exists()
+@pytest.mark.parametrize("length", [BLOCK, BLOCK + 1, 2 * BLOCK, 2 * BLOCK + 3])
+def test_private_tail_roundtrip(tmp_path: Path, length: int):
+    p = prompt(length + 7)
+    seed = make(tmp_path, rule=marks_at(length), private_tail=True)
+    seed.add(1, p, 1)
+    seed.until_idle()
+    assert seed.scheduler.write_all() == 1
+    again = make(tmp_path, rule=marks_at(length), private_tail=True)
+    tier = again.scheduler.disk
+    assert tier is not None
+    entry = tier.find(p[:length])
+    assert entry is not None
+    assert len(entry.blocks) == (length - 1) // BLOCK
+    assert entry.tail == p[len(entry.blocks) * BLOCK : length]
+    again.add(2, (*p[:length], 94, 12), 1)
+    again.until_idle()
+    assert not again.errors()
+    assert again.done(2).reused == length
+    assert again.tokens(2) == [history((*p[:length], 94, 12))]
+
+
+def test_private_tail_blocks_distinguish_successors(tmp_path: Path):
+    run = make(tmp_path, rule=marks_at(BLOCK + 9), private_tail=True)
+    tier = run.scheduler.disk
+    assert tier is not None
+    common = prompt(BLOCK)
+    a, b = (*common, 55, *prompt(12)), (*common, 56, *prompt(12))
+    assert tier.chain(a) != tier.chain(b)
+    assert tier.chain((*common, -1)) == []
+    assert tier.shared_blocks(len(common)) == 0
+    assert tier.shared_blocks(len(a)) == 1
+    for i, p in enumerate((a, b)):
+        run.add(i, p, 1)
+        run.until_idle()
+    assert run.scheduler.write_all() == 2
+    assert len(list(tier.dir.glob("b-*.kv"))) == 2
+    assert len(DiskTier(tmp_path, "t", 2**30, facts=replace(run.scheduler.facts, private_prefix_tail=False))) == 0
 
 
 def test_removing_an_entry_twice_leaves_the_blocks_it_shares(tmp_path: Path):
