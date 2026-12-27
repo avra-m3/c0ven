@@ -29,11 +29,16 @@ add_library(engine_core STATIC
   models/shared/qwen-family/mtp_shape.cpp
   models/shared/qwen-family/ngram.cpp
   models/shared/qwen-family/swap_reads.cpp
+  models/shared/qwen-family/vision.cpp
   util/host_pool.cpp
   util/json.cpp
   util/parallel.cpp
   ze/arch.cpp
   ze/ze.cpp)
+option(ENGINE_STREAM_VISION_WEIGHTS "Stage image weights from spare reserved pages" OFF)
+if(ENGINE_STREAM_VISION_WEIGHTS)
+  target_compile_definitions(engine_core PRIVATE ENGINE_STREAM_VISION_WEIGHTS)
+endif()
 option(ENGINE_TERMINAL_FORK "Try a same-page terminal sibling for greedy Qwen4 DFlash verification" OFF)
 add_library(engine_core_build INTERFACE)
 if(ENGINE_TERMINAL_FORK)

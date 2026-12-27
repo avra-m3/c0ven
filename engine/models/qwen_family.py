@@ -13,7 +13,7 @@ from typing import cast
 
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS, OpenConfig, SplitKind, Tensor
-from engine.memory_plan import MIB, MemoryPlan, ModelMemory, PlanOptions, host_limit
+from engine.memory_plan import GIB, MIB, MemoryPlan, ModelMemory, PlanOptions, host_limit
 from engine.models.qwen4exp import numbers
 from engine.models.qwen4exp.draft import (
     Q8_BLOCK,
@@ -604,7 +604,6 @@ def open_from_plan(
     draft: Path | None,
     deterministic: bool,
     cpu_workers: int,
-    hugetlb_vision: bool = False,
 ) -> tuple[OpenConfig, MemoryPlan]:
     """Build the ABI config for `mp` and `options`. A served model supplies its tensor offsets and splits;
     the mock has none. `draft` is the optional drafter directory. `ENGINE_CPU_WORKERS` overrides `cpu_workers`."""
@@ -627,6 +626,6 @@ def open_from_plan(
         cpu_workers=cpu_workers,
         ordinary_host_limit=limit,
         draft_dir=str(draft) if draft is not None else "",
-        hugetlb_vision=hugetlb_vision,
+        vision_budget=GIB,
     )
     return config, mp
