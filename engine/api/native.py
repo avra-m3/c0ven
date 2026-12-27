@@ -39,6 +39,7 @@ from typing import Protocol
 
 import numpy as np
 
+import protocol
 from engine.api import abi
 from engine.api.interface import (
     NO_SLOT,
@@ -385,6 +386,7 @@ class NativeEngine:
         self._model_path = b""
         self._draft_dir = b""
         self._vision_path = b""
+        self._image_layout = protocol.IMAGE_LAYOUT
         self._stop_ids: tuple[int, ...] = ()
         self._slots: dict[int, _Slot] = {}
         self._checkpoint_len: dict[int, int] = {}
@@ -469,6 +471,7 @@ class NativeEngine:
         if self._draft_dir:
             c.mtp_dir = self._draft_dir
         self._vision_path = config.vision_path.encode()
+        self._image_layout = config.image_layout
         if self._vision_path:
             c.vision_path = self._vision_path
         info = self._open_with_profile(c, config.routing_profile) if config.routing_profile else self._core.open(c)
@@ -597,6 +600,13 @@ class NativeEngine:
         c.n_stop = len(self._stop_ids)
         for i, token in enumerate(self._stop_ids):
             c.stop[i] = token
+        for image in images:
+            if image.layout != self._image_layout:
+                raise EngineError(ErrorCode.INVALID_ARGUMENT, "image layout does not match the encoder")
+            try:
+                image.check()
+            except ValueError as exc:
+                raise EngineError(ErrorCode.INVALID_ARGUMENT, str(exc)) from exc
         self._core.admit(slot, c, prompt)
         if images:
             try:

@@ -24,6 +24,8 @@ from typing import Protocol
 import numpy as np
 import numpy.typing as npt
 
+import protocol
+
 PAGE_CELLS = 4
 """Cells per KV page: one indexer block (DESIGN.md, section 4). Also in the layout header the core and kernels share."""
 
@@ -150,7 +152,7 @@ class OpenConfig:
     """The drafter, a directory or a file as the model's setup finds it (models/<arch>/setup.py); empty: no
     drafting."""
     vision_path: str = ""
-    """The image encoder's file (the mmproj GGUF, spec/MODEL_VISION.md); empty: no images."""
+    """Image encoder file or checkpoint directory; empty: no images."""
     ngram_in_ram: bool = False
     """Read the whole n-gram table into RAM at open, and serve every row from it."""
     reserve_bytes: int = 0
@@ -171,7 +173,7 @@ class OpenConfig:
     max_cards: int = 0
     """Cards to use (1 to ENGINE_MAX_CARDS); 0 lets the core use up to ENGINE_MAX_CARDS."""
     hugetlb_vision: bool = False
-    """Allow up to 1 GiB of spare reserved pages for packed image weights on supporting builds."""
+    """Allow spare reserved pages for packed image weights on supporting builds."""
     private_prefix_tail: bool = False
     """Require a model with a writable last prefix page or fail at open. False leaves the choice to the model."""
     prompt_chunk: int = 0
@@ -187,6 +189,8 @@ class OpenConfig:
     prepare: Callable[[OpenConfig], OpenConfig] | None = None
     """Optional one-time file adapter at native open. Return a config for the planned layout or raise
     OSError or ValueError. Planning and warm wake never run this hook."""
+    image_layout: protocol.ImageLayout = protocol.IMAGE_LAYOUT
+    """Patch and token layout the model expects for images, including any row terminators."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,7 +250,7 @@ class EngineFacts:
     """The last prefix page must be writable even when full."""
 
 
-IMAGE_PATCH_BYTES = 768
+IMAGE_PATCH_BYTES = protocol.IMAGE_LAYOUT.patch_bytes
 
 CORE_RESERVE = 2**30
 """The device memory per card the core does not count on, by default (engine_config.reserve_bytes)."""
@@ -257,14 +261,20 @@ CORE_RESERVE = 2**30
 class Image:
     """An image, or a pair of a video's frames, in a prompt: its block of tokens starts at prompt index `first`;
     `pixels` holds its grid_h x grid_w patches in the encoder's order (merge windows row-major, each window's four
-    patches row-major), each `frames` x 768 bytes, frame by frame. `frames` is 1 for a still image, whose block holds
-    `<|image_pad|>`, and 2 for a frame pair, whose block holds `<|video_pad|>` (spec/MODEL_VISION.md, section 6)."""
+    patches row-major), each `frames` x `layout.patch_bytes` bytes. `frames` is 1 for a still image, 2 for video.
+    `layout` selects the patch size and any row terminators in the prompt."""
 
     first: int
     grid_h: int
     grid_w: int
     pixels: bytes = field(repr=False)
     frames: int = 1
+    layout: protocol.ImageLayout = protocol.IMAGE_LAYOUT
+
+    @property
+    def span(self) -> int:
+        """Prompt tokens including any row terminators."""
+        return self.layout.span(self.grid_h, self.grid_w)
 
     @property
     def tokens(self) -> int:
@@ -275,7 +285,9 @@ class Image:
             raise ValueError(f"an image's grid must be even and not empty, not {self.grid_h} x {self.grid_w}")
         if self.frames not in (1, 2):
             raise ValueError(f"an image has 1 frame or 2, not {self.frames}")
-        if len(self.pixels) != self.grid_h * self.grid_w * self.frames * IMAGE_PATCH_BYTES:
+        if self.frames == 2 and not self.layout.video:
+            raise ValueError("this image encoder does not read video")
+        if len(self.pixels) != self.grid_h * self.grid_w * self.frames * self.layout.patch_bytes:
             raise ValueError(
                 f"{len(self.pixels)} bytes of pixels for {self.grid_h} x {self.grid_w} patches of "
                 f"{self.frames} frame(s)"
@@ -297,7 +309,7 @@ def prefix_key(prompt: tuple[int, ...], images: tuple[Image, ...]) -> tuple[int,
     key = list(prompt)
     for im in images:
         mark = -1 - im.digest()
-        key[im.first : im.first + im.tokens] = [mark] * im.tokens
+        key[im.first : im.first + im.span] = [mark] * im.span
     return tuple(key)
 
 

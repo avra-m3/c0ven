@@ -1,0 +1,56 @@
+// Pixtral projection and the row spans that replace token embeddings at prompt time.
+#pragma once
+
+#include <functional>
+#include <span>
+
+#include "api/model.h"
+#include "load/direct.h"
+#include "models/nemochonk/pixtral.h"
+
+namespace engine {
+class HostPool;
+namespace ze {
+class Runtime;
+}
+}  // namespace engine
+
+namespace engine::nemochonk {
+
+class Vision {
+ public:
+  static constexpr ImageShape shape{10, kNoToken, Pixtral::pixels, 2, 12, 13, 110};
+  static constexpr uint32_t limit = Pixtral::limit;
+
+  Vision(ze::Runtime &rt, HostPool &pool, const Options &opt);
+  // Borrow each image's pixels until the next set on this slot.
+  void set(uint32_t slot, std::span<const Image> images);
+
+  // copy receives a BF16 offset, pinned source and byte count. Flush both cards before reusing the same rows.
+  using Copy = std::function<void(size_t, const uint16_t *, size_t)>;
+  void place(uint32_t slot, uint32_t pos, uint32_t n, uint32_t streams, bool last_consumer, const Copy &copy);
+
+  // Intersection with a prompt piece. Yield piece offset, projected offset and length, all in tokens.
+  template <class F>
+  static void spans(const Image &im, uint32_t pos, uint32_t n, F emit) {
+    const uint32_t cols = im.grid_w / shape.merge;
+    for (uint32_t y = 0; y < im.grid_h / shape.merge; ++y) {
+      const uint32_t first = im.first + y * (cols + 1);
+      const uint32_t lo = std::max(pos, first), hi = std::min(pos + n, first + cols);
+      if (lo < hi) emit(lo - pos, y * cols + (lo - first), hi - lo);
+    }
+  }
+
+ private:
+  AlignedBuffer fallback_;
+  Pixtral tower_;
+  Pool workers_;
+  uint16_t *stage_;
+  struct Projection {
+    Image im;
+    std::vector<uint16_t> rows;
+  };
+  std::vector<std::vector<Projection>> images_;
+};
+
+}  // namespace engine::nemochonk

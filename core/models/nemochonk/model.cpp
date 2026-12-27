@@ -1,5 +1,6 @@
 #include "models/nemochonk/model.h"
 #include "models/nemochonk/rows.h"
+#include "models/nemochonk/vision.h"
 
 #include <algorithm>
 #include <array>
@@ -82,6 +83,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   ze::List list{rt, 0, ze::List::immediate};
   std::optional<ze::List> peer_trace;
   Residency weights;
+  std::unique_ptr<Vision> vision_;
   Checkpoints checkpoints;
   Connections hc;
   std::optional<Pair> pair;
@@ -337,6 +339,13 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     for (uint32_t r = 0; r < n; r += ffn_tile) host_ffn_counts[r / ffn_tile] = std::min(ffn_tile, n - r);
   }
 
+  void place_images(uint32_t slot, uint32_t pos, uint32_t n, uint32_t streams) {
+    const auto copy = [&](size_t offset, const uint16_t *rows, size_t bytes) {
+      record([&](ze::List &q, Lane &d, const Connections &) { q.copy(d.residual + offset, rows, bytes); });
+    };
+    vision_->place(slot, pos, n, streams, history.empty() || streams == 1, copy);
+  }
+
   void embed(const int32_t *tokens, uint32_t n, uint32_t streams) {
     record([&](ze::List &q, Lane &d, const Connections &h) {
       q.copy(d.counts, host_counts, (n + 7) / 8 * sizeof(uint32_t));
@@ -471,6 +480,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     auto &a = lanes[0];
     auto &b = lanes[1];
     embed(use_cache ? host_tokens : tokens, n, 3);
+    if (prompt && vision_) place_images(slot, pos, n, 3);
     const size_t bytes = size_t(n) * 3 * E * 2;
     bool norm_ready = false, moe_norm_ready = false, moe_ffn_ready = false;
     for (uint32_t i = 0; i < pattern.size(); ++i) {
@@ -769,6 +779,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       });
     }
     embed(use_draft_cache ? host_tokens : next, n, 1);
+    if (prompt && !batch && !replay && vision_) place_images(slot, pos + 1, n, 1);
     record([&](ze::List &q, Lane &d, const Connections &h) {
       if (target) {
         q.copy(d.shortcut, target, 3 * bytes);
@@ -1135,6 +1146,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         cpu_threads_(o.cpu_threads),
         opt_kv_pages_(o.kv_pages),
         reserve_bytes_(o.reserve_bytes) {
+    if (!o.vision_path.empty()) vision_ = std::make_unique<Vision>(rt, weights.host_pool(), o);
     adapt_swaps_ = o.adapt_swaps;
     share_ = o.share_kv && o.adapt_swaps;
     if (adapt_swaps_) {
@@ -1508,6 +1520,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (slots.at(s).pending) throw std::invalid_argument("uncommitted Nano window");
     snapshot(s);
     mixers_->reset(s);
+    if (vision_) vision_->set(s, {});
     if (!history.empty()) {
       history[s] = {};
       for (uint32_t i = 0; i < feedback.nrows; ++i)
@@ -1703,11 +1716,12 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   }
   bool swaps_ready() const override { return true; }
   bool swaps_settled() const override { return true; }
-  void set_images(uint32_t, const Image *, uint32_t n) override {
-    if (n) unsupported();
+  void set_images(uint32_t slot, const Image *images, uint32_t n) override {
+    if (vision_) vision_->set(slot, {images, n});
+    else if (n) unsupported();
   }
-  uint32_t image_tokens_max() const override { return 0; }
-  ImageShape image_shape() const override { return {}; }
+  uint32_t image_tokens_max() const override { return vision_ ? Vision::limit : 0; }
+  ImageShape image_shape() const override { return vision_ ? Vision::shape : ImageShape{}; }
   bool step_fits(const StepIn *, uint32_t n) const override { return n > 0 && n <= kRows; }
   Drafter *drafter() override { return drafter_.get(); }
   // shared::MtpPasses: forward to NativeDraft.
@@ -1854,7 +1868,7 @@ static std::unique_ptr<Nano> build(const Json &params, const Options &opt, bool 
   if (!opt.slots || !opt.max_ctx || opt.max_ctx > 131072 || opt.max_ctx % KV_PAGE_CELLS ||
       pool < opt.max_ctx || pool > UINT32_MAX || (opt.kv_resident && opt.kv_resident < opt.max_ctx) ||
       !opt.prompt_chunk || opt.prompt_chunk > 131072 ||
-      !opt.vision_path.empty() || !opt.candidates || opt.candidates > 64)
+      !opt.candidates || opt.candidates > 64)
     unsupported();
   std::ifstream file(*opt.routing_profile);
   file.exceptions(std::ios::badbit | std::ios::failbit);
