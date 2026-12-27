@@ -548,9 +548,10 @@ def serve(
             if wake_now:
                 load = Load()
                 facts = engine.wake()
+                # Check the retained disk tier against the new facts before publishing READY.
+                scheduler = Scheduler(engine, facts, options, rule, cost=read_cost(cost_file), disk=tier)
                 if (failure := loaded(facts, load)) is not None:
                     raise RuntimeError(failure)
-                scheduler = Scheduler(engine, facts, options, rule, cost=read_cost(cost_file), disk=tier)
                 state = State.AWAKE
             if not scheduler.idle:
                 for e in scheduler.tick(0.002):
