@@ -580,7 +580,14 @@ def test_serving_inputs(tmp_path: Path):
         (tree / "build").mkdir()
         (tree / "build/CMakeCache.txt").write_text("CMAKE_BUILD_TYPE:STRING=Release\n")
     assert impact(a, b) == (SAME, [])
-    for p in ("docs/TESTING.md", "LICENSE", ".github/workflows/ci.yml", "reference/messages.jsonl", "tools/check.py"):
+    for p in (
+        "docs/TESTING.md",
+        "LICENSE",
+        ".github/workflows/ci.yml",
+        "reference/messages.jsonl",
+        "tools/check.py",
+        "tools/benchmark.py",
+    ):
         commit(b, p)
     assert impact(a, b) == (SAME, [])
     cache = b / "build/CMakeCache.txt"

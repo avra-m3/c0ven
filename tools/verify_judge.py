@@ -61,6 +61,7 @@ NEEDS_DECISION = 4
 _LARGE_LOSS = 25.0  # percent; never clear a scenario whose upper estimate reaches this
 # Unknown tools may feed the build or server. Exempt only the named offline modules.
 _OFFLINE_TOOLS = {
+    "tools/benchmark.py",
     "tools/check.py",
     "tools/check_cases.py",
     "tools/check_child.py",
