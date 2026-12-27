@@ -744,7 +744,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def check_hugetlb_fallback(facts: EngineFacts) -> str | None:
         fell_back = 0
-        if config.fixed_placement and plan.tiers is not None:
+        if plan.tiers is not None:
             short = plan.arena_reserved_bytes - plan.arena_payload(facts.arena_huge_bytes)
             if short > 0:
                 log.warning("--hugepages: %.2f GiB of arena payload fell back to ordinary memory", short / GIB)
