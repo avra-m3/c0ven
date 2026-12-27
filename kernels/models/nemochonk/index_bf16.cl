@@ -55,48 +55,59 @@ __kernel void index_scores(__global const ushort *q, __global const ushort *keys
 }
 
 #ifndef ENGINE_HPG
-// Prompt XMX indexer: 4 subgroups cover 64 local keys (16/subgroup) x 4 query rows (2 dpas_bf16 per key load).
+// Prompt XMX indexer: 4 subgroups cover 64 local keys (16/subgroup) x 16 query rows (8 dpas_bf16 per key load).
 // Exact BF16xBF16->FP32 dot products; works for any KV_PAGE_CELLS (lane i loads its own paged key row).
 REQD_SG __attribute__((reqd_work_group_size(64, 1, 1)))
 __kernel void index_scores_xmx(__global const ushort *q, __global const ushort *keys, __global const ushort *weights,
                                __global const uint *pt, uint npp, uint slot, uint rows, uint length,
                                __global float *scores, uint cards, uint card) {
   const uint i = get_global_id(0);
-  const uint r0 = get_group_id(1) * 4;
+  const uint r0 = get_group_id(1) * 16;
   const uint t = index_position(i, cards, card);
   const bool valid = t < length;
   const ulong cell = valid ? index_cell(pt, npp, slot, t, cards) : 0ul;
   __global const uint *krow = (__global const uint *)(keys + cell * 128);
-  const bool has_hi = (r0 + 2) < rows;
-  float8 acc0 = (float8)0.f, acc1 = (float8)0.f;
+  const uint rem = rows > r0 ? rows - r0 : 0u;
+  float8 acc0 = (float8)0.f, acc1 = (float8)0.f, acc2 = (float8)0.f, acc3 = (float8)0.f;
+  float8 acc4 = (float8)0.f, acc5 = (float8)0.f, acc6 = (float8)0.f, acc7 = (float8)0.f;
   __attribute__((opencl_unroll_hint)) for (uint d = 0; d < 128; d += 16) {
-    int8 b = valid ? as_int8(vload8(d >> 4, krow)) : (int8)0;
-    short8 a0 = sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)(r0 * 4));
-    acc0 = dpas_bf16(a0, b, acc0);
-    if (has_hi) {
-      short8 a1 = sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 2) * 4));
-      acc1 = dpas_bf16(a1, b, acc1);
-    }
+    const int8 b = valid ? as_int8(vload8(d >> 4, krow)) : (int8)0;
+    acc0 = dpas_bf16(sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 0) * 4)), b, acc0);
+    if (rem > 2)  acc1 = dpas_bf16(sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 2) * 4)), b, acc1);
+    if (rem > 4)  acc2 = dpas_bf16(sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 4) * 4)), b, acc2);
+    if (rem > 6)  acc3 = dpas_bf16(sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 6) * 4)), b, acc3);
+    if (rem > 8)  acc4 = dpas_bf16(sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 8) * 4)), b, acc4);
+    if (rem > 10) acc5 = dpas_bf16(sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 10) * 4)), b, acc5);
+    if (rem > 12) acc6 = dpas_bf16(sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 12) * 4)), b, acc6);
+    if (rem > 14) acc7 = dpas_bf16(sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 14) * 4)), b, acc7);
   }
   if (!valid) return;
   const float s = 0.08838834764831845f;
-  float4 dots[4] = {acc0.lo, acc0.hi, acc1.lo, acc1.hi};
-  __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 4; m++) {
-    const uint r = r0 + m;
-    if (r >= rows) break;
-    float4 d4 = dots[m];
-    float sc = 0.f;
-    if (weights) {
-      ushort4 w = vload4(r, weights);
-      sc += (bf16_to_f32(w.s0) * .5f) * fmax(d4.s0 * s, 0.f);
-      sc += (bf16_to_f32(w.s1) * .5f) * fmax(d4.s1 * s, 0.f);
-      sc += (bf16_to_f32(w.s2) * .5f) * fmax(d4.s2 * s, 0.f);
-      sc += (bf16_to_f32(w.s3) * .5f) * fmax(d4.s3 * s, 0.f);
-    } else {
-      sc = fmax(d4.s0, 0.f) + fmax(d4.s1, 0.f) + fmax(d4.s2, 0.f) + fmax(d4.s3, 0.f);
-    }
-    scores[(ulong)r * length + i] = sc;
-  }
+  #define STORE_ROW(m, d4) do {                                                        \
+    const uint r = r0 + (m);                                                           \
+    if (r < rows) {                                                                    \
+      float sc = 0.f;                                                                  \
+      if (weights) {                                                                   \
+        ushort4 w = vload4(r, weights);                                                \
+        sc += (bf16_to_f32(w.s0) * .5f) * fmax((d4).s0 * s, 0.f);                      \
+        sc += (bf16_to_f32(w.s1) * .5f) * fmax((d4).s1 * s, 0.f);                      \
+        sc += (bf16_to_f32(w.s2) * .5f) * fmax((d4).s2 * s, 0.f);                      \
+        sc += (bf16_to_f32(w.s3) * .5f) * fmax((d4).s3 * s, 0.f);                      \
+      } else {                                                                         \
+        sc = fmax((d4).s0, 0.f) + fmax((d4).s1, 0.f) + fmax((d4).s2, 0.f) + fmax((d4).s3, 0.f); \
+      }                                                                                \
+      scores[(ulong)r * length + i] = sc;                                              \
+    }                                                                                  \
+  } while (0)
+  STORE_ROW(0, acc0.lo);  STORE_ROW(1, acc0.hi);
+  STORE_ROW(2, acc1.lo);  STORE_ROW(3, acc1.hi);
+  STORE_ROW(4, acc2.lo);  STORE_ROW(5, acc2.hi);
+  STORE_ROW(6, acc3.lo);  STORE_ROW(7, acc3.hi);
+  STORE_ROW(8, acc4.lo);  STORE_ROW(9, acc4.hi);
+  STORE_ROW(10, acc5.lo); STORE_ROW(11, acc5.hi);
+  STORE_ROW(12, acc6.lo); STORE_ROW(13, acc6.hi);
+  STORE_ROW(14, acc7.lo); STORE_ROW(15, acc7.hi);
+  #undef STORE_ROW
 }
 #endif
 

@@ -4,8 +4,10 @@
 
 #ifdef BF16
 #define DPAS xmx_dpas_bf16
+#define DPAS_FIRST(a, b, c) ((c) + xmx_dpas_bf16((a), (b), (float8)0.0f))
 #else
 #define DPAS xmx_dpas_f16
+#define DPAS_FIRST(a, b, c) xmx_dpas_f16_first((a), (b), (c))
 #endif
 
 #ifndef TM
@@ -35,7 +37,11 @@ static inline float post(float x, uint mode) {
 REQD_XMX_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *X, uint ldx,
                                __global const uint *ntok, __global float *Y, uint ldy, uint yhalf, uint mode, float scale,
                                __global ushort *Y2, uint band, uint y2_r0, uint y2_r1) {
+#if TM <= 4
+  __local uint la[8 * TM * 8];
+#else
   __local uint la[2][8 * TM * 8];
+#endif
   __local uint lb[HPG_SG][8][9];
   const uint lane = sg_lane(), sg = sg_id();
   uint gn = get_group_id(0), gt = get_group_id(1);
@@ -50,8 +56,38 @@ REQD_XMX_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ld
   if (t0 >= T || gn * (16 * TN * GEMM_SG) >= N) return;
   const uint n0 = (gn * HPG_SG + sg) * (8 * TN);
   float8 acc[TM][TN];
-  for (uint i = 0; i < TM; i++)
-    for (uint j = 0; j < TN; j++) acc[i][j] = (float8)0.0f;
+  __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++)
+    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++) acc[i][j] = (float8)0.0f;
+#if TM <= 4
+  for (uint k = 0; k < K; k += 16) {
+    for (uint idx = get_local_id(0); idx < 8 * TM * 8; idx += get_local_size(0)) {
+      const uint r = idx >> 3, p = idx & 7u, row = t0 + r;
+      uint val = 0u;
+      if (row < T) {
+        const ushort2 uv = vload2(0, X + (ulong)row * ldx + k + 2 * p);
+        val = (uint)uv.x | ((uint)uv.y << 16);
+      }
+      la[idx] = val;
+    }
+    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++) {
+      const uint col0 = n0 + 8 * j;
+      __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) {
+        const uint col = col0 + m;
+        lb[sg][lane][m] = col < N ? ((__global const uint *)(W + (ulong)col * ldw + k))[lane] : 0u;
+      }
+      barrier(CLK_LOCAL_MEM_FENCE);
+      int8 b;
+      __attribute__((opencl_unroll_hint)) for (uint p = 0; p < 8; p++) b[p] = (int)lb[sg][p][lane];
+      __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++) {
+        int8 av;
+        __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) av[m] = (int)la[(8 * i + m) * 8 + lane];
+        acc[i][j] = (i == 0 && j == 0) ? DPAS_FIRST(av, b, acc[i][j]) : DPAS(av, b, acc[i][j]);
+      }
+      if (j + 1 < TN) sub_group_barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+  }
+#else
   for (uint k = 0, step = 0; k < K; k += 16, step++) {
     __local uint *la_cur = la[step & 1u];
     for (uint idx = get_local_id(0); idx < 8 * TM * 8; idx += get_local_size(0)) {
@@ -83,6 +119,7 @@ REQD_XMX_SG __kernel void gemm(__global const ushort *W, uint N, uint K, uint ld
       for (uint i = 0; i < TM; i++) acc[i][j] = DPAS(a[i], b, acc[i][j]);
     }
   }
+#endif
   for (uint i = 0; i < TM; i++) {
     for (uint j = 0; j < TN; j++) {
       const uint col0 = n0 + 8 * j, n = col0 + lane;
