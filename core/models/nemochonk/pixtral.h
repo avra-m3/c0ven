@@ -11,6 +11,8 @@ namespace engine::nemochonk {
 
 struct Pixtral {
   static constexpr uint32_t patch = 14, pixels = 3 * patch * patch, limit = 1024;
+  static constexpr float means[] = {.48145466f, .4578275f, .40821073f};
+  static constexpr float stds[] = {.26862954f, .26130258f, .27577711f};
   using Weight = const ggml_bf16_t *;
 
   struct Layer {

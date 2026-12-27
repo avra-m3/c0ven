@@ -7,6 +7,7 @@
 #include "api/model.h"
 #include "load/direct.h"
 #include "models/nemochonk/pixtral.h"
+#include "models/nemochonk/weights.h"
 
 namespace engine {
 class HostPool;
@@ -16,6 +17,14 @@ class Runtime;
 }  // namespace engine
 
 namespace engine::nemochonk {
+
+// Header-only load plan. Each destination points into tower, which must remain in place until load completes.
+struct VisionPlan {
+  explicit VisionPlan(const std::string &path, Pixtral &tower);
+  std::vector<std::string> paths;
+  std::vector<std::pair<Pixtral::Weight *, Weight>> tensors;
+  uint64_t bytes = 0;  // BF16, after restoring the on-disk representation
+};
 
 class Vision {
  public:

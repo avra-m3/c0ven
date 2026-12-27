@@ -88,10 +88,10 @@ the top-level `reasoning_effort` extension.
 Images and videos are read from `data:` URLs or base64 only, never fetched from a URL: `image_url` and `video_url`
 parts in Chat Completions, `input_image` parts in Responses, and `image` and `video` blocks in the Anthropic API. An
 Anthropic `tool_result` or a Responses `function_call_output` can contain images alongside text. They stay in the tool
-result, in the order supplied. The designs,
-[ADR-0031](adr/0031-images-through-the-prompt-path.md) for images and
-[ADR-0034](adr/0034-video-as-pairs-of-frames.md) for video, are drafts, not yet accepted. The server needs the
-[image encoder file](MODEL_FILES.md#the-image-encoder) for them.
+result, in the order supplied. [Flash-Next](MODEL_FILES.md#the-image-encoder) and
+[Qwen4](MODEL_FILES.md#qwen4-35b-a3b) read images and video with their matching encoders.
+[Nano](MODEL_FILES.md#nemochonk-nano) reads still images only. `/v1/models` reports the loaded
+model's `architecture.input_modalities`.
 
 ## Client-side tool search
 
