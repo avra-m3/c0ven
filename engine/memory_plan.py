@@ -219,6 +219,8 @@ class PlanOptions:
     placement, and streamed KV leave. 0: ordinary pinned memory."""
     huge_page: int = 2 * MIB
     """One reserved huge page (`Hugepagesize`), bytes."""
+    vision: bool = False
+    """Reserve the model's optional image encoder working memory."""
 
     def slab_bytes(self, payload: int) -> int:
         """Mapped bytes for a slab of `payload` bytes, rounded up to a whole number of huge pages."""

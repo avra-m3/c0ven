@@ -70,6 +70,39 @@ def test_patches_are_in_the_encoders_order():
                 n += 1
 
 
+def test_area_resizing():
+    rgb = np.zeros((28, 3, 3), dtype=np.uint8)
+    rgb[:, 1] = 210
+    out = io.BytesIO()
+    PILImage.fromarray(rgb).save(out, "PNG")
+    gh, gw, data = images.prepare(out.getvalue(), 1, protocol.ROW_IMAGE_LAYOUT)
+    assert (gh, gw) == (2, 2)
+    row = np.frombuffer(data, dtype=np.uint8).reshape(4, 3, 14, 14)[0, 0, 0]
+    assert row.tolist() == [0] * 9 + [140] + [210] * 4
+
+
+def test_row_image(tmp_path: Path):
+    layout = protocol.ROW_IMAGE_LAYOUT
+    gh, gw, pixels = images.prepare(png(80, 41), 64, layout)
+    assert (gh, gw, len(pixels)) == (4, 6, 24 * 588)
+    path = tmp_path / "image"
+    path.write_bytes(pixels)
+    msg = protocol.Img(0, 1, gh, gw, str(path))
+    im = read_image(msg, layout)
+    assert (im.tokens, im.span) == (6, 8)
+    key = prefix_key((1, 10, 10, 10, 12, 10, 10, 10, 13, 2), (im,))
+    assert key == (1, *([-1 - im.digest()] * 8), 2)
+    with pytest.raises(ValueError, match="bytes"):
+        read_image(msg)
+    with pytest.raises(ValueError, match="video"):
+        Image(0, gh, gw, pixels * 2, 2, layout).check()
+    gh, gw, _ = images.prepare(png(3000, 200), 12, layout)
+    assert gh * gw <= 4 * 12
+    out = io.BytesIO()
+    PILImage.new("RGBA", (28, 28)).save(out, "PNG")
+    assert images.prepare(out.getvalue(), 1, layout)[2] == bytes([255]) * 4 * 588
+
+
 def test_prepare_sizes_an_image_to_the_engines_limit():
     gh, gw, pixels = images.prepare(png(640, 488), 64)
     assert gh // 2 * (gw // 2) <= 64

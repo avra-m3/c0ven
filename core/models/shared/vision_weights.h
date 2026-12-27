@@ -11,6 +11,13 @@
 
 namespace engine::shared {
 
+// Host-only encoders read the slab directly. A device pass must stage it through driver memory.
+inline uint8_t *vision_slab(HostPool &pool, uint64_t budget, uint64_t size) {
+  if (!budget) return nullptr;
+  if (auto *slab = pool.alloc_slab(HostPoolTag::vision, size, budget)) return slab->carve(size);
+  return nullptr;
+}
+
 class VisionWeights {
  public:
   // Each stage includes its padding. A zero budget keeps the whole buffer in driver memory.
@@ -25,9 +32,8 @@ class VisionWeights {
       largest_ = std::max(largest_, bytes);
     }
     offsets_.push_back(total_);
-    HostSlab *slab = budget ? pool.alloc_slab(HostPoolTag::vision, total_, budget) : nullptr;
-    if (slab) {
-      data_ = slab->carve(total_);
+    data_ = vision_slab(pool, budget, total_);
+    if (data_) {
       slots_ = static_cast<uint8_t *>(rt.alloc_host(2 * largest_));
     } else {
       data_ = static_cast<uint8_t *>(rt.alloc_host(total_));

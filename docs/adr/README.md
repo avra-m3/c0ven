@@ -112,5 +112,6 @@ make it worth deciding again.
 | [0110](0110-shared-vision.md) | Share vision weight staging and the Qwen image encoder | draft | an encoder needs a different transfer order |
 | [0111](0111-nano-gguf.md) | Nano binds GGUF and safetensors to one weight layout | draft | a new expert format needs different kernels |
 | [0112](0112-disk-block-successor.md) | Key private-tail disk blocks by their successor and allow keep on sleep | draft | a block needs more than one successor |
+| [0113](0113-nano-image-rows.md) | Separate image capacity from prompt length; Nano projects rows on the host | draft | a device encoder fits within the text model's memory budget |
 | [0114](0114-chat-controls.md) | A template chooses its prompt renderer and output parser. APIs share tool replay and output events | draft | a template needs a new output event |
 | [0115](0115-prepare-model-files-at-open.md) | Model setups can prepare native files at open. Qwen packs Transformers weights in the engine cache | draft | a target reads BF16 Qwen experts and n-grams directly |

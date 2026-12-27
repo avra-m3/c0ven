@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
+import protocol
 from engine import process
 from engine.api.interface import PAGE_CELLS, OpenConfig, SplitKind
 from engine.api.mock import MockEngine
@@ -504,3 +505,14 @@ def test_physical_splits(nano: Path):
                 assert left.row_bytes == (rows // 2) * width
             if t.name.endswith(".weight"):
                 assert left.row_bytes % 16 == 0
+
+
+def test_image_host_budget(nano: Path):
+    opts = PlanOptions(cards=2, context=4096, usable_vram=16 * GIB, hugetlb_pool=128 * GIB)
+    text, baseline = open_config(nano, opts)
+    enabled, plan = open_config(nano, replace(opts, vision=True))
+    assert enabled.hugetlb_vision
+    assert not text.hugetlb_vision
+    assert enabled.image_layout == protocol.ROW_IMAGE_LAYOUT
+    assert plan.weights_per_card == baseline.weights_per_card
+    assert plan.options.host_working == baseline.options.host_working + 4 * GIB

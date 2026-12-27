@@ -366,7 +366,11 @@ def create_app(
         return JSONResponse({"input_tokens": len((await render(req)).ids)})
 
     async def models(_: Request) -> Response:
-        modalities = ["text", "image", "video"] if engine.image_tokens_max else ["text"]
+        modalities = ["text"]
+        if engine.image_tokens_max:
+            modalities.append("image")
+            if model.image_layout.video:
+                modalities.append("video")
         model_info = {
             "id": model.name,
             "object": "model",
