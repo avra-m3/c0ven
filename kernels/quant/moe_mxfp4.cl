@@ -141,10 +141,12 @@ kernel void moe_mxfp4_g(global const uchar *cache, ulong slot_bytes, ulong matri
     uint q = ld_u32(codes + 16 * b + 4 * lane);
     half8 w = unpack8_raw(q, pairs);
     float s = scale_f32(scales[b]);
+    float4 wlo = convert_float4(w.lo) * s;
+    float4 whi = convert_float4(w.hi) * s;
     for (uint i = 0; i < 4; i++) {
       if (i < n) {
         half8 a = vload8(4 * u + lane, x + (ulong)asg[i] * K);
-        acc[i] += (dot(convert_float4(a.lo), convert_float4(w.lo)) + dot(convert_float4(a.hi), convert_float4(w.hi))) * s;
+        acc[i] += dot(convert_float4(a.lo), wlo) + dot(convert_float4(a.hi), whi);
       }
     }
   }
