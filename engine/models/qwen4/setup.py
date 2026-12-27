@@ -56,11 +56,6 @@ def open_config(
         if hidden != width:
             raise PlanError(f"DFlash hidden_size {hidden!r} does not match Qwen4 embedding width {width}")
     shapes, mtp_expert_bytes = read_draft_shapes(draft, model, table_cache) if draft is not None else ({}, None)
-    if any(name.startswith("mtp.") for name in shapes):
-        # Qwen4 builds one MTP router; the head reads embedding rows from this target.
-        router = shapes.get("mtp.layers.0.mlp.gate.weight")
-        if router != (256, width):
-            raise ValueError(f"Qwen4 MTP needs a 256 by {width} router; the manifest gives {router}")
     # The native prompt needs a full 64-token tile; the indexer addresses context in four-token blocks.
     memory = replace(
         model_memory(
@@ -70,6 +65,7 @@ def open_config(
             split_of,
             _WORKING,
             card_vram=options.card_vram,
+            working_experts=256,
             dflash_value_bytes=2,
             dflash_prompt=True,
             mtp_expert_bytes=mtp_expert_bytes,

@@ -29,8 +29,6 @@
 #define Q_IDX_XMX_TB 2  // p_idx_score_xmx's blocks per sub-group lane
 #define Q_IDX_XMX_SG 4  // p_idx_score_xmx's sub-groups per work-group
 
-// Q_EXPERTS is a build option of the modules that route experts (kernels/models/qwen4/CMakeLists.txt, ADR-0063).
-
 #define GDN_TILES 4  // work-groups per value head in decode and commit
 #define GDN_PARTS 4  // lanes per value column
 #define Q_GDN_PROMPT_GR 4  // sub-groups per prompt recurrence work-group

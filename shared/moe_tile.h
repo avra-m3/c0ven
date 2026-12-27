@@ -6,6 +6,7 @@
 #include "quant.h"
 #include "types.h"
 
+#define MOE_SCAN_WG 512  // experts per pass of the prompt scan
 #define MOE_TILE 64  // a multiple of 32
 
 typedef struct {

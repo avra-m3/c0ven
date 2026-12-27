@@ -1,8 +1,7 @@
 # qwen4exp's kernel modules (ADR-0024 item 3), named qwen4exp*.
 set(ENGINE_MODEL_HEADER_FAMILY qwen-family)
 
-# The modules that route experts: one for each count a file can have, which core/models/qwen4exp/shape.cpp picks from
-# (ADR-0063). The draft layer's checkpoint always has 512.
+# Tuned row widths. Both modules accept other widths at run time (ADR-0122).
 foreach(experts 512 256)
   if(experts EQUAL 512)
     set(suffix "")
@@ -10,12 +9,12 @@ foreach(experts 512 256)
     set(suffix "_e${experts}")
   endif()
   engine_add_kernel_module(qwen4exp${suffix} SOURCE kernels/models/qwen4exp/layer.cl
-                           OPTIONS -DQ_EXPERTS=${experts} -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
+                           OPTIONS -DRT_EXPERTS=${experts} -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
   # The same for the decode steps of up to 8 rows (STEP_NARROW_ROWS, shared/step.h).
   engine_add_kernel_module(qwen4exp${suffix}_r8 SOURCE kernels/models/qwen4exp/layer.cl
-                           OPTIONS -DQ_EXPERTS=${experts} -DSTEP_ROWS=8 -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
+                           OPTIONS -DRT_EXPERTS=${experts} -DSTEP_ROWS=8 -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
   engine_add_kernel_module(qwen4exp_prompt${suffix} SOURCE kernels/models/qwen4exp/prompt.cl
-                           OPTIONS -DQ_EXPERTS=${experts} -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
+                           OPTIONS -DRT_EXPERTS=${experts} -I${CMAKE_SOURCE_DIR}/core/models/qwen4exp)
 endforeach()
 engine_add_kernel_module(qwen4exp_attn SOURCE_XE2 kernels/models/qwen4exp/xe2/prompt_attn.cl
                          SOURCE_XE_HPG kernels/models/qwen4exp/xe_hpg/prompt_attn.cl

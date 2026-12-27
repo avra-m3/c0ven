@@ -100,8 +100,8 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
     bf16mv(W, M.router, s.experts + 1, E, card.xbf16, nrest, card.rl);
     uint32_t *nmiss = card.nmiss;  // scratch: the MTP has no misses
     MissJob *nojobs = nullptr;
-    L.launch(q4("router"), {card.rl, M.slot_map, card.x, card.ids, card.w, card.slots, nmiss, nojobs, pr}, Wr, 1, 1,
-             lib_->arch(card.dev).vector_sg);
+    L.launch(q4("router"), {card.rl, M.slot_map, card.x, card.ids, card.w, card.slots, nmiss, nojobs, pr, s.experts},
+             Wr, 1, 1, lib_->arch(card.dev).vector_sg);
     L.launch(q4("moe_group"), {card.slots, pr, card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
     {
       const uint32_t gqk = quant_block_values(s.gu_type);
@@ -124,8 +124,8 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
     bf16mv(W, M.sh_down, E, split.ff, card.xb16, nrest, card.s);
     float *p2 = mex2_ + (size_t)c * STEP_MAX_ROWS * E;
     const float *nocpu = nullptr;
-    L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, nocpu, nmiss, pr, p2}, E / 64, Wr, 1, 64, 1,
-             1, (*mevents_)[1 * C + c]);
+    L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, nocpu, nmiss, pr, p2, s.experts},
+             E / 64, Wr, 1, 64, 1, 1, (*mevents_)[1 * C + c]);
     exchange(1, mex2_, card.inj[1] + s.hc_lr);
     // The MTP's own final mixer, then the main head (step 5), from its residual R (kept for the next draft step).
     hc_mix(M.mx_norm, M.mx_down, M.mx_up, card.lr, s.hc_lr, pr, Wr);

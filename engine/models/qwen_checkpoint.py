@@ -38,15 +38,15 @@ class _Profile:
     layers: int
     heads: int
     vheads: int
-    experts: int
     used: int
     context: int
     part_rows: int
+    experts: int = 0
 
 
 _PROFILES = {
-    "qwen4_exp": _Profile("qwen4exp", 2560, 48, 24, 48, 512, 10, 262144, 2500012),
-    "qwen4_moe": _Profile("qwen4", 2048, 40, 16, 32, 256, 8, 1048576, 1250028),
+    "qwen4_exp": _Profile("qwen4exp", 2560, 48, 24, 48, 10, 262144, 2500012),
+    "qwen4_moe": _Profile("qwen4", 2048, 40, 16, 32, 8, 1048576, 1250028),
 }
 
 
@@ -57,6 +57,16 @@ def _require(config: object, expected: dict[str, object]) -> None:
         found: object = cast("dict[str, object]", config).get(key)
         if type(found) is not type(value) or found != value:
             raise ValueError(f"unsupported Qwen {key}: expected {value}")
+
+
+def router_width(count: object, used: object, layers: int) -> int:
+    """Return the expert count per layer. Reject non-integers, fewer than `used` winners or maps too large
+    for the native byte count (`layers` decoder layers or one MTP layer)."""
+    if type(count) is not int or type(used) is not int or not 0 < used <= count:
+        raise ValueError(f"expert_count {count} must cover expert_used_count {used}")
+    if layers * count * 8 >= 1 << 32:
+        raise ValueError("expert_count is too large for the slot and staging maps")
+    return count
 
 
 def _profile(model: Path) -> _Profile:
@@ -77,7 +87,6 @@ def _profile(model: Path) -> _Profile:
             "vocab_size": 248320,
             "hc_count": 4,
             "hc_lowrank": p.embd // 8,
-            "num_experts": p.experts,
             "num_experts_per_tok": p.used,
             "moe_intermediate_size": p.embd // 4,
             "shared_expert_intermediate_size": p.embd // 4,
@@ -116,7 +125,8 @@ def _profile(model: Path) -> _Profile:
         },
     )
     _require(config, {"image_token_id": 248056, "video_token_id": 248057})
-    return p
+    count = cast("dict[str, object]", text).get("num_experts")
+    return replace(p, experts=router_width(count, p.used, p.layers))
 
 
 def recognize(model: Path) -> str:
@@ -458,7 +468,11 @@ def checkpoint(model: Path) -> Checkpoint:
         for branch in ("embedding", "hidden"):
             draft.take(f"mtp.fc_{branch}.weight", (e, e))
         draft.mixer(p, "mtp.hyper_connection_mixer.", "output_hc_", inject=False)
-        draft.layer(p, "mtp.layers.0.", "blk.0.", attention=True)
+        gate = draft.remaining.get("mtp.layers.0.mlp.gate.weight")
+        if gate is None or len(gate.shape) != 2:
+            raise ValueError("missing or invalid MTP router")
+        head = replace(p, experts=router_width(gate.shape[0], p.used, 1))
+        draft.layer(head, "mtp.layers.0.", "blk.0.", attention=True)
         if draft.remaining:
             raise ValueError(f"unexpected Qwen tensor: {next(iter(draft.remaining))}")
     return Checkpoint(
