@@ -1,8 +1,10 @@
 #include "models/nemochonk/vision.h"
 
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <variant>
 
 #include "load/safetensors.h"
 #include "models/nemochonk/gguf.h"
@@ -41,8 +43,9 @@ void check(const GgufModel &f) {
       float(f.get_float("clip.vision.attention.layer_norm_epsilon")) != 1e-5f)
     throw std::invalid_argument("expected a Nano Pixtral GGUF projector");
   auto rgb = [&](const char *key, const float *expected) {
-    const auto &v = std::get<std::vector<double>>(f.metadata().at(key));
-    if (v.size() != 3 || !std::equal(v.begin(), v.end(), expected))
+    const auto it = f.metadata().find(key);
+    const auto *v = it == f.metadata().end() ? nullptr : std::get_if<std::vector<double>>(&it->second);
+    if (!v || v->size() != 3 || !std::equal(v->begin(), v->end(), expected))
       throw std::invalid_argument(std::string("unsupported Nano projector: ") + key);
   };
   rgb("clip.vision.image_mean", Pixtral::means);
