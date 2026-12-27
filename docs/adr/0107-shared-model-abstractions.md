@@ -83,8 +83,7 @@ Adding a model currently copies or re-implements subsystems that share the same 
 
 - **Drafting:** `MtpDrafter` (shared by `qwen4exp`, `qwen4`, and `nemochonk`), `DflashDrafter`, `DflashFile`,
   `df_load_card` / `df_submit_pass`, `DraftVocab` (`core/models/shared/draft_vocab.h`, enabled for both Qwen models),
-  and `mxfp4_head` (`core/models/shared/mxfp4_head.h`, used by Nano and opt-in via `ENGINE_DFLASH_MXFP4_HEAD=1` for
-  Qwen DFlash).
+  and `mxfp4_head` (`core/models/shared/mxfp4_head.h`, used by Nano).
 - **Expert movement:** `core/models/shared/expert_movement.{h,cpp}` (`LayerSlots`, `SwapTables`, and `eligible_in`
   mask keeping disk-tier experts out of RAM-to-VRAM swaps) and `core/models/shared/kv_vm.h`. `OpenConfig::allow_swaps`
   decouples adaptive swaps from `SHARE_KV` so models with `fixed_placement` enabled (such as `nemochonk`) run live
