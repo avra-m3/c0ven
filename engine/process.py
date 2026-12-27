@@ -37,7 +37,6 @@ from engine.api.interface import CORE_RESERVE, Engine, EngineError, EngineFacts,
 from engine.memory_plan import (
     GIB,
     MemoryPlan,
-    PlanError,
     PlanOptions,
     model_files,
     ngram_auto,
@@ -213,6 +212,35 @@ def ngram_placement(mode: str, plan: MemoryPlan, mem_total: int | None) -> tuple
             return False, 0
 
 
+def add_component_args(p: argparse.ArgumentParser) -> None:
+    """Register optional drafter and image encoder paths and opt-outs on a server or planner parser."""
+    p.add_argument(
+        "--draft-dir",
+        type=Path,
+        help="the drafter, a directory or a file; default: the one the model finds beside the model file",
+    )
+    p.add_argument("--no-draft", action="store_true", help="decode without the draft layer")
+    p.add_argument(
+        "--vision",
+        type=Path,
+        help="the image encoder (a companion mmproj file or Nano indexed checkpoint); overrides discovery",
+    )
+    p.add_argument("--no-vision", action="store_true", help="read no images")
+
+
+def component_paths(
+    setup: ModelSetup, model: Path | None, cards: int, args: argparse.Namespace, table_cache: Path | None = None
+) -> tuple[Path | None, Path | None]:
+    """Return the drafter and vision paths selected by add_component_args for model, or neither without a model.
+    Disable flags skip discovery even with explicit paths. Otherwise pass cards and table_cache to the model's
+    drafter lookup. A bad file or directory raises ValueError or OSError."""
+    if model is None:
+        return None, None
+    draft = None if args.no_draft else args.draft_dir or setup.draft_dir(model, table_cache, cards=cards)
+    vision = None if args.no_vision else args.vision or setup.vision_file(model)
+    return draft, vision
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="python -m engine", description=(__doc__ or "").splitlines()[0])
     p.add_argument("--backend", choices=BACKENDS, default="native")
@@ -278,18 +306,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--deterministic", action="store_true", help="ADR-0016's switches, for level-6 tests")
     p.add_argument("--fixed-work", action="store_true", help="freeze timing choices for single-request speed checks")
-    p.add_argument(
-        "--draft-dir",
-        type=Path,
-        help="the drafter, a directory or a file; default: the one the model finds beside the model file",
-    )
-    p.add_argument("--no-draft", action="store_true", help="decode without the draft layer")
-    p.add_argument(
-        "--vision",
-        type=Path,
-        help="the image encoder (a companion mmproj file or Nano indexed checkpoint); overrides discovery",
-    )
-    p.add_argument("--no-vision", action="store_true", help="read no images")
+    add_component_args(p)
     p.add_argument("--prompt-budget-ms", type=float, default=SchedulerOptions().prompt_budget_ms)
     p.add_argument("--decode-share", type=float, default=SchedulerOptions().decode_share)
     p.add_argument("--chunk-rows", type=int, default=SchedulerOptions().chunk_rows)
@@ -649,17 +666,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     if the_host is not None and the_host.huge_page_size:
         options = dataclasses.replace(options, huge_page=the_host.huge_page_size)
-    draft: Path | None = None
-    if native and not args.no_draft and args.model is not None:
-        draft = args.draft_dir or model.draft_dir(args.model, args.table_cache, cards=options.cards)
+    try:
+        draft, vision = component_paths(model, args.model if native else None, options.cards, args, args.table_cache)
+    except (OSError, ValueError) as exc:
+        print(protocol.Error(None, f"model files: {exc}").encode(), flush=True)
+        return 1
     workers: dict[str, int] = {}
     if the_host is not None:
         n, source = the_host.cpu_workers()
         workers["cpu_workers"] = n
         log.info("CPU workers: %d, bounded by %s (ENGINE_CPU_WORKERS overrides)", n, source)
-    vision = (
-        None if args.no_vision or not native or args.model is None else args.vision or model.vision_file(args.model)
-    )
     options = dataclasses.replace(options, vision=vision is not None)
     # The core's working memory from an earlier load with the same options, in place of the estimate. It is kept
     # beside the draft layer's cache.
@@ -706,7 +722,7 @@ def main(argv: list[str] | None = None) -> int:
                 config, plan = model.open_config(
                     args.model, options, args.deterministic, draft, args.table_cache, **workers
                 )
-    except PlanError as exc:
+    except (OSError, ValueError) as exc:
         print(protocol.Error(None, f"memory plan: {exc}").encode(), flush=True)
         return 1
     if options.hugetlb_pool is not None:
