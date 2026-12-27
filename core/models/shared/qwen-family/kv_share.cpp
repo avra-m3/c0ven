@@ -323,16 +323,12 @@ void Model::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
   ring_to_ = ring;
 }
 
-void Model::fill_evict(Pool &pool) {
-  std::vector<std::pair<const Evict *, uint32_t>> v;
+std::vector<qwen_family::ExpertRead> Model::eviction_reads() const {
+  std::vector<qwen_family::ExpertRead> reads;
   for (const Evict &ev : evict_next_)
-    for (uint32_t k = 0; k < ev.victims.size(); k++) v.push_back({&ev, k});
-  pool.run(v.size(), [&](uint64_t i) {
-    const Evict &ev = *v[i].first;
-    fill_piece(ev.l, ev.victims[v[i].second], host_layers_[ev.l]->pieces[ev.first + v[i].second]);
-  });
-  for (const Evict &ev : evict_next_)
-    for (uint32_t e : ev.victims) release_expert(ev.l, e);
+    for (uint32_t k = 0; k < ev.victims.size(); k++)
+      reads.push_back(expert_read(ev.l, ev.victims[k], host_layers_[ev.l]->pieces[ev.first + k]));
+  return reads;
 }
 
 // The planned eviction, its pieces filled: the experts in the slots a layer gives up move into the slots below that
@@ -506,7 +502,7 @@ void Model::kv_need(uint32_t in_use, uint32_t resident) {
   reap_remap();
   if (!backed()) finish_remap();
   if (!backed()) {
-    if (swap_bg_.joinable()) swap_bg_.join();
+    join_swap();
     apply_round();
     finish_remap();
   }
@@ -514,7 +510,12 @@ void Model::kv_need(uint32_t in_use, uint32_t resident) {
     const auto t0 = std::chrono::steady_clock::now();
     plan_evict(std::min(kv_pages_, kv_want_ + kv_margin_), std::min(kv_res_, ring_want_ + kv_margin_), false);
     if (!evict_next_.empty()) {
-      fill_evict(*pool_);
+      try {
+        swap_reads_->run(eviction_reads(), ngram_->priority(), qwen_family::SwapReads::Mode::blocking);
+      } catch (...) {
+        evict_next_.clear();  // a later round must not install incomplete victims
+        throw;
+      }
       apply_evict(t0, false);
     }
     if (!backed()) throw std::logic_error("kv_need: the pages are not backed");
@@ -530,7 +531,7 @@ void Model::kv_ahead() {
   if (kv_own_ >= std::min(kv_pages_, kv_want_ + kv_margin_) &&
       (!kv_res_ || ring_own_ >= std::min(kv_res_, ring_want_ + kv_margin_)))
     return;
-  if (swap_bg_.joinable()) swap_bg_.join();
+  join_swap();
   if (!swap_next_.empty()) apply_round();
   plan_evict(std::min(kv_pages_, kv_want_ + 2 * kv_margin_), std::min(kv_res_, ring_want_ + 2 * kv_margin_), true);
   if (!evict_next_.empty()) start_round();  // the eviction only: no swaps chosen with it

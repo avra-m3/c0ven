@@ -62,7 +62,7 @@ Ngram::Ngram(const GgufModel &model, uint64_t cache_rows, unsigned readers, bool
   if (fd_ < 0)
     throw std::system_error(errno, std::generic_category(),
                             "cannot open the n-gram table's shard with O_DIRECT (ADR-0015)");
-  readers_ = std::make_unique<Pool>(readers > 1 ? readers - 1 : 0);
+  readers_ = std::make_unique<DirectReader::ReadPool>(readers > 1 ? readers - 1 : 0);
   if (!host_pool_) {
     owned_pool_ = std::make_unique<HostPool>();
     host_pool_ = owned_pool_.get();
@@ -171,7 +171,7 @@ void Ngram::gather_rows(const int32_t *t, const int32_t *p1, const int32_t *p2, 
     auto r = rows(t[i], p1[i], p2[i]);
     std::memcpy(&ids[(size_t)i * kNgramHeads], r.data(), sizeof r);
   }
-  fill(ids, n, u);
+  fill(ids, n, u, true);
 }
 
 void Ngram::gather_many(const int32_t *tokens, uint32_t n, int32_t p1, int32_t p2, float *u) {
@@ -182,10 +182,10 @@ void Ngram::gather_many(const int32_t *tokens, uint32_t n, int32_t p1, int32_t p
     auto r = rows(tokens[i], q1, q2);
     std::memcpy(&ids[(size_t)i * kNgramHeads], r.data(), sizeof r);
   }
-  fill(ids, n, u);
+  fill(ids, n, u, false);
 }
 
-void Ngram::fill(const std::vector<uint64_t> &ids, uint32_t n, float *u) {
+void Ngram::fill(const std::vector<uint64_t> &ids, uint32_t n, float *u, bool decode) {
   stats_.rows += ids.size();
   // where[k]: the row's bytes for ids[k] (a cache slot, or the read buffer).
   std::vector<const uint8_t *> where(ids.size(), nullptr);
@@ -204,7 +204,13 @@ void Ngram::fill(const std::vector<uint64_t> &ids, uint32_t n, float *u) {
     miss_of[k] = it->second;
   }
   std::vector<uint8_t> got(miss.size() * row_bytes_);
-  if (!miss.empty()) read_rows(miss, got.data());
+  if (!miss.empty()) {
+    auto read = [&] { read_rows(miss, got.data()); };
+    if (decode && !ram_)
+      priority_.decode(read);
+    else
+      read();
+  }
   stats_.reads += miss.size();
   for (size_t k = 0; k < ids.size(); k++)
     if (miss_of[k] != UINT32_MAX) where[k] = &got[(size_t)miss_of[k] * row_bytes_];
