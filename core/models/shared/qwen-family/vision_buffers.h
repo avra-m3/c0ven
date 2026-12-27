@@ -5,10 +5,10 @@
 #include <array>
 #include <vector>
 
-#include "models/qwen4/vision_sizes.h"
+#include "qwen-family/vision_sizes.h"
 #include "models/shared/quant_ops.h"
 
-namespace engine::qwen4::detail {
+namespace engine::qwen_family::detail {
 
 inline constexpr uint32_t kVQkvW = V_H * V_HDP;  // fp16 values per row of q, k and v (vision.cl's V_QKV_W)
 inline constexpr uint32_t kFramesMax = 2;        // a pair of video frames (section 6)
@@ -56,4 +56,4 @@ inline uint32_t image_windows(uint32_t limit, uint32_t cards, const uint64_t *co
   return 0;
 }
 
-}  // namespace engine::qwen4::detail
+}  // namespace engine::qwen_family::detail
