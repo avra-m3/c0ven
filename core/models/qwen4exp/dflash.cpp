@@ -1,7 +1,4 @@
-// The DFlash 2 drafter (docs/MODEL_FILES.md, "The DFlash 2 drafter"; ADR-0050): five Qwen3-shaped layers that read
-// the main model's hidden states at five layers and draft a block of positions in one pass. Split by heads and MLP
-// rows as the draft layer is (docs/DESIGN.md, section 5), with two exchanges a layer; each slot keeps the drafter's K
-// and V of its last DF_RING positions. Its BF16 weights and config are the files as published.
+// DFlash 2: bind target taps, embeddings, group exchanges and the output head to the shared block recorder.
 #include <algorithm>
 #include <cstring>
 #include <stdexcept>
@@ -11,45 +8,37 @@
 #include "ggml-cpu.h"
 #include "models/qwen4exp/model_impl.h"
 #include "models/shared/dflash_loader.h"
-#include "models/shared/dflash_runtime.h"
+#include "models/shared/dflash_record.h"
 
 namespace engine::qwen4exp {
 
 using namespace detail;
 
-namespace {
-
-constexpr shared::DflashShape kDfShape{
-    DF_LAYERS, DF_EMBD,   DF_H,   DF_KV,
-    DF_D,      DF_FF,     DF_GROUP, DF_KP / 2 / (DF_EMBD / DF_GROUP),
-    DF_WINDOW, DF_ROPE_BASE, STEP_MAX_RUN, DF_EPS,
-};
-
-}  // namespace
-
 std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &name, size_t elements) {
-  return shared::read_dflash_tensor(dir, name, elements, kDfShape);
+  return shared::read_dflash_tensor(dir, name, elements, read_df_config(dir).shape);
 }
 
 DfConfig read_df_config(const std::string &dir) {
-  const shared::DflashConfig parsed = shared::read_dflash_config(dir, kDfShape);
+  const shared::DflashConfig parsed = shared::read_dflash_config(dir);
   if (parsed.is_causal)
     throw std::runtime_error("qwen4exp DFlash 2 does not support causal draft blocks (is_causal: true)");
   DfConfig c{};
+  c.shape = parsed.shape;
   c.mask_token = parsed.mask_token;
-  for (uint32_t k = 0; k < DF_LAYERS; k++) c.targets[k] = parsed.target_layer_ids[k];
+  c.targets = parsed.target_layer_ids;
   return c;
 }
 
 bool is_dflash_dir(const std::string &dir) { return shared::is_dflash_dir(dir); }
 
 void Model::init_dflash() {
-  if (shape_.embd != DF_EMBD)
-    throw std::runtime_error("DFlash 2 reads hidden states of " + std::to_string(DF_EMBD) +
-                             " values; the model's are " + std::to_string(shape_.embd));
   dfc_ = read_df_config(opt_.draft_dir);
+  dfc_.shape.validate_cards(last_width());
+  if (shape_.embd != dfc_.shape.embd)
+    throw std::runtime_error("DFlash 2 reads hidden states of " + std::to_string(dfc_.shape.embd) +
+                             " values; the model's are " + std::to_string(shape_.embd));
   df_vocab_ = shared::DraftVocab::read(opt_.draft_dir, shape_.vocab);
-  for (uint32_t k = 0; k < DF_LAYERS; k++)
+  for (uint32_t k = 0; k < dfc_.shape.layers; k++)
     if (dfc_.targets[k] >= shape_.layers)
       throw std::runtime_error("DFlash 2 reads layer " + std::to_string(dfc_.targets[k]) + "; the model has " +
                                std::to_string(shape_.layers));
@@ -61,18 +50,18 @@ void Model::init_dflash() {
   dfbplan_ = static_cast<DraftPlan *>(rt_->alloc_host(sizeof(DraftPlan)));
   std::memset(dfcplan_, 0, sizeof(DraftPlan));
   std::memset(dfbplan_, 0, sizeof(DraftPlan));
-  dfembed_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * DF_EMBD * 4));
-  dfex_ = static_cast<float *>(rt_->alloc_host((size_t)2 * DF_LAYERS * C * STEP_MAX_ROWS * DF_EMBD * 4));
+  dfembed_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * dfc_.shape.embd * 4));
+  dfex_ = static_cast<float *>(rt_->alloc_host((size_t)2 * dfc_.shape.layers * C * STEP_MAX_ROWS * dfc_.shape.embd * 4));
   dtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * opt_.candidates * 4));
   dtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * opt_.candidates * 4));
   dtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(C * STEP_MAX_ROWS * 4));
   // The exchanges' events, then one a card in the last group: its context pass is done.
-  devents_ = std::make_unique<ze::EventPool>(*rt_, (2 * DF_LAYERS + 1) * C);
-  const size_t pf = (size_t)PROMPT_MAX_RUNS * STEP_MAX_RUN * DF_FEAT * 2;
+  devents_ = std::make_unique<ze::EventPool>(*rt_, (2 * dfc_.shape.layers + 1) * C);
+  const size_t pf = (size_t)PROMPT_MAX_RUNS * STEP_MAX_RUN * dfc_.shape.feat_dim() * 2;
   pfeat_ = static_cast<uint16_t *>(rt_->alloc_host(pf));
   std::memset(pfeat_, 0, pf);
   if (ngroups() > 1) {
-    const size_t hf = (size_t)STEP_MAX_ROWS * DF_FEAT * 2;
+    const size_t hf = (size_t)STEP_MAX_ROWS * dfc_.shape.feat_dim() * 2;
     df_feat_host_ = static_cast<uint16_t *>(rt_->alloc_host(hf));
     std::memset(df_feat_host_, 0, hf);
   }
@@ -85,11 +74,9 @@ void Model::load_dflash(Card &card) {
   D.vocab = df_vocab_.slice(card.vocab0, card.vocab_n);
   if (!df_vocab_.ids.empty() && D.vocab.count)
     D.token_ids = upload<uint32_t>(card, df_vocab_.ids.data() + D.vocab.offset, D.vocab.count * sizeof(uint32_t));
-  const shared::DflashFile file(opt_.draft_dir, kDfShape);
-  constexpr size_t splits = (DF_WINDOW + STEP_MAX_RUN + 63) / 64;
-  const size_t part_floats = (size_t)(DF_H / card.C) * splits * (DF_D + 2);
-  shared::df_load_card<float, DF_LAYERS>(
-      D, file, kDfShape, card.c, card.C, DF_RING, opt_.slots, part_floats,
+  const shared::DflashFile file(opt_.draft_dir, dfc_.shape);
+  shared::df_load_card<float>(
+      D, file, dfc_.shape, card.c, card.C, opt_.slots,
       [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); });
 }
 
@@ -99,38 +86,13 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   DfCard &D = *card.df;
   auto list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular);
   ze::List &L = *list;
-  const uint32_t c = card.c, C = card.C, E = DF_EMBD;
-  auto df = [&](const char *name) { return kernel(card.dev, "qwen4exp_dflash", name); };
-  auto common = [&](const char *name) { return kernel(card.dev, rows_module("common", W), name); };
-  const uint32_t zero = 0, nq = D.nq, nkv = D.nkv, qd = nq * DF_D, kd = nkv * DF_D;
-  const float one = 1.0f;
+  const uint32_t c = card.c, C = card.C, E = dfc_.shape.embd;
+  const shared::DflashRecorder recorder{*lib_, dfc_.shape, "qwen4exp_dflash", card.dev, c, C, opt_.trace};
   DraftPlan *pl = block ? D.bplan : D.cplan;
-  const uint32_t *nrows = &pl->nrows;
-  uint16_t *no_yb = nullptr;
-  // The BF16 products on the XMX units with bf16 activations (xb: STEP_MAX_ROWS rows of K), K split in 4, as the draft
-  // layer's.
-  auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, float *y,
-                    ze_event_handle_t signal = nullptr) {
-    if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
-    L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, 4u, no_yb},
-             (rows + 15) / 16, 1, 1, 16 * 4, 1, 1, signal);
-  };
   L.copy(pl, block ? dfbplan_ : dfcplan_, sizeof(DraftPlan));
   if (!block) {
-    // The context: fc and its norm, then each layer's keys and values of it (the layers' inputs never see it).
-    bf16mv(D.fc, E, DF_FEAT, D.feat, D.ctx);
-    float *no_out = nullptr;
-    L.launch(df("df_norm"), {D.ctx, D.hnorm, pl, no_out, D.ctxb}, W, 1, 1, 256);
-    const float *no_q = nullptr;
-    float *no_qout = nullptr;
-    const uint32_t kvd = 2 * kd;
-    for (uint32_t l = 0; l < DF_LAYERS; l++) {
-      DfCard::Layer &Ly = D.layers[l];
-      bf16mv(Ly.qkv + (size_t)qd * E, kvd, E, D.ctxb, D.qkv);  // k and v
-      L.launch(df("df_prep"), {no_q, D.qkv, D.qkv + kd, kvd, no_qout, Ly.qn, Ly.kn, zero, nkv, Ly.rk, Ly.rv, pl}, nkv,
-               W, 1, DF_D);
-    }
-    L.signal((*devents_)[2 * DF_LAYERS * C + c]);
+    recorder.record(L, D, W, false, *devents_, dfex_);
+    L.signal((*devents_)[2 * dfc_.shape.layers * C + c]);
     L.close();
     D.ctx_lists[W] = std::move(list);
     return;
@@ -140,59 +102,13 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
     D.trace[key] = static_cast<uint64_t *>(rt_->alloc_host(8192 * 8));
     L.trace(D.trace[key], 8192);
   }
-  L.wait({(*devents_)[2 * DF_LAYERS * C + c]});  // the ring holds the context's keys and values
+  L.wait({(*devents_)[2 * dfc_.shape.layers * C + c]});  // the ring holds the context's keys and values
   L.copy(D.h, dfembed_, (size_t)W * E * 4);
-  // Exchange x, as the draft layer's: each card's product writes its partial sums into its block of dfex_ in host
-  // memory and signals; each card waits for the other's, then adds both. With peer access, from 2 rows, as the decode
-  // step's: the product writes into the card's block of xp (two exchanges' worth, used in turn), which is copied to
-  // the same block of the other card's.
-  uint32_t x = 0;
   const bool peer = C > 1 && card.p2p && W > 1;
-  auto partial = [&](uint32_t ex, uint32_t from) {
-    if (peer) return card.xp + ((size_t)(ex % 2) * C + from) * STEP_MAX_ROWS * E;
-    return dfex_ + ((size_t)ex * C + from) * STEP_MAX_ROWS * E;
-  };
-  auto event = [&]() { return C > 1 && !peer ? (*devents_)[x * C + c] : nullptr; };
-  auto send = [&]() {
-    if (!peer) return;
-    float *to = group_card(card.g, 1 - c).xp + ((size_t)(x % 2) * C + c) * STEP_MAX_ROWS * E;
-    L.copy(to, partial(x, c), (size_t)W * E * 4, (*devents_)[x * C + c]);
-  };
-  auto exchange = [&](const float *base) {
-    send();
-    if (C > 1) L.wait({(*devents_)[x * C + (1 - c)]});
-    L.launch(df("df_finish"), {partial(x, 0), C, D.dyn, base, pl, D.h}, E / 64, W, 1, 64);
-    x++;
-  };
-  constexpr uint32_t splits = (DF_WINDOW + STEP_MAX_RUN + 63) / 64;
-  const uint32_t qkvd = qd + 2 * kd;
-  for (uint32_t l = 0; l < DF_LAYERS; l++) {
-    DfCard::Layer &Ly = D.layers[l];
-    // Attention: the norm, the convolution before it, q k v, the queries and keys normed and turned, the block's
-    // keys and values into the ring, attention over the ring, o; then the convolution after it.
-    L.launch(df("df_norm"), {D.h, Ly.in_norm, pl, D.x, D.xb}, W, 1, 1, 256);
-    bf16mv(Ly.akp, DF_KP, E, D.xb, D.dyn);
-    L.launch(df("df_conv"), {D.x, D.dyn, Ly.abase, pl, D.xc, D.xcb}, E / 64, W, 1, 64);
-    bf16mv(Ly.qkv, qkvd, E, D.xcb, D.qkv);
-    L.launch(df("df_prep"), {D.qkv, D.qkv + qd, D.qkv + qd + kd, qkvd, D.q, Ly.qn, Ly.kn, nq, nkv, Ly.rk, Ly.rv, pl},
-             nq + nkv, W, 1, DF_D);
-    L.launch(df("df_attn"), {D.q, Ly.rk, Ly.rv, nq, nkv, pl, D.part}, nkv, W, splits, DF_D);
-    L.launch(df("df_merge"), {nq, pl, D.part, D.o, D.ob}, nq, W, 1, DF_D);
-    bf16mv(Ly.o, E, qd, D.ob, partial(x, c), event());
-    exchange(Ly.abase);
-    // The MLP, between its own convolutions.
-    L.launch(df("df_norm"), {D.h, Ly.post_norm, pl, D.x, D.xb}, W, 1, 1, 256);
-    bf16mv(Ly.mkp, DF_KP, E, D.xb, D.dyn);
-    L.launch(df("df_conv"), {D.x, D.dyn, Ly.mbase, pl, D.xc, D.xcb}, E / 64, W, 1, 64);
-    bf16mv(Ly.gu, 2 * D.ff, E, D.xcb, D.gu);
-    L.launch(df("df_swiglu"), {D.gu, D.ff, pl, D.gub}, (D.ff + 63) / 64, W, 1, 64);
-    bf16mv(Ly.down, E, D.ff, D.gub, partial(x, c), event());
-    exchange(Ly.mbase);
-  }
-  // The final norm of the rows the head reads, packed from row 0; then the main model's head and their largest logits.
+  recorder.record(L, D, W, true, *devents_, dfex_, peer ? card.xp : nullptr,
+                  peer ? group_card(card.g, 1 - c).xp : nullptr);
   const uint32_t *nhead = &pl->nhead;
   auto head = [&](const char *name) { return kernel(card.dev, rows_module("common", Wh), name); };
-  L.launch(df("df_norm_head"), {D.h, D.norm, pl, D.hn}, W, 1, 1, 256);
   const uint32_t units = E / 32 * Wh, gs = E;
   L.launch(head("quantize_a8"), {D.hn, gs, gs, Wh, card.xa8}, (units + 3) / 4, 1, 1, 64);
   if (df_vocab_.ids.empty()) {
@@ -228,8 +144,8 @@ DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> 
     const auto [src, dst, count] = uploads[i];
     for (auto &card : cards_)
       if (card->df)
-        card->up->copy(card->df->feat + (size_t)dst * DF_FEAT, pfeat_ + (size_t)src * DF_FEAT,
-                       (size_t)count * DF_FEAT * 2);
+        card->up->copy(card->df->feat + (size_t)dst * dfc_.shape.feat_dim(), pfeat_ + (size_t)src * dfc_.shape.feat_dim(),
+                       (size_t)count * dfc_.shape.feat_dim() * 2);
   }
   if (n)
     for (auto &card : cards_)
@@ -242,7 +158,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   const auto span = std::span(blocks, nblocks);
   const GgufTensor &te = token_embedding_;
   const auto to_float = nblocks ? ggml_get_type_traits((ggml_type)te.type)->to_float : nullptr;
-  const shared::DflashPassConfig cfg{C, opt_.slots, DF_WINDOW, dfc_.mask_token, false, dffirst_};
+  const shared::DflashPassConfig cfg{C, opt_.slots, dfc_.shape.sliding_window, dfc_.mask_token, false, dffirst_};
   const shared::DflashCandidateView cand{C, opt_.candidates, dtop_idx_, dtop_val_, dtop_n_};
   if (nblocks) {
     const auto v = shared::df_validate_blocks(span, opt_.slots);
@@ -252,12 +168,12 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   return shared::df_submit_pass(
       cfg, dfcplan_->nrows, *dfbplan_, span, cand,
       [&](uint32_t r, int32_t tok) {
-        to_float(te.data + (uint64_t)tok * te.row_bytes(), dfembed_ + (size_t)r * DF_EMBD, DF_EMBD);
+        to_float(te.data + (uint64_t)tok * te.row_bytes(), dfembed_ + (size_t)r * dfc_.shape.embd, dfc_.shape.embd);
       },
       [&](bool empty_ctx) {
         for (uint32_t i = 0; i < devents_->size(); i++) ZE_CHECK(zeEventHostReset((*devents_)[i]));
         if (empty_ctx)
-          for (uint32_t c = 0; c < C; c++) ZE_CHECK(zeEventHostSignal((*devents_)[2 * DF_LAYERS * C + c]));
+          for (uint32_t c = 0; c < C; c++) ZE_CHECK(zeEventHostSignal((*devents_)[2 * dfc_.shape.layers * C + c]));
       },
       [&](uint32_t c, uint32_t ctx_width) -> ze::List & { return *group_card(lg, c).df->ctx_lists.at(ctx_width); },
       [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & {
@@ -279,9 +195,9 @@ void Model::df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) {
       rows += n - m;
       n = m;
     }
-    const uint16_t *src = pfeat_ + ((size_t)r * STEP_MAX_RUN + m - n) * DF_FEAT;
+    const uint16_t *src = pfeat_ + ((size_t)r * STEP_MAX_RUN + m - n) * dfc_.shape.feat_dim();
     for (auto &card : cards_)
-      if (card->df) card->up->copy(card->df->feat, src, (size_t)n * DF_FEAT * 2);
+      if (card->df) card->up->copy(card->df->feat, src, (size_t)n * dfc_.shape.feat_dim() * 2);
     for (auto &card : cards_)
       if (card->df) card->up->synchronize();
     df_pass(rows, n, nullptr, 0);
@@ -305,16 +221,16 @@ std::vector<TraceRow> Model::df_trace(uint32_t c) const {
 
 std::vector<uint16_t> Model::df_features(uint32_t row) {
   if (!df_on_ || row >= STEP_MAX_ROWS) throw std::runtime_error("no such DFlash 2 features");
-  std::vector<uint16_t> v(DF_FEAT);
+  std::vector<uint16_t> v(dfc_.shape.feat_dim());
   Card &card = group_card(ngroups() - 1, 0);
-  card.up->copy(v.data(), card.df->feat + (size_t)row * DF_FEAT, DF_FEAT * 2);
+  card.up->copy(v.data(), card.df->feat + (size_t)row * dfc_.shape.feat_dim(), dfc_.shape.feat_dim() * 2);
   card.up->synchronize();
   return v;
 }
 
 std::vector<float> Model::df_hidden() {
   if (!df_on_) throw std::runtime_error("DFlash 2 is not loaded");
-  std::vector<float> v((size_t)STEP_MAX_ROWS * DF_EMBD);
+  std::vector<float> v((size_t)STEP_MAX_ROWS * dfc_.shape.embd);
   Card &card = group_card(ngroups() - 1, 0);
   card.up->copy(v.data(), card.df->hn, v.size() * 4);
   card.up->synchronize();

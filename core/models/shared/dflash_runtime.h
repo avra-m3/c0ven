@@ -54,8 +54,8 @@ struct DflashCandidateView {
   const uint32_t *top_n = nullptr;    // [cards][STEP_MAX_ROWS]
 };
 
-// Shared device buffer layout for DFlash 2 on one card, parameterized by K/V ring element type and layer count.
-template <class RingT, uint32_t Layers>
+// Shared device buffer layout for DFlash 2 on one card, with typed K/V rings.
+template <class RingT>
 struct DflashCardBuffers {
   uint32_t nq = 0, nkv = 0, ff = 0;
   uint16_t *fc = nullptr;
@@ -68,7 +68,7 @@ struct DflashCardBuffers {
     uint16_t *akp = nullptr, *mkp = nullptr;   // dynamic taps' projections, kp_dim rows
     RingT *rk = nullptr, *rv = nullptr;        // ring: [slot][ring_len][nkv][head_dim]
   };
-  Layer layers[Layers]{};
+  std::vector<Layer> layers;
   uint16_t *feat = nullptr;  // [STEP_MAX_ROWS][feat_dim]
   // Scratch buffers, STEP_MAX_ROWS rows; BF16 ones are zeroed so tile reads past active rows stay finite.
   float *ctx = nullptr, *h = nullptr, *x = nullptr, *xc = nullptr, *dyn = nullptr, *qkv = nullptr, *q = nullptr,
@@ -172,14 +172,14 @@ void df_gather_context(DraftPlan &ctx, TargetRows view, std::span<const Confirme
 // Upload contract: `upload(src, bytes)` returns device-accessible memory owned by the caller with at least
 // natural alignment for float/uint16_t/DraftPlan/RingT. If `src` is null, memory is left uninitialized. If `src`
 // is non-null, its bytes must be copied or consumed synchronously before `upload` returns.
-template <class RingT, uint32_t Layers, class Upload>
-void df_load_card(DflashCardBuffers<RingT, Layers> &D, const DflashFile &file, const DflashShape &s, uint32_t c,
-                  uint32_t C, uint32_t ring_len, uint32_t slots, size_t part_floats, Upload &&upload) {
+template <class RingT, class Upload>
+void df_load_card(DflashCardBuffers<RingT> &D, const DflashFile &file, const DflashShape &s, uint32_t c,
+                  uint32_t C, uint32_t slots, Upload &&upload) {
   s.validate();
-  if (s.layers != Layers) throw std::runtime_error("DFlash 2 layer count does not match card buffers");
   s.validate_cards(C);
   if (c >= C) throw std::runtime_error("DFlash 2 card rank out of range");
-  if (!ring_len || !slots || !part_floats) throw std::runtime_error("DFlash 2 buffer size must be positive");
+  if (!slots) throw std::runtime_error("DFlash 2 slot count out of range");
+  D.layers.resize(s.layers);
   const uint32_t E = s.embd;
   const uint32_t feat_dim = s.feat_dim();
   const uint32_t kp_dim = s.kp_dim();
@@ -195,10 +195,16 @@ void df_load_card(DflashCardBuffers<RingT, Layers> &D, const DflashFile &file, c
     return static_cast<float *>(upload(f.data(), f.size() * sizeof(float)));
   };
   const size_t qd = (size_t)D.nq * s.head_dim, kd = (size_t)D.nkv * s.head_dim;
+  const uint64_t part_stride = uint64_t(D.nq) * (s.head_dim + 2);
+  if (s.splits() > SIZE_MAX / (STEP_MAX_ROWS * sizeof(float)) / part_stride ||
+      s.ring_len() > SIZE_MAX / (slots * sizeof(RingT)) / kd)
+    throw std::runtime_error("DFlash 2 attention buffers exceed address space");
+  const size_t part_floats = part_stride * s.splits();
+  const size_t ring = (size_t)slots * s.ring_len() * kd * sizeof(RingT);
   D.fc = dev16(file.tensor("fc.weight", (size_t)E * feat_dim));
   D.hnorm = devf(file.tensor("hidden_norm.weight", E));
   D.norm = devf(file.tensor("norm.weight", E));
-  for (uint32_t l = 0; l < Layers; l++) {
+  for (uint32_t l = 0; l < s.layers; l++) {
     auto &Ly = D.layers[l];
     const std::string p = "layers." + std::to_string(l) + ".";
     Ly.in_norm = devf(file.tensor(p + "input_layernorm.weight", E));
@@ -220,7 +226,6 @@ void df_load_card(DflashCardBuffers<RingT, Layers> &D, const DflashFile &file, c
     Ly.akp = dev16(file.tensor(p + "attention_conv.kernel_projection.weight", (size_t)kp_dim * E));
     Ly.mbase = devf(file.tensor(p + "mlp_conv.base_kernel", conv_base));
     Ly.mkp = dev16(file.tensor(p + "mlp_conv.kernel_projection.weight", (size_t)kp_dim * E));
-    const size_t ring = (size_t)slots * ring_len * kd * sizeof(RingT);
     Ly.rk = static_cast<RingT *>(upload(nullptr, ring));
     Ly.rv = static_cast<RingT *>(upload(nullptr, ring));
   }

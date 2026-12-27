@@ -165,7 +165,6 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   info_.ngram_huge_bytes = ngram_->huge_bytes();
   if (!info_.ngram_in_ram) info_.ngram_read_us = ngram_->read_latency_us();
   for (uint32_t c = 0; c < ncards_; c++) info_.copy_bytes_per_s[c] = measure_copy(c);
-  events_ = std::make_unique<ze::EventPool>(*rt_, handoff_ev(0) + ncards_ + DF_LAYERS);
 
   plan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
   std::memset(plan_, 0, sizeof(StepPlan));
@@ -226,6 +225,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
       phandoff_host_ = static_cast<float *>(rt_->alloc_host((size_t)tmax_ * shape_.hc_dim() * 4));
   }
   if (dflash) init_dflash();
+  events_ = std::make_unique<ze::EventPool>(*rt_, handoff_ev(0) + ncards_ + dfc_.shape.layers);
   if (mtp_shape_) {
     mplan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
     std::memset(mplan_, 0, sizeof(StepPlan));
@@ -1337,11 +1337,11 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   }
   if (df_on_ && card.last() && ngroups() > 1) {
     std::vector<ze_event_handle_t> taps;
-    for (uint32_t k = 0; k < DF_LAYERS; k++)
+    for (uint32_t k = 0; k < dfc_.shape.layers; k++)
       if (dfc_.targets[k] < card.l0) taps.push_back((*events_)[df_tap_ev(k)]);
     if (!taps.empty()) {
       for (ze_event_handle_t e : taps) L.wait({e});
-      L.copy(card.df->feat, df_feat_host_, (size_t)W * DF_FEAT * 2);
+      L.copy(card.df->feat, df_feat_host_, (size_t)W * dfc_.shape.feat_dim() * 2);
     }
   }
   bool normed = false;  // the layer's first norm done by the exchange before it
@@ -1511,12 +1511,12 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
              card.inj[1] + shape_.hc_lr,
              normed ? card.layers[l + 1].hc_norm[0] : nullptr);
     // DFlash 2 reads the layer's output (dflash.cpp). Earlier groups stage into df_feat_host_ for the last group.
-    for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++) {
+    for (uint32_t k = 0; df_on_ && k < dfc_.shape.layers; k++) {
       if (l != dfc_.targets[k]) continue;
       if (card.last())
-        L.launch(kernel(dev, "qwen4exp_dflash", "df_feat"), {card.R, k, plan, card.df->feat}, shape_.embd / 64, W, 1, 64);
+        L.launch(kernel(dev, "qwen4exp_dflash", "df_feat"), {card.R, k, plan, card.df->feat, dfc_.shape.feat_dim()}, shape_.embd / 64, W, 1, 64);
       else if (c == 0)
-        L.launch(kernel(dev, "qwen4exp_dflash", "df_feat"), {card.R, k, plan, df_feat_host_}, shape_.embd / 64, W, 1, 64,
+        L.launch(kernel(dev, "qwen4exp_dflash", "df_feat"), {card.R, k, plan, df_feat_host_, dfc_.shape.feat_dim()}, shape_.embd / 64, W, 1, 64,
                  1, 1, (*events_)[df_tap_ev(k)]);
     }
   }

@@ -5,16 +5,20 @@ from __future__ import annotations
 import json
 import math
 import struct
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, cast
+
+from engine.safetensors import read_json
 
 DFLASH_FILES = ("model.safetensors", "config.json")
 """DFlash 2's published files in its directory (core/models/shared/dflash_loader.h)."""
 DFLASH_UNUSED = "candidate_selector."
 """The checkpoint's candidate selector, which the core does not load (ADR-0050 item 5)."""
-DFLASH_RING = 2112
-"""K and V cells a slot keeps per DFlash 2 layer."""
+# shared/step.h: verifier capacity, including the anchor, and total rows across slots.
+_MAX_RUN = 8
+STEP_ROWS = 16
 _MAX_HEADER_BYTES = 64 * 1024 * 1024
 # Row splits on Q/K/V and gate/up; column splits on attention output and down.
 _SPLIT = (
@@ -37,11 +41,151 @@ def draft_weight_bytes(name: str, shape: tuple[int, ...], cards: int) -> int:
     return values * 2 // cards if name.endswith(_SPLIT) else values * 2
 
 
-def dflash_ring_bytes(shapes: dict[str, tuple[int, ...]], cards: int, value_bytes: int) -> int:
-    """Per-card K and V ring bytes for one slot. Each layer's K projection splits evenly across cards.
-    Supply the validated tensor shapes, positive card count and bytes per stored K or V value."""
-    rows = (shape[0] for name, shape in shapes.items() if name.endswith("self_attn.k_proj.weight"))
-    return sum(2 * DFLASH_RING * (width // cards) * value_bytes for width in rows)
+@dataclass(frozen=True, slots=True)
+class DflashGeometry:
+    """DFlash sizes in elements and tokens. The target supplies one hidden vector per selected layer.
+
+    heads, kv_heads and ff are whole-model counts before splitting. targets gives ordered readout IDs.
+    group is the number of channels sharing one convolution weight. window counts positions per slot.
+    """
+
+    embd: int
+    heads: int
+    kv_heads: int
+    dim: int
+    ff: int
+    group: int
+    window: int
+    targets: tuple[int, ...]
+    mask: int
+    causal: bool
+
+    @property
+    def features(self) -> int:
+        """BF16 values per target feature row."""
+        return len(self.targets) * self.embd
+
+    @property
+    def taps(self) -> int:
+        """Dynamic convolution coefficients per row, over both sets of two taps."""
+        return 4 * (self.embd // self.group)
+
+    @property
+    def splits(self) -> int:
+        """Tiles of half a head that cover the window and a draft block."""
+        cells = self.dim // 2
+        return -(-(self.window + _MAX_RUN) // cells)
+
+    def check_cards(self, cards: int) -> None:
+        """Raise ValueError unless the last group splits both kinds of heads and whole BF16 tiles."""
+        if cards < 1 or self.heads % cards or self.kv_heads % cards or self.ff % (32 * cards):
+            raise ValueError(f"DFlash 2 does not split over {cards} cards")
+
+    def ring_bytes(self, cards: int, value_bytes: int) -> int:
+        """Per-card key and value storage for one slot, given a checked split and bytes per element."""
+        ring = self.splits * (self.dim // 2)
+        return 2 * len(self.targets) * ring * (self.kv_heads // cards) * self.dim * value_bytes
+
+    def step_bytes(self, cards: int) -> int:
+        """Per-card bytes for df_load_card buffers other than weights and rings, for a checked split."""
+        qd, kd = self.heads // cards * self.dim, self.kv_heads // cards * self.dim
+        partials = self.heads // cards * self.splits * (self.dim + 2)
+        row = 2 * self.features + 26 * self.embd + 4 * self.taps + 14 * qd + 8 * kd
+        plans = 2 * (16 + 32 * STEP_ROWS)
+        return STEP_ROWS * (row + 10 * (self.ff // cards) + 4 * partials) + plans
+
+    def shapes(self) -> dict[str, tuple[int, ...]]:
+        """Required BF16 tensors in safetensors order before splitting or widening norms and taps."""
+        qd, kd, e = self.heads * self.dim, self.kv_heads * self.dim, self.embd
+        layer: dict[str, tuple[int, ...]] = {
+            "self_attn.q_proj.weight": (qd, e),
+            "self_attn.k_proj.weight": (kd, e),
+            "self_attn.v_proj.weight": (kd, e),
+            "self_attn.o_proj.weight": (e, qd),
+            "self_attn.q_norm.weight": (self.dim,),
+            "self_attn.k_norm.weight": (self.dim,),
+            "mlp.gate_proj.weight": (self.ff, e),
+            "mlp.up_proj.weight": (self.ff, e),
+            "mlp.down_proj.weight": (e, self.ff),
+            "input_layernorm.weight": (e,),
+            "post_attention_layernorm.weight": (e,),
+        }
+        for branch in ("attention_conv", "mlp_conv"):
+            layer[f"{branch}.base_kernel"] = (2, 2, e)
+            layer[f"{branch}.kernel_projection.weight"] = (self.taps, e)
+        return {
+            "fc.weight": (e, self.features),
+            "hidden_norm.weight": (e,),
+            "norm.weight": (e,),
+            **{f"layers.{i}.{name}": shape for i in range(len(self.targets)) for name, shape in layer.items()},
+        }
+
+
+def read_dflash_geometry(directory: Path, *, expected: dict[str, object] | None = None) -> DflashGeometry:
+    """Read and validate DFlash 2 config.json. expected optionally pins target-specific dotted keys.
+    Raise ValueError for malformed or incompatible geometry, OSError for file errors."""
+    config = read_json(directory / DFLASH_FILES[1])
+    for name, want in (expected or {}).items():
+        value: object = config
+        for key in name.split("."):
+            value = cast("dict[str, object]", value).get(key) if isinstance(value, dict) else None
+        if value != want or isinstance(value, bool) != isinstance(want, bool):
+            raise ValueError(f"{directory}: unsupported DFlash 2 parameter {name}")
+    if not isinstance(config.get("dflash_config"), dict) or not isinstance(config.get("rope_parameters"), dict):
+        raise ValueError(f"{directory}: missing dflash_config or rope_parameters")
+    draft = cast("dict[str, object]", config["dflash_config"])
+
+    def dim(key: str, source: dict[str, object] = config) -> int:
+        value = source.get(key)
+        if type(value) is not int or not 0 < value < 2**32:
+            raise ValueError(f"{directory}: invalid {key}")
+        return value
+
+    layers = dim("num_hidden_layers")
+    embd, ff = dim("hidden_size"), dim("intermediate_size")
+    heads, kv, width = dim("num_attention_heads"), dim("num_key_value_heads"), dim("head_dim")
+    window, group = dim("sliding_window"), dim("conv_group_size", draft)
+    if embd % 64 or embd % group or ff % 32 or dim("conv_kernel_size", draft) != 2:
+        raise ValueError(f"{directory}: invalid DFlash 2 convolution or projection dimensions")
+    if heads % kv or width % 32 or width > 256:
+        raise ValueError(f"{directory}: invalid DFlash 2 attention groups or head_dim")
+    if max(embd * max(layers, 4), ff * 2, width * (heads + 2 * kv)) >= 2**32:
+        raise ValueError(f"{directory}: DFlash 2 row width exceeds 32 bits")
+    if not _MAX_RUN <= window < 2**32 - _MAX_RUN - width:
+        raise ValueError(f"{directory}: invalid sliding_window")
+    causal, block = config.get("is_causal", False), dim("block_size", draft)
+    if type(causal) is not bool or block < _MAX_RUN or (not causal and block != _MAX_RUN):
+        raise ValueError(f"{directory}: incompatible block_size or is_causal")
+    for name, value in (
+        ("rope_theta", config["rope_parameters"].get("rope_theta")),
+        ("rms_norm_eps", config.get("rms_norm_eps")),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int | float) or not 0 < value <= 3.4028235e38:
+            raise ValueError(f"{directory}: invalid {name}")
+    mask = draft.get("mask_token_id")
+    if type(mask) is not int or not 0 <= mask < 2**31:
+        raise ValueError(f"{directory}: invalid mask_token_id")
+    raw = draft.get("target_layer_ids")
+    if not isinstance(raw, list) or len(cast("list[object]", raw)) != layers:
+        raise ValueError(f"{directory}: expected one target_layer_ids entry per layer")
+    targets: list[int] = []
+    for layer in cast("list[object]", raw):
+        if type(layer) is not int or not 0 <= layer < 2**32 - 1 or (targets and layer <= targets[-1]):
+            raise ValueError(f"{directory}: invalid target_layer_ids")
+        targets.append(layer)
+    result = DflashGeometry(embd, heads, kv, width, ff, group, window, tuple(targets), mask, causal)
+    if result.splits * (width + 2) >= 2**32:
+        raise ValueError(f"{directory}: DFlash 2 split stride exceeds 32 bits")
+    return result
+
+
+class DflashTensors(dict[str, tuple[int, ...]]):
+    """Drafter tensors with the geometry needed for placement, which tensor widths alone cannot supply."""
+
+    def __init__(self, geometry: DflashGeometry, tensors: dict[str, tuple[int, ...]]) -> None:
+        """Copy the checkpoint dimensions for geometry. The caller checks tensor compatibility."""
+        super().__init__(tensors)
+        self.geometry = geometry
 
 
 class DraftKind(Enum):

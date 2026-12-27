@@ -38,31 +38,7 @@
 #define Q_GDN_HIST (Q_GDN_CONV - 1)               // the conv's rows of history: 3
 #define Q_PLE_HIST (Q_PLE_DIL * Q_GDN_HIST)       // 9 positions of history
 
-// The DFlash 2 drafter (docs/MODEL_FILES.md, "The DFlash 2 drafter"): Qwen3-shaped layers that read the main
-// model's hidden states at five layers. Its norms take no +1.
-#define DF_EMBD 2048                  // its hidden size; the main file's embedding must equal it
-#define DF_LAYERS 5
-#define DF_FEAT (DF_LAYERS * DF_EMBD)  // five target features concatenated on each row
-#define DF_FEAT_TILE 512               // BF16 channels copied per work-group of 64
-#define DF_H 16                       // query heads
-#define DF_KV 2                       // KV heads; query head h reads KV head h / 8
-#define DF_D 128
-#define DF_FF 6144
-#define DF_GROUP 16                   // channels sharing a convolution's dynamic weight
-#define DF_KP 512                     // a convolution's dynamic weights: 2 sets x 2 taps x 128 groups
-#define DF_WINDOW 2048                // a row attends to positions less than this far before it
-#define DF_ATTN_HEADS 4               // query heads sharing a local attention tile
-#define DF_SPLIT 64                   // ring cells scored per work-group
-#define DF_SPLITS ((DF_WINDOW + STEP_MAX_RUN + DF_SPLIT - 1) / DF_SPLIT)
-#define DF_PART (DF_D + 2)            // partial weighted value, maximum score, sum of weights
-#define DF_RING 2112                  // K and V cells per slot: the window and a pass's rows past it
-#define DF_ROPE_BASE 10000000.0f
-#define DF_EPS 1e-6f
-#ifdef __OPENCL_C_VERSION__
-#if Q_EMBD != DF_EMBD
-#error "dflash.cl mixes the main model's embedding with the drafter's hidden size"
-#endif
-#endif
+#define DF_FEAT_TILE 512  // BF16 channels copied per work-group of 64
 
 // The decode step's doorbell with the CPU (ADR-0011): the reader does a system-scope acquire fence, then a volatile
 // load. Card 0 writes one record per layer in host memory, its step last; the CPU computes the misses and answers by

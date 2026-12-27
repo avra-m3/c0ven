@@ -143,6 +143,8 @@ class ModelMemory:
     """Expert bytes usable in one arena piece, excluding any tail a whole expert cannot fit."""
     device_pool_of: Callable[[PlanOptions], DevicePool] | None = None
     """Size shared device KV and scratch for each candidate instead of reserving KV per sequence."""
+    draft_working_of: Callable[[int], int] | None = None
+    """Per-card drafter scratch and capture bytes for a prompt chunk, given its capacity in rows."""
     without_draft: ModelMemory | None = None
     """Sizes for --no-draft when removing the drafter also changes the target's allocations."""
     resident_expert_bytes: int = 0
