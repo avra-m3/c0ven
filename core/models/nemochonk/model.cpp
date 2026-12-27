@@ -1284,6 +1284,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     weights.release_device(rt);
     if (share_)
       for (uint32_t c = 0; c < load.cards; ++c) rt.free_card(c);
+    if (vision_) vision_->clear();
     for (auto &s : slots) s = {};
     for (auto &h : history) h = {};
     captured.clear();
