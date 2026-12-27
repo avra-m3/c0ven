@@ -100,8 +100,10 @@ static inline void gate_up_tile(uint group, MoeTile t, __global const uchar *G, 
   __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++) ag[i] = au[i] = (float8)0.0f;
   const uint units = K / 32;
 #ifdef HAS_KBLOCK_RAW
+#if !defined(ENGINE_HPG) || QTYPE == QT_Q6_K
   kblock_t bg = kblock_load(G, n, (ulong)rr * bpr, 0), bu = kblock_load(U, n, (ulong)rr * bpr, 0);
   uint8 qg = kqs_load(G, n, (ulong)rr * bpr, 0), qu = kqs_load(U, n, (ulong)rr * bpr, 0);
+#endif
 #elif defined(HAS_BLOCK_RAW)
   uint8 bg = block_raw(G, n, (ulong)rr * bpr), bu = block_raw(U, n, (ulong)rr * bpr);
   uint8 rg = unit_raw_in(G, n, (ulong)rr * bpr, 0, bg), ru = unit_raw_in(U, n, (ulong)rr * bpr, 0, bu);
@@ -109,6 +111,35 @@ static inline void gate_up_tile(uint group, MoeTile t, __global const uchar *G, 
   uint8 rg = unit_raw(G, n, (ulong)rr * bpr, 0), ru = unit_raw(U, n, (ulong)rr * bpr, 0);
 #endif
 #ifdef HAS_KBLOCK_RAW
+#if defined(ENGINE_HPG) && QTYPE != QT_Q6_K
+  for (uint u = 0; u < units; u++) {
+    const uint s = u % UNITS_PER_BLOCK;
+    const ulong ku = (ulong)rr * bpr + u / UNITS_PER_BLOCK;
+    XMX_QGEMM_STAGE_A(u, X, K, t.start + t.count, ldx, 32 * u, t.start, nt);
+    {
+      const kblock_t bg = kblock_load(G, n, ku, (s >= 4u) ? 4u : 0u);
+      const uint8 qg = kqs_load(G, n, ku, s);
+      const kscale_t sg = kraw_scale(bg, s);
+      const int8 b0 = kraw_pairs_half(bg, qg, sg, s, 0);
+      __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++)
+        ag[i] = xmx_dpas_f16(xmx_qgemm_read_a(u, xmx_qg_a, 0, i), b0, ag[i]);
+      const int8 b1 = kraw_pairs_half(bg, qg, sg, s, 1);
+      __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++)
+        ag[i] = xmx_dpas_f16(xmx_qgemm_read_a(u, xmx_qg_a, 1, i), b1, ag[i]);
+    }
+    {
+      const kblock_t bu = kblock_load(U, n, ku, (s >= 4u) ? 4u : 0u);
+      const uint8 qu = kqs_load(U, n, ku, s);
+      const kscale_t su = kraw_scale(bu, s);
+      const int8 b0 = kraw_pairs_half(bu, qu, su, s, 0);
+      __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++)
+        au[i] = xmx_dpas_f16(xmx_qgemm_read_a(u, xmx_qg_a, 0, i), b0, au[i]);
+      const int8 b1 = kraw_pairs_half(bu, qu, su, s, 1);
+      __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++)
+        au[i] = xmx_dpas_f16(xmx_qgemm_read_a(u, xmx_qg_a, 1, i), b1, au[i]);
+    }
+  }
+#else
   for (uint u = 0; u < units; u++) {
     const uint s = u % UNITS_PER_BLOCK;
     const kscale_t sg = kraw_scale(bg, s), su = kraw_scale(bu, s);
@@ -151,6 +182,7 @@ static inline void gate_up_tile(uint group, MoeTile t, __global const uchar *G, 
     }
     __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++) au[i] = xmx_dpas_f16(a[i], b, au[i]);
   }
+#endif
 #else
   for (uint u = 0; u < units; u++) {
     xmx_a_t a[2][MT];
