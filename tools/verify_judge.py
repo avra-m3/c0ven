@@ -270,27 +270,37 @@ def _guard(effects: list[float], limit: float, width: float, measured: float, po
     return "inconclusive" if large or possible >= _LARGE_LOSS else ""
 
 
+def work_pattern(run: Run, scenario: str) -> Rec | None:
+    """Return the counters and output for one single-request leg, or None if evidence is missing."""
+    if len(run.requests) != 1:
+        return None
+    work = run.work.get(scenario, {})
+    counts = work.get("deltas", {})
+    row = run.requests[0]
+    pattern = {k: counts.get(k) for k in WORK_COUNTERS}
+    pattern.update(
+        plan_hash=work.get("plan_hash"),
+        experts_cached=work.get("experts_cached"),
+        sha=row.get("sha"),
+        tokens=row.get("tokens"),
+        finish=row.get("finish"),
+    )
+    numbers = [pattern[k] for k in WORK_FIELDS if k not in ("sha", "finish")]
+    if (
+        any(type(v) is not int or v < 0 for v in numbers)
+        or not pattern["plan_hash"]
+        or not pattern["sha"]
+        or not pattern["finish"]
+    ):
+        return None
+    return pattern
+
+
 def _matching_work(runs: Sequence[Run], result: Decision) -> bool:
     patterns: list[Rec] = []
     for run in runs:
-        w = run.work.get("fixed", {})
-        counts = w.get("deltas", {})
-        row = run.requests[0]
-        pattern = {k: counts.get(k) for k in WORK_COUNTERS}
-        pattern.update(
-            plan_hash=w.get("plan_hash"),
-            experts_cached=w.get("experts_cached"),
-            sha=row.get("sha"),
-            tokens=row.get("tokens"),
-            finish=row.get("finish"),
-        )
-        numbers = [pattern[k] for k in WORK_FIELDS if k not in ("sha", "finish")]
-        if (
-            any(type(v) is not int or v < 0 for v in numbers)
-            or not pattern["plan_hash"]
-            or not pattern["sha"]
-            or not pattern["finish"]
-        ):
+        pattern = work_pattern(run, "fixed")
+        if pattern is None:
             result.regression = "inconclusive"
             result.notes.append("Missing work evidence")
             return False

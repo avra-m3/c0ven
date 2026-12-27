@@ -71,6 +71,8 @@ LONG_FILES = {
     key: (path, *PINS[path])
     for key, path in (("long", "check/long-255k.json"), ("long-two", "check/prompts-2x240k.json"))
 }
+CONTROL = "controlled-long"
+CONTROL_TOKENS = 128
 QUICK = ("short", "four", "mixed")
 STANDARD = (*QUICK, "fixed")
 EDGE_TESTS = "^(api|vision|encoder)_test$"
@@ -315,6 +317,31 @@ def scenario_requests(name: str, messages: dict[str, Rec], ref_dir: Path) -> tup
             ("at once", *e),
         )
     raise ValueError(f"unknown scenario {name}")
+
+
+def _control_request(source: str, reference: Path) -> tuple[str, Body]:
+    if source == "long-255k":
+        path, _, digest = LONG_FILES["long"]
+        data = (reference / path).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("long-255k prompt digest mismatch")
+        row = json.loads(data)
+        return str(row["id"]), file_body(row, CONTROL_TOKENS)
+
+    # Restore is offline. Never send an unpinned history or execute any archived tool calls.
+    selection = json.loads((reference / "workloads/selection.json").read_text())
+    data = Path(source).read_bytes()
+    if hashlib.sha256(data).hexdigest() != selection["requests_sha256"]:
+        raise ValueError("expected the frozen Open-SWE-Traces requests.jsonl")
+    lines = iter(data.splitlines())
+    for case in selection["cases"]:
+        for turn in case["turns"]:
+            line = next(lines, b"")
+            if case["class"] == "reasoning-edit":
+                if hashlib.sha256(line).hexdigest() != turn["input_sha256"]:
+                    raise ValueError("coding history digest mismatch")
+                return str(case["id"]), json.loads(line) | {"max_tokens": CONTROL_TOKENS}
+    raise ValueError("missing reasoning-edit history")
 
 
 def warmup_body() -> Body:
@@ -684,7 +711,10 @@ def run_scenario(
 
     raw_before, before = client.snapshot()
     notes: list[Rec] = []
-    if name in STANDARD:
+    if name == CONTROL:
+        row = messages[CONTROL]
+        client.send(name, "alone", row["id"], row["body"])
+    elif name in STANDARD:
         mode, requests = quick_requests(name, messages, limit=limit)
         if name in ("short", "fixed"):
             client.send(name, mode, *requests[0])
@@ -725,9 +755,12 @@ def run_scenario(
     group = client.flush(recent)
     for note in notes:
         client.write(note)
-    work = vm.scenario_work(before, after, fixed=name == "fixed")
+    fixed = name in ("fixed", CONTROL)
+    work = vm.scenario_work(before, after, fixed=fixed)
     client.run.work[name] = asdict(work)
-    if name == "fixed":
+    if name == CONTROL:
+        client.run.work[name]["prompt_pieces"] = client.scenario_pieces
+    if fixed:
         client.run.work[name].update(
             plan_hash=after.core.get("plan_hash"), experts_cached=after.core.get("experts_cached")
         )
@@ -1046,6 +1079,54 @@ class Step:
 
 
 _Result = TypeVar("_Result", str, Step, list[Run])
+
+
+def _control_pattern(run: Run) -> Rec:
+    pattern = verify_judge.work_pattern(run, CONTROL)
+    if pattern is None:
+        raise Blocked("missing controlled work evidence")
+    work = run.work[CONTROL]
+    row = run.requests[0]
+    # draft_passes includes sampling even when no drafter is loaded.
+    drafting = (
+        "rounds",
+        "layer_runs",
+        "lookup_runs",
+        "layer_drafts",
+        "lookup_drafts",
+        "layer_accepted",
+        "lookup_accepted",
+    )
+    if run.drafter != "off" or run.configured != "off" or any(pattern[k] for k in drafting):
+        raise Blocked("drafting active or unverified")
+    if any(pattern[k] for k in ("swap_rounds", "swaps", "checkpoints_taken", "restores")):
+        raise Blocked("placement or checkpoint activity during the control")
+    if pattern["tokens"] != CONTROL_TOKENS or pattern["finish"] != "length":
+        raise Blocked("controlled continuation ended early")
+    if not pattern["prompt_rows"] or not pattern["steps"]:
+        raise Blocked("missing prompt or decode work")
+    pieces = work.get("prompt_pieces")
+    if not pieces or sum(pieces) != row.get("prompt_tokens"):
+        raise Blocked("missing or incomplete prompt pieces")
+    for value in (row.get("ttft"), row.get("decode_tps"), row.get("seconds"), work["deltas"].get("prompt_ns")):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise Blocked("missing controlled timing")
+    return pattern | {"prompt_pieces": pieces}
+
+
+def _control_times(runs: Sequence[Run]) -> list[Step]:
+    def span(pair: list[float]) -> str:
+        return f"{statistics.median(pair):.3f} ({min(pair):.3f} to {max(pair):.3f})"
+
+    rows: list[Step] = []
+    for title, values in (
+        ("First token, s", [r.first_token(CONTROL) for r in runs]),
+        ("Prompt, s", [r.work[CONTROL]["deltas"]["prompt_ns"] / 1e9 for r in runs]),
+        ("Decode, tokens/s", [float(r.requests[0]["decode_tps"]) for r in runs]),
+        ("Total, s", [r.seconds(CONTROL) for r in runs]),
+    ):
+        rows.append(Step(title, span([values[0], values[3]]), span(values[1:3])))
+    return rows
 
 
 class Pieces(Protocol):
@@ -1977,8 +2058,61 @@ class Check:
         if not_run or self.args.no_served:
             self.verdict += ", with edges not run"
 
+    def _control(self, source: str) -> int:
+        # Diagnostic only: no stored baseline, automatic repeat or release verdict.
+        if any(self.out.iterdir()):
+            raise Blocked("use an empty output directory for the control")
+        try:
+            pid, body = _control_request(source, self.b / "reference")
+            _model("--model", self.args.model, self.args.test_profile, fixtures.Digests(self.args.identities))
+        except (OSError, ValueError) as exc:
+            raise Blocked(f"control preflight: {exc}") from exc
+        self.messages[CONTROL] = {"id": pid, "body": body}
+        self._plan_id = hashlib.sha256(self._plan_id.encode() + request_bytes(body)).hexdigest()
+        self._requested = "off"
+        self._configured = {tree: {"configured_drafter": "off"} for tree in (self.a, self.b)}
+        self._seed_files = {}
+        if self.args.preflight_only:
+            say(f"control preflight passed: {pid}")
+            return 0
+
+        expected: Rec = {}
+
+        def match(run: Run) -> None:
+            if run.failures:
+                return  # round reports the failed arm
+            observed = _control_pattern(run)
+            if not expected:
+                expected.update(observed)
+            elif observed != expected:
+                changed = ", ".join(k for k in expected if expected[k] != observed[k])
+                raise Blocked(f"run {run.n}, work changed: {changed}")
+
+        self.verdict = f"diagnostic only: {pid}, running"
+        runs = self.round("one-slot", (CONTROL,), after_leg=match)
+        self.steps.extend(_control_times(runs))
+        self.verdict = f"diagnostic only: {pid}, matching work"
+        pages = [r.work[CONTROL]["deltas"].get("swapped_out_pages") for r in runs]
+        if any(type(n) is not int or not 0 <= n < verify_judge.SWAP_RETRY for n in pages):
+            self.verdict += "; timing inconclusive: host paging or missing readings"
+            return verify_judge.NEEDS_DECISION
+        return 0
+
     def main(self) -> int:
         say(f"check of {head(self.b)} against {head(self.a)}")
+        if (source := getattr(self.args, "controlled_long", None)) is not None:
+            try:
+                status = self._control(source)
+            except (Stop, PortBusy) as exc:
+                say(f"control not compared: {exc}")
+                if not self.runs:
+                    return 1
+                self.verdict = f"diagnostic only: not compared: {exc}"
+                status = 1
+            if not self.args.preflight_only:
+                say(self.verdict)
+                self.summary()
+            return status
         try:
             try:
                 self.preflight()
@@ -2009,7 +2143,9 @@ class Check:
             "",
             f"{self.started} to {utc()}. Verdict: **{self.verdict}**.",
             "",
-            "| Step | What ran | Verdict |",
+            "| Metric | A median (range) | B median (range) |"
+            if getattr(self.args, "controlled_long", None) is not None
+            else "| Step | What ran | Verdict |",
             "| --- | --- | --- |",
         ]
         for step in self.steps:
@@ -2066,6 +2202,11 @@ def main() -> None:
         help="required visible GPU count (default: 2); select devices with ZE_AFFINITY_MASK",
     )
     p.add_argument("--model", type=Path, help="the first shard (defaults to the profile's model variable)")
+    p.add_argument(
+        "--controlled-long",
+        metavar="REQUESTS_OR_255K",
+        help="only one no-draft ABBA diagnostic: restored requests.jsonl or the literal long-255k",
+    )
     p.add_argument("--preflight-only", action="store_true", help="check inputs without running tests or servers")
     p.add_argument("--fixture-manifest", type=Path, help="trusted cases for this check")
     p.add_argument("--fixture-root", type=Path, help="bundle root (defaults to FLASH_REF_DIR)")
@@ -2097,6 +2238,10 @@ def main() -> None:
     p.add_argument("--pause", type=float, default=10, help="seconds between runs, for the cards to settle")
     p.add_argument("--mem-floor", type=float, default=22, help="GiB of MemAvailable under which a run is stopped")
     a = p.parse_args()
+    if a.controlled_long is not None:
+        if a.claim or a.rounding or a.skip or a.no_served or a.baselines or a.engine_arg or a.fixture_manifest:
+            p.error("--controlled-long is a standalone diagnostic with fixed engine flags")
+        a.engine_arg = ["--no-draft", "--fixed-work", "--deterministic", "--checkpoints=0", "--no-vision"]
     if not 0 <= a.min_gain < 100 or (a.min_gain and not a.claim):
         p.error("--min-gain needs a claim and a percentage from 0 to below 100")
     if not 0 < a.margin < 100:

@@ -733,6 +733,32 @@ the CPU is busy while the check runs nothing. With matching serving inputs and n
 against stored main suffice for the quick checks. The grouping control uses the historical spread
 (short 1.5%, four 10%, mixed 4%) only to flag an order or cache effect.
 
+### Long-context control without drafting
+
+Use `--controlled-long` separately when the adaptive runs did different work. It adds no server starts to
+the usual check. [Restore the coding histories](../tools/workloads/README.md) on CPU before reserving the cards.
+The control checks the file and request hashes against the [frozen selection](../reference/workloads/selection.json).
+It sends only the first `reasoning-edit` history from Open-SWE-Traces. It never executes tool calls.
+
+```bash
+python3 -I tools/check.py --a ../main --model "$model" --out ../control --controlled-long ../bundle/requests.jsonl
+```
+
+For a near-full context, replace the last argument with `long-255k` to use the checked-in prompt instead.
+Use an empty output directory. Add `--preflight-only` to check the prompt and model shards without a GPU.
+
+One ABBA round starts four fresh one-slot servers. Each runs the usual warm-up and one greedy request for
+128 output tokens. There are no other suites, stored runs or retries. Both arms run without a saved engine
+cache and use `--no-draft`, `--fixed-work`, `--deterministic`, `--checkpoints=0` and `--no-vision`.
+Deterministic mode disables adaptive expert swaps. This control cannot measure their benefit or replace
+the adaptive check.
+
+The runner stops on early completion, unverified or active drafting, or different output hashes, prompt pieces,
+work counters, plan hashes or expert counts. For matching work, `summary.md` gives the median and range on
+each arm for time to first token, engine prompt time, decode rate and total request time. Exit 0 means the
+comparison completed, not that B passed a speed threshold. Missing page counts or at least 4,096 pages swapped
+out during any measured request make timing inconclusive (exit 4). A failed comparison exits 1.
+
 ### Reading a comparison
 
 The direct check and the piece workers use the same rule. The runner compares the two clean Git trees,
