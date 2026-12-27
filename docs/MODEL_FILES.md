@@ -255,8 +255,9 @@ The [inventory](model/nemochonk_inventory.md) lists the tensors.
   `[THINK][/THINK]` block. This asks for an immediate answer. If the model opens another reasoning block, its
   tokens count against the output limit but the server omits them from the reply.
 - `--tokenizer` takes a `tekken.json` with Nano's vocabulary size and control IDs. In a
-  [custom template](OPTIONS.md), write controls as literals or use `bos_token` and `eos_token`.
-  Their spellings in messages, argument values and results stay ordinary text.
+  [custom template](OPTIONS.md), write controls in template text, for example
+  `[INST]{{ message.content }}[/INST]`, or print `bos_token` and `eos_token` directly.
+  Control spellings in quoted expressions, messages, argument values and results stay ordinary text.
 
 ### The image encoder
 
