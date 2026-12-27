@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <map>
 #include <memory>
 #include <optional>
@@ -30,6 +31,7 @@
 #include "models/shared/qwen-family/mrope.h"
 #include "models/shared/qwen-family/mtp_drafter.h"
 #include "models/shared/qwen-family/ngram.h"
+#include "models/shared/qwen-family/swap_work.h"
 #include "quant.h"
 #include "step.h"
 #include "util/host_pool.h"
@@ -200,11 +202,11 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
 
   // Adaptive swaps (swap.cpp): a round makes the clearest swaps first.
   void note_prompt_routing(bool add) override;
-  uint32_t swap_round(uint32_t max_swaps = 64, bool decay = true) override;
+  std::optional<uint32_t> swap_round(uint32_t max_swaps, SwapMode mode) override;
   // The swap and move threads are done.
-  bool swaps_ready() const override { return swap_busy_.load() == 0; }
+  bool swaps_ready() const override { return swap_work_.ready(); }
   // No swaps, refills or evictions. After swaps_ready.
-  bool swaps_settled() const override { return swap_next_.empty() && evict_next_.empty(); }
+  bool swaps_settled() const override { return !swap_work_.failed() && swap_next_.empty() && evict_next_.empty(); }
   uint64_t swaps() const { return swaps_; }
 
   const LoadInfo &info() const override { return info_; }
@@ -333,8 +335,9 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void map_cache(Card &card, uint32_t l, size_t blocks);
   void grow_kv(uint32_t pages, uint32_t ring);
   void shrink_kv(uint32_t pages, uint32_t ring);
+  bool kv_short() const;
   void plan_evict(uint32_t pages, uint32_t ring, bool beside);
-  void fill_evict(Pool &pool);
+  std::vector<qwen_family::ExpertRead> eviction_reads() const;
   void apply_evict(std::chrono::steady_clock::time_point t0, bool beside);
   // The blocks' maps and unmaps that map_cache, grow_kv and shrink_kv queued: made now, or on a thread beside the
   // next steps when no list reads the memory they touch. finish_remap waits for that thread; reap_remap only if
@@ -355,8 +358,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void refill_maps(const SwapPlan &w, std::vector<PieceMove> &moves);
   void install_copies();
   void log_share(const char *why, std::chrono::steady_clock::time_point t0 = {});
-  void fill_piece(uint32_t l, uint32_t e, uint8_t *piece);  // expert e's matrices from the file, as the arena holds them
-  void release_expert(uint32_t l, uint32_t e);               // its pages of the file back to the host
+  qwen_family::ExpertRead expert_read(uint32_t l, uint32_t e, uint8_t *piece) const;
   uint8_t *spare_piece(uint64_t need);
   uint8_t *arena_piece(uint64_t need);
   void init_kv_host(bool first);
@@ -486,11 +488,9 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   uint64_t swaps_ = 0;
   std::vector<SwapPlan> swap_next_;  // chosen by the last round, applied by the next
   std::map<uint64_t, std::vector<uint8_t *>> spares_;  // spare arena pieces by size
-  std::thread swap_bg_;
-  std::atomic<int> swap_busy_{0};  // swap_bg_ and move_bg_ while they run
+  qwen_family::SwapWork swap_work_;
   std::vector<SwapMove> moves_;  // the last round's, until settle_moves
-  std::thread move_bg_;
-  std::unique_ptr<Pool> swap_pool_;
+  std::unique_ptr<qwen_family::SwapReads> swap_reads_;
   // Sharing (kv_share.cpp). Each card holds the same regions and block counts: Card::kv, 4 a + k for attention
   // layer a's K, V, raw keys and pooled keys, and Card::cache per layer.
   bool share_ = false;

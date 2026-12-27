@@ -820,7 +820,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
   if (n > tmax_) throw std::runtime_error("prompt chunk out of range");
   if (nruns > 1) next = nullptr;
   wait_commit();
-  if (move_bg_.joinable()) move_bg_.join();  // the staging copies read arena places the last swap round still fills
+  swap_work_.join_moves();  // the staging copies read arena places the last swap round still fills
   if (copies_dirty_) {
     if (cards_[0]->pc->copy) {
       const auto t0 = std::chrono::steady_clock::now();

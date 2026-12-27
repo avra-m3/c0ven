@@ -9,9 +9,9 @@
 
 #include "api/model.h"
 #include "load/gguf.h"
+#include "models/shared/qwen-family/swap_reads.h"
 #include "models/shared/row_cache.h"
 #include "util/host_pool.h"
-#include "util/parallel.h"
 
 namespace engine::qwen_family {
 
@@ -41,6 +41,7 @@ class Ngram {
   // The same for n tokens with their own predecessors, as a decode step's rows have: all their reads at once.
   void gather_rows(const int32_t *t, const int32_t *p1, const int32_t *p2, uint32_t n, float *u);
 
+  const ReadPriority &priority() const { return priority_; }
   const NgramStats &stats() const { return stats_; }
   bool in_ram() const { return ram_ != nullptr; }
   uint64_t cache_rows() const { return cache_.slots(); }
@@ -51,7 +52,7 @@ class Ngram {
 
  private:
   void read_rows(const std::vector<uint64_t> &ids, uint8_t *out);
-  void fill(const std::vector<uint64_t> &ids, uint32_t n, float *u);  // ids: 16 a token
+  void fill(const std::vector<uint64_t> &ids, uint32_t n, float *u, bool decode);  // ids: 16 a token
 
   void map_ram(uint64_t huge_bytes);
   bool map_cache(uint64_t huge_bytes);
@@ -72,7 +73,8 @@ class Ngram {
   // The cache, touched only by the calling thread; in cache_mem_ unless it is in huge pages.
   model_ops::RowCache cache_;
   std::vector<uint64_t> cache_mem_;
-  std::unique_ptr<Pool> readers_;
+  ReadPriority priority_;
+  std::unique_ptr<DirectReader::ReadPool> readers_;
   NgramStats stats_;
 };
 

@@ -118,7 +118,7 @@ class FakeModel : public Model {
   std::map<uint32_t, std::vector<uint8_t>> page_data;
 
   void note_prompt_routing(bool) override {}
-  uint32_t swap_round(uint32_t, bool) override { return 0; }
+  std::optional<uint32_t> swap_round(uint32_t, SwapMode) override { return 0; }
   bool swaps_ready() const override { return true; }
   bool swaps_settled() const override { return true; }
 

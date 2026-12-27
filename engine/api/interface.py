@@ -431,6 +431,8 @@ class EngineStats:
     lookup_accepted: int = 0
     lookup_ns: int = 0
     swap_rounds: int = 0
+    swap_rounds_skipped: int = 0
+    """Due plans deferred while an exchange was busy, excluded from `swap_rounds`."""
     swaps: int = 0
     swap_ns: int = 0
     stalls: int = 0

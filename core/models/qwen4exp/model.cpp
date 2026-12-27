@@ -224,6 +224,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   }
   // Sharing moves experts in and out of the cache, so it needs the swaps, and a cache the engine sizes.
   share_ = opt_.share_kv && opt_.adapt_swaps && opt_.experts_per_layer < 0;
+  if (opt_.adapt_swaps) swap_reads_ = std::make_unique<qwen_family::SwapReads>(gguf_.files());
   if (share_) blk_ = rt_->vm_block(0);
   pool_ = std::make_unique<Pool>(opt_.cpu_threads > 1 ? opt_.cpu_threads - 1 : 0, true);
   cpu_ = std::make_unique<CpuExperts>(*pool_);
@@ -591,7 +592,7 @@ void Model::load_cards(bool first) {
 void Model::sleep() {
   if (asleep_) return;
   wait_commit();
-  if (swap_bg_.joinable()) swap_bg_.join();
+  swap_work_.discard();
   settle_moves();
   finish_remap();
   // A swap round's choice not yet applied: its pieces go back to the spares; its halves were for these cards.
@@ -816,8 +817,7 @@ double Model::measure_host_read() {
 
 Model::~Model() {
   wait_commit();
-  if (swap_bg_.joinable()) swap_bg_.join();
-  if (move_bg_.joinable()) move_bg_.join();
+  swap_work_.discard();
   if (remap_bg_.joinable()) remap_bg_.join();
   for (const AnonPiece &a : anon_pieces_)
     if (a.map) munmap(a.map, a.map_bytes);

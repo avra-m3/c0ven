@@ -179,6 +179,8 @@ struct NgramStats {
 
 class Drafter;
 
+enum class SwapMode { adaptive, fixed, idle };
+
 // The calls the C ABI's code makes on an open model. They run on one thread at a time: the engine thread, or a C ABI
 // call's while the engine thread waits idle (docs/adr/0077-one-thread-uses-the-cards.md). "Between steps" means no
 // step, prompt chunk or draft pass is running.
@@ -299,11 +301,12 @@ class Model {
 
   // Adaptive swaps of the cached experts: note_prompt_routing adds the last prompt chunk's routing to the counts, or
   // with add false drops it;
-  // swap_round makes up to max_swaps swaps where the counts say so and returns the swaps made (decay false: the
-  // counts have not changed since the last round). swaps_ready: a round would not wait for the last one's work.
+  // swap_round applies the last choice and plans up to max_swaps. Returns the count applied, or nullopt if an
+  // adaptive round skipped a busy exchange. Fixed rounds wait; idle rounds also leave the routing counts undecayed.
+  // swaps_ready: a round would not wait for the last one's work.
   // swaps_settled: the last round chose nothing for the next. Between steps.
   virtual void note_prompt_routing(bool add) = 0;
-  virtual uint32_t swap_round(uint32_t max_swaps = 64, bool decay = true) = 0;
+  virtual std::optional<uint32_t> swap_round(uint32_t max_swaps, SwapMode mode) = 0;
   virtual bool swaps_ready() const = 0;
   virtual bool swaps_settled() const = 0;
 
