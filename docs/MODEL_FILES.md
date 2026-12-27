@@ -367,7 +367,7 @@ takes equal shares of the attention heads and expert width, with a multiple of 6
 
 ### The DFlash 2 drafter
 
-DFlash 2 is a separate small model trained to draft for Qwen3.8-Flash-Next: five dense layers that read the main
+The DFlash 2 checkpoint for Qwen3.8-Flash-Next has five dense layers that read the main
 model's hidden states and propose up to 7 tokens in one pass. It comes from
 [`incoai/Qwen3.8-Flash-Next-DFlash2`](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) at revision
 `a22a1744e85c17364dcc54a6a420af7135d4c7f6`. Put two of its files in `dflash/` as they are:
@@ -390,7 +390,16 @@ sha256sum model.safetensors config.json
 The core reads each tensor's byte range from the file's header and does not load the tensors whose names start with
 `candidate_selector.`: the engine does not use the checkpoint's candidate selector.
 
-The engine takes the mask token (248,077) and the main model's layers it reads (5, 15, 25, 35 and 45) from
-`config.json`. Its kernels are built for the drafter's sizes (`core/models/qwen4exp/layout.h`): hidden size
-2,560, 32 query and 8 KV heads of 128, MLP 7,680, RMS norms with eps 1e-6 and no +1, RoPE base 10,000, a window of
-2,048, a block of 8 rows. The load checks each against `config.json` and stops when one differs.
+The engine reads the [drafter's sizes](adr/0121-dflash-geometry.md), mask token and target layers from
+`config.json`. It checks each BF16 tensor against those sizes. The hidden size must match the target's
+embedding width. Give one target layer ID per draft layer, in increasing order. Flash-Next reads each
+selected layer's output, [Qwen4](#qwen4-35b-a3b) the following layer's attention input.
+[Nano](#nemochonk-nano) takes attention inputs and the final readout.
+
+Each KV head serves a whole number of query heads. Both head counts must divide evenly across the
+cards in the last group. A head has 32 to 256 values in multiples of 32. Each card's share of the MLP
+width must also be a multiple of 32. The convolution has two taps. Its group size must divide the
+hidden size. The window must hold at least eight positions.
+
+Non-causal blocks have eight rows. A causal drafter for Qwen4 or Nano may use a longer block. The
+engine takes the first eight rows, including the anchor.

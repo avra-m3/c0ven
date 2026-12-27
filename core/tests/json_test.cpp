@@ -117,7 +117,7 @@ int main() {
   }
   {
     write("config.json", config("4096"));
-    expect_throws([&] { engine::qwen4exp::read_df_config(dir.string()); }, "a hidden size other than the build's");
+    EXPECT(engine::qwen4exp::read_df_config(dir.string()).shape.embd == 4096, "hidden size from config");
 
     // Strict object lookup and exact integer validation (no flattening, no null stripping, no truncation).
     write("config.json", R"({"dflash_config": {"block_size": 8, "conv_group_size": 16,
@@ -126,7 +126,7 @@ int main() {
       "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8,
       "rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 10000, "hidden_size": 2560},
       "sliding_window": 2048})");
-    expect_throws([&] { engine::qwen4exp::read_df_config(dir.string()); }, "shadowed hidden_size in rope_parameters");
+    EXPECT(engine::qwen4exp::read_df_config(dir.string()).shape.embd == 2048, "ignore shadowed hidden_size");
 
     write("config.json", R"({"dflash_config": {"block_size": 8, "conv_group_size": 16,
       "conv_kernel_size": 2, "mask_token_id": 248077, "target_layer_ids": [5, 15, null, 25, 35, 45]},
@@ -177,6 +177,7 @@ int main() {
     expect_throws([&] { engine::qwen4exp::read_df_config(dir.string()); }, "qwen4exp rejects is_causal: true");
   }
   {
+    write("config.json", config("2560"));
     // FD lifetime on rejected empty header and transposed projection.
     const int fds_before = open_fds();
     write("model.safetensors", "");

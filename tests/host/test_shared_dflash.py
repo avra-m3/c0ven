@@ -77,7 +77,8 @@ def test_dflash_discovery_and_header_reading(tmp_path: Path) -> None:
     assert is_dflash_dir(df)
     assert find_dflash_dir(model) == df
     assert read_dflash_shapes(df) == {"fc.weight": (2, 2)}
-    assert read_shapes(df) == {"fc.weight": (2, 2)}
+    with pytest.raises(ValueError, match="missing dflash_config"):
+        read_shapes(df)
     assert dflash_hidden_size(df) == 2048
 
 

@@ -99,6 +99,11 @@ void Model::load_prompt(Card &card) {
     for (uint64_t b : gdn) sg += align256(b);
     for (uint64_t b : att) sa += align256(b);
     P.reg_bytes[1] = std::max(sg, sa);
+    if (df_on_ && card.last()) {
+      const auto &d = dfc_.shape;
+      const uint32_t kv = 2 * (d.kv_heads / card.C) * d.head_dim;
+      P.reg_bytes[1] = std::max(P.reg_bytes[1], align256(T * std::max(kv, d.embd) * 4));
+    }
     uint8_t *r = P.reg[1] = dev(P.reg_bytes[1]);
     uint8_t *at = r;
     float **gp[] = {&P.m, &P.z, &P.u, &P.raw};
@@ -145,9 +150,9 @@ void Model::load_prompt(Card &card) {
     P.recv[0] = u16(T * shape_.embd);
     P.recv[1] = u16(T * shape_.embd);
   }
-  // PLE ends before the first possible feature (the input of layer 1). Its two buffers and the
-  // shared expert's former space hold the five BF16 features, one copy per card.
-  P.ub = u16(T * (df_on_ ? DF_FEAT : shape_.embd));
+  // Before the first tap, PLE needs a BF16 vector and an FP32 vector in the same space.
+  const uint32_t taps = card.last() ? dfc_.shape.feat_dim() : 0;
+  P.ub = u16(T * (df_on_ ? std::max(3u * shape_.embd, taps) : shape_.embd));
   P.pv = df_on_ ? reinterpret_cast<float *>(P.ub + T * shape_.embd) : f32(T * shape_.embd);
   P.gates = f32(T * shape_.hc);
   uint64_t w16 = 0;
@@ -546,8 +551,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     prompt_handoff(L, *pevents_, {card.g - 1, c, T, r0, r1, kHcSplitRows, shape_.hc_dim(), false,
                                   P.R, phandoff_host_, {}});
     if (card.last() && df_on_) {
-      const size_t rows = std::min<uint32_t>(T, runs * DF_WINDOW);
-      L.copy(P.ub, pdf_feat_host_, rows * DF_FEAT * 2);
+      const size_t rows = std::min<uint64_t>(T, uint64_t(runs) * dfc_.shape.sliding_window);
+      L.copy(P.ub, pdf_feat_host_, rows * dfc_.shape.feat_dim() * 2);
     }
   }
   uint32_t card_a = 0;
@@ -573,11 +578,11 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     }
     hc_mix(Ly, 0, l >= 2 && l > card.l0, 2 * l);
     // Both ranks have the mixed rows. Only the first writes earlier taps into host memory.
-    for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++) {
+    for (uint32_t k = 0; df_on_ && k < dfc_.shape.layers; k++) {
       if (l != dfc_.attention_inputs[k] || (!card.last() && c)) continue;
       auto *dst = card.last() ? P.ub : pdf_feat_host_;
-      L.launch(kernel(dev, shape_.module("dflash"), "p_df_feat"), {P.xb, runs_p, k, dfprompt_ + 1, dst},
-               shape_.embd / DF_FEAT_TILE, std::min<uint32_t>(T, DF_WINDOW), runs, 64);
+      L.launch(kernel(dev, shape_.module("dflash"), "p_df_feat"), {P.xb, runs_p, k, dfprompt_ + 1, dst, dfc_.shape.feat_dim()},
+               shape_.embd / DF_FEAT_TILE, std::min<uint32_t>(T, dfc_.shape.sliding_window), runs, 64);
     }
     auto peer_part = [&](uint32_t which) -> uint16_t * {
       if (C <= 1) return nullptr;
@@ -776,17 +781,18 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     if (df_on_) {
       // One product over the packed suffixes. Region B and the mixed input are free after the last layer.
       DfCard &D = *card.df;
-      const uint32_t E = DF_EMBD, kd = D.nkv * DF_D, qd = D.nq * DF_D;
-      const uint32_t rows = std::min<uint32_t>(T, runs * DF_WINDOW);
+      const uint32_t E = dfc_.shape.embd, kd = D.nkv * dfc_.shape.head_dim, qd = D.nq * dfc_.shape.head_dim;
+      const uint32_t rows = std::min<uint64_t>(T, uint64_t(runs) * dfc_.shape.sliding_window);
       const uint32_t *count = &dfprompt_->n;
       auto df = [&](const char *name) { return kernel(dev, shape_.module("dflash"), name); };
-      gemm(true, D.fc, E, DF_FEAT, P.ub, DF_FEAT, P.m, E, false, 0, one, nullptr, 4, 2, nullptr, 4, count, rows);
-      L.launch(df("df_norm"), {P.m, D.hnorm, count, nullptr, P.xb}, rows, 1, 1, 256);
+      gemm(true, D.fc, E, dfc_.shape.feat_dim(), P.ub, dfc_.shape.feat_dim(), P.m, E, false, 0, one, nullptr, 4, 2, nullptr, 4, count, rows);
+      L.launch(df("df_norm"), {P.m, D.hnorm, count, nullptr, P.xb, E, dfc_.shape.rms_norm_eps}, rows, 1, 1, 256);
       for (auto &ly : D.layers) {
         gemm(true, ly.qkv + (size_t)qd * E, 2 * kd, E, P.xb, E, P.m, 2 * kd, false, 0, one, nullptr, 4, 1,
              nullptr, 4, count, rows);
         L.launch(df("df_prep"), {nullptr, P.m, P.m + kd, 2 * kd, nullptr, nullptr, ly.kn, zero, D.nkv,
-                                 ly.rk, ly.rv, nullptr, dfprompt_}, D.nkv, rows, 1, DF_D);
+                                 ly.rk, ly.rv, nullptr, dfprompt_, dfc_.shape.ring_len(), dfc_.shape.rope_base,
+                                 dfc_.shape.rms_norm_eps}, D.nkv, rows, 1, dfc_.shape.head_dim);
       }
     }
   }
@@ -813,7 +819,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
     if (q.slot >= opt_.slots) throw std::runtime_error("slot out of range");
     if (q.n == 0 || q.n > tmax_) throw std::runtime_error("prompt chunk out of range");
     if (q.pos0 > opt_.max_ctx || q.n > opt_.max_ctx - q.pos0) throw std::runtime_error("prompt past the context");
-    if (df_on_ && q.draft_rows > std::min<uint32_t>(q.n, DF_WINDOW))
+    if (df_on_ && q.draft_rows > std::min<uint32_t>(q.n, dfc_.shape.sliding_window))
       throw std::invalid_argument("DFlash suffix past the run or window");
     for (uint32_t k = 0; k < r; k++)
       if (runs[k].slot == q.slot) throw std::runtime_error("a prompt chunk takes one run a sequence");

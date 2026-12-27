@@ -170,7 +170,6 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   info_.ngram_huge_bytes = ngram_->huge_bytes();
   if (!info_.ngram_in_ram) info_.ngram_read_us = ngram_->read_latency_us();
   for (uint32_t c = 0; c < ncards_; c++) info_.copy_bytes_per_s[c] = measure_copy(c);
-  events_ = std::make_unique<ze::EventPool>(*rt_, handoff_ev(0) + ncards_ + DF_LAYERS);
 
   plan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
   std::memset(plan_, 0, sizeof(StepPlan));
@@ -231,6 +230,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
       phandoff_host_ = static_cast<float *>(rt_->alloc_host((size_t)tmax_ * shape_.hc_dim() * 4));
   }
   if (dflash) init_dflash();
+  events_ = std::make_unique<ze::EventPool>(*rt_, handoff_ev(0) + ncards_ + dfc_.shape.layers);
   if (mtp_shape_) {
     mplan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
     std::memset(mplan_, 0, sizeof(StepPlan));
@@ -249,7 +249,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   if (df_on_)
     drafter_ = std::make_unique<shared::DflashDrafter>(
         static_cast<DflashPasses &>(*this), opt_.slots, opt_.max_ctx, shape_.vocab, dfc_.attention_inputs,
-        shared::DfFeature::attention_input, 0.5, DF_WINDOW);
+        shared::DfFeature::attention_input, 0.5, dfc_.shape.sliding_window);
   else if (mtp_shape_)
     drafter_ = std::make_unique<shared::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots, opt_.max_ctx,
                                                     shape_.vocab);
@@ -1352,11 +1352,11 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
   }
   if (df_on_ && card.last() && ngroups() > 1) {
     std::vector<ze_event_handle_t> taps;
-    for (uint32_t k = 0; k < DF_LAYERS; k++)
+    for (uint32_t k = 0; k < dfc_.shape.layers; k++)
       if (dfc_.attention_inputs[k] < card.l0) taps.push_back((*events_)[df_tap_ev(k)]);
     if (!taps.empty()) {
       for (ze_event_handle_t e : taps) L.wait({e});
-      L.copy(card.df->feat, df_feat_host_, (size_t)W * DF_FEAT * 2);
+      L.copy(card.df->feat, df_feat_host_, (size_t)W * dfc_.shape.feat_dim() * 2);
     }
   }
   bool normed = false;  // the layer's first norm done by the exchange before it
@@ -1377,10 +1377,10 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     }
     hc_mix(Ly.hc_norm[0], Ly.hc_down[0], Ly.hc_up[0], card.inj[0], normed);
     // Qwen4's drafter taps the following block's mixed input, already rounded to BF16.
-    for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++) {
+    for (uint32_t k = 0; df_on_ && k < dfc_.shape.layers; k++) {
       if (l != dfc_.attention_inputs[k] || (!card.last() && c)) continue;
       auto *dst = card.last() ? card.df->feat : df_feat_host_;
-      L.launch(kernel(dev, shape_.module("dflash"), "df_feat"), {card.xbf16, k, plan, dst},
+      L.launch(kernel(dev, shape_.module("dflash"), "df_feat"), {card.xbf16, k, plan, dst, dfc_.shape.feat_dim()},
                shape_.embd / DF_FEAT_TILE, W, 1, 64, 1, 1, card.last() ? nullptr : (*events_)[df_tap_ev(k)]);
     }
     float *p1 = ex1_ + l * ex_layer + (size_t)c * STEP_MAX_ROWS * shape_.embd;
@@ -1612,7 +1612,7 @@ void Model::promote_terminal() {
       }
     }
     if (card->holds(1)) move(card->N, shape_.hc_dim());
-    if (card->df) move(card->df->feat, DF_FEAT);
+    if (card->df) move(card->df->feat, dfc_.shape.feat_dim());
   }
   for (auto &card : cards_) card->up->synchronize();
   plan_->rows[dst].token = leaf.token;
