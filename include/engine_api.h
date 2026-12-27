@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 29
+#define ENGINE_API_VERSION 30
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -76,9 +76,10 @@ typedef struct {
 
 #define ENGINE_CONFIG_EXPERTS_SET 1u  /* experts_per_layer is meaningful, 0 included */
 #define ENGINE_CONFIG_PROMPT_SET 2u   /* prompt_chunk is meaningful, 0 included */
-#define ENGINE_CONFIG_SWAPS 4u        /* adaptive swaps: the cached experts follow the routing, a round once the CPU's
+#define ENGINE_CONFIG_SWAPS 4u        /* adaptive swaps: the cached experts follow the routing, a round due once the CPU's
                                          misses have cost as much time as the last round took, 4 to 16 plans apart (4
-                                         before both are known; 16 while several slots write). Also allows the CPU to
+                                         before both are known; 16 while several slots write). A busy exchange can
+                                         skip a round unless KV needs pages or FIXED_WORK is set. Also allows the CPU to
                                          compute rare experts in short prompt chunks. Both can change rounding. */
 #define ENGINE_CONFIG_SHARE_KV 8u     /* with SWAPS and the experts not set: the KV pages the plans leave free (kv_free)
                                          lend their memory to the expert cache, so it holds more experts while the
@@ -283,6 +284,7 @@ typedef struct {
   uint64_t lookup_accepted;
   uint64_t lookup_ns;
   uint64_t swap_rounds;        /* swap rounds run (ENGINE_CONFIG_SWAPS) */
+  uint64_t swap_rounds_skipped; /* due plans deferred while an exchange was busy, excluded from swap_rounds */
   uint64_t swaps;              /* experts swapped in them */
   uint64_t swap_ns;            /* the engine thread's time in them */
   uint64_t stalls;             /* ENGINE_EVENT_STALLED sent */

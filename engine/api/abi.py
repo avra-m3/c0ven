@@ -27,6 +27,7 @@ Version 27 reports host flag polling in `engine_card` and adds `kv_huge_bytes`, 
 `checkpoint_huge_bytes` and `huge_pages_mapped_bytes` to `engine_info`.
 Version 28 adds `FIXED_WORK` and the timing records' `plan_hash` to `engine_stats`.
 Version 29 reports the model's `private_prefix_tail` in `engine_info`.
+Version 30 adds `swap_rounds_skipped` to `engine_stats`.
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 
-ABI_VERSION = 29
+ABI_VERSION = 30
 
 MAX_CARDS = 8
 MAX_STOP = 8
@@ -280,6 +281,7 @@ STATS_FIELDS = (
     "lookup_accepted",
     "lookup_ns",
     "swap_rounds",
+    "swap_rounds_skipped",
     "swaps",
     "swap_ns",
     "stalls",
