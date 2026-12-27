@@ -6,6 +6,7 @@ given. The front end reads the file's header only; the tensors are the engine's.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -67,10 +68,19 @@ def _is_tekken(path: Path) -> bool:
     return path.name == "tekken.json"
 
 
+def _transformers(path: Path) -> bool:
+    root = path if path.is_dir() else path.parent
+    return path.name == "model.safetensors.index.json" or (
+        (path.is_dir() or path.suffix == ".safetensors") and (root / "model.safetensors.index.json").is_file()
+    )
+
+
 def nano_path(path: Path | None) -> bool:
     """Recognize Nano input paths; the engine checks the checkpoint and shard membership."""
-    return path is not None and (
-        path.is_dir() or path.name == "consolidated.safetensors.index.json" or path.suffix == ".safetensors"
+    return (
+        path is not None
+        and not _transformers(path)
+        and (path.is_dir() or path.name == "consolidated.safetensors.index.json" or path.suffix == ".safetensors")
     )
 
 
@@ -120,6 +130,33 @@ def load(
     chat_template: Path | None = None,
     name: str | None = None,
 ) -> Model:
+    if gguf_path is not None and _transformers(gguf_path):
+        root = gguf_path if gguf_path.is_dir() else gguf_path.parent
+        kind = json.loads((root / "config.json").read_bytes()).get("model_type")
+        if kind not in ("qwen4_exp", "qwen4_moe"):
+            raise ValueError(f"unsupported safetensors checkpoint: {gguf_path}")
+        qwen4 = kind == "qwen4_moe"
+        assets = root / "tokenizer-compat" if qwen4 else root
+        tokenizer = from_json(tokenizer_json or assets / "tokenizer.json")
+        for control, rank in (
+            ("<|im_start|>", 248045),
+            ("<|im_end|>", 248046),
+            ("<|endoftext|>", 248044),
+            ("<|image_pad|>", 248056),
+            ("<|video_pad|>", 248057),
+        ):
+            if tokenizer.token_to_id(control) != rank:
+                raise ValueError(f"{gguf_path} needs {control} at id {rank}")
+        source = (chat_template or assets / "chat_template.jinja").read_text()
+        return Model(
+            name or root.name,
+            tokenizer,
+            ChatTemplate(source, qwen4=qwen4),
+            _stop_ids(tokenizer),
+            protocol.Settings(),
+            str(gguf_path),
+            "qwen4" if qwen4 else "qwen4exp",
+        )
     if gguf_path is not None and nano_path(gguf_path):
         root = gguf_path if gguf_path.is_dir() else gguf_path.parent
         path = tokenizer_json or root / "tekken.json"

@@ -15,7 +15,7 @@ A plan carries only changes.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
@@ -184,6 +184,9 @@ class OpenConfig:
     disables confidence-based prefix selection for a lone writer. Shared rounds then pool timings across writer
     counts, price CPU expert misses per row and can skip drafting without two plain-step timings or a predicted
     2% speed gain."""
+    prepare: Callable[[OpenConfig], OpenConfig] | None = None
+    """Optional one-time file adapter at native open. Return a config for the planned layout or raise
+    OSError or ValueError. Planning and warm wake never run this hook."""
 
 
 @dataclass(frozen=True, slots=True)
