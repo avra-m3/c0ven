@@ -13,8 +13,9 @@ using namespace engine;
 namespace {
 
 // Exercise the Nano-specific boundaries with rejected context rows and both possible embedding shard widths.
-void nano_io(ze::Runtime &rt, ze::Library &lib, ze::List &q) {
-  constexpr uint32_t E = 3072, F = E * 5;
+void nano_io(ze::Runtime &rt, ze::Library &lib, ze::List &q, uint32_t taps) {
+  constexpr uint32_t E = 3072;
+  const uint32_t F = E * taps;
   auto bf = [&](size_t n) { return static_cast<uint16_t *>(rt.alloc_host(n * sizeof(uint16_t))); };
   auto *features = bf(4 * F), *packed = bf(2 * F), *head = bf(2 * E), *table = bf(3 * E);
   auto *h = static_cast<float *>(rt.alloc_host(2 * E * sizeof(float)));
@@ -55,10 +56,10 @@ int main() {
   ze::Runtime rt;
   ze::Library lib(rt);
   ze::List list(rt, 0, ze::List::immediate);
-  nano_io(rt, lib, list);
-  auto check = [&](uint32_t dim, const char *module) {
+  for (uint32_t taps : {2u, 5u}) nano_io(rt, lib, list, taps);
+  auto check = [&](uint32_t dim, uint32_t tile, const char *module) {
     const bool small = std::string_view(module) != "qwen4exp_dflash";
-    const uint32_t nkv = small ? 2 : 8, tile = dim == 128 ? 4 : 3;
+    const uint32_t nkv = small ? 2 : 8;
     const uint32_t nq = nkv * tile * (small ? 2 : 1);
     const uint32_t splits = 5, stride = dim + 2, ring = splits * (dim / 2);
     const uint32_t rows = small ? 8 : 3, start = 63, end = start + rows;
@@ -127,7 +128,12 @@ int main() {
     rt.free(plan);
     rt.free(outb);
   };
-  for (uint32_t dim : {64u, 128u, 256u})
-    for (const char *module : {"qwen4exp_dflash", "qwen4_35b_dflash", "nano_dflash"}) check(dim, module);
+  for (const char *module : {"qwen4exp_dflash", "qwen4_35b_dflash", "nano_dflash"}) {
+    check(32, 1, module);
+    check(64, 3, module);
+    check(96, 2, module);
+    check(128, 4, module);
+    check(256, 3, module);
+  }
   return 0;
 }
