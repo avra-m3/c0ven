@@ -109,26 +109,50 @@ class Efforts:
         return None
 
 
+class _Boundary(str):
+    """A BOS or EOS variable remains a string in template expressions until direct output."""
+
+
 class _ControlLiterals:
-    """Only template literals can emit control IDs. Mark them before rendering client text."""
+    """Mark controls in template text without changing the strings used in expressions."""
 
     def __init__(self, tokenizer: Tokenizer) -> None:
-        self._ids = {t.content: i for i, t in tokenizer.get_added_tokens_decoder().items() if t.special}
-        self._prefix = f"\0{secrets.token_hex(16)}:"
+        self._ids = {t.content: i for i, t in tokenizer.get_added_tokens_decoder().items() if t.special and t.content}
+        self._spellings = {i: s for s, i in self._ids.items()}
+        nonce = secrets.token_hex(16)
+        self._prefix = f"\0{nonce}:"
         self._delimiter = re.compile(self._prefix + r"(\d+)\x00")
-        self._tokens = re.compile("|".join(map(re.escape, self._ids)))
+        self._json_delimiter = re.compile(r"\\u0000" + nonce + r":(\d+)\\u0000")
+        spellings = sorted(self._ids, key=len, reverse=True)
+        self._tokens = re.compile("|".join(map(re.escape, spellings)) or r"(?!)")
+
+    def finalize(self, value: object) -> object:
+        return self.mark(value) if isinstance(value, _Boundary) else value
 
     def mark(self, text: str) -> str:
         return self._tokens.sub(lambda m: f"{self._prefix}{self._ids[m[0]]}\0", text)
 
-    def ids(self, tokenizer: Tokenizer, rendered: str) -> list[int]:
+    def tojson(
+        self, value: JSON, indent: int | None = None, ensure_ascii: bool = False, sort_keys: bool = False
+    ) -> str:
+        # A captured template block can contain markers. Inside JSON these are text, not control IDs.
+        return self._json_delimiter.sub(
+            lambda m: _tojson(self._spellings[int(m[1])], ensure_ascii=ensure_ascii)[1:-1],
+            _tojson(value, indent, ensure_ascii, sort_keys),
+        )
+
+    def ids(self, tokenizer: Tokenizer, rendered: str) -> tuple[list[int], int | None]:
         ids: list[int] = []
+        last: int | None = None
         for index, part in enumerate(self._delimiter.split(rendered)):
             if index % 2:
-                ids.append(int(part))
+                last = int(part)
+                ids.append(last)
             elif part:
                 ids.extend(encode(tokenizer, part))
-        return ids
+                if last is not None and not part.isspace():
+                    last = None
+        return ids, last
 
 
 class TekkenTemplate:
@@ -142,6 +166,8 @@ class TekkenTemplate:
         self.eos = self._id("</s>")
         self.think = self._id("[THINK]")
         self.end_think = self._id("[/THINK]")
+        self._call = self._id("[TOOL_CALLS]")
+        self._arguments = self._id("[ARGS]")
         self.source = source if source is not None else "Tekken v15"
         self._custom: ChatTemplate | None = None
         if source is not None:
@@ -159,20 +185,30 @@ class TekkenTemplate:
         """Build a parser for a prompt ending inside reasoning if thinking. With schemas, read JSON calls by ID."""
         controls = {self.think: Control.THINK, self.end_think: Control.END_THINK}
         if schemas is not None:
-            controls[self._id("[TOOL_CALLS]")] = Control.CALL
-            controls[self._id("[ARGS]")] = Control.ARGUMENTS
+            controls[self._call] = Control.CALL
+            controls[self._arguments] = Control.ARGUMENTS
         return OutputParser(thinking, schemas, tools=False, reasoning_by_id=True, controls=controls)
 
     def ids(self, c: Conversation) -> list[int]:
         """Encode a conversation. Invalid efforts, content, roles or a template refusal raise TemplateFailed."""
-        ids = self._native(c) if self._custom is None else self._literals.ids(self.tokenizer, self._custom.render(c))
+        return self.prompt(c)[0]
+
+    def prompt(self, c: Conversation) -> tuple[list[int], bool]:
+        """Return the conversation IDs and whether the last non-whitespace output opens reasoning.
+        Preserve trailing whitespace. Invalid inputs raise TemplateFailed as in ids."""
+        if self._custom is None:
+            ids = self._native(c)
+            last = ids[-1]
+        else:
+            ids, last = self._literals.ids(self.tokenizer, self._custom.render(c))
         if c.enable_thinking is False and c.add_generation_prompt:
             # v15 has no "off" effort. Prefill a closed reasoning block unless the template already does.
-            if ids[-1:] == [self.think]:
+            if last != self.end_think:
+                if last != self.think:
+                    ids.append(self.think)
                 ids.append(self.end_think)
-            elif ids[-1:] != [self.end_think]:
-                ids.extend((self.think, self.end_think))
-        return ids
+            return ids, False
+        return ids, last == self.think
 
     def _native(self, c: Conversation) -> list[int]:
         effort = "low" if c.enable_thinking is False else c.reasoning_effort or "high"
@@ -228,9 +264,9 @@ class TekkenTemplate:
                 content(m.get("content"))
                 for call in m.get("tool_calls", []):
                     fn = call["function"]
-                    ids.append(self._id("[TOOL_CALLS]"))
+                    ids.append(self._call)
                     content(fn["name"])
-                    ids.append(self._id("[ARGS]"))
+                    ids.append(self._arguments)
                     content(_tojson(fn["arguments"]))
                 ids.append(self.eos)
             elif m["role"] == "tool":
@@ -246,13 +282,13 @@ class TekkenTemplate:
 
 class ChatTemplate:
     """Compile a sandboxed Jinja source. With qwen4, recognize its segmented macros. Optional literals mark
-    control tokens in template constants. Jinja parse errors propagate at load."""
+    control tokens in template text. Jinja parse errors propagate at load."""
 
     def __init__(self, source: str, *, qwen4: bool = True, literals: _ControlLiterals | None = None) -> None:
         env = ImmutableSandboxedEnvironment(
             trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols", _Generation]
         )
-        env.filters["tojson"] = _tojson
+        env.filters["tojson"] = _tojson if literals is None else literals.tojson
         env.globals["raise_exception"] = _raise  # pyright: ignore[reportArgumentType]
         self.source = source
         self.tool_calls: ToolCallFormat = call_format(source)
@@ -260,11 +296,9 @@ class ChatTemplate:
         parsed = env.parse(source)
         if literals is not None:
             variables = cast(dict[str, JSON], env.globals)
-            variables["bos_token"] = literals.mark("<s>")
-            variables["eos_token"] = literals.mark("</s>")
-            for literal in parsed.find_all(nodes.Const):
-                if isinstance(literal.value, str):
-                    literal.value = literals.mark(literal.value)
+            variables["bos_token"] = _Boundary("<s>")
+            variables["eos_token"] = _Boundary("</s>")
+            env.finalize = literals.finalize
             for data in parsed.find_all(nodes.TemplateData):
                 data.data = literals.mark(data.data)
         self._variables = meta.find_undeclared_variables(parsed)

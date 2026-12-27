@@ -265,7 +265,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void load_dflash(Card &card);
   void record_df(Card &card, uint32_t width, bool block, uint32_t head_width = 0);
   void load_prompt(Card &card);
-  // The image encoder: first, its host side (the weights' stages, pixels, encoding); always, each card's side.
+  // Upload the encoder's device weights and bind the prompt regions at load and wake.
   void load_vision();
   void vision_slots();
   // Each image block of the slot's prompt that meets cells pos0 .. pos0 + n - 1 into pembed_, from row row0
