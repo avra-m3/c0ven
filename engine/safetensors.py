@@ -9,8 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-_WIDTH = {"U8": 1, "BF16": 2, "F32": 4}
-_INDEX = "consolidated.safetensors.index.json"
+_WIDTH = {"U8": 1, "BF16": 2, "F32": 4, "I64": 8}
+_INDEXES = {
+    "consolidated.safetensors.index.json": "params.json",
+    "model.safetensors.index.json": "config.json",
+}
 
 
 def is_safetensors(model: Path) -> bool:
@@ -18,12 +21,23 @@ def is_safetensors(model: Path) -> bool:
     return model.is_dir() or model.name.endswith((".safetensors", ".safetensors.index.json"))
 
 
+def index_path(model: Path) -> Path:
+    """Find the index for a directory, index or shard. Raise ValueError for ambiguous or unknown layouts."""
+    root = model if model.is_dir() else model.parent
+    if model != root and model.name in _INDEXES:
+        return model
+    indexes = [root / name for name in _INDEXES if (root / name).is_file()]
+    if len(indexes) != 1:
+        raise ValueError(f"{model}: expected one supported safetensors index")
+    return indexes[0]
+
+
 def checkpoint_files(model: Path) -> tuple[Path, ...]:
     """Ordered shards followed by the index and parameters for a directory, index or shard.
     Raise ValueError for an invalid index or shard name, OSError on index I/O failure."""
     shards = read_index(model).shard_paths
-    root = shards[0].parent
-    return (*shards, root / _INDEX, root / "params.json")
+    path = index_path(model)
+    return (*shards, path, path.with_name(_INDEXES[path.name]))
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,11 +95,13 @@ def read_json(path: Path) -> dict[str, Any]:
 
 def read_index(model: Path) -> Index:
     """Accept a directory, index or indexed shard. Raise ValueError on ambiguous or invalid input, OSError on I/O."""
-    root = model if model.is_dir() else model.parent
-    path = root / _INDEX
+    path = index_path(model)
+    root = path.parent
     index = read_json(path)
     mapping = _object(index.get("weight_map"), "weight_map")
     total = _object(index.get("metadata"), "metadata").get("total_size")
+    if path.name == "model.safetensors.index.json" and type(total) is float and total.is_integer() and total < 2**53:
+        total = int(total)
     if type(total) is not int or total < 0 or not mapping:
         raise ValueError(f"{path}: invalid total_size or empty weight_map")
     names: set[str] = set()

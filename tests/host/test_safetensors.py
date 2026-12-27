@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from engine.safetensors import read_headers, read_index, read_json
+from engine.safetensors import checkpoint_files, read_headers, read_index, read_json
 
 
 def _write_shard(path: Path, header: dict[str, object], payload: bytes) -> None:
@@ -88,3 +88,20 @@ def test_read_headers_error_paths(tmp_path: Path) -> None:
     _write_shard(shard, {"w": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]}}, b"\x00" * 4)
     with pytest.raises(ValueError, match="payload size mismatch"):
         read_headers(read_index(tmp_path))
+
+
+def test_transformers_index_and_i64_metadata(tmp_path: Path):
+    shard = tmp_path / "weights.safetensors"
+    _write_shard(shard, {"ids": {"dtype": "I64", "shape": [1], "data_offsets": [0, 8]}}, bytes(8))
+    index = tmp_path / "model.safetensors.index.json"
+    record = {"weight_map": {"ids": shard.name}, "metadata": {"total_size": 8.0}}
+    index.write_text(json.dumps(record))
+    for path in (tmp_path, shard, index):
+        assert checkpoint_files(path) == (shard, index, tmp_path / "config.json")
+        assert read_headers(read_index(path))[0].dtype == "I64"
+    index.write_text(json.dumps({**record, "metadata": {"total_size": 8.1}}))
+    with pytest.raises(ValueError, match="total_size"):
+        read_index(index)
+    _write_index(tmp_path, {"ids": shard.name}, 8)
+    with pytest.raises(ValueError, match="expected one"):
+        read_index(tmp_path)

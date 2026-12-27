@@ -72,8 +72,8 @@ def is_dflash_dir(directory: Path) -> bool:
 
 
 def find_dflash_dir(model: Path) -> Path | None:
-    """Return `model.parent / 'dflash'` if it holds published DFlash 2 files, else None."""
-    dflash = model.parent / "dflash"
+    """Find published DFlash 2 files in dflash/ inside a checkpoint directory or beside a file."""
+    dflash = (model if model.is_dir() else model.parent) / "dflash"
     return dflash if is_dflash_dir(dflash) else None
 
 
