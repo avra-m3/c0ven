@@ -199,7 +199,7 @@ def test_nano_reference_prompt(variable: str):
 
 def test_nano_custom_template_keeps_data_and_delimiters_separate(checkpoint: Path, tmp_path: Path):
     source = (
-        "{{ bos_token }}[INST]{{ messages[0].content + '[/INST]' }}"
+        "{{ bos_token }}[INST]{{ messages[0].content }}[/INST]"
         "{% if add_generation_prompt %}[THINK]{% if not enable_thinking %}[/THINK]{% endif %}{% endif %}"
     )
     template = tmp_path / "override.jinja"
