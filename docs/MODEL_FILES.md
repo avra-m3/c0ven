@@ -72,7 +72,7 @@ For GGUF files, `--model` takes the path of any shard. From that path the engine
 | --- | --- | --- |
 | The other shards | beside it, by name | - |
 | The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else the model GGUF's embedded MTP block (`nextn_predict_layers` with `blk.<layers>.nextn.*`), else `mtp/` when it holds `mtp-manifest.json`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<dir-or-model-gguf>`; `--engine-arg=--no-draft` decodes without it |
-| The image encoder | Qwen: the only `mmproj-*.gguf` beside the model. [Nano](#nemochonk-nano): the named companion | `--engine-arg=--vision=<file>`; `--engine-arg=--no-vision` reads no images |
+| The image encoder | Qwen: the only `mmproj-*.gguf` beside the model. [Nano](#nemochonk-nano): the named companion | `--engine-arg=--vision=<path>`; `--engine-arg=--no-vision` reads no images |
 | The tokenizer and chat template | the GGUF's metadata | `--tokenizer <tokenizer.json>`, `--chat-template <chat_template.jinja>` |
 
 Without `--tokenizer`, the front end builds the tokenizer from the GGUF's vocabulary, merges and token types, with
