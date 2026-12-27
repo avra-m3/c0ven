@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <variant>
 
+#include "models/shared/qwen-family/router.h"
 #include "util/json.h"
 
 namespace engine::qwen_family {
@@ -23,6 +24,8 @@ void check_borrowed_tensors(const MtpTarget &target, const std::map<std::string,
 }
 
 void finish_mtp_shape(MtpShape &s, const MtpTarget &target) {
+  if (auto error = router_mismatch(s.experts, target.used, 1); !error.empty())
+    throw std::runtime_error("MTP router: " + error);
   s.module = target.module(s.experts);
   if (s.hc_lr != target.hc_lr || s.head_dim != target.att_key || s.heads != target.att_h || s.kv_heads != target.att_kv)
     throw std::runtime_error("the MTP attention or hyper-connection shape differs from the target's decode kernels");
@@ -137,8 +140,9 @@ MtpShape read_mtp_shape(const std::string &dir, const MtpTarget &target,
   tensor(mlp + "experts.down_proj", {s.experts, E, s.ff});
   // The planner omits the indexer (MTP attends densely) and counts every other manifest entry.
   if (manifest)
-    for (const auto &[name, _] : manifest->object)
-      if (!s.elements.contains(name) && name.find(".indexer.") == std::string::npos)
+    for (const auto &[name, entry] : manifest->object)
+      if (!s.elements.contains(name) && name.find(".indexer.") == std::string::npos &&
+          !(name == "source" && entry.kind == Json::Kind::String))
         throw std::runtime_error("unexpected MTP tensor in the planning manifest: " + name);
   return s;
 }

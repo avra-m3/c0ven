@@ -710,14 +710,15 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     // The MoE block.
     hc_mix(Ly, 1, true, 2 * l + 1);
     gemm(true, Ly.router, shape_.experts + 1, shape_.embd, P.xb, shape_.embd, P.rl, shape_.experts + 1, false, 0, one);
-    L.launch(q4("p_router"), {P.rl, pp, P.ids, P.w}, (T + 3) / 4, 1, 1, 128);
+    L.launch(q4("p_router"), {P.rl, pp, P.ids, P.w, shape_.experts}, (T + 3) / 4, 1, 1, 128);
     const uint32_t nasg = T * shape_.used;
     L.launch(q4("p_moe_count"), {P.ids, pp, P.cnt}, (nasg + 63) / 64, 1, 1, 64);
     if (fetch)
       L.copy(P.routed + (size_t)l * shape_.experts, P.cnt, shape_.experts * 4, (*pevents_)[pev(kRouted, l, c)]);
     L.launch(q4("p_moe_scan"), {P.cnt, Ly.slot_map, P.stage_map[l], P.base, P.cursor, P.tiles_c, P.ntiles_c,
-                                P.tiles_s, P.ntiles_s, P.prof ? P.prof + l * shape_.experts : nullptr, cpu_rows},
-             1, 1, 1, shape_.experts);
+                                P.tiles_s, P.ntiles_s, P.prof ? P.prof + l * shape_.experts : nullptr,
+                                cpu_rows, shape_.experts},
+             1, 1, 1, MOE_SCAN_WG);
     L.launch(q4("p_moe_fill"), {P.ids, pp, P.base, P.cursor, P.inv}, (nasg + 63) / 64, 1, 1, 64);
     const uint32_t xsig = quant_pairs_sigma(Ly.gu_type), hsig = quant_pairs_sigma(Ly.down_type);
     L.launch(q4("p_moe_scatter"), {P.x16, P.inv, pp, xsig, P.xg}, 1, T, 1, shape_.embd / 8);
@@ -760,7 +761,8 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     if (P.stage_slot) L.signal((*pevents_)[pev(kFree, l, c)]);
     uint16_t *p1_dst = peer_part(1);
     L.launch(q4("p_moe_combine"),
-             {P.yg, P.inv, P.w, P.s, P.rl, pp, P.part, p1_dst, r0, r1, p1_dst ? peer_r0 : zero, p1_dst ? peer_r1 : zero},
+             {P.yg, P.inv, P.w, P.s, P.rl, pp, P.part, p1_dst, r0, r1, p1_dst ? peer_r0 : zero, p1_dst ? peer_r1 : zero,
+              shape_.experts},
              shape_.embd / 512, T, 1, 64, 1, 1, sent(1));
     exchange(l, 1, P.inj[1], l >= 1 && l + 1 < card.l1 ? card.layers[l + 1].hc_norm[0] : nullptr);
   }
