@@ -99,6 +99,9 @@ int main() {
     write_gguf(qw, "qwen4exp", 2560, width_first);
     EXPECT(engine::model_key(qw) == "qwen4exp", "Flash-Next keeps its implementation");
   }
+  write_gguf(qw, "nemochonk");
+  EXPECT(engine::model_key(qw) == "nemochonk", "Nano GGUF dispatch");
+  EXPECT(open_error(qw).find("nemochonk.embedding_length") != std::string::npos, "missing Nano GGUF metadata");
   const std::string none = d + "/none.gguf";
   write_gguf(none, "");
   EXPECT(open_error(none).find("no general.architecture") != std::string::npos, "a file without the key");

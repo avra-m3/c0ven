@@ -11,6 +11,9 @@
 
 namespace engine {
 
+// GGML puts the scale first, then 16 pairs of values from opposite halves of a block.
+inline constexpr uint32_t kGgufMxfp4 = 39;
+
 struct GgufTensor {
   std::string name;
   uint32_t type = 0;              // ggml type id (shared/quant.h)
@@ -31,8 +34,10 @@ using GgufValue = std::variant<int64_t, double, bool, std::string, std::vector<i
 
 class GgufModel {
  public:
+  // Type 39 requires repacking before a kernel can read it. Readers opt in.
+  enum class Mxfp4 { reject, allow };
   // Opens the file, and its other shards if its name has the "-00001-of-0000N.gguf" form.
-  explicit GgufModel(const std::string &path);
+  explicit GgufModel(const std::string &path, Mxfp4 mxfp4 = Mxfp4::reject);
   ~GgufModel();
   GgufModel(const GgufModel &) = delete;
   GgufModel &operator=(const GgufModel &) = delete;
@@ -57,7 +62,7 @@ class GgufModel {
   void release(const GgufTensor &t, uint64_t off, uint64_t bytes) const;
 
  private:
-  void open_shard(const std::string &path, uint32_t shard);
+  void open_shard(const std::string &path, uint32_t shard, Mxfp4 mxfp4);
 
   struct Map {
     int fd = -1;

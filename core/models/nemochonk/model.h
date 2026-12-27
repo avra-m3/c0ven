@@ -27,6 +27,7 @@ bool matches_model(const SafetensorsSource &source);
 uint32_t active_cards(uint32_t limit, uint32_t visible, bool draft);
 // Per-card bytes available for target experts. Allocated includes the current cache.
 uint64_t expert_budget(uint64_t total, uint64_t allocated, uint64_t cached, uint64_t reserve);
+std::unique_ptr<Model> open_gguf(const std::string &path, const Options &opt);
 std::unique_ptr<Model> open(const SafetensorsSource &source, const Options &opt);
 
 // Offline target verification on two cards. Requires the draft placement and its

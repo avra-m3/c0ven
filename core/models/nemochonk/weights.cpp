@@ -6,6 +6,7 @@
 
 #include "load/safetensors.h"
 #include "models/nemochonk/kernel_sizes.h"
+#include "models/nemochonk/gguf.h"
 #include "quant.h"
 #include "util/json.h"
 
@@ -100,6 +101,8 @@ std::string unsupported_parameter(const Json &params, bool draft) {
 
 }  // namespace
 
+Json target_params() { return required_params(false); }
+
 bool matches(const SafetensorsSource &source) {
   return unsupported_parameter(source.params, false).empty();
 }
@@ -108,38 +111,17 @@ Weights load_weights(const std::string &path, bool draft) {
   return load_weights(SafetensorsSource(path), draft);
 }
 
-Weights load_weights(const SafetensorsSource &source, bool draft) {
-  const auto key = unsupported_parameter(source.params, draft);
-  if (!key.empty()) throw std::runtime_error("params.json: unsupported Nano parameter: " + key);
-  auto files = source.read();
-  Weights result{std::move(files.paths)};
-  auto span = [&](const std::string &name, const char *dtype, const Shape &shape) {
-    const auto it = files.tensors.find(name);
-    if (it == files.tensors.end() || it->second.dtype != dtype || it->second.shape != shape)
-      throw std::runtime_error(name + ": missing or wrong dtype or shape");
-    const auto part = it->second.span;
-    files.tensors.erase(it);
-    return part;
-  };
+// Both containers bind the same logical tensors. Only the source knows their physical order and scales.
+static void bind_weights(Weights &result, bool draft, auto bind) {
   auto add = [&](const std::string &name, const Shape &shape, SplitAxis axis = SplitAxis::whole,
-                 uint32_t type = QT_BF16) -> Weight & {
+                 uint32_t type = QT_BF16, bool scaled = false) -> Weight & {
     Weight w{type, shape};
     w.split = axis;
-    if (type == QT_MXFP4) {
-      const auto rows = shape[0], cols = shape[1];
-      w.data = span(name, "U8", {rows, cols / 2});
-      w.scale = span(name + "_scale", "U8", {rows, cols / quant_block_values(type)});
-      if (w.data.bytes + w.scale->bytes != rows * cols / quant_block_values(type) * quant_block_bytes(type))
-        throw std::runtime_error(name + ": wrong MXFP4 byte length");
-    } else {
-      w.data = span(name, type == QT_F32 ? "F32" : "BF16", shape);
-    }
+    bind(name, w, scaled);
     return result.tensors.emplace(name, std::move(w)).first->second;
   };
   auto projection = [&](const std::string &base, uint64_t rows, uint64_t cols, SplitAxis axis) -> Weight & {
-    auto &w = add(base + ".weight", {rows, cols}, axis);
-    w.qscale = span(base + ".qscale_weight", "F32", {rows, cols / 32});
-    return w;
+    return add(base + ".weight", {rows, cols}, axis, QT_BF16, true);
   };
   auto attention = [&](const std::string &a) {
     for (const auto *suffix : {"bias", "weight"}) {
@@ -216,6 +198,52 @@ Weights load_weights(const SafetensorsSource &source, bool draft) {
     attention("mtp_layers.0.attention.");
     experts("mtp_layers.0.");
   }
+}
+
+Weights load_gguf(const std::string &path, const std::string &draft) {
+  GgufModel model(path, GgufModel::Mxfp4::allow);
+  const GgufBank target(model, 0, kPattern);
+  Weights result{model.files()};
+  result.gguf = true;
+  std::optional<GgufModel> head;
+  std::optional<GgufBank> mtp;
+  if (!draft.empty() && draft != path) {
+    head.emplace(draft, GgufModel::Mxfp4::allow);
+    mtp.emplace(*head, uint32_t(result.paths.size()), kPattern);
+    result.paths.insert(result.paths.end(), head->files().begin(), head->files().end());
+  }
+  bind_weights(result, !draft.empty(), [&](const std::string &name, Weight &w, bool) {
+    (mtp && name.starts_with("mtp_") ? *mtp : target).bind(name, w);
+  });
+  return result;
+}
+
+Weights load_weights(const SafetensorsSource &source, bool draft) {
+  const auto key = unsupported_parameter(source.params, draft);
+  if (!key.empty()) throw std::runtime_error("params.json: unsupported Nano parameter: " + key);
+  auto files = source.read();
+  Weights result{std::move(files.paths)};
+  auto span = [&](const std::string &name, const char *dtype, const Shape &shape) {
+    const auto it = files.tensors.find(name);
+    if (it == files.tensors.end() || it->second.dtype != dtype || it->second.shape != shape)
+      throw std::runtime_error(name + ": missing or wrong dtype or shape");
+    const auto part = it->second.span;
+    files.tensors.erase(it);
+    return part;
+  };
+  bind_weights(result, draft, [&](const std::string &name, Weight &w, bool scaled) {
+    const auto &shape = w.shape;
+    if (w.type == QT_MXFP4) {
+      const auto rows = shape[0], cols = shape[1];
+      w.data = span(name, "U8", {rows, cols / 2});
+      w.scale = span(name + "_scale", "U8", {rows, cols / quant_block_values(w.type)});
+      if (w.data.bytes + w.scale->bytes != rows * cols / quant_block_values(w.type) * quant_block_bytes(w.type))
+        throw std::runtime_error(name + ": wrong MXFP4 byte length");
+    } else {
+      w.data = span(name, w.type == QT_F32 ? "F32" : "BF16", shape);
+      if (scaled) w.qscale = span(name.substr(0, name.rfind('.')) + ".qscale_weight", "F32", {shape[0], shape[1] / 32});
+    }
+  });
   for (const auto &[name, t] : files.tensors) {
     if (name.starts_with("mtp_")) {
       if (draft) throw std::runtime_error(name + ": unexpected Nano draft tensor");
