@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
@@ -54,6 +55,8 @@ def _require(config: object, expected: dict[str, object]) -> None:
         raise ValueError("missing checkpoint configuration")
     for key, value in expected.items():
         found: object = cast("dict[str, object]", config).get(key)
+        if type(value) is int and type(found) is float and found.is_integer():
+            found = int(found)
         if type(found) is not type(value) or found != value:
             raise ValueError(f"unsupported Qwen {key}: expected {value}")
 
@@ -392,6 +395,14 @@ class Checkpoint:
         """Materialize the planned kernel layout, preserving external draft and vision overrides.
         Return a native config or raise OSError or ValueError on a cache or input failure."""
 
+        vision, draft = config.vision_path, config.draft_dir
+        embedded_image = bool(vision) and Path(vision).resolve() == self.path.resolve()
+        embedded_mtp = bool(draft) and Path(draft).resolve() == self.path.resolve()
+        if embedded_image and not self.image:
+            raise ValueError(f"{self.path}: no embedded image encoder")
+        if embedded_mtp and not self.mtp:
+            raise ValueError(f"{self.path}: no embedded MTP layer")
+
         def build(root: Path) -> None:
             # The core only needs the control IDs. The front end reads the original tokenizer.
             tokens = [""] * 248320
@@ -410,8 +421,7 @@ class Checkpoint:
         tensors = tuple(
             replace(t, offset=stored.offset) for t, stored in zip(config.tensors, actual.tensors, strict=True)
         )
-        vision = config.vision_path
-        if vision and Path(vision) == self.path:
+        if embedded_image:
 
             def build_image(root: Path) -> None:
                 write_gguf(root / "vision.gguf", "clip", self.image_fields, self.image)
@@ -420,17 +430,24 @@ class Checkpoint:
                 cached_files(self.files, "qwen-vision-v1", sum(w.nbytes for w in self.image), build_image)
                 / "vision.gguf"
             )
-        draft = config.draft_dir
-        if draft and Path(draft) == self.path:
+        if embedded_mtp:
 
             def build_mtp(root: Path) -> None:
-                manifest: dict[str, object] = {"source": shard_identity(self.files)}
+                # The native expert cache hashes this tensor-only manifest.
+                source = hashlib.sha256(shard_identity(self.files).encode()).hexdigest()
+                manifest: dict[str, object] = {}
                 for t in self.mtp:
                     mapped(self.index, t).tofile(root / t.name)
-                    manifest[t.name] = {"shape": t.shape, "dtype": t.dtype, "offset": t.offset}
+                    manifest[t.name] = {
+                        "shape": t.shape,
+                        "dtype": t.dtype,
+                        "offset": 0,
+                        "bytes": t.nbytes,
+                        "source": source,
+                    }
                 (root / "mtp-manifest.json").write_text(json.dumps(manifest))
 
-            draft = str(cached_files(self.files, "qwen-mtp-v1", sum(t.nbytes for t in self.mtp), build_mtp))
+            draft = str(cached_files(self.files, "qwen-mtp-v2", sum(t.nbytes for t in self.mtp), build_mtp))
         return replace(
             config, shard_paths=(str(path),), tensors=tensors, vision_path=vision, draft_dir=draft, prepare=None
         )
