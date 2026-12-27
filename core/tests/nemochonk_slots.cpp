@@ -386,7 +386,7 @@ ReplayRun replay_case(Model &m, Trace *trace) {
     m.set_pages(s, npp - 1, &pages.back(), 1);
   }
   constexpr uint32_t prefix = nemochonk::MQA::budget - 3;
-  std::vector<int32_t> tokens(prefix + 4);
+  std::vector<int32_t> tokens(prefix + 5);
   std::iota(tokens.begin(), tokens.end(), 100);
   std::array<uint32_t, 2> pos{};
   auto reject_unmapped = [&] {
@@ -444,6 +444,8 @@ ReplayRun replay_case(Model &m, Trace *trace) {
   step({1}, true);
   step({0, 1}, true);   // Last dense position.
   step({1, 0}, false);  // One sparse row forces a fresh recording.
+  step({0, 1}, true);   // Reuse the sparse list with the slots reversed.
+  m.set_pages(1, 2, &pages[2], 1);
   step({1}, true);
   if (!trace) {
     require(fresh_misses && cached_misses, "need real expert misses on both fresh and cached decode");
@@ -1090,7 +1092,7 @@ void histories(Model &m, Trace &trace, const char *path) {
 }  // namespace
 
 int main(int argc, char **argv) try {
-  require(argc >= 3 && argc <= 6, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [mtp|long-tokens.bin [window-slots]]]");
+  require(argc >= 3 && argc <= 6, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [mtp|share|long-tokens.bin [window-slots]]]");
   engine::Options opt;
   if (std::getenv("NANO_TEST_CHECKPOINT_HUGE")) {
     opt.checkpoint_huge_bytes = 1ull << 30;
@@ -1101,11 +1103,31 @@ int main(int argc, char **argv) try {
     require(std::string(argv[3]) == "1" || std::string(argv[3]) == "2", "expected 1 or 2 cards");
     opt.max_cards = uint32_t(argv[3][0] - '0');
   }
+  opt.routing_profile = argv[2];
+  opt.prompt_chunk = 256;
+  if (argc == 5 && std::string(argv[4]) == "share") {
+    opt.max_ctx = 8192;
+    opt.adapt_swaps = opt.share_kv = true;
+    if (opt.max_cards == 2) opt.draft_dir = argv[1];
+    auto model = nemochonk::open(engine::SafetensorsSource(argv[1]), opt);
+    const auto initial = model->experts_cached();
+    model->swap_round(64, false);
+    model->kv_need(model->kv_pages());
+    const auto full = model->experts_cached();
+    require(full < initial, "need a profile with enough host experts to lend KV blocks");
+    model->kv_need(0);
+    require(model->swap_round(64, false) > 0, "released KV did not return to experts");
+    const auto budget = model->info().expert_budget[0];
+    model->sleep();
+    model->wake();
+    require(model->info().expert_budget[0] == budget, "wake counted borrowed KV as expert budget");
+    require(model->experts_cached() == initial, "wake changed cache capacity");
+    return 0;
+  }
   const bool serving = argc == 5 && std::string(argv[4]) == "mtp";
   if (serving) opt.draft_dir = argv[1];
   else if (argc == 5) opt.slots = STEP_NARROW_ROWS;
   opt.max_ctx = 4096;
-  opt.prompt_chunk = 256;
   const bool history = argc == 6 && std::string(argv[5]) == "history";
   if (argc == 6) {
     require(history || std::string(argv[5]) == "1" || std::string(argv[5]) == "2", "window slots");
@@ -1113,7 +1135,6 @@ int main(int argc, char **argv) try {
     opt.max_ctx = 2056;
     opt.prompt_chunk = history ? 2056 : 2048;
   }
-  opt.routing_profile = argv[2];
   if (argc <= 4) {
     slots(engine::SafetensorsSource(argv[1]), opt);
     return 0;

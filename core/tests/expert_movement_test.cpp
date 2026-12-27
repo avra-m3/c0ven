@@ -133,6 +133,33 @@ int main() {
     check(refills[2].expert == 1 && refills[2].slot == 3, "third hottest into new block slot 3");
   }
 
+  // 4. eligible_in excludes non-RAM (e.g. disk-tier) experts from entering VRAM swaps.
+  {
+    std::vector<int32_t> s0 = {0, -1, -1};
+    std::vector<LayerSlots> state = {{0, 0, s0}};
+    std::vector<float> use = {0.5f, 100.0f, 10.0f};
+    std::vector<uint8_t> elig = {0, 0, 1};  // expert 1 is disk-tier, expert 2 is host RAM
+    const auto chosen = choose_swaps(1, 3, use, state, 1, {}, elig);
+    check(chosen.size() == 1 && chosen[0].in == 2 && chosen[0].out == 0, "eligible_in skips disk expert");
+  }
+
+  // 5. build_swap_tables constructs slot spans and eligible_in mask across 3 tiers.
+  {
+    const ExpertTier tiers[2][3] = {
+        {ExpertTier::gpu, ExpertTier::disk, ExpertTier::host},
+        {ExpertTier::host, ExpertTier::gpu, ExpertTier::disk},
+    };
+    const int32_t slots[2][3] = {{0, -1, -1}, {-1, 0, -1}};
+    const auto tables = build_swap_tables(2, 3, [&](uint32_t l, uint32_t e) {
+      return std::pair{tiers[l][e], slots[l][e]};
+    });
+    std::vector<float> use = {0.2f, 50.0f, 8.0f, 12.0f, 0.1f, 99.0f};
+    const auto chosen = choose_swaps(2, 3, use, tables.state, 2, {}, tables.eligible_in);
+    check(chosen.size() == 2, "both layers swap host into GPU while skipping disk");
+    check(chosen[0].layer == 1 && chosen[0].in == 0 && chosen[0].out == 1, "layer 1 highest margin");
+    check(chosen[1].layer == 0 && chosen[1].in == 2 && chosen[1].out == 0, "layer 0 second margin");
+  }
+
   std::printf("expert_movement_test: ok\n");
   return 0;
 }

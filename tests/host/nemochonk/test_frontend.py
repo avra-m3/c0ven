@@ -3,16 +3,19 @@
 import json
 import os
 from base64 import b64encode
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
 
+from engine.models.nemochonk.setup import checkpoint_rule
 from frontend.app import create_app
 from frontend.model import load
 from frontend.template import Conversation, TekkenTemplate
 from frontend.tokenizer import decode, encode, from_json
-from tests.helpers import FakeEngine
+from tests.helpers import FakeEngine, open_config
+from tests.host.test_scheduler import make
 
 MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 
@@ -112,6 +115,37 @@ def test_nano_history_and_literal_output(checkpoint: Path):
             '<s>[SYSTEM_PROMPT]sys[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS]'
             "[INST]hi[/INST]hello</s>[INST]ok[/INST]"
         )
+
+
+def test_nano_reuses_the_first_turn(checkpoint: Path):
+    model = load(checkpoint)
+    assert isinstance(model.template, TekkenTemplate)
+    chat = Conversation(
+        [
+            {"role": "user", "content": "hello"},
+            {"role": "assistant", "content": "Hi!"},
+            {"role": "user", "content": "again"},
+        ]
+    )
+    first = tuple(model.template.ids(Conversation(chat.messages[:1])))
+    followup = tuple(model.template.ids(chat))
+    assert first[-1] == followup[-1] == 4
+    assert followup[: len(first)] == first
+
+    rule = checkpoint_rule(checkpoint)
+    config = replace(open_config(), vocab_size=model.tokenizer.get_vocab_size())
+    run = make(config, rule=rule)
+    run.add(1, first, 1)
+    run.until_idle()
+    run.add(2, followup, 2, temperature=0.0)
+    run.until_idle()
+    assert run.done(2).reused == len(first) - 1
+    assert rule(followup) == [(len(first) - 1, False), (len(followup) - 1, False)]
+
+    cold = make(config)
+    cold.add(2, followup, 2, temperature=0.0)
+    cold.until_idle()
+    assert run.tokens(2) == cold.tokens(2)
 
 
 @pytest.mark.model

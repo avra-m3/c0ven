@@ -671,8 +671,8 @@ Pass `--fixture-manifest manifest.json --fixture-root bundle --identities identi
 The default inputs also accept `--identities` alone. Pass the first GGUF shard under its published name.
 Preflight checks every model shard and selected drafter for CTest and both servers against the download pins.
 This covers the embedded tokenizer, template and any embedded MTP head even with `--no-draft`.
-A loose MTP head needs the exact flat manifest and every tensor. DFlash needs the pinned config and weights; the optional
-Qwen4 `draft-vocab.u32` has no pinned calibration and blocks the check.
+A loose MTP head needs the exact flat manifest and every tensor. DFlash needs the pinned config and weights.
+For both Flash-Next and Qwen4, `draft-vocab.u32` has no pinned calibration and blocks the check.
 Repeat `--fixture-case ID` to select cases (default: all). The root defaults to `FLASH_REF_DIR` or `reference/`.
 Both profiles require `.grid`, `.u8` and `.emb` files for `img8`, `img64`, `img192`, `img252`, `img4096`,
 `vid64` and `vid252`. The runner pins the reference manifest, including both projector hashes.
