@@ -278,25 +278,6 @@ struct Model::PromptCard {
   uint8_t *reg0_cpu = nullptr;  // region A, for the CPU's writes on one card; null where it could not be mapped
 };
 
-// The image encoder on one card (vision.cpp). The small f32 tensors stay on the card; the 16-bit weights come from
-// host memory a stage at a time (a layer, or a matrix of the merger) into two slots used in turn.
-struct Model::VisionCard {
-  float *wt = nullptr, *pbias = nullptr, *pos = nullptr;  // the patch embedding, W0 + W1 transposed; bias; table
-  float *wt2 = nullptr;                                   // W0 transposed, then W1: a pair of video frames
-  uint16_t *gelu = nullptr;                               // the GELU's fp16 table (vision.cpp, gelu_table)
-  struct Layer {
-    float *ln1w, *ln1b, *bqkv, *bout, *ln2w, *ln2b, *bup, *bdown;
-  };
-  std::vector<Layer> layers;
-  float *post_w = nullptr, *post_b = nullptr, *b0 = nullptr, *b2 = nullptr;
-  uint8_t *slot[2] = {};
-  // Activations, in the prompt path's regions: rows of this card's patches, and K and V of every patch.
-  float *x = nullptr, *y = nullptr;
-  uint16_t *a = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *o = nullptr, *h = nullptr;
-  uint8_t *pix = nullptr;
-  std::unique_ptr<ze::List> list, copy;
-};
-
 // A traced list's last run, summed per kernel name.
 std::vector<TraceRow> trace_rows(const ze::List &L, const uint64_t *ts, const ze::Card &card);
 

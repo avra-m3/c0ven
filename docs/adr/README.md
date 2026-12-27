@@ -109,6 +109,7 @@ make it worth deciding again.
 | [0107](0107-shared-model-abstractions.md) | Shared model subsystems (MTP, DFlash, expert movements, state, Python setup) live in `core/models/shared/` and `engine/models/shared/` in policy and execution layers with per-model eject hatches; supersedes ADR-0086 item 6 in part and ADR-0105 | draft | a shared subsystem costs measurable step or prompt speed over a model-private path, or a fourth architecture exceeds the hooks |
 | [0108](0108-skip-busy-exchanges.md) | Decode skips a swap round while an expert exchange is busy, unless the KV needs pages or the run fixes the schedule | draft | extra misses cost more time than waiting for the exchange |
 | [0109](0109-direct-expert-reads.md) | Bound direct reads of outgoing Qwen experts and give decode n-grams priority | draft | the engine starts reading experts before it chooses them |
+| [0110](0110-shared-vision.md) | Share vision weight staging and the Qwen image encoder | draft | an encoder needs a different transfer order |
 | [0111](0111-nano-gguf.md) | Nano binds GGUF and safetensors to one weight layout | draft | a new expert format needs different kernels |
 | [0112](0112-disk-block-successor.md) | Key private-tail disk blocks by their successor and allow keep on sleep | draft | a block needs more than one successor |
 | [0114](0114-chat-controls.md) | A template chooses its prompt renderer and output parser. APIs share tool replay and output events | draft | a template needs a new output event |

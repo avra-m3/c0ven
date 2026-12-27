@@ -1,0 +1,62 @@
+// Stage-indexed encoder weights. The runtime and HostPool own the allocations across sleeps.
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+
+#include "util/host_pool.h"
+
+namespace engine::shared {
+
+class VisionWeights {
+ public:
+  // Each stage includes its padding. A zero budget keeps the whole buffer in driver memory.
+  template <class Runtime>
+  void allocate(Runtime &rt, HostPool &pool, uint64_t budget, const std::vector<uint64_t> &sizes) {
+    if (data_ || sizes.empty()) throw std::logic_error("vision: expected one nonempty set of stages");
+    for (uint64_t bytes : sizes) {
+      if (!bytes || bytes > std::numeric_limits<uint64_t>::max() / 2 - total_)
+        throw std::invalid_argument("vision: invalid packed stage size");
+      offsets_.push_back(total_);
+      total_ += bytes;
+      largest_ = std::max(largest_, bytes);
+    }
+    offsets_.push_back(total_);
+    HostSlab *slab = budget ? pool.alloc_slab(HostPoolTag::vision, total_, budget) : nullptr;
+    if (slab) {
+      data_ = slab->carve(total_);
+      slots_ = static_cast<uint8_t *>(rt.alloc_host(2 * largest_));
+    } else {
+      data_ = static_cast<uint8_t *>(rt.alloc_host(total_));
+    }
+  }
+
+  uint64_t largest() const { return largest_; }
+  uint64_t size() const { return total_; }
+  uint64_t bytes(uint32_t stage) const { return offsets_.at(stage + 1) - offsets_.at(stage); }
+  uint8_t *at(uint32_t stage) const { return data_ + offsets_.at(stage); }
+
+  // Card 0 stages first. Before reusing a host slot, wait for every reader of its previous contents.
+  // Each card separately fences its device slot against its own kernels.
+  template <class Wait, class Copy>
+  const uint8_t *source(uint32_t stage, uint32_t card, uint32_t readers, Wait &&wait, Copy &&copy) const {
+    if (!slots_) return at(stage);
+    auto *slot = slots_ + (stage % 2) * largest_;
+    if (!card) {
+      if (stage >= 2)
+        for (uint32_t peer = 0; peer < readers; ++peer) wait(stage - 2, peer);
+      copy(slot, at(stage), bytes(stage));
+    }
+    return slot;
+  }
+
+ private:
+  std::vector<uint64_t> offsets_;
+  uint64_t largest_ = 0, total_ = 0;
+  uint8_t *data_ = nullptr, *slots_ = nullptr;
+};
+
+}  // namespace engine::shared
