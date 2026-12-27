@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -13,6 +12,7 @@ from typing import Any, cast
 import numpy as np
 
 from engine.api.interface import OpenConfig
+from engine.gguf_files import shard_identity
 from engine.models.qwen4exp.tensors import TOKEN_IDS, FileTensor, TensorTable, from_gguf
 from engine.models.shared.packing import Array, Fields, Kind, Weight, bf16_chunks, cached_files, mapped, write_gguf
 from engine.safetensors import Index, Tensor, checkpoint_files, index_path, read_headers, read_index, read_json
@@ -182,6 +182,17 @@ class _Layout:
             decay=decay,
         )
 
+    def pair(self, name: str) -> None:
+        a, b = self.weights[-2:]
+        if a.shape[1:] != b.shape[1:] or a.kind != b.kind:
+            raise ValueError(f"incompatible tensors for {name}")
+
+        def chunks() -> Iterator[Array]:
+            yield from a.chunks()
+            yield from b.chunks()
+
+        self.weights[-2:] = [Weight(name, (a.shape[0] + b.shape[0], *a.shape[1:]), a.kind, chunks)]
+
     def mixer(self, p: _Profile, source: str, name: str, *, inject: bool = True) -> None:
         h, r = 4 * p.embd, p.embd // 8
         self.matrix(source + "hc_norm.weight", (h,), name + "norm.weight", _F32, norm=True)
@@ -190,9 +201,8 @@ class _Layout:
         if inject:
             self.matrix(source + "block_inject_weight.weight", (4, h), name + "inject.weight")
 
-    def layer(self, p: _Profile, layer: int) -> None:
+    def layer(self, p: _Profile, src: str, dst: str, *, attention: bool) -> None:
         e, f, n = p.embd, p.embd // 4, p.experts
-        src, dst = f"{_BASE}layers.{layer}.", f"blk.{layer}."
         self.mixer(p, src + "attn_hyper_connection.", dst + "hc_attn_")
         self.mixer(p, src + "mlp_hyper_connection.", dst + "hc_ffn_")
         mlp = src + "mlp."
@@ -209,7 +219,7 @@ class _Layout:
                 dst + f"ffn_{part}_shexp.weight",
                 _Q8,
             )
-        if layer % 4 == 3:
+        if attention:
             attn = src + "self_attn."
             self.matrix(attn + "q_proj.weight", (2 * p.heads * 256, e), dst + "attn_q.weight", _Q8)
             self.matrix(attn + "o_proj.weight", (e, p.heads * 256), dst + "attn_output.weight", _Q8)
@@ -235,16 +245,21 @@ class _Layout:
             qkv = _tiled(p.vheads, 128, prefix=4096)
             rows = _tiled(p.vheads, 1)
             self.matrix(lin + "in_proj_qkv.weight", (4096 + v, e), dst + "attn_qkv.weight", _Q8, view=qkv)
-            self.matrix(lin + "conv1d.weight", (4096 + v, 1, 4), dst + "ssm_conv1d.weight", _F32, view=qkv)
             self.matrix(lin + "in_proj_z.weight", (v, e), dst + "attn_gate.weight", _Q8, view=_tiled(p.vheads, 128))
+            if p.family == "qwen4":
+                self.pair(dst + "attn_qkv_gate.weight")
+            self.matrix(lin + "conv1d.weight", (4096 + v, 1, 4), dst + "ssm_conv1d.weight", _F32, view=qkv)
             self.matrix(
                 lin + "out_proj.weight", (e, v), dst + "ssm_out.weight", _Q8, view=_tiled(p.vheads, 128, columns=True)
             )
             self.matrix(lin + "norm.weight", (128,), dst + "ssm_norm.weight", _F32)
             self.matrix(lin + "A_log", (p.vheads,), dst + "ssm_a", _F32, view=rows, decay=True)
             self.matrix(lin + "dt_bias", (p.vheads,), dst + "ssm_dt.bias", _F32, view=rows)
-            for part in ("alpha", "beta"):
+            for part in ("beta", "alpha"):
                 self.matrix(lin + f"in_proj_{part[0]}.weight", (p.vheads, e), dst + f"ssm_{part}.weight", view=rows)
+
+            if p.family == "qwen4":
+                self.pair(dst + "ssm_beta_alpha.weight")
 
     def decoder(self, p: _Profile) -> Fields:
         e = p.embd
@@ -252,7 +267,7 @@ class _Layout:
         self.matrix(_BASE + "embed_tokens.weight", (248320, e), "token_embd.weight", _Q8)
         self.mixer(p, _BASE + "hyper_connection_mixer.", "output_hc_", inject=False)
         for layer in range(p.layers):
-            self.layer(p, layer)
+            self.layer(p, f"{_BASE}layers.{layer}.", f"blk.{layer}.", attention=layer % 4 == 3)
         src, dst = _BASE + "layers.1.ple.", "blk.1.ple_"
         for part in ("key", "query", "conv"):
             self.matrix(src + f"norm_{part}.weight", (4 * e,), dst + f"norm_{part}.weight", _F32, norm=True)
@@ -409,7 +424,7 @@ class Checkpoint:
         if draft and Path(draft) == self.path:
 
             def build_mtp(root: Path) -> None:
-                manifest: dict[str, object] = {}
+                manifest: dict[str, object] = {"source": shard_identity(self.files)}
                 for t in self.mtp:
                     mapped(self.index, t).tofile(root / t.name)
                     manifest[t.name] = {"shape": t.shape, "dtype": t.dtype, "offset": t.offset}
@@ -455,9 +470,19 @@ def checkpoint(model: Path) -> Checkpoint:
             },
         )
         vision = layout.vision(p)
-    for t in layout.remaining.values():
-        if not re.fullmatch(r"mtp\.[a-z0-9_.]+", t.name) or t.dtype != "BF16":
-            raise ValueError(f"unexpected Qwen tensor: {t.name}")
+    # Validate the source shapes before committing disk space. Native MTP reads the original BF16 layout.
+    mtp = tuple(layout.remaining.values())
+    if mtp:
+        draft = _Layout(index, mtp)
+        e = p.embd
+        draft.take("mtp.pre_fc_norm_embedding.weight", (e,))
+        draft.take("mtp.pre_fc_norm_hidden.weight", (4 * e,))
+        for branch in ("embedding", "hidden"):
+            draft.take(f"mtp.fc_{branch}.weight", (e, e))
+        draft.mixer(p, "mtp.hyper_connection_mixer.", "output_hc_", inject=False)
+        draft.layer(p, "mtp.layers.0.", "blk.0.", attention=True)
+        if draft.remaining:
+            raise ValueError(f"unexpected Qwen tensor: {next(iter(draft.remaining))}")
     return Checkpoint(
         checkpoint_files(model),
         index,
@@ -466,5 +491,5 @@ def checkpoint(model: Path) -> Checkpoint:
         weights,
         vision,
         tuple(layout.weights),
-        tuple(layout.remaining.values()),
+        mtp,
     )
