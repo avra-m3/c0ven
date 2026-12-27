@@ -736,7 +736,8 @@ against stored main suffice for the quick checks. The grouping control uses the 
 ### Long-context control without drafting
 
 Use `--controlled-long` separately when the adaptive runs did different work. It adds no server starts to
-the usual check. [Restore the coding histories](../tools/workloads/README.md) on CPU before reserving the cards.
+the usual check. Before reserving the cards,
+[restore the coding histories](https://github.com/avra-m3/c0ven/blob/main/tools/workloads/README.md) on CPU.
 The control checks the file and request hashes against the [frozen selection](../reference/workloads/selection.json).
 It sends only the first `reasoning-edit` history from Open-SWE-Traces. It never executes tool calls.
 
