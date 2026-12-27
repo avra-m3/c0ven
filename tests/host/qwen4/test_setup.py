@@ -74,7 +74,7 @@ def test_hinted_restart_rechecks_a_changed_shard_with_the_same_size_and_mtime(tm
     assert file_family(model, "qwen4exp", cache) == "qwen4"
 
 
-@pytest.mark.parametrize("cards", [1, 2])
+@pytest.mark.parametrize("cards", range(1, 9))
 def test_qwen4_plan_counts_only_the_backbone(cards: int):
     found: ModelSetup = setup
     assert model_module("qwen4") is found
@@ -83,9 +83,43 @@ def test_qwen4_plan_counts_only_the_backbone(cards: int):
     assert table.field("qwen4exp.block_count") == 41
     assert table.field("qwen4exp.nextn_predict_layers") == 1
     assert (plan.cards, plan.layers, plan.experts_total) == (cards, 40, 40 * 256)
+    assert cfg.max_cards == cards
+    assert len(plan.card_free) == cards
     assert not cfg.draft_dir
     assert not cfg.tensors
     assert plan.draft_per_card == 0
+
+
+def test_native_context_uses_all_four_cards():
+    def cached(cards: int) -> int:
+        memory = 16 << 30
+        options = plan_options(
+            cards=cards,
+            context=1 << 20,
+            slots=2,
+            usable_vram=memory,
+            card_vram=(memory,) * cards,
+            host_memory=256 << 30,
+        )
+        cfg, plan = setup.open_config(None, options)
+        assert cfg.pages == plan.pages == (1 << 19)
+        return plan.experts_cached
+
+    assert cached(2) < cached(3) < cached(4)
+
+
+def test_group_width_controls_ple_and_page_alignment(monkeypatch: pytest.MonkeyPatch):
+    options = plan_options(cards=3, context=131072, slots=1, checkpoints=1, kv_tokens=131073)
+    monkeypatch.setenv("ENGINE_GROUPS", "1,1,1")
+    single, a = setup.open_config(None, options)
+    monkeypatch.setenv("ENGINE_GROUPS", "2,1")
+    pair, b = setup.open_config(None, options)
+    assert single.pages == pair.pages == 32769
+    assert a.streamed_kv_bytes * 32770 == b.streamed_kv_bytes * 32769
+    assert b.checkpoint_bytes - a.checkpoint_bytes == 294_912
+    monkeypatch.setenv("ENGINE_GROUPS", "2")
+    with pytest.raises(ValueError, match="ENGINE_GROUPS"):
+        setup.open_config(None, options)
 
 
 @pytest.mark.parametrize("cards", [1, 2])

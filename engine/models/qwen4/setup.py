@@ -48,7 +48,7 @@ def open_config(
     without one the plan has no drafter. `table_cache` caches GGUF headers. Raise ValueError for an unsupported MTP
     router or PlanError if the plan does not fit or the DFlash width does not match."""
     table = table_of(model, table_cache)
-    options = replace(options, cards=min(2, options.cards), draft=draft is not None)
+    options = replace(options, draft=draft is not None)
     width = table.field(f"{table.architecture}.embedding_length")
     if draft is not None and draft.is_dir() and require_dflash_or_mtp(draft) is DraftKind.DFLASH:
         hidden = dflash_hidden_size(draft)
@@ -68,8 +68,7 @@ def open_config(
             shapes,
             split_of,
             _WORKING,
-            widths=(options.cards,),
-            replicate_ple_history=True,
+            card_vram=options.card_vram,
             dflash_value_bytes=2,
             mtp_expert_bytes=mtp_expert_bytes,
             resident_block_bytes=2 * MIB,  # ADR-0045: estimated device VM granularity.

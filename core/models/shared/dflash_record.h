@@ -12,7 +12,7 @@ struct DflashRecorder {
   ze::Library &lib;
   const DflashShape &shape;
   std::string module;
-  uint32_t card, cards, splits, attn_heads;
+  uint32_t dev, card, cards, splits, attn_heads;
   bool trace = false;
 
   // The caller copies the plan and prepares feat (context) or h (block). Block leaves packed head rows in hn.
