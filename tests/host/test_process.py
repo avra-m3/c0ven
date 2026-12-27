@@ -719,6 +719,37 @@ def test_indexed_checkpoint_identities(tmp_path: Path):
         previous = current
 
 
+def test_disk_identity_includes_external_mtp_shards(tmp_path: Path):
+    from engine.process import disk_identity  # noqa: PLC0415
+
+    facts = replace(MockEngine().open(open_config(context=8192)), private_prefix_tail=True)
+    target = tmp_path / "nano.gguf"
+    mtp = tmp_path / "mtp-nano.gguf"
+    alias = tmp_path / "target.gguf"
+    alias.symlink_to(target)
+    target.write_bytes(b"one")
+    mtp.write_bytes(b"two")
+
+    def keys() -> tuple[str, str]:
+        embedded = disk_identity(target, facts)
+        assert embedded == disk_identity(target, facts, shard_paths=(str(alias),))
+        companion = disk_identity(target, facts, shard_paths=(str(alias), str(mtp)))
+        assert companion != embedded
+        return embedded, companion
+
+    previous = keys()
+    for path in (mtp, target):
+        st = path.stat()
+        new = tmp_path / "new"
+        new.write_bytes(b"new")
+        os.utime(new, ns=(st.st_atime_ns, st.st_mtime_ns))
+        new.replace(path)
+        current = keys()
+        assert (current[0] != previous[0]) == (path == target)
+        assert current[1] != previous[1]
+        previous = current
+
+
 def test_disk_identity_depends_on_context_and_all_shards(tmp_path: Path):
     from engine.process import disk_identity, parse_args  # noqa: PLC0415
 
@@ -734,6 +765,7 @@ def test_disk_identity_depends_on_context_and_all_shards(tmp_path: Path):
     s3.write_bytes(b"")
     original = disk_identity(s1, f_a)
     assert original == disk_identity(s3, f_a)
+    assert original == disk_identity(s3, f_a, shard_paths=tuple(map(str, (s1, s2, s3))))
     assert original != disk_identity(s1, f_b)
     assert original != disk_identity(s1, replace(f_a, checkpoint_layout=42))
     st = s2.stat()
