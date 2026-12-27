@@ -1,19 +1,18 @@
 // The Qwen4 drafter packs each prompt run's reachable attention inputs as BF16.
 #include <algorithm>
 
+#include "models/qwen4/kernel_sizes.h"
 #include "models/qwen4/layout.h"
 #include "test_util.h"
 #include "ze/library.h"
 
 using namespace engine;
 
-int main() {
-  if (test::gpus() == 0) return test::no_gpu();
-  ze::Runtime rt;
-  ze::Library lib(rt);
-  ze::List list(rt, 0, ze::List::immediate);
-  constexpr uint32_t E = 2048, taps = 6, stride = taps * E;
-  constexpr uint32_t rows = 14, k = 3;
+namespace {
+
+void features(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t taps, uint32_t k) {
+  constexpr uint32_t E = Q_EMBD, rows = 14;
+  const uint32_t stride = taps * E;
   constexpr uint16_t empty = 0xffff;
   auto *input = static_cast<uint16_t *>(rt.alloc_host(rows * E * sizeof(uint16_t)));
   auto *out = static_cast<uint16_t *>(rt.alloc_host(2 * STEP_MAX_RUN * stride * sizeof(uint16_t)));
@@ -49,4 +48,15 @@ int main() {
   rt.free(step);
   rt.free(out);
   rt.free(input);
+}
+
+}  // namespace
+
+int main() {
+  if (test::gpus() == 0) return test::no_gpu();
+  ze::Runtime rt;
+  ze::Library lib(rt);
+  ze::List list(rt, 0, ze::List::immediate);
+  features(rt, lib, list, 2, 1);
+  features(rt, lib, list, 6, 3);
 }

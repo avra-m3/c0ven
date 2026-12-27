@@ -57,6 +57,7 @@ int main() {
   const auto config = tested::read_df_config(opt.draft_dir);
   EXPECT(!inputs.final_residual_f32 && inputs.token_embedding && inputs.output_projection, "wrong target products");
 #ifdef TEST_QWEN4
+  EXPECT(provider->prompt_window() == config.shape.sliding_window, "wrong DFlash prompt window");
   EXPECT(inputs.layer_mean_bf16.empty() && std::ranges::equal(inputs.layer_attention_input_bf16, config.attention_inputs),
          "wrong mixed attention inputs or layer order");
 #else
@@ -115,8 +116,7 @@ int main() {
   // Compare a full context with the same block restricted to the final two rows.
   const int32_t tokens[] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
   engine::Model::PromptRun prompts[] = {{0, 0, tokens, 12, kNoToken, kNoToken}, {1, 0, tokens, 2, kNoToken, kNoToken}};
-  prompts[0].draft_rows = 12;
-  prompts[1].draft_rows = 2;
+  for (auto &run : prompts) run.draft_rows = provider->prompt_suffix(run.n, 0);
   model.reset_slot(0);
   model.reset_slot(1);
   model.prompt_runs(prompts, 2);
@@ -145,8 +145,9 @@ int main() {
 #ifdef TEST_QWEN4
   std::array<StepIn, 12> full{};
   for (uint32_t i = 0; i < full.size(); ++i) full[i] = {0, i, tokens[i]};
-  provider->reset(a, 0);
-  const ConfirmedRun all[] = {{a, 0, 12, 60}};
+  const uint32_t first = prompts[0].n - prompts[0].draft_rows;
+  provider->reset(a, first);
+  const ConfirmedRun all[] = {{a, first, prompts[0].draft_rows, 60}};
   provider->advance({RowSource::prompt, 0, full}, all, {}, greedy);
   const auto wide = model.df_pass(nullptr, 0, prompt_block, 1);
   EXPECT(wide[0][0].at(0).logit != prev[0][0].at(0).logit, "older prompt rows had no effect");
