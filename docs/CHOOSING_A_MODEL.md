@@ -97,4 +97,4 @@ questions, summaries or chat.
 ISTA-DASLab's four files share a 28.8 GB second part. The download reuses it when you already have one of them in the
 folder, so a second file costs 28.8 GB less. Unsloth's files share nothing with them.
 
-The [benchmarks](../README.md#benchmarks) show IQ3_S's speed on one and two cards.
+Run the [benchmark](BENCHMARKS.md) to see how fast your chosen file runs on your cards.

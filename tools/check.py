@@ -354,13 +354,18 @@ def _snapshot(raw: Rec) -> vm.Snapshot:
 
 
 @dataclass
-class _Response:
+class Response:
+    """One chat exchange: result row, client times in ns, usage or None, request bytes, output deltas,
+    request ID and whether the stream reached [DONE]. The caller owns the records, including private text.
+    """
+
     row: Rec
     stream: vm.ClientStream
     usage: Rec | None
     request: bytes
     deltas: list[Rec]
     request_id: str
+    done: bool
 
 
 class PortBusy(OSError):
@@ -417,7 +422,7 @@ class Client:
         self.listener: tuple[Path, int] | None = None
         self.emit = emit
         self.save_metrics = save_metrics
-        self.pending: list[_Response] = []
+        self.pending: list[Response] = []
         self.lock = threading.Lock()
         self._request_ids = itertools.count(1)
         self.last_raw: Rec | None = None
@@ -468,6 +473,23 @@ class Client:
 
     def send(self, scenario: str, mode: str, pid: str, body: Body, first: threading.Event | None = None) -> Rec:
         """Buffer one greedy stream until flush. Signal first on output or an empty stream's end."""
+        response = self.exchange(scenario, mode, pid, body, first)
+        rec = response.row
+        with self.lock:
+            if scenario != "warm-up":
+                self.run.requests.append(rec)
+            label = scenario if scenario == "warm-up" else f"{scenario} {pid}"
+            self.run.failures.extend(f"{label}: {x}" for x in rec["bad"])
+            self.pending.append(response)
+        return rec
+
+    def exchange(
+        self, scenario: str, mode: str, pid: str, body: Body, first: threading.Event | None = None
+    ) -> Response:
+        """Stream one greedy chat body without logging. Scenario, mode and prompt ID label the request.
+        Signal first on output or stream end. Transport and response errors appear in row['bad'];
+        request encoding errors and PortBusy propagate.
+        """
         request = request_bytes(body)
         with self.lock:
             request_id = f"{self.run.n}:{scenario}:{pid}:{mode}:{next(self._request_ids)}"
@@ -476,6 +498,7 @@ class Client:
         deltas: list[Rec] = []
         usage: Rec | None = None
         finish, status, err = None, None, None
+        done = False
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=900)
         sent = time.monotonic_ns()
         try:
@@ -498,6 +521,7 @@ class Client:
                         continue
                     data = line[5:].strip()
                     if data == b"[DONE]":
+                        done = True
                         break
                     arrived = time.monotonic_ns()
                     chunk: Rec = json.loads(data)
@@ -562,13 +586,7 @@ class Client:
         if gap is not None and gap > GAP_S * 1e9:
             bad.append(f"no token for {gap / 1e9:.0f} s")
         rec["bad"] = bad
-        with self.lock:
-            if scenario != "warm-up":
-                self.run.requests.append(rec)
-            label = scenario if scenario == "warm-up" else f"{scenario} {pid}"
-            self.run.failures.extend(f"{label}: {x}" for x in bad)
-            self.pending.append(_Response(rec, stream, usage, request, deltas, request_id))
-        return rec
+        return Response(rec, stream, usage, request, deltas, request_id, done)
 
     def flush(self, recent: Sequence[Rec] = ()) -> vm.Group:
         """After all streams finish, write private evidence and the legacy rows. Return group timing."""
