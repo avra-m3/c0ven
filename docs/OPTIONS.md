@@ -38,7 +38,7 @@ Flash-Next and Qwen4 lend unused KV memory to the expert cache unless `--determi
 cache streams, each request keeps up to 32,768 tokens of K and V in VRAM and a full copy of K and V in
 pinned host memory or [reserved huge pages](#reserved-huge-pages). For Flash-Next the host copy takes
 [13,056 bytes per token](measurements/MEMORY_BUDGET.md#kv-computed), or 13.7 GB for four 262,144-token slots.
-For an explicit image encoder, use `--engine-arg=--vision=<path>`. The path is a Qwen mmproj file or
+For an explicit image encoder, use `--engine-arg=--vision=<path>`. The path is a matching mmproj GGUF or
 [Nano's indexed checkpoint](MODEL_FILES.md#nemochonk-nano).
 See [Nano's memory placement and restrictions](MODEL_FILES.md#nemochonk-nano).
 

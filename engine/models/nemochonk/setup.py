@@ -108,9 +108,12 @@ def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> Chec
     )
 
 
-def vision_file(model: Path) -> None:
-    """Vision is opt-in: point --vision at the indexed checkpoint to reserve host memory."""
-    return None
+def vision_file(model: Path) -> Path | None:
+    """Return the published Nano mmproj beside GGUF text. Indexed checkpoints need explicit --vision."""
+    if is_safetensors(model):
+        return None
+    path = model.with_name("mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf")
+    return path if path.is_file() else None
 
 
 def _prompt_chunk(context: int) -> int:

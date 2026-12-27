@@ -287,7 +287,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--vision",
         type=Path,
-        help="the image encoder (Qwen: mmproj file, automatic if unique; Nano: indexed checkpoint, opt-in)",
+        help="the image encoder (a companion mmproj file or Nano indexed checkpoint); overrides discovery",
     )
     p.add_argument("--no-vision", action="store_true", help="read no images")
     p.add_argument("--prompt-budget-ms", type=float, default=SchedulerOptions().prompt_budget_ms)
