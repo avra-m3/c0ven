@@ -230,7 +230,8 @@ directions. The trunk takes Q8_0, BF16, F16 or F32; router biases are F32. The m
 The planner counts the [restored weights](adr/0111-nano-gguf.md), not the file size.
 
 On two cards the engine uses an embedded NextN block or looks for a companion named `mtp-` followed by the
-target file name. For another location, pass `--engine-arg=--draft-dir=/path/to/mtp-model.gguf`.
+target file name. For a split target such as `model-00001-of-00002.gguf`, the engine checks `mtp-model.gguf`
+before a matching set of `mtp-` shards. For another location, pass `--engine-arg=--draft-dir=/path/to/mtp-model.gguf`.
 Use `--no-draft` to load only the target.
 
 For [Mistral's safetensors](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/734979ee6f2e51b194a223139ce58b00f7a6dde2),
