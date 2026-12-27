@@ -52,10 +52,13 @@ struct ResidentExpert {
   uint32_t layer, id;
   Tier tier;
   uint8_t *data;  // null for disk, otherwise the four parts without gaps
-  std::array<DiskSpan, 4> spans;  // W1 codes, W1 scales, W2 codes, W2 scales
+  std::array<DiskSpan, 4> spans;  // W1/W2, each either packed or codes then scales
   uint32_t slot = UINT32_MAX;  // packed GPU cache slot, absent on host and disk
   uint8_t *data1 = nullptr;  // card 1's four packed planes for a two-card GPU expert
 
+  // GGUF holds two matrices; safetensors holds their four planes separately.
+  std::span<const DiskSpan> reads() const { return {spans.data(), spans[2].bytes ? 4u : 2u}; }
+  std::span<const uint8_t> plane(const DiskBacking::Lease &lease, size_t index) const;
   // Borrow the original planes until compute_many returns. Keep the arena or this expert's lease alive.
   ExpertWeights cpu_weights(const DiskBacking::Lease *lease = nullptr) const;
   // Borrow one card's half (hidden/2) of a pre-split two-card host expert.
