@@ -284,7 +284,6 @@ def test_text_plan(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _E
             assert vram + arena + ssd == 512
         assert config.experts_cached == plan.experts_cached == sum(tiers.vram)
         assert config.max_cards == cards <= MAX_SERVE_CARDS
-        assert config.fixed_placement
         assert config.prompt_chunk == 2368
         assert config.reserve_bytes == 0
         layers = sorted(e.layer for e in inventory.values() if e.role == "text.gate")

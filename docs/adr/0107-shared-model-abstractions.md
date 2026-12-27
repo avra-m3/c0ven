@@ -1,7 +1,8 @@
 # ADR-0107: shared model abstractions with model-level eject hatches
 
 **Status:** draft, 2026-12-26. Extends [ADR-0024](0024-repository-layout.md) item 1 for `core/models/shared/` and
-`engine/models/shared/`, extends [ADR-0085](0085-the-target-binds-its-drafter.md), and supersedes
+`engine/models/shared/`, extends [ADR-0085](0085-the-target-binds-its-drafter.md), supersedes
+[ADR-0105](0105-fixed-expert-placement.md), and supersedes
 [ADR-0086](0086-isolate-the-qwen4-model.md) item 6 in part as each subsystem migrates off `QWEN_MODEL`
 double-compilation.
 **Revisit when:** a shared subsystem forces a model to pay a measurable step or prompt regression over a
@@ -85,9 +86,9 @@ Adding a model currently copies or re-implements subsystems that share the same 
   `df_load_card` / `df_submit_pass`, `DraftVocab` (`core/models/shared/draft_vocab.h`, enabled for both Qwen models),
   and `mxfp4_head` (`core/models/shared/mxfp4_head.h`, used by Nano).
 - **Expert movement:** `core/models/shared/expert_movement.{h,cpp}` (`LayerSlots`, `SwapTables`, and `eligible_in`
-  mask keeping disk-tier experts out of RAM-to-VRAM swaps) and `core/models/shared/kv_vm.h`. `OpenConfig::allow_swaps`
-  decouples adaptive swaps from `SHARE_KV` so models with `fixed_placement` enabled (such as `nemochonk`) run live
-  adaptive swaps and VM-backed KV sharing via `core/models/shared/kv_share_vm.h` (`KvShareVm`) when not deterministic.
+  mask keeping disk-tier experts out of RAM-to-VRAM swaps) and `core/models/shared/kv_vm.h`. All models enable
+  `SWAPS` and `SHARE_KV` whenever not deterministic, and `nemochonk` uses VM-backed KV sharing via
+  `core/models/shared/kv_share_vm.h` (`KvShareVm`).
 - **Checkpoints and page state:** `CheckpointSlab`, `validate_page_table_write`, and `validate_page_ids` in
   `core/models/shared/checkpoints.h`, used by both `qwen-family/state.cpp` and `nemochonk/mixers.cpp`.
 - **Python setup and prefix caching:** `engine/models/shared/{dflash,open_config,turns}.py`, with `nemochonk` using

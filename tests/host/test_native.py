@@ -807,7 +807,7 @@ def test_routing_profile_io_failure(monkeypatch: pytest.MonkeyPatch, failure: st
 
 
 @pytest.mark.parametrize("fallback", [False, True])
-def test_fixed_placement_reaches_core_only_during_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fallback: bool):
+def test_routing_profile_reaches_core_only_during_open(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fallback: bool):
     if fallback:
         monkeypatch.delattr(os, "memfd_create", raising=False)
         monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "missing"))
@@ -817,7 +817,9 @@ def test_fixed_placement_reaches_core_only_during_open(monkeypatch: pytest.Monke
             assert config.max_cards == 1
             assert config.prompt_chunk == 128
             assert config.draft_max == 7
-            assert not config.flags & (abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV)
+            assert (config.flags & (abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV)) == (
+                abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
+            )
             self.path = Path(config.routing_profile.decode())
             assert self.path.read_bytes() == b"placement\n"
             return super().open(config)
@@ -829,7 +831,6 @@ def test_fixed_placement_reaches_core_only_during_open(monkeypatch: pytest.Monke
         max_cards=1,
         prompt_chunk=128,
         draft_max=7,
-        fixed_placement=True,
         routing_profile=b"placement\n",
     )
     NativeEngine(core=fake).open(config)
