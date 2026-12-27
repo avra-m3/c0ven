@@ -28,6 +28,8 @@ class DflashMemory:
     ring: int
     capture_row: int
     scratch: int
+    host: int = 0
+    """Host bytes shared across all cards and slots."""
 
     def working(self, prompt_chunk: int) -> int:
         """Capture and pass bytes given the maximum prompt rows in a chunk."""
@@ -51,6 +53,7 @@ def dflash_memory(directory: Path, cards: int) -> DflashMemory:
     tile = 128 * (4 * max(_WIDTH, kv) + 2 * _WIDTH)
     return DflashMemory(
         weights=sum(draft_weight_bytes(name, shape, cards) for name, shape in shapes.items()),
+        host=geometry.selector_host_bytes,
         ring=geometry.ring_bytes(cards, value_bytes=2),
         capture_row=2 * geometry.features,
         scratch=max(32 << 20, geometry.step_bytes(cards) + extra + tile),

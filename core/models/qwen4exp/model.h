@@ -125,6 +125,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
                         const uint32_t *from = nullptr);
   std::vector<Candidate> mtp_draft(uint32_t slot, uint32_t pos, int32_t token, uint32_t src_row);
   void mtp_start(uint32_t slot, uint32_t first) override;
+  const shared::DflashSelector &df_selector() const { return selector; }
   DfCandidates df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blocks, uint32_t nblocks);
   void df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end);
   void df_start(uint32_t slot, uint32_t first) override;
