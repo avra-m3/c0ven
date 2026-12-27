@@ -430,13 +430,42 @@ __kernel void to_bf16_rows(__global const float *x, uint x_stride, uint K, __glo
 REQD_XMX_SG __kernel void mv_xmx_bf16(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
                                       __global const uint *ntok_p, __global float *y, uint y_stride, uint mode,
                                       float scale, uint post_rows, uint ksplit, __global ushort *yb) {
-  __local float red[64][8][16];
+  __local float red[16][8][16];
   const uint lane = sg_lane(), s = sg_id(), kq = s / MV_HALVES, ch = s % MV_HALVES;
   const uint n0 = get_group_id(0) * 16 + ch * XMX_LANES, ntok = *ntok_p, tiles = (ntok + 7) / 8;
-  const uint kc = K / ksplit, k0 = kq * kc;
+  const uint kc = K / ksplit, k0 = kq * kc, kend = k0 + kc;
   float8 acc[MV_TILES];
   __attribute__((opencl_unroll_hint)) for (uint t = 0; t < MV_TILES; t++) acc[t] = (float8)0.0f;
-  for (uint k = k0; k < k0 + kc; k += 16) {
+  uint k = k0;
+#if MV_TILES == 1
+  for (; k + 64u <= kend; k += 64u) {
+    const int8 b0 = xmx_load_b(W, K, N, ldw, k +  0u, n0);
+    const int8 b1 = xmx_load_b(W, K, N, ldw, k + 16u, n0);
+    const int8 b2 = xmx_load_b(W, K, N, ldw, k + 32u, n0);
+    const int8 b3 = xmx_load_b(W, K, N, ldw, k + 48u, n0);
+    const xmx_a_t a0 = xmx_load_a8(xb, K, ntok, k +  0u, 0u);
+    const xmx_a_t a1 = xmx_load_a8(xb, K, ntok, k + 16u, 0u);
+    const xmx_a_t a2 = xmx_load_a8(xb, K, ntok, k + 32u, 0u);
+    const xmx_a_t a3 = xmx_load_a8(xb, K, ntok, k + 48u, 0u);
+    acc[0] = xmx_dpas_bf16(a0, b0, acc[0]);
+    acc[0] = xmx_dpas_bf16(a1, b1, acc[0]);
+    acc[0] = xmx_dpas_bf16(a2, b2, acc[0]);
+    acc[0] = xmx_dpas_bf16(a3, b3, acc[0]);
+  }
+#endif
+  for (; k + 32u <= kend; k += 32u) {
+    const int8 b0 = xmx_load_b(W, K, N, ldw, k +  0u, n0);
+    const int8 b1 = xmx_load_b(W, K, N, ldw, k + 16u, n0);
+    __attribute__((opencl_unroll_hint)) for (uint t = 0; t < MV_TILES; t++) {
+      if (t < tiles) {
+        const xmx_a_t a0 = xmx_load_a8(xb, K, ntok, k +  0u, 8 * t);
+        const xmx_a_t a1 = xmx_load_a8(xb, K, ntok, k + 16u, 8 * t);
+        acc[t] = xmx_dpas_bf16(a0, b0, acc[t]);
+        acc[t] = xmx_dpas_bf16(a1, b1, acc[t]);
+      }
+    }
+  }
+  for (; k < kend; k += 16u) {
     const int8 b = xmx_load_b(W, K, N, ldw, k, n0);
     __attribute__((opencl_unroll_hint)) for (uint t = 0; t < MV_TILES; t++) {
       if (t < tiles) {

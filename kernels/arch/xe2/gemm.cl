@@ -37,7 +37,32 @@ static inline void gemm_acc(__global const ushort *W, uint N, uint K, uint ldw, 
                             uint T, uint n0, uint t0, float8 acc[TM][TN]) {
   __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++)
     __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++) acc[i][j] = (float8)0.0f;
-  for (uint k = 0; k < K; k += 16) {
+  uint k = 0;
+#if TM == 8 && TN == 2
+  for (; k + 32 <= K; k += 32) {
+    ushort a0[8 * TM], a1[8 * TM];
+    uint b0[TN][8], b1[TN][8];
+    __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM / 4; i++)
+      sg_load_rows32(X, K * 2, T, ldx * 2, k, t0 + 32 * i, a0 + 32 * i);
+    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
+      sg_load_cols16(W, K * 2, N, ldw * 2, k / 2, n0 + 16 * j, b0[j]);
+    __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM / 4; i++)
+      sg_load_rows32(X, K * 2, T, ldx * 2, k + 16, t0 + 32 * i, a1 + 32 * i);
+    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
+      sg_load_cols16(W, K * 2, N, ldw * 2, (k + 16) / 2, n0 + 16 * j, b1[j]);
+    __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++) {
+      short8 av = as_short8(vload8(i, a0));
+      __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
+        acc[i][j] = DPAS(av, as_int8(vload8(0, b0[j])), acc[i][j]);
+    }
+    __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM; i++) {
+      short8 av = as_short8(vload8(i, a1));
+      __attribute__((opencl_unroll_hint)) for (uint j = 0; j < TN; j++)
+        acc[i][j] = DPAS(av, as_int8(vload8(0, b1[j])), acc[i][j]);
+    }
+  }
+#endif
+  for (; k < K; k += 16) {
     ushort a[8 * TM];
     __attribute__((opencl_unroll_hint)) for (uint i = 0; i < TM / 4; i++)
       sg_load_rows32(X, K * 2, T, ldx * 2, k, t0 + 32 * i, a + 32 * i);

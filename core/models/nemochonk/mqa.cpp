@@ -90,7 +90,7 @@ void MQA::causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected
 void MQA::record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt, Cache cache,
                         Selection selected, Scratch s) const {
   const uint32_t h = weights.trunk1.empty() ? H : H / 2;
-  const uint32_t group_rows = 16 / (h / 8);
+  const uint32_t group_rows = (fp32_prompt ? 16u : 8u) / (h / 8);
   const uint32_t groups = (rows + group_rows - 1) / group_rows;
   if (fp32_prompt) {
     if (!s.prompt_context) throw std::invalid_argument("missing FP32 prompt context");
