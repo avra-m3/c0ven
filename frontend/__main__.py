@@ -42,7 +42,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--model", type=Path, help="a GGUF shard or Nano checkpoint directory, index or shard")
     p.add_argument("--tokenizer", type=Path, help="override the model's vocabulary with tokenizer.json or tekken.json")
-    p.add_argument("--chat-template", type=Path, help="the model's chat_template.jinja, instead of the GGUF's")
+    p.add_argument("--chat-template", type=Path, help="a Jinja file to override the model's chat template")
     p.add_argument("--name", help="the model's name in the APIs")
     p.add_argument("--engine-backend", choices=("native", "mock", "reference"), default="native")
     p.add_argument("--arch", default="qwen4exp", help="the architecture, for the mock and the reference")
