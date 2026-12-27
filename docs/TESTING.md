@@ -50,6 +50,11 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 | 5 | `kl_test`, `api_test`, the tokenizer check in `tests/end_to_end/`, `nemochonk_slots` (run by hand) | free-running |
 | 6 | `batch_test`, `pack_test`, `hugetlb_kv_ckpt_test`, `qwen4exp_hugetlb_kv_ckpt_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
 
+To check Nano DFlash 2, run `nemochonk_slots MODEL_DIR PROFILE CARDS dflash DRAFT_DIR`.
+Use an indexed Nano checkpoint, a target-only routing profile, one or two cards and the
+[Nano DFlash 2 directory](MODEL_FILES.md#nemochonk-nano). The test rejects a block's proposals and
+compares the committed recurrent state and KV with a single target step. It repeats after sleep and wake.
+
 ## Tolerances
 
 A tensor's error is its largest absolute difference divided by the largest absolute reference value, unless a row

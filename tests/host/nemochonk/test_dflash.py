@@ -144,6 +144,13 @@ def test_plan(directory: Path, cards: int, weights: int) -> None:
     ):
         cfg, plan = setup.open_config(model, opts, draft=directory)
         read.assert_called_once_with(model, draft=False)
+        read.reset_mock()
+        gguf = model / "Nano.gguf"
+        assert setup.draft_dir(gguf, cards=cards) == directory
+        external, _ = setup.open_config(gguf, opts, draft=directory)
+        read.assert_called_once_with(gguf, draft=False)
+        assert external.draft_dir == str(directory)
+        assert not external.private_prefix_tail
         memory = model_memory(table, cards, dflash=drafter)
         assert memory.without_draft == model_memory(table, cards)
         mtp = replace(table.tensors[0], name="mtp_linear.weight")
