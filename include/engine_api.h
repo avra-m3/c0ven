@@ -50,7 +50,7 @@ typedef struct {
                                   turns the prompt path off */
   uint32_t checkpoints;        /* slot checkpoints held in host memory, each a slot's fixed state; 0: none */
   const char *routing_profile; /* the profile that chooses the cached experts; null: the engine's own */
-  const char *mtp_dir;         /* drafter directory (docs/MODEL_FILES.md); null or empty: no drafting */
+  const char *mtp_dir;         /* drafter file or directory (docs/MODEL_FILES.md); null or empty: no drafting */
   /* Draft layer's proposal limit per slot per round, 1-7; 0: default (MTP 3, DFlash 2 up to 7). A lone writer's lookup
      may exceed this limit, up to 7 (ADR-0041). For DFlash 2 a nonzero limit disables early lookup and confidence-based
      prefix selection for a lone writer. Shared rounds then pool timings across writer counts, price CPU expert misses

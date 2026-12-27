@@ -55,7 +55,7 @@ def memory_plan(
     model: Path | None = None,
     table_cache: Path | None = None,
 ) -> MemoryPlan:
-    """draft: the drafter's directory or the model GGUF when it embeds MTP, whose files size it. Without one, a served
+    """draft: a drafter directory, GGUF or checkpoint index whose tensors size the drafter. Without one, a served
     start (`served`, a model file) plans no drafter; the mock and the reference plan the committed MTP layer."""
     shapes: dict[str, tuple[int, ...]] | None
     mtp_expert_bytes: tuple[int, int] | None
@@ -91,7 +91,7 @@ def open_config(
     cpu_workers: int = CPU_WORKERS,
 ) -> tuple[OpenConfig, MemoryPlan]:
     """The config for `open`. Without a model file the tensor table is the committed IQ3_S one and no tensors are
-    passed: enough for the mock and the reference. draft: the draft layer's directory or the model GGUF, or None for no
+    passed: enough for the mock and the reference. draft: a drafter file or directory, or None for no
     drafting. table_cache: a directory keeping the model's tensor table between starts, or None. cpu_workers: the CPU's
     expert workers, which `ENGINE_CPU_WORKERS` overrides."""
     table = table_of(model, table_cache)
