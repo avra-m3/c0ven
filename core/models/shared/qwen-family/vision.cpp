@@ -22,12 +22,30 @@ using model_ops::align256;
 
 namespace {
 
-// The sizes the encoder's kernels are built for (vision_sizes.h), which load checks the file against.
-constexpr uint32_t kVD = V_D, kVFF = V_FF, kVFFP = V_FFP, kVLayers = V_LAYERS, kVHeads = V_H;
-constexpr uint32_t kVPatch = V_PATCH;
-constexpr uint32_t kMerge = V_MERGE * V_MERGE * kVD;
-constexpr uint32_t kStages = kVLayers + 2;  // the layers, then the merger's mm.0 and mm.2
-constexpr uint32_t kTokensMax = 4096;       // section 4.3
+constexpr uint32_t kTokensMax = 4096;  // section 4.3
+
+VisionShape projector_shape(const GgufModel &g, uint32_t width) {
+  if (g.get_string("general.architecture") != "clip" || g.get_string("clip.projector_type") != "qwen3vl_merger")
+    throw std::runtime_error("not a qwen3vl_merger encoder");
+  const auto &pos = g.tensor("v.position_embd.weight").shape;
+  if (pos.size() != 2 || !pos[1] || pos[1] > UINT32_MAX)
+    throw std::runtime_error("invalid vision position table");
+  const uint32_t grid = (uint32_t)std::sqrt((double)pos[1]);
+  auto dim = [&](const std::string &field) {
+    const int64_t n = g.get_int("clip.vision." + field);
+    if (n <= 0 || n > UINT32_MAX) throw std::runtime_error("invalid clip.vision." + field);
+    return (uint32_t)n;
+  };
+  VisionShape s{dim("block_count"), dim("embedding_length"), dim("feed_forward_length"), dim("attention.head_count"),
+                dim("patch_size"), dim("spatial_merge_size"), dim("projection_dim"), grid,
+                (float)g.get_float("clip.vision.attention.layer_norm_epsilon")};
+  s.validate();
+  if (s.out != width)
+    throw std::runtime_error("clip.vision.projection_dim must match the text model's embedding_length (" +
+                             std::to_string(width) + ")");
+  if (pos[0] != s.d || pos[1] != grid * grid) throw std::runtime_error("expected a square vision position table");
+  return s;
+}
 
 // The file's id of the token whose text is `text`, from tokenizer.ggml.tokens; kNoToken when it has none.
 int32_t token_id(const std::map<std::string, GgufValue> &meta, const std::string &text) {
@@ -39,23 +57,24 @@ int32_t token_id(const std::map<std::string, GgufValue> &meta, const std::string
   return at == tokens->end() ? kNoToken : (int32_t)(at - tokens->begin());
 }
 
-// The four products of a layer in its stage: qkv, out, up, down (rows of 4,320, the last 16 zero).
+// The four products of a layer in its stage: qkv, out, up, down (rows padded to 32).
 struct LayerOffsets {
   uint64_t qkv, out, up, down, bytes;
 };
-LayerOffsets layer_offsets() {
+LayerOffsets layer_offsets(const VisionShape &s) {
   LayerOffsets o{};
   o.qkv = 0;
-  o.out = align256(o.qkv + (uint64_t)3 * kVD * kVD * 2);
-  o.up = align256(o.out + (uint64_t)kVD * kVD * 2);
-  o.down = align256(o.up + (uint64_t)kVFF * kVD * 2);
-  o.bytes = align256(o.down + (uint64_t)kVD * kVFFP * 2);
+  o.out = align256(o.qkv + (uint64_t)3 * s.d * s.d * 2);
+  o.up = align256(o.out + (uint64_t)s.d * s.d * 2);
+  o.down = align256(o.up + (uint64_t)s.ff * s.d * 2);
+  o.bytes = align256(o.down + (uint64_t)s.d * s.ff_stride() * 2);
   return o;
 }
 
 // The event of kind k (0 staged, 1 free: per stage; 2 kv sent, 3 attention done: per layer) for card c.
-uint32_t vev(uint32_t k, uint32_t i, uint32_t c, uint32_t C) {
-  const uint32_t base[] = {0, kStages, 2 * kStages, 2 * kStages + kVLayers};
+uint32_t vev(uint32_t k, uint32_t i, uint32_t c, uint32_t C, uint32_t layers) {
+  const uint32_t stages = layers + 2;
+  const uint32_t base[] = {0, stages, 2 * stages, 2 * stages + layers};
   return (base[k] + i) * C + c;
 }
 
@@ -73,15 +92,15 @@ std::vector<uint16_t> gelu_table() {
 }  // namespace
 
 ImageShape image_shape_of(const std::map<std::string, GgufValue> &meta) {
-  return {token_id(meta, "<|image_pad|>"), token_id(meta, "<|video_pad|>"), V_PATCH, V_MERGE};
+  return {token_id(meta, "<|image_pad|>"), token_id(meta, "<|video_pad|>")};
 }
 
-void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, bool p2p, const char *module,
-                  const char *attention, ze::Runtime &rt, HostPool &host, std::span<const VisionBinding> bindings) {
+void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape &image, bool p2p,
+                  const char *module, const char *attention, ze::Runtime &rt, HostPool &host,
+                  std::span<const VisionBinding> bindings) {
   if (chunk <= 2) throw std::runtime_error("images need the prompt path (prompt_chunk)");
   if (bindings.empty() || bindings.size() > 2) throw std::runtime_error("vision needs one or two cards");
   const bool first = !vgguf_;
-  width_ = width;
   p2p_ = p2p;
   module_ = module;
   attention_ = attention;
@@ -89,17 +108,10 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, bool p2p, 
   for (const auto &b : bindings) cards_.push_back(&b.card);
   if (first) vgguf_ = std::make_unique<GgufModel>(opt.vision_path);
   const GgufModel &g = *vgguf_;
-  if (g.get_string("general.architecture") != "clip" || g.get_string("clip.projector_type") != "qwen3vl_merger")
-    throw std::runtime_error("not a qwen3vl_merger encoder");
-  if (g.get_int("clip.vision.projection_dim") != width_)
-    throw std::runtime_error("clip.vision.projection_dim must match the text model's embedding_length (" +
-                             std::to_string(width_) + ")");
-  if (g.get_int("clip.vision.block_count") != kVLayers || g.get_int("clip.vision.embedding_length") != kVD ||
-      g.get_int("clip.vision.feed_forward_length") != kVFF || g.get_int("clip.vision.attention.head_count") != kVHeads ||
-      g.get_int("clip.vision.patch_size") != V_SIDE ||
-      g.get_int("clip.vision.spatial_merge_size") != V_MERGE ||
-      (float)g.get_float("clip.vision.attention.layer_norm_epsilon") != V_EPS)
-    throw std::runtime_error("an encoder of another shape");
+  shape_ = projector_shape(g, width);
+  const VisionShape &s = shape_;
+  image.patch_bytes = s.patch_bytes();
+  image.merge = s.merge;
   for (const char *key : {"clip.vision.image_mean", "clip.vision.image_std"}) {
     auto it = g.metadata().find(key);
     const auto *v = it == g.metadata().end() ? nullptr : std::get_if<std::vector<double>>(&it->second);
@@ -107,20 +119,36 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, bool p2p, 
     if (!v || v->size() != 3 || std::any_of(v->begin(), v->end(), [&](double x) { return (float)x != want; }))
       throw std::runtime_error(std::string("an encoder with another ") + key);
   }
-  auto tensor = [&](const std::string &name, uint32_t type, uint64_t elements) -> const GgufTensor & {
+  auto tensor = [&](const std::string &name, uint32_t type, const std::vector<uint64_t> &shape) -> const GgufTensor & {
     const GgufTensor &t = g.tensor(name);
-    if (t.type != type || t.elements() != elements) throw std::runtime_error("unexpected tensor " + name);
+    if (t.type != type || t.shape != shape) throw std::runtime_error("unexpected tensor " + name);
     return t;
   };
   auto vblk = [](uint32_t l, const char *name) { return "v.blk." + std::to_string(l) + "." + name; };
 
+  const std::vector<uint64_t> patch{s.side, s.side, 3, s.d};
+  const float *w0 = reinterpret_cast<const float *>(tensor("v.patch_embd.weight", QT_F32, patch).data);
+  const float *w1 = reinterpret_cast<const float *>(tensor("v.patch_embd.weight.1", QT_F32, patch).data);
   const uint32_t C = bindings.size();
   if (first) {
     // Pack once. The slab and driver allocations survive sleep.
-    const LayerOffsets lo = layer_offsets();
-    std::vector<uint64_t> sizes(kVLayers, lo.bytes);
-    sizes.push_back(align256((uint64_t)kMerge * kMerge * 2));
-    sizes.push_back(align256((uint64_t)width_ * kMerge * 2));
+    const LayerOffsets lo = layer_offsets(s);
+    struct Matrices {
+      const GgufTensor &qkv, &out, &up, &down;
+    };
+    std::vector<Matrices> matrices;
+    for (uint32_t l = 0; l < s.layers; l++) {
+      auto matrix = [&](const char *name, uint32_t k, uint32_t n) -> const GgufTensor & {
+        return tensor(vblk(l, name), QT_BF16, {k, n});
+      };
+      matrices.push_back({matrix("attn_qkv.weight", s.d, 3 * s.d), matrix("attn_out.weight", s.d, s.d),
+                          matrix("ffn_up.weight", s.d, s.ff), matrix("ffn_down.weight", s.ff, s.d)});
+    }
+    const auto &mm0 = tensor("mm.0.weight", QT_BF16, {s.merged(), s.merged()});
+    const auto &mm2 = tensor("mm.2.weight", QT_BF16, {s.merged(), s.out});
+    std::vector<uint64_t> sizes(s.layers, lo.bytes);
+    sizes.push_back(align256(mm0.bytes));
+    sizes.push_back(align256(mm2.bytes));
 
     uint64_t budget = 0;
 #ifdef ENGINE_STREAM_VISION_WEIGHTS
@@ -128,50 +156,45 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, bool p2p, 
 #endif
     weights_.allocate(rt, host, budget, sizes);
     std::memset(weights_.at(0), 0, weights_.size());
-    for (uint32_t l = 0; l < kVLayers; l++) {
+    for (uint32_t l = 0; l < s.layers; l++) {
       uint8_t *st = weights_.at(l);
-      std::memcpy(st + lo.qkv, tensor(vblk(l, "attn_qkv.weight"), QT_BF16, 3ull * kVD * kVD).data, 3ull * kVD * kVD * 2);
-      std::memcpy(st + lo.out, tensor(vblk(l, "attn_out.weight"), QT_BF16, 1ull * kVD * kVD).data, 1ull * kVD * kVD * 2);
-      std::memcpy(st + lo.up, tensor(vblk(l, "ffn_up.weight"), QT_BF16, 1ull * kVFF * kVD).data, 1ull * kVFF * kVD * 2);
-      const uint8_t *down = tensor(vblk(l, "ffn_down.weight"), QT_BF16, 1ull * kVD * kVFF).data;
-      for (uint32_t r = 0; r < kVD; r++)
-        std::memcpy(st + lo.down + (uint64_t)r * kVFFP * 2, down + (uint64_t)r * kVFF * 2, kVFF * 2);
+      const auto &m = matrices[l];
+      std::memcpy(st + lo.qkv, m.qkv.data, m.qkv.bytes);
+      std::memcpy(st + lo.out, m.out.data, m.out.bytes);
+      std::memcpy(st + lo.up, m.up.data, m.up.bytes);
+      for (uint32_t r = 0; r < s.d; r++)
+        std::memcpy(st + lo.down + (uint64_t)r * s.ff_stride() * 2, m.down.data + (uint64_t)r * s.ff * 2, s.ff * 2);
     }
-    std::memcpy(weights_.at(kVLayers), tensor("mm.0.weight", QT_BF16, 1ull * kMerge * kMerge).data,
-                1ull * kMerge * kMerge * 2);
-    std::memcpy(weights_.at(kVLayers + 1), tensor("mm.2.weight", QT_BF16, 1ull * kMerge * width_).data,
-                1ull * kMerge * width_ * 2);
+    std::memcpy(weights_.at(s.layers), mm0.data, mm0.bytes);
+    std::memcpy(weights_.at(s.layers + 1), mm2.data, mm2.bytes);
 
     // The largest image the regions hold, on every card.
     std::vector<const uint64_t *> region_bytes;
     for (const auto &b : bindings) region_bytes.push_back(b.sizes);
-    const uint32_t W = image_windows(std::min(kTokensMax, chunk - 2), C, region_bytes.data());
+    const uint32_t W = image_windows(s, std::min(kTokensMax, chunk - 2), C, region_bytes.data());
     if (!W) throw std::runtime_error("the prompt regions hold no image");
     vmax_tokens_ = W;
-    vpix_ = static_cast<uint8_t *>(rt.alloc_host((size_t)4 * W * kVPatch * kFramesMax));
-    venc_ = static_cast<float *>(rt.alloc_host((size_t)W * width_ * 4));
+    vpix_ = static_cast<uint8_t *>(rt.alloc_host((size_t)s.patches() * W * s.patch_bytes() * kFramesMax));
+    venc_ = static_cast<float *>(rt.alloc_host((size_t)W * s.out * 4));
     vcount_ = static_cast<uint32_t *>(rt.alloc_host(64 * C));
     if (C > 1 && !p2p_) {
-      const size_t kv_bytes = (size_t)4 * W * kVQkvW * 2;
+      const size_t kv_bytes = (size_t)s.patches() * W * s.qkv_stride() * 2;
       vk_host_ = static_cast<uint16_t *>(rt.alloc_host(kv_bytes));
       vv_host_ = static_cast<uint16_t *>(rt.alloc_host(kv_bytes));
     }
-    vevents_ = std::make_unique<ze::EventPool>(rt, (2 * kStages + 2 * kVLayers) * C);
+    vevents_ = std::make_unique<ze::EventPool>(rt, 4 * (s.layers + 1) * C);
   }
 
-  // The patch embedding, transposed to [768][1,152]: for a still image the two frames' kernels summed (section 2.3),
-  // for a pair of video frames each frame's own, frame 0's first (section 6).
-  std::vector<float> wt((size_t)kVPatch * kVD), wt2((size_t)kFramesMax * kVPatch * kVD);
+  // Transpose to [patch bytes][embedding]: sum the filters for a still, keep them in frame order for video.
+  std::vector<float> wt((size_t)s.patch_bytes() * s.d), wt2((size_t)kFramesMax * s.patch_bytes() * s.d);
   {
-    const float *w0 = reinterpret_cast<const float *>(tensor("v.patch_embd.weight", QT_F32, 1ull * kVPatch * kVD).data);
-    const float *w1 = reinterpret_cast<const float *>(tensor("v.patch_embd.weight.1", QT_F32, 1ull * kVPatch * kVD).data);
-    const size_t f1 = (size_t)kVPatch * kVD;
-    for (uint32_t o = 0; o < kVD; o++)
-      for (uint32_t k = 0; k < kVPatch; k++) {
-        const float a = w0[(size_t)o * kVPatch + k], b = w1[(size_t)o * kVPatch + k];
-        wt[(size_t)k * kVD + o] = a + b;
-        wt2[(size_t)k * kVD + o] = a;
-        wt2[f1 + (size_t)k * kVD + o] = b;
+    const size_t f1 = (size_t)s.patch_bytes() * s.d;
+    for (uint32_t o = 0; o < s.d; o++)
+      for (uint32_t k = 0; k < s.patch_bytes(); k++) {
+        const float a = w0[(size_t)o * s.patch_bytes() + k], b = w1[(size_t)o * s.patch_bytes() + k];
+        wt[(size_t)k * s.d + o] = a + b;
+        wt2[(size_t)k * s.d + o] = a;
+        wt2[f1 + (size_t)k * s.d + o] = b;
       }
   }
 
@@ -187,25 +210,26 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, bool p2p, 
       return dst;
     };
     auto f32 = [&](const std::string &name, uint64_t n) {
-      return static_cast<float *>(upload(tensor(name, QT_F32, n).data, n * 4));
+      return static_cast<float *>(upload(tensor(name, QT_F32, {n}).data, n * 4));
     };
     V.wt = static_cast<float *>(upload(wt.data(), wt.size() * 4));
     V.wt2 = static_cast<float *>(upload(wt2.data(), wt2.size() * 4));
     V.gelu = static_cast<uint16_t *>(upload(gelu.data(), gelu.size() * 2));
-    V.pbias = f32("v.patch_embd.bias", kVD);
-    V.pos = f32("v.position_embd.weight", (uint64_t)V_GRID * V_GRID * kVD);
-    for (uint32_t l = 0; l < kVLayers; l++)
-      V.layers.push_back({f32(vblk(l, "ln1.weight"), kVD), f32(vblk(l, "ln1.bias"), kVD),
-                          f32(vblk(l, "attn_qkv.bias"), 3 * kVD), f32(vblk(l, "attn_out.bias"), kVD),
-                          f32(vblk(l, "ln2.weight"), kVD), f32(vblk(l, "ln2.bias"), kVD),
-                          f32(vblk(l, "ffn_up.bias"), kVFF), f32(vblk(l, "ffn_down.bias"), kVD)});
-    V.post_w = f32("v.post_ln.weight", kVD);
-    V.post_b = f32("v.post_ln.bias", kVD);
-    V.b0 = f32("mm.0.bias", kMerge);
-    V.b2 = f32("mm.2.bias", width_);
+    V.pbias = f32("v.patch_embd.bias", s.d);
+    const auto &pos = tensor("v.position_embd.weight", QT_F32, {s.d, s.grid * s.grid});
+    V.pos = static_cast<float *>(upload(pos.data, pos.bytes));
+    for (uint32_t l = 0; l < s.layers; l++)
+      V.layers.push_back({f32(vblk(l, "ln1.weight"), s.d), f32(vblk(l, "ln1.bias"), s.d),
+                          f32(vblk(l, "attn_qkv.bias"), 3 * s.d), f32(vblk(l, "attn_out.bias"), s.d),
+                          f32(vblk(l, "ln2.weight"), s.d), f32(vblk(l, "ln2.bias"), s.d),
+                          f32(vblk(l, "ffn_up.bias"), s.ff), f32(vblk(l, "ffn_down.bias"), s.d)});
+    V.post_w = f32("v.post_ln.weight", s.d);
+    V.post_b = f32("v.post_ln.bias", s.d);
+    V.b0 = f32("mm.0.bias", s.merged());
+    V.b2 = f32("mm.2.bias", s.out);
     std::array<void **, 9> at = {(void **)&V.y, (void **)&V.h, (void **)&V.k, (void **)&V.v,  (void **)&V.x,
                                  (void **)&V.q, (void **)&V.a, (void **)&V.o, (void **)&V.pix};
-    if (!carve(act_bytes(vmax_tokens_, C), b.regions, b.sizes, &at))
+    if (!carve(act_bytes(s, vmax_tokens_, C), b.regions, b.sizes, &at))
       throw std::runtime_error("the prompt regions no longer hold the largest image");
     V.list = std::make_unique<ze::List>(rt, b.dev, ze::List::immediate);
     V.copy = std::make_unique<ze::List>(rt, b.dev, ze::List::immediate, true);
@@ -224,23 +248,25 @@ void Vision::bind_slots(ze::Runtime &rt, VisionCard &card, uint8_t *stage, uint6
 
 void Vision::encode(const Image &im, float *out, ze::Library &lib, Pool &pool) {
   if (!vmax_tokens_) throw std::runtime_error("no image encoder (Options::vision_path)");
-  const ImageBlock b{im.first, im.grid_h, im.grid_w};
-  const uint32_t W = b.tokens(), N = 4 * W;
+  const VisionShape &s = shape_;
+  const ImageBlock b{im.first, im.grid_h, im.grid_w, s.merge};
+  const uint32_t W = b.tokens(), N = s.patches() * W;
   const uint32_t F = im.frames;
-  if (!im.pixels || (F != 1 && F != kFramesMax) || !W || im.grid_h % 2 || im.grid_w % 2 || W > vmax_tokens_)
+  if (!im.pixels || (F != 1 && F != kFramesMax) || !W || im.grid_h % s.merge || im.grid_w % s.merge ||
+      (uint64_t)(im.grid_h / s.merge) * (im.grid_w / s.merge) > vmax_tokens_)
     throw std::runtime_error("an image the encoder cannot take");
   if (ze::queue_stuck()) throw std::runtime_error("cannot encode an image on a stuck queue");
   // Two cards when each has windows to take.
   const uint32_t C = W >= 2 ? uint32_t(cards_.size()) : 1, Call = uint32_t(cards_.size());
-  std::memcpy(vpix_, im.pixels, (size_t)N * kVPatch * F);
+  std::memcpy(vpix_, im.pixels, (size_t)N * s.patch_bytes() * F);
   for (uint32_t i = 0; i < vevents_->size(); i++) ZE_CHECK(zeEventHostReset((*vevents_)[i]));
-  const LayerOffsets lo = layer_offsets();
-  const float one = 1.0f, scale = 1.0f / std::sqrt((float)V_HD);
+  const LayerOffsets lo = layer_offsets(s);
+  const float one = 1.0f, scale = 1.0f / std::sqrt((float)s.head());
   const uint32_t zero = 0, gh = im.grid_h, gw = im.grid_w;
   // The cards' commands are appended layer by layer, the cards in turn, so that every event a list waits for is
   // signalled by a command appended before the wait: an immediate list's append can block until the card has run
   // what came before, which would never happen if the card waited for a command still to be appended.
-  auto ev = [&](uint32_t k, uint32_t i, uint32_t cc) { return (*vevents_)[vev(k, i, cc, Call)]; };
+  auto ev = [&](uint32_t k, uint32_t i, uint32_t cc) { return (*vevents_)[vev(k, i, cc, Call, s.layers)]; };
   auto vk = [&](uint32_t c, const char *name) { return lib.get(cards_[c]->dev, module_, name); };
   auto gemm = [&](uint32_t c, const uint8_t *w, uint32_t n, uint32_t k, uint32_t ldw, const uint16_t *x, uint32_t ldx,
                   const uint32_t *ntok, uint32_t rows, float *y) {
@@ -253,17 +279,17 @@ void Vision::encode(const Image &im, float *out, ze::Library &lib, Pool &pool) {
   std::vector<uint32_t> w0(C + 1), R(C), r0(C);
   for (uint32_t c = 0; c <= C; c++) w0[c] = W * c / C;
   for (uint32_t c = 0; c < C; c++) {
-    R[c] = 4 * (w0[c + 1] - w0[c]);
-    r0[c] = 4 * w0[c];
+    R[c] = s.patches() * (w0[c + 1] - w0[c]);
+    r0[c] = s.patches() * w0[c];
     vcount_[16 * c] = R[c];
-    vcount_[16 * c + 1] = R[c] / 4;
+    vcount_[16 * c + 1] = R[c] / s.patches();
   }
   // A stage's weights into its slot, once the stage two before has finished with it.
-  auto stage = [&](uint32_t c, uint32_t s) {
+  auto stage = [&](uint32_t c, uint32_t index) {
     VisionCard &V = *cards_[c];
 
     const auto *src = weights_.source(
-        s, c, C,
+        index, c, C,
         [&](uint32_t prev, uint32_t peer) {
           const auto r = zeEventHostSynchronize(ev(0, prev, peer), 60'000'000'000ull);
           if (r != ZE_RESULT_SUCCESS) ze::mark_stuck();
@@ -276,41 +302,42 @@ void Vision::encode(const Image &im, float *out, ze::Library &lib, Pool &pool) {
             std::memcpy(slot + at, data + at, std::min<uint64_t>(chunk, bytes - at));
           });
         });
-    if (s >= 2) V.copy->wait({ev(1, s - 2, c)});
-    V.copy->copy(V.slot[s % 2], src, weights_.bytes(s), ev(0, s, c));
+    if (index >= 2) V.copy->wait({ev(1, index - 2, c)});
+    V.copy->copy(V.slot[index % 2], src, weights_.bytes(index), ev(0, index, c));
   };
   for (uint32_t c = 0; c < C; c++) {
     VisionCard &V = *cards_[c];
     stage(c, 0);
     stage(c, 1);
-    V.list->copy(V.pix, vpix_ + (size_t)r0[c] * kVPatch * F, (size_t)R[c] * kVPatch * F);
-    V.list->launch(vk(c, "v_embed"), {V.pix, R[c], r0[c], gh, gw, F, F == 1 ? V.wt : V.wt2, V.pbias, V.pos, V.x},
-                   (R[c] + 7) / 8, 1, 1, 128);
+    V.list->copy(V.pix, vpix_ + (size_t)r0[c] * s.patch_bytes() * F, (size_t)R[c] * s.patch_bytes() * F);
+    V.list->launch(vk(c, "v_embed"), {V.pix, R[c], r0[c], gh, gw, F, F == 1 ? V.wt : V.wt2, V.pbias, V.pos,
+                                      V.x, s.d, s.patch_bytes(), s.grid, s.merge},
+                   (R[c] + V_EMB_PATCHES - 1) / V_EMB_PATCHES, (s.d - 1) / (V_EMB_COLS * V_EMB_WI) + 1, 1, V_EMB_WI);
   }
-  for (uint32_t l = 0; l < kVLayers; l++) {
+  for (uint32_t l = 0; l < s.layers; l++) {
     // To each card's K and V for the layer, and on to the other card's.
     for (uint32_t c = 0; c < C; c++) {
       VisionCard &V = *cards_[c];
       ze::List &L = *V.list;
       const VisionCard::Layer &Ly = V.layers[l];
       const uint8_t *st = V.slot[l % 2];
-      const size_t kv0 = (size_t)r0[c] * kVQkvW;
+      const size_t kv0 = (size_t)r0[c] * s.qkv_stride();
       L.wait({ev(0, l, c)});
-      L.launch(vk(c, "v_norm"), {V.x, R[c], Ly.ln1w, Ly.ln1b, V.a}, R[c], 1, 1, 16);
-      gemm(c, st + lo.qkv, 3 * kVD, kVD, kVD, V.a, kVD, &vcount_[16 * c], R[c], V.y);
-      L.launch(vk(c, "v_qkv"), {V.y, Ly.bqkv, R[c], r0[c], gw, V.q, V.k + kv0, V.v + kv0}, kVHeads * V_ROT / 64, R[c], 1,
-               64);
+      L.launch(vk(c, "v_norm"), {V.x, R[c], Ly.ln1w, Ly.ln1b, V.a, s.d, s.eps}, R[c], 1, 1, 16);
+      gemm(c, st + lo.qkv, 3 * s.d, s.d, s.d, V.a, s.d, &vcount_[16 * c], R[c], V.y);
+      L.launch(vk(c, "v_qkv"), {V.y, Ly.bqkv, R[c], r0[c], gw, V.q, V.k + kv0, V.v + kv0,
+                                s.d, s.head(), s.merge}, (s.d + 127) / 128, R[c], 1, 64);
       if (C > 1) {
         // Into the other card's K and V, or pinned host staging without peer access (ADR-0080), once the other card
         // has finished with the last layer's.
         if (l > 0) L.wait({ev(3, l - 1, 1 - c)});
         if (p2p_) {
           VisionCard &peer = *cards_[1 - c];
-          L.copy(peer.k + kv0, V.k + kv0, (size_t)R[c] * kVQkvW * 2);
-          L.copy(peer.v + kv0, V.v + kv0, (size_t)R[c] * kVQkvW * 2, ev(2, l, c));
+          L.copy(peer.k + kv0, V.k + kv0, (size_t)R[c] * s.qkv_stride() * 2);
+          L.copy(peer.v + kv0, V.v + kv0, (size_t)R[c] * s.qkv_stride() * 2, ev(2, l, c));
         } else {
-          L.copy(vk_host_ + kv0, V.k + kv0, (size_t)R[c] * kVQkvW * 2);
-          L.copy(vv_host_ + kv0, V.v + kv0, (size_t)R[c] * kVQkvW * 2, ev(2, l, c));
+          L.copy(vk_host_ + kv0, V.k + kv0, (size_t)R[c] * s.qkv_stride() * 2);
+          L.copy(vv_host_ + kv0, V.v + kv0, (size_t)R[c] * s.qkv_stride() * 2, ev(2, l, c));
         }
       }
     }
@@ -324,43 +351,45 @@ void Vision::encode(const Image &im, float *out, ze::Library &lib, Pool &pool) {
       if (C > 1) {
         L.wait({ev(2, l, 1 - c)});
         if (!p2p_) {
-          const size_t pkv0 = (size_t)r0[1 - c] * kVQkvW;
-          const size_t pbytes = (size_t)R[1 - c] * kVQkvW * 2;
+          const size_t pkv0 = (size_t)r0[1 - c] * s.qkv_stride();
+          const size_t pbytes = (size_t)R[1 - c] * s.qkv_stride() * 2;
           L.copy(V.k + pkv0, vk_host_ + pkv0, pbytes);
           L.copy(V.v + pkv0, vv_host_ + pkv0, pbytes);
         }
       }
       const auto va = kernel_layout::select_vision_attn(lib.arch(cards_[c]->dev));
-      L.launch(lib.get(cards_[c]->dev, attention_, "v_attn"), {V.q, R[c], V.k, V.v, N, scale, V.o}, kVHeads,
-               (R[c] + va.rows_per_wg - 1) / va.rows_per_wg, 1, va.local_x);
+      L.launch(lib.get(cards_[c]->dev, attention_, "v_attn"), {V.q, R[c], V.k, V.v, N, scale, V.o, s.head()},
+               s.heads, (R[c] + va.rows_per_wg - 1) / va.rows_per_wg, (s.head() - 1) / (16 * V_ATTN_TILES) + 1,
+               va.local_x);
       if (C > 1) L.signal(ev(3, l, c));
-      gemm(c, st + lo.out, kVD, kVD, kVD, V.o, kVD, nrows, R[c], V.y);
-      L.launch(vk(c, "v_residual"), {V.x, V.y, Ly.bout, R[c]}, kVD / 64, R[c], 1, 64);
-      L.launch(vk(c, "v_norm"), {V.x, R[c], Ly.ln2w, Ly.ln2b, V.a}, R[c], 1, 1, 16);
-      gemm(c, st + lo.up, kVFF, kVD, kVD, V.a, kVD, nrows, R[c], V.y);
-      L.launch(vk(c, "v_bias_gelu"), {V.y, kVFF, Ly.bup, kVFF, R[c], V.h, kVFFP, V.gelu}, (kVFFP + 63) / 64, R[c], 1,
-               64);
-      gemm(c, st + lo.down, kVD, kVFF, kVFFP, V.h, kVFFP, nrows, R[c], V.y);
-      L.launch(vk(c, "v_residual"), {V.x, V.y, Ly.bdown, R[c]}, kVD / 64, R[c], 1, 64);
+      gemm(c, st + lo.out, s.d, s.d, s.d, V.o, s.d, nrows, R[c], V.y);
+      L.launch(vk(c, "v_residual"), {V.x, V.y, Ly.bout, R[c], s.d}, (s.d + 63) / 64, R[c], 1, 64);
+      L.launch(vk(c, "v_norm"), {V.x, R[c], Ly.ln2w, Ly.ln2b, V.a, s.d, s.eps}, R[c], 1, 1, 16);
+      gemm(c, st + lo.up, s.ff, s.d, s.d, V.a, s.d, nrows, R[c], V.y);
+      L.launch(vk(c, "v_bias_gelu"), {V.y, s.ff, Ly.bup, s.ff, R[c], V.h, s.ff_stride(), V.gelu},
+               (s.ff_stride() + 63) / 64, R[c], 1, 64);
+      gemm(c, st + lo.down, s.d, s.ff, s.ff_stride(), V.h, s.ff_stride(), nrows, R[c], V.y);
+      L.launch(vk(c, "v_residual"), {V.x, V.y, Ly.bdown, R[c], s.d}, (s.d + 63) / 64, R[c], 1, 64);
       L.signal(ev(1, l, c));
       stage(c, l + 2);
     }
   }
-  // The merger: each window's four normed patches are one row of 4,608 (section 3.3).
+  // The merger: each window's normed patches are one row (section 3.3).
   for (uint32_t c = 0; c < C; c++) {
     VisionCard &V = *cards_[c];
     ze::List &L = *V.list;
-    const uint32_t T = R[c] / 4, *nwin = &vcount_[16 * c + 1];
-    L.launch(vk(c, "v_norm"), {V.x, R[c], V.post_w, V.post_b, V.a}, R[c], 1, 1, 16);
-    L.wait({ev(0, kVLayers, c)});
-    gemm(c, V.slot[kVLayers % 2], kMerge, kMerge, kMerge, V.a, kMerge, nwin, T, V.y);
-    L.signal(ev(1, kVLayers, c));
-    L.launch(vk(c, "v_bias_gelu"), {V.y, kMerge, V.b0, kMerge, T, V.h, kMerge, V.gelu}, kMerge / 64, T, 1, 64);
-    L.wait({ev(0, kVLayers + 1, c)});
-    gemm(c, V.slot[(kVLayers + 1) % 2], width_, kMerge, kMerge, V.h, kMerge, nwin, T, V.y);
-    L.signal(ev(1, kVLayers + 1, c));
-    L.launch(vk(c, "v_bias"), {V.y, V.b2, width_, T, V.y}, width_ / 64, T, 1, 64);
-    L.copy(out + (size_t)w0[c] * width_, V.y, (size_t)T * width_ * 4);
+    const uint32_t T = R[c] / s.patches(), *nwin = &vcount_[16 * c + 1];
+    L.launch(vk(c, "v_norm"), {V.x, R[c], V.post_w, V.post_b, V.a, s.d, s.eps}, R[c], 1, 1, 16);
+    L.wait({ev(0, s.layers, c)});
+    gemm(c, V.slot[s.layers % 2], s.merged(), s.merged(), s.merged(), V.a, s.merged(), nwin, T, V.y);
+    L.signal(ev(1, s.layers, c));
+    L.launch(vk(c, "v_bias_gelu"), {V.y, s.merged(), V.b0, s.merged(), T, V.h, s.merged(), V.gelu},
+             (s.merged() + 63) / 64, T, 1, 64);
+    L.wait({ev(0, s.layers + 1, c)});
+    gemm(c, V.slot[(s.layers + 1) % 2], s.out, s.merged(), s.merged(), V.h, s.merged(), nwin, T, V.y);
+    L.signal(ev(1, s.layers + 1, c));
+    L.launch(vk(c, "v_bias"), {V.y, V.b2, s.out, T, V.y}, (s.out + 63) / 64, T, 1, 64);
+    L.copy(out + (size_t)w0[c] * s.out, V.y, (size_t)T * s.out * 4);
   }
   for (uint32_t c = 0; c < C; c++) {
     cards_[c]->list->synchronize();
@@ -370,17 +399,19 @@ void Vision::encode(const Image &im, float *out, ze::Library &lib, Pool &pool) {
 
 void Vision::set_images(uint32_t slot, std::span<const Image> images, uint32_t context,
                         std::vector<Image> &out, std::vector<ImageBlock> &positions) {
+  const uint32_t merge = vmax_tokens_ ? shape_.merge : 2;  // position-only requests without a projector
   std::vector<Image> ims;
   std::vector<ImageBlock> blocks;
   for (uint32_t i = 0; i < images.size(); i++) {
     const Image &im = images[i];
     if (im.frames != 1 && im.frames != 2) throw std::runtime_error("an image has one frame or two");
-    if (im.grid_h == 0 || im.grid_w == 0 || im.grid_h % 2 || im.grid_w % 2)
-      throw std::runtime_error("an image's grid is even and not empty");
-    ImageBlock b{im.first, im.grid_h, im.grid_w};
+    if (im.grid_h == 0 || im.grid_w == 0 || im.grid_h % merge || im.grid_w % merge)
+      throw std::runtime_error("an image needs a nonempty grid of whole merge windows");
+    ImageBlock b{im.first, im.grid_h, im.grid_w, merge};
     if (i > 0 && im.first < blocks.back().first + blocks.back().tokens())
       throw std::runtime_error("images in order, their blocks apart");
-    if (im.first + (uint64_t)(im.grid_h / 2) * (im.grid_w / 2) > context) throw std::runtime_error("an image past the context");
+    if (im.first + (uint64_t)(im.grid_h / merge) * (im.grid_w / merge) > context)
+      throw std::runtime_error("an image past the context");
     if (im.pixels && b.tokens() > vmax_tokens_) throw std::runtime_error("an image larger than image_tokens_max()");
     ims.push_back(im);
     blocks.push_back(b);
@@ -404,8 +435,8 @@ void Vision::place(uint32_t slot, uint32_t pos0, uint32_t n, float *dest, const 
       venc_slot_ = slot;
       venc_index_ = i;
     }
-    std::memcpy(dest + (size_t)(lo - pos0) * width_, venc_ + (size_t)(lo - b.first) * width_,
-                (size_t)(hi - lo) * width_ * 4);
+    std::memcpy(dest + (size_t)(lo - pos0) * shape_.out, venc_ + (size_t)(lo - b.first) * shape_.out,
+                (size_t)(hi - lo) * shape_.out * 4);
   }
 }
 

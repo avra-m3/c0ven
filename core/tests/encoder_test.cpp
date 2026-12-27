@@ -81,12 +81,15 @@ int main(int argc, char **argv) {
       if (uint32_t f; g >> f) frames = f;
     }
     const std::vector<char> pix = slurp(dir + "/" + name + ".u8"), emb = slurp(dir + "/" + name + ".emb");
-    const uint32_t tokens = gh / 2 * (gw / 2);
+    const auto layout = model.image_shape();
+    const auto rows = image_block_tokens(layout, frames, gh, gw);
     const auto invalid = [&](const char *reason) {
       std::printf("SUBCASE %s failed %s\n", name.c_str(), reason);
       return 1;
     };
-    if (!tokens || !frames || pix.size() != (size_t)gh * gw * 768 * frames) return invalid("invalid grid or pixels");
+    if (!rows || rows > UINT32_MAX || pix.size() != image_bytes(layout, rows, frames))
+      return invalid("invalid grid or pixels");
+    const uint32_t tokens = (uint32_t)rows;
     int32_t hdr[2];
     if (emb.size() < sizeof hdr) return invalid("no reference header");
     std::memcpy(hdr, emb.data(), sizeof hdr);

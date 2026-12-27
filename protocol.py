@@ -202,12 +202,30 @@ class Gen:
 @dataclass(frozen=True, slots=True)
 class ImageLayout:
     """An image's RGB patch side in pixels, optional row terminators and support for two-frame patches.
-    One output row merges each two-by-two window. Both processes select the layout from the model.
+    `merge` patches per side give one projected row. The engine reports the encoder's dimensions in INFO.
     """
 
     side: int = 16
     row_ends: bool = False
     video: bool = True
+    merge: int = 2
+
+    def __post_init__(self) -> None:
+        if self.side < 1 or self.merge < 1:
+            raise ValueError("image patch and merge sizes must be positive")
+
+    def from_info(self, info: dict[str, str]) -> ImageLayout:
+        """Apply the engine's patch and merge sizes. Missing fields retain the model defaults."""
+        return replace(
+            self,
+            side=int(info.get("image_patch_side", self.side)),
+            merge=int(info.get("image_merge", self.merge)),
+        )
+
+    @property
+    def factor(self) -> int:
+        """Pixels along one side of a merged window."""
+        return self.side * self.merge
 
     @property
     def patch_bytes(self) -> int:
@@ -215,8 +233,8 @@ class ImageLayout:
         return 3 * self.side**2
 
     def span(self, grid_h: int, grid_w: int) -> int:
-        """Length of the prompt block, including row terminators, for an even grid in patches."""
-        return (grid_h // 2) * (grid_w // 2 + self.row_ends)
+        """Length of the prompt block, including row terminators, for a grid of whole windows."""
+        return (grid_h // self.merge) * (grid_w // self.merge + self.row_ends)
 
 
 IMAGE_LAYOUT = ImageLayout()

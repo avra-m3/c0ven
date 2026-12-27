@@ -14,6 +14,7 @@ import numpy as np
 from engine.api.interface import OpenConfig
 from engine.gguf_files import shard_identity
 from engine.models.qwen4exp.tensors import TOKEN_IDS, FileTensor, TensorTable, from_gguf
+from engine.models.qwen_vision import VisionShape
 from engine.models.shared.packing import Array, Fields, Kind, Weight, bf16_chunks, cached_files, mapped, write_gguf
 from engine.safetensors import Index, Tensor, checkpoint_files, index_path, read_headers, read_index, read_json
 
@@ -332,42 +333,30 @@ class _Layout:
         }
         return {**{f"qwen4exp.{k}": v for k, v in values.items()}, "tokenizer.ggml.eos_token_id": 248046}
 
-    def vision(self, p: _Profile) -> Fields:
+    def vision(self, s: VisionShape) -> Fields:
         src = "model.visual."
-        patch = self.take(src + "patch_embed.proj.weight", (1152, 3, 2, 16, 16))
-        self.add(patch, "v.patch_embd.weight", _F32, shape=(1152, 3, 16, 16), view=lambda a: a[:, :, 0])
-        self.add(patch, "v.patch_embd.weight.1", _F32, shape=(1152, 3, 16, 16), view=lambda a: a[:, :, 1])
-        self.matrix(src + "patch_embed.proj.bias", (1152,), "v.patch_embd.bias", _F32)
-        self.matrix(src + "pos_embed.weight", (2304, 1152), "v.position_embd.weight", _F32)
+        patch = self.take(src + "patch_embed.proj.weight", (s.width, 3, 2, s.side, s.side))
+        self.add(patch, "v.patch_embd.weight", _F32, shape=(s.width, 3, s.side, s.side), view=lambda a: a[:, :, 0])
+        self.add(patch, "v.patch_embd.weight.1", _F32, shape=(s.width, 3, s.side, s.side), view=lambda a: a[:, :, 1])
+        self.matrix(src + "patch_embed.proj.bias", (s.width,), "v.patch_embd.bias", _F32)
+        self.add(self.take(src + "pos_embed.weight", (s.positions, s.width)), "v.position_embd.weight", _F32)
 
         def pair(source: str, name: str, n: int, k: int = 0) -> None:
             self.matrix(src + source + ".weight", (n, k) if k else (n,), name + ".weight", _BF if k else _F32)
             self.matrix(src + source + ".bias", (n,), name + ".bias", _F32)
 
-        for i in range(27):
+        for i in range(s.layers):
             head, out = f"blocks.{i}.", f"v.blk.{i}."
-            pair(head + "norm1", out + "ln1", 1152)
-            pair(head + "norm2", out + "ln2", 1152)
-            pair(head + "attn.proj", out + "attn_out", 1152, 1152)
-            pair(head + "attn.qkv", out + "attn_qkv", 3456, 1152)
-            pair(head + "mlp.linear_fc1", out + "ffn_up", 4304, 1152)
-            pair(head + "mlp.linear_fc2", out + "ffn_down", 1152, 4304)
-        pair("merger.norm", "v.post_ln", 1152)
-        pair("merger.linear_fc1", "mm.0", 4608, 4608)
-        pair("merger.linear_fc2", "mm.2", p.embd, 4608)
-        return {
-            "clip.projector_type": "qwen3vl_merger",
-            "clip.vision.projection_dim": p.embd,
-            "clip.vision.block_count": 27,
-            "clip.vision.embedding_length": 1152,
-            "clip.vision.feed_forward_length": 4304,
-            "clip.vision.attention.head_count": 16,
-            "clip.vision.patch_size": 16,
-            "clip.vision.spatial_merge_size": 2,
-            "clip.vision.attention.layer_norm_epsilon": 1e-6,
-            "clip.vision.image_mean": [0.5] * 3,
-            "clip.vision.image_std": [0.5] * 3,
-        }
+            pair(head + "norm1", out + "ln1", s.width)
+            pair(head + "norm2", out + "ln2", s.width)
+            pair(head + "attn.proj", out + "attn_out", s.width, s.width)
+            pair(head + "attn.qkv", out + "attn_qkv", 3 * s.width, s.width)
+            pair(head + "mlp.linear_fc1", out + "ffn_up", s.ff, s.width)
+            pair(head + "mlp.linear_fc2", out + "ffn_down", s.width, s.ff)
+        pair("merger.norm", "v.post_ln", s.width)
+        pair("merger.linear_fc1", "mm.0", s.merged, s.merged)
+        pair("merger.linear_fc2", "mm.2", s.out, s.merged)
+        return s.fields()
 
 
 @dataclass(frozen=True, slots=True)
@@ -417,7 +406,7 @@ class Checkpoint:
                 write_gguf(root / "vision.gguf", "clip", self.image_fields, self.image)
 
             vision = str(
-                cached_files(self.files, "qwen-vision-v1", sum(w.nbytes for w in self.image), build_image)
+                cached_files(self.files, "qwen-vision-v2", sum(w.nbytes for w in self.image), build_image)
                 / "vision.gguf"
             )
         draft = config.draft_dir
@@ -453,23 +442,12 @@ def checkpoint(model: Path) -> Checkpoint:
     layout.weights.clear()
     vision: Fields = {}
     if any(name.startswith("model.visual.") for name in layout.remaining):
+        config = read_json(index_path(model).with_name("config.json")).get("vision_config")
         _require(
-            read_json(index_path(model).with_name("config.json")).get("vision_config"),
-            {
-                "depth": 27,
-                "hidden_size": 1152,
-                "intermediate_size": 4304,
-                "patch_size": 16,
-                "num_heads": 16,
-                "out_hidden_size": p.embd,
-                "spatial_merge_size": 2,
-                "temporal_patch_size": 2,
-                "in_channels": 3,
-                "num_position_embeddings": 2304,
-                "hidden_act": "gelu_pytorch_tanh",
-            },
+            config,
+            {"out_hidden_size": p.embd, "temporal_patch_size": 2, "in_channels": 3, "hidden_act": "gelu_pytorch_tanh"},
         )
-        vision = layout.vision(p)
+        vision = layout.vision(VisionShape.from_config(config))
     # Validate the source shapes before committing disk space. Native MTP reads the original BF16 layout.
     mtp = tuple(layout.remaining.values())
     if mtp:

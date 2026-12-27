@@ -45,7 +45,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         draft, vision = component_paths(setup, args.model, options.cards, args)
-        _, plan = setup.open_config(args.model, replace(options, vision=vision is not None), draft=draft)
+        _, plan = setup.open_config(args.model, replace(options, vision=vision or False), draft=draft)
     except (OSError, ValueError) as exc:
         print(f"does not fit: {exc}")
         return 1

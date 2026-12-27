@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "ggml.h"
+#include "qwen-family/vision_sizes.h"
 #include "test_util.h"
 #include "ze/library.h"
 
@@ -18,7 +19,9 @@ using namespace engine;
 
 namespace {
 
-constexpr uint32_t D = 1152, H = 16, HD = 72, HDP = 80, ROT = 36, SEC = 18, PATCH = 768, GRID = 48;
+struct Case {
+  uint32_t gh, gw, heads, head, side, merge, grid;
+};
 
 float bf16_to_f32(uint16_t x) {
   uint32_t u = (uint32_t)x << 16;
@@ -43,10 +46,10 @@ void report(const char *what, const std::vector<double> &ref, const std::vector<
 }
 
 // Section 2.2: patch n's row and column.
-void patch_rc(uint32_t n, uint32_t gw, uint32_t &r, uint32_t &c) {
-  const uint32_t win = n / 4;
-  r = 2 * (win / (gw / 2)) + (n % 4) / 2;
-  c = 2 * (win % (gw / 2)) + n % 2;
+void patch_rc(uint32_t n, uint32_t gw, uint32_t merge, uint32_t &r, uint32_t &c) {
+  const uint32_t win = n / (merge * merge);
+  r = merge * (win / (gw / merge)) + (n / merge) % merge;
+  c = merge * (win % (gw / merge)) + n % merge;
 }
 
 // ggml's GELU table, as ggml-cpu.c fills it.
@@ -91,8 +94,12 @@ int main() {
       return p;
     };
 
-    // Images of gh x gw patches: one wider than tall and one at the table's own size.
-    for (auto [gh, gw] : {std::pair<uint32_t, uint32_t>{6, 10}, {48, 48}}) {
+    // Include partial tiles and a head spanning two output groups.
+    for (auto [gh, gw, H, HD, side, merge, GRID] :
+         {Case{6, 10, 16, 72, 16, 2, 48}, {48, 48, 16, 72, 16, 2, 48}, {6, 9, 4, 24, 14, 3, 8},
+          {5, 7, 3, 96, 8, 1, 4}}) {
+      const uint32_t D = H * HD, HDP = (HD + 15) / 16 * 16, ROT = HD / 2, SEC = ROT / 2;
+      const uint32_t PATCH = 3 * side * side;
       const uint32_t N = gh * gw;
       std::printf("image %u x %u patches\n", gh, gw);
 
@@ -109,13 +116,13 @@ int main() {
         auto *x = static_cast<float *>(host((size_t)n * D * 4));
         L.launch(k("v_embed"),
                  {copy_in(pix.data(), pix.size()), n, first, gh, gw, F, copy_in(wt.data(), wt.size() * 4),
-                  copy_in(bias.data(), D * 4), copy_in(tab.data(), tab.size() * 4), x},
-                 (n + 7) / 8, 1, 1, 128);
+                  copy_in(bias.data(), D * 4), copy_in(tab.data(), tab.size() * 4), x, D, PATCH, GRID, merge},
+                 (n + V_EMB_PATCHES - 1) / V_EMB_PATCHES, (D - 1) / (V_EMB_WI * V_EMB_COLS) + 1, 1, V_EMB_WI);
         L.synchronize();
         std::vector<double> ref((size_t)n * D), got(x, x + (size_t)n * D);
         for (uint32_t t = 0; t < n; t++) {
           uint32_t r, c;
-          patch_rc(first + t, gw, r, c);
+          patch_rc(first + t, gw, merge, r, c);
           const double fy = gh > 1 ? (double)r * (GRID - 1) / (gh - 1) : 0,
                        fx = gw > 1 ? (double)c * (GRID - 1) / (gw - 1) : 0;
           const uint32_t y0 = (uint32_t)fy, x0 = (uint32_t)fx, y1 = std::min(y0 + 1, GRID - 1),
@@ -145,7 +152,7 @@ int main() {
         for (auto &v : b) v = normal(rng);
         auto *out = static_cast<uint16_t *>(host((size_t)N * D * 2));
         L.launch(k("v_norm"),
-                 {copy_in(xs.data(), xs.size() * 4), N, copy_in(g.data(), D * 4), copy_in(b.data(), D * 4), out}, N,
+                 {copy_in(xs.data(), xs.size() * 4), N, copy_in(g.data(), D * 4), copy_in(b.data(), D * 4), out, D, 1e-6f}, N,
                  1, 1, 16);
         L.synchronize();
         std::vector<double> ref((size_t)N * D), got((size_t)N * D);
@@ -179,17 +186,17 @@ int main() {
         const uint32_t first = 2, n = N - first;
         L.launch(k("v_qkv"),
                  {copy_in(y.data() + (size_t)first * 3 * D, (size_t)n * 3 * D * 4), copy_in(bias.data(), 3 * D * 4), n,
-                  first, gw, q + first * W, kk + first * W, v + first * W},
-                 H * ROT / 64, n, 1, 64);
+                  first, gw, q + first * W, kk + first * W, v + first * W, D, HD, merge},
+                 (H * ROT + 63) / 64, n, 1, 64);
         L.launch(k("v_qkv"),
                  {copy_in(y.data(), (size_t)first * 3 * D * 4), copy_in(bias.data(), 3 * D * 4), first, 0u, gw, q, kk,
-                  v},
-                 H * ROT / 64, first, 1, 64);
+                  v, D, HD, merge},
+                 (H * ROT + 63) / 64, first, 1, 64);
         L.synchronize();
         std::vector<double> ref((size_t)N * 3 * W), got((size_t)N * 3 * W);
         for (uint32_t t = 0; t < N; t++) {
           uint32_t r, c;
-          patch_rc(t, gw, r, c);
+          patch_rc(t, gw, merge, r, c);
           for (uint32_t part = 0; part < 3; part++)
             for (uint32_t h = 0; h < H; h++)
               for (uint32_t d = 0; d < HDP; d++) {
@@ -216,10 +223,10 @@ int main() {
         report("v_qkv", ref, got, 2e-3);
 
         const uint32_t q0 = N / 2 / 4 * 4, nq = N - q0;
-        const float scale = 1.0f / std::sqrt(72.0f);
+        const float scale = 1.0f / std::sqrt((float)HD);
         auto *o = static_cast<uint16_t *>(host((size_t)nq * D * 2));
-        L.launch(lib.get(card, attn_mod, "v_attn"), {q + (size_t)q0 * W, nq, kk, v, N, scale, o}, H,
-                 (nq + 15) / 16, 1, 16);
+        L.launch(lib.get(card, attn_mod, "v_attn"), {q + (size_t)q0 * W, nq, kk, v, N, scale, o, HD}, H,
+                 (nq + 15) / 16, (HD - 1) / (16 * V_ATTN_TILES) + 1, 16);
         L.synchronize();
         std::vector<double> aref((size_t)nq * D), agot((size_t)nq * D);
         for (uint32_t t = 0; t < nq; t++)
@@ -275,8 +282,10 @@ int main() {
         for (auto &e : b) e = normal(rng);
         auto *x = static_cast<float *>(copy_in(x0.data(), x0.size() * 4));
         auto *out = static_cast<float *>(host((size_t)N * D * 4));
-        L.launch(k("v_residual"), {x, copy_in(y.data(), y.size() * 4), copy_in(b.data(), D * 4), N}, D / 64, N, 1, 64);
-        L.launch(k("v_bias"), {copy_in(y.data(), y.size() * 4), copy_in(b.data(), D * 4), D, N, out}, D / 64, N, 1, 64);
+        L.launch(k("v_residual"), {x, copy_in(y.data(), y.size() * 4), copy_in(b.data(), D * 4), N, D},
+                 (D + 63) / 64, N, 1, 64);
+        L.launch(k("v_bias"), {copy_in(y.data(), y.size() * 4), copy_in(b.data(), D * 4), D, N, out},
+                 (D + 63) / 64, N, 1, 64);
         L.synchronize();
         std::vector<double> rr((size_t)N * D), rg(x, x + (size_t)N * D), br((size_t)N * D), bg(out, out + (size_t)N * D);
         for (size_t i = 0; i < rr.size(); i++) {

@@ -219,8 +219,8 @@ class PlanOptions:
     placement, and streamed KV leave. 0: ordinary pinned memory."""
     huge_page: int = 2 * MIB
     """One reserved huge page (`Hugepagesize`), bytes."""
-    vision: bool = False
-    """Reserve the model's optional image encoder working memory."""
+    vision: Path | bool = False
+    """Path to the selected image encoder. True uses the model's default allowance. False disables it."""
 
     def slab_bytes(self, payload: int) -> int:
         """Mapped bytes for a slab of `payload` bytes, rounded up to a whole number of huge pages."""
@@ -568,13 +568,14 @@ def model_files(model: Path) -> tuple[Path, ...]:
 
 def working_file(cache: Path, model: Path, o: PlanOptions, more: str) -> Path:
     """Where the core's working memory per card is kept between starts, in `ENGINE_CACHE_DIR`: a file for
-    each model's shard identities, engine version, and set of options that changes what the core allocates before its
-    experts. `more` names the rest of those options (the draft layer, the vision encoder, ...).
+    the model and projector shard identities, engine version and options that affect allocations before the experts.
+    `more` names the rest of those options (the draft layer, determinism, ...).
     Raise ValueError for an invalid index or shard name, OSError if a model file or VERSION is inaccessible."""
     version = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
     key = "\n".join(
         (
             shard_identity(model_files(model)),
+            shard_identity(model_files(o.vision)) if isinstance(o.vision, Path) and o.vision != model else "",
             version,
             f"cards={o.cards} vram={o.usable_vram} card_vram={o.card_vram} groups={os.environ.get('ENGINE_GROUPS', '')}"
             f" slots={o.slots} context={o.context} kv_tokens={o.kv_tokens} prefix_pages={o.cached_prefix_pages}",

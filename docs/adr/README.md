@@ -119,3 +119,4 @@ make it worth deciding again.
 | [0117](0117-nano-gguf-projector.md) | Bind Nano's companion GGUF to the same image encoder as the indexed checkpoint | draft | a projector needs its own input layout or new weight conversions |
 | [0118](0118-qwen-card-groups.md) | Share Qwen layer placement, prompt handoffs and expert packing | draft | a layer needs more than two cards |
 | [0119](0119-standalone-qwen-mtp.md) | Bind standalone Qwen MTP GGUFs to the target | draft | a head needs its own embedding or output projection |
+| [0120](0120-qwen-projector-geometry.md) | Qwen takes vision dimensions and the patch layout from the projector | draft | another patch layout is needed or a fixed-size kernel wins a timed comparison |

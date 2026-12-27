@@ -294,3 +294,31 @@ def test_the_scheduler_refuses_images_out_of_place():
     run.add(1, prompt, 3, (Image(18, 4, 4, b"\x00" * 16 * 768),))
     (err,) = [e for e in run.events if isinstance(e, protocol.Error)]
     assert "past the prompt" in err.message
+
+
+def test_projector_geometry_reaches_render_and_prefix_keys(model: Model, tokenizer: Tokenizer, tmp_path: Path):
+    class CustomEncoder(FakeEngine):
+        @property
+        def info(self) -> dict[str, str]:
+            return {"image_patch_side": "14", "image_merge": "3"}
+
+    engine = CustomEncoder(tokenizer, image_tokens_max=25)
+    url = "data:image/png;base64," + base64.b64encode(png(420, 420)).decode()
+    content = [{"type": "image_url", "image_url": {"url": url}}]
+    with TestClient(create_app(model, engine)) as client:
+        r = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": content}]})
+    assert r.status_code == 200, r.text
+    ((im,),) = engine.images
+    assert (im.grid_h, im.grid_w, im.tokens) == (15, 15, 25)
+    assert len(im.pixels) == 15 * 15 * 588
+    layout = protocol.ImageLayout(side=14, merge=3)
+    file = tmp_path / "pixels"
+    file.write_bytes(im.pixels)
+    got = read_image(protocol.Img(0, im.first, 15, 15, str(file)), layout)
+    prompt = tuple(engine.prompts[0])
+    assert prompt[im.first : im.first + 25] == (tokenizer.token_to_id("<|image_pad|>"),) * 25
+    key = prefix_key(prompt, (got,))
+    assert key[im.first : im.first + 25] == (-1 - got.digest(),) * 25
+    assert key[im.first + 25 :] == prompt[im.first + 25 :]
+    with pytest.raises(ValueError, match="whole"):
+        Image(0, 4, 4, b"", layout=layout).check()

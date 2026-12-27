@@ -1553,6 +1553,10 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->drafter = e->model->drafter();
     e->info.drafting = e->drafter != nullptr;
     e->info.image_tokens_max = e->model->image_tokens_max();
+    if (e->info.image_tokens_max) {
+      e->info.image_patch_bytes = e->image_shape.patch_bytes;
+      e->info.image_merge = e->image_shape.merge;
+    }
     e->info.kv_pages = e->model->kv_pages();
     e->info.pages_per_slot = e->model->pages_per_slot();
     e->info.page_classes = e->model->page_classes();
@@ -2255,7 +2259,7 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_info, private_prefix_tail),
       ROW(engine_info, checkpoint_layout), ROW(engine_info, arena_huge_bytes), ROW(engine_info, kv_huge_bytes),
       ROW(engine_info, checkpoint_huge_bytes), ROW(engine_info, huge_pages_mapped_bytes),
-      SIZE(engine_info),
+      ROW(engine_info, image_patch_bytes), ROW(engine_info, image_merge), SIZE(engine_info),
       ROW(engine_settings, temperature), ROW(engine_settings, top_k), ROW(engine_settings, top_p),
       ROW(engine_settings, max_tokens), ROW(engine_settings, seed), ROW(engine_settings, n_stop),
       ROW(engine_settings, stop), ROW(engine_settings, min_p), ROW(engine_settings, penalty_last_n),
