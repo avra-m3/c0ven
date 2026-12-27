@@ -95,14 +95,16 @@ static inline void xmx_qgemm_stage_a(uint step_u, __local uint *slm, __global co
   barrier(CLK_LOCAL_MEM_FENCE);
 }
 
-static inline void xmx_qgemm_load_a_half(uint step_u, __local uint *slm, uint h, uint nt, xmx_a_t a[8]) {
+static inline xmx_a_t xmx_qgemm_read_a(uint step_u, __local const uint *slm, uint h, uint i) {
   __local const uint *src = slm + (step_u & 1u) * (2 * 64 * 8) + h * 64 * 8;
   const uint lane = sg_lane();
-  __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++) {
-    int8 v;
-    __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) v[m] = (int)src[(8 * i + m) * 8 + lane];
-    a[i] = v;
-  }
+  int8 v;
+  __attribute__((opencl_unroll_hint)) for (uint m = 0; m < 8; m++) v[m] = (int)src[(8 * i + m) * 8 + lane];
+  return v;
+}
+
+static inline void xmx_qgemm_load_a_half(uint step_u, __local uint *slm, uint h, uint nt, xmx_a_t a[8]) {
+  __attribute__((opencl_unroll_hint)) for (uint i = 0; i < nt; i++) a[i] = xmx_qgemm_read_a(step_u, slm, h, i);
 }
 
 static inline void xmx_qgemm_load_a(uint step_u, __local uint *slm, __global const ushort *X, uint K, uint end_row,
