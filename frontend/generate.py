@@ -147,8 +147,8 @@ def render(model: Model, request: Request, image_tokens_max: int = 0) -> Prompt:
         if isinstance(model.template, TekkenTemplate):
             if prepared or videos:
                 raise BadRequest("Nano accepts only text")
-            ids = model.template.ids(request.conversation)
-            return Prompt(decode(model.tokenizer, ids), ids, bool(ids and ids[-1] == model.template.think))
+            ids, thinking = model.template.prompt(request.conversation)
+            return Prompt(decode(model.tokenizer, ids), ids, thinking)
         text = model.template.render(request.conversation)
     except TemplateFailed as exc:
         raise BadRequest(f"the chat template refused the conversation: {exc}") from None
@@ -279,7 +279,14 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                     try:
                         pieces = list(parser.tokens(detok, ids, model.stop_ids))
                     except ToolCallError as exc:
-                        yield End(Finish.ERROR, len(prompt.ids), generated, cached, error=str(exc))
+                        yield End(
+                            Finish.ERROR,
+                            len(prompt.ids),
+                            generated,
+                            cached,
+                            error=str(exc),
+                            receive_gaps_ns=gap_summary(),
+                        )
                         return
                     for piece in pieces:
                         if isinstance(piece, Content):
