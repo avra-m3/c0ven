@@ -158,8 +158,9 @@ def test_plan_tool(nano: Path, capsys: pytest.CaptureFixture[str]):
 
 
 def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
-    assert draft_dir(nano, cards=1) is None
-    assert draft_dir(nano, cards=2) == nano
+    with patch("engine.models.nemochonk.setup.find_dflash_dir", return_value=None):
+        assert draft_dir(nano, cards=1) is None
+        assert draft_dir(nano, cards=2) == nano
     table = read_table(nano, draft=True)
     draft = [t for t in table.tensors if t.name.startswith("mtp_")]
     assert len(draft) == 2081
