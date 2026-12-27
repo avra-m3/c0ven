@@ -1,5 +1,7 @@
 #include "models/nemochonk/weights.h"
 
+#include <algorithm>
+#include <filesystem>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -207,7 +209,9 @@ Weights load_gguf(const std::string &path, const std::string &draft) {
   result.gguf = true;
   std::optional<GgufModel> head;
   std::optional<GgufBank> mtp;
-  if (!draft.empty() && draft != path) {
+  if (!draft.empty() && std::none_of(result.paths.begin(), result.paths.end(), [&](const auto &shard) {
+        return std::filesystem::equivalent(draft, shard);
+      })) {
     head.emplace(draft, GgufModel::Mxfp4::allow);
     mtp.emplace(*head, uint32_t(result.paths.size()), kPattern);
     result.paths.insert(result.paths.end(), head->files().begin(), head->files().end());
