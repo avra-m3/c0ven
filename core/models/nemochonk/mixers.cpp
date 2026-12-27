@@ -409,8 +409,8 @@ void Mixers::set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uin
   auto &mapped = m.mapped.at(slot);
   if (first > mapped || n > m.npp - first || (n && !pages)) throw std::invalid_argument("invalid Nano page range");
   if (!n) return;
-  shared::validate_page_table_write(slot, uint32_t(m.mapped.size()), first, m.npp, pages, n, kv_pages(),
-                                    uint32_t(m.cards.size()));
+  const shared::PageTableLayout layout{uint32_t(m.mapped.size()), m.npp, kv_pages(), uint32_t(m.cards.size())};
+  shared::validate_page_table_write(layout, slot, first, std::span(pages, n));
   for (auto &c : m.cards)
     c->list.copy(static_cast<uint32_t *>(c->table.ptr) + size_t(slot) * m.npp + first, pages, n * sizeof(uint32_t));
   for (auto &c : m.cards) c->list.synchronize();

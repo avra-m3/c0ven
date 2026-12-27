@@ -1312,7 +1312,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         vm.cards[c].spare.reserve(spare_n);
         for (size_t i = 0; i < spare_n; ++i) vm.cards[c].spare.push_back(rt.vm_create(c, vm.blk));
       }
-      vm.remapper.set_mapped(vm.own_pages(), 0);
+      vm.remapper.reset(vm.own_pages(), 0);
       kv_want_ = 0;
       kv_margin_ = std::max<uint32_t>(4u, std::min<uint32_t>(64u, total_kv / 8u));
       // Immediately lend unused KV blocks to cache additional host-tier experts.
