@@ -30,7 +30,7 @@ void check(const Json &params) {
 
 }  // namespace
 
-Vision::Vision(ze::Runtime &rt, HostPool &pool, const Options &opt)
+Vision::Vision(ze::Runtime &rt, HostPool &pool, const Options &opt, [[maybe_unused]] uint64_t slot_bytes)
     : workers_(opt.cpu_threads ? opt.cpu_threads - 1 : 0), images_(opt.slots) {
   SafetensorsSource source(opt.vision_path);
   check(source.params);
@@ -71,7 +71,7 @@ Vision::Vision(ze::Runtime &rt, HostPool &pool, const Options &opt)
 
   uint64_t budget = 0;
 #ifdef ENGINE_STREAM_VISION_WEIGHTS
-  if (opt.hugetlb_vision) budget = 4ull << 30;
+  budget = shared::vision_budget(pool, opt, slot_bytes, 4ull << 30);
 #endif
   auto *dst = shared::vision_slab(pool, budget, total);
   if (!dst) {

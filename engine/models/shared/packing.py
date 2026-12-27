@@ -52,7 +52,10 @@ def mapped(index: Index, tensor: Tensor) -> Array:
 
 def bf16_chunks(words: Array, kind: Kind, *, add_one: bool = False, decay: bool = False) -> Iterator[Array]:
     """Encode BF16 words in row order. Apply a zero-centred gain or -exp to F32 outputs when selected.
-    Raise ValueError for a format other than BF16, F32 or Q8_0 or for values outside the quantizer's range."""
+    Raise ValueError for a format other than BF16, F32 or Q8_0, a transform on non-F32 output
+    or values outside the quantizer's range."""
+    if (add_one or decay) and kind != Kind.F32:
+        raise ValueError("add_one and decay require F32 output")
     # A split expert view can be strided. Bound copies before flattening it.
     step = max(1, (1 << 21) // math.prod(words.shape[1:]))
     for start in range(0, len(words), step):
@@ -111,9 +114,18 @@ def write_gguf(path: Path, architecture: str, fields: Fields, weights: tuple[Wei
         writer.close()
 
 
+def _sync(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def cached_files(sources: tuple[Path, ...], layout: str, size: int, build: Callable[[Path], None]) -> Path:
     """Build one immutable directory under ENGINE_CACHE_DIR for source identities and a versioned layout.
-    Require at least `size` free bytes on a miss. Raise OSError or ValueError without publishing partial files."""
+    Require at least `size` free bytes on a miss. `build` writes and closes files directly inside the given directory.
+    Raise OSError or ValueError without publishing partial files."""
     cache = os.environ.get("ENGINE_CACHE_DIR")
     if not cache:
         raise ValueError("set ENGINE_CACHE_DIR to a writable drive for packed model files")
@@ -128,13 +140,21 @@ def cached_files(sources: tuple[Path, ...], layout: str, size: int, build: Calla
         fcntl.flock(lock, fcntl.LOCK_EX)
         if target.is_dir():
             return target
+        # The key lock excludes live builders of this layout, including ones using the same shards via symlinks.
+        prefix = f"{key}.tmp-"
+        for orphan in root.glob(prefix + "*"):
+            shutil.rmtree(orphan)
         if shutil.disk_usage(root).free < size:
             raise ValueError(f"{root}: need at least {size} free bytes to pack {layout}")
         log.info("packing %s (%d payload bytes) into %s", layout, size, target)
-        with tempfile.TemporaryDirectory(dir=root) as directory:
+        with tempfile.TemporaryDirectory(dir=root, prefix=prefix) as directory:
             tmp = Path(directory)
             build(tmp)
+            for path in tmp.iterdir():
+                _sync(path)
+            _sync(tmp)
             if shard_identity(sources) != stamp:
                 raise ValueError("source files changed while packing")
             tmp.rename(target)
+            _sync(root)
     return target

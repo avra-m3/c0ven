@@ -30,8 +30,8 @@ def schemas(tools: list[JSONObject]) -> dict[str, JSONObject] | None:
 
 
 def call(name: object, arguments: object, call_id: object, what: str) -> JSONObject:
-    """Normalize a historical call. Keep a string ID if supplied. Bad names or non-object JSON raise BadRequest
-    with the source field in what."""
+    """Normalize a historical call. Bad names, empty or invalid IDs and non-object arguments raise
+    BadRequest with the source field in what. An absent call_id is allowed for ID-less replay."""
     if isinstance(arguments, str):
         try:
             arguments = json.loads(arguments) if arguments.strip() else {}
@@ -39,7 +39,9 @@ def call(name: object, arguments: object, call_id: object, what: str) -> JSONObj
             raise BadRequest(f"{what}: arguments are not JSON") from None
     data = {} if arguments is None else obj(arguments, f"{what}: arguments")
     result: JSONObject = {"function": {"name": _name(name, what), "arguments": data}}
-    if isinstance(call_id, str):
+    if call_id is not None:
+        if not isinstance(call_id, str) or not call_id:
+            raise BadRequest(f"{what}: id must be a non-empty string")
         result["id"] = call_id
     return result
 
@@ -50,6 +52,8 @@ def ordered_results(
     """Pair (ID, result) entries with call IDs before rendering or extracting media.
     Missing, unknown or duplicate IDs raise BadRequest using the API's call and result names."""
     order = list(call_ids)
+    if not all(order):
+        raise BadRequest(f"missing {call_kind} id")
     expected = set(order)
     if len(expected) != len(order):
         raise BadRequest(f"duplicate {call_kind} id")

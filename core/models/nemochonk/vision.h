@@ -24,7 +24,7 @@ class Vision {
   static constexpr ImageShape shape{10, kNoToken, Pixtral::pixels, 2, 12, 13, 110};
   static constexpr uint32_t limit = Pixtral::limit;
 
-  Vision(ze::Runtime &rt, HostPool &pool, const Options &opt);
+  Vision(ze::Runtime &rt, HostPool &pool, const Options &opt, uint64_t slot_bytes);
   // A pre-bound tower borrows its weights and staging storage for the encoder's lifetime.
   Vision(Pixtral tower, std::span<uint16_t> stage, uint32_t slots)
       : tower_(std::move(tower)), workers_(0), stage_(stage), images_(slots) {}
