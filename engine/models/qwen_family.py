@@ -488,6 +488,8 @@ def model_memory(
     df = shapes.geometry if isinstance(shapes, DflashTensors) else None
     if df is not None:
         df.check_cards(groups[-1].w)
+        if df.selector_rank and df.selector_vocab != table.vocab:
+            raise ValueError("DFlash 2 candidate selector vocabulary mismatch")
         if df.embd != table.field(f"{table.architecture}.embedding_length") or df.mask >= table.vocab:
             raise ValueError("DFlash 2 hidden_size or mask_token_id is incompatible with this target")
         if df.targets[-1] + int(dflash_prompt) >= table.layers:
@@ -555,6 +557,7 @@ def model_memory(
             resident_cells=numbers.RESIDENT_CELLS,
             kv_cell_host=kv_cell,
             draft_kv_host=draft_kv,
+            draft_host=df.selector_host_bytes if df else 0,
             host_kv_only_if_streamed=True,
             checkpoint_bytes=checkpoint_bytes,
             max_context=numbers.MAX_YARN_SCALE * table.context_length,
@@ -635,6 +638,7 @@ def model_memory(
         resident_cells=numbers.RESIDENT_CELLS,
         kv_cell_host=kv_cell,
         draft_kv_host=draft_kv,
+        draft_host=df.selector_host_bytes if df else 0,
         host_kv_only_if_streamed=True,
         checkpoint_bytes=checkpoint_bytes,
         max_context=numbers.MAX_YARN_SCALE * table.context_length,

@@ -97,11 +97,14 @@ int main() {
     if (!together) provider->advance(view, confirmed, {}, sampler);
     const auto got = together ? provider->advance(view, confirmed, requests, sampler)
                               : provider->advance({}, {}, requests, sampler);
+    uint32_t row = 0;
     for (size_t i = 0; i < got.size(); i++) {
       auto history = states[i].history;
       EXPECT(got[i].stop == ProposalStop::budget, "unexpected DFlash stop");
       for (uint32_t k = 0; k < requests[i].max_tokens; k++) {
-        const int32_t want = sample_p(legacy[i][k], settings, requests[i].anchor_pos + 1 + k, history).first;
+        auto scores = legacy[i][k];
+        model.df_selector().rerank(row++, history.back(), scores);
+        const int32_t want = sample_p(scores, settings, requests[i].anchor_pos + 1 + k, history).first;
         EXPECT(got[i].tokens.at(k) == want, "different proposal for block %zu row %u", i, k);
         history.push_back(want);
       }
@@ -134,8 +137,11 @@ int main() {
   SampleProposals greedy(state, 0);
   const auto got = provider->advance({RowSource::prompt, 10, tail}, tails, ask, greedy);
   EXPECT(got[0].tokens.size() == 3, "prompt block was short");
-  for (uint32_t k = 0; k < 3; k++)
-    EXPECT(got[0].tokens[k] == prev[0][k].at(0).token, "different proposal from the prompt tail");
+  for (uint32_t k = 0; k < 3; k++) {
+    auto scores = prev[0][k];
+    model.df_selector().rerank(k, k ? got[0].tokens[k - 1] : ask[0].anchor, scores);
+    EXPECT(got[0].tokens[k] == scores.at(0).token, "different proposal from the prompt tail");
+  }
 #ifdef TEST_QWEN4
   std::array<StepIn, 12> full{};
   for (uint32_t i = 0; i < full.size(); ++i) full[i] = {0, i, tokens[i]};

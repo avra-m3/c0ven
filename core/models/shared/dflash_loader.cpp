@@ -67,6 +67,8 @@ void DflashShape::validate() const {
     throw std::runtime_error("DFlash 2 shape has an invalid zero dimension");
   if (!std::isfinite(rope_base) || !std::isfinite(rms_norm_eps))
     throw std::runtime_error("DFlash 2 RoPE base and epsilon must be finite");
+  if (bool(selector_rank) != bool(selector_top_k) || selector_top_k > target_vocab || selector_rank > embd)
+    throw std::runtime_error("DFlash 2 invalid candidate selector dimensions");
   if (heads % kv_heads)
     throw std::runtime_error("DFlash 2 requires whole query groups per KV head");
   if (head_dim % 32 || head_dim > DRAFT_MAX_HEAD_DIM)
@@ -153,7 +155,17 @@ DflashFile::DflashFile(const std::string &dir, const DflashShape &expected)
       if (overflow || elems > UINT64_MAX / 2 || elems * 2 != nbytes)
         fail(name + " byte length does not match BF16 shape");
     }
-    ranges_.emplace(name, Range{payload_base + begin, payload_base + end, dtype_j.string});
+    std::string key = name;
+    if (name.starts_with("candidate_selector.")) {
+      if (name == "candidate_selector.predecessor_codebook.weight" ||
+          name == "candidate_selector.successor_codebook.weight")
+        key.resize(key.size() - 7);
+      if (!expected.selector_rank || dtype_j.string != "BF16" || ranges_.contains(key) ||
+          (key != "candidate_selector.hidden_projection.weight" &&
+           key != "candidate_selector.predecessor_codebook" && key != "candidate_selector.successor_codebook"))
+        fail("incompatible DFlash 2 tensor " + name);
+    }
+    ranges_.emplace(key, Range{payload_base + begin, payload_base + end, dtype_j.string});
   }
 
   auto check = [&](const std::string &name, uint32_t rows, uint32_t cols) {
@@ -184,6 +196,17 @@ DflashFile::DflashFile(const std::string &dir, const DflashShape &expected)
     err << ", required [" << rows << ',' << cols << ']';
     fail(err.str());
   };
+  if (expected.selector_rank) {
+    for (const std::string name : {"candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook",
+                                   "candidate_selector.hidden_projection.weight"}) {
+      if (!ranges_.contains(name)) fail("missing " + name);
+      if (name.ends_with(".weight")) {
+        check(name, expected.selector_rank, expected.embd);
+      } else {
+        check(header.find(name) ? name : name + ".weight", expected.target_vocab, expected.selector_rank);
+      }
+    }
+  }
   check("fc.weight", expected.embd, expected.feat_dim());
   for (uint32_t l = 0; l < expected.layers; l++) {
     const std::string p = "layers." + std::to_string(l) + ".";
@@ -281,6 +304,10 @@ DflashConfig read_dflash_config(const std::string &dir) {
   if (config.find("vocab_size")) s.target_vocab = dimension(config, "vocab_size");
   if (const auto *n = config.find("num_target_layers"); n && n->kind != Json::Kind::Null)
     s.target_layers = dimension(config, "num_target_layers");
+  if (df.find("selector_rank") || df.find("selector_top_k")) {
+    s.selector_rank = dimension(df, "selector_rank");
+    s.selector_top_k = dimension(df, "selector_top_k");
+  }
   s.validate();
   const uint64_t mask = require_uint(df, "mask_token_id", path);
   if (mask > INT32_MAX) throw std::runtime_error(path + ": mask_token_id must fit in int32_t");

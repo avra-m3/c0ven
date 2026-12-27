@@ -50,7 +50,7 @@ struct Dflash::Impl {
        std::string_view pattern, uint32_t embd, uint32_t vocab)
       : rt(runtime), lib(library), weights(target), dir(o.draft_dir), config(read_dflash(dir, pattern, embd, vocab)),
         C(rt.ncards()),
-        capacity(std::max<uint32_t>(o.prompt_chunk, STEP_MAX_ROWS)), k(o.candidates), first(o.slots),
+        capacity(std::max<uint32_t>(o.prompt_chunk, STEP_MAX_ROWS)), k(std::max(o.candidates, shape.selector_top_k)), first(o.slots),
         events(rt, (embed_event + 1) * C) {
     shape.validate_cards(C);
     ctx = static_cast<DraftPlan *>(rt.alloc_host(sizeof(DraftPlan)));
@@ -79,7 +79,7 @@ struct Dflash::Impl {
   uint64_t device_bytes() const {
     const uint64_t dim = shape.head_dim, qd = shape.heads / C * dim, kd = shape.kv_heads / C * dim;
     const uint64_t ff = shape.ff / C, kp = shape.kp_dim(), feat = shape.feat_dim();
-    const uint64_t fixed = 2 * E * feat + 8 * E;
+    const uint64_t fixed = 2 * E * feat + 8 * E + 2ull * E * shape.selector_rank;
     const uint64_t layer = 8 * (E + dim) + 32 * E + 4 * kp * E;
     const uint64_t split = 2 * E * (2 * (qd + kd) + 3 * ff);
     const uint64_t rings = 4 * first.size() * shape.ring_len() * kd;
@@ -93,7 +93,7 @@ struct Dflash::Impl {
     return fixed + shape.layers * (layer + split + rings) + capture + std::max<uint64_t>(32u << 20, scratch);
   }
 
-  void load() {
+  void load(float *projected) {
     const shared::DflashFile file(dir, shape);
     cards.resize(C);
     device.reserve(128 * C);
@@ -110,6 +110,7 @@ struct Dflash::Impl {
         }
         return p;
       };
+      d.projected = projected;
       shared::df_load_card<uint16_t>(d, file, shape, c, C, (uint32_t)first.size(), upload);
       d.captured = static_cast<uint16_t *>(upload(nullptr, size_t(capacity) * shape.feat_dim() * sizeof(uint16_t)));
       d.logits = static_cast<float *>(upload(nullptr, size_t(STEP_MAX_ROWS) * (V / C) * sizeof(float)));
@@ -234,6 +235,7 @@ struct Dflash::Impl {
 Dflash::Dflash(ze::Runtime &rt, ze::Library &lib, const Residency &weights, const Options &options,
                std::string_view pattern, uint32_t embd, uint32_t vocab)
     : impl_(std::make_unique<Impl>(rt, lib, weights, options, pattern, embd, vocab)) {
+  selector = shared::df_load_selector(impl_->dir, impl_->shape, vocab, rt);
   reload_device();
 }
 
@@ -248,7 +250,7 @@ void Dflash::release_device() { impl_->release(); }
 void Dflash::reload_device() {
   if (!impl_->cards.empty()) throw std::logic_error("Nano DFlash 2 is already loaded");
   try {
-    impl_->load();
+    impl_->load(selector.projected);
   } catch (...) {
     release_device();
     throw;

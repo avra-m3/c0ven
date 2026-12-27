@@ -84,6 +84,37 @@ struct Passes : DflashPasses {
 }  // namespace
 
 int main() {
+  {
+    struct Scores : DflashPasses {
+      void df_start(uint32_t, uint32_t) override {}
+      DfCandidates df_pass_rows(TargetRows, std::span<const ConfirmedRun>, std::span<const DfBlock> blocks) override {
+        DfCandidates out;
+        for (auto block : blocks)
+          out.emplace_back(block.n - 1, std::vector<Candidate>{{0, 2}, {1, 1}, {2, 0}});
+        return out;
+      }
+    } scores;
+    struct Sample : ProposalSampler {
+      int32_t pick(uint32_t request, uint32_t pos, const std::vector<Candidate> &c) override {
+        check(c.size() == 2, "selector must cut before scoring");
+        if (!request) return kNoToken;
+        if (pos == 1) {
+          check(c[0].token == 1 && c[0].logit == 5, "selector lost the anchor or packed row");
+          return c[1].token;
+        }
+        check(c[0].token == 0 && c[1].logit == -1, "selector used argmax instead of the sampled token");
+        return c[0].token;
+      }
+    } sample;
+    float projected[] = {1, 0, 2, 1};
+    // BF16: predecessor [-1, 1, 1], successor [0, 2, 8]. Token 2 must stay below the unary cut.
+    scores.selector = {1, 2, {0xbf80, 0x3f80, 0x3f80}, {0, 0x4000, 0x4100}, projected};
+    DflashDrafter draft(scores, 2, 32, 3, {});
+    const DraftRequest wanted[] = {{{0, 1}, 0, 0, 2}, {{1, 1}, 0, 2, 2}};
+    for (auto &r : wanted) draft.reset(r.sequence, 0);
+    auto result = draft.advance({}, {}, wanted, sample);
+    check(result[0].tokens.empty() && result[1].tokens == std::vector<int32_t>({0, 0}), "selector sampling");
+  }
   Passes lists;
   const uint32_t layers[] = {0, 4, 6, 11, 13};
   DflashDrafter provider(lists, 3, 32, 1024, layers);

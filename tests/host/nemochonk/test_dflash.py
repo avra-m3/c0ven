@@ -52,9 +52,7 @@ def directory(tmp_path: Path) -> Path:
 def _weights(directory: Path, *, fault: str = "") -> None:
     header: dict[str, object] = {}
     offset = 0
-    for name, shape in (
-        read_dflash_geometry(directory).shapes() | {"candidate_selector.weight": (262144, 256)}
-    ).items():
+    for name, shape in read_dflash_geometry(directory).shapes().items():
         dtype = "BF16"
         end = offset + 2 * math.prod(shape)
         if name == "fc.weight":
@@ -72,6 +70,29 @@ def _weights(directory: Path, *, fault: str = "") -> None:
     with (directory / "model.safetensors").open("wb") as f:
         f.write(len(raw).to_bytes(8, "little") + raw)
         f.truncate(8 + len(raw) + offset)
+
+
+def test_selector(directory: Path) -> None:
+    _weights(directory)
+    plain = dflash_memory(directory, 2)
+    path = directory / "config.json"
+    config = json.loads(path.read_text())
+    config["dflash_config"].update(selector_rank=256, selector_top_k=32)
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="candidate_selector"):
+        dflash_memory(directory, 2)
+    _weights(directory)
+    selected = dflash_memory(directory, 2)
+    assert selected.weights == plain.weights + 2 * 256 * 3072
+    assert selected.host == 4 * 256 * (262144 + 16)
+    config["dflash_config"]["selector_rank"] = 128
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="candidate_selector"):
+        dflash_memory(directory, 1)
+    del config["dflash_config"]["selector_top_k"]
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="selector_top_k"):
+        dflash_memory(directory, 1)
 
 
 def test_discovery(directory: Path) -> None:

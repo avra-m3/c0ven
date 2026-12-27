@@ -89,6 +89,14 @@ void DflashRecorder::record(ze::List &L, DflashCardBuffers<RingT> &D, uint32_t W
     exchange(Ly.mbase);
   }
   L.launch(df("df_norm_head"), {D.h, D.norm, pl, D.hn, E, shape.rms_norm_eps}, W, 1, 1, 256);
+  if (D.projection) {
+    // Context has finished. Its E-wide scratch holds the narrower projected rows.
+    const uint32_t rank = shape.selector_rank;
+    L.launch(common("to_bf16_rows"), {D.hn, E, E, &pl->nhead, D.xb}, E / 64, W, 1, 64);
+    L.launch(common("mv_xmx_bf16"), {D.projection, rank, E, E, D.xb, &pl->nhead, D.ctx, rank, zero, one,
+                                      rank, 4u, no_yb}, (rank + 15) / 16, 1, 1, 64);
+    L.copy(D.projected, D.ctx, size_t(W) * rank * sizeof(float));
+  }
 }
 
 template void DflashRecorder::record(ze::List &, DflashCardBuffers<float> &, uint32_t, bool,
