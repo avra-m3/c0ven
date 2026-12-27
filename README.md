@@ -39,15 +39,17 @@ if you have one, try Strata.
 
 ## Benchmarks
 
-The [optional benchmark](docs/BENCHMARKS.md) times a chat follow-up, a Python fix and a story summary on
-your own server. It shows how long you wait for the first token and the whole reply, and how fast the tokens
-arrive in between.
+The [optional benchmark](docs/BENCHMARKS.md) times 20 prompts from MT-Bench, GSM8K, HumanEval and BillSum
+on your own server. It reports how long you wait for the first token and the whole reply, plus prompt and
+decode rates.
 
 Start the server with `--engine-arg=--checkpoints=0`. From a checkout on the same machine, run:
 
 ```bash
-uv run --locked python -m tools.benchmark
+uv run --locked python -m tools.benchmark -r 1
 ```
+
+Omit `-r 1` for five passes with confidence intervals.
 
 ## Features
 
