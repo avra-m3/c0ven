@@ -480,16 +480,6 @@ def test_served_preserves_check_environment(monkeypatch: pytest.MonkeyPatch, tmp
     assert not list(runner.out.glob("cache-*"))
 
 
-def test_dflash_head_is_part_of_the_baseline_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    monkeypatch.delenv("ENGINE_DFLASH_MXFP4_HEAD", raising=False)
-    default = parse_check(monkeypatch, tmp_path)
-    monkeypatch.setenv("ENGINE_DFLASH_MXFP4_HEAD", "1")
-    packed = parse_check(monkeypatch, tmp_path)
-    assert packed.key != default.key
-    with pytest.raises(check.Blocked, match="ENGINE_DFLASH_MXFP4_HEAD"):
-        default._gpu_env()  # pyright: ignore[reportPrivateUsage]
-
-
 def test_verification_one_card_mask_is_narrow_and_leaves_ordinary_checks_alone(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):

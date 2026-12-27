@@ -140,7 +140,6 @@ struct Model::MtpCard {
 struct Model::DfCard : shared::DflashCardBuffers<float, DF_LAYERS> {
   shared::DraftVocab::Slice vocab{};
   uint32_t *token_ids = nullptr;
-  uint8_t *mxfp4_head = nullptr;
   std::map<uint32_t, std::unique_ptr<ze::List>> ctx_lists;          // per width
   std::map<shared::DflashBlockKey, std::unique_ptr<ze::List>> block_lists;  // per (width, head width)
   std::map<shared::DflashBlockKey, uint64_t *> trace;               // the block lists' kernel times
