@@ -193,6 +193,19 @@ class TekkenTemplate:
         """Encode a conversation. Invalid efforts, content, roles or a template refusal raise TemplateFailed."""
         return self.prompt(c)[0]
 
+    def fim_ids(self, prefix: str, suffix: str | None = None) -> list[int]:
+        """Encode raw prefix text after BOS. A suffix, even empty, selects Tekken infilling.
+        Missing or misplaced controls raise TemplateFailed. Both strings are ordinary text."""
+        ids = [self._id("<s>")]
+        if suffix is not None:
+            before, after = self._id("[PREFIX]"), self._id("[SUFFIX]")
+            if (before, after) != (14, 16):
+                raise TemplateFailed("unexpected Tekken infilling controls")
+            # mistral-common v15 puts the suffix first. The model continues the prefix directly.
+            ids.extend((after, *encode(self.tokenizer, suffix), before))
+        ids.extend(encode(self.tokenizer, prefix))
+        return ids
+
     def prompt(self, c: Conversation) -> tuple[list[int], bool]:
         """Return the conversation IDs and whether the last non-whitespace output opens reasoning.
         Preserve trailing whitespace. Invalid inputs raise TemplateFailed as in ids."""

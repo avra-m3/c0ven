@@ -25,6 +25,7 @@ from frontend import generate as generate_module
 from frontend.app import KEEPALIVE, _kept_alive, create_app  # pyright: ignore[reportPrivateUsage]
 from frontend.model import Model
 from frontend.template import ChatTemplate, TextParts
+from frontend.tokenizer import encode
 from tests.helpers import BUDGET_TEMPLATE, LEVEL_TEMPLATE, TINY_TEMPLATE, FakeEngine, open_config
 
 CALL = "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call>"
@@ -58,6 +59,77 @@ def sse(text: str) -> list[tuple[str | None, Any]]:
         assert data is not None
         out.append((event, None if data == "[DONE]" else json.loads(data)))
     return out
+
+
+def test_text_completions_stream(client: TestClient, engine: FakeEngine):
+    engine.output = "\n   猫 <tool_call>\tEND!"
+    engine.reused = 1
+    body = {"prompt": "x = ", "stop": ["END"], "stream": True, "stream_options": {"include_usage": True}}
+    response = client.post("/v1/completions", json=body)
+    assert response.status_code == 200
+    assert engine.prompts == [encode(engine.tokenizer, "x = ")]
+    events = sse(response.text)
+    assert events.pop() == (None, None)
+    chunks = [data for _, data in events]
+    assert len({c["id"] for c in chunks}) == 1
+    assert all(c["object"] == "text_completion" and c["model"] == "tiny" for c in chunks)
+    usage = chunks.pop()
+    assert usage["choices"] == []
+    assert usage["usage"]["prompt_tokens_details"] == {"cached_tokens": 1}
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    assert "".join(c["choices"][0]["text"] for c in chunks) == "\n   猫 <tool_call>\t"
+    assert engine.stopped_early == 1
+
+
+def test_text_completions_budget(client: TestClient, engine: FakeEngine):
+    engine.max_context = 6
+    reply = client.post("/v1/completions", json={"prompt": "abcd", "max_tokens": 16})
+    assert reply.status_code == 200
+    assert reply.json()["choices"][0] == {"text": "He", "index": 0, "logprobs": None, "finish_reason": "length"}
+    assert engine.max_news == [2]
+    assert client.get("/metrics").json()["recent"][0]["api"] == "completions"
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"prompt": []},
+        {"prompt": ""},
+        {"prompt": None},
+        {"suffix": 42},
+        {"suffix": "unsupported"},
+        {"stop": ["one", 2]},
+        {"stream": "true"},
+        {"stream_options": False},
+        {"stream_options": {"include_usage": "false"}},
+        {"echo": True},
+        {"n": 2},
+        {"best_of": 2},
+        {"logprobs": 0},
+        {"max_tokens": 0},
+        {"max_tokens": 1.5},
+    ],
+)
+def test_invalid_text_completion(client: TestClient, engine: FakeEngine, fields: dict[str, Any]):
+    reply = client.post("/v1/completions", json={"prompt": "go", "stream": True, **fields})
+    assert reply.status_code == 400
+    assert not engine.prompts
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        rb'{"prompt":"\ud800","stream":true}',
+        rb'{"prompt":"go","suffix":"\udfff"}',
+        rb'{"prompt":"go","stop":["\ud800"]}',
+        b'{"prompt":"go","seed":1e999,"stream":true}',
+    ],
+)
+def test_unrepresentable_text_completion(client: TestClient, engine: FakeEngine, body: bytes):
+    reply = client.post("/v1/completions", content=body, headers={"content-type": "application/json"})
+    assert reply.status_code == 400
+    assert reply.json()["error"]["type"] == "invalid_request_error"
+    assert not engine.prompts
 
 
 def chat(client: TestClient, **body: object) -> Any:
