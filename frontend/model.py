@@ -137,8 +137,11 @@ def load(
 ) -> Model:
     if gguf_path is not None and _transformers(gguf_path):
         root = gguf_path if gguf_path.is_dir() else gguf_path.parent
-        kind = json.loads((root / "config.json").read_bytes()).get("model_type")
-        if kind not in ("qwen4_exp", "qwen4_moe"):
+        config: object = json.loads((root / "config.json").read_bytes())
+        if not isinstance(config, dict):
+            raise ValueError(f"{root / 'config.json'}: expected a JSON object")
+        kind = cast(dict[str, object], config).get("model_type")
+        if not isinstance(kind, str) or kind not in ("qwen4_exp", "qwen4_moe"):
             raise ValueError(f"unsupported safetensors checkpoint: {gguf_path}")
         qwen4 = kind == "qwen4_moe"
         assets = root / "tokenizer-compat" if qwen4 else root
@@ -154,7 +157,7 @@ def load(
                 raise ValueError(f"{gguf_path} needs {control} at id {rank}")
         source = (chat_template or assets / "chat_template.jinja").read_text()
         return Model(
-            name or root.name,
+            name or root.name or root.resolve().name or kind,
             tokenizer,
             ChatTemplate(source, qwen4=qwen4),
             _stop_ids(tokenizer),
