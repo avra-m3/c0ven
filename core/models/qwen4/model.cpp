@@ -227,7 +227,6 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   std::memset(rope_, 0, opt_.slots * sizeof(SlotRope));
   images_.resize(opt_.slots);
   blocks_.resize(opt_.slots);
-  slot_gen_.assign(opt_.slots, 0);
   kvs_to_.assign(opt_.slots, 0);
 
   tmax_ = std::min(opt_.prompt_chunk, opt_.max_ctx / 64 * 64);
@@ -436,13 +435,14 @@ void Model::load_cards(bool first) {
   for (auto &card : cards_) load_card(*card);
   if (tmax_)
     for (auto &card : cards_) load_prompt(*card);
-  load_vision(first);
+  load_vision();
   if (mtp_shape_)
     for (auto &card : cards_) load_mtp(*card);
   if (df_on_)
     for (auto &card : cards_) load_dflash(*card);
   load_experts(first);
   init_kv_host(first);
+  if (first && vision_.limit()) vision_.pack(*rt_, *host_pool_, opt_, slot_state_bytes());
   if (first) token_embedding_ = qwen_family::token_embedding(gguf_, *host_pool_, *reader_);
   ring_sync();
   miss_layers_.clear();
@@ -555,7 +555,7 @@ void Model::sleep() {
   evict_next_.clear();  // its victims stay cached; their pieces stay free positions
   next_copies_.clear();
   retired_.clear();
-  venc_slot_ = -1;  // the last image encoded is no slot's any more
+  vision_.unbind();
   for (auto &card : cards_) {
     for (auto &[w, ts] : card->trace) rt_->free(ts);
     if (card->df)

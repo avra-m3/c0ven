@@ -1517,6 +1517,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     opt.hugetlb_vision = (config->flags & ENGINE_CONFIG_HUGETLB_VISION) != 0;
     opt.kv_huge_bytes = config->kv_huge_bytes;
     opt.checkpoint_huge_bytes = config->checkpoint_huge_bytes;
+    opt.checkpoints = config->checkpoints;
     if (config->flags & ENGINE_CONFIG_LIMIT_HUGE_FALLBACK) opt.huge_fallback_bytes = config->huge_fallback_bytes;
     auto e = std::make_unique<engine_ctx>();
     e->test_clock = clock;

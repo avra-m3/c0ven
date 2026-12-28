@@ -19,6 +19,8 @@ from engine.models.shared.open_config import build_open_config
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from engine.models import ModelSetup
+
 
 def test_build_open_config_derives_plan_and_gates_ngram(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ENGINE_CPU_WORKERS", "12")
@@ -90,3 +92,21 @@ def test_all_models_support_kv_disk() -> None:
     assert nemo_setup.SUPPORTS_KV_DISK is True
     assert qwen4_setup.SUPPORTS_KV_DISK is True
     assert qwen4exp_setup.SUPPORTS_KV_DISK is True
+
+
+@pytest.mark.parametrize("adapter", [qwen4_setup, qwen4exp_setup])
+def test_vision_uses_only_spare_pages(adapter: ModelSetup) -> None:
+    options = PlanOptions(slots=1, context=4096, usable_vram=22 * GIB, host_memory=96 * GIB)
+    no_pool, _ = adapter.open_config(None, options)
+    assert not no_pool.hugetlb_vision
+    _, probe = adapter.open_config(None, replace(options, hugetlb_pool=128 * GIB))
+    spare = replace(options, hugetlb_pool=probe.arena_hugetlb_claim + GIB)
+    permitted, _ = adapter.open_config(None, spare)
+    assert permitted.hugetlb_vision
+    for reserved in (
+        replace(spare, ngram_hugetlb=GIB),
+        replace(spare, kv_hugetlb=GIB),
+        replace(spare, checkpoint_hugetlb=GIB),
+    ):
+        claimed, _ = adapter.open_config(None, reserved)
+        assert not claimed.hugetlb_vision
