@@ -1,7 +1,7 @@
 // A short shard must fail the batch on the caller, even when several pool workers read past its end.
 #include <unistd.h>
 
-#include "models/qwen4/expert_batch.h"
+#include "models/shared/qwen-family/expert_batch.h"
 #include "test_util.h"
 
 int main() {
@@ -14,7 +14,7 @@ int main() {
     unlink(path);
     engine::GgufTensor tensor{};
     const std::vector<uint32_t> experts(64, 0);
-    engine::qwen4::ExpertBatch batch;
+    engine::qwen_family::ExpertBatch batch;
     const uint64_t stride = 3 * batch.capacity(1);
     batch.buf = engine::aligned_buffer(experts.size() * stride);
     try {

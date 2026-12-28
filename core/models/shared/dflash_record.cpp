@@ -9,8 +9,8 @@ void DflashRecorder::record(ze::List &L, DflashHalfCard &D, uint32_t W, bool blo
   if (shape.layers != std::size(D.layers) || C > 2 || c >= C || !attn_heads || D.nq % attn_heads ||
       (local || remote ? !local || !remote || C != 2 : C > 1 && !staged))
     throw std::invalid_argument("incompatible DFlash 2 recorder geometry or exchange buffers");
-  auto df = [&](const char *name) { return lib.get(c, module, name); };
-  auto common = [&](const char *name) { return lib.get(c, W <= STEP_NARROW_ROWS ? "common_r8" : "common", name); };
+  auto df = [&](const char *name) { return lib.get(dev, module, name); };
+  auto common = [&](const char *name) { return lib.get(dev, W <= STEP_NARROW_ROWS ? "common_r8" : "common", name); };
   const uint32_t zero = 0, nq = D.nq, nkv = D.nkv, qd = nq * shape.head_dim, kd = nkv * shape.head_dim;
   const float one = 1.0f;
   DraftPlan *pl = block ? D.bplan : D.cplan;
