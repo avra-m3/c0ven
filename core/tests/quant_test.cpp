@@ -1,4 +1,4 @@
-// The engine's MXFP4 layout and the shared/quant.h table against the pinned ggml for ggml types: block sizes,
+// The engine's MXFP4 and MXFP8 layouts and the shared/quant.h table against the pinned ggml for ggml types: block sizes,
 // fields that cover each byte of a block once, the runs layout as a permutation of random blocks, and ggml's CPU dot
 // product, which computes the experts the cards miss (core/cpu/experts.cpp), against its dequantisation in double
 // precision: 1e-4 of the sum of |w x|. No card; the dot products need the CPU features the ggml build uses.
@@ -21,6 +21,19 @@
 using namespace engine;
 
 namespace {
+
+void check_mxfp8_runs() {
+  constexpr uint32_t t = QT_MXFP8;
+  static_assert(t == 257 && t >= GGML_TYPE_COUNT);
+  EXPECT(quant_block_values(t) == 32 && quant_block_bytes(t) == 33, "MXFP8 block");
+  EXPECT(quant_nfields(t) == 2 && quant_field_size(t, 0) == 32 && quant_field_size(t, 1) == 1, "MXFP8 fields");
+  EXPECT(quant_run_offset(t, 1, 2) == 64 && runs_bytes(t, 2) == 66, "MXFP8 scales after codes");
+  try {
+    ggml_type_bytes(t, 32);
+    EXPECT(false, "engine-only MXFP8 accepted as a GGUF type");
+  } catch (const std::runtime_error &) {
+  }
+}
 
 void check_mxfp4_runs() {
   constexpr uint32_t t = QT_MXFP4;
@@ -85,6 +98,7 @@ std::vector<double> act_values(ggml_type t, const uint8_t *row, int64_t K) {
 
 int main() {
   check_mxfp4_runs();
+  check_mxfp8_runs();
   const std::string missing = missing_cpu_features(ENGINE_CPU_FEATURES);
   if (missing.empty()) ggml_cpu_init();
   std::mt19937 rng(5);

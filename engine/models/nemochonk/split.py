@@ -134,4 +134,9 @@ def bytes_per_card(t: FileTensor, cards: int, pattern: str = LAYER_PATTERN) -> i
         raise ValueError(f"expected one or two cards, got {cards}")
     if not t.loaded or t.role.startswith("text.mxfp4."):
         return 0
-    return card_slice(t, 0, cards, pattern).nbytes
+    part = card_slice(t, 0, cards, pattern)
+    if t.role.endswith(".fp8.weight"):
+        if part.row_bytes % 64:
+            raise ValueError(f"split crosses an MXFP8 block: {t.name}")
+        return part.nbytes // 64 * 33
+    return part.nbytes

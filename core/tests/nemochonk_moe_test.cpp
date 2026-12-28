@@ -44,7 +44,6 @@ Residency weights(ze::Runtime &rt, bool share = false) {
   char path[] = "moe-test.XXXXXX";
   const int fd = mkstemp(path);
   EXPECT(fd >= 0 && !ftruncate(fd, Experts::slot_bytes), "create shard");
-  close(fd);
   struct File {
     const char *path;
     ~File() { unlink(path); }
@@ -54,6 +53,18 @@ Residency weights(ze::Runtime &rt, bool share = false) {
   std::vector<SplitTensor> split;
   w.tensors["norm"] = {QT_BF16, {1}, {0, 0, 2}, {}, {}};
   split.push_back({"norm", 1, 2, 2});
+  // Four blocks with distinct powers of two. Both split axes must keep code and scale together.
+  uint16_t values[128];
+  std::fill_n(values, 128, 0x3f80u);
+  const float scales[] = {1.f, 2.f, 4.f, 8.f};
+  EXPECT(pwrite(fd, values, sizeof(values), 2) == sizeof(values), "write projections");
+  EXPECT(pwrite(fd, scales, sizeof(scales), 258) == sizeof(scales), "write scales");
+  close(fd);
+  const DiskSpan scale{0, 258, 16};
+  w.tensors["cols"] = {QT_BF16, {2, 64}, {0, 2, 256}, {}, scale, SplitAxis::columns};
+  w.tensors["rows"] = {QT_BF16, {2, 64}, {0, 2, 256}, {}, scale, SplitAxis::rows};
+  split.push_back({"cols", 2, 64, 128});
+  split.push_back({"rows", 1, 128, 128});
   for (unsigned l = 0; l < Moe::layers; ++l) {
     plan.push_back({l, 0, 0, Router::experts});
     for (unsigned id = 0; id < Router::experts; ++id) {
@@ -69,6 +80,21 @@ Residency weights(ze::Runtime &rt, bool share = false) {
     }
   }
   return Residency(rt, w, plan, split, false, share);
+}
+
+void check_projections(const Residency &w) {
+  for (unsigned card : {0u, 1u}) {
+    const auto &trunk = card ? w.trunk1 : w.trunk;
+    for (bool columns : {false, true}) {
+      const auto *plane = trunk.at(columns ? "cols" : "rows");
+      for (unsigned block : {0u, 1u}) {
+        const auto i = columns ? 2 * block + card : 2 * card + block;
+        EXPECT(plane[64 + block] == 127 + i, "wrong scale for source block %u", i);
+        for (unsigned j = 0; j < 32; ++j)
+          EXPECT(plane[32 * block + j] == 0x38 - 8 * i, "wrong code for source block %u", i);
+      }
+    }
+  }
 }
 
 void capacity(ze::Runtime &rt, Router router, Residency &w) {
@@ -442,6 +468,7 @@ int main() {
   {
     ze::Runtime rt(2);
     auto w = weights(rt);
+    check_projections(w);
     w.release_device(rt);
     const auto live = regions.size();
     fail_upload = true;
@@ -455,6 +482,7 @@ int main() {
            "failed wake retained partial device state");
     w.reload_device(rt);
     EXPECT(!w.asleep() && w.trunk.contains("norm") && w.trunk1.contains("norm"), "wake retry lost trunk");
+    check_projections(w);
   }
   for (unsigned mask : {3, 1, 2, 0}) {
     poll_mask = mask;

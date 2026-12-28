@@ -33,9 +33,27 @@ uint16_t round_weight(uint16_t bits, int scale) {
   return sign | result;
 }
 
-}  // namespace
+// A rounded, nonzero BF16 significand is exact in one of the two E4M3FN ranges.
+uint8_t encode(uint16_t value, int scale) {
+  const auto sign = uint8_t((value >> 8) & 0x80);
+  if (!(value & 0x7fff)) return sign;
+  int exponent = (value >> 7) & 255;
+  int mantissa = value & 127;
+  if (exponent) {
+    mantissa += 128;
+  } else {
+    const int shift = 8 - int(std::bit_width(unsigned(mantissa)));
+    exponent = 1 - shift;
+    mantissa <<= shift;
+  }
+  const int biased = exponent - scale + 7;
+  // E4M3FN subnormals count units of 2^-9. Exponent 15 still has finite codes 0x78..0x7e.
+  if (biased <= 0) return uint8_t(sign | (mantissa >> (5 - biased)));
+  return uint8_t(sign | (biased << 3) | ((mantissa >> 4) & 7));
+}
 
-void mxfp8_roundtrip(std::span<uint8_t> bf16, std::span<const uint8_t> qscale) {
+template <class Store>
+void convert(std::span<const uint8_t> bf16, std::span<const uint8_t> qscale, Store store) {
   if (bf16.size() % 64 || qscale.size() != bf16.size() / 16)
     throw std::invalid_argument("expected one F32 scale per 32 BF16 weights");
   for (size_t pos = 0; pos < bf16.size(); pos += 64) {
@@ -47,10 +65,27 @@ void mxfp8_roundtrip(std::span<uint8_t> bf16, std::span<const uint8_t> qscale) {
     for (size_t i = pos; i < pos + 64; i += 2) {
       uint16_t weight;
       std::memcpy(&weight, bf16.data() + i, sizeof(weight));
-      weight = round_weight(weight, scale);
-      std::memcpy(bf16.data() + i, &weight, sizeof(weight));
+      store(i, round_weight(weight, scale), scale);
     }
   }
+}
+
+}  // namespace
+
+void mxfp8_roundtrip(std::span<uint8_t> bf16, std::span<const uint8_t> qscale) {
+  convert(bf16, qscale, [&](size_t i, uint16_t rounded, int) {
+    std::memcpy(bf16.data() + i, &rounded, sizeof(rounded));
+  });
+}
+
+void mxfp8_pack(std::span<const uint8_t> bf16, std::span<const uint8_t> qscale,
+                std::span<uint8_t> codes, std::span<uint8_t> scales) {
+  if (codes.size() != bf16.size() / 2 || scales.size() != bf16.size() / 64)
+    throw std::invalid_argument("invalid MXFP8 output sizes");
+  convert(bf16, qscale, [&](size_t i, uint16_t rounded, int scale) {
+    if (i % 64 == 0) scales[i / 64] = uint8_t(scale);
+    codes[i / 2] = encode(rounded, scale);
+  });
 }
 
 }  // namespace engine

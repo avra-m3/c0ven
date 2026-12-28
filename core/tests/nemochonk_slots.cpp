@@ -326,17 +326,21 @@ void cancellation(const SafetensorsSource &source) {
   ze::Library lib(rt);
   Residency weights(rt, w, plan);
   ze::List list(rt, 0, ze::List::immediate);
-  const uint16_t zero = 0, one = 0x3f80;
+  const uint16_t one = 0x3f80;
+  const uint8_t zero = 0, code = 0x38, scale = 127;
   // Zero queries and keys give 17 equal scores. Pass two V components through Wo:
   // one cancels in decode stripe order, the other verifies a live, nonzero output.
   for (auto name : {"wq.weight", "wk.weight", "wv.weight", "wo.weight"}) {
     const auto key = prefix + name;
-    auto *matrix = reinterpret_cast<uint16_t *>(weights.trunk.at(key));
+    require(weights.is_mxfp8(key), "expected a packed projection");
+    auto *matrix = weights.trunk.at(key);
     const auto &t = w.tensors.at(key);
-    list.fill(matrix, &zero, sizeof(zero), t.data.bytes);
+    const auto values = t.data.bytes / 2;
+    list.fill(matrix, &zero, sizeof(zero), values);
+    list.fill(matrix + values, &scale, sizeof(scale), values / 32);
     if (name[1] == 'v' || name[1] == 'o') {
-      list.copy(matrix, &one, sizeof(one));
-      list.copy(matrix + t.shape[1] + 1, &one, sizeof(one));
+      list.copy(matrix, &code, sizeof(code));
+      list.copy(matrix + t.shape[1] + 1, &code, sizeof(code));
     }
   }
   constexpr size_t width = MQA::E;

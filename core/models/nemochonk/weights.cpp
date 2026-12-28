@@ -187,8 +187,7 @@ static void bind_weights(Weights &result, bool draft, auto bind) {
     }
     add(a + "indexer.weights_proj.weight", {4, 3072});
     add(a + "indexer.wk.weight", {128, 3072});
-    // The indexer uses the original BF16 values. Discard the scale after validating it.
-    projection(a + "indexer.wq_b", 512, 3072, SplitAxis::whole).qscale.reset();
+    projection(a + "indexer.wq_b", 512, 3072, SplitAxis::whole);
     projection(a + "wk", 256, 3072, SplitAxis::whole);
     projection(a + "wo", 3072, 4096, SplitAxis::columns);
     projection(a + "wq", 4096, 3072, SplitAxis::rows);

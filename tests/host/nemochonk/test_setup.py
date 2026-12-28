@@ -197,8 +197,8 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
         model_memory(table, 1)
     memory = model_memory(table, 2)
     packed_head = (262_144 // 2) * (3072 // 32) * 17
-    assert memory.draft_per_card == 944_582_656 + packed_head
-    assert memory.weights_per_card == 5_203_248_384
+    assert memory.draft_per_card == 908_013_568 + packed_head
+    assert memory.weights_per_card == 4_593_763_584
     assert memory.prompt_staging_per_card == 10 * 3_342_336 // 2
     assert memory.checkpoint_bytes == 28_409_856 + 6144 + 4
     full = PlanOptions(cards=2, usable_vram=24 * GIB)
@@ -292,7 +292,8 @@ def test_text_plan(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _E
         _check_config(config, shards, inventory)
         assert plan.cards == cards
         assert plan.weights_per_card == sum(
-            t.nbytes if t.split == SplitKind.WHOLE else t.nbytes // cards
+            (t.nbytes // 64 * 33 if inventory[t.name].role == "text.fp8.weight" else t.nbytes)
+            // (1 if t.split == SplitKind.WHOLE else cards)
             for t in config.tensors
             if not inventory[t.name].role.startswith("text.mxfp4.")
         )
@@ -375,7 +376,7 @@ def test_split_page_classes(nano: Path, kv_tokens: int, pages: int):
 
 def test_draft_fit_suggestions(nano: Path):
     memory = model_memory(read_table(nano, draft=True), 2)
-    opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=16 * GIB, host_memory=24 * GIB)
+    opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=16 * GIB - 646_053_888, host_memory=24 * GIB)
     with pytest.raises(PlanError) as error:
         memory_plan(memory, opts)
     assert "--slots 5" in str(error.value)
@@ -386,14 +387,15 @@ def test_draft_fit_suggestions(nano: Path):
     half = memory_plan(memory, replace(opts, context=65_536))
 
     # The smaller draft score scratch must count too: the suggested context fits with no bytes to spare.
-    tight = replace(opts, usable_vram=16 * GIB - half.free_per_card)
+    assert opts.usable_vram is not None
+    tight = replace(opts, usable_vram=opts.usable_vram - half.free_per_card)
     assert memory_plan(memory, replace(tight, context=65_536)).free_per_card == 0
     with pytest.raises(PlanError, match="--context 65536"):
         memory_plan(memory, tight)
 
 
 def test_no_draft_advice_uses_text_reserves(nano: Path):
-    opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=17 * GIB, host_memory=24 * GIB)
+    opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=17 * GIB - 609_484_800, host_memory=24 * GIB)
     with pytest.raises(PlanError, match="610,894,526 B short"):
         open_config(nano, replace(opts, draft=False))
     with pytest.raises(PlanError, match="Options that fit") as error:
@@ -402,7 +404,9 @@ def test_no_draft_advice_uses_text_reserves(nano: Path):
 
 
 def test_short_context_advice(nano: Path):
-    opts = PlanOptions(slots=1, context=4096, cards=1, usable_vram=int(11.89 * GIB), host_memory=24 * GIB)
+    opts = PlanOptions(
+        slots=1, context=4096, cards=1, usable_vram=int(11.89 * GIB) - 1_194_590_208, host_memory=24 * GIB
+    )
     _, half = open_config(nano, replace(opts, context=2048))
     assert half.free_per_card == 13_300_177
     with pytest.raises(PlanError, match=r"7,671,343 B short.*--context 2048"):

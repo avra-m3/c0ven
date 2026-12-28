@@ -142,6 +142,12 @@ For logical shape `[R, C]`, `params.json` specifies packed MXFP4 routed experts
 corresponds to BF16 `[R, C]` weights with F32 `qscale_weight` `[R, C/32]`.
 No header declares an FP8 dtype. Both layouts include MTP.
 
+On each card the loader packs every BF16 projection with a `qscale_weight`, including
+`attention.indexer.wq_b`, as MXFP8. The card stores one E4M3FN byte per weight, then
+one UE8M0 scale byte per block of 32 weights. The loader rounds to nearest even
+and clamps magnitudes above 448 times the block scale. A column split keeps whole blocks.
+GGUF projections have no separate scales and stay in BF16.
+
 Run `uv run --no-config --no-project python tools/nemochonk_inventory.py` from the repository root.
 
 | Role | Dtype | Tensors | Payload bytes |

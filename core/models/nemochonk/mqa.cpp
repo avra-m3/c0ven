@@ -15,9 +15,8 @@ namespace {
 void project(ze::List &list, const MQA &m, const std::string &name, uint32_t rows, const uint32_t *counts,
              const uint32_t *ntok, uint32_t n, uint32_t k, const uint16_t *x, uint16_t *dest, float *scratch,
              bool draft_cell = false) {
-  auto *w = (m.card ? m.weights.trunk1 : m.weights.trunk).at(name);
-  project_bf16(list, m.lib, m.card, w, n, k, rows, counts, ntok, x,
-               dest ? nullptr : scratch, n, dest, scratch, 0u, nullptr, draft_cell);
+  project_weight(list, m.lib, m.weights, m.card, name, n, k, rows, counts, ntok, x,
+                 dest ? nullptr : scratch, n, dest, 0u, nullptr, draft_cell);
 }
 }  // namespace
 
@@ -124,7 +123,8 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   const auto prefix = layer_prefix(layer) + "attention.";
   const uint32_t *ntok = prompt ? &prompt->n : nullptr;
   auto kernel = [&](const char *name) { return lib.get(card, "attention_bf16", name); };
-  if (rows <= 8 && !ntok) {
+  if (rows <= 8 && !ntok && !weights.is_mxfp8(prefix + "wq.weight") &&
+      !weights.is_mxfp8(prefix + "wk.weight") && !weights.is_mxfp8(prefix + "wv.weight")) {
     const auto &trunk = card ? weights.trunk1 : weights.trunk;
     const uint32_t wgs = (q + 15u) / 16u + (D + 15u) / 16u + (D + 15u) / 16u;
     const uint32_t ksplit = layer == draft_layer ? 1u : 8u;
@@ -150,20 +150,17 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   }
   if (prompt && fp32_prompt) {
     // Keep PV in FP32 through Wo to avoid rounding the context and the mixer separately.
-    auto *wo = (card ? weights.trunk1 : weights.trunk).at(prefix + "wo.weight");
     for (uint32_t r = 0; r < rows; r += 8) {
       uint32_t n = std::min(8u, rows - r);
-      list.launch(lib.get(card, "common_r8", "matvec_bf16"),
-                  {wo, E, q, s.prompt_context + r * q, q, n, dual ? s.out + r * E : s.projection, E, 0u, 1.f, 16u},
-                  E / 4, 1, 1, 64);
+      project_f32(list, lib, weights, card, prefix + "wo.weight", E, q, n, s.prompt_context + r * q,
+                  dual ? s.out + r * E : s.projection);
       if (dual) continue;
       list.launch(lib.get(card, "common_r8", "to_bf16_rows"),
                   {s.projection, E, E, counts + r / 8, output + r * E}, E / 64, n, 1, 64);
     }
   } else if (dual && s.peer_out && (!prompt || !fp32_prompt)) {
-    auto *wo = (card ? weights.trunk1 : weights.trunk).at(prefix + "wo.weight");
-    project_bf16(list, lib, card, wo, E, q, rows, counts, ntok, s.context,
-                 s.out, E, nullptr, s.out, 0u, s.peer_out);
+    project_weight(list, lib, weights, card, prefix + "wo.weight", E, q, rows, counts, ntok, s.context,
+                   s.out, E, nullptr, 0u, s.peer_out);
   } else {
     project(list, *this, prefix + "wo.weight", rows, counts, ntok, E, q, s.context, dual ? nullptr : output,
             dual ? s.out : s.projection);

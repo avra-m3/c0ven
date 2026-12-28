@@ -213,7 +213,7 @@ int main() {
     EXPECT(w.type == QT_MXFP4 || w.type == QT_BF16 || w.type == QT_F32, "%s: unexpected type", name.c_str());
     EXPECT(w.scale.has_value() == (w.type == QT_MXFP4), "%s: wrong scale pairing", name.c_str());
     if (name.ends_with(".attention.indexer.wq_b.weight"))
-      EXPECT(!w.qscale, "%s: indexer must retain original BF16 values", name.c_str());
+      EXPECT(w.qscale, "%s: missing indexer query scale", name.c_str());
     ++counts[w.type];
     bytes[w.type] += w.data.bytes + (w.scale ? w.scale->bytes : 0);
   }
@@ -234,8 +234,7 @@ int main() {
       payload += s->bytes;
     }
   }
-  // The indexer scale is checked on input and discarded.
-  EXPECT(physical + 1 == 2081 && payload + 512 * 96 * 4 == 1878470656, "wrong draft inventory");
+  EXPECT(physical == 2081 && payload == 1878470656, "wrong draft inventory");
   EXPECT(draft.tensors.size() == weights.tensors.size() + 1049, "unexpected draft weight count");
   for (const auto &input : {(dir / "consolidated.safetensors.index.json").string(), weights.paths.back()}) {
     try {

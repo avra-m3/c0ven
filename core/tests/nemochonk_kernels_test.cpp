@@ -6,6 +6,8 @@
 #include <random>
 #include <vector>
 
+#include "activation.h"
+#include "load/mxfp8.h"
 #include "moe_tile.h"
 #include "nemochonk_reference.h"
 #include "step.h"
@@ -162,6 +164,60 @@ static void check_bf16(const char *what, size_t i, ggml_bf16_t got, ggml_bf16_t 
 
 static void near(const char *what, size_t count, const ggml_bf16_t *got, const ggml_bf16_t *want) {
   for (size_t i = 0; i < count; ++i) check_bf16(what, i, got[i], want[i]);
+}
+
+static void check_mxfp8(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+  constexpr uint32_t n = 71, k = 256, rows = 77, live = 5, stride = n + 1;
+  auto *w = noise(rt, n * k, 101), *x = noise(rt, rows * k, 102);
+  auto *packed = host<uint8_t>(rt, n * k + n * k / 32);
+  std::vector<float> scales(n * k / 32);
+  for (size_t i = 0; i < scales.size(); ++i) scales[i] = std::ldexp(1.f, int(i % 11) - 9);
+  const std::span source(reinterpret_cast<uint8_t *>(w), n * k * 2);
+  const std::span qscale(reinterpret_cast<const uint8_t *>(scales.data()), scales.size() * 4);
+  mxfp8_pack(source, qscale, {packed, n * k}, {packed + n * k, n * k / 32});
+  mxfp8_roundtrip(source, qscale);
+  auto *x32 = host<float>(rt, live * k);
+  for (uint32_t i = 0; i < live * k; ++i) x32[i] = ggml_bf16_to_fp32(x[i]) + 1e-4f;
+  auto *counts = host<uint32_t>(rt, 2);
+  counts[0] = live;
+  counts[1] = rows;
+  auto *mv = host<float>(rt, 8 * stride), *ordered = host<float>(rt, 8 * stride);
+  auto *prompt = host<float>(rt, rows * stride), *peer = host<float>(rt, rows * stride);
+  auto *hidden = host<ggml_bf16_t>(rt, rows * stride);
+  auto *wide = host<float>(rt, live * n);
+  const void *none = nullptr;
+  auto kernel = [&](const char *name) { return lib.get(0, "mxfp8", name); };
+  list.launch(kernel("gemm_mxfp8"), {packed, n, k, x, counts + 1, prompt, stride, none, peer, 0u},
+              (n + 63) / 64, (rows + 63) / 64, 1, 64);
+  list.launch(kernel("gemm_mxfp8"), {packed, n, k, x, counts + 1, none, stride, hidden, none, 3u},
+              (n + 63) / 64, (rows + 63) / 64, 1, 64);
+  for (uint32_t split : {1u, 8u})
+    list.launch(kernel("mv_mxfp8_ks"), {packed, n, k, x, counts, split == 1 ? ordered : mv, stride,
+                                        none, none, 0u, split}, (n + 15) / 16, 1, 1, 16 * split);
+  list.launch(kernel("matvec_mxfp8"), {packed, n, k, x32, live, wide}, (n + 3) / 4, 1, 1, 64);
+  list.synchronize();
+  std::vector<double> ref(rows * stride), ref32(live * n);
+  for (uint32_t t = 0; t < rows; ++t)
+    for (uint32_t c = 0; c < n; ++c) {
+      const auto i = t * stride + c;
+      for (uint32_t j = 0; j < k; ++j) {
+        const double weight = ggml_bf16_to_fp32(w[c * k + j]);
+        ref[i] += ggml_bf16_to_fp32(x[t * k + j]) * weight;
+        if (t < live) ref32[t * n + c] += x32[t * k + j] * weight;
+      }
+      EXPECT(prompt[i] == peer[i], "MXFP8 peer mismatch %u", i);
+      if (t < live) EXPECT(ordered[i] == prompt[i], "MXFP8 replay mismatch %u", i);
+      check_bf16("MXFP8 activation", i, hidden[i], ggml_fp32_to_bf16(softcapped_relu2(prompt[i])));
+    }
+  check_fp32("MXFP8 prompt", prompt, ref);
+  check_fp32("MXFP8 FP32 input", wide, ref32);
+  ref.resize(live * stride);
+  check_fp32("MXFP8 split", mv, ref);
+  EXPECT(mv[live * stride] == 0.f, "MXFP8 wrote beyond live rows");
+  for (void *p : {w, x, hidden}) rt.free(p);
+  for (void *p : {x32, mv, ordered, prompt, peer, wide}) rt.free(p);
+  rt.free(packed);
+  rt.free(counts);
 }
 
 // Both the single-reader kernel and the two-reader kernel with its second reader disabled.
@@ -466,6 +522,7 @@ int main() {
   for (uint32_t heads : {8u, 16u}) check_attention(rt, lib, list, heads);
   check_pack(rt, lib, list);
   check_connection(rt, lib, list);
+  check_mxfp8(rt, lib, list);
   check_projections(rt, lib, list, 16, 32);
   check_projections(rt, lib, list, 24, 72);
   check_gdp(rt, lib, list);

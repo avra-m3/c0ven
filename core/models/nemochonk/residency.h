@@ -79,6 +79,10 @@ class Residency {
   std::vector<ResidentExpert> draft_experts;  // optional, GPU slot == expert ID at every depth
   std::map<std::string, uint8_t *> trunk, trunk1;
   uint32_t dense_width;
+  bool is_mxfp8(const std::string &name) const {
+    const auto it = weight_tensors_.find(name);
+    return it != weight_tensors_.end() && it->second.qscale.has_value();
+  }
   bool split_host = false;  // two-card host experts are pre-split [card0 | card1] for contiguous DMA
   DiskBacking &backing() { return backing_; }
   const DiskBacking &backing() const { return backing_; }
@@ -98,7 +102,7 @@ class Residency {
 
  private:
   struct TrunkLayout {
-    uint64_t bytes = 0, stride = 0;
+    uint64_t bytes, stride, resident;  // unpacked slice and stride, then bytes on the card
   };
   void load_device(ze::Runtime &rt, bool first);
   bool asleep_ = false;

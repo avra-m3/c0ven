@@ -1,5 +1,7 @@
-// Unit tests for SafetensorsSource, DiskBacking (acquire + prefetch), and mxfp8_roundtrip.
+// Unit tests for SafetensorsSource, DiskBacking (acquire + prefetch), and MXFP8 packing.
+#include <algorithm>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -192,6 +194,30 @@ int test_disk_backing_and_prefetch(const fs::path &dir) {
   return 0;
 }
 
+int test_packing() {
+  // Decode every finite E4M3FN code independently, then recover its original byte.
+  std::vector<uint16_t> weights(256);
+  std::vector<float> scales(8);
+  for (int i = 0; i < 256; ++i) {
+    const int e = (i >> 3) & 15, m = i & 7, shift = i / 32 - 3;
+    scales[i / 32] = std::ldexp(1.f, shift);
+    const float value = std::ldexp(float((e ? 8 : 0) + m), shift + std::max(1, e) - 10);
+    weights[i] = f32_to_bf16(i < 128 ? value : -value);
+  }
+  const std::span source(reinterpret_cast<const uint8_t *>(weights.data()), weights.size() * 2);
+  const std::span qscale(reinterpret_cast<const uint8_t *>(scales.data()), scales.size() * 4);
+  std::vector<uint8_t> codes(256), exponents(8);
+  engine::mxfp8_pack(source, qscale, codes, exponents);
+  for (int i = 0; i < 256; ++i) {
+    // Values just past the finite range saturate without emitting a NaN.
+    if (codes[i] != i - ((i & 127) == 127)) return fail("wrong E4M3FN code");
+    if (exponents[i / 32] != 124 + i / 32) return fail("wrong UE8M0 scale");
+  }
+  codes.pop_back();
+  if (!throws_any([&] { engine::mxfp8_pack(source, qscale, codes, exponents); })) return fail("short MXFP8 codes");
+  return 0;
+}
+
 int test_mxfp8() {
   // Valid 32-weight block with scale = 2.0f (exponent 128).
   // E4M3FN max magnitude is 1.75 * 2^8 = 448; with scale 2.0 -> limit = 896.
@@ -247,6 +273,7 @@ int main() {
   int rc = test_safetensors_loader(tmp);
   if (!rc) rc = test_disk_backing_and_prefetch(tmp);
   if (!rc) rc = test_mxfp8();
+  if (!rc) rc = test_packing();
   fs::remove_all(tmp, ec);
   if (!rc) std::puts("PASS");
   return rc;

@@ -118,7 +118,7 @@ uint64_t GgufTensor::elements() const {
 uint64_t ggml_type_bytes(uint32_t type, uint64_t elements) {
   uint32_t bb = quant_block_bytes(type), bv = quant_block_values(type);
   if (type == kGgufMxfp4) { bb = 17; bv = 32; }
-  if (bb == 0 || type == QT_MXFP4)
+  if (bb == 0 || type == QT_MXFP4 || type == QT_MXFP8)
     throw std::runtime_error("ggml type " + std::to_string(type) + " is not read by the engine");
   if (elements % bv) throw std::runtime_error("element count is not a whole number of blocks");
   return elements / bv * bb;

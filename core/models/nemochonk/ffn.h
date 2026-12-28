@@ -16,7 +16,7 @@ struct FFN {
 
   struct Scratch {
     float *hidden;  // tile rows of the intermediate width
-    float *down;    // eight rows of E (mv_xmx_bf16 fallback)
+    float *down;    // eight rows of E for the FP32 hidden path
     uint16_t *hidden_bf16 = nullptr;  // separate tile required only for BF16 hidden
     uint32_t tile = 8;                // rows capacity of hidden / hidden_bf16 (multiple of 8)
     const uint32_t *ntok = nullptr;   // live rows per tile-sized chunk for prompt gemm_bf16
@@ -35,13 +35,9 @@ struct FFN {
   void record_partial_y2(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
                          const uint16_t *input, Scratch scratch, float *partial, float *peer_partial) const;
 
-  // One activated tile, n = *count in [1,8]. W2 is BF16 [E,width]; output is BF16 [n,E].
-  void record_w2(ze::List &list, const uint8_t *w2, uint32_t width, uint32_t n, const uint32_t *count,
-                 Scratch scratch, uint16_t *output) const;
-
  private:
   void tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, const uint32_t *counts,
-             const uint16_t *input, Scratch scratch, uint16_t *output, float *partial) const;
+             const uint16_t *input, Scratch scratch, uint16_t *output, float *partial, float *peer = nullptr) const;
 };
 
 }  // namespace engine::nemochonk

@@ -804,9 +804,12 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       else
         h.rms(q, n, d.residual, "mtp_norm_e", d.block);
       float *direct = nullptr;
-      if (n <= kRows && !replay) {
-        // Match the four K partitions used for the same pair in a full prompt.
-        if (lib.peer_access()) direct = lanes[1 - h.card].remote;
+      if (n <= kRows && !replay && lib.peer_access()) direct = lanes[1 - h.card].remote;
+      // Use four K partitions for the same pair in a full prompt and on replay.
+      if (h.weights.is_mxfp8("mtp_linear.weight")) {
+        project_mxfp8(q, lib, h.card, h.trunk().at("mtp_linear.weight"), E, E, n, d.counts, nullptr,
+                      d.block, d.partial, E, nullptr, 0u, direct, 4u);
+      } else if (n <= kRows && !replay) {
         const void *none = nullptr;
         q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16_ks"),
                  {h.trunk().at("mtp_linear.weight"), E, E, E, d.block, d.counts, d.partial, E, 0u, 1.f, 4u,
@@ -1607,6 +1610,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (!first && n) slots[s].admitted = true;
   }
   bool private_prefix_tail() const override { return !history.empty(); }
+  // Packed projections change saved state even with BF16 pages.
+  uint64_t checkpoint_layout() const override { return 0x20u | (!history.empty() ? 0x10u : 0u); }
   void unmap_pages(uint32_t s, uint32_t first) override {
     auto lock = audit_lock();
     require_awake();

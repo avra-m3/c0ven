@@ -28,7 +28,9 @@ constexpr uint64_t packed = 2 * (codes + scales);
 // Each part is a whole number of blocks. An unaligned start adds at most one block.
 static_assert(codes % DirectReader::kAlign == 0 && scales % DirectReader::kAlign == 0);
 constexpr uint64_t slot_bytes = packed + 4 * DirectReader::kAlign;
-constexpr uint64_t scratch_bytes = slice + slice / 16 + 2 * DirectReader::kAlign;
+// BF16 and F32 file reads plus their two packed output planes.
+constexpr uint64_t packed_offset = slice + slice / 16 + 2 * DirectReader::kAlign;
+constexpr uint64_t scratch_bytes = packed_offset + slice / 2 + slice / 64;
 static_assert(slots * packed <= slice);
 static_assert((packed / 2) % alignment == 0);
 static_assert(gib + layers * per_layer / (gib / packed) * (gib % packed) +
@@ -214,27 +216,35 @@ void load_trunk(DirectReader &reader, const Copies &copy, uint8_t *scratch, uint
       restore_trunk(weight, {src, input.bytes}, {out, n});
       src = out;
     }
+    // Source offsets and split strides count BF16 bytes for a scaled projection.
+    auto upload = [&](const uint8_t *plane, uint64_t base, uint64_t divisor) {
+      const auto size = n / divisor;
+      if (!part.stride) std::memcpy(stage, plane, size);
+      for (uint32_t card = 0; card < copy.size(); ++card) {
+        if (halves && pos / part.bytes != card) continue;
+        if (part.stride) gather_columns(stage, {plane, size}, part.stride / divisor, card);
+        const auto offset = (part.stride ? pos / 2 : pos % part.bytes) / divisor;
+        copy[card]->copy(dst[card] + base + offset, stage, part.stride ? size / 2 : size);
+        copy[card]->synchronize();
+      }
+    };
     if (weight.qscale) {
-      // Round in file order before gathering, so every block keeps its original scale.
       const auto &q = *weight.qscale;
       auto *buf = scratch + slice + DirectReader::kAlign;
       const auto *scale = reader.read(q.shard, q.offset + pos / 16, n / 16, buf);
-      auto *bf16 = scratch + (src - scratch);
+      auto *values = scratch + packed_offset;
+      auto *exponents = values + slice / 2;
       constexpr uint64_t piece = DirectReader::kPiece;
       static_assert(piece % 64 == 0 && slice % piece == 0);
-      // ReadPool catches malformed-block errors on the workers and rethrows on the caller.
       reader.pool().run((n + piece - 1) / piece, [&](uint64_t i) {
         const auto start = i * piece, bytes = std::min(piece, n - start);
-        mxfp8_roundtrip({bf16 + start, bytes}, {scale + start / 16, bytes / 16});
+        mxfp8_pack({src + start, bytes}, {scale + start / 16, bytes / 16},
+                   {values + start / 2, bytes / 2}, {exponents + start / 64, bytes / 64});
       });
-    }
-    if (!part.stride) std::memcpy(stage, src, n);
-    for (uint32_t card = 0; card < copy.size(); ++card) {
-      if (halves && pos / part.bytes != card) continue;
-      if (part.stride) gather_columns(stage, {src, n}, part.stride, card);
-      const auto offset = part.stride ? pos / 2 : pos % part.bytes;
-      copy[card]->copy(dst[card] + offset, stage, part.stride ? n / 2 : n);
-      copy[card]->synchronize();
+      upload(values, 0, 2);
+      upload(exponents, part.bytes / 2, 64);
+    } else {
+      upload(src, 0, 1);
     }
     pos += n;
   }
@@ -319,7 +329,6 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
   }
   const auto count = experts.size() + draft_experts.size();
   uint64_t payload = 0;
-  std::map<std::string, Layout> parts;
   for (const auto &[name, t] : w.tensors) {
     if (t.type == QT_MXFP4) continue;
     if ((t.type != QT_BF16 && t.type != QT_F32) || t.scale || t.shape.empty())
@@ -338,12 +347,15 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
       check_span(w, *t.qscale, bytes / 16, name);
     }
     const auto part = layout(descriptors, name, t);
-    payload += part.bytes;
-    parts.emplace(name, part);
+    if (t.qscale && (part.bytes % 64 || part.stride % 128))
+      throw std::invalid_argument(name + ": split crosses an MXFP8 block");
+    const uint64_t resident = t.qscale ? part.bytes / 64 * quant_block_bytes(QT_MXFP8) : part.bytes;
+    payload += resident;
+    trunk_parts_.emplace(name, TrunkLayout{part.bytes, part.stride, resident});
   }
-  if (parts.empty() || parts.size() + count * 2 != w.tensors.size())
+  if (trunk_parts_.empty() || trunk_parts_.size() + count * 2 != w.tensors.size())
     throw std::runtime_error("incomplete Nano weight coverage");
-  if (cards == 2 && descriptors.size() != parts.size() + count * 4)
+  if (cards == 2 && descriptors.size() != trunk_parts_.size() + count * 4)
     throw std::invalid_argument("unexpected Nano split tensor");
 
   cards_ = cards;
@@ -352,7 +364,6 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
   expert_strides_ = strides;
   layer_plans_ = plan;
   weight_tensors_ = w.tensors;
-  for (const auto &[name, part] : parts) trunk_parts_.emplace(name, TrunkLayout{part.bytes, part.stride});
   load_device(rt, true);
 }
 
@@ -412,7 +423,7 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
     auto end = it;
     uint64_t size = 0;
     while (end != trunk_parts_.end()) {
-      const auto n = padded(end->second.bytes);
+      const auto n = padded(end->second.resident);
       if (size && size + n > gib) break;
       size += n;
       ++end;
@@ -426,7 +437,7 @@ void Residency::load_device(ze::Runtime &rt, bool first) {
       if (cards == 2) trunk1.emplace(name, dst[1]);
       load_trunk(reader_, copy, scratch.get(), stage.get(), weight_tensors_.at(name), Layout{part.bytes, part.stride},
                  dst);
-      for (uint32_t card = 0; card < cards; ++card) dst[card] += padded(part.bytes);
+      for (uint32_t card = 0; card < cards; ++card) dst[card] += padded(part.resident);
     }
   }
   for (uint32_t card = 0; card < cards; ++card)

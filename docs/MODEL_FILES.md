@@ -273,7 +273,8 @@ keep these files in one directory and give `--model` the directory, the index or
 | `params.json` | the model's sizes, which the engine checks at load |
 | `tekken.json` | the tokenizer; the chat template is built in |
 
-The [inventory](model/nemochonk_inventory.md) lists the tensors. For indexed weights, the
+The [inventory](model/nemochonk_inventory.md) lists the tensors and the MXFP8 projection layout on each card.
+For indexed weights, the
 [shape checks](adr/0128-nano-shape.md) accept smaller dense layers and vocabularies. The Tekken
 vocabulary must match the embedding table. DFlash needs the original vocabulary and layer order.
 

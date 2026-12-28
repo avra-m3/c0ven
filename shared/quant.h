@@ -34,11 +34,14 @@
 
 // Engine only. Each byte holds consecutive E2M1 codes, low nibble first. ggml's MXFP4 pairs the two block halves.
 #define QT_MXFP4 256
+// Engine only. 32 E4M3FN code bytes followed by 1 UE8M0 scale byte per 32-value block.
+#define QT_MXFP8 257
 
 // Values per block.
 SHARED_FN u32 quant_block_values(u32 t) {
   switch (t) {
-    case QT_Q4_0: case QT_Q5_0: case QT_Q5_1: case QT_Q8_0: case QT_Q8_1: case QT_IQ4_NL: case QT_MXFP4: return 32;
+    case QT_Q4_0: case QT_Q5_0: case QT_Q5_1: case QT_Q8_0: case QT_Q8_1: case QT_IQ4_NL: case QT_MXFP4: case QT_MXFP8:
+      return 32;
     case QT_Q2_0: return 64;
     case QT_Q2_K: case QT_Q3_K: case QT_Q4_K: case QT_Q5_K: case QT_Q6_K: case QT_Q8_K:
     case QT_IQ1_S: case QT_IQ1_M: case QT_IQ2_XXS: case QT_IQ2_XS:
@@ -53,6 +56,7 @@ SHARED_FN u32 quant_block_bytes(u32 t) {
     case QT_F32: return 4;
     case QT_F16: case QT_BF16: return 2;
     case QT_MXFP4: return 17;
+    case QT_MXFP8: return 33;
     case QT_Q4_0: return 18;
     case QT_Q5_0: return 22;
     case QT_Q5_1: return 24;
@@ -85,7 +89,7 @@ SHARED_FN u32 quant_nfields(u32 t) {
     case QT_IQ4_XS: case QT_Q3_K: case QT_Q5_K: case QT_Q6_K: return 4;
     case QT_IQ1_S: case QT_IQ1_M: case QT_IQ2_XS: case QT_IQ3_XXS:
     case QT_Q2_K: case QT_Q4_K: case QT_Q5_0: case QT_Q5_1: return 3;
-    case QT_IQ2_XXS: case QT_IQ4_NL: case QT_Q2_0: case QT_Q4_0: case QT_Q8_0: case QT_MXFP4: return 2;
+    case QT_IQ2_XXS: case QT_IQ4_NL: case QT_Q2_0: case QT_Q4_0: case QT_Q8_0: case QT_MXFP4: case QT_MXFP8: return 2;
     default: return 1;
   }
 }
@@ -96,6 +100,11 @@ SHARED_FN u32 quant_field_(u32 t, u32 f) {
     case QT_MXFP4: {
       // Safetensors stores packed codes and E8M0 scales in separate tensors, one plane per run.
       const u32 v[2] = {(0u << 8) | 16, (16u << 8) | 1};
+      return v[f];
+    }
+    case QT_MXFP8: {
+      // 32 E4M3FN code bytes followed by 1 UE8M0 scale byte per 32-value block.
+      const u32 v[2] = {(0u << 8) | 32, (32u << 8) | 1};
       return v[f];
     }
     case QT_IQ2_S: {  // qs (grid index low bits), signs, qh, scales, d
