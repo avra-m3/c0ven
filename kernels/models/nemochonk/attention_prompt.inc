@@ -15,7 +15,8 @@ REQD_SG __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void p_attn_xmx(__global const ushort *qt, __global const uint *pt, __global const ushort *kh,
                          __global const ushort *vh, uint nq, uint hp, uint nkv, __global const uint *cells_all,
                          __global const uint *ncells, __global const PromptPlan *pp, __global ushort *o16,
-                         uint npp, uint height) {
+                         uint npp, uint height,
+                          __global const ushort *host_k, __global const ushort *host_v, uint resident) {
   __local ushort qs_pair[8][16 * 128]; // 32 KiB SLM total (8 pairs x 4 KiB)
   const uint sg = get_sub_group_id(), pair = sg >> 1, d_half = sg & 1u, lane = sg_lane();
   const uint hg = hp / 8u, rows = 8u / hg;
@@ -59,7 +60,7 @@ __kernel void p_attn_xmx(__global const ushort *qt, __global const uint *pt, __g
       __attribute__((opencl_unroll_hint)) for (uint u = 0; u < 2; u++) {
         cell[u] = valid[u] ? cell[u] : first;
         if (pass == 1u) {
-          runs[u] = sub_group_all(valid[u]);
+          runs[u] = sub_group_all(valid[u] && cell[u] < resident);
           __attribute__((opencl_unroll_hint)) for (uint g = 0; g < 4; g++) {
             g0[u][g] = sub_group_broadcast(cell[u], 4u * g);
             runs[u] = runs[u] && sub_group_broadcast(cell[u], 4u * g + 1u) == g0[u][g] + 1u &&
@@ -68,7 +69,7 @@ __kernel void p_attn_xmx(__global const ushort *qt, __global const uint *pt, __g
           }
           whole[u] = runs[u] && sub_group_all(cell[u] == g0[u][0] + lane);
         }
-        __global const uint *kr = (__global const uint *)(kh + ((ulong)cell[u] * nkv + c) * ATT_D);
+        __global const uint *kr = (__global const uint *)(nano_kv(kh, host_k, resident, cell[u]) + c * ATT_D);
         float8 s0 = 0, s1 = 0;
         __attribute__((opencl_unroll_hint)) for (uint k = 0; k < ATT_D / 16u; k += 4) {
           int8 b0 = as_int8(vload8(0, kr + 8u * (k + 0)));
@@ -125,7 +126,7 @@ __kernel void p_attn_xmx(__global const ushort *qt, __global const uint *pt, __g
             ushort r[16][4]; \
             __attribute__((opencl_unroll_hint)) for (uint k = 0; k < 16; k++) { \
               uint ck = sub_group_broadcast(cell[u_idx], k); \
-              ushort4 v = intel_sub_group_block_read_us4((__global const ushort *)(vh + ((ulong)ck * nkv + c) * ATT_D) + d_base + 64u * qh); \
+              ushort4 v = intel_sub_group_block_read_us4((__global const ushort *)(nano_kv(vh, host_v, resident, ck) + c * ATT_D) + d_base + 64u * qh); \
               r[k][0] = v.s0; r[k][1] = v.s1; r[k][2] = v.s2; r[k][3] = v.s3; \
             } \
             __attribute__((opencl_unroll_hint)) for (uint j = 0; j < 4; j++) { \
@@ -163,7 +164,8 @@ REQD_SG __attribute__((reqd_work_group_size(256, 1, 1)))
 __kernel void p_attn_fp32(__global const ushort *qt, __global const uint *pt, __global const ushort *kh,
                           __global const ushort *vh, uint nq, uint hp, uint nkv, __global const uint *cells_all,
                           __global const uint *ncells, __global const PromptPlan *pp, __global float *out,
-                          uint npp) {
+                          uint npp,
+                          __global const ushort *host_k, __global const ushort *host_v, uint resident) {
   __local ushort qs_all[16][16 * 128];  // 64 KiB per work-group
   const uint hg = hp / 8u, sg = get_sub_group_id(), rows = get_num_sub_groups() / hg;
   const uint t = rows * get_group_id(1) + sg / hg, h0 = 8u * (sg % hg), lane = sg_lane();
@@ -188,7 +190,7 @@ __kernel void p_attn_fp32(__global const ushort *qt, __global const uint *pt, __
       valid[u] = i0 + 16u * u + lane < n;
       uint cid = cells[valid[u] ? i0 + 16u * u + lane : i0];
       cell[u] = kv_cell(kv_page(pt, npp, pp->slot, cid), cid);
-      __global const uint *kr = (__global const uint *)(kh + ((ulong)cell[u] * nkv + c) * ATT_D);
+      __global const uint *kr = (__global const uint *)(nano_kv(kh, host_k, resident, cell[u]) + c * ATT_D);
       float8 s0 = 0, s1 = 0;
       __attribute__((opencl_unroll_hint)) for (uint k = 0; k < ATT_D / 16u; k += 4) {
         int8 b0 = as_int8(vload8(0, kr + 8u * (k + 0))), b1 = as_int8(vload8(0, kr + 8u * (k + 1)));
@@ -219,7 +221,7 @@ __kernel void p_attn_fp32(__global const ushort *qt, __global const uint *pt, __
       for (uint k = 0; k < 16u; k++) {
         const uint ck = sub_group_broadcast(cell[u], k);
         const float8 p = intel_sub_group_shuffle(pu, k);
-        __global const ushort *v = vh + ((ulong)ck * nkv + c) * ATT_D + lane;
+        __global const ushort *v = nano_kv(vh, host_v, resident, ck) + c * ATT_D + lane;
         o0 = fma(p, (float8)bf16_to_f32(v[  0]), o0); o1 = fma(p, (float8)bf16_to_f32(v[ 16]), o1);
         o2 = fma(p, (float8)bf16_to_f32(v[ 32]), o2); o3 = fma(p, (float8)bf16_to_f32(v[ 48]), o3);
         o4 = fma(p, (float8)bf16_to_f32(v[ 64]), o4); o5 = fma(p, (float8)bf16_to_f32(v[ 80]), o5);

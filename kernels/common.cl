@@ -522,7 +522,7 @@ __kernel void swiglu(__global const float *g, __global const float *u, __global 
   if (i < n) out[i] = SWIGLU(g[i], u[i]);
 }
 
-#if STEP_ROWS == 8 && !defined(ENGINE_HPG)
+#if STEP_ROWS == 8
 static inline float mv_dec_post(float v, uint mode, float scale) {
   v *= scale;
   if (mode == 1u) return silu(v);
@@ -531,30 +531,30 @@ static inline float mv_dec_post(float v, uint mode, float scale) {
   return v;
 }
 
-// Small-SLM (4 KB vs 32 KB) split-K Xe2 decode BF16 XMX matvec (rows <= 8).
+// Split-K BF16 matvec. Two 8-lane XMX groups share a K slice on Xe-HPG.
 // ksplit <= 8 (K / ksplit a multiple of 16), groups ceil(N / 16), local 16 * ksplit.
-// 2x K-unrolled to keep two 2D block loads in flight per sub-group.
 static inline void mv_xmx_bf16_ks_body(__global const ushort *W, uint N, uint K, uint ldw, __global const ushort *xb,
                                        uint ntok, __global float *y, uint y_stride, uint mode, float scale,
                                        uint ksplit, __global ushort *yb, uint yb_stride,
                                        __global float *y2, uint n0,
                                        __local float red[8][8][16]) {
-  const uint lane = sg_lane(), kq = sg_id();
+  const uint lane = get_local_id(0) % 16u, kq = get_local_id(0) / 16u;
+  const uint col = n0 + (lane - sg_lane());
   const uint kc = K / ksplit, k0 = kq * kc, kend = k0 + kc;
   float8 acc = (float8)0.0f;
   uint k = k0;
   for (; k + 32u <= kend; k += 32u) {
-    const int8 b0 = xmx_load_b(W, K, N, ldw, k, n0);
+    const int8 b0 = xmx_load_b(W, K, N, ldw, k, col);
     const xmx_a_t a0 = xmx_load_a8(xb, K, ntok, k, 0u);
-    const int8 b1 = xmx_load_b(W, K, N, ldw, k + 16u, n0);
+    const int8 b1 = xmx_load_b(W, K, N, ldw, k + 16u, col);
     const xmx_a_t a1 = xmx_load_a8(xb, K, ntok, k + 16u, 0u);
-    acc = xmx_dpas_bf16(a0, b0, acc);
+    acc = xmx_dpas_bf16_first(a0, b0, acc);
     acc = xmx_dpas_bf16(a1, b1, acc);
   }
   if (k < kend) {
-    const int8 b = xmx_load_b(W, K, N, ldw, k, n0);
+    const int8 b = xmx_load_b(W, K, N, ldw, k, col);
     const xmx_a_t a = xmx_load_a8(xb, K, ntok, k, 0u);
-    acc = xmx_dpas_bf16(a, b, acc);
+    acc = xmx_dpas_bf16_first(a, b, acc);
   }
   float r[8];
   vstore8(acc, 0, r);
