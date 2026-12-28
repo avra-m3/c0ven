@@ -240,9 +240,7 @@ The [inventory](model/nemochonk_inventory.md) lists the tensors.
 
 - It runs on one or two cards. The draft layer is used on two cards only; one card decodes one token a step.
 - `--context` is a multiple of 4 up to 131,072, which is also the default.
-- KV stays on the cards without a host copy. Expert placement is fixed, so unused KV memory stays with the
-  cache. `--kv-disk` is refused.
-- `--sleep-mode` is `exit`, and `keep` is refused.
+- KV stays on the cards without a host copy. A checkpoint can spill to the [disk tier](CACHING.md#the-disk-tier).
 - It reads text only. The engine does not load the checkpoint's image weights.
 - Nano rejects tool definitions, tool calls and tool results.
 - The chat template accepts `low`, `high` and `max` reasoning effort. `off` and `none` select `low` and do

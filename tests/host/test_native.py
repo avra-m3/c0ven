@@ -667,7 +667,7 @@ def test_private_tail_requirement_comes_from_the_model_on_open_and_wake():
     assert engine.wake().private_prefix_tail
 
 
-def test_private_tail_model_cannot_use_a_disk_tier(tmp_path: Path):
+def test_private_tail_model_cannot_use_an_ordinary_disk_tier(tmp_path: Path):
     engine = NativeEngine(core=FakeCore(private_prefix_tail=True))
     facts = engine.open(replace(open_config(), shard_paths=("m.gguf",)))
     disk = DiskTier(tmp_path, "t", 2**30, facts=replace(facts, private_prefix_tail=False))
@@ -676,7 +676,7 @@ def test_private_tail_model_cannot_use_a_disk_tier(tmp_path: Path):
     assert exc.value.code is ErrorCode.INVALID_ARGUMENT
 
 
-def test_private_tail_disk_request_fails_before_ready_or_scanning_files(tmp_path: Path):
+def test_private_tail_disk_request_opens_a_separate_folder(tmp_path: Path):
     out = io.StringIO()
     status = process.serve(
         NativeEngine(core=FakeCore(private_prefix_tail=True)),
@@ -687,11 +687,9 @@ def test_private_tail_disk_request_fails_before_ready_or_scanning_files(tmp_path
         stdout=out,
         disk=lambda facts: DiskTier(tmp_path, "t", 2**30, facts=facts),
     )
-    assert status == 1
-    (line,) = out.getvalue().splitlines()
-    assert line.startswith("ERR - ")
-    assert "--kv-disk" in line
-    assert "private prefix tail" in line
+    assert status == 0
+    assert "READY " in out.getvalue()
+    assert (tmp_path / "t-next").is_dir()
     assert not (tmp_path / "t").exists()
 
 

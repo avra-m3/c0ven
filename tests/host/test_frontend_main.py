@@ -36,7 +36,7 @@ def test_the_native_engine_gets_the_architecture_and_the_table_cache():
 def test_nano_cli(tmp_path: Path):
     for path in (tmp_path, tmp_path / "consolidated.safetensors.index.json", tmp_path / "a.safetensors"):
         args = parse_args(["--model", str(path)])
-        assert (args.context, args.sleep_mode) == (131_072, "exit")
+        assert (args.context, args.sleep_mode) == (131_072, "keep")
         argv = engine_argv(args, "nemochonk")
         assert argv[argv.index("--model") + 1] == str(path)
         assert argv[argv.index("--arch") + 1] == "nemochonk"
@@ -44,24 +44,22 @@ def test_nano_cli(tmp_path: Path):
     base = ["--model", str(tmp_path)]
     assert "--no-draft" in engine_argv(parse_args([*base, "--no-draft"]), "nemochonk")
     assert parse_args([*base, "--context", "4096", "--sleep-mode", "exit"]).context == 4096
-    for option, value in (("--context", "131073"), ("--sleep-mode", "keep"), ("--kv-disk", "/tmp/kv")):
-        with pytest.raises(SystemExit) as exc:
-            parse_args([*base, option, value])
-        assert exc.value.code == 2
+    with pytest.raises(SystemExit) as exc:
+        parse_args([*base, "--context", "131073"])
+    assert exc.value.code == 2
+    args = parse_args([*base, "--sleep-mode", "keep", "--kv-disk", "/tmp/kv", "--kv-disk-gib", "5"])
+    forwarded = process.parse_args(engine_argv(args, "nemochonk")[3:])
+    assert (args.sleep_mode, forwarded.kv_disk, forwarded.kv_disk_gib) == ("keep", Path("/tmp/kv"), 5.0)
 
 
 @pytest.mark.parametrize(
     "forwarded", [["--engine-arg=--kv-disk=/tmp/kv"], ["--engine-arg=--kv-disk", "--engine-arg=/tmp/kv"]]
 )
-def test_nano_rejects_forwarded_disk_kv(tmp_path: Path, forwarded: list[str], capsys: pytest.CaptureFixture[str]):
-    args = parse_args(["--engine-backend", "mock", "--arch", "nemochonk", *forwarded])
-    forwarded_args = process.parse_args(engine_argv(args)[3:])
+def test_nano_accepts_forwarded_disk_kv(tmp_path: Path, forwarded: list[str]):
+    args = parse_args(["--model", str(tmp_path), "--start", "asleep", *forwarded])
+    forwarded_args = process.parse_args(engine_argv(args, "nemochonk")[3:])
     assert forwarded_args.arch == "nemochonk"
     assert forwarded_args.kv_disk == Path("/tmp/kv")
-    with pytest.raises(SystemExit) as exc:
-        parse_args(["--model", str(tmp_path), "--start", "asleep", *forwarded])
-    assert exc.value.code == 2
-    assert "Nano does not support --kv-disk" in capsys.readouterr().err
 
 
 def test_the_mock_engine_has_no_model_file():

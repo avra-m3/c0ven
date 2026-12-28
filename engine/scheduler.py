@@ -55,7 +55,7 @@ from engine.api.interface import (
     prefix_key,
 )
 from engine.seqstate.checkpoints import Checkpoint
-from engine.seqstate.disk import BLOCK, BLOCK_PAGES, MIN_TOKENS, Chain, DiskTier, Entry, chain_of, storable
+from engine.seqstate.disk import BLOCK_PAGES, MIN_TOKENS, Chain, DiskTier, Entry, storable
 from engine.seqstate.manager import SeqState, pages_for
 from engine.timing import STRETCH, CostModel, short_rows, whole_rows
 
@@ -178,7 +178,7 @@ class Scheduler:
         disk: DiskTier | None = None,
     ) -> None:
         if disk is not None:
-            DiskTier.check_supported(facts)
+            disk.check_supported(facts)
         self.engine = engine
         self.facts = facts
         self.options = options or SchedulerOptions()
@@ -360,7 +360,7 @@ class Scheduler:
             entry = None
             if self.disk is not None and self.state.free_slots and len(r.key) > max(MIN_TOKENS, have + 1):
                 if r.chain is None:
-                    r.chain = chain_of(r.key)
+                    r.chain = self.disk.chain(r.key)
                 entry = self.disk.longest_prefix(r.key, r.chain)
                 if entry is not None and entry.length <= have:
                     entry = None
@@ -452,7 +452,7 @@ class Scheduler:
         """Read a disk entry into a checkpoint, with pages for its unshared positions, when the full request of
         `total_cells` fits; admission then restores it. None if the pools have no room or a file is refused."""
         assert self.disk is not None
-        shared_blocks = len(keep.tokens) // BLOCK if keep is not None else 0
+        shared_blocks = self.disk.shared_blocks(len(keep.tokens)) if keep is not None else 0
         with self.disk.hold(entry):  # room-making writes evicted checkpoints, and the cap must leave this entry
             ck = self.state.take_pages_for(tokens, keep, total_cells, shared_blocks * BLOCK_PAGES)
             self._flush_drops()  # an evicted checkpoint's id may be this one's, or room-making dropped one

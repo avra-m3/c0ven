@@ -201,10 +201,11 @@ a time, so that a drop under load usually finds its checkpoint written already
 full, since their checkpoints are still in memory, and none is written when it would push out a checkpoint that is
 only on disk.
 
-The server refuses `--kv-disk` when the model needs a private copy of the last prefix page even when full
-(`private_prefix_tail`). A block's last cell can then depend on the next token, which the block's name leaves out.
+For a model whose last cell depends on the next token, such as Nano with its draft layer, the block name
+includes that next token. The last block of a checkpoint that ends exactly on a block boundary stays in its
+own tail file. See [ADR-0112](adr/0112-disk-block-successor.md).
 
-A checkpoint on disk is its running state, 118 MB, and its part of the token cache, 16,224 bytes a token, in files.
+For Flash-Next a checkpoint on disk is its running state, 118 MB, and its part of the token cache, 16,224 bytes a token, in files.
 The token cache's part is cut into blocks of 1,024 tokens, each named by the tokens up to its end, so the checkpoints
 of one conversation share the blocks of the beginning they share, and each block is written once. A 100K-token
 checkpoint is about 1.8 GB on disk (*estimate*: 102,400 tokens at 16,224 bytes a token plus 118 MB of running state),
