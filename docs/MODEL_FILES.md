@@ -74,12 +74,13 @@ For GGUF files, `--model` takes the path of any shard. From that path the engine
 | The other shards | beside it, by name | - |
 | The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else [MTP](#the-mtp-layer) in the model, a companion GGUF or `mtp/`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<path>`; `--engine-arg=--no-draft` decodes without it |
 | The image encoder | Qwen: the only `mmproj-*.gguf` beside the model. [Nano](#nemochonk-nano): the named companion | `--engine-arg=--vision=<path>`; `--engine-arg=--no-vision` reads no images |
-| The tokenizer and chat template | the GGUF's metadata | `--tokenizer <tokenizer.json>`, `--chat-template <chat_template.jinja>` |
+| The tokenizer and chat template | the GGUF's metadata, except for [Nano's built-in template](#nemochonk-nano) | `--tokenizer <file>`, `--chat-template <chat_template.jinja>` |
 
 Without `--tokenizer`, the front end builds the tokenizer from the GGUF's vocabulary, merges and token types, with
 the pre-tokenizer that `tokenizer.ggml.pre` names. `qwen35` (Flash-Next) uses NFC normalization. `qwen4` uses the
 same splits without normalization and takes a whole piece when it is in the vocabulary. `joyai-llm` uses DeepSeek-V3's
-splits without normalization. For other values or a missing key, give the model's `tokenizer.json`.
+splits without normalization. Nano needs `tekken-num3` or a matching `tekken.json` supplied with `--tokenizer`.
+For other models with an unknown or missing key, give the model's `tokenizer.json`.
 
 A missing drafter or encoder is not an error: the engine runs without it. The core takes a directory that holds
 `model.safetensors` and `config.json` as DFlash 2's and any other as the MTP layer's. It refuses a directory that
