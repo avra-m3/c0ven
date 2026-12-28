@@ -1,4 +1,4 @@
-# ADR-0129: verify one linear draft per slot
+# ADR-0130: verify one linear draft per slot
 
 **Status:** draft. Supersedes [ADR-0095](0095-terminal-sibling.md) and [ADR-0096](0096-spare-terminal-row.md).
 **Revisit when:** a serving benchmark shows a throughput gain from branching at the same output quality.
