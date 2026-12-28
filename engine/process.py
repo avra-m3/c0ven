@@ -33,7 +33,7 @@ from typing import TextIO, cast
 import protocol
 from engine import fit, host
 from engine.api import abi
-from engine.api.interface import CORE_RESERVE, Engine, EngineError, EngineFacts, Image, OpenConfig
+from engine.api.interface import Engine, EngineError, EngineFacts, Image, OpenConfig
 from engine.memory_plan import (
     GIB,
     MemoryPlan,
@@ -296,7 +296,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--card-memory",
         type=float,
         help="GiB of each card the engine may use at most, for a card that also drives a display or that another"
-        " program uses; the core leaves the rest free. Default: all of the smallest used card",
+        " program uses; the core leaves the rest free. Default: all reported memory on each card",
     )
     p.add_argument("--table-cache", type=Path, help="a directory that keeps the model's tensor table between starts")
     p.add_argument(
@@ -319,6 +319,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("give --model or --arch")
     if not (math.isfinite(args.kv_disk_gib) and args.kv_disk_gib > 0):
         p.error("--kv-disk-gib must be a positive number")
+    if args.card_memory is not None and not 1 <= args.card_memory * GIB < 1 << 64:
+        p.error("--card-memory must be positive and fit in uint64 bytes")
     return args
 
 
@@ -608,20 +610,10 @@ def serve(
 
 
 def card_memory(reported: list[int], limit_gib: float | None) -> int | None:
-    """The memory the plan gives each card: the smallest card's, or `--card-memory` when that is less (the core keeps
-    to it through card_reserve). None: no cards were read and no limit is set."""
+    """The smallest reported card in bytes, capped at limit_gib. None: no cards read and no limit set."""
     limit = round(limit_gib * GIB) if limit_gib is not None else None
     sizes = [*reported, *([limit] if limit is not None else [])]
     return min(sizes) if sizes else None
-
-
-def card_reserve(reported: list[int], limit_gib: float | None) -> int:
-    """The device memory the core leaves free on each card so that it takes at most `--card-memory`: its own reserve
-    and what the largest card has beyond the limit. 0: the core's default."""
-    if limit_gib is None or not reported:
-        return 0
-    over = max(reported) - round(limit_gib * GIB)
-    return CORE_RESERVE + over if over > 0 else 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -795,8 +787,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.fixed_work:
         config = dataclasses.replace(config, fixed_work=True)
-    if reserve := card_reserve([c.memory for c in used], args.card_memory):
-        config = dataclasses.replace(config, reserve_bytes=reserve)
+    if limit_bytes is not None:
+        config = dataclasses.replace(config, card_memory_bytes=limit_bytes)
     if vision is not None:
         config = dataclasses.replace(config, vision_path=str(vision))
     if plan.tiers is not None:
@@ -899,8 +891,8 @@ def report(
     working: Path | None = None,
 ) -> tuple[list[fit.Row], list[str]]:
     """The fit report after a load: the cards, the host and the CPU, with the core's figures. The core's working
-    memory per card is kept in `working` for the next start's plan."""
-    working_core = plan.working_from(min(facts.expert_budget)) if facts.expert_budget else None
+    memory per card for uniform plans is kept in `working` for the next start's plan."""
+    working_core = plan.working_from(min(facts.expert_budget)) if facts.expert_budget and not plan.grouped else None
     if working is not None and working_core is not None and working_core > 0:
         write_working(working, working_core)
     rows = (

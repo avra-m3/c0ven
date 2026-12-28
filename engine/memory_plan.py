@@ -189,7 +189,7 @@ class PlanOptions:
     """The draft layer is loaded, and takes its share of each card."""
     working_per_card: int | None = None
     """Each card's working memory, as ModelMemory.working_per_card: the core's figure from an earlier load when
-    `ENGINE_CACHE_DIR` keeps one (working_file); None: the model's estimate."""
+    `ENGINE_CACHE_DIR` keeps one (working_file); None or multiple layer groups: the model's estimate."""
     checkpoints: int = 8
     kv_tokens: int = 0
     """The KV pool the slots share, in tokens; 0: every slot's own context, plus cached_prefix_pages. It is
@@ -365,6 +365,8 @@ class MemoryPlan:
     """Device KV bytes shared by all slots, included in reserve_per_card but not reserve_per_sequence."""
     arena_piece_payload: int = ARENA_PIECE
     """As ModelMemory.arena_piece_payload."""
+    grouped: bool = False
+    """Cards own different layer ranges, so one working-memory figure cannot describe the load."""
 
     @property
     def ordinary_host_limit(self) -> int | None:
@@ -499,7 +501,7 @@ class MemoryPlan:
     def working_from(self, expert_budget: int) -> int:
         """The working memory per card that the core's load shows: the plan's figure, and the part of the plan's free
         memory the core did not have for experts. `expert_budget` is the core's, its smallest card's
-        (EngineFacts.expert_budget)."""
+        (EngineFacts.expert_budget). Only valid for a single group."""
         return self.working_per_card + self.free_per_card - expert_budget
 
     def rows(self) -> list[tuple[str, str]]:
@@ -624,6 +626,8 @@ def plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     host's memory are too small, or when a reserved slab budget cannot hold its payload."""
     if o.context == 0:
         o = replace(o, context=m.trained_context)
+    if len(m.groups) > 1 and o.working_per_card is not None:
+        o = replace(o, working_per_card=None)
     try:
         p = _plan(m, o)
     except PlanError as exc:
@@ -937,6 +941,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         ngram_row_bytes=m.ngram_row_bytes,
         ssd_headroom=m.ssd_headroom,
         arena_piece_payload=m.arena_piece_payload,
+        grouped=len(m.groups) > 1,
     )
     if o.kv_hugetlb or o.checkpoint_hugetlb:
         # A caller can reuse the probe's budgets after changing the context, slots or checkpoint count.

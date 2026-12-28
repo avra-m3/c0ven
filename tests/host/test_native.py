@@ -636,6 +636,17 @@ def test_the_fit_report_compares_the_plan_with_the_native_expert_floor(tmp_path:
     assert fit.info(rows)["fit_experts_cached"] == f"-/-/{cached}"
 
 
+def test_multiple_groups_do_not_write_one_working_memory_figure(tmp_path: Path):
+    config, plan = setup.open_config(None, plan_options(cards=3, context=4096))
+    core = FakeCore(cards=3)
+    facts = NativeEngine(core=core).open(replace(config, shard_paths=("model.gguf",)))
+    working = tmp_path / "working.json"
+    report(
+        host.read(tmp_path, affinity={0}), [], plan, 1, replace(facts, expert_budget=plan.card_free), working=working
+    )
+    assert not working.exists()
+
+
 def test_the_new_core_counters_reach_the_engines_stats():
     run = make()
     c = abi.CStats(draft_passes=7, draft_ns=11, layer_drafts_7=3, layer_accepted_1=2, layer_stop_share=5)
@@ -725,6 +736,31 @@ def test_open_asks_for_swaps_and_drafting_but_with_adr_0016s_switches():
     fake = FakeCore()
     NativeEngine(core=fake).open(replace(open_config(), shard_paths=("m.gguf",), deterministic=True))
     assert fake.opened == (0, None)
+
+
+@pytest.mark.parametrize("limit", [None, 20.5])
+def test_card_memory_reaches_the_core_without_changing_reserve(monkeypatch: pytest.MonkeyPatch, limit: float | None):
+    fake = FakeCore()
+
+    def open_native(_engine: object, config: OpenConfig, **_kwargs: object) -> int:
+        NativeEngine(core=fake).open(replace(config, shard_paths=("m.gguf",)))
+        assert fake.config is not None
+        assert fake.config.reserve_bytes == 0
+        assert fake.config.card_memory_bytes == (round(limit * 2**30) if limit is not None else 0)
+        return 0
+
+    monkeypatch.setattr(process, "serve", open_native)
+    args = ["--backend", "mock", "--arch", "qwen4exp"]
+    assert process.main([*args, "--card-memory", str(limit)] if limit is not None else args) == 0
+
+
+@pytest.mark.parametrize("limit", [-1, 1 << 64])
+def test_invalid_card_memory_never_wraps(limit: int):
+    fake = FakeCore()
+    with pytest.raises(EngineError, match="card_memory_bytes") as error:
+        NativeEngine(core=fake).open(replace(open_config(), shard_paths=("m.gguf",), card_memory_bytes=limit))
+    assert error.value.code is ErrorCode.INVALID_ARGUMENT
+    assert fake.config is None
 
 
 @pytest.mark.parametrize("fixed", [False, True])
