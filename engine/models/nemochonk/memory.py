@@ -18,7 +18,7 @@ _MAX_PROMPT_CHUNK = 131_072  # Moe::max_capacity
 _ALIGN = 4096  # DirectReader::kAlign
 _WORKING = 1_600_663_296  # Estimate: use the existing engine's working set as a proxy.
 # Split decode, up to eight writers: seven extra FP32 logit and attention partial rows per card.
-_STEP_DEVICE = (MAX_STEP_SLOTS - 1) * 4 * (131_072 + 8 * 32 * (256 + 2))
+_PARTIALS = 8 * 32 * (256 + 2)
 # One 256 KiB host packet per MoE covers eight inputs, rank outputs, routes and doorbells.
 _PACKET = 256 * 1024
 
@@ -142,13 +142,14 @@ def model_memory(table: TensorTable, cards: int, *, dflash: DflashMemory | None 
     # Preserve text-only capacity, including its conservative full GDP and index reserves.
     weights = padded_weights = draft_bytes = 0
     for t in table.tensors:
-        size = bytes_per_card(t, cards)
+        size = bytes_per_card(t, cards, pattern)
         padded = -(-size // 256) * 256  # Residency::padded
         if t.name.startswith("mtp_"):
             draft_bytes += padded
         else:
             weights += size
             padded_weights += padded
+    step = (MAX_STEP_SLOTS - 1) * 4 * (p["vocab_size"] // 2 + _PARTIALS)
     text = ModelMemory(
         cards=cards,
         max_slots=MAX_STEP_SLOTS,
@@ -157,7 +158,7 @@ def model_memory(table: TensorTable, cards: int, *, dflash: DflashMemory | None 
         context_multiple=PAGE_CELLS,
         weights_per_card=weights,
         draft_per_card=0,
-        working_per_card=CORE_RESERVE + _WORKING + (_STEP_DEVICE if cards == 2 else 0),
+        working_per_card=CORE_RESERVE + _WORKING + (step if cards == 2 else 0),
         layers=len(layers),
         experts=len(layers) * p["moe"]["num_experts"],
         expert_bytes=expert_bytes,

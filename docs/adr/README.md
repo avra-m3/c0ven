@@ -118,3 +118,4 @@ make it worth deciding again.
 | [0116](0116-nano-dflash.md) | Nano drafts from normalized mixer inputs and verifies a causal prefix | draft | the verifier accepts the full block or a drafter needs another readout |
 | [0117](0117-nano-gguf-projector.md) | Bind Nano's companion GGUF to the same image encoder as the indexed checkpoint | draft | a projector needs its own input layout or new weight conversions |
 | [0124](0124-nano-context.md) | Bound Nano index scores per tile and use the checkpoint context | draft | a Nano checkpoint trains past 1,048,576 positions |
+| [0128](0128-nano-shape.md) | Read indexed Nano dense width, vocabulary and schedule from the file | draft | a model needs other mixer or expert kernels |

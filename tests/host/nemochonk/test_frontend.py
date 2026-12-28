@@ -63,6 +63,16 @@ def checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _checkpoint(tmp_path_factory.mktemp("nano"), 262_144)
 
 
+def test_vocab_follows_the_checkpoint(tmp_path: Path):
+    root = _checkpoint(tmp_path, 2048)
+    params = root / "params.json"
+    params.write_text('{"vocab_size": 2048}')
+    load(root)
+    params.write_text('{"vocab_size": 4096}')
+    with pytest.raises(ValueError, match="4096"):
+        load(root)
+
+
 def test_nano_rejects_a_short_vocabulary(tmp_path: Path):
     root = _checkpoint(tmp_path, 1000 + 256)
     with pytest.raises(ValueError, match="262144"):

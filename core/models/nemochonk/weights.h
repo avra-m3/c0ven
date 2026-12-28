@@ -35,6 +35,8 @@ inline constexpr uint32_t max_context = 1u << 20;
 
 struct ModelShape {
   uint32_t max_position_embeddings = max_context;
+  uint32_t hidden_dim = 12288, vocab_size = 262144;
+  std::string pattern;
   bool fp8_indexer = false, fp8_kv_cache = false;
   bool mtp_fp8_indexer = false, mtp_fp8_kv_cache = false;
 };

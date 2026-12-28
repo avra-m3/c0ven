@@ -22,7 +22,7 @@ from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.nemochonk.memory import memory_plan, model_memory
 from engine.models.nemochonk.setup import MAX_SERVE_CARDS, draft_dir, open_config
 from engine.models.nemochonk.split import card_slice
-from engine.models.nemochonk.tensors import read_table, recognize
+from engine.models.nemochonk.tensors import LAYER_PATTERN, read_table, recognize
 from engine.process import architecture, model_module
 from tools import plan as tools_plan
 
@@ -120,6 +120,11 @@ def test_architecture(nano: Path, shards: tuple[Path, ...]):
     ("key", "value"),
     [
         ("nope", "rope"),
+        ("vocab_size", 131073),
+        ("hidden_dim", 8064),
+        ("dim", 2048),
+        ("hybrid_layer_pattern", "M*EM"),
+        ("hybrid_layer_pattern", LAYER_PATTERN.replace("M-M-", "MM--", 1)),
         ("dsa.norm_eps", 2e-6),
         ("dsa.topk", 4096),
         ("dsa.fp8_indexer", 1),
@@ -150,6 +155,20 @@ def test_unsupported_parameter(nano: Path, shards: tuple[Path, ...], tmp_path: P
     assert str(exc.value) == f"unsupported Nano parameter: {key}"
     assert draft_dir(tmp_path, cards=2) is None
     assert recognize(tmp_path) == draft  # An incompatible draft still allows text-only inference.
+
+
+def test_variant_headers(nano: Path, shards: tuple[Path, ...], tmp_path: Path):
+    for path in (nano / _INDEX, *shards):
+        (tmp_path / path.name).symlink_to(path)
+    params = json.loads((nano / "params.json").read_bytes())
+    params.update(hidden_dim=8192, vocab_size=131072)
+    pattern = params["hybrid_layer_pattern"].replace("*EME", "ME*E", 1)
+    params["hybrid_layer_pattern"] = pattern
+    params["dsa"]["sharing"] = ",".join("full" if tag == "*" else "off" for tag in pattern)
+    (tmp_path / "params.json").write_text(json.dumps(params))
+    assert recognize(tmp_path)
+    with pytest.raises(ValueError, match=r"tok_embeddings\.weight"):
+        read_table(tmp_path)
 
 
 def test_plan_tool(nano: Path, capsys: pytest.CaptureFixture[str]):

@@ -283,7 +283,7 @@ void Residency::report_huge_pages(LoadInfo &info) const {
 
 Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
                      std::span<const SplitTensor> split, bool hugetlb_arena, bool share_kv)
-    : split_host(rt.ncards() == 2),
+    : dense_width(w.shape.hidden_dim), split_host(rt.ncards() == 2),
       arena_(gib, cpu::Arena::Policy::thp, host_budget(rt, plan, !split.empty(), hugetlb_arena), &pool_),
       reader_(w.paths), backing_(reader_, slots, slot_bytes, w.gguf ? unpack_expert : nullptr) {
   const auto cards = rt.ncards();

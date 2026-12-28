@@ -90,9 +90,13 @@ def nano_path(path: Path | None) -> bool:
 
 
 def _nano_model(model_path: Path, tokenizer: Tokenizer, chat_template: Path | None, name: str | None) -> Model:
-    # Nano's embedding rows and native stop ID are fixed, including when --tokenizer supplies the file.
-    if tokenizer.get_vocab_size() != 262_144:
-        raise ValueError("Nano requires a Tekken vocabulary of 262144 tokens")
+    vocab = 262_144
+    if nano_path(model_path):
+        params = (model_path if model_path.is_dir() else model_path.parent) / "params.json"
+        if params.is_file():
+            vocab = json.loads(params.read_bytes()).get("vocab_size")
+    if type(vocab) is not int or tokenizer.get_vocab_size() != vocab:
+        raise ValueError(f"Nano requires a Tekken vocabulary of {vocab} tokens")
     specials = tokenizer.get_added_tokens_decoder()
     if len(specials) != 1000:
         raise ValueError("Nano requires 1000 Tekken special tokens before the byte tokens")

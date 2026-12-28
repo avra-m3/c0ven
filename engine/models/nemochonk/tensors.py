@@ -137,10 +137,31 @@ def _check(actual: dict[str, Any], expected: dict[str, Any], prefix: str = "") -
             raise ValueError(f"unsupported Nano parameter: {prefix}{key}")
 
 
+def _check_shape(params: dict[str, Any]) -> None:
+    # The two card halves must each fill complete activation and draft head work groups.
+    for key, multiple, minimum in (("hidden_dim", 256, 256), ("vocab_size", 64, 1256)):
+        size = params.get(key)
+        if type(size) is not int or size % multiple or not minimum <= size <= _NANO[key]:
+            raise ValueError(f"unsupported Nano parameter: {key}")
+    pattern = params.get("hybrid_layer_pattern")
+    if (
+        not isinstance(pattern, str)
+        or sorted(pattern) != sorted(LAYER_PATTERN)
+        or pattern[0] == "-"
+        or "--" in pattern
+        or any(tag == "E" and (not i or pattern[i - 1] not in "M*") for i, tag in enumerate(pattern))
+    ):
+        raise ValueError("unsupported Nano parameter: hybrid_layer_pattern")
+    sharing = ",".join("full" if tag == "*" else "off" for tag in pattern)
+    required = dict(_NANO, dsa={**_DSA, "sharing": sharing}, hybrid_layer_pattern=pattern)
+    del required["hidden_dim"], required["vocab_size"]
+    _check(params, required)
+
+
 def _checkpoint(model: Path, *, draft: bool = False) -> tuple[Index, dict[str, Any]]:
     root = model if model.is_dir() else model.parent
     params = read_json(root / "params.json")
-    _check(params, _NANO)
+    _check_shape(params)
     if draft:
         _check(params, _DRAFT)
     for prefix in ("", "mtp.") if draft else ("",):

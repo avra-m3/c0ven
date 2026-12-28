@@ -4,9 +4,19 @@ from pathlib import Path
 
 import pytest
 
+from engine.api.interface import SplitKind
 from engine.models import ModelSetup
 from engine.models.nemochonk import placement, setup
+from engine.models.nemochonk.split import split_of
 from engine.process import model_module
+
+
+def test_checkpoint_layers_and_experts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ENGINE_CACHE_DIR", str(tmp_path))
+    (tmp_path / "nemochonk-routing_profile.tsv").write_text("7 1 12\n")
+    assert placement.routing_counts((7,), 3) == {7: [0, 12, 0]}
+    assert split_of("layers.5.attention.wk.weight", "M-M-MME*E") == SplitKind.ROWS
+    assert split_of("layers.7.attention.wv.weight", "M-M-MME*E") == SplitKind.WHOLE
 
 
 def test_planning_cards():
