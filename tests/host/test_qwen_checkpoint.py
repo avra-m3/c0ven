@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import gguf
 import numpy as np
@@ -12,11 +14,14 @@ import pytest
 
 from engine.api.interface import EngineError, OpenConfig
 from engine.api.native import NativeEngine
+from engine.gguf_files import shard_identity
 from engine.memory_plan import PlanOptions
-from engine.models.qwen4exp.tensors import from_gguf
-from engine.models.qwen_checkpoint import _tiled, checkpoint  # pyright: ignore[reportPrivateUsage]
+from engine.models.qwen4exp.draft import read_shapes
+from engine.models.qwen4exp.tensors import TensorTable, from_gguf
+from engine.models.qwen_checkpoint import Checkpoint, _require, _tiled, checkpoint  # pyright: ignore[reportPrivateUsage]
 from engine.models.shared.packing import Kind, Weight, bf16_chunks, cached_files, write_gguf
 from engine.process import architecture, model_module
+from engine.safetensors import Index, Tensor
 from frontend.__main__ import parse_args
 from frontend.model import load
 from tests.helpers import open_config
@@ -77,6 +82,108 @@ def test_failed_packing_never_publishes_and_modified_shards_invalidate(tmp_path:
     assert b != a
     assert (b / "out").read_bytes() == b"new"
     assert cached_files((shard,), "second", 3, build) != b
+
+
+@pytest.mark.parametrize("kind", [Kind.BF16, Kind.Q8_0])
+def test_reject_transforms_without_f32(kind: Kind):
+    words = np.zeros(32, dtype=np.uint16)
+    with pytest.raises(ValueError, match="F32"):
+        next(bf16_chunks(words, kind, add_one=True))
+    with pytest.raises(ValueError, match="F32"):
+        next(bf16_chunks(words, kind, decay=True))
+
+
+def test_config_accepts_integral_float_but_not_bool_or_fraction():
+    _require({"rope_theta": 10000000.0}, {"rope_theta": 10000000})
+    for bad in (True, 1.1):
+        with pytest.raises(ValueError, match="head"):
+            _require({"head": bad}, {"head": 1})
+
+
+def test_frontend_checks_config_and_names_current_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    Path("model.safetensors.index.json").touch()
+    config = Path("config.json")
+    config.write_text("[]")
+    with pytest.raises(ValueError, match=r"config\.json"):
+        load(Path())
+    config.write_text('{"model_type": "qwen4_exp"}')
+    Path("chat_template.jinja").write_text("{{ messages }}")
+    ids = {
+        "<|im_start|>": 248045,
+        "<|im_end|>": 248046,
+        "<|endoftext|>": 248044,
+        "<|image_pad|>": 248056,
+        "<|video_pad|>": 248057,
+    }
+    with patch("frontend.model.from_json") as tokenizer:
+        tokenizer.return_value.token_to_id.side_effect = ids.get
+        assert load(Path()).name == tmp_path.name
+
+
+def test_failed_sync_and_abandoned_staging_do_not_poison_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ENGINE_CACHE_DIR", str(tmp_path))
+    shard = tmp_path / "shard"
+    shard.write_bytes(b"x")
+    stages: list[Path] = []
+
+    def build(path: Path):
+        stages.append(path)
+        (path / "weight").write_bytes(b"x")
+
+    with patch("os.fsync", side_effect=OSError("write failed")), pytest.raises(OSError, match="write failed"):
+        cached_files((shard,), "layout", 1, build)
+    abandoned = stages[0]
+    assert not abandoned.exists()
+    abandoned.mkdir()
+    (abandoned / "weight").write_bytes(b"partial")
+    other = abandoned.with_name("other.tmp-live")
+    other.mkdir()
+    with patch("os.fsync", wraps=os.fsync) as sync:
+        ready = cached_files((shard,), "layout", 1, build)
+        assert sync.call_count == 3  # data, staging directory, published directory's parent
+    assert (ready / "weight").read_bytes() == b"x"
+    assert not abandoned.exists()
+    assert other.is_dir()
+
+
+def test_prepare_aliases_and_tensor_only_manifest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("ENGINE_CACHE_DIR", str(tmp_path))
+    shard = tmp_path / "weights.safetensors"
+    shard.write_bytes(b"skipabcdefgh")
+    path = tmp_path / "model.safetensors.index.json"
+    path.touch()
+    Path("alias").symlink_to(path)
+    meta = tmp_path / "config.json"
+    meta.touch()
+    tensor = Tensor("mtp.fc_embedding.weight", "BF16", (2, 2), 0, 4, 8)
+    index = Index((shard,), {tensor.name: shard.name}, 8)
+    vision = Weight("image", (4,), Kind.BF16, lambda: [np.arange(4, dtype=np.uint16)])
+    files = (shard, path, meta)
+    source = Checkpoint(files, index, TensorTable(()), {}, (), {}, (vision,), (tensor,), shard_identity(files))
+    config = replace(open_config(), draft_dir="alias", vision_path=path.name)
+
+    with pytest.raises(ValueError, match="no embedded image encoder"):
+        replace(source, image=()).prepare(config)
+    with pytest.raises(ValueError, match="no embedded MTP"):
+        replace(source, mtp=()).prepare(config)
+
+    with patch("engine.models.qwen_checkpoint.from_gguf", return_value=source.table):
+        native = source.prepare(config)
+        packed = Path(native.draft_dir)
+        assert read_shapes(packed) == {tensor.name: tensor.shape}
+        assert (packed / tensor.name).read_bytes() == b"abcdefgh"
+        assert from_gguf(Path(native.vision_path)).tensors[0].name == vision.name
+        manifest = (packed / "mtp-manifest.json").read_bytes()
+        entry = json.loads(manifest)[tensor.name]
+        assert (entry["offset"], entry["bytes"]) == (0, tensor.nbytes)
+        shard.write_bytes(b"skip12345678more")
+        with pytest.raises(ValueError, match="changed since planning"):
+            source.prepare(config)
+        refreshed = replace(source, identity=shard_identity(files))
+        repacked = Path(refreshed.prepare(config).draft_dir)
+        assert (repacked / "mtp-manifest.json").read_bytes() != manifest
 
 
 def test_prepare_only_at_open_and_not_on_wake():

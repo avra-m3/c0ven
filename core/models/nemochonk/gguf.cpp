@@ -149,7 +149,7 @@ void GgufBank::bind(const std::string &name, Weight &w) const {
     gdp = pattern[layer] == 'M';
   } else if (name.starts_with("mtp_")) {
     if (!nextn) throw std::runtime_error("Nano GGUF has no MTP layer");
-    prefix = "blk.40.";
+    prefix = "blk." + std::to_string(blocks.back() + 1) + ".";
     if (name.starts_with("mtp_layers.0.")) part = name.substr(13);
   }
 
