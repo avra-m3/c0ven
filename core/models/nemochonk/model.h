@@ -30,14 +30,14 @@ uint64_t expert_budget(uint64_t total, uint64_t allocated, uint64_t cached, uint
 std::unique_ptr<Model> open_gguf(const std::string &path, const Options &opt);
 std::unique_ptr<Model> open(const SafetensorsSource &source, const Options &opt);
 
-// Offline target verification on two cards. Requires the draft placement and its
+// Offline target verification. Requires the draft placement and its
 // eight snapshot rows. Map pages after each reset, including a private final
 // prefix page. Call step(window=true), commit_runs and then mtp_catchup with
 // the actual shifted tokens. Only the last committed row per slot may predict.
 std::unique_ptr<Model> open_verifier(const SafetensorsSource &source, const Options &opt);
 // Offline readback of committed K/V replicas and striped index keys, without page slack.
 std::vector<uint8_t> target_cells(Model &model, uint32_t slot);
-// Read the last two-card target or draft decode after its fences, before a later pass reuses its logits.
+// Read the last paired decode or MTP verifier head before a later pass reuses its logits.
 struct DecodeReadback {
   std::vector<float> logits;
   bool replayed;
