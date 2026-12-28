@@ -152,7 +152,6 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   }
   // Sharing moves experts in and out of the cache, so it needs the swaps, and a cache the engine sizes.
   share_ = opt_.share_kv && opt_.adapt_swaps && opt_.experts_per_layer < 0;
-  if (opt_.adapt_swaps) swap_reads_ = std::make_unique<qwen_family::SwapReads>(gguf_.files());
   if (share_) blk_ = rt_->vm_block(0);
   pool_ = std::make_unique<Pool>(opt_.cpu_threads > 1 ? opt_.cpu_threads - 1 : 0, true);
   cpu_ = std::make_unique<CpuExperts>(*pool_);
@@ -257,136 +256,6 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
                                                     shape_.vocab);
   if (drafter_) std::fprintf(stderr, "engine: drafter: %s\n", df_on_ ? "dflash" : "mtp");
   info_.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-}
-
-void Model::init_kv_host(bool first) {
-  if (!kv_res_) return;
-  const size_t slots_h = (size_t)page_classes_ * shape_.attn_layers() * 2;
-  if (first) {
-    kv_host_.assign(slots_h, nullptr);
-    HostSlab *slab = nullptr;
-    uint64_t total_kv_bytes = 0;
-    for (const auto &card : cards_) {
-      const uint64_t row_bytes = (uint64_t)card->nkv * shape_.kv_head_bytes();
-      const uint64_t layer_bytes = (uint64_t)kv_pages_ * KV_PAGE_CELLS * row_bytes;
-      for (uint32_t l = card->l0; l < card->l1; l++)
-        if (card->layers[l].attn) total_kv_bytes += 2 * layer_bytes;
-    }
-    if (opt_.kv_huge_bytes > 0) {
-      if (!host_poll_) {
-        std::fprintf(stderr,
-                     "engine: kv: staged huge-page KV requires host polling; using ordinary pinned host memory\n");
-      } else {
-        slab = host_pool_->alloc_slab(HostPoolTag::kv, total_kv_bytes, opt_.kv_huge_bytes);
-        if (!slab)
-          std::fprintf(stderr,
-                       "engine: kv: no reserved huge pages for %.2f GiB KV pool; using ordinary pinned host memory\n",
-                       total_kv_bytes / 1073741824.0);
-      }
-    }
-    if (!slab && opt_.kv_huge_bytes) host_pool_->check_fallback(HostPoolTag::kv, total_kv_bytes, opt_.huge_fallback_bytes);
-    if (slab) {
-      kv_staged_ = true;
-      for (const auto &card : cards_) {
-        const uint64_t layer_bytes = (uint64_t)kv_pages_ * KV_PAGE_CELLS * card->nkv * shape_.kv_head_bytes();
-        for (uint32_t l = card->l0; l < card->l1; l++) {
-          const Layer &L = card->layers[l];
-          if (!L.attn) continue;
-          const size_t h = ((size_t)card->c * shape_.attn_layers() + L.idx) * 2;
-          // Only the CPU reads this slab. Each KV page spans whole cache lines; the plan allows no padding.
-          kv_host_[h] = slab->carve(layer_bytes, 64);
-          kv_host_[h + 1] = slab->carve(layer_bytes, 64);
-        }
-      }
-      kvs_req_stride_ = ((2 + kvs_max_miss(shape_) + 15) / 16) * 16;
-      dec_kv_out_k_.resize(ncards_);
-      dec_kv_out_v_.resize(ncards_);
-      kvs_req_.assign(ncards_, nullptr);
-      kvs_ans_.assign(ncards_, nullptr);
-      kvs_stage_k_.assign(ncards_, nullptr);
-      kvs_stage_v_.assign(ncards_, nullptr);
-      p_kv_flush_host_.resize(ncards_);
-      p_kv_tile_k_.resize(ncards_);
-      p_kv_tile_v_.resize(ncards_);
-      p_short_cells_.assign(ncards_, nullptr);
-      p_short_ncells_.assign(ncards_, nullptr);
-      p_short_k_.assign(ncards_, nullptr);
-      p_short_v_.assign(ncards_, nullptr);
-      const size_t short_rows = (size_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN;
-      for (uint32_t d = 0; d < ncards_; d++) {
-        const Card &card = *cards_[d];
-        const uint64_t row_bytes = (uint64_t)card.nkv * shape_.kv_head_bytes();
-        const uint64_t page_bytes = KV_PAGE_CELLS * row_bytes;
-        dec_kv_out_k_[d].assign(shape_.attn_layers(), nullptr);
-        dec_kv_out_v_[d].assign(shape_.attn_layers(), nullptr);
-        for (uint32_t l = card.l0; l < card.l1; l++) {
-          const Layer &L = card.layers[l];
-          if (!L.attn) continue;
-          dec_kv_out_k_[d][L.idx] = static_cast<uint8_t *>(rt_->alloc_host((size_t)STEP_MAX_ROWS * row_bytes));
-          dec_kv_out_v_[d][L.idx] = static_cast<uint8_t *>(rt_->alloc_host((size_t)STEP_MAX_ROWS * row_bytes));
-        }
-        const size_t req_bytes = (size_t)shape_.attn_layers() * kvs_req_stride_ * 4;
-        kvs_req_[d] = static_cast<uint32_t *>(rt_->alloc_host(req_bytes));
-        std::memset(kvs_req_[d], 0, req_bytes);
-        const size_t ans_bytes = (size_t)shape_.attn_layers() * 64;
-        kvs_ans_[d] = static_cast<uint32_t *>(rt_->alloc_host(ans_bytes));
-        std::memset(kvs_ans_[d], 0, ans_bytes);
-        kvs_stage_k_[d] = static_cast<uint8_t *>(rt_->alloc_host((size_t)kvs_max_miss(shape_) * page_bytes));
-        kvs_stage_v_[d] = static_cast<uint8_t *>(rt_->alloc_host((size_t)kvs_max_miss(shape_) * page_bytes));
-        if (tmax_ > 0) {
-          for (int slot = 0; slot < 2; slot++) {
-            p_kv_flush_host_[d][slot] = static_cast<uint8_t *>(rt_->alloc_host((size_t)2 * tmax_ * row_bytes));
-            p_kv_tile_k_[d][slot] = static_cast<uint8_t *>(rt_->alloc_host((size_t)kKvTileTokens * row_bytes));
-            p_kv_tile_v_[d][slot] = static_cast<uint8_t *>(rt_->alloc_host((size_t)kKvTileTokens * row_bytes));
-          }
-          p_short_cells_[d] = static_cast<uint32_t *>(rt_->alloc_host(short_rows * shape_.idx_cells() * 4));
-          p_short_ncells_[d] = static_cast<uint32_t *>(rt_->alloc_host(short_rows * 4));
-          p_short_k_[d] = static_cast<uint8_t *>(rt_->alloc_host(short_rows * shape_.idx_cells() * row_bytes));
-          p_short_v_[d] = static_cast<uint8_t *>(rt_->alloc_host(short_rows * shape_.idx_cells() * row_bytes));
-        }
-      }
-      if (tmax_ > 0) {
-        const uint32_t W = page_classes_;
-        pevents_ = std::make_unique<ze::EventPool>(
-            *rt_, pev_base() + 4 * shape_.attn_layers() * W +
-                      2 * shape_.attn_layers() * PROMPT_MAX_RUNS * kv_tiles_ * W);
-      }
-    } else {
-      for (const auto &card : cards_) {
-        const uint64_t layer_bytes = (uint64_t)kv_pages_ * KV_PAGE_CELLS * card->nkv * shape_.kv_head_bytes();
-        for (uint32_t l = card->l0; l < card->l1; l++) {
-          const Layer &L = card->layers[l];
-          if (!L.attn) continue;
-          const size_t h = ((size_t)card->c * shape_.attn_layers() + L.idx) * 2;
-          kv_host_[h] = static_cast<uint8_t *>(rt_->alloc_host(layer_bytes));
-          kv_host_[h + 1] = static_cast<uint8_t *>(rt_->alloc_host(layer_bytes));
-        }
-      }
-    }
-  }
-  for (auto &card : cards_) {
-    for (uint32_t l = card->l0; l < card->l1; l++) {
-      Layer &L = card->layers[l];
-      if (!L.attn) continue;
-      const size_t h = ((size_t)card->c * shape_.attn_layers() + L.idx) * 2;
-      L.khost = kv_host_[h];
-      L.vhost = kv_host_[h + 1];
-    }
-  }
-}
-
-void Model::flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t n) {
-  Card &card = *cards_[dev];
-  Layer &L = card.layers[l];
-  const uint64_t row_bytes = (uint64_t)card.nkv * shape_.kv_head_bytes();
-  const uint8_t *sk = dec_kv_out_k_[dev][L.idx];
-  const uint8_t *sv = dec_kv_out_v_[dev][L.idx];
-  for (uint32_t r = 0; r < n; r++) {
-    const uint32_t page = ptab_host_[(size_t)rows[r].slot * npp_ + rows[r].pos / KV_PAGE_CELLS];
-    const uint64_t cell = kv_cell(page, rows[r].pos);
-    std::memcpy(L.khost + cell * row_bytes, sk + (size_t)r * row_bytes, row_bytes);
-    std::memcpy(L.vhost + cell * row_bytes, sv + (size_t)r * row_bytes, row_bytes);
-  }
 }
 
 // Everything on the cards, from the file: the weights, each card's share of the cached experts, the state and the
@@ -526,7 +395,7 @@ void Model::load_cards(bool first) {
 void Model::sleep() {
   if (asleep_) return;
   wait_commit();
-  swap_work_.discard();
+  movement_.join_swap();
   settle_moves();
   finish_remap();
   // A swap round's choice not yet applied: its pieces go back to the spares; its halves were for these cards.
@@ -751,8 +620,8 @@ double Model::measure_host_read() {
 
 Model::~Model() {
   wait_commit();
-  swap_work_.discard();
-  vm_remap_.join();
+  movement_.drain();
+  vm_remap_.join_for_teardown();
   for (const AnonPiece &a : anon_pieces_)
     if (a.map) munmap(a.map, a.map_bytes);
 }

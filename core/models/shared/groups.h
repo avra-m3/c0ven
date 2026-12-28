@@ -1,4 +1,4 @@
-// Asymmetric layer groups of width 1 or 2 for Qwen-family models: topology-aware pairing and weighted layer ranges.
+// Asymmetric layer groups of width 1 or 2 for decoder models: topology-aware pairing and weighted layer ranges.
 #pragma once
 
 #include <array>
@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-namespace engine::qwen_family {
+namespace engine::shared {
 
 struct Group {
   uint32_t g = 0;                  // group index 0 .. ngroups - 1
@@ -23,6 +23,9 @@ std::vector<uint32_t> parse_group_widths(const std::string &spec, uint32_t ncard
 // Default group widths for ncards >= 1: pairs of 2 plus at most one single of 1.
 std::vector<uint32_t> default_group_widths(uint32_t ncards);
 
+// ENGINE_GROUPS or the default widths. Reject invalid overrides before allocating card memory.
+std::vector<uint32_t> configured_group_widths(uint32_t ncards);
+
 // Plan groups for ncards with per-card VRAM, symmetric pairwise P2P matrix, total layer count, and
 // head/draft overhead bytes subtracted from the last group's weight. Empty widths uses default_group_widths.
 std::vector<Group> plan_groups(uint32_t ncards, const std::vector<uint64_t> &vram,
@@ -35,4 +38,4 @@ uint32_t page_classes_of(const std::vector<Group> &groups);
 // Identifies the card order, widths and layer ranges that determine the bytes in a saved checkpoint.
 uint64_t checkpoint_layout_of(const std::vector<Group> &groups);
 
-}  // namespace engine::qwen_family
+}  // namespace engine::shared

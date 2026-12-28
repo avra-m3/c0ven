@@ -17,6 +17,28 @@ void check(bool ok, const char *why) {
 }  // namespace
 
 int main() {
+  {
+    ExpertMovement movement;
+    std::promise<void> gate;
+    int result = 0;
+    movement.start_swap([wait = gate.get_future(), &result] { wait.wait(); result = 7; });
+    movement.start_move([] { throw std::domain_error("host move"); });
+    check(!movement.ready(), "swap was not published");
+    gate.set_value();
+    movement.join_swap();
+    check(result == 7, "join publishes worker data");
+    bool caught = false;
+    try {
+      movement.join_move();
+    } catch (const std::domain_error &) {
+      caught = true;
+    }
+    check(caught && movement.ready(), "worker failure reaches the engine");
+    movement.start_move([&result] { result = 8; });
+    movement.drain();
+    check(result == 8, "safe teardown");
+  }
+
   // 1. Routing accumulation, SwapPolicy::decay, and swap selection with hysteresis.
   {
     std::vector<float> use(2 * 4, 0.0f);
@@ -141,6 +163,21 @@ int main() {
     std::vector<uint8_t> elig = {0, 0, 1};  // expert 1 is disk-tier, expert 2 is host RAM
     const auto chosen = choose_swaps(1, 3, use, state, 1, {}, elig);
     check(chosen.size() == 1 && chosen[0].in == 2 && chosen[0].out == 0, "eligible_in skips disk expert");
+  }
+
+  {
+    TierCounts counts{1, 2, 2};
+    counts.validate(5);
+    const auto state = build_swap_tables(1, 5, [&](uint32_t, uint32_t e) {
+      return std::pair{counts.at(e), e ? -1 : 0};
+    });
+    const std::vector<float> use{0, 1, 12, 20, 8};
+    const auto picks = choose_swaps(1, 5, use, state.state, 4, {}, {}, state.tiers);
+    check(picks.size() == 2, "one SSD expert to each faster tier");
+    check(picks[0].in == 3 && picks[0].out == 0 && picks[0].from == ExpertTier::disk &&
+              picks[0].to == ExpertTier::gpu, "hot disk expert enters GPU");
+    check(picks[1].in == 4 && picks[1].out == 1 && picks[1].from == ExpertTier::disk &&
+              picks[1].to == ExpertTier::host, "remaining disk expert displaces cold host expert");
   }
 
   // 5. build_swap_tables constructs slot spans and eligible_in mask across 3 tiers.

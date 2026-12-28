@@ -1,13 +1,14 @@
-// Topology-aware pairing and weighted layer apportionment for Qwen-family models (groups.h).
-#include "models/shared/qwen-family/groups.h"
+// Topology-aware pairing and weighted layer apportionment for decoder models (groups.h).
+#include "models/shared/groups.h"
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
-namespace engine::qwen_family {
+namespace engine::shared {
 
 namespace {
 
@@ -91,6 +92,11 @@ std::vector<uint32_t> parse_group_widths(const std::string &spec, uint32_t ncard
     throw std::runtime_error("ENGINE_GROUPS=\"" + spec + "\" sums to " + std::to_string(sum) + ", not " +
                              std::to_string(ncards) + " cards");
   return out;
+}
+
+std::vector<uint32_t> configured_group_widths(uint32_t ncards) {
+  if (const char *s = std::getenv("ENGINE_GROUPS"); s && *s) return parse_group_widths(s, ncards);
+  return default_group_widths(ncards);
 }
 
 std::vector<uint32_t> default_group_widths(uint32_t ncards) {
@@ -228,4 +234,4 @@ uint64_t checkpoint_layout_of(const std::vector<Group> &groups) {
   return hash;
 }
 
-}  // namespace engine::qwen_family
+}  // namespace engine::shared

@@ -280,12 +280,16 @@ void Model::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
   ring_to_ = ring;
 }
 
-std::vector<qwen_family::ExpertRead> Model::eviction_reads() const {
-  std::vector<qwen_family::ExpertRead> reads;
+void Model::fill_evict(Pool &pool) {
+  std::vector<std::pair<const Evict *, uint32_t>> v;
   for (const Evict &ev : evict_next_)
-    for (uint32_t k = 0; k < ev.victims.size(); k++)
-      reads.push_back(expert_read(ev.l, ev.victims[k], host_layers_[ev.l]->pieces[ev.first + k]));
-  return reads;
+    for (uint32_t k = 0; k < ev.victims.size(); k++) v.push_back({&ev, k});
+  pool.run(v.size(), [&](uint64_t i) {
+    const Evict &ev = *v[i].first;
+    fill_piece(ev.l, ev.victims[v[i].second], host_layers_[ev.l]->pieces[ev.first + v[i].second]);
+  });
+  for (const Evict &ev : evict_next_)
+    for (uint32_t e : ev.victims) release_expert(ev.l, e);
 }
 
 // The planned eviction, its pieces filled: the experts in the slots a layer gives up move into the slots below that
@@ -414,7 +418,7 @@ void Model::kv_need(uint32_t in_use, uint32_t resident) {
   reap_remap();
   if (!backed()) finish_remap();
   if (!backed()) {
-    swap_work_.join();
+    movement_.join_swap();
     apply_round();
     finish_remap();
   }
@@ -422,12 +426,7 @@ void Model::kv_need(uint32_t in_use, uint32_t resident) {
     const auto t0 = std::chrono::steady_clock::now();
     plan_evict(std::min(kv_pages_, kv_want_ + kv_margin_), std::min(kv_res_, ring_want_ + kv_margin_), false);
     if (!evict_next_.empty()) {
-      try {
-        swap_reads_->run(eviction_reads(), ngram_->priority(), qwen_family::SwapReads::Mode::blocking);
-      } catch (...) {
-        evict_next_.clear();  // a later round must not install incomplete victims
-        throw;
-      }
+      fill_evict(*pool_);
       apply_evict(t0, false);
     }
     if (!backed()) throw std::logic_error("kv_need: the pages are not backed");
@@ -435,17 +434,15 @@ void Model::kv_need(uint32_t in_use, uint32_t resident) {
   ring_sync();
 }
 
-bool Model::kv_short() const {
-  return kv_own_ < std::min(kv_pages_, kv_want_ + kv_margin_) ||
-         ring_own_ < std::min(kv_res_, ring_want_ + kv_margin_);
-}
-
 void Model::kv_ahead() {
   if (!share_) return;
   reap_remap();
   ring_sync();
-  if (!evict_next_.empty() || !kv_short()) return;
-  swap_work_.join();
+  if (!evict_next_.empty()) return;
+  if (kv_own_ >= std::min(kv_pages_, kv_want_ + kv_margin_) &&
+      (!kv_res_ || ring_own_ >= std::min(kv_res_, ring_want_ + kv_margin_)))
+    return;
+  movement_.join_swap();
   if (!swap_next_.empty()) apply_round();
   plan_evict(std::min(kv_pages_, kv_want_ + 2 * kv_margin_), std::min(kv_res_, ring_want_ + 2 * kv_margin_), true);
   if (!evict_next_.empty()) start_round();  // the eviction only: no swaps chosen with it
