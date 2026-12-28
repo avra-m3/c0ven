@@ -1,11 +1,8 @@
 """The drafter's size on each card, from its tensor shapes and the rules the core loads them by.
 
-The MTP layer (mtp_weights.cpp, `load_mtp`) keeps its tensors as BF16 files, each listed in the
-directory's manifest with its shape; DFlash 2 (dflash.cpp, `load_dflash`) is the published `model.safetensors`, whose
-header lists them (MODEL_FILES.md). The core splits the
-attention and MLP projections over the cards as a main layer's, widens the norms to F32, quantises the MTP layer's
-routed experts to IQ4_NL, and keeps the rest whole. A served start reads only the drafter's directory and the model
-file; the committed docs/model/mtp-manifest.json is the mock's and the reference's drafter.
+The MTP layer takes its shapes from a NextN block or the raw BF16 manifest. DFlash 2 uses its safetensors header.
+The core splits attention and MLP projections as in the main layers, widens norms to F32 and packs MTP experts in
+their GGUF type or IQ4_NL for floating point weights. The mock and reference use docs/model/mtp-manifest.json.
 """
 
 from __future__ import annotations
@@ -15,9 +12,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engine.models.shared.dflash import (
+    DflashTensors,
     DraftKind,
-    dflash_ring_bytes,
     draft_weight_bytes,
+    read_dflash_geometry,
     read_dflash_shapes,
     require_dflash_or_mtp,
 )
@@ -38,12 +36,14 @@ IQ4_NL_BLOCK = (32, 18)
 
 
 def read_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
-    """Each tensor's shape the core loads: from DFlash 2's `model.safetensors` header, leaving out the candidate
-    selector's, or from the MTP layer's `mtp-manifest.json`, a map of names."""
+    """Read tensor shapes from the DFlash 2 header and configuration or the MTP manifest in directory.
+    Raise ValueError for incompatible DFlash 2 tensors or OSError for missing or unreadable files."""
     kind = require_dflash_or_mtp(directory)
     if kind is DraftKind.DFLASH:
-        return read_dflash_shapes(directory)
-    return {n: tuple(t["shape"]) for n, t in json.loads((directory / "mtp-manifest.json").read_text()).items()}
+        geometry = read_dflash_geometry(directory)
+        return DflashTensors(geometry, read_dflash_shapes(directory, expected=geometry.shapes()))
+    manifest = json.loads((directory / "mtp-manifest.json").read_text())
+    return {n: tuple(t["shape"]) for n, t in manifest.items() if n != "source"}
 
 
 def draft_kv_cell(shapes: dict[str, tuple[int, ...]], attention_kv: int) -> int:
@@ -92,22 +92,51 @@ def embedded_mtp_layer(table: TensorTable) -> int | None:
     return layer if f"blk.{layer}.nextn.eh_proj.weight" in table.by_name() else None
 
 
-def read_gguf_mtp(table: TensorTable) -> tuple[dict[str, tuple[int, ...]], tuple[int, int]]:
-    """Canonical `mtp.*` shapes and per-expert (gate, down) payload bytes for an embedded GGUF MTP block."""
-    layer = embedded_mtp_layer(table)
+def _standalone_layer(table: TensorTable, target: TensorTable) -> int:
+    arch = table.architecture
+    blocks = table.fields.get(f"{arch}.block_count")
+    nextn = table.fields.get(f"{arch}.nextn_predict_layers")
+    if arch != target.architecture or type(nextn) is not int or nextn != 1:
+        raise ValueError("expected one Qwen NextN block in the standalone MTP GGUF")
+    if type(blocks) is not int or blocks not in (1, target.layers + 1):
+        raise ValueError("MTP block_count does not match the decoder")
+    for key in ("embedding_length", "expert_used_count"):
+        field = f"{arch}.{key}"
+        if field in table.fields and table.fields[field] != target.field(field):
+            raise ValueError(f"MTP {key} does not match the decoder")
+    decoder = target.by_name()
+    for tensor in table.tensors:
+        if tensor.name.startswith("blk.") and tensor.layer != blocks - 1:
+            raise ValueError("another decoder cannot be a standalone MTP head")
+        if tensor.name in ("output.weight", "token_embd.weight") and (
+            tensor.name not in decoder or tensor.shape != decoder[tensor.name].shape
+        ):
+            raise ValueError(f"MTP vocabulary differs from the target in {tensor.name}")
+    return blocks - 1
+
+
+def read_gguf_mtp(
+    table: TensorTable, *, target: TensorTable | None = None
+) -> tuple[dict[str, tuple[int, ...]], tuple[int, int]]:
+    """Return canonical MTP shapes and per-expert (gate, down) bytes. For a standalone GGUF pass the decoder
+    table as `target`. Raise ValueError for incompatible layouts or FileNotFoundError for missing weights."""
+    layer = _standalone_layer(table, target) if target is not None else embedded_mtp_layer(table)
     if layer is None:
         raise FileNotFoundError("no embedded MTP layer in GGUF")
     names, p = table.by_name(), f"blk.{layer}."
 
     def req(suffix: str) -> FileTensor:
         if (t := names.get(p + suffix)) is None:
-            raise FileNotFoundError(f"missing embedded MTP tensor {p}{suffix}")
+            source = "standalone" if target is not None else "embedded"
+            raise FileNotFoundError(f"missing {source} MTP tensor {p}{suffix}")
         return t
 
     eh = req("nextn.eh_proj.weight")
     if len(eh.shape) != 2 or eh.shape[0] != 2 * eh.shape[1]:
         raise ValueError(f"{eh.name} has unexpected shape {eh.shape}")
     embd = eh.shape[1]
+    if target is not None and embd != target.field(f"{target.architecture}.embedding_length"):
+        raise ValueError(f"{eh.name} does not match the target embedding width")
     shapes: dict[str, tuple[int, ...]] = {
         "mtp.fc_embedding.weight": (embd, embd),
         "mtp.fc_hidden.weight": (embd, embd),
@@ -125,13 +154,19 @@ def read_gguf_mtp(table: TensorTable) -> tuple[dict[str, tuple[int, ...]], tuple
 
     experts, _ = shapes[_MTP_MLP + "gate.weight"]
     ff, _ = shapes[_MTP_MLP + "shared_expert.gate_proj.weight"]
+    if experts <= 0 or ff <= 0:
+        raise ValueError("empty MTP expert matrix")
+    if target is not None and ff != target.field(f"{target.architecture}.expert_feed_forward_length"):
+        raise ValueError("MTP expert width differs from the target")
     raw_iq4 = embd * ff // IQ4_NL_BLOCK[0] * IQ4_NL_BLOCK[1]
     if (gu := names.get(p + "ffn_gate_up_exps.weight")) is not None:
         shapes[_MTP_MLP + "experts.gate_up_proj"] = tuple(reversed(gu.shape))
         gate_per_expert = raw_iq4 if gu.ggml_type in _RAW_GGML_TYPES else gu.nbytes // experts // 2
     else:
         gate = req("ffn_gate_exps.weight")
-        req("ffn_up_exps.weight")
+        up = req("ffn_up_exps.weight")
+        if gate.shape != (embd, ff, experts) or up.shape != gate.shape or up.ggml_type != gate.ggml_type:
+            raise ValueError("the MTP gate and up matrices must have matching shapes and types")
         shapes[_MTP_MLP + "experts.gate_up_proj"] = (experts, 2 * ff, embd)
         gate_per_expert = raw_iq4 if gate.ggml_type in _RAW_GGML_TYPES else gate.nbytes // experts
     down = req("ffn_down_exps.weight")
@@ -173,7 +208,11 @@ def kv_per_slot(shapes: dict[str, tuple[int, ...]], context: int, cards: int, df
     if any(name.startswith("mtp.") for name, _ in keys):
         values, nbytes = Q8_BLOCK
         return sum(2 * context * (rows // cards) // values * nbytes for _, rows in keys)
-    return dflash_ring_bytes(shapes, cards, dflash_value_bytes)
+    if isinstance(shapes, DflashTensors):
+        return shapes.geometry.ring_bytes(cards, dflash_value_bytes)
+    if keys:
+        raise ValueError("DFlash 2 ring sizing requires the checkpoint geometry")
+    return 0
 
 
 def draft_per_card(

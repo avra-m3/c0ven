@@ -215,3 +215,17 @@ def test_frame_pairs_go_to_the_core_with_their_frames(monkeypatch: pytest.Monkey
     assert run.tokens(1) == expected(prompt, 3)
     (got,) = seen
     assert [(im.first, im.frames) for im in got] == [(10, 2), (16, 2)]
+
+
+def test_video_uses_the_loaded_projector_windows():
+    layout = protocol.ImageLayout(side=14, merge=3)
+    pairs = video.prepare(mp4(210, 210, 4), 25, layout)
+    assert pairs
+    for p in pairs:
+        assert (p.grid_h, p.grid_w) == (15, 15)
+        assert len(p.pixels) == 15 * 15 * 2 * 588
+    first = np.arange(42 * 84 * 3, dtype=np.uint8).reshape((42, 84, 3))
+    both = video.pair_patches(first, 255 - first, layout)
+    frame = np.frombuffer(both, dtype=np.uint8).reshape(-1, 2, 588)
+    assert frame[:, 0].tobytes() == images.patches(first, 14, 3)
+    assert frame[:, 1].tobytes() == images.patches(255 - first, 14, 3)

@@ -4,6 +4,7 @@
 #include <utility>
 #include <vector>
 
+#include "api/model.h"
 #include "models/qwen4exp/groups.h"
 #include "test_util.h"
 
@@ -90,15 +91,24 @@ void test_equal_vram_splits() {
 
 void test_mixed_vram_and_head_draft() {
   // 24 + 16 + 24 GiB with no P2P: must pair the two 24 GiB cards (0, 2) and leave 16 GiB (1) as single!
-  const auto gs = plan_groups(3, {24 * kGiB, 16 * kGiB, 24 * kGiB}, no_p2p(3), 48, 0);
+  engine::Options opt;
+  std::vector<uint64_t> mem{24 * kGiB, 16 * kGiB, 24 * kGiB};
+  for (auto &v : mem) v = opt.card_memory(v);
+  const auto gs = plan_groups(3, mem, no_p2p(3), 48, 0);
   EXPECT(gs.size() == 2, "3 mixed cards -> 2 groups");
   EXPECT(gs[0].w == 2 && gs[0].devs[0] == 0 && gs[0].devs[1] == 2 && !gs[0].p2p, "pairs the two 24 GiB cards");
   EXPECT(gs[1].w == 1 && gs[1].devs[0] == 1, "leaves 16 GiB card as single");
   EXPECT(gs[0].l1 - gs[0].l0 == 36 && gs[1].l1 - gs[1].l0 == 12, "48 GiB vs 16 GiB -> 36 + 12 layers");
 
   // With 2 GiB head+draft overhead on the last group: 48 vs 14 -> 37 + 11 layers.
-  const auto gd = plan_groups(3, {24 * kGiB, 16 * kGiB, 24 * kGiB}, no_p2p(3), 48, 2 * kGiB);
+  const auto gd = plan_groups(3, mem, no_p2p(3), 48, 2 * kGiB);
   EXPECT(gd[0].l1 - gd[0].l0 == 37 && gd[1].l1 - gd[1].l0 == 11, "head+draft shifts 1 layer off the 16 GiB last group");
+
+  opt.card_memory_bytes = 16 * kGiB;
+  for (auto &v : mem) v = opt.card_memory(v);
+  const auto capped = plan_groups(3, mem, no_p2p(3), 48, 0);
+  EXPECT(capped[0].devs[0] == 0 && capped[0].devs[1] == 1, "capped cards pair in index order");
+  EXPECT(capped[0].l1 == 32 && capped[1].l0 == 32, "32 GiB vs 16 GiB -> 32 + 16 layers");
 }
 
 void test_p2p_topology_pairing() {

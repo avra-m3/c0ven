@@ -31,10 +31,9 @@
 #include "topk.h"
 #include "xmx.h"
 
-#define RT_EXPERTS Q_EXPERTS
 #define RT_USED Q_USED
 #define RT_SG SG_SIZE
-#include "route.h"
+#include "qwen-family/router.h"
 
 #define MG_USED Q_USED
 #include "moe_group.h"
@@ -614,21 +613,6 @@ REQD_SG __kernel void attn_merge(__global const float *Q, uint nq, __global cons
 // ---------------------------------------------------------------------------------------------------------------
 // The MoE block (section 4)
 
-// The softmax's maximum and sum, lane holding experts lane + 16 j.
-static inline float2 rt_softmax(__global const float *logits) {
-  const uint lane = sg_lane();
-  float v[RT_PER];
-  float mx = -INFINITY;
-  for (uint j = 0; j < RT_PER; j++) {
-    v[j] = logits[lane + SG_SIZE * j];
-    mx = fmax(mx, v[j]);
-  }
-  mx = sub_group_reduce_max(mx);
-  float sum = 0.0f;
-  for (uint j = 0; j < RT_PER; j++) sum += exp(v[j] - mx);
-  return (float2)(mx, sub_group_reduce_add(sum));
-}
-
 // Row r's results from its winners (lane k < 10: expert id, logit v, slot) and the softmax's (max, sum): the experts,
 // weights and slots, nmiss[r], and with a job, the misses and the routed experts. Returns the row's miss count.
 static inline uint rt_finish(uint r, int id, float v, int slot, float2 ms, __global int *ids_all, __global float *w_all,
@@ -669,13 +653,11 @@ static inline void rt_publish(__global MissJob *job, uint n, __global const Step
 // Row r, all of it, by its sub-group (cand: RT_SLM of local memory). Returns the lane's slot.
 static inline int route(uint r, __global const float *rl, __global const int *slot_map, __global const float *x,
                         __global int *ids_all, __global float *w_all, __global int *slots_all, __global uint *nmiss,
-                        __global MissJob *job, __global const StepPlan *plan, __local uint2 *cand) {
+                        __global MissJob *job, __global const StepPlan *plan, __local uint2 *cand, uint experts) {
   const uint lane = sg_lane();
-  __global const float *logits = rl + (ulong)r * (Q_EXPERTS + 1);
-  const float2 ms = rt_softmax(logits);
-  uint key[RT_PER];
-  for (uint j = 0; j < RT_PER; j++) key[j] = topk_key(logits[lane + SG_SIZE * j]);
-  const uint2 win = rt_top(key, cand);
+  __global const float *logits = rl + (ulong)r * (experts + 1);
+  float2 ms;
+  const uint2 win = rt_select(logits, experts, false, cand, &ms);
   const int id = (int)win.y, slot = lane < Q_USED ? slot_map[id] : 0;
   const uint n = rt_finish(r, id, rt_value(win.x), slot, ms, ids_all, w_all, slots_all, nmiss, job);
   if (!job) return slot;
@@ -685,17 +667,17 @@ static inline int route(uint r, __global const float *rl, __global const int *sl
   return slot;
 }
 
-// The router (4.2), a sub-group per row so nothing waits on a work-group barrier: softmax over the Q_EXPERTS logits (rl rows
+// The router (4.2), a sub-group per row so nothing waits on a work-group barrier: softmax over the expert logits (rl rows
 // hold them, then the shared expert's gate), the 10 largest, weights renormalised, into ids, w and slots at r * Q_USED
 // (slot_map: an int per expert, negative when not cached), the uncached count into nmiss[r]. With jobs (card 0), row
 // r's MissJob gets the misses and x when there are any, then the step's number. Groups (width), 16.
 REQD_SG __kernel void router(__global const float *rl, __global const int *slot_map, __global const float *x,
                              __global int *ids_all, __global float *w_all, __global int *slots_all,
-                             __global uint *nmiss, __global MissJob *jobs, __global const StepPlan *plan) {
+                             __global uint *nmiss, __global MissJob *jobs, __global const StepPlan *plan, uint experts) {
   __local uint2 cand[RT_SLM];
   const uint r = get_group_id(0);
   ROW_OR_RETURN(r)
-  route(r, rl, slot_map, x, ids_all, w_all, slots_all, nmiss, jobs ? jobs + r : 0, plan, cand);
+  route(r, rl, slot_map, x, ids_all, w_all, slots_all, nmiss, jobs ? jobs + r : 0, plan, cand, experts);
 }
 
 // Waits for the CPU's answer to a layer's MissJobs (card 0): returns at once when no row had a miss (the skip); else
@@ -715,13 +697,13 @@ __kernel void cpu_wait(__global const uint *nmiss, __global const uint *ans_seq,
 // (cpu, else null) when the row had any. Groups (Q_EMBD / 64, width), 64.
 __kernel void moe_combine(__global const float *y, __global const float *w, __global const int *slots,
                           __global const float *s, __global const float *rl, __global const float *cpu,
-                          __global const uint *nmiss, __global const StepPlan *plan, __global float *out) {
+                          __global const uint *nmiss, __global const StepPlan *plan, __global float *out, uint experts) {
   uint i = get_global_id(0), r = get_group_id(1);
   ROW_OR_RETURN(r)
   float acc = 0.0f;
   for (uint k = 0; k < Q_USED; k++)
     if (slots[r * Q_USED + k] >= 0) acc += w[r * Q_USED + k] * y[((ulong)r * Q_USED + k) * Q_EMBD + i];
-  acc += sigmoid(rl[(ulong)r * (Q_EXPERTS + 1) + Q_EXPERTS]) * s[(ulong)r * Q_EMBD + i];
+  acc += sigmoid(rl[(ulong)r * (experts + 1) + experts]) * s[(ulong)r * Q_EMBD + i];
   if (cpu && nmiss[r] > 0) {
     svm_acquire_fence();
     acc += ((volatile __global const float *)cpu)[(ulong)r * Q_EMBD + i];
@@ -739,28 +721,26 @@ REQD_SG __kernel void moe_group(__global const int *slots, __global const StepPl
   group_slots(slots, plan, groups, ngroups, sl, scan);
 }
 
-// router and moe_group in one launch: sub-group r routes row r, then the work-group groups the slots. A step of one
-// row splits the routing: sub-group 0 takes the top 10, 1 the softmax's sum, 2 copies slot_map to local memory, and
-// the others copy x to the MissJob, misses or not; after a barrier, sub-group 0 finishes, publishes the job and
-// groups the row's slots. Groups 1, GROUP_WG.
+// One group per step routes rows, then groups the slots. At the tuned width with a single row, sub-groups 0..2
+// split selection, softmax and the slot-map copy. Others copy x to the job. Sub-group 0 publishes after the barrier.
 REQD_SG __kernel void router_group(__global const float *rl, __global const int *slot_map, __global const float *x,
                                    __global int *ids_all, __global float *w_all, __global int *slots_all,
                                    __global uint *nmiss, __global MissJob *jobs, __global const StepPlan *plan,
-                                   __global MoeGroup *groups, __global uint *ngroups) {
+                                   __global MoeGroup *groups, __global uint *ngroups, uint experts) {
   __local int sl[GROUP_WG];
   __local uint scan[MG_SCAN_SLM];
   __local uint2 cand[STEP_ROWS * RT_SLM];
-  __local int sm[Q_EXPERTS];
+  __local int sm[RT_EXPERTS];
   __local float2 ms;
   const uint sg = sg_id(), lane = sg_lane();
-  if (plan->nrows == 1) {
+  if (plan->nrows == 1 && experts == RT_EXPERTS) {
     uint2 win = (uint2)(0, 0);
     if (sg == 0) {
       uint key[RT_PER];
       for (uint j = 0; j < RT_PER; j++) key[j] = topk_key(rl[lane + SG_SIZE * j]);
       win = rt_top(key, cand);
     } else if (sg == 1) {
-      const float2 v = rt_softmax(rl);
+      const float2 v = rt_softmax(rl, false);
       if (lane == 0) ms = v;
     } else if (sg == 2) {
       for (uint j = 0; j < RT_PER; j++) sm[lane + SG_SIZE * j] = slot_map[lane + SG_SIZE * j];
@@ -778,7 +758,8 @@ REQD_SG __kernel void router_group(__global const float *rl, __global const int 
     return;
   }
   if (sg < plan->nrows)
-    route(sg, rl, slot_map, x, ids_all, w_all, slots_all, nmiss, jobs ? jobs + sg : 0, plan, cand + sg * RT_SLM);
+    route(sg, rl, slot_map, x, ids_all, w_all, slots_all, nmiss, jobs ? jobs + sg : 0, plan, cand + sg * RT_SLM,
+          experts);
   barrier(CLK_GLOBAL_MEM_FENCE);
   group_slots(slots_all, plan, groups, ngroups, sl, scan);
 }
