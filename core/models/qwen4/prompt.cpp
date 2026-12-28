@@ -189,6 +189,16 @@ void Model::record_prompt_copy(Card &card) {
   P.stage_map.assign(shape_.layers, nullptr);
   for (uint32_t l = card.l0; l < card.l1; l++)
     P.stage_map[l] = upload<int32_t>(card, host_layers_[l]->stage_of.data(), shape_.experts * 4);
+  if (cold_ && P.stage_slot) {
+    // Disk slots have no permanent host address. Wait for routing, even for a full chunk.
+    P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(shape_.layers) * shape_.experts * 4));
+    if (!P.stage_cpu) {
+      uint64_t bytes = 0;
+      for (uint32_t l = card.l0; l < card.l1; ++l) bytes = std::max(bytes, host_layers_[l]->stg_bytes);
+      P.stage_upload = static_cast<uint8_t *>(rt_->alloc_host(bytes));
+    }
+    return;
+  }
   if (P.stage_slot && (copy_2d_arena_ || !P.stage_cpu)) P.copy = prompt_copies(card, staging_now(), copy_count_);
   if (P.stage_cpu && warm_hl) {
     P.routed = static_cast<uint32_t *>(rt_->alloc_host((size_t)shape_.layers * shape_.experts * 4));
@@ -234,6 +244,7 @@ void Model::record_prompt_copy(Card &card) {
 }
 
 uint32_t Model::fetch_rows() const {
+  if (cold_) return tmax_;
   bool any = false;
   for (const auto &card : cards_)
     if (card->pc && card->pc->stage_slot) {
@@ -253,21 +264,18 @@ void Model::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t>>
   PromptCard &P = *card.pc;
   const bool wb = rt_->cards()[dev].writeback_mapping;
   const uint32_t c = card.c;
-  const uint64_t f0 = (uint64_t)c * card.ff;
-  // Expert e of layer l into its staging position: the same three copies as prompt_copies' for a run of one, written
-  // through the CPU's mapping of the buffer (docs/measurements/MEASUREMENTS.md#2026-11-05-staging-through-a-mapping).
+  std::optional<ze::List> copy;
+  if (!P.stage_cpu) copy.emplace(*rt_, dev, ze::List::immediate, true);
   auto one = [&](const HostLayer &hl, uint8_t *slot, uint32_t e) {
-    const ExpertWeights &w = hl.weights[e];
-    const uint64_t half = card.ff * hl.gate_row_bytes, dpart = hl.down_bytes / hl.down_parts;
-    const uint64_t d0 = hl.down_parts > 1 ? c * dpart : 0;
-    uint8_t *to = P.stage_cpu + (slot - P.stage) + (uint64_t)hl.stage_of[e] * hl.stg_bytes;
-    std::memcpy(to, w.gate + f0 * hl.gate_row_bytes, half);
-    std::memcpy(to + hl.stg_up_off, w.up + f0 * hl.gate_row_bytes, half);
-    std::memcpy(to + hl.stg_down_off, w.down + d0, dpart);
-    if (wb) {
-      ze::flush_cpu_writes(to, half);
-      ze::flush_cpu_writes(to + hl.stg_up_off, half);
-      ze::flush_cpu_writes(to + hl.stg_down_off, dpart);
+    const auto offset = (slot - P.stage) + uint64_t(hl.stage_of[e]) * hl.stg_bytes;
+    uint8_t *to = P.stage_cpu ? P.stage_cpu + offset : P.stage_upload;
+    qwen_family::ExpertLeases lease{cold_.get(), {}};
+    hl.stage(to, c, lease.get(hl, e));
+    if (copy) {
+      copy->copy(P.stage + offset, to, hl.stg_bytes);
+      copy->synchronize();
+    } else if (wb) {
+      ze::flush_cpu_writes(to, hl.stg_bytes);
     }
   };
   // Bounded as ze::List::synchronize is: a list whose engine was reset never signals.
@@ -294,6 +302,7 @@ void Model::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t>>
       const ze_result_t status = zeEventQueryStatus(routed);
       if (status == ZE_RESULT_SUCCESS) break;
       if (status != ZE_RESULT_NOT_READY) ZE_CHECK(status);
+      if (!hl.arena[e]) continue;  // Never issue speculative SSD reads.
       one(hl, slot, e);
       done[e] = 1;
     }
@@ -301,7 +310,7 @@ void Model::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t>>
     const uint32_t *cnt = P.routed + (size_t)l * shape_.experts;
     for (uint32_t e : hl.uncached)
       if (cnt[e] > cpu_rows && !done[e]) one(hl, slot, e);
-    (void)ze::readback_mapped_byte(P.stage_cpu, wb);
+    if (P.stage_cpu) (void)ze::readback_mapped_byte(P.stage_cpu, wb);
     rusage r1 = {};
     getrusage(RUSAGE_THREAD, &r1);
     faults += r1.ru_minflt - r0.ru_minflt + r1.ru_majflt - r0.ru_majflt;
@@ -492,7 +501,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   // card its rows of the mixed x (event kMix). Without peer access, both cards compute every row (ADR-0080).
   const bool split = C > 1 && card.p2p && T >= kHcSplitRows;
   const bool allow_bands = C == 2 && runs == 1 && T >= 1024 && T <= 4352 && !lib_->spirv(dev);
-  const bool fetch = T <= fetch_rows() && P.stage_cpu;  // the host fetches the uncached experts (fetch_experts)
+  const bool fetch = P.stage_slot && T <= fetch_rows() && (cold_ || P.stage_cpu);
   const uint32_t cpu_rows = fetch && T <= kFetchRows && P.xg_host ? kCpuRows : 0;
   const uint32_t half = split ? T / 2 : T;
   uint32_t r0 = 0, r1 = T, peer_r0 = 0, peer_r1 = T;  // this card's and the peer's rows, all of them until the split
@@ -845,7 +854,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
   std::vector<bool> card_fetch(ncards_, false);
   bool any_fetch = false;
   for (uint32_t d = 0; d < ncards_; d++) {
-    card_fetch[d] = cards_[d]->pc->stage_slot > 0 && T <= frows && cards_[d]->pc->stage_cpu != nullptr;
+    card_fetch[d] = cards_[d]->pc->stage_slot > 0 && T <= frows && (cold_ || cards_[d]->pc->stage_cpu);
     any_fetch |= card_fetch[d];
   }
   const bool rare = ncards_ == 1 && card_fetch[0] && T <= kFetchRows && cards_[0]->pc->xg_host != nullptr;

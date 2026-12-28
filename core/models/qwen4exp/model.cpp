@@ -401,7 +401,7 @@ void Model::sleep() {
   // A swap round's choice not yet applied: its pieces go back to the spares; its halves were for these cards.
   for (const SwapPlan &w : swap_next_) {
     const HostLayer &hl = *host_layers_[w.l];
-    if (w.piece) spares_[align256(2 * hl.gate_bytes + hl.down_bytes)].push_back(w.piece);
+    if (w.piece) spares_[cold_ ? 0 : align256(2 * hl.gate_bytes + hl.down_bytes)].push_back(w.piece);
   }
   swap_next_.clear();
   evict_next_.clear();  // its victims stay cached; their pieces stay free positions
@@ -462,8 +462,8 @@ static uint64_t free_huge_blocks() {
 // pages first, and from the process's own memory once they run out.
 uint8_t *Model::arena_piece(uint64_t need) {
   if (arena_left_ < need) {
-    void *reserved = opt_.anon_arena && opt_.hugetlb_arena ? host_pool_->alloc_arena_piece(kArenaPiece, anon_pieces_.size())
-                                                           : nullptr;
+    const bool reserved_piece = opt_.anon_arena && opt_.hugetlb_arena && anon_pieces_.size() < opt_.arena_huge_pieces;
+    void *reserved = reserved_piece ? host_pool_->alloc_arena_piece(kArenaPiece, anon_pieces_.size()) : nullptr;
     if (reserved) {
       arena_at_ = static_cast<uint8_t *>(reserved);
       anon_pieces_.push_back({nullptr, 0, arena_at_, 0, false, true});
@@ -1003,11 +1003,22 @@ void Model::load_experts(bool first) {
     nslots_cached_ = *std::min_element(group_floor_.begin(), group_floor_.end());
   }
 
+  if (first && !opt_.host_experts.empty()) {
+    cold_ = qwen_family::disk_tier(gguf_, opt_.host_experts, shape_.layers, shape_.experts, ncards_, shape_.used);
+    // A disk error can then release every waiting list without relying on a GPU polling timeout.
+    if (!kv_staged_) host_poll_ = false;
+  }
   std::vector<qwen_family::ExpertLayer> layers;
   for (uint32_t l = 0; l < shape_.layers; l++) {
-    if (first)
-      host_layers_.push_back(
-          host_layer(l, count[l], profile, stg_bytes[l], share_ ? shape_.experts - cache_slots(l, 0) : 0));
+    if (first) {
+      const qwen_family::ExpertPlacement placement{
+          l, shape_.experts, shape_.embd, shape_.ff, group_width(layer_group_[l]), uint32_t(count[l]),
+          cold_ ? opt_.host_experts[l] : shape_.experts, share_ ? shape_.experts - cache_slots(l, 0) : 0, stg_bytes[l]};
+      host_layers_.push_back(qwen_family::place_experts(gguf_, placement, profile, [&](uint64_t payload) {
+        info_.arena_bytes += payload;
+        return arena_piece(align256(payload));
+      }));
+    }
     auto &layer = layers.emplace_back(host_layers_[l].get(), count[l], std::vector<qwen_family::ExpertRank>{});
     const uint32_t g = layer_group_[l];
     for (uint32_t r = 0; r < group_width(g); r++) {
@@ -1019,53 +1030,6 @@ void Model::load_experts(bool first) {
     }
   }
   qwen_family::pack_experts(*reader_, *pool_, gguf_, layers, page_classes_, shape_.embd, first);
-}
-
-// Layer l's host side: which n experts the cards cache, and the others' arena pieces.
-std::unique_ptr<Model::HostLayer> Model::host_layer(uint32_t l, uint64_t n, const std::vector<uint64_t> &profile,
-                                                    uint64_t stg_bytes, uint32_t positions) {
-  auto hl = std::make_unique<HostLayer>();
-  const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
-  hl->shape = {g.type, d.type, shape_.embd, shape_.ff};
-  hl->slot_of.assign(shape_.experts, -1);
-  hl->stage_of.assign(shape_.experts, -1);
-  // The n experts the profile routes to most (ties to the lower id), or the first n without one.
-  {
-    std::vector<uint32_t> order(shape_.experts);
-    for (uint32_t e = 0; e < shape_.experts; e++) order[e] = e;
-    if (!profile.empty())
-      std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-        return profile[l * shape_.experts + a] > profile[l * shape_.experts + b];
-      });
-    std::sort(order.begin(), order.begin() + n);  // slots in id order
-    for (uint32_t i = 0; i < n; i++) hl->slot_of[order[i]] = (int32_t)i;
-  }
-  const uint64_t eg = g.bytes / shape_.experts, ed = d.bytes / shape_.experts;  // one expert's matrix
-  hl->gate_bytes = eg;
-  hl->down_bytes = ed;
-  hl->gate_row_bytes = g.row_bytes();
-  hl->down_parts = group_width(layer_group_[l]);
-  hl->stg_up_off = align256((uint64_t)home(l).ff * g.row_bytes());
-  hl->stg_down_off = 2 * hl->stg_up_off;
-  hl->stg_bytes = stg_bytes;
-  hl->weights.resize(shape_.experts);
-  hl->arena.assign(shape_.experts, nullptr);
-  for (uint32_t e = 0; e < shape_.experts; e++) {
-    if (hl->slot_of[e] >= 0) continue;
-    auto *p = arena_piece(align256(2 * eg + ed));  // filled by load_experts' pipeline
-    hl->arena[e] = p;
-    hl->weights[e] = {p, p + eg, p + 2 * eg, hl->down_parts};
-    hl->stage_of[e] = (int32_t)hl->uncached.size();
-    hl->uncached.push_back(e);
-    hl->pieces.push_back(p);
-    info_.arena_bytes += 2 * eg + ed;
-  }
-  // With sharing, a piece for every expert the cache may leave out, after the others (kv_share.cpp).
-  while (hl->pieces.size() < positions) {
-    hl->pieces.push_back(arena_piece(align256(2 * eg + ed)));
-    info_.arena_bytes += 2 * eg + ed;
-  }
-  return hl;
 }
 
 // y[t] = m x[t] for the *ntok tokens of a8 activations (read when the list runs, at most W), rows of m.rows apart.
@@ -1573,6 +1537,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   for (uint32_t i = 0; i < events_->size(); i++) ZE_CHECK(zeEventHostReset((*events_)[i]));
   stats_ = {};
   std::vector<CpuExperts::Job> jobs;
+  qwen_family::ExpertLeases leases{cold_.get(), {}};
   std::vector<float> xs((size_t)n * E);
   const uint32_t step = plan_->step;
   auto gather_ngram = [&] {
@@ -1616,6 +1581,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
             [&](size_t local_mi) {
               const uint32_t l = miss_layers_[gmiss[local_mi]];
               jobs.clear();
+              leases.held.clear();
               HostLayer &hl = *host_layers_[l];
               for (uint32_t r = 0; r < n; r++) {
                 MissJob &J = jobs_[(size_t)l * STEP_MAX_ROWS + r];
@@ -1623,7 +1589,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
                 if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
                 if (nm == 0) continue;
                 std::memcpy(xs.data() + (size_t)r * E, J.x, E * 4);
-                for (uint32_t k = 0; k < nm; k++) jobs.push_back({hl.weights[J.ids[k]], r, J.w[k]});
+                for (uint32_t k = 0; k < nm; k++) jobs.push_back({leases.get(hl, J.ids[k]), r, J.w[k]});
               }
               if (!jobs.empty()) {
                 stats_.misses += (uint32_t)jobs.size();
@@ -1689,6 +1655,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
       // The layer's records (ADR-0011): spin until card 0 publishes each row's for this step; then all the rows'
       // misses at once, each expert's weights read once.
       jobs.clear();
+      leases.held.clear();
       HostLayer &hl = *host_layers_[l];
       for (uint32_t r = 0; r < n; r++) {
         MissJob &J = jobs_[(size_t)l * STEP_MAX_ROWS + r];
@@ -1703,7 +1670,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
         if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
         if (nm == 0) continue;  // the skip
         std::memcpy(xs.data() + (size_t)r * E, J.x, E * 4);
-        for (uint32_t k = 0; k < nm; k++) jobs.push_back({hl.weights[J.ids[k]], r, J.w[k]});
+        for (uint32_t k = 0; k < nm; k++) jobs.push_back({leases.get(hl, J.ids[k]), r, J.w[k]});
       }
       if (jobs.empty()) continue;
       stats_.misses += (uint32_t)jobs.size();
