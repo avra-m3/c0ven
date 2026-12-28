@@ -202,7 +202,7 @@ def _ctest(step: str, name: str, model: tuple[str, str]) -> Case:
             return load(16384, 4, "projector", fixtures=("suite",))
         case "dflash":
             return load(4096, 2, "dflash", fixtures=("suite",))
-        case "dflash_provider_gpu" | "terminal_fork":
+        case "dflash_provider_gpu":
             return load(256, 2, "dflash")
         case "mtp_provider_gpu":
             return load(256, 2, "mtp")
