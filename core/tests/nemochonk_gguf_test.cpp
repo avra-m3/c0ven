@@ -4,8 +4,10 @@
 #include <array>
 #include <bit>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 
+#include "gguf_writer.h"
 #include "load/direct.h"
 #include "models/nemochonk/gguf.h"
 #include "test_util.h"
@@ -14,6 +16,33 @@ using namespace engine;
 using namespace engine::nemochonk;
 
 namespace {
+
+void mxfp4_opt_in() {
+  test::GgufWriter w;
+  w.put<uint32_t>(0x46554747u);
+  w.put<uint32_t>(3);
+  w.put<uint64_t>(1);
+  w.put<uint64_t>(0);
+  w.str("expert");
+  w.put<uint32_t>(1);
+  w.put<uint64_t>(32);
+  w.put<uint32_t>(kGgufMxfp4);
+  w.put<uint64_t>(0);
+  w.b.resize((w.b.size() + 31) / 32 * 32 + 17);
+  char path[] = "/tmp/nano-mxfp4.XXXXXX";
+  int fd = mkstemp(path);
+  EXPECT(fd >= 0 && write(fd, w.b.data(), w.b.size()) == ssize_t(w.b.size()), "write MXFP4 fixture");
+  close(fd);
+  try {
+    GgufModel rejected(path);
+    EXPECT(false, "MXFP4 accepted without opt-in");
+  } catch (const std::runtime_error &e) {
+    EXPECT(std::strstr(e.what(), "MXFP4"), "unexpected error: %s", e.what());
+  }
+  GgufModel model(path, GgufModel::Mxfp4::allow);
+  unlink(path);
+  EXPECT(model.tensor("expert").bytes == 17, "wrong MXFP4 block size");
+}
 
 void expert_layout() {
   std::array<uint8_t, 34> packed{};
@@ -87,6 +116,7 @@ void trunk() {
 }  // namespace
 
 int main() {
+  mxfp4_opt_in();
   expert_layout();
   trunk();
   if (const char *path = std::getenv("FLASH_NANO_GGUF")) {

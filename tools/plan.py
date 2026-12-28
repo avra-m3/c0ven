@@ -34,8 +34,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     add_component_args(p)
     args = p.parse_args(argv)
-    arch = architecture(args.model, args.arch) if args.model is not None else (args.arch or ARCH)
-    setup = model_module(arch)
     options = PlanOptions(
         usable_vram=CARD_MEMORY,
         slots=args.slots,
@@ -44,10 +42,12 @@ def main(argv: list[str] | None = None) -> int:
         kv_tokens=args.kv_tokens,
     )
     try:
+        arch = architecture(args.model, args.arch) if args.model is not None else (args.arch or ARCH)
+        setup = model_module(arch)
         draft, vision = component_paths(setup, args.model, options.cards, args)
         _, plan = setup.open_config(args.model, replace(options, vision=vision is not None), draft=draft)
     except (OSError, ValueError) as exc:
-        print(f"does not fit: {exc}")
+        print(f"cannot plan: {exc}")
         return 1
     width = max(len(name) for name, _ in plan.rows())
     for name, value in plan.rows():

@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from starlette.testclient import TestClient
+from tokenizers import Tokenizer, models
 
 from frontend.app import create_app
 from frontend.model import load
@@ -372,3 +373,104 @@ def test_v15_chat_orders_results_before_dropping_ids(tmp_path: Path):
         "[TOOL_CALLS]a[ARGS]{}[TOOL_CALLS]b[ARGS]{}</s>"
         "[TOOL_RESULTS]first[/TOOL_RESULTS][TOOL_RESULTS]second[/TOOL_RESULTS]"
     )
+
+
+def test_custom_template_controls_do_not_change_expressions(tmp_path: Path):
+    tk = from_json(_write_tekken(tmp_path / "tekken.json"))
+    template = TekkenTemplate(
+        tk,
+        "{{ bos_token }}{% if '[THINK]' in messages[0].content and eos_token == '</s>' %}"
+        "[INST]{{ messages[0].content.split('[THINK]')[1] }}[/INST]"
+        "{% set captured %}[INST]{% endset %}{{ [captured]|tojson }}"
+        "{{ '[ARGS]'|tojson }}{{ eos_token|tojson }}{{ '[THINK]' }}{{ eos_token }}{% endif %}",
+    )
+    ids = template.ids(Conversation([{"role": "user", "content": "skip[THINK]take"}]))
+    assert ids == [1, 3, *encode(tk, "take"), 4, *encode(tk, '["[INST]"]"[ARGS]""</s>"[THINK]'), 2]
+
+
+def test_custom_template_longest_control_and_no_specials(tmp_path: Path):
+    path = _write_tekken(tmp_path / "tekken.json")
+    path.write_text(path.read_text().replace("<SPECIAL_11>", "[THINK]long"))
+    tk = from_json(path)
+    assert TekkenTemplate(tk, "[THINK]long").ids(Conversation([])) == [11]
+    vocab = {text: i for i, text in enumerate([*_NAMED_SPECIALS.values(), "x"])}
+    plain = Tokenizer(models.BPE(vocab, []))
+    assert TekkenTemplate(plain, "x").ids(Conversation([])) == [vocab["x"]]
+
+
+@pytest.mark.parametrize("control", ["[TOOL_CALLS]", "[ARGS]"])
+def test_missing_tool_control_fails_at_load(tmp_path: Path, control: str):
+    path = _write_tekken(tmp_path / "tekken.json")
+    path.write_text(path.read_text().replace(control, "<unknown-control>"))
+    with pytest.raises(TemplateFailed, match="missing Tekken control"):
+        load(None, tokenizer_json=path)
+
+
+def test_custom_template_thinking_with_trailing_whitespace(tmp_path: Path):
+    path = _write_tekken(tmp_path / "tekken.json")
+    template = tmp_path / "custom.jinja"
+    template.write_text("{{ bos_token }}[THINK]{{ '\\n' }}")
+    model = load(None, tokenizer_json=path, chat_template=template)
+    output = from_json(path)
+    output.encode_special_tokens = False
+    engine = FakeEngine(output, output="secret[/THINK]answer", eos="</s>")
+    with TestClient(create_app(model, engine)) as client:
+        response = client.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "go"}]})
+    message = response.json()["choices"][0]["message"]
+    assert message["reasoning_content"] == "secret"
+    assert message["content"] == "answer"
+    tk = model.tokenizer
+    disabled = Conversation([], enable_thinking=False)
+    assert isinstance(model.template, TekkenTemplate)
+    assert model.template.ids(disabled) == [1, 34, *encode(tk, "\n"), 35]
+    closed = TekkenTemplate(tk, "[THINK][/THINK]{{ '\\n  ' }}")
+    assert closed.ids(disabled) == [34, 35, *encode(tk, "\n  ")]
+
+
+@pytest.mark.parametrize(("call_id", "result_id"), [("", ""), ("", "a"), ("a", ""), ("a", 1)])
+def test_chat_rejects_invalid_call_ids(tmp_path: Path, call_id: str, result_id: str | int):
+    model = load(None, tokenizer_json=_write_tekken(tmp_path / "tekken.json"))
+    engine = FakeEngine(model.tokenizer, eos="</s>")
+    call = {"id": call_id, "function": {"name": "f", "arguments": "{}"}}
+    messages = [
+        {"role": "assistant", "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": result_id, "content": "result"},
+    ]
+    with TestClient(create_app(model, engine)) as client:
+        assert client.post("/v1/chat/completions", json={"messages": messages}).status_code == 400
+    assert not engine.prompts
+
+
+def test_chat_allows_idless_replay(tmp_path: Path):
+    model = load(None, tokenizer_json=_write_tekken(tmp_path / "tekken.json"))
+    engine = FakeEngine(model.tokenizer, eos="</s>")
+    messages = [
+        {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}]},
+        {"role": "tool", "content": "result"},
+    ]
+    with TestClient(create_app(model, engine)) as client:
+        assert client.post("/v1/chat/completions", json={"messages": messages}).status_code == 200
+    assert decode(model.tokenizer, engine.prompts[0]).endswith("[TOOL_RESULTS]result[/TOOL_RESULTS]")
+
+
+def test_tekken_responses_max_effort(tmp_path: Path):
+    model = load(None, tokenizer_json=_write_tekken(tmp_path / "tekken.json"))
+    engine = FakeEngine(model.tokenizer, eos="</s>")
+    with TestClient(create_app(model, engine)) as client:
+        response = client.post("/v1/responses", json={"input": "go", "reasoning": {"effort": "max"}})
+    assert response.status_code == 200
+    assert '{"reasoning_effort": "max"}' in decode(model.tokenizer, engine.prompts[0])
+
+
+def test_tool_stream_error_keeps_timing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("C0VEN_TOKEN_TIMING", "1")
+    path = _write_tekken(tmp_path / "tekken.json")
+    model = load(None, tokenizer_json=path)
+    output = from_json(path)
+    output.encode_special_tokens = False
+    engine = FakeEngine(output, output="[TOOL_CALLS][ARGS]", eos="</s>")
+    body = {"messages": [{"role": "user", "content": "go"}], "tools": [{"function": {"name": "f"}}]}
+    with TestClient(create_app(model, engine)) as client:
+        assert client.post("/v1/chat/completions", json=body).status_code == 500
+        (recent,) = client.get("/metrics").json()["recent"]
+    assert recent["receive_gaps_ns"]["count"] == 1

@@ -15,6 +15,15 @@ namespace {
 constexpr uint32_t E = DF_EMBD, V = nano_dflash.target_vocab, tile = 128;
 constexpr uint32_t context_event = 2 * DF_LAYERS, embed_event = context_event + 1;
 constexpr size_t batch = size_t(STEP_MAX_ROWS) * E;
+constexpr size_t scratch = 32u << 20;  // engine/models/nemochonk/draft.py:dflash_working
+
+// Bound df_load_card at full width, plus both peer slots, logits and the prompt tile.
+constexpr size_t qd = DF_H * DF_D, kd = DF_KV * DF_D;
+constexpr size_t floats = 5 * E + DF_KP + 3 * qd + 2 * kd + DF_H * DF_SPLITS * DF_PART + 2 * DF_FF;
+constexpr size_t bf16 = DF_FEAT + 3 * E + qd + DF_FF;
+constexpr size_t step = STEP_MAX_ROWS * (4 * (floats + V) + 2 * bf16) + 2 * sizeof(DraftPlan);
+static_assert(step + 4 * batch * sizeof(float) + 6 * tile * E <= scratch,
+              "raise the Nano DFlash scratch allowance in both planners");
 
 struct Card : shared::DflashHalfCard {
   uint16_t *captured = nullptr, *prompt_b = nullptr;
@@ -34,8 +43,7 @@ uint64_t Dflash::device_bytes(uint32_t cards, uint32_t slots, uint32_t prompt_ch
   const uint64_t split = 2ull * E * (2 * (DF_H + DF_KV) * DF_D + 3 * DF_FF);
   const uint64_t rings = 4ull * slots * DF_RING * DF_KV * DF_D;
   const uint64_t capture = 2ull * DF_FEAT * std::max<uint32_t>(prompt_chunk, STEP_MAX_ROWS);
-  // Bound the shared step buffers, full-vocabulary logits, ping-pong exchange and prompt tiles together.
-  return fixed + DF_LAYERS * (layer + (split + rings) / cards) + capture + (32u << 20);
+  return fixed + DF_LAYERS * (layer + (split + rings) / cards) + capture + scratch;
 }
 
 struct Dflash::Impl {

@@ -52,8 +52,9 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 
 To check Nano DFlash 2, run `nemochonk_slots MODEL_DIR PROFILE CARDS dflash DRAFT_DIR`.
 Use an indexed Nano checkpoint, a target-only routing profile, one or two cards and the
-[Nano DFlash 2 directory](MODEL_FILES.md#nemochonk-nano). The test rejects a block's proposals and
-compares the committed recurrent state and KV with a single target step. It repeats after sleep and wake.
+[Nano DFlash 2 directory](MODEL_FILES.md#nemochonk-nano). The test accepts zero or three of seven proposals
+and compares the committed recurrent state and KV with a serial replay of the same inputs. It repeats
+after sleep and wake.
 
 ## Tolerances
 

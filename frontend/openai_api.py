@@ -156,8 +156,11 @@ def _messages(raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[
                 out.append(msg)
             case "tool":
                 msg = {"role": "tool", "content": _text(m.get("content"), what)}
-                if isinstance(m.get("tool_call_id"), str):
-                    msg["tool_call_id"] = m["tool_call_id"]
+                if "tool_call_id" in m:
+                    call_id = m["tool_call_id"]
+                    if not isinstance(call_id, str) or not call_id:
+                        raise BadRequest(f"{what}: tool_call_id must be a non-empty string")
+                    msg["tool_call_id"] = call_id
                 pending.append(msg)
             case _:
                 raise BadRequest(f"{what}: unknown role {role!r}")
