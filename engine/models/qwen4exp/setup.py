@@ -65,7 +65,7 @@ def memory_plan(
     else:
         shapes, mtp_expert_bytes = ({} if served else None), None
     return plan_with_vision(
-        model_memory(table, options.cards, shapes, card_vram=options.card_vram, mtp_expert_bytes=mtp_expert_bytes),
+        model_memory(table, options.cards, shapes, card_vram=options.group_vram, mtp_expert_bytes=mtp_expert_bytes),
         options,
         table,
     )

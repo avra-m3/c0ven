@@ -20,6 +20,11 @@ ExpertResidency::ExpertResidency(const std::vector<std::string> &files, size_t f
                                  uint64_t slot_bytes, DiskBacking::Unpack unpack, unsigned threads)
     : reader_(files, threads),
       foreground_(reader_, foreground, slot_bytes, unpack),
-      background_(reader_, background, slot_bytes, unpack) {}
+      background_(reader_, background, slot_bytes, unpack), stride_(slot_bytes) {}
+
+uint8_t *ExpertResidency::scratch(uint64_t need) {
+  if (need > stride_ || pieces_.size() >= 128) throw std::logic_error("expert swap scratch exhausted");
+  return pieces_.emplace_back(aligned_buffer(stride_)).get();
+}
 
 }  // namespace engine::shared

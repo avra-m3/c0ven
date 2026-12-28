@@ -30,11 +30,15 @@ class ExpertResidency {
   DirectReader &reader() { return reader_; }
   DiskBacking &backing() { return foreground_; }
   const DiskBacking &backing() const { return foreground_; }
+  // The previous round may still serve CPU misses from its pieces. At most two rounds coexist.
+  uint8_t *scratch(uint64_t need);
   DiskBacking::Lease promote(std::span<const DiskSpan> reads) { return background_.acquire(reads); }
 
  private:
   DirectReader reader_;
   DiskBacking foreground_, background_;
+  uint64_t stride_;
+  std::vector<AlignedBuffer> pieces_;
 };
 
 }  // namespace engine::shared

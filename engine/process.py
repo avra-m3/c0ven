@@ -212,6 +212,17 @@ def ngram_placement(mode: str, plan: MemoryPlan, mem_total: int | None) -> tuple
             return False, 0
 
 
+def add_placement_args(p: argparse.ArgumentParser) -> None:
+    """Register memory caps and prompt sizing on a server or offline planner parser."""
+
+    p.add_argument(
+        "--ram-max", type=protocol.positive_gib, help="ordinary host memory limit in GiB; spill cold experts first"
+    )
+    p.add_argument("--experts", type=int, help="maximum resident experts per layer; 0 caches none")
+    p.add_argument("--prompt-chunk", type=int, help="prompt rows per pass, a multiple of 64; 0 uses single-token steps")
+    p.add_argument("--kv-resident", type=protocol.tokens, help="resident KV tokens per slot; 0 forces full VRAM")
+
+
 def add_component_args(p: argparse.ArgumentParser) -> None:
     """Register optional drafter and image encoder paths and opt-outs on a server or planner parser."""
     p.add_argument(
@@ -223,7 +234,7 @@ def add_component_args(p: argparse.ArgumentParser) -> None:
     p.add_argument(
         "--vision",
         type=Path,
-        help="the image encoder (a companion mmproj file or Nano indexed checkpoint); overrides discovery",
+        help="image encoder: a matching mmproj file or indexed checkpoint; overrides discovery",
     )
     p.add_argument("--no-vision", action="store_true", help="read no images")
 
@@ -233,11 +244,15 @@ def component_paths(
 ) -> tuple[Path | None, Path | None]:
     """Return the drafter and vision paths selected by add_component_args for model, or neither without a model.
     Disable flags skip discovery even with explicit paths. Otherwise pass cards and table_cache to the model's
-    drafter lookup. Check both selected paths exist. A bad file or directory raises ValueError or OSError."""
+    drafter lookup. Serial prompts disable vision discovery.
+    Check both selected paths exist. A bad file or directory raises ValueError or OSError."""
     if model is None:
         return None, None
     draft = None if args.no_draft else args.draft_dir or setup.draft_dir(model, table_cache, cards=cards)
-    vision = None if args.no_vision else args.vision or setup.vision_file(model)
+    serial = getattr(args, "prompt_chunk", None) == 0
+    if serial and args.vision and not args.no_vision:
+        raise ValueError("--vision requires a positive prompt chunk")
+    vision = None if args.no_vision or serial else args.vision or setup.vision_file(model)
     for component in (draft, vision):
         if component is not None:
             component.stat()
@@ -277,11 +292,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="the KV pool the slots share, in tokens (512k = 524,288), at least --context; default: slots x context",
     )
     p.add_argument(
-        "--ram-max",
-        type=float,
-        help="GiB of host memory the engine may plan for at most; a plan over it is refused with options that fit",
-    )
-    p.add_argument(
         "--ngram-ram",
         choices=("auto", "on", "off"),
         default="auto",
@@ -293,7 +303,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--hugepages",
         action="store_true",
         help="use the host's reserved huge pages (vm.nr_hugepages) in order: expert arena, n-gram table or cache, "
-        "streamed KV copies, and checkpoints; what does not fit stays in ordinary host memory",
+        "streamed KV and checkpoints; the arena can yield space to a required KV slab",
     )
     p.add_argument(
         "--card-memory",
@@ -310,6 +320,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--deterministic", action="store_true", help="ADR-0016's switches, for level-6 tests")
     p.add_argument("--fixed-work", action="store_true", help="freeze timing choices for single-request speed checks")
     add_component_args(p)
+    add_placement_args(p)
     p.add_argument("--prompt-budget-ms", type=float, default=SchedulerOptions().prompt_budget_ms)
     p.add_argument("--decode-share", type=float, default=SchedulerOptions().decode_share)
     p.add_argument("--chunk-rows", type=int, default=SchedulerOptions().chunk_rows)
@@ -324,6 +335,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         p.error("--kv-disk-gib must be a positive number")
     if args.card_memory is not None and not 1 <= args.card_memory * GIB < 1 << 64:
         p.error("--card-memory must be positive and fit in uint64 bytes")
+    if args.experts is not None and not 0 <= args.experts < 1 << 31:
+        p.error("--experts must be a nonnegative int32")
     return args
 
 
@@ -656,11 +669,16 @@ def main(argv: list[str] | None = None) -> int:
         cards=len(used) if used else 2,
         usable_vram=card_size,
         card_vram=per_card_vram,
+        experts_per_layer=args.experts,
+        prompt_chunk=args.prompt_chunk,
+        kv_resident=args.kv_resident,
+        vm_blocks=tuple(c.vm_block_bytes or 2 * 2**20 for c in used),
         slots=args.slots,
         context=args.context,
         checkpoints=args.checkpoints,
         kv_tokens=args.kv_tokens,
         host_memory=the_host.memory_limit if the_host is not None else None,
+        arena_memlock=the_host.memlock if the_host and not os.environ.get("ENGINE_UNLOCKED_ARENA") else None,
         ram_max=round(args.ram_max * GIB) if args.ram_max is not None else None,
         hugetlb_pool=hugetlb_pool(args.hugepages and native, the_host),
     )
@@ -709,7 +727,7 @@ def main(argv: list[str] | None = None) -> int:
             budget = dataclasses.replace(
                 probe_plan,
                 options=dataclasses.replace(probe_opts, ngram_in_ram=in_ram, ngram_hugetlb=ngram_huge),
-            ).host_page_budget(kv_staged=all(c.host_flag_polling for c in used[: probe_plan.cards]))
+            ).host_page_budget()
             options = dataclasses.replace(
                 options,
                 ngram_in_ram=in_ram,

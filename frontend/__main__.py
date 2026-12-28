@@ -50,6 +50,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--arch", default="qwen4exp", help="the architecture, for the mock and the reference")
     p.add_argument("--slots", type=int, default=1)
     p.add_argument("--no-draft", action="store_true", help="disable speculative decoding")
+    p.add_argument("--no-vision", action="store_true", help="do not load an image encoder")
+    p.add_argument("--vision", type=Path, help="image encoder path instead of automatic discovery")
+    p.add_argument("--prompt-chunk", type=int, help="prompt rows per pass; 0 uses single-token steps")
+    p.add_argument("--experts", type=int, help="maximum resident experts per layer; 0 caches none")
+    p.add_argument("--kv-resident", type=protocol.tokens, help="resident KV tokens per slot; 0 forces full VRAM")
+    p.add_argument(
+        "--ram-max", type=protocol.positive_gib, help="ordinary host memory limit in GiB; spill cold experts first"
+    )
     p.add_argument(
         "--context",
         type=int,
@@ -121,10 +129,22 @@ def engine_argv(args: argparse.Namespace, arch: str = "", table_cache: Path | No
         "--log-level",
         args.log_level,
     ]
+    for flag, value in (
+        ("--prompt-chunk", args.prompt_chunk),
+        ("--experts", args.experts),
+        ("--kv-resident", args.kv_resident),
+        ("--ram-max", args.ram_max),
+    ):
+        if value is not None:
+            argv += [flag, str(value)]
     if args.engine_backend == "native":
         if args.model is None:
             raise SystemExit("the native engine needs --model")
         argv += ["--model", str(args.model)]
+        if args.no_vision:
+            argv.append("--no-vision")
+        elif args.vision is not None:
+            argv += ["--vision", str(args.vision)]
         if args.no_draft:
             argv.append("--no-draft")
         if arch:

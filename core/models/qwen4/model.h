@@ -32,6 +32,7 @@
 #include "models/shared/dflash_loader.h"
 #include "models/shared/kv_vm.h"
 #include "models/shared/kv_stream.h"
+#include "models/shared/split_decode.h"
 #include "models/shared/mtp_drafter.h"
 #include "models/shared/groups.h"
 #include "models/shared/qwen-family/mrope.h"
@@ -248,8 +249,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   const GgufTensor &src(const std::string &name) { return staged_.read(gguf_.tensor(name), *reader_); }
   void unstage() { staged_.clear(); }
   void load_experts(bool first);
-  std::unique_ptr<HostLayer> host_layer(uint32_t l, uint64_t n, const std::vector<uint64_t> &profile,
-                                        uint64_t stg_bytes, uint32_t positions);
+  void init_decode_events();
+  void run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, StepInput input);
   void record(Card &card, uint32_t width, bool kvs = true, bool head = true, bool tiled_gdn = false);
   void record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t width);
   void record_commit(Card &card);
@@ -299,8 +300,9 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void note_routing(uint32_t layer, const int32_t *ids, uint32_t n, float weight);
   struct SwapPlan {
     uint32_t l, in, out;  // out kNoExpert: in fills the empty slot `slot` (a refill, kv_share.cpp)
-    uint8_t *piece;  // a spare piece the swap thread fills with the outgoing expert
+    uint8_t *piece;  // a spare piece for the incoming disk or outgoing GPU expert
     int32_t slot = -1;
+    bool host_only = false;
   };
   static constexpr uint32_t kNoExpert = UINT32_MAX;
   void swap_maps(const SwapPlan &w);
@@ -387,12 +389,13 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::unique_ptr<qwen_family::Ngram> ngram_;
   std::vector<std::unique_ptr<Card>> cards_;
   std::vector<std::unique_ptr<HostLayer>> host_layers_;
+  std::unique_ptr<shared::ExpertResidency> cold_;
   float *handoff_host_ = nullptr;   // [ngroups - 1][STEP_MAX_ROWS][hc_dim()] decode handoff fallback
   float *phandoff_host_ = nullptr;  // [tmax_][hc_dim()] prompt handoff fallback
   uint16_t *df_feat_host_ = nullptr;  // [STEP_MAX_ROWS][feat_dim] decode DFlash 2 target features across groups
-  bool host_poll_ = true;     // cards support EU polling of host-written decode completion flags
+  bool host_poll_ = true;     // disabled on Xe-HPG and for disk-backed misses
   bool copy_2d_arena_ = true;  // cards support 2D copy_rows over host arena strides above 256 KiB
-  std::vector<uint32_t> miss_layers_;       // layers split on host events when !host_poll_
+  model_ops::DecodeSchedule decode_;
   std::unique_ptr<ze::EventPool> miss_events_;
   uint32_t npp_ = 0;       // pages per slot's row of the table: the context's, rounded up to a multiple of the cards
   uint32_t kv_pages_ = 0;  // pages in the pool

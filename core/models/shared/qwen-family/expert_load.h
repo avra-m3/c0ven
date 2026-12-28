@@ -1,12 +1,17 @@
 // The gate, up and down matrices of a Qwen expert and the group's cache slots.
 #pragma once
 
+#include <array>
+#include <functional>
+#include <span>
+#include <map>
 #include <memory>
 #include <vector>
 
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "load/gguf.h"
+#include "models/shared/expert_residency.h"
 #include "ze/ze.h"
 
 namespace engine::qwen_family {
@@ -17,14 +22,40 @@ struct HostLayer {
   std::vector<int32_t> stage_of;             // expert -> its slot in the prompt path's staging, or -1
   std::vector<uint32_t> uncached;            // the experts not on the cards, in staging order
   std::vector<ExpertWeights> weights;        // expert -> its matrices in the arena (misses only)
-  std::vector<uint8_t *> arena;              // one host allocation per expert not cached: gate, up, down
+  std::vector<uint8_t *> arena;              // null on GPU or disk
   std::vector<uint8_t *> pieces;             // staging position -> its piece, for every expert the cards may leave out
   uint64_t gate_bytes = 0, down_bytes = 0;   // one expert's gate (or up) matrix and its down matrix in the file
   uint64_t gate_row_bytes = 0;
   uint32_t down_parts = 1;                   // down in the arena as one region per card (write_down)
   // An expert in the staging buffer of a card: its half of gate's rows, then of up's, then its region of down.
   uint64_t stg_up_off = 0, stg_down_off = 0, stg_bytes = 0;
+  std::array<DiskSpan, 3> matrices{};  // one expert's gate, up and down at ID zero
+  std::array<DiskSpan, 3> spans(uint32_t expert) const;
+  shared::ExpertTier tier(uint32_t expert) const;
+  ExpertWeights view(const uint8_t *p) const;
+  void stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const;
 };
+
+// One layer's CPU jobs borrow a lease per distinct cold expert until compute_many returns.
+struct ExpertLeases {
+  shared::ExpertResidency *storage = nullptr;
+  std::map<uint32_t, DiskBacking::Lease> held;
+
+  ExpertWeights get(const HostLayer &layer, uint32_t expert);
+};
+
+std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::span<const uint32_t> host,
+                                                    uint32_t layers, uint32_t experts, uint32_t cards, uint32_t used);
+
+struct ExpertPlacement {
+  uint32_t layer, experts, embedding, ff, width;
+  uint32_t cached, host_cap, positions;  // slots now, arena slots, staging slots at the cache floor
+  uint64_t stage_bytes;
+};
+
+std::unique_ptr<HostLayer> place_experts(const GgufModel &file, const ExpertPlacement &p,
+                                         std::span<const uint64_t> profile,
+                                         const std::function<uint8_t *(uint64_t)> &piece);
 
 struct ExpertCache {
   uint32_t gu_type = 0, down_type = 0;

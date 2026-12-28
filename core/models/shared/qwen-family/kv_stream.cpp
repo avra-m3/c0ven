@@ -19,7 +19,7 @@ void Model::init_kv_host(bool first) {
         if (card->layers[l].attn) total_kv_bytes += 2 * layer_bytes;
     }
     kv_host_.slab = shared::init_kv_host(*host_pool_, total_kv_bytes, opt_.kv_huge_bytes,
-                                         opt_.huge_fallback_bytes, host_poll_);
+                                         opt_.huge_fallback_bytes);
     if (kv_host_.slab) {
       kv_staged_ = true;
       kvs_req_stride_ = ((2 + kvs_max_miss(shape_) + 15) / 16) * 16;

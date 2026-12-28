@@ -49,6 +49,7 @@ def test_build_open_config_derives_plan_and_gates_ngram(monkeypatch: pytest.Monk
     )
     assert cfg.cpu_workers == 12
     assert cfg.hugetlb_arena is True
+    assert cfg.arena_huge_pieces == 8
     assert cfg.huge_fallback_bytes == 6 * GIB
     assert cfg.prompt_chunk == 2368
     assert cfg.private_prefix_tail is True

@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from engine.api.interface import OpenConfig, Tensor
+from engine.memory_plan import ARENA_PIECE
 from engine.models import effective_cpu_workers
 
 if TYPE_CHECKING:
@@ -56,20 +57,24 @@ def build_open_config(
         checkpoints=opts.checkpoints,
         kv_resident_cells=mp.kv_resident_cells,
         experts_cached=mp.experts_cached,
+        experts_per_layer=opts.experts_per_layer,
         cpu_workers=effective_cpu_workers(cpu_workers),
         eos_ids=eos_ids,
         vocab_size=vocab_size,
         deterministic=deterministic,
         draft_dir=draft_dir,
         ngram_in_ram=opts.ngram_in_ram if has_ngram else False,
-        hugetlb_arena=opts.hugetlb_pool is not None,
+        hugetlb_arena=mp.arena_hugetlb_claim > 0,
+        arena_huge_pieces=mp.arena_hugetlb_claim // ARENA_PIECE,
         hugetlb_vision=0 < vision_budget <= spare,
         huge_fallback_bytes=huge_fallback,
         ngram_hugetlb=opts.ngram_hugetlb if has_ngram else 0,
         kv_hugetlb=opts.kv_hugetlb,
         checkpoint_hugetlb=opts.checkpoint_hugetlb,
         max_cards=mp.cards,
-        prompt_chunk=prompt_chunk,
+        prompt_chunk=prompt_chunk if opts.prompt_chunk is None else opts.prompt_chunk,
+        serial_prompt=opts.prompt_chunk == 0,
         private_prefix_tail=private_prefix_tail,
         routing_profile=routing_profile,
+        host_experts=mp.tiers.arena if mp.tiers and any(mp.tiers.ssd) else (),
     )

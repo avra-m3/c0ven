@@ -284,10 +284,15 @@ void Model::fill_evict(Pool &pool) {
   std::vector<std::pair<const Evict *, uint32_t>> v;
   for (const Evict &ev : evict_next_)
     for (uint32_t k = 0; k < ev.victims.size(); k++) v.push_back({&ev, k});
-  pool.run(v.size(), [&](uint64_t i) {
+  auto read = [&](uint64_t i) {
     const Evict &ev = *v[i].first;
     fill_piece(ev.l, ev.victims[v[i].second], host_layers_[ev.l]->pieces[ev.first + v[i].second]);
-  });
+  };
+  if (cold_) {
+    for (size_t i = 0; i < v.size(); ++i) read(i);
+  } else {
+    pool.run(v.size(), read);
+  }
   for (const Evict &ev : evict_next_)
     for (uint32_t e : ev.victims) release_expert(ev.l, e);
 }
@@ -321,7 +326,7 @@ void Model::apply_evict(std::chrono::steady_clock::time_point t0, bool beside) {
       hl.stage_of[e] = (int32_t)pos;
       hl.uncached.push_back(e);
       hl.arena[e] = p;
-      hl.weights[e] = {p, p + hl.gate_bytes, p + 2 * hl.gate_bytes, hl.down_parts};
+      hl.weights[e] = hl.view(p);
     }
     for (uint32_t c = 0; c < W; c++) {
       Card &card = group_card(g, c);
@@ -362,13 +367,18 @@ void Model::refill_maps(const SwapPlan &w, std::vector<PieceMove> &moves) {
   const uint32_t pos = (uint32_t)hl.stage_of[w.in], last = (uint32_t)hl.uncached.size() - 1;
   if (pos != last) {
     const uint32_t x = hl.uncached[last];
-    uint8_t *p = hl.pieces[pos];
-    moves.push_back({p, hl.pieces[last], 2 * hl.gate_bytes + hl.down_bytes});
-    hl.arena[x] = p;
-    hl.weights[x] = {p, p + hl.gate_bytes, p + 2 * hl.gate_bytes, hl.down_parts};
+    if (cold_) {
+      std::swap(hl.pieces[pos], hl.pieces[last]);
+    } else {
+      uint8_t *p = hl.pieces[pos];
+      moves.push_back({p, hl.pieces[last], 2 * hl.gate_bytes + hl.down_bytes});
+      hl.arena[x] = p;
+      hl.weights[x] = hl.view(p);
+    }
     hl.stage_of[x] = (int32_t)pos;
     hl.uncached[pos] = x;
   }
+  if (w.piece) spares_[0].push_back(w.piece);
   hl.uncached.pop_back();
   hl.stage_of[w.in] = -1;
   hl.arena[w.in] = nullptr;
@@ -383,7 +393,7 @@ Model::Staging Model::staging_after() const {
   auto at = [&](uint32_t l, uint32_t pos) {
     const HostLayer &hl = *host_layers_[l];
     uint8_t *p = hl.pieces[pos];
-    return ExpertWeights{p, p + hl.gate_bytes, p + 2 * hl.gate_bytes, hl.down_parts};
+    return hl.view(p);
   };
   std::vector<std::pair<uint32_t, uint32_t>> refills;  // layer, staging position: the highest first, as apply_round
   for (const SwapPlan &w : swap_next_)

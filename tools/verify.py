@@ -31,6 +31,7 @@ _SOURCES = {
     "tools": "tools/__init__.py",
     "engine": "engine/__init__.py",
     "engine.api": "engine/api/__init__.py",
+    "engine.api.abi": "engine/api/abi.py",
     "engine.api.interface": "engine/api/interface.py",
     "engine.gguf_files": "engine/gguf_files.py",
     "engine.host": "engine/host.py",

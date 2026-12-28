@@ -1,6 +1,7 @@
 // The n-gram table in RAM against the table read from the file: the same rows, value for value, for 4,096 tokens with
 // random predecessors. Needs the IQ3_S file, and about 27 GiB of host memory for the table.
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -16,7 +17,11 @@ int main() {
   if (path.empty()) return test::skip("the IQ3_S file is not in FLASH_MODEL_DIR");
   GgufModel model(path);
   Ngram file(model);
-  Ngram ram(model, 1u << 20, 128, true);
+  constexpr uint64_t gib = 1ull << 30;
+  const auto bytes = model.tensor("per_layer_token_embd.weight").bytes;
+  const auto huge = std::getenv("NGRAM_TEST_HUGE") ? (bytes + gib - 1) / gib * gib : 0;
+  Ngram ram(model, 1u << 20, 128, true, 8, huge);
+  EXPECT(ram.huge_bytes() == huge, "n-gram table did not use the requested backing");
   if (file.in_ram() || !ram.in_ram()) {
     std::fprintf(stderr, "FAIL: in_ram does not say where the table is\n");
     return 1;

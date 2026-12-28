@@ -6,7 +6,9 @@
 #include <cstring>
 #include <thread>
 
+#include "load/routing.h"
 #include "load/runs.h"
+#include "step.h"
 #include "models/shared/quant_ops.h"
 #include "models/shared/qwen-family/expert_batch.h"
 #include "util/parallel.h"
@@ -15,6 +17,111 @@ namespace engine::qwen_family {
 
 using model_ops::blk;
 using model_ops::write_down;
+
+std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::span<const uint32_t> host,
+                                                    uint32_t layers, uint32_t experts, uint32_t cards, uint32_t used) {
+  if (host.size() != layers ||
+      std::ranges::any_of(host, [&](uint32_t n) { return n > experts; }))
+    throw std::invalid_argument("invalid host expert caps for this model");
+  uint64_t max_bytes = 0;
+  for (uint32_t l = 0; l < layers; ++l) {
+    const auto &g = file.tensor(blk(l, "ffn_gate_exps.weight"));
+    const auto &d = file.tensor(blk(l, "ffn_down_exps.weight"));
+    max_bytes = std::max(max_bytes, (g.bytes * 2 + d.bytes) / experts);
+  }
+  constexpr uint64_t page = DirectReader::kAlign;
+  const auto stride = ((max_bytes + page - 1) / page + 6) * page;
+  const size_t leases = std::max<size_t>(cards, size_t(STEP_MAX_ROWS) * used);
+  return std::make_unique<shared::ExpertResidency>(file.files(), leases, 1, stride, nullptr, 1);
+}
+
+std::unique_ptr<HostLayer> place_experts(const GgufModel &file, const ExpertPlacement &plan,
+                                         std::span<const uint64_t> profile,
+                                         const std::function<uint8_t *(uint64_t)> &piece) {
+  const auto &[l, experts, embd, ff, width, n, cap, positions, stg_bytes] = plan;
+  if (!width || !experts || n > experts || cap > experts) throw std::invalid_argument("invalid expert placement");
+  auto hl = std::make_unique<HostLayer>();
+  const GgufTensor &g = file.tensor(blk(l, "ffn_gate_exps.weight")), &d = file.tensor(blk(l, "ffn_down_exps.weight"));
+  hl->shape = {g.type, d.type, embd, ff};
+  hl->slot_of.assign(experts, -1);
+  hl->stage_of.assign(experts, -1);
+  const auto order = expert_order<uint64_t>(experts, n, l, profile);
+  std::vector<bool> resident(experts);
+  const uint32_t host = std::min(uint32_t(experts - n), cap);
+  const shared::TierCounts tiers{uint32_t(n), host, uint32_t(experts - n - host)};
+  for (uint32_t i = 0; i < experts; ++i) {
+    const auto tier = tiers.at(i);
+    if (tier == shared::ExpertTier::gpu) hl->slot_of[order[i]] = int32_t(i);
+    resident[order[i]] = tier == shared::ExpertTier::host;
+  }
+  const uint64_t eg = g.bytes / experts, ed = d.bytes / experts;  // one expert's matrix
+  hl->gate_bytes = eg;
+  hl->down_bytes = ed;
+  hl->gate_row_bytes = g.row_bytes();
+  hl->down_parts = width;
+  hl->stg_up_off = shared::align256((uint64_t)(ff / width) * g.row_bytes());
+  hl->stg_down_off = 2 * hl->stg_up_off;
+  hl->stg_bytes = stg_bytes;
+  hl->weights.resize(experts);
+  hl->arena.assign(experts, nullptr);
+  const auto &u = file.tensor(blk(l, "ffn_up_exps.weight"));
+  hl->matrices = {{{g.shard, g.offset, eg}, {u.shard, u.offset, eg}, {d.shard, d.offset, ed}}};
+  const auto payload = 2 * eg + ed;
+  for (uint32_t e = 0; e < experts; e++) {
+    if (hl->slot_of[e] >= 0) continue;
+    auto *p = resident[e] ? piece(payload) : nullptr;
+    hl->arena[e] = p;
+    hl->weights[e] = hl->view(p);
+    hl->stage_of[e] = int32_t(hl->uncached.size());
+    hl->uncached.push_back(e);
+    hl->pieces.push_back(p);
+  }
+  // A borrowed VM block can evict into the remaining arena slots; a null slot falls back to disk.
+  while (hl->pieces.size() < positions) hl->pieces.push_back(hl->pieces.size() < cap ? piece(payload) : nullptr);
+  return hl;
+}
+
+std::array<DiskSpan, 3> HostLayer::spans(uint32_t expert) const {
+  if (expert >= slot_of.size()) throw std::out_of_range("invalid cold expert ID");
+  auto offsets = matrices;
+  for (auto &s : offsets) s.offset += expert * s.bytes;
+  return offsets;
+}
+
+shared::ExpertTier HostLayer::tier(uint32_t e) const {
+  if (slot_of[e] >= 0) return shared::ExpertTier::gpu;
+  return arena[e] ? shared::ExpertTier::host : shared::ExpertTier::disk;
+}
+
+ExpertWeights HostLayer::view(const uint8_t *p) const {
+  if (!p) return {};
+  return {p, p + gate_bytes, p + 2 * gate_bytes, down_parts};
+}
+
+ExpertWeights ExpertLeases::get(const HostLayer &layer, uint32_t e) {
+  if (e >= layer.weights.size()) throw std::out_of_range("invalid expert miss");
+  if (layer.weights[e].gate) return layer.weights[e];
+  if (!storage || layer.slot_of[e] >= 0) throw std::logic_error("no backing for expert miss");
+  auto [it, fresh] = held.try_emplace(e);
+  auto &lease = it->second;
+  if (fresh) lease = storage->backing().acquire(layer.spans(e));
+  ExpertWeights w{lease.part(0).data(), lease.part(1).data(), lease.part(2).data(), layer.down_parts};
+  w.row_major_down = true;
+  return w;
+}
+
+void HostLayer::stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) const {
+  const uint64_t half = gate_bytes / down_parts, part = down_bytes / down_parts;
+  std::memcpy(dst, expert.gate + rank * half, half);
+  std::memcpy(dst + stg_up_off, expert.up + rank * half, half);
+  if (!expert.row_major_down || down_parts == 1) {
+    std::memcpy(dst + stg_down_off, expert.down + rank * part, part);
+    return;
+  }
+  const uint64_t row = part / shape.n_embd;
+  for (uint32_t r = 0; r < shape.n_embd; ++r)
+    std::memcpy(dst + stg_down_off + r * row, expert.down + (r * down_parts + rank) * row, row);
+}
 
 // A routing profile (tools/route_profile.cpp): lines "layer expert count", '#' starting a comment line.
 std::vector<uint64_t> read_routing_profile(const std::string &path, uint32_t layers, uint32_t experts) {
@@ -52,7 +159,7 @@ void pack_experts(DirectReader &reader, Pool &pool, const GgufModel &file, const
       if (hl.slot_of[e] >= 0) o[hl.slot_of[e]] = e;
     if (first)
       for (uint32_t e = 0; e < hl.slot_of.size(); e++)
-        if (hl.slot_of[e] < 0) o.push_back(e);
+        if (hl.arena[e]) o.push_back(e);
     for (uint32_t i = 0; i < o.size(); i += kBatch)
       batches.push_back({l, i, std::min<uint32_t>(kBatch, (uint32_t)o.size() - i)});
     per_expert = std::max(per_expert, 2 * ExpertBatch::capacity(hl.gate_bytes) + ExpertBatch::capacity(hl.down_bytes));

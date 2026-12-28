@@ -13,7 +13,7 @@ from typing import cast
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS, OpenConfig, SplitKind, Tensor
 from engine.gguf_files import first_shard
-from engine.memory_plan import GIB, MIB, MemoryPlan, ModelMemory, PlanOptions, host_limit
+from engine.memory_plan import GIB, MIB, SSD_HOST_FLOOR, MemoryPlan, ModelMemory, PlanOptions
 from engine.models.qwen4exp import numbers
 from engine.models.qwen4exp.draft import (
     Q8_BLOCK,
@@ -286,27 +286,28 @@ def model_memory(
     working: Mapping[int, int],
     *,
     working_experts: int = 512,
+    kv_tail_claims: int = 2,
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
     replicate_ple_history: bool = False,
     dflash_attention_input: bool = False,
     mtp_expert_bytes: tuple[int, int] | None = None,
-    resident_block_bytes: int = 0,
 ) -> ModelMemory:
     """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card at `working_experts` rows per router, excluding the reserve.
+    Each verifier row needs `kv_tail_claims` pages beyond its indexer selection and read-ahead.
     With `replicate_ple_history`, each card reserves and checkpoints a full PLE history.
     With dflash_attention_input, the drafter taps the mixer after each configured target layer.
-    A positive `resident_block_bytes` enables full KV residency for a single group and gives the VM block size
-    for its expert cache. Raise ValueError for an unsupported card count or incompatible router."""
+    Raise ValueError for an unsupported card count or incompatible router."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
     arch = table.architecture
     used = table.field(f"{arch}.expert_used_count")
     width = table.field(f"{arch}.embedding_length")
     count = router_width(table.field(f"{arch}.expert_count"), used, table.layers)
+    assert isinstance(used, int)  # checked by router_width
     for tensor in table.tensors:
         if tensor.name.endswith(".ffn_gate_inp.weight") and tensor.shape != (width, count):
             raise ValueError(f"{tensor.name} disagrees with embedding_length or expert_count")
@@ -323,11 +324,22 @@ def model_memory(
     # The target and MTP share STEP_MAX_ROWS of decode logits.
     extra += max(0, max(count, head) - working_experts) * 16 * F32
     expert_total = table.bytes_of(Category.EXPERTS)
+    # Each rank stages at most one expert during prompt. Decode can borrow one lease per row and route.
+    by_name = table.by_name()
+    host_sizes = tuple(
+        sum(by_name[f"blk.{layer}.ffn_{matrix}_exps.weight"].nbytes for matrix in ("gate", "up", "down")) // count
+        for layer in range(table.layers)
+    )
+    # Three unaligned O_DIRECT spans, one promotion slot and two banks of swap pieces.
+    disk_slot = -(-max(host_sizes) // 4096) * 4096 + 6 * 4096
+    disk_ring = (max(16 * used, cards) + 1 + 2 * 64) * disk_slot
     experts = table.layers * count
     kinds = table.layer_kinds()
     attention = kinds.count(LayerKind.ATTENTION)
     kv_values, key_values = _widths(table)
     kv_cell = attention * _q8(kv_values)
+    # kvs_row_claims in model_impl.h: 512 indexed pages and 32 ahead, for up to 8 rows of a slot.
+    min_stream_pages = 8 * (512 + kv_tail_claims + 32) + 1
     indexer_cell = attention * _q8(key_values)
     # The prompt path's fp16 K and V for each context token (prompt.cpp, `P.kh`, `P.vh`). Per pool token: each
     # attention layer's pooled indexer key in f32, one for each page (model.cpp, `L.pooled`), and one fp16 copy of
@@ -379,18 +391,11 @@ def model_memory(
     if len(groups) == 1:
         draft_kv_planned = draft_kv // cards
         slot_bytes = [_stage_bytes(table, layer, cards) for layer in range(table.layers)]
-        # share_cards backs each layer separately. Its expert slots use the same aligned matrices as staging.
-        block = resident_block_bytes
-        full_cache = 0
-        if block > 0:
-            for size in slot_bytes:
-                layer_bytes = size * table.experts_per_layer
-                full_cache += -(-layer_bytes // block) * block
 
         def working_of(o: PlanOptions, pool: int) -> int:
             """What the core holds beside the plan's rows, and the difference between its K and V and indexer keys and
             those rows: the plan counts a draft ring on each slot, and raw keys for each slot's whole context."""
-            rows = min(PROMPT_CHUNK, o.context // 64 * 64)
+            rows = min(PROMPT_CHUNK if o.prompt_chunk is None else o.prompt_chunk, o.context // 64 * 64)
             by_context = (rows + fp16_kv) * o.context // cards
             by_pool = (attention * pooled_key + split_key) * pool // cards
             drafter = draft_working(o, rows, cards, last=True)
@@ -405,20 +410,27 @@ def model_memory(
         return ModelMemory(
             cards=cards,
             staging_per_uncached=STAGED_LAYERS * max(slot_bytes),
-            resident_expert_bytes=full_cache,
+            cache_slot_bytes=tuple(slot_bytes),
             weights_per_card=sum(bytes_per_card(t, cards, split_of) for t in table.tensors),
             draft_per_card=draft_per_card(shapes, cards, mtp_expert_bytes=mtp_expert_bytes),
             working_per_card=CORE_RESERVE + working[cards] + extra,
             layers=table.layers,
             experts=experts,
             expert_bytes=expert_total // experts,
+            layer_expert_bytes=host_sizes,
+            routes_per_row=used,
+            uniform_cache=True,
+            ssd_tier=True,
+            ssd_headroom=SSD_HOST_FLOOR,
+            ssd_staging_ring=disk_ring,
             kv_cell_per_card=kv_cell // cards,
             indexer_cell_per_card=indexer_cell // cards,
             state_per_card=checkpoint_bytes // cards,
             draft_kv_per_card=draft_kv // cards,
             resident_cells=numbers.RESIDENT_CELLS,
+            min_stream_pages=min_stream_pages,
             kv_cell_host=kv_cell,
-            draft_kv_host=draft_kv,
+            draft_kv_host=0,
             draft_host=df.selector_host_bytes + vocab_bytes if df else 0,
             host_kv_only_if_streamed=True,
             checkpoint_bytes=checkpoint_bytes,
@@ -471,7 +483,7 @@ def model_memory(
         return tuple(out)
 
     def card_working_of(o: PlanOptions, pool: int) -> tuple[int, ...]:
-        rows = min(PROMPT_CHUNK, o.context // 64 * 64)
+        rows = min(PROMPT_CHUNK if o.prompt_chunk is None else o.prompt_chunk, o.context // 64 * 64)
         out: list[int] = []
         for d, grp in enumerate(by_card):
             w = grp.w
@@ -493,13 +505,20 @@ def model_memory(
         layers=table.layers,
         experts=experts,
         expert_bytes=expert_total // experts,
+        layer_expert_bytes=host_sizes,
+        routes_per_row=used,
+        uniform_cache=True,
+        ssd_tier=True,
+        ssd_headroom=SSD_HOST_FLOOR,
+        ssd_staging_ring=disk_ring,
         kv_cell_per_card=kv_cell // cards,
         indexer_cell_per_card=indexer_cell // cards,
         state_per_card=checkpoint_bytes // cards,
         draft_kv_per_card=draft_kv // groups[-1].w,
         resident_cells=numbers.RESIDENT_CELLS,
+        min_stream_pages=min_stream_pages,
         kv_cell_host=kv_cell,
-        draft_kv_host=draft_kv,
+        draft_kv_host=0,
         draft_host=df.selector_host_bytes + vocab_bytes if df else 0,
         host_kv_only_if_streamed=True,
         checkpoint_bytes=checkpoint_bytes,
@@ -509,6 +528,8 @@ def model_memory(
         ngram_row_bytes=next(
             (t.nbytes // t.shape[-1] for t in table.tensors if split_of(t.name) is SplitKind.FILE and t.shape), 0
         ),
+        cache_slot_bytes=tuple(_stage_bytes(table, layer, g.w) for g in groups for layer in range(g.l0, g.l1)),
+        card_kv_cell=tuple(card_attn[d] * _q8(kv_values) // g.w for d, g in enumerate(by_card)),
         card_weights=tuple(card_weights),
         groups=tuple(grp.devs for grp in groups),
         group_layers=tuple((grp.l0, grp.l1) for grp in groups),
@@ -542,7 +563,7 @@ def open_from_plan(
         if served
         else ()
     )
-    limit = host_limit(mp.options) if options.hugetlb_pool is not None else None
+    limit = mp.ordinary_host_limit if options.hugetlb_pool is not None else None
     config = build_open_config(
         mp,
         shard_paths=tuple(str(p) for p in table.shard_paths),

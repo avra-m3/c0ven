@@ -11,6 +11,12 @@ The arguments after the image name in `docker run` are the server's options. The
 | `--context` | Qwen's trained length; see [Nano's default and limit](MODEL_FILES.md#nemochonk-nano) | Context length in tokens. For Qwen, a multiple of 4 up to 4 times the trained length. Above that trained length, YaRN scales every request, short ones too. |
 | `--default-max-tokens` | the rest of the context | What a request without `max_tokens` may write, in tokens (`32k` is 32,768). |
 | `--kv-tokens` | slots x context | The KV cache the slots share, in tokens (`512k` is 524,288), at least `--context`. See below for how each model uses memory. |
+| `--kv-resident` | automatic | For Qwen: tokens of KV to keep on the cards per slot, rounded up to whole page stripes. `0` requires the whole pool in VRAM. |
+| `--experts` | automatic | For Qwen: maximum cached experts per routed layer. `0` leaves all routed experts off the cards. |
+| `--ram-max` | available ordinary RAM less the host reserve | GiB of ordinary host memory the engine may use. Cold experts stay in the model files when RAM is short. |
+| `--prompt-chunk` | model default | For Qwen: maximum prompt rows per pass, a multiple of 64. `0` reads one token per step and skips vision. |
+| `--vision` | model default | A matching projector GGUF or indexed checkpoint. Cannot be used with `--prompt-chunk 0`. |
+| `--no-vision` | off | Skip image weights and their memory allowance. |
 | `--kv-disk` | | A folder on a fast drive for checkpoints the server would otherwise drop. In a container, a mounted volume. See [the disk tier](CACHING.md#the-disk-tier). |
 | `--kv-disk-gib` | `64` | GiB the `--kv-disk` folder holds at most; the checkpoints used longest ago go first. |
 | `--host` | `127.0.0.1` | Address to listen on. |
@@ -34,36 +40,40 @@ pauses and starts again from where it was once there is room, rereading its prom
 ([CACHING.md](CACHING.md#the-shared-room-for-the-token-cache)). One that reaches `max_tokens`, or
 `--default-max-tokens` without it, ends with the finish reason `length`.
 
-Flash-Next and Qwen4 lend unused KV memory to the expert cache unless `--deterministic` is set. When the KV
-cache streams, each request keeps up to 32,768 tokens of K and V in VRAM and a full copy of K and V in
+For Qwen the [planner](adr/0132-streamed-kv.md) keeps the whole KV pool in VRAM if every card can hold
+its share alongside all experts. Otherwise it sizes a ring per slot and keeps a full copy in
 pinned host memory or [reserved huge pages](#reserved-huge-pages). For Flash-Next the host copy takes
 [13,056 bytes per token](measurements/MEMORY_BUDGET.md#kv-computed), or 13.7 GB for four 262,144-token slots.
-For an explicit image encoder, use `--engine-arg=--vision=<path>`. The path is a matching mmproj GGUF or
-[Nano's indexed checkpoint](MODEL_FILES.md#nemochonk-nano).
-See [Nano's memory placement and restrictions](MODEL_FILES.md#nemochonk-nano).
+Increasing `--kv-tokens` allows more cached prefixes without raising the context limit of one request.
 
-`ZE_AFFINITY_MASK` limits which cards the engine sees. `--no-draft` decodes without a drafter. Other useful engine
-flags go through `--engine-arg`: `--no-vision`, `--deterministic`, `--checkpoints N`, `--ram-max GiB`, which refuses a
-configuration that would take more host memory, `--ngram-ram on|off`, which holds the n-gram table (28.8 GB) in RAM or leaves it in the file; by
-default it is in RAM when the host has room for it, `--hugepages`, which uses the host's reserved huge pages
-(see below), and `--card-memory GiB`, which limits the memory the engine takes on
-each card, for a card that also drives a desktop (`python -m engine --help` lists them all).
+The Qwen [expert cache](adr/0133-expert-tiers.md) can borrow idle KV blocks unless `--deterministic` or
+`--experts` is set. The engine keeps uncached experts in locked RAM or huge pages up to its memory
+budget. It reads the coldest from the model files on demand. Use a fast local drive that supports
+direct I/O. A low locked-memory limit can increase disk reads. `--kv-disk` controls a separate cache
+for conversation state. A configuration still fails if the working set cannot fit.
+
+`ZE_AFFINITY_MASK` limits which cards the engine sees. `--no-draft` decodes without a drafter.
+Use `--engine-arg` for `--deterministic`, `--checkpoints N`, `--hugepages` and `--card-memory GiB`
+(a cap per card, useful when one also drives a desktop). `--ngram-ram on|off` holds the Flash-Next
+n-gram table in RAM or leaves it in the file. By default it is in RAM when the host has room for it.
+`python -m engine --help` lists the engine flags.
 
 `--engine-arg=--fixed-work` is for the [single-request speed check](TESTING.md#reading-a-comparison).
 It keeps expert swaps on their fixed schedule and ignores measured window and scheduler costs.
 It does not guarantee identical tokens. Use `--deterministic` for token checks.
 
-## Qwen card groups
+<a id="qwen-card-groups"></a>
+
+## Card groups
 
 Qwen4 and Flash-Next use one to eight visible cards. By default the engine forms pairs and leaves one
 single card at the end for an odd count. Set `ENGINE_GROUPS` to a comma-separated list of group widths
 to change the split. Each width is 1 or 2 and the sum must equal the card count. For example, `1,2`
 places the first layers on one card and the last layers, output head and drafter on a pair.
-The [placement rule](adr/0118-qwen-card-groups.md) uses the cards' memory and peer access.
+[Qwen placement](adr/0118-qwen-card-groups.md) considers peer access as well as card memory.
 The planner and the core cap each card separately before grouping and setting aside the driver's reserve.
-Without a cap, each card keeps its own capacity. The core also checks peer access, so its pairs can differ
-from the planner's. With more than one group the plan keeps its per-card working memory estimates: a
-single value from a previous load cannot describe different layer ranges.
+Without a cap, each card keeps its own capacity. Qwen's pairs can differ from the planner's when peer access varies.
+With more than one group the plan keeps its per-card working memory estimates: a single value from a previous load cannot describe different layer ranges.
 
 ## Reserved huge pages
 
@@ -89,8 +99,9 @@ whole in them, reserve 27 GiB more than the arena needs, 13,824 pages of 2 MiB. 
 `hugetlb` rows say where the table is, how many rows its cache holds, and what each part takes.
 
 The pages left after that can hold streamed KV for the target model, then conversation checkpoints
-([ADR-0093](adr/0093-hugetlb-host-pool.md)). Each must fit in full. If KV does not fit or a card cannot poll
-host flags, the pages remain available for checkpoints. The huge-page budget excludes draft KV.
+([ADR-0093](adr/0093-hugetlb-host-pool.md)). Each must fit in full. Both Arc families can stage KV through host events.
+When ordinary memory cannot hold the host copy even without any experts in
+ordinary RAM, the arena can [yield whole pieces](adr/0132-streamed-kv.md) to the KV slab.
 With `ENGINE_STREAM_VISION_WEIGHTS=ON` at build time, spare pages can then hold
 [image weights](DESIGN.md#6-memory). The default build keeps the encoder's ordinary allocation.
 

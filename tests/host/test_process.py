@@ -90,9 +90,17 @@ def test_a_plan_that_does_not_fit_is_refused():
     assert p.stdout.startswith("ERR - memory plan:")
 
 
+def test_a_tight_arena_can_spill_before_shortening_the_context():
+    config, memory = model_module("qwen4exp").open_config(None, plan_options(slots=1, ram_max=20 * 2**30))
+    assert memory.tiers is not None
+    assert sum(memory.tiers.ssd) > 0
+    assert config.host_experts == memory.tiers.arena
+    assert memory.host_bytes <= 20 * 2**30
+
+
 def test_a_plan_over_ram_max_is_refused_with_options_that_fit():
     p = subprocess.run(
-        [sys.executable, "-m", "engine", "--backend", "mock", "--arch", "qwen4exp", "--ram-max", "20"],
+        [sys.executable, "-m", "engine", "--backend", "mock", "--arch", "qwen4exp", "--ram-max", "6"],
         input="",
         capture_output=True,
         text=True,
@@ -864,11 +872,19 @@ def test_hugetlb_fallback_past_host_limit_fails_serve() -> None:
 
     gib = 2**30
     opts = plan_options(
-        slots=2, context=262_144, checkpoints=4, hugetlb_pool=32 * gib, huge_page=gib, host_memory=20 * gib
+        slots=2,
+        context=262_144,
+        checkpoints=4,
+        kv_resident=32768,
+        hugetlb_pool=32 * gib,
+        huge_page=gib,
+        host_memory=20 * gib,
     )
     cfg, mp = q4_setup.open_config(None, replace(opts, kv_hugetlb=6 * gib, checkpoint_hugetlb=gib))
     assert cfg.hugetlb_arena
-    assert cfg.huge_fallback_bytes == 20 * gib - mp.host_bytes
+    assert mp.kv_reserved_bytes > 0
+    assert mp.ordinary_host_limit == 15 * gib
+    assert cfg.huge_fallback_bytes == mp.ordinary_host_limit - mp.host_bytes
     engine = MockEngine()
 
     def reject_fallback(facts: EngineFacts) -> str | None:
