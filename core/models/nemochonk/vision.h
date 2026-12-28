@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -10,11 +11,13 @@
 #include "load/direct.h"
 #include "models/nemochonk/pixtral.h"
 #include "models/nemochonk/weights.h"
+#include "models/shared/vision_weights.h"
 
 namespace engine {
 class HostPool;
 namespace ze {
 class Runtime;
+class Library;
 }
 }  // namespace engine
 
@@ -25,7 +28,17 @@ struct VisionPlan {
   explicit VisionPlan(const std::string &path, Pixtral &tower);
   std::vector<std::string> paths;
   std::vector<std::pair<Pixtral::Weight *, Weight>> tensors;
+  std::vector<uint64_t> stages;  // patch projection, one per attention block, then merger and adapter
   uint64_t bytes = 0;  // BF16, after restoring the on-disk representation
+};
+
+struct PixtralDevice {
+  ze::Runtime &rt;
+  ze::Library &lib;
+  uint64_t available;  // total usable bytes including the text model, excluding the reserve
+
+  // Return no rows if transient scratch does not fit. The tower borrows the contiguous stage layout in weights.
+  std::vector<uint16_t> encode(const Pixtral &t, const shared::VisionWeights &weights, const Image &im, Pool &workers) const;
 };
 
 class Vision {
@@ -33,7 +46,7 @@ class Vision {
   static constexpr ImageShape shape{10, kNoToken, Pixtral::pixels, 2, 12, 13, 110};
   static constexpr uint32_t limit = Pixtral::limit;
 
-  Vision(ze::Runtime &rt, HostPool &pool, const Options &opt, uint64_t slot_bytes);
+  Vision(ze::Runtime &rt, ze::Library &lib, HostPool &pool, const Options &opt, uint64_t slot_bytes);
   // A pre-bound tower borrows its weights and staging storage for the encoder's lifetime.
   Vision(Pixtral tower, std::span<uint16_t> stage, uint32_t slots)
       : tower_(std::move(tower)), workers_(0), stage_(stage), images_(slots) {}
@@ -60,6 +73,8 @@ class Vision {
   }
 
  private:
+  std::optional<PixtralDevice> device_;
+  shared::VisionWeights weights_;
   AlignedBuffer fallback_;
   Pixtral tower_;
   Pool workers_;

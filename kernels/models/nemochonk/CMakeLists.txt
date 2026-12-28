@@ -11,3 +11,4 @@ engine_add_kernel_module(gdp_chunk SOURCE_XE2 kernels/models/nemochonk/gdp_chunk
                          SOURCE_XE_HPG kernels/models/nemochonk/xe_hpg/gdp_chunk.cl
                          OPTIONS ${nano_large})
 engine_add_kernel_module(nano_dflash SOURCE kernels/models/nemochonk/dflash.cl OPTIONS ${nano_include})
+engine_add_kernel_module(pixtral SOURCE kernels/models/nemochonk/pixtral.cl)
