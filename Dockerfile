@@ -99,10 +99,8 @@ COPY cmake/kernels.cmake cmake/kernels.cmake
 COPY shared shared
 COPY kernels kernels
 COPY core/models/qwen4exp/kernel_sizes.h core/models/qwen4exp/layout.h \
-     core/models/qwen4exp/vision_sizes.h \
      core/models/qwen4exp/
 COPY core/models/qwen4/kernel_sizes.h core/models/qwen4/layout.h \
-     core/models/qwen4/vision_sizes.h \
      core/models/qwen4/
 COPY core/models/nemochonk/kernel_sizes.h core/models/nemochonk/dflash_shape.h \
      core/models/nemochonk/

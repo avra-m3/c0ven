@@ -62,7 +62,11 @@ def test_dflash_discovery_and_header_reading(tmp_path: Path) -> None:
         {
             "__metadata__": {"format": "pt"},
             "fc.weight": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [0, 8]},
-            "candidate_selector.weight": {"dtype": "BF16", "shape": [2, 2], "data_offsets": [8, 16]},
+            "candidate_selector.predecessor_codebook.weight": {
+                "dtype": "BF16",
+                "shape": [2, 2],
+                "data_offsets": [8, 16],
+            },
         },
         payload=b"\x00" * 16,
     )
@@ -76,8 +80,9 @@ def test_dflash_discovery_and_header_reading(tmp_path: Path) -> None:
     assert classify_draft_dir(df) is DraftKind.DFLASH
     assert is_dflash_dir(df)
     assert find_dflash_dir(model) == df
-    assert read_dflash_shapes(df) == {"fc.weight": (2, 2)}
-    assert read_shapes(df) == {"fc.weight": (2, 2)}
+    assert read_dflash_shapes(df) == {"fc.weight": (2, 2), "candidate_selector.predecessor_codebook": (2, 2)}
+    with pytest.raises(ValueError, match="missing dflash_config"):
+        read_shapes(df)
     assert dflash_hidden_size(df) == 2048
 
 

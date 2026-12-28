@@ -70,6 +70,9 @@ typedef struct {
   DraftRow rows[STEP_MAX_ROWS];
 } DraftPlan;
 
+// Attention scratch limits. One work-group covers at most four query heads of one KV head.
+#define DRAFT_MAX_HEAD_DIM 256
+#define DRAFT_TILE_HEADS 4
 #define DRAFT_NO_SLOT 0xffffffffu
 #define DRAFT_NO_HEAD 0xffffffffu
 

@@ -13,6 +13,7 @@ from typing import cast
 
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS, OpenConfig, SplitKind, Tensor
+from engine.gguf_files import first_shard
 from engine.memory_plan import GIB, MIB, MemoryPlan, ModelMemory, PlanOptions, host_limit
 from engine.models.qwen4exp import numbers
 from engine.models.qwen4exp.draft import (
@@ -25,8 +26,8 @@ from engine.models.qwen4exp.draft import (
     read_shapes,
 )
 from engine.models.qwen4exp.tensors import Category, FileTensor, LayerKind, TensorTable, from_gguf_cached
-from engine.models.qwen_checkpoint import checkpoint
-from engine.models.shared.dflash import find_dflash_dir
+from engine.models.qwen_checkpoint import checkpoint, router_width
+from engine.models.shared.dflash import DflashTensors, find_dflash_dir
 from engine.models.shared.open_config import build_open_config
 from engine.safetensors import is_safetensors
 
@@ -147,39 +148,61 @@ def planning_cards(available: int) -> int:
     return available
 
 
+def _mtp_companion(model: Path) -> Path | None:
+    root = model if model.is_dir() else model.parent
+    exact = first_shard(root / f"mtp-{model.name}")
+    if exact.is_file() and exact.suffix == ".gguf":
+        return exact
+    for directory in (root, root / "MTP", root / "mtp"):
+        matches = {
+            first_shard(file)
+            for file in directory.glob("mtp*.gguf")
+            if (file.name == "mtp.gguf" or file.name.startswith("mtp-")) and file.is_file()
+        }
+        if matches:
+            return matches.pop() if len(matches) == 1 else None
+    return None
+
+
 def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
-    """The drafter for `model` on any card count: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
-    (MODEL_FILES.md, "The DFlash 2 drafter"), else the index or GGUF for an embedded MTP block, else `mtp/` with its
-    manifest (MODEL_FILES.md, "The MTP layer"), else None. A `dflash/` that holds only the split layout
-    (`dflash-manifest.json`) raises FileNotFoundError."""
+    """Find the drafter for `model` on any card count. Prefer DFlash, then embedded MTP, a companion GGUF,
+    then a raw MTP manifest. Return None if absent. `table_cache` optionally retains GGUF headers.
+    Raise FileNotFoundError for a legacy DFlash layout. Model header and I/O errors propagate."""
     dflash = find_dflash_dir(model)
     if dflash is not None:
         return dflash
     if is_safetensors(model):
         source = checkpoint(model)
-        return source.path if source.mtp else None
-    if model.is_file() and embedded_mtp_layer(file_table(model, table_cache)) is not None:
+        if source.mtp:
+            return source.path
+    elif model.is_file() and embedded_mtp_layer(file_table(model, table_cache)) is not None:
         return model
-    mtp = model.parent / "mtp"
+    if companion := _mtp_companion(model):
+        return companion
+    mtp = (model if model.is_dir() else model.parent) / "mtp"
     return mtp if (mtp / "mtp-manifest.json").is_file() else None
 
 
 def read_draft_shapes(
     draft: Path, model: Path | None, table_cache: Path | None = None
 ) -> tuple[dict[str, tuple[int, ...]], tuple[int, int] | None]:
-    """Read drafter tensor shapes and optional per-expert MTP bytes from a directory or from the model GGUF."""
+    """Read drafter tensor shapes and optional per-expert MTP bytes. `draft` is a directory, the target index
+    or a GGUF. `model` is required for a file. `table_cache` optionally retains GGUF headers. Raise ValueError
+    for an incompatible companion. Manifest, header and I/O errors propagate."""
     if draft.is_file():
         if model is None:
             raise ValueError(f"{draft} is a file, not a drafter directory")
-        if is_safetensors(model):
-            source = checkpoint(model)
-            if draft.resolve() != source.path.resolve() or not source.mtp:
-                raise ValueError(f"{draft}: not this checkpoint's MTP layer")
-            return {t.name: t.shape for t in source.mtp}, None
         raw = file_table(model, table_cache)
-        if draft.resolve() not in {p.resolve() for p in raw.shard_paths}:
-            raise ValueError(f"{draft} is a file, not this model's GGUF")
-        return read_gguf_mtp(raw)
+        if any(draft.samefile(p) for p in raw.shard_paths):
+            if is_safetensors(model):
+                source = checkpoint(model)
+                if not source.mtp:
+                    raise ValueError(f"{draft}: checkpoint has no MTP layer")
+                return {t.name: t.shape for t in source.mtp}, None
+            return read_gguf_mtp(raw)
+        if is_safetensors(draft):
+            raise ValueError(f"{draft}: not this checkpoint's MTP layer")
+        return read_gguf_mtp(file_table(draft, table_cache), target=decoder_table(raw))
     return read_shapes(draft), None
 
 
@@ -422,24 +445,47 @@ def model_memory(
     split_of: Callable[[str], SplitKind],
     working: Mapping[int, int],
     *,
+    working_experts: int = 512,
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
     replicate_ple_history: bool = False,
     dflash_value_bytes: int = F32,
+    dflash_prompt: bool = False,
     mtp_expert_bytes: tuple[int, int] | None = None,
     resident_block_bytes: int = 0,
 ) -> ModelMemory:
     """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
-    fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and
-    checkpoints a full PLE history. `dflash_value_bytes` is the size of each DFlash ring element.
+    fixed working bytes per card at `working_experts` rows per router, excluding the reserve.
+    With `replicate_ple_history`, each card reserves and checkpoints a full PLE history.
+    `dflash_value_bytes` is the size of each DFlash ring element.
+    `dflash_prompt` enables full prompt-window capture and uses taps after the configured layers.
     A positive `resident_block_bytes` enables full KV residency for a single group and gives the VM block size
-    for its expert cache. Raise ValueError for an unsupported card count."""
+    for its expert cache. Raise ValueError for an unsupported card count or incompatible router."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
+    arch = table.architecture
+    used = table.field(f"{arch}.expert_used_count")
+    width = table.field(f"{arch}.embedding_length")
+    count = router_width(table.field(f"{arch}.expert_count"), used, table.layers)
+    for tensor in table.tensors:
+        if tensor.name.endswith(".ffn_gate_inp.weight") and tensor.shape != (width, count):
+            raise ValueError(f"{tensor.name} disagrees with embedding_length or expert_count")
+        if tensor.category is Category.EXPERTS and (len(tensor.shape) != 3 or tensor.shape[-1] != count):
+            raise ValueError(f"{tensor.name} disagrees with expert_count")
+    head = 0
+    if any(name.startswith("mtp.") for name in shapes):
+        router = shapes.get("mtp.layers.0.mlp.gate.weight", ())
+        if len(router) != 2 or router[1] != width:
+            raise ValueError(f"MTP needs a router of embedding width {width}; the head gives {router}")
+        head = router_width(router[0], used, 1)
+    # Extra prompt logits, count/base/cursor, two tile lists and three maps per layer beyond the reference budget.
+    extra = max(0, count - working_experts) * ((PROMPT_CHUNK + 3 + 3 * table.layers) * F32 + 2 * 16)
+    # The target and MTP share STEP_MAX_ROWS of decode logits.
+    extra += max(0, max(count, head) - working_experts) * 16 * F32
     expert_total = table.bytes_of(Category.EXPERTS)
-    experts = table.layers * table.experts_per_layer
+    experts = table.layers * count
     kinds = table.layer_kinds()
     attention = kinds.count(LayerKind.ATTENTION)
     kv_values, key_values = _widths(table)
@@ -456,10 +502,36 @@ def model_memory(
     draft_kv = numbers.DRAFT_WINDOW * _q8(draft_kv_cell(shapes, kv_values))
 
     widths_use = tuple(widths) if widths else parse_group_widths(os.environ.get("ENGINE_GROUPS", ""), cards)
-    head_draft = table.bytes_of(Category.HEAD) + (
+    # The core discounts only the output matrix and the drafter when it divides the layers.
+    head_draft = table.by_name()["output.weight"].nbytes + (
         (1536 * MIB if "fc.weight" in shapes else 2048 * MIB) if shapes else 0
     )
     groups = plan_groups(cards, card_vram, table.layers, head_draft, widths_use)
+    df = shapes.geometry if isinstance(shapes, DflashTensors) else None
+    if df is not None:
+        df.check_cards(groups[-1].w)
+        if df.selector_rank and df.selector_vocab != table.vocab:
+            raise ValueError("DFlash 2 candidate selector vocabulary mismatch")
+        if df.embd != table.field(f"{table.architecture}.embedding_length") or df.mask >= table.vocab:
+            raise ValueError("DFlash 2 hidden_size or mask_token_id is incompatible with this target")
+        if df.targets[-1] + int(dflash_prompt) >= table.layers:
+            raise ValueError("DFlash 2 target_layer_ids exceed the decoder's readouts")
+        if df.causal and not dflash_prompt:
+            raise ValueError("Flash-Next DFlash 2 does not support causal draft blocks")
+
+    def draft_working(o: PlanOptions, rows: int, w: int, *, last: bool) -> int:
+        if not o.draft or not last:
+            return 0
+        ring = o.slots * kv_per_slot(shapes, o.context, w, dflash_value_bytes)
+        if df is None:
+            return ring
+        scratch = df.step_bytes(w)
+        if dflash_prompt:
+            # P.ub reuses two FP32 and one BF16 target vectors. The KV product can also outgrow region B.
+            scratch += rows * max(0, 2 * df.features - (2 * F32 + FP16) * df.embd)
+            scratch += rows * F32 * max(0, 2 * (df.kv_heads // w) * df.dim - df.embd)
+        return ring + scratch
+
     # Each rank holding layer 1 keeps the full history, even when the group splits its weights.
     ple_copies = cards if replicate_ple_history else sum(g.w for g in groups if g.l0 <= 1 < g.l1)
     checkpoint_bytes = kinds.count(LayerKind.DELTANET) * gdn_state + ple_copies * ple_state
@@ -481,7 +553,7 @@ def model_memory(
             rows = min(PROMPT_CHUNK, o.context // 64 * 64)
             by_context = (rows + fp16_kv) * o.context // cards
             by_pool = (attention * pooled_key + split_key) * pool // cards
-            drafter = o.slots * (kv_per_slot(shapes, o.context, cards, dflash_value_bytes) if o.draft else 0)
+            drafter = draft_working(o, rows, cards, last=True)
             return (
                 by_context
                 + by_pool
@@ -496,7 +568,7 @@ def model_memory(
             resident_expert_bytes=full_cache,
             weights_per_card=sum(bytes_per_card(t, cards, split_of) for t in table.tensors),
             draft_per_card=draft_per_card(shapes, cards, mtp_expert_bytes=mtp_expert_bytes),
-            working_per_card=CORE_RESERVE + working[cards],
+            working_per_card=CORE_RESERVE + working[cards] + extra,
             layers=table.layers,
             experts=experts,
             expert_bytes=expert_total // experts,
@@ -507,6 +579,7 @@ def model_memory(
             resident_cells=numbers.RESIDENT_CELLS,
             kv_cell_host=kv_cell,
             draft_kv_host=draft_kv,
+            draft_host=df.selector_host_bytes if df else 0,
             host_kv_only_if_streamed=True,
             checkpoint_bytes=checkpoint_bytes,
             max_context=numbers.MAX_YARN_SCALE * table.context_length,
@@ -538,7 +611,7 @@ def model_memory(
                 w_bytes += bytes_per_card(t, w, split_of)
         card_weights.append(w_bytes)
         card_draft.append(draft_per_card(shapes, w, mtp_expert_bytes=mtp_expert_bytes) if is_last else 0)
-        card_working.append(CORE_RESERVE + working[w])
+        card_working.append(CORE_RESERVE + working[w] + extra)
         card_staging.append(STAGED_LAYERS * max(_stage_bytes(table, layer, w) for layer in range(grp.l0, grp.l1)))
         card_attn.append(sum(1 for layer in range(grp.l0, grp.l1) if kinds[layer] is LayerKind.ATTENTION))
         card_gdn.append(sum(1 for layer in range(grp.l0, grp.l1) if kinds[layer] is LayerKind.DELTANET))
@@ -566,7 +639,7 @@ def model_memory(
             g_idx = card_attn[d] * _q8(key_values) // w
             by_context = (rows + fp16_kv) * o.context // w
             by_pool = (card_attn[d] * pooled_key + split_key) * pool // w
-            drafter = o.slots * (kv_per_slot(shapes, o.context, w, dflash_value_bytes) if (o.draft and is_last) else 0)
+            drafter = draft_working(o, rows, w, last=is_last)
             g_dkv_planned = draft_kv // w if is_last else 0
             out.append(by_context + by_pool + drafter - o.slots * g_dkv_planned - g_idx * (o.slots * o.context - pool))
         return tuple(out)
@@ -587,6 +660,7 @@ def model_memory(
         resident_cells=numbers.RESIDENT_CELLS,
         kv_cell_host=kv_cell,
         draft_kv_host=draft_kv,
+        draft_host=df.selector_host_bytes if df else 0,
         host_kv_only_if_streamed=True,
         checkpoint_bytes=checkpoint_bytes,
         max_context=numbers.MAX_YARN_SCALE * table.context_length,
@@ -619,7 +693,7 @@ def open_from_plan(
     cpu_workers: int,
 ) -> tuple[OpenConfig, MemoryPlan]:
     """Build the ABI config for `mp` and `options`. A served model supplies its tensor offsets and splits;
-    the mock has none. `draft` is the optional drafter directory. `ENGINE_CPU_WORKERS` overrides `cpu_workers`."""
+    the mock has none. `draft` is the optional drafter path. `ENGINE_CPU_WORKERS` overrides `cpu_workers`."""
     tensors = (
         tuple(
             Tensor(t.name, t.ggml_type, t.shard - 1, t.offset, t.nbytes, t.shape, split_of(t.name), t.layer)

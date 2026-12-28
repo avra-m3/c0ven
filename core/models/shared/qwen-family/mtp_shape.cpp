@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <variant>
 
+#include "models/shared/qwen-family/router.h"
 #include "util/json.h"
 
 namespace engine::qwen_family {
@@ -23,6 +24,8 @@ void check_borrowed_tensors(const MtpTarget &target, const std::map<std::string,
 }
 
 void finish_mtp_shape(MtpShape &s, const MtpTarget &target) {
+  if (auto error = router_mismatch(s.experts, target.used, 1); !error.empty())
+    throw std::runtime_error("MTP router: " + error);
   s.module = target.module(s.experts);
   if (s.hc_lr != target.hc_lr || s.head_dim != target.att_key || s.heads != target.att_h || s.kv_heads != target.att_kv)
     throw std::runtime_error("the MTP attention or hyper-connection shape differs from the target's decode kernels");
@@ -137,21 +140,14 @@ MtpShape read_mtp_shape(const std::string &dir, const MtpTarget &target,
   tensor(mlp + "experts.down_proj", {s.experts, E, s.ff});
   // The planner omits the indexer (MTP attends densely) and counts every other manifest entry.
   if (manifest)
-    for (const auto &[name, _] : manifest->object)
-      if (!s.elements.contains(name) && name.find(".indexer.") == std::string::npos)
+    for (const auto &[name, entry] : manifest->object)
+      if (!s.elements.contains(name) && name.find(".indexer.") == std::string::npos &&
+          !(name == "source" && entry.kind == Json::Kind::String))
         throw std::runtime_error("unexpected MTP tensor in the planning manifest: " + name);
   return s;
 }
 
-MtpShape read_gguf_mtp_shape(const MtpTarget &target, const std::map<std::string, GgufValue> &meta,
-                             const std::map<std::string, GgufTensor> &tensors) {
-  check_borrowed_tensors(target, tensors);
-  const auto it_nextn = meta.find("qwen4exp.nextn_predict_layers");
-  const int64_t *nextn = it_nextn != meta.end() ? std::get_if<int64_t>(&it_nextn->second) : nullptr;
-  if (!nextn || *nextn < 1)
-    throw std::runtime_error("the GGUF has no embedded MTP layer (qwen4exp.nextn_predict_layers missing or 0)");
-
-  const uint32_t L = target.layers;
+static MtpShape bind_block(const MtpTarget &target, uint32_t L, const std::map<std::string, GgufTensor> &tensors) {
   const std::string p = "blk." + std::to_string(L) + ".";
   auto find = [&](const std::string &suffix) -> const GgufTensor * {
     auto it = tensors.find(p + suffix);
@@ -159,7 +155,7 @@ MtpShape read_gguf_mtp_shape(const MtpTarget &target, const std::map<std::string
   };
   auto req = [&](const std::string &suffix) -> const GgufTensor & {
     if (const auto *t = find(suffix)) return *t;
-    throw std::runtime_error("missing embedded MTP tensor: " + p + suffix);
+    throw std::runtime_error("missing GGUF MTP tensor: " + p + suffix);
   };
   auto check_bf16 = [](const GgufTensor &t) {
     if (!is_raw_type(t.type) && quant_block_bytes(t.type) == 0)
@@ -171,24 +167,24 @@ MtpShape read_gguf_mtp_shape(const MtpTarget &target, const std::map<std::string
     if (!is_raw_type(t.type))
       throw std::runtime_error(t.name + " is " + ggml_type_label(t.type) + "; the MTP loader reads norms as F32/F16/BF16");
     const bool ok = t.shape == std::vector<uint64_t>{elements} || (alt && t.shape == *alt);
-    if (!ok) throw std::runtime_error("embedded MTP norm " + t.name + " has unexpected shape");
+    if (!ok) throw std::runtime_error("GGUF MTP norm " + t.name + " has unexpected shape");
   };
   auto check_matrix = [&](const std::string &suffix, uint64_t cols, uint64_t rows) {
     const auto &t = req(suffix);
     check_bf16(t);
     if (t.shape != std::vector<uint64_t>{cols, rows})
-      throw std::runtime_error("embedded MTP tensor " + t.name + " has unexpected shape");
+      throw std::runtime_error("GGUF MTP tensor " + t.name + " has unexpected shape");
   };
   auto rows_of = [&](const std::string &suffix, uint64_t cols) -> uint32_t {
     const auto &t = req(suffix);
     check_bf16(t);
     if (t.shape.size() != 2 || t.shape[0] != cols || !t.shape[1] || t.shape[1] > UINT32_MAX)
-      throw std::runtime_error("embedded MTP tensor " + t.name + " does not have width " + std::to_string(cols));
+      throw std::runtime_error("GGUF MTP tensor " + t.name + " does not have width " + std::to_string(cols));
     return (uint32_t)t.shape[1];
   };
 
   if (!find("nextn.eh_proj.weight"))
-    throw std::runtime_error("the GGUF has no embedded MTP layer at " + p);
+    throw std::runtime_error("the GGUF has no MTP layer at " + p);
 
   MtpShape s{};
   s.target = {target.embd, target.hc};
@@ -199,16 +195,16 @@ MtpShape read_gguf_mtp_shape(const MtpTarget &target, const std::map<std::string
   {
     const auto &qn = req("attn_q_norm.weight");
     if (!is_raw_type(qn.type) || qn.shape.size() != 1 || !qn.shape[0] || qn.shape[0] > UINT32_MAX)
-      throw std::runtime_error("embedded MTP tensor " + qn.name + " has unexpected shape or type");
+      throw std::runtime_error("GGUF MTP tensor " + qn.name + " has unexpected shape or type");
     s.head_dim = (uint32_t)qn.shape[0];
   }
   const uint32_t q_rows = rows_of("attn_q.weight", E);
-  if (q_rows % (2 * s.head_dim))
-    throw std::runtime_error("embedded MTP tensor " + p + "attn_q.weight rows do not match head_dim");
+  if (q_rows % (2ull * s.head_dim))
+    throw std::runtime_error("GGUF MTP tensor " + p + "attn_q.weight rows do not match head_dim");
   s.heads = q_rows / (2 * s.head_dim);
   const uint32_t k_rows = rows_of("attn_k.weight", E);
   if (k_rows % s.head_dim)
-    throw std::runtime_error("embedded MTP tensor " + p + "attn_k.weight rows do not match head_dim");
+    throw std::runtime_error("GGUF MTP tensor " + p + "attn_k.weight rows do not match head_dim");
   s.kv_heads = k_rows / s.head_dim;
   s.experts = rows_of("ffn_gate_inp.weight", E);
   s.ff = rows_of("ffn_gate_shexp.weight", E);
@@ -240,17 +236,17 @@ MtpShape read_gguf_mtp_shape(const MtpTarget &target, const std::map<std::string
   const auto &sg = req("ffn_gate_inp_shexp.weight");
   check_bf16(sg);
   if (sg.shape != std::vector<uint64_t>{E} && sg.shape != std::vector<uint64_t>{E, 1})
-    throw std::runtime_error("embedded MTP tensor " + sg.name + " has unexpected shape");
+    throw std::runtime_error("GGUF MTP tensor " + sg.name + " has unexpected shape");
 
   if (const auto *gu = find("ffn_gate_up_exps.weight")) {
     if (gu->shape != std::vector<uint64_t>{E, 2ull * s.ff, s.experts})
-      throw std::runtime_error("embedded MTP tensor " + gu->name + " has unexpected shape");
+      throw std::runtime_error("GGUF MTP tensor " + gu->name + " has unexpected shape");
     s.gu_type = resolve_expert_type(*gu);
   } else {
     const auto &g = req("ffn_gate_exps.weight"), &u = req("ffn_up_exps.weight");
     const std::vector<uint64_t> ex_shape{E, s.ff, s.experts};
     if (g.shape != ex_shape || u.shape != ex_shape)
-      throw std::runtime_error("embedded MTP expert gate/up tensors have unexpected shape");
+      throw std::runtime_error("GGUF MTP expert gate/up tensors have unexpected shape");
     if (g.type != u.type)
       throw std::runtime_error(g.name + " is " + ggml_type_label(g.type) + ", but " + u.name + " is " +
                                ggml_type_label(u.type));
@@ -258,10 +254,25 @@ MtpShape read_gguf_mtp_shape(const MtpTarget &target, const std::map<std::string
   }
   const auto &dn = req("ffn_down_exps.weight");
   if (dn.shape != std::vector<uint64_t>{s.ff, E, s.experts})
-    throw std::runtime_error("embedded MTP tensor " + dn.name + " has unexpected shape");
+    throw std::runtime_error("GGUF MTP tensor " + dn.name + " has unexpected shape");
   s.down_type = resolve_expert_type(dn);
   s.gguf_layer = L;
   return s;
+}
+
+MtpShape read_gguf_mtp_shape(const MtpTarget &target, const std::map<std::string, GgufValue> &meta,
+                             const std::map<std::string, GgufTensor> &tensors) {
+  check_borrowed_tensors(target, tensors);
+  const auto it = meta.find("qwen4exp.nextn_predict_layers");
+  const int64_t *n = it == meta.end() ? nullptr : std::get_if<int64_t>(&it->second);
+  if (!n || *n < 1) throw std::runtime_error("the GGUF lacks a positive qwen4exp.nextn_predict_layers");
+  return bind_block(target, target.layers, tensors);
+}
+
+std::vector<std::string> weight_files(const GgufModel &gguf, const std::optional<MtpShape> &mtp) {
+  auto files = gguf.files();
+  if (mtp) files.insert(files.end(), mtp->companion_files.begin(), mtp->companion_files.end());
+  return files;
 }
 
 MtpShape open_mtp_shape(const std::string &path, const MtpTarget &target, const GgufModel &gguf) {
@@ -270,7 +281,35 @@ MtpShape open_mtp_shape(const std::string &path, const MtpTarget &target, const 
   if (!fs::is_regular_file(path, ec)) return read_mtp_shape(path, target, gguf.tensors());
   for (const std::string &f : gguf.files())
     if (fs::equivalent(path, f, ec) && !ec) return read_gguf_mtp_shape(target, gguf.metadata(), gguf.tensors());
-  throw std::runtime_error("draft_dir is a file, not this model's GGUF: " + path);
+
+  check_borrowed_tensors(target, gguf.tensors());
+  const GgufModel head(path);
+  if (head.get_string("general.architecture") != "qwen4exp" || head.get_int("qwen4exp.nextn_predict_layers") != 1)
+    throw std::runtime_error(path + ": expected one Qwen NextN block");
+  for (const auto &[key, value] : {std::pair{"qwen4exp.embedding_length", target.embd},
+                                   std::pair{"qwen4exp.expert_used_count", target.used}})
+    if (head.has(key) && head.get_int(key) != value)
+      throw std::runtime_error(path + ": MTP " + key + " differs from the decoder");
+  const auto blocks = head.get_int("qwen4exp.block_count");
+  if (blocks != 1 && blocks != (int64_t)target.layers + 1)
+    throw std::runtime_error(path + ": MTP block_count does not match the decoder");
+  const uint32_t layer = (uint32_t)(blocks - 1);
+  const std::string prefix = "blk." + std::to_string(layer) + ".";
+  for (const auto &[name, t] : head.tensors()) {
+    if (name.starts_with("blk.") && !name.starts_with(prefix))
+      throw std::runtime_error(path + ": another decoder cannot be a standalone MTP head");
+    if ((name == "token_embd.weight" || name == "output.weight") && t.shape != gguf.tensor(name).shape)
+      throw std::runtime_error(path + ": MTP vocabulary differs from the target in " + name);
+  }
+  auto s = bind_block(target, layer, head.tensors());
+  s.companion_files = head.files();
+  for (const auto &[name, t] : head.tensors()) {
+    if (!name.starts_with(prefix)) continue;
+    auto &descriptor = s.companion_tensors.emplace(name, t).first->second;
+    descriptor.data = nullptr;
+    descriptor.shard += (uint32_t)gguf.files().size();
+  }
+  return s;
 }
 
 }  // namespace engine::qwen_family
