@@ -155,6 +155,8 @@ _SYNTHETIC = {
     "yarn_kernel",
     "kv16",
     "vision",
+    "nemochonk_kernels",
+    "pixtral_gpu",
     "qwen4_features",
     "qwen4_hc",
     "qwen4_gdn",

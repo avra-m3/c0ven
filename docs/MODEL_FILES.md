@@ -73,7 +73,7 @@ For GGUF files, `--model` takes the path of any shard. From that path the engine
 | --- | --- | --- |
 | The other shards | beside it, by name | - |
 | The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else [MTP](#the-mtp-layer) in the model, a companion GGUF or `mtp/`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<path>`; `--engine-arg=--no-draft` decodes without it |
-| The image encoder | Qwen: the only `mmproj-*.gguf` beside the model. [Nano](#nemochonk-nano): the named companion | `--engine-arg=--vision=<path>`; `--engine-arg=--no-vision` reads no images |
+| The image encoder | the only `mmproj-*.gguf` beside the model | `--vision <path>`; `--no-vision` reads no images |
 | The tokenizer and chat template | the GGUF's metadata, except for [Nano's built-in template](#nemochonk-nano) | `--tokenizer <file>`, `--chat-template <chat_template.jinja>` |
 
 Without `--tokenizer`, the front end builds the tokenizer from the GGUF's vocabulary, merges and token types, with
@@ -299,10 +299,9 @@ vocabulary must match the embedding table. DFlash needs the original vocabulary 
 
 For still images, put
 [`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf)
-beside the GGUF text model. The server loads that exact file name automatically. With either text format,
-`--engine-arg=--vision=<path>` selects a matching Pixtral GGUF projector or the indexed checkpoint.
-The [encoder](spec/MODEL_VISION.md#nano) runs on the CPU. Use `--engine-arg=--no-vision` to skip the encoder
-and its host memory allowance.
+beside the GGUF text model. The server uses the only `mmproj-*.gguf` there. With indexed weights it
+detects the embedded [Pixtral encoder](spec/MODEL_VISION.md#nano). To choose a projector or an indexed
+checkpoint, pass `--vision <path>`. Use `--no-vision` to skip the encoder and its host memory allowance.
 
 - The built-in MTP layer runs on one rank or a pair. Without a compatible drafter, Nano decodes one token a step.
 - `--context` is a multiple of 4 up to the smaller of the checkpoint limit and 1,048,576.

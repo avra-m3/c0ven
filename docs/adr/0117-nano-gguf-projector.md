@@ -2,6 +2,7 @@
 
 **Status:** draft. Extends [ADR-0111](0111-nano-gguf.md) and supersedes the explicit
 `--vision` requirement in [ADR-0113](0113-nano-image-rows.md) for GGUF companions.
+Projector discovery superseded by [ADR-0135](0135-streamed-pixtral.md).
 **Revisit when:** a projector needs its own input layout or new weight conversions.
 
 ## Decision

@@ -1,4 +1,4 @@
-// Pixtral's host pass over borrowed BF16 matrices. Rows are contiguous, outer dimension first.
+// Pixtral over borrowed BF16 matrices. Rows are contiguous, outer dimension first.
 #pragma once
 
 #include <cstdint>
@@ -21,6 +21,9 @@ struct Pixtral {
   uint32_t width = 2048, heads = 16, hidden = 6144, output = 3072;
   Weight conv = nullptr, pre = nullptr, post = nullptr, merger = nullptr, in = nullptr, out = nullptr;
   std::vector<Layer> layers;
+
+  // Cosine and sine of each adjacent pair in patch order, shared with the card pass.
+  static std::vector<float> rotations(uint32_t n, uint32_t gw, uint32_t head);
 
   // Input: 2x2 windows, each four CHW patches, both in row-major order. Output: one BF16 row per window.
   std::vector<uint16_t> encode(const uint8_t *rgb, uint32_t gh, uint32_t gw, Pool &pool) const;

@@ -117,6 +117,8 @@ TESTS = frozenset(
         "qwen4exp_hugetlb_kv_ckpt_test",
         "yarn_kernel_test",
         "vision_test",
+        "nemochonk_kernels_test",
+        "pixtral_gpu_test",
         "encoder_test",
         "qwen4_encoder_test",
         "batch_test",

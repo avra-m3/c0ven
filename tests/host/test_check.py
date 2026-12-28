@@ -1034,6 +1034,8 @@ def test_gpu_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, device
         "kv16",
         "qwen4exp_hugetlb_kv_ckpt",
         "yarn_kernel",
+        "nemochonk_kernels",
+        "pixtral_gpu",
         "batch",
         "pack",
         "mtp_provider_gpu",
@@ -1066,7 +1068,7 @@ def test_gpu_evidence(ctest_build: Path, monkeypatch: pytest.MonkeyPatch, device
     assert "new_test" in row["selected"]
     assert row["results"]["new_test"]["status"] == "passed"
     assert row["results"]["ze_smoke_test"]["cards"] == devices
-    assert legacy == {"step": "gpu", "rc": 0, "summary": "20 required tests passed"}
+    assert legacy == {"step": "gpu", "rc": 0, "summary": "22 required tests passed"}
     filters = ["-L", "gpu", "-E", "^(api|vision|encoder|qwen4_.*|hugetlb_kv_ckpt)_test$"]
     assert [json.loads(line) for line in (ctest_build / "calls").read_text().splitlines()] == [
         [[*filters, "--show-only=json-v1"], str(devices), mask],
