@@ -52,59 +52,45 @@ const uint8_t *joined_row(const ExpertWeights &ew, uint32_t r, uint32_t E, uint3
   return row.data();
 }
 
-// Row r of an expert's down against h (quantised to the down's dot-product type), F values: in one dot, or with the
-// row stored in equal parts (ExpertWeights::down_parts) as one dot per part, added in order.
-void down_row(const ggml_type_traits_cpu *dt, const ExpertWeights &ew, uint32_t r, uint32_t E, uint32_t F,
-              uint32_t down_type, const uint8_t *hq, float *out) {
-  if (ew.down_blocks[0]) {
-    dt->vec_dot((int)F, out, 0, joined_row(ew, r, E, down_type), 0, hq, 0, 1);
-    return;
-  }
-  const uint32_t parts = ew.down_parts, Fp = F / parts;
-  const size_t prow = ggml_row_size((ggml_type)down_type, Fp), hp = ggml_row_size(dt->vec_dot_type, Fp);
-  if (parts == 1) {
-    dt->vec_dot((int)F, out, 0, ew.down + r * prow, 0, hq, 0, 1);
-    return;
-  }
-  float sum = 0.0f;
-  for (uint32_t p = 0; p < parts; p++) {
-    float v;
-    dt->vec_dot((int)Fp, &v, 0, ew.down + ew.down_index(r, p, E) * prow, 0, hq + p * hp, 0, 1);
-    sum = p == 0 ? v : sum + v;
-  }
-  *out = sum;
-}
-
-// The same row for the jobs js of one expert, the weights decoded once for up to kRowsTogether of them at a time
-// (multirow.h); each job's sum has the bits down_row gives it.
 constexpr uint32_t kRowsTogether = 16;
-void down_rows(DotRows dr, const ggml_type_traits_cpu *dt, const ExpertWeights &ew, uint32_t r, uint32_t E, uint32_t F,
-               uint32_t down_type, const uint8_t *hq, size_t hq_bytes, const std::vector<uint32_t> &js, float *out,
-               uint32_t stride) {
-  if (ew.down_blocks[0]) {
-    const uint8_t *row = joined_row(ew, r, E, down_type);
-    for (size_t j0 = 0; j0 < js.size(); j0 += kRowsTogether) {
-      const uint32_t R = (uint32_t)std::min<size_t>(kRowsTogether, js.size() - j0);
-      const void *ys[kRowsTogether];
-      float v[kRowsTogether];
-      for (uint32_t i = 0; i < R; i++) ys[i] = hq + js[j0 + i] * hq_bytes;
-      dr((int)F, row, ys, (int)R, v);
-      for (uint32_t i = 0; i < R; i++) out[(size_t)js[j0 + i] * stride] = v[i];
-    }
-    return;
+struct RowProduct {
+  const ggml_type_traits_cpu *type;
+  DotRows rows;
+
+  void operator()(uint32_t width, const uint8_t *row, const void *const *inputs, uint32_t count, float *out) const {
+    if (rows)
+      rows((int)width, row, inputs, (int)count, out);
+    else
+      for (uint32_t i = 0; i < count; ++i) type->vec_dot((int)width, out + i, 0, row, 0, inputs[i], 0, 1);
   }
-  const uint32_t parts = ew.down_parts, Fp = F / parts;
-  const size_t prow = ggml_row_size((ggml_type)down_type, Fp), hp = ggml_row_size(dt->vec_dot_type, Fp);
-  for (size_t j0 = 0; j0 < js.size(); j0 += kRowsTogether) {
-    const uint32_t R = (uint32_t)std::min<size_t>(kRowsTogether, js.size() - j0);
-    const void *ys[kRowsTogether];
-    float v[kRowsTogether], sum[kRowsTogether];
-    for (uint32_t p = 0; p < parts; p++) {
-      for (uint32_t i = 0; i < R; i++) ys[i] = hq + js[j0 + i] * hq_bytes + p * hp;
-      dr((int)Fp, ew.down + ew.down_index(r, p, E) * prow, ys, (int)R, v);
-      for (uint32_t i = 0; i < R; i++) sum[i] = p == 0 ? v[i] : sum[i] + v[i];
+};
+
+// Decode a tile for all jobs of an expert. Equal parts add in storage order. Unequal parts
+// use one dot on the reassembled row, so the position of the split cannot affect rounding.
+void down_tile(RowProduct dot, const ExpertWeights &ew, uint32_t r0, uint32_t r1,
+               uint32_t E, uint32_t F, uint32_t down_type, const uint8_t *hq, size_t hq_bytes,
+               std::span<const uint32_t> jobs, float *out, uint32_t stride) {
+  const bool joined = ew.down_blocks[0] != 0;
+  const uint32_t parts = joined ? 1 : ew.down_parts, width = F / parts;
+  const size_t row_bytes = ggml_row_size((ggml_type)down_type, width);
+  const size_t h_bytes = hq_bytes / parts;
+  for (size_t j0 = 0; j0 < jobs.size(); j0 += kRowsTogether) {
+    const auto count = (uint32_t)std::min<size_t>(kRowsTogether, jobs.size() - j0);
+    const void *inputs[kRowsTogether];
+    float *outputs[kRowsTogether];
+    for (uint32_t i = 0; i < count; ++i) outputs[i] = out + (size_t)jobs[j0 + i] * stride;
+    for (uint32_t p = 0; p < parts; ++p) {
+      for (uint32_t i = 0; i < count; ++i) inputs[i] = hq + jobs[j0 + i] * hq_bytes + p * h_bytes;
+      for (uint32_t r = r0; r < r1; ++r) {
+        const uint8_t *row = joined ? joined_row(ew, r, E, down_type) : ew.down + ew.down_index(r, p, E) * row_bytes;
+        float v[kRowsTogether];
+        dot(width, row, inputs, count, v);
+        for (uint32_t i = 0; i < count; ++i) {
+          auto &y = outputs[i][r - r0];
+          y = p == 0 ? v[i] : y + v[i];
+        }
+      }
     }
-    for (uint32_t i = 0; i < R; i++) out[(size_t)js[j0 + i] * stride] = sum[i];
   }
 }
 }
@@ -160,8 +146,9 @@ void CpuExperts::compute(const ExpertShape &s, const std::vector<ExpertWeights> 
   const uint32_t et = (E + kRowsPerTask - 1) / kRowsPerTask;
   pool_.run((uint64_t)n * et, [&](uint64_t task) {
     uint32_t e = (uint32_t)(task / et), t = (uint32_t)(task % et);
-    for (uint32_t r = t * kRowsPerTask; r < std::min(E, (t + 1) * kRowsPerTask); r++)
-      down_row(dt, experts[e], r, E, F, s.down_type, hq_.data() + e * hq_bytes, out_.data() + (size_t)e * E + r);
+    const uint32_t r0 = t * kRowsPerTask;
+    down_tile({dt, nullptr}, experts[e], r0, std::min(E, r0 + kRowsPerTask), E, F, s.down_type, hq_.data(), hq_bytes,
+              {&e, 1}, out_.data() + r0, E);
   });
   for (uint32_t e = 0; e < n; e++)
     for (uint32_t i = 0; i < E; i++) y[i] += w[e] * out_[(size_t)e * E + i];
@@ -208,7 +195,8 @@ uint32_t CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &
   const uint32_t nd = (uint32_t)distinct.size();
   hq_.resize((size_t)n * hq_bytes);
   // The types' dots of one weight row against several activations, where the type allows.
-  const DotRows gr = mx ? nullptr : dot_rows_for(s.gate_type), dr = mx ? nullptr : dot_rows_for(s.down_type);
+  const RowProduct gate_dot{gt, mx ? nullptr : dot_rows_for(s.gate_type)};
+  const RowProduct down_dot{dt, mx ? nullptr : dot_rows_for(s.down_type)};
   auto packed_rows = [&](uint32_t d, uint32_t r0, uint32_t r1, bool down, float *out) {
     const auto &js = of[d];
     const auto &ew = jobs[js.front()].expert;
@@ -237,21 +225,15 @@ uint32_t CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &
   // Rows [r0, r1) of matrix m against every job of expert d, into out, a job's rows kRowsH apart.
   auto dots = [&](uint32_t d, const uint8_t *m, uint32_t r0, uint32_t r1, float *out) {
     const std::vector<uint32_t> &js = of[d];
-    if (gr && js.size() > 1) {
-      for (size_t j0 = 0; j0 < js.size(); j0 += kRowsTogether) {
-        const uint32_t R = (uint32_t)std::min<size_t>(kRowsTogether, js.size() - j0);
-        const void *ys[kRowsTogether];
+    for (size_t j0 = 0; j0 < js.size(); j0 += kRowsTogether) {
+      const auto count = (uint32_t)std::min<size_t>(kRowsTogether, js.size() - j0);
+      const void *inputs[kRowsTogether];
+      for (uint32_t i = 0; i < count; i++) inputs[i] = xqm_.data() + jobs[js[j0 + i]].tok * xq_bytes;
+      for (uint32_t r = r0; r < r1; ++r) {
         float v[kRowsTogether];
-        for (uint32_t i = 0; i < R; i++) ys[i] = xqm_.data() + jobs[js[j0 + i]].tok * xq_bytes;
-        for (uint32_t r = r0; r < r1; r++) {
-          gr((int)E, m + r * grow, ys, (int)R, v);
-          for (uint32_t i = 0; i < R; i++) out[(j0 + i) * kRowsH + (r - r0)] = v[i];
-        }
+        gate_dot(E, m + r * grow, inputs, count, v);
+        for (uint32_t i = 0; i < count; ++i) out[(j0 + i) * kRowsH + (r - r0)] = v[i];
       }
-    } else {
-      for (uint32_t r = r0; r < r1; r++)
-        for (size_t i = 0; i < js.size(); i++)
-          gt->vec_dot((int)E, out + i * kRowsH + (r - r0), 0, m + r * grow, 0, xqm_.data() + jobs[js[i]].tok * xq_bytes, 0, 1);
     }
   };
   // h = silu(gate) * up, quantised to the down's dot-product type in place: blocks of that type never straddle hr
@@ -264,7 +246,7 @@ uint32_t CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &
   const bool in_place = hr == kRowsH;
   if (!in_place) hf_.resize((size_t)n * F);
   const uint32_t ht = hr > kRowsH ? F / hr : 0, per_h = hr / kRowsH;
-  std::vector<std::atomic<uint32_t>> pending((size_t)nd * ht);
+  std::vector<std::atomic<uint32_t>> pending((size_t)nd * (ht + 1));
   // One task: kRowsH rows of expert d's gate and up, for all its jobs, and their h. The last of the tasks over a block
   // to finish quantises it.
   auto gate_up = [&](uint64_t task) {
@@ -273,7 +255,7 @@ uint32_t CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &
     const ExpertWeights &ew = jobs[js[0]].expert;
     const size_t R = js.size();
     thread_local std::vector<float> gu;
-    gu.resize(2 * R * kRowsH);
+    if (gu.size() < 2 * R * kRowsH) gu.resize(2 * R * kRowsH);
     float *g = gu.data(), *u = g + R * kRowsH;
     if (mx) packed_rows(d, r0, r1, false, g);
     else {
@@ -299,35 +281,26 @@ uint32_t CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &
     for (uint32_t j : js)
       dq->from_float(hf_.data() + (size_t)j * F + (size_t)b * hr, hq_.data() + j * hq_bytes + (size_t)(b * hr / hblk) * hblk_bytes, hr);
   };
-  // Summed outputs need one task per row tile across all experts to preserve addition order.
-  // Scattered outputs are disjoint, so each expert's tiles can run independently.
+  // Sum a tile in job order across all experts. A scatter tile belongs to just one expert.
   const uint32_t et = (E + kRowsDown - 1) / kRowsDown;
-  const uint64_t ndown = scatter.empty() ? et : uint64_t(nd) * et;
+  const uint32_t per_tile = scatter.empty() ? nd : 1;
+  const uint64_t ndown = (uint64_t)(nd / per_tile) * et;
+  auto *ready = pending.data() + (size_t)nd * ht;
   auto down = [&](uint64_t t) {
-    if (!scatter.empty()) {
-      const uint32_t r0 = uint32_t(t % et) * kRowsDown;
-      packed_rows(uint32_t(t / et), r0, std::min(E, r0 + kRowsDown), true, nullptr);
-      return;
-    }
-    const uint32_t r0 = (uint32_t)t * kRowsDown, r1 = std::min(E, r0 + kRowsDown);
+    const uint32_t r0 = uint32_t(t % et) * kRowsDown, r1 = std::min(E, r0 + kRowsDown);
+    const uint32_t first = uint32_t(t / et) * per_tile;
     thread_local std::vector<float> outv;
-    outv.resize((size_t)n * kRowsDown);
+    if (scatter.empty() && outv.size() < (size_t)n * kRowsDown) outv.resize((size_t)n * kRowsDown);
     float *out = outv.data();
-    for (uint32_t d = 0; d < nd; d++) {
-      const ExpertWeights &ew = jobs[of[d][0]].expert;
-      if (mx) {
+    for (uint32_t d = first; d < first + per_tile; d++) {
+      while (hr && ready[d].load(std::memory_order_acquire) < ft) _mm_pause();
+      if (mx)
         packed_rows(d, r0, r1, true, out);
-        continue;
-      }
-      if (dr && of[d].size() > 1) {
-        for (uint32_t r = r0; r < r1; r++)
-          down_rows(dr, dt, ew, r, E, F, s.down_type, hq_.data(), hq_bytes, of[d], out + (r - r0), kRowsDown);
-        continue;
-      }
-      for (uint32_t r = r0; r < r1; r++)
-        for (uint32_t j : of[d])
-          down_row(dt, ew, r, E, F, s.down_type, hq_.data() + j * hq_bytes, out + (size_t)j * kRowsDown + (r - r0));
+      else
+        down_tile(down_dot, jobs[of[d][0]].expert, r0, r1, E, F, s.down_type, hq_.data(), hq_bytes,
+                  of[d], out, kRowsDown);
     }
+    if (!scatter.empty()) return;
     for (uint32_t tk = 0; tk < ntok; tk++)
       for (uint32_t r = r0; r < r1; r++) y[tk * y_stride + r] = 0.0f;
     for (uint32_t j = 0; j < n; j++) {
@@ -337,16 +310,14 @@ uint32_t CpuExperts::compute_many(const ExpertShape &s, const std::vector<Job> &
   };
   const uint64_t ngu = (uint64_t)nd * ft;
   if (hr != 0) {
-    // One pool job, so the workers wake once: the down tasks come after every gate and up task, and wait for them
-    // to finish. The pool hands out tasks in order, so by then each of those is running on some thread.
-    std::atomic<uint64_t> gu_done{0};
+    // The pool hands out tasks in order. By the first down task every gate task has a worker.
+    // Each expert can be read once all its tasks have published their quantised blocks.
     pool_.run(ngu + ndown, [&](uint64_t task) {
       if (task < ngu) {
         gate_up(task);
-        gu_done.fetch_add(1, std::memory_order_release);
+        ready[task / ft].fetch_add(1, std::memory_order_release);
         return;
       }
-      while (gu_done.load(std::memory_order_acquire) < ngu) _mm_pause();
       down(task - ngu);
     });
     return nd;

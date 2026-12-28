@@ -280,6 +280,44 @@ void check_file_down_types(CpuExperts &cpu) {
   }
 }
 
+// Cross a 16-input tile with a second expert interleaved. Padding, row order and unused output rows matter.
+void check_job_tiles(CpuExperts &cpu) {
+  constexpr uint32_t E = 256, F = 640, n = 19, xs = E + 3, ys = E + 7;
+  std::vector<float> x(n * xs), got(n * ys, -1), want = got;
+  for (auto &v : x) v = normal(rng);
+  const ExpertShape shape{QT_IQ2_S, QT_Q2_0, E, F};
+  BlockPool gates(GGML_TYPE_IQ2_S), downs(GGML_TYPE_Q2_0);
+  const auto gate = gates.matrix(F, E), up = gates.matrix(F, E), down = downs.matrix(E, F);
+  const ExpertWeights ew{gate.data(), up.data(), down.data()};
+  std::vector<CpuExperts::Job> jobs;
+  for (uint32_t t = 0; t < n; ++t) {
+    jobs.push_back({ew, t, 0.75f});
+    cpu.compute(shape, {ew}, {0.75f}, x.data() + t * xs, want.data() + t * ys);
+  }
+  cpu.compute_many(shape, jobs, n, x.data(), xs, got.data(), ys);
+  EXPECT(differing(got, want) == 0, "strided tile or its tail changed a sum");
+
+  const ExpertShape mx{QT_MXFP4, QT_MXFP4, E, F};
+  std::vector<uint8_t> codes(2 * E * F), scales(2 * E * F / 16);
+  for (auto &v : codes) v = uint8_t(rng());
+  for (auto &v : scales) v = uint8_t(116 + rng() % 6);
+  std::vector<size_t> scatter;
+  want.assign(2 * n * ys, -1);
+  got = want;
+  for (uint32_t t = 0; t < n; ++t) {
+    const size_t offset = t == 4 ? E * F : 0;
+    const auto *w = codes.data() + offset, *d = scales.data() + offset / 16;
+    ExpertWeights packed{w, nullptr, w + E * F / 2, 1, {}, d, d + E * F / 32};
+    jobs[t] = {packed, t, 0.25f};
+    scatter.push_back(2 * (n - t) - 1);
+    const size_t first = 0;
+    cpu.compute_many(mx, {{packed, 0, 1}}, 1, x.data() + t * xs, xs, want.data() + scatter.back() * ys,
+                     ys, {&first, 1});
+  }
+  EXPECT(cpu.compute_many(mx, jobs, n, x.data(), xs, got.data(), ys, scatter) == 2, "lost a scatter group");
+  EXPECT(differing(got, want) == 0, "scatter changed a product or wrote outside its rows");
+}
+
 }  // namespace
 
 int main() {
@@ -305,6 +343,7 @@ int main() {
   check_shape(cpu, pool, GGML_TYPE_IQ4_XS, GGML_TYPE_Q8_0, 2560, 640, 32, false, true);
   // A K that is no whole number of h's tasks takes the three jobs.
   check_shape(cpu, pool, GGML_TYPE_Q8_0, GGML_TYPE_F32, 256, 100, 0, false, true);
+  check_job_tiles(cpu);
   ggml_quantize_free();
   std::printf("cpu_experts_test: ok\n");
   return 0;
