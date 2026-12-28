@@ -12,11 +12,11 @@ from __future__ import annotations
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator
 from typing import Any, cast
 
 import protocol
-from frontend import video
+from frontend import tool_calls, video
 from frontend.body import array, boolean, number, obj, settings
 from frontend.generate import BadRequest, End, Finish, Request, Result
 from frontend.images import ImageError, from_data_url
@@ -112,24 +112,28 @@ def settings_from(body: JSONObject, defaults: protocol.Settings) -> protocol.Set
     return settings(defaults, values)
 
 
-def tool_arguments(value: object, what: str) -> JSONObject:
-    """Parse tool-call arguments from a JSON string or dict."""
-    if value is None:
-        return {}
-    if isinstance(value, str):
-        try:
-            value = json.loads(value) if value.strip() else {}
-        except json.JSONDecodeError:
-            raise BadRequest(f"{what}: arguments are not JSON") from None
-    return obj(value, "arguments")
-
-
 def _messages(raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[JSONObject]:
     out: list[JSONObject] = []
+    pending: list[JSONObject] = []
+
+    def flush() -> None:
+        if not pending:
+            return
+        calls: list[JSONObject] = out[-1].get("tool_calls", []) if out else []
+        if any("tool_call_id" in msg for msg in pending):
+            results = ((msg.get("tool_call_id", ""), msg) for msg in pending)
+            out.extend(tool_calls.ordered_results((c.get("id", "") for c in calls), results, "tool_call", "tool"))
+        else:
+            # Legacy clients send results in call order without IDs.
+            out.extend(pending)
+        pending.clear()
+
     for i, m in enumerate(raw):
         m = obj(m, f"messages[{i}]")
         role = m.get("role")
         what = f"messages[{i}]"
+        if role != "tool":
+            flush()
         match role:
             case "system" | "developer":
                 out.append({"role": "system", "content": _text(m.get("content"), what)})
@@ -144,34 +148,24 @@ def _messages(raw: list[Any], images: list[bytes], videos: list[bytes]) -> list[
                 for j, c in enumerate(array(m.get("tool_calls") or [], f"{what}.tool_calls")):
                     c = obj(c, f"{what}.tool_calls[{j}]")
                     fn = obj(c.get("function"), f"{what}.tool_calls[{j}].function")
-                    call: JSONObject = {
-                        "function": {
-                            "name": str(fn.get("name")),
-                            "arguments": tool_arguments(fn.get("arguments"), f"{what}.tool_calls[{j}]"),
-                        }
-                    }
-                    if isinstance(c.get("id"), str):
-                        call["id"] = c["id"]
-                    calls.append(call)
+                    calls.append(
+                        tool_calls.call(fn.get("name"), fn.get("arguments"), c.get("id"), f"{what}.tool_calls[{j}]")
+                    )
                 if calls:
                     msg["tool_calls"] = calls
                 out.append(msg)
             case "tool":
                 msg = {"role": "tool", "content": _text(m.get("content"), what)}
-                if isinstance(m.get("tool_call_id"), str):
-                    msg["tool_call_id"] = m["tool_call_id"]
-                out.append(msg)
+                if "tool_call_id" in m:
+                    call_id = m["tool_call_id"]
+                    if not isinstance(call_id, str) or not call_id:
+                        raise BadRequest(f"{what}: tool_call_id must be a non-empty string")
+                    msg["tool_call_id"] = call_id
+                pending.append(msg)
             case _:
                 raise BadRequest(f"{what}: unknown role {role!r}")
+    flush()
     return out
-
-
-def _tool_schemas(tools: list[JSONObject]) -> dict[str, Mapping[str, Any]]:
-    schemas: dict[str, Mapping[str, Any]] = {}
-    for t in tools:
-        fn = obj(t.get("function"), "tools[].function")
-        schemas[str(fn.get("name"))] = obj(fn.get("parameters") or {}, "parameters")
-    return schemas
 
 
 def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tuple[Request, bool]:
@@ -220,7 +214,7 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
         settings_from(body, defaults),
         int(max_tokens) if max_tokens is not None else None,
         stops,
-        _tool_schemas(tools) if tools else None,
+        tool_calls.schemas(tools),
         tuple(images),
         tuple(videos),
     )

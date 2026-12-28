@@ -1,18 +1,19 @@
 """Splitting the model's output into reasoning, content and tool calls, as it streams.
 
-The generation prompt ends in `<think>`, with or without a newline, when thinking is on, so the output starts as
-reasoning and turns to content at `</think>`. Tool calls come in blocks, in the format the chat template teaches
-(XML_FORMAT or DSML_FORMAT).
+A template selects text delimiters (XML or DSML) or control IDs. Only control IDs switch modes
+for a tokenizer that can also spell its delimiters in ordinary text.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable, Generator, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Any
+from typing import Any, cast
+
+from frontend.tokenizer import Detokenizer
 
 THINK_END = "</think>"
 CALL_START = "<tool_call>"
@@ -158,10 +159,20 @@ def call_format(template: str) -> ToolCallFormat:
     return DSML_FORMAT if DSML in template else XML_FORMAT
 
 
+class Control(Enum):
+    """Token boundaries: open/close reasoning, start a named call or begin its JSON object."""
+
+    THINK = auto()
+    END_THINK = auto()
+    CALL = auto()
+    ARGUMENTS = auto()
+
+
 class _Mode(Enum):
     REASONING = auto()
     CONTENT = auto()
     TOOL_CALL = auto()
+    JSON_CALL = auto()
 
 
 def _held(text: str, tag: str) -> int:
@@ -186,9 +197,13 @@ class OutputParser:
     """Whether the prompt ended inside `<think>`."""
     schemas: Mapping[str, Mapping[str, Any]] | None = None
     tools: bool = True
+    """Recognize tool calls by their text delimiters."""
     call_format: ToolCallFormat = XML_FORMAT
     reasoning_by_id: bool = False
     """When true, end_reasoning() signals the boundary and the decoded tag is ordinary text."""
+    controls: dict[int, Control] = field(default_factory=dict)
+    """Control IDs consumed before detokenization, independent of the text delimiters."""
+    show_reasoning: bool = True
     calls: list[ToolCall] = field(default_factory=lambda: [])
     _mode: _Mode = _Mode.CONTENT
     _buffer: str = ""
@@ -200,7 +215,8 @@ class OutputParser:
     """The buffer's first `_scanned` characters hold no whole mark that the current mode looks for."""
     _name_from: int = 0
     """No call name starts before this offset in the buffer."""
-    _think_end: str | None = THINK_END
+    _json_name: str = ""
+    _json_parts: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self._mode = _Mode.REASONING if self.thinking else _Mode.CONTENT
@@ -214,19 +230,69 @@ class OutputParser:
         yield from self._piece(Reasoning, rest)
         self._switch(_Mode.CONTENT)
 
-    def reasoning_boundary(self, thinking: bool) -> None:
-        """Switch on a control token. Only trailing whitespace is pending; literal tags remain text."""
-        self._drop(len(self._buffer))
-        self._think_end = None
-        self._switch(_Mode.REASONING if thinking else _Mode.CONTENT)
+    def tokens(self, detok: Detokenizer, ids: Sequence[int], stop_ids: frozenset[int]) -> Iterator[Piece]:
+        """Feed one engine event, skipping stop IDs. Flush partial UTF-8 before a control. Invalid calls
+        raise ToolCallError. The caller flushes detok and finishes this parser at the end of the stream."""
+        pending: list[int] = []
+        for token in ids:
+            if control := self.controls.get(token):
+                # A template with only a closing control starts in reasoning exactly once.
+                if control is Control.END_THINK and len(self.controls) == 1:
+                    del self.controls[token]
+                yield from self.feed(detok.push(pending) + detok.flush())
+                pending.clear()
+                yield from self._control(control)
+            elif token not in stop_ids:
+                pending.append(token)
+        if pending:
+            yield from self.feed(detok.push(pending))
+
+    def _control(self, control: Control) -> Iterator[Piece]:
+        if control is Control.ARGUMENTS:
+            if self._mode is not _Mode.JSON_CALL or self._json_name:
+                raise ToolCallError("unexpected arguments control")
+            self._json_name = "".join(self._json_parts).strip()
+            self._json_parts.clear()
+            if not self._json_name:
+                raise ToolCallError("missing tool name")
+            yield ToolCallStart(self._json_name)
+            return
+        if self._mode is _Mode.JSON_CALL:
+            yield from self._close_json()
+        if control is Control.END_THINK:
+            yield from self.end_reasoning()
+        else:
+            # Only trailing whitespace is pending for a control-delimited format.
+            self._drop(len(self._buffer))
+            self._switch(_Mode.REASONING if control is Control.THINK else _Mode.JSON_CALL)
+
+    def _close_json(self) -> Iterator[Piece]:
+        if not self._json_name:
+            raise ToolCallError("missing tool arguments")
+        raw = "".join(self._json_parts)
+        try:
+            value = json.loads(raw)
+        except ValueError, RecursionError:
+            raise ToolCallError("invalid JSON in tool arguments") from None
+        if not isinstance(value, dict):
+            raise ToolCallError("tool arguments must be an object")
+        call = ToolCall(self._json_name, cast(dict[str, Any], value), raw)
+        self.calls.append(call)
+        self._json_name = ""
+        self._json_parts.clear()
+        self._switch(_Mode.CONTENT)
+        yield call
 
     def feed(self, text: str) -> Iterator[Piece]:
+        if self._mode is _Mode.JSON_CALL:
+            self._json_parts.append(text)
+            return
         self._buffer += text
         while True:
             match self._mode:
                 case _Mode.REASONING:
                     call_start = self.call_format.start if self.tools else None
-                    think_end = None if self.reasoning_by_id else self._think_end
+                    think_end = None if self.reasoning_by_id else THINK_END
                     tags = tuple(t for t in (think_end, call_start) if t)
                     hit = yield from self._until_any(tags, Reasoning)
                     if hit is None:
@@ -278,6 +344,10 @@ class OutputParser:
                 yield from self._piece(Reasoning, rest)
             case _Mode.CONTENT:
                 yield from self._piece(Content, rest)
+            case _Mode.JSON_CALL:
+                # The next call or a normal stop terminates an ID-delimited JSON object.
+                if not cut:
+                    yield from self._close_json()
             case _Mode.TOOL_CALL:
                 if not cut:
                     raise ToolCallError(f"the output ended inside a tool call: {rest[:80]!r}")
@@ -328,6 +398,8 @@ class OutputParser:
         return None
 
     def _piece(self, kind: type[Reasoning] | type[Content], text: str) -> Iterator[Piece]:
+        if kind is Reasoning and not self.show_reasoning:
+            return
         if not self._started:
             text = text.lstrip()
         if text:
