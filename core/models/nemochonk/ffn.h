@@ -7,7 +7,7 @@
 namespace engine::nemochonk {
 
 struct FFN {
-  static constexpr uint32_t E = 3072, dense = 12288, shared = 4096;
+  static constexpr uint32_t E = 3072, shared = 4096;
   ze::Library &lib;
   const Residency &weights;
   uint32_t card;

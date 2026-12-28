@@ -60,7 +60,7 @@ uint64_t expert_budget(uint64_t total, uint64_t allocated, uint64_t cached, uint
 namespace {
 using Candidates = std::vector<Candidate>;
 using Batch = std::vector<Candidates>;
-constexpr uint32_t E = Router::E, V = 262144, ffn_tile = 1024;
+constexpr uint32_t E = Router::E, ffn_tile = 1024;
 
 [[noreturn]] void unsupported() { throw std::runtime_error("unsupported Nano operation"); }
 
@@ -80,6 +80,7 @@ std::vector<SplitTensor> read_split(std::ifstream &file, uint32_t cards, uint32_
 }
 
 class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
+  const uint32_t V;
   ze::Runtime rt;
   ze::Library lib{rt};
   ze::List list{rt, 0, ze::List::immediate};
@@ -1135,7 +1136,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
 
   Nano(const Json &params, const Options &o, const Weights &w, const std::vector<LayerPlan> &plan,
        std::ifstream &profile, bool draft)
-      : rt(1, [&](uint32_t visible) { return active_cards(o.max_cards, visible, draft); }),
+      : V(w.shape.vocab_size), rt(1, [&](uint32_t visible) { return active_cards(o.max_cards, visible, draft); }),
         weights(rt, w, plan, read_split(profile, rt.ncards(), o.kv_pages), o.anon_arena && o.hugetlb_arena, o.share_kv && o.adapt_swaps),
         checkpoints{weights.host_pool(), o.checkpoint_huge_bytes, o.huge_fallback_bytes},
         hc{lib,
@@ -1145,7 +1146,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
            3,
            float(params.at("norm_eps").number),
            float(params.at("residual").at("wide_residual").at("retention").at("max_forget").number)},
-        pattern(params.at("hybrid_layer_pattern").string),
+        pattern(w.shape.pattern),
         context(o.max_ctx),
         capacity(o.prompt_chunk),
         k(o.candidates),
@@ -1395,7 +1396,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         d.values = static_cast<float *>(rt.alloc_host(writers * k * 4));
         d.got = static_cast<uint32_t *>(rt.alloc_host(writers * 4));
       }
-      d.scratch = {fp(ffn_tile * FFN::dense), fp(8 * E), bf(ffn_tile * FFN::dense), ffn_tile, d.ffn_counts};
+      const size_t intermediate = ffn_tile * std::max(weights.dense_width, FFN::shared);
+      d.scratch = {fp(intermediate), fp(8 * E), bf(intermediate), ffn_tile, d.ffn_counts};
       if (pair) {
         d.partial = fp(rows * E);
         if (first) {
@@ -1421,7 +1423,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   DecodeReadback decode_readback() {
     if (!decode_rows) throw std::logic_error("missing Nano decode");
     DecodeReadback out{std::vector<float>(size_t(decode_rows) * V), replayed};
-    constexpr size_t pitch = V * sizeof(float);
+    const size_t pitch = V * sizeof(float);
     record([&](ze::List &q, Lane &d, const Connections &h) {
       q.copy_rows(out.logits.data() + h.card * (V / 2), pitch, d.logits, pitch / 2, pitch / 2, decode_rows);
     });
@@ -1895,7 +1897,10 @@ static std::unique_ptr<Nano> build(const Json &params, const Options &opt, bool 
   file.exceptions(std::ios::badbit | std::ios::failbit);
   std::vector<LayerPlan> plan;
   std::vector<uint32_t> counts;
-  const auto pattern = params.at("hybrid_layer_pattern").string;
+  const auto &pattern = w.shape.pattern;
+  if (!draft && !opt.draft_dir.empty() &&
+      (w.shape.vocab_size != ModelShape{}.vocab_size || pattern != target_params().at("hybrid_layer_pattern").string))
+    throw std::invalid_argument("Nano DFlash requires its trained layer schedule and vocabulary");
   for (uint32_t i = 0; i < pattern.size(); ++i) {
     if (pattern[i] != 'E') continue;
     LayerPlan p{};
@@ -1952,8 +1957,6 @@ Batch replay_draft(const SafetensorsSource &src, const Options &opt, const uint1
     throw std::invalid_argument("draft replay needs history and room for three predictions");
   const auto &depth = src.params.at("mtp").at("depth");
   if (rows - 1 > opt.prompt_chunk || depth.kind != Json::Kind::Number || depth.number != depths) unsupported();
-  for (uint32_t i = 0; i <= rows; ++i)
-    if (uint32_t(tokens[i]) >= V) throw std::invalid_argument("invalid draft input token");
   auto model = build(src, opt, true);
   return model->replay(residual, tokens, rows, nullptr);
 }

@@ -272,7 +272,9 @@ keep these files in one directory and give `--model` the directory, the index or
 | `params.json` | the model's sizes, which the engine checks at load |
 | `tekken.json` | the tokenizer; the chat template is built in |
 
-The [inventory](model/nemochonk_inventory.md) lists the tensors.
+The [inventory](model/nemochonk_inventory.md) lists the tensors. For indexed weights, the
+[shape checks](adr/0128-nano-shape.md) accept smaller dense layers and vocabularies. The Tekken
+vocabulary must match the embedding table. DFlash needs the original vocabulary and layer order.
 
 For still images, put
 [`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf)
