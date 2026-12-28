@@ -27,6 +27,7 @@ from typing import Any, Literal, Protocol, cast
 
 _ROOT = Path(__file__).absolute().parents[1].resolve()
 _SOURCES = {
+    "protocol": "protocol.py",
     "tools": "tools/__init__.py",
     "engine": "engine/__init__.py",
     "engine.api": "engine/api/__init__.py",

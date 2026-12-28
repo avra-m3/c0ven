@@ -72,7 +72,7 @@ For GGUF files, `--model` takes the path of any shard. From that path the engine
 | --- | --- | --- |
 | The other shards | beside it, by name | - |
 | The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else [MTP](#the-mtp-layer) in the model, a companion GGUF or `mtp/`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<path>`; `--engine-arg=--no-draft` decodes without it |
-| The image encoder | Qwen: the only `mmproj-*.gguf` beside the model. [Nano](#nemochonk-nano): the named companion | `--engine-arg=--vision=<file>`; `--engine-arg=--no-vision` reads no images |
+| The image encoder | Qwen: the only `mmproj-*.gguf` beside the model. [Nano](#nemochonk-nano): the named companion | `--engine-arg=--vision=<path>`; `--engine-arg=--no-vision` reads no images |
 | The tokenizer and chat template | the GGUF's metadata | `--tokenizer <tokenizer.json>`, `--chat-template <chat_template.jinja>` |
 
 Without `--tokenizer`, the front end builds the tokenizer from the GGUF's vocabulary, merges and token types, with
@@ -257,7 +257,8 @@ The [verifier](adr/0116-nano-dflash.md) takes up to seven proposals from each ca
 cards. The target scores every proposal. The drafter uses the target's output head and the [DFlash 2 selector](#the-dflash-2-drafter).
 
 Without DFlash, two cards use a GGUF's embedded NextN block or look for a companion named `mtp-` followed by the
-target file name. For another location, pass `--engine-arg=--draft-dir=/path/to/mtp-model.gguf`.
+target file name. For a split target such as `model-00001-of-00002.gguf`, the engine checks `mtp-model.gguf`
+before a matching set of `mtp-` shards. For another location, pass `--engine-arg=--draft-dir=/path/to/mtp-model.gguf`.
 Use `--no-draft` to load only the target.
 
 For [Mistral's safetensors](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/tree/734979ee6f2e51b194a223139ce58b00f7a6dde2),
@@ -287,8 +288,9 @@ and its host memory allowance.
   `[THINK][/THINK]` block. This asks for an immediate answer. If the model opens another reasoning block, its
   tokens count against the output limit but the server omits them from the reply.
 - `--tokenizer` takes a `tekken.json` with Nano's vocabulary size and control IDs. In a
-  [custom template](OPTIONS.md), write controls as literals or use `bos_token` and `eos_token`.
-  Their spellings in messages, argument values and results stay ordinary text.
+  [custom template](OPTIONS.md), write controls in template text, for example
+  `[INST]{{ message.content }}[/INST]`, or print `bos_token` and `eos_token` directly.
+  Control spellings in quoted expressions, messages, argument values and results stay ordinary text.
 
 ### The image encoder
 

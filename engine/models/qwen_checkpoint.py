@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -55,6 +56,8 @@ def _require(config: object, expected: dict[str, object]) -> None:
         raise ValueError("missing checkpoint configuration")
     for key, value in expected.items():
         found: object = cast("dict[str, object]", config).get(key)
+        if type(value) is int and type(found) is float and found.is_integer():
+            found = int(found)
         if type(found) is not type(value) or found != value:
             raise ValueError(f"unsupported Qwen {key}: expected {value}")
 
@@ -371,6 +374,7 @@ class Checkpoint:
     image_fields: Fields
     image: tuple[Weight, ...]
     mtp: tuple[Tensor, ...]
+    identity: str  # shard identity used to read the tensor offsets
 
     @property
     def path(self) -> Path:
@@ -381,6 +385,15 @@ class Checkpoint:
         """Materialize the planned kernel layout, preserving external draft and vision overrides.
         Return a native config or raise OSError or ValueError on a cache or input failure."""
 
+        pack = partial(cached_files, self.files, identity=self.identity)
+        vision, draft = config.vision_path, config.draft_dir
+        embedded_image = bool(vision) and Path(vision).resolve() == self.path.resolve()
+        embedded_mtp = bool(draft) and Path(draft).resolve() == self.path.resolve()
+        if embedded_image and not self.image:
+            raise ValueError(f"{self.path}: no embedded image encoder")
+        if embedded_mtp and not self.mtp:
+            raise ValueError(f"{self.path}: no embedded MTP layer")
+
         def build(root: Path) -> None:
             # The core only needs the control IDs. The front end reads the original tokenizer.
             tokens = [""] * 248320
@@ -390,7 +403,7 @@ class Checkpoint:
                 root / "decoder.gguf", "qwen4exp", {**self.fields, "tokenizer.ggml.tokens": tokens}, self.decoder
             )
 
-        path = cached_files(self.files, "qwen-q8-v1", sum(w.nbytes for w in self.decoder), build) / "decoder.gguf"
+        path = pack("qwen-q8-v1", sum(w.nbytes for w in self.decoder), build) / "decoder.gguf"
         actual = from_gguf(path)
         if tuple((t.name, t.shape, t.ggml_type) for t in actual.tensors) != tuple(
             (w.name, w.shape[::-1], int(w.kind)) for w in self.decoder
@@ -399,36 +412,44 @@ class Checkpoint:
         tensors = tuple(
             replace(t, offset=stored.offset) for t, stored in zip(config.tensors, actual.tensors, strict=True)
         )
-        vision = config.vision_path
-        if vision and Path(vision) == self.path:
+        if embedded_image:
 
             def build_image(root: Path) -> None:
                 write_gguf(root / "vision.gguf", "clip", self.image_fields, self.image)
 
-            vision = str(
-                cached_files(self.files, "qwen-vision-v2", sum(w.nbytes for w in self.image), build_image)
-                / "vision.gguf"
-            )
-        draft = config.draft_dir
-        if draft and Path(draft) == self.path:
+            vision = str(pack("qwen-vision-v2", sum(w.nbytes for w in self.image), build_image) / "vision.gguf")
+        if embedded_mtp:
 
             def build_mtp(root: Path) -> None:
-                manifest: dict[str, object] = {"source": shard_identity(self.files)}
+                # The native expert cache hashes this tensor-only manifest.
+                source = hashlib.sha256(self.identity.encode()).hexdigest()
+                manifest: dict[str, object] = {}
                 for t in self.mtp:
                     mapped(self.index, t).tofile(root / t.name)
-                    manifest[t.name] = {"shape": t.shape, "dtype": t.dtype, "offset": t.offset}
+                    manifest[t.name] = {
+                        "shape": t.shape,
+                        "dtype": t.dtype,
+                        "offset": 0,
+                        "bytes": t.nbytes,
+                        "source": source,
+                    }
                 (root / "mtp-manifest.json").write_text(json.dumps(manifest))
 
-            draft = str(cached_files(self.files, "qwen-mtp-v1", sum(t.nbytes for t in self.mtp), build_mtp))
+            draft = str(pack("qwen-mtp-v2", sum(t.nbytes for t in self.mtp), build_mtp))
         return replace(
             config, shard_paths=(str(path),), tensors=tensors, vision_path=vision, draft_dir=draft, prepare=None
         )
 
 
-@lru_cache(maxsize=2)
 def checkpoint(model: Path) -> Checkpoint:
     """Read one directory, index or member shard. Reject a mismatched config, shape, dtype or tensor name.
     Only the three small PLE hash arrays are read from the payload. I/O and validation errors propagate."""
+    files = checkpoint_files(model)
+    return _checkpoint(model, files, shard_identity(files))
+
+
+@lru_cache(maxsize=2)
+def _checkpoint(model: Path, files: tuple[Path, ...], identity: str) -> Checkpoint:
     p = _profile(model)
     index = read_index(model)
     layout = _Layout(index, read_headers(index))
@@ -462,7 +483,7 @@ def checkpoint(model: Path) -> Checkpoint:
         if draft.remaining:
             raise ValueError(f"unexpected Qwen tensor: {next(iter(draft.remaining))}")
     return Checkpoint(
-        checkpoint_files(model),
+        files,
         index,
         table,
         fields,
@@ -470,4 +491,5 @@ def checkpoint(model: Path) -> Checkpoint:
         vision,
         tuple(layout.weights),
         mtp,
+        identity,
     )
