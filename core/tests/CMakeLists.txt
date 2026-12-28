@@ -75,6 +75,7 @@ add_test(NAME ze_peer_fallback_test COMMAND ze_peer_test fallback)
 add_test(NAME ze_helpers_path_test
          COMMAND /usr/bin/env "PATH=$<TARGET_FILE_DIR:ze_helpers_test>:$ENV{PATH}" ze_helpers_test
          WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")
+engine_test(decode_exchange_test SOURCES decode_exchange_test.cpp)
 engine_test(split_decode_test SOURCES split_decode_test.cpp)
 engine_test(qwen4exp_groups_test SOURCES qwen4exp_groups_test.cpp)
 engine_test(host_pool_test SOURCES host_pool_test.cpp)
