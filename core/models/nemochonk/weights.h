@@ -31,10 +31,19 @@ struct Weight {
   uint64_t plane_bytes(bool scales = false) const;  // after conversion
 };
 
+inline constexpr uint32_t max_context = 1u << 20;
+
+struct ModelShape {
+  uint32_t max_position_embeddings = max_context;
+  bool fp8_indexer = false, fp8_kv_cache = false;
+  bool mtp_fp8_indexer = false, mtp_fp8_kv_cache = false;
+};
+
 struct Weights {
   std::vector<std::string> paths;  // DirectReader order
   std::unordered_map<std::string, Weight> tensors;  // original names, scales attached to weights
   bool gguf = false;
+  ModelShape shape;
 };
 
 Json target_params();

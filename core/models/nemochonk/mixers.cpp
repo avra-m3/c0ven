@@ -22,6 +22,13 @@ constexpr uint32_t tile = 512, gdp_tile = 1280, index_dim = 128;
 constexpr size_t gdp_layers = 32, mqa_layers = 8;
 static_assert(GDP::E == MQA::E && tile % 8 == 0 && gdp_tile % 8 == 0);
 
+// The indexer writes one float per key and query. Keep a whole number of XMX tiles in 64 MiB.
+constexpr uint32_t score_floats = (64u << 20) / sizeof(float);
+constexpr uint32_t score_rows(uint32_t length) {
+  return std::min(tile, score_floats / length / 16 * 16);
+}
+static_assert(score_rows(max_context) >= kRows && score_rows(max_context) == 16);
+
 template <unsigned cards>
 struct Recurrent {
   uint16_t history[3 * GDP::C / cards];
@@ -120,7 +127,7 @@ struct Card {
 
   template <unsigned cards>
   static size_t scratch_bytes(uint32_t context) {
-    return std::max(sizeof(GdpTile<cards>), sizeof(MqaTile<cards>) + sizeof(float) * tile * context);
+    return std::max(sizeof(GdpTile<cards>), sizeof(MqaTile<cards>) + sizeof(float) * std::min(tile * context, score_floats));
   }
 
   std::vector<shared::VmRegion<ze_physical_mem_handle_t>> kv_regions;
@@ -191,6 +198,7 @@ struct Card {
 
 struct Mixers::Impl {
   uint32_t context, max_rows, npp, pool;
+  const uint32_t mqa_tile;
   const bool p2p;
   std::vector<shared::KvRegionSpec> kv_specs;
   std::vector<uint32_t> mapped;
@@ -207,9 +215,10 @@ struct Mixers::Impl {
         max_rows(rows),
         npp(pages_per_slot),
         pool(physical * KV_PAGE_CELLS),
+        mqa_tile(score_rows(context)),
         p2p(rt.ncards() == 2 && lib.peer_access()),
         mapped(slots),
-        plans{rt, rt.alloc_host(sizeof(Plans) * ((max_rows - 1) / tile + 1))},
+        plans{rt, rt.alloc_host(sizeof(Plans) * ((max_rows - 1) / mqa_tile + 1))},
         step{rt, rt.alloc_host(sizeof(StepPlan))} {
     for (uint32_t c = 0; c < rt.ncards(); ++c) {
       const size_t owned = (physical + rt.ncards() - 1 - c) / rt.ncards();
@@ -218,7 +227,7 @@ struct Mixers::Impl {
       cards.push_back(std::make_unique<Card>(rt, lib, weights, c, context, slots, npp, pool, words, p2p, share_kv, verify,
                                              physical, min_pages, c == 0 ? &kv_specs : nullptr));
     }
-    if (rt.ncards() == 2) pair = std::make_unique<Pair>(rt, lib, 2 * ((rows - 1) / tile + 1));
+    if (rt.ncards() == 2) pair = std::make_unique<Pair>(rt, lib, 2 * ((rows - 1) / mqa_tile + 1));
   }
 
   bool uses_index() const { return pair || context > MQA::budget; }
@@ -248,7 +257,8 @@ Mixers::Mixers(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint
   const uint64_t needed = (uint64_t(context) + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
   const uint64_t npp = needed + (rt.ncards() == 2 && needed % 2);
   const uint64_t physical = pages ? pages : npp * slots;
-  if (!context || !max_rows || !slots || physical < npp || physical > UINT32_MAX / KV_PAGE_CELLS)
+  if (!context || context > max_context || !max_rows || !slots ||
+      physical < npp || physical > UINT32_MAX / KV_PAGE_CELLS)
     throw std::invalid_argument("invalid Nano mixer capacity");
   impl_ = std::make_unique<Impl>(rt, lib, weights, context, max_rows, slots, uint32_t(npp), uint32_t(physical), share_kv, verify);
   // Standalone slots start on class zero. Smaller pools require explicit scheduler mappings.
@@ -666,7 +676,7 @@ void Mixers::Impl::run(uint32_t schedule_index, uint32_t pos, uint32_t n, bool p
   auto *commands = chain ? chain : pair.get();
   if (pair && !chain) pair->begin();
   uint32_t round = chain ? *next_round : 0;
-  const uint32_t step_tile = first.is_mqa() ? tile : gdp_tile;
+  const uint32_t step_tile = first.is_mqa() ? score_rows(uint32_t(stride)) : gdp_tile;
   for (uint32_t r = 0; r < n; ++plan) {
     const auto rows = std::min(step_tile, n - r);
     const auto length = pos + r + (batch ? 1 : rows);

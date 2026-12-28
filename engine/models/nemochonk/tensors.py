@@ -143,8 +143,13 @@ def _checkpoint(model: Path, *, draft: bool = False) -> tuple[Index, dict[str, A
     _check(params, _NANO)
     if draft:
         _check(params, _DRAFT)
+    for prefix in ("", "mtp.") if draft else ("",):
+        dsa = (params["mtp"] if prefix else params)["dsa"]
+        for flag in ("fp8_indexer", "fp8_kv_cache"):
+            if type(dsa.get(flag, False)) is not bool:
+                raise ValueError(f"unsupported Nano parameter: {prefix}dsa.{flag}")
     context = params.get("max_position_embeddings")
-    if type(context) is not int or context <= 0:
+    if type(context) is not int or not 0 < context < 2**32:
         raise ValueError("max_position_embeddings must be a positive integer")
     return read_index(model), params
 
