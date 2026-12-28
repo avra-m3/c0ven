@@ -6,6 +6,7 @@ The server speaks the OpenAI and Anthropic APIs, with streaming, on the address 
 | Endpoint | What it is |
 | --- | --- |
 | `POST /v1/chat/completions` | OpenAI Chat Completions |
+| `POST /v1/completions` | OpenAI text completions |
 | `POST /v1/responses`, `/v1/responses/input_tokens` | OpenAI Responses, stateless |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages |
 | `GET /v1/models` | The loaded model, its context and modalities |
@@ -25,6 +26,18 @@ call order. With `tool_choice: "none"`, the server omits definitions and treats 
 After an assistant message with `tool_use` blocks, the next user message must start with one `tool_result` per call.
 Each result names the call's `id` in `tool_use_id`. Results may arrive in any order; the prompt places them in call
 order. Both Anthropic endpoints return 400 for unmatched or duplicate IDs.
+
+## Text completions
+
+Send one string in `prompt`. The server skips the chat template and returns the generated text in
+`choices[0].text`. It keeps whitespace and treats reasoning and tool markers as text.
+Use `max_tokens`, `stop` and the same sampling options as Chat Completions. With `stream: true`,
+`stream_options.include_usage: true` requests a final usage event before `[DONE]`.
+The server returns one choice. It does not support `echo`, `logprobs` or selecting among several completions.
+
+[Nano](MODEL_FILES.md#nemochonk-nano) starts a plain prompt with its beginning-of-sequence token.
+Supply a string in `suffix` to fill the gap between `prompt` and `suffix`, for example
+`{"prompt": "def square(x):\n", "suffix": "\nprint(square(2))"}`. Other models reject `suffix`.
 
 ## Responses
 
