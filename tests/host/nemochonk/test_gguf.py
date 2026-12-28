@@ -94,6 +94,9 @@ def test_split_draft_discovery_and_aliases(tmp_path: Path, monkeypatch: pytest.M
     assert gguf.gguf_draft(shards[1], LAYER_PATTERN) is None
     headers[companion] = replace(headers[companion], nextn=True)
     assert gguf.gguf_draft(shards[1], LAYER_PATTERN) == companion
+    headers[shards[0]] = replace(target, context=1048576)
+    assert gguf.gguf_planes(shards[0], LAYER_PATTERN, None)[2] == 1048576
+    assert gguf.gguf_planes(shards[0], LAYER_PATTERN, companion)[2] == 131072
     headers[shards[0]] = replace(target, nextn=True)
     alias = tmp_path / "alias.gguf"
     alias.symlink_to(shards[0])
@@ -120,7 +123,7 @@ def test_nano_gguf_plan():
             draft = draft_dir(path, cards=cards)
         assert not draft or cards == 2
         cfg, plan = open_config(path, PlanOptions(cards=cards, usable_vram=24 * GIB), draft=draft)
-        assert cfg.max_context == 131072
+        assert cfg.max_context == 1_048_576
         assert cfg.private_prefix_tail == plan.options.draft == bool(draft)
         assert cfg.routing_profile
         assert any(t.name == "mtp_linear.weight" for t in cfg.tensors) == bool(draft)
