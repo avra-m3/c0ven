@@ -89,6 +89,8 @@ std::vector<uint16_t> gelu_table() {
   return t;
 }
 
+std::string vblk(uint32_t l, const char *name) { return "v.blk." + std::to_string(l) + "." + name; }
+
 }  // namespace
 
 ImageShape image_shape_of(const std::map<std::string, GgufValue> &meta) {
@@ -96,9 +98,9 @@ ImageShape image_shape_of(const std::map<std::string, GgufValue> &meta) {
 }
 
 void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape &image, bool p2p,
-                  const char *module, const char *attention, ze::Runtime &rt, HostPool &host,
+                  const char *module, const char *attention, ze::Runtime &rt,
                   std::span<const VisionBinding> bindings) {
-  if (chunk <= 2) throw std::runtime_error("images need the prompt path (prompt_chunk)");
+  check_vision_input(chunk, width);
   if (bindings.empty() || bindings.size() > 2) throw std::runtime_error("vision needs one or two cards");
   const bool first = !vgguf_;
   p2p_ = p2p;
@@ -119,55 +121,11 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape
     if (!v || v->size() != 3 || std::any_of(v->begin(), v->end(), [&](double x) { return (float)x != want; }))
       throw std::runtime_error(std::string("an encoder with another ") + key);
   }
-  auto tensor = [&](const std::string &name, uint32_t type, const std::vector<uint64_t> &shape) -> const GgufTensor & {
-    const GgufTensor &t = g.tensor(name);
-    if (t.type != type || t.shape != shape) throw std::runtime_error("unexpected tensor " + name);
-    return t;
-  };
-  auto vblk = [](uint32_t l, const char *name) { return "v.blk." + std::to_string(l) + "." + name; };
-
   const std::vector<uint64_t> patch{s.side, s.side, 3, s.d};
   const float *w0 = reinterpret_cast<const float *>(tensor("v.patch_embd.weight", QT_F32, patch).data);
   const float *w1 = reinterpret_cast<const float *>(tensor("v.patch_embd.weight.1", QT_F32, patch).data);
   const uint32_t C = bindings.size();
   if (first) {
-    // Pack once. The slab and driver allocations survive sleep.
-    const LayerOffsets lo = layer_offsets(s);
-    struct Matrices {
-      const GgufTensor &qkv, &out, &up, &down;
-    };
-    std::vector<Matrices> matrices;
-    for (uint32_t l = 0; l < s.layers; l++) {
-      auto matrix = [&](const char *name, uint32_t k, uint32_t n) -> const GgufTensor & {
-        return tensor(vblk(l, name), QT_BF16, {k, n});
-      };
-      matrices.push_back({matrix("attn_qkv.weight", s.d, 3 * s.d), matrix("attn_out.weight", s.d, s.d),
-                          matrix("ffn_up.weight", s.d, s.ff), matrix("ffn_down.weight", s.ff, s.d)});
-    }
-    const auto &mm0 = tensor("mm.0.weight", QT_BF16, {s.merged(), s.merged()});
-    const auto &mm2 = tensor("mm.2.weight", QT_BF16, {s.merged(), s.out});
-    std::vector<uint64_t> sizes(s.layers, lo.bytes);
-    sizes.push_back(align256(mm0.bytes));
-    sizes.push_back(align256(mm2.bytes));
-
-    uint64_t budget = 0;
-#ifdef ENGINE_STREAM_VISION_WEIGHTS
-    if (opt.hugetlb_vision) budget = 1ull << 30;
-#endif
-    weights_.allocate(rt, host, budget, sizes);
-    std::memset(weights_.at(0), 0, weights_.size());
-    for (uint32_t l = 0; l < s.layers; l++) {
-      uint8_t *st = weights_.at(l);
-      const auto &m = matrices[l];
-      std::memcpy(st + lo.qkv, m.qkv.data, m.qkv.bytes);
-      std::memcpy(st + lo.out, m.out.data, m.out.bytes);
-      std::memcpy(st + lo.up, m.up.data, m.up.bytes);
-      for (uint32_t r = 0; r < s.d; r++)
-        std::memcpy(st + lo.down + (uint64_t)r * s.ff_stride() * 2, m.down.data + (uint64_t)r * s.ff * 2, s.ff * 2);
-    }
-    std::memcpy(weights_.at(s.layers), mm0.data, mm0.bytes);
-    std::memcpy(weights_.at(s.layers + 1), mm2.data, mm2.bytes);
-
     // The largest image the regions hold, on every card.
     std::vector<const uint64_t *> region_bytes;
     for (const auto &b : bindings) region_bytes.push_back(b.sizes);
@@ -234,7 +192,56 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape
     V.list = std::make_unique<ze::List>(rt, b.dev, ze::List::immediate);
     V.copy = std::make_unique<ze::List>(rt, b.dev, ze::List::immediate, true);
   }
-  for (const auto &[name, t] : g.tensors()) g.release(t);
+  if (!first)
+    for (const auto &[name, t] : g.tensors()) g.release(t);
+}
+
+const GgufTensor &Vision::tensor(const std::string &name, uint32_t type, const std::vector<uint64_t> &shape) const {
+  const GgufTensor &t = vgguf_->tensor(name);
+  if (t.type != type || t.shape != shape) throw std::runtime_error("unexpected tensor " + name);
+  return t;
+}
+
+void Vision::pack(ze::Runtime &rt, HostPool &host, [[maybe_unused]] const Options &opt,
+                  [[maybe_unused]] uint64_t slot_bytes) {
+  const VisionShape &s = shape_;
+  // Pack once. The slab and driver allocations survive sleep.
+  const LayerOffsets lo = layer_offsets(s);
+  struct Matrices {
+    const GgufTensor &qkv, &out, &up, &down;
+  };
+  std::vector<Matrices> matrices;
+  for (uint32_t l = 0; l < s.layers; l++) {
+    auto matrix = [&](const char *name, uint32_t k, uint32_t n) -> const GgufTensor & {
+      return tensor(vblk(l, name), QT_BF16, {k, n});
+    };
+    matrices.push_back({matrix("attn_qkv.weight", s.d, 3 * s.d), matrix("attn_out.weight", s.d, s.d),
+                        matrix("ffn_up.weight", s.d, s.ff), matrix("ffn_down.weight", s.ff, s.d)});
+  }
+  const auto &mm0 = tensor("mm.0.weight", QT_BF16, {s.merged(), s.merged()});
+  const auto &mm2 = tensor("mm.2.weight", QT_BF16, {s.merged(), s.out});
+  std::vector<uint64_t> sizes(s.layers, lo.bytes);
+  sizes.push_back(align256(mm0.bytes));
+  sizes.push_back(align256(mm2.bytes));
+
+  uint64_t budget = 0;
+#ifdef ENGINE_STREAM_VISION_WEIGHTS
+  budget = shared::vision_budget(host, opt, slot_bytes, 1ull << 30);
+#endif
+  weights_.allocate(rt, host, budget, sizes);
+  std::memset(weights_.at(0), 0, weights_.size());
+  for (uint32_t l = 0; l < s.layers; l++) {
+    uint8_t *st = weights_.at(l);
+    const auto &m = matrices[l];
+    std::memcpy(st + lo.qkv, m.qkv.data, m.qkv.bytes);
+    std::memcpy(st + lo.out, m.out.data, m.out.bytes);
+    std::memcpy(st + lo.up, m.up.data, m.up.bytes);
+    for (uint32_t r = 0; r < s.d; r++)
+      std::memcpy(st + lo.down + (uint64_t)r * s.ff_stride() * 2, m.down.data + (uint64_t)r * s.ff * 2, s.ff * 2);
+  }
+  std::memcpy(weights_.at(s.layers), mm0.data, mm0.bytes);
+  std::memcpy(weights_.at(s.layers + 1), mm2.data, mm2.bytes);
+  for (const auto &[name, t] : vgguf_->tensors()) vgguf_->release(t);
 }
 
 void Vision::bind_slots(ze::Runtime &rt, VisionCard &card, uint8_t *stage, uint64_t slot_bytes) const {
@@ -247,7 +254,8 @@ void Vision::bind_slots(ze::Runtime &rt, VisionCard &card, uint8_t *stage, uint6
 }
 
 void Vision::encode(const Image &im, float *out, ze::Library &lib, Pool &pool) {
-  if (!vmax_tokens_) throw std::runtime_error("no image encoder (Options::vision_path)");
+  if (!vmax_tokens_ || cards_.empty() || !weights_.size())
+    throw std::runtime_error("no image encoder (Options::vision_path)");
   const VisionShape &s = shape_;
   const ImageBlock b{im.first, im.grid_h, im.grid_w, s.merge};
   const uint32_t W = b.tokens(), N = s.patches() * W;
@@ -418,7 +426,7 @@ void Vision::set_images(uint32_t slot, std::span<const Image> images, uint32_t c
   }
   out = std::move(ims);
   positions = std::move(blocks);
-  if (venc_slot_ == slot) invalidate();
+  if (venc_slot_ == static_cast<int64_t>(slot)) invalidate();
 }
 
 void Vision::place(uint32_t slot, uint32_t pos0, uint32_t n, float *dest, const std::vector<Image> &images,

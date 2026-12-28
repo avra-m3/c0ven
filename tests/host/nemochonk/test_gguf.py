@@ -5,9 +5,12 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
+import numpy as np
 import pytest
+from gguf import GGUFWriter
 
 from engine.memory_plan import GIB, PlanOptions
+from engine.models.nemochonk import gguf
 from engine.models.nemochonk.gguf import Header, logical_tensors
 from engine.models.nemochonk.setup import draft_dir, open_config, vision_file
 from engine.models.nemochonk.tensors import LAYER_PATTERN
@@ -54,6 +57,49 @@ def test_gguf_layers_and_planes():
     for bad in (replace(up, dtype="Q2_K"), replace(up, shape=(512, 768, 4096))):
         with pytest.raises(ValueError, match="GGML MXFP4"):
             logical_tensors(replace(header, tensors=(bad,)), LAYER_PATTERN, draft=False, base=0)
+
+
+def test_non_mxfp4_expert_in_gguf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = tmp_path / "wrong.gguf"
+    writer = GGUFWriter(path, "nemochonk")
+    writer.add_tensor("blk.3.ffn_up_exps.weight", np.ones((2, 4, 32), dtype=np.float16))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+    def metadata(fields: dict[str, object], pattern: str) -> tuple[int, bool]:
+        return 131072, False
+
+    monkeypatch.setattr(gguf, "_check", metadata)
+    with pytest.raises(ValueError, match=r"ffn_up_exps\.weight: expected 512 GGML MXFP4"):
+        gguf.gguf_planes(path, LAYER_PATTERN, None)
+
+
+def test_split_draft_discovery_and_aliases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    shards = tuple(tmp_path / f"model-{i:05d}-of-00002.gguf" for i in (1, 2))
+    companion = tmp_path / "mtp-model.gguf"
+    split = tmp_path / ("mtp-" + shards[0].name)
+    for path in (*shards, companion, split):
+        path.touch()
+    target = Header(shards, (), 131072, False)
+    headers = {shards[0]: target, companion: replace(target, paths=(companion,)), split: replace(target, nextn=True)}
+
+    def read(path: Path, pattern: str) -> Header:
+        return headers[path]
+
+    monkeypatch.setattr(gguf, "_read", read)
+    assert gguf.gguf_draft(shards[1], LAYER_PATTERN) == split
+    split.unlink()
+    assert gguf.gguf_draft(shards[1], LAYER_PATTERN) is None
+    headers[companion] = replace(headers[companion], nextn=True)
+    assert gguf.gguf_draft(shards[1], LAYER_PATTERN) == companion
+    headers[shards[0]] = replace(target, nextn=True)
+    alias = tmp_path / "alias.gguf"
+    alias.symlink_to(shards[0])
+    assert gguf.gguf_draft(shards[1], LAYER_PATTERN) == shards[0]
+    for draft in (alias, shards[1]):
+        assert gguf.gguf_planes(shards[0], LAYER_PATTERN, draft)[0] == shards
 
 
 def test_tekken_num3_uses_right_aligned_groups_and_literal_text():

@@ -16,7 +16,7 @@ from engine.models.nemochonk.gguf import gguf_draft
 from engine.models.nemochonk.memory import MAX_CONTEXT, memory_plan, model_memory
 from engine.models.nemochonk.placement import routing_profile
 from engine.models.nemochonk.split import split_of
-from engine.models.nemochonk.tensors import LAYER_PATTERN, read_table
+from engine.models.nemochonk.tensors import LAYER_PATTERN, read_table, same_checkpoint
 from engine.models.shared.dflash import DraftKind, classify_draft_dir, find_dflash_dir, require_dflash_or_mtp
 from engine.models.shared.open_config import build_open_config
 from engine.models.shared.turns import LONG_SYSTEM, boundary_checkpoint_rule
@@ -146,13 +146,17 @@ def open_config(
         raise PlanError(f"Nano context must be a multiple of {PAGE_CELLS} up to {MAX_CONTEXT}")
     try:
         dflash = None
-        if draft is not None and draft.resolve() != model.resolve() and (is_safetensors(model) or draft.is_dir()):
-            if classify_draft_dir(draft) in (DraftKind.NONE, DraftKind.MTP):
+        indexed = is_safetensors(model)
+        if draft is not None and not (indexed and same_checkpoint(model, draft)):
+            if draft.is_dir() and classify_draft_dir(draft) not in (DraftKind.NONE, DraftKind.MTP):
+                require_dflash_or_mtp(draft)
+                dflash = dflash_memory(draft, options.cards)
+            elif indexed:
                 raise PlanError("Nano MTP requires the same checkpoint for target and draft")
-            require_dflash_or_mtp(draft)
-            dflash = dflash_memory(draft, options.cards)
+            elif draft.is_dir():
+                raise PlanError("Nano GGUF drafting requires a GGUF file or a DFlash 2 directory")
         mtp = draft is not None and dflash is None
-        table = read_table(model, draft=draft if draft and mtp else False)
+        table = read_table(model, draft=draft if draft and mtp and not indexed else mtp)
         memory = model_memory(table, options.cards, dflash=dflash)
         tensors = tuple(
             Tensor(t.name, _TYPE[t.dtype], t.shard, t.offset, t.nbytes, t.shape, split_of(t.name), t.layer)
@@ -170,7 +174,7 @@ def open_config(
     limit = mp.ordinary_host_limit if options.hugetlb_pool is not None else None
     selected = draft
     if draft and mtp:
-        selected = table.shard_paths[0].parent if is_safetensors(model) else first_shard(draft)
+        selected = table.shard_paths[0].parent if indexed else first_shard(draft)
     config = build_open_config(
         mp,
         shard_paths=tuple(map(str, table.shard_paths)),
