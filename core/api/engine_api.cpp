@@ -1503,6 +1503,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     if (config->flags & ENGINE_CONFIG_EXPERTS_SET) opt.experts_per_layer = config->experts_per_layer;
     if (config->cpu_threads) opt.cpu_threads = config->cpu_threads;
     if (config->reserve_bytes) opt.reserve_bytes = config->reserve_bytes;
+    opt.card_memory_bytes = config->card_memory_bytes;
     if (config->prompt_chunk || (config->flags & ENGINE_CONFIG_PROMPT_SET)) opt.prompt_chunk = config->prompt_chunk;
     if (config->routing_profile) opt.routing_profile = config->routing_profile;
     if (config->mtp_dir) opt.draft_dir = config->mtp_dir;
@@ -1554,6 +1555,10 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     e->drafter = e->model->drafter();
     e->info.drafting = e->drafter != nullptr;
     e->info.image_tokens_max = e->model->image_tokens_max();
+    if (e->info.image_tokens_max) {
+      e->info.image_patch_bytes = e->image_shape.patch_bytes;
+      e->info.image_merge = e->image_shape.merge;
+    }
     e->info.kv_pages = e->model->kv_pages();
     e->info.pages_per_slot = e->model->pages_per_slot();
     e->info.page_classes = e->model->page_classes();
@@ -2242,7 +2247,7 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_config, draft_max), ROW(engine_config, draft_min_p), ROW(engine_config, vision_path),
       ROW(engine_config, kv_pages), ROW(engine_config, kv_resident_cells), ROW(engine_config, ngram_huge_bytes),
       ROW(engine_config, kv_huge_bytes), ROW(engine_config, checkpoint_huge_bytes),
-      ROW(engine_config, huge_fallback_bytes),
+      ROW(engine_config, huge_fallback_bytes), ROW(engine_config, card_memory_bytes),
       SIZE(engine_config),
       ROW(engine_info, api_version), ROW(engine_info, cards), ROW(engine_info, slots), ROW(engine_info, max_ctx),
       ROW(engine_info, experts_per_layer), ROW(engine_info, vocab), ROW(engine_info, device_bytes),
@@ -2256,7 +2261,7 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_info, private_prefix_tail),
       ROW(engine_info, checkpoint_layout), ROW(engine_info, arena_huge_bytes), ROW(engine_info, kv_huge_bytes),
       ROW(engine_info, checkpoint_huge_bytes), ROW(engine_info, huge_pages_mapped_bytes),
-      SIZE(engine_info),
+      ROW(engine_info, image_patch_bytes), ROW(engine_info, image_merge), SIZE(engine_info),
       ROW(engine_settings, temperature), ROW(engine_settings, top_k), ROW(engine_settings, top_p),
       ROW(engine_settings, max_tokens), ROW(engine_settings, seed), ROW(engine_settings, n_stop),
       ROW(engine_settings, stop), ROW(engine_settings, min_p), ROW(engine_settings, penalty_last_n),

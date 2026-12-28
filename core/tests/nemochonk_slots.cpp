@@ -23,6 +23,7 @@
 #include "models/nemochonk/mixers.h"
 #include "models/nemochonk/model.h"
 #include "models/nemochonk/mqa.h"
+#include "models/shared/dflash_loader.h"
 #include "quant.h"
 #include "step.h"
 
@@ -619,7 +620,7 @@ Batch logged_step(Model &m, const std::vector<StepIn> &rows, bool window) {
   return result;
 }
 
-void dflash_window(Model &m, uint64_t incarnation, uint32_t accepted) {
+void dflash_window(Model &m, uint64_t incarnation, uint32_t window, uint32_t accepted) {
   struct Greedy final : ProposalSampler {
     int32_t pick(uint32_t, uint32_t, const std::vector<Candidate> &row) override {
       require(!row.empty() && std::isfinite(row.front().logit), "invalid DFlash head");
@@ -627,7 +628,7 @@ void dflash_window(Model &m, uint64_t incarnation, uint32_t accepted) {
     }
   } greedy;
   auto *draft = m.drafter();
-  require(draft && draft->prompt_window() == 2048 && !m.private_prefix_tail(), "wrong Nano drafter");
+  require(draft && draft->prompt_window() == window && !m.private_prefix_tail(), "wrong Nano drafter");
   const DraftSequence seq{0, incarnation};
   constexpr uint32_t n = 20;  // exercise the tiled prompt pass before the decode gather
   int32_t tokens[n];
@@ -641,10 +642,11 @@ void dflash_window(Model &m, uint64_t incarnation, uint32_t accepted) {
     return m.prompt_runs(&prompt, 1).at(0).at(0).token;
   };
   const auto anchor = start();
-  draft->reset(seq, 0);
+  const uint32_t first = n - draft->prompt_suffix(n, 0);
+  draft->reset(seq, first);
   StepIn prefix[n];
   for (uint32_t i = 0; i < n; ++i) prefix[i] = {0, i, tokens[i]};
-  ConfirmedRun confirmed{seq, 0, n, anchor};
+  ConfirmedRun confirmed{seq, first, n - first, anchor};
   DraftRequest request{seq, n, anchor, STEP_MAX_RUN - 1};
   auto proposals = draft->advance({RowSource::prompt, 0, prefix}, {&confirmed, 1}, {&request, 1}, greedy);
   require(proposals.at(0).tokens.size() == STEP_MAX_RUN - 1, "short DFlash block");
@@ -1185,12 +1187,13 @@ int main(int argc, char **argv) try {
     opt.adapt_swaps = opt.share_kv = false;
     auto model = nemochonk::open(engine::SafetensorsSource(argv[1]), opt);
     check_model(*model, opt);
-    dflash_window(*model, 1, 0);
-    dflash_window(*model, 2, 3);
+    const uint32_t window = shared::read_dflash_config(opt.draft_dir).shape.sliding_window;
+    dflash_window(*model, 1, window, 0);
+    dflash_window(*model, 2, window, 3);
     model->sleep();
     model->wake();
-    dflash_window(*model, 3, 0);
-    dflash_window(*model, 4, 3);
+    dflash_window(*model, 3, window, 0);
+    dflash_window(*model, 4, window, 3);
     return 0;
   }
   const bool serving = argc == 5 && std::string(argv[4]) == "mtp";

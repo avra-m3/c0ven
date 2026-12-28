@@ -10,6 +10,7 @@
 #include "load/gguf.h"
 #include "models/shared/vision_weights.h"
 #include "models/shared/qwen-family/mrope.h"
+#include "models/shared/qwen-family/vision_buffers.h"
 #include "util/parallel.h"
 #include "ze/library.h"
 #include "ze/ze.h"
@@ -55,8 +56,8 @@ struct VisionBinding {
 class Vision {
  public:
   // Bind in group order on load and wake. The model owns each card until sleep.
-  void load(const Options &opt, uint32_t chunk, uint32_t width, bool p2p, const char *module, const char *attention,
-            ze::Runtime &rt, std::span<const VisionBinding> bindings);
+  void load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape &image, bool p2p, const char *module,
+            const char *attention, ze::Runtime &rt, std::span<const VisionBinding> bindings);
   void pack(ze::Runtime &rt, HostPool &host, const Options &opt, uint64_t slot_bytes);
   void unbind() {
     cards_.clear();
@@ -72,10 +73,11 @@ class Vision {
   void invalidate() { venc_slot_ = -1; }
 
  private:
-  const GgufTensor &tensor(const std::string &name, uint32_t type, uint64_t elements) const;
+  const GgufTensor &tensor(const std::string &name, uint32_t type, const std::vector<uint64_t> &shape) const;
   std::unique_ptr<GgufModel> vgguf_;
   shared::VisionWeights weights_;
-  uint32_t width_ = 0, vmax_tokens_ = 0;
+  detail::VisionShape shape_{};
+  uint32_t vmax_tokens_ = 0;
   bool p2p_ = false;
   std::string module_, attention_;
   std::vector<VisionCard *> cards_;

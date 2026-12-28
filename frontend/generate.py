@@ -135,9 +135,12 @@ def _pad(model: Model, token: str) -> int:
     return pad
 
 
-def render(model: Model, request: Request, image_tokens_max: int = 0) -> Prompt:
+def render(
+    model: Model, request: Request, image_tokens_max: int = 0, layout: protocol.ImageLayout | None = None
+) -> Prompt:
     """The prompt's text and ids; with images and videos, each image and each pair of a video's frames sized to at
-    most `image_tokens_max` tokens. A video's template item becomes its frame pairs' text before tokenizing."""
+    most `image_tokens_max` tokens. `layout` is the opened encoder's geometry, defaulting to the model's.
+    A video's template item becomes its frame pairs' text before tokenizing."""
     if request.raw_prompt is not None:
         prefix, suffix = request.raw_prompt
         if isinstance(model.template, TekkenTemplate):
@@ -152,13 +155,14 @@ def render(model: Model, request: Request, image_tokens_max: int = 0) -> Prompt:
         if not ids:
             raise BadRequest("prompt contains no tokens")
         return Prompt(prefix, ids, False)
+    layout = layout or model.image_layout
     if (request.images or request.videos) and not image_tokens_max:
         raise BadRequest("this engine reads no images or videos")
     try:
-        if request.videos and not model.image_layout.video:
+        if request.videos and not layout.video:
             raise BadRequest("this model does not read video")
-        prepared = [prepare(raw, image_tokens_max, model.image_layout) for raw in request.images]
-        videos = [video.prepare(raw, image_tokens_max) for raw in request.videos]
+        prepared = [prepare(raw, image_tokens_max, layout) for raw in request.images]
+        videos = [video.prepare(raw, image_tokens_max, layout) for raw in request.videos]
     except ImageError as exc:
         raise BadRequest(str(exc)) from None
     try:
@@ -204,6 +208,7 @@ def render(model: Model, request: Request, image_tokens_max: int = 0) -> Prompt:
                 prepared,
                 _pad(model, video.VIDEO_PAD) if videos else -1,
                 pairs,
+                merge=layout.merge,
             )
         except ImageError as exc:
             raise BadRequest(str(exc)) from None

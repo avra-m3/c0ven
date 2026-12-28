@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 29
+#define ENGINE_API_VERSION 31
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -50,7 +50,7 @@ typedef struct {
                                   turns the prompt path off */
   uint32_t checkpoints;        /* slot checkpoints held in host memory, each a slot's fixed state; 0: none */
   const char *routing_profile; /* the profile that chooses the cached experts; null: the engine's own */
-  const char *mtp_dir;         /* drafter directory (docs/MODEL_FILES.md); null or empty: no drafting */
+  const char *mtp_dir;         /* drafter file or directory (docs/MODEL_FILES.md); null or empty: no drafting */
   /* Draft layer's proposal limit per slot per round, 1-7; 0: default (MTP 3, DFlash 2 up to 7). A lone writer's lookup
      may exceed this limit, up to 7 (ADR-0041). For DFlash 2 a nonzero limit disables early lookup and confidence-based
      prefix selection for a lone writer. Shared rounds then pool timings across writer counts, price CPU expert misses
@@ -72,6 +72,7 @@ typedef struct {
   uint64_t checkpoint_huge_bytes;  /* bytes of the host's reserved huge pages allowed for slot checkpoints; 0: none */
   uint64_t huge_fallback_bytes;    /* with LIMIT_HUGE_FALLBACK, combined ordinary bytes allowed if requested KV
                                       or checkpoint slabs fail, including on wake; 0 forbids fallback */
+  uint64_t card_memory_bytes;      /* cap on each card's reported bytes before reserve_bytes; 0: no cap */
 } engine_config;
 
 #define ENGINE_CONFIG_EXPERTS_SET 1u  /* experts_per_layer is meaningful, 0 included */
@@ -139,6 +140,8 @@ typedef struct {
   uint64_t kv_huge_bytes;           /* payload bytes of streamed target KV backed by reserved huge pages */
   uint64_t checkpoint_huge_bytes;   /* payload bytes of slot checkpoints backed by reserved huge pages */
   uint64_t huge_pages_mapped_bytes; /* total reserved huge page bytes currently mapped across the host pool */
+  uint32_t image_patch_bytes;  /* bytes per RGB patch per frame; 0 without an encoder */
+  uint32_t image_merge;        /* patches per side of one projected row; 0 without an encoder */
 } engine_info;
 
 /* A request's sampling and stopping, copied once by admit. The core samples in llama.cpp's order: penalties, top-k,
@@ -345,13 +348,13 @@ ENGINE_API engine_status engine_open(const engine_config *config, engine_info *i
 ENGINE_API engine_status engine_admit(engine_ctx *e, uint32_t slot, const engine_settings *settings, const int32_t *prompt,
                            uint32_t n_prompt);
 
-/* At prompt index first, grid_h / 2 rows of grid_w / 2 image or video tokens (docs/spec/MODEL_VISION.md).
- * Qwen: contiguous, 16-pixel patches (768 bytes/frame). Nano: image token 10 only, 14-pixel patches (588
- * bytes/frame); each row also ends in token 12, or 13 for the last row. pixels: grid_h x grid_w patches in
- * row-major merge windows, each window's four patches row-major, each patch frame, channel, row, column of RGB8. */
+/* At prompt index first, grid_h / image_merge rows of grid_w / image_merge image or video tokens.
+ * Qwen: contiguous. Nano: image token 10 only; each row ends in token 12, or 13 for the last row.
+ * pixels: grid_h x grid_w patches in row-major merge windows, each window's patches row-major.
+ * Each patch has frames x image_patch_bytes bytes of RGB8, frame, channel, row, column. */
 typedef struct {
   uint32_t first;
-  uint32_t grid_h, grid_w;     /* in patches, both even */
+  uint32_t grid_h, grid_w;     /* in patches, both positive multiples of engine_info.image_merge */
   uint32_t frames;             /* 1: a still image; 2: a pair of a video's frames (section 6) */
   const uint8_t *pixels;
 } engine_image;

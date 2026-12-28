@@ -249,7 +249,8 @@ int main() {
   {
     const auto dir = std::filesystem::temp_directory_path() / ("df_load_test." + std::to_string(getpid()));
     std::filesystem::remove_all(dir);
-    constexpr DflashShape s{2, 8, 4, 2, 2, 6, 4, 2, 16, 10000.0f, 8, 1e-6f};
+    constexpr DflashShape s{2, 64, 6, 2, 64, 192, 4, 2, 65, 10000.0f, 8, 1e-6f};
+    check(s.tile_heads() == 3 && s.splits() == 3 && s.ring_len() == 96, "non-default split and tile");
     write_synthetic_dflash(dir, s);
     DflashFile file(dir, s);
     std::vector<std::unique_ptr<uint8_t[]>> allocs;
@@ -260,20 +261,20 @@ int main() {
       allocs.push_back(std::move(buf));
       return p;
     };
-    DflashCardBuffers<uint16_t, 2> d16;
-    df_load_card<uint16_t, 2>(d16, file, s, 1, 2, 8, 2, 32, upload);
-    check(d16.nq == 2 && d16.nkv == 1 && d16.ff == 3 && d16.layers[0].rk && d16.layers[1].qkv && d16.bplan,
+    DflashCardBuffers<uint16_t> d16;
+    df_load_card<uint16_t>(d16, file, s, 1, 2, 2, upload);
+    check(d16.nq == 3 && d16.nkv == 1 && d16.ff == 96 && d16.layers[0].rk && d16.layers[1].qkv && d16.bplan,
           "uint16 ring card load");
-    DflashCardBuffers<float, 2> df32;
-    df_load_card<float, 2>(df32, file, s, 0, 2, 8, 2, 32, upload);
-    check(df32.nq == 2 && df32.nkv == 1 && df32.ff == 3 && df32.layers[0].rv && df32.hnorm && df32.cplan,
+    DflashCardBuffers<float> df32;
+    df_load_card<float>(df32, file, s, 0, 2, 2, upload);
+    check(df32.nq == 3 && df32.nkv == 1 && df32.ff == 96 && df32.layers[0].rv && df32.hnorm && df32.cplan,
           "float ring card load");
     // Bad conv_kernel_size and bad card rank rejected.
     DflashShape bad_conv = s;
     bad_conv.conv_kernel_size = 3;
     throws_any([&] { bad_conv.validate(); });
-    throws_any([&] { df_load_card<float, 2>(df32, file, s, 2, 2, 8, 2, 32, upload); });
-    throws_any([&] { df_load_card<float, 2>(df32, file, s, 0, 3, 8, 2, 32, upload); });
+    throws_any([&] { df_load_card<float>(df32, file, s, 2, 2, 2, upload); });
+    throws_any([&] { df_load_card<float>(df32, file, s, 0, 3, 2, upload); });
     std::filesystem::remove_all(dir);
   }
 
@@ -286,15 +287,29 @@ int main() {
       "dflash_config":{"block_size":16,"conv_group_size":16,"conv_kernel_size":2,"tap_mode":"readout",
       "mask_token_id":999,"target_layer_ids":[5,21,39,57,72]}})";
     std::ofstream(dir / kDflashConfigFile) << valid;
-    const auto config = nemochonk::read_dflash(dir.string());
+    const auto read = [&] {
+      return nemochonk::read_dflash(dir.string(),
+          "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-", 3072, 262144);
+    };
+    const auto config = read();
     check(config.shape.feat_dim() == 15360 && config.shape.kp_dim() == 768 && config.shape.block_size == 16 &&
               config.target_layer_ids.back() == 72 && config.mask_token == 999, "Nano readout dimensions");
     for (const auto &[needle, replacement] : std::vector<std::pair<std::string, std::string>>{
              {"readout", "output"}, {"true", "false"}, {"999", "998"}, {"5,21", "6,22"}, {"262144", "262143"},
-             {"72,", "71,"}, {"block_size\":16", "block_size\":8"}}) {
+             {"72,", "71,"}, {"block_size\":16", "block_size\":4"}}) {
       std::ofstream(dir / kDflashConfigFile) << std::string(valid).replace(valid.find(needle), needle.size(), replacement);
-      throws_any([&] { nemochonk::read_dflash(dir.string()); });
+      throws_any(read);
     }
+    std::string variant = valid;
+    for (const auto &[key, value] : std::vector<std::pair<std::string, std::string>>{
+             {"layers\":5", "layers\":3"}, {"5,21,39,57,72", "5,39,72"}, {"6144", "4096"}, {"128", "64"},
+             {"heads\":16", "heads\":12"}, {"heads\":2", "heads\":4"}, {"2048", "513"}})
+      variant.replace(variant.find(key), key.size(), value);
+    std::ofstream(dir / kDflashConfigFile) << variant;
+    const auto shape = read().shape;
+    check(shape.layers == 3 && shape.feat_dim() == 9216 && shape.ff == 4096 && shape.tile_heads() == 3 &&
+              shape.heads == 12 && shape.kv_heads == 4 && shape.head_dim == 64 && shape.ring_len() == 544,
+          "alternate geometry");
     std::filesystem::remove_all(dir);
   }
   {

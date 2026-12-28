@@ -33,7 +33,7 @@ import tempfile
 from collections import deque
 from collections.abc import Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Protocol
 
@@ -427,6 +427,8 @@ class NativeEngine:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, abi.too_many_cards_error(config.max_cards))
         if not 0 <= config.prompt_chunk < 1 << 32 or config.prompt_chunk % 64:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "prompt_chunk must be a uint32 multiple of 64")
+        if not 0 <= config.card_memory_bytes < 1 << 64:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "card_memory_bytes must fit in uint64")
         if not 0 <= config.draft_max <= 7:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "draft_max must be between 0 and 7")
         if config.prepare is not None:
@@ -467,6 +469,7 @@ class NativeEngine:
             c.huge_fallback_bytes = config.huge_fallback_bytes
         if config.reserve_bytes:
             c.reserve_bytes = config.reserve_bytes
+        c.card_memory_bytes = config.card_memory_bytes
         self._draft_dir = config.draft_dir.encode()
         if self._draft_dir:
             c.mtp_dir = self._draft_dir
@@ -478,6 +481,12 @@ class NativeEngine:
         if info.api_version != abi.ABI_VERSION:
             self._core.close()
             raise EngineError(ErrorCode.ABI_MISMATCH, f"core has ABI {info.api_version}, Python {abi.ABI_VERSION}")
+        if info.image_tokens_max:
+            side = math.isqrt(info.image_patch_bytes // 3)
+            if not side or 3 * side**2 != info.image_patch_bytes or not info.image_merge:
+                self._core.close()
+                raise EngineError(ErrorCode.INVALID_ARGUMENT, "invalid encoder patch layout")
+            self._image_layout = replace(config.image_layout, side=side, merge=int(info.image_merge))
         if config.private_prefix_tail and not info.private_prefix_tail:
             self._core.close()
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "the loaded model does not support a private prefix tail")
@@ -538,6 +547,7 @@ class NativeEngine:
             timing_fd=-1,
             version=f"core-abi{info.api_version}",
             image_tokens_max=int(info.image_tokens_max),
+            image_layout=self._image_layout,
             host_read_bytes_per_s=float(info.host_read_bytes_per_s),
             loader_threads=int(info.loader_threads),
             loader_bytes_per_s=float(info.loader_bytes_per_s),

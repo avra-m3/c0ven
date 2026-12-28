@@ -279,7 +279,8 @@ def create_app(
         if not req.images and not req.videos:
             return generate.render(model, req)
         await engine.start()
-        return await asyncio.to_thread(generate.render, model, req, engine.image_tokens_max)
+        layout = model.image_layout.from_info(engine.info)
+        return await asyncio.to_thread(generate.render, model, req, engine.image_tokens_max, layout)
 
     async def respond(
         request: Request,

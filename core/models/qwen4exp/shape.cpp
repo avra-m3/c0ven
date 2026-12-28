@@ -9,6 +9,7 @@
 
 #include "models/qwen4exp/kernel_sizes.h"
 #include "models/qwen4exp/layout.h"
+#include "models/shared/qwen-family/router.h"
 #include "quant.h"
 
 namespace engine::qwen4exp {
@@ -45,9 +46,6 @@ static_assert(KV_PAGE_CELLS == Q_IDX_BLOCK, "a page is one indexer block");
 static_assert(Q_ATT_SCALE * Q_ATT_SCALE * Q_ATT_D == 1.0f, "Q_ATT_SCALE is 1 / sqrt(Q_ATT_D)");
 static_assert(3 * Q_ROPE_SEC_H >= Q_ROT / 2 - 1 && Q_ROPE_SEC_T + Q_ROPE_SEC_H + Q_ROPE_SEC_W == Q_ROT / 2,
               "rope3 turns every pair by one of the three positions");
-
-// The counts kernels/models/qwen4exp/CMakeLists.txt builds modules for.
-constexpr uint32_t kBuiltExperts = 512, kBuiltExpertsSmall = 256;
 
 std::string shape_text(const std::vector<uint64_t> &shape) {
   std::string s;
@@ -143,8 +141,7 @@ std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::st
     if (f.file != f.built)
       bad.push_back(std::string(f.name) + " is " + std::to_string(f.file) + ", this build has " +
                     std::to_string(f.built));
-  if (s.experts != kBuiltExperts && s.experts != kBuiltExpertsSmall)
-    bad.push_back("expert_count is " + std::to_string(s.experts) + ", this build has kernels for 512 and 256");
+  if (auto error = qwen_family::router_mismatch(s.experts, s.used, s.layers); !error.empty()) bad.push_back(error);
   if (s.rope_base != Q_ROPE_BASE) bad.push_back("rope.freq_base differs from this build's");
   if (s.rope_sections != std::vector<int64_t>{Q_ROPE_SEC_T, Q_ROPE_SEC_H, Q_ROPE_SEC_W, 0})
     bad.push_back("rope.dimension_sections differs from this build's " + std::to_string(Q_ROPE_SEC_T) + ", " +
@@ -208,15 +205,11 @@ std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::st
   return bad;
 }
 
-bool experts_built(uint32_t experts) { return experts == kBuiltExperts || experts == kBuiltExpertsSmall; }
-
 std::string expert_module(const std::string &base, uint32_t experts) {
-  return experts == kBuiltExperts ? base : base + "_e" + std::to_string(experts);
+  return experts == 256 ? base + "_e256" : base;
 }
 
 static std::string mtp_module(uint32_t n) {
-  if (!experts_built(n))
-    throw std::runtime_error("the MTP router has no kernel module for " + std::to_string(n) + " experts");
   return expert_module("qwen4exp", n);
 }
 

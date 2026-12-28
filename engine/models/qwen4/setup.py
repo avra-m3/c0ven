@@ -5,7 +5,7 @@ from pathlib import Path
 
 from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import OpenConfig
-from engine.memory_plan import MIB, MemoryPlan, PlanError, PlanOptions, plan
+from engine.memory_plan import MIB, MemoryPlan, PlanError, PlanOptions
 from engine.models.qwen4.tensors import split_of, table_of
 from engine.models.qwen4exp.turns import ChatTokens
 from engine.models.qwen4exp.turns import checkpoint_rule as rule_of
@@ -18,6 +18,7 @@ from engine.models.qwen_family import (
     read_draft_shapes,
     vision_file,
 )
+from engine.models.qwen_vision import plan_with_vision
 from engine.models.shared.dflash import DraftKind, dflash_hidden_size, require_dflash_or_mtp
 from engine.scheduler import CheckpointRule
 
@@ -44,7 +45,7 @@ def open_config(
     *,
     cpu_workers: int = CPU_WORKERS,
 ) -> tuple[OpenConfig, MemoryPlan]:
-    """Plan for the Qwen4 GGUF, or the committed 35B table if model is None. A draft directory supplies its shapes;
+    """Plan for the Qwen4 GGUF, or the committed 35B table if model is None. A draft file or directory supplies shapes;
     without one the plan has no drafter. `table_cache` caches GGUF headers. Raise ValueError for an unsupported MTP
     router or PlanError if the plan does not fit or the DFlash width does not match."""
     table = table_of(model, table_cache)
@@ -55,11 +56,6 @@ def open_config(
         if hidden != width:
             raise PlanError(f"DFlash hidden_size {hidden!r} does not match Qwen4 embedding width {width}")
     shapes, mtp_expert_bytes = read_draft_shapes(draft, model, table_cache) if draft is not None else ({}, None)
-    if any(name.startswith("mtp.") for name in shapes):
-        # Qwen4 builds one MTP router; the head reads embedding rows from this target.
-        router = shapes.get("mtp.layers.0.mlp.gate.weight")
-        if router != (256, width):
-            raise ValueError(f"Qwen4 MTP needs a 256 by {width} router; the manifest gives {router}")
     # The native prompt needs a full 64-token tile; the indexer addresses context in four-token blocks.
     memory = replace(
         model_memory(
@@ -69,7 +65,9 @@ def open_config(
             split_of,
             _WORKING,
             card_vram=options.card_vram,
+            working_experts=256,
             dflash_value_bytes=2,
+            dflash_prompt=True,
             mtp_expert_bytes=mtp_expert_bytes,
             resident_block_bytes=2 * MIB,  # ADR-0045: estimated device VM granularity.
         ),
@@ -78,7 +76,7 @@ def open_config(
         max_slots=MAX_STEP_SLOTS,
         draft_kv_host=0,  # MTP and DFlash keep their draft KV on the cards.
     )
-    mp = plan(memory, options)
+    mp = plan_with_vision(memory, options, table)
     return open_from_plan(
         table,
         options,

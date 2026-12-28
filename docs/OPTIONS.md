@@ -60,6 +60,10 @@ single card at the end for an odd count. Set `ENGINE_GROUPS` to a comma-separate
 to change the split. Each width is 1 or 2 and the sum must equal the card count. For example, `1,2`
 places the first layers on one card and the last layers, output head and drafter on a pair.
 The [placement rule](adr/0118-qwen-card-groups.md) uses the cards' memory and peer access.
+The planner and the core cap each card separately before grouping and setting aside the driver's reserve.
+Without a cap, each card keeps its own capacity. The core also checks peer access, so its pairs can differ
+from the planner's. With more than one group the plan keeps its per-card working memory estimates: a
+single value from a previous load cannot describe different layer ranges.
 
 ## Reserved huge pages
 
