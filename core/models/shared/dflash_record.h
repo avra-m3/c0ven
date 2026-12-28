@@ -1,12 +1,10 @@
-// DFlash 2 with FP16 or FP32 KV. Targets choose their module, capture, embedding, exchange and head.
+// DFlash 2 with FP16 KV. Targets choose their module, capture, embedding, exchange and head.
 #pragma once
 
 #include "models/shared/dflash_runtime.h"
 #include "ze/library.h"
 
 namespace engine::shared {
-
-using DflashHalfCard = DflashCardBuffers<uint16_t>;
 
 struct DflashRecorder {
   ze::Library &lib;
@@ -18,9 +16,11 @@ struct DflashRecorder {
   // The caller copies the plan and prepares feat (context) or h (block). Block leaves packed head rows in hn.
   // Exchange either through staged host memory or through local and remote ping-pong buffers. A single card
   // reuses the convolution scratch. The first 2 * shape.layers * cards events are exchanges.
-  template <class RingT>
-  void record(ze::List &list, DflashCardBuffers<RingT> &buffers, uint32_t width, bool block,
+  void record(ze::List &list, DflashCardBuffers &buffers, uint32_t width, bool block,
               ze::EventPool &events, float *staged, float *local = nullptr, float *remote = nullptr) const;
+  // Project packed prompt suffixes. Scratch has rows x max(embd, 2 * nkv * head_dim) floats and rows x embd BF16.
+  void prompt(ze::List &list, DflashCardBuffers &buffers, const PromptPlan *packed, uint32_t rows,
+              const uint16_t *features, float *scratch, uint16_t *normalized) const;
 };
 
 }  // namespace engine::shared

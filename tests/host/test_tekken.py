@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -11,12 +12,14 @@ import pytest
 from starlette.testclient import TestClient
 from tokenizers import Tokenizer, models
 
+from engine.models.shared.dflash import draft_vocab
 from frontend.app import create_app
 from frontend.model import load
 from frontend.output import Content, Reasoning, ToolCallError, ToolCallStart
 from frontend.template import Conversation, TekkenTemplate, TemplateFailed, TextParts
 from frontend.tokenizer import Detokenizer, decode, encode, from_json
 from tests.helpers import FakeEngine
+from tools import dflash_vocab
 
 _NAMED_SPECIALS = {
     0: "<unk>",
@@ -68,6 +71,22 @@ def _write_tekken(path: Path) -> Path:
     }
     path.write_text(json.dumps(data))
     return path
+
+
+def test_tekken_draft_vocab_preserves_controls_and_byte_offset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    tokenizer = _write_tekken(tmp_path / "tekken.json")
+    text = tmp_path / "completion.txt"
+    text.write_text("Hello")
+    output = tmp_path / "draft-vocab.u32"
+    monkeypatch.setattr(
+        sys, "argv", ["dflash_vocab", "--tokenizer", str(tokenizer), "--output", str(output), str(text)]
+    )
+    dflash_vocab.main()
+    offset = len(_SPECIALS)
+    ids = draft_vocab(tmp_path, offset + 256)
+    assert ids[:offset] == tuple(range(offset))
+    assert {offset + byte for byte in b"Hello \n"} <= set(ids)
+    assert offset + ord("x") not in ids
 
 
 def test_tekken_template_handles_null_and_list_content(tmp_path: Path) -> None:

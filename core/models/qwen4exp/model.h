@@ -76,6 +76,7 @@ bool is_dflash_dir(const std::string &dir);
 // The dimensions, mask token and target layers in DFlash 2's config.json.
 struct DfConfig {
   shared::DflashShape shape{};
+  bool is_causal = false;
   int32_t mask_token = 0;                     // the token of a block's rows after its first: mask_token_id
   std::vector<uint32_t> targets{};  // the main layers whose outputs it reads, in its features' order
 };
@@ -129,7 +130,6 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void mtp_start(uint32_t slot, uint32_t first) override;
   const shared::DflashSelector &df_selector() const { return selector; }
   DfCandidates df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blocks, uint32_t nblocks);
-  void df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end);
   void df_start(uint32_t slot, uint32_t first) override;
   // For tests: card 0's features of the last decode step's row r (one BF16 vector per tap), and the last block pass's
   // final normed rows the head read, each block's after its first (STEP_MAX_ROWS x embd).
@@ -155,12 +155,13 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // (docs/measurements/MEASUREMENTS.md#2026-11-01-piece-rule-with-a-slow-split).
   uint32_t decode_weight() const override { return 30; }
   // With Options::trace: the last prompt chunk's (or decode step's) time on a card per kernel, largest first.
-  std::vector<TraceRow> prompt_trace(uint32_t card) const;
-  std::vector<TraceRow> step_trace(uint32_t card) const;
+  std::vector<TraceRow> prompt_trace(uint32_t card) const override;
+  std::vector<TraceRow> step_trace(uint32_t card) const override;
   bool df_on_card(uint32_t card) const;  // the card runs the drafter: only the last group does
-  std::vector<TraceRow> df_trace(uint32_t card) const;  // the last DFlash 2 block pass
+  std::vector<TraceRow> df_trace(uint32_t card) const override;  // the last DFlash 2 block pass
   // With Options::profile_routing: rows routed to each expert, [layer][expert], by the prompts read so far.
-  std::vector<uint32_t> routing_counts() const;
+  uint32_t routing_width() const override { return shape_.experts; }
+  std::vector<uint32_t> routing_counts() const override;
 
   // A slot's fixed state (state.cpp): the DeltaNet layers' and the PLE history.
   uint64_t slot_state_bytes() override;
@@ -450,7 +451,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   uint32_t *dtop_idx_ = nullptr, *dtop_n_ = nullptr;
   float *dtop_val_ = nullptr;
   std::unique_ptr<ze::EventPool> devents_;
-  uint16_t *pfeat_ = nullptr;      // [run][STEP_MAX_RUN][feat_dim]: each prompt run's last rows' features
+  uint16_t *pdf_feat_host_ = nullptr;  // packed prompt taps from earlier groups
+  PromptPlan *dfprompt_ = nullptr;  // total row count, then one suffix per run
   std::vector<uint32_t> dffirst_;  // [slot] the first position its ring holds
   float *embed_ = nullptr;   // the token's embedding row
   float *ngram_u_ = nullptr; // its n-gram rows

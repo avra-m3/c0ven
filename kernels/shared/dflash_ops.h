@@ -1,4 +1,4 @@
-// DFlash 2 with FP16 or FP32 KV rings. The model entrypoints own work-group scratch.
+// DFlash 2 with FP16 KV rings. The model entrypoints own work-group scratch.
 #pragma once
 
 #include "builtins.h"
@@ -6,17 +6,10 @@
 #include "math.h"
 #include "attn_merge.h"
 
-#ifdef DF_RING_FP32
-typedef float DfRing;
-static inline float df_read(ulong i, __global const DfRing *p) { return p[i]; }
-static inline float16 df_read16(__global const DfRing *p) { return vload16(0, p); }
-static inline void df_write(float x, ulong i, __global DfRing *p) { p[i] = x; }
-#else
 typedef half DfRing;
 static inline float df_read(ulong i, __global const DfRing *p) { return vload_half(i, p); }
 static inline float16 df_read16(__global const DfRing *p) { return vload_half16(0, p); }
 static inline void df_write(float x, ulong i, __global DfRing *p) { vstore_half_rte(x, i, p); }
-#endif
 
 // Norms, convolution and rotary preparation for a block drafter.
 // RMS norm of row r with weight w (no +1): into out and as bf16 into outb, each when not null. Groups (width), 256.

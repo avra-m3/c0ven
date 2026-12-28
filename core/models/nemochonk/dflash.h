@@ -23,6 +23,7 @@ class Dflash final : public shared::DflashPasses {
   ~Dflash() override;
   std::span<const uint32_t> taps() const;
   uint32_t window() const;
+  std::vector<TraceRow> trace(uint32_t card) const;
 
   // Record at each normalized mixer input and at the final readout. row0 counts from the start of the target pass.
   void capture(ze::List &q, uint32_t card, uint32_t layer, const uint16_t *normalized, uint32_t rows, uint32_t row0);

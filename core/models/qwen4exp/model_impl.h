@@ -11,6 +11,7 @@
 #include "models/shared/dflash_runtime.h"
 #include "models/shared/kernel_layout.h"
 #include "models/shared/quant_ops.h"
+#include "models/shared/trace.h"
 #include "moe_tile.h"
 #include "quant.h"
 #include "step/width.h"
@@ -133,9 +134,7 @@ struct Model::MtpCard {
 
 // The DFlash 2 drafter on one card (dflash.cpp): BF16 weights, this card's query and KV heads and MLP rows; fc, the
 // norms and the convolutions whole.
-struct Model::DfCard : shared::DflashCardBuffers<float> {
-  shared::DraftVocab::Slice vocab{};
-  uint32_t *token_ids = nullptr;
+struct Model::DfCard : shared::DflashCardBuffers {
   std::map<uint32_t, std::unique_ptr<ze::List>> ctx_lists;          // per width
   std::map<shared::DflashBlockKey, std::unique_ptr<ze::List>> block_lists;  // per (width, head width)
   std::map<shared::DflashBlockKey, uint64_t *> trace;               // the block lists' kernel times
@@ -233,6 +232,7 @@ struct Model::PromptCard {
   MoeTile *tiles_c = nullptr, *tiles_s = nullptr;
   uint16_t *shh = nullptr;
   // PLE.
+  uint16_t *df_taps = nullptr;
   uint16_t *ub = nullptr;
   float *pv = nullptr, *gates = nullptr;
   uint16_t *w16 = nullptr;  // a dense weight dequantised to fp16
@@ -259,7 +259,6 @@ struct Model::PromptCard {
   uint8_t *reg0_cpu = nullptr;  // region A, for the CPU's writes on one card; null where it could not be mapped
 };
 
-// A traced list's last run, summed per kernel name.
-std::vector<TraceRow> trace_rows(const ze::List &L, const uint64_t *ts, const ze::Card &card);
+using shared::trace_rows;
 
 }  // namespace engine::qwen4exp

@@ -244,11 +244,7 @@ int main(int argc, char **argv) {
   const auto config = tested::read_df_config(dir);
   const auto &ds = config.shape;
   const int32_t mask = config.mask_token;
-#ifdef TEST_QWEN4
   const bool causal = config.is_causal;
-#else
-  constexpr bool causal = false;
-#endif
   EXPECT(argc >= 2, "usage: dflash_test <reference dir>");
   const uint32_t E = ds.embd, B = STEP_MAX_RUN, N = (ds.sliding_window / B + 1) * B;
   std::vector<int32_t> toks;

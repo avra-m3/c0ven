@@ -153,9 +153,13 @@ int main() {
     }
 
     const DflashPassConfig cfg{cards, slots, 16, 777, true, first};
-    const DflashCandidateView cand{cards, max_cand, top_idx.data(), top_val.data(), top_n.data()};
+    DraftVocab subset, full;
+    for (uint32_t i = 0; i <= 22; ++i) subset.ids.push_back(i * 10);
+    auto view = [&](const DraftVocab &vocab) {
+      return DflashCandidateView{vocab, cards, max_cand, top_idx.data(), top_val.data(), top_n.data()};
+    };
     const auto out = df_submit_pass(
-        cfg, 0, bplan, blocks, cand,
+        cfg, 0, bplan, blocks, view(subset),
         [&](uint32_t row, int32_t tok) { embedded.emplace_back(row, tok); },
         [&](bool empty_ctx) {
           prepared = true;
@@ -170,8 +174,7 @@ int main() {
           blk_lookups++;
           seen_blk_key = key;
           return blk[c];
-        },
-        [](uint32_t raw) { return (int32_t)(raw * 10); });
+        });
 
     check(prepared && no_ctx_flag, "prepare_events called with empty_ctx=true");
     check(ctx_lookups == 0 && blk_lookups == cards, "block list resolved once per card");
@@ -193,7 +196,7 @@ int main() {
     exec_log.clear();
     ctx_lookups = blk_lookups = 0;
     const auto out2 = df_submit_pass(
-        cfg, 3, bplan, blocks, cand, [&](uint32_t, int32_t) {}, [&](bool) {},
+        cfg, 3, bplan, blocks, view(full), [&](uint32_t, int32_t) {}, [&](bool) {},
         [&](uint32_t c, uint32_t w) -> MockList & {
           ctx_lookups++;
           seen_ctx_w = w;
@@ -218,7 +221,7 @@ int main() {
     bool embed_called = false;
     exec_log.clear();
     const auto out_ctx = df_submit_pass(
-        cfg, 2, bplan, {}, cand, [&](uint32_t, int32_t) { embed_called = true; }, [&](bool empty_ctx) {
+        cfg, 2, bplan, {}, view(full), [&](uint32_t, int32_t) { embed_called = true; }, [&](bool empty_ctx) {
           check(!empty_ctx, "nonempty context");
         },
         [&](uint32_t c, uint32_t w) -> MockList & {
@@ -245,7 +248,7 @@ int main() {
     check(cancelled && log == std::vector<uint32_t>({2, 20, 1}), "cancel only submitted DFlash lists");
   }
 
-  // 3. Synthetic df_load_card test (2 layers, 2 cards, uint16_t and float rings) + bad shape guards.
+  // 3. Synthetic df_load_card test (2 layers, 2 cards, FP16 rings) + bad shape guards.
   {
     const auto dir = std::filesystem::temp_directory_path() / ("df_load_test." + std::to_string(getpid()));
     std::filesystem::remove_all(dir);
@@ -261,20 +264,16 @@ int main() {
       allocs.push_back(std::move(buf));
       return p;
     };
-    DflashCardBuffers<uint16_t> d16;
-    df_load_card<uint16_t>(d16, file, s, 1, 2, 2, upload);
+    DflashCardBuffers d16;
+    df_load_card(d16, file, s, 1, 2, 2, upload);
     check(d16.nq == 3 && d16.nkv == 1 && d16.ff == 96 && d16.layers[0].rk && d16.layers[1].qkv && d16.bplan,
           "uint16 ring card load");
-    DflashCardBuffers<float> df32;
-    df_load_card<float>(df32, file, s, 0, 2, 2, upload);
-    check(df32.nq == 3 && df32.nkv == 1 && df32.ff == 96 && df32.layers[0].rv && df32.hnorm && df32.cplan,
-          "float ring card load");
     // Bad conv_kernel_size and bad card rank rejected.
     DflashShape bad_conv = s;
     bad_conv.conv_kernel_size = 3;
     throws_any([&] { bad_conv.validate(); });
-    throws_any([&] { df_load_card<float>(df32, file, s, 2, 2, 2, upload); });
-    throws_any([&] { df_load_card<float>(df32, file, s, 0, 3, 2, upload); });
+    throws_any([&] { df_load_card(d16, file, s, 2, 2, 2, upload); });
+    throws_any([&] { df_load_card(d16, file, s, 0, 3, 2, upload); });
     std::filesystem::remove_all(dir);
   }
 
@@ -295,11 +294,18 @@ int main() {
     check(config.shape.feat_dim() == 15360 && config.shape.kp_dim() == 768 && config.shape.block_size == 16 &&
               config.target_layer_ids.back() == 72 && config.mask_token == 999, "Nano readout dimensions");
     for (const auto &[needle, replacement] : std::vector<std::pair<std::string, std::string>>{
-             {"readout", "output"}, {"true", "false"}, {"999", "998"}, {"5,21", "6,22"}, {"262144", "262143"},
+             {"readout", "output"}, {"true", "false"}, {"999", "262144"}, {"5,21", "6,22"}, {"262144", "262143"},
              {"72,", "71,"}, {"block_size\":16", "block_size\":4"}}) {
       std::ofstream(dir / kDflashConfigFile) << std::string(valid).replace(valid.find(needle), needle.size(), replacement);
       throws_any(read);
     }
+    auto alternate = valid;
+    alternate.replace(alternate.find("999"), 3, "998");
+    alternate.replace(alternate.find("true"), 4, "false");
+    alternate.replace(alternate.find("block_size") + 12, 2, "8");
+    std::ofstream(dir / kDflashConfigFile) << alternate;
+    const auto noncausal = read();
+    check(!noncausal.is_causal && noncausal.mask_token == 998, "Nano optional block mask and alternate mask token");
     std::string variant = valid;
     for (const auto &[key, value] : std::vector<std::pair<std::string, std::string>>{
              {"layers\":5", "layers\":3"}, {"5,21,39,57,72", "5,39,72"}, {"6144", "4096"}, {"128", "64"},

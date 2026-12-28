@@ -368,6 +368,9 @@ def test_the_working_memory_estimate_is_what_the_core_reported(
     model = model_memory(TABLE, cards, DFLASH_SHAPES if drafter == "dflash" else None)
     options = plan_options(cards=cards, slots=slots, context=context, kv_tokens=kv_tokens, draft=drafter is not None)
     planned = plan(model, options).working_per_card - (CORE_RESERVE - MEASURED_RESERVE)
+    if drafter == "dflash":
+        # The measured build held FP32 rings and no prompt-window capture.
+        planned -= 2 * 4352 * DFLASH.features - slots * DFLASH.ring_bytes(cards, 2)
     weight_delta = {1: -337_633_280, 2: 503_664_640}[cards]
     assert (planned + weight_delta) / 2**30 == pytest.approx(core_gib, abs=0.04)
 
