@@ -427,6 +427,8 @@ class NativeEngine:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, abi.too_many_cards_error(config.max_cards))
         if not 0 <= config.prompt_chunk < 1 << 32 or config.prompt_chunk % 64:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "prompt_chunk must be a uint32 multiple of 64")
+        if not 0 <= config.card_memory_bytes < 1 << 64:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "card_memory_bytes must fit in uint64")
         if not 0 <= config.draft_max <= 7:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "draft_max must be between 0 and 7")
         if config.prepare is not None:
@@ -467,6 +469,7 @@ class NativeEngine:
             c.huge_fallback_bytes = config.huge_fallback_bytes
         if config.reserve_bytes:
             c.reserve_bytes = config.reserve_bytes
+        c.card_memory_bytes = config.card_memory_bytes
         self._draft_dir = config.draft_dir.encode()
         if self._draft_dir:
             c.mtp_dir = self._draft_dir

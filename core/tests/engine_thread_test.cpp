@@ -437,7 +437,14 @@ void test_multi_card_abi() {
 
   fake_cards = ENGINE_MAX_CARDS;
   engine_info info{};
-  EXPECT(open_engine(&c, &info, &e, open_fake) == ENGINE_OK, "open 8 cards: %s", engine_last_error(nullptr));
+  c.card_memory_bytes = 12ull << 30;
+  auto limited = [](const std::string &path, const Options &o) {
+    EXPECT(o.card_memory(16ull << 30) == 12ull << 30, "large card was not capped");
+    EXPECT(o.card_memory(10ull << 30) == 10ull << 30, "small card lost capacity");
+    EXPECT(o.reserve_bytes == 1ull << 30, "memory cap changed the default reserve");
+    return open_fake(path, o);
+  };
+  EXPECT(open_engine(&c, &info, &e, limited) == ENGINE_OK, "open 8 cards: %s", engine_last_error(nullptr));
   EXPECT(info.api_version == ENGINE_API_VERSION && info.cards == ENGINE_MAX_CARDS, "info cards=%u", info.cards);
   for (uint32_t i = 0; i < ENGINE_MAX_CARDS; i++) {
     EXPECT(info.device_bytes[i] == (uint64_t)(i + 1) * 1024, "device_bytes[%u]", i);

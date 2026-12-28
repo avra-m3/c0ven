@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 30
+#define ENGINE_API_VERSION 31
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -72,6 +72,7 @@ typedef struct {
   uint64_t checkpoint_huge_bytes;  /* bytes of the host's reserved huge pages allowed for slot checkpoints; 0: none */
   uint64_t huge_fallback_bytes;    /* with LIMIT_HUGE_FALLBACK, combined ordinary bytes allowed if requested KV
                                       or checkpoint slabs fail, including on wake; 0 forbids fallback */
+  uint64_t card_memory_bytes;      /* cap on each card's reported bytes before reserve_bytes; 0: no cap */
 } engine_config;
 
 #define ENGINE_CONFIG_EXPERTS_SET 1u  /* experts_per_layer is meaningful, 0 included */

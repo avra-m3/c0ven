@@ -191,6 +191,8 @@ class OpenConfig:
     OSError or ValueError. Planning and warm wake never run this hook."""
     image_layout: protocol.ImageLayout = protocol.IMAGE_LAYOUT
     """Patch and token layout the model expects for images, including any row terminators."""
+    card_memory_bytes: int = 0
+    """Limit each card to this many bytes before the core's reserve; 0: use its reported memory."""
 
 
 @dataclass(frozen=True, slots=True)
