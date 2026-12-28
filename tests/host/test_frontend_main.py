@@ -33,6 +33,23 @@ def test_the_native_engine_gets_the_architecture_and_the_table_cache():
     assert argv[argv.index("--table-cache") + 1] == "/tmp/cache"
 
 
+@pytest.mark.parametrize("limit", ["nan", "-2", "0", "inf", str(1 << 34)])
+def test_ram_limit_must_fit_before_starting_engine(limit: str):
+    with pytest.raises(SystemExit):
+        parse_args(["--ram-max", limit])
+
+
+@pytest.mark.parametrize("arch", ["qwen4", "qwen4exp", "nemochonk"])
+def test_placement_flags_reach_engine(arch: str, tmp_path: Path):
+    opts = ["--model", str(tmp_path), "--experts", "0", "--prompt-chunk", "0", "--kv-resident", "0", "--ram-max", "12"]
+    parsed = process.parse_args(engine_argv(parse_args([*opts, "--no-vision"]), arch)[3:])
+    assert parsed.no_vision
+    assert (parsed.experts, parsed.prompt_chunk, parsed.kv_resident, parsed.ram_max) == (0, 0, 0, 12.0)
+    other = parse_args(["--model", str(tmp_path), "--vision", str(tmp_path), "--kv-resident", "32k"])
+    parsed = process.parse_args(engine_argv(other, arch)[3:])
+    assert (parsed.vision, parsed.no_vision, parsed.kv_resident) == (tmp_path, False, 32768)
+
+
 def test_nano_cli(tmp_path: Path):
     for path in (tmp_path, tmp_path / "consolidated.safetensors.index.json", tmp_path / "a.safetensors"):
         args = parse_args(["--model", str(path)])

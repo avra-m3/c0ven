@@ -738,6 +738,23 @@ def test_open_asks_for_swaps_and_drafting_but_with_adr_0016s_switches():
     assert fake.opened == (0, None)
 
 
+@pytest.mark.parametrize("experts", [0, 17])
+def test_expert_limit_reaches_plan_and_core(monkeypatch: pytest.MonkeyPatch, experts: int):
+    fake = FakeCore()
+
+    def open_native(_engine: object, config: OpenConfig, **_kwargs: object) -> int:
+        assert config.experts_cached == 48 * experts
+        NativeEngine(core=fake).open(replace(config, shard_paths=("m.gguf",)))
+        assert fake.config is not None
+        assert fake.config.flags == abi.ConfigFlag.SWAPS | abi.ConfigFlag.EXPERTS_SET
+        assert fake.config.experts_per_layer == experts
+        return 0
+
+    monkeypatch.setattr(process, "serve", open_native)
+    args = ["--backend", "mock", "--arch", "qwen4exp", "--experts", str(experts)]
+    assert process.main(args) == 0
+
+
 @pytest.mark.parametrize("limit", [None, 20.5])
 def test_card_memory_reaches_the_core_without_changing_reserve(monkeypatch: pytest.MonkeyPatch, limit: float | None):
     fake = FakeCore()

@@ -223,7 +223,7 @@ def test_fit_precision_is_only_for_saved_descriptions():
 
 @pytest.mark.parametrize("ip", ["20.1.0", "12.55.8"])
 def test_one_nonzero_ordinal(ip: str):
-    host = replace(HOST, visible=(FIRST, replace(SECOND, ip=ip, host_flag_polling=ip == "20.1.0")))
+    host = replace(HOST, visible=(FIRST, replace(SECOND, ip=ip, host_flag_polling=ip == "20.1.0", vm_block_bytes=MIB)))
     quick = _quick("1", host)
     a = _arm(quick, host, replace(RAM, free=(SECOND.memory,), huge=192 * GIB))
     with patch.object(setup, "table_of", return_value=TABLE):
@@ -231,9 +231,10 @@ def test_one_nonzero_ordinal(ip: str):
     assert result.target.mask == "2"
     assert a.effective.visible == (host.visible[1],)
     assert result.a.options.card_vram == (SECOND.memory,)
+    assert result.a.options.vm_blocks == (MIB,)
     assert result.a.options.cards == 1
     assert result.a.options.checkpoint_hugetlb > 0
-    assert bool(result.a.options.kv_hugetlb) == (ip == "20.1.0")
+    assert result.a.options.kv_hugetlb > 0
 
 
 def test_deployed_plan_preserves_asymmetry_and_ordinary_backing():

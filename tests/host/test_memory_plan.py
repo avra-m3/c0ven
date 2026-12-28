@@ -14,6 +14,8 @@ import pytest
 from engine.api.interface import CORE_RESERVE
 from engine.api.mock import CARD_MEMORY
 from engine.memory_plan import (
+    GIB,
+    SSD_HOST_FLOOR,
     PlanError,
     PlanOptions,
     ngram_fits,
@@ -37,6 +39,30 @@ TABLE = from_tsv()
 MODEL = model_memory(TABLE)
 
 
+def test_pool_uses_whole_vm_blocks_per_layer_and_resizes_the_ring():
+    memory = model_memory(TABLE, cards=1)
+    block = 2 << 20
+    tokens = 65536
+    opts = plan_options(cards=1, slots=1, context=tokens, kv_tokens=tokens, usable_vram=160 * GIB, vm_blocks=(block,))
+    probe = plan(memory, opts)
+    cell = memory.kv_cell_per_card
+    fixed = 160 * GIB - probe.card_free[0] - cell * tokens
+    count = memory.experts // memory.layers
+    all_experts = sum(math.ceil(size * count / block) * block for size in memory.cache_slot_bytes)
+    minimum = fixed + all_experts + math.ceil(cell * tokens / block) * block
+    full = plan(memory, replace(opts, usable_vram=minimum))
+    assert full.kv_resident_cells == full.streamed_kv_bytes == 0
+    assert full.experts_cached == memory.experts
+    streamed = plan(memory, replace(opts, usable_vram=minimum - 1))
+    assert streamed.kv_resident_cells == memory.resident_cells
+    spare = math.ceil(20000 * cell / block) * block
+    smaller = plan(memory, replace(opts, usable_vram=fixed + all_experts + spare))
+    assert smaller.kv_resident_cells == spare // cell // 4 * 4
+    assert smaller.experts_cached == memory.experts
+    with pytest.raises(PlanError, match="resident pages"):
+        plan(memory, replace(opts, kv_resident=1024))
+
+
 def test_no_context_given_is_the_models_whole_context():
     p = plan(MODEL, plan_options(slots=1, context=0))
     assert MODEL.trained_context == TABLE.context_length
@@ -51,12 +77,11 @@ def test_the_sizes_per_sequence_are_the_files():
         assert model_memory(table).kv_cell_host == 12 * 1_088
         assert deltanet_state_bytes(table) == 3_268_608
         assert ple_history_bytes(table) == 368_640
-    assert MODEL.draft_kv_host == 32_768 * 1_088
+    assert MODEL.draft_kv_host == 0
 
 
-def test_a_dflash_drafter_counts_the_mtp_layers_ring(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    """DFlash 2 has no MTP layer: its ring is counted as the MTP layer's, from the model file's attention widths. A
-    served plan, with DFlash 2 or no drafter, reads nothing under docs/."""
+def test_draft_rings_are_device_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """The drafter adds no second host slab, and a served plan does not consult the reference MTP files."""
     monkeypatch.setattr("engine.models.qwen4exp.memory.COMMITTED", tmp_path / "missing")
     dflash = {"layers.0.self_attn.k_proj.weight": (1024, 2560), "fc.weight": (2560, 12800)}
     assert model_memory(TABLE, draft_shapes=dflash).draft_kv_host == MODEL.draft_kv_host
@@ -190,7 +215,7 @@ def test_host_side():
     p = plan(MODEL, plan_options(slots=1, context=262_144))
     assert MODEL.expert_bytes == 2_046_400
     assert p.arena_bytes == (24_576 - p.experts_cached) * 2_046_400
-    assert p.streamed_kv_bytes == 13_056 * 262_144 + 35_651_584
+    assert p.streamed_kv_bytes == 13_056 * 262_144
     assert p.pages == 65_536
     assert p.kv_resident_cells == 32_768
 
@@ -223,23 +248,32 @@ def test_a_pool_too_small_for_one_sequence():
 def test_the_host_holds_every_page_of_the_pool():
     """The host's K and V are the pool's pages, not each slot's whole context."""
     p = plan(MODEL, plan_options(slots=4, context=262_144, kv_tokens=524_288))
-    assert p.streamed_kv_bytes == 13_056 * 524_288 + 4 * 35_651_584
+    assert p.streamed_kv_bytes == 13_056 * 524_288
 
 
-def test_a_plan_over_the_hosts_memory_is_refused_with_what_fits():
-    full = plan(MODEL, plan_options(slots=4, context=262_144))
+def test_the_host_can_spill_experts_but_not_the_working_set():
+    opts = plan_options(slots=4, context=262_144)
+    full = plan(MODEL, opts)
+    limit = full.host_bytes + SSD_HOST_FLOOR
+    assert plan(MODEL, replace(opts, host_memory=limit)).tiers is None
+    cold = plan(MODEL, replace(opts, host_memory=limit - 1))
+    assert cold.tiers
+    assert sum(cold.tiers.ssd) > 0
+    assert cold.host_bytes <= limit - SSD_HOST_FLOOR - 1
     with pytest.raises(PlanError, match="--slots 3") as exc:
-        plan(MODEL, plan_options(slots=4, context=262_144, host_memory=full.host_bytes - 1))
+        plan(MODEL, replace(opts, host_memory=limit - full.arena_bytes - 1))
     assert "the host can give" in str(exc.value)
-    assert (
-        plan(MODEL, plan_options(slots=4, context=262_144, host_memory=full.host_bytes)).host_bytes == full.host_bytes
-    )
 
 
 def test_ram_max_is_a_limit_of_its_own():
-    full = plan(MODEL, plan_options(slots=1, context=262_144))
+    opts = plan_options(slots=1, context=262_144, host_memory=2**50)
+    full = plan(MODEL, opts)
+    cold = plan(MODEL, replace(opts, ram_max=full.host_bytes - GIB))
+    assert cold.tiers
+    assert sum(cold.tiers.ssd) > 0
+    assert cold.host_bytes <= full.host_bytes - GIB
     with pytest.raises(PlanError, match="--ram-max allows") as exc:
-        plan(MODEL, plan_options(slots=1, context=262_144, ram_max=full.host_bytes - 1, host_memory=2**50))
+        plan(MODEL, replace(opts, ram_max=full.host_bytes - full.arena_bytes - 1))
     assert "--context 131072" in str(exc.value)
 
 

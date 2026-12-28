@@ -140,40 +140,40 @@ def test_resident_qwen4_pool_without_a_drafter_fits_the_host():
 def test_spare_vram_covers_the_aligned_pool(slots: int, pool: int, cells: int):
     options = plan_options(cards=2, slots=slots, context=262_144, kv_tokens=pool, usable_vram=48 * 2**30)
     cfg, mp = setup.open_config(None, options)
-    assert cfg.kv_resident_cells == mp.kv_resident_cells == cells
+    assert cfg.kv_resident_cells == mp.kv_resident_cells == 0
+    assert (mp.pages + 1) // 2 * 8 <= slots * cells
     assert mp.streamed_kv_bytes == 0
     assert mp.experts_cached == mp.experts_total
 
 
-@pytest.mark.parametrize(
-    ("slots", "pool", "cells"), [(1, 262_144, 262_144), (4, 524_288, 131_072), (4, 524_296, 131_076)]
-)
+@pytest.mark.parametrize(("slots", "pool"), [(1, 262_144), (4, 524_288), (4, 524_296)])
 @pytest.mark.parametrize("cached_delta", [None, -128 * 2**20, 128 * 2**20])
-def test_residency_never_displaces_an_expert_on_the_smaller_card(
-    slots: int, pool: int, cells: int, cached_delta: int | None
-):
+def test_residency_never_displaces_an_expert_on_the_smaller_card(slots: int, pool: int, cached_delta: int | None):
     large = 48 * 2**30
     opts = plan_options(cards=2, slots=slots, context=262_144, kv_tokens=pool, usable_vram=large)
     _, full = setup.open_config(None, opts)
-    assert full.kv_resident_cells == cells
+    assert full.kv_resident_cells == 0
+    assert full.pages * 4 == pool
     # The Q4 table's 40 layers need 116, 141 or 125 two-MiB blocks per rank, not one packed allocation.
     experts = (16 * 116 + 16 * 141 + 8 * 125) * 2**21
     packed = full.experts_total * (full.expert_bytes // 2)
     assert experts - packed == 24 * 2**20
     other = large - full.free_per_card
-    minimum = other + experts + 256 * 2**20 + max(0, cached_delta or 0)
+    block = 2**21
+    kv_padding = -(pool * (10_880 // 2)) % block
+    minimum = other + experts + kv_padding + (cached_delta or 0)
     cached = None if cached_delta is None else full.working_per_card + cached_delta
-    for cap, resident in [(other + packed, False), (minimum - 1, False), (minimum, True)]:
+    for cap, resident in [(other + packed + (cached_delta or 0), False), (minimum - 1, False), (minimum, True)]:
         options = replace(opts, card_vram=(large, cap), working_per_card=cached)
         cfg, mp = setup.open_config(None, options)
-        assert cfg.kv_resident_cells == (cells if resident else 32_768)
+        assert cfg.kv_resident_cells == (0 if resident else 32_768)
         assert mp.experts_cached == mp.experts_total
         assert mp.streamed_kv_bytes == (0 if resident else pool * 10_880)
 
 
 def test_qwen4_streamed_pool_backs_every_card_aligned_page(tmp_path: Path):
     (tmp_path / "mtp-manifest.json").symlink_to(COMMITTED / "mtp-Qwen4-35B-A3B.json")
-    options = plan_options(cards=2, context=32_768, kv_tokens=32_769)
+    options = plan_options(cards=2, context=32_768, kv_tokens=32_769, kv_resident=32_768)
     _, plan = setup.open_config(None, options, draft=tmp_path)
     assert plan.streamed_kv_bytes == 8194 * 4 * 10_880
 

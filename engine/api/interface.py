@@ -176,8 +176,14 @@ class OpenConfig:
     """Allow spare reserved pages for packed image weights on supporting builds."""
     private_prefix_tail: bool = False
     """Require a model with a writable last prefix page or fail at open. False leaves the choice to the model."""
+    serial_prompt: bool = False
+    """Use one target step per prompt token. Requires prompt_chunk=0 and no image encoder."""
     prompt_chunk: int = 0
     """Rows per native prompt pass at most, a multiple of 64 that fits in uint32. Zero uses the core default."""
+    arena_huge_pieces: int = 0
+    """Cap in 1 GiB pieces when hugetlb_arena is true. Zero permits as many as fit."""
+    host_experts: tuple[int, ...] = ()
+    """Host expert caps in routed layer order; the rest outside VRAM stay on disk. Empty uses the model's default."""
     routing_profile: bytes = b""
     """Model-specific placement data consumed at native open. Empty lets the core choose its profile."""
     draft_max: int = 0
@@ -191,6 +197,8 @@ class OpenConfig:
     OSError or ValueError. Planning and warm wake never run this hook."""
     image_layout: protocol.ImageLayout = protocol.IMAGE_LAYOUT
     """Patch and token layout the model expects for images, including any row terminators."""
+    experts_per_layer: int | None = None
+    """Limit on target experts cached per layer, including zero. None lets the core use spare KV memory."""
     card_memory_bytes: int = 0
     """Limit each card to this many bytes before the core's reserve; 0: use its reported memory."""
 

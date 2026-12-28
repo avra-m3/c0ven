@@ -83,7 +83,7 @@ flowchart TB
 | Front end | A Python process: the service that clients and llama-swap talk to | The HTTP APIs, the chat template, tokenizing and detokenizing, stop strings, splitting reasoning, content and tool calls, JSON output, turning images and video into patches, sleep and wake | `frontend/` |
 | Engine process, Python side | The front end's child process | The scheduler, admission, the page table, checkpoints, the memory plan, the cost model | `engine/` |
 | Engine process, C++ core | A library the Python side loads with `ctypes` | Level Zero, every allocation on the cards and in pinned host memory, the recorded command lists, sampling, drafting, swaps, the image encoder | `core/`, `kernels/`, `shared/` |
-| The cards | Intel Arc cards (Battlemage or Alchemist) | [Qwen card groups](OPTIONS.md#qwen-card-groups) (section 5) | |
+| The cards | Intel Arc cards (Battlemage or Alchemist) | [Card groups](OPTIONS.md#card-groups) (section 5) | |
 | CPU workers | Threads of the core | The experts the cards do not hold (section 9) | `core/cpu/` |
 
 The front end starts the engine process as its child and talks to it in token ids, one line per message over a pipe
@@ -226,7 +226,7 @@ layers, whose state has a fixed size.
 
 | State of one sequence | Size | How it is kept |
 | --- | ---: | --- |
-| K, V and indexer keys of the 12 attention layers, 8-bit ([ADR-0008](adr/0008-kv-cache.md)) | 14,688 B per token ([measurements/MEMORY_BUDGET.md](measurements/MEMORY_BUDGET.md#kv-computed)) | In pages of 4 cells. K and V in pinned host memory, with a resident copy of the pages the steps read in VRAM; the indexer keys in VRAM. Grows with the context. Can be shared with another request that starts the same way |
+| K, V and indexer keys of the 12 attention layers, 8-bit ([ADR-0008](adr/0008-kv-cache.md)) | 14,688 B per token ([measurements/MEMORY_BUDGET.md](measurements/MEMORY_BUDGET.md#kv-computed)) | In pages of 4 cells. All in VRAM when the [whole pool fits](adr/0132-streamed-kv.md). Otherwise K and V in host memory with hot pages in VRAM; the indexer keys stay in VRAM. Grows with the context. Can be shared with another request that starts the same way |
 | The 36 DeltaNet layers' state and the n-gram embedding's history ([MODEL_LAYER.md, 2.7](spec/MODEL_LAYER.md#27-state-per-sequence)) | 118,038,528 B | Fixed size, overwritten by every token. Copied only into a checkpoint |
 | The draft layer's KV | [measurements/MEMORY_BUDGET.md](measurements/MEMORY_BUDGET.md#state-and-the-rest-computed) | Each slot's own run of cells, not paged ([ADR-0033](adr/0033-paged-kv-kept-by-python.md), item 8) |
 
@@ -428,7 +428,7 @@ host memory — or, with `--hugepages` when reserved huge pages remain after the
 — and a ring of resident pages a layer in VRAM, up to 32,768 cells a slot. The prompt path writes the host
 copy and the resident copy where a page has one. Before a decode step's attention, `kvs_claim` gives every page the
 rows read a slot in the ring (by CLOCK: a slot read this step is never taken), and `kvs_gather` copies the missed
-pages in from host memory (via the host poll thread's staging doorbell when the KV slab is in reserved huge pages). A slot whose pages are claimed through its position skips both, through a second recorded
+pages in from host memory (via [host staging](adr/0132-streamed-kv.md) for a huge-page slab). A slot whose pages are claimed through its position skips both, through a second recorded
 list. The ring is backed as the slots need it and shares the cards with the expert cache like the pool. A slot no plan
 has computed for 5 minutes leaves the ring.
 
@@ -739,6 +739,12 @@ The MTP layer is split across the cards as an attention layer is. A split prompt
 copying it. All its experts sit on the cards, so a draft never waits for the CPU. Each further draft takes one pass.
 
 ### Swaps
+
+Each [group](OPTIONS.md#card-groups) keeps a cache on the cards. The remaining experts occupy
+an arena of locked or reserved host pages, then [checkpoint files](adr/0133-expert-tiers.md).
+Workers read cold experts into bounded staging slots. A promotion from disk into RAM leaves
+the displaced expert on disk. A promotion onto the cards frees a place in RAM only if the
+expert was there before the swap.
 
 The core counts which experts the requests route to. Between plans it lets the uncached experts used most replace the
 cached ones used least, up to 64 in a round, shared out among the slots that wrote in the plan before (32 for two, 16

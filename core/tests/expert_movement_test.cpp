@@ -84,6 +84,12 @@ int main() {
           "coldest victims first in group 0");
     check(ev[1].layer == 2 && ev[1].take_blocks == 1 && ev[1].victims.empty(), "zero-victim eviction in group 1");
 
+    const std::vector<int32_t> ranked = {2, 3, 0, 1};
+    const std::vector<LayerSlots> initial = {{0, 2, ranked}};
+    auto first = plan_cache_eviction(4, std::vector<size_t>{1}, std::vector<float>(4), initial, slots_for);
+    check(first.size() == 1 && first[0].victims == std::vector<uint32_t>({1, 0}),
+          "return idle blocks without discarding higher-ranked experts");
+
     const auto moves = compact_evicted_slots(4, 2, s1, ev[0].victims);
     check(moves.size() == 1 && moves[0].expert == 2 && moves[0].from == 2 && moves[0].to == 1,
           "compact returns moved expert ID");

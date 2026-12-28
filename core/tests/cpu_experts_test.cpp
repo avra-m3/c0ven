@@ -115,12 +115,13 @@ std::vector<float> reference(const ExpertShape &s, const std::vector<Expert> &ex
 // compute_many on the experts with down replaced by `downs`, in `parts` parts of the given widths.
 std::vector<float> run_many(CpuExperts &cpu, const ExpertShape &s, const std::vector<Expert> &experts,
                             const std::vector<std::vector<uint8_t>> &downs, uint32_t parts, uint16_t first, uint16_t second,
-                            const std::vector<float> &w, const std::vector<float> &x) {
+                            const std::vector<float> &w, const std::vector<float> &x, bool disk = false) {
   std::vector<CpuExperts::Job> jobs;
   size_t j = 0;
   for (const auto &job : kJobs) {
     const Expert &e = experts[job.expert];
     ExpertWeights ew{e.gate.data(), e.up.data(), downs[job.expert].data(), parts};
+    ew.row_major_down = disk;
     ew.down_blocks[0] = first;
     ew.down_blocks[1] = second;
     jobs.push_back({ew, job.tok, w[j++]});
@@ -133,7 +134,7 @@ std::vector<float> run_many(CpuExperts &cpu, const ExpertShape &s, const std::ve
 // compute on token 0's experts, whose y is that token's in compute_many.
 std::vector<float> run_one(CpuExperts &cpu, const ExpertShape &s, const std::vector<Expert> &experts,
                            const std::vector<std::vector<uint8_t>> &downs, uint32_t parts, uint16_t first, uint16_t second,
-                           const std::vector<float> &w, const std::vector<float> &x) {
+                           const std::vector<float> &w, const std::vector<float> &x, bool disk = false) {
   std::vector<ExpertWeights> ews;
   std::vector<float> ws;
   size_t j = 0;
@@ -141,6 +142,7 @@ std::vector<float> run_one(CpuExperts &cpu, const ExpertShape &s, const std::vec
     if (job.tok == 0) {
       const Expert &e = experts[job.expert];
       ExpertWeights ew{e.gate.data(), e.up.data(), downs[job.expert].data(), parts};
+      ew.row_major_down = disk;
       ew.down_blocks[0] = first;
       ew.down_blocks[1] = second;
       ews.push_back(ew);
@@ -230,6 +232,10 @@ void check_shape(CpuExperts &cpu, Pool &pool, ggml_type gate_type, ggml_type dow
     });
     const std::vector<float> yp = run_many(cpu, s, experts, parts, 2, 0, 0, w, x);
     EXPECT(differing(yp, want) == 0, "%s: equal parts differ from a dot per part in %u sums", name, differing(yp, want));
+    const auto disk = run_many(cpu, s, experts, whole, 2, 0, 0, w, x, true);
+    EXPECT(differing(yp, disk) == 0, "%s: cold expert changed equal-part dot order", name);
+    const auto single = run_one(cpu, s, experts, whole, 2, 0, 0, w, x, true);
+    EXPECT(std::memcmp(single.data(), want.data(), E * 4) == 0, "%s: cold single-row result differs", name);
     const std::vector<float> onep = run_one(cpu, s, experts, parts, 2, 0, 0, w, x);
     EXPECT(std::memcmp(onep.data(), want.data(), E * 4) == 0, "%s: compute on equal parts differs", name);
   }

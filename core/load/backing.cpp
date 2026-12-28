@@ -41,6 +41,9 @@ DiskBacking::Lease DiskBacking::reserve(std::span<const DiskSpan> spans) {
     left -= n;
   }
 
+  // A concurrent claim could otherwise take a free slot ahead of this scan after
+  // releasing one behind it. Reads and releases do not need the lock.
+  std::lock_guard lock(claim_);
   for (const auto &slot : slots_) {
     if (slot->busy.test_and_set()) continue;
     // A separate owner per acquisition releases the slot even if allocation or a read throws.

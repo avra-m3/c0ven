@@ -1,8 +1,7 @@
 """The memory plan: what each card and the host hold, computed before `open` (DESIGN.md, section 6).
 
 Python computes the plan from the tensor table and the options, by MEMORY_BUDGET.md's method, and checks it against the
-host's memory (engine/host.py). `open` allocates it, and nothing is allocated on the token path. The model supplies its
-numbers as a `ModelMemory` (models/<arch>/memory.py).
+host's memory (engine/host.py). The model supplies its numbers as a `ModelMemory` (models/<arch>/memory.py).
 """
 
 from __future__ import annotations
@@ -15,6 +14,7 @@ from dataclasses import dataclass, replace
 from itertools import pairwise
 from pathlib import Path
 
+from engine.api.abi import MAX_CARDS
 from engine.api.interface import PAGE_CELLS
 from engine.gguf_files import shard_identity, shard_paths
 from engine.safetensors import checkpoint_files, is_safetensors
@@ -24,7 +24,10 @@ MIB = 2**20
 WORKING_TOLERANCE = 256 * MIB
 """Working-memory uncertainty per card for the fit report and optional KV residency."""
 
+SSD_HOST_FLOOR = 5 * GIB
+"""Ordinary host bytes kept outside production tier budgets. An explicit --ram-max caps only the engine."""
 SSD_TIER_HEADROOM = 24 * GIB
+"""Default SSD margin for models without a host floor, including the timed runner's free-memory margin."""
 ARENA_PIECE = GIB
 """The core takes its arena in pieces of this many bytes (the core's kArenaPiece)."""
 NGRAM_CACHE_ROWS = 2**20
@@ -35,8 +38,6 @@ EXPERTS_TOLERANCE = 0.05
 EXPERTS_TOLERANCE_MIN = 8
 """How far, as a share of the plan's count or in experts a layer if that is more, the core's cached experts may be
 from the plan's before the fit report notes it: the plan's card figures are estimates."""
-"""What a plan with an SSD tier leaves free on the host, bytes: the 22 GiB default of `tools/check.py --mem-floor` and
-2 GiB, so a timed run does not stop at the floor."""
 
 
 class PlanError(ValueError):
@@ -50,6 +51,8 @@ class DevicePool:
     pages: int
     kv_per_card: int
     working_per_card: int
+    card_pool: tuple[int, ...] = ()
+    card_working: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +106,8 @@ class ModelMemory:
     """The ring decode's SSD reads fill, host bytes."""
     prompt_staging_per_card: int = 0
     """Each card's prompt staging slots, bytes, taken before the experts."""
+    uniform_cache: bool = False
+    """All layers in a group share a cache width and two prompt staging buffers."""
     staging_per_uncached: int = 0
     """Each card's prompt staging for one expert a layer it does not cache, bytes. The core takes it from what the
     experts have, so fewer cached experts cost more of it; `free_per_card` stays the memory before it."""
@@ -149,8 +154,16 @@ class ModelMemory:
     """Per-card drafter scratch and capture bytes for a prompt chunk, given its capacity in rows."""
     without_draft: ModelMemory | None = None
     """Sizes for --no-draft when removing the drafter also changes the target's allocations."""
-    resident_expert_bytes: int = 0
-    """Full expert cache per card including allocation padding, for a uniform split. Zero disables KV promotion."""
+    cache_slot_bytes: tuple[int, ...] = ()
+    """Packed VRAM bytes of one expert on each rank of its group, in layer order, before VM block rounding."""
+    card_kv_cell: tuple[int, ...] = ()
+    """Streamable bytes per pool token for each physical card, including any streamable index or draft keys."""
+    min_stream_pages: int = 1
+    """Smallest resident ring across all slots in pages, including the next verifier batch's claims."""
+    kv_stage_cell: int = 0
+    """Pinned bytes per context token for a one-layer bridge to a host KV slab, across active ranks."""
+    card_state: tuple[int, ...] = ()
+    """Recurrent bytes per slot by physical card, for nonuniform device pools."""
 
     def __post_init__(self) -> None:
         if not 0 < self.arena_piece_payload <= ARENA_PIECE:
@@ -179,7 +192,7 @@ class PlanOptions:
     """Each slot's context, in tokens; 0: the model's trained context (ModelMemory.trained_context), which `plan` puts
     in its MemoryPlan.options."""
     cards: int = 2
-    """Cards the engine runs on: the tensor split's two, or one holding every weight whole."""
+    """Physical cards in the layer groups, from one through eight."""
     usable_vram: int | None = None
     """The smallest card's memory, bytes, as Level Zero reports it, or the mock card's (api/mock.py) where no card is
     read. None: not known, which `plan` refuses."""
@@ -204,6 +217,8 @@ class PlanOptions:
     cache, the front end."""
     host_memory: int | None = None
     """The most host memory the engine can take, read from the host (engine/host.py); None: no limit known."""
+    arena_memlock: int | None = None
+    """Ordinary locked expert bytes available to the process; None for unlimited or explicitly unlocked."""
     ram_max: int | None = None
     """`--ram-max`: a limit the user sets on the host memory the plan may take; None: none."""
     ngram_in_ram: bool = False
@@ -217,7 +232,8 @@ class PlanOptions:
     host_memory."""
     kv_hugetlb: int = 0
     """The reserved huge pages the streamed target KV pool takes, bytes, a multiple of huge_page, from what
-    the arena and n-gram placement leave. 0: ordinary pinned memory."""
+    the arena and n-gram placement leave. Cold experts can yield arena pieces if KV cannot fit ordinary RAM.
+    0: ordinary pinned memory."""
     checkpoint_hugetlb: int = 0
     """The reserved huge pages the checkpoint buffers take, bytes, a multiple of huge_page, from what the arena, n-gram
     placement, and streamed KV leave. 0: ordinary pinned memory."""
@@ -225,6 +241,29 @@ class PlanOptions:
     """One reserved huge page (`Hugepagesize`), bytes."""
     vision: Path | bool = False
     """Path to the selected image encoder. True uses the model's default allowance. False disables it."""
+    experts_per_layer: int | None = None
+    """Maximum target experts cached per layer. Zero leaves all on the host or disk. None uses all free memory."""
+
+    kv_resident: int | None = None
+    """KV tokens per slot kept on the cards. None plans automatically; zero forces the full pool into VRAM."""
+    prompt_chunk: int | None = None
+    """Maximum prompt tokens per pass. None uses the model default. Zero uses one step per token."""
+    vm_blocks: tuple[int, ...] = ()
+    """VM allocation granularity in bytes, by physical card. Without a probe, estimate two MiB per block."""
+
+    @property
+    def group_vram(self) -> tuple[int, ...]:
+        """Memory in bytes for each layer-group rank, or empty if no card size was supplied."""
+        if not 1 <= self.cards <= MAX_CARDS:
+            raise PlanError(f"expected 1..{MAX_CARDS} cards, got {self.cards}")
+        if self.card_vram or self.usable_vram is None:
+            return self.card_vram
+        return (self.usable_vram,) * self.cards
+
+    @property
+    def arena_pool(self) -> int:
+        """Reserved bytes available to an elastic expert arena after explicit slab assignments."""
+        return max(0, (self.hugetlb_pool or 0) - self.ngram_hugetlb - self.kv_hugetlb - self.checkpoint_hugetlb)
 
     def slab_bytes(self, payload: int) -> int:
         """Mapped bytes for a slab of `payload` bytes, rounded up to a whole number of huge pages."""
@@ -344,11 +383,13 @@ class MemoryPlan:
     every cached expert, so the plan caches what the card with the least free holds. Empty: `experts_per_layer` is the
     one count."""
     tiers: Tiers | None = None
-    """None: the model has no SSD tier."""
+    """Per-layer counts, or None when the plan uses the unbounded two-tier loader."""
     engram_cache_bytes: int = 0
     """As ModelMemory.engram_cache, host bytes."""
     ssd_staging_bytes: int = 0
-    """As ModelMemory.ssd_staging_ring, host bytes."""
+    """Host bytes committed to SSD staging in this plan."""
+    ssd_ring_if_spilled: int | None = None
+    """Host bytes an SSD-backed plan needs for its ring. None if this model cannot spill."""
     draft_host_bytes: int = 0
     """As ModelMemory.draft_host, when drafting."""
     prompt_host_ring_bytes: int = 0
@@ -361,10 +402,14 @@ class MemoryPlan:
     """As ModelMemory.ngram_row_bytes."""
     ssd_headroom: int | None = None
     """Host floor in bytes, or None for the default SSD arena margin."""
+    kv_staging_bytes: int = 0
+    """Pinned bridge for a host KV slab, bytes across all cards."""
     shared_kv_per_card: int = 0
     """Device KV bytes shared by all slots, included in reserve_per_card but not reserve_per_sequence."""
     arena_piece_payload: int = ARENA_PIECE
     """As ModelMemory.arena_piece_payload."""
+    page_classes: int = 1
+    """Number of physical KV page classes in the plan."""
     grouped: bool = False
     """Cards own different layer ranges, so one working-memory figure cannot describe the load."""
 
@@ -387,7 +432,7 @@ class MemoryPlan:
     def arena_reserved_bytes(self) -> int:
         """The part of the arena in reserved huge pages (PlanOptions.hugetlb_pool): the core's whole pieces that fit
         in them."""
-        return self.arena_payload(self.options.hugetlb_pool or 0)
+        return self.arena_payload(self.arena_hugetlb_claim)
 
     def arena_payload(self, mapped_bytes: int) -> int:
         """Planned expert bytes backed by the first mapped_bytes of whole arena pieces."""
@@ -412,6 +457,12 @@ class MemoryPlan:
         pool = self.options.hugetlb_pool
         if pool is None:
             return 0
+        # Moving the KV slab can free enough ordinary RAM to keep every remaining expert.
+        # Retain the reassigned pages even if that final plan no longer needs a disk tier.
+        if self.tiers is not None or (
+            self.options.kv_hugetlb and self.ssd_ring_if_spilled is not None and self.ordinary_host_limit is not None
+        ):
+            pool = self.options.arena_pool
         bound = self.arena_bound_bytes
         pieces = -(-bound // self.arena_piece_payload) + 1 if bound else 0
         return min(pool // ARENA_PIECE * ARENA_PIECE, pieces * ARENA_PIECE)
@@ -458,7 +509,8 @@ class MemoryPlan:
         """Partition `options.hugetlb_pool` across arena -> n-gram -> streamed KV -> checkpoints (ADR-0070).
 
         `kv_staged` enables placing the target streamed KV pool in remaining reserved huge pages when the whole
-        payload fits; `checkpoint_copy` enables placing conversation checkpoints in what remains after KV.
+        payload fits. An SSD-backed arena may return pieces when ordinary memory cannot hold that payload;
+        `checkpoint_copy` enables placing conversation checkpoints in what remains after KV.
         """
         if self.options.hugetlb_pool is None:
             return HostPageBudget(0, 0, 0, 0, 0)
@@ -471,6 +523,20 @@ class MemoryPlan:
         rem = left - ngram
         kv_need = max(0, self.streamed_kv_bytes - self.draft_kv_bytes)
         kv_round = self.options.slab_bytes(kv_need) if kv_staged else 0
+        limit = self.ordinary_host_limit
+        fixed = self.host_bytes - (self.arena_bytes - self.arena_reserved_bytes)
+        # The provisional plan can have no disk tier until ordinary RAM is capped. Reclaim arena
+        # pieces only if even an empty arena plus its disk ring would leave the KV slab short.
+        if (
+            limit is not None
+            and self.host_bytes > limit
+            and self.ssd_ring_if_spilled is not None
+            and fixed - self.ssd_staging_bytes + self.ssd_ring_if_spilled > limit
+            and rem < kv_round <= rem + arena
+        ):
+            keep = (rem + arena - kv_round) // ARENA_PIECE * ARENA_PIECE
+            rem += arena - keep
+            arena = keep
         kv = kv_round if 0 < kv_round <= rem else 0
         rem -= kv
         ckpt_round = self.options.slab_bytes(self.checkpoint_bytes) if checkpoint_copy else 0
@@ -496,7 +562,7 @@ class MemoryPlan:
     @property
     def host_caches_bytes(self) -> int:
         """The Engram cache and the staging rings, which a model without them leaves at 0."""
-        return self.engram_cache_bytes + self.ssd_staging_bytes + self.prompt_host_ring_bytes
+        return self.engram_cache_bytes + self.ssd_staging_bytes + self.prompt_host_ring_bytes + self.kv_staging_bytes
 
     def working_from(self, expert_budget: int) -> int:
         """The working memory per card that the core's load shows: the plan's figure, and the part of the plan's free
@@ -588,7 +654,8 @@ def working_file(cache: Path, model: Path, o: PlanOptions, more: str) -> Path:
             shard_identity(model_files(o.vision)) if isinstance(o.vision, Path) and o.vision != model else "",
             version,
             f"cards={o.cards} vram={o.usable_vram} card_vram={o.card_vram} groups={os.environ.get('ENGINE_GROUPS', '')}"
-            f" slots={o.slots} context={o.context} kv_tokens={o.kv_tokens} prefix_pages={o.cached_prefix_pages}",
+            f" slots={o.slots} context={o.context} kv_tokens={o.kv_tokens} prefix_pages={o.cached_prefix_pages}"
+            f" experts={o.experts_per_layer} chunk={o.prompt_chunk} resident={o.kv_resident} blocks={o.vm_blocks}",
             more,
         )
     )
@@ -753,14 +820,23 @@ def _fill(budget: int, sizes: Sequence[int], caps: Sequence[int]) -> tuple[int, 
 def _arena_budget(m: ModelMemory, o: PlanOptions, pinned_outside_arena: int) -> int:
     """What a model with an SSD tier may give its arena: the reserved huge pages' whole pieces, and what the host can
     spare; the host's part is 0 when it has none to spare, or is not known."""
-    reserved = (o.hugetlb_pool or 0) // ARENA_PIECE * m.arena_piece_payload
+    payload = m.arena_piece_payload
+    if m.uniform_cache:
+        # At a piece boundary the next variable-sized expert may not fit. Include 256-byte alignment.
+        largest = max(m.layer_expert_bytes, default=m.expert_bytes)
+        payload = max(0, payload - (-(-largest // 256) * 256 - 1))
+    reserved = o.arena_pool // ARENA_PIECE * payload
+    # Qwen locks the alignment slack too. Nano trims it before mlock2.
+    piece = ARENA_PIECE + (2 * MIB if m.uniform_cache else 0)
+    locked = max(0, o.arena_memlock) // piece * payload if o.arena_memlock is not None else None
     limit = _plan_limit(m, o)
     if limit is None:
-        return reserved
+        return reserved + (locked or 0)
     ngram = max(0, m.ngram_bytes - o.ngram_hugetlb) if o.ngram_in_ram else 0
     caches = m.engram_cache + m.ssd_staging_ring + m.prompt_host_ring + (m.draft_host if o.draft else 0)
     margin = SSD_TIER_HEADROOM if m.ssd_headroom is None else 0
-    return reserved + max(0, limit - pinned_outside_arena - o.host_working - ngram - caches - margin)
+    ordinary = max(0, limit - pinned_outside_arena - o.host_working - ngram - caches - margin)
+    return reserved + (min(ordinary, locked) if locked is not None else ordinary)
 
 
 def _layer_experts(
@@ -769,18 +845,86 @@ def _layer_experts(
     """What each card could hold a layer, from the same bytes a layer, and the tiers the smallest budget leaves."""
     sizes = m.layer_expert_bytes or (m.expert_bytes,) * m.layers
     in_layer = m.experts // m.layers
-    shares = [-(-b // m.cards) for b in sizes]
-    on_cards = tuple(_fill(free, shares, [in_layer] * m.layers) for free in card_free)
-    # Every cached expert takes the same share of each card, so the tightest card's fill fits all of them. A per-layer
-    # minimum across the fills can hold less, since a fill's carry moves between layers.
-    vram = on_cards[card_free.index(min(card_free))]
-    left = tuple(in_layer - v for v in vram)
-    arena = _fill(_arena_budget(m, o, pinned_outside_arena), sizes, left) if m.ssd_tier else left
+    cap = in_layer if o.experts_per_layer is None else o.experts_per_layer
+    per_card = [[0] * m.layers for _ in range(m.cards)]
+    placed = [0] * m.layers
+    for devs, (lo, hi) in _groups(m):
+        shares = m.cache_slot_bytes[lo:hi] or tuple(-(-b // len(devs)) for b in sizes[lo:hi])
+        for d in devs:
+            per_card[d][lo:hi] = _fill(card_free[d], shares, [cap] * (hi - lo))
+        # A single rank's fill preserves its byte carry between layers.
+        placed[lo:hi] = per_card[min(devs, key=card_free.__getitem__)][lo:hi]
+    on_cards = tuple(tuple(row) for row in per_card)
+    return on_cards, _residency(m, o, tuple(placed), pinned_outside_arena)
+
+
+def _residency(m: ModelMemory, o: PlanOptions, vram: tuple[int, ...], pinned: int) -> Tiers:
+    """Split each layer's tail by bytes. The loader places the hottest remaining IDs in the arena."""
+    sizes = m.layer_expert_bytes or (m.expert_bytes,) * m.layers
+    left = tuple(m.experts // m.layers - n for n in vram)
+    arena = _fill(_arena_budget(m, o, pinned), sizes, left) if m.ssd_tier else left
     ssd = tuple(n - a for n, a in zip(left, arena, strict=True))
-    return on_cards, Tiers(tuple(sizes), vram, arena, ssd, m.routes_per_row, m.hit_curve)
+    return Tiers(sizes, vram, arena, ssd, m.routes_per_row, m.hit_curve)
+
+
+def _groups(m: ModelMemory) -> tuple[tuple[tuple[int, ...], tuple[int, int]], ...]:
+    if m.groups:
+        return tuple(zip(m.groups, m.group_layers, strict=True))
+    return ((tuple(range(m.cards)), (0, m.layers)),)
+
+
+def _kv_placement(
+    m: ModelMemory, o: PlanOptions, pages: int, free: tuple[int, ...], cell: tuple[int, ...]
+) -> tuple[int, int]:
+    """Return resident tokens per slot (zero for full VRAM) and physical pages in the host copy."""
+    blocks = o.vm_blocks or (2 * MIB,) * m.cards
+    if len(blocks) != m.cards or min(blocks) <= 0:
+        raise PlanError("expected a positive VM block size per card")
+    classes = m.page_classes or m.cards
+    stripe = PAGE_CELLS * classes
+    if o.kv_resident is None:
+        # A layer's final block cannot hold the next layer's experts. A full pool must fit on every rank.
+        sizes = m.layer_expert_bytes or (m.expert_bytes,) * m.layers
+        count = m.experts // m.layers
+        full = True
+        preferred = -(-m.resident_cells // stripe)
+        spare = capacity = preferred
+        for devs, (lo, hi) in _groups(m):
+            slots = m.cache_slot_bytes[lo:hi] or tuple(-(-b // len(devs)) for b in sizes[lo:hi])
+            for d in devs:
+                block = blocks[d]
+                experts = sum(-(-(size * count) // block) for size in slots) * block
+                available = free[d] // block * block
+                full &= experts + cell[d] * pages * PAGE_CELLS <= available
+                if cell[d]:
+                    width = cell[d] * stripe * o.slots
+                    stage = m.card_staging_per_uncached[d] if m.card_staging_per_uncached else m.staging_per_uncached
+                    # Preserve all experts if they leave space for a legal ring. Otherwise leave at least
+                    # enough room to stage uncached experts even on a small card.
+                    spare = min(spare, (available - experts) // width)
+                    capacity = min(capacity, (available - min(experts, stage * count)) // width)
+        if full:
+            return 0, 0
+        minimum = -(-m.min_stream_pages // (o.slots * classes))
+        cells = max(minimum, spare if spare >= minimum else capacity) * stripe
+    else:
+        cells = -(-o.kv_resident // stripe) * stripe
+    if not cells or o.slots * cells >= pages * PAGE_CELLS:
+        return 0, 0
+    if o.slots * cells < m.min_stream_pages * PAGE_CELLS:
+        raise PlanError(f"--kv-resident must leave at least {m.min_stream_pages} resident pages across all slots")
+    if pages * PAGE_CELLS + o.slots * cells >= 1 << 32:
+        raise PlanError("the resident ring and KV pool must fit a uint32 cell address")
+    return cells, pages
 
 
 def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
+    if o.kv_resident is not None and not 0 <= o.kv_resident < 1 << 32:
+        raise PlanError("--kv-resident must be a nonnegative uint32")
+    if o.prompt_chunk is not None and (not 0 <= o.prompt_chunk <= 131072 or o.prompt_chunk % 64):
+        raise PlanError("--prompt-chunk must be zero or a multiple of 64 up to 131072")
+    if o.experts_per_layer is not None and not 0 <= o.experts_per_layer <= m.experts // m.layers:
+        raise PlanError(f"--experts must be between 0 and {m.experts // m.layers}")
     if o.slots < 1:
         raise PlanError("at least one slot")
     if m.max_slots is not None and o.slots > m.max_slots:
@@ -803,12 +947,16 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     pool = m.device_pool_of(o) if m.device_pool_of else None
     if pool is not None:
         pages = pool.pages
+    classes = m.page_classes or m.cards
+    pool_pages = -(-pages // classes) * classes
+    if pool_pages <= 0 or pool_pages * PAGE_CELLS >= 2**32:
+        raise PlanError("the aligned KV pool must fit a positive uint32 cell count")
 
     def uniform_working() -> int:
         return m.working_per_card + (m.working_of(o, pages * PAGE_CELLS) if m.working_of else 0)
 
     if pool is not None:
-        workings = (pool.working_per_card,) * m.cards
+        workings = pool.card_working or (pool.working_per_card,) * m.cards
     elif o.working_per_card is not None:
         workings = (o.working_per_card,) * m.cards
     elif m.card_working_of is not None:
@@ -818,9 +966,12 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         workings = (uniform_working(),) * m.cards
     working = max(workings)
     weights = m.weights
+    pools: tuple[int, ...] = ()
     if pool is not None:
-        per_sequence = m.state_per_card
-        reserves = (o.slots * per_sequence + pool.kv_per_card,) * m.cards
+        states = m.card_state or (m.state_per_card,) * m.cards
+        per_sequence = max(states)
+        pools = pool.card_pool or (pool.kv_per_card,) * m.cards
+        reserves = tuple(o.slots * state + kv for state, kv in zip(states, pools, strict=True))
     elif m.card_reserve_of is not None:
         per_seqs = m.card_reserve_of(o)
         per_sequence = max(per_seqs)
@@ -828,6 +979,25 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     else:
         per_sequence = reserve_per_sequence(m, o.context)
         reserves = (o.slots * per_sequence,) * m.cards
+    resident_cells = min(o.context, m.resident_cells)
+    host_pages = pages
+    shared_kv = pool.kv_per_card if pool else 0
+    if m.host_kv_only_if_streamed:
+        cell = m.card_kv_cell or (m.kv_cell_per_card,) * m.cards
+        # Separate the existing slot or pool estimate from non-KV reserves before choosing either layout.
+        included = pages * PAGE_CELLS if pool else o.slots * resident_cells
+        fixed = tuple(r - included * k for r, k in zip(reserves, cell, strict=True))
+        available = tuple(
+            v - w - d - wk - r - m.prompt_staging_per_card
+            for v, w, d, wk, r in zip(vrams, weights, drafts, workings, fixed, strict=True)
+        )
+        resident_cells, host_pages = _kv_placement(m, o, pool_pages, available, cell)
+        held = resident_cells * o.slots if host_pages else pool_pages * PAGE_CELLS
+        reserves = tuple(r + held * k for r, k in zip(fixed, cell, strict=True))
+        if pool:
+            shared_kv = max(kv + (held - included) * k for kv, k in zip(pools, cell, strict=True))
+        else:
+            per_sequence = -(-max(reserves) // o.slots)
     reserve = max(reserves)
     card_free = tuple(
         v - w - d - wk - r - m.prompt_staging_per_card
@@ -843,32 +1013,26 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         )
     if 0 < o.kv_tokens < o.context:
         raise PlanError(f"a KV pool of {o.kv_tokens:,} tokens holds no sequence of {o.context:,}")
-    resident_cells = min(o.context, m.resident_cells)
-    host_pages = pages
-    if m.host_kv_only_if_streamed:
-        # Each layer group stripes pages over its ranks, not over all physical cards.
-        classes = m.page_classes or m.cards
-        pool_pages = -(-pages // classes) * classes
-        resident_pages = o.slots * -(-resident_cells // PAGE_CELLS)
-        host_pages = pool_pages if 0 < resident_pages < pool_pages else 0
-        if host_pages and m.resident_expert_bytes:
-            # The core allocates equal whole pages per slot. Replan once so every reserve and host charge agrees.
-            cells = -(-pool_pages // o.slots) * PAGE_CELLS
-            extra = (cells - resident_cells) * o.slots * m.kv_cell_per_card
-            # A cached working set can come from a streamed load. Never spend a saving over the cold estimate
-            # on residency, and allow for the fit report's uncertainty in either mode.
-            headroom = WORKING_TOLERANCE
-            if o.working_per_card is not None:
-                headroom += max(0, uniform_working() - working)
-            if cells <= o.context and free >= m.resident_expert_bytes + extra + headroom:
-                return _plan(replace(m, resident_cells=cells), o)
-    streamed = host_pages * PAGE_CELLS * m.kv_cell_host + o.slots * m.draft_kv_host
+    streamed = host_pages * PAGE_CELLS * m.kv_cell_host + (o.slots * m.draft_kv_host if host_pages else 0)
     checkpoints = o.checkpoints * m.checkpoint_bytes
+    staging = 0
+    if host_pages and o.kv_hugetlb:
+        stripe = PAGE_CELLS * classes
+        staging = -(-o.context // stripe) * stripe * m.kv_stage_cell
     on_cards: tuple[tuple[int, ...], ...] = ()
     tiers: Tiers | None = None
     staging_per_card = 0
-    if m.layer_expert_bytes or m.ssd_tier:
-        on_cards, tiers = _layer_experts(m, o, card_free, streamed + checkpoints)
+    vram_layers: list[int] = []
+    # A prompt staging slot per uncached expert couples every layer in the group to the same cache width.
+    uniform = m.uniform_cache or bool(m.staging_per_uncached)
+    draft_kv_bytes = o.slots * m.draft_kv_host if host_pages else 0
+    pinned = streamed + checkpoints + staging
+    if o.kv_hugetlb:
+        pinned -= streamed - draft_kv_bytes
+    if o.checkpoint_hugetlb:
+        pinned -= checkpoints
+    if (m.layer_expert_bytes or m.ssd_tier) and not uniform:
+        on_cards, tiers = _layer_experts(m, o, card_free, pinned)
         cached = sum(tiers.vram)
         arena = tiers.bytes_of(tiers.arena)
     elif m.groups:
@@ -891,6 +1055,11 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
                 per_l = 0
             else:
                 per_l = min(in_layer, (g_free - in_layer * stage) // (share * nl - stage))
+            if o.experts_per_layer is not None:
+                per_l = min(per_l, o.experts_per_layer)
+                if per_l * share * nl + (in_layer - per_l) * stage > g_free:
+                    raise PlanError("--experts leaves too little memory for prompt staging")
+            vram_layers.extend([per_l] * nl)
             cached += per_l * nl
             staging_per_card = max(staging_per_card, (in_layer - per_l) * stage)
         arena = (m.experts - cached) * m.expert_bytes
@@ -905,8 +1074,23 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
             )
         # n experts a layer take n x layers x share + (in_layer - n) x stage.
         cached = min(m.experts, (free - in_layer * stage) * m.layers // (share * m.layers - stage))
+        if o.experts_per_layer is not None:
+            cached = min(cached, o.experts_per_layer * m.layers)
+        vram_layers = [cached // m.layers] * m.layers
         staging_per_card = (m.experts - cached) * stage // m.layers
         arena = (m.experts - cached) * m.expert_bytes
+    ring_bytes = m.ssd_staging_ring
+    if m.ssd_tier and uniform:
+        # The two-tier path needs neither disk staging nor an arena cap. Only pay for the ring when it spills.
+        ring_bytes = 0
+        limit = _plan_limit(m, o)
+        capacity = _arena_budget(replace(m, ssd_staging_ring=0), o, pinned)
+        if (limit is not None or o.arena_memlock is not None) and arena > capacity:
+            vram_counts = tuple(vram_layers)
+            tiers = _residency(m, o, vram_counts, pinned)
+            arena = tiers.bytes_of(tiers.arena)
+            cached = sum(vram_counts)
+            ring_bytes = m.ssd_staging_ring
     result = MemoryPlan(
         options=o,
         cards=m.cards,
@@ -918,7 +1102,8 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         working_per_card=working,
         reserve_per_sequence=per_sequence,
         reserve_per_card=reserve,
-        shared_kv_per_card=pool.kv_per_card if pool is not None else 0,
+        shared_kv_per_card=shared_kv,
+        kv_staging_bytes=staging,
         free_per_card=free,
         experts_cached=cached,
         experts_total=m.experts,
@@ -928,19 +1113,21 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         pages=pages,
         kv_resident_cells=resident_cells,
         ngram_bytes=m.ngram_bytes,
-        draft_kv_bytes=o.slots * m.draft_kv_host,
+        draft_kv_bytes=draft_kv_bytes,
         card_weights=weights,
         card_free=card_free,
         card_layer_experts=on_cards,
         tiers=tiers if m.ssd_tier else None,
         engram_cache_bytes=m.engram_cache,
-        ssd_staging_bytes=m.ssd_staging_ring,
+        ssd_staging_bytes=ring_bytes,
+        ssd_ring_if_spilled=m.ssd_staging_ring if m.ssd_tier else None,
         prompt_host_ring_bytes=m.prompt_host_ring,
         prompt_staging_per_card=m.prompt_staging_per_card + staging_per_card,
         expert_bytes=m.expert_bytes,
         ngram_row_bytes=m.ngram_row_bytes,
         ssd_headroom=m.ssd_headroom,
         arena_piece_payload=m.arena_piece_payload,
+        page_classes=classes,
         grouped=len(m.groups) > 1,
     )
     if o.kv_hugetlb or o.checkpoint_hugetlb:

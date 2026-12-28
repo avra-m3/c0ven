@@ -69,7 +69,7 @@ void down_row(const ggml_type_traits_cpu *dt, const ExpertWeights &ew, uint32_t 
   float sum = 0.0f;
   for (uint32_t p = 0; p < parts; p++) {
     float v;
-    dt->vec_dot((int)Fp, &v, 0, ew.down + ((size_t)p * E + r) * prow, 0, hq + p * hp, 0, 1);
+    dt->vec_dot((int)Fp, &v, 0, ew.down + ew.down_index(r, p, E) * prow, 0, hq + p * hp, 0, 1);
     sum = p == 0 ? v : sum + v;
   }
   *out = sum;
@@ -101,7 +101,7 @@ void down_rows(DotRows dr, const ggml_type_traits_cpu *dt, const ExpertWeights &
     float v[kRowsTogether], sum[kRowsTogether];
     for (uint32_t p = 0; p < parts; p++) {
       for (uint32_t i = 0; i < R; i++) ys[i] = hq + js[j0 + i] * hq_bytes + p * hp;
-      dr((int)Fp, ew.down + ((size_t)p * E + r) * prow, ys, (int)R, v);
+      dr((int)Fp, ew.down + ew.down_index(r, p, E) * prow, ys, (int)R, v);
       for (uint32_t i = 0; i < R; i++) sum[i] = p == 0 ? v[i] : sum[i] + v[i];
     }
     for (uint32_t i = 0; i < R; i++) out[(size_t)js[j0 + i] * stride] = sum[i];

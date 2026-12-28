@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <vector>
 
@@ -66,6 +67,7 @@ class DiskBacking {
   const uint64_t slot_bytes_;
   const Unpack unpack_;
   std::vector<std::shared_ptr<Slot>> slots_;
+  std::mutex claim_;
 };
 
 }  // namespace engine

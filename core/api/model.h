@@ -55,6 +55,7 @@ struct Options {
   // The arena's pieces from the host's reserved huge pages (vm.nr_hugepages) while they last, then as anon_arena's:
   // pages the kernel never moves, so it never stops a card to bind one again. Needs anon_arena.
   bool hugetlb_arena = false;
+  uint32_t arena_huge_pieces = UINT32_MAX;  // 1 GiB pieces, within the arena's share of reserved pages
   bool hugetlb_vision = false;  // after the other reservations, up to the encoder budget
   bool ngram_in_ram = false;                // the whole n-gram table in RAM
   // Bytes of the host's reserved huge pages for the n-gram table: with ngram_in_ram its first part, without it the row
@@ -67,6 +68,7 @@ struct Options {
   // A profile to choose the cached experts by (tools/route_profile.cpp); empty: the first experts of each layer;
   // none: the model's own.
   std::optional<std::string> routing_profile;
+  std::vector<uint32_t> host_experts;  // optional arena caps, one per routed layer
   // The drafter's files (docs/MODEL_FILES.md); empty: no drafting.
   std::string draft_dir;
   // The image encoder's file (docs/spec/MODEL_VISION.md, section 1); empty: no images. Needs prompt_chunk.

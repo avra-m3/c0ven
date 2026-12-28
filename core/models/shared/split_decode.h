@@ -4,11 +4,42 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace engine::model_ops {
 
-// Runs a split decode step: submits parts 0 and 1, gathers n-gram rows and signals the n-gram event, then alternates
+// Each host event ends a list part. A page claim precedes the routed experts of its layer.
+// The list that reuses resident pages omits those claims but keeps the same expert event IDs.
+class DecodeSchedule {
+ public:
+  struct Stage {
+    uint32_t layer, event;
+    bool kv;
+  };
+
+  void add(uint32_t layer, bool kv, bool experts) {
+    if (kv) all_.push_back({layer, size(), true});
+    if (experts) {
+      all_.push_back({layer, size(), false});
+      experts_.push_back(all_.back());
+    }
+  }
+
+  uint32_t size() const { return static_cast<uint32_t>(all_.size()); }
+
+  std::span<const Stage> group(bool claim, uint32_t first, uint32_t end) const {
+    const auto &stages = claim ? all_ : experts_;
+    auto before = [](Stage s, uint32_t layer) { return s.layer < layer; };
+    auto it = std::lower_bound(stages.begin(), stages.end(), first, before);
+    return {it, std::lower_bound(it, stages.end(), end, before)};
+  }
+
+ private:
+  std::vector<Stage> all_, experts_;
+};
+
+// Runs a split decode step: submits part 0 and, when split, part 1, gathers n-gram rows and signals the n-gram event, then alternates
 // draining part mi, submitting part mi + 2, computing miss layer mi on the host, and signaling miss event mi. If an
 // exception unwinds after partial submission, signals pending host events and drains or marks queues stuck.
 template <class ExecPart, class SyncPart, class RunNgram, class CleanupNgram, class RunMiss, class SignalMiss,
@@ -68,7 +99,7 @@ void run_split_decode(uint32_t ncards, size_t nmiss, ExecPart &&execute_part, Sy
   };
 
   submit_all(0);
-  submit_all(1);
+  if (nmiss) submit_all(1);
   run_ngram();
   ngram_signaled = true;
 

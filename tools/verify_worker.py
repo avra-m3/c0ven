@@ -177,6 +177,7 @@ def _probe() -> dict[str, Any]:
                 ip=card.ip,
                 memory=card.memory,
                 host_flag_polling=card.host_flag_polling,
+                vm_block_bytes=getattr(card, "vm_block_bytes", 0) or 2 * 2**20,
             )
         )
     devices = _sysman(ze, addresses)
