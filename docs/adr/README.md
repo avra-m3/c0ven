@@ -111,3 +111,4 @@ make it worth deciding again.
 | [0109](0109-benchmark-one-running-server.md) | The optional benchmark uses one running C0ven server. The client and its tests live in the repository | draft | the short workload misses a repeatable slowdown on the same requests in fresh processes |
 | [0110](0110-shared-vision.md) | Share vision weight staging and the Qwen image encoder | draft | an encoder needs a different transfer order |
 | [0112](0112-disk-block-successor.md) | Key private-tail disk blocks by their successor and allow keep on sleep | draft | a block needs more than one successor |
+| [0114](0114-chat-controls.md) | A template chooses its prompt renderer and output parser. APIs share tool replay and output events | draft | a template needs a new output event |

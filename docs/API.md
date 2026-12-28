@@ -18,6 +18,10 @@ The server speaks the OpenAI and Anthropic APIs, with streaming, on the address 
 The Anthropic endpoints take system instructions in the top-level `system` field. A `system` entry in `messages`
 gets a 400 response that lets Claude Code retry with the reminder in user content.
 
+Chat Completions accepts function tools, assistant `tool_calls` and `tool` messages. The server pairs
+`tool_call_id` with each call's `id` and renders results in call order. If no result has an ID, supply them in
+call order. With `tool_choice: "none"`, the server omits definitions and treats generated calls as text.
+
 After an assistant message with `tool_use` blocks, the next user message must start with one `tool_result` per call.
 Each result names the call's `id` in `tool_use_id`. Results may arrive in any order; the prompt places them in call
 order. Both Anthropic endpoints return 400 for unmatched or duplicate IDs.
@@ -35,9 +39,8 @@ The server stores no responses. `store` must be false or absent; `previous_respo
 `background_options`, `prompt` and `context_management` return 400. `truncation: "auto"` also returns 400: a prompt
 that fills the context is refused, never truncated.
 
-Flash-Next and Qwen4 support only `function` tools; other tool types return 400. `tool_choice` accepts `auto` and
-`none`. `reasoning.effort` accepts the OpenAI levels and maps to the nearest level the template accepts. On these
-models, `none` and `off` turn thinking off. See [Nano's rules for tools and reasoning](MODEL_FILES.md#nemochonk-nano).
+Responses accepts only `function` tools; other tool types return 400. `tool_choice` accepts `auto` and `none`.
+`reasoning.effort` maps to the nearest level the template accepts. See [reasoning effort](#reasoning-effort).
 
 `include` accepts `reasoning.encrypted_content`; the server returns reasoning as text instead.
 With `reasoning.summary` set, each reasoning item also returns its full text as its summary, and streaming adds the
@@ -70,8 +73,9 @@ wire_api = "responses"
 
 ## Reasoning effort
 
-On both APIs, a top-level `reasoning_effort` of `off` or `none` disables thinking on Flash-Next and Qwen4.
-See [Nano's reasoning levels](MODEL_FILES.md#nemochonk-nano).
+To disable thinking, send `reasoning_effort: "off"` or `"none"` in Chat Completions or Messages.
+Responses uses `reasoning.effort`. Messages also accepts `thinking: {"type": "disabled"}`.
+See [how Nano disables thinking](MODEL_FILES.md#nemochonk-nano).
 
 On both Messages endpoints, `output_config.effort` accepts `low`, `medium`, `high`, `xhigh` and `max`. The
 server uses the nearest level the loaded model's chat template accepts. It picks the higher level on a tie.

@@ -6,6 +6,7 @@ The arguments after the image name in `docker run` are the server's options. The
 | Flag | Default | What it does |
 | --- | --- | --- |
 | `--model` | | The GGUF file (any shard), or [NemoChonk Nano's](MODEL_FILES.md#nemochonk-nano) checkpoint directory. |
+| `--chat-template` | the model's template | A Jinja file. It receives OpenAI-shaped `messages` and `tools`, `add_generation_prompt` and any supplied [thinking settings](API.md#reasoning-effort). Use the model's output format for tool calls and reasoning. |
 | `--slots` | `1` | How many requests can run at once. |
 | `--context` | the GGUF's `context_length`; see [Nano's default and limit](MODEL_FILES.md#nemochonk-nano) | Context length in tokens. For GGUF files, a multiple of 4 up to 4 times the file's `context_length`. Above `context_length`, YaRN scales every request, short ones too. |
 | `--default-max-tokens` | the rest of the context | What a request without `max_tokens` may write, in tokens (`32k` is 32,768). |

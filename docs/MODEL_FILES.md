@@ -242,10 +242,14 @@ The [inventory](model/nemochonk_inventory.md) lists the tensors.
 - `--context` is a multiple of 4 up to 131,072, which is also the default.
 - KV stays on the cards without a host copy. A checkpoint can spill to the [disk tier](CACHING.md#the-disk-tier).
 - It reads text only. The engine does not load the checkpoint's image weights.
-- Nano rejects tool definitions, tool calls and tool results.
-- The chat template accepts `low`, `high` and `max` reasoning effort. `off` and `none` select `low` and do
-  not disable thinking.
-- `--chat-template` is refused. `--tokenizer` takes a `tekken.json` with Nano's vocabulary size and control IDs.
+- The built-in template uses Tekken v15 controls for tools and reasoning. It accepts `low`, `high` (default) and
+  `max`. With [thinking disabled](API.md#reasoning-effort), the prompt sets `low` and ends in an empty
+  `[THINK][/THINK]` block. This asks for an immediate answer. If the model opens another reasoning block, its
+  tokens count against the output limit but the server omits them from the reply.
+- `--tokenizer` takes a `tekken.json` with Nano's vocabulary size and control IDs. In a
+  [custom template](OPTIONS.md), write controls in template text, for example
+  `[INST]{{ message.content }}[/INST]`, or print `bos_token` and `eos_token` directly.
+  Control spellings in quoted expressions, messages, argument values and results stay ordinary text.
 
 ### The image encoder
 
