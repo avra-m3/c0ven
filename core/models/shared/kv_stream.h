@@ -11,7 +11,7 @@
 namespace engine::shared {
 
 // Return a CPU-only slab, or null for pinned driver memory. Check the combined fallback allowance first.
-HostSlab *init_kv_host(HostPool &pool, uint64_t bytes, uint64_t budget, uint64_t fallback, bool can_stage);
+HostSlab *init_kv_host(HostPool &pool, uint64_t bytes, uint64_t budget, uint64_t fallback);
 
 // Host planes survive device release. The pool owns slab memory; the runtime owns pinned memory.
 // Bind by index on wake, never carve a second copy from an already full slab.
