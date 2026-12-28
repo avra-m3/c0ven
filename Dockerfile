@@ -120,6 +120,7 @@ COPY cmake cmake
 COPY include include
 COPY core core
 COPY tools tools
+COPY reference/downloads.json reference/
 COPY docs/model/mtp-manifest.json docs/model/mtp-Qwen4-35B-A3B.json \
      docs/model/tensors-Qwen4-35B-A3B-UD-Q4_K_XL.tsv docs/model/tensors-Qwen4-35B-A3B-UD-Q4_K_XL.json \
      docs/model/

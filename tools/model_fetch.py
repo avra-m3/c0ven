@@ -19,6 +19,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from tools import fixtures
+
 HUB = "https://huggingface.co"
 CHUNK = 1 << 22
 TRIES = 5
@@ -94,6 +96,100 @@ MODELS = {
 }
 
 
+NANO = Source("mistralai/NemoChonk-Nano-95B-A7B-Preview", "734979ee6f2e51b194a223139ce58b00f7a6dde2")
+NANO_GGUF = Source("ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF", "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b")
+NANO_DRAFT = Source("tlwu/NemoChonk-Nano-95B-A7B-DFlash2", "9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6")
+
+
+def _pin(source: Source, name: str, size: int, digest: str) -> RemoteFile:
+    return RemoteFile(f"{HUB}/{source.repo}/resolve/{source.revision}/{name}", name, size, digest)
+
+
+NANO_MTP = _pin(
+    NANO_GGUF,
+    "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+    3_530_462_432,
+    "36ce093d088dd22895b633231b15a126de621ebe18b4b9d68d5d222734b51b19",
+)
+NANO_TARGET = _pin(
+    NANO_GGUF,
+    "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf",
+    53_382_640_032,
+    "ddd9c24d20d8d7b0d7c0a0f20a57f547eb09296ad45817645e0c3a2baa1d6347",
+)
+NANO_PROJECTOR = _pin(
+    NANO_GGUF,
+    "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+    1_827_190_752,
+    "8684b6ce25ab0206fb4fdcf61d491ad9ae9d685c5f0282b580aee67778061345",
+)
+NANO_INDEXED = [
+    _pin(
+        NANO,
+        "consolidated-00001-of-00004.safetensors",
+        19_998_636_842,
+        "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e",
+    ),
+    _pin(
+        NANO,
+        "consolidated-00002-of-00004.safetensors",
+        19_978_548_978,
+        "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e",
+    ),
+    _pin(
+        NANO,
+        "consolidated-00003-of-00004.safetensors",
+        19_998_712_196,
+        "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5",
+    ),
+    _pin(
+        NANO,
+        "consolidated-00004-of-00004.safetensors",
+        3_314_684_526,
+        "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54",
+    ),
+    _pin(NANO, "tekken.json", 33_528_416, "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"),
+    _pin(NANO, "params.json", 3_908, "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297"),
+    _pin(
+        NANO,
+        "consolidated.safetensors.index.json",
+        5_169_469,
+        "9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c",
+    ),
+]
+NANO_DRAFTER = [
+    _pin(
+        NANO_DRAFT,
+        "model.safetensors",
+        1_119_685_744,
+        "928390b772c95b052c76b27d497ac7e5ba568f4556c11dc439517a38f58bcf53",
+    ),
+    _pin(NANO_DRAFT, "config.json", 1_234, "4503db6fc925dc2df52ffd43067e93304b526c1e0c46a9d72ca1ab7c77bba2d3"),
+]
+
+_QWEN4 = {"qwen4": "UD-Q4_K_XL", "qwen4-q6": "UD-Q6_K_XL"}
+
+
+def _package(name: str) -> tuple[list[RemoteFile], list[RemoteFile], list[RemoteFile]]:
+    if name == "nano":
+        return NANO_INDEXED, [], NANO_DRAFTER
+    if name == "nano-gguf":
+        return [NANO_TARGET], [NANO_PROJECTOR], NANO_DRAFTER
+    if name in _QWEN4:
+        files = {
+            key: RemoteFile(item["url"], Path(key).name, item["size"], item["sha256"])
+            for key, item in fixtures.downloads()["files"].items()
+            if key.startswith("qwen4/")
+        }
+        model = [files[key] for key in sorted(files) if f"-{_QWEN4[name]}-" in key]
+        return (
+            model,
+            [files["qwen4/mmproj-BF16.gguf"]],
+            [files[f"qwen4/dflash/{f}"] for f in ("model.safetensors", "config.json")],
+        )
+    return shards(name), [ENCODER_FILE], DRAFTER_FILES
+
+
 def shards(name: str, hub: str = HUB) -> list[RemoteFile]:
     """The file's shards at the pinned revision. The Hub's listing at a commit cannot change, so its sums are pins."""
     source = MODELS[name]
@@ -134,7 +230,9 @@ def link_shared(file: RemoteFile, directory: Path) -> None:
 def download(file: RemoteFile, directory: Path) -> None:
     """Fetch the file to a `.part` beside it, resuming what is there, and give it its name once it checks out."""
     dest = directory / file.name
-    if dest.exists() and dest.stat().st_size == file.size:
+    if dest.exists():
+        if dest.stat().st_size != file.size or sha256_of(dest) != file.sha256:
+            raise SystemExit(f"{dest}: existing file differs from the pin; choose another --dir.")
         print(f"{file.name}: already here", flush=True)
         return
     part = directory / f"{file.name}.part"
@@ -179,7 +277,7 @@ def missing_bytes(files: list[RemoteFile], directory: Path) -> int:
     for file in files:
         if not (directory / file.name).exists():
             part = directory / f"{file.name}.part"
-            total += file.size - (part.stat().st_size if part.exists() else 0)
+            total += max(0, file.size - (part.stat().st_size if part.exists() else 0))
     return total
 
 
@@ -192,28 +290,41 @@ def finished(directory: Path, first_shard: str) -> str:
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="python -m tools.model_fetch", description=(__doc__ or "").splitlines()[0])
-    p.add_argument("model", choices=sorted(MODELS), help="the model file; docs/CHOOSING_A_MODEL.md compares them")
-    p.add_argument("--dir", type=Path, default=DEFAULT_DIR, help=f"where the files go (default: {DEFAULT_DIR})")
+    choices = sorted([*MODELS, *_QWEN4, "nano", "nano-gguf"])
+    p.add_argument("model", choices=choices, help="Flash-Next quant, Qwen4 or Nano (docs/MODEL_FILES.md)")
+    p.add_argument("--dir", type=Path, help="exact destination; defaults to a family directory under /models")
+    p.add_argument("--no-draft", action="store_true", help="skip the separate DFlash 2 files")
+    p.add_argument("--no-vision", action="store_true", help="skip the separate projector")
     a = p.parse_args(argv)
-    directory: Path = a.dir
+    folder = "" if a.model in MODELS else ("qwen4" if a.model in _QWEN4 else a.model)
+    directory: Path = a.dir or DEFAULT_DIR / folder
+    model, projector, draft = _package(a.model)
+    if not model:
+        p.exit(1, f"{a.model}: no shards at the pinned revision.\n")
     directory.mkdir(parents=True, exist_ok=True)
-
-    model = shards(a.model)
-    files = [*model, ENCODER_FILE]
-    for file in model:
-        link_shared(file, directory)
+    if a.model in MODELS:
+        for file in model:
+            link_shared(file, directory)
+    files = model if a.no_vision else [*model, *projector]
     drafter = directory / "dflash"
-    drafter.mkdir(exist_ok=True)
-    need = missing_bytes(files, directory) + missing_bytes(DRAFTER_FILES, drafter)
+    if a.no_draft:
+        draft = []
+    need = missing_bytes(files, directory) + missing_bytes(draft, drafter)
     free = shutil.disk_usage(directory).free
     if need > free:
-        raise SystemExit(f"{directory} has {free / 1e9:.1f} GB free and this needs {need / 1e9:.1f} GB.")
+        p.exit(1, f"{directory} has {free / 1e9:.1f} GB free and this needs {need / 1e9:.1f} GB.\n")
 
     for file in files:
         download(file, directory)
-    for file in DRAFTER_FILES:
-        download(file, drafter)
-    print(finished(directory, model[0].name), flush=True)
+    if draft:
+        drafter.mkdir(exist_ok=True)
+        for file in draft:
+            download(file, drafter)
+    target = directory if a.model == "nano" else directory / model[0].name
+    if a.dir:
+        print(f"Done. Start the server with --model {target}", flush=True)
+    else:
+        print(finished(DEFAULT_DIR, str(target.relative_to(DEFAULT_DIR))), flush=True)
 
 
 if __name__ == "__main__":
