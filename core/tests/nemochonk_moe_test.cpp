@@ -71,6 +71,49 @@ Residency weights(ze::Runtime &rt, bool share = false) {
   return Residency(rt, w, plan, split, false, share);
 }
 
+void borrowed_slots(ze::Runtime &rt, Router router, Residency &w) {
+  Moe moe(rt, router, w, 1, 1);
+  constexpr size_t half = Experts::slot_bytes / 2;
+  const auto saved = w.experts[1];
+  std::vector<uint8_t> host(2 * half, 0x51);
+  host.back() = 0x18;
+  w.experts[1].data = host.data();
+  w.experts[1].tier = Tier::host;
+  const shared::RefillChoice batch[] = {{0, 0, 0}, {0, 1, 1}, {0, 2, 2}, {0, 3, 3}};
+  const auto check_old = [&] {
+    EXPECT(w.experts[1].tier == Tier::host && w.experts[1].data == host.data(), "lost host position");
+    for (unsigned id : {0, 2, 3})
+      EXPECT(w.experts[id].tier == Tier::disk && !w.experts[id].data, "lost disk position");
+  };
+  fail_upload = true;
+  moe.prepare_refills(batch);
+  try {
+    moe.finish_swaps(4);
+    EXPECT(false, "ignored failed VM refill");
+  } catch (const std::runtime_error &) {
+  }
+  EXPECT(!moe.finish_swaps(4), "published failed VM refill");
+  check_old();
+  moe.prepare_refills(batch);
+  EXPECT(!moe.finish_swaps(0), "published canceled VM refill");
+  check_old();
+  moe.prepare_refills(batch);
+  EXPECT(!moe.swaps_settled(), "reported unpublished VM refill as settled");
+  check_old();
+  EXPECT(moe.finish_swaps(4) == 4 && moe.swaps_settled(), "missing refills");
+  auto &e = w.experts[1];
+  EXPECT(e.data[0] == 0x51 && e.data1[half - 1] == 0x18, "wrong rank offset");
+  std::fill(host.begin(), host.end(), 0);
+  const shared::LayerEvict evict{0, 0, {3, 2, 1, 0}, {}};
+  moe.prepare_evictions({&evict, 1});
+  for (uint32_t i = 0; i < 4; ++i)
+    EXPECT(w.experts[i].tier == Tier::gpu && w.experts[i].slot == i, "early eviction");
+  moe.finish_evictions();
+  check_old();
+  EXPECT(host[0] == 0x51 && host.back() == 0x18, "host expert not restored");
+  w.experts[1] = saved;
+}
+
 void capacity(ze::Runtime &rt, Router router, Residency &w) {
   auto &lib = router.hc.lib;
   Pair pair(rt, lib, Moe::rounds);
@@ -281,8 +324,8 @@ void *Runtime::alloc_host(size_t bytes, size_t) {
   return p;
 }
 uint64_t Runtime::vm_block(uint32_t) { return 2ull << 20; }
-// A reservation has no physical backing. This test only records its address.
-void *Runtime::vm_reserve(uint32_t, size_t) { return alloc_host(4096); }
+// The borrowing test touches the first four split slots of one layer.
+void *Runtime::vm_reserve(uint32_t, size_t) { return alloc_host(2 * Experts::slot_bytes); }
 ze_physical_mem_handle_t Runtime::vm_create(uint32_t, size_t) { return reinterpret_cast<ze_physical_mem_handle_t>(1); }
 void Runtime::vm_map(void *, size_t, ze_physical_mem_handle_t) {}
 void Runtime::vm_unmap(void *, size_t) {}
@@ -409,6 +452,7 @@ void exercise() {
   Router router{{lib, w, 0, Router::E, 3, 1e-5f, 1.f}, 1.f};
   if (poll_mask == 3) {
     capacity(rt, router, w);
+    borrowed_slots(rt, router, w);
     decode_norms(rt, router, w);
     projection_failure(rt, router, w);
     prefetch_cards(rt, router, w);

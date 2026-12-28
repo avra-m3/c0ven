@@ -209,6 +209,11 @@ Runtime::Runtime(uint32_t min_cards, std::function<uint32_t(uint32_t)> select) {
   device_bytes_.assign(cards_.size(), 0);
 }
 
+Runtime::Runtime(Runtime &parent, const uint32_t *devices, uint32_t count)
+    : borrowed_(true), driver_(parent.driver_), ctx_(parent.context()), device_bytes_(count) {
+  for (uint32_t i = 0; i < count; ++i) cards_.push_back(parent.cards().at(devices[i]));
+}
+
 Runtime::~Runtime() {
   if (stuck) return;
   for (auto &[p, m] : cpu_maps_) munmap(m.first, m.second);
@@ -216,7 +221,7 @@ Runtime::~Runtime() {
   for (auto &[b, info] : blocks_) zePhysicalMemDestroy(ctx_, b);
   for (auto &[va, info] : ranges_) zeVirtualMemFree(ctx_, va, info.second);
   for (auto &[p, info] : allocs_) zeMemFree(ctx_, p);
-  if (ctx_) zeContextDestroy(ctx_);
+  if (ctx_ && !borrowed_) zeContextDestroy(ctx_);
 }
 
 uint64_t Runtime::vm_block(uint32_t card) {
@@ -673,7 +678,8 @@ void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_
   std::vector<ze_event_handle_t> w(wait);
   uint64_t *pair = nullptr;
   if (profile && profile->ticks) {
-    if (in_order_ && profile->launches.size() < profile->capacity) {
+    if (profile->launches.size() < profile->capacity) {
+      if (!in_order_) barrier();
       pair = profile->ticks + 2 * profile->launches.size();
       timestamp(pair);
     } else {
@@ -681,7 +687,7 @@ void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_
     }
   }
   ZE_CHECK(zeCommandListAppendLaunchKernel(list_, k, &g, signal, (uint32_t)w.size(), w.empty() ? nullptr : w.data()));
-  if (!in_order_ && (!together_ || trace_)) barrier();
+  if (!in_order_ && (!together_ || trace_ || pair)) barrier();
   if (pair) timestamp(pair + 1);
   const bool tracing = trace_ && trace_names_.size() + 1 < trace_cap_;
   if (tracing || pair) {
@@ -691,7 +697,7 @@ void List::launch(ze_kernel_handle_t k, std::initializer_list<Arg> args, uint32_
     ZE_CHECK(zeKernelGetName(k, &len, name.data()));
     if (!name.empty() && name.back() == '\0') name.pop_back();
     const auto &key = label_.empty() ? name : label_;
-    if (pair) profile->launches.push_back({profile->group, key});
+    if (pair) profile->launches.push_back({profile->group, key, card_});
     if (tracing) {
       trace_names_.push_back(key);
       timestamp(trace_ + trace_names_.size());

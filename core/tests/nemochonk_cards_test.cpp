@@ -8,7 +8,10 @@ int main() {
   EXPECT(active_cards(2, 1, false) == 1, "one visible card with a two-card limit");
   EXPECT(active_cards(limit, 1, false) == 1, "default on one card");
   EXPECT(active_cards(limit, 2, true) == 2, "default with MTP");
-  EXPECT(active_cards(limit, 4, false) == 2, "Nano split must stop at two cards");
+  for (uint32_t n = 1; n <= limit; ++n) {
+    EXPECT(active_cards(limit, n, false) == n, "Nano must use each selected card");
+    EXPECT(active_cards(n, limit, true) == n, "NextN must run on the final group");
+  }
   auto reject = [](uint32_t max, uint32_t visible, bool draft) {
     try {
       active_cards(max, visible, draft);
@@ -16,9 +19,6 @@ int main() {
     } catch (const std::exception &) {
     }
   };
-  reject(1, 2, true);
-  reject(2, 1, true);
-  reject(limit, 1, true);
   reject(limit, 0, false);
   reject(0, 2, false);
   reject(limit + 1, 2, false);
