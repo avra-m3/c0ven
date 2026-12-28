@@ -9,6 +9,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "api/model.h"
@@ -37,6 +38,16 @@ void check_factory_params(const std::filesystem::path &dir) {
              "invalid %s passed parameter checks: %s", key, e.what());
     }
   };
+  auto alternative = source;
+  alternative.params.object.at("hidden_dim").number = 8192;
+  alternative.params.object.at("vocab_size").number = 131072;
+  EXPECT(engine::nemochonk::matches_model(alternative), "rejected a smaller aligned head and FFN");
+  alternative.params.object.at("vocab_size").number++;
+  EXPECT(!engine::nemochonk::matches_model(alternative), "accepted an uneven vocabulary split");
+  auto &pattern = source.params.object.at("hybrid_layer_pattern").string;
+  std::swap(pattern[1], pattern[2]);
+  reject("hybrid_layer_pattern");
+  std::swap(pattern[1], pattern[2]);
   auto &topk = source.params.object.at("dsa").object.at("topk").number;
   const auto original = topk;
   topk = 1;
