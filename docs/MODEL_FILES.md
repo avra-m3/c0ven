@@ -254,7 +254,7 @@ For either target format, put the [Nano DFlash 2](https://huggingface.co/tlwu/Ne
 `model.safetensors` and `config.json` in `dflash/` beside the GGUF or inside the safetensors directory.
 Use `--engine-arg=--draft-dir=/path/to/dflash` for another directory. It takes precedence over MTP.
 The [verifier](adr/0116-nano-dflash.md) takes up to seven proposals from each causal block on one or two
-cards. The target scores every proposal. The drafter uses the target's output head, not a candidate selector.
+cards. The target scores every proposal. The drafter uses the target's output head and the [DFlash 2 selector](#the-dflash-2-drafter).
 
 Without DFlash, two cards use a GGUF's embedded NextN block or look for a companion named `mtp-` followed by the
 target file name. For a split target such as `model-00001-of-00002.gguf`, the engine checks `mtp-model.gguf`
@@ -389,8 +389,15 @@ done
 sha256sum model.safetensors config.json
 ```
 
-The core reads each tensor's byte range from the file's header and does not load the tensors whose names start with
-`candidate_selector.`: the engine does not use the checkpoint's candidate selector.
+The [candidate selector](adr/0123-dflash-selector.md) takes the best `selector_top_k` tokens across the
+output head's shards. It scores them again using the preceding token, starting with the block's anchor.
+The sampler's pick becomes the next predecessor.
+
+For a selector, set `selector_rank` and `selector_top_k` in `dflash_config`. The rank must fit the hidden
+width. The target and drafter must have the same `vocab_size`. The BF16 tensors under `candidate_selector.` are
+`hidden_projection.weight` (rank by hidden width), `predecessor_codebook` and `successor_codebook` (vocabulary
+by rank). Either codebook name can end in `.weight`. Without a selector, omit both settings and all three
+tensors. The sampler then uses the output head's scores directly.
 
 The engine reads the [drafter's sizes](adr/0121-dflash-geometry.md), mask token and target layers from
 `config.json`. It checks each BF16 tensor against those sizes. The hidden size must match the target's

@@ -77,9 +77,19 @@ struct DfBlock {
   uint32_t n;
 };
 
+// The first rank writes one projected row per mask. The runtime owns the pinned row buffer.
+struct DflashSelector {
+  uint32_t rank = 0, top_k = 0;
+  std::vector<uint16_t> predecessor, successor;
+  float *projected = nullptr;
+
+  void rerank(uint32_t row, int32_t prev, std::vector<Candidate> &candidates) const;
+};
+
 // The bound lists and the lower bound of the slot's context ring.
 class DflashPasses {
  public:
+  DflashSelector selector;
   virtual ~DflashPasses() = default;
   virtual void df_start(uint32_t slot, uint32_t first) = 0;
   virtual DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,

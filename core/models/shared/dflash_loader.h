@@ -28,6 +28,8 @@ struct DflashShape {
   float rms_norm_eps;
   uint32_t target_vocab = 0, target_layers = 0;  // optional exact target geometry
 
+  uint32_t selector_rank = 0, selector_top_k = 0;
+
   uint32_t feat_dim() const { return layers * embd; }
   uint32_t kp_dim() const { return 2 * conv_kernel_size * (embd / conv_group_size); }
   uint32_t conv_base_elements() const { return 4 * embd; }
@@ -46,7 +48,7 @@ struct DflashConfig {
   std::string tap_mode;
 };
 
-// Reads published DFlash 2 model.safetensors tensors by byte range without loading unused candidate-selector weights.
+// Reads published DFlash 2 model.safetensors tensors by byte range.
 class DflashFile {
  public:
   explicit DflashFile(const std::string &dir, const DflashShape &expected);

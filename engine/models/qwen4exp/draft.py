@@ -36,8 +36,8 @@ IQ4_NL_BLOCK = (32, 18)
 
 
 def read_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
-    """Each tensor's shape the core loads: from DFlash 2's `model.safetensors` header, leaving out the candidate
-    selector's, or from the MTP layer's `mtp-manifest.json`, a map of names."""
+    """Read tensor shapes from the DFlash 2 header and configuration or the MTP manifest in directory.
+    Raise ValueError for incompatible DFlash 2 tensors or OSError for missing or unreadable files."""
     kind = require_dflash_or_mtp(directory)
     if kind is DraftKind.DFLASH:
         geometry = read_dflash_geometry(directory)

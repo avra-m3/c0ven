@@ -57,6 +57,7 @@ int main() {
   const auto config = tested::read_df_config(opt.draft_dir);
   EXPECT(!inputs.final_residual_f32 && inputs.token_embedding && inputs.output_projection, "wrong target products");
 #ifdef TEST_QWEN4
+  EXPECT(provider->prompt_window() == config.shape.sliding_window, "wrong DFlash prompt window");
   EXPECT(inputs.layer_mean_bf16.empty() && std::ranges::equal(inputs.layer_attention_input_bf16, config.attention_inputs),
          "wrong mixed attention inputs or layer order");
 #else
@@ -97,11 +98,14 @@ int main() {
     if (!together) provider->advance(view, confirmed, {}, sampler);
     const auto got = together ? provider->advance(view, confirmed, requests, sampler)
                               : provider->advance({}, {}, requests, sampler);
+    uint32_t row = 0;
     for (size_t i = 0; i < got.size(); i++) {
       auto history = states[i].history;
       EXPECT(got[i].stop == ProposalStop::budget, "unexpected DFlash stop");
       for (uint32_t k = 0; k < requests[i].max_tokens; k++) {
-        const int32_t want = sample_p(legacy[i][k], settings, requests[i].anchor_pos + 1 + k, history).first;
+        auto scores = legacy[i][k];
+        model.df_selector().rerank(row++, history.back(), scores);
+        const int32_t want = sample_p(scores, settings, requests[i].anchor_pos + 1 + k, history).first;
         EXPECT(got[i].tokens.at(k) == want, "different proposal for block %zu row %u", i, k);
         history.push_back(want);
       }
@@ -112,8 +116,7 @@ int main() {
   // Compare a full context with the same block restricted to the final two rows.
   const int32_t tokens[] = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21};
   engine::Model::PromptRun prompts[] = {{0, 0, tokens, 12, kNoToken, kNoToken}, {1, 0, tokens, 2, kNoToken, kNoToken}};
-  prompts[0].draft_rows = 12;
-  prompts[1].draft_rows = 2;
+  for (auto &run : prompts) run.draft_rows = provider->prompt_suffix(run.n, 0);
   model.reset_slot(0);
   model.reset_slot(1);
   model.prompt_runs(prompts, 2);
@@ -134,13 +137,17 @@ int main() {
   SampleProposals greedy(state, 0);
   const auto got = provider->advance({RowSource::prompt, 10, tail}, tails, ask, greedy);
   EXPECT(got[0].tokens.size() == 3, "prompt block was short");
-  for (uint32_t k = 0; k < 3; k++)
-    EXPECT(got[0].tokens[k] == prev[0][k].at(0).token, "different proposal from the prompt tail");
+  for (uint32_t k = 0; k < 3; k++) {
+    auto scores = prev[0][k];
+    model.df_selector().rerank(k, k ? got[0].tokens[k - 1] : ask[0].anchor, scores);
+    EXPECT(got[0].tokens[k] == scores.at(0).token, "different proposal from the prompt tail");
+  }
 #ifdef TEST_QWEN4
   std::array<StepIn, 12> full{};
   for (uint32_t i = 0; i < full.size(); ++i) full[i] = {0, i, tokens[i]};
-  provider->reset(a, 0);
-  const ConfirmedRun all[] = {{a, 0, 12, 60}};
+  const uint32_t first = prompts[0].n - prompts[0].draft_rows;
+  provider->reset(a, first);
+  const ConfirmedRun all[] = {{a, first, prompts[0].draft_rows, 60}};
   provider->advance({RowSource::prompt, 0, full}, all, {}, greedy);
   const auto wide = model.df_pass(nullptr, 0, prompt_block, 1);
   EXPECT(wide[0][0].at(0).logit != prev[0][0].at(0).logit, "older prompt rows had no effect");
