@@ -406,11 +406,6 @@ def serve(
             return f"the host swapped out {pages * 4096 / 2**20:.0f} MiB while loading, over {swapout_limit_mib:g}"
         if check_loaded is not None and (reason := check_loaded(facts)) is not None:
             return reason
-        if disk is not None:
-            try:
-                DiskTier.check_supported(facts)
-            except EngineError as exc:
-                return str(exc)
         rows, notes = fit_report(facts) if fit_report is not None else ([], [])
         if rows:
             fit.write(rows, notes)
@@ -553,9 +548,10 @@ def serve(
             if wake_now:
                 load = Load()
                 facts = engine.wake()
+                # Check the retained disk tier against the new facts before publishing READY.
+                scheduler = Scheduler(engine, facts, options, rule, cost=read_cost(cost_file), disk=tier)
                 if (failure := loaded(facts, load)) is not None:
                     raise RuntimeError(failure)
-                scheduler = Scheduler(engine, facts, options, rule, cost=read_cost(cost_file), disk=tier)
                 state = State.AWAKE
             if not scheduler.idle:
                 for e in scheduler.tick(0.002):

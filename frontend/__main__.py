@@ -77,7 +77,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--sleep-mode",
         choices=[m.value for m in SleepMode],
-        help="keep: retain the arena in host memory (default); exit: stop the engine (required for Nano)",
+        default=SleepMode.KEEP.value,
+        help="keep: retain the arena in host memory (default); exit: stop the engine",
     )
     p.add_argument("--admin-host", default="127.0.0.1")
     p.add_argument("--admin-port", type=int, help="serve /admin/wake, /admin/sleep and /admin/lease on this port")
@@ -100,14 +101,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     nano = nano_path(args.model)
     if nano and args.context == 0:
         args.context = 131_072
-    if args.sleep_mode is None:
-        args.sleep_mode = SleepMode.EXIT.value if nano else SleepMode.KEEP.value
     if nano and args.context > 131_072:
         p.error("Nano supports --context up to 131072")
-    if nano and args.sleep_mode != SleepMode.EXIT.value:
-        p.error("Nano requires --sleep-mode exit")
-    if nano and (args.kv_disk is not None or any(arg.partition("=")[0] == "--kv-disk" for arg in args.engine_arg)):
-        p.error("Nano does not support --kv-disk")
     return args
 
 
