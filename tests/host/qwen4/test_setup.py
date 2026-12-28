@@ -1,6 +1,7 @@
 """Qwen4 has a separate planner despite sharing the Flash-Next GGUF architecture."""
 
 import json
+import math
 import os
 import struct
 from dataclasses import replace
@@ -16,8 +17,9 @@ from engine.models.qwen4 import setup
 from engine.models.qwen4.tensors import table_of
 from engine.models.qwen4exp.draft import COMMITTED, draft_per_card, read_gguf_mtp
 from engine.models.qwen4exp.tensors import FileTensor, TensorTable
-from engine.models.qwen_family import file_table
+from engine.models.qwen_family import file_table, read_draft_shapes
 from engine.models.select import file_family
+from engine.models.shared.dflash import read_dflash_geometry
 from engine.process import architecture, model_module
 from tests.helpers import plan_options
 
@@ -189,7 +191,7 @@ def test_first_load_matches_the_core_fit(tmp_path: Path, cards: int, plain: floa
 
 
 def test_qwen4_plan_refuses_the_flash_next_mtp_router():
-    with pytest.raises(ValueError, match="Qwen4 MTP needs a 256 by 2048 router"):
+    with pytest.raises(ValueError, match="MTP needs a router of embedding width 2048"):
         setup.open_config(None, plan_options(context=4096, slots=1), draft=COMMITTED)
 
 
@@ -204,44 +206,70 @@ def test_qwen4_plan_refuses_the_flash_next_dflash_width(tmp_path: Path):
 
 
 @pytest.mark.parametrize("cards", [1, 2])
-def test_qwen4_plan_sizes_the_raw_mtp_head(tmp_path: Path, cards: int):
+@pytest.mark.parametrize("count", [8, 256, 383, 513])
+def test_qwen4_plan_sizes_the_raw_mtp_head(tmp_path: Path, cards: int, count: int):
     # The planning manifest needs no weight payloads. Check router rows, packed expert slots and split projections.
     mlp, attn = "mtp.layers.0.mlp.", "mtp.layers.0.self_attn."
     shapes = {
-        mlp + "gate.weight": [256, 2048],
-        mlp + "experts.gate_up_proj": [256, 1024, 2048],
-        mlp + "experts.down_proj": [256, 2048, 512],
+        mlp + "gate.weight": [count, 2048],
+        mlp + "experts.gate_up_proj": [count, 1024, 2048],
+        mlp + "experts.down_proj": [count, 2048, 512],
         mlp + "shared_expert.gate_proj.weight": [512, 2048],
         attn + "k_proj.weight": [512, 2048],
         attn + "v_proj.weight": [512, 2048],
     }
     mtp = tmp_path / "mtp"
     mtp.mkdir()
-    (mtp / "mtp-manifest.json").write_text(json.dumps({k: {"dtype": "BF16", "shape": v} for k, v in shapes.items()}))
+    manifest = {k: {"dtype": "BF16", "shape": v} for k, v in shapes.items()}
+    (mtp / "mtp-manifest.json").write_text(json.dumps({"source": "checkpoint", **manifest}))
     directory = setup.draft_dir(tmp_path / "model.gguf")
     assert directory == mtp
     cfg, plan = setup.open_config(None, plan_options(cards=cards, context=4096, slots=1), draft=directory)
     assert cfg.draft_dir == str(mtp)
     packed_matrix = 2048 * (512 // cards) // 32 * 18
-    assert plan.draft_per_card == 256 * (2048 * 2 + 3 * packed_matrix + 4) + 3 * 512 * 2048 * 2 // cards
+    assert plan.draft_per_card == count * (2048 * 2 + 3 * packed_matrix + 4) + 3 * 512 * 2048 * 2 // cards
 
 
 @pytest.mark.parametrize("cards", [1, 2])
 def test_dflash_layers_add_split_fp16_rings(tmp_path: Path, cards: int):
-    (tmp_path / "config.json").write_text(json.dumps({"hidden_size": 2048}))
     options = plan_options(cards=cards, context=4096, slots=2)
 
-    def working(layers: int) -> int:
-        shapes = {
-            f"layers.{i}.self_attn.k_proj.weight": {"dtype": "BF16", "shape": [256, 2048], "data_offsets": [0, 0]}
-            for i in range(layers)
+    def working(layers: int, window: int) -> int:
+        config = {
+            "hidden_size": 2048,
+            "num_hidden_layers": layers,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 4,
+            "head_dim": 64,
+            "intermediate_size": 4096,
+            "sliding_window": window,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_theta": 10000},
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 1,
+                "target_layer_ids": list(range(layers)),
+            },
         }
-        header = json.dumps(shapes).encode()
-        (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        shape = read_dflash_geometry(tmp_path)
+        sizes: dict[str, object] = {}
+        offset = 0
+        for name, dims in shape.shapes().items():
+            end = offset + 2 * math.prod(dims)
+            sizes[name] = {"dtype": "BF16", "shape": dims, "data_offsets": [offset, end]}
+            offset = end
+        header = json.dumps(sizes).encode()
+        with (tmp_path / "model.safetensors").open("wb") as f:
+            f.write(struct.pack("<Q", len(header)) + header)
+            f.truncate(8 + len(header) + offset)
         _, mp = setup.open_config(None, options, draft=tmp_path)
-        return mp.working_per_card
+        return mp.working_per_card - shape.step_bytes(cards)
 
-    assert working(5) - working(4) == 2 * 2112 * 2 * (256 // cards) * 2
+    assert working(5, 2048) - working(4, 2048) == 2 * 2080 * 2 * (256 // cards) * 2
+    assert working(2, 4096) - working(2, 2048) == 2 * 2 * 2048 * 2 * (256 // cards) * 2
 
 
 def _write_embedded_mtp_gguf(path: Path, *, with_tensors: bool = True) -> None:
@@ -289,7 +317,7 @@ def test_draft_dir_falls_back_to_mtp_when_nextn_tensors_are_absent(tmp_path: Pat
 
 
 @pytest.mark.parametrize("cards", [1, 2])
-def test_read_gguf_mtp_sizes_quantised_embedded_experts(cards: int):
+def test_read_gguf_mtp_sizes_quantised_experts(cards: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     e, hc, lr, heads, kv, d, experts, ff = 2048, 4, 256, 16, 2, 256, 256, 512
     h = hc * e
     gate_bytes = experts * e * ff // 256 * 144  # Q4_K (type 12)
@@ -334,6 +362,30 @@ def test_read_gguf_mtp_sizes_quantised_embedded_experts(cards: int):
         },
     )
     shapes, expert_bytes = read_gguf_mtp(table)
+    model = tmp_path / "model.gguf"
+    model.touch()
+    other = tmp_path / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+    other.touch()
+    decoder = replace(table_of(None, None), shard_paths=(model,))
+    tables = {model: decoder, other: table}
+
+    def read_table(path: Path, cache: Path | None) -> TensorTable:
+        return tables[path]
+
+    monkeypatch.setattr("engine.models.qwen_family.file_table", read_table)
+    assert setup.draft_dir(model) == other
+    assert read_draft_shapes(other, model) == (shapes, expert_bytes)
+    local = replace(
+        table,
+        tensors=tuple(replace(t, name=t.name.replace("blk.40.", "blk.0.")) for t in table.tensors),
+        fields={**table.fields, "qwen4exp.block_count": 1},
+    )
+    assert read_gguf_mtp(local, target=decoder) == (shapes, expert_bytes)
+    bad = replace(local, fields={**local.fields, "qwen4exp.embedding_length": 2560})
+    with pytest.raises(ValueError, match="embedding_length"):
+        read_gguf_mtp(bad, target=decoder)
+    with pytest.raises(ValueError, match="another decoder"):
+        read_gguf_mtp(replace(table, tensors=table.tensors + local.tensors), target=decoder)
     assert shapes["mtp.layers.0.mlp.gate.weight"] == (experts, e)
     assert expert_bytes == (gate_bytes // experts, down_bytes // experts)
     g_card = (gate_bytes // experts // cards + 255) // 256 * 256
@@ -349,3 +401,22 @@ def test_open_config_refuses_other_file_as_draft(tmp_path: Path):
     other.write_bytes(b"")
     with pytest.raises(ValueError, match="not a drafter directory"):
         setup.open_config(None, plan_options(context=4096, slots=1), draft=other)
+
+
+def test_companion_search_and_ambiguous_heads(tmp_path: Path):
+    model = tmp_path / "model.gguf"
+    _write_embedded_mtp_gguf(model, with_tensors=False)
+    folder = tmp_path / "MTP"
+    folder.mkdir()
+    first = folder / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+    first.touch()
+    assert setup.draft_dir(model) == first
+    (folder / "mtp-other.gguf").touch()
+    assert setup.draft_dir(model) is None
+    (tmp_path / "mtp-other.gguf").touch()
+    exact = tmp_path / "mtp-model.gguf"
+    exact.touch()
+    assert setup.draft_dir(model) == exact
+    embedded = tmp_path / "embedded.gguf"
+    _write_embedded_mtp_gguf(embedded)
+    assert setup.draft_dir(embedded) == embedded

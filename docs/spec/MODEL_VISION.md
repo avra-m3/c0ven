@@ -1,6 +1,8 @@
 # Model spec, part 3: images and video
 
-Sections 1–9 describe Qwen. See [Nano](#nano) for its own encoder and prompt layout.
+Sections 1–9 describe Qwen with the Flash-Next projector. For another projector, the encoder dimensions
+and patch layout come from [its file](../MODEL_FILES.md#the-image-encoder).
+See [Nano](#nano) for its own encoder and prompt layout.
 
 **llama.cpp commit (pinned):** [`3cf03257f219afbe7334045ff7c6a06ac68c627d`](https://github.com/ggml-org/llama.cpp/tree/3cf03257f219afbe7334045ff7c6a06ac68c627d),
 as in [part 1](MODEL_LAYER.md) and [part 2](MODEL_IO.md). Every `file:line` without another prefix is in that tree.

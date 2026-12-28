@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from itertools import pairwise
 from pathlib import Path
 
@@ -49,6 +50,22 @@ def test_mixed_vram_pairs_matching_cards_and_weights_layers() -> None:
 
     weighted = plan_groups(3, [24 * GIB, 16 * GIB, 24 * GIB], 48, head_draft_bytes=2 * GIB)
     assert (weighted[0].l1 - weighted[0].l0, weighted[1].l1 - weighted[1].l0) == (37, 11)
+
+
+def test_mixed_vram_discounts_only_the_output_matrix_for_layer_placement() -> None:
+    # Charging the small output mixer too would move one more layer onto the pair.
+    memory = model_memory(TABLE, cards=3, draft_shapes={}, card_vram=(24 * GIB, 1233 * GIB // 100, 24 * GIB))
+    assert memory.groups == ((0, 2), (1,))
+    assert memory.group_layers == ((0, 38), (38, 48))
+
+
+def test_multiple_groups_ignore_a_scalar_working_cache() -> None:
+    vrams = (24 * GIB, 16 * GIB, 24 * GIB)
+    memory = model_memory(TABLE, cards=3, card_vram=vrams)
+    options = plan_options(cards=3, card_vram=vrams, usable_vram=min(vrams), slots=1, context=32768)
+    cold = plan(memory, options)
+    assert cold.grouped
+    assert plan(memory, replace(options, working_per_card=64 * GIB)) == cold
 
 
 def test_parse_group_widths_validation() -> None:

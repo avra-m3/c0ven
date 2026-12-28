@@ -134,7 +134,7 @@ struct Model::MtpCard {
 
 // The DFlash 2 drafter on one card (dflash.cpp): BF16 weights, this card's query and KV heads and MLP rows; fc, the
 // norms and the convolutions whole.
-struct Model::DfCard : shared::DflashCardBuffers<uint16_t, DF_LAYERS> {
+struct Model::DfCard : shared::DflashCardBuffers<uint16_t> {
   DraftVocab::Slice vocab{};
   uint32_t *token_ids = nullptr;
   std::map<uint32_t, std::unique_ptr<ze::List>> ctx_lists;          // per width

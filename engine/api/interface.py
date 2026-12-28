@@ -191,6 +191,8 @@ class OpenConfig:
     OSError or ValueError. Planning and warm wake never run this hook."""
     image_layout: protocol.ImageLayout = protocol.IMAGE_LAYOUT
     """Patch and token layout the model expects for images, including any row terminators."""
+    card_memory_bytes: int = 0
+    """Limit each card to this many bytes before the core's reserve; 0: use its reported memory."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +250,8 @@ class EngineFacts:
     """Experts per layer the core keeps room for with the whole KV pool backed; None: not reported."""
     private_prefix_tail: bool = False
     """The last prefix page must be writable even when full."""
+    image_layout: protocol.ImageLayout | None = None
+    """Patch and merge sizes of the opened encoder. None keeps OpenConfig's layout."""
 
 
 IMAGE_PATCH_BYTES = protocol.IMAGE_LAYOUT.patch_bytes
@@ -260,7 +264,7 @@ CORE_RESERVE = 2**30
 @dataclass(frozen=True, slots=True)
 class Image:
     """An image, or a pair of a video's frames, in a prompt: its block of tokens starts at prompt index `first`;
-    `pixels` holds its grid_h x grid_w patches in the encoder's order (merge windows row-major, each window's four
+    `pixels` holds its grid_h x grid_w patches in the encoder's order (merge windows row-major, each window's
     patches row-major), each `frames` x `layout.patch_bytes` bytes. `frames` is 1 for a still image, 2 for video.
     `layout` selects the patch size and any row terminators in the prompt."""
 
@@ -278,11 +282,12 @@ class Image:
 
     @property
     def tokens(self) -> int:
-        return (self.grid_h // 2) * (self.grid_w // 2)
+        return (self.grid_h // self.layout.merge) * (self.grid_w // self.layout.merge)
 
     def check(self) -> None:
-        if self.grid_h <= 0 or self.grid_w <= 0 or self.grid_h % 2 or self.grid_w % 2:
-            raise ValueError(f"an image's grid must be even and not empty, not {self.grid_h} x {self.grid_w}")
+        merge = self.layout.merge
+        if self.grid_h <= 0 or self.grid_w <= 0 or self.grid_h % merge or self.grid_w % merge:
+            raise ValueError(f"an image needs whole {merge} x {merge} windows, not {self.grid_h} x {self.grid_w}")
         if self.frames not in (1, 2):
             raise ValueError(f"an image has 1 frame or 2, not {self.frames}")
         if self.frames == 2 and not self.layout.video:

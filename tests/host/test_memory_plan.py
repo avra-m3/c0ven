@@ -30,6 +30,7 @@ from engine.models.qwen4exp.memory import (
     ple_history_bytes,
 )
 from engine.models.qwen4exp.tensors import TSV_UD_IQ4_XS, Category, TensorTable, from_tsv
+from engine.models.shared.dflash import DflashGeometry, DflashTensors, read_dflash_shapes
 from tests.helpers import plan_options
 
 TABLE = from_tsv()
@@ -157,7 +158,7 @@ def safetensors(path: Path, shapes: dict[str, list[int]]) -> None:
 
 
 def test_a_dflash_safetensors_header(tmp_path: Path):
-    """DFlash 2's shapes come from its model.safetensors header, less the candidate selector; its projections split,
+    """DFlash 2's shapes come from its model.safetensors header; its projections split,
     its norms and base kernels widen to F32."""
     (tmp_path / "config.json").write_text("{}")
     safetensors(
@@ -171,9 +172,12 @@ def test_a_dflash_safetensors_header(tmp_path: Path):
             "candidate_selector.hidden_projection.weight": [256, 2560],
         },
     )
-    shapes = read_shapes(tmp_path)
-    assert "candidate_selector.hidden_projection.weight" not in shapes
-    assert draft_per_card(shapes, 2) == 2 * 2560 * 12800 + 4 * 2560 + 4096 * 2560 + 2560 * 7680 + 4 * 4 * 2560
+    shapes = read_dflash_shapes(tmp_path)
+    assert shapes["candidate_selector.hidden_projection.weight"] == (256, 2560)
+    assert (
+        draft_per_card(shapes, 2)
+        == 2 * 2560 * 12800 + 4 * 2560 + 4096 * 2560 + 2560 * 7680 + 4 * 4 * 2560 + 2 * 256 * 2560
+    )
 
 
 def test_the_split_dflash_layout_is_refused(tmp_path: Path):
@@ -326,7 +330,18 @@ def test_the_working_memory_is_the_models_estimate_unless_the_options_give_one()
 
 MEASURED_RESERVE = 512 * 2**20
 """The core's reserve when the figures below were measured, on c0ven 212daad and 05cab3e, with cards of CARD_MEMORY."""
-DFLASH_SHAPES = {f"layers.{n}.self_attn.k_proj.weight": (1024, 2560) for n in range(5)}
+DFLASH = DflashGeometry(2560, 32, 8, 128, 7680, 16, 2048, (5, 15, 25, 35, 45), 248077, False)
+DFLASH_SHAPES = DflashTensors(DFLASH, DFLASH.shapes())
+
+
+def test_selector_bytes_are_shared_across_cards_and_slots():
+    selected = replace(DFLASH, selector_rank=256, selector_top_k=16, selector_vocab=TABLE.vocab)
+    model = model_memory(TABLE, 2, DflashTensors(selected, selected.shapes()))
+    assert model.draft_host == 4 * 256 * (TABLE.vocab + 16)
+    for slots in (1, 2):
+        options = plan_options(cards=2, slots=slots, context=4096, draft=True)
+        assert plan(model, options).draft_host_bytes == model.draft_host
+        assert plan(model, replace(options, draft=False)).draft_host_bytes == 0
 
 
 @pytest.mark.parametrize(

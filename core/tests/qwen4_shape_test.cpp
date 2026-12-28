@@ -123,11 +123,10 @@ int main() {
     EXPECT(shape_mismatches(s, t).empty(), "35B-A3B shape");
     EXPECT(s.idx_cells() == Q_IDX_CELLS && s.idx_cand() == Q_IDX_CAND, "QSA result and candidate row strides");
     EXPECT(s.att_slots() == 8 && s.attn_layers() == 10, "35B-A3B attention layout");
-    EXPECT(s.expert_module("", 256) == "qwen4_35b", "35B-A3B layer module");
-    EXPECT(s.expert_module("prompt", 256) == "qwen4_35b_prompt", "35B-A3B prompt module");
+    EXPECT(s.module("") == "qwen4_35b", "35B-A3B layer module");
+    EXPECT(s.module("prompt") == "qwen4_35b_prompt", "35B-A3B prompt module");
     EXPECT(s.module("attn") == "qwen4_35b_attn", "35B-A3B attention module");
     EXPECT(split_mismatches(s, t, 2).empty(), "the 256-column down shard is a whole Q4_K block");
-    EXPECT(!s.experts_built(512), "no 512-expert MTP module for 35B-A3B");
     Meta with_nextn = m;
     with_nextn["qwen4exp.block_count"] = (int64_t)41;
     with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)1;
@@ -148,6 +147,11 @@ int main() {
     with_nextn["qwen4exp.nextn_predict_layers"] = (int64_t)42;
     EXPECT(!read_error(with_nextn, t).empty(), "cannot remove more than block_count layers");
     m["qwen4exp.expert_count"] = (int64_t)512;
+    EXPECT(mismatches(m, tensors_for(512)).empty(), "512 router rows");
+    m["qwen4exp.expert_count"] = (int64_t)383;
+    EXPECT(mismatches(m, tensors_for(383)).empty(), "partial sub-group");
+    EXPECT(names(mismatches(m, t), "blk.0.ffn_gate_inp.weight"), "mismatched router metadata");
+    m["qwen4exp.expert_count"] = (int64_t)7;
     m["qwen4exp.expert_used_count"] = (int64_t)10;
     m["qwen4exp.hyper_connection.low_rank"] = (int64_t)320;
     const auto bad = mismatches(m, t);

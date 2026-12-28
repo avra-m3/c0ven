@@ -30,7 +30,7 @@ void Model::load_vision() {
     card.vc = std::make_unique<VisionCard>();
     bindings.push_back({card.dev, *card.vc, *card.up, card.pc->reg, card.pc->reg_bytes});
   }
-  vision_.load(opt_, tmax_, shape_.embd, groups_.front().p2p, "qwen4_35b_vision", "qwen4_35b_vision_attn",
+  vision_.load(opt_, tmax_, shape_.embd, image_shape_, groups_.front().p2p, "qwen4_35b_vision", "qwen4_35b_vision_attn",
                *rt_, bindings);
 }
 

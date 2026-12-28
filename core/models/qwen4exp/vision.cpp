@@ -1,6 +1,5 @@
 // Bind the model's prompt regions to the Qwen encoder and place its rows at image positions.
 #include "models/qwen4exp/model_impl.h"
-#include "models/qwen4exp/vision_sizes.h"
 
 namespace engine::qwen4exp {
 
@@ -24,14 +23,13 @@ void Model::set_rope(uint32_t slot, uint32_t cell, bool check) {
 void Model::load_vision() {
   if (opt_.vision_path.empty()) return;
   qwen_family::check_vision_input(tmax_, shape_.embd);
-  if (shape_.embd != V_OUT) throw std::runtime_error("wrong text embedding width for the vision encoder");
   std::vector<qwen_family::VisionBinding> bindings;
   for (uint32_t c = 0; c < group_width(0); ++c) {
     Card &card = group_card(0, c);
     card.vc = std::make_unique<VisionCard>();
     bindings.push_back({card.dev, *card.vc, *card.up, card.pc->reg, card.pc->reg_bytes});
   }
-  vision_.load(opt_, tmax_, shape_.embd, groups_[0].p2p, "qwen4exp_vision", "qwen4exp_vision_attn",
+  vision_.load(opt_, tmax_, shape_.embd, image_shape_, groups_[0].p2p, "qwen4exp_vision", "qwen4exp_vision_attn",
                *rt_, bindings);
 }
 
