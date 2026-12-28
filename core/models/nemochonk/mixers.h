@@ -9,6 +9,7 @@
 
 #include "models/nemochonk/gdp.h"
 #include "models/shared/kv_share_vm.h"
+#include "models/shared/kv_stream.h"
 
 namespace engine::nemochonk {
 
@@ -25,12 +26,13 @@ class Mixers {
 
   // The runtime owns pinned allocations. The model keeps these bindings through sleep.
   struct Backing {
-    std::vector<uint16_t *> planes;
+    shared::KvHost storage;
+    bool staged() const { return storage.slab != nullptr; }
     std::array<uint16_t *, 2> staging{};
   };
   uint64_t host_bytes() const;
   // Bind the authoritative physical pool before the first pass and again after wake.
-  void init_kv_host(Backing &backing, HostSlab *slab);
+  void init_kv_host(Backing &backing);
   void kvs_claim(uint32_t slot, uint32_t pos, uint32_t tokens);
   void kvs_drop(uint32_t slot, uint32_t pages);
   bool staged() const;
