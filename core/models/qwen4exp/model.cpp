@@ -22,6 +22,7 @@
 #include "ggml.h"
 #include "load/runs.h"
 #include "models/qwen4exp/layout.h"
+#include "models/shared/decode_exchange.h"
 #include "models/shared/qwen-family/expert_budget.h"
 #include "models/shared/qwen-family/token_embedding.h"
 #include "models/shared/split_decode.h"
@@ -169,8 +170,13 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   std::memset(plan_, 0, sizeof(StepPlan));
   embed_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * shape_.embd * 4));
   ngram_u_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * shape_.embd * 4));
-  ex1_ = static_cast<float *>(rt_->alloc_host((size_t)shape_.layers * page_classes_ * STEP_MAX_ROWS * shape_.embd * 4));
-  ex2_ = static_cast<float *>(rt_->alloc_host((size_t)shape_.layers * page_classes_ * STEP_MAX_ROWS * shape_.embd * 4));
+  if (page_classes_ > 1) {
+    const size_t bytes = (size_t)shape_.layers * page_classes_ * STEP_MAX_ROWS * shape_.embd * sizeof(float);
+    ex1_ = static_cast<float *>(rt_->alloc_host(bytes));
+    ex2_ = static_cast<float *>(rt_->alloc_host(bytes));
+    icand_ = static_cast<uint32_t *>(
+        rt_->alloc_host((size_t)shape_.attn_layers() * page_classes_ * STEP_MAX_ROWS * shape_.idx_cand() * 4));
+  }
   jobs_ = static_cast<MissJob *>(rt_->alloc_host((size_t)shape_.layers * STEP_MAX_ROWS * sizeof(MissJob)));
   std::memset(jobs_, 0, (size_t)shape_.layers * STEP_MAX_ROWS * sizeof(MissJob));
   ans_seq_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)shape_.layers * 64));
@@ -178,8 +184,6 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   stuck_ = static_cast<uint32_t *>(rt_->alloc_host(64));
   *stuck_ = 0;
   cpu_y_ = static_cast<float *>(rt_->alloc_host((size_t)shape_.layers * STEP_MAX_ROWS * shape_.embd * 4));
-  icand_ = static_cast<uint32_t *>(
-      rt_->alloc_host((size_t)shape_.attn_layers() * page_classes_ * STEP_MAX_ROWS * shape_.idx_cand() * 4));
   const uint32_t last_w = last_width();
   top_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * opt_.candidates * 4));
   top_val_ = static_cast<float *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * opt_.candidates * 4));
@@ -231,8 +235,11 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     mrest_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
     std::memset(mrest_, 0, sizeof(StepPlan));
     membed_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * shape_.embd * 4));
-    mex1_ = static_cast<float *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * shape_.embd * 4));
-    mex2_ = static_cast<float *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * shape_.embd * 4));
+    if (last_w > 1) {
+      const size_t bytes = (size_t)last_w * STEP_MAX_ROWS * shape_.embd * sizeof(float);
+      mex1_ = static_cast<float *>(rt_->alloc_host(bytes));
+      mex2_ = static_cast<float *>(rt_->alloc_host(bytes));
+    }
     mtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * opt_.candidates * 4));
     mtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * opt_.candidates * 4));
     mtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(last_w * STEP_MAX_ROWS * 4));
@@ -1283,7 +1290,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   auto exchange = [&](float *partials, uint32_t layer, uint32_t base, const float *inj, const float *next_norm) {
     if (C > 1) L.wait({(*events_)[ev(layer, base + (1 - c))]});
     const uint32_t lw = shape_.hc_lr + shape_.hc;
-    const uint32_t rows_apart = STEP_MAX_ROWS;  // each card's block in ex1_ and ex2_ holds STEP_MAX_ROWS rows
+    const uint32_t rows_apart = STEP_MAX_ROWS;
     if (next_norm && kernel_layout::select_hc_combine(lib_->arch(dev)) == kernel_layout::HcCombineMode::split_pair) {
       // Spread the combine across columns and read each partial once for all four streams.
       L.launch(q4("hc_combine_pair"), {partials, C, rows_apart, inj, lw, plan, card.R}, shape_.embd / 64, W, 1, 64);
@@ -1294,12 +1301,13 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     else
       L.launch(q4("hc_combine"), {partials, C, rows_apart, inj, lw, plan, card.R}, shape_.embd / 64, W, 1, 64);
   };
-  const size_t ex_layer = (size_t)page_classes_ * STEP_MAX_ROWS * shape_.embd;  // floats per layer in ex1_ and ex2_
-  const bool peer = C > 1 && card.p2p && W > 1;
-  auto xp_block = [&](const Card &to, uint32_t k) { return to.xp + ((size_t)k * C + c) * STEP_MAX_ROWS * shape_.embd; };
-  auto send_peer = [&](uint32_t k, uint32_t layer, uint32_t base) {
-    L.copy(xp_block(group_card(card.g, 1 - c), k), xp_block(card, k), (size_t)W * shape_.embd * 4,
-           (*events_)[ev(layer, base + c)]);
+  const shared::DecodeGroup group{c, C};
+  const size_t stride = (size_t)STEP_MAX_ROWS * shape_.embd;
+  float *remote = C > 1 && card.p2p && W > 1 ? group_card(card.g, 1 - c).xp : nullptr;
+  auto product = [&](uint32_t l, uint32_t part) {
+    auto ready = (*events_)[ev(l, part * C + c)];
+    if (remote) return group.peer(card.xp, remote, part, stride, ready);
+    return group.staged(card.yo, part ? ex2_ : ex1_, l * page_classes_ * stride, stride, ready, part == 0 && W > 1);
   };
   auto direct_handoff = [&](uint32_t g) {
     const uint32_t ng = g + 1, sw = group_width(g), dw = group_width(ng);
@@ -1309,18 +1317,9 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     }
     return true;
   };
-  auto out_product = [&](const Mat &m, float *p1, uint32_t layer) {
-    if (W == 1) {
-      matvec(L, card, m, card.oa8, p1, W, nrows, (*events_)[ev(layer, c)]);
-      return;
-    }
-    if (peer) {
-      matvec(L, card, m, card.oa8, xp_block(card, 0), W, nrows);
-      send_peer(0, layer, 0);
-      return;
-    }
-    matvec(L, card, m, card.oa8, card.yo, W, nrows);
-    L.copy(p1, card.yo, (size_t)W * shape_.embd * 4, (*events_)[ev(layer, c)]);
+  auto out_product = [&](const Mat &m, const shared::DecodeExchange<float> &p) {
+    matvec(L, card, m, card.oa8, p.output, W, nrows, p.signal());
+    p.publish(L, (size_t)W * shape_.embd);
   };
 
   if (card.first()) {
@@ -1362,7 +1361,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
                shape_.hc_dim() / 64, 1, 1, 64);
     }
     hc_mix(Ly.hc_norm[0], Ly.hc_down[0], Ly.hc_up[0], card.inj[0], normed);
-    float *p1 = ex1_ + l * ex_layer + (size_t)c * STEP_MAX_ROWS * shape_.embd;
+    const auto p1 = product(l, 0);
     if (!Ly.attn) {
       L.together(true);
       matvec(L, card, Ly.qkv, card.xa8, card.m, W, nrows);
@@ -1375,7 +1374,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       L.launch(q4("gdn_recur"), {Ly.wu, card.nch, card.ab, Ly.A, Ly.dt, Ly.wgb, card.z, Ly.S, Ly.S_stride, Ly.ssm_norm,
                                  card.nkh, card.nvh, plan, card.o, card.oa8}, card.nvh, W, 1,
                shape_.gdn_d * GDN_PARTS);
-      out_product(Ly.out, p1, l);
+      out_product(Ly.out, p1);
     } else {
       L.together(true);
       matvec(L, card, Ly.q, card.xa8, card.Q, W, nrows);
@@ -1400,15 +1399,14 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       uint32_t nbl = (opt_.max_ctx / shape_.idx_block + C - 1) / C;
       L.launch(q4("idx_score"), {card.idxq, Ly.pooled, card.ptab, npp_, nbl, plan, card.scores, c, C},
                (nbl + 63) / 64, W, 1, 64);
-      // This card's list goes to its own memory, then in one copy to host memory: faster than the kernel writing
-      // host memory a pair at a time.
-      uint32_t *cand = icand_ + (size_t)Ly.idx * page_classes_ * STEP_MAX_ROWS * shape_.idx_cand();
-      L.launch(q4("idx_cand"), {card.scores, nbl, plan, card.blocks, card.bscores, card.icand, c, C}, W, 1, 1, 1024);
-      L.copy(cand + (size_t)c * STEP_MAX_ROWS * shape_.idx_cand(), card.icand, (size_t)W * shape_.idx_cand() * 4,
-             (*events_)[idx_ev(Ly.idx, c)]);
+      const size_t pitch = (size_t)STEP_MAX_ROWS * shape_.idx_cand();
+      const auto cand = group.staged(card.icand, icand_, Ly.idx * page_classes_ * pitch, pitch,
+                                     (*events_)[idx_ev(Ly.idx, c)], true);
+      L.launch(q4("idx_cand"), {card.scores, nbl, plan, card.blocks, card.bscores, cand.output, c, C}, W, 1, 1, 1024);
+      cand.publish(L, (size_t)W * shape_.idx_cand());
       if (C > 1) L.wait({(*events_)[idx_ev(Ly.idx, 1 - c)]});
       const uint32_t rows_apart_c = STEP_MAX_ROWS;
-      L.launch(q4("idx_merge"), {cand, C, rows_apart_c, plan, card.merged, card.blocks, card.bscores, card.cells,
+      L.launch(q4("idx_merge"), {cand.rows, C, rows_apart_c, plan, card.merged, card.blocks, card.bscores, card.cells,
                                  card.ncells}, W, 1, 1, 1024);
       if (kv_res_ && kvs) {  // streamed: every page the rows read gets a resident copy before the attention reads it
         if (kv_staged_) {
@@ -1434,9 +1432,9 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
                                   plan, card.att, Ly.where}, card.nkv, W, shape_.att_splits(), shape_.att_key);
       L.launch(q4("attn_merge"), {card.Q, card.nq, card.ncells, plan, card.att, card.o, card.oa8}, card.nq, W, 1,
                shape_.att_key);
-      out_product(Ly.o, p1, l);
+      out_product(Ly.o, p1);
     }
-    exchange(peer ? card.xp : ex1_ + l * ex_layer, l, 0, card.inj[0] + shape_.hc_lr, Ly.hc_norm[1]);
+    exchange(p1.rows, l, 0, card.inj[0] + shape_.hc_lr, Ly.hc_norm[1]);
 
     // The MoE block. The router's chain (the router, then the routed experts) and the shared expert's run side by
     // side, a step of each at a time.
@@ -1496,20 +1494,14 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     } else if (c == 0) {
       L.launch(q4("cpu_wait"), {nmiss, ans_seq_ + 16 * l, plan, stuck_}, 1, 1, 1, 1);
     }
-    float *p2 = ex2_ + l * ex_layer + (size_t)c * STEP_MAX_ROWS * shape_.embd;
+    const auto p2 = product(l, 1);
     const float *cpu = c == 0 ? cpu_y_ + (size_t)l * STEP_MAX_ROWS * shape_.embd : nullptr;
-    if (peer) {
-      L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, xp_block(card, 1),
-                                   shape_.experts}, shape_.embd / 64, W, 1, 64);
-      send_peer(1, l, C);
-    } else {
-      L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, p2, shape_.experts},
-               shape_.embd / 64, W, 1, 64, 1, 1, (*events_)[ev(l, C + c)]);
-    }
+    L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, p2.output, shape_.experts},
+             shape_.embd / 64, W, 1, 64, 1, 1, p2.signal());
+    p2.publish(L, (size_t)W * shape_.embd);
     // The next layer's first norm with this combine, but before layer 1 (PLE) or a group boundary.
     normed = l + 1 < card.l1 && l + 1 != 1;
-    exchange(peer ? card.xp + (size_t)C * STEP_MAX_ROWS * shape_.embd : ex2_ + l * ex_layer, l, C,
-             card.inj[1] + shape_.hc_lr,
+    exchange(p2.rows, l, C, card.inj[1] + shape_.hc_lr,
              normed ? card.layers[l + 1].hc_norm[0] : nullptr);
     // DFlash 2 reads the layer's output (dflash.cpp). Earlier groups stage into df_feat_host_ for the last group.
     for (uint32_t k = 0; df_on_ && k < dfc_.shape.layers; k++) {

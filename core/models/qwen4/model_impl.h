@@ -174,12 +174,12 @@ struct Model::Card {
   float *rl, *w, *h, *y, *shg, *shu, *shh, *s, *pk, *pv, *gates, *N, *logits;
   int32_t *ids, *slots;
   float *merged;  // a row's merged indexer candidates' scores
-  uint32_t *icand;  // [row][Shape::idx_cand()]: this card's indexer candidates, before one copy takes them to icand_
+  uint32_t *icand;  // [row][Shape::idx_cand()]: local indexer candidates
   uint32_t *nmiss;  // [layer][row] experts the row's token routes to that the cards do not hold
   MoeGroup *groups;  // the step's cached experts grouped, and how many groups
   uint32_t *ngroups;
   uint8_t *xa8, *oa8, *ha8, *sha8;
-  float *yo = nullptr;  // a window's out product (ssm_out, attn_output), before one copy takes it to ex1_
+  float *yo = nullptr;  // [row][embd] local partials, consumed before the next product
   // A window's partial sums with two cards (ADR-0030): [exchange 0 mixer, 1 MoE][card][STEP_MAX_ROWS][embd]. Each
   // card writes its own block here and one copy places it in the other card's.
   float *xp = nullptr;

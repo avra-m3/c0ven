@@ -59,7 +59,8 @@ void Model::init_dflash() {
   std::memset(dfcplan_, 0, sizeof(DraftPlan));
   std::memset(dfbplan_, 0, sizeof(DraftPlan));
   dfembed_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * dfc_.shape.embd * 4));
-  dfex_ = static_cast<float *>(rt_->alloc_host((size_t)2 * dfc_.shape.layers * C * STEP_MAX_ROWS * dfc_.shape.embd * 4));
+  if (C > 1)
+    dfex_ = static_cast<float *>(rt_->alloc_host((size_t)2 * dfc_.shape.layers * C * STEP_MAX_ROWS * dfc_.shape.embd * 4));
   const uint32_t k = std::max(opt_.candidates, selector.top_k);
   dtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * k * 4));
   dtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * k * 4));
