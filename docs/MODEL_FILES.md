@@ -294,7 +294,17 @@ and its host memory allowance.
 
 ### The image encoder
 
-The same repository at revision `1c04b8102ca5346f1faf4d9914503e378d713021`
+Both Qwen models read a `qwen3vl_merger` projector. Its `clip.vision.*` keys or the indexed checkpoint's
+`vision_config` give the encoder dimensions. The position table must form a square grid. The projection
+width must match the text embedding width. The encoder width is a multiple of 32, the feed-forward
+width a multiple of 16. Each head has the same width, divisible by four for 2D RoPE.
+
+The patch side is at most 256 pixels and the merge side at most 32 patches. Layer count, widths
+(including the merged row) and grid side are in 1–65535. The encoder takes RGB with mean and standard
+deviation 0.5 per channel and two temporal filters. The GGUF holds BF16 attention, feed-forward and
+merger matrices; its other weights are F32 ([ADR-0120](adr/0120-qwen-projector-geometry.md)).
+
+The Flash-Next projector is in the ISTA-DASLab repository at revision `1c04b8102ca5346f1faf4d9914503e378d713021`
 ([ADR-0031](adr/0031-images-through-the-prompt-path.md)), at its top level:
 
 ```bash

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engine.api.interface import OpenConfig
-from engine.memory_plan import MemoryPlan, PlanOptions, plan
+from engine.memory_plan import MemoryPlan, PlanOptions
 from engine.models.qwen4exp.memory import model_memory
 from engine.models.qwen4exp.split import split_of
 from engine.models.qwen4exp.tensors import TensorTable, from_tsv
@@ -29,6 +29,7 @@ from engine.models.qwen_family import (
     read_draft_shapes,
     vision_file,
 )
+from engine.models.qwen_vision import plan_with_vision
 
 if TYPE_CHECKING:
     from engine.scheduler import CheckpointRule
@@ -63,9 +64,10 @@ def memory_plan(
         shapes, mtp_expert_bytes = read_draft_shapes(draft, model, table_cache)
     else:
         shapes, mtp_expert_bytes = ({} if served else None), None
-    return plan(
+    return plan_with_vision(
         model_memory(table, options.cards, shapes, card_vram=options.card_vram, mtp_expert_bytes=mtp_expert_bytes),
         options,
+        table,
     )
 
 
