@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "models/qwen4exp/model_impl.h"
+#include "models/shared/qwen-family/prompt_events.h"
 
 namespace engine::qwen4exp {
 
@@ -23,9 +24,7 @@ using namespace detail;
 
 namespace {
 
-// The events' kinds.
-constexpr uint32_t kEx = 0, kStaged = 1, kFree = 2, kNgram = 3, kIdx = 4, kMix = 5, kLast = 6, kRouted = 7, kXg = 8,
-                   kCpu = 9, kHand = 10, kKvFlushReady = 11, kKvFlushDone = 12, kKvShortCells = 13, kKvShortReady = 14;
+using namespace qwen_family::prompt_events;
 
 uint32_t bucket(uint32_t n, uint32_t tmax) {
   uint32_t b = 64;
@@ -46,35 +45,6 @@ uint32_t max_tiles(uint32_t T, uint32_t used, uint32_t experts) {
 uint32_t lri_w(const Shape &s) { return (s.hc_lr + s.hc + 15) / 16 * 16; }
 
 }  // namespace
-
-uint32_t Model::pev_base() const {
-  const uint32_t W = page_classes_, L = shape_.layers;
-  return 9 * L * W + 1 + shape_.attn_layers() * W + W + ncards_;
-}
-
-uint32_t Model::pev_kv_tile(bool done, uint32_t attn, uint32_t run, uint32_t tile, uint32_t c) const {
-  const uint32_t W = page_classes_;
-  return pev_base() + 4 * shape_.attn_layers() * W +
-         (((done ? 1u : 0u) * shape_.attn_layers() + attn) * PROMPT_MAX_RUNS + run) * kv_tiles_ * W + tile * W + c;
-}
-
-// kind kEx and kMix: (2 l + which, rank); kStaged, kFree, kRouted, kXg and kCpu: (layer, rank); kNgram: the one event
-// the host signals when the chunk's n-gram rows are in; kLast: (0, rank); kHand: (0, sender physical card).
-uint32_t Model::pev(uint32_t kind, uint32_t layer, uint32_t c) const {
-  const uint32_t W = page_classes_, L = shape_.layers;
-  const uint32_t mix = 4 * L * W + 1 + shape_.attn_layers() * W;
-  if (kind >= kKvFlushReady) return pev_base() + (kind - kKvFlushReady) * shape_.attn_layers() * W + layer * W + c;
-  if (kind == kEx) return layer * W + c;  // layer here is 2 l + which
-  if (kind == kNgram) return 4 * L * W;
-  if (kind == kIdx) return 4 * L * W + 1 + layer * W + c;  // layer here is the attention layer's index
-  if (kind == kMix) return mix + layer * W + c;
-  if (kind == kLast) return mix + 2 * L * W + c;
-  if (kind == kRouted) return mix + 2 * L * W + W + layer * W + c;
-  if (kind == kXg) return mix + 3 * L * W + W + layer * W + c;
-  if (kind == kCpu) return mix + 4 * L * W + W + layer * W + c;
-  if (kind == kHand) return mix + 5 * L * W + W + c;
-  return 2 * L * W + (kind - 1) * L * W + layer * W + c;
-}
 
 void Model::load_prompt(Card &card) {
   const uint16_t zero16 = 0;
@@ -226,7 +196,7 @@ void Model::record_prompt_copy(Card &card) {
   for (uint32_t l = card.l0; l < card.l1; l++)
     P.stage_map[l] = upload<int32_t>(card, host_layers_[l]->stage_of.data(), shape_.experts * 4);
   if (P.stage_slot && (copy_2d_arena_ || !P.stage_cpu)) P.copy = prompt_copies(card, staging_now(), copy_count_);
-  if (P.stage_slot && warm_hl) {
+  if (P.stage_cpu && warm_hl) {
     P.routed = static_cast<uint32_t *>(rt_->alloc_host((size_t)shape_.layers * shape_.experts * 4));
     // Written once here, so the first chunk's reads of the counts take no page faults (fetch_experts counts them).
     std::memset(P.routed, 0, (size_t)shape_.layers * shape_.experts * 4);
@@ -508,26 +478,6 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   uint32_t r0 = 0, r1 = T;
   const uint32_t *nown = &pplan_->n;
   bool split_active = false;
-  auto group_splits = [&](uint32_t g, bool at_end) {
-    const uint32_t lcheck = at_end ? groups_[g].l1 : groups_[g].l0;
-    return lcheck > 1 && group_width(g) > 1 && groups_[g].p2p && T >= kHcSplitRows;
-  };
-  // Whether boundary g -> g + 1 copies P.R directly via peer access rather than through phandoff_host_.
-  auto direct_handoff = [&](uint32_t g) {
-    const uint32_t ng = g + 1, sw = group_width(g), dw = group_width(ng);
-    const bool ss = group_splits(g, true), ds = group_splits(ng, false);
-    if (ss && ds) return peer_access(groups_[g].devs[0], groups_[ng].devs[0]) &&
-                         peer_access(groups_[g].devs[1], groups_[ng].devs[1]);
-    if (ss) {
-      for (uint32_t s = 0; s < sw; s++)
-        for (uint32_t d = 0; d < dw; d++)
-          if (!peer_access(groups_[g].devs[s], groups_[ng].devs[d])) return false;
-      return true;
-    }
-    for (uint32_t d = 0; d < dw; d++)
-      if (!peer_access(groups_[g].devs[0], groups_[ng].devs[d])) return false;
-    return true;
-  };
   auto pex_slot = [&](uint32_t e, uint32_t who) -> uint16_t * {
     return pex_ + ((size_t)(e % 2) * page_classes_ + who) * tmax_ * shape_.embd;
   };
@@ -573,29 +523,14 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   if (card.first()) {
     L.launch(q4("p_hc_init"), {pembed_, pp, P.R}, shape_.hc_dim() / 64, T, 1, 64);
   } else {
-    const uint32_t prev_g = card.g - 1;
-    const bool ss = group_splits(prev_g, true), ds = group_splits(card.g, false);
-    if (ds) {
+    if (split && card.l0 > 1) {
       r0 = c * half;
       r1 = r0 + half;
       nown = prows_ + c;
       split_active = true;
     }
-    const bool direct = direct_handoff(prev_g);
-    if (ss && ds && direct) {
-      L.wait({(*pevents_)[pev(kHand, 0, groups_[prev_g].devs[c])]});
-    } else if (ss) {
-      L.wait({(*pevents_)[pev(kHand, 0, groups_[prev_g].devs[0])],
-              (*pevents_)[pev(kHand, 0, groups_[prev_g].devs[1])]});
-      if (!direct)
-        L.copy(P.R + (size_t)r0 * shape_.hc_dim(), phandoff_host_ + (size_t)r0 * shape_.hc_dim(),
-               (size_t)(r1 - r0) * shape_.hc_dim() * 4);
-    } else {
-      L.wait({(*pevents_)[pev(kHand, 0, groups_[prev_g].devs[0])]});
-      if (!direct)
-        L.copy(P.R + (size_t)r0 * shape_.hc_dim(), phandoff_host_ + (size_t)r0 * shape_.hc_dim(),
-               (size_t)(r1 - r0) * shape_.hc_dim() * 4);
-    }
+    prompt_handoff(L, *pevents_, {card.g - 1, c, T, r0, r1, kHcSplitRows, shape_.hc_dim(), false,
+                                  P.R, phandoff_host_, {}});
   }
   uint32_t card_a = 0;
   uint32_t prev_attn_idx[2] = {0, 0};
@@ -825,33 +760,10 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     }
   }
   if (!card.last()) {
-    const uint32_t next_g = card.g + 1, dw = group_width(next_g);
-    const bool ds = group_splits(next_g, false), direct = direct_handoff(card.g);
-    const ze_event_handle_t sig = (*pevents_)[pev(kHand, 0, dev)];
-    if (split_active) {
-      const size_t off = (size_t)r0 * shape_.hc_dim(), bytes = (size_t)(r1 - r0) * shape_.hc_dim() * 4;
-      if (direct && ds) {
-        L.copy(group_card(next_g, c).pc->R + off, P.R + off, bytes, sig);
-      } else if (direct) {
-        for (uint32_t d = 0; d < dw; d++)
-          L.copy(group_card(next_g, d).pc->R + off, P.R + off, bytes, d + 1 == dw ? sig : nullptr);
-      } else {
-        L.copy(phandoff_host_ + off, P.R + off, bytes, sig);
-      }
-    } else if (c == 0) {
-      if (direct && ds) {
-        for (uint32_t d = 0; d < dw; d++) {
-          const size_t off = (size_t)d * half * shape_.hc_dim(), bytes = (size_t)half * shape_.hc_dim() * 4;
-          L.copy(group_card(next_g, d).pc->R + off, P.R + off, bytes, d + 1 == dw ? sig : nullptr);
-        }
-      } else if (direct) {
-        const size_t bytes = (size_t)T * shape_.hc_dim() * 4;
-        for (uint32_t d = 0; d < dw; d++)
-          L.copy(group_card(next_g, d).pc->R, P.R, bytes, d + 1 == dw ? sig : nullptr);
-      } else {
-        L.copy(phandoff_host_, P.R, (size_t)T * shape_.hc_dim() * 4, sig);
-      }
-    }
+    std::array<float *, 2> targets{};
+    for (uint32_t j = 0; j < group_width(card.g + 1); j++) targets[j] = group_card(card.g + 1, j).pc->R;
+    prompt_handoff(L, *pevents_, {card.g, c, T, r0, r1, kHcSplitRows, shape_.hc_dim(), true,
+                                  P.R, phandoff_host_, targets});
   } else {
     if (split_active) {  // each run's rows the head and the draft layer read, on both cards of the last group
       L.launch(q4("p_hc_share"), {P.R, runs_p, r0, r1, peer->R}, shape_.hc_dim() / 64, STEP_MAX_RUN, runs, 64, 1, 1,

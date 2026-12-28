@@ -70,7 +70,7 @@ using model_ops::write_down;
 }  // namespace detail
 
 // One layer's weights and state on one card.
-struct Model::Layer {
+struct Model::Layer : qwen_family::ExpertCache {
   bool attn = false;
   uint32_t idx = 0;  // index among the layers of its kind
   // Hyper-connections, whole on every card: [0] before the mixer, [1] before the MoE.
@@ -87,10 +87,6 @@ struct Model::Layer {
   // MoE.
   uint16_t *router = nullptr;  // one row per expert, then the shared expert's gate
   Mat sh_gate, sh_up, sh_down;
-  uint32_t gu_type = 0, down_type = 0;
-  uint8_t *cache = nullptr;
-  uint64_t slot_bytes = 0, up_off = 0, down_off = 0;
-  int32_t *slot_map = nullptr;
   // Per-slot state.
   float *conv_state = nullptr, *S = nullptr;
   float *wu = nullptr, *wgb = nullptr, *wm = nullptr;  // a step's u, gates and m, kept for a window's commit
@@ -148,8 +144,14 @@ struct Model::DfCard : shared::DflashCardBuffers<uint16_t, DF_LAYERS> {
 };
 
 struct Model::Card {
-  uint32_t c = 0, C = 1, dev = 0, g = 0;  // this card in its group, group width, device index, group index
-  uint32_t l0 = 0, l1 = 0;
+  uint32_t dev = 0;         // physical card index 0 .. ncards_ - 1
+  uint32_t g = 0;           // group index 0 .. ngroups - 1
+  uint32_t c = 0, C = 1;    // rank within group (0 .. C - 1) and group width (1 or 2)
+  uint32_t l0 = 0, l1 = 0;  // layers [l0, l1) held by this card's group
+  bool p2p = false;         // C == 2 and direct peer access within this group
+  bool last_ = false;       // this card is in the last group
+  bool first() const { return g == 0; }
+  bool last() const { return last_; }
   bool holds(uint32_t l) const { return l >= l0 && l < l1; }
   uint32_t nkh = 0, nvh = 0, nch = 0, nq = 0, nkv = 0, ff = 0;
   uint32_t vocab0 = 0, vocab_n = 0;
@@ -196,21 +198,6 @@ struct Model::Card {
   // mapped in none.
   std::vector<Region> kv, cache;
   std::vector<ze_physical_mem_handle_t> spare;
-};
-
-struct Model::HostLayer {
-  ExpertShape shape;
-  std::vector<int32_t> slot_of;              // expert -> slot on the cards, or -1
-  std::vector<int32_t> stage_of;             // expert -> its slot in the prompt path's staging, or -1
-  std::vector<uint32_t> uncached;            // the experts not on the cards, in staging order
-  std::vector<ExpertWeights> weights;        // expert -> its matrices in the arena (misses only)
-  std::vector<uint8_t *> arena;              // one host allocation per expert not cached: gate, up, down
-  std::vector<uint8_t *> pieces;             // staging position -> its piece, for every expert the cards may leave out
-  uint64_t gate_bytes = 0, down_bytes = 0;   // one expert's gate (or up) matrix and its down matrix in the file
-  uint64_t gate_row_bytes = 0;
-  uint32_t down_parts = 1;                   // down in the arena as one region per card (write_down)
-  // An expert in the staging buffer of a card: its half of gate's rows, then of up's, then its region of down.
-  uint64_t stg_up_off = 0, stg_down_off = 0, stg_bytes = 0;
 };
 
 // The prompt path's buffers on one card (prompt.cpp). Rows are tokens, up to the largest chunk.
