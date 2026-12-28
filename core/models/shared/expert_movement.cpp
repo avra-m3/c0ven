@@ -119,8 +119,10 @@ std::vector<EvictChoice> plan_cache_eviction(uint32_t experts, std::span<const s
     const float *u = &use[(size_t)l * experts];
     for (uint32_t e = 0; e < experts; e++)
       if (slots[e] >= 0) side[l].cold.push_back(e);
+    // Higher slots were lent last. Dropping them first on ties preserves the initial routing
+    // order before the first step and avoids copying a survivor out of the released block.
     std::sort(side[l].cold.begin(), side[l].cold.end(),
-              [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] < u[b] : a > b; });
+              [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] < u[b] : slots[a] > slots[b]; });
     side[l].blocks = state[l].blocks;
     side[l].cur_out = out_count(l, 0);
     if (side[l].blocks > 0) side[l].next_out = out_count(l, 1);
