@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "models/nemochonk/router.h"
+#include "models/shared/kv_share_vm.h"
 
 namespace engine::nemochonk {
 
@@ -50,12 +51,12 @@ class Moe {
  public:
   static constexpr uint32_t max_capacity = 1u << 17;
 
-  Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, unsigned threads);
+  Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, unsigned threads, bool rare_on_cpu = false);
   ~Moe();
 
   // Synchronous. Inputs and outputs are device BF16. forced, if supplied, holds host
   // [rows,10] pairs. Otherwise use the shortcut gate. selected stays valid until the next run.
-  // Set prompt for a one-row prompt. Multiple rows always use the GPU prompt path.
+  // Set prompt for prompt rows. Multiple rows always use prompt tiles, even during decode.
   MoeTimes run(uint32_t layer, uint32_t rows, const uint16_t *pre, const uint16_t *post,
                uint16_t *routed, uint16_t *output, const Routes *forced, bool prompt = false);
   // Both cards supply the same residuals and receive the same routed and combined outputs.
@@ -96,17 +97,22 @@ class Moe {
   // and drains the split lists and releases both cards with one event per layer.
   double service(Pair &chain);
   MoeTimes result(uint32_t index) const;
-  // Adaptive expert swaps: attach caller-owned [layers * experts] routing count vectors (nullable).
-  void enable_routing(std::vector<float> *use, std::vector<float> *prompt_use);
-  // Swap a host-tier expert into a GPU-tier expert's cache slot, preserving pre-split two-card arena layout.
-  void swap_experts(uint32_t layer_idx, uint32_t in_id, uint32_t out_id);
-  // KV-sharing dynamic slot operations (share_kv): promote a host expert into a dynamic GPU slot
-  // (reserving its pre-split arena buffer for later eviction), evict a GPU expert back to a reserved
-  // arena buffer, and compact a surviving GPU expert from `from_slot` to `to_slot`.
-  void refill_expert(uint32_t layer_idx, uint32_t expert_id, uint32_t slot);
+  // Borrow optional [plan row][expert] swap counters and [checkpoint layer][expert] prompt profile.
+  void enable_routing(std::vector<float> *use, std::vector<float> *prompt_use, std::vector<uint32_t> *profile = nullptr);
+  // Choose replacements and read outgoing slots in the background. Keep placement fixed
+  // until finish_swaps publishes up to limit choices between steps (zero discards them).
+  void prepare_swaps(uint32_t limit);
+  uint32_t finish_swaps(uint32_t limit);
+  bool swaps_ready() const;
+  bool swaps_settled() const;
+  // Mapped empty slots can receive host or disk experts in parallel with the current decode.
+  // finish_swaps publishes the completed prefix. The rest of the slots stay empty.
+  void prepare_refills(std::span<const shared::RefillChoice> refills);
+  // Return borrowed slots to their backing tiers. Only host-bound victims require a download.
+  void prepare_evictions(std::span<const shared::LayerEvict> plan);
+  void finish_evictions();
   void evict_expert(uint32_t layer_idx, uint32_t expert_id);
   void move_expert_slot(uint32_t layer_idx, uint32_t from_slot, uint32_t to_slot);
-  uint32_t free_host_slots(uint32_t layer_idx) const;
 
  private:
   struct Impl;

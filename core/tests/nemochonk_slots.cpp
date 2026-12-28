@@ -24,6 +24,8 @@
 #include "models/nemochonk/model.h"
 #include "models/nemochonk/mqa.h"
 #include "models/shared/dflash_loader.h"
+#include "models/shared/draft_vocab.h"
+#include "models/shared/groups.h"
 #include "quant.h"
 #include "step.h"
 
@@ -122,6 +124,12 @@ struct Checkpoints {
   }
 };
 
+size_t draft_cell_bytes(Model &m) {
+  const auto width = shared::configured_group_widths(m.info().cards).back();
+  const bool indexed = width == 2 || m.pages_per_slot() * KV_PAGE_CELLS > 2048;
+  return sizeof(uint16_t) * (width * 2 * 256 + (indexed ? 128 : 0));
+}
+
 void prompt_windows(Model &m, Trace &trace) {
   m.reset_slot(0);
   const uint32_t pages[]{0, 1, 2};
@@ -138,7 +146,7 @@ void prompt_windows(Model &m, Trace &trace) {
     if (last) trace.record({batch.back()});
     m.commit(0, pos, n);
     pos += n;
-    if (m.drafter()) require(nemochonk::draft_cells(m, 0).size() == (pos - 1) * 2304, "missing prompt pairs");
+    if (m.drafter()) require(nemochonk::draft_cells(m, 0).size() == (pos - 1) * draft_cell_bytes(m), "missing prompt pairs");
   }
   Checkpoints cp{m};
   const auto expected = cp.save(0, pos);
@@ -492,7 +500,8 @@ void slots(const SafetensorsSource &source, Options opt) {
   opt.adapt_swaps = false;
   opt.share_kv = false;
   opt.rare_on_cpu = false;
-  const bool dual = opt.max_cards == 2;
+  const auto widths = shared::configured_group_widths(opt.max_cards);
+  const bool dual = std::find(widths.begin(), widths.end(), 2u) != widths.end();
   // Collect writer differences across placements so expert arithmetic cannot mask
   // a failure in the independent attention or event-based replay checks.
   std::vector<WriterCheck> writers;
@@ -511,6 +520,8 @@ void slots(const SafetensorsSource &source, Options opt) {
     exercise(*model, trace);
     if (dual) {
       writers.push_back(packed_writer(*model, trace));
+    }
+    if (dual && widths.size() == 1) {
       const auto ref = replay_case(*model, &trace);
       model.reset();
       require(!unsetenv("NANO_TRACE_DIR") && !unsetenv("NANO_AUDIT_STATE"), "disable tracing");
@@ -613,13 +624,19 @@ Batch logged_step(Model &m, const std::vector<StepIn> &rows, bool window) {
   return result;
 }
 
-void dflash_window(Model &m, uint64_t incarnation, uint32_t window, uint32_t accepted) {
+void dflash_window(Model &m, uint64_t incarnation, uint32_t window, uint32_t accepted,
+                   const shared::DraftVocab &vocab) {
   struct Greedy final : ProposalSampler {
+    const std::vector<uint32_t> &ids;
+    explicit Greedy(const shared::DraftVocab &map) : ids(map.ids) {}
     int32_t pick(uint32_t, uint32_t, const std::vector<Candidate> &row) override {
       require(!row.empty() && std::isfinite(row.front().logit), "invalid DFlash head");
+      if (!ids.empty())
+        for (const auto &item : row)
+          require(std::binary_search(ids.begin(), ids.end(), uint32_t(item.token)), "unmapped draft token");
       return row.front().token;
     }
-  } greedy;
+  } greedy(vocab);
   auto *draft = m.drafter();
   require(draft && draft->prompt_window() == window && !m.private_prefix_tail(), "wrong Nano drafter");
   const DraftSequence seq{0, incarnation};
@@ -666,6 +683,8 @@ ReplayRun serving_drafts(Model &m, Trace *trace) {
   auto *draft = m.drafter();
   require(draft && draft->default_tokens() == 3, "missing serving drafter");
   DraftSampler sampler(m, trace);
+  const auto widths = shared::configured_group_widths(m.info().cards);
+  const bool paired = widths.back() == 2 && !m.info().kv_huge_bytes;
   std::array<DraftSequence, 2> seq{{{0, 1}, {1, 1}}};
   std::array<int32_t, 2> anchor{};
   std::array<uint32_t, 2> pos{4, 4};
@@ -685,14 +704,14 @@ ReplayRun serving_drafts(Model &m, Trace *trace) {
     ConfirmedRun run{seq[s], 0, 4, anchor[s]};
     DraftRequest request{seq[s], 4, anchor[s], 3};
     auto stalled = draft->advance({RowSource::prompt, 0, rows}, {&run, 1}, {&request, 1}, sampler);
-    require(stalled.at(0).tokens.empty() && nemochonk::draft_cells(m, s).size() == 4 * 2304,
+    require(stalled.at(0).tokens.empty() && nemochonk::draft_cells(m, s).size() == 4 * draft_cell_bytes(m),
             "unmapped draft or missing confirmed pair");
     m.set_pages(s, 1, pages.data() + 1, 5);
   }
   std::vector<Proposal> proposals;
   for (uint32_t round = 0; round < 5; ++round) {
     const bool window = round > 0 && round < 4;
-    const bool cached = !trace && round > 1;
+    const bool cached = paired && widths.size() == 1 && !trace && round > 1;
     std::vector<StepIn> rows;
     std::array<CommitRun, 2> commits;
     for (uint32_t i : {0u, 1u}) {
@@ -718,7 +737,7 @@ ReplayRun serving_drafts(Model &m, Trace *trace) {
     proposals = draft->advance({RowSource::decode, 0, rows}, runs, requests, sampler);
     for (const auto &p : proposals) require(p.tokens.size() == 3, "short draft after page growth");
   }
-  require(trace ? sampler.hits == 0 : sampler.hits > 0, "unexpected draft replay");
+  require((sampler.hits > 0) == (paired && !trace), "unexpected draft replay");
   Checkpoints cp{m};
   for (uint32_t s : {0u, 1u}) {
     sampler.result.cells[s] = nemochonk::draft_cells(m, s);
@@ -996,7 +1015,7 @@ void histories(Model &m, Trace &trace, const char *path) {
   Model::PromptRun first{0, 0, tokens.data(), 2020, -1, -1, -1};
   trace.record(m.prompt_runs(&first, 1));
   runs[0].append(trace, first.n, tokens.data(), first.n);
-  require(draft_cells(m, 0).size() == 2019 * 2304, "missing early prompt pairs");
+  require(draft_cells(m, 0).size() == 2019 * draft_cell_bytes(m), "missing early prompt pairs");
   Model::PromptRun pieces[]{{1, 0, tokens.data(), 27, -1, -1, -1},
                             {0, 2020, tokens.data() + 2020, 27, -1, -1, -1}};
   trace.record(m.prompt_runs(pieces, 2), 2);
@@ -1133,7 +1152,7 @@ void histories(Model &m, Trace &trace, const char *path) {
   const uint32_t index = 3;
   trace.record(nemochonk::native_draft(m).mtp_catchup(&final, 1, {0}, &index));
   invalid([&] { nemochonk::native_draft(m).mtp_draft(0, 2056, 1, 0); });
-  require(draft_cells(m, 0).size() == 2056 * 2304, "context end");
+  require(draft_cells(m, 0).size() == 2056 * draft_cell_bytes(m), "context end");
   std::puts("checkpoint, aligned/partial copy, reset, reuse, isolation, unmapped and context limits OK");
   m.reset_slot(0);
   m.set_pages(0, 0, a.data(), pages);
@@ -1150,15 +1169,17 @@ int main(int argc, char **argv) try {
   }
   opt.max_cards = opt.slots = 2;
   if (argc >= 4) {
-    require(std::string(argv[3]) == "1" || std::string(argv[3]) == "2", "expected 1 or 2 cards");
+    require(std::string_view(argv[3]).size() == 1 && argv[3][0] >= '1' && argv[3][0] <= '0' + int(kMaxCards),
+            "expected 1 to 8 cards");
     opt.max_cards = uint32_t(argv[3][0] - '0');
   }
   opt.routing_profile = argv[2];
+  if (std::getenv("NANO_TEST_STREAM")) opt.kv_resident = 8;
   opt.prompt_chunk = 256;
   if (argc == 5 && std::string(argv[4]) == "share") {
     opt.max_ctx = 8192;
     opt.adapt_swaps = opt.share_kv = true;
-    if (opt.max_cards == 2) opt.draft_dir = argv[1];
+    opt.draft_dir = argv[1];
     auto model = nemochonk::open(engine::SafetensorsSource(argv[1]), opt);
     const auto initial = model->experts_cached();
     model->swap_round(64, false);
@@ -1181,12 +1202,13 @@ int main(int argc, char **argv) try {
     auto model = nemochonk::open(engine::SafetensorsSource(argv[1]), opt);
     check_model(*model, opt);
     const uint32_t window = shared::read_dflash_config(opt.draft_dir).shape.sliding_window;
-    dflash_window(*model, 1, window, 0);
-    dflash_window(*model, 2, window, 3);
+    const auto vocab = shared::DraftVocab::read(opt.draft_dir, model->info().vocab);
+    dflash_window(*model, 1, window, 0, vocab);
+    dflash_window(*model, 2, window, 3, vocab);
     model->sleep();
     model->wake();
-    dflash_window(*model, 3, window, 0);
-    dflash_window(*model, 4, window, 3);
+    dflash_window(*model, 3, window, 0, vocab);
+    dflash_window(*model, 4, window, 3, vocab);
     return 0;
   }
   const bool serving = argc == 5 && std::string(argv[4]) == "mtp";

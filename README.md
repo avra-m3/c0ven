@@ -5,9 +5,10 @@
 
 <p align="center"><a href="https://github.com/avra-m3/c0ven/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://github.com/avra-m3/c0ven/actions/workflows/ci.yml/badge.svg?branch=main" alt="ci"></a> <a href="VERSION"><img src="https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2Favra-m3%2Fc0ven%2Fmain%2FVERSION&search=%5B0-9.%5D%2B&label=version&color=8b5cf6" alt="version"></a></p>
 
-An inference engine for [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) and
-[Qwen4-35B-A3B](docs/MODEL_FILES.md#qwen4-35b-a3b), designed to run well on Intel Battlemage and Alchemist cards. It runs on
-[one to eight cards](docs/OPTIONS.md#qwen-card-groups). It is built for one user running a few threads on one
+An inference engine for [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next),
+[Qwen4-35B-A3B](docs/MODEL_FILES.md#qwen4-35b-a3b) and [NemoChonk Nano](docs/MODEL_FILES.md#nemochonk-nano).
+It targets Intel Battlemage and Alchemist cards and runs on
+[one to eight cards](docs/OPTIONS.md#card-groups). It is built for one user running a few threads on one
 machine, and it is fast for that case.
 
 Just like witches, GPUs work better together in a coven. C0ven splits inference between the CPU and one or more Intel
