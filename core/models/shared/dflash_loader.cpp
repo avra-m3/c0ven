@@ -155,8 +155,11 @@ DflashFile::DflashFile(const std::string &dir, const DflashShape &expected)
     err << ", required [" << rows << ',' << cols << ']';
     fail(err.str());
   };
+  check("fc.weight", expected.embd, expected.feat_dim());
   for (uint32_t l = 0; l < expected.layers; l++) {
     const std::string p = "layers." + std::to_string(l) + ".";
+    check(p + "attention_conv.kernel_projection.weight", expected.kp_dim(), expected.embd);
+    check(p + "mlp_conv.kernel_projection.weight", expected.kp_dim(), expected.embd);
     check(p + "self_attn.q_proj.weight", expected.heads * expected.head_dim, expected.embd);
     check(p + "self_attn.k_proj.weight", expected.kv_heads * expected.head_dim, expected.embd);
     check(p + "self_attn.v_proj.weight", expected.kv_heads * expected.head_dim, expected.embd);
@@ -256,6 +259,12 @@ DflashConfig read_dflash_config(const std::string &dir, const DflashShape &expec
     if (causal->kind != Json::Kind::Bool) throw std::runtime_error(path + ": is_causal must be a boolean");
     out.is_causal = causal->boolean;
   }
+  if (const Json *mode = df.find("tap_mode")) {
+    if (mode->kind != Json::Kind::String) throw std::runtime_error(path + ": tap_mode must be a string");
+    out.tap_mode = mode->string;
+  }
+  if (expected.target_vocab) check_eq(config, "vocab_size", expected.target_vocab);
+  if (expected.target_layers) check_eq(config, "num_target_layers", expected.target_layers);
   const Json &targets = df.at("target_layer_ids");
   if (targets.kind != Json::Kind::Array || targets.array.size() != expected.layers)
     throw std::runtime_error(path + ": target_layer_ids is not one layer for each of its own");

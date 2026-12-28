@@ -252,7 +252,13 @@ or any shard. The file supplies the Tekken vocabulary. The routed experts must b
 directions. The trunk takes Q8_0, BF16, F16 or F32; router biases are F32. The mixed Q2_K file is unsupported.
 The planner counts the [restored weights](adr/0111-nano-gguf.md), not the file size.
 
-On two cards the engine uses an embedded NextN block or looks for a companion named `mtp-` followed by the
+For either target format, put the [Nano DFlash 2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2)
+`model.safetensors` and `config.json` in `dflash/` beside the GGUF or inside the safetensors directory.
+Use `--engine-arg=--draft-dir=/path/to/dflash` for another directory. It takes precedence over MTP.
+The [verifier](adr/0116-nano-dflash.md) takes up to seven proposals from each causal block on one or two
+cards. The target scores every proposal. The drafter uses the target's output head, not a candidate selector.
+
+Without DFlash, two cards use a GGUF's embedded NextN block or look for a companion named `mtp-` followed by the
 target file name. For a split target such as `model-00001-of-00002.gguf`, the engine checks `mtp-model.gguf`
 before a matching set of `mtp-` shards. For another location, pass `--engine-arg=--draft-dir=/path/to/mtp-model.gguf`.
 Use `--no-draft` to load only the target.
@@ -269,7 +275,7 @@ keep these files in one directory and give `--model` the directory, the index or
 
 The [inventory](model/nemochonk_inventory.md) lists the tensors.
 
-- It runs on one or two cards. The draft layer is used on two cards only; one card decodes one token a step.
+- The built-in MTP layer needs two cards. Without a compatible drafter, Nano decodes one token a step.
 - `--context` is a multiple of 4 up to 131,072, which is also the default.
 - KV stays on the cards without a host copy. A checkpoint can spill to the [disk tier](CACHING.md#the-disk-tier).
 - To read still images, add `--engine-arg=--vision=/models/Nano`, with the path to the indexed checkpoint.

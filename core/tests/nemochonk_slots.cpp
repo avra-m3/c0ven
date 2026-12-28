@@ -612,6 +612,54 @@ Batch logged_step(Model &m, const std::vector<StepIn> &rows, bool window) {
   return result;
 }
 
+void dflash_window(Model &m, uint64_t incarnation, uint32_t accepted) {
+  struct Greedy final : ProposalSampler {
+    int32_t pick(uint32_t, uint32_t, const std::vector<Candidate> &row) override {
+      require(!row.empty() && std::isfinite(row.front().logit), "invalid DFlash head");
+      return row.front().token;
+    }
+  } greedy;
+  auto *draft = m.drafter();
+  require(draft && draft->prompt_window() == 2048 && !m.private_prefix_tail(), "wrong Nano drafter");
+  const DraftSequence seq{0, incarnation};
+  constexpr uint32_t n = 20;  // exercise the tiled prompt pass before the decode gather
+  int32_t tokens[n];
+  std::iota(tokens, tokens + n, 100);
+  Model::PromptRun prompt{0, 0, tokens, n, -1, -1, -1};
+  std::array<uint32_t, 8> pages;
+  std::iota(pages.begin(), pages.end(), 0);
+  auto start = [&] {
+    m.reset_slot(0);
+    m.set_pages(0, 0, pages.data(), pages.size());
+    return m.prompt_runs(&prompt, 1).at(0).at(0).token;
+  };
+  const auto anchor = start();
+  draft->reset(seq, 0);
+  StepIn prefix[n];
+  for (uint32_t i = 0; i < n; ++i) prefix[i] = {0, i, tokens[i]};
+  ConfirmedRun confirmed{seq, 0, n, anchor};
+  DraftRequest request{seq, n, anchor, STEP_MAX_RUN - 1};
+  auto proposals = draft->advance({RowSource::prompt, 0, prefix}, {&confirmed, 1}, {&request, 1}, greedy);
+  require(proposals.at(0).tokens.size() == STEP_MAX_RUN - 1, "short DFlash block");
+  StepIn rows[STEP_MAX_RUN]{{0, n, anchor}};
+  for (uint32_t i = 1; i < STEP_MAX_RUN; ++i) rows[i] = {0, n + i, proposals[0].tokens[i - 1]};
+  const uint32_t keep = accepted + 1;  // the anchor and the accepted proposals
+  const auto next = m.step(rows, STEP_MAX_RUN, true).at(accepted).at(0).token;
+  m.commit(0, n, keep);
+  confirmed = {seq, 0, keep, next};
+  request = {seq, n + keep, next, 2};
+  proposals = draft->advance({RowSource::decode, 0, rows}, {&confirmed, 1}, {&request, 1}, greedy);
+  require(proposals.at(0).tokens.size() == 2, "DFlash continuation after rejection");
+  draft->release(seq);
+  Checkpoints cp{m};
+  const auto state = cp.save(0, n + keep);
+  const auto cells = nemochonk::target_cells(m, 0);
+  require(start() == anchor, "changed prompt anchor");
+  for (uint32_t i = 0; i < accepted; ++i) m.step(rows + i, 1, false);
+  require(m.step(rows + accepted, 1, false).at(0).at(0).token == next, "changed target after verification");
+  require(cp.save(0, n + keep) == state && nemochonk::target_cells(m, 0) == cells, "rejected rows changed target state");
+}
+
 ReplayRun serving_drafts(Model &m, Trace *trace) {
   auto *draft = m.drafter();
   require(draft && draft->default_tokens() == 3, "missing serving drafter");
@@ -1092,7 +1140,7 @@ void histories(Model &m, Trace &trace, const char *path) {
 }  // namespace
 
 int main(int argc, char **argv) try {
-  require(argc >= 3 && argc <= 6, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [mtp|share|long-tokens.bin [window-slots]]]");
+  require(argc >= 3 && argc <= 6, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [mtp|share|dflash DIR|long-tokens.bin [window-slots]]]");
   engine::Options opt;
   if (std::getenv("NANO_TEST_CHECKPOINT_HUGE")) {
     opt.checkpoint_huge_bytes = 1ull << 30;
@@ -1122,6 +1170,20 @@ int main(int argc, char **argv) try {
     model->wake();
     require(model->info().expert_budget[0] == budget, "wake counted borrowed KV as expert budget");
     require(model->experts_cached() == initial, "wake changed cache capacity");
+    return 0;
+  }
+  if (argc == 6 && std::string(argv[4]) == "dflash") {
+    opt.draft_dir = argv[5];
+    opt.max_ctx = 4096;
+    opt.adapt_swaps = opt.share_kv = false;
+    auto model = nemochonk::open(engine::SafetensorsSource(argv[1]), opt);
+    check_model(*model, opt);
+    dflash_window(*model, 1, 0);
+    dflash_window(*model, 2, 3);
+    model->sleep();
+    model->wake();
+    dflash_window(*model, 3, 0);
+    dflash_window(*model, 4, 3);
     return 0;
   }
   const bool serving = argc == 5 && std::string(argv[4]) == "mtp";

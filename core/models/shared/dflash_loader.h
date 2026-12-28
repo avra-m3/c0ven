@@ -26,6 +26,7 @@ struct DflashShape {
   float rope_base;
   uint32_t block_size;
   float rms_norm_eps;
+  uint32_t target_vocab = 0, target_layers = 0;  // optional exact target geometry
 
   uint32_t feat_dim() const { return layers * embd; }
   uint32_t kp_dim() const { return 2 * conv_kernel_size * (embd / conv_group_size); }
@@ -39,6 +40,7 @@ struct DflashConfig {
   int32_t mask_token = 0;
   bool is_causal = false;
   std::vector<uint32_t> target_layer_ids;
+  std::string tap_mode;
 };
 
 // Reads published DFlash 2 model.safetensors tensors by byte range without loading unused candidate-selector weights.
