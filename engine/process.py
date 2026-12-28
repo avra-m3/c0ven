@@ -33,7 +33,7 @@ from typing import TextIO, cast
 import protocol
 from engine import fit, host
 from engine.api import abi
-from engine.api.interface import CORE_RESERVE, IMAGE_PATCH_BYTES, Engine, EngineError, EngineFacts, Image, OpenConfig
+from engine.api.interface import CORE_RESERVE, Engine, EngineError, EngineFacts, Image, OpenConfig
 from engine.memory_plan import (
     GIB,
     MemoryPlan,
@@ -287,7 +287,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--vision",
         type=Path,
-        help="the image encoder's file; default: the one the model finds beside the model file, when there is one",
+        help="the image encoder (Qwen: mmproj file, automatic if unique; Nano: indexed checkpoint, opt-in)",
     )
     p.add_argument("--no-vision", action="store_true", help="read no images")
     p.add_argument("--prompt-budget-ms", type=float, default=SchedulerOptions().prompt_budget_ms)
@@ -322,16 +322,16 @@ def _reader(stream: TextIO, commands: queue.Queue[protocol.Command]) -> None:
         commands.put(protocol.Quit())
 
 
-def read_image(img: protocol.Img) -> Image:
-    """An IMG line's image or frame pair, its pixels read from the front end's file now."""
+def read_image(img: protocol.Img, layout: protocol.ImageLayout = protocol.IMAGE_LAYOUT) -> Image:
+    """Read IMG's file as `layout` patches. Raise ValueError if frame count or byte size disagrees."""
     if img.frames not in (1, 2):
         raise ValueError(f"an image has 1 frame or 2, not {img.frames}")
-    size = img.grid_h * img.grid_w * img.frames * IMAGE_PATCH_BYTES
+    size = img.grid_h * img.grid_w * img.frames * layout.patch_bytes
     with Path(img.path).open("rb") as f:
         pixels = f.read(size + 1)
     if len(pixels) != size:
         raise ValueError(f"{img.path} holds {len(pixels)} bytes, not {size}")
-    image = Image(img.first, img.grid_h, img.grid_w, pixels, img.frames)
+    image = Image(img.first, img.grid_h, img.grid_w, pixels, img.frames, layout)
     image.check()
     return image
 
@@ -471,7 +471,7 @@ def serve(
                 match command:
                     case protocol.Img(rid=rid):
                         try:
-                            images.setdefault(rid, []).append(read_image(command))
+                            images.setdefault(rid, []).append(read_image(command, config.image_layout))
                         except (OSError, ValueError) as exc:
                             bad_images.setdefault(rid, f"image {len(images.get(rid, []))}: {exc}")
                     case protocol.Gen(rid=rid) if state is not State.AWAKE:
@@ -661,6 +661,7 @@ def main(argv: list[str] | None = None) -> int:
     vision = (
         None if args.no_vision or not native or args.model is None else args.vision or model.vision_file(args.model)
     )
+    options = dataclasses.replace(options, vision=vision is not None)
     # The core's working memory from an earlier load with the same options, in place of the estimate. It is kept
     # beside the draft layer's cache.
     working: Path | None = None

@@ -58,7 +58,7 @@ typedef struct {
   uint32_t draft_max;
   float draft_min_p;           /* a draft is the request's sampler's pick from the drafter's candidates; drafting
                                   stops at one whose probability under the sampler is below this; default 0.5 */
-  const char *vision_path;     /* the image encoder's file (the mmproj GGUF); null: no images. Needs the prompt path */
+  const char *vision_path;     /* Qwen mmproj file or Nano indexed checkpoint; null: no images. Needs the prompt path */
   uint32_t kv_pages;           /* the KV cache's pages of 4 cells, rounded up to a multiple of page_classes;
                                   default: slots x the context's */
   uint32_t kv_resident_cells;  /* K and V cells per slot kept in VRAM, the rest in host memory (ADR-0008 item 3);
@@ -89,8 +89,8 @@ typedef struct {
                                          last, the rest in the process's own memory; the log says how many pieces */
 #define ENGINE_CONFIG_LIMIT_HUGE_FALLBACK 64u  /* enforce huge_fallback_bytes before pinning; otherwise unlimited */
 
-/* Allow builds with staged vision weights up to 1 GiB of spare reserved huge pages.
-   When unset or the slab cannot be mapped, the packed weights stay in pinned host memory. */
+/* With ENGINE_STREAM_VISION_WEIGHTS, allow spare reserved pages for image weights (Qwen up to 1 GiB,
+   Nano up to 4 GiB). Without the slab Qwen pins its stages; Nano uses ordinary host memory. */
 #define ENGINE_CONFIG_HUGETLB_VISION 128u
 #define ENGINE_CONFIG_FIXED_WORK 256u  /* single-request checks: fixed window costs and swap intervals, no idle swaps */
 
@@ -110,7 +110,7 @@ typedef struct {
   uint32_t max_step_rows;      /* rows a round's window of several slots holds at most, drafts included; a plan has
                                   ENGINE_MAX_STEP_SLOTS decode slots at most */
   uint32_t drafting;           /* 1: a plan whose decode slots all write runs a round of drafts verified in a window */
-  uint32_t image_tokens_max;   /* the most tokens an image may have; 0: no images */
+  uint32_t image_tokens_max;   /* maximum projected rows per image, excluding row ends; 0: no images */
   uint32_t kv_pages;           /* the KV cache's pages */
   uint32_t pages_per_slot;     /* logical pages a slot can map: the context's, rounded up to a multiple of page_classes */
   double host_read_bytes_per_s; /* the CPU workers' read of the arena at open, bytes a second; 0: not measured */
@@ -347,13 +347,13 @@ ENGINE_API engine_status engine_open(const engine_config *config, engine_info *i
 ENGINE_API engine_status engine_admit(engine_ctx *e, uint32_t slot, const engine_settings *settings, const int32_t *prompt,
                            uint32_t n_prompt);
 
-/* An image, or a pair of a video's frames, in an admitted prompt (docs/spec/MODEL_VISION.md). Its block of
- * grid_h * grid_w / 4 tokens starts at prompt index first; the prompt holds the image token there, or the video token
- * for a pair of frames. pixels: grid_h x grid_w patches in the encoder's order (merge windows row-major, each window's
- * four patches row-major), each frames x 768 bytes of 8-bit RGB, frame, channel, row, column. */
+/* At prompt index first, grid_h / 2 rows of grid_w / 2 image or video tokens (docs/spec/MODEL_VISION.md).
+ * Qwen: contiguous, 16-pixel patches (768 bytes/frame). Nano: image token 10 only, 14-pixel patches (588
+ * bytes/frame); each row also ends in token 12, or 13 for the last row. pixels: grid_h x grid_w patches in
+ * row-major merge windows, each window's four patches row-major, each patch frame, channel, row, column of RGB8. */
 typedef struct {
   uint32_t first;
-  uint32_t grid_h, grid_w;     /* in patches of 16 pixels, both even */
+  uint32_t grid_h, grid_w;     /* in patches, both even */
   uint32_t frames;             /* 1: a still image; 2: a pair of a video's frames (section 6) */
   const uint8_t *pixels;
 } engine_image;
@@ -361,7 +361,7 @@ typedef struct {
 /* Gives an admitted slot the images and frame pairs of its prompt, in order, their blocks apart: they set the positions of every
  * prompt token from the first image on, and the encoder turns each into its block's rows when the prompt reaches
  * it. Copies the pixels, which the engine thread gives the model with admit's reset. Before the slot's first plan, and
- * before restore; at most image_tokens_max tokens an image. */
+ * before restore; at most image_tokens_max projected rows an image. */
 ENGINE_API engine_status engine_admit_images(engine_ctx *e, uint32_t slot, const engine_image *images, uint32_t n);
 
 /* Frees a slot. A slot named in a plan still queued is skipped. */

@@ -363,7 +363,7 @@ No card is kept busy to hold its clock up. In decode both cards stay at 2,400 MH
 | Where | What it holds |
 | --- | --- |
 | Each card's VRAM (`zeMemAllocDevice`) | The card's half of every layer's weights and of each cached expert, its KV pages, draft KV and state heads, its buffers and recorded lists |
-| Pinned host memory (`zeMemAllocHost`) | Each card's streamed target K and V (or small staging buffers when streamed KV lives in reserved huge pages), checkpoints (or a single bounce buffer when checkpoints live in reserved huge pages), what both cards or the CPU read (step plans, the misses' jobs and answers, one-row exchanges and multi-row/prompt/vision exchanges without peer access, [ADR-0080](adr/0080-peer-exchanges-fall-back-to-host-memory.md), the step's n-gram rows, the cards' candidates), and the image encoder's weights (two stages with [ADR-0099](adr/0099-vision-in-spare-pages.md)) |
+| Pinned host memory (`zeMemAllocHost`) | Each card's streamed target K and V (or small staging buffers when streamed KV lives in reserved huge pages), checkpoints (or a single bounce buffer when checkpoints live in reserved huge pages), what both cards or the CPU read (step plans, the misses' jobs and answers, one-row exchanges and multi-row/prompt/vision exchanges without peer access, [ADR-0080](adr/0080-peer-exchanges-fall-back-to-host-memory.md), the step's n-gram rows, the cards' candidates), and the Qwen image encoder's weights (two stages with [ADR-0099](adr/0099-vision-in-spare-pages.md)) |
 | Reserved huge pages (`HostPool`, `--hugepages`) | One pool owns every `MAP_HUGETLB` slab in priority order: the expert arena ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)), the n-gram table or row cache ([ADR-0070](adr/0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md)), target streamed KV, conversation checkpoints ([ADR-0093](adr/0093-hugetlb-host-pool.md)), then optional image weights. KV, checkpoint and image slabs are never imported into Level Zero; they stream through small `zeMemAllocHost` staging and bounce buffers |
 | The expert arena: the engine's own memory, from `mmap` in 1 GiB pieces, in huge pages while the host keeps free 2 MiB blocks; with `--hugepages`, in the host's reserved huge pages while they last ([ADR-0066](adr/0066-the-arena-may-take-reserved-huge-pages.md)) | Every expert no card caches, each in one place. The CPU reads it for misses and copies from it for short prompt chunks, and the copy engines read it in place for longer chunks and swaps. The driver cannot move this memory under the host's reclaim, and it counts against the engine's cgroup ([ADR-0035](adr/0035-the-arena-in-the-engines-own-memory.md); [known limits](../README.md#known-limits)) |
 | RAM | The n-gram rows already read, in a cache of 1,048,576 rows; or the whole n-gram table, when the host has room for it ([ADR-0057](adr/0057-the-engine-reads-the-host-it-runs-on.md)). With `--hugepages` and `--ngram-ram auto`, the reserved huge pages the arena leaves at its largest hold the table, its first part when the rest fits the host's memory, or else a cache of as many rows as they hold ([ADR-0070](adr/0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md)) |
@@ -375,6 +375,11 @@ knowing.
 With `--hugepages` and the CMake option `ENGINE_STREAM_VISION_WEIGHTS=ON`, both Qwen models can keep packed
 image matrices in up to one spare GiB after all other reservations. Two pinned slots feed all cards.
 The default build, or a load without enough spare pages, pins all stages. Both paths pack once at load.
+
+With the same switches, [Nano's host encoder](adr/0113-nano-image-rows.md) can take up to four spare GiB.
+It reads the slab directly and falls back to ordinary host memory. The plan allows 4 GiB of host memory even
+with reserved pages: an *estimate* from the [BF16 tensor inventory](model/nemochonk_inventory.md) plus
+one image's intermediate matrices and the pinned prompt rows.
 
 Everything on the cards and in pinned host memory is allocated when the engine loads or wakes. A request takes only a
 slot, pages and checkpoints from pools that already exist. Python's memory plan (`engine/memory_plan.py`) checks
@@ -781,7 +786,7 @@ arena, two layers ahead. That streaming is most of a short chunk's time, and pro
 ([ADR-0017](adr/0017-scheduling-several-requests.md), item 2). On one card, in a chunk of 1,024 rows or fewer, the CPU
 computes the uncached experts that three rows or fewer picked, in place of copying them
 ([ADR-0072](adr/0072-on-one-card-the-cpu-computes-a-short-chunks-rarest-experts.md)); otherwise it computes nothing for a
-prompt. An image's encoder
+prompt. The Qwen image encoder
 runs just before the chunk that holds the image's tokens. Its weights stream through the prompt path's staging slots,
 so it holds no VRAM of its own ([ADR-0031](adr/0031-images-through-the-prompt-path.md)).
 [DEVELOPING.md](DEVELOPING.md#how-a-prompt-chunk-runs) gives the kernels.

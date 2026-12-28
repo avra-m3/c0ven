@@ -1,4 +1,4 @@
-"""Plan Nano text weights and the optional MTP layer for safetensors and GGUF."""
+"""Plan Nano text weights, optional MTP and a host image encoder for safetensors and GGUF."""
 
 from __future__ import annotations
 
@@ -6,9 +6,10 @@ import json
 from dataclasses import replace
 from pathlib import Path
 
+import protocol
 from engine.api.interface import PAGE_CELLS, OpenConfig, Tensor
 from engine.gguf_files import first_shard
-from engine.memory_plan import MemoryPlan, PlanError, PlanOptions
+from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions
 from engine.models import effective_cpu_workers
 from engine.models.nemochonk.gguf import gguf_draft
 from engine.models.nemochonk.memory import MAX_CONTEXT, memory_plan, model_memory
@@ -103,7 +104,7 @@ def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> Chec
 
 
 def vision_file(model: Path) -> None:
-    """The text loader excludes the embedded vision tensors."""
+    """Vision is opt-in: point --vision at the indexed checkpoint to reserve host memory."""
     return None
 
 
@@ -147,6 +148,9 @@ def open_config(
         raise PlanError(f"{model}: {exc}") from exc
     if options.context == 0:
         options = replace(options, context=memory.trained_context)
+    if options.vision:
+        # Estimate: the BF16 inventory plus the largest prompt and image buffers, including the ordinary page fallback.
+        options = replace(options, host_working=options.host_working + 4 * GIB)
     mp = memory_plan(memory, options, prompt_chunk=_prompt_chunk)
     limit = mp.ordinary_host_limit if options.hugetlb_pool is not None else None
     config = build_open_config(
@@ -162,5 +166,6 @@ def open_config(
         prompt_chunk=_prompt_chunk(mp.options.context),
         private_prefix_tail=draft is not None,
         routing_profile=routing_profile(mp, table),
+        vision_budget=4 * GIB if options.vision else 0,
     )
-    return config, mp
+    return replace(config, image_layout=protocol.ROW_IMAGE_LAYOUT), mp

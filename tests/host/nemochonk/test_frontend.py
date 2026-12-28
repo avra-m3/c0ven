@@ -1,4 +1,4 @@
-"""Nano's text chat over HTTP, with byte tokens and a fake engine."""
+"""Nano's chat over HTTP, with byte tokens and a fake engine."""
 
 import json
 import os
@@ -15,6 +15,7 @@ from frontend.model import load
 from frontend.template import Conversation, TekkenTemplate
 from frontend.tokenizer import decode, encode, from_json
 from tests.helpers import FakeEngine, open_config
+from tests.host.test_images import png
 from tests.host.test_scheduler import make
 
 MODEL = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
@@ -32,6 +33,7 @@ def _checkpoint(root: Path, size: int) -> Path:
         "[IMG]",
     ]
     controls[32] = "[ARGS]"
+    controls[12:14] = ["[IMG_BREAK]", "[IMG_END]"]
     controls[17:19] = ["[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"]
     controls[34:38] = ["[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"]
 
@@ -104,6 +106,26 @@ def test_nano_chat(checkpoint: Path):
         assert engine.prompts[0] == [1, 36, *settings, 37, 3, *encode(model.tokenizer, text), 4]
         assert engine.prompts[0].count(4) == 1
         assert 2 not in engine.prompts[0]
+
+
+def test_nano_image(checkpoint: Path):
+    model = load(checkpoint)
+    engine = FakeEngine(model.tokenizer, image_tokens_max=1024, eos="</s>")
+    url = "data:image/png;base64," + b64encode(png(56, 56)).decode()
+    content = [{"type": "text", "text": "[IMG]"}, {"type": "image_url", "image_url": {"url": url}}]
+    messages = [{"role": "user", "content": content}]
+    with TestClient(create_app(model, engine)) as client:
+        arch = client.get("/v1/models").json()["data"][0]["architecture"]
+        assert arch["input_modalities"] == ["text", "image"]
+        reply = client.post("/v1/chat/completions", json={"messages": messages})
+        assert reply.status_code == 200, reply.text
+        (im,) = engine.images[0]
+        assert (im.grid_h, im.grid_w, len(im.pixels)) == (4, 4, 4 * 4 * 588)
+        assert engine.prompts[0][im.first : im.first + 6] == [10, 10, 12, 10, 10, 13]
+        assert engine.prompts[0].count(10) == 4
+        engine.image_tokens_max = 0
+        reply = client.post("/v1/chat/completions", json={"messages": messages})
+        assert reply.status_code == 400
 
 
 def test_nano_history_and_literal_output(checkpoint: Path):

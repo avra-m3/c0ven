@@ -32,6 +32,11 @@ class Model:
     arch: str = ""
     """The GGUF's `general.architecture`, passed to the engine so it need not read the header again."""
 
+    @property
+    def image_layout(self) -> protocol.ImageLayout:
+        """The patch geometry and prompt layout expected by this model."""
+        return protocol.ROW_IMAGE_LAYOUT if isinstance(self.template, TekkenTemplate) else protocol.IMAGE_LAYOUT
+
 
 SHARD = re.compile(r"^(?P<stem>.*)-\d{5}-of-(?P<count>\d{5})\.gguf$")
 """A split GGUF's file name. Only the first shard holds the metadata. The engine has its own copy

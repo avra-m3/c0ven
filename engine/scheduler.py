@@ -294,9 +294,9 @@ class Scheduler:
                 return f"image {i}: {exc}"
             if im.tokens > self.facts.image_tokens_max:
                 return f"image {i} has {im.tokens} tokens, more than {self.facts.image_tokens_max}"
-            if im.first < end or im.first + im.tokens > len(prompt):
+            if im.first < end or im.first + im.span > len(prompt):
                 return f"image {i}: its tokens at {im.first} are out of order or past the prompt"
-            end = im.first + im.tokens
+            end = im.first + im.span
         return None
 
     def cancel(self, rid: int) -> list[protocol.Event]:

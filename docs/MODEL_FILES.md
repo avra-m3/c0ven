@@ -272,7 +272,8 @@ The [inventory](model/nemochonk_inventory.md) lists the tensors.
 - It runs on one or two cards. The draft layer is used on two cards only; one card decodes one token a step.
 - `--context` is a multiple of 4 up to 131,072, which is also the default.
 - KV stays on the cards without a host copy. A checkpoint can spill to the [disk tier](CACHING.md#the-disk-tier).
-- It reads text only. The engine does not load the checkpoint's image weights.
+- To read still images, add `--engine-arg=--vision=/models/Nano`, with the path to the indexed checkpoint.
+  The [encoder](spec/MODEL_VISION.md#nano) runs on the CPU. Without that option the image weights stay on disk.
 - The built-in template uses Tekken v15 controls for tools and reasoning. It accepts `low`, `high` (default) and
   `max`. With [thinking disabled](API.md#reasoning-effort), the prompt sets `low` and ends in an empty
   `[THINK][/THINK]` block. This asks for an immediate answer. If the model opens another reasoning block, its

@@ -676,7 +676,8 @@ struct engine_ctx {
     // A decode step takes no cell of an image's block: such a piece goes by the prompt path.
     bool image = false;
     for (const SlotImage &im : sl.images)
-      image |= im.first < pos0 + n && im.first + (im.grid_h / 2) * (im.grid_w / 2) > pos0;
+      image |= im.first < pos0 + n &&
+               im.first + engine::image_span(image_shape, im.frames, im.grid_h, im.grid_w) > pos0;
     pi.windowed = n <= window && !image;
     pi.restart = sl.windows_end != pos0;
     if (drafter) pi.draft_rows = drafter->prompt_suffix(n, left - n);
@@ -1664,19 +1665,19 @@ engine_status engine_admit_images(engine_ctx *e, uint32_t slot, const engine_ima
   for (uint32_t i = 0; i < n; i++) {
     const engine_image &im = images[i];
     const uint64_t tokens = engine::image_block_tokens(sh, im.frames, im.grid_h, im.grid_w);
+    const uint64_t span = engine::image_span(sh, im.frames, im.grid_h, im.grid_w);
     if (!im.pixels || !tokens || tokens > e->info.image_tokens_max || im.first < end ||
-        im.first + tokens > sl.prompt.size()) {
+        im.first + span > sl.prompt.size()) {
       e->error = "image " + std::to_string(i) + ": out of range, out of order, too large or not 1 or 2 frames";
       return ENGINE_BAD_ARGUMENT;
     }
-    const int32_t pad = im.frames == 1 ? sh.image_token : sh.video_token;
-    for (uint64_t t = im.first; t < im.first + tokens; t++)
-      if (sl.prompt[t] != pad) {
+    for (uint32_t irow = 0; irow < span; ++irow)
+      if (sl.prompt[im.first + irow] != engine::image_token_at(sh, im.frames, im.grid_h, im.grid_w, irow)) {
         e->error = "image " + std::to_string(i) + ": the prompt's block is not " +
                    (im.frames == 1 ? "image" : "video") + " tokens";
         return ENGINE_BAD_ARGUMENT;
       }
-    end = (uint32_t)(im.first + tokens);
+    end = (uint32_t)(im.first + span);
     auto px = std::make_shared<const std::vector<uint8_t>>(im.pixels,
                                                            im.pixels + engine::image_bytes(sh, tokens, im.frames));
     ims.push_back({im.first, im.grid_h, im.grid_w, im.frames, px});

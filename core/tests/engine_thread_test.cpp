@@ -386,6 +386,34 @@ void test_checkpoint_busy_blocks_drop_and_sleep() {
 
 // Exceeding ENGINE_MAX_CARDS fails loudly with the card-limit message, and up to ENGINE_MAX_CARDS cards carry all
 // per-card fields across open, sleep and wake.
+void test_row_images() {
+  struct RowModel final : FakeModel {
+    using FakeModel::FakeModel;
+    uint32_t image_tokens_max() const override { return 4; }
+    ImageShape image_shape() const override { return {10, kNoToken, 588, 2, 12, 13, 110}; }
+  };
+  engine_config c{};
+  c.model_path = "row";
+  c.slots = 1;
+  c.max_ctx = 64;
+  engine_ctx *e = nullptr;
+  auto opener = [](const std::string &, const Options &o) -> std::unique_ptr<Model> {
+    return std::make_unique<RowModel>(o);
+  };
+  EXPECT(open_engine(&c, nullptr, &e, opener) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
+  std::vector<uint8_t> pixels(4 * 4 * 588);
+  const engine_image im{1, 4, 4, 1, pixels.data()};
+  admit(e, 0, {1, 10, 10, 12, 10, 10, 13}, 1);
+  EXPECT(engine_admit_images(e, 0, &im, 1) == ENGINE_OK, "four patches, six tokens: %s", engine_last_error(e));
+  EXPECT(engine_release(e, 0) == ENGINE_OK, "release");
+  admit(e, 0, {1, 10, 10, 10, 10, 10, 13}, 1);
+  EXPECT(engine_admit_images(e, 0, &im, 1) == ENGINE_BAD_ARGUMENT, "missing row break");
+  EXPECT(engine_release(e, 0) == ENGINE_OK, "release");
+  admit(e, 0, {1, 10, 10, 12, 10, 10}, 1);
+  EXPECT(engine_admit_images(e, 0, &im, 1) == ENGINE_BAD_ARGUMENT, "missing end");
+  engine_close(e);
+}
+
 void test_multi_card_abi() {
   engine_config c{};
   c.model_path = "fake";
@@ -440,6 +468,7 @@ int main() {
   test_private_prefix_tail();
   test_disk_files_check_layout();
   test_checkpoint_busy_blocks_drop_and_sleep();
+  test_row_images();
   test_multi_card_abi();
   std::printf("engine_thread_test: ok\n");
   return 0;

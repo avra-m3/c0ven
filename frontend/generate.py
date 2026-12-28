@@ -139,17 +139,25 @@ def render(model: Model, request: Request, image_tokens_max: int = 0) -> Prompt:
     if (request.images or request.videos) and not image_tokens_max:
         raise BadRequest("this engine reads no images or videos")
     try:
-        prepared = [prepare(raw, image_tokens_max) for raw in request.images]
+        if request.videos and not model.image_layout.video:
+            raise BadRequest("this model does not read video")
+        prepared = [prepare(raw, image_tokens_max, model.image_layout) for raw in request.images]
         videos = [video.prepare(raw, image_tokens_max) for raw in request.videos]
     except ImageError as exc:
         raise BadRequest(str(exc)) from None
     try:
         if isinstance(model.template, TekkenTemplate):
-            if prepared or videos:
-                raise BadRequest("Nano accepts only text")
             ids, thinking = model.template.prompt(request.conversation)
-            return Prompt(decode(model.tokenizer, ids), ids, thinking)
+            placed: list[PromptImage] = []
+            if prepared:
+                controls = tuple(_pad(model, tag) for tag in ("[IMG]", "[IMG_BREAK]", "[IMG_END]"))
+                if controls != (10, 12, 13):
+                    raise BadRequest("unexpected Tekken image controls")
+                ids, placed = expand(ids, controls[0], prepared, row_ends=(controls[1], controls[2]))
+            return Prompt(decode(model.tokenizer, ids), ids, thinking, placed)
         text = model.template.render(request.conversation)
+    except ImageError as exc:
+        raise BadRequest(str(exc)) from None
     except TemplateFailed as exc:
         raise BadRequest(f"the chat template refused the conversation: {exc}") from None
     if videos:

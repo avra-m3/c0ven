@@ -3,6 +3,7 @@
 // (ADR-0061) or the parameters beside indexed safetensors.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -54,7 +55,7 @@ struct Options {
   // The arena's pieces from the host's reserved huge pages (vm.nr_hugepages) while they last, then as anon_arena's:
   // pages the kernel never moves, so it never stops a card to bind one again. Needs anon_arena.
   bool hugetlb_arena = false;
-  bool hugetlb_vision = false;  // up to 1 GiB after the other reservations
+  bool hugetlb_vision = false;  // after the other reservations, up to the encoder budget
   bool ngram_in_ram = false;                // the whole n-gram table in RAM
   // Bytes of the host's reserved huge pages for the n-gram table: with ngram_in_ram its first part, without it the row
   // cache (models/shared/qwen-family/ngram.h). A multiple of the huge page size; 0: none.
@@ -136,19 +137,35 @@ struct ImageShape {
   int32_t video_token = kNoToken;
   uint32_t patch_bytes = 0;  // one frame of one patch, 8-bit RGB
   uint32_t merge = 1;
+  int32_t row_break = kNoToken, image_end = kNoToken;  // optional row terminators
+  uint32_t grid_max = 0;  // patch limit per side; zero: only the token limit applies
 };
 
-// Whether tok is the shape's image or video token.
+// Exclude all media controls from repetition penalties and prompt lookups.
 inline bool is_media(const ImageShape &sh, int32_t tok) {
-  return tok != kNoToken && (tok == sh.image_token || tok == sh.video_token);
+  return tok != kNoToken && (tok == sh.image_token || tok == sh.video_token || tok == sh.row_break || tok == sh.image_end);
 }
 
-// The tokens of the block of an image of grid_h x grid_w patches and frames frames; 0 when the shape cannot hold it: a
-// side not a multiple of merge, or frames not 1, or 2 with a video token.
+// Number of projected rows, excluding delimiters. Zero for a grid or frame count the shape cannot hold.
 inline uint64_t image_block_tokens(const ImageShape &sh, uint32_t frames, uint32_t grid_h, uint32_t grid_w) {
+  if (sh.grid_max && std::max(grid_h, grid_w) > sh.grid_max) return 0;
   if (grid_h % sh.merge || grid_w % sh.merge || (frames != 1 && !(frames == 2 && sh.video_token != kNoToken)))
     return 0;
   return (uint64_t)(grid_h / sh.merge) * (grid_w / sh.merge);
+}
+
+// Prompt length includes any row terminators, which keep their ordinary token embeddings.
+inline uint64_t image_span(const ImageShape &sh, uint32_t frames, uint32_t grid_h, uint32_t grid_w) {
+  const auto n = image_block_tokens(sh, frames, grid_h, grid_w);
+  return n && sh.row_break != kNoToken ? n + grid_h / sh.merge : n;
+}
+
+inline int32_t image_token_at(const ImageShape &sh, uint32_t frames, uint32_t grid_h, uint32_t grid_w, uint32_t i) {
+  if (sh.row_break != kNoToken) {
+    const uint32_t stride = grid_w / sh.merge + 1;
+    if ((i + 1) % stride == 0) return (i + 1) / stride == grid_h / sh.merge ? sh.image_end : sh.row_break;
+  }
+  return frames == 1 ? sh.image_token : sh.video_token;
 }
 
 // The bytes of Image::pixels for an image of that many tokens and frames.
@@ -156,7 +173,7 @@ inline uint64_t image_bytes(const ImageShape &sh, uint64_t tokens, uint32_t fram
   return tokens * sh.merge * sh.merge * sh.patch_bytes * frames;
 }
 
-// An image in a slot's prompt (docs/spec/MODEL_VISION.md): its block of (grid_h / merge) (grid_w / merge) tokens
+// An image in a slot's prompt (docs/spec/MODEL_VISION.md): its block of image_span(...) tokens
 // starts at prompt index first; grid_h and grid_w are its size in patches; frames is 2 for a pair of video frames.
 // pixels: its patches in the encoder's order (section 2.2), each frames x patch_bytes bytes of 8-bit RGB, frame,
 // channel, row, column; null when only the positions are wanted.
@@ -195,7 +212,7 @@ class Model {
   // The images of the prompt a slot reads, in order, their blocks apart. The pixels are read when the first prompt
   // chunk that holds part of an image's block runs, so they must live until then. Throws for an image it refuses.
   virtual void set_images(uint32_t slot, const Image *images, uint32_t n) = 0;
-  // The most tokens an image may have: 0 when the model reads no images.
+  // The most projected rows an image may have: 0 when the model reads no images.
   virtual uint32_t image_tokens_max() const = 0;
   virtual ImageShape image_shape() const = 0;
 

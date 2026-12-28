@@ -200,10 +200,34 @@ class Gen:
 
 
 @dataclass(frozen=True, slots=True)
+class ImageLayout:
+    """An image's RGB patch side in pixels, optional row terminators and support for two-frame patches.
+    One output row merges each two-by-two window. Both processes select the layout from the model.
+    """
+
+    side: int = 16
+    row_ends: bool = False
+    video: bool = True
+
+    @property
+    def patch_bytes(self) -> int:
+        """Bytes in one frame of a channel-first RGB patch."""
+        return 3 * self.side**2
+
+    def span(self, grid_h: int, grid_w: int) -> int:
+        """Length of the prompt block, including row terminators, for an even grid in patches."""
+        return (grid_h // 2) * (grid_w // 2 + self.row_ends)
+
+
+IMAGE_LAYOUT = ImageLayout()
+ROW_IMAGE_LAYOUT = ImageLayout(14, row_ends=True, video=False)
+
+
+@dataclass(frozen=True, slots=True)
 class Img:
     """An image, or a pair of a video's frames, of request rid's prompt (docs/spec/MODEL_VISION.md): its block of
-    grid_h * grid_w / 4 tokens starts at prompt index `first`; the file at `path` holds grid_h x grid_w patches of
-    `frames` x 768 bytes in the encoder's order. `frames` is 1 for a still image, 2 for a frame pair."""
+    tokens starts at prompt index `first`; the file at `path` holds grid_h x grid_w patches of
+    `frames` x ImageLayout.patch_bytes in the encoder's order. `frames` is 1 for a still image, 2 for a frame pair."""
 
     rid: int
     first: int
