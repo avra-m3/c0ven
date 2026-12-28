@@ -632,7 +632,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       record([&](ze::List &q, Lane &d, const Connections &h) {
         h.read(q, n, d.residual, "wide_residual_readout", "norm", d.collapsed, d.norm);
         if (dflash_)
-          dflash_->capture(q, h.card, Dflash::taps.back(), d.norm, n, uint32_t(offset));
+          dflash_->capture(q, h.card, (uint32_t)pattern.size(), d.norm, n, uint32_t(offset));
         else
           q.copy(d.target + offset * E, d.norm, n * hidden_bytes);
       });
@@ -1174,9 +1174,9 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (!weights.draft_experts.empty()) history.resize(o.slots);
     serve_draft = !o.draft_dir.empty();
     if (serve_draft && !draft) {
-      dflash_ = std::make_unique<Dflash>(rt, lib, weights, o);
-      drafter_ = std::make_unique<shared::DflashDrafter>(*dflash_, o.slots, o.max_ctx, V, Dflash::taps,
-                                                         shared::DfFeature::attention_input, 0.5, Dflash::window);
+      dflash_ = std::make_unique<Dflash>(rt, lib, weights, o, pattern, E, V);
+      drafter_ = std::make_unique<shared::DflashDrafter>(*dflash_, o.slots, o.max_ctx, V, dflash_->taps(),
+                                                         shared::DfFeature::attention_input, 0.5, dflash_->window());
     } else if (serve_draft) {
       // Nano::publish() already fills non-terminal prompt pairs, and mapped pages bound each slot.
       shared::MtpPolicy policy{};

@@ -30,6 +30,7 @@ from engine.models.qwen4exp.memory import (
     ple_history_bytes,
 )
 from engine.models.qwen4exp.tensors import TSV_UD_IQ4_XS, Category, TensorTable, from_tsv
+from engine.models.shared.dflash import DflashGeometry, DflashTensors, read_dflash_shapes
 from tests.helpers import plan_options
 
 TABLE = from_tsv()
@@ -171,7 +172,7 @@ def test_a_dflash_safetensors_header(tmp_path: Path):
             "candidate_selector.hidden_projection.weight": [256, 2560],
         },
     )
-    shapes = read_shapes(tmp_path)
+    shapes = read_dflash_shapes(tmp_path)
     assert "candidate_selector.hidden_projection.weight" not in shapes
     assert draft_per_card(shapes, 2) == 2 * 2560 * 12800 + 4 * 2560 + 4096 * 2560 + 2560 * 7680 + 4 * 4 * 2560
 
@@ -326,7 +327,8 @@ def test_the_working_memory_is_the_models_estimate_unless_the_options_give_one()
 
 MEASURED_RESERVE = 512 * 2**20
 """The core's reserve when the figures below were measured, on c0ven 212daad and 05cab3e, with cards of CARD_MEMORY."""
-DFLASH_SHAPES = {f"layers.{n}.self_attn.k_proj.weight": (1024, 2560) for n in range(5)}
+DFLASH = DflashGeometry(2560, 32, 8, 128, 7680, 16, 2048, (5, 15, 25, 35, 45), 248077, False)
+DFLASH_SHAPES = DflashTensors(DFLASH, DFLASH.shapes())
 
 
 @pytest.mark.parametrize(

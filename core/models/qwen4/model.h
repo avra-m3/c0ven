@@ -29,6 +29,7 @@
 #include "models/qwen4/shape.h"
 #include "models/shared/checkpoints.h"
 #include "models/shared/dflash_drafter.h"
+#include "models/shared/dflash_loader.h"
 #include "models/shared/kv_vm.h"
 #include "models/shared/mtp_drafter.h"
 #include "models/shared/qwen-family/groups.h"
@@ -79,15 +80,13 @@ using qwen_family::image_shape_of;
 bool is_dflash_dir(const std::string &dir);
 // The dimensions, mask token and target layers in DFlash 2's config.json.
 struct DfConfig {
-  uint32_t embd, heads, kv_heads, ff;
-  float rope_base;
+  shared::DflashShape shape{};
   int32_t mask_token = 0;                     // the token of a block's rows after its first: mask_token_id
   bool is_causal = false;                     // causal mask within the draft block (config.json is_causal)
-  std::array<uint32_t, DF_LAYERS> attention_inputs{};  // mixer inputs of the blocks after target_layer_ids
+  std::vector<uint32_t> attention_inputs{};  // mixer inputs of the blocks after target_layer_ids
   void check_target_layers(uint32_t layers) const;
 };
-// dir's config.json, checked against the sizes the drafter's kernels are built for (layout.h). Throws when the
-// file is missing or a size differs.
+// Throws for missing or incompatible draft metadata.
 DfConfig read_df_config(const std::string &dir);
 // The BF16 words of one of the drafter's tensors, from dir's model.safetensors. Throws when the tensor is missing,
 // is not BF16 or does not hold `elements` words. For tests: a load reads the file once (dflash.cpp).
@@ -138,7 +137,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void mtp_start(uint32_t slot, uint32_t first) override;
   DfCandidates df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blocks, uint32_t nblocks);
   void df_start(uint32_t slot, uint32_t first) override;
-  // For tests: card 0's features of the last decode step's row r (DF_FEAT bf16 values), and the last block pass's
+  // For tests: card 0's features of the last decode step's row r (one BF16 vector per tap), and the last block pass's
   // final normed rows the head read, each block's after its first (STEP_MAX_ROWS x embd).
   std::vector<uint16_t> df_features(uint32_t row);
   std::vector<float> df_hidden();
@@ -390,7 +389,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::vector<std::unique_ptr<HostLayer>> host_layers_;
   float *handoff_host_ = nullptr;   // [ngroups - 1][STEP_MAX_ROWS][hc_dim()] decode handoff fallback
   float *phandoff_host_ = nullptr;  // [tmax_][hc_dim()] prompt handoff fallback
-  uint16_t *df_feat_host_ = nullptr;  // [STEP_MAX_ROWS][DF_FEAT] decode DFlash 2 target features across groups
+  uint16_t *df_feat_host_ = nullptr;  // [STEP_MAX_ROWS][feat_dim] decode DFlash 2 target features across groups
   bool host_poll_ = true;     // cards support EU polling of host-written decode completion flags
   bool copy_2d_arena_ = true;  // cards support 2D copy_rows over host arena strides above 256 KiB
   std::vector<uint32_t> miss_layers_;       // layers split on host events when !host_poll_
@@ -452,7 +451,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   DfConfig dfc_{};  // with df_on_
   DraftPlan *dfcplan_ = nullptr, *dfbplan_ = nullptr;
   float *dfembed_ = nullptr;
-  float *dfex_ = nullptr;  // the exchanges' partial sums, [2 DF_LAYERS][card][STEP_MAX_ROWS][embd]
+  float *dfex_ = nullptr;  // the exchanges' partial sums, [2 layers][card][STEP_MAX_ROWS][embd]
   uint32_t *dtop_idx_ = nullptr, *dtop_n_ = nullptr;
   float *dtop_val_ = nullptr;
   std::unique_ptr<ze::EventPool> devents_;

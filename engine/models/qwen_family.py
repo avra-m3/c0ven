@@ -27,7 +27,7 @@ from engine.models.qwen4exp.draft import (
 )
 from engine.models.qwen4exp.tensors import Category, FileTensor, LayerKind, TensorTable, from_gguf_cached
 from engine.models.qwen_checkpoint import checkpoint
-from engine.models.shared.dflash import find_dflash_dir
+from engine.models.shared.dflash import DflashTensors, find_dflash_dir
 from engine.models.shared.open_config import build_open_config
 from engine.safetensors import is_safetensors
 
@@ -449,6 +449,7 @@ def model_memory(
     widths: Sequence[int] = (),
     replicate_ple_history: bool = False,
     dflash_value_bytes: int = F32,
+    dflash_prompt: bool = False,
     mtp_expert_bytes: tuple[int, int] | None = None,
     resident_block_bytes: int = 0,
 ) -> ModelMemory:
@@ -457,6 +458,7 @@ def model_memory(
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and
     checkpoints a full PLE history. `dflash_value_bytes` is the size of each DFlash ring element.
+    `dflash_prompt` enables full prompt-window capture and uses taps after the configured layers.
     A positive `resident_block_bytes` enables full KV residency for a single group and gives the VM block size
     for its expert cache. Raise ValueError for an unsupported card count."""
     if not 1 <= cards <= MAX_CARDS:
@@ -483,6 +485,29 @@ def model_memory(
         (1536 * MIB if "fc.weight" in shapes else 2048 * MIB) if shapes else 0
     )
     groups = plan_groups(cards, card_vram, table.layers, head_draft, widths_use)
+    df = shapes.geometry if isinstance(shapes, DflashTensors) else None
+    if df is not None:
+        df.check_cards(groups[-1].w)
+        if df.embd != table.field(f"{table.architecture}.embedding_length") or df.mask >= table.vocab:
+            raise ValueError("DFlash 2 hidden_size or mask_token_id is incompatible with this target")
+        if df.targets[-1] + int(dflash_prompt) >= table.layers:
+            raise ValueError("DFlash 2 target_layer_ids exceed the decoder's readouts")
+        if df.causal and not dflash_prompt:
+            raise ValueError("Flash-Next DFlash 2 does not support causal draft blocks")
+
+    def draft_working(o: PlanOptions, rows: int, w: int, *, last: bool) -> int:
+        if not o.draft or not last:
+            return 0
+        ring = o.slots * kv_per_slot(shapes, o.context, w, dflash_value_bytes)
+        if df is None:
+            return ring
+        scratch = df.step_bytes(w)
+        if dflash_prompt:
+            # P.ub reuses two FP32 and one BF16 target vectors. The KV product can also outgrow region B.
+            scratch += rows * max(0, 2 * df.features - (2 * F32 + FP16) * df.embd)
+            scratch += rows * F32 * max(0, 2 * (df.kv_heads // w) * df.dim - df.embd)
+        return ring + scratch
+
     # Each rank holding layer 1 keeps the full history, even when the group splits its weights.
     ple_copies = cards if replicate_ple_history else sum(g.w for g in groups if g.l0 <= 1 < g.l1)
     checkpoint_bytes = kinds.count(LayerKind.DELTANET) * gdn_state + ple_copies * ple_state
@@ -504,7 +529,7 @@ def model_memory(
             rows = min(PROMPT_CHUNK, o.context // 64 * 64)
             by_context = (rows + fp16_kv) * o.context // cards
             by_pool = (attention * pooled_key + split_key) * pool // cards
-            drafter = o.slots * (kv_per_slot(shapes, o.context, cards, dflash_value_bytes) if o.draft else 0)
+            drafter = draft_working(o, rows, cards, last=True)
             return (
                 by_context
                 + by_pool
@@ -589,7 +614,7 @@ def model_memory(
             g_idx = card_attn[d] * _q8(key_values) // w
             by_context = (rows + fp16_kv) * o.context // w
             by_pool = (card_attn[d] * pooled_key + split_key) * pool // w
-            drafter = o.slots * (kv_per_slot(shapes, o.context, w, dflash_value_bytes) if (o.draft and is_last) else 0)
+            drafter = draft_working(o, rows, w, last=is_last)
             g_dkv_planned = draft_kv // w if is_last else 0
             out.append(by_context + by_pool + drafter - o.slots * g_dkv_planned - g_idx * (o.slots * o.context - pool))
         return tuple(out)
