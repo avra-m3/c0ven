@@ -1,4 +1,5 @@
 // The BF16 tower at a small width, and a piece crossing a row terminator.
+#include "cpu/features.h"
 #include "models/nemochonk/vision.h"
 #include "test_util.h"
 
@@ -26,6 +27,17 @@ int main() {
   EXPECT(piece == std::vector<int>({1, 2, -1, 3, 4}), "separator must keep its embedding");
 
   Pixtral t;
+  std::vector<uint8_t> input(8 * Pixtral::pixels);
+  engine::Pool pool(2);
+  t.width = 0;
+  try {
+    t.encode(input.data(), 2, 4, pool);
+    EXPECT(false, "zero width");
+  } catch (const std::invalid_argument &) {
+  }
+
+  if (const auto missing = engine::missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
+    return test::skip("the CPU lacks " + missing + ", which the tests' ggml build uses");
   t.width = t.output = t.hidden = 4;
   t.heads = 1;
   const auto one = ggml_fp32_to_bf16(1.f);
@@ -42,9 +54,7 @@ int main() {
   t.merger = merge;
   t.in = t.out = id;
   t.layers.push_back({scale, id, id, id, id, scale, id, id, id});
-  std::vector<uint8_t> input(8 * Pixtral::pixels);
   for (size_t i = 0; i < input.size(); ++i) input[i] = uint8_t(57 * i + 98);
-  engine::Pool pool(2);
   const auto rows = t.encode(input.data(), 2, 4, pool);
   // NumPy float64, BF16-rounded dot inputs. Complex RoPE angles y and x/100.
   const float want[] = {-.109375f, 1.4140625f, .06347656f, 1.78125f, 1.859375f, .27539062f, -.16601562f, .7421875f};
@@ -83,10 +93,4 @@ int main() {
   vision.clear();
   vision.place(0, 5, 2, 1, true, check);
   EXPECT(copies == 4, "wrong number of copies");
-  t.width = 0;
-  try {
-    t.encode(input.data(), 2, 4, pool);
-    EXPECT(false, "zero width");
-  } catch (const std::invalid_argument &) {
-  }
 }
