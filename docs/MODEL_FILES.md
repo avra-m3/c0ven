@@ -278,7 +278,7 @@ For either target format, put the [Nano DFlash 2](https://huggingface.co/tlwu/Ne
 Use `--engine-arg=--draft-dir=/path/to/dflash` for another directory. It takes precedence over MTP.
 The [verifier](adr/0116-nano-dflash.md) takes up to seven proposals per block. The target scores every proposal. The drafter uses the target's output head and the [DFlash 2 selector](#the-dflash-2-drafter).
 
-Without DFlash, two cards use a GGUF's embedded NextN block or look for a companion named `mtp-` followed by the
+Without DFlash, the [last group](OPTIONS.md#card-groups) can use a GGUF's embedded NextN block or look for a companion named `mtp-` followed by the
 target file name. For a split target such as `model-00001-of-00002.gguf`, the engine checks `mtp-model.gguf`
 before a matching set of `mtp-` shards. For another location, pass `--engine-arg=--draft-dir=/path/to/mtp-model.gguf`.
 Use `--no-draft` to load only the target.
@@ -304,10 +304,10 @@ beside the GGUF text model. The server loads that exact file name automatically.
 The [encoder](spec/MODEL_VISION.md#nano) runs on the CPU. Use `--engine-arg=--no-vision` to skip the encoder
 and its host memory allowance.
 
-- The built-in MTP layer needs two cards. Without a compatible drafter, Nano decodes one token a step.
+- The built-in MTP layer runs on one rank or a pair. Without a compatible drafter, Nano decodes one token a step.
 - `--context` is a multiple of 4 up to the smaller of the checkpoint limit and 1,048,576.
   A separate MTP file can lower this limit. The default rounds down to a whole page. A smaller context leaves room for more experts.
-- KV stays on the cards without a host copy. A checkpoint can spill to the [disk tier](CACHING.md#the-disk-tier).
+- The [KV pool](OPTIONS.md) can stream keys, values and index keys from host memory. A checkpoint can spill to the [disk tier](CACHING.md#the-disk-tier).
 - The built-in template uses Tekken v15 controls for tools and reasoning. It accepts `low`, `high` (default) and
   `max`. A request for `medium` maps to `high`. Chat Completions keeps system and developer messages in order.
   Tools and settings follow any initial system messages. With [thinking disabled](API.md#reasoning-effort),

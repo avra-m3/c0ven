@@ -22,7 +22,7 @@ def test_checkpoint_layers_and_experts(tmp_path: Path, monkeypatch: pytest.Monke
 def test_planning_cards():
     found: ModelSetup = setup
     assert model_module("nemochonk") is found
-    assert [found.planning_cards(n) for n in (0, 1, 2, 8)] == [0, 1, 2, 2]
+    assert [found.planning_cards(n) for n in (0, 1, 2, 8)] == [0, 1, 2, 8]
 
 
 def test_profile_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
