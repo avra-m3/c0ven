@@ -413,7 +413,7 @@ class NativeEngine:
     def open(self, config: OpenConfig) -> EngineFacts:
         """Load the files and plan in config and return the core's capacities. Call close before opening again.
 
-        EngineError reports invalid limits (INVALID_ARGUMENT), routing profile I/O (IO) or a core failure.
+        EngineError reports invalid limits or model files (INVALID_ARGUMENT), I/O (IO) or a core failure.
         """
         if self._info is not None:
             raise EngineError(ErrorCode.WRONG_STATE, "already open")
@@ -427,6 +427,13 @@ class NativeEngine:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "prompt_chunk must be a uint32 multiple of 64")
         if not 0 <= config.draft_max <= 7:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "draft_max must be between 0 and 7")
+        if config.prepare is not None:
+            try:
+                config = config.prepare(config)
+            except OSError as exc:
+                raise EngineError(ErrorCode.IO, f"preparing model: {exc}") from exc
+            except ValueError as exc:
+                raise EngineError(ErrorCode.INVALID_ARGUMENT, f"preparing model: {exc}") from exc
         self._model_path = config.shard_paths[0].encode()
         c = abi.CConfig()
         c.model_path = self._model_path

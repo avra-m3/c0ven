@@ -23,7 +23,7 @@ ARCH = "qwen4exp"
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m tools.plan", description=(__doc__ or "").splitlines()[0])
-    p.add_argument("--model", type=Path, help="the GGUF file (any shard), or Nano's checkpoint directory")
+    p.add_argument("--model", type=Path, help="a GGUF shard or indexed safetensors checkpoint")
     p.add_argument("--arch", help=f"the architecture; default: the --model file's, else {ARCH}")
     p.add_argument("--slots", type=int, default=1)
     p.add_argument("--context", type=int, default=0, help="tokens per slot; default: the model's context length")
