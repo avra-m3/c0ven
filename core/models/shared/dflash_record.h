@@ -17,7 +17,7 @@ struct DflashRecorder {
 
   // The caller copies the plan and prepares feat (context) or h (block). Block leaves packed head rows in hn.
   // Exchange either through staged host memory or through local and remote ping-pong buffers. A single card
-  // without staged memory reuses the convolution scratch. The first 2 * shape.layers * cards events are exchanges.
+  // reuses the convolution scratch. The first 2 * shape.layers * cards events are exchanges.
   template <class RingT>
   void record(ze::List &list, DflashCardBuffers<RingT> &buffers, uint32_t width, bool block,
               ze::EventPool &events, float *staged, float *local = nullptr, float *remote = nullptr) const;
