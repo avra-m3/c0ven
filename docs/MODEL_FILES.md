@@ -295,7 +295,9 @@ and its host memory allowance.
   A separate MTP file can lower this limit. The default rounds down to a whole page. A smaller context leaves room for more experts.
 - KV stays on the cards without a host copy. A checkpoint can spill to the [disk tier](CACHING.md#the-disk-tier).
 - The built-in template uses Tekken v15 controls for tools and reasoning. It accepts `low`, `high` (default) and
-  `max`. With [thinking disabled](API.md#reasoning-effort), the prompt sets `low` and ends in an empty
+  `max`. A request for `medium` maps to `high`. Chat Completions keeps system and developer messages in order.
+  Tools and settings follow any initial system messages. With [thinking disabled](API.md#reasoning-effort),
+  the prompt sets `reasoning_effort` to `null` and ends in an empty
   `[THINK][/THINK]` block. This asks for an immediate answer. If the model opens another reasoning block, its
   tokens count against the output limit but the server omits them from the reply.
 - `--tokenizer` takes a `tekken.json` with Nano's vocabulary size and control IDs. In a
