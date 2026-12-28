@@ -18,11 +18,11 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   MtpCard &M = *card.mtp;
   const auto &s = *mtp_shape_;
   const auto &split = mtp_split_;
-  auto list = std::make_unique<ze::List>(*rt_, card.c, ze::List::regular);
+  auto list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular);
   ze::List &L = *list;
-  const uint32_t c = card.c, C = ncards_, E = s.target.embd;
-  auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
-  auto q4 = [&](const char *name) { return kernel(c, rows_module(s.module, W), name); };
+  const uint32_t c = card.c, C = card.C, E = s.target.embd;
+  auto common = [&](const char *name) { return kernel(card.dev, rows_module("common", W), name); };
+  auto q4 = [&](const char *name) { return kernel(card.dev, rows_module(s.module, W), name); };
   // The kernels read the plans from the card's copies, as the decode step's do.
   const StepPlan *pl = M.plan, *pr = Wr < W ? M.rest : M.plan;
   const uint32_t *nrows = &M.plan->nrows, *nrest = &pr->nrows;
@@ -35,7 +35,7 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   uint16_t *no_yb = nullptr;
   auto bf16mv = [&](uint32_t width, const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb,
                     const uint32_t *ntok, float *y, ze_event_handle_t signal = nullptr) {
-    L.launch(kernel(c, rows_module("common", width), "mv_xmx_bf16"),
+    L.launch(kernel(card.dev, rows_module("common", width), "mv_xmx_bf16"),
              {Wt, rows, K, K, xb, ntok, y, rows, zero, one, rows, 4u, no_yb}, (rows + 15) / 16, 1, 1, 16 * 4, 1, 1,
              signal);
   };
@@ -101,19 +101,19 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
     uint32_t *nmiss = card.nmiss;  // scratch: the MTP has no misses
     MissJob *nojobs = nullptr;
     L.launch(q4("router"), {card.rl, M.slot_map, card.x, card.ids, card.w, card.slots, nmiss, nojobs, pr}, Wr, 1, 1,
-             lib_->arch(c).vector_sg);
+             lib_->arch(card.dev).vector_sg);
     L.launch(q4("moe_group"), {card.slots, pr, card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
     {
       const uint32_t gqk = quant_block_values(s.gu_type);
       uint32_t gbpr = E / gqk, xs = (uint32_t)a8_bytes(E), per = s.used, K = E;
-      L.launch(kernel(c, mv_module(s.gu_type, 16), "moe_gate_up_g"),
+      L.launch(kernel(card.dev, mv_module(s.gu_type, 16), "moe_gate_up_g"),
                {M.cache, split.slot_bytes, card.groups, card.ngroups, split.ff, gbpr, split.up_off, card.xa8, K, xs, per, card.h,
                 card.grids}, (split.ff + 3) / 4, Wr * s.used, 1, 64);
       L.launch(common("quantize_a8"), {card.h, split.ff, split.ff, Wr * s.used, card.ha8},
                (split.ff / 32 * Wr * s.used + 3) / 4, 1, 1, 64);
       const uint32_t dqk = quant_block_values(s.down_type);
       uint32_t dbpr = split.ff / dqk, stride = (uint32_t)a8_bytes(split.ff);
-      L.launch(kernel(c, mv_module(s.down_type, 4), "moe_down_g"),
+      L.launch(kernel(card.dev, mv_module(s.down_type, 4), "moe_down_g"),
                {M.cache, split.slot_bytes, card.groups, card.ngroups, E, dbpr, split.down_off, card.ha8, split.ff, stride, card.y,
                 card.grids}, (E + 15) / 16, Wr * s.used, 1, 64);
     }
@@ -172,15 +172,19 @@ std::vector<std::vector<Candidate>> Model::run_mtp(const StepIn *rows, uint32_t 
     *mrest_ = *mplan_;
     mrest_->nrows = nkeep;
   }
+  const uint32_t lg = ngroups() - 1, C = last_width();
   for (uint32_t i = 0; i < mevents_->size(); i++) ZE_CHECK(zeEventHostReset((*mevents_)[i]));
   std::vector<ze::List *> lists;
-  for (auto &card : cards_) lists.push_back(chain ? card->mtp->chains.at(W).get() : card->mtp->lists.at(W * 16 + Wr).get());
-  for (uint32_t c = ncards_; c-- > 0;) lists[c]->execute();
-  for (uint32_t c = 0; c < ncards_; c++) lists[c]->synchronize();
+  for (uint32_t c = 0; c < C; c++) {
+    Card &card = group_card(lg, c);
+    lists.push_back(chain ? card.mtp->chains.at(W).get() : card.mtp->lists.at(W * 16 + Wr).get());
+  }
+  for (uint32_t c = C; c-- > 0;) lists[c]->execute();
+  for (uint32_t c = 0; c < C; c++) lists[c]->synchronize();
   std::vector<std::vector<Candidate>> out(Wr ? nkeep : 0);
   for (uint32_t r = 0; r < out.size(); r++) {
     auto &o = out[r];
-    for (uint32_t c = 0; c < ncards_; c++) {
+    for (uint32_t c = 0; c < C; c++) {
       size_t base = ((size_t)c * STEP_MAX_ROWS + r) * opt_.candidates;
       for (uint32_t i = 0; i < mtop_n_[c * STEP_MAX_ROWS + r]; i++) o.push_back({(int32_t)mtop_idx_[base + i], mtop_val_[base + i]});
     }
@@ -240,10 +244,11 @@ std::vector<std::vector<Candidate>> Model::mtp_target_rows(RowSource source, con
     uint32_t end = r + 1;
     while (end < n && from[end] == from[end - 1] + 1) end++;
     for (auto &card : cards_)
-      card->up->copy(card->R + r * H, card->pc->R + from[r] * H, (end - r) * H * sizeof(float));
+      if (card->mtp) card->up->copy(card->R + r * H, card->pc->R + from[r] * H, (end - r) * H * sizeof(float));
     r = end;
   }
-  for (auto &card : cards_) card->up->synchronize();
+  for (auto &card : cards_)
+    if (card->mtp) card->up->synchronize();
   return catchup(rows, n, keep, nullptr);
 }
 
@@ -267,6 +272,7 @@ std::vector<std::vector<Candidate>> Model::mtp_drafts(const StepIn *rows, uint32
 void Model::mtp_start(uint32_t slot, uint32_t first) {
   if (!mtp_shape_) return;
   for (auto &card : cards_) {
+    if (!card->mtp) continue;
     auto &m = *card->mtp;
     if (m.first_host.at(slot) == first) continue;
     card->up->copy(m.first + slot, &first, 4);

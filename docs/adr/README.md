@@ -117,5 +117,6 @@ make it worth deciding again.
 | [0115](0115-prepare-model-files-at-open.md) | Model setups can prepare native files at open. Qwen packs Transformers weights in the engine cache | draft | a target reads BF16 Qwen experts and n-grams directly |
 | [0116](0116-nano-dflash.md) | Nano drafts from normalized mixer inputs and verifies a causal prefix | draft | the verifier accepts the full block or a drafter needs another readout |
 | [0117](0117-nano-gguf-projector.md) | Bind Nano's companion GGUF to the same image encoder as the indexed checkpoint | draft | a projector needs its own input layout or new weight conversions |
+| [0118](0118-qwen-card-groups.md) | Share Qwen layer placement, prompt handoffs and expert packing | draft | a layer needs more than two cards |
 | [0124](0124-nano-context.md) | Bound Nano index scores per tile and use the checkpoint context | draft | a Nano checkpoint trains past 1,048,576 positions |
 | [0128](0128-nano-shape.md) | Read indexed Nano dense width, vocabulary and schedule from the file | draft | a model needs other mixer or expert kernels |

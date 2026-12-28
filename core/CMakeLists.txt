@@ -26,7 +26,9 @@ add_library(engine_core STATIC
   models/shared/dflash_runtime.cpp
   models/shared/expert_movement.cpp
   models/shared/mtp_drafter.cpp
+  models/shared/qwen-family/expert_load.cpp
   models/shared/qwen-family/groups.cpp
+  models/shared/qwen-family/placement.cpp
   models/shared/qwen-family/mtp_shape.cpp
   models/shared/qwen-family/ngram.cpp
   models/shared/qwen-family/vision.cpp
