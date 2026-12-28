@@ -2,6 +2,8 @@
 #include "models/nemochonk/vision.h"
 #include "test_util.h"
 
+#include <stdexcept>
+
 using engine::nemochonk::Pixtral;
 using engine::nemochonk::Vision;
 
@@ -15,6 +17,8 @@ int main() {
   const int32_t tokens[] = {10, 10, 10, 12, 10, 10, 10, 13};
   for (uint32_t i = 0; i < 8; ++i)
     EXPECT(engine::image_token_at(shape, 1, 4, 6, i) == tokens[i], "token %u", i);
+  for (const auto tok : tokens) EXPECT(engine::is_media(shape, tok), "missed Nano media token %d", tok);
+  EXPECT(!engine::is_media(shape, engine::kNoToken) && !engine::is_media(shape, 11), "non-media control");
   std::vector<int> piece(5, -1);
   Vision::spans({10, 1, 4, 6}, 11, 5, [&](uint32_t first, uint32_t src, uint32_t len) {
     for (uint32_t i = 0; i < len; ++i) piece.at(first + i) = int(src + i);
@@ -48,5 +52,41 @@ int main() {
   for (size_t i = 0; i < rows.size(); ++i) {
     const float got = ggml_bf16_to_fp32({rows[i]});
     EXPECT(std::abs(got - want[i]) < .01f, "element %zu: %.6g expected %.6g", i, got, want[i]);
+  }
+
+  uint16_t stage[24]{};
+  Vision vision(t, stage, 1);
+  const engine::Image image{5, 1, 2, 4, input.data()};
+  vision.set(0, {&image, 1});
+  unsigned copies = 0;
+  auto check = [&](size_t offset, const uint16_t *src, size_t bytes) {
+    const size_t width = t.output;
+    EXPECT(offset == (copies ? 0 : 3 * width), "wrong offset");
+    EXPECT(bytes == (copies < 2 ? 3 : 2) * width * sizeof(uint16_t), "wrong size");
+    if (copies < 2) {
+      for (unsigned stream = 0; stream < 3; ++stream)
+        EXPECT(std::equal(src + stream * width, src + (stream + 1) * width, rows.begin() + copies * width),
+               "split projection stream %u", stream);
+    } else if (copies == 2) {
+      EXPECT(std::equal(rows.begin(), rows.end(), src), "last consumer missed cached rows");
+    } else {
+      EXPECT(!std::equal(rows.begin(), rows.end(), src), "last consumer retained rows");
+    }
+    ++copies;
+  };
+  vision.place(0, 4, 2, 3, true, check);
+  // Change the source to distinguish cached rows from another pass through the encoder.
+  std::fill(input.begin(), input.end(), 0);
+  vision.place(0, 6, 1, 3, false, check);
+  vision.place(0, 5, 2, 1, true, check);
+  vision.place(0, 5, 2, 1, false, check);
+  vision.clear();
+  vision.place(0, 5, 2, 1, true, check);
+  EXPECT(copies == 4, "wrong number of copies");
+  t.width = 0;
+  try {
+    t.encode(input.data(), 2, 4, pool);
+    EXPECT(false, "zero width");
+  } catch (const std::invalid_argument &) {
   }
 }
