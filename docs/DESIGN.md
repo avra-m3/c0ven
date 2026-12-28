@@ -376,8 +376,10 @@ With `--hugepages` and the CMake option `ENGINE_STREAM_VISION_WEIGHTS=ON`, both 
 image matrices in up to one spare GiB after all other reservations. Two pinned slots feed all cards.
 The default build, or a load without enough spare pages, pins all stages. Both paths pack once at load.
 
-With the same switches, [Nano's host encoder](adr/0113-nano-image-rows.md) can take up to four spare GiB.
-It reads the slab directly and falls back to ordinary host memory. The plan allows 4 GiB of host memory even
+[Nano's encoder](adr/0135-streamed-pixtral.md) streams Pixtral weights from driver memory or, with
+the same switches, up to four spare GiB of huge pages. The first group's first card holds two stages
+at a time and releases them after each image. The CPU takes the image when staging does not fit.
+The plan allows 4 GiB of host memory even
 with reserved pages: an *estimate* from the [BF16 tensor inventory](model/nemochonk_inventory.md) plus
 one image's intermediate matrices and the pinned prompt rows.
 

@@ -112,11 +112,11 @@ make it worth deciding again.
 | [0110](0110-shared-vision.md) | Share vision weight staging and the Qwen image encoder | draft | an encoder needs a different transfer order |
 | [0111](0111-nano-gguf.md) | Nano binds GGUF and safetensors to one weight layout | draft | a new expert format needs different kernels |
 | [0112](0112-disk-block-successor.md) | Key private-tail disk blocks by their successor and allow keep on sleep | draft | a block needs more than one successor |
-| [0113](0113-nano-image-rows.md) | Separate image capacity from prompt length; Nano projects rows on the host | draft | a device encoder fits within the text model's memory budget |
+| [0113](0113-nano-image-rows.md) | Separate image capacity from prompt length; Nano projects rows on the host | draft; encoder placement and selection superseded by [ADR-0135](0135-streamed-pixtral.md) | a device encoder fits within the text model's memory budget |
 | [0114](0114-chat-controls.md) | A template chooses its prompt renderer and output parser. APIs share tool replay and output events | draft | a template needs a new output event |
 | [0115](0115-prepare-model-files-at-open.md) | Model setups can prepare native files at open. Qwen packs Transformers weights in the engine cache | draft | a target reads BF16 Qwen experts and n-grams directly |
 | [0116](0116-nano-dflash.md) | Nano drafts from normalized mixer inputs and verifies a causal prefix | draft; items 1 and 2 superseded in part by [ADR-0121](0121-dflash-geometry.md); superseded in part by [ADR-0131](0131-dflash-window.md) | the verifier accepts the full block or a drafter needs another readout |
-| [0117](0117-nano-gguf-projector.md) | Bind Nano's companion GGUF to the same image encoder as the indexed checkpoint | draft | a projector needs its own input layout or new weight conversions |
+| [0117](0117-nano-gguf-projector.md) | Bind Nano's companion GGUF to the same image encoder as the indexed checkpoint | draft; projector discovery superseded by [ADR-0135](0135-streamed-pixtral.md) | a projector needs its own input layout or new weight conversions |
 | [0118](0118-qwen-card-groups.md) | Share Qwen layer placement, prompt handoffs and expert packing | draft | a layer needs more than two cards |
 | [0119](0119-standalone-qwen-mtp.md) | Bind standalone Qwen MTP GGUFs to the target | draft | a head needs its own embedding or output projection |
 | [0120](0120-qwen-projector-geometry.md) | Qwen takes vision dimensions and the patch layout from the projector | draft | another patch layout is needed or a fixed-size kernel wins a timed comparison |
@@ -131,3 +131,4 @@ make it worth deciding again.
 | [0132](0132-streamed-kv.md) | Keep a whole KV pool in spare blocks or stream it from host memory | draft | another KV format changes the minimum ring |
 | [0133](0133-expert-tiers.md) | Place routed experts in VRAM, host memory or checkpoint files | draft | expert weights can change after load |
 | [0134](0134-shared-card-groups.md) | Share layer groups with Nano and run NextN on the last group | draft | a layer requires more than two ranks |
+| [0135](0135-streamed-pixtral.md) | Stream Pixtral layers into spare card memory | draft | an encoder needs more than two simultaneous stages |

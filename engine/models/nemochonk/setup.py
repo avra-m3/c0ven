@@ -1,4 +1,4 @@
-"""Plan Nano text weights, optional MTP and a host image encoder for safetensors and GGUF."""
+"""Plan Nano text weights, a drafter and optional Pixtral weights for safetensors and GGUF."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from engine.models.shared.dflash import DraftKind, classify_draft_dir, find_dfla
 from engine.models.shared.groups import configured_group_widths
 from engine.models.shared.open_config import build_open_config
 from engine.models.shared.turns import LONG_SYSTEM, boundary_checkpoint_rule
-from engine.safetensors import is_safetensors
+from engine.safetensors import index_path, is_safetensors, read_index
 from engine.scheduler import CheckpointRule
 
 __all__ = [
@@ -109,11 +109,14 @@ def checkpoint_rule(model: Path | None, table_cache: Path | None = None) -> Chec
 
 
 def vision_file(model: Path) -> Path | None:
-    """Return the published Nano mmproj beside GGUF text. Indexed checkpoints need explicit --vision."""
+    """Return the index containing Pixtral, or the sole mmproj GGUF beside the text weights."""
     if is_safetensors(model):
-        return None
-    path = model.with_name("mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf")
-    return path if path.is_file() else None
+        try:
+            return index_path(model) if "vision_encoder.patch_conv.weight" in read_index(model).weight_map else None
+        except OSError, ValueError:
+            return None
+    found = [f for f in model.parent.glob("mmproj-*.gguf") if f.is_file()]
+    return found[0] if len(found) == 1 else None
 
 
 def _prompt_chunk(context: int) -> int:
