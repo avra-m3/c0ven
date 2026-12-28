@@ -22,6 +22,20 @@ __kernel void df_pack_head(__global const float *x, __global const DraftPlan *pl
   if (r < plan->nhead) out[i] = f32_to_bf16(x[i]);
 }
 
+// Token IDs are global; each card owns consecutive rows of the target head.
+__kernel void df_indexed_head(__global const ushort *w, __global const uint *ids, uint first, uint dim,
+                              __global const ushort *x, __global const uint *n, __global float *out, uint stride) {
+  const uint i = get_group_id(0), r = get_group_id(1);
+  if (r >= *n) return;
+  w += (ulong)(ids[i] - first) * dim;
+  x += r * dim;
+  float sum = 0;
+  for (uint j = get_local_id(0); j < dim; j += get_local_size(0))
+    sum = fma(bf16_to_f32(x[j]), bf16_to_f32(w[j]), sum);
+  sum = work_group_reduce_add(sum);
+  if (!get_local_id(0)) out[r * stride + i] = sum;
+}
+
 __kernel void df_norm(__global const float *x, __global const float *w, __global const uint *nrows,
                       __global float *out, __global ushort *outb, uint embd, float eps) {
   __local float red[64];

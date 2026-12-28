@@ -15,6 +15,7 @@
 #include "api/candidates.h"
 #include "models/shared/dflash_drafter.h"
 #include "models/shared/dflash_loader.h"
+#include "models/shared/draft_vocab.h"
 
 namespace engine::shared {
 
@@ -55,9 +56,18 @@ struct DflashCandidateView {
   const uint32_t *top_n = nullptr;    // [cards][STEP_MAX_ROWS]
 };
 
-// Shared device buffer layout for DFlash 2 on one card, with typed K/V rings.
-template <class RingT>
+// Shared device buffer layout for DFlash 2 on one card, with FP16 K/V rings.
 struct DflashCardBuffers {
+  DraftVocab::Slice vocab{};
+  uint32_t *token_ids = nullptr;
+
+  template <class Upload>
+  void load_vocab(const DraftVocab &map, uint32_t first, uint32_t rows, Upload upload) {
+    vocab = map.slice(first, rows);
+    if (!map.ids.empty() && vocab.count)
+      token_ids = static_cast<uint32_t *>(upload(map.ids.data() + vocab.offset, vocab.count * sizeof(uint32_t)));
+  }
+
   uint32_t nq = 0, nkv = 0, ff = 0;
   uint16_t *fc = nullptr;
   uint16_t *projection = nullptr;
@@ -69,7 +79,7 @@ struct DflashCardBuffers {
     uint16_t *qkv = nullptr, *o = nullptr, *gu = nullptr, *down = nullptr;
     float *abase = nullptr, *mbase = nullptr;  // convolutions' fixed taps, [set][tap][embd]
     uint16_t *akp = nullptr, *mkp = nullptr;   // dynamic taps' projections, kp_dim rows
-    RingT *rk = nullptr, *rv = nullptr;        // ring: [slot][ring_len][nkv][head_dim]
+    uint16_t *rk = nullptr, *rv = nullptr;        // ring: [slot][ring_len][nkv][head_dim]
   };
   std::vector<Layer> layers;
   uint16_t *feat = nullptr;  // [STEP_MAX_ROWS][feat_dim]
@@ -182,10 +192,10 @@ DflashSelector df_load_selector(const std::string &dir, const DflashShape &s, ui
 
 // Load and shard DFlash 2 BF16 weights, norm weights, K/V ring buffers and scratch buffers onto one card.
 // Upload contract: `upload(src, bytes)` returns device-accessible memory owned by the caller with at least
-// natural alignment for float/uint16_t/DraftPlan/RingT. If `src` is null, memory is left uninitialized. If `src`
+// natural alignment for float/uint16_t/DraftPlan. If `src` is null, memory is left uninitialized. If `src`
 // is non-null, its bytes must be copied or consumed synchronously before `upload` returns.
-template <class RingT, class Upload>
-void df_load_card(DflashCardBuffers<RingT> &D, const DflashFile &file, const DflashShape &s, uint32_t c,
+template <class Upload>
+void df_load_card(DflashCardBuffers &D, const DflashFile &file, const DflashShape &s, uint32_t c,
                   uint32_t C, uint32_t slots, Upload &&upload) {
   s.validate();
   s.validate_cards(C);
@@ -209,10 +219,10 @@ void df_load_card(DflashCardBuffers<RingT> &D, const DflashFile &file, const Dfl
   const size_t qd = (size_t)D.nq * s.head_dim, kd = (size_t)D.nkv * s.head_dim;
   const uint64_t part_stride = uint64_t(D.nq) * (s.head_dim + 2);
   if (s.splits() > SIZE_MAX / (STEP_MAX_ROWS * sizeof(float)) / part_stride ||
-      s.ring_len() > SIZE_MAX / (slots * sizeof(RingT)) / kd)
+      s.ring_len() > SIZE_MAX / (slots * sizeof(uint16_t)) / kd)
     throw std::runtime_error("DFlash 2 attention buffers exceed address space");
   const size_t part_floats = part_stride * s.splits();
-  const size_t ring = (size_t)slots * s.ring_len() * kd * sizeof(RingT);
+  const size_t ring = (size_t)slots * s.ring_len() * kd * sizeof(uint16_t);
   if (!c && s.selector_rank)
     D.projection = dev16(file.tensor("candidate_selector.hidden_projection.weight", size_t(s.selector_rank) * E));
   D.fc = dev16(file.tensor("fc.weight", (size_t)E * feat_dim));
@@ -240,8 +250,8 @@ void df_load_card(DflashCardBuffers<RingT> &D, const DflashFile &file, const Dfl
     Ly.akp = dev16(file.tensor(p + "attention_conv.kernel_projection.weight", (size_t)kp_dim * E));
     Ly.mbase = devf(file.tensor(p + "mlp_conv.base_kernel", conv_base));
     Ly.mkp = dev16(file.tensor(p + "mlp_conv.kernel_projection.weight", (size_t)kp_dim * E));
-    Ly.rk = static_cast<RingT *>(upload(nullptr, ring));
-    Ly.rv = static_cast<RingT *>(upload(nullptr, ring));
+    Ly.rk = static_cast<uint16_t *>(upload(nullptr, ring));
+    Ly.rv = static_cast<uint16_t *>(upload(nullptr, ring));
   }
   constexpr size_t W = STEP_MAX_ROWS;
   auto fbuf = [&](size_t n) { return static_cast<float *>(upload(nullptr, W * n * sizeof(float))); };

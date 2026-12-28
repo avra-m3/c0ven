@@ -250,7 +250,8 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   load_cards(true);
   if (df_on_)
     drafter_ = std::make_unique<shared::DflashDrafter>(static_cast<DflashPasses &>(*this), opt_.slots,
-                                                       opt_.max_ctx, shape_.vocab, dfc_.targets);
+                                                       opt_.max_ctx, shape_.vocab, dfc_.targets,
+                                                       shared::DfFeature::layer_mean, 0.5, dfc_.shape.sliding_window);
   else if (mtp_shape_)
     drafter_ = std::make_unique<shared::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots, opt_.max_ctx,
                                                     shape_.vocab);

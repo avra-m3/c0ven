@@ -16,6 +16,7 @@
 #include <thread>
 
 #include "models/qwen4exp/model_impl.h"
+#include "models/shared/dflash_record.h"
 #include "models/shared/qwen-family/prompt_events.h"
 
 namespace engine::qwen4exp {
@@ -107,6 +108,12 @@ void Model::load_prompt(Card &card) {
     for (uint64_t b : gdn_live) sg += align256(b);
     for (uint64_t b : att) sa += align256(b);
     P.reg_bytes[1] = std::max(sg, sa);
+    if (df_on_ && card.last()) {
+      const auto &d = dfc_.shape;
+      const uint32_t kv = 2 * (d.kv_heads / card.C) * d.head_dim;
+      P.reg_bytes[1] = std::max(P.reg_bytes[1], align256(T * std::max(kv, d.embd) * 4));
+      P.df_taps = u16(T * d.feat_dim());
+    }
     uint8_t *r = P.reg[1] = dev(P.reg_bytes[1]);
     uint8_t *at = r;
     float **gp[] = {&P.z, &P.u, &P.raw};
@@ -531,6 +538,10 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     }
     prompt_handoff(L, *pevents_, {card.g - 1, c, T, r0, r1, kHcSplitRows, shape_.hc_dim(), false,
                                   P.R, phandoff_host_, {}});
+    if (card.last() && df_on_) {
+      const size_t rows = std::min<uint64_t>(T, uint64_t(runs) * dfc_.shape.sliding_window);
+      L.copy(P.df_taps, pdf_feat_host_, rows * dfc_.shape.feat_dim() * 2);
+    }
   }
   uint32_t card_a = 0;
   uint32_t prev_attn_idx[2] = {0, 0};
@@ -752,12 +763,14 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     L.launch(q4("p_moe_combine"), {P.yg, P.inv, P.w, P.s, P.rl, pp, P.part, peer_part(1), shape_.experts},
              shape_.embd / 128, T, 1, 64, 1, 1, sent(1));
     exchange(l, 1, P.inj[1], l >= 1 && l + 1 < card.l1 ? card.layers[l + 1].hc_norm[0] : nullptr);
-    // DFlash 2 reads each run's last rows of the layer's output (dflash.cpp), from the card that holds them.
+    // A split residual lives only on the owner. Mirror its captured channels before the head exchanges rows.
     for (uint32_t k = 0; df_on_ && k < dfc_.shape.layers; k++) {
-      if (l != dfc_.targets[k]) continue;
-      const uint32_t f0 = split_active || c == 0 ? r0 : 0, f1 = split_active || c == 0 ? r1 : 0;
-      L.launch(kernel(dev, "qwen4exp_dflash", "p_df_feat"), {P.R, runs_p, k, f0, f1, pfeat_, dfc_.shape.feat_dim()}, shape_.embd / 64,
-               STEP_MAX_RUN, runs, 64);
+      if (l != dfc_.targets[k] || (!card.last() && !split_active && c)) continue;
+      auto *dst = card.last() ? P.df_taps : pdf_feat_host_;
+      auto *mirror = card.last() && split_active ? peer->df_taps : nullptr;
+      L.launch(kernel(dev, "qwen4exp_dflash", "p_df_feat"),
+               {P.R, runs_p, k, r0, r1, dfprompt_ + 1, dst, mirror, dfc_.shape.feat_dim()},
+               shape_.embd / 64, std::min<uint32_t>(T, dfc_.shape.sliding_window), runs, 64);
     }
   }
   if (!card.last()) {
@@ -774,6 +787,11 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     // Each run's last row's head, as in the decode step: run r's in row r.
     L.launch(q4("p_take_last"), {P.R, runs_p, card.R}, shape_.hc_dim() / 64, 1, runs, 64);
     record_head(L, card, head_plan_, runs);
+    if (df_on_) {
+      const shared::DflashRecorder recorder{*lib_, dfc_.shape, "qwen4exp_dflash", dev, c, C, opt_.trace};
+      const uint32_t rows = std::min<uint64_t>(T, uint64_t(runs) * dfc_.shape.sliding_window);
+      recorder.prompt(L, *card.df, dfprompt_, rows, P.df_taps, reinterpret_cast<float *>(P.reg[1]), P.xb);
+    }
   }
   L.close();
   ze::List &ref = *list;
@@ -841,6 +859,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
   }
 
   ++plan_->step;
+  if (df_on_) std::fill_n(dfprompt_, 1 + PROMPT_MAX_RUNS, PromptPlan{});
   pplan_[0] = {n, runs[0].pos0, runs[0].slot, 0};
   prows_[0] = std::min(n, T / 2), prows_[1] = n - prows_[0];  // each card's rows when they split (prompt_list)
   head_plan_->nrows = nruns;
@@ -856,6 +875,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
     const PromptRun &q = runs[r];
     row0[r] = at;
     pplan_[1 + r] = {q.n, q.pos0, q.slot, at};
+    if (df_on_) shared::df_pack_prompt(dfprompt_, r, pplan_[1 + r], q.draft_rows, dfc_.shape.sliding_window);
     // The positions of the run's cells, from its first block's first cell (step.h).
     uint32_t *ppos = ppos_ + (size_t)r * ppos_run();
     const uint32_t base = q.pos0 / shape_.idx_block * shape_.idx_block;
@@ -1158,21 +1178,6 @@ std::vector<uint32_t> Model::routing_counts() const {
     card.up->synchronize();
   }
   return v;
-}
-
-std::vector<TraceRow> trace_rows(const ze::List &L, const uint64_t *ts, const ze::Card &card) {
-  std::map<std::string, TraceRow> by;
-  for (size_t i = 0; i < L.trace_names().size(); i++) {
-    uint64_t d = (ts[i + 1] - ts[i]) & card.timestamp_mask;
-    TraceRow &r = by[L.trace_names()[i]];
-    r.kernel = L.trace_names()[i];
-    r.launches++;
-    r.ms += 1e3 * (double)d / (double)card.timer_hz;
-  }
-  std::vector<TraceRow> rows;
-  for (auto &[k, r] : by) rows.push_back(r);
-  std::sort(rows.begin(), rows.end(), [](const TraceRow &a, const TraceRow &b) { return a.ms > b.ms; });
-  return rows;
 }
 
 std::vector<TraceRow> Model::prompt_trace(uint32_t c) const {

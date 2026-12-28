@@ -174,7 +174,7 @@ int main() {
       "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8,
       "rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 10000},
       "sliding_window": 2048})");
-    expect_throws([&] { engine::qwen4exp::read_df_config(dir.string()); }, "qwen4exp rejects is_causal: true");
+    EXPECT(engine::qwen4exp::read_df_config(dir.string()).is_causal, "Flash-Next lost the causal mask");
   }
   {
     write("config.json", config("2560"));

@@ -45,11 +45,10 @@ struct Passes : DflashPasses {
   StepPlan step{};
   PromptPlan prompt[1 + PROMPT_MAX_RUNS]{};
   DraftPlan plan{};
-  std::array<DfUpload, PROMPT_MAX_RUNS> copy{};
-  uint32_t copies = 0, calls = 0;
+  PromptPlan packed[1 + PROMPT_MAX_RUNS]{};
+  uint32_t calls = 0;
   std::vector<DfBlock> blocks;
   std::array<int32_t, STEP_MAX_ROWS> feat{};
-  std::array<int32_t, PROMPT_MAX_RUNS * STEP_MAX_RUN> pf{};
   std::array<std::array<int32_t, 32>, 3> ring{};
   std::array<uint32_t, 3> first{};
   bool short_result = false;
@@ -57,7 +56,7 @@ struct Passes : DflashPasses {
 
   DfCandidates df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                             std::span<const DfBlock> wanted) override {
-    copies = df_context_plan(plan, view, runs, step, prompt, copy);
+    df_context_plan(plan, view, runs, step, prompt, packed);
     calls++;
     blocks.assign(wanted.begin(), wanted.end());
     trace.clear();
@@ -65,8 +64,6 @@ struct Passes : DflashPasses {
     for (auto b : blocks) nblockrows += b.n;
     df_execute(2, plan.nrows, nblockrows, [&](uint32_t c) -> List & { return context[c]; },
                [&](uint32_t c) -> List & { return block[c]; });
-    for (uint32_t c = 0; c < copies; c++)
-      for (uint32_t i = 0; i < copy[c].n; i++) feat.at(copy[c].dst + i) = pf.at(copy[c].src + i);
     for (uint32_t r = 0; r < plan.nrows; r++)
       if (plan.rows[r].slot != DRAFT_NO_SLOT) ring.at(plan.rows[r].slot).at(plan.rows[r].pos) = feat.at(r);
     DfCandidates out;
@@ -163,7 +160,7 @@ int main() {
     lists.calls = 0;
     pick.picks.clear();
     const auto out = provider.advance(view, runs, req, pick);
-    check(lists.calls == 1 && lists.copies == 0 && lists.plan.nrows == 6 && lists.blocks.size() == 2,
+    check(lists.calls == 1 && lists.plan.nrows == 6 && lists.blocks.size() == 2,
           "decode did not combine context and both blocks in one existing pass");
     check(lists.trace == std::vector<uint32_t>{1, 3, 0, 2, 6, 7}, "combined lists added a submit or host wait");
     check(lists.blocks[0].slot == 1 && lists.blocks[0].n == 3 && lists.blocks[1].slot == 0 && lists.blocks[1].n == 2,
@@ -180,21 +177,24 @@ int main() {
   pick.reject = 4;
   const auto again = provider.advance({}, {}, req, pick);
   check(lists.trace == std::vector<uint32_t>{3, 2, 6, 7}, "proposal-only context submission");
-  check(!lists.plan.nrows && !lists.copies && again[0].tokens == std::vector<int32_t>{45} &&
+  check(!lists.plan.nrows && again[0].tokens == std::vector<int32_t>{45} &&
         again[0].stop == ProposalStop::probability, "proposal-only or probability stop");
 
   lists.prompt[1] = {12, 2, 0, 0};
   lists.prompt[2] = {3, 0, 1, 12};
-  lists.pf[6] = 40; lists.pf[7] = 41; lists.pf[8] = 50; lists.pf[9] = 51; lists.pf[10] = 52;
+  df_pack_prompt(lists.packed, 0, lists.prompt[1], 2, 8);
+  df_pack_prompt(lists.packed, 1, lists.prompt[2], 3, 8);
+  check(lists.packed->n == 5 && lists.packed[1].pos0 == 12 && lists.packed[2].row0 == 2, "packed suffixes");
+  invalid([&] { df_pack_prompt(lists.packed, 1, lists.prompt[2], 4, 8); });
+  lists.ring[0][12] = 40; lists.ring[0][13] = 41;
+  lists.ring[1][0] = 50; lists.ring[1][1] = 51; lists.ring[1][2] = 52;
   const StepIn tail[] = {{0, 12, 50}, {0, 13, 51}, {1, 0, 10}, {1, 1, 11}, {1, 2, 12}};
   const ConfirmedRun tails[] = {{a, 10, 2, kNoToken}, {b, 12, 3, 20}};
   provider.reset(a, 12);
   provider.reset(b, 0);
   const TargetRows prompt{RowSource::prompt, 10, tail};
   check(provider.advance(prompt, tails, {}, pick).empty() && lists.blocks.empty(), "context-only ran the head");
-  check(lists.trace == std::vector<uint32_t>{1, 0, 4, 5}, "context-only block submission");
-  check(lists.plan.nrows == 5 && lists.copies == 2 && lists.copy[0].src == 6 && lists.copy[1].src == 8 &&
-        lists.copy[1].dst == 2, "wrong prompt-tail uploads");
+  check(lists.trace.empty() && !lists.plan.nrows, "prompt suffixes projected twice");
   const DraftRequest after[] = {{a, 14, 40, 1}, {b, 3, 20, 1}};
   pick.reject = UINT32_MAX;
   const auto sampled = provider.advance({}, {}, after, pick);
