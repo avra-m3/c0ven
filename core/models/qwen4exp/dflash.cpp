@@ -20,11 +20,10 @@ std::vector<uint16_t> read_df_tensor(const std::string &dir, const std::string &
 
 DfConfig read_df_config(const std::string &dir) {
   const shared::DflashConfig parsed = shared::read_dflash_config(dir);
-  if (parsed.is_causal)
-    throw std::runtime_error("qwen4exp DFlash 2 does not support causal draft blocks (is_causal: true)");
   DfConfig c{};
   c.shape = parsed.shape;
   c.mask_token = parsed.mask_token;
+  c.is_causal = parsed.is_causal;
   c.targets = parsed.target_layer_ids;
   return c;
 }
@@ -60,10 +59,9 @@ void Model::init_dflash() {
   dtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(C * STEP_MAX_ROWS * 4));
   // The exchanges' events, then one a card in the last group: its context pass is done.
   devents_ = std::make_unique<ze::EventPool>(*rt_, (2 * dfc_.shape.layers + 1) * C);
-  const size_t pf = (size_t)PROMPT_MAX_RUNS * STEP_MAX_RUN * dfc_.shape.feat_dim() * 2;
-  pfeat_ = static_cast<uint16_t *>(rt_->alloc_host(pf));
-  std::memset(pfeat_, 0, pf);
+  dfprompt_ = static_cast<PromptPlan *>(rt_->alloc_host((1 + PROMPT_MAX_RUNS) * sizeof(PromptPlan)));
   if (ngroups() > 1) {
+    if (tmax_) pdf_feat_host_ = static_cast<uint16_t *>(rt_->alloc_host(size_t(tmax_) * dfc_.shape.feat_dim() * 2));
     const size_t hf = (size_t)STEP_MAX_ROWS * dfc_.shape.feat_dim() * 2;
     df_feat_host_ = static_cast<uint16_t *>(rt_->alloc_host(hf));
     std::memset(df_feat_host_, 0, hf);
@@ -75,11 +73,10 @@ void Model::load_dflash(Card &card) {
   card.df = std::make_unique<DfCard>();
   DfCard &D = *card.df;
   D.projected = selector.projected;
-  D.vocab = df_vocab_.slice(card.vocab0, card.vocab_n);
-  if (!df_vocab_.ids.empty() && D.vocab.count)
-    D.token_ids = upload<uint32_t>(card, df_vocab_.ids.data() + D.vocab.offset, D.vocab.count * sizeof(uint32_t));
+  D.load_vocab(df_vocab_, card.vocab0, card.vocab_n,
+               [&](const void *src, size_t bytes) { return upload<uint32_t>(card, src, bytes); });
   const shared::DflashFile file(opt_.draft_dir, dfc_.shape);
-  shared::df_load_card<float>(
+  shared::df_load_card(
       D, file, dfc_.shape, card.c, card.C, opt_.slots,
       [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); });
 }
@@ -143,18 +140,8 @@ DfCandidates Model::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blo
 
 DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                  std::span<const DfBlock> blocks) {
-  std::array<shared::DfUpload, PROMPT_MAX_RUNS> uploads;
-  const uint32_t n = shared::df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, uploads);
-  for (uint32_t i = 0; i < n; i++) {
-    const auto [src, dst, count] = uploads[i];
-    for (auto &card : cards_)
-      if (card->df)
-        card->up->copy(card->df->feat + (size_t)dst * dfc_.shape.feat_dim(), pfeat_ + (size_t)src * dfc_.shape.feat_dim(),
-                       (size_t)count * dfc_.shape.feat_dim() * 2);
-  }
-  if (n)
-    for (auto &card : cards_)
-      if (card->df) card->up->synchronize();
+  shared::df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, dfprompt_);
+  if (!dfcplan_->nrows && blocks.empty()) return {};
   return df_submit(blocks.data(), (uint32_t)blocks.size());
 }
 
@@ -163,7 +150,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   const auto span = std::span(blocks, nblocks);
   const GgufTensor &te = token_embedding_;
   const auto to_float = nblocks ? ggml_get_type_traits((ggml_type)te.type)->to_float : nullptr;
-  const shared::DflashPassConfig cfg{C, opt_.slots, dfc_.shape.sliding_window, dfc_.mask_token, false, dffirst_};
+  const shared::DflashPassConfig cfg{C, opt_.slots, dfc_.shape.sliding_window, dfc_.mask_token, dfc_.is_causal, dffirst_};
   const shared::DflashCandidateView cand{C, std::max(opt_.candidates, selector.top_k), dtop_idx_, dtop_val_, dtop_n_};
   if (nblocks) {
     const auto v = shared::df_validate_blocks(span, opt_.slots);
@@ -185,30 +172,6 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
         return *group_card(lg, c).df->block_lists.at(key);
       },
       [&](uint32_t raw) { return (int32_t)df_vocab_.token(raw); });
-}
-
-void Model::df_context_prompt(const StepIn *rows, uint32_t n, uint32_t end) {
-  if (!df_on_) throw std::runtime_error("DFlash 2 is not loaded");
-  if (n == 0 || n > STEP_MAX_RUN) throw std::runtime_error("a prompt context takes 1 to STEP_MAX_RUN rows");
-  // The run that ends at row end: p_df_feat kept its last rows' features.
-  for (uint32_t r = 0; r < PROMPT_MAX_RUNS; r++) {
-    const PromptPlan &pp = pplan_[1 + r];
-    if (pp.n == 0 || pp.row0 + pp.n != end) continue;
-    // Only the run's rows in its last chunk have features: a shorter run gives fewer context rows.
-    const uint32_t m = std::min<uint32_t>(pp.n, STEP_MAX_RUN);
-    if (n > m) {
-      rows += n - m;
-      n = m;
-    }
-    const uint16_t *src = pfeat_ + ((size_t)r * STEP_MAX_RUN + m - n) * dfc_.shape.feat_dim();
-    for (auto &card : cards_)
-      if (card->df) card->up->copy(card->df->feat, src, (size_t)n * dfc_.shape.feat_dim() * 2);
-    for (auto &card : cards_)
-      if (card->df) card->up->synchronize();
-    df_pass(rows, n, nullptr, 0);
-    return;
-  }
-  throw std::runtime_error("no prompt run ends at that row");
 }
 
 void Model::df_start(uint32_t slot, uint32_t first) {

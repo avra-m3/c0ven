@@ -75,11 +75,10 @@ void Model::load_dflash(Card &card) {
   card.df = std::make_unique<DfCard>();
   DfCard &D = *card.df;
   D.projected = selector.projected;
-  D.vocab = df_vocab_.slice(card.vocab0, card.vocab_n);
-  if (!df_vocab_.ids.empty() && D.vocab.count)
-    D.token_ids = upload<uint32_t>(card, df_vocab_.ids.data() + D.vocab.offset, D.vocab.count * sizeof(uint32_t));
+  D.load_vocab(df_vocab_, card.vocab0, card.vocab_n,
+               [&](const void *src, size_t bytes) { return upload<uint32_t>(card, src, bytes); });
   const shared::DflashFile file(opt_.draft_dir, dfc_.shape);
-  shared::df_load_card<uint16_t>(
+  shared::df_load_card(
       D, file, dfc_.shape, card.c, card.C, opt_.slots,
       [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); });
 }
@@ -142,14 +141,8 @@ DfCandidates Model::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blo
 
 DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                  std::span<const DfBlock> blocks) {
-  if (view.source == RowSource::prompt) {
-    shared::check_df_suffixes(view, runs, pplan_, dfprompt_);
-    dfcplan_->nrows = 0;  // prompt_list already wrote the ring
-    if (blocks.empty()) return {};
-  } else {
-    std::array<shared::DfUpload, PROMPT_MAX_RUNS> uploads;
-    shared::df_context_plan(*dfcplan_, view, runs, *plan_, nullptr, uploads);
-  }
+  shared::df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, dfprompt_);
+  if (!dfcplan_->nrows && blocks.empty()) return {};
   return df_submit(blocks.data(), (uint32_t)blocks.size());
 }
 
