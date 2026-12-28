@@ -1,10 +1,23 @@
 #include "models/shared/expert_movement.h"
 
 #include <algorithm>
+#include <chrono>
 #include <stdexcept>
 #include <utility>
 
 namespace engine::shared {
+
+bool ExpertMovement::ready() const {
+  auto done = [](const std::future<void> &job) {
+    return !job.valid() || job.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+  };
+  return done(swap_) && done(move_);
+}
+
+void ExpertMovement::drain() noexcept {
+  if (swap_.valid()) swap_.wait();
+  if (move_.valid()) move_.wait();
+}
 
 namespace {
 
@@ -37,11 +50,12 @@ void decay_routing(std::span<float> use, SwapPolicy policy) {
 
 std::vector<SwapChoice> choose_swaps(uint32_t layers, uint32_t experts, std::span<const float> use,
                                      std::span<const LayerSlots> state, uint32_t max_swaps, SwapPolicy policy,
-                                     std::span<const uint8_t> eligible_in) {
+                                     std::span<const uint8_t> eligible_in, std::span<const ExpertTier> tiers) {
   if (state.size() != layers) throw std::invalid_argument("choose_swaps: state size mismatch");
   validate_state(experts, use, state);
   if (!eligible_in.empty() && eligible_in.size() != (size_t)layers * experts)
     throw std::invalid_argument("choose_swaps: eligible_in size mismatch");
+  if (!tiers.empty() && tiers.size() != use.size()) throw std::invalid_argument("choose_swaps: tier size mismatch");
   if (!max_swaps) return {};
   std::vector<std::pair<float, SwapChoice>> all;
   for (uint32_t l = 0; l < layers; l++) {
@@ -55,12 +69,25 @@ std::vector<SwapChoice> choose_swaps(uint32_t layers, uint32_t experts, std::spa
         out.push_back(e);
       }
     }
-    std::sort(in.begin(), in.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
-    std::sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] < u[b] : a < b; });
-    for (uint32_t n = 0; n < in.size() && n < out.size() && n < max_swaps; n++) {
-      if (u[in[n]] < policy.min_use || u[in[n]] < policy.ratio * u[out[n]] + policy.margin) break;
-      all.push_back({u[in[n]] - u[out[n]], {l, in[n], out[n]}});
-    }
+    auto tier = [&](uint32_t e) { return tiers.empty() ? ExpertTier::host : tiers[size_t(l) * experts + e]; };
+    auto match = [&](ExpertTier target) {
+      std::sort(in.begin(), in.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
+      std::sort(out.begin(), out.end(), [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] < u[b] : a < b; });
+      size_t n = 0;
+      for (; n < in.size() && n < out.size() && n < max_swaps; ++n) {
+        if (u[in[n]] < policy.min_use || u[in[n]] < policy.ratio * u[out[n]] + policy.margin) break;
+        all.push_back({u[in[n]] - u[out[n]], {l, in[n], out[n], tier(in[n]), target}});
+      }
+      return n;
+    };
+    const size_t gpu = match(ExpertTier::gpu);
+    if (tiers.empty() || gpu == max_swaps) continue;
+    in.erase(in.begin(), in.begin() + gpu);
+    out.clear();
+    for (uint32_t e : in)
+      if (tier(e) == ExpertTier::host) out.push_back(e);
+    std::erase_if(in, [&](uint32_t e) { return tier(e) != ExpertTier::disk; });
+    match(ExpertTier::host);
   }
   std::stable_sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
   if (all.size() > max_swaps) all.resize(max_swaps);

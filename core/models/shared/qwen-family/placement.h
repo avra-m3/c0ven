@@ -2,10 +2,12 @@
 #pragma once
 
 #include "api/model.h"
-#include "models/shared/qwen-family/groups.h"
+#include "models/shared/groups.h"
 #include "ze/ze.h"
 
 namespace engine::qwen_family {
+
+using shared::Group;
 
 struct PromptBoundary {
   uint32_t group, rank;  // source group, local rank on the sending or receiving side
