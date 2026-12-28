@@ -13,7 +13,7 @@ import protocol
 from engine.api.interface import EngineFacts
 from engine.api.mock import MockEngine
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
-from engine.seqstate.disk import BLOCK, MIN_TOKENS, DiskTier, chain_of, entry_name, storable
+from engine.seqstate.disk import BLOCK, BLOCK_PAGES, MIN_TOKENS, DiskTier, chain_of, entry_name, storable
 from tests.helpers import open_config
 
 
@@ -364,6 +364,35 @@ def test_private_tail_roundtrip(tmp_path: Path, length: int):
     assert not again.errors()
     assert again.done(2).reused == length
     assert again.tokens(2) == [history((*p[:length], 94, 12))]
+
+
+@pytest.mark.parametrize("blocks", [1, 2])
+def test_private_tail_disk_restore_past_a_hot_boundary(tmp_path: Path, blocks: int):
+    boundary = blocks * BLOCK
+    length = boundary + 80
+    tokens = prompt(length + 3)
+    seed = make(tmp_path, rule=marks_at(length), private_tail=True)
+    seed.add(1, tokens, 1)
+    seed.until_idle()
+    assert seed.scheduler.write_all() == 1
+
+    run = make(tmp_path, rule=marks_at(boundary), private_tail=True)
+    run.add(2, (*tokens[:boundary], 1), 1)
+    run.until_idle()
+    cache = run.scheduler.state.checkpoints
+    hot = cache.find(tokens[:boundary])
+    assert hot is not None
+    run.add(3, tokens, 1)
+    run.until_idle()
+    assert not run.errors()
+    assert run.done(3).reused == length
+    assert run.tokens(3) == [history(tokens)]
+    restored = cache.find(tokens[:length])
+    assert restored is not None
+    # The hot checkpoint knows no successor for its last block.
+    shared = (blocks - 1) * BLOCK_PAGES
+    assert hot.pages[:shared] == restored.pages[:shared]
+    assert set(hot.pages[shared:]).isdisjoint(restored.pages)
 
 
 def test_private_tail_blocks_distinguish_successors(tmp_path: Path):

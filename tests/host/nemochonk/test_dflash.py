@@ -95,6 +95,30 @@ def test_selector(directory: Path) -> None:
         dflash_memory(directory, 1)
 
 
+def test_explicit_mtp_paths(tmp_path: Path):
+    shard = tmp_path / "shard.safetensors"
+    shard.touch()
+    index = tmp_path / "consolidated.safetensors.index.json"
+    index.write_text(json.dumps({"metadata": {"total_size": 0}, "weight_map": {"a": shard.name}}))
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path, target_is_directory=True)
+    opts = PlanOptions(cards=2)
+    for model in (tmp_path, index, shard):
+        for draft in (tmp_path, index, shard, alias / shard.name):
+            with patch.object(setup, "read_table", side_effect=ValueError("reading MTP")) as read:
+                with pytest.raises(PlanError, match="reading MTP"):
+                    setup.open_config(model, opts, draft=draft)
+                read.assert_called_once_with(model, draft=True)
+        for other in (tmp_path.parent, tmp_path / "unlisted.safetensors"):
+            with pytest.raises(PlanError, match="same checkpoint"):
+                setup.open_config(model, opts, draft=other)
+
+
+def test_gguf_draft_directory_error(tmp_path: Path):
+    with pytest.raises(PlanError, match="GGUF file or a DFlash 2 directory"):
+        setup.open_config(tmp_path / "nano.gguf", PlanOptions(), draft=tmp_path)
+
+
 def test_discovery(directory: Path) -> None:
     model = directory.parent
     with patch.object(setup, "read_table") as table:

@@ -1,8 +1,10 @@
 #include "models/nemochonk/vision.h"
 
+#include <algorithm>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <variant>
 
 #include "load/safetensors.h"
 #include "models/nemochonk/gguf.h"
@@ -41,8 +43,9 @@ void check(const GgufModel &f) {
       float(f.get_float("clip.vision.attention.layer_norm_epsilon")) != 1e-5f)
     throw std::invalid_argument("expected a Nano Pixtral GGUF projector");
   auto rgb = [&](const char *key, const float *expected) {
-    const auto &v = std::get<std::vector<double>>(f.metadata().at(key));
-    if (v.size() != 3 || !std::equal(v.begin(), v.end(), expected))
+    const auto it = f.metadata().find(key);
+    const auto *v = it == f.metadata().end() ? nullptr : std::get_if<std::vector<double>>(&it->second);
+    if (!v || v->size() != 3 || !std::equal(v->begin(), v->end(), expected))
       throw std::invalid_argument(std::string("unsupported Nano projector: ") + key);
   };
   rgb("clip.vision.image_mean", Pixtral::means);
@@ -110,7 +113,7 @@ VisionPlan::VisionPlan(const std::string &path, Pixtral &t) {
   bind(t.out, "vision_language_adapter.w_out", "mm.2", {e, e});
 }
 
-Vision::Vision(ze::Runtime &rt, HostPool &pool, const Options &opt)
+Vision::Vision(ze::Runtime &rt, HostPool &pool, const Options &opt, [[maybe_unused]] uint64_t slot_bytes)
     : workers_(opt.cpu_threads ? opt.cpu_threads - 1 : 0), images_(opt.slots) {
   const VisionPlan plan(opt.vision_path, tower_);
   uint64_t largest = 0;
@@ -120,7 +123,7 @@ Vision::Vision(ze::Runtime &rt, HostPool &pool, const Options &opt)
   }
   uint64_t budget = 0;
 #ifdef ENGINE_STREAM_VISION_WEIGHTS
-  if (opt.hugetlb_vision) budget = 4ull << 30;
+  budget = shared::vision_budget(pool, opt, slot_bytes, 4ull << 30);
 #endif
   auto *dst = shared::vision_slab(pool, budget, plan.bytes);
   if (!dst) {
@@ -137,7 +140,8 @@ Vision::Vision(ze::Runtime &rt, HostPool &pool, const Options &opt)
     dst += weight.plane_bytes();
   }
   const size_t capacity = std::max(kRows, std::min(opt.prompt_chunk, opt.max_ctx));
-  stage_ = static_cast<uint16_t *>(rt.alloc_host(capacity * 3 * tower_.output * sizeof(uint16_t)));
+  const size_t words = capacity * 3 * tower_.output;
+  stage_ = {static_cast<uint16_t *>(rt.alloc_host(words * sizeof(uint16_t))), words};
 }
 
 void Vision::set(uint32_t slot, std::span<const Image> images) {
@@ -152,6 +156,7 @@ void Vision::set(uint32_t slot, std::span<const Image> images) {
 
 void Vision::place(uint32_t slot, uint32_t pos, uint32_t n, uint32_t streams, bool last_consumer, const Copy &copy) {
   const size_t width = tower_.output, stride = width * streams;
+  if (!stride || n > stage_.size() / stride) throw std::invalid_argument("invalid Nano projection span");
   for (auto &[im, rows] : images_.at(slot)) {
     const auto end = im.first + image_span(shape, im.frames, im.grid_h, im.grid_w);
     if (pos + n <= im.first || pos >= end) continue;
@@ -159,8 +164,8 @@ void Vision::place(uint32_t slot, uint32_t pos, uint32_t n, uint32_t streams, bo
       if (rows.empty()) rows = tower_.encode(im.pixels, im.grid_h, im.grid_w, workers_);
       const auto offset = start * stride;
       for (uint32_t i = 0; i < count * streams; ++i)
-        std::copy_n(rows.data() + (src + i / streams) * width, width, stage_ + offset + i * width);
-      copy(offset, stage_ + offset, count * stride * sizeof(uint16_t));
+        std::copy_n(rows.data() + (src + i / streams) * width, width, stage_.data() + offset + i * width);
+      copy(offset, stage_.data() + offset, count * stride * sizeof(uint16_t));
     });
     // Keep the projection for a split prompt and its shifted MTP pass. The final token is a delimiter.
     if (last_consumer && pos + n >= end - 1) std::vector<uint16_t>{}.swap(rows);
