@@ -125,7 +125,6 @@ TESTS = frozenset(
         "qwen4_mtp_provider_gpu_test",
         "dflash_provider_gpu_test",
         "qwen4_dflash_provider_gpu_test",
-        "qwen4_terminal_fork_test",
         "dflash_test",
         "qwen4_dflash_test",
         "kl_test",

@@ -1,6 +1,6 @@
 # ADR-0095: verify a terminal sibling in the same page
 
-**Status:** draft. Extends the proposal in [ADR-0085](0085-the-target-binds-its-drafter.md).
+**Status:** superseded by [ADR-0129](0129-linear-verification.md). Extends the proposal in [ADR-0085](0085-the-target-binds-its-drafter.md).
 **Revisit when:** a fork needs descendants or crosses a KV page.
 
 ## Decision

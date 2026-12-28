@@ -20,7 +20,6 @@ using Run = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>;  // slot, positi
 
 enum class Graph { mtp, dflash, dflash_attention };
 Graph graph;
-bool offer_sibling = false, spare_row = false;
 std::atomic<uint64_t> fake_clock_ns{1'000'000'000ULL};
 uint64_t read_fake_clock() { return fake_clock_ns.load(std::memory_order_relaxed); }
 void advance_clock_ms(uint64_t ms) { fake_clock_ns.fetch_add(ms * 1'000'000ULL, std::memory_order_relaxed); }
@@ -37,9 +36,6 @@ struct RoundModel : test::FakeModel, shared::MtpPasses, shared::DflashPasses {
     }
   }
   std::unique_ptr<Drafter> provider;
-  bool promoted = false;
-  bool terminal_forks() const override { return graph != Graph::mtp; }
-  void promote_terminal() override { promoted = true; }
   uint32_t swap_round(uint32_t, bool) override {
     advance_clock_ms(1);  // The engine counts a swap round only when it took time.
     return 0;
@@ -153,10 +149,6 @@ struct RoundModel : test::FakeModel, shared::MtpPasses, shared::DflashPasses {
           // Distinct certain tokens (not consecutive repeats) represent a confident block.
           for (size_t i = 0; i < block.size(); i++) block[i] = {{1 + (int32_t)i, 1}};
         }
-      }
-      if (offer_sibling && b.pos == 2 && block.size() == 3) {
-        block[1] = {{5, 0.1f}, {7, 0}};
-        block[2] = spare_row ? Logits{{6, 0.2f}, {8, 0}, {9, 0}} : Logits{{6, 0.2f}, {8, 0}};
       }
       out.push_back(std::move(block));
     }
@@ -362,26 +354,6 @@ void unequal_windows(int32_t poison) {
   engine_close(e);
 }
 
-#ifdef ENGINE_TERMINAL_FORK
-void terminal_window(bool side, bool spare = false) {
-  spare_row = spare;
-  offer_sibling = true;
-  engine_ctx *e = prime({{{4, 5, 6}, {}}});
-  offer_sibling = false;
-  const int32_t pick = side ? 7 : 5, next = side ? 14 : 13;
-  model->target = {{{4, 1}}, {{pick, 1}}, {{13, 1}}, {{14, 1}}};
-  auto tokens = run_plan(e, {0});
-  EXPECT((model->inputs == std::vector<Row>{{0, 2, 2}, {0, 3, 4}, {0, 4, 5}, {0, 5, 7}}), "fork inputs");
-  EXPECT(model->promoted == side, "wrong branch");
-  EXPECT((tokens == std::vector<Row>{{0, 3, 4}, {0, 4, pick}, {0, 5, next}}), "wrong branch samples");
-  EXPECT((model->successors == std::vector<Row>{{0, 2, 4}, {0, 3, pick}, {0, 4, next}}), "wrong context");
-  const auto st = stats(e);
-  EXPECT(st.layer_drafts_2 == 2 && st.layer_drafts_3 == 0 && st.layer_accepted_2 == 1, "fork counters");
-  EXPECT(st.layer_stop_p == unsigned(spare), "wrong probability stop");
-  engine_close(e);
-}
-#endif
-
 void partial_window() {
   engine_ctx *e = prime({{{4, 5, 6}, seeded()}});
   // At position 3 the anchor 2 is penalised. The draw picks 4; greedy would take 3.
@@ -528,14 +500,6 @@ int main() {
     unequal_windows(0);
     unequal_windows(15);
     partial_window();
-#ifdef ENGINE_TERMINAL_FORK
-    if (g == Graph::dflash) {
-      terminal_window(false);
-      terminal_window(true);
-      terminal_window(false, true);
-      terminal_window(true, true);
-    }
-#endif
     unequal_budgets();
     lookup_wins();
     fixed_work(false);

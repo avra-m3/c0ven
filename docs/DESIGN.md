@@ -667,8 +667,7 @@ By default a lone writer asks DFlash 2 for seven predictions unless lookup suppl
 The mask rows attend to each other, so removing the last rows before drafting can change even
 the first prediction. After the probability cutoff the core keeps the proposal intact until it
 knows that the slot still writes alone and will use the proposal rather than a lookup.
-The core does not shorten the prefix with an explicit
-`engine_config.draft_max`, in fixed-work checks or with the experimental terminal fork below.
+An explicit `engine_config.draft_max` or a fixed-work check disables this cut.
 
 For a request without penalties, `match_chance` estimates the chance of a match if the target
 reaches that prediction. The inputs are the gap between the two highest logits (at most six,
@@ -704,13 +703,6 @@ shortest safe prefix. Each attempt counts even if the timing is lost. After a pa
 next 30 eligible checks cannot probe. Once a shorter width is measured, only the rate comparison
 can shorten verification.
 
-With the experimental CMake option `ENGINE_TERMINAL_FORK=ON`, a lone greedy Qwen4 writer without penalties
-can replace the last draft with a second candidate at an earlier position
-([ADR-0095](adr/0095-terminal-sibling.md)). After a probability stop it can also keep the primary path
-and use the first spare row for a runner-up ([ADR-0096](adr/0096-spare-terminal-row.md)). Both choices
-require the full DFlash vocabulary and a scratch cell in the candidate's KV page. The target still chooses
-every token. Both alternatives count as drafts at their shared depth.
-
 A lone writer can use up to seven tokens that followed an earlier match of at least 12 tokens.
 With lookup a round can emit 8 tokens even when `engine_config.draft_max` limits the draft layer to fewer than 7
 proposals. Lookup checks the last four earlier occurrences of the final three tokens. Ordinarily the core
@@ -723,7 +715,7 @@ the same seven tokens. Before drafting, the core does not know where DFlash woul
 must therefore win the same comparison for every possible proposal length, from zero to seven.
 DFlash still receives confirmed rows and the target verifies the seven tokens as usual.
 This shortcut requires default depth, room for the full round and no other active slot.
-Sampling penalties, a terminal fork or a fixed-work check disable it. If a second writer
+Sampling penalties or a fixed-work check disable it. If a second writer
 joins the round before verification, the core drops the lookup.
 
 The target binds a drafter from the [selected files](MODEL_FILES.md#pointing-the-engine-at-the-files), or none.

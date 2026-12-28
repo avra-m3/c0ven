@@ -41,11 +41,7 @@ option(ENGINE_STREAM_VISION_WEIGHTS "Stage image weights from spare reserved pag
 if(ENGINE_STREAM_VISION_WEIGHTS)
   target_compile_definitions(engine_core PRIVATE ENGINE_STREAM_VISION_WEIGHTS)
 endif()
-option(ENGINE_TERMINAL_FORK "Try a same-page terminal sibling for greedy Qwen4 DFlash verification" OFF)
 add_library(engine_core_build INTERFACE)
-if(ENGINE_TERMINAL_FORK)
-  target_compile_definitions(engine_core_build INTERFACE ENGINE_TERMINAL_FORK)
-endif()
 target_include_directories(engine_core_build INTERFACE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/shared
                            ${CMAKE_SOURCE_DIR}/include)
 target_include_directories(engine_core_build SYSTEM INTERFACE ${ENGINE_GGML_INCLUDE_DIR})
