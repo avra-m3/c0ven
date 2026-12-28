@@ -1,8 +1,11 @@
 // One shortcut MoE. The two residuals straddle the mixer; the output precedes its FFN writer.
 #pragma once
 
+#include <future>
 #include <memory>
 
+#include "models/nemochonk/experts.h"
+#include "models/nemochonk/misses.h"
 #include "models/nemochonk/router.h"
 #include "models/shared/kv_share_vm.h"
 
@@ -53,6 +56,30 @@ class Moe {
 
   Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, unsigned threads, bool rare_on_cpu = false);
   ~Moe();
+
+  // The shortcut reads the pre-mixer residual. Keep the MoE scratch exclusive until
+  // complete. Destroying an unfinished shortcut joins any outstanding CPU work.
+  class Shortcut {
+    friend class Moe;
+    Shortcut(uint32_t layer, uint32_t rows, bool prompt, std::span<const ResidentExpert> entries)
+        : layer(layer), rows(rows), prompt(prompt), entries(entries) {}
+
+    uint32_t layer, rows;
+    bool prompt;
+    std::span<const ResidentExpert> entries;
+    std::array<const uint8_t *, 2> cache{};
+    MoeTimes times;
+    std::vector<Experts::Job> hits;
+    std::vector<MissJob> staged;
+    bool shared_reader = false;
+    std::future<MissStats> cpu;
+  };
+  // Single rank, with run's inputs. A ready norm is in shortcut_norm_buf for route,
+  // norm_buf for complete. Complete consumes the shortcut on the same MoE.
+  Shortcut route(uint32_t layer, uint32_t rows, const uint16_t *pre, const Routes *forced, bool prompt,
+                 bool norm_ready = false);
+  MoeTimes complete(Shortcut work, const uint16_t *post, uint16_t *routed, uint16_t *output,
+                    bool norm_ready = false);
 
   // Synchronous. Inputs and outputs are device BF16. forced, if supplied, holds host
   // [rows,10] pairs. Otherwise use the shortcut gate. selected stays valid until the next run.
