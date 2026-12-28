@@ -122,9 +122,10 @@ def test_gguf_draft_directory_error(tmp_path: Path):
 def test_discovery(directory: Path) -> None:
     model = directory.parent
     with patch.object(setup, "read_table") as table:
-        assert setup.draft_dir(model, cards=1) is None
+        assert setup.draft_dir(model, cards=1) == model
         assert setup.draft_dir(model, cards=2) == model
-        table.assert_called_once_with(model, draft=True)
+        assert table.call_count == 2
+        table.assert_called_with(model, draft=True)
     with pytest.raises(PlanError, match=r"missing model\.safetensors"):
         setup.open_config(model, PlanOptions(), draft=directory)
     _weights(directory)

@@ -344,6 +344,25 @@ to leave them out. Planning does not prepare files or open the devices:
 uv run python -m tools.plan --context 262144 --slots 1
 ```
 
+### Nano routing profiles
+
+Write one record per line in `prompts/prompts.jsonl`, for example `{"id": "sample", "tokens": [1, 42]}`.
+Encode the inputs with the target's Tekken tokenizer. Give the profiler a target-only placement for
+the same checkpoint, visible cards and `ENGINE_GROUPS` as the planner. With `nano` set to the
+checkpoint path and one card visible:
+
+```bash
+uv run python -m tools.plan --model "$nano" --cards 1 --slots 1 --context 1024 \
+  --no-draft --no-vision --kv-resident 0 --experts 96 --placement nano.plan
+build/tools/route_profile prompts nemochonk-routing_profile.tsv 1024 "$nano" nano.plan
+```
+
+The limit applies to each input. The output counts prompt rows by checkpoint layer and expert ID.
+Put `nemochonk-routing_profile.tsv` in `ENGINE_CACHE_DIR` to override the shipped profile. If neither
+file has counts for every routed layer, placement breaks ties by expert ID.
+Set `ENGINE_TRACE=1` for per-kernel prompt timings. Native callers set `Options::trace` and read
+`prompt_trace`, `step_trace` or `df_trace` with the card ordinal.
+
 ### The timeline
 
 `tools/attach.py` reads a running engine's timing rings into a Perfetto timeline. It runs in the engine's

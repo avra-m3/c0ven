@@ -175,12 +175,12 @@ def test_plan_tool(nano: Path, capsys: pytest.CaptureFixture[str]):
     assert tools_plan.main(["--model", str(nano)]) == 0
     output = " ".join(capsys.readouterr().out.split())
     assert "host headroom 5,368,709,120 B (5.00 GiB)" in output
-    assert "shared KV pool per card 10,871,635,968 B (10.12 GiB)" in output
+    assert "shared KV pool per card 339,738,624 B (0.32 GiB)" in output
 
 
 def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     with patch("engine.models.nemochonk.setup.find_dflash_dir", return_value=None):
-        assert draft_dir(nano, cards=1) is None
+        assert draft_dir(nano, cards=1) == nano
         assert draft_dir(nano, cards=2) == nano
     table = read_table(nano, draft=True)
     draft = [t for t in table.tensors if t.name.startswith("mtp_")]
@@ -193,8 +193,9 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
         if t.name == "mtp_linear.weight":
             a, b = (card_slice(t, i, 2) for i in range(2))
             assert (a.rows, a.row_bytes, a.stride, b.offset - a.offset) == (3072, 6144, 12288, 6144)
-    with pytest.raises(ValueError, match="two cards"):
-        model_memory(table, 1)
+    solo = model_memory(table, 1)
+    assert solo.draft_per_card > 1_878_470_656
+    assert solo.card_kv_cell == (9 * (1024 + 256),)
     memory = model_memory(table, 2)
     packed_head = (262_144 // 2) * (3072 // 32) * 17
     assert memory.draft_per_card == 944_582_656 + packed_head
@@ -250,8 +251,11 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     }
     with pytest.raises(PlanError, match="same checkpoint"):
         open_config(nano, opts, draft=nano.parent)
-    with pytest.raises(PlanError, match="two cards"):
-        open_config(nano, replace(opts, cards=1), draft=nano)
+    one, single = open_config(nano, replace(opts, cards=1), draft=nano)
+    assert one.private_prefix_tail
+    assert single.page_classes == 1
+    assert single.checkpoint_bytes == planned.checkpoint_bytes
+    assert len(one.routing_profile.splitlines()) == 28
 
 
 def _check_config(config: OpenConfig, shards: tuple[Path, ...], inventory: dict[str, _Entry]):
@@ -370,7 +374,7 @@ def test_split_page_classes(nano: Path, kv_tokens: int, pages: int):
     options = PlanOptions(cards=2, slots=3, context=2052, kv_tokens=kv_tokens, usable_vram=24 * GIB)
     config, mp = open_config(nano, options)
     assert config.pages == mp.pages == pages
-    assert mp.reserve_per_card == 3 * 28_409_856 + pages * PAGE_CELLS * 10_240
+    assert mp.reserve_per_card == 3 * 14_204_928 + pages * PAGE_CELLS * 9_216
 
 
 def test_draft_fit_suggestions(nano: Path):
@@ -378,11 +382,10 @@ def test_draft_fit_suggestions(nano: Path):
     opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=16 * GIB, host_memory=24 * GIB)
     with pytest.raises(PlanError) as error:
         memory_plan(memory, opts)
-    assert "--slots 5" in str(error.value)
+    assert "--slots 6" in str(error.value)
     assert "--context 65536 (with --slots 8)" in str(error.value)
-    with pytest.raises(PlanError, match="--slots 5"):
-        memory_plan(memory, replace(opts, host_memory=None))
-    memory_plan(memory, replace(opts, slots=5))
+    assert memory_plan(memory, replace(opts, host_memory=None)).kv_resident_cells == 32768
+    memory_plan(memory, replace(opts, slots=6))
     half = memory_plan(memory, replace(opts, context=65_536))
 
     # The smaller draft score scratch must count too: the suggested context fits with no bytes to spare.
@@ -394,7 +397,7 @@ def test_draft_fit_suggestions(nano: Path):
 
 def test_no_draft_advice_uses_text_reserves(nano: Path):
     opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=17 * GIB, host_memory=24 * GIB)
-    with pytest.raises(PlanError, match="610,894,526 B short"):
+    with pytest.raises(PlanError, match=r"streamed KV 18\.0"):
         open_config(nano, replace(opts, draft=False))
     with pytest.raises(PlanError, match="Options that fit") as error:
         open_config(nano, opts, draft=nano)
@@ -405,8 +408,11 @@ def test_short_context_advice(nano: Path):
     opts = PlanOptions(slots=1, context=4096, cards=1, usable_vram=int(11.89 * GIB), host_memory=24 * GIB)
     _, half = open_config(nano, replace(opts, context=2048))
     assert half.free_per_card == 13_300_177
+    _, streamed = open_config(nano, opts)
+    assert 0 < streamed.kv_resident_cells < opts.context
+    assert streamed.streamed_kv_bytes == opts.context * 8 * 1280
     with pytest.raises(PlanError, match=r"7,671,343 B short.*--context 2048"):
-        open_config(nano, opts)
+        open_config(nano, replace(opts, kv_resident=0))
 
 
 def test_split_decode_budget(nano: Path):
@@ -436,7 +442,9 @@ def test_arena_fallback(nano: Path):
         patch("engine.process.cache_dir", return_value=None),
         patch("engine.process.serve", return_value=0) as serve,
     ):
-        assert process.main(["--model", str(nano), "--context", "2052", "--hugepages"]) == 0
+        assert (
+            process.main(["--model", str(nano), "--context", "2052", "--hugepages", "--no-vision", "--no-draft"]) == 0
+        )
     check = serve.call_args.kwargs["check_loaded"]
     facts = mock.open(serve.call_args.args[1])
     assert check(facts) is not None
@@ -555,3 +563,91 @@ def test_image_host_budget(nano: Path):
     assert enabled.image_layout == protocol.ROW_IMAGE_LAYOUT
     assert plan.weights_per_card == baseline.weights_per_card
     assert plan.options.host_working == baseline.options.host_working + 4 * GIB
+
+
+@pytest.mark.parametrize("cards", range(1, 9))
+def test_grouped_layout(nano: Path, cards: int):
+    table = read_table(nano, draft=True)
+    sizes = model_memory(table, cards, card_vram=(24 * GIB,) * cards)
+    assert sizes.page_classes == min(cards, 2)
+    assert sorted(d for group in sizes.groups for d in group) == list(range(cards))
+    assert [i for lo, hi in sizes.group_layers for i in range(lo, hi)] == list(range(28))
+    assert sum(sizes.card_state) == 28_409_856
+    assert sizes.checkpoint_bytes == 28_409_856 + 6144 + 4
+    opts = PlanOptions(
+        cards=cards,
+        slots=2,
+        context=4096,
+        usable_vram=24 * GIB,
+        experts_per_layer=7,
+        kv_tokens=2_097_152,
+        kv_resident=4096,
+        prompt_chunk=0,
+    )
+    mp = memory_plan(sizes, opts)
+    assert mp.page_classes == sizes.page_classes
+    assert mp.tiers
+    assert mp.tiers.vram == (7,) * 28
+    assert mp.kv_resident_cells == 4096
+    assert mp.streamed_kv_bytes == opts.kv_tokens * sum(sizes.card_kv_cell)
+    for devs, (lo, hi) in zip(sizes.groups, sizes.group_layers, strict=True):
+        for dev in devs:
+            assert mp.card_layer_experts[dev] == (0,) * lo + (7,) * (hi - lo) + (0,) * (28 - hi)
+
+
+def test_pool_can_return_arena_pieces_to_avoid_a_host_shortfall(nano: Path):
+    options = PlanOptions(
+        cards=1,
+        usable_vram=23 * GIB,
+        slots=1,
+        context=4096,
+        kv_tokens=2_097_152,
+        hugetlb_pool=34 * GIB,
+        huge_page=GIB,
+        arena_memlock=0,
+        kv_resident=8,
+    )
+    _, probe = open_config(nano, options, draft=nano)
+    assert probe.host_page_budget().kv == 0
+    constrained = replace(options, host_memory=18 * GIB)
+    budget = replace(probe, options=constrained).host_page_budget()
+    assert budget.kv == 23 * GIB
+    assert budget.arena == 11 * GIB
+    config, loaded = open_config(nano, replace(constrained, kv_hugetlb=budget.kv), draft=nano)
+    assert config.arena_huge_pieces == 11
+    assert config.kv_hugetlb == budget.kv
+    assert loaded.arena_reserved_bytes <= budget.arena
+    assert loaded.tiers is not None
+    assert probe.tiers is not None
+    assert sum(loaded.tiers.ssd) > sum(probe.tiers.ssd)
+    assert loaded.host_bytes <= 13 * GIB
+    assert loaded.kv_staging_bytes == options.context * 1280
+
+
+def test_nano_stream_and_automatic_full_pool(nano: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("ENGINE_GROUPS", "1,1")
+    opts = PlanOptions(cards=2, usable_vram=48 * GIB, slots=2, context=4096, kv_tokens=65536, prompt_chunk=0)
+    cfg, full = open_config(nano, opts, draft=nano)
+    assert full.page_classes == 1
+    assert len(cfg.routing_profile.splitlines()) == 28
+    assert cfg.serial_prompt
+    assert cfg.prompt_chunk == 0
+    assert full.experts_total == full.experts_cached
+    assert full.streamed_kv_bytes == full.kv_resident_cells == 0
+    opts = replace(opts, kv_tokens=2_097_152, usable_vram=18 * GIB)
+    cfg, stream = open_config(nano, opts, draft=nano)
+    _, probed = open_config(nano, replace(opts, card_vram=(18 * GIB,) * 2), draft=nano)
+    assert stream.card_weights == probed.card_weights
+    assert stream.card_layer_experts == probed.card_layer_experts
+    assert cfg.kv_resident_cells == 32768
+    assert stream.streamed_kv_bytes == opts.kv_tokens * 9 * (1024 + 256)
+    assert stream.shared_kv_per_card < full.shared_kv_per_card * 2
+    assert stream.tiers is not None
+    assert sum(stream.tiers.ssd) > 0
+    staged_opts = replace(opts, hugetlb_pool=100 * GIB, kv_hugetlb=stream.streamed_kv_bytes)
+    _, staged = open_config(nano, staged_opts, draft=nano)
+    assert staged.kv_staging_bytes == opts.context * (1024 + 256)
+    assert staged.kv_reserved_bytes == stream.streamed_kv_bytes
+    monkeypatch.setenv("ENGINE_GROUPS", "2,1")
+    with pytest.raises(PlanError, match="ENGINE_GROUPS"):
+        open_config(nano, opts, draft=nano)

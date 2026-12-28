@@ -11,11 +11,11 @@ The arguments after the image name in `docker run` are the server's options. The
 | `--context` | Qwen's trained length; see [Nano's default and limit](MODEL_FILES.md#nemochonk-nano) | Context length in tokens. For Qwen, a multiple of 4 up to 4 times the trained length. Above that trained length, YaRN scales every request, short ones too. |
 | `--default-max-tokens` | the rest of the context | What a request without `max_tokens` may write, in tokens (`32k` is 32,768). |
 | `--kv-tokens` | slots x context | The KV cache the slots share, in tokens (`512k` is 524,288), at least `--context`. See below for how each model uses memory. |
-| `--kv-resident` | automatic | For Qwen: tokens of KV to keep on the cards per slot, rounded up to whole page stripes. `0` requires the whole pool in VRAM. |
-| `--experts` | automatic | For Qwen: maximum cached experts per routed layer. `0` leaves all routed experts off the cards. |
+| `--kv-resident` | automatic | Tokens of KV to keep on the cards per slot, rounded up to whole page stripes. `0` requires the whole pool in VRAM. |
+| `--experts` | automatic | Maximum cached experts per routed layer. `0` leaves all routed experts off the cards. |
 | `--ram-max` | available ordinary RAM less the host reserve | GiB of ordinary host memory the engine may use. Cold experts stay in the model files when RAM is short. |
-| `--prompt-chunk` | model default | For Qwen: maximum prompt rows per pass, a multiple of 64. `0` reads one token per step and skips vision. |
-| `--vision` | model default | A matching projector GGUF or indexed checkpoint. Cannot be used with `--prompt-chunk 0`. |
+| `--prompt-chunk` | model default | Maximum prompt rows per pass, a multiple of 64. `0` reads one token per step and skips vision. |
+| `--vision` | auto-detect | A matching projector GGUF or indexed checkpoint. Cannot be used with `--prompt-chunk 0`. |
 | `--no-vision` | off | Skip image weights and their memory allowance. |
 | `--kv-disk` | | A folder on a fast drive for checkpoints the server would otherwise drop. In a container, a mounted volume. See [the disk tier](CACHING.md#the-disk-tier). |
 | `--kv-disk-gib` | `64` | GiB the `--kv-disk` folder holds at most; the checkpoints used longest ago go first. |
@@ -40,13 +40,13 @@ pauses and starts again from where it was once there is room, rereading its prom
 ([CACHING.md](CACHING.md#the-shared-room-for-the-token-cache)). One that reaches `max_tokens`, or
 `--default-max-tokens` without it, ends with the finish reason `length`.
 
-For Qwen the [planner](adr/0132-streamed-kv.md) keeps the whole KV pool in VRAM if every card can hold
+The [planner](adr/0132-streamed-kv.md) keeps the whole KV pool in VRAM if every card can hold
 its share alongside all experts. Otherwise it sizes a ring per slot and keeps a full copy in
 pinned host memory or [reserved huge pages](#reserved-huge-pages). For Flash-Next the host copy takes
 [13,056 bytes per token](measurements/MEMORY_BUDGET.md#kv-computed), or 13.7 GB for four 262,144-token slots.
 Increasing `--kv-tokens` allows more cached prefixes without raising the context limit of one request.
 
-The Qwen [expert cache](adr/0133-expert-tiers.md) can borrow idle KV blocks unless `--deterministic` or
+The [expert cache](adr/0133-expert-tiers.md) can borrow idle KV blocks unless `--deterministic` or
 `--experts` is set. The engine keeps uncached experts in locked RAM or huge pages up to its memory
 budget. It reads the coldest from the model files on demand. Use a fast local drive that supports
 direct I/O. A low locked-memory limit can increase disk reads. `--kv-disk` controls a separate cache
@@ -66,11 +66,12 @@ It does not guarantee identical tokens. Use `--deterministic` for token checks.
 
 ## Card groups
 
-Qwen4 and Flash-Next use one to eight visible cards. By default the engine forms pairs and leaves one
+Qwen4, Flash-Next and Nano use one to eight visible cards. By default the engine forms pairs and leaves one
 single card at the end for an odd count. Set `ENGINE_GROUPS` to a comma-separated list of group widths
 to change the split. Each width is 1 or 2 and the sum must equal the card count. For example, `1,2`
 places the first layers on one card and the last layers, output head and drafter on a pair.
 [Qwen placement](adr/0118-qwen-card-groups.md) considers peer access as well as card memory.
+[Nano](adr/0134-shared-card-groups.md) groups by memory and passes rows through host buffers.
 The planner and the core cap each card separately before grouping and setting aside the driver's reserve.
 Without a cap, each card keeps its own capacity. Qwen's pairs can differ from the planner's when peer access varies.
 With more than one group the plan keeps its per-card working memory estimates: a single value from a previous load cannot describe different layer ranges.
