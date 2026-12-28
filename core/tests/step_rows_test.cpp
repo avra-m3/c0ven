@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstring>
 #include <random>
+#include <utility>
 #include <vector>
 
 #include "models/qwen4exp/kernel_sizes.h"
@@ -219,55 +220,72 @@ int main() {
     rt.free(ngroups);
   }
 
-  // mv_xmx_bf16 at 8 rows from the build for 8 (common_r8), and at 8, 12 and 16 from the build for 16.
-  {
-    const uint32_t N = 96, K = 256, ks = 4;
+  // Each split has its own rounding. Compare every prefix to its full tile, including the last partial column.
+  for (auto [N, K] : {std::pair{257u, 2048u}, {513u, 2560u}, {128u, 3072u}, {260u, 8192u}}) {
     std::mt19937 rng(11);
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<uint16_t> W((size_t)N * K), X((size_t)STEP_MAX_ROWS * K);
     for (auto &w : W) w = to_bf16(normal(rng) * 0.05f);
     for (auto &x : X) x = to_bf16(normal(rng));
+    const size_t size = (size_t)STEP_MAX_ROWS * N;
+    std::vector<double> ref(size);
+    double big = 0, worst = 0;
+    for (size_t i = 0; i < size; ++i) {
+      for (uint32_t k = 0; k < K; ++k)
+        ref[i] += (double)from_bf16(W[i % N * K + k]) * from_bf16(X[i / N * K + k]);
+      big = std::max(big, std::abs(ref[i]));
+    }
+
     auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, W.size() * 2));
     auto *dX = static_cast<uint16_t *>(rt.alloc_device(card, X.size() * 2));
     auto *ntok = static_cast<uint32_t *>(rt.alloc_host(4));
-    auto *y = static_cast<float *>(rt.alloc_host((size_t)STEP_MAX_ROWS * N * 4));
+    auto *y = static_cast<float *>(rt.alloc_host((size + N) * sizeof(float)));
+    auto *peer = static_cast<float *>(rt.alloc_host((size + N) * sizeof(float)));
+    auto *yb = static_cast<uint16_t *>(rt.alloc_host((size + N) * sizeof(uint16_t)));
     L.copy(dW, W.data(), W.size() * 2);
     L.copy(dX, X.data(), X.size() * 2);
     L.synchronize();
-    const uint32_t zero = 0;
-    const float one = 1.0f;
-    uint16_t *no_yb = nullptr;
-    std::vector<float> first8;
-    const struct {
-      const char *module;
-      uint32_t n;
-    } runs[] = {{"common_r8", 8}, {"common", 8}, {"common", 12}, {"common", 16}};
-    for (const auto &run : runs) {
-      const uint32_t n = run.n;
-      *ntok = n;
-      std::fill(y, y + (size_t)STEP_MAX_ROWS * N, NAN);
-      L.launch(lib.get(card, run.module, "mv_xmx_bf16"), {dW, N, K, K, dX, ntok, y, N, zero, one, N, ks, no_yb},
-               (N + 15) / 16, 1, 1, 16 * ks);
-      L.synchronize();
-      double big = 0, worst = 0;
-      for (uint32_t t = 0; t < n; t++)
-        for (uint32_t i = 0; i < N; i++) {
-          double ref = 0;
-          for (uint32_t k = 0; k < K; k++)
-            ref += (double)from_bf16(W[(size_t)i * K + k]) * from_bf16(X[(size_t)t * K + k]);
-          big = std::max(big, std::fabs(ref));
-          worst = std::max(worst, std::fabs(ref - y[(size_t)t * N + i]));
+    for (uint32_t ks : {1u, 2u, 4u, 8u, 16u}) {
+      // The compact kernel starts its DPAS blocks separately on Xe-HPG. Compare like with like.
+      std::vector<float> full, compact_full;
+      auto run = [&](const char *module, uint32_t n, bool compact) {
+        *ntok = n;
+        std::fill_n(y, size + N, NAN);
+        std::fill_n(peer, size + N, NAN);
+        std::fill_n(yb, size + N, 0x7fc0);
+        const auto kernel = lib.get(card, module, compact ? "mv_xmx_bf16_ks" : "mv_xmx_bf16");
+        if (compact)
+          L.launch(kernel, {dW, N, K, K, dX, ntok, y, N, 0u, 1.f, ks, yb, N, peer}, (N + 15) / 16, 1, 1, 16 * ks);
+        else
+          L.launch(kernel, {dW, N, K, K, dX, ntok, y, N, 0u, 1.f, N, ks, yb}, (N + 15) / 16, 1, 1, 16 * ks);
+        L.synchronize();
+        for (size_t i = 0; i < n * N; ++i) {
+          EXPECT(std::isfinite(y[i]) && yb[i] == to_bf16(y[i]), "missing or misrounded output at %zu", i);
+          worst = std::max(worst, std::abs(ref[i] - y[i]));
         }
-      if (!(worst <= 2e-3 * big)) {
-        std::printf("FAIL mv_xmx_bf16 (%s), %u rows: off by %g of %g\n", run.module, n, worst, big);
-        failures++;
-      }
-      if (first8.empty()) first8.assign(y, y + (size_t)8 * N);
-      else if (std::memcmp(first8.data(), y, (size_t)8 * N * 4) != 0) {
-        std::printf("FAIL mv_xmx_bf16 (%s), %u rows: rows 0-7 differ from common_r8's 8-row product\n", run.module, n);
-        failures++;
+        for (size_t i = n * N; i < size + N; ++i)
+          EXPECT(std::isnan(y[i]) && std::isnan(peer[i]) && yb[i] == 0x7fc0, "wrote past %u rows at %zu", n, i);
+        const auto bytes = size_t(n) * N * sizeof(float);
+        if (compact) EXPECT(!std::memcmp(y, peer, bytes), "second destination differs at %u rows", n);
+        auto &prefix = compact ? compact_full : full;
+        if (prefix.empty()) prefix.assign(y, y + n * N);
+        EXPECT(!std::memcmp(prefix.data(), y, bytes), "%s compact=%d split=%u rows=%u", module, compact, ks, n);
+      };
+      for (uint32_t n = STEP_MAX_ROWS; n > 0; --n) {
+        run("common", n, false);
+        if (n > STEP_NARROW_ROWS) continue;
+        run("common_r8", n, false);
+        if (ks <= 8) run("common_r8", n, true);
       }
     }
+    std::printf("mv_xmx_bf16 %ux%u: max error %g of %g\n", N, K, worst, big);
+    EXPECT(worst <= 2e-3 * big, "BF16 product exceeds tolerance");
+    rt.free(yb);
+    rt.free(peer);
+    rt.free(y);
+    rt.free(ntok);
+    rt.free(dX);
+    rt.free(dW);
   }
 
   if (failures) return 1;
