@@ -20,6 +20,15 @@ struct MQA {
     uint16_t *key, *value;  // one BF16 head per physical cell
     const uint32_t *pages;
     uint32_t npp, pool_cells;
+    uint16_t *host_key = nullptr, *host_value = nullptr;
+    uint32_t resident = UINT32_MAX;  // hot ring size in cells
+    uint16_t *host_index = nullptr;
+    const uint32_t *physical = nullptr;  // null for a pinned window in logical order
+
+    void rebase(uint32_t slot) {
+      pages += size_t(slot) * npp;
+      if (physical) physical += size_t(slot) * npp;
+    }
   };
   struct Selection {
     uint32_t *cells, *count;  // [row,budget] and [row], prefix length for each query

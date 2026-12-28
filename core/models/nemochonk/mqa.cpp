@@ -35,7 +35,8 @@ void MQA::store_index(ze::List &list, uint32_t layer, uint32_t rows, const uint3
   project(list, *this, prefix + "wk.weight", rows, counts, ntok, 128, E, input, s.key, projection, layer == draft_layer);
   list.launch(lib.get(card, "index_bf16", "index_norm"),
               {s.key, trunk.at(prefix + "k_norm.weight"), trunk.at(prefix + "k_norm.bias"),
-               128u, index_cache, cache.pages, cache.npp, slot, pos, cards, card, step}, rows, 1, 1, 128);
+               128u, index_cache, cache.pages, cache.npp, slot, pos, cards, card, step,
+               cache.host_index, cache.resident, cache.physical}, rows, 1, 1, 128);
 }
 
 void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
@@ -49,7 +50,8 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   const uint32_t length = pos + (step ? 1 : rows);
   auto kernel = [&](const char *name) { return lib.get(card, "index_bf16", name); };
   list.launch(kernel("index_norm"), {input, trunk.at(prefix + "q_input_norm.weight"),
-              trunk.at(prefix + "q_input_norm.bias"), E, s.norm, cache.pages, 0u, slot, pos, cards, card, step},
+              trunk.at(prefix + "q_input_norm.bias"), E, s.norm, cache.pages, 0u, slot, pos, cards, card, step,
+                                      nullptr, 0u, nullptr},
               rows, 1, 1, 128);
   project(list, *this, prefix + "wq_b.weight", rows, counts, ntok, 512, E, s.norm, s.query, projection);
   store_index(list, layer, rows, counts, pos, slot, input, cache, index_cache, s, projection, step, ntok);
@@ -58,11 +60,13 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   const uint32_t span = ((pages + cards - 1) / cards) * KV_PAGE_CELLS;
   if (!step && rows >= 2 && (uintptr_t(s.query) & 63u) == 0) {
     list.launch(kernel("index_scores_xmx"),
-                {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, rows, length, s.scores, cards, card},
+                {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, rows, length, s.scores, cards, card,
+                 cache.host_index, cache.resident},
                 (span + 63) / 64, (rows + 15) / 16, 1, 64);
   } else {
     list.launch(kernel("index_scores"),
-                {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, length, s.scores, cards, card, step},
+                {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, length, s.scores, cards, card, step,
+                 cache.host_index, cache.resident},
                 (span + 63) / 64, rows, 1, 64);
   }
   if (cards == 2) {
@@ -96,11 +100,11 @@ void MQA::record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt,
     if (!s.prompt_context) throw std::invalid_argument("missing FP32 prompt context");
     list.launch(lib.get(card, "attention_bf16", "p_attn_fp32"),
                 {s.qt, cache.pages, cache.key, cache.value, h, h, 1u, selected.cells, selected.count, prompt,
-                 s.prompt_context, cache.npp}, 1, groups, 1, lib.arch(card).vector_sg * 16u);
+                 s.prompt_context, cache.npp, cache.host_key, cache.host_value, cache.resident}, 1, groups, 1, lib.arch(card).vector_sg * 16u);
   } else {
     list.launch(lib.get(card, "attention_bf16", "p_attn_xmx"),
                 {s.qt, cache.pages, cache.key, cache.value, h, h, 1u, selected.cells, selected.count, prompt,
-                 s.context, cache.npp, cache.pool_cells}, 1, groups, 1, lib.arch(card).vector_sg * 16u);
+                 s.context, cache.npp, cache.pool_cells, cache.host_key, cache.host_value, cache.resident}, 1, groups, 1, lib.arch(card).vector_sg * 16u);
   }
 }
 
@@ -111,7 +115,8 @@ void MQA::store(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *c
   project(list, *this, prefix + "wk.weight", rows, counts, ntok, D, E, input, s.key, s.projection, layer == draft_layer);
   project(list, *this, prefix + "wv.weight", rows, counts, ntok, D, E, input, s.value, s.projection, layer == draft_layer);
   list.launch(lib.get(card, "attention_bf16", "attn_store"),
-              {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step}, rows, 1, 1, D);
+              {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step,
+               cache.host_key, cache.host_value, cache.resident, cache.physical}, rows, 1, 1, D);
 }
 
 void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, const PromptPlan *prompt,
@@ -133,7 +138,8 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                  E, input, counts, ksplit, s.query, s.key, s.value},
                 wgs, 1, 1, lib.arch(card).vector_sg * ksplit);
     list.launch(kernel("attn_store"),
-                {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step}, rows, 1, 1, D);
+                {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step,
+               cache.host_key, cache.host_value, cache.resident, cache.physical}, rows, 1, 1, D);
   } else {
     project(list, *this, prefix + "wq.weight", rows, counts, ntok, q, E, input, s.query, s.projection);
     store(list, layer, rows, counts, prompt, step, input, cache, s);
@@ -144,7 +150,7 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   } else {
     list.launch(kernel(dual ? "attn_split8" : "attn_split"),
                 {s.query, cache.key, cache.value, cache.pages, cache.npp, h, 1u, selected.cells, selected.count,
-                 step, s.part}, 1, rows, h, D);
+                 step, s.part, cache.host_key, cache.host_value, cache.resident}, 1, rows, h, D);
     list.launch(kernel(dual ? "attn_merge8" : "attn_merge"), {h, selected.count, step, s.part, s.context},
                 h, rows, 1, D);
   }

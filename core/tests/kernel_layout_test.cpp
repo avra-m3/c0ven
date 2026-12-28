@@ -112,6 +112,10 @@ int main() {
     EXPECT(kl::select_gdn_prompt(b60, true) == kl::GdnPromptMode::chunked_wy, "B60 chunked WY");
     EXPECT(kl::select_gdn_prompt(b60, false) == kl::GdnPromptMode::recurrent, "B60 recurrent without module");
     EXPECT(kl::select_gdn_prompt(b580, true) == kl::GdnPromptMode::chunked_wy, "B580 chunked WY");
+    for (const auto &card : {acm_g10, acm_g11, acm_g12, b60}) {
+      EXPECT(kl::select_gdp_prompt(card, true) == kl::GdnPromptMode::chunked_wy, "Nano chunked prompt");
+      EXPECT(kl::select_gdp_prompt(card, false) == kl::GdnPromptMode::recurrent, "Nano without GDP module");
+    }
     EXPECT(kl::select_gdn_prompt(acm_g10, true) == kl::GdnPromptMode::recurrent, "ACM G10 recurrent");
     EXPECT(kl::select_gdn_prompt(acm_g11, true) == kl::GdnPromptMode::recurrent, "ACM G11 recurrent");
     EXPECT(kl::select_gdn_prompt(acm_g12, true) == kl::GdnPromptMode::recurrent, "ACM G12 recurrent");

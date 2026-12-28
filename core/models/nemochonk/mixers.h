@@ -1,6 +1,7 @@
 // Nano trunk mixers. Standalone calls complete on all cards before returning.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -8,6 +9,7 @@
 
 #include "models/nemochonk/gdp.h"
 #include "models/shared/kv_share_vm.h"
+#include "models/shared/kv_stream.h"
 
 namespace engine::nemochonk {
 
@@ -18,8 +20,22 @@ class Mixers {
   // Context counts tokens per slot. Zero pages gives every slot a disjoint full context.
   // Borrow runtime, library and weights for this object's lifetime.
   Mixers(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t context, uint32_t max_rows,
-         uint32_t slots = 1, uint32_t pages = 0, bool share_kv = false, bool verify = false);
+         uint32_t slots = 1, uint32_t pages = 0, bool share_kv = false, bool verify = false,
+         uint32_t resident_cells = 0, uint32_t page_classes = 0);
   ~Mixers();
+
+  // The runtime owns pinned allocations. The model keeps these bindings through sleep.
+  struct Backing {
+    shared::KvHost storage;
+    bool staged() const { return storage.slab != nullptr; }
+    std::array<uint16_t *, 2> staging{};
+  };
+  uint64_t host_bytes() const;
+  // Bind the authoritative physical pool before the first pass and again after wake.
+  void init_kv_host(Backing &backing);
+  void kvs_claim(uint32_t slot, uint32_t pos, uint32_t tokens);
+  void kvs_drop(uint32_t slot, uint32_t pages);
+  bool staged() const;
 
   // Clear GDP history and state. Page contents and mappings survive for prefix reuse.
   void reset(uint32_t slot = 0);
@@ -40,7 +56,7 @@ class Mixers {
   size_t checkpoint_bytes() const;
   void save(uint32_t slot, void *dst);
   void load(uint32_t slot, const void *src);
-  // The single-card path verifies serially. Paired GDP kernels write the same snapshots directly.
+  // Serial verification saves a snapshot per step. Batched GDP writes the same snapshots directly.
   void save_verification_row(uint32_t slot, uint32_t row);
   // Publish the last retained GDP snapshot of each validated run.
   void commit_runs(const CommitPlan &plan);
