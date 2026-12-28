@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "util/host_pool.h"
@@ -11,6 +12,28 @@ namespace engine::shared {
 
 // Return a CPU-only slab, or null for pinned driver memory. Check the combined fallback allowance first.
 HostSlab *init_kv_host(HostPool &pool, uint64_t bytes, uint64_t budget, uint64_t fallback, bool can_stage);
+
+// Host planes survive device release. The pool owns slab memory; the runtime owns pinned memory.
+// Bind by index on wake, never carve a second copy from an already full slab.
+struct KvHost {
+  struct Plane {
+    uint8_t *data = nullptr;
+    size_t bytes = 0;
+  };
+  HostSlab *slab = nullptr;
+  std::vector<Plane> planes;
+  uint8_t *bind(size_t id, size_t bytes, auto &rt) {
+    if (!bytes) throw std::invalid_argument("empty KV plane");
+    if (planes.size() <= id) planes.resize(id + 1);
+    auto &p = planes[id];
+    if (!p.data) p = {slab ? slab->carve(bytes, 64) : static_cast<uint8_t *>(rt.alloc_host(bytes)), bytes};
+    if (p.bytes != bytes) throw std::logic_error("KV plane changed on wake");
+    return p.data;
+  }
+};
+
+// Write contiguous pinned rows back to one physical host page. pos is the logical token offset.
+void flush_dec_kv(void *host, uint32_t page, uint32_t pos, const void *src, size_t row_bytes, uint32_t rows = 1);
 
 // Write-through rings preserve page class. A device ID below resident() denotes VRAM; higher IDs
 // address the host by physical page, or by logical page in a one-layer pinned staging window.
