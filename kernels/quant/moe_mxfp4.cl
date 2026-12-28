@@ -1,7 +1,7 @@
 // MXFP4 expert products. Each slot holds matrices of N x K codes followed by one E8M0 byte per 32 values.
 // Assignment a reads x[a * K ..] and writes y[a * N ..]. N is a multiple of 64 and K a multiple of 32.
 #include "a8.h"
-#include "builtins.h"
+#include "xmx.h"
 #include "doorbell.h"
 #include "moe_tile.h"
 #include "group_slots.h"
@@ -159,6 +159,9 @@ kernel void moe_mxfp4_g(global const uchar *cache, ulong slot_bytes, ulong matri
   }
 }
 
+#ifdef ENGINE_HPG
+#include "moe_mxfp4.h"
+#else
 // Each lane supplies one output column to DPAS. The 2D reads zero-fill past the tile's last assignment.
 // Normal scales (e in [113, 140]) apply an exact FP16 power-of-2 exponent shift; extreme scales apply scale_f32 in FP32.
 static inline void product_tile(global const uchar *codes, MoeTile t, uint N, uint K, global const half *x,
@@ -276,7 +279,9 @@ static inline void product_tile_fused(global const uchar *codes, MoeTile t, uint
   }
 }
 
-REQD_SG __attribute__((reqd_work_group_size(128, 1, 1)))
+#endif
+
+REQD_XMX_SG __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void moe_mxfp4_w1_act(global const uchar *cache, ulong slot_bytes, ulong matrix_offset,
                              global const MoeTile *tiles, global const uint *ntiles, uint N, uint K,
                              global const half *x, global half *y) {
@@ -291,7 +296,7 @@ kernel void moe_mxfp4_w1_act(global const uchar *cache, ulong slot_bytes, ulong 
     product_tile_fused(codes, t, N, K, x, y, 0, pairs, 2, 1);
 }
 
-REQD_SG __attribute__((reqd_work_group_size(128, 1, 1)))
+REQD_XMX_SG __attribute__((reqd_work_group_size(128, 1, 1)))
 kernel void moe_mxfp4_w2_scatter(global const uchar *cache, ulong slot_bytes, ulong matrix_offset,
                                  global const MoeTile *tiles, global const uint *ntiles, uint N, uint K,
                                  global const half *x, global const uint *asg, global float *y) {
@@ -306,7 +311,7 @@ kernel void moe_mxfp4_w2_scatter(global const uchar *cache, ulong slot_bytes, ul
     product_tile_fused(codes, t, N, K, x, y, asg, pairs, 2, 2);
 }
 
-REQD_SG __attribute__((reqd_work_group_size(64, 1, 1)))
+REQD_XMX_SG __attribute__((reqd_work_group_size(64, 1, 1)))
 kernel void moe_mxfp4_t(global const uchar *cache, ulong slot_bytes, ulong matrix_offset, global const MoeTile *tiles,
                         global const uint *ntiles, uint N, uint K, global const half *x, global float *y) {
   if (get_group_id(1) >= *ntiles) return;

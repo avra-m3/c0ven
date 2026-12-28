@@ -191,6 +191,12 @@ inline GdnPromptMode select_gdn_prompt(const ze::ArchProfile &arch, bool has_chu
   return (arch.supports_chunked_wy && has_chunked_module) ? GdnPromptMode::chunked_wy : GdnPromptMode::recurrent;
 }
 
+// Nano's Xe-HPG kernel solves the triangular system in FP32 without TF32 XMX.
+inline GdnPromptMode select_gdp_prompt(const ze::ArchProfile &arch, bool has_chunked_module) {
+  if (arch.is_hpg() && has_chunked_module) return GdnPromptMode::chunked_wy;
+  return select_gdn_prompt(arch, has_chunked_module);
+}
+
 enum class HcCombineMode { fused, split_pair };
 
 inline HcCombineMode select_hc_combine(const ze::ArchProfile &arch) {

@@ -13,6 +13,8 @@ typedef short8 xmx_a_t;
 static inline float8 xmx_dpas_f16(xmx_a_t a, int8 b, float8 c) { return dpas_f16(a, b, c); }
 static inline float8 xmx_dpas_bf16(xmx_a_t a, int8 b, float8 c) { return dpas_bf16(a, b, c); }
 
+static inline float8 xmx_dpas_bf16_first(xmx_a_t a, int8 b, float8 c) { return xmx_dpas_bf16(a, b, c); }
+
 // Reads an 8-row by 16-column tile of 16-bit values from base[row0..row0+7][k0..k0+15] with 0 padding past height.
 static inline xmx_a_t xmx_load_a8(__global const ushort *base, uint K, uint height, uint k0, uint row0) {
   return sg_load_16b_8x16(base, K * 2, height, K * 2, k0, row0);
