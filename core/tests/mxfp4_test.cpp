@@ -113,7 +113,6 @@ int main() try {
 
   if (test::gpus() == 0) return test::no_gpu();
   engine::ze::Runtime rt;
-  if (rt.cards()[0].ip_version < (20u << 22)) return test::skip("MXFP4 kernels require Xe2 or later");
   engine::ze::Library lib(rt);
   engine::ze::List L(rt, 0, engine::ze::List::immediate);
 
