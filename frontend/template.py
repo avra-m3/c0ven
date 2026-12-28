@@ -202,7 +202,7 @@ class TekkenTemplate:
         else:
             ids, last = self._literals.ids(self.tokenizer, self._custom.render(c))
         if c.enable_thinking is False and c.add_generation_prompt:
-            # v15 has no "off" effort. Prefill a closed reasoning block unless the template already does.
+            # Close the reasoning block unless the template already does.
             if last != self.end_think:
                 if last != self.think:
                     ids.append(self.think)
@@ -211,9 +211,11 @@ class TekkenTemplate:
         return ids, last == self.think
 
     def _native(self, c: Conversation) -> list[int]:
-        effort = "low" if c.enable_thinking is False else c.reasoning_effort or "high"
-        if effort not in self.efforts.levels:
-            raise TemplateFailed("Nano reasoning_effort must be low, high or max")
+        effort = None if c.enable_thinking is False else c.reasoning_effort or "high"
+        if effort == "medium":
+            effort = self.efforts.nearest("medium")
+        if effort is not None and effort not in self.efforts.levels:
+            raise TemplateFailed("Nano reasoning_effort must be low, medium, high or max")
         ids = [self._id("<s>")]
 
         def content(value: object, media: bool = False) -> None:
@@ -239,13 +241,9 @@ class TekkenTemplate:
             content(value, tag in ("INST", "TOOL_RESULTS"))
             ids.append(self._id(f"[/{tag}]"))
 
-        messages = c.messages
-        if messages and messages[0]["role"] == "system":
-            block("SYSTEM_PROMPT", messages[0].get("content"))
-            messages = messages[1:]
-        if c.tools:
+        def settings() -> None:
             definitions: list[dict[str, JSON]] = []
-            for tool in c.tools:
+            for tool in c.tools or ():
                 fn = tool["function"]
                 spec: dict[str, JSON] = {
                     "name": fn["name"],
@@ -253,9 +251,18 @@ class TekkenTemplate:
                     "parameters": fn.get("parameters") or {},
                 }
                 definitions.append({"type": "function", "function": spec})
-            block("AVAILABLE_TOOLS", _tojson(definitions))
-        block("MODEL_SETTINGS", _tojson({"reasoning_effort": effort}))
-        for m in messages:
+            if definitions:
+                block("AVAILABLE_TOOLS", _tojson(definitions))
+            block("MODEL_SETTINGS", _tojson({"reasoning_effort": effort}))
+
+        settings_pending = True
+        for m in c.messages:
+            if m["role"] == "system":
+                block("SYSTEM_PROMPT", m.get("content"))
+                continue
+            if settings_pending:
+                settings()
+                settings_pending = False
             if m["role"] == "user":
                 block("INST", m.get("content"))
             elif m["role"] == "assistant":
@@ -272,7 +279,9 @@ class TekkenTemplate:
             elif m["role"] == "tool":
                 block("TOOL_RESULTS", m.get("content"))
             else:
-                raise TemplateFailed("Nano accepts a system message only at the start")
+                raise TemplateFailed(f"unsupported Tekken message role {m['role']!r}")
+        if settings_pending:
+            settings()
         return ids
 
     def render(self, c: Conversation) -> str:
