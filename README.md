@@ -280,8 +280,8 @@ For developers:
 - [docs/spec/](docs/spec/): what the model computes, its quant formats, and Strata's design.
 - [LEVEL_ZERO.md](docs/measurements/LEVEL_ZERO.md): Level Zero on the B60s, need by need.
 - [REFERENCE_OUTPUTS.md](docs/measurements/REFERENCE_OUTPUTS.md): the llama.cpp outputs the engine is checked against.
-- [MEASUREMENTS.md](docs/measurements/MEASUREMENTS.md): the measured numbers: Level Zero operations and kernels on the B60, the
-  host, the engine, and the machine they were taken on.
+- [MEASUREMENTS.md](docs/measurements/MEASUREMENTS.md): how fast the engine runs, how closely its output matches
+  the references, and the measurements behind its design.
 - [The ADRs](docs/adr/README.md): the decisions, and why they were made.
 - [AGENTS.md](AGENTS.md): the working rules for contributors, people and agents.
 

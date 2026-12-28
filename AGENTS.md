@@ -29,7 +29,9 @@ For people and agents alike.
 - No codenames. Name the thing, or link the record, ADR or issue that holds it: not "P27 measured", "H9" or
   "stage 5". Names a reader types or searches for stay: files, functions, kernels, tests, flags, prompts, ADR
   numbers, commits.
-- Each measured number links the row of [docs/measurements/MEASUREMENTS.md](docs/measurements/MEASUREMENTS.md) it comes from.
+- Link each measured number to its row in [MEASUREMENTS.md](docs/measurements/MEASUREMENTS.md). Keep a result there
+  only as a baseline for a supported configuration or as evidence for a claim or design decision
+  ([ADR-0129](docs/adr/0129-which-measurements-to-publish.md)).
 - An unmeasured number is labelled *estimate*, with its method.
 - One home per fact; elsewhere, link to it: Level Zero calls in [LEVEL_ZERO.md](docs/measurements/LEVEL_ZERO.md), the model's and
   Strata's behaviour in [docs/spec/](docs/spec/).
