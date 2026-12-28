@@ -308,7 +308,8 @@ uint64_t Mixers::host_bytes() const {
 
 bool Mixers::staged() const { return impl_->staged; }
 
-void Mixers::init_kv_host(Backing &backing, HostSlab *slab) {
+void Mixers::init_kv_host(Backing &backing) {
+  auto *slab = backing.storage.slab;
   auto &m = *impl_;
   if (!host_bytes()) return;
   const auto slots = uint32_t(m.mapped.size());
@@ -317,12 +318,8 @@ void Mixers::init_kv_host(Backing &backing, HostSlab *slab) {
   m.ring.emplace(slots, m.npp, kv_pages(), m.resident / KV_PAGE_CELLS / slots, m.classes, m.staged);
   size_t plane = 0;
   auto take = [&](size_t width) -> uint16_t * {
-    if (plane == backing.planes.size()) {
-      const auto bytes = size_t(m.pool) * width * sizeof(uint16_t);
-      auto *ptr = slab ? slab->carve(bytes, 64) : m.plans.rt.alloc_host(bytes);
-      backing.planes.push_back(static_cast<uint16_t *>(ptr));
-    }
-    return backing.planes.at(plane++);
+    const auto bytes = size_t(m.pool) * width * sizeof(uint16_t);
+    return reinterpret_cast<uint16_t *>(backing.storage.bind(plane++, bytes, m.plans.rt));
   };
   for (auto &c : m.cards) {
     const size_t cells = size_t(m.npp) * KV_PAGE_CELLS;
@@ -417,11 +414,12 @@ void Mixers::Impl::stage(uint32_t layer, uint32_t slot, uint32_t pos, uint32_t n
       const auto first = std::max(begin, p * KV_PAGE_CELLS);
       const auto last = std::min(end, (p + 1) * KV_PAGE_CELLS);
       auto transfer = [&](uint16_t *host, uint16_t *pinned, size_t width, size_t div) {
-        auto *physical = host + kv_cell(id / div, first) * width;
         auto *logical = pinned + kv_cell(p / div, first) * width;
-        const size_t bytes = (last - first) * width * sizeof(uint16_t);
-        if (flush) std::memcpy(physical, logical, bytes);
-        else std::memcpy(logical, physical, bytes);
+        const size_t row = width * sizeof(uint16_t);
+        if (flush)
+          shared::flush_dec_kv(host, id / div, first, logical, row, last - first);
+        else
+          std::memcpy(logical, host + kv_cell(id / div, first) * width, (last - first) * row);
       };
       transfer(l.host_key, l.kv.host_key, MQA::D, 1);
       transfer(l.host_value, l.kv.host_value, MQA::D, 1);
@@ -430,7 +428,6 @@ void Mixers::Impl::stage(uint32_t layer, uint32_t slot, uint32_t pos, uint32_t n
     }
   }
 }
-
 
 size_t Mixers::checkpoint_bytes() const { return impl_->cards.front()->ngdp * sizeof(Recurrent<1>); }
 
