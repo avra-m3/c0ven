@@ -20,7 +20,7 @@ from engine.api.mock import MockEngine
 from engine.host import Card, Host
 from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.nemochonk.memory import memory_plan, model_memory
-from engine.models.nemochonk.setup import MAX_SERVE_CARDS, draft_dir, open_config
+from engine.models.nemochonk.setup import MAX_SERVE_CARDS, draft_dir, open_config, vision_file
 from engine.models.nemochonk.split import card_slice
 from engine.models.nemochonk.tensors import LAYER_PATTERN, read_table, recognize
 from engine.process import architecture, model_module
@@ -563,6 +563,11 @@ def test_image_host_budget(nano: Path):
     assert enabled.image_layout == protocol.ROW_IMAGE_LAYOUT
     assert plan.weights_per_card == baseline.weights_per_card
     assert plan.options.host_working == baseline.options.host_working + 4 * GIB
+
+
+def test_embedded_encoder(nano: Path, shards: tuple[Path, ...]):
+    for path in [nano, *shards, nano / _INDEX]:
+        assert vision_file(path) == nano / _INDEX
 
 
 @pytest.mark.parametrize("cards", range(1, 9))

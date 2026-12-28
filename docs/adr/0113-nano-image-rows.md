@@ -2,6 +2,7 @@
 
 **Status:** draft. Extends [ADR-0031](0031-images-through-the-prompt-path.md) and
 [ADR-0110](0110-shared-vision.md).
+Encoder placement and selection superseded by [ADR-0135](0135-streamed-pixtral.md).
 **Revisit when:** an encoder on the cards can take the same images within the text model's memory budget.
 
 ## Decision

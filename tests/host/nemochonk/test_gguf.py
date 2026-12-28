@@ -19,12 +19,16 @@ from frontend.tokenizer import encode
 from tests.helpers import tiny_tokenizer
 
 
-def test_published_projector_beside_gguf(tmp_path: Path):
+def test_unique_projector_beside_gguf(tmp_path: Path):
     model = tmp_path / "nano-00002-of-00002.gguf"
-    (tmp_path / "mmproj-other.gguf").touch()
     assert vision_file(model) is None
+    other = tmp_path / "mmproj-other.gguf"
+    other.touch()
+    assert vision_file(model) == other
     projector = tmp_path / "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
     projector.touch()
+    assert vision_file(model) is None
+    other.unlink()
     assert vision_file(model) == projector
     assert vision_file(tmp_path) is None
     assert vision_file(tmp_path / "consolidated.safetensors.index.json") is None
