@@ -1,6 +1,8 @@
 // Recorded DFlash 2 projections and transformer layers. Model-specific launch sequences may bypass this recorder.
 #include "models/shared/dflash_record.h"
 
+#include "models/shared/decode_exchange.h"
+
 namespace engine::shared {
 
 template <class RingT>
@@ -42,25 +44,18 @@ void DflashRecorder::record(ze::List &L, DflashCardBuffers<RingT> &D, uint32_t W
     }
     return;
   }
-  // A staged exchange needs distinct storage for every product. Peer copies reuse a buffer after the
-  // following exchange, when both consumers have advanced past its previous contents.
+  const DecodeGroup group{c, C};
+  const size_t stride = (size_t)STEP_MAX_ROWS * E;
   uint32_t x = 0;
-  const bool peer = local != nullptr;
-  auto partial = [&](uint32_t ex, uint32_t from) {
-    if (peer) return local + ((size_t)(ex % 2) * C + from) * STEP_MAX_ROWS * E;
-    if (C == 1 && !staged) return D.xc;
-    return staged + ((size_t)ex * C + from) * STEP_MAX_ROWS * E;
-  };
-  auto event = [&]() { return C > 1 && !peer ? events[x * C + c] : nullptr; };
-  auto send = [&]() {
-    if (!peer) return;
-    float *to = remote + ((size_t)(x % 2) * C + c) * STEP_MAX_ROWS * E;
-    L.copy(to, partial(x, c), (size_t)W * E * 4, events[x * C + c]);
-  };
-  auto exchange = [&](const float *base) {
-    send();
+  auto project = [&](const uint16_t *weight, uint32_t k, const uint16_t *input, const float *base) {
+    auto ready = C > 1 ? events[x * C + c] : nullptr;
+    // The convolution scratch is free once the input to the projection is ready.
+    const auto p = local ? group.peer(local, remote, x % 2, stride, ready)
+                         : group.staged(D.xc, staged, x * C * stride, stride, ready);
+    bf16mv(weight, E, k, input, p.output, p.signal());
+    p.publish(L, (size_t)W * E);
     if (C > 1) L.wait({events[x * C + (1 - c)]});
-    L.launch(df("df_finish"), {partial(x, 0), C, D.dyn, base, pl, D.h, shape.conv_group_size}, E / 64, W, 1, 64);
+    L.launch(df("df_finish"), {p.rows, C, D.dyn, base, pl, D.h, shape.conv_group_size}, E / 64, W, 1, 64);
     x++;
   };
   const uint32_t qkvd = qd + 2 * kd;
@@ -77,16 +72,14 @@ void DflashRecorder::record(ze::List &L, DflashCardBuffers<RingT> &D, uint32_t W
              nq + nkv, W, 1, shape.head_dim);
     L.launch(df("df_attn"), {D.q, Ly.rk, Ly.rv, nq, nkv, pl, D.part}, nq / attn_heads, W, splits, shape.head_dim);
     L.launch(df("df_merge"), {nq, pl, D.part, D.o, D.ob, splits}, nq, W, 1, shape.head_dim);
-    bf16mv(Ly.o, E, qd, D.ob, partial(x, c), event());
-    exchange(Ly.abase);
+    project(Ly.o, qd, D.ob, Ly.abase);
     // The MLP, between its own convolutions.
     L.launch(df("df_norm"), {D.h, Ly.post_norm, nrows, D.x, D.xb, E, shape.rms_norm_eps}, W, 1, 1, 256);
     bf16mv(Ly.mkp, shape.kp_dim(), E, D.xb, D.dyn);
     L.launch(df("df_conv"), {D.x, D.dyn, Ly.mbase, pl, D.xc, D.xcb, shape.conv_group_size}, E / 64, W, 1, 64);
     bf16mv(Ly.gu, 2 * D.ff, E, D.xcb, D.gu);
     L.launch(df("df_swiglu"), {D.gu, D.ff, pl, D.gub}, (D.ff + 63) / 64, W, 1, 64);
-    bf16mv(Ly.down, E, D.ff, D.gub, partial(x, c), event());
-    exchange(Ly.mbase);
+    project(Ly.down, D.ff, D.gub, Ly.mbase);
   }
   L.launch(df("df_norm_head"), {D.h, D.norm, pl, D.hn, E, shape.rms_norm_eps}, W, 1, 1, 256);
   if (D.projection) {
