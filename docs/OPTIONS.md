@@ -53,6 +53,14 @@ each card, for a card that also drives a desktop (`python -m engine --help` list
 It keeps expert swaps on their fixed schedule and ignores measured window and scheduler costs.
 It does not guarantee identical tokens. Use `--deterministic` for token checks.
 
+## Qwen card groups
+
+Qwen4 and Flash-Next use one to eight visible cards. By default the engine forms pairs and leaves one
+single card at the end for an odd count. Set `ENGINE_GROUPS` to a comma-separated list of group widths
+to change the split. Each width is 1 or 2 and the sum must equal the card count. For example, `1,2`
+places the first layers on one card and the last layers, output head and drafter on a pair.
+The [placement rule](adr/0118-qwen-card-groups.md) uses the cards' memory and peer access.
+
 ## Reserved huge pages
 
 The cards read the expert arena in place. When the kernel moves one of its small pages, a card stops until it can

@@ -154,7 +154,7 @@ struct Dflash::Impl {
     auto &entry = head_rows ? d.block_lists[{rows, head_rows}] : d.context_lists[rows];
     if (entry) return *entry;
     auto q = std::make_unique<ze::List>(rt, c, ze::List::regular);
-    const shared::DflashRecorder recorder{lib, nano_dflash, "nano_dflash", c, C, DF_SPLITS, DF_ATTN_HEADS};
+    const shared::DflashRecorder recorder{lib, nano_dflash, "nano_dflash", c, c, C, DF_SPLITS, DF_ATTN_HEADS};
     const auto ready = events[context_event * C + c];
     if (!head_rows) {
       q->copy(d.cplan, ctx, sizeof(DraftPlan));

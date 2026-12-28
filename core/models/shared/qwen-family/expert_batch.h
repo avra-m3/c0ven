@@ -10,7 +10,7 @@
 #include "load/direct.h"
 #include "load/gguf.h"
 
-namespace engine::qwen4 {
+namespace engine::qwen_family {
 
 struct ExpertBatch {
   AlignedBuffer buf;
@@ -43,4 +43,4 @@ struct ExpertBatch {
   }
 };
 
-}  // namespace engine::qwen4
+}  // namespace engine::qwen_family
