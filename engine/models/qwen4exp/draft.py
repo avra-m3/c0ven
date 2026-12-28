@@ -42,7 +42,8 @@ def read_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
     if kind is DraftKind.DFLASH:
         geometry = read_dflash_geometry(directory)
         return DflashTensors(geometry, read_dflash_shapes(directory, expected=geometry.shapes()))
-    return {n: tuple(t["shape"]) for n, t in json.loads((directory / "mtp-manifest.json").read_text()).items()}
+    manifest = json.loads((directory / "mtp-manifest.json").read_text())
+    return {n: tuple(t["shape"]) for n, t in manifest.items() if n != "source"}
 
 
 def draft_kv_cell(shapes: dict[str, tuple[int, ...]], attention_kv: int) -> int:

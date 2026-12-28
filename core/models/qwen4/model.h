@@ -377,7 +377,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   GgufModel gguf_;
   ImageShape image_shape_;
   Shape shape_;  // the file's sizes; those still fixed at build time equal it once the constructor has checked them
-  std::string layer_module_, prompt_module_;  // the kernels built for the main shape and expert count
+  std::string layer_module_, prompt_module_;  // the decode and prompt kernels for this shape
   std::unique_ptr<HostPool> host_pool_;
   GgufTensor token_embedding_;
   std::unique_ptr<ze::Runtime> rt_;

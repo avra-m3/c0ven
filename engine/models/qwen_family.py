@@ -26,7 +26,7 @@ from engine.models.qwen4exp.draft import (
     read_shapes,
 )
 from engine.models.qwen4exp.tensors import Category, FileTensor, LayerKind, TensorTable, from_gguf_cached
-from engine.models.qwen_checkpoint import checkpoint
+from engine.models.qwen_checkpoint import checkpoint, router_width
 from engine.models.shared.dflash import DflashTensors, find_dflash_dir
 from engine.models.shared.open_config import build_open_config
 from engine.safetensors import is_safetensors
@@ -445,6 +445,7 @@ def model_memory(
     split_of: Callable[[str], SplitKind],
     working: Mapping[int, int],
     *,
+    working_experts: int = 512,
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
     replicate_ple_history: bool = False,
@@ -456,15 +457,35 @@ def model_memory(
     """Bytes per card for `table` on 1..MAX_CARDS cards. One or two cards in a single group hold every layer; more
     cards (or an ENGINE_GROUPS override) split layers into asymmetric groups of width 1 or 2. `shapes` describes the
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
-    fixed working bytes per card, excluding the reserve. With `replicate_ple_history`, each card reserves and
-    checkpoints a full PLE history. `dflash_value_bytes` is the size of each DFlash ring element.
+    fixed working bytes per card at `working_experts` rows per router, excluding the reserve.
+    With `replicate_ple_history`, each card reserves and checkpoints a full PLE history.
+    `dflash_value_bytes` is the size of each DFlash ring element.
     `dflash_prompt` enables full prompt-window capture and uses taps after the configured layers.
     A positive `resident_block_bytes` enables full KV residency for a single group and gives the VM block size
-    for its expert cache. Raise ValueError for an unsupported card count."""
+    for its expert cache. Raise ValueError for an unsupported card count or incompatible router."""
     if not 1 <= cards <= MAX_CARDS:
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
+    arch = table.architecture
+    used = table.field(f"{arch}.expert_used_count")
+    width = table.field(f"{arch}.embedding_length")
+    count = router_width(table.field(f"{arch}.expert_count"), used, table.layers)
+    for tensor in table.tensors:
+        if tensor.name.endswith(".ffn_gate_inp.weight") and tensor.shape != (width, count):
+            raise ValueError(f"{tensor.name} disagrees with embedding_length or expert_count")
+        if tensor.category is Category.EXPERTS and (len(tensor.shape) != 3 or tensor.shape[-1] != count):
+            raise ValueError(f"{tensor.name} disagrees with expert_count")
+    head = 0
+    if any(name.startswith("mtp.") for name in shapes):
+        router = shapes.get("mtp.layers.0.mlp.gate.weight", ())
+        if len(router) != 2 or router[1] != width:
+            raise ValueError(f"MTP needs a router of embedding width {width}; the head gives {router}")
+        head = router_width(router[0], used, 1)
+    # Extra prompt logits, count/base/cursor, two tile lists and three maps per layer beyond the reference budget.
+    extra = max(0, count - working_experts) * ((PROMPT_CHUNK + 3 + 3 * table.layers) * F32 + 2 * 16)
+    # The target and MTP share STEP_MAX_ROWS of decode logits.
+    extra += max(0, max(count, head) - working_experts) * 16 * F32
     expert_total = table.bytes_of(Category.EXPERTS)
-    experts = table.layers * table.experts_per_layer
+    experts = table.layers * count
     kinds = table.layer_kinds()
     attention = kinds.count(LayerKind.ATTENTION)
     kv_values, key_values = _widths(table)
@@ -546,7 +567,7 @@ def model_memory(
             resident_expert_bytes=full_cache,
             weights_per_card=sum(bytes_per_card(t, cards, split_of) for t in table.tensors),
             draft_per_card=draft_per_card(shapes, cards, mtp_expert_bytes=mtp_expert_bytes),
-            working_per_card=CORE_RESERVE + working[cards],
+            working_per_card=CORE_RESERVE + working[cards] + extra,
             layers=table.layers,
             experts=experts,
             expert_bytes=expert_total // experts,
@@ -589,7 +610,7 @@ def model_memory(
                 w_bytes += bytes_per_card(t, w, split_of)
         card_weights.append(w_bytes)
         card_draft.append(draft_per_card(shapes, w, mtp_expert_bytes=mtp_expert_bytes) if is_last else 0)
-        card_working.append(CORE_RESERVE + working[w])
+        card_working.append(CORE_RESERVE + working[w] + extra)
         card_staging.append(STAGED_LAYERS * max(_stage_bytes(table, layer, w) for layer in range(grp.l0, grp.l1)))
         card_attn.append(sum(1 for layer in range(grp.l0, grp.l1) if kinds[layer] is LayerKind.ATTENTION))
         card_gdn.append(sum(1 for layer in range(grp.l0, grp.l1) if kinds[layer] is LayerKind.DELTANET))

@@ -191,7 +191,7 @@ def test_first_load_matches_the_core_fit(tmp_path: Path, cards: int, plain: floa
 
 
 def test_qwen4_plan_refuses_the_flash_next_mtp_router():
-    with pytest.raises(ValueError, match="Qwen4 MTP needs a 256 by 2048 router"):
+    with pytest.raises(ValueError, match="MTP needs a router of embedding width 2048"):
         setup.open_config(None, plan_options(context=4096, slots=1), draft=COMMITTED)
 
 
@@ -206,26 +206,28 @@ def test_qwen4_plan_refuses_the_flash_next_dflash_width(tmp_path: Path):
 
 
 @pytest.mark.parametrize("cards", [1, 2])
-def test_qwen4_plan_sizes_the_raw_mtp_head(tmp_path: Path, cards: int):
+@pytest.mark.parametrize("count", [8, 256, 383, 513])
+def test_qwen4_plan_sizes_the_raw_mtp_head(tmp_path: Path, cards: int, count: int):
     # The planning manifest needs no weight payloads. Check router rows, packed expert slots and split projections.
     mlp, attn = "mtp.layers.0.mlp.", "mtp.layers.0.self_attn."
     shapes = {
-        mlp + "gate.weight": [256, 2048],
-        mlp + "experts.gate_up_proj": [256, 1024, 2048],
-        mlp + "experts.down_proj": [256, 2048, 512],
+        mlp + "gate.weight": [count, 2048],
+        mlp + "experts.gate_up_proj": [count, 1024, 2048],
+        mlp + "experts.down_proj": [count, 2048, 512],
         mlp + "shared_expert.gate_proj.weight": [512, 2048],
         attn + "k_proj.weight": [512, 2048],
         attn + "v_proj.weight": [512, 2048],
     }
     mtp = tmp_path / "mtp"
     mtp.mkdir()
-    (mtp / "mtp-manifest.json").write_text(json.dumps({k: {"dtype": "BF16", "shape": v} for k, v in shapes.items()}))
+    manifest = {k: {"dtype": "BF16", "shape": v} for k, v in shapes.items()}
+    (mtp / "mtp-manifest.json").write_text(json.dumps({"source": "checkpoint", **manifest}))
     directory = setup.draft_dir(tmp_path / "model.gguf")
     assert directory == mtp
     cfg, plan = setup.open_config(None, plan_options(cards=cards, context=4096, slots=1), draft=directory)
     assert cfg.draft_dir == str(mtp)
     packed_matrix = 2048 * (512 // cards) // 32 * 18
-    assert plan.draft_per_card == 256 * (2048 * 2 + 3 * packed_matrix + 4) + 3 * 512 * 2048 * 2 // cards
+    assert plan.draft_per_card == count * (2048 * 2 + 3 * packed_matrix + 4) + 3 * 512 * 2048 * 2 // cards
 
 
 @pytest.mark.parametrize("cards", [1, 2])

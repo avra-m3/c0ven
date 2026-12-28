@@ -35,7 +35,7 @@ struct MtpShape {
 // Target fields the MTP head's recorded kernels and shared target buffers require.
 struct MtpTarget {
   uint32_t embd, vocab, layers, hc, hc_lr, att_key, att_h, att_kv, used, ff, att_splits;
-  std::string (*module)(uint32_t experts);  // throws if this model has no such module
+  std::string (*module)(uint32_t experts);
 };
 
 // target has passed shape_mismatches. Checks all raw tensors, including experts served from a quantised cache.

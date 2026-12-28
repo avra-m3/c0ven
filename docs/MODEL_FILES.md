@@ -14,8 +14,9 @@ The default file is ISTA-DASLab's GSQ-RCO IQ3_S GGUF of Qwen3.8-Flash-Next
 At load the engine reads the model's sizes and trained context from the file
 ([ADR-0062](adr/0062-a-models-shape-comes-from-its-file.md)).
 It stops, naming each problem, if a size that is still fixed at build time differs, if the sizes do not fit together, or
-if they do not divide equally between the cards. The kernels are built for 512 and 256 experts a layer, so a file of
-another count stops the same way ([ADR-0063](adr/0063-a-kernel-module-for-each-expert-count.md)).
+if they do not divide equally between the cards. The [Qwen routers](adr/0122-runtime-qwen-routers.md) read the
+expert count from the checkpoint. Each layer must have one router row per expert and enough experts to select
+10 per token on Flash-Next or 8 on Qwen4.
 
 ## Qwen safetensors
 
@@ -209,7 +210,7 @@ select the [following layer](https://github.com/sgl-project/sglang/blob/b69214f3
 The Qwen4 DFlash drafter stores its sliding keys and values in FP16 and accumulates attention in FP32.
 Its `sliding_window` is 2,048 positions. The [prompt path](adr/0102-qwen4-dflash-prompt-window.md) fills that
 window from the rows the target reads, including image rows.
-For [MTP](#the-mtp-layer) use a Qwen4 head. Its router has 256 experts and a 2,048-value embedding.
+For [MTP](#the-mtp-layer) use a Qwen4 head. Its router takes a 2,048-value embedding.
 The Flash-Next head cannot be used.
 
 #### A smaller DFlash output vocabulary
@@ -362,10 +363,11 @@ safetensors order), `shard`, `file_range` (absolute start and exclusive end in b
 There is no enclosing `tensors` key.
 
 The loader checks the byte length of each raw tensor it uses, including the experts when their cache is present.
-If the directory has a manifest, its BF16 shapes must match the raw layout. The router can have 256 or 512 expert
-rows independently of the target's router. The head borrows the target's residual streams, embedding, output head and
-decode scratch. Its attention dimensions, hyper-connection rank and expert width must fit that layout. Each card
-takes equal shares of the attention heads and expert width, with a multiple of 64 expert values per card.
+If the directory has a manifest, its BF16 shapes must match the raw layout. The number of router rows gives the
+head's expert count, which can differ from the target's. The head borrows the target's residual streams,
+embedding, output head and decode scratch. Its attention dimensions, hyper-connection rank and expert width
+must fit that layout. Each card takes equal shares of the attention heads and expert width, with a multiple of
+64 expert values per card.
 
 ### The DFlash 2 drafter
 

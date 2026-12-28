@@ -1452,11 +1452,11 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     // once for all of them.
     L.together(true);
     if (!Ly.cache)
-      L.launch(q4("router"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan}, W, 1, 1,
-               lib_->arch(dev).vector_sg);
+      L.launch(q4("router"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan,
+                              shape_.experts}, W, 1, 1, lib_->arch(dev).vector_sg);
     else
       L.launch(q4("router_group"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan,
-                                    card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
+                                    card.groups, card.ngroups, shape_.experts}, 1, 1, 1, group_wg(W));
     L.launch(q4("swiglu_a8"), {card.shg, card.shu, card.ff, plan, card.sha8}, (card.ff / 32 + 3) / 4, W, 1, 64);
     L.together(false);
     const bool layer_split = host_events && mi < miss_layers_.size() && miss_layers_[mi] == l;
@@ -1499,11 +1499,11 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     float *p2 = ex2_ + l * ex_layer + (size_t)c * STEP_MAX_ROWS * shape_.embd;
     const float *cpu = c == 0 ? cpu_y_ + (size_t)l * STEP_MAX_ROWS * shape_.embd : nullptr;
     if (peer) {
-      L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, xp_block(card, 1)},
-               shape_.embd / 64, W, 1, 64);
+      L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, xp_block(card, 1),
+                                   shape_.experts}, shape_.embd / 64, W, 1, 64);
       send_peer(1, l, C);
     } else {
-      L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, p2},
+      L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, p2, shape_.experts},
                shape_.embd / 64, W, 1, 64, 1, 1, (*events_)[ev(l, C + c)]);
     }
     // The next layer's first norm with this combine, but before layer 1 (PLE) or a group boundary.

@@ -84,7 +84,7 @@ struct Model::Layer : qwen_family::ExpertCache {
   float *qn = nullptr, *kn = nullptr, *iqn = nullptr, *ikn = nullptr;
   uint16_t *idx_w = nullptr;  // indexer query (512 rows) then key (128 rows)
   // MoE.
-  uint16_t *router = nullptr;  // 512 router rows, then the shared expert's gate row
+  uint16_t *router = nullptr;  // one row per expert, then the shared expert's gate
   Mat sh_gate, sh_up, sh_down;
   // Per-slot state.
   float *conv_state = nullptr, *S = nullptr;
