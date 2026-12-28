@@ -242,7 +242,7 @@ int main() {
       engine::open_model(input, {});
       EXPECT(false, "unexpected engine for %s", input.c_str());
     } catch (const std::runtime_error &e) {
-      EXPECT(std::string(e.what()) == "Nano requires a measured routing profile", "%s", e.what());
+      EXPECT(std::string(e.what()) == "Nano requires a placement plan", "%s", e.what());
     }
   }
   std::puts("Nano: text inventory, packed expert pread and factory profile requirement passed");

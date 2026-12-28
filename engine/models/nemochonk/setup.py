@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import protocol
+from engine.api.abi import MAX_CARDS
 from engine.api.interface import PAGE_CELLS, OpenConfig, Tensor
 from engine.gguf_files import first_shard
 from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions
@@ -18,6 +19,7 @@ from engine.models.nemochonk.placement import routing_profile
 from engine.models.nemochonk.split import split_of
 from engine.models.nemochonk.tensors import LAYER_PATTERN, read_table, same_checkpoint
 from engine.models.shared.dflash import DraftKind, classify_draft_dir, find_dflash_dir, require_dflash_or_mtp
+from engine.models.shared.groups import configured_group_widths
 from engine.models.shared.open_config import build_open_config
 from engine.models.shared.turns import LONG_SYSTEM, boundary_checkpoint_rule
 from engine.safetensors import is_safetensors
@@ -33,7 +35,7 @@ __all__ = [
     "vision_file",
 ]
 
-MAX_SERVE_CARDS = 2
+MAX_SERVE_CARDS = MAX_CARDS
 SUPPORTS_KV_DISK: bool = True
 
 # shared/quant.h: both physical planes belong to a single packed format.
@@ -41,17 +43,15 @@ _TYPE = {"BF16": 30, "F32": 0, "U8": 256}
 
 
 def planning_cards(available: int) -> int:
-    """Plan on the first two available cards at most. Zero means no cards were read."""
+    """Plan on at most MAX_SERVE_CARDS visible devices. Zero means no cards were read."""
     return min(available, MAX_SERVE_CARDS)
 
 
 def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
-    """Prefer DFlash 2 beside the checkpoint on either card count, then embedded MTP on two cards.
+    """Prefer DFlash 2 beside the checkpoint, then NextN on the final group of cards.
     Ignore table_cache. Raise FileNotFoundError for a retired split DFlash layout."""
     if (dflash := find_dflash_dir(model)) is not None:
         return dflash
-    if cards != 2:
-        return None
     try:
         if not is_safetensors(model):
             return gguf_draft(model, LAYER_PATTERN)
@@ -133,15 +133,15 @@ def open_config(
     """Plan text tensors from a directory, index or shard under the given card and host limits.
 
     Ignore table_cache. GGUF headers use shard identity. Pass deterministic and the CPU worker count
-    (overridden by ENGINE_CPU_WORKERS) to open. Two cards share one placement and split the
-    resident weights. Pass a DFlash 2 directory as draft, or the checkpoint or companion GGUF for two-card MTP.
+    (overridden by ENGINE_CPU_WORKERS) to open. Each group splits the weights of its layer range.
+    Pass a DFlash 2 directory as draft, or the checkpoint or companion GGUF for MTP.
     Raise PlanError for invalid files, options or drafts.
     """
     workers = effective_cpu_workers(cpu_workers)
     if model is None or options.ngram_in_ram:
         raise PlanError("NemoChonk needs a text checkpoint without an n-gram table")
-    if options.cards not in (1, 2):
-        raise PlanError("NemoChonk needs one or two cards")
+    if not 1 <= options.cards <= MAX_SERVE_CARDS:
+        raise PlanError(f"NemoChonk needs 1..{MAX_SERVE_CARDS} cards")
     if options.context % PAGE_CELLS or options.context > MAX_CONTEXT:
         raise PlanError(f"Nano context must be a multiple of {PAGE_CELLS} up to {MAX_CONTEXT}")
     try:
@@ -150,7 +150,7 @@ def open_config(
         if draft is not None and not (indexed and same_checkpoint(model, draft)):
             if draft.is_dir() and classify_draft_dir(draft) not in (DraftKind.NONE, DraftKind.MTP):
                 require_dflash_or_mtp(draft)
-                dflash = dflash_memory(draft, options.cards)
+                dflash = dflash_memory(draft, configured_group_widths(options.cards)[-1])
             elif indexed:
                 raise PlanError("Nano MTP requires the same checkpoint for target and draft")
             elif draft.is_dir():
@@ -160,7 +160,7 @@ def open_config(
         pattern = table.params["hybrid_layer_pattern"]
         if dflash and (table.params["vocab_size"] != 262_144 or pattern != LAYER_PATTERN):
             raise PlanError("Nano DFlash requires its trained layer schedule and vocabulary")
-        memory = model_memory(table, options.cards, dflash=dflash)
+        memory = model_memory(table, options.cards, dflash=dflash, card_vram=options.group_vram)
         tensors = tuple(
             Tensor(t.name, _TYPE[t.dtype], t.shard, t.offset, t.nbytes, t.shape, split_of(t.name, pattern), t.layer)
             for t in table.tensors

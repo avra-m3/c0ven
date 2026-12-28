@@ -12,6 +12,7 @@
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "models/nemochonk/weights.h"
+#include "models/shared/expert_movement.h"
 #include "models/shared/kv_vm.h"
 #include "util/host_pool.h"
 
@@ -35,9 +36,10 @@ struct LayerPlan {
   uint32_t layer, gpu, host, disk;
   // GPU slots first, then arena and disk. Empty means ascending IDs for load-only tests.
   std::vector<uint32_t> order = {};
+  bool owned = true;
 };
 
-enum class Tier { gpu, host, disk };
+using Tier = shared::ExpertTier;
 
 // Card 0's file slice, relative to the tensor start. Card 1 gets the other half or a replica.
 struct SplitTensor {
@@ -67,24 +69,37 @@ struct ResidentExpert {
 
 std::array<DiskSpan, 4> expert_spans(const Weights &weights, uint32_t layer, uint32_t id);
 
+// All stages allocate in checkpoint order. A piece's tail can hold the next stage's first experts.
+struct ExpertArena {
+  explicit ExpertArena(uint64_t reserved) : pieces(1ull << 30, cpu::Arena::Policy::thp, reserved, &pool) {}
+  HostPool pool;
+  cpu::Arena pieces;
+};
+
 class Residency {
  public:
   // rt must outlive this object. Other inputs are borrowed during loading. For two cards,
   // supply one slice per loaded file tensor, including expert scales but excluding qscale.
   // hugetlb_arena permits reserved pages up to the plan's whole arena pieces.
   Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
-            std::span<const SplitTensor> split = {}, bool hugetlb_arena = false, bool share_kv = false);
+            std::span<const SplitTensor> split = {}, bool hugetlb_arena = false, bool share_kv = false,
+            std::shared_ptr<ExpertArena> shared_arena = {});
 
+  shared::SwapTables swap_tables() const;
+  std::span<const uint32_t> order(uint32_t row) const { return layer_plans_.at(row).order; }
+  bool owns(uint32_t row) const { return layer_plans_.at(row).owned; }
   std::vector<ResidentExpert> experts;  // [plan row][expert ID], independent of cache slot
   std::vector<ResidentExpert> draft_experts;  // optional, GPU slot == expert ID at every depth
   std::map<std::string, uint8_t *> trunk, trunk1;
   uint32_t dense_width;
   bool split_host = false;  // two-card host experts are pre-split [card0 | card1] for contiguous DMA
-  DiskBacking &backing() { return backing_; }
-  const DiskBacking &backing() const { return backing_; }
-  DirectReader &reader() { return reader_; }
+  DiskBacking &backing() { return storage_.backing(); }
+  const DiskBacking &backing() const { return storage_.backing(); }
+  DirectReader &reader() { return storage_.reader(); }
   cpu::Arena &arena() { return arena_; }
   HostPool &host_pool() { return pool_; }
+  // Read one disk expert into a packed slot in card order, on the swap worker.
+  void promote(const ResidentExpert &expert, uint8_t *slot);
   void report_huge_pages(LoadInfo &info) const;
   // Release GPU allocations while keeping host experts, arena, reader and disk backing alive.
   void release_device(ze::Runtime &rt);
@@ -117,10 +132,10 @@ class Residency {
   };
   using Allocation = std::unique_ptr<uint8_t, Free>;
   std::vector<Allocation> device_;
-  HostPool pool_;
-  cpu::Arena arena_;
-  DirectReader reader_;
-  DiskBacking backing_;
+  std::shared_ptr<ExpertArena> host_;
+  HostPool &pool_;
+  cpu::Arena &arena_;
+  shared::ExpertResidency storage_;
 };
 
 }  // namespace engine::nemochonk

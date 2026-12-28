@@ -54,7 +54,7 @@ def routing_counts(layers: tuple[int, ...] = _LAYERS, experts: int = _EXPERTS) -
 
 
 def routing_profile(mp: MemoryPlan, table: TensorTable | None = None) -> bytes:
-    """Encode Nano tiers and, on two cards, the loaded tensor slices from the required table.
+    """Encode Nano tiers and, for paired ranks, the loaded tensor slices from the required table.
 
     Raise PlanError for incompatible tiers or a missing split table. Invalid slices raise ValueError or KeyError.
 
@@ -65,7 +65,7 @@ def routing_profile(mp: MemoryPlan, table: TensorTable | None = None) -> bytes:
     layers = tuple(i - 1 for i, tag in enumerate(pattern) if tag == "E")
     experts = table.params["moe"]["num_experts"] if table else _EXPERTS
     tiers = mp.tiers
-    if mp.cards not in (1, 2) or tiers is None or len(tiers.vram) != len(layers):
+    if tiers is None or len(tiers.vram) != len(layers):
         raise PlanError("expected a Nano tier plan")
     counts = routing_counts(layers, experts)
     rows: list[str] = []
@@ -73,11 +73,11 @@ def routing_profile(mp: MemoryPlan, table: TensorTable | None = None) -> bytes:
         if min(gpu, host, disk) < 0 or gpu + host + disk != experts:
             raise PlanError(f"invalid Nano tier capacities at layer {layer}")
         rows.append(" ".join(map(str, (layer, gpu, host, disk, *counts[layer]))))
-    if mp.cards == 2:
+    if mp.page_classes == 2:
         if table is None:
             raise PlanError("missing Nano split table")
         for t in table.tensors:
             if t.loaded:
-                part = card_slice(t, 0, mp.cards, pattern)
+                part = card_slice(t, 0, 2, pattern)
                 rows.append(f"{t.name} {part.rows} {part.row_bytes} {part.stride}")
     return ("\n".join(rows) + "\n").encode("ascii")

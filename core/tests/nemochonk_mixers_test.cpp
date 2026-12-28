@@ -141,8 +141,10 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
 namespace engine::nemochonk {
 
 // Supply only the schedule and weight names looked up while recording.
-Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPlan> &, std::span<const SplitTensor>, bool, bool)
-    : reader_({}, 1), backing_(reader_, 1, 4096) {
+Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPlan> &, std::span<const SplitTensor>,
+                     bool, bool, std::shared_ptr<ExpertArena>)
+    : host_(std::make_shared<ExpertArena>(0)), pool_(host_->pool), arena_(host_->pieces),
+      storage_({}, 1, 1, 4096, nullptr, 1) {
   static uint8_t data[GDP::V * sizeof(uint16_t)];
   for (uint32_t i = 0; i < 40; ++i)
     trunk[layer_prefix(i) + "attention." + (i < 8 ? "indexer.wk.weight" : "w_decay.weight")] = data;

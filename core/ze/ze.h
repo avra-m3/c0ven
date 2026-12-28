@@ -78,6 +78,8 @@ class Runtime {
   // Takes the first driver with GPUs. Before context creation, select may narrow the visible GPU count to
   // the first N cards. Throws if N exceeds the visible count or falls below min_cards.
   explicit Runtime(uint32_t min_cards = 1, std::function<uint32_t(uint32_t)> select = {});
+  // A group has local rank numbers and owns its allocations. The parent owns the shared context and outlives it.
+  Runtime(Runtime &parent, const uint32_t *devices, uint32_t count);
   ~Runtime();
   Runtime(const Runtime &) = delete;
   Runtime &operator=(const Runtime &) = delete;
@@ -134,6 +136,7 @@ class Runtime {
  private:
   void unmap_cpu(void *p);
 
+  bool borrowed_ = false;
   ze_driver_handle_t driver_ = nullptr;
   ze_context_handle_t ctx_ = nullptr;
   std::vector<Card> cards_;
@@ -203,7 +206,7 @@ class Queue {
   ze_command_queue_handle_t queue_ = nullptr;
 };
 
-// Across lists on this thread, count synchronize() waits and optionally trace in-order launches.
+// Across lists on this thread, count synchronize() waits and optionally time each launch.
 // Supply two host USM ticks per launch, alive through execution. Record and execute each list
 // once per trace segment; read the pairs in launch order after synchronization.
 struct ListProfile {
@@ -220,6 +223,7 @@ struct ListProfile {
   struct Launch {
     int group;
     std::string name;
+    uint32_t card;
   };
   std::vector<Launch> launches;
 

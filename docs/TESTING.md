@@ -51,10 +51,11 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 | 6 | `batch_test`, `pack_test`, `hugetlb_kv_ckpt_test`, `qwen4exp_hugetlb_kv_ckpt_test`, `api_test`'s drafting and swap cases | two runs, worker counts |
 
 To check Nano DFlash 2, run `nemochonk_slots MODEL_DIR PROFILE CARDS dflash DRAFT_DIR`.
-Use an indexed Nano checkpoint, a target-only routing profile, one or two cards and the
+Use an indexed Nano checkpoint, a target-only routing profile, [one to eight cards](OPTIONS.md#card-groups) and the
 [Nano DFlash 2 directory](MODEL_FILES.md#nemochonk-nano). The test accepts zero or three of seven proposals
 and compares the committed recurrent state and KV with a serial replay of the same inputs. It repeats
-after sleep and wake.
+after sleep and wake. `NANO_TEST_STREAM=1` uses eight resident KV cells per slot. With a
+[vocabulary map](MODEL_FILES.md#a-smaller-dflash-output-vocabulary) the test also checks the draft IDs.
 
 ## Tolerances
 
