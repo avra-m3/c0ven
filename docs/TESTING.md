@@ -271,7 +271,9 @@ A change that adds or changes a kernel:
 
 1. adds a level-3 test against ggml or a scalar reference, at the model's shapes, with its type's tolerance;
 2. runs the existing level 4-6 tests and says they passed;
-3. if it claims to be faster, runs level 7 and links its row in [MEASUREMENTS.md](measurements/MEASUREMENTS.md);
+3. if it claims to be faster, runs level 7, reports the results in the pull request and links any
+   [published results](adr/0129-which-measurements-to-publish.md) to their rows in
+   [MEASUREMENTS.md](measurements/MEASUREMENTS.md);
 4. lists in its commit message the commands run, the counts passed and skipped, and the largest error per test.
 
 ## Testing the comparison without cards

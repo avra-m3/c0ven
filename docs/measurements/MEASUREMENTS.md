@@ -1,12 +1,14 @@
 # Measurements
 
-The engine's measured numbers: what operations cost on an Intel Arc Pro B60 through Level Zero, what the engine's
-kernels reach, and how fast the engine runs. Each row gives a value and the date it was measured. The date links
-the row, and code and other pages link these rows for their numbers.
+[Serving performance](#serving-performance) and [agreement with references](#agreement-with-references)
+describe the builds and workloads shown. The [engine design](#engine-design) tables give the evidence
+behind specific choices. Each date links to the first row of that test.
+
+To time your own server, run the [benchmark](../BENCHMARKS.md).
 
 ## The test machine
 
-Every number here was measured on one machine:
+Unless a result names another machine, it uses this one:
 
 - two Intel Arc Pro B60 cards (24 GB each), each on its own PCIe 5.0 x8 link to the CPU;
 - an AMD Ryzen 9 7945HX: 16 Zen 4 cores on two CCDs, with AVX-512 (VNNI, VBMI, BF16, IFMA);
@@ -16,617 +18,458 @@ Every number here was measured on one machine:
   IGC 2.42.6 and the Level Zero loader 1.32.0 ([ADR-0002](../adr/0002-pin-the-toolchain.md)). Rows measured before
   2026-11-06 ran on compute-runtime 26.35.39758.10 and IGC 2.41.5.
 
-Other software shares the machine. A number that rests on the host (the CPU's experts, host memory, load times)
-moves with what else runs, so compare such numbers only within one row.
-
 ## How the numbers were taken
 
-- A number is the median of at least five runs, or a range from least to most.
-- "A → B" is a change judged against the code before it in ABBA order: rounds of A, B, B, A, at least three, so
-  each arm runs six times. Each run is a fresh process with the same inputs
-  ([ADR-0016](../adr/0016-how-a-change-is-judged.md)). Both arms of one row ran in one sitting. One row's A is not the
-  previous row's B, so gains from several rows do not add up.
-- A kernel is timed after at least 50 ms of work on its card. An idle B60 runs near 1200 MHz, and a kernel timed
-  there looks 1.7-2 times slower ([the clock](#the-clock)).
-- A change gave the same tokens in both arms unless its row says otherwise.
-- `doc-4k-qa`, `doc-32k` and the other named prompts are in `reference/prompts.jsonl`. `long-4k`, `long-32k`,
-  `long-128k` and `long-256k` are longer prompts kept with the records, not in the repository, as are `s512`,
-  `s1024` and `s4352`, named by their length in tokens.
+Times and rates are medians of at least five runs or ranges from lowest to highest, unless stated otherwise.
+Parentheses give the range after the median. Other programs share the host. Compare results from the same test,
+especially for loads and work on the CPU.
 
-## Level Zero on a B60
+A → B gives the result before and after a change. To [judge a speed change](../adr/0016-how-a-change-is-judged.md),
+run A, B, B, A in that order for at least three rounds in one sitting. Each run starts a fresh process
+with the same inputs. Report the median and range for both builds and note any change in output tokens.
+The tables also identify shorter tests and replays. Gains from separate comparisons do not add up.
 
-[LEVEL_ZERO.md](LEVEL_ZERO.md) gives the calls. This section gives what they cost.
+Kernel timings follow [at least 50 ms of work](#the-clock) to bring the card out of idle.
+The [reference prompts](REFERENCE_OUTPUTS.md#the-prompt-set) include `doc-4k-qa` and `doc-32k`.
+The prompts `long-4k` to `long-256k`, `s512`, `s1024` and `s4352` are separate inputs named for their length.
 
-### Where data moves
+## Serving performance
 
-Kernel reads, kernel stores and copy-engine copies, with the rate each reaches.
+### Flash-Next on one and two B60s
 
-```mermaid
-flowchart LR
-    SSD["NVMe SSD"]
-    HOST["Host memory<br/>DDR5"]
-    CPU["CPU<br/>16 cores"]
-    C0["Card 0<br/>reads its VRAM at 455 GB/s"]
-    C1["Card 1<br/>reads its VRAM at 455 GB/s"]
+C0ven 0.12.2 serves IQ3_S with DFlash 2 and the image encoder. One slot, 262,144 tokens of context,
+greedy decoding, up to 512 tokens out. Each case uses six fresh server processes. The client times
+`/v1/chat/completions`. Prompt rate divides input tokens by time to first token. Decode rate divides
+the remaining output tokens by time from first to last token.
 
-    SSD -->|"6.5 GB/s, O_DIRECT"| HOST
-    HOST -->|"40-44 GB/s, ggml expert products"| CPU
-    HOST -->|"28.3 GB/s, kernel reads"| C0
-    HOST -->|"28.3 GB/s, kernel reads"| C1
-    C0 <-->|"22 GB/s, kernel stores of 64 bytes or more"| C1
-```
+| Prompt | B60s | Prompt (tokens/s) | Decode (tokens/s) | First token (s) | Measured |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `doc-4k-qa` (4,159 tokens) | 1 | 1,446.5 (1,375.8-1,471.7) | 48.68 (48.28-50.45) | 2.88 (2.83-3.02) | <a id="2026-11-01-against-strata-and-llama-cpp"></a>[2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| `doc-4k-qa` | 2 | 2,379.1 (2,356.6-2,386.8) | 102.31 (83.57-105.55) | 1.75 (1.74-1.76) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| `doc-32k` (32,010 tokens) | 1 | 1,495.6 (1,356.7-1,497.2) | 53.18 (43.06-54.51) | 21.40 (21.38-23.59) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| `doc-32k` | 2 | 2,634.5 (2,608.3-2,637.4) | 99.43 (98.29-129.41) | 12.15 (12.14-12.27) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| 255,017 tokens | 1 | 1,102.1 (1,072.1-1,102.9) | 37.27 (36.49-38.17) | 231.39 (231.22-237.86) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+| 255,017 tokens | 2 | 2,134.7 (2,131.5-2,135.9) | 75.53 (65.69-81.31) | 119.47 (119.39-119.64) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
 
-Both cards reading host memory at once reach about 45 GB/s together. A copy engine reads host memory at the
-same 28.4 GB/s as a kernel. While a prompt runs, each card stages its experts from host memory at 19-22 GB/s.
+On [`doc-32k`](#2026-11-01-against-strata-and-llama-cpp) some replies end at 110 tokens and others at 512.
+The two fastest decode runs on two cards both reach 512.
 
-### Memory
+Four simultaneous requests use `--slots 4 --kv-tokens 524288 --default-max-tokens 32768`.
+`agent-turn1` to `agent-turn4` share no prefix and stop at tool calls. The aggregate rate counts
+all output tokens from the first send to the last reply, including prompt time.
 
-| Operation | Value | Measured |
+| Load | Aggregate (tokens/s) | All four replies started (s) | All four finished (s) | Measured |
+| --- | ---: | ---: | ---: | --- |
+| Two B60s, 22,324 input tokens | 40.91 (36.00-43.78) | 13.04 (12.70-13.15) | 16.72 (15.67-18.06) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
+
+### One Arc Pro B65
+
+[Issue #5](https://github.com/avra-m3/c0ven/issues/5) uses one 32 GB B65 on a PCIe 3.0 x8 link to an
+Intel Core i7-7800X (six cores). C0ven `e0ac293` runs IQ3_S with DFlash 2, the image encoder and one slot at
+the file's context length. Six fresh server processes. For `doc-4k-qa` the server counts 4,197 prompt
+tokens, while the reference has 4,159.
+
+| Prompt | Prompt (tokens/s) | Decode (tokens/s) | First token (s) | Measured |
+| --- | ---: | ---: | ---: | --- |
+| `doc-4k-qa` | 916.8 (913.3-918.9) | 33.67 (33.41-34.16) | 4.579 (4.567-4.595) | <a id="2026-11-12-arc-pro-b65"></a>[2026-11-12](#2026-11-12-arc-pro-b65) |
+| `doc-32k` | 918.6 (917.1-919.1) | 32.77 (31.86-33.94) | 34.849 (34.826-34.902) | [2026-11-12](#2026-11-12-arc-pro-b65) |
+
+### Qwen4
+
+| Qwen4-35B-A3B with DFlash on two B60s | Decode on `long-gen` | Measured |
 | --- | --- | --- |
-| Largest single device allocation (`zeMemAllocDevice`) | 22.71 GiB; 23.00 GiB with relaxed allocation limits | <a id="2026-10-11-device-memory"></a>[2026-10-11](#2026-10-11-device-memory) |
-| Device memory one card holds | 25.31 GB. Past VRAM, allocations spill to system RAM and do not fail. Only Sysman's free-memory figure shows where VRAM ends. | [2026-10-11](#2026-10-11-device-memory) |
-| Kernel reads from VRAM | 455 GB/s a card; 909.5 GB/s for both | [2026-10-11](#2026-10-11-device-memory) |
-| Kernel reads from host memory (`zeMemAllocHost`, one context for both cards) | 28.3 GB/s a card; about 45 GB/s for both | <a id="2026-10-12-host-memory"></a>[2026-10-12](#2026-10-12-host-memory) |
-| Host memory from `zeMemAllocHost` | The memory lock limit does not apply. Past 26-32 GiB the host swaps. Importing memory that already exists does not work. | [2026-10-12](#2026-10-12-host-memory) |
-| Copy engine reading the process's own (anonymous) memory | 28.4 GB/s on both cards, the same as from `zeMemAllocHost` | <a id="2026-10-17-anon-arena-under-reclaim"></a>[2026-10-17](#2026-10-17-anon-arena-under-reclaim) |
-| One copy from anonymous memory | about 1.3 µs more than the same copy from `zeMemAllocHost` | <a id="2026-10-17-anon-arena-default"></a>[2026-10-17](#2026-10-17-anon-arena-default) |
-| Recording a copy list whose sources are anonymous memory | The runtime binds each copy's source when the list is recorded (21-46 µs a copy) and unbinds it when the list is freed (50-89 µs). | <a id="2026-10-17-swaps-keep-the-copies"></a>[2026-10-17](#2026-10-17-swaps-keep-the-copies) |
-| Reserved-page diagnostic controls for `pack_test` at `298b2c9` | Three traced controls pass with a verified 12 GiB arena in 1 GiB hugetlb mappings; all 354 expert-region source ranges lie inside them. Each gives 0/68, 0/51 and 0/68 differing candidate lists and no Level Zero error. One follows the ten kernel tests and `batch_test`, whose arena uses 8 GiB of hugetlb pages. The third adds ioctl tracing and confirms all 354 userptr binds use the hugepage mappings; a 20.440 ms state-clear fill contains a 20.257 ms successful destination-BO bind. These controls do not identify the earlier fatal kernel return or establish a failure rate. | <a id="2026-12-02-hugetlb-driver-controls"></a>[2026-12-02](#2026-12-02-hugetlb-driver-controls) |
-| Reserved-page backing in the full-model core tests | `batch_test`, `pack_test`, `dflash_test`, `kl_test` and `api_test` pass with 7–13 GiB of arena residency verified in 1-GiB hugetlb mappings. Every initial-load summary reports all pieces reserved, and every test returns the reserved pages. Ordinary available RAM stays above 31.598 GiB from starts near 34 GiB. These are allocation and correctness checks, not a lower-memory limit or a failure-rate estimate; the image-encoder reference check is not run. | <a id="2026-12-02-model-test-hugepages"></a>[2026-12-02](#2026-12-02-model-test-hugepages) |
-| Unrelated device fill while an unused host-copy binding is invalidated | Three ABBA rounds per card, six fresh processes per arm. A 2-MiB host range is repeatedly invalidated and touched for 350 ms; the unrelated 4-KiB fill's submit-and-wait median is 349.710 ms (254.059–350.536) on one card and 349.793 ms (349.621–350.219) on the other while the unused copy list remains. Destroying that list gives 0.007200 ms (0.006453–0.008937) and 0.006753 ms (0.005931–0.007395). Ioctl traces verify the binding's removal. The delay is in a successful fence wait; no fatal driver return is reproduced. | <a id="2026-12-02-unused-userptr-invalidation"></a>[2026-12-02](#2026-12-02-unused-userptr-invalidation) |
-| The same copies on an immediate list on the copy engine's ordinal | The runtime makes them with the CPU and binds nothing: the call returns when the copy is done, 47.8-56.5 µs for an expert's three copies (1.06 MB) with one card copying and 49.6-79.0 µs with both, against 48.8-48.9 µs on the copy engine with both; the first copy into a page of device memory 155-233 µs. Such a copy runs while the copy engine's queue waits on an event; a second queue on the copy ordinal is refused at index 1 (`0x78000004`), and at index 0 its list waits behind the first queue's | [2026-10-21](#2026-10-21-short-chunk-fetch) |
-| The same copies, one card, through the CPU's mapping of a device allocation (a dma-buf export, then `mmap`) | `memcpy` moves 22.4 GB/s, 94 µs for a 2.05 MB expert, the same for 1 to 6 threads, against 123 µs (16.7 GB/s) on an immediate list, where 1 to 8 threads give 14-19 GB/s in all. A page's first write takes a fault (0.87 GB/s on a first pass); pages written before the runtime's first copy into the memory fault again after it, for a reason not known. The runtime owns the exported descriptor: it returns the same number each time it is asked, and `zeMemFree` closes it. These copies are most of a short chunk: 700 of 806 ms at 79 rows, 1,186 of 1,281 ms at 212, 1,456 of 1,559 ms at 550. A second process asking for the card's whole memory is not refused: the allocation goes to host memory, the card's next use brings it back (that copy 380 ms against 11-12), and the CPU's next two writes fault on every page (1,952 MiB in 280 and 353 ms against 118-120); the bytes stay the same | [2026-11-05](#2026-11-05-staging-through-a-mapping) |
-| Copies from anonymous memory, the VM in page-fault mode (the runtime's default; `sharedSystemAllocCapabilities` `0xf`) | A host migration of a 4 KiB page under a copy's binding resets the copy engine: a 512 MiB copy loop reset after 1,941 host migrations. 2 MiB pages, and pages the process replaces itself, did not | <a id="2026-10-19-vm-fault-mode"></a>[2026-10-19](#2026-10-19-vm-fault-mode) |
-| The same copies with `NEOReadDebugKeys=1 NEO_EnableRecoverablePageFaults=0` (no page faults; capabilities `0x0`) | No reset: the copy loop under 23,518-45,670 host migrations, its slowest copy 0.076-0.127 s against about 0.02 s; the engine on two cards, 6 runs under 117,121-3,031,892, same tokens, prompts 1,995.0-2,012.4 (doc-4k-qa) and 2,065.1-2,065.7 tokens/s (doc-32k). The key alone changes nothing | [2026-10-19](#2026-10-19-vm-fault-mode) |
-| The engine out of fault mode (PR 13's `ze::init`) against in it, in one sitting | No change. ABBA, 6 fresh processes an arm, two cards: prompt reading 2,005.8 → 2,013.6 (doc-4k-qa) and 2,067.0 → 2,067.3 tokens/s (doc-32k); decode in the runs without a pause 85.2 → 85.7 and 74.6 → 74.8 tokens/s; first token 2.074 → 2.065 and 15.486 → 15.484 s; the same texts. Decode pauses of 0.3-0.9 s came in both arms alike | <a id="2026-10-19-vm-without-fault-mode-speed"></a>[2026-10-19](#2026-10-19-vm-without-fault-mode-speed) |
-| Region copy (`zeCommandListAppendMemoryCopyRegion`) | half the rate of a plain copy | <a id="2026-10-17-staging-half-downs"></a>[2026-10-17](#2026-10-17-staging-half-downs) |
-| Freeing 20 GiB of device memory, and mapping it again at the same addresses | 3.0-3.6 ms to free, 159-160 ms to map again | <a id="2026-10-16-vram-give-back"></a>[2026-10-16](#2026-10-16-vram-give-back) |
-| Replaying a list recorded before such a free | Works up to 16 GiB a card. Past 16 GiB the driver crashes (SIGSEGV in `libze_intel_gpu`). | [2026-10-16](#2026-10-16-vram-give-back) |
-| Freed VRAM in Sysman's free figure | at once, or within 0.1 s if the other card read it | [2026-10-16](#2026-10-16-vram-give-back) |
-| Freeing and mapping host physical memory the same way | fails with `ZE_RESULT_ERROR_OUT_OF_DEVICE_MEMORY` | [2026-10-16](#2026-10-16-vram-give-back) |
-| VRAM held by an idle process with the runtime and every kernel loaded | 200 MiB a card | [2026-10-16](#2026-10-16-vram-give-back) |
-| Level Zero's virtual memory: 2 MB blocks of device memory mapped into reserved ranges (`zeVirtualMemReserve`, `zePhysicalMemCreate`, `zeVirtualMemMap`) | Pages of 2 MB for ranges of 2 MB and up, 64 KB below. A block: create 32 µs, map 14 µs, unmap 63 µs, destroy 3.6 µs; moved from one range to another 60-116 µs. A physical allocation maps at one place at a time, any part of it. A list recorded before a remap reads the memory mapped after it. Copies through mapped blocks 197.2-197.4 GB/s, between plain allocations 198.0-198.1 | <a id="2026-10-20-kv-pool-and-expert-cache-share"></a>[2026-10-20](#2026-10-20-kv-pool-and-expert-cache-share) |
-| Moving 2 MB blocks between ranges on one thread while the same card runs kernels or copies | No stall, no fault, no wrong read. Kernels that read no moved memory kept 99.9-100.2% of their rate; kernels reading or writing a range whose top blocks moved 98.8-99.0% (each about 1% longer); 8 MB copies into that range on the copy engine 97.5-98.4%; work on the other card 99.9-100.1%. A move 55-84 µs (medians). The same 8 MB copies ran at 283.5 GB/s with one card in the context, 190.5 GB/s with both | <a id="2026-10-24-block-moves-beside-running-work"></a>[2026-10-24](#2026-10-24-block-moves-beside-running-work) |
+| UD-Q4_K_XL, `cdd110e1` with the patch from `a797938f`, four fresh servers | 143.57 (143.52-143.63) tokens/s for 101 input and 3,870 output tokens. Verification takes 12.095 ms per window with 1.327 drafts accepted. | <a id="2026-12-16-qwen4-q8-decode"></a>[2026-12-16](#2026-12-16-qwen4-q8-decode) |
+| UD-Q6_K_XL, `cdd110e1` with the changes through `4effa652`, six fresh servers | 142.36 (142.18-142.55) tokens/s. Five runs produce the same 3,951 tokens; one ends at 3,716. Verification takes 12.072 ms per window with 1.289 drafts accepted. | <a id="2026-12-16-dense-decode-tail-costs-q6"></a>[2026-12-16](#2026-12-16-dense-decode-tail-costs-q6) |
 
-### Launches and command lists
+### NemoChonk Nano
 
-| Operation | Value | Measured |
+C0ven `b053f8c1` runs the BF16 path on two B60s limited to 22 GiB each, with one slot at 8,192 tokens.
+Each of six fresh servers per setting handles one uncached greedy request. The server times 2,509
+prompt tokens and the last 95 of 96 output tokens.
+
+| Drafting | Experts per layer on the cards | Prompt (tokens/s) | Decode (tokens/s) | Measured |
+| --- | ---: | ---: | ---: | --- |
+| Off | 333 | 1,349.37 (1,286.89-1,397.44) | 50.75 (50.59-50.85) | <a id="2026-12-28-nano-fp8"></a>[2026-12-28](#2026-12-28-nano-fp8) |
+| MTP | 306 | 1,247.82 (1,237.69-1,292.47) | 74.03 (70.32-74.38) | [2026-12-28](#2026-12-28-nano-fp8) |
+
+### Other quants
+
+The [Flash-Next file tests](../adr/0038-the-other-quants-load.md) use C0ven `88e81f4` on two B60s,
+one slot at 262,144 tokens and MTP drafting. Each file runs against IQ3_S in a separate ABBA series
+with six fresh processes per file. Rates are for `doc-4k-qa`, greedy, 512 tokens out.
+The last number in each rate column is the IQ3_S median from that series.
+
+| File | Prompt (tokens/s) | Decode (tokens/s) | Greedy agreement with IQ3_S | Measured |
+| --- | --- | --- | ---: | --- |
+| IQ3_XXS | 2,151.6 (2,141.8-2,152.7) vs 2,008.6 | 98.30 (65.93-98.51) vs 84.84 | 93.60% | <a id="2026-10-19-other-quants"></a>[2026-10-19](#2026-10-19-other-quants) |
+| IQ2_XS | 2,251.9 (2,241.7-2,253.9) vs 2,005.5 | 100.79 (100.64-101.01) vs 85.30 | 90.31% | [2026-10-19](#2026-10-19-other-quants) |
+| Q2_0 | 2,239.8 (2,233.1-2,245.6) vs 2,014.1 | 104.42 (104.29-104.75) vs 85.83 | 89.93% | [2026-10-19](#2026-10-19-other-quants) |
+
+[Agreement](#2026-10-19-other-quants) covers 1,063 positions on reference prompts up to 512 tokens.
+IQ3_S itself matches 98.02% in this test. Peak RAM includes `long-256k` (246,571 tokens).
+
+| File | Experts per layer in VRAM | Expert arena (GiB) | Peak anonymous RAM (GiB) | Measured |
+| --- | ---: | ---: | ---: | --- |
+| IQ3_S | 307 | 18.73 | 21.77-22.64 | [2026-10-19](#2026-10-19-other-quants) |
+| IQ3_XXS | 369 | 11.15 | 14.43-14.62 | [2026-10-19](#2026-10-19-other-quants) |
+| IQ2_XS | 460 | 3.35 | 6.71-7.10 | [2026-10-19](#2026-10-19-other-quants) |
+| Q2_0 | 481 | 1.91 | Not separable from other processes | [2026-10-19](#2026-10-19-other-quants) |
+
+The same workload on Unsloth's UD-IQ4_XS uses `a4ea069` with the
+[UD-IQ4_XS changes](https://github.com/avra-m3/c0ven/pull/54).
+The last ABBA round is incomplete. The memory figures include other processes on the host.
+
+| File | Runs | Prompt (tokens/s) | Decode (tokens/s) | Peak anonymous RAM (GiB) | Measured |
+| --- | ---: | ---: | ---: | --- | --- |
+| UD-IQ4_XS | 4 | 1,916.3 (1,912.7-1,922.1) | 81.48 (81.21-81.80) | 32.06-32.18 | <a id="2026-10-29-ud-iq4xs-speed"></a>[2026-10-29](#2026-10-29-ud-iq4xs-speed) |
+| IQ3_S | 5 | 2,054.1 (2,039.9-2,056.7) | 99.74 (99.67-100.15) | 21.19-21.24, one run at 25.75 | [2026-10-29](#2026-10-29-ud-iq4xs-speed) |
+
+## Agreement with references
+
+The engine and the reference read the same tokens from the [KL set](REFERENCE_OUTPUTS.md#the-kl-set).
+Lower mean KL means closer next-token probabilities. Top-1 agreement is the share of positions where both
+pick the same token. The [test tolerances](../TESTING.md#tolerances) depend on the model.
+
+### Text
+
+| Engine and reference, one token per step | Positions | Mean KL | Top-1 | Measured |
+| --- | ---: | ---: | ---: | --- |
+| Flash-Next IQ3_S (`54d4170`), BF16 checkpoint | 4,995 | 0.1584 | 84.72% | <a id="2026-10-29-kl-bf16"></a>[2026-10-29](#2026-10-29-kl-bf16) |
+| Flash-Next UD-IQ4_XS ([same build as the speed test](#2026-10-29-ud-iq4xs-speed)), same reference | 4,995 | 0.1121 | 87.45% | <a id="2026-10-29-kl-ud-iq4xs"></a>[2026-10-29](#2026-10-29-kl-ud-iq4xs) |
+| Qwen4 UD-Q4_K_XL ([#201](https://github.com/avra-m3/c0ven/pull/201)), Qwen4 BF16 checkpoint | 4,995 | 0.1059 | 89.73% | <a id="2026-12-24-kl-qwen4-llamacpp"></a>[2026-12-24](#2026-12-24-kl-qwen4-llamacpp) |
+| Nano BF16 (`b053f8c1`), [Nano reference](REFERENCE_OUTPUTS.md#the-nemochonk-base), four text segments | 3,996 | 0.003723 | 97.40% | [2026-12-28](#2026-12-28-nano-fp8) |
+| Same Nano build, `agent` segment | 999 | 0.215218 | 85.09% | [2026-12-28](#2026-12-28-nano-fp8) |
+
+The [Nano check](#2026-12-28-nano-fp8) uses 335 experts per layer on the cards. Its inputs fit
+in dense attention. They do not test sparse selection.
+
+### What affects the comparison
+
+| Check | Result | Measured |
 | --- | --- | --- |
-| 960 small kernels launched one by one | 1.28 ms (1.3 µs a launch) | <a id="2026-10-11-launch-cost"></a>[2026-10-11](#2026-10-11-launch-cost) |
-| The same 960 kernels replayed as 48 recorded lists | 0.83 ms, of which 0.06 ms host time | [2026-10-11](#2026-10-11-launch-cost) |
-| Values that change each token, given to recorded kernels | Pass them through memory. Mutable command lists and indirect launches also work. | [2026-10-11](#2026-10-11-launch-cost) |
-| A kernel reading one word of host memory at its start | 0.8 µs | <a id="2026-10-16-bf16-products-occupancy"></a>[2026-10-16](#2026-10-16-bf16-products-occupancy) |
-| Products that share inputs, launched together in a list with no ordering between them | a decode step 17.52 → 16.74 ms | <a id="2026-10-16-decode-launches-together"></a>[2026-10-16](#2026-10-16-decode-launches-together) |
-| Two products fused into one launch, against the two launched together | 1.4-2.4 µs saved a pair | [2026-10-16](#2026-10-16-decode-launches-together) |
-| Recording a copy list of about 35,000 copies | 45 ms; 8 ms of wait when recorded on a thread of its own | <a id="2026-10-16-swaps-and-prompts"></a>[2026-10-16](#2026-10-16-swaps-and-prompts) |
-| Recording every list the engine uses, at load | 0.19 s | <a id="2026-10-16-load-phases"></a>[2026-10-16](#2026-10-16-load-phases) |
-| A process that ends without the driver's teardown 0-2 ms after its last copy-engine copy | the copy engine reset at 3 of 30 exits; at 20 ms, 0 of 15 | <a id="2026-11-06-copy-engine-stuck-after-exit"></a>[2026-11-06](#2026-11-06-copy-engine-stuck-after-exit) |
-| The same with the driver's copy loop kept running (`NEO_EnableDirectSubmissionController=0`) | reset at 6 of 10 exits; 1 of 10 left that card's copy engine unable to run new work, and the next process's first copy never started | [2026-11-06](#2026-11-06-copy-engine-stuck-after-exit) |
-| The same loop kept running, at a normal exit through the driver's teardown | reset at 0 of 15 exits; destroying the context and then ending without the teardown, 4 of 15 | [2026-11-06](#2026-11-06-copy-engine-stuck-after-exit) |
+| Flash-Next IQ3_S, one token per step | Mean KL by segment: code 0.148, docs 0.096, English 0.087, four languages 0.102, agent 0.359. Standard error of the overall mean 0.0065. The engine and vLLM each give identical bytes on two passes. | [2026-10-29](#2026-10-29-kl-bf16) |
+| IQ3_S, positions 499-998 of each segment | Mean KL against BF16: 0.1775 with the first 499 tokens in one chunk, 0.1755 with decode alone. Between the two paths: 0.035, top-1 agreement 93.4%. | [2026-10-29](#2026-10-29-kl-bf16) |
+| llama.cpp `3cf0325` on the same file and [reference](REFERENCE_OUTPUTS.md#llamacpp-on-the-same-file), CPU, AVX2 | One token per step: mean KL 0.1602, top-1 84.78%. One batch per segment: 0.1590, 84.44%. Paired difference in mean KL, engine minus llama.cpp at one token per step: −0.0018 ± 0.0063 (95%). | <a id="2026-10-29-kl-iq3s-llamacpp"></a>[2026-10-29](#2026-10-29-kl-iq3s-llamacpp) |
+| CPU levels on Flash-Next IQ3_S | `haswell` and `zen4` give identical bytes and mean KL 0.1584 in 107 and 109 s. The `x64` level with AVX2 multi-row dots gives 0.1629 in 152 s. | <a id="2026-11-01-cpu-levels-check"></a>[2026-11-01](#2026-11-01-cpu-levels-check) |
+| llama.cpp `b13597` on an H100, [Qwen4](REFERENCE_OUTPUTS.md#llamacpp-on-the-qwen4-files), one token per step | UD-Q4_K_XL: mean KL 0.1079, top-1 89.17%. UD-Q6_K_XL: 0.0938, 90.41%. | [2026-12-24](#2026-12-24-kl-qwen4-llamacpp) |
+| [Nano](REFERENCE_OUTPUTS.md#the-nemochonk-base) against vLLM's first pass, all 4,995 positions | Second vLLM pass on H200: mean KL 0.0372, top-1 95.80%. llama.cpp `b13597` on H100, one token per step: UD-Q8_K_XL 0.0544, 93.93%; UD-Q4_K_XL 0.0554, 93.27%. | <a id="2026-12-24-kl-nemochonk"></a>[2026-12-24](#2026-12-24-kl-nemochonk) |
+| Same passes, mean KL on the four text segments vs `agent` | vLLM 0.0029 vs 0.1745; UD-Q8_K_XL 0.0070 vs 0.2440; UD-Q4_K_XL 0.0079 vs 0.2455 | [2026-12-24](#2026-12-24-kl-nemochonk) |
 
-### Signals between the CPU and a card
+### Flash-Next image and video
 
-| Operation | Value | Measured |
+The [projector](../spec/MODEL_VISION.md) is `mmproj-Qwen3.8-Flash-Next-BF16.gguf` at `1c04b81`.
+These checks cover encoder rows, not the text generated from them.
+
+| Check | Result | Measured |
 | --- | --- | --- |
-| A spinning kernel seeing the CPU's write to host memory | Seen in 100 of 100 with a system-scope acquire fence before each volatile load. An atomic acquire load alone sees it in 21-37 of 100. | <a id="2026-10-11-doorbell"></a>[2026-10-11](#2026-10-11-doorbell) |
-| Round trip CPU → card → CPU through a flag in host memory | 4.54 µs median, 5.88 µs p99 | [2026-10-11](#2026-10-11-doorbell) |
-| The same round trip with events | about the same as the flag | [2026-10-11](#2026-10-11-doorbell) |
+| Projector file | 907,543,008 bytes, 334 tensors, 448,931,056 parameters | <a id="2026-10-17-encoder-reference"></a>[2026-10-17](#2026-10-17-encoder-reference) |
+| Image encoder on two B60s against F32, 64, 252 and 4,096 tokens | Mean cosine 0.9998-0.99995, least 0.960-0.998. In both C0ven and llama.cpp, rounding in the last attention layer moves some values by up to 9% of the image's largest value. `encoder_test` checks cosine similarity. | [2026-10-17](#2026-10-17-encoder-reference) |
+| llama.cpp `3cf0325` on the CPU against F32, 252 tokens | Least cosine 0.990 without flash attention, 0.843 with it. At 4,096 tokens with flash attention, 2,076 rows fall below 0.99. | [2026-10-17](#2026-10-17-encoder-reference) |
+| Video encoder on two B60s against llama.cpp without flash attention, two frame pairs | Mean cosine 0.99991-0.99992, least 0.9962-0.9983 | <a id="2026-10-17-video-pair-reference"></a>[2026-10-17](#2026-10-17-video-pair-reference) |
+| llama.cpp video encoder against F64 | Least cosine 0.9991 at 64 tokens, 0.9966 at 252 and 0.34 with the frames swapped | [2026-10-17](#2026-10-17-video-pair-reference) |
 
-### Between the two cards
+## Engine design
 
-| Operation | Value | Measured |
-| --- | --- | --- |
-| Round trip of flags alone through host memory | 6.4 µs | <a id="2026-10-12-card-to-card"></a>[2026-10-12](#2026-10-12-card-to-card) |
-| Exchange of partial sums through host memory, 1-4 tokens | 10.0-10.5 µs; 96 in a row 0.99-1.03 ms | [2026-10-12](#2026-10-12-card-to-card) |
-| Hand-off of 205 KB through host memory | 50.3 µs | [2026-10-12](#2026-10-12-card-to-card) |
-| One fp16 store per work-item into host memory | 13-54 times slower than wider stores, and the sums were wrong | [2026-10-12](#2026-10-12-card-to-card) |
-| Exchange of 2,560 floats a row, an event per exchange, through host memory | 3.9-5.0 µs at one row; 10.2-10.3 µs at four | <a id="2026-10-16-peer-exchange"></a>[2026-10-16](#2026-10-16-peer-exchange) |
-| The same exchange with the kernel writing into the other card's memory | 2.3-3.4 µs at one row; 5.1-5.2 µs at four | [2026-10-16](#2026-10-16-peer-exchange) |
-| The same exchange as a copy into the other card | almost no saving at one row; 0.43 ms saved a decode step at four | [2026-10-16](#2026-10-16-peer-exchange) |
-| A flag in the other card's memory in place of the event, 96 exchanges | 0.20 ms saved at one row, 0.16 ms at two; 0.05 ms lost at four | <a id="2026-10-16-peer-exchange-decode"></a>[2026-10-16](#2026-10-16-peer-exchange-decode) |
-| Kernel stores into the other card's memory | 22.2-22.5 GB/s with stores of 64 bytes or more; 1.9 GB/s with one fp16 a work-item | <a id="2026-10-15-prompt-exchange-stores"></a>[2026-10-15](#2026-10-15-prompt-exchange-stores) |
-| Sending a 4,352-row chunk's mixed activations to the other card | 0.61 ms with 128-byte block stores; 11.7 ms with 2-byte stores | <a id="2026-10-17-hc-split"></a>[2026-10-17](#2026-10-17-hc-split) |
-
-### The clock
-
-| Condition | Value | Measured |
-| --- | --- | --- |
-| Idle card | near 1200 MHz; a kernel timed there looks 1.7-2 times slower | <a id="2026-10-11-kernel-spike"></a>[2026-10-11](#2026-10-11-kernel-spike) |
-| Work needed to leave idle | about 50 ms | [2026-10-11](#2026-10-11-kernel-spike) |
-| During decode, read by Sysman every 1.17 ms | 2,400 MHz, the top of the range, in 99.74-100% of samples, with no throttle reason | <a id="2026-10-16-gpu-clock-in-decode"></a>[2026-10-16](#2026-10-16-gpu-clock-in-decode) |
-| Waiting between decode plans | down to 2,250 MHz for at most about 2 ms | [2026-10-16](#2026-10-16-gpu-clock-in-decode) |
-
-### What the driver reports
-
-| Property | Value | Measured |
-| --- | --- | --- |
-| Extensions | every extension the design uses is listed | <a id="2026-10-11-level-zero-report"></a>[2026-10-11](#2026-10-11-level-zero-report) |
-| Contexts | one context holds both cards | [2026-10-11](#2026-10-11-level-zero-report) |
-| Copy engines | one per card, at queue group ordinal 1 | [2026-10-11](#2026-10-11-level-zero-report) |
-| Atomics on host memory | `ATOMIC`, not `CONCURRENT_ATOMIC` | [2026-10-11](#2026-10-11-level-zero-report) |
-| Matrix and dot-product units | DPAS and DP4A flags set | [2026-10-11](#2026-10-11-level-zero-report) |
-| PCIe link speed through Sysman | not reported | [2026-10-11](#2026-10-11-level-zero-report) |
-
-## Kernels on a B60
-
-The engine's kernels are OpenCL C ([ADR-0003](../adr/0003-kernel-language.md)). On the B60 the expert products read
-257-344 GB/s at one token (56-76% of the card's 455 GB/s) and the dense products 370-421 GB/s. Experts in the
-reordered layout run 3.2-8.8 times faster than in the file's layout
-([2026-10-11](#2026-10-11-kernel-spike)).
-
-### Decode kernels (1-4 rows)
-
-"Step" is card 0's time in that kernel during one decode step, or the whole step where it says so.
-
-| Kernel | Change | Kernel time | Step | Measured |
-| --- | --- | --- | --- | --- |
-| grouped expert products (`moe.cl`) | 32-bit offsets and vector loads; the kernels were bound by instructions, not memory | gate and up 2.0-2.4 times faster, down 1.2-2.1 times | 3.96 → 2.29 ms; 22.16 → 20.72 ms a token | <a id="2026-10-14-decode-expert-kernels"></a>[2026-10-14](#2026-10-14-decode-expert-kernels) |
-| Q6_K, Q2_0 and i-quant decoders | bytewise subtraction in whole 32-bit words | Q6_K loop 187 instructions, was 299; Q6_K products about 4% faster | 17.34 → 17.255 ms a token, ranges overlapping | <a id="2026-10-15-sub-bytes-words"></a>[2026-10-15](#2026-10-15-sub-bytes-words) |
-| products of up to 512 rows | K split over 4 sub-groups | 6.7-7.7 → 3.5-4.6 µs | five products 1.22 → 0.81 ms; 17.76 → 17.48 ms a token | <a id="2026-10-15-matvec-k-split"></a>[2026-10-15](#2026-10-15-matvec-k-split) |
-| hyper-connections' down product | K split of 8 in place of 16 | 19.1 → 18.1 µs at one row | 18.07 → 18.03 ms a token; greedy agreement moved to 1,041 of 1,063 | <a id="2026-10-15-hc-down-split"></a>[2026-10-15](#2026-10-15-hc-down-split) |
-| BF16 products | XMX units with bf16 activations | router's product 12.1 → 9.0 µs; PLE key product 169 → 123 µs | five products 1.41 → 1.11 ms; 19.13 → 18.82 ms a token; misses 25.01 → 25.12 a token from the rounding | <a id="2026-10-15-bf16-products-xmx"></a>[2026-10-15](#2026-10-15-bf16-products-xmx) |
-| BF16 products | plan copied to each card in place of read from host memory | each launch 1.8-2.9 µs over a streaming read of its bytes; K split over work-groups 0.5-1.9 µs slower | 19.00 → 18.62 ms; decode 1.8-2.3% faster | [2026-10-16](#2026-10-16-bf16-products-occupancy) |
-| every kernel module | built with `-cl-fp32-correctly-rounded-divide-sqrt` ([ADR-0052](../adr/0052-kernels-round-divides-and-sqrt-correctly.md)) | of 16.8 million inputs, `x / 127` 4.7% and `sqrt(x)` 8.2% off the correctly rounded value, and of a million Q8_0 blocks 4.3% off ggml's bytes, against none | 15.62 → 15.69 ms a token; prompt of doc-4k-qa 2,967 → 2,957 tokens/s; greedy agreement 843 → 847 of 861 (843 → 844 with prompts read in chunks of 512) | <a id="2026-10-27-divide-sqrt-rounding"></a>[2026-10-27](#2026-10-27-divide-sqrt-rounding) |
-| out products (`ssm_out`, `attn_output`) | partial sums written in the card's memory and copied out, in place of written to host memory a float at a time | Q6_K at two rows 24.8 → 21.4 µs, four rows 35.6 → 26.3 µs; one row unchanged (19.9 against 20.0) | decode at long-4k 69.79 → 71.06 tokens/s | <a id="2026-10-16-out-products-host-writes"></a>[2026-10-16](#2026-10-16-out-products-host-writes) |
-| `router_group` | router and expert grouping in one launch | 0.822 → 0.688 ms | 19.17 → 19.07 ms a token, ranges overlapping | <a id="2026-10-15-router-group"></a>[2026-10-15](#2026-10-15-router-group) |
-| `router_group` | threshold top 10 and the job written by a work split | one row 14.6 → 5.3 µs | 0.685 → 0.421 ms; 17.88 → 17.67 ms a token | <a id="2026-10-15-router-top10"></a>[2026-10-15](#2026-10-15-router-top10) |
-| `topk_select_few` (was `topk_rows`) | rank only a few candidates; same result, ties included | one row of 124,160 logits 281.3 → 26.2 µs | 20.69 → 20.19 ms a token | <a id="2026-10-14-topk-rows"></a>[2026-10-14](#2026-10-14-topk-rows) |
-| `idx_cand`, `idx_merge` | no host-memory stores and no serial search | 37.0 → 9.8 µs and 57.1 → 15.7 µs | 20.32 → 19.56 ms a token; prompt 2,069 → 2,088 tokens/s | <a id="2026-10-15-indexer-selection"></a>[2026-10-15](#2026-10-15-indexer-selection) |
-| `idx_cand` top-513 selection | faster selection; merging hot bins alone was not enough | one launch at 30,834 values 80-279 → 59-155 µs | 1.865 → 0.92 ms a step at 246K positions; long-128k decode 63.48 → 64.58 tokens/s | <a id="2026-10-16-indexer-select"></a>[2026-10-16](#2026-10-16-indexer-select) |
-| `gdn_conv`, `gdn_recur` | DeltaNet norm and gates moved in; two launches a layer fewer; same bits | 0.98 → 0.78 ms | 18.04 → 17.85 ms a token | <a id="2026-10-15-gdn-fusion"></a>[2026-10-15](#2026-10-15-gdn-fusion) |
-| kernels that make a8 activations | write them directly; `quantize_a8` and five launches a layer gone | 0.69 ms a card removed, 0.15 ms added elsewhere | 19.35 → 19.11 ms a token, ranges overlapping | <a id="2026-10-15-a8-fusion"></a>[2026-10-15](#2026-10-15-a8-fusion) |
-| KV pages in host memory, 32,768 cells a slot resident on the cards ([ADR-0008](../adr/0008-kv-cache.md) item 3), the rest of the cache gathered a step from pinned host copies; 4 slots at 262,144, four 255k prompts answered at once from the prompt cache | experts cached a layer 156 → 330 (deployed pool) and 60 → 330 (a 524,288-token pool); misses a row 195.5 → 63.4 against the full pool, a round 73.5 (72.6-80.3) → 48.0 (37.4-65.1) ms, a step 40.6 → 33.7 ms, 110.1 (104.3-111.4) → 135.9 (76.8-161.6) tokens/s over the four writers, 5 and 4 runs in ABBA order; two 255k prompts against the deployed pool, 3 runs a side: misses 78.4 → 40.6, a round 36.0 → 30.6 ms, 144.7 → 172.8 tokens/s; `greedy_test` 847 → 850 of 861 | <a id="2026-10-28-kv-streaming-near-full-context"></a>[2026-10-28](#2026-10-28-kv-streaming-near-full-context) |
-| The resident ring backed as the slots need it, the claim skipped while a slot's pages are claimed through its position plus 32 pages, a slot idle 5 minutes dropped from the ring; 4 slots at 262,144 | against main, 3 runs a side, interleaved: experts cached a layer 325 → 329; long-256k decode 73.6 (72.7-73.6) → 76.2 (75.3-77.6) tokens/s, its first token 153.75 (153.65-157.51) → 154.45 (154.05-172.28) s, the short prompts level; four 8k writers at once, 4 runs a side: a step 20.93 → 20.94 ms, a round 27.62 → 25.58 ms, misses a row 44.7 → 36.7. | <a id="2026-10-29-kv-streaming-ring-on-demand"></a>[2026-10-29](#2026-10-29-kv-streaming-ring-on-demand) |
-| KV streaming's tokens against main's, `--deterministic`, 1 slot, four short prompts | the same text at one cache size (both 300 experts a layer); at each build's own size (306 main, 338 streamed) 2 of 4 prompts differ, from the CPU computing other experts; served, the streamed text changes from run to run with the swaps | <a id="2026-10-29-kv-streaming-tokens-match-at-one-cache-size"></a>[2026-10-29](#2026-10-29-kv-streaming-tokens-match-at-one-cache-size) |
-
-### Prompt kernels (chunks of up to 4,352 rows)
-
-"Chunk" is each card's time in that kernel for one chunk.
-
-| Kernel | Change | Kernel time | Chunk and prompt rate | Measured |
-| --- | --- | --- | --- | --- |
-| prompt router | one sub-group per token | 4,159 tokens 987 → 29.3 µs | about 48 → 1.54 ms; 2,087 → 2,135 tokens/s | <a id="2026-10-15-prompt-router"></a>[2026-10-15](#2026-10-15-prompt-router) |
-| `p_moe_scatter` | scatter each token's row once, in place of gathering the experts' activations | 2.74 → 2.03 ms | 131.8 → 98.5 ms; 2,135.5 → 2,174.5 tokens/s | <a id="2026-10-15-prompt-moe-scatter"></a>[2026-10-15](#2026-10-15-prompt-moe-scatter) |
-| `p_moe_scatter` | sub-group block reads and writes; it was bound by its stores | 2.02 → 0.77-0.79 ms (271-276 GB/s) | 98.4 → 33.6 ms; 2,594 → 2,698.5 tokens/s | <a id="2026-10-15-prompt-moe-scatter-blocks"></a>[2026-10-15](#2026-10-15-prompt-moe-scatter-blocks) |
-| `dequant_f16` | packed words and whole-line stores | 246-501 → 50-113 µs | 46.9 → 10.45 ms; 2,173 → 2,212.5 tokens/s | <a id="2026-10-15-prompt-dequant-stores"></a>[2026-10-15](#2026-10-15-prompt-dequant-stores) |
-| bf16 products | tiles of 4 tokens where K or N is short; same bits | down 1,129 → 884 µs; up 955 → 783-803 µs; ab 77-82 → 48.5 µs | 2,261.5 → 2,351.5 tokens/s | <a id="2026-10-15-prompt-gemm-tiles"></a>[2026-10-15](#2026-10-15-prompt-gemm-tiles) |
-| products with weights larger than L2 | bands of rows; same bits; no gain below L2 | qkv 2.20 → 1.86 ms; q 2.62 → 2.40 ms; PLE keys 7.66 → 3.82 ms | 2,417 → 2,505 tokens/s | <a id="2026-10-15-prompt-gemm-bands"></a>[2026-10-15](#2026-10-15-prompt-gemm-bands) |
-| hyper-connections' low-rank down product (`gemm.cl`) | tiles of 32 tokens by 32 rows, 11 sub-groups a work-group; same bits; slower at 256 rows and fewer | 4,352 rows 0.911-0.917 → 0.775-0.782 ms; 1,024 rows 0.293-0.351 → 0.180-0.222 ms | long-128k first token 0.5% sooner | <a id="2026-10-17-hc-lowrank"></a>[2026-10-17](#2026-10-17-hc-lowrank) |
-| expert gate and up | load each block's shared fields once (`block_raw`); bound by the decoding's loads | IQ2_S 7.27 → 5.66 ms; IQ3_S 7.15 → 5.74 ms | 329.4 → 284.1 ms; 2,216 → 2,275.5 tokens/s | <a id="2026-10-15-prompt-expert-block-fields"></a>[2026-10-15](#2026-10-15-prompt-expert-block-fields) |
-| expert down | early loads, block writes and half tiles together | IQ4_NL 3.59 → 2.84 ms; Q2_0 2.97 → 2.62 ms | 178.7 → 148.9-149.1 ms; 2,545.5 → 2,599 tokens/s | <a id="2026-10-15-prompt-expert-down"></a>[2026-10-15](#2026-10-15-prompt-expert-down) |
-| expert kernels, groups past the last | a work-group with no expert group leaves before loading the grid table, not after; same bits | down 26.08 → 25.37 ms at 64 tokens, 58.75 → 58.00 at 1,024; gate and up level | chunks of 32-2,048 tokens level | <a id="2026-11-25-early-exit-empty-groups"></a>[2026-11-25](#2026-11-25-early-exit-empty-groups) |
-| streamed experts (the file's layout) | each field from 4-byte-aligned loads, shifted into place, in place of 2-byte loads; same bits | one card, a 4,352-row chunk's expert products, the cached ones unchanged: gate and up 595.3-595.5 → 550.9-551.2 ms, down 299.1-299.2 → 246.9-247.1 ms | chunk 2,640-2,657 → 2,558-2,560 ms | <a id="2026-11-06-file-layout-wide-loads"></a>[2026-11-06](#2026-11-06-file-layout-wide-loads) |
-| tiled attention | mask computed once a tile; the mask was about a quarter of the kernel | 4,159 rows 9.02-9.03 → 7.16 ms | 106.5-106.8 → 84.5 ms; 2,509 → 2,545 tokens/s | <a id="2026-10-15-prompt-attention-mask"></a>[2026-10-15](#2026-10-15-prompt-attention-mask) |
-| Gated DeltaNet recurrence | one loop and one barrier a token; faster forms that change the sums lost greedy agreement | 2.60 → 2.46 ms | 93.6-94.3 → 88.8-89.3 ms; 2,685 → 2,708.5 tokens/s | <a id="2026-10-15-prompt-gdn-fused-loop"></a>[2026-10-15](#2026-10-15-prompt-gdn-fused-loop) |
-| `p_idx_score` | read each pooled key once for eight rows; every score bit-identical | 4,352 rows at position 239,360: 49.0-52.7 → 20.7 ms a layer; at 20,000: 7.1 → 6.1 ms | long-128k first token 2.5-2.9% sooner | <a id="2026-10-17-idx-score-rows"></a>[2026-10-17](#2026-10-17-idx-score-rows) |
-| `p_hc_combine_norm` | write partial sums into the other card directly, in 64-byte stores | 243-246 → 136-139 ms | 2,353.5 → 2,427 tokens/s | [2026-10-15](#2026-10-15-prompt-exchange-stores) |
-| hyper-connections | each card computes half the rows and sends the other card its half; only from 2,048 rows | 4,352 rows: 0.85 → 0.43 ms, plus 0.61 ms to send | s4352 first token 1,663 → 1,559 ms; long-128k 53,800 → 51,110 ms | [2026-10-17](#2026-10-17-hc-split) |
-| `p_attn_xmx`, Qwen4-35B-A3B | the queries in local memory and the loops over the output unrolled, so nothing spills (2,048 bytes did); a tile of 16 consecutive positions reads its V by VNNI 2D block reads, one for each 32 dimensions; same bits | one layer, card 0 of two: 4,095 rows from position 0 5.34 → 3.27 ms, 4,352 rows at position 239,360 19.2 → 9.82 ms | a 4,095-row chunk 730.8 → 696.9 ms; long-256k first token 67.86 (67.79-68.46) → 63.93 (63.88-64.29) s, 3,759 → 3,991 tokens/s | <a id="2026-12-13-qwen4-prompt-attention-spill"></a>[2026-12-13](#2026-12-13-qwen4-prompt-attention-spill) |
-| `p_attn_xmx`, Qwen4-35B-A3B, loads | each tile's K loads four at a time before their `dpas` calls, one branch for a runs tile's V, dense V two reads at a time, the next step's cells loaded a step ahead, the output by block reads and writes; same bits | one layer, card 0 of two: 4,095 rows from position 0 3.28 → 2.48 ms, 4,352 rows at position 239,360 9.80 → 8.81 ms; a chunk's 10 layers at 239,360 91.3 → 81.3 ms | with `p_kv16` below, long-256k first token 63.97 (63.89-64.04) → 63.02 (62.95-63.16) s, 3,988 → 4,048 tokens/s | <a id="2026-12-13-qwen4-prompt-attention-loads"></a>[2026-12-13](#2026-12-13-qwen4-prompt-attention-loads) |
-| `p_kv16`, Qwen4-35B-A3B | one sub-group a head row, written by two block writes, in place of 2-byte stores at a 64-byte stride; same bits | a chunk at position 239,360, 10 layers: K and V on the cards 72.0 → 10.1 ms; streamed (32,768 cells a slot on the cards) 59.9-61.4 → 57.2-57.3 ms, bound by reading the host copy | long-256k's first 56 chunks traced, streamed, with the row above: 52.96 → 52.06 s | [2026-12-13](#2026-12-13-qwen4-prompt-attention-loads) |
-
-### The kernel tests' random blocks
-
-Why `qgemm_test` once failed on random blocks with max error inf, and how large its blocks are now against real
-weights. Computed on the CPU, no card, by a program not kept. It repeats `qgemm_test`'s draws: `std::mt19937` seed 99,
-75 assignments of 2,560 N(0, 1) activations rounded through fp16, then for each type the blocks in the test's order. It
-dequantises them with ggml and computes `moe_gate_up_t`'s reference, silu(gate x) (up x), in double precision for rows
-512-1,023 of 1,024, 38,400 values a type. A value is past fp16 when `ggml_fp32_to_fp16` gives inf (from 65,520; the
-largest finite fp16 is 65,504). The real weights are expert 7 of the first layer of each gate and down type in the IQ3_S
-and UD-IQ4_XS files, with the same activations on rows 320-639 for the reference. They sample those files; the other
-experts were not read.
-
-| Blocks | Largest \|reference\|, and values past fp16 of 38,400 | Measured |
-| --- | --- | --- |
-| Random bytes, each f16 scale with a random sign and mantissa and an exponent of 2^-6 to 2^-2, 18 types (`qgemm_test` passed Q2_0 and Q4_0, and failed the other 16) | Q2_0 1,327, 0; Q4_0 18,610, 0; IQ1_S 67,260, 1; Q5_0 87,510, 1; IQ1_M 903,200, 578; Q2_K 445,700, 1,365; the other 12 types 2.3e6 to 1.96e9, 8,758 to 19,228 | <a id="2026-11-02-random-blocks"></a>[2026-11-02](#2026-11-02-random-blocks) |
-| `test::random_blocks`, each scale set so its term of a value reaches 2^-5 to 2^-2, 19 types | 36.8 (IQ4_XS) to 596 (Q5_1), none past fp16; largest \|weight\| 0.25 to 0.496 | [2026-11-02](#2026-11-02-random-blocks) |
-| The files' expert weights | largest reference 3.10 to 5.81, none past fp16; largest \|weight\| in an expert 0.0718 to 0.429, rms 0.0121 to 0.0143 | [2026-11-02](#2026-11-02-random-blocks) |
-
-## The host
-
-| Operation | Value | Measured |
-| --- | --- | --- |
-| ggml's CPU backend on i-quant expert products | 5.0-5.7 GB/s a core; 40-44 GB/s on 16 cores; bound by arithmetic | <a id="2026-10-11-cpu-bar"></a>[2026-10-11](#2026-10-11-cpu-bar) |
-| ggml on IQ4_XS and IQ4_NL | about 50 GB/s on 8 cores; bound by memory | [2026-10-11](#2026-10-11-cpu-bar) |
-| ggml on Q2_0 | scalar code, 2.3 GB/s a core | [2026-10-11](#2026-10-11-cpu-bar) |
-| ggml on 2-4 tokens at once | no reuse across the tokens | [2026-10-11](#2026-10-11-cpu-bar) |
-| CPU's answer for one missed layer | 20-25 µs, plus 60-62 µs for each distinct expert, plus 19-25 µs for each further row on an expert already in the job | <a id="2026-10-16-cpu-answer-per-layer"></a>[2026-10-16](#2026-10-16-cpu-answer-per-layer) |
-| Card 0 waiting for the CPU, decode on long-4k | 2.89, 4.31, 6.09 and 8.11 ms a step at 1, 2, 3 and 4 rows (16-26% of the step) | [2026-10-16](#2026-10-16-cpu-answer-per-layer) |
-| A missed expert's weight rows decoded once for every row that needs it (IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL; [ADR-0040](../adr/0040-multi-row-dots-for-the-cpus-misses.md)) | one core, one 640 × 2,560 matrix: 1.72-1.78 times faster than ggml's loop over rows at 2 rows, 2.22-2.35 at 3, 2.35-2.66 at 4; IQ4_NL down 1.15, 1.27, 1.39. Decode over eleven prompts +2.6% (one pair of fresh processes) and +2.4% (a second pair whose baseline also wrote a routing dump), the same tokens | <a id="2026-10-19-multi-row-misses"></a>[2026-10-19](#2026-10-19-multi-row-misses) |
-| The same for Q2_0, from two tokens; one token stays on ggml | decode windows of 8, 12 and 16 rows 1.06%, 0.97% and 1.46% faster, one row 0.35%, four slots level; same bits; taken for one token too, one-row steps 0.77% slower | <a id="2026-11-25-q2-0-cpu-rows"></a>[2026-11-25](#2026-11-25-q2-0-cpu-rows) |
-| One expert on the CPU, `compute_many` in two pool jobs | 88-93 → 80-85 µs; 18.34 → 18.15 ms a token. Workers polling for 5 ms between jobs made the mean and tail steps worse, so workers sleep. | <a id="2026-10-15-cpu-miss-path"></a>[2026-10-15](#2026-10-15-cpu-miss-path) |
-| One expert on the CPU, `compute_many` in one pool job | 80.9-81.3 → 73.7-75.0 µs; 18.23 → 18.08 ms a token, ranges overlapping; same bits | <a id="2026-10-15-cpu-one-job"></a>[2026-10-15](#2026-10-15-cpu-one-job) |
-| CPU expert workers each pinned to a physical core of their own | decode windows of 8 to 16 rows 1.1-1.2% faster, one row 0.6%, four slots level (7 paired runs); served, one request 18.27 → 17.70 s (decode about 114 → 118 tokens/s), four and mixed level; workers polling 250 µs between layers gained nothing, alone or pinned | <a id="2026-11-25-pinned-workers"></a>[2026-11-25](#2026-11-25-pinned-workers) |
-| An expert's first miss on arena pages not yet touched | 268 µs with about 60 major faults, against 88 µs. Reading one byte a page at load removes the faults: 19.12 → 18.44 ms a token. | <a id="2026-10-15-arena-touch"></a>[2026-10-15](#2026-10-15-arena-touch) |
-| Decode steps while the host is short of memory | 0.3-9 s, from about 60 major faults an expert. Giving back the model file's page cache removes most. | <a id="2026-10-14-decode-stalls"></a>[2026-10-14](#2026-10-14-decode-stalls) |
-| `xe` moving the engine's host buffers (12.2 GB) from GTT to system placement under reclaim | decode stalls of 6.92 s and 2.75 s, then 566,270 major faults over the next 5,415 steps | <a id="2026-10-17-decode-stalls-eviction"></a>[2026-10-17](#2026-10-17-decode-stalls-eviction) |
-| The same reclaim (one 54.8 GB page-cache read) with the arena in anonymous memory | worst step 48.1 ms, against a 5.75 s stall with the driver's arena; same tokens | [2026-10-17](#2026-10-17-anon-arena-under-reclaim) |
-| Pinned host memory | given in contiguous pages; about 12 GiB available clean on 2026-10-13 | <a id="2026-10-13-design-inputs"></a>[2026-10-13](#2026-10-13-design-inputs) |
-| Reading the model file with `O_DIRECT` | 6.49-6.64 GB/s with 8 threads of 1 MiB, on a quiet host | <a id="2026-10-16-load-read-rates"></a>[2026-10-16](#2026-10-16-load-read-rates) |
-| Rearranging experts into the cards' layout (`to_runs`, 16 threads) | 12.26-13.04 GB/s | [2026-10-16](#2026-10-16-load-read-rates) |
-| Gathering doc-4k-qa's 66,544 n-gram rows with an empty page cache | 37.6 ms; 256 threads 31.2 ms against 33.6 ms with 128; Linux AIO 76.9-84.8 ms; `io_uring` is refused in the container | <a id="2026-10-15-ngram-gather"></a>[2026-10-15](#2026-10-15-ngram-gather) |
-| The n-gram table in RAM with 22 GiB of the host's 90 GiB left free, against in the file, a first load on two cards, 1 slot at 262,144, a 255,017-token prompt | first token 230.83 (220.45-233.38) → 119.49 (119.30-119.53) s; pages the host moved 4.32-5.65 M → 0; pages swapped out 68,655-250,153 → 0; engines failed 2 of 4 → 0 of 4 | <a id="2026-11-04-ngram-room"></a>[2026-11-04](#2026-11-04-ngram-room) |
-| A deployment of 0.20.0 serving: two cards, 3 slots at 262,144, `--hugepages`, n-gram table in the file, a pool of 36 reserved huge pages of 1 GiB, read from its fit report and `/metrics` | arena 17.14 GiB at load, so 17 pages free; about 14 GiB of host memory available, 6 GB in swap; the default n-gram cache of 1,048,576 rows serves 77% of the rows asked for, which leaves about 2,860 reads from the SSD a second at 76 µs each | <a id="2026-11-08-ngram-cache-in-file"></a>[2026-11-08](#2026-11-08-ngram-cache-in-file) |
-
-## The engine
-
-### Current figures
-
-| Figure | Value | Measured |
-| --- | --- | --- |
-| Decode of doc-4k-qa | 17.255 ms a token | [2026-10-15](#2026-10-15-sub-bytes-words) |
-| Prompt of doc-4k-qa (4,159 tokens) | 2,135 tokens/s | [2026-10-15](#2026-10-15-prompt-router) |
-| `kl_test`: the IQ3_S file against the BF16 checkpoint on the KL set | mean KL 0.158, top-1 84.7% | [2026-10-29](#2026-10-29-kl-bf16) |
+Unless named otherwise, these tests use Flash-Next IQ3_S. Each comparison applies to the builds
+on its date. For the cost of individual operations see [Level Zero](#level-zero-on-a-b60),
+[kernels](#kernels-on-a-b60) and [the host](#the-host).
 
 ### Start, load, sleep and wake
 
 | Operation | Value | Measured |
 | --- | --- | --- |
-| Cold load at a 262,144-token context | 63.2-71.5 s (median 64.4), 55.4-63.0 s of it the experts | [2026-10-16](#2026-10-16-load-phases) |
-| Copying the 20.49 GiB arena out of the mapped file on one thread | 39.4-46.2 s | [2026-10-16](#2026-10-16-load-phases) |
-| Warm-up chunk at load | 1.9 s | [2026-10-16](#2026-10-16-load-phases) |
-| Draft layer at load | 42.8 s more, nearly all quantising on the CPU | [2026-10-16](#2026-10-16-load-phases) |
-| Host memory swapped out by a load | 2.4 GiB; 11-53 MB with pages given back per layer | [2026-10-16](#2026-10-16-load-phases) |
-| Engine child to READY | 86.0-94.2 s, 8.7-8.9 s of it Python reading the GGUF twice | <a id="2026-10-16-engine-start-and-quit"></a>[2026-10-16](#2026-10-16-engine-start-and-quit) |
-| Front end alone, to serving | 5.3-5.6 s, 4.4 s of it the same GGUF read | [2026-10-16](#2026-10-16-engine-start-and-quit) |
-| QUIT | VRAM back 0.44-0.64 s after the line; the child exits after 0.61-1.11 s | [2026-10-16](#2026-10-16-engine-start-and-quit) |
-| Host memory pinned at the defaults (8 checkpoints) | about 20.5 GiB of arena plus about 4 GiB a checkpoint | [2026-10-16](#2026-10-16-engine-start-and-quit) |
-| Start to READY, weights read with `O_DIRECT` | 24.5-64.7 s; 19.9-54.3 s of it the load, which reads 58.95 GB | <a id="2026-10-17-sleep-and-wake"></a>[2026-10-17](#2026-10-17-sleep-and-wake) |
-| Sleep, arena kept | 376-718 ms (median 393) | [2026-10-17](#2026-10-17-sleep-and-wake) |
-| Wake | 14.2-20.7 s (median 15.0), 11.9-18.1 s of it reading the cards' 38.30 GB; same greedy tokens as before the sleep | [2026-10-17](#2026-10-17-sleep-and-wake) |
-| VRAM held while asleep | 0.31-0.32 GiB a card | [2026-10-17](#2026-10-17-sleep-and-wake) |
-| Page cache growth during a load | at most 0.79 GiB | [2026-10-17](#2026-10-17-sleep-and-wake) |
-| Host memory swapped out | 0-50 MiB by a wake; 2.7-790 MiB by a start, most when the host stalled on compaction | [2026-10-17](#2026-10-17-sleep-and-wake) |
-| The expert arena resident while serving and asleep (3 slots, 262,144 context, 589,824-token pool) | 16,642 MiB at load, 335.6 experts a layer cached; 22,080 MiB after two 255,028-token prompts at once took the cache to 283.5, and all of it held asleep and after the wake. It follows the deepest eviction since the start: the same two prompts again grew it 138 MiB | <a id="2026-10-25-arena-resident-and-tail-drop"></a>[2026-10-25](#2026-10-25-arena-resident-and-tail-drop) |
-| Arena positions left stale (filled by an eviction, their expert back on the cards) | at least 1.36 GB of 5.12 GB filled, after refills to 297.3 experts a layer; at least 0.55 GB of 4.78 GB after 3.6 h of serving; at most the 96.6 free positions a layer, 9.49 GB | [2026-10-25](#2026-10-25-arena-resident-and-tail-drop) |
-| Dropping arena pieces (`munlock` and `MADV_DONTNEED` a piece, rounded in to 4 KiB) | 19 ms for 3.05 GB, 31 ms for 5.11 GB. Pieces dropped together free all but their partial end pages; a piece dropped between kept ones frees little: 113 of 2,900 MiB, the rest charged as partly mapped huge pages until the kernel splits them | [2026-10-25](#2026-10-25-arena-resident-and-tail-drop) |
-| Reading the arena's coldest 31 or 52 experts a layer back from the file with `O_DIRECT`, 8 threads | 3.05 GB in 0.59-1.06 s, 5.11 GB in 0.98-1.61 s (2.9-5.2 GB/s), no compaction stall. After a drop they fault back in small pages under either advice; `MADV_COLLAPSE` adds 0.70-0.78 s and 1.12-1.23 s | [2026-10-25](#2026-10-25-arena-resident-and-tail-drop) |
-| One expert read from the file on a miss (its three matrices, `O_DIRECT`) | 0.52-1.22 ms (median 0.79) with the three read at once; 1.17-2.67 ms (median 1.63) one after another | [2026-10-25](#2026-10-25-arena-resident-and-tail-drop) |
-| Qwen4-35B-A3B UD-Q4_K_XL, working memory per card from the core’s fit report at load. Four slots, 262,144 context, 524,288 KV tokens. Two loads per configuration on `c5d26b7` agreed to the shown precision | one / two B60s: no drafter 3.56 / 2.88 GiB; DFlash 3.64 / 2.93 GiB; MTP 4.62 / 3.41 GiB. The first-load *estimate* subtracts the option-dependent bytes and reserve from the no-drafter figures and rounds the remainder up to 32 MiB | <a id="2026-12-06-qwen4-fit"></a>[2026-12-06](#2026-12-06-qwen4-fit) |
-| Qwen4 UD-Q4_K_XL and Flash-Next IQ3_S, fixed working bytes per card past the reserve and native weights | *Estimate*, one / two cards: 1,211,416,576 / 991,420,416 B for Qwen4, 1,679,810,560 / 1,386,120,970 B for Flash-Next. Subtract each reference file's signed change from the former residual: −3,457,024 / +250,093,568 B for Qwen4 and −337,633,280 / +503,664,640 B for Flash-Next, from the GGUF shapes and native upload rules. Two one-card Qwen4 loads on `4f72c32` agreed at 3,822,510,452 B of corrected working memory including reserve and option-dependent bytes. | <a id="2026-12-06-qwen-weight-fit"></a>[2026-12-06](#2026-12-06-qwen-weight-fit) |
-| The plan's first estimate of working memory per card against the core's, IQ3_S, 15 loads on one and two cards, 1-4 slots, context 4,096-262,144, MTP, DFlash and no drafter | within 0.04 GiB; 3.36 against 3.37 GiB at 1 slot and 262,144 tokens, where the fixed 1.49 GiB was 1.88 GiB short | <a id="2026-11-04-working-memory-estimate"></a>[2026-11-04](#2026-11-04-working-memory-estimate) |
-| What the core holds per card with no context and no KV pool, its 512 MiB reserve included | 2.26 GiB on two cards (2.23-2.29), 1.75 GiB on one (1.74-1.76); the same at 20 GiB of card memory and on UD-IQ4_XS | [2026-11-04](#2026-11-04-working-memory-estimate) |
-| A first load at 1 slot and 262,144 tokens, then a 255k prompt, same check | the estimate: n-gram table in the file, first token 119.41 s, no pages swapped out; the fixed 1.49 GiB: table in RAM, stopped at 21.9 GiB free, 240,394 pages swapped out | [2026-11-04](#2026-11-04-working-memory-estimate) |
-| The plan's experts a layer with the prompt path's staging, against the core's "at least" count, IQ3_S, 5 first loads on one and two cards | 338 against 337, 302 against 302, 151 against 151, 110 against 110, 124 against 124; the plan's arena within 0.10 GiB of the core's | [2026-11-04](#2026-11-04-working-memory-estimate) |
-| The same 5 first loads with the core's 1 GiB reserve and each card's physical memory (PR 127) | experts a layer 354 against 353, 318 against 318, 159 against 159, 118 against 118, 132 against 132; working memory within 0.03 GiB and the arena within 0.09 GiB of the core's | [2026-11-04](#2026-11-04-working-memory-estimate) |
+| Sleep with the arena in RAM, one slot at 262,144 tokens, no image encoder | 393 ms (376-718); each card retains 0.31-0.32 GiB | <a id="2026-10-17-sleep-and-wake"></a>[2026-10-17](#2026-10-17-sleep-and-wake) |
+| Wake with the same arena | 15.0 s (14.2-20.7), including 11.9-18.1 s to read 38.30 GB. Greedy tokens match those before sleep. | [2026-10-17](#2026-10-17-sleep-and-wake) |
+| Full start with `O_DIRECT`, same settings | 24.5-64.7 s to `READY`, including 19.9-54.3 s to load 58.95 GB. Page cache growth at most 0.79 GiB. | [2026-10-17](#2026-10-17-sleep-and-wake) |
+| Front end and engine process, one slot at 262,144 tokens, before paged KV ([ADR-0033](../adr/0033-paged-kv-kept-by-python.md)) | Front end alone 5.3-5.6 s to serve. Engine RSS 0.40-0.42 GiB at `READY`. Pinned separately: about 20.5 GiB for the arena and 4 GiB per whole-context checkpoint. | <a id="2026-10-16-engine-start-and-quit"></a>[2026-10-16](#2026-10-16-engine-start-and-quit) |
+| Cold load through the mapped file, 288 experts per layer on the cards, one slot at 262,144 tokens | 64.4 s (63.2-71.5), including 39.4-46.2 s for one thread to copy the 20.49 GiB arena. The draft layer adds 42.8 s, mostly CPU quantisation. | <a id="2026-10-16-load-phases"></a>[2026-10-16](#2026-10-16-load-phases) |
+| Resident arena, three slots at 262,144 tokens, 589,824-token pool | 16,642 MiB at load, 22,080 MiB after two concurrent 255,028-token prompts. Sleep retains it all. Eight threads read experts back with `O_DIRECT` at 2.9-5.2 GB/s. | <a id="2026-10-25-arena-resident-and-tail-drop"></a>[2026-10-25](#2026-10-25-arena-resident-and-tail-drop) |
+| Qwen4-35B-A3B UD-Q4_K_XL working memory per card, `c5d26b7`, four slots at 262,144 tokens, 524,288-token pool | One / two B60s: no drafter 3.56 / 2.88 GiB, DFlash 3.64 / 2.93 GiB, MTP 4.62 / 3.41 GiB. Two loads per case agree to the precision shown. | <a id="2026-12-06-qwen4-fit"></a>[2026-12-06](#2026-12-06-qwen4-fit) |
+| Fixed working memory per card beyond the reserve and native weights, one / two B60s | *Estimate* from the calibrated residual minus the change in weight bytes computed from GGUF shapes and the upload layout. Qwen4 UD-Q4_K_XL: 1,211,416,576 / 991,420,416 B. Flash-Next IQ3_S: 1,679,810,560 / 1,386,120,970 B. | <a id="2026-12-06-qwen-weight-fit"></a>[2026-12-06](#2026-12-06-qwen-weight-fit) |
 
 ### Prompts
 
 | Operation | Value | Measured |
 | --- | --- | --- |
-| Two B60s, 255,017 input tokens, `p_idx_cand` and `p_idx_merge` at SIMD16 → SIMD32 | First token 121.358 s (120.227–127.108) → 118.299 s (117.208–122.520), six servers per arm. Each read 82 chunks and two windows. The mean within-round saving was 3.370 s (95% interval 3.233–3.507). Both widths returned the same candidate scores, block IDs and selected cells as a CPU sort at four context lengths. | <a id="2026-12-03-xe2-prompt-indexer-width"></a>[2026-12-03](#2026-12-03-xe2-prompt-indexer-width) |
-| Chunk of 64-1,024 tokens | 650-765 ms, of which 166-484 ms is the cards waiting for the 14.45 GB of uncached experts each card stages at 19-22 GB/s | <a id="2026-10-17-prefill-timings"></a>[2026-10-17](#2026-10-17-prefill-timings) |
-| Chunk of 4,352 tokens | 1,645-1,680 ms (2,590-2,646 tokens/s) at position 0; 2,748 ms at position 239,360 | [2026-10-17](#2026-10-17-prefill-timings) |
-| One attention layer in a 4,352-token chunk | 41 ms at position 0; 132 ms at position 239,360 | [2026-10-17](#2026-10-17-prefill-timings) |
-| Prompt of 246,674 tokens | 136.0 s (1,813.6 tokens/s) | [2026-10-17](#2026-10-17-prefill-timings) |
-| Saving or restoring a checkpoint | 15-180 ms | [2026-10-17](#2026-10-17-prefill-timings) |
-| Prompts of up to 64 tokens read as decode windows | first token: 1 token 465.9 → 19.7 ms; 16 tokens 466.4 → 77.8 ms; 64 tokens 483.5 → 330.5 ms; 65 tokens and more unchanged | <a id="2026-10-17-prompt-windows"></a>[2026-10-17](#2026-10-17-prompt-windows) |
-| One token after a checkpoint restore, as a decode window | 463.8-504.2 → 17.0-17.6 ms at 4K positions; 21.9-23.2 ms at 32K and 128K | [2026-10-17](#2026-10-17-prompt-windows) |
-| A prompt window's head on its last row only | windows of 2, 4, 8 and 16 rows 3.25%, 1.34%, 1.65% and 2.66% faster; the head's product 0.60-2.06 → 0.59 ms a window; same last-row candidates | <a id="2026-11-25-prompt-window-head"></a>[2026-11-25](#2026-11-25-prompt-window-head) |
-| Skip the final mixer and head before a prompt piece's last window; two cards, IQ3_S, DFlash, 376 experts cached per layer | First token over 16 pairs: 15-token prompt 73.35 → 71.36 ms; 21-token prompt 107.26 → 105.99 ms. Both used windows and returned the same token. In a 64-token piece replayed as eight windows, skipping seven heads saved 5.54 ± 1.39 ms (paired mean and standard error); final logits bit-identical across the vocabulary. | <a id="2026-11-27-prompt-prefix-head"></a>[2026-11-27](#2026-11-27-prompt-prefix-head) |
-| Each card staging only its half of every uncached down product | staged bytes 14.45 → 10.07 GB a chunk; copy list busy time 656 → 481 ms at 64 rows; first token 25-32% sooner for 64-1,024 tokens, 3-5% at 4,018-31,338, 0.7% (inside the spread) at 112,981 | [2026-10-17](#2026-10-17-staging-half-downs) |
-| Copy list recorded once, swaps copying into the outgoing expert's slot | s512 first token 815 → 488 ms; s4352 2,418 → 1,549 ms; long-4k 2,565 → 1,472 ms | [2026-10-17](#2026-10-17-swaps-keep-the-copies) |
-| Arena in anonymous memory with region copies (`copy_rows`), against the driver's arena | 64-token prompt 294.2 → 282.8 ms; 1,024 and 4,352 tokens, decode and load unchanged | [2026-10-17](#2026-10-17-anon-arena-default) |
-| Next chunk's n-gram rows read while this chunk runs | first token 1.3-1.5% sooner for long-32k and long-128k; one-chunk prompts unchanged | <a id="2026-10-17-ngram-ahead"></a>[2026-10-17](#2026-10-17-ngram-ahead) |
-| Swap rounds held while a prompt is read | long-32k 2,088.8 → 2,132.2 tokens/s; long-4k unchanged | [2026-10-16](#2026-10-16-swaps-and-prompts) |
-| A short prompt beside writing requests read whole, a chunk priced as a fixed part plus a part per row ([ADR-0044](../adr/0044-a-short-prompt-is-read-whole.md)) | first token of a 228-568-token prompt beside 3 writers 3.661 (3.053-9.686) → 1.126 (1.077-1.181) s, beside 2 3.466 → 1.108 s, beside 1 4.324 → 1.139 s; the writers' streamed pieces lost while it waits 178 → 65; alone 0.680 → 0.687 s and four sent together 2.612 → 2.621 s, both within the spread. A 1,200 ms budget with a quarter owed, without the change: 1.46-2.63 s beside 3 writers. A 3,380- or 7,555-token prompt beside 1 or 3 writers, in pieces of at most 1,024 rows: first token 48.9-55.4 → 7.47-7.59 s and 37.9-123.1 → 15.97-16.07 s, the writers' longest gap between tokens 0.70-1.01 → 0.70-0.77 s (1.67-1.73 s with the pieces uncapped) | <a id="2026-10-20-short-prompt-whole"></a>[2026-10-20](#2026-10-20-short-prompt-whole) |
-| A prompt piece beside writers of at most 1,021 rows instead of 1,024, so that its chunk with up to three writers' rows stays at 1,024 rows or fewer, where the experts are fetched as the router picks them; the stretch kept at 1.6 (`whole_rows` of the core's `fetch_rows`, `STRETCH`) | pieces forced to a size beside 1, 2 and 4 writers, positions 0-16k: 1,000 rows 550 ms a chunk, 1,036-1,106 tokens/s in all, the writers' longest gap 582-610 ms, against 1,024 rows 667-669 ms, 929-986 tokens/s, 746-765 ms; at 81k-110k 688 against 769 ms, at 180k-219k 801 against 840 ms. A chunk of up to 1,024 rows takes about 247 ms + 0.31 ms a row, a longer one 316 ms + 0.35 ms a row, and 0.19 and 0.07 ms a row more per 100k positions; a writer's longest gap is the longest chunk beside it plus 0-85 ms. A mixed load (2 writers, 8 prompts of 649-65,724 tokens), 4 fresh servers a side: 779.5 (774.3-784.8) → 784.2 (779.0-786.2) tokens/s, the longest gap a run 736-861 → 697-868 ms, both arms' longest from prompts joined past 1,024 rows. A stretch of 1.7 with 1,021 rows: 784.8 (782.8-786.1) → 778.1 (766.9-786.3) tokens/s | <a id="2026-11-01-whole-rows-and-stretch"></a>[2026-11-01](#2026-11-01-whole-rows-and-stretch) |
-| A long prompt's piece beside writers sized to 1.6 times the budget instead of the budget, up to 1,021 rows, and no prompt joining a chunk past that | a mixed load (2 writers, 8 prompts of 651-65,729 tokens), 6 fresh servers a side: 794.7 (784.2-804.1) → 908.8 (901.1-911.3) tokens/s in all, prefill 756.7 (749.6-767.3) → 872.6 (869.4-875.4) tokens/s, writers 44.1 (42.8-44.4) → 43.8 (42.9-44.3) tokens/s, the mean first token 21.6 (20.81-21.87) → 19.1 (18.58-19.31) s, the writers' 99th-percentile gap 532 (528-537) → 650 (647-651) ms, the longest gap a run 836 (770-949) → 726 (711-865) ms | <a id="2026-11-01-full-prompt-pieces"></a>[2026-11-01](#2026-11-01-full-prompt-pieces) |
-| A long prompt's piece beside writers aiming by the fixed part and a decode token's worth of 30 prompt rows, with the time per row fitted from about the last 50 chunks, against always 1.6 times the budget | a mixed load with no long prompt read alone first (2 writers, 8 prompts of about 650-65,700 tokens), 4 fresh servers a side: 910.3 (905.9-912.0) → 910.7 (909.6-911.9) tokens/s in all, writers 45.7 (45.1-46.7) → 44.9 (44.8-45.5) tokens/s, the score with decode x 30 2,352 (2,337-2,378) → 2,332 (2,329-2,346), the longest gap a run 734 (721-843) → 734 (718-860) ms; the same pieces on this load. A much smaller fixed part is not measured | <a id="2026-11-01-piece-rule-with-a-slow-split"></a>[2026-11-01](#2026-11-01-piece-rule-with-a-slow-split) |
-| Prompts of up to four requests read as one chunk, the experts staged once for all their rows | four gpqa prompts sent together: the last first token 2.768 (2.740-2.792) → 1.119 (1.097-1.190) s, each first token 2.670 → 1.032 s, decode 22.79 → 24.93 tokens/s a request; the same 64 greedy tokens as each read alone. One prompt alone within the spread: gpqa-2 0.681 → 0.677 s, agent-turn1 2.292 → 2.302 s, agent-turn4 5.552 → 5.541 s. Beside writers, prompts sent together read as one chunk when they reach the same step: three beside 1 writer, the last first token 3.351 (3.294-3.367) → 1.804 (1.280-2.370) s, two beside 2 writers 2.175 (2.151-2.195) → 1.155 (1.149-2.124) s; the writers' longest gap between tokens 0.716-0.750 → 0.679-0.767 s | <a id="2026-10-20-prompts-share-a-chunk"></a>[2026-10-20](#2026-10-20-prompts-share-a-chunk) |
-| A prompt chunk of 1,024 rows or fewer copying in only the uncached experts its router picks, the hottest first while the router runs ([ADR-0046](../adr/0046-a-short-chunk-fetches-the-experts-its-router-picks.md)), against staging every uncached expert; 4 slots, a 524,288-token pool, about 330 experts a layer cached | a 247-351-token prompt alone, first token 0.486 → 0.376 s (gpqa-1 to gpqa-4, medians 0.475-0.486 → 0.357-0.380); edit-py (584 tokens) 0.503 → 0.519 s, the one slower; prompts of 113-132, 287-320 and 503-539 tokens 0.484 → 0.339, 0.491 → 0.400 and 0.504 → 0.448 s, of 976-1,158 tokens 0.680 → 0.683 s; four gpqa prompts sent together, the last first token 1.885 → 1.411 s; agent-turn1 1,707 → 1,882 and agent-turn2 1,718 → 1,845 tokens/s, edit-cpp 1,988 → 1,999; one request's decode 87.5 → 88.5 tokens/s (medians of 6 loads an arm, ABBA). The chunk itself: 108-127 rows 199-218 ms, 242-346 rows 272-365 ms, 498-577 rows 350-452 ms, 971 rows 490-495 ms (one load), where staging every uncached expert takes a chunk about 0.43 s of copies. Same `greedy_test` (843 of 861) | <a id="2026-10-21-short-chunk-fetch"></a>[2026-10-21](#2026-10-21-short-chunk-fetch) |
-| Writing slots' next tokens in a prompt chunk as runs of one row, a run of up to 8 rows attending from the 8-bit cache, the per-sequence prompt kernels launched once for all runs ([ADR-0053](../adr/0053-writers-rows-ride-in-a-prompt-chunk.md)) | 1-3 writers' rows add to a chunk 7.0-76.3 → 5.6-9.8 ms (medians), against 20.4-58.4 ms for the same writers' decode step; beside a 3,259-row chunk with 3 writers at position 16,400, 76.3 → 7.4 ms. 1-3 writers beside five 8-token GPQA prompts sent one after another: the writers' tokens a prompt 27.0 → 28.5, 27.0 → 29.5 and 38.0 → 40.0 (ranges overlapping), the prompt's first token 0.657 → 0.654, 0.593 → 0.603 and 0.628 → 0.635 s, the writers' longest gap unchanged. A lone 3,259-row chunk 1,344.8 → 1,347.7 ms, a lone 217-row chunk and four prompts in one chunk within the spread (753.6 → 755.9 ms). Long runs' candidates bit-identical, same `greedy_test`; a writer's row gives its decode step's top-1 token in 64 of 64 rows, logits within 0.044 (median) | <a id="2026-10-28-writers-rows-in-a-prompt-chunk"></a>[2026-10-28](#2026-10-28-writers-rows-in-a-prompt-chunk) |
-| A plan carrying up to 4,352 prompt rows, the core's chunk, instead of 2,048, and up to 2,048 page changes (a chunk's 1,088 fit) | a 255k prompt alone, 4 slots, the full pool, 3 runs a side in alternating order: first token 150.7 (150.7-150.7) → 133.5 (133.5-133.6) s and 152.6 → 135.3 s for a second prompt (11.4% sooner); prompt chunks for the two 261 → 132, a chunk 585 → 914 ms, the core's prompt time 300.4 → 265.4 s | <a id="2026-10-29-whole-chunk-plans"></a>[2026-10-29](#2026-10-29-whole-chunk-plans) |
-| The same, `p_attn_prep` writing the chunk's new cells to a staging buffer in card memory and `p_kv_flush` copying them to the host copy in whole lines, plans of whole 4,352-row chunks on both arms | a 255k prompt alone, first token 139.2 → 133.4 (133.4-133.5) s, prompt 2 140.0 → 134.8 (134.7-134.9) s, 2 and 6 runs, level with main's 133.5 and 135.3; the same text. Traced, one slot: the streamed prompt 132.6 s against main's 126.3, `p_attn_prep` 8.0 s against 1.4 writing the host copy from the kernel, in bytes or in 16-byte words alike; staged, 125.8 s, `p_attn_prep` 1.2 and the flush 0.08 s; `p_kv16` 2.3 against 2.0 s is the streamed path's last own cost | <a id="2026-10-29-kv-streaming-staged-store"></a>[2026-10-29](#2026-10-29-kv-streaming-staged-store) |
-| The prompt indexer's scores on the XMX units, each operand split in two fp16 terms (`p_idx_score_xmx`, hi·hi + hi·lo + lo·hi in f32), the f32 kernel kept for the decode step | a 255k prompt alone, streamed: first token 133.4 (133.4-133.5) → 129.0 and 128.9 s, prompt 2 134.8 → 130.3 and 130.2 s, 6 and 2 runs; traced, `p_idx_score` 8.94 → 4.26 s, the prompt 125.8 → 121.3 s, a layer's scores at position 239,360 21.2 → 10.7 ms. On a 256k prompt's queries and keys the final 512 blocks differ in 0 to 2 rows of 4,352 by one block, scores by 7.6e-5 at most; `greedy_test` 850 of 861, whose prompts do not reach the indexer; `kl_test` after a 59,000-token prompt, against the f32 scores: mean KL 0.175, top-1 83.4%, the true tokens' perplexity 16.71 → 17.05 within noise, as far as either read is from a decode-path-only read (0.165 and 0.185) | <a id="2026-10-29-prompt-indexer-scores-on-xmx"></a>[2026-10-29](#2026-10-29-prompt-indexer-scores-on-xmx), <a id="2026-10-30-kl-long-prompt-indexer-xmx"></a>[2026-10-30](#2026-10-30-kl-long-prompt-indexer-xmx) |
-| One prompt attention kernel at every context (`p_attn_xmx`; `p_attn_tiled` removed): V read in runs of 4 cells by 2D block reads, the queries in registers, the softmax's maximum kept until a score passes it by more than 8, 8 rows a work-group, 16 query slots a KV head | a chunk of 4,352 rows, one layer on one card: 24.4 → 11.0 ms at the start, 36.9 → 14.5 ms from 8,192, 46.4 → 18.8 ms from 131,072 (`p_attn_tiled` 7.9, 35.7, 109.3 ms); prompt throughput 2,476 → 2,424 tokens/s at 2,048 tokens, 2,817 → 2,779 at 4,096, 2,707 → 2,743 at 8,192, 2,621 → 2,719 at 12,288; a 255k prompt alone, first token 152.4 → 136.6 s (1,673 → 1,867 tokens/s); decode level; `kl_test` against BF16 with 500 prompt tokens 0.1775 → 0.1762 (95% of the difference -0.0104 to +0.0077). On one card the old kernel gave heads 12-15 the other KV head's cells | <a id="2026-10-30-one-prompt-attention-kernel"></a>[2026-10-30](#2026-10-30-one-prompt-attention-kernel) |
+| Staging every uncached expert, 64-1,024 tokens | 650-765 ms per chunk, including 166-484 ms waiting for the copies | <a id="2026-10-17-prefill-timings"></a>[2026-10-17](#2026-10-17-prefill-timings) |
+| Staging every uncached expert, 4,352 tokens | 1,645-1,680 ms (2,590-2,646 tokens/s) at position 0; 2,748 ms at position 239,360 | [2026-10-17](#2026-10-17-prefill-timings) |
+| Time to first token with all uncached experts staged or with decode windows | For 1 token: 465.9 vs 19.7 ms; 16 tokens: 466.4 vs 77.8 ms; 64 tokens: 483.5 vs 330.5 ms | <a id="2026-10-17-prompt-windows"></a>[2026-10-17](#2026-10-17-prompt-windows) |
+| Fetching only the uncached experts the router picks, four slots, about 330 experts cached per layer ([ADR-0046](../adr/0046-a-short-chunk-fetches-the-experts-its-router-picks.md)) | First token across five prompts: 0.486 → 0.376 s. GPQA (247-351 tokens): 0.475-0.486 → 0.357-0.380 s; `edit-py` (584 tokens): 0.503 → 0.519 s. The first 64 greedy tokens match with `--deterministic`. | <a id="2026-10-21-short-chunk-fetch"></a>[2026-10-21](#2026-10-21-short-chunk-fetch) |
+| Short chunks, one load | 108-127 rows take 199-218 ms and 242-346 take 272-365 ms. Staging every uncached expert takes about 0.43 s in copies alone. For 242-346, 498-577 and 971 rows the router picks 44-70, 58-82 and 84 uncached experts per layer. | [2026-10-21](#2026-10-21-short-chunk-fetch) |
+| Reusing the copy list across expert swaps | Time to first token: `s512` 815 → 488 ms, `s4352` 2,418 → 1,549 ms | <a id="2026-10-17-swaps-keep-the-copies"></a>[2026-10-17](#2026-10-17-swaps-keep-the-copies) |
+| Reading the next chunk's n-gram rows while the current chunk runs | First token 1.3-1.5% sooner for `long-32k` and `long-128k`; no change for one chunk | <a id="2026-10-17-ngram-ahead"></a>[2026-10-17](#2026-10-17-ngram-ahead) |
+| Deferring swaps during a prompt with no writers | `long-32k` 2,088.8 → 2,132.2 tokens/s; `long-4k` unchanged | <a id="2026-10-16-swaps-and-prompts"></a>[2026-10-16](#2026-10-16-swaps-and-prompts) |
+
+#### Prompts beside writers
+
+| Workload | Value | Measured |
+| --- | --- | --- |
+| Reading a 228-568-token prompt whole beside three writers ([ADR-0044](../adr/0044-a-short-prompt-is-read-whole.md)) | First token 3.661 (3.053-9.686) → 1.126 (1.077-1.181) s. Writers lose 178 → 65 streamed pieces while the prompt waits. No measurable change alone or with four prompts together. Raising only the budget to 1,200 ms gives 1.46-2.63 s. | <a id="2026-10-20-short-prompt-whole"></a>[2026-10-20](#2026-10-20-short-prompt-whole) |
+| Long prompts beside one or three writers | Longest gap between tokens: 0.70-1.01 s before the change, 0.70-0.77 s with a 1,024-row cap, 1.67-1.73 s without a cap | [2026-10-20](#2026-10-20-short-prompt-whole) |
+| Prompt pieces of 256-3,072 rows beside one, two or four writers | Up to 1,024 rows per chunk: about 247 ms + 0.31 ms per row. Above that: 316 ms + 0.35 ms per row. Each 100k positions adds 0.19 and 0.07 ms per row respectively. A writer's longest gap is the longest chunk plus 0-85 ms. | <a id="2026-11-01-whole-rows-and-stretch"></a>[2026-11-01](#2026-11-01-whole-rows-and-stretch) |
+| Short pieces near the 1,024-row limit, positions 0-16k | 1,000 prompt rows: 550 ms per chunk, 1,036-1,106 tokens/s total. With 1,024 prompt rows plus writers: 667-669 ms, 929-986 tokens/s. In a mixed load at a 1,021-row limit, raising the budget multiplier from 1.6 to 1.7 gives 784.8 vs 778.1 tokens/s. | [2026-11-01](#2026-11-01-whole-rows-and-stretch) |
+| Two writers and eight prompts of 651-65,729 tokens. Allow 1.6 times the budget and cap the combined pieces at 1,021 rows. | Total 794.7 → 908.8 tokens/s, writers 44.1 (42.8-44.4) → 43.8 (42.9-44.3) tokens/s. Longest gap 836 (770-949) → 726 (711-865) ms; 99th percentile 532 → 650 ms. | <a id="2026-11-01-full-prompt-pieces"></a>[2026-11-01](#2026-11-01-full-prompt-pieces) |
+| Fixed 1.6 multiplier vs pricing one decode token at 30 prompt rows, two writers and eight prompts | Both choose the same pieces. Total 910.3 (905.9-912.0) vs 910.7 (909.6-911.9) tokens/s. Longest gap 734 ms in both. | <a id="2026-11-01-piece-rule-with-a-slow-split"></a>[2026-11-01](#2026-11-01-piece-rule-with-a-slow-split) |
+| One to three writers in a prompt chunk, with short runs reading the 8-bit cache ([ADR-0053](../adr/0053-writers-rows-ride-in-a-prompt-chunk.md)) | Added time 7.0-76.3 → 5.6-9.8 ms, against 20.4-58.4 ms for a separate step. Three writers at position 16,400 add 76.3 → 7.4 ms. Writers gain 1-2 tokens per prompt with overlapping ranges. A lone 3,259-row chunk takes 1,344.8 → 1,347.7 ms. | <a id="2026-10-28-writers-rows-in-a-prompt-chunk"></a>[2026-10-28](#2026-10-28-writers-rows-in-a-prompt-chunk) |
 
 ### Decode
 
 | Operation | Value | Measured |
 | --- | --- | --- |
-| Both cards on every layer, the CPU taking the misses | 9.8-11.3 ms a token; one card alone 14.9-15.6 ms | [2026-10-13](#2026-10-13-design-inputs) |
-| Qwen4-35B-A3B UD-Q4_K_XL, DFlash 2 with the last chunk's tail or the [prompt window](../adr/0102-qwen4-dflash-prompt-window.md). One fixed continuation per prompt, four slots, 524,288 KV tokens | DFlash drafts accepted/verified on the same output IDs: `long` (255,134 in, 256 out) 121/226 with the tail and 138/204 with the window; `short` (191 in, 1,396 out) 1077/1425 and 1091/1375. One prompt trace, range across the two cards: capture and projection for 187 rows 0.420 ms, for 2,048 rows 3.080–3.130 ms | <a id="2026-12-17-qwen4-dflash-prompt-window"></a>[2026-12-17](#2026-12-17-qwen4-dflash-prompt-window) |
-| Drafting with the MTP layer and adaptive swaps | long-4k 54.76 → 65.31 tokens/s; long-32k 50.31 → 66.99; prompt 1.6-2.1% slower | <a id="2026-10-16-drafting-and-swaps"></a>[2026-10-16](#2026-10-16-drafting-and-swaps) |
-| Swap rounds after every 8th plan instead of every 16th, one writing slot | eleven prompts, 6 runs a side in alternating order: decode +2.25% (each run +0.8% to +2.6%, main's -0.9% to +0.2%); draft rounds 29.3 → 27.9 ms for 3.0 → 5.9 s of swap rounds. Every 4th: -22.6%, the blocking swap rounds 36 s of 138 | <a id="2026-10-20-swap-cadence-and-fill"></a>[2026-10-20](#2026-10-20-swap-cadence-and-fill) |
-| Swap rounds after every 4th plan instead of every 8th, one writing slot, the rounds' host work behind the steps | eleven prompts, 4 runs a side in alternating order: 101.18 (100.45-103.18) → 103.99 (103.55-104.23) tokens/s over all of a run's tokens; rounds 26.80 → 25.76 ms, misses a row 28.0 → 20.0, swap rounds 0.19 → 0.26 ms a token. gpqa-2, gpqa-3, chat-system, tool-result and agent-turn4, 4 runs a side: 82.47 (81.71-88.65) → 88.65 (86.90-92.67), misses a row 56.1 → 33.4. long-256k, 2,048 tokens out, 4 runs a side: over the first 1,248 tokens 69.39 (68.04-73.79) → 72.25 (71.94-72.87), misses a row 22.5 → 22.3, rounds 28.31 → 27.07 ms; first token unchanged (152 s). Different tokens on most prompts, so the mean of per-prompt rates is -2.7% and -0.05%. On e6cda24, eleven prompts, 4 runs a side: 102.10 (87.07-103.16) → 103.19 (88.90-103.63), ranges overlapping, the first run of each under host load; rounds 26.77 → 25.73 ms, misses a row 28.3 → 20.4 | <a id="2026-10-28-swaps-every-4th-plan"></a>[2026-10-28](#2026-10-28-swaps-every-4th-plan) |
-| A swap round's host work behind the steps: the outgoing experts' copies on a thread of their own, the next choice and the incoming halves, built from the arena instead of the model file, on the swap thread | one request at a time, gpqa-1 and gpqa-4, 6 runs a side in alternating order, same swaps and tokens: rounds 27.5 → 2.87 ms with 248 experts cached (main's 17.1-40.8, the longer when the swap thread fell behind), 15.9 → 2.40 ms with 307; decode 75.3 → 83.8 tokens/s (+11.4% over all six runs, +6.6% against main's three runs without a slow swap thread) and 85.9 → 91.6 (+6.7%); first tokens and window steps no slower, but in a mixed load of four agent prompts two at a time one prompt's first token came later in both checks (+3% and +108%, which moves with the order the requests start in). Of main's round, the cards' copies took 0.4 ms to append and 9.9 ms went on host copies | <a id="2026-10-20-swap-round-behind-the-steps"></a>[2026-10-20](#2026-10-20-swap-round-behind-the-steps) |
-| One verify-window row | about 5 ms (about 70 more CPU experts) | <a id="2026-10-16-draft-rounds"></a>[2026-10-16](#2026-10-16-draft-rounds) |
-| Drafts sampled as the request samples, chain drafts at the catch-up's cell, q and k norms + 1 | long-4k 54.33 → 58.45 tokens/s; 1.579 → 1.645 tokens a step | [2026-10-16](#2026-10-16-draft-rounds) |
-| Drafting with DFlash 2 instead of the MTP layer ([ADR-0050](../adr/0050-dflash-2-drafts.md)), one slot at 262,144, 300 experts cached a layer in both | six reference prompts 103.5 (97.9-104.5) → 107.2 (104.7-109.9) tokens/s, same tokens; edit-py 137.1 → 186.7, gpqa-1 to gpqa-4 103.2 → 106.3, gpqa-4 97.7 → 96.5, agent-turn1 57.6 → 57.6; a window 2.52 → 3.00 tokens and 24.3 → 27.9 ms, drafts accepted 0.832 → 0.778 (medians of 6 loads an arm, ABBA). The main model's step 15.9 ms at 1 row, 24.1 at 4, 30.2 at 5, 35.8 at 8. Uncapped, 346 → 356 experts cached a layer | <a id="2026-10-26-dflash2-on-the-cards"></a>[2026-10-26](#2026-10-26-dflash2-on-the-cards) |
-| A DFlash 2 pass, a block of 8 rows | 4.0 ms a window while serving. Alone, 3.72 ms at 2,000 stored positions and 3.29 at 200: the main model's head 1.09, the BF16 products about 1.39, attention 0.43 (1.12 reading the context once a row) | [2026-10-26](#2026-10-26-dflash2-on-the-cards) |
-| A DFlash 2 pass with the head on the drafted rows only, the exchanges card to card with peer access, and q/k/v and gate/up each one product | one slot's block of 8 3.43 → 3.11 ms; two of 4 3.50 → 3.08; three of 3 3.94 → 3.31; four of 2 3.62 → 2.99; four of 3 4.49 → 3.68; the same drafts. Apart: the head on drafted rows -3 to -13%, the exchanges -1.3 to -2.7%, the joined products about 0.1 ms | <a id="2026-11-25-dflash-pass"></a>[2026-11-25](#2026-11-25-dflash-pass) |
-| DFlash 2's drafts on the engine's own text, scored offline in BF16 | accepted 0.889, 0.812, 0.732, 0.670, 0.613, 0.566, 0.525 greedy (1st to 7th) against the MTP layer's 0.872, 0.802, 0.748; sampled 0.832, 0.746, 0.671 against 0.807, 0.740, 0.688. Without the candidate selector, the 3rd 0.662 and the 7th 0.381 greedy; with the context from the prompt's last 8 rows instead of its last 2,048, the 3rd 0.700 and the 7th 0.475 | <a id="2026-10-26-dflash2-acceptance"></a>[2026-10-26](#2026-10-26-dflash2-acceptance) |
-| A round's commit and catch-up; one chain draft | 2.42 → 1.97 ms; 1.39 → 1.34 ms; same drafts | <a id="2026-10-16-draft-layer-passes"></a>[2026-10-16](#2026-10-16-draft-layer-passes) |
-| Experts cached per layer at a 262,144-token context | 288 → 324 without the draft layer, 267 → 303 with it; long-4k decode 52.55 → 54.76 tokens/s, prompt 2,474.6 → 2,555.4 tokens/s | <a id="2026-10-16-more-experts-cached"></a>[2026-10-16](#2026-10-16-more-experts-cached) |
-| Card 0 waiting for the host, a decode plan at long-4k | 0.73 ms | <a id="2026-10-16-host-glue"></a>[2026-10-16](#2026-10-16-host-glue) |
-| A step's n-gram rows read at once | layer 0's wait 0.91 → 0.19 ms a plan at long-4k, 2.18 → 0.25 ms at long-256k; long-32k decode 70.32 → 74.49 tokens/s | [2026-10-16](#2026-10-16-host-glue) |
-| Exchanges written into the card's memory and copied into the other card's, from two rows | decode 0.9-2.0% faster: long-4k 72.19 → 72.88 tokens/s, long-256k 69.55 → 70.98 ([ADR-0030](../adr/0030-exchanges-into-the-other-card.md)) | [2026-10-16](#2026-10-16-peer-exchange-decode) |
-| KV cache read through a page table kept by Python ([ADR-0033](../adr/0033-paged-kv-kept-by-python.md)) | no measurable cost: doc-32k 18.48 → 18.62 ms a step; the table's reads add about 11 µs to a step | <a id="2026-10-17-paged-kv"></a>[2026-10-17](#2026-10-17-paged-kv) |
-| Arena in anonymous memory, against the driver's arena | 16.58 and 16.56 → 16.54 and 16.61 ms a step; the driver's host buffers 9.07 → 0.06 GB | <a id="2026-10-17-anon-arena"></a>[2026-10-17](#2026-10-17-anon-arena) |
-| A decode step of 1, 2 and 4 requests' rows, 317 experts cached a layer, no swaps | 15.50, 19.25 and 25.46 ms; CPU misses 36.5, 71.4 and 141.7 a step. Of the 4-row step's 14.35 ms more (traced): 5.47 ms waiting for the CPU's misses, 4.22 ms in the cached experts' kernels, 1.23 ms in `gdn_recur`, 0.60 ms in the router | <a id="2026-10-19-four-rows-a-step"></a>[2026-10-19](#2026-10-19-four-rows-a-step) |
-| Decode lists for 3 and 6 rows besides 1, 2, 4 and 8, so a step of 3 or 6 rows no longer runs the next list's padded rows; rows from distinct slots, 4,096-token context | a 3-row step 22.93 (22.76-24.98) → 21.93 ms (21.89-23.02), a 6-row step 36.76 (36.65-40.37) → 34.54 ms (34.48-36.24), the same tokens; 4 and 8 rows unchanged (25.62 and 25.61, 42.45 and 42.25 ms); `greedy_test` unchanged. Served, 4 slots at 262,144 with the draft layer: one request at a time 87.05 → 88.02 tokens/s, three at once 137.86 → 139.74, four at once 165.07 → 169.31, ranges overlapping | <a id="2026-10-28-step-widths-3-and-6"></a>[2026-10-28](#2026-10-28-step-widths-3-and-6) |
-| Where a decode token's time goes, 4 slots at 262,144 and a 524,288-token pool, 330 experts cached a layer, every 4th step's kernels traced; gpqa-1 to gpqa-4 alone at 512 tokens, then eight requests four at a time | one writer 11.53 (11.39-11.81) ms a token: card kernels 7.79 (dense quantised `matvec` 2.28, cached experts 2.02, hyper-connections 1.65, DeltaNet 0.52, bf16 products 0.44, router 0.29, head 0.28, attention 0.27), the draft layer 1.46, card 0 waiting for the CPU's misses 1.35, HC combine and exchange 0.45, host work 0.28, swap rounds 0.21; 28 misses a row. Four writers 7.49 (7.44-7.61) ms a token: cached experts 1.78, waiting for the misses 1.50, dense quantised `matvec` 1.36, hyper-connections 0.74, the draft layer 0.68, HC combine and exchange 0.20, host work 0.12; 38 misses a row. 3 processes each | <a id="2026-10-25-decode-trace-today"></a>[2026-10-25](#2026-10-25-decode-trace-today) |
-| Draft rounds for several writing requests in one window, up to 2 drafts each | four 1,536-token answers 146.0 → 170.0 tokens/s while all write; shared4 130.1 → 152.0; duo 91.8 → 116.9; staggered's two writers 37.9 → 48.4 each; one request 81.6 → 81.5, lower in 5 of 7 pairs | <a id="2026-10-19-draft-rounds-several-writers"></a>[2026-10-19](#2026-10-19-draft-rounds-several-writers) |
-| A decode step of up to 16 rows for several slots ([ADR-0078](../adr/0078-a-decode-step-holds-16-rows.md)), its products computing only the step's rows and its indexer scores, attention parts and logits in one buffer, their drafts chosen as [ADR-0079](../adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md) says with the spare drafts taking turns, against steps of 8 rows; 4 slots at 262,144 and a 524,288-token pool, 300 tokens a request, eight ABBA rounds with the same prompts in both arms of a round | tokens a second of all writing requests together: one request 77.0 (67.5-81.0) → 75.4 (50.6-84.1); two 108.3 (101.3-113.3) → 107.5 (95.2-113.5); three on prose 150.4 (143.9-157.1) → 150.6 (129.8-157.0); three of mixed text 116.7 (111.4-128.0) → 116.1 (105.7-131.5); four on prose 175.3 (172.5-178.5) → 176.9 (159.9-181.0); three on prose sampled 150.7 (140.3-156.3) → 154.6 (151.0-158.1); three of mixed text sampled 135.9 (130.6-149.0) → 136.4 (127.3-142.4); three copying text 192.7 (171.7-198.0) → 204.0 (176.1-226.5); four editing code 138.6 (126.9-150.7) → 158.6 (139.7-169.3). The mean of the rounds' differences with its standard error: one request -2.4% ± 2.7; two -0.8% ± 1.4; three on prose +0.2% ± 1.2; three of mixed text -1.3% ± 0.8; four +0.2% ± 0.8; three on prose sampled +2.6% ± 0.8; three of mixed text sampled -0.5% ± 1.6; copying +5.8% ± 1.8; editing +11.2% ± 2.6. The slowest request: copying 63.5 → 67.2, editing 34.8 → 39.7, three on prose sampled 50.4 → 51.6, the others of one kind within 0.5; three of mixed text 36.8 → 32.6, 4.3 less at the same length, and sampled 41.5 → 39.8. The slowest over the fastest: three on prose 0.925 → 0.955, sampled 0.904 → 0.955, copying 0.890 → 0.991, mixed text 0.648 → 0.562. One and two requests differ in the swap rounds alone, which wait for the swap thread's reads of the model file, longer in either arm from run to run. First token within 0.01 s in every case; prompts of about 525 and 1,390 tokens 1,324 → 1,311 and 1,787 → 1,781 tokens/s (medians); two of the 16 edit runs with 16 rows read the prompts one after another (first token 1.8 s), as runs with 8 rows did in earlier series | <a id="2026-11-12-spare-drafts-take-turns"></a>[2026-11-12](#2026-11-12-spare-drafts-take-turns) |
-| The same on one card, 4 slots with huge pages, three ABBA rounds | tokens a second of all writing requests together: one request 37.9 (25.7-40.7) → 38.4 (36.1-39.4); two 52.9 (51.9-57.1) → 53.8 (51.3-55.8); three on prose 75.1 (74.3-76.6) → 75.1 (71.9-79.1); three of mixed text 56.1 (50.7-59.8) → 57.5 (55.0-59.0); four on prose 85.8 (80.6-88.7) → 86.6 (84.9-89.5); three on prose sampled 82.5 (81.8-87.0) → 85.5 (84.5-87.9); three of mixed text sampled 59.3 (57.1-59.4) → 57.1 (55.9-59.5); three copying text 68.3 (61.1-70.4) → 75.5 (69.0-82.3); four editing code 59.8 (56.7-65.8) → 67.2 (63.3-69.9). The mean of the rounds' differences with its standard error: one request +6.2% ± 8.2, -1.2% and -2.9% without the first round's 25.7; two -0.1% ± 0.3; three on prose -0.2% ± 0.5; three of mixed text +3.0% ± 2.8; four +1.6% ± 2.9; three on prose sampled +2.8% ± 2.1; three of mixed text sampled -2.2% ± 2.0; copying +11.7% ± 4.5; editing +9.8% ± 4.1. The slowest request: copying 22.3 → 24.9, editing 15.1 → 16.9, mixed text 16.1 → 16.1, the others within 1.0; the slowest over the fastest 0.011 to 0.086 lower with two, three, four and three mixed requests, copying 0.923 → 0.993. First token within 0.03 s; prefill copying 510 → 522 and editing 892 → 889 tokens/s (medians) | [2026-11-12](#2026-11-12-spare-drafts-take-turns) |
-| The same with [ADR-0079](../adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md)'s item 7 giving a number's spare drafts first to the slots one more draft makes faster and of those to the slots expected to write the fewest tokens, close slots in turns; three requests only, the rounds item 7 changes, with the mixed text sent in three orders, each request 20 ms after the one before; two cards, three ABBA rounds | tokens a second of all writing requests together: three on prose 148.3 (145.6-150.7) → 148.9 (144.0-153.6); three on prose sampled 144.6 (142.0-147.1) → 146.8 (145.9-149.5); three copying text 176.2 (173.8-177.1) → 175.0 (172.6-204.9); three of mixed text, the mean of the three orders a run, 113.2 (109.4-116.5) → 113.1 (112.7-118.3), sampled 133.7 (131.8-136.8) → 132.9 (131.9-137.6). The mean of the rounds' differences with its standard error: three on prose +0.6% ± 1.9; sampled +1.8% ± 0.9; copying +2.4% ± 3.6; mixed text +0.7% ± 1.4; sampled +0.2% ± 0.5. The slowest request: mixed text 35.3 → 35.9 (ahead in 3 of 3 rounds; with the spare drafts taking turns between all slots, 35.2 → 34.6, 0 of 4), sampled 42.3 → 40.6 (0 of 3; its answers, which end on their own, a median of 149 tokens against 200, and level with main at the same length, +0.2 ± 0.8), three on prose sampled 49.8 → 51.3, copying 63.1 → 66.8, three on prose 50.0 → 49.8; the slowest over the fastest copying 0.890 → 0.988, mixed text 0.578 → 0.587, sampled 0.626 → 0.550. First token within 0.02 s; prefill copying 660 → 676 tokens/s (medians), the others within 1%. Main's engine hung in 2 of 8 loads, the one sampled waiting on a swap round's copy to the card, and the PR's in 1 of 6; those loads are left out | <a id="2026-11-12-spare-drafts-to-the-slowest"></a>[2026-11-12](#2026-11-12-spare-drafts-to-the-slowest) |
-| The same on one card, 4 slots with huge pages, the three requests sent together, three ABBA rounds, rates over the same tokens from the time of each streamed piece | tokens a second of the three requests together while all three write: three on prose 70.6 → 73.0 (+3.7% ± 4.6); three on prose sampled 82.0 → 83.3 (+1.6% ± 1.0); three copying text 52.6 → 61.3 (+16.7% ± 1.0); three of mixed text, the three orders, 56.2 → 56.9 (+1.2% ± 0.2, ahead in 3 of 3 rounds); sampled 69.4 → 69.2 (-0.3% ± 2.2). The slowest request then: copying 15.9 → 20.3, mixed text 15.6 → 16.2 (3 of 3), sampled 19.1 → 19.4, three on prose 22.9 → 23.6, sampled 26.4 → 27.0. Over whole answers, medians: three on prose 72.7 (56.3-75.6) → 71.9 (67.7-78.3); sampled 81.2 (79.2-82.9) → 82.3 (79.6-86.5); copying 52.9 (50.8-56.3) → 60.7 (58.4-65.6), +15.8% ± 1.0; mixed text 54.8 (53.0-55.1) → 54.7 (52.4-55.5), -0.1% ± 0.1 (0 of 3); sampled 66.5 (63.3-69.2) → 65.5 (64.0-67.3), -1.4% ± 1.6; the slowest over the fastest copying 0.957 → 0.995, mixed text 0.572 → 0.629, sampled 0.611 → 0.584. First token within 0.01 s; prefill within 1%. With the requests 20 ms apart both arms' engines stopped on a case in 5 of 6 loads, and the PR's process crashed once | [2026-11-12](#2026-11-12-spare-drafts-to-the-slowest) |
-| The same on two cards, the three requests sent together, three ABBA rounds, five for mixed text, rates over the same tokens | tokens a second of the three requests together while all three write: three on prose 157.0 → 157.6 (+0.4% ± 1.5); three on prose sampled 151.4 → 155.9 (+3.0% ± 1.2); three copying text 189.9 → 199.0 (+4.8% ± 5.9); three of mixed text, the three orders, 128.6 → 127.3 (-0.9% ± 2.7, ahead in 3 of 5 rounds); sampled 152.0 → 155.9 (+2.6% ± 2.0). The slowest request then: three on prose 49.3 → 50.9, sampled 47.7 → 50.8, copying 49.5 → 65.4, each ahead in 3 of 3; mixed text 33.7 → 34.6, ahead in 5 of 5; sampled 41.7 → 42.3 (+0.6 ± 1.1). In one order of mixed text the slow request gains 4.0 and the easy one loses about 9 (three rounds). Over whole answers, medians: three on prose 154.0 (151.3-156.9) → 156.1 (152.0-162.2), +1.5% ± 0.3; sampled 147.6 (144.6-151.2) → 153.9 (151.5-161.6), +4.5% ± 0.5; copying 189.9 (184.4-196.3) → 197.3 (180.6-219.8), +4.9% ± 6.1; mixed text over five rounds -1.0% ± 2.5, the slowest -0.3 ± 0.4; sampled +2.7% ± 2.0, the slowest +0.7 ± 1.0; the slowest over the fastest three on prose 0.932 → 0.959, sampled 0.938 → 0.964, copying 0.896 → 0.986, mixed text 0.602 → 0.619, sampled 0.592 → 0.564. First token level; prefill within 1% | [2026-11-12](#2026-11-12-spare-drafts-to-the-slowest) |
-| Another split of the spare drafts, not taken: of the slots one more draft makes faster, the one expected to write the fewest tokens first, then the others by what one more adds, most first; two cards, the mixed text in three orders sent together, two ABBA rounds, rates over the same tokens | tokens a second of the three requests together while all three write: three of mixed text 131.1 → 134.9 (+2.9% ± 1.8, ahead in 2 of 2 rounds); sampled 153.1 → 162.9 (+6.4% ± 0.1). The slowest request then: mixed text 34.0 → 34.8 (+0.7 ± 0.7, 2 of 2); sampled 43.5 → 40.8 (-2.7 ± 0.1, behind in every order of both rounds). Over whole answers sampled +1.6% ± 2.1, the slowest -2.5 ± 0.2, the fastest +11.4, the slowest over the fastest 0.617 → 0.500. In a trace of one load against two with item 7, sampled mixed text's rounds take 36.3 ms against 34.3, the request that writes the most makes 1.90 drafts a round against 1.25, and the middle request writes 43.7 tokens a second against 51.9. First token level; prefill within 1% | [2026-11-12](#2026-11-12-spare-drafts-to-the-slowest) |
-| Wide widths priced past the widest timed one on the gentler of the line through the two widest and the line through the narrowest and the widest, and a wide count that does not qualify taken on the trial's checks ([ADR-0079](../adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md) items 1, 4 and 5), against the line through the two widest alone; two cards, three requests copying text then three on prose, sent together, every round traced, two loads of each | rounds of copying text wider than 8 rows: 50 of 86 and 39 of 77, against 14 of 100 and 81 of 101 (all but one of them at 9 to 12 rows). Tokens a second of the three requests together while all three write, copying text: 123.9 and 132.8 against 127.2 and 121.4, the slowest request 40.8 and 44.0 against 41.7 and 39.5; prose 125.8 and 127.4 against 108.5 and 121.8. In an earlier load of the line alone, two slow rounds at 11 and 12 rows priced 16 rows at 162 ms; it then ran 8 rows or fewer in 104 of 111 rounds of copying text, 124.0 tokens a second and the slowest 41.1, against 131.5 to 134.7 and 42.7 to 44.8 in three loads that timed 16 rows. Where 16 rows were timed, the line through 3 and 12 rows put them at 110.0 and 124.5 ms against 111.0 and 126.2 timed, the line through 11 and 12 at 114.2 and 140.3. One 16-row round of 212 ms (the others 94 to 112) still held one load at 12 rows. The review fixes before this, against the PR before them, two ABBA rounds: prose -0.1% ± 0.5, prose sampled -0.1% ± 0.4, mixed text +3.1% ± 3.6, copying text -4.5% ± 2.7, its slowest -2.8 ± 1.4; first token and prefill level | <a id="2026-11-12-wide-widths-timed-again"></a>[2026-11-12](#2026-11-12-wide-widths-timed-again) |
-| The cost of a CPU expert in a round of several slots ([ADR-0079](../adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md) item 1) fitted less its standard error, and 0 until the rounds are more than the widths and one, against the fit alone; replayed in order over eight traced loads (2,150 rounds and steps of several slots), then 1 to 4 requests sent together against PR 160's code, two cards two ABBA rounds, one card three, the same prompts in both arms, rates over the same tokens | replay: rounds with a cost above 0.1 ms 21 of 2,150 → 6, the peak cost 3.50 → 0.14 ms, 8 rows priced at most 2,381 → 94 ms; the last prices of every load move by 0.002 to 0.006 ms a miss and 0 to 2.3 ms for 8 rows. Two cards, tokens a second of all requests together while all write, PR 160 → the fix: 1 request 91.4 → 88.0 (-3.7% ± 1.0; it does not read the cost, so this is the spread between two builds), 2 requests 114.6 → 113.7 (-0.8% ± 1.5), 3 on prose 160.0 → 157.1 (-1.8% ± 0.1), sampled 157.8 → 161.3 (+2.2% ± 0.3), copying 158.4 → 165.3 (+4.3% ± 0.2), mixed 129.9 → 130.8 (+0.7% ± 1.6), mixed sampled 154.0 → 157.2 (+2.1% ± 2.5), 4 on prose 178.9 → 180.5 (+0.9% ± 0.4), 4 editing 154.5 → 154.5 (+0.0% ± 4.4); the slowest request within -1.6 and +2.4 tokens a second, first token and prefill level. One card: 1 request 46.4 → 48.0, 2 57.4 → 58.2, 3 on prose 76.1 → 78.6, sampled 83.0 → 87.4, copying 62.4 → 61.0, mixed 57.2 → 57.0, 4 on prose 85.4 → 94.8, 4 editing 65.7 → 66.4, no case outside its spread (-2.3% to +12.2%, each ± 1.5 to 8.3); mixed sampled 72.2 → 68.0 (-5.8% ± 2.8; -3.9% ± 1.3 without the two loads that an engine reset and host swapping disturbed), its slowest request 18.8 → 18.1, not explained. Traced one-card loads: PR 160 once ran 306 steps without drafts against 297 rounds (no drafts chosen in 320 of 469 choices), the fix 4 steps in each of two loads. The new test from the first 30 rounds of the load that went wrong fails on the old rule (3.5 ms a miss, 3 rows at 894 ms) and passes. The check against main e2e7c14 failed its quick round once on the time of four requests (14.16 s against 11.53, the last request wrote 512 tokens against 284) and passed on its rerun, with the same-tokens and one-card edges not run as on main | <a id="2026-11-13-miss-cost-standard-error"></a>[2026-11-13](#2026-11-13-miss-cost-standard-error) |
-| The same change with PR 160 against main, 1 to 4 requests sent together, two cards two ABBA rounds, one card two (one load left out, slowed about 30% by the host swapping), the same prompts in both arms, rates over the same tokens; then traced loads on the same prompts, and 8 lone greedy prompts with every row's best logit written exactly | main → PR 160 with the fix, tokens a second of all requests together while all write. Two cards: 1 request 92.3 → 84.8 (-8.0% ± 2.4), 2 requests 112.2 → 105.3 (-6.0% ± 11.0), 3 on prose 160.1 → 154.2 (-3.7% ± 1.5, the slowest request +3.7), sampled 153.7 → 153.2, copying 143.8 → 157.5 (+9.4% ± 1.9), mixed 130.6 → 129.1 (-1.2% ± 1.5), mixed sampled 151.9 → 155.5 (+2.3% ± 1.3), 4 on prose 174.7 → 172.6 (-1.2% ± 1.3), 4 editing 136.0 → 148.1 (+9.5% ± 10.7). One card: 1 request 44.6 → 45.4 (+1.8% ± 1.6), 2 requests 57.2 → 58.9, 3 on prose 77.4 → 77.9, copying 51.4 → 60.2 (+17.2% ± 1.5), mixed 56.0 → 53.8 (-3.9% ± 4.2), mixed sampled 68.6 → 67.3 (-1.9% ± 1.6), 4 on prose 94.0 → 93.7, 4 editing 57.1 → 66.4 (+16.0% ± 3.8). First token and prefill level, except editing where a load that reads its four prompts one at a time gives the last 5 to 8 s, in either build. Traced, a pass of each width takes the same time in both builds once its CPU experts are counted. The two builds give the same prompt different greedy answers: the experts on the cards differ after a few swap rounds, and an expert computed on the CPU rounds differently from one on a card (in each of the 8 prompts the first row whose logit differs is in the first pass whose CPU experts differ). The lone request's 8% is the answer it wrote (35 steps without drafts against 19). Over the 8 lone prompts, main → PR 160 with the fix: drafts accepted 0.568 → 0.571, passes +1.5% ± 2.1, tokens a second -2.4% ± 3.5 (prompts -18% to +14%) | <a id="2026-11-13-stack-against-main-traced"></a>[2026-11-13](#2026-11-13-stack-against-main-traced) |
-| A window of three slots on two cards by its rows, the products computing only the step's rows: the dense products read the row count from the step plan, and the XMX products' block reads stop at the step's last row; 16 tokens of context a slot, 30 steps of each shape in turn | ms a step, the products computing the rows of the list's width → the step's rows only: 1 row 16.1 → 16.2, 5 rows 26.8 → 26.2, 7 rows 31.7 → 31.0, 8 rows 33.3 → 33.7, 9 rows 40.9 → 36.6, 12 rows 44.4 → 43.9, 13 rows 50.3 → 46.7, 16 rows 53.4 → 53.4, the same candidates at every shape. At 9 rows the dense products take 13.3 → 10.6 ms of a card's time and the XMX products 8.0 → 6.5. At 8 rows every kernel is level and the 0.4 ms is time spent waiting for the CPU's experts; at 12 rows the XMX products save 1.4 ms and the window waits for the CPU's experts instead. At up to 8 rows over two or three slots, the windows are within 0.2 ms of steps of 8 rows' and 0.4 and 0.65 ms shorter at 5 and 7 rows, with the same candidates | <a id="2026-11-11-products-read-the-steps-rows"></a>[2026-11-11](#2026-11-11-products-read-the-steps-rows) |
-| The expert cache on two cards with a decode step of up to 16 rows, 4 slots at 262,144 and a 524,288-token pool | spare blocks: 16 with steps of 8 rows; 12 with up to 16 rows; 17 with up to 16 rows and the step's indexer scores, attention parts and logits in one buffer, the scores sized for the card's own blocks. Experts cached a layer after the first refill: 364.0, 363.8 and 364.0 | [2026-11-11](#2026-11-11-products-read-the-steps-rows) |
-| A round's window of several slots on two cards, by its rows, and the draft layer's pass after it | a fixed time for the width and 0.026 ms for each expert the CPU computes in it: 22.2 ms at 3 rows, 32.2 at 8 and 48.1 at 16 (9 to 15 rows: the row below). The CPU computes about 8 experts a row with four requests writing essays, about 100 with two writing an essay and code. The draft layer's pass after a round: 4.8-5.1 ms at 4 to 8 rows, 7.0 at 9 to 12 and 7.4 at 14 to 16 (medians of one load) | <a id="2026-11-11-step-rows-16-one-draft-count"></a>[2026-11-11](#2026-11-11-step-rows-16-one-draft-count) |
-| Drafts made and accepted at each place of a slot's drafts, several requests writing at once | of the rounds that asked for a draft at a place after the draft before it was made, the share that made it, at places 1, 2 and 3: three requests on prose 0.81, 0.73, 0.53; four on prose 0.82, 0.73, 0.71; three copying text 1.00, 0.95, 1.00; four editing code 0.99, 0.99, 0.97. Of the drafts made, the share accepted, every draft before it accepted: 0.83, 0.74, 0.65; 0.82, 0.72, 0.67; 1.00, 1.00, 1.00; 0.99, 0.97, 0.90. On prose a round held fewer drafts than it asked for in 33-46% of its slots, on copied and edited text in 8-15% | [2026-11-11](#2026-11-11-step-rows-16-one-draft-count) |
-| Drafts from a lone slot's own tokens when worth more than the draft layer's ([ADR-0041](../adr/0041-drafts-from-the-slots-own-tokens.md)); one slot's windows 16 ms at 1 row, 29 at 4, 64 at 8 | eleven prompts, 5 runs against 6 of main's in alternating order: decode +3.24% (each run +2.3% to +3.5%, main's -0.9% to +0.2%); edit-py +21.0%, doc-32k +9.5%, edit-cpp +6.1%, doc-4k-qa +4.0%, the others -2.4% to +0.7%. Lookup rounds 572-745 of about 3,100, all of 3 drafts. Taking every longer lookup without the comparison: doc-4k-summary -15% | <a id="2026-10-20-lookup-drafts-against-main"></a>[2026-10-20](#2026-10-20-lookup-drafts-against-main), <a id="2026-10-19-lookup-drafts"></a>[2026-10-19](#2026-10-19-lookup-drafts) |
-| The draft layer's catch-up: every row writes its cell, only each drafting slot's last accepted row runs the whole layer, a round of several slots leaves out its rejected rows; the same draft candidates | one slot, eight reference prompts at 512 tokens: a catch-up 2.089 (2.073-2.104) → 1.931 (1.912-1.934) ms, about 3 rows; four writers, gpqa-1 to gpqa-4 at once: 4.112 (4.076-4.147) → 3.530 (3.505-3.536) ms, 7.12 → 6.84 rows, 111.95 → 112.91 tokens/s. 6 fresh servers an arm, alternating | <a id="2026-10-28-catchup-accepted-row"></a>[2026-10-28](#2026-10-28-catchup-accepted-row) |
-| The KV pool's free pages lending their memory to the expert cache ([ADR-0045](../adr/0045-the-kv-pool-and-the-expert-cache-share-each-cards-memory.md)), 4 slots and a 524,288-token pool | experts cached a layer 248 → 331 at load, 321 with four 17,580-token prompts in; one request 73.2 → 84.9 tokens/s (gpqa-1) and 83.4 → 93.1 (gpqa-4); four together 119.8 → 150.8; four sent together, the last first token 2.705 → 1.885 s; a 247-351-token prompt alone, first token 0.681 → 0.484 s; 3,395-7,570-token prompts 1,502 → 1,670 tokens/s; four 17,580-token prompts sent together, the last first token 50.2 → 44.2 s; a 179,969-token prompt 1,660 → 1,713 tokens/s (one run each). Each change of the split blocked the engine 14.3-31.7 ms for 58-144 experts (12.4-19.9 ms per 64), 5 a run; giving the pages of four ended requests back, 34.8 ms (one load). Different tokens: the CPU computes other experts | [2026-10-20](#2026-10-20-kv-pool-and-expert-cache-share) |
-| A change of the KV split's blocks moved on a thread beside the steps ([ADR-0048](../adr/0048-the-kv-splits-blocks-move-beside-the-steps.md)), 4 slots, a 262,144-token context and a 524,288-token pool, 7 loads an arm against the commit before | A change blocks the engine 1.0-3.6 ms instead of 14.5-37.8 ms, 28 changes a full load; 42.4-45.0 ms a load instead of 647.3-676.2. The moves take 13.5-36.5 ms on their own thread. Giving pages back, 0.0 ms instead of 34.8 (one load). No rate changed beyond the spread of the loads: a 255,028-token prompt 1,690.3 against 1,690.2 tokens/s and decode at that context 69.6 against 70.0 (medians); four 123,777-token prompts at once 1,498 against 1,503 tokens/s; four short requests 83.0 against 81.6 tokens/s in all. Decode at long context varied up to 14% between loads of either arm with the host's free CPU | <a id="2026-10-25-kv-moves-beside-the-steps"></a>[2026-10-25](#2026-10-25-kv-moves-beside-the-steps) |
-| The engine's counters (`engine_stats`, the `STATS` line, the `DONE` counters; [ADR-0049](../adr/0049-counters-in-the-core-read-by-a-snapshot-call.md)) | three ABBA rounds, 6 fresh servers an arm, 4 slots at 262,144: prompt rates within 0.3% (1,853 → 1,856, 1,747 → 1,750, 1,597 → 1,595 tokens/s); decode medians 0.995-1.043 of main's on seven of eight prompts, long-gen 0.905 in the series and 1.10 alone; four writers 93.9 → 93.3 tokens/s; each run's geometric mean of decode rates 0.975-0.993 (main) and 0.977-1.011. The counters: 331 experts a layer at load, 328 at the end (the floor the load keeps room for, 246, is reported beside it); 66 misses a row; a plain step 20.2 ms, a round 35.0 ms; 67 tokens a second of card time in plain steps, 112 in rounds with the draft layer's drafts, 126 with the slot's own; the engine thread busy 99.3%, swap rounds 1.3% of it | <a id="2026-10-25-counters-abba"></a>[2026-10-25](#2026-10-25-counters-abba) |
-| Where the engine thread's time goes while serving: 0.24.1 at 3 slots, DFlash 2, a 262,144-token context and a 655,360-token pool, under its own load, from ten `/metrics` snapshots over 721 s and a 200 s sample of the cards' power | the engine thread busy 0.997 of the time: rounds 0.555, prompt chunks 0.327, plain steps 0.027, swap rounds 0.003, windows 0.004, and 0.084 that no counter covers (the draft passes, restores, checkpoints and page changes). A round 36.7 ms of 6.10 rows, 32.9 of 48 layers missed, 18.5 misses a row; the draft layer's drafts 0.84 accepted, 1.35 drafted and 1.14 accepted a slot-run. The cards 126 and 117 W on average, at 2,400 MHz, never throttled, against a 220 W cap. The KV pool reached all 163,840 pages; then prompts of 228,249 and 79,861 tokens read 228,249 and 65,168 tokens again (`cached_tokens` 0 and 14,693). A fit of a round's time over the snapshots, 9.38 ms + 2.58 ms a row + 0.323 ms a layer missed (R² 0.91), puts the wait for the CPU's misses near 10.6 ms of a round (*estimate*) | <a id="2026-11-10-serving-feed"></a>[2026-11-10](#2026-11-10-serving-feed) |
-| Qwen4-35B-A3B UD-Q4_K_XL with DFlash on two cards, Q8_0 projections of 2,048 columns specialised by step width. Two ABBA rounds, four fresh servers per build, `cdd110e1` before and after the patch from `a797938f` | `long-gen`, 101 prompt tokens and the same 3,870 output tokens: 138.67 (138.56–138.68) → 143.57 (143.52–143.63) tokens/s. Verification took 12.701 (12.699–12.716) → 12.095 (12.088–12.102) ms per window. Both accepted 1,972 drafts in 1,486 windows (1.327 per window). | <a id="2026-12-16-qwen4-q8-decode"></a>[2026-12-16](#2026-12-16-qwen4-q8-decode) |
-| Qwen4-35B-A3B UD-Q6_K_XL with DFlash on two cards, vector loads and width-specific dense products. Two complete ABBA rounds on `cdd110e1` with the patch from `a797938f`, before and after `eec514e7`. The memory guard stopped a third round. | `long-gen`, the same 3,951 output tokens: 137.80 (137.63–137.89) → 142.23 (142.18–142.61) tokens/s. A draft pass took 2.919 (2.917–2.927) → 2.595 (2.594–2.595) ms. Verification took 12.237 (12.225–12.247) → 12.080 (12.041–12.085) ms per window. Both accepted 1,996 drafts in 1,549 windows (1.289 per window). | <a id="2026-12-16-dense-decode-widths"></a>[2026-12-16](#2026-12-16-dense-decode-widths) |
-| Dense products on two B60s, `a797938f` against `4effa652`. Each of 968 cases is one card, weight format, matrix and live token count. Four warm-ups and 20 timed lists per kernel, alternating order. | All outputs matched byte for byte. Median time fell in all 920 cases outside the original Q8_0 specialisation. In its 48 cases the change ranged from −0.44% to +0.33% (median −0.05%); all timing ranges overlapped. At eight tokens the median change across shapes and cards was −35.5% for Q6_K, −27.3% for IQ4_XS, −24.7% for Q8_0, −23.4% for IQ4_NL, −11.2% for Q4_K and −9.9% for Q5_K. | <a id="2026-12-16-dense-decode-tail-costs"></a>[2026-12-16](#2026-12-16-dense-decode-tail-costs) |
-| Qwen4-35B-A3B UD-Q6_K_XL with DFlash on two cards, compact launches and partial lists. Three ABBA rounds on `cdd110e1` with `a797938f`, against the same build with the changes through `4effa652`. | `long-gen`, all runs: 137.81 (135.95–138.03) → 142.36 (142.18–142.55) tokens/s, 2.916 (2.910–2.931) → 2.592 (2.589–2.596) ms per draft pass, 12.240 (12.220–12.407) → 12.072 (12.054–12.102) ms per verification window and 1.289 (1.289–1.289) → 1.289 (1.289–1.308) drafts accepted per window. On the 11 matching 3,951-token outputs (6 baseline and 5 candidate), decode was 137.81 (135.95–138.03) → 142.33 (142.18–142.55) tokens/s. Each accepted 1,996 drafts in 1,549 windows. One candidate run stopped at 3,716 tokens. | <a id="2026-12-16-dense-decode-tail-costs-q6"></a>[2026-12-16](#2026-12-16-dense-decode-tail-costs-q6) |
-| Same builds and rounds, concurrent requests. The four requests finish with tool calls. The mixed set gives different generated text across runs. | Four: 1.504 (1.462–1.514) → 1.486 (1.399–1.522) accepted drafts per window, 14.161 (14.106–14.297) → 13.859 (13.719–14.076) ms per window. Mixed: 3.463 (3.285–3.657) → 3.411 (3.322–3.573) accepted drafts per window, 17.142 (16.566–17.563) → 16.500 (16.232–16.963) ms per window. | [2026-12-16](#2026-12-16-dense-decode-tail-costs-q6) |
+| Stand-in kernels for a tensor split, one sequence, CPU computes misses ([ADR-0023](../adr/0023-two-cards-tensor-split.md)) | Hit rates 0.931 and 0.973: two cards 10.99-11.28 and 9.76-9.86 ms per token; one card 15.56-15.60 and 14.92-14.97 ms | <a id="2026-10-13-design-inputs"></a>[2026-10-13](#2026-10-13-design-inputs) |
+| Peer copies for exchanges of two rows or more | `long-4k` 72.19 → 72.88 tokens/s, `long-256k` 69.55 → 70.98 tokens/s | <a id="2026-10-16-peer-exchange-decode"></a>[2026-10-16](#2026-10-16-peer-exchange-decode) |
+| Paged KV, `doc-32k`, one sequence at 64K | 18.48 → 18.62 ms per step, ranges overlap. With drafting, 75.24 → 76.10 tokens/s. Both read 2,243.5 prompt tokens/s and give the same tokens. | <a id="2026-10-17-paged-kv"></a>[2026-10-17](#2026-10-17-paged-kv) |
+| Reading each step's n-gram rows together and dequantising on the calling thread | Waking 127 readers for empty work takes 116-132 µs. Layer 0 wait per plan: `long-4k` 0.91 → 0.19 ms, `long-256k` 2.18 → 0.25 ms. | <a id="2026-10-16-host-glue"></a>[2026-10-16](#2026-10-16-host-glue) |
+| Four slots at 262,144 tokens, 524,288-token pool, 330 experts cached per layer, every fourth step traced | One writer: 11.53 ms per token, including 0.28 ms of host work. Four writers: 7.49 ms per token, including 0.12 ms of host work. | <a id="2026-10-25-decode-trace-today"></a>[2026-10-25](#2026-10-25-decode-trace-today) |
 
-### One request and four at once, C0ven 0.12.2
-
-One request at a time through `/v1/chat/completions`, or four sent together, greedy, up to 512 tokens out.
-IQ3_S, a 262,144-token context, DFlash 2 drafting and the image encoder. One slot, or four with
-`--slots 4 --kv-tokens 524288 --default-max-tokens 32768`. One card uses `ZE_AFFINITY_MASK=0`.
-Prompt reading is the prompt's tokens over the time to the first token. Decode is the tokens after the first
-over the time from first to last. Both use the client's clock. Six fresh server processes per case.
-
-| Two cards | C0ven | Measured |
-| --- | --- | --- |
-| Prompt reading, doc-4k-qa (4,159 tokens), tokens/s | 2,379.1 (2,356.6-2,386.8) | <a id="2026-11-01-against-strata-and-llama-cpp"></a>[2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Prompt reading, doc-32k (32,010 tokens), tokens/s | 2,634.5 (2,608.3-2,637.4) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Prompt reading, the 255,017-token prompt, tokens/s | 2,134.7 (2,131.5-2,135.9) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Decode after doc-4k-qa, tokens/s | 102.31 (83.57-105.55) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Decode after doc-32k, tokens/s | 99.43 (98.29-129.41); 98.3-99.7 in the four runs that end at 110 tokens, 127.5 and 129.4 in the two that reach 512 | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Decode after the 255,017-token prompt, tokens/s | 75.53 (65.69-81.31) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the first token, doc-4k-qa, s | 1.75 (1.74-1.76) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the first token, doc-32k, s | 12.15 (12.14-12.27) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the first token, the 255,017-token prompt, s | 119.47 (119.39-119.64) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-
-| One card | C0ven | Measured |
-| --- | --- | --- |
-| Prompt reading, doc-4k-qa, tokens/s | 1,446.5 (1,375.8-1,471.7) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Prompt reading, doc-32k, tokens/s | 1,495.6 (1,356.7-1,497.2) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Prompt reading, the 255,017-token prompt, tokens/s | 1,102.1 (1,072.1-1,102.9) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Decode after doc-4k-qa, tokens/s | 48.68 (48.28-50.45) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Decode after doc-32k, tokens/s | 53.18 (43.06-54.51); the lowest is the one run that ends at 110 tokens | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Decode after the 255,017-token prompt, tokens/s | 37.27 (36.49-38.17) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the first token, doc-4k-qa, s | 2.88 (2.83-3.02) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the first token, doc-32k, s | 21.40 (21.38-23.59) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the first token, the 255,017-token prompt, s | 231.39 (231.22-237.86) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-
-Four requests at once on two cards, `agent-turn1` to `agent-turn4` with no shared prefix (22,324 prompt tokens).
-All four stop at a tool call, so the tokens out vary. The aggregate rate is all tokens out over the time from the first
-send to the last token. Reading is all prompt tokens over the time to the last first token.
-
-| Four requests | C0ven | Measured |
-| --- | --- | --- |
-| Aggregate rate, tokens/s | 40.91 (36.00-43.78) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Reading, tokens/s | 1,712.0 (1,697.6-1,757.4) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the last first token, s | 13.04 (12.70-13.15) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-| Time to the last token, s | 16.72 (15.67-18.06) | [2026-11-01](#2026-11-01-against-strata-and-llama-cpp) |
-
-### One request, two cards and one, C0ven 0.5.0
-
-One request at a time through `/v1/chat/completions`, greedy, 512 tokens out, one slot at a 262,144-token context,
-the IQ3_S file, DFlash 2 drafting and the image encoder loaded. Prompt reading is the prompt's tokens over the time to
-the first token, decode the tokens after the first over the time to the last, both at the client. One card is
-`ZE_AFFINITY_MASK=0`. Six fresh server processes each, two cards and one in ABBA order; two cards' value is given
-first.
-
-| Test | Value | Measured |
-| --- | --- | --- |
-| Prompt reading, doc-4k-qa (4,159 tokens) | 2,072.3 (2,022.5-2,078.0) against 1,075.6 (1,020.1-1,089.1) tokens/s | <a id="2026-10-27-readme-benchmarks"></a>[2026-10-27](#2026-10-27-readme-benchmarks) |
-| Prompt reading, doc-32k (32,010 tokens) | 2,069.4 (2,062.0-2,072.6) against 1,174.3 (803.8-1,175.9) tokens/s; one card's lowest is its first load, which swapped out 3.9 GiB | [2026-10-27](#2026-10-27-readme-benchmarks) |
-| Prompt reading, a 255,017-token prompt (with 512 tokens out, 255,529 of the 262,144 cells) | 1,699.6 (1,696.0-1,701.2) against 912.6 (836.5-913.8) tokens/s | [2026-10-27](#2026-10-27-readme-benchmarks) |
-| Decode after doc-4k-qa | 102.24 (89.64-103.03) against 48.33 (28.86-48.71) tokens/s | [2026-10-27](#2026-10-27-readme-benchmarks) |
-| Decode after doc-32k | 111.14 (90.66-123.45) against 45.06 (37.83-45.82) tokens/s; two cards' runs in two groups, 90.7-101.1 and 121.2-123.5, with the same text | [2026-10-27](#2026-10-27-readme-benchmarks) |
-| Decode after the 255,017-token prompt | 69.16 (58.44-71.19) against 29.61 (27.85-30.28) tokens/s | [2026-10-27](#2026-10-27-readme-benchmarks) |
-| Time to the first token, doc-4k-qa | 2.007 (2.001-2.056) against 3.867 (3.819-4.077) s | [2026-10-27](#2026-10-27-readme-benchmarks) |
-| Time to the first token, doc-32k | 15.468 (15.445-15.524) against 27.258 (27.222-39.825) s | [2026-10-27](#2026-10-27-readme-benchmarks) |
-| Time to the first token, the 255,017-token prompt | 150.042 (149.904-150.363) against 279.444 (279.063-304.865) s | [2026-10-27](#2026-10-27-readme-benchmarks) |
-| Experts cached a layer; load, start to serving | 356 against 129; 30.8 (30.0-32.7) against 28.3 (27.9-34.5) s | [2026-10-27](#2026-10-27-readme-benchmarks) |
-| Greedy texts in six processes | two cards 2 for doc-4k-qa, 1 for doc-32k, 5 for the long prompt; one card 1, 1 (ending at 462 tokens) and 3. Swaps change which experts the CPU computes, and so the rounding | [2026-10-27](#2026-10-27-readme-benchmarks) |
-
-### One request with the default settings
-
-One request at a time through `/v1/chat/completions`, greedy, 512 tokens out, one slot at a 262,144-token
-context, IQ3_S. Six fresh server processes. Prompt reading is the prompt's tokens over the time to the first
-token, decode the tokens after the first over the time from first to last, both at the client.
-The greedy text comparison uses llama.cpp b11719 with SYCL.
-[Archived comparison cited by ADR-0056](https://github.com/avra-m3/c0ven/blob/e2074c773ba2ea74c658b98f2ce5616279c456ba/docs/measurements/MEASUREMENTS.md#against-llamacpp).
-
-| Test | Value | Measured |
-| --- | --- | --- |
-| Prompt reading, doc-4k-qa (4,159 tokens) | 2,018.6 (2,011.5-2,021.9) tokens/s | <a id="2026-10-18-against-llama-cpp"></a>[2026-10-18](#2026-10-18-against-llama-cpp) |
-| Prompt reading, doc-32k (32,010 tokens) | 2,066.2 (2,061.4-2,067.4) tokens/s | [2026-10-18](#2026-10-18-against-llama-cpp) |
-| Decode after doc-4k-qa | 85.62 (68.15-86.36) tokens/s | [2026-10-18](#2026-10-18-against-llama-cpp) |
-| Decode after doc-32k | 75.03 (74.58-75.37) tokens/s | [2026-10-18](#2026-10-18-against-llama-cpp) |
-| Time to the first token, doc-4k-qa | 2.060 (2.057-2.068) s | [2026-10-18](#2026-10-18-against-llama-cpp) |
-| Time to the first token, doc-32k | 15.492 (15.483-15.528) s | [2026-10-18](#2026-10-18-against-llama-cpp) |
-| Greedy texts in six processes | C0ven one for each prompt; llama.cpp five for doc-4k-qa and two for doc-32k, four of whose six equal C0ven's | [2026-10-18](#2026-10-18-against-llama-cpp) |
-
-### One card
-
-The same tests with `ZE_AFFINITY_MASK=0`: the engine on card 0 alone, with 78 experts a layer in VRAM against two
-cards' 307, and a 39.7 GiB arena. One card and two cards ran in one ABBA series, six fresh server processes each, with
-the cards' VMs without page faults (`NEOReadDebugKeys=1 NEO_EnableRecoverablePageFaults=0` in the environment).
-One card's value is given first.
-
-| Test | Value | Measured |
-| --- | --- | --- |
-| Prompt reading, doc-4k-qa (4,159 tokens) | 930.9 (876.4-940.2) against 2,004.3 (1,850.9-2,016.9) tokens/s | <a id="2026-10-19-one-card"></a>[2026-10-19](#2026-10-19-one-card) |
-| Prompt reading, doc-32k (32,010 tokens) | 1,122.5 (1,121.0-1,123.9) against 2,064.9 (2,057.0-2,069.5) tokens/s | [2026-10-19](#2026-10-19-one-card) |
-| Decode after doc-4k-qa | 36.17 (33.24-39.40) against 84.41 (46.87-85.83) tokens/s | [2026-10-19](#2026-10-19-one-card) |
-| Decode after doc-32k | 31.15 (29.40-32.70) against 73.16 (67.49-74.81) tokens/s | [2026-10-19](#2026-10-19-one-card) |
-| Time to the first token, doc-4k-qa | 4.468 (4.423-4.745) against 2.075 (2.062-2.247) s | [2026-10-19](#2026-10-19-one-card) |
-| Time to the first token, doc-32k | 28.516 (28.480-28.555) against 15.502 (15.468-15.561) s | [2026-10-19](#2026-10-19-one-card) |
-| Greedy texts in six processes | one for each prompt on each arm. One card's doc-32k text differs from two cards' and llama.cpp's reference from its first token, and ends at 462 tokens | [2026-10-19](#2026-10-19-one-card) |
-| Host memory for a one-card load | the process's anonymous memory peaked at 42.5-43.3 GiB | [2026-10-19](#2026-10-19-one-card) |
-| One card with 4 slots at 262,144 and a 524,288-token pool (the KV pool lending to the expert cache, ADR-0045) | 104 experts a layer at load, 101 at the end (floor 19); 243 CPU misses a row, 46 of 48 layers a step; a plain step 45 ms, a round 83 ms; decode 35-53 tokens/s alone, four writers together 33.5-35.0 tokens/s (8-13 each), first token 1.4-1.7 s for 227-331-token prompts; prompts 777-785 tokens/s at 3,395 tokens and 475-631 at 7,570; 2 runs | [2026-10-25](#2026-10-25-counters-abba) |
-| Where a decode token's time goes, one card, 4 slots at 262,144 and a 524,288-token pool, 103 experts cached a layer, every 4th step's kernels traced | one writer 24.57 (23.86-28.83) ms a token: card 0 waiting for the CPU's misses 10.83, card kernels 10.39 (dense quantised `matvec` 4.32, cached experts 2.51, hyper-connections 1.69), the draft layer 2.41, swap rounds 0.37; 165 misses a row. Four writers 20.56 (20.44-20.72) ms a token: waiting for the misses 12.00, card kernels 6.89, the draft layer 1.20; 212 misses a row. 3 processes each | [2026-10-25](#2026-10-25-decode-trace-today) |
-| `compute_many` with an expert's gate and up rows and their h as one task, each task's floats on its own thread, one card, one slot at 262,144, 129 experts cached a layer | decode after gpqa-1 50.8 → 52.8 tokens/s, a second gpqa-1 64.5 → 67.8, edit-py 63.9 → 67.5, long-gen 47.7 → 49.2, doc-4k-qa at a `window_rows` of 66 50.0 → 50.0 and of 49 47.0 → 48.9; first token level, except doc-4k-qa at 66 2.97 → 3.03 s, all of it time waiting in the queue, 278-320 → 354-365 ms, which a load that settles the cache removes; 4 runs an arm, 2 at 49. Two cards level: short 103.70 → 102.35 tokens/s, four 32.45 → 34.75, mixed 35.80 → 37.25 | <a id="2026-11-05-compute-many-one-card"></a>[2026-11-05](#2026-11-05-compute-many-one-card) |
-| A load ending with the expert cache settled, one card, one slot at 262,144 | the request right behind the first after a start: time waiting in the queue 103-176 → 3-4 ms; doc-4k-qa first token 2.82 (2.77-2.85) → 2.69 (2.68-2.69) s, prompt reading by the client's clock 1,473 (1,459-1,499) → 1,548 (1,547-1,549) tokens/s. gpqa-1 first token 1.28 (1.24-1.33) → 1.32 (1.27-1.34) s, reading 169 → 165 tokens/s, ranges overlapping; other first tokens level. Decode long-gen 47.2 (47.0-48.1) → 49.1 (48.9-49.4) tokens/s, others level. Two cards: first token short 0.39 → 0.38 s, others level; decode level | <a id="2026-11-05-load-settles-the-cache"></a>[2026-11-05](#2026-11-05-load-settles-the-cache) |
-| The arena taking huge pages only while the host keeps 5 GiB of free 2 MiB blocks, one card, one slot at 262,144 | pages the host moved in a run 186,713-1,104,354 → 0; pages swapped out 2,820-176,819 → 0; compaction stalls 98-1,045 → 0; doc-32k first token 22.89 (21.66-27.80) → 21.60 (21.58-21.65) s, prompt reading 1,399 (1,151-1,478) → 1,482 (1,478-1,484) tokens/s; decode level. Two cards level: short 102.2 → 102.3 tokens/s, four 31.35 → 30.60, mixed 35.5 → 36.35 | <a id="2026-11-04-arena-keeps-free-huge-blocks"></a>[2026-11-04](#2026-11-04-arena-keeps-free-huge-blocks) |
-| The expert budget from each card's physical memory less 1 GiB, against the driver's offered size less 512 MiB, one card, one slot at 262,144 | experts cached a layer 129 → 137; decode after doc-4k-qa 50.1 → 51.0 tokens/s, gpqa-1 50.6 → 52.5, long-gen 47.9 → 47.8; first token doc-4k-qa 2.80 → 2.82 s, gpqa-1 1.25 → 1.21, long-gen 0.77 → 0.72. Two cards: first token short 0.39 → 0.36 s, mixed 6.08 → 5.75; decode short 103.25 → 105.45 tokens/s, four 30.00 → 35.15, mixed 35.05 → 36.50 | <a id="2026-11-04-budget-from-physical-size"></a>[2026-11-04](#2026-11-04-budget-from-physical-size) |
-| The prompt's staging buffer written through the CPU's mapping of it, one card, one slot at 262,144, 137 experts cached a layer | first token long-gen 0.76 (0.76-0.78) → 0.64 (0.64-0.65) s, gpqa-1 1.26 (1.24-1.32) → 1.04 (1.03-1.06) s; prompt reading by the client's clock 113 (110-114) → 134 (133-135) tokens/s, 172 (165-175) → 209 (205-211). doc-4k-qa and doc-32k, whose chunks do not take this path, level. Decode level. Start to `core open` 25.1 → 25.6 s. Two cards level: short first token 0.35 → 0.34 s, decode 105.3 → 104.2 tokens/s, four 36.1 → 34.2, mixed 38.0 → 38.7 | <a id="2026-11-05-staging-through-a-mapping"></a>[2026-11-05](#2026-11-05-staging-through-a-mapping) |
-| The experts copied in for a prompt read by 4-byte-aligned loads in place of 2-byte loads, one card, one slot at 262,144, 137 experts cached a layer | first token doc-32k 21.85 (21.47-23.74) → 20.32 (20.31-20.34) s, prompt reading 1,468 → 1,579.5 tokens/s; doc-4k-qa 2.69 (2.69-2.70) → 2.535 (2.53-2.59) s, 1,551.5 → 1,648 tokens/s; edit-py, gpqa-1 and long-gen overlapping; decode per window level. Two cards: decode short 104.3 → 104.75 tokens/s, four 32.2 → 32.5, mixed 38.4 → 38.15; first token mixed 5.75 → 5.665 s, four 8.415 → 8.055, the long prompt level | [2026-11-06](#2026-11-06-file-layout-wide-loads) |
-| A short chunk's uncached experts of 3 rows or fewer computed by the CPU, against the mapped staging buffer alone, one card, one slot at 262,144, 137 experts cached a layer | first token long-gen 0.65 (0.64-0.65) → 0.48 (0.47-0.49) s, gpqa-1 1.04 (1.04-1.05) → 0.81 (0.78-0.83) s; prompt reading by the client's clock 133 (133-134) → 179 (175-183) tokens/s, 209 (207-209) → 267 (262-277). doc-4k-qa and doc-32k, whose long chunks do not take this path, level. Decode moves with the drafts the rounding changes: gpqa-1 52.9 → 54.1 tokens/s, long-gen 48.7 → 48.3, doc-4k-qa 53.7 → 53.5, doc-32k at 110 tokens 41.6 → 40.2. `kl_test` at 500 prompt tokens, one card: mean KL 0.1799 → 0.1798 (95%: -0.0070 to +0.0068), top-1 84.12 → 83.68%. Two cards level: short first token 0.35 → 0.34 s, decode 104.4 → 105.0 tokens/s, four 31.6 → 34.8, mixed 38.1 → 38.8 | <a id="2026-11-05-rare-experts-on-the-cpu"></a>[2026-11-05](#2026-11-05-rare-experts-on-the-cpu) |
-| The same with a limit of 0, 1, 2, 3, 4 and 6 rows, 2 runs each | first token long-gen 0.68, 0.56, 0.50-0.51, 0.51-0.53, 0.54-0.58, 0.60-0.64 s; gpqa-1 1.04-1.05, 0.92, 0.85-0.86, 0.82-0.83, 0.80-0.81, 0.88-0.90 s. Reading 127, 154-155, 172-173, 166-171, 150-162, 137-146 tokens/s; 207-210, 238, 253-256, 263-267, 269-271, 244-248. The CPU's part of a chunk: 41-47 experts a layer and about 132 ms at 1 row, 59-73 and 180-218 ms at 2, 77-104 and 266-354 ms at 4 | [2026-11-05](#2026-11-05-rare-experts-on-the-cpu) |
-
-### One Arc Pro B65
-
-The tests of [issue #5](https://github.com/avra-m3/c0ven/issues/5) on another machine, with one card. The card is an
-ASRock Intel Arc Pro B65 (32 GB, PCI ID 8086:e222, 20 Xe cores), one of two in the machine; the other ran other work
-and was not used. The test container saw only this card (`ZE_AFFINITY_MASK=1`). The card's switch reports PCIe 5.0
-x16, but its slot link to the CPU runs at PCIe 3.0 x8. The CPU is an Intel Core i7-7800X: 6 Skylake-X cores with
-AVX-512 F, CD, BW, DQ and VL, and without VNNI, VBMI or BF16, so the engine loads its `skylakex` level. The host has
-123 GiB of RAM visible to Linux, Linux 7.0.0-42 with the in-tree `xe` driver, GuC 70.58.0, HuC 8.2.10 and DMC 2.6.
-The engine is c0ven `e0ac293`: the tests built in the engine image with `-DENGINE_CPU_LEVELS=skylakex`, since the
-tests take the first level, and the server is `ghcr.io/avra-m3/c0ven/serve:main` built from the same commit. The
-model is the IQ3_S file with the DFlash 2 drafter and the image encoder beside it. Each speed is the median of six
-fresh server processes, with the lowest and highest in brackets.
-
-| Test | Value | Measured |
-| --- | --- | --- |
-| `ze_smoke_test` | `card 0: Intel(R) Arc(TM) Pro B65 Graphics at 0000:19:00.0, 31.89 GiB, shared system USM 0x0`, then `PASS: 1 card(s)` | <a id="2026-11-12-arc-pro-b65"></a>[2026-11-12](#2026-11-12-arc-pro-b65) |
-| GPU tests, `ENGINE_EXPECT_GPUS=1 ctest -L gpu` | 14 pass: `ze_smoke_test`, `matvec_test`, `moe_test`, `topk_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `yarn_kernel_test`, `vision_test`, `batch_test`, `pack_test`, `dflash_test`, `api_test` (315 s). 2 skip: `encoder_test` (no reference embeddings in `/scratch/probes/vision`) and `kl_test` (no `kl-base-bf16.bin`). None fail | [2026-11-12](#2026-11-12-arc-pro-b65) |
-| Server settings | the IQ3_S file, `--slots 1`, `--context` left at the file's length, no `--engine-arg` | [2026-11-12](#2026-11-12-arc-pro-b65) |
-| Load | 229 experts per layer (the plan's 220); `core open` 36.7-37.8 s; 54.77 GB of weights read in 29.65 s; the server ready 55-56 s after `docker run` | [2026-11-12](#2026-11-12-arc-pro-b65) |
-| Fit report | card 0 31.89 GiB, IP 20.2.0, 20 Xe cores, PCIe 5.0 x16 by the card's switch; working memory 4.27 GiB; host memory available 106.66 GiB, planned 33.79, after the load 26.67; arena 26.69 GiB planned, 26.80 after the load; pinned host memory 30.79 GiB planned; swap 40.00 GiB; `RLIMIT_MEMLOCK` unlimited; 6 CPU workers, by cores; the workers read the arena at 44.9 GB/s; the model file reads at 3.12 GB/s with 4 threads; the n-gram table 124 µs a 4 KiB read; the card copies from host memory at 6.9 GB/s | [2026-11-12](#2026-11-12-arc-pro-b65) |
-| Prompt reading, doc-4k-qa | 916.8 (913.3-918.9) tokens/s. The server counts 4,197 prompt tokens against the reference's 4,159 in every run | [2026-11-12](#2026-11-12-arc-pro-b65) |
-| Prompt reading, doc-32k (32,010 tokens) | 918.6 (917.1-919.1) tokens/s | [2026-11-12](#2026-11-12-arc-pro-b65) |
-| Decode after doc-4k-qa | 33.67 (33.41-34.16) tokens/s | [2026-11-12](#2026-11-12-arc-pro-b65) |
-| Decode after doc-32k | 32.77 (31.86-33.94) tokens/s | [2026-11-12](#2026-11-12-arc-pro-b65) |
-| Time to the first token, doc-4k-qa | 4.579 (4.567-4.595) s | [2026-11-12](#2026-11-12-arc-pro-b65) |
-| Time to the first token, doc-32k | 34.849 (34.826-34.902) s | [2026-11-12](#2026-11-12-arc-pro-b65) |
-| Greedy texts in six processes | one for each prompt: `text_hash` `0c12341c48f2` for doc-4k-qa and `bd7b09d205dc` for doc-32k in all six runs, 512 tokens each | [2026-11-12](#2026-11-12-arc-pro-b65) |
-
-### Past the trained context
-
-The IQ3_S file with `--context 524288`, one slot, and the rotation scaled by YaRN. One request with `max_tokens` 64 on a
-prompt of repeated text. The arena was not locked, so the times are indicative
-([DEVELOPING.md](../DEVELOPING.md) says not to time runs that way), and there was one run.
-
-| Test | Value | Measured |
-| --- | --- | --- |
-| First token, 299,999-token prompt | 133.45 s | <a id="2026-11-02-context-524288"></a>[2026-11-02](#2026-11-02-context-524288) |
-| Prompt reading | 2,260.91 tokens/s | [2026-11-02](#2026-11-02-context-524288) |
-| Decode after it, 64 tokens | 56.66 tokens/s | [2026-11-02](#2026-11-02-context-524288) |
-| Experts cached per layer, plan 363 | 325 at load, 314.3 at the end | [2026-11-02](#2026-11-02-context-524288) |
-
-### Other quants
-
-ISTA-DASLab's IQ3_XXS, IQ2_XS and Q2_0 files of the same model, each against IQ3_S in its own ABBA series on two
-cards, six fresh server processes each, the [single-request tests](#one-request-with-the-default-settings)
-plus `long-256k`: C0ven's own docs and source, 246,571 tokens. The quant's value is given first, then its series' IQ3_S.
-
-| Test | Value | Measured |
-| --- | --- | --- |
-| Experts a layer in VRAM | IQ3_XXS 369, IQ2_XS 460, Q2_0 481, against IQ3_S's 307 | <a id="2026-10-19-other-quants"></a>[2026-10-19](#2026-10-19-other-quants) |
-| Experts in RAM (the arena), from the server's load log | IQ3_S 18.73, IQ3_XXS 11.15, IQ2_XS 3.35, Q2_0 1.91 GiB | [2026-10-19](#2026-10-19-other-quants) |
-| Peak anonymous memory over a run with long-256k | IQ3_S 21.77-22.64, IQ3_XXS 14.43-14.62, IQ2_XS 6.71-7.10 GiB: about the arena plus one 262K sequence's K and V. Q2_0's was not separable from other processes' | [2026-10-19](#2026-10-19-other-quants) |
-| Prompt reading, doc-4k-qa | IQ3_XXS 2,151.6 (2,141.8-2,152.7) against 2,008.6; IQ2_XS 2,251.9 (2,241.7-2,253.9) against 2,005.5; Q2_0 2,239.8 (2,233.1-2,245.6) against 2,014.1 tokens/s | [2026-10-19](#2026-10-19-other-quants) |
-| Prompt reading, doc-32k | IQ3_XXS 2,158.3 (2,001.3-2,159.4) against 2,066.4; IQ2_XS 2,240.0 (2,238.4-2,240.7) against 2,066.8; Q2_0 2,229.7 (2,228.9-2,230.5) against 2,067.2 tokens/s | [2026-10-19](#2026-10-19-other-quants) |
-| Prompt reading, long-256k | IQ3_XXS 1,868.1 (1,865.8-1,868.4) against 1,795.1; IQ2_XS 1,928.4 (1,927.4-1,928.6) against 1,794.2; Q2_0 1,925.0 (1,924.0-1,925.1) against 1,794.2 tokens/s | [2026-10-19](#2026-10-19-other-quants) |
-| Time to the first token, long-256k | IQ3_XXS 131.99 against 137.36; IQ2_XS 127.86 against 137.43; Q2_0 128.09 against 137.43 s | [2026-10-19](#2026-10-19-other-quants) |
-| Decode after doc-4k-qa | IQ3_XXS 98.30 (65.93-98.51) against 84.84; IQ2_XS 100.79 (100.64-101.01) against 85.30; Q2_0 104.42 (104.29-104.75) against 85.83 tokens/s | [2026-10-19](#2026-10-19-other-quants) |
-| Decode after doc-32k | IQ2_XS 108.70 (107.42-108.82) against 74.88; Q2_0 108.80 (108.50-108.88) against 74.49 tokens/s. IQ3_XXS's greedy answer ends at 110 tokens, so it is not compared | [2026-10-19](#2026-10-19-other-quants) |
-| Decode after long-256k | IQ2_XS 84.77 (84.49-84.84) against 79.25; Q2_0 79.63 (79.31-79.64) against 79.38 tokens/s, after doc-4k-qa and doc-32k in the same process. IQ3_XXS 68.46 (67.75-68.71) against 72.50, with long-256k alone | [2026-10-19](#2026-10-19-other-quants) |
-| Greedy agreement with IQ3_S's references, prompts of up to 512 tokens | IQ3_XXS 93.60%, IQ2_XS 90.31%, Q2_0 89.93% (995, 960 and 956 of 1,063), against IQ3_S's own 98.02% | [2026-10-19](#2026-10-19-other-quants) |
-
-### Unsloth's UD-IQ4_XS
-
-Unsloth's UD-IQ4_XS file against IQ3_S in one ABBA series on two cards, one slot of 262,144 tokens, MTP drafting, a
-fresh server process a run: 5 IQ3_S runs and 4 UD-IQ4_XS runs (a card reset in another program's run cut the third
-round short).
-The tests of [Other quants](#other-quants). UD-IQ4_XS's value is given first, then IQ3_S's.
-
-| Test | Value | Measured |
-| --- | --- | --- |
-| Experts a layer in VRAM | 278 at load, 244 after long-256k (243-268), against 346 and 306 (305-316) | <a id="2026-10-29-ud-iq4xs-speed"></a>[2026-10-29](#2026-10-29-ud-iq4xs-speed) |
-| Experts in RAM (the arena), from the server's load log | 29.1 against 18.8 GiB | [2026-10-29](#2026-10-29-ud-iq4xs-speed) |
-| Prompt reading, doc-4k-qa | 1,916.3 (1,912.7-1,922.1) against 2,054.1 (2,039.9-2,056.7) tokens/s | [2026-10-29](#2026-10-29-ud-iq4xs-speed) |
-| Prompt reading, doc-32k | 1,965.9 (1,963.8-1,968.0) against 2,050.9 (2,049.7-2,052.4) tokens/s | [2026-10-29](#2026-10-29-ud-iq4xs-speed) |
-| Prompt reading, long-256k | 1,694.7 (1,694.6-1,694.8) against 1,763.0 (1,726.1-1,765.1) tokens/s | [2026-10-29](#2026-10-29-ud-iq4xs-speed) |
-| Time to the first token, long-256k | 145.49 (145.48-145.50) against 139.86 (139.69-142.85) s | [2026-10-29](#2026-10-29-ud-iq4xs-speed) |
-| Decode after doc-4k-qa | 81.48 (81.21-81.80) against 99.74 (99.67-100.15) tokens/s | [2026-10-29](#2026-10-29-ud-iq4xs-speed) |
-| Decode after doc-32k, an answer of 110 tokens | 65.64 (65.22-66.11) against 83.53 (80.19-84.68) tokens/s | [2026-10-29](#2026-10-29-ud-iq4xs-speed) |
-| Decode after long-256k | 65.46 (62.75-66.04) against 74.34 (74.23-74.82, and 30.05 in a run another process slowed) tokens/s | [2026-10-29](#2026-10-29-ud-iq4xs-speed) |
-
-### Tried and not adopted
-
-| Idea | Value | Measured |
-| --- | --- | --- |
-| Prompt chunks of 8,704 rows (the engine's `prompt_chunk`, the plan's rows and `MAX_PAGE_CHANGES` doubled), streamed, 4 slots at 262,144 | traced, one slot: a 255k prompt 125.8 → 119.1 s (17,408 rows: 117.6 s), experts cached a layer 360 → 320 (241); served, the bigger chunk buffers left 276 experts a layer against 316, the host swapped out 595,391 and 82,341 pages in the two runs, first token 146.2 and 126.2 against 133.4 s, the decode phase 2 to 4 times slower; dropped for host memory | [2026-10-29](#2026-10-29-kv-streaming-staged-store) |
-| Copying likely misses to a card ahead of time | 21.83 → 23.88 ms a token, slower. The next layer's router finds 54% of misses with 10 guesses; the copies slow the cards' kernels 5-12%. | <a id="2026-10-14-expert-prefetch"></a>[2026-10-14](#2026-10-14-expert-prefetch) |
-| KV streaming, 32,768 resident cells per attention layer ([ADR-0008](../adr/0008-kv-cache.md) item 3) | deterministic decode 1.5-3.9% faster from 32-40 more cached experts a layer, lost with drafting (77.32 → 73.97 tokens/s); reading the KV from host memory in place costs 50% of a decode step | <a id="2026-10-17-kv-streaming"></a>[2026-10-17](#2026-10-17-kv-streaming) |
-| Other draft rules, 270 replayed on long-256k | best 64.34 tokens/s against the engine's 64.01 (up to 3 drafts, each at probability 0.5 or more) | <a id="2026-10-16-draft-rule-simulated"></a>[2026-10-16](#2026-10-16-draft-rule-simulated) |
-| The draft layer's bar (`draft_min_p`) at 0.4 and 0.3 instead of 0.5, two cards, 4 slots | a lone writer, seven requests: plain steps 18.6% → 15.1% → 11.1% of passes, tokens a pass 2.687 → 2.768 → 2.827, decode 90.12 → 91.38 → 90.28 tokens/s (ranges overlapping); the added drafts accepted 8-9% of the time, draft-layer acceptance 0.756 → 0.720 → 0.686; four writers 114.6 → 113.3 → 113.3 tokens/s | <a id="2026-10-25-draft-min-p"></a>[2026-10-25](#2026-10-25-draft-min-p) |
-| Draft layer on `mv_xmx_bf16` and `hc_up_mix_xmx`, plan on the card | 0.15-0.45 ms a pass faster; long-32k 73.54 → 76.67 tokens/s, but long-4k 70.69 → 69.92, and its rounding moved | <a id="2026-10-16-draft-layer-xmx"></a>[2026-10-16](#2026-10-16-draft-layer-xmx) |
-| A smaller draft head | chain draft 0.98 ms; first drafts accepted 0.798 → 0.749 | [2026-10-16](#2026-10-16-draft-layer-passes) |
-| Draft-layer experts in Q8_0 instead of IQ4_NL (for BF16, whose products would read the same a8 activations); four drafts a round instead of three | first drafts accepted 0.878 → 0.881 greedy, 0.856 → 0.841 sampled, 307 → 293 experts cached a layer; decode over eight prompts 78.45 → 79.00 tokens/s greedy, 80.46 → 78.57 sampled. Four drafts: the fourth accepted 0.51-0.56 of the times reached, decode 77.69 and 78.70 | <a id="2026-10-19-draft-experts-q8-and-four-drafts"></a>[2026-10-19](#2026-10-19-draft-experts-q8-and-four-drafts) |
-| Expert gate and up as two passes over tiles of 128 assignments, the gate in fp32 between them | same bits; one card's half of every expert, 4,352 rows: 272.2 → 352.1 ms over 48 layers, slower on IQ2_S, IQ3_XXS and IQ3_S; 1,024 rows: 131.0 → 139.8 ms | <a id="2026-10-19-gate-up-two-passes"></a>[2026-10-19](#2026-10-19-gate-up-two-passes) |
-| The indexer's candidate select with one histogram pass, then an exact select among the keys at or above the 513th's bin | same candidates; 4,352 rows at position 239,360: 11.08 → 16.69 ms a layer; at 69,632: 4.73 → 10.63 ms | <a id="2026-10-19-candidate-select-bin"></a>[2026-10-19](#2026-10-19-candidate-select-bin) |
-| One walk of 16 neighbouring prompt rows' indexer blocks (not built) | at position 239,360 the 16 rows choose 2,429 distinct blocks of their 8,208 (median; 1,912-3,211 p10-p90), 30%; at 69,632, 2,160 | <a id="2026-10-19-indexer-block-unions"></a>[2026-10-19](#2026-10-19-indexer-block-unions) |
-| The cards computing part of each layer's misses from host memory ([ADR-0023](../adr/0023-two-cards-tensor-split.md)'s revisit) | read in place ~565 µs an expert (2-byte loads), against ~61 µs on the CPU; copied to VRAM first, 37 µs + 13 µs. The CPU and the cards read the host's memory at 56.6 GB/s together, the CPU alone 30-32. A per-layer split saves at most 4.5-9.4% of a step at 1-4 rows, before the copies' binding from the anonymous arena (21-89 µs each) | <a id="2026-10-19-pcie-share-of-misses"></a>[2026-10-19](#2026-10-19-pcie-share-of-misses) |
-| Swaps every 4th plan (up to 96 with an additive margin and decay 0.7, or up to 64 with the current rule); the cache filled by one ranking across layers | replayed on one run's routing, the cadence alone cuts distinct misses 156.5 → 84.4 a step, the margin and decay nothing. In the engine, every 4th plan: decode 33.9% and 22.6% slower, the swap rounds blocking the engine thread (36 s of 138). Every 8th plan, +2.25% in 6 runs, is proposed for one writing slot separately. One ranking across layers: 7.3% fewer misses in replay, decode +1.3% in 6 runs (each +0.4% to +1.7%), and no gain on top of every 8th in 2. With the swap rounds' host work behind the steps, every 4th plan was adopted for one writing slot ([2026-10-28](#2026-10-28-swaps-every-4th-plan)) | <a id="2026-10-19-swaps-cadence-and-fill"></a>[2026-10-19](#2026-10-19-swaps-cadence-and-fill) |
-| The draft layer over its last 32,768 cells instead of 2,051; its cells filled from the prompt's last 2,048 rows | the window: drafts accepted a round within 1.2% at every position, decode -0.4%, as its cells start at the prompt's end. The fill, 8 rows a pass: doc-4k-qa 1.800 → 2.012 drafts a round, 85.59 → 92.68 tokens/s, first token 2.07 → 2.62 s | <a id="2026-10-19-draft-layer-window-and-prefill"></a>[2026-10-19](#2026-10-19-draft-layer-window-and-prefill) |
-
-### Routing and requests
+#### Expert cache and swaps
 
 | Operation | Value | Measured |
 | --- | --- | --- |
-| Routed experts served by the cards, 24 a layer of 17,581 | 89.6% from a static cache, hottest first; 95.9% with swaps | <a id="2026-10-12-expert-hit-rates"></a>[2026-10-12](#2026-10-12-expert-hit-rates) |
-| Layers with no miss at 3 tokens | 26.9%; 46.1% with swaps | [2026-10-12](#2026-10-12-expert-hit-rates) |
-| Four requests sent within 0.1 ms | Without a wait the engine planned before reading all four in 10 of 51 runs, and the late ones reached their first token 0.55-1.78 s later. With up to 2 ms of wait after a GEN to an idle engine, 0 of 24. | <a id="2026-10-17-requests-sent-together"></a>[2026-10-17](#2026-10-17-requests-sent-together) |
-| Adaptive swaps shared out among the slots that wrote (a round's 64 over their count) | chats4 94.7 → 100.9 tokens/s while all write; staggered's two writers 37.9 → 39.1; four 1,536-token answers 145.9 → 146.8; one request 81.8 → 81.8 | <a id="2026-10-19-swaps-several-writers"></a>[2026-10-19](#2026-10-19-swaps-several-writers) |
-| A new checkpoint past the count pushing out, of those another extends, the one leaving the smallest gap for its distance from its conversation's end ([ADR-0051](../adr/0051-checkpoints-stay-spread-back-from-each-conversations-end.md)), against the least recently used; 8 checkpoints, `engine/seqstate/` replaying 37,881 requests of 1,022 agent sessions (635 of them subagents, median prompt 48,686 tokens) one at a time | prompt tokens read again 248.4 → 100.0 M of 2,293 M (10.8 → 4.4%); least recently used with 16 checkpoints 180.8 M, with 64 103.0 M; this rule with 16 93.2 M. Fewer on 4,084 requests (median 33,976 tokens each), more on 61 (1.8 M in all). Requests continuing their conversation that did not resume where their last turn started 4,273 → 216. One conversation, 200 turns of 1,000 tokens after a 9,525-token system prompt, rewritten 42,000 tokens back: 200,000 → 47,000 tokens read again; 6,000 back: 6,000 → 11,000 | <a id="2026-10-28-checkpoints-spread"></a>[2026-10-28](#2026-10-28-checkpoints-spread) |
-| An admission evicting, for its pages, only checkpoints that hold the last reference to a page ([ADR-0076](../adr/0076-an-admission-evicts-only-checkpoints-that-free-pages.md)), against the least recently used of all; `engine/seqstate/` replaying the 695 requests of 82 minutes of agent sessions on the served engine (3 slots, 32 checkpoints, a pool of 163,840 pages), each prompt its parent's up to the logged cached length | The replay of the old rule gave every request its logged cached length. Admitting a 228,249-token prompt that shared no prefix evicted 24 checkpoints, among them those of a 99,104-token conversation that was writing in a slot; its next turn read 104,154 tokens in 78.7 s. With the new rule that admission evicts 19, the conversation resumes at 99,099 tokens, and the session reads 1,442,259 prompt tokens in place of 1,526,665. A 79,170-token conversation that waited lost its checkpoints under both rules. | <a id="2026-11-10-admission-evictions"></a>[2026-11-10](#2026-11-10-admission-evictions) |
-| Nano, one greedy chat on two cards limited to 22 GiB each, no draft, 2,509 tokens in and 96 out, BF16 `b053f8c1` → experimental `3915a44c` (MXFP8 projections and FP8 cache) | 333 → 347 experts per layer on the cards; prompt 1,349.37 (1,286.89–1,397.44) → 1,288.24 (1,276.56–1,323.07) tokens/s; decode 50.75 (50.59–50.85) → 48.15 (47.91–48.35) tokens/s; 19.70 (19.67–19.77) → 20.77 (20.68–20.87) ms per step. Different output tokens | <a id="2026-12-28-nano-fp8"></a>[2026-12-28](#2026-12-28-nano-fp8) |
-| The same Nano request with the built-in MTP layer | 306 → 320 experts per layer on the cards; prompt 1,247.82 (1,237.69–1,292.47) → 1,198.43 (1,190.27–1,213.15) tokens/s; decode 74.03 (70.32–74.38) → 60.63 (59.92–61.08) tokens/s. Different output tokens | [2026-12-28](#2026-12-28-nano-fp8) |
-| Drafts accepted and time per decode step for that MTP request | 1.3415 (1.2857–1.3415) → 0.9388 (all six runs); 31.30 (31.15–32.16) → 31.98 (31.74–32.36) ms. Different output tokens | [2026-12-28](#2026-12-28-nano-fp8) |
+| More experts on the cards at 262,144 tokens | Without MTP, 288 → 324 per layer and 20.49 → 17.20 GiB of arena; with MTP, 267 → 303 per layer. On `long-4k`, decode 52.55 → 54.76 tokens/s, prompt 2,474.6 → 2,555.4 tokens/s. | <a id="2026-10-16-more-experts-cached"></a>[2026-10-16](#2026-10-16-more-experts-cached) |
+| KV streaming with 32,768 cells per attention layer on the cards, one slot at 262,144 tokens | With the draft layer loaded, 307 → 339 experts fit per layer. Without drafting, deterministic decode gains 1.5-3.9%. With drafting, decode falls from 77.32 to 73.97 tokens/s. | <a id="2026-10-17-kv-streaming"></a>[2026-10-17](#2026-10-17-kv-streaming) |
+| Lending free KV pages to the cache, four slots at 262,144 tokens, 524,288-token pool ([ADR-0045](../adr/0045-the-kv-pool-and-the-expert-cache-share-each-cards-memory.md)) | Experts per layer 248 → 331 at load, 321 with four 17,580-token prompts. Decode: `gpqa-1` 73.2 → 84.9 tokens/s, `gpqa-4` 83.4 → 93.1, four together 119.8 → 150.8. Output tokens differ. | <a id="2026-10-20-kv-pool-and-expert-cache-share"></a>[2026-10-20](#2026-10-20-kv-pool-and-expert-cache-share) |
+| Prompt reading with the same KV loan | First token at 247-351 tokens: 0.681 → 0.484 s. At 3,395-7,570 tokens: 1,502 → 1,670 tokens/s. At 179,969 tokens: 1,660 → 1,713 tokens/s (one run each). | [2026-10-20](#2026-10-20-kv-pool-and-expert-cache-share) |
+| Changing the KV split on the engine thread | 14.3-31.7 ms per change, five per run. Returning pages after four requests takes 34.8 ms in one load. | [2026-10-20](#2026-10-20-kv-pool-and-expert-cache-share) |
+| Moving the blocks on a separate thread, four slots at 262,144 tokens, 524,288-token pool, seven loads per build | Engine blocked for 1.0-3.6 ms per change instead of 14.5-37.8 ms. Prompt and decode rates stay within the spread of the loads. | <a id="2026-10-25-kv-moves-beside-the-steps"></a>[2026-10-25](#2026-10-25-kv-moves-beside-the-steps) |
+| Copying outgoing experts and preparing swaps alongside decode, one GPQA request at a time | Engine blocked per round: 27.5 → 2.87 ms with 248 experts per layer, 15.9 → 2.40 ms with 307. Same swaps and tokens. | <a id="2026-10-20-swap-round-behind-the-steps"></a>[2026-10-20](#2026-10-20-swap-round-behind-the-steps) |
+| Swap rounds on the engine thread, one writer, eleven prompts, six alternating runs per build | Swapping every eighth plan instead of every sixteenth raises decode by 2.25%. Every fourth plan lowers it by 22.6%: swap rounds block the thread for 36 of 138 s. | <a id="2026-10-20-swap-cadence-and-fill"></a>[2026-10-20](#2026-10-20-swap-cadence-and-fill) |
+| Swapping every fourth plan instead of every eighth, host work alongside decode, one writer, eleven prompts, four alternating runs per build | Misses per row 28.0 → 20.0, round time 26.80 → 25.76 ms. Overall 101.18 → 103.99 tokens/s, mean per-prompt rate −2.7%. Most outputs differ. | <a id="2026-10-28-swaps-every-4th-plan"></a>[2026-10-28](#2026-10-28-swaps-every-4th-plan) |
 
-### Agreement with references
+#### Drafting
 
-| Comparison | Value | Measured |
+| Operation | Value | Measured |
 | --- | --- | --- |
-| Image encoder against an F32 computation, 4,096 tokens | mean cosine 0.9998-0.99995, least 0.960-0.998 | <a id="2026-10-17-encoder-reference"></a>[2026-10-17](#2026-10-17-encoder-reference) |
-| llama.cpp's image encoder against an F32 computation | least cosine 0.990 without flash attention; mean 0.957 with it | [2026-10-17](#2026-10-17-encoder-reference) |
-| Image encoder time, 4,096 tokens on two cards | 1.75-1.76 s | [2026-10-17](#2026-10-17-encoder-reference) |
-| Video encoder against llama.cpp, two frame pairs | mean cosine 0.99991-0.99992, least 0.9962-0.9983 | <a id="2026-10-17-video-pair-reference"></a>[2026-10-17](#2026-10-17-video-pair-reference) |
-| llama.cpp's CPU video encoder against an F64 computation | least cosine 0.9991 at 64 tokens, 0.9966 at 252; 0.34 with the frames swapped | [2026-10-17](#2026-10-17-video-pair-reference) |
-| Video encoder time, one frame pair | 38.5-40.9 ms | [2026-10-17](#2026-10-17-video-pair-reference) |
-| The engine on the IQ3_S file against the BF16 checkpoint on the KL set (4,995 positions, one token a step, c0ven `54d4170`) | top-1 84.72%, mean KL 0.1584 (standard error 0.0065), p99 KL 1.88; perplexity 6.056 against the base's 6.081. By segment, mean KL: code 0.148, docs 0.096, English 0.087, four languages 0.102, agent 0.359 | <a id="2026-10-29-kl-bf16"></a>[2026-10-29](#2026-10-29-kl-bf16) |
-| The same, positions 499-998 of each segment, the first 499 tokens read by the prompt path in one chunk | mean KL 0.1775, top-1 83.80%; the decode path alone on the same positions 0.1755, 83.92% | [2026-10-29](#2026-10-29-kl-bf16) |
-| The prompt path against the decode path on those positions, engine against engine | mean KL 0.035, top-1 93.4% | [2026-10-29](#2026-10-29-kl-bf16) |
-| The engine twice, and vLLM's BF16 reading twice | the same bytes each time | [2026-10-29](#2026-10-29-kl-bf16) |
-| llama.cpp `3cf0325` (CPU, AVX2 build) on the same file against the BF16 checkpoint, same set | one token a step: top-1 84.78%, mean KL 0.1602, p99 2.24; each segment in one batch at `-ub 512`: 84.44%, 0.1590. The engine minus llama.cpp step, paired: -0.0018 +/- 0.0063 (95%), so the engine's 0.158 is the file's loss | <a id="2026-10-29-kl-iq3s-llamacpp"></a>[2026-10-29](#2026-10-29-kl-iq3s-llamacpp) |
-| The engine against llama.cpp on the same file, and llama.cpp batch against llama.cpp step | 93.53% top-1, mean KL 0.035; 93.17%, 0.034 | [2026-10-29](#2026-10-29-kl-iq3s-llamacpp) |
-| The engine on Unsloth's UD-IQ4_XS file against the BF16 checkpoint on the KL set (4,995 positions, one token a step) | top-1 87.45%, mean KL 0.1121, p99 KL 1.39; perplexity 6.254 against the base's 6.081. By segment, mean KL: code 0.114, docs 0.063, English 0.053, four languages 0.060, agent 0.271 | <a id="2026-10-29-kl-ud-iq4xs"></a>[2026-10-29](#2026-10-29-kl-ud-iq4xs) |
-| The engine's `haswell` CPU level against its `zen4` level, IQ3_S file, same set | the same bytes; mean KL 0.1584 on both; `kl_test` 107 and 109 s | <a id="2026-11-01-cpu-levels-check"></a>[2026-11-01](#2026-11-01-cpu-levels-check) |
-| The engine's `x64` CPU level against the BF16 checkpoint, IQ3_S file, same set, the multi-row dots still on AVX2 | top-1 84.72%, mean KL 0.1629, p99 KL 2.09; against `zen4` top-1 93.65%, mean KL 0.029; `kl_test` 152 s against 109 s | [2026-11-01](#2026-11-01-cpu-levels-check) |
-| llama.cpp `b13597` (CUDA, H100) on Qwen4's UD-Q4_K_XL file against the Qwen4 BF16 checkpoint on the KL set (4,995 positions) | one token a step: top-1 89.17%, mean KL 0.1079 (standard error 0.0071), p99 KL 1.87; each segment in one batch at `-ub 512`: 88.83%, 0.1118. The engine on the same file, on two B60s ([#201](https://github.com/avra-m3/c0ven/pull/201)): 89.73%, 0.1059, p99 1.75 | <a id="2026-12-24-kl-qwen4-llamacpp"></a>[2026-12-24](#2026-12-24-kl-qwen4-llamacpp) |
-| The same on UD-Q6_K_XL | one token a step: top-1 90.41%, mean KL 0.0938 (standard error 0.0070), p99 KL 1.53; in one batch: 90.85%, 0.0874 | [2026-12-24](#2026-12-24-kl-qwen4-llamacpp) |
-| vLLM (Mistral's fork, H200) on NemoChonk Nano over its KL set, second pass against the first | top-1 95.80%, mean KL 0.0372; by segment, mean KL: code 0.0031, docs 0.0030, English 0.0023, four languages 0.0031, agent 0.1745 | <a id="2026-12-24-kl-nemochonk"></a>[2026-12-24](#2026-12-24-kl-nemochonk) |
-| llama.cpp `b13597` (CUDA, H100) on NemoChonk Nano against that first pass, one token a step | UD-Q8_K_XL: top-1 93.93%, mean KL 0.0544; code 0.0069, docs 0.0071, English 0.0065, four languages 0.0074, agent 0.2440. UD-Q4_K_XL: 93.27%, 0.0554; 0.0082, 0.0076, 0.0071, 0.0087, 0.2455 | [2026-12-24](#2026-12-24-kl-nemochonk) |
-| Nano against [the reference](REFERENCE_OUTPUTS.md#the-nemochonk-base), 335 experts per layer on the cards, BF16 `b053f8c1` → experimental FP8 `3915a44c` | 3,996 text positions: mean KL 0.003723 → 0.003707 nats, top-1 agreement 97.40% → 97.42%. 999 agent positions: 0.215218 → 0.193619 nats, 85.09% → 87.19% | [2026-12-28](#2026-12-28-nano-fp8) |
-| Nano Pixtral on `3915a44c` against a separate NumPy computation with BF16 inputs to the linear layers, 84 × 56 pixels | six rows of 3,072 values, least cosine 0.99997955, largest relative L2 error 0.007629 | [2026-12-28](#2026-12-28-nano-fp8) |
+| MTP verification without swaps, 267 experts cached per layer, `long-4k` | A plain step takes 18.8 ms with 68 CPU experts. Each extra row costs about 5 ms and 70 more CPU experts. | <a id="2026-10-16-draft-rounds"></a>[2026-10-16](#2026-10-16-draft-rounds) |
+| Without and with MTP and adaptive swaps, one slot at 262,144 tokens, six runs per configuration in rotation | Decode: `long-4k` 54.76 vs 65.31 tokens/s, `long-32k` 50.31 vs 66.99 tokens/s. Prompt rates fall 2.1% and 1.6%. Swaps can change the output tokens. | <a id="2026-10-16-drafting-and-swaps"></a>[2026-10-16](#2026-10-16-drafting-and-swaps) |
+| Three vs four MTP drafts per round, eight prompts, three processes per setting ([ADR-0041](../adr/0041-drafts-from-the-slots-own-tokens.md)) | The fourth draft is accepted 51-56% of the times it is reached. Greedy decode: 78.45 vs 77.69 tokens/s. Sampled: 80.46 vs 78.70 tokens/s. | <a id="2026-10-19-draft-experts-q8-and-four-drafts"></a>[2026-10-19](#2026-10-19-draft-experts-q8-and-four-drafts) |
+| Draft layer on `mv_xmx_bf16` and `hc_up_mix_xmx`, plan on the card | Each pass saves 0.15-0.45 ms. Rounding changes. Decode: `long-32k` 73.54 → 76.67 tokens/s, `long-4k` 70.69 → 69.92. | <a id="2026-10-16-draft-layer-xmx"></a>[2026-10-16](#2026-10-16-draft-layer-xmx) |
+| Lookup drafts, one slot, one greedy run | Windows of 1, 4 and 8 rows take 16.02, 25.75 and 64.03 ms. Always taking the longer match slows `doc-4k-summary` by 15.5%. | <a id="2026-10-19-lookup-drafts"></a>[2026-10-19](#2026-10-19-lookup-drafts) |
+| Choosing between lookup and MTP by window time, eleven prompts, five runs against six in alternating order | Decode +3.24% overall (each run +2.3% to +3.5%, baseline −0.9% to +0.2%). `edit-py` +21.0%, `doc-32k` +9.5%, `edit-cpp` +6.1%, `doc-4k-qa` +4.0%; others −2.4% to +0.7%. Every lookup round takes three drafts. | <a id="2026-10-20-lookup-drafts-against-main"></a>[2026-10-20](#2026-10-20-lookup-drafts-against-main) |
+| Greedy draft acceptance by position on the engine's text, scored offline in BF16 | DFlash 2: 0.889, 0.812, 0.732, 0.670, 0.613, 0.566, 0.525. MTP: 0.872, 0.802, 0.748. | <a id="2026-10-26-dflash2-acceptance"></a>[2026-10-26](#2026-10-26-dflash2-acceptance) |
+| MTP vs DFlash 2, one slot at 262,144 tokens, 300 experts cached per layer, six prompts | 103.5 (97.9-104.5) → 107.2 (104.7-109.9) tokens/s. Same tokens. Per window: 2.52 → 3.00 tokens, 24.3 → 27.9 ms; acceptance 0.832 → 0.778. `edit-py` 137.1 → 186.7 tokens/s, GPQA 103.2 → 106.3, `agent-turn1` unchanged. | <a id="2026-10-26-dflash2-on-the-cards"></a>[2026-10-26](#2026-10-26-dflash2-on-the-cards) |
+| Verification and DFlash 2 pass, one slot | Four-row window with MTP 23.6 ms; eight rows with DFlash 2 35.8 ms. DFlash pass 4.0 ms per window while serving. In isolation the head takes 1.09 ms and BF16 products about 1.39 ms. | [2026-10-26](#2026-10-26-dflash2-on-the-cards) |
+| Qwen4-35B-A3B UD-Q4_K_XL, DFlash 2 with the final chunk's tail vs the [prompt window](../adr/0102-qwen4-dflash-prompt-window.md), four slots, 524,288-token pool | Drafts accepted/verified on fixed outputs: 255,134 input tokens and 256 out, 121/226 vs 138/204; 191 in and 1,396 out, 1,077/1,425 vs 1,091/1,375. | <a id="2026-12-17-qwen4-dflash-prompt-window"></a>[2026-12-17](#2026-12-17-qwen4-dflash-prompt-window) |
 
-### The engine image
+#### Several writers
 
-| Check | Value | Measured |
+| Operation | Value | Measured |
 | --- | --- | --- |
-| The root Dockerfile | builds with nothing copied to the host; every version matches [ADR-0002](../adr/0002-pin-the-toolchain.md) | <a id="2026-10-13-engine-image"></a>[2026-10-13](#2026-10-13-engine-image) |
-| A container as user `ubuntu` | sees both B60s, compiles for `bmg-g21`, has an unlimited memory lock and reads `/models` | [2026-10-13](#2026-10-13-engine-image) |
-| compute-runtime 26.40.40196.8 and IGC 2.42.6, kernels rebuilt, against 26.35.39758.10 and 2.41.5: one ABBA round deployed, two cards | short 19.98 → 19.46 s (decode 104.2 → 107.1 tokens/s), four 13.69 → 13.27 s, mixed 14.78 → 14.73 s; all GPU tests pass | <a id="2026-11-06-intel-stack-26-40"></a>[2026-11-06](#2026-11-06-intel-stack-26-40) |
+| Up to two MTP drafts per writer in one window, no prompt in progress | Four 1,536-token answers 146.0 → 170.0 tokens/s while all write; two writers (`duo`) 91.8 → 116.9; one 81.6 → 81.5 | <a id="2026-10-19-draft-rounds-several-writers"></a>[2026-10-19](#2026-10-19-draft-rounds-several-writers) |
+| No swaps, 317 experts cached per layer | One, two and four requests take 15.50, 19.25 and 25.46 ms per step. | <a id="2026-10-19-four-rows-a-step"></a>[2026-10-19](#2026-10-19-four-rows-a-step) |
+| Exact widths instead of padding to four and eight rows, distinct slots, 4,096-token context | Three rows 22.93 → 21.93 ms, six rows 36.76 → 34.54 ms. Same tokens. | <a id="2026-10-28-step-widths-3-and-6"></a>[2026-10-28](#2026-10-28-step-widths-3-and-6) |
+| Computing only the live rows of a step, three slots, 16 tokens per slot, 30 steps per shape | Eight rows 33.3 → 33.7 ms; nine rows 40.9 → 36.6 ms. Same candidates. | <a id="2026-11-11-products-read-the-steps-rows"></a>[2026-11-11](#2026-11-11-products-read-the-steps-rows) |
+| Four slots at 262,144 tokens, 524,288-token pool. Steps up to 8 rows, 16 rows and 16 rows with shared scratch space ([ADR-0078](../adr/0078-a-decode-step-holds-16-rows.md)). | Spare blocks: 16, 12 and 17. Experts cached per layer after refill: 364.0, 363.8 and 364.0. | [2026-11-11](#2026-11-11-products-read-the-steps-rows) |
+| Window time by width and number of CPU experts | 3, 8 and 16 rows: about 22.2, 32.2 and 48.1 ms plus 0.026 ms per CPU expert. About 8 misses per row with four essays, 100 with an essay and code. Draft pass: 4.8-5.1 ms at 4-8 rows, 7.0-7.4 ms above 8. | <a id="2026-11-11-step-rows-16-one-draft-count"></a>[2026-11-11](#2026-11-11-step-rows-16-one-draft-count) |
+| Three writers on prose, first three draft positions | Share of requested drafts made at each position: 0.81, 0.73, 0.53. Share accepted when checked: 0.83, 0.74, 0.65. Rounds short of requested drafts affect 33-46% of slots on prose, 8-15% on copies and edits. | [2026-11-11](#2026-11-11-step-rows-16-one-draft-count) |
+| 8-row steps vs up to 16 rows with spare drafts in turn, four slots, 300 tokens per request, eight ABBA rounds | Total rate: four editing code +11.2% (slowest 34.8 → 39.7 tokens/s), three copying +5.8%; one, two and four writers −2.4% to +0.2%, within the spread. Slowest/fastest rate for three copying 0.890 → 0.991, sampled prose 0.904 → 0.955. | <a id="2026-11-12-spare-drafts-take-turns"></a>[2026-11-12](#2026-11-12-spare-drafts-take-turns) |
+| Same comparison on one card, three ABBA rounds | Four editing code +9.8% in total. Slowest writer: 15.1 → 16.9 tokens/s. | [2026-11-12](#2026-11-12-spare-drafts-take-turns) |
+| 8-row steps vs giving spare drafts first to slower writers ([ADR-0079](../adr/0079-several-slots-take-more-rows-only-when-the-slowest-writes-no-slower.md)), three requests 20 ms apart in three orders, three ABBA rounds | Total rate: prose +0.6%, sampled +1.8%, copies +2.4%, mixed +0.7%, sampled mixed +0.2%. Slowest mixed writer 35.3 → 35.9 tokens/s (35.2 → 34.6 with turns), sampled 42.3 → 40.6 with shorter answers, level at equal length. Hung loads excluded: two of eight and one of six. | <a id="2026-11-12-spare-drafts-to-the-slowest"></a>[2026-11-12](#2026-11-12-spare-drafts-to-the-slowest) |
+| Slower writers first, one card, three simultaneous requests, three ABBA rounds | While all write, copying +16.7% (slowest 15.9 → 20.3 tokens/s), mixed +1.2% (15.6 → 16.2), sampled mixed −0.3% (19.1 → 19.4). Prose +3.7%, sampled +1.6%, both within the spread. Whole answers: copying +15.8%, mixed −0.1%, sampled mixed −1.4%. | [2026-11-12](#2026-11-12-spare-drafts-to-the-slowest) |
+| Slower writers first, two cards, three simultaneous requests, three ABBA rounds for prose and copies, five for mixed text | While all write: prose +0.4%, sampled +3.0%, copying +4.8% (slowest 49.5 → 65.4 tokens/s). Mixed text −0.9% ± 2.7, sampled +2.6% ± 2.0 (mean ± standard error); slowest +0.9 and +0.6 tokens/s. | [2026-11-12](#2026-11-12-spare-drafts-to-the-slowest) |
+| Giving the second spare draft to the writer who gains most, three mixed requests, two ABBA rounds | Total +2.9%, slowest +0.7 tokens/s. Sampled: total +6.4%, slowest −2.7 tokens/s in every order. | [2026-11-12](#2026-11-12-spare-drafts-to-the-slowest) |
+| Extrapolating window times from the two widest measured steps, three writers copying text | Two slow rounds put 16 rows at 162 ms. In 104 of 111 rounds the step stays at 8 rows or fewer: 124.0 tokens/s (slowest 41.1) vs 131.5-134.7 (42.7-44.8) in loads that time 16 rows. With the gentler slope and periodic checks, 50 of 86 and 39 of 77 rounds exceed 8 rows. | <a id="2026-11-12-wide-widths-timed-again"></a>[2026-11-12](#2026-11-12-wide-widths-timed-again) |
+| Predicting the time for 16 rows in two of those loads | Measured 111.0 and 126.2 ms. Using 3 and 12 rows predicts 110.0 and 124.5 ms; using 11 and 12 predicts 114.2 and 140.3 ms. | [2026-11-12](#2026-11-12-wide-widths-timed-again) |
+| Subtracting the standard error of the fitted CPU miss cost, replay of 2,150 rounds and steps from eight loads | Peak cost per miss 3.50 → 0.14 ms, peak time predicted for eight rows 2,381 → 94 ms. Final costs differ by 0.002-0.006 ms per miss and 0-2.3 ms for eight rows. | <a id="2026-11-13-miss-cost-standard-error"></a>[2026-11-13](#2026-11-13-miss-cost-standard-error) |
+
+### Engine counters
+
+| Operation | Value | Measured |
+| --- | --- | --- |
+| Overhead of `engine_stats`, four slots at 262,144 tokens, three ABBA rounds | Prompt rates within 0.3%. Decode 0.995-1.043 times baseline on seven of eight prompts; `long-gen` 0.905 in the series, 1.10 alone. Four writers together 93.9 → 93.3 tokens/s. | <a id="2026-10-25-counters-abba"></a>[2026-10-25](#2026-10-25-counters-abba) |
+| Four slots, 524,288-token pool, two cards | 331 experts per layer at load, 328 at the end (floor 246); 66 CPU misses per row. Engine thread 99.3% busy. Plain steps 67 tokens/s of card time, draft rounds 112-126. | [2026-10-25](#2026-10-25-counters-abba) |
+| Same settings, one card, two runs | 104 experts per layer at load, 101 at the end; 243 CPU misses per row | [2026-10-25](#2026-10-25-counters-abba) |
+| C0ven 0.24.1 with DFlash 2 and three slots, ten `/metrics` samples over 721 s; card power over 200 s | Cards average 126 and 117 W against a 220 W cap. Engine thread 99.7% busy, 8.4% of busy time unaccounted for. CPU wait *estimate*: 10.6 ms per 36.7 ms round from a fit to row count and layers with misses. 1.35 drafts per slot-run, acceptance 0.84. | <a id="2026-11-10-serving-feed"></a>[2026-11-10](#2026-11-10-serving-feed) |
+
+### Routing and requests
+
+| Workload | Result | Measured |
+| --- | --- | --- |
+| Single-sequence replay, 24 layers per card, cache budget of 17,581 experts | The cards serve 89.6% from a static cache and 95.9% with swaps. At three tokens, 26.9% and 46.1% of layers have no miss. | <a id="2026-10-12-expert-hit-rates"></a>[2026-10-12](#2026-10-12-expert-hit-rates) |
+| Prefetching likely misses ([ADR-0011](../adr/0011-cpu-gpu-signalling.md)) | Ten guesses cover 54% of misses. The copies slow card kernels by 5-12%. Decode takes 21.83 → 23.88 ms per token. | <a id="2026-10-14-expert-prefetch"></a>[2026-10-14](#2026-10-14-expert-prefetch) |
+| Four requests sent within 0.1 ms to an idle engine | With no wait, 10 of 51 runs start planning before all four arrive. Late requests wait 0.55-1.78 s longer for a first token. With a wait of up to 2 ms, all four arrive in time in 24 of 24 runs. | <a id="2026-10-17-requests-sent-together"></a>[2026-10-17](#2026-10-17-requests-sent-together) |
+| [Spreading checkpoints](../adr/0051-checkpoints-stay-spread-back-from-each-conversations-end.md) vs least recent use, 37,881 requests from 1,022 sessions | With eight checkpoints, 100.0 M vs 248.4 M prompt tokens read again. Requests that cannot resume at the start of their last turn: 216 vs 4,273. Least recent use with 16 and 64 checkpoints reads 180.8 M and 103.0 M tokens again. | <a id="2026-10-28-checkpoints-spread"></a>[2026-10-28](#2026-10-28-checkpoints-spread) |
+| Same rules, 200 turns of 1,000 tokens, rewrite 42,000 tokens back | 47,000 vs 200,000 tokens read again. At 6,000 tokens back the cost reverses: 11,000 vs 6,000. | [2026-10-28](#2026-10-28-checkpoints-spread) |
+| [Evict only checkpoints that free pages](../adr/0076-an-admission-evicts-only-checkpoints-that-free-pages.md), replay of 695 requests, three slots, 32 checkpoints | A new 228,249-token prompt evicts 19 checkpoints instead of 24. A 99,104-token conversation resumes at 99,099 instead of reading all 104,154 tokens again. Session total: 1,442,259 instead of 1,526,665 prompt tokens read. | <a id="2026-11-10-admission-evictions"></a>[2026-11-10](#2026-11-10-admission-evictions) |
+
+### One B60
+
+| Condition | Result | Measured |
+| --- | --- | --- |
+| IQ3_S on `456823a`, one slot at 262,144 tokens, image encoder and MTP, six fresh servers | 78 experts per layer on the card, 39.7 GiB arena, peak anonymous memory 42.5-43.3 GiB | <a id="2026-10-19-one-card"></a>[2026-10-19](#2026-10-19-one-card) |
+| Arena leaves 5 GiB of free 2 MiB blocks on the host, one slot at 262,144 tokens | Page migrations per run 186,713-1,104,354 → 0. Compaction stalls 98-1,045 → 0. First token on `doc-32k`: 22.89 (21.66-27.80) → 21.60 (21.58-21.65) s. | <a id="2026-11-04-arena-keeps-free-huge-blocks"></a>[2026-11-04](#2026-11-04-arena-keeps-free-huge-blocks) |
+| [Mapped staging buffer](../adr/0065-a-short-chunk-writes-through-a-mapping.md), 137 experts per layer on the card | First token: `long-gen` 0.76 (0.76-0.78) → 0.64 (0.64-0.65) s; `gpqa-1` 1.26 (1.24-1.32) → 1.04 (1.03-1.06) s. Decode unchanged. See [copy costs](#copies-from-the-host). | <a id="2026-11-05-staging-through-a-mapping"></a>[2026-11-05](#2026-11-05-staging-through-a-mapping) |
+| [CPU handles uncached experts picked by up to three rows](../adr/0072-on-one-card-the-cpu-computes-a-short-chunks-rarest-experts.md), same setup | First token against mapped copies alone: `long-gen` 0.65 (0.64-0.65) → 0.48 (0.47-0.49) s; `gpqa-1` 1.04 (1.04-1.05) → 0.81 (0.78-0.83) s. Rounding changes the drafts. Mean KL 0.1799 → 0.1798 (difference −0.0070 to +0.0068 at 95%), top-1 84.12% → 83.68% at 500 prompt tokens. | <a id="2026-11-05-rare-experts-on-the-cpu"></a>[2026-11-05](#2026-11-05-rare-experts-on-the-cpu) |
+| Uncached experts per layer in a 212-row chunk with 137 experts cached | Of 178 uncached experts, 46 serve one row, 27 serve two and 31 serve three or four. | [2026-11-05](#2026-11-05-rare-experts-on-the-cpu) |
+| CPU limit of two, four or six rows, two runs per limit | First token on `long-gen`: 0.50-0.51, 0.54-0.58 and 0.60-0.64 s. On `gpqa-1`: 0.85-0.86, 0.80-0.81 and 0.88-0.90 s. | [2026-11-05](#2026-11-05-rare-experts-on-the-cpu) |
+
+### Results cited by ADR-0056
+
+[ADR-0056](../adr/0056-the-aim-is-the-fastest-performance-on-battlemage.md) cites these earlier
+tests of `doc-4k-qa` on two B60s. Each uses one slot at 262,144 tokens, greedy decoding and
+six fresh servers. The [archived comparison][comparison] gives the other server's settings and results.
+
+[comparison]: https://github.com/avra-m3/c0ven/blob/e2074c773ba2ea74c658b98f2ce5616279c456ba/docs/measurements/MEASUREMENTS.md#against-llamacpp
+
+| Build | Prompt (tokens/s) | Decode (tokens/s) | Measured |
+| --- | ---: | ---: | --- |
+| C0ven 0.5.0, DFlash 2 | 2,072.3 (2,022.5-2,078.0) | 102.24 (89.64-103.03) | <a id="2026-10-27-readme-benchmarks"></a>[2026-10-27](#2026-10-27-readme-benchmarks) |
+| C0ven `fa77070`, MTP | 2,018.6 (2,011.5-2,021.9) | 85.62 (68.15-86.36) | <a id="2026-10-18-against-llama-cpp"></a>[2026-10-18](#2026-10-18-against-llama-cpp) |
+
+## Level Zero on a B60
+
+[LEVEL_ZERO.md](LEVEL_ZERO.md) lists the calls and driver capabilities. These results are for the B60s on
+[the test machine](#the-test-machine).
+
+### Where data moves
+
+| Path | Rate | Measured |
+| --- | --- | --- |
+| Kernel reads from VRAM | 455 GB/s per card, 909.5 GB/s together | <a id="2026-10-11-device-memory"></a>[2026-10-11](#2026-10-11-device-memory) |
+| Kernel reads from one `zeMemAllocHost` allocation in a shared context | 28.3 GB/s per card, about 45 GB/s together | <a id="2026-10-12-host-memory"></a>[2026-10-12](#2026-10-12-host-memory) |
+| Copy engine reads from anonymous memory | 28.4 GB/s on either card, the same as from `zeMemAllocHost` | <a id="2026-10-17-anon-arena-under-reclaim"></a>[2026-10-17](#2026-10-17-anon-arena-under-reclaim) |
+| Kernel writes to the other card's VRAM | 22.2-22.5 GB/s with stores of at least 64 bytes, 1.9 GB/s with one fp16 per work-item | <a id="2026-10-15-prompt-exchange-stores"></a>[2026-10-15](#2026-10-15-prompt-exchange-stores) |
+
+### Memory
+
+| Operation | Value | Measured |
+| --- | --- | --- |
+| Largest single `zeMemAllocDevice` allocation | 24,385,683,456 bytes (22.71 GiB); 23.00 GiB with relaxed limits | [2026-10-11](#2026-10-11-device-memory) |
+| VRAM used by several allocations | 25.31 GB per card. Further allocations spill into system RAM. Sysman reports the free VRAM. | [2026-10-11](#2026-10-11-device-memory) |
+| `zeMemAllocHost` | Exempt from the memory lock limit. The host begins to swap at 26-32 GiB in this test. Importing a 1 GiB anonymous mapping works on the first card but resets the second. | [2026-10-12](#2026-10-12-host-memory) |
+| Free and remap 20 GiB of device memory at the same addresses | 3.0-3.6 ms to free, 159-160 ms to remap. Replaying a list recorded before the free crashes the driver above 16 GiB per card. | <a id="2026-10-16-vram-give-back"></a>[2026-10-16](#2026-10-16-vram-give-back) |
+| Idle process with the runtime and all kernels loaded | 200 MiB of VRAM per card, 127-129 MiB of host RSS | [2026-10-16](#2026-10-16-vram-give-back) |
+| Remap a 2 MB block between the KV pool and expert cache | 60-116 µs (create 32 µs, map 14 µs, unmap 63 µs, destroy 3.6 µs). Recorded lists read the new mapping. Copies reach 197.2-197.4 GB/s through the mapping and 198.0-198.1 GB/s through plain allocations. | [2026-10-20](#2026-10-20-kv-pool-and-expert-cache-share) |
+| Move 2 MB blocks on a separate thread while the card works | 55-84 µs per move. Kernels on the affected range keep 98.8-99.0% of their rate and copies 97.5-98.4%. No faults or wrong reads. | <a id="2026-10-24-block-moves-beside-running-work"></a>[2026-10-24](#2026-10-24-block-moves-beside-running-work) |
+
+### Copies from the host
+
+| Operation | Value | Measured |
+| --- | --- | --- |
+| Copy 330 KB from anonymous memory instead of `zeMemAllocHost` | About 1.3 µs extra per copy. On a 64-token prompt, 17,712 copies per card cost an extra 17-21 ms. Grouping them into about 150 region copies removes the difference. | <a id="2026-10-17-anon-arena-default"></a>[2026-10-17](#2026-10-17-anon-arena-default) |
+| Region copy (`zeCommandListAppendMemoryCopyRegion`) | Half the rate of a plain copy | <a id="2026-10-17-staging-half-downs"></a>[2026-10-17](#2026-10-17-staging-half-downs) |
+| Record a regular copy list with sources in anonymous memory | The runtime uses a user pointer, not shared system USM. It binds each source on recording (21-46 µs per copy) and unbinds it on release (50-89 µs). | [2026-10-17](#2026-10-17-swaps-keep-the-copies) |
+| Copy an expert (1.06 MB) on an immediate list | The CPU can copy while the queue waits on an event. It takes 47.8-56.5 µs with one card active, 49.6-79.0 µs with both. The first copy into a page takes 155-233 µs. The copy engine takes 48.8-48.9 µs with both cards active. | [2026-10-21](#2026-10-21-short-chunk-fetch) |
+| Stage experts on one card with 137 experts cached per layer | Copies take 700 of 806 ms at 79 rows, 1,186 of 1,281 ms at 212 rows and 1,456 of 1,559 ms at 550 rows. | [2026-11-05](#2026-11-05-staging-through-a-mapping) |
+| Copy a 2.05 MB expert through a DMA-BUF mapping on one card | `memcpy` takes 94 µs (22.4 GB/s), an immediate list 123 µs (16.7 GB/s). The runtime returns the same descriptor on each export and closes it in `zeMemFree`. After eviction to host memory the next two writes fault on every page, costing about 0.75 s once. The bytes stay intact. | [2026-11-05](#2026-11-05-staging-through-a-mapping) |
+| Host migrates a 4 KiB page under a copy binding | With VM page faults enabled, the copy engine resets after 1,941 migrations in a 512 MiB loop. With [faults disabled](../adr/0037-the-cards-vms-without-page-faults.md), no reset in 23,518-45,670 migrations. The slowest copy takes 0.076-0.127 s instead of about 0.02 s. | <a id="2026-10-19-vm-fault-mode"></a>[2026-10-19](#2026-10-19-vm-fault-mode) |
+| Disable page faults, two cards, IQ3_S, `doc-4k-qa` | Prompt 2,005.8 → 2,013.6 tokens/s, first token 2.074 → 2.065 s. Decode pauses of 0.3-0.9 s occur in both arms. Without pauses, decode is 85.2 → 85.7 tokens/s. Same text. | <a id="2026-10-19-vm-without-fault-mode-speed"></a>[2026-10-19](#2026-10-19-vm-without-fault-mode-speed) |
+
+### Launches and command lists
+
+| Operation | Value | Measured |
+| --- | --- | --- |
+| Launch 960 small kernels | 1.28 ms individually, 0.83 ms as 48 recorded lists (0.06 ms on the host). Per-token arguments work through memory, mutable lists or indirect launches. | <a id="2026-10-11-launch-cost"></a>[2026-10-11](#2026-10-11-launch-cost) |
+| Read a word of host memory at kernel launch | 0.8 µs. Copying the plan to each card instead cuts a `long-4k` decode step without drafting from 19.00 to 18.62 ms. | <a id="2026-10-16-bf16-products-occupancy"></a>[2026-10-16](#2026-10-16-bf16-products-occupancy) |
+| Launch independent products together on one list | 17.52 → 16.74 ms per decode step | <a id="2026-10-16-decode-launches-together"></a>[2026-10-16](#2026-10-16-decode-launches-together) |
+| Record a list of about 35,000 copies | 45 ms, with 8 ms of waiting when a separate thread records the list | [2026-10-16](#2026-10-16-swaps-and-prompts) |
+| Record all command lists at load | 0.19 s (0.18-0.20 s) | [2026-10-16](#2026-10-16-load-phases) |
+| Exit without driver teardown just after a copy | Copy engine resets at 3 of 30 exits within 2 ms. With the copy loop kept running, 6 of 10 exits reset the engine and one hangs the next process. Normal teardown: 0 resets in 15 exits. | <a id="2026-11-06-copy-engine-stuck-after-exit"></a>[2026-11-06](#2026-11-06-copy-engine-stuck-after-exit) |
+
+### Signals between the CPU and a card
+
+| Operation | Value | Measured |
+| --- | --- | --- |
+| Spinning kernel reads a CPU write to host memory | A system-scope acquire fence before each volatile load sees the write in 100 of 100 trials. An atomic acquire load alone sees it in 21-37. | <a id="2026-10-11-doorbell"></a>[2026-10-11](#2026-10-11-doorbell) |
+| CPU to card and back through a flag in host memory | 4.54 µs median, 5.88 µs p99. Events take about as long. | [2026-10-11](#2026-10-11-doorbell) |
+
+### Between the two cards
+
+| Operation | Value | Measured |
+| --- | --- | --- |
+| Exchange partial sums through host memory at 1-4 tokens | 10.0-10.5 µs per exchange, 0.99-1.03 ms for 96 | <a id="2026-10-12-card-to-card"></a>[2026-10-12](#2026-10-12-card-to-card) |
+| Exchange 2,560 floats per row with one event per exchange | Through host memory: 3.9-5.0 µs at one row, 10.2-10.3 µs at four. Writing directly to the other card: 2.3-3.4 and 5.1-5.2 µs, with exact results. | <a id="2026-10-16-peer-exchange"></a>[2026-10-16](#2026-10-16-peer-exchange) |
+| Replace events with flags in the other card's memory | Over 96 exchanges, flags save 0.20 ms at one row and 0.16 ms at two but cost 0.05 ms more at four. | [2026-10-16](#2026-10-16-peer-exchange-decode) |
+| `p_hc_combine_norm` writes partial sums directly to the other card in 64-byte stores | Prompt rate 2,353.5 → 2,427 tokens/s | [2026-10-15](#2026-10-15-prompt-exchange-stores) |
+| Send mixed activations to the other card, 4,352 rows | 0.61 ms with 128-byte block stores, 11.7 ms with 2-byte stores | <a id="2026-10-17-hc-split"></a>[2026-10-17](#2026-10-17-hc-split) |
+| Split hyper-connections between cards from 2,048 rows | At 4,352 rows, computation takes 0.85 → 0.43 ms, plus 0.61 ms to send. First token on `long-128k`: 53,800 → 51,110 ms. | [2026-10-17](#2026-10-17-hc-split) |
+
+### The clock
+
+| Condition | Value | Measured |
+| --- | --- | --- |
+| Idle card | Near 1,200 MHz. A kernel timed at idle appears 1.7-2 times slower. About 50 ms of work brings the card out of idle. | <a id="2026-10-11-kernel-spike"></a>[2026-10-11](#2026-10-11-kernel-spike) |
+| Decode, Sysman readings every 1.17 ms | 2,400 MHz in 99.74-100% of samples, with no throttling | <a id="2026-10-16-gpu-clock-in-decode"></a>[2026-10-16](#2026-10-16-gpu-clock-in-decode) |
+
+### What the driver reports
+
+| Property | Value | Measured |
+| --- | --- | --- |
+| Queues and contexts | One context holds both cards. Each has one copy engine at queue group ordinal 1. | <a id="2026-10-11-level-zero-report"></a>[2026-10-11](#2026-10-11-level-zero-report) |
+| Host memory atomics | `ATOMIC` but no `CONCURRENT_ATOMIC` | [2026-10-11](#2026-10-11-level-zero-report) |
+| Matrix and dot-product units | DPAS and DP4A flags set | [2026-10-11](#2026-10-11-level-zero-report) |
+| PCIe link speed through Sysman | not reported | [2026-10-11](#2026-10-11-level-zero-report) |
+
+## Kernels on a B60
+
+The model runs below use Flash-Next IQ3_S and [OpenCL C kernels](../adr/0003-kernel-language.md).
+
+### Decode kernels (1-4 rows)
+
+| Operation | Result | Measured |
+| --- | --- | --- |
+| Prototype products at one token | Experts read 257-344 GB/s, dense products 370-421 GB/s. The [runs layout](../spec/QUANT_FORMATS.md#wide-loads-a-layout-with-quants-in-one-run-and-scales-in-another) is faster than the file layout: 3.6× on IQ2_S, 4.8× on IQ3_S, 3.2× on IQ4_NL and 8.8× on Q6_K. | [2026-10-11](#2026-10-11-kernel-spike) |
+| Fastest lane counts per row in the prototype | 16 for IQ2_S and IQ3 gate and up, 8 for IQ4_XS and Q6_K, 4 for 640-value down rows | [2026-10-11](#2026-10-11-kernel-spike) |
+| FP32 products, eight types | [Relative error](../TESTING.md#tolerances) 1.0e-7 to 1.4e-7 against the CPU reference | [2026-10-11](#2026-10-11-kernel-spike) |
+| Teacher-forced greedy decode against llama.cpp on two cards, reference prompts up to 512 tokens | 1,044 of 1,063 positions agree (98.21%) | <a id="2026-10-14-decode-expert-kernels"></a>[2026-10-14](#2026-10-14-decode-expert-kernels) |
+| Subtract bytes in 32-bit words in `sub_bytes` | Q6_K loop: 299 to 187 instructions. Decode of `doc-4k-qa` without drafting: 17.34 → 17.255 ms per token, ranges overlap. | <a id="2026-10-15-sub-bytes-words"></a>[2026-10-15](#2026-10-15-sub-bytes-words) |
+| Split K in 8 instead of 16 for the hyper-connection down product | 19.1 → 18.1 µs at one row. Greedy agreement changes to 1,041 of 1,063. | <a id="2026-10-15-hc-down-split"></a>[2026-10-15](#2026-10-15-hc-down-split) |
+| [Correctly rounded FP32 division and square root](../adr/0052-kernels-round-divides-and-sqrt-correctly.md) | Without the compiler option, 4.7% of `x / 127` and 8.2% of `sqrt(x)` differ from correct rounding over 16.8 million inputs. Of a million Q8_0 blocks, 4.3% differ from ggml. With the option, all match. | <a id="2026-10-27-divide-sqrt-rounding"></a>[2026-10-27](#2026-10-27-divide-sqrt-rounding) |
+| Same option, `greedy_test` and `doc-4k-qa` | Agreement 843 → 847 of 861 (843 → 844 with 512-token chunks). Decode 15.62 → 15.69 ms per token, prompt 2,967 → 2,957 tokens/s. | [2026-10-27](#2026-10-27-divide-sqrt-rounding) |
+
+### Prompt kernels (chunks of up to 4,352 rows)
+
+| Operation | Result | Measured |
+| --- | --- | --- |
+| FP16 products on XMX and DeltaNet, 64 sampled outputs | [Relative error](../TESTING.md#tolerances) 1e-7 to 3e-4 against the CPU reference | [2026-10-13](#2026-10-13-design-inputs) |
+| Prompt router, one sub-group per token | `doc-4k-qa` (4,159 tokens): 987 → 29.3 µs per launch, 2,087 → 2,135 tokens/s | <a id="2026-10-15-prompt-router"></a>[2026-10-15](#2026-10-15-prompt-router) |
+| `p_moe_scatter` scatters each row once instead of gathering expert activations | 2.74 → 2.03 ms | <a id="2026-10-15-prompt-moe-scatter"></a>[2026-10-15](#2026-10-15-prompt-moe-scatter) |
+| `p_moe_scatter` uses sub-group block reads and writes | 2.02 → 0.77-0.79 ms (271-276 GB/s) | <a id="2026-10-15-prompt-moe-scatter-blocks"></a>[2026-10-15](#2026-10-15-prompt-moe-scatter-blocks) |
+| `dequant_f16` packs words and writes whole lines | 246-501 → 50-113 µs | <a id="2026-10-15-prompt-dequant-stores"></a>[2026-10-15](#2026-10-15-prompt-dequant-stores) |
+| BF16 products, four-token tiles for short K or N | Down 1,129 → 884 µs, up 955 → 783-803 µs. Same bits. | <a id="2026-10-15-prompt-gemm-tiles"></a>[2026-10-15](#2026-10-15-prompt-gemm-tiles) |
+| Process weights larger than L2 in bands of rows | QKV 2.20 → 1.86 ms, PLE keys 7.66 → 3.82 ms. No gain for weights that fit in L2. | <a id="2026-10-15-prompt-gemm-bands"></a>[2026-10-15](#2026-10-15-prompt-gemm-bands) |
+| Low-rank down product, tiles of 32 tokens by 32 rows | 0.911-0.917 → 0.775-0.782 ms at 4,352 rows. Slower at 256 rows or fewer. | <a id="2026-10-17-hc-lowrank"></a>[2026-10-17](#2026-10-17-hc-lowrank) |
+| Expert gate and up, one load of the shared fields per block | IQ2_S 7.27 → 5.66 ms, IQ3_S 7.15 → 5.74 ms | <a id="2026-10-15-prompt-expert-block-fields"></a>[2026-10-15](#2026-10-15-prompt-expert-block-fields) |
+| Expert down, early loads with block writes and half tiles | IQ4_NL 3.59 → 2.84 ms, Q2_0 2.97 → 2.62 ms | <a id="2026-10-15-prompt-expert-down"></a>[2026-10-15](#2026-10-15-prompt-expert-down) |
+| Streamed experts, 4-byte aligned loads instead of 2-byte loads on one card | For a 4,352-row chunk, gate and up take 595.3-595.5 → 550.9-551.2 ms, down 299.1-299.2 → 246.9-247.1 ms. Same bits. | <a id="2026-11-06-file-layout-wide-loads"></a>[2026-11-06](#2026-11-06-file-layout-wide-loads) |
+| Gated DeltaNet, one loop and one barrier per token | 2.60 → 2.46 ms. Changing the order of the sums reduces greedy agreement. | <a id="2026-10-15-prompt-gdn-fused-loop"></a>[2026-10-15](#2026-10-15-prompt-gdn-fused-loop) |
+
+### The kernel tests' random blocks
+
+`qgemm_test` checks `silu(gate) * up` on standard normal activations. Its FP16 output overflows from 65,520.
+The CPU reference uses ggml to decode the weights and double precision for the products. For the file samples,
+it uses expert 7 from the first layer of each type in IQ3_S and UD-IQ4_XS.
+
+| Input | Largest absolute reference value by type | Measured |
+| --- | --- | --- |
+| Random bytes with FP16 scale exponents from −6 to −2 | 16 of 18 types overflow, with peaks up to 1.96e9 | <a id="2026-11-02-random-blocks"></a>[2026-11-02](#2026-11-02-random-blocks) |
+| `test::random_blocks`, each term limited to `2^-5` through `2^-2` | 36.8 to 596 across 19 types, no overflow in 38,400 values per type. Largest absolute weight 0.25 to 0.496. | [2026-11-02](#2026-11-02-random-blocks) |
+| Sampled expert weights | 3.10 to 5.81, no overflow. Largest absolute weight 0.0718 to 0.429. | [2026-11-02](#2026-11-02-random-blocks) |
+
+## The host
+
+### CPU costs
+
+| Operation | Value | Measured |
+| --- | --- | --- |
+| ggml expert products | The i-quants reach 5.0-5.7 GB/s per core and 40-44 GB/s on 16 cores. IQ4_XS and IQ4_NL reach about 50 GB/s on 8 cores. Q2_0 uses scalar code at 2.3 GB/s per core. | <a id="2026-10-11-cpu-bar"></a>[2026-10-11](#2026-10-11-cpu-bar) |
+| One expert miss per layer with ggml in a simulated decode step | 88-95 µs median. A competing RAM load slows CPU work by 1.6-2.2 times. | [2026-10-13](#2026-10-13-design-inputs) |
+| CPU time for a layer with misses | 20-25 µs plus 60-62 µs per distinct expert and 19-25 µs per additional row for that expert | <a id="2026-10-16-cpu-answer-per-layer"></a>[2026-10-16](#2026-10-16-cpu-answer-per-layer) |
+| Card 0 waiting for the CPU in `long-4k` decode | 2.89, 4.31, 6.09 and 8.11 ms per step at 1, 2, 3 and 4 rows | [2026-10-16](#2026-10-16-cpu-answer-per-layer) |
+| [Decode missed weights once for all rows](../adr/0040-multi-row-dots-for-the-cpus-misses.md) instead of once per row in ggml | On one core with a 640 × 2,560 matrix, IQ2_S, IQ3_XXS and IQ3_S products run 1.72-1.78× faster at two rows, 2.22-2.35× at three, 2.35-2.66× at four. IQ4_NL down (2,560 × 640): 1.15×, 1.27×, 1.39×. Across eleven prompts, decode gains 2.4-2.6% in two pairs of runs with identical tokens. | <a id="2026-10-19-multi-row-misses"></a>[2026-10-19](#2026-10-19-multi-row-misses) |
+| Workers polling for 5 ms between jobs on a busy host, `doc-4k-qa` | The p90 decode step takes 20.45 ms, against 19.30 ms with sleeping workers. | <a id="2026-10-15-cpu-miss-path"></a>[2026-10-15](#2026-10-15-cpu-miss-path) |
+| Submit a recorded list of 48 kernels, two runs on card 0 | Python 3.14.4 via `ctypes`: 1.73-2.30 µs, C++: 1.15-1.55 µs. Setting one argument via `ctypes` takes 0.30-0.54 µs. | [2026-10-13](#2026-10-13-design-inputs) |
+
+### Memory pressure and model reads
+
+| Operation | Value | Measured |
+| --- | --- | --- |
+| Allocate host memory in 256 KiB pieces with 51.5-55.2 GiB available | Free 2 MiB blocks run out after about 12 GiB. The host starts swapping at about 25 GiB. | [2026-10-13](#2026-10-13-design-inputs) |
+| First miss on untouched arena pages | 268 µs with about 60 major faults, against 88 µs after touching each page at load | <a id="2026-10-15-arena-touch"></a>[2026-10-15](#2026-10-15-arena-touch) |
+| Decode under memory pressure | 0.3-9 s per step, about 60 major faults per expert. Releasing the file's page cache removes most faults. | <a id="2026-10-14-decode-stalls"></a>[2026-10-14](#2026-10-14-decode-stalls) |
+| `xe` evicts 12.2 GB of host buffers | Decode stalls for 6.92 s and 2.75 s. The next 5,415 steps incur 566,270 major faults. | <a id="2026-10-17-decode-stalls-eviction"></a>[2026-10-17](#2026-10-17-decode-stalls-eviction) |
+| Read 54.8 GB into the page cache during decode | Worst step 48.1 ms with an anonymous arena, 5.75 s with the driver's arena. Same tokens. | [2026-10-17](#2026-10-17-anon-arena-under-reclaim) |
+| Read the first GGUF shard with `O_DIRECT` | 6.49-6.64 GB/s on a quiet host with 8 threads reading 1 MiB each. Rearranging expert weights with `to_runs` on 16 threads reaches 12.26-13.04 GB/s. | <a id="2026-10-16-load-read-rates"></a>[2026-10-16](#2026-10-16-load-read-rates) |
+| Read 66,544 n-gram rows for `doc-4k-qa` with an empty page cache | 31.2 ms with 256 threads, 33.6 ms with 128. Linux AIO takes 76.9-84.8 ms. | <a id="2026-10-15-ngram-gather"></a>[2026-10-15](#2026-10-15-ngram-gather) |
+| N-grams in RAM (22 GiB free) versus in the file. First load, two cards, one slot, 255,017-token prompt | Time to first token 230.83 (220.45-233.38) → 119.49 (119.30-119.53) s. Page migrations: 4.32-5.65 M → 0. Pages swapped out: 68,655-250,153 → 0. Failures: 2 of 4 → 0 of 4. | <a id="2026-11-04-ngram-room"></a>[2026-11-04](#2026-11-04-ngram-room) |
+| File-backed n-grams, C0ven 0.20.0, two cards, 3 slots at 262,144, `--hugepages` | The 17.14 GiB arena leaves 17 of 36 reserved 1 GiB pages free. The cache of 1,048,576 rows serves 77% of requests for rows, leaving about 2,860 SSD reads/s at 76 µs each. | <a id="2026-11-08-ngram-cache-in-file"></a>[2026-11-08](#2026-11-08-ngram-cache-in-file) |
