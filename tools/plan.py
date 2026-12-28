@@ -10,12 +10,13 @@ committed tensor table; the default is the Flash-Next IQ3_S table.
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from pathlib import Path
 
 import protocol
 from engine.api.mock import CARD_MEMORY
-from engine.memory_plan import PlanError, PlanOptions
-from engine.process import architecture, model_module
+from engine.memory_plan import PlanOptions
+from engine.process import add_component_args, architecture, component_paths, model_module
 
 ARCH = "qwen4exp"
 """The architecture of the committed tensor table, planned when no --model is given."""
@@ -31,9 +32,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument(
         "--kv-tokens", type=protocol.tokens, default=0, help="the KV pool the slots share; default: slots x context"
     )
+    add_component_args(p)
     args = p.parse_args(argv)
-    arch = architecture(args.model, args.arch) if args.model is not None else (args.arch or ARCH)
-    setup = model_module(arch)
     options = PlanOptions(
         usable_vram=CARD_MEMORY,
         slots=args.slots,
@@ -42,10 +42,12 @@ def main(argv: list[str] | None = None) -> int:
         kv_tokens=args.kv_tokens,
     )
     try:
-        draft = setup.draft_dir(args.model, cards=options.cards) if args.model is not None else None
-        _, plan = setup.open_config(args.model, options, draft=draft)
-    except PlanError as exc:
-        print(f"does not fit: {exc}")
+        arch = architecture(args.model, args.arch) if args.model is not None else (args.arch or ARCH)
+        setup = model_module(arch)
+        draft, vision = component_paths(setup, args.model, options.cards, args)
+        _, plan = setup.open_config(args.model, replace(options, vision=vision is not None), draft=draft)
+    except (OSError, ValueError) as exc:
+        print(f"cannot plan: {exc}")
         return 1
     width = max(len(name) for name, _ in plan.rows())
     for name, value in plan.rows():

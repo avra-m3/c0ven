@@ -6,9 +6,14 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 import pytest
 
+from engine.memory_plan import GIB
+from engine.models import ModelSetup
+from engine.models.nemochonk import setup as nano
+from engine.models.nemochonk.tensors import _NANO, TensorTable  # pyright: ignore[reportPrivateUsage]
 from tests.helpers import write_gguf
 from tools.plan import main
 
@@ -71,3 +76,66 @@ def test_arch_does_not_override_a_file(tmp_path: Path):
     write_gguf(path, "qwen4exp")
     with pytest.raises(SystemExit, match="expected qwen4exp"):
         main(["--model", str(path), "--arch", "qwen4"])
+
+
+def test_planner_uses_server_component_selection(tmp_path: Path) -> None:
+    model = tmp_path / "text.gguf"
+    setup = Mock(spec=ModelSetup)
+    setup.draft_dir.return_value = tmp_path / "mtp.gguf"
+    setup.vision_file.return_value = tmp_path / "mmproj.gguf"
+    setup.draft_dir.return_value.touch()
+    setup.vision_file.return_value.touch()
+    setup.open_config.return_value = None, Mock(rows=lambda: [("total", "1")])
+    with patch("tools.plan.model_module", return_value=setup), patch("tools.plan.architecture", return_value="test"):
+        base = ["--model", str(model)]
+        assert main(base) == 0
+        setup.draft_dir.assert_called_once_with(model, None, cards=2)
+        setup.vision_file.assert_called_once_with(model)
+        assert setup.open_config.call_args.args[1].vision
+        assert setup.open_config.call_args.kwargs["draft"] == tmp_path / "mtp.gguf"
+
+        setup.reset_mock()
+        encoder, custom = tmp_path / "encoder", tmp_path / "custom"
+        encoder.mkdir()
+        custom.mkdir()
+        explicit = [*base, "--vision", str(encoder), "--draft-dir", str(custom)]
+        assert main(explicit) == 0
+        assert setup.open_config.call_args.args[1].vision
+        assert setup.open_config.call_args.kwargs["draft"] == custom
+        disabled = [*base, "--vision", "missing", "--draft-dir", "absent", "--no-vision", "--no-draft"]
+        assert main(disabled) == 0
+        assert not setup.open_config.call_args.args[1].vision
+        assert setup.open_config.call_args.kwargs["draft"] is None
+        setup.draft_dir.assert_not_called()
+        setup.vision_file.assert_not_called()
+
+
+@pytest.mark.parametrize("flag", ["--vision", "--draft-dir"])
+def test_missing_component_is_a_file_error(flag: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    model, missing = tmp_path / "nano.gguf", tmp_path / "missing"
+    write_gguf(model, "nemochonk")
+    disable_other = "--no-draft" if flag == "--vision" else "--no-vision"
+    assert main(["--model", str(model), flag, str(missing), disable_other]) == 1
+    message = capsys.readouterr().out
+    assert str(missing) in message
+    assert "does not fit" not in message
+
+
+def test_nano_projector_adds_host_working_memory(tmp_path: Path):
+    model = tmp_path / "nano.gguf"
+    write_gguf(model, "nemochonk")
+    projector = tmp_path / "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+    table = TensorTable((model,), (), {**_NANO, "max_position_embeddings": 1048576})
+    args = ["--model", str(model), "--context", "4096", "--no-draft"]
+    with (
+        patch.object(nano, "read_table", return_value=table),
+        patch("engine.models.nemochonk.memory._expert_sizes", return_value=(3_342_336, 3_342_336 + 4 * 4096)),
+        patch.object(nano, "memory_plan", wraps=nano.memory_plan) as plan,
+    ):
+        assert main(args) == 0
+        baseline = plan.call_args.args[1].host_working
+        projector.touch()
+        assert main(args) == 0
+        assert plan.call_args.args[1].host_working == baseline + 4 * GIB
+        assert main([*args, "--no-vision"]) == 0
+        assert plan.call_args.args[1].host_working == baseline
