@@ -121,7 +121,7 @@ and [Apache 2.0 for Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B/tree/849378
 | Long-position references: `long-set.jsonl`, `flash-next-long-bf16.bin` and `qwen4-long-bf16.bin` | committed, `reference/long/` ([REFERENCE_OUTPUTS.md](measurements/REFERENCE_OUTPUTS.md#the-long-position-references)) | `tools.check_long`, `kl_test --long` |
 | Flash-Next encoder rows | `reference/vision` | CMake; the runner accepts `FLASH_REF_DIR/vision` after checking the pins |
 | Qwen4 encoder rows | `reference/qwen4/vision` in the checkout | absolute path from CMake |
-| The model | the machine, `/models` in the container ([MODEL_FILES.md](MODEL_FILES.md)) | `FLASH_MODEL_DIR`, default `/models` |
+| The model | the machine, `/models` in the container ([MODEL_FILES.md](MODEL_FILES.md)) | `FLASH_MODEL_DIR`, default `/models`. Set `NGRAM_TEST_HUGE=1` for `ngram_test` to require reserved huge pages for the whole table, rounded up to GiB |
 | [Nano image projector](MODEL_FILES.md#nemochonk-nano) | indexed checkpoint or ggml-org mmproj; headers only | `FLASH_NANO_DIR` or `FLASH_NANO_MMPROJ` for `nemochonk_projector_test` |
 | NemoChonk Nano's checkpoint | the machine ([what it holds](model/nemochonk_inventory.md)) | `FLASH_NANO_DIR`; without it the tests that need it skip |
 | DeepSeek-V4.1-Flash's first GGUF shard, for `tests/end_to_end/deepseek41/` | the machine | `DEEPSEEK41_MODEL_DIR`, no default |

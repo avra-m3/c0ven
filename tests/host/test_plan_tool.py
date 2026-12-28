@@ -23,6 +23,19 @@ def test_without_a_model_the_committed_table_is_planned(capsys: pytest.CaptureFi
     assert "experts cached" in capsys.readouterr().out
 
 
+def test_planner_shows_cold_experts_for_an_ordinary_ram_cap(capsys: pytest.CaptureFixture[str]):
+    assert main(["--context", "65536", "--ram-max", "12", "--kv-resident", "32k"]) == 0
+    report = capsys.readouterr().out
+    assert "SSD tier, experts a layer" in report
+    assert "SSD staging ring" in report
+
+
+@pytest.mark.parametrize("amount", ["0", "-1", "nan", "inf", str(1 << 34)])
+def test_ram_max_must_fit_bytes(amount: str):
+    with pytest.raises(SystemExit):
+        main(["--ram-max", amount])
+
+
 def test_the_architecture_is_the_model_files(tmp_path: Path):
     write_gguf(tmp_path / "m-00001-of-00002.gguf", "testarch")
     with pytest.raises(SystemExit, match="'testarch' is not supported"):

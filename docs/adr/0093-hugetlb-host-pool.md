@@ -1,6 +1,7 @@
 # ADR-0093: central huge-page host pool for arena, n-gram, streamed KV, and checkpoints
 
 **Status:** draft. 2026-12-15. Supersedes item 7 of [ADR-0070](0070-the-ngram-table-takes-the-huge-pages-the-arena-leaves.md).
+Item 2 in part superseded by [ADR-0132](0132-streamed-kv.md).
 **Revisit when:** Level Zero can import `MAP_HUGETLB` mappings on two cards without resetting a device, or a new large host-resident pool is added outside `HostPool`.
 
 ## Context

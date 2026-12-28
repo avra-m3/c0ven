@@ -1,6 +1,7 @@
 # ADR-0008: an 8-bit KV cache at full context, streamed to RAM
 
 **Status:** accepted, 2026-10-09.
+Item 3 superseded by [ADR-0132](0132-streamed-kv.md).
 **Revisit when:** host memory cannot be pinned at the sizes KV streaming needs
 ([host memory record](../measurements/MEASUREMENTS.md#2026-10-12-host-memory)). The fallback would shorten the
 context, which conflicts with decision 2.
