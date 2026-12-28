@@ -96,6 +96,8 @@ def _user_content(content: object, what: str, images: list[bytes]) -> str | list
                 except ImageError as exc:
                     raise BadRequest(f"{what}: {exc}") from None
                 items.append({"type": "image"})
+            case "input_audio":
+                raise BadRequest(f"{what}: input_audio is unavailable; this model has no audio encoder weights")
             case kind:
                 raise BadRequest(f"{what}: only text and input_image parts are supported, not {kind!r}")
     return items
