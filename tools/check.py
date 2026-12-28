@@ -1297,11 +1297,11 @@ class Check:
             elif path.is_file():
                 try:
                     qwen_family.read_draft_shapes(path, engine.model, engine.table_cache)
-                    shards = qwen_family.file_table(engine.model, engine.table_cache).shard_paths
-                    pins = _draft_pins(args.test_profile, "embedded")
+                    shards = qwen_family.file_table(path, engine.table_cache).shard_paths
+                    pins = _draft_pins(args.test_profile, "gguf")
                     for shard in shards:
                         if shard.name not in pins:
-                            raise Stop(f"--draft-dir: unpinned embedded MTP shard: {shard}")
+                            raise Stop(f"--draft-dir: unpinned MTP GGUF shard: {shard}")
                         _verify_model_file(shard, pins[shard.name], digests)
                 except (OSError, ValueError) as exc:
                     raise Stop(f"--draft-dir: {path}: {exc}") from exc

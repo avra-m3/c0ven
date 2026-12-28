@@ -16,7 +16,7 @@ int main() {
     fs::resize_file(dir / name, words * 2);
   };
   constexpr uint32_t e = 2048, streams = 4, h = streams * e, lr = 256, heads = 16, kv = 2, d = 256;
-  constexpr uint32_t experts = 256, ff = 512, vocab = 248320;
+  constexpr uint32_t experts = 383, ff = 512, vocab = 248320;
   raw("mtp.pre_fc_norm_embedding.weight", e);
   raw("mtp.pre_fc_norm_hidden.weight", h);
   raw("mtp.fc_embedding.weight", e * e);
@@ -53,7 +53,7 @@ int main() {
   target.idx_block = 4;
   target.used = 8;
   target.ff = ff;
-  target.experts = experts;
+  target.experts = 256;
   target.vocab = vocab;
   std::map<std::string, engine::GgufTensor> tensors;
   for (const char *name : {"token_embd.weight", "output.weight"}) tensors[name].shape = {e, vocab};
@@ -66,12 +66,12 @@ int main() {
     EXPECT(s.slot_bytes == 1769472 / cards && s.kv_cell_bytes == 544 / cards, "incorrect expert or KV layout");
   }
 
-  raw(mlp + "gate.weight", 512 * e);
+  raw(mlp + "gate.weight", 7 * e);
   try {
     bind();
-    EXPECT(false, "accepted an MTP router with no Qwen4 kernel");
+    EXPECT(false, "accepted fewer experts than the head routes to");
   } catch (const std::runtime_error &error) {
-    EXPECT(std::string(error.what()).find("512") != std::string::npos, "wrong router error: %s", error.what());
+    EXPECT(std::string(error.what()).find("below expert_used_count") != std::string::npos, "wrong router error: %s", error.what());
   }
   fs::remove_all(dir);
 

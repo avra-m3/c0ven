@@ -12,6 +12,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "step.h"
 #include "util/json.h"
 
 namespace engine::shared {
@@ -47,10 +48,40 @@ bool readable(const std::string &path) { return ::access(path.c_str(), R_OK) == 
 
 }  // namespace
 
+uint32_t DflashShape::splits() const {
+  // Attention scores one cell per pair of work-items. Keep the window intact while appending a block.
+  const uint32_t cells = head_dim / 2;
+  return (sliding_window + STEP_MAX_RUN + cells - 1) / cells;
+}
+
+uint32_t DflashShape::tile_heads() const {
+  const uint32_t group = heads / kv_heads;
+  uint32_t tile = DRAFT_TILE_HEADS;
+  while (group % tile) --tile;
+  return tile;
+}
+
 void DflashShape::validate() const {
   if (!layers || !embd || !heads || !kv_heads || !head_dim || !ff || !conv_group_size || !sliding_window ||
       !(rope_base > 0.0f) || !(rms_norm_eps > 0.0f))
     throw std::runtime_error("DFlash 2 shape has an invalid zero dimension");
+  if (!std::isfinite(rope_base) || !std::isfinite(rms_norm_eps))
+    throw std::runtime_error("DFlash 2 RoPE base and epsilon must be finite");
+  if (bool(selector_rank) != bool(selector_top_k) || selector_top_k > target_vocab || selector_rank > embd)
+    throw std::runtime_error("DFlash 2 invalid candidate selector dimensions");
+  if (heads % kv_heads)
+    throw std::runtime_error("DFlash 2 requires whole query groups per KV head");
+  if (head_dim % 32 || head_dim > DRAFT_MAX_HEAD_DIM)
+    throw std::runtime_error("DFlash 2 head_dim must be a multiple of 32 up to " + std::to_string(DRAFT_MAX_HEAD_DIM));
+  if (embd % 64 || ff % 32)
+    throw std::runtime_error("DFlash 2 requires hidden_size divisible by 64 and intermediate_size divisible by 32");
+  if (layers > UINT32_MAX / embd || embd > UINT32_MAX / 4 || ff > UINT32_MAX / 2 ||
+      uint64_t(head_dim) * (heads + 2ull * kv_heads) > UINT32_MAX)
+    throw std::runtime_error("DFlash 2 row width exceeds 32 bits");
+  if (sliding_window < STEP_MAX_RUN || sliding_window > UINT32_MAX - STEP_MAX_RUN - head_dim)
+    throw std::runtime_error("DFlash 2 sliding_window cannot hold the draft block or overflows its ring");
+  if (splits() > UINT32_MAX / (head_dim + 2))
+    throw std::runtime_error("DFlash 2 split stride exceeds 32 bits");
   if (embd % conv_group_size != 0)
     throw std::runtime_error("DFlash 2 embd is not divisible by conv_group_size");
   if (conv_kernel_size != 2)
@@ -60,7 +91,7 @@ void DflashShape::validate() const {
 }
 
 void DflashShape::validate_cards(uint32_t cards) const {
-  if (!cards || heads % cards || kv_heads % cards || ff % cards)
+  if (!cards || heads % cards || kv_heads % cards || ff % cards || (ff / cards) % 32)
     throw std::runtime_error("DFlash 2 does not split over these cards");
 }
 
@@ -124,7 +155,17 @@ DflashFile::DflashFile(const std::string &dir, const DflashShape &expected)
       if (overflow || elems > UINT64_MAX / 2 || elems * 2 != nbytes)
         fail(name + " byte length does not match BF16 shape");
     }
-    ranges_.emplace(name, Range{payload_base + begin, payload_base + end, dtype_j.string});
+    std::string key = name;
+    if (name.starts_with("candidate_selector.")) {
+      if (name == "candidate_selector.predecessor_codebook.weight" ||
+          name == "candidate_selector.successor_codebook.weight")
+        key.resize(key.size() - 7);
+      if (!expected.selector_rank || dtype_j.string != "BF16" || ranges_.contains(key) ||
+          (key != "candidate_selector.hidden_projection.weight" &&
+           key != "candidate_selector.predecessor_codebook" && key != "candidate_selector.successor_codebook"))
+        fail("incompatible DFlash 2 tensor " + name);
+    }
+    ranges_.emplace(key, Range{payload_base + begin, payload_base + end, dtype_j.string});
   }
 
   auto check = [&](const std::string &name, uint32_t rows, uint32_t cols) {
@@ -155,6 +196,17 @@ DflashFile::DflashFile(const std::string &dir, const DflashShape &expected)
     err << ", required [" << rows << ',' << cols << ']';
     fail(err.str());
   };
+  if (expected.selector_rank) {
+    for (const std::string name : {"candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook",
+                                   "candidate_selector.hidden_projection.weight"}) {
+      if (!ranges_.contains(name)) fail("missing " + name);
+      if (name.ends_with(".weight")) {
+        check(name, expected.selector_rank, expected.embd);
+      } else {
+        check(header.find(name) ? name : name + ".weight", expected.target_vocab, expected.selector_rank);
+      }
+    }
+  }
   check("fc.weight", expected.embd, expected.feat_dim());
   for (uint32_t l = 0; l < expected.layers; l++) {
     const std::string p = "layers." + std::to_string(l) + ".";
@@ -219,8 +271,7 @@ bool is_dflash_dir(const std::string &dir) {
   return false;
 }
 
-DflashConfig read_dflash_config(const std::string &dir, const DflashShape &expected) {
-  expected.validate();
+DflashConfig read_dflash_config(const std::string &dir) {
   const std::string path = dir + "/" + kDflashConfigFile;
   std::ifstream f(path);
   if (!f) throw std::runtime_error(path + " is missing");
@@ -231,27 +282,33 @@ DflashConfig read_dflash_config(const std::string &dir, const DflashShape &expec
   const Json &rope = config.at("rope_parameters");
   if (rope.kind != Json::Kind::Object) throw std::runtime_error(path + ": rope_parameters must be an object");
 
-  auto check_eq = [&](const Json &obj, const char *key, double want) {
-    if (require_number(obj, key, path) != want)
-      throw std::runtime_error(path + ": " + key + " differs from the compiled drafter");
+  auto dimension = [&](const Json &obj, const char *key) {
+    const uint64_t n = require_uint(obj, key, path);
+    if (!n || n > UINT32_MAX) throw std::runtime_error(path + ": invalid dimension " + key);
+    return static_cast<uint32_t>(n);
   };
-  if (require_number(config, "hidden_size", path) != expected.embd)
-    throw std::runtime_error(path + ": unsupported DFlash 2 hidden_size");
-  check_eq(config, "num_hidden_layers", expected.layers);
-  check_eq(config, "num_attention_heads", expected.heads);
-  check_eq(config, "num_key_value_heads", expected.kv_heads);
-  check_eq(config, "head_dim", expected.head_dim);
-  check_eq(config, "intermediate_size", expected.ff);
-  check_eq(config, "sliding_window", expected.sliding_window);
-  if ((float)require_number(config, "rms_norm_eps", path) != expected.rms_norm_eps)
-    throw std::runtime_error("DFlash 2's rms_norm_eps differs from this build's");
-  check_eq(rope, "rope_theta", expected.rope_base);
-  check_eq(df, "block_size", expected.block_size);
-  check_eq(df, "conv_group_size", expected.conv_group_size);
-  check_eq(df, "conv_kernel_size", expected.conv_kernel_size);
-
   DflashConfig out{};
-  out.shape = expected;
+  auto &s = out.shape;
+  s.layers = dimension(config, "num_hidden_layers");
+  s.embd = dimension(config, "hidden_size");
+  s.heads = dimension(config, "num_attention_heads");
+  s.kv_heads = dimension(config, "num_key_value_heads");
+  s.head_dim = dimension(config, "head_dim");
+  s.ff = dimension(config, "intermediate_size");
+  s.sliding_window = dimension(config, "sliding_window");
+  s.rms_norm_eps = (float)require_number(config, "rms_norm_eps", path);
+  s.rope_base = (float)require_number(rope, "rope_theta", path);
+  s.block_size = dimension(df, "block_size");
+  s.conv_group_size = dimension(df, "conv_group_size");
+  s.conv_kernel_size = dimension(df, "conv_kernel_size");
+  if (config.find("vocab_size")) s.target_vocab = dimension(config, "vocab_size");
+  if (const auto *n = config.find("num_target_layers"); n && n->kind != Json::Kind::Null)
+    s.target_layers = dimension(config, "num_target_layers");
+  if (df.find("selector_rank") || df.find("selector_top_k")) {
+    s.selector_rank = dimension(df, "selector_rank");
+    s.selector_top_k = dimension(df, "selector_top_k");
+  }
+  s.validate();
   const uint64_t mask = require_uint(df, "mask_token_id", path);
   if (mask > INT32_MAX) throw std::runtime_error(path + ": mask_token_id must fit in int32_t");
   out.mask_token = static_cast<int32_t>(mask);
@@ -263,13 +320,13 @@ DflashConfig read_dflash_config(const std::string &dir, const DflashShape &expec
     if (mode->kind != Json::Kind::String) throw std::runtime_error(path + ": tap_mode must be a string");
     out.tap_mode = mode->string;
   }
-  if (expected.target_vocab) check_eq(config, "vocab_size", expected.target_vocab);
-  if (expected.target_layers) check_eq(config, "num_target_layers", expected.target_layers);
+  if (s.block_size < STEP_MAX_RUN || (!out.is_causal && s.block_size != STEP_MAX_RUN))
+    throw std::runtime_error(path + ": incompatible DFlash 2 block_size");
   const Json &targets = df.at("target_layer_ids");
-  if (targets.kind != Json::Kind::Array || targets.array.size() != expected.layers)
+  if (targets.kind != Json::Kind::Array || targets.array.size() != s.layers)
     throw std::runtime_error(path + ": target_layer_ids is not one layer for each of its own");
-  out.target_layer_ids.resize(expected.layers);
-  for (uint32_t k = 0; k < expected.layers; k++) {
+  out.target_layer_ids.resize(s.layers);
+  for (uint32_t k = 0; k < s.layers; k++) {
     uint64_t layer = 0;
     if (!is_exact_uint(targets.array[k], layer) || layer >= UINT32_MAX || (k && layer <= out.target_layer_ids[k - 1]))
       throw std::runtime_error(path + ": target_layer_ids must be increasing non-negative integers");

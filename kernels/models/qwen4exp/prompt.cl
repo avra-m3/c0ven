@@ -21,10 +21,9 @@
 #include "step.h"
 #include "topk.h"
 
-#define RT_EXPERTS Q_EXPERTS
 #define RT_USED Q_USED
 #define RT_SG 32
-#include "route.h"
+#include "qwen-family/router.h"
 
 #include "qwen-family/kv16.h"
 #include "qwen-family/rotary.h"
@@ -625,29 +624,19 @@ __kernel void p_short_pack(__global const uint *cells_all, __global const uint *
 // ---------------------------------------------------------------------------------------------------------------
 // The MoE block
 
-// The router per row, as layer.cl's, by one sub-group of 32 per row: rl[t] holds the Q_EXPERTS router logits then the
+// The router per row, as layer.cl's, by one sub-group of 32 per row: rl[t] holds the router logits then the
 // shared expert's gate. Writes ids[t] and w[t] (Q_USED each). The softmax's sum adds the sub-group's sums of each 32
 // logits in order. Ties in the top 10 go to the lower expert, -0 and +0 being equal. Groups (ceil(T / 4)), 128.
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void p_router(__global const float *rl, __global const PromptPlan *pp, __global int *ids_all,
-                       __global float *w_all) {
+                       __global float *w_all, uint experts) {
   __local uint2 cand[4 * RT_SLM];
   const uint lane = sg_lane(), s = sg_id(), t = get_group_id(0) * 4 + s;
   ROW_OR_RETURN(t)
-  __global const float *logits = rl + (ulong)t * (Q_EXPERTS + 1);
-  float v[RT_PER];
-  float mx = -INFINITY;
-  for (uint j = 0; j < RT_PER; j++) {
-    v[j] = logits[lane + RT_SG * j];
-    mx = fmax(mx, v[j]);
-  }
-  mx = sub_group_reduce_max(mx);
-  float sum = 0.0f;
-  for (uint j = 0; j < RT_PER; j++) sum += sub_group_reduce_add(exp(v[j] - mx));
-  uint key[RT_PER];
-  for (uint j = 0; j < RT_PER; j++) key[j] = topk_key(v[j] + 0.0f);  // -0 as +0
-  const uint2 win = rt_top(key, cand + s * RT_SLM);
-  const float pk = lane < Q_USED ? exp(rt_value(win.x) - mx) / sum : 0.0f;
+  __global const float *logits = rl + (ulong)t * (experts + 1);
+  float2 ms;
+  const uint2 win = rt_select(logits, experts, true, cand + s * RT_SLM, &ms);
+  const float pk = lane < Q_USED ? exp(rt_value(win.x) - ms.x) / ms.y : 0.0f;
   float tot = 0.0f;
   for (uint k = 0; k < Q_USED; k++) tot += sub_group_broadcast(pk, k);
   if (lane < Q_USED) {
@@ -656,20 +645,20 @@ __kernel void p_router(__global const float *rl, __global const PromptPlan *pp, 
   }
 }
 
-// Counts each expert's assignments. cnt (Q_EXPERTS) is zeroed by p_moe_scan of the chunk before, and at load.
+// Counts each expert's assignments. cnt (experts) is zeroed by p_moe_scan of the chunk before, and at load.
 // Groups ceil(T * Q_USED / 64), 64.
 __kernel void p_moe_count(__global const int *ids, __global const PromptPlan *pp, __global uint *cnt) {
   moe_prompt_count(ids, pp->n * Q_USED, cnt);
 }
 
-// One work-group of Q_EXPERTS: scans counts into expert bases and cached/staged tiles (kernels/shared/moe_prompt.h).
+// One work-group of MOE_SCAN_WG: scans counts into expert bases and cached/staged tiles (kernels/shared/moe_prompt.h).
 __kernel void p_moe_scan(__global uint *cnt, __global const int *slot_map, __global const int *stage_map,
                          __global uint *base, __global uint *cursor, __global MoeTile *tiles_c,
                          __global uint *ntiles_c, __global MoeTile *tiles_s, __global uint *ntiles_s,
-                         __global uint *prof, uint cpu_rows) {
-  __local uint sc[Q_EXPERTS], tc[Q_EXPERTS], ts[Q_EXPERTS];
+                         __global uint *prof, uint cpu_rows, uint experts) {
+  __local uint sc[MOE_SCAN_WG], tc[MOE_SCAN_WG], ts[MOE_SCAN_WG];
   moe_prompt_scan(cnt, slot_map, stage_map, base, cursor, tiles_c, ntiles_c, tiles_s, ntiles_s, prof, cpu_rows,
-                  Q_EXPERTS, sc, tc, ts);
+                  experts, sc, tc, ts);
 }
 
 // Each assignment a = t * Q_USED + k takes a row of its expert's run: inv[a] = row. Groups ceil(T * Q_USED / 64), 64.
@@ -699,11 +688,11 @@ __kernel void p_swiglu(__global const float *g, __global const float *u, uint ff
 // expert, as fp16 into out and, when set, out2. Groups (Q_EMBD / 128, T), 64.
 __kernel void p_moe_combine(__global const half *y, __global const uint *inv, __global const float *w,
                             __global const float *s, __global const float *rl, __global const PromptPlan *pp,
-                            __global half *out, __global half *out2) {
+                            __global half *out, __global half *out2, uint experts) {
   uint i = 2 * get_global_id(0), t = get_group_id(1);
   ROW_OR_RETURN(t)
   float2 a = moe_prompt_combine_pair(y, inv, w, t, i, Q_EMBD, Q_USED);
-  const float g = sigmoid(rl[(ulong)t * (Q_EXPERTS + 1) + Q_EXPERTS]);
+  const float g = sigmoid(rl[(ulong)t * (experts + 1) + experts]);
   a.x += g * s[(ulong)t * Q_EMBD + i];
   a.y += g * s[(ulong)t * Q_EMBD + i + 1];
   vstore_half2(a, 0, out + (ulong)t * Q_EMBD + i);

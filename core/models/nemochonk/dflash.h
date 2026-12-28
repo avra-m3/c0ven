@@ -1,8 +1,8 @@
 // Nano's DFlash 2 readout taps and device passes. The target owns the embeddings and output projection.
 #pragma once
 
-#include <array>
 #include <memory>
+#include <string_view>
 
 #include "models/shared/dflash_drafter.h"
 
@@ -18,13 +18,11 @@ class Residency;
 
 class Dflash final : public shared::DflashPasses {
  public:
-  static constexpr std::array<uint32_t, 5> taps{5, 21, 39, 57, 72};
-  static constexpr uint32_t window = 2048;
-
-  static uint64_t device_bytes(uint32_t cards, uint32_t slots, uint32_t prompt_chunk);
-
-  Dflash(ze::Runtime &rt, ze::Library &lib, const Residency &weights, const Options &options);
+  Dflash(ze::Runtime &rt, ze::Library &lib, const Residency &weights, const Options &options,
+         std::string_view pattern, uint32_t embd, uint32_t vocab);
   ~Dflash() override;
+  std::span<const uint32_t> taps() const;
+  uint32_t window() const;
 
   // Record at each normalized mixer input and at the final readout. row0 counts from the start of the target pass.
   void capture(ze::List &q, uint32_t card, uint32_t layer, const uint16_t *normalized, uint32_t rows, uint32_t row0);

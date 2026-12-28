@@ -7,6 +7,7 @@
 #include <iterator>
 #include <stdexcept>
 
+#include "gguf.h"
 #include "models/qwen4exp/kernel_sizes.h"
 #include "models/qwen4exp/mtp_shape.h"
 #include "test_util.h"
@@ -21,6 +22,25 @@ namespace {
 void raw(const fs::path &file, uint64_t size) {
   std::ofstream(file).close();
   fs::resize_file(file, size);
+}
+
+void sparse_gguf(const fs::path &path, const std::map<std::string, engine::GgufTensor> &tensors) {
+  auto *ctx = ggml_init({1 << 20, nullptr, true});
+  auto *file = gguf_init_empty();
+  gguf_set_val_str(file, "general.architecture", "qwen4exp");
+  gguf_set_val_u32(file, "qwen4exp.block_count", 49);
+  gguf_set_val_u32(file, "qwen4exp.nextn_predict_layers", 1);
+  for (const auto &[name, t] : tensors) {
+    const std::vector<int64_t> dims(t.shape.begin(), t.shape.end());
+    auto *tensor = ggml_new_tensor(ctx, (ggml_type)t.type, (int)dims.size(), dims.data());
+    ggml_set_name(tensor, name.c_str());
+    gguf_add_tensor(file, tensor);
+  }
+  EXPECT(gguf_write_to_file(file, path.c_str(), true), "write %s", path.c_str());
+  const auto last = gguf_get_n_tensors(file) - 1;
+  fs::resize_file(path, fs::file_size(path) + gguf_get_tensor_offset(file, last) + gguf_get_tensor_size(file, last));
+  gguf_free(file);
+  ggml_free(ctx);
 }
 
 template <class F>
@@ -66,6 +86,8 @@ int main(int argc, char **argv) {
   const auto full = bind();
   EXPECT(full.experts == 512 && full.module == "qwen4exp", "the target does not select the MTP router");
   EXPECT(full.elements.size() == 28, "the three indexer weights are unused");
+  std::ofstream(manifest) << R"({"source":"checkpoint",)" << text.substr(text.find('{') + 1);
+  EXPECT(bind().elements == full.elements, "the source shard identity is not a tensor");
   const std::string mlp = "mtp.layers.0.mlp.";
   const fs::path gu = dir / (mlp + "experts.gate_up_proj"), down = dir / (mlp + "experts.down_proj");
   const auto good = fs::file_size(gu);
@@ -113,10 +135,15 @@ int main(int argc, char **argv) {
   target.ff = 512;
   EXPECT(refused(bind, "scratch"), "borrowed feed-forward scratch");
   target.ff = 640;
-  fs::resize_file(dir / (mlp + "gate.weight"), 384ull * target.embd * 2);
-  EXPECT(refused(bind, "no kernel module"), "unsupported router");
-  fs::remove_all(dir);
+  for (const auto &path : {gu, down, dir / (mlp + "gate.weight")})
+    fs::resize_file(path, fs::file_size(path) / 256 * 383);
+  const auto partial = bind();
+  EXPECT(partial.experts == 383 && partial.module == "qwen4exp", "partial expert batch");
+  fs::resize_file(dir / (mlp + "gate.weight"), 9ull * target.embd * 2);
+  EXPECT(refused(bind, "below expert_used_count"), "too few MTP router rows");
 
+
+  const auto borrowed = tensors;
   // Embedded NextN block in a qwen4exp GGUF at blk.48.*.
   std::map<std::string, engine::GgufValue> meta;
   meta["qwen4exp.nextn_predict_layers"] = (int64_t)1;
@@ -168,6 +195,26 @@ int main(int argc, char **argv) {
     EXPECT(layout.up_off == ga && layout.down_off == 2 * ga && layout.slot_bytes == 2 * ga + da, "GGUF split layout");
   }
 
+  sparse_gguf(dir / "decoder.gguf", borrowed);
+  const engine::GgufModel model((dir / "decoder.gguf").string());
+  const auto path = dir / "mtp.gguf";
+  auto open_head = [&] { return read_mtp_shape(path.string(), target, model); };
+  for (bool shared : {false, true}) {
+    if (shared)
+      for (const auto &[name, _] : borrowed) tensors.erase(name);
+    sparse_gguf(path, tensors);
+    const auto head = open_head();
+    const auto files = engine::qwen_family::weight_files(model, head);
+    EXPECT(files.size() == 2 && files[1] == path, "MTP shards follow the decoder");
+    EXPECT(head.split(2).slot_bytes == gfull.split(2).slot_bytes, "standalone MTP slots");
+    for (const auto &[name, t] : head.companion_tensors)
+      EXPECT(name.starts_with("blk.48.") && t.shard == 1 && !t.data, "bad MTP descriptor: %s", name.c_str());
+    EXPECT(head.companion_tensors.contains("blk.48.nextn.eh_proj.weight"), "standalone projection");
+  }
+  tensors["blk.0.attn_q.weight"] = tensors.at("blk.48.attn_q.weight");
+  sparse_gguf(path, tensors);
+  EXPECT(refused(open_head, "another decoder"), "selected a foreign decoder as an MTP companion");
+  fs::remove_all(dir);
   std::puts("mtp_shape_test: ok");
   return 0;
 }
