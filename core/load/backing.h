@@ -22,9 +22,12 @@ class DiskBacking {
   struct Slot;
 
  public:
+  // Optional in-place conversion of one part, on the reading thread, before any lease is published.
+  using Unpack = void (*)(std::span<uint8_t>);
+
   // Borrows reader through the last acquire. Allocates slots buffers of slot_bytes each.
   // Throws on zero sizes, a budget not divisible by 4096, overflow or allocation failure.
-  DiskBacking(DirectReader &reader, size_t slots, uint64_t slot_bytes);
+  DiskBacking(DirectReader &reader, size_t slots, uint64_t slot_bytes, Unpack unpack = nullptr);
   DiskBacking(const DiskBacking &) = delete;
   DiskBacking &operator=(const DiskBacking &) = delete;
 
@@ -32,7 +35,7 @@ class DiskBacking {
   // The last copy releases the slot. Leases can outlive both the backing and the reader.
   class Lease {
    public:
-    // Exact bytes of the zero-based input span, borrowed until the last lease goes away.
+    // Unpacked bytes of the zero-based input span, borrowed until the last lease goes away.
     // Throws std::out_of_range for an invalid index or an empty lease.
     std::span<const uint8_t> part(size_t index) const;
 
@@ -57,9 +60,11 @@ class DiskBacking {
   std::future<Batch> prefetch(std::vector<std::vector<DiskSpan>> requests);
 
  private:
+  std::span<const uint8_t> read(const DiskSpan &span, uint8_t *dst);
   Lease reserve(std::span<const DiskSpan> spans);
   DirectReader &reader_;
   const uint64_t slot_bytes_;
+  const Unpack unpack_;
   std::vector<std::shared_ptr<Slot>> slots_;
 };
 

@@ -1,4 +1,4 @@
-"""NemoChonk Nano's physical tensors, including the weights skipped by the text engine."""
+"""Nano tensors in the layout split between cards, plus any skipped safetensors weights."""
 
 from __future__ import annotations
 
@@ -6,7 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from engine.safetensors import Index, Tensor, read_headers, read_index, read_json
+from engine.models.nemochonk.gguf import gguf_draft, gguf_planes
+from engine.safetensors import Index, Tensor, is_safetensors, read_headers, read_index, read_json
 
 LAYER_PATTERN = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"
 # The target and MTP use the same attention kernels (core/models/nemochonk/weights.cpp).
@@ -108,7 +109,8 @@ _DRAFT: dict[str, Any] = {
 
 @dataclass(frozen=True, slots=True)
 class FileTensor(Tensor):
-    """Stored tensor, role, file layer (-1 outside text layers) and whether its bytes occupy resident storage."""
+    """Tensor, role, file layer (-1 outside text layers) and whether its bytes need storage.
+    GGUF shapes and sizes describe the unpacked layout; offsets are for planning, not direct reads."""
 
     role: str
     layer: int
@@ -117,7 +119,7 @@ class FileTensor(Tensor):
 
 @dataclass(frozen=True, slots=True)
 class TensorTable:
-    """Paths indexed by FileTensor.shard, all physical tensors in file order and the checkpoint's params.json."""
+    """Paths indexed by FileTensor.shard, logical tensors and the parameters used to plan this checkpoint."""
 
     shard_paths: tuple[Path, ...]
     tensors: tuple[FileTensor, ...]
@@ -156,8 +158,12 @@ def recognize(model: Path) -> bool:
     return True
 
 
-def _classify(params: dict[str, Any], headers: tuple[Tensor, ...], draft: bool = False) -> tuple[FileTensor, ...]:
+def _classify(
+    params: dict[str, Any], headers: tuple[Tensor, ...], draft: bool = False, *, gguf: bool = False
+) -> tuple[FileTensor, ...]:
     remaining = {t.name: t for t in headers}
+    if len(remaining) != len(headers):
+        raise ValueError("duplicate Nano tensor")
     classified: dict[str, FileTensor] = {}
     dim = params["dim"]
     residuals = params["residual"]["wide_residual"]["num_residuals"]
@@ -183,8 +189,9 @@ def _classify(params: dict[str, Any], headers: tuple[Tensor, ...], draft: bool =
             add(f"{base}.weight", rows, cols // 2, dtype="U8", kind="mxfp4.weight")
             add(f"{base}.weight_scale", rows, cols // block, dtype="U8", kind="mxfp4.weight_scale")
         else:
-            add(f"{base}.weight", rows, cols, kind="fp8.weight")
-            add(f"{base}.qscale_weight", rows, cols // block, dtype="F32", kind="fp8.qscale_weight")
+            add(f"{base}.weight", rows, cols, kind="projection" if gguf else "fp8.weight")
+            if not gguf:
+                add(f"{base}.qscale_weight", rows, cols // block, dtype="F32", kind="fp8.qscale_weight")
 
     def connection(base: str) -> None:
         for key in ("reader.read_logit", "writer.write_logit", "writer.discount.retention_logit"):
@@ -284,8 +291,19 @@ def _classify(params: dict[str, Any], headers: tuple[Tensor, ...], draft: bool =
     return tuple(classified[t.name] for t in headers)
 
 
-def read_table(model: Path, *, draft: bool = False) -> TensorTable:
-    """Read a directory, index or shard. With draft, validate and include the shared-depth MTP block.
+def read_table(model: Path, *, draft: bool | Path = False) -> TensorTable:
+    """Read safetensors or GGUF. A true draft selects automatic MTP; a path selects the companion GGUF.
     Raise ValueError for invalid or incomplete requested weights, OSError on I/O."""
+    if not is_safetensors(model):
+        head = draft if isinstance(draft, Path) else gguf_draft(model, LAYER_PATTERN) if draft else None
+        if draft and not head:
+            raise ValueError("no Nano MTP layer")
+        paths, headers, context = gguf_planes(model, LAYER_PATTERN, head)
+        params = {**_NANO, "max_position_embeddings": context}
+        return TensorTable(paths, _classify(params, headers, bool(draft), gguf=True), params)
+    if isinstance(draft, Path):
+        if draft.resolve() != model.resolve():
+            raise ValueError("Nano requires the same checkpoint for target and draft")
+        draft = True
     index, params = _checkpoint(model, draft=draft)
     return TensorTable(index.shard_paths, _classify(params, read_headers(index), draft), params)

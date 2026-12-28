@@ -1114,7 +1114,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     return result;
   }
 
-  Nano(const SafetensorsSource &src, const Options &o, const Weights &w, const std::vector<LayerPlan> &plan,
+  Nano(const Json &params, const Options &o, const Weights &w, const std::vector<LayerPlan> &plan,
        std::ifstream &profile, bool draft)
       : rt(1, [&](uint32_t visible) { return active_cards(o.max_cards, visible, draft); }),
         weights(rt, w, plan, read_split(profile, rt.ncards(), o.kv_pages), o.anon_arena && o.hugetlb_arena, o.share_kv && o.adapt_swaps),
@@ -1124,14 +1124,14 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
            0,
            E,
            3,
-           float(src.params.at("norm_eps").number),
-           float(src.params.at("residual").at("wide_residual").at("retention").at("max_forget").number)},
-        pattern(src.params.at("hybrid_layer_pattern").string),
+           float(params.at("norm_eps").number),
+           float(params.at("residual").at("wide_residual").at("retention").at("max_forget").number)},
+        pattern(params.at("hybrid_layer_pattern").string),
         context(o.max_ctx),
         capacity(o.prompt_chunk),
         k(o.candidates),
         slots(o.slots),
-        routed_scale_(float(src.params.at("moe").at("routed_scale").number)),
+        routed_scale_(float(params.at("moe").at("routed_scale").number)),
         cpu_threads_(o.cpu_threads),
         opt_kv_pages_(o.kv_pages),
         reserve_bytes_(o.reserve_bytes) {
@@ -1845,9 +1845,10 @@ bool matches_model(const SafetensorsSource &src) {
   return matches(src);
 }
 
-static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &opt, bool draft) {
+template <typename Load>
+static std::unique_ptr<Nano> build(const Json &params, const Options &opt, bool draft, Load load) {
   const auto start = std::chrono::steady_clock::now();
-  const auto w = load_weights(src, draft);
+  const auto w = load();
   if (!opt.routing_profile) throw std::runtime_error("Nano requires a measured routing profile");
   const uint64_t pool = opt.kv_pages ? uint64_t(opt.kv_pages) * KV_PAGE_CELLS : uint64_t(opt.slots) * opt.max_ctx;
   if (!opt.slots || !opt.max_ctx || opt.max_ctx > 131072 || opt.max_ctx % KV_PAGE_CELLS ||
@@ -1859,7 +1860,7 @@ static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &
   file.exceptions(std::ios::badbit | std::ios::failbit);
   std::vector<LayerPlan> plan;
   std::vector<uint32_t> counts;
-  const auto pattern = src.params.at("hybrid_layer_pattern").string;
+  const auto pattern = params.at("hybrid_layer_pattern").string;
   for (uint32_t i = 0; i < pattern.size(); ++i) {
     if (pattern[i] != 'E') continue;
     LayerPlan p{};
@@ -1870,9 +1871,17 @@ static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &
   }
   file.exceptions(std::ios::badbit);
   apply_placement(plan, counts);
-  auto model = std::make_unique<Nano>(src, opt, w, plan, file, draft);
+  auto model = std::make_unique<Nano>(params, opt, w, plan, file, draft);
   model->elapsed(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
   return model;
+}
+
+static std::unique_ptr<Nano> build(const SafetensorsSource &src, const Options &opt, bool draft) {
+  return build(src.params, opt, draft, [&] { return load_weights(src, draft); });
+}
+
+std::unique_ptr<Model> open_gguf(const std::string &path, const Options &opt) {
+  return build(target_params(), opt, !opt.draft_dir.empty(), [&] { return load_gguf(path, opt.draft_dir); });
 }
 
 std::unique_ptr<Model> open(const SafetensorsSource &src, const Options &opt) {

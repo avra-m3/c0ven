@@ -13,6 +13,7 @@
 
 #include "api/model.h"
 #include "load/mxfp8.h"
+#include "models/nemochonk/gguf.h"
 #include "load/split.h"
 #include "quant.h"
 #include "ze/ze.h"
@@ -61,14 +62,23 @@ void check_span(const Weights &w, const DiskSpan &s, uint64_t bytes, const std::
 
 }  // namespace
 
+std::span<const uint8_t> ResidentExpert::plane(const DiskBacking::Lease &lease, size_t index) const {
+  if (reads().size() == 2) {
+    const auto matrix = lease.part(index / 2);
+    if (matrix.size() != codes + scales) throw std::invalid_argument("wrong packed expert size");
+    return index % 2 ? matrix.last(scales) : matrix.first(codes);
+  }
+  const auto part = lease.part(index);
+  if (part.size() != spans.at(index).bytes) throw std::invalid_argument("wrong expert plane size");
+  return part;
+}
+
 ExpertWeights ResidentExpert::cpu_weights(const DiskBacking::Lease *lease) const {
   if (tier == Tier::gpu || (tier == Tier::disk) != bool(lease) || (!lease && !data))
     throw std::invalid_argument("expected host expert or disk lease");
   auto plane = [&](size_t i) {
     if (!lease) return static_cast<const uint8_t *>(data + (i / 2) * (packed / 2) + (i % 2) * codes);
-    auto part = lease->part(i);
-    if (part.size() != spans[i].bytes) throw std::invalid_argument("wrong expert plane size");
-    return part.data();
+    return this->plane(*lease, i).data();
   };
   ExpertWeights result;
   result.gate = plane(0);
@@ -99,14 +109,21 @@ static std::array<DiskSpan, 4> expert_spans(const Weights &w, const std::string 
     const auto it = w.tensors.find(name);
     if (it == w.tensors.end()) throw std::runtime_error(name + ": missing expert weight");
     const auto &t = it->second;
-    if (t.type != QT_MXFP4 || !t.scale || t.qscale || t.shape.size() != 2 || t.shape[0] != rows || t.shape[1] != cols)
+    if (t.type != QT_MXFP4 || t.qscale || t.shape.size() != 2 || t.shape[0] != rows || t.shape[1] != cols)
       throw std::runtime_error(name + ": invalid packed expert");
+    if (w.gguf) {
+      if (t.storage != kGgufMxfp4 || t.scale) throw std::runtime_error(name + ": invalid GGUF expert");
+      check_span(w, t.data, codes + scales, name);
+      return t;
+    }
+    if (!t.scale) throw std::runtime_error(name + ": missing scales");
     check_span(w, t.data, codes, name);
     check_span(w, *t.scale, scales, name);
     return t;
   };
   const auto &w1 = matrix(base + ".w1.weight", 4096, 768);
   const auto &w2 = matrix(base + ".w2.weight", 768, 4096);
+  if (w.gguf) return {w1.data, w2.data, {}, {}};
   return {w1.data, *w1.scale, w2.data, *w2.scale};
 }
 
@@ -116,10 +133,10 @@ std::array<DiskSpan, 4> expert_spans(const Weights &w, uint32_t layer, uint32_t 
 
 void check_split(const SplitTensor &d, const Weight &w) {
   const bool scale = d.name.ends_with(".weight_scale");
-  if (w.shape.empty() || !w.shape[0] || (scale && !w.scale))
+  if (w.shape.empty() || !w.shape[0] || (scale && !w.scale && w.storage != kGgufMxfp4))
     throw std::invalid_argument(d.name + ": missing Nano shape or scale");
   const auto rows = w.shape.front();
-  const auto bytes = scale ? w.scale.value().bytes : w.data.bytes;
+  const auto bytes = w.plane_bytes(scale);
   const auto unit = scale ? 1 : w.type == QT_MXFP4 ? 16 : w.type == QT_BF16 ? 2 : 4;
   if (w.split != SplitAxis::columns && d.rows == 1 && d.stride == d.row_bytes) {
     if (w.split == SplitAxis::whole && d.row_bytes == bytes) return;
@@ -144,7 +161,7 @@ struct Layout {
 using Descriptors = std::unordered_map<std::string_view, const SplitTensor *>;
 
 Layout layout(const Descriptors &descriptors, const std::string &name, const Weight &weight) {
-  if (descriptors.empty()) return {weight.data.bytes, 0};
+  if (descriptors.empty()) return {weight.plane_bytes(), 0};
   const auto it = descriptors.find(name);
   if (it == descriptors.end()) throw std::invalid_argument(name + ": missing Nano split");
   const auto &d = *it->second;
@@ -180,12 +197,23 @@ using Copies = std::vector<std::unique_ptr<ze::List>>;
 void load_trunk(DirectReader &reader, const Copies &copy, uint8_t *scratch, uint8_t *stage,
                 const Weight &weight, Layout part, std::array<uint8_t *, 2> dst) {
   const auto &s = weight.data;
-  const bool halves = !part.stride && part.bytes != s.bytes;
-  const auto chunk = part.stride ? slice / part.stride * part.stride : slice;
-  for (uint64_t pos = 0; pos < s.bytes;) {
-    const auto limit = halves && pos < part.bytes ? part.bytes : s.bytes;
+  const auto bytes = weight.plane_bytes();
+  const bool halves = !part.stride && part.bytes != bytes;
+  const bool gguf = weight.storage != UINT32_MAX;
+  // A GGUF chunk holds both the source (up to F32) and its BF16 result in the same scratch.
+  const auto capacity = gguf ? slice / 4 : slice;
+  const auto chunk = weight.transform == Transform::updates ? bytes / 72 :
+                     part.stride ? capacity / part.stride * part.stride : capacity;
+  for (uint64_t pos = 0; pos < bytes;) {
+    const auto limit = halves && pos < part.bytes ? part.bytes : bytes;
     const auto n = std::min(chunk, limit - pos);
-    const auto *src = reader.read(s.shard, s.offset + pos, n, scratch);
+    const auto input = gguf ? gguf_slice(weight, pos, n) : DiskSpan{s.shard, s.offset + pos, n};
+    const auto *src = reader.read(input.shard, input.offset, input.bytes, scratch);
+    if (gguf) {
+      auto *out = scratch + slice - capacity;
+      restore_trunk(weight, {src, input.bytes}, {out, n});
+      src = out;
+    }
     if (weight.qscale) {
       // Round in file order before gathering, so every block keeps its original scale.
       const auto &q = *weight.qscale;
@@ -219,11 +247,11 @@ void load_batch(DirectReader &reader, DiskBacking &backing, const Copies &copy, 
   const auto card_bytes = packed / cards;
   reader.pool().run(batch.size(), [&](uint64_t i) {
     const auto &e = batch[i];
-    const auto lease = backing.acquire(e.spans);
+    const auto lease = backing.acquire(e.reads());
     for (uint32_t card = 0; card < cards; ++card) {
       auto *dst = gpu ? stage + (card * batch.size() + i) * card_bytes : e.data + card * card_bytes;
       for (size_t j = 0; j < e.spans.size(); ++j) {
-        const auto part = lease.part(j);
+        const auto part = e.plane(lease, j);
         const auto n = part.size() / cards;
         if (cards == 2 && strides[j])
           gather_columns(dst, part, strides[j], card);
@@ -257,7 +285,7 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
                      std::span<const SplitTensor> split, bool hugetlb_arena, bool share_kv)
     : split_host(rt.ncards() == 2),
       arena_(gib, cpu::Arena::Policy::thp, host_budget(rt, plan, !split.empty(), hugetlb_arena), &pool_),
-      reader_(w.paths), backing_(reader_, slots, slot_bytes) {
+      reader_(w.paths), backing_(reader_, slots, slot_bytes, w.gguf ? unpack_expert : nullptr) {
   const auto cards = rt.ncards();
   Descriptors descriptors;
   descriptors.reserve(split.size());
@@ -301,7 +329,9 @@ Residency::Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerP
       if (!dim || dim > 2 * gib / bytes) throw std::runtime_error(name + ": invalid trunk shape");
       bytes *= dim;
     }
-    check_span(w, t.data, bytes, name);
+    const auto stored = w.gguf ? ggml_type_bytes(t.storage, t.transform == Transform::retention ? 9 :
+                                                bytes / (t.type == QT_BF16 ? 2 : 4)) : bytes;
+    check_span(w, t.data, stored, name);
     if (t.qscale) {
       if (t.type != QT_BF16 || t.shape.size() != 2 || t.shape[1] % 32)
         throw std::runtime_error(name + ": invalid MXFP8 projection");

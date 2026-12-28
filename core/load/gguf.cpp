@@ -117,6 +117,7 @@ uint64_t GgufTensor::elements() const {
 
 uint64_t ggml_type_bytes(uint32_t type, uint64_t elements) {
   uint32_t bb = quant_block_bytes(type), bv = quant_block_values(type);
+  if (type == kGgufMxfp4) { bb = 17; bv = 32; }
   if (bb == 0 || type == QT_MXFP4)
     throw std::runtime_error("ggml type " + std::to_string(type) + " is not read by the engine");
   if (elements % bv) throw std::runtime_error("element count is not a whole number of blocks");
@@ -125,6 +126,7 @@ uint64_t ggml_type_bytes(uint32_t type, uint64_t elements) {
 
 const char *ggml_type_label(uint32_t type) {
   switch (type) {
+    case kGgufMxfp4: return "MXFP4";
     case QT_F32: return "F32";
     case QT_F16: return "F16";
     case QT_BF16: return "BF16";
@@ -188,7 +190,7 @@ GgufIdentity gguf_identity(const std::string &path, const std::string &width_fam
   return id;
 }
 
-GgufModel::GgufModel(const std::string &path) {
+GgufModel::GgufModel(const std::string &path, Mxfp4 mxfp4) {
   // Shards: "<stem>-00001-of-00002.gguf".
   static const std::regex split(R"((.*)-(\d{5})-of-(\d{5})\.gguf$)");
   std::smatch m;
@@ -202,18 +204,17 @@ GgufModel::GgufModel(const std::string &path) {
   } else {
     paths_.push_back(path);
   }
-  for (uint32_t i = 0; i < paths_.size(); i++) open_shard(paths_[i], i);
+  maps_ = std::vector<Map>(paths_.size());
+  for (uint32_t i = 0; i < paths_.size(); i++) open_shard(paths_[i], i, mxfp4);
 }
 
-GgufModel::~GgufModel() {
-  for (auto &m : maps_) {
-    if (m.base) munmap(m.base, m.size);
-    if (m.fd >= 0) close(m.fd);
-  }
+GgufModel::Map::~Map() {
+  if (base) munmap(base, size);
+  if (fd >= 0) close(fd);
 }
 
-void GgufModel::open_shard(const std::string &path, uint32_t shard) {
-  Map &map = maps_.emplace_back();
+void GgufModel::open_shard(const std::string &path, uint32_t shard, Mxfp4 mxfp4) {
+  Map &map = maps_.at(shard);
   map_file(path, map.fd, map.base, map.size);
   const uint8_t *base = static_cast<const uint8_t *>(map.base);
   uint64_t n_tensors, n_kv;
@@ -231,6 +232,8 @@ void GgufModel::open_shard(const std::string &path, uint32_t shard) {
     ti.shape.resize(nd);
     for (auto &d : ti.shape) d = c.get<uint64_t>();
     ti.type = c.get<uint32_t>();
+    if (ti.type == kGgufMxfp4 && mxfp4 == Mxfp4::reject)
+      throw std::runtime_error(path + ": this loader cannot read GGML MXFP4");
     ti.offset = c.get<uint64_t>();
     ti.shard = shard;
   }

@@ -27,6 +27,7 @@ std::string model_key(const std::string &path) {
     throw std::runtime_error(path + ": unsupported safetensors architecture in params.json");
   }
   const auto id = gguf_identity(path, "qwen4exp");
+  if (id.architecture == "nemochonk") return id.architecture;
   if (id.architecture != "qwen4exp")
     throw std::runtime_error(path + ": the engine does not run architecture " + id.architecture);
   return id.embedding_length && qwen4::matches_embedding(*id.embedding_length) ? "qwen4" : "qwen4exp";
@@ -38,7 +39,9 @@ std::unique_ptr<Model> open_model(const std::string &path, const Options &opt) {
     if (nemochonk::matches_model(source)) return nemochonk::open(source, opt);
     throw std::runtime_error(path + ": unsupported safetensors architecture in params.json");
   }
-  if (model_key(path) == "qwen4") return qwen4::open(path, opt);
+  const auto key = model_key(path);
+  if (key == "nemochonk") return nemochonk::open_gguf(path, opt);
+  if (key == "qwen4") return qwen4::open(path, opt);
   return std::make_unique<qwen4exp::Model>(path, opt);
 }
 

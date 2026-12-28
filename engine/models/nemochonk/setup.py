@@ -1,4 +1,4 @@
-"""Text-only planning for the original NemoChonk-Nano safetensors checkpoint."""
+"""Plan Nano text weights and the optional MTP layer for safetensors and GGUF."""
 
 from __future__ import annotations
 
@@ -7,14 +7,17 @@ from dataclasses import replace
 from pathlib import Path
 
 from engine.api.interface import PAGE_CELLS, OpenConfig, Tensor
+from engine.gguf_files import first_shard
 from engine.memory_plan import MemoryPlan, PlanError, PlanOptions
 from engine.models import effective_cpu_workers
+from engine.models.nemochonk.gguf import gguf_draft
 from engine.models.nemochonk.memory import MAX_CONTEXT, memory_plan, model_memory
 from engine.models.nemochonk.placement import routing_profile
 from engine.models.nemochonk.split import split_of
-from engine.models.nemochonk.tensors import read_table
+from engine.models.nemochonk.tensors import LAYER_PATTERN, read_table
 from engine.models.shared.open_config import build_open_config
 from engine.models.shared.turns import LONG_SYSTEM, boundary_checkpoint_rule
+from engine.safetensors import is_safetensors
 from engine.scheduler import CheckpointRule
 
 __all__ = [
@@ -40,10 +43,12 @@ def planning_cards(available: int) -> int:
 
 
 def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
-    """Return the model path for embedded MTP on two cards. Read fresh headers regardless of table_cache."""
+    """Return the two-card MTP checkpoint or None. Ignore table_cache; GGUF headers use shard identity."""
     if cards != 2:
         return None
     try:
+        if not is_safetensors(model):
+            return gguf_draft(model, LAYER_PATTERN)
         read_table(model, draft=True)
     except OSError, ValueError, KeyError, TypeError:
         return None
@@ -118,22 +123,20 @@ def open_config(
 ) -> tuple[OpenConfig, MemoryPlan]:
     """Plan text tensors from a directory, index or shard under the given card and host limits.
 
-    Read fresh headers regardless of table_cache. Pass deterministic and the CPU worker count
+    Ignore table_cache. GGUF headers use shard identity. Pass deterministic and the CPU worker count
     (overridden by ENGINE_CPU_WORKERS) to open. Two cards share one placement and split the
-    resident weights. Pass the same checkpoint as draft to load its embedded MTP on two cards.
+    resident weights. Pass the same checkpoint or a separate GGUF as draft for two-card MTP.
     Raise PlanError for invalid files, options or drafts.
     """
     workers = effective_cpu_workers(cpu_workers)
     if model is None or options.ngram_in_ram:
         raise PlanError("NemoChonk needs a text checkpoint without an n-gram table")
-    if draft is not None and draft.resolve() != model.resolve():
-        raise PlanError("Nano requires the same checkpoint for target and draft")
     if options.cards not in (1, 2):
         raise PlanError("NemoChonk needs one or two cards")
     if options.context % PAGE_CELLS or options.context > MAX_CONTEXT:
         raise PlanError(f"Nano context must be a multiple of {PAGE_CELLS} up to {MAX_CONTEXT}")
     try:
-        table = read_table(model, draft=draft is not None)
+        table = read_table(model, draft=draft or False)
         memory = model_memory(table, options.cards)
         tensors = tuple(
             Tensor(t.name, _TYPE[t.dtype], t.shard, t.offset, t.nbytes, t.shape, split_of(t.name), t.layer)
@@ -155,7 +158,7 @@ def open_config(
         deterministic=deterministic,
         cpu_workers=workers,
         ordinary_host_limit=limit,
-        draft_dir=str(Path(table.shard_paths[0]).parent) if draft is not None else "",
+        draft_dir=str(table.shard_paths[0].parent if is_safetensors(model) else first_shard(draft)) if draft else "",
         prompt_chunk=_prompt_chunk(mp.options.context),
         private_prefix_tail=draft is not None,
         routing_profile=routing_profile(mp, table),
