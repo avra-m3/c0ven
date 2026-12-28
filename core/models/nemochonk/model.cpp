@@ -1153,7 +1153,6 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         cpu_threads_(o.cpu_threads),
         opt_kv_pages_(o.kv_pages),
         reserve_bytes_(o.reserve_bytes) {
-    if (!o.vision_path.empty()) vision_ = std::make_unique<Vision>(rt, weights.host_pool(), o);
     adapt_swaps_ = o.adapt_swaps;
     share_ = o.share_kv && o.adapt_swaps;
     if (adapt_swaps_) {
@@ -1191,6 +1190,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
                                                       policy);
     }
     allocate_device(true);
+    if (!o.vision_path.empty()) vision_ = std::make_unique<Vision>(rt, weights.host_pool(), o, slot_state_bytes());
     load.vocab = V;
     load.arena_anon = true;
     weights.report_huge_pages(load);
@@ -1298,6 +1298,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     weights.release_device(rt);
     if (share_)
       for (uint32_t c = 0; c < load.cards; ++c) rt.free_card(c);
+    if (vision_) vision_->clear();
     for (auto &s : slots) s = {};
     for (auto &h : history) h = {};
     captured.clear();
