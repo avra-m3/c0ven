@@ -14,6 +14,7 @@ import pytest
 
 from engine.api.interface import EngineError, OpenConfig
 from engine.api.native import NativeEngine
+from engine.gguf_files import shard_identity
 from engine.memory_plan import PlanOptions
 from engine.models.qwen4exp.draft import read_shapes
 from engine.models.qwen4exp.tensors import TensorTable, from_gguf
@@ -159,7 +160,8 @@ def test_prepare_aliases_and_tensor_only_manifest(tmp_path: Path, monkeypatch: p
     tensor = Tensor("mtp.fc_embedding.weight", "BF16", (2, 2), 0, 4, 8)
     index = Index((shard,), {tensor.name: shard.name}, 8)
     vision = Weight("image", (4,), Kind.BF16, lambda: [np.arange(4, dtype=np.uint16)])
-    source = Checkpoint((shard, path, meta), index, TensorTable(()), {}, (), {}, (vision,), (tensor,))
+    files = (shard, path, meta)
+    source = Checkpoint(files, index, TensorTable(()), {}, (), {}, (vision,), (tensor,), shard_identity(files))
     config = replace(open_config(), draft_dir="alias", vision_path=path.name)
 
     with pytest.raises(ValueError, match="no embedded image encoder"):
@@ -177,7 +179,10 @@ def test_prepare_aliases_and_tensor_only_manifest(tmp_path: Path, monkeypatch: p
         entry = json.loads(manifest)[tensor.name]
         assert (entry["offset"], entry["bytes"]) == (0, tensor.nbytes)
         shard.write_bytes(b"skip12345678more")
-        repacked = Path(source.prepare(config).draft_dir)
+        with pytest.raises(ValueError, match="changed since planning"):
+            source.prepare(config)
+        refreshed = replace(source, identity=shard_identity(files))
+        repacked = Path(refreshed.prepare(config).draft_dir)
         assert (repacked / "mtp-manifest.json").read_bytes() != manifest
 
 
