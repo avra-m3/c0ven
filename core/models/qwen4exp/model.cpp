@@ -425,6 +425,7 @@ void Model::load_cards(bool first) {
       if (card->last()) load_dflash(*card);
   load_experts(first);
   init_kv_host(first);
+  if (first && vision_.limit()) vision_.pack(*rt_, *host_pool_, opt_, slot_state_bytes());
   if (first) token_embedding_ = qwen_family::token_embedding(gguf_, *host_pool_, *reader_);
   ring_sync();
   miss_layers_.clear();
@@ -528,7 +529,7 @@ void Model::sleep() {
   evict_next_.clear();  // its victims stay cached; their pieces stay free positions
   next_copies_.clear();
   retired_.clear();
-  vision_.invalidate();  // the last image encoded is no slot's any more
+  vision_.unbind();
   for (auto &card : cards_) {
     for (auto &[w, ts] : card->trace) rt_->free(ts);
     if (card->df)

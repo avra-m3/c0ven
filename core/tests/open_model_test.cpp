@@ -10,29 +10,17 @@
 #include <vector>
 
 #include "api/model.h"
+#include "gguf_writer.h"
 #include "load/gguf.h"
 #include "models/open.h"
 #include "test_util.h"
 
 namespace {
 
-struct Writer {
-  std::vector<uint8_t> b;
-  template <class T>
-  void put(T v) {
-    const auto *p = reinterpret_cast<const uint8_t *>(&v);
-    b.insert(b.end(), p, p + sizeof v);
-  }
-  void str(const std::string &s) {
-    put<uint64_t>(s.size());
-    b.insert(b.end(), s.begin(), s.end());
-  }
-};
-
 // A GGUF version 3 file of no tensors: a number and an array of strings, then general.architecture when arch is
 // not empty.
 void write_gguf(const std::string &path, const std::string &arch, uint32_t width = 0, bool width_first = false) {
-  Writer w;
+  test::GgufWriter w;
   w.put<uint32_t>(0x46554747u);
   w.put<uint32_t>(3);
   w.put<uint64_t>(0);
