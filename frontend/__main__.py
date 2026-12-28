@@ -40,7 +40,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--version", action="version", version=f"c0ven {version()}")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--model", type=Path, help="a GGUF shard or Nano checkpoint directory, index or shard")
+    p.add_argument(
+        "--model", type=Path, help="a GGUF shard or indexed safetensors checkpoint (directory, index or shard)"
+    )
     p.add_argument("--tokenizer", type=Path, help="override the model's vocabulary with tokenizer.json or tekken.json")
     p.add_argument("--chat-template", type=Path, help="a Jinja file to override the model's chat template")
     p.add_argument("--name", help="the model's name in the APIs")

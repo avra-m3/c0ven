@@ -25,8 +25,10 @@ from engine.models.qwen4exp.draft import (
     read_shapes,
 )
 from engine.models.qwen4exp.tensors import Category, FileTensor, LayerKind, TensorTable, from_gguf_cached
+from engine.models.qwen_checkpoint import checkpoint
 from engine.models.shared.dflash import find_dflash_dir
 from engine.models.shared.open_config import build_open_config
+from engine.safetensors import is_safetensors
 
 CPU_WORKERS = 16
 """One per core of the test machine's 7945HX (DESIGN.md, section 9): the count when the host is not read (the mock and
@@ -122,8 +124,8 @@ def bytes_per_card(t: FileTensor, cards: int, split: Callable[[str], SplitKind])
 
 @lru_cache(maxsize=4)
 def file_table(model: Path, table_cache: Path | None) -> TensorTable:
-    """Read the GGUF tensor table for any shard of `model`; `table_cache` optionally retains it between starts."""
-    return from_gguf_cached(model, table_cache)
+    """Read the native layout for a checkpoint or GGUF. `table_cache` optionally retains GGUF tables between starts."""
+    return checkpoint(model).table if is_safetensors(model) else from_gguf_cached(model, table_cache)
 
 
 def decoder_table(table: TensorTable) -> TensorTable:
@@ -147,12 +149,15 @@ def planning_cards(available: int) -> int:
 
 def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
     """The drafter for `model` on any card count: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
-    (MODEL_FILES.md, "The DFlash 2 drafter"), else `model` when the GGUF embeds an MTP block, else `mtp/` with its
+    (MODEL_FILES.md, "The DFlash 2 drafter"), else the index or GGUF for an embedded MTP block, else `mtp/` with its
     manifest (MODEL_FILES.md, "The MTP layer"), else None. A `dflash/` that holds only the split layout
     (`dflash-manifest.json`) raises FileNotFoundError."""
     dflash = find_dflash_dir(model)
     if dflash is not None:
         return dflash
+    if is_safetensors(model):
+        source = checkpoint(model)
+        return source.path if source.mtp else None
     if model.is_file() and embedded_mtp_layer(file_table(model, table_cache)) is not None:
         return model
     mtp = model.parent / "mtp"
@@ -166,6 +171,11 @@ def read_draft_shapes(
     if draft.is_file():
         if model is None:
             raise ValueError(f"{draft} is a file, not a drafter directory")
+        if is_safetensors(model):
+            source = checkpoint(model)
+            if draft.resolve() != source.path.resolve() or not source.mtp:
+                raise ValueError(f"{draft}: not this checkpoint's MTP layer")
+            return {t.name: t.shape for t in source.mtp}, None
         raw = file_table(model, table_cache)
         if draft.resolve() not in {p.resolve() for p in raw.shard_paths}:
             raise ValueError(f"{draft} is a file, not this model's GGUF")
@@ -174,7 +184,10 @@ def read_draft_shapes(
 
 
 def vision_file(model: Path) -> Path | None:
-    """The image encoder beside the model file: the one `mmproj-*.gguf` there (MODEL_FILES.md), else None."""
+    """Return the embedded encoder's index or the only mmproj GGUF beside the model. None if absent or ambiguous."""
+    if is_safetensors(model):
+        source = checkpoint(model)
+        return source.path if source.image else None
     found = sorted(model.parent.glob("mmproj-*.gguf"))
     return found[0] if len(found) == 1 else None
 
@@ -628,4 +641,6 @@ def open_from_plan(
         draft_dir=str(draft) if draft is not None else "",
         vision_budget=GIB,
     )
+    if served and table.shard_paths and is_safetensors(table.shard_paths[0]):
+        config = replace(config, prepare=checkpoint(table.shard_paths[0]).prepare)
     return config, mp
