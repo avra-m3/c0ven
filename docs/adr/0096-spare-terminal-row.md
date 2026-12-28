@@ -1,6 +1,6 @@
 # ADR-0096: use a spare row for a terminal sibling
 
-**Status:** superseded by [ADR-0129](0129-linear-verification.md). Extends [ADR-0095](0095-terminal-sibling.md).
+**Status:** superseded by [ADR-0130](0130-linear-verification.md). Extends [ADR-0095](0095-terminal-sibling.md).
 **Revisit when:** the scheduler prices a spare row from the slot's recent windows.
 
 ## Decision
