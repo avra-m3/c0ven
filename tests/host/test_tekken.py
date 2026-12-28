@@ -30,9 +30,12 @@ _NAMED_SPECIALS = {
     8: "[/TOOL_RESULTS]",
     9: "[TOOL_CALLS]",
     10: "[IMG]",
-    32: "[ARGS]",
+    14: "[PREFIX]",
+    15: "[MIDDLE]",
+    16: "[SUFFIX]",
     17: "[SYSTEM_PROMPT]",
     18: "[/SYSTEM_PROMPT]",
+    32: "[ARGS]",
     34: "[THINK]",
     35: "[/THINK]",
     36: "[MODEL_SETTINGS]",
@@ -514,6 +517,48 @@ def test_audio_rejected_before_generation(tmp_path: Path, path: str, field: str)
     assert reply.status_code == 400
     assert "no audio encoder weights" in reply.json()["error"]["message"]
     assert not engine.prompts
+
+
+@pytest.mark.parametrize("suffix", [None, "", "\n    return c[SUFFIX]"])
+def test_tekken_completions(tmp_path: Path, suffix: str | None):
+    path = _write_tekken(tmp_path / "tekken.json")
+    source = tmp_path / "override.jinja"
+    source.write_text("{{ raise_exception('not a chat request') }}")
+    model = load(None, tokenizer_json=path, chat_template=source)
+    output = from_json(path)
+    output.encode_special_tokens = False
+    engine = FakeEngine(output, output="    c = a + b\n[THINK]猫[/THINK]  ", eos="</s>")
+    prefix = "def add(a, b):\n    # [PREFIX]\n"
+    with TestClient(create_app(model, engine)) as client:
+        reply = client.post("/v1/completions", json={"prompt": prefix, "suffix": suffix, "max_tokens": 64})
+    assert reply.status_code == 200, reply.text
+    body = reply.json()
+    assert body["object"] == "text_completion"
+    assert body["choices"] == [{"text": engine.output, "index": 0, "logprobs": None, "finish_reason": "stop"}]
+    expected = [1]
+    if suffix is not None:
+        expected.extend([16, *encode(model.tokenizer, suffix), 14])
+    expected.extend(encode(model.tokenizer, prefix))
+    assert engine.prompts == [expected]
+    assert body["usage"]["prompt_tokens"] == len(expected)
+    assert engine.max_news == [64]
+
+
+@pytest.mark.parametrize("replacement", ["<unused>", "<SPECIAL_11>"])
+def test_tekken_missing_or_displaced_fim_controls(tmp_path: Path, replacement: str):
+    path = _write_tekken(tmp_path / "tekken.json")
+    data = path.read_text().replace("[PREFIX]", "<unused>")
+    if replacement != "<unused>":
+        data = data.replace(replacement, "[PREFIX]")
+    path.write_text(data)
+    model = load(None, tokenizer_json=path)
+    engine = FakeEngine(model.tokenizer, eos="</s>")
+    with TestClient(create_app(model, engine)) as client:
+        reply = client.post("/v1/completions", json={"prompt": "hi", "suffix": "there", "stream": True})
+        assert reply.status_code == 400
+        assert "Tekken" in reply.json()["error"]["message"]
+        assert not engine.prompts
+        assert client.post("/v1/completions", json={"prompt": "hi"}).status_code == 200
 
 
 def test_tool_stream_error_keeps_timing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

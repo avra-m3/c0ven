@@ -204,6 +204,8 @@ class OutputParser:
     controls: dict[int, Control] = field(default_factory=dict)
     """Control IDs consumed before detokenization, independent of the text delimiters."""
     show_reasoning: bool = True
+    verbatim: bool = False
+    """Pass through text completions, including indentation, trailing spaces and chat markers."""
     calls: list[ToolCall] = field(default_factory=lambda: [])
     _mode: _Mode = _Mode.CONTENT
     _buffer: str = ""
@@ -284,6 +286,10 @@ class OutputParser:
         yield call
 
     def feed(self, text: str) -> Iterator[Piece]:
+        if self.verbatim:
+            if text:
+                yield Content(text)
+            return
         if self._mode is _Mode.JSON_CALL:
             self._json_parts.append(text)
             return

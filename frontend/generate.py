@@ -19,7 +19,7 @@ import protocol
 from frontend import video
 from frontend.images import IMAGE_PAD, ImageError, PromptImage, expand, prepare
 from frontend.model import Model
-from frontend.output import Content, Piece, Reasoning, ToolCall, ToolCallError, ToolCallStart
+from frontend.output import Content, OutputParser, Piece, Reasoning, ToolCall, ToolCallError, ToolCallStart
 from frontend.prompt_segments import SegmentedPrompt
 from frontend.template import Conversation, TekkenTemplate, TemplateFailed
 from frontend.tokenizer import Detokenizer, decode, encode
@@ -65,6 +65,8 @@ class Request:
     """The images' encoded bytes, in the order the conversation's image parts come."""
     videos: tuple[bytes, ...] = ()
     """The videos' encoded bytes, in the order the conversation's video parts come."""
+    raw_prompt: tuple[str, str | None] | None = None
+    """For text completions only: the prefix and optional suffix in place of a conversation."""
 
 
 @dataclass(slots=True)
@@ -139,6 +141,20 @@ def render(
     """The prompt's text and ids; with images and videos, each image and each pair of a video's frames sized to at
     most `image_tokens_max` tokens. `layout` is the opened encoder's geometry, defaulting to the model's.
     A video's template item becomes its frame pairs' text before tokenizing."""
+    if request.raw_prompt is not None:
+        prefix, suffix = request.raw_prompt
+        if isinstance(model.template, TekkenTemplate):
+            try:
+                ids = model.template.fim_ids(prefix, suffix)
+            except TemplateFailed as exc:
+                raise BadRequest(str(exc)) from None
+            return Prompt(decode(model.tokenizer, ids), ids, False)
+        if suffix is not None:
+            raise BadRequest("this model does not support suffix infilling")
+        ids = encode(model.tokenizer, prefix)
+        if not ids:
+            raise BadRequest("prompt contains no tokens")
+        return Prompt(prefix, ids, False)
     layout = layout or model.image_layout
     if (request.images or request.videos) and not image_tokens_max:
         raise BadRequest("this engine reads no images or videos")
@@ -250,8 +266,11 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
     """The output as pieces, then one End."""
     max_new = budget(engine, prompt, request.max_tokens)
     detok = Detokenizer(model.tokenizer)
-    parser = model.template.parser(model.tokenizer, prompt.thinking, request.tool_schemas)
-    parser.show_reasoning = request.conversation.enable_thinking is not False
+    if request.raw_prompt is not None:
+        parser = OutputParser(False, tools=False, verbatim=True)
+    else:
+        parser = model.template.parser(model.tokenizer, prompt.thinking, request.tool_schemas)
+        parser.show_reasoning = request.conversation.enable_thinking is not False
     stops = _StopStrings(request.stop)
     generated = 0
     cached = 0
