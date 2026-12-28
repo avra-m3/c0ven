@@ -102,7 +102,8 @@ COPY core/models/qwen4exp/kernel_sizes.h core/models/qwen4exp/layout.h \
      core/models/qwen4exp/
 COPY core/models/qwen4/kernel_sizes.h core/models/qwen4/layout.h \
      core/models/qwen4/
-COPY core/models/nemochonk/kernel_sizes.h core/models/nemochonk/
+COPY core/models/nemochonk/kernel_sizes.h core/models/nemochonk/dflash_shape.h \
+     core/models/nemochonk/
 RUN printf 'cmake_minimum_required(VERSION 3.25)\nproject(kernels NONE)\ninclude(cmake/kernels.cmake)\nadd_subdirectory(kernels)\n' \
       > CMakeLists.txt \
  && cmake -S /opt/c0ven -B /tmp/kbuild -G Ninja \
