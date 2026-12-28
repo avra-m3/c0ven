@@ -117,7 +117,11 @@ def test_family_install(
         seen.append((item.name, directory))
 
     monkeypatch.setattr(model_fetch, "download", get)
-    monkeypatch.setattr(model_fetch, "missing_bytes", lambda files, directory: 0)
+
+    def missing(files: list[RemoteFile], directory: Path) -> int:
+        return 0
+
+    monkeypatch.setattr(model_fetch, "missing_bytes", missing)
     model_fetch.main([name, "--dir", str(tmp_path)])
     assert seen[0] == (target, tmp_path)
     assert len(seen) == count + projectors + 2

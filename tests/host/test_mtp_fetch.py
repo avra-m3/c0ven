@@ -193,7 +193,11 @@ def test_pinned_manifest_matches_loose_weights(model: str, router: list[int]):
 
 def test_nano_gguf_companion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     files: list[tuple[model_fetch.RemoteFile, Path]] = []
-    monkeypatch.setattr(model_fetch, "download", lambda file, directory: files.append((file, directory)))
+
+    def download(file: model_fetch.RemoteFile, directory: Path) -> None:
+        files.append((file, directory))
+
+    monkeypatch.setattr(model_fetch, "download", download)
     dest = tmp_path / "gguf"
     mtp_fetch.main(["nano", "--dir", str(dest)])
     assert dest.is_dir()
