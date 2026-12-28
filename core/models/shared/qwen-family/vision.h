@@ -3,6 +3,7 @@
 
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 #include "api/model.h"
@@ -17,6 +18,12 @@
 namespace engine::qwen_family {
 
 ImageShape image_shape_of(const std::map<std::string, GgufValue> &meta);
+
+// Check before a binding borrows the buffers allocated only for the prompt path.
+inline void check_vision_input(uint32_t chunk, uint32_t width) {
+  if (chunk <= 2) throw std::runtime_error("images need the prompt path (prompt_chunk)");
+  if (!width || width % 64) throw std::runtime_error("vision needs a positive text width divisible by 64");
+}
 
 // The image encoder on one card (vision.cpp). The small f32 tensors stay on the card; the 16-bit weights come from
 // host memory a stage at a time (a layer, or a matrix of the merger) into two slots used in turn.
@@ -50,7 +57,12 @@ class Vision {
  public:
   // Bind in group order on load and wake. The model owns each card until sleep.
   void load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape &image, bool p2p, const char *module,
-            const char *attention, ze::Runtime &rt, HostPool &host, std::span<const VisionBinding> bindings);
+            const char *attention, ze::Runtime &rt, std::span<const VisionBinding> bindings);
+  void pack(ze::Runtime &rt, HostPool &host, const Options &opt, uint64_t slot_bytes);
+  void unbind() {
+    cards_.clear();
+    invalidate();
+  }
   void bind_slots(ze::Runtime &rt, VisionCard &card, uint8_t *stage, uint64_t slot_bytes) const;
   void encode(const Image &im, float *out, ze::Library &lib, Pool &pool);
   uint32_t limit() const { return vmax_tokens_; }
@@ -61,6 +73,7 @@ class Vision {
   void invalidate() { venc_slot_ = -1; }
 
  private:
+  const GgufTensor &tensor(const std::string &name, uint32_t type, const std::vector<uint64_t> &shape) const;
   std::unique_ptr<GgufModel> vgguf_;
   shared::VisionWeights weights_;
   detail::VisionShape shape_{};
