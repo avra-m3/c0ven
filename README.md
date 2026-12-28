@@ -26,8 +26,8 @@ Use C0ven if you have:
   ([help test them](https://github.com/avra-m3/c0ven/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)),
 - an x86-64 CPU, which computes the experts the cards do not hold; the engine loads the build of its CPU code that
   uses the most of the CPU's features (AVX-512 down to plain x86-64),
-- enough RAM that RAM and VRAM together come to 68 GiB with the default model file, or 45 GiB with the smallest
-  ([Choosing a model](docs/CHOOSING_A_MODEL.md)),
+- RAM for the working set and a fast local drive. With less RAM, the engine
+  [reads cold experts from disk](docs/OPTIONS.md). See [Choosing a model](docs/CHOOSING_A_MODEL.md),
 - one person, or a few requests at once, using the model.
 
 C0ven is the wrong tool if you want to run other models, use other GPUs, or serve many users. Use llama.cpp or vLLM

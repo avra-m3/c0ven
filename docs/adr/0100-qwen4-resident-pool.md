@@ -1,6 +1,7 @@
 # ADR-0100: keep Qwen4 KV in spare card memory
 
 **Status:** draft. Supersedes [ADR-0008](0008-kv-cache.md) item 3 in part for Qwen4.
+Decision superseded by [ADR-0132](0132-streamed-kv.md).
 **Revisit when:** the cards need the spare space for another working buffer.
 
 ## Context

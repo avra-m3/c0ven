@@ -5,6 +5,7 @@
 [ADR-0105](0105-fixed-expert-placement.md), and supersedes
 [ADR-0086](0086-isolate-the-qwen4-model.md) item 6 in part as each subsystem migrates off `QWEN_MODEL`
 double-compilation.
+Disk exclusion superseded by [ADR-0133](0133-expert-tiers.md).
 **Revisit when:** a shared subsystem forces a model to pay a measurable step or prompt regression over a
 model-private implementation, or a fourth architecture needs a capability the layered hooks cannot express.
 
