@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <immintrin.h>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -25,7 +24,6 @@
 #include "models/shared/decode_exchange.h"
 #include "models/shared/qwen-family/expert_budget.h"
 #include "models/shared/qwen-family/token_embedding.h"
-#include "models/shared/split_decode.h"
 #include "quant.h"
 #include "util/cache_dir.h"
 
@@ -306,13 +304,7 @@ void Model::load_cards(bool first) {
   if (first && vision_.limit()) vision_.pack(*rt_, *host_pool_, opt_, slot_state_bytes());
   if (first) token_embedding_ = qwen_family::token_embedding(gguf_, *host_pool_, *reader_);
   ring_sync();
-  miss_layers_.clear();
-  for (uint32_t l = 0; l < shape_.layers; l++)
-    if (share_ || !host_layers_[l]->uncached.empty()) miss_layers_.push_back(l);
-  if (!host_poll_ && !miss_layers_.empty())
-    miss_events_ = std::make_unique<ze::EventPool>(*rt_, (uint32_t)miss_layers_.size());
-  else
-    miss_events_.reset();
+  init_decode_events();
   std::fprintf(stderr, "engine: read %.2f GB of weights with O_DIRECT in %.2f s%s\n", reader_->bytes_read() / 1e9,
                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
                first ? ", the arena with them" : "");
@@ -1006,7 +998,7 @@ void Model::load_experts(bool first) {
   if (first && !opt_.host_experts.empty()) {
     cold_ = qwen_family::disk_tier(gguf_, opt_.host_experts, shape_.layers, shape_.experts, ncards_, shape_.used);
     // A disk error can then release every waiting list without relying on a GPU polling timeout.
-    if (!kv_staged_) host_poll_ = false;
+    host_poll_ = false;
   }
   std::vector<qwen_family::ExpertLayer> layers;
   for (uint32_t l = 0; l < shape_.layers; l++) {
@@ -1060,10 +1052,8 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
 // omit the KV claim if its pages are already claimed, and the head if another prompt window follows.
 void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   const uint32_t key = step_list_key(W, kvs, head);
-  size_t gmiss_count = 0;
-  for (uint32_t l : miss_layers_)
-    if (card.holds(l)) gmiss_count++;
-  const bool host_events = !host_poll_ && gmiss_count > 0;
+  const auto parts = decode_.group(kvs, card.l0, card.l1);
+  const bool host_events = !parts.empty();
   // Not in order: the launches between L.together(true) and L.together(false) read the same inputs and write their
   // own outputs, so they may run side by side; each other command waits for those before it.
   std::unique_ptr<ze::List> list;
@@ -1180,7 +1170,6 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   }
   bool normed = false;  // the layer's first norm done by the exchange before it
   size_t mi = 0;
-  while (mi < miss_layers_.size() && miss_layers_[mi] < card.l0) mi++;
   for (uint32_t l = card.l0; l < card.l1; l++) {
     Layer &Ly = card.layers[l];
     if (l == 1) {  // the PLE module (MODEL_IO.md, 1.3), after the host has read the rows (ADR-0015)
@@ -1248,9 +1237,16 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
                    {card.ptab, npp_, kv_pages_, card.cells, card.ncells, plan, Ly.where, Ly.spage, Ly.ref, Ly.mark,
                     Ly.kst, kKvsAhead, Ly.miss, kvs_max_miss(shape_), kvs_req_[card.dev] + (size_t)Ly.idx * kvs_req_stride_},
                    1, 1, 1, 1024);
-          L.launch(q4("kvs_wait_staged"),
-                   {Ly.kst, kvs_max_miss(shape_), kvs_ans_[card.dev] + (size_t)16 * Ly.idx, plan, stuck_},
-                   1, 1, 1, 1);
+          if (host_poll_) {
+            L.launch(q4("kvs_wait_staged"),
+                     {Ly.kst, kvs_max_miss(shape_), kvs_ans_[card.dev] + (size_t)16 * Ly.idx, plan, stuck_},
+                     1, 1, 1, 1);
+          } else {
+            if (mi >= parts.size() || !parts[mi].kv || parts[mi].layer != l)
+              throw std::logic_error("missing KV decode event");
+            L.split();
+            L.wait({(*miss_events_)[parts[mi++].event]});
+          }
           L.launch(q4("kvs_gather_staged"),
                    {kvs_stage_k_[card.dev], kvs_stage_v_[card.dev], Ly.kc, Ly.vc, card.nkv, Ly.kst, Ly.miss,
                     kvs_max_miss(shape_)},
@@ -1291,7 +1287,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
                                     card.groups, card.ngroups, shape_.experts}, 1, 1, 1, group_wg(W));
     L.launch(q4("swiglu_a8"), {card.shg, card.shu, card.ff, plan, card.sha8}, (card.ff / 32 + 3) / 4, W, 1, 64);
     L.together(false);
-    const bool layer_split = host_events && mi < miss_layers_.size() && miss_layers_[mi] == l;
+    const bool layer_split = mi < parts.size() && parts[mi].layer == l && !parts[mi].kv;
     if (layer_split) L.split();
     if (Ly.cache) {
       const uint32_t A = moe_group_rows(W);
@@ -1323,7 +1319,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
       matvec(L, card, Ly.sh_down, card.sha8, card.s, W, nrows);
     }
     if (layer_split) {
-      if (c == 0) L.wait({(*miss_events_)[(uint32_t)mi]});
+      if (c == 0) L.wait({(*miss_events_)[parts[mi].event]});
       mi++;
     } else if (c == 0) {
       L.launch(q4("cpu_wait"), {nmiss, ans_seq_ + 16 * l, plan, stuck_}, 1, 1, 1, 1);
@@ -1363,6 +1359,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   } else if (head) {
     record_head(L, card, plan, W);
   }
+  if (mi != parts.size()) throw std::logic_error("unused host decode event");
   L.close();
   card.lists[key] = std::move(list);
 }
@@ -1534,158 +1531,7 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
     for (uint32_t q = 0; q < r; q++) first = first && rows[q].slot != rows[r].slot;
     if (first) set_rope(rows[r].slot, rows[r].pos, true);
   }
-  for (uint32_t i = 0; i < events_->size(); i++) ZE_CHECK(zeEventHostReset((*events_)[i]));
-  stats_ = {};
-  std::vector<CpuExperts::Job> jobs;
-  qwen_family::ExpertLeases leases{cold_.get(), {}};
-  std::vector<float> xs((size_t)n * E);
-  const uint32_t step = plan_->step;
-  auto gather_ngram = [&] {
-    // The n-gram rows, all read at once while the cards run layer 0 (ADR-0015); they wait for the event before layer 1.
-    int32_t t[STEP_MAX_ROWS], p1[STEP_MAX_ROWS], p2[STEP_MAX_ROWS];
-    for (uint32_t r = 0; r < n; r++) t[r] = rows[r].token, p1[r] = rows[r].p1, p2[r] = rows[r].p2;
-    ngram_->gather_rows(t, p1, p2, n, ngram_u_);
-    ZE_CHECK(zeEventHostSignal((*events_)[ngram_ev()]));
-  };
-  const bool host_events = !host_poll_ && !miss_layers_.empty();
-  if (host_events) {
-    for (uint32_t i = 0; i < miss_events_->size(); i++) ZE_CHECK(zeEventHostReset((*miss_events_)[i]));
-    bool ngram_done = false;
-    for (uint32_t g = 0; g < ngroups(); g++) {
-      const Group &grp = groups_[g];
-      std::vector<size_t> gmiss;
-      for (size_t mi = 0; mi < miss_layers_.size(); mi++)
-        if (miss_layers_[mi] >= grp.l0 && miss_layers_[mi] < grp.l1) gmiss.push_back(mi);
-      const bool holds_ple = grp.l0 <= 1 && 1 < grp.l1;
-      if (gmiss.empty()) {
-        for (uint32_t c = grp.w; c-- > 0;) group_card(g, c).lists.at(key)->execute();
-        if (holds_ple && !ngram_done) {
-          gather_ngram();
-          ngram_done = true;
-        }
-        for (uint32_t c = 0; c < grp.w; c++) group_card(g, c).lists.at(key)->synchronize();
-      } else {
-        model_ops::run_split_decode(
-            grp.w, gmiss.size(),
-            [&](uint32_t c, uint32_t part) { group_card(g, c).lists.at(key)->execute_part(part); },
-            [&](uint32_t c, uint32_t part) { group_card(g, c).lists.at(key)->synchronize_part(part); },
-            [&]() {
-              if (holds_ple && !ngram_done) {
-                gather_ngram();
-                ngram_done = true;
-              }
-            },
-            [&]() noexcept {
-              return !holds_ple || ngram_done || zeEventHostSignal((*events_)[ngram_ev()]) == ZE_RESULT_SUCCESS;
-            },
-            [&](size_t local_mi) {
-              const uint32_t l = miss_layers_[gmiss[local_mi]];
-              jobs.clear();
-              leases.held.clear();
-              HostLayer &hl = *host_layers_[l];
-              for (uint32_t r = 0; r < n; r++) {
-                MissJob &J = jobs_[(size_t)l * STEP_MAX_ROWS + r];
-                const uint32_t nm = J.nmiss;
-                if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
-                if (nm == 0) continue;
-                std::memcpy(xs.data() + (size_t)r * E, J.x, E * 4);
-                for (uint32_t k = 0; k < nm; k++) jobs.push_back({leases.get(hl, J.ids[k]), r, J.w[k]});
-              }
-              if (!jobs.empty()) {
-                stats_.misses += (uint32_t)jobs.size();
-                stats_.layers_missed++;
-                stats_.distinct_misses +=
-                    cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
-                _mm_sfence();
-              }
-            },
-            [&](size_t local_mi) { ZE_CHECK(zeEventHostSignal((*miss_events_)[(uint32_t)gmiss[local_mi]])); },
-            [&](size_t local_mi) noexcept {
-              return zeEventHostSignal((*miss_events_)[(uint32_t)gmiss[local_mi]]) == ZE_RESULT_SUCCESS;
-            },
-            []() noexcept { return ze::queue_stuck(); }, []() noexcept { ze::mark_stuck(); });
-      }
-    }
-  } else {
-    for (uint32_t c = ncards_; c-- > 0;) cards_[c]->lists.at(key)->execute();
-    gather_ngram();
-    std::vector<std::vector<bool>> kv_flushed;
-    if (kv_staged_) kv_flushed.assign(ncards_, std::vector<bool>(shape_.attn_layers(), false));
-    for (uint32_t l = 0; l < shape_.layers; l++) {
-      if (kv_staged_ && kvs && shape_.attn(l)) {
-        const uint32_t g = layer_group_[l];
-        for (uint32_t ci = 0; ci < group_width(g); ci++) {
-          Card &card = group_card(g, ci);
-          const uint32_t d = card.dev;
-          Layer &L = card.layers[l];
-          const uint32_t a = L.idx;
-          uint32_t *req = kvs_req_[d] + (size_t)a * kvs_req_stride_;
-          std::atomic_ref<uint32_t> kseq(req[0]);
-          auto kt0 = std::chrono::steady_clock::now();
-          for (uint32_t k = 0; kseq.load(std::memory_order_acquire) != step; k++) {
-            _mm_pause();
-            if ((k & 0xffff) == 0 && std::chrono::steady_clock::now() - kt0 > std::chrono::seconds(10)) {
-              ze::mark_stuck();
-              throw std::runtime_error("card did not publish layer " + std::to_string(l) + "'s KV misses");
-            }
-          }
-          const uint32_t nmiss = std::min(req[1], kvs_max_miss(shape_));
-          if (nmiss > 0) {
-            flush_dec_kv(d, l, rows, n);
-            kv_flushed[d][a] = true;
-            const uint64_t pb = (uint64_t)KV_PAGE_CELLS * card.nkv * shape_.kv_head_bytes();
-            uint8_t *sk = kvs_stage_k_[d], *sv = kvs_stage_v_[d];
-            if (nmiss >= 64) {
-              pool_->run(nmiss, [&](uint64_t k) {
-                const uint32_t p = req[2 + k];
-                std::memcpy(sk + k * pb, L.khost + (uint64_t)p * pb, pb);
-                std::memcpy(sv + k * pb, L.vhost + (uint64_t)p * pb, pb);
-              });
-            } else {
-              for (uint32_t k = 0; k < nmiss; k++) {
-                const uint32_t p = req[2 + k];
-                std::memcpy(sk + (uint64_t)k * pb, L.khost + (uint64_t)p * pb, pb);
-                std::memcpy(sv + (uint64_t)k * pb, L.vhost + (uint64_t)p * pb, pb);
-              }
-            }
-            std::atomic_ref<uint32_t>(kvs_ans_[d][16 * a]).store(step, std::memory_order_release);
-          }
-        }
-      }
-      // The layer's records (ADR-0011): spin until card 0 publishes each row's for this step; then all the rows'
-      // misses at once, each expert's weights read once.
-      jobs.clear();
-      leases.held.clear();
-      HostLayer &hl = *host_layers_[l];
-      for (uint32_t r = 0; r < n; r++) {
-        MissJob &J = jobs_[(size_t)l * STEP_MAX_ROWS + r];
-        std::atomic_ref<uint32_t> seq(J.seq);
-        auto t0 = std::chrono::steady_clock::now();
-        for (uint32_t k = 0; seq.load(std::memory_order_acquire) != step; k++) {
-          _mm_pause();
-          if ((k & 0xffff) == 0 && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10))
-            throw std::runtime_error("card 0 did not publish layer " + std::to_string(l) + "'s experts");
-        }
-        const uint32_t nm = J.nmiss;
-        if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
-        if (nm == 0) continue;  // the skip
-        std::memcpy(xs.data() + (size_t)r * E, J.x, E * 4);
-        for (uint32_t k = 0; k < nm; k++) jobs.push_back({leases.get(hl, J.ids[k]), r, J.w[k]});
-      }
-      if (jobs.empty()) continue;
-      stats_.misses += (uint32_t)jobs.size();
-      stats_.layers_missed++;
-      stats_.distinct_misses +=
-          cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
-      std::atomic_ref<uint32_t>(ans_seq_[16 * l]).store(step, std::memory_order_release);
-    }
-    for (auto &card : cards_) card->lists.at(key)->synchronize();
-    if (kv_staged_) {
-      for (auto &card : cards_)
-        for (uint32_t l = card->l0; l < card->l1; l++)
-          if (card->layers[l].attn && !kv_flushed[card->dev][card->layers[l].idx]) flush_dec_kv(card->dev, l, rows, n);
-    }
-  }
+  run_decode(key, kvs, rows, n, input);
   if (*stuck_)
     throw std::runtime_error(kv_staged_ ? "a card gave up waiting for the host (experts or staged KV)"
                                         : "card 0 gave up waiting for the CPU's experts");

@@ -11,13 +11,11 @@
 
 namespace engine::shared {
 
-HostSlab *init_kv_host(HostPool &pool, uint64_t bytes, uint64_t budget, uint64_t fallback, bool can_stage) {
+HostSlab *init_kv_host(HostPool &pool, uint64_t bytes, uint64_t budget, uint64_t fallback) {
   if (!bytes || !budget) return nullptr;
-  if (can_stage)
-    if (auto *slab = pool.alloc_slab(HostPoolTag::kv, bytes, budget)) return slab;
+  if (auto *slab = pool.alloc_slab(HostPoolTag::kv, bytes, budget)) return slab;
   pool.check_fallback(HostPoolTag::kv, bytes, fallback);
-  std::fprintf(stderr, "engine: kv: %s; using ordinary pinned host memory\n",
-               can_stage ? "no reserved huge pages for the pool" : "host staging unavailable");
+  std::fprintf(stderr, "engine: kv: no reserved huge pages for the pool; using ordinary pinned host memory\n");
   return nullptr;
 }
 

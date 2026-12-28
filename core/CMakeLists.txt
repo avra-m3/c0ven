@@ -61,6 +61,7 @@ option(ENGINE_CHECK_LISTS "Check that one thread at a time calls each command li
 # The same host methods compile against each model's private class and card layout.
 foreach(model qwen4exp qwen4)
   add_library(${model}_cache OBJECT
+    models/shared/qwen-family/decode.cpp
     models/shared/qwen-family/kv_share.cpp
     models/shared/qwen-family/kv_stream.cpp
     models/shared/qwen-family/mtp_weights.cpp

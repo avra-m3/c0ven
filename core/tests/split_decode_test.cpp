@@ -86,6 +86,28 @@ std::string catch_what(Fn &&fn) {
 
 int main() {
   {
+    engine::model_ops::DecodeSchedule decode;
+    decode.add(0, false, true);
+    decode.add(1, true, true);
+    decode.add(2, false, false);
+    decode.add(3, true, false);
+    decode.add(4, false, true);
+    const auto first = decode.group(true, 0, 1), later = decode.group(true, 1, 4);
+    EXPECT(decode.size() == 5 && first.size() == 1 && first[0].event == 0, "first group");
+    EXPECT(later.size() == 3 && later[0].kv && later[0].layer == 1 && !later[1].kv && later[1].layer == 1 &&
+               later[2].kv && later[2].layer == 3, "group must service staged KV before experts");
+    const auto claimed = decode.group(false, 1, 4);
+    EXPECT(claimed.size() == 1 && claimed[0].event == later[1].event, "claims skip only KV events");
+    EXPECT(decode.group(false, 2, 4).empty(), "resident group should need no host work");
+  }
+  {
+    Harness h(2, 0);
+    h.run();
+    EXPECT(!h.stuck && h.ngram_signals == 1, "all-resident group still serves the PLE");
+    for (uint32_t c = 0; c < h.ncards; ++c)
+      EXPECT(h.execs[c] == std::vector<int>{0} && h.syncs[c] == std::vector<int>{0}, "only one unsplit list");
+  }
+  {
     Harness h(2, 3);
     h.run();
     EXPECT(!h.stuck, "normal run leaves stuck false");
