@@ -147,14 +147,14 @@ def render(model: Model, request: Request, image_tokens_max: int = 0) -> Prompt:
         raise BadRequest(str(exc)) from None
     try:
         if isinstance(model.template, TekkenTemplate):
-            ids = model.template.ids(request.conversation)
+            ids, thinking = model.template.prompt(request.conversation)
             placed: list[PromptImage] = []
             if prepared:
                 controls = tuple(_pad(model, tag) for tag in ("[IMG]", "[IMG_BREAK]", "[IMG_END]"))
                 if controls != (10, 12, 13):
                     raise BadRequest("unexpected Tekken image controls")
                 ids, placed = expand(ids, controls[0], prepared, row_ends=(controls[1], controls[2]))
-            return Prompt(decode(model.tokenizer, ids), ids, bool(ids and ids[-1] == model.template.think), placed)
+            return Prompt(decode(model.tokenizer, ids), ids, thinking, placed)
         text = model.template.render(request.conversation)
     except ImageError as exc:
         raise BadRequest(str(exc)) from None
@@ -287,7 +287,14 @@ async def stream(model: Model, engine: Engine, request: Request, prompt: Prompt)
                     try:
                         pieces = list(parser.tokens(detok, ids, model.stop_ids))
                     except ToolCallError as exc:
-                        yield End(Finish.ERROR, len(prompt.ids), generated, cached, error=str(exc))
+                        yield End(
+                            Finish.ERROR,
+                            len(prompt.ids),
+                            generated,
+                            cached,
+                            error=str(exc),
+                            receive_gaps_ns=gap_summary(),
+                        )
                         return
                     for piece in pieces:
                         if isinstance(piece, Content):

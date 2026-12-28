@@ -233,11 +233,14 @@ def component_paths(
 ) -> tuple[Path | None, Path | None]:
     """Return the drafter and vision paths selected by add_component_args for model, or neither without a model.
     Disable flags skip discovery even with explicit paths. Otherwise pass cards and table_cache to the model's
-    drafter lookup. A bad file or directory raises ValueError or OSError."""
+    drafter lookup. Check both selected paths exist. A bad file or directory raises ValueError or OSError."""
     if model is None:
         return None, None
     draft = None if args.no_draft else args.draft_dir or setup.draft_dir(model, table_cache, cards=cards)
     vision = None if args.no_vision else args.vision or setup.vision_file(model)
+    for component in (draft, vision):
+        if component is not None:
+            component.stat()
     return draft, vision
 
 
@@ -565,9 +568,10 @@ def serve(
             if wake_now:
                 load = Load()
                 facts = engine.wake()
+                # Check the retained disk tier against the new facts before publishing READY.
+                scheduler = Scheduler(engine, facts, options, rule, cost=read_cost(cost_file), disk=tier)
                 if (failure := loaded(facts, load)) is not None:
                     raise RuntimeError(failure)
-                scheduler = Scheduler(engine, facts, options, rule, cost=read_cost(cost_file), disk=tier)
                 state = State.AWAKE
             if not scheduler.idle:
                 for e in scheduler.tick(0.002):

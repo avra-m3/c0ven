@@ -10,7 +10,7 @@ from pathlib import Path
 
 import gguf
 
-from engine.gguf_files import first_shard, shard_identity, shard_paths
+from engine.gguf_files import SHARD, first_shard, shard_identity, shard_paths
 from engine.safetensors import Tensor
 
 _GLOBAL = {
@@ -158,8 +158,14 @@ def gguf_draft(model: Path, pattern: str) -> Path | None:
     first = first_shard(model)
     if _read(first, pattern).nextn:
         return first
-    companion = first.with_name("mtp-" + first.name)
-    return companion if companion.is_file() else None
+    names = [first.name]
+    if match := SHARD.fullmatch(first.name):
+        names.insert(0, f"{match['stem']}.gguf")
+    for name in names:
+        companion = first.with_name("mtp-" + name)
+        if companion.is_file() and _read(companion, pattern).nextn:
+            return companion
+    return None
 
 
 def logical_tensors(header: Header, pattern: str, *, draft: bool, base: int) -> list[Tensor]:
@@ -237,10 +243,11 @@ def gguf_planes(model: Path, pattern: str, draft: Path | None) -> tuple[tuple[Pa
     paths = target.paths
     tensors = logical_tensors(target, pattern, draft=False, base=0)
     if draft is not None:
-        head = _read(draft, pattern)
+        first = first_shard(draft)
+        embedded = any(first.samefile(path) for path in paths)
+        head = target if embedded else _read(first, pattern)
         if not head.nextn:
             raise ValueError(f"{draft}: no Nano MTP layer")
-        embedded = head.paths == paths
         tensors.extend(logical_tensors(head, pattern, draft=True, base=0 if embedded else len(paths)))
         if not embedded:
             paths += head.paths
