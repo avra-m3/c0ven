@@ -124,3 +124,4 @@ make it worth deciding again.
 | [0122](0122-runtime-qwen-routers.md) | Pass the Qwen router width at run time | draft | the number of experts selected per token changes |
 | [0123](0123-dflash-selector.md) | Score DFlash 2 candidates with the previous sampled token | draft | the drafter uses another selection rule |
 | [0124](0124-nano-context.md) | Bound Nano index scores per tile and use the checkpoint context | draft | a Nano checkpoint trains past 1,048,576 positions |
+| [0128](0128-nano-shape.md) | Read indexed Nano dense width, vocabulary and schedule from the file | draft | a model needs other mixer or expert kernels |

@@ -29,7 +29,7 @@ void FFN::record_partial_y2(ze::List &list, uint32_t index, bool is_shared, uint
   if (!index || !rows || !partial || !peer_partial || !bf16_hidden)
     throw std::invalid_argument("invalid Nano FFN FP32 Y2 partial run");
   const auto prefix = layer_prefix(index - is_shared) + (is_shared ? "shared_experts." : "ffn.ffn.");
-  const auto width = (is_shared ? shared : dense) / 2;
+  const auto width = (is_shared ? shared : weights.dense_width) / 2;
   const auto &trunk = card ? weights.trunk1 : weights.trunk;
   auto *w1 = trunk.at(prefix + "w1.weight"), *w2 = trunk.at(prefix + "w2.weight");
   if (rows <= 8) {
@@ -56,7 +56,7 @@ void FFN::tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, c
   if (bf16_hidden && !s.hidden_bf16) throw std::invalid_argument("missing BF16 hidden tile");
   // The shared expert is named after the preceding mixer in the checkpoint.
   const auto prefix = layer_prefix(index - is_shared) + (is_shared ? "shared_experts." : "ffn.ffn.");
-  const auto width = (is_shared ? shared : dense) / (partial ? 2 : 1);
+  const auto width = (is_shared ? shared : weights.dense_width) / (partial ? 2 : 1);
   const auto &trunk = card ? weights.trunk1 : weights.trunk;
   auto *w1 = trunk.at(prefix + "w1.weight"), *w2 = trunk.at(prefix + "w2.weight");
   auto activate = lib.get(card, "ffn_bf16", "ffn_activate");

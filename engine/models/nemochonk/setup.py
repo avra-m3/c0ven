@@ -157,9 +157,12 @@ def open_config(
                 raise PlanError("Nano GGUF drafting requires a GGUF file or a DFlash 2 directory")
         mtp = draft is not None and dflash is None
         table = read_table(model, draft=draft if draft and mtp and not indexed else mtp)
+        pattern = table.params["hybrid_layer_pattern"]
+        if dflash and (table.params["vocab_size"] != 262_144 or pattern != LAYER_PATTERN):
+            raise PlanError("Nano DFlash requires its trained layer schedule and vocabulary")
         memory = model_memory(table, options.cards, dflash=dflash)
         tensors = tuple(
-            Tensor(t.name, _TYPE[t.dtype], t.shard, t.offset, t.nbytes, t.shape, split_of(t.name), t.layer)
+            Tensor(t.name, _TYPE[t.dtype], t.shard, t.offset, t.nbytes, t.shape, split_of(t.name, pattern), t.layer)
             for t in table.tensors
             if t.loaded
         )

@@ -45,8 +45,8 @@ std::string mismatch(const Json &params, const Json &required) {
   return {};
 }
 
-constexpr std::string_view kParams = R"({
-  "dim": 3072, "n_layers": 72, "hidden_dim": 12288, "vocab_size": 262144, "n_heads": 16, "n_kv_heads": 1,
+constexpr std::string_view kKernelParams = R"({
+  "dim": 3072, "n_layers": 72, "n_heads": 16, "n_kv_heads": 1,
   "head_dim": 256, "ffn_type": "squared_relu", "squared_relu_tanh_clamp_scale": 16.0, "norm_eps": 1e-5,
   "layer_naming_convention": "megatron", "tied_embeddings": false, "unemb_logits_in_fp32": true,
   "softmax_tanh_gating": null, "llama_4_scaling": null, "ssmax_scaling": false, "lerope": false,
@@ -74,7 +74,7 @@ constexpr std::string_view kDraftParams = R"({"mtp": {
 }})";
 
 Json required_params(bool draft) {
-  auto params = parse_json(draft ? kDraftParams : kParams);
+  auto params = parse_json(draft ? kDraftParams : kKernelParams);
   auto &model = draft ? params.object.at("mtp") : params;
   model.object["nope"] = Json{.kind = Json::Kind::String, .string = "nope"};
   model.object["ragged_attention"] = Json{};
@@ -83,16 +83,17 @@ Json required_params(bool draft) {
                         "ssmax_scaling": false, "sharing": null})");
   dsa.object["topk"] = Json{.kind = Json::Kind::Number, .number = NANO_IDX_TOPK};
   dsa.object["norm_eps"] = Json{.kind = Json::Kind::Number, .number = NANO_IDX_EPS};
-  if (!draft) {
-    model.object["hybrid_layer_pattern"] = Json{.kind = Json::Kind::String, .string = std::string(kPattern)};
-    std::string sharing;
-    for (char tag : kPattern) {
-      if (!sharing.empty()) sharing += ',';
-      sharing += tag == '*' ? "full" : "off";
-    }
-    dsa.object["sharing"] = Json{.kind = Json::Kind::String, .string = std::move(sharing)};
-  }
+  if (!draft) dsa.object.erase("sharing");
   return params;
+}
+
+std::string sharing(std::string_view pattern) {
+  std::string result;
+  for (char tag : pattern) {
+    if (!result.empty()) result += ',';
+    result += tag == '*' ? "full" : "off";
+  }
+  return result;
 }
 
 std::string read_shape(const Json &params, bool draft, ModelShape &shape) {
@@ -100,6 +101,32 @@ std::string read_shape(const Json &params, bool draft, ModelShape &shape) {
   auto key = mismatch(params, target);
   if (key.empty() && draft) key = mismatch(params, mtp);
   if (!key.empty()) return key;
+  auto aligned = [&](const char *name, uint32_t &size, uint32_t multiple, uint32_t minimum) {
+    const auto *v = params.find(name);
+    if (!v || v->kind != Json::Kind::Number || v->number < minimum || v->number > size ||
+        std::floor(v->number) != v->number || uint32_t(v->number) % multiple)
+      return false;
+    size = uint32_t(v->number);
+    return true;
+  };
+  // Both halves must fill complete activation and draft head work groups.
+  if (!aligned("hidden_dim", shape.hidden_dim, 256, 256)) return "hidden_dim";
+  if (!aligned("vocab_size", shape.vocab_size, 64, 1256)) return "vocab_size";
+  const auto *p = params.find("hybrid_layer_pattern");
+  if (!p || p->kind != Json::Kind::String || p->string.size() != kPattern.size()) return "hybrid_layer_pattern";
+  const auto &pattern = p->string;
+  // The replay, recurrent state and expert tables reserve fixed counts, not fixed layer numbers.
+  for (char tag : std::string_view("M*E-"))
+    if (std::count(pattern.begin(), pattern.end(), tag) != std::count(kPattern.begin(), kPattern.end(), tag))
+      return "hybrid_layer_pattern";
+  for (size_t i = 0; i < pattern.size(); ++i) {
+    if (pattern[i] == 'E' && (!i || (pattern[i - 1] != 'M' && pattern[i - 1] != '*')))
+      return "hybrid_layer_pattern";
+  }
+  if (pattern.front() == '-' || pattern.find("--") != std::string::npos) return "hybrid_layer_pattern";
+  shape.pattern = pattern;
+  const auto *mode = params.at("dsa").find("sharing");
+  if (!mode || mode->kind != Json::Kind::String || mode->string != sharing(pattern)) return "dsa.sharing";
   const auto *length = params.find("max_position_embeddings");
   if (!length || length->kind != Json::Kind::Number || length->number < 1 || length->number > UINT32_MAX ||
       std::floor(length->number) != length->number)
@@ -122,7 +149,15 @@ std::string read_shape(const Json &params, bool draft, ModelShape &shape) {
 
 }  // namespace
 
-Json target_params() { return required_params(false); }
+Json target_params() {
+  auto params = required_params(false);
+  const ModelShape defaults;
+  params.object["hidden_dim"] = Json{.kind = Json::Kind::Number, .number = double(defaults.hidden_dim)};
+  params.object["vocab_size"] = Json{.kind = Json::Kind::Number, .number = double(defaults.vocab_size)};
+  params.object["hybrid_layer_pattern"] = Json{.kind = Json::Kind::String, .string = std::string(kPattern)};
+  params.object.at("dsa").object["sharing"] = Json{.kind = Json::Kind::String, .string = sharing(kPattern)};
+  return params;
+}
 
 bool matches(const SafetensorsSource &source) {
   ModelShape shape;
@@ -174,12 +209,13 @@ static void bind_weights(Weights &result, bool draft, auto bind) {
       add(base + ".w2.weight", {768, 4096}, SplitAxis::columns, QT_MXFP4);
     }
   };
+  const auto &model = result.shape;
   add("norm.weight", {3072});
-  add("output.weight", {262144, 3072}, SplitAxis::rows);
-  add("tok_embeddings.weight", {262144, 3072}, SplitAxis::columns);
+  add("output.weight", {model.vocab_size, 3072}, SplitAxis::rows);
+  add("tok_embeddings.weight", {model.vocab_size, 3072}, SplitAxis::columns);
   add("wide_residual_readout.read_logit", {3});
-  for (size_t i = 0; i < kPattern.size(); ++i) {
-    const char tag = kPattern[i];
+  for (size_t i = 0; i < model.pattern.size(); ++i) {
+    const char tag = model.pattern[i];
     // Shortcut MoE shares the preceding attention layer's number.
     const auto layer = "layers." + std::to_string(i - (tag == 'E')) + ".";
     const auto block = layer + (tag == 'M' || tag == '*' ? "attention" : "ffn");
@@ -205,8 +241,8 @@ static void bind_weights(Weights &result, bool draft, auto bind) {
     } else if (tag == '*') {
       attention(a);
     } else if (tag == '-') {
-      projection(layer + "ffn.ffn.w1", 12288, 3072, SplitAxis::rows);
-      projection(layer + "ffn.ffn.w2", 3072, 12288, SplitAxis::columns);
+      projection(layer + "ffn.ffn.w1", model.hidden_dim, 3072, SplitAxis::rows);
+      projection(layer + "ffn.ffn.w2", 3072, model.hidden_dim, SplitAxis::columns);
     } else {
       experts(layer);
       add(layer + "shortcut_moe_reader.read_logit", {3});
@@ -227,6 +263,7 @@ Weights load_gguf(const std::string &path, const std::string &draft) {
   const GgufBank target(model, 0, kPattern);
   Weights result{model.files()};
   result.gguf = true;
+  result.shape.pattern = kPattern;
   const auto length = model.get_int("nemochonk.context_length");
   result.shape.max_position_embeddings = uint32_t(std::min<int64_t>(max_context, length));
   std::optional<GgufModel> head;
