@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 from engine.models.shared.dflash import (
     DflashTensors,
     DraftKind,
+    draft_vocab,
     draft_weight_bytes,
     read_dflash_geometry,
     read_dflash_shapes,
@@ -41,7 +42,9 @@ def read_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
     kind = require_dflash_or_mtp(directory)
     if kind is DraftKind.DFLASH:
         geometry = read_dflash_geometry(directory)
-        return DflashTensors(geometry, read_dflash_shapes(directory, expected=geometry.shapes()))
+        return DflashTensors(
+            geometry, read_dflash_shapes(directory, expected=geometry.shapes()), draft_vocab(directory, 2**31)
+        )
     manifest = json.loads((directory / "mtp-manifest.json").read_text())
     return {n: tuple(t["shape"]) for n, t in manifest.items() if n != "source"}
 
@@ -201,7 +204,7 @@ def _mtp_slots(
     return experts * (3 * matrix + 4)
 
 
-def kv_per_slot(shapes: dict[str, tuple[int, ...]], context: int, cards: int, dflash_value_bytes: int = 4) -> int:
+def kv_per_slot(shapes: dict[str, tuple[int, ...]], context: int, cards: int, dflash_value_bytes: int = 2) -> int:
     """One slot's K and V on each card, bytes. The MTP layer holds them as Q8_0 for the whole context (`load_mtp`), and
     each DFlash 2 layer in a ring of its own, with `dflash_value_bytes` per value (`load_dflash`)."""
     keys = [(name, shape[0]) for name, shape in shapes.items() if name.endswith("self_attn.k_proj.weight")]
@@ -227,4 +230,6 @@ def draft_per_card(
         if _UNUSED in name or name.startswith(_MTP_MLP + "experts."):
             continue
         total += draft_weight_bytes(name, shape, cards)
+    if isinstance(shapes, DflashTensors):
+        total += 4 * len(shapes.ids)
     return total

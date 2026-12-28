@@ -66,8 +66,7 @@ def open_config(
             _WORKING,
             card_vram=options.card_vram,
             working_experts=256,
-            dflash_value_bytes=2,
-            dflash_prompt=True,
+            dflash_attention_input=True,
             mtp_expert_bytes=mtp_expert_bytes,
             resident_block_bytes=2 * MIB,  # ADR-0045: estimated device VM granularity.
         ),

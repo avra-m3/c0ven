@@ -236,7 +236,7 @@ The Flash-Next head cannot be used.
 
 #### A smaller DFlash output vocabulary
 
-With `draft-vocab.u32` in the Qwen4 or Flash-Next DFlash directory, the drafter scores only the listed target
+All three targets accept `draft-vocab.u32` in the DFlash directory. With it, the drafter scores only the listed target
 token IDs. The target still verifies against its full vocabulary. Without the file the drafter scores
 the full vocabulary too. The file contains 1 to 65,536 strictly increasing unsigned 32-bit IDs in
 little-endian order, with no header. A truncated file, a duplicate or an out-of-range ID fails the load.
@@ -250,7 +250,8 @@ uv run python -m tools.dflash_vocab --tokenizer /path/to/tokenizer.json --covera
   --output /path/to/staging/draft-vocab.u32 /path/to/code /path/to/prose /path/to/extraction
 ```
 
-Use the tokenizer whose IDs match the served target GGUF. Each corpus is a UTF-8 document or a directory
+Use the target's `tokenizer.json` for Qwen or `tekken.json` for Nano. The IDs must match the served checkpoint.
+Each corpus is a UTF-8 document or a directory
 of `.txt` documents, searched recursively. The tool tokenizes each file whole, preserving line breaks and
 without adding special tokens. It reserves the tokenizer's special IDs, whitespace-only tokens and tokens
 containing control characters, including newline and tab. For each corpus it adds the most frequent remaining
@@ -275,8 +276,7 @@ The planner counts the [restored weights](adr/0111-nano-gguf.md), not the file s
 For either target format, put the [Nano DFlash 2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2)
 `model.safetensors` and `config.json` in `dflash/` beside the GGUF or inside the safetensors directory.
 Use `--engine-arg=--draft-dir=/path/to/dflash` for another directory. It takes precedence over MTP.
-The [verifier](adr/0116-nano-dflash.md) takes up to seven proposals from each causal block on one or two
-cards. The target scores every proposal. The drafter uses the target's output head and the [DFlash 2 selector](#the-dflash-2-drafter).
+The [verifier](adr/0116-nano-dflash.md) takes up to seven proposals per block. The target scores every proposal. The drafter uses the target's output head and the [DFlash 2 selector](#the-dflash-2-drafter).
 
 Without DFlash, two cards use a GGUF's embedded NextN block or look for a companion named `mtp-` followed by the
 target file name. For a split target such as `model-00001-of-00002.gguf`, the engine checks `mtp-model.gguf`
@@ -438,5 +438,7 @@ cards in the last group. A head has 32 to 256 values in multiples of 32. Each ca
 width must also be a multiple of 32. The convolution has two taps. Its group size must divide the
 hidden size. The window must hold at least eight positions.
 
-Non-causal blocks have eight rows. A causal drafter for Qwen4 or Nano may use a longer block. The
-engine takes the first eight rows, including the anchor.
+All three targets read `dflash_config.mask_token_id` and `is_causal` from `config.json`.
+The mask token must belong to the target vocabulary. When `is_causal` is absent or false,
+each row sees the full eight-row block. With `true`, it sees only itself and the preceding rows.
+A causal block can be longer. The engine uses the first eight rows, including the anchor.
