@@ -25,7 +25,7 @@ import protocol
 from frontend.admin import Admin
 from frontend.app import create_app
 from frontend.engine_client import EngineClient, SleepMode
-from frontend.model import load, nano_path
+from frontend.model import load
 
 log = logging.getLogger("frontend")
 
@@ -54,7 +54,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--context",
         type=int,
         default=0,
-        help="tokens per slot; default: the model file's context length (Nano: 131072, also its limit)",
+        help="tokens per slot; default: the model file's context length",
     )
     p.add_argument(
         "--kv-tokens",
@@ -100,11 +100,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args = p.parse_args(argv)
     if not (math.isfinite(args.kv_disk_gib) and args.kv_disk_gib > 0):
         p.error("--kv-disk-gib must be a positive number")
-    nano = nano_path(args.model)
-    if nano and args.context == 0:
-        args.context = 131_072
-    if nano and args.context > 131_072:
-        p.error("Nano supports --context up to 131072")
     return args
 
 

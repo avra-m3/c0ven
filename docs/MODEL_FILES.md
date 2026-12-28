@@ -283,7 +283,8 @@ The [encoder](spec/MODEL_VISION.md#nano) runs on the CPU. Use `--engine-arg=--no
 and its host memory allowance.
 
 - The built-in MTP layer needs two cards. Without a compatible drafter, Nano decodes one token a step.
-- `--context` is a multiple of 4 up to 131,072, which is also the default.
+- `--context` is a multiple of 4 up to the smaller of the checkpoint limit and 1,048,576.
+  A separate MTP file can lower this limit. The default rounds down to a whole page. A smaller context leaves room for more experts.
 - KV stays on the cards without a host copy. A checkpoint can spill to the [disk tier](CACHING.md#the-disk-tier).
 - The built-in template uses Tekken v15 controls for tools and reasoning. It accepts `low`, `high` (default) and
   `max`. With [thinking disabled](API.md#reasoning-effort), the prompt sets `low` and ends in an empty

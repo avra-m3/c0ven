@@ -241,14 +241,16 @@ def gguf_planes(model: Path, pattern: str, draft: Path | None) -> tuple[tuple[Pa
     Raise ValueError for incompatible files, OSError on I/O."""
     target = _read(model, pattern)
     paths = target.paths
+    context = target.context
     tensors = logical_tensors(target, pattern, draft=False, base=0)
     if draft is not None:
         first = first_shard(draft)
         embedded = any(first.samefile(path) for path in paths)
         head = target if embedded else _read(first, pattern)
+        context = min(context, head.context)
         if not head.nextn:
             raise ValueError(f"{draft}: no Nano MTP layer")
         tensors.extend(logical_tensors(head, pattern, draft=True, base=0 if embedded else len(paths)))
         if not embedded:
             paths += head.paths
-    return paths, tuple(tensors), target.context
+    return paths, tuple(tensors), context

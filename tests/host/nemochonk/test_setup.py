@@ -122,6 +122,8 @@ def test_architecture(nano: Path, shards: tuple[Path, ...]):
         ("nope", "rope"),
         ("dsa.norm_eps", 2e-6),
         ("dsa.topk", 4096),
+        ("dsa.fp8_indexer", 1),
+        ("mtp.dsa.fp8_kv_cache", "false"),
         ("dsa.sharing", None),
         ("residual.wide_residual.retention.max_forget", 0.2),
         ("moe.num_expert_groups", 2),
@@ -154,7 +156,7 @@ def test_plan_tool(nano: Path, capsys: pytest.CaptureFixture[str]):
     assert tools_plan.main(["--model", str(nano)]) == 0
     output = " ".join(capsys.readouterr().out.split())
     assert "host headroom 5,368,709,120 B (5.00 GiB)" in output
-    assert "shared KV pool per card 1,358,954,496 B (1.27 GiB)" in output
+    assert "shared KV pool per card 10,871,635,968 B (10.12 GiB)" in output
 
 
 def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
@@ -182,7 +184,7 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
     assert memory.checkpoint_bytes == 28_409_856 + 6144 + 4
     full = PlanOptions(cards=2, usable_vram=24 * GIB)
     implicit = memory_plan(memory, full)
-    explicit = memory_plan(memory, replace(full, context=131_072))
+    explicit = memory_plan(memory, replace(full, context=1_048_576))
     assert implicit.experts_cached == explicit.experts_cached
     assert implicit == explicit
     with pytest.raises(PlanError, match="smaller than one context"):
@@ -454,11 +456,28 @@ def test_host_floor_and_cap(nano: Path):
     assert 8 * GIB - memory.expert_bytes < limited.host_bytes <= 8 * GIB
 
 
-@pytest.mark.parametrize("context", [2049, 131_076, 1_048_576])
+@pytest.mark.parametrize("context", [2049, 1_048_580, 2_097_152])
 def test_direct_context_limit(nano: Path, context: int):
     memory = model_memory(read_table(nano), 1)
     with pytest.raises(PlanError, match="context"):
         memory_plan(memory, PlanOptions(cards=1, context=context, usable_vram=24 * GIB))
+
+
+@pytest.mark.parametrize("context", [131_076, 1_048_576])
+def test_long_context(nano: Path, context: int):
+    options = PlanOptions(cards=2, slots=1, context=context, usable_vram=24 * GIB)
+    config, plan = open_config(nano, options)
+    assert config.max_context == plan.options.context == context
+    assert config.prompt_chunk == 2368
+    assert plan.pages == -(-context // (2 * PAGE_CELLS)) * 2
+
+
+def test_prompt_capacity_is_not_context(nano: Path):
+    options = PlanOptions(cards=2, slots=1, context=1_048_576, usable_vram=24 * GIB)
+    memory = model_memory(read_table(nano), 2)
+    assert memory_plan(memory, options, prompt_chunk=131_072).options.context == options.context
+    with pytest.raises(PlanError, match="prompt capacity"):
+        memory_plan(memory, options, prompt_chunk=131_072 + 64)
 
 
 def test_short_checkpoint_default(nano: Path):

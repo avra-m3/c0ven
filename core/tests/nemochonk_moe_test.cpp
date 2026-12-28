@@ -74,6 +74,7 @@ Residency weights(ze::Runtime &rt, bool share = false) {
 void capacity(ze::Runtime &rt, Router router, Residency &w) {
   auto &lib = router.hc.lib;
   Pair pair(rt, lib, Moe::rounds);
+  invalid([&] { Moe oversized(rt, router, w, 131072 + 64, 1); }, "oversized prompt chunk");
   Moe moe(rt, router, w, 1, 1);
   pair.begin();
   moe.record(pair, 0, 0, 0, {}, {}, nullptr, false, 8);

@@ -1,6 +1,7 @@
 #include "models/nemochonk/weights.h"
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <stdexcept>
 #include <string_view>
@@ -94,11 +95,29 @@ Json required_params(bool draft) {
   return params;
 }
 
-std::string unsupported_parameter(const Json &params, bool draft) {
+std::string read_shape(const Json &params, bool draft, ModelShape &shape) {
   static const Json target = required_params(false), mtp = required_params(true);
   auto key = mismatch(params, target);
-  if (key.empty() && draft) return mismatch(params, mtp);
-  return key;
+  if (key.empty() && draft) key = mismatch(params, mtp);
+  if (!key.empty()) return key;
+  const auto *length = params.find("max_position_embeddings");
+  if (!length || length->kind != Json::Kind::Number || length->number < 1 || length->number > UINT32_MAX ||
+      std::floor(length->number) != length->number)
+    return "max_position_embeddings";
+  shape.max_position_embeddings = uint32_t(length->number);
+  auto flags = [](const Json &dsa, bool &index, bool &kv) -> std::string {
+    for (auto [name, out] : {std::pair{"fp8_indexer", &index}, std::pair{"fp8_kv_cache", &kv}}) {
+      if (const auto *value = dsa.find(name)) {
+        if (value->kind != Json::Kind::Bool) return std::string("dsa.") + name;
+        *out = value->boolean;
+      }
+    }
+    return {};
+  };
+  key = flags(params.at("dsa"), shape.fp8_indexer, shape.fp8_kv_cache);
+  if (!key.empty() || !draft) return key;
+  key = flags(params.at("mtp").at("dsa"), shape.mtp_fp8_indexer, shape.mtp_fp8_kv_cache);
+  return key.empty() ? key : "mtp." + key;
 }
 
 }  // namespace
@@ -106,7 +125,8 @@ std::string unsupported_parameter(const Json &params, bool draft) {
 Json target_params() { return required_params(false); }
 
 bool matches(const SafetensorsSource &source) {
-  return unsupported_parameter(source.params, false).empty();
+  ModelShape shape;
+  return read_shape(source.params, false, shape).empty();
 }
 
 Weights load_weights(const std::string &path, bool draft) {
@@ -207,6 +227,8 @@ Weights load_gguf(const std::string &path, const std::string &draft) {
   const GgufBank target(model, 0, kPattern);
   Weights result{model.files()};
   result.gguf = true;
+  const auto length = model.get_int("nemochonk.context_length");
+  result.shape.max_position_embeddings = uint32_t(std::min<int64_t>(max_context, length));
   std::optional<GgufModel> head;
   std::optional<GgufBank> mtp;
   if (!draft.empty() && std::none_of(result.paths.begin(), result.paths.end(), [&](const auto &shard) {
@@ -214,6 +236,8 @@ Weights load_gguf(const std::string &path, const std::string &draft) {
       })) {
     head.emplace(draft, GgufModel::Mxfp4::allow);
     mtp.emplace(*head, uint32_t(result.paths.size()), kPattern);
+    result.shape.max_position_embeddings = uint32_t(
+        std::min<int64_t>(result.shape.max_position_embeddings, head->get_int("nemochonk.context_length")));
     result.paths.insert(result.paths.end(), head->files().begin(), head->files().end());
   }
   bind_weights(result, !draft.empty(), [&](const std::string &name, Weight &w, bool) {
@@ -223,10 +247,12 @@ Weights load_gguf(const std::string &path, const std::string &draft) {
 }
 
 Weights load_weights(const SafetensorsSource &source, bool draft) {
-  const auto key = unsupported_parameter(source.params, draft);
+  ModelShape model;
+  const auto key = read_shape(source.params, draft, model);
   if (!key.empty()) throw std::runtime_error("params.json: unsupported Nano parameter: " + key);
   auto files = source.read();
   Weights result{std::move(files.paths)};
+  result.shape = model;
   auto span = [&](const std::string &name, const char *dtype, const Shape &shape) {
     const auto it = files.tensors.find(name);
     if (it == files.tensors.end() || it->second.dtype != dtype || it->second.shape != shape)
