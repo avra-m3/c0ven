@@ -68,6 +68,7 @@ Residency weights(ze::Runtime &rt, bool share = false) {
       split.push_back({b + "_scale", 768, 64, 128});
     }
   }
+  if (rt.ncards() == 1) split.clear();
   return Residency(rt, w, plan, split, false, share);
 }
 
@@ -164,6 +165,37 @@ void decode_norms(ze::Runtime &rt, Router router, Residency &w) {
         EXPECT(in.size() >= 3 && in[0] == shortcut && in[1] == shortcut && in[2] == ffn,
                "card %u: wrong decode projection input", c);
       }
+    }
+  }
+}
+
+void single_shortcut(ze::Runtime &rt, Router router, Residency &w) {
+  Moe moe(rt, router, w, 1, 1);
+  const auto *pre = moe.shortcut_norm_buf(0), *post = moe.norm_buf(0);
+  EXPECT(pre != post, "post-mixer norm aliases its shortcut");
+  const int32_t ids[Router::used]{};
+  const float scores[Router::used]{};
+  const Routes forced{ids, scores};
+  // Abandon a shortcut as on a mixer error. The next route needs the same disk reader and scratch.
+  { auto pending = moe.route(0, 1, nullptr, &forced, false); }
+  for (bool resident : {false, true}) {
+    if (resident) {
+      auto &e = w.experts[0];
+      e.tier = Tier::gpu;
+      e.slot = 0;
+      e.data = w.trunk.at("norm");
+    }
+    for (bool ready : {false, true}) {
+      norm_writes[0].clear();
+      projection_inputs[0].clear();
+      auto pending = moe.route(0, 1, nullptr, nullptr, false, ready);
+      const auto &in = projection_inputs[0];
+      EXPECT(in.size() == (resident ? 1 : 2) && in.front() == pre, "wrong pre-mixer projections");
+      const auto t = moe.complete(std::move(pending), nullptr, nullptr, nullptr, ready);
+      EXPECT(t.gpu == (resident ? Router::used : 0) && t.gpu + t.disk == Router::used, "incorrect route counts");
+      const auto expected = ready ? std::vector<const uint16_t *>{} : std::vector{pre, post};
+      EXPECT(norm_writes[0] == expected, "incorrect normalization writes");
+      EXPECT(in.size() >= 3 && in[1] == pre && in[2] == post, "projection used the wrong residual");
     }
   }
 }
@@ -437,19 +469,20 @@ void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t,
 }
 }  // namespace engine::ze
 
-void exercise() {
-  ze::Runtime rt(2);
+void exercise(uint32_t cards = 2) {
+  ze::Runtime rt(cards);
   ze::Library lib(rt);
-  auto w = weights(rt, poll_mask == 3);
+  auto w = weights(rt, cards == 2 && poll_mask == 3);
   for (unsigned l = 0; l < Moe::layers; ++l)
     for (auto suffix : {"shortcut_moe_reader.read_logit", "shortcut_moe_pre_norm.weight", "gate.weight",
                         "router_biases", "routed_expert_down_proj.weight", "routed_expert_up_proj.weight",
                         "routed_expert_norm.weight", "ffn_connection.reader.read_logit", "ffn_norm.weight",
                         "shared_experts.w1.weight", "shared_experts.w2.weight"})
       w.trunk[layer_prefix(l) + suffix] = w.trunk.at("norm");
+  Router router{{lib, w, 0, Router::E, 3, 1e-5f, 1.f}, 1.f};
+  if (cards == 1) return single_shortcut(rt, router, w);
   w.trunk1 = w.trunk;
   w.draft_experts.assign(w.experts.begin(), w.experts.begin() + Router::experts);
-  Router router{{lib, w, 0, Router::E, 3, 1e-5f, 1.f}, 1.f};
   if (poll_mask == 3) {
     capacity(rt, router, w);
     borrowed_slots(rt, router, w);
@@ -472,6 +505,7 @@ void exercise() {
 int main() {
   if (const std::string missing = missing_cpu_features(ENGINE_CPU_FEATURES); !missing.empty())
     return test::skip("the CPU lacks " + missing + ", which the tests' ggml build uses");
+  exercise(1);
   {
     ze::Runtime rt(2);
     lose_stage = true;
