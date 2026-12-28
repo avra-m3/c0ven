@@ -449,8 +449,7 @@ def model_memory(
     card_vram: Sequence[int] = (),
     widths: Sequence[int] = (),
     replicate_ple_history: bool = False,
-    dflash_value_bytes: int = F32,
-    dflash_prompt: bool = False,
+    dflash_attention_input: bool = False,
     mtp_expert_bytes: tuple[int, int] | None = None,
     resident_block_bytes: int = 0,
 ) -> ModelMemory:
@@ -459,8 +458,7 @@ def model_memory(
     drafter (empty for none); `split_of` returns each tensor's placement. `working` maps group width (1 or 2) to
     fixed working bytes per card at `working_experts` rows per router, excluding the reserve.
     With `replicate_ple_history`, each card reserves and checkpoints a full PLE history.
-    `dflash_value_bytes` is the size of each DFlash ring element.
-    `dflash_prompt` enables full prompt-window capture and uses taps after the configured layers.
+    With dflash_attention_input, the drafter taps the mixer after each configured target layer.
     A positive `resident_block_bytes` enables full KV residency for a single group and gives the VM block size
     for its expert cache. Raise ValueError for an unsupported card count or incompatible router."""
     if not 1 <= cards <= MAX_CARDS:
@@ -507,6 +505,11 @@ def model_memory(
         (1536 * MIB if "fc.weight" in shapes else 2048 * MIB) if shapes else 0
     )
     groups = plan_groups(cards, card_vram, table.layers, head_draft, widths_use)
+    vocab_bytes = 0
+    if isinstance(shapes, DflashTensors) and shapes.ids:
+        if shapes.ids[-1] >= table.vocab:
+            raise ValueError("draft-vocab.u32 contains an ID outside the target vocabulary")
+        vocab_bytes = 4 * len(shapes.ids)
     df = shapes.geometry if isinstance(shapes, DflashTensors) else None
     if df is not None:
         df.check_cards(groups[-1].w)
@@ -514,22 +517,20 @@ def model_memory(
             raise ValueError("DFlash 2 candidate selector vocabulary mismatch")
         if df.embd != table.field(f"{table.architecture}.embedding_length") or df.mask >= table.vocab:
             raise ValueError("DFlash 2 hidden_size or mask_token_id is incompatible with this target")
-        if df.targets[-1] + int(dflash_prompt) >= table.layers:
+        if df.targets[-1] + int(dflash_attention_input) >= table.layers:
             raise ValueError("DFlash 2 target_layer_ids exceed the decoder's readouts")
-        if df.causal and not dflash_prompt:
-            raise ValueError("Flash-Next DFlash 2 does not support causal draft blocks")
 
     def draft_working(o: PlanOptions, rows: int, w: int, *, last: bool) -> int:
         if not o.draft or not last:
             return 0
-        ring = o.slots * kv_per_slot(shapes, o.context, w, dflash_value_bytes)
+        ring = o.slots * kv_per_slot(shapes, o.context, w)
         if df is None:
             return ring
         scratch = df.step_bytes(w)
-        if dflash_prompt:
-            # P.ub reuses two FP32 and one BF16 target vectors. The KV product can also outgrow region B.
-            scratch += rows * max(0, 2 * df.features - (2 * F32 + FP16) * df.embd)
-            scratch += rows * F32 * max(0, 2 * (df.kv_heads // w) * df.dim - df.embd)
+        # Flash-Next captures layer means before the PLE scratch is free. Qwen4 can reuse it.
+        reused = (2 * F32 + FP16) * df.embd if dflash_attention_input else 0
+        scratch += rows * max(0, 2 * df.features - reused)
+        scratch += rows * F32 * max(0, 2 * (df.kv_heads // w) * df.dim - df.embd)
         return ring + scratch
 
     # Each rank holding layer 1 keeps the full history, even when the group splits its weights.
@@ -579,7 +580,7 @@ def model_memory(
             resident_cells=numbers.RESIDENT_CELLS,
             kv_cell_host=kv_cell,
             draft_kv_host=draft_kv,
-            draft_host=df.selector_host_bytes if df else 0,
+            draft_host=df.selector_host_bytes + vocab_bytes if df else 0,
             host_kv_only_if_streamed=True,
             checkpoint_bytes=checkpoint_bytes,
             max_context=numbers.MAX_YARN_SCALE * table.context_length,
@@ -660,7 +661,7 @@ def model_memory(
         resident_cells=numbers.RESIDENT_CELLS,
         kv_cell_host=kv_cell,
         draft_kv_host=draft_kv,
-        draft_host=df.selector_host_bytes if df else 0,
+        draft_host=df.selector_host_bytes + vocab_bytes if df else 0,
         host_kv_only_if_streamed=True,
         checkpoint_bytes=checkpoint_bytes,
         max_context=numbers.MAX_YARN_SCALE * table.context_length,

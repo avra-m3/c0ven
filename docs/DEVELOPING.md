@@ -159,8 +159,8 @@ check the materialized layout against the core's reader. See [model files](MODEL
 accepted formats and conversions.
 
 The native model chooses how to execute the [shared policies](adr/0107-shared-model-abstractions.md).
-For example, Nano and Qwen4 share the DFlash 2 half-precision ring pass, but the target chooses which
-activations to capture. Flash-Next records its own pass. A drafter whose last prefix cell depends on
+All three targets share the [DFlash 2 recorder](adr/0131-dflash-window.md). The target chooses which
+activations to capture. A drafter whose last prefix cell depends on
 the next token needs [private tails](adr/0112-disk-block-successor.md) in both the planner and the core.
 
 The front end chooses a [renderer and output parser](adr/0114-chat-controls.md) when it loads the

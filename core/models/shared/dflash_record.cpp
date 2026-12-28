@@ -2,11 +2,11 @@
 #include "models/shared/dflash_record.h"
 
 #include "models/shared/decode_exchange.h"
+#include "models/shared/kernel_layout.h"
 
 namespace engine::shared {
 
-template <class RingT>
-void DflashRecorder::record(ze::List &L, DflashCardBuffers<RingT> &D, uint32_t W, bool block,
+void DflashRecorder::record(ze::List &L, DflashCardBuffers &D, uint32_t W, bool block,
                             ze::EventPool &events, float *staged, float *local, float *remote) const {
   const uint32_t c = card, C = cards, E = shape.embd;
   const uint32_t splits = shape.splits(), attn_heads = shape.tile_heads();
@@ -92,9 +92,27 @@ void DflashRecorder::record(ze::List &L, DflashCardBuffers<RingT> &D, uint32_t W
   }
 }
 
-template void DflashRecorder::record(ze::List &, DflashCardBuffers<float> &, uint32_t, bool,
-                                     ze::EventPool &, float *, float *, float *) const;
-template void DflashRecorder::record(ze::List &, DflashHalfCard &, uint32_t, bool,
-                                     ze::EventPool &, float *, float *, float *) const;
+void DflashRecorder::prompt(ze::List &L, DflashCardBuffers &D, const PromptPlan *packed, uint32_t rows,
+                             const uint16_t *features, float *scratch, uint16_t *normalized) const {
+  const auto *count = &packed->n;
+  const uint32_t E = shape.embd, kd = D.nkv * shape.head_dim, qd = D.nq * shape.head_dim;
+  auto product = [&](const uint16_t *w, uint32_t n, uint32_t k, const uint16_t *x, uint32_t tn) {
+    const auto gl = kernel_layout::select_gemm(lib.arch(device), true, n, k, rows, 4, tn);
+    if (trace) L.label("gemm_bf16 " + std::to_string(n) + "x" + std::to_string(k));
+    L.launch(lib.get(device, gl.module, gl.kernel),
+             {w, n, k, k, x, k, count, scratch, n, 0u, 0u, 1.f, nullptr, gl.band, 0u, 0u},
+             gl.groups_n(n), gl.groups_t(rows), 1, gl.local_x);
+  };
+  product(D.fc, E, shape.feat_dim(), features, 2);
+  L.launch(lib.get(device, module, "df_norm"), {scratch, D.hnorm, count, nullptr, normalized, E, shape.rms_norm_eps},
+           rows, 1, 1, 256);
+  for (auto &ly : D.layers) {
+    product(ly.qkv + size_t(qd) * E, 2 * kd, E, normalized, 1);
+    L.launch(lib.get(device, module, "df_prep"),
+             {nullptr, scratch, scratch + kd, 2 * kd, nullptr, nullptr, ly.kn, 0u, D.nkv,
+              ly.rk, ly.rv, nullptr, packed, shape.ring_len(), shape.rope_base, shape.rms_norm_eps},
+             D.nkv, rows, 1, shape.head_dim);
+  }
+}
 
 }  // namespace engine::shared

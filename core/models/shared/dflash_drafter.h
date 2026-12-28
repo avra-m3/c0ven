@@ -18,15 +18,16 @@ namespace engine::shared {
 void check_df_suffixes(TargetRows view, std::span<const ConfirmedRun> runs, const PromptPlan *prompt,
                        const PromptPlan *packed);
 
-// Host indices into the prompt feature buffer and the packed context for this pass, in feature rows.
-struct DfUpload {
-  uint32_t src, dst, n;
-};
+// Append one suffix to packed[1..]. The header holds the total row count.
+inline void df_pack_prompt(PromptPlan *packed, uint32_t index, PromptPlan run, uint32_t n, uint32_t window) {
+  if (n > run.n || n > window) throw std::invalid_argument("DFlash prompt suffix outside run or window");
+  packed[index + 1] = {n, run.pos0 + run.n - n, run.slot, packed->n};
+  packed->n += n;
+}
 
-// Fill context rows and return the number of prompt-tail uploads. Runs have passed Drafter's metadata checks.
-uint32_t df_context_plan(DraftPlan &plan, TargetRows view, std::span<const ConfirmedRun> runs,
-                         const StepPlan &step, const PromptPlan *prompt,
-                         std::array<DfUpload, PROMPT_MAX_RUNS> &uploads);
+// Decode verifies in place. Packed prompt features have already reached the ring.
+void df_context_plan(DraftPlan &plan, TargetRows view, std::span<const ConfirmedRun> runs,
+                     const StepPlan &step, const PromptPlan *prompt, const PromptPlan *packed);
 
 // Each card's block list waits on its context list. Submit every card before the first host wait.
 // On failure cancel receives the submitted suffix of each list array, in card order.

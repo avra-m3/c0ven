@@ -158,12 +158,13 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // (docs/measurements/MEASUREMENTS.md#2026-11-01-piece-rule-with-a-slow-split).
   uint32_t decode_weight() const override { return 30; }
   // With Options::trace: the last prompt chunk's (or decode step's) time on a card per kernel, largest first.
-  std::vector<TraceRow> prompt_trace(uint32_t card) const;
-  std::vector<TraceRow> step_trace(uint32_t card) const;
+  std::vector<TraceRow> prompt_trace(uint32_t card) const override;
+  std::vector<TraceRow> step_trace(uint32_t card) const override;
   bool df_on_card(uint32_t card) const;  // the card runs the drafter: only the last group does
-  std::vector<TraceRow> df_trace(uint32_t card) const;  // the last DFlash 2 block pass
+  std::vector<TraceRow> df_trace(uint32_t card) const override;  // the last DFlash 2 block pass
   // With Options::profile_routing: rows routed to each expert, [layer][expert], by the prompts read so far.
-  std::vector<uint32_t> routing_counts() const;
+  uint32_t routing_width() const override { return shape_.experts; }
+  std::vector<uint32_t> routing_counts() const override;
 
   // A slot's fixed state (state.cpp): the DeltaNet layers' and the PLE history.
   uint64_t slot_state_bytes() override;

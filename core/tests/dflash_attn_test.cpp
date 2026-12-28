@@ -83,7 +83,7 @@ int main() {
         for (uint32_t d = 0; d < dim; d++) v[(i * nkv + c) * dim + d] = std::cos(i * 0.08f + c + d * 0.02f);
       }
     void *rk = k, *rv = v;
-    if (small) {
+    {
       const size_t elements = (size_t)ring * nkv * dim;
       auto *kh = static_cast<ggml_fp16_t *>(rt.alloc_host(elements * sizeof(ggml_fp16_t)));
       auto *vh = static_cast<ggml_fp16_t *>(rt.alloc_host(elements * sizeof(ggml_fp16_t)));
@@ -101,7 +101,6 @@ int main() {
       rv = vh;
     }
     for (bool causal : {false, true}) {
-      if (causal && !small) continue;
       plan->causal = causal ? 1u : 0u;
       std::fill_n(out, rows * nq * dim, NAN);
       list.launch(lib.get(0, module, "df_attn"), {q, rk, rv, nq, nkv, plan, part},
@@ -124,7 +123,8 @@ int main() {
         }
     }
     for (auto p : {q, k, v, part, out}) rt.free(p);
-    if (small) { rt.free(rk); rt.free(rv); }
+    rt.free(rk);
+    rt.free(rv);
     rt.free(plan);
     rt.free(outb);
   };

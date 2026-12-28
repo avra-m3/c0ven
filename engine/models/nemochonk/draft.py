@@ -6,16 +6,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from engine.models.nemochonk.tensors import LAYER_PATTERN
-from engine.models.shared.dflash import STEP_ROWS, draft_weight_bytes, read_dflash_geometry, read_dflash_shapes
+from engine.models.shared.dflash import (
+    STEP_ROWS,
+    draft_vocab,
+    draft_weight_bytes,
+    read_dflash_geometry,
+    read_dflash_shapes,
+)
 
 _WIDTH = 3072
 _VOCAB = 262144
 _TARGET: dict[str, object] = {
     "hidden_size": _WIDTH,
-    "is_causal": True,
     "vocab_size": _VOCAB,
     "num_target_layers": len(LAYER_PATTERN),
-    "dflash_config.mask_token_id": 999,
     "dflash_config.tap_mode": "readout",
 }
 
@@ -37,12 +41,15 @@ class DflashMemory:
 
 
 def dflash_memory(directory: Path, cards: int) -> DflashMemory:
-    """Read Nano's DFlash 2 config and BF16 tensor headers. Return sizes for one or two cards.
+    """Read Nano's DFlash 2 config and BF16 tensor headers. Return the sizes per rank of the final group.
     Raise ValueError for an incompatible drafter or card count, OSError on file access errors."""
     if cards not in (1, 2):
-        raise ValueError("Nano DFlash 2 needs one or two cards")
+        raise ValueError("Nano DFlash 2 needs a final group of one or two cards")
+    mapped = 4 * len(draft_vocab(directory, _VOCAB))
     geometry = read_dflash_geometry(directory, expected=_TARGET)
     geometry.check_cards(cards)
+    if geometry.mask >= _VOCAB:
+        raise ValueError(f"{directory}: mask_token_id exceeds the target vocabulary")
     for layer in geometry.targets:
         if layer != len(LAYER_PATTERN) and (layer > len(LAYER_PATTERN) or LAYER_PATTERN[layer] != "*"):
             raise ValueError(f"{directory}: no Nano readout at target_layer_ids entry {layer}")
@@ -52,8 +59,8 @@ def dflash_memory(directory: Path, cards: int) -> DflashMemory:
     kv = 2 * (geometry.kv_heads // cards) * geometry.dim
     tile = 128 * (4 * max(_WIDTH, kv) + 2 * _WIDTH)
     return DflashMemory(
-        weights=sum(draft_weight_bytes(name, shape, cards) for name, shape in shapes.items()),
-        host=geometry.selector_host_bytes,
+        weights=mapped + sum(draft_weight_bytes(name, shape, cards) for name, shape in shapes.items()),
+        host=mapped + geometry.selector_host_bytes,
         ring=geometry.ring_bytes(cards, value_bytes=2),
         capture_row=2 * geometry.features,
         scratch=max(32 << 20, geometry.step_bytes(cards) + extra + tile),

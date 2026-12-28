@@ -12,6 +12,8 @@ from unicodedata import category
 
 from tokenizers import Tokenizer
 
+from frontend.tokenizer import from_json
+
 _MAX_IDS = 65_536
 _DEFAULT_COVERAGE = Fraction("0.999")
 
@@ -80,7 +82,9 @@ def _fill_ids(corpora: dict[Path, Counter[int]], selected: set[int], max_ids: in
 def main() -> None:
     """Read a target tokenizer and corpora from the CLI; write the map or report an input or I/O error."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tokenizer", type=Path, required=True, help="the target model's tokenizer.json")
+    parser.add_argument(
+        "--tokenizer", type=Path, required=True, help="the target model's tokenizer.json or tekken.json"
+    )
     parser.add_argument(
         "--coverage",
         type=_coverage_fraction,
@@ -105,7 +109,7 @@ def main() -> None:
     if not 1 <= max_ids <= _MAX_IDS:
         parser.error(f"--max-ids must be between 1 and {_MAX_IDS:,}")
     try:
-        tokenizer = Tokenizer.from_file(str(args.tokenizer))
+        tokenizer = from_json(args.tokenizer)
     except Exception as exc:
         parser.error(f"{args.tokenizer}: {exc}")
     tokenizer.no_padding()

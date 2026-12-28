@@ -4,7 +4,6 @@
 #include "builtins.h"
 #include "layout.h"
 #include "step.h"
-#define DF_RING_FP32
 #include "dflash_ops.h"
 
 // Row r's features from the residual's streams after one of the tapped layers (k): their mean, as bf16, into
@@ -19,22 +18,20 @@ __kernel void df_feat(__global const float *R, uint k, __global const StepPlan *
   out[(ulong)r * stride + k * Q_EMBD + i] = f32_to_bf16(m);
 }
 
-// The same for a prompt run's last rows (at most STEP_MAX_RUN), row j of them into out[j]: only the rows r0 .. r1 - 1
-// of the chunk, which this card holds. Groups (Q_EMBD / 64, STEP_MAX_RUN), 64.
+// Pack each run's suffix. Split prompt runs mirror their taps on the other drafter rank.
 __kernel void p_df_feat(__global const float *R, __global const PromptPlan *runs, uint k, uint r0, uint r1,
-                        __global ushort *out_all, uint stride) {
-  // One launch for all the chunk's runs: run z's rows into out_all + z STEP_MAX_RUN stride.
-  __global const PromptPlan *pp = runs + get_group_id(2);
-  __global ushort *out = out_all + (ulong)get_group_id(2) * STEP_MAX_RUN * stride;
-  const uint n = pp->n, m = min(n, (uint)STEP_MAX_RUN), j = get_group_id(1), i = get_global_id(0);
-  if (j >= m) return;
-  const uint t = pp->row0 + n - m + j;
+                        __global const PromptPlan *packed, __global ushort *out, __global ushort *peer, uint stride) {
+  const uint z = get_group_id(2), j = get_group_id(1), i = get_global_id(0);
+  if (j >= packed[z].n) return;
+  const uint t = runs[z].row0 + runs[z].n - packed[z].n + j;
   if (t < r0 || t >= r1) return;
   __global const float *x = R + (ulong)t * Q_HC_DIM + i;
   float v = x[0];
   for (uint s = 1; s < Q_HC; s++) v += x[s * Q_EMBD];
-  v *= Q_HC_MEAN;
-  out[(ulong)j * stride + k * Q_EMBD + i] = f32_to_bf16(v);
+  const ulong at = ((ulong)packed[z].row0 + j) * stride + k * Q_EMBD + i;
+  const ushort value = f32_to_bf16(v * Q_HC_MEAN);
+  out[at] = value;
+  if (peer) peer[at] = value;
 }
 
 __kernel void df_norm(__global const float *x, __global const float *w, __global const uint *nrows,

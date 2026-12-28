@@ -123,10 +123,6 @@ int main() {
   const StepIn tail[] = {{0, 10, 20}, {0, 11, 21}, {1, 0, 10}, {1, 1, 11}};
   model.df_start(0, 10);
   model.df_start(1, 0);
-#ifndef TEST_QWEN4
-  model.df_context_prompt(tail, 2, 12);
-  model.df_context_prompt(tail + 2, 2, 14);
-#endif
   const DfBlock prompt_block[] = {{0, 12, 60, 4}};
   const auto prev = model.df_pass(nullptr, 0, prompt_block, 1);
   provider->reset(a, 10);
@@ -142,7 +138,6 @@ int main() {
     model.df_selector().rerank(k, k ? got[0].tokens[k - 1] : ask[0].anchor, scores);
     EXPECT(got[0].tokens[k] == scores.at(0).token, "different proposal from the prompt tail");
   }
-#ifdef TEST_QWEN4
   std::array<StepIn, 12> full{};
   for (uint32_t i = 0; i < full.size(); ++i) full[i] = {0, i, tokens[i]};
   const uint32_t first = prompts[0].n - prompts[0].draft_rows;
@@ -151,6 +146,5 @@ int main() {
   provider->advance({RowSource::prompt, 0, full}, all, {}, greedy);
   const auto wide = model.df_pass(nullptr, 0, prompt_block, 1);
   EXPECT(wide[0][0].at(0).logit != prev[0][0].at(0).logit, "older prompt rows had no effect");
-#endif
   return 0;
 }

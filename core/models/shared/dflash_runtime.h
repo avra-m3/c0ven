@@ -15,6 +15,7 @@
 #include "api/candidates.h"
 #include "models/shared/dflash_drafter.h"
 #include "models/shared/dflash_loader.h"
+#include "models/shared/draft_vocab.h"
 
 namespace engine::shared {
 
@@ -48,6 +49,7 @@ struct DflashPassConfig {
 };
 
 struct DflashCandidateView {
+  const DraftVocab &vocab;  // the same map used to gather the output head on each card
   uint32_t cards = 0;
   uint32_t max_candidates = 0;
   const uint32_t *top_idx = nullptr;  // [cards][STEP_MAX_ROWS][max_candidates]
@@ -55,9 +57,18 @@ struct DflashCandidateView {
   const uint32_t *top_n = nullptr;    // [cards][STEP_MAX_ROWS]
 };
 
-// Shared device buffer layout for DFlash 2 on one card, with typed K/V rings.
-template <class RingT>
+// Shared device buffer layout for DFlash 2 on one card, with FP16 K/V rings.
 struct DflashCardBuffers {
+  DraftVocab::Slice vocab{};
+  uint32_t *token_ids = nullptr;
+
+  template <class Upload>
+  void load_vocab(const DraftVocab &map, uint32_t first, uint32_t rows, Upload upload) {
+    vocab = map.slice(first, rows);
+    if (!map.ids.empty() && vocab.count)
+      token_ids = static_cast<uint32_t *>(upload(map.ids.data() + vocab.offset, vocab.count * sizeof(uint32_t)));
+  }
+
   uint32_t nq = 0, nkv = 0, ff = 0;
   uint16_t *fc = nullptr;
   uint16_t *projection = nullptr;
@@ -69,7 +80,7 @@ struct DflashCardBuffers {
     uint16_t *qkv = nullptr, *o = nullptr, *gu = nullptr, *down = nullptr;
     float *abase = nullptr, *mbase = nullptr;  // convolutions' fixed taps, [set][tap][embd]
     uint16_t *akp = nullptr, *mkp = nullptr;   // dynamic taps' projections, kp_dim rows
-    RingT *rk = nullptr, *rv = nullptr;        // ring: [slot][ring_len][nkv][head_dim]
+    uint16_t *rk = nullptr, *rv = nullptr;        // ring: [slot][ring_len][nkv][head_dim]
   };
   std::vector<Layer> layers;
   uint16_t *feat = nullptr;  // [STEP_MAX_ROWS][feat_dim]
@@ -78,10 +89,6 @@ struct DflashCardBuffers {
         *part = nullptr, *o = nullptr, *gu = nullptr, *hn = nullptr;
   uint16_t *ctxb = nullptr, *xb = nullptr, *xcb = nullptr, *ob = nullptr, *gub = nullptr;
   DraftPlan *cplan = nullptr, *bplan = nullptr;
-};
-
-struct DflashIdentityMap {
-  int32_t operator()(uint32_t raw) const { return static_cast<int32_t>(raw); }
 };
 
 // Validate DFlash blocks (non-empty, unique in-bounds slots, <= STEP_MAX_RUN each, <= STEP_MAX_ROWS total).
@@ -108,32 +115,7 @@ void df_build_block_plan(DraftPlan &bplan, const ValidatedDfBlocks &validated, c
 }
 
 // Merge per-card top-k candidate buffers into `DfCandidates`, sorted by descending logit (tie-break by token).
-// `map_token` maps draft-head vocabulary indices back to target token IDs.
-template <class MapToken = DflashIdentityMap>
-DfCandidates df_merge_candidates(const ValidatedDfBlocks &validated, const DflashCandidateView &cand,
-                                 MapToken &&map_token = {}) {
-  DfCandidates out(validated.blocks.size());
-  if (validated.blocks.empty()) return out;
-  if (!cand.top_idx || !cand.top_val || !cand.top_n)
-    throw std::invalid_argument("DFlash candidate buffers are null");
-  uint32_t r = 0;
-  for (size_t b = 0; b < validated.blocks.size(); b++) {
-    out[b].resize(validated.blocks[b].n - 1);
-    for (uint32_t j = 1; j < validated.blocks[b].n; j++, r++) {
-      auto &o = out[b][j - 1];
-      for (uint32_t c = 0; c < cand.cards; c++) {
-        const size_t base = ((size_t)c * STEP_MAX_ROWS + r) * cand.max_candidates;
-        const uint32_t count = std::min(cand.top_n[c * STEP_MAX_ROWS + r], cand.max_candidates);
-        for (uint32_t i = 0; i < count; i++) {
-          const uint32_t raw = cand.top_idx[base + i];
-          o.push_back({map_token(raw), cand.top_val[base + i]});
-        }
-      }
-      merge_candidates(o, cand.max_candidates);
-    }
-  }
-  return out;
-}
+DfCandidates df_merge_candidates(const ValidatedDfBlocks &validated, const DflashCandidateView &cand);
 
 // Populate a direct context plan from `ctx[0..nctx)` (used by offline/direct df_pass).
 void df_fill_context_plan(DraftPlan &cplan, const StepIn *ctx, uint32_t nctx, uint32_t slots);
@@ -182,10 +164,10 @@ DflashSelector df_load_selector(const std::string &dir, const DflashShape &s, ui
 
 // Load and shard DFlash 2 BF16 weights, norm weights, K/V ring buffers and scratch buffers onto one card.
 // Upload contract: `upload(src, bytes)` returns device-accessible memory owned by the caller with at least
-// natural alignment for float/uint16_t/DraftPlan/RingT. If `src` is null, memory is left uninitialized. If `src`
+// natural alignment for float/uint16_t/DraftPlan. If `src` is null, memory is left uninitialized. If `src`
 // is non-null, its bytes must be copied or consumed synchronously before `upload` returns.
-template <class RingT, class Upload>
-void df_load_card(DflashCardBuffers<RingT> &D, const DflashFile &file, const DflashShape &s, uint32_t c,
+template <class Upload>
+void df_load_card(DflashCardBuffers &D, const DflashFile &file, const DflashShape &s, uint32_t c,
                   uint32_t C, uint32_t slots, Upload &&upload) {
   s.validate();
   s.validate_cards(C);
@@ -209,10 +191,10 @@ void df_load_card(DflashCardBuffers<RingT> &D, const DflashFile &file, const Dfl
   const size_t qd = (size_t)D.nq * s.head_dim, kd = (size_t)D.nkv * s.head_dim;
   const uint64_t part_stride = uint64_t(D.nq) * (s.head_dim + 2);
   if (s.splits() > SIZE_MAX / (STEP_MAX_ROWS * sizeof(float)) / part_stride ||
-      s.ring_len() > SIZE_MAX / (slots * sizeof(RingT)) / kd)
+      s.ring_len() > SIZE_MAX / (slots * sizeof(uint16_t)) / kd)
     throw std::runtime_error("DFlash 2 attention buffers exceed address space");
   const size_t part_floats = part_stride * s.splits();
-  const size_t ring = (size_t)slots * s.ring_len() * kd * sizeof(RingT);
+  const size_t ring = (size_t)slots * s.ring_len() * kd * sizeof(uint16_t);
   if (!c && s.selector_rank)
     D.projection = dev16(file.tensor("candidate_selector.hidden_projection.weight", size_t(s.selector_rank) * E));
   D.fc = dev16(file.tensor("fc.weight", (size_t)E * feat_dim));
@@ -240,8 +222,8 @@ void df_load_card(DflashCardBuffers<RingT> &D, const DflashFile &file, const Dfl
     Ly.akp = dev16(file.tensor(p + "attention_conv.kernel_projection.weight", (size_t)kp_dim * E));
     Ly.mbase = devf(file.tensor(p + "mlp_conv.base_kernel", conv_base));
     Ly.mkp = dev16(file.tensor(p + "mlp_conv.kernel_projection.weight", (size_t)kp_dim * E));
-    Ly.rk = static_cast<RingT *>(upload(nullptr, ring));
-    Ly.rv = static_cast<RingT *>(upload(nullptr, ring));
+    Ly.rk = static_cast<uint16_t *>(upload(nullptr, ring));
+    Ly.rv = static_cast<uint16_t *>(upload(nullptr, ring));
   }
   constexpr size_t W = STEP_MAX_ROWS;
   auto fbuf = [&](size_t n) { return static_cast<float *>(upload(nullptr, W * n * sizeof(float))); };
@@ -273,12 +255,11 @@ void df_load_card(DflashCardBuffers<RingT> &D, const DflashFile &file, const Dfl
 
 // End-to-end cross-family DFlash pass submission: validate blocks, build plan + embeddings (skipped for context-only
 // passes), prepare events, execute context/block lists across cards and merge candidates.
-template <class FillEmbed, class PrepareEvents, class ContextList, class BlockList, class MapToken = DflashIdentityMap,
-          class Cancel = std::nullptr_t>
+template <class FillEmbed, class PrepareEvents, class ContextList, class BlockList, class Cancel = std::nullptr_t>
 DfCandidates df_submit_pass(const DflashPassConfig &cfg, uint32_t nctx, DraftPlan &bplan,
                             std::span<const DfBlock> blocks, const DflashCandidateView &cand, FillEmbed &&fill_embed,
                             PrepareEvents &&prepare_events, ContextList &&ctx_list, BlockList &&block_list,
-                            MapToken &&map_token = {}, Cancel &&cancel = nullptr) {
+                            Cancel &&cancel = nullptr) {
   if (cfg.first.size() != cfg.slots) throw std::invalid_argument("DFlash first span does not match slot count");
   if (nctx > STEP_MAX_ROWS) throw std::invalid_argument("a context pass takes at most STEP_MAX_ROWS rows");
   if (cand.cards != cfg.cards) throw std::invalid_argument("DFlash candidate view card count mismatch");
@@ -291,7 +272,7 @@ DfCandidates df_submit_pass(const DflashPassConfig &cfg, uint32_t nctx, DraftPla
   df_execute(
       cfg.cards, nctx, v.total_rows, [&](uint32_t c) -> auto & { return ctx_list(c, ctx_w); },
       [&](uint32_t c) -> auto & { return block_list(c, blk_key); }, std::forward<Cancel>(cancel));
-  return df_merge_candidates(v, cand, std::forward<MapToken>(map_token));
+  return df_merge_candidates(v, cand);
 }
 
 }  // namespace engine::shared

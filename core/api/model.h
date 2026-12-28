@@ -314,6 +314,15 @@ class Model {
   virtual void read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) = 0;
   virtual void write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) = 0;
 
+  // With trace, one physical card's last pass by kernel, largest first. Empty without a recorded pass.
+  virtual std::vector<TraceRow> prompt_trace(uint32_t) const { return {}; }
+  virtual std::vector<TraceRow> step_trace(uint32_t) const { return {}; }
+  virtual std::vector<TraceRow> df_trace(uint32_t) const { return {}; }
+
+  // Prompt routing counts by checkpoint layer and expert, or empty when unavailable. Read between steps.
+  virtual uint32_t routing_width() const { return 0; }  // experts per checkpoint layer
+  virtual std::vector<uint32_t> routing_counts() const { return {}; }
+
   // Adaptive swaps of the cached experts: note_prompt_routing adds the last prompt chunk's routing to the counts, or
   // with add false drops it;
   // swap_round makes up to max_swaps swaps where the counts say so and returns the swaps made (decay false: the

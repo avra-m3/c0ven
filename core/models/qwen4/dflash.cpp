@@ -75,11 +75,10 @@ void Model::load_dflash(Card &card) {
   card.df = std::make_unique<DfCard>();
   DfCard &D = *card.df;
   D.projected = selector.projected;
-  D.vocab = df_vocab_.slice(card.vocab0, card.vocab_n);
-  if (!df_vocab_.ids.empty() && D.vocab.count)
-    D.token_ids = upload<uint32_t>(card, df_vocab_.ids.data() + D.vocab.offset, D.vocab.count * sizeof(uint32_t));
+  D.load_vocab(df_vocab_, card.vocab0, card.vocab_n,
+               [&](const void *src, size_t bytes) { return upload<uint32_t>(card, src, bytes); });
   const shared::DflashFile file(opt_.draft_dir, dfc_.shape);
-  shared::df_load_card<uint16_t>(
+  shared::df_load_card(
       D, file, dfc_.shape, card.c, card.C, opt_.slots,
       [&](const void *src, size_t bytes) -> void * { return upload<uint8_t>(card, src, bytes); });
 }
@@ -142,14 +141,8 @@ DfCandidates Model::df_pass(const StepIn *ctx, uint32_t nctx, const DfBlock *blo
 
 DfCandidates Model::df_pass_rows(TargetRows view, std::span<const ConfirmedRun> runs,
                                  std::span<const DfBlock> blocks) {
-  if (view.source == RowSource::prompt) {
-    shared::check_df_suffixes(view, runs, pplan_, dfprompt_);
-    dfcplan_->nrows = 0;  // prompt_list already wrote the ring
-    if (blocks.empty()) return {};
-  } else {
-    std::array<shared::DfUpload, PROMPT_MAX_RUNS> uploads;
-    shared::df_context_plan(*dfcplan_, view, runs, *plan_, nullptr, uploads);
-  }
+  shared::df_context_plan(*dfcplan_, view, runs, *plan_, pplan_, dfprompt_);
+  if (!dfcplan_->nrows && blocks.empty()) return {};
   return df_submit(blocks.data(), (uint32_t)blocks.size());
 }
 
@@ -159,7 +152,8 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   const GgufTensor &te = token_embedding_;
   const auto to_float = nblocks ? ggml_get_type_traits((ggml_type)te.type)->to_float : nullptr;
   const shared::DflashPassConfig cfg{C, opt_.slots, dfc_.shape.sliding_window, dfc_.mask_token, dfc_.is_causal, dffirst_};
-  const shared::DflashCandidateView cand{C, std::max(opt_.candidates, selector.top_k), dtop_idx_, dtop_val_, dtop_n_};
+  const shared::DflashCandidateView cand{df_vocab_, C, std::max(opt_.candidates, selector.top_k),
+                                         dtop_idx_, dtop_val_, dtop_n_};
   if (nblocks) {
     const auto v = shared::df_validate_blocks(span, opt_.slots);
     const shared::DflashBlockKey key{shared::df_pow2_width(v.total_rows), shared::df_pow2_width(v.head_rows)};
@@ -176,8 +170,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
           for (uint32_t c = 0; c < C; c++) ZE_CHECK(zeEventHostSignal((*devents_)[2 * dfc_.shape.layers * C + c]));
       },
       [&](uint32_t c, uint32_t ctx_width) -> ze::List & { return *group_card(lg, c).df->ctx_lists.at(ctx_width); },
-      [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & { return *group_card(lg, c).df->block_lists.at(key); },
-      [&](uint32_t raw) { return (int32_t)df_vocab_.token(raw); });
+      [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & { return *group_card(lg, c).df->block_lists.at(key); });
 }
 
 void Model::df_start(uint32_t slot, uint32_t first) {
