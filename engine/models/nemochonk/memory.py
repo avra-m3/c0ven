@@ -12,8 +12,9 @@ from engine.models.nemochonk.draft import DflashMemory
 from engine.models.nemochonk.split import bytes_per_card
 from engine.models.nemochonk.tensors import TensorTable
 
-MAX_CONTEXT = 131_072
+MAX_CONTEXT = 1_048_576
 """Longest context supported by the text engine, in tokens."""
+_MAX_PROMPT_CHUNK = 131_072  # Moe::max_capacity
 _ALIGN = 4096  # DirectReader::kAlign
 _WORKING = 1_600_663_296  # Estimate: use the existing engine's working set as a proxy.
 # Split decode, up to eight writers: seven extra FP32 logit and attention partial rows per card.
@@ -27,8 +28,8 @@ def memory_plan(
 ) -> MemoryPlan:
     """Plan Nano's device KV pool and per-slot GDP for options under memory's limits.
 
-    prompt_chunk bounds captured draft input rows, fixed or computed from each candidate's
-    context in tokens. Raise PlanError for invalid sizes or a short budget.
+    prompt_chunk is the maximum rows per pass (1 to 131,072), fixed or computed from each
+    candidate's context in tokens. Raise PlanError for invalid sizes or a short budget.
     """
     if not 0 <= options.checkpoints < 2**32:
         raise PlanError("Nano checkpoints must fit an unsigned 32-bit count")
@@ -53,6 +54,8 @@ def memory_plan(
 
 
 def _device_pool(memory: ModelMemory, options: PlanOptions, prompt_chunk: int) -> DevicePool:
+    if not 0 < prompt_chunk <= _MAX_PROMPT_CHUNK:
+        raise PlanError("invalid Nano prompt capacity")
     group = PAGE_CELLS * memory.cards
     if options.kv_tokens < 0 or options.cached_prefix_pages < 0:
         raise PlanError("negative Nano KV pool size")
@@ -68,8 +71,6 @@ def _device_pool(memory: ModelMemory, options: PlanOptions, prompt_chunk: int) -
     pool = pages * PAGE_CELLS * (memory.kv_cell_per_card + memory.indexer_cell_per_card)
     working = memory.working_per_card if options.working_per_card is None else options.working_per_card
     if options.draft:
-        if not 0 < prompt_chunk <= MAX_CONTEXT:
-            raise PlanError("invalid Nano draft prompt capacity")
         # Either verifier needs a GDP commit choice for every row, even for a single writer.
         rows = MAX_STEP_SLOTS
         if memory.draft_working_of is not None:

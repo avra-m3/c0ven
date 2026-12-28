@@ -27,6 +27,7 @@ namespace engine::nemochonk {
 namespace {
 using Clock = std::chrono::steady_clock;
 constexpr auto E = Router::E, D = Router::latent, K = Router::used, N = Router::experts;
+static_assert(Moe::max_capacity <= UINT32_MAX / (K * D + E), "MoE packet offsets must fit in 32 bits");
 
 double ms(Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
 
@@ -657,7 +658,7 @@ struct Moe::Impl {
 };
 
 Moe::Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, unsigned threads) {
-  if (!capacity || capacity > 131072 || !threads) throw std::invalid_argument("invalid MoE capacity or threads");
+  if (!capacity || capacity > max_capacity || !threads) throw std::invalid_argument("invalid MoE capacity or threads");
   impl_ = std::make_unique<Impl>(rt, router, weights, capacity, threads);
 }
 Moe::~Moe() = default;

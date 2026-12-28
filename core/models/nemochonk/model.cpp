@@ -89,7 +89,8 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   Checkpoints checkpoints;
   Connections hc;
   std::optional<Pair> pair;
-  static constexpr size_t kSparseBuckets = 6;  // 4k, 8k, 16k, 32k, 64k, 128k
+  static constexpr size_t kSparseBuckets = 9;
+  static_assert((4096u << (kSparseBuckets - 1)) == max_context);
   struct SparseBucket {
     size_t index;
     uint32_t len;
@@ -1884,9 +1885,10 @@ static std::unique_ptr<Nano> build(const Json &params, const Options &opt, bool 
   const auto w = load();
   if (!opt.routing_profile) throw std::runtime_error("Nano requires a measured routing profile");
   const uint64_t pool = opt.kv_pages ? uint64_t(opt.kv_pages) * KV_PAGE_CELLS : uint64_t(opt.slots) * opt.max_ctx;
-  if (!opt.slots || !opt.max_ctx || opt.max_ctx > 131072 || opt.max_ctx % KV_PAGE_CELLS ||
+  if (!opt.slots || !opt.max_ctx || opt.max_ctx > std::min(max_context, w.shape.max_position_embeddings) ||
+      opt.max_ctx % KV_PAGE_CELLS ||
       pool < opt.max_ctx || pool > UINT32_MAX || (opt.kv_resident && opt.kv_resident < opt.max_ctx) ||
-      !opt.prompt_chunk || opt.prompt_chunk > 131072 ||
+      !opt.prompt_chunk || opt.prompt_chunk > Moe::max_capacity ||
       !opt.candidates || opt.candidates > 64)
     unsupported();
   std::ifstream file(*opt.routing_profile);

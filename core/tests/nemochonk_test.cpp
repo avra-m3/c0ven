@@ -43,6 +43,16 @@ void check_factory_params(const std::filesystem::path &dir) {
   reject("dsa.topk");
   std::printf("Nano factory rejected dsa.topk=%g\n", topk);
   topk = original;
+  auto &length = source.params.object.at("max_position_embeddings");
+  for (const char *bad : {"null", "false", "0", "1.5", "4294967296"}) {
+    length = engine::parse_json(bad);
+    reject("max_position_embeddings");
+  }
+  length = engine::parse_json("1048576");
+  auto &flag = source.params.object.at("dsa").object.at("fp8_indexer");
+  flag = engine::parse_json("1");
+  reject("dsa.fp8_indexer");
+  flag = engine::parse_json("true");
   auto &retention = source.params.object.at("residual").object.at("wide_residual").object.at("retention").object;
   for (const char *bad : {"null", "false", "\"0.1\"", "1e100"}) {
     retention.at("max_forget") = engine::parse_json(bad);

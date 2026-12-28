@@ -36,17 +36,15 @@ def test_the_native_engine_gets_the_architecture_and_the_table_cache():
 def test_nano_cli(tmp_path: Path):
     for path in (tmp_path, tmp_path / "consolidated.safetensors.index.json", tmp_path / "a.safetensors"):
         args = parse_args(["--model", str(path)])
-        assert (args.context, args.sleep_mode) == (131_072, "keep")
+        assert (args.context, args.sleep_mode) == (0, "keep")
         argv = engine_argv(args, "nemochonk")
         assert argv[argv.index("--model") + 1] == str(path)
         assert argv[argv.index("--arch") + 1] == "nemochonk"
-        assert argv[argv.index("--context") + 1] == "131072"
+        assert argv[argv.index("--context") + 1] == "0"
     base = ["--model", str(tmp_path)]
     assert "--no-draft" in engine_argv(parse_args([*base, "--no-draft"]), "nemochonk")
     assert parse_args([*base, "--context", "4096", "--sleep-mode", "exit"]).context == 4096
-    with pytest.raises(SystemExit) as exc:
-        parse_args([*base, "--context", "131073"])
-    assert exc.value.code == 2
+    assert parse_args([*base, "--context", "1048576"]).context == 1_048_576
     args = parse_args([*base, "--sleep-mode", "keep", "--kv-disk", "/tmp/kv", "--kv-disk-gib", "5"])
     forwarded = process.parse_args(engine_argv(args, "nemochonk")[3:])
     assert (args.sleep_mode, forwarded.kv_disk, forwarded.kv_disk_gib) == ("keep", Path("/tmp/kv"), 5.0)

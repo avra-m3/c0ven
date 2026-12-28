@@ -48,6 +48,8 @@ struct MoeTimes {
 
 class Moe {
  public:
+  static constexpr uint32_t max_capacity = 1u << 17;
+
   Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, unsigned threads);
   ~Moe();
 
