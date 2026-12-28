@@ -158,10 +158,13 @@ def test_nano_reuses_the_first_turn(checkpoint: Path):
 
 
 @pytest.mark.model
-def test_nano_reference_prompt():
-    if not (root := os.environ.get("FLASH_NANO_DIR")):
-        pytest.skip("set FLASH_NANO_DIR to the Nano checkpoint directory")
+@pytest.mark.parametrize("variable", ["FLASH_NANO_DIR", "FLASH_NANO_GGUF"])
+def test_nano_reference_prompt(variable: str):
+    if not (root := os.environ.get(variable)):
+        pytest.skip(f"set {variable} to the Nano checkpoint")
     model = load(Path(root))
+    assert model.arch == "nemochonk"
+    assert model.stop_ids == {2}
     assert isinstance(model.template, TekkenTemplate)
     prompt = "What is the capital of France? Answer in one word."
     # Token IDs from mistral-common 1.13.1.

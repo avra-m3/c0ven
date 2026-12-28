@@ -159,6 +159,12 @@ def load(
         if not isinstance(pre, str):
             raise ValueError(f"{gguf_path} has no tokenizer.ggml.pre; give the model's tokenizer.json with --tokenizer")
         tokenizer = from_vocabulary([str(t) for t in tokens], [str(m) for m in merges], [int(t) for t in types], pre)
+    if _field(reader, "general.architecture") == "nemochonk":
+        if tokenizer_json is not None and not _is_tekken(tokenizer_json):
+            raise ValueError("Nano requires tekken.json")
+        if tokenizer_json is None and _field(reader, "tokenizer.ggml.pre") != "tekken-num3":
+            raise ValueError("Nano GGUF requires a tekken-num3 tokenizer")
+        return _nano_model(gguf_path, tokenizer, chat_template, name)
     source = chat_template.read_text() if chat_template else _field(reader, "tokenizer.chat_template")
     if not isinstance(source, str):
         raise ValueError(f"{gguf_path} has no chat template")

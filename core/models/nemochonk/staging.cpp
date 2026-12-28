@@ -61,8 +61,8 @@ void Staging::prefetch(size_t index) {
   std::vector<std::vector<DiskSpan>> requests;
   for (auto *e : batches[index].experts) {
     if (e->tier != Tier::disk) continue;
-    requests.emplace_back(e->spans.begin(), e->spans.end());
-    for (auto s : e->spans) t.disk_bytes += DirectReader::span(s.offset, s.bytes);
+    requests.emplace_back(e->reads().begin(), e->reads().end());
+    for (auto s : e->reads()) t.disk_bytes += DirectReader::span(s.offset, s.bytes);
   }
   reads = backing.prefetch(std::move(requests));
 }
@@ -101,7 +101,7 @@ void Staging::upload(size_t batch, size_t pos, const DiskBacking::Lease *lease) 
     auto &copy = buffers[c]->copy;
     auto *dst = slot(c, batch) + pos * (Experts::slot_bytes / cards);
     for (size_t p = 0; p < e.spans.size(); ++p) {
-      const auto bytes = e.spans[p].bytes / cards;
+      const auto bytes = e.plane(*lease, p).size() / cards;
       if (cards == 2 && p >= 2) {
         // Both W2 planes keep all latent rows, each with half its packed blocks.
         const auto pitch = bytes / Router::latent;

@@ -15,8 +15,8 @@ struct DiskBacking::Slot {
   std::vector<std::span<const uint8_t>> parts;
 };
 
-DiskBacking::DiskBacking(DirectReader &reader, size_t slots, uint64_t slot_bytes)
-    : reader_(reader), slot_bytes_(slot_bytes) {
+DiskBacking::DiskBacking(DirectReader &reader, size_t slots, uint64_t slot_bytes, Unpack unpack)
+    : reader_(reader), slot_bytes_(slot_bytes), unpack_(unpack) {
   if (!slots || !slot_bytes || slot_bytes % DirectReader::kAlign || slots > SIZE_MAX / slot_bytes)
     throw std::runtime_error("invalid disk staging budget");
   slots_.reserve(slots);
@@ -52,12 +52,18 @@ DiskBacking::Lease DiskBacking::reserve(std::span<const DiskSpan> spans) {
   throw std::runtime_error("no free disk staging slot");
 }
 
+std::span<const uint8_t> DiskBacking::read(const DiskSpan &s, uint8_t *dst) {
+  const auto *src = reader_.read_one(s.shard, s.offset, s.bytes, dst);
+  if (unpack_) unpack_({dst + (src - dst), s.bytes});
+  return {src, s.bytes};
+}
+
 DiskBacking::Lease DiskBacking::acquire(std::span<const DiskSpan> spans) {
   auto lease = reserve(spans);
   auto *dst = lease.slot_->data.get();
   for (size_t i = 0; i < spans.size(); ++i) {
     const auto &s = spans[i];
-    lease.slot_->parts[i] = {reader_.read_one(s.shard, s.offset, s.bytes, dst), s.bytes};
+    lease.slot_->parts[i] = read(s, dst);
     dst += DirectReader::span(s.offset, s.bytes);
   }
   return lease;
@@ -87,7 +93,7 @@ std::future<DiskBacking::Batch> DiskBacking::prefetch(std::vector<std::vector<Di
     }
     reader_.pool().run(reads.size(), [&](size_t i) {
       const auto &[s, dst, part] = reads[i];
-      *part = {reader_.read_one(s.shard, s.offset, s.bytes, dst), s.bytes};
+      *part = read(s, dst);
     });
     const auto end = Clock::now();
     return Batch{std::move(leases), std::chrono::duration<double>(end - start).count(), start, end};

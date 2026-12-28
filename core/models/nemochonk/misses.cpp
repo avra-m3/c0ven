@@ -33,7 +33,7 @@ struct Misses::Pending {
   void prefetch(DiskBacking &backing, size_t first) {
     std::vector<std::vector<DiskSpan>> requests;
     for (size_t i = first; i < std::min(first + batch_size, disk.size()); ++i) {
-      const auto &parts = layer[disk[i]].spans;
+      const auto parts = layer[disk[i]].reads();
       requests.emplace_back(parts.begin(), parts.end());
       for (const auto &s : parts) stats.disk_bytes += DirectReader::span(s.offset, s.bytes);
     }

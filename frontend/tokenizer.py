@@ -36,7 +36,14 @@ JOYAI_LLM = (
 punctuation. DeepSeek-V4.1-Flash's tokenizer.json has these and no normalizer; llama.cpp gives `joyai-llm` the same
 (`src/llama-vocab.cpp:319-328` at 3cf0325)."""
 
-PRE_TOKENIZERS = ("qwen35", "qwen4", "joyai-llm")
+TEKKEN_NUM3 = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+"""Tekken v15's config.pattern. Digit groups start at the right."""
+
+PRE_TOKENIZERS = ("qwen35", "qwen4", "joyai-llm", "tekken-num3")
 """The `tokenizer.ggml.pre` values from_vocabulary builds."""
 
 CONTROL = 3
@@ -118,11 +125,17 @@ def from_vocabulary(tokens: Sequence[str], merges: Sequence[str], token_types: S
             raise ValueError(f"bad merge: {m!r}")
         pairs.append((a, b))
     tk = Tokenizer(
-        models.BPE(vocab=vocab, merges=pairs, fuse_unk=False, byte_fallback=False, ignore_merges=pre == "qwen4")
+        models.BPE(
+            vocab=vocab,
+            merges=pairs,
+            fuse_unk=False,
+            byte_fallback=False,
+            ignore_merges=pre in ("qwen4", "tekken-num3"),
+        )
     )
     if pre == "qwen35":
         tk.normalizer = normalizers.NFC()
-    splits = JOYAI_LLM if pre == "joyai-llm" else (PRETOKENIZE,)
+    splits = {"joyai-llm": JOYAI_LLM, "tekken-num3": (TEKKEN_NUM3,)}.get(pre, (PRETOKENIZE,))
     tk.pre_tokenizer = pre_tokenizers.Sequence(
         [
             *(pre_tokenizers.Split(Regex(r), behavior="isolated", invert=False) for r in splits),
@@ -132,6 +145,8 @@ def from_vocabulary(tokens: Sequence[str], merges: Sequence[str], token_types: S
     tk.decoder = decoders.ByteLevel()
     specials = [AddedToken(tokens[i], special=token_types[i] == CONTROL, normalized=False) for i in sorted(added)]
     tk.add_tokens(specials)  # pyright: ignore[reportUnknownMemberType]: the stub's list is untyped
+    if pre == "tekken-num3":
+        tk.encode_special_tokens = True
     for i in sorted(added):
         if tk.token_to_id(tokens[i]) != i:
             raise ValueError(f"added token {tokens[i]!r} landed at {tk.token_to_id(tokens[i])}, not {i}")
