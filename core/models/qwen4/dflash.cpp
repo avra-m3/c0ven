@@ -152,7 +152,8 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   const GgufTensor &te = token_embedding_;
   const auto to_float = nblocks ? ggml_get_type_traits((ggml_type)te.type)->to_float : nullptr;
   const shared::DflashPassConfig cfg{C, opt_.slots, dfc_.shape.sliding_window, dfc_.mask_token, dfc_.is_causal, dffirst_};
-  const shared::DflashCandidateView cand{C, std::max(opt_.candidates, selector.top_k), dtop_idx_, dtop_val_, dtop_n_};
+  const shared::DflashCandidateView cand{df_vocab_, C, std::max(opt_.candidates, selector.top_k),
+                                         dtop_idx_, dtop_val_, dtop_n_};
   if (nblocks) {
     const auto v = shared::df_validate_blocks(span, opt_.slots);
     const shared::DflashBlockKey key{shared::df_pow2_width(v.total_rows), shared::df_pow2_width(v.head_rows)};
@@ -169,8 +170,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
           for (uint32_t c = 0; c < C; c++) ZE_CHECK(zeEventHostSignal((*devents_)[2 * dfc_.shape.layers * C + c]));
       },
       [&](uint32_t c, uint32_t ctx_width) -> ze::List & { return *group_card(lg, c).df->ctx_lists.at(ctx_width); },
-      [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & { return *group_card(lg, c).df->block_lists.at(key); },
-      [&](uint32_t raw) { return (int32_t)df_vocab_.token(raw); });
+      [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & { return *group_card(lg, c).df->block_lists.at(key); });
 }
 
 void Model::df_start(uint32_t slot, uint32_t first) {

@@ -207,7 +207,7 @@ struct Dflash::Impl {
 
   shared::DfCandidates submit(std::span<const shared::DfBlock> blocks) {
     const shared::DflashPassConfig cfg{C, (uint32_t)first.size(), shape.sliding_window, config.mask_token, config.is_causal, first};
-    const shared::DflashCandidateView cand{C, k, indices, values, counts};
+    const shared::DflashCandidateView cand{vocab_map, C, k, indices, values, counts};
     return shared::df_submit_pass(
         cfg, ctx->nrows, *block, blocks, cand, [&](uint32_t r, int32_t token) { ids[r] = (uint32_t)token; },
         [&](bool empty) {
@@ -217,7 +217,7 @@ struct Dflash::Impl {
         },
         [&](uint32_t c, uint32_t rows) -> ze::List & { return list(c, rows); },
         [&](uint32_t c, shared::DflashBlockKey key) -> ze::List & { return list(c, key.width, key.head_width); },
-        [&](uint32_t i) { return int32_t(vocab_map.token(i)); }, [&](auto contexts, auto submitted) { cancel(contexts, submitted); });
+        [&](auto contexts, auto submitted) { cancel(contexts, submitted); });
   }
 
   // A confirmed prompt run is contiguous in captured. Project it in tiles without a step-sized gather per tile.
