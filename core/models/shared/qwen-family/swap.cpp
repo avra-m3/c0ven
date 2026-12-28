@@ -52,12 +52,13 @@ std::optional<uint32_t> Model::swap_round(uint32_t max_swaps, SwapMode mode) {
   if (!share_) {
     bool any = false;
     for (const auto &hl : host_layers_)
-      if (!hl->uncached.empty() && hl->uncached.size() < shape_.experts) {
+      if (!hl->uncached.empty() && (cold_ || hl->uncached.size() < shape_.experts)) {
         any = true;
         break;
       }
     if (!any) return 0;
   }
+  if (cold_) max_swaps = std::min(max_swaps, 64u);
   movement_.join_swap();
   const uint32_t applied = apply_round();
   bool chosen = false;
@@ -97,10 +98,17 @@ std::optional<uint32_t> Model::swap_round(uint32_t max_swaps, SwapMode mode) {
 void Model::choose_swaps(const std::vector<float> &use, uint32_t max_swaps) {
   constexpr shared::SwapPolicy kSwapPolicy{};
   std::vector<shared::LayerSlots> state(shape_.layers);
-  for (uint32_t l = 0; l < shape_.layers; l++) state[l] = {layer_group_[l], 0, host_layers_[l]->slot_of};
-  for (const auto &c : shared::choose_swaps(shape_.layers, shape_.experts, use, state, max_swaps, kSwapPolicy)) {
+  std::vector<shared::ExpertTier> tiers;
+  for (uint32_t l = 0; l < shape_.layers; ++l) {
+    const HostLayer &hl = *host_layers_[l];
+    state[l] = {layer_group_[l], 0, hl.slot_of};
+    if (cold_)
+      for (uint32_t e = 0; e < shape_.experts; ++e) tiers.push_back(hl.tier(e));
+  }
+  for (const auto &c : shared::choose_swaps(shape_.layers, shape_.experts, use, state, max_swaps, kSwapPolicy, {}, tiers)) {
     HostLayer &hl = *host_layers_[c.layer];
-    swap_next_.push_back({c.layer, c.in, c.out, spare_piece(align256(2 * hl.gate_bytes + hl.down_bytes))});
+    auto *piece = spare_piece(align256(2 * hl.gate_bytes + hl.down_bytes));
+    swap_next_.push_back({c.layer, c.in, c.out, piece, -1, c.to == shared::ExpertTier::host});
   }
 }
 
@@ -130,6 +138,7 @@ uint32_t Model::apply_round() {
     if (!vm_remap_.empty()) run_vm(false);
     for (size_t idx = 0; idx < applied; idx++) {
       const SwapPlan &w = swap_next_[idx];
+      if (w.host_only) continue;
       const uint32_t g = layer_group_[w.l], W = group_width(g);
       const int32_t s = w.out == kNoExpert ? w.slot : host_layers_[w.l]->slot_of[w.out];
       for (uint32_t r = 0; r < W; r++) {
@@ -222,8 +231,24 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
                           old = std::move(retired_)]() mutable {
     old.clear();
     if (max_swaps) choose_swaps(use, max_swaps);
+    if (cold_) {
+      // Keep the fallible O_DIRECT reads on this worker. The packing pool neither owns
+      // leases nor propagates I/O errors. One background slot suffices for the whole round.
+      for (auto &w : swap_next_) {
+        const auto &hl = *host_layers_[w.l];
+        if (!hl.arena[w.in]) {
+          if (!w.piece) w.piece = spare_piece(align256(2 * hl.gate_bytes + hl.down_bytes));
+          fill_piece(w.l, w.in, w.piece);
+        } else if (w.out != kNoExpert) {
+          fill_piece(w.l, w.out, w.piece);
+        }
+      }
+      for (const auto &ev : evict_next_)
+        for (size_t k = 0; k < ev.victims.size(); ++k)
+          fill_piece(ev.l, ev.victims[k], host_layers_[ev.l]->pieces[ev.first + k]);
+    }
     std::vector<std::pair<uint32_t, uint32_t>> victims;  // (eviction, victim)
-    for (uint32_t v = 0; v < evict_next_.size(); v++)
+    for (uint32_t v = 0; !cold_ && v < evict_next_.size(); v++)
       for (uint32_t k = 0; k < evict_next_[v].victims.size(); k++) victims.push_back({v, k});
     const uint64_t nw = swap_next_.size() * (max_w + 1);
     swap_pool_->run(nw + victims.size(), [&](uint64_t i) {
@@ -235,9 +260,11 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
       }
       const size_t idx = i / (max_w + 1);
       const SwapPlan &w = swap_next_[idx];
+      if (w.host_only) return;
+      const auto &hl = *host_layers_[w.l];
       const uint32_t k = (uint32_t)(i % (max_w + 1));
       if (k == max_w) {
-        if (w.out != kNoExpert) fill_piece(w.l, w.out, w.piece);
+        if (!cold_ && w.out != kNoExpert) fill_piece(w.l, w.out, w.piece);
         return;
       }
       const uint32_t g = layer_group_[w.l];
@@ -249,7 +276,7 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
       const uint64_t ed = dt.bytes / shape_.experts;
       Card &card = group_card(g, k);
       Layer &L = card.layers[w.l];
-      const ExpertWeights &x = host_layers_[w.l]->weights[w.in];
+      const ExpertWeights x = hl.arena[w.in] ? hl.weights[w.in] : hl.view(w.piece);
       const uint32_t f0 = card.c * card.ff, dqk = quant_block_values(dt.type);
       const uint64_t gbpr = shape_.embd / quant_block_values(gt.type), part = ed / x.down_parts;
       uint8_t *buf = swap_buf_ + (idx * max_w + k) * slot_max;
@@ -275,6 +302,16 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
 }
 
 void Model::fill_piece(uint32_t l, uint32_t e, uint8_t *piece) {
+  if (!piece) return;  // immutable checkpoint: a demotion to disk needs no copy
+  if (cold_) {
+    const HostLayer &hl = *host_layers_[l];
+    const auto lease = cold_->promote(hl.spans(e));
+    std::memcpy(piece, lease.part(0).data(), hl.gate_bytes);
+    std::memcpy(piece + hl.gate_bytes, lease.part(1).data(), hl.gate_bytes);
+    write_down(piece + 2 * hl.gate_bytes, lease.part(2).data(), shape_.embd,
+               hl.down_bytes / shape_.embd, hl.down_parts);
+    return;
+  }
   const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &u = gguf_.tensor(blk(l, "ffn_up_exps.weight")),
                    &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
   const uint64_t eg = g.bytes / shape_.experts, ed = d.bytes / shape_.experts;
@@ -284,6 +321,7 @@ void Model::fill_piece(uint32_t l, uint32_t e, uint8_t *piece) {
 }
 
 void Model::release_expert(uint32_t l, uint32_t e) {
+  if (cold_) return;
   const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &u = gguf_.tensor(blk(l, "ffn_up_exps.weight")),
                    &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
   const uint64_t eg = g.bytes / shape_.experts, ed = d.bytes / shape_.experts;
@@ -299,33 +337,45 @@ void Model::settle_moves() {
   for (const SwapMove &m : moves_) {
     HostLayer &hl = *host_layers_[m.l];
     hl.weights[m.e] = {m.to, m.to + hl.gate_bytes, m.to + 2 * hl.gate_bytes, hl.down_parts};
-    spares_[align256(2 * hl.gate_bytes + hl.down_bytes)].push_back(m.from);
+    spares_[cold_ ? 0 : align256(2 * hl.gate_bytes + hl.down_bytes)].push_back(m.from);
   }
   moves_.clear();
 }
 
 // A spare arena piece of `need` bytes: one an incoming expert left, or a new one.
 uint8_t *Model::spare_piece(uint64_t need) {
-  auto &v = spares_[need];
+  auto &v = spares_[cold_ ? 0 : need];
   if (!v.empty()) {
     uint8_t *p = v.back();
     v.pop_back();
     return p;
   }
-  return arena_piece(need);
+  return cold_ ? cold_->scratch(need) : arena_piece(need);
 }
 
 // The host's maps after a swap: in takes out's cache slot; out takes in's arena piece and staging slot, and its
 // weights are read from the piece the swap thread filled until the move is settled (settle_moves).
 void Model::swap_maps(const SwapPlan &w) {
   HostLayer &hl = *host_layers_[w.l];
+  if (w.host_only) {
+    // Both experts keep their staging indices. Only the one in the arena changes.
+    std::swap(hl.pieces[hl.stage_of[w.in]], hl.pieces[hl.stage_of[w.out]]);
+    std::swap(hl.arena[w.in], hl.arena[w.out]);
+    hl.weights[w.in] = hl.view(w.piece);
+    hl.weights[w.out] = {};
+    moves_.push_back({w.l, w.in, hl.arena[w.in], w.piece});
+    return;
+  }
   const int32_t s = hl.slot_of[w.out];
   uint8_t *p = hl.arena[w.in], *q = w.piece;
-  moves_.push_back({w.l, w.out, p, q});
+  if (p)
+    moves_.push_back({w.l, w.out, p, q});
+  else
+    spares_[0].push_back(q);
   hl.arena[w.in] = nullptr;
   hl.weights[w.in] = {};
   hl.arena[w.out] = p;
-  hl.weights[w.out] = {q, q + hl.gate_bytes, q + 2 * hl.gate_bytes, hl.down_parts};
+  hl.weights[w.out] = hl.view(p ? q : nullptr);
   const int32_t st = hl.stage_of[w.in];
   hl.stage_of[w.out] = st;
   hl.stage_of[w.in] = -1;

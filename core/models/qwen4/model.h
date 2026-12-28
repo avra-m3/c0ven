@@ -248,8 +248,6 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   const GgufTensor &src(const std::string &name) { return staged_.read(gguf_.tensor(name), *reader_); }
   void unstage() { staged_.clear(); }
   void load_experts(bool first);
-  std::unique_ptr<HostLayer> host_layer(uint32_t l, uint64_t n, const std::vector<uint64_t> &profile,
-                                        uint64_t stg_bytes, uint32_t positions);
   void record(Card &card, uint32_t width, bool kvs = true, bool head = true, bool tiled_gdn = false);
   void record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t width);
   void record_commit(Card &card);
@@ -299,8 +297,9 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void note_routing(uint32_t layer, const int32_t *ids, uint32_t n, float weight);
   struct SwapPlan {
     uint32_t l, in, out;  // out kNoExpert: in fills the empty slot `slot` (a refill, kv_share.cpp)
-    uint8_t *piece;  // a spare piece the swap thread fills with the outgoing expert
+    uint8_t *piece;  // a spare piece for the incoming disk or outgoing GPU expert
     int32_t slot = -1;
+    bool host_only = false;
   };
   static constexpr uint32_t kNoExpert = UINT32_MAX;
   void swap_maps(const SwapPlan &w);
@@ -387,6 +386,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::unique_ptr<qwen_family::Ngram> ngram_;
   std::vector<std::unique_ptr<Card>> cards_;
   std::vector<std::unique_ptr<HostLayer>> host_layers_;
+  std::unique_ptr<shared::ExpertResidency> cold_;
   float *handoff_host_ = nullptr;   // [ngroups - 1][STEP_MAX_ROWS][hc_dim()] decode handoff fallback
   float *phandoff_host_ = nullptr;  // [tmax_][hc_dim()] prompt handoff fallback
   uint16_t *df_feat_host_ = nullptr;  // [STEP_MAX_ROWS][feat_dim] decode DFlash 2 target features across groups

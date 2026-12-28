@@ -22,6 +22,10 @@ struct ExpertWeights {
   uint16_t down_blocks[2] = {0, 0};
   // MXFP4: gate and down are W1 and W2 codes. The two scale planes may be disjoint disk spans.
   const uint8_t *gate_scales = nullptr, *down_scales = nullptr;
+  bool row_major_down = false;  // disk leases keep rank slices adjacent in each row; dot order stays the same
+  size_t down_index(uint32_t r, uint32_t rank, uint32_t rows) const {
+    return row_major_down ? size_t(r) * down_parts + rank : size_t(rank) * rows + r;
+  }
 };
 
 struct ExpertShape {
