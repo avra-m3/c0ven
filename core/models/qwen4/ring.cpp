@@ -10,9 +10,10 @@ namespace engine::qwen4 {
 void Model::ring_resize(uint32_t R) {
   if (!kv_res_ || R == ring_level_) return;
   for (auto &card : cards_) {
-    for (auto &L : card->layers) {
+    for (uint32_t l = card->l0; l < card->l1; l++) {
+      auto &L = card->layers[l];
       if (!L.attn) continue;
-      card->up->launch(kernel(card->c, layer_module_, "kvs_trim"), {L.where, L.spage, L.ref, L.kst, R}, 1, 1, 1, 1024);
+      card->up->launch(kernel(card->dev, layer_module_, "kvs_trim"), {L.where, L.spage, L.ref, L.kst, R}, 1, 1, 1, 1024);
     }
     card->up->synchronize();
   }
@@ -24,9 +25,10 @@ void Model::kvs_drop(uint32_t slot, uint32_t pages) {
   if (!kv_res_ || slot >= opt_.slots || pages == 0) return;
   wait_commit();
   for (auto &card : cards_) {
-    for (auto &L : card->layers) {
+    for (uint32_t l = card->l0; l < card->l1; l++) {
+      auto &L = card->layers[l];
       if (!L.attn) continue;
-      card->up->launch(kernel(card->c, layer_module_, "kvs_drop"),
+      card->up->launch(kernel(card->dev, layer_module_, "kvs_drop"),
                        {card->ptab, npp_, kv_pages_, slot, pages, L.where, L.spage, L.ref}, 64, 1, 1, 256);
     }
     card->up->synchronize();

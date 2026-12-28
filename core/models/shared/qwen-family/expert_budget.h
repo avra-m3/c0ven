@@ -8,7 +8,7 @@
 
 #include "quant.h"
 
-namespace engine::qwen4 {
+namespace engine::qwen_family {
 
 struct ExpertBudget {
   uint32_t experts;
@@ -30,4 +30,4 @@ struct ExpertBudget {
   }
 };
 
-}  // namespace engine::qwen4
+}  // namespace engine::qwen_family

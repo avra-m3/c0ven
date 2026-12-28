@@ -22,10 +22,9 @@
 
 #include "ggml.h"
 #include "load/runs.h"
-#include "models/qwen4/expert_batch.h"
-#include "models/qwen4/expert_budget.h"
 #include "models/qwen4/layout.h"
 #include "models/qwen4/packed_weights.h"
+#include "models/shared/qwen-family/expert_budget.h"
 #include "models/shared/qwen-family/token_embedding.h"
 #include "models/shared/split_decode.h"
 #include "quant.h"
@@ -35,37 +34,23 @@ namespace engine::qwen4 {
 
 using namespace detail;
 
-namespace {
-
-// A routing profile (tools/route_profile.cpp): lines "layer expert count", '#' starting a comment line.
-std::vector<uint64_t> read_routing_profile(const std::string &path, uint32_t layers, uint32_t experts) {
-  std::vector<uint64_t> v((size_t)layers * experts, 0);
-  FILE *f = std::fopen(path.c_str(), "r");
-  if (!f) throw std::runtime_error("cannot read the routing profile " + path);
-  char line[256];
-  while (std::fgets(line, sizeof line, f)) {
-    if (line[0] == '#') continue;
-    unsigned l, e;
-    unsigned long long c;
-    if (std::sscanf(line, "%u %u %llu", &l, &e, &c) == 3 && l < layers && e < experts) v[(size_t)l * experts + e] = c;
-  }
-  std::fclose(f);
-  return v;
-}
-
-}  // namespace
-
 ze_kernel_handle_t Model::kernel(uint32_t card, const std::string &module, const std::string &name) {
   return lib_->get(card, module, name);
 }
 
-uint32_t Model::ev(uint32_t layer, uint32_t which) const { return layer * (2 * ncards_ + 2) + which; }
-uint32_t Model::ngram_ev() const { return shape_.layers * (2 * ncards_ + 2); }
-uint32_t Model::idx_ev(uint32_t attn, uint32_t c) const { return shape_.layers * (2 * ncards_ + 2) + 1 + attn * ncards_ + c; }
+uint32_t Model::ev(uint32_t layer, uint32_t which) const { return layer * (2 * page_classes_ + 2) + which; }
+uint32_t Model::ngram_ev() const { return shape_.layers * (2 * page_classes_ + 2); }
+uint32_t Model::idx_ev(uint32_t attn, uint32_t c) const {
+  return shape_.layers * (2 * page_classes_ + 2) + 1 + attn * page_classes_ + c;
+}
+uint32_t Model::handoff_ev(uint32_t dev) const {
+  return shape_.layers * (2 * page_classes_ + 2) + 1 + shape_.attn_layers() * page_classes_ + dev;
+}
+uint32_t Model::df_tap_ev(uint32_t k) const { return handoff_ev(0) + ncards_ + k; }
 
 template <class T>
 T *Model::upload(Card &card, const void *src, size_t bytes) {
-  auto *p = static_cast<T *>(rt_->alloc_device(card.c, bytes));
+  auto *p = static_cast<T *>(rt_->alloc_device(card.dev, bytes));
   if (src) {
     card.up->copy(p, src, bytes);
     card.up->synchronize();
@@ -100,7 +85,7 @@ Model::Mat Model::mat(Card &card, const GgufTensor &t, const Ranges &rows, const
   m.rows = (uint32_t)nr;
   m.bpr = (uint32_t)nb;
   m.K = (uint32_t)(nb * qk);
-  m.layout = preferred_weight_layout(lib_->arch(card.c), t.type, WeightRole::dense);
+  m.layout = preferred_weight_layout(lib_->arch(card.dev), t.type, WeightRole::dense);
   std::vector<SliceSpec> specs;
   if (cols.empty()) {
     for (auto &rr : rows) specs.push_back({t.data, t.row_bytes(), rr.first, rr.second, 0, bpr_full});
@@ -138,15 +123,13 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   if (opt_.max_cards > kMaxCards) throw std::runtime_error(too_many_cards_error(opt_.max_cards));
   if (opt_.max_cards == kMaxCards && rt_->ncards() > kMaxCards)
     throw std::runtime_error(too_many_cards_error(rt_->ncards()));
-  ncards_ = std::min({opt_.max_cards, rt_->ncards(), 2u});  // Qwen4 exchanges across two cards at most
-  if (ncards_ != 1 && ncards_ != 2) throw std::runtime_error("the engine runs on one or two cards");
+  ncards_ = std::min(opt_.max_cards, rt_->ncards());
+  if (ncards_ < 1 || ncards_ > kMaxCards)
+    throw std::runtime_error("card count " + std::to_string(ncards_) + " out of range 1.." + std::to_string(kMaxCards));
   for (uint32_t c = 0; c < ncards_; c++) {
     host_poll_ = host_poll_ && rt_->cards()[c].host_flag_polling;
     copy_2d_arena_ = copy_2d_arena_ && rt_->cards()[c].copy_2d_arena;
   }
-  if (const auto bad = split_mismatches(shape_, gguf_.tensors(), ncards_); !bad.empty())
-    throw std::runtime_error(path + ": this file does not split over " + std::to_string(ncards_) + " cards: " + bad[0]);
-  if (mtp_shape_) mtp_split_ = mtp_shape_->split(ncards_);
   lib_ = std::make_unique<ze::Library>(*rt_);
   layer_module_ = shape_.expert_module("", shape_.experts);
   prompt_module_ = shape_.expert_module("prompt", shape_.experts);
@@ -155,23 +138,15 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   for (uint32_t c = 0; c < ncards_ && opt_.anon_arena; c++)
     std::fprintf(stderr, "engine: %s: shared system USM capabilities 0x%x\n", rt_->cards()[c].name.c_str(),
                  rt_->cards()[c].shared_system);
-  if (ncards_ > 1) {
-    const char *no_p2p = std::getenv("ENGINE_NO_P2P");
-    if (no_p2p && *no_p2p && std::strcmp(no_p2p, "0") != 0) {
-      std::fprintf(stderr, "engine: peer access disabled by ENGINE_NO_P2P; exchanges go through host memory\n");
-    } else {
-      std::string why;
-      p2p_ = rt_->peer_access(0, 1, lib_.get(), &why);
-      if (!p2p_)
-        std::fprintf(stderr, "engine: no peer access between cards 0 and 1 (%s); exchanges go through host memory\n",
-                     why.c_str());
-    }
-  }
-  groups_ = {qwen_family::Group{0, ncards_, {0, ncards_ > 1 ? 1u : 0u}, 0, shape_.layers, p2p_}};
-  page_classes_ = ncards_;
-  layer_group_.assign(shape_.layers, 0);
-  npp_ = (opt_.max_ctx / KV_PAGE_CELLS + ncards_ - 1) / ncards_ * ncards_;
-  kv_pages_ = opt_.kv_pages ? (opt_.kv_pages + ncards_ - 1) / ncards_ * ncards_ : opt_.slots * npp_;
+  uint64_t head_draft = gguf_.tensor("output.weight").bytes;
+  if (!opt_.draft_dir.empty()) head_draft += dflash ? (1536ull << 20) : (2048ull << 20);
+  const bool any_no_p2p_pair = place_groups(*rt_, *lib_, shape_.layers, shape_.attn_layers(), head_draft);
+  if (mtp_shape_) mtp_split_ = mtp_shape_->split(last_width());
+  if (const auto bad = split_mismatches(shape_, gguf_.tensors(), page_classes_); !bad.empty())
+    throw std::runtime_error(path + ": this file does not split over " + std::to_string(page_classes_) + " cards: " +
+                             bad[0]);
+  npp_ = (opt_.max_ctx / KV_PAGE_CELLS + page_classes_ - 1) / page_classes_ * page_classes_;
+  kv_pages_ = opt_.kv_pages ? (opt_.kv_pages + page_classes_ - 1) / page_classes_ * page_classes_ : opt_.slots * npp_;
   if (opt_.kv_resident) {
     const uint64_t r = (uint64_t)opt_.slots * ((opt_.kv_resident + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS);
     kv_res_ = r < kv_pages_ ? (uint32_t)r : 0;  // a pool no larger than the resident pages is not streamed
@@ -195,14 +170,14 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   info_.ngram_huge_bytes = ngram_->huge_bytes();
   if (!info_.ngram_in_ram) info_.ngram_read_us = ngram_->read_latency_us();
   for (uint32_t c = 0; c < ncards_; c++) info_.copy_bytes_per_s[c] = measure_copy(c);
-  events_ = std::make_unique<ze::EventPool>(*rt_, shape_.layers * (2 * ncards_ + 2) + 1 + shape_.attn_layers() * ncards_);
+  events_ = std::make_unique<ze::EventPool>(*rt_, handoff_ev(0) + ncards_ + DF_LAYERS);
 
   plan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
   std::memset(plan_, 0, sizeof(StepPlan));
   embed_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * shape_.embd * 4));
   ngram_u_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * shape_.embd * 4));
-  ex1_ = static_cast<float *>(rt_->alloc_host((size_t)shape_.layers * ncards_ * STEP_MAX_ROWS * shape_.embd * 4));
-  ex2_ = static_cast<float *>(rt_->alloc_host((size_t)shape_.layers * ncards_ * STEP_MAX_ROWS * shape_.embd * 4));
+  ex1_ = static_cast<float *>(rt_->alloc_host((size_t)shape_.layers * page_classes_ * STEP_MAX_ROWS * shape_.embd * 4));
+  ex2_ = static_cast<float *>(rt_->alloc_host((size_t)shape_.layers * page_classes_ * STEP_MAX_ROWS * shape_.embd * 4));
   jobs_ = static_cast<MissJob *>(rt_->alloc_host((size_t)shape_.layers * STEP_MAX_ROWS * sizeof(MissJob)));
   std::memset(jobs_, 0, (size_t)shape_.layers * STEP_MAX_ROWS * sizeof(MissJob));
   ans_seq_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)shape_.layers * 64));
@@ -211,10 +186,14 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   *stuck_ = 0;
   cpu_y_ = static_cast<float *>(rt_->alloc_host((size_t)shape_.layers * STEP_MAX_ROWS * shape_.embd * 4));
   icand_ = static_cast<uint32_t *>(
-      rt_->alloc_host((size_t)shape_.attn_layers() * ncards_ * STEP_MAX_ROWS * shape_.idx_cand() * 4));
-  top_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)ncards_ * STEP_MAX_ROWS * opt_.candidates * 4));
-  top_val_ = static_cast<float *>(rt_->alloc_host((size_t)ncards_ * STEP_MAX_ROWS * opt_.candidates * 4));
-  top_n_ = static_cast<uint32_t *>(rt_->alloc_host(ncards_ * STEP_MAX_ROWS * 4));
+      rt_->alloc_host((size_t)shape_.attn_layers() * page_classes_ * STEP_MAX_ROWS * shape_.idx_cand() * 4));
+  const uint32_t last_w = last_width();
+  top_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * opt_.candidates * 4));
+  top_val_ = static_cast<float *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * opt_.candidates * 4));
+  top_n_ = static_cast<uint32_t *>(rt_->alloc_host(last_w * STEP_MAX_ROWS * 4));
+  if (ngroups() > 1)
+    handoff_host_ =
+        static_cast<float *>(rt_->alloc_host((size_t)(ngroups() - 1) * STEP_MAX_ROWS * shape_.hc_dim() * 4));
   head_plan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
   std::memset(head_plan_, 0, sizeof(StepPlan));
   head_plan_->nrows = 1;
@@ -233,7 +212,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   kv_margin_ = std::max<uint32_t>(2048, 2 * tmax_ / KV_PAGE_CELLS);  // two prompt chunks, or 8,192 positions
   if (tmax_) {
     if (opt_.prompt_chunk % 64) throw std::runtime_error("prompt_chunk must be a multiple of 64");
-    pevents_ = std::make_unique<ze::EventPool>(*rt_, 9 * shape_.layers * ncards_ + 1 + shape_.attn_layers() * ncards_ + ncards_);
+    pevents_ = std::make_unique<ze::EventPool>(*rt_, pev_base());
     pplan_ = static_cast<PromptPlan *>(rt_->alloc_host((1 + PROMPT_MAX_RUNS) * sizeof(PromptPlan)));
     std::memset(pplan_, 0, (1 + PROMPT_MAX_RUNS) * sizeof(PromptPlan));
     prows_ = static_cast<uint32_t *>(rt_->alloc_host(2 * 4));
@@ -244,10 +223,12 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     pngram_ = static_cast<float *>(rt_->alloc_host((size_t)tmax_ * shape_.embd * 4));
     pngram16_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)tmax_ * shape_.embd * 2));
     std::memset(pngram16_, 0, (size_t)tmax_ * shape_.embd * 2);
-    if (ncards_ > 1 && !p2p_) {
-      pex_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)2 * ncards_ * tmax_ * shape_.embd * 2));
-      picand_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)ncards_ * tmax_ * shape_.idx_cand() * 4));
+    if (any_no_p2p_pair) {
+      pex_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)2 * page_classes_ * tmax_ * shape_.embd * 2));
+      picand_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)page_classes_ * tmax_ * shape_.idx_cand() * 4));
     }
+    if (ngroups() > 1)
+      phandoff_host_ = static_cast<float *>(rt_->alloc_host((size_t)tmax_ * shape_.hc_dim() * 4));
   }
   if (dflash) init_dflash();
   if (mtp_shape_) {
@@ -256,12 +237,12 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     mrest_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
     std::memset(mrest_, 0, sizeof(StepPlan));
     membed_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * shape_.embd * 4));
-    mex1_ = static_cast<float *>(rt_->alloc_host((size_t)ncards_ * STEP_MAX_ROWS * shape_.embd * 4));
-    mex2_ = static_cast<float *>(rt_->alloc_host((size_t)ncards_ * STEP_MAX_ROWS * shape_.embd * 4));
-    mtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)ncards_ * STEP_MAX_ROWS * opt_.candidates * 4));
-    mtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)ncards_ * STEP_MAX_ROWS * opt_.candidates * 4));
-    mtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(ncards_ * STEP_MAX_ROWS * 4));
-    mevents_ = std::make_unique<ze::EventPool>(*rt_, 2 * ncards_);
+    mex1_ = static_cast<float *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * shape_.embd * 4));
+    mex2_ = static_cast<float *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * shape_.embd * 4));
+    mtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * opt_.candidates * 4));
+    mtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)last_w * STEP_MAX_ROWS * opt_.candidates * 4));
+    mtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(last_w * STEP_MAX_ROWS * 4));
+    mevents_ = std::make_unique<ze::EventPool>(*rt_, 2 * last_w);
   }
   use_.assign((size_t)shape_.layers * shape_.experts, 0.0f);
   load_cards(true);
@@ -278,7 +259,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
 
 void Model::init_kv_host(bool first) {
   if (!kv_res_) return;
-  const size_t slots_h = (size_t)ncards_ * shape_.attn_layers() * 2;
+  const size_t slots_h = (size_t)page_classes_ * shape_.attn_layers() * 2;
   if (first) {
     kv_host_.assign(slots_h, nullptr);
     HostSlab *slab = nullptr;
@@ -363,7 +344,7 @@ void Model::init_kv_host(bool first) {
         }
       }
       if (tmax_ > 0) {
-        const uint32_t W = ncards_;
+        const uint32_t W = page_classes_;
         pevents_ = std::make_unique<ze::EventPool>(
             *rt_, pev_base() + 4 * shape_.attn_layers() * W +
                       2 * shape_.attn_layers() * PROMPT_MAX_RUNS * kv_tiles_ * W);
@@ -419,27 +400,36 @@ void Model::load_cards(bool first) {
       m->reader_.reset();
     }
   } done{this};
-  for (uint32_t c = 0; c < ncards_; c++) {
-    auto card = std::make_unique<Card>();
-    card->c = c;
-    card->C = ncards_;
-    card->dev = c;
-    card->g = 0;
-    card->l0 = 0;
-    card->l1 = shape_.layers;
-    card->up = std::make_unique<ze::List>(*rt_, c, ze::List::immediate);
-    card->page_copy = std::make_unique<ze::List>(*rt_, c, ze::List::regular, true);
-    cards_.push_back(std::move(card));
+  cards_.resize(ncards_);
+  for (const Group &g : groups_) {
+    for (uint32_t r = 0; r < g.w; r++) {
+      const uint32_t dev = g.devs[r];
+      auto card = std::make_unique<Card>();
+      card->dev = dev;
+      card->g = g.g;
+      card->c = r;
+      card->C = g.w;
+      card->l0 = g.l0;
+      card->l1 = g.l1;
+      card->p2p = g.p2p;
+      card->last_ = g.g + 1 == ngroups();
+      card->up = std::make_unique<ze::List>(*rt_, dev, ze::List::immediate);
+      card->page_copy = std::make_unique<ze::List>(*rt_, dev, ze::List::regular, true);
+      cards_[dev] = std::move(card);
+    }
   }
+  ring_level_ = 0;
   std::fill(kvs_to_.begin(), kvs_to_.end(), 0);  // the ring starts empty
   for (auto &card : cards_) load_card(*card);
   if (tmax_)
     for (auto &card : cards_) load_prompt(*card);
   load_vision();
   if (mtp_shape_)
-    for (auto &card : cards_) load_mtp(*card);
+    for (auto &card : cards_)
+      if (card->last()) load_mtp(*card);
   if (df_on_)
-    for (auto &card : cards_) load_dflash(*card);
+    for (auto &card : cards_)
+      if (card->last()) load_dflash(*card);
   load_experts(first);
   init_kv_host(first);
   if (first && vision_.limit()) vision_.pack(*rt_, *host_pool_, opt_, slot_state_bytes());
@@ -474,14 +464,14 @@ void Model::load_cards(bool first) {
       }
     }
     record_commit(*card);
-    if (mtp_shape_) {
+    if (mtp_shape_ && card->last()) {
       for (uint32_t W = 1; W <= STEP_MAX_ROWS; W *= 2) {
         record_mtp(*card, W, 0, false);
         for (uint32_t Wr = 1; Wr <= W; Wr *= 2) record_mtp(*card, W, Wr, false);
         record_mtp(*card, W, W, true);
       }
     }
-    if (df_on_)
+    if (df_on_ && card->last())
       for (uint32_t W = 1; W <= STEP_MAX_ROWS; W *= 2) {
         record_df(*card, W, false);
         for (uint32_t Wh = 1; Wh <= W; Wh *= 2) record_df(*card, W, true, Wh);
@@ -510,13 +500,8 @@ void Model::load_cards(bool first) {
     reset_slot(0);
   }
   info_.cards = ncards_;
-  info_.experts_per_layer = nslots_cached_;
-  if (share_) {
-    uint32_t sum = 0;
-    for (auto &hl : host_layers_) sum += shape_.experts - (uint32_t)hl->uncached.size();
-    info_.experts_per_layer = sum / shape_.layers;
-    log_share("loaded");
-  }
+  info_.experts_per_layer = experts_cached();
+  if (share_) log_share("loaded");
   info_.arena_anon = opt_.anon_arena;
   info_.arena_huge_bytes = host_pool_->mapped_bytes(HostPoolTag::arena);
   info_.kv_huge_bytes = host_pool_->payload_bytes(HostPoolTag::kv);
@@ -786,15 +771,15 @@ const GgufTensor &Model::src(const std::string &name) {
 }
 
 void Model::load_card(Card &card) {
-  const uint32_t C = ncards_, c = card.c;
+  const uint32_t C = card.C, c = card.c;
   card.nkh = shape_.gdn_kh / C;
   card.nvh = shape_.gdn_vh / C;
   card.nch = 2 * card.nkh * shape_.gdn_d + card.nvh * shape_.gdn_d;
   card.nq = shape_.att_h / C;
   card.nkv = shape_.att_kv / C;
   card.ff = shape_.ff / C;
-  card.vocab_n = shape_.vocab / C;
-  card.vocab0 = c * card.vocab_n;
+  card.vocab_n = card.last() ? shape_.vocab / C : 0;
+  card.vocab0 = card.last() ? c * card.vocab_n : 0;
   const uint32_t kh0 = c * card.nkh, q0 = c * card.nq, kv0 = c * card.nkv, f0 = c * card.ff;
   const uint32_t S = opt_.slots;
 
@@ -890,6 +875,7 @@ void Model::load_card(Card &card) {
     Layer &L = card.layers[l];
     L.attn = shape_.attn(l);
     L.idx = L.attn ? ai++ : gi++;
+    if (!card.holds(l)) continue;
     const char *hn[2][4] = {{"hc_attn_norm.weight", "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight"},
                             {"hc_ffn_norm.weight", "hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight"}};
     for (int i = 0; i < 2; i++) {
@@ -970,7 +956,7 @@ void Model::load_card(Card &card) {
           L.kc = upload<uint8_t>(card, nullptr, kv_res_ * page_bytes);
           L.vc = upload<uint8_t>(card, nullptr, kv_res_ * page_bytes);
         }
-        ring_level_ = R0;
+        ring_level_ = ring_level_ ? std::min(ring_level_, R0) : R0;
         std::vector<uint32_t> none(std::max<size_t>(kv_pages_, kv_res_), KV_NO_PAGE), zero(none.size(), 0);
         L.where = upload<uint32_t>(card, none.data(), (size_t)kv_pages_ * 4);
         L.spage = upload<uint32_t>(card, none.data(), (size_t)kv_res_ * 4);
@@ -1006,17 +992,21 @@ void Model::load_card(Card &card) {
     unstage();
   }
 
-  card.out_norm = f32("output_hc_norm.weight");
-  card.out_down = bf16("output_hc_down.weight");
-  card.out_up = hc_up_rows("output_hc_up.weight");
-  card.head = mat(card, src("output.weight"), {{card.vocab0, card.vocab_n}});
-  card.ple_k = bf16("blk.1.ple_key.weight");
-  card.ple_v = bf16("blk.1.ple_value.weight");
-  card.ple_gk = f32("blk.1.ple_norm_key.weight");
-  card.ple_gq = f32("blk.1.ple_norm_query.weight");
-  card.ple_gc = f32("blk.1.ple_norm_conv.weight");
-  card.ple_conv = f32("blk.1.ple_conv1d.weight");
-  if (c == 0 && f32_values)
+  if (card.last()) {
+    card.out_norm = f32("output_hc_norm.weight");
+    card.out_down = bf16("output_hc_down.weight");
+    card.out_up = hc_up_rows("output_hc_up.weight");
+    card.head = mat(card, src("output.weight"), {{card.vocab0, card.vocab_n}});
+  }
+  if (card.holds(1)) {
+    card.ple_k = bf16("blk.1.ple_key.weight");
+    card.ple_v = bf16("blk.1.ple_value.weight");
+    card.ple_gk = f32("blk.1.ple_norm_key.weight");
+    card.ple_gq = f32("blk.1.ple_norm_query.weight");
+    card.ple_gc = f32("blk.1.ple_norm_conv.weight");
+    card.ple_conv = f32("blk.1.ple_conv1d.weight");
+  }
+  if (card.dev == 0 && f32_values)
     std::fprintf(stderr, "engine: F32 tensors read as BF16: %llu of %llu values rounded\n",
                  (unsigned long long)f32_inexact, (unsigned long long)f32_values);
   {
@@ -1026,8 +1016,10 @@ void Model::load_card(Card &card) {
     if (card.dev == 0) ptab_host_ = t;
     card.ptab = upload<uint32_t>(card, t.data(), t.size() * 4);
   }
-  card.ple_stride = (uint64_t)shape_.ple_hist() * shape_.hc_dim();
-  card.ple_hist = upload<float>(card, nullptr, S * card.ple_stride * 4);
+  if (card.holds(1)) {
+    card.ple_stride = (uint64_t)shape_.ple_hist() * shape_.hc_dim();
+    card.ple_hist = upload<float>(card, nullptr, S * card.ple_stride * 4);
+  }
   unstage();
 
   // The decode step's buffers, for STEP_MAX_ROWS rows.
@@ -1037,7 +1029,7 @@ void Model::load_card(Card &card) {
   // logits are used in turn: the scores until a layer's candidates are taken, the parts in that layer's attention
   // after them, the logits after the last layer, in the draft layer's pass and the MTP pass alike. They share one
   // buffer, so the step's rows past 8 take less of the room the expert cache has.
-  const size_t nbl = (opt_.max_ctx / shape_.idx_block + ncards_ - 1) / ncards_;
+  const size_t nbl = (opt_.max_ctx / shape_.idx_block + C - 1) / C;
   const size_t att_row = (size_t)card.nq * shape_.att_splits() * (shape_.att_key + 2);  // attn_split's parts
   float *turns = fbuf(std::max({nbl, att_row, (size_t)card.vocab_n}));
   card.R = fbuf(shape_.hc_dim());
@@ -1094,53 +1086,47 @@ void Model::load_card(Card &card) {
   card.ha8 = upload<uint8_t>(card, nullptr, W * shape_.used * a8_bytes(card.ff));
   card.sha8 = upload<uint8_t>(card, nullptr, W * a8_bytes(card.ff));
   card.yo = fbuf(shape_.embd);
-  if (p2p_) card.xp = upload<float>(card, nullptr, (size_t)2 * ncards_ * STEP_MAX_ROWS * shape_.embd * 4);
+  if (card.C > 1 && card.p2p) card.xp = upload<float>(card, nullptr, (size_t)2 * card.C * STEP_MAX_ROWS * shape_.embd * 4);
 }
 
-// Which experts the cards cache, and the arena of the others for the CPU. Each card holds half of every cached
-// expert: rows [f0, f0 + ff) of gate and up, the matching columns of down. Both cards cache the same experts. first:
-// choose them and fill the arena; otherwise the cards cache the experts the host's maps name, swaps included.
+// Which experts each group's cards cache, and the arena of the others for the CPU. Each card in group g holds 1 / g.w
+// of every cached expert in [g.l0, g.l1).
 void Model::load_experts(bool first) {
-  // Bytes per slot, per layer.
-  std::vector<uint64_t> slot_bytes(shape_.layers);
-  uint64_t per_set = 0;
+  // Bytes per slot and staging bytes per layer (following the group that holds the layer).
+  std::vector<uint64_t> slot_bytes(shape_.layers), stg_bytes(shape_.layers);
   for (uint32_t l = 0; l < shape_.layers; l++) {
-    const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
-    Card &c0 = *cards_[0];
-    uint64_t gb = runs_bytes(g.type, (uint64_t)c0.ff * (shape_.embd / quant_block_values(g.type)));
-    uint64_t db = runs_bytes(d.type, (uint64_t)shape_.embd * (c0.ff / quant_block_values(d.type)));
-    for (auto &card : cards_) {
-      Layer &L = card->layers[l];
-      L.gu_type = g.type;
-      L.down_type = d.type;
+    const GgufTensor &gt = gguf_.tensor(blk(l, "ffn_gate_exps.weight")),
+                     &dt = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
+    const uint32_t g = layer_group_[l], W = group_width(g);
+    const Card &c0 = group_card(g, 0);
+    const uint64_t gb = runs_bytes(gt.type, (uint64_t)c0.ff * (shape_.embd / quant_block_values(gt.type)));
+    const uint64_t db = runs_bytes(dt.type, (uint64_t)shape_.embd * (c0.ff / quant_block_values(dt.type)));
+    for (uint32_t r = 0; r < W; r++) {
+      Layer &L = group_card(g, r).layers[l];
+      L.gu_type = gt.type;
+      L.down_type = dt.type;
       L.up_off = align256(gb);
       L.down_off = L.up_off + align256(gb);
       L.slot_bytes = L.down_off + align256(db);
     }
-    slot_bytes[l] = cards_[0]->layers[l].slot_bytes;
-    per_set += slot_bytes[l];
+    slot_bytes[l] = c0.layers[l].slot_bytes;
+    const uint64_t gh = align256((uint64_t)c0.ff * gt.row_bytes());
+    stg_bytes[l] = 2 * gh + align256(dt.bytes / shape_.experts / W);
   }
-  // The prompt path's staging holds two layers of the experts not cached, each card's share of them: its rows of gate
-  // and up, and its region of down. The arena keeps down in one region per card, so a card stages only the blocks it
-  // reads (docs/measurements/MEASUREMENTS.md#2026-10-17-staging-half-downs).
-  std::vector<uint64_t> stg_bytes(shape_.layers);
-  for (uint32_t l = 0; l < shape_.layers; l++) {
-    const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
-    uint64_t gh = align256((uint64_t)cards_[0]->ff * g.row_bytes());
-    stg_bytes[l] = 2 * gh + align256(d.bytes / shape_.experts / ncards_);
-  }
-  const ExpertBudget sizing{shape_.experts, per_set, tmax_ ? *std::max_element(stg_bytes.begin(), stg_bytes.end()) : 0};
-  uint64_t budget = UINT64_MAX;
+  const uint32_t ng = ngroups();
+  std::vector<uint64_t> budget(ng, UINT64_MAX);
   for (auto &card : cards_) {
-    uint64_t total = rt_->cards()[card->c].memory,
-             used = rt_->device_bytes(card->c) + 2 * shape_.layers * shape_.experts * 4;
-    uint64_t free = total > used + opt_.reserve_bytes ? total - used - opt_.reserve_bytes : 0;
-    info_.expert_budget[card->c] = free;
-    budget = std::min(budget, free);
+    const uint64_t total = rt_->cards()[card->dev].memory;
+    const uint64_t maps = 2 * (uint64_t)(card->l1 - card->l0) * shape_.experts * 4;
+    const uint64_t used = rt_->device_bytes(card->dev) + maps;
+    const uint64_t free = total > used + opt_.reserve_bytes ? total - used - opt_.reserve_bytes : 0;
+    info_.expert_budget[card->dev] = free;
+    budget[card->g] = std::min(budget[card->g], free);
   }
-  uint64_t n = nslots_cached_;
   std::vector<uint64_t> profile;
-  std::vector<uint32_t> count(shape_.layers);  // with sharing: each layer's cached experts
+  if (first && !opt_.routing_profile->empty())
+    profile = qwen_family::read_routing_profile(*opt_.routing_profile, shape_.layers, shape_.experts);
+  std::vector<uint32_t> count(shape_.layers, 0);
   if (share_) {
     // After a sleep, each layer's cached experts in slots 0 .. count - 1, in their order before it.
     for (uint32_t l = 0; !first && l < shape_.layers; l++) {
@@ -1152,115 +1138,41 @@ void Model::load_experts(bool first) {
       for (uint32_t i = 0; i < by.size(); i++) hl.slot_of[by[i].second] = (int32_t)i;
       count[l] = (uint32_t)by.size();
     }
-    share_cards(first, {budget}, stg_bytes, count);
-    n = nslots_cached_;
-    if (first && !opt_.routing_profile->empty())
-      profile = read_routing_profile(*opt_.routing_profile, shape_.layers, shape_.experts);
-  } else if (first) {
-    n = sizing.fit(budget, opt_.experts_per_layer);
-    nslots_cached_ = (uint32_t)n;
-    if (!opt_.routing_profile->empty())
-      profile = read_routing_profile(*opt_.routing_profile, shape_.layers, shape_.experts);
-  } else if (sizing.required(n) > budget) {
-    throw std::runtime_error("the cards no longer have room for the experts they cached before the sleep");
+    share_cards(first, budget, stg_bytes, count);
+  } else {
+    if (first) group_floor_.assign(ng, 0);
+    for (uint32_t g = 0; g < ng; g++) {
+      uint64_t per_set = 0, stage = 0;
+      const auto &group = groups_[g];
+      for (uint32_t l = group.l0; l < group.l1; l++) {
+        per_set += slot_bytes[l];
+        stage = std::max(stage, stg_bytes[l]);
+      }
+      const qwen_family::ExpertBudget sizing{shape_.experts, per_set, tmax_ ? stage : 0};
+      if (first) group_floor_[g] = sizing.fit(budget[g], opt_.experts_per_layer);
+      else if (sizing.required(group_floor_[g]) > budget[g])
+        throw std::runtime_error("the cards no longer have room for the experts they cached before the sleep");
+      std::fill(count.begin() + group.l0, count.begin() + group.l1, group_floor_[g]);
+    }
+    nslots_cached_ = *std::min_element(group_floor_.begin(), group_floor_.end());
   }
 
-  // Each layer's maps and caches, then every expert this load reads, through one pipeline: batches of 64 read from
-  // the file with O_DIRECT while the CPU rearranges the batch before for both cards (to_runs) and copies the arena's
-  // into their pieces (ADR-0032). A layer's cached experts come in slot order, then (first) its
-  // arena's.
-  struct Batch {
-    uint32_t l, first, count;
-  };
-  std::vector<std::vector<uint32_t>> order(shape_.layers);
-  std::vector<Batch> batches;
-  constexpr uint32_t kBatch = 64;
-  uint64_t per_expert = 0;  // staging bytes of one expert's three matrices, each widened for O_DIRECT
+  std::vector<qwen_family::ExpertLayer> layers;
   for (uint32_t l = 0; l < shape_.layers; l++) {
-    if (!share_) count[l] = (uint32_t)n;
     if (first)
       host_layers_.push_back(
           host_layer(l, count[l], profile, stg_bytes[l], share_ ? shape_.experts - cache_slots(l, 0) : 0));
-    const HostLayer &hl = *host_layers_[l];
-    std::vector<uint32_t> &o = order[l];
-    o.resize(count[l]);
-    for (uint32_t e = 0; e < shape_.experts; e++)
-      if (hl.slot_of[e] >= 0) o[hl.slot_of[e]] = e;
-    if (first)
-      for (uint32_t e = 0; e < shape_.experts; e++)
-        if (hl.slot_of[e] < 0) o.push_back(e);
-    for (uint32_t i = 0; i < o.size(); i += kBatch)
-      batches.push_back({l, i, std::min<uint32_t>(kBatch, (uint32_t)o.size() - i)});
-    per_expert = std::max(per_expert, 2 * ExpertBatch::capacity(hl.gate_bytes) + ExpertBatch::capacity(hl.down_bytes));
-    for (auto &card : cards_) {
-      Layer &L = card->layers[l];
-      L.slot_map = upload<int32_t>(*card, hl.slot_of.data(), shape_.experts * 4);
-      if (n && !share_) L.cache = upload<uint8_t>(*card, nullptr, n * L.slot_bytes);
+    auto &layer = layers.emplace_back(host_layers_[l].get(), count[l], std::vector<qwen_family::ExpertRank>{});
+    const uint32_t g = layer_group_[l];
+    for (uint32_t r = 0; r < group_width(g); r++) {
+      Card &card = group_card(g, r);
+      Layer &L = card.layers[l];
+      L.slot_map = upload<int32_t>(card, layer.host->slot_of.data(), shape_.experts * 4);
+      if (count[l] && !share_) L.cache = upload<uint8_t>(card, nullptr, count[l] * L.slot_bytes);
+      layer.ranks.push_back({&L, card.up.get()});
     }
   }
-  ExpertBatch st[2];
-  for (ExpertBatch &x : st) x.buf = aligned_buffer(kBatch * per_expert);
-  uint64_t slot_max = 0;
-  for (auto &L : cards_[0]->layers) slot_max = std::max(slot_max, L.slot_bytes);
-  std::vector<std::vector<uint8_t>> runs(ncards_, std::vector<uint8_t>(kBatch * slot_max));
-  auto read = [&](ExpertBatch &x, const Batch &B) {
-    const HostLayer &hl = *host_layers_[B.l];
-    x.read(*reader_, std::span(order[B.l]).subspan(B.first, B.count),
-           {&gguf_.tensor(blk(B.l, "ffn_gate_exps.weight")), &gguf_.tensor(blk(B.l, "ffn_up_exps.weight")),
-            &gguf_.tensor(blk(B.l, "ffn_down_exps.weight"))}, hl.gate_bytes, hl.down_bytes, per_expert);
-  };
-  auto place = [&](const ExpertBatch &x, const Batch &B) {
-    HostLayer &hl = *host_layers_[B.l];
-    const uint32_t cached = B.first < count[B.l] ? std::min<uint32_t>(B.count, count[B.l] - B.first) : 0;
-    const uint32_t gt = hl.shape.gate_type, dt = hl.shape.down_type, dqk = quant_block_values(dt);
-    const uint64_t gbpr = shape_.embd / quant_block_values(gt), grb = hl.gate_row_bytes;
-    const uint64_t drb = hl.down_bytes / shape_.embd;
-    pool_->run((uint64_t)cached * ncards_ + (B.count - cached), [&](uint64_t j) {
-      if (j >= (uint64_t)cached * ncards_) {  // an arena expert: its three matrices into its piece
-        const uint32_t i = cached + (uint32_t)(j - (uint64_t)cached * ncards_), e = order[B.l][B.first + i];
-        uint8_t *p = hl.arena[e];
-        std::memcpy(p, x.at[i].gate, hl.gate_bytes);
-        std::memcpy(p + hl.gate_bytes, x.at[i].up, hl.gate_bytes);
-        write_down(p + 2 * hl.gate_bytes, x.at[i].down, shape_.embd, drb, hl.down_parts);
-        return;
-      }
-      const uint32_t c = (uint32_t)(j / cached), i = (uint32_t)(j % cached);
-      const Card &card = *cards_[c];
-      const Layer &L = card.layers[B.l];
-      const uint32_t f0 = card.c * card.ff;
-      uint8_t *slot = runs[c].data() + i * L.slot_bytes;
-      to_runs(gt, {{x.at[i].gate, grb, f0, card.ff, 0, gbpr}}, slot);
-      to_runs(gt, {{x.at[i].up, grb, f0, card.ff, 0, gbpr}}, slot + L.up_off);
-      to_runs(dt, {{x.at[i].down, drb, 0, shape_.embd, f0 / dqk, card.ff / dqk}}, slot + L.down_off);
-    });
-    if (!cached) return;
-    for (auto &card : cards_) {
-      const Layer &L = card->layers[B.l];
-      card->up->copy(L.cache + (uint64_t)B.first * L.slot_bytes, runs[card->c].data(), (uint64_t)cached * L.slot_bytes);
-    }
-    for (auto &card : cards_) card->up->synchronize();
-  };
-  std::thread reading;
-  std::exception_ptr failed;
-  try {
-    if (!batches.empty()) read(st[0], batches[0]);
-    for (size_t b = 0; b < batches.size(); b++) {
-      if (b + 1 < batches.size())
-        reading = std::thread([&, b] {
-          try {
-            read(st[(b + 1) % 2], batches[b + 1]);
-          } catch (...) {
-            failed = std::current_exception();
-          }
-        });
-      place(st[b % 2], batches[b]);
-      if (reading.joinable()) reading.join();
-      if (failed) std::rethrow_exception(failed);
-    }
-  } catch (...) {
-    if (reading.joinable()) reading.join();
-    throw;
-  }
+  qwen_family::pack_experts(*reader_, *pool_, gguf_, layers, page_classes_, shape_.embd, first);
 }
 
 // Layer l's host side: which n experts the cards cache, and the others' arena pieces.
@@ -1286,8 +1198,8 @@ std::unique_ptr<Model::HostLayer> Model::host_layer(uint32_t l, uint64_t n, cons
   hl->gate_bytes = eg;
   hl->down_bytes = ed;
   hl->gate_row_bytes = g.row_bytes();
-  hl->down_parts = ncards_;
-  hl->stg_up_off = align256((uint64_t)cards_[0]->ff * g.row_bytes());
+  hl->down_parts = group_width(layer_group_[l]);
+  hl->stg_up_off = align256((uint64_t)home(l).ff * g.row_bytes());
   hl->stg_down_off = 2 * hl->stg_up_off;
   hl->stg_bytes = stg_bytes;
   hl->weights.resize(shape_.experts);
@@ -1316,8 +1228,8 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
   const uint32_t stride = (uint32_t)a8_bytes(m.K);
   if (opt_.trace)
     list.label(std::string("matvec ") + ggml_type_label(m.type) + " " + std::to_string(m.rows) + "x" + std::to_string(m.K));
-  const auto layout = kernel_layout::select_quant_matvec(lib_->arch(card.c), m.type, m.K, m.rows, W, kMvKsRows);
-  auto k = kernel(card.c, layout.module, layout.entry);
+  const auto layout = kernel_layout::select_quant_matvec(lib_->arch(card.dev), m.type, m.K, m.rows, W, kMvKsRows);
+  auto k = kernel(card.dev, layout.module, layout.entry);
   if (layout.ksplit) {
     // Few rows: K split over sub-groups of 8 lanes per row (matvec_ks), so that the card has enough of them.
     list.launch(k, {m.p, m.rows, m.bpr, act, m.K, stride, ntok, y, m.rows, card.grids, layout.ksplit},
@@ -1338,20 +1250,21 @@ void Model::matvec(ze::List &list, Card &card, const Mat &m, const uint8_t *act,
 // omit the KV claim if its pages are already claimed, and the head if another prompt window follows.
 void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) {
   const uint32_t key = step_list_key(W, kvs, head, tiled_gdn);
-  const bool host_events = !host_poll_ && !miss_layers_.empty();
+  const bool host_events = !host_poll_ && std::any_of(miss_layers_.begin(), miss_layers_.end(),
+      [&](uint32_t l) { return card.holds(l); });
   // Not in order: the launches between L.together(true) and L.together(false) read the same inputs and write their
   // own outputs, so they may run side by side; each other command waits for those before it.
   std::unique_ptr<ze::List> list;
   if (host_events) {
-    if (!card.step_queue) card.step_queue = std::make_unique<ze::Queue>(*rt_, card.c, false, false);
+    if (!card.step_queue) card.step_queue = std::make_unique<ze::Queue>(*rt_, card.dev, false, false);
     list = std::make_unique<ze::List>(*rt_, *card.step_queue);
   } else {
-    list = std::make_unique<ze::List>(*rt_, card.c, ze::List::regular, false, false);
+    list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular, false, false);
   }
   ze::List &L = *list;
-  const uint32_t c = card.c, C = ncards_;
-  auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
-  auto q4 = [&](const char *name) { return kernel(c, rows_module(layer_module_, W), name); };
+  const uint32_t c = card.c, C = card.C, dev = card.dev;
+  auto common = [&](const char *name) { return kernel(dev, rows_module("common", W), name); };
+  auto q4 = [&](const char *name) { return kernel(dev, rows_module(layer_module_, W), name); };
   const float one = 1.0f, quarter = 1.0f / (float)shape_.hc;  // the hyper-connections' 1 / hc (4 streams: a quarter)
   const uint32_t zero = 0, mode_silu = 1;
   // The kernels read the plan from the card's copy: a word in host memory makes each launch slower
@@ -1369,7 +1282,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
   // in 4, or in 16 for a few rows.
   uint16_t *no_yb = nullptr;
   auto bf16mv = [&](const uint16_t *W_, uint32_t rows, uint32_t K, const uint16_t *xb, float *y) {
-    const auto mv = kernel_layout::select_mv_xmx(lib_->arch(c), rows);
+    const auto mv = kernel_layout::select_mv_xmx(lib_->arch(dev), rows);
     if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
     L.launch(common("mv_xmx_bf16"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, mv.ksplit, no_yb},
              mv.groups_n(rows), 1, 1, mv.local_x);
@@ -1387,7 +1300,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     // the down product writes lr as bf16 for the up product. K split in 8, faster than 16 for 1-8 rows
     // (docs/measurements/MEASUREMENTS.md#2026-10-15-hc-down-split).
     if (opt_.trace) L.label("mv_xmx_bf16 down");
-    const auto hc_mv = kernel_layout::select_mv_xmx(lib_->arch(c), lw, 8u);
+    const auto hc_mv = kernel_layout::select_mv_xmx(lib_->arch(dev), lw, 8u);
     L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
                                      quarter, post, hc_mv.ksplit, card.lrb16}, hc_mv.groups_n(lw), 1, 1, hc_mv.local_x);
     L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
@@ -1404,17 +1317,20 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     else
       L.launch(q4("hc_combine"), {partials, C, rows_apart, inj, lw, plan, card.R}, shape_.embd / 64, W, 1, 64);
   };
-  const size_t ex_layer = (size_t)C * STEP_MAX_ROWS * shape_.embd;  // floats per layer in ex1_ and ex2_
-  // The mixer's out product, this card's partial sums into ex1_; from 2 rows via card memory and one copy to host
-  // (docs/measurements/MEASUREMENTS.md#2026-10-16-out-products-host-writes). With peer access, 2 rows or more exchange
-  // card to card (ADR-0030, docs/measurements/MEASUREMENTS.md#2026-10-16-peer-exchange): a card's block of xp is copied
-  // to the same block of the other's, and the combine reads both in card order, so the sums match. Without peer access,
-  // exchanges stay in ex1_ and ex2_ (ADR-0080). k: 0 the mixer's exchange, 1 the MoE's.
-  const bool peer = p2p_ && W > 1;
+  const size_t ex_layer = (size_t)page_classes_ * STEP_MAX_ROWS * shape_.embd;  // floats per layer in ex1_ and ex2_
+  const bool peer = C > 1 && card.p2p && W > 1;
   auto xp_block = [&](const Card &to, uint32_t k) { return to.xp + ((size_t)k * C + c) * STEP_MAX_ROWS * shape_.embd; };
   auto send_peer = [&](uint32_t k, uint32_t layer, uint32_t base) {
-    L.copy(xp_block(*cards_[1 - c], k), xp_block(card, k), (size_t)W * shape_.embd * 4,
+    L.copy(xp_block(group_card(card.g, 1 - c), k), xp_block(card, k), (size_t)W * shape_.embd * 4,
            (*events_)[ev(layer, base + c)]);
+  };
+  auto direct_handoff = [&](uint32_t g) {
+    const uint32_t ng = g + 1, sw = group_width(g), dw = group_width(ng);
+    for (uint32_t r = 0; r < dw; r++) {
+      const uint32_t src_dev = groups_[g].devs[r < sw ? r : 0];
+      if (!peer_access(src_dev, groups_[ng].devs[r])) return false;
+    }
+    return true;
   };
   auto out_product = [&](const Mat &m, float *p1, uint32_t layer) {
     if (W == 1) {
@@ -1430,10 +1346,32 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     L.copy(p1, card.yo, (size_t)W * shape_.embd * 4, (*events_)[ev(layer, c)]);
   };
 
-  L.launch(q4("hc_init"), {embed_, plan, card.R}, shape_.hc_dim() / 64, W, 1, 64);
+  if (card.first()) {
+    L.launch(q4("hc_init"), {embed_, plan, card.R}, shape_.hc_dim() / 64, W, 1, 64);
+  } else {
+    const uint32_t prev_g = card.g - 1;
+    if (direct_handoff(prev_g)) {
+      L.wait({(*events_)[handoff_ev(dev)]});
+    } else {
+      // Handoff events belong to the receiving group; a host copy is shared by all its cards.
+      L.wait({(*events_)[handoff_ev(groups_[card.g].devs[0])]});
+      L.copy(card.R, handoff_host_ + (size_t)prev_g * STEP_MAX_ROWS * shape_.hc_dim(),
+             (size_t)W * shape_.hc_dim() * 4);
+    }
+  }
+  if (df_on_ && card.last() && ngroups() > 1) {
+    std::vector<ze_event_handle_t> taps;
+    for (uint32_t k = 0; k < DF_LAYERS; k++)
+      if (dfc_.attention_inputs[k] < card.l0) taps.push_back((*events_)[df_tap_ev(k)]);
+    if (!taps.empty()) {
+      for (ze_event_handle_t e : taps) L.wait({e});
+      L.copy(card.df->feat, df_feat_host_, (size_t)W * DF_FEAT * 2);
+    }
+  }
   bool normed = false;  // the layer's first norm done by the exchange before it
   size_t mi = 0;
-  for (uint32_t l = 0; l < shape_.layers; l++) {
+  while (mi < miss_layers_.size() && miss_layers_[mi] < card.l0) mi++;
+  for (uint32_t l = card.l0; l < card.l1; l++) {
     Layer &Ly = card.layers[l];
     if (l == 1) {  // the PLE module (MODEL_IO.md, 1.3), after the host has read the rows (ADR-0015)
       L.wait({(*events_)[ngram_ev()]});
@@ -1448,10 +1386,12 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     }
     hc_mix(Ly.hc_norm[0], Ly.hc_down[0], Ly.hc_up[0], card.inj[0], normed);
     // Qwen4's drafter taps the following block's mixed input, already rounded to BF16.
-    for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++)
-      if (l == dfc_.attention_inputs[k])
-        L.launch(kernel(c, shape_.module("dflash"), "df_feat"), {card.xbf16, k, plan, card.df->feat},
-                 shape_.embd / DF_FEAT_TILE, W, 1, 64);
+    for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++) {
+      if (l != dfc_.attention_inputs[k] || (!card.last() && c)) continue;
+      auto *dst = card.last() ? card.df->feat : df_feat_host_;
+      L.launch(kernel(dev, shape_.module("dflash"), "df_feat"), {card.xbf16, k, plan, dst},
+               shape_.embd / DF_FEAT_TILE, W, 1, 64, 1, 1, card.last() ? nullptr : (*events_)[df_tap_ev(k)]);
+    }
     float *p1 = ex1_ + l * ex_layer + (size_t)c * STEP_MAX_ROWS * shape_.embd;
     if (!Ly.attn) {
       L.together(true);
@@ -1499,7 +1439,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
                (nbl + 63) / 64, W, 1, 64);
       // This card's list goes to its own memory, then in one copy to host memory: faster than the kernel writing
       // host memory a pair at a time.
-      uint32_t *cand = icand_ + (size_t)Ly.idx * C * STEP_MAX_ROWS * shape_.idx_cand();
+      uint32_t *cand = icand_ + (size_t)Ly.idx * page_classes_ * STEP_MAX_ROWS * shape_.idx_cand();
       L.launch(q4("idx_cand"), {card.scores, nbl, plan, card.blocks, card.bscores, card.icand, c, C}, W, 1, 1, 1024);
       L.copy(cand + (size_t)c * STEP_MAX_ROWS * shape_.idx_cand(), card.icand, (size_t)W * shape_.idx_cand() * 4,
              (*events_)[idx_ev(Ly.idx, c)]);
@@ -1547,9 +1487,9 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     // With cached experts, the router also groups them (router_group), so an expert several rows need is decoded
     // once for all of them.
     L.together(true);
-    if (nslots_cached_ == 0)
+    if (!Ly.cache)
       L.launch(q4("router"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan}, W, 1, 1,
-               lib_->arch(c).vector_sg);
+               lib_->arch(dev).vector_sg);
     else
       L.launch(q4("router_group"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan,
                                     card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
@@ -1557,23 +1497,21 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     L.together(false);
     const bool layer_split = host_events && mi < miss_layers_.size() && miss_layers_[mi] == l;
     if (layer_split) L.split();
-    if (nslots_cached_ > 0) {
-      // moe.cl's kernels where they take the type: the same results, faster
-      // (docs/measurements/MEASUREMENTS.md#2026-10-14-decode-expert-kernels).
+    if (Ly.cache) {
       const uint32_t A = moe_group_rows(W);
-      const auto gu = kernel_layout::select_moe_decode(lib_->arch(c), Ly.gu_type, A, false);
-      const auto dn = kernel_layout::select_moe_decode(lib_->arch(c), Ly.down_type, A, true);
+      const auto gu = kernel_layout::select_moe_decode(lib_->arch(dev), Ly.gu_type, A, false);
+      const auto dn = kernel_layout::select_moe_decode(lib_->arch(dev), Ly.down_type, A, true);
       uint32_t gbpr = shape_.embd / quant_block_values(Ly.gu_type);
       uint32_t K = shape_.embd, xs = (uint32_t)a8_bytes(shape_.embd), per = shape_.used;
       L.together(true);
       // moe.cl's also writes h as a8.
       if (gu.module.empty())
-        L.launch(kernel(c, mv_module(Ly.gu_type, 16), "moe_gate_up_g"),
+        L.launch(kernel(dev, mv_module(Ly.gu_type, 16), "moe_gate_up_g"),
                  {Ly.cache, Ly.slot_bytes, card.groups, card.ngroups, card.ff, gbpr, Ly.up_off, card.xa8, K, xs, per,
                   card.h, card.grids},
                  (card.ff + gu.rows_per_wg - 1) / gu.rows_per_wg, W * shape_.used, 1, gu.local_x);
       else
-        L.launch(kernel(c, gu.module, "moe_gate_up_g"),
+        L.launch(kernel(dev, gu.module, "moe_gate_up_g"),
                  {Ly.cache, Ly.slot_bytes, card.groups, card.ngroups, card.ff, gbpr, Ly.up_off, card.xa8, K, xs, per,
                   card.h, card.grids, card.ha8},
                  (card.ff + gu.rows_per_wg - 1) / gu.rows_per_wg, W * shape_.used, 1, gu.local_x);
@@ -1582,7 +1520,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
       if (gu.module.empty()) quant(card.h, card.ff, W * shape_.used, card.ha8);
       uint32_t dbpr = card.ff / quant_block_values(Ly.down_type);
       uint32_t stride = (uint32_t)a8_bytes(card.ff);
-      L.launch(kernel(c, dn.module.empty() ? mv_module(Ly.down_type, 4) : dn.module, "moe_down_g"),
+      L.launch(kernel(dev, dn.module.empty() ? mv_module(Ly.down_type, 4) : dn.module, "moe_down_g"),
                {Ly.cache, Ly.slot_bytes, card.groups, card.ngroups, shape_.embd, dbpr, Ly.down_off, card.ha8, card.ff,
                 stride, card.y, card.grids},
                (shape_.embd + dn.rows_per_wg - 1) / dn.rows_per_wg, W * shape_.used, 1, dn.local_x);
@@ -1605,30 +1543,47 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
       L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, p2},
                shape_.embd / 64, W, 1, 64, 1, 1, (*events_)[ev(l, C + c)]);
     }
-    // The next layer's first norm with this combine, but before layer 1, whose PLE module changes R first.
-    normed = l + 1 < shape_.layers && l + 1 != 1;
+    // The next layer's first norm with this combine, but before layer 1 (PLE) or a group boundary.
+    normed = l + 1 < card.l1 && l + 1 != 1;
     exchange(peer ? card.xp + (size_t)C * STEP_MAX_ROWS * shape_.embd : ex2_ + l * ex_layer, l, C,
              card.inj[1] + shape_.hc_lr,
              normed ? card.layers[l + 1].hc_norm[0] : nullptr);
   }
-  if (head) record_head(L, card, plan, W);
+  if (!card.last()) {
+    const uint32_t next_g = card.g + 1, dw = group_width(next_g);
+    const size_t bytes = (size_t)W * shape_.hc_dim() * 4;
+    if (direct_handoff(card.g)) {
+      for (uint32_t r = 0; r < dw; r++)
+        if ((r < C ? r : 0) == c) {
+          Card &dst = group_card(next_g, r);
+          L.copy(dst.R, card.R, bytes, (*events_)[handoff_ev(dst.dev)]);
+        }
+    } else if (c == 0) {
+      L.copy(handoff_host_ + (size_t)card.g * STEP_MAX_ROWS * shape_.hc_dim(), card.R, bytes,
+             (*events_)[handoff_ev(groups_[next_g].devs[0])]);
+    }
+  } else if (head) {
+    record_head(L, card, plan, W);
+  }
   L.close();
   card.lists[key] = std::move(list);
 }
 
 // A window's commit (CommitPlan): the accepted rows' recurrent state, replayed from what the window kept.
 void Model::record_commit(Card &card) {
-  card.commit = std::make_unique<ze::List>(*rt_, card.c, ze::List::regular);
+  card.commit = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular);
   ze::List &L = *card.commit;
-  auto q4 = [&](const char *name) { return kernel(card.c, layer_module_, name); };
-  for (auto &Ly : card.layers) {
+  auto q4 = [&](const char *name) { return kernel(card.dev, layer_module_, name); };
+  for (uint32_t l = card.l0; l < card.l1; l++) {
+    auto &Ly = card.layers[l];
     if (Ly.attn) continue;
     L.launch(q4("gdn_conv_commit"), {Ly.wm, Ly.conv_state, Ly.conv_stride, card.nch, cplan_}, (card.nch + 63) / 64, 1, 1,
              64);
     L.launch(q4("gdn_commit"), {Ly.wu, card.nch, Ly.wgb, Ly.S, Ly.S_stride, card.nkh, card.nvh, cplan_}, card.nvh, 1,
              GDN_TILES, shape_.gdn_d / GDN_TILES * GDN_PARTS);
   }
-  L.launch(q4("ple_commit"), {card.N, card.ple_hist, card.ple_stride, cplan_}, shape_.hc_dim() / 64, 1, 1, 64);
+  if (card.holds(1))
+    L.launch(q4("ple_commit"), {card.N, card.ple_hist, card.ple_stride, cplan_}, shape_.hc_dim() / 64, 1, 1, 64);
   L.close();
 }
 
@@ -1644,7 +1599,8 @@ void Model::promote_terminal() {
     auto move = [&](auto *buf, size_t stride) {
       card->up->copy(buf + dst * stride, buf + src * stride, stride * sizeof(*buf));
     };
-    for (auto &layer : card->layers) {
+    for (uint32_t l = card->l0; l < card->l1; ++l) {
+      auto &layer = card->layers[l];
       if (layer.attn) {
         // Staged pages are ordinary host pointers, never kernel arguments.
         if (kv_staged_) {
@@ -1653,10 +1609,10 @@ void Model::promote_terminal() {
           for (auto *base : {layer.khost, layer.vhost})
             std::memcpy(base + kv_cell(page, leaf.pos - back) * bytes, base + kv_cell(page, leaf.pos) * bytes, bytes);
         }
-        card->up->launch(kernel(card->c, layer_module_, "fork_kv"),
+        card->up->launch(kernel(card->dev, layer_module_, "fork_kv"),
                          {layer.kc, layer.vc, kv_staged_ ? nullptr : layer.khost, kv_staged_ ? nullptr : layer.vhost,
                           layer.where, layer.raw, card->ptab,
-                          npp_, leaf.slot, leaf.pos, leaf.pos - back, card->nkv, card->c, ncards_},
+                          npp_, leaf.slot, leaf.pos, leaf.pos - back, card->nkv, card->c, card->C},
                          1, 1, 1, 256);
       } else {
         move(layer.wu, card->nch);
@@ -1664,8 +1620,8 @@ void Model::promote_terminal() {
         move(layer.wgb, 2 * card->nvh);
       }
     }
-    move(card->N, shape_.hc_dim());
-    move(card->df->feat, DF_FEAT);
+    if (card->holds(1)) move(card->N, shape_.hc_dim());
+    if (card->df) move(card->df->feat, DF_FEAT);
   }
   for (auto &card : cards_) card->up->synchronize();
   plan_->rows[dst].token = leaf.token;
@@ -1700,9 +1656,9 @@ void Model::wait_commit() {
 // largest logits of each of the plan's last nhead rows into the host's candidate buffers, from row 0. plan gives the
 // rows.
 void Model::record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t W) {
-  const uint32_t c = card.c;
-  auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
-  auto q4 = [&](const char *name) { return kernel(c, rows_module(layer_module_, W), name); };
+  const uint32_t c = card.c, dev = card.dev;
+  auto common = [&](const char *name) { return kernel(dev, rows_module("common", W), name); };
+  auto q4 = [&](const char *name) { return kernel(dev, rows_module(layer_module_, W), name); };
   const float one = 1.0f, quarter = 1.0f / (float)shape_.hc;  // the hyper-connections' 1 / hc (4 streams: a quarter)
   const uint32_t zero = 0, mode_silu = 1, gs = shape_.embd;
   uint16_t *no_bf16 = nullptr;
@@ -1730,9 +1686,11 @@ void Model::record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t 
 std::vector<float> Model::logits(uint32_t row) {
   if (row >= STEP_MAX_ROWS) throw std::runtime_error("no such row");
   std::vector<float> v(shape_.vocab);
-  for (auto &card : cards_) card->up->copy(v.data() + card->vocab0, card->logits + (size_t)row * card->vocab_n,
-                                           (size_t)card->vocab_n * 4);
-  for (auto &card : cards_) card->up->synchronize();
+  for (auto &card : cards_)
+    if (card->last())
+      card->up->copy(v.data() + card->vocab0, card->logits + (size_t)row * card->vocab_n, (size_t)card->vocab_n * 4);
+  for (auto &card : cards_)
+    if (card->last()) card->up->synchronize();
   return v;
 }
 
@@ -1743,12 +1701,13 @@ void Model::reset_slot(uint32_t slot) {
   blocks_[slot].clear();
   const uint32_t zero = 0;
   for (auto &card : cards_) {
-    for (auto &L : card->layers) {
+    for (uint32_t l = card->l0; l < card->l1; l++) {
+      auto &L = card->layers[l];
       if (L.attn) continue;
       card->up->fill(L.conv_state + slot * L.conv_stride, &zero, 4, L.conv_stride * 4);
       card->up->fill(L.S + slot * L.S_stride, &zero, 4, L.S_stride * 4);
     }
-    card->up->fill(card->ple_hist + slot * card->ple_stride, &zero, 4, card->ple_stride * 4);
+    if (card->holds(1)) card->up->fill(card->ple_hist + slot * card->ple_stride, &zero, 4, card->ple_stride * 4);
     card->up->synchronize();
   }
 }
@@ -1844,34 +1803,61 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   const bool host_events = !host_poll_ && !miss_layers_.empty();
   if (host_events) {
     for (uint32_t i = 0; i < miss_events_->size(); i++) ZE_CHECK(zeEventHostReset((*miss_events_)[i]));
-    model_ops::run_split_decode(
-        ncards_, miss_layers_.size(),
-        [&](uint32_t c, uint32_t part) { cards_[c]->lists.at(key)->execute_part(part); },
-        [&](uint32_t c, uint32_t part) { cards_[c]->lists.at(key)->synchronize_part(part); }, gather_ngram,
-        [&]() noexcept { return zeEventHostSignal((*events_)[ngram_ev()]) == ZE_RESULT_SUCCESS; },
-        [&](size_t mi) {
-          const uint32_t l = miss_layers_[mi];
-          jobs.clear();
-          HostLayer &hl = *host_layers_[l];
-          for (uint32_t r = 0; r < n; r++) {
-            MissJob &J = jobs_[(size_t)l * STEP_MAX_ROWS + r];
-            const uint32_t nm = J.nmiss;
-            if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
-            if (nm == 0) continue;
-            std::memcpy(xs.data() + (size_t)r * E, J.x, E * 4);
-            for (uint32_t k = 0; k < nm; k++) jobs.push_back({hl.weights[J.ids[k]], r, J.w[k]});
-          }
-          if (!jobs.empty()) {
-            stats_.misses += (uint32_t)jobs.size();
-            stats_.layers_missed++;
-            stats_.distinct_misses +=
-                cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
-            _mm_sfence();
-          }
-        },
-        [&](size_t mi) { ZE_CHECK(zeEventHostSignal((*miss_events_)[(uint32_t)mi])); },
-        [&](size_t mi) noexcept { return zeEventHostSignal((*miss_events_)[(uint32_t)mi]) == ZE_RESULT_SUCCESS; },
-        []() noexcept { return ze::queue_stuck(); }, []() noexcept { ze::mark_stuck(); });
+    bool ngram_done = false;
+    for (uint32_t g = 0; g < ngroups(); g++) {
+      const Group &grp = groups_[g];
+      std::vector<size_t> gmiss;
+      for (size_t mi = 0; mi < miss_layers_.size(); mi++)
+        if (miss_layers_[mi] >= grp.l0 && miss_layers_[mi] < grp.l1) gmiss.push_back(mi);
+      const bool holds_ple = grp.l0 <= 1 && 1 < grp.l1;
+      if (gmiss.empty()) {
+        for (uint32_t c = grp.w; c-- > 0;) group_card(g, c).lists.at(key)->execute();
+        if (holds_ple && !ngram_done) {
+          gather_ngram();
+          ngram_done = true;
+        }
+        for (uint32_t c = 0; c < grp.w; c++) group_card(g, c).lists.at(key)->synchronize();
+      } else {
+        model_ops::run_split_decode(
+            grp.w, gmiss.size(),
+            [&](uint32_t c, uint32_t part) { group_card(g, c).lists.at(key)->execute_part(part); },
+            [&](uint32_t c, uint32_t part) { group_card(g, c).lists.at(key)->synchronize_part(part); },
+            [&]() {
+              if (holds_ple && !ngram_done) {
+                gather_ngram();
+                ngram_done = true;
+              }
+            },
+            [&]() noexcept {
+              return !holds_ple || ngram_done || zeEventHostSignal((*events_)[ngram_ev()]) == ZE_RESULT_SUCCESS;
+            },
+            [&](size_t local_mi) {
+              const uint32_t l = miss_layers_[gmiss[local_mi]];
+              jobs.clear();
+              HostLayer &hl = *host_layers_[l];
+              for (uint32_t r = 0; r < n; r++) {
+                MissJob &J = jobs_[(size_t)l * STEP_MAX_ROWS + r];
+                const uint32_t nm = J.nmiss;
+                if (opt_.adapt_swaps) note_routing(l, J.all, shape_.used, input == StepInput::decode ? 1.0f : kPromptRouting);
+                if (nm == 0) continue;
+                std::memcpy(xs.data() + (size_t)r * E, J.x, E * 4);
+                for (uint32_t k = 0; k < nm; k++) jobs.push_back({hl.weights[J.ids[k]], r, J.w[k]});
+              }
+              if (!jobs.empty()) {
+                stats_.misses += (uint32_t)jobs.size();
+                stats_.layers_missed++;
+                stats_.distinct_misses +=
+                    cpu_->compute_many(hl.shape, jobs, n, xs.data(), E, cpu_y_ + (size_t)l * STEP_MAX_ROWS * E, E);
+                _mm_sfence();
+              }
+            },
+            [&](size_t local_mi) { ZE_CHECK(zeEventHostSignal((*miss_events_)[(uint32_t)gmiss[local_mi]])); },
+            [&](size_t local_mi) noexcept {
+              return zeEventHostSignal((*miss_events_)[(uint32_t)gmiss[local_mi]]) == ZE_RESULT_SUCCESS;
+            },
+            []() noexcept { return ze::queue_stuck(); }, []() noexcept { ze::mark_stuck(); });
+      }
+    }
   } else {
     for (uint32_t c = ncards_; c-- > 0;) {
       try {
@@ -1974,10 +1960,10 @@ std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, 
   }
 
   std::vector<std::vector<Candidate>> out(n);
-  const uint32_t h0 = n - plan_->nhead;  // the head's first row
+  const uint32_t h0 = n - plan_->nhead, last_w = last_width();  // the head's first row
   for (uint32_t r = h0; r < n; r++) {
     auto &o = out[r];
-    for (uint32_t c = 0; c < ncards_; c++) {
+    for (uint32_t c = 0; c < last_w; c++) {
       size_t base = ((size_t)c * STEP_MAX_ROWS + r - h0) * opt_.candidates;
       for (uint32_t i = 0; i < top_n_[c * STEP_MAX_ROWS + r - h0]; i++)
         o.push_back({(int32_t)top_idx_[base + i], top_val_[base + i]});
