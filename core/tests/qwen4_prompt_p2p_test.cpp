@@ -16,7 +16,7 @@ using namespace engine;
 
 namespace {
 
-constexpr uint32_t kExperts = 256;
+constexpr uint32_t kExperts = 383;
 constexpr uint16_t kSentinel = 0xa5a5;
 
 uint16_t f32_to_bf16(float f) {
@@ -95,7 +95,7 @@ int main() {
       std::fill_n(d_out2, (size_t)T * Q_EMBD, kSentinel);
       uint16_t *p2 = cs.use_out2 ? d_out2 : nullptr;
       list.launch(lib.get(card, "qwen4_35b_prompt", "p_moe_combine"),
-                  {d_y, d_inv, d_w, d_s, d_rl, pp, d_out, p2, cs.r0, cs.r1, cs.y2_r0, cs.y2_r1}, Q_EMBD / 512, T, 1,
+                  {d_y, d_inv, d_w, d_s, d_rl, pp, d_out, p2, cs.r0, cs.r1, cs.y2_r0, cs.y2_r1, kExperts}, Q_EMBD / 512, T, 1,
                   64);
       list.synchronize();
       for (uint32_t t = 0; t < T; t++) {

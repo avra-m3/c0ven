@@ -106,6 +106,8 @@ class ModelMemory:
     staging_per_uncached: int = 0
     """Each card's prompt staging for one expert a layer it does not cache, bytes. The core takes it from what the
     experts have, so fewer cached experts cost more of it; `free_per_card` stays the memory before it."""
+    draft_host: int = 0
+    """Shared host bytes for draft weights and scratch, independent of slot count."""
     prompt_host_ring: int = 0
     """The ring prompts stage SSD-tier experts through, host bytes, taken before the arena."""
     routes_per_row: int = 0
@@ -143,6 +145,8 @@ class ModelMemory:
     """Expert bytes usable in one arena piece, excluding any tail a whole expert cannot fit."""
     device_pool_of: Callable[[PlanOptions], DevicePool] | None = None
     """Size shared device KV and scratch for each candidate instead of reserving KV per sequence."""
+    draft_working_of: Callable[[int], int] | None = None
+    """Per-card drafter scratch and capture bytes for a prompt chunk, given its capacity in rows."""
     without_draft: ModelMemory | None = None
     """Sizes for --no-draft when removing the drafter also changes the target's allocations."""
     resident_expert_bytes: int = 0
@@ -185,7 +189,7 @@ class PlanOptions:
     """The draft layer is loaded, and takes its share of each card."""
     working_per_card: int | None = None
     """Each card's working memory, as ModelMemory.working_per_card: the core's figure from an earlier load when
-    `ENGINE_CACHE_DIR` keeps one (working_file); None: the model's estimate."""
+    `ENGINE_CACHE_DIR` keeps one (working_file); None or multiple layer groups: the model's estimate."""
     checkpoints: int = 8
     kv_tokens: int = 0
     """The KV pool the slots share, in tokens; 0: every slot's own context, plus cached_prefix_pages. It is
@@ -219,8 +223,8 @@ class PlanOptions:
     placement, and streamed KV leave. 0: ordinary pinned memory."""
     huge_page: int = 2 * MIB
     """One reserved huge page (`Hugepagesize`), bytes."""
-    vision: bool = False
-    """Reserve the model's optional image encoder working memory."""
+    vision: Path | bool = False
+    """Path to the selected image encoder. True uses the model's default allowance. False disables it."""
 
     def slab_bytes(self, payload: int) -> int:
         """Mapped bytes for a slab of `payload` bytes, rounded up to a whole number of huge pages."""
@@ -345,6 +349,8 @@ class MemoryPlan:
     """As ModelMemory.engram_cache, host bytes."""
     ssd_staging_bytes: int = 0
     """As ModelMemory.ssd_staging_ring, host bytes."""
+    draft_host_bytes: int = 0
+    """As ModelMemory.draft_host, when drafting."""
     prompt_host_ring_bytes: int = 0
     """As ModelMemory.prompt_host_ring, host bytes."""
     prompt_staging_per_card: int = 0
@@ -359,6 +365,8 @@ class MemoryPlan:
     """Device KV bytes shared by all slots, included in reserve_per_card but not reserve_per_sequence."""
     arena_piece_payload: int = ARENA_PIECE
     """As ModelMemory.arena_piece_payload."""
+    grouped: bool = False
+    """Cards own different layer ranges, so one working-memory figure cannot describe the load."""
 
     @property
     def ordinary_host_limit(self) -> int | None:
@@ -480,6 +488,7 @@ class MemoryPlan:
             - self.kv_reserved_bytes
             - self.checkpoint_reserved_bytes
             + self.options.host_working
+            + self.draft_host_bytes
             + self.ngram_host_bytes
             + self.host_caches_bytes
         )
@@ -492,7 +501,7 @@ class MemoryPlan:
     def working_from(self, expert_budget: int) -> int:
         """The working memory per card that the core's load shows: the plan's figure, and the part of the plan's free
         memory the core did not have for experts. `expert_budget` is the core's, its smallest card's
-        (EngineFacts.expert_budget)."""
+        (EngineFacts.expert_budget). Only valid for a single group."""
         return self.working_per_card + self.free_per_card - expert_budget
 
     def rows(self) -> list[tuple[str, str]]:
@@ -509,6 +518,7 @@ class MemoryPlan:
             ("usable VRAM per card", gib(self.usable_vram)),
             ("weights per card", gib(self.weights_per_card)),
             ("draft layer per card", gib(self.draft_per_card)),
+            *([("draft on the host", gib(self.draft_host_bytes))] if self.draft_host_bytes else []),
             ("working memory per card (estimate)", gib(self.working_per_card)),
             ("reserve per sequence per card", gib(self.reserve_per_sequence)),
             *([("shared KV pool per card", gib(self.shared_kv_per_card))] if self.shared_kv_per_card else []),
@@ -568,13 +578,14 @@ def model_files(model: Path) -> tuple[Path, ...]:
 
 def working_file(cache: Path, model: Path, o: PlanOptions, more: str) -> Path:
     """Where the core's working memory per card is kept between starts, in `ENGINE_CACHE_DIR`: a file for
-    each model's shard identities, engine version, and set of options that changes what the core allocates before its
-    experts. `more` names the rest of those options (the draft layer, the vision encoder, ...).
+    the model and projector shard identities, engine version and options that affect allocations before the experts.
+    `more` names the rest of those options (the draft layer, determinism, ...).
     Raise ValueError for an invalid index or shard name, OSError if a model file or VERSION is inaccessible."""
     version = (Path(__file__).resolve().parents[1] / "VERSION").read_text().strip()
     key = "\n".join(
         (
             shard_identity(model_files(model)),
+            shard_identity(model_files(o.vision)) if isinstance(o.vision, Path) and o.vision != model else "",
             version,
             f"cards={o.cards} vram={o.usable_vram} card_vram={o.card_vram} groups={os.environ.get('ENGINE_GROUPS', '')}"
             f" slots={o.slots} context={o.context} kv_tokens={o.kv_tokens} prefix_pages={o.cached_prefix_pages}",
@@ -615,6 +626,8 @@ def plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
     host's memory are too small, or when a reserved slab budget cannot hold its payload."""
     if o.context == 0:
         o = replace(o, context=m.trained_context)
+    if len(m.groups) > 1 and o.working_per_card is not None:
+        o = replace(o, working_per_card=None)
     try:
         p = _plan(m, o)
     except PlanError as exc:
@@ -745,7 +758,7 @@ def _arena_budget(m: ModelMemory, o: PlanOptions, pinned_outside_arena: int) -> 
     if limit is None:
         return reserved
     ngram = max(0, m.ngram_bytes - o.ngram_hugetlb) if o.ngram_in_ram else 0
-    caches = m.engram_cache + m.ssd_staging_ring + m.prompt_host_ring
+    caches = m.engram_cache + m.ssd_staging_ring + m.prompt_host_ring + (m.draft_host if o.draft else 0)
     margin = SSD_TIER_HEADROOM if m.ssd_headroom is None else 0
     return reserved + max(0, limit - pinned_outside_arena - o.host_working - ngram - caches - margin)
 
@@ -901,6 +914,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         layers=m.layers,
         weights_per_card=max(weights),
         draft_per_card=draft,
+        draft_host_bytes=m.draft_host if o.draft else 0,
         working_per_card=working,
         reserve_per_sequence=per_sequence,
         reserve_per_card=reserve,
@@ -927,6 +941,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         ngram_row_bytes=m.ngram_row_bytes,
         ssd_headroom=m.ssd_headroom,
         arena_piece_payload=m.arena_piece_payload,
+        grouped=len(m.groups) > 1,
     )
     if o.kv_hugetlb or o.checkpoint_hugetlb:
         # A caller can reuse the probe's budgets after changing the context, slots or checkpoint count.

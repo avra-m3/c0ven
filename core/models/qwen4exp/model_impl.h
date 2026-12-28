@@ -84,7 +84,7 @@ struct Model::Layer : qwen_family::ExpertCache {
   float *qn = nullptr, *kn = nullptr, *iqn = nullptr, *ikn = nullptr;
   uint16_t *idx_w = nullptr;  // indexer query (512 rows) then key (128 rows)
   // MoE.
-  uint16_t *router = nullptr;  // 512 router rows, then the shared expert's gate row
+  uint16_t *router = nullptr;  // one row per expert, then the shared expert's gate
   Mat sh_gate, sh_up, sh_down;
   // Per-slot state.
   float *conv_state = nullptr, *S = nullptr;
@@ -133,7 +133,7 @@ struct Model::MtpCard {
 
 // The DFlash 2 drafter on one card (dflash.cpp): BF16 weights, this card's query and KV heads and MLP rows; fc, the
 // norms and the convolutions whole.
-struct Model::DfCard : shared::DflashCardBuffers<float, DF_LAYERS> {
+struct Model::DfCard : shared::DflashCardBuffers<float> {
   shared::DraftVocab::Slice vocab{};
   uint32_t *token_ids = nullptr;
   std::map<uint32_t, std::unique_ptr<ze::List>> ctx_lists;          // per width
