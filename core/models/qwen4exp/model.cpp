@@ -134,7 +134,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
                  rt_->cards()[c].shared_system);
   uint64_t head_draft = gguf_.tensor("output.weight").bytes;
   if (!opt_.draft_dir.empty()) head_draft += dflash ? (1536ull << 20) : (2048ull << 20);
-  const bool any_no_p2p_pair = place_groups(*rt_, *lib_, shape_.layers, shape_.attn_layers(), head_draft);
+  const bool any_no_p2p_pair = place_groups(*rt_, *lib_, shape_.layers, shape_.attn_layers(), head_draft, opt_);
   if (mtp_shape_) mtp_split_ = mtp_shape_->split(last_width());
   if (const auto bad = split_mismatches(shape_, gguf_.tensors(), page_classes_); !bad.empty())
     throw std::runtime_error(path + ": this file does not split over " + std::to_string(page_classes_) + " cards: " +
@@ -1085,7 +1085,7 @@ void Model::load_experts(bool first) {
   const uint32_t ng = ngroups();
   std::vector<uint64_t> budget(ng, UINT64_MAX);
   for (auto &card : cards_) {
-    const uint64_t total = rt_->cards()[card->dev].memory;
+    const uint64_t total = card_vram_[card->dev];
     const uint64_t maps = 2 * (uint64_t)(card->l1 - card->l0) * shape_.experts * 4;
     const uint64_t used = rt_->device_bytes(card->dev) + maps;
     const uint64_t free = total > used + opt_.reserve_bytes ? total - used - opt_.reserve_bytes : 0;

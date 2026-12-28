@@ -1,6 +1,7 @@
 // Device topology, layer ownership and prompt events shared by the Qwen decoders.
 #pragma once
 
+#include "api/model.h"
 #include "models/shared/qwen-family/groups.h"
 #include "ze/ze.h"
 
@@ -18,7 +19,8 @@ struct PromptBoundary {
 class Placement {
  protected:
   // Returns true if a pair needs pinned memory for exchanges.
-  bool place_groups(ze::Runtime &rt, ze::Library &lib, uint32_t layers, uint32_t attention, uint64_t head_draft);
+  bool place_groups(ze::Runtime &rt, ze::Library &lib, uint32_t layers, uint32_t attention,
+                    uint64_t head_draft, const Options &opt);
   void prompt_handoff(ze::List &list, ze::EventPool &events, const PromptBoundary &boundary) const;
   uint32_t pev(uint32_t kind, uint32_t layer, uint32_t c) const;
   uint32_t pev_base() const;
@@ -32,6 +34,7 @@ class Placement {
 
   uint32_t ncards_ = 1;
   uint32_t page_classes_ = 1;               // max group width (1 or 2): KV page pool class count
+  std::vector<uint64_t> card_vram_;         // capped before placement and expert budgeting
   std::vector<Group> groups_;               // asymmetric layer groups of width 1 or 2
   std::vector<uint32_t> layer_group_;       // layer -> group index
   std::vector<std::vector<bool>> p2p_mat_;  // [a][b]: direct peer access between physical cards a and b

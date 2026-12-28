@@ -29,6 +29,7 @@ Version 28 adds `FIXED_WORK` and the timing records' `plan_hash` to `engine_stat
 Version 29 reports the model's `private_prefix_tail` in `engine_info`.
 Version 30 adds `swap_rounds_skipped` to `engine_stats`.
 Version 31 reports the encoder's `image_patch_bytes` and `image_merge`.
+Version 32 adds `card_memory_bytes` to `engine_config` to cap each device separately.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 
-ABI_VERSION = 31
+ABI_VERSION = 32
 
 MAX_CARDS = 8
 MAX_STOP = 8
@@ -129,6 +130,7 @@ class CConfig(ctypes.Structure):
         ("kv_huge_bytes", ctypes.c_uint64),
         ("checkpoint_huge_bytes", ctypes.c_uint64),
         ("huge_fallback_bytes", ctypes.c_uint64),
+        ("card_memory_bytes", ctypes.c_uint64),
     )
 
 
