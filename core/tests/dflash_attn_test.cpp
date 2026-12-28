@@ -2,6 +2,7 @@
 // Compare the split and merge kernels with a direct softmax over each row's window. No model file.
 #include <algorithm>
 #include <cmath>
+#include <string_view>
 
 #include "models/qwen4/layout.h"
 #include "test_util.h"
@@ -9,13 +10,54 @@
 
 using namespace engine;
 
+namespace {
+
+// Exercise the Nano-specific boundaries with rejected context rows and both possible embedding shard widths.
+void nano_io(ze::Runtime &rt, ze::Library &lib, ze::List &q) {
+  constexpr uint32_t E = 3072, F = E * 5;
+  auto bf = [&](size_t n) { return static_cast<uint16_t *>(rt.alloc_host(n * sizeof(uint16_t))); };
+  auto *features = bf(4 * F), *packed = bf(2 * F), *head = bf(2 * E), *table = bf(3 * E);
+  auto *h = static_cast<float *>(rt.alloc_host(2 * E * sizeof(float)));
+  auto *ids = static_cast<uint32_t *>(rt.alloc_host(2 * sizeof(uint32_t)));
+  auto *plan = static_cast<DraftPlan *>(rt.alloc_host(sizeof(DraftPlan)));
+  *plan = {};
+  plan->nrows = plan->nhead = 2;
+  plan->rows[0].row0 = 1;
+  plan->rows[1].row0 = 3;
+  ids[0] = 2;
+  ids[1] = 0;
+  for (uint32_t i = 0; i < 4 * F; i++) features[i] = (uint16_t)i;
+  for (uint32_t i = 0; i < 3 * E; i++) table[i] = 0x3800 + i;
+  auto kernel = [&](const char *name) { return lib.get(0, "nano_dflash", name); };
+  q.launch(kernel("df_gather"), {features, plan, packed}, F / 512, 2, 1, 64);
+  q.synchronize();
+  for (uint32_t r = 0; r < 2; r++)
+    EXPECT(!std::memcmp(packed + r * F, features + plan->rows[r].row0 * F, F * 2), "Nano context row %u", r);
+  for (uint32_t width : {E, E / 2}) {
+    for (uint32_t base = 0; base < E; base += width)
+      q.launch(kernel("df_embed"), {table, ids, plan, width, base, h}, width / 64, 2, 1, 64);
+    q.launch(kernel("df_pack_head"), {h, plan, head}, E / 64, 2, 1, 64);
+    q.synchronize();
+    for (uint32_t r = 0; r < 2; r++)
+      for (uint32_t i = 0; i < E; i++)
+        EXPECT(head[r * E + i] == table[ids[r] * width + i % width], "Nano embedding %u row %u col %u", width, r, i);
+  }
+  for (auto *p : {features, packed, head, table}) rt.free(p);
+  rt.free(h);
+  rt.free(ids);
+  rt.free(plan);
+}
+
+}  // namespace
+
 int main() {
   if (test::gpus() == 0) return test::no_gpu();
   ze::Runtime rt;
   ze::Library lib(rt);
   ze::List list(rt, 0, ze::List::immediate);
-  for (bool small : {false, true}) {
-    const char *module = small ? "qwen4_35b_dflash" : "qwen4exp_dflash";
+  nano_io(rt, lib, list);
+  for (const char *module : {"qwen4exp_dflash", "qwen4_35b_dflash", "nano_dflash"}) {
+    const bool small = std::string_view(module) != "qwen4exp_dflash";
     const uint32_t nq = small ? 16 : 32, nkv = small ? 2 : 8;
     const uint32_t rows = small ? 8 : 3, start = 63, end = start + rows;
     auto buf = [&](size_t n) { return static_cast<float *>(rt.alloc_host(n * sizeof(float))); };

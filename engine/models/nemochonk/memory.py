@@ -8,6 +8,7 @@ from dataclasses import replace
 from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS
 from engine.memory_plan import ARENA_PIECE, GIB, DevicePool, MemoryPlan, ModelMemory, PlanError, PlanOptions, plan
+from engine.models.nemochonk.draft import DflashMemory, dflash_working
 from engine.models.nemochonk.split import bytes_per_card
 from engine.models.nemochonk.tensors import TensorTable
 
@@ -69,17 +70,19 @@ def _device_pool(memory: ModelMemory, options: PlanOptions, prompt_chunk: int) -
     if options.draft:
         if not 0 < prompt_chunk <= MAX_CONTEXT:
             raise PlanError("invalid Nano draft prompt capacity")
-        # One sequential MQA pool, replicated KV and page-striped index.
-        pool += pages * PAGE_CELLS * (2 * 256 * 2 + 128 * 2 // memory.cards)
-        # Budget a GDP commit choice for every verification row, even for a single writer.
-        # The target working estimate already includes eight logit and softmax rows.
+        # Either verifier needs a GDP commit choice for every row, even for a single writer.
         rows = MAX_STEP_SLOTS
-        # Deferred target per slot, two feedback banks and the entire padded target capture.
-        hidden = (options.slots + 2 * rows + -(-prompt_chunk // rows) * rows) * 3072 * 2
-        # Estimate extra input/peer partials and index scores. Reuse target mixer and MoE scratch.
-        scratch = rows * (2 * 3072 + options.context) * 4
+        if memory.draft_kv_per_card:
+            # A DFlash ring belongs to the slot, independently of how many target pages it holds.
+            pool += options.slots * memory.draft_kv_per_card
+            scratch = dflash_working(prompt_chunk)
+        else:
+            # MTP has one sequential MQA pool, replicated KV and page-striped index.
+            pool += pages * PAGE_CELLS * (2 * 256 * 2 + 128 * 2 // memory.cards)
+            hidden = (options.slots + 2 * rows + -(-prompt_chunk // rows) * rows) * 3072 * 2
+            scratch = hidden + rows * (2 * 3072 + options.context) * 4
         # A cached working set already includes the draft buffers (the cache key includes the drafter).
-        working = max(working, memory.working_per_card + rows * memory.state_per_card + hidden + scratch)
+        working = max(working, memory.working_per_card + rows * memory.state_per_card + scratch)
     return DevicePool(pages, pool, working)
 
 
@@ -99,13 +102,13 @@ def _expert_sizes(table: TensorTable, layers: set[int]) -> tuple[int, int]:
     return payloads.pop(), max(padded for _, padded in sizes.values())
 
 
-def model_memory(table: TensorTable, cards: int) -> ModelMemory:
+def model_memory(table: TensorTable, cards: int, *, dflash: DflashMemory | None = None) -> ModelMemory:
     """Estimate bytes for a checked text table on one or two cards. Raises ValueError for invalid
     card counts or inconsistent expert layouts. The planner counts only layers with routed experts.
 
     Each card holds the shared pool of KV and index keys. There is no host copy. Each slot has its
-    own GDP state. A checkpoint saves this state and the position. An explicit draft table requires
-    two cards and charges aligned weights including the full draft bank. Budget one layer's top-k
+    own GDP state. A checkpoint saves this state and the position. Pass dflash for an external drafter,
+    or supply a table with embedded MTP for two cards, never both. Budget one layer's top-k
     misses per staging batch. Decode and prompt have separate aligned host buffers; prompt also holds
     each card's packed share. The host arena and cache count payload bytes without read padding.
     """
@@ -131,6 +134,8 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
     channels = q + g["num_householder"] * (q + v)
     state = pattern.count("M") * (4 * v * g["qk_head_dim"] + 2 * channels * (g["conv_kernel_size"] - 1))
     draft = any(t.loaded and t.name.startswith("mtp_") for t in table.tensors)
+    if draft and dflash is not None:
+        raise ValueError("cannot load both Nano MTP and DFlash 2")
     if draft and cards != 2:
         raise ValueError("Nano MTP needs two cards")
     # Preserve text-only capacity, including its conservative full GDP and index reserves.
@@ -173,6 +178,16 @@ def model_memory(table: TensorTable, cards: int) -> ModelMemory:
         prompt_staging_per_card=routes * (expert_bytes // cards),
         routes_per_row=routes,
     )
+    if dflash is not None:
+        return replace(
+            text,
+            weights_per_card=padded_weights,
+            draft_per_card=dflash.weights,
+            draft_kv_per_card=dflash.ring,
+            indexer_cell_per_card=indexer // cards,
+            state_per_card=state // cards,
+            without_draft=text,
+        )
     if not draft:
         return text
     # Draft-only packed MXFP4 copy of output.weight (16B codes + 1B scale per 32-value block).

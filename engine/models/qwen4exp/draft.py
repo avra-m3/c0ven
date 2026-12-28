@@ -11,13 +11,13 @@ file; the committed docs/model/mtp-manifest.json is the mock's and the reference
 from __future__ import annotations
 
 import json
-import math
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engine.models.shared.dflash import (
-    DFLASH_RING,
     DraftKind,
+    dflash_ring_bytes,
+    draft_weight_bytes,
     read_dflash_shapes,
     require_dflash_or_mtp,
 )
@@ -29,17 +29,6 @@ COMMITTED = Path(__file__).resolve().parents[3] / "docs" / "model"
 """Holds mtp-manifest.json, a copy of the MTP layer's manifest: the drafter of the mock and the reference, which
 have no model file. A served start never reads it."""
 
-_SPLIT = (
-    "self_attn.q_proj.weight",
-    "self_attn.k_proj.weight",
-    "self_attn.v_proj.weight",
-    "self_attn.o_proj.weight",
-    "gate_proj.weight",
-    "up_proj.weight",
-    "down_proj.weight",
-)
-"""Split over the cards by rows (q, k, v, gate, up) or by columns (o, down): the MLP's and the MTP layer's shared
-expert's."""
 _UNUSED = ".indexer."
 """The MTP layer's indexer: the draft layer attends to its last cells without it."""
 Q8_BLOCK = (32, 34)
@@ -184,7 +173,7 @@ def kv_per_slot(shapes: dict[str, tuple[int, ...]], context: int, cards: int, df
     if any(name.startswith("mtp.") for name, _ in keys):
         values, nbytes = Q8_BLOCK
         return sum(2 * context * (rows // cards) // values * nbytes for _, rows in keys)
-    return sum(2 * DFLASH_RING * (rows // cards) * dflash_value_bytes for _, rows in keys)
+    return dflash_ring_bytes(shapes, cards, dflash_value_bytes)
 
 
 def draft_per_card(
@@ -198,11 +187,5 @@ def draft_per_card(
     for name, shape in shapes.items():
         if _UNUSED in name or name.startswith(_MTP_MLP + "experts."):
             continue
-        values = math.prod(shape)
-        if "norm" in name or name.endswith("base_kernel"):  # widened from BF16 to F32 at the load
-            total += values * 4
-        elif name.endswith(_SPLIT):
-            total += values * 2 // cards
-        else:
-            total += values * 2
+        total += draft_weight_bytes(name, shape, cards)
     return total

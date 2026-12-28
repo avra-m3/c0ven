@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "models/nemochonk/dflash_shape.h"
 #include "models/shared/dflash_runtime.h"
 
 using namespace engine;
@@ -35,7 +36,11 @@ void throws_any(F f) {
 struct MockList {
   uint32_t id = 0;
   std::vector<uint32_t> *log = nullptr;
-  void execute() { log->push_back(id); }
+  bool fail = false;
+  void execute() {
+    if (fail) throw std::runtime_error("simulated submission failure");
+    log->push_back(id);
+  }
   void synchronize() { log->push_back(id + 100); }
 };
 
@@ -225,6 +230,21 @@ int main() {
     check(exec_log == std::vector<uint32_t>({2, 1, 101, 102}), "context-only submit and sync order");
   }
 
+  {
+    std::vector<uint32_t> log;
+    MockList ctx[] = {{1, &log}, {2, &log}}, blk[] = {{10, &log, true}, {20, &log}};
+    bool cancelled = false;
+    throws_any([&] {
+      df_execute(2, 1, 1, [&](uint32_t c) -> MockList & { return ctx[c]; },
+                 [&](uint32_t c) -> MockList & { return blk[c]; },
+                 [&](auto contexts, auto blocks) {
+                   cancelled = contexts.size() == 2 && contexts[0] == ctx && contexts[1] == ctx + 1 &&
+                               blocks.size() == 1 && blocks[0] == blk + 1;
+                 });
+    });
+    check(cancelled && log == std::vector<uint32_t>({2, 20, 1}), "cancel only submitted DFlash lists");
+  }
+
   // 3. Synthetic df_load_card test (2 layers, 2 cards, uint16_t and float rings) + bad shape guards.
   {
     const auto dir = std::filesystem::temp_directory_path() / ("df_load_test." + std::to_string(getpid()));
@@ -255,6 +275,54 @@ int main() {
     throws_any([&] { df_load_card<float, 2>(df32, file, s, 2, 2, 8, 2, 32, upload); });
     throws_any([&] { df_load_card<float, 2>(df32, file, s, 0, 3, 8, 2, 32, upload); });
     std::filesystem::remove_all(dir);
+  }
+
+  {
+    const auto dir = std::filesystem::temp_directory_path() / ("df_nano_test." + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+    const std::string valid = R"({"hidden_size":3072,"head_dim":128,"num_hidden_layers":5,"num_target_layers":72,
+      "vocab_size":262144,"num_key_value_heads":2,"num_attention_heads":16,"intermediate_size":6144,
+      "rope_parameters":{"rope_theta":10000},"rms_norm_eps":0.000001,"sliding_window":2048,"is_causal":true,
+      "dflash_config":{"block_size":16,"conv_group_size":16,"conv_kernel_size":2,"tap_mode":"readout",
+      "mask_token_id":999,"target_layer_ids":[5,21,39,57,72]}})";
+    std::ofstream(dir / kDflashConfigFile) << valid;
+    const auto config = nemochonk::read_dflash(dir.string());
+    check(config.shape.feat_dim() == 15360 && config.shape.kp_dim() == 768 && config.shape.block_size == 16 &&
+              config.target_layer_ids.back() == 72 && config.mask_token == 999, "Nano readout dimensions");
+    for (const auto &[needle, replacement] : std::vector<std::pair<std::string, std::string>>{
+             {"readout", "output"}, {"true", "false"}, {"999", "998"}, {"5,21", "6,22"}, {"262144", "262143"},
+             {"72,", "71,"}, {"block_size\":16", "block_size\":8"}}) {
+      std::ofstream(dir / kDflashConfigFile) << std::string(valid).replace(valid.find(needle), needle.size(), replacement);
+      throws_any([&] { nemochonk::read_dflash(dir.string()); });
+    }
+    std::filesystem::remove_all(dir);
+  }
+  {
+    DraftPlan ctx{};
+    const StepIn steps[] = {{0, 10, 0}, {0, 11, 1}, {0, 12, 2}, {1, 31, 3}, {1, 32, 4}};
+    const ConfirmedRun confirmed[] = {{{0, 1}, 3, 1, 6}, {{1, 1}, 6, 2, 8}};
+    const TargetRows view{RowSource::decode, 3, steps};
+    auto unexpected = [](auto...) { throw std::runtime_error("unexpected DFlash subpass"); };
+    df_gather_context(ctx, view, confirmed, 8, 128, unexpected, unexpected);
+    check(ctx.nrows == 3 && ctx.rows[0].row0 == 3 && ctx.rows[1].row0 == 6 && ctx.rows[2].row0 == 7 &&
+              ctx.rows[1].slot == 1 && ctx.rows[2].pos == 32, "rejected suffix skipped in captured readouts");
+    throws_any([&] { df_gather_context(ctx, view, confirmed, 7, 128, unexpected, unexpected); });
+
+    std::vector<StepIn> rows(278);
+    for (uint32_t i = 0; i < rows.size(); i++) rows[i] = {i < 263 ? 0u : 1u, i + 90, 42};
+    const ConfirmedRun suffixes[] = {{{0, 1}, 50, 263, 6}, {{1, 1}, 313, 15, 8}};
+    uint32_t projected = 0, flushed = 0;
+    df_gather_context(ctx, {RowSource::prompt, 50, rows}, suffixes, 328, 128,
+        [&](uint32_t src, uint32_t n, const StepIn &start) {
+          check(src == 50 + projected && n == 128 && start.pos == projected + 90, "contiguous GEMM tile");
+          projected += n;
+        },
+        [&] {
+          check(ctx.nrows == STEP_MAX_ROWS && ctx.rows[0].row0 == 306 && ctx.rows[7].slot == 1, "packed tail");
+          flushed += ctx.nrows;
+        });
+    check(projected == 256 && flushed == 16 && ctx.nrows == 6 && ctx.rows[5].row0 == 327,
+          "prompt tiles and tail cover each row once");
   }
 
   std::printf("dflash_runtime_test: ok\n");

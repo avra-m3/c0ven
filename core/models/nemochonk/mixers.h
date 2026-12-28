@@ -18,7 +18,7 @@ class Mixers {
   // Context counts tokens per slot. Zero pages gives every slot a disjoint full context.
   // Borrow runtime, library and weights for this object's lifetime.
   Mixers(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t context, uint32_t max_rows,
-         uint32_t slots = 1, uint32_t pages = 0, bool share_kv = false);
+         uint32_t slots = 1, uint32_t pages = 0, bool share_kv = false, bool verify = false);
   ~Mixers();
 
   // Clear GDP history and state. Page contents and mappings survive for prefix reuse.
@@ -40,7 +40,9 @@ class Mixers {
   size_t checkpoint_bytes() const;
   void save(uint32_t slot, void *dst);
   void load(uint32_t slot, const void *src);
-  // Publish the last retained GDP snapshot of each validated run on both cards.
+  // The single-card path verifies serially. Paired GDP kernels write the same snapshots directly.
+  void save_verification_row(uint32_t slot, uint32_t row);
+  // Publish the last retained GDP snapshot of each validated run.
   void commit_runs(const CommitPlan &plan);
 
   struct StateHash {

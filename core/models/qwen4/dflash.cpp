@@ -11,7 +11,7 @@
 #include "ggml-cpu.h"
 #include "models/qwen4/model_impl.h"
 #include "models/shared/dflash_loader.h"
-#include "models/shared/dflash_runtime.h"
+#include "models/shared/dflash_record.h"
 
 namespace engine::qwen4 {
 
@@ -98,36 +98,12 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   auto list = std::make_unique<ze::List>(*rt_, card.c, ze::List::regular);
   ze::List &L = *list;
   const uint32_t c = card.c, C = ncards_, E = dfc_.embd;
-  auto df = [&](const char *name) { return kernel(c, shape_.module("dflash"), name); };
-  auto common = [&](const char *name) { return kernel(c, rows_module("common", W), name); };
-  const uint32_t zero = 0, nq = D.nq, nkv = D.nkv, qd = nq * DF_D, kd = nkv * DF_D;
-  const float one = 1.0f;
+  const shared::DflashRecorder recorder{*lib_, kDfShape, shape_.module("dflash"), c, C, DF_SPLITS, DF_ATTN_HEADS,
+                                         opt_.trace};
   DraftPlan *pl = block ? D.bplan : D.cplan;
-  const uint32_t *nrows = &pl->nrows;
-  uint16_t *no_yb = nullptr;
-  // The BF16 products on the XMX units with bf16 activations (xb: STEP_MAX_ROWS rows of K), K split in 4, as the draft
-  // layer's.
-  auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, float *y,
-                    ze_event_handle_t signal = nullptr) {
-    if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
-    L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, 4u, no_yb},
-             (rows + 15) / 16, 1, 1, 16 * 4, 1, 1, signal);
-  };
   L.copy(pl, block ? dfbplan_ : dfcplan_, sizeof(DraftPlan));
   if (!block) {
-    // The context: fc and its norm, then each layer's keys and values of it (the layers' inputs never see it).
-    bf16mv(D.fc, E, DF_FEAT, D.feat, D.ctx);
-    float *no_out = nullptr;
-    L.launch(df("df_norm"), {D.ctx, D.hnorm, nrows, no_out, D.ctxb}, W, 1, 1, 256);
-    const float *no_q = nullptr;
-    float *no_qout = nullptr;
-    const uint32_t kvd = 2 * kd;
-    for (uint32_t l = 0; l < DF_LAYERS; l++) {
-      DfCard::Layer &Ly = D.layers[l];
-      bf16mv(Ly.qkv + (size_t)qd * E, kvd, E, D.ctxb, D.qkv);  // k and v
-      L.launch(df("df_prep"), {no_q, D.qkv, D.qkv + kd, kvd, no_qout, Ly.qn, Ly.kn, zero, nkv, Ly.rk, Ly.rv, pl, nullptr}, nkv,
-               W, 1, DF_D);
-    }
+    recorder.record(L, D, W, false, *devents_, dfex_);
     L.signal((*devents_)[2 * DF_LAYERS * C + c]);
     L.close();
     D.ctx_lists[W] = std::move(list);
@@ -140,56 +116,11 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   }
   L.wait({(*devents_)[2 * DF_LAYERS * C + c]});  // the ring holds the context's keys and values
   L.copy(D.h, dfembed_, (size_t)W * E * 4);
-  // Exchange x, as the draft layer's: each card's product writes its partial sums into its block of dfex_ in host
-  // memory and signals; each card waits for the other's, then adds both. With peer access, from 2 rows, as the decode
-  // step's: the product writes into the card's block of xp (two exchanges' worth, used in turn), which is copied to
-  // the same block of the other card's.
-  uint32_t x = 0;
   const bool peer = p2p_ && W > 1;
-  auto partial = [&](uint32_t ex, uint32_t from) {
-    if (peer) return cards_[c]->xp + ((size_t)(ex % 2) * C + from) * STEP_MAX_ROWS * E;
-    return dfex_ + ((size_t)ex * C + from) * STEP_MAX_ROWS * E;
-  };
-  auto event = [&]() { return C > 1 && !peer ? (*devents_)[x * C + c] : nullptr; };
-  auto send = [&]() {
-    if (!peer) return;
-    float *to = cards_[1 - c]->xp + ((size_t)(x % 2) * C + c) * STEP_MAX_ROWS * E;
-    L.copy(to, partial(x, c), (size_t)W * E * 4, (*devents_)[x * C + c]);
-  };
-  auto exchange = [&](const float *base) {
-    send();
-    if (C > 1) L.wait({(*devents_)[x * C + (1 - c)]});
-    L.launch(df("df_finish"), {partial(x, 0), C, D.dyn, base, pl, D.h}, E / 64, W, 1, 64);
-    x++;
-  };
-  const uint32_t qkvd = qd + 2 * kd;
-  for (uint32_t l = 0; l < DF_LAYERS; l++) {
-    DfCard::Layer &Ly = D.layers[l];
-    // Attention: the norm, the convolution before it, q k v, the queries and keys normed and turned, the block's
-    // keys and values into the ring, attention over the ring, o; then the convolution after it.
-    L.launch(df("df_norm"), {D.h, Ly.in_norm, nrows, D.x, D.xb}, W, 1, 1, 256);
-    bf16mv(Ly.akp, DF_KP, E, D.xb, D.dyn);
-    L.launch(df("df_conv"), {D.x, D.dyn, Ly.abase, pl, D.xc, D.xcb}, E / 64, W, 1, 64);
-    bf16mv(Ly.qkv, qkvd, E, D.xcb, D.qkv);
-    L.launch(df("df_prep"), {D.qkv, D.qkv + qd, D.qkv + qd + kd, qkvd, D.q, Ly.qn, Ly.kn, nq, nkv, Ly.rk, Ly.rv, pl, nullptr},
-             nq + nkv, W, 1, DF_D);
-    L.launch(df("df_attn"), {D.q, Ly.rk, Ly.rv, nq, nkv, pl, D.part}, nq / DF_ATTN_HEADS, W, DF_SPLITS, DF_D);
-    L.launch(df("df_merge"), {nq, pl, D.part, D.o, D.ob}, nq, W, 1, DF_D);
-    bf16mv(Ly.o, E, qd, D.ob, partial(x, c), event());
-    exchange(Ly.abase);
-    // The MLP, between its own convolutions.
-    L.launch(df("df_norm"), {D.h, Ly.post_norm, nrows, D.x, D.xb}, W, 1, 1, 256);
-    bf16mv(Ly.mkp, DF_KP, E, D.xb, D.dyn);
-    L.launch(df("df_conv"), {D.x, D.dyn, Ly.mbase, pl, D.xc, D.xcb}, E / 64, W, 1, 64);
-    bf16mv(Ly.gu, 2 * D.ff, E, D.xcb, D.gu);
-    L.launch(df("df_swiglu"), {D.gu, D.ff, pl, D.gub}, (D.ff + 63) / 64, W, 1, 64);
-    bf16mv(Ly.down, E, D.ff, D.gub, partial(x, c), event());
-    exchange(Ly.mbase);
-  }
-  // The final norm of the rows the head reads, packed from row 0; then the main model's head and their largest logits.
+  recorder.record(L, D, W, true, *devents_, dfex_, peer ? cards_[c]->xp : nullptr,
+                  peer ? cards_[1 - c]->xp : nullptr);
   const uint32_t *nhead = &pl->nhead;
   auto head = [&](const char *name) { return kernel(c, rows_module("common", Wh), name); };
-  L.launch(df("df_norm_head"), {D.h, D.norm, pl, D.hn}, W, 1, 1, 256);
   const uint32_t units = E / 32 * Wh, gs = E;
   L.launch(head("quantize_a8"), {D.hn, gs, gs, Wh, card.xa8}, (units + 3) / 4, 1, 1, 64);
   if (df_vocab_.ids.empty()) {

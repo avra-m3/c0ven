@@ -138,6 +138,36 @@ DfCandidates df_merge_candidates(const ValidatedDfBlocks &validated, const Dflas
 // Populate a direct context plan from `ctx[0..nctx)` (used by offline/direct df_pass).
 void df_fill_context_plan(DraftPlan &cplan, const StepIn *ctx, uint32_t nctx, uint32_t slots);
 
+// For targets that capture the whole pass, gather confirmed rows only. DraftRow.row0 is the original source row.
+// Runs have passed Drafter::advance checks. Project long contiguous tiles directly and leave up to STEP_MAX_ROWS
+// rows in ctx for a combined context + block pass. flush consumes ctx synchronously.
+template <class Prompt, class Flush>
+void df_gather_context(DraftPlan &ctx, TargetRows view, std::span<const ConfirmedRun> runs, uint32_t capacity,
+                       uint32_t tile, Prompt &&prompt, Flush &&flush) {
+  if (tile <= STEP_MAX_ROWS) throw std::invalid_argument("DFlash prompt tile must exceed STEP_MAX_ROWS");
+  ctx = {};
+  for (const auto &run : runs) {
+    if (run.row0 > capacity || run.n > capacity - run.row0)
+      throw std::out_of_range("DFlash 2 context past the target pass");
+    for (uint32_t i = 0; i < run.n;) {
+      const uint32_t src = run.row0 + i;
+      const StepIn &row = view.rows[src - view.first];
+      if (view.source == RowSource::prompt && run.n - i > STEP_MAX_ROWS) {
+        const uint32_t n = std::min(tile, run.n - i);
+        prompt(src, n, row);
+        i += n;
+      } else {
+        if (ctx.nrows == STEP_MAX_ROWS) {
+          flush();
+          ctx.nrows = 0;
+        }
+        ctx.rows[ctx.nrows++] = {row.slot, row.pos, src, 0, 0, DRAFT_NO_HEAD, {0, 0}};
+        i++;
+      }
+    }
+  }
+}
+
 // Load and shard DFlash 2 BF16 weights, norm weights, K/V ring buffers and scratch buffers onto one card.
 // Upload contract: `upload(src, bytes)` returns device-accessible memory owned by the caller with at least
 // natural alignment for float/uint16_t/DraftPlan/RingT. If `src` is null, memory is left uninitialized. If `src`
@@ -224,11 +254,12 @@ void df_load_card(DflashCardBuffers<RingT, Layers> &D, const DflashFile &file, c
 
 // End-to-end cross-family DFlash pass submission: validate blocks, build plan + embeddings (skipped for context-only
 // passes), prepare events, execute context/block lists across cards and merge candidates.
-template <class FillEmbed, class PrepareEvents, class ContextList, class BlockList, class MapToken = DflashIdentityMap>
+template <class FillEmbed, class PrepareEvents, class ContextList, class BlockList, class MapToken = DflashIdentityMap,
+          class Cancel = std::nullptr_t>
 DfCandidates df_submit_pass(const DflashPassConfig &cfg, uint32_t nctx, DraftPlan &bplan,
                             std::span<const DfBlock> blocks, const DflashCandidateView &cand, FillEmbed &&fill_embed,
                             PrepareEvents &&prepare_events, ContextList &&ctx_list, BlockList &&block_list,
-                            MapToken &&map_token = {}) {
+                            MapToken &&map_token = {}, Cancel &&cancel = nullptr) {
   if (cfg.first.size() != cfg.slots) throw std::invalid_argument("DFlash first span does not match slot count");
   if (nctx > STEP_MAX_ROWS) throw std::invalid_argument("a context pass takes at most STEP_MAX_ROWS rows");
   if (cand.cards != cfg.cards) throw std::invalid_argument("DFlash candidate view card count mismatch");
@@ -240,7 +271,7 @@ DfCandidates df_submit_pass(const DflashPassConfig &cfg, uint32_t nctx, DraftPla
                                               : DflashBlockKey{};
   df_execute(
       cfg.cards, nctx, v.total_rows, [&](uint32_t c) -> auto & { return ctx_list(c, ctx_w); },
-      [&](uint32_t c) -> auto & { return block_list(c, blk_key); });
+      [&](uint32_t c) -> auto & { return block_list(c, blk_key); }, std::forward<Cancel>(cancel));
   return df_merge_candidates(v, cand, std::forward<MapToken>(map_token));
 }
 
