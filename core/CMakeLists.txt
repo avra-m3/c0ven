@@ -25,9 +25,11 @@ add_library(engine_core STATIC
   models/shared/dflash_record.cpp
   models/shared/dflash_runtime.cpp
   models/shared/expert_movement.cpp
+  models/shared/expert_residency.cpp
   models/shared/mtp_drafter.cpp
   models/shared/qwen-family/expert_load.cpp
-  models/shared/qwen-family/groups.cpp
+  models/shared/groups.cpp
+  models/shared/kv_stream.cpp
   models/shared/qwen-family/placement.cpp
   models/shared/qwen-family/mtp_shape.cpp
   models/shared/qwen-family/ngram.cpp
@@ -60,6 +62,7 @@ option(ENGINE_CHECK_LISTS "Check that one thread at a time calls each command li
 foreach(model qwen4exp qwen4)
   add_library(${model}_cache OBJECT
     models/shared/qwen-family/kv_share.cpp
+    models/shared/qwen-family/kv_stream.cpp
     models/shared/qwen-family/mtp_weights.cpp
     models/shared/qwen-family/state.cpp
     models/shared/qwen-family/swap.cpp)

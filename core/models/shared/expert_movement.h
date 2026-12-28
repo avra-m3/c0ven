@@ -7,11 +7,36 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
+#include <stdexcept>
 #include <span>
 #include <utility>
 #include <vector>
 
+#include "models/shared/expert_residency.h"
+
 namespace engine::shared {
+
+// Only the engine thread starts or joins jobs. The swap job prepares the next map; the move job
+// fills arena addresses the last map left behind. Neither may change a live map.
+class ExpertMovement {
+ public:
+  ~ExpertMovement() { drain(); }
+  void start_swap(auto job) { start(swap_, std::move(job)); }
+  void start_move(auto job) { start(move_, std::move(job)); }
+  void join_swap() { if (swap_.valid()) swap_.get(); }
+  void join_move() { if (move_.valid()) move_.get(); }
+  bool ready() const;
+  bool has_swap() const { return swap_.valid(); }
+  void drain() noexcept;  // before releasing any worker input, including on a failed open
+
+ private:
+  std::future<void> swap_, move_;
+  static void start(std::future<void> &lane, auto job) {
+    if (lane.valid()) throw std::logic_error("expert movement job not joined");
+    lane = std::async(std::launch::async, std::move(job));
+  }
+};
 
 struct SwapPolicy {
   float min_use = 2.0f;
@@ -24,6 +49,7 @@ struct SwapChoice {
   uint32_t layer;
   uint32_t in;
   uint32_t out;
+  ExpertTier from = ExpertTier::host, to = ExpertTier::gpu;
 };
 
 struct EvictChoice {
@@ -63,9 +89,11 @@ void decay_routing(std::span<float> use, SwapPolicy policy = {});
 
 // Pick up to `max_swaps` (in, out) pairs across all layers where the hottest uncached expert beats the coldest
 // cached expert under `policy`, ordered by descending score margin (stable tie-break by layer/id).
+// With tiers, also match disk to vacant host candidates. An ID participates in at most one exchange per round.
 std::vector<SwapChoice> choose_swaps(uint32_t layers, uint32_t experts, std::span<const float> use,
                                      std::span<const LayerSlots> state, uint32_t max_swaps, SwapPolicy policy = {},
-                                     std::span<const uint8_t> eligible_in = {});
+                                     std::span<const uint8_t> eligible_in = {},
+                                     std::span<const ExpertTier> tiers = {});
 
 // Choose which layers give up `want_blocks[g]` dynamic VM blocks in each group `g` by evicting the coldest
 // cached experts first (ties break to the layer keeping more cached experts).
@@ -87,12 +115,10 @@ std::vector<SlotMove> compact_evicted_slots(uint32_t old_slots, uint32_t new_slo
                                             std::span<const uint32_t> victims);
 
 
-// Unified 2-tier (GPU/host) and 3-tier (GPU/host/disk) expert placement descriptor for swap planning.
-enum class ExpertTier : uint8_t { gpu, host, disk };
-
 struct SwapTables {
   std::vector<int32_t> slot_of;
   std::vector<uint8_t> eligible_in;
+  std::vector<ExpertTier> tiers;
   std::vector<std::span<const int32_t>> spans;
   std::vector<LayerSlots> state;
 };
@@ -104,12 +130,14 @@ SwapTables build_swap_tables(uint32_t layers, uint32_t experts, EntryFn &&entry)
   SwapTables out;
   out.slot_of.assign(size_t(layers) * experts, -1);
   out.eligible_in.assign(size_t(layers) * experts, 0);
+  out.tiers.resize(size_t(layers) * experts);
   out.spans.resize(layers);
   out.state.resize(layers);
   for (uint32_t l = 0; l < layers; ++l) {
     const size_t base = size_t(l) * experts;
     for (uint32_t e = 0; e < experts; ++e) {
       const auto [tier, slot] = entry(l, e);
+      out.tiers[base + e] = tier;
       if (tier == ExpertTier::gpu)
         out.slot_of[base + e] = slot;
       else if (tier == ExpertTier::host)
