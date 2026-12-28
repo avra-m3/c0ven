@@ -35,6 +35,7 @@
 #include "models/shared/qwen-family/mrope.h"
 #include "models/shared/qwen-family/ngram.h"
 #include "models/shared/qwen-family/swap_work.h"
+#include "models/shared/qwen-family/vision.h"
 #include "quant.h"
 #include "step.h"
 #include "util/host_pool.h"
@@ -71,7 +72,7 @@ bool step_fits_ring(const StepIn *rows, uint32_t n, bool streamed, uint32_t row_
 // The image and video tokens, the file's `<|image_pad|>` and `<|video_pad|>` (kNoToken for one it lacks), and the
 // patches the encoder is built for: 16 pixels a side, 768 bytes, merged 2 x 2 (docs/spec/MODEL_VISION.md, sections 2,
 // 4.1 and 6; vision_sizes.h). meta: the model file's metadata.
-ImageShape image_shape_of(const std::map<std::string, GgufValue> &meta);
+using qwen_family::image_shape_of;
 // Whether dir holds DFlash 2: both files. Throws for a legacy split manifest or an incomplete directory.
 bool is_dflash_dir(const std::string &dir);
 // The dimensions, mask token and target layers in DFlash 2's config.json.
@@ -106,7 +107,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // A cell's positions (time, height, width): (cell, cell, cell) for text before any image.
   std::array<uint32_t, 3> position(uint32_t slot, uint32_t cell) const;
   // The most tokens an image may have: 0 without Options::vision_path.
-  uint32_t image_tokens_max() const override { return vmax_tokens_; }
+  uint32_t image_tokens_max() const override { return vision_.limit(); }
   ImageShape image_shape() const override { return image_shape_; }
   // Writes one row of embedding_length floats per image token into out. For tests; prompt() runs it itself.
   void encode_image(const Image &im, float *out);
@@ -234,7 +235,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   struct MtpCard;
   struct DfCard;
   struct PromptCard;
-  struct VisionCard;
+  using VisionCard = qwen_family::VisionCard;
 
   void wait_commit();  // until the last commit has run
   // rope_[slot] for a step whose first row of slot is at cell; check: refuse a cell of an image.
@@ -268,8 +269,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void load_dflash(Card &card);
   void record_df(Card &card, uint32_t width, bool block, uint32_t head_width = 0);
   void load_prompt(Card &card);
-  // The image encoder: first, its host side (the weights' stages, pixels, encoding); always, each card's side.
-  void load_vision(bool first);
+  // Upload the encoder's device weights and bind the prompt regions at load and wake.
+  void load_vision();
   void vision_slots();
   // Each image block of the slot's prompt that meets cells pos0 .. pos0 + n - 1 into pembed_, from row row0
   // (vision.cpp).
@@ -561,25 +562,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   std::unique_ptr<ze::EventPool> pevents_;
 
   // The image encoder (vision.cpp).
-  std::unique_ptr<GgufModel> vgguf_;
-  uint32_t vmax_tokens_ = 0;
-  uint8_t *vw_ = nullptr;       // packed weights, pinned unless backed by the vision slab
-  uint8_t *vstage_ = nullptr;   // two pinned slots shared by the active cards when vw_ is in reserved pages
-  std::vector<uint64_t> vstage_off_, vstage_len_;
-  uint64_t vstage_bytes_ = 0;  // the largest stage
-  uint8_t *vpix_ = nullptr;    // pinned host memory: an image's pixels on their way to the cards
-  uint32_t *vcount_ = nullptr; // host memory: per card, its rows and its windows (the products' ntok)
-  float *venc_ = nullptr;      // host memory: the last image encoded, one embedding per row
-  // Without peer access (ADR-0080): pinned host staging for the two cards' K and V rows ([4 vmax_tokens_][kVQkvW]).
-  uint16_t *vk_host_ = nullptr, *vv_host_ = nullptr;
-  // And whose: the slot, its images' generation and the image's index. set_images gives a slot's images a new
-  // generation (from vgen_), so an encoding is never taken for another prompt's image.
-  int64_t venc_slot_ = -1;
-  uint64_t venc_gen_ = 0;
-  size_t venc_index_ = 0;
-  uint64_t vgen_ = 0;
-  std::vector<uint64_t> slot_gen_;  // [slot]
-  std::unique_ptr<ze::EventPool> vevents_;
+  qwen_family::Vision vision_;
   std::unique_ptr<Drafter> drafter_;
 };
 
