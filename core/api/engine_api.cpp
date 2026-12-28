@@ -647,9 +647,9 @@ struct engine_ctx {
     std::lock_guard<std::mutex> lk(mu);
     if (pc.slot >= slots.size()) return false;
     Slot &sl = slots[pc.slot];
-    if (!sl.used || sl.reset_due || sl.done || sl.fed >= sl.prompt.size() || info.prompt_chunk == 0) return false;
+    if (!sl.used || sl.reset_due || sl.done || sl.fed >= sl.prompt.size()) return false;
     const uint32_t pos0 = sl.fed, left = (uint32_t)sl.prompt.size() - pos0;
-    uint32_t n = std::min(left, info.prompt_chunk);
+    uint32_t n = std::min(left, std::max(1u, info.prompt_chunk));
     if (pc.tokens) n = std::min(n, pc.tokens);
     if (mapped_cells(pc.slot) <= pos0) {
       stall(pc.slot, pos0);
@@ -1477,6 +1477,11 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     opt.card_memory_bytes = config->card_memory_bytes;
     if (config->prompt_chunk || (config->flags & ENGINE_CONFIG_PROMPT_SET)) opt.prompt_chunk = config->prompt_chunk;
     if (config->routing_profile) opt.routing_profile = config->routing_profile;
+    if ((config->host_expert_layers != 0) != (config->host_experts != nullptr) || config->host_expert_layers > 65536)
+      throw std::invalid_argument("invalid host expert count array");
+    if (config->arena_huge_pieces) opt.arena_huge_pieces = config->arena_huge_pieces;
+    if (config->host_expert_layers)
+      opt.host_experts.assign(config->host_experts, config->host_experts + config->host_expert_layers);
     if (config->mtp_dir) opt.draft_dir = config->mtp_dir;
     if (config->vision_path) opt.vision_path = config->vision_path;
     opt.kv_pages = config->kv_pages;
@@ -2199,6 +2204,7 @@ engine_status engine_cards(engine_card *cards, uint32_t cap, uint32_t *n) {
       o.pcie_width = c.pcie_width;
       o.host_flag_polling = c.host_flag_polling;
       o.pcie_bytes_per_s = c.pcie_bytes_per_s;
+      o.vm_block_bytes = rt.vm_block(i);
     }
     return ENGINE_OK;
   } catch (const std::exception &ex) {
@@ -2219,7 +2225,8 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_config, kv_pages), ROW(engine_config, kv_resident_cells), ROW(engine_config, ngram_huge_bytes),
       ROW(engine_config, kv_huge_bytes), ROW(engine_config, checkpoint_huge_bytes),
       ROW(engine_config, huge_fallback_bytes), ROW(engine_config, card_memory_bytes),
-      SIZE(engine_config),
+      ROW(engine_config, host_experts), ROW(engine_config, host_expert_layers),
+      ROW(engine_config, arena_huge_pieces), SIZE(engine_config),
       ROW(engine_info, api_version), ROW(engine_info, cards), ROW(engine_info, slots), ROW(engine_info, max_ctx),
       ROW(engine_info, experts_per_layer), ROW(engine_info, vocab), ROW(engine_info, device_bytes),
       ROW(engine_info, arena_bytes), ROW(engine_info, load_seconds), ROW(engine_info, prompt_chunk),
@@ -2277,7 +2284,8 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_slot_stats, lookup_accepted), SIZE(engine_slot_stats),
       ROW(engine_card, name), ROW(engine_card, pci), ROW(engine_card, memory), ROW(engine_card, device_id),
       ROW(engine_card, ip_version), ROW(engine_card, xe_cores), ROW(engine_card, pcie_gen),
-      ROW(engine_card, pcie_width), ROW(engine_card, host_flag_polling), ROW(engine_card, pcie_bytes_per_s), SIZE(engine_card),
+      ROW(engine_card, pcie_width), ROW(engine_card, host_flag_polling), ROW(engine_card, pcie_bytes_per_s),
+      ROW(engine_card, vm_block_bytes), SIZE(engine_card),
       ROW(engine_abi_row, name), ROW(engine_abi_row, offset), ROW(engine_abi_row, size), SIZE(engine_abi_row),
   };
 #undef ROW

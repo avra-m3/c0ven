@@ -23,7 +23,7 @@ extern "C" {
 #define ENGINE_API
 #endif
 
-#define ENGINE_API_VERSION 31
+#define ENGINE_API_VERSION 32
 #define ENGINE_MAX_CARDS 8
 
 typedef enum {
@@ -42,7 +42,7 @@ typedef struct {
   uint32_t slots;              /* sequences resident at once; default 1, at most 8 decode together */
   uint32_t max_ctx;            /* positions per sequence, a multiple of 4; default 32768 */
   uint32_t max_cards;          /* 1 to ENGINE_MAX_CARDS; 0: up to ENGINE_MAX_CARDS */
-  int32_t experts_per_layer;   /* experts cached on the cards per layer; negative or 0 with the flag: as many as fit */
+  int32_t experts_per_layer;   /* cap per layer with EXPERTS_SET, 0 caches none; negative or flag absent: no cap */
   uint32_t cpu_threads;        /* the CPU's expert workers, the engine thread among them; default 16 */
   uint32_t flags;              /* ENGINE_CONFIG_* */
   uint64_t reserve_bytes;      /* device memory per card the core does not count on; default 1 GiB */
@@ -73,6 +73,12 @@ typedef struct {
   uint64_t huge_fallback_bytes;    /* with LIMIT_HUGE_FALLBACK, combined ordinary bytes allowed if requested KV
                                       or checkpoint slabs fail, including on wake; 0 forbids fallback */
   uint64_t card_memory_bytes;      /* cap on each card's reported bytes before reserve_bytes; 0: no cap */
+  /* Optional caps on experts kept in RAM per routed layer, in checkpoint order. Borrowed for engine_open.
+     Others outside VRAM are read from the checkpoint. Null with count 0 leaves placement to the model.
+     A nonzero count must match the number of routed layers. */
+  const uint32_t *host_experts;
+  uint32_t host_expert_layers;
+  uint32_t arena_huge_pieces; /* 1 GiB pieces allowed for HUGETLB; 0 uses all available pieces when enabled */
 } engine_config;
 
 #define ENGINE_CONFIG_EXPERTS_SET 1u  /* experts_per_layer is meaningful, 0 included */
@@ -462,6 +468,7 @@ typedef struct {
   int32_t pcie_width;          /* lanes; -1: unknown */
   uint32_t host_flag_polling;  /* nonzero if the card can wait for host flags during decode */
   int64_t pcie_bytes_per_s;    /* -1: unknown */
+  uint64_t vm_block_bytes;     /* allocation granularity for cache blocks on this card, bytes */
 } engine_card;
 
 /* Lists the cards without opening an engine: up to cap of them into cards (which may be null), and how many there are

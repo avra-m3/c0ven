@@ -29,6 +29,7 @@ Version 28 adds `FIXED_WORK` and the timing records' `plan_hash` to `engine_stat
 Version 29 reports the model's `private_prefix_tail` in `engine_info`.
 Version 30 reports the encoder's `image_patch_bytes` and `image_merge`.
 Version 31 adds `card_memory_bytes` to `engine_config` to cap each device separately.
+Version 32 reports VM block bytes per card and accepts arena piece and per-layer host expert caps.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 
-ABI_VERSION = 31
+ABI_VERSION = 32
 
 MAX_CARDS = 8
 MAX_STOP = 8
@@ -67,6 +68,8 @@ class Status(IntEnum):
 
 
 class ConfigFlag(IntEnum):
+    EXPERTS_SET = 1
+    PROMPT_SET = 2
     SWAPS = 4
     SHARE_KV = 8
     NGRAM_RAM = 16
@@ -130,6 +133,9 @@ class CConfig(ctypes.Structure):
         ("checkpoint_huge_bytes", ctypes.c_uint64),
         ("huge_fallback_bytes", ctypes.c_uint64),
         ("card_memory_bytes", ctypes.c_uint64),
+        ("host_experts", ctypes.POINTER(ctypes.c_uint32)),
+        ("host_expert_layers", ctypes.c_uint32),
+        ("arena_huge_pieces", ctypes.c_uint32),
     )
 
 
@@ -340,6 +346,7 @@ class CCard(ctypes.Structure):
         ("pcie_width", ctypes.c_int32),
         ("host_flag_polling", ctypes.c_uint32),
         ("pcie_bytes_per_s", ctypes.c_int64),
+        ("vm_block_bytes", ctypes.c_uint64),
     )
 
 

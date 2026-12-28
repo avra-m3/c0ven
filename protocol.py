@@ -553,6 +553,14 @@ def _pairs(pairs: list[str], line: str) -> dict[str, str]:
     return out
 
 
+def positive_gib(text: str) -> float:
+    """Parse a GiB limit for an engine or server flag. Raise ValueError unless the bytes fit a positive uint64."""
+    amount = float(text)
+    if not 1 <= amount * (1 << 30) < 1 << 64:
+        raise ValueError(f"{text}: expected a positive GiB limit that fits in uint64 bytes")
+    return amount
+
+
 def tokens(text: str) -> int:
     """A token count as the engine's and the front end's flags take it: 524288, 512k or 512K (k = 1,024)."""
     t = text.strip().lower()

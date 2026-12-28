@@ -198,6 +198,7 @@ def cards(path: Path | None = None) -> list[Card]:
                     int(c.pcie_width),
                     int(c.pcie_bytes_per_s),
                     host_flag_polling=bool(c.host_flag_polling),
+                    vm_block_bytes=int(c.vm_block_bytes),
                 )
                 for c in found[: n.value]
             ]
@@ -429,6 +430,8 @@ class NativeEngine:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "prompt_chunk must be a uint32 multiple of 64")
         if not 0 <= config.card_memory_bytes < 1 << 64:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "card_memory_bytes must fit in uint64")
+        if config.experts_per_layer is not None and not 0 <= config.experts_per_layer < 1 << 31:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "experts_per_layer must be a nonnegative int32")
         if not 0 <= config.draft_max <= 7:
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "draft_max must be between 0 and 7")
         if config.prepare is not None:
@@ -444,7 +447,19 @@ class NativeEngine:
         c.slots = config.slots
         c.max_ctx = config.max_context
         c.max_cards = config.max_cards
+        if not 0 <= config.arena_huge_pieces < 1 << 32:
+            raise EngineError(ErrorCode.INVALID_ARGUMENT, "arena_huge_pieces must fit in uint32")
+        c.arena_huge_pieces = config.arena_huge_pieces
+        if config.host_experts:
+            if len(config.host_experts) > 65536 or any(not 0 <= n < 2**32 for n in config.host_experts):
+                raise EngineError(ErrorCode.INVALID_ARGUMENT, "expected up to 65536 uint32 host expert caps")
+            c.host_expert_layers = len(config.host_experts)
+            c.host_experts = (_u32 * len(config.host_experts))(*config.host_experts)
         c.prompt_chunk = config.prompt_chunk
+        if config.serial_prompt:
+            if config.prompt_chunk or config.vision_path:
+                raise EngineError(ErrorCode.INVALID_ARGUMENT, "serial prompts require zero chunk size and no vision")
+            c.flags |= abi.ConfigFlag.PROMPT_SET
         c.draft_max = config.draft_max
         c.cpu_threads = config.cpu_workers
         c.checkpoints = config.checkpoints
@@ -452,7 +467,12 @@ class NativeEngine:
         c.kv_resident_cells = config.kv_resident_cells
         # SWAPS also lets the CPU compute a short prompt chunk's rare experts.
         if not config.deterministic:
-            c.flags |= abi.ConfigFlag.SWAPS | abi.ConfigFlag.SHARE_KV
+            c.flags |= abi.ConfigFlag.SWAPS
+            if config.experts_per_layer is None:
+                c.flags |= abi.ConfigFlag.SHARE_KV
+        if config.experts_per_layer is not None:
+            c.flags |= abi.ConfigFlag.EXPERTS_SET
+            c.experts_per_layer = config.experts_per_layer
         if config.fixed_work:
             c.flags |= abi.ConfigFlag.FIXED_WORK
         if config.ngram_in_ram:
@@ -490,7 +510,7 @@ class NativeEngine:
         if config.private_prefix_tail and not info.private_prefix_tail:
             self._core.close()
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "the loaded model does not support a private prefix tail")
-        if info.prompt_chunk == 0:
+        if info.prompt_chunk == 0 and not config.serial_prompt:
             self._core.close()
             raise EngineError(ErrorCode.INVALID_ARGUMENT, "the core's prompt path is off")
         self._info = info
@@ -645,7 +665,7 @@ class NativeEngine:
                 self._finish(slot, s, FinishReason.CANCELLED)
         pieces: list[tuple[int, int]] = []
         joining: list[_Slot] = []
-        chunk = self.info.prompt_chunk
+        chunk = max(1, self.info.prompt_chunk)
         for span in plan.prompt:
             s = self._slot(span.slot)
             if s.decoding or s.finished:
