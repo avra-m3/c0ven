@@ -6,5 +6,4 @@ target_sources(engine_core PRIVATE
   mtp.cpp
   prompt.cpp
   shape.cpp
-  ring.cpp
   vision.cpp)

@@ -57,7 +57,7 @@ uint32_t Model::swap_round(uint32_t max_swaps, bool decay) {
       }
     if (!any) return 0;
   }
-  if (swap_bg_.joinable()) swap_bg_.join();
+  movement_.join_swap();
   const uint32_t applied = apply_round();
   bool chosen = false;
   if (share_) {
@@ -180,13 +180,11 @@ uint32_t Model::apply_round() {
     // the prompt path's copy lists stay as recorded: from the anonymous arena a list costs a bind per copy to record
     // and an unbind to drop (docs/measurements/MEASUREMENTS.md#2026-10-17-swaps-keep-the-copies).
     if (!moves_.empty()) {
-      swap_busy_++;
-      move_bg_ = std::thread([this] {
+      movement_.start_move([this] {
         for (const SwapMove &m : moves_) {
           const HostLayer &hl = *host_layers_[m.l];
           std::memcpy(m.to, m.from, 2 * hl.gate_bytes + hl.down_bytes);
         }
-        swap_busy_--;
       });
     }
     if (!refills.empty()) log_share("refilled the cache", t0);
@@ -219,8 +217,7 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
   for (const auto &card : cards_) has_copy |= (card->pc && card->pc->copy);
   bool restage = !evict_next_.empty() && has_copy;
   for (const SwapPlan &w : swap_next_) restage |= w.out == kNoExpert && has_copy;
-  swap_busy_++;
-  swap_bg_ = std::thread([this, slot_max, max_w, restage, use = std::move(use), max_swaps,
+  movement_.start_swap([this, slot_max, max_w, restage, use = std::move(use), max_swaps,
                           old = std::move(retired_)]() mutable {
     old.clear();
     if (max_swaps) choose_swaps(use, max_swaps);
@@ -272,7 +269,6 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
       for (auto &card : cards_)
         next_copies_.push_back(card->pc && card->pc->copy ? prompt_copies(*card, st, next_copy_count_) : nullptr);
     }
-    swap_busy_--;
   });
   retired_.clear();
 }
@@ -298,7 +294,7 @@ void Model::release_expert(uint32_t l, uint32_t e) {
 // The last round's moves done: each outgoing expert read from the arena piece its incoming one left, and the pieces
 // the swap thread filled spare again. After joining the swap thread, which takes spare pieces.
 void Model::settle_moves() {
-  if (move_bg_.joinable()) move_bg_.join();
+  movement_.join_move();
   for (const SwapMove &m : moves_) {
     HostLayer &hl = *host_layers_[m.l];
     hl.weights[m.e] = {m.to, m.to + hl.gate_bytes, m.to + 2 * hl.gate_bytes, hl.down_parts};

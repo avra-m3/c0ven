@@ -33,11 +33,10 @@ bool Placement::place_groups(ze::Runtime &rt, ze::Library &lib, uint32_t layers,
       }
     }
   }
-  std::vector<uint32_t> widths;
-  if (const char *ge = std::getenv("ENGINE_GROUPS"); ge && *ge) widths = qwen_family::parse_group_widths(ge, ncards_);
+  const auto widths = shared::configured_group_widths(ncards_);
   card_vram_.resize(ncards_);
   for (uint32_t d = 0; d < ncards_; d++) card_vram_[d] = opt.card_memory(rt.cards()[d].memory);
-  groups_ = qwen_family::plan_groups(ncards_, card_vram_, p2p_mat_, layers_, head_draft, widths);
+  groups_ = shared::plan_groups(ncards_, card_vram_, p2p_mat_, layers_, head_draft, widths);
   page_classes_ = page_classes_of(groups_);
   layer_group_.assign(layers_, 0);
   bool any_no_p2p_pair = false;

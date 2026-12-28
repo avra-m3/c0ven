@@ -27,11 +27,12 @@
 #include "models/qwen4/mtp_shape.h"
 #include "models/qwen4/shape.h"
 #include "models/shared/checkpoints.h"
+#include "models/shared/expert_movement.h"
 #include "models/shared/dflash_drafter.h"
 #include "models/shared/dflash_loader.h"
 #include "models/shared/kv_vm.h"
 #include "models/shared/mtp_drafter.h"
-#include "models/shared/qwen-family/groups.h"
+#include "models/shared/groups.h"
 #include "models/shared/qwen-family/mrope.h"
 #include "models/shared/qwen-family/expert_load.h"
 #include "models/shared/qwen-family/placement.h"
@@ -46,7 +47,7 @@
 
 namespace engine::qwen4 {
 
-using qwen_family::Group;
+using shared::Group;
 
 using qwen_family::ImageBlock;
 using shared::DfBlock;
@@ -185,7 +186,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   // Neither set_pages nor copy_cells waits for a window's commit, which reads no KV.
   uint32_t kv_pages() const override { return kv_pages_; }
   uint32_t pages_per_slot() const override { return npp_; }
-  uint64_t checkpoint_layout() const override { return qwen_family::checkpoint_layout_of(groups_); }
+  uint64_t checkpoint_layout() const override { return shared::checkpoint_layout_of(groups_); }
   uint32_t page_classes() const override { return page_classes_; }
   void set_pages(uint32_t slot, uint32_t first, const uint32_t *pages, uint32_t n) override;
   void copy_cells(uint32_t from, uint32_t to, uint32_t cells) override;
@@ -205,9 +206,9 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void note_prompt_routing(bool add) override;
   uint32_t swap_round(uint32_t max_swaps = 64, bool decay = true) override;
   // The swap and move threads are done.
-  bool swaps_ready() const override { return swap_busy_.load() == 0; }
+  bool swaps_ready() const override { return movement_.ready(); }
   // No swaps, refills or evictions. After swaps_ready.
-  bool swaps_settled() const override { return swap_next_.empty() && evict_next_.empty(); }
+  bool swaps_settled() const override { return swaps_ready() && swap_next_.empty() && evict_next_.empty(); }
   uint64_t swaps() const { return swaps_; }
 
   const LoadInfo &info() const override { return info_; }
@@ -471,10 +472,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   uint64_t swaps_ = 0;
   std::vector<SwapPlan> swap_next_;  // chosen by the last round, applied by the next
   std::map<uint64_t, std::vector<uint8_t *>> spares_;  // spare arena pieces by size
-  std::thread swap_bg_;
-  std::atomic<int> swap_busy_{0};  // swap_bg_ and move_bg_ while they run
+  shared::ExpertMovement movement_;
   std::vector<SwapMove> moves_;  // the last round's, until settle_moves
-  std::thread move_bg_;
   std::unique_ptr<Pool> swap_pool_;
   // Sharing (kv_share.cpp). Each card holds the same regions and block counts: Card::kv, 4 a + k for attention
   // layer a's K, V, raw keys and pooled keys, and Card::cache per layer.

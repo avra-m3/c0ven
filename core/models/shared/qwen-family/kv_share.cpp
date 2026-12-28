@@ -418,7 +418,7 @@ void Model::kv_need(uint32_t in_use, uint32_t resident) {
   reap_remap();
   if (!backed()) finish_remap();
   if (!backed()) {
-    if (swap_bg_.joinable()) swap_bg_.join();
+    movement_.join_swap();
     apply_round();
     finish_remap();
   }
@@ -442,7 +442,7 @@ void Model::kv_ahead() {
   if (kv_own_ >= std::min(kv_pages_, kv_want_ + kv_margin_) &&
       (!kv_res_ || ring_own_ >= std::min(kv_res_, ring_want_ + kv_margin_)))
     return;
-  if (swap_bg_.joinable()) swap_bg_.join();
+  movement_.join_swap();
   if (!swap_next_.empty()) apply_round();
   plan_evict(std::min(kv_pages_, kv_want_ + 2 * kv_margin_), std::min(kv_res_, ring_want_ + 2 * kv_margin_), true);
   if (!evict_next_.empty()) start_round();  // the eviction only: no swaps chosen with it
