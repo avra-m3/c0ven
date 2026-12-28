@@ -96,8 +96,8 @@ make it worth deciding again.
 | [0091](0091-limit-the-qwen4-draft-output-vocabulary.md) | Qwen4 DFlash may score only the target token IDs in a vocabulary map | draft | the drafter supplies a trained, smaller output head |
 | [0092](0092-qwen4-qsa-block-selection.md) | Qwen4 selects whole indexer blocks and the unfinished tail | draft | the checkpoint changes its sparse attention mask |
 | [0093](0093-hugetlb-host-pool.md) | One `HostPool` owns all `MAP_HUGETLB` slabs in priority order (arena, n-gram, streamed KV, checkpoints) with staged `zeMemAllocHost` transfers and no external pointer imports; ABI version 27; supersedes ADR-0070 item 7 | draft | Level Zero imports `MAP_HUGETLB` safely on two cards or a new large host pool is added outside `HostPool` |
-| [0095](0095-terminal-sibling.md) | Verify one terminal Qwen4 DFlash sibling in the same KV page | draft | the branch has descendants or crosses pages |
-| [0096](0096-spare-terminal-row.md) | Rank same-page siblings and allow a spare row after a probability stop | draft | the scheduler prices the row from recent windows |
+| [0095](0095-terminal-sibling.md) | Verify one terminal Qwen4 DFlash sibling in the same KV page | superseded by [0130](0130-linear-verification.md) | the branch has descendants or crosses pages |
+| [0096](0096-spare-terminal-row.md) | Rank same-page siblings and allow a spare row after a probability stop | superseded by [0130](0130-linear-verification.md) | the scheduler prices the row from recent windows |
 | [0097](0097-huge-page-padding.md) | Use reserved page padding for the token embedding and n-gram cache | draft | KV and the embedding have different lifetimes |
 | [0098](0098-stream-vision-weights.md) | Stream Qwen4 image weights through two pinned host slots on request at build time | draft | the projector can share a reserved slab without reducing the KV budget |
 | [0099](0099-vision-in-spare-pages.md) | Pack Qwen4 image weights once in spare reserved pages; supersedes ADR-0098 | draft | the driver can safely read the slab on both cards |
@@ -128,3 +128,4 @@ make it worth deciding again.
 | [0126](0126-benchmark-one-running-server.md) | The optional benchmark uses one running C0ven server. The client and its tests live in the repository | draft | the short workload misses a repeatable slowdown on the same requests in fresh processes |
 | [0128](0128-nano-shape.md) | Read indexed Nano dense width, vocabulary and schedule from the file | draft | a model needs other mixer or expert kernels |
 | [0129](0129-which-measurements-to-publish.md) | Publish baselines and the evidence for claims and design decisions | draft | a reader cannot check a claim from the published results |
+| [0130](0130-linear-verification.md) | Verify one linear draft per slot | draft | a serving benchmark supports branching |
