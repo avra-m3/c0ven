@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <stdexcept>
 #include <vector>
 
 #include "qwen-family/vision_sizes.h"
@@ -10,18 +12,44 @@
 
 namespace engine::qwen_family::detail {
 
-inline constexpr uint32_t kVQkvW = V_H * V_HDP;  // fp16 values per row of q, k and v (vision.cl's V_QKV_W)
-inline constexpr uint32_t kFramesMax = 2;        // a pair of video frames (section 6)
+inline constexpr uint32_t kFramesMax = 2;
 
-// The activations' sizes for an image of up to W windows on C cards: per card, rows R = 4 ceil(W / C), and the
-// pixels of R patches of two frames.
+struct VisionShape {
+  uint32_t layers, d, ff, heads, side, merge, out, grid;
+  float eps;
+
+  uint32_t patches() const { return merge * merge; }
+  uint32_t merged() const { return patches() * d; }
+  uint32_t patch_bytes() const { return 3 * side * side; }
+  uint32_t head() const { return d / heads; }
+  uint32_t head_stride() const { return (head() + 15) / 16 * 16; }
+  uint32_t qkv_stride() const { return heads * head_stride(); }
+  uint32_t ff_stride() const { return (ff + 31) / 32 * 32; }
+
+  void validate() const {
+    // Bound products before forming row strides, event counts and byte sizes from untrusted metadata.
+    if (!layers || !d || !ff || !heads || !side || !merge || !out || !grid ||
+        std::max({layers, d, ff, heads, out, grid}) > 65535 || side > 256 || merge > 32 ||
+        merged() > 65535 || !(eps > 0 && std::isfinite(eps)))
+      throw std::runtime_error("invalid vision dimensions or layer norm epsilon");
+    if (d % heads || head() % 4)
+      throw std::runtime_error("vision heads need equal widths divisible by four for 2D RoPE");
+    if (d % 32 || ff % 16)
+      throw std::runtime_error("vision GEMM needs embedding_length divisible by 32 and feed_forward_length by 16");
+  }
+};
+
 struct Act {
   uint64_t x, y, a, q, o, h, kv, pix;
 };
-inline Act act_bytes(uint32_t W, uint32_t C) {
-  const uint64_t R = 4ull * ((W + C - 1) / C), N = 4ull * W;
-  return {R * V_D * 4, R * V_FF * 4, R * V_D * 2, R * kVQkvW * 2, R * V_D * 2, R * V_FFP * 2, N * kVQkvW * 2,
-          R * V_PATCH * kFramesMax};
+inline Act act_bytes(const VisionShape &s, uint32_t windows, uint32_t cards) {
+  const uint64_t local = (windows + cards - 1) / cards;
+  const uint64_t rows = local * s.patches(), all = uint64_t(windows) * s.patches();
+  // The same product buffer holds QKV, the up projection and both merger outputs.
+  const auto y = std::max({rows * 3 * s.d, rows * s.ff, local * s.out});
+  const auto h = std::max(rows * s.ff_stride(), local * s.merged());
+  return {rows * s.d * 4, y * 4, rows * s.d * 2, rows * s.qkv_stride() * 2, rows * s.d * 2, h * 2,
+          all * s.qkv_stride() * 2, rows * s.patch_bytes() * kFramesMax};
 }
 
 // Places the buffers in the two regions, first fit, the largest first; false when they do not fit.
@@ -46,9 +74,10 @@ inline bool carve(const Act &s, uint8_t *const reg[2], const uint64_t reg_bytes[
   return true;
 }
 
-inline uint32_t image_windows(uint32_t limit, uint32_t cards, const uint64_t *const region_bytes[]) {
+inline uint32_t image_windows(const VisionShape &s, uint32_t limit, uint32_t cards,
+                              const uint64_t *const region_bytes[]) {
   for (uint32_t w = limit; w; --w) {
-    const Act sizes = act_bytes(w, cards);
+    const Act sizes = act_bytes(s, w, cards);
     if (std::all_of(region_bytes, region_bytes + cards,
                     [&](const uint64_t *b) { return carve(sizes, nullptr, b, nullptr); }))
       return w;

@@ -28,6 +28,7 @@ Version 27 reports host flag polling in `engine_card` and adds `kv_huge_bytes`, 
 Version 28 adds `FIXED_WORK` and the timing records' `plan_hash` to `engine_stats`.
 Version 29 reports the model's `private_prefix_tail` in `engine_info`.
 Version 30 adds `swap_rounds_skipped` to `engine_stats`.
+Version 31 reports the encoder's `image_patch_bytes` and `image_merge`.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ import ctypes
 from dataclasses import dataclass
 from enum import IntEnum
 
-ABI_VERSION = 30
+ABI_VERSION = 31
 
 MAX_CARDS = 8
 MAX_STOP = 8
@@ -167,6 +168,8 @@ class CInfo(ctypes.Structure):
         ("kv_huge_bytes", ctypes.c_uint64),
         ("checkpoint_huge_bytes", ctypes.c_uint64),
         ("huge_pages_mapped_bytes", ctypes.c_uint64),
+        ("image_patch_bytes", ctypes.c_uint32),
+        ("image_merge", ctypes.c_uint32),
     )
 
 

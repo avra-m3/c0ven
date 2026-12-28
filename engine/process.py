@@ -429,6 +429,7 @@ def serve(
         rows, notes = fit_report(facts) if fit_report is not None else ([], [])
         if rows:
             fit.write(rows, notes)
+        layout = facts.image_layout or config.image_layout
         facts_info = {
             "version": facts.version,
             "cards": str(facts.cards),
@@ -440,6 +441,8 @@ def serve(
             "pid": str(os.getpid()),
             "timing_fd": str(facts.timing_fd),
             "image_tokens_max": str(facts.image_tokens_max),
+            "image_patch_side": str(layout.side),
+            "image_merge": str(layout.merge),
             **measured,
             **info(),
             **fit.info(rows),
@@ -491,7 +494,8 @@ def serve(
                 match command:
                     case protocol.Img(rid=rid):
                         try:
-                            images.setdefault(rid, []).append(read_image(command, config.image_layout))
+                            layout = facts.image_layout or config.image_layout
+                            images.setdefault(rid, []).append(read_image(command, layout))
                         except (OSError, ValueError) as exc:
                             bad_images.setdefault(rid, f"image {len(images.get(rid, []))}: {exc}")
                     case protocol.Gen(rid=rid) if state is not State.AWAKE:
@@ -680,15 +684,19 @@ def main(argv: list[str] | None = None) -> int:
         n, source = the_host.cpu_workers()
         workers["cpu_workers"] = n
         log.info("CPU workers: %d, bounded by %s (ENGINE_CPU_WORKERS overrides)", n, source)
-    options = dataclasses.replace(options, vision=vision is not None)
+    options = dataclasses.replace(options, vision=vision or False)
     # The core's working memory from an earlier load with the same options, in place of the estimate. It is kept
     # beside the draft layer's cache.
     working: Path | None = None
     cost: Path | None = None
     if native and (cache := cache_dir()) and args.model is not None:
-        working = working_file(
-            Path(cache), args.model, options, f"draft={draft} vision={vision} deterministic={args.deterministic}"
-        )
+        try:
+            working = working_file(
+                Path(cache), args.model, options, f"draft={draft} vision={vision} deterministic={args.deterministic}"
+            )
+        except (OSError, ValueError) as exc:
+            print(protocol.Error(None, f"model files: {exc}").encode(), flush=True)
+            return 1
         # The scheduler's cost model, under the same key: its times follow the model file, the engine and the options.
         cost = working.with_name(f"cost-{working.name.removeprefix('working-')}")
         if (kept := read_working(working)) is not None:
@@ -700,11 +708,15 @@ def main(argv: list[str] | None = None) -> int:
             _, probe_plan = model.open_config(
                 args.model, probe_opts, args.deterministic, draft, args.table_cache, **workers
             )
-            probe_plan = dataclasses.replace(probe_plan, options=options)
+            # Keep any host allowance the model adds for the selected image encoder.
+            probe_opts = dataclasses.replace(
+                probe_plan.options, host_memory=options.host_memory, ram_max=options.ram_max
+            )
+            probe_plan = dataclasses.replace(probe_plan, options=probe_opts)
             in_ram, ngram_huge = ngram_placement(args.ngram_ram, probe_plan, mem_total)
             budget = dataclasses.replace(
                 probe_plan,
-                options=dataclasses.replace(options, ngram_in_ram=in_ram, ngram_hugetlb=ngram_huge),
+                options=dataclasses.replace(probe_opts, ngram_in_ram=in_ram, ngram_hugetlb=ngram_huge),
             ).host_page_budget(kv_staged=all(c.host_flag_polling for c in used[: probe_plan.cards]))
             options = dataclasses.replace(
                 options,

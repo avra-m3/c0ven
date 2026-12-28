@@ -73,9 +73,7 @@ using engine::TraceRow;
 // claim row_claims pages each at most (kvs_row_claims), and none past its last row's page and the kKvsAhead after it.
 bool step_fits_ring(const StepIn *rows, uint32_t n, bool streamed, uint32_t row_claims, uint32_t ring);
 
-// The image and video tokens, the file's `<|image_pad|>` and `<|video_pad|>` (kNoToken for one it lacks), and the
-// patches the encoder is built for: 16 pixels a side, 768 bytes, merged 2 x 2 (docs/spec/MODEL_VISION.md, sections 2,
-// 4.1 and 6; vision_sizes.h). meta: the model file's metadata.
+// Placeholder IDs from the decoder. The projector supplies the patch size and merge at load.
 using qwen_family::image_shape_of;
 // Whether dir holds DFlash 2: both files. Throws for a legacy split manifest or an incomplete directory.
 bool is_dflash_dir(const std::string &dir);

@@ -787,8 +787,8 @@ arena, two layers ahead. That streaming is most of a short chunk's time, and pro
 computes the uncached experts that three rows or fewer picked, in place of copying them
 ([ADR-0072](adr/0072-on-one-card-the-cpu-computes-a-short-chunks-rarest-experts.md)); otherwise it computes nothing for a
 prompt. The Qwen image encoder
-runs just before the chunk that holds the image's tokens. Its weights stream through the prompt path's staging slots,
-so it holds no VRAM of its own ([ADR-0031](adr/0031-images-through-the-prompt-path.md)).
+runs just before the chunk that holds the image's tokens. Its matrices stream through the prompt path's
+staging slots if they fit, or through two slots of their own ([ADR-0120](adr/0120-qwen-projector-geometry.md)).
 [DEVELOPING.md](DEVELOPING.md#how-a-prompt-chunk-runs) gives the kernels.
 
 ### The CPU side
