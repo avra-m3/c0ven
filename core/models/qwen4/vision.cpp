@@ -22,6 +22,7 @@ void Model::set_rope(uint32_t slot, uint32_t cell, bool check) {
 
 void Model::load_vision() {
   if (opt_.vision_path.empty()) return;
+  qwen_family::check_vision_input(tmax_, shape_.embd);
 
   std::vector<qwen_family::VisionBinding> bindings;
   for (uint32_t c = 0; c < group_width(0); ++c) {
@@ -30,7 +31,7 @@ void Model::load_vision() {
     bindings.push_back({card.dev, *card.vc, *card.up, card.pc->reg, card.pc->reg_bytes});
   }
   vision_.load(opt_, tmax_, shape_.embd, groups_.front().p2p, "qwen4_35b_vision", "qwen4_35b_vision_attn",
-               *rt_, *host_pool_, bindings);
+               *rt_, bindings);
 }
 
 void Model::vision_slots() {

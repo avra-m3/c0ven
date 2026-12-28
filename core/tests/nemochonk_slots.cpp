@@ -612,7 +612,7 @@ Batch logged_step(Model &m, const std::vector<StepIn> &rows, bool window) {
   return result;
 }
 
-void dflash_window(Model &m, uint64_t incarnation) {
+void dflash_window(Model &m, uint64_t incarnation, uint32_t accepted) {
   struct Greedy final : ProposalSampler {
     int32_t pick(uint32_t, uint32_t, const std::vector<Candidate> &row) override {
       require(!row.empty() && std::isfinite(row.front().logit), "invalid DFlash head");
@@ -643,19 +643,21 @@ void dflash_window(Model &m, uint64_t incarnation) {
   require(proposals.at(0).tokens.size() == STEP_MAX_RUN - 1, "short DFlash block");
   StepIn rows[STEP_MAX_RUN]{{0, n, anchor}};
   for (uint32_t i = 1; i < STEP_MAX_RUN; ++i) rows[i] = {0, n + i, proposals[0].tokens[i - 1]};
-  const auto next = m.step(rows, STEP_MAX_RUN, true).at(0).at(0).token;
-  m.commit(0, n, 1);
-  confirmed = {seq, 0, 1, next};
-  request = {seq, n + 1, next, 2};
+  const uint32_t keep = accepted + 1;  // the anchor and the accepted proposals
+  const auto next = m.step(rows, STEP_MAX_RUN, true).at(accepted).at(0).token;
+  m.commit(0, n, keep);
+  confirmed = {seq, 0, keep, next};
+  request = {seq, n + keep, next, 2};
   proposals = draft->advance({RowSource::decode, 0, rows}, {&confirmed, 1}, {&request, 1}, greedy);
   require(proposals.at(0).tokens.size() == 2, "DFlash continuation after rejection");
   draft->release(seq);
   Checkpoints cp{m};
-  const auto state = cp.save(0, n + 1);
+  const auto state = cp.save(0, n + keep);
   const auto cells = nemochonk::target_cells(m, 0);
   require(start() == anchor, "changed prompt anchor");
-  require(m.step(rows, 1, false).at(0).at(0).token == next, "changed target after verification");
-  require(cp.save(0, n + 1) == state && nemochonk::target_cells(m, 0) == cells, "rejected rows changed target state");
+  for (uint32_t i = 0; i < accepted; ++i) m.step(rows + i, 1, false);
+  require(m.step(rows + accepted, 1, false).at(0).at(0).token == next, "changed target after verification");
+  require(cp.save(0, n + keep) == state && nemochonk::target_cells(m, 0) == cells, "rejected rows changed target state");
 }
 
 ReplayRun serving_drafts(Model &m, Trace *trace) {
@@ -1176,10 +1178,12 @@ int main(int argc, char **argv) try {
     opt.adapt_swaps = opt.share_kv = false;
     auto model = nemochonk::open(engine::SafetensorsSource(argv[1]), opt);
     check_model(*model, opt);
-    dflash_window(*model, 1);
+    dflash_window(*model, 1, 0);
+    dflash_window(*model, 2, 3);
     model->sleep();
     model->wake();
-    dflash_window(*model, 2);
+    dflash_window(*model, 3, 0);
+    dflash_window(*model, 4, 3);
     return 0;
   }
   const bool serving = argc == 5 && std::string(argv[4]) == "mtp";

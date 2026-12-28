@@ -71,6 +71,7 @@ struct Options {
   std::string draft_dir;
   // The image encoder's file (docs/spec/MODEL_VISION.md, section 1); empty: no images. Needs prompt_chunk.
   std::string vision_path;
+  uint32_t checkpoints = 0;  // count to reserve before optional host allocations
 };
 
 // One kernel's share of a traced list's last run.
@@ -140,9 +141,9 @@ struct ImageShape {
   uint32_t grid_max = 0;  // patch limit per side; zero: only the token limit applies
 };
 
-// Whether tok is the shape's image or video token.
+// Exclude all media controls from repetition penalties and prompt lookups.
 inline bool is_media(const ImageShape &sh, int32_t tok) {
-  return tok != kNoToken && (tok == sh.image_token || tok == sh.video_token);
+  return tok != kNoToken && (tok == sh.image_token || tok == sh.video_token || tok == sh.row_break || tok == sh.image_end);
 }
 
 // Number of projected rows, excluding delimiters. Zero for a grid or frame count the shape cannot hold.

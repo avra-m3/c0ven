@@ -23,6 +23,7 @@ void Model::set_rope(uint32_t slot, uint32_t cell, bool check) {
 
 void Model::load_vision() {
   if (opt_.vision_path.empty()) return;
+  qwen_family::check_vision_input(tmax_, shape_.embd);
   if (shape_.embd != V_OUT) throw std::runtime_error("wrong text embedding width for the vision encoder");
   std::vector<qwen_family::VisionBinding> bindings;
   for (uint32_t c = 0; c < group_width(0); ++c) {
@@ -31,7 +32,7 @@ void Model::load_vision() {
     bindings.push_back({card.dev, *card.vc, *card.up, card.pc->reg, card.pc->reg_bytes});
   }
   vision_.load(opt_, tmax_, shape_.embd, groups_[0].p2p, "qwen4exp_vision", "qwen4exp_vision_attn",
-               *rt_, *host_pool_, bindings);
+               *rt_, bindings);
 }
 
 void Model::vision_slots() {

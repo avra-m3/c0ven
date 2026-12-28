@@ -245,11 +245,12 @@ def _text_format(text: JSONObject) -> tuple[JSONObject, bool]:
     raise BadRequest(f"text.format type {kind!r} is not supported")
 
 
-def _reasoning(body: JSONObject) -> tuple[str | None, str | None]:
+def _reasoning(body: JSONObject, efforts: Efforts) -> tuple[str | None, str | None]:
     reasoning = obj(body.get("reasoning") or {}, "reasoning")
     effort = reasoning.get("effort")
-    if effort is not None and (not isinstance(effort, str) or effort not in OPENAI_EFFORTS):
-        raise BadRequest(f"reasoning.effort {effort!r} is not one of {list(OPENAI_EFFORTS)}")
+    accepted = OPENAI_EFFORTS + efforts.openai_extra
+    if effort is not None and (not isinstance(effort, str) or effort not in accepted):
+        raise BadRequest(f"reasoning.effort {effort!r} is not one of {list(accepted)}")
     summary = reasoning.get("summary")
     if summary is not None and (not isinstance(summary, str) or summary not in _SUMMARIES):
         raise BadRequest(f"reasoning.summary {summary!r} is not one of {list(_SUMMARIES)}")
@@ -287,7 +288,7 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
         raise BadRequest("tool_choice must be 'auto' or 'none': the engine cannot force a call")
     active_tools = [] if choice == "none" else nested
 
-    effort, summary = _reasoning(body)
+    effort, summary = _reasoning(body, efforts)
     fmt, check_json = _text_format(obj(body.get("text") or {}, "text"))
     if check_json:
         messages = with_json_instruction(messages, fmt.get("schema") if fmt.get("type") == "json_schema" else None)
