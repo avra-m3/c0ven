@@ -10,10 +10,7 @@ using namespace detail;
 
 void Model::init_kv_host(bool first) {
   if (!kv_res_) return;
-  const size_t slots_h = (size_t)page_classes_ * shape_.attn_layers() * 2;
   if (first) {
-    kv_host_.assign(slots_h, nullptr);
-    HostSlab *slab = nullptr;
     uint64_t total_kv_bytes = 0;
     for (const auto &card : cards_) {
       const uint64_t row_bytes = (uint64_t)card->nkv * shape_.kv_head_bytes();
@@ -21,21 +18,10 @@ void Model::init_kv_host(bool first) {
       for (uint32_t l = card->l0; l < card->l1; l++)
         if (card->layers[l].attn) total_kv_bytes += 2 * layer_bytes;
     }
-    slab = shared::init_kv_host(*host_pool_, total_kv_bytes, opt_.kv_huge_bytes,
-                                opt_.huge_fallback_bytes, host_poll_);
-    if (slab) {
+    kv_host_.slab = shared::init_kv_host(*host_pool_, total_kv_bytes, opt_.kv_huge_bytes,
+                                         opt_.huge_fallback_bytes, host_poll_);
+    if (kv_host_.slab) {
       kv_staged_ = true;
-      for (const auto &card : cards_) {
-        const uint64_t layer_bytes = (uint64_t)kv_pages_ * KV_PAGE_CELLS * card->nkv * shape_.kv_head_bytes();
-        for (uint32_t l = card->l0; l < card->l1; l++) {
-          const Layer &L = card->layers[l];
-          if (!L.attn) continue;
-          const size_t h = ((size_t)card->c * shape_.attn_layers() + L.idx) * 2;
-          // Only the CPU reads this slab. Each KV page spans whole cache lines; the plan allows no padding.
-          kv_host_[h] = slab->carve(layer_bytes, 64);
-          kv_host_[h + 1] = slab->carve(layer_bytes, 64);
-        }
-      }
       kvs_req_stride_ = ((2 + kvs_max_miss(shape_) + 15) / 16) * 16;
       dec_kv_out_k_.resize(ncards_);
       dec_kv_out_v_.resize(ncards_);
@@ -89,26 +75,16 @@ void Model::init_kv_host(bool first) {
             *rt_, pev_base() + 4 * shape_.attn_layers() * W +
                       2 * shape_.attn_layers() * PROMPT_MAX_RUNS * kv_tiles_ * W);
       }
-    } else {
-      for (const auto &card : cards_) {
-        const uint64_t layer_bytes = (uint64_t)kv_pages_ * KV_PAGE_CELLS * card->nkv * shape_.kv_head_bytes();
-        for (uint32_t l = card->l0; l < card->l1; l++) {
-          const Layer &L = card->layers[l];
-          if (!L.attn) continue;
-          const size_t h = ((size_t)card->c * shape_.attn_layers() + L.idx) * 2;
-          kv_host_[h] = static_cast<uint8_t *>(rt_->alloc_host(layer_bytes));
-          kv_host_[h + 1] = static_cast<uint8_t *>(rt_->alloc_host(layer_bytes));
-        }
-      }
     }
   }
   for (auto &card : cards_) {
+    const size_t layer_bytes = size_t(kv_pages_) * KV_PAGE_CELLS * card->nkv * shape_.kv_head_bytes();
     for (uint32_t l = card->l0; l < card->l1; l++) {
       Layer &L = card->layers[l];
       if (!L.attn) continue;
       const size_t h = ((size_t)card->c * shape_.attn_layers() + L.idx) * 2;
-      L.khost = kv_host_[h];
-      L.vhost = kv_host_[h + 1];
+      L.khost = kv_host_.bind(h, layer_bytes, *rt_);
+      L.vhost = kv_host_.bind(h + 1, layer_bytes, *rt_);
     }
   }
 }
@@ -121,12 +97,10 @@ void Model::flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t 
   const uint8_t *sv = dec_kv_out_v_[dev][L.idx];
   for (uint32_t r = 0; r < n; r++) {
     const uint32_t page = ptab_host_[(size_t)rows[r].slot * npp_ + rows[r].pos / KV_PAGE_CELLS];
-    const uint64_t cell = kv_cell(page, rows[r].pos);
-    std::memcpy(L.khost + cell * row_bytes, sk + (size_t)r * row_bytes, row_bytes);
-    std::memcpy(L.vhost + cell * row_bytes, sv + (size_t)r * row_bytes, row_bytes);
+    shared::flush_dec_kv(L.khost, page, rows[r].pos, sk + size_t(r) * row_bytes, row_bytes);
+    shared::flush_dec_kv(L.vhost, page, rows[r].pos, sv + size_t(r) * row_bytes, row_bytes);
   }
 }
-
 
 // The ring's size on the cards (kst[4]) set to R: shrinking, kvs_trim frees the slots from R up first, and the steps
 // claim again (kvs_to_). Between steps.

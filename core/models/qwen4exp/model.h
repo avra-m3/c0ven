@@ -29,6 +29,7 @@
 #include "models/shared/dflash_loader.h"
 #include "models/shared/draft_vocab.h"
 #include "models/shared/kv_vm.h"
+#include "models/shared/kv_stream.h"
 #include "models/shared/mtp_drafter.h"
 #include "models/shared/qwen-family/mrope.h"
 #include "models/shared/qwen-family/expert_load.h"
@@ -393,7 +394,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   uint32_t kv_res_ = 0;    // streamed (Options::kv_resident): the ring of resident K and V pages a layer on each
                            // card, at most; 0: every page resident
   uint16_t *xg_host_ = nullptr;  // the inputs of what the CPU computes in a short chunk; kept across sleeps
-  std::vector<uint8_t *> kv_host_;  // the host copies of K and V, [card][attention layer][K, V]; kept across sleeps
+  shared::KvHost kv_host_;  // [rank][attention layer][K, V]
   std::vector<uint32_t> ptab_host_; // host mirror of card->ptab, [slot][pages_per_slot()]
   shared::CheckpointSlab ckpt_slab_;  // persistent checkpoint backing and bounce buffer (state.cpp)
   bool kv_staged_ = false;

@@ -7,6 +7,29 @@
 
 int main() {
   using engine::shared::KvRing;
+  struct Pins {
+    std::array<uint8_t, 512> data{};
+    size_t calls = 0;
+    void *alloc_host(size_t bytes) {
+      EXPECT(bytes == data.size(), "wrong pinned KV size");
+      ++calls;
+      return data.data();
+    }
+  } pins;
+  engine::shared::KvHost host;
+  auto *dst = host.bind(4, pins.data.size(), pins);
+  EXPECT(host.bind(4, pins.data.size(), pins) == dst && pins.calls == 1, "pinned KV duplicated on wake");
+  try {
+    host.bind(4, 256, pins);
+    EXPECT(false, "changed the shape of a host plane on wake");
+  } catch (const std::logic_error &) {}
+  const std::array<uint8_t, 2> values{123, 251};
+  engine::shared::flush_dec_kv(dst, 10, 25, values.data(), 1, 2);
+  EXPECT(dst[40] == 0 && dst[41] == 123 && dst[42] == 251 && dst[43] == 0, "wrong KV flush offset");
+  try {
+    engine::shared::flush_dec_kv(dst, 10, 27, values.data(), 1, 2);
+    EXPECT(false, "flushed across a noncontiguous page");
+  } catch (const std::logic_error &) {}
   for (bool staged : {false, true}) {
     KvRing ring(2, 8, 12, 2, 2, staged);
     const std::array<uint32_t, 8> ids{4, 5, 0, 1, 6, 7, 2, 3};

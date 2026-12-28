@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <unordered_set>
 #include <utility>
@@ -18,6 +19,11 @@ HostSlab *init_kv_host(HostPool &pool, uint64_t bytes, uint64_t budget, uint64_t
   std::fprintf(stderr, "engine: kv: %s; using ordinary pinned host memory\n",
                can_stage ? "no reserved huge pages for the pool" : "host staging unavailable");
   return nullptr;
+}
+
+void flush_dec_kv(void *host, uint32_t page, uint32_t pos, const void *src, size_t row_bytes, uint32_t rows) {
+  if (rows > KV_PAGE_CELLS - pos % KV_PAGE_CELLS) throw std::logic_error("KV flush crosses a page");
+  std::memcpy(static_cast<uint8_t *>(host) + size_t(kv_cell(page, pos)) * row_bytes, src, rows * row_bytes);
 }
 
 KvRing::KvRing(uint32_t slots, uint32_t npp, uint32_t physical, uint32_t per_slot, uint32_t classes, bool staged)
