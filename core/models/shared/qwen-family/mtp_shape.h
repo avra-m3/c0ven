@@ -1,4 +1,4 @@
-// The MTP layer's execution layout, from either a raw BF16 directory or a NextN block in the model GGUF. It borrows
+// The MTP layer's execution layout, from either a raw BF16 directory or a GGUF NextN block. It borrows
 // the target's embedding, final residual, output head and decode scratch; its routed experts and kernel module are its
 // own.
 #pragma once
@@ -21,7 +21,10 @@ struct MtpShape {
   } target;
   uint32_t hc_lr, heads, kv_heads, head_dim, experts, used, ff, att_splits;
   uint32_t gu_type = QT_IQ4_NL, down_type = QT_IQ4_NL;
-  std::optional<uint32_t> gguf_layer;  // set when loaded from blk.<layer>.* in the model GGUF
+  std::optional<uint32_t> gguf_layer;
+  // Standalone NextN descriptors index the files after the decoder's. No payload or mapping survives validation.
+  std::vector<std::string> companion_files;
+  std::map<std::string, GgufTensor> companion_tensors;
   std::string module;
   std::map<std::string, uint64_t> elements;  // validated BF16 words per tensor read by the raw loader
 
@@ -44,7 +47,10 @@ MtpShape read_mtp_shape(const std::string &dir, const MtpTarget &target,
 MtpShape read_gguf_mtp_shape(const MtpTarget &target, const std::map<std::string, GgufValue> &meta,
                              const std::map<std::string, GgufTensor> &tensors);
 
-// Dispatches between an embedded NextN block (when path is one of gguf's files) and a raw MTP directory.
+// Shard order for the direct reader at load and wake.
+std::vector<std::string> weight_files(const GgufModel &gguf, const std::optional<MtpShape> &mtp);
+
+// path names a decoder shard with embedded NextN, a standalone MTP GGUF, or a raw BF16 directory.
 MtpShape open_mtp_shape(const std::string &path, const MtpTarget &target, const GgufModel &gguf);
 
 template <class Shape>

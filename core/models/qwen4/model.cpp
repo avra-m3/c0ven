@@ -392,7 +392,7 @@ void Model::flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t 
 // experts and fills the arena with the others; after a sleep, the cards cache the experts they cached when they slept.
 void Model::load_cards(bool first) {
   const auto t0 = std::chrono::steady_clock::now();
-  reader_ = std::make_unique<DirectReader>(gguf_.files(), info_.loader_threads);
+  reader_ = std::make_unique<DirectReader>(qwen_family::weight_files(gguf_, mtp_shape_), info_.loader_threads);
   struct Done {
     Model *m;
     ~Done() {
@@ -760,14 +760,6 @@ Model::~Model() {
   if (swap_bg_.joinable()) swap_bg_.join();
   if (move_bg_.joinable()) move_bg_.join();
   vm_remap_.join_for_teardown();
-}
-
-const GgufTensor &Model::src(const std::string &name) {
-  if (auto it = staged_.find(name); it != staged_.end()) return it->second.t;
-  const GgufTensor &t = gguf_.tensor(name);
-  StagedTensor x{t, aligned_buffer(DirectReader::span(t.offset, t.bytes))};
-  x.t.data = reader_->read(t.shard, t.offset, t.bytes, x.buf.get());
-  return staged_.emplace(name, std::move(x)).first->second.t;
 }
 
 void Model::load_card(Card &card) {
