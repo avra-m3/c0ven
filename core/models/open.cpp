@@ -1,5 +1,4 @@
 // open_model (api/model.h): the one place that names each architecture the core runs (ADR-0061).
-#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -13,13 +12,6 @@
 #include "models/qwen4exp/model.h"
 
 namespace engine {
-
-namespace {
-bool safetensors_path(const std::string &path) {
-  return std::filesystem::is_directory(path) || path.ends_with(".safetensors.index.json") ||
-         path.ends_with(".safetensors");
-}
-}  // namespace
 
 std::string model_key(const std::string &path) {
   if (safetensors_path(path)) {

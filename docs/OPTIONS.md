@@ -38,7 +38,7 @@ Flash-Next and Qwen4 lend unused KV memory to the expert cache unless `--determi
 cache streams, each request keeps up to 32,768 tokens of K and V in VRAM and a full copy of K and V in
 pinned host memory or [reserved huge pages](#reserved-huge-pages). For Flash-Next the host copy takes
 [13,056 bytes per token](measurements/MEMORY_BUDGET.md#kv-computed), or 13.7 GB for four 262,144-token slots.
-For an explicit image encoder, use `--engine-arg=--vision=<path>`. The path is a Qwen mmproj file or
+For an explicit image encoder, use `--engine-arg=--vision=<path>`. The path is a matching mmproj GGUF or
 [Nano's indexed checkpoint](MODEL_FILES.md#nemochonk-nano).
 See [Nano's memory placement and restrictions](MODEL_FILES.md#nemochonk-nano).
 
@@ -79,6 +79,8 @@ whole in them, reserve 27 GiB more than the arena needs, 13,824 pages of 2 MiB. 
 The pages left after that can hold streamed KV for the target model, then conversation checkpoints
 ([ADR-0093](adr/0093-hugetlb-host-pool.md)). Each must fit in full. If KV does not fit or a card cannot poll
 host flags, the pages remain available for checkpoints. The huge-page budget excludes draft KV.
+With `ENGINE_STREAM_VISION_WEIGHTS=ON` at build time, spare pages can then hold
+[image weights](DESIGN.md#6-memory). The default build keeps the encoder's ordinary allocation.
 
 The `hugetlb` row compares the plan with the load in whole huge pages. If a mapping for KV or checkpoints fails, the engine
 uses ordinary pinned memory for that buffer only if the host memory limit and `--ram-max` allow it.

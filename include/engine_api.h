@@ -58,7 +58,7 @@ typedef struct {
   uint32_t draft_max;
   float draft_min_p;           /* a draft is the request's sampler's pick from the drafter's candidates; drafting
                                   stops at one whose probability under the sampler is below this; default 0.5 */
-  const char *vision_path;     /* Qwen mmproj file or Nano indexed checkpoint; null: no images. Needs the prompt path */
+  const char *vision_path;     /* mmproj GGUF or Nano indexed checkpoint; null: no images. Needs the prompt path */
   uint32_t kv_pages;           /* the KV cache's pages of 4 cells, rounded up to a multiple of page_classes;
                                   default: slots x the context's */
   uint32_t kv_resident_cells;  /* K and V cells per slot kept in VRAM, the rest in host memory (ADR-0008 item 3);

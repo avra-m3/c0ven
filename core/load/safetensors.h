@@ -11,6 +11,12 @@
 
 namespace engine {
 
+// Directories and indexed checkpoints use the same path convention for text and image weights.
+inline bool safetensors_path(const std::string &path) {
+  return std::filesystem::is_directory(path) || path.ends_with(".safetensors.index.json") ||
+         path.ends_with(".safetensors");
+}
+
 struct TensorHeader {
   std::string dtype;
   std::vector<uint64_t> shape;

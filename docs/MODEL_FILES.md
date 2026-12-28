@@ -72,7 +72,7 @@ For GGUF files, `--model` takes the path of any shard. From that path the engine
 | --- | --- | --- |
 | The other shards | beside it, by name | - |
 | The drafter | `dflash/` beside the model when it holds `model.safetensors` and `config.json`, else the model GGUF's embedded MTP block (`nextn_predict_layers` with `blk.<layers>.nextn.*`), else `mtp/` when it holds `mtp-manifest.json`; a `dflash/` with only `dflash-manifest.json` is refused | `--engine-arg=--draft-dir=<dir-or-model-gguf>`; `--engine-arg=--no-draft` decodes without it |
-| The image encoder | the one `mmproj-*.gguf` beside the model; with two or more, none | `--engine-arg=--vision=<file>`; `--engine-arg=--no-vision` reads no images |
+| The image encoder | Qwen: the only `mmproj-*.gguf` beside the model. [Nano](#nemochonk-nano): the named companion | `--engine-arg=--vision=<path>`; `--engine-arg=--no-vision` reads no images |
 | The tokenizer and chat template | the GGUF's metadata | `--tokenizer <tokenizer.json>`, `--chat-template <chat_template.jinja>` |
 
 Without `--tokenizer`, the front end builds the tokenizer from the GGUF's vocabulary, merges and token types, with
@@ -275,11 +275,16 @@ keep these files in one directory and give `--model` the directory, the index or
 
 The [inventory](model/nemochonk_inventory.md) lists the tensors.
 
+For still images, put
+[`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf)
+beside the GGUF text model. The server loads that exact file name automatically. With either text format,
+`--engine-arg=--vision=<path>` selects a matching Pixtral GGUF projector or the indexed checkpoint.
+The [encoder](spec/MODEL_VISION.md#nano) runs on the CPU. Use `--engine-arg=--no-vision` to skip the encoder
+and its host memory allowance.
+
 - The built-in MTP layer needs two cards. Without a compatible drafter, Nano decodes one token a step.
 - `--context` is a multiple of 4 up to 131,072, which is also the default.
 - KV stays on the cards without a host copy. A checkpoint can spill to the [disk tier](CACHING.md#the-disk-tier).
-- To read still images, add `--engine-arg=--vision=/models/Nano`, with the path to the indexed checkpoint.
-  The [encoder](spec/MODEL_VISION.md#nano) runs on the CPU. Without that option the image weights stay on disk.
 - The built-in template uses Tekken v15 controls for tools and reasoning. It accepts `low`, `high` (default) and
   `max`. With [thinking disabled](API.md#reasoning-effort), the prompt sets `low` and ends in an empty
   `[THINK][/THINK]` block. This asks for an immediate answer. If the model opens another reasoning block, its

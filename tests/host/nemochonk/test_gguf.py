@@ -12,11 +12,23 @@ from gguf import GGUFWriter
 from engine.memory_plan import GIB, PlanOptions
 from engine.models.nemochonk import gguf
 from engine.models.nemochonk.gguf import Header, logical_tensors
-from engine.models.nemochonk.setup import draft_dir, open_config
+from engine.models.nemochonk.setup import draft_dir, open_config, vision_file
 from engine.models.nemochonk.tensors import LAYER_PATTERN
 from engine.safetensors import Tensor
 from frontend.tokenizer import encode
 from tests.helpers import tiny_tokenizer
+
+
+def test_published_projector_beside_gguf(tmp_path: Path):
+    model = tmp_path / "nano-00002-of-00002.gguf"
+    (tmp_path / "mmproj-other.gguf").touch()
+    assert vision_file(model) is None
+    projector = tmp_path / "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+    projector.touch()
+    assert vision_file(model) == projector
+    assert vision_file(tmp_path) is None
+    assert vision_file(tmp_path / "consolidated.safetensors.index.json") is None
+    assert vision_file(tmp_path / "model.safetensors") is None
 
 
 def test_gguf_layers_and_planes():
