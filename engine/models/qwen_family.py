@@ -502,7 +502,8 @@ def model_memory(
     draft_kv = numbers.DRAFT_WINDOW * _q8(draft_kv_cell(shapes, kv_values))
 
     widths_use = tuple(widths) if widths else parse_group_widths(os.environ.get("ENGINE_GROUPS", ""), cards)
-    head_draft = table.bytes_of(Category.HEAD) + (
+    # The core discounts only the output matrix and the drafter when it divides the layers.
+    head_draft = table.by_name()["output.weight"].nbytes + (
         (1536 * MIB if "fc.weight" in shapes else 2048 * MIB) if shapes else 0
     )
     groups = plan_groups(cards, card_vram, table.layers, head_draft, widths_use)

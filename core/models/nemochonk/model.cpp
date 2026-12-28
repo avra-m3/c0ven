@@ -1200,8 +1200,10 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       load.arena_bytes += p.host * Experts::slot_bytes;
       floor_bytes_ += p.gpu * Experts::slot_bytes / load.cards;
     }
-    for (uint32_t c = 0; c < load.cards; ++c)
-      load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], floor_bytes_, o.reserve_bytes);
+    for (uint32_t c = 0; c < load.cards; ++c) {
+      card_vram_[c] = o.card_memory(rt.cards()[c].memory);
+      load.expert_budget[c] = expert_budget(card_vram_[c], load.device_bytes[c], floor_bytes_, o.reserve_bytes);
+    }
     load.experts_per_layer /= plan.size();
     if (const auto *flag = std::getenv("NANO_AUDIT_STATE"); flag && std::strcmp(flag, "1") == 0)
       audit_before.resize(o.slots);
@@ -1412,6 +1414,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   }
   uint32_t opt_kv_pages_ = 0, kv_pages_cached_ = 0, pages_per_slot_cached_ = 0;
   uint64_t reserve_bytes_ = 0, floor_bytes_ = 0;
+  std::array<uint64_t, kMaxCards> card_vram_{};
   void elapsed(double seconds) { load.seconds = seconds; }
   DecodeReadback decode_readback() {
     if (!decode_rows) throw std::logic_error("missing Nano decode");
@@ -1859,7 +1862,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       weights.reload_device(rt);
       allocate_device(false);
       for (uint32_t c = 0; c < load.cards; ++c)
-        load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], floor_bytes_, reserve_bytes_);
+        load.expert_budget[c] = expert_budget(card_vram_[c], load.device_bytes[c], floor_bytes_, reserve_bytes_);
       asleep_ = false;
     } catch (...) {
       release_device();

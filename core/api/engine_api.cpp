@@ -1508,6 +1508,7 @@ engine_status open_engine(const engine_config *config, engine_info *info, engine
     if (config->flags & ENGINE_CONFIG_EXPERTS_SET) opt.experts_per_layer = config->experts_per_layer;
     if (config->cpu_threads) opt.cpu_threads = config->cpu_threads;
     if (config->reserve_bytes) opt.reserve_bytes = config->reserve_bytes;
+    opt.card_memory_bytes = config->card_memory_bytes;
     if (config->prompt_chunk || (config->flags & ENGINE_CONFIG_PROMPT_SET)) opt.prompt_chunk = config->prompt_chunk;
     if (config->routing_profile) opt.routing_profile = config->routing_profile;
     if (config->mtp_dir) opt.draft_dir = config->mtp_dir;
@@ -2250,7 +2251,7 @@ uint32_t engine_abi_layout(engine_abi_row *table, uint32_t cap) {
       ROW(engine_config, draft_max), ROW(engine_config, draft_min_p), ROW(engine_config, vision_path),
       ROW(engine_config, kv_pages), ROW(engine_config, kv_resident_cells), ROW(engine_config, ngram_huge_bytes),
       ROW(engine_config, kv_huge_bytes), ROW(engine_config, checkpoint_huge_bytes),
-      ROW(engine_config, huge_fallback_bytes),
+      ROW(engine_config, huge_fallback_bytes), ROW(engine_config, card_memory_bytes),
       SIZE(engine_config),
       ROW(engine_info, api_version), ROW(engine_info, cards), ROW(engine_info, slots), ROW(engine_info, max_ctx),
       ROW(engine_info, experts_per_layer), ROW(engine_info, vocab), ROW(engine_info, device_bytes),

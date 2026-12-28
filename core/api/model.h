@@ -71,6 +71,11 @@ struct Options {
   std::string draft_dir;
   // The image encoder's file (docs/spec/MODEL_VISION.md, section 1); empty: no images. Needs prompt_chunk.
   std::string vision_path;
+  uint64_t card_memory_bytes = 0;  // ceiling on each card's memory before reserve_bytes; 0: no cap
+
+  uint64_t card_memory(uint64_t reported) const {
+    return card_memory_bytes ? std::min(reported, card_memory_bytes) : reported;
+  }
 };
 
 // One kernel's share of a traced list's last run.
