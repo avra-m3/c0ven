@@ -79,7 +79,7 @@ class Staging {
   DiskBacking &backing;
   MoeTimes &t;
   std::vector<Batch> batches;
-  std::future<DiskBacking::Batch> reads;
+  Completion<DiskBacking::Batch> reads;
   void prefetch(size_t index);
   uint8_t *slot(uint32_t index, size_t i) const {
     return buffers[index]->weights + (i % 2) * StageBuffers::half * (Experts::slot_bytes / cards);

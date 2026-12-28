@@ -2,12 +2,12 @@
 #pragma once
 
 #include <chrono>
-#include <future>
 #include <memory>
 #include <span>
 #include <vector>
 
 #include "models/nemochonk/residency.h"
+#include "util/serial.h"
 
 namespace engine::nemochonk {
 
@@ -27,7 +27,7 @@ struct MissStats {
 
 class Misses {
  public:
-  // Exclusive use of two separate pools (CPU and backing's reader) until the future completes.
+  // Exclusive use of two separate pools (CPU and backing's reader) through completion.
   Misses(CpuExperts &cpu, DiskBacking &backing, bool split_host = false);
   ~Misses();
 
@@ -39,7 +39,7 @@ class Misses {
 
   // Host BF16 [rows,768] to unweighted float [rows,10,768]. Writes only submitted ranks.
   // Keep buffers alive and get the result (or read error) before the next submit.
-  std::future<MissStats> execute(const uint16_t *input, float *output);
+  Completion<MissStats> execute(const uint16_t *input, float *output);
   // Same buffers as execute. The caller services an already submitted GPU step.
   MissStats compute(const uint16_t *input, float *output);
 
@@ -49,6 +49,7 @@ class Misses {
   DiskBacking &backing_;
   bool split_host_ = false;
   std::unique_ptr<Pending> pending_;
+  SerialWorker<MissStats> worker_;
 };
 
 }  // namespace engine::nemochonk

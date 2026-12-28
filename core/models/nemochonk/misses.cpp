@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <future>
 #include <stdexcept>
 #include <utility>
 
@@ -27,7 +28,7 @@ struct Misses::Pending {
   std::vector<uint32_t> host, disk;
   uint32_t rows;
   size_t batch_size;
-  std::future<DiskBacking::Batch> reads;
+  Completion<DiskBacking::Batch> reads;
   MissStats stats;
 
   void prefetch(DiskBacking &backing, size_t first) {
@@ -110,7 +111,7 @@ struct Misses::Pending {
 
     if (!host.empty()) compute(host, {});
     for (size_t first = 0; first < disk.size();) {
-      const bool pending = reads.wait_for(Clock::duration::zero()) != std::future_status::ready;
+      const bool pending = !reads.ready();
       const auto wait = Clock::now();
       auto batch = reads.get();
       if (pending) stats.disk_wait_seconds += seconds(Clock::now() - wait);
@@ -167,8 +168,7 @@ void Misses::submit(std::span<const ResidentExpert> layer, std::span<const MissJ
 }
 
 void Misses::cancel() noexcept {
-  // Pending owns the only future from DiskBacking's std::launch::async.
-  // Its destruction joins the reader even when the projection failed first.
+  // Destroying the pending batch joins the reader even when the projection failed first.
   pending_.reset();
 }
 
@@ -178,17 +178,17 @@ MissStats Misses::compute(const uint16_t *input, float *output) {
   return work->run(cpu_, backing_, input, output, split_host_);
 }
 
-std::future<MissStats> Misses::execute(const uint16_t *input, float *output) {
+Completion<MissStats> Misses::execute(const uint16_t *input, float *output) {
   if (!pending_) throw std::logic_error("Nano misses not submitted");
   if (pending_->host.empty() && pending_->disk.empty()) {
     pending_.reset();
     std::promise<MissStats> ready;
     ready.set_value(MissStats{});
-    return ready.get_future();
+    return Completion<MissStats>(ready.get_future());
   }
   if (!input || !output) throw std::invalid_argument("missing Nano host buffers");
-  return std::async(std::launch::async, [work = std::move(pending_), &cpu = cpu_, &backing = backing_,
-                                        input, output, split_host = split_host_]() mutable {
+  return worker_.submit([work = std::move(pending_), &cpu = cpu_, &backing = backing_,
+                         input, output, split_host = split_host_]() mutable {
     // Join any outstanding prefetch before publishing a CPU exception to the caller.
     auto p = std::move(work);
     return p->run(cpu, backing, input, output, split_host);

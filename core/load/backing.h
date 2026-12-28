@@ -4,11 +4,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <future>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <vector>
+
+#include "util/serial.h"
 
 namespace engine {
 
@@ -56,9 +57,9 @@ class DiskBacking {
     double seconds;  // worker time from submission to completion, excluding any wait by the consumer
     std::chrono::steady_clock::time_point begin, end;
   };
-  // Issue one batch of misses ahead of use, in input order. The reader's pool must be idle
-  // and both reader and backing must live until get(). Each result owns its slot through completion.
-  std::future<Batch> prefetch(std::vector<std::vector<DiskSpan>> requests);
+  // Issue one batch of misses in input order. Until the result is collected or discarded, keep
+  // the backing and reader alive and give the batch exclusive use of the reader's pool.
+  Completion<Batch> prefetch(std::vector<std::vector<DiskSpan>> requests);
 
  private:
   std::span<const uint8_t> read(const DiskSpan &span, uint8_t *dst);
@@ -68,6 +69,7 @@ class DiskBacking {
   const Unpack unpack_;
   std::vector<std::shared_ptr<Slot>> slots_;
   std::mutex claim_;
+  SerialWorker<Batch> worker_;
 };
 
 }  // namespace engine
