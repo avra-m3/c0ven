@@ -400,7 +400,9 @@ void test_row_images() {
   auto opener = [](const std::string &, const Options &o) -> std::unique_ptr<Model> {
     return std::make_unique<RowModel>(o);
   };
-  EXPECT(open_engine(&c, nullptr, &e, opener) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
+  engine_info info{};
+  EXPECT(open_engine(&c, &info, &e, opener) == ENGINE_OK, "open: %s", engine_last_error(nullptr));
+  EXPECT(info.image_patch_bytes == 588 && info.image_merge == 2, "encoder patch layout");
   std::vector<uint8_t> pixels(4 * 4 * 588);
   const engine_image im{1, 4, 4, 1, pixels.data()};
   admit(e, 0, {1, 10, 10, 12, 10, 10, 13}, 1);
@@ -435,7 +437,14 @@ void test_multi_card_abi() {
 
   fake_cards = ENGINE_MAX_CARDS;
   engine_info info{};
-  EXPECT(open_engine(&c, &info, &e, open_fake) == ENGINE_OK, "open 8 cards: %s", engine_last_error(nullptr));
+  c.card_memory_bytes = 12ull << 30;
+  auto limited = [](const std::string &path, const Options &o) {
+    EXPECT(o.card_memory(16ull << 30) == 12ull << 30, "large card was not capped");
+    EXPECT(o.card_memory(10ull << 30) == 10ull << 30, "small card lost capacity");
+    EXPECT(o.reserve_bytes == 1ull << 30, "memory cap changed the default reserve");
+    return open_fake(path, o);
+  };
+  EXPECT(open_engine(&c, &info, &e, limited) == ENGINE_OK, "open 8 cards: %s", engine_last_error(nullptr));
   EXPECT(info.api_version == ENGINE_API_VERSION && info.cards == ENGINE_MAX_CARDS, "info cards=%u", info.cards);
   for (uint32_t i = 0; i < ENGINE_MAX_CARDS; i++) {
     EXPECT(info.device_bytes[i] == (uint64_t)(i + 1) * 1024, "device_bytes[%u]", i);

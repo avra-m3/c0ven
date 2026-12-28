@@ -24,12 +24,12 @@ int main() {
   meta["tokenizer.ggml.tokens"] = std::vector<std::string>{"a", "<|image_pad|>", "b", "<|video_pad|>"};
   const ImageShape f = engine::qwen4exp::image_shape_of(meta);
   EXPECT(f.image_token == 1 && f.video_token == 3, "the file's image and video tokens");
-  EXPECT(f.patch_bytes == 768 && f.merge == 2, "16-pixel RGB patches merged 2 x 2");
+  EXPECT(f.patch_bytes == 0, "the text model alone has no patch size");
   meta["tokenizer.ggml.tokens"] = std::vector<std::string>{"a", "<|image_pad|>"};
   EXPECT(engine::qwen4exp::image_shape_of(meta).video_token == kNoToken, "no video token");
 
   // Flash-Next's file: <|image_pad|> 248,056 and <|video_pad|> 248,057.
-  const ImageShape q{248056, 248057, f.patch_bytes, f.merge};
+  const ImageShape q{248056, 248057, 768, 2};
   EXPECT(engine::shared::kDraftMaxLayer == 3, "the draft layer's default drafts a round");
   EXPECT(engine::shared::kDraftMaxCap == 7, "the most drafts a round: a window's rows but one");
 

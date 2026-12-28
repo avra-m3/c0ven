@@ -33,7 +33,7 @@ bool throws(const std::string &text) {
 // does not.
 std::string config(const std::string &hidden) {
   return R"({"architectures": ["DFlash2DraftModel"], "dflash_config": {"block_size": 8, "conv_group_size": 16,
-    "conv_kernel_size": 2, "mask_token_id": 248077, "selector_rank": 256, "target_layer_ids": [5, 15, 25, 35, 45]},
+    "conv_kernel_size": 2, "mask_token_id": 248077, "target_layer_ids": [5, 15, 25, 35, 45]},
     "head_dim": 128, "hidden_size": )" + hidden + R"(, "intermediate_size": 7680,
     "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8, "pad_token_id": null,
     "rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 10000, "rope_type": "default"},
@@ -117,7 +117,7 @@ int main() {
   }
   {
     write("config.json", config("4096"));
-    expect_throws([&] { engine::qwen4exp::read_df_config(dir.string()); }, "a hidden size other than the build's");
+    EXPECT(engine::qwen4exp::read_df_config(dir.string()).shape.embd == 4096, "hidden size from config");
 
     // Strict object lookup and exact integer validation (no flattening, no null stripping, no truncation).
     write("config.json", R"({"dflash_config": {"block_size": 8, "conv_group_size": 16,
@@ -126,7 +126,7 @@ int main() {
       "num_attention_heads": 32, "num_hidden_layers": 5, "num_key_value_heads": 8,
       "rms_norm_eps": 1e-06, "rope_parameters": {"rope_theta": 10000, "hidden_size": 2560},
       "sliding_window": 2048})");
-    expect_throws([&] { engine::qwen4exp::read_df_config(dir.string()); }, "shadowed hidden_size in rope_parameters");
+    EXPECT(engine::qwen4exp::read_df_config(dir.string()).shape.embd == 2048, "ignore shadowed hidden_size");
 
     write("config.json", R"({"dflash_config": {"block_size": 8, "conv_group_size": 16,
       "conv_kernel_size": 2, "mask_token_id": 248077, "target_layer_ids": [5, 15, null, 25, 35, 45]},
@@ -177,6 +177,22 @@ int main() {
     expect_throws([&] { engine::qwen4exp::read_df_config(dir.string()); }, "qwen4exp rejects is_causal: true");
   }
   {
+    write("config.json", config("2560"));
+    const auto plain = engine::shared::read_dflash_config(dir.string()).shape;
+    auto selected = plain;
+    selected.selector_rank = 1;
+    selected.selector_top_k = 2;
+    selected.target_vocab = 3;
+    const std::string hdr = R"({"candidate_selector.predecessor_codebook":{"dtype":"BF16","shape":[3,1],"data_offsets":[0,6]},
+      "candidate_selector.successor_codebook.weight":{"dtype":"BF16","shape":[3,1],"data_offsets":[6,12]},
+      "candidate_selector.hidden_projection.weight":{"dtype":"BF16","shape":[1,2560],"data_offsets":[12,5132]}})";
+    write_st(hdr, std::vector<char>(5132));
+    using engine::shared::DflashFile;
+    EXPECT(DflashFile(dir.string(), selected).tensor("candidate_selector.successor_codebook", 3).size() == 3,
+           "selector codebook alias");
+    expect_throws([&] { DflashFile file(dir.string(), plain); }, "selector without config");
+    write_st("{}", {});
+    expect_throws([&] { DflashFile file(dir.string(), selected); }, "missing selector");
     // FD lifetime on rejected empty header and transposed projection.
     const int fds_before = open_fds();
     write("model.safetensors", "");

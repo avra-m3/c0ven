@@ -18,7 +18,7 @@ from PIL import UnidentifiedImageError
 import protocol
 
 PATCH = protocol.IMAGE_LAYOUT.side
-FACTOR = 32
+FACTOR = protocol.IMAGE_LAYOUT.factor
 """The patch size times the merge size: an image's sides are multiples of it."""
 MIN_PIXELS = 65_536
 """`preprocessor_config.json`'s `shortest_edge`, which is a pixel count."""
@@ -34,17 +34,18 @@ class ImageError(ValueError):
 @dataclass(frozen=True, slots=True)
 class PromptImage:
     """An image, or a video's frame pair, of the prompt: its tokens start at `first`; `pixels` holds grid_h x grid_w
-    patches of `frames` x the model's bytes per patch."""
+    patches of `frames` x the model's bytes per patch. Each token covers a square of `merge` patches per side."""
 
     first: int
     grid_h: int
     grid_w: int
     pixels: bytes = field(repr=False)
     frames: int = 1
+    merge: int = 2
 
     @property
     def tokens(self) -> int:
-        return (self.grid_h // 2) * (self.grid_w // 2)
+        return (self.grid_h // self.merge) * (self.grid_w // self.merge)
 
 
 def decode_data_url(url: str, media: str, article: str, plural: str) -> bytes:
@@ -69,29 +70,31 @@ def from_base64(data: str) -> bytes:
         raise ImageError("the image's base64 does not decode") from None
 
 
-def smart_resize(height: int, width: int, max_pixels: int, min_pixels: int = MIN_PIXELS) -> tuple[int, int]:
-    """The processor's size rule (spec/MODEL_VISION.md, section 2.1), with factor 32."""
+def smart_resize(
+    height: int, width: int, max_pixels: int, min_pixels: int = MIN_PIXELS, factor: int = FACTOR
+) -> tuple[int, int]:
+    """The processor's size rule (spec/MODEL_VISION.md, section 2.1), with `factor` pixels per merged side."""
     if max(height, width) / min(height, width) > 200:
         raise ImageError(f"an image's sides may differ at most 200 times, not {height} x {width}")
-    h = max(FACTOR, round(height / FACTOR) * FACTOR)
-    w = max(FACTOR, round(width / FACTOR) * FACTOR)
+    h = max(factor, round(height / factor) * factor)
+    w = max(factor, round(width / factor) * factor)
     if h * w > max_pixels:
         beta = math.sqrt(height * width / max_pixels)
-        h = max(FACTOR, math.floor(height / beta / FACTOR) * FACTOR)
-        w = max(FACTOR, math.floor(width / beta / FACTOR) * FACTOR)
+        h = max(factor, math.floor(height / beta / factor) * factor)
+        w = max(factor, math.floor(width / beta / factor) * factor)
     elif h * w < min_pixels:
         beta = math.sqrt(min_pixels / (height * width))
-        h = math.ceil(height * beta / FACTOR) * FACTOR
-        w = math.ceil(width * beta / FACTOR) * FACTOR
+        h = math.ceil(height * beta / factor) * factor
+        w = math.ceil(width * beta / factor) * factor
     return h, w
 
 
-def patches(rgb: np.ndarray, side: int = PATCH) -> bytes:
-    """An H x W x 3 uint8 image as row-major merge windows of four row-major patches, each channel, row, column.
-    Both sizes must be multiples of twice the patch side, in pixels."""
+def patches(rgb: np.ndarray, side: int = PATCH, merge: int = 2) -> bytes:
+    """An H x W x 3 uint8 image as row-major merge windows of row-major patches, each channel, row, column.
+    Both sizes must be multiples of `merge * side` pixels."""
     height, width, _ = rgb.shape
     gh, gw = height // side, width // side
-    blocks = rgb.reshape(gh // 2, 2, side, gw // 2, 2, side, 3)  # R, dr, y, C, dc, x, channel
+    blocks = rgb.reshape(gh // merge, merge, side, gw // merge, merge, side, 3)  # R, dr, y, C, dc, x, channel
     return np.ascontiguousarray(blocks.transpose(0, 3, 1, 4, 6, 2, 5)).tobytes()
 
 
@@ -160,16 +163,18 @@ def prepare(
         if (rgb.height, rgb.width) != (h, w):
             data = _area(data, h, w)
         return h // layout.side, w // layout.side, patches(data, layout.side)
-    h, w = smart_resize(rgb.height, rgb.width, max_tokens * FACTOR * FACTOR)
+    factor = layout.factor
+    h, w = smart_resize(rgb.height, rgb.width, max_tokens * factor**2, factor=factor)
     # The minimum can push a small limit over: the longer side gives way.
-    while (h // FACTOR) * (w // FACTOR) > max_tokens:
+    while (h // factor) * (w // factor) > max_tokens:
         if h >= w:
-            h -= FACTOR
+            h -= factor
         else:
-            w -= FACTOR
+            w -= factor
     if (rgb.height, rgb.width) != (h, w):
         rgb = rgb.resize((w, h), PILImage.Resampling.BICUBIC)
-    return h // PATCH, w // PATCH, patches(np.asarray(rgb, dtype=np.uint8))
+    data = patches(np.asarray(rgb, dtype=np.uint8), layout.side, layout.merge)
+    return h // layout.side, w // layout.side, data
 
 
 def expand(
@@ -180,10 +185,11 @@ def expand(
     pairs: Sequence[tuple[int, int, bytes]] = (),
     *,
     row_ends: tuple[int, int] | None = None,
+    merge: int = 2,
 ) -> tuple[list[int], list[PromptImage]]:
     """The prompt with each image's one pad token repeated once per token of the image, and each frame pair's one
     video pad likewise, and where each starts, in prompt order. `row_ends` adds a separator token after each row
-    of merged patches and an end token instead after the last. Raise ImageError for missing or extra places."""
+    of `merge` by `merge` windows and an end token after the last. Raise ImageError for missing or extra places."""
     pads = [i for i, t in enumerate(ids) if t == pad_id]
     if len(pads) != len(images):
         raise ImageError(f"the rendered prompt has {len(pads)} image places for {len(images)} images")
@@ -199,13 +205,13 @@ def expand(
     start = 0
     for at, pad, frames, (gh, gw, pixels) in places:
         out.extend(ids[start:at])
-        im = PromptImage(len(out), gh, gw, pixels, frames)
+        im = PromptImage(len(out), gh, gw, pixels, frames, merge)
         if row_ends is None:
             out.extend([pad] * im.tokens)
         else:
-            for row in range(gh // 2):
-                out.extend([pad] * (gw // 2))
-                out.append(row_ends[1] if row + 1 == gh // 2 else row_ends[0])
+            for row in range(gh // merge):
+                out.extend([pad] * (gw // merge))
+                out.append(row_ends[1] if row + 1 == gh // merge else row_ends[0])
         placed.append(im)
         start = at + 1
     out.extend(ids[start:])

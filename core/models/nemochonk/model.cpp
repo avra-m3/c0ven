@@ -28,7 +28,6 @@
 #include "models/shared/mxfp4_head.h"
 #include "models/nemochonk/checkpoints.h"
 #include "models/nemochonk/dflash.h"
-#include "models/nemochonk/dflash_shape.h"
 #include "models/nemochonk/experts.h"
 #include "models/nemochonk/ffn.h"
 #include "models/nemochonk/gemm.h"
@@ -635,7 +634,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       record([&](ze::List &q, Lane &d, const Connections &h) {
         h.read(q, n, d.residual, "wide_residual_readout", "norm", d.collapsed, d.norm);
         if (dflash_)
-          dflash_->capture(q, h.card, Dflash::taps.back(), d.norm, n, uint32_t(offset));
+          dflash_->capture(q, h.card, (uint32_t)pattern.size(), d.norm, n, uint32_t(offset));
         else
           q.copy(d.target + offset * E, d.norm, n * hidden_bytes);
       });
@@ -1177,9 +1176,9 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (!weights.draft_experts.empty()) history.resize(o.slots);
     serve_draft = !o.draft_dir.empty();
     if (serve_draft && !draft) {
-      dflash_ = std::make_unique<Dflash>(rt, lib, weights, o);
-      drafter_ = std::make_unique<shared::DflashDrafter>(*dflash_, o.slots, o.max_ctx, V, Dflash::taps,
-                                                         shared::DfFeature::attention_input, 0.5, Dflash::window);
+      dflash_ = std::make_unique<Dflash>(rt, lib, weights, o, pattern, E, V);
+      drafter_ = std::make_unique<shared::DflashDrafter>(*dflash_, o.slots, o.max_ctx, V, dflash_->taps(),
+                                                         shared::DfFeature::attention_input, 0.5, dflash_->window());
     } else if (serve_draft) {
       // Nano::publish() already fills non-terminal prompt pairs, and mapped pages bound each slot.
       shared::MtpPolicy policy{};
@@ -1203,8 +1202,10 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       load.arena_bytes += p.host * Experts::slot_bytes;
       floor_bytes_ += p.gpu * Experts::slot_bytes / load.cards;
     }
-    for (uint32_t c = 0; c < load.cards; ++c)
-      load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], floor_bytes_, o.reserve_bytes);
+    for (uint32_t c = 0; c < load.cards; ++c) {
+      card_vram_[c] = o.card_memory(rt.cards()[c].memory);
+      load.expert_budget[c] = expert_budget(card_vram_[c], load.device_bytes[c], floor_bytes_, o.reserve_bytes);
+    }
     load.experts_per_layer /= plan.size();
     if (const auto *flag = std::getenv("NANO_AUDIT_STATE"); flag && std::strcmp(flag, "1") == 0)
       audit_before.resize(o.slots);
@@ -1417,6 +1418,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   }
   uint32_t opt_kv_pages_ = 0, kv_pages_cached_ = 0, pages_per_slot_cached_ = 0;
   uint64_t reserve_bytes_ = 0, floor_bytes_ = 0;
+  std::array<uint64_t, kMaxCards> card_vram_{};
   void elapsed(double seconds) { load.seconds = seconds; }
   DecodeReadback decode_readback() {
     if (!decode_rows) throw std::logic_error("missing Nano decode");
@@ -1863,7 +1865,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       weights.reload_device(rt);
       allocate_device(false);
       for (uint32_t c = 0; c < load.cards; ++c)
-        load.expert_budget[c] = expert_budget(rt.cards()[c].memory, load.device_bytes[c], floor_bytes_, reserve_bytes_);
+        load.expert_budget[c] = expert_budget(card_vram_[c], load.device_bytes[c], floor_bytes_, reserve_bytes_);
       asleep_ = false;
     } catch (...) {
       release_device();
@@ -1896,7 +1898,7 @@ static std::unique_ptr<Nano> build(const Json &params, const Options &opt, bool 
   std::vector<uint32_t> counts;
   const auto &pattern = w.shape.pattern;
   if (!draft && !opt.draft_dir.empty() &&
-      (w.shape.vocab_size != nano_dflash.target_vocab || pattern != target_params().at("hybrid_layer_pattern").string))
+      (w.shape.vocab_size != ModelShape{}.vocab_size || pattern != target_params().at("hybrid_layer_pattern").string))
     throw std::invalid_argument("Nano DFlash requires its trained layer schedule and vocabulary");
   for (uint32_t i = 0; i < pattern.size(); ++i) {
     if (pattern[i] != 'E') continue;

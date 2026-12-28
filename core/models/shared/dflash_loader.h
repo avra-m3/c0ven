@@ -28,9 +28,14 @@ struct DflashShape {
   float rms_norm_eps;
   uint32_t target_vocab = 0, target_layers = 0;  // optional exact target geometry
 
+  uint32_t selector_rank = 0, selector_top_k = 0;
+
   uint32_t feat_dim() const { return layers * embd; }
   uint32_t kp_dim() const { return 2 * conv_kernel_size * (embd / conv_group_size); }
   uint32_t conv_base_elements() const { return 4 * embd; }
+  uint32_t splits() const;
+  uint32_t ring_len() const { return splits() * (head_dim / 2); }
+  uint32_t tile_heads() const;
   void validate() const;
   void validate_cards(uint32_t cards) const;
 };
@@ -43,7 +48,7 @@ struct DflashConfig {
   std::string tap_mode;
 };
 
-// Reads published DFlash 2 model.safetensors tensors by byte range without loading unused candidate-selector weights.
+// Reads published DFlash 2 model.safetensors tensors by byte range.
 class DflashFile {
  public:
   explicit DflashFile(const std::string &dir, const DflashShape &expected);
@@ -85,8 +90,8 @@ DraftDirKind classify_draft_dir(const std::string &dir);
 // True when `dir` holds published model.safetensors and config.json; throws on legacy split or partial DFlash dirs.
 bool is_dflash_dir(const std::string &dir);
 
-// Validate config.json against the compiled drafter geometry and return parsed runtime values.
-DflashConfig read_dflash_config(const std::string &dir, const DflashShape &expected);
+// Read the drafter geometry, taps and mask from config.json. The target checks its own readout contract.
+DflashConfig read_dflash_config(const std::string &dir);
 
 std::vector<uint16_t> read_dflash_tensor(const std::string &dir, const std::string &name, size_t elements,
                                          const DflashShape &expected);

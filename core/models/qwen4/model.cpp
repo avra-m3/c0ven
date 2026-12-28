@@ -131,8 +131,8 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     copy_2d_arena_ = copy_2d_arena_ && rt_->cards()[c].copy_2d_arena;
   }
   lib_ = std::make_unique<ze::Library>(*rt_);
-  layer_module_ = shape_.expert_module("", shape_.experts);
-  prompt_module_ = shape_.expert_module("prompt", shape_.experts);
+  layer_module_ = shape_.module("");
+  prompt_module_ = shape_.module("prompt");
   // The copy engines read an anonymous arena through a userptr binding of each copy's source (ADR-0035, item 2), which
   // needs no shared system USM. Out of fault mode (ADR-0037) the cards report none: 0x0 here.
   for (uint32_t c = 0; c < ncards_ && opt_.anon_arena; c++)
@@ -140,7 +140,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
                  rt_->cards()[c].shared_system);
   uint64_t head_draft = gguf_.tensor("output.weight").bytes;
   if (!opt_.draft_dir.empty()) head_draft += dflash ? (1536ull << 20) : (2048ull << 20);
-  const bool any_no_p2p_pair = place_groups(*rt_, *lib_, shape_.layers, shape_.attn_layers(), head_draft);
+  const bool any_no_p2p_pair = place_groups(*rt_, *lib_, shape_.layers, shape_.attn_layers(), head_draft, opt_);
   if (mtp_shape_) mtp_split_ = mtp_shape_->split(last_width());
   if (const auto bad = split_mismatches(shape_, gguf_.tensors(), page_classes_); !bad.empty())
     throw std::runtime_error(path + ": this file does not split over " + std::to_string(page_classes_) + " cards: " +
@@ -170,7 +170,6 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   info_.ngram_huge_bytes = ngram_->huge_bytes();
   if (!info_.ngram_in_ram) info_.ngram_read_us = ngram_->read_latency_us();
   for (uint32_t c = 0; c < ncards_; c++) info_.copy_bytes_per_s[c] = measure_copy(c);
-  events_ = std::make_unique<ze::EventPool>(*rt_, handoff_ev(0) + ncards_ + DF_LAYERS);
 
   plan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
   std::memset(plan_, 0, sizeof(StepPlan));
@@ -231,6 +230,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
       phandoff_host_ = static_cast<float *>(rt_->alloc_host((size_t)tmax_ * shape_.hc_dim() * 4));
   }
   if (dflash) init_dflash();
+  events_ = std::make_unique<ze::EventPool>(*rt_, handoff_ev(0) + ncards_ + dfc_.shape.layers);
   if (mtp_shape_) {
     mplan_ = static_cast<StepPlan *>(rt_->alloc_host(sizeof(StepPlan)));
     std::memset(mplan_, 0, sizeof(StepPlan));
@@ -249,7 +249,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   if (df_on_)
     drafter_ = std::make_unique<shared::DflashDrafter>(
         static_cast<DflashPasses &>(*this), opt_.slots, opt_.max_ctx, shape_.vocab, dfc_.attention_inputs,
-        shared::DfFeature::attention_input, 0.5, DF_WINDOW);
+        shared::DfFeature::attention_input, 0.5, dfc_.shape.sliding_window);
   else if (mtp_shape_)
     drafter_ = std::make_unique<shared::MtpDrafter>(static_cast<MtpPasses &>(*this), opt_.slots, opt_.max_ctx,
                                                     shape_.vocab);
@@ -392,7 +392,7 @@ void Model::flush_dec_kv(uint32_t dev, uint32_t l, const StepIn *rows, uint32_t 
 // experts and fills the arena with the others; after a sleep, the cards cache the experts they cached when they slept.
 void Model::load_cards(bool first) {
   const auto t0 = std::chrono::steady_clock::now();
-  reader_ = std::make_unique<DirectReader>(gguf_.files(), info_.loader_threads);
+  reader_ = std::make_unique<DirectReader>(qwen_family::weight_files(gguf_, mtp_shape_), info_.loader_threads);
   struct Done {
     Model *m;
     ~Done() {
@@ -762,14 +762,6 @@ Model::~Model() {
   vm_remap_.join_for_teardown();
 }
 
-const GgufTensor &Model::src(const std::string &name) {
-  if (auto it = staged_.find(name); it != staged_.end()) return it->second.t;
-  const GgufTensor &t = gguf_.tensor(name);
-  StagedTensor x{t, aligned_buffer(DirectReader::span(t.offset, t.bytes))};
-  x.t.data = reader_->read(t.shard, t.offset, t.bytes, x.buf.get());
-  return staged_.emplace(name, std::move(x)).first->second.t;
-}
-
 void Model::load_card(Card &card) {
   const uint32_t C = card.C, c = card.c;
   card.nkh = shape_.gdn_kh / C;
@@ -1116,7 +1108,7 @@ void Model::load_experts(bool first) {
   const uint32_t ng = ngroups();
   std::vector<uint64_t> budget(ng, UINT64_MAX);
   for (auto &card : cards_) {
-    const uint64_t total = rt_->cards()[card->dev].memory;
+    const uint64_t total = card_vram_[card->dev];
     const uint64_t maps = 2 * (uint64_t)(card->l1 - card->l0) * shape_.experts * 4;
     const uint64_t used = rt_->device_bytes(card->dev) + maps;
     const uint64_t free = total > used + opt_.reserve_bytes ? total - used - opt_.reserve_bytes : 0;
@@ -1361,11 +1353,11 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
   }
   if (df_on_ && card.last() && ngroups() > 1) {
     std::vector<ze_event_handle_t> taps;
-    for (uint32_t k = 0; k < DF_LAYERS; k++)
+    for (uint32_t k = 0; k < dfc_.shape.layers; k++)
       if (dfc_.attention_inputs[k] < card.l0) taps.push_back((*events_)[df_tap_ev(k)]);
     if (!taps.empty()) {
       for (ze_event_handle_t e : taps) L.wait({e});
-      L.copy(card.df->feat, df_feat_host_, (size_t)W * DF_FEAT * 2);
+      L.copy(card.df->feat, df_feat_host_, (size_t)W * dfc_.shape.feat_dim() * 2);
     }
   }
   bool normed = false;  // the layer's first norm done by the exchange before it
@@ -1386,10 +1378,10 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     }
     hc_mix(Ly.hc_norm[0], Ly.hc_down[0], Ly.hc_up[0], card.inj[0], normed);
     // Qwen4's drafter taps the following block's mixed input, already rounded to BF16.
-    for (uint32_t k = 0; df_on_ && k < DF_LAYERS; k++) {
+    for (uint32_t k = 0; df_on_ && k < dfc_.shape.layers; k++) {
       if (l != dfc_.attention_inputs[k] || (!card.last() && c)) continue;
       auto *dst = card.last() ? card.df->feat : df_feat_host_;
-      L.launch(kernel(dev, shape_.module("dflash"), "df_feat"), {card.xbf16, k, plan, dst},
+      L.launch(kernel(dev, shape_.module("dflash"), "df_feat"), {card.xbf16, k, plan, dst, dfc_.shape.feat_dim()},
                shape_.embd / DF_FEAT_TILE, W, 1, 64, 1, 1, card.last() ? nullptr : (*events_)[df_tap_ev(k)]);
     }
     float *p1 = ex1_ + l * ex_layer + (size_t)c * STEP_MAX_ROWS * shape_.embd;
@@ -1488,11 +1480,11 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     // once for all of them.
     L.together(true);
     if (!Ly.cache)
-      L.launch(q4("router"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan}, W, 1, 1,
-               lib_->arch(dev).vector_sg);
+      L.launch(q4("router"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan,
+                              shape_.experts}, W, 1, 1, lib_->arch(dev).vector_sg);
     else
       L.launch(q4("router_group"), {card.rl, Ly.slot_map, card.x, card.ids, card.w, card.slots, nmiss, jobs, plan,
-                                    card.groups, card.ngroups}, 1, 1, 1, group_wg(W));
+                                    card.groups, card.ngroups, shape_.experts}, 1, 1, 1, group_wg(W));
     L.launch(q4("swiglu_a8"), {card.shg, card.shu, card.ff, plan, card.sha8}, (card.ff / 32 + 3) / 4, W, 1, 64);
     L.together(false);
     const bool layer_split = host_events && mi < miss_layers_.size() && miss_layers_[mi] == l;
@@ -1536,11 +1528,11 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     float *p2 = ex2_ + l * ex_layer + (size_t)c * STEP_MAX_ROWS * shape_.embd;
     const float *cpu = c == 0 ? cpu_y_ + (size_t)l * STEP_MAX_ROWS * shape_.embd : nullptr;
     if (peer) {
-      L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, xp_block(card, 1)},
-               shape_.embd / 64, W, 1, 64);
+      L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, xp_block(card, 1),
+                                   shape_.experts}, shape_.embd / 64, W, 1, 64);
       send_peer(1, l, C);
     } else {
-      L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, p2},
+      L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, cpu, nmiss, plan, p2, shape_.experts},
                shape_.embd / 64, W, 1, 64, 1, 1, (*events_)[ev(l, C + c)]);
     }
     // The next layer's first norm with this combine, but before layer 1 (PLE) or a group boundary.
@@ -1621,7 +1613,7 @@ void Model::promote_terminal() {
       }
     }
     if (card->holds(1)) move(card->N, shape_.hc_dim());
-    if (card->df) move(card->df->feat, DF_FEAT);
+    if (card->df) move(card->df->feat, dfc_.shape.feat_dim());
   }
   for (auto &card : cards_) card->up->synchronize();
   plan_->rows[dst].token = leaf.token;
