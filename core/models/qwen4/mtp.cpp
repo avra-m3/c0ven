@@ -5,6 +5,7 @@
 
 #include "ggml.h"
 #include "models/qwen4/model_impl.h"
+#include "models/shared/decode_exchange.h"
 
 namespace engine::qwen4 {
 
@@ -91,10 +92,11 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
     uint8_t *no_a8 = nullptr;
     L.launch(q4("attn_merge"), {card.Q, split.nq, card.ncells, pr, card.att, card.o, no_a8}, split.nq, Wr, 1,
              s.head_dim);
-    float *p1 = mex1_ + (size_t)c * STEP_MAX_ROWS * E;
+    const shared::DecodeGroup group{c, C};
+    const auto p1 = group.staged(card.yo, mex1_, 0, (size_t)STEP_MAX_ROWS * E, (*mevents_)[c]);
     to_bf16(card.o, split.nq * s.head_dim, nrest, card.xb16, Wr);
-    bf16mv(W, M.o, E, split.nq * s.head_dim, card.xb16, nrest, p1, (*mevents_)[0 * C + c]);
-    exchange(0, mex1_, card.inj[0] + s.hc_lr);
+    bf16mv(W, M.o, E, split.nq * s.head_dim, card.xb16, nrest, p1.output, p1.signal());
+    exchange(0, p1.rows, card.inj[0] + s.hc_lr);
     // The MoE block: every expert on the cards.
     hc_mix(M.hc_norm[1], M.hc_down[1], M.hc_up[1], card.inj[1], lw, pr, Wr);
     bf16mv(W, M.router, s.experts + 1, E, card.xbf16, nrest, card.rl);
@@ -122,11 +124,11 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
     L.launch(q4("swiglu_rows"), {card.shg, card.shu, split.ff, pr, card.shh}, (split.ff + 63) / 64, Wr, 1, 64);
     to_bf16(card.shh, split.ff, nrest, card.xb16, Wr);
     bf16mv(W, M.sh_down, E, split.ff, card.xb16, nrest, card.s);
-    float *p2 = mex2_ + (size_t)c * STEP_MAX_ROWS * E;
+    const auto p2 = group.staged(card.yo, mex2_, 0, (size_t)STEP_MAX_ROWS * E, (*mevents_)[C + c]);
     const float *nocpu = nullptr;
-    L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, nocpu, nmiss, pr, p2, s.experts},
-             E / 64, Wr, 1, 64, 1, 1, (*mevents_)[1 * C + c]);
-    exchange(1, mex2_, card.inj[1] + s.hc_lr);
+    L.launch(q4("moe_combine"), {card.y, card.w, card.slots, card.s, card.rl, nocpu, nmiss, pr, p2.output, s.experts},
+             E / 64, Wr, 1, 64, 1, 1, p2.signal());
+    exchange(1, p2.rows, card.inj[1] + s.hc_lr);
     // The MTP's own final mixer, then the main head (step 5), from its residual R (kept for the next draft step).
     hc_mix(M.mx_norm, M.mx_down, M.mx_up, card.lr, s.hc_lr, pr, Wr);
     matvec(L, card, card.head, card.xa8, card.logits, Wr, nrest);
