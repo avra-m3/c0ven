@@ -418,12 +418,19 @@ __kernel void to_bf16_rows(__global const float *x, uint x_stride, uint K, __glo
   xb[(ulong)t * K + i] = f32_to_bf16(x[(ulong)t * x_stride + i]);
 }
 
+// Each K slice owns every ksplit-th output row. The order of the dot products for one row stays fixed.
+static inline float mv_sum(__local float red[][8][16], uint m, uint col, uint ksplit) {
+  float v = 0.0f;
+  __attribute__((opencl_unroll_hint(4))) for (uint q = 0; q < ksplit; q++) v += red[q][m][col];
+  return v;
+}
+
 // y[t * y_stride + n] = post(scale * W[n] . xb[t]) on the XMX units, t < *ntok <= STEP_ROWS; post (mode as
 // matvec_bf16_ks) applies to n < post_rows, whose values also go to yb as bf16 (rows post_rows apart) when yb is set.
 // xb: bf16 rows of K (to_bf16_rows), read in tiles of 8 rows up to the tile that holds row *ntok - 1; the block reads'
 // height is *ntok, so the last tile's rows past it come as zeros without a read of memory
 // (docs/measurements/MEASUREMENTS.md#2026-11-11-products-read-the-steps-rows). W: N rows ldw apart. W, xb 64-byte
-// aligned; K, ldw multiples of 32. Groups ceil(N / 16), 16 ksplit (ksplit <= 64, K / ksplit a multiple of 16);
+// aligned; K, ldw multiples of 32. Groups ceil(N / 16), 16 ksplit (ksplit <= 16, K / ksplit a multiple of 16);
 // ksplit sub-groups (or pairs on 8-lane XMX) reduce in order. A tile's sums do not depend on the tiles after it.
 #define MV_TILES (STEP_ROWS / 8)
 #define MV_HALVES (16 / XMX_LANES)
@@ -475,28 +482,24 @@ REQD_XMX_SG __kernel void mv_xmx_bf16(__global const ushort *W, uint N, uint K, 
     }
   }
   const uint n = n0 + lane, col = ch * XMX_LANES + lane;
-  // After the last tile's sums are in red, only kq == 0 has work left: the others leave so their threads can run
-  // other work-groups. Between tiles, red is read in full before the next tile's sums overwrite it.
+  // Each tile must finish reading red before the next tile overwrites it.
   __attribute__((opencl_unroll_hint)) for (uint t = 0; t < MV_TILES; t++) {
     if (t >= tiles) break;
     float r[8];
     vstore8(acc[t], 0, r);
     for (uint m = 0; m < 8; m++) red[kq][m][col] = r[m];
     barrier(CLK_LOCAL_MEM_FENCE);
-    if (kq != 0 && t + 1 == tiles) return;
-    if (kq == 0)
-      for (uint m = 0; m < 8 && 8 * t + m < ntok; m++) {
-        const uint row = 8 * t + m;
-        float v = 0.0f;
-        for (uint q = 0; q < ksplit; q++) v += red[q][m][col];
-        if (n < post_rows) {
-          v *= scale;
-          if (mode == 1) v = silu(v);
-          if (mode == 2) v = sigmoid(v);
-        }
-        if (n < N) y[(ulong)row * y_stride + n] = v;
-        if (yb && n < post_rows) yb[(ulong)row * post_rows + n] = f32_to_bf16(v);
+    for (uint m = kq; m < 8 && 8 * t + m < ntok; m += ksplit) {
+      const uint row = 8 * t + m;
+      float v = mv_sum(red, m, col, ksplit);
+      if (n < post_rows) {
+        v *= scale;
+        if (mode == 1) v = silu(v);
+        if (mode == 2) v = sigmoid(v);
       }
+      if (n < N) y[(ulong)row * y_stride + n] = v;
+      if (yb && n < post_rows) yb[(ulong)row * post_rows + n] = f32_to_bf16(v);
+    }
     if (t + 1 < tiles) barrier(CLK_LOCAL_MEM_FENCE);
   }
 }
@@ -558,14 +561,12 @@ static inline void mv_xmx_bf16_ks_body(__global const ushort *W, uint N, uint K,
   }
   float r[8];
   vstore8(acc, 0, r);
-  for (uint m = 0; m < ntok; m++) red[kq][m][lane] = r[m];
+  for (uint m = 0; m < 8; m++) red[kq][m][lane] = r[m];
   barrier(CLK_LOCAL_MEM_FENCE);
-  if (kq != 0u) return;
   const uint n = n0 + lane;
   if (n < N) {
-    for (uint m = 0; m < ntok; m++) {
-      float v = 0.0f;
-      for (uint q = 0; q < ksplit; q++) v += red[q][m][lane];
+    for (uint m = kq; m < ntok; m += ksplit) {
+      float v = mv_sum(red, m, lane, ksplit);
       v = mv_dec_post(v, mode, scale);
       if (y) y[(ulong)m * y_stride + n] = v;
       if (y2) y2[(ulong)m * y_stride + n] = v;
