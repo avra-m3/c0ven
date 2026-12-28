@@ -144,6 +144,14 @@ static inline uint iq1_word(uint g, uint neg) {
   return neg ? sub_bytes(x, 0x01010101u) : x | 0x01010101u;
 }
 
+// Each column of three bytes packs two scale/minimum pairs. The second pair
+// takes its high bits from the first two bytes. Only the low byte of each input counts.
+static inline uint2 k_fields(uint a, uint b, uint c, uint s) {
+  const uint scale = s < 4 ? a & 63u : (c & 15u) | ((a >> 2) & 48u);
+  const uint minv = s < 4 ? b & 63u : ((c >> 4) & 15u) | ((b >> 2) & 48u);
+  return (uint2)(scale, minv);
+}
+
 static inline void decode_unit(__global const uchar *W, ulong n, ulong k, uint s, uint w[8], float *lo, float *hi,
                                float *mn, float *mh GRID_PARAM) {
   *mn = 0.0f;
@@ -308,16 +316,10 @@ static inline void decode_unit(__global const uchar *W, ulong n, ulong k, uint s
   __global const uchar *sc = FIELD(1, k);
   __global const uchar *dm = FIELD(2, k);
 #endif
-  uint scale, minv;
-  if (s < 4) {
-    scale = sc[s] & 63;
-    minv = sc[s + 4] & 63;
-  } else {
-    scale = (sc[s + 4] & 15) | ((sc[s - 4] >> 6) << 4);
-    minv = (sc[s + 4] >> 4) | ((sc[s] >> 6) << 4);
-  }
-  *lo = *hi = ld_half(dm) * (float)scale;
-  *mn = ld_half(dm + 2) * (float)minv;
+  const uint i = s % 4;
+  const uint2 fields = k_fields(sc[i], sc[4 + i], sc[8 + i], s);
+  *lo = *hi = ld_half(dm) * (float)fields.x;
+  *mn = ld_half(dm + 2) * (float)fields.y;
 #elif QTYPE == QT_Q6_K
   // Q6_K: y = d * scales[v / 16] * (q - 32), q from 4 low bits in ql and 2 high bits in qh.
   uint h = s / 4, q4 = s % 4;
@@ -549,18 +551,11 @@ static inline kscale_t kraw_scale(kblock_t b, uint s) {
   kscale_t r;
 #if QTYPE == QT_Q4_K || QTYPE == QT_Q5_K
   const uint sh = 8 * (s & 3u);
-  uint scale, minv;
-  if (s < 4) {
-    scale = (b.sc.s0 >> sh) & 63u;
-    minv = (b.sc.s1 >> sh) & 63u;
-  } else {
-    scale = ((b.sc.s2 >> sh) & 15u) | (((b.sc.s0 >> (sh + 6)) & 3u) << 4);
-    minv = ((b.sc.s2 >> (sh + 4)) & 15u) | (((b.sc.s1 >> (sh + 6)) & 3u) << 4);
-  }
+  const uint2 fields = k_fields(b.sc.s0 >> sh, b.sc.s1 >> sh, b.sc.s2 >> sh, s);
   const float d = (float)as_half((ushort)(b.sc.s3 & 0xffffu));
   const float dmin = (float)as_half((ushort)(b.sc.s3 >> 16));
-  r.a = d * (float)scale;
-  r.b = dmin * (float)minv;
+  r.a = d * (float)fields.x;
+  r.b = dmin * (float)fields.y;
 #elif QTYPE == QT_Q6_K
   const uint wsc = (s < 2) ? b.sc.s0 : (s < 4) ? b.sc.s1 : (s < 6) ? b.sc.s2 : b.sc.s3;
   const int s0 = (char)((wsc >> (16 * (s & 1u))) & 0xffu);

@@ -243,6 +243,22 @@ int main() {
       check(type, t->name, t->data, std::min<uint64_t>(t->shape[1], 1000), t->shape[0]);
     }
   }
+  // One packed bit per row, across whole and rank-sliced expert products.
+  for (uint32_t type : {QT_Q4_K, QT_Q5_K}) {
+    const uint32_t field = quant_nfields(type) - 2;
+    const uint32_t bytes = quant_field_size(type, field), rows = 8 * bytes;
+    for (uint32_t K : {256u, 512u, 2048u}) {
+      const uint32_t bpr = K / quant_block_values(type);
+      auto blocks = test::random_blocks(type, rows * bpr, rng);
+      for (uint32_t i = 0; i < rows * bpr; ++i) {
+        auto *sc = blocks.data() + i * quant_block_bytes(type) + quant_field_offset(type, field);
+        const uint32_t bit = i / bpr;
+        std::memset(sc, 0, bytes);
+        sc[bit / 8] = 1u << (bit % 8);
+      }
+      check(type, "one scale or minimum bit", blocks.data(), rows, K);
+    }
+  }
   EXPECT(failures == 0, "%d case(s) over tolerance", failures);
   std::printf("PASS\n");
   return 0;
