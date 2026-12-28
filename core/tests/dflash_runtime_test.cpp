@@ -153,9 +153,13 @@ int main() {
     }
 
     const DflashPassConfig cfg{cards, slots, 16, 777, true, first};
-    const DflashCandidateView cand{cards, max_cand, top_idx.data(), top_val.data(), top_n.data()};
+    DraftVocab subset, full;
+    for (uint32_t i = 0; i <= 22; ++i) subset.ids.push_back(i * 10);
+    auto view = [&](const DraftVocab &vocab) {
+      return DflashCandidateView{vocab, cards, max_cand, top_idx.data(), top_val.data(), top_n.data()};
+    };
     const auto out = df_submit_pass(
-        cfg, 0, bplan, blocks, cand,
+        cfg, 0, bplan, blocks, view(subset),
         [&](uint32_t row, int32_t tok) { embedded.emplace_back(row, tok); },
         [&](bool empty_ctx) {
           prepared = true;
@@ -170,8 +174,7 @@ int main() {
           blk_lookups++;
           seen_blk_key = key;
           return blk[c];
-        },
-        [](uint32_t raw) { return (int32_t)(raw * 10); });
+        });
 
     check(prepared && no_ctx_flag, "prepare_events called with empty_ctx=true");
     check(ctx_lookups == 0 && blk_lookups == cards, "block list resolved once per card");
@@ -193,7 +196,7 @@ int main() {
     exec_log.clear();
     ctx_lookups = blk_lookups = 0;
     const auto out2 = df_submit_pass(
-        cfg, 3, bplan, blocks, cand, [&](uint32_t, int32_t) {}, [&](bool) {},
+        cfg, 3, bplan, blocks, view(full), [&](uint32_t, int32_t) {}, [&](bool) {},
         [&](uint32_t c, uint32_t w) -> MockList & {
           ctx_lookups++;
           seen_ctx_w = w;
@@ -218,7 +221,7 @@ int main() {
     bool embed_called = false;
     exec_log.clear();
     const auto out_ctx = df_submit_pass(
-        cfg, 2, bplan, {}, cand, [&](uint32_t, int32_t) { embed_called = true; }, [&](bool empty_ctx) {
+        cfg, 2, bplan, {}, view(full), [&](uint32_t, int32_t) { embed_called = true; }, [&](bool empty_ctx) {
           check(!empty_ctx, "nonempty context");
         },
         [&](uint32_t c, uint32_t w) -> MockList & {

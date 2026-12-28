@@ -49,6 +49,7 @@ struct DflashPassConfig {
 };
 
 struct DflashCandidateView {
+  const DraftVocab &vocab;  // the same map used to gather the output head on each card
   uint32_t cards = 0;
   uint32_t max_candidates = 0;
   const uint32_t *top_idx = nullptr;  // [cards][STEP_MAX_ROWS][max_candidates]
@@ -90,10 +91,6 @@ struct DflashCardBuffers {
   DraftPlan *cplan = nullptr, *bplan = nullptr;
 };
 
-struct DflashIdentityMap {
-  int32_t operator()(uint32_t raw) const { return static_cast<int32_t>(raw); }
-};
-
 // Validate DFlash blocks (non-empty, unique in-bounds slots, <= STEP_MAX_RUN each, <= STEP_MAX_ROWS total).
 ValidatedDfBlocks df_validate_blocks(std::span<const DfBlock> blocks, uint32_t slots);
 
@@ -118,32 +115,7 @@ void df_build_block_plan(DraftPlan &bplan, const ValidatedDfBlocks &validated, c
 }
 
 // Merge per-card top-k candidate buffers into `DfCandidates`, sorted by descending logit (tie-break by token).
-// `map_token` maps draft-head vocabulary indices back to target token IDs.
-template <class MapToken = DflashIdentityMap>
-DfCandidates df_merge_candidates(const ValidatedDfBlocks &validated, const DflashCandidateView &cand,
-                                 MapToken &&map_token = {}) {
-  DfCandidates out(validated.blocks.size());
-  if (validated.blocks.empty()) return out;
-  if (!cand.top_idx || !cand.top_val || !cand.top_n)
-    throw std::invalid_argument("DFlash candidate buffers are null");
-  uint32_t r = 0;
-  for (size_t b = 0; b < validated.blocks.size(); b++) {
-    out[b].resize(validated.blocks[b].n - 1);
-    for (uint32_t j = 1; j < validated.blocks[b].n; j++, r++) {
-      auto &o = out[b][j - 1];
-      for (uint32_t c = 0; c < cand.cards; c++) {
-        const size_t base = ((size_t)c * STEP_MAX_ROWS + r) * cand.max_candidates;
-        const uint32_t count = std::min(cand.top_n[c * STEP_MAX_ROWS + r], cand.max_candidates);
-        for (uint32_t i = 0; i < count; i++) {
-          const uint32_t raw = cand.top_idx[base + i];
-          o.push_back({map_token(raw), cand.top_val[base + i]});
-        }
-      }
-      merge_candidates(o, cand.max_candidates);
-    }
-  }
-  return out;
-}
+DfCandidates df_merge_candidates(const ValidatedDfBlocks &validated, const DflashCandidateView &cand);
 
 // Populate a direct context plan from `ctx[0..nctx)` (used by offline/direct df_pass).
 void df_fill_context_plan(DraftPlan &cplan, const StepIn *ctx, uint32_t nctx, uint32_t slots);
@@ -283,12 +255,11 @@ void df_load_card(DflashCardBuffers &D, const DflashFile &file, const DflashShap
 
 // End-to-end cross-family DFlash pass submission: validate blocks, build plan + embeddings (skipped for context-only
 // passes), prepare events, execute context/block lists across cards and merge candidates.
-template <class FillEmbed, class PrepareEvents, class ContextList, class BlockList, class MapToken = DflashIdentityMap,
-          class Cancel = std::nullptr_t>
+template <class FillEmbed, class PrepareEvents, class ContextList, class BlockList, class Cancel = std::nullptr_t>
 DfCandidates df_submit_pass(const DflashPassConfig &cfg, uint32_t nctx, DraftPlan &bplan,
                             std::span<const DfBlock> blocks, const DflashCandidateView &cand, FillEmbed &&fill_embed,
                             PrepareEvents &&prepare_events, ContextList &&ctx_list, BlockList &&block_list,
-                            MapToken &&map_token = {}, Cancel &&cancel = nullptr) {
+                            Cancel &&cancel = nullptr) {
   if (cfg.first.size() != cfg.slots) throw std::invalid_argument("DFlash first span does not match slot count");
   if (nctx > STEP_MAX_ROWS) throw std::invalid_argument("a context pass takes at most STEP_MAX_ROWS rows");
   if (cand.cards != cfg.cards) throw std::invalid_argument("DFlash candidate view card count mismatch");
@@ -301,7 +272,7 @@ DfCandidates df_submit_pass(const DflashPassConfig &cfg, uint32_t nctx, DraftPla
   df_execute(
       cfg.cards, nctx, v.total_rows, [&](uint32_t c) -> auto & { return ctx_list(c, ctx_w); },
       [&](uint32_t c) -> auto & { return block_list(c, blk_key); }, std::forward<Cancel>(cancel));
-  return df_merge_candidates(v, cand, std::forward<MapToken>(map_token));
+  return df_merge_candidates(v, cand);
 }
 
 }  // namespace engine::shared
