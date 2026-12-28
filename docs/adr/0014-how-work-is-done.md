@@ -1,6 +1,7 @@
 # ADR-0014: how work is done
 
 **Status:** accepted, 2026-10-09; rewritten 2026-10-14. Item 5 amended 2026-10-18.
+Item 5 superseded in part by [ADR-0129](0129-which-measurements-to-publish.md) (draft) on which results to publish.
 Item 6 superseded in part by [ADR-0126](0126-benchmark-one-running-server.md) (draft) for the benchmark client.
 **Revisit when:** a rule costs more than it saves.
 
