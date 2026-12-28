@@ -72,10 +72,10 @@ DiskBacking::Lease DiskBacking::acquire(std::span<const DiskSpan> spans) {
   return lease;
 }
 
-std::future<DiskBacking::Batch> DiskBacking::prefetch(std::vector<std::vector<DiskSpan>> requests) {
+Completion<DiskBacking::Batch> DiskBacking::prefetch(std::vector<std::vector<DiskSpan>> requests) {
   if (requests.empty() || requests.size() > slots_.size()) throw std::invalid_argument("invalid disk batch size");
   using Clock = std::chrono::steady_clock;
-  return std::async(std::launch::async, [this, batch = std::move(requests), start = Clock::now()] {
+  return worker_.submit([this, batch = std::move(requests), start = Clock::now()] {
     // A decode often needs only one expert. Let its disjoint planes use the pool
     // concurrently. Slot ownership and part storage stay fixed until all reads join.
     struct Read {

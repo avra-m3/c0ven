@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <map>
 #include <optional>
 #include <stdexcept>
@@ -710,7 +711,7 @@ struct Moe::Impl {
     }
     const auto join = Clock::now();
     if (work.cpu.valid()) {
-      const bool waiting = work.cpu.wait_for(Clock::duration::zero()) != std::future_status::ready;
+      const bool waiting = !work.cpu.ready();
       stats = work.cpu.get();
       if (waiting) t.join_ms = ms(Clock::now() - join);
     }

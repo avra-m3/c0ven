@@ -180,6 +180,9 @@ int test_disk_backing_and_prefetch(const fs::path &dir) {
       {{0, 1024, 256}},
       {{1, 2048, 128}, {0, 4096, 64}},
   };
+  // A discarded batch must release both slots before the caller can reuse them, even synchronously.
+  backing.prefetch(batch_req);
+  backing.acquire(req0);
   auto batch = backing.prefetch(std::move(batch_req)).get();
   if (batch.leases.size() != 2) return fail("prefetch lease count");
   if (std::memcmp(batch.leases[0].part(0).data(), data0.data() + 1024, 256) != 0)
