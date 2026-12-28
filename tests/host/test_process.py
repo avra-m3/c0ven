@@ -18,11 +18,12 @@ import pytest
 
 import protocol
 from engine import fit
-from engine.api.interface import EngineError, ErrorCode, StepPlan
+from engine.api.interface import EngineError, EngineFacts, ErrorCode, StepPlan
 from engine.api.mock import MockEngine
 from engine.api.reference import ReferenceEngine
 from engine.process import SwapWatch, architecture, cache_dir, make_engine, model_module, read_cost, serve
 from engine.scheduler import SchedulerOptions, every_16k
+from engine.seqstate.disk import DiskTier
 from engine.timing import CostModel
 from tests.helpers import open_config, plan_options, write_gguf
 
@@ -230,6 +231,27 @@ def test_sleep_cancels_the_running_request_and_refuses_the_queued_one(exit_after
     assert isinstance(asleep, protocol.Asleep)
     assert asleep.ms >= 50
     assert (e.p.wait(timeout=30) if exit_after else e.quit()) == 0
+
+
+def test_wake_rejects_changed_disk_policy_before_ready(tmp_path: Path):
+    class ChangedTail(MockEngine):
+        def wake(self) -> EngineFacts:
+            return replace(super().wake(), private_prefix_tail=True)
+
+    out = io.StringIO()
+    status = serve(
+        ChangedTail(),
+        open_config(),
+        rule=every_16k,
+        options=SchedulerOptions(),
+        stdin=cast("TextIO", lines_apart(["SLEEP", "WAKE"], apart_s=0.01, quit_after_s=0.2)),
+        stdout=out,
+        disk=lambda facts: DiskTier(tmp_path, "test", 2**20, facts=facts),
+    )
+    assert status == 1
+    events = [protocol.parse_event(line) for line in out.getvalue().splitlines()]
+    assert [type(e) for e in events] == [protocol.Info, protocol.Ready, protocol.Asleep, protocol.Error]
+    assert "private prefix tail policy mismatch" in events[-1].encode()
 
 
 def test_exit_does_not_acknowledge_a_failed_close():
@@ -839,7 +861,6 @@ def test_qwen4exp_setup_plans_for_up_to_eight_cards() -> None:
 
 
 def test_hugetlb_fallback_past_host_limit_fails_serve() -> None:
-    from engine.api.interface import EngineFacts  # noqa: PLC0415
     from engine.models.qwen4 import setup as q4_setup  # noqa: PLC0415
     from engine.process import serve  # noqa: PLC0415
 

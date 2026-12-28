@@ -5,11 +5,22 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
+#include "models/shared/checkpoints.h"
 #include "util/host_pool.h"
 
 namespace engine::shared {
+
+// Called after the arena and KV. The planner's spare pages may no longer be free at open.
+inline uint64_t vision_budget(HostPool &pool, const Options &opt, uint64_t slot_bytes, uint64_t budget) {
+  if (!opt.hugetlb_vision || !budget) return 0;
+  if (opt.checkpoint_huge_bytes && opt.checkpoints && slot_bytes &&
+      !CheckpointSlab::reserve(pool, opt.checkpoint_huge_bytes, opt.checkpoints, slot_bytes))
+    return 0;
+  return budget;
+}
 
 // Host-only encoders read the slab directly. A device pass must stage it through driver memory.
 inline uint8_t *vision_slab(HostPool &pool, uint64_t budget, uint64_t size) {
@@ -24,20 +35,34 @@ class VisionWeights {
   template <class Runtime>
   void allocate(Runtime &rt, HostPool &pool, uint64_t budget, const std::vector<uint64_t> &sizes) {
     if (data_ || sizes.empty()) throw std::logic_error("vision: expected one nonempty set of stages");
+    uint64_t total = 0, largest = 0;
+    std::vector<uint64_t> offsets;
+    offsets.reserve(sizes.size() + 1);
     for (uint64_t bytes : sizes) {
-      if (!bytes || bytes > std::numeric_limits<uint64_t>::max() / 2 - total_)
+      if (!bytes || bytes > std::numeric_limits<uint64_t>::max() / 2 - total)
         throw std::invalid_argument("vision: invalid packed stage size");
-      offsets_.push_back(total_);
-      total_ += bytes;
-      largest_ = std::max(largest_, bytes);
+      offsets.push_back(total);
+      total += bytes;
+      largest = std::max(largest, bytes);
     }
-    offsets_.push_back(total_);
-    data_ = vision_slab(pool, budget, total_);
-    if (data_) {
-      slots_ = static_cast<uint8_t *>(rt.alloc_host(2 * largest_));
+    offsets.push_back(total);
+    auto *data = vision_slab(pool, budget, total);
+    uint8_t *slots = nullptr;
+    if (data) {
+      try {
+        slots = static_cast<uint8_t *>(rt.alloc_host(2 * largest));
+      } catch (...) {
+        pool.release_slab(HostPoolTag::vision);
+        throw;
+      }
     } else {
-      data_ = static_cast<uint8_t *>(rt.alloc_host(total_));
+      data = static_cast<uint8_t *>(rt.alloc_host(total));
     }
+    offsets_ = std::move(offsets);
+    total_ = total;
+    largest_ = largest;
+    data_ = data;
+    slots_ = slots;
   }
 
   uint64_t largest() const { return largest_; }

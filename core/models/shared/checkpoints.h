@@ -29,6 +29,17 @@ class CheckpointSlab {
     info.huge_pages_mapped_bytes = pool ? pool->total_mapped_bytes() : 0;
   }
 
+  // Reserve the exact mapping before lower-priority allocations. It stays empty until allocate() carves it.
+  static HostSlab *reserve(HostPool &pool, uint64_t budget, uint32_t count, uint64_t slot_bytes) {
+    const uint64_t total = (uint64_t)count * align256(slot_bytes);
+    if (auto *slab = pool.slab(HostPoolTag::checkpoints)) {
+      if (slab->used_bytes() || slab->payload_bytes() != total || slab->mapped_bytes() > budget)
+        throw std::logic_error("checkpoints: conflicting reservation");
+      return slab;
+    }
+    return pool.alloc_slab(HostPoolTag::checkpoints, total, budget);
+  }
+
   // Allocate `count` checkpoint buffers of `slot_bytes` each (256-byte aligned in the slab).
   // `bounce_need_fn` is invoked only when a HugeTLB slab is actually allocated (returning 0 defaults to `slot_bytes`).
   // On failure, releases any partial allocation, leaves `out` empty, and resets backing to none.
@@ -39,7 +50,7 @@ class CheckpointSlab {
     out.assign(count, nullptr);
     if (!count) return report(pool, info);
     const uint64_t total = (uint64_t)count * align256(slot_bytes);
-    HostSlab *slab = (pool && budget > 0) ? pool->alloc_slab(HostPoolTag::checkpoints, total, budget) : nullptr;
+    HostSlab *slab = (pool && budget > 0) ? reserve(*pool, budget, count, slot_bytes) : nullptr;
     if (!slab && pool && budget > 0) pool->check_fallback(HostPoolTag::checkpoints, total, fallback);
     backing_ = slab ? Backing::hugetlb : Backing::pinned;
     try {
