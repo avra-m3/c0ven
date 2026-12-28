@@ -14,43 +14,52 @@ static inline void moe_prompt_count(__global const int *ids, uint n_assign, __gl
 
 // Scans cnt[0..n_experts) into expert row bases and cached/staged MoeTile lists, resets cnt and cursor.
 // prof is optional (added to when non-null); uncached experts with <= cpu_rows assignments get no tiles (0 disables).
-// Called by one work-group of n_experts items; sc, tc and ts each hold n_experts entries in local memory.
+// Called by one work-group of MOE_SCAN_WG items; sc, tc and ts each hold MOE_SCAN_WG entries in local memory.
 static inline void moe_prompt_scan(__global uint *cnt, __global const int *slot_map, __global const int *stage_map,
                                    __global uint *base, __global uint *cursor, __global MoeTile *tiles_c,
                                    __global uint *ntiles_c, __global MoeTile *tiles_s, __global uint *ntiles_s,
                                    __global uint *prof, uint cpu_rows, uint n_experts, __local uint *sc,
                                    __local uint *tc, __local uint *ts) {
-  const uint e = get_local_id(0);
-  const uint n = cnt[e];
-  const bool cached = slot_map[e] >= 0;
-  const uint nt = !cached && n <= cpu_rows ? 0u : (n + MOE_TILE - 1u) / MOE_TILE;
-  sc[e] = n;
-  tc[e] = cached ? nt : 0u;
-  ts[e] = cached ? 0u : nt;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint off = 1u; off < n_experts; off <<= 1u) {
-    const uint a = e >= off ? sc[e - off] : 0u;
-    const uint b = e >= off ? tc[e - off] : 0u;
-    const uint c = e >= off ? ts[e - off] : 0u;
+  const uint lane = get_local_id(0);
+  uint3 carry = 0;
+  for (uint start = 0; start < n_experts; start += MOE_SCAN_WG) {
+    const uint e = start + lane;
+    const uint n = e < n_experts ? cnt[e] : 0;
+    const bool cached = e < n_experts && slot_map[e] >= 0;
+    const uint nt = !cached && n <= cpu_rows ? 0u : (n + MOE_TILE - 1u) / MOE_TILE;
+    sc[lane] = n;
+    tc[lane] = cached ? nt : 0u;
+    ts[lane] = cached ? 0u : nt;
     barrier(CLK_LOCAL_MEM_FENCE);
-    sc[e] += a;
-    tc[e] += b;
-    ts[e] += c;
+    for (uint off = 1u; off < MOE_SCAN_WG; off <<= 1u) {
+      const uint a = lane >= off ? sc[lane - off] : 0u;
+      const uint b = lane >= off ? tc[lane - off] : 0u;
+      const uint c = lane >= off ? ts[lane - off] : 0u;
+      barrier(CLK_LOCAL_MEM_FENCE);
+      sc[lane] += a;
+      tc[lane] += b;
+      ts[lane] += c;
+      barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (e < n_experts) {
+      const uint first = carry.x + sc[lane] - n;
+      if (prof) prof[e] += n;
+      base[e] = first;
+      cursor[e] = 0u;
+      cnt[e] = 0u;
+      const uint tile0 = (cached ? carry.y + tc[lane] : carry.z + ts[lane]) - nt;
+      __global MoeTile *list = cached ? tiles_c : tiles_s;
+      const uint slot = (uint)(cached ? slot_map[e] : stage_map[e]);
+      for (uint i = 0; i < nt; i++)
+        list[tile0 + i] = (MoeTile){e, slot, first + i * MOE_TILE, min((uint)MOE_TILE, n - i * MOE_TILE)};
+    }
+    const uint last = MOE_SCAN_WG - 1;
+    carry += (uint3)(sc[last], tc[last], ts[last]);
     barrier(CLK_LOCAL_MEM_FENCE);
   }
-  const uint first = sc[e] - n;
-  if (prof) prof[e] += n;
-  base[e] = first;
-  cursor[e] = 0u;
-  cnt[e] = 0u;
-  const uint tile0 = cached ? tc[e] - nt : ts[e] - nt;
-  __global MoeTile *list = cached ? tiles_c : tiles_s;
-  const uint slot = (uint)(cached ? slot_map[e] : stage_map[e]);
-  for (uint i = 0; i < nt; i++)
-    list[tile0 + i] = (MoeTile){e, slot, first + i * MOE_TILE, min((uint)MOE_TILE, n - i * MOE_TILE)};
-  if (e == n_experts - 1u) {
-    *ntiles_c = tc[e];
-    *ntiles_s = ts[e];
+  if (lane == 0) {
+    *ntiles_c = carry.y;
+    *ntiles_s = carry.z;
   }
 }
 

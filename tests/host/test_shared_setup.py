@@ -103,10 +103,10 @@ def test_vision_uses_only_spare_pages(adapter: ModelSetup) -> None:
     spare = replace(options, hugetlb_pool=probe.arena_hugetlb_claim + GIB)
     permitted, _ = adapter.open_config(None, spare)
     assert permitted.hugetlb_vision
-    for reserved in (
-        replace(spare, ngram_hugetlb=GIB),
-        replace(spare, kv_hugetlb=GIB),
-        replace(spare, checkpoint_hugetlb=GIB),
+    for other in (
+        replace(spare, ngram_hugetlb=spare.huge_page),
+        replace(spare, kv_hugetlb=spare.huge_page),
+        replace(spare, checkpoint_hugetlb=spare.slab_bytes(probe.checkpoint_bytes)),
     ):
-        claimed, _ = adapter.open_config(None, reserved)
+        claimed, _ = adapter.open_config(None, other)
         assert not claimed.hugetlb_vision

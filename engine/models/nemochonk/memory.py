@@ -8,7 +8,7 @@ from dataclasses import replace
 from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS
 from engine.memory_plan import ARENA_PIECE, GIB, DevicePool, MemoryPlan, ModelMemory, PlanError, PlanOptions, plan
-from engine.models.nemochonk.draft import DflashMemory, dflash_working
+from engine.models.nemochonk.draft import DflashMemory
 from engine.models.nemochonk.split import bytes_per_card
 from engine.models.nemochonk.tensors import TensorTable
 
@@ -73,10 +73,10 @@ def _device_pool(memory: ModelMemory, options: PlanOptions, prompt_chunk: int) -
     if options.draft:
         # Either verifier needs a GDP commit choice for every row, even for a single writer.
         rows = MAX_STEP_SLOTS
-        if memory.draft_kv_per_card:
+        if memory.draft_working_of is not None:
             # A DFlash ring belongs to the slot, independently of how many target pages it holds.
             pool += options.slots * memory.draft_kv_per_card
-            scratch = dflash_working(prompt_chunk)
+            scratch = memory.draft_working_of(prompt_chunk)
         else:
             # MTP has one sequential MQA pool, replicated KV and page-striped index.
             pool += pages * PAGE_CELLS * (2 * 256 * 2 + 128 * 2 // memory.cards)
@@ -185,7 +185,9 @@ def model_memory(table: TensorTable, cards: int, *, dflash: DflashMemory | None 
             text,
             weights_per_card=padded_weights,
             draft_per_card=dflash.weights,
+            draft_host=dflash.host,
             draft_kv_per_card=dflash.ring,
+            draft_working_of=dflash.working,
             indexer_cell_per_card=indexer // cards,
             state_per_card=state // cards,
             without_draft=text,

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engine.api.interface import OpenConfig
-from engine.memory_plan import MemoryPlan, PlanOptions, plan
+from engine.memory_plan import MemoryPlan, PlanOptions
 from engine.models.qwen4exp.memory import model_memory
 from engine.models.qwen4exp.split import split_of
 from engine.models.qwen4exp.tensors import TensorTable, from_tsv
@@ -29,6 +29,7 @@ from engine.models.qwen_family import (
     read_draft_shapes,
     vision_file,
 )
+from engine.models.qwen_vision import plan_with_vision
 
 if TYPE_CHECKING:
     from engine.scheduler import CheckpointRule
@@ -55,7 +56,7 @@ def memory_plan(
     model: Path | None = None,
     table_cache: Path | None = None,
 ) -> MemoryPlan:
-    """draft: the drafter's directory or the model GGUF when it embeds MTP, whose files size it. Without one, a served
+    """draft: a drafter directory, GGUF or checkpoint index whose tensors size the drafter. Without one, a served
     start (`served`, a model file) plans no drafter; the mock and the reference plan the committed MTP layer."""
     shapes: dict[str, tuple[int, ...]] | None
     mtp_expert_bytes: tuple[int, int] | None
@@ -63,9 +64,10 @@ def memory_plan(
         shapes, mtp_expert_bytes = read_draft_shapes(draft, model, table_cache)
     else:
         shapes, mtp_expert_bytes = ({} if served else None), None
-    return plan(
+    return plan_with_vision(
         model_memory(table, options.cards, shapes, card_vram=options.card_vram, mtp_expert_bytes=mtp_expert_bytes),
         options,
+        table,
     )
 
 
@@ -91,7 +93,7 @@ def open_config(
     cpu_workers: int = CPU_WORKERS,
 ) -> tuple[OpenConfig, MemoryPlan]:
     """The config for `open`. Without a model file the tensor table is the committed IQ3_S one and no tensors are
-    passed: enough for the mock and the reference. draft: the draft layer's directory or the model GGUF, or None for no
+    passed: enough for the mock and the reference. draft: a drafter file or directory, or None for no
     drafting. table_cache: a directory keeping the model's tensor table between starts, or None. cpu_workers: the CPU's
     expert workers, which `ENGINE_CPU_WORKERS` overrides."""
     table = table_of(model, table_cache)

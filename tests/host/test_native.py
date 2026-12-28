@@ -75,6 +75,8 @@ class FakeCore:
     opened: tuple[int, bytes | None] = (0, None)
     """open's flags and mtp_dir."""
     image_tokens_max: int = 256
+    image_patch_bytes: int = 768
+    image_merge: int = 2
     images: dict[int, list[Image]] = field(default_factory=lambda: {})
     """Each slot's images, as admit_images gave them."""
     cards: int = 2
@@ -110,6 +112,8 @@ class FakeCore:
         info.checkpoints = config.checkpoints
         info.max_step_rows = abi.MAX_STEP_SLOTS
         info.image_tokens_max = self.image_tokens_max
+        info.image_patch_bytes = self.image_patch_bytes
+        info.image_merge = self.image_merge
         self.max_ctx = config.max_ctx
         self.npp = -(-config.max_ctx // 4 // self.cards) * self.cards
         self.kv_pages = -(-config.kv_pages // self.cards) * self.cards if config.kv_pages else config.slots * self.npp
@@ -632,6 +636,17 @@ def test_the_fit_report_compares_the_plan_with_the_native_expert_floor(tmp_path:
     assert fit.info(rows)["fit_experts_cached"] == f"-/-/{cached}"
 
 
+def test_multiple_groups_do_not_write_one_working_memory_figure(tmp_path: Path):
+    config, plan = setup.open_config(None, plan_options(cards=3, context=4096))
+    core = FakeCore(cards=3)
+    facts = NativeEngine(core=core).open(replace(config, shard_paths=("model.gguf",)))
+    working = tmp_path / "working.json"
+    report(
+        host.read(tmp_path, affinity={0}), [], plan, 1, replace(facts, expert_budget=plan.card_free), working=working
+    )
+    assert not working.exists()
+
+
 def test_the_new_core_counters_reach_the_engines_stats():
     run = make()
     c = abi.CStats(
@@ -724,6 +739,31 @@ def test_open_asks_for_swaps_and_drafting_but_with_adr_0016s_switches():
     fake = FakeCore()
     NativeEngine(core=fake).open(replace(open_config(), shard_paths=("m.gguf",), deterministic=True))
     assert fake.opened == (0, None)
+
+
+@pytest.mark.parametrize("limit", [None, 20.5])
+def test_card_memory_reaches_the_core_without_changing_reserve(monkeypatch: pytest.MonkeyPatch, limit: float | None):
+    fake = FakeCore()
+
+    def open_native(_engine: object, config: OpenConfig, **_kwargs: object) -> int:
+        NativeEngine(core=fake).open(replace(config, shard_paths=("m.gguf",)))
+        assert fake.config is not None
+        assert fake.config.reserve_bytes == 0
+        assert fake.config.card_memory_bytes == (round(limit * 2**30) if limit is not None else 0)
+        return 0
+
+    monkeypatch.setattr(process, "serve", open_native)
+    args = ["--backend", "mock", "--arch", "qwen4exp"]
+    assert process.main([*args, "--card-memory", str(limit)] if limit is not None else args) == 0
+
+
+@pytest.mark.parametrize("limit", [-1, 1 << 64])
+def test_invalid_card_memory_never_wraps(limit: int):
+    fake = FakeCore()
+    with pytest.raises(EngineError, match="card_memory_bytes") as error:
+        NativeEngine(core=fake).open(replace(open_config(), shard_paths=("m.gguf",), card_memory_bytes=limit))
+    assert error.value.code is ErrorCode.INVALID_ARGUMENT
+    assert fake.config is None
 
 
 @pytest.mark.parametrize("fixed", [False, True])
@@ -930,3 +970,23 @@ def test_open_wires_hugetlb_kv_and_checkpoint_budgets_and_reads_facts() -> None:
     assert facts.kv_huge_bytes == 5_700_000_000
     assert facts.checkpoint_huge_bytes == 400_000_000
     assert facts.huge_pages_mapped_bytes == 15 * 2**30
+
+
+def test_native_image_layout_comes_from_the_encoder():
+    core = FakeCore(image_patch_bytes=588, image_merge=3)
+    engine = NativeEngine(core=core)
+    layout = protocol.ImageLayout(side=14, merge=3)
+    assert engine.open(replace(open_config(), shard_paths=("m.gguf",))).image_layout == layout
+    with pytest.raises(EngineError, match="image layout"):
+        engine.admit(0, GREEDY, (9,), (Image(0, 2, 2, bytes(4 * 768)),))
+    image = Image(0, 3, 3, bytes(9 * 588), layout=layout)
+    engine.admit(0, GREEDY, (9,), (image,))
+    assert core.images[0] == [image]
+    engine.close()
+
+
+@pytest.mark.parametrize(("patch", "merge"), [(0, 2), (769, 2), (768, 0)])
+def test_native_refuses_invalid_image_layout(patch: int, merge: int):
+    engine = NativeEngine(core=FakeCore(image_patch_bytes=patch, image_merge=merge))
+    with pytest.raises(EngineError, match="encoder patch layout"):
+        engine.open(replace(open_config(), shard_paths=("m.gguf",)))

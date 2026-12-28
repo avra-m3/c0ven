@@ -1,4 +1,4 @@
-// Qwen's image positions after 2×2 patch merging (docs/spec/MODEL_VISION.md, section 4.2).
+// Qwen's image positions after patch merging (docs/spec/MODEL_VISION.md, section 4.2).
 #pragma once
 
 #include <algorithm>
@@ -8,12 +8,12 @@
 
 namespace engine::qwen_family {
 
-// One image's block of placeholder tokens: it starts at cell first and holds grid_h / 2 rows of grid_w / 2 tokens.
+// One image's block of placeholder tokens: it starts at cell first and holds grid_h / merge rows of grid_w / merge tokens.
 struct ImageBlock {
-  uint32_t first = 0, grid_h = 0, grid_w = 0;
-  uint32_t tokens() const { return grid_h / 2 * (grid_w / 2); }
-  // What the image adds to the offset between cells and positions: its tokens less max(h, w) / 2.
-  uint32_t shift() const { return tokens() - std::max(grid_h, grid_w) / 2; }
+  uint32_t first = 0, grid_h = 0, grid_w = 0, merge = 2;
+  uint32_t tokens() const { return grid_h / merge * (grid_w / merge); }
+  // What the image adds to the offset between cells and positions: its tokens less max(h, w) / merge.
+  uint32_t shift() const { return tokens() - std::max(grid_h, grid_w) / merge; }
 };
 
 // The offset between cell and position for a text cell, from the images that end at or before it.
@@ -33,7 +33,7 @@ inline std::array<uint32_t, 3> mrope_position(const std::vector<ImageBlock> &ima
   for (const ImageBlock &b : images) {
     if (cell < b.first) break;
     if (cell < b.first + b.tokens()) {
-      const uint32_t k = cell - b.first, gw = b.grid_w / 2, p = b.first - delta;
+      const uint32_t k = cell - b.first, gw = b.grid_w / b.merge, p = b.first - delta;
       return {p, p + k / gw, p + k % gw};
     }
     delta += b.shift();

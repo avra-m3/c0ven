@@ -32,8 +32,6 @@ struct Shape {
 
   // Compiled modules for this shape. An empty op names the decode layer. The MTP router has its own count.
   static std::string module(const std::string &op);
-  static std::string expert_module(const std::string &op, uint32_t count);
-  static bool experts_built(uint32_t count);
   uint32_t att_slots() const { return Q_ATT_SLOTS; }
   bool attn(uint32_t l) const { return (l + 1) % attn_interval == 0; }  // else a Gated DeltaNet layer
   uint32_t attn_layers() const { return layers / attn_interval; }
@@ -51,7 +49,7 @@ struct Shape {
 // has the wrong kind, or a size does not fit in 32 bits.
 Shape read_shape(const std::map<std::string, GgufValue> &meta, const std::map<std::string, GgufTensor> &tensors);
 
-// One line for each way the file differs from the sizes fixed at build time, has an expert count with no kernels,
+// One line for each way the file differs from the sizes fixed at build time,
 // breaks a rule, or has expert tensors that differ from its own sizes; empty when the build can run it. attn(),
 // attn_layers(), idx_blocks() and what is made from it need this to be empty: they divide by a size it checks.
 std::vector<std::string> shape_mismatches(const Shape &s, const std::map<std::string, GgufTensor> &tensors);

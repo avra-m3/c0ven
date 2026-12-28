@@ -115,15 +115,13 @@ def test_card_memory_lowers_the_cards_memory_and_never_raises_it():
     assert card_memory([12 * 2**30], 16) == 12 * 2**30
 
 
-def test_the_core_leaves_free_what_card_memory_takes_off():
-    from engine.api.interface import CORE_RESERVE  # noqa: PLC0415
-    from engine.process import card_reserve  # noqa: PLC0415
+@pytest.mark.parametrize("limit", ["0", "-1", "nan", "inf", str(1 << 34)])
+def test_card_memory_must_fit_the_native_limit(limit: str):
+    from engine.process import parse_args  # noqa: PLC0415
 
-    assert card_reserve([24 * 2**30], None) == 0
-    assert card_reserve([], 10) == 0
-    assert card_reserve([12 * 2**30], 16) == 0
-    assert card_reserve([24 * 2**30, 24 * 2**30], 20) == CORE_RESERVE + 4 * 2**30
-    assert card_reserve([24 * 2**30, 23 * 2**30], 20) == CORE_RESERVE + 4 * 2**30
+    with pytest.raises(SystemExit) as error:
+        parse_args(["--backend", "mock", "--arch", "qwen4exp", "--card-memory", limit])
+    assert error.value.code == 2
 
 
 def test_a_card_memory_too_small_is_refused_with_what_fits():

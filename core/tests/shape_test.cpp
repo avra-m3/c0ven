@@ -115,15 +115,20 @@ int main() {
   EXPECT(mismatches(good, tensors).empty(), "a file of this build's shape: '%s'",
          mismatches(good, tensors).at(0).c_str());
 
-  // ISTA-DASLab's Coder: half the experts, in the metadata and the tensors alike. Other counts have no kernels.
+  // ISTA-DASLab's Coder: half the experts, in the metadata and the tensors alike.
   {
     Meta m = good;
     m["qwen4exp.expert_count"] = (int64_t)256;
     EXPECT(mismatches(m, tensors_for(256)).empty(), "a file of 256 experts");
-    m["qwen4exp.expert_count"] = (int64_t)128;
-    const auto bad = mismatches(m, tensors_for(128));
-    EXPECT(bad.size() == 1 && names(bad, "expert_count is 128, this build has kernels for 512 and 256"),
-           "a file of 128 experts");
+    for (const int64_t n : {10, 128, 383, 513, 1025}) {
+      m["qwen4exp.expert_count"] = n;
+      EXPECT(mismatches(m, tensors_for(n)).empty(), "runtime router width");
+      EXPECT(expert_module("qwen4exp", n) == "qwen4exp", "the generic module's name");
+    }
+    m["qwen4exp.expert_count"] = (int64_t)9;
+    EXPECT(names(mismatches(m, tensors_for(9)), "below expert_used_count"), "too few experts");
+    m["qwen4exp.expert_count"] = (int64_t)UINT32_MAX;
+    EXPECT(names(mismatches(m, tensors_for(UINT32_MAX)), "expert_count is too large"), "oversized maps");
     EXPECT(expert_module("qwen4exp", 512) == "qwen4exp", "the 512 module's name");
     EXPECT(expert_module("qwen4exp_prompt", 256) == "qwen4exp_prompt_e256", "the 256 module's name");
   }
