@@ -312,6 +312,19 @@ def create_app(
 
         return StreamingResponse(_kept_alive(events()), media_type="text/event-stream")
 
+    async def completions(request: Request) -> Response:
+        admitting()
+        body = await _body(request)
+        req, streaming, usage = openai_api.parse_completion(body, model.defaults)
+        return await respond(
+            request,
+            req,
+            "completions",
+            streaming,
+            build=lambda r: openai_api.completion_response(r, model.name),
+            stream=lambda p, _: (_sse(c) async for c in openai_api.completion_stream_events(p, model.name, usage)),
+        )
+
     async def chat_completions(request: Request) -> Response:
         admitting()
         body = await _body(request)
@@ -451,6 +464,7 @@ def create_app(
 
     routes = [
         Route("/v1/chat/completions", guarded(chat_completions), methods=["POST"]),
+        Route("/v1/completions", guarded(completions), methods=["POST"]),
         Route("/v1/responses", guarded(responses), methods=["POST"]),
         Route("/v1/responses/input_tokens", guarded(responses_input_tokens), methods=["POST"]),
         Route("/v1/messages", guarded(messages), methods=["POST"]),

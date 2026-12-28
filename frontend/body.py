@@ -33,7 +33,10 @@ def number(body: JSONObject, key: str, kind: type[int] | type[float]) -> int | f
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BadRequest(f"{key} must be a number")
-    return kind(value)
+    try:
+        return kind(value)
+    except OverflowError, ValueError:
+        raise BadRequest(f"{key} must be a finite number") from None
 
 
 def settings(defaults: protocol.Settings, values: dict[str, int | float]) -> protocol.Settings:
