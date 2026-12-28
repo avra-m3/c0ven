@@ -1596,7 +1596,11 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
       stage.kv_host_.staging = pinned;
       stage.mixers_->init_kv_host(stage.kv_host_);
     });
-    if (!o.vision_path.empty()) vision_ = std::make_unique<Vision>(*world, pool, o, slot_state_bytes());
+    if (!o.vision_path.empty()) {
+      Nano &first = earlier.empty() ? *this : *earlier.front();
+      vision_ = std::make_unique<Vision>(first.rt, first.lib, pool, o, slot_state_bytes());
+      load.huge_pages_mapped_bytes = pool.total_mapped_bytes();
+    }
     update_info();
   }
   void update_info() {

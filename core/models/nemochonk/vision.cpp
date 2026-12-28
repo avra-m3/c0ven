@@ -1,6 +1,7 @@
 #include "models/nemochonk/vision.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -87,13 +88,16 @@ VisionPlan::VisionPlan(const std::string &path, Pixtral &t) {
       w.data = it->second.span;
     }
     bytes += w.plane_bytes();
+    stages.back() += w.plane_bytes();
     tensors.emplace_back(&dst, std::move(w));
   };
   const auto d = t.width, h = t.hidden, e = t.output;
+  stages.push_back(0);
   bind(t.conv, "vision_encoder.patch_conv", "v.patch_embd", {d, 3, t.patch, t.patch});
   bind(t.pre, "vision_encoder.ln_pre", "v.pre_ln", {d});
   t.layers.resize(30);
   for (size_t i = 0; i < t.layers.size(); ++i) {
+    stages.push_back(0);
     auto &l = t.layers[i];
     const auto p = "vision_encoder.transformer.layers." + std::to_string(i) + ".";
     const auto g = "v.blk." + std::to_string(i) + ".";
@@ -107,13 +111,14 @@ VisionPlan::VisionPlan(const std::string &path, Pixtral &t) {
     bind(l.up, p + "feed_forward.w3", g + "ffn_up", {h, d});
     bind(l.down, p + "feed_forward.w2", g + "ffn_down", {d, h});
   }
+  stages.push_back(0);
   bind(t.post, "pre_mm_projector_norm", "mm.input_norm", {d});
   bind(t.merger, "patch_merger.merging_layer", "mm.patch_merger", {d, d * 4});
   bind(t.in, "vision_language_adapter.w_in", "mm.1", {e, d});
   bind(t.out, "vision_language_adapter.w_out", "mm.2", {e, e});
 }
 
-Vision::Vision(ze::Runtime &rt, HostPool &pool, const Options &opt, [[maybe_unused]] uint64_t slot_bytes)
+Vision::Vision(ze::Runtime &rt, ze::Library &lib, HostPool &pool, const Options &opt, [[maybe_unused]] uint64_t slot_bytes)
     : workers_(opt.cpu_threads ? opt.cpu_threads - 1 : 0), images_(opt.slots) {
   const VisionPlan plan(opt.vision_path, tower_);
   uint64_t largest = 0;
@@ -125,7 +130,16 @@ Vision::Vision(ze::Runtime &rt, HostPool &pool, const Options &opt, [[maybe_unus
 #ifdef ENGINE_STREAM_VISION_WEIGHTS
   budget = shared::vision_budget(pool, opt, slot_bytes, 4ull << 30);
 #endif
-  auto *dst = shared::vision_slab(pool, budget, plan.bytes);
+  const auto total = opt.card_memory(rt.cards()[0].memory);
+  uint8_t *dst = nullptr;
+  try {
+    weights_.allocate(rt, pool, budget, plan.stages);
+    dst = weights_.at(0);
+    device_.emplace(rt, lib, total - std::min(total, opt.reserve_bytes));
+  } catch (const std::runtime_error &e) {
+    std::fprintf(stderr, "engine: Pixtral host staging unavailable: %s; using CPU\n", e.what());
+  }
+  if (!dst) dst = shared::vision_slab(pool, budget, plan.bytes);
   if (!dst) {
     fallback_ = aligned_buffer(plan.bytes);
     dst = fallback_.get();
@@ -161,6 +175,7 @@ void Vision::place(uint32_t slot, uint32_t pos, uint32_t n, uint32_t streams, bo
     const auto end = im.first + image_span(shape, im.frames, im.grid_h, im.grid_w);
     if (pos + n <= im.first || pos >= end) continue;
     spans(im, pos, n, [&](uint32_t start, uint32_t src, uint32_t count) {
+      if (rows.empty() && device_) rows = device_->encode(tower_, weights_, im, workers_);
       if (rows.empty()) rows = tower_.encode(im.pixels, im.grid_h, im.grid_w, workers_);
       const auto offset = start * stride;
       for (uint32_t i = 0; i < count * streams; ++i)

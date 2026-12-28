@@ -40,24 +40,6 @@ Rows product(Pool &pool, const Rows &input, Pixtral::Weight weight, uint32_t col
   return result;
 }
 
-// Adjacent real/imaginary pairs. The first half of a head rotates by height with even frequencies,
-// the second by width with odd frequencies. Patches stay in window order throughout attention.
-Rows rotations(uint32_t n, uint32_t gw, uint32_t head) {
-  Rows cs(size_t(n) * head);
-  for (uint32_t p = 0; p < n; ++p) {
-    const uint32_t y = (p / (2 * gw)) * 2 + (p / 2) % 2;
-    const uint32_t x = (p / 4) % (gw / 2) * 2 + p % 2;
-    for (uint32_t i = 0; i < head; i += 2) {
-      const bool column = i >= head / 2;
-      const uint32_t freq = 2 * (i % (head / 2)) + 2 * column;
-      const float angle = (column ? x : y) * std::pow(10000.f, -float(freq) / head);
-      cs[p * head + i] = std::cos(angle);
-      cs[p * head + i + 1] = std::sin(angle);
-    }
-  }
-  return cs;
-}
-
 void rotate(Rows &x, const Rows &cs, uint32_t head, uint32_t d) {
   for (size_t offset = 0; offset < x.size(); offset += head) {
     const auto *pair = cs.data() + (offset / d) * head;
@@ -101,6 +83,24 @@ Rows attention(Pool &pool, const Rows &x, uint32_t d, uint32_t heads, const Rows
 }
 
 }  // namespace
+
+// Adjacent real/imaginary pairs. The first half of a head rotates by height with even frequencies,
+// the second by width with odd frequencies. Patches stay in window order throughout attention.
+std::vector<float> Pixtral::rotations(uint32_t n, uint32_t gw, uint32_t head) {
+  Rows cs(size_t(n) * head);
+  for (uint32_t p = 0; p < n; ++p) {
+    const uint32_t y = (p / (2 * gw)) * 2 + (p / 2) % 2;
+    const uint32_t x = (p / 4) % (gw / 2) * 2 + p % 2;
+    for (uint32_t i = 0; i < head; i += 2) {
+      const bool column = i >= head / 2;
+      const uint32_t freq = 2 * (i % (head / 2)) + 2 * column;
+      const float angle = (column ? x : y) * std::pow(10000.f, -float(freq) / head);
+      cs[p * head + i] = std::cos(angle);
+      cs[p * head + i + 1] = std::sin(angle);
+    }
+  }
+  return cs;
+}
 
 std::vector<uint16_t> Pixtral::encode(const uint8_t *rgb, uint32_t gh, uint32_t gw, Pool &pool) const {
   const uint64_t patches = uint64_t(gh) * gw;
