@@ -122,14 +122,24 @@ def _sync(path: Path) -> None:
         os.close(fd)
 
 
-def cached_files(sources: tuple[Path, ...], layout: str, size: int, build: Callable[[Path], None]) -> Path:
+def cached_files(
+    sources: tuple[Path, ...],
+    layout: str,
+    size: int,
+    build: Callable[[Path], None],
+    *,
+    identity: str | None = None,
+) -> Path:
     """Build one immutable directory under ENGINE_CACHE_DIR for source identities and a versioned layout.
+    When given, `identity` is the shard identity at planning time. Refuse changed sources even on a cache hit.
     Require at least `size` free bytes on a miss. `build` writes and closes files directly inside the given directory.
     Raise OSError or ValueError without publishing partial files."""
     cache = os.environ.get("ENGINE_CACHE_DIR")
     if not cache:
         raise ValueError("set ENGINE_CACHE_DIR to a writable drive for packed model files")
     stamp = shard_identity(sources)
+    if identity is not None and stamp != identity:
+        raise ValueError("source files changed since planning; plan again before packing")
     key = hashlib.sha256(f"{layout}\n{stamp}".encode()).hexdigest()
     root = Path(cache) / "packed"
     root.mkdir(parents=True, exist_ok=True)
