@@ -86,6 +86,8 @@ int main(int argc, char **argv) {
   const auto full = bind();
   EXPECT(full.experts == 512 && full.module == "qwen4exp", "the target does not select the MTP router");
   EXPECT(full.elements.size() == 28, "the three indexer weights are unused");
+  std::ofstream(manifest) << R"({"source":"checkpoint",)" << text.substr(text.find('{') + 1);
+  EXPECT(bind().elements == full.elements, "the source shard identity is not a tensor");
   const std::string mlp = "mtp.layers.0.mlp.";
   const fs::path gu = dir / (mlp + "experts.gate_up_proj"), down = dir / (mlp + "experts.down_proj");
   const auto good = fs::file_size(gu);
@@ -133,8 +135,12 @@ int main(int argc, char **argv) {
   target.ff = 512;
   EXPECT(refused(bind, "scratch"), "borrowed feed-forward scratch");
   target.ff = 640;
-  fs::resize_file(dir / (mlp + "gate.weight"), 384ull * target.embd * 2);
-  EXPECT(refused(bind, "no kernel module"), "unsupported router");
+  for (const auto &path : {gu, down, dir / (mlp + "gate.weight")})
+    fs::resize_file(path, fs::file_size(path) / 256 * 383);
+  const auto partial = bind();
+  EXPECT(partial.experts == 383 && partial.module == "qwen4exp", "partial expert batch");
+  fs::resize_file(dir / (mlp + "gate.weight"), 9ull * target.embd * 2);
+  EXPECT(refused(bind, "below expert_used_count"), "too few MTP router rows");
 
 
   const auto borrowed = tensors;

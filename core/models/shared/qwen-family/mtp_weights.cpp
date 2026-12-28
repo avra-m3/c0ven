@@ -327,10 +327,11 @@ void Model::load_mtp(Card &card) {
                   h.payload_bytes == payload;
         uint64_t hash = fnv(nullptr, 0);
         for (uint32_t e0 = 0; ok && e0 < s.experts; e0 += batch) {
-          ok = read_all(fd, buf.data(), buf.size());
+          const size_t bytes = std::min(batch, s.experts - e0) * split.slot_bytes;
+          ok = read_all(fd, buf.data(), bytes);
           if (!ok) break;
-          hash = fnv(buf.data(), buf.size(), hash);
-          card.up->copy(M.cache + (uint64_t)e0 * split.slot_bytes, buf.data(), (uint64_t)batch * split.slot_bytes);
+          hash = fnv(buf.data(), bytes, hash);
+          card.up->copy(M.cache + (uint64_t)e0 * split.slot_bytes, buf.data(), bytes);
           card.up->synchronize();
         }
         ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
@@ -357,7 +358,9 @@ void Model::load_mtp(Card &card) {
       head.payload_hash = fnv(nullptr, 0);
       bool writing = out >= 0 && write_all(out, &head, sizeof head);
       for (uint32_t e0 = 0; e0 < s.experts; e0 += batch) {
-        pool_->run(batch, [&](uint64_t i) {
+        const uint32_t nb = std::min(batch, s.experts - e0);
+        const size_t bytes = nb * split.slot_bytes;
+        pool_->run(nb, [&](uint64_t i) {
           const uint32_t e = e0 + (uint32_t)i;
           std::vector<float> f((size_t)std::max(ff, E) * E);
           std::vector<uint8_t> q((size_t)std::max<size_t>(ff * grow, E * drow));
@@ -376,11 +379,11 @@ void Model::load_mtp(Card &card) {
           ggml_quantize_chunk((ggml_type)qt, f.data(), q.data(), 0, E, ff, nullptr);
           to_runs(qt, {{q.data(), drow, 0, E, 0, ff / qk}}, slot + split.down_off);
         });
-        card.up->copy(M.cache + (uint64_t)e0 * split.slot_bytes, buf.data(), (uint64_t)batch * split.slot_bytes);
+        card.up->copy(M.cache + (uint64_t)e0 * split.slot_bytes, buf.data(), bytes);
         card.up->synchronize();
         if (writing) {
-          head.payload_hash = fnv(buf.data(), buf.size(), head.payload_hash);
-          writing = write_all(out, buf.data(), buf.size());
+          head.payload_hash = fnv(buf.data(), bytes, head.payload_hash);
+          writing = write_all(out, buf.data(), bytes);
         }
       }
       if (out >= 0) {
