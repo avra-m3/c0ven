@@ -13,6 +13,7 @@ from typing import cast
 
 from engine.api.abi import MAX_CARDS
 from engine.api.interface import CORE_RESERVE, PAGE_CELLS, OpenConfig, SplitKind, Tensor
+from engine.gguf_files import first_shard
 from engine.memory_plan import GIB, MIB, MemoryPlan, ModelMemory, PlanOptions, host_limit
 from engine.models.qwen4exp import numbers
 from engine.models.qwen4exp.draft import (
@@ -147,39 +148,61 @@ def planning_cards(available: int) -> int:
     return available
 
 
+def _mtp_companion(model: Path) -> Path | None:
+    root = model if model.is_dir() else model.parent
+    exact = first_shard(root / f"mtp-{model.name}")
+    if exact.is_file() and exact.suffix == ".gguf":
+        return exact
+    for directory in (root, root / "MTP", root / "mtp"):
+        matches = {
+            first_shard(file)
+            for file in directory.glob("mtp*.gguf")
+            if (file.name == "mtp.gguf" or file.name.startswith("mtp-")) and file.is_file()
+        }
+        if matches:
+            return matches.pop() if len(matches) == 1 else None
+    return None
+
+
 def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
-    """The drafter for `model` on any card count: `dflash/` with DFlash 2's `model.safetensors` and `config.json`
-    (MODEL_FILES.md, "The DFlash 2 drafter"), else the index or GGUF for an embedded MTP block, else `mtp/` with its
-    manifest (MODEL_FILES.md, "The MTP layer"), else None. A `dflash/` that holds only the split layout
-    (`dflash-manifest.json`) raises FileNotFoundError."""
+    """Find the drafter for `model` on any card count. Prefer DFlash, then embedded MTP, a companion GGUF,
+    then a raw MTP manifest. Return None if absent. `table_cache` optionally retains GGUF headers.
+    Raise FileNotFoundError for a legacy DFlash layout. Model header and I/O errors propagate."""
     dflash = find_dflash_dir(model)
     if dflash is not None:
         return dflash
     if is_safetensors(model):
         source = checkpoint(model)
-        return source.path if source.mtp else None
-    if model.is_file() and embedded_mtp_layer(file_table(model, table_cache)) is not None:
+        if source.mtp:
+            return source.path
+    elif model.is_file() and embedded_mtp_layer(file_table(model, table_cache)) is not None:
         return model
-    mtp = model.parent / "mtp"
+    if companion := _mtp_companion(model):
+        return companion
+    mtp = (model if model.is_dir() else model.parent) / "mtp"
     return mtp if (mtp / "mtp-manifest.json").is_file() else None
 
 
 def read_draft_shapes(
     draft: Path, model: Path | None, table_cache: Path | None = None
 ) -> tuple[dict[str, tuple[int, ...]], tuple[int, int] | None]:
-    """Read drafter tensor shapes and optional per-expert MTP bytes from a directory or from the model GGUF."""
+    """Read drafter tensor shapes and optional per-expert MTP bytes. `draft` is a directory, the target index
+    or a GGUF. `model` is required for a file. `table_cache` optionally retains GGUF headers. Raise ValueError
+    for an incompatible companion. Manifest, header and I/O errors propagate."""
     if draft.is_file():
         if model is None:
             raise ValueError(f"{draft} is a file, not a drafter directory")
-        if is_safetensors(model):
-            source = checkpoint(model)
-            if draft.resolve() != source.path.resolve() or not source.mtp:
-                raise ValueError(f"{draft}: not this checkpoint's MTP layer")
-            return {t.name: t.shape for t in source.mtp}, None
         raw = file_table(model, table_cache)
-        if draft.resolve() not in {p.resolve() for p in raw.shard_paths}:
-            raise ValueError(f"{draft} is a file, not this model's GGUF")
-        return read_gguf_mtp(raw)
+        if any(draft.samefile(p) for p in raw.shard_paths):
+            if is_safetensors(model):
+                source = checkpoint(model)
+                if not source.mtp:
+                    raise ValueError(f"{draft}: checkpoint has no MTP layer")
+                return {t.name: t.shape for t in source.mtp}, None
+            return read_gguf_mtp(raw)
+        if is_safetensors(draft):
+            raise ValueError(f"{draft}: not this checkpoint's MTP layer")
+        return read_gguf_mtp(file_table(draft, table_cache), target=decoder_table(raw))
     return read_shapes(draft), None
 
 
@@ -619,7 +642,7 @@ def open_from_plan(
     cpu_workers: int,
 ) -> tuple[OpenConfig, MemoryPlan]:
     """Build the ABI config for `mp` and `options`. A served model supplies its tensor offsets and splits;
-    the mock has none. `draft` is the optional drafter directory. `ENGINE_CPU_WORKERS` overrides `cpu_workers`."""
+    the mock has none. `draft` is the optional drafter path. `ENGINE_CPU_WORKERS` overrides `cpu_workers`."""
     tensors = (
         tuple(
             Tensor(t.name, t.ggml_type, t.shard - 1, t.offset, t.nbytes, t.shape, split_of(t.name), t.layer)

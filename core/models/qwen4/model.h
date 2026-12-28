@@ -15,13 +15,13 @@
 #include <optional>
 #include <string>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #include "api/model.h"
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "load/gguf.h"
+#include "load/staging.h"
 #include "load/weight_layout.h"
 #include "models/qwen4/draft_vocab.h"
 #include "models/qwen4/layout.h"
@@ -248,7 +248,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   void load_card(Card &card);
   // A tensor's bytes for the load, read with O_DIRECT (load/direct.h), never through the mapping; held until
   // unstage().
-  const GgufTensor &src(const std::string &name);
+  const GgufTensor &src(const std::string &name) { return staged_.read(gguf_.tensor(name), *reader_); }
   void unstage() { staged_.clear(); }
   void load_experts(bool first);
   std::unique_ptr<HostLayer> host_layer(uint32_t l, uint64_t n, const std::vector<uint64_t> &profile,
@@ -425,12 +425,8 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   uint32_t ring_level_ = 0;         // the ring's size on the cards (kst[4])
   uint32_t nslots_cached_ = 0;
   bool asleep_ = false;
-  struct StagedTensor {
-    GgufTensor t;
-    AlignedBuffer buf;
-  };
   std::unique_ptr<DirectReader> reader_;  // during a load
-  std::unordered_map<std::string, StagedTensor> staged_;
+  TensorStage staged_;
   LoadInfo info_;
   StepStats stats_;
 

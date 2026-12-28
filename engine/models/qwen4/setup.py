@@ -44,7 +44,7 @@ def open_config(
     *,
     cpu_workers: int = CPU_WORKERS,
 ) -> tuple[OpenConfig, MemoryPlan]:
-    """Plan for the Qwen4 GGUF, or the committed 35B table if model is None. A draft directory supplies its shapes;
+    """Plan for the Qwen4 GGUF, or the committed 35B table if model is None. A draft file or directory supplies shapes;
     without one the plan has no drafter. `table_cache` caches GGUF headers. Raise ValueError for an unsupported MTP
     router or PlanError if the plan does not fit or the DFlash width does not match."""
     table = table_of(model, table_cache)
