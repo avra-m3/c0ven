@@ -3,6 +3,7 @@ Flash-Next's plan and report are held to literal values."""
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -36,7 +37,7 @@ GOLDEN = [
             "experts_cached": 15706,
             "experts_total": 24576,
             "arena_bytes": 18151568000,
-            "streamed_kv_bytes": 3458203648,
+            "streamed_kv_bytes": 3422552064,
             "checkpoint_bytes": 947257344,
             "pages": 65536,
             "kv_resident_cells": 32768,
@@ -58,10 +59,10 @@ GOLDEN = [
             "experts_cached": 16984,
             "experts_total": 24576,
             "arena_bytes": 15536268800,
-            "streamed_kv_bytes": 35651584,
+            "streamed_kv_bytes": 0,
             "checkpoint_bytes": 947257344,
             "pages": 8192,
-            "kv_resident_cells": 32768,
+            "kv_resident_cells": 0,
             "ngram_bytes": 28800138240,
         },
     ),
@@ -80,10 +81,10 @@ GOLDEN = [
             "experts_cached": 15915,
             "experts_total": 24576,
             "arena_bytes": 17723870400,
-            "streamed_kv_bytes": 142606336,
+            "streamed_kv_bytes": 0,
             "checkpoint_bytes": 947257344,
             "pages": 32768,
-            "kv_resident_cells": 32768,
+            "kv_resident_cells": 0,
             "ngram_bytes": 28800138240,
         },
     ),
@@ -102,7 +103,7 @@ GOLDEN = [
             "experts_cached": 13078,
             "experts_total": 24576,
             "arena_bytes": 23529507200,
-            "streamed_kv_bytes": 13832814592,
+            "streamed_kv_bytes": 13690208256,
             "checkpoint_bytes": 947257344,
             "pages": 262144,
             "kv_resident_cells": 32768,
@@ -124,7 +125,7 @@ GOLDEN = [
             "experts_cached": 17303,
             "experts_total": 24576,
             "arena_bytes": 14883467200,
-            "streamed_kv_bytes": 1782579200,
+            "streamed_kv_bytes": 1711276032,
             "checkpoint_bytes": 947257344,
             "pages": 32768,
             "kv_resident_cells": 32768,
@@ -146,7 +147,7 @@ GOLDEN = [
             "experts_cached": 15691,
             "experts_total": 24576,
             "arena_bytes": 18182264000,
-            "streamed_kv_bytes": 3565158400,
+            "streamed_kv_bytes": 3422552064,
             "checkpoint_bytes": 947257344,
             "pages": 65536,
             "kv_resident_cells": 32768,
@@ -168,10 +169,10 @@ GOLDEN = [
             "experts_cached": 6322,
             "experts_total": 24576,
             "arena_bytes": 37354985600,
-            "streamed_kv_bytes": 35651584,
+            "streamed_kv_bytes": 0,
             "checkpoint_bytes": 944308224,
             "pages": 8192,
-            "kv_resident_cells": 32768,
+            "kv_resident_cells": 0,
             "ngram_bytes": 28800138240,
         },
     ),
@@ -190,7 +191,7 @@ GOLDEN = [
             "experts_cached": 24576,
             "experts_total": 24576,
             "arena_bytes": 0,
-            "streamed_kv_bytes": 3458203648,
+            "streamed_kv_bytes": 3422552064,
             "checkpoint_bytes": 947257344,
             "pages": 65536,
             "kv_resident_cells": 32768,
@@ -212,10 +213,10 @@ GOLDEN = [
             "experts_cached": 16984,
             "experts_total": 24576,
             "arena_bytes": 15536268800,
-            "streamed_kv_bytes": 35651584,
+            "streamed_kv_bytes": 0,
             "checkpoint_bytes": 947257344,
             "pages": 8192,
-            "kv_resident_cells": 32768,
+            "kv_resident_cells": 0,
             "ngram_bytes": 28800138240,
         },
     ),
@@ -234,10 +235,10 @@ GOLDEN = [
             "experts_cached": 19073,
             "experts_total": 24576,
             "arena_bytes": 11261339200,
-            "streamed_kv_bytes": 35651584,
+            "streamed_kv_bytes": 0,
             "checkpoint_bytes": 0,
             "pages": 8192,
-            "kv_resident_cells": 32768,
+            "kv_resident_cells": 0,
             "ngram_bytes": 28800138240,
         },
     ),
@@ -253,11 +254,11 @@ GOLDEN_ROWS = [
     ("free for experts per card", "16,562,685,942 B (15.43 GiB)"),
     ("experts cached", "15,706 of 24,576"),
     ("host arena", "18,151,568,000 B (16.90 GiB)"),
-    ("streamed KV", "3,458,203,648 B (3.22 GiB)"),
+    ("streamed KV", "3,422,552,064 B (3.19 GiB)"),
     ("checkpoints", "8 x 118,407,168 B"),
-    ("pinned host memory", "22,557,028,992 B (21.01 GiB)"),
+    ("pinned host memory", "22,521,377,408 B (20.97 GiB)"),
     ("n-gram table", "28,800,138,240 B (26.82 GiB), read from the file"),
-    ("host memory with working set (estimate)", "25,778,254,464 B (24.01 GiB)"),
+    ("host memory with working set (estimate)", "25,742,602,880 B (23.97 GiB)"),
     ("KV pages", "65,536 of 4 cells"),
 ]
 
@@ -266,11 +267,11 @@ GOLDEN_FIT = {
     "fit_card1": "Arc_Pro_B60,22.71GiB,IP_20.1.0,20_Xe_cores,PCIe_4.0_x8/22.71GiB/-",
     "fit_experts": "-/327/389",
     "fit_working": "-/3.39GiB/3.39GiB",
-    "fit_mem_available": "64.00GiB/24.01GiB/1.00GiB",
+    "fit_mem_available": "64.00GiB/23.97GiB/1.00GiB",
     "fit_memory_max": "-/-/-",
     "fit_ram_max": "-/-/-",
     "fit_arena": "-/16.90GiB/13.00GiB",
-    "fit_pinned": "-/21.01GiB/-",
+    "fit_pinned": "-/20.97GiB/-",
     "fit_swap": "8.00GiB,cgroup:-/-/-",
     "fit_memlock": "unlimited/-/-",
     "fit_cpu": "Test_CPU,32_CPUs,16_cores,quota:none/16_workers_by_cores/16_workers",
@@ -392,6 +393,22 @@ def test_three_tiers_from_what_the_host_has():
     assert t.bytes_of(t.ssd) == 940 * MIB
     assert p.host_bytes == p.arena_bytes + GIB + GIB
     assert any(name == "SSD tier, experts a layer" and value.startswith("4-37,") for name, value in p.rows())
+
+
+@pytest.mark.parametrize("limit", [0, 17, 100])
+def test_fixed_expert_cap_moves_the_rest_to_the_lower_tiers(limit: int):
+    p = plan(three_tiers(), replace(options(27), experts_per_layer=limit))
+    t = p.tiers
+    assert t is not None
+    assert t.vram == tuple(min(limit, count) for count in (64, 64, 42, 43))
+    assert t.arena == (32, 32, 21, 21)
+    assert all(g + h + d == 100 for g, h, d in zip(t.vram, t.arena, t.ssd, strict=True))
+
+
+@pytest.mark.parametrize("limit", [-1, 101])
+def test_invalid_expert_cap(limit: int):
+    with pytest.raises(PlanError, match="--experts"):
+        plan(three_tiers(), replace(options(27), experts_per_layer=limit))
 
 
 def test_the_arena_is_capped_by_what_is_left_to_hold():
@@ -624,13 +641,32 @@ def test_anon_huge_pages(tmp_path: Path):
     assert fit.anon_huge_pages(tmp_path / "none") is None
 
 
-def test_every_new_figure_is_unset_for_flash_next():
+def test_flash_next_only_allocates_the_ring_when_experts_spill():
     m = model_memory(TABLE)
-    assert (m.card_weights, m.layer_expert_bytes, m.hit_curve, m.ssd_tier) == ((), (), (), False)
-    assert (m.engram_cache, m.ssd_staging_ring, m.prompt_staging_per_card, m.prompt_host_ring, m.routes_per_row) == (
-        0,
-        0,
-        0,
-        0,
-        0,
-    )
+    assert m.ssd_tier
+    assert len(set(m.layer_expert_bytes)) > 1
+    assert sum(m.layer_expert_bytes) * (m.experts // m.layers) == m.expert_bytes * m.experts
+    assert m.routes_per_row == TABLE.field(f"{TABLE.architecture}.expert_used_count")
+    full = plan(m, plan_options(host_memory=64 * GIB))
+    assert not full.ssd_staging_bytes
+    assert full.tiers is None
+    cold = plan(m, plan_options(ram_max=12 * GIB))
+    assert cold.tiers
+    assert cold.ssd_staging_bytes == m.ssd_staging_ring > 0
+    assert cold.host_bytes <= 12 * GIB
+    assert cold.experts_cached == sum(cold.tiers.vram)
+    assert sum(cold.tiers.arena) > 0
+    assert sum(cold.tiers.ssd) > 0
+    for v, h, s in zip(cold.tiers.vram, cold.tiers.arena, cold.tiers.ssd, strict=True):
+        assert v + h + s == m.experts // m.layers
+
+
+@pytest.mark.parametrize("pieces", [0, 3])
+def test_memlock_limits_ordinary_not_reserved_arena_pieces(pieces: int):
+    m = model_memory(TABLE)
+    p = plan(m, plan_options(host_memory=100 * GIB, arena_memlock=8 * MIB, hugetlb_pool=pieces * GIB))
+    assert p.tiers
+    assert sum(p.tiers.ssd)
+    assert p.arena_bytes <= pieces * GIB
+    assert p.arena_hugetlb_claim == pieces * GIB
+    assert p.arena_bytes >= pieces * GIB - 4 * max(m.layer_expert_bytes)

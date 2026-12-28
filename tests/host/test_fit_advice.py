@@ -17,9 +17,7 @@ _QWEN = PlanOptions(cards=2, slots=4, context=262_144, usable_vram=6 * GIB, host
     ("arch", "options", "expected"),
     [
         pytest.param("nemochonk", _NANO, "--context 65536", marks=pytest.mark.model),
-        pytest.param(
-            "nemochonk", replace(_NANO, usable_vram=17 * GIB + 610_894_526), "--no-draft", marks=pytest.mark.model
-        ),
+        pytest.param("nemochonk", replace(_NANO, host_memory=27 * GIB), "--no-draft", marks=pytest.mark.model),
         # At one KV page only the short prompt capture fits alongside the draft layer.
         pytest.param(
             "nemochonk",
@@ -31,8 +29,8 @@ _QWEN = PlanOptions(cards=2, slots=4, context=262_144, usable_vram=6 * GIB, host
         ("qwen4exp", replace(_QWEN, slots=1, context=4096, usable_vram=int(7.07 * GIB)), "--context 2048"),
         ("qwen4", _QWEN, "--slots 2"),
         ("qwen4", replace(_QWEN, host_memory=None), "--slots 2"),
-        ("qwen4", replace(_QWEN, kv_tokens=1_048_576), "--context"),
-        ("qwen4", replace(_QWEN, usable_vram=20 * GIB, host_memory=14 * GIB), "--checkpoints 0"),
+        ("qwen4", replace(_QWEN, kv_tokens=1_048_576, kv_resident=32768, usable_vram=7 * GIB), "--context"),
+        ("qwen4", replace(_QWEN, usable_vram=20 * GIB, host_memory=14 * GIB), "--slots 3"),
         ("qwen4", replace(_QWEN, slots=1, context=100, usable_vram=4_447_053_056), "--context 64"),
     ],
 )

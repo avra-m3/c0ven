@@ -5,7 +5,7 @@ from pathlib import Path
 
 from engine.api.abi import MAX_STEP_SLOTS
 from engine.api.interface import OpenConfig
-from engine.memory_plan import MIB, MemoryPlan, PlanError, PlanOptions
+from engine.memory_plan import MemoryPlan, PlanError, PlanOptions
 from engine.models.qwen4.tensors import split_of, table_of
 from engine.models.qwen4exp.turns import ChatTokens
 from engine.models.qwen4exp.turns import checkpoint_rule as rule_of
@@ -64,16 +64,15 @@ def open_config(
             shapes,
             split_of,
             _WORKING,
-            card_vram=options.card_vram,
+            card_vram=options.group_vram,
             working_experts=256,
+            kv_tail_claims=1,
             dflash_attention_input=True,
             mtp_expert_bytes=mtp_expert_bytes,
-            resident_block_bytes=2 * MIB,  # ADR-0045: estimated device VM granularity.
         ),
         min_context=64,
         context_multiple=4,
         max_slots=MAX_STEP_SLOTS,
-        draft_kv_host=0,  # MTP and DFlash keep their draft KV on the cards.
     )
     mp = plan_with_vision(memory, options, table)
     return open_from_plan(

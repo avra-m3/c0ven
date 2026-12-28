@@ -32,7 +32,7 @@ ROW = MODEL.ngram_row_bytes + 8
 MEM_TOTAL = 125 * GIB
 
 
-def a_host(tmp_path: Path, free_pages: int = 36, page_kib: int = 1024 * 1024, available_gib: int = 14) -> host.Host:
+def a_host(tmp_path: Path, free_pages: int = 36, page_kib: int = 1024 * 1024, available_gib: int = 20) -> host.Host:
     (tmp_path / "proc/self").mkdir(parents=True)
     (tmp_path / "proc/meminfo").write_text(
         f"MemTotal: {MEM_TOTAL // 1024} kB\nMemAvailable: {available_gib * 1024 * 1024} kB\n"
@@ -246,7 +246,9 @@ def test_kv_slab_packs_buffers_without_padding() -> None:
     from engine.models.qwen4 import setup as qwen4_setup  # noqa: PLC0415
 
     page = 2 << 20
-    opts = plan_options(cards=2, slots=1, context=32_768, kv_tokens=34_888, hugetlb_pool=64 * GIB, huge_page=page)
+    opts = plan_options(
+        cards=2, slots=1, context=32_768, kv_tokens=34_888, kv_resident=32_768, hugetlb_pool=64 * GIB, huge_page=page
+    )
     _, p = qwen4_setup.open_config(None, opts, draft=None)
     assert p.host_page_budget().kv == 181 * page
 
@@ -341,11 +343,11 @@ def test_resident_flash_next_kv_leaves_the_last_page_for_checkpoints():
 
 def test_grouped_flash_next_rounds_to_page_classes():
     grouped = model_memory(from_tsv(), cards=3, widths=(2, 1))
-    p = plan(grouped, plan_options(cards=3, context=32_768, kv_tokens=32_769))
+    p = plan(grouped, plan_options(cards=3, context=32_768, kv_tokens=32_769, kv_resident=32_768))
     assert p.streamed_kv_bytes - p.draft_kv_bytes == 8194 * 4 * grouped.kv_cell_host
 
 
-def test_no_host_polling_leaves_kv_in_ordinary_ram():
+def test_disabling_staging_leaves_kv_in_ordinary_ram():
     o = plan_options(context=65_536, slots=1, checkpoints=4, huge_page=GIB)
     claim = plan(MODEL, replace(o, hugetlb_pool=64 * GIB)).arena_hugetlb_claim
     p = plan(MODEL, replace(o, hugetlb_pool=claim + GIB))
@@ -357,3 +359,50 @@ def test_no_host_polling_leaves_kv_in_ordinary_ram():
     assert placed.host_bytes == p.host_bytes - p.checkpoint_bytes
     with pytest.raises(ValueError, match="host memory"):
         plan(MODEL, replace(placed.options, ram_max=placed.host_bytes - 1))
+
+
+def test_ram_capped_qwen_can_reclaim_huge_pages_after_an_unbounded_probe():
+    # The server probes before it knows which pinned slabs will fit in the reserved page pool.
+    options = plan_options(
+        slots=1,
+        context=65_536,
+        kv_tokens=1_048_576,
+        kv_resident=32_768,
+        checkpoints=0,
+        huge_page=GIB,
+        hugetlb_pool=16 * GIB,
+    )
+    probe = plan(MODEL, options)
+    assert probe.tiers is None
+    assert probe.hugetlb_left == 0
+    limited = replace(probe, options=replace(options, ram_max=10 * GIB))
+    assert limited.host_page_budget(kv_staged=False).kv == 0
+    budget = limited.host_page_budget()
+    assert budget.kv == options.slab_bytes(probe.streamed_kv_bytes - probe.draft_kv_bytes) > 0
+    actual = plan(MODEL, replace(limited.options, kv_hugetlb=budget.kv))
+    assert actual.tiers
+    assert any(actual.tiers.ssd)
+    assert actual.host_bytes <= 10 * GIB
+    assert actual.arena_hugetlb_claim + budget.kv <= 16 * GIB
+
+
+def test_spare_ordinary_ram_after_kv_reassignment_does_not_restore_the_arena_claim():
+    options = plan_options(
+        slots=1,
+        context=65_536,
+        kv_tokens=1_048_576,
+        kv_resident=32_768,
+        checkpoints=0,
+        huge_page=GIB,
+        hugetlb_pool=64 * GIB,
+    )
+    probe = plan(MODEL, options)
+    need = options.slab_bytes(probe.streamed_kv_bytes - probe.draft_kv_bytes)
+    pool = probe.arena_hugetlb_claim + need - 2 * GIB
+    capped = replace(options, hugetlb_pool=pool, ram_max=14 * GIB)
+    budget = replace(probe, options=capped).host_page_budget()
+    assert budget.kv == need
+    actual = plan(MODEL, replace(capped, kv_hugetlb=budget.kv))
+    assert actual.tiers is None
+    assert actual.arena_hugetlb_claim + budget.kv <= pool
+    assert actual.host_bytes <= 14 * GIB

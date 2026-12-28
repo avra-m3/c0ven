@@ -381,6 +381,7 @@ def test_native_join(
             ip="12.55.8",
             discrete=True,
             host_flag_polling=False,
+            vm_block_bytes=2 * 2**20,
             memory=16 * GIB,
             free=free,
         )
