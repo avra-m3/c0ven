@@ -1,7 +1,6 @@
 // One shortcut MoE. The two residuals straddle the mixer; the output precedes its FFN writer.
 #pragma once
 
-#include <future>
 #include <memory>
 
 #include "models/nemochonk/experts.h"
@@ -72,7 +71,7 @@ class Moe {
     std::vector<Experts::Job> hits;
     std::vector<MissJob> staged;
     bool shared_reader = false;
-    std::future<MissStats> cpu;
+    Completion<MissStats> cpu;
   };
   // Single rank, with run's inputs. A ready norm is in shortcut_norm_buf for route,
   // norm_buf for complete. Complete consumes the shortcut on the same MoE.
