@@ -109,7 +109,27 @@ The tests find the same directory through `FLASH_MODEL_DIR`, by default `/models
 ## Getting the files
 
 `python -m tools.model_fetch` downloads a model file, the image encoder and the DFlash 2 drafter for you
-([quick start](../README.md#3-download-it)). The sections below say what it fetches, and how to do it by hand.
+([quick start](../README.md#3-download-it)). Give it a Flash-Next quant such as `IQ3_S` or one of these names:
+
+| Name | Target | Default directory |
+| --- | --- | --- |
+| `qwen4` | Qwen4 UD-Q4_K_XL | `/models/qwen4` |
+| `qwen4-q6` | Qwen4 UD-Q6_K_XL | `/models/qwen4` |
+| `nano` | indexed Nano safetensors, including Tekken, vision and NextN | `/models/nano` |
+| `nano-gguf` | Nano MXFP4 GGUF | `/models/nano-gguf` |
+
+`--dir` names the exact destination. Use separate directories for different families. The downloader checks
+existing files against the pinned sizes and SHA-256 sums. `--no-vision` skips a separate projector and
+`--no-draft` skips DFlash. Neither removes embedded tensors.
+
+For a GGUF with the Nano NextN companion:
+
+```sh
+python -m tools.model_fetch nano-gguf --dir /models/nano-gguf --no-draft
+python -m tools.mtp_fetch nano --dir /models/nano-gguf
+```
+
+For indexed Nano the shards already include the head.
 
 ### The model
 
