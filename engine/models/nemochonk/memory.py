@@ -183,6 +183,7 @@ def model_memory(table: TensorTable, cards: int, *, dflash: DflashMemory | None 
             text,
             weights_per_card=padded_weights,
             draft_per_card=dflash.weights,
+            draft_host=dflash.host,
             draft_kv_per_card=dflash.ring,
             draft_working_of=dflash.working,
             indexer_cell_per_card=indexer // cards,

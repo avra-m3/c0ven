@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "api/candidates.h"
 #include "models/shared/dflash_drafter.h"
 #include "models/shared/dflash_loader.h"
 
@@ -59,6 +60,8 @@ template <class RingT>
 struct DflashCardBuffers {
   uint32_t nq = 0, nkv = 0, ff = 0;
   uint16_t *fc = nullptr;
+  uint16_t *projection = nullptr;
+  float *projected = nullptr;
   float *hnorm = nullptr, *norm = nullptr;
   struct Layer {
     float *in_norm = nullptr, *post_norm = nullptr, *qn = nullptr, *kn = nullptr;
@@ -126,10 +129,7 @@ DfCandidates df_merge_candidates(const ValidatedDfBlocks &validated, const Dflas
           o.push_back({map_token(raw), cand.top_val[base + i]});
         }
       }
-      std::sort(o.begin(), o.end(), [](const Candidate &a, const Candidate &b) {
-        return a.logit != b.logit ? a.logit > b.logit : a.token < b.token;
-      });
-      if (o.size() > cand.max_candidates) o.resize(cand.max_candidates);
+      merge_candidates(o, cand.max_candidates);
     }
   }
   return out;
@@ -168,6 +168,18 @@ void df_gather_context(DraftPlan &ctx, TargetRows view, std::span<const Confirme
   }
 }
 
+// One pair of host codebooks serves all cards. Only rank zero projects the normalized head rows.
+template <class Runtime>
+DflashSelector df_load_selector(const std::string &dir, const DflashShape &s, uint32_t vocab, Runtime &rt) {
+  if (!s.selector_rank) return {};
+  if (s.target_vocab != vocab) throw std::runtime_error("DFlash 2 candidate selector vocabulary mismatch");
+  const DflashFile file(dir, s);
+  const size_t words = size_t(vocab) * s.selector_rank;
+  return {s.selector_rank, s.selector_top_k, file.tensor("candidate_selector.predecessor_codebook", words),
+          file.tensor("candidate_selector.successor_codebook", words),
+          static_cast<float *>(rt.alloc_host(size_t(STEP_MAX_ROWS) * s.selector_rank * sizeof(float)))};
+}
+
 // Load and shard DFlash 2 BF16 weights, norm weights, K/V ring buffers and scratch buffers onto one card.
 // Upload contract: `upload(src, bytes)` returns device-accessible memory owned by the caller with at least
 // natural alignment for float/uint16_t/DraftPlan/RingT. If `src` is null, memory is left uninitialized. If `src`
@@ -201,6 +213,8 @@ void df_load_card(DflashCardBuffers<RingT> &D, const DflashFile &file, const Dfl
     throw std::runtime_error("DFlash 2 attention buffers exceed address space");
   const size_t part_floats = part_stride * s.splits();
   const size_t ring = (size_t)slots * s.ring_len() * kd * sizeof(RingT);
+  if (!c && s.selector_rank)
+    D.projection = dev16(file.tensor("candidate_selector.hidden_projection.weight", size_t(s.selector_rank) * E));
   D.fc = dev16(file.tensor("fc.weight", (size_t)E * feat_dim));
   D.hnorm = devf(file.tensor("hidden_norm.weight", E));
   D.norm = devf(file.tensor("norm.weight", E));

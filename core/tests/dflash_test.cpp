@@ -1,6 +1,6 @@
 // The DFlash 2 drafter against a float CPU version of the same model, from its
 // model.safetensors: the main model's features over a full window (a reference prompt, repeated) as context, then a
-// block of 8 rows, each of which sees its own window. Gate: each row's final hidden state within 2%
+// full draft block. Each row sees its own window. Gate: each row's final hidden state within 2%
 // (relative RMS) of the CPU's; the cards keep activations in bf16. Then two slots' blocks in one pass give each slot
 // exactly the candidates it gets alone.
 #include <unistd.h>
@@ -14,12 +14,9 @@
 #include "ggml.h"
 #include "load/gguf.h"
 #ifdef TEST_QWEN4
-#include "models/qwen4/kernel_sizes.h"
 #include "models/qwen4/model.h"
 namespace tested = engine::qwen4;
 #else
-#include "models/qwen4exp/kernel_sizes.h"
-#include "models/qwen4exp/layout.h"
 #include "models/qwen4exp/model.h"
 namespace tested = engine::qwen4exp;
 #endif
@@ -28,8 +25,6 @@ namespace tested = engine::qwen4exp;
 using namespace engine;
 
 namespace {
-
-constexpr uint32_t E = Q_EMBD;
 
 std::vector<int32_t> tokens_of(const std::string &line) {
   std::vector<int32_t> v;
@@ -101,6 +96,7 @@ void rope(const shared::DflashShape &ds, float *x, uint32_t pos) {
 // The convolution's set (0 before a sublayer, 1 after it) over a block's rows x[t][E], dyn rows of ds.kp_dim().
 std::vector<float> conv(const shared::DflashShape &ds, const std::vector<float> &x, const std::vector<float> &dyn,
                         const std::vector<float> &base, uint32_t set, uint32_t n) {
+  const uint32_t E = ds.embd;
   std::vector<float> y((size_t)n * E);
   for (uint32_t t = 0; t < n; t++)
     for (uint32_t ch = 0; ch < E; ch++) {
@@ -118,6 +114,7 @@ std::vector<float> conv(const shared::DflashShape &ds, const std::vector<float> 
 std::vector<float> reference(const std::string &dir, const std::vector<std::vector<float>> &feat,
                              std::vector<float> h, uint32_t pos0, uint32_t n, bool causal,
                              const shared::DflashShape &ds) {
+  const uint32_t E = ds.embd;
   const size_t nc = feat.size(), kvd = (size_t)ds.kv_heads * ds.head_dim, qd = (size_t)ds.heads * ds.head_dim;
   auto fc = tensor(dir, "fc.weight", (size_t)E * ds.feat_dim());
   auto hnorm = tensor(dir, "hidden_norm.weight", E);
@@ -253,7 +250,7 @@ int main(int argc, char **argv) {
   constexpr bool causal = false;
 #endif
   EXPECT(argc >= 2, "usage: dflash_test <reference dir>");
-  const uint32_t B = STEP_MAX_RUN, N = (ds.sliding_window / B + 1) * B;
+  const uint32_t E = ds.embd, B = STEP_MAX_RUN, N = (ds.sliding_window / B + 1) * B;
   std::vector<int32_t> toks;
   {
     std::ifstream pf(std::string(argv[1]) + "/prompts.jsonl");
@@ -271,18 +268,18 @@ int main(int argc, char **argv) {
   tested::Model model(path, opt);
   EXPECT(model.drafter() && model.drafter()->proposes_from_history(), "the drafter is not DFlash 2");
 
-  // The prompt in steps of 8 rows, each step's features as the context, for both slots.
+  // The prompt in whole steps, each step's features as the context, for both slots.
   std::vector<std::vector<float>> feat;
   for (uint32_t s = 0; s < 2; s++) {
     model.reset_slot(s);
     model.df_start(s, 0);
-    for (uint32_t i = 0; i < N; i += 8) {
+    for (uint32_t i = 0; i < N; i += B) {
       std::vector<tested::StepIn> rows;
-      for (uint32_t k = i; k < i + 8; k++)
+      for (uint32_t k = i; k < i + B; k++)
         rows.push_back({s, k, toks[k], k ? toks[k - 1] : tested::kNoToken, k > 1 ? toks[k - 2] : tested::kNoToken});
-      model.step(rows.data(), 8);
-      model.df_pass(rows.data(), 8, nullptr, 0);
-      for (uint32_t r = 0; s == 0 && r < 8; r++) {
+      model.step(rows.data(), B);
+      model.df_pass(rows.data(), B, nullptr, 0);
+      for (uint32_t r = 0; s == 0 && r < B; r++) {
         auto f = model.df_features(r);
         feat.emplace_back(f.size());
         for (size_t j = 0; j < f.size(); j++) feat.back()[j] = bf16f(f[j]);
@@ -290,10 +287,10 @@ int main(int argc, char **argv) {
     }
   }
 
-  // One block of 8 on slot 0 against the CPU.
+  // A full block on slot 0 against the CPU.
   tested::DfBlock blk{0, N, toks[N], B};
-  auto alone8 = model.df_pass(nullptr, 0, &blk, 1);
-  EXPECT(alone8.size() == 1 && alone8[0].size() == B - 1, "a block of 8 gives 7 drafts' candidates");
+  auto alone = model.df_pass(nullptr, 0, &blk, 1);
+  EXPECT(alone.size() == 1 && alone[0].size() == B - 1, "one head row per mask token");
   auto hid = model.df_hidden();
   std::vector<float> emb((size_t)B * E);
   {

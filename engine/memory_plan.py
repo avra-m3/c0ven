@@ -106,6 +106,8 @@ class ModelMemory:
     staging_per_uncached: int = 0
     """Each card's prompt staging for one expert a layer it does not cache, bytes. The core takes it from what the
     experts have, so fewer cached experts cost more of it; `free_per_card` stays the memory before it."""
+    draft_host: int = 0
+    """Shared host bytes for draft weights and scratch, independent of slot count."""
     prompt_host_ring: int = 0
     """The ring prompts stage SSD-tier experts through, host bytes, taken before the arena."""
     routes_per_row: int = 0
@@ -347,6 +349,8 @@ class MemoryPlan:
     """As ModelMemory.engram_cache, host bytes."""
     ssd_staging_bytes: int = 0
     """As ModelMemory.ssd_staging_ring, host bytes."""
+    draft_host_bytes: int = 0
+    """As ModelMemory.draft_host, when drafting."""
     prompt_host_ring_bytes: int = 0
     """As ModelMemory.prompt_host_ring, host bytes."""
     prompt_staging_per_card: int = 0
@@ -482,6 +486,7 @@ class MemoryPlan:
             - self.kv_reserved_bytes
             - self.checkpoint_reserved_bytes
             + self.options.host_working
+            + self.draft_host_bytes
             + self.ngram_host_bytes
             + self.host_caches_bytes
         )
@@ -511,6 +516,7 @@ class MemoryPlan:
             ("usable VRAM per card", gib(self.usable_vram)),
             ("weights per card", gib(self.weights_per_card)),
             ("draft layer per card", gib(self.draft_per_card)),
+            *([("draft on the host", gib(self.draft_host_bytes))] if self.draft_host_bytes else []),
             ("working memory per card (estimate)", gib(self.working_per_card)),
             ("reserve per sequence per card", gib(self.reserve_per_sequence)),
             *([("shared KV pool per card", gib(self.shared_kv_per_card))] if self.shared_kv_per_card else []),
@@ -748,7 +754,7 @@ def _arena_budget(m: ModelMemory, o: PlanOptions, pinned_outside_arena: int) -> 
     if limit is None:
         return reserved
     ngram = max(0, m.ngram_bytes - o.ngram_hugetlb) if o.ngram_in_ram else 0
-    caches = m.engram_cache + m.ssd_staging_ring + m.prompt_host_ring
+    caches = m.engram_cache + m.ssd_staging_ring + m.prompt_host_ring + (m.draft_host if o.draft else 0)
     margin = SSD_TIER_HEADROOM if m.ssd_headroom is None else 0
     return reserved + max(0, limit - pinned_outside_arena - o.host_working - ngram - caches - margin)
 
@@ -904,6 +910,7 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
         layers=m.layers,
         weights_per_card=max(weights),
         draft_per_card=draft,
+        draft_host_bytes=m.draft_host if o.draft else 0,
         working_per_card=working,
         reserve_per_sequence=per_sequence,
         reserve_per_card=reserve,

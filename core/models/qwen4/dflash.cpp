@@ -48,6 +48,7 @@ void Model::init_dflash() {
   dfc_.check_target_layers(shape_.layers);
   if ((uint32_t)dfc_.mask_token >= shape_.vocab)
     throw std::runtime_error("DFlash 2's mask token is outside the model's vocabulary");
+  selector = shared::df_load_selector(opt_.draft_dir, dfc_.shape, shape_.vocab, *rt_);
   df_on_ = true;
   if (ngroups() > 1) {
     df_feat_host_ = static_cast<uint16_t *>(rt_->alloc_host((size_t)STEP_MAX_ROWS * dfc_.shape.feat_dim() * 2));
@@ -59,8 +60,9 @@ void Model::init_dflash() {
   std::memset(dfbplan_, 0, sizeof(DraftPlan));
   dfembed_ = static_cast<float *>(rt_->alloc_host(STEP_MAX_ROWS * dfc_.shape.embd * 4));
   dfex_ = static_cast<float *>(rt_->alloc_host((size_t)2 * dfc_.shape.layers * C * STEP_MAX_ROWS * dfc_.shape.embd * 4));
-  dtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * opt_.candidates * 4));
-  dtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * opt_.candidates * 4));
+  const uint32_t k = std::max(opt_.candidates, selector.top_k);
+  dtop_idx_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * k * 4));
+  dtop_val_ = static_cast<float *>(rt_->alloc_host((size_t)C * STEP_MAX_ROWS * k * 4));
   dtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(C * STEP_MAX_ROWS * 4));
   // The exchanges' events, then one a card: its context pass is done (each list runs on a queue of its own).
   devents_ = std::make_unique<ze::EventPool>(*rt_, (2 * dfc_.shape.layers + 1) * C);
@@ -71,6 +73,7 @@ void Model::init_dflash() {
 void Model::load_dflash(Card &card) {
   card.df = std::make_unique<DfCard>();
   DfCard &D = *card.df;
+  D.projected = selector.projected;
   D.vocab = df_vocab_.slice(card.vocab0, card.vocab_n);
   if (!df_vocab_.ids.empty() && D.vocab.count)
     D.token_ids = upload<uint32_t>(card, df_vocab_.ids.data() + D.vocab.offset, D.vocab.count * sizeof(uint32_t));
@@ -120,9 +123,10 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
              {m.p, m.rows, m.bpr, card.xa8, m.K, (uint32_t)a8_bytes(m.K), nhead, card.logits, card.vocab_n,
               card.grids, D.token_ids, card.vocab0, D.vocab.count}, (D.vocab.count + group - 1) / group, 1, 1, 64);
   }
-  uint32_t *ti = dtop_idx_ + (size_t)c * STEP_MAX_ROWS * opt_.candidates;
-  float *tv = dtop_val_ + (size_t)c * STEP_MAX_ROWS * opt_.candidates;
-  L.launch(head("topk_rows"), {card.logits, card.vocab_n, D.vocab.count, opt_.candidates, D.vocab.offset, nhead, ti, tv,
+  const uint32_t k = std::max(opt_.candidates, selector.top_k);
+  uint32_t *ti = dtop_idx_ + (size_t)c * STEP_MAX_ROWS * k;
+  float *tv = dtop_val_ + (size_t)c * STEP_MAX_ROWS * k;
+  L.launch(head("topk_rows"), {card.logits, card.vocab_n, D.vocab.count, k, D.vocab.offset, nhead, ti, tv,
                                dtop_n_ + (size_t)c * STEP_MAX_ROWS},
            Wh, 1, 1, 1024);
   L.close();
@@ -154,7 +158,7 @@ DfCandidates Model::df_submit(const DfBlock *blocks, uint32_t nblocks) {
   const GgufTensor &te = token_embedding_;
   const auto to_float = nblocks ? ggml_get_type_traits((ggml_type)te.type)->to_float : nullptr;
   const shared::DflashPassConfig cfg{C, opt_.slots, dfc_.shape.sliding_window, dfc_.mask_token, dfc_.is_causal, dffirst_};
-  const shared::DflashCandidateView cand{C, opt_.candidates, dtop_idx_, dtop_val_, dtop_n_};
+  const shared::DflashCandidateView cand{C, std::max(opt_.candidates, selector.top_k), dtop_idx_, dtop_val_, dtop_n_};
   if (nblocks) {
     const auto v = shared::df_validate_blocks(span, opt_.slots);
     const shared::DflashBlockKey key{shared::df_pow2_width(v.total_rows), shared::df_pow2_width(v.head_rows)};

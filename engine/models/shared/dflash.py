@@ -14,8 +14,7 @@ from engine.safetensors import read_json
 
 DFLASH_FILES = ("model.safetensors", "config.json")
 """DFlash 2's published files in its directory (core/models/shared/dflash_loader.h)."""
-DFLASH_UNUSED = "candidate_selector."
-"""The checkpoint's candidate selector, which the core does not load (ADR-0050 item 5)."""
+_CODEBOOKS = ("candidate_selector.predecessor_codebook", "candidate_selector.successor_codebook")
 # shared/step.h: verifier capacity, including the anchor, and total rows across slots.
 _MAX_RUN = 8
 STEP_ROWS = 16
@@ -35,6 +34,8 @@ _SPLIT = (
 def draft_weight_bytes(name: str, shape: tuple[int, ...], cards: int) -> int:
     """Per-card bytes for one loaded draft tensor. Widen norms and convolution kernels to F32.
     Supply the checkpoint name, dimensions and a positive card count compatible with the projection split."""
+    if name in _CODEBOOKS:
+        return 0
     values = math.prod(shape)
     if "norm" in name or name.endswith("base_kernel"):
         return values * 4
@@ -47,6 +48,7 @@ class DflashGeometry:
 
     heads, kv_heads and ff are whole-model counts before splitting. targets gives ordered readout IDs.
     group is the number of channels sharing one convolution weight. window counts positions per slot.
+    selector_rank, selector_top_k and selector_vocab count features, candidates and tokens, or zero if absent.
     """
 
     embd: int
@@ -59,6 +61,14 @@ class DflashGeometry:
     targets: tuple[int, ...]
     mask: int
     causal: bool
+    selector_rank: int = 0
+    selector_top_k: int = 0
+    selector_vocab: int = 0
+
+    @property
+    def selector_host_bytes(self) -> int:
+        """Host bytes shared by the draft cards: two BF16 codebooks and one F32 projection per row."""
+        return 4 * self.selector_rank * (self.selector_vocab + STEP_ROWS)
 
     @property
     def features(self) -> int:
@@ -113,7 +123,12 @@ class DflashGeometry:
         for branch in ("attention_conv", "mlp_conv"):
             layer[f"{branch}.base_kernel"] = (2, 2, e)
             layer[f"{branch}.kernel_projection.weight"] = (self.taps, e)
+        selector: dict[str, tuple[int, ...]] = {}
+        if self.selector_rank:
+            selector = {name: (self.selector_vocab, self.selector_rank) for name in _CODEBOOKS}
+            selector["candidate_selector.hidden_projection.weight"] = (self.selector_rank, e)
         return {
+            **selector,
             "fc.weight": (e, self.features),
             "hidden_norm.weight": (e,),
             "norm.weight": (e,),
@@ -173,7 +188,13 @@ def read_dflash_geometry(directory: Path, *, expected: dict[str, object] | None 
         if type(layer) is not int or not 0 <= layer < 2**32 - 1 or (targets and layer <= targets[-1]):
             raise ValueError(f"{directory}: invalid target_layer_ids")
         targets.append(layer)
-    result = DflashGeometry(embd, heads, kv, width, ff, group, window, tuple(targets), mask, causal)
+    rank = top_k = vocab = 0
+    if "selector_rank" in draft or "selector_top_k" in draft:
+        rank, top_k = dim("selector_rank", draft), dim("selector_top_k", draft)
+        vocab = dim("vocab_size")
+        if rank > embd or top_k > vocab:
+            raise ValueError(f"{directory}: invalid DFlash 2 candidate selector dimensions")
+    result = DflashGeometry(embd, heads, kv, width, ff, group, window, tuple(targets), mask, causal, rank, top_k, vocab)
     if result.splits * (width + 2) >= 2**32:
         raise ValueError(f"{directory}: DFlash 2 split stride exceeds 32 bits")
     return result
@@ -265,7 +286,7 @@ def _is_nonneg_int(value: object) -> bool:
 def read_dflash_shapes(
     directory: Path, *, expected: dict[str, tuple[int, ...]] | None = None
 ) -> dict[str, tuple[int, ...]]:
-    """Read the directory's model.safetensors header, excluding metadata and the unused candidate selector.
+    """Read the directory's model.safetensors header, excluding metadata. Normalize codebook names.
     With expected, require those exact BF16 tensors, dimensions and byte lengths.
     Raise ValueError on malformed or incompatible headers and OSError on I/O."""
 
@@ -305,13 +326,15 @@ def read_dflash_shapes(
         begin, end = cast("tuple[int, int]", tuple(cast("list[int]", offsets)))
         if end < begin or end > payload_size:
             raise ValueError(f"{weights}: {name} data_offsets out of bounds")
-        if not name.startswith(DFLASH_UNUSED):
-            dims = tuple(cast("list[int]", shape))
-            if expected is not None and (
-                expected.get(name) != dims or meta.get("dtype") != "BF16" or end - begin != 2 * math.prod(dims)
-            ):
-                raise ValueError(f"{weights}: incompatible DFlash 2 tensor {name}")
-            shapes[name] = dims
+        if name.removesuffix(".weight") in _CODEBOOKS:
+            name = name.removesuffix(".weight")
+        dims = tuple(cast("list[int]", shape))
+        if name in shapes or (
+            expected is not None
+            and (expected.get(name) != dims or meta.get("dtype") != "BF16" or end - begin != 2 * math.prod(dims))
+        ):
+            raise ValueError(f"{weights}: incompatible DFlash 2 tensor {name}")
+        shapes[name] = dims
     if expected is not None and (missing := expected.keys() - shapes.keys()):
         raise ValueError(f"{weights}: missing DFlash 2 tensor {min(missing)}")
     return shapes
