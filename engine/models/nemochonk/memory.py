@@ -78,8 +78,7 @@ def _device_pool(memory: ModelMemory, options: PlanOptions, prompt_chunk: int) -
             pool += options.slots * memory.draft_kv_per_card
             scratch = dflash_working(prompt_chunk)
         else:
-            # MTP has one sequential MQA pool, replicated KV and page-striped index.
-            pool += pages * PAGE_CELLS * (2 * 256 * 2 + 128 * 2 // memory.cards)
+            # MTP shares the target page table. Its cells count in the pool above.
             hidden = (options.slots + 2 * rows + -(-prompt_chunk // rows) * rows) * 3072 * 2
             scratch = hidden + rows * (2 * 3072 + options.context) * 4
         # A cached working set already includes the draft buffers (the cache key includes the drafter).
@@ -101,6 +100,11 @@ def _expert_sizes(table: TensorTable, layers: set[int]) -> tuple[int, int]:
     if len(payloads) != 1 or len(sizes) != len(layers) * table.params["moe"]["num_experts"]:
         raise ValueError("inconsistent routed expert bank")
     return payloads.pop(), max(padded for _, padded in sizes.values())
+
+
+def _head_bytes(width: int, fp8: bool) -> int:
+    # MXFP8 stores one scale byte per block of 32 codes.
+    return width // 32 * 33 if fp8 else width * 2
 
 
 def model_memory(table: TensorTable, cards: int, *, dflash: DflashMemory | None = None) -> ModelMemory:
@@ -125,9 +129,9 @@ def model_memory(table: TensorTable, cards: int, *, dflash: DflashMemory | None 
     if not context:
         raise ValueError("max_position_embeddings cannot hold a full KV page")
 
-    # One BF16 key and value per position, plus a separate BF16 index key.
-    kv = pattern.count("*") * 2 * p["head_dim"] * 2
-    indexer = pattern.count("*") * p["dsa"]["head_dim"] * 2
+    dsa = p["dsa"]
+    kv = pattern.count("*") * 2 * _head_bytes(p["head_dim"], dsa.get("fp8_kv_cache", False))
+    indexer = pattern.count("*") * _head_bytes(dsa["head_dim"], dsa.get("fp8_indexer", False))
     g = p["gdp"]
     # FP32 recurrent matrices and BF16 convolution history for Q and each Householder K/V pair.
     q = g["n_qk_heads"] * g["qk_head_dim"]
@@ -194,11 +198,16 @@ def model_memory(table: TensorTable, cards: int, *, dflash: DflashMemory | None 
         return text
     # Draft-only packed MXFP4 copy of output.weight (16B codes + 1B scale per 32-value block).
     draft_bytes += -(-((p["vocab_size"] // cards) * (p["dim"] // 32) * 17) // 256) * 256
+    # The draft layer may use a different representation. GGUF has no DSA flags.
+    mtp = p.get("mtp", {}).get("dsa", {})
+    draft_kv = 2 * _head_bytes(p["head_dim"], mtp.get("fp8_kv_cache", False))
+    draft_index = _head_bytes(dsa["head_dim"], mtp.get("fp8_indexer", False))
     return replace(
         text,
         weights_per_card=padded_weights,
         draft_per_card=draft_bytes,
-        indexer_cell_per_card=indexer // cards,
+        kv_cell_per_card=kv + draft_kv,
+        indexer_cell_per_card=(indexer + draft_index) // cards,
         state_per_card=state // cards,
         checkpoint_bytes=text.checkpoint_bytes + 3072 * 2,  # Deferred BF16 row.
         without_draft=text,

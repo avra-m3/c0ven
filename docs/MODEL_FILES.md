@@ -278,6 +278,11 @@ For indexed weights, the
 [shape checks](adr/0128-nano-shape.md) accept smaller dense layers and vocabularies. The Tekken
 vocabulary must match the embedding table. DFlash needs the original vocabulary and layer order.
 
+In `params.json`, `dsa.fp8_kv_cache` selects MXFP8 for keys and values. `dsa.fp8_indexer` selects it for
+index keys. The draft layer reads its own flags under `mtp.dsa`. Missing or false flags select BF16.
+GGUF uses BF16. Each MXFP8 cell stores one E4M3FN byte per value and one scale byte per 32 values.
+Both cards hold K and V. Each holds the index keys for its own pages.
+
 For still images, put
 [`mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf)
 beside the GGUF text model. The server loads that exact file name automatically. With either text format,

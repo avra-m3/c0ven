@@ -24,7 +24,7 @@ static T *host(ze::Runtime &rt, size_t count) {
   return p;
 }
 
-static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t heads) {
+static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t heads, bool fp8) {
   constexpr uint32_t width = 256, budget = 2048, pages = budget / KV_PAGE_CELLS;
   constexpr uint32_t lengths[] = {1, 63, 64, 65, 67, 129, 2048};
   constexpr uint32_t rows = std::size(lengths);
@@ -36,12 +36,13 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
   auto *counts = host<uint32_t>(rt, rows);
   auto *q = host<ggml_bf16_t>(rt, size), *qt = host<ggml_bf16_t>(rt, size);
   auto *k = host<ggml_bf16_t>(rt, budget * width), *v = host<ggml_bf16_t>(rt, budget * width);
+  auto *kc = host<uint8_t>(rt, budget * 264), *vc = host<uint8_t>(rt, budget * 264);
   auto *decode = host<ggml_bf16_t>(rt, size), *prefill = host<ggml_bf16_t>(rt, size);
   auto *part = host<float>(rt, rows * heads * (budget / 64) * (width + 2));
   step->nrows = prompt->n = rows;
   for (uint32_t p = 0; p < pages; ++p) pt[p] = pages - 1 - p;
   for (uint32_t i = 0; i < budget; ++i) {
-    const auto cell = kv_cell(pt[i / KV_PAGE_CELLS], i);
+    const auto cell = fp8 ? i : kv_cell(pt[i / KV_PAGE_CELLS], i);
     k[cell * width] = ggml_fp32_to_bf16(i == 64 ? 1.f : 0.f);
     for (uint32_t d = 0; d < width; ++d)
       v[cell * width + d] = ggml_fp32_to_bf16((i < 64 ? 1.f : -1.f) * (d % 3 ? -1.f : 1.f));
@@ -54,12 +55,28 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
       q[(r * heads + h) * width] = ggml_fp32_to_bf16(h % 2 ? 32.f : 0.f);
   }
   auto kernel = [&](const char *name) { return lib.get(0, "attention_bf16", name); };
-  list.launch(kernel("attn_transpose"), {q, qt}, heads, rows, 1, width);
-  const uint32_t g_rows = 8u / (heads / 8u);
-  list.launch(kernel("p_attn_xmx"), {qt, pt, k, v, heads, heads, 1u, cells, counts, prompt, prefill, pages, budget},
-              1, (rows + g_rows - 1u) / g_rows, 1, width);
-  list.launch(kernel(heads == 8 ? "attn_split8" : "attn_split"),
-              {q, k, v, pt, pages, heads, 1u, cells, counts, step, part}, 1, rows, budget / 64, width);
+  if (fp8) {
+    const void *none = nullptr;
+    auto *store = host<PromptPlan>(rt, 1);
+    store->n = budget;
+    list.launch(kernel("attn_store_fp8"), {k, v, kc, vc, pt, pages, store, none}, budget, 1, 1, width);
+    list.launch(kernel("p_attn_fp8"), {q, pt, kc, vc, heads, 1u, cells, counts, prompt, prefill, none, pages},
+                heads / 8, rows, 1, width);
+    list.launch(kernel(heads == 8 ? "attn_split8_fp8" : "attn_split_fp8"),
+                {q, kc, vc, pt, pages, heads, 1u, cells, counts, step, part}, 1, rows, heads, width);
+    list.synchronize();
+    const auto peak = kv_cell(pt[64 / KV_PAGE_CELLS], 64) * 264;
+    EXPECT(kc[peak] == 0x78 && kc[peak + 256] == 119, "expected 1 as 256 x 2^-8");
+    EXPECT(vc[peak] == 0xf8 && vc[peak + 1] == 0x78 && vc[peak + 263] == 119, "signed FP8 values");
+    rt.free(store);
+  } else {
+    list.launch(kernel("attn_transpose"), {q, qt}, heads, rows, 1, width);
+    const uint32_t g_rows = 8u / (heads / 8u);
+    list.launch(kernel("p_attn_xmx"), {qt, pt, k, v, heads, heads, 1u, cells, counts, prompt, prefill, pages, budget},
+                1, (rows + g_rows - 1u) / g_rows, 1, width);
+    list.launch(kernel(heads == 8 ? "attn_split8" : "attn_split"),
+                {q, k, v, pt, pages, heads, 1u, cells, counts, step, part}, 1, rows, budget / 64, width);
+  }
   list.launch(kernel(heads == 8 ? "attn_merge8" : "attn_merge"), {heads, counts, step, part, decode},
               heads, rows, 1, width);
   list.synchronize();
@@ -89,6 +106,8 @@ static void check_attention(ze::Runtime &rt, ze::Library &lib, ze::List &list, u
   rt.free(qt);
   rt.free(k);
   rt.free(v);
+  rt.free(kc);
+  rt.free(vc);
   rt.free(part);
   rt.free(decode);
   rt.free(prefill);
@@ -154,6 +173,61 @@ static void check_fp32(const char *what, const float *got, const std::vector<dou
   for (size_t i = 0; i < want.size(); ++i) near(what, i, got[i], want[i], 1e-5 * peak);
 }
 
+// Alternating signs have zero mean and unit variance. LayerNorm plus a 0.75 bias
+// rounds to -0.25 or 1.75, including the highest finite E4M3FN code.
+static void check_fp8_index(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
+  constexpr uint32_t rows = 17, length = 19, pages = 6;
+  auto *pt = host<uint32_t>(rt, pages);
+  for (uint32_t i = 0; i < pages; ++i) pt[i] = pages - 2 - (i & ~1u) + i % 2;
+  auto *q = noise(rt, rows * 512, 114), *weights = noise(rt, rows * 4, 115);
+  auto *x = host<ggml_bf16_t>(rt, length * 128);
+  auto *w = host<ggml_bf16_t>(rt, 128), *b = host<ggml_bf16_t>(rt, 128);
+  auto *keys = host<uint8_t>(rt, pages / 2 * KV_PAGE_CELLS * 132);
+  auto *score = host<float>(rt, rows * length), *prompt = host<float>(rt, rows * length);
+  auto sign = [](uint32_t t, uint32_t d) { return (d & (1u << (t % 5))) ? 1.f : -1.f; };
+  for (uint32_t t = 0; t < length; ++t)
+    for (uint32_t d = 0; d < 128; ++d) x[t * 128 + d] = ggml_fp32_to_bf16(sign(t, d));
+  std::fill_n(w, 128, ggml_fp32_to_bf16(1.f));
+  std::fill_n(b, 128, ggml_fp32_to_bf16(.75f));
+  auto kernel = [&](const char *name) { return lib.get(0, "index_bf16", name); };
+  const void *none = nullptr;
+  for (uint32_t card : {0u, 1u}) {
+    std::fill_n(score, rows * length, -1.f);
+    std::fill_n(prompt, rows * length, -1.f);
+    list.launch(kernel("index_norm_fp8"), {x, w, b, keys, pt, pages, 0u, 0u, 2u, card, none}, length, 1, 1, 128);
+    list.launch(kernel("index_scores_fp8"), {q, keys, weights, pt, pages, 0u, length, score, 2u, card, none},
+                1, rows, 1, 64);
+    list.launch(kernel("index_scores_xmx_fp8"), {q, keys, weights, pt, pages, 0u, rows, length, prompt, 2u, card},
+                1, (rows + 15) / 16, 1, 64);
+    list.synchronize();
+    std::vector<double> expected(rows * length, -1.);
+    uint32_t local = 0;
+    for (uint32_t t = 0; t < length; ++t) {
+      if (t / KV_PAGE_CELLS % 2 != card) continue;
+      const auto *key = keys + kv_cell(pt[t / KV_PAGE_CELLS] / 2, t) * 132;
+      for (uint32_t d = 0; d < 128; ++d)
+        EXPECT(key[d] == (sign(t, d) > 0 ? 0x7e : 0xe8) && key[128 + d / 32] == 119,
+               "wrong FP8 index code or scale at %u,%u", t, d);
+      for (uint32_t r = 0; r < rows; ++r) {
+        double result = 0.;
+        for (uint32_t h = 0; h < 4; ++h) {
+          double dot = 0.;
+          for (uint32_t d = 0; d < 128; ++d)
+            dot += ggml_bf16_to_fp32(q[(r * 4 + h) * 128 + d]) * (sign(t, d) + .75);
+          result += .5 * ggml_bf16_to_fp32(weights[r * 4 + h]) * std::max(0., dot / std::sqrt(128.));
+        }
+        expected[r * length + local] = result;
+      }
+      ++local;
+    }
+    check_fp32("index_scores_fp8", score, expected);
+    check_fp32("index_scores_xmx_fp8", prompt, expected);
+  }
+  for (void *p : {(void *)pt, (void *)q, (void *)weights, (void *)x, (void *)w, (void *)b, (void *)keys,
+                  (void *)score, (void *)prompt})
+    rt.free(p);
+}
+
 // BF16 encodings increase with magnitude on each side of zero. Both zeros have rank zero.
 static void check_bf16(const char *what, size_t i, ggml_bf16_t got, ggml_bf16_t want) {
   auto rank = [](ggml_bf16_t x) { return x.bits & 0x8000 ? -(x.bits & 0x7fff) : int(x.bits); };
@@ -164,6 +238,74 @@ static void check_bf16(const char *what, size_t i, ggml_bf16_t got, ggml_bf16_t 
 
 static void near(const char *what, size_t count, const ggml_bf16_t *got, const ggml_bf16_t *want) {
   for (size_t i = 0; i < count; ++i) check_bf16(what, i, got[i], want[i]);
+}
+
+// Integer multiples of a power of two through 15 survive E4M3 packing exactly.
+// Leave the reference in logical order while the cache permutes pages.
+static void check_fp8_prompt(ze::Runtime &rt, ze::Library &lib, ze::List &list, uint32_t heads) {
+  constexpr uint32_t lengths[] = {1, 15, 16, 17, 255, 256, 257, 1025, 2047, 2048};
+  constexpr uint32_t rows = std::size(lengths), width = 256, budget = 2048, span = 2 * budget;
+  constexpr uint32_t pages = span / KV_PAGE_CELLS;
+  const uint32_t size = rows * heads * width;
+  auto *store = host<PromptPlan>(rt, 1), *prompt = host<PromptPlan>(rt, 1);
+  store->n = span;
+  prompt->n = rows;
+  auto *pt = host<uint32_t>(rt, pages), *counts = host<uint32_t>(rt, rows);
+  auto *cells = host<uint32_t>(rt, rows * budget);
+  for (uint32_t p = 0; p < pages; ++p) pt[p] = (73 * p + 38) % pages;
+  for (uint32_t r = 0; r < rows; ++r) {
+    counts[r] = lengths[r];
+    for (uint32_t i = 0; i < counts[r]; ++i) cells[r * budget + i] = 2 * i + r % 2;
+  }
+  auto *q = noise(rt, size, 116);
+  auto *k = host<ggml_bf16_t>(rt, span * width), *v = host<ggml_bf16_t>(rt, span * width);
+  std::mt19937 rng(117);
+  for (uint32_t i = 0; i < span * width; ++i) {
+    const float unit = std::ldexp(1.f, -4 - int(i / 32 % 3));
+    k[i] = ggml_fp32_to_bf16((int(rng() % 31) - 15) * unit);
+    v[i] = ggml_fp32_to_bf16((1 + rng() % 15) * (i % 2 ? -unit : unit));
+  }
+  auto *kc = host<uint8_t>(rt, span * 264), *vc = host<uint8_t>(rt, span * 264);
+  auto *out = host<ggml_bf16_t>(rt, size);
+  auto *out32 = host<float>(rt, size);
+  auto kernel = [&](const char *name) { return lib.get(0, "attention_bf16", name); };
+  const void *none = nullptr;
+  list.launch(kernel("attn_store_fp8"), {k, v, kc, vc, pt, pages, store, none}, span, 1, 1, width);
+  list.launch(kernel("p_attn_fp8"), {q, pt, kc, vc, heads, 1u, cells, counts, prompt, out, none, pages},
+              heads / 8, rows, 1, width);
+  list.launch(kernel("p_attn_fp8"), {q, pt, kc, vc, heads, 1u, cells, counts, prompt, none, out32, pages},
+              heads, rows, 1, width);
+  list.synchronize();
+  std::vector<double> reference(size), scores(budget);
+  for (uint32_t r = 0; r < rows; ++r)
+    for (uint32_t h = 0; h < heads; ++h) {
+      const auto base = (r * heads + h) * width;
+      double sum = 0.;
+      for (uint32_t i = 0; i < counts[r]; ++i) {
+        const auto offset = cells[r * budget + i] * width;
+        double dot = 0.;
+        for (uint32_t d = 0; d < width; ++d)
+          dot += ggml_bf16_to_fp32(q[base + d]) * ggml_bf16_to_fp32(k[offset + d]);
+        scores[i] = std::exp(dot / 16.);
+        sum += scores[i];
+      }
+      double rounded[width]{};
+      for (uint32_t i = 0; i < counts[r]; ++i) {
+        const auto offset = cells[r * budget + i] * width;
+        const double p = scores[i] / sum, bf = nano_ref::bf(p);
+        for (uint32_t d = 0; d < width; ++d) {
+          const float value = ggml_bf16_to_fp32(v[offset + d]);
+          reference[base + d] += p * value;
+          rounded[d] += bf * value;
+        }
+      }
+      for (uint32_t d = 0; d < width; ++d)
+        check_bf16("p_attn_fp8", base + d, out[base + d], ggml_fp32_to_bf16(rounded[d]));
+    }
+  check_fp32("p_attn_fp8 FP32", out32, reference);
+  for (void *p : {(void *)store, (void *)prompt, (void *)pt, (void *)counts, (void *)cells, (void *)q, (void *)k,
+                  (void *)v, (void *)kc, (void *)vc, (void *)out, (void *)out32})
+    rt.free(p);
 }
 
 static void check_mxfp8(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
@@ -519,7 +661,12 @@ int main() {
   if (!lib.has_module(0, "attention_bf16") || !lib.has_module(0, "gdp_chunk"))
     return test::skip("Nano attention and chunked GDP modules unavailable for this card");
   ze::List list(rt, 0, ze::List::immediate);
-  for (uint32_t heads : {8u, 16u}) check_attention(rt, lib, list, heads);
+  for (uint32_t heads : {8u, 16u}) {
+    check_attention(rt, lib, list, heads, false);
+    check_attention(rt, lib, list, heads, true);
+    check_fp8_prompt(rt, lib, list, heads);
+  }
+  check_fp8_index(rt, lib, list);
   check_pack(rt, lib, list);
   check_connection(rt, lib, list);
   check_mxfp8(rt, lib, list);

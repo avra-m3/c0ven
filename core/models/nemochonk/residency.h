@@ -11,6 +11,7 @@
 #include "cpu/arena.h"
 #include "cpu/experts.h"
 #include "load/direct.h"
+#include "models/nemochonk/kernel_sizes.h"
 #include "models/nemochonk/weights.h"
 #include "models/shared/kv_vm.h"
 #include "util/host_pool.h"
@@ -67,6 +68,15 @@ struct ResidentExpert {
 
 std::array<DiskSpan, 4> expert_spans(const Weights &weights, uint32_t layer, uint32_t id);
 
+struct CacheFormat {
+  bool fp8_kv = false, fp8_index = false;
+  size_t kv_bytes() const { return fp8_kv ? NANO_FP8_BYTES(NANO_KV_DIM) : 2 * NANO_KV_DIM; }
+  size_t index_bytes() const { return fp8_index ? NANO_FP8_BYTES(NANO_INDEX_DIM) : 2 * NANO_INDEX_DIM; }
+  size_t bytes(size_t cells, size_t owned_cells) const {
+    return 2 * cells * kv_bytes() + owned_cells * index_bytes();
+  }
+};
+
 class Residency {
  public:
   // rt must outlive this object. Other inputs are borrowed during loading. For two cards,
@@ -75,6 +85,7 @@ class Residency {
   Residency(ze::Runtime &rt, const Weights &w, const std::vector<LayerPlan> &plan,
             std::span<const SplitTensor> split = {}, bool hugetlb_arena = false, bool share_kv = false);
 
+  CacheFormat target_cache, draft_cache;
   std::vector<ResidentExpert> experts;  // [plan row][expert ID], independent of cache slot
   std::vector<ResidentExpert> draft_experts;  // optional, GPU slot == expert ID at every depth
   std::map<std::string, uint8_t *> trunk, trunk1;

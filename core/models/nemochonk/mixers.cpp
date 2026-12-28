@@ -18,7 +18,7 @@
 namespace engine::nemochonk {
 namespace {
 
-constexpr uint32_t tile = 512, gdp_tile = 1280, index_dim = 128;
+constexpr uint32_t tile = 512, gdp_tile = 1280, index_dim = NANO_INDEX_DIM;
 constexpr size_t gdp_layers = 32, mqa_layers = 8;
 static_assert(GDP::E == MQA::E && tile % 8 == 0 && gdp_tile % 8 == 0);
 
@@ -112,7 +112,7 @@ struct Card {
   struct Layer {
     size_t gdp = gdp_layers;
     MQA::Cache kv{};
-    uint16_t *index = nullptr;
+    uint8_t *index = nullptr;
     // A dense single-card VM cache has K and V but no index keys.
     bool is_mqa() const { return kv.key != nullptr; }
   };
@@ -132,14 +132,15 @@ struct Card {
 
   std::vector<shared::VmRegion<ze_physical_mem_handle_t>> kv_regions;
   Card(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint32_t id, uint32_t context,
-       uint32_t slots, uint32_t npp, uint32_t pool, size_t layer_words, bool p2p, bool share_kv, bool verify,
+       uint32_t slots, uint32_t npp, uint32_t pool, size_t owned_cells, bool p2p, bool share_kv, bool verify,
        uint32_t physical, uint32_t min_pages, std::vector<shared::KvRegionSpec> *out_specs)
       : gdp{lib, weights, id},
         mqa{lib, weights, id},
         recurrent{rt, rt.alloc_device(id, slots * (checkpoint / rt.ncards()))},
         snapshots{rt, weights.draft_experts.empty() && !verify ? nullptr
                                                               : rt.alloc_device(id, kRows * (checkpoint / rt.ncards()))},
-        attention{rt, share_kv ? nullptr : rt.alloc_device(id, (mqa_layers + !weights.draft_experts.empty()) * layer_words * sizeof(uint16_t))},
+        attention{rt, share_kv ? nullptr : rt.alloc_device(id, mqa_layers * weights.target_cache.bytes(pool, owned_cells) +
+            (weights.draft_experts.empty() ? 0 : weights.draft_cache.bytes(pool, owned_cells)))},
         workspace{rt, rt.alloc_device(id, rt.ncards() == 2 ? scratch_bytes<2>(context) : scratch_bytes<1>(context))},
         table{rt, rt.alloc_device(id, sizeof(uint32_t) * npp * slots)},
         local{rt, rt.ncards() == 2 ? rt.alloc_device(id, ExchangeTile::words * sizeof(float)) : nullptr},
@@ -148,6 +149,7 @@ struct Card {
         list(rt, id, ze::List::immediate),
         admission(rt, id, ze::List::immediate) {
     auto *pages = static_cast<uint32_t *>(table.ptr);
+    auto *cursor = static_cast<uint8_t *>(attention.ptr);
     size_t ng = 0, na = 0;
     for (size_t i = 0; i < layers.size(); ++i) {
       const auto prefix = layer_prefix(i) + "attention.";
@@ -157,32 +159,33 @@ struct Card {
       } else if (weights.trunk.contains(prefix + "indexer.wk.weight")) {
         if ((i == draft_layer) != (na == mqa_layers) || (i == draft_layer && weights.draft_experts.empty()))
           throw std::invalid_argument("invalid Nano MQA schedule");
-        uint16_t *key = nullptr, *value = nullptr, *idx = nullptr;
+        const auto format = i == draft_layer ? weights.draft_cache : weights.target_cache;
+        uint8_t *key, *value, *idx = nullptr;
         if (share_kv) {
           const uint64_t blk = rt.vm_block(id);
-          const uint64_t kv_unit = uint64_t(KV_PAGE_CELLS) * MQA::D * sizeof(uint16_t);
-          const uint64_t idx_unit = uint64_t(KV_PAGE_CELLS) * index_dim * sizeof(uint16_t);
           const uint32_t ncards = rt.ncards();
           const bool use_idx = ncards == 2 || context > MQA::budget;
-          auto make_region = [&](uint64_t unit, uint32_t div) -> uint16_t * {
+          auto make_region = [&](size_t cell_bytes, uint32_t div) {
+            const uint64_t unit = KV_PAGE_CELLS * cell_bytes;
             const uint64_t whole = shared::vm_cdiv(shared::vm_cdiv(physical, div) * unit, blk) * blk;
             const uint64_t fixed = std::min(whole, shared::vm_cdiv(shared::vm_cdiv(min_pages, div) * unit, blk) * blk);
             auto *va = static_cast<uint8_t *>(rt.vm_reserve(id, whole));
             if (fixed) rt.vm_map(va, fixed, rt.vm_create(id, fixed));
             kv_regions.push_back({va, fixed, {}});
             if (out_specs) out_specs->push_back({unit, div, physical});
-            return reinterpret_cast<uint16_t *>(va);
+            return va;
           };
-          key = make_region(kv_unit, 1);
-          value = make_region(kv_unit, 1);
-          if (use_idx) idx = make_region(idx_unit, ncards);
-          ++na;
+          key = make_region(format.kv_bytes(), 1);
+          value = make_region(format.kv_bytes(), 1);
+          if (use_idx) idx = make_region(format.index_bytes(), ncards);
         } else {
-          key = static_cast<uint16_t *>(attention.ptr) + na++ * layer_words;
-          value = key + size_t(pool) * MQA::D;
-          idx = value + size_t(pool) * MQA::D;
+          key = cursor;
+          value = key + pool * format.kv_bytes();
+          idx = value + pool * format.kv_bytes();
+          cursor = idx + owned_cells * format.index_bytes();
         }
-        layers[i].kv = {key, value, pages, npp, pool};
+        ++na;
+        layers[i].kv = {key, value, pages, npp, pool, format};
         layers[i].index = idx;
       }
     }
@@ -222,10 +225,9 @@ struct Mixers::Impl {
         step{rt, rt.alloc_host(sizeof(StepPlan))} {
     for (uint32_t c = 0; c < rt.ncards(); ++c) {
       const size_t owned = (physical + rt.ncards() - 1 - c) / rt.ncards();
-      const size_t words = size_t(pool) * 2 * MQA::D + owned * KV_PAGE_CELLS * index_dim;
       const uint32_t min_pages = std::min(physical, std::max<uint32_t>(4u, (max_rows + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS + 1));
-      cards.push_back(std::make_unique<Card>(rt, lib, weights, c, context, slots, npp, pool, words, p2p, share_kv, verify,
-                                             physical, min_pages, c == 0 ? &kv_specs : nullptr));
+      cards.push_back(std::make_unique<Card>(rt, lib, weights, c, context, slots, npp, pool, owned * KV_PAGE_CELLS,
+                                             p2p, share_kv, verify, physical, min_pages, c == 0 ? &kv_specs : nullptr));
     }
     if (rt.ncards() == 2) pair = std::make_unique<Pair>(rt, lib, 2 * ((rows - 1) / mqa_tile + 1));
   }
@@ -282,14 +284,13 @@ Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens, std::vector
   auto &rt = m.plans.rt;
   if (!m.audit) m.audit = std::make_unique<Allocation>(rt, rt.alloc_host(checkpoint));
   auto *buffer = static_cast<char *>(m.audit->ptr);
-  // GDP and each page plane are whole 64-bit words. Rotate so repeated
-  // changes to sign bits in different words do not simply cancel.
-  static_assert(checkpoint % 8 == 0 && (MQA::D * 2) % 8 == 0 && (index_dim * 2) % 8 == 0);
+  // Rotate so repeated changes to sign bits in different words do not simply cancel.
   auto mix = [](uint64_t &hash, uint64_t word) { hash = std::rotl((hash ^ word) * 1099511628211ull, 23); };
   auto fold = [&](uint64_t &hash, size_t bytes) {
     for (size_t i = 0; i < bytes; i += 8) {
-      uint64_t word;
-      std::memcpy(&word, buffer + i, sizeof(word));
+      // An odd number of live MXFP8 index cells ends in a half-word.
+      uint64_t word = 0;
+      std::memcpy(&word, buffer + i, std::min(sizeof(word), bytes - i));
       mix(hash, word);
     }
   };
@@ -322,15 +323,15 @@ Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens, std::vector
       result.page_bytes += used;
       used = 0;
     };
-    auto plane = [&](const uint16_t *base, size_t width, const std::vector<uint32_t> &ids, bool tail) {
-      const size_t stride = KV_PAGE_CELLS * width * sizeof(uint16_t);
+    auto plane = [&](const uint8_t *base, size_t cell_bytes, const std::vector<uint32_t> &ids, bool tail) {
+      const size_t stride = KV_PAGE_CELLS * cell_bytes;
       for (size_t i = 0; i < ids.size();) {
         size_t end = i + 1;
         while (end < ids.size() && ids[end] == ids[end - 1] + 1 && (end - i + 1) * stride <= checkpoint) ++end;
         size_t bytes = (end - i) * stride;
-        if (valid && tail && end == ids.size()) bytes -= (count * KV_PAGE_CELLS - tokens) * width * sizeof(uint16_t);
+        if (valid && tail && end == ids.size()) bytes -= (count * KV_PAGE_CELLS - tokens) * cell_bytes;
         if (used + bytes > checkpoint) flush();
-        list.copy(buffer + used, reinterpret_cast<const char *>(base) + ids[i] * stride, bytes);
+        list.copy(buffer + used, base + ids[i] * stride, bytes);
         used += bytes;
         i = end;
       }
@@ -338,9 +339,9 @@ Mixers::StateHash Mixers::state_hash(uint32_t slot, uint32_t tokens, std::vector
     for (const auto &layer : card->layers) {
       if (!layer.is_mqa()) continue;
       if (valid && (&layer == &card->layers[draft_layer]) != draft) continue;
-      plane(layer.kv.key, MQA::D, pages, true);
-      plane(layer.kv.value, MQA::D, pages, true);
-      if (m.uses_index()) plane(layer.index, index_dim, owned, pages.back() % rt.ncards() == list.card());
+      plane(layer.kv.key, layer.kv.format.kv_bytes(), pages, true);
+      plane(layer.kv.value, layer.kv.format.kv_bytes(), pages, true);
+      if (m.uses_index()) plane(layer.index, layer.kv.format.index_bytes(), owned, pages.back() % rt.ncards() == list.card());
     }
     flush();
   }
@@ -451,15 +452,15 @@ void Mixers::copy_page(uint32_t dst, uint32_t src, uint32_t cells) {
   if (!cells || dst == src) return;
   const auto count = m.cards.size();
   for (auto &c : m.cards) {
-    auto copy = [&](uint16_t *p, size_t width, size_t div) {
-      const auto stride = width * KV_PAGE_CELLS;
-      c->list.copy(p + dst / div * stride, p + src / div * stride, cells * width * sizeof(uint16_t));
+    auto copy = [&](uint8_t *p, size_t cell_bytes, size_t div) {
+      const auto stride = cell_bytes * KV_PAGE_CELLS;
+      c->list.copy(p + dst / div * stride, p + src / div * stride, cells * cell_bytes);
     };
     for (const auto &layer : c->layers) {
       if (!layer.is_mqa()) continue;
-      copy(layer.kv.key, MQA::D, 1);
-      copy(layer.kv.value, MQA::D, 1);
-      if (m.uses_index() && src % count == c->list.card()) copy(layer.index, index_dim, count);
+      copy(layer.kv.key, layer.kv.format.kv_bytes(), 1);
+      copy(layer.kv.value, layer.kv.format.kv_bytes(), 1);
+      if (m.uses_index() && src % count == c->list.card()) copy(layer.index, layer.kv.format.index_bytes(), count);
     }
   }
   for (auto &c : m.cards) c->list.synchronize();
@@ -467,12 +468,11 @@ void Mixers::copy_page(uint32_t dst, uint32_t src, uint32_t cells) {
 
 uint64_t Mixers::kv_page_bytes() const {
   const auto &m = *impl_;
-  const uint64_t kv = 2ull * KV_PAGE_CELLS * MQA::D * sizeof(uint16_t);
-  const uint64_t idx = m.uses_index() ? uint64_t(KV_PAGE_CELLS) * index_dim * sizeof(uint16_t) : 0;
-  uint64_t layers = 0;
-  for (const auto &layer : m.cards.front()->layers)
-    if (layer.is_mqa()) ++layers;
-  return layers * (kv + idx);
+  uint64_t total = 0;
+  for (const auto &layer : m.cards.front()->layers) {
+    if (layer.is_mqa()) total += layer.kv.format.bytes(KV_PAGE_CELLS, m.uses_index() ? KV_PAGE_CELLS : 0);
+  }
+  return total;
 }
 
 void Mixers::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
@@ -480,8 +480,6 @@ void Mixers::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
   shared::validate_page_ids(pages, n, kv_pages());
   if (!n) return;
   if (!dst) throw std::invalid_argument("missing Nano KV read destination");
-  const size_t kv_stride = size_t(KV_PAGE_CELLS) * MQA::D * sizeof(uint16_t);
-  const size_t idx_stride = size_t(KV_PAGE_CELLS) * index_dim * sizeof(uint16_t);
   const bool use_idx = m.uses_index();
   const size_t ncards = m.cards.size();
   uint8_t *out = dst;
@@ -492,14 +490,16 @@ void Mixers::read_pages(const uint32_t *pages, uint32_t n, uint8_t *dst) {
     for (size_t li = 0; li < m.cards.front()->layers.size(); ++li) {
       const auto &l0 = m.cards.front()->layers[li];
       if (!l0.is_mqa()) continue;
+      const size_t kv_stride = size_t(KV_PAGE_CELLS) * l0.kv.format.kv_bytes();
+      const size_t idx_stride = size_t(KV_PAGE_CELLS) * l0.kv.format.index_bytes();
       // K and V are replicated across cards; read once from card 0.
-      m.cards.front()->list.copy(out, reinterpret_cast<const char *>(l0.kv.key) + p * kv_stride, kv_stride);
+      m.cards.front()->list.copy(out, l0.kv.key + p * kv_stride, kv_stride);
       out += kv_stride;
-      m.cards.front()->list.copy(out, reinterpret_cast<const char *>(l0.kv.value) + p * kv_stride, kv_stride);
+      m.cards.front()->list.copy(out, l0.kv.value + p * kv_stride, kv_stride);
       out += kv_stride;
       if (use_idx) {
         auto &oc = *m.cards[owner];
-        oc.list.copy(out, reinterpret_cast<const char *>(oc.layers[li].index) + local * idx_stride, idx_stride);
+        oc.list.copy(out, oc.layers[li].index + local * idx_stride, idx_stride);
         out += idx_stride;
       }
     }
@@ -512,8 +512,6 @@ void Mixers::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) 
   shared::validate_page_ids(pages, n, kv_pages());
   if (!n) return;
   if (!src) throw std::invalid_argument("missing Nano KV write source");
-  const size_t kv_stride = size_t(KV_PAGE_CELLS) * MQA::D * sizeof(uint16_t);
-  const size_t idx_stride = size_t(KV_PAGE_CELLS) * index_dim * sizeof(uint16_t);
   const bool use_idx = m.uses_index();
   const size_t ncards = m.cards.size();
   const uint8_t *in = src;
@@ -522,16 +520,19 @@ void Mixers::write_pages(const uint32_t *pages, uint32_t n, const uint8_t *src) 
     const size_t owner = p % ncards;
     const size_t local = p / ncards;
     for (size_t li = 0; li < m.cards.front()->layers.size(); ++li) {
-      if (!m.cards.front()->layers[li].is_mqa()) continue;
+      const auto &l0 = m.cards.front()->layers[li];
+      if (!l0.is_mqa()) continue;
+      const size_t kv_stride = size_t(KV_PAGE_CELLS) * l0.kv.format.kv_bytes();
+      const size_t idx_stride = size_t(KV_PAGE_CELLS) * l0.kv.format.index_bytes();
       for (auto &c : m.cards)
-        c->list.copy(reinterpret_cast<char *>(c->layers[li].kv.key) + p * kv_stride, in, kv_stride);
+        c->list.copy(c->layers[li].kv.key + p * kv_stride, in, kv_stride);
       in += kv_stride;
       for (auto &c : m.cards)
-        c->list.copy(reinterpret_cast<char *>(c->layers[li].kv.value) + p * kv_stride, in, kv_stride);
+        c->list.copy(c->layers[li].kv.value + p * kv_stride, in, kv_stride);
       in += kv_stride;
       if (use_idx) {
         auto &oc = *m.cards[owner];
-        oc.list.copy(reinterpret_cast<char *>(oc.layers[li].index) + local * idx_stride, in, idx_stride);
+        oc.list.copy(oc.layers[li].index + local * idx_stride, in, idx_stride);
         in += idx_stride;
       }
     }

@@ -1,10 +1,12 @@
 // NoPE token index. Scores include the full key span; only the causal prefix enters top-k.
 #include "step.h"
 #include "plan.h"
+#include "fp8_cache.h"
 #include "nano_hc.h"
 #include "attention_cells.h"
 #include "kernel_sizes.h"
 #define INDEX_BF16
+#define INDEX_FP8_CELL NANO_FP8_BYTES(NANO_INDEX_DIM)
 #include "nano_indexer.h"
 
 // The page allocator preserves parity. Strip the owner bit only for the local index cache.
@@ -44,6 +46,56 @@ REQD_SG __kernel void index_norm(__global const ushort *x, __global const ushort
     out[row * width + i] = f32_to_bf16((bf16_to_f32(x[i]) - mean) * inv * bf16_to_f32(w[i]) + bf16_to_f32(b[i]));
 }
 
+REQD_SG __attribute__((reqd_work_group_size(128, 1, 1)))
+__kernel void index_norm_fp8(__global const ushort *x, __global const ushort *w, __global const ushort *b,
+                             __global uchar *out, __global const uint *pt, uint npp,
+                             uint slot, uint pos, uint cards, uint card, __global const StepPlan *step) {
+  __local float red[64], blk_max[NANO_INDEX_DIM / SG_SIZE];
+  const uint r = get_group_id(0), d = get_local_id(0);
+  pos = step ? step->rows[r].pos : pos + r;
+  if (step) slot = step->rows[r].slot;
+  if (pos / KV_PAGE_CELLS % cards != card) return;
+  x += r * 128u;
+  const float xv = bf16_to_f32(x[d]);
+  const float mean = wg_sum(xv, red) / 128.0f;
+  const float diff = xv - mean;
+  const float inv = rsqrt(wg_sum(diff * diff, red) / 128.0f + (float)NANO_IDX_EPS);
+  const float y = diff * inv * bf16_to_f32(w[d]) + bf16_to_f32(b[d]);
+
+  __global uchar *dst = out + index_cell(pt, npp, slot, pos, cards) * INDEX_FP8_CELL;
+  store_fp8_cell(dst, NANO_INDEX_DIM, y, blk_max);
+}
+
+__kernel void index_scores_fp8(__global const ushort *q, __global const uchar *keys, __global const ushort *weights,
+                               __global const uint *pt, uint npp, uint slot, uint length, __global float *scores,
+                               uint cards, uint card, __global const StepPlan *step) {
+  const uint i = get_global_id(0), r = get_group_id(1), t = index_position(i, cards, card);
+  if (t >= (step ? step->rows[r].pos + 1 : length)) return;
+  if (step) slot = step->rows[r].slot;
+  __global const uchar *kcell = keys + index_cell(pt, npp, slot, t, cards) * INDEX_FP8_CELL;
+  __global const ushort *qr = q + (ulong)r * 512u;
+  __global const ushort *wr = weights ? weights + (ulong)r * 4u : 0;
+  float4 dots = 0;
+  for (uint d = 0; d < 128; d += 16) {
+    const float16 keys16 = e4m3fn_expand(vload16(0, kcell + d), kcell[128 + d / 32]);
+    __attribute__((opencl_unroll_hint)) for (uint j = 0; j < 16; ++j) {
+      const uint i = d + j;
+      const float4 qj = (float4)(bf16_to_f32(qr[i]), bf16_to_f32(qr[i + 128]),
+                                 bf16_to_f32(qr[i + 256]), bf16_to_f32(qr[i + 384]));
+      dots += qj * keys16[j];
+    }
+  }
+  float score = 0.f;
+  for (uint h = 0; h < 4u; ++h) {
+    const float dot = dots[h];
+    if (wr)
+      score += (bf16_to_f32(wr[h]) * 0.5f) * fmax(dot * 0.08838834764831845f, 0.f);
+    else
+      score += fmax(dot, 0.f);
+  }
+  scores[(ulong)r * length + i] = score;
+}
+
 __kernel void index_scores(__global const ushort *q, __global const ushort *keys, __global const ushort *weights,
                            __global const uint *pt, uint npp, uint slot, uint length, __global float *scores,
                            uint cards, uint card, __global const StepPlan *step) {
@@ -57,21 +109,26 @@ __kernel void index_scores(__global const ushort *q, __global const ushort *keys
 #ifndef ENGINE_HPG
 // Prompt XMX indexer: 4 subgroups cover 64 local keys (16/subgroup) x 16 query rows (8 dpas_bf16 per key load).
 // Exact BF16xBF16->FP32 dot products; works for any KV_PAGE_CELLS (lane i loads its own paged key row).
-REQD_SG __attribute__((reqd_work_group_size(64, 1, 1)))
-__kernel void index_scores_xmx(__global const ushort *q, __global const ushort *keys, __global const ushort *weights,
-                               __global const uint *pt, uint npp, uint slot, uint rows, uint length,
-                               __global float *scores, uint cards, uint card) {
+static inline void index_prompt(__global const ushort *q, __global const uchar *keys, __global const ushort *weights,
+                                __global const uint *pt, uint npp, uint slot, uint rows, uint length,
+                                __global float *scores, uint cards, uint card, bool fp8) {
   const uint i = get_global_id(0);
   const uint r0 = get_group_id(1) * 16;
   const uint t = index_position(i, cards, card);
   const bool valid = t < length;
   const ulong cell = valid ? index_cell(pt, npp, slot, t, cards) : 0ul;
-  __global const uint *krow = (__global const uint *)(keys + cell * 128);
+  __global const uchar *krow = keys + cell * (fp8 ? INDEX_FP8_CELL : 256);
   const uint rem = rows > r0 ? rows - r0 : 0u;
   float8 acc0 = (float8)0.f, acc1 = (float8)0.f, acc2 = (float8)0.f, acc3 = (float8)0.f;
   float8 acc4 = (float8)0.f, acc5 = (float8)0.f, acc6 = (float8)0.f, acc7 = (float8)0.f;
   __attribute__((opencl_unroll_hint)) for (uint d = 0; d < 128; d += 16) {
-    const int8 b = valid ? as_int8(vload8(d >> 4, krow)) : (int8)0;
+    int8 b = 0;
+    if (valid && fp8) {
+      const uchar scale = krow[NANO_INDEX_DIM + d / 32];
+      b = as_int8(e4m3fn_expand_bf16(vload16(0, krow + d), scale));
+    } else if (valid) {
+      b = as_int8(vload8(d >> 4, (__global const uint *)krow));
+    }
     acc0 = dpas_bf16(sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 0) * 4)), b, acc0);
     if (rem > 2)  acc1 = dpas_bf16(sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 2) * 4)), b, acc1);
     if (rem > 4)  acc2 = dpas_bf16(sg_load_16b_8x16(q, 256, rows * 4, 256, (int)d, (int)((r0 + 4) * 4)), b, acc2);
@@ -108,6 +165,20 @@ __kernel void index_scores_xmx(__global const ushort *q, __global const ushort *
   STORE_ROW(12, acc6.lo); STORE_ROW(13, acc6.hi);
   STORE_ROW(14, acc7.lo); STORE_ROW(15, acc7.hi);
   #undef STORE_ROW
+}
+
+REQD_SG __attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void index_scores_xmx(__global const ushort *q, __global const uchar *keys, __global const ushort *weights,
+                               __global const uint *pt, uint npp, uint slot, uint rows, uint length,
+                               __global float *scores, uint cards, uint card) {
+  index_prompt(q, keys, weights, pt, npp, slot, rows, length, scores, cards, card, false);
+}
+
+REQD_SG __attribute__((reqd_work_group_size(64, 1, 1)))
+__kernel void index_scores_xmx_fp8(__global const ushort *q, __global const uchar *keys, __global const ushort *weights,
+                                   __global const uint *pt, uint npp, uint slot, uint rows, uint length,
+                                   __global float *scores, uint cards, uint card) {
+  index_prompt(q, keys, weights, pt, npp, slot, rows, length, scores, cards, card, true);
 }
 #endif
 

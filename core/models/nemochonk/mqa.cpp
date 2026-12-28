@@ -26,19 +26,25 @@ bool MQA::default_fp32_prompt() {
 }
 
 void MQA::store_index(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos,
-                      uint32_t slot, const uint16_t *input, Cache cache, uint16_t *index_cache, IndexScratch s,
+                      uint32_t slot, const uint16_t *input, Cache cache, uint8_t *index_cache, IndexScratch s,
                       float *projection, const StepPlan *step, const uint32_t *ntok) const {
   const auto prefix = layer_prefix(layer) + "attention.indexer.";
   const auto &trunk = card ? weights.trunk1 : weights.trunk;
   const uint32_t cards = weights.trunk1.empty() ? 1 : 2;
   project(list, *this, prefix + "wk.weight", rows, counts, ntok, 128, E, input, s.key, projection, layer == draft_layer);
-  list.launch(lib.get(card, "index_bf16", "index_norm"),
-              {s.key, trunk.at(prefix + "k_norm.weight"), trunk.at(prefix + "k_norm.bias"),
-               128u, index_cache, cache.pages, cache.npp, slot, pos, cards, card, step}, rows, 1, 1, 128);
+  if (cache.format.fp8_index) {
+    list.launch(lib.get(card, "index_bf16", "index_norm_fp8"),
+                {s.key, trunk.at(prefix + "k_norm.weight"), trunk.at(prefix + "k_norm.bias"),
+                 index_cache, cache.pages, cache.npp, slot, pos, cards, card, step}, rows, 1, 1, 128);
+  } else {
+    list.launch(lib.get(card, "index_bf16", "index_norm"),
+                {s.key, trunk.at(prefix + "k_norm.weight"), trunk.at(prefix + "k_norm.bias"),
+                 128u, index_cache, cache.pages, cache.npp, slot, pos, cards, card, step}, rows, 1, 1, 128);
+  }
 }
 
 void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *counts, uint32_t pos, uint32_t slot,
-                 const uint16_t *input, Cache cache, uint16_t *index_cache, Selection selected, IndexScratch s,
+                 const uint16_t *input, Cache cache, uint8_t *index_cache, Selection selected, IndexScratch s,
                  float *projection, const StepPlan *step, const uint32_t *ntok) const {
   if (!rows || rows > cache.pool_cells || pos > cache.pool_cells - (step ? 1 : rows))
     throw std::invalid_argument("invalid index span");
@@ -56,11 +62,11 @@ void MQA::select(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
   const uint32_t pages = (length + KV_PAGE_CELLS - 1) / KV_PAGE_CELLS;
   const uint32_t span = ((pages + cards - 1) / cards) * KV_PAGE_CELLS;
   if (!step && rows >= 2 && (uintptr_t(s.query) & 63u) == 0) {
-    list.launch(kernel("index_scores_xmx"),
+    list.launch(kernel(cache.format.fp8_index ? "index_scores_xmx_fp8" : "index_scores_xmx"),
                 {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, rows, length, s.scores, cards, card},
                 (span + 63) / 64, (rows + 15) / 16, 1, 64);
   } else {
-    list.launch(kernel("index_scores"),
+    list.launch(kernel(cache.format.fp8_index ? "index_scores_fp8" : "index_scores"),
                 {s.query, index_cache, s.weights, cache.pages, cache.npp, slot, length, s.scores, cards, card, step},
                 (span + 63) / 64, rows, 1, 64);
   }
@@ -89,10 +95,17 @@ void MQA::causal(ze::List &list, uint32_t pos, uint32_t rows, Selection selected
 void MQA::record_prompt(ze::List &list, uint32_t rows, const PromptPlan *prompt, Cache cache,
                         Selection selected, Scratch s) const {
   const uint32_t h = weights.trunk1.empty() ? H : H / 2;
+  if (fp32_prompt && !s.prompt_context) throw std::invalid_argument("missing FP32 prompt context");
+  if (cache.format.fp8_kv) {
+    list.launch(lib.get(card, "attention_bf16", "p_attn_fp8"),
+                {s.query, cache.pages, cache.key, cache.value, h, 1u, selected.cells, selected.count, prompt,
+                 fp32_prompt ? nullptr : s.context, fp32_prompt ? s.prompt_context : nullptr, cache.npp},
+                fp32_prompt ? h : h / 8, rows, 1, D);
+    return;
+  }
   const uint32_t group_rows = (fp32_prompt ? 16u : 8u) / (h / 8);
   const uint32_t groups = (rows + group_rows - 1) / group_rows;
   if (fp32_prompt) {
-    if (!s.prompt_context) throw std::invalid_argument("missing FP32 prompt context");
     list.launch(lib.get(card, "attention_bf16", "p_attn_fp32"),
                 {s.qt, cache.pages, cache.key, cache.value, h, h, 1u, selected.cells, selected.count, prompt,
                  s.prompt_context, cache.npp}, 1, groups, 1, lib.arch(card).vector_sg * 16u);
@@ -109,7 +122,7 @@ void MQA::store(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *c
   const uint32_t *ntok = prompt ? &prompt->n : nullptr;
   project(list, *this, prefix + "wk.weight", rows, counts, ntok, D, E, input, s.key, s.projection, layer == draft_layer);
   project(list, *this, prefix + "wv.weight", rows, counts, ntok, D, E, input, s.value, s.projection, layer == draft_layer);
-  list.launch(lib.get(card, "attention_bf16", "attn_store"),
+  list.launch(lib.get(card, "attention_bf16", cache.format.fp8_kv ? "attn_store_fp8" : "attn_store"),
               {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step}, rows, 1, 1, D);
 }
 
@@ -132,17 +145,19 @@ void MQA::record(ze::List &list, uint32_t layer, uint32_t rows, const uint32_t *
                 {trunk.at(prefix + "wq.weight"), q, trunk.at(prefix + "wk.weight"), D, trunk.at(prefix + "wv.weight"), D,
                  E, input, counts, ksplit, s.query, s.key, s.value},
                 wgs, 1, 1, lib.arch(card).vector_sg * ksplit);
-    list.launch(kernel("attn_store"),
+    list.launch(kernel(cache.format.fp8_kv ? "attn_store_fp8" : "attn_store"),
                 {s.key, s.value, cache.key, cache.value, cache.pages, cache.npp, prompt, step}, rows, 1, 1, D);
   } else {
     project(list, *this, prefix + "wq.weight", rows, counts, ntok, q, E, input, s.query, s.projection);
     store(list, layer, rows, counts, prompt, step, input, cache, s);
   }
   if (prompt) {
-    list.launch(kernel("attn_transpose"), {s.query, s.qt}, h, rows, 1, D);
+    if (!cache.format.fp8_kv) list.launch(kernel("attn_transpose"), {s.query, s.qt}, h, rows, 1, D);
     record_prompt(list, rows, prompt, cache, selected, s);
   } else {
-    list.launch(kernel(dual ? "attn_split8" : "attn_split"),
+    const char *split_name = cache.format.fp8_kv ? (dual ? "attn_split8_fp8" : "attn_split_fp8")
+                                                 : (dual ? "attn_split8" : "attn_split");
+    list.launch(kernel(split_name),
                 {s.query, cache.key, cache.value, cache.pages, cache.npp, h, 1u, selected.cells, selected.count,
                  step, s.part}, 1, rows, h, D);
     list.launch(kernel(dual ? "attn_merge8" : "attn_merge"), {h, selected.count, step, s.part, s.context},

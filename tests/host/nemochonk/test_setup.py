@@ -175,7 +175,7 @@ def test_plan_tool(nano: Path, capsys: pytest.CaptureFixture[str]):
     assert tools_plan.main(["--model", str(nano)]) == 0
     output = " ".join(capsys.readouterr().out.split())
     assert "host headroom 5,368,709,120 B (5.00 GiB)" in output
-    assert "shared KV pool per card 10,871,635,968 B (10.12 GiB)" in output
+    assert "shared KV pool per card 6,125,780,992 B (5.71 GiB)" in output
 
 
 def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
@@ -212,7 +212,7 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
         opts = PlanOptions(slots=slots, kv_tokens=tokens, cards=2, context=2052, usable_vram=24 * GIB)
         mp = memory_plan(memory, opts)
         assert mp.pages == pages
-        assert mp.reserve_per_card == slots * 14_204_928 + pages * PAGE_CELLS * 9 * (1024 + 128)
+        assert mp.reserve_per_card == slots * 14_204_928 + pages * PAGE_CELLS * (8 * (2 * 264 + 66) + 2 * 512 + 66)
         assert mp.working_per_card >= memory.working_per_card + 8 * 14_204_928
         warmed = memory_plan(memory, replace(opts, working_per_card=mp.working_per_card))
         assert warmed.tiers == mp.tiers
@@ -252,6 +252,20 @@ def test_draft_load_plan(nano: Path, inventory: dict[str, _Entry]):
         open_config(nano, opts, draft=nano.parent)
     with pytest.raises(PlanError, match="two cards"):
         open_config(nano, replace(opts, cards=1), draft=nano)
+
+
+def test_draft_cache_formats(nano: Path):
+    table = read_table(nano, draft=True)
+    p = table.params
+    target = {**p["dsa"], "fp8_kv_cache": True, "fp8_indexer": False}
+    draft = {**p["mtp"]["dsa"], "fp8_kv_cache": False, "fp8_indexer": True}
+    mixed = {**p, "dsa": target, "mtp": {**p["mtp"], "dsa": draft}}
+    memory = model_memory(replace(table, params=mixed), 2)
+    assert memory.kv_cell_per_card == 8 * 2 * 264 + 2 * 512
+    assert memory.indexer_cell_per_card == (8 * 256 + 132) // 2
+    assert memory.without_draft is not None
+    assert memory.without_draft.kv_cell_per_card == 8 * 2 * 264
+    assert memory.without_draft.indexer_cell_per_card == 8 * 256
 
 
 def _check_config(config: OpenConfig, shards: tuple[Path, ...], inventory: dict[str, _Entry]):
@@ -361,7 +375,7 @@ def test_shared_pool(nano: Path):
     config, mp = open_config(nano, options)
     assert config.prompt_chunk == 2048
     assert config.pages == math.ceil(2049 / PAGE_CELLS)
-    assert mp.reserve_per_card == 3 * 28_409_856 + config.pages * PAGE_CELLS * 10_240
+    assert mp.reserve_per_card == 3 * 28_409_856 + config.pages * PAGE_CELLS * 8 * (2 * 264 + 132)
     assert mp.streamed_kv_bytes == 0
     assert mp.checkpoint_bytes == options.checkpoints * (28_409_856 + 4)
 
@@ -371,32 +385,31 @@ def test_split_page_classes(nano: Path, kv_tokens: int, pages: int):
     options = PlanOptions(cards=2, slots=3, context=2052, kv_tokens=kv_tokens, usable_vram=24 * GIB)
     config, mp = open_config(nano, options)
     assert config.pages == mp.pages == pages
-    assert mp.reserve_per_card == 3 * 28_409_856 + pages * PAGE_CELLS * 10_240
+    assert mp.reserve_per_card == 3 * 28_409_856 + pages * PAGE_CELLS * 8 * (2 * 264 + 132)
 
 
 def test_draft_fit_suggestions(nano: Path):
     memory = model_memory(read_table(nano, draft=True), 2)
-    opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=16 * GIB - 646_053_888, host_memory=24 * GIB)
+    opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=13 * GIB, host_memory=24 * GIB)
     with pytest.raises(PlanError) as error:
         memory_plan(memory, opts)
-    assert "--slots 5" in str(error.value)
+    assert "--slots 6" in str(error.value)
     assert "--context 65536 (with --slots 8)" in str(error.value)
-    with pytest.raises(PlanError, match="--slots 5"):
+    with pytest.raises(PlanError, match="--slots 6"):
         memory_plan(memory, replace(opts, host_memory=None))
-    memory_plan(memory, replace(opts, slots=5))
+    memory_plan(memory, replace(opts, slots=6))
     half = memory_plan(memory, replace(opts, context=65_536))
 
     # The smaller draft score scratch must count too: the suggested context fits with no bytes to spare.
-    assert opts.usable_vram is not None
-    tight = replace(opts, usable_vram=opts.usable_vram - half.free_per_card)
+    tight = replace(opts, usable_vram=13 * GIB - half.free_per_card)
     assert memory_plan(memory, replace(tight, context=65_536)).free_per_card == 0
     with pytest.raises(PlanError, match="--context 65536"):
         memory_plan(memory, tight)
 
 
 def test_no_draft_advice_uses_text_reserves(nano: Path):
-    opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=17 * GIB - 609_484_800, host_memory=24 * GIB)
-    with pytest.raises(PlanError, match="610,894,526 B short"):
+    opts = PlanOptions(slots=8, context=131_072, cards=2, usable_vram=12 * GIB, host_memory=24 * GIB)
+    with pytest.raises(PlanError, match="169,181,886 B short"):
         open_config(nano, replace(opts, draft=False))
     with pytest.raises(PlanError, match="Options that fit") as error:
         open_config(nano, opts, draft=nano)
@@ -404,12 +417,10 @@ def test_no_draft_advice_uses_text_reserves(nano: Path):
 
 
 def test_short_context_advice(nano: Path):
-    opts = PlanOptions(
-        slots=1, context=4096, cards=1, usable_vram=int(11.89 * GIB) - 1_194_590_208, host_memory=24 * GIB
-    )
+    opts = PlanOptions(slots=1, context=4096, cards=1, usable_vram=11_020 * 1024**2, host_memory=24 * GIB)
     _, half = open_config(nano, replace(opts, context=2048))
-    assert half.free_per_card == 13_300_177
-    with pytest.raises(PlanError, match=r"7,671,343 B short.*--context 2048"):
+    assert half.free_per_card == 6_565_698
+    with pytest.raises(PlanError, match=r"4,247,742 B short.*--context 2048"):
         open_config(nano, opts)
 
 
@@ -470,8 +481,8 @@ def test_huge_page_budget(nano: Path):
 
 def test_host_floor_and_cap(nano: Path):
     memory = model_memory(read_table(nano), 1)
-    assert memory.kv_cell_per_card == 8192
-    assert memory.indexer_cell_per_card == 2048
+    assert memory.kv_cell_per_card == 8 * 2 * 264
+    assert memory.indexer_cell_per_card == 8 * 132
     assert memory.state_per_card == 28_409_856
     with pytest.raises(PlanError, match="host memory"):
         plan(memory, PlanOptions(usable_vram=24 * GIB, context=4096, host_memory=7 * GIB))

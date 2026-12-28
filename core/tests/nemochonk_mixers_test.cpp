@@ -1,6 +1,7 @@
 // Run the mixer host code with a recording Level Zero layer. No kernel executes.
 #include <sys/mman.h>
 
+#include <algorithm>
 #include <map>
 #include <string>
 
@@ -111,7 +112,7 @@ void List::copy(void *dst, const void *src, size_t bytes, ze_event_handle_t even
 }
 void List::launch(ze_kernel_handle_t, std::initializer_list<Arg> args, uint32_t, uint32_t, uint32_t,
                   uint32_t, uint32_t, uint32_t, ze_event_handle_t, std::initializer_list<ze_event_handle_t>) {
-  if (kernel == "attn_store") {
+  if (kernel == "attn_store" || kernel == "attn_store_fp8") {
     table = *static_cast<const uint32_t *const *>(args.begin()[4].value);
     stride = *static_cast<const uint32_t *>(args.begin()[5].value);
   }
@@ -209,10 +210,11 @@ void page_classes(uint32_t cards, uint32_t expected) {
   } catch (const std::invalid_argument &) {}
 }
 
-void live_cells(uint32_t context, size_t expected) {
+void live_cells(uint32_t context, size_t expected, bool fp8 = false) {
   ze::Runtime rt(1);
   ze::Library lib(rt);
   Residency weights(rt, {}, {});
+  weights.target_cache = {fp8, fp8};
   Mixers m(rt, lib, weights, context, 8);
   std::vector<uint16_t> a(8 * GDP::E);
   for (uint32_t layer = 0; layer < 8; ++layer) m.run(layer, 0, 1, false, a.data(), a.data());
@@ -223,11 +225,12 @@ void live_cells(uint32_t context, size_t expected) {
   EXPECT(m.state_hash(0, 1).page_bytes == KV_PAGE_CELLS * expected, "wrong whole-page audit size");
 }
 
-void packed_writer(uint32_t cards, bool fp32) {
+void packed_writer(uint32_t cards, bool fp32, bool fp8 = false) {
   setenv("NANO_ATTN_FP32", fp32 ? "1" : "0", 1);
   ze::Runtime rt(cards);
   ze::Library lib(rt);
   Residency weights(rt, {}, {});
+  weights.target_cache = {fp8, fp8};
   Mixers m(rt, lib, weights, 32, 8, 2);
   std::vector<uint16_t> a(8 * GDP::E), b(a.size());
   auto record = [&](uint32_t rows, bool prompt, uint32_t slot) {
@@ -241,14 +244,17 @@ void packed_writer(uint32_t cards, bool fp32) {
   record(1, false, 1);
   const auto solo = attention;
   record(2, true, 0);
-  EXPECT(attention == std::vector<std::string>(cards, fp32 ? "p_attn_fp32" : "p_attn_xmx"), "wrong prompt kernels");
+  const auto *kernel_name = fp8 ? "p_attn_fp8" : fp32 ? "p_attn_fp32" : "p_attn_xmx";
+  EXPECT(attention == std::vector<std::string>(cards, kernel_name), "wrong prompt kernels");
   EXPECT(table[0] == 0, "wrong companion slot");
   record(1, true, 1);
   EXPECT(attention == solo, "packed writer and solo decode took different attention paths");
   EXPECT(attention.size() == 2 * cards, "packed writer (cards=%u): expected split and merge per card, got %s",
          cards, attention.empty() ? "nothing" : attention.front().c_str());
+  std::string split = cards == 1 ? "attn_split" : "attn_split8";
+  if (fp8) split += "_fp8";
   for (uint32_t c = 0; c < cards; ++c)
-    EXPECT(attention[2 * c] == (cards == 1 ? "attn_split" : "attn_split8") &&
+    EXPECT(attention[2 * c] == split &&
            attention[2 * c + 1] == (cards == 1 ? "attn_merge" : "attn_merge8"), "wrong decode kernels");
   EXPECT(decode && decode->nrows == 1 && decode->rows[0].pos == 16 && decode->rows[0].slot == 0 && table[0] == 8,
          "wrong rebased writer plan");
@@ -281,6 +287,43 @@ void kv_disk_roundtrip(uint32_t cards, uint32_t context) {
     threw = true;
   }
   EXPECT(threw, "read_pages accepted out-of-range page");
+}
+
+void mixed_cache_pages(bool vm) {
+  ze::Runtime rt(2);
+  ze::Library lib(rt);
+  Residency weights(rt, {}, {});
+  weights.target_cache = {true, false};
+  weights.draft_cache = {false, true};
+  weights.draft_experts.emplace_back();
+  weights.trunk[layer_prefix(draft_layer) + "attention.indexer.wk.weight"] = nullptr;
+  Mixers m(rt, lib, weights, 4096, 8, 1, 0, vm);
+  const size_t expected = KV_PAGE_CELLS * (8 * (2 * 264 + 256) + 2 * 512 + 132);
+  EXPECT(m.kv_page_bytes() == expected, "wrong mixed target/draft page size");
+  const uint32_t pages[] = {1, m.kv_pages() - 1};
+  std::vector<uint8_t> source(2 * expected), result(source.size());
+  for (size_t i = 0; i < expected; ++i) source[i] = uint8_t(i % 251 + 1);
+  m.write_pages(pages, 2, source.data());
+  m.copy_page(pages[1], pages[0], 3);
+  m.read_pages(pages, 2, result.data());
+  size_t offset = 0;
+  auto plane = [&](size_t bytes) {
+    std::copy_n(source.begin() + offset, 3 * bytes, source.begin() + expected + offset);
+    offset += KV_PAGE_CELLS * bytes;
+  };
+  for (int layer = 0; layer < 9; ++layer) {
+    plane(layer < 8 ? 264 : 512);
+    plane(layer < 8 ? 264 : 512);
+    plane(layer < 8 ? 256 : 132);
+  }
+  EXPECT(result == source, "wrong mixed target/draft partial page copy");
+  if (!vm) return;
+  const auto &spec = m.vm_kv_specs();
+  EXPECT(spec.size() == 27 && spec[0].unit == 264 * KV_PAGE_CELLS && spec[2].unit == 256 * KV_PAGE_CELLS &&
+         spec[24].unit == 512 * KV_PAGE_CELLS && spec[26].unit == 132 * KV_PAGE_CELLS && spec[26].div == 2,
+         "wrong target or draft VM block accounting");
+  for (uint32_t card = 0; card < 2; ++card)
+    for (const auto &r : m.vm_kv_regions(card)) rt.free(r.va);
 }
 
 void dense_vm_pages() {
@@ -351,9 +394,15 @@ int main() {
   engine::nemochonk::page_classes(2, 514);
   engine::nemochonk::live_cells(2048, 8192);
   engine::nemochonk::live_cells(2052, 10240);
+  engine::nemochonk::live_cells(2048, 8 * 2 * 264, true);
+  engine::nemochonk::live_cells(2052, 8 * (2 * 264 + 132), true);
+  engine::nemochonk::mixed_cache_pages(false);
+  engine::nemochonk::mixed_cache_pages(true);
   for (auto cards : {1u, 2u}) {
     engine::nemochonk::packed_writer(cards, false);
     engine::nemochonk::packed_writer(cards, true);
+    engine::nemochonk::packed_writer(cards, false, true);
+    engine::nemochonk::packed_writer(cards, true, true);
   }
   engine::nemochonk::kv_disk_roundtrip(1, 2048);
   engine::nemochonk::kv_disk_roundtrip(1, 4096);

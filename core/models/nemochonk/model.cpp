@@ -1611,7 +1611,11 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
   }
   bool private_prefix_tail() const override { return !history.empty(); }
   // Packed projections change saved state even with BF16 pages.
-  uint64_t checkpoint_layout() const override { return 0x20u | (!history.empty() ? 0x10u : 0u); }
+  uint64_t checkpoint_layout() const override {
+    auto format = [](CacheFormat f) { return (f.fp8_kv ? 1u : 0u) | (f.fp8_index ? 2u : 0u); };
+    const auto mtp = history.empty() ? 0u : (0x10u | (format(weights.draft_cache) << 2));
+    return 0x20u | mtp | format(weights.target_cache);
+  }
   void unmap_pages(uint32_t s, uint32_t first) override {
     auto lock = audit_lock();
     require_awake();
