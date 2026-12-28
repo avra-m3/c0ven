@@ -91,7 +91,7 @@ Anthropic `tool_result` or a Responses `function_call_output` can contain images
 result, in the order supplied. [Flash-Next](MODEL_FILES.md#the-image-encoder) and
 [Qwen4](MODEL_FILES.md#qwen4-35b-a3b) read images and video with their matching encoders.
 [Nano](MODEL_FILES.md#nemochonk-nano) reads still images only. `/v1/models` reports the loaded
-model's `architecture.input_modalities`.
+model's `architecture.input_modalities`. Chat Completions and Responses reject `input_audio` with HTTP 400.
 
 ## Client-side tool search
 

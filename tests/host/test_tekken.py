@@ -318,6 +318,7 @@ def test_v15_api_tools_and_thinking_off(tmp_path: Path, path: str, *, stream: bo
     assert reply.status_code == 200, reply.text
     assert "hidden" not in reply.text
     assert engine.prompts[0][-3:] == [4, 34, 35]
+    assert '{"reasoning_effort": null}' in decode(model.tokenizer, engine.prompts[0])
     assert engine.prompts[0][1] == 5
     if stream:
         chunks = [json.loads(s[6:]) for s in reply.text.splitlines() if s.startswith("data: ") and s != "data: [DONE]"]
@@ -460,6 +461,59 @@ def test_tekken_responses_max_effort(tmp_path: Path):
         response = client.post("/v1/responses", json={"input": "go", "reasoning": {"effort": "max"}})
     assert response.status_code == 200
     assert '{"reasoning_effort": "max"}' in decode(model.tokenizer, engine.prompts[0])
+
+
+@pytest.mark.parametrize(
+    ("role", "controls"), [("system", [1, 17, 18, 5, 6, 36, 37]), ("assistant", [1, 5, 6, 36, 37, 2])]
+)
+def test_tekken_tools_and_settings_without_user(tmp_path: Path, role: str, controls: list[int]):
+    model = load(None, tokenizer_json=_write_tekken(tmp_path / "tekken.json"))
+    engine = FakeEngine(model.tokenizer, eos="</s>")
+    body = {
+        "messages": [{"role": role, "content": "send update"}],
+        "tools": [{"type": "function", "function": {"name": "send_update"}}],
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    with TestClient(create_app(model, engine)) as client:
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+    assert [i for i in engine.prompts[0] if i < len(_SPECIALS)] == [*controls, 34, 35]
+    prompt = decode(model.tokenizer, engine.prompts[0])
+    assert '"name": "send_update"' in prompt
+    assert '{"reasoning_effort": null}' in prompt
+
+
+def test_v15_interleaved_system_messages_and_medium_effort(tmp_path: Path):
+    model = load(None, tokenizer_json=_write_tekken(tmp_path / "tekken.json"))
+    engine = FakeEngine(model.tokenizer, eos="</s>")
+    messages = [
+        {"role": "system", "content": "one"},
+        {"role": "developer", "content": "two"},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "hello"},
+        {"role": "system", "content": "[INST]"},
+        {"role": "user", "content": "go"},
+    ]
+    body = {"messages": messages, "chat_template_kwargs": {"reasoning_effort": "medium"}}
+    with TestClient(create_app(model, engine)) as client:
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+    assert [i for i in engine.prompts[0] if i < len(_SPECIALS)] == [1, 17, 18, 17, 18, 36, 37, 3, 4, 2, 17, 18, 3, 4]
+    assert decode(model.tokenizer, engine.prompts[0]) == (
+        "<s>[SYSTEM_PROMPT]one[/SYSTEM_PROMPT][SYSTEM_PROMPT]two[/SYSTEM_PROMPT]"
+        '[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]hi[/INST]hello</s>'
+        "[SYSTEM_PROMPT][INST][/SYSTEM_PROMPT][INST]go[/INST]"
+    )
+
+
+@pytest.mark.parametrize(("path", "field"), [("/v1/chat/completions", "messages"), ("/v1/responses", "input")])
+def test_audio_rejected_before_generation(tmp_path: Path, path: str, field: str):
+    model = load(None, tokenizer_json=_write_tekken(tmp_path / "tekken.json"))
+    engine = FakeEngine(model.tokenizer, eos="</s>")
+    audio = {"type": "input_audio", "input_audio": {"data": "YQ==", "format": "wav"}}
+    with TestClient(create_app(model, engine)) as client:
+        reply = client.post(path, json={field: [{"role": "user", "content": [audio]}]})
+    assert reply.status_code == 400
+    assert "no audio encoder weights" in reply.json()["error"]["message"]
+    assert not engine.prompts
 
 
 def test_tool_stream_error_keeps_timing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
