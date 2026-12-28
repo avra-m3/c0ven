@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -385,6 +385,7 @@ class Checkpoint:
     image_fields: Fields
     image: tuple[Weight, ...]
     mtp: tuple[Tensor, ...]
+    identity: str  # shard identity used to read the tensor offsets
 
     @property
     def path(self) -> Path:
@@ -395,6 +396,7 @@ class Checkpoint:
         """Materialize the planned kernel layout, preserving external draft and vision overrides.
         Return a native config or raise OSError or ValueError on a cache or input failure."""
 
+        pack = partial(cached_files, self.files, identity=self.identity)
         vision, draft = config.vision_path, config.draft_dir
         embedded_image = bool(vision) and Path(vision).resolve() == self.path.resolve()
         embedded_mtp = bool(draft) and Path(draft).resolve() == self.path.resolve()
@@ -412,7 +414,7 @@ class Checkpoint:
                 root / "decoder.gguf", "qwen4exp", {**self.fields, "tokenizer.ggml.tokens": tokens}, self.decoder
             )
 
-        path = cached_files(self.files, "qwen-q8-v1", sum(w.nbytes for w in self.decoder), build) / "decoder.gguf"
+        path = pack("qwen-q8-v1", sum(w.nbytes for w in self.decoder), build) / "decoder.gguf"
         actual = from_gguf(path)
         if tuple((t.name, t.shape, t.ggml_type) for t in actual.tensors) != tuple(
             (w.name, w.shape[::-1], int(w.kind)) for w in self.decoder
@@ -426,15 +428,12 @@ class Checkpoint:
             def build_image(root: Path) -> None:
                 write_gguf(root / "vision.gguf", "clip", self.image_fields, self.image)
 
-            vision = str(
-                cached_files(self.files, "qwen-vision-v1", sum(w.nbytes for w in self.image), build_image)
-                / "vision.gguf"
-            )
+            vision = str(pack("qwen-vision-v1", sum(w.nbytes for w in self.image), build_image) / "vision.gguf")
         if embedded_mtp:
 
             def build_mtp(root: Path) -> None:
                 # The native expert cache hashes this tensor-only manifest.
-                source = hashlib.sha256(shard_identity(self.files).encode()).hexdigest()
+                source = hashlib.sha256(self.identity.encode()).hexdigest()
                 manifest: dict[str, object] = {}
                 for t in self.mtp:
                     mapped(self.index, t).tofile(root / t.name)
@@ -447,16 +446,21 @@ class Checkpoint:
                     }
                 (root / "mtp-manifest.json").write_text(json.dumps(manifest))
 
-            draft = str(cached_files(self.files, "qwen-mtp-v2", sum(t.nbytes for t in self.mtp), build_mtp))
+            draft = str(pack("qwen-mtp-v2", sum(t.nbytes for t in self.mtp), build_mtp))
         return replace(
             config, shard_paths=(str(path),), tensors=tensors, vision_path=vision, draft_dir=draft, prepare=None
         )
 
 
-@lru_cache(maxsize=2)
 def checkpoint(model: Path) -> Checkpoint:
     """Read one directory, index or member shard. Reject a mismatched config, shape, dtype or tensor name.
     Only the three small PLE hash arrays are read from the payload. I/O and validation errors propagate."""
+    files = checkpoint_files(model)
+    return _checkpoint(model, files, shard_identity(files))
+
+
+@lru_cache(maxsize=2)
+def _checkpoint(model: Path, files: tuple[Path, ...], identity: str) -> Checkpoint:
     p = _profile(model)
     index = read_index(model)
     layout = _Layout(index, read_headers(index))
@@ -501,7 +505,7 @@ def checkpoint(model: Path) -> Checkpoint:
         if draft.remaining:
             raise ValueError(f"unexpected Qwen tensor: {next(iter(draft.remaining))}")
     return Checkpoint(
-        checkpoint_files(model),
+        files,
         index,
         table,
         fields,
@@ -509,4 +513,5 @@ def checkpoint(model: Path) -> Checkpoint:
         vision,
         tuple(layout.weights),
         mtp,
+        identity,
     )
