@@ -2,6 +2,7 @@
 
 **Status:** draft. Supersedes [ADR-0050](0050-dflash-2-drafts.md) item 4 and
 [ADR-0116](0116-nano-dflash.md) items 1 and 2 in part.
+Superseded in part by [ADR-0131](0131-dflash-window.md).
 **Revisit when:** a drafter needs another attention layout.
 
 ## Context

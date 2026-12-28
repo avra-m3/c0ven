@@ -200,13 +200,30 @@ def read_dflash_geometry(directory: Path, *, expected: dict[str, object] | None 
     return result
 
 
+def draft_vocab(directory: Path, vocab: int) -> tuple[int, ...]:
+    """Return sorted target IDs, or () for the full head. Raise ValueError for bad IDs, OSError on read failure."""
+    path = directory / "draft-vocab.u32"
+    if not path.exists():
+        return ()
+    size = path.stat().st_size
+    if not size or size % 4 or size > 65536 * 4:
+        raise ValueError(f"{path}: expected 1 to 65536 uint32 token IDs")
+    ids = tuple(i for (i,) in struct.iter_unpack("<I", path.read_bytes()))
+    if ids != tuple(sorted(set(ids))) or ids[-1] >= vocab:
+        raise ValueError(f"{path}: token IDs must be in range and strictly increasing")
+    return ids
+
+
 class DflashTensors(dict[str, tuple[int, ...]]):
     """Drafter tensors with the geometry needed for placement, which tensor widths alone cannot supply."""
 
-    def __init__(self, geometry: DflashGeometry, tensors: dict[str, tuple[int, ...]]) -> None:
-        """Copy the checkpoint dimensions for geometry. The caller checks tensor compatibility."""
+    def __init__(
+        self, geometry: DflashGeometry, tensors: dict[str, tuple[int, ...]], ids: tuple[int, ...] = ()
+    ) -> None:
+        """Copy the tensor shapes and geometry. ids holds sorted target IDs or () for the full head."""
         super().__init__(tensors)
         self.geometry = geometry
+        self.ids = ids
 
 
 class DraftKind(Enum):

@@ -235,3 +235,20 @@ def test_shorter_drafter_and_wider_attention(directory: Path) -> None:
     assert draft.capture_row == 2 * 2 * 3072
     assert draft.ring == 2 * 2 * (33 * 128) * 2 * 256 * 2
     assert draft.working(1024) - draft.working(512) == 512 * draft.capture_row
+
+
+def test_noncausal_readout_and_reduced_vocabulary(directory: Path):
+    cfg = directory / "config.json"
+    data = json.loads(cfg.read_bytes())
+    data["is_causal"] = False
+    data["dflash_config"].update(block_size=8, mask_token_id=123)
+    cfg.write_text(json.dumps(data))
+    _weights(directory)
+    baseline = dflash_memory(directory, 2)
+    mapping = directory / "draft-vocab.u32"
+    mapping.write_bytes(bytes.fromhex("01000000 ffff0300"))
+    assert dflash_memory(directory, 2) == replace(baseline, weights=baseline.weights + 8, host=baseline.host + 8)
+    for malformed in ("", "01", "01000000 01000000", "00000400"):
+        mapping.write_bytes(bytes.fromhex(malformed))
+        with pytest.raises(ValueError, match=r"draft-vocab\.u32"):
+            dflash_memory(directory, 1)

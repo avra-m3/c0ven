@@ -724,15 +724,15 @@ The scheduler gives it confirmed target rows and a proposal budget through the
 
 [DFlash 2](MODEL_FILES.md#the-dflash-2-drafter) splits its dense layers across the last group's cards
 by heads and MLP rows. Each layer has two exchanges, card to card with peer access, else through host
-memory. Flash-Next supplies the mean residual after each selected layer. [Qwen4's drafter](MODEL_FILES.md#qwen4-35b-a3b) reads the normalized attention
-input of the block after each configured layer. Each decode step and prompt chunk keeps the selected rows.
-A pass first adds the last step's rows to each slot's context. Their hidden states become each layer's
-keys and values in a [ring](adr/0121-dflash-geometry.md). Then each drafting slot's block, its token sampled last followed by mask tokens, attends to the ring and to
-itself, and the main model's head gives the candidates of each row after the block's first: one pass gives all of a
-slot's drafts. Flash-Next starts from the last chunk's final 8 rows ([ADR-0050](adr/0050-dflash-2-drafts.md)).
-Qwen4 projects each chunk's part of the configured prompt window into the ring, starting no earlier than
-a checkpoint restore. A piece read as decode steps supplies its own rows once. Writers in a chunk append one row
-each ([ADR-0102](adr/0102-qwen4-dflash-prompt-window.md)).
+memory. Flash-Next supplies the mean residual after each selected layer. Qwen4 uses the normalized
+attention input of the next block. Nano reads normalized mixer inputs and the input of the output head.
+
+Each target projects the part of each prompt chunk inside the [draft window](adr/0131-dflash-window.md)
+into a per-slot FP16 ring, starting no earlier than a checkpoint restore. Prompt tokens read as decode
+steps enter once. Each writer appends the last step's confirmed rows. The block starts with the token
+sampled last, followed by mask tokens. All rows attend to the ring. Within the block a row sees either
+all rows or only itself and earlier ones, as set by the drafter. The target head scores the rows after
+the first, over the full vocabulary or a [subset](MODEL_FILES.md#a-smaller-dflash-output-vocabulary).
 
 The MTP layer is split across the cards as an attention layer is. A split prompt shares only the last
 `STEP_MAX_RUN` residual rows of each run between cards. MTP rejects a prompt row outside that tail before
