@@ -149,7 +149,7 @@ void Staging::run(ze::List &list, const ze::Card &card, ze::List *second, const 
         });
       }
       if (j < experts.size()) {
-        const bool pending = reads.wait_for(Clock::duration::zero()) != std::future_status::ready;
+        const bool pending = !reads.ready();
         const auto wait = Clock::now();
         auto batch = reads.get();
         if (pending) t.wait_ms += ms(Clock::now() - wait);
