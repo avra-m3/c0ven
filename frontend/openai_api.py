@@ -1,4 +1,4 @@
-"""OpenAI Chat Completions: `POST /v1/chat/completions`, streamed and not, with tools and JSON output.
+"""OpenAI text and chat completions, streamed and not. Chat supports tools and JSON output.
 
 Beside OpenAI's own fields it takes the ones llama.cpp's and vLLM's servers take: `top_k`, `min_p`,
 `repetition_penalty`, `reasoning_content` on assistant messages, and `chat_template_kwargs` (`enable_thinking`,
@@ -223,6 +223,44 @@ def parse(body: JSONObject, defaults: protocol.Settings, efforts: Efforts) -> tu
     return request, bool(body.get("stream"))
 
 
+def parse_completion(body: JSONObject, defaults: protocol.Settings) -> tuple[Request, bool, bool]:
+    """Return one text request, whether to stream and whether to include usage in the stream.
+    Use defaults for unset sampling options.
+    Invalid prompts and unsupported completion modes raise BadRequest."""
+    prefix, suffix = body.get("prompt"), body.get("suffix")
+    if not isinstance(prefix, str):
+        raise BadRequest("prompt must be a string")
+    if suffix is not None and not isinstance(suffix, str):
+        raise BadRequest("suffix must be a string")
+    for key in ("n", "best_of"):
+        if body.get(key) is not None and (type(body[key]) is not int or body[key] != 1):
+            raise BadRequest(f"only {key}=1 is supported")
+    if body.get("echo") or body.get("logprobs") is not None:
+        raise BadRequest("echo and logprobs are not supported")
+    streaming = body.get("stream", False)
+    if not isinstance(streaming, bool):
+        raise BadRequest("stream must be a boolean")
+    options = body.get("stream_options")
+    usage = False if options is None else obj(options, "stream_options").get("include_usage", False)
+    if not isinstance(usage, bool):
+        raise BadRequest("stream_options.include_usage must be a boolean")
+    limit = body.get("max_tokens")
+    if limit is not None and type(limit) is not int:
+        raise BadRequest("max_tokens must be an integer")
+    stop = body.get("stop")
+    stops = (stop,) if isinstance(stop, str) else tuple(array(stop, "stop")) if stop is not None else ()
+    if not all(isinstance(s, str) for s in stops):
+        raise BadRequest("stop must be a string or an array of strings")
+    try:
+        for text in (prefix, suffix, *stops):
+            if text is not None:
+                text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise BadRequest("prompt, suffix and stop must be valid UTF-8") from None
+    request = Request(Conversation([]), settings_from(body, defaults), limit, stops, raw_prompt=(prefix, suffix))
+    return request, streaming, usage
+
+
 def with_json_instruction(messages: list[JSONObject], schema: object = None) -> list[JSONObject]:
     """JSON output is prompted, then checked (as Strata's server does): the instruction goes in the system
     message."""
@@ -280,6 +318,39 @@ def _usage(end: End) -> JSONObject:
         "prompt_tokens_details": {"cached_tokens": end.cached_tokens},
         **end.speeds(),
     }
+
+
+def _completion(model: str) -> JSONObject:
+    return {"id": f"cmpl-{uuid.uuid4().hex}", "object": "text_completion", "created": int(time.time()), "model": model}
+
+
+def _text_choice(text: str, end: End | None = None) -> JSONObject:
+    return {"index": 0, "text": text, "logprobs": None, "finish_reason": _FINISH[end.finish] if end else None}
+
+
+def completion_response(result: Result, model: str) -> JSONObject:
+    """Return the completed text, finish reason and usage for a successful result from model."""
+    end = result.end
+    assert end is not None
+    choice = _text_choice("".join(result.content), end)
+    return {**_completion(model), "choices": [choice], "usage": _usage(end)}
+
+
+async def completion_stream_events(
+    pieces: AsyncIterator[Piece | End], model: str, include_usage: bool
+) -> AsyncIterator[JSONObject | None]:
+    """Yield text chunks for model's pieces, a finish or error and optional usage. None ends the SSE stream."""
+    header = _completion(model)
+    async for piece in pieces:
+        if isinstance(piece, Content):
+            yield {**header, "choices": [_text_choice(piece.text)]}
+        elif isinstance(piece, End):
+            if piece.error is not None:
+                yield {"error": {"message": piece.error, "type": "server_error"}}
+            yield {**header, "choices": [_text_choice("", piece)]}
+            if include_usage:
+                yield {**header, "choices": [], "usage": _usage(piece)}
+    yield None
 
 
 def response(result: Result, model: str, check_json: bool) -> JSONObject:
