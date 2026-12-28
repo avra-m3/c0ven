@@ -1,6 +1,7 @@
 """Qwen4 has a separate planner despite sharing the Flash-Next GGUF architecture."""
 
 import json
+import math
 import os
 import struct
 from dataclasses import replace
@@ -18,6 +19,7 @@ from engine.models.qwen4exp.draft import COMMITTED, draft_per_card, read_gguf_mt
 from engine.models.qwen4exp.tensors import FileTensor, TensorTable
 from engine.models.qwen_family import file_table, read_draft_shapes
 from engine.models.select import file_family
+from engine.models.shared.dflash import read_dflash_geometry
 from engine.process import architecture, model_module
 from tests.helpers import plan_options
 
@@ -228,20 +230,44 @@ def test_qwen4_plan_sizes_the_raw_mtp_head(tmp_path: Path, cards: int):
 
 @pytest.mark.parametrize("cards", [1, 2])
 def test_dflash_layers_add_split_fp16_rings(tmp_path: Path, cards: int):
-    (tmp_path / "config.json").write_text(json.dumps({"hidden_size": 2048}))
     options = plan_options(cards=cards, context=4096, slots=2)
 
-    def working(layers: int) -> int:
-        shapes = {
-            f"layers.{i}.self_attn.k_proj.weight": {"dtype": "BF16", "shape": [256, 2048], "data_offsets": [0, 0]}
-            for i in range(layers)
+    def working(layers: int, window: int) -> int:
+        config = {
+            "hidden_size": 2048,
+            "num_hidden_layers": layers,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 4,
+            "head_dim": 64,
+            "intermediate_size": 4096,
+            "sliding_window": window,
+            "rms_norm_eps": 1e-6,
+            "rope_parameters": {"rope_theta": 10000},
+            "dflash_config": {
+                "block_size": 8,
+                "conv_group_size": 16,
+                "conv_kernel_size": 2,
+                "mask_token_id": 1,
+                "target_layer_ids": list(range(layers)),
+            },
         }
-        header = json.dumps(shapes).encode()
-        (tmp_path / "model.safetensors").write_bytes(struct.pack("<Q", len(header)) + header)
+        (tmp_path / "config.json").write_text(json.dumps(config))
+        shape = read_dflash_geometry(tmp_path)
+        sizes: dict[str, object] = {}
+        offset = 0
+        for name, dims in shape.shapes().items():
+            end = offset + 2 * math.prod(dims)
+            sizes[name] = {"dtype": "BF16", "shape": dims, "data_offsets": [offset, end]}
+            offset = end
+        header = json.dumps(sizes).encode()
+        with (tmp_path / "model.safetensors").open("wb") as f:
+            f.write(struct.pack("<Q", len(header)) + header)
+            f.truncate(8 + len(header) + offset)
         _, mp = setup.open_config(None, options, draft=tmp_path)
-        return mp.working_per_card
+        return mp.working_per_card - shape.step_bytes(cards)
 
-    assert working(5) - working(4) == 2 * 2112 * 2 * (256 // cards) * 2
+    assert working(5, 2048) - working(4, 2048) == 2 * 2080 * 2 * (256 // cards) * 2
+    assert working(2, 4096) - working(2, 2048) == 2 * 2 * 2048 * 2 * (256 // cards) * 2
 
 
 def _write_embedded_mtp_gguf(path: Path, *, with_tensors: bool = True) -> None:

@@ -13,9 +13,10 @@ import pytest
 from engine.api.interface import PAGE_CELLS
 from engine.memory_plan import GIB, PlanError, PlanOptions
 from engine.models.nemochonk import setup
-from engine.models.nemochonk.draft import DflashMemory, dflash_memory, dflash_shapes
+from engine.models.nemochonk.draft import DflashMemory, dflash_memory
 from engine.models.nemochonk.memory import memory_plan, model_memory
 from engine.models.nemochonk.tensors import LAYER_PATTERN, FileTensor, TensorTable
+from engine.models.shared.dflash import read_dflash_geometry
 
 
 @pytest.fixture
@@ -51,7 +52,9 @@ def directory(tmp_path: Path) -> Path:
 def _weights(directory: Path, *, fault: str = "") -> None:
     header: dict[str, object] = {}
     offset = 0
-    for name, shape in (dflash_shapes() | {"candidate_selector.weight": (262144, 256)}).items():
+    for name, shape in (
+        read_dflash_geometry(directory).shapes() | {"candidate_selector.weight": (262144, 256)}
+    ).items():
         dtype = "BF16"
         end = offset + 2 * math.prod(shape)
         if name == "fc.weight":
@@ -126,8 +129,8 @@ def test_bad_config(directory: Path, key: str, invalid: object) -> None:
     path = directory / "config.json"
     config = json.loads(path.read_text())
     (config if key in config else config["dflash_config"])[key] = invalid
-    path.write_text(json.dumps(config))
     _weights(directory)
+    path.write_text(json.dumps(config))
     with pytest.raises(PlanError, match=key):
         setup.open_config(directory.parent, PlanOptions(), draft=directory)
 
@@ -137,7 +140,7 @@ def test_plan(directory: Path, cards: int, weights: int) -> None:
     _weights(directory)
     ring = 10_813_440 // cards
     drafter = dflash_memory(directory, cards)
-    assert drafter == DflashMemory(weights, ring)
+    assert drafter == DflashMemory(weights, ring, 30_720, 32 << 20)
     model = directory.parent
     table = TensorTable(
         shard_paths=(model / "shard.safetensors",),
@@ -191,3 +194,23 @@ def test_plan(directory: Path, cards: int, weights: int) -> None:
     assert warmed.working_per_card == plan.working_per_card
     short = memory_plan(memory, opts, prompt_chunk=1)
     assert plan.working_per_card - short.working_per_card == (cfg.prompt_chunk - 16) * 30_720
+
+
+def test_shorter_drafter_and_wider_attention(directory: Path) -> None:
+    path = directory / "config.json"
+    config = json.loads(path.read_text())
+    config.update(
+        num_hidden_layers=2,
+        num_attention_heads=12,
+        num_key_value_heads=4,
+        head_dim=256,
+        intermediate_size=5120,
+        sliding_window=4097,
+    )
+    config["dflash_config"].update(target_layer_ids=[21, 72], conv_group_size=32)
+    path.write_text(json.dumps(config))
+    _weights(directory)
+    draft = dflash_memory(directory, cards=2)
+    assert draft.capture_row == 2 * 2 * 3072
+    assert draft.ring == 2 * 2 * (33 * 128) * 2 * 256 * 2
+    assert draft.working(1024) - draft.working(512) == 512 * draft.capture_row

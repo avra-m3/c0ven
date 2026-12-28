@@ -12,9 +12,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from engine.models.shared.dflash import (
+    DflashTensors,
     DraftKind,
-    dflash_ring_bytes,
     draft_weight_bytes,
+    read_dflash_geometry,
     read_dflash_shapes,
     require_dflash_or_mtp,
 )
@@ -39,7 +40,8 @@ def read_shapes(directory: Path) -> dict[str, tuple[int, ...]]:
     selector's, or from the MTP layer's `mtp-manifest.json`, a map of names."""
     kind = require_dflash_or_mtp(directory)
     if kind is DraftKind.DFLASH:
-        return read_dflash_shapes(directory)
+        geometry = read_dflash_geometry(directory)
+        return DflashTensors(geometry, read_dflash_shapes(directory, expected=geometry.shapes()))
     return {n: tuple(t["shape"]) for n, t in json.loads((directory / "mtp-manifest.json").read_text()).items()}
 
 
@@ -205,7 +207,11 @@ def kv_per_slot(shapes: dict[str, tuple[int, ...]], context: int, cards: int, df
     if any(name.startswith("mtp.") for name, _ in keys):
         values, nbytes = Q8_BLOCK
         return sum(2 * context * (rows // cards) // values * nbytes for _, rows in keys)
-    return dflash_ring_bytes(shapes, cards, dflash_value_bytes)
+    if isinstance(shapes, DflashTensors):
+        return shapes.geometry.ring_bytes(cards, dflash_value_bytes)
+    if keys:
+        raise ValueError("DFlash 2 ring sizing requires the checkpoint geometry")
+    return 0
 
 
 def draft_per_card(
