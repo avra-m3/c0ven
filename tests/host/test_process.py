@@ -840,13 +840,12 @@ def test_worker_override(arch: str, monkeypatch: pytest.MonkeyPatch):
         assert config.cpu_workers == int(value)
 
 
-@pytest.mark.parametrize(("arch", "served"), [("qwen4", 2), ("qwen4exp", 4)])
-def test_planning_cards(arch: str, served: int):
+@pytest.mark.parametrize("arch", ["qwen4", "qwen4exp"])
+def test_planning_cards(arch: str):
     setup = model_module(arch)
-    # Both Qwen setups receive all visible cards. Qwen4 limits its own tensor split.
     assert setup.planning_cards(4) == 4
     config, mp = setup.open_config(None, plan_options(cards=4, context=4096))
-    assert config.max_cards == mp.cards == served
+    assert config.max_cards == mp.cards == 4
 
 
 def test_qwen4exp_setup_plans_for_up_to_eight_cards() -> None:
