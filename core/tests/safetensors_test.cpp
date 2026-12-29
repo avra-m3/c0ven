@@ -123,6 +123,40 @@ int test_safetensors_loader(const fs::path &dir) {
   return 0;
 }
 
+int test_immutable(engine::DirectReader &reader) {
+  using Disk = engine::DiskBacking;
+  using Parts = std::vector<engine::DiskSpan>;
+  const Parts a{{0, 17, 32}}, b{{1, 17, 32}}, c{{0, 17, 64}}, bad{{0, 18, 5}, {0, 8192, 1}};
+  Disk::Lease held;
+  const auto flip = [](std::span<uint8_t> part) { part[0] ^= 0xff; };
+  {
+    Disk disk(reader, 2, 8192, flip, Disk::Reuse::immutable);
+    const auto before = reader.bytes_read();
+    auto both = disk.prefetch({a, b}).get();
+    if (both.bytes != 8192 || both.leases[0].part(0)[0] == both.leases[1].part(0)[0])
+      return fail("same offset in two shards");
+    const auto addr = both.leases[0].part(0).data();
+    auto again = disk.prefetch({a}).get();
+    if (again.bytes || again.leases[0].part(0).data() != addr || reader.bytes_read() != before + 8192)
+      return fail("live lease not shared");
+    both.leases.clear();
+    again.leases.clear();
+    // b is the oldest. The hit on b must be claimed before c takes a's slot.
+    auto mixed = disk.prefetch({c, b}).get();
+    if (mixed.bytes != 4096 || mixed.leases[0].part(0).size() != 64 || mixed.leases[1].part(0).size() != 32)
+      return fail("later hit evicted or span length ignored");
+    held = mixed.leases[1];
+    mixed.leases.clear();
+    if (!throws_any([&] { disk.prefetch({bad}).get(); })) return fail("bad second plane accepted");
+    if (disk.prefetch({c}).get().bytes != 4096) return fail("reused overwritten slot after failure");
+    if (!throws_any([&] { disk.prefetch({bad}).get(); })) return fail("published incomplete read");
+    disk.acquire(a);
+    if (disk.prefetch({a}).get().bytes != 4096) return fail("synchronous read published a cache key");
+  }
+  if (held.part(0)[0] != ((17 * 13 + 5) ^ 0xff)) return fail("lease outlived unpacked bytes");
+  return 0;
+}
+
 int test_disk_backing_and_prefetch(const fs::path &dir) {
   const fs::path f0 = dir / "disk0.bin";
   const fs::path f1 = dir / "disk1.bin";
@@ -135,6 +169,8 @@ int test_disk_backing_and_prefetch(const fs::path &dir) {
   write_bytes(f1, data1);
 
   engine::DirectReader reader({f0.string(), f1.string()}, /*threads=*/2);
+
+  if (test_immutable(reader)) return 1;
 
   // Constructor validation.
   if (!throws_any([&] { engine::DiskBacking b(reader, 0, 8192); })) return fail("zero slots should throw");
@@ -178,6 +214,7 @@ int test_disk_backing_and_prefetch(const fs::path &dir) {
   backing.prefetch(batch_req);
   backing.acquire(req0);
   auto batch = backing.prefetch(std::move(batch_req)).get();
+  if (batch.bytes != 3 * 4096) return fail("default prefetch should read every part");
   if (batch.leases.size() != 2) return fail("prefetch lease count");
   if (std::memcmp(batch.leases[0].part(0).data(), data0.data() + 1024, 256) != 0)
     return fail("prefetch lease 0 mismatch");
