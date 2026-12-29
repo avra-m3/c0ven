@@ -61,9 +61,9 @@ def _config(model: Path, build: Path, args: argparse.Namespace) -> OpenConfig:
         raise ValueError(f"requested {args.cards} cards, found {len(devices)}")
     system = host.read()
     vram = tuple(d.memory for d in devices)
-    draft = model if args.case == "mtp" else args.dflash
+    draft = model if args.case in ("mtp", "share") else args.dflash
     options = PlanOptions(
-        context=4096,
+        context=8192 if args.case == "share" else 4096,
         slots=1 if args.case == "kl" else 2,
         cards=len(devices),
         usable_vram=min(vram),
@@ -78,7 +78,7 @@ def _config(model: Path, build: Path, args: argparse.Namespace) -> OpenConfig:
         hugetlb_pool=system.huge_pages_free or 0,
         huge_page=system.huge_page_size or 2 * MIB,
     )
-    cfg, _ = setup.open_config(model, options, deterministic=True, draft=draft)
+    cfg, _ = setup.open_config(model, options, deterministic=args.case != "share", draft=draft)
     if not cfg.routing_profile or cfg.max_cards != len(devices) or bool(cfg.draft_dir) != bool(draft):
         raise ValueError("unexpected Nano placement")
     return cfg
@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--reference", type=Path, default=_ROOT / "reference")
     p.add_argument("--build", type=Path, default=_ROOT / "build")
     p.add_argument("--cards", type=int, choices=range(1, 9), default=1)
-    p.add_argument("--case", choices=("kl", "slots", "mtp", "dflash"), default="kl")
+    p.add_argument("--case", choices=("kl", "slots", "mtp", "share", "dflash"), default="kl")
     p.add_argument("--dflash", type=Path, help="pinned DFlash 2 directory")
     p.add_argument("--streamed", action="store_true", help="exercise the host KV bridge in a state test")
     p.add_argument("--prefix", type=int, default=0, help="tokens to consume through the prompt path before scoring")
@@ -143,8 +143,8 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--before must name an existing dump")
     if args.case != "kl" and (args.prefix or args.dump or args.before):
         p.error("--prefix, --dump and --before require --case kl")
-    if args.streamed and args.case == "kl":
-        p.error("--streamed requires a state test")
+    if args.streamed and args.case not in ("slots", "mtp", "dflash"):
+        p.error("--streamed requires slots, mtp or dflash")
     if not 0 <= args.prefix < 999:
         p.error("expected 0 to 998 prefix tokens")
     try:
