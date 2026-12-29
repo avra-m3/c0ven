@@ -141,6 +141,10 @@ REQD_XMX_SG __kernel void hc_up_mix_xmx(__global const ushort *W, __global const
     xmx_a8_store(xs[m], xa + (ulong)m * (Q_EMBD + Q_EMBD / 8), Q_EMBD, get_group_id(0));
 }
 
+#ifdef ENGINE_HPG
+#include "qwen-family/hc_up_mix_hpg.h"
+#endif
+
 // Keep the Xe2 expansion identical to the standalone combine.
 #define HC_INJECT(y)                                                                                         \
   for (uint s = 0; s < Q_HC; s++)                                                                            \

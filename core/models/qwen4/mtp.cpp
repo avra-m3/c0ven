@@ -36,9 +36,10 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   uint16_t *no_yb = nullptr;
   auto bf16mv = [&](uint32_t width, const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb,
                     const uint32_t *ntok, float *y, ze_event_handle_t signal = nullptr) {
-    L.launch(kernel(card.dev, rows_module("common", width), "mv_xmx_bf16"),
-             {Wt, rows, K, K, xb, ntok, y, rows, zero, one, rows, 4u, no_yb}, (rows + 15) / 16, 1, 1, 16 * 4, 1, 1,
-             signal);
+    const auto mv = kernel_layout::select_mv_xmx(lib_->arch(card.dev), rows, K, 4u);
+    L.launch(kernel(card.dev, rows_module("common", width), mv.entry),
+             {Wt, rows, K, K, xb, ntok, y, rows, zero, one, rows, mv.ksplit, no_yb}, mv.groups_n(rows), 1, 1,
+             mv.local_x, 1, 1, signal);
   };
   auto to_bf16 = [&](const float *x, uint32_t K, const uint32_t *ntok, uint16_t *xb, uint32_t width) {
     L.launch(common("to_bf16_rows"), {x, K, K, ntok, xb}, K / 64, width, 1, 64);
@@ -48,10 +49,13 @@ void Model::record_mtp(Card &card, uint32_t W, uint32_t Wr, bool chain) {
   auto hc_mix = [&](const float *norm, const uint16_t *down, const uint16_t *up, float *lri, uint32_t down_rows,
                     const StepPlan *p, uint32_t w) {
     L.launch(q4("rms_norm"), {M.R, norm, p, card.n, card.xb16}, s.target.hc, w, 1, 256);
-    L.launch(common("mv_xmx_bf16"), {down, down_rows, s.hc_dim(), s.hc_dim(), card.xb16, &p->nrows, lri,
-                                     lw, mode_silu, quarter, post, 8u, card.lrb16}, (down_rows + 15) / 16, 1, 1, 16 * 8);
-    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, p, card.x, card.xa8, card.xbf16}, s.hc_dim() / 128, 1, 1,
-             128);
+    const auto hc_mv = kernel_layout::select_mv_xmx(lib_->arch(card.dev), down_rows, s.hc_dim(), 8u);
+    L.launch(common(hc_mv.entry), {down, down_rows, s.hc_dim(), s.hc_dim(), card.xb16, &p->nrows, lri,
+                                   lw, mode_silu, quarter, post, hc_mv.ksplit, card.lrb16},
+             hc_mv.groups_n(down_rows), 1, 1, hc_mv.local_x);
+    const auto up_mix = kernel_layout::select_hc_up_mix(lib_->arch(card.dev));
+    L.launch(q4(up_mix.entry), {up, card.lrb16, card.n, p, card.x, card.xa8, card.xbf16},
+             up_mix.groups_x(s.hc_dim()), 1, 1, up_mix.local_x);
   };
   const uint32_t rows_apart = STEP_MAX_ROWS;
   auto exchange = [&](uint32_t which, float *partials, const float *inj) {
