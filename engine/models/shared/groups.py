@@ -22,13 +22,8 @@ class Group:
 
 def default_group_widths(cards: int) -> tuple[int, ...]:
     """Pairs of 2 plus at most one single of 1."""
-    out: list[int] = []
-    n = cards
-    while n > 0:
-        w = 2 if n >= 2 else 1
-        out.append(w)
-        n -= w
-    return tuple(out)
+    pairs, single = divmod(max(cards, 0), 2)
+    return (2,) * pairs + (1,) * single
 
 
 def parse_group_widths(spec: str, cards: int) -> tuple[int, ...]:
