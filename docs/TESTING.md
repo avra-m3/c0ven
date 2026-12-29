@@ -69,10 +69,12 @@ the agent segment. `--prefix N` consumes the first N tokens through the prompt p
 Use the same prefix and placement on both runs.
 
 For indexed checkpoints, `--case slots` checks replay, checkpoints and page reuse. `--case mtp` exercises
-the embedded NextN head. `--case dflash --dflash DIR` accepts zero or three of seven proposals and checks
+the embedded NextN head. `--case share` fills the KV pool, lends the released blocks to experts and
+checks the cache after sleep and wake. It needs a whole KV pool and enough host experts to lend blocks.
+`--case dflash --dflash DIR` accepts zero or three of seven proposals and checks
 the committed recurrent state and KV against serial replay, including after sleep and wake. With a
 [vocabulary map](MODEL_FILES.md#a-smaller-dflash-output-vocabulary) it also checks the draft IDs.
-`--streamed` keeps eight KV cells per slot for a state check. Pass `--cards N` for a
+`--streamed` keeps eight KV cells per slot for slots, MTP or DFlash. Pass `--cards N` for a
 [larger group](OPTIONS.md#card-groups).
 
 ## Tolerances

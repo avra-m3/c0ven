@@ -2,9 +2,12 @@
 
 import hashlib
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from engine.memory_plan import PlanOptions
 from tools import check_nano as nano
 from tools.model_fetch import RemoteFile
 
@@ -61,6 +64,7 @@ def test_state_prerequisites(assets: tuple[Path, Path, Path], capsys: pytest.Cap
     root, _, draft = assets
     args = ["--offline", "--model", str(root), "--case"]
     assert nano.main([*args, "mtp"]) == 0
+    assert nano.main([*args, "share"]) == 0
     dflash = [*args, "dflash", "--dflash", str(draft)]
     assert nano.main(dflash) == 0
     with pytest.raises(SystemExit, match="1"):
@@ -76,7 +80,40 @@ def test_state_prerequisites(assets: tuple[Path, Path, Path], capsys: pytest.Cap
     assert "missing file" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("flags", [["--case", "slots", "--dump", "file"], ["--streamed"], ["--prefix", "999"]])
+def test_share_uses_the_whole_pool_and_reported_devices(
+    assets: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+):
+    root, _, _ = assets
+    capacities = (24 << 30, 32 << 30)
+    cards = [SimpleNamespace(memory=n, vm_block_bytes=2 << 20) for n in capacities]
+    system = SimpleNamespace(memory_limit=None, memlock=None, huge_pages_free=4 << 30, huge_page_size=1 << 30)
+    monkeypatch.setattr(nano.native, "cards", Mock(return_value=cards))
+    monkeypatch.setattr(nano.host, "read", Mock(return_value=system))
+    cfg = SimpleNamespace(max_cards=2, draft_dir=str(root), routing_profile=b"placement", arena_huge_pieces=3)
+    plan = Mock(return_value=(cfg, None))
+    run = Mock()
+    monkeypatch.setattr(nano.setup, "open_config", plan)
+    monkeypatch.setattr(nano.subprocess, "run", run)
+    monkeypatch.setenv("NANO_TEST_STREAM", "1")
+    assert nano.main(["--model", str(root), "--case", "share", "--cards", "2"]) == 0
+    model, options = plan.call_args.args
+    assert model == root
+    assert isinstance(options, PlanOptions)
+    assert options.card_vram == capacities
+    assert options.usable_vram == min(capacities)
+    assert (options.context, options.slots, options.kv_resident) == (8192, 2, 0)
+    assert plan.call_args.kwargs == {"deterministic": False, "draft": root}
+    run.assert_called_once()
+    assert run.call_args.args[0][-2:] == ["2", "share"]
+    env = run.call_args.kwargs["env"]
+    assert env["NANO_TEST_ARENA_PIECES"] == "3"
+    assert "NANO_TEST_STREAM" not in env
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [["--case", "slots", "--dump", "file"], ["--streamed"], ["--case", "share", "--streamed"], ["--prefix", "999"]],
+)
 def test_wrong_case_flags(flags: list[str]):
     with pytest.raises(SystemExit, match="2"):
         nano.main(["--model", "unused", *flags])
