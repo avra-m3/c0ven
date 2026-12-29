@@ -71,12 +71,7 @@ ArchProfile build_arch_profile(uint32_t ip_version, uint32_t device_id, bool app
 
   switch (p.family) {
     case ArchFamily::xe_hpg:
-      p.vector_sg = 16;
       p.xmx_sg = 8;
-      p.dpas_m = 8;
-      p.dpas_k = 16;
-      p.has_block2d = false;
-      p.has_tf32_xmx = false;
       p.has_dpas_first_wa = true;
       p.host_flag_polling = false;
       p.writeback_mapping = true;
@@ -86,48 +81,17 @@ ArchProfile build_arch_profile(uint32_t ip_version, uint32_t device_id, bool app
       p.prefer_single_sg_matvec_bf16 = true;
       p.prefer_simd16_bf16_mv = true;
       p.prefer_packed_gemm = true;
-      p.supports_chunked_wy = false;
       break;
     case ArchFamily::xe2:
-      p.vector_sg = 16;
-      p.xmx_sg = 16;
-      p.dpas_m = 8;
-      p.dpas_k = 16;
-      p.has_block2d = true;
-      p.has_tf32_xmx = true;
-      p.has_dpas_first_wa = false;
-      p.host_flag_polling = true;
-      p.writeback_mapping = false;
-      p.copy_2d_arena = true;
-      p.prefer_qgemm_wide = (ip_version == kIpBmgG21);
-      p.prefer_qgemm_down_bands = (device_id == kDevArcProB60);
-      p.supports_chunked_wy = p.has_block2d && p.has_tf32_xmx;
-      break;
+      p.prefer_qgemm_wide = ip_version == kIpBmgG21;
+      p.prefer_qgemm_down_bands = device_id == kDevArcProB60;
+      [[fallthrough]];
     case ArchFamily::xe3:
-      p.vector_sg = 16;
-      p.xmx_sg = 16;
-      p.dpas_m = 8;
-      p.dpas_k = 16;
       p.has_block2d = true;
       p.has_tf32_xmx = true;
-      p.has_dpas_first_wa = false;
-      p.host_flag_polling = true;
-      p.writeback_mapping = false;
-      p.copy_2d_arena = true;
-      p.supports_chunked_wy = p.has_block2d && p.has_tf32_xmx;
+      p.supports_chunked_wy = true;
       break;
     case ArchFamily::unknown:
-      p.vector_sg = 16;
-      p.xmx_sg = 16;
-      p.dpas_m = 8;
-      p.dpas_k = 16;
-      p.has_block2d = false;
-      p.has_tf32_xmx = false;
-      p.has_dpas_first_wa = false;
-      p.host_flag_polling = true;
-      p.writeback_mapping = false;
-      p.copy_2d_arena = true;
-      p.supports_chunked_wy = false;
       break;
   }
 
