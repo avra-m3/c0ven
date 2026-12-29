@@ -89,12 +89,6 @@ def test_public_model_adapters_keep_defaults_and_validate_workers(
         nemo_setup.open_config(tmp_path / "missing-checkpoint", options)
 
 
-def test_all_models_support_kv_disk() -> None:
-    assert nemo_setup.SUPPORTS_KV_DISK is True
-    assert qwen4_setup.SUPPORTS_KV_DISK is True
-    assert qwen4exp_setup.SUPPORTS_KV_DISK is True
-
-
 @pytest.mark.parametrize("adapter", [qwen4_setup, qwen4exp_setup])
 def test_vision_uses_only_spare_pages(adapter: ModelSetup) -> None:
     options = plan_options(slots=1, context=4096, host_memory=96 * GIB)

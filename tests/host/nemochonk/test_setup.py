@@ -15,12 +15,13 @@ import pytest
 
 import protocol
 from engine import process
+from engine.api.abi import MAX_CARDS
 from engine.api.interface import PAGE_CELLS, OpenConfig, SplitKind
 from engine.api.mock import MockEngine
 from engine.host import Card, Host
 from engine.memory_plan import GIB, MemoryPlan, PlanError, PlanOptions, plan
 from engine.models.nemochonk.memory import memory_plan, model_memory
-from engine.models.nemochonk.setup import MAX_SERVE_CARDS, draft_dir, open_config, vision_file
+from engine.models.nemochonk.setup import draft_dir, open_config, vision_file
 from engine.models.nemochonk.split import card_slice
 from engine.models.nemochonk.tensors import LAYER_PATTERN, read_table, recognize
 from engine.models.select import Source, source
@@ -312,7 +313,7 @@ def test_text_plan(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _E
             assert min(vram, arena, ssd) >= 0
             assert vram + arena + ssd == 512
         assert config.experts_cached == plan.experts_cached == sum(tiers.vram)
-        assert config.max_cards == cards <= MAX_SERVE_CARDS
+        assert config.max_cards == cards <= MAX_CARDS
         assert config.prompt_chunk == 2368
         assert config.reserve_bytes == 0
         layers = sorted(e.layer for e in inventory.values() if e.role == "text.gate")

@@ -154,11 +154,6 @@ def decoder_table(table: TensorTable) -> TensorTable:
     return replace(table, tensors=tuple(t for t in table.tensors if t.layer < layers))
 
 
-def planning_cards(available: int) -> int:
-    """Pass all available cards to the setup that chooses the tensor split. Zero means no cards were read."""
-    return available
-
-
 def _mtp_companion(model: Path) -> Path | None:
     root = model if model.is_dir() else model.parent
     exact = first_shard(root / f"mtp-{model.name}")

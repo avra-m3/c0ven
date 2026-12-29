@@ -25,7 +25,6 @@ from engine.models.qwen_family import (
     draft_dir,
     file_table,
     open_from_plan,
-    planning_cards,
     read_draft_shapes,
     vision_file,
 )
@@ -34,17 +33,7 @@ from engine.models.qwen_vision import plan_with_vision
 if TYPE_CHECKING:
     from engine.scheduler import CheckpointRule
 
-__all__ = [
-    "SUPPORTS_KV_DISK",
-    "checkpoint_rule",
-    "draft_dir",
-    "memory_plan",
-    "open_config",
-    "planning_cards",
-    "vision_file",
-]
-
-SUPPORTS_KV_DISK: bool = True
+__all__ = ["checkpoint_rule", "draft_dir", "memory_plan", "open_config", "vision_file"]
 
 
 def memory_plan(

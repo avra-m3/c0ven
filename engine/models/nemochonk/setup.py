@@ -25,26 +25,10 @@ from engine.models.shared.turns import LONG_SYSTEM, boundary_checkpoint_rule
 from engine.safetensors import index_path, is_safetensors, read_index
 from engine.scheduler import CheckpointRule
 
-__all__ = [
-    "MAX_SERVE_CARDS",
-    "SUPPORTS_KV_DISK",
-    "checkpoint_rule",
-    "draft_dir",
-    "open_config",
-    "planning_cards",
-    "vision_file",
-]
-
-MAX_SERVE_CARDS = MAX_CARDS
-SUPPORTS_KV_DISK: bool = True
+__all__ = ["checkpoint_rule", "draft_dir", "open_config", "vision_file"]
 
 # shared/quant.h: both physical planes belong to a single packed format.
 _TYPE = {"BF16": 30, "F32": 0, "U8": 256}
-
-
-def planning_cards(available: int) -> int:
-    """Plan on at most MAX_SERVE_CARDS visible devices. Zero means no cards were read."""
-    return min(available, MAX_SERVE_CARDS)
 
 
 def draft_dir(model: Path, table_cache: Path | None = None, *, cards: int = 2) -> Path | None:
@@ -143,8 +127,8 @@ def open_config(
     workers = effective_cpu_workers(cpu_workers)
     if model is None or options.ngram_in_ram:
         raise PlanError("NemoChonk needs a text checkpoint without an n-gram table")
-    if not 1 <= options.cards <= MAX_SERVE_CARDS:
-        raise PlanError(f"NemoChonk needs 1..{MAX_SERVE_CARDS} cards")
+    if not 1 <= options.cards <= MAX_CARDS:
+        raise PlanError(f"NemoChonk needs 1..{MAX_CARDS} cards")
     if options.context % PAGE_CELLS or options.context > MAX_CONTEXT:
         raise PlanError(f"Nano context must be a multiple of {PAGE_CELLS} up to {MAX_CONTEXT}")
     try:
