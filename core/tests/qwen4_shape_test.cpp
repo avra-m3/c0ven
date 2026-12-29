@@ -140,10 +140,10 @@ int main() {
            "a wider NextN bank has its own rows");
     EXPECT(shape_mismatches(s, t).empty(), "35B-A3B shape");
     EXPECT(s.idx_cells() == Q_IDX_CELLS && s.idx_cand() == Q_IDX_CAND, "QSA result and candidate row strides");
-    EXPECT(s.att_slots() == 8 && s.attn_layers() == 10, "35B-A3B attention layout");
-    EXPECT(s.module("") == "qwen4_35b", "35B-A3B layer module");
-    EXPECT(s.module("prompt") == "qwen4_35b_prompt", "35B-A3B prompt module");
-    EXPECT(s.module("attn") == "qwen4_35b_attn", "35B-A3B attention module");
+    EXPECT(Q_ATT_SLOTS == 8 && s.attn_layers() == 10, "35B-A3B attention layout");
+    EXPECT(engine::qwen4::module("") == "qwen4_35b", "35B-A3B layer module");
+    EXPECT(engine::qwen4::module("prompt") == "qwen4_35b_prompt", "35B-A3B prompt module");
+    EXPECT(engine::qwen4::module("attn") == "qwen4_35b_attn", "35B-A3B attention module");
     EXPECT(split_mismatches(s, t, 2).empty(), "the 256-column down shard is a whole Q4_K block");
     Meta with_nextn = m;
     with_nextn["qwen4exp.block_count"] = (int64_t)41;

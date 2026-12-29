@@ -139,8 +139,8 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     copy_2d_arena_ = copy_2d_arena_ && rt_->cards()[c].copy_2d_arena;
   }
   lib_ = std::make_unique<ze::Library>(*rt_);
-  layer_module_ = shape_.module("");
-  prompt_module_ = shape_.module("prompt");
+  layer_module_ = module("");
+  prompt_module_ = module("prompt");
   // The copy engines read an anonymous arena through a userptr binding of each copy's source (ADR-0035, item 2), which
   // needs no shared system USM. Out of fault mode (ADR-0037) the cards report none: 0x0 here.
   for (uint32_t c = 0; c < ncards_ && opt_.anon_arena; c++)
@@ -1196,7 +1196,7 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     for (uint32_t k = 0; df_on_ && k < dfc_.shape.layers; k++) {
       if (l != dfc_.attention_inputs[k] || (!card.last() && c)) continue;
       auto *dst = card.last() ? card.df->feat : df_feat_host_;
-      L.launch(kernel(dev, shape_.module("dflash"), "df_feat"), {card.xbf16, k, plan, dst, dfc_.shape.feat_dim()},
+      L.launch(kernel(dev, module("dflash"), "df_feat"), {card.xbf16, k, plan, dst, dfc_.shape.feat_dim()},
                shape_.embd / DF_FEAT_TILE, W, 1, 64, 1, 1, card.last() ? nullptr : (*events_)[df_tap_ev(k)]);
     }
     const auto p1 = product(l, 0);

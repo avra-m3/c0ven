@@ -116,7 +116,7 @@ void Model::load_prompt(Card &card) {
   P.kh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
   P.vh = u16((uint64_t)opt_.max_ctx * card.nkv * shape_.att_key);
   P.apart = f32((uint64_t)PROMPT_MAX_RUNS * PROMPT_SHORT_RUN * card.nq * shape_.att_splits() * (shape_.att_key + 2));
-  P.hp = card.nkv * shape_.att_slots();
+  P.hp = card.nkv * Q_ATT_SLOTS;
   P.qt = u16(T * shape_.att_key * P.hp);
   // The pooled keys split for p_idx_score_xmx (p_idx_ksplit).
   P.ikh = u16((uint64_t)kv_pages_ / card.C * shape_.idx_d);
@@ -451,7 +451,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
   }
   const uint32_t c = card.c, C = card.C, dev = card.dev;
   auto q4 = [&](const char *name) { return kernel(dev, prompt_module_, name); };
-  const std::string attn_module = shape_.module("attn");
+  const std::string attn_module = module("attn");
   const PromptPlan *pp = pplan_;
   // The runs' plans and positions, for the kernels that follow a sequence: each runs once for all of them, by row or
   // with a group a run (z, `runs` of them); p_kv16 and the long runs' attention once a run, as kh and vh hold one.
@@ -626,7 +626,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     for (uint32_t k = 0; df_on_ && k < dfc_.shape.layers; k++) {
       if (l != dfc_.attention_inputs[k] || (!card.last() && c)) continue;
       auto *dst = card.last() ? P.ub : pdf_feat_host_;
-      L.launch(kernel(dev, shape_.module("dflash"), "p_df_feat"), {P.xb, runs_p, k, dfprompt_ + 1, dst, dfc_.shape.feat_dim()},
+      L.launch(kernel(dev, module("dflash"), "p_df_feat"), {P.xb, runs_p, k, dfprompt_ + 1, dst, dfc_.shape.feat_dim()},
                shape_.embd / DF_FEAT_TILE, std::min<uint32_t>(T, dfc_.shape.sliding_window), runs, 64);
     }
     auto peer_part = [&](uint32_t which) -> uint16_t * {
@@ -828,7 +828,7 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     L.launch(q4("p_take_last"), {P.R, runs_p, card.R}, shape_.hc_dim() / 64, 1, runs, 64);
     record_head(L, card, head_plan_, runs);
     if (df_on_) {
-      const shared::DflashRecorder recorder{*lib_, dfc_.shape, shape_.module("dflash"), dev, c, C, opt_.trace};
+      const shared::DflashRecorder recorder{*lib_, dfc_.shape, module("dflash"), dev, c, C, opt_.trace};
       const uint32_t rows = std::min<uint64_t>(T, uint64_t(runs) * dfc_.shape.sliding_window);
       recorder.prompt(L, *card.df, dfprompt_, rows, P.ub, P.m, P.xb);
     }
