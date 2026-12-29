@@ -1,4 +1,5 @@
 #include "models/nemochonk/mixers.h"
+#include "models/nemochonk/receive.h"
 #include "models/nemochonk/rows.h"
 
 #include <algorithm>
@@ -153,7 +154,7 @@ struct Card {
         workspace{rt, rt.alloc_device(id, rt.ncards() == 2 ? scratch_bytes<2>(context) : scratch_bytes<1>(context))},
         table{rt, rt.alloc_device(id, sizeof(uint32_t) * npp * slots * (resident == pool ? 1 : 2))},
         local{rt, rt.ncards() == 2 ? rt.alloc_device(id, ExchangeTile::words * sizeof(float)) : nullptr},
-        exchange{rt, rt.ncards() == 1 ? nullptr : p2p ? rt.alloc_device(id, sizeof(ExchangeTile))
+        exchange{rt, rt.ncards() == 1 ? nullptr : p2p ? rt.alloc_usm(id, sizeof(ExchangeTile))
                                                        : rt.alloc_host(sizeof(ExchangeTile))},
         list(rt, id, ze::List::immediate),
         admission(rt, id, ze::List::immediate) {
@@ -295,6 +296,11 @@ Mixers::Mixers(ze::Runtime &rt, ze::Library &lib, const Residency &weights, uint
       set_pages(s, 0, ids.data(), uint32_t(npp));
     }
   }
+}
+
+void Mixers::peer_buffers(PeerBuffers &buffers) {
+  impl_->pair->begin();
+  for (uint32_t c = 0; c < 2; ++c) buffers.add(c, impl_->cards[c]->exchange.ptr);
 }
 
 Mixers::~Mixers() = default;

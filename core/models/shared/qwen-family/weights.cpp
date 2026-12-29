@@ -346,7 +346,7 @@ void Runtime::load_card(Card &card, Transition *tx) {
   const size_t nbl = (opt_.max_ctx / shape_.idx_block + C - 1) / C;
   const size_t att_row = (size_t)card.nq * shape_.att_splits() * (shape_.att_key + 2);  // attn_split's parts
   float *turns = fbuf(std::max({nbl, att_row, (size_t)card.vocab_n}));
-  card.R = fbuf(shape_.hc_dim());
+  load_exchanges(card);
   card.n = fbuf(shape_.hc_dim());
   card.plan = upload<StepPlan>(card, nullptr, sizeof(StepPlan));
   card.xb16 = upload<uint16_t>(card, nullptr, (size_t)STEP_MAX_ROWS * shape_.hc_dim() * 2);
@@ -402,7 +402,16 @@ void Runtime::load_card(Card &card, Transition *tx) {
   card.ha8 = upload<uint8_t>(card, nullptr, W * shape_.used * a8_bytes(ff));
   card.sha8 = upload<uint8_t>(card, nullptr, W * a8_bytes(ff));
   card.yo = fbuf(shape_.embd);
-  if (card.C > 1 && card.p2p) card.xp = upload<float>(card, nullptr, (size_t)2 * card.C * STEP_MAX_ROWS * shape_.embd * 4);
+}
+
+void Runtime::load_exchanges(Card &card) {
+  // A later group receives the residuals from its predecessor. The two ranks of each
+  // pair also write partial sums directly into one another's exchange buffers.
+  auto rows = [&](size_t width) {
+    return static_cast<float *>(rt_->alloc_usm(card.dev, width * STEP_MAX_ROWS * sizeof(float)));
+  };
+  card.R = rows(shape_.hc_dim());
+  if (card.C > 1 && card.p2p) card.xp = rows(2 * card.C * shape_.embd);
 }
 
 // Both ranks use the same slot IDs. Slot and staging sizes depend on the local projection.

@@ -53,6 +53,7 @@ bool queue_stuck() { return stuck; }
 void mark_stuck() { stuck = true; }
 Runtime::Runtime(uint32_t n, std::function<uint32_t(uint32_t)>, const std::vector<std::string> &) : cards_(n) {}
 Runtime::~Runtime() { EXPECT(regions.empty(), "leaked mixer storage"); }
+void *Runtime::alloc_usm(uint32_t c, size_t bytes, size_t align) { return alloc_device(c, bytes, align); }
 void *Runtime::alloc_device(uint32_t c, size_t bytes, size_t) { return allocate(int(c), bytes); }
 void *Runtime::alloc_host(size_t bytes, size_t) { return allocate(-1, bytes); }
 void Runtime::free(void *p) {

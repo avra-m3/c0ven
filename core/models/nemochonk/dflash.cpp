@@ -1,5 +1,6 @@
 // Nano DFlash 2. Reads the target's normalized BF16 inputs, embedding columns and head rows in place.
 #include "models/nemochonk/dflash.h"
+#include "models/nemochonk/receive.h"
 
 #include "models/nemochonk/dflash_shape.h"
 
@@ -135,7 +136,10 @@ struct Dflash::Impl {
       else shared::df_load_card(d, *file, shape, c, C, (uint32_t)first.size(), upload);
       d.captured = static_cast<uint16_t *>(upload(nullptr, size_t(capacity) * shape.feat_dim() * sizeof(uint16_t)));
       d.logits = static_cast<float *>(upload(nullptr, size_t(STEP_MAX_ROWS) * (V / C) * sizeof(float)));
-      if (C > 1 && !staged) d.peer = static_cast<float *>(upload(nullptr, 2 * C * batch * sizeof(float)));
+      if (C > 1 && !staged) {
+        d.peer = static_cast<float *>(rt.alloc_usm(c, 2 * C * batch * sizeof(float)));
+        device.push_back(d.peer);
+      }
       if (capacity > STEP_MAX_ROWS) {
         const size_t width = std::max(E, 2 * d.nkv * shape.head_dim);
         d.prompt = static_cast<float *>(upload(nullptr, tile * width * sizeof(float)));
@@ -258,6 +262,14 @@ Dflash::Dflash(ze::Runtime &rt, ze::Library &lib, const Residency &weights, cons
   } else {
     selector = shared::df_load_selector(impl_->dir, impl_->shape, vocab, rt);
     reload_device();
+  }
+}
+
+void Dflash::peer_buffers(PeerBuffers &buffers) {
+  for (uint32_t c = 0; c < 2; ++c) {
+    auto &d = impl_->cards[c];
+    d.block_lists.clear();
+    buffers.add(c, d.peer, &impl_->device);
   }
 }
 

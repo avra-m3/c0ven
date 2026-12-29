@@ -36,6 +36,8 @@ struct MatrixShard {
 class Transfer {
  public:
   static constexpr size_t staging = 8u << 20;
+  // Borrow an idle whole USM allocation for peer writes. Never export a remappable weight bank.
+  void exchange(ze::List &owner, void *scratch);
   // Copy rows into a distinct destination. Both pitches and width count bytes.
   void copy(Region dst, Region src, size_t width, size_t rows = 1, size_t dst_pitch = 0, size_t src_pitch = 0);
   // Read [first,first+width) from each row of the concatenated stripes. Supports 1 or 2 sources.
@@ -45,6 +47,7 @@ class Transfer {
   void matrix(uint32_t type, MatrixShard dst, std::span<const MatrixShard> src, uint32_t first,
               bool columns = false, uint32_t repeats = 1);
   uint64_t direct_bytes() const { return direct_; }
+  uint64_t peer_bytes() const { return peer_; }
   uint64_t bounced_bytes() const { return bounced_; }
   size_t staged() const { return buffer_.size(); }
 
@@ -53,7 +56,14 @@ class Transfer {
   // Populated only when a retiring physical mapping has yielded space to its replacement.
   std::map<uintptr_t, std::span<uint8_t>> parked_;
   std::vector<uint8_t> buffer_;
-  uint64_t direct_ = 0, bounced_ = 0;
+  struct Exchange {
+    ze::List *owner;
+    void *data;
+    size_t bytes;
+  };
+  std::vector<Exchange> exchanges_;
+  bool peer(Region dst, Region src, size_t bytes);
+  uint64_t direct_ = 0, bounced_ = 0, peer_ = 0;
 };
 
 // A maximal contiguous run in both orders, for KV and for the single owner of each page's index keys.

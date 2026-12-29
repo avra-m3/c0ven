@@ -42,13 +42,15 @@ void Runtime::record_prompt_copy(Card &card) {
   }
   if (P.stage_slot)
     P.stage = static_cast<uint8_t *>(rt_->alloc_device_mapped(card.dev, 2 * P.stage_slot + QUANT_FILE_PAD, P.stage_cpu));
-  P.stage_map.assign(shape_.layers, nullptr);
-  for (uint32_t l = card.l0; l < card.l1; l++)
-    P.stage_map[l] = upload<int32_t>(card, host_layers_[l]->stage_of.data(), shape_.experts * 4);
+  if (P.stage_map.empty()) {
+    P.stage_map.assign(shape_.layers, nullptr);
+    for (uint32_t l = card.l0; l < card.l1; l++)
+      P.stage_map[l] = upload<int32_t>(card, host_layers_[l]->stage_of.data(), shape_.experts * 4);
+  }
   if (cold_ && P.stage_slot) {
     // Disk slots have no permanent host address. Wait for routing, even for a full chunk.
-    P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
-    if (!P.stage_cpu) {
+    if (!P.routed) P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
+    if (!P.stage_cpu && !P.stage_upload) {
       uint64_t bytes = 0;
       for (uint32_t l = card.l0; l < card.l1; ++l) bytes = std::max(bytes, host_layers_[l]->slices[card.c].layout.slot_bytes);
       P.stage_upload = static_cast<uint8_t *>(rt_->alloc_host(bytes));
@@ -57,7 +59,7 @@ void Runtime::record_prompt_copy(Card &card) {
   }
   if (P.stage_slot && (copy_2d_arena_ || !P.stage_cpu)) P.copy = prompt_copies(card, staging_now(), copy_count_);
   if (P.stage_cpu && warm_hl) {
-    P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
+    if (!P.routed) P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
     // Written once here, so the first chunk's reads of the counts take no page faults (fetch_experts counts them).
     std::memset(P.routed, 0, size_t(banks_->experts()) * 4);
     // The staging buffer written once by the runtime, through an immediate list: pages touched through the mapping

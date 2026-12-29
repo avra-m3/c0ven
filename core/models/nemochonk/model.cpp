@@ -1322,6 +1322,15 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (tx) {
       auto &p = tx->copies.emplace_back(std::make_unique<Rebind>(tx->move.drain, tx->old, rt, weights, tx->reuse));
       copy = p.get();
+      if (load.cards == 2 && lib.peer_access()) {
+        const size_t rows = HeadBuffers<E>::padded_rows(capacity);
+        for (uint32_t c = 0; c < 2; ++c) {
+          auto &lane = lanes[c];
+          lane.block = static_cast<uint16_t *>(rt.alloc_usm(c, rows * E * sizeof(uint16_t)));
+          lane.device_ptrs.push_back(lane.block);
+          tx->move.drain.transfer.exchange(*copy->uploads[c], lane.block);
+        }
+      }
     }
     rt.begin_binding();
     weights.bind(rt, copy);
@@ -1561,7 +1570,14 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
         if (!tx)
           shared::mxfp4_head::build_from_bf16(q, lib, h.card, h.trunk().at("output.weight"), d.draft_head, width, E);
       }
-      d.block = bf(rows * E);
+      if (!d.block) {
+        if (pair && peer) {
+          d.block = static_cast<uint16_t *>(rt.alloc_usm(h.card, rows * E * sizeof(uint16_t)));
+          d.device_ptrs.push_back(d.block);
+        } else {
+          d.block = bf(rows * E);
+        }
+      }
       d.sum = bf(rows * Router::latent);
       d.ids = u32(rows);
       d.counts = u32(rows / 8);
@@ -1585,7 +1601,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
           if (peer) d.device_ptrs.push_back(d.remote);
         } else if (peer) {
           d.embedding = d.block;
-          d.remote = static_cast<float *>(rt.alloc_device(h.card, rows * E * sizeof(float)));
+          d.remote = static_cast<float *>(rt.alloc_usm(h.card, rows * E * sizeof(float)));
           d.device_ptrs.push_back(d.remote);
         }
       }
@@ -2341,6 +2357,27 @@ void Nano::Transition::prepare() {
     s.publish_evictions();
     if (s.vm_share_) move.require_backing(s.vm_share_->own_pages());
     s.moe_->finish_swaps(0);
+    if (s.pair && s.lib.peer_access()) {
+      auto buffers = std::make_shared<PeerBuffers>();
+      d.scratch(s.rt, [&s, buffers] {
+        s.decode_cache = {};
+        s.draft_cache = {};
+        s.pair->begin();
+        s.mixers_->peer_buffers(*buffers);
+        s.moe_->peer_buffers(*buffers);
+        if (s.dflash_) s.dflash_->peer_buffers(*buffers);
+        for (uint32_t c = 0; c < 2; ++c) {
+          auto &lane = s.lanes[c];
+          buffers->add(c, lane.block, &lane.device_ptrs);
+          buffers->add(c, lane.remote, &lane.device_ptrs);
+          lane.embedding = nullptr;
+        }
+        buffers->release(s.rt);
+      }, [&s, buffers] {
+        buffers->restore(s.rt);
+        for (auto &lane : s.lanes) lane.embedding = lane.block;
+      });
+    }
     auto &v = old.emplace_back(s.weights);
     for (uint32_t i = s.group.l0; i < s.group.l1; ++i)
       for (const auto &e : s.weights.row(i))
@@ -2352,6 +2389,7 @@ void Nano::Transition::prepare() {
       if (vm)
         for (auto &block : vm->cards[c].spare) d.spare(s.rt, c, block, vm->blk);
       d.source(s.rt, c, up, s.card_vram_[c]);
+      if (s.pair && s.lib.peer_access()) d.transfer.exchange(up, s.lanes[c].block);
       if (vm)
         for (auto &r : vm->cards[c].kv) d.range(s.rt, c, up, r, vm->blk);
       auto &cache = vm ? vm->cards[c].cache : s.weights.vm_cache_regions(c);

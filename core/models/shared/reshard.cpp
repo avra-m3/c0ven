@@ -20,6 +20,35 @@ void rows(ze::List &list, uint8_t *dst, const uint8_t *src, size_t n, size_t w, 
 }
 }  // namespace
 
+void Transfer::exchange(ze::List &owner, void *scratch) {
+  if (scratch) exchanges_.push_back({&owner, scratch, owner.runtime().usm_bytes(owner.card(), scratch)});
+}
+
+// Either context can supply the peer link. Always issue the write on the source
+// device, into a single USM allocation on the receiver, as in the peer probe.
+bool Transfer::peer(Region dst, Region src, size_t bytes) {
+  for (const auto &receive : exchanges_) {
+    if (receive.bytes < bytes || !receive.owner->same_device(*dst.list)) continue;
+    if (src.list->can_send(*receive.owner)) {
+      src.list->copy(receive.data, src.data, bytes);
+      src.list->synchronize();
+      return dst.list->copy_from(*receive.owner, dst.data, receive.data, bytes);
+    }
+    if (&receive.owner->runtime() != &dst.list->runtime()) continue;
+    for (const auto &send : exchanges_) {
+      if (send.bytes < bytes || !send.owner->same_device(*src.list) || !send.owner->can_send(*receive.owner))
+        continue;
+      if (!send.owner->copy_from(*src.list, send.data, src.data, bytes)) return false;
+      send.owner->copy(receive.data, send.data, bytes);
+      send.owner->synchronize();
+      dst.list->copy(dst.data, receive.data, bytes);
+      dst.list->synchronize();
+      return true;
+    }
+  }
+  return false;
+}
+
 void Transfer::copy(Region dst, Region src, size_t width, size_t n, size_t dp, size_t sp) {
   if (!n || !width) return;
   if (!dp) dp = width;
@@ -60,6 +89,11 @@ void Transfer::copy(Region dst, Region src, size_t width, size_t n, size_t dp, s
         rows(*(src.list ? src.list : dst.list), to, from, count, w, dp, sp);
       } else {
         if (count == 1 && dst.list->copy_from(*src.list, to, from, w)) {
+          direct_ += w;
+          continue;
+        }
+        if (count == 1 && !dst.list->same_device(*src.list) && peer({dst.list, to}, {src.list, from}, w)) {
+          peer_ += w;
           direct_ += w;
           continue;
         }

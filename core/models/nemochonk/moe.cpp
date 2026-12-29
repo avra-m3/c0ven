@@ -1,4 +1,5 @@
 #include "models/nemochonk/moe.h"
+#include "models/nemochonk/receive.h"
 #include "models/nemochonk/rows.h"
 #include "step.h"
 
@@ -156,7 +157,8 @@ struct Lane {
     router.hc.card = card;
     if (!split) return;
     if (r.hc.lib.peer_access()) {
-      remote = b.alloc<float>(cap * (K * D + E));
+      remote = static_cast<float *>(rt.alloc_usm(card, size_t(cap) * (K * D + E) * sizeof(float)));
+      b.ptrs.push_back(remote);
     } else {
       // Prompt sends reduced rows; decode sends every rank for at most kRows.
       remote = b.alloc<float>(std::max(cap * (D + E), kRows * (K * D + E)), true);
@@ -751,6 +753,14 @@ Moe::Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, 
   if (!capacity || capacity > max_capacity || !threads) throw std::invalid_argument("invalid MoE capacity or threads");
   impl_ = std::make_unique<Impl>(rt, router, weights, capacity, threads, rare_on_cpu);
 }
+void Moe::peer_buffers(PeerBuffers &buffers) {
+  impl_->pair->begin();
+  for (uint32_t c = 0; c < 2; ++c) {
+    auto &lane = impl_->lane(c);
+    buffers.add(c, lane.remote, &lane.b.ptrs);
+  }
+}
+
 Moe::~Moe() {
   if (impl_) impl_->movement.drain();
 }

@@ -125,6 +125,9 @@ class Runtime {
 
   // Device memory on one card; host memory in the context, which every card and the CPU read.
   void *alloc_device(uint32_t card, size_t bytes, size_t align = 256);
+  // One USM allocation even inside a binding. A remote kernel must see the whole buffer
+  // through the peer import of the allocation containing its pointer.
+  void *alloc_usm(uint32_t card, size_t bytes, size_t align = 256);
   void *alloc_host(size_t bytes, size_t align = 4096);
   // Device allocation with a CPU alias at cpu. Throws if export or mapping fails.
   // Touch pages after the first device copy. Before signalling, fence and read back through a
@@ -144,6 +147,11 @@ class Runtime {
   }
   // Frees every device allocation on the card; host memory stays (a sleep: ADR-0032).
   void free_card(uint32_t card);
+  size_t usm_bytes(uint32_t card, void *p) const {
+    const auto [owner, bytes] = allocs_.at(p);
+    if (owner != static_cast<int>(card)) throw std::logic_error("peer buffer is not local device USM");
+    return bytes;
+  }
   size_t allocation_size(const void *p) const { return allocs_.at(const_cast<void *>(p)).second; }
   uint64_t device_bytes(uint32_t card) const { return device_bytes_.at(card); }
   uint64_t host_bytes() const { return host_bytes_; }
@@ -297,7 +305,12 @@ class List {
               std::initializer_list<ze_event_handle_t> wait = {});
   void copy(void *dst, const void *src, size_t bytes, ze_event_handle_t signal = nullptr,
             std::initializer_list<ze_event_handle_t> wait = {});
-  // Between drained immediate lists. Return false if the driver cannot copy across these contexts.
+  Runtime &runtime() const { return rt_; }
+  bool same_device(const List &other) const {
+    return rt_.cards()[card_].device == other.rt_.cards()[other.card_].device;
+  }
+  bool can_send(const List &other) const;
+  // Only on one physical device. Peer writes use a probed pair in a single context.
   bool copy_from(List &source, void *dst, const void *src, size_t bytes);
   // rows copies of width bytes in one command: row r from src + r * src_pitch to dst + r * dst_pitch.
   void copy_rows(void *dst, size_t dst_pitch, const void *src, size_t src_pitch, size_t width, size_t rows);

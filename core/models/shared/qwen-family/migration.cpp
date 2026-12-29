@@ -44,11 +44,13 @@ void Runtime::Transition::track() {
     const auto i = card->dev;
     for (auto &block : card->spare) d.spare(*source.rt_, i, block, source.blk_);
     d.source(*source.rt_, i, *card->up, source.card_vram_[i]);
-    scratch(*card);
+    if (card->pc) transfer.exchange(*card->up, card->pc->reg[1]);
+    else transfer.exchange(*card->up, card->xp);
     for (auto &r : card->kv) d.range(*source.rt_, i, *card->up, r, source.blk_);
     for (uint32_t l = card->l0; l < card->l1 && l < card->cache.size(); ++l)
       d.range(*source.rt_, i, *card->up, card->cache[l], source.blk_, l);
   }
+  scratch();
   for (uint32_t i = 0; i < target.ncards_; ++i)
     d.track(*target.rt_, i, target.card_vram_[i], target.opt_.reserve_bytes);
 }
@@ -457,62 +459,52 @@ void Runtime::Transition::experts() {
       target.cards_[d]->spare.push_back(rt.vm_create(d, target.blk_));
 }
 
-// The two CPU-mapped prompt buffers are ordinary device allocations, not VM. They have no
-// live contents between passes. Only rebuild their views and prompt lists on rollback.
-void Runtime::Transition::scratch(Card &card) {
-  if (!card.pc) return;
-  auto &p = *card.pc;
+// Peer stores use ordinary USM. A peer list may refer to any rank's buffers, so
+// drop all lists before freeing the first buffer, and bind every rank before recording.
+void Runtime::Transition::scratch() {
   auto &m = source;
-  if (!p.stage && !p.reg0_cpu) return;
-  const auto stage = reinterpret_cast<uintptr_t>(p.stage);
-  const auto reg = reinterpret_cast<uintptr_t>(p.reg[0]);
-  const size_t bytes = p.stage ? m.rt_->allocation_size(p.stage) : 0;
-  const bool mapped = p.reg0_cpu != nullptr, copies = bool(p.copy);
-  std::vector<uint32_t> keys;
-  for (const auto &[key, list] : p.lists) keys.push_back(key);
-  move.drain.scratch(*m.rt_, card.dev, [&m, &p] {
-    p.lists.clear();
-    p.copy.reset();
-    for (auto &[key, ts] : p.trace) m.rt_->free(ts);
-    p.trace.clear();
-    if (p.stage) m.rt_->free(std::exchange(p.stage, nullptr));
-    if (p.reg0_cpu) m.rt_->free(std::exchange(p.reg[0], nullptr));
-  }, [&m, &card, &p, keys = std::move(keys), reg, stage, bytes, mapped, copies] {
-    if (bytes && !p.stage)
-      p.stage = static_cast<uint8_t *>(m.rt_->alloc_device_mapped(card.dev, bytes, p.stage_cpu));
-    if (mapped && !p.reg[0])
-      p.reg[0] = static_cast<uint8_t *>(m.rt_->alloc_device_mapped(card.dev, p.reg_bytes[0], p.reg0_cpu));
-    auto rebase = [&]<typename T>(T *&ptr) {
-      const auto pos = reinterpret_cast<uintptr_t>(ptr);
-      if (pos >= stage && pos - stage < bytes) ptr = reinterpret_cast<T *>(p.stage + (pos - stage));
-      else if (mapped && pos >= reg && pos - reg < p.reg_bytes[0])
-        ptr = reinterpret_cast<T *>(p.reg[0] + (pos - reg));
+  move.drain.scratch(*m.rt_, [&m] {
+    auto clear = [&](auto &trace) {
+      for (auto &[key, ts] : trace) m.rt_->free(ts);
+      trace.clear();
     };
-    if (mapped) {
-      rebase(p.a);
-      rebase(p.nb);
-      rebase(p.xg);
-      rebase(p.yg);
-      rebase(p.hg);
-      rebase(p.pk);
-      rebase(p.N);
-      if (p.yg_cpu) p.yg_cpu = p.reg0_cpu + (reinterpret_cast<uint8_t *>(p.yg) - p.reg[0]);
+    for (auto &c : m.cards_) {
+      c->lists.clear();
+      c->commit.reset();
+      clear(c->trace);
+      if (c->mtp) {
+        c->mtp->lists.clear();
+        c->mtp->chains.clear();
+      }
+      if (c->df) {
+        c->df->ctx_lists.clear();
+        c->df->block_lists.clear();
+        clear(c->df->trace);
+      }
+      if (c->pc) {
+        c->pc->lists.clear();
+        c->pc->copy.reset();
+        clear(c->pc->trace);
+      }
     }
-    if (card.vc) {
-      auto &v = *card.vc;
-      rebase(v.x);
-      rebase(v.y);
-      rebase(v.a);
-      rebase(v.q);
-      rebase(v.k);
-      rebase(v.v);
-      rebase(v.o);
-      rebase(v.h);
-      rebase(v.pix);
-      for (auto &slot : v.slot) rebase(slot);
+    for (auto &c : m.cards_) {
+      m.rt_->free(std::exchange(c->R, nullptr));
+      if (c->xp) m.rt_->free(std::exchange(c->xp, nullptr));
+      if (!c->pc) continue;
+      auto &p = *c->pc;
+      for (auto *buffer : p.workspace) m.rt_->free(buffer);
+      p.workspace.clear();
+      if (p.stage) m.rt_->free(std::exchange(p.stage, nullptr));
+      if (p.reg0_cpu) m.rt_->free(std::exchange(p.reg[0], nullptr));
     }
-    if (copies) p.copy = m.prompt_copies(card, m.staging_now(), m.copy_count_);
-    for (uint32_t key : keys) m.prompt_list(card, key & 0xffff, key >> 16);
+  }, [&m] {
+    for (auto &c : m.cards_) {
+      m.load_exchanges(*c);
+      if (!c->pc) continue;
+      m.load_prompt(*c);
+      if (c->vc) m.vision_.bind_regions({c->dev, *c->vc, *c->up, c->pc->reg, c->pc->reg_bytes});
+    }
+    m.record_passes();
   });
 }
 

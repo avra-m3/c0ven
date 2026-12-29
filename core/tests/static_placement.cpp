@@ -4,6 +4,7 @@
 #include "ze/ze.h"
 
 namespace engine::ze {
+bool List::can_send(const List &) const { std::abort(); }
 bool List::copy_from(List &, void *, const void *, size_t) { std::abort(); }
 std::vector<Runtime::Extent> Runtime::extents(void *, size_t) const { std::abort(); }
 void Runtime::retire(const Extent &) { std::abort(); }

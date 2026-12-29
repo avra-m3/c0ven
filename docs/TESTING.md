@@ -43,7 +43,7 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 
 | Level | Tests | Missing |
 | --- | --- | --- |
-| 1 | `tests/host/`, `gguf_test`, `direct_test`, `mrope_test`, `yarn_test`, `experts_test`, `quant_test`, `cpu_experts_test`, `row_cache_test`, `step_fits_test`, `nemochonk_test`, `nemochonk_head_test`, `engine_thread_test`, `reshard_test` | ring buffers, the free list |
+| 1 | `tests/host/`, `gguf_test`, `direct_test`, `mrope_test`, `yarn_test`, `experts_test`, `quant_test`, `cpu_experts_test`, `row_cache_test`, `step_fits_test`, `nemochonk_test`, `nemochonk_head_test`, `engine_thread_test`, `reshard_test`, `drain_test` | ring buffers, the free list |
 | 2 | `ze_smoke_test`, `topk_test`, `gemm_test`'s DPAS layout check | some builtins |
 | 3 | `matvec_test`, `moe_test`, `step_rows_test`, `gemm_test`, `qgemm_test`, `swiglu_limit_test`, `attn_test`, `kv16_test`, `vision_test`, `pixtral_gpu_test`, `nemochonk_kernels_test` | |
 | 4 | `encoder_test` | a text layer |
@@ -53,6 +53,8 @@ The tests that exist ([DEVELOPING.md](DEVELOPING.md#tests) describes each):
 ### Live placement
 
 `tests/host/test_reshard.py` exercises the control protocol and page references without a device.
+`drain_test` checks the transfer paths with two device orders and overwrites retired buffers
+to test recovery under RAM and device memory pressure.
 For a native round trip, set `ENGINE_RESHARD_MODEL` to a supported model path and `ENGINE_GPUS` to
 two PCI addresses. Run `pytest tests/end_to_end/test_live_placement.py` with both cards reserved.
 The model must fit on either card alone, with host spill and enough free huge pages for the arena.
