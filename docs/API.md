@@ -83,13 +83,15 @@ after placement.
 The estimates at drain include the target and additional host and pinned memory. A completed
 move reports `peak_device_bytes` by target address, `peak_extra_host_bytes` and its pinned part
 `peak_extra_pinned_bytes` from the allocation ledger. They exclude driver internals.
-`direct_bytes` counts direct copies between contexts, including on one device; `bounced_bytes`
-counts device copies staged through RAM. `drain_ms` covers the engine move; `elapsed_ms`
+`direct_bytes` counts direct copies between contexts, including on one device. `peer_bytes`
+is the subset written across verified peer links. `bounced_bytes` counts device copies
+staged through RAM. `drain_ms` covers the engine move; `elapsed_ms`
 runs from acceptance to the final reply, including planning. Neither measures a stream's gap
 between tokens.
 
 The engine can refuse a change even when the new layout alone fits. It needs room for live
-pages, reservations and recovery. It cannot drop the last card or recover a card lost mid-step.
+pages, reservations and recovery. It keeps the image limit announced at startup so queued
+images can still run. It cannot drop the last card or recover a card lost mid-step.
 An exit-mode sleep drops the process; the next process uses the startup settings.
 
 ## Text completions

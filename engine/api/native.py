@@ -660,6 +660,7 @@ class NativeEngine:
                 "peak_extra_pinned_bytes": int(stats.pinned_bytes),
                 "direct_bytes": int(stats.direct_bytes),
                 "bounced_bytes": int(stats.bounced_bytes),
+                "peer_bytes": int(stats.peer_bytes),
             },
         )
 

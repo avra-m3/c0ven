@@ -131,10 +131,11 @@ typedef struct {
 /* High-water marks in bytes during a successful move. device_bytes is the overlapping device
  * allocation on each target PCI address, in target order. host_bytes counts additional ordinary
  * workspace (including recovery and staging); pinned_bytes is its driver and locked arena part.
- * direct_bytes counts cross-context device copies; bounced_bytes counts copies via host staging. */
+ * direct_bytes counts device copies, including its peer_bytes subset written across a verified
+ * link. Other device copies go through host staging and count toward bounced_bytes. */
 typedef struct {
   uint64_t device_bytes[ENGINE_MAX_CARDS];
-  uint64_t host_bytes, pinned_bytes, direct_bytes, bounced_bytes;
+  uint64_t host_bytes, pinned_bytes, direct_bytes, bounced_bytes, peer_bytes;
 } engine_migration;
 
 /* Arrays are borrowed until engine_reshard returns. ranks[cards] selects distinct PCI addresses.

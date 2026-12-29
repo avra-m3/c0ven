@@ -349,6 +349,8 @@ class FakeCore:
         info.page_classes = target.classes
         info.checkpoint_layout = target.cards
         target.stats.contents.host_bytes = 42
+        target.stats.contents.direct_bytes = 37
+        target.stats.contents.peer_bytes = 9
         return info
 
     def sleep(self) -> None:
@@ -456,6 +458,8 @@ def test_live_placement_preserves_pipelined_events_and_queued_work(tmp_path: Pat
         facts = run.engine.reshard(target, mapping, (), 1024)
         assert facts.migration
         assert facts.migration["peak_extra_host_bytes"] == 42
+        assert facts.migration["direct_bytes"] == 37
+        assert facts.migration["peer_bytes"] == 9
         publish()
         run.scheduler.placed(facts)
         assert run.scheduler.disk is not None

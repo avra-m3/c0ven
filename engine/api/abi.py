@@ -162,6 +162,7 @@ class CMigration(ctypes.Structure):
         ("pinned_bytes", ctypes.c_uint64),
         ("direct_bytes", ctypes.c_uint64),
         ("bounced_bytes", ctypes.c_uint64),
+        ("peer_bytes", ctypes.c_uint64),
     )
 
 
