@@ -114,6 +114,12 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = read_mtp_shape(opt_.draft_dir, shape_, gguf_);
   banks_ = qwen_family::bank_layout(shape_, mtp_shape_);
   host_layers_ = qwen_family::bind_experts(gguf_, *banks_);
+  tmax_ = std::min(opt_.prompt_chunk, opt_.max_ctx / 64 * 64);
+  for (const uint32_t rows : {STEP_NARROW_ROWS, STEP_MAX_ROWS}) {
+    const kernel_layout::RouteCapacity capacity{
+        0, shape_.used, rows, MISS_USED, MISS_EMBD, group_wg(rows), ExpertOutput::weighted_sum};
+    for (const auto &layer : host_layers_) capacity.check(layer->bank, layer->product.spec(), tmax_);
+  }
   rt_ = std::make_unique<ze::Runtime>(1);
   if (opt_.max_cards > kMaxCards) throw std::runtime_error(too_many_cards_error(opt_.max_cards));
   if (opt_.max_cards == kMaxCards && rt_->ncards() > kMaxCards)
@@ -205,7 +211,6 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   blocks_.resize(opt_.slots);
   kvs_to_.assign(opt_.slots, 0);
 
-  tmax_ = std::min(opt_.prompt_chunk, opt_.max_ctx / 64 * 64);
   kv_margin_ = std::max<uint32_t>(2048, 2 * tmax_ / KV_PAGE_CELLS);  // two prompt chunks, or 8,192 positions
   if (tmax_) {
     if (opt_.prompt_chunk % 64) throw std::runtime_error("prompt_chunk must be a multiple of 64");

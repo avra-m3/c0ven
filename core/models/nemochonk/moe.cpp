@@ -14,6 +14,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include "cpu/doorbell.h"
 #include "models/nemochonk/experts.h"
@@ -23,6 +24,7 @@
 #include "models/nemochonk/staging.h"
 #include "models/nemochonk/submission.h"
 #include "models/shared/expert_movement.h"
+#include "models/shared/kernel_layout.h"
 #include "models/shared/split_decode.h"
 
 namespace engine::nemochonk {
@@ -744,6 +746,17 @@ struct Moe::Impl {
     return complete(route(layer, n, io, forced, prompt), io);
   }
 };
+
+void Moe::check_banks(const shared::BankLayout &banks, uint32_t prompt_rows) {
+  using Packet = Impl::Packet;
+  constexpr kernel_layout::RouteCapacity capacity{
+      N, K, kRows, std::extent_v<decltype(Packet::ids)> / kRows, std::extent_v<decltype(Packet::input)> / kRows,
+      0, ExpertOutput::rank_scatter};
+  static_assert(std::extent_v<decltype(Packet::output)> == kRows * K * D);
+  const auto product = ExpertProduct::relu2(D, Experts::hidden, ExpertOutput::rank_scatter);
+  for (const auto &bank : banks.target()) capacity.check(bank, product, prompt_rows);
+  for (const auto &bank : banks.draft()) capacity.check(bank, product, 0);
+}
 
 Moe::Moe(ze::Runtime &rt, Router router, Residency &weights, uint32_t capacity, unsigned threads, bool rare_on_cpu) {
   if (!capacity || capacity > max_capacity || !threads) throw std::invalid_argument("invalid MoE capacity or threads");

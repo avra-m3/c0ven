@@ -14,6 +14,34 @@ constexpr uint32_t make_ip(uint32_t major, uint32_t rel, uint32_t rev) {
 }  // namespace
 
 int main() {
+  {
+    shared::ExpertBank bank{3, 1, 512, 10, 768, 4096, 768};
+    const auto spec = ExpertProduct::relu2(768, 4096, ExpertOutput::rank_scatter);
+    kl::RouteCapacity cap{512, 10, 8, 10, 768, 0, ExpertOutput::rank_scatter};
+    cap.check(bank, spec, 8192);
+    auto reject = [&](auto capacity, auto b, uint32_t prompt = 64) {
+      try {
+        capacity.check(b, spec, prompt);
+        EXPECT(false, "accepted incompatible execution layout");
+      } catch (const std::invalid_argument &) {
+      }
+    };
+    reject(cap, bank, UINT32_MAX);
+    for (auto bad : {&cap.packet_ids, &cap.packet_inputs, &cap.step_rows, &cap.experts, &cap.used}) {
+      --*bad;
+      reject(cap, bank);
+      ++*bad;
+    }
+    cap.output = ExpertOutput::weighted_sum;
+    reject(cap, bank);
+    cap.output = spec.output;
+    cap.group_threads = MOE_GROUP_WG(16);
+    reject(cap, bank);
+    cap.group_threads = MOE_GROUP_WG(8);
+    cap.packet_ids = cap.used = bank.used = 17;
+    reject(cap, bank);
+    EXPECT(kl::route_tiles(65, 8, 256) == 265, "partial last tile");
+  }
   const ze::ArchProfile b60 = ze::build_arch_profile(make_ip(20, 1, 0), 0xe211, false);
   const ze::ArchProfile b580 = ze::build_arch_profile(make_ip(20, 2, 0), 0xe20b, false);
   const ze::ArchProfile acm_g10 = ze::build_arch_profile(make_ip(12, 55, 8), 0x56a0, false);
