@@ -166,9 +166,26 @@ int main() {
     EXPECT(b_ks.entry == "matvec_ks" && b_ks.ksplit == 4 && b_ks.local_x == 64 && b_ks.rows_per_wg == 2,
            "B60 matvec_ks");
     EXPECT(a_ks.entry == "matvec_ks_1", "ACM matvec_ks_1 for width 1");
-    const auto b_q8 = kl::select_quant_matvec(b60, QT_Q8_0, 2048, 2560, 12);
-    EXPECT(b_q8.token_tiles == 2 && b_q8.entry == "matvec_step_12" && b_q8.groups_n(2560) == 640,
-           "Q8_0 compact width 12");
+    for (const auto &arch : {b60, acm_g10}) {
+      const auto q8 = kl::select_quant_matvec(arch, QT_Q8_0, 2048, 2560, 12);
+      EXPECT(q8.entry == "matvec_step_6" && q8.module == "matvec_q8_0_l16" &&
+                 q8.local_x == 32 && q8.groups_n(2560) == 2560, "Q8_0 two six-token tiles");
+      const auto tail = kl::select_quant_matvec(arch, QT_Q8_0, 512, 2051, 8);
+      EXPECT(tail.entry == "matvec_step_8" && tail.local_x == 16 && tail.groups_n(2051) == 513,
+             "Q8_0 short rows with a tail");
+      const auto head = kl::select_quant_matvec(arch, QT_Q8_0, 4096, 4097, 16);
+      EXPECT(head.entry == "matvec_step_8" && head.local_x == 32 && head.groups_n(4097) == 4097,
+             "Q8_0 large matrix in two tiles");
+      const auto tiles = kl::select_quant_matvec(arch, QT_Q4_K, 2560, 6145, 12);
+      EXPECT(tiles.entry == "matvec_step_6" && tiles.local_x == 32 && tiles.groups_n(6145) == 3073,
+             "two Q4_K rows per group");
+      const auto split = kl::select_quant_matvec(arch, QT_Q4_K, 2560, 256, 16);
+      EXPECT(split.entry == "matvec_ks" && split.module == "matvec_q4_k_l8_t16" &&
+                 split.ksplit == 4 && split.groups_n(256) == 128, "split K keeps the wide module");
+      const auto generic = kl::select_quant_matvec(arch, QT_Q3_K, 2560, 2051, 12);
+      EXPECT(generic.entry == "matvec" && generic.module == "matvec_q3_k_l8_t16" &&
+                 generic.local_x == 64 && generic.groups_n(2051) == 257, "generic quantised product");
+    }
   }
 
   // MoE decode layout.
