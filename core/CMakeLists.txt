@@ -31,6 +31,7 @@ add_library(engine_core STATIC
   models/shared/qwen-family/expert_load.cpp
   models/shared/groups.cpp
   models/shared/kv_stream.cpp
+  models/shared/qwen-family/shape.cpp
   models/shared/qwen-family/placement.cpp
   models/shared/qwen-family/mtp_shape.cpp
   models/shared/qwen-family/ngram.cpp

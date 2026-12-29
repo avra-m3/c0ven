@@ -90,7 +90,7 @@ void Model::record_df(Card &card, uint32_t W, bool block, uint32_t Wh) {
   auto list = std::make_unique<ze::List>(*rt_, card.dev, ze::List::regular);
   ze::List &L = *list;
   const uint32_t c = card.c, C = card.C, E = dfc_.shape.embd;
-  const shared::DflashRecorder recorder{*lib_, dfc_.shape, shape_.module("dflash"), card.dev, c, C, opt_.trace};
+  const shared::DflashRecorder recorder{*lib_, dfc_.shape, module("dflash"), card.dev, c, C, opt_.trace};
   DraftPlan *pl = block ? D.bplan : D.cplan;
   L.copy(pl, block ? dfbplan_ : dfcplan_, sizeof(DraftPlan));
   if (!block) {
