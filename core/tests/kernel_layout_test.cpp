@@ -59,6 +59,18 @@ int main() {
     EXPECT(kl::select_nano_mv_xmx(b60, 2000, false).ksplit == 4, "nano unaligned ksplit 4");
   }
 
+  // matvec_bf16 work-group sizing.
+  {
+    for (uint32_t lpr : {2u, 4u, 8u, 16u}) {
+      const auto b = kl::select_matvec_bf16(b60, lpr);
+      const auto a = kl::select_matvec_bf16(acm_g10, lpr);
+      EXPECT(b.lpr == lpr && b.local_x == 64u && b.rows_per_wg == 64u / lpr, "B60 matvec_bf16 lpr %u", lpr);
+      EXPECT(a.lpr == lpr && a.local_x == 16u && a.rows_per_wg == 16u / lpr, "ACM matvec_bf16 lpr %u", lpr);
+      EXPECT(b.groups_n(37u) == (37u + b.rows_per_wg - 1u) / b.rows_per_wg, "B60 matvec_bf16 groups lpr %u", lpr);
+      EXPECT(a.groups_n(37u) == (37u + a.rows_per_wg - 1u) / a.rows_per_wg, "ACM matvec_bf16 groups lpr %u", lpr);
+    }
+  }
+
   // Quantized matvec layout.
   {
     const auto b_ks = kl::select_quant_matvec(b60, QT_Q4_K, 2560, 256, 1);

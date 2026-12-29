@@ -130,6 +130,47 @@ void check_combine(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t card
   }
 }
 
+// Single-subgroup work-groups must match 4-subgroup matvec_bf16 bit for bit, leaving padding intact.
+void check_matvec_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t card) {
+  constexpr uint32_t rows = 37, K = 256, max_t = 5, stride = rows + 5;
+  const size_t out_n = (size_t)max_t * stride;
+  std::mt19937 rng(291);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  auto *W = static_cast<uint16_t *>(rt.alloc_device(card, (size_t)rows * K * sizeof(uint16_t)));
+  auto *X = static_cast<float *>(rt.alloc_device(card, (size_t)max_t * K * sizeof(float)));
+  auto *ref = static_cast<float *>(rt.alloc_host(out_n * sizeof(float)));
+  auto *got = static_cast<float *>(rt.alloc_host(out_n * sizeof(float)));
+  std::vector<uint16_t> hW((size_t)rows * K);
+  std::vector<float> hX((size_t)max_t * K);
+  for (auto &v : hW) v = to_bf16(normal(rng) * 0.05f);
+  for (auto &v : hX) v = normal(rng);
+  L.copy(W, hW.data(), hW.size() * sizeof(uint16_t));
+  L.copy(X, hX.data(), hX.size() * sizeof(float));
+  L.synchronize();
+  auto kern = lib.get(card, "common_r8", "matvec_bf16");
+  constexpr float sentinel = -12345.0f;
+  for (uint32_t lpr : {2u, 4u, 8u, 16u}) {
+    for (uint32_t ntok : {1u, 5u}) {
+      std::fill_n(ref, out_n, sentinel);
+      std::fill_n(got, out_n, sentinel);
+      L.launch(kern, {W, rows, K, X, K, ntok, ref, stride, 0u, 1.0f, lpr},
+               (rows + 64u / lpr - 1u) / (64u / lpr), 1, 1, 64u);
+      L.launch(kern, {W, rows, K, X, K, ntok, got, stride, 0u, 1.0f, lpr},
+               (rows + 16u / lpr - 1u) / (16u / lpr), 1, 1, 16u);
+      L.synchronize();
+      EXPECT(!std::memcmp(ref, got, out_n * sizeof(float)), "matvec_bf16 single-SG mismatch lpr=%u ntok=%u", lpr,
+             ntok);
+      for (uint32_t t = 0; t < ntok; t++)
+        for (uint32_t r = rows; r < stride; r++)
+          EXPECT(got[t * stride + r] == sentinel, "matvec_bf16 wrote padding t=%u r=%u", t, r);
+    }
+  }
+  rt.free(got);
+  rt.free(ref);
+  rt.free(X);
+  rt.free(W);
+}
+
 }  // namespace
 
 int main() {
@@ -140,6 +181,7 @@ int main() {
   ze::List L(rt, card, ze::List::immediate);
   int failures = 0;
   check_combine(rt, lib, L, card);
+  check_matvec_bf16(rt, lib, L, card);
 
   // Every hidden row has one nonzero coordinate at its own index. The source map reverses all 16.
   {

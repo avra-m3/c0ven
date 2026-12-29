@@ -106,8 +106,9 @@ void FFN::record_w2(ze::List &list, const uint8_t *w2, uint32_t width, uint32_t 
     return;
   }
   // Rounding the squared activation to BF16 before W2 amplifies errors in outlier channels.
+  const auto bf = kernel_layout::select_matvec_bf16(lib.arch(card), 16u);
   list.launch(lib.get(card, "common_r8", "matvec_bf16"),
-              {w2, E, width, s.hidden, width, n, s.down, E, 0u, 1.f, 16u}, E / 4, 1, 1, 64);
+              {w2, E, width, s.hidden, width, n, s.down, E, 0u, 1.f, bf.lpr}, bf.groups_n(E), 1, 1, bf.local_x);
   if (output)
     list.launch(lib.get(card, "common_r8", "to_bf16_rows"), {s.down, E, E, count, output}, E / 64, n, 1, 64);
 }

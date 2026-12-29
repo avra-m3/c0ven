@@ -76,6 +76,19 @@ inline MvXmxLayout select_nano_mv_xmx(const ze::ArchProfile &arch, uint32_t k, b
   return {ks, arch.vector_sg * ks};
 }
 
+struct MatvecBf16Layout {
+  uint32_t lpr = 16;
+  uint32_t local_x = 64;
+  uint32_t rows_per_wg = 4;
+
+  uint32_t groups_n(uint32_t rows) const { return (rows + rows_per_wg - 1u) / rows_per_wg; }
+};
+
+inline MatvecBf16Layout select_matvec_bf16(const ze::ArchProfile &arch, uint32_t lpr) {
+  const uint32_t local_x = arch.prefer_single_sg_matvec_bf16 ? arch.vector_sg : 64u;
+  return {lpr, local_x, local_x / lpr};
+}
+
 struct QuantMatvecLayout {
   std::string module;
   std::string entry;
