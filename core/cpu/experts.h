@@ -8,7 +8,10 @@
 #include <span>
 #include <vector>
 
+#include "cpu/multirow.h"
 #include "util/parallel.h"
+
+struct ggml_type_traits_cpu;
 
 namespace engine {
 
@@ -23,6 +26,7 @@ struct ExpertWeights {
   // MXFP4: gate and down are W1 and W2 codes. The two scale planes may be disjoint disk spans.
   const uint8_t *gate_scales = nullptr, *down_scales = nullptr;
   bool row_major_down = false;  // disk leases keep rank slices adjacent in each row; dot order stays the same
+  bool operator==(const ExpertWeights &) const = default;
   size_t down_index(uint32_t r, uint32_t rank, uint32_t rows) const {
     return row_major_down ? size_t(r) * down_parts + rank : size_t(rank) * rows + r;
   }
@@ -35,6 +39,45 @@ struct ExpertShape {
   // Above 0, the SwiGLU limit L: before the SiLU, gate becomes min(gate, L) and up clamp(up, -L, L)
   // (docs/spec/MODEL_LAYER.md, section 4.3). 0 leaves both as they are.
   float swiglu_limit = 0.0f;
+};
+
+enum class ExpertActivation { swiglu, softcapped_relu2 };
+enum class ExpertPlanes { gate_up_down, codes_and_scales };
+enum class ExpertOutput { weighted_sum, rank_scatter };
+
+// Input, accumulation and output are FP32. Each projection quantizes its input to its dot type.
+struct ExpertProduct {
+  uint32_t inputs, hidden, outputs;
+  ExpertActivation activation;
+  float limit;  // SwiGLU clamp (zero disables it), or the soft cap before squared ReLU
+  ExpertPlanes planes;
+  uint32_t gate_type, down_type;
+  ExpertOutput output;
+
+  static ExpertProduct swiglu(const ExpertShape &shape);
+  static ExpertProduct relu2(uint32_t width, uint32_t hidden, ExpertOutput output);
+};
+
+struct ExpertBytes {
+  size_t gate, up, down, gate_scales, down_scales;
+};
+
+// Bind before submitting work. Unsupported combinations or incomplete blocks throw invalid_argument.
+class CpuProduct {
+ public:
+  explicit CpuProduct(ExpertProduct product);
+  const ExpertProduct &spec() const { return spec_; }
+  const ExpertBytes &bytes() const { return bytes_; }
+  void validate(const ExpertWeights &weights) const;
+
+ private:
+  friend class CpuExperts;
+  ExpertProduct spec_;
+  ExpertBytes bytes_{};
+  const ggml_type_traits_cpu *gate_ = nullptr, *down_ = nullptr, *xq_ = nullptr, *hq_ = nullptr;
+  DotRows gate_rows_ = nullptr, down_rows_ = nullptr;
+  size_t gate_row_, down_row_, down_block_, x_bytes_, h_bytes_, h_block_bytes_;
+  uint32_t down_blocks_, h_block_, h_rows_;
 };
 
 class CpuExperts {
@@ -58,6 +101,10 @@ class CpuExperts {
   // supplies space through the largest row index. Other rows are untouched.
   // Returns the number of distinct experts across all the tokens.
   uint32_t compute_many(const ExpertShape &shape, const std::vector<Job> &jobs, uint32_t ntok, const float *x,
+                        uint64_t x_stride, float *y, uint64_t y_stride, std::span<const size_t> scatter = {});
+  // Bound form. Strides count floats. Supply one distinct destination per job for rank_scatter,
+  // otherwise none. The weights and buffers are borrowed until the worker pool returns.
+  uint32_t compute_many(const CpuProduct &product, const std::vector<Job> &jobs, uint32_t ntok, const float *x,
                         uint64_t x_stride, float *y, uint64_t y_stride, std::span<const size_t> scatter = {});
 
   // The rows of h compute_many makes at a time in its one pool job: 32, or one block of the down's dot-product type
