@@ -161,6 +161,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   bool df_on_card(uint32_t card) const;  // the card runs the drafter: only the last group does
   std::vector<TraceRow> df_trace(uint32_t card) const override;  // the last DFlash 2 block pass
   // With Options::profile_routing: rows routed to each expert, [layer][expert], by the prompts read so far.
+  const shared::BankLayout *expert_banks() const override { return &*banks_; }
   uint32_t routing_width() const override { return shape_.experts; }
   std::vector<uint32_t> routing_counts() const override;
 
@@ -372,6 +373,7 @@ class Model final : public engine::Model, private MtpPasses, private DflashPasse
   Options opt_;
   GgufModel gguf_;
   ImageShape image_shape_;
+  std::optional<shared::BankLayout> banks_;
   Shape shape_;  // the file's sizes; those still fixed at build time equal it once the constructor has checked them
   std::string layer_module_, prompt_module_;  // the kernels built for shape_.experts
   std::unique_ptr<HostPool> host_pool_;

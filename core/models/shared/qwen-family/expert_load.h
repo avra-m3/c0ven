@@ -11,6 +11,7 @@
 #include "cpu/experts.h"
 #include "load/direct.h"
 #include "load/gguf.h"
+#include "models/shared/banks.h"
 #include "models/shared/expert_residency.h"
 #include "ze/ze.h"
 
@@ -45,10 +46,11 @@ struct ExpertLeases {
 };
 
 std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::span<const uint32_t> host,
-                                                    uint32_t layers, uint32_t experts, uint32_t cards, uint32_t used);
+                                                  const shared::BankLayout &banks, uint32_t cards);
 
 struct ExpertPlacement {
-  uint32_t layer, experts, embedding, ff, width;
+  shared::ExpertBank bank;
+  uint32_t width;
   uint32_t cached, host_cap, positions;  // slots now, arena slots, staging slots at the cache floor
   uint64_t stage_bytes;
 };
@@ -75,7 +77,8 @@ struct ExpertLayer {
   std::vector<ExpertRank> ranks;
 };
 
-std::vector<uint64_t> read_routing_profile(const std::string &path, uint32_t layers, uint32_t experts);
+std::vector<uint64_t> read_routing_profile(const std::string &path, const shared::BankLayout &banks,
+                                           bool allow_superset = false);
 
 // Each layer's ranks share its experts equally. On wake the arena already contains the uncached weights.
 void pack_experts(DirectReader &reader, Pool &pool, const GgufModel &file, const std::vector<ExpertLayer> &layers,

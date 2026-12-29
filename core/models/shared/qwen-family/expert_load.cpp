@@ -2,14 +2,15 @@
 #include "models/shared/qwen-family/expert_load.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <thread>
 
 #include "load/routing.h"
 #include "load/runs.h"
 #include "step.h"
 #include "models/shared/quant_ops.h"
+#include "models/shared/routing_profile.h"
 #include "models/shared/qwen-family/expert_batch.h"
 #include "util/parallel.h"
 
@@ -19,15 +20,17 @@ using model_ops::blk;
 using model_ops::write_down;
 
 std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::span<const uint32_t> host,
-                                                    uint32_t layers, uint32_t experts, uint32_t cards, uint32_t used) {
-  if (host.size() != layers ||
-      std::ranges::any_of(host, [&](uint32_t n) { return n > experts; }))
-    throw std::invalid_argument("invalid host expert caps for this model");
+                                                  const shared::BankLayout &banks, uint32_t cards) {
+  if (host.size() != banks.target().size()) throw std::invalid_argument("invalid host expert cap count");
   uint64_t max_bytes = 0;
-  for (uint32_t l = 0; l < layers; ++l) {
-    const auto &g = file.tensor(blk(l, "ffn_gate_exps.weight"));
-    const auto &d = file.tensor(blk(l, "ffn_down_exps.weight"));
-    max_bytes = std::max(max_bytes, (g.bytes * 2 + d.bytes) / experts);
+  uint32_t used = 0;
+  for (size_t i = 0; i < host.size(); ++i) {
+    const auto &bank = banks.target()[i];
+    if (host[i] > bank.experts) throw std::invalid_argument("invalid host expert cap");
+    const auto &g = file.tensor(blk(bank.layer, "ffn_gate_exps.weight"));
+    const auto &d = file.tensor(blk(bank.layer, "ffn_down_exps.weight"));
+    max_bytes = std::max(max_bytes, (g.bytes * 2 + d.bytes) / bank.experts);
+    used = std::max(used, bank.used);
   }
   constexpr uint64_t page = DirectReader::kAlign;
   const auto stride = ((max_bytes + page - 1) / page + 6) * page;
@@ -38,14 +41,16 @@ std::unique_ptr<shared::ExpertResidency> disk_tier(const GgufModel &file, std::s
 std::unique_ptr<HostLayer> place_experts(const GgufModel &file, const ExpertPlacement &plan,
                                          std::span<const uint64_t> profile,
                                          const std::function<uint8_t *(uint64_t)> &piece) {
-  const auto &[l, experts, embd, ff, width, n, cap, positions, stg_bytes] = plan;
-  if (!width || !experts || n > experts || cap > experts) throw std::invalid_argument("invalid expert placement");
+  const auto &[bank, width, n, cap, positions, stg_bytes] = plan;
+  const auto l = bank.layer, experts = bank.experts, embd = bank.inputs, ff = bank.hidden;
+  if (!width || !experts || n > experts || cap > experts || ff % width || bank.outputs != embd)
+    throw std::invalid_argument("invalid expert placement");
   auto hl = std::make_unique<HostLayer>();
   const GgufTensor &g = file.tensor(blk(l, "ffn_gate_exps.weight")), &d = file.tensor(blk(l, "ffn_down_exps.weight"));
   hl->shape = {g.type, d.type, embd, ff};
   hl->slot_of.assign(experts, -1);
   hl->stage_of.assign(experts, -1);
-  const auto order = expert_order<uint64_t>(experts, n, l, profile);
+  const auto order = expert_order<uint64_t>(experts, n, profile);
   std::vector<bool> resident(experts);
   const uint32_t host = std::min(uint32_t(experts - n), cap);
   const shared::TierCounts tiers{uint32_t(n), host, uint32_t(experts - n - host)};
@@ -123,20 +128,11 @@ void HostLayer::stage(uint8_t *dst, uint32_t rank, const ExpertWeights &expert) 
     std::memcpy(dst + stg_down_off + r * row, expert.down + (r * down_parts + rank) * row, row);
 }
 
-// A routing profile (tools/route_profile.cpp): lines "layer expert count", '#' starting a comment line.
-std::vector<uint64_t> read_routing_profile(const std::string &path, uint32_t layers, uint32_t experts) {
-  std::vector<uint64_t> v((size_t)layers * experts, 0);
-  FILE *f = std::fopen(path.c_str(), "r");
+std::vector<uint64_t> read_routing_profile(const std::string &path, const shared::BankLayout &banks,
+                                           bool allow_superset) {
+  std::ifstream f(path);
   if (!f) throw std::runtime_error("cannot read the routing profile " + path);
-  char line[256];
-  while (std::fgets(line, sizeof line, f)) {
-    if (line[0] == '#') continue;
-    unsigned l, e;
-    unsigned long long c;
-    if (std::sscanf(line, "%u %u %llu", &l, &e, &c) == 3 && l < layers && e < experts) v[(size_t)l * experts + e] = c;
-  }
-  std::fclose(f);
-  return v;
+  return shared::read_layer_profile(f, banks, allow_superset);
 }
 
 void pack_experts(DirectReader &reader, Pool &pool, const GgufModel &file, const std::vector<ExpertLayer> &layers,

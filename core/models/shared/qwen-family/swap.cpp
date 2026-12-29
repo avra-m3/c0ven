@@ -17,13 +17,13 @@ namespace engine::QWEN_MODEL {
 using namespace detail;
 
 void Model::note_routing(uint32_t layer, const int32_t *ids, uint32_t n, float weight) {
-  shared::note_routing_ids(use_, layer, shape_.experts, ids, n, weight);
+  shared::note_routing_ids(use_, banks_->range(layer), ids, n, weight);
 }
 
 // The prompt path's counts of the last chunk (P.prof, kept when swaps are on) into the decayed counts when add, then
 // zeroed.
 void Model::note_prompt_routing(bool add) {
-  std::vector<uint32_t> v(add ? shape_.layers * shape_.experts : 0, 0);
+  std::vector<uint32_t> v(add ? banks_->experts() : 0, 0);
   const uint32_t z = 0;
   bool any = false;
   for (uint32_t g = 0; g < ngroups(); g++) {
@@ -31,8 +31,8 @@ void Model::note_prompt_routing(bool add) {
     const PromptCard *P = card.pc.get();
     if (!P || !P->prof) continue;
     any = true;
-    const size_t off = (size_t)card.l0 * shape_.experts;
-    const size_t n = (size_t)(card.l1 - card.l0) * shape_.experts;
+    const size_t off = banks_->offsets()[card.l0];
+    const size_t n = banks_->offsets()[card.l1] - off;
     if (add) card.up->copy(v.data() + off, P->prof + off, n * 4);
     card.up->fill(P->prof + off, &z, 4, (uint64_t)n * 4);
     card.up->synchronize();
@@ -52,7 +52,7 @@ std::optional<uint32_t> Model::swap_round(uint32_t max_swaps, SwapMode mode) {
   if (!share_) {
     bool any = false;
     for (const auto &hl : host_layers_)
-      if (!hl->uncached.empty() && (cold_ || hl->uncached.size() < shape_.experts)) {
+      if (!hl->uncached.empty() && (cold_ || hl->uncached.size() < hl->slot_of.size())) {
         any = true;
         break;
       }
@@ -103,9 +103,9 @@ void Model::choose_swaps(const std::vector<float> &use, uint32_t max_swaps) {
     const HostLayer &hl = *host_layers_[l];
     state[l] = {layer_group_[l], 0, hl.slot_of};
     if (cold_)
-      for (uint32_t e = 0; e < shape_.experts; ++e) tiers.push_back(hl.tier(e));
+      for (uint32_t e = 0; e < hl.slot_of.size(); ++e) tiers.push_back(hl.tier(e));
   }
-  for (const auto &c : shared::choose_swaps(shape_.layers, shape_.experts, use, state, max_swaps, kSwapPolicy, {}, tiers)) {
+  for (const auto &c : shared::choose_swaps(*banks_, use, state, max_swaps, kSwapPolicy, {}, tiers)) {
     HostLayer &hl = *host_layers_[c.layer];
     auto *piece = spare_piece(align256(2 * hl.gate_bytes + hl.down_bytes));
     swap_next_.push_back({c.layer, c.in, c.out, piece, -1, c.to == shared::ExpertTier::host});
@@ -180,9 +180,9 @@ uint32_t Model::apply_round() {
       const uint32_t g = layer_group_[l];
       for (uint32_t c = 0; c < group_width(g); c++) {
         Card &card = group_card(g, c);
-        card.up->copy(card.layers[l].slot_map, hl.slot_of.data(), shape_.experts * 4);
+        card.up->copy(card.layers[l].slot_map, hl.slot_of.data(), banks_->target()[l].experts * 4);
         if (card.pc && !card.pc->stage_map.empty() && card.pc->stage_map[l])
-          card.up->copy(card.pc->stage_map[l], hl.stage_of.data(), shape_.experts * 4);
+          card.up->copy(card.pc->stage_map[l], hl.stage_of.data(), banks_->target()[l].experts * 4);
       }
     }
     for (auto &card : cards_) card->up->synchronize();
@@ -273,7 +273,7 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
       // has them, and down as one region per rank in the group (write_down).
       const GgufTensor &gt = gguf_.tensor(blk(w.l, "ffn_gate_exps.weight")),
                        &dt = gguf_.tensor(blk(w.l, "ffn_down_exps.weight"));
-      const uint64_t ed = dt.bytes / shape_.experts;
+      const uint64_t ed = hl.down_bytes;
       Card &card = group_card(g, k);
       Layer &L = card.layers[w.l];
       const ExpertWeights x = hl.arena[w.in] ? hl.weights[w.in] : hl.view(w.piece);
@@ -314,7 +314,7 @@ void Model::fill_piece(uint32_t l, uint32_t e, uint8_t *piece) {
   }
   const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &u = gguf_.tensor(blk(l, "ffn_up_exps.weight")),
                    &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
-  const uint64_t eg = g.bytes / shape_.experts, ed = d.bytes / shape_.experts;
+  const uint64_t eg = host_layers_[l]->gate_bytes, ed = host_layers_[l]->down_bytes;
   std::memcpy(piece, g.data + e * eg, eg);
   std::memcpy(piece + eg, u.data + e * eg, eg);
   write_down(piece + 2 * eg, d.data + e * ed, shape_.embd, d.row_bytes(), host_layers_[l]->down_parts);
@@ -324,7 +324,7 @@ void Model::release_expert(uint32_t l, uint32_t e) {
   if (cold_) return;
   const GgufTensor &g = gguf_.tensor(blk(l, "ffn_gate_exps.weight")), &u = gguf_.tensor(blk(l, "ffn_up_exps.weight")),
                    &d = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
-  const uint64_t eg = g.bytes / shape_.experts, ed = d.bytes / shape_.experts;
+  const uint64_t eg = host_layers_[l]->gate_bytes, ed = host_layers_[l]->down_bytes;
   gguf_.release(g, e * eg, eg);
   gguf_.release(u, e * eg, eg);
   gguf_.release(d, e * ed, ed);
