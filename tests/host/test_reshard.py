@@ -286,6 +286,27 @@ def test_admin_never_releases_on_accept_or_failure():
                 assert final["current"] == [{"pci": A}, {"pci": B}]
 
 
+def test_admin_rejects_a_change_during_handoff_to_a_waiting_sleep():
+    async def handoff() -> None:
+        engine = Held()
+        _, leases = routes(engine, Admin())
+        assert (await leases.begin(protocol.Reshard((A,)))).status_code == 202
+        await engine.started.wait()
+        pending = asyncio.create_task(leases.sleep(0))
+        await asyncio.sleep(0)  # sleep has queued behind the drain
+        assert not engine.slept
+        engine.finish.set()
+        await asyncio.sleep(0)  # the drain released its permit, sleep has not resumed
+        assert leases.placement()["phase"] == "committed"
+        assert not engine.slept
+        response = await leases.begin(protocol.Reshard((B,)))
+        await pending
+        assert response.status_code == 409
+        assert leases.placement()["released"] == [B]
+
+    asyncio.run(handoff())
+
+
 def test_admin_closes_incomplete_changes_without_acknowledgement():
     class Interrupted(Held):
         async def reshard(self, target: protocol.Reshard, report: Callable[[protocol.Placement], None]) -> None:
