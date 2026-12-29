@@ -25,6 +25,7 @@ add_library(engine_core STATIC
   models/shared/dflash_record.cpp
   models/shared/dflash_runtime.cpp
   models/shared/expert_movement.cpp
+  models/shared/routing_profile.cpp
   models/shared/expert_residency.cpp
   models/shared/mtp_drafter.cpp
   models/shared/qwen-family/expert_load.cpp

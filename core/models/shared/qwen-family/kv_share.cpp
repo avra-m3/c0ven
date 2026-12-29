@@ -65,7 +65,7 @@ size_t Model::kv_blocks_for(uint32_t x, uint32_t pages) const {
 // The slots layer l's cache holds with its fixed part and `blocks` blocks.
 uint32_t Model::cache_slots(uint32_t l, size_t blocks) const {
   const Card &c0 = home(l);
-  return shared::vm_cache_slots(c0.cache[l].fixed, blk_, c0.layers[l].slot_bytes, shape_.experts, blocks);
+  return shared::vm_cache_slots(c0.cache[l].fixed, blk_, c0.layers[l].slot_bytes, banks_->target()[l].experts, blocks);
 }
 
 // The load's split of each card, per group. Fixed parts: the pool's (kv_region) and n_min experts a layer in each
@@ -81,7 +81,7 @@ void Model::share_cards(bool first, const std::vector<uint64_t> &budget, const s
   auto staging = [&](uint32_t g, uint64_t n) {
     uint64_t mx = 0;
     for (uint32_t l = groups_[g].l0; tmax_ && l < groups_[g].l1; l++)
-      mx = std::max(mx, (shape_.experts - n) * stg_bytes[l]);
+      mx = std::max(mx, (banks_->target()[l].experts - n) * stg_bytes[l]);
     return 2 * mx;
   };
   std::vector<size_t> kv_all(ng, 0);
@@ -154,7 +154,7 @@ void Model::share_cards(bool first, const std::vector<uint64_t> &budget, const s
     card->cache.resize(shape_.layers);
     for (uint32_t l = card->l0; l < card->l1; l++) {
       Region &r = card->cache[l];
-      r.va = static_cast<uint8_t *>(rt_->vm_reserve(card->dev, vm_cdiv(shape_.experts * sb[l], blk_) * blk_));
+      r.va = static_cast<uint8_t *>(rt_->vm_reserve(card->dev, vm_cdiv(banks_->target()[l].experts * sb[l], blk_) * blk_));
       r.fixed = fixed[l];
       rt_->vm_map(r.va, r.fixed, rt_->vm_create(card->dev, r.fixed));
       card->layers[l].cache = r.va;
@@ -269,7 +269,7 @@ void Model::plan_evict(uint32_t pages, uint32_t ring, bool beside) {
   for (uint32_t l = 0; l < shape_.layers; l++)
     state[l] = {layer_group_[l], home(l).cache[l].blocks.size(), host_layers_[l]->slot_of};
   auto choices = shared::plan_cache_eviction(
-      shape_.experts, want, use_, state, [&](uint32_t l, size_t b) { return cache_slots(l, b); });
+      *banks_, want, use_, state, [&](uint32_t l, size_t b) { return cache_slots(l, b); });
   for (auto &c : choices) {
     const HostLayer &hl = *host_layers_[c.layer];
     if (hl.uncached.size() + c.victims.size() > hl.pieces.size())
@@ -330,9 +330,9 @@ void Model::apply_evict(std::chrono::steady_clock::time_point t0, bool beside) {
     }
     for (uint32_t c = 0; c < W; c++) {
       Card &card = group_card(g, c);
-      card.up->copy(card.layers[ev.l].slot_map, hl.slot_of.data(), shape_.experts * 4);
+      card.up->copy(card.layers[ev.l].slot_map, hl.slot_of.data(), banks_->target()[ev.l].experts * 4);
       if (card.pc && !card.pc->stage_map.empty() && card.pc->stage_map[ev.l])
-        card.up->copy(card.pc->stage_map[ev.l], hl.stage_of.data(), shape_.experts * 4);
+        card.up->copy(card.pc->stage_map[ev.l], hl.stage_of.data(), banks_->target()[ev.l].experts * 4);
     }
   }
   for (auto &card : cards_) card->up->synchronize();
@@ -356,7 +356,7 @@ void Model::plan_refills(uint32_t max) {
   for (uint32_t l = 0; l < shape_.layers; l++)
     state[l] = {layer_group_[l], home(l).cache[l].blocks.size(), host_layers_[l]->slot_of, host_layers_[l]->uncached};
   for (const auto &r : shared::plan_cache_refills(
-           shape_.experts, spare, use_, state, [&](uint32_t l, size_t b) { return cache_slots(l, b); }, max))
+           *banks_, spare, use_, state, [&](uint32_t l, size_t b) { return cache_slots(l, b); }, max))
     swap_next_.push_back({r.layer, r.expert, kNoExpert, nullptr, r.slot});
 }
 
@@ -465,7 +465,7 @@ void Model::ring_sync() {
 
 uint32_t Model::experts_cached() const {
   uint64_t sum = 0;
-  for (auto &hl : host_layers_) sum += shape_.experts - (uint32_t)hl->uncached.size();
+  for (auto &hl : host_layers_) sum += uint32_t(hl->slot_of.size() - hl->uncached.size());
   return (uint32_t)(sum / shape_.layers);
 }
 
@@ -494,7 +494,7 @@ void Model::log_share(const char *why, std::chrono::steady_clock::time_point t0)
   uint32_t lo = shape_.experts, hi = 0;
   uint64_t sum = 0;
   for (auto &hl : host_layers_) {
-    const uint32_t n = shape_.experts - (uint32_t)hl->uncached.size();
+    const uint32_t n = uint32_t(hl->slot_of.size() - hl->uncached.size());
     lo = std::min(lo, n), hi = std::max(hi, n), sum += n;
   }
   char took[32] = "";

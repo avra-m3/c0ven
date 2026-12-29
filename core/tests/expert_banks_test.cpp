@@ -1,8 +1,11 @@
 // The host planner and native loader read the same sparse schedule.
+#include <algorithm>
 #include <fstream>
+#include <sstream>
 #include <string>
 
 #include "models/shared/banks.h"
+#include "models/shared/routing_profile.h"
 #include "test_util.h"
 
 using namespace engine::shared;
@@ -47,6 +50,24 @@ int main(int argc, char **argv) {
   } catch (const std::out_of_range &) {
   }
   reject([&] { layout.require_layer_keys(); });
+  const BankLayout sparse({{8, 2, 4, 1, 32, 32, 32}, {9, 4, 2, 2, 64, 32, 64}}, {0, 3, 5});
+  std::ostringstream out;
+  const std::vector<uint32_t> counts{0, 3, 2, 1, 2, 4};
+  write_layer_profile(out, sparse, counts);
+  EXPECT(out.str() == "2 0 0\n2 1 3\n2 2 2\n2 3 1\n4 0 2\n4 1 4\n", "layer IDs, not row numbers");
+  std::istringstream in(out.str());
+  EXPECT(std::ranges::equal(read_layer_profile(in, sparse), counts), "profile round trip");
+  std::ostringstream empty;
+  write_layer_profile(empty, sparse, std::vector<uint32_t>(sparse.experts()));
+  EXPECT(empty.str().empty(), "omit silent banks");
+  reject([&] { write_layer_profile(out, layout, counts); });
+  reject([&] { write_layer_profile(out, sparse, {}); });
+  for (auto bad : {"2 0 0\n2 0 1", "3 0 1", "2 4 0", "4 1 -1", "2 0 9x", "4 1 18446744073709551616"}) {
+    std::istringstream invalid(bad);
+    reject([&] { read_layer_profile(invalid, sparse); });
+  }
+  std::istringstream wider("# comment\n4 2 1\n2 1 18446744073709551615 # last\n");
+  EXPECT(read_layer_profile(wider, sparse, true)[1] == UINT64_MAX, "superset and exact 64-bit counts");
   reject([&] { layout.blocks(1, 2); });
   reject([&] { BankLayout(target, {0, 3, 4, 8}); });
   reject([&] { BankLayout(target, {0, 0, 2, 8}); });

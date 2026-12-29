@@ -165,8 +165,8 @@ void Model::load_prompt(Card &card) {
   P.w16 = u16(w16);
   if ((opt_.profile_routing || opt_.adapt_swaps) && card.c == 0) {
     const uint32_t z = 0;
-    P.prof = u32(shape_.layers * shape_.experts);
-    card.up->fill(P.prof, &z, 4, shape_.layers * shape_.experts * 4);
+    P.prof = u32(banks_->experts());
+    card.up->fill(P.prof, &z, 4, size_t(banks_->experts()) * 4);
     card.up->synchronize();
   }
   const uint32_t zero = 0;
@@ -191,7 +191,7 @@ void Model::record_prompt_copy(Card &card) {
     P.stage_map[l] = upload<int32_t>(card, host_layers_[l]->stage_of.data(), shape_.experts * 4);
   if (cold_ && P.stage_slot) {
     // Disk slots have no permanent host address. Wait for routing, even for a full chunk.
-    P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(shape_.layers) * shape_.experts * 4));
+    P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
     if (!P.stage_cpu) {
       uint64_t bytes = 0;
       for (uint32_t l = card.l0; l < card.l1; ++l) bytes = std::max(bytes, host_layers_[l]->stg_bytes);
@@ -201,9 +201,9 @@ void Model::record_prompt_copy(Card &card) {
   }
   if (P.stage_slot && (copy_2d_arena_ || !P.stage_cpu)) P.copy = prompt_copies(card, staging_now(), copy_count_);
   if (P.stage_cpu && warm_hl) {
-    P.routed = static_cast<uint32_t *>(rt_->alloc_host((size_t)shape_.layers * shape_.experts * 4));
+    P.routed = static_cast<uint32_t *>(rt_->alloc_host(size_t(banks_->experts()) * 4));
     // Written once here, so the first chunk's reads of the counts take no page faults (fetch_experts counts them).
-    std::memset(P.routed, 0, (size_t)shape_.layers * shape_.experts * 4);
+    std::memset(P.routed, 0, size_t(banks_->experts()) * 4);
     // The staging buffer written once by the runtime, through an immediate list: pages touched through the mapping
     // before the runtime's first copy into them fault again after it (ADR-0065), so that copy comes first.
     ze::List warm(*rt_, card.dev, ze::List::immediate, true);
@@ -307,7 +307,7 @@ void Model::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t>>
       done[e] = 1;
     }
     wait(routed);
-    const uint32_t *cnt = P.routed + (size_t)l * shape_.experts;
+    const uint32_t *cnt = P.routed + banks_->offsets()[l];
     for (uint32_t e : hl.uncached)
       if (cnt[e] > cpu_rows && !done[e]) one(hl, slot, e);
     if (P.stage_cpu) (void)ze::readback_mapped_byte(P.stage_cpu, wb);
@@ -338,7 +338,7 @@ void Model::rare_experts(uint32_t &l) {
     if (r == ZE_RESULT_NOT_READY) throw std::runtime_error("the chunk's list stopped signalling");
     ZE_CHECK(r);
     const HostLayer &hl = *host_layers_[l];
-    const uint32_t *cnt = P.routed + (size_t)l * shape_.experts;
+    const uint32_t *cnt = P.routed + banks_->offsets()[l];
     std::fill(uncached.begin(), uncached.end(), 0);
     for (uint32_t e : hl.uncached) uncached[e] = 1;
     rows.clear(), jobs.clear();
@@ -724,9 +724,9 @@ ze::List &Model::prompt_list(Card &card, uint32_t T, uint32_t runs) {
     const uint32_t nasg = T * shape_.used;
     L.launch(q4("p_moe_count"), {P.ids, pp, P.cnt}, (nasg + 63) / 64, 1, 1, 64);
     if (fetch)
-      L.copy(P.routed + (size_t)l * shape_.experts, P.cnt, shape_.experts * 4, (*pevents_)[pev(kRouted, l, c)]);
+      L.copy(P.routed + banks_->offsets()[l], P.cnt, banks_->target()[l].experts * 4, (*pevents_)[pev(kRouted, l, c)]);
     L.launch(q4("p_moe_scan"), {P.cnt, Ly.slot_map, P.stage_map[l], P.base, P.cursor, P.tiles_c, P.ntiles_c,
-                                P.tiles_s, P.ntiles_s, P.prof ? P.prof + l * shape_.experts : nullptr,
+                                P.tiles_s, P.ntiles_s, P.prof ? P.prof + banks_->offsets()[l] : nullptr,
                                 cpu_rows, shape_.experts},
              1, 1, 1, MOE_SCAN_WG);
     L.launch(q4("p_moe_fill"), {P.ids, pp, P.base, P.cursor, P.inv}, (nasg + 63) / 64, 1, 1, 64);
@@ -973,7 +973,7 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
   if (any_fetch) {
     order.resize(shape_.layers);
     for (uint32_t l = 0; l < shape_.layers; l++) {
-      const float *u = &use_[(size_t)l * shape_.experts];
+      const float *u = &use_[banks_->offsets()[l]];
       order[l] = host_layers_[l]->uncached;
       std::sort(order[l].begin(), order[l].end(),
                 [&](uint32_t a, uint32_t b) { return u[a] != u[b] ? u[a] > u[b] : a < b; });
@@ -1174,13 +1174,13 @@ std::vector<std::vector<Candidate>> Model::prompt_runs(const PromptRun *runs, ui
 }
 
 std::vector<uint32_t> Model::routing_counts() const {
-  std::vector<uint32_t> v(shape_.layers * shape_.experts, 0);
+  std::vector<uint32_t> v(banks_->experts(), 0);
   for (uint32_t g = 0; g < ngroups(); g++) {
     const Card &card = group_card(g, 0);
     const PromptCard *P = card.pc.get();
     if (!P || !P->prof) continue;
-    const size_t off = (size_t)card.l0 * shape_.experts;
-    const size_t n = (size_t)(card.l1 - card.l0) * shape_.experts;
+    const size_t off = banks_->offsets()[card.l0];
+    const size_t n = banks_->offsets()[card.l1] - off;
     card.up->copy(v.data() + off, P->prof + off, n * 4);
     card.up->synchronize();
   }

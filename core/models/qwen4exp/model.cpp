@@ -22,6 +22,7 @@
 #include "load/runs.h"
 #include "models/qwen4exp/layout.h"
 #include "models/shared/decode_exchange.h"
+#include "models/shared/qwen-family/banks.h"
 #include "models/shared/qwen-family/expert_budget.h"
 #include "models/shared/qwen-family/token_embedding.h"
 #include "quant.h"
@@ -108,10 +109,10 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     if (bad.size() > 5) why += "; and " + std::to_string(bad.size() - 5) + " more";
     throw std::runtime_error(path + ": this build cannot run a file of this shape: " + why);
   }
-  if (!opt_.routing_profile) opt_.routing_profile = ze::build_path(ENGINE_QWEN4EXP_ROUTING_PROFILE);
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
   const bool dflash = !opt_.draft_dir.empty() && is_dflash_dir(opt_.draft_dir);
   if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = read_mtp_shape(opt_.draft_dir, shape_, gguf_);
+  banks_ = qwen_family::bank_layout(shape_, mtp_shape_);
   rt_ = std::make_unique<ze::Runtime>(1);
   if (opt_.max_cards > kMaxCards) throw std::runtime_error(too_many_cards_error(opt_.max_cards));
   if (opt_.max_cards == kMaxCards && rt_->ncards() > kMaxCards)
@@ -243,7 +244,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     mtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(last_w * STEP_MAX_ROWS * 4));
     mevents_ = std::make_unique<ze::EventPool>(*rt_, 2 * last_w);
   }
-  use_.assign((size_t)shape_.layers * shape_.experts, 0.0f);
+  use_.assign(banks_->experts(), 0.0f);
   load_cards(true);
   if (df_on_)
     drafter_ = std::make_unique<shared::DflashDrafter>(static_cast<DflashPasses &>(*this), opt_.slots,
@@ -955,22 +956,24 @@ void Model::load_experts(bool first) {
   std::vector<uint64_t> budget(ng, UINT64_MAX);
   for (auto &card : cards_) {
     const uint64_t total = card_vram_[card->dev];
-    const uint64_t maps = 2 * (uint64_t)(card->l1 - card->l0) * shape_.experts * 4;
+    const uint64_t maps = 2ull * (banks_->offsets()[card->l1] - banks_->offsets()[card->l0]) * 4;
     const uint64_t used = rt_->device_bytes(card->dev) + maps;
     const uint64_t free = total > used + opt_.reserve_bytes ? total - used - opt_.reserve_bytes : 0;
     info_.expert_budget[card->dev] = free;
     budget[card->g] = std::min(budget[card->g], free);
   }
   std::vector<uint64_t> profile;
-  if (first && !opt_.routing_profile->empty())
-    profile = qwen_family::read_routing_profile(*opt_.routing_profile, shape_.layers, shape_.experts);
+  if (first && !opt_.routing_profile)
+    profile = qwen_family::read_routing_profile(ze::build_path(ENGINE_QWEN4EXP_ROUTING_PROFILE), *banks_, true);
+  else if (first && !opt_.routing_profile->empty())
+    profile = qwen_family::read_routing_profile(*opt_.routing_profile, *banks_);
   std::vector<uint32_t> count(shape_.layers, 0);
   if (share_) {
     // After a sleep, each layer's cached experts in slots 0 .. count - 1, in their order before it.
     for (uint32_t l = 0; !first && l < shape_.layers; l++) {
       HostLayer &hl = *host_layers_[l];
       std::vector<std::pair<int32_t, uint32_t>> by;
-      for (uint32_t e = 0; e < shape_.experts; e++)
+      for (uint32_t e = 0; e < hl.slot_of.size(); e++)
         if (hl.slot_of[e] >= 0) by.push_back({hl.slot_of[e], e});
       std::sort(by.begin(), by.end());
       for (uint32_t i = 0; i < by.size(); i++) hl.slot_of[by[i].second] = (int32_t)i;
@@ -996,17 +999,20 @@ void Model::load_experts(bool first) {
   }
 
   if (first && !opt_.host_experts.empty()) {
-    cold_ = qwen_family::disk_tier(gguf_, opt_.host_experts, shape_.layers, shape_.experts, ncards_, shape_.used);
+    cold_ = qwen_family::disk_tier(gguf_, opt_.host_experts, *banks_, ncards_);
     // A disk error can then release every waiting list without relying on a GPU polling timeout.
     host_poll_ = false;
   }
   std::vector<qwen_family::ExpertLayer> layers;
   for (uint32_t l = 0; l < shape_.layers; l++) {
     if (first) {
+      const auto &bank = banks_->target()[l];
       const qwen_family::ExpertPlacement placement{
-          l, shape_.experts, shape_.embd, shape_.ff, group_width(layer_group_[l]), uint32_t(count[l]),
-          cold_ ? opt_.host_experts[l] : shape_.experts, share_ ? shape_.experts - cache_slots(l, 0) : 0, stg_bytes[l]};
-      host_layers_.push_back(qwen_family::place_experts(gguf_, placement, profile, [&](uint64_t payload) {
+          bank, group_width(layer_group_[l]), count[l], cold_ ? opt_.host_experts[l] : bank.experts,
+          share_ ? bank.experts - cache_slots(l, 0) : 0, stg_bytes[l]};
+      std::span<const uint64_t> row;
+      if (!profile.empty()) row = banks_->range(l).row(std::span<const uint64_t>(profile));
+      host_layers_.push_back(qwen_family::place_experts(gguf_, placement, row, [&](uint64_t payload) {
         info_.arena_bytes += payload;
         return arena_piece(align256(payload));
       }));
@@ -1016,7 +1022,7 @@ void Model::load_experts(bool first) {
     for (uint32_t r = 0; r < group_width(g); r++) {
       Card &card = group_card(g, r);
       Layer &L = card.layers[l];
-      L.slot_map = upload<int32_t>(card, layer.host->slot_of.data(), shape_.experts * 4);
+      L.slot_map = upload<int32_t>(card, layer.host->slot_of.data(), banks_->target()[l].experts * 4);
       if (count[l] && !share_) L.cache = upload<uint8_t>(card, nullptr, count[l] * L.slot_bytes);
       layer.ranks.push_back({&L, card.up.get()});
     }
