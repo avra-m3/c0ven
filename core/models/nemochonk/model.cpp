@@ -22,6 +22,7 @@
 #include "load/safetensors.h"
 #include "load/routing.h"
 #include "models/shared/dflash_loader.h"
+#include "models/shared/kernel_layout.h"
 #include "models/shared/trace.h"
 #include "models/shared/expert_movement.h"
 #include "models/shared/checkpoints.h"
@@ -901,9 +902,10 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
           const uint32_t at = replay ? r * E : 0;
           for (uint32_t i = 0; i < 2; ++i) {
             const auto *x = (i ? d.collapsed : d.block) + r * E;
-            q.launch(lib.get(0, "common_r8", "mv_xmx_bf16"),
+            const auto mv = kernel_layout::select_mv_xmx(lib.arch(0), E, E, 4u);
+            q.launch(lib.get(0, "common_r8", mv.entry),
                      {w + i * E, E, E, 2 * E, x, d.counts + r / 8, (i ? d.remote : d.partial) + at,
-                      E, 0u, 1.f, E, 4u, nullptr}, E / 16, 1, 1, 64);
+                      E, 0u, 1.f, E, mv.ksplit, nullptr}, mv.groups_n(E), 1, 1, mv.local_x);
           }
           q.launch(lib.get(0, "common_r8", "sum_pair_bf16_v4"),
                    {d.partial + at, d.remote + at, d.shortcut + r * E}, live * E / 256, 1, 1, 64);
@@ -925,11 +927,12 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
                  {h.trunk().at("mtp_linear.weight"), E, E, E, d.block, d.counts, d.partial, E, 0u, 1.f, 4u,
                    none, E, direct}, E / 16, 1, 1, 64);
       } else {
+        const auto mv = kernel_layout::select_mv_xmx(lib.arch(h.card), E, E, 4u);
         const void *none = nullptr;
         for (uint32_t r = 0; r < n; r += 8)
-          q.launch(lib.get(h.card, "common_r8", "mv_xmx_bf16"),
+          q.launch(lib.get(h.card, "common_r8", mv.entry),
                    {h.trunk().at("mtp_linear.weight"), E, E, E, d.block + r * E, d.counts + r / 8,
-                    d.partial + r * E, E, 0u, 1.f, E, 4u, none}, E / 16, 1, 1, 64);
+                    d.partial + r * E, E, 0u, 1.f, E, mv.ksplit, none}, mv.groups_n(E), 1, 1, mv.local_x);
       }
       if (direct)
         active_pair->reduce_y2(h.card, 1, d.partial, d.remote, d.shortcut, n * E);

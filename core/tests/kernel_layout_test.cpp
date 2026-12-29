@@ -47,14 +47,52 @@ int main() {
            "nano full banded GEMM");
   }
 
-  // XMX matvec split-K layout.
+  // XMX matvec split-K layout and Xe-HPG SIMD16 block-read BF16 matvec / HC up-mix selection.
   {
     const auto small = kl::select_mv_xmx(b60, 64);
     const auto large = kl::select_mv_xmx(b60, 512);
-    const auto fixed = kl::select_mv_xmx(acm_g10, 512, 8);
-    EXPECT(small.ksplit == 16 && small.local_x == 256 && large.ksplit == 4 && large.local_x == 64, "mv_xmx split-K");
-    EXPECT(fixed.ksplit == 8 && fixed.local_x == 128, "mv_xmx fixed split-K");
-    EXPECT(kl::select_nano_mv_xmx(b60, 2048, true).ksplit == 1, "nano ordered ksplit 1");
+    const auto fixed = kl::select_mv_xmx(b60, 512, 2560, 8);
+    EXPECT(std::string(small.entry) == "mv_xmx_bf16" && small.ksplit == 16 && small.local_x == 256 &&
+               small.rows_per_wg == 16,
+           "B60 mv_xmx small");
+    EXPECT(std::string(large.entry) == "mv_xmx_bf16" && large.ksplit == 4 && large.local_x == 64 &&
+               large.rows_per_wg == 16,
+           "B60 mv_xmx large");
+    EXPECT(std::string(fixed.entry) == "mv_xmx_bf16" && fixed.ksplit == 8 && fixed.local_x == 128,
+           "B60 mv_xmx fixed split-K");
+
+    const auto hpg_small = kl::select_mv_xmx(acm_g10, 48, 2560);
+    const auto hpg_mid = kl::select_mv_xmx(acm_g10, 513, 2560);
+    const auto hpg_long = kl::select_mv_xmx(acm_g10, 324, 10240);
+    const auto hpg_div = kl::select_mv_xmx(acm_g10, 64, 48);
+    const auto hpg_big = kl::select_mv_xmx(acm_g10, 1025, 2560);
+    const auto hpg_fb = kl::select_mv_xmx(acm_g10, 512, 0, 8);
+    EXPECT(std::string(hpg_small.entry) == "mv_bf16_ks_hpg" && hpg_small.ksplit == 8 && hpg_small.local_x == 128 &&
+               hpg_small.groups_n(48) == 48,
+           "ACM mv_bf16_ks_hpg few rows");
+    EXPECT(std::string(hpg_mid.entry) == "mv_bf16_ks_hpg" && hpg_mid.ksplit == 4 && hpg_mid.local_x == 64 &&
+               hpg_mid.groups_n(513) == 513,
+           "ACM mv_bf16_ks_hpg mid rows");
+    EXPECT(std::string(hpg_long.entry) == "mv_bf16_ks_hpg" && hpg_long.ksplit == 8 && hpg_long.local_x == 128,
+           "ACM mv_bf16_ks_hpg long K");
+    EXPECT(std::string(hpg_div.entry) == "mv_bf16_ks_hpg" && hpg_div.ksplit == 1 && hpg_div.local_x == 16,
+           "ACM mv_bf16_ks_hpg ksplit halving");
+    EXPECT(std::string(hpg_big.entry) == "mv_bf16_hpg" && hpg_big.rows_per_wg == 8 && hpg_big.local_x == 64 &&
+               hpg_big.groups_n(1025) == 129,
+           "ACM mv_bf16_hpg >1024 rows");
+    EXPECT(std::string(hpg_fb.entry) == "mv_xmx_bf16" && hpg_fb.ksplit == 8 && hpg_fb.local_x == 128,
+           "ACM mv_xmx fallback when k=0");
+
+    const auto up_b60 = kl::select_hc_up_mix(b60);
+    const auto up_acm = kl::select_hc_up_mix(acm_g10);
+    EXPECT(std::string(up_b60.entry) == "hc_up_mix_xmx" && up_b60.local_x == 128 && up_b60.groups_x(10240) == 80,
+           "B60 hc_up_mix_xmx");
+    EXPECT(std::string(up_acm.entry) == "hc_up_mix_hpg" && up_acm.local_x == 256 && up_acm.groups_x(10240) == 80,
+           "ACM hc_up_mix_hpg");
+
+    EXPECT(std::string(kl::select_nano_mv_xmx(b60, 2048, true).entry) == "mv_xmx_bf16_ks" &&
+               kl::select_nano_mv_xmx(b60, 2048, true).ksplit == 1,
+           "nano ordered ksplit 1");
     EXPECT(kl::select_nano_mv_xmx(b60, 2048, false).ksplit == 8, "nano aligned ksplit 8");
     EXPECT(kl::select_nano_mv_xmx(b60, 2000, false).ksplit == 4, "nano unaligned ksplit 4");
   }

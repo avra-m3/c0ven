@@ -171,6 +171,128 @@ void check_matvec_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t 
   rt.free(W);
 }
 
+// Xe-HPG SIMD16 block-read BF16 matvec and HC up-mix kernels against double-precision references.
+void check_hpg_bf16(ze::Runtime &rt, ze::Library &lib, ze::List &L, uint32_t card) {
+  std::mt19937 rng(297);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  auto *plan = static_cast<StepPlan *>(rt.alloc_host(sizeof(StepPlan)));
+  *plan = {};
+  struct Shape {
+    uint32_t rows, K, post_rows, mode, stride;
+    float scale;
+    bool yb;
+  };
+  for (Shape s : {Shape{324, 10240, 320, 1, 324, 0.25f, true},
+                  Shape{513, 2560, 513, 0, 513, 1.0f, false},
+                  Shape{320, 256, 320, 2, 324, 0.5f, true},
+                  Shape{1025, 2560, 1025, 0, 1025, 1.0f, false},
+                  Shape{1025, 112, 1025, 0, 1030, 1.0f, true}}) {
+    std::vector<uint16_t> hW((size_t)s.rows * s.K), hX((size_t)STEP_MAX_ROWS * s.K);
+    for (auto &v : hW) v = to_bf16(normal(rng) * 0.05f);
+    for (auto &v : hX) v = to_bf16(normal(rng));
+    const size_t y_n = (size_t)STEP_MAX_ROWS * s.stride, yb_n = (size_t)STEP_MAX_ROWS * s.post_rows;
+    auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, hW.size() * 2));
+    auto *dX = static_cast<uint16_t *>(rt.alloc_device(card, hX.size() * 2));
+    auto *dY = static_cast<float *>(rt.alloc_host(y_n * sizeof(float)));
+    auto *dYb = static_cast<uint16_t *>(rt.alloc_host(yb_n * sizeof(uint16_t)));
+    L.copy(dW, hW.data(), hW.size() * 2);
+    L.copy(dX, hX.data(), hX.size() * 2);
+    L.synchronize();
+    const auto mv = kernel_layout::select_mv_xmx(lib.arch(card), s.rows, s.K);
+    constexpr float sentinel = -12345.0f;
+    for (uint32_t ntok : {1u, 5u, 8u, 12u}) {
+      plan->nrows = ntok;
+      const char *mod = ntok <= STEP_NARROW_ROWS ? "common_r8" : "common";
+      std::fill_n(dY, y_n, sentinel);
+      std::fill_n(dYb, yb_n, 0xbeef);
+      L.launch(lib.get(card, mod, mv.entry),
+               {dW, s.rows, s.K, s.K, dX, &plan->nrows, dY, s.stride, s.mode, s.scale, s.post_rows, mv.ksplit,
+                s.yb ? dYb : nullptr},
+               mv.groups_n(s.rows), 1, 1, mv.local_x);
+      L.synchronize();
+      double big = 0, worst = 0;
+      for (uint32_t t = 0; t < ntok; t++) {
+        for (uint32_t r = 0; r < s.rows; r++) {
+          double ref = 0.0;
+          for (uint32_t k = 0; k < s.K; k++)
+            ref += (double)from_bf16(hW[(size_t)r * s.K + k]) * from_bf16(hX[(size_t)t * s.K + k]);
+          if (r < s.post_rows) {
+            ref *= s.scale;
+            if (s.mode == 1) ref = ref / (1.0 + std::exp(-ref));
+            if (s.mode == 2) ref = 1.0 / (1.0 + std::exp(-ref));
+          }
+          big = std::max(big, std::abs(ref));
+          worst = std::max(worst, std::abs(ref - dY[(size_t)t * s.stride + r]));
+          if (s.yb && r < s.post_rows)
+            EXPECT(dYb[(size_t)t * s.post_rows + r] == to_bf16(dY[(size_t)t * s.stride + r]),
+                   "%s yb mismatch", mv.entry);
+        }
+        for (uint32_t r = s.rows; r < s.stride; r++)
+          EXPECT(dY[(size_t)t * s.stride + r] == sentinel, "%s wrote stride padding", mv.entry);
+      }
+      EXPECT(worst <= 1e-4 * std::max(1.0, big), "%s %ux%u T=%u max err %g of %g", mv.entry, s.rows, s.K, ntok,
+             worst, big);
+    }
+    rt.free(dYb);
+    rt.free(dY);
+    rt.free(dX);
+    rt.free(dW);
+  }
+  struct UpCase {
+    const char *mod;
+    uint32_t embd, hc_lr;
+  };
+  for (UpCase uc : {UpCase{"qwen4exp", Q_EMBD, Q_HC_LR}, UpCase{"qwen4_35b", 2048u, 256u}}) {
+    const uint32_t hc_dim = Q_HC * uc.embd;
+    std::vector<uint16_t> hW((size_t)hc_dim * uc.hc_lr), hLrb((size_t)STEP_MAX_ROWS * uc.hc_lr);
+    std::vector<float> hN((size_t)STEP_MAX_ROWS * hc_dim);
+    for (auto &v : hW) v = to_bf16(normal(rng) * 0.05f);
+    for (auto &v : hLrb) v = to_bf16(normal(rng));
+    for (auto &v : hN) v = normal(rng);
+    auto *dW = static_cast<uint16_t *>(rt.alloc_device(card, hW.size() * 2));
+    auto *dLrb = static_cast<uint16_t *>(rt.alloc_device(card, hLrb.size() * 2));
+    auto *dN = static_cast<float *>(rt.alloc_device(card, hN.size() * 4));
+    auto *dX = static_cast<float *>(rt.alloc_host((size_t)STEP_MAX_ROWS * uc.embd * 4));
+    auto *dXb = static_cast<uint16_t *>(rt.alloc_host((size_t)STEP_MAX_ROWS * uc.embd * 2));
+    auto *dXa = static_cast<uint8_t *>(rt.alloc_host((size_t)STEP_MAX_ROWS * (uc.embd + uc.embd / 8)));
+    L.copy(dW, hW.data(), hW.size() * 2);
+    L.copy(dLrb, hLrb.data(), hLrb.size() * 2);
+    L.copy(dN, hN.data(), hN.size() * 4);
+    L.synchronize();
+    const auto up = kernel_layout::select_hc_up_mix(lib.arch(card));
+    for (uint32_t ntok : {1u, 6u, 8u, 12u}) {
+      plan->nrows = ntok;
+      L.launch(lib.get(card, uc.mod, up.entry), {dW, dLrb, dN, plan, dX, dXa, dXb},
+               up.groups_x(hc_dim), 1, 1, up.local_x);
+      L.synchronize();
+      for (uint32_t m = 0; m < ntok; m++) {
+        for (uint32_t i = 0; i < uc.embd; i += 17) {
+          double mix = 0.0;
+          for (uint32_t s = 0; s < Q_HC; s++) {
+            double a = 0.0;
+            const uint16_t *wr = hW.data() + ((size_t)i * Q_HC + s) * uc.hc_lr;
+            for (uint32_t k = 0; k < uc.hc_lr; k++)
+              a += (double)from_bf16(wr[k]) * from_bf16(hLrb[(size_t)m * uc.hc_lr + k]);
+            mix += (double)hN[(size_t)m * hc_dim + (size_t)s * uc.embd + i] / (1.0 + std::exp(-a));
+          }
+          mix /= (double)Q_HC;
+          const size_t idx = (size_t)m * uc.embd + i;
+          EXPECT(std::abs(dX[idx] - mix) <= 1e-4 * std::max(1.0, std::abs(mix)),
+                 "%s %s T=%u i=%u err %g", uc.mod, up.entry, ntok, i, std::abs(dX[idx] - mix));
+          EXPECT(dXb[idx] == to_bf16(dX[idx]), "%s %s xb mismatch", uc.mod, up.entry);
+        }
+      }
+    }
+    rt.free(dXa);
+    rt.free(dXb);
+    rt.free(dX);
+    rt.free(dN);
+    rt.free(dLrb);
+    rt.free(dW);
+  }
+  rt.free(plan);
+}
+
 }  // namespace
 
 int main() {
@@ -182,6 +304,7 @@ int main() {
   int failures = 0;
   check_combine(rt, lib, L, card);
   check_matvec_bf16(rt, lib, L, card);
+  if (lib.arch(card).prefer_simd16_bf16_mv) check_hpg_bf16(rt, lib, L, card);
 
   // Every hidden row has one nonzero coordinate at its own index. The source map reverses all 16.
   {
