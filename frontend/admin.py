@@ -109,7 +109,9 @@ class Leases:
         self._admin = admin
         self._held: set[asyncio.Event] = set()
         """One per lease; set when a sleep ends it."""
-        self._lock = asyncio.Lock()
+        # Reserve the permit for the next waiter on release. Lock.locked() goes false
+        # during that handoff and would let begin() overwrite the previous result.
+        self._lock = asyncio.BoundedSemaphore(1)
         self._lapses: set[asyncio.Task[None]] = set()
         self._change: dict[str, object] = {}
         self._transition: asyncio.Task[None] | None = None
