@@ -45,6 +45,28 @@ int main() {
            "nano small T GEMM");
     EXPECT(nano_f.module == "gemm_bf16" && nano_f.tile_n == 128 && nano_f.tile_t == 64 && nano_f.band == 4,
            "nano full banded GEMM");
+
+    const uint64_t big_scratch = 64ull << 20;
+    EXPECT(!kl::select_packed_gemm(b60, false, 2560, 2560, 512, big_scratch).enabled(), "B60 no packed GEMM");
+    const auto pf = kl::select_packed_gemm(acm_g10, true, 2560, 2560, 512, big_scratch);
+    EXPECT(pf.enabled() && pf.weight_bytes == 0 && pf.capacity == 512 && pf.band == 4, "ACM dense packed GEMM");
+    const auto pb = kl::select_packed_gemm(acm_g10, false, 324, 2560, 384, big_scratch);
+    const uint64_t pb_bytes = ((((324ull + 7ull) & ~7ull) * 2560ull * 2ull) + 255ull) & ~255ull;
+    EXPECT(pb.enabled() && pb.weight_bytes == pb_bytes && pb.capacity == 384 && pb.band == 0,
+           "ACM BF16 packed GEMM");
+    EXPECT(!kl::select_packed_gemm(acm_g10, false, 2560, 2560, 512, big_scratch, 1).enabled(),
+           "packed GEMM requires mode 0");
+    EXPECT(!kl::select_packed_gemm(acm_g10, true, 2564, 2560, 512, big_scratch).enabled(),
+           "dense packed GEMM requires N multiple of 8");
+    EXPECT(!kl::select_packed_gemm(acm_g10, false, 2560, 2560, 64, big_scratch).enabled(),
+           "packed GEMM requires rows >= 128");
+    EXPECT(!kl::select_packed_gemm(acm_g10, false, 2560, 2576, 512, big_scratch).enabled(),
+           "packed GEMM requires K multiple of 32");
+    const uint64_t tight_scratch = pb_bytes + 128ull * 2560ull * 2ull;
+    EXPECT(kl::select_packed_gemm(acm_g10, false, 324, 2560, 512, tight_scratch).capacity == 128,
+           "packed GEMM rounds capacity to 128");
+    EXPECT(!kl::select_packed_gemm(acm_g10, false, 324, 2560, 512, tight_scratch - 256).enabled(),
+           "packed GEMM disables when one tile does not fit");
   }
 
   // XMX matvec split-K layout and Xe-HPG SIMD16 block-read BF16 matvec / HC up-mix selection.

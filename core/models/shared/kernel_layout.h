@@ -1,6 +1,7 @@
 // Pure value-struct kernel layout descriptors and selectors driven by ze::ArchProfile (ADR-0108).
 #pragma once
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <string>
@@ -57,6 +58,32 @@ inline GemmLayout select_nano_gemm(const ze::ArchProfile &arch, uint32_t n, uint
   GemmLayout g = select_gemm(arch, true, n, k, rows, tm, tn, 4u);
   g.band = (!small_n && !small_t && n >= 512 && rows >= 128) ? 4u : 0u;
   return g;
+}
+
+struct PackedGemmLayout {
+  uint64_t weight_bytes = 0;
+  uint32_t capacity = 0;
+  uint32_t band = 0;
+
+  bool enabled() const { return capacity > 0; }
+};
+
+inline PackedGemmLayout select_packed_gemm(const ze::ArchProfile &arch, bool dense_quant, uint32_t n, uint32_t k,
+                                           uint32_t rows, uint64_t scratch_bytes, uint32_t mode = 0) {
+  PackedGemmLayout out;
+  if (!arch.prefer_packed_gemm || mode != 0u || rows < 128u || n < 128u || (k % 32u) != 0u ||
+      (dense_quant && (n % 8u) != 0u))
+    return out;
+  const uint64_t wb =
+      dense_quant ? 0ull : ((static_cast<uint64_t>(n + 7u) & ~7ull) * k * 2ull + 255ull) & ~255ull;
+  if (scratch_bytes <= wb) return out;
+  const uint64_t fit = (scratch_bytes - wb) / (2ull * k);
+  const uint64_t cap = std::min<uint64_t>((fit / 128ull) * 128ull, rows);
+  if (cap == 0) return out;
+  out.weight_bytes = wb;
+  out.capacity = static_cast<uint32_t>(cap);
+  out.band = static_cast<uint64_t>(n) * k * 2ull > (12u << 20) ? 4u : 0u;
+  return out;
 }
 
 struct MvXmxLayout {
