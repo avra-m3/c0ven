@@ -60,20 +60,42 @@ inline GemmLayout select_nano_gemm(const ze::ArchProfile &arch, uint32_t n, uint
 }
 
 struct MvXmxLayout {
+  const char *entry = "mv_xmx_bf16";
   uint32_t ksplit = 4;
   uint32_t local_x = 64;
+  uint32_t rows_per_wg = 16;
 
-  uint32_t groups_n(uint32_t n) const { return (n + 15u) / 16u; }
+  uint32_t groups_n(uint32_t n) const { return (n + rows_per_wg - 1u) / rows_per_wg; }
 };
 
-inline MvXmxLayout select_mv_xmx(const ze::ArchProfile &arch, uint32_t rows, uint32_t fixed_ks = 0) {
-  const uint32_t ks = fixed_ks ? fixed_ks : (rows < 128 ? 16u : 4u);
-  return {ks, arch.vector_sg * ks};
+inline MvXmxLayout select_mv_xmx(const ze::ArchProfile &arch, uint32_t rows, uint32_t k = 0, uint32_t fixed_ks = 0) {
+  if (arch.prefer_simd16_bf16_mv && k >= 16u && (k % 16u) == 0u) {
+    if (rows <= 1024u) {
+      uint32_t ks = (rows < 128u || k >= 8192u) ? 8u : 4u;
+      while (ks > 1u && (k % (16u * ks)) != 0u) ks /= 2u;
+      return {"mv_bf16_ks_hpg", ks, arch.vector_sg * ks, 1u};
+    }
+    return {"mv_bf16_hpg", 1u, 64u, 8u};
+  }
+  const uint32_t ks = fixed_ks ? fixed_ks : (rows < 128u ? 16u : 4u);
+  return {"mv_xmx_bf16", ks, arch.vector_sg * ks, 16u};
 }
 
 inline MvXmxLayout select_nano_mv_xmx(const ze::ArchProfile &arch, uint32_t k, bool ordered) {
   const uint32_t ks = ordered ? 1u : (k % 128u == 0u ? 8u : 4u);
-  return {ks, arch.vector_sg * ks};
+  return {"mv_xmx_bf16_ks", ks, arch.vector_sg * ks, 16u};
+}
+
+struct HcUpMixLayout {
+  const char *entry = "hc_up_mix_xmx";
+  uint32_t local_x = 128;
+
+  uint32_t groups_x(uint32_t hc_dim) const { return hc_dim / 128u; }
+};
+
+inline HcUpMixLayout select_hc_up_mix(const ze::ArchProfile &arch) {
+  if (arch.prefer_simd16_bf16_mv) return {"hc_up_mix_hpg", 256u};
+  return {"hc_up_mix_xmx", 128u};
 }
 
 struct MatvecBf16Layout {

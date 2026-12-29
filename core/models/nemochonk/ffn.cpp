@@ -85,13 +85,14 @@ void FFN::tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, c
     }
     return;
   }
-  auto mv = lib.get(card, "common_r8", "mv_xmx_bf16");
+  const auto mv_l = kernel_layout::select_mv_xmx(lib.arch(card), width, E, 4u);
+  auto mv = lib.get(card, "common_r8", mv_l.entry);
   const void *none = nullptr;
   for (uint32_t r = 0; r < rows; r += 8) {
     auto *count = counts + r / 8;
     const auto n = std::min(8u, rows - r);
-    list.launch(mv, {w1, width, E, E, input + r * E, count, s.hidden, width, 0u, 1.f, width, 4u, none},
-                width / 16, 1, 1, 64);
+    list.launch(mv, {w1, width, E, E, input + r * E, count, s.hidden, width, 0u, 1.f, width, mv_l.ksplit, none},
+                mv_l.groups_n(width), 1, 1, mv_l.local_x);
     list.launch(activate, {s.hidden, s.hidden, 0u}, n * width / 128, 1, 1, 128);
     if (partial) s.down = partial + r * E;
     record_w2(list, w2, width, n, count, s, output ? output + r * E : nullptr);
@@ -101,8 +102,10 @@ void FFN::tiles(ze::List &list, uint32_t index, bool is_shared, uint32_t rows, c
 void FFN::record_w2(ze::List &list, const uint8_t *w2, uint32_t width, uint32_t n, const uint32_t *count,
                     Scratch s, uint16_t *output) const {
   if (bf16_hidden) {
-    list.launch(lib.get(card, "common_r8", "mv_xmx_bf16"),
-                {w2, E, width, width, s.hidden_bf16, count, s.down, E, 0u, 1.f, E, 4u, output}, E / 16, 1, 1, 64);
+    const auto mv = kernel_layout::select_mv_xmx(lib.arch(card), E, width, 4u);
+    list.launch(lib.get(card, "common_r8", mv.entry),
+                {w2, E, width, width, s.hidden_bf16, count, s.down, E, 0u, 1.f, E, mv.ksplit, output},
+                mv.groups_n(E), 1, 1, mv.local_x);
     return;
   }
   // Rounding the squared activation to BF16 before W2 amplifies errors in outlier channels.

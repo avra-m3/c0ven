@@ -1106,9 +1106,9 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
   // in 4, or in 16 for a few rows.
   uint16_t *no_yb = nullptr;
   auto bf16mv = [&](const uint16_t *W_, uint32_t rows, uint32_t K, const uint16_t *xb, float *y) {
-    const auto mv = kernel_layout::select_mv_xmx(lib_->arch(dev), rows);
-    if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
-    L.launch(common("mv_xmx_bf16"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, mv.ksplit, no_yb},
+    const auto mv = kernel_layout::select_mv_xmx(lib_->arch(dev), rows, K);
+    if (opt_.trace) L.label(std::string(mv.entry) + " " + std::to_string(rows) + "x" + std::to_string(K));
+    L.launch(common(mv.entry), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, mv.ksplit, no_yb},
              mv.groups_n(rows), 1, 1, mv.local_x);
   };
   auto quant = [&](const float *x, uint32_t K, uint32_t ntok, uint8_t *out) {
@@ -1123,12 +1123,13 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head, bool tiled_gdn) 
     // On the XMX units, with bf16 activations as the reference's BF16 products take them: the norm wrote xb16, and
     // the down product writes lr as bf16 for the up product. K split in 8, faster than 16 for 1-8 rows
     // (docs/measurements/MEASUREMENTS.md#2026-10-15-hc-down-split).
-    if (opt_.trace) L.label("mv_xmx_bf16 down");
-    const auto hc_mv = kernel_layout::select_mv_xmx(lib_->arch(dev), lw, 8u);
-    L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
-                                     quarter, post, hc_mv.ksplit, card.lrb16}, hc_mv.groups_n(lw), 1, 1, hc_mv.local_x);
-    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
-             shape_.hc_dim() / 128, 1, 1, 128);
+    const auto hc_mv = kernel_layout::select_mv_xmx(lib_->arch(dev), lw, shape_.hc_dim(), 8u);
+    if (opt_.trace) L.label(std::string(hc_mv.entry) + " down");
+    L.launch(common(hc_mv.entry), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
+                                   quarter, post, hc_mv.ksplit, card.lrb16}, hc_mv.groups_n(lw), 1, 1, hc_mv.local_x);
+    const auto up_mix = kernel_layout::select_hc_up_mix(lib_->arch(dev));
+    L.launch(q4(up_mix.entry), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
+             up_mix.groups_x(shape_.hc_dim()), 1, 1, up_mix.local_x);
   };
   // next_norm: the norm of the block that follows, done with the combine, or null.
   auto exchange = [&](float *partials, uint32_t layer, uint32_t base, const float *inj, const float *next_norm) {

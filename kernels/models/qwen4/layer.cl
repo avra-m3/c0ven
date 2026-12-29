@@ -135,6 +135,10 @@ REQD_XMX_SG __kernel void hc_up_mix_xmx(__global const ushort *W, __global const
     xmx_a8_store(xs[m], xa + (ulong)m * (Q_EMBD + Q_EMBD / 8), Q_EMBD, get_group_id(0));
 }
 
+#ifdef ENGINE_HPG
+#include "qwen-family/hc_up_mix_hpg.h"
+#endif
+
 // After an exchange (1.2): y = the cards' partial sums added in card order, R_s += 2 sigma(inject_s / 4) y. P holds
 // ncards blocks of [width][Q_EMBD]; inject rows are inj_stride apart. Groups (Q_EMBD / 64, width), 64.
 __kernel void hc_combine(__global const float *P, uint ncards, uint width, __global const float *inject,
