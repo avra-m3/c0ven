@@ -11,6 +11,7 @@ from engine.models.qwen4 import setup as qwen4
 from engine.models.qwen4exp.memory import model_memory
 from engine.models.qwen4exp.tensors import from_tsv
 from engine.models.shared.banks import BankLayout, ExpertBank
+from engine.models.shared.routing import read_counts
 
 
 def fixture() -> BankLayout:
@@ -96,3 +97,13 @@ def test_nano_cuts_follow_the_mixer_and_its_routed_bank(pattern: str):
         assert pattern[b.layer] in "M*"
         assert pattern[b.layer + 1] == "E"
     assert layout.blocks(0, 28) == (0, len(pattern))
+
+
+def test_profile_rows_are_keyed_by_layer_not_order():
+    widths = {9: 4, 1: 2}
+    assert read_counts(["1 0 3", "9 3 5 # sparse"], widths) == {9: [0, 0, 0, 5], 1: [3, 0]}
+    for bad in ["9 4 1", "1 2 1", "9 3 -1", "9 3 4294967296", "2 0 1", "1 0 2"]:
+        with pytest.raises(ValueError, match=r"invalid|duplicate"):
+            read_counts(["1 0 1", bad], widths)
+    with pytest.raises(ValueError, match="missing"):
+        read_counts(["9 2 1"], widths)

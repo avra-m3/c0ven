@@ -15,6 +15,7 @@ from engine.memory_plan import GIB, PlanError, PlanOptions
 from engine.models.nemochonk import setup
 from engine.models.nemochonk.draft import DflashMemory, dflash_memory
 from engine.models.nemochonk.memory import memory_plan, model_memory
+from engine.models.nemochonk.placement import routing_profile
 from engine.models.nemochonk.tensors import LAYER_PATTERN, FileTensor, TensorTable
 from engine.models.shared.dflash import read_dflash_geometry
 
@@ -207,6 +208,18 @@ def test_plan(directory: Path, cards: int, weights: int) -> None:
             model_memory(replace(table, tensors=(mtp,)), cards, dflash=drafter)
     assert cfg.draft_dir == str(directory)
     assert not cfg.private_prefix_tail
+    assert plan.tiers is not None
+    broken = replace(plan.tiers, arena=(513, *plan.tiers.arena[1:]))
+    with pytest.raises(ValueError, match="tier capacities"):
+        routing_profile(replace(plan, tiers=broken), table)
+    with pytest.raises(ValueError, match="tier plan"):
+        routing_profile(replace(plan, tiers=None), table)
+    if cards == 2:
+        with pytest.raises(ValueError, match="split table"):
+            routing_profile(plan)
+        invalid = replace(table.tensors[0], offset=-1)
+        with pytest.raises(ValueError, match="invalid Nano split"):
+            routing_profile(plan, replace(table, tensors=(invalid,)))
     assert plan.draft_per_card == weights
     assert plan.checkpoint_bytes == opts.checkpoints * (28_409_856 + 4)
     state = 28_409_856 // cards
