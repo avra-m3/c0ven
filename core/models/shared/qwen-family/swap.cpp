@@ -113,7 +113,10 @@ void Model::choose_swaps(const std::vector<float> &use, uint32_t max_swaps) {
 }
 
 void Model::join_round() {
+  const bool submitted = movement_.has_swap();
   movement_.join_swap([this] { discard_round(); });
+  // A failed allocation can leave choices without a worker to fill their pieces.
+  if (!submitted && (!swap_next_.empty() || !evict_next_.empty())) discard_round();
 }
 
 void Model::discard_round() {
@@ -238,8 +241,9 @@ void Model::start_round(std::vector<float> use, uint32_t max_swaps) {
   const uint32_t max_w = page_classes_;
   const size_t most = std::max<size_t>(swap_next_.size(), max_swaps);
   if (swap_buf_bytes_ < most * max_w * slot_max) {
-    swap_buf_bytes_ = (uint64_t)std::max<size_t>(64, most) * max_w * slot_max;
-    swap_buf_ = static_cast<uint8_t *>(rt_->alloc_host(swap_buf_bytes_));
+    const uint64_t bytes = std::max<size_t>(64, most) * max_w * slot_max;
+    swap_buf_ = static_cast<uint8_t *>(rt_->alloc_host(bytes));
+    swap_buf_bytes_ = bytes;
   }
   if (!swap_pool_) swap_pool_ = std::make_unique<Pool>(3);
   // A round that changes the staging records the prompt path's next copy list too: from the anonymous arena a

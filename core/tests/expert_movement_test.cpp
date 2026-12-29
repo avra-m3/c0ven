@@ -14,6 +14,27 @@ void check(bool ok, const char *why) {
   if (!ok) throw std::runtime_error(why);
 }
 
+void failed_launch() {
+  struct Job {
+    Job() = default;
+    Job(Job &&) { throw std::domain_error("launch"); }
+    void operator()() const {}
+  };
+  ExpertMovement movement;
+  try {
+    movement.start_move(Job{});
+    check(false, "launch failure ignored");
+  } catch (const std::domain_error &) {
+  }
+  bool stopped = false;
+  try {
+    movement.require_valid();
+  } catch (const std::runtime_error &) {
+    stopped = true;
+  }
+  check(stopped && !movement.has_swap(), "failed launch accepted");
+}
+
 void publication() {
   for (size_t first : {0, 1}) {
     ExpertMovement movement;
@@ -83,6 +104,7 @@ void publication() {
 }  // namespace
 
 int main() {
+  failed_launch();
   publication();
   {
     ExpertMovement movement;
@@ -101,9 +123,14 @@ int main() {
       caught = true;
     }
     check(caught && movement.ready(), "worker failure reaches the engine");
-    movement.start_move([&result] { result = 8; });
+    bool stopped = false;
+    try {
+      movement.start_move([&result] { result = 8; });
+    } catch (const std::runtime_error &) {
+      stopped = true;
+    }
     movement.drain();
-    check(result == 8, "safe teardown");
+    check(stopped && result == 7, "failed move reused its staging buffer");
   }
 
   {
