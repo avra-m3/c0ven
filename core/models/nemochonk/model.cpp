@@ -1487,7 +1487,7 @@ class Nano final : public Model, public NativeDraft, private shared::MtpPasses {
     if (share_ && !mixers_->vm_kv_specs().empty()) {
       auto &vm = vm_share_.emplace();
       vm.blk = weights.vm_block();
-      vm.max_experts = Router::experts;
+      vm.banks = {Moe::layers, Router::experts};
       vm.kv_specs = mixers_->vm_kv_specs();
       vm.slot_bytes.assign(Moe::layers, Experts::slot_bytes / load.cards);
       vm.cards.resize(load.cards);
