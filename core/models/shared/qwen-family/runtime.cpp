@@ -136,7 +136,8 @@ void Runtime::initialize(const std::string &path, const Binding &binding) {
     icand_ = static_cast<uint32_t *>(
         rt_->alloc_host((size_t)shape_.attn_layers() * page_classes_ * STEP_MAX_ROWS * shape_.idx_cand() * 4));
   }
-  const size_t job_bytes = size_t(shape_.layers) * STEP_MAX_ROWS * binding.misses.bytes;
+  job_layer_bytes_ = STEP_MAX_ROWS * binding.misses.bytes;
+  const size_t job_bytes = shape_.layers * job_layer_bytes_;
   jobs_ = rt_->alloc_host(job_bytes);
   std::memset(jobs_, 0, job_bytes);
   ans_seq_ = static_cast<uint32_t *>(rt_->alloc_host((size_t)shape_.layers * 64));

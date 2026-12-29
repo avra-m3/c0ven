@@ -215,8 +215,9 @@ when using the [shared movement and read lifetimes](adr/0137-expert-lifetimes.md
   GGUF files by architecture and, for Qwen, embedding width. It recognizes indexed Nano weights by
   `params.json`. The Qwen safetensors adapter supplies a prepared GGUF.
 - The [Qwen runtime](adr/0138-qwen-runtime.md) [loads each card's weights](../core/models/shared/qwen-family/weights.cpp).
-  Each decoder's `model.cpp` records one regular command list per card and width (1, 2, 3, 4, 6, 8, 12 and 16 rows)
-  for each supported step variant. The [decode loop](../core/models/shared/qwen-family/decode.h) submits the list.
+  Each decoder chooses its variants and launch geometry. The [list recorder](../core/models/shared/qwen-family/record.cpp)
+  builds a command list for each card, variant and width (1, 2, 3, 4, 6, 8, 12 or 16 rows).
+  The [decode loop](../core/models/shared/qwen-family/decode.h) submits the list.
   Its first command copies the step plan
   ([`shared/step.h`](../shared/step.h)) from host memory to the card, and the kernels read that copy, so the same list
   runs every step. The host computes the rows' embeddings and resets the step's events before it submits.

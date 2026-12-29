@@ -231,6 +231,20 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   virtual void record_mtp(Card &card, uint32_t width, uint32_t rest, bool chain) = 0;
   virtual void record_prompt(ze::List &list, Card &card, uint32_t width, uint32_t runs) = 0;
 
+  struct DecodeLayout {
+    uint32_t gdn_parts, gdn_tiles, feature_cols;
+    bool split_combine, merge_scores;
+  };
+  enum class StepVariant { full, tiled, prompt };
+  void record_step(Card &card, const DecodeLayout &layout, uint32_t width, StepVariant variant = StepVariant::full);
+  void record_list(Card &card, const DecodeLayout &layout, uint32_t width, StepVariant variant, bool kvs);
+  void record_commit(Card &card, const DecodeLayout &layout);
+  struct MtpHidden {
+    uint32_t batch;
+    std::optional<uint32_t> module_width;  // absent: choose the module for each batch
+  };
+  void record_mtp_list(Card &card, uint32_t width, uint32_t rest, bool chain, MtpHidden hidden);
+
   struct Mat {
     uint32_t type = 0, rows = 0, K = 0, bpr = 0;
     WeightLayout layout = WeightLayout::row_major;
@@ -466,6 +480,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   float *ngram_u_ = nullptr; // its n-gram rows
   float *ex1_ = nullptr, *ex2_ = nullptr;  // [layer][card][embd] partial sums
   // Card 0 posts a fixed array of packets per layer for the CPU (ADR-0011).
+  size_t job_layer_bytes_ = 0;  // layer address stride when recording the router
   void *jobs_ = nullptr;
   template <class Job>
   Job *miss_jobs(uint32_t layer) {

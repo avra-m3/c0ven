@@ -626,7 +626,7 @@ reordered (same bytes):    [qs x 6400 ][signs x 6400][qh x 6400][sc x 6400][d x 
 **What the engine does.** The reorder is a permutation of each slice, so it costs no bytes. The host arena keeps the
 file's layout, and the CPU computes the misses from it with ggml's kernels (`core/cpu/experts.h`). Each card's cached
 experts are scattered into the runs layout on the host as their slots are filled, at load and on every swap
-(`core/load/runs.cpp`, called from `model.cpp` and `swap.cpp`). The prompt path reads the experts it streams from the
+(`core/load/runs.cpp`, called from `expert_load.cpp` and `swap.cpp`). The prompt path reads the experts it streams from the
 arena in the file's layout (`qgemm_<type>_file`, `kernels/quant/decode.h`).
 
 Strata's CUDA kernels do not reorder: they read the GGUF's blocks unmodified, row-major
