@@ -34,19 +34,6 @@ void Runtime::load_vision(Transition *tx) {
   if (tx) old.emplace(tx->source.vision_, *tx->source.rt_, tx->transfer);
   vision_.load(opt_, tmax_, shape_.embd, image_shape_, groups_.front().p2p, vision_module_, *rt_, bindings,
                old ? &*old : nullptr);
-  if (tx)
-    for (size_t i = 0; i < tx->source.blocks_.size(); ++i)
-      for (auto &b : tx->source.blocks_[i])
-        if (b.tokens() > vision_.limit() && tx->move.positions[i] != UINT32_MAX)
-          throw std::invalid_argument("the target prompt buffers cannot hold an active image");
-}
-
-void Runtime::vision_slots() {
-  if (!vision_.limit()) return;
-  for (uint32_t c = 0; c < group_width(0); ++c) {
-    Card &card = group_card(0, c);
-    vision_.bind_slots(*rt_, *card.vc, card.pc->stage, card.pc->stage_slot);
-  }
 }
 
 void Runtime::encode_image(const Image &im, float *out) {

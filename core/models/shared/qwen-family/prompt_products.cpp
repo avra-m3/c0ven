@@ -11,7 +11,7 @@ using namespace detail;
 // The low-rank and inject products occupy one row, padded to a multiple of 16 floats.
 static uint32_t lri_w(const Shape &s) { return (s.hc_lr + s.hc + 15) / 16 * 16; }
 
-void Runtime::load_prompt(Card &card) {
+void Runtime::load_prompt(Card &card, const Vision &contract) {
   const auto &layout = prompt_layout_;
   const bool reuse = df_on_ && layout.reuse_ple;
   const uint16_t zero16 = 0;
@@ -99,6 +99,10 @@ void Runtime::load_prompt(Card &card) {
     P.reg_bytes[1] = std::max(P.reg_bytes[1], align256(T * std::max(kv, d.embd) * 4));
     if (!reuse) P.df_taps = u16(T * d.feat_dim());
   }
+  // Requests already rendered or queued used the capacity advertised at open.
+  // Reuse the new prompt buffers; only a shortfall on a vision rank needs space.
+  if (!card.g && contract.limit())
+    P.reg_bytes[1] = std::max(P.reg_bytes[1], contract.second_region_bytes(card.C, P.reg_bytes[0]));
   P.reg[1] = dev(P.reg_bytes[1]);
   region(P.reg[1]);
   if (layout.chunked_gdn) {

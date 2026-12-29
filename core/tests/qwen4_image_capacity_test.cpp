@@ -11,6 +11,13 @@ int main() {
     const uint64_t *regions[] = {bytes};
     const uint32_t windows = image_windows(published, rows - 2, 1, regions);
     EXPECT(windows == largest, "%u prompt rows: got %u windows, expected %u", rows, windows, largest);
+    // A live move must still honour an image accepted by a wider group before the change.
+    const auto promised = act_bytes(published, rows - 2, 1);
+    uint64_t resized[] = {bytes[0], second_region(promised, bytes[0])};
+    EXPECT(resized[1] > bytes[1] && carve(promised, nullptr, resized, nullptr), "lost a queued image");
+    --resized[1];
+    EXPECT(!carve(promised, nullptr, resized, nullptr), "retained unnecessary prompt scratch");
+    EXPECT(second_region(act_bytes(published, windows, 1), bytes[0]) <= bytes[1], "unchanged layout grew");
   }
   const uint64_t empty[] = {0, 0};
   const uint64_t *regions[] = {empty};

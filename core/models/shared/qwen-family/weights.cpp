@@ -478,7 +478,8 @@ void Runtime::load_experts(bool first, Transition *tx) {
           per_set += card.layers[l].slot_bytes;
           stage = std::max(stage, card.layers[l].slot_bytes);
         }
-        const qwen_family::ExpertBudget sizing{shape_.experts, per_set, tmax_ ? stage : 0};
+        const qwen_family::ExpertBudget sizing{shape_.experts, per_set, tmax_ ? stage : 0,
+                                               card.vc ? vision_.stage_slot() : 0};
         // A fixed bank must occupy whole physical pages, including the tail of the last slot.
         auto required = [&](uint32_t n) {
           uint64_t bytes = sizing.required(n) - n * per_set;

@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "models/shared/qwen-family/expert_budget.h"
 #include "models/shared/qwen-family/migration.h"
 #include "models/shared/expert_movement.h"
 #include "models/shared/expert_transfer.h"
@@ -82,7 +83,7 @@ void Runtime::share_cards(bool first, const std::vector<uint64_t> &budget, std::
     uint64_t mx = 0;
     for (uint32_t l = c.l0; tmax_ && l < c.l1; ++l)
       mx = std::max(mx, (banks_->target()[l].experts - n) * c.layers[l].slot_bytes);
-    return mx ? 2 * mx + QUANT_FILE_PAD : 0;
+    return staging_bytes(mx, c.vc ? vision_.stage_slot() : 0);
   };
   std::vector<size_t> kv_all(ng, 0);
   for (uint32_t x = 0; x < nkv; x++) kv_all[kv_g_[x]] += kv_blocks_for(x, kv_level(x, kv_pages_, kv_res_));

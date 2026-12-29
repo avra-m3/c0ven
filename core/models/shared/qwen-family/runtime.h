@@ -267,7 +267,7 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void record_prompt_attention(const PromptGemm &gemm, const Layer &layer, PromptCard *peer, PromptAttention &attn);
   enum Idle { idleA, idleB };
   void load_exchanges(Card &card);
-  void load_prompt(Card &card);
+  void load_prompt(Card &card, const Vision &contract);
   void record_passes();
 
   void wait_commit();  // until the last commit has run
@@ -302,7 +302,6 @@ class Runtime : public engine::Model, private MtpPasses, private DflashPasses, p
   void record_df(Card &card, uint32_t width, bool block, uint32_t head_width = 0);
   // Upload the encoder's device weights and bind the prompt regions at load and wake.
   void load_vision(Transition *tx);
-  void vision_slots();
   // Each image block of the slot's prompt that meets cells pos0 .. pos0 + n - 1 into pembed_, from row row0
   // (vision.cpp).
   void place_images(uint32_t slot, uint32_t pos0, uint32_t n, uint32_t row0);

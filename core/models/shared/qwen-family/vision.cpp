@@ -129,7 +129,8 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape
     // The largest image the regions hold, on every card.
     std::vector<const uint64_t *> region_bytes;
     for (const auto &b : bindings) region_bytes.push_back(b.sizes);
-    const uint32_t W = image_windows(s, std::min(kTokensMax, chunk - 2), C, region_bytes.data());
+    const uint32_t W = old ? old->source.limit()
+                           : image_windows(s, std::min(kTokensMax, chunk - 2), C, region_bytes.data());
     if (!W) throw std::runtime_error("the prompt regions hold no image");
     vmax_tokens_ = W;
     vpix_ = static_cast<uint8_t *>(rt.alloc_host((size_t)s.patches() * W * s.patch_bytes() * kFramesMax));
@@ -137,7 +138,7 @@ void Vision::load(const Options &opt, uint32_t chunk, uint32_t width, ImageShape
     if (old && old->source.venc_slot_ >= 0) {
       venc_slot_ = old->source.venc_slot_;
       venc_index_ = old->source.venc_index_;
-      std::memcpy(venc_, old->source.venc_, size_t(std::min(W, old->source.limit())) * s.out * 4);
+      std::memcpy(venc_, old->source.venc_, size_t(W) * s.out * 4);
     }
     vcount_ = static_cast<uint32_t *>(rt.alloc_host(64 * C));
     if (C > 1 && !p2p_) {
@@ -281,14 +282,16 @@ void Vision::bind_regions(const VisionBinding &b) const {
     throw std::runtime_error("the prompt regions no longer hold the largest image");
 }
 
-void Vision::bind_slots(ze::Runtime &rt, VisionCard &card, uint8_t *stage, uint64_t slot_bytes) const {
-  if (stage && slot_bytes >= weights_.largest()) {
-    card.slot[0] = stage;
-    card.slot[1] = stage + slot_bytes;
-  } else {
-    for (auto &s : card.slot)
-      if (!s) s = static_cast<uint8_t *>(rt.alloc_device(card.dev, weights_.largest()));
-  }
+uint64_t Vision::stage_slot() const {
+  // Size the same three kinds of stage as pack(), before the expert cache is chosen.
+  const uint64_t merged = shape_.merged();
+  return std::max(layer_offsets(shape_).bytes, align256(2 * merged * std::max<uint64_t>(merged, shape_.out)));
+}
+
+void Vision::bind_slots(VisionCard &card, uint8_t *stage, uint64_t slot_bytes) const {
+  if (!stage || slot_bytes < weights_.largest()) throw std::logic_error("undersized vision staging");
+  card.slot[0] = stage;
+  card.slot[1] = stage + slot_bytes;
 }
 
 void Vision::encode(const Image &im, float *out, ze::Library &lib, Pool &pool) {

@@ -10,13 +10,20 @@
 
 namespace engine::qwen_family {
 
+// Vision and prompt experts run at different times. Both need two slots; only
+// the expert kernels can read through the file-format tail.
+inline uint64_t staging_bytes(uint64_t experts, uint64_t vision) {
+  return 2 * std::max(experts, vision) + (experts ? QUANT_FILE_PAD : 0);
+}
+
 struct ExpertBudget {
   uint32_t experts;
   uint64_t per_set, stage_per_expert;  // staging in the largest layer, zero without prompt chunks
+  uint64_t vision = 0;
 
   uint64_t required(uint64_t cached) const {
     const uint64_t slot = (experts - cached) * stage_per_expert;
-    return cached * per_set + (slot ? 2 * slot + QUANT_FILE_PAD : 0);
+    return cached * per_set + staging_bytes(slot, vision);
   }
 
   uint32_t fit(uint64_t budget, int limit) const {

@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "models/shared/qwen-family/card.h"
+#include "models/shared/qwen-family/expert_budget.h"
 #include "models/shared/qwen-family/prompt_events.h"
 
 namespace engine::qwen_family {
@@ -40,8 +41,13 @@ void Runtime::record_prompt_copy(Card &card) {
     P.stage_slot = std::max<uint64_t>(P.stage_slot, hl.pieces.size() * hl.slices[card.c].layout.slot_bytes);
     if (!warm_hl && !hl.pieces.empty()) warm_hl = &hl;
   }
+  const auto vision = card.vc ? vision_.stage_slot() : 0;
+  const auto stage_bytes = staging_bytes(P.stage_slot, vision);
   if (P.stage_slot)
-    P.stage = static_cast<uint8_t *>(rt_->alloc_device_mapped(card.dev, 2 * P.stage_slot + QUANT_FILE_PAD, P.stage_cpu));
+    P.stage = static_cast<uint8_t *>(rt_->alloc_device_mapped(card.dev, stage_bytes, P.stage_cpu));
+  else if (vision)
+    P.stage = static_cast<uint8_t *>(rt_->alloc_usm(card.dev, stage_bytes));
+  if (card.vc) vision_.bind_slots(*card.vc, P.stage, std::max(P.stage_slot, vision));
   if (P.stage_map.empty()) {
     P.stage_map.assign(shape_.layers, nullptr);
     for (uint32_t l = card.l0; l < card.l1; l++)
