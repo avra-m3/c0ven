@@ -975,12 +975,13 @@ def _model(label: str, path: Path, profile: str, digests: fixtures.Digests) -> N
         family = select.family(arch, width)
     except (OSError, ValueError, IndexError) as exc:
         raise Stop(f"{label}: cannot read GGUF {path}: {exc}") from exc
-    expected = ("qwen4", 2048) if profile == "qwen4" else ("qwen4exp", 2560)
+    spec = check_cases.profile_for(profile)
+    expected = (spec.implementation, spec.width)
     if (family, width) != expected:
         raise Stop(f"{label}: expected {profile} at {path}, got {arch} with embedding length {width}")
     if not table.shard_paths or path != table.shard_paths[0]:
         raise Stop(f"{label}: expected the first GGUF shard at {path}")
-    prefix = "qwen4/" if profile == "qwen4" else ""
+    prefix = spec.prefix
     files = fixtures.downloads()["files"]
     for shard in table.shard_paths:
         entry = files.get(prefix + shard.name)
@@ -991,14 +992,14 @@ def _model(label: str, path: Path, profile: str, digests: fixtures.Digests) -> N
 
 def _quantization(profile: str, model: Path) -> str:
     """The pinned check quantization named by the selected model's published shard."""
-    if profile == "flash-next":
-        if "IQ3_S" not in model.name:
-            raise Stop(f"unsupported check model: {profile} {model.name}")
-        return "IQ3_S"
-    for quant in ("UD-Q4_K_XL", "UD-Q6_K_XL"):
-        if quant in model.name:
-            return quant
-    raise Stop(f"unsupported check model: {profile} {model.name}")
+    try:
+        spec = check_cases.profile_for(profile)
+    except ValueError as exc:
+        raise Stop(str(exc)) from exc
+    matches = [quant for quant in spec.quants if quant in model.name]
+    if len(matches) != 1:
+        raise Stop(f"unsupported check model: {profile} {model.name}")
+    return matches[0]
 
 
 def check_blockers(profile: str, quantization: str, *, no_served: bool = False) -> list[str]:
@@ -1014,7 +1015,7 @@ def _draft_pins(profile: str, kind: str) -> dict[str, tuple[int, str]]:
     data = fixtures.downloads()
     if kind == "mtp":
         return fixtures.mtp_pins(data["mtp"][profile])
-    prefix = "qwen4/" if profile == "qwen4" else ""
+    prefix = check_cases.profile_for(profile).prefix
     files = data["files"]
     if kind == "dflash":
         prefix += "dflash/"
@@ -1261,15 +1262,17 @@ class Check:
             digests = digests or fixtures.Digests(self.args.identities)
             self._test_inputs(digests)
             quant = _quantization(self.args.test_profile, self.args.model)
+            if self.qwen4:
+                self.test_env["QWEN4_API_QUANT"] = quant
             if blockers := check_blockers(self.args.test_profile, quant, no_served=self.args.no_served):
                 raise Stop("; ".join(blockers))
             repo = self.b / "reference"
             names = ["kl-set.jsonl", "prompts.jsonl", "messages.jsonl"]
-            if self.qwen4:
-                names.append("qwen4-kl-base-bf16.bin")
+            spec = check_cases.profile_for(self.args.test_profile, quant)
+            if spec.bundled:
+                names.append(spec.kl_base)
             else:
-                name = "kl-base-bf16.bin"
-                fixtures.verify(self.ref_dir, digests, pins={name: PINS[name]})
+                fixtures.verify(self.ref_dir, digests, pins={spec.kl_base: PINS[spec.kl_base]})
             fixtures.verify(repo, digests, pins={name: PINS[name] for name in names})
             long_root = self.ref_dir / "long"
             if (long_root / "long-set.jsonl").exists() or (
@@ -1957,7 +1960,8 @@ class Check:
         model_var = "QWEN4_35B_GGUF" if self.qwen4 else "FLASH_MODEL"
         env = self._gpu_env() | {model_var: str(self.args.model)}
         test = "qwen4_kl_test" if self.qwen4 else "kl_test"
-        base = self.b / "reference/qwen4-kl-base-bf16.bin" if self.qwen4 else self.ref_dir / "kl-base-bf16.bin"
+        spec = check_cases.profile_for(self.args.test_profile)
+        base = (self.b / "reference" if spec.bundled else self.ref_dir) / spec.kl_base
         root = self.out.parent if self.pieces else self.out
         dumps = {arm: root / f"{prefix}-{arm}.bin" for arm in "AB"}
         for arm, dump in dumps.items():
@@ -2232,7 +2236,7 @@ def main() -> None:
     p.add_argument("--identities", type=Path, help="trusted cache from tools.check_fetch or tools.fixtures verify")
     p.add_argument("--out", type=Path, required=True, help="directory for results.jsonl, summary.md and the logs")
     p.add_argument(
-        "--test-profile", choices=("flash-next", "qwen4"), default="flash-next", help="which model tests to run"
+        "--test-profile", choices=tuple(check_cases.PROFILES), default="flash-next", help="which model tests to run"
     )
     p.add_argument("--qwen4-dflash-dir", type=Path, help="DFlash directory for Qwen4 CTests (QWEN4_DFLASH_DIR)")
     p.add_argument("--qwen4-mtp-dir", type=Path, help="flat MTP directory for Qwen4 CTests (QWEN4_MTP_DIR)")

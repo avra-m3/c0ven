@@ -26,6 +26,7 @@ from engine.models.qwen4exp.draft import (
 )
 from engine.models.qwen4exp.tensors import Category, FileTensor, LayerKind, TensorTable, from_gguf_cached
 from engine.models.qwen_checkpoint import checkpoint, router_width
+from engine.models.shared.banks import BankLayout, ExpertBank
 from engine.models.shared.dflash import DflashTensors, find_dflash_dir
 from engine.models.shared.groups import group_of_card, page_classes_of, plan_groups
 from engine.models.shared.open_config import build_open_config
@@ -34,6 +35,16 @@ from engine.safetensors import is_safetensors
 CPU_WORKERS = 16
 """One per core of the test machine's 7945HX (DESIGN.md, section 9): the count when the host is not read (the mock and
 the reference)."""
+
+
+def family(architecture: str, embedding_length: object) -> str:
+    """Return the implementation name; reject a non-integer width for the shared GGUF identifier."""
+    if architecture == "qwen4exp" and embedding_length is not None:
+        if type(embedding_length) is not int:
+            raise ValueError("qwen4exp.embedding_length is not an integer")
+        if embedding_length == 2048:
+            return "qwen4"
+    return architecture
 
 
 _RULES: list[tuple[re.Pattern[str], SplitKind]] = [
@@ -305,27 +316,39 @@ def model_memory(
         raise ValueError(f"the engine runs on 1 to {MAX_CARDS} cards, not {cards}")
     arch = table.architecture
     used = table.field(f"{arch}.expert_used_count")
-    width = table.field(f"{arch}.embedding_length")
+    width = _int(table, f"{arch}.embedding_length")
+    hidden = _int(table, f"{arch}.expert_feed_forward_length")
     count = router_width(table.field(f"{arch}.expert_count"), used, table.layers)
     assert isinstance(used, int)  # checked by router_width
-    for tensor in table.tensors:
-        if tensor.name.endswith(".ffn_gate_inp.weight") and tensor.shape != (width, count):
-            raise ValueError(f"{tensor.name} disagrees with embedding_length or expert_count")
-        if tensor.category is Category.EXPERTS and (len(tensor.shape) != 3 or tensor.shape[-1] != count):
-            raise ValueError(f"{tensor.name} disagrees with expert_count")
+    by_name = table.by_name()
+    target = tuple(ExpertBank(i, i, count, used, width, hidden, width) for i in range(table.layers))
+    for bank in target:
+        prefix = f"blk.{bank.layer}.ffn_"
+        for suffix, expected in (
+            ("gate_inp", (bank.inputs, bank.experts)),
+            ("gate_exps", (bank.inputs, bank.hidden, bank.experts)),
+            ("up_exps", (bank.inputs, bank.hidden, bank.experts)),
+            ("down_exps", (bank.hidden, bank.outputs, bank.experts)),
+        ):
+            name = prefix + suffix + ".weight"
+            if name not in by_name or by_name[name].shape != expected:
+                raise ValueError(f"{name} disagrees with embedding_length, expert width or expert_count")
+    draft_banks: tuple[ExpertBank, ...] = ()
     head = 0
     if any(name.startswith("mtp.") for name in shapes):
         router = shapes.get("mtp.layers.0.mlp.gate.weight", ())
         if len(router) != 2 or router[1] != width:
             raise ValueError(f"MTP needs a router of embedding width {width}; the head gives {router}")
         head = router_width(router[0], used, 1)
+        ff, _ = shapes["mtp.layers.0.mlp.shared_expert.gate_proj.weight"]
+        draft_banks = (ExpertBank(table.layers, 0, head, used, width, ff, width),)
+    banks = BankLayout(target, tuple(range(table.layers + 1)), draft_banks)
     # Extra prompt logits, count/base/cursor, two tile lists and three maps per layer beyond the reference budget.
     extra = max(0, count - working_experts) * ((PROMPT_CHUNK + 3 + 3 * table.layers) * F32 + 2 * 16)
     # The target and MTP share STEP_MAX_ROWS of decode logits.
     extra += max(0, max(count, head) - working_experts) * 16 * F32
     expert_total = table.bytes_of(Category.EXPERTS)
     # Each rank stages at most one expert during prompt. Decode can borrow one lease per row and route.
-    by_name = table.by_name()
     host_sizes = tuple(
         sum(by_name[f"blk.{layer}.ffn_{matrix}_exps.weight"].nbytes for matrix in ("gate", "up", "down")) // count
         for layer in range(table.layers)
@@ -333,7 +356,7 @@ def model_memory(
     # Three unaligned O_DIRECT spans, one promotion slot and two banks of swap pieces.
     disk_slot = -(-max(host_sizes) // 4096) * 4096 + 6 * 4096
     disk_ring = (max(16 * used, cards) + 1 + 2 * 64) * disk_slot
-    experts = table.layers * count
+    experts = banks.offsets[-1]
     kinds = table.layer_kinds()
     attention = kinds.count(LayerKind.ATTENTION)
     kv_values, key_values = _widths(table)
@@ -415,6 +438,7 @@ def model_memory(
             draft_per_card=draft_per_card(shapes, cards, mtp_expert_bytes=mtp_expert_bytes),
             working_per_card=CORE_RESERVE + working[cards] + extra,
             layers=table.layers,
+            banks=banks,
             experts=experts,
             expert_bytes=expert_total // experts,
             layer_expert_bytes=host_sizes,
@@ -503,6 +527,7 @@ def model_memory(
         draft_per_card=max(card_draft),
         working_per_card=max(card_working),
         layers=table.layers,
+        banks=banks,
         experts=experts,
         expert_bytes=expert_total // experts,
         layer_expert_bytes=host_sizes,

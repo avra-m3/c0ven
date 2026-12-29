@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <future>
 #include <stdexcept>
@@ -13,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "models/shared/banks.h"
 #include "models/shared/expert_residency.h"
 
 namespace engine::shared {
@@ -24,17 +26,71 @@ class ExpertMovement {
   ~ExpertMovement() { drain(); }
   void start_swap(auto job) { start(swap_, std::move(job)); }
   void start_move(auto job) { start(move_, std::move(job)); }
-  void join_swap() { if (swap_.valid()) swap_.get(); }
-  void join_move() { if (move_.valid()) move_.get(); }
+  void join_swap(auto discard) {
+    require_valid();
+    try {
+      if (swap_.valid()) swap_.get();
+    } catch (...) {
+      discard();
+      throw;
+    }
+  }
+  void join_swap() { join_swap([] {}); }
+  void join_move() {
+    if (move_.valid()) critical([&] { move_.get(); });
+  }
+
+  // A submission may fail after an earlier rank started reading its source. Keep that source
+  // alive through every wait. The wait hook owns the driver's stuck-queue policy.
+  static void transfer(size_t ranks, auto submit, auto wait) {
+    std::exception_ptr error;
+    try {
+      submit();
+    } catch (...) {
+      error = std::current_exception();
+    }
+    for (size_t i = 0; i < ranks; ++i) {
+      try {
+        wait(i);
+      } catch (...) {
+        if (!error) error = std::current_exception();
+      }
+    }
+    if (error) std::rethrow_exception(error);
+  }
+
+  // Only between steps. A failed write can leave a live slot half overwritten: keep the
+  // previous map for teardown but never let a new step address it.
+  void publish(size_t ranks, auto submit, auto wait, auto commit) {
+    critical([&] {
+      transfer(ranks, std::move(submit), std::move(wait));
+      commit();
+    });
+  }
+  void require_valid() const {
+    if (failed_) throw std::runtime_error("expert transfer failed; reopen the model");
+  }
   bool ready() const;
   bool has_swap() const { return swap_.valid(); }
   void drain() noexcept;  // before releasing any worker input, including on a failed open
 
  private:
+  bool failed_ = false;
   std::future<void> swap_, move_;
-  static void start(std::future<void> &lane, auto job) {
+  // A published host view still points into staging until the move completes.
+  // A failed launch or move must never look like an empty, successful lane.
+  void critical(auto action) {
+    require_valid();
+    try {
+      action();
+    } catch (...) {
+      failed_ = true;
+      throw;
+    }
+  }
+  void start(std::future<void> &lane, auto &&job) {
     if (lane.valid()) throw std::logic_error("expert movement job not joined");
-    lane = std::async(std::launch::async, std::move(job));
+    critical([&] { lane = std::async(std::launch::async, std::move(job)); });
   }
 };
 
@@ -70,7 +126,7 @@ struct SlotMove {
   uint32_t to;
 };
 
-// Per-layer residency view shared across eviction, refill and swap planners.
+// Per-bank residency view. The layer in a choice is its index in execution order, never a checkpoint ID.
 // Invariants: `slot_of.size() == experts`; entries are -1 (uncached) or unique slot indices in [0, capacity);
 // `group < ngroups`; `uncached` lists expert IDs with `slot_of[e] < 0` (used by plan_cache_refills).
 struct LayerSlots {
@@ -80,7 +136,8 @@ struct LayerSlots {
   std::span<const uint32_t> uncached = {};
 };
 
-// Accumulate decode routing weights for one layer into [layer * experts + id].
+// Counts are indexed by bank then local ID. The uniform adapter also accepts a partial last table.
+void note_routing_ids(std::span<float> use, BankRange bank, const int32_t *ids, uint32_t n, float weight);
 void note_routing_ids(std::span<float> use, uint32_t layer, uint32_t experts, const int32_t *ids, uint32_t n,
                       float weight);
 
@@ -90,7 +147,7 @@ void decay_routing(std::span<float> use, SwapPolicy policy = {});
 // Pick up to `max_swaps` (in, out) pairs across all layers where the hottest uncached expert beats the coldest
 // cached expert under `policy`, ordered by descending score margin (stable tie-break by layer/id).
 // With tiers, also match disk to vacant host candidates. An ID participates in at most one exchange per round.
-std::vector<SwapChoice> choose_swaps(uint32_t layers, uint32_t experts, std::span<const float> use,
+std::vector<SwapChoice> choose_swaps(BankRows banks, std::span<const float> use,
                                      std::span<const LayerSlots> state, uint32_t max_swaps, SwapPolicy policy = {},
                                      std::span<const uint8_t> eligible_in = {},
                                      std::span<const ExpertTier> tiers = {});
@@ -98,24 +155,47 @@ std::vector<SwapChoice> choose_swaps(uint32_t layers, uint32_t experts, std::spa
 // Choose which layers give up `want_blocks[g]` dynamic VM blocks in each group `g` by evicting the coldest
 // cached experts first (ties break to the layer keeping more cached experts).
 // `slots_for(layer, blocks)` returns how many cache slots `layer` holds at `blocks`.
-std::vector<EvictChoice> plan_cache_eviction(uint32_t experts, std::span<const size_t> want_blocks,
+std::vector<EvictChoice> plan_cache_eviction(BankRows banks, std::span<const size_t> want_blocks,
                                              std::span<const float> use, std::span<const LayerSlots> state,
                                              const std::function<uint32_t(uint32_t, size_t)> &slots_for);
 
 // Choose up to `max_refills` hottest uncached experts to move back into empty cache slots or newly mapped
 // spare blocks (finding the minimum multi-block jump in `spare_blocks[g]` when one block yields no new slot).
-std::vector<RefillChoice> plan_cache_refills(uint32_t experts, std::span<const size_t> spare_blocks,
+std::vector<RefillChoice> plan_cache_refills(BankRows banks, std::span<const size_t> spare_blocks,
                                              std::span<const float> use, std::span<const LayerSlots> state,
                                              const std::function<uint32_t(uint32_t, size_t)> &slots_for,
                                              uint32_t max_refills);
+
+// Uniform adapters for callers that have only a layer count and expert width.
+inline auto choose_swaps(uint32_t layers, uint32_t experts, std::span<const float> use,
+                         std::span<const LayerSlots> state, uint32_t max_swaps, SwapPolicy policy = {},
+                         std::span<const uint8_t> eligible_in = {}, std::span<const ExpertTier> tiers = {}) {
+  return choose_swaps({layers, experts}, use, state, max_swaps, policy, eligible_in, tiers);
+}
+
+inline auto plan_cache_eviction(uint32_t experts, std::span<const size_t> want_blocks,
+                                std::span<const float> use, std::span<const LayerSlots> state,
+                                const std::function<uint32_t(uint32_t, size_t)> &slots_for) {
+  return plan_cache_eviction({state.size(), experts}, want_blocks, use, state, slots_for);
+}
+
+inline auto plan_cache_refills(uint32_t experts, std::span<const size_t> spare_blocks,
+                               std::span<const float> use, std::span<const LayerSlots> state,
+                               const std::function<uint32_t(uint32_t, size_t)> &slots_for, uint32_t max_refills) {
+  return plan_cache_refills({state.size(), experts}, spare_blocks, use, state, slots_for, max_refills);
+}
 
 // Compute device-to-device cache slot copies that compact surviving cached experts into [0, new_slots) before
 // unmapping the tail blocks of a layer's cache. Returns each moved expert's ID alongside its source and dest slots.
 std::vector<SlotMove> compact_evicted_slots(uint32_t old_slots, uint32_t new_slots, std::span<const int32_t> slot_of,
                                             std::span<const uint32_t> victims);
 
-
 struct SwapTables {
+  // Spans borrow slot_of. Moving transfers its storage, copying would leave dangling views.
+  SwapTables() = default;
+  SwapTables(SwapTables &&) = default;
+  SwapTables &operator=(SwapTables &&) = default;
+
   std::vector<int32_t> slot_of;
   std::vector<uint8_t> eligible_in;
   std::vector<ExpertTier> tiers;
@@ -126,15 +206,15 @@ struct SwapTables {
 // Build dense slot_of spans, LayerSlots views, and eligible_in mask (host-tier experts only) from a model's residency
 // callback `entry(layer, expert) -> std::pair<ExpertTier, int32_t>`.
 template <class EntryFn>
-SwapTables build_swap_tables(uint32_t layers, uint32_t experts, EntryFn &&entry) {
+SwapTables build_swap_tables(BankRows banks, EntryFn &&entry) {
   SwapTables out;
-  out.slot_of.assign(size_t(layers) * experts, -1);
-  out.eligible_in.assign(size_t(layers) * experts, 0);
-  out.tiers.resize(size_t(layers) * experts);
-  out.spans.resize(layers);
-  out.state.resize(layers);
-  for (uint32_t l = 0; l < layers; ++l) {
-    const size_t base = size_t(l) * experts;
+  out.slot_of.assign(banks.experts(), -1);
+  out.eligible_in.assign(banks.experts(), 0);
+  out.tiers.resize(banks.experts());
+  out.spans.resize(banks.size());
+  out.state.resize(banks.size());
+  for (uint32_t l = 0; l < banks.size(); ++l) {
+    const auto [base, experts] = banks.range(l);
     for (uint32_t e = 0; e < experts; ++e) {
       const auto [tier, slot] = entry(l, e);
       out.tiers[base + e] = tier;
@@ -147,6 +227,11 @@ SwapTables build_swap_tables(uint32_t layers, uint32_t experts, EntryFn &&entry)
     out.state[l] = LayerSlots{0, 0, out.spans[l], {}};
   }
   return out;
+}
+
+template <class EntryFn>
+SwapTables build_swap_tables(uint32_t layers, uint32_t experts, EntryFn &&entry) {
+  return build_swap_tables({layers, experts}, std::forward<EntryFn>(entry));
 }
 
 }  // namespace engine::shared

@@ -71,6 +71,81 @@ void check_tiles(ze::Runtime &rt, ze::Library &lib, ze::List &list) {
   rt.free(src);
 }
 
+// Replay the same three bands over a full bucket, a partial middle band and an empty split.
+void check_packed(ze::Runtime &rt, ze::Library &lib, bool bf) {
+  constexpr uint32_t rows = 384, band_rows = 128;
+  const uint32_t N = bf ? 324 : 2560, K = bf ? 10240 : 320, pitch = bf ? 336 : N;
+  const uint32_t yh = bf ? 0 : 1, bytes = rows * pitch * (bf ? 4 : 2);
+  const char *mod = bf ? "gemm_bf16" : "gemm_f16";
+  auto host = [&](size_t n) { return static_cast<uint16_t *>(rt.alloc_host(2 * n, 64)); };
+  auto *live = static_cast<uint32_t *>(rt.alloc_host(4));
+  auto *x = host(rows * K), *w = host(N * K), *ref = host(bytes / 2), *y = host(bytes / 2);
+  auto *peer = bf ? nullptr : host(bytes / 2);
+  auto *wp = rt.alloc_device(0, ((N + 7) / 8 * 8) * K * 2);
+  auto *xp = rt.alloc_device(0, band_rows * K * 2);
+  std::mt19937 rng(72);
+  auto sample = [&] {
+    float v = (int(rng() % 15) - 7) / 16.0f;
+    return bf ? to_bf16(v) : ggml_fp32_to_fp16(v);
+  };
+  std::generate_n(w, N * K, sample);
+  auto pack = lib.get(0, mod, "pack_gemm");
+  for (uint32_t col_band : {0u, 4u}) {
+    const uint32_t y2_r0 = bf ? 0u : rows / 3, y2_r1 = bf ? 0u : (2 * rows) / 3 + 1;
+    ze::List list(rt, 0, ze::List::regular);
+    uint16_t *none = nullptr;
+    list.launch(lib.get(0, mod, "gemm"), {w, N, K, K, x, K, live, ref, pitch, yh, 0u, 1.0f, none, 0u, 0u, 0u},
+                (N + 127) / 128, rows / 64, 1, 64);
+    list.launch(pack, {w, N, K, K, live, 0u, 1u, wp}, (K + 127) / 128, (N + 7) / 8, 1, 64);
+    for (uint32_t first = 0; first < rows; first += band_rows) {
+      list.launch(pack, {x, band_rows, K, K, live, first, 0u, xp}, (K + 127) / 128, band_rows / 8, 1, 64);
+      list.launch(lib.get(0, mod, "gemm_packed"),
+                  {wp, xp, N, K, live, first, band_rows, y, pitch, yh, peer, col_band, y2_r0, y2_r1},
+                  (N + 127) / 128, 1, 1, 128);
+    }
+    list.close();
+    for (uint32_t count : {rows, band_rows + 7, band_rows, 0u}) {
+      *live = count;
+      std::generate_n(x, count * K, sample);
+      std::fill(x + count * K, x + rows * K, 0xffff);
+      std::memset(ref, 0xff, bytes);
+      std::memset(y, 0xff, bytes);
+      if (peer) std::memset(peer, 0xa5, bytes);
+      list.execute();
+      list.synchronize();
+      EXPECT(!std::memcmp(y, ref, bytes), "%s packed differs at live=%u band=%u", mod, count, col_band);
+      if (peer) {
+        for (uint32_t t = 0; t < rows; t++) {
+          const size_t off = (size_t)t * pitch;
+          if (t >= y2_r0 && t < y2_r1 && t < count)
+            EXPECT(!std::memcmp(peer + off, ref + off, (size_t)N * 2), "%s packed peer row %u live=%u", mod, t, count);
+          else
+            for (uint32_t col = 0; col < N; col++)
+              EXPECT(peer[off + col] == 0xa5a5, "%s packed peer wrote outside window row %u col %u", mod, t, col);
+        }
+      }
+      for (uint32_t t = 0; t < count; t++) {
+        const uint32_t col = t * 17 % N;
+        double sum = 0;
+        auto read = [&](uint16_t v) { return bf ? from_bf16(v) : ggml_fp16_to_fp32(v); };
+        for (uint32_t k = 0; k < K; k++) sum += read(x[t * K + k]) * read(w[col * K + k]);
+        const uint32_t i = t * pitch + col;
+        EXPECT(bf ? reinterpret_cast<float *>(y)[i] == sum : y[i] == ggml_fp32_to_fp16(float(sum)),
+               "%s packed row %u column %u", mod, t, col);
+      }
+      std::printf("%s packed live %u band %u: exact, padding intact\n", mod, count, col_band);
+    }
+  }
+  rt.free(xp);
+  rt.free(wp);
+  if (peer) rt.free(peer);
+  rt.free(y);
+  rt.free(ref);
+  rt.free(w);
+  rt.free(x);
+  rt.free(live);
+}
+
 }  // namespace
 
 int main() {
@@ -79,6 +154,10 @@ int main() {
   ze::Library lib(rt);
   const uint32_t card = 0;
   ze::List L(rt, card, ze::List::immediate);
+  if (lib.arch(card).prefer_packed_gemm) {
+    check_packed(rt, lib, false);
+    check_packed(rt, lib, true);
+  }
   if (lib.has_module(card, "xmx_tiles_test")) check_tiles(rt, lib, L);
   std::mt19937 rng(7);
   std::normal_distribution<float> normal(0.0f, 1.0f);

@@ -42,7 +42,7 @@ void require(bool ok, const std::string &what) {
 using Continuation = std::array<int32_t, 8>;
 
 struct WriterCheck {
-  size_t solo_prompt, packed;
+  size_t solo_prompt, packed, decoded;
   Continuation packed_tokens, decode_tokens;
   bool cells, gdp, logits = false;
 };
@@ -96,7 +96,17 @@ struct Trace {
     };
     for (const auto &[a, b] : comparisons)
       require(equal(a, b), "logits differ at rows " + std::to_string(a) + " and " + std::to_string(b));
-    if (writer) writer->logits = equal(writer->solo_prompt, writer->packed);
+    if (!writer) return;
+    writer->logits = equal(writer->solo_prompt, writer->packed);
+    // The two histories still match at their first disagreement.
+    for (size_t i = 0; i < writer->packed_tokens.size(); ++i) {
+      const auto a = writer->packed_tokens[i], b = writer->decode_tokens[i];
+      if (a == b) continue;
+      const auto &p = logits.at(writer->packed + i), &d = logits.at(writer->decoded + i);
+      std::fprintf(stderr, "Nano writer offset %zu: logit[%d] - logit[%d] packed=%.9g decode=%.9g\n",
+                   i, a, b, p.at(a) - p.at(b), d.at(a) - d.at(b));
+      break;
+    }
   }
 };
 
@@ -312,7 +322,7 @@ WriterCheck packed_writer(Model &m, Trace &trace) {
   const auto writer = trace.record(m.prompt_runs(packed, 2), 2) + 1;
   const bool same_cells = nemochonk::target_cells(m, 1) == cells;
   const bool same_gdp = cp.save(1, prefix + 1) == after;
-  return {solo, writer, greedy(writer), decoded, same_cells, same_gdp};
+  return {solo, writer, decode, greedy(writer), decoded, same_cells, same_gdp};
 }
 
 // Isolate the attention sum from the rest of the model. Keep the schedule and
@@ -490,6 +500,7 @@ LoadInfo check_model(Model &model, const Options &opt) {
   const auto info = model.info();
   require(info.cards == opt.max_cards && info.vocab == 262144 && model.prompt_chunk() == opt.prompt_chunk,
           "unexpected Nano configuration");
+  require(!opt.hugetlb_arena || info.arena_huge_bytes >= info.arena_bytes, "incomplete arena backing");
   for (uint32_t i = 0; i < info.cards; ++i) require(info.device_bytes[i] != 0, "empty card");
   return info;
 }
@@ -1163,6 +1174,12 @@ void histories(Model &m, Trace &trace, const char *path) {
 int main(int argc, char **argv) try {
   require(argc >= 3 && argc <= 6, "usage: nemochonk_slots MODEL_DIR PROFILE [cards [mtp|share|dflash DIR|long-tokens.bin [window-slots]]]");
   engine::Options opt;
+  if (const char *pieces = std::getenv("NANO_TEST_ARENA_PIECES")) {
+    const auto n = std::stoul(pieces);
+    require(n <= UINT32_MAX, "invalid arena piece count");
+    opt.arena_huge_pieces = uint32_t(n);
+    opt.hugetlb_arena = n != 0;
+  }
   if (std::getenv("NANO_TEST_CHECKPOINT_HUGE")) {
     opt.checkpoint_huge_bytes = 1ull << 30;
     opt.huge_fallback_bytes = 0;
@@ -1181,18 +1198,30 @@ int main(int argc, char **argv) try {
     opt.adapt_swaps = opt.share_kv = true;
     opt.draft_dir = argv[1];
     auto model = nemochonk::open(engine::SafetensorsSource(argv[1]), opt);
+    const auto opened = check_model(*model, opt);
+    require(model->drafter(), "missing NextN head");
     const auto initial = model->experts_cached();
     model->swap_round(64, engine::SwapMode::idle);
     model->kv_need(model->kv_pages());
     const auto full = model->experts_cached();
     require(full < initial, "need a profile with enough host experts to lend KV blocks");
     model->kv_need(0);
-    require(model->swap_round(64, engine::SwapMode::idle) > 0, "released KV did not return to experts");
-    const auto budget = model->info().expert_budget[0];
+    // The first round schedules uploads into the released blocks. The next publishes them.
+    model->swap_round(64, engine::SwapMode::idle);
+    require(model->experts_cached() == full, "published a pending refill");
+    const auto applied = model->swap_round(64, engine::SwapMode::idle);
+    require(applied > 0, "released KV did not return to experts");
+    const auto before = model->info();
     model->sleep();
     model->wake();
-    require(model->info().expert_budget[0] == budget, "wake counted borrowed KV as expert budget");
+    const auto after = check_model(*model, opt);
+    for (uint32_t c = 0; c < opened.cards; ++c) {
+      require(before.expert_budget[c] == opened.expert_budget[c], "refill changed expert budget");
+      require(after.expert_budget[c] == before.expert_budget[c], "wake counted borrowed KV as expert budget");
+    }
     require(model->experts_cached() == initial, "wake changed cache capacity");
+    std::printf("Nano KV sharing: %u cached, %u with full KV, %u refills, %u after wake\n", initial, full, applied,
+                model->experts_cached());
     return 0;
   }
   if (argc == 6 && std::string(argv[4]) == "dflash") {

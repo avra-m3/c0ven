@@ -47,6 +47,7 @@ class Misses {
   struct Pending;
   CpuExperts &cpu_;
   DiskBacking &backing_;
+  const CpuProduct whole_, half_;
   bool split_host_ = false;
   std::unique_ptr<Pending> pending_;
   SerialWorker<MissStats> worker_;

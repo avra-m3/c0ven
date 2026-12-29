@@ -22,10 +22,10 @@ void DflashRecorder::record(ze::List &L, DflashCardBuffers &D, uint32_t W, bool 
   uint16_t *no_yb = nullptr;
   auto bf16mv = [&](const uint16_t *Wt, uint32_t rows, uint32_t K, const uint16_t *xb, float *y,
                     ze_event_handle_t signal = nullptr) {
-    if (trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
-    const uint32_t split = K % 64 ? 2u : 4u;
-    L.launch(common("mv_xmx_bf16"), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, split, no_yb},
-             (rows + 15) / 16, 1, 1, 16 * split, 1, 1, signal);
+    const auto mv = kernel_layout::select_mv_xmx(lib.arch(device), rows, K, K % 64 ? 2u : 4u);
+    if (trace) L.label(std::string(mv.entry) + " " + std::to_string(rows) + "x" + std::to_string(K));
+    L.launch(common(mv.entry), {Wt, rows, K, K, xb, nrows, y, rows, zero, one, rows, mv.ksplit, no_yb},
+             mv.groups_n(rows), 1, 1, mv.local_x, 1, 1, signal);
   };
   if (!block) {
     // The context: fc and its norm, then each layer's keys and values of it (the layers' inputs never see it).
@@ -86,8 +86,9 @@ void DflashRecorder::record(ze::List &L, DflashCardBuffers &D, uint32_t W, bool 
     // Context has finished. Its E-wide scratch holds the narrower projected rows.
     const uint32_t rank = shape.selector_rank;
     L.launch(common("to_bf16_rows"), {D.hn, E, E, &pl->nhead, D.xb}, E / 64, W, 1, 64);
-    L.launch(common("mv_xmx_bf16"), {D.projection, rank, E, E, D.xb, &pl->nhead, D.ctx, rank, zero, one,
-                                      rank, 4u, no_yb}, (rank + 15) / 16, 1, 1, 64);
+    const auto proj = kernel_layout::select_mv_xmx(lib.arch(device), rank, E, 4u);
+    L.launch(common(proj.entry), {D.projection, rank, E, E, D.xb, &pl->nhead, D.ctx, rank, zero, one,
+                                  rank, proj.ksplit, no_yb}, proj.groups_n(rank), 1, 1, proj.local_x);
     L.copy(D.projected, D.ctx, size_t(W) * rank * sizeof(float));
   }
 }

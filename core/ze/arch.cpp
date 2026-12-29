@@ -83,6 +83,9 @@ ArchProfile build_arch_profile(uint32_t ip_version, uint32_t device_id, bool app
       p.copy_2d_arena = false;
       p.prefer_split_hc_combine = true;
       p.prefer_hpg_short_matvec = true;
+      p.prefer_single_sg_matvec_bf16 = true;
+      p.prefer_simd16_bf16_mv = true;
+      p.prefer_packed_gemm = true;
       p.supports_chunked_wy = false;
       break;
     case ArchFamily::xe2:

@@ -9,6 +9,7 @@
 #include <string>
 
 #include "api/model.h"
+#include "models/shared/routing_profile.h"
 #include "util/json.h"
 #include "../core/tests/test_util.h"
 
@@ -86,16 +87,14 @@ int main(int argc, char **argv) try {
     for (uint32_t c = 0; c < model->info().cards; ++c)
       for (const auto &row : model->prompt_trace(c))
         std::printf("card %u %s %u %.3f ms\n", c, row.kernel.c_str(), row.launches, row.ms);
-  auto counts = model->routing_counts();
-  const uint32_t width = model->routing_width();
-  EXPECT(total && width && !counts.empty() && counts.size() % width == 0, "no routing profile");
+  const auto *layout = model->expert_banks();
+  const auto counts = model->bank_routing_counts();
+  EXPECT(total && layout && counts.size() == layout->experts(), "no routing profile");
+  layout->require_layer_keys();
   std::ofstream f(argv[2]);
   f.exceptions(std::ios::badbit | std::ios::failbit);
   f << "# routing profile: " << total << " tokens (" << dir << "), read by the prompt path\n# layer expert rows\n";
-  for (size_t at = 0; at < counts.size(); at += width) {
-    if (std::none_of(counts.begin() + at, counts.begin() + at + width, [](uint32_t n) { return n != 0; })) continue;
-    for (uint32_t e = 0; e < width; ++e) f << at / width << ' ' << e << ' ' << counts[at + e] << '\n';
-  }
+  engine::shared::write_layer_profile(f, *layout, counts);
   f.close();
   std::printf("wrote %s\n", argv[2]);
   return 0;

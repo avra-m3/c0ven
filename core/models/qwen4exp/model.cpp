@@ -22,6 +22,7 @@
 #include "load/runs.h"
 #include "models/qwen4exp/layout.h"
 #include "models/shared/decode_exchange.h"
+#include "models/shared/qwen-family/banks.h"
 #include "models/shared/qwen-family/expert_budget.h"
 #include "models/shared/qwen-family/token_embedding.h"
 #include "quant.h"
@@ -108,10 +109,17 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     if (bad.size() > 5) why += "; and " + std::to_string(bad.size() - 5) + " more";
     throw std::runtime_error(path + ": this build cannot run a file of this shape: " + why);
   }
-  if (!opt_.routing_profile) opt_.routing_profile = ze::build_path(ENGINE_QWEN4EXP_ROUTING_PROFILE);
   if (opt_.max_ctx % shape_.idx_block) throw std::runtime_error("max_ctx must be a multiple of 4");
   const bool dflash = !opt_.draft_dir.empty() && is_dflash_dir(opt_.draft_dir);
   if (!opt_.draft_dir.empty() && !dflash) mtp_shape_ = read_mtp_shape(opt_.draft_dir, shape_, gguf_);
+  banks_ = qwen_family::bank_layout(shape_, mtp_shape_);
+  host_layers_ = qwen_family::bind_experts(gguf_, *banks_);
+  tmax_ = std::min(opt_.prompt_chunk, opt_.max_ctx / 64 * 64);
+  for (const uint32_t rows : {STEP_NARROW_ROWS, STEP_MAX_ROWS}) {
+    const kernel_layout::RouteCapacity capacity{
+        0, shape_.used, rows, MISS_USED, MISS_EMBD, group_wg(rows), ExpertOutput::weighted_sum};
+    for (const auto &layer : host_layers_) capacity.check(layer->bank, layer->product.spec(), tmax_);
+  }
   rt_ = std::make_unique<ze::Runtime>(1);
   if (opt_.max_cards > kMaxCards) throw std::runtime_error(too_many_cards_error(opt_.max_cards));
   if (opt_.max_cards == kMaxCards && rt_->ncards() > kMaxCards)
@@ -203,7 +211,6 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
   blocks_.resize(opt_.slots);
   kvs_to_.assign(opt_.slots, 0);
 
-  tmax_ = std::min(opt_.prompt_chunk, opt_.max_ctx / 64 * 64);
   kv_margin_ = std::max<uint32_t>(2048, 2 * tmax_ / KV_PAGE_CELLS);  // two prompt chunks, or 8,192 positions
   if (tmax_) {
     if (opt_.prompt_chunk % 64) throw std::runtime_error("prompt_chunk must be a multiple of 64");
@@ -243,7 +250,7 @@ Model::Model(const std::string &path, const Options &opt) : opt_(opt), gguf_(pat
     mtop_n_ = static_cast<uint32_t *>(rt_->alloc_host(last_w * STEP_MAX_ROWS * 4));
     mevents_ = std::make_unique<ze::EventPool>(*rt_, 2 * last_w);
   }
-  use_.assign((size_t)shape_.layers * shape_.experts, 0.0f);
+  use_.assign(banks_->experts(), 0.0f);
   load_cards(true);
   if (df_on_)
     drafter_ = std::make_unique<shared::DflashDrafter>(static_cast<DflashPasses &>(*this), opt_.slots,
@@ -387,18 +394,10 @@ void Model::load_cards(bool first) {
 void Model::sleep() {
   if (asleep_) return;
   wait_commit();
-  movement_.join_swap();
+  join_round();
   settle_moves();
   finish_remap();
-  // A swap round's choice not yet applied: its pieces go back to the spares; its halves were for these cards.
-  for (const SwapPlan &w : swap_next_) {
-    const HostLayer &hl = *host_layers_[w.l];
-    if (w.piece) spares_[cold_ ? 0 : align256(2 * hl.gate_bytes + hl.down_bytes)].push_back(w.piece);
-  }
-  swap_next_.clear();
-  evict_next_.clear();  // its victims stay cached; their pieces stay free positions
-  next_copies_.clear();
-  retired_.clear();
+  discard_round();
   vision_.unbind();
   for (auto &card : cards_) {
     for (auto &[w, ts] : card->trace) rt_->free(ts);
@@ -933,44 +932,35 @@ void Model::load_experts(bool first) {
   // Bytes per slot and staging bytes per layer (following the group that holds the layer).
   std::vector<uint64_t> slot_bytes(shape_.layers), stg_bytes(shape_.layers);
   for (uint32_t l = 0; l < shape_.layers; l++) {
-    const GgufTensor &gt = gguf_.tensor(blk(l, "ffn_gate_exps.weight")),
-                     &dt = gguf_.tensor(blk(l, "ffn_down_exps.weight"));
-    const uint32_t g = layer_group_[l], W = group_width(g);
-    const Card &c0 = group_card(g, 0);
-    const uint64_t gb = runs_bytes(gt.type, (uint64_t)c0.ff * (shape_.embd / quant_block_values(gt.type)));
-    const uint64_t db = runs_bytes(dt.type, (uint64_t)shape_.embd * (c0.ff / quant_block_values(dt.type)));
-    for (uint32_t r = 0; r < W; r++) {
-      Layer &L = group_card(g, r).layers[l];
-      L.gu_type = gt.type;
-      L.down_type = dt.type;
-      L.up_off = align256(gb);
-      L.down_off = L.up_off + align256(gb);
-      L.slot_bytes = L.down_off + align256(db);
-    }
-    slot_bytes[l] = c0.layers[l].slot_bytes;
-    const uint64_t gh = align256((uint64_t)c0.ff * gt.row_bytes());
-    stg_bytes[l] = 2 * gh + align256(dt.bytes / shape_.experts / W);
+    const uint32_t g = layer_group_[l], width = group_width(g);
+    const auto cache = host_layers_[l]->cache_layout(width);
+    for (uint32_t r = 0; r < width; ++r)
+      static_cast<qwen_family::ExpertCache &>(group_card(g, r).layers[l]) = cache;
+    slot_bytes[l] = cache.slot_bytes;
+    stg_bytes[l] = host_layers_[l]->stg_bytes;
   }
   const uint32_t ng = ngroups();
   std::vector<uint64_t> budget(ng, UINT64_MAX);
   for (auto &card : cards_) {
     const uint64_t total = card_vram_[card->dev];
-    const uint64_t maps = 2 * (uint64_t)(card->l1 - card->l0) * shape_.experts * 4;
+    const uint64_t maps = 2ull * (banks_->offsets()[card->l1] - banks_->offsets()[card->l0]) * 4;
     const uint64_t used = rt_->device_bytes(card->dev) + maps;
     const uint64_t free = total > used + opt_.reserve_bytes ? total - used - opt_.reserve_bytes : 0;
     info_.expert_budget[card->dev] = free;
     budget[card->g] = std::min(budget[card->g], free);
   }
   std::vector<uint64_t> profile;
-  if (first && !opt_.routing_profile->empty())
-    profile = qwen_family::read_routing_profile(*opt_.routing_profile, shape_.layers, shape_.experts);
+  if (first && !opt_.routing_profile)
+    profile = qwen_family::read_routing_profile(ze::build_path(ENGINE_QWEN4EXP_ROUTING_PROFILE), *banks_, true);
+  else if (first && !opt_.routing_profile->empty())
+    profile = qwen_family::read_routing_profile(*opt_.routing_profile, *banks_);
   std::vector<uint32_t> count(shape_.layers, 0);
   if (share_) {
     // After a sleep, each layer's cached experts in slots 0 .. count - 1, in their order before it.
     for (uint32_t l = 0; !first && l < shape_.layers; l++) {
       HostLayer &hl = *host_layers_[l];
       std::vector<std::pair<int32_t, uint32_t>> by;
-      for (uint32_t e = 0; e < shape_.experts; e++)
+      for (uint32_t e = 0; e < hl.slot_of.size(); e++)
         if (hl.slot_of[e] >= 0) by.push_back({hl.slot_of[e], e});
       std::sort(by.begin(), by.end());
       for (uint32_t i = 0; i < by.size(); i++) hl.slot_of[by[i].second] = (int32_t)i;
@@ -996,32 +986,34 @@ void Model::load_experts(bool first) {
   }
 
   if (first && !opt_.host_experts.empty()) {
-    cold_ = qwen_family::disk_tier(gguf_, opt_.host_experts, shape_.layers, shape_.experts, ncards_, shape_.used);
+    cold_ = qwen_family::disk_tier(gguf_, opt_.host_experts, host_layers_, ncards_);
     // A disk error can then release every waiting list without relying on a GPU polling timeout.
     host_poll_ = false;
   }
   std::vector<qwen_family::ExpertLayer> layers;
   for (uint32_t l = 0; l < shape_.layers; l++) {
     if (first) {
+      const auto &bank = banks_->target()[l];
       const qwen_family::ExpertPlacement placement{
-          l, shape_.experts, shape_.embd, shape_.ff, group_width(layer_group_[l]), uint32_t(count[l]),
-          cold_ ? opt_.host_experts[l] : shape_.experts, share_ ? shape_.experts - cache_slots(l, 0) : 0, stg_bytes[l]};
-      host_layers_.push_back(qwen_family::place_experts(gguf_, placement, profile, [&](uint64_t payload) {
+          count[l], cold_ ? opt_.host_experts[l] : bank.experts, share_ ? bank.experts - cache_slots(l, 0) : 0};
+      std::span<const uint64_t> row;
+      if (!profile.empty()) row = banks_->range(l).row(std::span<const uint64_t>(profile));
+      qwen_family::place_experts(*host_layers_[l], placement, row, [&](uint64_t payload) {
         info_.arena_bytes += payload;
         return arena_piece(align256(payload));
-      }));
+      });
     }
     auto &layer = layers.emplace_back(host_layers_[l].get(), count[l], std::vector<qwen_family::ExpertRank>{});
     const uint32_t g = layer_group_[l];
     for (uint32_t r = 0; r < group_width(g); r++) {
       Card &card = group_card(g, r);
       Layer &L = card.layers[l];
-      L.slot_map = upload<int32_t>(card, layer.host->slot_of.data(), shape_.experts * 4);
+      L.slot_map = upload<int32_t>(card, layer.host->slot_of.data(), banks_->target()[l].experts * 4);
       if (count[l] && !share_) L.cache = upload<uint8_t>(card, nullptr, count[l] * L.slot_bytes);
       layer.ranks.push_back({&L, card.up.get()});
     }
   }
-  qwen_family::pack_experts(*reader_, *pool_, gguf_, layers, page_classes_, shape_.embd, first);
+  qwen_family::pack_experts(*reader_, *pool_, gguf_, layers, page_classes_, first);
 }
 
 // y[t] = m x[t] for the *ntok tokens of a8 activations (read when the list runs, at most W), rows of m.rows apart.
@@ -1084,9 +1076,9 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
   // in 4, or in 16 for a few rows.
   uint16_t *no_yb = nullptr;
   auto bf16mv = [&](const uint16_t *W_, uint32_t rows, uint32_t K, const uint16_t *xb, float *y) {
-    const auto mv = kernel_layout::select_mv_xmx(lib_->arch(dev), rows);
-    if (opt_.trace) L.label("mv_xmx_bf16 " + std::to_string(rows) + "x" + std::to_string(K));
-    L.launch(common("mv_xmx_bf16"), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, mv.ksplit, no_yb},
+    const auto mv = kernel_layout::select_mv_xmx(lib_->arch(dev), rows, K);
+    if (opt_.trace) L.label(std::string(mv.entry) + " " + std::to_string(rows) + "x" + std::to_string(K));
+    L.launch(common(mv.entry), {W_, rows, K, K, xb, nrows, y, rows, zero, one, rows, mv.ksplit, no_yb},
              mv.groups_n(rows), 1, 1, mv.local_x);
   };
   auto quant = [&](const float *x, uint32_t K, uint32_t ntok, uint8_t *out) {
@@ -1103,12 +1095,13 @@ void Model::record(Card &card, uint32_t W, bool kvs, bool head) {
     // On the XMX units, with bf16 activations as the reference's BF16 products take them: the norm wrote xb16, and
     // the down product writes lr as bf16 for the up product. K split in 8, faster than 16 for 1-8 rows
     // (docs/measurements/MEASUREMENTS.md#2026-10-15-hc-down-split).
-    if (opt_.trace) L.label("mv_xmx_bf16 down");
-    const auto hc_mv = kernel_layout::select_mv_xmx(lib_->arch(dev), lw, 8u);
-    L.launch(common("mv_xmx_bf16"), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
-                                     quarter, post, hc_mv.ksplit, card.lrb16}, hc_mv.groups_n(lw), 1, 1, hc_mv.local_x);
-    L.launch(q4("hc_up_mix_xmx"), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
-             shape_.hc_dim() / 128, 1, 1, 128);
+    const auto hc_mv = kernel_layout::select_mv_xmx(lib_->arch(dev), lw, shape_.hc_dim(), 8u);
+    if (opt_.trace) L.label(std::string(hc_mv.entry) + " down");
+    L.launch(common(hc_mv.entry), {down, lw, shape_.hc_dim(), shape_.hc_dim(), card.xb16, nrows, lri, lw, mode_silu,
+                                   quarter, post, hc_mv.ksplit, card.lrb16}, hc_mv.groups_n(lw), 1, 1, hc_mv.local_x);
+    const auto up_mix = kernel_layout::select_hc_up_mix(lib_->arch(dev));
+    L.launch(q4(up_mix.entry), {up, card.lrb16, card.n, plan, card.x, card.xa8, card.xbf16},
+             up_mix.groups_x(shape_.hc_dim()), 1, 1, up_mix.local_x);
   };
   // next_norm: the norm of the block that follows, done with the combine, or null.
   auto exchange = [&](float *partials, uint32_t layer, uint32_t base, const float *inj, const float *next_norm) {
@@ -1420,10 +1413,10 @@ void Model::record_head(ze::List &L, Card &card, const StepPlan *plan, uint32_t 
     uint32_t post = shape_.hc_lr, lw = shape_.hc_lr + shape_.hc;
     L.launch(common("matvec_bf16_ks"), {card.out_down, shape_.hc_lr, shape_.hc_dim(), card.n, shape_.hc_dim(),
                                         &plan->nrows, card.lr, lw, mode_silu, quarter, post}, shape_.hc_lr, 1, 1, 256);
-    uint32_t lpr = bf16_lanes(shape_.hc_lr);
+    const auto bf = kernel_layout::select_matvec_bf16(lib_->arch(dev), bf16_lanes(shape_.hc_lr));
     L.launch(common("matvec_bf16"), {card.out_up, shape_.hc_dim(), shape_.hc_lr, card.lr, lw, W, card.a,
-                                     shape_.hc_dim(), zero, one, lpr},
-             (shape_.hc_dim() + 64 / lpr - 1) / (64 / lpr), 1, 1, 64);
+                                     shape_.hc_dim(), zero, one, bf.lpr},
+             bf.groups_n(shape_.hc_dim()), 1, 1, bf.local_x);
   }
   L.launch(q4("hc_mix"), {card.n, card.a, plan, card.x}, shape_.embd / 64, W, 1, 64);
   uint32_t units = shape_.embd / 32 * W;
@@ -1491,6 +1484,7 @@ bool step_fits_ring(const StepIn *rows, uint32_t n, bool streamed, uint32_t row_
 }
 
 std::vector<std::vector<Candidate>> Model::step(const StepIn *rows, uint32_t n, bool window, StepInput input) {
+  movement_.require_valid();
   if (n == 0 || n > STEP_MAX_ROWS) throw std::runtime_error("a step takes 1 to STEP_MAX_ROWS rows");
   const bool head = input != StepInput::prompt_prefix;
   if (!head && n != STEP_MAX_RUN) throw std::logic_error("a prompt prefix must fill its window");

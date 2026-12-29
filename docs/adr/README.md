@@ -134,3 +134,5 @@ make it worth deciding again.
 | [0133](0133-expert-tiers.md) | Place routed experts in VRAM, host memory or checkpoint files | draft | expert weights can change after load |
 | [0134](0134-shared-card-groups.md) | Share layer groups with Nano and run NextN on the last group | draft | a layer requires more than two ranks |
 | [0135](0135-streamed-pixtral.md) | Stream Pixtral layers into spare card memory | draft | an encoder needs more than two simultaneous stages |
+| [0136](0136-expert-banks.md) | Address routed experts by bank | draft | placement needs an expert spanning several products |
+| [0137](0137-expert-lifetimes.md) | Publish complete expert maps between steps | draft | a consumer needs to read a slot during replacement |

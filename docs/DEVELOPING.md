@@ -43,6 +43,21 @@ makes a release build throw when two threads call one command list at once, as a
 
 ## Tests
 
+To check a change to routed experts, use a configured build in the engine image. Neither command
+needs a checkpoint or a card.
+
+```bash
+cmake --build build --target check_moe
+uv run --locked pytest -q tests/host/test_expert_banks.py tests/host/test_memory_tiers.py \
+  tests/host/nemochonk/test_placement.py tests/host/nemochonk/test_route_profile.py
+```
+
+`check_moe` builds the executables with the `moe` CTest label and runs them. It leaves kernel modules
+and serving libraries out of the build. Register a host test with `engine_test(name MOE SOURCES …)`
+in [core/tests/CMakeLists.txt](../core/tests/CMakeLists.txt). Check the skips: the CPU products need
+the first ggml level's instruction set and the disk tests need direct reads. For the full checks see
+[TESTING.md](TESTING.md).
+
 ```bash
 docker exec engine-dev bash -c 'cd /src/build && ctest -LE gpu'                       # no card needed
 docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L gpu'   # on the cards
@@ -52,6 +67,11 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | --- | --- | --- |
 | `gguf_test` | 1 | the GGUF reader against the census of the IQ3_S file |
 | `direct_test` | 1 | the loader's thread probe reads the largest shard, and gives 8 threads without reading a file under 1 GiB; no card, no model |
+| `expert_banks_test` | 1 | the [same schedule](../core/tests/expert_banks.tsv) as the Python planner, including two banks in a block and a separate draft |
+| `expert_movement_test` | 1 | routing, placement, compaction and publication after every rank finishes |
+| `expert_misses_test` | 1 | duplicate reads, cancellation and errors with single and overlapping batches |
+| `nemochonk_misses_test`, `nemochonk_moe_test` | 1 | whole and split CPU products, output ranks, shortcut submission and tier changes with simulated cards |
+| `qwen4_expert_read_test` | 1 | unaligned spans, per-rank staging and cache refill with a failed transfer |
 | `mrope_test` | 1 | the M-RoPE positions an image gives a prompt's cells, against transformers' rule; no card |
 | `yarn_test` | 1 | YaRN's angles and magnitude, against [MODEL_LAYER.md, section 3.3](spec/MODEL_LAYER.md#33-rope-821-832); no card |
 | `yarn_kernel_test` | 3 | the rotation at position 1,000,000 in `idx_prep` and `p_idx_prep`, with and without YaRN, against a scalar reference |
@@ -65,9 +85,9 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `qwen_router_test` | 3 | both Qwen routers against host ranks and weights at full and partial widths; the prompt scan across tile boundaries; no model |
 | `step_rows_test` | 3 | the decode kernels that take more than 8 of a step's rows, and their builds for steps of up to 8 (`_r8`): `moe_group`'s groups at 1 and 8 rows in both builds and 9, 12 and 16 in the wide one against the host's, an expert more than 8 rows route to split in order; `mv_xmx_bf16` at 8 rows in both builds and 12 and 16 in the wide one within 2e-3 of the reference, rows 0 to 7 the same bits in every run; no model |
 | `topk_test` | 2 | `topk_rows` against the host: the k largest of rows of up to 248,320 values, ties to the lower indices, both of its paths |
-| `gemm_test` | 2, 3 | the prompt path's fp16 and bf16 products on the XMX units, including the bf16 4-token, 1- and 2-row-tile and 9- and 11-sub-group variants, and the DPAS register layout, 2e-3 |
+| `gemm_test` | 2, 3 | the prompt path's fp16 and bf16 products on the XMX units, including the bf16 4-token, 1- and 2-row-tile and 9- and 11-sub-group variants, and the DPAS register layout, 2e-3. On Xe-HPG, packed products match the plain products bit for bit across prompt replays |
 | `swiglu_limit_test` | 3 | the experts' gate and up kernels built with and without `-DSWIGLU_LIMIT`, against double precision on random IQ4_XS weights: 1e-5 for the decode kernels, which also agree bit for bit, 2e-3 for the prompt path's; no model needed |
-| `qgemm_test` | 3 | the prompt path's quantised products, on random blocks of every type and on the file's weights: dense weights dequantised to fp16, the experts decoded on the fly in both layouts, 2e-3 |
+| `qgemm_test` | 3 | the prompt path's quantised products, on random blocks of every type and on the file's weights: dense weights dequantised to fp16 (also in packed order on Xe-HPG), the experts decoded on the fly in both layouts, 2e-3 |
 | `kl_test` | 5 | the engine's distribution against the BF16 checkpoint's on the KL set, teacher-forced one token a step: mean KL at most 0.170, top-1 agreement at least 83.5%. Reads `reference/kl-base-bf16.bin` by default |
 | `qwen4_features_test` | 3 | BF16 features from the Qwen4 attention input, including packed prompt suffixes; no model file |
 | `dflash_attn_test` | 3 | DFlash 2 attention for all models against a direct softmax, plus Nano embedding and feature placement; no model file |
@@ -166,6 +186,25 @@ the next token needs [private tails](adr/0112-disk-block-successor.md) in both t
 The front end chooses a [renderer and output parser](adr/0114-chat-controls.md) when it loads the
 tokenizer. Test tool calls in both directions: streamed output and a new request with the call and its
 result. The protocol's image layout determines which prompt positions hold image patches or delimiters.
+
+### Binding routed experts
+
+Source recognition lives in [select.py](../engine/models/select.py) and the [native factory
+table](../core/models/open.cpp). A model supplies a [bank layout](adr/0136-expert-banks.md) to
+the planner and builds the same layout from the weights at open. Use the bank's position for
+placement, its checkpoint layer for tensor names and its local IDs for routing. For example,
+the flat count for expert `e` in target bank `i` is at `offsets[i] + e`. In C++,
+`layout.range(i).row(counts)` bounds that lookup to the bank.
+
+Give [ModelMemory](../engine/memory_plan.py) the whole expert sizes in bank order. Use
+`rank_slot_bytes` when ranks store different byte counts. The [budget](measurements/MEMORY_BUDGET.md)
+distinguishes cache bytes from the host copies and draft weights.
+
+Bind the [CPU product](../core/cpu/experts.h) where the model validates its weight planes. Check
+the [route capacity](../core/models/shared/kernel_layout.h) against the compiled kernel and the
+miss packet before recording lists. Qwen sums weighted products on the CPU. Nano scatters them
+by routing rank and leaves the sum to the card. Keep the model's routing and reduction order
+when using the [shared movement and read lifetimes](adr/0137-expert-lifetimes.md).
 
 ## How a step runs
 

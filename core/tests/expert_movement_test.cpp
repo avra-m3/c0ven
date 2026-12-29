@@ -14,9 +14,98 @@ void check(bool ok, const char *why) {
   if (!ok) throw std::runtime_error(why);
 }
 
+void failed_launch() {
+  struct Job {
+    Job() = default;
+    Job(Job &&) { throw std::domain_error("launch"); }
+    void operator()() const {}
+  };
+  ExpertMovement movement;
+  try {
+    movement.start_move(Job{});
+    check(false, "launch failure ignored");
+  } catch (const std::domain_error &) {
+  }
+  bool stopped = false;
+  try {
+    movement.require_valid();
+  } catch (const std::runtime_error &) {
+    stopped = true;
+  }
+  check(stopped && !movement.has_swap(), "failed launch accepted");
+}
+
+void publication() {
+  for (size_t first : {0, 1}) {
+    ExpertMovement movement;
+    unsigned live = 1, pending = 0, commits = 0, ready = 0;
+    movement.start_swap([&] { pending = 2; });
+    movement.join_swap();
+    movement.publish(2, [&] { check(live == 1 && pending == 2, "prepared map"); },
+                     [&](size_t i) {
+                       check(live == 1 && commits == 0, "published before last rank");
+                       ready |= 1u << (i ^ first);
+                     },
+                     [&] {
+                       check(ready == 3, "missing rank");
+                       live = pending;
+                       ++commits;
+                     });
+    check(live == 2 && commits == 1, "publish exactly once");
+  }
+  for (int fail : {-1, 0, 1}) {
+    ExpertMovement movement;
+    unsigned waits[2]{}, commits = 0;
+    try {
+      movement.publish(2, [&] {
+        if (fail < 0) throw std::domain_error("submit");
+      }, [&](size_t i) {
+        ++waits[i];
+        if (int(i) == fail) throw std::domain_error("wait");
+      }, [&] { ++commits; });
+      check(false, "lost transfer failure");
+    } catch (const std::domain_error &) {
+    }
+    check(waits[0] == 1 && waits[1] == 1 && !commits, "failed transaction did not drain");
+    bool stopped = false;
+    try {
+      movement.require_valid();
+    } catch (const std::runtime_error &) {
+      stopped = true;
+    }
+    check(stopped, "used overwritten slots");
+  }
+
+  ExpertMovement movement;
+  unsigned pending = 0, discarded = 0;
+  movement.start_swap([&] {
+    ++pending;
+    throw std::domain_error("late read");
+  });
+  auto discard = [&] { pending = 0; ++discarded; };
+  try {
+    movement.join_swap(discard);
+    check(false, "ignored prepare failure");
+  } catch (const std::domain_error &) {
+  }
+  movement.join_swap(discard);
+  check(!pending && discarded == 1, "preparation not retired exactly once");
+  movement.start_swap([&] { ++pending; });
+  movement.join_swap();
+  discard();
+  check(!pending && discarded == 2, "cancellation");
+  movement.start_swap([] { throw std::domain_error("shutdown"); });
+  movement.start_move([&] { ++pending; });
+  movement.drain();
+  movement.drain();
+  check(!movement.has_swap() && movement.ready() && pending == 1, "shutdown left a worker");
+}
+
 }  // namespace
 
 int main() {
+  failed_launch();
+  publication();
   {
     ExpertMovement movement;
     std::promise<void> gate;
@@ -34,9 +123,60 @@ int main() {
       caught = true;
     }
     check(caught && movement.ready(), "worker failure reaches the engine");
-    movement.start_move([&result] { result = 8; });
+    bool stopped = false;
+    try {
+      movement.start_move([&result] { result = 8; });
+    } catch (const std::runtime_error &) {
+      stopped = true;
+    }
     movement.drain();
-    check(result == 8, "safe teardown");
+    check(stopped && result == 7, "failed move reused its staging buffer");
+  }
+
+  {
+    const BankLayout banks({{18, 1, 64, 4, 768, 4096, 768}, {5, 4, 256, 8, 2048, 512, 2048}},
+                           {0, 2, 6}, {{9, 0, 16, 4, 128, 256, 128}});
+    auto t = build_swap_tables(banks, [](uint32_t i, uint32_t id) {
+      if (!id) return std::pair{ExpertTier::gpu, 0};
+      return std::pair{i && id == 255 ? ExpertTier::disk : ExpertTier::host, -1};
+    });
+    check(t.spans[1].size() == 256 && t.spans[1].data() == t.slot_of.data() + 64, "bank slot offsets");
+    std::vector<float> use(banks.experts());
+    const int32_t ids[] = {63, 64, 255, -1};
+    note_routing_ids(use, banks.range(0), ids, 4, 3);
+    note_routing_ids(use, banks.range(1), ids + 2, 1, 5);
+    check(use[63] == 3 && !use[64] && use.back() == 5, "no cross-bank routing");
+    auto swaps = choose_swaps(banks, use, t.state, 2, {}, {}, t.tiers);
+    check(swaps.size() == 2 && swaps.front().layer == 1 && swaps.front().in == 255 &&
+              swaps.front().from == ExpertTier::disk && swaps.back().in == 63, "bank tier selection");
+    swaps = choose_swaps(banks, use, t.state, 2, {}, t.eligible_in);
+    check(swaps.size() == 1 && swaps.front().layer == 0, "bank eligibility");
+    const uint32_t cold0[] = {1, 63}, cold1[] = {2, 255};
+    t.state[0].uncached = cold0;
+    t.state[1].uncached = cold1;
+    t.state[0].blocks = t.state[1].blocks = 1;
+    const std::vector<size_t> blocks{1};
+    const auto slots = [](uint32_t, size_t n) { return uint32_t(n); };
+    const auto fill = plan_cache_refills(banks, blocks, use, t.state, slots, 2);
+    check(fill.size() == 1 && fill[0].layer == 1 && fill[0].expert == 255, "one spare across banks");
+    use[0] = 1;
+    const auto evict = plan_cache_eviction(banks, blocks, use, t.state, slots);
+    check(evict.size() == 1 && evict[0].layer == 1 && evict[0].victims == std::vector<uint32_t>{0},
+          "eviction uses local scores");
+    auto reject = [](auto work) {
+      try {
+        work();
+        throw std::runtime_error("accepted invalid bank state");
+      } catch (const std::invalid_argument &) {
+      }
+    };
+    reject([&] { note_routing_ids(use, UINT32_MAX, 64, ids, 4, 1); });
+    reject([&] { choose_swaps(banks, use, t.state, 3, {}, std::span(t.eligible_in).first(64)); });
+    reject([&] { plan_cache_eviction(banks, {}, use, t.state, slots); });
+    t.state[0].uncached = cold1;
+    reject([&] { plan_cache_refills(banks, blocks, use, t.state, slots, 1); });
+    t.state[0].slot_of = t.spans[1];
+    reject([&] { choose_swaps(banks, use, t.state, 1); });
   }
 
   // 1. Routing accumulation, SwapPolicy::decay, and swap selection with hysteresis.

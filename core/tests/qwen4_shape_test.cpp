@@ -9,6 +9,7 @@
 #include "models/qwen4/layout.h"
 #include "models/qwen4/packed_weights.h"
 #include "models/qwen4/shape.h"
+#include "models/shared/qwen-family/banks.h"
 #include "test_util.h"
 
 using engine::GgufTensor;
@@ -120,6 +121,23 @@ int main() {
     auto t = tensors_for(kExperts);
     t["blk.0.ffn_down_exps.weight"].type = QT_Q4_K;
     const auto s = read_shape(m, t);
+    const auto banks = engine::qwen_family::bank_layout(s);
+    const auto &last = banks.target().back();
+    EXPECT(last.id == s.layers - 1 && last.layer == last.id && last.experts == kExperts && last.used == Q_USED,
+           "target bank IDs and routing width");
+    EXPECT(last.inputs == Q_EMBD && last.hidden == kFF && last.outputs == Q_EMBD && banks.draft().empty(),
+           "expert dimensions");
+    EXPECT(banks.experts() == s.layers * kExperts && banks.blocks(1, s.layers) == std::make_pair(1u, s.layers),
+           "target expert rows and cuts");
+    engine::qwen_family::MtpShape head{};
+    head.target.embd = Q_EMBD;
+    head.experts = 512;
+    head.used = Q_USED;
+    head.ff = kFF;
+    const auto with_head = engine::qwen_family::bank_layout(s, head);
+    EXPECT(with_head.experts() == banks.experts() && with_head.draft().size() == 1 &&
+               with_head.draft()[0].id == kLayers && with_head.draft()[0].experts == 512,
+           "a wider NextN bank has its own rows");
     EXPECT(shape_mismatches(s, t).empty(), "35B-A3B shape");
     EXPECT(s.idx_cells() == Q_IDX_CELLS && s.idx_cand() == Q_IDX_CAND, "QSA result and candidate row strides");
     EXPECT(s.att_slots() == 8 && s.attn_layers() == 10, "35B-A3B attention layout");
