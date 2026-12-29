@@ -142,7 +142,8 @@ namespace engine::nemochonk {
 
 // Supply only the schedule and weight names looked up while recording.
 Residency::Residency(ze::Runtime &rt, const Weights &, const std::vector<LayerPlan> &, std::span<const SplitTensor>,
-                     bool, bool, std::shared_ptr<ExpertArena>, shared::BankRows rows, uint32_t)
+                     bool, bool, std::shared_ptr<ExpertArena>, shared::BankRows rows, uint32_t,
+                     DirectReader::Handles, bool)
     : banks(rows), host_(std::make_shared<ExpertArena>(0)), pool_(host_->pool), arena_(host_->pieces),
       storage_({}, 1, 1, 4096, nullptr, 1) {
   static uint8_t data[GDP::V * sizeof(uint16_t)];
