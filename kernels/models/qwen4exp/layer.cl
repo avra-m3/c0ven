@@ -33,28 +33,11 @@
 
 #define RT_USED Q_USED
 #define RT_SG SG_SIZE
-#include "qwen-family/router.h"
+#include "qwen-family/decode_router.h"
 
 #define MG_USED Q_USED
 #include "moe_group.h"
 
-#include "qwen-family/rotary.h"
-
-// One Q8_0 block of 32 values from local memory into dst (d = max|x| / 127, q = round(x / d)).
-static inline void q8_0_store(__local const float *x, __global uchar *dst) {
-  float amax = 0.0f;
-  for (uint i = 0; i < 32; i++) amax = fmax(amax, fabs(x[i]));
-  float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
-  vstore_half(d, 0, (__global half *)dst);
-  for (uint i = 0; i < 32; i++) ((__global char *)dst)[2 + i] = (char)round(x[i] * id);
-}
-
-static inline float q8_0_load(__global const uchar *row, uint d) {
-  __global const uchar *b = row + (d / 32) * Q8_BLOCK;
-  return vload_half(0, (__global const half *)b) * (float)((__global const char *)b)[2 + d % 32];
-}
-
-// ---------------------------------------------------------------------------------------------------------------
 // Hyper-connections (section 1)
 
 #define ROW_OR_RETURN(r) \
@@ -100,45 +83,13 @@ __kernel void hc_mix(__global const float *n, __global const float *a, __global 
 // stream order. A work-group's sub-groups write 32 values of x, also as bf16 into xb (rows Q_EMBD apart) and as a8
 // into xa (rows Q_EMBD + Q_EMBD / 8 bytes apart). Groups (Q_HC_DIM / 128), 128.
 #define UPM_SGS (128 / XMX_LANES)
+#include "qwen-family/hc_decode.h"
+
 REQD_XMX_SG __kernel void hc_up_mix_xmx(__global const ushort *W, __global const ushort *lrb, __global const float *n,
                                         __global const StepPlan *plan, __global float *x, __global uchar *xa,
                                         __global ushort *xb) {
   __local float xs[STEP_ROWS][32];
-  const uint lane = sg_lane(), n0 = (get_group_id(0) * UPM_SGS + sg_id()) * XMX_LANES, ntok = plan->nrows;
-  const uint tiles = (ntok + 7) / 8;
-  float8 acc[STEP_ROWS / 8];
-  __attribute__((opencl_unroll_hint)) for (uint t = 0; t < STEP_ROWS / 8; t++) acc[t] = (float8)0.0f;
-  for (uint k = 0; k < Q_HC_LR; k += 16) {
-    const int8 b = xmx_load_b(W, Q_HC_LR, Q_HC_DIM, Q_HC_LR, k, n0);
-    __attribute__((opencl_unroll_hint)) for (uint t = 0; t < STEP_ROWS / 8; t++) {
-      if (t < tiles) {
-        const xmx_a_t a = xmx_load_a8(lrb, Q_HC_LR, ntok, k, 8 * t);
-        acc[t] = xmx_dpas_bf16(a, b, acc[t]);
-      }
-    }
-  }
-  // Lane l holds a_s[i] for s = l % 4, i = n0 / 4 + l / 4.
-  const uint s = lane % Q_HC, i = n0 / Q_HC + lane / Q_HC;
-  __attribute__((opencl_unroll_hint)) for (uint t = 0; t < STEP_ROWS / 8; t++) {
-    if (t >= tiles) break;
-    float r[8];
-    vstore8(acc[t], 0, r);
-    for (uint j = 0; j < 8; j++) {
-      const uint m = 8 * t + j;
-      if (m >= ntok) break;
-      float term = n[(ulong)m * Q_HC_DIM + s * Q_EMBD + i] * sigmoid(r[j]);
-      float mix = 0.0f;
-      for (uint q = 0; q < Q_HC; q++) mix += sub_group_shuffle(term, (lane & ~3u) + q);
-      if (s == 0) {
-        x[(ulong)m * Q_EMBD + i] = mix * Q_HC_MEAN;
-        xb[(ulong)m * Q_EMBD + i] = f32_to_bf16(mix * Q_HC_MEAN);
-        xs[m][i % 32] = mix * Q_HC_MEAN;
-      }
-    }
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint m = sg_id(); m < ntok; m += UPM_SGS)
-    xmx_a8_store(xs[m], xa + (ulong)m * (Q_EMBD + Q_EMBD / 8), Q_EMBD, get_group_id(0));
+  hc_up_mix_xmx_impl(W, lrb, n, plan, x, xa, xb, xs);
 }
 
 #ifdef ENGINE_HPG
@@ -190,37 +141,9 @@ __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, 
                               uint inj_stride, __global const float *gamma, __global const StepPlan *plan,
                               __global float *R, __global float *out, __global ushort *outb) {
   __local float red[64];
-  uint s = get_group_id(0), r = get_group_id(1);
-  ROW_OR_RETURN(r)
-  const float g = hc_gain(inject[r * inj_stride + s]);
-  ulong base = (ulong)r * Q_HC_DIM + (ulong)s * Q_EMBD;
-  // Every load first, so they are in flight together (P may be in host memory), then the updates.
-  float v[Q_EMBD / 256], y[Q_EMBD / 256], y1[Q_EMBD / 256];
-  for (uint k = 0; k < Q_EMBD / 256; k++) {
-    uint i = get_local_id(0) + 256 * k;
-    v[k] = R[base + i];
-    y[k] = P[(ulong)r * Q_EMBD + i];
-    y1[k] = ncards > 1 ? P[((ulong)width + r) * Q_EMBD + i] : 0.0f;
-  }
-  float ss = 0.0f;
-  for (uint k = 0; k < Q_EMBD / 256; k++) {
-    uint i = get_local_id(0) + 256 * k;
-    float yy = y[k];
-    if (ncards > 1) yy += y1[k];
-    v[k] = hc_update(v[k], yy, g);
-    R[base + i] = v[k];
-    ss += v[k] * v[k];
-  }
-  float rs = hc_rms(ss, Q_EMBD, Q_EPS, red);
-  for (uint k = 0; k < Q_EMBD / 256; k++) {
-    uint i = get_local_id(0) + 256 * k;
-    float o = v[k] * rs * gamma[s * Q_EMBD + i];
-    out[base + i] = o;
-    outb[base + i] = f32_to_bf16(o);
-  }
+  hc_combine_norm_impl(P, ncards, width, inject, inj_stride, gamma, plan, R, out, outb, red);
 }
 
-// ---------------------------------------------------------------------------------------------------------------
 // Gated DeltaNet (section 2). This card's share: nkh key heads and nvh = 3 nkh value heads, local value head lv
 // reading local key head lv % nkh. Channels of m and u: [q: nkh x 128 | k: nkh x 128 | v: nvh x 128], rows nch apart.
 
@@ -229,34 +152,13 @@ __kernel void hc_combine_norm(__global const float *P, uint ncards, uint width, 
 // run from m, wm keeps the window's m (rows nch apart), and gdn_conv_commit writes the accepted rows'. Groups
 // (nch / 128), 128, one a head of channels; the first nqk (q, k) are normed in sub-groups of 32 as p_gdn_l2norm is,
 // for the same sums.
+#include "qwen-family/convolution.h"
+
 __attribute__((intel_reqd_sub_group_size(32)))
 __kernel void gdn_conv(__global const float *m, __global const float *w, __global float *state, ulong slot_stride,
                        uint nch, uint nqk, __global const StepPlan *plan, __global float *u, __global float *wm) {
   __local float red[64];
-  const uint ch = get_global_id(0);
-  const bool norm = get_group_id(0) < nqk;
-  __global const float *k = w + ch * Q_GDN_CONV;
-  const bool window = plan->window != 0;
-  for (uint r = 0; r < plan->nrows; r++) {
-    uint pos = plan->rows[r].pos;
-    __global float *st = state + plan->rows[r].slot * slot_stride;
-    float mv[Q_GDN_HIST];
-    for (uint d = 1; d <= Q_GDN_HIST; d++)
-      mv[Q_GDN_HIST - d] = window && r >= d && plan->rows[r - d].slot == plan->rows[r].slot
-                               ? m[(ulong)(r - d) * nch + ch]
-                               : st[((pos + Q_GDN_HIST - d) % Q_GDN_HIST) * nch + ch];
-    float mt = m[(ulong)r * nch + ch];
-    float acc = k[0] * mv[0];
-    for (uint j = 1; j < Q_GDN_HIST; j++) acc += k[j] * mv[j];
-    acc += k[Q_GDN_HIST] * mt;
-    float v = silu(acc);
-    if (norm) v = v * rsqrt(wg_sum(v * v, red) + Q_EPS);
-    u[(ulong)r * nch + ch] = v;
-    if (window)
-      wm[(ulong)r * nch + ch] = mt;
-    else
-      st[(pos % Q_GDN_HIST) * nch + ch] = mt;
-  }
+  gdn_conv_step(m, w, state, slot_stride, nch, nqk, plan, u, wm, red);
 }
 
 // The commit of a window's convolution rings: each run's accepted rows' m into its slot's ring. Groups
@@ -363,52 +265,10 @@ REQD_SG __kernel void gdn_commit(__global const float *u, uint nch, __global con
   }
 }
 
-// ---------------------------------------------------------------------------------------------------------------
 // Sparse attention (section 3). This card's share: nq query heads (12 per card on two cards) and nkv KV heads; local
 // query head lh reads local KV head lh / 12.
 
-static inline void attn_prep_impl(__global float *Q, __global const float *K, __global const float *V,
-                                  __global const float *qn, __global const float *kn, uint nq, uint nkv,
-                                  __global uchar *kc, __global uchar *vc, __global const uint *pt, uint npp,
-                                  __global const StepPlan *plan, __global const SlotRope *sr, __global uchar *kh,
-                                  __global uchar *vh, __global const uint *where, float fs, uint yl, uint yh,
-                                  bool staged, __local float *x, __local float *y, __local float *red) {
-  uint g = get_group_id(0), r = get_group_id(1), d = get_local_id(0);
-  ROW_OR_RETURN(r)
-  uint pos = plan->rows[r].pos;
-  bool is_q = g < nq;
-  __global float *q = Q + (ulong)r * nq * 2 * Q_ATT_D;
-  float v = is_q ? q[g * 2 * Q_ATT_D + d] : K[((ulong)r * nkv + g - nq) * Q_ATT_D + d];
-  float ss = wg_sum(v * v, red);
-  x[d] = v * rsqrt(ss / (float)Q_ATT_D + Q_EPS) * (is_q ? qn[d] : kn[d]);
-  barrier(CLK_LOCAL_MEM_FENCE);
-  float rv = rope(x, d, pos - sr[plan->rows[r].slot].delta, fs, yl, yh);
-  if (is_q) {
-    q[g * 2 * Q_ATT_D + d] = rv;
-    return;
-  }
-  uint c = g - nq;
-  const uint page = kv_page(pt, npp, plan->rows[r].slot, pos);
-  ulong cell = staged ? ((ulong)r * nkv + c) * KV_HEAD_BYTES : (kv_cell(page, pos) * nkv + c) * KV_HEAD_BYTES;
-  // Streamed (kh given): the host copy holds every page (or staging when staged), and the resident copy is kept the
-  // same where the page has one (kvs_claim).
-  const uint rs = kh ? where[page] : KV_NO_PAGE;
-  ulong rcell = rs != KV_NO_PAGE ? (kv_cell(rs, pos) * nkv + c) * KV_HEAD_BYTES : 0;
-  __global uchar *k1 = (kh ? kh : kc) + cell, *v1 = (vh ? vh : vc) + cell;
-  y[d] = rv;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (d < Q_ATT_D / 32) {
-    q8_0_store(y + 32 * d, k1 + d * Q8_BLOCK);
-    if (rs != KV_NO_PAGE) q8_0_store(y + 32 * d, kc + rcell + d * Q8_BLOCK);
-  }
-  barrier(CLK_LOCAL_MEM_FENCE);
-  y[d] = V[((ulong)r * nkv + c) * Q_ATT_D + d];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  if (d < Q_ATT_D / 32) {
-    q8_0_store(y + 32 * d, v1 + d * Q8_BLOCK);
-    if (rs != KV_NO_PAGE) q8_0_store(y + 32 * d, vc + rcell + d * Q8_BLOCK);
-  }
-}
+#include "qwen-family/decode_keys.h"
 
 // Q rows hold nq heads of 512: query (256) then gate (256). K and V rows hold nkv heads of 256. Work-groups
 // [0, nq) norm and rotate the queries in place; [nq, nq + nkv) norm and rotate the keys and store keys and values in
@@ -445,23 +305,7 @@ __kernel void idx_prep(__global float *iq, __global const float *qn, __global uc
                        uint npp, __global const StepPlan *plan, __global const SlotRope *sr, uint c, uint C, float fs, uint yl,
                        uint yh) {
   __local float x[Q_IDX_D], red[64];
-  uint g = get_group_id(0), r = get_group_id(1), d = get_local_id(0);
-  ROW_OR_RETURN(r)
-  uint pos = plan->rows[r].pos, b = pos / Q_IDX_BLOCK;
-  __global float *row = iq + (ulong)r * (Q_IDX_H + 1) * Q_IDX_D;
-  if (g < Q_IDX_H) {
-    float v = row[g * Q_IDX_D + d];
-    float ss = wg_sum(v * v, red);
-    x[d] = v * rsqrt(ss / (float)Q_IDX_D + Q_EPS) * qn[d];
-    barrier(CLK_LOCAL_MEM_FENCE);
-    row[g * Q_IDX_D + d] = rope(x, d, pos - sr[plan->rows[r].slot].delta, fs, yl, yh);
-    return;
-  }
-  if (b % C != c) return;
-  x[d] = row[Q_IDX_H * Q_IDX_D + d];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  ulong lp = kv_cell(kv_page(pt, npp, plan->rows[r].slot, pos) / C, pos);
-  if (d < Q_IDX_D / 32) q8_0_store(x + 32 * d, raw + lp * IDX_KEY_BYTES + d * Q8_BLOCK);
+  decode_index_key(iq, qn, raw, pt, npp, plan, sr, c, C, fs, yl, yh, x, red);
 }
 
 // Pools the block a row completes (its position is a block's last), on the block's card: the mean of its 4 raw keys,
@@ -471,23 +315,7 @@ __kernel void idx_pool(__global const uchar *raw, __global const uint *pt, uint 
                        __global float *pooled, __global const StepPlan *plan, __global const SlotRope *sr, uint c,
                        uint C, float fs, uint yl, uint yh) {
   __local float blk[Q_IDX_D], red[64];
-  uint r = get_group_id(0), d = get_local_id(0);
-  ROW_OR_RETURN(r)
-  uint pos = plan->rows[r].pos, slot = plan->rows[r].slot;
-  uint b = pos / Q_IDX_BLOCK;
-  if (pos % Q_IDX_BLOCK != Q_IDX_BLOCK - 1 || b % C != c) return;
-  const uint lpage = kv_page(pt, npp, slot, pos) / C;
-  __global const uchar *rk = raw + kv_cell(lpage, 0) * IDX_KEY_BYTES;
-  float mean = 0.0f;
-  for (uint t = 0; t < Q_IDX_BLOCK; t++) mean += q8_0_load(rk + (ulong)t * IDX_KEY_BYTES, d);
-  mean *= 1.0f / Q_IDX_BLOCK;
-  float ss = wg_sum(mean * mean, red);
-  blk[d] = mean * rsqrt(ss / (float)Q_IDX_D + Q_EPS) * kn[d];
-  barrier(CLK_LOCAL_MEM_FENCE);
-  __global const SlotRope *s = sr + slot;
-  uint b0 = Q_IDX_BLOCK * b, t = b0 - s->delta, h = t, w = t;
-  if (b0 == s->blk) t = s->t, h = s->h, w = s->w;
-  pooled[(ulong)lpage * Q_IDX_D + d] = rope3(blk, d, t, h, w, fs, yl, yh);
+  decode_index_pool(raw, pt, npp, kn, pooled, plan, sr, c, C, fs, yl, yh, blk, red);
 }
 
 // score[lb] = sum_h relu(iq_h . K_b) for this card's blocks complete at the row's position (3.4, step 4), by local
@@ -624,62 +452,7 @@ REQD_SG __kernel void attn_merge(__global const float *Q, uint nq, __global cons
   attn_merge_impl(Q, nq, ncells, plan, part, out, oa, os);
 }
 
-// ---------------------------------------------------------------------------------------------------------------
 // The MoE block (section 4)
-
-// Row r's results from its winners (lane k < 10: expert id, logit v, slot) and the softmax's (max, sum): the experts,
-// weights and slots, nmiss[r], and with a job, the misses and the routed experts. Returns the row's miss count.
-static inline uint rt_finish(uint r, int id, float v, int slot, float2 ms, __global int *ids_all, __global float *w_all,
-                             __global int *slots_all, __global uint *nmiss, __global MissJob *job) {
-  const uint lane = sg_lane();
-  float pk = lane < Q_USED ? exp(v - ms.x) / ms.y : 0.0f;
-  float tot = 0.0f;
-  for (uint k = 0; k < Q_USED; k++) tot += sub_group_broadcast(pk, k);
-  float wk = pk / fmax(tot, 6.1035e-5f);
-  if (lane < Q_USED) {
-    ids_all[r * Q_USED + lane] = id;
-    w_all[r * Q_USED + lane] = wk;
-    slots_all[r * Q_USED + lane] = slot;
-    if (job) job->all[lane] = id;
-  }
-  // The misses, in rank order: lane k's place is the misses ranked before it.
-  uint miss = lane < Q_USED && slot < 0;
-  uint at = sub_group_scan_exclusive_add(miss);
-  uint n = sub_group_reduce_add(miss);
-  if (lane == 0) nmiss[r] = n;
-  if (job && miss) {
-    job->ids[at] = id;
-    job->w[at] = wk;
-  }
-  return n;
-}
-
-// The job's miss count, then the step's number behind a system-scope release fence; by the row's sub-group.
-static inline void rt_publish(__global MissJob *job, uint n, __global const StepPlan *plan) {
-  sub_group_barrier(CLK_GLOBAL_MEM_FENCE);
-  if (sg_lane() == 0) {
-    job->nmiss = n;
-    svm_release_fence();
-    svm_store_release_u32(&job->seq, plan->step);
-  }
-}
-
-// Row r, all of it, by its sub-group (cand: RT_SLM of local memory). Returns the lane's slot.
-static inline int route(uint r, __global const float *rl, __global const int *slot_map, __global const float *x,
-                        __global int *ids_all, __global float *w_all, __global int *slots_all, __global uint *nmiss,
-                        __global MissJob *job, __global const StepPlan *plan, __local uint2 *cand, uint experts) {
-  const uint lane = sg_lane();
-  __global const float *logits = rl + (ulong)r * (experts + 1);
-  float2 ms;
-  const uint2 win = rt_select(logits, experts, false, cand, &ms);
-  const int id = (int)win.y, slot = lane < Q_USED ? slot_map[id] : 0;
-  const uint n = rt_finish(r, id, rt_value(win.x), slot, ms, ids_all, w_all, slots_all, nmiss, job);
-  if (!job) return slot;
-  if (n > 0)
-    for (uint i = lane; i < Q_EMBD / 4; i += SG_SIZE) vstore4(vload4(i, x + (ulong)r * Q_EMBD), i, job->x);
-  rt_publish(job, n, plan);
-  return slot;
-}
 
 // The router (4.2), a sub-group per row so nothing waits on a work-group barrier: softmax over the expert logits (rl rows
 // hold them, then the shared expert's gate), the 10 largest, weights renormalised, into ids, w and slots at r * Q_USED
@@ -797,74 +570,26 @@ __kernel void swiglu_rows(__global const float *g, __global const float *u, uint
   if (i < ff) h[(ulong)r * ff + i] = silu(g[(ulong)r * ff + i]) * u[(ulong)r * ff + i];
 }
 
-// ---------------------------------------------------------------------------------------------------------------
 // The PLE module on layer 1 (MODEL_IO.md, 1.3). k rows = W_k u (4 x 2560), v rows = W_v u (2560).
 
-// Per stream s and row: the gate sigma(sign(a) sqrt(max(|a|, 1e-6))), a = norm(k_s) . norm(R_s) / sqrt(2560)
-// (steps 1, 3, 4). Groups (Q_HC, width), 256.
+#include "qwen-family/ple.h"
+
 __kernel void ple_gate(__global const float *k, __global const float *R, __global const float *gk,
                        __global const float *gq, __global const StepPlan *plan, __global float *gates) {
   __local float red[64];
-  uint s = get_group_id(0), r = get_group_id(1);
-  ROW_OR_RETURN(r)
-  __global const float *ks = k + (ulong)r * Q_HC_DIM + s * Q_EMBD;
-  __global const float *rs = R + (ulong)r * Q_HC_DIM + s * Q_EMBD;
-  float kk = 0.0f, rr = 0.0f;
-  for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) {
-    kk += ks[i] * ks[i];
-    rr += rs[i] * rs[i];
-  }
-  kk = rsqrt(wg_sum(kk, red) / (float)Q_EMBD + Q_EPS);
-  rr = rsqrt(wg_sum(rr, red) / (float)Q_EMBD + Q_EPS);
-  float dot = 0.0f;
-  for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0))
-    dot += ks[i] * kk * gk[s * Q_EMBD + i] * rs[i] * rr * gq[s * Q_EMBD + i];
-  float a = wg_sum(dot, red) * rsqrt((float)Q_EMBD);
-  if (get_local_id(0) == 0) gates[r * Q_HC + s] = sigmoid(sign(a) * sqrt(fmax(fabs(a), 1e-6f)));
+  ple_gate_row(k, R, gk, gq, plan->nrows, gates, red);
 }
 
-// Per stream s and row: G_s = gate_s v, N_s = norm(G_s) * g_c (steps 5, 6). Groups (Q_HC, width), 256.
 __kernel void ple_norm(__global const float *v, __global const float *gates, __global const float *gc,
                        __global const StepPlan *plan, __global float *N) {
   __local float red[64];
-  uint s = get_group_id(0), r = get_group_id(1);
-  ROW_OR_RETURN(r)
-  float gate = gates[r * Q_HC + s];
-  __global const float *vr = v + (ulong)r * Q_EMBD;
-  float ss = 0.0f;
-  for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0)) ss += gate * vr[i] * gate * vr[i];
-  float rs = rsqrt(wg_sum(ss, red) / (float)Q_EMBD + Q_EPS);
-  for (uint i = get_local_id(0); i < Q_EMBD; i += get_local_size(0))
-    N[(ulong)r * Q_HC_DIM + s * Q_EMBD + i] = gate * vr[i] * rs * gc[s * Q_EMBD + i];
+  ple_norm_row(v, gates, gc, plan->nrows, N, red);
 }
 
-// Per channel, row after row: the dilated causal convolution and SiLU (step 7), then R += G + C (step 8). The
-// history keeps the last 9 N in a ring by position. In a window (plan->window) it is not written: a row takes the
-// earlier rows' N of its own run from N itself, and the commit (ple_commit) writes the accepted rows' (N stays in
-// place for it). Groups Q_HC_DIM / 64, 64.
 __kernel void ple_conv(__global const float *N, __global const float *v, __global const float *gates,
                        __global const float *w, __global float *hist, ulong slot_stride,
                        __global const StepPlan *plan, __global float *R) {
-  uint ch = get_global_id(0);
-  __global const float *k = w + ch * Q_GDN_CONV;
-  const bool window = plan->window != 0;
-  for (uint r = 0; r < plan->nrows; r++) {
-    uint pos = plan->rows[r].pos;
-    __global float *h = hist + plan->rows[r].slot * slot_stride;
-    float nv[Q_GDN_HIST];
-    for (uint jj = 0; jj < Q_GDN_HIST; jj++) {
-      uint d = Q_PLE_DIL * (Q_GDN_HIST - jj);
-      nv[jj] = window && r >= d && plan->rows[r - d].slot == plan->rows[r].slot
-                   ? N[(ulong)(r - d) * Q_HC_DIM + ch]
-                   : h[((pos + Q_PLE_HIST - d) % Q_PLE_HIST) * Q_HC_DIM + ch];
-    }
-    float nt = N[(ulong)r * Q_HC_DIM + ch];
-    float acc = k[0] * nv[0];
-    for (uint j = 1; j < Q_GDN_HIST; j++) acc += k[j] * nv[j];
-    acc += k[Q_GDN_HIST] * nt;
-    if (!window) h[(pos % Q_PLE_HIST) * Q_HC_DIM + ch] = nt;
-    R[(ulong)r * Q_HC_DIM + ch] += gates[r * Q_HC + ch / Q_EMBD] * v[(ulong)r * Q_EMBD + ch % Q_EMBD] + silu(acc);
-  }
+  ple_history_step(N, v, gates, w, hist, slot_stride, plan, R);
 }
 
 // The commit of a window's PLE history, run by run. Groups Q_HC_DIM / 64, 64.
@@ -874,7 +599,6 @@ __kernel void ple_commit(__global const float *N, __global float *hist, ulong sl
   ring_commit_channel(N, Q_HC_DIM, hist, slot_stride, Q_HC_DIM, 0u, ch, Q_PLE_HIST, cp);
 }
 
-// ---------------------------------------------------------------------------------------------------------------
 // The draft (MTP) layer's own steps (MODEL_IO.md, section 3); its decoder layer runs on the kernels above.
 
 // mtp_norm_e: out[r] = RMSNorm(e[r]) * g over 2,560 values (the token's embedding). Groups (width), 256.
@@ -926,79 +650,7 @@ __kernel void mtp_cells(__global const uint *first, __global const StepPlan *pla
   if (get_local_id(0) == 0) ncells[r] = n;
 }
 
-// ---------------------------------------------------------------------------------------------------------------
-// KV streaming (ADR-0008 item 3, Options::kv_resident): kc and vc hold a ring of resident pages a layer; the host
-// copies kh and vh hold every page of the pool. where[p] is page p's resident slot or KV_NO_PAGE, spage[s] the page
-// in slot s, ref[s] the epoch (step of this layer) the slot was last read in, mark[p] the epoch page p was last
-// claimed in. kst holds {hand, epoch, misses, 0, R}: the ring is slots [0, R), and R moves between steps
-// (kvs_trim). Before attn_split, kvs_claim gives every page the rows read a resident slot, and the `ahead` logical
-// pages after each row's, so that steps that open those pages need no claim (Model::step skips the claim while a
-// slot's pages are claimed through its position): by CLOCK, a slot read this step is never taken, one read the
-// step before gets a second chance, any other is taken. The missed pages' (page, slot) pairs go to miss;
-// kvs_gather copies them in. One work-group of 1024.
-static inline void kvs_claim_core(__global const uint *pt, uint npp, uint npages, __global const uint *cells_all,
-                                  __global const uint *ncells, __global const StepPlan *plan, __global uint *where,
-                                  __global uint *spage, __global uint *ref, __global uint *mark, __global uint *kst,
-                                  uint ahead, __global uint *miss, uint maxmiss, __local uint *nm,
-                                  __global uint *req) {
-  const uint lid = get_local_id(0), W = get_local_size(0), epoch = kst[1] + 1, R = kst[4];
-  if (lid == 0) *nm = 0;
-  barrier(CLK_LOCAL_MEM_FENCE);
-  for (uint r = 0; r < plan->nrows; r++) {
-    const uint n = ncells[r], slot = plan->rows[r].slot, pos0 = plan->rows[r].pos;
-    __global const uint *cells = cells_all + (ulong)r * Q_IDX_CELLS;
-    for (uint i = lid; i < n + ahead; i += W) {
-      uint p;
-      if (i < n) {
-        const uint pos = cells[i];
-        if (pos % KV_PAGE_CELLS != 0 && i > 0 && cells[i - 1] == pos - 1) continue;  // the page's first cell claims it
-        p = kv_page(pt, npp, slot, pos);
-      } else {  // the logical pages after the row's
-        const uint lp = pos0 / KV_PAGE_CELLS + 1 + (i - n);
-        if (lp >= npp) continue;
-        p = pt ? pt[slot * npp + lp] : slot * npp + lp;
-      }
-      if (p >= npages) continue;
-      if (atomic_xchg(&mark[p], epoch) == epoch) continue;  // claimed already this step
-      const uint s = where[p];
-      if (s != KV_NO_PAGE) {
-        ref[s] = epoch;
-        continue;
-      }
-      const uint k = atomic_inc(nm);
-      if (k < maxmiss) miss[2 * k] = p;
-    }
-  }
-  barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
-  if (lid != 0) return;
-  const uint n = min(*nm, maxmiss);
-  uint hand = kst[0] < R ? kst[0] : 0;
-  for (uint k = 0; k < n; k++) {
-    const uint p = miss[2 * k];
-    for (;;) {
-      const uint e = ref[hand];
-      if (e != epoch && e + 1 != epoch) break;
-      if (e + 1 == epoch) ref[hand] = 0;
-      hand = hand + 1 < R ? hand + 1 : 0;
-    }
-    const uint old = spage[hand];
-    if (old != KV_NO_PAGE && where[old] == hand) where[old] = KV_NO_PAGE;
-    spage[hand] = p;
-    where[p] = hand;
-    ref[hand] = epoch;
-    miss[2 * k + 1] = hand;
-    if (req) req[2 + k] = p;
-    hand = hand + 1 < R ? hand + 1 : 0;
-  }
-  kst[0] = hand;
-  kst[1] = epoch;
-  kst[2] = n;
-  if (req) {
-    req[1] = n;
-    svm_release_fence();
-    svm_store_release_u32(req, plan->step);
-  }
-}
+#include "qwen-family/stream.h"
 
 REQD_SG __kernel void kvs_claim(__global const uint *pt, uint npp, uint npages, __global const uint *cells_all,
                                 __global const uint *ncells, __global const StepPlan *plan, __global uint *where,
@@ -1054,23 +706,6 @@ __kernel void kvs_drop(__global const uint *pt, uint npp, uint npages, uint slot
     where[p] = KV_NO_PAGE;
     spage[s] = KV_NO_PAGE;
     ref[s] = 0;
-  }
-}
-
-static inline void kvs_gather_core(__global const uchar *kh, __global const uchar *vh, __global uchar *kc,
-                                   __global uchar *vc, uint nkv, __global const uint *kst,
-                                   __global const uint *miss, uint maxmiss, bool staged) {
-  const uint lid = get_local_id(0), W = get_local_size(0), n = min(kst[2], maxmiss);
-  const ulong words = (ulong)KV_PAGE_CELLS * nkv * KV_HEAD_BYTES / 16;
-  for (uint k = get_group_id(0); k < n; k += get_num_groups(0)) {
-    const ulong src = staged ? k : miss[2 * k], s = miss[2 * k + 1];
-    __global const uint4 *sk = (__global const uint4 *)kh + src * words;
-    __global const uint4 *sv = (__global const uint4 *)vh + src * words;
-    __global uint4 *dk = (__global uint4 *)kc + s * words, *dv = (__global uint4 *)vc + s * words;
-    for (ulong i = lid; i < words; i += W) {
-      dk[i] = sk[i];
-      dv[i] = sv[i];
-    }
   }
 }
 
