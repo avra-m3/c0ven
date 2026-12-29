@@ -274,7 +274,7 @@ void Model::fetch_experts(uint32_t dev, const std::vector<std::vector<uint32_t>>
   auto one = [&](const HostLayer &hl, uint8_t *slot, uint32_t e) {
     const auto offset = (slot - P.stage) + uint64_t(hl.stage_of[e]) * hl.stg_bytes;
     uint8_t *to = P.stage_cpu ? P.stage_cpu + offset : P.stage_upload;
-    qwen_family::ExpertLeases lease{cold_.get(), {}};
+    qwen_family::ExpertLeases lease(cold_.get());
     hl.stage(to, c, lease.get(hl, e));
     if (copy) {
       copy->copy(P.stage + offset, to, hl.stg_bytes);

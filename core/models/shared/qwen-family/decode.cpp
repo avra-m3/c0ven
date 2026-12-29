@@ -43,11 +43,11 @@ void Model::run_decode(uint32_t key, bool kvs, const StepIn *rows, uint32_t n, S
   };
 
   std::vector<CpuExperts::Job> jobs;
-  qwen_family::ExpertLeases leases{cold_.get(), {}};
+  qwen_family::ExpertLeases leases(cold_.get());
   std::vector<float> xs(size_t(n) * E);
   auto compute = [&](uint32_t l) {
     jobs.clear();
-    leases.held.clear();
+    leases.retire();
     HostLayer &hl = *host_layers_[l];
     for (uint32_t r = 0; r < n; r++) {
       MissJob &J = jobs_[size_t(l) * STEP_MAX_ROWS + r];
