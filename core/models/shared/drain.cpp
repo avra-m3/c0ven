@@ -226,9 +226,9 @@ void Drain::reserve_undo(uint64_t credit) {
     peak = std::max(peak, pending);
     for (auto *s : behind_[it->id])
       if (s->owed) pending -= s->bytes;
-    for (const auto &[pci, bytes] : backing_[it->id]) {
-      auto &c = cards[pci];
-      c.free += bytes;
+    for (const auto &[pci, bytes] : backing_[it->id]) cards[pci].free += bytes;
+    // A previously released bank can cover this frame even if its new owner changed.
+    for (auto &[pci, c] : cards) {
       while (!c.waiting.empty() && c.waiting.front()->bytes <= c.free) {
         auto *f = c.waiting.front();
         c.waiting.pop_front();
