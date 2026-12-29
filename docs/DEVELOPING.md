@@ -68,6 +68,8 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | `gguf_test` | 1 | the GGUF reader against the census of the IQ3_S file |
 | `direct_test` | 1 | the loader's thread probe reads the largest shard, and gives 8 threads without reading a file under 1 GiB; no card, no model |
 | `expert_banks_test` | 1 | the [same schedule](../core/tests/expert_banks.tsv) as the Python planner, including two banks in a block and a separate draft |
+| `reshard_test` | 1 | quantised block and expert round trips, page intersections and recovery of overwritten host slots |
+| `engine_thread_test` | 1 | the engine thread, queued events and live positions across a failed change and a retry |
 | `expert_movement_test` | 1 | routing, placement, compaction and publication after every rank finishes |
 | `expert_misses_test` | 1 | duplicate reads, cancellation and errors with single and overlapping batches |
 | `nemochonk_misses_test`, `nemochonk_moe_test` | 1 | whole and split CPU products, output ranks, shortcut submission and tier changes with simulated cards |

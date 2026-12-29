@@ -7,6 +7,9 @@ Asleep, the engine gives back the cards' memory and keeps its RAM, so a wake loa
 0.38-0.72 s and a wake 14.2-20.7 s ([the record](../measurements/MEASUREMENTS.md#2026-10-17-sleep-and-wake)).
 The design is [ADR-0032](../adr/0032-sleep-the-front-end-stays-the-engine-keeps-the-arena.md).
 
+To give back some cards while requests continue, use [the live card API](../API.md#change-the-active-cards).
+Keep the lease and wait for the specific card's release before assigning it elsewhere.
+
 ## You need
 
 - The model files, laid out as in [MODEL_FILES.md](../MODEL_FILES.md).

@@ -5,6 +5,7 @@
 superseded by [ADR-0030](0030-exchanges-into-the-other-card.md). Item 6 superseded in part by
 [ADR-0035](0035-the-arena-in-the-engines-own-memory.md): the arena is the engine's own memory.
 Item 5 in part superseded by [ADR-0133](0133-expert-tiers.md).
+Superseded in part by [ADR-0140](0140-live-card-placement.md).
 **Revisit when:** the engine's timing ([DESIGN.md, section 7](../DESIGN.md#7-timing-and-debugging)) shows the CPU's misses, or the
 exchanges, costing more than streaming or a layer split would.
 
