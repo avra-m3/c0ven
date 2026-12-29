@@ -1001,9 +1001,9 @@ Count at most the emitted positions when interpreting `VERIFY`; the target may s
 Use an explicit depth of seven to collect full proposals and their outcomes. Time runs with
 diagnostics off.
 
-[`tools.verify_live`](../tools/verify_live.py) holds the adapters that turn a live `Engine` tape, measured request
-results and binary hashes into `RunEvidence`, `ImageSample` and `OverheadSample` records without filling missing
-observations. `EngineTape` requires drafting off. It refuses a configuration with a drafter, and it also raises if
+[`tools.verify_live`](../tools/verify_live.py) records a live `Engine` tape as `RunEvidence` and converts measured
+image requests to `ImageSample`. Pass timing samples and the binary hash to `verify_costs.OverheadSample` directly.
+`EngineTape` requires drafting off. It refuses a configuration with a drafter, and it also raises if
 the engine's draft counters move during a run, so an engine opened elsewhere with drafting cannot pass. With drafting
 off there is no guessed-token state or proposal, so those fields are recorded as observed empty. Processed and
 prefill rows come from the engine's prompt-row counters, prompt pieces from the row counts of the engine's

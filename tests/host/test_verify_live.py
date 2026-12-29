@@ -346,7 +346,7 @@ def test_cross_continuation_restore_sees_leftover_pages_and_rejects_stale_state(
         stale.close()
 
 
-def test_live_run_timings_feed_measured_break_even():
+def test_live_run_timings_feed_the_cost_profile():
     tape = _tape()
     try:
         fresh = tape.run(PREFIX, TAIL)
@@ -388,8 +388,8 @@ def test_engine_tape_consumes_audit_picks_with_request_identity(capsys: pytest.C
         report = _evaluate(runs)
         assert report.outcome == "equivalent"
         assert report.equivalent is True
-        assert report.break_even_n is not None
         profile = vt.CostProfile.from_runs(fresh_x, runs["restored_x"], saving=fresh_x)
+        assert report.break_even_n == profile.break_even()
         _assert_break_even(profile, report.break_even_n)
     finally:
         tape.close()
@@ -469,7 +469,7 @@ def test_separate_timed_and_scored_runs_merge_scores_without_timing_penalty():
         scored_tape.close()
 
 
-def test_cost_adapters_keep_missing_observations_unknown():
+def test_image_sample_keeps_missing_observations_unknown():
     cases = vc.image_cases(("img64",))
     case = next(c for c in cases if c.kind == "multimodal" and c.backing == "default" and c.phase == "cold-encode")
     sample = vl.image_sample_from_result(
@@ -499,16 +499,6 @@ def test_cost_adapters_keep_missing_observations_unknown():
         encoder_ns=7,
     )
     assert (observed.backing, observed.phase, observed.encoder_ns) == ("default", "cold-encode", 7)
-    off = vl.overhead_sample_from_results(
-        "short", [{"request_ns": 10}, {"request_ns": 12}], binary_sha256="a" * 64, collection=False
-    )
-    on = vl.overhead_sample_from_results(
-        "short", [{"request_ns": 11}, {"request_ns": 13}], binary_sha256="a" * 64, collection=True
-    )
-    comparison = vc.compare_instrumentation(off, on)
-    assert comparison.same_binary
-    assert not comparison.issues
-    assert comparison.deltas[0].change_percent == 100 * (12 / 11 - 1)
 
 
 def test_prompt_pieces_come_from_the_engine_timing_records():

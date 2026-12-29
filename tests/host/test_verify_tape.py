@@ -18,8 +18,6 @@ from tools.verify_tape import (
     compare_runs,
     evaluate_experiment,
     identity_differences,
-    measured_break_even,
-    record_tape,
     validate_restore,
 )
 
@@ -72,25 +70,6 @@ def _run(
         reset_s=reset,
         load_s=load,
     )
-
-
-def test_tape_records_unforced_scores_before_advancing_each_forced_token():
-    order: list[str] = []
-
-    def score(position: int, before: tuple[int, ...]) -> tuple[Score, ...]:
-        order.append(f"score:{position}:{before}")
-        return (Score(99, 0.5),)
-
-    def advance(position: int, token: int) -> tuple[int, ...]:
-        order.append(f"advance:{position}:{token}")
-        return (token + 1,)
-
-    steps = record_tape((1, 2), (10, 11), score=score, advance=advance)
-    assert order == ["score:2:(1, 2)", "advance:2:10", "score:3:(1, 2, 10)", "advance:3:11"]
-    assert [(s.position, s.token, s.scores, s.drafts) for s in steps] == [
-        (2, 10, (Score(99, 0.5),), (11,)),
-        (3, 11, (Score(99, 0.5),), (12,)),
-    ]
 
 
 def test_matching_restore_accepts_but_stays_diagnostic():
@@ -246,12 +225,6 @@ def test_break_even_includes_save_restore_reset_and_loads():
         reuse_extra_s=0.0,
     )
     assert never.break_even() is None
-    first, savings = measured_break_even(profile, (1, 2, 3, 4))
-    assert first == 2
-    assert len(savings) == 4
-    assert savings[1] >= 0 > savings[0]
-    with pytest.raises(ValueError, match="positive"):
-        measured_break_even(profile, (0,))
     for kwargs in (
         {
             "prefill_s": 1,

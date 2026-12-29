@@ -1,7 +1,6 @@
 """Turn live engine or HTTP observations into the evidence records the verification checks compare.
 
-The engine tape probe drives the Engine interface (native or mock). The cost helpers convert one measured request
-result into an ImageSample or OverheadSample without inventing missing fields.
+The tape probe drives a native or mock Engine. The image adapter keeps unobserved fields unknown.
 """
 
 from __future__ import annotations
@@ -28,7 +27,7 @@ from engine.api.interface import (
     SlotSettings,
     StepPlan,
 )
-from tools.verify_costs import Backing, ImageCase, ImageSample, OverheadSample, Phase
+from tools.verify_costs import Backing, ImageCase, ImageSample, Phase
 from tools.verify_picks import Pick, parse_pick_line
 from tools.verify_tape import CheckpointBinding, Identity, RunEvidence, Step
 
@@ -422,21 +421,3 @@ def image_sample_from_result(
         finish=finish if isinstance(finish, str) else None,
         samples=samples if type(samples) is int and samples > 0 else 0,
     )
-
-
-def overhead_sample_from_results(
-    name: str,
-    results: Sequence[Mapping[str, object]],
-    *,
-    binary_sha256: str,
-    collection: bool,
-    metric: str = "request_ns",
-) -> OverheadSample:
-    """Collect one named metric from measured request results into an OverheadSample."""
-    values: list[int] = []
-    for result in results:
-        value = result.get(metric)
-        if type(value) is not int or value < 0:
-            raise ValueError(f"{metric}: missing or invalid measured duration")
-        values.append(value)
-    return OverheadSample(name, binary_sha256, collection, {metric: tuple(values)})

@@ -82,14 +82,12 @@ def test_fixed_history_preserves_sampling_and_keeps_cold_and_follow_up_apart():
     assert result.mode == "fixed-history"
     assert result.status == "completed"
     assert result.prefix_breaks == ()
-    assert len(result.cold) == len(result.follow_ups) == 1
-    assert result.cold[0].cached_tokens == 0
-    assert result.follow_ups[0].cached_tokens == 12
-    assert result.cold[0].engine_ns == 100_000_000
-    assert result.follow_ups[0].engine_ns == 100_000_000
-    assert result.injected_wait_ns == 100_000_000
-    assert result.engine_ns == 200_000_000
-    assert result.follow_ups[0].decode_tps == pytest.approx((2 - 1) * 1e9 / 95_000_000)
+    cold, follow_up = result.turns
+    assert (cold.cold, cold.cached_tokens) == (True, 0)
+    assert (follow_up.cold, follow_up.cached_tokens) == (False, 12)
+    assert cold.engine_ns == follow_up.engine_ns == 100_000_000
+    assert (cold.injected_wait_ns, follow_up.injected_wait_ns) == (0, 100_000_000)
+    assert follow_up.decode_tps == pytest.approx((2 - 1) * 1e9 / 95_000_000)
 
 
 def test_fixed_history_records_a_break_when_generated_answer_differs_from_next_history():
@@ -150,8 +148,7 @@ def test_fixed_history_splits_cold_and_follow_up_by_observed_cache_use():
     ]
     result = run_fixed_history(turns, lambda body: next(replies), clock=iter(range(0, 1000, 7)).__next__)
     assert [turn.cold for turn in result.turns] == [False, True]
-    assert [turn.cached_tokens for turn in result.cold] == [0]
-    assert [turn.cached_tokens for turn in result.follow_ups] == [10]
+    assert [turn.cached_tokens for turn in result.turns] == [10, 0]
 
 
 def test_fixed_history_accepts_recorded_answer_without_reasoning():
@@ -226,8 +223,8 @@ def test_closed_loop_uses_saved_results_and_model_generated_history():
     third = seen[2]["messages"]
     assert [m["role"] for m in third] == ["user", "assistant", "tool", "assistant", "tool"]
     assert third[4]["content"] == "wrote 1 line"
-    assert result.injected_wait_ns == 200_000_000
-    assert result.engine_ns == 300_000_000
+    assert [turn.injected_wait_ns for turn in result.turns] == [100_000_000, 100_000_000, 0]
+    assert [turn.engine_ns for turn in result.turns] == [100_000_000] * 3
     assert [turn.cached_tokens for turn in result.turns] == [0, 9, 14]
     assert result.turns[0].cold
     assert not result.turns[1].cold
@@ -320,5 +317,5 @@ def test_closed_loop_keeps_injected_tool_time_out_of_engine_time():
         wait=lambda _: None,
         tool_delay_s=0.2,
     )
-    assert result.engine_ns == 200_000_000
-    assert result.injected_wait_ns == 100_000_000
+    assert [turn.engine_ns for turn in result.turns] == [100_000_000] * 2
+    assert [turn.injected_wait_ns for turn in result.turns] == [100_000_000, 0]
