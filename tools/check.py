@@ -1181,6 +1181,8 @@ class Check:
             digests = digests or fixtures.Digests(self.args.identities)
             self._test_inputs(digests)
             quant = _quantization(self.args.test_profile, self.args.model)
+            if self.qwen4:
+                self.test_env["QWEN4_API_QUANT"] = quant
             if blockers := check_blockers(self.args.test_profile, quant, no_served=self.args.no_served):
                 raise Stop("; ".join(blockers))
             repo = self.b / "reference"

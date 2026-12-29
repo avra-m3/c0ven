@@ -48,7 +48,7 @@ PROFILES = {
         2048,
         "qwen4/",
         ("UD-Q4_K_XL", "UD-Q6_K_XL"),
-        ("UD-Q4_K_XL",),
+        ("UD-Q4_K_XL", "UD-Q6_K_XL"),
         (_suite("gpu", f"{_SHARED} {_QWEN}"), _suite("matvec", "matvec"), _suite("edges", "qwen4_api qwen4_encoder")),
         "qwen4-kl-base-bf16.bin",
         bundled=True,
