@@ -43,6 +43,21 @@ makes a release build throw when two threads call one command list at once, as a
 
 ## Tests
 
+To check a change to routed experts, use a configured build in the engine image. Neither command
+needs a checkpoint or a card.
+
+```bash
+cmake --build build --target check_moe
+uv run --locked pytest -q tests/host/test_expert_banks.py tests/host/test_memory_tiers.py \
+  tests/host/nemochonk/test_placement.py tests/host/nemochonk/test_route_profile.py
+```
+
+`check_moe` builds the executables with the `moe` CTest label and runs them. It leaves kernel modules
+and serving libraries out of the build. Register a host test with `engine_test(name MOE SOURCES …)`
+in [core/tests/CMakeLists.txt](../core/tests/CMakeLists.txt). Check the skips: the CPU products need
+the first ggml level's instruction set and the disk tests need direct reads. For the full checks see
+[TESTING.md](TESTING.md).
+
 ```bash
 docker exec engine-dev bash -c 'cd /src/build && ctest -LE gpu'                       # no card needed
 docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L gpu'   # on the cards
@@ -52,6 +67,11 @@ docker exec engine-dev bash -c 'cd /src/build && ENGINE_EXPECT_GPUS=2 ctest -L g
 | --- | --- | --- |
 | `gguf_test` | 1 | the GGUF reader against the census of the IQ3_S file |
 | `direct_test` | 1 | the loader's thread probe reads the largest shard, and gives 8 threads without reading a file under 1 GiB; no card, no model |
+| `expert_banks_test` | 1 | the [same schedule](../core/tests/expert_banks.tsv) as the Python planner, including two banks in a block and a separate draft |
+| `expert_movement_test` | 1 | routing, placement, compaction and publication after every rank finishes |
+| `expert_misses_test` | 1 | duplicate reads, cancellation and errors with single and overlapping batches |
+| `nemochonk_misses_test`, `nemochonk_moe_test` | 1 | whole and split CPU products, output ranks, shortcut submission and tier changes with simulated cards |
+| `qwen4_expert_read_test` | 1 | unaligned spans, per-rank staging and cache refill with a failed transfer |
 | `mrope_test` | 1 | the M-RoPE positions an image gives a prompt's cells, against transformers' rule; no card |
 | `yarn_test` | 1 | YaRN's angles and magnitude, against [MODEL_LAYER.md, section 3.3](spec/MODEL_LAYER.md#33-rope-821-832); no card |
 | `yarn_kernel_test` | 3 | the rotation at position 1,000,000 in `idx_prep` and `p_idx_prep`, with and without YaRN, against a scalar reference |
@@ -166,6 +186,25 @@ the next token needs [private tails](adr/0112-disk-block-successor.md) in both t
 The front end chooses a [renderer and output parser](adr/0114-chat-controls.md) when it loads the
 tokenizer. Test tool calls in both directions: streamed output and a new request with the call and its
 result. The protocol's image layout determines which prompt positions hold image patches or delimiters.
+
+### Binding routed experts
+
+Source recognition lives in [select.py](../engine/models/select.py) and the [native factory
+table](../core/models/open.cpp). A model supplies a [bank layout](adr/0136-expert-banks.md) to
+the planner and builds the same layout from the weights at open. Use the bank's position for
+placement, its checkpoint layer for tensor names and its local IDs for routing. For example,
+the flat count for expert `e` in target bank `i` is at `offsets[i] + e`. In C++,
+`layout.range(i).row(counts)` bounds that lookup to the bank.
+
+Give [ModelMemory](../engine/memory_plan.py) the whole expert sizes in bank order. Use
+`rank_slot_bytes` when ranks store different byte counts. The [budget](measurements/MEMORY_BUDGET.md)
+distinguishes cache bytes from the host copies and draft weights.
+
+Bind the [CPU product](../core/cpu/experts.h) where the model validates its weight planes. Check
+the [route capacity](../core/models/shared/kernel_layout.h) against the compiled kernel and the
+miss packet before recording lists. Qwen sums weighted products on the CPU. Nano scatters them
+by routing rank and leaves the sum to the card. Keep the model's routing and reduction order
+when using the [shared movement and read lifetimes](adr/0137-expert-lifetimes.md).
 
 ## How a step runs
 
