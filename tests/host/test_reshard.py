@@ -119,6 +119,54 @@ def test_peak_covers_a_widening_rank_and_new_disk_slots():
     assert peak - base == 3 * GIB
 
 
+def test_full_rank_does_not_reserve_an_undo_image_for_spare_pages():
+    card = host.Card("test", A, 24 * GIB, 0, 0, 0, -1, -1, -1)
+    options = plan_options(cards=1, usable_vram=24 * GIB, card_vram=(24 * GIB,))
+    config, plan = open_config(None, options)
+    config = replace(config, ranks=bind([card], plan))
+    plan = replace(plan, card_free=(20 * GIB,), prompt_staging_per_card=0)
+
+    def estimate(count: int) -> int:
+        facts = replace(
+            facts_of(config),
+            vram_used=(23 * GIB,),
+            placement=({"expert_bytes": 8 * GIB, "cached_experts": count},),
+        )
+        return overlap(plan, facts, config, plan, config.ranks)[0]
+
+    full = plan.banks.offsets[-1]
+    assert estimate(full) + 10 * GIB < estimate(full - 1)
+
+
+def test_preflight_charges_unread_banks_when_a_survivor_moves_to_the_first_group():
+    ids = (A, B, "0000:03:00.0", "0000:04:00.0")
+    cards = [host.Card("test", d, 24 * GIB, 0, 0, 0, -1, -1, -1) for d in ids]
+    options = plan_options(cards=4, usable_vram=24 * GIB, card_vram=(24 * GIB,) * 4).placed(devices=((0, 2), (1, 3)))
+    config, plan = open_config(None, options)
+    config = replace(config, ranks=bind(cards, plan))
+    assert config.replan is not None
+    front, back = plan.bank_span(0), plan.bank_span(1)
+    assert plan.bank_span(2) == front
+    assert plan.bank_span(3) == back
+    assert 0 == front[0] < front[1] == back[0] < back[1] == plan.layers
+    facts = replace(
+        facts_of(config),
+        vram_used=(23 * GIB,) * 4,
+        placement=tuple(
+            {"layers_first": lo, "layers_end": hi, "expert_bytes": 14 * GIB}
+            for lo, hi in (plan.banks.blocks(*plan.bank_span(d)) for d in range(4))
+        ),
+    )
+    shifted = config.replan(options.placed(devices=((1, 3), (0, 2))))
+    base, _ = overlap(plan, facts, config, plan, config.ranks)
+    peak, _ = overlap(plan, facts, config, shifted, bind(cards, shifted))
+    assert peak >= base + 24 * GIB
+    # A less full original placement can absorb part of the shift on the cards.
+    roomy = replace(facts, vram_used=(20 * GIB,) * 4)
+    smaller, _ = overlap(plan, roomy, config, shifted, bind(cards, shifted))
+    assert smaller < peak - 12 * GIB
+
+
 def test_planner_failure_leaves_the_control_reader_usable():
     def broken(options: PlanOptions) -> MemoryPlan:
         raise RuntimeError("backend sizing error")

@@ -496,6 +496,12 @@ class MemoryPlan:
         """Local tensor widths in device order; empty for the default split."""
         return self.widths if isinstance(self, _SplitPlan) else ()
 
+    def bank_span(self, card: int) -> tuple[int, int]:
+        """Half-open expert bank range on a card of a selected target, in routing order."""
+        if isinstance(self, _SplitPlan) and self.spans:
+            return self.spans[card]
+        return 0, self.layers
+
     @property
     def ordinary_host_limit(self) -> int | None:
         """Ordinary host bytes available after the model's floor and RAM cap, or None if unbounded."""
@@ -722,6 +728,7 @@ class MemoryPlan:
 @dataclass(frozen=True, slots=True)
 class _SplitPlan(MemoryPlan):
     widths: tuple[Rank, ...] = ()
+    spans: tuple[tuple[int, int], ...] = ()
 
 
 def model_files(model: Path) -> tuple[Path, ...]:
@@ -1253,7 +1260,11 @@ def _plan(m: ModelMemory, o: PlanOptions) -> MemoryPlan:
             arena = tiers.bytes_of(tiers.arena)
             cached = sum(vram_counts)
             ring_bytes = m.ssd_staging_ring
-    make = partial(_SplitPlan, widths=m.ranks) if m.ranks else MemoryPlan
+    spans: tuple[tuple[int, int], ...] = ()
+    if o.devices and len(m.groups) > 1:
+        owners = {d: span for group, span in _groups(m) for d in group}
+        spans = tuple(owners[d] for d in range(m.cards))
+    make = partial(_SplitPlan, widths=m.ranks, spans=spans) if m.ranks or spans else MemoryPlan
     result = make(
         options=o,
         cards=m.cards,
