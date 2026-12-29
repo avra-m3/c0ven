@@ -742,6 +742,7 @@ def working_file(cache: Path, model: Path, o: PlanOptions, more: str) -> Path:
             shard_identity(model_files(o.vision)) if isinstance(o.vision, Path) and o.vision != model else "",
             version,
             f"cards={o.cards} vram={o.usable_vram} card_vram={o.card_vram} groups={os.environ.get('ENGINE_GROUPS', '')}"
+            f" devices={o.devices} equal={o.equal or os.environ.get('ENGINE_EQUAL_SPLIT') == '1'}"
             f" slots={o.slots} context={o.context} kv_tokens={o.kv_tokens} prefix_pages={o.cached_prefix_pages}"
             f" experts={o.experts_per_layer} chunk={o.prompt_chunk} resident={o.kv_resident} blocks={o.vm_blocks}",
             more,

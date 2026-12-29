@@ -189,11 +189,19 @@ def test_alignment_and_narrow_activation_limit(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_working_file_separates_card_vram_and_groups(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT", raising=False)
     model = tmp_path / "m.gguf"
     model.write_bytes(b"x")
     base = working_file(tmp_path, model, plan_options(cards=3, card_vram=(24 * GIB, 24 * GIB, 24 * GIB)), "draft=None")
     mixed = working_file(tmp_path, model, plan_options(cards=3, card_vram=(24 * GIB, 24 * GIB, 16 * GIB)), "draft=None")
     assert mixed != base
+    options = plan_options(cards=3, card_vram=(24 * GIB, 24 * GIB, 16 * GIB))
+    custom = options.placed(devices=((0, 2), (1,)))
+    assert working_file(tmp_path, model, custom, "draft=None") != mixed
+    monkeypatch.setenv("ENGINE_EQUAL_SPLIT", "1")
+    assert working_file(tmp_path, model, options, "draft=None") != mixed
+    monkeypatch.delenv("ENGINE_EQUAL_SPLIT")
+    assert working_file(tmp_path, model, options.placed(equal=True), "draft=None") != mixed
     monkeypatch.setenv("ENGINE_GROUPS", "1,1,1")
     singles = working_file(
         tmp_path, model, plan_options(cards=3, card_vram=(24 * GIB, 24 * GIB, 24 * GIB)), "draft=None"
