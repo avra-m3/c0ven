@@ -23,6 +23,7 @@ from engine.models.nemochonk.memory import memory_plan, model_memory
 from engine.models.nemochonk.setup import MAX_SERVE_CARDS, draft_dir, open_config, vision_file
 from engine.models.nemochonk.split import card_slice
 from engine.models.nemochonk.tensors import LAYER_PATTERN, read_table, recognize
+from engine.models.select import Source, source
 from engine.process import architecture, model_module
 from tools import plan as tools_plan
 
@@ -110,6 +111,7 @@ def test_file_table(nano: Path, shards: tuple[Path, ...], inventory: dict[str, _
 
 def test_architecture(nano: Path, shards: tuple[Path, ...]):
     for path in (nano, nano / _INDEX, *shards):
+        assert source(path) == Source("indexed", nano / _INDEX, "nemochonk")
         assert architecture(path) == "nemochonk", path
         assert architecture(path, "nemochonk") == "nemochonk"
         with pytest.raises(SystemExit, match="--arch 'qwen4' disagrees"):

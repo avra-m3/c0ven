@@ -36,6 +36,16 @@ CPU_WORKERS = 16
 the reference)."""
 
 
+def family(architecture: str, embedding_length: object) -> str:
+    """Return the implementation name; reject a non-integer width for the shared GGUF identifier."""
+    if architecture == "qwen4exp" and embedding_length is not None:
+        if type(embedding_length) is not int:
+            raise ValueError("qwen4exp.embedding_length is not an integer")
+        if embedding_length == 2048:
+            return "qwen4"
+    return architecture
+
+
 _RULES: list[tuple[re.Pattern[str], SplitKind]] = [
     (re.compile(p), k)
     for p, k in [

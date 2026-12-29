@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import hashlib
-import importlib
 import json
 import logging
 import math
@@ -28,7 +27,7 @@ import time
 from collections.abc import Callable
 from enum import Enum
 from pathlib import Path
-from typing import TextIO, cast
+from typing import TextIO
 
 import protocol
 from engine import fit, host
@@ -44,9 +43,8 @@ from engine.memory_plan import (
     working_file,
     write_working,
 )
-from engine.models import ModelSetup, safetensors_architecture
-from engine.models.select import file_family
-from engine.safetensors import is_safetensors
+from engine.models import ModelSetup
+from engine.models.select import SETUPS, source
 from engine.scheduler import CheckpointRule, Scheduler, SchedulerOptions
 from engine.seqstate.disk import DiskTier
 from engine.timing import CostModel
@@ -144,23 +142,14 @@ class State(Enum):
 def architecture(model: Path, hint: str | None = None, cache: Path | None = None) -> str:
     """Identify a GGUF shard or safetensors directory, index or shard. Exit on a conflicting architecture hint.
     The optional cache holds the GGUF tensor table."""
-    if is_safetensors(model):
-        try:
-            result = safetensors_architecture(model)
-        except (ValueError, OSError) as exc:
-            raise SystemExit(str(exc)) from exc
-        if hint is not None and hint != result:
-            raise SystemExit(f"{model}: --arch {hint!r} disagrees with the file (expected {result})")
-        return result
-    return file_family(model, hint, cache)
+    return source(model, hint, cache).key
 
 
 def model_module(arch: str) -> ModelSetup:
-    """The architecture's setup module, `engine.models.<arch>.setup`. Exits when there is none."""
-    try:
-        return cast("ModelSetup", importlib.import_module(f"engine.models.{arch}.setup"))
-    except ModuleNotFoundError:
-        raise SystemExit(f"architecture {arch!r} is not supported") from None
+    """Return the setup module registered for arch. Exit on an unknown implementation key."""
+    if arch not in SETUPS:
+        raise SystemExit(f"architecture {arch!r} is not supported")
+    return SETUPS[arch]
 
 
 def make_engine(backend: str, realtime: bool = False, arch: str | None = None) -> Engine:
