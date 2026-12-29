@@ -2,6 +2,5 @@
 
 target_sources(engine_core PRIVATE
   model.cpp
-  mtp.cpp
   prompt.cpp
   shape.cpp)

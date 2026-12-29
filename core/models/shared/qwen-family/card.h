@@ -1,4 +1,4 @@
-// The model's internal state: shared by model.cpp (loading and the decode step) and prompt.cpp (the prompt path).
+// Shared card state and buffer layouts for Qwen load, prompt, decode and draft passes.
 #pragma once
 
 #include <map>
