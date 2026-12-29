@@ -156,6 +156,45 @@ void shrink() {
   }
 }
 
+// A gives its prefix to B and takes a suffix. On rollback A's free suffix pages
+// can back the prefix even though its replacements belong to a different device.
+void regroup() {
+  constexpr size_t limit = 2 * bytes;
+  ze::Runtime old(1, {}, {"A"}), next(1, {}, {"B", "A"});
+  Drain d(Transfer::staging + bytes);
+  auto &up = d.reader(old, 0);
+  auto &to = d.reader(next, 0);
+  std::array<Drain::Bank, 2> in{};
+  std::array<Drain::Bank, 4> out{};
+  d.source(old, 0, up, limit);
+  for (unsigned i = 0; i < in.size(); ++i) {
+    in[i] = {static_cast<uint8_t *>(old.vm_reserve(0, bytes)), bytes, {}};
+    std::memset(in[i].va, i + 1, bytes);
+    d.range(old, 0, up, in[i], bytes, i);
+  }
+  for (unsigned c = 0; c < 2; ++c) d.track(next, c, limit, 0);
+  try {
+    for (unsigned i = 0; i < out.size(); ++i) {
+      const unsigned c = i / 2;
+      out[i] = {static_cast<uint8_t *>(next.vm_reserve(c, bytes)), bytes, {}};
+      d.replacement(i, next, c, out[i], bytes);
+      if (!c) d.transfer.copy({&to, out[i].va}, {&up, in[i].va}, bytes);
+      d.moved(i, [&, i] {
+        EXPECT(i < in.size(), "invented a suffix undo");
+        d.transfer.copy(d.restore_to({&up, in[i].va}), {&to, out[i].va}, bytes);
+      }, [&, i] { Drain::drop(next, out[i], bytes); });
+    }
+  } catch (const std::invalid_argument &ex) {
+    EXPECT(false, "one frame should suffice for regroup: %s", ex.what());
+  }
+  EXPECT(old.device_bytes(0) == 0, "prefix still mapped");
+  d.reverse();
+  EXPECT(old.device_bytes(0) == limit, "did not reuse the released suffix");
+  d.restore();
+  for (unsigned i = 0; i < in.size(); ++i)
+    for (unsigned j = 0; j < bytes; ++j) EXPECT(in[i].va[j] == i + 1, "lost prefix data");
+}
+
 void rollback(bool tight) {
   constexpr size_t limit = 3 * bytes;
   ze::Runtime old(1, {}, {"A"});
@@ -215,6 +254,7 @@ int main() {
   links(false, false);
   spare();
   shrink();
+  regroup();
   rollback(false);
   rollback(true);
 }
