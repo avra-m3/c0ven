@@ -149,6 +149,7 @@ def overlap(
     """
     targets = {r.pci: (i, r.limit) for i, r in enumerate(ranks)}
     images = 0
+    retained: set[tuple[int, int]] = set()
     for i, rank in enumerate(source.ranks):
         if rank.pci in targets and facts.placement:
             j, limit = targets[rank.pci]
@@ -158,7 +159,26 @@ def overlap(
                 raise PlanError(f"invalid resident weight count for {rank.pci}")
             # card_free excludes the driver's reserve. The two layouts share that reserve during a drain.
             fixed = limit - (plan.card_free[j] if plan.card_free else plan.free_per_card)
-            images += max(0, used - resident, used + fixed - max(rank.limit, limit))
+            part = facts.placement[i]
+            first = part.get("layers_first", 0)
+            end = part.get("layers_end", prior.banks.cuts[-1])
+            if not isinstance(first, int) or not isinstance(end, int) or not 0 <= first < end:
+                raise PlanError(f"invalid resident layer range for {rank.pci}")
+            lo, hi = prior.banks.cuts.index(first), prior.banks.cuts.index(end)
+            retained.add((lo, hi))
+            if prior.card_free and part.get("cached_experts") == prior.banks.offsets[hi] - prior.banks.offsets[lo]:
+                # With every ID present, spare pages cannot become more experts. The old plan
+                # already includes the entire KV pool. Empty blocks yield without a RAM image.
+                fixed_old = rank.limit - prior.card_free[i] + prior.prompt_staging_per_card
+                block = prior.options.vm_blocks[i] if prior.options.vm_blocks else 2 << 20
+                used = min(used, resident + fixed_old + (hi - lo) * block)
+            # With uniform bank density the largest prefix gap is at the old start
+            # or the new end. Only free space left after widening can absorb it.
+            a, b = plan.bank_span(j)
+            unread = max(0, resident * (lo - a) // (b - a), resident * (hi - b) // (hi - lo))
+            pressure = used + fixed - max(rank.limit, limit)
+            free = max(0, rank.limit - (source.reserve_bytes or CORE_RESERVE) - facts.vram_used[i])
+            images += min(used, max(0, used - resident + max(0, unread - free), pressure + unread))
     # A bank moving out of the resident tiers cannot use its disk copy as an undo record.
     if plan.tiers:
         old = prior.tiers.ssd if prior.tiers else (0,) * len(plan.tiers.ssd)
@@ -193,8 +213,10 @@ def overlap(
         )
     else:
         bank = prior.expert_bytes * max(b.experts for b in prior.banks.target)
-    # New file handles are never needed. An SSD reader can need a new staging ring.
-    return pinned + images + bank + (8 << 20) + plan.draft_host_bytes + plan.ssd_staging_bytes, pinned
+    # Keep the current bank until its inverse is ready. On rollback each old group
+    # can have another complete frame waiting for its last backing block.
+    frontier = bank * (1 + len(retained))
+    return pinned + images + frontier + (8 << 20) + plan.draft_host_bytes + plan.ssd_staging_bytes, pinned
 
 
 @dataclass(slots=True)
