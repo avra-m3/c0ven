@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 378" width="800" height="378" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="t">C0ven speed on Intel Arc Pro B60</title>
+  <desc id="d">Medians from fresh server runs on 24 GB Arc Pro B60 cards (tokens per second, higher is faster). Qwen4-35B-A3B, 2 x B60, long reply: 144 writing (decode-only test). Qwen3.8-Flash-Next, 2 x B60, 4k prompt: 102 writing, 2,379 reading. Qwen3.8-Flash-Next, 2 x B60, 32k prompt: 99 writing, 2,635 reading. Qwen3.8-Flash-Next, 2 x B60, 255k prompt: 76 writing, 2,135 reading. NemoChonk Nano, 2 x B60, 2.5k prompt: 74 writing, 1,248 reading. Qwen3.8-Flash-Next, 1 x B60, 4k prompt: 49 writing, 1,447 reading.</desc>
+  <style>
+    .bg { fill: #ffffff; }
+    .frame { fill: none; stroke: #d8dee4; stroke-width: 1; }
+    .ink { fill: #1f2328; }
+    .muted { fill: #59636e; }
+    .grid { stroke: #e5e9ee; stroke-width: 1; }
+    .sep { stroke: #d8dee4; stroke-width: 1; stroke-dasharray: 4 3; }
+    .w2 { fill: #2f786a; }
+    .w1 { fill: #7ab8a5; }
+    .r2 { fill: #b07a12; }
+    .r1 { fill: #d8b366; }
+    .title { font-size: 16px; font-weight: 600; }
+    .subtitle { font-size: 12px; }
+    .panel { font-size: 13px; font-weight: 600; }
+    .unit { font-size: 11.5px; }
+    .tick { font-size: 11.5px; }
+    .model { font-size: 13px; font-weight: 600; }
+    .meta { font-size: 11.5px; }
+    .val { font-size: 12.5px; font-weight: 600; }
+    .note { font-size: 11.5px; font-style: italic; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; }
+      .frame { stroke: #30363d; }
+      .ink { fill: #e6edf3; }
+      .muted { fill: #9198a1; }
+      .grid { stroke: #21262d; }
+      .sep { stroke: #30363d; }
+      .w2 { fill: #44ae8e; }
+      .w1 { fill: #266b59; }
+      .r2 { fill: #f5b83d; }
+      .r1 { fill: #9a7420; }
+    }
+  </style>
+
+  <rect class="bg" width="800" height="378" rx="8"/>
+  <rect class="frame" x="0.5" y="0.5" width="799" height="377" rx="8"/>
+
+  <!-- Header -->
+  <text class="ink title" x="24" y="30">C0ven speed on Intel Arc Pro B60</text>
+  <text class="muted subtitle" x="24" y="48">Medians from fresh server runs (24 GB per card, higher is faster)</text>
+
+  <!-- Panel headers -->
+  <text class="ink panel" x="212" y="76">Writing replies</text>
+  <text class="muted unit" x="472" y="76" text-anchor="end">tokens/s</text>
+
+  <line class="sep" x1="494" x2="494" y1="64" y2="358"/>
+
+  <text class="ink panel" x="514" y="76">Reading prompts</text>
+  <text class="muted unit" x="776" y="76" text-anchor="end">tokens/s</text>
+
+  <!-- Gridlines: Panel 1 (0..150 -> x=212..422, 1.4 px per tok/s) -->
+  <line class="grid" x1="212.0" x2="212.0" y1="88" y2="340"/>
+  <line class="grid" x1="282.0" x2="282.0" y1="88" y2="340"/>
+  <line class="grid" x1="352.0" x2="352.0" y1="88" y2="340"/>
+  <line class="grid" x1="422.0" x2="422.0" y1="88" y2="340"/>
+  <text class="muted tick" x="212.0" y="358" text-anchor="middle">0</text>
+  <text class="muted tick" x="282.0" y="358" text-anchor="middle">50</text>
+  <text class="muted tick" x="352.0" y="358" text-anchor="middle">100</text>
+  <text class="muted tick" x="422.0" y="358" text-anchor="middle">150</text>
+
+  <!-- Gridlines: Panel 2 (0..3000 -> x=514..714, 200/3000 px per tok/s) -->
+  <line class="grid" x1="514.0" x2="514.0" y1="88" y2="340"/>
+  <line class="grid" x1="580.7" x2="580.7" y1="88" y2="340"/>
+  <line class="grid" x1="647.3" x2="647.3" y1="88" y2="340"/>
+  <line class="grid" x1="714.0" x2="714.0" y1="88" y2="340"/>
+  <text class="muted tick" x="514.0" y="358" text-anchor="middle">0</text>
+  <text class="muted tick" x="580.7" y="358" text-anchor="middle">1,000</text>
+  <text class="muted tick" x="647.3" y="358" text-anchor="middle">2,000</text>
+  <text class="muted tick" x="714.0" y="358" text-anchor="middle">3,000</text>
+
+  <!-- Row 1: Qwen4-35B-A3B, 2 x B60, long reply -->
+  <text class="ink model" x="24" y="105">Qwen4-35B-A3B</text>
+  <text class="muted meta" x="24" y="119">2 × B60 · long reply</text>
+  <rect class="w2" x="212" y="98" width="201.0" height="18" rx="4"/>
+  <text class="ink val" x="421.0" y="111.5">144</text>
+  <text class="muted note" x="522" y="111">decode-only test</text>
+
+  <!-- Row 2: Qwen3.8-Flash-Next, 2 x B60, 4k prompt -->
+  <text class="ink model" x="24" y="145">Qwen3.8-Flash-Next</text>
+  <text class="muted meta" x="24" y="159">2 × B60 · 4k prompt</text>
+  <rect class="w2" x="212" y="138" width="143.2" height="18" rx="4"/>
+  <text class="ink val" x="363.2" y="151.5">102</text>
+  <rect class="r2" x="514" y="138" width="158.6" height="18" rx="4"/>
+  <text class="ink val" x="680.6" y="151.5">2,379</text>
+
+  <!-- Row 3: Qwen3.8-Flash-Next, 2 x B60, 32k prompt -->
+  <text class="ink model" x="24" y="185">Qwen3.8-Flash-Next</text>
+  <text class="muted meta" x="24" y="199">2 × B60 · 32k prompt</text>
+  <rect class="w2" x="212" y="178" width="139.2" height="18" rx="4"/>
+  <text class="ink val" x="359.2" y="191.5">99</text>
+  <rect class="r2" x="514" y="178" width="175.6" height="18" rx="4"/>
+  <text class="ink val" x="697.6" y="191.5">2,635</text>
+
+  <!-- Row 4: Qwen3.8-Flash-Next, 2 x B60, 255k prompt -->
+  <text class="ink model" x="24" y="225">Qwen3.8-Flash-Next</text>
+  <text class="muted meta" x="24" y="239">2 × B60 · 255k prompt</text>
+  <rect class="w2" x="212" y="218" width="105.7" height="18" rx="4"/>
+  <text class="ink val" x="325.7" y="231.5">76</text>
+  <rect class="r2" x="514" y="218" width="142.3" height="18" rx="4"/>
+  <text class="ink val" x="664.3" y="231.5">2,135</text>
+
+  <!-- Row 5: NemoChonk Nano, 2 x B60, 2.5k prompt -->
+  <text class="ink model" x="24" y="265">NemoChonk Nano</text>
+  <text class="muted meta" x="24" y="279">2 × B60 · 2.5k prompt</text>
+  <rect class="w2" x="212" y="258" width="103.6" height="18" rx="4"/>
+  <text class="ink val" x="323.6" y="271.5">74</text>
+  <rect class="r2" x="514" y="258" width="83.2" height="18" rx="4"/>
+  <text class="ink val" x="605.2" y="271.5">1,248</text>
+
+  <!-- Separator between 2-card and 1-card rows -->
+  <line class="sep" x1="24" x2="776" y1="292" y2="292"/>
+
+  <!-- Row 6: Qwen3.8-Flash-Next, 1 x B60, 4k prompt -->
+  <text class="ink model" x="24" y="313">Qwen3.8-Flash-Next</text>
+  <text class="muted meta" x="24" y="327">1 × B60 · 4k prompt</text>
+  <rect class="w1" x="212" y="306" width="68.2" height="18" rx="4"/>
+  <text class="ink val" x="288.2" y="319.5">49</text>
+  <rect class="r1" x="514" y="306" width="96.4" height="18" rx="4"/>
+  <text class="ink val" x="618.4" y="319.5">1,447</text>
+</svg>
